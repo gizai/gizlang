@@ -1,0 +1,546 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Tables: physical reads that a grant pays for.
+import {Value, Type, compareValues, valueWireSize, keyValue, keyValueBounded} from "@vok/model/value";
+import {Column, builder} from "@vok/model/core/column";
+import {Segment} from "./segment.vok";
+import {PageCache, ResourceContext, RESOURCE_MEMORY, RESOURCE_CORRUPT, RESOURCE_STALE} from "@vok/storage/disk";
+import {IoError, osError, INVALID_ARGUMENT} from "vok/system";
+import {
+    INF,
+    SHIFT,
+    DELTA_PAGE,
+    Table,
+    segmentOf,
+    rowOf,
+    builderValue,
+    keyAt,
+    StoredRow,
+    ResidentRow,
+    StoredBlob,
+    StoredScan,
+    StoredBlock
+} from "./table.vok";
+
+export function StoredBlob.closeContext(self: mut StoredBlob, credits: ResourceContext): bool throws IoError {
+    if (!credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    self.prefix = b"";
+    return credits.release(self.lease);
+}
+/** The caller admits this scratch before IO; variable key cells are checked before materializing them. */
+export function StoredBlock.keyWithin(
+    self: StoredBlock, row: i64, columns: Vec<i64>, maxBytes: i64
+): Value throws IoError {
+    if (
+        self.closed
+            || row < 0
+            || row >= self.n
+            || self.columns.length !== self.types.length
+            || maxBytes < 0
+            || columns.length > maxBytes / 64
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const fixed = columns.length * 64;
+    const decoded = (maxBytes - fixed) / 3;
+    let used: i64 = 0;
+    let values: Vec<Value> = [];
+    for (const at of columns) {
+        if (at < 0 || at >= self.columns.length || !self.columns[at].validLayout(self.n)) {
+            throw osError(RESOURCE_CORRUPT);
+        }
+        columnPointCredit(self.columns[at], self.types[at], row, decoded - used);
+        const value = self.columns[at].value(row, self.types[at]);
+        const wire = valueWireSize(value, decoded - used);
+        if (wire === undefined || wire > (decoded - used) / 4) { throw osError(RESOURCE_MEMORY); }
+        used += 4 * wire;
+        values.push(value);
+    }
+    try { return keyValueBounded(values, (maxBytes - fixed - used) / 2); } catch { throw osError(RESOURCE_MEMORY); }
+}
+/** Gather keeps the original decoded dictionaries admitted until the projected block closes. */
+export function StoredBlock.projectContext(
+    self: mut StoredBlock, rows: Vec<u32>, width: i64, credits: ResourceContext, maxBytes: i64
+): bool throws IoError {
+    if (
+        self.closed
+            || width < 0
+            || width > self.columns.length
+            || self.columns.length !== self.types.length
+            || self.ids.length !== self.n
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    for (const lease of self.leases) { if (!credits.valid(lease)) { throw osError(RESOURCE_STALE); } }
+    if (rows.length === 0) {
+        self.columns = [];
+        self.ids = [];
+        self.n = 0;
+        let columns: Vec<Column> = [];
+        for (const at of range(0, width)) { columns.push(builder(self.types[at]).finish(false)); }
+        self.columns = columns;
+        self.types = self.types.slice(0, width);
+        self.ids = [];
+        self.n = 0;
+        return true;
+    }
+    if (maxBytes < 256) { throw osError(INVALID_ARGUMENT); }
+    if (rows.length > self.n || width > (maxBytes - 256) / 256 || rows.length > (maxBytes - 256) / 16) {
+        throw osError(RESOURCE_MEMORY);
+    }
+    let previous: i64 = -1;
+    for (const row of rows) {
+        if (i64(row) <= previous || i64(row) >= self.n) { throw osError(INVALID_ARGUMENT); }
+        previous = i64(row);
+    }
+    let used = 256 + width * 256 + 16 * rows.length;
+    for (const at of range(0, width)) {
+        if (!self.columns[at].validLayout(self.n)) { throw osError(RESOURCE_CORRUPT); }
+        storedBlockVectorCredit(self.columns[at], maxBytes - used);
+        for (const row of rows) {
+            columnPointCredit(self.columns[at], self.types[at], i64(row), maxBytes - used);
+            used = storedBlockValueCredit(
+                self.columns[at].value(i64(row), self.types[at]), self.types[at], true, used, maxBytes
+            );
+        }
+    }
+    const lease = credits.reserve(used, 0);
+    let columns: Vec<Column> = [];
+    let types: Vec<Type> = [];
+    let ids: Vec<i64> = [];
+    for (const at of range(0, width)) { columns.push(self.columns[at].gather(rows)); types.push(self.types[at]); }
+    for (const row of rows) { ids.push(self.ids[i64(row)]); }
+    self.columns = columns;
+    self.types = types;
+    self.ids = ids;
+    self.n = rows.length;
+    self.leases.push(lease);
+    return true;
+}
+/** Decoded source columns and prepared output retain their grants until the actor drops them. */
+export function StoredBlock.closeContext(self: mut StoredBlock, credits: ResourceContext): bool throws IoError {
+    if (self.closed) { throw osError(RESOURCE_STALE); }
+    for (const lease of self.leases) { if (!credits.valid(lease)) { throw osError(RESOURCE_STALE); } }
+    self.columns = [];
+    self.types = [];
+    self.ids = [];
+    self.n = 0;
+    for (const lease of self.leases) { credits.release(lease); }
+    self.leases = [];
+    self.closed = true;
+    return true;
+}
+export function StoredRow.closeContext(self: mut StoredRow, credits: ResourceContext): bool throws IoError {
+    if (!credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    self.values = [];
+    return credits.release(self.lease);
+}
+/** The SELECTED columns of the row at LOC and the grant they need, bounded by MAXBYTES; the caller takes the grant. The
+ * output itself is admitted before retaining each decoded payload after its block lease ends. Existing Segment column
+ * admission covers decoding, including begin timestamps. */
+export function Table.rowColumns(self: Table, loc: i64, selected: Vec<i64>, maxBytes: i64): ResidentRow throws IoError {
+    if (maxBytes < 256 || selected.length > (maxBytes - 256) / 256) { throw osError(INVALID_ARGUMENT); }
+    for (const column of selected) {
+        if (column < 0 || column >= self.schema.columns.length) { throw osError(INVALID_ARGUMENT); }
+    }
+    const row = rowOf(loc);
+    if (loc < 0) { throw osError(INVALID_ARGUMENT); }
+    let values = Vec.withCapacity<Value>(selected.length);
+    let amount = 256 + 256 * selected.length;
+    if (segmentOf(loc) === 0) {
+        if (row >= self.delta.rows) { throw osError(INVALID_ARGUMENT); }
+    } else {
+        const found = self.positions.get(segmentOf(loc));
+        if (found === undefined || row >= self.segments[found].rows) { throw osError(INVALID_ARGUMENT); }
+    }
+    // The grant is taken once, for the row's size: each value is bounded by maxBytes before it is read. A grant that grew
+    // with each value was three ledger writes per column of a point read.
+    for (const column of selected) {
+        let value: Value = { kind: "null" };
+        if (segmentOf(loc) === 0) {
+            // The value is read where its size was found: deltaValue found the page and the builder again.
+            let extra: i64 = 0;
+            const b = self.delta.pages[row / DELTA_PAGE].builders[column];
+            const matched = b.ty;
+            switch (matched.kind) {
+                case "blob": {
+                    extra = b.blobOffsets[row % DELTA_PAGE + 1] - b.blobOffsets[row % DELTA_PAGE]; break;
+                }
+                case "vector": { const dim = matched.dim; extra = dim * 4; break; }
+                // A text value shares the dictionary's string: valueWireSize bounds it below.
+                case "text": { break; }
+                case "int": { break; }
+                case "float": { break; }
+                case "boolean": { break; }
+                case "decimal": { break; }
+                case "temporal": { break; }
+            }
+            if (extra < 0 || extra > (maxBytes - amount) / 4) { throw osError(RESOURCE_MEMORY); }
+            value = builderValue(b, row % DELTA_PAGE);
+        } else {
+            const part = self.segments[self.positions.get(segmentOf(loc))!];
+            // Only this column is read: Segment.full read every column of the segment, for each column of the row.
+            if (column < part.width()) {
+                const p = part.pointOf(column, row);
+                columnPointCredit(p.column, self.schema.columns[column].ty, p.row, maxBytes - amount);
+                value = p.column.value(p.row, self.schema.columns[column].ty);
+            } else {
+                value = self.schema.columns[column].fill;
+            }
+        }
+        // The value is the table's own, written under its schema: only its size is checked here.
+        const wire = valueWireSize(value, maxBytes - amount);
+        if (wire === undefined || wire > (maxBytes - amount) / 4) { throw osError(RESOURCE_MEMORY); }
+        amount += wire * 4;
+        values.push(value);
+    }
+    return {values: values, begin: self.beginAt(loc), end: self.endAt(loc), location: loc, bytes: amount};
+}
+export function Table.rowStoredColumnsContext(
+    self: Table, cache: mut PageCache, credits: ResourceContext, loc: i64, selected: Vec<i64>, maxBytes: i64
+): StoredRow throws IoError {
+    const read = self.rowColumns(loc, selected, maxBytes);
+    const lease = credits.reserve(read.bytes, 0);
+    return {values: read.values, begin: read.begin, end: read.end, location: loc, lease: lease};
+}
+export function Table.scanStoredContext(
+    self: Table, credits: ResourceContext, snapshot: i64
+): StoredScan throws IoError {
+    if (snapshot < 0) { throw osError(INVALID_ARGUMENT); }
+    const lease = credits.reserve(192, 0);
+    return {
+        segment: 0,
+        row: 0,
+        snapshot: snapshot,
+        ordinal: 0,
+        lease: lease,
+        closed: false,
+        held: -1,
+        columns: [],
+        heldBytes: 0
+    };
+}
+export function Table.rowStoredContext(
+    self: Table, cache: mut PageCache, credits: ResourceContext, loc: i64, maxBytes: i64
+): StoredRow throws IoError {
+    let columns: Vec<i64> = [];
+    for (const at of range(0, self.schema.columns.length)) { columns.push(at); }
+    return self.rowStoredColumnsContext(cache, credits, loc, columns, maxBytes);
+}
+/** The next row `scan` sees, segments then the delta, or none at the end. */
+export function Table.nextStoredContext(
+    self: Table, scan: mut StoredScan, cache: mut PageCache, credits: ResourceContext, maxBytes: i64
+): Option<StoredRow> throws IoError {
+    if (scan.closed) { throw osError(RESOURCE_STALE); }
+    while (true) {
+        let loc = scan.row;
+        if (scan.segment < self.segments.length) {
+            const segment = self.segments[scan.segment];
+            if (scan.row >= segment.rows) { scan.segment += 1; scan.row = 0; continue; }
+            loc = segment.id * SHIFT + scan.row;
+        }
+        else if (scan.row >= self.delta.rows) { return undefined; }
+        scan.row += 1; scan.ordinal += 1;
+        if (self.visible(loc, scan.snapshot)) {
+            return self.rowStoredContext(cache, credits, loc, maxBytes);
+        }
+    }
+}
+export function StoredScan.closeContext(self: mut StoredScan, credits: ResourceContext): bool throws IoError {
+    if (self.closed || !credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    self.closed = true;
+    return credits.release(self.lease);
+}
+function storedBlockValueCredit(value: Value, ty: Type, nullable: bool, used: i64, limit: i64): i64 throws IoError {
+    if (!value.accepts(ty) || (value.isNull() && !nullable)) { throw osError(RESOURCE_CORRUPT); }
+    const wire = valueWireSize(value, limit - used);
+    if (wire === undefined || wire > (limit - used) / 4) { throw osError(RESOURCE_MEMORY); }
+    return used + 4 * wire;
+}
+function storedBlockVectorCredit(column: Column, remaining: i64): bool throws IoError {
+    switch (column.kind) {
+        case "vector": {
+            const dim = column.dim;
+            if (dim < 0 || dim > remaining / 16) { throw osError(RESOURCE_MEMORY); } break;
+        }
+        case "int": { break; }
+        case "float": { break; }
+        case "text": { break; }
+        case "decimal": { break; }
+        case "blob": { break; }
+        case "mixed": { throw osError(RESOURCE_CORRUPT); }
+    }
+    return true;
+}
+function columnPointCredit(column: Column, ty: Type, row: i64, remaining: i64): bool throws IoError {
+    if (row < 0 || row >= column.count() || remaining < 0) { throw osError(INVALID_ARGUMENT); }
+    if (column.isNull(row)) { return true; }
+    let variable: i64 = 0;
+    switch (column.kind) {
+        case "blob": { const offsets = column.offsets; variable = offsets[row + 1] - offsets[row]; break; }
+        case "text": {
+            const codes = column.codes;
+            const dict = column.dict;
+            variable = dict.width(i64(codes[row]));
+            break;
+        }
+        case "vector": {
+            const dim = column.dim;
+            if (dim < 0 || dim > remaining / 16) { throw osError(RESOURCE_MEMORY); }
+            variable = dim * 4; break;
+        }
+        case "int": { break; }
+        case "float": { break; }
+        case "decimal": { break; }
+        case "mixed": {
+            const v = column.values;
+            const wire = valueWireSize(v[row], remaining);
+            if (wire === undefined || wire > remaining / 4) { throw osError(RESOURCE_MEMORY); } break;
+        }
+    }
+    if (variable < 0 || variable > remaining / 4) { throw osError(RESOURCE_MEMORY); }
+    return true;
+}
+/** The rows of the next block a scan reads, as columns. A segment whose rows all began by the snapshot and none
+ * ended is read without a per-row check, and every column is a slice of the segment's (one column read back from
+ * its file when it is cold): this read decoded each value into a Value and encoded it again into a new column, a
+ * credit call per value, with every column of a cold segment read back (ClickBench's COUNT(*) took 118 ms a
+ * million rows). The block is charged once, for the bytes its columns hold beyond the segment's own. */
+function Table.readResidentBlock(
+    self: Table,
+    scan: mut StoredScan,
+    selected: Vec<i64>,
+    maxRows: i64,
+    maxWorkRows: i64,
+    maxBytes: i64,
+    output: mut StoredBlock
+): bool throws IoError {
+    if (scan.segment < self.segments.length && scan.row === self.segments[scan.segment].rows) {
+        scan.segment += 1;
+        scan.row = 0;
+    }
+    if (scan.segment >= self.segments.length && scan.row >= self.delta.rows) { return false; }
+    let end = self.delta.rows;
+    let rowStart = scan.row - scan.row % DELTA_PAGE;
+    let segmentId: i64 = 0;
+    const p = scan.segment;
+    if (p < self.segments.length) {
+        end = self.segments[p].rows;
+        rowStart = 0;
+        segmentId = self.segments[p].id;
+    } else {
+        if (end > rowStart + DELTA_PAGE) { end = rowStart + DELTA_PAGE; }
+    }
+    let stop = end;
+    if (stop - scan.row > maxRows) { stop = scan.row + maxRows; }
+    const work = maxWorkRows - output.scanned;
+    if (stop - scan.row > work) { stop = scan.row + work; }
+    if (stop <= scan.row) { return true; }
+    const first = scan.row;
+    const count = stop - first;
+    if (scan.ordinal > INF - count) { throw osError(RESOURCE_MEMORY); }
+    let all = false;
+    if (segmentId !== 0) { all = self.segments[p].maxBegin <= scan.snapshot && self.minEnd[p] > scan.snapshot; }
+    let kept: Vec<u32> = [];
+    if (all) { for (const r of range(0, count)) { output.ids.push(scan.ordinal + r); } }
+    else if (segmentId !== 0) {
+        const s = self.segments[p];
+        for (const r of range(first, stop)) {
+            if (s.beginAt(r) <= scan.snapshot && scan.snapshot < self.segmentEnd(p, r)) {
+                kept.push(u64(r - rowStart));
+                output.ids.push(scan.ordinal + r - first);
+            }
+        }
+    }
+    else {
+        const page = self.delta.pages[rowStart / DELTA_PAGE];
+        for (const r of range(first, stop)) {
+            const at = r - rowStart;
+            if (page.begin[at] <= scan.snapshot && scan.snapshot < page.end[at]) {
+                kept.push(u64(at));
+                output.ids.push(scan.ordinal + r - first);
+            }
+        }
+    }
+    scan.row = stop; scan.ordinal += count; output.scanned += count;
+    let n = count; if (!all) { n = kept.length; } output.n = n;
+    if (n === 0) {
+        for (const column of selected) {
+            const ty = self.schema.columns[column].ty;
+            output.columns.push(builder(ty).finish(false));
+            output.types.push(ty);
+        }
+        return true;
+    }
+    let used = 256 + selected.length * 256 + 8 * n;
+    if (used > maxBytes) { throw osError(RESOURCE_MEMORY); }
+    for (const column of selected) {
+        const definition = self.schema.columns[column];
+        let source = builder(definition.ty).finish(false);
+        let present = false;
+        if (segmentId === 0) {
+            source = self.delta.pages[rowStart / DELTA_PAGE].builders[column].finish(false);
+            present = true;
+        }
+        else if (column < self.segments[p].width()) {
+            source = scanColumn(self.segments[p], p, column, scan);
+            present = true;
+        }
+        let made = source;
+        if (!present) {
+            let b = builder(definition.ty);
+            for (const r of range(0, n)) { b.add(definition.fill); }
+            made = b.finish(false);
+        }
+        else if (all) {
+            if (first - rowStart !== 0 || stop - rowStart !== source.count()) {
+                made = source.range(first - rowStart, stop - rowStart);
+            }
+        }
+        else { made = source.gather(kept); }
+        used += blockBytes(made); if (used > maxBytes) { throw osError(RESOURCE_MEMORY); }
+        output.columns.push(made); output.types.push(definition.ty);
+    } return true;
+}
+/** Column `column` of segment `s` (at position `p`) for a scan: a cold one is read back once while the scan reads that
+ * segment (StoredScan.held), up to a quarter of the cells' budget; past that each block reads it again. */
+function scanColumn(s: Segment, p: i64, column: i64, scan: mut StoredScan): Column throws IoError {
+    if (s.cold.length === 0) { return s.columns[column]; }
+    if (scan.held !== p) { scan.held = p; scan.columns = []; scan.heldBytes = 0; }
+    if (column < scan.columns.length) {
+        const c2 = scan.columns[column];
+        if (c2 !== undefined) { return c2; }
+    }
+    const c = s.cold[0].column(s.slot(column), s.rows); const bytes = c.footprint();
+    if (scan.heldBytes + bytes <= s.cold[0].meter.budget.load() / 4) {
+        while (scan.columns.length <= column) { scan.columns.push(undefined); }
+        scan.columns[column] = c;
+        scan.heldBytes += bytes;
+    }
+    return c;
+}
+/** The bytes a block's column holds of its own: a text column shares its segment's dictionary. */
+function blockBytes(c: Column): i64 {
+    switch (c.kind) {
+        case "text": { const codes = c.codes; const nulls = c.nulls; return 4 * codes.length + nulls.length; }
+        case "int": { break; }
+        case "float": { break; }
+        case "vector": { break; }
+        case "decimal": { break; }
+        case "blob": { break; }
+        case "mixed": { break; }
+    }
+    return c.footprint();
+}
+/** Moves SCAN past at most ROWS rows without reading their columns: the rows of whole segments that all show at its
+ * snapshot, from where it is. It stops at a segment that hides a row or at the delta, where a block read counts them. The
+ * rows it passed. A grid's window at row 50,000,000 (LIMIT 200 OFFSET 50000000) decoded every column of the rows before. */
+export function Table.skipStored(self: Table, scan: mut StoredScan, rows: i64): i64 {
+    let skipped: i64 = 0;
+    while (skipped < rows && scan.segment < self.segments.length) {
+        const p = scan.segment;
+        if (self.segments[p].maxBegin > scan.snapshot || self.minEnd[p] <= scan.snapshot) { break; }
+        let take = self.segments[p].rows - scan.row;
+        if (take > rows - skipped) { take = rows - skipped; }
+        scan.row += take; scan.ordinal += take; skipped += take;
+        if (scan.row === self.segments[p].rows) { scan.segment += 1; scan.row = 0; }
+    }
+    return skipped;
+}
+/** None means real EOF. A zero-row block means bounded invisible work and must yield. */
+export function Table.nextStoredBlockContext(
+    self: Table,
+    scan: mut StoredScan,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    selected: Vec<i64>,
+    maxRows: i64,
+    maxWorkRows: i64,
+    maxBytes: i64
+): Option<StoredBlock> throws IoError {
+    const segments = self.segments.length;
+    if (scan.closed || scan.segment < 0 || scan.segment > segments || scan.row < 0 || scan.ordinal < 0) {
+        throw osError(RESOURCE_STALE);
+    }
+    credits.resize(scan.lease, 192, 0);
+    let last = self.delta.rows;
+    if (scan.segment < segments) { last = self.segments[scan.segment].rows; }
+    if (scan.row > last) { throw osError(INVALID_ARGUMENT); }
+    if (
+        maxRows <= 0
+            || maxRows > 4294967295
+            || maxWorkRows <= 0
+            || maxBytes < 256
+            || selected.length > (maxBytes - 256) / 256
+            || maxRows > (maxBytes - 256) / 16
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    for (const column of selected) {
+        if (column < 0 || column >= self.schema.columns.length) { throw osError(INVALID_ARGUMENT); }
+    }
+    // A block whose rows do not fit the byte credit is read again with half the rows: a scan streams
+    // under its credit, and only one row that does not fit refuses (wide rows refused count(*)).
+    let rows = maxRows;
+    while (true) {
+        const lease = credits.reserve(maxBytes, 0);
+        let block: StoredBlock = {columns: [], types: [], ids: [], n: 0, scanned: 0, leases: [lease], closed: false};
+        let next = scan;
+        let present: bool;
+        try { present = self.readResidentBlock(next, selected, rows, maxWorkRows, maxBytes, block); } catch (error) {
+            try { block.closeContext(credits); } catch {}
+            if (error.code === RESOURCE_MEMORY && rows > 1) { rows = rows / 2; continue; }
+            throw error;
+        }
+        scan = next;
+        if (!present) { block.closeContext(credits); return undefined; }
+        return block;
+    }
+}
+/** Projection and full-row point reads share the same key/MVCC admission. Key columns
+ * are decoded once for attestation; unrelated schema payloads remain on disk. */
+export function Table.getStoredColumnsContext(
+    self: Table,
+    key: Value,
+    snapshot: i64,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    columns: Vec<i64>,
+    maxBytes: i64
+): Option<StoredRow> throws IoError {
+    if (snapshot < 0 || maxBytes < 256 || columns.length > maxBytes / 256) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    for (const column of columns) {
+        if (column < 0 || column >= self.schema.columns.length) { throw osError(INVALID_ARGUMENT); }
+    }
+    const located = self.find(key, snapshot);
+    if (located < 0) { return undefined; }
+    const found = Option.some<i64>(located);
+    let selected = columns;
+    let keyAt: Vec<i64> = [];
+    for (const column of self.schema.keys) {
+        let index: i64 = -1;
+        for (const at of range(0, selected.length)) { if (selected[at] === column) { index = at; break; } }
+        if (index < 0) { index = selected.length; selected.push(column); }
+        keyAt.push(index);
+    }
+    let latest = self.rowStoredColumnsContext(cache, credits, found!, selected, maxBytes);
+    let keys: Vec<Value> = [];
+    for (const at of keyAt) { keys.push(latest.values[at]); }
+    if (compareValues(keyValue(keys), key) !== 0) {
+        try { latest.closeContext(credits); } catch {}
+        throw osError(RESOURCE_CORRUPT);
+    }
+    if (latest.begin <= snapshot && snapshot < latest.end) {
+        let output: Vec<Value> = [];
+        for (const at of range(0, columns.length)) { output.push(latest.values[at]); }
+        latest.values = output;
+        return latest;
+    }
+    const older = latest.begin > snapshot;
+    latest.closeContext(credits);
+    if (!older) { return undefined; }
+    throw osError(RESOURCE_CORRUPT);
+}

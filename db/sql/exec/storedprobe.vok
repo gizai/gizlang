@@ -1,0 +1,333 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The stored executor: sorted inputs and key probes.
+import {Value, keyValue, orderValues} from "@vok/model/value";
+import {builder} from "@vok/model/core/column";
+import {Engine, Tx, indexKeyCredit, StorageContext} from "../../core/engine.vok";
+import {DbError, dbError, ioError} from "@vok/model/error";
+import {StoredRow} from "../../core/table.vok";
+import {truth} from "@vok/model/sql/types/types";
+import {evalRow, node, overdue, preparedRowContext} from "./vm.vok";
+import {Batch, cell, FinitePoll} from "@vok/model/sql/batch";
+import {Rel, out, types, LEFT} from "./plan.vok";
+import {
+    beginDiskStatementSortInputContext,
+    diskSortInputRows,
+    finishDiskSortInputContext,
+    pushDiskSortInputContext
+} from "./finite.vok";
+import {keyValuesOf} from "./scan.vok";
+import {ExecutionBudget, batchOfValues, chargedBatch, recordOperator} from "./execenv.vok";
+import * as Memory from "vok/memory";
+import {probeOf, mirrored} from "./optimize.vok";
+import {ResourceContext} from "@vok/storage/disk";
+import {joinNeed, markColumns} from "./pipeline.vok";
+import {
+    STORED_PROBE,
+    indexRowBytes,
+    STORED_SORT_PAGE_ROWS,
+    STORED_SORT_PAGE_BYTES,
+    StoredQuery,
+    sortedNode,
+    neededColumns
+} from "./stored.vok";
+
+/** Whether sort node AT feeds a window or an ASOF join, which read its rows' Value keys (finite.vok orderedSort). */
+function StoredQuery.sortedInput(self: StoredQuery, at: i64): bool {
+    for (const n of self.nodes) {
+        if (sortedNode(n.kind)) { for (const kid of n.kids) { if (kid === at) { return true; } } }
+    }
+    return false;
+}
+export function StoredQuery.sortReady(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    if (self.state[at].sorts.length === 1) { return FinitePoll.done(); }
+    let context = self.issuer.context(storage);
+    const node = self.nodes[at];
+    const budget = node.budget;
+    let pageRows = STORED_SORT_PAGE_ROWS;
+    for (const cap of [budget.stateRows, budget.outputRows, budget.workRows]) {
+        if (pageRows > cap) { pageRows = cap; }
+    }
+    if (self.state[at].builders.length === 0) {
+        let bytes = STORED_SORT_PAGE_BYTES; if (bytes > budget.stateBytes / 64) { bytes = budget.stateBytes / 64; }
+        self.state[at].builders = [
+            beginDiskStatementSortInputContext(
+                self.ctx!,
+                node.plan,
+                context,
+                budget,
+                pageRows,
+                bytes,
+                node.asof,
+                self.sortedInput(at),
+                e.grantHold()
+            )
+        ];
+    }
+    // The sort takes input batches its row and key carriers leave room for (exec.vok diskSortInputRows).
+    let inputRows = rowCredit;
+    const fit = diskSortInputRows(node.plan, budget);
+    if (inputRows > fit) { inputRows = fit; }
+    if (inputRows > pageRows) { inputRows = pageRows; }
+    const status = self.step(node.kids[0], e, tx, storage, inputRows, byteCredit);
+    // The builder leaves builders while it takes a batch: a copy that builders shared copied every row the sort had
+    // buffered at the first push of each batch (ClickBench Q16 over 10M rows ran for minutes there).
+    let builder = self.state[at].builders[0]; self.state[at].builders = []; switch (status.kind) {
+        case "batch": {
+            const batch = status.batch;
+            try { pushDiskSortInputContext(builder, context, batch); } finally { self.state[at].builders = [builder]; }
+            break;
+        }
+        case "done": {
+            try { self.state[at].sorts = [finishDiskSortInputContext(builder, context)]; } finally {
+                self.state[at].builders = [builder];
+            }
+            self.state[at].builders = [];
+            return FinitePoll.done();
+        }
+        case "blocked": {
+            const rows = status.rows; const bytes = status.bytes;
+            self.state[at].builders = [builder];
+            return FinitePoll.blocked(rows, bytes);
+        }
+        case "yield": { self.state[at].builders = [builder]; break; }
+    } return FinitePoll.yield();
+}
+/** A primary-key probe join: each batch of the driving side (the child) probes the other table
+ * (side keyPrefix) once a row, so that table is neither scanned nor sorted. Joined rows wait in
+ * probed[at] until the caller's credit takes them. */
+export function StoredQuery.probeStep(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    const node = self.nodes[at];
+    if (self.state[at].probed.length === 0) {
+        const child = self.step(node.kids[0], e, tx, storage, rowCredit, byteCredit);
+        switch (child.kind) {
+            case "batch": {
+                const batch = child.batch;
+                self.state[at].probed = self.probeBatch(at, e, tx, storage, batch);
+                break;
+            }
+            case "done": { return child; }
+            case "blocked": { return child; }
+            case "yield": { return child; }
+        }
+        if (self.state[at].probed.length === 0) { return FinitePoll.yield(); }
+    }
+    const rows = self.state[at].probed;
+    const hint = types(node.plan);
+    let count = rows.length;
+    if (count > rowCredit) { count = rowCredit; }
+    let batch = batchOfValues(rows.slice(0, count), node.plan.out.length, hint);
+    while (count > 1 && chargedBatch(batch) > byteCredit) {
+        count = count / 2;
+        batch = batchOfValues(rows.slice(0, count), node.plan.out.length, hint);
+    }
+    const cost = chargedBatch(batch); if (cost > byteCredit) { return FinitePoll.blocked(1, cost); }
+    self.state[at].probed = rows.slice(count, rows.length); return FinitePoll.batch(batch);
+}
+function StoredQuery.probeBatch(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, batch: Batch
+): Vec<Vec<Value>> throws DbError {
+    const node = self.nodes[at];
+    const r = node.plan;
+    const side = node.keyPrefix;
+    const probed = r.kids[side];
+    let normal = r;
+    if (side === 0) { normal = mirrored(r); }
+    const schema = e.schemaIn(tx, probed.table)!;
+    const p = probeOf(schema, normal);
+    if (p === undefined) { throw dbError({ kind: "internal" }, "probe join lost its key"); }
+    const probe = p;
+    const keyColumns = probe.index < 0 ? schema.keys : schema.indexes[probe.index].columns.slice(0, probe.keys.length);
+    // The probed columns a probe reads (STORED_PROBE needs), at PLACE among probed.cols; a row is widened back.
+    const readCols = neededColumns(probed.cols, self.state[at].needs);
+    let place: Vec<i64> = [];
+    for (const i of range(0, probed.cols.length)) {
+        if (readCols.length === probed.cols.length || self.state[at].needs[i]) { place.push(i); }
+    }
+    const ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+    let context = self.issuer.context(storage);
+    let out: Vec<Vec<Value>> = [];
+    let found: i64 = 0;
+    let probes: i64 = 0;
+    let drivings: Vec<Vec<Value>> = []; let keys: Vec<Option<Vec<Value>>> = []; let listed: Vec<Vec<Value>> = [];
+    for (const row of range(0, batch.n)) {
+        overdue(ctx.deadline);
+        let driving: Vec<Value> = [];
+        for (const c of range(0, batch.cols.length)) { driving.push(cell(batch, c, row)); }
+        const key = keyValuesOf(schema, keyColumns, probe.keys, driving, ctx);
+        if (key !== undefined) { listed.push(key); }
+        drivings.push(driving); keys.push(key);
+    }
+    // By an index, the batch's keys are read with one cursor and its rows found again by their key's columns.
+    let at2: Vec<i64> = [];
+    let byKey = new Map<bytes, Vec<Vec<Value>>>();
+    if (probe.index >= 0) {
+        for (const column of keyColumns) {
+            let position: i64 = -1;
+            for (const i of range(0, readCols.length)) { if (readCols[i] === column) { position = i; } }
+            at2.push(position);
+        }
+        if (listed.length > 0) {
+            byKey = self.indexRows(
+                e, tx, context, node.budget, probed.table, readCols, schema.indexes[probe.index].name, listed, at2
+            );
+        }
+    }
+    for (const row of range(0, drivings.length)) {
+        const driving = drivings[row];
+        const key = keys[row];
+        // The probed table's rows of this key: one by the primary key, any number by an index.
+        let rows: Vec<Vec<Value>> = [];
+        if (key !== undefined) {
+            self.nodes[at].workRows += 1;
+            probes += 1;
+            if (probe.index < 0) {
+                let pinned = tx;
+                let cache = Memory.take(self.pages(storage));
+                let selected: Option<StoredRow> = undefined;
+                try {
+                    selected = e.getColumnsContext(
+                        pinned, probed.table, keyValue(key), cache, context, readCols, node.budget.stateBytes / 8
+                    );
+                } finally { Memory.store(self.cache!, cache); }
+                if (selected !== undefined) {
+                    let held = selected;
+                    rows.push(held.values);
+                    held.closeContext(context).mapErr(ioError);
+                }
+            } else {
+                const hit = byKey.get(orderValues(probeKey(key, at2, [])));
+                if (hit !== undefined) { rows = hit; }
+            }
+        }
+        let matched = false;
+        for (const read of rows) {
+            const values = widenedRow(read, place, probed.out.length);
+            let pair = driving;
+            for (const v of values) { pair.push(v); }
+            if (side === 0) { pair = values; for (const v of driving) { pair.push(v); } }
+            let passes = true;
+            for (const x of probed.pred) { if (truth(evalRow(x, values, ctx)) !== 1) { passes = false; } }
+            if (passes) { found += 1; }
+            for (const x of r.pred) { if (passes && truth(evalRow(x, pair, ctx)) !== 1) { passes = false; } }
+            if (passes) { out.push(pair); matched = true; }
+        }
+        if (!matched && r.kind === LEFT) {
+            let pair = driving;
+            for (const o of probed.out) { pair.push({ kind: "null" }); }
+            out.push(pair);
+        }
+    }
+    // EXPLAIN ANALYZE shows the probed table as read: the rows its probes found and one work row a probe.
+    if (self.trace !== undefined && probed.profile >= 0) {
+        recordOperator(
+            self.trace!,
+            probed.profile,
+            {
+                rows: found,
+                calls: 1,
+                milliseconds: undefined,
+                workRows: probes,
+                kernelCalls: undefined,
+                polls: 1,
+                spillReadBytes: undefined,
+                spillWrittenBytes: undefined,
+                passes: 0,
+                stateBytes: 0,
+                cancelled: false
+            }
+        );
+    }
+    return out;
+}
+/** The key of a probe by an index: the values of KEY at the index columns that AT finds among a probed row's columns
+ * (VALUES, a row; else KEY itself). A column a constant fixes and the row does not read is the same in every row. */
+function probeKey(key: Vec<Value>, at: Vec<i64>, values: Vec<Value>): Vec<Value> {
+    let out: Vec<Value> = [];
+    for (const i of range(0, at.length)) {
+        if (at[i] < 0 || i >= key.length) { continue; }
+        out.push(values.length > 0 ? values[at[i]] : key[i]);
+    }
+    return out;
+}
+/** The rows of TABLE's index NAME that hold one of KEYS, as its columns COLS, the transaction's own rows merged
+ * in, by their key (probeKey over AT): a probe join by an index reads a batch's keys with one cursor, as many keys a cursor
+ * as its state holds. A cursor a key took 20 us a key (2026-11-07). */
+function StoredQuery.indexRows(
+    self: StoredQuery, e: Engine, tx: Tx, context: ResourceContext, budget: ExecutionBudget, table: string, cols: Vec<i64>, name: string,
+    keys: Vec<Vec<Value>>, at: Vec<i64>
+): Map<bytes, Vec<Vec<Value>>> throws DbError {
+    // Each key a span: the cursor's metadata holds about 128 bytes and four times its key's bytes twice (Engine.buildIndexCursor).
+    let distinct: Vec<Vec<Value>> = []; let seen = new Map<bytes, bool>(); let longest: i64 = 0;
+    for (const key of keys) {
+        const k = orderValues(key);
+        if (seen.has(k)) { continue; }
+        seen.set(k, true); distinct.push(key);
+        if (k.length > longest) { longest = k.length; }
+    }
+    const keyCredit = indexKeyCredit(budget.stateBytes);
+    let each = (budget.stateBytes / 4 - 8192 - keyCredit * 8 - 320 * cols.length) / (136 + 8 * longest);
+    if (each > budget.stateBytes / 1024) { each = budget.stateBytes / 1024; }
+    if (each < 1) { each = 1; }
+    let rows = new Map<bytes, Vec<Vec<Value>>>();
+    let pinned = tx;
+    let from: i64 = 0;
+    while (from < distinct.length) {
+        let to = from + each; if (to > distinct.length) { to = distinct.length; }
+        let scan = e.lookupTxContext(
+            pinned, table, name, distinct.slice(from, to), context, cols, keyCredit, budget.stateBytes
+        );
+        let failure: Option<DbError> = undefined;
+        try {
+            let done = false;
+            while (!done) {
+                let polled = e.nextTxIndexContext(
+                    pinned, scan, context, budget.workRows, indexRowBytes(budget), budget.workRows
+                );
+                for (const row of polled.rows) {
+                    const k = orderValues(probeKey(distinct[from], at, row.values));
+                    rows.push(k, row.values);
+                }
+                done = polled.done;
+                polled.closeContext(context);
+            }
+        } catch (error) { failure = error; }
+        scan.closeContext(context);
+        if (failure !== undefined) { throw failure; }
+        from = to;
+    }
+    return rows;
+}
+/** A probe join's node: its probed side reads only the columns the consumer, keys and conditions use (joinNeed and its
+ * own conditions). Reading every column made Column.value a third of a probe (2026-11-07). */
+export function StoredQuery.probeNode(
+    self: mut StoredQuery, r: Rel, child: i64, side: i64, need: Vec<bool>
+): i64 throws DbError {
+    const at = self.node(STORED_PROBE, r, [child], false, side);
+    let read = joinNeed(r, need, side);
+    if (read.length === r.kids[side].out.length) {
+        for (const x of r.kids[side].pred) { markColumns(x, read); }
+        self.state[at].needs = read;
+    }
+    return at;
+}
+/** VALUES of the columns COLS[i] for i in PLACE, widened to WIDTH with null where nothing reads. */
+function widenedRow(values: Vec<Value>, place: Vec<i64>, width: i64): Vec<Value> {
+    if (place.length === width) { return values; }
+    let out: Vec<Value> = [];
+    for (const i of range(0, width)) { out.push({ kind: "null" }); }
+    for (const i of range(0, place.length)) { out[place[i]] = values[i]; }
+    return out;
+}
+// Hash tables are the statement's resident state (a sort spills in pages of its own): a resident plan takes what the hash
+// nodes leave of half of it.
+export function StoredQuery.hashFits(self: mut StoredQuery, bytes: i64): bool {
+    if (bytes > self.budget.stateBytes / 2 - self.hashPlanned) { return false; }
+    self.hashPlanned += bytes;
+    return true;
+}

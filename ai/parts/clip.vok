@@ -1,0 +1,606 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/clip: frames on the host, as giz's image and video workflows prepare and blend them (ComfyUI's graphs): resizes
+// as ComfyUI's (PIL's Lanczos on bytes, torch's area, bilinear, bicubic and nearest-exact), the outpaint pad, the
+// green composite, mask dilation, edges and a Laplacian pyramid blend (kornia's). A clip keeps bytes, so 481 frames of
+// 1920 x 1088 take 3 GB; each frame works in F32 on its own, the frames in parallel (the blend's pyramids on a GPU).
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as Image from "vok/image";
+import * as TensorCore from "../tensor/core.vok";
+import {F32, Tensor, placed} from "../tensor/core.vok";
+import {blocks256} from "../tensor/gpu.vok";
+import {Lazy, lazy} from "../tensor/lazy.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import * as Resize from "../netops/resize.vok";
+import {Taps} from "../netops/resize.vok";
+
+/** n frames of c planes of h x w bytes (RGB: c = 3; a mask: c = 1, 255 is 1). */
+export type Clip = { c: i64; h: i64; w: i64; frames: Vec<bytes>; };
+/** Plane p of the green ComfyUI paints where a mask is set (LTXVInpaintPreprocess: 102, 255, 0). */
+function green(p: i64): f64 { return p === 0 ? 102.0 / 255.0 : (p === 1 ? 1 : 0); }
+/** Value v (0 to 1) as a byte, rounded. */
+function byteOf(v: f64): u64 { return u64(Math.rint(Math.min(255, Math.max(0, v * 255)))); }
+/** A frame's planes as F32 in [0, 1]. */
+function valuesOf(frame: bytes): Vec<f32> {
+    let v: Vec<f32> = new Array(frame.length).fill(0.0);
+    for (const i of range(0, frame.length)) { v[i] = f64(frame[i]) / 255; }
+    return v;
+}
+function bytesOf(v: Vec<f32>): bytes {
+    let b: bytes = new Array(v.length).fill(0u);
+    for (const i of range(0, v.length)) { b[i] = byteOf(f64(v[i])); }
+    return b;
+}
+/** The frames of RGB images (interleaved bytes) as a clip. */
+export function clipOf(images: Vec<Image.Image>): Clip {
+    const w = images[0].width; const h = images[0].height;
+    let frames: Vec<bytes> = [];
+    for (const image of images) {
+        let b: bytes = new Array(3 * h * w).fill(0u); const c = image.channels;
+        for (const at of range(0, h * w)) {
+            for (const k of range(0, 3)) { b[k * h * w + at] = image.pixels[at * c + Math.minI64(k, c - 1)]; }
+        }
+        frames.push(b);
+    }
+    return { c: 3, h: h, w: w, frames: frames };
+}
+/** A clip of frames of c planes of h x w bytes each. */
+export function clipOfBytes(c: i64, h: i64, w: i64, frames: Vec<bytes>): Clip {
+    return { c: c, h: h, w: w, frames: frames };
+}
+/** A clip of interleaved RGB frames (ffmpeg's rgb24) of h x w. */
+export function clipOfRgb(h: i64, w: i64, frames: Vec<bytes>): Clip {
+    const n = h * w;
+    const planar = Task.parallel(frames.length, (i: i64): bytes => {
+        let b: bytes = new Array(3 * n).fill(0u);
+        for (const at of range(0, n)) { for (const k of range(0, 3)) { b[k * n + at] = frames[i][3 * at + k]; } }
+        return b;
+    });
+    return { c: 3, h: h, w: w, frames: planar };
+}
+/** The frames as RGB images (interleaved bytes). */
+export function Clip.images(self: Clip): Vec<Image.Image> {
+    const n = self.h * self.w; let out: Vec<Image.Image> = [];
+    for (const f of self.frames) {
+        let px: bytes = new Array(3 * n).fill(0u);
+        for (const at of range(0, n)) {
+            for (const k of range(0, 3)) { px[3 * at + k] = f[Math.minI64(k, self.c - 1) * n + at]; }
+        }
+        out.push({ width: self.w, height: self.h, channels: 3, pixels: px });
+    }
+    return out;
+}
+/** One plane of the clip's red values: a mask video as ComfyUI's ImageToMask (channel red) reads it. */
+export function Clip.red(self: Clip): Clip {
+    let frames: Vec<bytes> = [];
+    for (const f of self.frames) { frames.push(f.slice(0, self.h * self.w)); }
+    return { c: 1, h: self.h, w: self.w, frames: frames };
+}
+/** x in [0, 1] rounded to a byte's value. */
+function rounded8(x: f64): f64 { return Math.min(255, Math.max(0, Math.rint(x * 255))) / 255; }
+/** Index i of n mirrored at the edges (torch's reflect: the edge not repeated). */
+function mirrored(i: i64, n: i64): i64 { let j = i < 0 ? -i : i; if (j >= n) { j = 2 * n - 2 - j; } return j; }
+function tapsOf(from: i64, to: i64, mode: string): Taps {
+    // The antialiased filters, normalized (Resize.filterTaps): PIL's Lanczos (support 3), torch's antialiased
+    // bicubic and PIL's (a = -0.5, support 2), PIL's BILINEAR, a triangle (support 1).
+    if (mode === "lanczos") { return Resize.filterTaps(from, to, 3, (t): f64 => Math.fabs(t) < 3 ? Math.sinc(t) * Math.sinc(t / 3) : 0); }
+    if (mode === "bicubic") { return Resize.filterTaps(from, to, 2, (t): f64 => Resize.cubicKernel(t, -0.5)); }
+    if (mode === "triangle") { return Resize.triangleTaps(from, to); }
+    if (mode === "area") { return Resize.adaptiveTaps(from, to); }
+    if (mode === "bilinear") { return Resize.linearTaps(from, to); }
+    return Resize.nearestExactTaps(from, to);
+}
+/** One frame (c planes of h x w, values in [0, 1]) resized to oh x ow by mode: width first, then height (PIL's order;
+ * Lanczos rounds to bytes after each pass and on its input, as ComfyUI's lanczos goes through 8-bit images). */
+function resizedFrame(
+    v: Vec<f32>, c: i64, h: i64, w: i64, oh: i64, ow: i64, mode: string, tx: Taps, ty: Taps
+): Vec<f32> {
+    const bytesOnly = mode === "lanczos";
+    let mid: Vec<f32> = new Array(c * h * ow).fill(0.0);
+    for (const p of range(0, c * h)) {
+        for (const x of range(0, ow)) {
+            let sum = 0.0; const ws = tx.weights[x]; const f = tx.first[x];
+            for (const k of range(0, ws.length)) {
+                // ComfyUI's 8-bit input: values times 255, cut (not rounded).
+                const s = bytesOnly ? Math.trunc(Math.min(1, Math.max(0, f64(v[p * w + f + k]))) * 255) / 255
+                : f64(v[p * w + f + k]);
+                sum += ws[k] * s;
+            }
+            mid[p * ow + x] = bytesOnly ? rounded8(sum) : sum;
+        }
+    }
+    let out: Vec<f32> = new Array(c * oh * ow).fill(0.0);
+    for (const ch of range(0, c)) {
+        for (const y of range(0, oh)) {
+            const ws = ty.weights[y]; const f = ty.first[y];
+            for (const x of range(0, ow)) {
+                let sum = 0.0;
+                for (const k of range(0, ws.length)) { sum += ws[k] * f64(mid[(ch * h + f + k) * ow + x]); }
+                out[(ch * oh + y) * ow + x] = bytesOnly ? rounded8(sum) : sum;
+            }
+        }
+    }
+    return out;
+}
+/** Planes v (c of h x w, F32) resized to oh x ow by mode ("bicubic", "area", "bilinear", "nearest"; "lanczos" goes
+ * through bytes; "triangle" is PIL's antialiased BILINEAR) as F32: torch's interpolate of float pictures. */
+export function resizedValues(v: Vec<f32>, c: i64, h: i64, w: i64, oh: i64, ow: i64, mode: string): Vec<f32> {
+    if (oh === h && ow === w) { return v; }
+    return resizedFrame(v, c, h, w, oh, ow, mode, tapsOf(w, ow, mode), tapsOf(h, oh, mode));
+}
+/** The first frame's planes, rows y0 .. y0 + h and columns x0 .. x0 + w, as F32 in [0, 1]. */
+export function Clip.window(self: Clip, y0: i64, x0: i64, h: i64, w: i64): Vec<f32> {
+    let v: Vec<f32> = new Array(self.c * h * w).fill(0.0); const f = self.frames[0];
+    for (const p of range(0, self.c)) {
+        for (const y of range(0, h)) {
+            for (const x of range(0, w)) {
+                v[(p * h + y) * w + x] = f64(f[(p * self.h + y + y0) * self.w + x + x0]) / 255;
+            }
+        }
+    }
+    return v;
+}
+/** The clip resized to oh x ow by mode ("lanczos", "area", "bilinear", "nearest"), its center cut first to the new
+ * aspect when `crop` (ComfyUI's common_upscale). */
+export function Clip.scaled(self: Clip, oh: i64, ow: i64, mode: string, crop: bool): Clip {
+    let x0: i64 = 0; let y0: i64 = 0;
+    if (crop) { const margins = Resize.centerCrop(self.w, self.h, ow, oh); x0 = margins.x; y0 = margins.y; }
+    const ch = self.h - 2 * y0; const cw = self.w - 2 * x0;
+    if (ch === oh && cw === ow && x0 === 0 && y0 === 0) { return self; }
+    const tx = tapsOf(cw, ow, mode); const ty = tapsOf(ch, oh, mode);
+    // The parallel body may not read a let (a captured let is shared state): consts only.
+    const c = self.c; const h = self.h; const w = self.w; const src = self.frames; const ox = x0; const oy = y0;
+    const frames = Task.parallel(src.length, (i: i64): bytes => {
+        const all = valuesOf(src[i]);
+        let v: Vec<f32> = new Array(c * ch * cw).fill(0.0);
+        for (const p of range(0, c)) {
+            for (const y of range(0, ch)) {
+                for (const x of range(0, cw)) { v[(p * ch + y) * cw + x] = all[(p * h + y + oy) * w + x + ox]; }
+            }
+        }
+        return bytesOf(resizedFrame(v, c, ch, cw, oh, ow, mode, tx, ty));
+    });
+    return { c: c, h: oh, w: ow, frames: frames };
+}
+/** ComfyUI's "scale shorter dimension" to `side` (the other side rounded half to even). */
+export function Clip.shorter(self: Clip, side: i64, mode: string): Clip {
+    if (self.h < self.w) {
+        return self.scaled(side, i64(Math.rint(f64(self.w) / f64(self.h) * f64(side))), mode, false);
+    }
+    if (self.w < self.h) {
+        return self.scaled(i64(Math.rint(f64(self.h) / f64(self.w) * f64(side))), side, mode, false);
+    }
+    return self.scaled(side, side, mode, false);
+}
+/** ComfyUI's "scale to multiple": the largest multiple of `k` each side, covered by a resize, then cut at the
+ * center. */
+export function Clip.toMultiple(self: Clip, k: i64, mode: string): Clip {
+    const tw = self.w / k * k; const th = self.h / k * k;
+    if (tw === 0 || th === 0 || (tw === self.w && th === self.h)) { return self; }
+    const sw = f64(tw) / f64(self.w); const sh = f64(th) / f64(self.h);
+    let w = tw; let h = th;
+    if (sw >= sh) { h = Math.maxI64(th, i64(Math.ceil(f64(self.h) * sw))); }
+    else { w = Math.maxI64(tw, i64(Math.ceil(f64(self.w) * sh))); }
+    const r = self.scaled(h, w, mode, false);
+    const x0 = (w - tw) / 2; const y0 = (h - th) / 2;
+    return r.cut(y0, x0, th, tw);
+}
+/** The region th x tw from row y0, column x0 of each frame. */
+function Clip.cut(self: Clip, y0: i64, x0: i64, th: i64, tw: i64): Clip {
+    let frames: Vec<bytes> = [];
+    for (const f of self.frames) {
+        let b: bytes = new Array(self.c * th * tw).fill(0u);
+        for (const p of range(0, self.c)) {
+            for (const y of range(0, th)) {
+                for (const x of range(0, tw)) { b[(p * th + y) * tw + x] = f[(p * self.h + y + y0) * self.w + x + x0]; }
+            }
+        }
+        frames.push(b);
+    }
+    return { c: self.c, h: th, w: tw, frames: frames };
+}
+/** ComfyUI's ImagePadForOutpaintTargetSize (nearest-exact, no feathering): the frames shrunk to fit width x height if
+ * larger, centered on gray 0.5; and the mask, 1 in the padding. [frames, mask]. */
+export function Clip.padded(self: Clip, width: i64, height: i64): Vec<Clip> {
+    const k = Math.min(f64(width) / f64(self.w), f64(height) / f64(self.h));
+    const inner = k < 1 ? self.scaled(i64(f64(self.h) * k), i64(f64(self.w) * k), "nearest", false) : self;
+    const top = Math.maxI64(0, (height - inner.h) / 2); const left = Math.maxI64(0, (width - inner.w) / 2);
+    let frames: Vec<bytes> = []; let masks: Vec<bytes> = [];
+    let mask: bytes = new Array(height * width).fill(255u);
+    for (const y of range(0, inner.h)) {
+        for (const x of range(0, inner.w)) { mask[(y + top) * width + x + left] = 0u; }
+    }
+    for (const f of inner.frames) {
+        let b: bytes = new Array(3 * height * width).fill(128u);
+        for (const p of range(0, 3)) {
+            for (const y of range(0, inner.h)) {
+                for (const x of range(0, inner.w)) {
+                    b[(p * height + y + top) * width + x + left] = f[(p * inner.h + y) * inner.w + x];
+                }
+            }
+        }
+        frames.push(b); masks.push(mask);
+    }
+    return [{ c: 3, h: height, w: width, frames: frames }, { c: 1, h: height, w: width, frames: masks }];
+}
+/** The frames painted green where `mask` is set (LTXVInpaintPreprocess), the shorter of the two clips long. */
+export function Clip.green(self: Clip, mask: Clip): Clip {
+    const n = Math.minI64(self.frames.length, mask.frames.length); const hw = self.h * self.w;
+    const src = self.frames; const ms = mask.frames;
+    const frames = Task.parallel(n, (i: i64): bytes => {
+        let b: bytes = new Array(3 * hw).fill(0u);
+        for (const p of range(0, 3)) {
+            for (const at of range(0, hw)) {
+                const m = f64(ms[i][at]) / 255;
+                b[p * hw + at] = byteOf(f64(src[i][p * hw + at]) / 255 * (1 - m) + green(p) * m);
+            }
+        }
+        return b;
+    });
+    return { c: 3, h: self.h, w: self.w, frames: frames };
+}
+/** A mask's frames dilated by `radius` pixels (max over the square around each) and cut at 0.5 (LTXVDilateVideoMask
+ * without time). */
+export function Clip.dilated(self: Clip, radius: i64): Clip {
+    const h = self.h; const w = self.w; const src = self.frames;
+    const frames = Task.parallel(src.length, (i: i64): bytes => {
+        let rows: bytes = new Array(h * w).fill(0u); let line: bytes = new Array(Math.maxI64(h, w)).fill(0u);
+        for (const y of range(0, h)) {
+            for (const x of range(0, w)) { line[x] = src[i][y * w + x]; }
+            const m = windowMax(line, w, radius);
+            for (const x of range(0, w)) { rows[y * w + x] = m[x]; }
+        }
+        let b: bytes = new Array(h * w).fill(0u);
+        for (const x of range(0, w)) {
+            for (const y of range(0, h)) { line[y] = rows[y * w + x]; }
+            const m = windowMax(line, h, radius);
+            for (const y of range(0, h)) { b[y * w + x] = m[y] > 127u ? 255u : 0u; }
+        }
+        return b;
+    });
+    return { c: 1, h: h, w: w, frames: frames };
+}
+/** The max of v[i - r .. i + r] (cut to 0 .. n) for each i < n, in 3 steps an entry (van Herk): v padded r zeros each
+ * side, in blocks of 2 r + 1, a window is the suffix max of the block it starts in and the prefix max of the next. */
+function windowMax(v: bytes, n: i64, r: i64): bytes {
+    const s = 2 * r + 1; const p = n + 2 * r; const blocks = (p + s - 1) / s; const len = blocks * s;
+    let pre: bytes = new Array(len).fill(0u); let suf: bytes = new Array(len).fill(0u);
+    for (const i of range(0, len)) {
+        const x = i >= r && i < r + n ? v[i - r] : 0u;
+        pre[i] = i % s === 0 || x > pre[i - 1] ? x : pre[i - 1];
+    }
+    for (let i = len - 1; i >= 0; i -= 1) {
+        const x = i >= r && i < r + n ? v[i - r] : 0u;
+        suf[i] = i % s === s - 1 || x > suf[i + 1] ? x : suf[i + 1];
+    }
+    let out: bytes = new Array(n).fill(0u);
+    for (const i of range(0, n)) { out[i] = suf[i] > pre[i + 2 * r] ? suf[i] : pre[i + 2 * r]; }
+    return out;
+}
+/** Frames at .. at + m as [m, 3, h, w] F32 in [-1, 1] (VideoEncoder.encodeFrom). */
+export function Clip.pixels(self: Clip, at: i64, m: i64): Tensor {
+    let lut: Vec<f32> = new Array(256).fill(0.0);
+    for (const b of range(0, 256)) { lut[b] = Math.roundF32(2 * f64(b) / 255 - 1); }
+    return TensorCore.fromData([m, 3, self.h, self.w], self.looked(at, m, lut));
+}
+/** The frames as F32 [n, 3, h, w] values in [0, 1] on `gpu`, frames at .. at + m. */
+export function Clip.on(self: Clip, gpu: Gpu, at: i64, m: i64): Tensor {
+    let lut: Vec<f32> = new Array(256).fill(0.0);
+    for (const b of range(0, 256)) { lut[b] = f64(b) / 255; }
+    return TensorCore.fromData([m, 3, self.h, self.w], self.looked(at, m, lut)).on(gpu);
+}
+/** Frames at .. at + m, each byte as lut[byte]. */
+function Clip.looked(self: Clip, at: i64, m: i64, lut: Vec<f32>): Vec<f32> {
+    const n = self.c * self.h * self.w;
+    let v: Vec<f32> = new Array(m * n).fill(0.0);
+    for (const i of range(0, m)) {
+        const f = self.frames[at + i];
+        for (const j of range(0, n)) { v[i * n + j] = lut[i64(f[j])]; }
+    }
+    return v;
+}
+
+/** The 5 x 5 Gaussian (1 4 6 4 1 squared over 256) of a plane (h x w) with reflected borders (torch's reflect). */
+function blurred(v: Vec<f32>, h: i64, w: i64): Vec<f32> {
+    const k = [1.0, 4, 6, 4, 1];
+    let mid: Vec<f32> = new Array(h * w).fill(0.0);
+    for (const y of range(0, h)) {
+        for (const x of range(0, w)) {
+            let s = 0.0; for (const d of range(0, 5)) { s += k[d] * f64(v[y * w + mirrored(x + d - 2, w)]); }
+            mid[y * w + x] = s / 16;
+        }
+    }
+    let out: Vec<f32> = new Array(h * w).fill(0.0);
+    for (const y of range(0, h)) {
+        for (const x of range(0, w)) {
+            let s = 0.0; for (const d of range(0, 5)) { s += k[d] * f64(mid[mirrored(y + d - 2, h) * w + x]); }
+            out[y * w + x] = s / 16;
+        }
+    }
+    return out;
+}
+/** kornia's pyrdown of a plane: blur, then each 2 x 2 mean. */
+function pyrDown(v: Vec<f32>, h: i64, w: i64): Vec<f32> {
+    const b = blurred(v, h, w); const oh = h / 2; const ow = w / 2;
+    let out: Vec<f32> = new Array(oh * ow).fill(0.0);
+    for (const y of range(0, oh)) {
+        for (const x of range(0, ow)) {
+            out[
+                y * ow + x
+            ] = (f64(b[2 * y * w + 2 * x]) + f64(b[2 * y * w + 2 * x + 1]) + f64(b[(2 * y + 1) * w + 2 * x])
+                    +f64(b[(2 * y + 1) * w + 2 * x + 1])) / 4;
+        }
+    }
+    return out;
+}
+/** kornia's pyrup of a plane: bilinear to twice the size (align_corners false), then blur. */
+function pyrUp(v: Vec<f32>, h: i64, w: i64): Vec<f32> {
+    const oh = 2 * h; const ow = 2 * w; const tx = tapsOf(w, ow, "bilinear"); const ty = tapsOf(h, oh, "bilinear");
+    return blurred(resizedFrame(v, 1, h, w, oh, ow, "bilinear", tx, ty), oh, ow);
+}
+/** A plane padded right and down to h2 x w2 by torch's reflect. */
+function reflectPadded(v: Vec<f32>, h: i64, w: i64, h2: i64, w2: i64): Vec<f32> {
+    let out: Vec<f32> = new Array(h2 * w2).fill(0.0);
+    for (const y of range(0, h2)) {
+        for (const x of range(0, w2)) { out[y * w2 + x] = v[mirrored(y, h) * w + mirrored(x, w)]; }
+    }
+    return out;
+}
+/** x m + y (1 - m), value by value. */
+function mixed(x: Vec<f32>, y: Vec<f32>, m: Vec<f32>): Vec<f32> {
+    let o: Vec<f32> = new Array(x.length).fill(0.0);
+    for (const i of range(0, x.length)) { o[i] = f64(x[i]) * f64(m[i]) + f64(y[i]) * (1 - f64(m[i])); }
+    return o;
+}
+function powerOfTwo(n: i64): i64 { let p: i64 = 1; while (p < n) { p *= 2; } return p; }
+/** A mask's plane (bytes) as F32, widened at a long side of 64 by `dilation` (bilinear down, max, bilinear up). */
+function widenedMask(mask: bytes, h: i64, w: i64, dilation: i64): Vec<f32> {
+    const m = valuesOf(mask);
+    if (dilation <= 0) { return m; }
+    const k = 64 / f64(Math.maxI64(h, w));
+    const lh = Math.maxI64(1, i64(Math.rint(f64(h) * k))); const lw = Math.maxI64(1, i64(Math.rint(f64(w) * k)));
+    const low = resizedFrame(m, 1, h, w, lh, lw, "bilinear", tapsOf(w, lw, "bilinear"), tapsOf(h, lh, "bilinear"));
+    let wide: Vec<f32> = new Array(lh * lw).fill(0.0);
+    for (const y of range(0, lh)) {
+        for (const x of range(0, lw)) {
+            let top = -1.0;
+            for (const yy of range(Math.maxI64(0, y - dilation), Math.minI64(lh, y + dilation + 1))) {
+                for (const xx of range(Math.maxI64(0, x - dilation), Math.minI64(lw, x + dilation + 1))) {
+                    top = Math.max(top, f64(low[yy * lw + xx]));
+                }
+            }
+            wide[y * lw + x] = top;
+        }
+    }
+    return resizedFrame(wide, 1, lh, lw, h, w, "bilinear", tapsOf(lw, w, "bilinear"), tapsOf(lh, h, "bilinear"));
+}
+/** ComfyUI's LTXVLaplacianPyramidBlend of frame a (generated, F32 [3, h, w] in [0, 1]) over frame b (bytes) by `mask`
+ * (one plane of bytes): the mask widened (widenedMask), the planes padded to powers of two, Laplacian pyramids of up
+ * to 7 levels mixed by the mask's Gaussian pyramid, cut back and clamped to [0, 1]. */
+export function blendedFrame(a: Vec<f32>, b: bytes, mask: bytes, h: i64, w: i64, dilation: i64): Vec<f32> {
+    const m = widenedMask(mask, h, w, dilation);
+    const ph = powerOfTwo(h); const pw = powerOfTwo(w);
+    const levels = Math.minI64(7, i64(Math.log2(f64(Math.minI64(ph, pw)))));
+    let gm: Vec<Vec<f32>> = [reflectPadded(m, h, w, ph, pw)];
+    for (const l of range(1, levels)) { gm.push(pyrDown(gm[l - 1], ph >> (l - 1), pw >> (l - 1))); }
+    const bv = valuesOf(b);
+    let out: Vec<f32> = new Array(3 * h * w).fill(0.0);
+    for (const c of range(0, 3)) {
+        const pa = reflectPadded(a.slice(c * h * w, (c + 1) * h * w), h, w, ph, pw);
+        const pb = reflectPadded(bv.slice(c * h * w, (c + 1) * h * w), h, w, ph, pw);
+        let ga: Vec<Vec<f32>> = [pa]; let gb: Vec<Vec<f32>> = [pb];
+        for (const l of range(1, levels)) {
+            ga.push(pyrDown(ga[l - 1], ph >> (l - 1), pw >> (l - 1)));
+            gb.push(pyrDown(gb[l - 1], ph >> (l - 1), pw >> (l - 1)));
+        }
+        // The coarsest level mixed, then up a level at a time plus that level's mixed Laplacian.
+        let acc = mixed(ga[levels - 1], gb[levels - 1], gm[levels - 1]);
+        for (let l = levels - 2; l >= 0; l -= 1) {
+            const lh = ph >> l; const lw = pw >> l;
+            const ua = pyrUp(ga[l + 1], lh / 2, lw / 2); const ub = pyrUp(gb[l + 1], lh / 2, lw / 2);
+            let la: Vec<f32> = new Array(lh * lw).fill(0.0); let lb: Vec<f32> = new Array(lh * lw).fill(0.0);
+            for (const i of range(0, lh * lw)) {
+                la[i] = f64(ga[l][i]) - f64(ua[i]);
+                lb[i] = f64(gb[l][i]) - f64(ub[i]);
+            }
+            const up = pyrUp(acc, lh / 2, lw / 2); const r = mixed(la, lb, gm[l]);
+            acc = new Array(lh * lw).fill(0.0);
+            for (const i of range(0, lh * lw)) { acc[i] = f64(up[i]) + f64(r[i]); }
+        }
+        for (const y of range(0, h)) {
+            for (const x of range(0, w)) {
+                out[(c * h + y) * w + x] = Math.min(1, Math.max(0, f64(acc[y * pw + x])));
+            }
+        }
+    }
+    return out;
+}
+/** blendedFrame of each frame of `a` ([k, 3, h, w] F32 in [0, 1] on a GPU) over frames at .. at + k of `b` by `mask`:
+ * the widened masks on the host, the pyramids on the GPU, 8 frames at a time (8 frames of 1920 x 1088 take 1.6 GB). */
+export function blended(a: Tensor, b: Clip, mask: Clip, at: i64, dilation: i64): Tensor {
+    const k = a.shape[0]; const h = b.h; const w = b.w; const g = a.gpu()!; const ms = mask.frames;
+    const masks = Task.parallel(k, (i: i64): Vec<f32> => { return widenedMask(ms[at + i], h, w, dilation); });
+    let parts: Vec<Tensor> = [];
+    for (let i: i64 = 0; i < k; i += 8) {
+        const n = Math.minI64(8, k - i);
+        let m: Vec<f32> = []; for (const j of range(i, i + n)) { for (const x of masks[j]) { m.push(x); } }
+        parts.push(
+            pyramidBlend(a.slice(0, i, i + n).cast(F32), b.on(g, at + i, n), TensorCore.fromData([n, 1, h, w], m).on(g))
+        );
+    }
+    return parts.length === 1 ? parts[0] : TensorCore.concat(parts, 0);
+}
+/** blendedFrame's pyramids for [n, 3, h, w] frames a over b by [n, 1, h, w] masks m, all F32 on one GPU. */
+function pyramidBlend(a: Tensor, b: Tensor, m: Tensor): Tensor {
+    const h = a.shape[2]; const w = a.shape[3]; const ph = powerOfTwo(h); const pw = powerOfTwo(w);
+    const levels = Math.minI64(7, i64(Math.log2(f64(Math.minI64(ph, pw)))));
+    let ga = [planes(a, PAD, ph, pw)]; let gb = [planes(b, PAD, ph, pw)]; let gm = [planes(m, PAD, ph, pw)];
+    for (const l of range(1, levels)) {
+        const sh = ph >> l; const sw = pw >> l;
+        ga.push(planes(planes(ga[l - 1], BLUR, 0, 0), HALF, sh, sw));
+        gb.push(planes(planes(gb[l - 1], BLUR, 0, 0), HALF, sh, sw));
+        gm.push(planes(planes(gm[l - 1], BLUR, 0, 0), HALF, sh, sw));
+    }
+    // x m + y (1 - m) as y + m (x - y), the mask over the three planes.
+    const mixed = (x: Lazy, y: Lazy, mask: Tensor): Lazy => {
+        return y.add(lazy(mask).expand([mask.shape[0], 3, mask.shape[2], mask.shape[3]]).mul(x.sub(y)));
+    };
+    let acc = mixed(lazy(ga[levels - 1]), lazy(gb[levels - 1]), gm[levels - 1]).evalIn(F32);
+    for (let l = levels - 2; l >= 0; l -= 1) {
+        const ua = pyrUpOn(ga[l + 1]); const ub = pyrUpOn(gb[l + 1]);
+        acc = lazy(pyrUpOn(acc)).add(mixed(lazy(ga[l]).sub(lazy(ua)), lazy(gb[l]).sub(lazy(ub)), gm[l])).evalIn(F32);
+    }
+    return planes(acc, CUT, h, w);
+}
+function pyrUpOn(x: Tensor): Tensor { return planes(planes(x, UP, 2 * x.shape[2], 2 * x.shape[3]), BLUR, 0, 0); }
+// The plane kernels: torch's reflect pad right and down, the 5 x 5 Gaussian with reflected borders, each 2 x 2 mean,
+// bilinear to twice the size (align_corners false), and the top-left cut clamped to [0, 1].
+const PAD: i64 = 0; const BLUR: i64 = 1; const HALF: i64 = 2; const UP: i64 = 3; const CUT: i64 = 4;
+const PLANE_KERNELS = ["pyramidPad", "pyramidBlur", "pyramidHalf", "pyramidUp", "pyramidCut"];
+/** Plane kernel `kind` over the planes of x ([n, c, h, w] F32 on a GPU) to [n, c, oh, ow] (BLUR: the same size). */
+function planes(x: Tensor, kind: i64, oh: i64, ow: i64): Tensor {
+    const h = x.shape[2]; const w = x.shape[3]; const p = x.onGpu();
+    const th = kind === BLUR ? h : oh; const tw = kind === BLUR ? w : ow;
+    const total = x.shape[0] * x.shape[1] * th * tw;
+    const kernel = p.gpu.compile(PLANE_KERNELS[kind], (): Kernel => { return planeKernel(kind); });
+    const out = p.gpu.buffer(total);
+    if (total > 0) {
+        p.gpu.run(kernel, blocks256(total), 256, [out, p.buffer], [u64(total), u64(h), u64(w), u64(th), u64(tw)]);
+    }
+    return placed([x.shape[0], x.shape[1], th, tw], p.gpu, out, F32);
+}
+function planeKernel(kind: i64): Kernel {
+    let k = K.kernel(PLANE_KERNELS[kind], 256);
+    const out = k.buffer("out", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const total = k.scalar("total"); const h = k.scalar("h"); const w = k.scalar("w");
+    const oh = k.scalar("oh"); const ow = k.scalar("ow");
+    const e = k.global();
+    k.when(k.lt(e, total));
+    const plane = k.udiv(e, k.mul(oh, ow)); const y = k.urem(k.udiv(e, ow), oh); const xx = k.urem(e, ow);
+    const base = k.mul(plane, k.mul(h, w));
+    if (kind === PAD) {
+        k.store(out, e, loadAt(k, x, base, w, mirrorOn(k, y, h), mirrorOn(k, xx, w)));
+    } else if (kind === BLUR) {
+        const taps = [1.0, 4, 6, 4, 1];
+        let sum = k.float(0);
+        for (const i of range(0, 5)) {
+            const yy = mirrorOn(k, k.add(y, k.long(i - 2)), h);
+            let row = k.float(0);
+            for (const j of range(0, 5)) {
+                row = k.add(
+                    row, k.mul(k.float(taps[j]), loadAt(k, x, base, w, yy, mirrorOn(k, k.add(xx, k.long(j - 2)), w)))
+                );
+            }
+            sum = k.add(sum, k.mul(k.float(taps[i] / 256), row));
+        }
+        k.store(out, e, sum);
+    } else if (kind === HALF) {
+        const y2 = k.add(y, y);
+        const x2 = k.add(xx, xx);
+        const y3 = k.add(y2, k.long(1));
+        const x3 = k.add(x2, k.long(1));
+        const s = k.add(
+            k.add(loadAt(k, x, base, w, y2, x2), loadAt(k, x, base, w, y2, x3)),
+            k.add(loadAt(k, x, base, w, y3, x2), loadAt(k, x, base, w, y3, x3))
+        );
+        k.store(out, e, k.mul(s, k.float(0.25)));
+    } else if (kind === UP) {
+        // Output 2 j takes 1/4 of input j - 1 and 3/4 of j; 2 j + 1 takes 3/4 of j and 1/4 of j + 1 (clamped at the
+        // ends).
+        const ry = nearOn(k, y, h); const rx = nearOn(k, xx, w);
+        const q = k.float(0.75); const r = k.float(0.25);
+        const top = k.add(k.mul(q, loadAt(k, x, base, w, ry[0], rx[0])), k.mul(r, loadAt(k, x, base, w, ry[0], rx[1])));
+        const bottom = k.add(
+            k.mul(q, loadAt(k, x, base, w, ry[1], rx[0])), k.mul(r, loadAt(k, x, base, w, ry[1], rx[1]))
+        );
+        k.store(out, e, k.add(k.mul(q, top), k.mul(r, bottom)));
+    } else {
+        k.store(out, e, k.min(k.float(1), k.max(k.float(0), loadAt(k, x, base, w, y, xx))));
+    }
+    k.end();
+    return k;
+}
+/** torch's reflect of index i in [-2, 2 n): -i below 0, 2 n - 2 - i from n. */
+function mirrorOn(k: mut Kernel, i: i64, n: i64): i64 {
+    const j = k.select(k.lt(i, k.long(0)), k.neg(i), i);
+    return k.select(k.ge(j, n), k.sub(k.sub(k.add(n, n), k.long(2)), j), j);
+}
+/** Each frame's Canny edges as OpenCV's Canny (3 x 3 Sobel with the edge repeated, the largest gradient of the three
+ * colors, L1 magnitudes, thinned along the gradient, kept above `high` or above `low` when joined to one), white on
+ * black in all three planes: ComfyUI's CannyEdgePreprocessor at the frames' size. */
+export function Clip.edges(self: Clip, low: f64, high: f64): Clip {
+    const h = self.h; const w = self.w; const src = self.frames;
+    const frames = Task.parallel(src.length, (i: i64): bytes => { return edgesOf(src[i], h, w, low, high); });
+    return { c: 3, h: h, w: w, frames: frames };
+}
+/** mag at (y, x), 0 outside the frame. */
+function magAt(mag: Vec<i64>, h: i64, w: i64, y: i64, x: i64): i64 {
+    return y < 0 || y >= h || x < 0 || x >= w ? 0 : mag[y * w + x];
+}
+function edgesOf(f: bytes, h: i64, w: i64, low: f64, high: f64): bytes {
+    const n = h * w;
+    let dx: Vec<i64> = new Array(n).fill(0); let dy: Vec<i64> = new Array(n).fill(0); let mag: Vec<i64> = new Array(n).fill(0);
+    for (const y of range(0, h)) {
+        const y0 = Math.maxI64(0, y - 1); const y1 = Math.minI64(h - 1, y + 1);
+        for (const x of range(0, w)) {
+            const x0 = Math.maxI64(0, x - 1); const x1 = Math.minI64(w - 1, x + 1);
+            let best: i64 = -1;
+            for (const c of range(0, 3)) {
+                const o = c * n;
+                const gx = i64(f[o + y0 * w + x1]) + 2 * i64(f[o + y * w + x1]) + i64(f[o + y1 * w + x1])
+                    -i64(f[o + y0 * w + x0]) - 2 * i64(f[o + y * w + x0]) - i64(f[o + y1 * w + x0]);
+                const gy = i64(f[o + y1 * w + x0]) + 2 * i64(f[o + y1 * w + x]) + i64(f[o + y1 * w + x1])
+                    -i64(f[o + y0 * w + x0]) - 2 * i64(f[o + y0 * w + x]) - i64(f[o + y0 * w + x1]);
+                const m = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
+                if (m > best) { best = m; dx[y * w + x] = gx; dy[y * w + x] = gy; }
+            }
+            mag[y * w + x] = best;
+        }
+    }
+    // 2: an edge, 1: maybe, 0: none.
+    let state: bytes = new Array(n).fill(0u); let stack: Vec<i64> = [];
+    for (const y of range(0, h)) {
+        for (const x of range(0, w)) {
+            const m = mag[y * w + x];
+            if (f64(m) <= low) { continue; }
+            const ax = Math.fabs(f64(dx[y * w + x])); const ay = Math.fabs(f64(dy[y * w + x]));
+            const t22 = ax * 0.4142135623730950488; const t67 = t22 + 2 * ax;
+            let peak = false;
+            if (ay < t22) { peak = m > magAt(mag, h, w, y, x - 1) && m >= magAt(mag, h, w, y, x + 1); }
+            else if (ay > t67) { peak = m > magAt(mag, h, w, y - 1, x) && m >= magAt(mag, h, w, y + 1, x); }
+            else {
+                const s = (dx[y * w + x] < 0) !== (dy[y * w + x] < 0) ? -1 : 1;
+                peak = m > magAt(mag, h, w, y - 1, x - s) && m > magAt(mag, h, w, y + 1, x + s);
+            }
+            if (!peak) { continue; }
+            if (f64(m) > high) { state[y * w + x] = 2u; stack.push(y * w + x); } else { state[y * w + x] = 1u; }
+        }
+    }
+    while (stack.length > 0) {
+        const p = stack.pop()!; const y = p / w; const x = p % w;
+        for (const yy of range(Math.maxI64(0, y - 1), Math.minI64(h, y + 2))) {
+            for (const xx of range(Math.maxI64(0, x - 1), Math.minI64(w, x + 2))) {
+                if (state[yy * w + xx] === 1u) { state[yy * w + xx] = 2u; stack.push(yy * w + xx); }
+            }
+        }
+    }
+    let out: bytes = new Array(3 * n).fill(0u);
+    for (const p of range(0, n)) { if (state[p] === 2u) { out[p] = 255u; out[n + p] = 255u; out[2 * n + p] = 255u; } }
+    return out;
+}
+/** Plane value (y, x) of buffer `x` from `base`, rows `w` long. */
+function loadAt(k: mut Kernel, x: i64, base: i64, w: i64, y: i64, xi: i64): i64 {
+    return k.load(x, k.add(base, k.add(k.mul(y, w), xi)));
+}
+/** Output o of bilinear to twice n: [input j (3/4), its neighbor (1/4)], 2 j taking j - 1 and 2 j + 1 taking j + 1,
+ * clamped at the ends. */
+function nearOn(k: mut Kernel, o: i64, n: i64): Vec<i64> {
+    const j = k.ushr(o, k.long(1)); const odd = k.eq(k.and(o, k.long(1)), k.long(1));
+    const before = k.select(k.lt(j, k.long(1)), j, k.sub(j, k.long(1)));
+    const after = k.select(k.lt(k.add(j, k.long(1)), n), k.add(j, k.long(1)), j);
+    return [j, k.select(odd, after, before)];
+}

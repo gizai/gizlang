@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/dinov2: DINOv2's vision transformer (Oquab et al., 2023), as Depth Anything and ReSplat read pictures
+// with it: 14 x 14 patches, a class token, the position table resized to the picture's grid, blocks of attention and
+// an MLP each with layer scale, and the tokens after chosen blocks through the last norm. Any size (ViT-S, B, L): the
+// width is the class token's, a head is 64 wide, the blocks are counted from the weights. With registers (DINOv2 with
+// registers, Pi3's encoder) the register tokens follow the class token, and the position table is resized by
+// antialiased bicubic, as those models do.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import {BF16, Tensor, placedOn} from "../tensor/core.vok";
+import * as Attention from "../netops/attention.vok";
+import * as Rows from "../netops/rows.vok";
+import {Scope} from "../netops/linear.vok";
+import {antialiasedCubicWeights, bilinear, cubicWeights, imagenet, resampled} from "../netops/resize.vok";
+import {room} from "../tile/launch.vok";
+
+/** The side of a patch, in pixels. */
+export const PATCH: i64 = 14;
+/** The transformer of the tensors named `at`cls_token, `at`pos_embed, `at`patch_embed.*, `at`blocks.N.*, `at`norm.*
+ * and, where it has them, `at`register_tokens in `w`. */
+export type Vit = { w: Scope; at: string; width: i64; blocks: i64; registers: i64; tables: Ref<Map<string, Tensor>>; };
+export function vit(w: Scope, at: string): Vit {
+    let blocks: i64 = 0;
+    while (w.named.has(`${at}blocks.${blocks}.norm1.weight`)) { blocks += 1; }
+    const width = w.w(`${at}cls_token`).size(); const registers = w.named.get(`${at}register_tokens`);
+    return {
+        w: w, at: at, width: width, blocks: blocks, registers: registers === undefined ? 0 : registers.size() / width,
+        tables: Memory.create(new Map<string, Tensor>())
+    };
+}
+/** The tokens of pictures ([3, h, w] each, normalized, h and w multiples of 14) after each block of `taken`, through
+ * the last norm (with `plain`, a layer norm without weights instead, eps 1e-5: the "prenorm" features of SAM 3D and
+ * Mira-CCM; `eps` the last norm's, 1e-5 in Depth Anything 3): [pictures n, width] each, n = 1 + registers + patches a picture, the class token first, then the
+ * registers. All pictures go at once; attention keeps to each picture's rows. */
+export function Vit.tokens(self: Vit, xs: Vec<Tensor>, taken: Vec<i64>, plain: bool = false, eps: f64 = 1.0e-6): Vec<Tensor> {
+    const n = xs[0].shape[1] / PATCH * (xs[0].shape[2] / PATCH) + 1 + self.registers;
+    const width = self.width; const at = self.at; const w = self.w;
+    let t = self.embedded(xs);
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, self.blocks)) {
+        t = block(w, t, `${at}blocks.${i}.`, width / 64, n, 1.0e-6);
+        if (!taken.includes(i)) { continue; }
+        out.push(plain ? Rows.layerNorm(t, placedOn(TensorCore.ones([width]), t.gpu()), placedOn(TensorCore.zeros([width]), t.gpu()), 1.0e-5)[0]
+            : Rows.layerNorm(t, w.w(`${at}norm.weight`), w.w(`${at}norm.bias`), eps)[0]);
+    }
+    return out;
+}
+/** The tokens of pictures (as Vit.tokens reads them) before the first block: [pictures n, width], each picture's
+ * class token, registers and patches with their positions added. */
+export function Vit.embedded(self: Vit, xs: Vec<Tensor>): Tensor {
+    const ph = xs[0].shape[1] / PATCH; const pw = xs[0].shape[2] / PATCH; const r = self.registers;
+    const n = ph * pw + 1 + r; const f = xs.length;
+    const width = self.width; const at = self.at; const w = self.w;
+    let rows: Vec<Tensor> = [];
+    for (const x of xs) {
+        const patches = x.reshape([3, ph, PATCH, pw, PATCH]).permute([1, 3, 0, 2, 4]).reshape([ph * pw, 3 * PATCH * PATCH]);
+        rows.push(w.w(`${at}cls_token`).reshape([1, width]));
+        if (r > 0) { rows.push(w.w(`${at}register_tokens`).reshape([r, width])); }
+        rows.push(Rows.affine(patches, w.w(`${at}patch_embed.proj.weight`).reshape([width, 3 * PATCH * PATCH]),
+            w.w(`${at}patch_embed.proj.bias`), BF16));
+    }
+    let table = self.positions(ph, pw);
+    // The registers take no position: they join after it is added.
+    if (r > 0) { table = TensorCore.concat([table.slice(0, 0, 1), placedOn(TensorCore.zeros([r, width]), table.gpu()), table.slice(0, 1, 1 + ph * pw)], 0); }
+    const pos = placedOn(table, xs[0].gpu());
+    return TensorLazy.lazy(TensorCore.concat(rows, 0).reshape([f, n, width])).add(TensorLazy.lazy(pos.reshape([1, n, width])))
+        .eval().reshape([f * n, width]);
+}
+/** The base of the 2D RoPE of DINOv2's descendants (Pi3, VGGT) and the eps of their heads' q and k norms. */
+export const ROPE2D_BASE = 100;
+export const HEAD_NORM_EPS = 1.0e-5;
+/** Rows t ([groups n, width]) through DINOv2's block `b` (its names end in a dot): t plus attention (heads of width /
+ * heads, among each group of n rows) of norm1(t), then plus the MLP (GELU, or ViT-g's SwiGLU where the block has mlp.w12) of norm2 of that, each times its layer
+ * scale where the block has one; qkv's bias where it has one. ReSplat's multi-view blocks are this block too. Pi3's
+ * blocks add each head's layer norm of q and k (attn.q_norm, attn.k_norm, eps 1e-5) where the block has them, and, with
+ * `at` (each row's 2D position, [rows, 2]), RoPE2D of q and k at base 100. With `eight`, attention over all rows (n
+ * the rows) runs on the GPU's 8-bit matrix cores where it has them (Attention.eightBit). */
+export function block(
+    w: Scope, t: Tensor, b: string, heads: i64, n: i64, eps: f64, at: Option<Tensor> = undefined, eight: bool = false
+): Tensor {
+    const width = t.shape[1]; const rows = t.shape[0]; const head = width / heads;
+    const scaled = (y: Tensor, gamma: string): TensorLazy.Lazy => w.named.has(b + gamma)
+        ? TensorLazy.lazy(y).mul(TensorLazy.lazy(w.w(b + gamma).reshape([1, width]))) : TensorLazy.lazy(y);
+    const qkvBias = w.named.get(`${b}attn.qkv.bias`) ?? placedOn(TensorCore.zeros([3 * width]), t.gpu());
+    let qkv = Rows.affine(Rows.layerNorm(t, w.w(`${b}norm1.weight`), w.w(`${b}norm1.bias`), eps)[0],
+        w.w(`${b}attn.qkv.weight`), qkvBias, BF16);
+    if (w.named.has(`${b}attn.q_norm.weight`) || at !== undefined) {
+        // q and k through their heads' norms and turns, v as it is: one pass each into the BF16 rows attention reads.
+        const ready = room(qkv, qkv.shape, BF16);
+        const norm = (name: string): Vec<Tensor> => w.named.has(`${b}attn.${name}.weight`)
+            ? [w.w(`${b}attn.${name}.weight`), w.w(`${b}attn.${name}.bias`)] : [];
+        Attention.turned2d(ready, qkv, heads, head, 0, 0, norm("q_norm"), HEAD_NORM_EPS, at, ROPE2D_BASE);
+        Attention.turned2d(ready, qkv, heads, head, width, width, norm("k_norm"), HEAD_NORM_EPS, at, ROPE2D_BASE);
+        Attention.turned2d(ready, qkv, heads, head, 2 * width, 2 * width, [], 0, undefined, ROPE2D_BASE);
+        qkv = ready;
+    } else { qkv = qkv.cast(BF16); }
+    // Attention across all rows may run on the 8-bit matrix cores (`eight`, where the GPU has them).
+    const att = n === rows && eight ? Attention.attendedRows(qkv, heads, head, true, 0) : Attention.attendedRows(qkv, heads, head, false, n);
+    const x = TensorLazy.lazy(t).add(scaled(Rows.affine(att, w.w(`${b}attn.proj.weight`), w.w(`${b}attn.proj.bias`), BF16), "ls1.gamma")).eval();
+    const normed = Rows.layerNorm(x, w.w(`${b}norm2.weight`), w.w(`${b}norm2.bias`), eps)[0];
+    if (w.named.has(`${b}mlp.w12.weight`)) {
+        // ViT-g's SwiGLU MLP: w12 gives the gates, then the ups.
+        const both = Rows.affine(normed, w.w(`${b}mlp.w12.weight`), w.w(`${b}mlp.w12.bias`), BF16); const hidden = both.shape[1] / 2;
+        const mixed = TensorLazy.lazy(both.slice(1, 0, hidden)).silu().mul(TensorLazy.lazy(both.slice(1, hidden, 2 * hidden))).eval();
+        return TensorLazy.lazy(x).add(scaled(Rows.affine(mixed, w.w(`${b}mlp.w3.weight`), w.w(`${b}mlp.w3.bias`), BF16), "ls2.gamma")).eval();
+    }
+    const u = TensorLazy.lazy(Rows.affine(normed, w.w(`${b}mlp.fc1.weight`), w.w(`${b}mlp.fc1.bias`), BF16)).geluErf().eval();
+    return TensorLazy.lazy(x).add(scaled(Rows.affine(u, w.w(`${b}mlp.fc2.weight`), w.w(`${b}mlp.fc2.bias`), BF16), "ls2.gamma")).eval();
+}
+/** The pictures of `given` ([n, 3, h, w], colors 0 to 1) as Vit.tokens reads them at H x W: each resized by
+ * bilinear when it is not at that size, then normalized (ImageNet's mean and deviation). */
+export function pictures(given: Tensor, H: i64, W: i64): Vec<Tensor> {
+    let xs: Vec<Tensor> = [];
+    for (const i of range(0, given.shape[0])) {
+        let x = given.slice(0, i, i + 1).reshape([3, given.shape[2], given.shape[3]]);
+        if (given.shape[2] !== H || given.shape[3] !== W) { x = bilinear(x, H, W); }
+        xs.push(imagenet(x));
+    }
+    return xs;
+}
+/** The cameras of the pictures of one scene, as DINOv2's multi-view descendants (Pi3X, Depth Anything 3) give them:
+ * each camera to world matrix (OpenCV axes, row by row, 16 values) and the focal lengths over the picture's width
+ * and height. */
+export type Cameras = { c2w: Vec<Vec<f64>>; fx: f64; fy: f64; sky?: Sky; };
+/** Where each picture shows the sky: a mask (true: sky) of `width` x `height` a picture, row by row, in the pictures'
+ * order. */
+export type Sky = { width: i64; height: i64; masks: Vec<Vec<bool>>; };
+/** Each token's 2D position (y, x) for RoPE2D in those descendants, f pictures of `special` tokens then ph x pw
+ * patches: the special tokens at 0, a patch at its row and column plus 1, or, with `flat`, every patch at (1, 1)
+ * (Depth Anything 3's attention across pictures). [f (special + ph pw), 2] F32 on the host. */
+export function positions(f: i64, special: i64, ph: i64, pw: i64, flat: bool = false): Tensor {
+    let out: Vec<f32> = [];
+    for (const i of range(0, f)) {
+        for (const r of range(0, special)) { out.push(0); out.push(0); }
+        for (const y of range(0, ph)) { for (const x of range(0, pw)) { out.push(flat ? 1 : f64(y + 1)); out.push(flat ? 1 : f64(x + 1)); } }
+    }
+    return TensorCore.fromData([f * (special + ph * pw), 2], out);
+}
+/** Picture `i`'s patch tokens of `tokens` (from Vit.tokens, pictures of ph x pw patches) as a map [width, ph, pw]. */
+export function Vit.map(self: Vit, tokens: Tensor, i: i64, ph: i64, pw: i64): Tensor {
+    const n = ph * pw + 1 + self.registers;
+    return tokens.slice(0, i * n + 1 + self.registers, (i + 1) * n).transpose().reshape([self.width, ph, pw]);
+}
+/** The position table at a grid of ph x pw patches: [1 + ph pw, width] where the stored table is, that table resized by
+ * bicubic at scales (ph + 0.1) / side and (pw + 0.1) / side (DINOv2's interpolate_pos_encoding; with registers,
+ * antialiased bicubic to ph x pw), the class token's row
+ * first. */
+export function Vit.positions(self: Vit, ph: i64, pw: i64): Tensor {
+    // Made once a grid.
+    const key = `${ph} ${pw}`; const kept = Memory.load(self.tables).get(key);
+    if (kept !== undefined) { return kept; }
+    const made = self.resized(ph, pw);
+    let tables = Memory.load(self.tables); tables.set(key, made); Memory.store(self.tables, tables);
+    return made;
+}
+function Vit.resized(self: Vit, ph: i64, pw: i64): Tensor {
+    const width = self.width;
+    const table = self.w.w(`${self.at}pos_embed`).cast(TensorCore.F32); const cells = table.size() / width - 1;
+    const rows = table.reshape([1 + cells, width]); const side = i64(sqrt(f64(cells)));
+    const wy = self.registers > 0 ? antialiasedCubicWeights(side, ph) : cubicWeights(side, ph, f64(side) / (f64(ph) + 0.1));
+    const wx = self.registers > 0 ? antialiasedCubicWeights(side, pw) : cubicWeights(side, pw, f64(side) / (f64(pw) + 0.1));
+    // The patches' rows as planes ([width, side, side]) through the one resampling (two products, where the table is).
+    const planes = rows.rows(1, 1 + cells).reshape([side, side, width]).permute([2, 0, 1]);
+    const made = resampled(planes, placedOn(TensorCore.fromData([side, ph], wy), table.gpu()), placedOn(TensorCore.fromData([side, pw], wx), table.gpu()));
+    return TensorCore.concat([rows.rows(0, 1), made.permute([1, 2, 0]).reshape([ph * pw, width])], 0);
+}

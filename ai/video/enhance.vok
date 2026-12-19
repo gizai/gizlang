@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/video/enhance: RTX Video enhancement (super resolution and artifact reduction).
+import * as Math from "vok/math";
+import {Kernel} from "@vok/hw/kernel";
+import {Tensor} from "../tensor/core.vok";
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import {native, Native, Library, Ledger} from "vok/native";
+import {Track} from "vok/mp4";
+import {Encoder, encoder, nv12Kernel} from "@vok/hw/codec";
+import {frames} from "./decode.vok";
+import {rgbaInto} from "./frames.vok";
+
+// ---- RTX Video enhancement -----------------------------------------------------------------------------------------
+// NVIDIA's RTX Video super resolution (the Video Effects SDK's VideoSuperRes effect, which the nvidia-vfx package
+// ships: libVideoFX.so and the libraries it loads, found on LD_LIBRARY_PATH) between frames on the GPU and NVENC: each
+// frame goes to an RGBA image (the only kind the effect takes), through the effect on the GPU's stream, and from its
+// output to NV12. No frame leaves the GPU.
+
+/** What the enhancement does, as giz's VokRTXVideoEnhance node takes it. `effect`: SUPER_RESOLUTION (for compressed
+ * video), HIGH_BITRATE (for clean video), DENOISE, DEBLUR or BICUBIC (no AI); `size`: HD, FHD, 2k or 4k (the long side
+ * 1280, 1920, 2560 or 3840, never below the source's); `quality`: LOW, MEDIUM, HIGH or ULTRA; `scale`: 1 to 4 times
+ * the source's sides in place of `size` (0: by size). DENOISE and DEBLUR keep the source's size. */
+export type Enhance = { effect: string; size: string; quality: string; scale: i64; };
+/** The most pixels of a side NVENC's H.264 takes. */
+const MOST_SIDE: i64 = 4096;
+function effectNames(): Vec<string> { return ["SUPER_RESOLUTION", "HIGH_BITRATE", "DENOISE", "DEBLUR", "BICUBIC"]; }
+function sizes(): Vec<string> { return ["HD", "FHD", "2k", "4k"]; }
+function longSides(): Vec<i64> { return [1280, 1920, 2560, 3840]; }
+function qualities(): Vec<string> { return ["LOW", "MEDIUM", "HIGH", "ULTRA"]; }
+/** Whether this process finds the RTX Video libraries (asked before a job spends the GPU on what it would enhance). */
+export function canEnhance(): bool { return native().open("libVideoFX.so") !== undefined; }
+/** The output width and height of `e` on a video of width x height; an error names a choice that is not one, or an
+ * output NVENC cannot take. */
+export function enhancedSize(e: Enhance, width: i64, height: i64): Vec<i64> throws string {
+    if (!effectNames().includes(e.effect)) { throw `unknown effect ${e.effect}`; }
+    if (!sizes().includes(e.size)) { throw `unknown size ${e.size}`; }
+    if (!qualities().includes(e.quality)) { throw `unknown quality ${e.quality}`; }
+    if (e.scale < 0 || e.scale > 4) { throw `the scale ${e.scale} is not 0 to 4`; }
+    let w = width; let h = height;
+    if (e.effect !== "DENOISE" && e.effect !== "DEBLUR") {
+        if (e.scale > 0) { w = width * e.scale; h = height * e.scale; }
+        else {
+            const s = Math.max(1.0, f64(longSides()[sizes().indexOf(e.size)]) / f64(Math.maxI64(width, height)));
+            w = Math.maxI64(8, i64(Math.round(f64(width) * s / 8.0)) * 8);
+            h = Math.maxI64(8, i64(Math.round(f64(height) * s / 8.0)) * 8);
+        }
+    }
+    if (w % 2 !== 0 || h % 2 !== 0) { throw `the output ${w}x${h} is not even`; }
+    if (w > MOST_SIDE || h > MOST_SIDE) {
+        throw `the output ${w}x${h} is over ${MOST_SIDE} pixels a side; choose a smaller size or scale`;
+    }
+    return [w, h];
+}
+/** The effect's QualityLevel of `e`: BICUBIC 0; LOW to ULTRA 1 to 4 for SUPER_RESOLUTION, from 8 for DENOISE, 12 for
+ * DEBLUR and 16 for HIGH_BITRATE. */
+function levelOf(e: Enhance): i64 {
+    if (e.effect === "BICUBIC") { return 0; }
+    const q = qualities().indexOf(e.quality) + 1;
+    if (e.effect === "DENOISE") { return 7 + q; }
+    if (e.effect === "DEBLUR") { return 11 + q; }
+    if (e.effect === "HIGH_BITRATE") { return 15 + q; }
+    return q;
+}
+/** The effect's libraries, an effect made and loaded, and its two images (NvCVImage, 64 bytes each) on GPU buffers.
+ * `held` destroys the effect and frees its memory: dispose runs it, as does the drop of an effect not disposed. */
+export type Effect = {
+    nat: Native; fx: Library; image: Library; handle: u64; scratch: u64; src: u64; dst: u64; held: Ledger;
+};
+function Effect.status(self: Effect, status: u64, what: string): i64 throws string {
+    const code = i64(status & 4294967295u);
+    if (code === 0) { return 0; }
+    let text = "";
+    const f = self.image.symbol("NvCV_GetErrorStringFromCode");
+    if (f !== undefined) {
+        const at = self.nat.call(f, [status & 4294967295u]);
+        if (at !== 0u) {
+            const raw = self.nat.read(at, 256); let end: i64 = 0;
+            while (end < raw.length && raw[end] !== 0u) { end += 1; }
+            text = `: ${string(raw.slice(0, end))}`;
+        }
+    }
+    throw `RTX Video ${what} failed (${i64(status & 2147483647u) - i64(status & 2147483648u)})${text}`;
+}
+/** NvVFX_Set* of parameter `name`. */
+function Effect.param(self: Effect, call: string, name: string, value: u64): i64 throws string {
+    const key = self.nat.cString(name);
+    return self.status(self.nat.call(self.fx.symbol(call)!, [self.handle, key.address(), value]), `${call} ${name}`);
+}
+export function Effect.dispose(self: Effect): void { self.nat.close(self.held); }
+/** The NvCVImage at `at` over the RGBA image at `pixels` (width x height, rows of 4 width bytes, on the GPU). */
+function Effect.picture(self: Effect, at: u64, width: i64, height: i64, pixels: u64): i64 throws string {
+    // NvCVImage_Init(image, width, height, pitch, pixels, NVCV_RGBA, NVCV_U8, NVCV_CHUNKY, NVCV_GPU).
+    return self.status(self.nat.call(self.image.symbol("NvCVImage_Init")!,
+        [at, u64(width), u64(height), u64(4 * width), pixels, 6u, 1u, 0u, 1u]), "image");
+}
+/** The VideoSuperRes effect of `e` from `src` (RGBA, width x height) to `dst` (RGBA, out[0] x out[1]), on the GPU's
+ * stream. */
+function effectOf(
+    gpu: Gpu, e: Enhance, src: Buffer, width: i64, height: i64, dst: Buffer, out: Vec<i64>
+): Effect throws string {
+    const nat = native();
+    const fx = nat.open("libVideoFX.so");
+    const image = nat.open("libNVCVImage.so");
+    if (fx === undefined || image === undefined) {
+        throw "RTX Video: no libVideoFX.so or libNVCVImage.so (put the nvidia-vfx libraries on LD_LIBRARY_PATH)";
+    }
+    const held = nat.ledger(0u);
+    let words: Vec<u64> = [];
+    for (const _ of range(0, 3)) { const at = nat.allocate(64); nat.enter(held, nat.freeRelease(), [at]); words.push(at); }
+    let x: Effect = { nat: nat, fx: fx, image: image, handle: 0u, scratch: words[0], src: words[1], dst: words[2], held: held };
+    const selector = nat.cString("VideoSuperRes");
+    const zero: bytes = new Array(8).fill(0u);
+    nat.write(x.scratch, zero);
+    const created = nat.call(x.fx.symbol("NvVFX_CreateEffect")!, [selector.address(), x.scratch]);
+    x.status(created, "create");
+    x.handle = nat.read(x.scratch, 8).readU64LE(0); nat.enter(held, fx.symbol("NvVFX_DestroyEffect")!, [x.handle]);
+    prepared(x, gpu, e, src, width, height, dst, out);
+    return x;
+}
+/** Sets the images, quality and stream of `x`, then loads it. */
+function prepared(
+    x: Effect, gpu: Gpu, e: Enhance, src: Buffer, width: i64, height: i64, dst: Buffer, out: Vec<i64>
+): i64 throws string {
+    x.picture(x.src, width, height, src.address());
+    x.picture(x.dst, out[0], out[1], dst.address());
+    x.param("NvVFX_SetU32", "QualityLevel", u64(levelOf(e)));
+    x.param("NvVFX_SetImage", "SrcImage0", x.src);
+    x.param("NvVFX_SetImage", "DstImage0", x.dst);
+    x.param("NvVFX_SetCudaStream", "CudaStream", gpu.stream());
+    return x.status(x.nat.call(x.fx.symbol("NvVFX_Load")!, [x.handle]), "load");
+}
+/** RTX Video before NVENC: each source frame written into `input` (on the GPU: an RGBA image of the source's width x
+ * height, rows of 4 width bytes) and pushed goes through the effect `e` to an output frame of width x height
+ * (enhancedSize's), to NV12 and to the encoder, all on the GPU's stream. `close` gives the track. */
+export type Enhancer = {
+    width: i64;
+    height: i64;
+    input: Buffer;
+    _gpu: Gpu;
+    _x: Effect;
+    _output: Buffer;
+    _encoder: Encoder;
+    _kernel: u64;
+};
+/** An enhancer of `e` from width x height frames into a `codec` track (codecs(); NVENC at constant quality `quality`,
+ * as encoder) at `fps`. */
+export function enhancer(
+    gpu: Gpu, e: Enhance, width: i64, height: i64, fps: i64, quality: i64, codec: string
+): Enhancer throws string {
+    if (gpu.kind !== "cuda") { throw "RTX Video runs on NVIDIA GPUs only"; }
+    const out = enhancedSize(e, width, height);
+    const src = gpu.bytes(4 * width * height).mapErr(x => x.message);
+    const dst = gpu.bytes(4 * out[0] * out[1]).mapErr(x => x.message);
+    const x = effectOf(gpu, e, src, width, height, dst, out);
+    try { const c = encoder(gpu, codec, out[0], out[1], fps, quality); return {
+        width: out[0],
+        height: out[1],
+        input: src,
+        _gpu: gpu,
+        _x: x,
+        _output: dst,
+        _encoder: c,
+        _kernel: gpu.compile("video nv12 rgba", (): Kernel => nv12Kernel(true))
+    }; } catch (m) { x.dispose(); throw m; }
+}
+/** The frame in `input` through the effect and the encoder. */
+export function Enhancer.push(self: mut Enhancer): void throws string {
+    // Asynchronous on the GPU's stream: NV12 follows it there.
+    self._x.status(self._x.nat.call(self._x.fx.symbol("NvVFX_Run")!, [self._x.handle, 1u]), "run");
+    self._encoder.encode(self._kernel, self._output.address(), 0, 1);
+}
+/** The buffer of the next frame (`input`). */
+export function Enhancer.frame(self: Enhancer): Buffer { return self.input; }
+/** Frees the effect and the encoder: the track of the frames pushed. */
+export function Enhancer.dispose(self: mut Enhancer): Track {
+    try { self._gpu.sync(); } catch {}
+    self._x.dispose();
+    return self._encoder.dispose();
+}
+/** Frame `f` of `frames` ([3, n, h, w] f32) into the enhancer's input (rgbaInto), then pushed. */
+function rgbaOf(gpu: Gpu, x: mut Enhancer, frames: Tensor, f: i64): void throws string {
+    rgbaInto(gpu, x.input.address(), frames.address(), f, frames.shape[1], frames.shape[2], frames.shape[3]);
+    x.push();
+}
+/** The `e` enhanced track (as enhancer: H.264) of `frames` ([3, n, height, width] RGB in [0, 1], f32 on a CUDA GPU, as
+ * h264 takes them). */
+export function enhancedFrames(frames: Tensor, e: Enhance, fps: i64, quality: i64): Track throws string {
+    if (frames.isHost()) { throw "enhance: the frames are not on a GPU"; }
+    const gpu = frames.gpu()!;
+    const n = frames.shape[1]; const height = frames.shape[2]; const width = frames.shape[3];
+    let x = enhancer(gpu, e, width, height, fps, quality, "h264");
+    try {
+        for (const f of range(0, n)) { rgbaOf(gpu, x, frames, f); }
+    } catch (failure) {
+        x.dispose();
+        throw failure;
+    }
+    return x.dispose();
+}

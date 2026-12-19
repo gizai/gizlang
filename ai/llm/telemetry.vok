@@ -1,0 +1,320 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/telemetry: Prometheus/OpenMetrics exposition and OpenTelemetry W3C traceparent + OTLP/HTTP span export.
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as TLS from "vok/tls";
+import {hexEncode} from "vok/text";
+
+/** Standard Prometheus text exposition Content-Type (0.0.4). */
+export const PROMETHEUS_CONTENT_TYPE: string = "text/plain; version=0.0.4; charset=utf-8";
+
+/** Standard histogram bucket boundaries (seconds). */
+export const TTFT_BOUNDS: Vec<f64> = [0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+export const DUR_BOUNDS: Vec<f64> = [0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 180.0];
+export const TPOT_BOUNDS: Vec<f64> = [0.002, 0.005, 0.01, 0.02, 0.04, 0.08, 0.15, 0.3, 0.6, 1.5];
+export const QUEUE_BOUNDS: Vec<f64> = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 30.0];
+
+/** Cumulative Prometheus histogram state. */
+export type Histogram = { bounds: Vec<f64>; buckets: Vec<i64>; sum: f64; count: i64; };
+
+export function newHistogram(bounds: Vec<f64>): Histogram {
+    return { bounds: bounds, buckets: new Array(bounds.length).fill(0), sum: 0.0, count: 0 };
+}
+
+export function observeHistogram(h: mut Histogram, value: f64): void {
+    const v = value === value && value >= 0.0 && value < 1.0e300 ? value : 0.0;
+    for (const i of range(0, h.bounds.length)) {
+        if (v <= h.bounds[i]) { h.buckets[i] += 1; }
+    }
+    h.sum += v;
+    h.count += 1;
+}
+
+/** Per-model serving latency histograms and adapter/error counters. */
+export type ModelTelemetry = {
+    ttft: Histogram;
+    dur: Histogram;
+    tpot: Histogram;
+    queue: Histogram;
+    loraRequests: Map<string, i64>;
+    errors: Map<i64, i64>;
+};
+
+export function newModelTelemetry(): ModelTelemetry {
+    return {
+        ttft: newHistogram(TTFT_BOUNDS),
+        dur: newHistogram(DUR_BOUNDS),
+        tpot: newHistogram(TPOT_BOUNDS),
+        queue: newHistogram(QUEUE_BOUNDS),
+        loraRequests: new Map<string, i64>(),
+        errors: new Map<i64, i64>()
+    };
+}
+
+/** Formats a finite f64 for Prometheus/JSON without NaN/Inf. */
+export function finiteValue(v: f64): f64 {
+    return v === v && v > -1.0e300 && v < 1.0e300 ? v : 0.0;
+}
+
+/** Escapes a Prometheus label value per the text exposition specification (`\`, `"`, `\n`). */
+export function escapeLabel(raw: string): string {
+    return raw.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\n", "\\n");
+}
+
+/** Emits a single model's Prometheus histogram samples (header `# HELP` / `# TYPE` emitted once by caller). */
+export function appendHistogram(out: mut string, name: string, model: string, h: Histogram): void {
+    const m = escapeLabel(model);
+    for (const i of range(0, h.bounds.length)) {
+        out += `gizai_${name}_bucket{model="${m}",le="${h.bounds[i]}"} ${h.buckets[i]}\n`;
+    }
+    out += `gizai_${name}_bucket{model="${m}",le="+Inf"} ${h.count}\n`;
+    out += `gizai_${name}_sum{model="${m}"} ${finiteValue(h.sum)}\n`;
+    out += `gizai_${name}_count{model="${m}"} ${h.count}\n`;
+}
+
+/** Builds a Prometheus HTTP response with the standard 0.0.4 Content-Type header. */
+export function prometheusResponse(body: string): Http.Response {
+    return {
+        status: Http.STATUS_OK,
+        headers: [{ name: "content-type", value: PROMETHEUS_CONTENT_TYPE }],
+        body: utf8(body)
+    };
+}
+
+/** Extracts the base metric family name from a Prometheus sample line (stripping `_bucket`/`_sum`/`_count`). */
+function sampleFamily(line: string): string {
+    const brace = line.byteIndexOf("{");
+    const sp = line.byteIndexOf(" ");
+    const end = brace >= 0 && (sp < 0 || brace < sp) ? brace : sp;
+    const raw = end > 0 ? line.byteSlice(0, end) : line;
+    if (raw.endsWith("_bucket")) { return raw.byteSlice(0, raw.byteLength - 7); }
+    if (raw.endsWith("_sum")) { return raw.byteSlice(0, raw.byteLength - 4); }
+    if (raw.endsWith("_count")) { return raw.byteSlice(0, raw.byteLength - 6); }
+    return raw;
+}
+
+/** Merges multiple replica Prometheus text scrapes into one valid OpenMetrics/Prometheus exposition:
+ * each metric family appears contiguously with at most one `# HELP` and one `# TYPE` header, even when replica 0 fails. */
+export function mergeReplicaMetrics(scrapes: Vec<{ replica: i64; text: string; }>): string {
+    let order: Vec<string> = [];
+    let helps = new Map<string, string>();
+    let types = new Map<string, string>();
+    let samples = new Map<string, Vec<string>>();
+    const ensureFamily = (fam: string): void => {
+        if (!samples.has(fam)) { order.push(fam); samples.set(fam, []); }
+    };
+    for (const entry of scrapes) {
+        const rep = `${entry.replica}`;
+        for (const line of entry.text.split("\n")) {
+            if (line === "") { continue; }
+            if (line.startsWith("# HELP ")) {
+                const rest = line.byteSlice(7, line.byteLength);
+                const sp = rest.byteIndexOf(" ");
+                const fam = sp > 0 ? rest.byteSlice(0, sp) : rest;
+                ensureFamily(fam);
+                if (!helps.has(fam)) { helps.set(fam, line); }
+                continue;
+            }
+            if (line.startsWith("# TYPE ")) {
+                const rest = line.byteSlice(7, line.byteLength);
+                const sp = rest.byteIndexOf(" ");
+                const fam = sp > 0 ? rest.byteSlice(0, sp) : rest;
+                ensureFamily(fam);
+                if (!types.has(fam)) { types.set(fam, line); }
+                continue;
+            }
+            if (line.startsWith("#")) { continue; }
+            const fam = sampleFamily(line);
+            ensureFamily(fam);
+            let tagged = line;
+            if (line.byteIndexOf("{") >= 0) {
+                tagged = line.replace("{", `{replica="${rep}",`);
+            } else {
+                const sp = line.byteIndexOf(" ");
+                if (sp > 0) {
+                    tagged = `${line.byteSlice(0, sp)}{replica="${rep}"}${line.byteSlice(sp, line.byteLength)}`;
+                }
+            }
+            let list = samples.get(fam)!;
+            list.push(tagged);
+            samples.set(fam, list);
+        }
+    }
+    let out = "";
+    for (const fam of order) {
+        const list = samples.get(fam) ?? [];
+        if (list.length === 0) { continue; }
+        const h = helps.get(fam);
+        if (h !== undefined) { out += `${h!}\n`; }
+        const t = types.get(fam);
+        if (t !== undefined) { out += `${t!}\n`; }
+        for (const s of list) { out += `${s}\n`; }
+    }
+    return out;
+}
+
+// ---- OpenTelemetry W3C Trace Context & Async OTLP/HTTP JSON Export --------------------------------------------------
+
+export type SpanAttr = { key: string; value: string; };
+
+/** Active OpenTelemetry span correlated with W3C `traceparent`. */
+export type Span = {
+    traceId: string;
+    spanId: string;
+    parentSpanId: string;
+    name: string;
+    startNs: i64;
+    enabled: bool;
+};
+
+function randomHex(nBytes: i64): string {
+    const raw = sys.randomBytes(nBytes).valueOr(utf8(`${Task.nanos()}-${sys.time()}`));
+    let h = hexEncode(raw);
+    const want = nBytes * 2;
+    while (h.byteLength < want) { h += "0"; }
+    return h.byteSlice(0, want);
+}
+
+/** OTLP traces endpoint configured by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`. */
+export function otlpTracesEndpoint(): string {
+    const direct = (sys.environment("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") ?? "").trim();
+    if (direct !== "") { return direct; }
+    const base = (sys.environment("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "").trim();
+    if (base === "") { return ""; }
+    return base.endsWith("/") ? `${base}v1/traces` : `${base}/v1/traces`;
+}
+
+/** Starts a server span from incoming HTTP headers (propagating W3C `traceparent` if valid). */
+export function startSpan(headers: Vec<Http.Header>, name: string): Span {
+    const incoming = Http.traceOf(headers);
+    const traceId = incoming !== undefined ? incoming!.id : randomHex(16);
+    const parentSpanId = incoming !== undefined ? incoming!.span : "";
+    const spanId = randomHex(8);
+    const enabled = otlpTracesEndpoint() !== "";
+    return {
+        traceId: traceId,
+        spanId: spanId,
+        parentSpanId: parentSpanId,
+        name: name,
+        startNs: Task.nanos(),
+        enabled: enabled
+    };
+}
+
+/** Process-wide HTTP error counter keyed by status code (400, 429, 500, 503, etc.). */
+const httpErrors: Ref<Map<i64, i64>> = Memory.create(new Map<i64, i64>());
+
+/** Increments the Prometheus HTTP error counter for HTTP status code `status`. */
+export function recordHttpError(status: i64): void {
+    Memory.update(httpErrors, (m: mut Map<i64, i64>): bool => {
+        m.set(status, (m.get(status) ?? 0) + 1);
+        return true;
+    });
+}
+
+/** Emits `gizai_http_errors_total` Prometheus lines if any errors have been recorded. */
+export function httpErrorLines(): string {
+    const snap = Memory.load(httpErrors);
+    if (snap.size === 0) { return ""; }
+    let codes: Vec<i64> = [];
+    for (const [code, _] of snap) { codes.push(code); }
+    codes.sort((a, b) => a < b);
+    let out = "# HELP gizai_http_errors_total Total HTTP error responses returned by status code.\n" +
+        "# TYPE gizai_http_errors_total counter\n";
+    for (const code of codes) {
+        out += `gizai_http_errors_total{status="${code}"} ${snap.get(code) ?? 0}\n`;
+    }
+    return out;
+}
+
+/** Returns a copy of `plan` with the W3C `traceparent` header attached when buffered. */
+export function attachTrace(plan: Http.ReplyPlan, span: Span): Http.ReplyPlan {
+    if (plan.kind !== "buffered") { return plan; }
+    let res = plan.response;
+    res.headers.push(traceHeader(span));
+    return { kind: "buffered", response: res };
+}
+
+/** Returns the W3C `traceparent` response header for `span`. */
+export function traceHeader(span: Span): Http.Header {
+    return { name: "traceparent", value: Http.traceparent({ id: span.traceId, span: span.spanId }) };
+}
+
+/** Encodes a single finished span as an OTLP/HTTP JSON `ExportTraceServiceRequest` payload. */
+export function encodeOtlpSpan(span: Span, endNs: i64, ok: bool, attrs: Vec<SpanAttr>, serviceName: string): bytes {
+    const nowUnixNs = sys.time() * 1_000_000;
+    const durNs = Math.maxI64(0, endNs - span.startNs);
+    const startUnix = Math.maxI64(0, nowUnixNs - durNs);
+    let b = b"{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":";
+    Json.writeString(b, serviceName);
+    b += b"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"vok.llm\"},\"spans\":[{\"traceId\":";
+    Json.writeString(b, span.traceId);
+    b += b",\"spanId\":";
+    Json.writeString(b, span.spanId);
+    if (span.parentSpanId !== "") {
+        b += b",\"parentSpanId\":";
+        Json.writeString(b, span.parentSpanId);
+    }
+    b += b",\"name\":";
+    Json.writeString(b, span.name);
+    b += utf8(`,\"kind\":2,\"startTimeUnixNano\":\"${startUnix}\",\"endTimeUnixNano\":\"${nowUnixNs}\",\"attributes\":[`);
+    for (const i of range(0, attrs.length)) {
+        if (i > 0) { b.push(44u); }
+        b += b"{\"key\":";
+        Json.writeString(b, attrs[i].key);
+        b += b",\"value\":{\"stringValue\":";
+        Json.writeString(b, attrs[i].value);
+        b += b"}}";
+    }
+    b += utf8(`],\"status\":{\"code\":${ok ? 1 : 2}}}]}]}]} `);
+    return b.slice(0, b.length - 1);
+}
+
+/** Upper bound on concurrent in-flight async OTLP HTTP export tasks to prevent task/socket exhaustion if a collector stalls. */
+const OTLP_MAX_INFLIGHT: i64 = 64;
+const otlpInFlight: Ref<i64> = Memory.create(0);
+
+/** Finishes an inference span with standard GenAI semantic attributes (`model`, optional `adapter`, `input_tokens`, `output_tokens`, `finish_reason`). */
+export function finishInferenceSpan(
+    span: Span, ok: bool, model: string, inputTokens: i64, outputTokens: i64, finishReason: string,
+    errText: string = "", adapter: string = ""
+): void {
+    let attrs: Vec<SpanAttr> = [
+        { key: "gen_ai.request.model", value: model },
+        { key: "gen_ai.usage.input_tokens", value: `${inputTokens}` },
+        { key: "gen_ai.usage.output_tokens", value: `${outputTokens}` }
+    ];
+    if (adapter !== "") { attrs.push({ key: "gen_ai.request.adapter", value: adapter }); }
+    if (finishReason !== "") { attrs.push({ key: "gen_ai.response.finish_reason", value: finishReason }); }
+    if (errText !== "") { attrs.push({ key: "error", value: errText }); }
+    finishSpan(span, ok, attrs);
+}
+
+/** Finishes `span` and asynchronously exports it via OTLP/HTTP JSON when an OTLP endpoint is configured. */
+export function finishSpan(span: Span, ok: bool, attrs: Vec<SpanAttr> = []): void {
+    if (!span.enabled) { return; }
+    const endpoint = otlpTracesEndpoint();
+    if (endpoint === "") { return; }
+    let admitted = false;
+    Memory.update(otlpInFlight, (n: mut i64): bool => {
+        if (n >= OTLP_MAX_INFLIGHT) { return false; }
+        n += 1; admitted = true;
+        return true;
+    });
+    if (!admitted) { return; }
+    const endNs = Task.nanos();
+    const svc = (sys.environment("OTEL_SERVICE_NAME") ?? "vok-llm").trim();
+    const payload = encodeOtlpSpan(span, endNs, ok, attrs, svc !== "" ? svc : "vok-llm");
+    const _ = Task.spawn((): void => {
+        try {
+            const _ = TLS.post(endpoint, payload, [{ name: "content-type", value: "application/json" }], 4096);
+        } catch { /* best-effort telemetry export */ } finally {
+            Memory.update(otlpInFlight, (n: mut i64): bool => { n = Math.maxI64(0, n - 1); return true; });
+        }
+    });
+}

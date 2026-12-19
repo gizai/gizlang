@@ -1,0 +1,548 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/netops/linear: the one Linear (a weight in its format: BF16, INT8 rows, W4A4, low rank), the modulated norm
+// with INT8 rows, the rotary row order, weights by name (Scope) and a quantized linear's input (Rows8).
+import {Buffer, Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {regularSign} from "../tensor/kops.vok";
+import * as Math from "vok/math";
+import {ROTATED, W4, regularRotation} from "../quant.vok";
+import {BF16, F32, I4, I8, Tensor, bytesOf, concat, fromData, placed, zeros} from "../tensor/core.vok";
+import {Lazy, lazy} from "../tensor/lazy.vok";
+import {lazyMatmul, lazyMatmulIn} from "../tensor/core.vok";
+import {onDevice} from "../tensor/core.vok";
+import {conv1d, conv2d, groupNorm, window} from "./conv.vok";
+import {affine, chunkOf, layerNorm, rowTurns} from "./rows.vok";
+import * as Tile from "../tile/ir.vok";
+import {kernel} from "../tile/launch.vok";
+
+// ---- Modulated norm and INT8 rows ---------------------------------------------------------
+/** Each row of x ([rows, width] F32) over its RMS (with `centered`, LayerNorm's: less its mean, over its standard
+ * deviation), times w, times 1 + scale and plus shift of its modulation row (map[r], an F32 row index into shift and
+ * scale): a diffusion transformer's adaptive norm (AdaLN). F32 on the host, BF16 on a GPU. */
+export function modulatedNorm(
+    x: Tensor, w: Tensor, shift: Tensor, scale: Tensor, map: Tensor, eps: f64, centered: bool = false
+): Tensor {
+    const gpu2 = x.gpu();
+    const y = gpu2 === undefined ? fromData(x.shape, new Array(x.size()).fill(0.0))
+        : onDevice(x.shape, gpu2, gpu2.bytes(2 * x.size()), BF16);
+    return modulatedNormInto(x, w, shift, scale, map, eps, y, centered);
+}
+/** Program r's row of `x` (read in turns of `chunk`): its mean (0 unless `centered`) and 1 / sqrt(variance + eps),
+ * the variance the mean square less the square of the mean. */
+function rowMoments(p: Tile.Program, x: Tile.In, width: i64, eps: f64, centered: bool): Vec<Tile.Tile> {
+    const r = p.id(0); const turns = p.int((width + chunkOf(width) - 1) / chunkOf(width));
+    const zero = p.zeros([1, chunkOf(width)]);
+    const sums = p.loop(p.int(0), turns, [zero, zero], (j, c): Vec<Tile.Tile> => {
+        const v = x.at([r, j]); return [c[0].add(v.mul(v)), c[1].add(v)];
+    });
+    const mean = centered ? sums[1].sum(1).div(p.k(f64(width))) : p.k(0);
+    const square = sums[0].sum(1).div(p.k(f64(width)));
+    return [mean, (centered ? square.sub(mean.mul(mean)) : square).add(p.k(eps)).rsqrt()];
+}
+/** Program r's modulation row map[r], as an index into a [modulation rows, width] tensor. */
+function mapRow(p: Tile.Program, map: i64): Tile.Index { return p.read(map, [1]).at([p.id(0)]).to(Tile.I64).index(); }
+/** modulatedNorm into y (BF16 on a GPU, F32 on the host); y as written (on the host a new tensor: a Vec is a value). */
+export function modulatedNormInto(
+    x: Tensor, w: Tensor, shift: Tensor, scale: Tensor, map: Tensor, eps: f64, y: Tensor, centered: bool = false
+): Tensor {
+    return MODULATED.run([x.shape[0]], [y, x, w, shift, scale, map], [f64(x.shape[1]), eps, centered ? 1 : 0])[0];
+}
+const MODULATED = kernel((p, a): void => {
+    const width = i64(a[0]); const eps = a[1]; const centered = a[2] !== 0; const chunk = chunkOf(width);
+    const X = p.read(1, [1, chunk]); const W = p.read(2, [chunk]); const shifts = p.read(3, [1, chunk]);
+    const scales = p.read(4, [1, chunk]); const s = rowMoments(p, X, width, eps, centered); const row = mapRow(p, 5);
+    rowTurns(p, p.write(0, [1, chunk]), width, (j): Tile.Tile => {
+        const normed = X.at([p.id(0), j]).sub(s[0]).mul(s[1]).mul(W.at([j]));
+        return normed.mul(scales.at([row, j]).add(p.k(1))).add(shifts.at([row, j]));
+    });
+});
+/** x ([rows, width] F32, on a GPU) plus, each row, y's row (BF16) over its RMS (eps) times w, times the row map[r] of
+ * gate ([modulation rows, width] F32): a block's output norm under its gate (Z-Image's sandwich norm). In place. */
+export function gatedNormAddInto(x: Tensor, y: Tensor, w: Tensor, gate: Tensor, map: Tensor, eps: f64): void {
+    assert(x.dtype() === F32 && y.dtype() === BF16 && y.shape[0] === x.shape[0]);
+    GATED.run([x.shape[0]], [x, y, w, gate, map], [f64(x.shape[1]), eps]);
+}
+const GATED = kernel((p, a): void => {
+    const width = i64(a[0]); const eps = a[1]; const chunk = chunkOf(width);
+    const X = p.read(0, [1, chunk]); const Y = p.read(1, [1, chunk]); const W = p.read(2, [chunk]);
+    const gates = p.read(3, [1, chunk]); const s = rowMoments(p, Y, width, eps, false); const row = mapRow(p, 4);
+    rowTurns(p, p.write(0, [1, chunk]), width, (j): Tile.Tile => {
+        return Y.at([p.id(0), j]).mul(s[1]).mul(W.at([j])).mul(gates.at([row, j])).add(X.at([p.id(0), j]));
+    });
+});
+/** Each of `rows` rows of `width` BF16 values (from address `at`, rows `stride` values apart, on `gpu`) over its RMS
+ * across the whole row (eps), times w (`width` F32 values), then, with cos and sin ([rows, width / 2] F32), each head of
+ * `head` values turned by split halves: value d < head / 2 with value d + head / 2 by its pair's angle (pair h head / 2
+ * + d of the row): LTX's QK norm, which spans every head, and its rotary. In place. */
+export function rowNormRopeInto(
+    gpu: Gpu,
+    at: u64,
+    stride: i64,
+    rows: i64,
+    width: i64,
+    head: i64,
+    w: Tensor,
+    eps: f64,
+    cos: Vec<Tensor> = [],
+    sin: Vec<Tensor> = []
+): void {
+    const rope = cos.length > 0;
+    assert(width % 256 === 0 && head % 2 === 0);
+    const kernel = gpu.compile(
+        `row norm rope ${width} ${head} ${stride} ${eps} ${rope}`,
+        (): Kernel => rowNormRopeKernel(width, head, stride, eps, rope)
+    );
+    gpu.launch(
+        kernel,
+        rows,
+        256,
+        [at, w.address(), rope ? cos[0].address() : w.address(), rope ? sin[0].address() : w.address()]
+    );
+}
+function rowNormRopeKernel(width: i64, head: i64, stride: i64, eps: f64, rope: bool): Kernel {
+    let k = K.kernel("rownormrope", 256);
+    const x = k.buffer("x", K.E_BF16); const w = k.buffer("w", K.E_F32);
+    const cos = k.buffer("cos", K.E_F32); const sin = k.buffer("sin", K.E_F32);
+    const part = k.workgroup(K.E_F32, 16);
+    const r = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const from = k.mul(r, k.long(stride)); const half = head / 2;
+    const sum = k.variable(k.float(0));
+    const i = k.repeat(t, k.long(width), k.long(256));
+    const v = k.load(x, k.add(from, i));
+    k.set(sum, k.fma(v, v, k.get(sum)));
+    k.next();
+    const inv = rowStats(k, k.get(sum), k.float(0), part, lane, warp, width, eps, false)[1];
+    // The row is read whole before any value changes.
+    k.barrier();
+    const p = k.repeat(t, k.long(width / 2), k.long(256));
+    const e1 = k.add(k.mul(k.udiv(p, k.long(half)), k.long(head)), k.urem(p, k.long(half)));
+    const e2 = k.add(e1, k.long(half));
+    const n1 = k.mul(k.mul(k.load(x, k.add(from, e1)), inv), k.load(w, e1));
+    const n2 = k.mul(k.mul(k.load(x, k.add(from, e2)), inv), k.load(w, e2));
+    if (rope) {
+        const angle = k.add(k.mul(r, k.long(width / 2)), p);
+        const c = k.load(cos, angle); const sn = k.load(sin, angle);
+        const y = k.turned(n1, n2, c, sn);
+        k.store(x, k.add(from, e1), y[0]); k.store(x, k.add(from, e2), y[1]);
+    } else {
+        k.store(x, k.add(from, e1), n1); k.store(x, k.add(from, e2), n2);
+    }
+    k.next();
+    return k;
+}
+/** A row's mean (0 unless `centered`) and 1 / sqrt(variance + eps) from each thread's sum of squares and of values
+ * (`part`: 16 F32 of workgroup memory, 8 warps). Every lane must run it (warp sums). */
+function rowStats(
+    k: mut Kernel, squares: i64, values: i64, part: i64, lane: i64, warp: i64, width: i64, eps: f64, centered: bool
+): Vec<i64> {
+    const ws = k.warpSum(squares); const wv = k.warpSum(values);
+    k.when(k.eq(lane, k.long(0))); k.sstore(part, warp, ws); k.sstore(part, k.add(warp, k.long(8)), wv); k.end();
+    k.barrier();
+    let total = k.sload(part, k.long(0)); let mass = k.sload(part, k.long(8));
+    for (const j of range(1, 8)) {
+        total = k.add(total, k.sload(part, k.long(j)));
+        mass = k.add(mass, k.sload(part, k.long(8 + j)));
+    }
+    // LayerNorm: the variance is the mean square less the square of the mean.
+    const mean = centered ? k.div(mass, k.float(f64(width))) : k.float(0);
+    const square = k.div(total, k.float(f64(width)));
+    return [
+        mean, k.div(k.float(1), k.sqrt(k.add(centered ? k.sub(square, k.mul(mean, mean)) : square, k.float(eps))))
+    ];
+}
+/** Rows of x (BF16 on a GPU, a multiple of 256 wide) as INT8 over a scale a row, as ConvRot quantizes activations
+ * (WanGP's asym_w4a8_int8, comfy-kitchen's int8_linear): each 256 values times the regular Hadamard matrix over 16
+ * (Kernel.hadamard regular: its outputs in that order, so the weights take K.regularSource and K.regularSign), in F32
+ * (y); s = max |y| / 127 a row ([rows, 1] F32, at least 1e-30); q = y / s to nearest even within [-128, 127]. Those
+ * references round y and y / s to BF16 first, which moves a code by one where the BF16 step passes a half: LTX-2.5's
+ * video velocity was 26.7% off its BF16-activation result with that rounding and 22.6% without it (ComfyUI's 20.8%).
+ * [q, s]. With 4 `bits`, q is I4: s = max |y| / 7, q within [-8, 7]. On the host x holds BF16 values (as F32) and q
+ * the integers (as F32): the same steps, the transform vok/math's. */
+export function int8Rows(x: Tensor, bits: i64 = 8): Vec<Tensor> {
+    const n = x.shape[0]; const width = x.shape[1];
+    if (x.isHost()) { return hostInt8Rows(x.flat(), n, width, bits === 4 ? 7 : 127); }
+    const gpu = x.gpu()!; const dtype = bits === 4 ? I4 : I8;
+    const q = onDevice([n, width], gpu, gpu.bytes(bytesOf(dtype, n * width)), dtype);
+    const s = onDevice([n, 1], gpu, gpu.bytes(n * 4), F32);
+    int8RowsInto(x, q, s);
+    return [q, s];
+}
+function hostInt8Rows(x: Vec<f32>, n: i64, width: i64, most: f64): Vec<Tensor> {
+    assert(width % ROTATED === 0);
+    let q: Vec<f32> = new Array(n * width).fill(0.0); let scales: Vec<f32> = [];
+    let v: Vec<f32> = new Array(ROTATED).fill(0.0);
+    for (const r of range(0, n)) {
+        let top = 0.0;
+        for (const g of range(0, width / ROTATED)) {
+            const from = r * width + g * ROTATED;
+            for (const t of range(0, ROTATED)) { v[t] = f64(regularSign(t)) * f64(x[from + t]); }
+            Math.hadamard(v, 0, ROTATED);
+            for (const t of range(0, ROTATED)) {
+                q[from + t] = Math.roundF32(f64(v[t]) * 0.0625);
+                top = Math.max(top, Math.fabs(f64(q[from + t])));
+            }
+        }
+        const scale = Math.max(Math.roundF32(top / most), 1.0e-30);
+        scales.push(scale);
+        for (const t of range(r * width, (r + 1) * width)) {
+            q[t] = Math.min(Math.max(Math.rint(Math.roundF32(f64(q[t]) / scale)), -most - 1), most);
+        }
+    }
+    return [fromData([n, width], q), fromData([n, 1], scales)];
+}
+// ---- Rotary row order --------------------------------------------------------------------------------------------
+/** Head rows of q and k (the first 2 width rows of a QKV weight, or a norm weight of head values) with each head's
+ * even values first, then its odd ones: interleaved rotary pairs become the halves the rotary kernels turn. */
+export function pairsFirst(t: Tensor, heads: i64, head: i64): Tensor {
+    const cols = t.shape.length === 2 ? t.shape[1] : 1;
+    return t.reshape([heads, head / 2, 2, cols]).permute([0, 2, 1, 3]).reshape(t.shape);
+}
+
+// ---- Linears -----------------------------------------------------------------------------------------------------
+/** A linear [out, in] in one of its formats, with its bias ([1, out] F32; [0]: none) and its LoRA's A ([rank, in])
+ * and B ([out, rank]), applied beside it ([0] each: none). Every model's linear is one. Its formats on a GPU:
+ * - BF16: `weight` BF16, `scale` [0].
+ * - INT8 or INT4 through ConvRot (int8Rows): `weight` I8 or I4, `scale` each output's ([1, out] F32).
+ * - W4 (H3's): `weight` its codes ([out, in / 2] U8), `groups` and `codebook` their decoding (Q.W4), `scale` as INT8.
+ * A quantized linear's LoRA A is INT8 as int8Rows makes it, its row scales in B's columns, or BF16. On the host the
+ * weight is f32 values (W4: the code bytes as numbers) and the rest as on a GPU. */
+export type Linear = {
+    weight: Tensor; scale: Tensor; bias: Tensor; groups: Tensor; codebook: Tensor; a: Tensor; b: Tensor;
+};
+/** The linear of BF16 (or host f32) `weight` and `bias` ([1, out]; [0]: none). */
+export function linearOf(weight: Tensor, bias: Tensor): Linear {
+    const none = fromData([0], []);
+    return { weight: weight, scale: none, bias: bias, groups: none, codebook: none, a: none, b: none };
+}
+/** The linear of quantized `weight` (INT8 or INT4 rows) and its output scales ([1, out] F32), no bias. */
+export function int8Of(weight: Tensor, scale: Tensor): Linear {
+    const l = linearOf(weight.isHost() ? weight.packed(true, I8) : weight, fromData([0], []));
+    return { ...l, scale: scale };
+}
+/** The linear of W4 codes `codes` and their decoding, no bias. */
+export function w4Of(codes: Tensor, w: W4): Linear {
+    const l = linearOf(codes, fromData([0], []));
+    return { ...l, scale: w.scale, groups: w.groups, codebook: w.codebook };
+}
+/** Whether its weight is quantized (INT8, INT4 or W4): its input goes as int8Rows (Linear.ofRows). */
+export function Linear.isInt8(self: Linear): bool { return self.scale.shape[0] > 0; }
+/** Whether its weight is W4 codes, decoded to INT8 before its product (W4.decodeInto). */
+export function Linear.isW4(self: Linear): bool { return self.groups.shape[0] > 0; }
+/** Whether it has a LoRA. */
+export function Linear.hasLora(self: Linear): bool { return self.a.shape[0] > 0; }
+/** Whether it has a bias. */
+export function Linear.hasBias(self: Linear): bool { return self.bias.shape[0] > 0; }
+/** The decoding of its W4 codes. */
+export function Linear.w4(self: Linear): W4 {
+    return { groups: self.groups, codebook: self.codebook, scale: self.scale };
+}
+/** Its outputs. */
+export function Linear.outputs(self: Linear): i64 { return self.weight.shape[0]; }
+/** Its tensors in a fixed order (linearFrom reads them back): to stage them as bytes. */
+export function Linear.tensors(self: Linear): Vec<Tensor> {
+    return [self.weight, self.scale, self.bias, self.groups, self.codebook, self.a, self.b];
+}
+/** The tensors a linear is made of (Linear.tensors), from `at`. */
+export function linearFrom(ts: Vec<Tensor>, at: i64): Linear {
+    return {
+        weight: ts[at], scale: ts[at + 1], bias: ts[at + 2], groups: ts[at + 3], codebook: ts[at + 4], a: ts[at + 5],
+        b: ts[at + 6]
+    };
+}
+/** The tensors in a Linear (Linear.tensors). */
+export const LINEAR_TENSORS: i64 = 7;
+/** The BF16 linear quantized once as int8Rows quantizes x: its rows through ConvRot to INT8 over a scale a row (INT4
+ * with 4 `bits`, where K.hasI4Mma: about 1.8 times the products' speed, at a loss of quality), where the GPU has INT8
+ * matrix cores (twice BF16's speed); else itself (on the host, already quantized, or without INT8 matrix cores: Apple
+ * GPUs). Its bias and LoRA stay. */
+export function Linear.quantized(self: Linear, bits: i64 = 8): Linear {
+    if (self.weight.isHost() || self.isInt8()) { return self; }
+    const g = self.weight.gpu()!;
+    if (!K.hasI8Mma(g.kind, g.arch)) { return self; }
+    const q = int8Rows(self.weight, bits);
+    return { ...self, weight: q[0], scale: q[1].reshape([1, q[1].shape[0]]) };
+}
+/** The quantized linear (W4 or INT8) as BF16: on a GPU without INT8 matrix cores, and before a requantization. Its
+ * INT8 weights times each output's scale, turned back from ConvRot's rotation: int8Rows takes each 256 inputs x to
+ * y = R x, so the weights of x are those of y times R. Its LoRA stays: its A must be BF16, not INT8. */
+export function Linear.dequantized(self: Linear): Linear {
+    if (!self.isInt8()) { return self; }
+    const gpu = self.weight.gpu()!; let q = self.weight;
+    if (self.isW4()) {
+        q = onDevice([q.shape[0], 2 * q.shape[1]], gpu, gpu.bytes(2 * q.size()), I8);
+        self.w4().decodeInto(self.weight, q);
+    }
+    const out = q.shape[0]; const inputs = q.shape[1];
+    const scaled = lazy(q).mul(lazy(self.scale.reshape([out, 1]))).evalIn(BF16);
+    const rows = scaled.reshape([out * inputs / ROTATED, ROTATED]);
+    const w = lazyMatmul(rows, false, regularRotation(gpu), false).evalIn(BF16).reshape([out, inputs]);
+    const none = fromData([0], []);
+    return { ...self, weight: w, scale: none, groups: none, codebook: none };
+}
+/** Its outputs lo .. hi (the keys and values of a fused QKV, say) as a linear of their own: a BF16 or INT8 one, its
+ * LoRA's A shared and B's rows lo .. hi. */
+export function Linear.rows(self: Linear, lo: i64, hi: i64): Linear {
+    assert(!self.isW4());
+    const part = (
+        t: Tensor
+    ): Tensor => t.shape[
+        0
+    ] === 0 ? t : t.reshape(
+        [t.size(), 1]
+    ).rows(
+        lo, hi
+    ).reshape(
+        [1, hi - lo]
+    );
+    const b = self.hasLora() ? self.b.rows(lo, hi) : self.b;
+    return { ...self, weight: self.weight.rows(lo, hi), scale: part(self.scale), bias: part(self.bias), b: b };
+}
+/** x ([n, in] BF16) through a BF16 linear: [n, out], not yet computed. */
+export function Linear.of(self: Linear, x: Tensor): Lazy {
+    const y = lazyMatmulIn(x, false, self.weight, true, -1);
+    return self.bias.shape[0] > 0 ? y.add(lazy(self.bias)) : y;
+}
+/** INT8 rows q with their scales s (int8Rows') through an INT8 linear: [n, out], not yet computed. */
+export function Linear.ofRows(self: Linear, q: Tensor, s: Tensor): Lazy {
+    const y = lazyMatmulIn(q, false, self.weight, true, q.isHost() ? I8 : -1).mul(lazy(s)).mul(lazy(self.scale));
+    return self.bias.shape[0] > 0 ? y.add(lazy(self.bias)) : y;
+}
+/** int8Rows into q ([rows, width] I8, or I4 for 4 bits) and s ([rows, 1] F32). */
+export function int8RowsInto(x: Tensor, q: Tensor, s: Tensor): void {
+    const gpu = x.gpu()!; const width = x.shape[1]; const four = q.dtype() === I4;
+    assert(width % ROTATED === 0 && x.dtype() === BF16);
+    const kernel = gpu.compile(
+        `int8 rows ${width}${four ? " i4" : ""}`, (): Kernel => int8RowsKernel(width, false, false, 0, false, four)
+    );
+    gpu.launch(kernel, x.shape[0], 256, [q.address(), s.address(), 0u, x.address(), 0u, 0u, 0u, 0u]);
+}
+/** int8Rows of modulatedNorm's rows of x (F32) in one pass, into q and s; with `y` modulatedNorm's values there too. */
+export function modulatedInt8RowsInto(
+    x: Tensor,
+    w: Tensor,
+    shift: Tensor,
+    scale: Tensor,
+    map: Tensor,
+    eps: f64,
+    y: Option<Tensor>,
+    q: Tensor,
+    s: Tensor,
+    centered: bool = false
+): void {
+    const gpu = x.gpu()!; const width = x.shape[1];
+    assert(width % ROTATED === 0 && x.dtype() === F32);
+    const keep = y !== undefined; const four = q.dtype() === I4;
+    const kernel = gpu.compile(
+        `int8 rows norm ${width} ${eps} ${keep} ${centered}${four ? " i4" : ""}`,
+        (): Kernel => int8RowsKernel(width, true, keep, eps, centered, four)
+    );
+    gpu.launch(
+        kernel,
+        x.shape[0],
+        256,
+        [
+            q.address(),
+            s.address(),
+            keep ? y!.address() : 0u,
+            x.address(),
+            w.address(),
+            shift.address(),
+            scale.address(),
+            map.address()
+        ]
+    );
+}
+/** The 8 values (16 bytes, F32 when `f32`, else BF16 pairs of 4 words, the first in the low half) of buffer x from
+ * element `at`. */
+function laneValues(k: mut Kernel, x: i64, at: i64, f32: bool): Vec<i64> {
+    let v: Vec<i64> = [];
+    if (f32) {
+        for (const h of range(0, 2)) {
+            const q = k.load4(x, k.add(at, k.long(4 * h)), k.truth(true));
+            for (const j of range(0, 4)) { v.push(k.lane(q, j)); }
+        }
+        return v;
+    }
+    const q = k.load4(x, at, k.truth(true));
+    for (const j of range(0, 4)) {
+        const word = k.lane(q, j);
+        v.push(k.bits(K.F32, k.shl(word, k.int(16)))); v.push(k.bits(K.F32, k.and(word, k.int(-65536))));
+    }
+    return v;
+}
+/** Workgroup r: row r of `width` values (a multiple of 256), quantized as int8Rows does. Warp w takes the rotations of
+ * groups w, w + 8, ...; lane l a group's values 8 l to 8 l + 7 (16 bytes), which stay in its registers. The values:
+ * x's BF16 row, or with `norm` modulatedNorm of an F32 row (w, shift, scale and map as modulatedNormKernel's), which
+ * `keep` stores to y too. */
+function int8RowsKernel(width: i64, norm: bool, keep: bool, eps: f64, centered: bool, four: bool = false): Kernel {
+    let k = K.kernel("int8rows", 256);
+    const out = k.buffer("out", K.E_I32); const scale = k.buffer("scale", K.E_F32); const y = k.buffer("y", K.E_BF16);
+    const x = k.buffer("x", norm ? K.E_F32 : K.E_BF16);
+    const w = k.buffer("w", K.E_F32);
+    const shift = k.buffer("shift", K.E_F32);
+    const mscale = k.buffer("mscale", K.E_F32);
+    const map = k.buffer("map", K.E_F32);
+    const part = k.workgroup(K.E_F32, 24);
+    const r = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const groups = width / ROTATED; const turns = (groups + 7) / 8;
+    const from = k.mul(r, k.long(width));
+    // Turn by turn: whether the warp's group is in the row (the last turn's may not be), and the lane's first column.
+    let active: Vec<i64> = []; let first: Vec<i64> = [];
+    for (const turn of range(0, turns)) {
+        const g = k.add(k.long(8 * turn), warp);
+        const inside = k.lt(g, k.long(groups));
+        active.push(inside);
+        first.push(k.add(k.mul(k.select(inside, g, k.long(groups - 1)), k.long(ROTATED)), k.mul(lane, k.long(8))));
+    }
+    let held: Vec<Vec<i64>> = [];
+    for (const turn of range(0, turns)) { held.push(laneValues(k, x, k.add(from, first[turn]), norm)); }
+    if (norm) {
+        let squares = k.float(0); let plain = k.float(0);
+        for (const turn of range(0, turns)) {
+            for (const e of range(0, 8)) {
+                const v = k.select(active[turn], held[turn][e], k.float(0));
+                squares = k.fma(v, v, squares); plain = k.add(plain, v);
+            }
+        }
+        const stats = rowStats(k, squares, plain, part, lane, warp, width, eps, centered);
+        const row = k.mul(k.to(K.I64, k.load(map, r)), k.long(width));
+        for (const turn of range(0, turns)) {
+            for (const h of range(0, 2)) {
+                const col = k.add(first[turn], k.long(4 * h));
+                const wv = k.load4(w, col, k.truth(true));
+                const sv = k.load4(mscale, k.add(row, col), k.truth(true));
+                const bv = k.load4(shift, k.add(row, col), k.truth(true));
+                for (const j of range(0, 4)) {
+                    const normed = k.mul(k.mul(k.sub(held[turn][4 * h + j], stats[0]), stats[1]), k.lane(wv, j));
+                    held[
+                        turn
+                    ][
+                        4 * h + j
+                    ] = k.roundTo(
+                        K.E_BF16, k.fma(normed, k.add(k.float(1), k.lane(sv, j)), k.lane(bv, j))
+                    );
+                }
+            }
+            if (keep) {
+                k.when(active[turn]);
+                for (const j of range(0, 4)) {
+                    k.store2(
+                        y, k.add(from, k.add(first[turn], k.long(2 * j))), held[turn][2 * j], held[turn][2 * j + 1]
+                    );
+                }
+                k.end();
+            }
+        }
+    }
+    let top = k.float(0);
+    for (const turn of range(0, turns)) {
+        const u = k.hadamard(held[turn], lane, ROTATED, true);
+        for (const e of range(0, 8)) {
+            held[turn][e] = u[e];
+            top = k.max(top, k.select(active[turn], k.abs(held[turn][e]), k.float(0)));
+        }
+    }
+    const m = k.warpMax(top);
+    k.when(k.eq(lane, k.long(0))); k.sstore(part, k.add(warp, k.long(16)), m); k.end();
+    k.barrier();
+    let all = k.sload(part, k.long(16));
+    for (const j of range(1, 8)) { all = k.max(all, k.sload(part, k.long(16 + j))); }
+    const most = four ? 7.0 : 127.0;
+    const sc = k.max(k.div(all, k.float(most)), k.float(1.0e-30));
+    k.when(k.eq(t, k.long(0))); k.store(scale, r, sc); k.end();
+    // Four INT8 values a word, two words a lane a turn; or eight INT4 values, one word.
+    const per = four ? 8 : 4; const bits = four ? 4 : 8; const mask = four ? 15 : 255;
+    for (const turn of range(0, turns)) {
+        k.when(active[turn]);
+        for (const h of range(0, 8 / per)) {
+            let word = k.int(0);
+            for (const e of range(0, per)) {
+                const q = k.rint(k.div(held[turn][per * h + e], sc));
+                word = k.or(
+                    word,
+                    k.shl(
+                        k.and(k.to(K.I32, k.min(k.max(q, k.float(-most - 1)), k.float(most))), k.int(mask)),
+                        k.int(bits * e)
+                    )
+                );
+            }
+            k.store(out, k.ushr(k.add(from, k.add(first[turn], k.long(per * h))), k.long(four ? 3 : 2)), word);
+        }
+        k.end();
+    }
+    return k;
+}
+
+// ---- Weights by name ---------------------------------------------------------------------------------------------
+/** A model's tensors by the names of its file ("encoder.layers.0.attention.q_proj.weight"), where they run: the one way
+ * a model reads its weights by name. A module `name` holds `name.weight` and, where it has one, `name.bias`. */
+export type Scope = { named: Map<string, Tensor>; };
+export function scopeOf(named: Map<string, Tensor>): Scope { return { named: named }; }
+/** The tensor `name`; a missing name is a fault of the loader, which checks the names. */
+export function Scope.w(self: Scope, name: string): Tensor { return self.named.get(name)!; }
+/** Rows x through linear `name` (its weight [out, in] and, where it has one, its bias), computed in `compute` on a
+ * GPU. */
+export function Scope.linear(self: Scope, x: Tensor, name: string, compute: i64 = F32): Tensor {
+    const w = self.w(`${name}.weight`); const b = self.named.get(`${name}.bias`);
+    return b !== undefined ? affine(x, w, b, compute) : lazyMatmulIn(x, false, w, true, x.isHost() ? -1 : compute).eval();
+}
+/** Rows x through layer norm `name` (its weight and bias). */
+export function Scope.layerNorm(self: Scope, x: Tensor, name: string, eps: f64): Tensor {
+    return layerNorm(x, self.w(`${name}.weight`), self.w(`${name}.bias`), eps)[0];
+}
+/** x ([c, ...] f32) through group norm `name` (its weight and bias) of `groups` groups, then SiLU when `silu`, as
+ * `dtype` (BF16 for a product that reads it next). */
+export function Scope.groupNorm(
+    self: Scope, x: Tensor, name: string, groups: i64, eps: f64, silu: bool = false, dtype: i64 = F32
+): Tensor {
+    return groupNorm(x, groups, self.w(`${name}.weight`), self.w(`${name}.bias`), eps, silu, dtype);
+}
+/** x ([frames, c, ...] f32) through group norm `name` frame by frame (each frame's own statistics, as a video model
+ * that folds its frames into the batch), then SiLU when `silu`, as `dtype`: one pass over all frames. */
+export function Scope.frameNorm(
+    self: Scope, x: Tensor, name: string, groups: i64, eps: f64, silu: bool = false, dtype: i64 = F32
+): Tensor {
+    const f = x.shape[0]; const c = x.shape[1]; let ws: Vec<Tensor> = []; let bs: Vec<Tensor> = [];
+    for (const i of range(0, f)) { ws.push(self.w(`${name}.weight`)); bs.push(self.w(`${name}.bias`)); }
+    const rest = x.size() / (f * c); const along = (ts: Vec<Tensor>): Tensor => f === 1 ? ts[0] : concat(ts, 0);
+    return groupNorm(x.reshape([f * c, rest]), f * groups, along(ws), along(bs), eps, silu, dtype).reshape(x.shape);
+}
+/** x ([c, h, w]) through the 2-d convolution `name` (a square weight [o, c / groups, k, k], and its bias where it has
+ * one) at `stride` over `pad` zeros around (unset: the pad that keeps the size at stride 1), then `act` (as
+ * Conv2d.act), the products in `compute`: [o, rows, columns] F32. */
+export function Scope.conv2d(
+    self: Scope, x: Tensor, name: string, stride: i64 = 1, pad: i64 = -1, act: i64 = 0, compute: i64 = BF16, groups: i64 = 1
+): Tensor {
+    const w = self.w(`${name}.weight`); assert(w.shape[2] === w.shape[3]);
+    const how = window(w.shape[2], stride, pad, groups).then(act);
+    return conv2d(x, w, self.named.get(`${name}.bias`) ?? zeros([0]), how, compute).evalIn(F32)
+        .reshape([w.shape[0], how.rows(x.shape[1]), how.columns(x.shape[2])]);
+}
+/** x ([t, channels]) through the 1-D convolution `name`, with its bias when `biased`. */
+export function Scope.conv1d(
+    self: Scope, x: Tensor, name: string, stride: i64, pad: i64, dilation: i64, biased: bool
+): Tensor {
+    let bias: Vec<Tensor> = []; if (biased) { bias.push(self.w(`${name}.bias`)); }
+    return conv1d(x, self.w(`${name}.weight`), bias, stride, pad, dilation);
+}
+
+// ---- A quantized linear's input ----------------------------------------------------------------------------------
+/** Room for the input of a quantized linear (Linear.ofRows): its rows as INT8 or INT4 and a scale a row, as
+ * int8RowsInto writes them. A model makes one for a step's widest rows; each product views the part it needs, so a
+ * step allocates nothing. */
+export type Rows8 = { gpu: Gpu; codes: Buffer; scales: Buffer; };
+/** Rows8 for `rows` rows of at most `width` values. */
+export function rows8Of(gpu: Gpu, rows: i64, width: i64): Rows8 {
+    return { gpu: gpu, codes: gpu.bytes(Math.maxI64(rows * width, 1))!, scales: gpu.bytes(Math.maxI64(4 * rows, 4))! };
+}
+/** The codes of `rows` rows of `width` values ([rows, width] of `dtype`: I8 or I4). */
+export function Rows8.q(self: Rows8, rows: i64, width: i64, dtype: i64 = I8): Tensor {
+    return placed([rows, width], self.gpu, self.codes.view(0, bytesOf(dtype, rows * width)), dtype);
+}
+/** The scales of `rows` rows ([rows, 1] F32). */
+export function Rows8.s(self: Rows8, rows: i64): Tensor {
+    return placed([rows, 1], self.gpu, self.scales.view(0, 4 * rows), F32);
+}

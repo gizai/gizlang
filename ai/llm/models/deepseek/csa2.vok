@@ -1,0 +1,2015 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/deepseek/csa2: DeepSeek-V4.1-Flash Compressed Sparse Attention v2 (CSA2) — Flash-CSA2 v3,
+// BF16 KV store, Compressor (softmax pooling), 2-level Hierarchical Sparse Indexer, unified SWA+Sparse attention,
+// and CPU-offloaded Engram n-gram conditional memory with fused GPU gating.
+import * as Math from "vok/math";
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+import * as RowOps from "../../../netops/rows.vok";
+import {roundUp} from "../../../quant.vok";
+import {groupedLinear, linear, linears, rowsView} from "../../gemm.vok";
+import {Arch, ATTENTION, LOCAL, NOPE} from "../../shape.vok";
+import {
+    Csa2Layer, Csa2State, Engine, F_GD, F_H, LEVELS, Layer, Model, Rows, W_DESC, W_MAP, W_MLA_KV, W_P, W_PARTS, W_Q, W_SCRATCH, W_Y,
+    addressAt, attentionLayers, descLocal, descRope, descRows
+} from "../../state.vok";
+import {loadI64} from "../../kv.vok";
+import * as Engram from "./engram.vok";
+// ---- GPU Kernels: Engram Fused Gated Stream Injection --------------------------------------------------------------
+
+/** Single-pass vectorized (128-bit load4) Engram gated residual injection into `hc` streams:
+ * For each `(row, stream s)`: computes `dot = sum(h * q_w * k_w * key) * rstd_h * rstd_k / sqrt(dim)`,
+ * `gate = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot))`, and updates `h[r, s, c] += gate * value[r, c]` in-place.
+ * Exact match to `Engram.forward` (`model.py:350-366`). */
+export function engramGateKernel(dim: i64, hc: i64, eps: f64): Kernel {
+    assert(dim % 4 === 0);
+    let k = K.kernel("k_eg_g", 256);
+    const h = k.buffer("h", K.E_F32);       // [n, hc, dim] in-place
+    const kv = k.buffer("kv", K.E_F32);     // [n, (hc + 1) * dim]: [keys(hc*dim), value(dim)]
+    const qw = k.buffer("qw", K.E_F32);     // [hc, dim]
+    const kw = k.buffer("kw", K.E_F32);     // [hc, dim]
+    const b = k.gid(); const t = k.tid();
+    const r = k.udiv(b, k.long(hc)); const s = k.urem(b, k.long(hc));
+    const hBase = k.add(k.mul(r, k.long(hc * dim)), k.mul(s, k.long(dim)));
+    const kvRow = k.mul(r, k.long((hc + 1) * dim));
+    const kBase = k.add(kvRow, k.mul(s, k.long(dim)));
+    const vBase = k.add(kvRow, k.long(hc * dim));
+    const wBase = k.mul(s, k.long(dim));
+    // Pass 1: fused load4 for ssH, ssK, and weighted dot product.
+    const ssH = k.variable(k.float(0.0));
+    const ssK = k.variable(k.float(0.0));
+    const dotV = k.variable(k.float(0.0));
+    const c = k.repeat(k.mul(t, k.long(4)), k.long(dim), k.long(1024));
+    const hv = k.load4(h, k.add(hBase, c), k.truth(true));
+    const kv4 = k.load4(kv, k.add(kBase, c), k.truth(true));
+    const qv = k.load4(qw, k.add(wBase, c), k.truth(true));
+    const kwv = k.load4(kw, k.add(wBase, c), k.truth(true));
+    let lh = k.float(0.0); let lk = k.float(0.0); let ld = k.float(0.0);
+    for (const q of range(0, 4)) {
+        const xh = k.lane(hv, q); const xk = k.lane(kv4, q);
+        const w = k.mul(k.lane(qv, q), k.lane(kwv, q));
+        lh = k.fma(xh, xh, lh);
+        lk = k.fma(xk, xk, lk);
+        ld = k.fma(k.mul(xh, w), xk, ld);
+    }
+    k.set(ssH, k.add(k.get(ssH), lh));
+    k.set(ssK, k.add(k.get(ssK), lk));
+    k.set(dotV, k.add(k.get(dotV), ld));
+    k.next();
+    const rstdH = k.rmsScale(k.groupSum(k.get(ssH)), dim, eps);
+    const rstdK = k.rmsScale(k.groupSum(k.get(ssK)), dim, eps);
+    const dot = k.mul(k.mul(k.groupSum(k.get(dotV)), k.mul(rstdH, rstdK)), k.float(1.0 / sqrt(f64(dim))));
+    const mag = k.sqrt(k.max(k.abs(dot), k.float(1.0e-6)));
+    const signedMag = k.select(k.lt(dot, k.float(0.0)), k.neg(mag), mag);
+    const gate = k.sigmoid(signedMag);
+    // Pass 2: fused load4 + store2 update h += gate * value.
+    const c2 = k.repeat(k.mul(t, k.long(4)), k.long(dim), k.long(1024));
+    const hv2 = k.load4(h, k.add(hBase, c2), k.truth(true));
+    const vv2 = k.load4(kv, k.add(vBase, c2), k.truth(true));
+    const dst = k.add(hBase, c2);
+    k.store2(h, dst, k.fma(gate, k.lane(vv2, 0), k.lane(hv2, 0)), k.fma(gate, k.lane(vv2, 1), k.lane(hv2, 1)));
+    k.store2(h, k.add(dst, k.long(2)), k.fma(gate, k.lane(vv2, 2), k.lane(hv2, 2)), k.fma(gate, k.lane(vv2, 3), k.lane(hv2, 3)));
+    k.next();
+    return k;
+}
+
+/** CPU exact reference for `Engram.forward` (`model.py:350-366`). */
+export function cpuEngramGate(
+    h: mut Vec<f32>, kv: Vec<f32>, qw: Vec<f32>, kw: Vec<f32>, n: i64, dim: i64, hc: i64, eps: f64
+): void {
+    const invSqrtD = 1.0 / sqrt(f64(dim));
+    for (const r of range(0, n)) {
+        const kvRow = r * (hc + 1) * dim;
+        const vBase = kvRow + hc * dim;
+        for (const s of range(0, hc)) {
+            const hBase = r * hc * dim + s * dim;
+            const kBase = kvRow + s * dim;
+            const wBase = s * dim;
+            let ssH = 0.0; let ssK = 0.0; let dot = 0.0;
+            for (const c of range(0, dim)) {
+                const xh = f64(h[hBase + c]); const xk = f64(kv[kBase + c]);
+                ssH += xh * xh; ssK += xk * xk;
+                dot += xh * f64(qw[wBase + c]) * f64(kw[wBase + c]) * xk;
+            }
+            const rstd = 1.0 / sqrt(ssH / f64(dim) + eps) * (1.0 / sqrt(ssK / f64(dim) + eps));
+            const d = dot * rstd * invSqrtD;
+            const mag = sqrt(Math.max(Math.abs(d), 1.0e-6));
+            const gate = Math.sigmoid(d < 0.0 ? -mag : mag);
+            for (const c of range(0, dim)) {
+                h[hBase + c] = f64(h[hBase + c]) + gate * f64(kv[vBase + c]);
+            }
+        }
+    }
+}
+
+// ---- GPU Kernels: CSA2 Compressor & 2-Level Hierarchical Sparse Indexer --------------------------------------------
+
+/** Lossless ring-buffer KV stride for CSA2 SWA layers: when every attention layer has a positive sliding window
+ * `w` with `w + big < context`, allocates `maxWin + big` positions per layer instead of `context` (59x-325x VRAM
+ * reduction at 180K-1M context with zero accuracy loss). */
+export function csa2KvCap(a: Arch, context: i64, big: i64): i64 {
+    if (a.oLoraRank <= 0 || a.windows.length === 0) { return context; }
+    let maxWin: i64 = 0; let seenAttn = false;
+    for (const i of range(0, a.layers)) {
+        if (a.kinds[i] !== ATTENTION) { continue; }
+        seenAttn = true;
+        const w = i < a.windows.length ? a.windows[i] : 0;
+        if (w <= 0) { return context; }
+        if (w > maxWin) { maxWin = w; }
+    }
+    return seenAttn && maxWin > 0 && maxWin + big < context ? maxWin + big : context;
+}
+
+/** Unified CSA2 RMSNorm + optional tail RoPE + BF16/FP8-E4M3 store kernel covering shared KV (`layers > 0`),
+ * compressed KV (`writeBack = true`, `gatedPos = true`), and indexer K (`writeBack = false`, `gatedPos = true`).
+ * When `ring = true`, wraps `pos % maxPos` for lossless circular SWA buffers. */
+function csa2StoreNormRopeKernel(
+    name: string, width: i64, ropeDim: i64, srcStride: i64, eps: f64, turned: bool, interleaved: bool,
+    maxPos: i64, layers: i64, writeBack: bool, gatedPos: bool, fp8: bool = false, ring: bool = false
+): Kernel {
+    assert(width % 2 === 0 && width <= 512);
+    const nope = width - ropeDim; const pairs = width / 2; const halfRope = ropeDim / 2;
+    let k = K.kernel(name, 256);
+    const dstBuf = k.buffer("dst", fp8 ? K.E_E4M3 : K.E_BF16); const srcBuf = k.buffer("src", K.E_F32);
+    const normW = k.buffer("normW", K.E_F32); const rows = k.buffer("rows", K.E_F32);
+    const rope = k.buffer("rope", K.E_F32);
+    const layerAt = layers > 0 ? k.scalar("layerAt") : -1;
+    const ropeStride = k.scalar("ropeStride");
+    const r = k.gid(); const t = k.tid();
+    const slot = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    if (gatedPos) { k.when(k.ge(pos, k.long(0))); }
+    const src = k.mul(r, k.long(srcStride));
+    const slotOff = layers > 0 ? k.add(k.mul(slot, k.long(layers)), layerAt) : slot;
+    const slotPos = ring ? k.urem(pos, k.long(maxPos)) : pos;
+    const dst = k.mul(k.add(k.mul(slotOff, k.long(maxPos)), slotPos), k.long(width));
+    const active = k.lt(t, k.long(pairs));
+    const safeT = k.min(t, k.long(pairs - 1));
+    const inTail = k.ge(safeT, k.long(nope / 2));
+    const pairIdx = k.max(k.sub(safeT, k.long(nope / 2)), k.long(0));
+    const i0 = interleaved ? k.mul(safeT, k.long(2)) : k.select(inTail, k.add(k.long(nope), pairIdx), k.mul(safeT, k.long(2)));
+    const i1 = interleaved ? k.add(i0, k.long(1)) : k.select(inTail, k.add(k.long(nope + halfRope), pairIdx), k.add(i0, k.long(1)));
+    const x0 = k.select(active, k.load(srcBuf, k.add(src, i0)), k.float(0.0));
+    const x1 = k.select(active, k.load(srcBuf, k.add(src, i1)), k.float(0.0));
+    const scale = k.rmsScale(k.groupSum(k.fma(x0, x0, k.mul(x1, x1))), width, eps);
+    k.when(active);
+    let y0 = k.mul(k.mul(x0, scale), k.load(normW, i0));
+    let y1 = k.mul(k.mul(x1, scale), k.load(normW, i1));
+    if (writeBack) {
+        if (interleaved) { k.store2(srcBuf, k.add(src, i0), y0, y1); }
+        else { k.store(srcBuf, k.add(src, i0), y0); k.store(srcBuf, k.add(src, i1), y1); }
+    }
+    if (turned && ropeDim > 0) {
+        const ra = k.add(k.mul(r, ropeStride), k.mul(pairIdx, k.long(2)));
+        const c = k.select(inTail, k.load(rope, ra), k.float(1.0));
+        const s = k.select(inTail, k.load(rope, k.add(ra, k.long(1))), k.float(0.0));
+        const r0 = k.sub(k.mul(y0, c), k.mul(y1, s));
+        y1 = k.add(k.mul(y1, c), k.mul(y0, s)); y0 = r0;
+    }
+    if (interleaved && !fp8) { k.store2(dstBuf, k.add(dst, i0), y0, y1); }
+    else { k.store(dstBuf, k.add(dst, i0), y0); k.store(dstBuf, k.add(dst, i1), y1); }
+    k.end();
+    if (gatedPos) { k.end(); }
+    return k;
+}
+
+/** Emits a 256-thread CTA inclusive prefix sum over boolean `pred`, returning `[rank0Based, tileTotal]` (both I32). */
+function emitCtaPrefixSum(k: mut Kernel, wCounts: i64, lane: i64, warp: i64, pred: i64): Vec<i64> {
+    let inc = k.select(pred, k.int(1), k.int(0));
+    for (const off of [1, 2, 4, 8, 16]) {
+        const hasUp = k.ge(lane, k.long(off));
+        const src = k.select(hasUp, k.sub(lane, k.long(off)), k.long(0));
+        const up = k.select(hasUp, k.shuffle(inc, src), k.int(0));
+        inc = k.add(inc, up);
+    }
+    k.when(k.eq(lane, k.long(31))); k.sstore(wCounts, warp, inc); k.end();
+    k.barrier();
+    let wb = k.int(0); let tileTot = k.int(0);
+    for (const w of range(0, 8)) {
+        const ws = k.sload(wCounts, k.long(w));
+        wb = k.add(wb, k.select(k.lt(k.long(w), warp), ws, k.int(0)));
+        tileTot = k.add(tileTot, ws);
+    }
+    return [k.sub(k.add(wb, inc), k.int(1)), tileTot];
+}
+
+/** Softmax-weighted pooling of `ratio` consecutive tokens into 1 latent for `Compressor` (`ratio > 1`):
+ * Race-free for both multi-token prefill (reads in-batch group predecessors directly from `kvIn`/`scIn`) and
+ * single-token decode (reads prior-step partial group from `stKv`/`stSc`), writing non-aliasing `outLat` + `outRows`. */
+export function csa2CompressPoolKernel(hd: i64, ratio: i64): Kernel {
+    assert(hd % 4 === 0 && ratio >= 2);
+    let k = K.kernel("k_cs_cp", 256);
+    const outLat = k.buffer("outLat", K.E_F32);
+    const outRows = k.buffer("outRows", K.E_F32); // [n, 2]: (slot, groupPos) or (slot, -1) if incomplete
+    const kvIn = k.buffer("kvIn", K.E_F32);
+    const scIn = k.buffer("scIn", K.E_F32);
+    const stKv = k.buffer("stKv", K.E_F32);       // [slots, ratio, hd]
+    const stSc = k.buffer("stSc", K.E_F32);       // [slots, ratio, hd]
+    const rows = k.buffer("rows", K.E_F32);       // [n, 2]: (slot, pos)
+    const nRows = k.scalar("nRows");
+    const r = k.gid(); const t = k.tid();
+    const slot = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const sub = k.urem(pos, k.long(ratio));
+    const complete = k.eq(k.add(sub, k.long(1)), k.long(ratio));
+    const gPos = k.select(complete, k.udiv(pos, k.long(ratio)), k.long(-1));
+    k.when(k.eq(t, k.long(0)));
+    k.store(outRows, k.mul(r, k.long(2)), k.to(K.F32, slot));
+    k.store(outRows, k.add(k.mul(r, k.long(2)), k.long(1)), k.to(K.F32, gPos));
+    k.end();
+    const inBase = k.mul(r, k.long(hd));
+    const stBase = k.mul(slot, k.long(ratio * hd));
+    // Only persist an incomplete group into stKv/stSc when it is NOT completed later within this same batch!
+    const rem = k.sub(k.long(ratio - 1), sub);
+    const nextGroupRow = k.add(r, rem);
+    const nextInBatch = k.lt(nextGroupRow, nRows);
+    const safeNext = k.min(nextGroupRow, k.sub(nRows, k.long(1)));
+    const nextSameSlot = k.both(nextInBatch, k.eq(loadI64(k, rows, k.mul(safeNext, k.long(2))), slot));
+    const needPersist = k.both(k.lt(sub, k.long(ratio - 1)), k.not(nextSameSlot));
+    const c = k.repeat(k.mul(t, k.long(4)), k.long(hd), k.long(1024));
+    const kv4 = k.load4(kvIn, k.add(inBase, c), k.truth(true));
+    const sc4 = k.load4(scIn, k.add(inBase, c), k.truth(true));
+    k.when(needPersist);
+    const stAt = k.add(stBase, k.add(k.mul(sub, k.long(hd)), c));
+    k.store2(stKv, stAt, k.lane(kv4, 0), k.lane(kv4, 1));
+    k.store2(stKv, k.add(stAt, k.long(2)), k.lane(kv4, 2), k.lane(kv4, 3));
+    k.store2(stSc, stAt, k.lane(sc4, 0), k.lane(sc4, 1));
+    k.store2(stSc, k.add(stAt, k.long(2)), k.lane(sc4, 2), k.lane(sc4, 3));
+    k.end();
+    k.when(complete);
+    let m0 = k.float(-1.0e30); let m1 = k.float(-1.0e30); let m2 = k.float(-1.0e30); let m3 = k.float(-1.0e30);
+    let kvs: Vec<Vec<i64>> = []; let scs: Vec<Vec<i64>> = [];
+    for (const s of range(0, ratio)) {
+        const back = ratio - 1 - s;
+        let kvL: Vec<i64> = []; let scL: Vec<i64> = [];
+        if (back > 0) {
+            const prevR = k.sub(r, k.long(back));
+            const inB = k.ge(prevR, k.long(0));
+            const safePrev = k.max(prevR, k.long(0));
+            const fromBatch = k.both(inB, k.eq(loadI64(k, rows, k.mul(safePrev, k.long(2))), slot));
+            const batchAt = k.add(k.mul(safePrev, k.long(hd)), c);
+            const stateAt = k.add(stBase, k.add(k.long(s * hd), c));
+            const kvB = k.load4(kvIn, batchAt, fromBatch);
+            const scB = k.load4(scIn, batchAt, fromBatch);
+            const kvSt = k.load4(stKv, stateAt, k.not(fromBatch));
+            const scSt = k.load4(stSc, stateAt, k.not(fromBatch));
+            for (const q of range(0, 4)) {
+                kvL.push(k.select(fromBatch, k.lane(kvB, q), k.lane(kvSt, q)));
+                scL.push(k.select(fromBatch, k.lane(scB, q), k.lane(scSt, q)));
+            }
+        } else {
+            for (const q of range(0, 4)) { kvL.push(k.lane(kv4, q)); scL.push(k.lane(sc4, q)); }
+        }
+        kvs.push(kvL); scs.push(scL);
+        m0 = k.max(m0, scL[0]); m1 = k.max(m1, scL[1]);
+        m2 = k.max(m2, scL[2]); m3 = k.max(m3, scL[3]);
+    }
+    let s0 = k.float(0.0); let s1 = k.float(0.0); let s2 = k.float(0.0); let s3 = k.float(0.0);
+    let a0 = k.float(0.0); let a1 = k.float(0.0); let a2 = k.float(0.0); let a3 = k.float(0.0);
+    for (const s of range(0, ratio)) {
+        const w0 = k.exp(k.sub(scs[s][0], m0)); const w1 = k.exp(k.sub(scs[s][1], m1));
+        const w2 = k.exp(k.sub(scs[s][2], m2)); const w3 = k.exp(k.sub(scs[s][3], m3));
+        s0 = k.add(s0, w0); s1 = k.add(s1, w1); s2 = k.add(s2, w2); s3 = k.add(s3, w3);
+        a0 = k.fma(w0, kvs[s][0], a0); a1 = k.fma(w1, kvs[s][1], a1);
+        a2 = k.fma(w2, kvs[s][2], a2); a3 = k.fma(w3, kvs[s][3], a3);
+    }
+    const dst = k.add(inBase, c);
+    k.store2(outLat, dst, k.div(a0, s0), k.div(a1, s1));
+    k.store2(outLat, k.add(dst, k.long(2)), k.div(a2, s2), k.div(a3, s3));
+    k.end();
+    k.next();
+    return k;
+}
+
+/** Vectorized CSA2 Indexer score kernel (exact match to `Indexer.forward` `model.py:555-577`):
+ * Computes `score[r, t] = sum_{h=0..ixHeads-1} max(0, q[r, h] · indexK[slot, t]) * weights[r, h]`,
+ * masking unreachable causal positions (`t >= (pos + 1) / ratio`) and level-1 candidates (`usesCandidates`). */
+export function csa2IndexScoreKernel(
+    ixHeads: i64, ixDim: i64, iwStride: i64, maxComp: i64, ratio: i64, scale: f64, usesCandidates: bool
+): Kernel {
+    assert(ixDim % 4 === 0 && ixDim <= 256);
+    const dpl = ixDim / 32;
+    let k = K.kernel("k_cs_ix", 256); // 8 warps = 8 compressed keys scored per CTA
+    const scores = k.buffer("scores", K.E_F32);
+    const q = k.buffer("q", K.E_F32);
+    const weights = k.buffer("weights", K.E_F32);
+    const idxK = k.buffer("idxK", K.E_BF16);
+    const rows = k.buffer("rows", K.E_F32);
+    const cands = usesCandidates ? k.buffer("cands", K.E_U8) : -1;
+    const compLen = k.scalar("compLen");
+    const b = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const keyTiles = k.udiv(k.add(compLen, k.long(7)), k.long(8));
+    const r = k.udiv(b, keyTiles);
+    const keyIdx = k.add(k.mul(k.urem(b, keyTiles), k.long(8)), warp);
+    k.when(k.lt(keyIdx, compLen));
+    const slot = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const visible = k.udiv(k.add(pos, k.long(1)), k.long(ratio));
+    const candOk = usesCandidates ? k.ne(k.load(cands, k.add(k.mul(r, k.long(maxComp)), keyIdx)), k.int(0)) : k.truth(true);
+    const live = k.both(k.lt(keyIdx, visible), candOk);
+    const outAt = k.add(k.mul(r, k.long(maxComp)), keyIdx);
+    k.when(live);
+    const kBase = k.add(k.mul(k.add(k.mul(slot, k.long(maxComp)), keyIdx), k.long(ixDim)), k.mul(lane, k.long(dpl)));
+    let kv: Vec<i64> = [];
+    for (const j of range(0, dpl)) { kv.push(k.load(idxK, k.add(kBase, k.long(j)))); }
+    const total = k.variable(k.float(0.0));
+    const hVar = k.repeat(k.long(0), k.long(ixHeads), k.long(1));
+    const qBase = k.add(k.mul(k.add(k.mul(r, k.long(ixHeads)), hVar), k.long(ixDim)), k.mul(lane, k.long(dpl)));
+    let dot = k.float(0.0);
+    for (const j of range(0, dpl)) { dot = k.fma(k.load(q, k.add(qBase, k.long(j))), kv[j], dot); }
+    const hdSum = k.max(k.warpSum(dot), k.float(0.0));
+    const wt = k.mul(k.load(weights, k.add(k.mul(r, k.long(iwStride)), hVar)), k.float(scale));
+    k.set(total, k.fma(hdSum, wt, k.get(total)));
+    k.next();
+    k.when(k.eq(lane, k.long(0)));
+    k.store(scores, outAt, k.get(total));
+    k.end();
+    k.otherwise();
+    k.when(k.eq(lane, k.long(0)));
+    k.store(scores, outAt, k.float(-1.0e30));
+    k.end();
+    k.end();
+    k.end();
+    return k;
+}
+
+/** BF16 Tensor-Core CSA2 Indexer score kernel (NVIDIA `mma.sync.m16n8k16`, `ixHeads % 16 === 0`, `ixDim % 16 === 0`):
+ * Loads `q[r, 0..ixHeads-1, 0..ixDim-1]` ONCE into SMEM (`8.7 KB` for 32x128) and scores 64 compressed keys per CTA
+ * (4 warps x 16 keys/warp) via BF16 Tensor Cores + 3-step `shuffleXor(4, 8, 16)` column reduction (~14x faster on 64K-137K). */
+export function csa2IndexScoreMmaKernel(
+    ixHeads: i64, ixDim: i64, iwStride: i64, maxComp: i64, ratio: i64, scale: f64, usesCandidates: bool
+): Kernel {
+    assert(ixHeads % 16 === 0 && ixDim % 16 === 0 && (ixDim & (ixDim - 1)) === 0);
+    const threads: i64 = 128;
+    const BK: i64 = 64;
+    const STR = ixDim + 8;
+    let dimLog: i64 = 0; while ((1 << dimLog) < ixDim) { dimLog += 1; }
+    let k = K.kernel("k_cs_ixm", threads);
+    const scores = k.buffer("scores", K.E_F32);
+    const q = k.buffer("q", K.E_F32);
+    const weights = k.buffer("weights", K.E_F32);
+    const idxK = k.buffer("idxK", K.E_BF16);
+    const rows = k.buffer("rows", K.E_F32);
+    const cands = usesCandidates ? k.buffer("cands", K.E_U8) : -1;
+    const compLen = k.scalar("compLen");
+    const qSmem = k.workgroup(K.E_BF16, ixHeads * STR);
+    const kSmem = k.workgroup(K.E_BF16, BK * STR);
+    const wSmem = k.workgroup(K.E_F32, ixHeads);
+    const liveSmem = k.workgroup(K.E_I32, BK);
+    const b = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const keyTiles = k.udiv(k.add(compLen, k.long(BK - 1)), k.long(BK));
+    const r = k.udiv(b, keyTiles);
+    const kBase0 = k.mul(k.urem(b, keyTiles), k.long(BK));
+    const slot = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const visible = k.udiv(k.add(pos, k.long(1)), k.long(ratio));
+    // Stage q[r, 0..ixHeads-1, 0..ixDim-1] -> qSmem[ixHeads, STR] (BF16) and weights[r, h]*scale -> wSmem.
+    const pairsPerH = ixDim / 2;
+    const qRow = k.mul(r, k.long(ixHeads * ixDim));
+    const qi = k.repeat(t, k.long(ixHeads * pairsPerH), k.long(threads));
+    const hL = k.udiv(qi, k.long(pairsPerH)); const d2L = k.mul(k.urem(qi, k.long(pairsPerH)), k.long(2));
+    const qSrc = k.add(qRow, k.add(k.mul(hL, k.long(ixDim)), d2L));
+    k.sstore2(qSmem, k.add(k.mul(hL, k.long(STR)), d2L), k.load(q, qSrc), k.load(q, k.add(qSrc, k.long(1))));
+    k.next();
+    const wi = k.repeat(t, k.long(ixHeads), k.long(threads));
+    k.sstore(wSmem, wi, k.mul(k.load(weights, k.add(k.mul(r, k.long(iwStride)), wi)), k.float(scale)));
+    k.next();
+    k.when(k.lt(t, k.long(BK)));
+    const keyI = k.add(kBase0, t);
+    const inC = k.lt(keyI, compLen);
+    const safeK = k.min(keyI, k.max(k.sub(compLen, k.long(1)), k.long(0)));
+    const candOk = usesCandidates ? k.ne(k.load(cands, k.add(k.mul(r, k.long(maxComp)), safeK)), k.int(0)) : k.truth(true);
+    k.sstore(liveSmem, t, k.select(k.both(k.both(inC, k.lt(keyI, visible)), candOk), k.int(1), k.int(0)));
+    k.end();
+    // Stage 64 compressed keys into kSmem[64, STR] via 128-bit cp.async (8 BF16/copy).
+    const idxSlotBase = k.mul(slot, k.long(maxComp));
+    const tileLoads = BK * ixDim / 8;
+    const li = k.repeat(t, k.long(tileLoads), k.long(threads));
+    const elem = k.mul(li, k.long(8));
+    const ki = k.ushr(elem, k.long(dimLog)); const di = k.and(elem, k.long(ixDim - 1));
+    const gKey = k.add(kBase0, ki);
+    const ok = k.both(k.lt(gKey, compLen), k.lt(gKey, visible));
+    const safeG = k.min(gKey, k.max(k.sub(compLen, k.long(1)), k.long(0)));
+    k.copy(kSmem, k.add(k.mul(ki, k.long(STR)), di), idxK, k.add(k.mul(k.add(idxSlotBase, safeG), k.long(ixDim)), di), ok);
+    k.next(); k.commit(); k.wait(0); k.barrier();
+    // Each warp computes [ixHeads, 16] = qSmem x kSmem[warp*16..+15]^T and accumulates ReLU * wSmem.
+    const kWarpBase = k.mul(warp, k.long(16 * STR));
+    let c0 = k.float(0.0); let c1 = k.float(0.0); let c8 = k.float(0.0); let c9 = k.float(0.0);
+    for (const hb of range(0, ixHeads / 16)) {
+        const qBaseH = k.long(hb * 16 * STR);
+        let qk = k.mmaZero();
+        for (const d of range(0, ixDim / 16)) {
+            qk = k.mma(
+                k.mmaLoadA(qSmem, k.add(qBaseH, k.long(d * 16)), k.long(STR)),
+                k.mmaLoadB(kSmem, k.add(kWarpBase, k.long(d * 16)), k.long(STR)),
+                qk
+            );
+        }
+        const w0 = k.sload(wSmem, k.add(k.long(hb * 16), k.mmaRow(0)));
+        const w2 = k.sload(wSmem, k.add(k.long(hb * 16), k.mmaRow(2)));
+        c0 = k.fma(k.max(k.mmaGet(qk, 0), k.float(0.0)), w0, k.fma(k.max(k.mmaGet(qk, 2), k.float(0.0)), w2, c0));
+        c1 = k.fma(k.max(k.mmaGet(qk, 1), k.float(0.0)), w0, k.fma(k.max(k.mmaGet(qk, 3), k.float(0.0)), w2, c1));
+        c8 = k.fma(k.max(k.mmaGet(qk, 4), k.float(0.0)), w0, k.fma(k.max(k.mmaGet(qk, 6), k.float(0.0)), w2, c8));
+        c9 = k.fma(k.max(k.mmaGet(qk, 5), k.float(0.0)), w0, k.fma(k.max(k.mmaGet(qk, 7), k.float(0.0)), w2, c9));
+    }
+    // Reduce each column across the 8 row-groups (lanes differing by 4, 8, 16) via 3 warp shuffles.
+    for (const step of [4, 8, 16]) {
+        c0 = k.add(c0, k.shuffleXor(c0, step)); c1 = k.add(c1, k.shuffleXor(c1, step));
+        c8 = k.add(c8, k.shuffleXor(c8, step)); c9 = k.add(c9, k.shuffleXor(c9, step));
+    }
+    k.when(k.lt(lane, k.long(4)));
+    const outRow = k.mul(r, k.long(maxComp));
+    const vals = [c0, c1, c8, c9];
+    const cols = [k.mul(lane, k.long(2)), k.add(k.mul(lane, k.long(2)), k.long(1)), k.add(k.mul(lane, k.long(2)), k.long(8)), k.add(k.mul(lane, k.long(2)), k.long(9))];
+    for (const qIdx of range(0, 4)) {
+        const localK = k.add(k.mul(warp, k.long(16)), cols[qIdx]);
+        const outKey = k.add(kBase0, localK);
+        k.when(k.lt(outKey, compLen));
+        const isLive = k.ne(k.sload(liveSmem, localK), k.int(0));
+        k.store(scores, k.add(outRow, outKey), k.select(isLive, vals[qIdx], k.float(-1.0e30)));
+        k.end();
+    }
+    k.end();
+    return k;
+}
+
+/** Bank-conflict-free per-lane chunk width for Flash-CSA2 (`chunk = 8` for BF16 `dpl > 8` so each 128-bit `sload4`
+ * spans 4 banks per lane with zero SMEM bank conflicts across every 8-lane warp quarter and 100% coalesced Q/O I/O). */
+function kvChunkWidth(dpl: i64, fp8: bool): i64 { return !fp8 && dpl % 8 === 0 && dpl > 8 ? 8 : dpl; }
+
+/** Loads `dpl` scaled query elements for `(r, h)` into registers using the bank-conflict-free chunk layout. */
+function loadScaledQ(
+    k: mut Kernel, q: i64, r: i64, h: i64, qStride: i64, hd: i64, lane: i64, dpl: i64, scale: f64, fp8: bool
+): Vec<i64> {
+    const chunk = kvChunkWidth(dpl, fp8);
+    const chunks = dpl / chunk;
+    const strideC = 32 * chunk;
+    const qHead = k.add(k.mul(r, k.long(qStride)), k.mul(h, k.long(hd)));
+    const laneC = k.mul(lane, k.long(chunk));
+    let qReg: Vec<i64> = [];
+    for (const p of range(0, chunks)) {
+        const cBase = k.add(qHead, k.add(k.long(p * strideC), laneC));
+        if (chunk % 4 === 0) {
+            for (let j: i64 = 0; j < chunk; j += 4) {
+                const qv = k.load4(q, k.add(cBase, k.long(j)), k.truth(true));
+                for (const qLane of range(0, 4)) { qReg.push(k.mul(k.lane(qv, qLane), k.float(scale))); }
+            }
+        } else {
+            for (const j of range(0, chunk)) { qReg.push(k.mul(k.load(q, k.add(cBase, k.long(j))), k.float(scale))); }
+        }
+    }
+    return qReg;
+}
+
+/** Reads `dpl` BF16 or FP8 E4M3 values from shared `kvTile` at `rowBase` (128-bit bank-conflict-free `sload4` for BF16
+ * `dpl % 8 === 0` and hardware `sload4` + `cvt.rn.f16x2.e4m3x2` for FP8 `dpl % 16 === 0` on Ada/Hopper/Blackwell). */
+function loadKvTileSlice(
+    k: mut Kernel, kvTile: i64, rowBase: i64, lane: i64, dpl: i64, fp8: bool = false, hwFp8: bool = false
+): Vec<i64> {
+    const chunk = kvChunkWidth(dpl, fp8);
+    const chunks = dpl / chunk;
+    const strideC = 32 * chunk;
+    const laneC = k.mul(lane, k.long(chunk));
+    let vals: Vec<i64> = [];
+    if (!fp8 && dpl % 8 === 0) {
+        for (const p of range(0, chunks)) {
+            const tileOff = k.add(rowBase, k.add(k.long(p * strideC), laneC));
+            for (let j: i64 = 0; j < chunk; j += 8) {
+                const sv = k.sload4(kvTile, k.add(tileOff, k.long(j)));
+                for (const qLane of range(0, 4)) {
+                    const w = k.lane(sv, qLane);
+                    vals.push(k.bits(K.F32, k.shl(w, k.int(16))));
+                    vals.push(k.bits(K.F32, k.and(w, k.int(-65536))));
+                }
+            }
+        }
+    } else if (fp8 && hwFp8 && dpl % 16 === 0) {
+        const tileOff = k.add(rowBase, laneC);
+        for (let j: i64 = 0; j < dpl; j += 16) {
+            const sv = k.sload4(kvTile, k.add(tileOff, k.long(j)));
+            for (const qLane of range(0, 4)) {
+                const w = k.lane(sv, qLane);
+                const h0 = k.fp8PairToHalf(w);
+                const h1 = k.fp8PairToHalf(w, true);
+                vals.push(k.halfPairLane(h0));
+                vals.push(k.halfPairLane(h0, true));
+                vals.push(k.halfPairLane(h1));
+                vals.push(k.halfPairLane(h1, true));
+            }
+        }
+    } else {
+        const tileOff = k.add(rowBase, laneC);
+        for (const j of range(0, dpl)) { vals.push(k.sload(kvTile, k.add(tileOff, k.long(j)))); }
+    }
+    return vals;
+}
+
+/** Emits one FlashAttention-2 tile-level online-softmax pass over `BK` BF16/FP8 keys staged at `kvTile[curBase..]` using
+ * `loadKvTileSlice`: 1 `acc` rescale and 1 `exp` per `BK` keys instead of per-key rescaling.
+ * Shared by SWA (`csa2FlashAttendKernel`), Sparse (`csa2FlashSparseAttendKernel`), and Split-K (`csa2FlashSplitKernel`). */
+function emitOnlineSoftmaxTile(
+    k: mut Kernel, kvTile: i64, curBase: i64, lane: i64, dpl: i64, qReg: Vec<i64>, mVar: i64, lVar: i64,
+    acc: Vec<i64>, BK: i64, hd: i64, validFlags: Vec<i64>, fp8: bool = false, hwFp8: bool = false
+): void {
+    let scores: Vec<i64> = [];
+    let mTile = k.float(-1.0e30);
+    for (const ki2 of range(0, BK)) {
+        const rowBase = k.add(curBase, k.long(ki2 * hd));
+        const kVals = loadKvTileSlice(k, kvTile, rowBase, lane, dpl, fp8, hwFp8);
+        let dot = k.float(0.0);
+        for (const j of range(0, dpl)) { dot = k.fma(qReg[j], kVals[j], dot); }
+        const sc = k.select(validFlags[ki2], k.warpSum(dot), k.float(-1.0e30));
+        scores.push(sc);
+        mTile = k.max(mTile, sc);
+    }
+    const oldM = k.get(mVar); const newM = k.max(oldM, mTile);
+    const alpha = k.exp(k.sub(oldM, newM));
+    k.set(mVar, newM);
+    for (const j of range(0, dpl)) { k.set(acc[j], k.mul(k.get(acc[j]), alpha)); }
+    let lAcc = k.mul(k.get(lVar), alpha);
+    for (const ki2 of range(0, BK)) {
+        const p = k.select(validFlags[ki2], k.exp(k.sub(scores[ki2], newM)), k.float(0.0));
+        lAcc = k.add(lAcc, p);
+        const rowBase = k.add(curBase, k.long(ki2 * hd));
+        const vVals = loadKvTileSlice(k, kvTile, rowBase, lane, dpl, fp8, hwFp8);
+        for (const j of range(0, dpl)) { k.set(acc[j], k.fma(p, vVals[j], k.get(acc[j]))); }
+    }
+    k.set(lVar, lAcc);
+}
+
+/** Emits Flash-CSA2 output epilogue (`acc / l` + optional fused inverse interleaved tail RoPE + coalesced store2). */
+function emitFlashEpilogue(
+    k: mut Kernel, out: i64, rope: i64, ropeStride: i64, r: i64, h: i64, heads: i64, hd: i64, nope: i64,
+    lane: i64, dpl: i64, lVar: i64, acc: Vec<i64>, fusedInvRope: bool, fp8: bool = false
+): void {
+    const chunk = kvChunkWidth(dpl, fp8);
+    const chunks = dpl / chunk;
+    const strideC = 32 * chunk;
+    const inv = k.div(k.float(1.0), k.max(k.get(lVar), k.float(1.0e-20)));
+    const oHead = k.mul(k.add(k.mul(r, k.long(heads)), h), k.long(hd));
+    const laneC = k.mul(lane, k.long(chunk));
+    for (const p of range(0, chunks)) {
+        const colBase = k.add(k.long(p * strideC), laneC);
+        for (let j: i64 = 0; j < chunk; j += 2) {
+            let o0 = k.mul(k.get(acc[p * chunk + j]), inv); let o1 = k.mul(k.get(acc[p * chunk + j + 1]), inv);
+            const dimIdx = k.add(colBase, k.long(j));
+            if (fusedInvRope) {
+                const inTail = k.ge(dimIdx, k.long(nope));
+                const ra = k.add(k.mul(r, ropeStride), k.mul(k.max(k.ushr(k.sub(dimIdx, k.long(nope)), k.long(1)), k.long(0)), k.long(2)));
+                const c = k.select(inTail, k.load(rope, ra), k.float(1.0));
+                const sv = k.select(inTail, k.load(rope, k.add(ra, k.long(1))), k.float(0.0));
+                const r0 = k.add(k.mul(o0, c), k.mul(o1, sv));
+                o1 = k.sub(k.mul(o1, c), k.mul(o0, sv)); o0 = r0;
+            }
+            k.store2(out, k.add(oHead, dimIdx), o0, o1);
+        }
+    }
+}
+
+/** Issues one cooperative sparse-indexed BK x hd BF16/FP8 KV tile async copy (8 BF16 or 16 FP8 elems/copy) and commits. */
+function copyCsa2SparseTile(
+    k: mut Kernel, kvTile: i64, compKv: i64, idxTile: i64, stageBase: i64, compSlotBase: i64,
+    t: i64, threads: i64, tileLoads: i64, hd: i64, hdLog: i64, perCopy: i64 = 8
+): void {
+    const li = k.repeat(t, k.long(tileLoads), k.long(threads));
+    const elem = k.mul(li, k.long(perCopy));
+    const ki = k.ushr(elem, k.long(hdLog));
+    const di = k.and(elem, k.long(hd - 1));
+    const cPos = k.to(K.I64, k.sload(idxTile, ki));
+    const ok = k.ge(cPos, k.long(0));
+    k.copy(kvTile, k.add(stageBase, elem), compKv, k.add(k.mul(k.add(compSlotBase, k.max(cPos, k.long(0))), k.long(hd)), di), ok);
+    k.next();
+    k.commit();
+}
+
+/** Emits one Tensor-Core Flash-CSA2 BK=16 step (`QK^T` -> 4-warp `shuffleXor` online softmax -> `PV` rescale+MMA). */
+function emitCsa2MmaStep(
+    k: mut Kernel, qSmem: i64, kvSmem: i64, curBase: i64, sSmem: i64, pSmem: i64, mSmem: i64, lSmem: i64,
+    aSmem: i64, validSmem: i64, acc: Vec<i64>, warp: i64, lane: i64, kOff0: i64, STR: i64, chunksW: i64
+): void {
+    // 1. QK^T: 4 warps split K=hd across chunksW k16 MMAs each.
+    let qk = k.mmaZero();
+    for (const ci of range(0, chunksW)) {
+        const cOff = k.add(kOff0, k.long(ci * 16));
+        qk = k.mma(k.mmaLoadA(qSmem, cOff, k.long(STR)), k.mmaLoadB(kvSmem, k.add(curBase, cOff), k.long(STR)), qk);
+    }
+    const wBase = k.mul(warp, k.long(256));
+    for (const ri of range(0, 8)) {
+        k.sstore(sSmem, k.add(wBase, k.add(k.mul(k.mmaRow(ri), k.long(16)), k.mmaCol(ri))), k.mmaGet(qk, ri));
+    }
+    k.barrier();
+    // 2. Parallel 4-warp online softmax (4 heads/warp, 16 keys across lanes 0..15 via 4-step shuffleXor).
+    const kIdx = k.and(lane, k.long(15));
+    const vOk = k.ne(k.sload(validSmem, kIdx), k.int(0));
+    const isK = k.lt(lane, k.long(16));
+    const isL0 = k.eq(lane, k.long(0));
+    for (const qhi of range(0, 4)) {
+        const hIdx = k.add(k.mul(warp, k.long(4)), k.long(qhi));
+        const sBase = k.add(k.mul(hIdx, k.long(16)), kIdx);
+        const sum = k.add(
+            k.add(k.sload(sSmem, sBase), k.sload(sSmem, k.add(sBase, k.long(256)))),
+            k.add(k.sload(sSmem, k.add(sBase, k.long(512))), k.sload(sSmem, k.add(sBase, k.long(768))))
+        );
+        const sc = k.select(vOk, sum, k.float(-1.0e30));
+        let m = k.max(sc, k.shuffleXor(sc, 1));
+        m = k.max(m, k.shuffleXor(m, 2));
+        m = k.max(m, k.shuffleXor(m, 4));
+        m = k.max(m, k.shuffleXor(m, 8));
+        const oldM = k.sload(mSmem, hIdx);
+        const newM = k.max(oldM, m);
+        const alpha = k.exp(k.sub(oldM, newM));
+        const pVal = k.select(vOk, k.exp(k.sub(sc, newM)), k.float(0.0));
+        let pSum = k.add(pVal, k.shuffleXor(pVal, 1));
+        pSum = k.add(pSum, k.shuffleXor(pSum, 2));
+        pSum = k.add(pSum, k.shuffleXor(pSum, 4));
+        pSum = k.add(pSum, k.shuffleXor(pSum, 8));
+        k.when(isK);
+        k.sstore(pSmem, k.add(k.mul(hIdx, k.long(24)), lane), pVal);
+        k.end();
+        k.when(isL0);
+        k.sstore(mSmem, hIdx, newM);
+        k.sstore(lSmem, hIdx, k.fma(k.sload(lSmem, hIdx), alpha, pSum));
+        k.sstore(aSmem, hIdx, alpha);
+        k.end();
+    }
+    k.barrier();
+    // 3. PV: rescale register accs and add P[16,16] x V[16,hd] via chunksW Tensor Core MMAs per warp.
+    const pA = k.mmaLoadA(pSmem, k.long(0), k.long(24));
+    let aR: Vec<i64> = [];
+    for (const ri of range(0, 8)) { aR.push(k.sload(aSmem, k.mmaRow(ri))); }
+    for (const ci of range(0, chunksW)) {
+        const cOff = k.add(curBase, k.add(kOff0, k.long(ci * 16)));
+        const pv = k.mma(pA, k.mmaLoadBT(kvSmem, cOff, k.long(STR)), k.mmaZero());
+        for (const ri of range(0, 8)) {
+            const slot = acc[ci * 8 + ri];
+            k.set(slot, k.fma(k.get(slot), aR[ri], k.mmaGet(pv, ri)));
+        }
+    }
+}
+
+/** Emits Tensor-Core Flash-CSA2 epilogue (`acc / lSmem` + optional fused inverse interleaved tail RoPE + store2). */
+function emitCsa2MmaEpilogue(
+    k: mut Kernel, out: i64, rope: i64, ropeStride: i64, lSmem: i64, acc: Vec<i64>,
+    r: i64, h0: i64, kOff0: i64, heads: i64, hd: i64, nope: i64, chunksW: i64, fusedInvRope: bool
+): void {
+    let invR: Vec<i64> = [];
+    for (const pair of range(0, 4)) {
+        const hq = k.mmaRow(2 * pair);
+        invR.push(k.div(k.float(1.0), k.max(k.sload(lSmem, hq), k.float(1.0e-20))));
+    }
+    for (const ci of range(0, chunksW)) {
+        for (const pair of range(0, 4)) {
+            const ri0 = 2 * pair; const ri1 = ri0 + 1;
+            const hq = k.mmaRow(ri0);
+            const col0 = k.add(kOff0, k.add(k.long(ci * 16), k.mmaCol(ri0)));
+            let o0 = k.mul(k.get(acc[ci * 8 + ri0]), invR[pair]);
+            let o1 = k.mul(k.get(acc[ci * 8 + ri1]), invR[pair]);
+            if (fusedInvRope) {
+                const inTail = k.ge(col0, k.long(nope));
+                const ra = k.add(k.mul(r, ropeStride), k.mul(k.max(k.ushr(k.sub(col0, k.long(nope)), k.long(1)), k.long(0)), k.long(2)));
+                const c = k.select(inTail, k.load(rope, ra), k.float(1.0));
+                const sv = k.select(inTail, k.load(rope, k.add(ra, k.long(1))), k.float(0.0));
+                const r0 = k.add(k.mul(o0, c), k.mul(o1, sv));
+                o1 = k.sub(k.mul(o1, c), k.mul(o0, sv)); o0 = r0;
+            }
+            k.store2(out, k.add(k.mul(k.add(k.mul(r, k.long(heads)), k.add(h0, hq)), k.long(hd)), col0), o0, o1);
+        }
+    }
+}
+
+/** Cooperatively unpacks a `BK x hd` FP8-E4M3 shared tile (`kvStage`) into padded BF16 (`kvSmem`, stride `STR`). */
+function emitFp8UnpackToBf16(
+    k: mut Kernel, kvStage: i64, kvSmem: i64, t: i64, threads: i64, BK: i64, hd: i64, hdLog: i64, STR: i64, hwFp8: bool
+): void {
+    const ui = k.repeat(t, k.long(BK * hd / 16), k.long(threads));
+    const elem = k.mul(ui, k.long(16));
+    const ki = k.ushr(elem, k.long(hdLog)); const di = k.and(elem, k.long(hd - 1));
+    const dstBase = k.add(k.mul(ki, k.long(STR)), di);
+    if (hwFp8) {
+        const sv = k.sload4(kvStage, elem);
+        for (const qLane of range(0, 4)) {
+            const w = k.lane(sv, qLane);
+            const h0v = k.fp8PairToHalf(w);
+            const h1v = k.fp8PairToHalf(w, true);
+            const off = k.add(dstBase, k.long(qLane * 4));
+            k.sstore2(kvSmem, off, k.halfPairLane(h0v), k.halfPairLane(h0v, true));
+            k.sstore2(kvSmem, k.add(off, k.long(2)), k.halfPairLane(h1v), k.halfPairLane(h1v, true));
+        }
+    } else {
+        for (let j: i64 = 0; j < 16; j += 2) {
+            k.sstore2(kvSmem, k.add(dstBase, k.long(j)), k.sload(kvStage, k.add(elem, k.long(j))), k.sload(kvStage, k.add(elem, k.long(j + 1))));
+        }
+    }
+    k.next();
+}
+
+/** Tensor-Core Flash-CSA2 kernel (NVIDIA BF16 `mma.sync.m16n8k16`, `heads % 16 === 0`, `hd % 64 === 0`):
+ * Each 4-warp (128-thread) CTA computes 16 query heads of 1 query row simultaneously over BK=16 BF16 or FP8-E4M3
+ * KV tiles (`kvSmem` padded stride `hd + 8` for zero bank conflicts). Covers both pure SWA and SWA + Sparse. */
+export function csa2FlashMmaKernel(
+    heads: i64, hd: i64, ropeDim: i64, qStride: i64, scale: f64, maxCtx: i64, layers: i64, window: i64,
+    maxComp: i64, topk: i64, hasSink: bool, fusedInvRope: bool, ring: bool, hasSparse: bool,
+    fp8: bool = false, hwFp8: bool = false
+): Kernel {
+    assert(heads % 16 === 0 && hd % 64 === 0 && (hd & (hd - 1)) === 0);
+    const threads: i64 = 128; const BK: i64 = 16; const STR = hd + 8;
+    const tileElems = BK * STR; const chunksW = hd / 64; const nope = hd - ropeDim;
+    const kvElem = fp8 ? K.E_E4M3 : K.E_BF16;
+    let hdLog: i64 = 0; while ((1 << hdLog) < hd) { hdLog += 1; }
+    let k = K.kernel(hasSparse ? (fp8 ? "k_cs_fsm8" : "k_cs_fsm") : (fp8 ? "k_cs_fm8" : "k_cs_fm"), threads);
+    const out = k.buffer("out", K.E_F32); const q = k.buffer("q", K.E_F32); const kv = k.buffer("kv", kvElem);
+    const compKv = hasSparse ? k.buffer("compKv", kvElem) : -1;
+    const topkIdxs = hasSparse ? k.buffer("topkIdxs", K.E_I32) : -1;
+    const rows = k.buffer("rows", K.E_F32);
+    const sinks = hasSink ? k.buffer("sinks", K.E_F32) : -1;
+    const rope = fusedInvRope ? k.buffer("rope", K.E_F32) : -1;
+    const layerAt = k.scalar("layerAt"); const own = k.scalar("own");
+    const nSparse = hasSparse ? k.scalar("nSparse") : -1;
+    const ropeStride = fusedInvRope ? k.scalar("ropeStride") : -1;
+    const qSmem = k.workgroup(K.E_BF16, 16 * STR);
+    const kvSmem = k.workgroup(K.E_BF16, (fp8 ? 1 : 2) * tileElems);
+    const kvStage = fp8 ? k.workgroup(K.E_E4M3, BK * hd) : -1;
+    const sSmem = k.workgroup(K.E_F32, 4 * 256);
+    const pSmem = k.workgroup(K.E_BF16, 16 * 24);
+    const mSmem = k.workgroup(K.E_F32, 16); const lSmem = k.workgroup(K.E_F32, 16); const aSmem = k.workgroup(K.E_F32, 16);
+    const validSmem = k.workgroup(K.E_I32, BK);
+    const idxTile = hasSparse ? k.workgroup(K.E_I32, BK) : -1;
+    const g = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const headGroups = heads / 16;
+    const r = headGroups === 1 ? g : k.udiv(g, k.long(headGroups));
+    const h0 = headGroups === 1 ? k.long(0) : k.mul(k.urem(g, k.long(headGroups)), k.long(16));
+    const s = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const visible = k.select(k.gt(own, k.long(1)), own, k.add(pos, own));
+    const low = window > 0 ? k.max(k.long(0), k.sub(visible, k.long(window))) : k.long(0);
+    const kvSlotBase = k.mul(k.add(k.mul(s, k.long(layers)), layerAt), k.long(maxCtx));
+    const compSlotBase = k.mul(s, k.long(maxComp));
+    const qRow = k.add(k.mul(r, k.long(qStride)), k.mul(h0, k.long(hd)));
+    const pairsPerHead = hd / 2;
+    const qi = k.repeat(t, k.long(16 * pairsPerHead), k.long(threads));
+    const hqL = k.udiv(qi, k.long(pairsPerHead)); const d2L = k.mul(k.urem(qi, k.long(pairsPerHead)), k.long(2));
+    const qSrc = k.add(qRow, k.add(k.mul(hqL, k.long(hd)), d2L));
+    k.sstore2(qSmem, k.add(k.mul(hqL, k.long(STR)), d2L), k.mul(k.load(q, qSrc), k.float(scale)), k.mul(k.load(q, k.add(qSrc, k.long(1))), k.float(scale)));
+    k.next();
+    k.when(k.lt(t, k.long(16)));
+    k.sstore(mSmem, t, hasSink ? k.load(sinks, k.add(h0, t)) : k.float(-1.0e30));
+    k.sstore(lSmem, t, hasSink ? k.float(1.0) : k.float(0.0));
+    k.end(); k.barrier();
+    let acc: Vec<i64> = [];
+    for (const _i of range(0, chunksW * 8)) { acc.push(k.variable(k.float(0.0))); }
+    const kOff0 = k.mul(warp, k.long(chunksW * 16));
+    const perCopy: i64 = fp8 ? 16 : 8;
+    const tileLoads = BK * hd / perCopy; const ringCap = ring ? maxCtx : 0;
+    const copyPaddedKv = (stageBase: i64, tileT0: i64): void => {
+        const li = k.repeat(t, k.long(tileLoads), k.long(threads));
+        const elem = k.mul(li, k.long(perCopy));
+        const ki = k.ushr(elem, k.long(hdLog)); const di = k.and(elem, k.long(hd - 1));
+        const keyPos = k.add(tileT0, ki); const ok = k.lt(keyPos, visible);
+        const safePos = k.min(keyPos, k.sub(visible, k.long(1)));
+        const physPos = ringCap > 0
+            ? ((ringCap & (ringCap - 1)) === 0 ? k.and(safePos, k.long(ringCap - 1)) : k.urem(safePos, k.long(ringCap)))
+            : safePos;
+        const srcIdx = k.add(k.mul(k.add(kvSlotBase, physPos), k.long(hd)), di);
+        if (fp8) { k.copy(kvStage, elem, kv, srcIdx, ok); }
+        else { k.copy(kvSmem, k.add(stageBase, k.add(k.mul(ki, k.long(STR)), di)), kv, srcIdx, ok); }
+        k.next(); k.commit();
+    };
+    const nSwaTiles = k.udiv(k.add(k.sub(visible, low), k.long(BK - 1)), k.long(BK));
+    k.when(k.gt(nSwaTiles, k.long(0)));
+    if (fp8) {
+        const step = k.repeat(k.long(0), nSwaTiles, k.long(1));
+        const t0 = k.add(low, k.mul(step, k.long(BK)));
+        copyPaddedKv(k.long(0), t0);
+        k.when(k.lt(t, k.long(BK))); k.sstore(validSmem, t, k.select(k.lt(k.add(t0, t), visible), k.int(1), k.int(0))); k.end();
+        k.wait(0); k.barrier();
+        emitFp8UnpackToBf16(k, kvStage, kvSmem, t, threads, BK, hd, hdLog, STR, hwFp8);
+        k.barrier();
+        emitCsa2MmaStep(k, qSmem, kvSmem, k.long(0), sSmem, pSmem, mSmem, lSmem, aSmem, validSmem, acc, warp, lane, kOff0, STR, chunksW);
+        k.barrier(); k.next();
+    } else {
+        copyPaddedKv(k.long(0), low);
+        const step = k.repeat(k.long(0), nSwaTiles, k.long(1));
+        const curStage = k.and(step, k.long(1));
+        const curBase = k.mul(curStage, k.long(tileElems));
+        const nextBase = k.mul(k.sub(k.long(1), curStage), k.long(tileElems));
+        const t0 = k.add(low, k.mul(step, k.long(BK))); const nextT0 = k.add(t0, k.long(BK));
+        k.when(k.lt(nextT0, visible)); copyPaddedKv(nextBase, nextT0); k.otherwise(); k.commit(); k.end();
+        k.when(k.lt(t, k.long(BK))); k.sstore(validSmem, t, k.select(k.lt(k.add(t0, t), visible), k.int(1), k.int(0))); k.end();
+        k.wait(1); k.barrier();
+        emitCsa2MmaStep(k, qSmem, kvSmem, curBase, sSmem, pSmem, mSmem, lSmem, aSmem, validSmem, acc, warp, lane, kOff0, STR, chunksW);
+        k.barrier(); k.next(); k.wait(0);
+    }
+    k.end();
+    if (hasSparse) {
+        const s0 = k.repeat(k.long(0), nSparse, k.long(BK));
+        k.when(k.lt(t, k.long(BK)));
+        const sIdx = k.add(s0, t);
+        const cPosV = k.select(k.lt(sIdx, nSparse), k.load(topkIdxs, k.add(k.mul(r, k.long(topk)), sIdx)), k.int(-1));
+        k.sstore(idxTile, t, cPosV);
+        k.sstore(validSmem, t, k.select(k.ge(k.to(K.I64, cPosV), k.long(0)), k.int(1), k.int(0)));
+        k.end(); k.barrier();
+        const li = k.repeat(t, k.long(tileLoads), k.long(threads));
+        const elem = k.mul(li, k.long(perCopy));
+        const ki = k.ushr(elem, k.long(hdLog)); const di = k.and(elem, k.long(hd - 1));
+        const cPos = k.to(K.I64, k.sload(idxTile, ki));
+        const spSrc = k.add(k.mul(k.add(compSlotBase, k.max(cPos, k.long(0))), k.long(hd)), di);
+        if (fp8) { k.copy(kvStage, elem, compKv, spSrc, k.ge(cPos, k.long(0))); }
+        else { k.copy(kvSmem, k.add(k.mul(ki, k.long(STR)), di), compKv, spSrc, k.ge(cPos, k.long(0))); }
+        k.next(); k.commit(); k.wait(0); k.barrier();
+        if (fp8) { emitFp8UnpackToBf16(k, kvStage, kvSmem, t, threads, BK, hd, hdLog, STR, hwFp8); k.barrier(); }
+        emitCsa2MmaStep(k, qSmem, kvSmem, k.long(0), sSmem, pSmem, mSmem, lSmem, aSmem, validSmem, acc, warp, lane, kOff0, STR, chunksW);
+        k.barrier(); k.next();
+    }
+    emitCsa2MmaEpilogue(k, out, rope, ropeStride, lSmem, acc, r, h0, kOff0, heads, hd, nope, chunksW, fusedInvRope);
+    return k;
+}
+
+/** Unified SWA + Sparse Compressed Flash-CSA2 v4 kernel for 64K-1M long-context inference:
+ * - Double-buffered BK=8 BF16 or FP8-E4M3 KV tiles via 128-bit `k.copy` (`cp.async`: 8 BF16 or 16 FP8 elems/copy)
+ * - Optional lossless circular ring-buffer SWA addressing (`ring = true`) cutting 180K-1M SWA VRAM 59x-325x
+ * - Tile-level FlashAttention-2 online softmax (`emitOnlineSoftmaxTile`: 8x fewer rescalings, 2x fewer exp). */
+export function csa2FlashSparseAttendKernel(
+    heads: i64, hd: i64, ropeDim: i64, qStride: i64, scale: f64, maxCtx: i64, layers: i64, window: i64,
+    maxComp: i64, topk: i64, hasSink: bool, fusedInvRope: bool, fp8: bool = false, ring: bool = false, hwFp8: bool = false,
+    qhArg: i64 = 0
+): Kernel {
+    assert(hd % 32 === 0 && (hd & (hd - 1)) === 0);
+    const qh = qhArg > 0 ? qhArg : Math.minI64(heads, 4);
+    assert(heads % qh === 0);
+    const threads = 32 * qh;
+    const dpl = hd / 32;
+    const BK: i64 = 8;
+    const tileElems = BK * hd;
+    const nope = hd - ropeDim;
+    const hdLog = hd === 128 ? 7 : hd === 256 ? 8 : 9;
+    const kvElem = fp8 ? K.E_E4M3 : K.E_BF16;
+    const perCopy: i64 = fp8 ? 16 : 8;
+    let k = K.kernel(fp8 ? "k_cs_fs8" : "k_cs_fs4", threads);
+    const out = k.buffer("out", K.E_F32); const q = k.buffer("q", K.E_F32);
+    const kv = k.buffer("kv", kvElem); const compKv = k.buffer("compKv", kvElem);
+    const topkIdxs = k.buffer("topkIdxs", K.E_I32); const rows = k.buffer("rows", K.E_F32);
+    const sinks = hasSink ? k.buffer("sinks", K.E_F32) : -1;
+    const rope = fusedInvRope ? k.buffer("rope", K.E_F32) : -1;
+    const layerAt = k.scalar("layerAt"); const own = k.scalar("own");
+    const nSparse = k.scalar("nSparse");
+    const ropeStride = fusedInvRope ? k.scalar("ropeStride") : -1;
+    const kvTile = k.workgroup(kvElem, 2 * tileElems);
+    const idxTile = k.workgroup(K.E_I32, BK);
+    const g = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const headGroups = heads / qh;
+    const r = k.udiv(g, k.long(headGroups));
+    const h = k.add(k.mul(k.urem(g, k.long(headGroups)), k.long(qh)), warp);
+    const s = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const visible = k.select(k.gt(own, k.long(1)), own, k.add(pos, own));
+    const low = window > 0 ? k.max(k.long(0), k.sub(visible, k.long(window))) : k.long(0);
+    const kvSlotBase = k.mul(k.add(k.mul(s, k.long(layers)), layerAt), k.long(maxCtx));
+    const compSlotBase = k.mul(s, k.long(maxComp));
+    const qReg = loadScaledQ(k, q, r, h, qStride, hd, lane, dpl, scale, fp8);
+    let acc: Vec<i64> = [];
+    for (const _j of range(0, dpl)) { acc.push(k.variable(k.float(0.0))); }
+    const mVar = k.variable(hasSink ? k.load(sinks, h) : k.float(-1.0e30));
+    const lVar = k.variable(hasSink ? k.float(1.0) : k.float(0.0));
+    const tileLoads = tileElems / perCopy;
+    const ringCap = ring ? maxCtx : 0;
+    // Phase A: SWA local window keys (double-buffered cp.async + tile-level online softmax).
+    const nSwaTiles = k.udiv(k.add(k.sub(visible, low), k.long(BK - 1)), k.long(BK));
+    k.when(k.gt(nSwaTiles, k.long(0)));
+    copyCsa2KvTile(k, kvTile, kv, k.long(0), kvSlotBase, low, visible, t, threads, tileLoads, hd, hdLog, perCopy, ringCap);
+    const step = k.repeat(k.long(0), nSwaTiles, k.long(1));
+    const curStage = k.and(step, k.long(1));
+    const curBase = k.mul(curStage, k.long(tileElems));
+    const nextBase = k.mul(k.sub(k.long(1), curStage), k.long(tileElems));
+    const t0 = k.add(low, k.mul(step, k.long(BK)));
+    const nextT0 = k.add(t0, k.long(BK));
+    k.when(k.lt(nextT0, visible));
+    copyCsa2KvTile(k, kvTile, kv, nextBase, kvSlotBase, nextT0, visible, t, threads, tileLoads, hd, hdLog, perCopy, ringCap);
+    k.otherwise(); k.commit(); k.end();
+    k.wait(1); k.barrier();
+    let swaValid: Vec<i64> = [];
+    for (const ki2 of range(0, BK)) { swaValid.push(k.lt(k.add(t0, k.long(ki2)), visible)); }
+    emitOnlineSoftmaxTile(k, kvTile, curBase, lane, dpl, qReg, mVar, lVar, acc, BK, hd, swaValid, fp8, hwFp8);
+    k.barrier(); k.next();
+    k.wait(0); k.end();
+    // Phase B: Sparse Top-K compressed KV keys (cp.async + tile-level online softmax, zero copy!).
+    const s0 = k.repeat(k.long(0), nSparse, k.long(BK));
+    k.when(k.lt(t, k.long(BK)));
+    const sIdx = k.add(s0, t);
+    k.sstore(idxTile, t, k.select(k.lt(sIdx, nSparse), k.load(topkIdxs, k.add(k.mul(r, k.long(topk)), sIdx)), k.int(-1)));
+    k.end(); k.barrier();
+    copyCsa2SparseTile(k, kvTile, compKv, idxTile, k.long(0), compSlotBase, t, threads, tileLoads, hd, hdLog, perCopy);
+    k.wait(0); k.barrier();
+    let spValid: Vec<i64> = [];
+    for (const ki2 of range(0, BK)) { spValid.push(k.ge(k.to(K.I64, k.sload(idxTile, k.long(ki2))), k.long(0))); }
+    emitOnlineSoftmaxTile(k, kvTile, k.long(0), lane, dpl, qReg, mVar, lVar, acc, BK, hd, spValid, fp8, hwFp8);
+    k.barrier(); k.next();
+    emitFlashEpilogue(k, out, rope, ropeStride, r, h, heads, hd, nope, lane, dpl, lVar, acc, fusedInvRope, fp8);
+    return k;
+}
+
+/** Unified Multi-Head Split-K Flash-CSA2 pass 1 (covers both pure SWA `hasSparse=false` and SWA+Sparse `hasSparse=true`):
+ * `qh` warps per CTA share each double-buffered KV tile across `qh` query heads (4x less MQA KV traffic, 4x faster
+ * `cp.async`, zero SMEM bank conflicts) while `splits` CTAs partition SWA+sparse keys to saturate 132-SM H100 GPUs. */
+export function csa2FlashSparseSplitKernel(
+    heads: i64, hd: i64, qStride: i64, scale: f64, maxCtx: i64, layers: i64, window: i64,
+    maxComp: i64, topk: i64, hasSink: bool, splits: i64, fp8: bool = false, ring: bool = false, hwFp8: bool = false,
+    qhArg: i64 = 1, hasSparse: bool = true
+): Kernel {
+    assert(hd % 32 === 0 && (hd & (hd - 1)) === 0 && splits >= 2);
+    const qh = qhArg > 0 && heads % qhArg === 0 ? qhArg : 1;
+    const headGroups = heads / qh;
+    const threads = 32 * qh;
+    const dpl = hd / 32;
+    const BK: i64 = 8;
+    const tileElems = BK * hd;
+    const hdLog = hd === 128 ? 7 : hd === 256 ? 8 : 9;
+    const kvElem = fp8 ? K.E_E4M3 : K.E_BF16;
+    const perCopy: i64 = fp8 ? 16 : 8;
+    let k = K.kernel(hasSparse ? (fp8 ? "k_cs_sp8" : "k_cs_sp") : (fp8 ? "k_cs_sw8" : "k_cs_sw"), threads);
+    const splitBuf = k.buffer("splitBuf", K.E_F32);
+    const q = k.buffer("q", K.E_F32);
+    const kv = k.buffer("kv", kvElem);
+    const compKv = hasSparse ? k.buffer("compKv", kvElem) : -1;
+    const topkIdxs = hasSparse ? k.buffer("topkIdxs", K.E_I32) : -1;
+    const rows = k.buffer("rows", K.E_F32);
+    const sinks = hasSink ? k.buffer("sinks", K.E_F32) : -1;
+    const layerAt = k.scalar("layerAt"); const own = k.scalar("own");
+    const nSparse = hasSparse ? k.scalar("nSparse") : -1;
+    const kvTile = k.workgroup(kvElem, 2 * tileElems);
+    const idxTile = hasSparse ? k.workgroup(K.E_I32, BK) : -1;
+    const g = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const sp = k.urem(g, k.long(splits));
+    const rg = k.udiv(g, k.long(splits));
+    const r = k.udiv(rg, k.long(headGroups));
+    const h = k.add(k.mul(k.urem(rg, k.long(headGroups)), k.long(qh)), warp);
+    const s = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const visible = k.select(k.gt(own, k.long(1)), own, k.add(pos, own));
+    const low = window > 0 ? k.max(k.long(0), k.sub(visible, k.long(window))) : k.long(0);
+    const kvSlotBase = k.mul(k.add(k.mul(s, k.long(layers)), layerAt), k.long(maxCtx));
+    const compSlotBase = k.mul(s, k.long(maxComp));
+    const qReg = loadScaledQ(k, q, r, h, qStride, hd, lane, dpl, scale, fp8);
+    let acc: Vec<i64> = [];
+    for (const _j of range(0, dpl)) { acc.push(k.variable(k.float(0.0))); }
+    const isSp0 = k.eq(sp, k.long(0));
+    const mVar = k.variable(hasSink ? k.select(isSp0, k.load(sinks, h), k.float(-1.0e30)) : k.float(-1.0e30));
+    const lVar = k.variable(hasSink ? k.select(isSp0, k.float(1.0), k.float(0.0)) : k.float(0.0));
+    const tileLoads = tileElems / perCopy;
+    const ringCap = ring ? maxCtx : 0;
+    // Phase A: this split's contiguous SWA tile range `[swaStart .. swaEnd)`.
+    const nSwaTiles = k.udiv(k.add(k.sub(visible, low), k.long(BK - 1)), k.long(BK));
+    const swaPer = k.udiv(k.add(nSwaTiles, k.long(splits - 1)), k.long(splits));
+    const swaStart = k.min(k.mul(sp, swaPer), nSwaTiles);
+    const swaEnd = k.min(k.add(swaStart, swaPer), nSwaTiles);
+    const mySwa = k.sub(swaEnd, swaStart);
+    k.when(k.gt(mySwa, k.long(0)));
+    copyCsa2KvTile(k, kvTile, kv, k.long(0), kvSlotBase, k.add(low, k.mul(swaStart, k.long(BK))), visible, t, threads, tileLoads, hd, hdLog, perCopy, ringCap);
+    const step = k.repeat(k.long(0), mySwa, k.long(1));
+    const curStage = k.and(step, k.long(1));
+    const curBase = k.mul(curStage, k.long(tileElems));
+    const nextBase = k.mul(k.sub(k.long(1), curStage), k.long(tileElems));
+    const t0 = k.add(low, k.mul(k.add(swaStart, step), k.long(BK)));
+    const nextStep = k.add(step, k.long(1));
+    k.when(k.lt(nextStep, mySwa));
+    copyCsa2KvTile(k, kvTile, kv, nextBase, kvSlotBase, k.add(t0, k.long(BK)), visible, t, threads, tileLoads, hd, hdLog, perCopy, ringCap);
+    k.otherwise(); k.commit(); k.end();
+    k.wait(1); k.barrier();
+    let swaValid: Vec<i64> = [];
+    for (const ki2 of range(0, BK)) { swaValid.push(k.lt(k.add(t0, k.long(ki2)), visible)); }
+    emitOnlineSoftmaxTile(k, kvTile, curBase, lane, dpl, qReg, mVar, lVar, acc, BK, hd, swaValid, fp8, hwFp8);
+    k.barrier(); k.next();
+    k.wait(0); k.end();
+    if (hasSparse) {
+        // Phase B: this split's contiguous sparse compressed tile range.
+        const nSpTiles = k.udiv(k.add(nSparse, k.long(BK - 1)), k.long(BK));
+        const spPer = k.udiv(k.add(nSpTiles, k.long(splits - 1)), k.long(splits));
+        const spStart = k.mul(k.min(k.mul(sp, spPer), nSpTiles), k.long(BK));
+        const spEnd = k.min(k.mul(k.min(k.add(k.mul(sp, spPer), spPer), nSpTiles), k.long(BK)), nSparse);
+        const s0 = k.repeat(spStart, spEnd, k.long(BK));
+        k.when(k.lt(t, k.long(BK)));
+        const sIdx = k.add(s0, t);
+        k.sstore(idxTile, t, k.select(k.lt(sIdx, spEnd), k.load(topkIdxs, k.add(k.mul(r, k.long(topk)), sIdx)), k.int(-1)));
+        k.end(); k.barrier();
+        copyCsa2SparseTile(k, kvTile, compKv, idxTile, k.long(0), compSlotBase, t, threads, tileLoads, hd, hdLog, perCopy);
+        k.wait(0); k.barrier();
+        let spValid: Vec<i64> = [];
+        for (const ki2 of range(0, BK)) { spValid.push(k.ge(k.to(K.I64, k.sload(idxTile, k.long(ki2))), k.long(0))); }
+        emitOnlineSoftmaxTile(k, kvTile, k.long(0), lane, dpl, qReg, mVar, lVar, acc, BK, hd, spValid, fp8, hwFp8);
+        k.barrier(); k.next();
+    }
+    // Write partial `(acc[0..hd-1], m, l)` to `splitBuf[(rh * splits + sp) * (hd + 2)]`.
+    const rh = k.add(k.mul(r, k.long(heads)), h);
+    const outBase = k.mul(k.add(k.mul(rh, k.long(splits)), sp), k.long(hd + 2));
+    const chunk = kvChunkWidth(dpl, fp8);
+    const chunks = dpl / chunk;
+    const strideC = 32 * chunk;
+    const laneC = k.mul(lane, k.long(chunk));
+    for (const p of range(0, chunks)) {
+        const colBase = k.add(k.long(p * strideC), laneC);
+        for (let j: i64 = 0; j < chunk; j += 2) {
+            k.store2(splitBuf, k.add(outBase, k.add(colBase, k.long(j))), k.get(acc[p * chunk + j]), k.get(acc[p * chunk + j + 1]));
+        }
+    }
+    k.when(k.eq(lane, k.long(0)));
+    k.store2(splitBuf, k.add(outBase, k.long(hd)), k.get(mVar), k.get(lVar));
+    k.end();
+    return k;
+}
+
+/** Split-K Flash-CSA2 pass 2: merges `splits` partial `(acc, m, l)` records per `(row, head)` with exact online
+ * softmax rescaling and optional fused inverse interleaved tail RoPE into `out`. */
+export function csa2SplitJoinKernel(
+    heads: i64, hd: i64, ropeDim: i64, splits: i64, fusedInvRope: bool
+): Kernel {
+    assert(hd % 2 === 0 && hd <= 512 && splits >= 2);
+    const pairs = hd / 2;
+    const nope = hd - ropeDim;
+    let k = K.kernel("k_cs_sj", 256);
+    const out = k.buffer("out", K.E_F32);
+    const splitBuf = k.buffer("splitBuf", K.E_F32);
+    const rope = fusedInvRope ? k.buffer("rope", K.E_F32) : -1;
+    const ropeStride = fusedInvRope ? k.scalar("ropeStride") : -1;
+    const rh = k.gid(); const t = k.tid();
+    const r = k.udiv(rh, k.long(heads));
+    const active = k.lt(t, k.long(pairs));
+    const baseSp = k.mul(rh, k.long(splits * (hd + 2)));
+    let mMax = k.float(-1.0e30);
+    let ms: Vec<i64> = []; let ls: Vec<i64> = [];
+    for (const sp of range(0, splits)) {
+        const meta = k.add(baseSp, k.long(sp * (hd + 2) + hd));
+        const mv = k.load(splitBuf, meta);
+        const lv = k.load(splitBuf, k.add(meta, k.long(1)));
+        ms.push(mv); ls.push(lv);
+        mMax = k.max(mMax, k.select(k.gt(lv, k.float(0.0)), mv, k.float(-1.0e30)));
+    }
+    let lTot = k.float(0.0);
+    let ws: Vec<i64> = [];
+    for (const sp of range(0, splits)) {
+        const w = k.select(k.gt(ls[sp], k.float(0.0)), k.exp(k.sub(ms[sp], mMax)), k.float(0.0));
+        ws.push(w);
+        lTot = k.fma(w, ls[sp], lTot);
+    }
+    const inv = k.div(k.float(1.0), k.max(lTot, k.float(1.0e-20)));
+    k.when(active);
+    const d0 = k.mul(t, k.long(2));
+    let o0 = k.float(0.0); let o1 = k.float(0.0);
+    for (const sp of range(0, splits)) {
+        const at = k.add(baseSp, k.add(k.long(sp * (hd + 2)), d0));
+        o0 = k.fma(ws[sp], k.load(splitBuf, at), o0);
+        o1 = k.fma(ws[sp], k.load(splitBuf, k.add(at, k.long(1))), o1);
+    }
+    o0 = k.mul(o0, inv); o1 = k.mul(o1, inv);
+    if (fusedInvRope) {
+        const inTail = k.ge(d0, k.long(nope));
+        const ra = k.add(k.mul(r, ropeStride), k.mul(k.max(k.ushr(k.sub(d0, k.long(nope)), k.long(1)), k.long(0)), k.long(2)));
+        const c = k.select(inTail, k.load(rope, ra), k.float(1.0));
+        const sv = k.select(inTail, k.load(rope, k.add(ra, k.long(1))), k.float(0.0));
+        const r0 = k.add(k.mul(o0, c), k.mul(o1, sv));
+        o1 = k.sub(k.mul(o1, c), k.mul(o0, sv)); o0 = r0;
+    }
+    k.store2(out, k.add(k.mul(rh, k.long(hd)), d0), o0, o1);
+    k.end();
+    return k;
+}
+
+/** 2-level hierarchical candidate block selector on GPU (`candidate_source_layer_id`, `blockSize=8`, `topkBlocks=2048`):
+ * Marks `candidates[r, p] = 1` for compressed tokens inside the top `topkBlocks` blocks (always including the last
+ * block), using parallel threshold binary search over block maxima — zero host sync, 100% Graph-capturable. */
+export function csa2CandidateBlocksKernel(maxComp: i64, blockSize: i64, topkBlocks: i64, ratio: i64): Kernel {
+    let k = K.kernel("k_cs_cb", 256);
+    const cands = k.buffer("cands", K.E_U8);
+    const scores = k.buffer("scores", K.E_F32);
+    const rows = k.buffer("rows", K.E_F32);
+    const compLen = k.scalar("compLen");
+    const r = k.gid(); const t = k.tid();
+    const rowBase = k.mul(r, k.long(maxComp));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const rowComp = k.min(compLen, k.udiv(k.add(pos, k.long(1)), k.long(ratio)));
+    const nBlocks = k.udiv(k.add(rowComp, k.long(blockSize - 1)), k.long(blockSize));
+    const lastBlock = k.udiv(k.max(k.sub(rowComp, k.long(1)), k.long(0)), k.long(blockSize));
+    // Clear trailing positions >= rowComp.
+    const pc = k.repeat(t, compLen, k.long(256));
+    k.store(cands, k.add(rowBase, pc), k.int(0));
+    k.next();
+    k.barrier();
+    // Fast path: all valid blocks fit within topkBlocks.
+    k.when(k.le(nBlocks, k.long(topkBlocks)));
+    const pFast = k.repeat(t, rowComp, k.long(256));
+    k.store(cands, k.add(rowBase, pFast), k.select(k.gt(k.load(scores, k.add(rowBase, pFast)), k.float(-1.0e29)), k.int(1), k.int(0)));
+    k.next();
+    k.otherwise();
+    // General path: cache per-block maxima into 32 KB SMEM (`<= 8192` blocks = 256K ctx!) to cut global reads 8x.
+    const SMEM_BLOCKS: i64 = 8192;
+    const bMaxSmem = k.workgroup(K.E_F32, SMEM_BLOCKS);
+    const readBlockMax = (blk: i64, inB: i64): i64 => {
+        const useSmem = k.both(inB, k.lt(blk, k.long(SMEM_BLOCKS)));
+        const smVal = k.sload(bMaxSmem, k.min(blk, k.long(SMEM_BLOCKS - 1)));
+        const outV = k.variable(smVal);
+        k.when(k.both(inB, k.ge(blk, k.long(SMEM_BLOCKS))));
+        let bm = k.float(-1.0e30);
+        for (const s of range(0, blockSize)) {
+            const p = k.add(k.mul(blk, k.long(blockSize)), k.long(s));
+            const sv = k.select(k.lt(p, rowComp), k.load(scores, k.add(rowBase, p)), k.float(-1.0e30));
+            bm = k.max(bm, sv);
+        }
+        k.set(outV, bm);
+        k.end();
+        return k.select(inB, k.select(useSmem, smVal, k.get(outV)), k.float(-1.0e30));
+    };
+    const loV = k.variable(k.float(1.0e30));
+    const hiV = k.variable(k.float(-1.0e30));
+    const b0 = k.repeat(t, nBlocks, k.long(256));
+    let bm = k.float(-1.0e30);
+    for (const s of range(0, blockSize)) {
+        const p = k.add(k.mul(b0, k.long(blockSize)), k.long(s));
+        const sv = k.select(k.lt(p, rowComp), k.load(scores, k.add(rowBase, p)), k.float(-1.0e30));
+        bm = k.max(bm, sv);
+    }
+    k.when(k.lt(b0, k.long(SMEM_BLOCKS))); k.sstore(bMaxSmem, b0, bm); k.end();
+    k.when(k.both(k.ne(b0, lastBlock), k.gt(bm, k.float(-1.0e29))));
+    k.set(loV, k.min(k.get(loV), bm));
+    k.set(hiV, k.max(k.get(hiV), bm));
+    k.end();
+    k.next();
+    k.barrier();
+    const gLo = k.variable(k.neg(k.groupArgmax(k.neg(k.get(loV)), k.int(0))[0]));
+    const gHi = k.variable(k.groupArgmax(k.get(hiV), k.int(0))[0]);
+    const it = k.repeat(k.long(0), k.long(22), k.long(1));
+    const mid = k.mul(k.add(k.get(gLo), k.get(gHi)), k.float(0.5));
+    const cnt = k.variable(k.float(0.0));
+    const b1 = k.repeat(t, nBlocks, k.long(256));
+    const bm1 = readBlockMax(b1, k.truth(true));
+    const keep1 = k.or(k.eq(b1, lastBlock), k.gt(bm1, mid));
+    k.when(keep1); k.set(cnt, k.add(k.get(cnt), k.float(1.0))); k.end();
+    k.next();
+    const total = k.groupSum(k.get(cnt));
+    k.when(k.gt(total, k.float(f64(topkBlocks))));
+    k.set(gLo, mid);
+    k.otherwise();
+    k.set(gHi, mid);
+    k.end();
+    k.next();
+    const tauLo = k.get(gLo);
+    const tauHi = k.get(gHi);
+    // Count strictly > tauHi non-last blocks so elements in [tauLo, tauHi] fill exact remaining budget (1-ULP immune!).
+    const gtCntV = k.variable(k.float(0.0));
+    const bGt = k.repeat(t, nBlocks, k.long(256));
+    const bmGt = readBlockMax(bGt, k.truth(true));
+    k.when(k.both(k.ne(bGt, lastBlock), k.gt(bmGt, tauHi)));
+    k.set(gtCntV, k.add(k.get(gtCntV), k.float(1.0)));
+    k.end();
+    k.next();
+    const gtCount = k.to(K.I64, k.groupSum(k.get(gtCntV)));
+    const remTies = k.max(k.long(0), k.sub(k.long(topkBlocks - 1), gtCount));
+    const wCounts = k.workgroup(K.E_I32, 8);
+    const tiesUsed = k.variable(k.long(0));
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const bBase = k.repeat(k.long(0), nBlocks, k.long(256));
+    const b2 = k.add(bBase, t);
+    const inB = k.lt(b2, nBlocks);
+    const bm2 = readBlockMax(b2, inB);
+    const isLast = k.both(inB, k.eq(b2, lastBlock));
+    const isGt = k.both(inB, k.both(k.ne(b2, lastBlock), k.gt(bm2, tauHi)));
+    const isEq = k.both(inB, k.both(k.ne(b2, lastBlock), k.both(k.gt(bm2, k.float(-1.0e29)), k.both(k.ge(bm2, tauLo), k.not(k.gt(bm2, tauHi))))));
+    const ps = emitCtaPrefixSum(k, wCounts, lane, warp, isEq);
+    const eqRank = k.add(k.get(tiesUsed), k.to(K.I64, ps[0]));
+    const keepEq = k.both(isEq, k.lt(eqRank, remTies));
+    const flag = k.select(k.or(isLast, k.or(isGt, keepEq)), k.int(1), k.int(0));
+    for (const s of range(0, blockSize)) {
+        const p = k.add(k.mul(b2, k.long(blockSize)), k.long(s));
+        k.when(k.both(inB, k.lt(p, rowComp)));
+        k.store(cands, k.add(rowBase, p), flag);
+        k.end();
+    }
+    k.set(tiesUsed, k.add(k.get(tiesUsed), k.to(K.I64, ps[1])));
+    k.barrier();
+    k.next();
+    k.end();
+    return k;
+}
+
+/** GPU exact Top-K compressed index selector (`topk=512`): scans `scores[r, 0..compLen)` and writes up to `topk`
+ * highest-scoring compressed KV indices into `topkIdxs[r, 0..topk)` (padded with -1) with zero host sync. */
+export function csa2TopKIndicesKernel(maxComp: i64, topk: i64): Kernel {
+    let k = K.kernel("k_cs_tk", 256);
+    const topkOut = k.buffer("topkOut", K.E_I32);
+    const scores = k.buffer("scores", K.E_F32);
+    const compLen = k.scalar("compLen");
+    const r = k.gid(); const t = k.tid();
+    const rowBase = k.mul(r, k.long(maxComp));
+    const outBase = k.mul(r, k.long(topk));
+    // Initialize output slots to -1.
+    const oi = k.repeat(t, k.long(topk), k.long(256));
+    k.store(topkOut, k.add(outBase, oi), k.int(-1));
+    k.next();
+    k.barrier();
+    // Fast path: compLen <= topk -> emit every valid score directly.
+    k.when(k.le(compLen, k.long(topk)));
+    const pf = k.repeat(t, compLen, k.long(256));
+    const sv = k.load(scores, k.add(rowBase, pf));
+    k.when(k.gt(sv, k.float(-1.0e29)));
+    k.store(topkOut, k.add(outBase, pf), k.to(K.I32, pf));
+    k.end();
+    k.next();
+    k.otherwise();
+    // General path: parallel threshold binary search + compact emission (deterministic, zero host sync).
+    const loV = k.variable(k.float(1.0e30));
+    const hiV = k.variable(k.float(-1.0e30));
+    const p0 = k.repeat(t, compLen, k.long(256));
+    const s0 = k.load(scores, k.add(rowBase, p0));
+    k.when(k.gt(s0, k.float(-1.0e29)));
+    k.set(loV, k.min(k.get(loV), s0));
+    k.set(hiV, k.max(k.get(hiV), s0));
+    k.end();
+    k.next();
+    const gLo = k.variable(k.neg(k.groupArgmax(k.neg(k.get(loV)), k.int(0))[0]));
+    const gHi = k.variable(k.groupArgmax(k.get(hiV), k.int(0))[0]);
+    const it = k.repeat(k.long(0), k.long(22), k.long(1));
+    const mid = k.mul(k.add(k.get(gLo), k.get(gHi)), k.float(0.5));
+    const cnt = k.variable(k.float(0.0));
+    const p1 = k.repeat(t, compLen, k.long(256));
+    k.when(k.gt(k.load(scores, k.add(rowBase, p1)), mid));
+    k.set(cnt, k.add(k.get(cnt), k.float(1.0)));
+    k.end();
+    k.next();
+    const total = k.groupSum(k.get(cnt));
+    k.when(k.gt(total, k.float(f64(topk))));
+    k.set(gLo, mid);
+    k.otherwise();
+    k.set(gHi, mid);
+    k.end();
+    k.next();
+    const tauLo = k.get(gLo);
+    const tauHi = k.get(gHi);
+    const wCounts = k.workgroup(K.E_I32, 8);
+    const written = k.variable(k.long(0));
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    // Two-pass 1-ULP-immune compact scatter: pass 0 emits `score > tauHi`, pass 1 fills `[tauLo, tauHi]` up to `topk`.
+    for (const pass of range(0, 2)) {
+        const base = k.repeat(k.long(0), compLen, k.long(256));
+        const p = k.add(base, t);
+        const inB = k.lt(p, compLen);
+        const sv2 = k.select(inB, k.load(scores, k.add(rowBase, p)), k.float(-1.0e30));
+        const ok = pass === 0
+            ? k.both(inB, k.gt(sv2, tauHi))
+            : k.both(inB, k.both(k.gt(sv2, k.float(-1.0e29)), k.both(k.ge(sv2, tauLo), k.not(k.gt(sv2, tauHi)))));
+        const ps = emitCtaPrefixSum(k, wCounts, lane, warp, ok);
+        const dstSlot = k.add(k.get(written), k.to(K.I64, ps[0]));
+        k.when(k.both(ok, k.lt(dstSlot, k.long(topk))));
+        k.store(topkOut, k.add(outBase, dstSlot), k.to(K.I32, p));
+        k.end();
+        k.set(written, k.min(k.long(topk), k.add(k.get(written), k.to(K.I64, ps[1]))));
+        k.barrier();
+        k.next();
+    }
+    k.end();
+    return k;
+}
+
+/** Division-free warp-per-(row, head) tail RoPE kernel (`ropeDim <= 64`, 32 threads/CTA):
+ * applies forward or inverse interleaved/half RoPE in-place to the last `ropeDim` dims of `[n, heads, hd]`
+ * with zero `udiv`/`urem` instructions and coalesced memory access. */
+export function csa2RopeTailWarpKernel(
+    heads: i64, hd: i64, ropeDim: i64, stride: i64, interleaved: bool, inverse: bool
+): Kernel {
+    const half = ropeDim / 2;
+    assert(half <= 32);
+    const nope = hd - ropeDim;
+    let k = K.kernel("k_cs_rw", 32);
+    const q = k.buffer("q", K.E_F32); const rope = k.buffer("rope", K.E_F32);
+    const ropeStride = k.scalar("ropeStride");
+    const rh = k.gid(); const lane = k.tid();
+    k.when(k.lt(lane, k.long(half)));
+    const r = k.udiv(rh, k.long(heads)); const h = k.urem(rh, k.long(heads));
+    const base = k.add(k.mul(r, k.long(stride)), k.add(k.mul(h, k.long(hd)), k.long(nope)));
+    const ra = k.add(k.mul(r, ropeStride), k.mul(lane, k.long(2)));
+    const c = k.load(rope, ra);
+    const sRaw = k.load(rope, k.add(ra, k.long(1)));
+    const s = inverse ? k.neg(sRaw) : sRaw;
+    if (interleaved) {
+        const at = k.add(base, k.mul(lane, k.long(2)));
+        const a0 = k.load(q, at); const a1 = k.load(q, k.add(at, k.long(1)));
+        k.store2(q, at, k.sub(k.mul(a0, c), k.mul(a1, s)), k.add(k.mul(a1, c), k.mul(a0, s)));
+    } else {
+        const i0 = k.add(base, lane); const i1 = k.add(base, k.add(lane, k.long(half)));
+        const a0 = k.load(q, i0); const a1 = k.load(q, i1);
+        k.store(q, i0, k.sub(k.mul(a0, c), k.mul(a1, s)));
+        k.store(q, i1, k.add(k.mul(a1, c), k.mul(a0, s)));
+    }
+    k.end();
+    return k;
+}
+
+/** Phase 1 of DeepSeek-V4.1 CSA2 Compressor + Indexer (runs while `W_Y` holds pre-attention normed `aIn`):
+ * - On `isKvSource` layers: runs Compressor (`cmpWkv`, optional `cmpWgate`, `cmpNorm`) -> `compKv` + `indexK`.
+ * - On `isIndexSource` layers: projects indexer head weights `ixW(aIn)` into `st.scratch + n * ixHeads * ixDim`. */
+export function launchCsa2PreAttn(
+    e: Engine, g: Gpu, layer: Layer, n: i64, ropeAt: u64, ropeStride: i64, turned: bool
+): void {
+    if (layer.csa2 === undefined || e.csa2 === undefined) { return; }
+    const c = layer.csa2!; const st = e.csa2!;
+    const m = e.model; const a = m.arch;
+    if (c.kvSourceIdx < 0 || c.kvSourceIdx >= st.compressKv.length) { return; }
+    const hd = a.headDim; const rd = a.rotary;
+    const Y = e.device.work[W_Y].address(); const P = e.device.work[W_P].address();
+    const rowsAt = addressAt(e.device.work[W_DESC], descRows(e.rows));
+    const srcLid = a.kvSources[c.kvSourceIdx];
+    const ratio = srcLid >= 0 && srcLid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[srcLid]) : 1;
+    const maxComp = Math.maxI64(1, e.context / ratio + 1);
+    const ixDim = Math.maxI64(32, a.ixDim);
+    const scratch = st.scratch!.address();
+    if (c.isKvSource && c.cmpWkv >= 0 && c.cmpNorm >= 0) {
+        let descComp = rowsAt;
+        let latAddr = P;
+        if (ratio > 1 && c.cmpWgate >= 0) {
+            linears(e, g, [m.device[c.cmpWkv], m.device[c.cmpWgate]], [Y, Y], [P, scratch], n);
+            if (!e.vramOnly && n <= LEVELS + 1 && c.kvSourceIdx < st.cmpDraftKv.length) {
+                g.copyRows(K.E_F32, st.cmpDraftKv[c.kvSourceIdx], e.device.work[W_P], 1, n * hd, n * hd, 0, n * hd, 0);
+                g.copyRows(K.E_F32, st.cmpDraftScore[c.kvSourceIdx], st.scratch!, 1, n * hd, n * hd, 0, n * hd, 0);
+            }
+            const outRowsAt = scratch + u64(4 * n * hd);
+            const outLatAt = outRowsAt + u64(4 * roundUp(2 * n, 4));
+            const poolK = g.compile(`llm k_cs_cp ${hd} ${ratio}`, (): Kernel => csa2CompressPoolKernel(hd, ratio));
+            g.launch(poolK, n, 256, [
+                outLatAt, outRowsAt, P, scratch, st.cmpStateKv[c.kvSourceIdx].address(),
+                st.cmpStateScore[c.kvSourceIdx].address(), rowsAt, u64(n)
+            ])!;
+            descComp = outRowsAt;
+            latAddr = outLatAt;
+        } else {
+            linear(e, g, m.device[c.cmpWkv], Y, P, n, false);
+        }
+        const fp8 = e.device.csa2Fp8;
+        const stK = g.compile(
+            `llm k_cs_sc ${hd} ${rd} ${a.eps} ${turned} ${a.interleaved} ${maxComp}${fp8 ? " fp8" : ""}`,
+            (): Kernel => csa2StoreNormRopeKernel("k_cs_sck", hd, rd, hd, a.eps, turned, a.interleaved, maxComp, 0, true, true, fp8, false)
+        );
+        g.launch(stK, n, 256, [st.compressKv[c.kvSourceIdx].address(), latAddr, m.deviceSmall[c.cmpNorm].address(), descComp, ropeAt, u64(ropeStride)])!;
+        if (c.ixK >= 0 && c.ixKn >= 0) {
+            linear(e, g, m.device[c.ixK], latAddr, scratch, n, false);
+            const ixkK = g.compile(
+                `llm k_cs_sik ${ixDim} ${rd} ${a.eps} ${turned} ${a.interleaved} ${maxComp}`,
+                (): Kernel => csa2StoreNormRopeKernel("k_cs_sik", ixDim, rd, ixDim, a.eps, turned, a.interleaved, maxComp, 0, false, true)
+            );
+            g.launch(ixkK, n, 256, [st.indexK[c.kvSourceIdx].address(), scratch, m.deviceSmall[c.ixKn].address(), descComp, ropeAt, u64(ropeStride)])!;
+        }
+    }
+    // Project indexer head weights while Y still holds aIn!
+    if (c.compressRatio > 0 && c.isIndexSource && c.ixW >= 0 && a.ixHeads > 0) {
+        const iwAt = scratch + u64(4 * n * a.ixHeads * ixDim);
+        linear(e, g, m.device[c.ixW], Y, iwAt, n, false);
+    }
+}
+
+/** Phase 2 of DeepSeek-V4.1 CSA2 Sparse Attention (runs after `qa -> qan -> qb`, while `W_Y` holds normed `q_a`):
+ * - On `isIndexSource` layers: computes `ixQb(q_a)` + tail RoPE -> `csa2IndexScoreKernel` -> optional
+ *   `csa2CandidateBlocksKernel` -> `csa2TopKIndicesKernel`.
+ * - Runs unified SWA + Top-K compressed `csa2FlashSparseAttendKernel` into `PARTS`. Returns `true` when executed. */
+export function launchCsa2PostQ(
+    e: Engine, g: Gpu, layer: Layer, n: i64, own: i64, qStride: i64, ropeAt: u64, ropeStride: i64, turned: bool, start: i64
+): bool {
+    if (layer.csa2 === undefined || e.csa2 === undefined) { return false; }
+    const c = layer.csa2!; const st = e.csa2!;
+    const m = e.model; const a = m.arch;
+    if (c.compressRatio <= 0 || c.kvSourceIdx < 0 || c.kvSourceIdx >= st.compressKv.length) { return false; }
+    const hd = a.headDim; const rd = a.rotary;
+    const Y = e.device.work[W_Y].address();
+    const Q = e.device.work[W_Q].address(); const KV = e.device.work[W_MLA_KV].address();
+    const PARTS = e.device.work[W_PARTS].address();
+    const rowsAt = addressAt(e.device.work[W_DESC], descRows(e.rows) + 2 * start);
+    const srcLid = a.kvSources[c.kvSourceIdx];
+    const ratio = srcLid >= 0 && srcLid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[srcLid]) : 1;
+    const maxComp = Math.maxI64(1, e.context / ratio + 1);
+    const ixDim = Math.maxI64(32, a.ixDim);
+    const topk = Math.maxI64(1, a.ixBudget);
+    const indicesAt = addressAt(st.topkIdxs!, start * topk);
+    const compKv = st.compressKv[c.kvSourceIdx];
+    const indexK = st.indexK[c.kvSourceIdx];
+    const compLen = Math.minI64(maxComp, Math.maxI64(1, (csa2PosBucket(e, start + n) + ratio - 1) / ratio));
+    if (c.isIndexSource && c.ixQb >= 0 && c.ixW >= 0 && a.ixHeads > 0) {
+        const scratch = st.scratch!.address();
+        const iqAt = scratch;
+        const iwAt = scratch + u64(4 * n * a.ixHeads * ixDim);
+        linear(e, g, m.device[c.ixQb], Y, iqAt, n, false);
+        if (turned && rd > 0 && rd <= 64) {
+            const rqK = g.compile(
+                `llm k_cs_rw ${a.ixHeads} ${ixDim} ${rd} ${a.ixHeads * ixDim} ${a.interleaved} false`,
+                (): Kernel => csa2RopeTailWarpKernel(a.ixHeads, ixDim, rd, a.ixHeads * ixDim, a.interleaved, false)
+            );
+            g.launch(rqK, n * a.ixHeads, 32, [iqAt, ropeAt, u64(ropeStride)])!;
+        }
+        const iwStride = m.linearWidth(c.ixW);
+        const ixScale = 1.0 / (Math.sqrt(f64(a.ixHeads)) * Math.sqrt(f64(ixDim)));
+        const useIxMma = g.kind === "cuda" && K.hasMmaPack(g.kind, g.arch) && a.ixHeads % 16 === 0 && ixDim % 16 === 0 && (ixDim & (ixDim - 1)) === 0;
+        const scK = useIxMma
+            ? g.compile(
+                `llm k_cs_ixm ${a.ixHeads} ${ixDim} ${iwStride} ${maxComp} ${ratio} ${ixScale} ${c.usesCandidates}`,
+                (): Kernel => csa2IndexScoreMmaKernel(a.ixHeads, ixDim, iwStride, maxComp, ratio, ixScale, c.usesCandidates)
+            )
+            : g.compile(
+                `llm k_cs_ix ${a.ixHeads} ${ixDim} ${iwStride} ${maxComp} ${ratio} ${ixScale} ${c.usesCandidates}`,
+                (): Kernel => csa2IndexScoreKernel(a.ixHeads, ixDim, iwStride, maxComp, ratio, ixScale, c.usesCandidates)
+            );
+        const ixBlockKeys: i64 = useIxMma ? 64 : 8;
+        const ixThreads: i64 = useIxMma ? 128 : 256;
+        const cbK = c.isCandidateSource && a.candidateBlockSize > 0 && a.candidateTopKBlocks > 0
+            ? g.compile(
+                `llm k_cs_cb ${maxComp} ${a.candidateBlockSize} ${a.candidateTopKBlocks} ${ratio}`,
+                (): Kernel => csa2CandidateBlocksKernel(maxComp, a.candidateBlockSize, a.candidateTopKBlocks, ratio)
+            )
+            : 0u;
+        const tkK = g.compile(`llm k_cs_tk ${maxComp} ${topk}`, (): Kernel => csa2TopKIndicesKernel(maxComp, topk));
+        const ixChunk: i64 = 128;
+        for (let off: i64 = 0; off < n; off += ixChunk) {
+            const nr = Math.minI64(ixChunk, n - off);
+            const iqOff = iqAt + u64(4 * off * a.ixHeads * ixDim);
+            const iwOff = iwAt + u64(4 * off * iwStride);
+            const rowsOff = rowsAt + u64(8 * off);
+            const candOff = st.candidates!.address() + u64((start + off) * maxComp);
+            const topkOff = indicesAt + u64(4 * off * topk);
+            let scArgs = [st.indexScores!.address(), iqOff, iwOff, indexK.address(), rowsOff];
+            if (c.usesCandidates) { scArgs.push(candOff); }
+            scArgs.push(u64(compLen));
+            g.launch(scK, nr * ((compLen + ixBlockKeys - 1) / ixBlockKeys), ixThreads, scArgs)!;
+            if (cbK !== 0u) {
+                g.launch(cbK, nr, 256, [candOff, st.indexScores!.address(), rowsOff, u64(compLen)])!;
+            }
+            g.launch(tkK, nr, 256, [topkOff, st.indexScores!.address(), u64(compLen)])!;
+        }
+    }
+    const hasSink = layer.sink >= 0;
+    const fusedInvRope = turned && a.invRopeOut && a.interleaved;
+    const attnLayers = attentionLayers(a);
+    const nSparse = Math.minI64(topk, compLen);
+    const kvCap = e.device.csa2Cap > 0 ? e.device.csa2Cap : e.context;
+    const ring = kvCap < e.context;
+    const fp8 = e.device.csa2Fp8;
+    const hwFp8 = fp8 && g.kind === "cuda" && K.hasFp8Mma(g.kind, g.arch);
+    // Choose multi-head Split-K (`qh=4` sharing each KV tile) for decode batches (`n <= 64`) to eliminate
+    // single-CTA stragglers at ctx=2K..180K and saturate 132-SM H100 GPUs; use `qh=16` (512t) on prefill!
+    const spQh: i64 = a.heads % 4 === 0 ? 4 : 1;
+    const spWant: i64 = n === 1 ? 32 : n <= 8 ? 16 : n <= 32 ? 4 : n <= 64 ? 2 : 1;
+    let splitK: i64 = 1;
+    if (spWant >= 2 && a.heads <= 64) {
+        let sTry = spWant;
+        while (sTry >= 2 && n * a.heads * sTry * (hd + 2) > e.device.work[W_SCRATCH].count) { sTry /= 2; }
+        if (sTry >= 2) { splitK = sTry; }
+    }
+    if (splitK >= 2) {
+        const spBuf = e.device.work[W_SCRATCH].address();
+        const sp1K = g.compile(
+            `llm k_cs_sp ${a.heads} ${hd} ${qStride} ${a.scale} ${kvCap} ${attnLayers} ${layer.window} ${maxComp} ${topk} ${hasSink} s${splitK} qh${spQh}${fp8 ? " fp8" : ""}${hwFp8 ? " hw" : ""}${ring ? " ring" : ""}`,
+            (): Kernel => csa2FlashSparseSplitKernel(a.heads, hd, qStride, a.scale, kvCap, attnLayers, layer.window, maxComp, topk, hasSink, splitK, fp8, ring, hwFp8, spQh, true)
+        );
+        let sp1Args = [spBuf, Q, KV, compKv.address(), indicesAt, rowsAt];
+        if (hasSink) { sp1Args.push(m.deviceSmall[layer.sink].address()); }
+        sp1Args.push(u64(layer.at)); sp1Args.push(u64(own)); sp1Args.push(u64(nSparse));
+        g.launch(sp1K, n * (a.heads / spQh) * splitK, 32 * spQh, sp1Args)!;
+        const joinK = g.compile(
+            `llm k_cs_sj ${a.heads} ${hd} ${rd} s${splitK} ${fusedInvRope}`,
+            (): Kernel => csa2SplitJoinKernel(a.heads, hd, rd, splitK, fusedInvRope)
+        );
+        let jArgs = [PARTS, spBuf];
+        if (fusedInvRope) { jArgs.push(ropeAt); jArgs.push(u64(ropeStride)); }
+        g.launch(joinK, n * a.heads, 256, jArgs)!;
+        return true;
+    }
+    const useMma = g.kind === "cuda" && K.hasMmaPack(g.kind, g.arch) && a.heads % 16 === 0 && hd % 64 === 0 && n >= 16;
+    if (useMma) {
+        const mmaK = g.compile(
+            `llm k_cs_fsm ${a.heads} ${hd} ${rd} ${qStride} ${a.scale} ${kvCap} ${attnLayers} ${layer.window} ${maxComp} ${topk} ${hasSink} ${fusedInvRope}${fp8 ? " fp8" : ""}${hwFp8 ? " hw" : ""}${ring ? " ring" : ""}`,
+            (): Kernel => csa2FlashMmaKernel(a.heads, hd, rd, qStride, a.scale, kvCap, attnLayers, layer.window, maxComp, topk, hasSink, fusedInvRope, ring, true, fp8, hwFp8)
+        );
+        let spArgs = [PARTS, Q, KV, compKv.address(), indicesAt, rowsAt];
+        if (hasSink) { spArgs.push(m.deviceSmall[layer.sink].address()); }
+        if (fusedInvRope) { spArgs.push(ropeAt); }
+        spArgs.push(u64(layer.at)); spArgs.push(u64(own)); spArgs.push(u64(nSparse));
+        if (fusedInvRope) { spArgs.push(u64(ropeStride)); }
+        g.launch(mmaK, n * (a.heads / 16), 128, spArgs)!;
+        return true;
+    }
+    const qh = n <= 4 && a.heads >= 16 ? 1 : Math.minI64(a.heads, 4);
+    const spK = g.compile(
+        `llm k_cs_fs4 ${a.heads} ${hd} ${rd} ${qStride} ${a.scale} ${kvCap} ${attnLayers} ${layer.window} ${maxComp} ${topk} ${hasSink} ${fusedInvRope}${fp8 ? " fp8" : ""}${hwFp8 ? " hw" : ""}${ring ? " ring" : ""} qh${qh}`,
+        (): Kernel => csa2FlashSparseAttendKernel(a.heads, hd, rd, qStride, a.scale, kvCap, attnLayers, layer.window, maxComp, topk, hasSink, fusedInvRope, fp8, ring, hwFp8, qh)
+    );
+    let spArgs = [PARTS, Q, KV, compKv.address(), indicesAt, rowsAt];
+    if (hasSink) { spArgs.push(m.deviceSmall[layer.sink].address()); }
+    if (fusedInvRope) { spArgs.push(ropeAt); }
+    spArgs.push(u64(layer.at)); spArgs.push(u64(own)); spArgs.push(u64(nSparse));
+    if (fusedInvRope) { spArgs.push(u64(ropeStride)); }
+    g.launch(spK, n * (a.heads / qh), 32 * qh, spArgs)!;
+    return true;
+}
+
+/** Allocates `Csa2State` runtime buffers for an Engine when the model uses CSA2 compression or Engram. */
+export function csa2Setup(e: mut Engine, g?: Gpu): void throws string {
+    const a = e.model.arch;
+    if (a.oLoraRank <= 0 || (a.kvSources.length === 0 && a.engramLayers.length === 0)) { return; }
+    const nSrc = a.kvSources.length;
+    const hd = a.headDim; const ixDim = Math.maxI64(32, a.ixDim);
+    const topk = Math.maxI64(1, a.ixBudget);
+    let compKv: Vec<Buffer> = []; let indexK: Vec<Buffer> = [];
+    let cmpStateKv: Vec<Buffer> = []; let cmpStateScore: Vec<Buffer> = [];
+    let cmpBackupKv: Vec<Buffer> = []; let cmpBackupScore: Vec<Buffer> = [];
+    let cmpDraftKv: Vec<Buffer> = []; let cmpDraftScore: Vec<Buffer> = [];
+    let hostCompressKv: Vec<Vec<f32>> = []; let hostIndexK: Vec<Vec<f32>> = [];
+    let hostCmpKv: Vec<Vec<f32>> = []; let hostCmpScore: Vec<Vec<f32>> = [];
+    let maxCompAll: i64 = 1;
+    for (const si of range(0, nSrc)) {
+        const lid = a.kvSources[si];
+        const ratio = lid >= 0 && lid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[lid]) : 1;
+        const maxComp = Math.maxI64(1, e.context / ratio + 1);
+        if (maxComp > maxCompAll) { maxCompAll = maxComp; }
+        if (g !== undefined) {
+            const compElemBytes: i64 = e.device.csa2Fp8 ? 1 : 2;
+            compKv.push(g!.bytes(compElemBytes * e.slots * maxComp * hd)!);
+            indexK.push(g!.bytes(2 * e.slots * maxComp * ixDim)!);
+            cmpStateKv.push(g!.buffer(e.slots * ratio * hd)!);
+            cmpStateScore.push(g!.buffer(e.slots * ratio * hd)!);
+            cmpBackupKv.push(g!.buffer(ratio * hd)!);
+            cmpBackupScore.push(g!.buffer(ratio * hd)!);
+            cmpDraftKv.push(g!.buffer((LEVELS + 1) * hd)!);
+            cmpDraftScore.push(g!.buffer((LEVELS + 1) * hd)!);
+        } else {
+            hostCompressKv.push(new Array(e.slots * maxComp * hd).fill(0.0));
+            hostIndexK.push(new Array(e.slots * maxComp * ixDim).fill(0.0));
+            hostCmpKv.push(new Array(e.slots * ratio * hd).fill(0.0));
+            hostCmpScore.push(new Array(e.slots * ratio * hd).fill(-1.0e30));
+        }
+    }
+    const engNeed = e.rows * a.dim * (a.hc + 1);
+    const engUseGd = e.flash.bufs.length > F_GD && e.flash.bufs[F_GD].count >= engNeed;
+    const scratchFloats = Math.maxI64(
+        1,
+        e.rows * Math.maxI64(Math.maxI64(2 * hd + 8, engUseGd ? 1 : a.dim * (a.hc + 1)), Math.maxI64(1, a.ixHeads) * ixDim + Math.maxI64(16, a.ixHeads))
+    );
+    const engram = Engram.load(a, e.model.tokenizer, e.model.folder, e.slots);
+    let engramInputs: Vec<Buffer> = [];
+    if (g !== undefined) {
+        for (const t of engram.tables) {
+            engramInputs.push(g!.buffer(e.rows * t.layout.primes.length * a.engramHeadDim)!);
+        }
+    }
+    e.csa2 = {
+        compressKv: compKv, indexK, cmpStateKv, cmpStateScore, cmpBackupKv, cmpBackupScore, cmpDraftKv, cmpDraftScore,
+        indexScores: g !== undefined ? g!.buffer(Math.minI64(e.rows, 128) * maxCompAll)! : undefined,
+        candidates: g !== undefined ? g!.bytes(e.rows * maxCompAll)! : undefined,
+        topkIdxs: g !== undefined ? g!.bytes(4 * e.rows * topk)! : undefined,
+        scratch: g !== undefined ? g!.buffer(scratchFloats)! : undefined,
+        hostCompressKv, hostIndexK, hostCmpKv, hostCmpScore, hostCandidates: [], hostTopk: [],
+        engram, engramInputs
+    };
+}
+
+export function csa2Close(e: mut Engine): void {
+    if (e.csa2 === undefined) { return; }
+    let st = e.csa2!;
+    Engram.close(st.engram);
+    e.csa2 = st;
+}
+/** Rounds CSA2 active context length up to a power-of-2 bucket (>= 64, <= e.context) for CUDA Graph reuse. */
+export function csa2PosBucket(e: Engine, n: i64): i64 {
+    let maxPos: i64 = 0;
+    for (const s of range(0, e.slots)) { if (e.lengths[s] > maxPos) { maxPos = e.lengths[s]; } }
+    const need = Math.minI64(e.context, Math.maxI64(1, maxPos + n));
+    let b: i64 = 64;
+    while (b < need && b < e.context) { b *= 2; }
+    return Math.minI64(e.context, b);
+}
+
+/** Returns a stable graph-key suffix for CSA2 steps (`""` for non-CSA2 models). */
+export function csa2GraphTag(e: Engine, n: i64): string {
+    return e.csa2 === undefined ? "" : ` csa2_${csa2PosBucket(e, n)}`;
+}
+
+/** Snapshots `slot`'s CSA2 partial-group compressor state before VRAM-only self-drafting. */
+export function csa2Snapshot(e: Engine, slot: i64): void {
+    if (e.csa2 === undefined || e.model.gpu === undefined) { return; }
+    const st = e.csa2!; const g = e.model.gpu!; const a = e.model.arch; const hd = a.headDim;
+    for (const si of range(0, st.cmpStateKv.length)) {
+        const lid = a.kvSources[si];
+        const ratio = lid >= 0 && lid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[lid]) : 1;
+        if (ratio <= 1 || si >= st.cmpBackupKv.length) { continue; }
+        const span = ratio * hd;
+        g.copyRows(K.E_F32, st.cmpBackupKv[si], st.cmpStateKv[si], 1, span, span, slot * span, span, 0);
+        g.copyRows(K.E_F32, st.cmpBackupScore[si], st.cmpStateScore[si], 1, span, span, slot * span, span, 0);
+    }
+    for (const pr of e.peers) {
+        if (pr.model.gpu !== undefined) { pr.model.gpu!.enter(); csa2Snapshot(pr, slot); }
+    }
+    if (e.peers.length > 0) { g.enter(); }
+}
+
+/** Restores `slot`'s CSA2 compressor state and Engram history to `len` after self-drafting finishes. */
+export function csa2Restore(e: mut Engine, slot: i64, len: i64): void {
+    if (e.csa2 === undefined) { return; }
+    let st = e.csa2!;
+    Engram.truncate(st.engram, slot, len);
+    if (e.model.gpu !== undefined) {
+        const g = e.model.gpu!; const a = e.model.arch; const hd = a.headDim;
+        for (const si of range(0, st.cmpStateKv.length)) {
+            const lid = a.kvSources[si];
+            const ratio = lid >= 0 && lid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[lid]) : 1;
+            if (ratio <= 1 || si >= st.cmpBackupKv.length) { continue; }
+            const span = ratio * hd;
+            g.copyRows(K.E_F32, st.cmpStateKv[si], st.cmpBackupKv[si], 1, span, span, 0, span, slot * span);
+            g.copyRows(K.E_F32, st.cmpStateScore[si], st.cmpBackupScore[si], 1, span, span, 0, span, slot * span);
+        }
+        for (const i of range(0, e.peers.length)) {
+            let pr = e.peers[i];
+            if (pr.model.gpu !== undefined) { pr.model.gpu!.enter(); csa2Restore(pr, slot, len); e.peers[i] = pr; }
+        }
+        if (e.peers.length > 0) { g.enter(); }
+    }
+    e.csa2 = st;
+}
+
+/** Reconciles `slot`'s CSA2 compressor state and Engram history to exact `newLen` after accepting `kept` drafts. */
+export function csa2Accept(e: mut Engine, slot: i64, kept: i64, newLen: i64): void {
+    if (e.csa2 === undefined) { return; }
+    let st = e.csa2!;
+    Engram.truncate(st.engram, slot, newLen);
+    if (e.model.gpu !== undefined) {
+        const g = e.model.gpu!; const a = e.model.arch; const hd = a.headDim;
+        for (const si of range(0, st.cmpStateKv.length)) {
+            const lid = a.kvSources[si];
+            const ratio = lid >= 0 && lid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[lid]) : 1;
+            if (ratio <= 1 || si >= st.cmpDraftKv.length) { continue; }
+            const rem = newLen % ratio;
+            if (rem <= 0) { continue; }
+            const span = ratio * hd;
+            const fromDraft = Math.minI64(rem, kept + 1);
+            const dstSub = rem - fromDraft;
+            const srcRow = kept + 1 - fromDraft;
+            if (dstSub > 0 && si < st.cmpBackupKv.length) {
+                g.copyRows(K.E_F32, st.cmpStateKv[si], st.cmpBackupKv[si], 1, dstSub * hd, dstSub * hd, 0, dstSub * hd, slot * span);
+                g.copyRows(K.E_F32, st.cmpStateScore[si], st.cmpBackupScore[si], 1, dstSub * hd, dstSub * hd, 0, dstSub * hd, slot * span);
+            }
+            if (fromDraft > 0) {
+                g.copyRows(K.E_F32, st.cmpStateKv[si], st.cmpDraftKv[si], 1, fromDraft * hd, fromDraft * hd, srcRow * hd, fromDraft * hd, slot * span + dstSub * hd);
+                g.copyRows(K.E_F32, st.cmpStateScore[si], st.cmpDraftScore[si], 1, fromDraft * hd, fromDraft * hd, srcRow * hd, fromDraft * hd, slot * span + dstSub * hd);
+            }
+        }
+        for (const i of range(0, e.peers.length)) {
+            let pr = e.peers[i];
+            if (pr.model.gpu !== undefined) { pr.model.gpu!.enter(); csa2Accept(pr, slot, kept, newLen); e.peers[i] = pr; }
+        }
+        if (e.peers.length > 0) { g.enter(); }
+    }
+    e.csa2 = st;
+}
+
+/** Broadcasts staged Engram input slice `flat` to rank 0 and every TP+EP peer GPU (NVLink P2P DMA when available). */
+function broadcastEngramInput(g: Gpu, peers: Vec<Engine>, engIdx: i64, dst: Buffer, flat: Vec<f32>): void {
+    g.write(dst, flat);
+    const nBytes = flat.length * 4;
+    for (const peer of peers) {
+        if (peer.model.gpu !== undefined && peer.csa2 !== undefined && engIdx < peer.csa2!.engramInputs.length) {
+            const pg = peer.model.gpu!;
+            const pDst = peer.csa2!.engramInputs[engIdx];
+            if (!pg.copyPeer(pDst, g, dst, nBytes)) {
+                pg.enter();
+                pg.write(pDst, flat);
+            }
+        }
+    }
+    if (peers.length > 0) { g.enter(); }
+}
+
+/** Stage host lookups before graph replay. Peers share the same decoded rows. */
+export function csa2RecordEngramStep(e: mut Engine, rows: Rows, g?: Gpu): Vec<i64> throws string {
+    if (e.csa2 === undefined || e.csa2!.engram.tables.length === 0) { return []; }
+    let st = e.csa2!;
+    const ids = Engram.record(st.engram, rows.tokens, rows.slots, rows.positions);
+    e.csa2 = st;
+    if (g === undefined) { return ids; }
+    for (const i of range(0, st.engramInputs.length)) {
+        const flat = Engram.input(st.engram, i, ids, rows.slots, rows.positions);
+        broadcastEngramInput(g!, e.peers, i, st.engramInputs[i], flat);
+    }
+    return ids;
+}
+/** Runs pure-GPU DeepSeek-V4.1 Engram conditional memory (`st.engramInputs[engIdx]` -> `eng.wkv` -> `engramGateKernel`)
+ * into the `hc` residual streams `F_H` before attention (100% CUDA-Graph capturable). */
+export function launchEngramLayer(e: Engine, g: Gpu, layer: Layer, n: i64): void throws string {
+    if (layer.csa2 === undefined || e.csa2 === undefined) { return; }
+    const c = layer.csa2!; const st = e.csa2!;
+    if (c.engIdx < 0 || c.engIdx >= st.engramInputs.length || c.engWkv < 0 || c.engQw < 0 || c.engKw < 0) { return; }
+    const m = e.model; const a = m.arch;
+    const engNeed = n * a.dim * (a.hc + 1);
+    const kvOut = e.flash.bufs.length > F_GD && e.flash.bufs[F_GD].count >= engNeed
+        ? e.flash.bufs[F_GD].address() : st.scratch!.address();
+    linear(e, g, m.device[c.engWkv], st.engramInputs[c.engIdx].address(), kvOut, n, false);
+    const gk = g.compile(`llm k_eg_g ${a.dim} ${a.hc} ${a.eps}`, (): Kernel => engramGateKernel(a.dim, a.hc, a.eps));
+    g.launch(gk, n * a.hc, 256, [
+        e.flash.bufs[F_H].address(), kvOut, m.deviceSmall[c.engQw].address(), m.deviceSmall[c.engKw].address()
+    ])!;
+}
+
+/** CPU exact 2-level hierarchical candidate block selection (`model.py:584-612`). */
+export function selectCandidateBlocksCpu(
+    scores: Vec<f64>, compressLen: i64, topkBlocks: i64, blockSize: i64
+): Vec<bool> {
+    const width = scores.length;
+    if (width === 0 || compressLen <= 0) { return new Array(width).fill(false); }
+    const nBlocks = (width + blockSize - 1) / blockSize;
+    let bMax: Vec<f64> = new Array(nBlocks).fill(-1.0e30);
+    for (const i of range(0, width)) {
+        const b = i / blockSize;
+        if (scores[i] > bMax[b]) { bMax[b] = scores[i]; }
+    }
+    const lastBlock = (compressLen - 1) / blockSize;
+    if (lastBlock >= 0 && lastBlock < nBlocks) { bMax[lastBlock] = 1.0e30; }
+    let order: Vec<i64> = [];
+    for (const b of range(0, nBlocks)) { order.push(b); }
+    order.sort((a, b) => bMax[a] > bMax[b] || (bMax[a] === bMax[b] && a < b));
+    let keep: Vec<bool> = new Array(width).fill(false);
+    const take = Math.minI64(topkBlocks, nBlocks);
+    for (const k of range(0, take)) {
+        const b = order[k];
+        if (bMax[b] <= -1.0e29) { continue; }
+        const hi = Math.minI64(width, (b + 1) * blockSize);
+        for (const p of range(b * blockSize, hi)) { keep[p] = true; }
+    }
+    return keep;
+}
+
+
+// ---- Flash-CSA2 v3 (BF16 Shared KV + cp.async + 128-bit sload4 + Fused Inverse Tail RoPE) --------------------------
+
+/** Applies forward or inverse (`inverse = true`) RoPE in-place to the last `ropeDim` dims of `[n, heads, hd]`. */
+export function csa2RopeTailKernel(
+    heads: i64, hd: i64, ropeDim: i64, stride: i64, interleaved: bool, inverse: bool
+): Kernel {
+    const nope = hd - ropeDim; const half = ropeDim / 2;
+    let k = K.kernel("k_cs_rt", 256);
+    const q = k.buffer("q", K.E_F32); const rope = k.buffer("rope", K.E_F32);
+    const total = k.scalar("total"); const ropeStride = k.scalar("ropeStride");
+    const idx = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(idx, total));
+    const pair = k.urem(idx, k.long(half));
+    const rh = k.udiv(idx, k.long(half));
+    const r = k.udiv(rh, k.long(heads)); const h = k.urem(rh, k.long(heads));
+    const base = k.add(k.mul(r, k.long(stride)), k.add(k.mul(h, k.long(hd)), k.long(nope)));
+    const i0 = interleaved ? k.mul(pair, k.long(2)) : pair;
+    const i1 = interleaved ? k.add(k.mul(pair, k.long(2)), k.long(1)) : k.add(pair, k.long(half));
+    const a0 = k.load(q, k.add(base, i0)); const a1 = k.load(q, k.add(base, i1));
+    const ra = k.add(k.mul(r, ropeStride), k.mul(pair, k.long(2)));
+    const c = k.load(rope, ra);
+    const sRaw = k.load(rope, k.add(ra, k.long(1)));
+    const s = inverse ? k.neg(sRaw) : sRaw;
+    k.store(q, k.add(base, i0), k.sub(k.mul(a0, c), k.mul(a1, s)));
+    k.store(q, k.add(base, i1), k.add(k.mul(a1, c), k.mul(a0, s)));
+    k.end();
+    return k;
+}
+
+/** Issues one cooperative BK x hd BF16/FP8 KV tile async copy into `kvTile[stageBase..]` and commits the copy group. */
+function copyCsa2KvTile(
+    k: mut Kernel, kvTile: i64, kv: i64, stageBase: i64, kvSlotBase: i64, tileT0: i64, visible: i64,
+    t: i64, threads: i64, tileLoads: i64, hd: i64, hdLog: i64, perCopy: i64 = 8, ringCap: i64 = 0
+): void {
+    const li = k.repeat(t, k.long(tileLoads), k.long(threads));
+    const elem = k.mul(li, k.long(perCopy));
+    const ki = k.ushr(elem, k.long(hdLog));
+    const di = k.and(elem, k.long(hd - 1));
+    const keyPos = k.add(tileT0, ki);
+    const ok = k.lt(keyPos, visible);
+    const safePos = k.min(keyPos, k.sub(visible, k.long(1)));
+    const physPos = ringCap > 0
+        ? ((ringCap & (ringCap - 1)) === 0 ? k.and(safePos, k.long(ringCap - 1)) : k.urem(safePos, k.long(ringCap)))
+        : safePos;
+    k.copy(kvTile, k.add(stageBase, elem), kv, k.add(k.mul(k.add(kvSlotBase, physPos), k.long(hd)), di), ok);
+    k.next();
+    k.commit();
+}
+
+/** Flash-CSA2 v4 multi-head MQA kernel over BF16 or FP8-E4M3 shared latent `K = V` in `W_MLA_KV`:
+ * - 2 query heads per CTA, double-buffered BK=8 KV SMEM tiles via 128-bit `k.copy` (8 BF16 or 16 FP8 elems/copy)
+ * - Optional lossless circular ring-buffer SWA (`ring = true`) + tile-level FlashAttention-2 online softmax. */
+function csa2FlashAttendKernel(
+    heads: i64, hd: i64, ropeDim: i64, qStride: i64, scale: f64, maxCtx: i64, layers: i64, window: i64,
+    hasSink: bool, fusedInvRope: bool, qhMax: i64 = 2, fp8: bool = false, ring: bool = false, hwFp8: bool = false
+): Kernel {
+    assert(hd % 32 === 0 && (hd & (hd - 1)) === 0);
+    const qh = Math.minI64(heads, qhMax);
+    assert(heads % qh === 0);
+    const threads = 32 * qh;
+    const dpl = hd / 32;
+    const BK: i64 = 8;
+    const tileElems = BK * hd;
+    const nope = hd - ropeDim;
+    let hdLog: i64 = 0; while ((1 << hdLog) < hd) { hdLog += 1; }
+    assert((1 << hdLog) === hd && hd >= 32);
+    const kvElem = fp8 ? K.E_E4M3 : K.E_BF16;
+    const perCopy: i64 = fp8 ? 16 : 8;
+    let k = K.kernel(fp8 ? "k_cs_f8" : "k_cs_f4", threads);
+    const out = k.buffer("out", K.E_F32); const q = k.buffer("q", K.E_F32);
+    const kv = k.buffer("kv", kvElem); const rows = k.buffer("rows", K.E_F32);
+    const sinks = hasSink ? k.buffer("sinks", K.E_F32) : -1;
+    const rope = fusedInvRope ? k.buffer("rope", K.E_F32) : -1;
+    const layerAt = k.scalar("layerAt"); const own = k.scalar("own");
+    const ropeStride = fusedInvRope ? k.scalar("ropeStride") : -1;
+    const kvTile = k.workgroup(kvElem, 2 * tileElems);
+    const g = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const headGroups = heads / qh;
+    const r = k.udiv(g, k.long(headGroups));
+    const h = k.add(k.mul(k.urem(g, k.long(headGroups)), k.long(qh)), warp);
+    const s = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const visible = k.select(k.gt(own, k.long(1)), own, k.add(pos, own));
+    const low = window > 0 ? k.max(k.long(0), k.sub(visible, k.long(window))) : k.long(0);
+    const kvSlotBase = k.mul(k.add(k.mul(s, k.long(layers)), layerAt), k.long(maxCtx));
+    const qReg = loadScaledQ(k, q, r, h, qStride, hd, lane, dpl, scale, fp8);
+    let acc: Vec<i64> = [];
+    for (const _j of range(0, dpl)) { acc.push(k.variable(k.float(0.0))); }
+    const mVar = k.variable(hasSink ? k.load(sinks, h) : k.float(-1.0e30));
+    const lVar = k.variable(hasSink ? k.float(1.0) : k.float(0.0));
+    const tileLoads = tileElems / perCopy;
+    const ringCap = ring ? maxCtx : 0;
+    const nTiles = k.udiv(k.add(k.sub(visible, low), k.long(BK - 1)), k.long(BK));
+    k.when(k.gt(nTiles, k.long(0)));
+    copyCsa2KvTile(k, kvTile, kv, k.long(0), kvSlotBase, low, visible, t, threads, tileLoads, hd, hdLog, perCopy, ringCap);
+    const step = k.repeat(k.long(0), nTiles, k.long(1));
+    const curStage = k.and(step, k.long(1));
+    const curBase = k.mul(curStage, k.long(tileElems));
+    const nextBase = k.mul(k.sub(k.long(1), curStage), k.long(tileElems));
+    const t0 = k.add(low, k.mul(step, k.long(BK)));
+    const nextT0 = k.add(t0, k.long(BK));
+    k.when(k.lt(nextT0, visible));
+    copyCsa2KvTile(k, kvTile, kv, nextBase, kvSlotBase, nextT0, visible, t, threads, tileLoads, hd, hdLog, perCopy, ringCap);
+    k.otherwise();
+    k.commit();
+    k.end();
+    k.wait(1);
+    k.barrier();
+    let validFlags: Vec<i64> = [];
+    for (const ki2 of range(0, BK)) { validFlags.push(k.lt(k.add(t0, k.long(ki2)), visible)); }
+    emitOnlineSoftmaxTile(k, kvTile, curBase, lane, dpl, qReg, mVar, lVar, acc, BK, hd, validFlags, fp8, hwFp8);
+    k.barrier();
+    k.next();
+    k.wait(0);
+    k.end();
+    emitFlashEpilogue(k, out, rope, ropeStride, r, h, heads, hd, nope, lane, dpl, lVar, acc, fusedInvRope, fp8);
+    return k;
+}
+
+/** DeepSeek-V4.1 CSA2 attention on GPU: qa->qan->qb + tail RoPE, single shared BF16 KV latent + fused tail RoPE
+ * in W_MLA_KV, Flash-CSA2 v3 (or unified SWA + Sparse compressed), single-launch grouped wo_a -> wo_b. */
+export function launchCsa2Attention(
+    e: Engine, g: Gpu, layer: Layer, n: i64, own: i64, out: u64, add: bool, start: i64 = 0
+): void {
+    const m = e.model; const a = m.arch; const big = e.rows;
+    const Y = e.device.work[W_Y].address(); const P = e.device.work[W_P].address();
+    const Q = e.device.work[W_Q].address(); const KV = e.device.work[W_MLA_KV].address();
+    const PARTS = e.device.work[W_PARTS].address();
+    const rowsAt = addressAt(e.device.work[W_DESC], descRows(big) + 2 * start);
+    const local = layer.rope === LOCAL && a.local.length > 0;
+    const ropeBase = local ? descLocal(a, big) : descRope(big);
+    const turned = layer.rope !== NOPE && a.rotary > 0;
+    const attnLayers = attentionLayers(a);
+    const ropeStride = local ? 2 * a.local.length : 2 * a.rope.length;
+    const ropeAt = addressAt(e.device.work[W_DESC], ropeBase + start * ropeStride);
+    const hd = a.headDim; const rd = a.rotary;
+    // 1. Shared BF16/FP8-E4M3 KV latent: kva -> fused (kvan + tail RoPE + ring/linear store) into W_MLA_KV.
+    const kvCap = e.device.csa2Cap > 0 ? e.device.csa2Cap : e.context;
+    const ring = kvCap < e.context;
+    const fp8 = e.device.csa2Fp8;
+    const kvElemBytes: i64 = fp8 ? 1 : 2;
+    const kvaW = m.linearWidth(layer.kva);
+    const fuseQa = e.device.work[W_Q].count >= n * m.linearWidth(layer.qa);
+    if (fuseQa) {
+        linears(e, g, [m.device[layer.kva], m.device[layer.qa]], [Y, Y], [P, Q], n);
+    } else {
+        linear(e, g, m.device[layer.kva], Y, P, n, false);
+    }
+    const storeK = g.compile(
+        `llm k_cs_skv ${hd} ${rd} ${kvaW} ${a.eps} ${turned} ${a.interleaved} ${kvCap} ${attnLayers}${fp8 ? " fp8" : ""}${ring ? " ring" : ""}`,
+        (): Kernel => csa2StoreNormRopeKernel(fp8 ? "k_cs_sk8" : "k_cs_sk16", hd, rd, kvaW, a.eps, turned, a.interleaved, kvCap, attnLayers, false, false, fp8, ring)
+    );
+    g.work(n * hd * 6, n * (4 * hd + kvElemBytes * hd) + 4 * hd);
+    g.launch(storeK, n, 256, [KV, P, m.deviceSmall[layer.kvan].address(), rowsAt, ropeAt, u64(layer.at), u64(ropeStride)])!;
+    // 1b. Optional CSA2 Compressor + Indexer weight projection while Y still holds pre-attention aIn.
+    launchCsa2PreAttn(e, g, layer, n, ropeAt, ropeStride, turned);
+    // 2. Queries: qa (already computed into Q when fused) -> qan -> qb -> division-free warp tail RoPE.
+    if (!fuseQa) { linear(e, g, m.device[layer.qa], Y, P, n, false); }
+    RowOps.normRotateInto(g, n, a.qLoraRank, a.eps, !a.plain, a.qLoraRank, 0, Y, fuseQa ? Q : P,
+        m.deviceSmall[layer.qan].address(), m.signs[0].address(), e.device.work[W_MAP].address(), true);
+    const qStride = m.linearWidth(layer.qb);
+    linear(e, g, m.device[layer.qb], Y, Q, n, false);
+    if (turned) {
+        if (rd <= 64) {
+            const ropeQ = g.compile(
+                `llm k_cs_rw ${a.heads} ${hd} ${rd} ${qStride} ${a.interleaved} false`,
+                (): Kernel => csa2RopeTailWarpKernel(a.heads, hd, rd, qStride, a.interleaved, false)
+            );
+            g.work(n * a.heads * rd * 3, 8 * n * a.heads * rd);
+            g.launch(ropeQ, n * a.heads, 32, [Q, ropeAt, u64(ropeStride)])!;
+        } else {
+            const total = n * a.heads * (rd / 2);
+            const ropeQ = g.compile(
+                `llm k_cs_r ${a.heads} ${hd} ${rd} ${qStride} ${a.interleaved} false`,
+                (): Kernel => csa2RopeTailKernel(a.heads, hd, rd, qStride, a.interleaved, false)
+            );
+            g.work(n * a.heads * rd * 3, 8 * n * a.heads * rd);
+            g.launch(ropeQ, (total + 255) / 256, 256, [Q, ropeAt, u64(total), u64(ropeStride)])!;
+        }
+    }
+    // 3. Flash-CSA2 v3 multi-head MQA attention (unified SWA + Sparse compressed when configured, else pure SWA).
+    const ranSparse = launchCsa2PostQ(e, g, layer, n, own, qStride, ropeAt, ropeStride, turned, start);
+    const hasSink = layer.sink >= 0;
+    const fusedInvRope = turned && a.invRopeOut && a.interleaved;
+    if (!ranSparse) {
+        const hwFp8 = fp8 && g.kind === "cuda" && K.hasFp8Mma(g.kind, g.arch);
+        const spQh: i64 = a.heads % 4 === 0 ? 4 : 1;
+        const spWant: i64 = n === 1 ? 32 : n <= 8 ? 16 : n <= 32 ? 4 : n <= 64 ? 2 : 1;
+        let splitK: i64 = 1;
+        if (spWant >= 2 && a.heads <= 64) {
+            let sTry = spWant;
+            while (sTry >= 2 && n * a.heads * sTry * (hd + 2) > e.device.work[W_SCRATCH].count) { sTry /= 2; }
+            if (sTry >= 2) { splitK = sTry; }
+        }
+        if (splitK >= 2) {
+            const spBuf = e.device.work[W_SCRATCH].address();
+            const sp1K = g.compile(
+                `llm k_cs_sw ${a.heads} ${hd} ${qStride} ${a.scale} ${kvCap} ${attnLayers} ${layer.window} ${hasSink} s${splitK} qh${spQh}${fp8 ? " fp8" : ""}${hwFp8 ? " hw" : ""}${ring ? " ring" : ""}`,
+                (): Kernel => csa2FlashSparseSplitKernel(a.heads, hd, qStride, a.scale, kvCap, attnLayers, layer.window, 1, 1, hasSink, splitK, fp8, ring, hwFp8, spQh, false)
+            );
+            let sp1Args = [spBuf, Q, KV, rowsAt];
+            if (hasSink) { sp1Args.push(m.deviceSmall[layer.sink].address()); }
+            sp1Args.push(u64(layer.at)); sp1Args.push(u64(own));
+            g.launch(sp1K, n * (a.heads / spQh) * splitK, 32 * spQh, sp1Args)!;
+            const joinK = g.compile(
+                `llm k_cs_sj ${a.heads} ${hd} ${rd} s${splitK} ${fusedInvRope}`,
+                (): Kernel => csa2SplitJoinKernel(a.heads, hd, rd, splitK, fusedInvRope)
+            );
+            let jArgs = [PARTS, spBuf];
+            if (fusedInvRope) { jArgs.push(ropeAt); jArgs.push(u64(ropeStride)); }
+            g.launch(joinK, n * a.heads, 256, jArgs)!;
+        } else if (g.kind === "cuda" && K.hasMmaPack(g.kind, g.arch) && a.heads % 16 === 0 && hd % 64 === 0 && n >= 16) {
+            const mmaK = g.compile(
+                `llm k_cs_fm ${a.heads} ${hd} ${rd} ${qStride} ${a.scale} ${kvCap} ${attnLayers} ${layer.window} ${hasSink} ${fusedInvRope}${fp8 ? " fp8" : ""}${hwFp8 ? " hw" : ""}${ring ? " ring" : ""}`,
+                (): Kernel => csa2FlashMmaKernel(a.heads, hd, rd, qStride, a.scale, kvCap, attnLayers, layer.window, 1, 1, hasSink, fusedInvRope, ring, false, fp8, hwFp8)
+            );
+            let attendArgs = [PARTS, Q, KV, rowsAt];
+            if (hasSink) { attendArgs.push(m.deviceSmall[layer.sink].address()); }
+            if (fusedInvRope) { attendArgs.push(ropeAt); }
+            attendArgs.push(u64(layer.at)); attendArgs.push(u64(own));
+            if (fusedInvRope) { attendArgs.push(u64(ropeStride)); }
+            const spanEst = layer.window > 0 ? Math.minI64(layer.window, Math.maxI64(n, own)) : Math.maxI64(n, own);
+            g.work(4 * n * a.heads * spanEst * hd, 8 * n * a.heads * hd + kvElemBytes * spanEst * hd);
+            g.launch(mmaK, n * (a.heads / 16), 128, attendArgs)!;
+        } else {
+            const qh: i64 = n <= 4 && a.heads <= 32 ? 1 : (a.heads % 4 === 0 ? 4 : a.heads % 2 === 0 ? 2 : 1);
+            const attendK = g.compile(
+                `llm k_cs_f4 ${a.heads} ${hd} ${rd} ${qStride} ${a.scale} ${kvCap} ${attnLayers} ${layer.window} ${hasSink} ${fusedInvRope} ${qh}${fp8 ? " fp8" : ""}${hwFp8 ? " hw" : ""}${ring ? " ring" : ""}`,
+                (): Kernel => csa2FlashAttendKernel(a.heads, hd, rd, qStride, a.scale, kvCap, attnLayers, layer.window, hasSink, fusedInvRope, qh, fp8, ring, hwFp8)
+            );
+            let attendArgs = [PARTS, Q, KV, rowsAt];
+            if (hasSink) { attendArgs.push(m.deviceSmall[layer.sink].address()); }
+            if (fusedInvRope) { attendArgs.push(ropeAt); }
+            attendArgs.push(u64(layer.at)); attendArgs.push(u64(own));
+            if (fusedInvRope) { attendArgs.push(u64(ropeStride)); }
+            const spanEst = layer.window > 0 ? Math.minI64(layer.window, Math.maxI64(n, own)) : Math.maxI64(n, own);
+            g.work(4 * n * a.heads * spanEst * hd, 8 * n * a.heads * hd + kvElemBytes * spanEst * hd);
+            g.launch(attendK, n * (a.heads / qh), 32 * qh, attendArgs)!;
+        }
+    }
+    if (turned && a.invRopeOut && !fusedInvRope) {
+        const total = n * a.heads * (rd / 2);
+        const invRope = g.compile(
+            `llm k_cs_r ${a.heads} ${hd} ${rd} ${a.heads * hd} ${a.interleaved} true`,
+            (): Kernel => csa2RopeTailKernel(a.heads, hd, rd, a.heads * hd, a.interleaved, true)
+        );
+        g.work(n * a.heads * rd * 3, 8 * n * a.heads * rd);
+        g.launch(invRope, (total + 255) / 256, 256, [PARTS, ropeAt, u64(total), u64(ropeStride)])!;
+    }
+    // 4. Zero-copy single-launch block-diagonal grouped wo_a -> wo_b (staged in W_Q: oGroups * oLoraRank > dim, disjoint from out=W_P).
+    const oGroups = a.oGroups; const gIn = a.heads * hd / oGroups; const gOut = a.oLoraRank;
+    const oaW = m.device[layer.oa];
+    if (a.plain && !oaW.turned) {
+        groupedLinear(e, g, oaW, oGroups, PARTS, Q, n);
+        linear(e, g, m.device[layer.o], Q, out, n, add);
+    } else {
+        for (const grp of range(0, oGroups)) {
+            RowOps.normRotateInto(g, n, gIn, a.eps, true, a.heads * hd, grp * gIn, Y, PARTS,
+                m.signs[0].address(), m.signs[0].address(), e.device.work[W_MAP].address(), false);
+            linear(e, g, rowsView(oaW, grp * gOut, gOut), Y, Q + u64(4 * grp * gOut), n, false, oGroups * gOut);
+        }
+        const oInW = oGroups * gOut;
+        RowOps.normRotateInto(g, n, oInW, a.eps, true, oInW, 0, PARTS, Q, m.signs[0].address(), m.signs[0].address(),
+            e.device.work[W_MAP].address(), false);
+        linear(e, g, m.device[layer.o], PARTS, out, n, add);
+    }
+}

@@ -1,0 +1,465 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// SoulX realtime transport. CPU-only peers and bounded queues; the worker alone owns GPU sessions.
+import * as Task from "vok/task";
+import * as Math from "vok/math";
+import * as Http from "vok/http";
+import {jsonReply} from "vok/http";
+import * as Tls from "vok/tls";
+import * as Rtc from "vok/webrtc";
+import * as Json from "vok/json";
+import {Json as J} from "vok/json";
+import {hexEncode, base64Decode, base64Encode, unpackPcm16, writeU32BE, writeU16LE} from "vok/text";
+import {EXPRESSION_NAMES as FACE_NAMES} from "../mhr/rig.vok";
+import {randomBytes} from "vok/crypto";
+import * as Mp4 from "vok/mp4";
+import * as Wav from "../../video/wav.vok";
+import * as Decode from "../../video/decode.vok";
+import * as Opus from "../../video/opus.vok";
+import * as T from "../../tensor/core.vok";
+import * as Model from "./model.vok";
+
+/** A chunk to send: its pictures and its speech (16 kHz). */
+export type Media = { track: Mp4.Track; speech: Vec<f32>; };
+/** Frames of the face that says a session's speech (Client.face), from frame `at` of the speech on: each frame's
+ * weights of the MHR expressions (FACE_NAMES), FACE_FPS frames a second. The face is one stream of the whole speech,
+ * made as the speech comes, ahead of its sound. */
+export type Face = { at: i64; weights: Vec<f64>; };
+/** The frames a second of a face. */
+export const FACE_FPS: i64 = 60;
+export type Client = {
+    id: string;
+    peer: Rtc.Peer;
+    image: bytes;
+    model: string;
+    crop: bool;
+    ratio: f64;
+    settings: Model.Settings;
+    audioOnly: bool;
+    // With audioOnly, the face that says the speech is sent in "face" events ahead of its sound (a 3D body's mouth).
+    face: bool; faces: Task.Channel<Face>;
+    // The worker's wake (Hub.wake): each change a session's tick acts on sends it, so an idle worker never polls.
+    wake: Task.Channel<i64>;
+    audio: Task.Channel<Vec<f32>>; text: Task.Channel<J>; media: Task.Channel<Media>;
+    done: Task.Atomic;
+    connected: Task.Atomic;
+    inputDone: Task.Atomic;
+    downloads: Task.Atomic;
+    outputDone: Task.Atomic;
+    error: Task.Cell<string>;
+    // When it last had input or sent its last media (Task.now): an idle session gives its slot to a new offer.
+    used: Task.Atomic;
+    request: J; publicBase: string;
+};
+/** The sessions a worker holds at once. */
+const SESSIONS: i64 = 4;
+/** A session idle this long (ms) gives its slot to a new offer at SESSIONS: an open character tab warms one. */
+const YIELDS_AFTER: i64 = 60000;
+/** A session idle this long (ms) ends. */
+const ENDS_AFTER: i64 = 300000;
+type Offer = { input: J; reply: Task.Channel<Http.Response>; };
+/** A picture to crop to its face, answered by the worker, which owns the GPU face detector. */
+export type Crop = { image: bytes; ratio: f64; reply: Task.Channel<Http.Response>; };
+export type Hub = {
+    offers: Task.Channel<Offer>;
+    crops: Task.Channel<Crop>;
+    // Sessions the acceptor made, for the worker to run: it takes them in its poll and between a job's steps.
+    joined: Task.Channel<Client>;
+    clients: Task.Cell<Vec<Client>>;
+    active: Task.Atomic;
+    // Wakes the worker that waits with no session (W.Config.wake) when a session joins or a crop arrives.
+    wake: Task.Channel<i64>;
+    publicBase: string;
+    router: Http.Router<RealtimeHandle>;
+};
+/** The hub of a worker's realtime sessions. Its acceptor thread answers each offer at once, also while a job runs: the
+ * worker answered them in its poll, and an offer waited out a 146 s job unanswered (11/20). The thread makes each
+ * session's channels and transport, so they live as long as the hub's task, not as long as a job's task. */
+export function hub(publicBase: string, wake: Task.Channel<i64>): Hub {
+    const h: Hub = {
+        offers: Task.crossing<Offer>(8),
+        crops: Task.crossing<Crop>(4),
+        joined: Task.crossing<Client>(8),
+        clients: Task.cell<Vec<Client>>([]),
+        active: Task.atomic(0),
+        wake: wake,
+        publicBase: publicBase,
+        router: realtimeRouter()
+    };
+    Task.thread((): i64 => { acceptor(h); return 0; });
+    return h;
+}
+type DetailReply = { detail: string; };
+type OkReply = { ok: bool; };
+type SdpAnswer = { type: string; sdp: string; };
+type OfferReply = { session_id: string; answer: SdpAnswer; };
+function detailReply(detail: string, status: i64): Http.Response {
+    return jsonReply({ detail } satisfies DetailReply, status);
+}
+function jsonBody<T>(request: Http.Request): T throws Http.Response {
+    let text = "";
+    try { text = Http.contentText(request); }
+    catch (e) { throw detailReply(e.message, e.status > 0 ? e.status : Http.STATUS_BAD_REQUEST); }
+    try { return Json.decode<T>(text); }
+    catch (e) { throw detailReply(e.message, Http.STATUS_BAD_REQUEST); }
+}
+function parsed(s: string): J throws string {
+    try { return Json.parse(s); } catch (e: Json.JsonError) { throw e.message; }
+}
+function decoded(s: string): bytes throws string {
+    const value = base64Decode(s);
+    if (value === undefined) { throw "Invalid base64 input"; }
+    return value;
+}
+function opened(u: Http.Url, request: Http.Request): Http.Incoming throws string {
+    try { return Tls.openUrl(u, request); } catch (e: Http.HttpError) { throw e.message; }
+}
+function event(stream: mut Http.Incoming): Option<Http.Event> throws string {
+    try { return stream.event(); } catch (e: Http.HttpError) { throw e.message; }
+}
+function frames(samples: Vec<f32>, rate: i64): Vec<f32> {
+    return Wav.resampled({ rate: rate, samples: T.fromData([1, samples.length], samples) }, 16000).samples.flat();
+}
+
+type RealtimeHandle = (h: Hub, r: Http.Request, params: Http.Params, accepting: bool) => Http.ReplyPlan effects { io, fail };
+type FaceCropInput = { image_base64?: string; face_crop_ratio?: f64; };
+type IceCandidateInput = { candidate?: string; sdpMid?: string; };
+type CandidatesInput = { candidates?: Vec<IceCandidateInput>; };
+
+function findSession(h: Hub, id: string): Option<Client> {
+    for (const c of h.clients.load()) {
+        if (c.id === id && c.done.load() === 0) { return c; }
+    }
+    return undefined;
+}
+
+function realtimeRouter(): Http.Router<RealtimeHandle> {
+    return Http.router([
+        Http.Route<RealtimeHandle>("POST", "/v1/realtime/webrtc/offer", (h, r, _p, accepting) => {
+            if (!accepting) { return detailReply("Worker intake is closed", 503).plan(); }
+            let input: J;
+            try { input = jsonBody<J>(r); } catch (res: Http.Response) { return res.plan(); }
+            const reply = Task.crossing<Http.Response>(1);
+            if (!Task.trySend(h.offers, { input, reply })) { return detailReply("Worker is busy", 429).plan(); }
+            return (Task.receive(reply) ?? detailReply("Worker stopped", 503)).plan();
+        }),
+        // vok crops an Agent's portrait here once and shows that face while it waits for a session.
+        Http.Route<RealtimeHandle>("POST", "/v1/realtime/face-crop", (h, r, _p, _accepting) => {
+            let input: FaceCropInput;
+            try { input = jsonBody<FaceCropInput>(r); } catch (res: Http.Response) { return res.plan(); }
+            try {
+                const ratio = Math.min(3.5, Math.max(1.5, input.face_crop_ratio ?? 2.8));
+                const reply = Task.crossing<Http.Response>(1);
+                if (!Task.trySend(h.crops, { image: decoded(input.image_base64 ?? ""), ratio, reply })) {
+                    return detailReply("Worker is busy", 429).plan();
+                }
+                Task.trySend(h.wake, 0);
+                return (Task.receive(reply) ?? detailReply("Worker stopped", 503)).plan();
+            } catch (e: string) { return detailReply(e, 400).plan(); }
+        }),
+        Http.Route<RealtimeHandle>("POST", "/v1/realtime/webrtc/sessions/{id}/candidates", (h, r, params, _accepting) => {
+            const c = findSession(h, params.get("id"));
+            if (c === undefined) { return detailReply("Session not found", 404).plan(); }
+            let input: CandidatesInput;
+            try { input = jsonBody<CandidatesInput>(r); } catch (res: Http.Response) { return res.plan(); }
+            const list = input.candidates ?? [];
+            if (list.length > 64) { return detailReply("Too many candidates", 400).plan(); }
+            for (const candidate of list) {
+                const value = candidate.candidate ?? "";
+                if (value !== "") { c!.peer.candidate(value.withoutPrefix("candidate:"), candidate.sdpMid ?? ""); }
+            }
+            return jsonReply({ ok: true } satisfies OkReply).plan();
+        }),
+        Http.Route<RealtimeHandle>("GET", "/v1/realtime/webrtc/sessions/{id}/text-events", (h, _r, params, _accepting) => {
+            const found = findSession(h, params.get("id"));
+            if (found === undefined) { return detailReply("Session not found", 404).plan(); }
+            const c = found!;
+            return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+                exchange.respond(200, [{ name: "content-type", value: "text/event-stream" }], Http.UNKNOWN_LENGTH);
+                while (c.done.load() === 0) {
+                    const entry = Task.receive(c.text);
+                    if (entry === undefined) { break; }
+                    exchange.write(utf8(`data: ${Json.stringify(entry)}\n\n`));
+                    if (entry.field("type").text() === "text_done") { break; }
+                }
+                return exchange.finish();
+            });
+        })
+    ])!;
+}
+
+export function route(h: Hub, r: Http.Request, accepting: bool = true): Option<Http.ReplyPlan> effects { io, fail } {
+    try {
+        const found = h.router.resolve(r);
+        return found.target(h, r, found.params, accepting);
+    } catch (res: Http.Response) {
+        return res.status === Http.STATUS_NOT_FOUND ? undefined : res.plan();
+    }
+}
+
+function make(h: Hub, input: J): Client throws string {
+    const model = input.field("model_type").text() === "pro" ? "soulx-flashhead-pro" : Model.MODEL;
+    if (!["", "lite", "pro"].includes(input.field("model_type").text())) { throw "model_type must be lite or pro"; }
+    const image = decoded(input.field("image_base64").text());
+    if (!input.field("audio_only").booleanOr(false) && (image.length === 0 || image.length > 4194304)) {
+        throw "A portrait image of at most 4 MiB is required";
+    }
+    const offer = input.field("offer").field("sdp").text();
+    if (offer.length === 0 || offer.length > 65536) { throw "A WebRTC offer is required"; }
+    let ice: Vec<string> = [];
+    for (const server of input.field("ice_servers").list()) {
+        const urls = server.field("urls");
+        if (urls.text() !== "") {
+            ice.push(Rtc.iceUrl(urls.text(), server.field("username").text(), server.field("credential").text()));
+        }
+        for (const url of urls.list()) {
+            ice.push(Rtc.iceUrl(url.text(), server.field("username").text(), server.field("credential").text()));
+        }
+    }
+    const peer = Rtc.answer(offer, ice, input.field("audio_only").booleanOr(false));
+    let seed = input.field("seed").integerOr(9999); if (seed < 0) { seed = 9999; }
+    return { id: hexEncode(randomBytes(16)), peer: peer, image: image, model: model,
+        crop: input.field("use_face_crop").booleanOr(true), ratio: input.field("face_crop_ratio").numberOr(2.8),
+        settings: { seed: seed, motion: input.field("motion_scale").numberOr(1.0) },
+        audioOnly: input.field("audio_only").booleanOr(false), face: input.field("face").booleanOr(false), faces: Task.crossing<Face>(64), wake: h.wake, audio: Task.crossing<Vec<f32>>(8),
+        text: Task.crossing<J>(128), media: Task.crossing<Media>(3), done: Task.atomic(0), connected: Task.atomic(0),
+        inputDone: Task.atomic(0),
+        downloads: Task.atomic(0),
+        outputDone: Task.atomic(0),
+        error: Task.cell(""),
+        used: Task.atomic(Task.now()),
+        request: input,
+        // The caller sends the address it reached this worker at (vok: the worker URL); loopback serves a speech
+        // worker on this host, so no PUBLIC_BASE_URL setting.
+        publicBase: input.field("public_base_url").text() === "" ? h.publicBase : input.field("public_base_url").text() };
+}
+
+/** Wakes the worker: C has input, or its state changed. */
+function changed(c: Client): void { Task.trySend(c.wake, 0); }
+/** Answers each offer until the hub's task ends: it makes the session and its transport, and hands it to the worker. */
+function acceptor(h: Hub): void {
+    while (true) {
+        const offer = Task.receive(h.offers);
+        if (offer === undefined) { return; }
+        // At SESSIONS, the session idle longest (YIELDS_AFTER at least) ends for the new one: tabs left open held every
+        // slot and each new call was refused (429).
+        if (h.active.load() >= SESSIONS) {
+            let idlest: Option<Client> = undefined;
+            for (const x of h.clients.load()) {
+                if (x.done.load() === 0 && Task.now() - x.used.load() >= YIELDS_AFTER && (idlest === undefined || x.used.load() < idlest!.used.load())) { idlest = x; }
+            }
+            if (idlest !== undefined) {
+                const gone = idlest!; gone.done.store(1); changed(gone);
+                for (let i = 0; i < 200 && h.active.load() >= SESSIONS; i += 1) { Task.sleep(10); }
+            }
+            if (h.active.load() >= SESSIONS) { Task.trySend(offer.reply, detailReply("Worker is busy", 429)); continue; }
+        }
+        try {
+            const c = make(h, offer.input);
+            let peer = c.peer;
+            let sdp = "";
+            try { sdp = peer.description(); }
+            catch (descriptionError: string) { peer.dispose(); throw descriptionError; }
+            let clients = h.clients.load().filter(x => x.done.load() === 0);
+            clients.push(c); h.clients.store(clients); h.active.fetchAdd(1);
+            Task.trySend(
+                offer.reply,
+                jsonReply({ session_id: c.id, answer: { type: "answer", sdp } } satisfies OfferReply)
+            );
+            Task.thread((): i64 => { transport(c, h.active); return 0; });
+            // At most SESSIONS (4) are active and `joined` holds 8, so the send never waits.
+            Task.send(h.joined, c); changed(c);
+        } catch (e: string) { Task.trySend(offer.reply, detailReply(e, 400)); }
+    }
+}
+
+function speechUrl(c: Client, url: string): void {
+    try {
+        const wave = Decode.audio("ffmpeg", url, 30.0);
+        if (!Task.trySend(c.audio, Decode.mono(wave, 16000))) { throw "Audio input queue is full"; } changed(c);
+    } catch (e: string) { c.error.store(e); }
+    finally { c.downloads.fetchAdd(-1); changed(c); }
+}
+function tts(c: Client, live: bool): void {
+    try {
+        const upstream = c.request.field("omnivoice_stream");
+        const base = upstream.field("base_url").text().withoutSuffix("/");
+        const u = Http.url(`${base}/v1/realtime/audio`);
+        if (u === undefined) { throw "OmniVoice worker URL is required"; }
+        let request = upstream.field("request").with("stream_format", { kind: "string", value: "pcm_s16le_base64" });
+        if (live) {
+            request = request.with("text_stream_url", {
+                kind: "string", value: `${c.publicBase}/v1/realtime/webrtc/sessions/${c.id}/text-events`
+            }
+            );
+        }
+        let stream = opened(
+            u,
+            {
+                method: "POST",
+                path: u.target,
+                headers: [{ name: "content-type", value: "application/json" }],
+                body: utf8(Json.stringify(request))
+            }
+        );
+        const shared = stream;
+        const produced = Task.atomic(0);
+        const began = Task.now();
+        const guard = Task.spawn((): void => {
+            while (c.done.load() === 0) {
+                if (produced.load() === 0 && Task.now() - began >= 30000) {
+                    c.error.store("OmniVoice did not produce audio within 30 seconds");
+                    break;
+                }
+                Task.sleep(20);
+            }
+            shared.dispose();
+        });
+        try {
+            if (stream.status !== 200) { throw `OmniVoice returned HTTP ${stream.status}`; }
+            while (c.done.load() === 0) {
+                const piece = event(stream); if (piece === undefined) { break; }
+                const input = parsed(piece.data);
+                if (input.field("type").text() === "error") { throw input.field("message").text(); }
+                if (input.field("type").text() !== "audio_chunk") { continue; }
+                const raw = decoded(input.field("audio_base64").text());
+                if (raw.length === 0) { continue; }
+                if (raw.length % 2 !== 0 || input.field("format").text() !== "pcm_s16le") {
+                    throw "Invalid OmniVoice PCM chunk";
+                }
+                produced.store(1);
+                const samples = unpackPcm16(raw);
+                if (!Task.send(c.audio, frames(samples, input.field("sampleRate").integerOr(24000)))) { break; }
+                changed(c);
+            }
+            if (produced.load() === 0) { throw "OmniVoice ended without producing audio"; }
+        } finally { Task.cancel(guard); stream.dispose(); }
+    } catch (e: string) { c.error.store(e); }
+    c.inputDone.store(1); changed(c);
+}
+
+function controls(c: Client, peer: mut Rtc.Peer, started: mut bool): void {
+    for (const message of peer.receive()) {
+        c.used.store(Task.now());
+        const input = parsed(message);
+        const kind = input.field("type").text();
+        if (kind === "close") { c.done.store(1); changed(c); return; }
+        if (kind === "text_delta") {
+            if (!Task.trySend(c.text, input)) { throw "Live text input queue is full"; }
+            if (!started && input.field("text").text() !== "") {
+                started = true;
+                Task.spawn((): void => tts(c, true));
+            }
+        }
+        if (kind === "text_done") {
+            Task.trySend(c.text, input);
+            if (!started) { c.inputDone.store(1); changed(c); }
+        }
+        if (kind === "audio_url") {
+            c.downloads.fetchAdd(1);
+            Task.spawn((): void => speechUrl(c, input.field("url").text()));
+        }
+        if (kind === "audio_done") { c.inputDone.store(1); changed(c); }
+    }
+}
+
+/** Sends the face's frames that wait (Client.faces), each lot a "face" event: `at`, its first frame's place in the
+ * speech, whose sound is the audio track's RTP time 800 `at` (a frame is 800 of the track's 48000 a second, and the
+ * track's time starts at 0 with the speech), so the page moves the mouth by the sound it plays; the expressions' names
+ * in the first event only (`named`: they went; the answer is whether they have now); each weight a u16 of 65535ths,
+ * little-endian, frame by frame, in base64. */
+function faced(c: Client, peer: mut Rtc.Peer, named: bool): bool {
+    let sent = named;
+    while (true) {
+        const face = Task.tryReceive(c.faces); if (face === undefined) { return sent; }
+        // A second of frames an event at most (12 kB): a speech that comes whole (audio_url) has its face at once, and
+        // one event of it would pass a data channel's largest message.
+        const row = FACE_NAMES.length; const lot = FACE_FPS * row;
+        for (let from: i64 = 0; from < face!.weights.length; from += lot) {
+            let packed = b"";
+            for (const w of face!.weights.slice(from, Math.minI64(face!.weights.length, from + lot))) {
+                writeU16LE(packed, u64(i64(Math.rint(Math.min(1.0, Math.max(0.0, w)) * 65535.0))));
+            }
+            const names = sent ? "" : `,"names":${Json.stringify(Json.strings(FACE_NAMES))}`; sent = true;
+            peer.event(`{"type":"face","fps":${FACE_FPS},"at":${face!.at + from / row}${names},"weights":"${base64Encode(packed)}"}`);
+        }
+        changed(c);
+    }
+    return sent;
+}
+function transport(c: Client, active: Task.Atomic): void {
+    let peer = c.peer; let started = false;
+    let samplesSent: i64 = 0; let picturesSent: i64 = 0; let origin: i64 = 0; const created = Task.now(); let named = false;
+    try {
+        const opus = Opus.encoder();
+        while (c.done.load() === 0) {
+            controls(c, peer, started);
+            if (peer.ended()) { break; }
+            if (!peer.connected()) {
+                if (Task.now() - created > 15000) { throw "WebRTC connection timed out"; }
+                Task.sleep(10); continue;
+            }
+            if (c.connected.load() === 0) {
+                c.connected.store(1); changed(c);
+                peer.event(`{"type":"session_started","sessionId":${Json.quote(c.id)},"sampleRate":16000,"fps":25}`);
+                if (
+                    !c.request.field("live_text").booleanOr(false)
+                        && c.request.field("omnivoice_stream").field("request").field("text").text() !== ""
+                ) {
+                    started = true; Task.spawn((): void => tts(c, false));
+                }
+            }
+            const error = c.error.load(); if (error !== "") { throw error; }
+            named = faced(c, peer, named);
+            const media = Task.tryReceive(c.media);
+            if (media === undefined) {
+                if (c.outputDone.load() !== 0) {
+                    peer.event(`{"type":"done","sessionId":${Json.quote(c.id)}}`);
+                    Task.sleep(400);
+                    break;
+                }
+                if (Task.now() - c.used.load() > ENDS_AFTER) { throw "Realtime session expired"; }
+                Task.sleep(5); continue;
+            }
+            changed(c); c.used.store(Task.now()); // room for the chunk the worker holds (worker.vok Running.out)
+            const pcm = Wav.resampled(
+                { rate: 16000, samples: T.fromData([1, media.speech.length], media.speech) }, 48000
+            ).samples.flat();
+            if (origin === 0) {
+                origin = Task.now();
+                peer.event(`{"type":"first_media_queued","sessionId":${Json.quote(c.id)}}`);
+            }
+            let frame: i64 = 0;
+            for (let at: i64 = 0; at < pcm.length && c.done.load() === 0; at += 960) {
+                controls(c, peer, started); named = faced(c, peer, named);
+                const until = origin + samplesSent * 1000 / 48000;
+                if (Task.now() < until) { Task.sleep(until - Task.now()); }
+                peer.send(false, opus.packet(pcm.slice(at, Math.minI64(at + 960, pcm.length))), u64(samplesSent));
+                if (at % 1920 === 0 && frame < media.track.frames.length) {
+                    let data = media.track.frames[frame];
+                    if (media.track.keys[frame]) {
+                        let prefix = b"";
+                        for (const header of media.track.headers) {
+                            writeU32BE(prefix, u64(header.length));
+                            prefix += header;
+                        }
+                        data = prefix + data;
+                    }
+                    peer.send(true, data, u64(picturesSent * 3600)); frame += 1; picturesSent += 1;
+                }
+                samplesSent += 960;
+            }
+        }
+    } catch (e: string) { try { peer.event(`{"type":"error","message":${Json.quote(e)}}`); } catch {}
+        c.error.store(e);
+    }
+    finally {
+        c.done.store(1); changed(c);
+        Task.close(c.text);
+        Task.close(c.audio);
+        Task.close(c.media); Task.close(c.faces);
+        peer.dispose();
+        active.fetchAdd(-1);
+    }
+}

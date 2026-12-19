@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The SQL surface of PostgresML 2.10 in VokDB: CREATE EXTENSION pgml, and the native routines that its
+// functions are. The algorithms are the SDK's (@vok/ai/ml); this module only moves values between SQL and them.
+import * as Metrics from "@vok/ai/ml/metrics";
+import {quote} from "vok/json";
+import {Value} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {Engine} from "../core/engine.vok";
+import {Scalar} from "@vok/model/sql/types/scalar";
+import {Conn, Pgml, noRows} from "../sql/conn.vok";
+import {StatementBacking} from "../sql/exec/stored.vok";
+import {Rows, unnamed} from "@vok/model/sql/batch";
+import {PGML_VERSION, schemaSql} from "./schema.vok";
+import {floats, jsonReal} from "../sql/types/reals.vok";
+import {textOf, numberOf, predictionValue, sdkError, Predictor, PgmlState, pgmlState} from "./train.vok";
+import {chunks} from "./chunk.vok";
+import {embeddings, localModel, ranked, serverModels, Models} from "./embed.vok";
+import * as LlmEngine from "@vok/ai/llm/engine";
+import * as LlmState from "@vok/ai/llm/state";
+import {Writer, generation, transformed, streamed} from "./transform.vok";
+import {arrayElements} from "@vok/model/sql/types/types";
+import {dataset} from "./datasets.vok";
+import {tuneSearch} from "./tune.vok";
+import {vectorize} from "./vectorize.vok";
+import {gunzip} from "vok/compress";
+import * as Memory from "vok/memory";
+import * as OpenAi from "@vok/ai/netops/openai";
+import {base64Decode, quoteLiteral} from "vok/text";
+import * as Csv from "vok/csv";
+import {roundF32} from "vok/math";
+
+function real(x: f64): Value { return { kind: "float", v: roundF32(x) }; }
+function reals(v: Vec<f32>): Vec<f64> { let out: Vec<f64> = []; for (const x of v) { out.push(f64(x)); } return out; }
+function object(keys: Vec<string>, values: Vec<f64>): Value {
+    let out = "{";
+    for (const i of range(0, keys.length)) {
+        if (i > 0) { out += ", "; }
+        out += `${quote(keys[i])}: ${jsonReal(values[i])}`;
+    }
+    return { kind: "text", v: `${out}}` };
+}
+
+/** CREATE EXTENSION pgml: PostgresML's schema, run as SQL, and the extension's catalog entry. */
+export function pgmlInstall(
+    self: mut Conn, e: mut Engine, ifNotExists: bool, backing: mut StatementBacking
+): bool throws DbError {
+    if (e.objectIn(self.tx, "extension", "pgml") !== undefined) {
+        if (ifNotExists) { return true; }
+        throw dbError({ kind: "duplicate_object" }, "extension \"pgml\" already exists");
+    }
+    // The entry comes first: it makes schema pgml, which the SQL fills.
+    e.setObject(self.tx, "extension", "pgml", PGML_VERSION);
+    for (const sql of schemaSql()) { self.spi(e, sql, [], backing); }
+    return true;
+}
+
+/** Whether the active role may invoke ML compute routines: superuser or member of pgml_user / pgml_admin / pgml_llm. */
+function requirePgmlAccess(self: Conn, name: string): void throws DbError {
+    if (self.roles.length === 0) { return; }
+    for (const r of self.roles) {
+        if (r === "pgml_user" || r === "pgml_admin" || r === "pgml_llm") { return; }
+    }
+    throw dbError(
+        { kind: "permission" },
+        `permission denied for pgml.${name}: the role is not a member of pgml_user`
+    );
+}
+
+/** The native routine `name` of language native in schema pgml, called with `a`: its rows (one row of one value for a
+ * scalar function). */
+export function pgmlCall(
+    self: mut Conn, held: Ref<PgmlState>, e: mut Engine, name: string, a: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    if (name === "version") { return unnamed([[{ kind: "text", v: `${PGML_VERSION} (vokdb)` }]]); }
+    if (name === "python_version") { return unnamed([[{ kind: "text", v: "none (vokdb)" }]]); }
+    if (name === "validate_python_dependencies" || name === "activate_venv") {
+        return unnamed([[{ kind: "boolean", v: true }]]);
+    }
+    if (name === "clear_gpu_cache") {
+        throw dbError({ kind: "unsupported" }, "pgml.clear_gpu_cache is not supported in VokDB");
+    }
+    if (name === "validate_shared_library") { return unnamed([[{ kind: "null" }]]); }
+    if (name === "python_package_version") {
+        throw dbError({ kind: "internal" }, `Python is not used by VokDB: no package ${a[0].show()}`);
+    }
+    if (name === "python_pip_freeze") { return noRows(); }
+    if (name.startsWith("sklearn_")) {
+        for (const v of a) { if (v.isNull()) { return unnamed([[{ kind: "null" }]]); } }
+        const y = reals(floats(a[0])); const yhat = reals(floats(a[1]));
+        if (name === "sklearn_f1_score") { return unnamed([[real(Metrics.sklearnF1(y, yhat).mapErr(sdkError))]]); }
+        const reg = Metrics.sklearnRegression(y, yhat);
+        if (name === "sklearn_r2_score") { return unnamed([[real(reg[0])]]); }
+        if (name === "sklearn_regression_metrics") { return unnamed([[object(["r2", "mse", "mae"], reg)]]); }
+        const s = Metrics.sklearnScores(y, yhat).mapErr(sdkError);
+        let keys = ["f1", "f1_micro", "precision", "recall", "accuracy", "mcc"];
+        let values = [s.f1, s.f1Micro, s.precision, s.recall, s.accuracy, s.mcc];
+        let classes: i64 = 0;
+        const arg = a[2];
+        if (arg.kind === "int") { classes = arg.v; }
+        if (classes === 2) { keys.push("roc_auc"); values.push(Metrics.sklearnRocAuc(y, yhat).mapErr(sdkError)); }
+        return unnamed([[object(keys, values)]]);
+    }
+    for (
+        const strict of [
+            "predict",
+            "predict_proba",
+            "predict_joint",
+            "predict_batch",
+            "decompose",
+            "chunk",
+            "deploy_model",
+            "snapshot",
+            "dump_all",
+            "load_all"
+        ]
+    ) {
+        if (name !== strict) { continue; }
+        for (const v of a) {
+            if (v.isNull()) {
+                if (
+                    name === "predict" || name === "predict_proba" || name === "predict_joint" || name === "decompose"
+                ) {
+                    return unnamed([[{ kind: "null" }]]);
+                }
+                return noRows();
+            }
+        }
+    }
+    if (name === "train") { requirePgmlAccess(self, name); return self.pgmlTrain(e, a, false, backing); }
+    if (name === "train_joint") { requirePgmlAccess(self, name); return self.pgmlTrain(e, a, true, backing); }
+    if (name === "deploy_model") { return self.pgmlDeployModel(e, i64(numberOf(a[0])), backing); }
+    if (name === "deploy_strategy") { return self.pgmlDeployStrategy(e, a, backing); }
+    if (name === "snapshot") { return self.pgmlSnapshot(e, a, backing); }
+    if (name === "export_onnx") { return self.pgmlExportOnnx(e, a, backing); }
+    if (name === "import_onnx") { return self.pgmlImportOnnx(e, a, backing); }
+    if (name === "mlflow_model") { return self.pgmlMlflowModel(e, a, backing); }
+    if (
+        name === "predict"
+            || name === "predict_proba"
+            || name === "predict_joint"
+            || name === "predict_batch"
+            || name === "decompose"
+    ) {
+        const v = self.predictor(held, e, a[0], backing)(name, a[1]);
+        if (name === "predict_batch") {
+            let out: Vec<Vec<Value>> = [];
+            for (const x of v) { out.push([real(x)]); }
+            return unnamed(out);
+        }
+        return unnamed([[predictionValue(name, v)]]);
+    }
+    if (name === "chunk") {
+        const parts = chunks(textOf(a[0]), textOf(a[1]), textOf(a[2])).mapErr(sdkError);
+        let out: Vec<Vec<Value>> = [];
+        for (const i of range(0, parts.length)) {
+            out.push([{ kind: "int", v: i + 1 }, { kind: "text", v: parts[i] }]);
+        }
+        return unnamed(out);
+    }
+    if (name === "embed" || name === "embed_batch") {
+        requirePgmlAccess(self, name);
+        if (a[0].isNull() || a[1].isNull()) {
+            if (name === "embed") { return unnamed([[{ kind: "null" }]]); }
+            return noRows();
+        }
+        let texts: Vec<string> = [];
+        if (name === "embed") {
+            texts.push(textOf(a[1]));
+        } else {
+            for (const v of arrayElements(a[1])) { texts.push(textOf(v)); }
+        }
+        const vs = self.embedTexts(held, textOf(a[0]), texts, textOf(a[2]));
+        if (name === "embed") { return unnamed([[vs[0]]]); }
+        let out: Vec<Vec<Value>> = []; for (const v of vs) { out.push([v]); }
+        return unnamed(out);
+    }
+    if (name === "rank") {
+        requirePgmlAccess(self, name);
+        if (a[0].isNull() || a[1].isNull() || a[2].isNull()) { return noRows(); }
+        let documents: Vec<string> = []; for (const v of arrayElements(a[2])) { documents.push(textOf(v)); }
+        let state = Memory.take(held);
+        let rows: Vec<Vec<Value>> = [];
+        try {
+            const found = state.models;
+            if (found === undefined) {
+                throw dbError({ kind: "internal" }, "pgml.rank: this session has no models folder (VOKDB_MODELS is none)");
+            }
+            let m = found!;
+            try {
+                rows = ranked(m, textOf(a[0]), textOf(a[1]), documents, textOf(a[3]), self.mayDownload());
+            } finally { state.models = m; }
+        } finally { Memory.store(held, state); }
+        return unnamed(rows);
+    }
+    if (name === "transform" || name === "transform_stream") {
+        if (a[0].isNull() || a[2].isNull()) {
+            if (name === "transform") { return unnamed([[{ kind: "null" }]]); }
+            return noRows();
+        }
+        // A model costs compute or money, and an API call sends the inputs out: a superuser, or a member of role pgml_llm.
+        let allowed = self.roles.length === 0; for (const r of self.roles) { if (r === "pgml_llm") { allowed = true; } }
+        if (!allowed) {
+            throw
+            dbError(
+                { kind: "permission" }, `permission denied for pgml.${name}: the role is not a member of pgml_llm`
+            )
+            ;
+        }
+        const api = Memory.load(held).api;
+        const g = generation(textOf(a[0]), textOf(a[1]), api.map(x => x.model) ?? "");
+        // A model the models folder holds runs in the server; any other goes to the model API.
+        let w: Writer | undefined = undefined;
+        let state = Memory.take(held);
+        let d: Option<LlmState.Engine> = undefined;
+        try {
+            const loaded = state.models;
+            if (loaded !== undefined) {
+                let m = loaded;
+                try { d = localModel(m, g.model); } finally { state.models = m; }
+            }
+        } finally { Memory.store(held, state); }
+        if (d !== undefined) { w = Writer.local(d); }
+        if (w === undefined) {
+            if (api === undefined) {
+                throw
+                dbError(
+                    { kind: "internal" },
+                    `pgml.${name}: the models folder has no model ${g.model} and this server has no model API (set AI_URL, or AI_API_KEY for OpenRouter)`
+                )
+                ;
+            }
+            w = Writer.api(api);
+        }
+        // transform takes an array of inputs; transform_stream one input, or a conversation's array of messages.
+        let inputs: Vec<string> = [];
+        if (name === "transform" || g.conversation) {
+            for (const v of arrayElements(a[2])) { inputs.push(textOf(v)); }
+        } else {
+            inputs.push(textOf(a[2]));
+        }
+        if (name === "transform") { return unnamed([[{ kind: "text", v: transformed(w!, g, inputs) }]]); }
+        let out: Vec<Vec<Value>> = [];
+        for (const p of streamed(w!, g, inputs)) { out.push([{ kind: "text", v: p }]); }
+        return unnamed(out);
+    }
+    if (name === "tune_search") {
+        requirePgmlAccess(self, name);
+        if (a[0].isNull() || a[1].isNull()) { return noRows(); }
+        return tuneSearch(self, e, a, backing);
+    }
+    if (name === "vectorize") { requirePgmlAccess(self, name); return vectorize(self, e, a, backing); }
+    if (name === "load_dataset") { return self.loadDataset(e, a, backing); }
+    if (name === "dump_all" || name === "load_all") {
+        let way = "TO"; if (name === "load_all") { way = "FROM"; }
+        let path = textOf(a[0]);
+        while (path.endsWith("/") && path.byteLength > 1) { path = path.byteSlice(0, path.byteLength - 1); }
+        for (const t of ["projects", "snapshots", "models", "files", "deployments"]) {
+            self.spi(e, `COPY pgml.${t} ${way} ${quoteLiteral(`${path}/${t}.csv`)} CSV HEADER`, [], backing);
+        }
+        return unnamed([[{ kind: "null" }]]);
+    }
+    throw dbError({ kind: "unsupported" }, `pgml.${name} is not available in VokDB yet`);
+}
+
+/** Whether the role may download a model the folder does not have: a superuser, or a member of role pgml_download. */
+function Conn.mayDownload(self: Conn): bool {
+    let download = self.roles.length === 0;
+    for (const r of self.roles) { if (r === "pgml_download") { download = true; } }
+    return download;
+}
+/** The embeddings of TEXTS by the model REPO with the keyword arguments KWARGS (db/ml/embed.vok). */
+function Conn.embedTexts(
+    self: mut Conn, held: Ref<PgmlState>, repo: string, texts: Vec<string>, kwargs: string
+): Vec<Value> throws DbError {
+    let state = Memory.take(held);
+    try {
+        const found = state.models;
+        if (found === undefined) {
+            throw dbError({ kind: "internal" }, "pgml.embed: this session has no models folder (VOKDB_MODELS is none)");
+        }
+        let m = found!;
+        try {
+            return embeddings(m, repo, texts, kwargs, self.mayDownload());
+        } finally { state.models = m; }
+    } finally { Memory.store(held, state); }
+}
+/** pgml.embed(transformer, text [, kwargs]) of each row of a query (Conn.rowCalls): one call of the model for the
+ * texts of each transformer and kwargs, which batches them. A row with a NULL gives NULL. */
+function pgmlEmbedRows(
+    self: mut Conn, held: Ref<PgmlState>, rows: Vec<Vec<Value>>
+): Vec<Value> throws DbError {
+    requirePgmlAccess(self, "embed");
+    let out: Vec<Value> = []; let done: Vec<bool> = [];
+    for (const row of rows) {
+        out.push({ kind: "null" });
+        let none = false;
+        for (const v of row) { if (v.isNull()) { none = true; } }
+        done.push(none);
+    }
+    for (const i of range(0, rows.length)) {
+        if (done[i]) { continue; }
+        const repo = textOf(rows[i][0]); let kwargs = ""; if (rows[i].length > 2) { kwargs = textOf(rows[i][2]); }
+        let group: Vec<i64> = []; let texts: Vec<string> = [];
+        for (const j of range(i, rows.length)) {
+            if (done[j] || textOf(rows[j][0]) !== repo) { continue; }
+            let k = ""; if (rows[j].length > 2) { k = textOf(rows[j][2]); }
+            if (k !== kwargs) { continue; }
+            group.push(j); texts.push(textOf(rows[j][1])); done[j] = true;
+        }
+        const vs = self.embedTexts(held, repo, texts, kwargs);
+        for (const g of range(0, group.length)) { out[group[g]] = vs[g]; }
+    }
+    return out;
+}
+/** pgml.load_dataset: one of the six scikit-learn datasets as table pgml.NAME, made again, with its first `limit` rows. */
+function Conn.loadDataset(
+    self: mut Conn, e: mut Engine, a: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const source = textOf(a[0]);
+    let d = dataset(source);
+    if (d === undefined) {
+        throw dbError(
+            { kind: "internal" },
+            `pgml.load_dataset of Hugging Face datasets is not available in VokDB yet: ${source}`
+        );
+    }
+    const set = d;
+    let limit: i64 = -1;
+    if (!a[2].isNull()) {
+        limit = i64(numberOf(a[2]));
+        if (limit < 0) {
+            throw dbError({ kind: "query", cause: { kind: "invalid_parameter" } }, "pgml.load_dataset: limit must be non-negative");
+        }
+    }
+    if (e.schemaIn(self.tx, `pgml.${set.table}`) !== undefined) {
+        self.spi(e, `DROP TABLE pgml.${set.table} CASCADE`, [], backing);
+    }
+    self.spi(e, `CREATE TABLE pgml.${set.table} (${set.columns})`, [], backing);
+    let raw = b"";
+    const z = base64Decode(set.csv);
+    if (z !== undefined) {
+        raw = z;
+    } else {
+        throw dbError({ kind: "internal" }, `dataset ${source} is not valid Base64`);
+    }
+    let text = "";
+    try { text = string(gunzip(raw, 1 << 26)); } catch (error) {
+        throw dbError({ kind: "internal" }, `dataset ${source}: ${error.message}`);
+    }
+    let rows = Csv.reader(utf8(text));
+    const insert = `INSERT INTO pgml.${set.table} (${set.filled}) VALUES `;
+    let batch: Vec<string> = []; let inserted: i64 = 0; let header = true;
+    while (rows.next()) {
+        if (header) { header = false; continue; }
+        if (limit >= 0 && inserted >= limit) { break; }
+        try {
+            const row = literals(rows);
+            batch.push(`(${row})`);
+        } catch (error) {
+            throw dbError({ kind: "internal" }, `dataset ${source}: ${error.message}`);
+        }
+        inserted += 1;
+        if (batch.length === 256) { self.spi(e, insert + batch.join(", "), [], backing); batch = []; }
+    }
+    const error2 = rows.error();
+    if (error2 !== undefined) {
+        throw dbError({ kind: "internal" }, `dataset ${source}: ${error2.message}`);
+    }
+    if (batch.length > 0) { self.spi(e, insert + batch.join(", "), [], backing); }
+    return unnamed([[{ kind: "text", v: `pgml.${set.table}` }, { kind: "int", v: inserted }]]);
+}
+/** The current record of a dataset as SQL literals: a quoted field is a string, an empty field NULL, and another
+ * field a number as it is written. */
+function literals(rows: Csv.CsvReader): string throws Csv.CsvError {
+    let out: Vec<string> = [];
+    for (const k of range(0, rows.count())) {
+        const f = rows.field(k)!;
+        const value = rows.text(k);
+        if (f.quoted) {
+            out.push(quoteLiteral(value));
+        } else if (value === "") {
+            out.push("NULL");
+        } else {
+            out.push(value);
+        }
+    }
+    return out.join(",");
+}
+
+/** The routine body of a prediction that a query computes for each row (predict, predict_proba, predict_joint,
+ * decompose), or "": Conn.rowCalls reads its models once for the statement. */
+export function nativeRow(self: Conn, e: Engine, name: string): string {
+    const n = name.toLowerCase();
+    if (n !== "pgml.predict" && n !== "pgml.predict_proba" && n !== "pgml.predict_joint" && n !== "pgml.decompose") {
+        return "";
+    }
+    if (e.objectIn(self.tx, "extension", "pgml") === undefined) { return ""; }
+    return n.byteSlice(5, n.byteLength);
+}
+function keyOf(v: Value): string {
+    if (v.kind === "text") { const t = v.v; return `t${t}`; }
+    return `i${i64(numberOf(v))}`;
+}
+
+/** The scalar that predicts with the models of `firsts` (project names or model ids), read once. NULL gives NULL. */
+function pgmlRow(
+    self: mut Conn,
+    held: Ref<PgmlState>,
+    e: mut Engine,
+    native: string,
+    firsts: Vec<Value>,
+    backing: mut StatementBacking
+): Scalar throws DbError {
+    let keys: Vec<string> = []; let models: Vec<Predictor> = [];
+    for (const v of firsts) {
+        if (v.isNull()) { continue; }
+        const k = keyOf(v);
+        let seen = false; for (const x of keys) { if (x === k) { seen = true; } }
+        if (seen) { continue; }
+        models.push(self.predictor(held, e, v, backing)); keys.push(k);
+    }
+    const kind = native; const known = keys; const loaded = models;
+    return {
+        fn: (vs) => {
+            if (vs.length < 2 || vs[0].isNull() || vs[1].isNull()) { return { kind: "null" }; }
+            const k = keyOf(vs[0]);
+            for (const i of range(0, known.length)) {
+                if (known[i] === k) { return predictionValue(kind, loaded[i](kind, vs[1])); }
+            }
+            return { kind: "null" };
+        }, min: 2, max: 2, volatile: false, vector: -1 };
+}
+/** A server's PostgresML (Server.Options.pgml, a PgmlLink): each loop makes its own over the models in MODELS
+ * (embed.vok modelsFolder) and the model API the environment names. */
+export type ServerPgml = { models: string; };
+/** The SQL operations of a serving loop, with this server's model folder and the environment's model API. */
+export function ServerPgml.make(self: ServerPgml): Pgml {
+    return pgml(serverModels(self.models), OpenAi.modelApi());
+}
+/** PostgresML for a Conn (Conn.pgml): its operations over one state, with the models of `models` and the model API
+ * `api`. A server gives the same one to each of its sessions, so they share the loaded models. */
+export function pgml(models: Option<Models>, api: Option<OpenAi.ModelApi>): Pgml {
+    const held = Memory.create<PgmlState>(pgmlState(models, api));
+    return {
+        install: (c: mut Conn, e: mut Engine, ifNotExists, backing: mut StatementBacking) =>
+            pgmlInstall(c, e, ifNotExists, backing),
+        call: (c: mut Conn, e: mut Engine, name, a, backing: mut StatementBacking) =>
+            pgmlCall(c, held, e, name, a, backing),
+        embedRows: (c: mut Conn, rows) => pgmlEmbedRows(c, held, rows),
+        nativeRow: (c, e, name) => nativeRow(c, e, name),
+        row: (c: mut Conn, e: mut Engine, native, firsts, backing: mut StatementBacking) =>
+            pgmlRow(c, held, e, native, firsts, backing),
+    };
+}

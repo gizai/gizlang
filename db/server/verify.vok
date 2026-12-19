@@ -1,0 +1,458 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vokdb verify and salvage. verify opens a database without writing to it (a torn tail is
+// reported, not cut off), replays its log, and checks what the engine does not re-check on
+// open: stray files, and every table's primary key, unique indexes, NOT NULL columns, CHECK
+// constraints and foreign keys, through SQL on the opened stored state. salvage is the operator's
+// explicit answer to a damaged log, which a normal open refuses: it copies the directory aside,
+// cuts the log at the first bad frame or gap, and reports what was cut.
+import {IoError} from "vok/system";
+import * as Memory from "vok/memory";
+import {Disk, ResourcePolicy, hostPolicy, resourcesForPolicy} from "@vok/storage/disk";
+import {Value, compareValues} from "@vok/model/value";
+import {
+    Engine, Inspected, StorageContext, storageContext, openRecoveryWithContext, detached, segmentName
+} from "../core/engine.vok";
+import {fileName, startOf, frameAt, OpeningCleanup, closeOpening} from "../core/log.vok";
+import {connection} from "../sql/session.vok";
+import {Conn} from "../sql/conn.vok";
+import {StoredQueryPoll, StoredStatement} from "../sql/exec/stored.vok";
+import {parse} from "@vok/model/sql/parse";
+import {Statement} from "@vok/model/sql/ast";
+import {ExecutionBudget, executionBudget} from "../sql/exec/execenv.vok";
+import {cell} from "@vok/model/sql/batch";
+import {quoteIdentifierPath, join} from "vok/text";
+import {foreignKeys} from "../sql/catalog/keys.vok";
+
+/** What verify found: `problems` mean the data is damaged or breaks a constraint; `notes` are
+ * harmless (a torn tail a normal open cuts, files a checkpoint left behind). */
+export type Report = {
+    problems: Vec<string>;
+    notes: Vec<string>;
+    tables: i64;
+    rows: i64;
+    records: i64;
+    cleanup: Option<OpeningCleanup>;
+};
+export type VerificationError = {message: string; cleanup: Option<OpeningCleanup>;};
+export function VerificationError.dispose(self: mut VerificationError): bool throws IoError {
+    return closeOpening(self.cleanup);
+}
+/** A report owns a failed physical close until its caller retries this exact owner. */
+export function Report.dispose(self: mut Report): bool throws IoError {
+    return closeOpening(self.cleanup);
+}
+
+/** What each check needs to run as a stored statement. */
+type Checker = { policy: ResourcePolicy; budget: ExecutionBudget; };
+export function verify(dir: Disk): Report {
+    let out: Report = { problems: [], notes: [], tables: 0, rows: 0, records: 0, cleanup: undefined };
+    try { verifyIn(dir, out); } catch (message) { out.problems.push(message); }
+    return out;
+}
+/** A failed step of a check, as its text: WHAT, a colon and the error's message. */
+function failedAt(what: string): (error: IoError) => string { return error => `${what}: ${error.message()}`; }
+function verifyIn(dir: Disk, out: mut Report): bool throws string {
+    const policy = hostPolicy(0).mapErr(failedAt("the database does not open: resource policy"));
+    const credits = resourcesForPolicy(policy).mapErr(failedAt("the database does not open: resource credits"));
+    let storage = storageContext(dir, Memory.create(credits), policy.cacheSlots, policy.pageBytes)
+        .mapErr(error => `the database does not open: ${error.message}`);
+    return checkOpened(dir, policy, storage, out);
+}
+/** Closes STORAGE after an open of it failed: the open's error is the one its caller reports. */
+function closeAfterFailure(storage: mut StorageContext): void { try { storage.close(detached()); } catch {} }
+/** Closes the engine, then its storage: both on every path, so a failed engine close does not skip the storage. */
+function closeStores(e: mut Engine, storage: mut StorageContext, failed: string): void throws string {
+    try {
+        e.closeWithStorage(storage.pending).mapErr(error => `${failed}: ${error.message}`);
+    } finally {
+        storage.close(detached()).mapErr(error => `${failed}: ${error.message}`);
+    }
+}
+function checkOpened(
+    dir: Disk, policy: ResourcePolicy, storage: mut StorageContext, out: mut Report
+): bool throws string {
+    let opened: Option<Inspected> = undefined;
+    try { opened = openRecoveryWithContext(storage, policy, false); } catch (err) {
+        closeAfterFailure(storage);
+        throw `the database does not open: ${err.message}`;
+    }
+    const o = opened!;
+    out.records = o.records;
+    if (o.torn > 0) {
+        out.notes.push(
+            `the log ends in a torn write of ${o.torn} bytes (a crash during a commit nobody was told of); the next open cuts it off`
+        );
+    }
+    let e = o.engine;
+    let c = connection("postgres");
+    let run: Checker = { policy: policy, budget: executionBudget(policy) };
+    try {
+        files(e, dir, out);
+        let names: Vec<string> = [];
+        for (const t of e.tables) { names.push(t.schema.name); }
+        for (const n of names) { table(e, c, storage, run, n, out); }
+    } finally {
+        closeStores(e, storage, "database verification close failed");
+    }
+    return true;
+}
+function files(e: Engine, dir: Disk, out: mut Report): void {
+    try {
+        const list = dir.list(""); for (const name of list) {
+            if (
+                name === "MANIFEST"
+                    || name === "STATS"
+                    || name === "LOCK"
+                    || name === "REPLICATION_HISTORY"
+                    || name === "REPLICATION_VOTE"
+            ) {
+                continue;
+            }
+            // An index's evicted pages: scratch that the next open removes.
+            if (name.startsWith("spill-")) { continue; }
+            if (startOf(name) !== undefined) { continue; }
+            if (name.startsWith("seg-")) {
+                let known = false;
+                for (const id of e.cold[0].stored) { if (segmentName(id) === name) { known = true; } }
+                if (!known) {
+                    out.notes.push(
+                        `${name} is not in the manifest (a merge or an interrupted checkpoint left it); the next checkpoint removes it`
+                    );
+                }
+                continue;
+            }
+            out.notes.push(`${name} is not a database file`);
+        }
+    } catch (err) { out.problems.push(`cannot list the directory: ${err.message()}`); }
+}
+/** What a streamed check saw: its first row's first column, and in key order, how many keys
+ * appear more than once. Only the previous key is held, so a check of any table size runs in
+ * the bounded credit of one result batch. */
+type Scan = { first: Option<Value>; previous: Vec<Value>; repeated: bool; duplicates: i64; };
+/** The one number `sql` answers, or -1 with a problem recorded. */
+function count(
+    e: mut Engine, c: mut Conn, storage: mut StorageContext, run: Checker, sql: string, what: string, out: mut Report
+): i64 {
+    const checkedScan = checked(e, c, storage, run, sql, what, out, -1); if (checkedScan === undefined) { return -1; }
+    const value = checkedScan.first;
+    if (value === undefined) {
+        out.problems.push(`${what}: the check could not run: the check returned no row`);
+        return -1;
+    } else {
+        if (value.kind === "int") { return value.v; } else if (value.kind === "null") { return 0; }
+    }
+    return -1;
+}
+/** Of the keys `sql` returns in key order (`width` columns), how many appear more than once;
+ * -1 with a problem recorded. A GROUP BY of every key held all keys at once and refused a
+ * 9,319-row table (vok.sh, 2026-10-14). */
+function duplicates(
+    e: mut Engine,
+    c: mut Conn,
+    storage: mut StorageContext,
+    run: Checker,
+    sql: string,
+    width: i64,
+    what: string,
+    out: mut Report
+): i64 {
+    const scan = checked(e, c, storage, run, sql, what, out, width); if (scan === undefined) { return -1; }
+    return scan.duplicates;
+}
+function checked(
+    e: mut Engine,
+    c: mut Conn,
+    storage: mut StorageContext,
+    run: Checker,
+    sql: string,
+    what: string,
+    out: mut Report,
+    width: i64
+): Option<Scan> {
+    let statement: Vec<Statement> = [];
+    try { statement = parse(sql); } catch {
+        out.problems.push(`${what}: the check does not parse`); return undefined;
+    }
+    let stored: Option<StoredStatement> = undefined;
+    try {
+        stored = c.statementStoredRead(e, statement[0], [], storage, run.policy, run.budget);
+    } catch (err) {
+        out.problems.push(`${what}: the check could not run: ${err.message}`); return undefined;
+    }
+    let result = stored!;
+    let scan: Scan = { first: undefined, previous: [], repeated: false, duplicates: 0 };
+    let failure: Option<string> = undefined;
+    try { streamed(e, storage, run, result, width, scan); } catch (message) { failure = message; }
+    // The statement is closed on a failed check too: its reads hold storage until they close.
+    let closed = true;
+    try { result.close(storage); } catch { closed = false; }
+    if (failure !== undefined) { out.problems.push(`${what}: the check could not run: ${failure}`); return undefined; }
+    if (!closed) { out.problems.push(`${what}: the check does not close`); return undefined; }
+    return scan;
+}
+/** Each row of the statement: from its rows, or polled from its read batch by batch and
+ * closed, as the server delivers a stored read. Width -1 keeps only the first value. */
+function streamed(
+    e: mut Engine, storage: mut StorageContext, run: Checker, result: mut StoredStatement, width: i64, scan: mut Scan
+): bool throws string {
+    for (const row of result.rows.rows) { observe(scan, row, width); }
+    const reference = result.read;
+    if (reference !== undefined) {
+        let bytes = run.policy.pageBytes; let reading = true;
+        while (reading) {
+            let read = Memory.take(reference);
+            let polled: Option<StoredQueryPoll> = undefined;
+            try {
+                polled = read.poll(e, storage, run.policy.queryRows, bytes);
+            } catch (error) { throw error.message; } finally { Memory.store(reference, read); }
+            const status = polled!;
+            switch (status.kind) {
+                case "yield": { break; }
+                case "done": { reading = false; break; }
+                case "blocked": {
+                    const size = status.bytes;
+                    if (size <= bytes || size > run.policy.queryBytes) {
+                        throw "the result exceeds its credit";
+                    }
+                    bytes = size; break;
+                }
+                case "batch": {
+                    const value = status.delivery;
+                    let delivery = value;
+                    for (const i of range(0, delivery.batch.n)) {
+                        let row: Vec<Value> = [];
+                        for (const at of range(0, delivery.batch.cols.length)) {
+                            row.push(cell(delivery.batch, at, i));
+                        }
+                        observe(scan, row, width);
+                        if (width < 0) { break; }
+                    }
+                    let owner = Memory.take(reference);
+                    try { owner.closeDelivery(delivery, storage); } catch {
+                        throw "the result batch does not close";
+                    } finally { Memory.store(reference, owner); }
+                    break;
+                }
+            }
+        }
+        let owner = Memory.take(reference);
+        try { owner.close(e, storage); } catch {
+            throw "the result does not close";
+        } finally { Memory.store(reference, owner); }
+        result.read = undefined;
+    }
+    return true;
+}
+function observe(scan: mut Scan, row: Vec<Value>, width: i64): void {
+    if (scan.first === undefined && row.length > 0) { scan.first = row[0]; }
+    if (width < 0 || row.length < width) { return; }
+    const key = row.slice(0, width);
+    let same = scan.previous.length === width;
+    if (same) {
+        for (const i of range(0, width)) { if (compareValues(key[i], scan.previous[i]) !== 0) { same = false; break; } }
+    }
+    if (same && !scan.repeated) { scan.duplicates += 1; }
+    scan.repeated = same; scan.previous = key;
+}
+function table(
+    e: mut Engine, c: mut Conn, storage: mut StorageContext, run: Checker, name: string, out: mut Report
+): void {
+    const at = e.names.get(name)!;
+    const schema = e.tables[at].schema;
+    const t = quoteIdentifierPath(name);
+    out.tables += 1;
+    const rows = count(e, c, storage, run, `SELECT count(*) FROM ${t}`, name, out);
+    if (rows > 0) { out.rows += rows; }
+    let col: Vec<string> = [];
+    for (const d of schema.columns) { col.push(quoteIdentifierPath(d.name)); }
+    if (schema.keys.length > 0) {
+        let k = ""; for (const i of schema.keys) { if (k !== "") { k += ", "; } k += col[i]; }
+        const n = duplicates(
+            e, c, storage, run, `SELECT ${k} FROM ${t} ORDER BY ${k}`, schema.keys.length, `${name} primary key`, out
+        );
+        if (n > 0) { out.problems.push(`${name}: ${n} primary key values appear more than once`); }
+    }
+    for (const x of schema.indexes) {
+        if (!x.unique || x.method !== "btree") { continue; }
+        let k = ""; let set = "";
+        for (const i of x.columns) {
+            if (k !== "") { k += ", "; set += " AND "; }
+            k += col[i];
+            set += `${col[i]} IS NOT NULL`;
+        }
+        const n = duplicates(
+            e,
+            c,
+            storage,
+            run,
+            `SELECT ${k} FROM ${t} WHERE ${set} ORDER BY ${k}`,
+            x.columns.length,
+            `${name} unique ${x.name}`,
+            out
+        );
+        if (n > 0) { out.problems.push(`${name}: unique index ${x.name} has ${n} values appearing more than once`); }
+    }
+    for (const i of range(0, schema.columns.length)) {
+        if (schema.columns[i].nullable) { continue; }
+        const n = count(
+            e,
+            c,
+            storage,
+            run,
+            `SELECT count(*) FROM ${t} WHERE ${col[i]} IS NULL`,
+            `${name}.${schema.columns[i].name}`,
+            out
+        );
+        if (n > 0) {
+            out.problems.push(`${name}: ${n} rows hold NULL in the NOT NULL column ${schema.columns[i].name}`);
+        }
+    }
+    const text = e.object("check", name);
+    if (text !== undefined) {
+        for (const expr of text.split("\u0001")) {
+            if (expr === "") { continue; }
+            const n = count(
+                e, c, storage, run, `SELECT count(*) FROM ${t} WHERE NOT (${expr})`, `${name} CHECK (${expr})`, out
+            );
+            if (n > 0) { out.problems.push(`${name}: ${n} rows fail CHECK (${expr})`); }
+        }
+    }
+    const tx = e.begin();
+    const fks = foreignKeys(e, tx, name);
+    e.abandon(tx);
+    for (const fk of fks) {
+        const p = e.names.get(fk.parent);
+        if (p !== undefined) {
+            const parent = e.tables[p].schema;
+            let set = ""; let join = "";
+            for (const j of range(0, fk.cols.length)) {
+                if (j > 0) { set += " AND "; join += " AND "; }
+                set += `c.${col[fk.cols[j]]} IS NOT NULL`;
+                join += `p.${quoteIdentifierPath(parent.columns[fk.refs[j]].name)} = c.${col[fk.cols[j]]}`;
+            }
+            const n = count(
+                e,
+                c,
+                storage,
+                run,
+                `SELECT count(*) FROM ${t} c WHERE ${set} AND NOT EXISTS (SELECT 1 FROM ${quoteIdentifierPath(fk.parent)} p WHERE ${join})`,
+                `${name} foreign key ${fk.name}`,
+                out
+            );
+            if (n > 0) {
+                out.problems.push(`${name}: ${n} rows break foreign key ${fk.name} (no matching ${fk.parent} row)`);
+            }
+        } else {
+            out.problems.push(`${name}: foreign key ${fk.name} names the missing table ${fk.parent}`);
+        }
+    }
+}
+
+/** What salvage cut: the LSN the log now ends at, the bytes removed after it, and why. */
+export type Salvaged = { end: i64; cut: i64; why: string; };
+
+/** Copies every file of `dir` into the empty `keep`, then cuts the log at its first bad frame or
+ * gap (the frames after it, intact or not, are dropped: replaying past a hole could apply a
+ * commit without the one before it) and opens the result once. A damaged MANIFEST or segment is
+ * not repaired here: that needs a restore from a backup. */
+export function salvage(dir: Disk, keep: Disk): Salvaged throws VerificationError {
+    try {
+        const report = salvageIn(dir, keep);
+        return report;
+    } catch (message) {
+        throw { message: message, cleanup: undefined };
+    }
+}
+/** Copies every file of DIR into the empty KEEP: the names. */
+function copyInto(dir: Disk, keep: Disk): Vec<string> throws string {
+    if (keep.list("").mapErr(failedAt("list the copy directory")).length > 0) {
+        throw "the copy directory is not empty";
+    }
+    const names = dir.list("").mapErr(failedAt("list the database"));
+    for (const name of names) {
+        keep.replaceFile(name, dir.readFile(name).mapErr(failedAt(`read ${name}`)))
+            .mapErr(failedAt(`copy ${name}`));
+    }
+    keep.sync().mapErr(failedAt("sync the copy"));
+    return names;
+}
+/** Copies every file of `dir` into the empty `keep`, then opens the database so that a primary key with two live rows
+ * keeps the newer one: the older row ends when the newer one began, as the write of the newer one ends it
+ * (Table.oneLive), and a checkpoint stores the ends. An open refuses such a table; it came of a MANIFEST that named a
+ * merged segment before an older one (Table.installAs). The keys repaired, each as "table: key". */
+export function repair(dir: Disk, keep: Disk): Vec<string> throws VerificationError {
+    try {
+        const keys = repairIn(dir, keep);
+        return keys;
+    } catch (message) {
+        throw { message: message, cleanup: undefined };
+    }
+}
+function repairIn(dir: Disk, keep: Disk): Vec<string> throws string {
+    copyInto(dir, keep);
+    const policy = hostPolicy(0).mapErr(failedAt("resource policy"));
+    const credits = resourcesForPolicy(policy).mapErr(failedAt("resource credits"));
+    let storage = storageContext(dir, Memory.create(credits), policy.cacheSlots, policy.pageBytes)
+        .mapErr(error => `storage context: ${error.message}`);
+    storage.mendKeys = true;
+    let opened: Option<Inspected> = undefined;
+    try { opened = openRecoveryWithContext(storage, policy, true); } catch (err) {
+        closeAfterFailure(storage);
+        throw `the database does not open (${err.message}); restore it from a backup`;
+    }
+    let e = opened!.engine; const keys = opened!.mended;
+    let failure = "";
+    if (keys.length > 0) {
+        try { e.checkpointWithContext(storage); } catch (error) { failure = `the repair was not stored: ${error.message}`; }
+    }
+    closeStores(e, storage, "after the repair the database does not close");
+    if (failure !== "") { throw failure; }
+    return keys;
+}
+function salvageIn(dir: Disk, keep: Disk): Salvaged throws string {
+    const names = copyInto(dir, keep);
+    let starts: Vec<i64> = [];
+    for (const name of names) {
+        const s = startOf(name);
+        if (s !== undefined) { starts.push(s); }
+    }
+    starts.sort((a, b) => { return a < b; });
+    let out: Salvaged = { end: 0, cut: 0, why: "" };
+    let expected: i64 = -1;
+    for (const start of starts) {
+        const name = fileName(start);
+        const data = dir.readFile(name).mapErr(failedAt(`read ${name}`));
+        if (out.why !== "") { out.cut += data.length; dir.remove(name).mapErr(failedAt(`remove ${name}`)); continue; }
+        if (expected >= 0 && start !== expected) {
+            out.why = `${name} starts at ${start} but the log before it ends at ${expected}`;
+            out.end = expected; out.cut += data.length; dir.remove(name).mapErr(failedAt(`remove ${name}`)); continue;
+        }
+        let at: i64 = 0;
+        while (at < data.length) {
+            const body = frameAt(data, at);
+            if (body !== undefined) { at += 8 + body.length; } else { break; }
+        }
+        if (at < data.length) {
+            out.why = `bad frame in ${name} at offset ${at}`;
+            out.cut += data.length - at;
+            dir.replaceFile(name, data.slice(0, at)).mapErr(failedAt(`cut ${name}`));
+        }
+        expected = start + at;
+        out.end = expected;
+    }
+    dir.sync().mapErr(failedAt("sync the database"));
+    const policy = hostPolicy(0).mapErr(failedAt("resource policy"));
+    const credits = resourcesForPolicy(policy).mapErr(failedAt("resource credits"));
+    let storage = storageContext(dir, Memory.create(credits), policy.cacheSlots, policy.pageBytes)
+        .mapErr(error => `storage context: ${error.message}`);
+    let opened: Option<Inspected> = undefined;
+    try { opened = openRecoveryWithContext(storage, policy, true); } catch (err) {
+        closeAfterFailure(storage);
+        throw `after cutting the log the database still does not open (${err.message}); restore it from a backup`;
+    }
+    let e = opened!.engine;
+    closeStores(e, storage, "after cutting the log the database does not close");
+    return out;
+}

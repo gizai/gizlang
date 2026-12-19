@@ -1,0 +1,323 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/loop: a looped model's (Arch.loop: Inkling 2) work buffers and kernels on a GPU; gpu.vok launchLoop runs
+// its layers with them. host.vok cpuLoopLayers is the same computation on the host.
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import {Arch} from "./shape.vok";
+import {Engine} from "./state.vok";
+
+/** Engine.looped: the block states (BlockSlots), the layer inputs (q, k, v and MLP) as mixed and as normed (q, k,
+ * v), the messages (q, k, v, MLP), the k and v linears' outputs, the keys and values convolved (rows of 2 kv
+ * headDim), the relative states and sinks (rows of heads (rel + 1)), the attention's output, the stream after it, and
+ * a convolution's output, each slot a step's rows of dim; then the message gates' low rank values (messageLowKernel: a
+ * slot for each of a layer's 3 inputs). */
+export const L_BLOCKS: i64 = 0; export const L_IN: i64 = 1; export const L_NORMED: i64 = 2; export const L_MSG: i64 = 3;
+export const L_K: i64 = 4; export const L_V: i64 = 5; export const L_KV: i64 = 6; export const L_REL: i64 = 7;
+export const L_AO: i64 = 8; export const L_R: i64 = 9; export const L_C: i64 = 10; export const L_LOW: i64 = 11;
+/** The slots of L_BLOCKS: the blocks of a pass (`current`: those before the loop, the loop's, those after it), the
+ * last pass's loop blocks (`previous`), then the last pass's output and the stream before the loop. */
+export type BlockSlots = { current: i64; previous: i64; last: i64; before: i64; };
+export function blockSlots(a: Arch): BlockSlots {
+    const l = a.loop!; let all: i64 = 0; let inLoop: i64 = 0;
+    for (const w of range(0, a.weightLayers())) {
+        if (w % l.block !== 0) { continue; }
+        all += 1; if (w >= l.from && w < l.to) { inLoop += 1; }
+    }
+    return { current: all, previous: inLoop, last: all + inLoop, before: all + inLoop + 1 };
+}
+/** Engine.looped for a step of e.rows rows. */
+export function loopSetup(e: mut Engine, g: Gpu): void throws string {
+    const a = e.model.arch; const l = a.loop!; const big = e.rows; const d = a.dim; const kvw = a.kv * a.headDim;
+    const kw = kvw + a.kv * l.taps; const s = blockSlots(a);
+    const sizes = [(s.before + 1) * big * d, 4 * big * d, 3 * big * d, 4 * big * d, big * kw, big * kw, 2 * big * kvw,
+        big * a.heads * (l.rel + 1), big * d, big * d, big * d, 3 * big * (l.rank + 2)];
+    for (const n of sizes) { e.looped.push(g.buffer(n)!); }
+}
+
+/** The threads of mixKernel's workgroup for rows of dim: 256 where they divide it, else 128 or 32. */
+export function mixThreads(dim: i64): i64 { return dim % 256 === 0 ? 256 : dim % 128 === 0 ? 128 : 32; }
+/** Workgroup per (mix, row) of `rows` rows: each of `mixes` softmax mixes of the row's `count` blocks (at blocks,
+ * `stride` floats apart) and `now`, by the query at `query[at..at + dim)`: each state over its RMS (no weights, eps
+ * 1e-6), scores its dot with the query over sqrt(dim), the mix of the normed states (a block attention residual, a
+ * message, the final input). Mix m takes the m-th of each argument: out, blocks, now and query buffers, then count and
+ * at scalars, then stride and rows. One launch for a layer's mixes: one a mix took 248 launches of one workgroup a
+ * decode step (11/26). Each state's dot and squares are summed over the workgroup: one warp a row took 19 us a mix at
+ * one row (11/25). With eps > 0 each mix is normed too (over its RMS with eps, times its weight buffer, after the
+ * scalars' buffers): the norm of a layer's input in the same launch. */
+export function mixKernel(dim: i64, mixes: i64 = 1, eps: f64 = 0.0): Kernel {
+    const threads = mixThreads(dim); const warps = threads / 32; const per = dim / threads;
+    let k = K.kernel("loop_mix", threads);
+    let outs: Vec<i64> = []; let blockss: Vec<i64> = []; let nows: Vec<i64> = []; let queries: Vec<i64> = [];
+    for (const m of range(0, mixes)) {
+        outs.push(k.buffer(`out${m}`, K.E_F32)); blockss.push(k.buffer(`blocks${m}`, K.E_F32));
+        nows.push(k.buffer(`now${m}`, K.E_F32)); queries.push(k.buffer(`query${m}`, K.E_F32));
+    }
+    let weights: Vec<i64> = [];
+    for (const m of range(0, eps > 0.0 ? mixes : 0)) { weights.push(k.buffer(`weight${m}`, K.E_F32)); }
+    let counts: Vec<i64> = []; let ats: Vec<i64> = [];
+    for (const m of range(0, mixes)) { counts.push(k.scalar(`count${m}`)); ats.push(k.scalar(`at${m}`)); }
+    const stride = k.scalar("stride"); const rows = k.scalar("rows");
+    const parts = k.workgroup(K.E_F32, 2 * warps);
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const row = k.urem(k.gid(), rows); const mix = k.udiv(k.gid(), rows);
+    for (const m of range(0, mixes)) {
+        // The mix of a workgroup is the same for all its threads: its barriers are reached by all.
+        k.when(k.eq(mix, k.long(m)));
+        const out = outs[m]; const blocks = blockss[m]; const now = nows[m]; const query = queries[m];
+        let q: Vec<i64> = []; let acc: Vec<i64> = [];
+        for (const j of range(0, per)) {
+            q.push(k.load(query, k.add(ats[m], k.add(t, k.long(threads * j))))); acc.push(k.variable(k.float(0.0)));
+        }
+        const top = k.variable(k.float(-1.0e30)); const sum = k.variable(k.float(0.0));
+        const visit = (buffer: i64, base: i64): void => {
+            let x: Vec<i64> = []; let ss = k.float(0.0); let dot = k.float(0.0);
+            for (const j of range(0, per)) {
+                const v = k.load(buffer, k.add(base, k.add(t, k.long(threads * j))));
+                x.push(v); ss = k.fma(v, v, ss); dot = k.fma(v, q[j], dot);
+            }
+            const s1 = k.warpSum(ss); const d1 = k.warpSum(dot);
+            k.when(k.eq(lane, k.long(0)));
+            k.sstore(parts, k.mul(warp, k.long(2)), s1); k.sstore(parts, k.add(k.mul(warp, k.long(2)), k.long(1)), d1);
+            k.end();
+            k.barrier();
+            let squares = k.float(0.0); let dots = k.float(0.0);
+            for (const w of range(0, warps)) {
+                squares = k.add(squares, k.sload(parts, k.long(2 * w)));
+                dots = k.add(dots, k.sload(parts, k.long(2 * w + 1)));
+            }
+            k.barrier();
+            const scale = k.rmsScale(squares, dim, 1.0e-6);
+            const score = k.mul(k.mul(dots, scale), k.float(1.0 / Math.sqrt(f64(dim))));
+            const was = k.get(top); const high = k.max(was, score);
+            const fade = k.exp(k.sub(was, high)); const w = k.exp(k.sub(score, high));
+            k.set(sum, k.fma(k.get(sum), fade, w)); k.set(top, high);
+            for (const j of range(0, per)) { k.set(acc[j], k.fma(k.get(acc[j]), fade, k.mul(w, k.mul(x[j], scale)))); }
+        };
+        const b = k.repeat(k.long(0), counts[m], k.long(1));
+        visit(blocks, k.add(k.mul(b, stride), k.mul(row, k.long(dim))));
+        k.next();
+        visit(now, k.mul(row, k.long(dim)));
+        const inverse = k.div(k.float(1.0), k.get(sum));
+        let ys: Vec<i64> = []; let ss = k.float(0.0);
+        for (const j of range(0, per)) { ys.push(k.mul(k.get(acc[j]), inverse)); ss = k.fma(ys[j], ys[j], ss); }
+        let scale = k.float(1.0);
+        if (eps > 0.0) {
+            const s1 = k.warpSum(ss);
+            k.when(k.eq(lane, k.long(0))); k.sstore(parts, k.mul(warp, k.long(2)), s1); k.end();
+            k.barrier();
+            let squares = k.float(0.0);
+            for (const w of range(0, warps)) { squares = k.add(squares, k.sload(parts, k.long(2 * w))); }
+            scale = k.rmsScale(squares, dim, eps);
+        }
+        for (const j of range(0, per)) {
+            const c = k.add(t, k.long(threads * j));
+            const y = eps > 0.0 ? k.mul(k.mul(ys[j], scale), k.load(weights[m], c)) : ys[j];
+            k.store(out, k.add(k.mul(row, k.long(dim)), c), y);
+        }
+        k.end();
+    }
+    return k;
+}
+/** The rows a message gate kernel takes together (messageLowKernel, messageGateKernel) for a step of n rows: a tile of
+ * 8 reads each weight once for 8 rows (a prompt's step), 1 keeps every warp on its own row (a decode step). */
+export function gateTile(n: i64, rank: i64): i64 { return n >= 8 && rank % 8 === 0 ? 8 : 1; }
+/** The rank values a messageLowKernel workgroup takes for a tile of `tile` rows: 2 for 8 rows (8 left 8 workgroups a
+ * gate busy, 23 us for 3 gates of 8 rows), 1 for one. */
+function lowValues(tile: i64): i64 { return tile > 1 ? 2 : 1; }
+/** messageLowKernel's workgroups for `count` gates of n rows. */
+export function lowGroups(n: i64, rank: i64, count: i64 = 1): i64 {
+    const tile = gateTile(n, rank);
+    return count * ((n + tile - 1) / tile) * (rank / lowValues(tile));
+}
+/** The warp's totals of n values (n a power of two up to 32), lane l holding the total of value l >> (5 - log2 n): each
+ * exchange halves the values a lane holds, n - 1 + 5 - log2 n shuffles where a warpSum of each took 5 n. */
+function warpTotals(k: mut Kernel, values: Vec<i64>, lane: i64): i64 {
+    assert(values.length <= 32 && (values.length & (values.length - 1)) === 0);
+    let v = values; let mask: i64 = 16;
+    while (v.length > 1) {
+        const half = v.length / 2; const high = k.ne(k.and(lane, k.long(mask)), k.long(0));
+        let next: Vec<i64> = [];
+        for (const j of range(0, half)) {
+            const keep = k.select(high, v[half + j], v[j]); const give = k.select(high, v[j], v[half + j]);
+            next.push(k.add(keep, k.shuffleXor(give, mask)));
+        }
+        v = next; mask /= 2;
+    }
+    let s = v[0];
+    while (mask >= 1) { s = k.add(s, k.shuffleXor(s, mask)); mask /= 2; }
+    return s;
+}
+/** log2 of n, a power of two. */
+function log2(n: i64): i64 {
+    let s: i64 = 0;
+    while ((1 << s) < n) { s += 1; }
+    return s;
+}
+/** Workgroup (mixThreads(dim)) per (tile of `tile` rows, block of lowValues(tile) rank values) over `rows` rows: the
+ * message gate's low rank values, low[row (rank + 2) + r] = down[r] . [x / rms(x), msg / rms(msg)] (down is
+ * [rank, 2 dim]), and each row's 1 / rms of x and msg after its rank values. The workgroup's threads split the columns
+ * and sum over workgroup memory: a warp a value took 37 us a gate at one row, its 16 workgroups left the GPU idle; one
+ * warp a row took 2.7 ms (80% of a decode step); a tile reads each row of down once for its rows (a value a row read it
+ * 2048 times a prompt's step, 0.5 s) (11/25).
+ */
+export function messageLowKernel(dim: i64, rank: i64, eps: f64, tile: i64, count: i64 = 1): Kernel {
+    const threads = mixThreads(dim); const warps = threads / 32; const rb = lowValues(tile); const values = rb * tile;
+    let k = K.kernel("loop_low", threads);
+    let lows: Vec<i64> = []; let xs: Vec<i64> = []; let msgs: Vec<i64> = []; let downs: Vec<i64> = [];
+    for (const m of range(0, count)) {
+        lows.push(k.buffer(`low${m}`, K.E_F32)); xs.push(k.buffer(`x${m}`, K.E_F32));
+        msgs.push(k.buffer(`msg${m}`, K.E_F32)); downs.push(k.buffer(`down${m}`, K.E_F32));
+    }
+    const rows = k.scalar("rows");
+    const width = Math.maxI64(values, 2 * tile); const parts = k.workgroup(K.E_F32, warps * width);
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const blocks = rank / rb;
+    // Gate m's workgroups, one after another: the gate of a workgroup is the same for all its threads.
+    const per = k.mul(k.div(k.add(rows, k.long(tile - 1)), k.long(tile)), k.long(blocks));
+    const which = k.udiv(k.gid(), per); const group = k.urem(k.gid(), per);
+    for (const m of range(0, count)) {
+        k.when(k.eq(which, k.long(m)));
+        const low = lows[m]; const x = xs[m]; const msg = msgs[m]; const down = downs[m];
+        const first = k.mul(k.div(group, k.long(blocks)), k.long(tile));
+        const r0 = k.mul(k.rem(group, k.long(blocks)), k.long(rb));
+        const last = k.sub(rows, k.long(1));
+        // Each warp's sums of the partials into workgroup memory, by value (warpTotals).
+        const share = (sums: Vec<i64>): void => {
+            const shift = 5 - log2(sums.length); const s = warpTotals(k, sums, lane);
+            k.when(k.eq(k.and(lane, k.long((1 << shift) - 1)), k.long(0)));
+            k.sstore(parts, k.add(k.mul(warp, k.long(width)), k.ushr(lane, k.long(shift))), s);
+            k.end();
+            k.barrier();
+        };
+        // The workgroup's total of value v (v may vary by thread).
+        const total = (v: i64): i64 => {
+            let s = k.float(0.0);
+            for (const w of range(0, warps)) { s = k.add(s, k.sload(parts, k.add(k.long(w * width), v))); }
+            return s;
+        };
+        let bases: Vec<i64> = []; let sx: Vec<i64> = []; let sm: Vec<i64> = [];
+        for (const q of range(0, tile)) {
+            bases.push(k.mul(k.min(k.add(first, k.long(q)), last), k.long(dim)));
+            sx.push(k.variable(k.float(0.0))); sm.push(k.variable(k.float(0.0)));
+        }
+        const i0 = k.repeat(t, k.long(dim), k.long(threads));
+        for (const q of range(0, tile)) {
+            const xv = k.load(x, k.add(bases[q], i0)); const mv = k.load(msg, k.add(bases[q], i0));
+            k.set(sx[q], k.fma(xv, xv, k.get(sx[q]))); k.set(sm[q], k.fma(mv, mv, k.get(sm[q])));
+        }
+        k.next();
+        let squares: Vec<i64> = [];
+        for (const q of range(0, tile)) { squares.push(k.get(sx[q])); squares.push(k.get(sm[q])); }
+        share(squares);
+        let rx: Vec<i64> = []; let rm: Vec<i64> = [];
+        for (const q of range(0, tile)) {
+            rx.push(k.rmsScale(total(k.long(2 * q)), dim, eps));
+            rm.push(k.rmsScale(total(k.long(2 * q + 1)), dim, eps));
+        }
+        k.barrier();
+        let acc: Vec<i64> = [];
+        for (const _ of range(0, values)) { acc.push(k.variable(k.float(0.0))); }
+        const i = k.repeat(t, k.long(dim), k.long(threads));
+        let zx: Vec<i64> = []; let zm: Vec<i64> = [];
+        for (const q of range(0, tile)) {
+            zx.push(k.mul(k.load(x, k.add(bases[q], i)), rx[q]));
+            zm.push(k.mul(k.load(msg, k.add(bases[q], i)), rm[q]));
+        }
+        for (const b of range(0, rb)) {
+            const at = k.add(k.mul(k.add(r0, k.long(b)), k.long(2 * dim)), i);
+            const dx = k.load(down, at); const dm = k.load(down, k.add(at, k.long(dim)));
+            for (const q of range(0, tile)) {
+                k.set(acc[b * tile + q], k.fma(dm, zm[q], k.fma(dx, zx[q], k.get(acc[b * tile + q]))));
+            }
+        }
+        k.next();
+        let dots: Vec<i64> = []; for (const a of acc) { dots.push(k.get(a)); }
+        share(dots);
+        // Thread b tile + q stores value r0 + b of row first + q; thread q the row's two scales.
+        const b = k.udiv(t, k.long(tile)); const q = k.urem(t, k.long(tile)); const row = k.add(first, q);
+        const at = k.mul(row, k.long(rank + 2));
+        k.when(k.both(k.lt(t, k.long(values)), k.lt(row, rows)));
+        k.store(low, k.add(at, k.add(r0, b)), total(t));
+        k.end();
+        for (const p of range(0, tile)) {
+            const r = k.add(first, k.long(p)); const to = k.mul(r, k.long(rank + 2));
+            k.when(k.both(k.both(k.eq(t, k.long(p)), k.eq(r0, k.long(0))), k.lt(r, rows)));
+            k.store(low, k.add(to, k.long(rank)), rx[p]); k.store(low, k.add(to, k.long(rank + 1)), rm[p]);
+            k.end();
+        }
+        k.end();
+    }
+    return k;
+}
+/** The outputs a warp of messageGateKernel takes in turn, and its workgroups' warps. */
+const GATE_EACH: i64 = 4; const GATE_WARPS: i64 = 8;
+/** The threads of messageGateKernel's workgroup. */
+export const GATE_THREADS: i64 = 32 * GATE_WARPS;
+/** The workgroups of messageGateKernel for a step of n rows (gateTile). */
+export function gateGroups(n: i64, dim: i64, rank: i64, count: i64 = 1): i64 {
+    const tile = gateTile(n, rank);
+    return count * ((n + tile - 1) / tile) * (dim / (GATE_EACH * GATE_WARPS));
+}
+/** Workgroup (GATE_WARPS warps) per (tile of `tile` rows, GATE_EACH GATE_WARPS outputs) over `rows` rows: the message
+ * gate of input x and message msg into out (out may be x), from the rows' low rank values (messageLowKernel, in
+ * workgroup memory): f = forget low, g = gain low (forget and gain [dim, rank]), out = (1 - tanh f) x + tanh(g) msg.
+ * A warp takes an output at a time, its lanes a weight row's values side by side: a thread an output read its row
+ * alone (32 rows a warp's load, 9 workgroups at one row: 17 us a gate, 1.65 ms of a decode step, 11/26). A tile reads
+ * each weight once for its rows. dim is a multiple of GATE_EACH GATE_WARPS, rank of 32. */
+export function messageGateKernel(dim: i64, rank: i64, tile: i64, count: i64 = 1): Kernel {
+    const threads = GATE_THREADS; const outs = GATE_EACH * GATE_WARPS; const groups = dim / outs;
+    let k = K.kernel("loop_gate", threads);
+    let bufs: Vec<Vec<i64>> = [];
+    for (const m of range(0, count)) {
+        bufs.push(["out", "x", "msg", "low", "forget", "gain"].map((n: string): i64 => k.buffer(`${n}${m}`, K.E_F32)));
+    }
+    const rows = k.scalar("rows");
+    const lows = k.workgroup(K.E_F32, tile * rank);
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    // Gate m's workgroups, one after another (messageLowKernel).
+    const per = k.mul(k.div(k.add(rows, k.long(tile - 1)), k.long(tile)), k.long(groups));
+    const which = k.udiv(k.gid(), per); const group = k.urem(k.gid(), per);
+    for (const m of range(0, count)) {
+        k.when(k.eq(which, k.long(m)));
+        const out = bufs[m][0]; const x = bufs[m][1]; const msg = bufs[m][2]; const low = bufs[m][3];
+        const forget = bufs[m][4]; const gain = bufs[m][5];
+        const first = k.mul(k.div(group, k.long(groups)), k.long(tile));
+        const base = k.add(k.mul(k.rem(group, k.long(groups)), k.long(outs)), k.mul(warp, k.long(GATE_EACH)));
+        const last = k.sub(rows, k.long(1));
+        const j = k.repeat(t, k.long(tile * rank), k.long(threads));
+        const from = k.min(k.add(first, k.div(j, k.long(rank))), last);
+        k.sstore(lows, j, k.load(low, k.add(k.mul(from, k.long(rank + 2)), k.rem(j, k.long(rank)))));
+        k.next();
+        k.barrier();
+        for (const e of range(0, GATE_EACH)) {
+            const i = k.add(base, k.long(e));
+            let f: Vec<i64> = []; let g: Vec<i64> = [];
+            for (const _ of range(0, tile)) { f.push(k.float(0.0)); g.push(k.float(0.0)); }
+            for (const c of range(0, rank / 32)) {
+                const r = k.add(lane, k.long(32 * c));
+                const wf = k.load(forget, k.add(k.mul(i, k.long(rank)), r));
+                const wg = k.load(gain, k.add(k.mul(i, k.long(rank)), r));
+                for (const q of range(0, tile)) {
+                    const v = k.sload(lows, k.add(k.long(q * rank), r));
+                    f[q] = k.fma(wf, v, f[q]); g[q] = k.fma(wg, v, g[q]);
+                }
+            }
+            // The forget sums of the rows go to lanes 0 to 15, the gain sums to 16 to 31 (warpTotals): lane l < 16
+            // takes row l >> shift with its gain from lane l + 16. A warpSum of each took 16 a turn at 8 rows (11/26).
+            const fs = warpTotals(k, f.concat(g), lane); const gs = k.shuffleXor(fs, 16);
+            const shift = 5 - log2(2 * tile);
+            const row = k.add(first, k.ushr(lane, k.long(shift))); const at = k.add(k.mul(row, k.long(dim)), i);
+            k.when(k.both(k.eq(k.and(lane, k.long(16 | ((1 << shift) - 1))), k.long(0)), k.lt(row, rows)));
+            const kept = k.mul(k.sub(k.float(1.0), k.tanh(fs)), k.load(x, at));
+            k.store(out, at, k.fma(k.tanh(gs), k.load(msg, at), kept));
+            k.end();
+        }
+        k.end();
+    }
+    return k;
+}

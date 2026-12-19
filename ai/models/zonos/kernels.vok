@@ -1,0 +1,391 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/zonos/kernels: the Tile kernels of ZONOS3 Mini's decode step (@vok/ai/models/zonos/lm), one row at a time.
+// Each is a whole stage of the step (the embedding of a row, a route over the attention residuals, a Gated DeltaNet
+// layer's convolution, norms and delta rule, an attention layer's rotation, cache and softmax, the two experts of a
+// row, the sampler of a frame), so a step is about a hundred launches. They read the position and the ids from tensors
+// the step keeps, never from a value of the launch, so a recording of the step (Gpu.record) replays for every row.
+import * as Math from "vok/math";
+import * as Tile from "../../tile/ir.vok";
+import {kernel, room} from "../../tile/launch.vok";
+import {Tensor, fromData} from "../../tensor/core.vok";
+
+/** The width of the model's rows. */
+const DIM: i64 = 1024;
+/** The width of a delta head's key and value rows. */
+export const HEAD: i64 = 128;
+/** The rows of an expert product a program takes. */
+const EXPERT_ROWS: i64 = 8;
+/** The columns of a row of ids: eleven ids, the index of a replaced row (-1: none), padding to a power of two. */
+export const ROW: i64 = 16;
+/** The sources a route reads at most: the embedding and each sublayer's output (rounded up to a power of two). */
+export const SOURCES: i64 = 32;
+/** A large negative score, a masked position. */
+const NONE: f64 = -1.0e30;
+
+/** A host value for a launch (a count that stays the same in a recording's replays). */
+function value(x: i64): Tensor { return fromData([1], [f64(x)]); }
+/** The uniform integer in the [1, 1] tile `t` (an id, a row number). */
+function integer(t: Tile.Tile): Tile.Index { return t.to(Tile.I64).index(); }
+/** The one value of a [1, 1] tile of `value` selected where column `at` of `columns` ([1, n] row numbers). */
+function picked(p: Tile.Program, value: Tile.Tile, columns: Tile.Tile, at: Tile.Tile): Tile.Tile {
+    return columns.eq(at).select(value, p.k(0.0)).sum(1);
+}
+/** x over its root mean square (eps) along each row. */
+function normed(p: Tile.Program, x: Tile.Tile, width: i64, eps: f64): Tile.Tile {
+    return x.mul(x.mul(x).sum(1).div(p.k(f64(width))).add(p.k(eps)).rsqrt());
+}
+
+/** The row at the position, as the model's first source: the sum of its eleven embeddings, or the replaced row it
+ * names, over its RMS. Outputs: the row ([1, dim]). Inputs: the stacked tables (BF16, the ids moved by their table's
+ * place), the ids ([rows, ROW] F32), the position ([1, 1]) and the replaced rows ([n, dim] F32). Arguments: eps. Each
+ * id is a [1, 1] load: an index from a reduction is not the same in every thread of a short row. */
+const EMBED = kernel((p, a): void => {
+    const z = p.int(0);
+    const position = integer(p.read(3, [1, 1]).at([z, z]));
+    const ids = p.read(2, [1, 1]); const tables = p.read(1, [1, DIM]);
+    let sum = p.zeros([1, DIM]);
+    for (const j of range(0, 11)) { sum = sum.add(tables.at([integer(ids.at([position, p.int(j)])), z])); }
+    const named = ids.at([position, p.int(11)]);
+    const replaced = p.read(4, [1, DIM]).at([integer(named.maximum(p.k(0.0))), z]);
+    p.write(0, [1, DIM]).put(normed(p, named.ge(p.k(0.0)).select(replaced, sum), DIM, a[0]), [z, z]);
+});
+
+/** The columns of a turn of a route's rows: a source's whole row in registers made the kernel 10 times slower. */
+const TURN: i64 = 64;
+/** The attention residuals' route: source `used` - 1 is `y`, which goes into the bank; the sources' softmax by their
+ * RMS-normalized key against query column `query`, their mix, over its RMS times `weight`. Everything is a column
+ * (the dim down, the sources across: a thread sums its sources in registers). Outputs: the mix ([dim, 1]) and the bank
+ * (binding 7: [dim, SOURCES], the sources so far, one a column, in place). Inputs: the bank (binding 1, as read), y
+ * ([dim, 1]), the queries ([dim, sources] F32), the weight ([dim, 1]) and two host values (used, query). Arguments:
+ * eps. Three passes over the columns in turns of TURN rows: the sums of squares and of products, the mix's sum of
+ * squares, the mix. */
+const ROUTE = kernel((p, a): void => {
+    const z = p.int(0); const turns = p.int(DIM / TURN);
+    const used = p.scalar(5); const last = used.sub(p.k(1.0)); const columns = p.iota([1, SOURCES], 1);
+    const y = p.read(2, [TURN, 1]); const q = p.read(3, [TURN, 1]); const bank = p.read(1, [TURN, SOURCES]); const query = integer(p.scalar(6));
+    const source = (j: Tile.Index): Tile.Tile => columns.eq(last).select(y.at([j, z]), bank.at([j, z]));
+    const sums = p.loop(z, turns, [p.zeros([TURN, SOURCES]), p.zeros([TURN, SOURCES])], (j, c): Vec<Tile.Tile> => {
+        const b = source(j); return [c[0].add(b.mul(b)), c[1].add(b.mul(q.at([j, query])))];
+    });
+    const keyed = sums[1].sum(0).mul(sums[0].sum(0).div(p.k(f64(DIM))).add(p.k(a[0])).rsqrt());
+    const scores = columns.lt(used).select(keyed, p.k(NONE));
+    const e = scores.sub(scores.max(1)).exp(); const weights = e.div(e.sum(1));
+    const squares = p.fold(z, turns, p.zeros([TURN, 1]), (j, c): Tile.Tile => {
+        const m = source(j).mul(weights).sum(1); return c.add(m.mul(m));
+    });
+    const inverse = squares.sum(0).div(p.k(f64(DIM))).add(p.k(a[0])).rsqrt();
+    const out = p.write(0, [TURN, 1]); const kept = p.write(7, [TURN, 1]); const weight = p.read(4, [TURN, 1]);
+    p.loop(z, turns, [], (j): Vec<Tile.Tile> => {
+        out.put(source(j).mul(weights).sum(1).mul(inverse).mul(weight.at([j, z])), [j, z]);
+        kept.put(y.at([j, z]), [j, integer(last)]); return [];
+    });
+});
+
+/** The position plus one, in place ([1, 1]). */
+const ADVANCE = kernel((p): void => {
+    const z = p.int(0);
+    p.write(0, [1, 1]).put(p.read(0, [1, 1]).at([z, z]).add(p.k(1.0)), [z, z]);
+});
+
+/** A Gated DeltaNet layer's row for delta head h = program id: the causal convolution over the last three inputs and
+ * this one, SiLU, q and k to unit length, the decay and the delta rule on the head's state, then the head's output
+ * normed (RMS, eps 1e-5, times out_weight) and gated by SiLU of z. Outputs: the gated rows ([1, heads * 128]), the
+ * convolution's history ([3, channels]) and the state ([heads * 128, 128], a head's rows value by key), both in place. Inputs: the
+ * projection ([1, channels + inner + 2 heads]: q, k, v, z, then a and b of each head), the history and the state
+ * (as read), the taps ([4, channels] F32, tap 0 the oldest), dt_bias and A_log ([heads]), out_weight ([128]). */
+const DELTA = kernel((p, a): void => {
+    const z = p.int(0); const h = p.id(0); const d = HEAD;
+    const projection = p.read(1, [1, d]); const history = p.read(2, [1, d]); const taps = p.read(4, [1, d]);
+    // The head's block of channels at block `at` (q, k, v: 0, 4, 8 + h): convolved and SiLU'd.
+    const channels = (at: Tile.Index): Tile.Tile => {
+        let sum = projection.at([z, at]).mul(taps.at([p.int(3), at]));
+        for (const t of range(0, 3)) { sum = sum.add(history.at([p.int(t), at]).mul(taps.at([p.int(t), at]))); }
+        return sum.silu();
+    };
+    const unit = (c: Tile.Tile): Tile.Tile => normed(p, c, d, 1.0e-6 / f64(d)).mul(p.k(1.0 / Math.sqrt(f64(d))));
+    const q = unit(channels(h)).mul(p.k(1.0 / Math.sqrt(f64(d))));
+    const k = unit(channels(h.add(p.int(4))));
+    const v = channels(h.add(p.int(8))).transpose();
+    // a and b of the head: columns h and 4 + h of the last eight.
+    const ab = p.read(1, [1, 8]).at([z, p.int(256)]); const heads = p.iota([1, 8], 1);
+    const aa = picked(p, ab, heads, h.value());
+    const bb = picked(p, ab, heads, h.add(p.int(4)).value());
+    const four = p.iota([1, 4], 1);
+    const bias = picked(p, p.read(5, [4]).at([z]), four, h.value()); const rate = picked(p, p.read(6, [4]).at([z]), four, h.value());
+    const decay = aa.add(bias).exp().add(p.k(1.0)).log().mul(rate.exp()).neg().exp();
+    const state = p.read(8, [d, d]).at([h, z]);
+    const decayed = state.mul(decay);
+    const delta = v.sub(decayed.mul(k).sum(1)).mul(bb.sigmoid());
+    const next = decayed.add(delta.mul(k));
+    const recurrent = next.mul(q).sum(1);
+    const gated = recurrent.mul(recurrent.mul(recurrent).sum(0).div(p.k(f64(d))).add(p.k(1.0e-5)).rsqrt())
+        .mul(p.read(7, [d]).at([z]).transpose()).mul(projection.at([z, h.add(p.int(12))]).transpose().silu());
+    p.write(0, [1, d]).put(gated.transpose(), [z, h]);
+    p.write(9, [d, d]).put(next, [h, z]);
+    // The history moves up a row; its last row is this input. After every read of it.
+    const written = p.write(3, [1, d]);
+    for (const at of [h, h.add(p.int(4)), h.add(p.int(8))]) {
+        for (const t of range(0, 2)) { written.put(history.at([p.int(t + 1), at]), [p.int(t), at]); }
+        written.put(projection.at([z, at]), [p.int(2), at]);
+    }
+});
+
+/** The positions of a block of an attention layer's cache. */
+const BLOCK: i64 = 32;
+/** The head dimension of the attention layers, and its half (a rotary pair's lanes). */
+const ATTENTION_DIM: i64 = 32;
+const PAIRS: i64 = 16;
+/** An attention layer's row for key-value head g = program id (a group of its query heads): the heads' q and k
+ * RMS-normed (q times |temp|), turned by the position's rotation, the key (kept as its rotation's pairs: all even
+ * lanes, then all odd) and value stored in the cache at the position, then each head's softmax over the cache and this
+ * row, times the sigmoid of its gate. Outputs: the heads' rows ([1, heads * 32]) and the key and value caches
+ * ([kv heads, length, 32]), in place. Inputs: the projection ([1, (heads + 2 kv heads) * 32 + heads]: q, k, v,
+ * gates), the position, the rotation's cosines and sines ([length, 16]), the key cache and the value cache (as read)
+ * and temp ([heads]). Arguments: the heads in a group, the kv heads. */
+const ATTEND = kernel((p, a): void => {
+    const group = i64(a[0]); const kv = i64(a[1]); const heads = group * kv; const dim = ATTENTION_DIM;
+    const g = p.id(0); const z = p.int(0); const one = p.int(1);
+    const position = integer(p.read(2, [1, 1]).at([z, z]));
+    const projection = p.read(1, [1, PAIRS]);
+    const lanes = p.iota([1, PAIRS], 1, Tile.I64).mul(p.integer(2));
+    // The 32 values from flat column `first`: their even lanes and their odd lanes, as [1, 16] each.
+    const pairs = (first: Tile.Index): Vec<Tile.Tile> => {
+        const at = lanes.add(first.value(Tile.I64));
+        return [projection.gather(at), projection.gather(at.add(p.integer(1)))];
+    };
+    const cosines = p.read(3, [1, PAIRS]).at([position, z]); const sines = p.read(4, [1, PAIRS]).at([position, z]);
+    // A pair of lanes RMS-normed (times `scale`) and turned by the position's angle.
+    const turned = (v: Vec<Tile.Tile>, scale: Tile.Tile): Vec<Tile.Tile> => {
+        const s = v[0].mul(v[0]).add(v[1].mul(v[1])).sum(1).div(p.k(f64(dim))).add(p.k(1.0e-6)).rsqrt().mul(scale);
+        const x = v[0].mul(s); const y = v[1].mul(s);
+        return [x.mul(cosines).sub(y.mul(sines)), x.mul(sines).add(y.mul(cosines))];
+    };
+    const temps = p.read(9, [heads]).at([z]).abs(); const columns = p.iota([1, heads], 1);
+    const gates = p.read(1, [1, heads]).at([z, p.int(((heads + 2 * kv) * dim) / heads)]).sigmoid();
+    const scale = p.k(1.0 / Math.sqrt(f64(dim)));
+    let qe: Vec<Tile.Tile> = []; let qo: Vec<Tile.Tile> = []; let head: Vec<Tile.Index> = [];
+    for (const i of range(0, group)) {
+        const h = g.mul(p.int(group)).add(p.int(i)); head.push(h);
+        const q = turned(pairs(h.mul(p.int(dim))), picked(p, temps, columns, h.value()));
+        qe.push(q[0]); qo.push(q[1]);
+    }
+    const k = turned(pairs(p.int(heads * dim).add(g.mul(p.int(dim)))), p.k(1.0));
+    const v = p.read(1, [1, dim]).at([z, p.int(((heads + kv) * dim) / dim).add(g)]);
+    const keys = p.read(5, [BLOCK, PAIRS]); const values = p.read(7, [BLOCK, dim]);
+    const rows = p.iota([BLOCK, 1], 0); const none = p.full([1, 1], NONE);
+    let inits: Vec<Tile.Tile> = [];
+    for (const i of range(0, group)) { inits.push(none); }
+    for (const i of range(0, group)) { inits.push(p.zeros([1, 1])); }
+    for (const i of range(0, group)) { inits.push(p.zeros([1, dim])); }
+    // Online softmax over the cache's blocks: per head the largest score, the sum of weights and the weighted values.
+    const sums = p.loop(z, position.add(p.int(BLOCK - 1)).div(p.int(BLOCK)), inits, (j, c): Vec<Tile.Tile> => {
+        const live = rows.add(j.mul(p.int(BLOCK)).value()).lt(position.value());
+        const ke = keys.at([g, j, z]); const ko = keys.at([g, j, one]); const vs = values.at([g, j, z]);
+        let max: Vec<Tile.Tile> = []; let sum: Vec<Tile.Tile> = []; let mix: Vec<Tile.Tile> = [];
+        for (const i of range(0, group)) {
+            const s = live.select(ke.mul(qe[i]).add(ko.mul(qo[i])).sum(1).mul(scale), p.k(NONE));
+            const m = c[i].maximum(s.max(0)); const e = s.sub(m).exp(); const alpha = c[i].sub(m).exp();
+            max.push(m); sum.push(c[group + i].mul(alpha).add(e.sum(0))); mix.push(c[2 * group + i].mul(alpha).add(e.mul(vs).sum(0)));
+        }
+        let next: Vec<Tile.Tile> = []; for (const t of max) { next.push(t); } for (const t of sum) { next.push(t); } for (const t of mix) { next.push(t); }
+        return next;
+    });
+    const out = p.write(0, [1, dim]);
+    for (const i of range(0, group)) {
+        // This row's own score joins last: its key is in registers, as the cache gets it only now.
+        const s = k[0].mul(qe[i]).add(k[1].mul(qo[i])).sum(1).mul(scale);
+        const m = sums[i].maximum(s); const alpha = sums[i].sub(m).exp(); const e = s.sub(m).exp();
+        const mixed = sums[2 * group + i].mul(alpha).add(v.mul(e)).div(sums[group + i].mul(alpha).add(e));
+        out.put(mixed.mul(picked(p, gates, columns, head[i].value())), [z, head[i]]);
+    }
+    p.write(6, [1, PAIRS]).put(k[0], [g, position, z]);
+    p.write(6, [1, PAIRS]).put(k[1], [g, position, one]);
+    p.write(8, [1, dim]).put(v, [g, position, z]);
+});
+
+/** The two experts of a row of router logits ([1, 64]) less the balancing biases: their ids and the weights of their
+ * logits' softmax. The row's logits are the router's output; every program that needs the experts finds them again. */
+type Pair = { first: Tile.Index; second: Tile.Index; weights: Vec<Tile.Tile>; };
+const EXPERTS: i64 = 64;
+function top2(p: Tile.Program, logits: Tile.In, biases: Tile.In): Pair {
+    const z = p.int(0); const l = logits.at([z, z]); const score = l.sub(biases.at([z, z]));
+    const columns = p.iota([1, EXPERTS], 1); const large = p.k(1.0e9);
+    const best = score.max(1); const first = score.eq(best).select(columns, large).min(1);
+    const rest = columns.eq(first).select(p.k(NONE), score);
+    const second = rest.eq(rest.max(1)).select(columns, large).min(1);
+    const gap = picked(p, l, columns, first).sub(picked(p, l, columns, second));
+    return { first: integer(first), second: integer(second), weights: [gap.sigmoid(), gap.neg().sigmoid()] };
+}
+/** The experts' gate and up products and SiLU of a row, for a block of `a[0]` of each expert's `a[1]` hidden values
+ * (program id): gate_up_proj ([experts * 2 * hidden, latent] BF16, an expert's gate rows, then its up rows) times the
+ * latent row. Outputs: the hidden values of the two experts ([2, hidden]). Inputs: the weights, the latent row ([1, latent]
+ * F32), the router's logits and biases ([1, 64]). Arguments: the block's rows, the hidden width, the latent width. */
+const EXPERTS_UP = kernel((p, a): void => {
+    const rows = i64(a[0]); const hidden = i64(a[1]); const width = i64(a[2]); const i = p.id(0); const z = p.int(0);
+    const found = top2(p, p.read(3, [1, EXPERTS]), p.read(4, [1, EXPERTS]));
+    const weights = p.read(1, [rows, width]); const latent = p.read(2, [1, width]).at([z, z]);
+    const out = p.write(0, [1, rows]);
+    for (const e of range(0, 2)) {
+        const at = (e === 0 ? found.first : found.second).mul(p.int(2 * hidden / rows)).add(i);
+        const gate = weights.at([at, z]).mul(latent).sum(1); const up = weights.at([at.add(p.int(hidden / rows)), z]).mul(latent).sum(1);
+        out.put(gate.silu().mul(up).transpose(), [p.int(e), i]);
+    }
+});
+/** The experts' down products of a row, weighted and summed, for a block of `a[0]` outputs (program id): down_proj
+ * ([experts * latent, hidden] BF16) times each expert's hidden values. Outputs: the row ([1, latent]). Inputs: the
+ * weights, the hidden values ([2, hidden]), the router's logits and biases ([1, 64]). Arguments: the block's rows, the
+ * latent width, the hidden width. */
+const EXPERTS_DOWN = kernel((p, a): void => {
+    const rows = i64(a[0]); const latent = i64(a[1]); const hidden = i64(a[2]); const chunk: i64 = 256;
+    const i = p.id(0); const z = p.int(0);
+    const found = top2(p, p.read(3, [1, EXPERTS]), p.read(4, [1, EXPERTS]));
+    const weights = p.read(1, [rows, chunk]); const mids = p.read(2, [1, chunk]);
+    const sums = p.loop(z, p.int(hidden / chunk), [p.zeros([rows, chunk]), p.zeros([rows, chunk])],
+        (k, c): Vec<Tile.Tile> => {
+            let next: Vec<Tile.Tile> = [];
+            for (const e of range(0, 2)) {
+                const at = (e === 0 ? found.first : found.second).mul(p.int(latent / rows)).add(i);
+                next.push(c[e].add(weights.at([at, k]).mul(mids.at([p.int(e), k]))));
+            }
+            return next;
+        });
+    const y = sums[0].sum(1).mul(found.weights[0]).add(sums[1].sum(1).mul(found.weights[1]));
+    p.write(0, [1, rows]).put(y.transpose(), [z, i]);
+});
+
+/** The candidates a sample keeps (top-k's largest), and their tile's width. */
+const CANDIDATES: i64 = 128;
+/** The codes' columns of a logits row (4,098 ids), rounded up to a power of two. */
+const COLUMNS: i64 = 8192;
+/** The frames a repetition penalty looks back over, and the codebooks it covers. */
+const WINDOW: i64 = 96;
+
+/** The sampling of a frame, as the native runtime's (servers/ggml/src/zonos3-sampler.cpp), for codebook j = program id:
+ * the logits soft-capped, the pad masked, the codes of the last frames penalized (the first codebooks), temperature,
+ * top-k, top-p on the mass before each candidate, min-p, then the draw. The frame's row (`frame` = position - start):
+ * codebooks after the delay pattern's current row are the pad. Outputs: the frames ([frames, ROW], codebook j in column
+ * j), the ids of the row at the position (the frame's codes moved by each table's place: the next step's input) and
+ * the history ([codebooks, WINDOW], the codes by frame mod WINDOW, -1 before). Inputs: the logits ([codebooks, 4098]),
+ * the draws ([frames, ROW], uniform in [0, 1)), the position and the start ([1, 1] each), the tables' places ([1, ROW]).
+ * Arguments: softcap, pad, end, codes, temperature, top-k (at most 128), top-p, min-p, penalty, penalized codebooks,
+ * the rows the delay pattern gives the first frame. */
+const SAMPLE = kernel((p, a): void => {
+    const cap = a[0]; const pad = a[1]; const codes = a[3]; const temperature = a[4]; const top = i64(a[5]); const topP = a[6];
+    const minP = a[7]; const penalty = a[8]; const z = p.int(0); const j = p.id(0);
+    const position = integer(p.read(5, [1, 1]).at([z, z]));
+    const frame = position.sub(integer(p.read(6, [1, 1]).at([z, z])));
+    const columns = p.iota([1, COLUMNS], 1);
+    const raw = p.read(1, [1, COLUMNS]).at([j, z]);
+    const capped = raw.mul(p.k(1.0 / cap)).tanh().mul(p.k(cap));
+    const live = columns.lt(p.k(pad + 1.0));
+    // The recent codes: a column is penalized once, however often its code came.
+    const history = p.read(2, [1, 1]);
+    const seen = p.fold(z, p.int(WINDOW), p.zeros([1, COLUMNS]), (k, s): Tile.Tile =>
+        s.maximum(columns.eq(history.at([j, k])).select(p.k(1.0), p.k(0.0))));
+    const penalized = seen.mul(columns.lt(p.k(codes)).select(p.k(1.0), p.k(0.0))).mul(j.value().lt(p.k(a[9])).select(p.k(1.0), p.k(0.0)));
+    const x0 = columns.eq(p.k(pad)).select(p.k(NONE), live.select(capped, p.k(-3.0e38)));
+    const x1 = penalized.gt(p.k(0.0)).select(x0.gt(p.k(0.0)).select(x0.div(p.k(penalty)), x0.mul(p.k(penalty))), x0);
+    const x = x1.div(p.k(temperature));
+    // The top candidates in order (ties by column), each found and taken out of what is left.
+    const slots = p.iota([1, CANDIDATES], 1);
+    const taken = p.loop(z, p.int(top), [x, p.zeros([1, CANDIDATES]), p.zeros([1, CANDIDATES])],
+        (r, c): Vec<Tile.Tile> => {
+            const best = c[0].max(1); const at = c[0].eq(best).select(columns, p.k(1.0e9)).min(1); const here = slots.eq(r.value());
+            return [columns.eq(at).select(p.k(-3.0e38), c[0]), here.select(best, c[1]), here.select(at, c[2])];
+        });
+    const found = slots.lt(p.k(f64(top)));
+    const first = picked(p, taken[1], slots, p.k(0.0));
+    const weight = found.select(taken[1].sub(first).exp(), p.k(0.0)); const mass = weight.div(weight.sum(1));
+    // Before and through each candidate: the mass of the candidates ahead of it, and with it.
+    const ahead = p.iota([CANDIDATES, 1], 0); const column = mass.transpose();
+    const before = column.mul(ahead.lt(slots).select(p.k(1.0), p.k(0.0))).sum(0);
+    let kept = mass;
+    if (topP > 0.0 && topP < 1.0) { kept = before.gt(p.k(topP)).select(p.k(0.0), kept); }
+    if (minP > 0.0) { kept = mass.lt(p.k(minP).mul(picked(p, mass, slots, p.k(0.0)))).select(p.k(0.0), kept); }
+    const through = kept.transpose().mul(ahead.le(slots).select(p.k(1.0), p.k(0.0))).sum(0);
+    const u = p.read(3, [1, 1]).at([frame, j]).mul(kept.sum(1));
+    const reached = through.ge(u).select(slots, p.k(1.0e9)).min(1);
+    const chosen = reached.lt(p.k(1.0e8)).select(reached, p.k(0.0));
+    // The code, or the pad where the delay pattern has not reached this codebook.
+    const code = j.value().gt(frame.add(p.int(i64(a[10]))).value()).select(p.k(pad), picked(p, taken[2], slots, chosen));
+    p.write(0, [1, 1]).put(code, [frame, j]);
+    p.write(4, [1, 1]).put(code.add(picked(p, p.read(7, [1, ROW]).at([z, z]), p.iota([1, ROW], 1), j.value())), [position, j]);
+    p.write(8, [1, 1]).put(code, [j, frame.rem(p.int(WINDOW))]);
+});
+
+// ---- Launches ---------------------------------------------------------------------------------
+/** Validates that a ZONOS3 model configuration matches the dimensions compiled into these kernels. */
+export function validate(
+    dim: i64, layers: i64, headDim: i64, heads: i64, kvHeads: i64,
+    experts: i64, topk: i64, expertWidth: i64, latent: i64, gdnHeads: i64
+): void throws string {
+    if (dim !== DIM) { throw `zonos kernels require dim=${DIM}, got ${dim}`; }
+    if (headDim !== ATTENTION_DIM) { throw `zonos kernels require head_dim=${ATTENTION_DIM}, got ${headDim}`; }
+    if (gdnHeads !== 4) { throw `zonos kernels require GDN_HEADS=4, got ${gdnHeads}`; }
+    if (experts !== EXPERTS) { throw `zonos kernels require moe_n_experts=${EXPERTS}, got ${experts}`; }
+    if (topk !== 2) { throw `zonos kernels require moe_router_topk=2, got ${topk}`; }
+    if (layers <= 0 || 1 + 2 * layers > SOURCES) { throw `zonos kernels require 1..${(SOURCES - 1) / 2} layers, got ${layers}`; }
+    if (kvHeads <= 0 || heads <= 0 || heads % kvHeads !== 0) {
+        throw `zonos kernels require heads (${heads}) divisible by kv_heads (${kvHeads})`;
+    }
+    if (expertWidth <= 0 || expertWidth % EXPERT_ROWS !== 0 || expertWidth % 256 !== 0) {
+        throw `zonos kernels require expertWidth divisible by 256, got ${expertWidth}`;
+    }
+    if (latent <= 0 || latent % EXPERT_ROWS !== 0) {
+        throw `zonos kernels require latent divisible by ${EXPERT_ROWS}, got ${latent}`;
+    }
+}
+/** The first source of the row at `position`: the embeddings of its ids from `tables`, or its replaced row, normed. */
+export function embed(tables: Tensor, ids: Tensor, position: Tensor, replaced: Tensor, eps: f64): Tensor {
+    assert(tables.shape[1] === DIM && replaced.shape[1] === DIM);
+    return EMBED.run([1], [room(position, [1, DIM]), tables, ids, position, replaced], [eps])[0];
+}
+/** The mix ([1, dim]) of the `used` sources so far for the sublayer with query column `query` (see ROUTE); `y`
+ * ([1, dim]), the newest source, goes into column used - 1 of `bank`. */
+export function route(bank: Tensor, y: Tensor, queries: Tensor, weight: Tensor, used: i64, query: i64, eps: f64): Tensor {
+    assert(y.size() === DIM && used >= 1 && used <= SOURCES);
+    const column: Vec<i64> = [DIM, 1];
+    return ROUTE.run([1], [room(y, column), bank, y.reshape(column), queries, weight.reshape(column), value(used), value(query), bank], [eps])[0].reshape([1, DIM]);
+}
+/** The position plus one. */
+export function advance(position: Tensor): void { ADVANCE.run([1], [position]); }
+/** A delta layer's row (see DELTA) of `heads` heads from its projection; the layer's history and state move on. */
+export function delta(
+    projection: Tensor, history: Tensor, taps: Tensor, bias: Tensor, rate: Tensor, weight: Tensor, state: Tensor, heads: i64
+): Tensor {
+    assert(heads === 4 && weight.size() === HEAD);
+    return DELTA.run([heads], [room(projection, [1, heads * HEAD]), projection, history, history, taps, bias, rate, weight, state, state])[0];
+}
+/** An attention layer's rows (see ATTEND): `group` query heads for each of `kv` key-value heads; the caches take the row. */
+export function attend(
+    projection: Tensor, position: Tensor, cosines: Tensor, sines: Tensor, keys: Tensor, values: Tensor, temp: Tensor,
+    group: i64, kv: i64
+): Tensor {
+    assert(group > 0 && kv > 0 && values.shape[2] === ATTENTION_DIM);
+    return ATTEND.run([kv], [
+        room(projection, [1, group * kv * ATTENTION_DIM]), projection, position, cosines, sines, keys, keys, values, values, temp
+    ], [f64(group), f64(kv)])[0];
+}
+/** The experts' hidden values (see EXPERTS_UP): `weights` of the experts' gate and up rows, the latent row, the
+ * router's logits and balancing biases. */
+export function expertsUp(weights: Tensor, latent: Tensor, logits: Tensor, biases: Tensor, hidden: i64): Tensor {
+    const rows = EXPERT_ROWS; const width = latent.shape[1];
+    assert(logits.shape[1] === EXPERTS && biases.shape[1] === EXPERTS && hidden > 0 && hidden % rows === 0);
+    return EXPERTS_UP.run([hidden / rows], [room(latent, [2, hidden]), weights, latent, logits, biases], [f64(rows), f64(hidden), f64(width)])[0];
+}
+/** The experts' weighted down products (see EXPERTS_DOWN): a row of `latent` values. */
+export function expertsDown(weights: Tensor, mids: Tensor, logits: Tensor, biases: Tensor, latent: i64): Tensor {
+    const rows = EXPERT_ROWS; const hidden = mids.shape[1];
+    assert(logits.shape[1] === EXPERTS && biases.shape[1] === EXPERTS && latent > 0 && latent % rows === 0 && hidden > 0 && hidden % 256 === 0);
+    return EXPERTS_DOWN.run([latent / rows], [room(mids, [1, latent]), weights, mids, logits, biases], [f64(rows), f64(latent), f64(hidden)])[0];
+}
+/** The frame at the position (see SAMPLE) with its `settings` (the arguments there). */
+export function sample(
+    frames: Tensor, logits: Tensor, history: Tensor, draws: Tensor, ids: Tensor, position: Tensor, start: Tensor,
+    places: Tensor, settings: Vec<f64>
+): void {
+    assert(logits.shape[1] <= COLUMNS && history.shape[1] === WINDOW);
+    SAMPLE.run([logits.shape[0]], [frames, logits, history, draws, ids, position, start, places, history], settings);
+}

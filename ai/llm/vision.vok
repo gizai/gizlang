@@ -1,0 +1,1104 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/vision: Qwen's vision tower (Qwen3-VL's and Qwen3.5's), and Inkling 2's and PaddleOCR-VL's in its layout: a picture's or video's patches to rows of the
+// language model's width.
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import {parseI64} from "vok/text";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Json as JsonValue} from "vok/json";
+import * as Format from "./format.vok";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import * as TensorRandom from "../tensor/random.vok";
+import {attend} from "../tensor/host.vok";
+import {Tensor, placedOn} from "../tensor/core.vok";
+import * as Attention from "../netops/attention.vok";
+import * as Rows from "../netops/rows.vok";
+import {Tokenizer} from "../tokenizer.vok";
+import * as Memory from "vok/memory";
+import {Gpu} from "@vok/hw/gpu";
+import * as Blocks from "../parts/stack.vok";
+import {Pass, Stack} from "../parts/stack.vok";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {ChatTokens, Visual, rowKey} from "./sample.vok";
+import {storedOn} from "../weights.vok";
+import {frequencies} from "../netops/positions.vok";
+
+// ---- Qwen's vision tower: Qwen3-VL's and Qwen3.5's ------------------------------------------------------------------
+// A picture's 16-pixel patches (a video's two frames one; a picture's taps summed) plus a position row bilinear in a
+// square table, pre-norm blocks (rotary positions of each patch's row and column on its heads) with a GELU MLP, then a
+// merger of each 2 x 2 patches to one row of the language model's width; Qwen3-VL's deepstack also merges the stream
+// after some blocks (Vision.deep), whose rows add to the language model's after its first layers. A chat shows the
+// rows (Vision.chat) in place of the pads of Qwen's markers, with three rotary positions each (Visual).
+/** A Qwen vision tower (loadVision): its weights by name where it runs (linears BF16, the rest f32; the patch embedding
+ * f32 [width, 768], the position table on the host), or a streamed linear's group and place in `linears` (a Stack, a
+ * group a block; `held` the group of the block a pass is in); its blocks, width and heads, the side of its position
+ * table, and the blocks after which a deepstack merger reads the stream. */
+export type Vision = {
+    named: Map<string, Tensor>;
+    streams: Map<string, Vec<i64>>;
+    linears: Option<Stack>;
+    held: Ref<Vec<Tensor>>;
+    // The chats' passes that see pictures (Vision.chat, Vision.turn).
+    turns: Ref<Vec<Turn>>;
+    // The rows of the pictures seen before (Vision.kept).
+    kept: Ref<Vec<Kept>>;
+    gpu: Option<Gpu>;
+    deep: Vec<i64>;
+    depth: i64;
+    width: i64;
+    heads: i64;
+    side: i64;
+    // The tower's form (VisionForm): Qwen's, or Inkling 2's.
+    form: VisionForm;
+    // Deferred CPU lazy-load: non-empty folder until materialized on first image/video pass (`loaded`).
+    folder: string;
+    loaded: Ref<Option<Vision>>;
+};
+/** How a tower reads a picture: patches of `patch` pixels (2 x 2 make a row of the language model); a class row
+ * (`cls`) before the patches, which the rotary positions count from 1 after; its position table read at pixel centres
+ * (`centers`, F.interpolate's align_corners=False) or corners; its MLP's GELU exact (`erf`) or tanh; and the marker
+ * tokens a chat's template writes for a picture (start, pad, end) and a video's pad ("": no videos); the epsilon of
+ * its merger's norm; and how the model names a place in a picture: "thousandths" of its sides, "" in pixels. */
+export type VisionForm = {
+    patch: i64; cls: bool; centers: bool; erf: bool; start: string; pad: string; end: string; video: string;
+    mergerEps: f64; pointing: string;
+};
+/** Qwen's form: 16-pixel patches of two frames, corners, tanh GELU, <|vision_start|><|image_pad|><|vision_end|>. */
+const QWEN: VisionForm = {
+    patch: 16, cls: false, centers: false, erf: false, start: "<|vision_start|>", pad: "<|image_pad|>",
+    end: "<|vision_end|>", video: "<|video_pad|>", mergerEps: 1.0e-6, pointing: "thousandths"
+};
+function inklingForm(patch: i64): VisionForm {
+    return {
+        patch, cls: true, centers: true, erf: true, start: "<|content_image|>", pad: "<|unused_200054|>",
+        end: "<|end_message|>", video: "", mergerEps: 1.0e-6, pointing: ""
+    };
+}
+function paddleForm(patch: i64): VisionForm {
+    return {
+        patch, cls: false, centers: true, erf: false, start: "<|IMAGE_START|>", pad: "<|IMAGE_PLACEHOLDER|>",
+        end: "<|IMAGE_END|>", video: "", mergerEps: 1.0e-5, pointing: ""
+    };
+}
+function qwenDeep(path: string, meta: JsonValue, mergers: i64, depth: i64): Vec<i64> throws string {
+    const listed = meta.field("deep").text();
+    let deep: Vec<i64> = listed === "" ? [] : listed.split(",").map(x => parseI64(x).valueOr(-1));
+    if (Format.kindOf(meta) !== Format.VISION) { deep = mergers > 0 ? [8, 16, 24] : []; }
+    if (deep.length !== mergers || deep.some(b => b < 0 || b >= depth)) {
+        throw `${path}: ${mergers} deepstack mergers, blocks ${listed}`;
+    }
+    return deep;
+}
+/** Whether this vision tower's tensor weights are materialized in memory (false for a lazy CPU tower before first image). */
+export function Vision.isLoaded(self: Vision): bool {
+    return self.folder === "" || Memory.load(self.loaded) !== undefined;
+}
+/** Materializes a deferred CPU vision tower on first image/video use, preserving shared turn/cache refs. */
+function Vision.ready(self: Vision): Vision throws string {
+    if (self.folder === "") { return self; }
+    const existing = Memory.load(self.loaded);
+    if (existing !== undefined) { return existing!; }
+    const loaded = loadVisionNow(self.folder, self.gpu, false);
+    const bound: Vision = {
+        named: loaded.named, streams: loaded.streams, linears: loaded.linears, held: loaded.held,
+        turns: self.turns, kept: self.kept, gpu: loaded.gpu, deep: loaded.deep, depth: loaded.depth,
+        width: loaded.width, heads: loaded.heads, side: loaded.side, form: loaded.form,
+        folder: "", loaded: self.loaded
+    };
+    const someBound: Option<Vision> = bound;
+    Memory.store(self.loaded, someBound);
+    return bound;
+}
+/** Reads only the safetensors header of `folder`/visual.safetensors so CPU text-only serving uses zero vision weight RAM
+ * while preserving exact capabilities (`form`, `unit()`, `deep`) and loading weights on first image/video request. */
+function deferVision(folder: string): Vision throws string {
+    const path = `${folder}/visual.safetensors`;
+    const meta = Safetensors.metadataIn(path);
+    const stored = Safetensors.storedIn(path);
+    const by = Safetensors.byName(stored);
+    const none: Option<Gpu> = undefined;
+    const noVision: Option<Vision> = undefined;
+    const nothing: Vec<Tensor> = []; const waiting: Vec<Turn> = []; const noKept: Vec<Kept> = [];
+    let form = QWEN; let deep: Vec<i64> = []; let depth: i64 = 0; let width: i64 = 0; let side: i64 = 0;
+    const heads = parseI64(meta.field("heads").text()).valueOr(16);
+    if (by.get("backbone.embeddings.patch_embedding.weight") !== undefined) {
+        const patch = by.get("backbone.embeddings.patch_embedding.weight")!;
+        form = inklingForm(patch.shape[2]); width = patch.shape[0];
+    } else if (by.get("embeddings.patch_embedding.weight") !== undefined) {
+        const patch = by.get("embeddings.patch_embedding.weight")!;
+        form = paddleForm(patch.shape[2]); width = patch.shape[0];
+    } else {
+        let mergers: i64 = 0;
+        for (const s of stored) {
+            if (s.name === "patch_embed.proj.weight") { width = s.shape[0]; }
+            else if (s.name === "pos_embed.weight") { side = i64(Math.round(Math.sqrt(f64(s.shape[0])))); }
+            else if (s.name.startsWith("blocks.") && s.name.endsWith(".norm1.weight")) { depth += 1; }
+            else if (s.name.startsWith("deepstack_merger_list.") && s.name.endsWith(".linear_fc2.weight")) { mergers += 1; }
+        }
+        if (width === 0 || side * side === 0 || depth === 0) { throw `${path}: not a Qwen vision tower`; }
+        deep = qwenDeep(path, meta, mergers, depth);
+        if (heads <= 0 || width % heads !== 0 || (width / heads) % 4 !== 0) {
+            throw `${path}: ${heads} heads of a width of ${width}`;
+        }
+    }
+    return {
+        named: new Map<string, Tensor>(), streams: new Map<string, Vec<i64>>(), linears: undefined,
+        held: Memory.create(nothing), turns: Memory.create(waiting), kept: Memory.create(noKept),
+        gpu: none, deep: deep, depth: depth, width: width, heads: heads, side: side, form: form,
+        folder: folder, loaded: Memory.create(noVision)
+    };
+}
+/** The pixels of a side of a row of the language model: 2 x 2 patches. */
+export function Vision.unit(self: Vision): i64 { return 2 * self.form.patch; }
+const VISION_EPS = 1.0e-6;
+export {convertVision} from "./visionconvert.vok";
+/** Whether `folder` holds a vision tower (convertVision's). */
+export function hasVision(folder: string): bool {
+    try { sys.stat(`${folder}/visual.safetensors`, true); return true; } catch { return false; }
+}
+/** The vision tower of `folder`/visual.safetensors (convertVision's) on `gpu` when there is one. On CPU (`gpu` none),
+ * defers weight loading until the first image or video request so text-only CPU serving holds zero vision weight RAM.
+ * A file of format 1 (before 10/22: Qwen3-VL-32B's for H3, Qwen3.5-9B's for FLUX.3's upsampler) has 16 heads, and its
+ * deepstack mergers read blocks 8, 16 and 24. With `streamed`, its linears' BF16 weights are the staged groups of a
+ * Stack (@vok/ai/parts/stack), a block's a group (a deepstack merger's in the block it reads, the last merger's in the
+ * last): a pass copies each block's to the card ahead of its use, and the card keeps their bytes free between pictures. */
+export function loadVision(
+    folder: string, gpu: Option<Gpu>, streamed: bool = false
+): Vision throws string {
+    if (gpu === undefined) { return deferVision(folder); }
+    return loadVisionNow(folder, gpu, streamed);
+}
+function loadVisionNow(
+    folder: string, gpu: Option<Gpu>, streamed: bool = false
+): Vision throws string {
+    const none: Option<Gpu> = undefined;
+    const path = `${folder}/visual.safetensors`;
+    const meta = Safetensors.metadataIn(path);
+    const stored = Safetensors.storedIn(path);
+    if (stored.some(s => s.name === "backbone.embeddings.patch_embedding.weight")) {
+        return inklingTower(path, stored, meta, gpu);
+    }
+    if (stored.some(s => s.name === "embeddings.patch_embedding.weight")) { return paddleTower(path, stored, meta, gpu); }
+    let vision = new Map<string, Tensor>();
+    let streams = new Map<string, Vec<i64>>();
+    const placed = (name: string, shape: Vec<i64>): bool => streamed && gpu !== undefined && shape.length === 2
+        && name !== "patch_embed.proj.weight" && name !== "pos_embed.weight";
+    // The streamed linears, read a block at a time onto the card once the blocks are known (the stack then stages each).
+    let pending: Vec<Safetensors.Stored> = [];
+    let depth: i64 = 0;
+    let width: i64 = 0;
+    let side: i64 = 0;
+    let mergers: i64 = 0;
+    for (const s of stored) {
+        if (s.name === "patch_embed.proj.weight") {
+            // [o, 3, 2, 16, 16]: the two frames' taps of each channel, summed (exact in f32).
+            const w = s.read(0, s.count()); const o = s.shape[0]; width = o;
+            let v: Vec<f32> = new Array(o * 768).fill(0.0);
+            for (const r of range(0, 3 * o)) {
+                for (const j of range(0, 256)) {
+                    v[r * 256 + j] = Math.roundF32(f64(w[r * 512 + j]) + f64(w[r * 512 + 256 + j]));
+                }
+            }
+            vision.set(s.name, placedOn(TensorCore.fromData([o, 768], v), gpu));
+            // The frames' taps apart, for a video's pairs of different frames ([o, c t y x]).
+            vision.set("patch_embed.proj.weight.pair", placedOn(TensorCore.fromData([o, 1536], w), gpu));
+            continue;
+        }
+        if (s.name === "pos_embed.weight") {
+            side = i64(Math.round(Math.sqrt(f64(s.shape[0]))));
+            vision.set(s.name, storedOn(s, none, false)); continue;
+        }
+        if (s.name.startsWith("blocks.") && s.name.endsWith(".norm1.weight")) { depth += 1; }
+        if (s.name.startsWith("deepstack_merger_list.") && s.name.endsWith(".linear_fc2.weight")) { mergers += 1; }
+        const linear = s.shape.length === 2;
+        if (placed(s.name, s.shape)) { pending.push(s); continue; }
+        vision.set(s.name, storedOn(s, gpu, linear));
+    }
+    if (width === 0 || side * side === 0 || depth === 0) { throw `${path}: not a Qwen vision tower`; }
+    const deep = qwenDeep(path, meta, mergers, depth);
+    const heads = parseI64(meta.field("heads").text()).valueOr(16);
+    if (heads <= 0 || width % heads !== 0 || (width / heads) % 4 !== 0) {
+        throw `${path}: ${heads} heads of a width of ${width}`;
+    }
+    let linears: Option<Stack> = undefined;
+    if (pending.length > 0) {
+        // A spare larger than any card: every group is staged, and a pass copies it (the card keeps their bytes free).
+        const st = Blocks.stack(gpu, "vision linears", depth, 1 << 60, false);
+        for (const g of range(0, depth)) {
+            let ts: Vec<Tensor> = [];
+            for (const p of pending) {
+                if (groupOf(p.name, deep, depth) !== g) { continue; }
+                streams.set(p.name, [g, ts.length]); ts.push(storedOn(p, gpu, true));
+            }
+            st.add(ts);
+        }
+        linears = st;
+    }
+    const nothing: Vec<Tensor> = []; const waiting: Vec<Turn> = []; const noKept: Vec<Kept> = [];
+    const noVision: Option<Vision> = undefined;
+    return {
+        named: vision, streams: streams, linears: linears, held: Memory.create(nothing), turns: Memory.create(waiting), kept: Memory.create(noKept),
+        gpu: gpu, deep: deep, depth: depth,
+        width: width, heads: heads, side: side, form: QWEN,
+        folder: "", loaded: Memory.create(noVision)
+    };
+}
+/** Inkling 2's tower, as stored (model.visual.*: a ViT of 20-pixel patches with a class row, a pre-norm, layer scales,
+ * axial rotary positions on adjacent pairs, and a merger without a norm), in Qwen's names and layout where it runs:
+ * q, k and v in one linear, each head's q and k rows in the order of Qwen's rotary halves (the row's pairs first, then
+ * the column's: the same products), the layer scales in the output and fc2 rows, the patch embedding's columns as
+ * channel, row, column, and zero biases where it has none. */
+function inklingTower(
+    path: string, stored: Vec<Safetensors.Stored>, meta: JsonValue, gpu: Option<Gpu>
+): Vision throws string {
+    const by = Safetensors.byName(stored); const none: Option<Gpu> = undefined;
+    const read = (name: string): Vec<f32> => {
+        const s = by.get(name); if (s === undefined) { throw `${path}: no ${name}`; } return s!.read(0, s!.count());
+    };
+    const put = (shape: Vec<i64>, data: Vec<f32>, linear: bool): Tensor => {
+        const t = placedOn(TensorCore.fromData(shape, data), gpu);
+        return gpu !== undefined && linear ? t.cast(TensorCore.BF16) : t;
+    };
+    const patch = by.get("backbone.embeddings.patch_embedding.weight")!; const width = patch.shape[0];
+    const p = i64(Math.round(Math.sqrt(f64(patch.shape[1] / 3))));
+    const heads = parseI64(meta.field("heads").text()).valueOr(16); const head = width / heads;
+    if (p * p * 3 !== patch.shape[1] || width % heads !== 0 || head % 4 !== 0) {
+        throw `${path}: not an Inkling 2 tower`;
+    }
+    let named = new Map<string, Tensor>();
+    // The patch embedding's columns as row, column, channel to channel, row, column (prepared's order).
+    const pw = read("backbone.embeddings.patch_embedding.weight");
+    let pe: Vec<f32> = new Array(width * 3 * p * p).fill(0.0);
+    for (const o of range(0, width)) {
+        for (const y of range(0, p)) {
+            for (const x of range(0, p)) {
+                for (const c of range(0, 3)) {
+                    pe[o * 3 * p * p + c * p * p + y * p + x] = pw[o * 3 * p * p + (y * p + x) * 3 + c];
+                }
+            }
+        }
+    }
+    named.set("patch_embed.proj.weight", put([width, 3 * p * p], pe, false));
+    named.set("patch_embed.proj.bias", put([width], new Array(width).fill(0.0), false));
+    const table = by.get("backbone.embeddings.position_embedding")!;
+    named.set("pos_embed.weight", storedOn(table, none, false));
+    const side = i64(Math.round(Math.sqrt(f64(table.shape[0]))));
+    const cls = read("backbone.embeddings.class_embedding");
+    const clsAt = read("backbone.embeddings.cls_position_embedding");
+    named.set(
+        "cls", put([1, width], cls.map<f32>((v: f32, i: i64): f32 => Math.roundF32(f64(v) + f64(clsAt[i]))), false)
+    );
+    named.set("pre_norm.weight", storedOn(by.get("backbone.ln_pre.weight")!, gpu, false));
+    named.set("pre_norm.bias", storedOn(by.get("backbone.ln_pre.bias")!, gpu, false));
+    // Head row j of Qwen's halves (half j / (head / 2), slot k): k below head / 4 the row's pair k (Inkling's pair
+    // head / 4 + k, whose angle is the row's), else the column's pair k - head / 4 (Inkling's first pairs).
+    const quarter = head / 4; let order: Vec<i64> = [];
+    for (const j of range(0, head)) {
+        const half = j / (head / 2); const k = j % (head / 2);
+        order.push(2 * (k < quarter ? quarter + k : k - quarter) + half);
+    }
+    const turned = (w: Vec<f32>, k: i64): Vec<f32> => {
+        let out: Vec<f32> = new Array(w.length).fill(0.0);
+        for (const h of range(0, heads)) {
+            for (const j of range(0, head)) {
+                for (const c of range(0, k)) { out[(h * head + j) * k + c] = w[(h * head + order[j]) * k + c]; }
+            }
+        }
+        return out;
+    };
+    const scaled = (w: Vec<f32>, gamma: Vec<f32>, k: i64): Vec<f32> => w.map<f32>(
+        (v: f32, i: i64): f32 => Math.roundF32(f64(v) * f64(gamma[i / k]))
+    );
+    let depth: i64 = 0;
+    while (by.get(`backbone.layers.${depth}.ln_1.weight`) !== undefined) {
+        const a = `backbone.layers.${depth}.`; const b = `blocks.${depth}.`;
+        for (const n of [1, 2]) {
+            named.set(`${b}norm${n}.weight`, storedOn(by.get(`${a}ln_${n}.weight`)!, gpu, false));
+            named.set(`${b}norm${n}.bias`, storedOn(by.get(`${a}ln_${n}.bias`)!, gpu, false));
+        }
+        const q = turned(read(`${a}self_attn.q_proj.weight`), width);
+        const k = turned(read(`${a}self_attn.k_proj.weight`), width);
+        named.set(
+            `${b}attn.qkv.weight`,
+            put([3 * width, width], q.concat(k).concat(read(`${a}self_attn.v_proj.weight`)), true)
+        );
+        const qb = turned(read(`${a}self_attn.q_proj.bias`), 1);
+        const kb = turned(read(`${a}self_attn.k_proj.bias`), 1);
+        named.set(
+            `${b}attn.qkv.bias`, put([3 * width], qb.concat(kb).concat(read(`${a}self_attn.v_proj.bias`)), false)
+        );
+        const g1 = read(`${a}ls_1.gamma`); const g2 = read(`${a}ls_2.gamma`);
+        named.set(
+            `${b}attn.proj.weight`, put([width, width], scaled(read(`${a}self_attn.out_proj.weight`), g1, width), true)
+        );
+        named.set(`${b}attn.proj.bias`, put([width], scaled(read(`${a}self_attn.out_proj.bias`), g1, 1), false));
+        const fc1 = by.get(`${a}mlp.c_fc.weight`)!; const inner = fc1.shape[0];
+        named.set(`${b}mlp.linear_fc1.weight`, storedOn(fc1, gpu, true));
+        named.set(`${b}mlp.linear_fc1.bias`, storedOn(by.get(`${a}mlp.c_fc.bias`)!, gpu, false));
+        named.set(
+            `${b}mlp.linear_fc2.weight`, put([width, inner], scaled(read(`${a}mlp.c_proj.weight`), g2, inner), true)
+        );
+        named.set(`${b}mlp.linear_fc2.bias`, put([width], scaled(read(`${a}mlp.c_proj.bias`), g2, 1), false));
+        depth += 1;
+    }
+    for (const [i, from] of ["proj_in", "proj_out"].entries()) {
+        const s = by.get(`${from}.weight`)!;
+        named.set(`merger.linear_fc${i + 1}.weight`, storedOn(s, gpu, true));
+        named.set(`merger.linear_fc${i + 1}.bias`, put([s.shape[0]], new Array(s.shape[0]).fill(0.0), false));
+    }
+    if (depth === 0 || side * side !== table.shape[0]) { throw `${path}: not an Inkling 2 tower`; }
+    const nothing: Vec<Tensor> = []; const waiting: Vec<Turn> = []; const noKept: Vec<Kept> = [];
+    const noVision: Option<Vision> = undefined;
+    return {
+        named: named, streams: new Map<string, Vec<i64>>(), linears: undefined, held: Memory.create(nothing),
+        turns: Memory.create(waiting), kept: Memory.create(noKept), gpu: gpu, deep: [], depth: depth, width: width, heads: heads, side: side,
+        form: inklingForm(p), folder: "", loaded: Memory.create(noVision)
+    };
+}
+/** PaddleOCR-VL's tower, as stored (visual.vision_model.* less its prefix, and the projector mlp_AR.*: SigLIP's ViT of
+ * 14-pixel patches of one frame with a position table read at pixel centres, Qwen's rotary halves of a patch's row and
+ * column, tanh GELU, a norm after the blocks, and a merger whose norm reads each patch's row), in Qwen's names. Its q,
+ * k and v go in one linear; its patch embedding's columns are channel, row, column as stored. */
+function paddleTower(
+    path: string, stored: Vec<Safetensors.Stored>, meta: JsonValue, gpu: Option<Gpu>
+): Vision throws string {
+    const by = Safetensors.byName(stored); const none: Option<Gpu> = undefined;
+    const found = (name: string): Safetensors.Stored => {
+        const s = by.get(name); if (s === undefined) { throw `${path}: no ${name}`; } return s!;
+    };
+    const read = (name: string): Vec<f32> => { const s = found(name); return s.read(0, s.count()); };
+    const patch = found("embeddings.patch_embedding.weight"); const width = patch.shape[0]; const p = patch.shape[2];
+    const heads = parseI64(meta.field("heads").text()).valueOr(16);
+    if (patch.shape.length !== 4 || patch.shape[1] !== 3 || patch.shape[3] !== p || width % heads !== 0
+        || (width / heads) % 4 !== 0) {
+        throw `${path}: not a PaddleOCR-VL tower`;
+    }
+    let named = new Map<string, Tensor>();
+    const put = (shape: Vec<i64>, data: Vec<f32>, linear: bool): Tensor => {
+        const t = placedOn(TensorCore.fromData(shape, data), gpu);
+        return gpu !== undefined && linear ? t.cast(TensorCore.BF16) : t;
+    };
+    const moved = (to: string, from: string, linear: bool): void => { named.set(to, storedOn(found(from), gpu, linear)); };
+    named.set("patch_embed.proj.weight", put([width, 3 * p * p], read("embeddings.patch_embedding.weight"), false));
+    moved("patch_embed.proj.bias", "embeddings.patch_embedding.bias", false);
+    const table = found("embeddings.position_embedding.weight");
+    named.set("pos_embed.weight", storedOn(table, none, false));
+    const side = i64(Math.round(Math.sqrt(f64(table.shape[0]))));
+    let depth: i64 = 0;
+    while (by.get(`encoder.layers.${depth}.layer_norm1.weight`) !== undefined) {
+        const a = `encoder.layers.${depth}.`; const b = `blocks.${depth}.`;
+        for (const n of [1, 2]) {
+            moved(`${b}norm${n}.weight`, `${a}layer_norm${n}.weight`, false);
+            moved(`${b}norm${n}.bias`, `${a}layer_norm${n}.bias`, false);
+            moved(`${b}mlp.linear_fc${n}.weight`, `${a}mlp.fc${n}.weight`, true);
+            moved(`${b}mlp.linear_fc${n}.bias`, `${a}mlp.fc${n}.bias`, false);
+        }
+        const qkv = (part: string): Vec<f32> => read(`${a}self_attn.q_proj.${part}`).concat(
+            read(`${a}self_attn.k_proj.${part}`)
+        ).concat(read(`${a}self_attn.v_proj.${part}`));
+        named.set(`${b}attn.qkv.weight`, put([3 * width, width], qkv("weight"), true));
+        named.set(`${b}attn.qkv.bias`, put([3 * width], qkv("bias"), false));
+        moved(`${b}attn.proj.weight`, `${a}self_attn.out_proj.weight`, true);
+        moved(`${b}attn.proj.bias`, `${a}self_attn.out_proj.bias`, false);
+        depth += 1;
+    }
+    for (const part of ["weight", "bias"]) {
+        moved(`post_norm.${part}`, `post_layernorm.${part}`, false);
+        moved(`merger.norm.${part}`, `mlp_AR.pre_norm.${part}`, false);
+        for (const n of [1, 2]) {
+            moved(`merger.linear_fc${n}.${part}`, `mlp_AR.linear_${n}.${part}`, part === "weight");
+        }
+    }
+    if (depth === 0 || side * side !== table.shape[0]) { throw `${path}: not a PaddleOCR-VL tower`; }
+    const nothing: Vec<Tensor> = []; const waiting: Vec<Turn> = []; const noKept: Vec<Kept> = [];
+    const noVision: Option<Vision> = undefined;
+    return {
+        named: named, streams: new Map<string, Vec<i64>>(), linears: undefined, held: Memory.create(nothing),
+        turns: Memory.create(waiting), kept: Memory.create(noKept), gpu: gpu, deep: [], depth: depth, width: width, heads: heads, side: side,
+        form: paddleForm(p), folder: "", loaded: Memory.create(noVision)
+    };
+}
+/** Lets the other tasks of the thread run between parts of a pass: a server steps its chats while a picture is seen
+ * (seeing, in gizai). Then this tower's GPU is current again. */
+function stepAside(v: Vision): void {
+    Task.pause();
+    const g = v.gpu;
+    if (g !== undefined) { g.enter(); }
+}
+/** A picture's tower input, made on the host (Vision.seen): its patches, position rows and rotary angles. */
+type Prepared = { patches: Vec<f32>; pos: Vec<f32>; cos: Vec<f32>; sin: Vec<f32>; };
+/** The patches of pixels `p` (and `q`, a video's later frame, when `pair`) of an h x w picture in merge order (2 x 2
+ * blocks of patches, a row of blocks after another), each its 3 x P x P values (P = form.patch; channel, row, column)
+ * at 2 x - 1 in BF16 as the patch embedding casts them; its position row, bilinear in `table` (side x side rows of
+ * `width`) at the patch's corners or pixel centres (form.centers); the rotary angles of its row and column (half of a
+ * head of `head`), counted from 1 after a class row (form.cls), whose angles are 0. */
+function prepared(
+    p: Vec<f32>, q: Vec<f32>, pair: bool, h: i64, w: i64, table: Vec<f32>, side: i64, width: i64, head: i64,
+    form: VisionForm
+): Prepared {
+    const size = form.patch; const area = size * size;
+    const gh = h / size; const gw = w / size; const n = gh * gw; const first = form.cls ? 1 : 0;
+    const pw = (pair ? 6 : 3) * area; const tap = pair ? 2 * area : area;
+    const half = head / 2; const quarter = half / 2;
+    const turns = frequencies(10000.0, half);
+    let patches: Vec<f32> = new Array(n * pw).fill(0.0); let pos: Vec<f32> = new Array(n * width).fill(0.0);
+    let cos: Vec<f32> = new Array((n + first) * half).fill(1.0);
+    let sin: Vec<f32> = new Array((n + first) * half).fill(0.0);
+    const line = (i: i64, m: i64): f64 => form.centers ? Math.roundF32((f64(i) + 0.5) * f64(side) / f64(m) - 0.5)
+    : m === 1 ? 0.0 : Math.roundF32(f64(i) * f64(side - 1) / f64(m - 1));
+    const clamped = (i: i64): i64 => Math.maxI64(0, Math.minI64(i, side - 1));
+    let r: i64 = 0;
+    for (const by of range(0, gh / 2)) {
+        for (const bx of range(0, gw / 2)) {
+            for (const iy of range(0, 2)) {
+                for (const ix of range(0, 2)) {
+                    const py = 2 * by + iy; const px = 2 * bx + ix;
+                    for (const c of range(0, 3)) {
+                        for (const y of range(0, size)) {
+                            for (const x of range(0, size)) {
+                                const at = (c * h + py * size + y) * w + px * size + x;
+                                patches[r * pw + c * tap + y * size + x] = Math.roundBf16(
+                                    Math.roundF32(2.0 * f64(p[at]) - 1.0)
+                                );
+                                if (pair) {
+                                    patches[r * pw + c * tap + area + y * size + x] = Math.roundBf16(
+                                        Math.roundF32(2.0 * f64(q[at]) - 1.0)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    const hy = line(py, gh); const wx = line(px, gw);
+                    const fy = Math.floor(hy); const fx = Math.floor(wx);
+                    const y0 = clamped(i64(fy)); const y1 = clamped(i64(fy) + 1);
+                    const x0 = clamped(i64(fx)); const x1 = clamped(i64(fx) + 1);
+                    const dy = hy - fy; const dx = wx - fx;
+                    const ws = [(1.0 - dy) * (1.0 - dx), (1.0 - dy) * dx, dy * (1.0 - dx), dy * dx];
+                    const at = [y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1];
+                    for (const e of range(0, width)) {
+                        let s = 0.0; for (const k of range(0, 4)) { s += ws[k] * f64(table[at[k] * width + e]); }
+                        pos[r * width + e] = Math.roundF32(s);
+                    }
+                    const row = r + first;
+                    for (const j of range(0, quarter)) {
+                        const f = Math.roundF32(turns[j]);
+                        const a0 = Math.roundF32(f64(py + first) * f); const a1 = Math.roundF32(f64(px + first) * f);
+                        cos[row * half + j] = Math.cos(a0);
+                        sin[row * half + j] = Math.sin(a0);
+                        cos[row * half + quarter + j] = Math.cos(a1);
+                        sin[row * half + quarter + j] = Math.sin(a1);
+                    }
+                    r += 1;
+                }
+            }
+        }
+    }
+    return { patches: patches, pos: pos, cos: cos, sin: sin };
+}
+/** The vision tower's rows of a picture ([3, h, w] f32 in [0, 1] on the host, h and w multiples of Vision.unit): its
+ * merged rows ([h w / (2 patch)^2, the language model's width]) and the deepstack features after each of its `deep`
+ * blocks (rows as the merged), f32 on the host. A video's pair of frames is `picture` and `later` (one frame). */
+export function Vision.seen(self0: Vision, picture: Tensor, later: Vec<Tensor> = []): Vec<Tensor> throws string {
+    let self = self0;
+    if (self.folder !== "") { self = self.ready(); }
+    const form = self.form; const size = form.patch; const h = picture.shape[1]; const w = picture.shape[2];
+    const n = h / size * (w / size); const pair = later.length > 0; const pw = (pair ? 6 : 3) * size * size;
+    // The rows of the blocks: a class row (form.cls) and the patches'.
+    const rows = form.cls ? n + 1 : n;
+    const p = picture.flat();
+    const q = pair ? later[0].flat() : p;
+    const table = self.named.get("pos_embed.weight")!.flat();
+    const width = self.width; const side = self.side; const head = width / self.heads; const half = head / 2;
+    // The host's part takes 50-100 ms of CPU a picture: on a thread of its own, the server's chats step meanwhile
+    // (it held the serving thread for 0.3-1.2 s at a time beside a 50-picture request, 11/25).
+    const ready = Task.blocking((): Prepared => prepared(p, q, pair, h, w, table, side, width, head, form))!;
+    const patches = ready.patches; const pos = ready.pos; const cos = ready.cos; const sin = ready.sin;
+    const gpu = self.gpu;
+    let x = TensorLazy.lazy(
+        Rows.affine(
+            placedOn(TensorCore.fromData([n, pw], patches), gpu),
+            self.w(pair ? "patch_embed.proj.weight.pair" : "patch_embed.proj.weight"),
+            self.w("patch_embed.proj.bias"),
+                -1
+        )
+    ).add(
+        TensorLazy.lazy(placedOn(TensorCore.fromData([n, width], pos), gpu))
+    ).eval();
+    if (form.cls) { x = TensorCore.concat([self.w("cls"), x], 0); }
+    if (self.named.has("pre_norm.weight")) { x = self.norm(x, "pre_norm."); }
+    const c = placedOn(TensorCore.fromData([1, rows, half], cos), gpu);
+    const s = placedOn(TensorCore.fromData([1, rows, half], sin), gpu);
+    // Rotary positions on a head's halves: (x1, x2) to (x1 cos - x2 sin, x2 cos + x1 sin).
+    const turned = (t: Tensor): Tensor => {
+        const t1 = t.slice(2, 0, half); const t2 = t.slice(2, half, head);
+        return TensorCore.concat(
+            [
+                TensorLazy.lazy(t1).mul(TensorLazy.lazy(c)).sub(TensorLazy.lazy(t2).mul(TensorLazy.lazy(s))).eval(),
+                TensorLazy.lazy(t2).mul(TensorLazy.lazy(c)).add(TensorLazy.lazy(t1).mul(TensorLazy.lazy(s))).eval()
+            ],
+            2
+        );
+    };
+    let out: Vec<Tensor> = [];
+    const none: Vec<Tensor> = [];
+    let pass: Option<Pass> = self.linears !== undefined ? self.linears!.pass() : undefined;
+    try {
+        for (const i of range(0, self.depth)) {
+            // Each block steps aside: four in a row held a server's thread for 220 ms, every chat waiting (11/24).
+            if (i > 0) { stepAside(self); }
+            if (pass !== undefined) { let at = pass; Memory.store(self.held, at.at(i)); pass = at; }
+            const b = `blocks.${i}.`;
+            const qkv = Rows.affine(
+                self.norm(x, `${b}norm1.`), self.w(`${b}attn.qkv.weight`), self.w(`${b}attn.qkv.bias`), -1
+            );
+            let att = x;
+            const g = gpu;
+            // attended runs the BF16 matrix-core attention, which exists only where hasMma holds (gfx11, NVIDIA): elsewhere
+            // the generic attention runs on the same tensors, as on the host.
+            if (g !== undefined && K.hasMma(g.kind, g.arch)) {
+                att = attended(g, qkv, c, s, self.heads, head);
+            } else {
+                const parts = qkv.reshape([rows, 3, self.heads, head]).permute([1, 2, 0, 3]);
+                const part = (j: i64): Tensor => parts.slice(0, j, j + 1).reshape([self.heads, rows, head]);
+                const [q1, k1, v1] = [turned(part(0)), turned(part(1)), part(2)]; const scale = 1.0 / sqrt(f64(head));
+                att = (g === undefined ? attend(q1, k1, v1, scale)
+                    : Attention.attention(q1, k1, v1, scale, false, 0.0, TensorRandom.key(0u))).permute(
+                    [1, 0, 2]
+                ).reshape(
+                    [rows, width]
+                );
+            }
+            x = TensorLazy.lazy(
+                x
+            ).add(
+                TensorLazy.lazy(Rows.affine(att, self.w(`${b}attn.proj.weight`), self.w(`${b}attn.proj.bias`), -1))
+            ).eval();
+            const up = TensorLazy.lazy(
+                Rows.affine(
+                    self.norm(x, `${b}norm2.`), self.w(`${b}mlp.linear_fc1.weight`), self.w(`${b}mlp.linear_fc1.bias`), -1
+                )
+            );
+            const u = (form.erf ? up.geluErf() : up.gelu()).eval();
+            x = TensorLazy.lazy(
+                x
+            ).add(
+                TensorLazy.lazy(Rows.affine(u, self.w(`${b}mlp.linear_fc2.weight`), self.w(`${b}mlp.linear_fc2.bias`), -1))
+            ).eval();
+            for (const d of range(0, self.deep.length)) {
+                if (self.deep[d] === i) { out.push(self.merged(x, `deepstack_merger_list.${d}.`, true)); }
+            }
+        }
+        // A norm after the blocks (PaddleOCR-VL's), before the merger's own.
+        if (self.named.has("post_norm.weight")) { x = self.norm(x, "post_norm."); }
+        // The class row is not merged: the patches' rows are.
+        const merged = self.merged(form.cls ? x.slice(0, 1, rows).contiguous() : x, "merger.", false);
+        // merged() already settled and copied the output rows to the host; re-enter this context if another task
+        // yielded.
+        const g = self.gpu;
+        if (g !== undefined) { g.enter(); }
+        return [merged].concat(out);
+    } finally { if (pass !== undefined) { let at = pass; at.end(); Memory.store(self.held, none); } }
+}
+/** The attention of a block on the BF16 matrix cores (Attention.attentionRows): qkv's rows ([n, 3 heads head] f32: q,
+ * k and v of each head) turned by `cos` and `sin` ([n, head / 2] on the GPU), to [n, heads head] f32. The cores take
+ * heads of a multiple of 16 values, so q, k and v get zeros up to `wide` (Qwen's 72 to 80), and q is sqrt(wide / head)
+ * times larger, as the kernel's scale is 1 / sqrt(wide). On f32 cores attention took 1.3 of a picture's 1.5 s (11/6). */
+function attended(g: Gpu, qkv: Tensor, cos: Tensor, sin: Tensor, heads: i64, head: i64): Tensor {
+    const n = qkv.shape[0]; const wide = (head + 15) / 16 * 16; const rows = qkv.cast(TensorCore.F32);
+    const packed = TensorCore.onDevice([n, 3 * heads * wide], g, g.bytes(2 * n * 3 * heads * wide)!, TensorCore.BF16);
+    const total = n * 3 * heads * wide;
+    g.launch(
+        g.compile(`vision pack ${heads} ${head} ${wide}`, (): Kernel => packKernel(heads, head, wide)),
+        (total + 255) / 256,
+        256,
+        [
+            packed.address(), rows.address(), cos.address(), sin.address(), u64(total),
+            u64(f32Bits(sqrt(f64(wide) / f64(head))))
+        ]
+    );
+    const o = TensorCore.onDevice([n, heads * wide], g, g.bytes(2 * n * heads * wide)!, TensorCore.BF16);
+    Attention.attentionRows(packed, heads, wide, false, 0, o);
+    const out = TensorCore.onDevice([n, heads * head], g, g.buffer(n * heads * head)!, TensorCore.F32);
+    const count = n * heads * head;
+    g.launch(
+        g.compile(`vision unpack ${heads} ${head} ${wide}`, (): Kernel => unpackKernel(heads, head, wide)),
+        (count + 255) / 256,
+        256,
+        [out.address(), o.address(), u64(count)]
+    );
+    return out;
+}
+/** Thread i: value i of the packed rows ([n, 3 heads wide] BF16), from row i / (3 heads wide) of qkv ([n, 3 heads head]
+ * f32): q and k turned by the row's cos and sin ([n, head / 2]; q also times `lift`), v as it is, zero past `head`. */
+function packKernel(heads: i64, head: i64, wide: i64): Kernel {
+    const half = head / 2;
+    let k = K.kernel("vision_pack", 256);
+    const out = k.buffer("out", K.E_BF16); const qkv = k.buffer("qkv", K.E_F32);
+    const cos = k.buffer("cos", K.E_F32); const sin = k.buffer("sin", K.E_F32);
+    const total = k.scalar("total"); const lift = k.bits(K.F32, k.to(K.I32, k.scalar("lift")));
+    const i = k.global();
+    k.when(k.lt(i, total));
+    const row = k.udiv(i, k.long(3 * heads * wide)); const rest = k.urem(i, k.long(3 * heads * wide));
+    const part = k.udiv(rest, k.long(heads * wide)); const at = k.urem(rest, k.long(heads * wide));
+    const h = k.udiv(at, k.long(wide)); const d0 = k.urem(at, k.long(wide));
+    const inside = k.lt(d0, k.long(head)); const d = k.select(inside, d0, k.long(0));
+    const base = k.add(
+        k.mul(row, k.long(3 * heads * head)), k.add(k.mul(part, k.long(heads * head)), k.mul(h, k.long(head)))
+    );
+    const first = k.lt(d, k.long(half));
+    const x = k.load(qkv, k.add(base, d));
+    const p = k.load(qkv, k.add(base, k.select(first, k.add(d, k.long(half)), k.sub(d, k.long(half)))));
+    const at2 = k.add(k.mul(row, k.long(half)), k.urem(d, k.long(half)));
+    const c = k.load(cos, at2); const s = k.load(sin, at2);
+    const turned = k.select(first, k.sub(k.mul(x, c), k.mul(p, s)), k.add(k.mul(x, c), k.mul(p, s)));
+    const y = k.select(
+        k.eq(part, k.long(2)), x, k.select(k.eq(part, k.long(0)), k.mul(turned, lift), turned)
+    );
+    k.store(out, i, k.select(inside, y, k.float(0.0)));
+    k.end();
+    return k;
+}
+/** Thread i: value i of the attention's rows ([n, heads head] f32) from the kernel's ([n, heads wide] BF16). */
+function unpackKernel(heads: i64, head: i64, wide: i64): Kernel {
+    let k = K.kernel("vision_unpack", 256);
+    const out = k.buffer("out", K.E_F32); const o = k.buffer("o", K.E_BF16);
+    const count = k.scalar("count");
+    const i = k.global();
+    k.when(k.lt(i, count));
+    const row = k.udiv(i, k.long(heads * head)); const at = k.urem(i, k.long(heads * head));
+    const h = k.udiv(at, k.long(head)); const d = k.urem(at, k.long(head));
+    k.store(out, i, k.load(o, k.add(k.mul(row, k.long(heads * wide)), k.add(k.mul(h, k.long(wide)), d))));
+    k.end();
+    return k;
+}
+/** The group of streamed linear `name` (loadVision): its block's, a deepstack merger's the block it reads, the last
+ * merger's the last block's. */
+function groupOf(name: string, deep: Vec<i64>, depth: i64): i64 {
+    if (name.startsWith("blocks.")) { return parseI64(name.split(".")[1]).valueOr(0); }
+    if (name.startsWith("deepstack_merger_list.")) { return deep[parseI64(name.split(".")[1]).valueOr(0)]; }
+    return depth - 1;
+}
+/** Weight `name` where the pass runs: a streamed linear from the group of the block the pass is in (Vision.held). */
+function Vision.w(self: Vision, name: string): Tensor {
+    const s = self.streams.get(name);
+    if (s === undefined) { return self.named.get(name)!; }
+    return Memory.load(self.held)[s[1]];
+}
+function Vision.norm(self: Vision, x: Tensor, prefix: string, eps: f64 = VISION_EPS): Tensor {
+    return Rows.layerNorm(x, self.w(`${prefix}weight`), self.w(`${prefix}bias`), eps)[0];
+}
+/** A merger's rows of x: each 2 x 2 patches' rows side by side (normed before when `after`, else each patch's row; no norm
+ * where it has none),
+ * then fc1, GELU (erf), fc2; f32 on the host. */
+function Vision.merged(self: Vision, x: Tensor, prefix: string, after: bool): Tensor {
+    const n = x.shape[0] / 4;
+    // A merger without a norm (Inkling 2's) reads the rows as they are.
+    const y = !self.named.has(`${prefix}norm.weight`) ? x.reshape([n, 4 * self.width]) : after ? self.norm(
+        x.reshape([n, 4 * self.width]), `${prefix}norm.`
+    ): self.norm(
+        x, `${prefix}norm.`, self.form.mergerEps
+    ).reshape(
+        [n, 4 * self.width]
+    );
+    const u = TensorLazy.lazy(
+        Rows.affine(y, self.w(`${prefix}linear_fc1.weight`), self.w(`${prefix}linear_fc1.bias`), -1)
+    ).geluErf().eval();
+    const out = Rows.affine(u, self.w(`${prefix}linear_fc2.weight`), self.w(`${prefix}linear_fc2.bias`), -1);
+    // The wait for the pass suspends this task only: a server's other requests run meanwhile.
+    const g = self.gpu; if (g !== undefined) { g.settle()!; }
+    return out.host();
+}
+
+/** A prompt as a language model with a vision tower reads it: its token ids, each with three rotary positions (`grid`:
+ * its index plus `shift`, which a picture's rows lower, as their grid is smaller than their count) and a `tag` of the
+ * caller's, and the pictures' rows (`visual`: the tower's rows at their places). */
+export type Stream = { ids: Vec<i64>; tags: Vec<i64>; grid: Vec<i64>; visual: Visual; shift: i64; };
+/** An empty stream whose pictures keep `deep` deepstack features each (Vision.seen). */
+export function stream(deep: i64): Stream {
+    let layers: Vec<Vec<f32>> = []; for (const _ of range(0, deep)) { layers.push([]); }
+    return { ids: [], tags: [], grid: [], visual: { rows: [], embeds: [], deep: layers, grid: [] }, shift: 0 };
+}
+/** Token `t` of `tag`, at its index on all three rotary axes. */
+export function Stream.token(self: mut Stream, t: i64, tag: i64): void {
+    const r = self.ids.length + self.shift;
+    self.ids.push(t);
+    self.tags.push(tag);
+    self.grid.push(r);
+    self.grid.push(r);
+    self.grid.push(r);
+}
+/** The tokens `tokens` of `tag`. */
+export function Stream.words(self: mut Stream, tokens: Vec<i64>, tag: i64): void {
+    for (const t of tokens) { self.token(t, tag); }
+}
+/** Deferred per-picture embeddings, deepstack features, and row keys collected before one exact-size join. */
+type VisualParts = { embeds: Vec<Vec<f32>>; deep: Vec<Vec<Vec<f32>>>; keys: Vec<Vec<i64>>; };
+function visualParts(deep: i64): VisualParts {
+    let layers: Vec<Vec<Vec<f32>>> = [];
+    for (const _ of range(0, deep)) { layers.push([]); }
+    return { embeds: [], deep: layers, keys: [] };
+}
+/** Joins f32 slices in one exact-capacity allocation, off the stepping thread when large (>= 1 MiB). */
+function joinFloats(parts: Vec<Vec<f32>>): Vec<f32> {
+    if (parts.length === 0) { return []; }
+    if (parts.length === 1) { return parts[0]; }
+    let total: i64 = 0; for (const p of parts) { total += p.length; }
+    const count = total;
+    const copy = (): Vec<f32> => {
+        let out = Vec.withCapacity<f32>(count);
+        for (const p of parts) { for (const v of p) { out.push(v); } }
+        return out;
+    };
+    if (count < 262_144) { return copy(); }
+    try { return Task.blocking(copy); } catch { return copy(); }
+}
+/** Joins i64 slices in one exact-capacity allocation. */
+function joinInts(parts: Vec<Vec<i64>>): Vec<i64> {
+    if (parts.length === 0) { return []; }
+    if (parts.length === 1) { return parts[0]; }
+    let total: i64 = 0; for (const p of parts) { total += p.length; }
+    let out = Vec.withCapacity<i64>(total);
+    for (const p of parts) { for (const v of p) { out.push(v); } }
+    return out;
+}
+/** Appends all collected visual parts into `self.visual` in one pass per buffer (zero copy for a single picture). */
+function flushParts(self: mut Stream, parts: VisualParts): void {
+    if (parts.embeds.length === 0) { return; }
+    const curEmbeds = self.visual.embeds; self.visual.embeds = [];
+    self.visual.embeds = curEmbeds.length === 0 ? joinFloats(parts.embeds) : joinFloats([curEmbeds].concat(parts.embeds));
+    const curKeys = self.visual.keys ?? []; self.visual.keys = undefined;
+    self.visual.keys = curKeys.length === 0 ? joinInts(parts.keys) : joinInts([curKeys].concat(parts.keys));
+    for (const j of range(0, self.visual.deep.length)) {
+        const curDeep = self.visual.deep[j]; self.visual.deep[j] = [];
+        self.visual.deep[j] = curDeep.length === 0
+            ? joinFloats(parts.deep[j])
+            : joinFloats([curDeep].concat(parts.deep[j]));
+    }
+}
+/** Shared implementation of Stream.picture: appends tokens/grid to `self` and collects raw slices into `parts`. */
+function Stream.pictureInto(
+    self: mut Stream, vision: Vision, picture: Tensor, start: i64, pad: i64, end: i64, later: Vec<Tensor>,
+    blank: bool, key: string, parts: mut VisualParts
+): void {
+    const unit = vision.unit(); const w = picture.shape[2]; const columns = w / unit;
+    let seen: Vec<Tensor> = []; let rowKeys: Vec<i64> = [];
+    if (!blank) {
+        const before = vision.kept(key);
+        if (before !== undefined) {
+            seen = before.rows; rowKeys = before.keys;
+        } else {
+            seen = vision.seen(picture, later);
+            rowKeys = keysOf(seen[0]);
+            vision.keep(key, seen, rowKeys);
+        }
+    }
+    const m = blank ? picture.shape[1] / unit * columns : seen[0].shape[0];
+    self.token(start, 0);
+    const first = self.ids.length;
+    for (const k of range(0, m)) {
+        self.ids.push(pad); self.tags.push(0); self.visual.rows.push(first + k);
+        self.grid.push(first + self.shift);
+        self.grid.push(first + self.shift + k / columns);
+        self.grid.push(first + self.shift + k % columns);
+    }
+    if (!blank) {
+        parts.embeds.push(seen[0].flat());
+        parts.keys.push(rowKeys);
+        for (const j of range(0, self.visual.deep.length)) { parts.deep[j].push(seen[1 + j].flat()); }
+    }
+    self.shift += Math.maxI64(picture.shape[1] / unit, columns) - m;
+    self.token(end, 0);
+}
+/** Picture ([3, h, w] f32 in [0, 1] on the host, h and w multiples of Vision.unit) as `vision` reads it: the token `start`, a
+ * `pad` token for each row of the tower's merged rows (on the rotary positions of its grid), then `end`. A video's pair of
+ * frames is `picture` and `later` (one frame; the tower's temporal patch of two). `blank`: the rows without the tower's
+ * pass and their embeddings, for a stream whose pictures' rows an engine holds already (Engine.resume). With `key` (Shown.key)
+ * the rows kept under it are taken, or the tower's rows are kept under it (Vision.kept). */
+export function Stream.picture(
+    self: mut Stream, vision: Vision, picture: Tensor, start: i64, pad: i64, end: i64, later: Vec<Tensor> = [],
+    blank: bool = false, key: string = ""
+): void {
+    let parts = visualParts(self.visual.deep.length);
+    self.pictureInto(vision, picture, start, pad, end, later, blank, key, parts);
+    flushParts(self, parts);
+}
+/** Shared implementation of Stream.video collecting all frame pairs into `parts` before one join. */
+function Stream.videoInto(
+    self: mut Stream, vision: Vision, tok: Tokenizer, clip: Tensor, times: Vec<f64>,
+    start: i64, pad: i64, end: i64, tag: i64, blank: bool, parts: mut VisualParts
+): bool throws string {
+    const frames = clip.shape[0]; const h = clip.shape[2]; const w = clip.shape[3];
+    if (h % vision.unit() !== 0 || w % vision.unit() !== 0) {
+        throw `a video of ${w} x ${h}: the vision tower reads multiples of ${vision.unit()}`;
+    }
+    if (times.length !== frames) { throw `a video of ${frames} frames and ${times.length} times`; }
+    for (let at: i64 = 0; at < frames; at += 2) {
+        const next = at + 1 < frames ? at + 1 : at;
+        self.words(tok.tokens(`<${oneDecimal((times[at] + times[next]) / 2.0)} seconds>`), tag);
+        self.pictureInto(
+            vision,
+            clip.slice(0, at, at + 1).reshape([3, h, w]),
+            start, pad, end,
+            [clip.slice(0, next, next + 1).reshape([3, h, w])],
+            blank, "", parts
+        );
+    }
+    return true;
+}
+/** A video ([n, 3, h, w] f32 in [0, 1] on the host, h and w multiples of Vision.unit; `times`: each frame's second) as Qwen3-VL
+ * reads it: its frames in pairs (the last repeated when n is odd), each pair the text "<t seconds>" (`tok`'s tokens, of
+ * `tag`; t the second of its middle) and then the pair as Stream.picture shows it. */
+export function Stream.video(
+    self: mut Stream,
+    vision: Vision,
+    tok: Tokenizer,
+    clip: Tensor,
+    times: Vec<f64>,
+    start: i64,
+    pad: i64,
+    end: i64,
+    tag: i64,
+    blank: bool = false
+): bool throws string {
+    let parts = visualParts(self.visual.deep.length);
+    self.videoInto(vision, tok, clip, times, start, pad, end, tag, blank, parts);
+    flushParts(self, parts);
+    return true;
+}
+/** `t` seconds to one decimal place, a tie to the even digit (Python's "{t:.1f}"). */
+function oneDecimal(t: f64): string {
+    const scaled = t * 10.0; let whole = i64(scaled); const rest = scaled - f64(whole);
+    if (rest > 0.5 || rest === 0.5 && whole % 2 === 1) { whole += 1; }
+    return `${whole / 10}.${whole % 10}`;
+}
+/** The pictures' rows that fall in tokens `at` to `end`, as the step over them takes them (rows `dim` wide), or none
+ * when there are no pictures. */
+export function Stream.part(self: Stream, at: i64, end: i64, dim: i64): Option<Visual> {
+    if (self.visual.rows.length === 0) { return undefined; }
+    return visualPart(self.visual, self.grid, at, end, dim);
+}
+/** The rows of `v` (rows of a prompt; `grid` its rotary positions) in rows `at` to `end`, numbered from `at`. */
+export function visualPart(v: Visual, grid: Vec<i64>, at: i64, end: i64, dim: i64): Visual {
+    // v.rows ascend, so the rows in [at, end) are one run of them: their embeddings are one slice each. An element
+    // loop here held the serving thread for 100-300 ms on each step of a prompt with pictures (11/09).
+    let first: i64 = 0; while (first < v.rows.length && v.rows[first] < at) { first += 1; }
+    let last = first; while (last < v.rows.length && v.rows[last] < end) { last += 1; }
+    const g = grid.length;
+    return {
+        rows: v.rows.slice(first, last).map(r => r - at),
+        embeds: v.embeds.slice(first * dim, last * dim),
+        deep: v.deep.map(d => d.slice(first * dim, last * dim)),
+        grid: grid.slice(Math.minI64(3 * at, g), Math.minI64(3 * end, g))
+    };
+}
+/** The size [w, h] at which Qwen's processors show a picture of `width` x `height` (smart_resize): each side a multiple
+ * of 32 (2 x 2 patches of 16), the area from `least` to `most` pixels, the aspect kept as near as they allow. */
+export function visionSize(width: i64, height: i64, least: i64, most: i64, unit: i64 = 32): Vec<i64> {
+    const f = f64(unit); const w0 = f64(width); const h0 = f64(height);
+    let w = Math.maxI64(unit, i64(Math.round(w0 / f)) * unit);
+    let h = Math.maxI64(unit, i64(Math.round(h0 / f)) * unit);
+    if (w * h > most) {
+        const beta = sqrt(w0 * h0 / f64(most));
+        w = Math.maxI64(unit, i64(Math.floor(w0 / beta / f)) * unit);
+        h = Math.maxI64(unit, i64(Math.floor(h0 / beta / f)) * unit);
+    } else if (w * h < least) {
+        const beta = sqrt(f64(least) / (w0 * h0));
+        w = i64(Math.ceil(w0 * beta / f)) * unit; h = i64(Math.ceil(h0 * beta / f)) * unit;
+    }
+    return [w, h];
+}
+/** The most pixels of a picture a chat shows (1024 x 1024: 1024 rows of the language model). */
+export const PICTURE_PIXELS: i64 = 1_048_576;
+/** Where a message's text shows a picture or a video (in turn with `shown`): its template writes each as the model's
+ * markers (Model.chatTokens renders the text as parts). Private-use characters, which no chat text holds. */
+export const PICTURE_PART = "\uE000"; export const VIDEO_PART = "\uE001";
+/** What the driver may keep of the card after passes over pictures: a picture of another size compiles and tunes its
+ * kernels on its first pass, and the driver grows their local memory. An engine keeps this much free past Vision.peak
+ * (with the peak alone a picture ended the server, 11/7). */
+export const PICTURE_SLACK: i64 = 512 << 20;
+/** The device bytes a pass over a picture of PICTURE_PIXELS takes from the driver (Gpu.taken), measured with a blank
+ * one; 0 on the host. Its live bytes (Gpu.peak) were less where each block is the driver's: pooled blocks are up to
+ * twice the size asked, and a reserve of those alone ended the server on a 1024 x 1024 picture (11/6). With virtual
+ * memory (CUDA) the pass carves its blocks from the free parts of chunks taken before it, so the driver gives less than
+ * it holds (a 12 MB pass took nothing new): the most it held live is the bound there. A video's pass (a pair of frames
+ * of at most 200,704 pixels) takes less. */
+export function Vision.peak(self: Vision): i64 {
+    const g = self.gpu;
+    if (g === undefined) { return 0; }
+    const unit = self.unit(); const side = (1024 + unit - 1) / unit * unit;
+    g.trim(); const before = g.taken(); g.resetPeak(); const live = g.used();
+    let rows: Vec<Tensor> = [];
+    try { rows = self.seen(TensorCore.fromData([3, side, side], new Array(3 * side * side).fill(0.0))); } catch { return 0; }
+    assert(rows.length > 0);
+    const peak = Math.maxI64(g.taken() - before, g.peak() - live);
+    g.trim();
+    return peak;
+}
+/** The rows of a picture seen before (Vision.seen's), their precomputed row keys, and the bytes they take. */
+type Kept = { key: string; rows: Vec<Tensor>; keys: Vec<i64>; bytes: i64; };
+/** The row keys (rowKey) of a picture's embeddings ([rows, dim] f32 on the host), computed off the stepping thread. */
+function keysOf(t: Tensor): Vec<i64> {
+    const rows = t.shape[0]; const dim = t.shape[1]; const flat = t.flat();
+    const compute = (): Vec<i64> => {
+        let out: Vec<i64> = [];
+        for (const k of range(0, rows)) { out.push(rowKey(flat, k * dim, dim)); }
+        return out;
+    };
+    if (rows * dim < 65_536) { return compute(); }
+    try { return Task.blocking(compute); } catch { return compute(); }
+}
+/** Minimum and maximum host-RAM bytes retained for Vision.kept LRU row cache (scaled to container headroom). */
+const KEPT_MIN_BYTES: i64 = 64 << 20;
+const KEPT_MAX_BYTES: i64 = 512 << 20;
+function keptBudget(): i64 {
+    let cap = KEPT_MAX_BYTES;
+    const limit = Memory.limitBytes();
+    if (limit > 0) { cap = Math.minI64(cap, limit / 64); }
+    const room = Memory.roomBytes();
+    if (room > 0) { cap = Math.minI64(cap, room / 16); }
+    return Math.maxI64(KEPT_MIN_BYTES, cap);
+}
+/** Whether the rows of the picture `key` are kept. */
+function Vision.keeps(self: Vision, key: string): bool {
+    return key !== "" && Memory.load(self.kept).some(k => k.key === key);
+}
+/** Whether every picture in `keys` is kept (none empty, so videos never match), promoting them so they stay kept. */
+export function Vision.allKept(self: Vision, keys: Vec<string>): bool {
+    if (keys.length === 0 || keys.some(k => k === "")) { return false; }
+    let all = Memory.load(self.kept);
+    for (const key of keys) { if (!all.some(k => k.key === key)) { return false; } }
+    let rest: Vec<Kept> = []; let matched: Vec<Kept> = [];
+    for (const k of all) {
+        if (keys.includes(k.key)) { matched.push(k); } else { rest.push(k); }
+    }
+    Memory.store(self.kept, rest.concat(matched));
+    return true;
+}
+/** The rows and keys of the picture `key` when they are kept, now the last to leave. A chat shows all its pictures
+ * again on each turn: the tower read each one again, one picture at a time for all chats (20 pictures took 30 to 90 s
+ * a turn, and a chat with one new picture waited behind them). The rows are the same values, so their keys are too
+ * (Engine.add), and a slot takes the keys and values of the earlier turn. */
+function Vision.kept(self: Vision, key: string): Option<Kept> {
+    if (key === "") { return undefined; }
+    let all = Memory.load(self.kept);
+    for (const i of range(0, all.length)) {
+        if (all[i].key !== key) { continue; }
+        const found = all[i];
+        if (i + 1 < all.length) { all.splice(i, 1); all.push(found); Memory.store(self.kept, all); }
+        return found;
+    }
+    return undefined;
+}
+/** Keeps `rows` and `keys` of the picture `key`; the pictures shown longest ago leave past keptBudget(). */
+function Vision.keep(self: Vision, key: string, rows: Vec<Tensor>, keys: Vec<i64>): void {
+    if (key === "") { return; }
+    let bytes: i64 = 0; for (const r of rows) { bytes += 4 * r.size(); }
+    let all = Memory.load(self.kept).filter(k => k.key !== key);
+    all.push({ key: key, rows: rows, keys: keys, bytes: bytes });
+    const budget = keptBudget();
+    let total: i64 = 0; for (const k of all) { total += k.bytes; }
+    while (all.length > 1 && total > budget) { total -= all[0].bytes; all.splice(0, 1); }
+    Memory.store(self.kept, all);
+}
+/** A chat's pass in the tower's turns (Vision.turn): its number, the pictures it has left, and whether its picture is
+ * in the tower now. */
+type Turn = { pass: i64; left: i64; seeing: bool; };
+/** Ends pass `pass`'s picture in the tower, then waits until the tower is free and `pass` (with `left` pictures still
+ * to see) is the waiting pass of the fewest pictures left (then the oldest). The tower sees one picture at a time, and
+ * a chat with few pictures waits for at most one of a long one's, not for all of them. `left` 0 leaves the turns. */
+function Vision.turn(self: Vision, pass: i64, left: i64): void {
+    let turns = Memory.load(self.turns).filter(t => t.pass !== pass);
+    if (left > 0) { turns.push({ pass: pass, left: left, seeing: false }); }
+    Memory.store(self.turns, turns);
+    if (left === 0) { return; }
+    while (true) {
+        const all = Memory.load(self.turns);
+        let first = all[0];
+        for (const t of all) {
+            if (t.left < first.left || (t.left === first.left && t.pass < first.pass)) { first = t; }
+        }
+        if (first.pass === pass && !all.some(t => t.seeing)) {
+            Memory.store(self.turns, all.map(t => t.pass === pass ? { pass: pass, left: left, seeing: true } : t));
+            return;
+        }
+        stepAside(self);
+    }
+}
+/** What a chat shows (Vision.chat): a picture ([3, h, w] f32 in [0, 1] on the host, h and w multiples of Vision.unit), or a
+ * video's frames ([n, 3, h, w]) with each frame's second in `times`. `key` names a picture's pixels ("": no name; a digest of
+ * the file and the size shown): the rows of a picture with a key are kept, and the same key takes them again (Vision.kept). */
+export type Shown = { picture: Tensor; times: Vec<f64>; key: string; };
+/** A chat's prompt with what it shows (Vision.chat): its tokens, mark and head, and the Visual of the whole prompt
+ * (Request.visual). */
+export type Seen = { chat: ChatTokens; visual: Visual; };
+/** The prompt `chat` (Model.chatTokens) with what it shows: in its text each picture is the markers its template writes
+ * (VisionForm: start, pad, end; Qwen's "<|vision_start|><|image_pad|><|vision_end|>") and each video the start, the
+ * video pad and the end, in the order of `shown`; each becomes the tower's rows (Stream.picture, Stream.video), and the mark and head move past the
+ * rows before them. With `pass` (a number no other pass has, at least 0), each picture waits its turn (Vision.turn)
+ * among the other passes. */
+export function Vision.chat(
+    self: Vision, tok: Tokenizer, chat: ChatTokens, shown: Vec<Shown>, pass: i64 = -1
+): Seen throws string {
+    try { return self.seenChat(tok, chat, shown, pass); } finally { if (pass >= 0) { self.turn(pass, 0); } }
+}
+/** Leaves pass `pass` (Vision.chat) after it ended with a fault, which runs no `finally`: its turn stayed in the tower,
+ * and every later picture waited for it until a restart (vok issue 7). */
+export function Vision.faulted(self: Vision, pass: i64): void {
+    self.turn(pass, 0);
+    const none: Vec<Tensor> = []; Memory.store(self.held, none);
+}
+function Vision.seenChat(
+    self0: Vision, tok: Tokenizer, chat: ChatTokens, shown: Vec<Shown>, pass: i64
+): Seen throws string {
+    const self = shown.length > 0 ? self0.ready() : self0;
+    const f = self.form; const unit = self.unit();
+    const start = tok.tokens(f.start); const image = tok.tokens(f.pad); const end = tok.tokens(f.end);
+    // A tower without videos has no video pad: -1 matches no token.
+    const video = f.video === "" ? [-1] : tok.tokens(f.video);
+    if (start.length !== 1 || image.length !== 1 || video.length !== 1 || end.length !== 1) {
+        throw `the tokenizer has no vision markers (${f.start}, ${f.pad}, ${f.end})`;
+    }
+    let s = stream(self.deep.length); let parts = visualParts(self.deep.length);
+    let used: i64 = 0; let mark = chat.mark; let head = chat.head;
+    const t = chat.tokens; let i: i64 = 0;
+    while (i < t.length) {
+        const marker = i + 2 < t.length
+            && t[i] === start[0]
+            && (t[i + 1] === image[0] || t[i + 1] === video[0])
+            && t[i + 2] === end[0];
+        if (!marker) { s.token(t[i], 0); i += 1; continue; }
+        if (used >= shown.length) {
+            throw `the chat shows more than its ${shown.length} pictures and videos`;
+        }
+        // A picture seen before takes no turn in the tower, but yields between pictures so chats step on.
+        if (pass >= 0) {
+            if (!self.keeps(shown[used].key)) { self.turn(pass, shown.length - used); }
+            else if (used > 0) { stepAside(self); }
+        }
+        const before = s.ids.length; const x = shown[used]; used += 1;
+        if (t[i + 1] === video[0]) {
+            if (x.picture.shape.length !== 4) {
+                throw `item ${used} is a picture where the chat shows a video`;
+            }
+            s.videoInto(self, tok, x.picture, x.times, start[0], video[0], end[0], 0, false, parts);
+        } else {
+            if (x.picture.shape.length !== 3 || x.picture.shape[1] % unit !== 0 || x.picture.shape[2] % unit !== 0) {
+                throw `item ${used}: a picture is [3, h, w], h and w multiples of ${unit}`;
+            }
+            s.pictureInto(self, x.picture, start[0], image[0], end[0], [], false, x.key, parts);
+        }
+        const grown = s.ids.length - before - 3;
+        if (chat.mark > i) { mark += grown; }
+        if (chat.head > i) { head += grown; }
+        i += 3;
+        if (self.gpu !== undefined) { self.gpu!.trim(); }
+    }
+    if (used < shown.length) { throw `the chat shows ${used} of its ${shown.length} pictures and videos`; }
+    flushParts(s, parts);
+    let v = s.visual; v.grid = s.grid;
+    return { chat: { tokens: s.ids, mark: mark, head: head }, visual: v };
+}

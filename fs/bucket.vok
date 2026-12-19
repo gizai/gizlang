@@ -1,0 +1,438 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// An S3-compatible bucket of another provider (AWS S3, R2, MinIO, another VokFS gateway) as a Disk: the store keeps
+// its chunk files there as it keeps them in a folder (diskOf), and nothing above the Disk knows which one it has.
+// Each file is one object under PREFIX. A read open pins the object's ETag, so a later put fails its reads
+// (STALE_RESOURCE) rather than mixing two versions; a write open holds the file in memory and puts it whole at sync
+// or close, so a file written here is at most WRITE_LIMIT bytes (the store's chunk files are far smaller) and a bigger
+// one goes through replaceRange, a multipart upload. A put is durable when it returns, so Disk.sync has nothing to do.
+// Requests are signed with SigV4 (the canonical form is storage/s3.vok's, the one owner of it) and carry the SHA-256 of
+// their body, so plain HTTP to a local endpoint is accepted too.
+import { IoError, osError, WRITE, CREATE, TRUNCATE, NOT_FOUND, IO_FAILURE, INVALID_ARGUMENT, DENIED, STALE_RESOURCE
+} from "vok/system";
+import * as Http from "vok/http";
+import * as Html from "vok/html";
+import * as Tls from "vok/tls";
+import * as Crypto from "vok/crypto";
+import * as Task from "vok/task";
+import * as Text from "vok/text";
+import * as Time from "vok/time";
+import {
+    Disk, File, Entries, readParts, heldOpen, heldSource, Keeper, WRITE_LIMIT, TOO_BIG, copyLink
+} from "@vok/storage/disk";
+import * as S3 from "@vok/storage/s3";
+
+/** The bytes of one request body or ranged read: one multipart part, under vok/http's MOST_BODY. */
+export const PART_BYTES: i64 = 8388608;
+/** How long a request waits for the head of its answer (a request on a kept connection that went stale waits again on a
+ * new one): an endpoint that takes requests and never answers fails them, as one that is down does, and the node goes
+ * on with the next. A storage client waits 5 s for its node (Protocol.CLIENT_TIMEOUT_MS). */
+const WAIT_MS: i64 = 4000;
+const LISTED: i64 = 1000000;
+
+/** The objects of BUCKET whose keys begin with PREFIX, as files named by the rest of the key, at HOST. VIRTUAL addresses
+ * the bucket as a host name (BUCKET.host, as AWS asks of new buckets), else as the first path segment. */
+export type Bucket = { prefix: string; virtual: bool; bucket: string; host: string; calls: Task.Channel<Call>; };
+/** Where a Bucket's requests go: the endpoint ORIGIN, signed with ACCESS and SECRET for REGION. */
+type Endpoint = { origin: Http.Origin; region: string; access: string; secret: bytes; };
+/** One request of a Bucket to its thread (bucketThread), and the answer it waits for on REPLY. */
+type Call = { method: string; target: string; extra: Vec<Http.Header>; body: bytes; reply: Task.Channel<Answer>; };
+/** The answer to a Call: the response, or the I/O error code (CODE < 0). */
+type Answer = { code: i64; status: i64; headers: Vec<Http.Header>; body: bytes; };
+/** The requests in flight at once on a Bucket's thread: each waits on a connection of its own. */
+const CALLERS: i64 = 16;
+/** The bucket BUCKET of the endpoint ENDPOINT (an http or https URL with no path) in REGION, signed with ACCESS and
+ * SECRET. Its requests go to a thread of its own (bucketThread), which signs them and keeps its connections: a Bucket
+ * holds no Ref, so a Disk that is one crosses Task.thread (Table.analyzeAside sends a table image there, its Disks with
+ * it) and works there. A Bucket that held its pool made every program that reaches both refuse to build (E_EFFECT,
+ * 10/27). Close ends the thread. */
+export function bucketDisk(
+    endpoint: string,
+    region: string,
+    bucket: string,
+    prefix: string,
+    access: string,
+    secret: bytes,
+    virtual: bool
+): Bucket throws string {
+    const url = Http.url(endpoint);
+    if (url === undefined || url.target !== "/") { throw "bucket endpoint is not an http(s) URL with no path"; }
+    if (bucket.byteLength < 3 || bucket.includes("/") || region.byteLength < 1 || access.byteLength < 1) {
+        throw "bucket, region or access key is missing";
+    }
+    if (prefix.startsWith("/") || (prefix.byteLength > 0 && !prefix.endsWith("/"))) {
+        throw "bucket prefix is a folder: no leading slash, a trailing one";
+    }
+    let origin = url.origin(); if (virtual) { origin.host = `${bucket}.${origin.host}`; }
+    const calls = Task.crossing<Call>(CALLERS);
+    bucketThread(calls, { origin, region, access, secret });
+    return { prefix, virtual, bucket, host: origin.host, calls };
+}
+
+/** True when DISK (an entry of node start --disks) names a bucket: an http(s) URL. */
+export function isBucket(disk: string): bool { return disk.startsWith("https://") || disk.startsWith("http://"); }
+/** The bucket of URL, ENDPOINT/BUCKET[/PREFIX], with the credentials of the environment: VOK_STORAGE_BUCKET_ACCESS and
+ * VOK_STORAGE_BUCKET_SECRET, VOK_STORAGE_BUCKET_REGION (us-east-1 when unset) and VOK_STORAGE_BUCKET_VIRTUAL=1 for
+ * virtual-host addressing. The secret never goes on a command line. */
+export function bucketAt(url: string): Bucket throws string {
+    const parsed = Http.url(url); if (parsed === undefined) { throw "bucket URL is not an http(s) URL"; }
+    const target = parsed.target.withoutPrefix("/");
+    const slash = target.byteIndexOf("/");
+    let bucket = target; let prefix = "";
+    if (slash >= 0) { bucket = target.byteSlice(0, slash); prefix = target.byteSlice(slash + 1, target.byteLength); }
+    if (prefix.byteLength > 0 && !prefix.endsWith("/")) { prefix += "/"; }
+    const access = sys.environment("VOK_STORAGE_BUCKET_ACCESS") ?? "";
+    const secret = sys.environment("VOK_STORAGE_BUCKET_SECRET") ?? "";
+    if (access.byteLength === 0 || secret.byteLength === 0) {
+        throw "a bucket needs VOK_STORAGE_BUCKET_ACCESS and VOK_STORAGE_BUCKET_SECRET";
+    }
+    const region = sys.environment("VOK_STORAGE_BUCKET_REGION") ?? "us-east-1";
+    const endpoint = (
+        { secure: parsed.secure, host: parsed.host, port: parsed.port, target: "/" } satisfies Http.Url
+    ).text();
+    return bucketDisk(
+        endpoint,
+        region,
+        bucket,
+        prefix,
+        access,
+        utf8(secret),
+        sys.environment("VOK_STORAGE_BUCKET_VIRTUAL") === "1"
+    );
+}
+
+type Reader = { disk: Bucket; key: string; etag: string; size: i64; };
+type Cursor = { disk: Bucket; prefix: string; token: Task.Cell<string>; done: Task.Atomic; };
+type Listed = { names: Vec<string>; next: string; };
+
+function Bucket.key(self: Bucket, path: string): string { return self.prefix + path; }
+/** The request target of KEY ("" for the bucket) with QUERY, a list of name=value pairs already encoded. */
+function Bucket.target(self: Bucket, key: string, query: string): string {
+    let segments: Vec<string> = []; for (const segment of key.split("/")) { segments.push(Http.encode(segment)); }
+    let path = `/${segments.join("/")}`; if (key.byteLength === 0) { path = "/"; }
+    if (!self.virtual) { path = `/${self.bucket}${path}`; if (key.byteLength === 0) { path = `/${self.bucket}`; } }
+    if (query.byteLength > 0) { return `${path}?${query}`; }
+    return path;
+}
+/** The thread of a Bucket: CALLERS tasks answer its calls, each signed with SigV4 and sent on the kept connections of
+ * the thread (a reused HTTPS one does no new handshake: a connection for each request cost one to each chunk read),
+ * until the calls close. */
+function bucketThread(calls: Task.Channel<Call>, endpoint: Endpoint): void {
+    Task.thread((): i64 => {
+        const pool = Tls.pool(Http.poolDefaults());
+        let callers: Vec<Task.Task<i64>> = [];
+        for (const i of range(0, CALLERS)) {
+            callers.push(Task.spawn((): i64 => {
+                while (true) {
+                    const call = Task.receive(calls);
+                    if (call === undefined) {
+                        return 0;
+                    } else {
+                        Task.send(call.reply, answered(pool, endpoint, call));
+                    }
+                }
+            }));
+        }
+        for (const caller of callers) { Task.ended(caller); }
+        pool.dispose();
+        return 0;
+    });
+}
+function answered(pool: Http.Pool, endpoint: Endpoint, call: Call): Answer {
+    const none: Vec<Http.Header> = [];
+    const now = sys.time();
+    let request: Http.Request = { method: call.method, path: call.target, headers: call.extra, body: call.body };
+    try {
+        request = S3.signedRequest(
+            request, endpoint.origin.authority(), Crypto.sha256(call.body), endpoint.access, endpoint.secret, endpoint.region, now
+        );
+    } catch {
+        return { code: INVALID_ARGUMENT, status: 0, headers: none, body: b"" };
+    }
+    // The head of each answer comes within WAIT_MS: an endpoint that takes the request and never answers fails it.
+    let incoming: Http.Incoming;
+    try {
+        incoming = pool.openAs(
+            endpoint.origin,
+            endpoint.origin.authority(),
+            request,
+            WAIT_MS
+        );
+    } catch { return { code: IO_FAILURE, status: 0, headers: none, body: b"" }; } let opened = incoming;
+    try {
+        const response = opened.whole();
+        return { code: 0, status: response.status, headers: response.headers, body: response.body };
+    } catch {
+        return { code: IO_FAILURE, status: 0, headers: none, body: b"" };
+    }
+}
+/** METHOD on KEY with QUERY, by the Bucket's thread. */
+function Bucket.send(
+    self: Bucket, method: string, key: string, query: string, extra: Vec<Http.Header>, body: bytes
+): Http.Response throws IoError {
+    if (body.length > PART_BYTES) { throw osError(TOO_BIG); }
+    const reply = Task.crossing<Answer>(1);
+    if (!Task.send(self.calls, { method, target: self.target(key, query), extra, body, reply })) {
+        throw osError(IO_FAILURE);
+    }
+    const answer = Task.receive(reply);
+    if (answer === undefined) { throw osError(IO_FAILURE); } else {
+        if (answer.code < 0) { throw osError(answer.code); }
+        return { status: answer.status, headers: answer.headers, body: answer.body };
+    }
+}
+/** Ends the Bucket's thread once its requests in flight are answered; later requests fail. */
+export function Bucket.dispose(self: Bucket): void { Task.close(self.calls); }
+/** The I/O error of an S3 status: 404 is NOT_FOUND, 403 DENIED, 412 (the pinned ETag is gone) STALE_RESOURCE. */
+function failure(status: i64): IoError {
+    if (status === 404) { return osError(NOT_FOUND); }
+    if (status === 403) { return osError(DENIED); }
+    if (status === 412) { return osError(STALE_RESOURCE); }
+    return osError(IO_FAILURE);
+}
+function expect(response: Http.Response): Http.Response throws IoError {
+    if (response.status >= 200 && response.status < 300) { return response; }
+    throw failure(response.status);
+}
+function number(text: string): i64 throws IoError {
+    const matched = Text.parseI64(text).option();
+    if (matched !== undefined) { const n = matched; if (n >= 0) { return n; } } throw osError(IO_FAILURE);
+}
+/** TEXT as the text of an XML element. Quotes stay: only an attribute's value escapes them. */
+function xmlEscape(text: string): string { return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"); }
+/** The raw inner XML of the elements TAG in XML, in order. */
+function elements(xml: string, tag: string): Vec<string> {
+    let out: Vec<string> = []; let rest = xml; const open = `<${tag}>`; const close = `</${tag}>`;
+    while (true) {
+        const at = rest.byteIndexOf(open); if (at < 0) { break; }
+        const after = rest.byteSlice(at + open.byteLength, rest.byteLength);
+        const end = after.byteIndexOf(close); if (end < 0) { break; }
+        out.push(after.byteSlice(0, end));
+        rest = after.byteSlice(end + close.byteLength, after.byteLength);
+    }
+    return out;
+}
+/** The XML-entity-decoded texts of the leaf elements TAG in XML, in order. */
+function elementTexts(xml: string, tag: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const raw of elements(xml, tag)) { out.push(Html.unescape(raw)); }
+    return out;
+}
+function header(response: Http.Response, name: string): string { return Http.header(response.headers, name) ?? ""; }
+
+/** The size and ETag of PATH's object. */
+function Bucket.head(self: Bucket, key: string): Reader throws IoError {
+    const response = expect(self.send("HEAD", key, "", [], b""));
+    const etag = header(response, "etag"); if (etag.byteLength === 0) { throw osError(IO_FAILURE); }
+    return { disk: self, key, etag, size: number(header(response, "content-length")) };
+}
+/** COUNT bytes of KEY from OFFSET; with ETAG, only from that version. */
+function Bucket.range(self: Bucket, key: string, etag: string, offset: i64, count: i64): bytes throws IoError {
+    let headers = [({ name: "range", value: `bytes=${offset}-${offset + count - 1}` } satisfies Http.Header)];
+    if (etag.byteLength > 0) { headers.push({ name: "if-match", value: etag }); }
+    const response = expect(self.send("GET", key, "", headers, b""));
+    if (response.body.length > count) { throw osError(IO_FAILURE); }
+    return response.body;
+}
+function Bucket.put(self: Bucket, key: string, data: bytes): i64 throws IoError {
+    if (data.length > PART_BYTES) {
+        const disk: Keeper = self; return self.upload(key, heldSource(disk, key, data), 0, data.length);
+    }
+    expect(self.send("PUT", key, "", [{ name: "content-type", value: "application/octet-stream" }], data));
+    return data.length;
+}
+/** LENGTH bytes of SOURCE from START as KEY, by a multipart upload of PART_BYTES parts; a failed one is aborted. */
+function Bucket.upload(self: Bucket, key: string, source: File, start: i64, length: i64): i64 throws IoError {
+    const begun = expect(self.send("POST", key, "uploads=", [], b""));
+    const ids = elementTexts(string(begun.body), "UploadId");
+    if (ids.length !== 1) { throw osError(IO_FAILURE); }
+    const id = ids[0]; const upload = `uploadId=${Http.encode(id)}`;
+    let list = "";
+    try {
+        list = self.parts(key, upload, source, start, length);
+    } catch (error) {
+        try { self.send("DELETE", key, upload, [], b""); } catch {}
+        throw error;
+    }
+    const done = self.send(
+        "POST", key, upload, [{ name: "content-type", value: "application/xml" }], utf8(list)
+    );
+    // CompleteMultipartUpload may fail with status 200 and an Error body (S3 says so).
+    if (done.status === 200 && !string(done.body).includes("<Error>")) { return length; }
+    try { self.send("DELETE", key, upload, [], b""); } catch {}
+    throw failure(done.status);
+}
+function Bucket.parts(
+    self: Bucket, key: string, upload: string, source: File, start: i64, length: i64
+): string throws IoError {
+    let list = "<CompleteMultipartUpload>"; let at: i64 = 0; let n: i64 = 1;
+    while (at < length || n === 1) {
+        let count = PART_BYTES; if (length - at < count) { count = length - at; }
+        const data = source.readExact(start + at, count);
+        const response = expect(self.send("PUT", key, `partNumber=${n}&${upload}`, [], data));
+        const etag = header(response, "etag"); if (etag.byteLength === 0) { throw osError(IO_FAILURE); }
+        list += `<Part><PartNumber>${n}</PartNumber><ETag>${xmlEscape(etag)}</ETag></Part>`;
+        at += count; n += 1;
+    }
+    return `${list}</CompleteMultipartUpload>`;
+}
+/** One page of the names under PREFIX after TOKEN: object names and folder names, the next token ("" at the end). */
+function Bucket.page(self: Bucket, prefix: string, token: string, limit: i64): Listed throws IoError {
+    let query = `delimiter=%2F&list-type=2&max-keys=${limit}&prefix=${Http.encode(prefix)}`;
+    if (token.byteLength > 0) { query = `continuation-token=${Http.encode(token)}&${query}`; }
+    const xml = string((expect(self.send("GET", "", query, [], b""))).body);
+    let names: Vec<string> = [];
+    for (const row of elements(xml, "Contents")) {
+        for (const name of elementTexts(row, "Key")) {
+            names.push(name.byteSlice(prefix.byteLength, name.byteLength));
+        }
+    }
+    for (const row of elements(xml, "CommonPrefixes")) {
+        for (const name of elementTexts(row, "Prefix")) {
+            names.push(name.byteSlice(prefix.byteLength, name.byteLength).withoutSuffix("/"));
+        }
+    }
+    let next = "";
+    const truncated = elementTexts(xml, "IsTruncated");
+    if (truncated.length === 1 && truncated[0] === "true") {
+        const tokens = elementTexts(xml, "NextContinuationToken");
+        if (tokens.length !== 1 || tokens[0].byteLength === 0) { throw osError(IO_FAILURE); }
+        next = tokens[0];
+    }
+    let named: Vec<string> = []; for (const name of names) { if (name.byteLength > 0) { named.push(name); } }
+    return { names: named, next };
+}
+
+/** An object of a bucket: its name under the bucket's prefix, its size and its ETag, which changes when its bytes do. */
+export type Object = { name: string; size: i64; etag: string; };
+/** The objects under PATH ("" for all) at any depth, at most MOST, by name. */
+export function Bucket.objects(self: Bucket, path: string, most: i64): Vec<Object> throws IoError {
+    let prefix = self.key(path); if (path.byteLength > 0 && !path.endsWith("/")) { prefix += "/"; }
+    const base = self.key("");
+    let out: Vec<Object> = []; let token = "";
+    while (out.length < most) {
+        let query = `list-type=2&max-keys=1000&prefix=${Http.encode(prefix)}`;
+        if (token.byteLength > 0) { query = `continuation-token=${Http.encode(token)}&${query}`; }
+        const xml = string((expect(self.send("GET", "", query, [], b""))).body);
+        for (const row of elements(xml, "Contents")) {
+            const keys = elementTexts(row, "Key"); const sizes = elementTexts(row, "Size"); const tags = elementTexts(row, "ETag");
+            if (keys.length !== 1 || out.length >= most) { continue; }
+            const name = keys[0];
+            const size = sizes.length === 1 ? Text.parseI64(sizes[0]).valueOr(0) : 0;
+            const etag = tags.length === 1 ? tags[0] : "";
+            out.push({name: name.byteSlice(base.byteLength, name.byteLength), size: size, etag: etag});
+        }
+        const truncated = elementTexts(xml, "IsTruncated");
+        if (truncated.length !== 1 || truncated[0] !== "true") { break; }
+        const tokens = elementTexts(xml, "NextContinuationToken");
+        if (tokens.length !== 1 || tokens[0].byteLength === 0) { throw osError(IO_FAILURE); }
+        token = tokens[0];
+    }
+    return out;
+}
+/** The names under PATH ("" for all): one level, as a folder lists them. */
+export function Bucket.entries(self: Bucket, path: string): Entries throws IoError {
+    let prefix = self.key(path); if (path.byteLength > 0 && !path.endsWith("/")) { prefix += "/"; }
+    const cursor: Cursor = { disk: self, prefix: prefix, token: Task.lasting(""), done: Task.atomic(0) };
+    return cursor;
+}
+function Cursor.read(self: Cursor, limit: i64): Vec<string> throws IoError {
+    if (self.done.load() === 1 || limit < 1) { let none: Vec<string> = []; return none; }
+    let most = limit; if (most > 1000) { most = 1000; }
+    const page = self.disk.page(self.prefix, self.token.load(), most);
+    if (page.next.byteLength === 0) { self.done.store(1); } else { self.token.store(page.next); }
+    return page.names;
+}
+function Cursor.dispose(self: Cursor): bool { self.done.store(1); self.token.dispose(); return true; }
+/** The names under PATH, at most a million (more is an invalid argument). */
+export function Bucket.list(self: Bucket, path: string): Vec<string> throws IoError {
+    const cursor = self.entries(path); let out: Vec<string> = [];
+    try {
+        while (true) {
+            const page = cursor.read(1000);
+            if (page.length === 0) { break; }
+            if (out.length + page.length > LISTED) { throw osError(INVALID_ARGUMENT); }
+            for (const name of page) { out.push(name); }
+        }
+        return out;
+    } finally {
+        cursor.dispose();
+    }
+}
+/** A read open pins the object's ETag; a write open (WRITE) holds the file in memory until its sync or close. */
+export function Bucket.open(self: Bucket, path: string, mode: i64): File throws IoError {
+    const key = self.key(path);
+    if ((mode & WRITE) === 0) { const reader = self.head(key); return reader; }
+    let base: Option<File> = undefined;
+    if ((mode & TRUNCATE) === 0) {
+        let found: Option<Reader> = undefined;
+        try { found = self.head(key); } catch (error) {
+            if (error.code !== NOT_FOUND || (mode & CREATE) === 0) { throw error; }
+        }
+        if (found !== undefined) {
+            if (found.size > WRITE_LIMIT) { throw osError(TOO_BIG); }
+            base = found;
+        }
+    }
+    else if ((mode & CREATE) === 0) { self.head(key); }
+    const disk: Keeper = self; return heldOpen(disk, path, base);
+}
+/** The put of a write open's held bytes: durable when it returns. */
+export function Bucket.keep(self: Bucket, path: string, data: bytes): bool throws IoError {
+    self.put(self.key(path), data); return true;
+}
+/** The bytes of the object at PATH. */
+export function Bucket.readFile(self: Bucket, path: string): bytes throws IoError {
+    const reader = self.head(self.key(path));
+    return reader.readAt(0, reader.size);
+}
+/** Puts DATA as the object at PATH: durable when it returns. */
+export function Bucket.replaceFile(self: Bucket, path: string, data: bytes): i64 throws IoError {
+    return self.put(self.key(path), data);
+}
+/** LENGTH bytes of SOURCE from START as PATH, one part at a time: WINDOWBYTES does not apply. */
+export function Bucket.replaceRange(
+    self: Bucket, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    if (start < 0 || length < 0) { throw osError(INVALID_ARGUMENT); }
+    if (length <= PART_BYTES) { return self.put(self.key(path), source.readExact(start, length)); }
+    return self.upload(self.key(path), source, start, length);
+}
+/** False when PATH was not there (S3's DELETE answers 204 either way, so a HEAD asks first). */
+export function Bucket.remove(self: Bucket, path: string): bool throws IoError {
+    const key = self.key(path);
+    try { self.head(key); } catch (error) { if (error.code === NOT_FOUND) { return false; } throw error; }
+    expect(self.send("DELETE", key, "", [], b"")); return true;
+}
+/** A copy: an object store names no object twice. */
+export function Bucket.link(self: Bucket, from: string, to: string): bool throws IoError {
+    const disk: Disk = self; return copyLink(disk, from, to);
+}
+/** True: each put is durable when it returns, so nothing waits. */
+export function Bucket.sync(self: Bucket): bool throws IoError { return true; }
+
+function Reader.readAt(self: Reader, offset: i64, count: i64): bytes throws IoError {
+    if (offset < 0 || count < 0) { throw osError(INVALID_ARGUMENT); }
+    let end = self.size; if (count < end - offset) { end = offset + count; }
+    let out = b""; let at = offset;
+    while (at < end) {
+        let n = PART_BYTES; if (end - at < n) { n = end - at; }
+        const part = self.disk.range(self.key, self.etag, at, n);
+        if (part.length !== n) { throw osError(IO_FAILURE); }
+        out += part; at += n;
+    }
+    return out;
+}
+function Reader.readMany(self: Reader, parts: Vec<i64>): bytes throws IoError {
+    return readParts(self, parts);
+}
+function Reader.writeAt(self: Reader, offset: i64, data: bytes): i64 throws IoError {
+    throw osError(INVALID_ARGUMENT);
+}
+function Reader.truncate(self: Reader, length: i64): i64 throws IoError { throw osError(INVALID_ARGUMENT); }
+function Reader.sync(self: Reader): bool throws IoError { return true; }
+function Reader.size(self: Reader): i64 throws IoError { return self.size; }
+function Reader.dispose(self: Reader): bool { return true; }
+// A bucket file holds no descriptor: it outlives any task already.
+function Reader.last(self: Reader): bool { return true; }

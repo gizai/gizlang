@@ -1,0 +1,571 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/host: the one host of the models served as giz's inference worker (@vok/ai/netops/worker). A model family gives a
+// Service: its models, a load that makes its engine warm, and an executor of jobs (W.Executor) on that engine. One
+// process serves one service or several on one GPU (serve). The host owns the rest: the GPU, the kernels' tunings in
+// STATE/tune (loaded before the load, saved after it and after each job), the
+// pool given back after each job with the job's peak in the journal (the card is shared), the id vok names the model
+// by, and the ffmpeg program that reads and writes the jobs' media. It also reads a request's fields (whole, real,
+// named) and gives a dropped model's buffers back to its GPU (released).
+import * as Task from "vok/task";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import {parseI64, parseF64} from "vok/text";
+import * as W from "@vok/ai/netops/worker";
+import * as Http from "vok/http";
+import * as Hub from "@vok/ai/netops/hub";
+import {Option} from "vok/core";
+import * as G from "@vok/hw/gpu";
+import {Gpu} from "@vok/hw/gpu";
+import * as Blocks from "./parts/stack.vok";
+
+/** The key a shared text encoder takes, and its clients give: $VOK_AI_API_KEY ("": none). */
+export function textKey(): string { return sys.environment("VOK_AI_API_KEY") ?? ""; }
+/** Where a worker serves: its jobs' folder, its address, the id vok names its first model by ("" or the model's own:
+ * the model's), the program that reads and writes media, and the worker's wake-up (`wake`): a service's route sends
+ * on it when it hands its executor work. */
+export type Place = {
+    state: string; host: string; port: i64; id: string; ffmpeg: string; wake: Task.Channel<i64>;
+    warm?: Vec<string>;
+    corsOrigin?: string;
+};
+/** The jobs' folder of a server on PORT when --state names none: `serve/PORT` in the Vok data folder, beside the
+ * models. 0.1.6 kept it in the cache folder, which a cleanup may empty while it holds jobs to resume. */
+export function stateFolder(port: i64): string {
+    // No data folder (a uid with no home folder): "", which serve refuses, not /serve/PORT at the root.
+    const data = Hub.dataFolder();
+    return data === "" ? "" : `${data}/serve/${port}`;
+}
+/** The wake-up of a worker's place. */
+export function wake(): Task.Channel<i64> { return Task.crossing<i64>(1); }
+/** What a worker's engine is given: the program it runs in, its GPU, and its place. */
+export type Host = { gpu: Gpu; place: Place; };
+/** The start of the error of a job that does not fit this GPU beside its model now (@vok/ai/parts/stack): the worker's
+ * capacity, not the request's fault, so it fails with WORKER_NO_MEMORY (status 500) and vok may run it on another
+ * worker. */
+export const TOO_LARGE = Blocks.TOO_LARGE;
+/** The start of the error of a job whose input its model cannot use (@vok/ai/parts/stack): the request's fault, so it
+ * fails with WORKER_INVALID_INPUT (status 400), which vok neither retries nor charges. */
+export const UNUSABLE = Blocks.UNUSABLE;
+/** The error of a job that stopped because its caller no longer wants it (W.progress gave false). */
+export const CANCELLED = "cancelled";
+
+/** A loaded service: the executor of its jobs, its engine inside, and the GPU owner of what it holds on the card (0:
+ * none): the card lends an owner's room to the others while it does not use it (vokhw/gpu Paging). */ 
+export type Loaded = { jobs: W.Executor<i64>; owner: i64; ready: Task.Cell<bool>; };
+/** What a model family serves as giz's inference worker: its name for the journal, its models with their operations,
+ * the jobs it holds at once, its streamed routes, whether it needs a GPU, and `load`, which makes its engine warm
+ * (on `gpu` where there is one) and gives the executor of its jobs. A family gives the value; `serve` runs it. */
+export type Service = {
+    name: string; models: Vec<W.Model>; capacity: i64; streams: Vec<string>; gpu: bool;
+    transient?: bool;
+    load: (gpu: Option<Gpu>, place: Place) => Loaded throws string;
+};
+/** The service of an engine `M` on a GPU: `load` makes it, and the executor that `jobs` gives runs the jobs on it. The
+ * engine leaves its cell while a job runs, so nothing else holds what the job drops. The engine is a GPU owner of its
+ * own: it uses the card while the executor runs it, and its memory leaves the card for the other services' work
+ * while it does not (vokhw/gpu Paging), with no code of the model for it. */
+export function service<M>(
+    name: string, models: Vec<W.Model>, capacity: i64, streams: Vec<string>,
+    load: (h: Host) => M throws string, jobs: (h: Host) => W.Executor<M>
+): Service {
+    return { name: name, models: models, capacity: capacity, streams: streams, gpu: true,
+        load: (gpu: Option<Gpu>, place: Place): Loaded throws string => {
+            if (gpu === undefined) { throw `${name} needs a GPU`; }
+            const g = gpu!; const h: Host = { gpu: g, place: place };
+            const owner = G.nextOwner();
+            const again = (): M throws string => {
+                g.disown(owner); g.owner(owner); g.trim(); const m = load(h);
+                try { G.saveTunings(g, `${place.state}/tune`); } catch {}
+                return m;
+            };
+            // A service that polls (live sessions, a talking head's calls) or is listed in --warm loads now so real-time
+            // callers never hit a cold-load timeout; the others load at their first job.
+            const e = jobs(h);
+            const wanted = place.warm ?? [];
+            const eager = e.poll !== undefined || wanted.includes("all")
+                || models.some(m => wanted.includes(m.id)) || wanted.includes(name);
+            let first: Vec<M> = [];
+            if (eager) {
+                const began = Task.now(); g.owner(owner); first = [load(h)];
+                console.log(`${name} preloaded in ${Task.now() - began} ms`);
+            }
+            const ready = Task.cell(eager);
+            const mine = (): void => { g.owner(owner); g.enter(); };
+            const l = lent(name, Memory.create(first), e, again, mine, ready, roomFor(name, g, roomSignal()));
+
+            return { jobs: l, owner: owner, ready };
+        }
+    };
+}
+/** GPU jobs that allocate their working memory per request, with no resident buffers at startup. */
+export function jobService(
+    name: string, models: Vec<W.Model>, run: (h: Host, w: W.Worker, work: W.Work) => Vec<string> throws W.Failure
+): Service {
+    const s = service<i64>(name, models, 1, [], () => 0,
+        h => W.executor((state: mut i64, w, work): Vec<string> throws W.Failure => run(h, w, work)));
+    return { ...s, transient: true };
+}
+/** The service of an engine that runs without a GPU too: `load` takes the GPU where there is one. */
+export function hostService<M>(
+    name: string, models: Vec<W.Model>, capacity: i64,
+    load: (gpu: Option<Gpu>, place: Place) => M throws string, e: W.Executor<M>, streams: Vec<string> = []
+): Service {
+    return { name: name, models: models, capacity: capacity, streams: streams, gpu: false,
+        load: (gpu: Option<Gpu>, place: Place): Loaded throws string => {
+            const owner = G.nextOwner();
+            const mine = (): void => { if (gpu !== undefined) { gpu!.owner(owner); gpu!.enter(); } };
+            // Loaded first: its routes (chat, pictures, embeddings) answer from the engine.
+            mine();
+            const engine = load(gpu, place);
+            const again = (): M throws string => {
+                if (gpu !== undefined) { gpu!.disown(owner); gpu!.trim(); }
+                mine();
+                return load(gpu, place);
+            };
+            const ready = Task.cell(true);
+            const l = lent(name, Memory.create([engine]), e, again, mine, ready);
+            return { jobs: l, owner: gpu === undefined ? 0 : owner, ready };
+        }
+    };
+}
+/** A service's room on a shared card for its next job (lent): `before` it, the room its last job took beyond what the
+ * service holds; `after` it, what it took. */
+type Room = { before: () => void throws W.Failure; after: () => void; };
+/** The longest a job waits for its room while the card's other processes hold it. */
+const ROOM_WAIT_MS: i64 = 30000;
+/** The bytes of other processes on a card from which a job waits for them: under it is the driver's own share of this
+ * process (its context).  */
+const FOREIGN_LEAST: i64 = 1000000000;
+/** A live session rendered this recently (ms): a job whose model must come back to the card waits for it (serve). */
+const LIVE_QUIET_MS: i64 = 2000;
+/** The longest such a job waits for the live sessions to go quiet (ms). */
+const LIVE_WAIT_MS: i64 = 60000;
+const roomCell = Memory.create<Option<Task.Cell<i64>>>(undefined);
+function roomSignal(): Task.Cell<i64> {
+    let existing = Memory.take(roomCell);
+    if (existing !== undefined) {
+        Memory.store(roomCell, existing);
+        return existing!;
+    }
+    const created = Task.lasting<i64>(0);
+    Memory.store(roomCell, Option.some(created));
+    return created;
+}
+function notifyRoom(): void {
+    const existing = Memory.load(roomCell);
+    if (existing !== undefined) { void existing!.store(existing!.load() + 1); }
+}
+/** The Room of service `name` on `g`: a job first makes the room its service's last job took (Gpu.makes: the pool
+ * given back, the service used longest ago paged out). What a job took is the peak of live buffers less the card's other
+ * services' when it began (Gpu.beside; a paged-out service's buffers stay live): a peak with another service's weights in it asked for more than the card
+ * has once that service had left, and every later job was refused (LTX beside H3 on a 16 GB card, 2026-11-26).
+ * Where other processes on the card hold the room, the job waits for them (ROOM_WAIT_MS), then ends as
+ * WORKER_NO_MEMORY: the caller tries another worker. With no other process there the card's room is all there is,
+ * and the job runs in it. A job that ran out of memory mid-way faulted, and its model loaded again (Zonos on a card
+ * shared by three workers, 2026-11-26). */
+function roomFor(name: string, g: Gpu, signal: Task.Cell<i64>): Room {
+    const need = Memory.create<i64>(0); const beside = Memory.create<i64>(0);
+    return {
+        before: (): void throws W.Failure => {
+            const until = Task.now() + ROOM_WAIT_MS;
+            while (true) {
+                const seen = signal.version();
+                const want = Memory.load(need) - (g.taken() - g.beside(true));
+                let fits = want <= 0;
+                if (!fits) { try { fits = g.makes(want); } catch { fits = false; } }
+                let foreign: i64 = 0;
+                if (!fits) { try { const m = g.memory(); foreign = m.total - m.free - g.taken(); } catch { foreign = 0; } }
+                if (fits || foreign < FOREIGN_LEAST) { Memory.store(beside, g.beside(false)); return; }
+                const left = until - Task.now();
+                if (left <= 0) {
+                    const why = `${name}: its jobs need ${want / 1000000} MB more of the GPU`
+                        + `, and other processes hold ${foreign / 1000000} MB`;
+                    throw W.failed("WORKER_NO_MEMORY", why);
+                }
+                void signal.wait(seen, Math.minI64(250, left));
+            }
+        },
+        after: (): void => {
+            Memory.store(need, Math.maxI64(0, g.peak() - Memory.load(beside)));
+            void signal.store(signal.load() + 1);
+        }
+    };
+}
+/** The executor `e` of an engine as one of no engine: each call takes the engine out of `cell`, lends it and puts it
+ * back. A job runs in a task of its own, so its fault (work the card has no room for is R004, a failed assertion)
+ * fails that job only. A fault runs no `finally` and takes what its task held: the job's tensors leave the card, and
+ * the engine with them. No copy of the engine is kept for that (it would hold on the card what a job drops), so
+ * `again` loads the model anew before the next job; where that fails, the program ends for its service to start it
+ * again, as a fault did before. `mine` makes the service the owner of what the card is given next (weights, recordings). */
+function lent<M>(
+    name: string, cell: Ref<Vec<M>>, e: W.Executor<M>, again: () => M throws string, mine: () => void,
+    ready: Task.Cell<bool>, room: Option<Room> = undefined
+): W.Executor<i64> {
+    const poller = e.poll;
+    // The engine, loaded at its first use: the worker answers and takes jobs while its models load (a swap closed its
+    // intake while six models loaded, 160 s).
+    const engine = (): M => {
+        if (Memory.load(cell).length > 0) { return out(cell); }
+        const began = Task.now(); let made: Vec<M> = [];
+        try { made = [again()]; } catch (why) { sys.fail(`${name}: the model did not load (${why}); the program ends for a restart`); }
+        console.log(`${name} loaded in ${Task.now() - began} ms`); ready.store(true);
+        return made[0];
+    };
+    const base: W.Executor<i64> = {
+        run: (u: mut i64, w: W.Worker, work: W.Work): Vec<string> throws W.Failure => {
+            mine();
+            const entered = Memory.create(false);
+            const ran = (async (): Vec<string> throws W.Failure => {
+                // The room is made in the job's task: a fault of the card there fails this job, not the program (a
+                // stack's copy that the driver refused ended a worker of thirteen models, 2026-12-02).
+                if (room !== undefined) { room!.before(); }
+                Memory.store(entered, true);
+                let m = engine();
+                try { return e.run(m, w, work); } finally {
+                    Memory.store(cell, [m]);
+                    if (room !== undefined) { room!.after(); }
+                }
+            })();
+            return ran.value(fault => {
+                console.log(fault.message);
+                // Before the engine was taken: the model is as it was, and only the job fails.
+                if (!Memory.load(entered)) {
+                    console.log(`${name}: the card's room for a job ended with a fault (${fault.name})`);
+                    return W.failed("WORKER_FAILED", `the card made no room for the job (${fault.name})`);
+                }
+                console.log(`${name}: a job ended with a fault (${fault.name}); the model loads again`);
+                const began = Task.now();
+                const loading = (async (): M throws string => again())();
+                let why = "";
+                try {
+                    Memory.store(cell, [loading.value(loadFault => {
+                        console.log(loadFault.message); return "its load ended with a fault";
+                    })]);
+                } catch (error) { why = error; }
+                if (why !== "") {
+                    sys.fail(`${name}: the model did not load again (${why}); the program ends for a restart`);
+                }
+                console.log(`${name}: loaded again in ${Task.now() - began} ms`);
+                return W.failed("WORKER_FAILED", `the job ended with a fault (${fault.name})`);
+            });
+        },
+        // After another service's job too: one whose engine has not loaded has nothing to finish.
+        after: (u: mut i64): void => {
+            if (!ready.load()) { return; }
+            mine();
+            // A fault here (the model's memory found no room to come back to the card) ends this turn, not the
+            // program: the model's next job asks for the room again.
+            const turn = (async (): bool throws string => {
+                let m = engine();
+                try { e.after(m); } finally { Memory.store(cell, [m]); }
+                return true;
+            })();
+            try { turn.value(fault => fault.message); } catch (why) {
+                console.log(`${name}: its turn after a job ended with a fault (${why})`);
+            }
+        },
+        live: (u: mut i64, w: W.Worker, l: W.Live): void => {
+            mine(); let m = engine();
+            try { e.live(m, w, l); } finally { Memory.store(cell, [m]); }
+        },
+        wake: e.wake, route: e.route, activeCount: e.activeCount, loadedModels: e.loadedModels, local: e.local,
+        mostBody: e.mostBody
+    };
+    if (poller === undefined) { return base; }
+    // A service whose engine has not loaded has nothing of its own to poll: its first job or live request loads it.
+    return { ...base, poll: (u: mut i64, w: W.Worker): bool => {
+        if (!ready.load()) { return false; }
+        mine(); let m = engine();
+        try { return poller!(m, w); } finally { Memory.store(cell, [m]); }
+    } };
+}
+/** The engine of `cell`, which holds none until it is put back. */
+function out<M>(cell: Ref<Vec<M>>): M {
+    let held = Memory.load(cell);
+    const none: Vec<M> = []; Memory.store(cell, none);
+    const m = held[0]; held = none;
+    return m;
+}
+/** A service's answer to a request that is not a job's (W.Config.route). */
+type Route = W.LocalRoute;
+/** Serves `services` at `place` in one process on one GPU (the first model under place.id too). The host owns what
+ * they share: the GPU, the kernels' tunings in STATE/tune (loaded before the loads, saved after them and after each
+ * job), the build in the journal, and after each job the end of the worker on a lost GPU context, the job's peak in
+ * the journal and the pool given back. Each service is a GPU owner of its own: where the card has no room for one's
+ * work, the service used longest ago leaves it and comes back for its next job (vokhw/gpu Paging). A job goes to the
+ * service of its model, a streamed request to the service of its route, and any other request to the first service
+ * whose route answers it. Every service that polls has its turn before each wait, and at each step a job of another
+ * service reports. It returns when the worker stops. */
+export function serve(place: Place, services: Vec<Service>): i64 throws string {
+    if (services.length === 0) { throw "a worker serves a model or more"; }
+    if (place.state === "") { throw "this user has no data folder (no home folder) for the server's jobs: give --state DIR"; }
+    const name = services.map(s => s.name).join(", ");
+    let gpu: Option<Gpu> = G.open();
+    if (gpu === undefined && services.some(s => s.gpu)) { const g: Option<Gpu> = G.needed(name); gpu = g; }
+    const tunings = `${place.state}/tune`;
+    const card = gpu;
+    if (card !== undefined) { G.loadTunings(card, tunings); }
+    // Each model loads at its first job, onto the card the others use: where it has no room, the others leave it (a
+    // worker that loaded all before it listened took no job for 160 s after a restart; one that loaded them while idle
+    // held queued jobs behind a model's download).
+    let jobs: Vec<W.Executor<i64>> = []; let owners: Vec<i64> = []; let readies: Vec<Task.Cell<bool>> = [];
+    for (const s of services) {
+        const l = s.load(gpu, place);
+        jobs.push(l.jobs); owners.push(l.owner); readies.push(l.ready);
+    }
+    if (card !== undefined) { console.log(`${name} serves; each model loads at its first job (${G.measuredBy(card)})`); }
+    let served: Vec<W.Model> = []; let owner: Vec<i64> = []; let streams: Vec<string> = []; let route: Vec<i64> = [];
+    let capacity: i64 = 1; let most: i64 = 0; let inline = false; let polled = false;
+    let routes: Vec<Route> = [];
+    let allCounts: Vec<Task.Atomic> = [];
+    let allLoaded: Vec<Task.Cell<Vec<string>>> = [];
+    for (const i of range(0, services.length)) {
+        for (const m of services[i].models) { served.push(m); owner.push(i); }
+        for (const path of services[i].streams) { streams.push(path); route.push(i); }
+        capacity = Math.maxI64(capacity, services[i].capacity);
+        const j = jobs[i];
+        if (j.route !== undefined) {
+            const made = j.route!;
+            const r: Route = (request, accepting) => made(request, accepting);
+            routes.push(r);
+        }
+        if (j.local !== undefined) { routes.push(j.local!); inline = true; }
+        if (j.poll !== undefined) { polled = true; }
+        most = Math.maxI64(most, j.mostBody ?? 0);
+        if (j.activeCount !== undefined) { allCounts.push(j.activeCount!); }
+        if (j.loadedModels !== undefined) { allLoaded.push(j.loadedModels!); }
+    }
+    if (served.length === 0) { throw "a worker serves a model or more"; }
+    const counts: Option<Task.Atomic> = allCounts.length === 0
+        ? undefined
+        : allCounts.length === 1 ? Option.some(allCounts[0]) : Option.some(Task.atomic(0));
+    const syncCounts = (): void => {
+        if (allCounts.length <= 1 || counts === undefined) { return; }
+        let total: i64 = 0;
+        for (const c of allCounts) { total += c.load(); }
+        void counts!.store(total);
+    };
+    // Without a service on the worker's thread the server keeps its own thread, and asks the routes made for it.
+    const narrow = jobs.filter(j => j.route !== undefined).map(j => j.route!);
+    const narrowed = (request: Http.Request, accepting: bool): Option<Http.ReplyPlan> => {
+        for (const r of narrow) {
+            const reply = r(request, accepting);
+            if (reply !== undefined) { return reply; }
+        }
+        return undefined;
+    };
+    const asked = routes;
+    const routed: Route = (request, accepting) => {
+        for (const r of asked) {
+            const reply = r(request, accepting);
+            if (reply !== undefined) { return reply; }
+        }
+        return undefined;
+    };
+    const own = served[0].id; const alias = place.id;
+    if (alias !== "" && alias !== own) { served[0] = { id: alias, operation: served[0].operation }; }
+    const ids = served.map(m => m.id);
+    // Two GPU owners or more: the worker says which models have their memory on the card now (`loadedModels` of
+    // /v1/queue, `loaded` of /v1/models), so a caller sends a job to a worker where its model is warm before one
+    // where the model must come back to the card first.
+    const shared = card !== undefined && owners.filter(o => o !== 0).length > 1;
+    const warmNow = (): Vec<string> => {
+        let out: Vec<string> = [];
+        for (const cell of allLoaded) {
+            for (const m of cell.load()) { if (!out.includes(m)) { out.push(m); } }
+        }
+        if (shared || allLoaded.length === 0) {
+            for (const k of range(0, ids.length)) {
+                const o = owners[owner[k]];
+                if (readies[owner[k]].load() && (o === 0 || card === undefined || card.resident(o))) {
+                    if (!out.includes(ids[k])) { out.push(ids[k]); }
+                }
+            }
+        }
+        return out;
+    };
+    const aggregateLoaded = allLoaded.length > 1 || (shared && allLoaded.length > 0) || (allLoaded.length === 0 && shared);
+    const loadedModels: Option<Task.Cell<Vec<string>>> = aggregateLoaded
+        ? Option.some(Task.cell(warmNow()))
+        : allLoaded.length === 1 ? Option.some(allLoaded[0]) : undefined;
+    const syncLoaded = (): void => {
+        if (aggregateLoaded && loadedModels !== undefined) { void loadedModels!.store(warmNow()); }
+    };
+    // The turns of the services other than `busy` (-1: of all): true when one has more to do at once.
+    const rendered = Memory.create<i64>(0);
+    const turns = (w: W.Worker, busy: i64): bool => {
+        let more = false; let u: i64 = 0;
+        for (const i of range(0, jobs.length)) {
+            const poller = jobs[i].poll;
+            if (i !== busy && poller !== undefined && poller(u, w)) { more = true; }
+        }
+        if (more) { Memory.store(rendered, Task.now()); }
+        syncCounts();
+        syncLoaded();
+        return more;
+    };
+    return W.serve(name, place.host, place.port, { models: served, capacity: capacity, state: place.state,
+        streams: streams }, Memory.create(0), {
+            wake: place.wake, activeCount: counts, loadedModels: loadedModels,
+            mostBody: most > 0 ? Option.some(most) : undefined,
+            route: inline || narrow.length === 0 ? undefined : Option.some(narrowed),
+            local: inline ? Option.some(routed) : undefined,
+            poll: !polled ? undefined : Option.some((u: mut i64, w): bool => turns(w, -1)),
+            run: (u: mut i64, w, work): Vec<string> throws W.Failure => {
+                const at = ids.indexOf(work.model);
+                if (at < 0) { throw W.invalid(`this worker does not serve ${work.model}`); }
+                let named = work;
+                if (alias !== "" && work.model === alias) { named.model = own; }
+                const j = jobs[owner[at]];
+                // The other services take their turns at each step this job reports (a chat steps on while a
+                // picture is denoised). After them the job is the GPU's owner again and its context the current one: a
+                // service that took its turn stayed the owner, so the job's memory that had left the card for it did
+                // not come back, and the job's next copy to the card failed.
+                const busy = owner[at]; const g = card;
+                const others: Vec<() => void> = polled ? [(): void => {
+                    turns(w, busy);
+                    if (g !== undefined) { g.owner(owners[busy]); g.enter(); }
+                }] : [];
+                Memory.store(w.turn, others);
+                const none: Vec<() => void> = [];
+                // A job of a model whose memory left the card brings it back: the journal says so with the job's time.
+                const back = card !== undefined && !card.resident(owners[busy]);
+                // While a live session renders (a talking head's face), a job whose model must come back to the card
+                // waits for it to go quiet: each of the job's steps gave the session a turn, and on a card behind a PCIe x4 link
+                // ACE-Step (12.5 GB) and FlashHead (5.9 GB) swapped 3.5-8.8 s each way at every step, so the face
+                // froze and the song took 93-129 s, not 18 (2026-12-04).
+                if (back && polled) {
+                    const until = Task.now() + LIVE_WAIT_MS;
+                    while (Task.now() - Memory.load(rendered) < LIVE_QUIET_MS && Task.now() < until) {
+                        if (!turns(w, busy)) { Task.sleep(20); }
+                    }
+                }
+                const began = Task.now();
+                try { return j.run(u, w, named); } finally {
+                    Memory.store(w.turn, none);
+                    syncCounts();
+                    syncLoaded();
+                    if (back) {
+                        console.log(`swap: ${services[busy].name} came back to the card: this job ${Task.now() - began} ms`);
+                    }
+                }
+            },
+            release: card === undefined ? undefined : Option.some((u: mut i64): void => {
+                const began = Task.now(); const gone = card!.release();
+                notifyRoom();
+                console.log(`GPU: ${gone / 1000000} MB went back to the driver in ${Task.now() - began} ms (no job)`);
+            }),
+            after: (u: mut i64): void => {
+                const g = card;
+                if (g !== undefined) { endIfLost(g); }
+                for (const j of jobs) { j.after(u); }
+                syncCounts();
+                syncLoaded();
+                if (g === undefined) { return; }
+                console.log(
+                    `GPU: the job's peak ${g.peak() / 1000000} MB, ${g.taken() / 1000000} MB taken before the pool went back`
+                );
+                g.trim();
+                g.resetPeak();
+                notifyRoom();
+                try { G.saveTunings(g, tunings); } catch {}
+            },
+            live: (u: mut i64, w, l): void => {
+                // A WebSocket's first message is its request: its body, as a POST's.
+                let given = l;
+                if (l.input !== undefined) {
+                    const first = W.hearLive(l);
+                    if (first === undefined) { W.endLive(l); return; }
+                    given = { path: l.path, body: first!, events: l.events, input: l.input };
+                }
+                // Services that share the path: the one of the request's `model`, else the first.
+                const model = Json.parseBytes(given.body).valueOr(JsonValue.null()).field("model").text();
+                const serves = (i: i64): bool => services[route[i]].models.some(m => m.id === model);
+                let at = -1;
+                for (const i of range(0, streams.length)) {
+                    if (streams[i] === l.path && (at < 0 || serves(i))) { at = i; if (serves(i)) { break; } }
+                }
+                if (at < 0) { W.endLive(l); return; }
+                jobs[route[at]].live(u, w, given);
+            }
+    });
+}
+/** Ends the program where `gpu`'s context is lost (a kernel's fault, Gpu.lost), for its service to start it again
+ * with a working one: the failure that showed it is kept by now, and every later job or step would only fail too.
+ * A worker asks after each job, the chat server after a step that failed. */
+export function endIfLost(gpu: Gpu): void {
+    if (!gpu.lost()) { return; }
+    sys.fail("GPU: the context is lost (a kernel's fault); the program ends for a restart");
+}
+// ---- Requests and models -------------------------------------------------------------------------------------------
+/** The field of a request under the first of `names` that holds a value (null: none); a form's empty text is none. */
+export function field(input: JsonValue, names: Vec<string>): JsonValue {
+    for (const name of names) {
+        const v = input.field(name);
+        if (v.kind !== "null" && !(v.kind === "string" && v.text() === "")) { return v; }
+    }
+    return JsonValue.null();
+}
+/** A request's number under `names` (`fallback` when it is absent or empty); a job's fault outside least..most. */
+export function number(input: JsonValue, names: Vec<string>, fallback: f64, least: f64, most: f64): f64 throws W.Failure {
+    const v = field(input, names);
+    if (v.kind === "null") { return fallback; }
+    const n = real(v, f64(-9223372036854775807));
+    if (n < least || n > most) { throw W.invalid(`${names[0]} must be between ${least} and ${most}`); }
+    return n;
+}
+/** A request's text under `names` (`fallback` when it holds none). */
+export function text(input: JsonValue, names: Vec<string>, fallback: string = ""): string {
+    const v = field(input, names); return v.kind === "string" ? v.text() : fallback;
+}
+/** A request's yes or no under `names`: a boolean, a number other than 0, or a form field's text (0, false, no and
+ * off are no). */
+export function flag(input: JsonValue, names: Vec<string>, fallback: bool): bool {
+    const v = field(input, names);
+    if (v.kind === "string") { return !["0", "false", "no", "off"].includes(v.text().trim().toLowerCase()); }
+    return v.kind === "boolean" ? v.value : (v.kind === "number" ? v.numberOr(0) !== 0 : fallback);
+}
+/** `v` as a whole number: a number, or a form field's text. */
+export function whole(v: JsonValue, otherwise: i64): i64 {
+    return v.text() !== "" ? parseI64(v.text().trim()).valueOr(otherwise) : v.integerOr(otherwise);
+}
+/** `v` as a number: a number, or a form field's text. */
+export function real(v: JsonValue, otherwise: f64): f64 {
+    return v.text() !== "" ? (parseF64(v.text().trim()) ?? otherwise) : v.numberOr(otherwise);
+}
+/** The failure of a job whose model gave the error `why`: WORKER_CANCELLED for CANCELLED, WORKER_NO_MEMORY for one
+ * that starts with TOO_LARGE, WORKER_INVALID_INPUT (the text after UNUSABLE) for one that starts with UNUSABLE, else
+ * WORKER_FAILED (its text `about`: `why` when `about` is given). */
+export function failure(why: string, about: string = ""): W.Failure {
+    if (why === CANCELLED) { return W.failed("WORKER_CANCELLED", why); }
+    if (why.startsWith(TOO_LARGE)) { return W.failed("WORKER_NO_MEMORY", why); }
+    if (why.startsWith(UNUSABLE)) { return W.invalid(why.slice(UNUSABLE.length)); }
+    return W.failed("WORKER_FAILED", about === "" ? why : `${about}: ${why}`);
+}
+/** A job's progress as a model reports it (stage, step, total): W.progress, false once the job is cancelled. */
+export function reporting(worker: W.Worker, work: W.Work): (stage: string, step: i64, total: i64) => bool {
+    return (stage, step, total): bool => W.progress(worker, work, stage, step, total);
+}
+/** Writes the file `name` of a job's results in its folder and gives the name: WORKER_STORAGE when it does not. */
+export function kept(work: W.Work, name: string, data: bytes): string throws W.Failure {
+    try { sys.replaceFile(`${work.dir}/${name}`, data); } catch (e) {
+        throw W.failed("WORKER_STORAGE", e.message());
+    }
+    return name;
+}
+/** Drops the model `held` holds and gives its buffers back to its GPU (`gpu` of it): Gpu.memory counts them free. A
+ * GPU's pool keeps freed blocks until trimmed, out of the next model's reach. */
+export function released<T>(held: Ref<Option<T>>, gpu: (m: T) => Gpu): void {
+    const g = taken(held, gpu); if (g === undefined) { return; }
+    Memory.collect(); g!.trim();
+}
+/** The GPU of the model `held` held, the model no longer held (none: none was). */
+function taken<T>(held: Ref<Option<T>>, gpu: (m: T) => Gpu): Option<Gpu> {
+    const m = Memory.load(held); if (m === undefined) { return undefined; }
+    const none: Option<T> = undefined; Memory.store(held, none);
+    return gpu(m!);
+}

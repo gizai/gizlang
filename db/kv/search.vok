@@ -1,0 +1,1935 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Secondary indexes over hashes and JSON documents, with RediSearch 2's commands and query language (query.vok). An
+// index covers the keys of database 0 under its prefixes; each written key is indexed again as the shard notes the
+// write (Search.update), and a search checks each key it found still holds it. Text is split and stemmed by VokDB's
+// analyzer (model/core/analyzer.vok) and scored by TFIDF (RediSearch's default), BM25 (model/core/inverted.vok), DISMAX or
+// DOCSCORE; tags and terms have postings; numeric, geo and vector fields are read per document (vector distances are
+// db/core/vector.vok's, exact). FT.AGGREGATE runs aggregate.vok's pipeline. Each shard indexes its own keys; with
+// several shards a command runs on each, and the client's shard merges the parts (merge*).
+import {Keyspace, HASH, DOCUMENT, isWord, textOf, floatOf} from "./space.vok";
+import {ok, error, integer, bulk, bulkText, array, intOf} from "./resp.vok";
+import {geoDistance} from "./data.vok";
+import {unitScale} from "./common.vok";
+import {Json, JsonPath, readPath, stringify} from "vok/json";
+import {editDistance, globMatch, unpackF32s} from "vok/text";
+import {tokens, stem, markedExcerpt} from "@vok/model/core/analyzer";
+import {bm25Idf, saturate} from "@vok/model/core/inverted";
+import {L2, COSINE, IP, distance} from "../core/vector.vok";
+import {log2} from "vok/math";
+import {
+    QNode,
+    Query,
+    Schema,
+    readQuery,
+    explain,
+    fieldOf,
+    Q_ALL,
+    Q_NONE,
+    Q_TERM,
+    Q_PHRASE,
+    Q_TAG,
+    Q_NUMERIC,
+    Q_GEO,
+    Q_VRANGE,
+    Q_MISSING,
+    Q_OR,
+    Q_NOT,
+    Q_OPTIONAL,
+    W_EXACT,
+    W_PREFIX,
+    W_SUFFIX,
+    W_INFIX,
+    W_FUZZY,
+    W_PATTERN,
+    F_TEXT,
+    F_TAG,
+    F_NUMERIC,
+    F_GEO,
+    F_VECTOR,
+    F_GEOSHAPE,
+    qnode
+} from "./query.vok";
+import {Plan, Row, readPlan, readExpr, evaluate, Expr, writeRows, writeRawRows, readRawRow} from "./aggregate.vok";
+
+const TYPE_NAMES = ["TEXT", "TAG", "NUMERIC", "GEO", "VECTOR", "GEOSHAPE"];
+const STOPWORDS = [
+    "a", "is", "the", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "it", "no", "not",
+    "of", "on", "or", "such", "that", "their", "then", "there", "these", "they", "this", "to", "was", "will", "with"
+];
+const UNKNOWN_INDEX = "Unknown index name";
+/** The internal flag that asks a shard for its part of a command, for the client's shard to merge. */
+export const SHARD_PART = b"\x00SHARD";
+/** Posting keys: a field's exact term, and the stem a term shares with its other forms. */
+const EXACT_MARK = "\u0001";
+const STEM_MARK = "\u0002";
+
+/** A field of an index: where its value is (a hash field, or a JSON path), its name in queries, and its options. */
+type Field = {
+    path: bytes;
+    alias: bytes;
+    type: i64;
+    sortable: bool;
+    separator: bytes;
+    caseSensitive: bool;
+    noIndex: bool;
+    noStem: bool;
+    weight: f64;
+    json: Vec<JsonPath>;
+    dim: i64;
+    metric: i64;
+    wide: bool;
+};
+/** An indexed document: its key, order (id), score and payload, and each field's values. */
+type Doc = {
+    key: bytes;
+    id: i64;
+    live: bool;
+    score: f64;
+    payload: bytes;
+    tags: Vec<Vec<string>>;
+    numbers: Vec<Vec<f64>>;
+    texts: Vec<string>;
+    lengths: Vec<i64>;
+    maxFreq: i64;
+    vectors: Vec<Vec<f32>>;
+    points: Vec<Vec<f64>>;
+    present: Vec<bool>;
+};
+type Index = {
+    /** The definition, as FT.CREATE arguments (saved, and replayed on start). */
+    def: Vec<bytes>;
+    name: bytes;
+    on: i64;
+    prefixes: Vec<bytes>;
+    filter: Vec<Expr>;
+    fields: Vec<Field>;
+    docs: Vec<Doc>;
+    byKey: Map<bytes, i64>;
+    free: Vec<i64>;
+    nextId: i64;
+    live: i64;
+    /** Each field's terms (and stems): the documents (by slot) and their frequencies. */
+    terms: Map<string, Map<i64, i64>>;
+    /** Each tag field's tags: their documents. */
+    tags: Vec<Map<string, Map<i64, bool>>>;
+    /** Each text field's total length, for BM25's average. */
+    totals: Vec<i64>;
+    stopwords: Vec<string>;
+    /** Synonym groups: each group's terms. */
+    synonyms: Map<string, Vec<string>>;
+    scoreField: bytes;
+    payloadField: bytes;
+    defaultScore: f64;
+    failures: i64;
+};
+/** Results of an FT.AGGREGATE WITHCURSOR, read by FT.CURSOR READ. */
+type Cursor = { index: bytes; rows: Vec<Row>; visible: Vec<string>; total: i64; at: i64; count: i64; };
+/** A shard's indexes, with the server's aliases, dictionaries, settings and cursors. */
+export type Search = {
+    indexes: Vec<Index>;
+    aliases: Map<bytes, bytes>;
+    dicts: Map<bytes, Vec<bytes>>;
+    config: Map<string, string>;
+    cursors: Map<i64, Cursor>;
+    nextCursor: i64;
+};
+export function newSearch(): Search {
+    let config = new Map<string, string>();
+    for (const pair of [
+        ["MINPREFIX", "2"], ["MAXEXPANSIONS", "200"], ["TIMEOUT", "500"], ["ON_TIMEOUT", "return"],
+        ["MAXDOCTABLESIZE", "1000000"], ["DEFAULT_DIALECT", "1"], ["MAXSEARCHRESULTS", "10000"],
+        ["MAXAGGREGATERESULTS", "unlimited"], ["DEFAULT_SCORER", "TFIDF"], ["CURSOR_MAX_IDLE", "300000"],
+        ["FRISOINI", ""], ["GC_POLICY", "fork"], ["UNION_ITERATOR_HEAP", "20"], ["NO_MEM_POOLS", "false"]
+    ]) { config.set(pair[0], pair[1]); }
+    return {
+        indexes: [], aliases: new Map<bytes, bytes>(), dicts: new Map<bytes, Vec<bytes>>(), config: config,
+        cursors: new Map<i64, Cursor>(), nextCursor: 1
+    };
+}
+export function Search.size(self: Search): i64 { return self.indexes.length; }
+/** The index NAME (or an alias of it) names, or -1. */
+function Search.find(self: Search, name: bytes): i64 {
+    const real = self.aliases.get(name) ?? name;
+    for (const i of range(0, self.indexes.length)) { if (self.indexes[i].name === real) { return i; } }
+    return -1;
+}
+function schemaOf(ix: Index): Schema {
+    let s: Schema = { names: [], paths: [], types: [] };
+    for (const f of ix.fields) { s.names.push(f.alias); s.paths.push(f.path); s.types.push(f.type); }
+    return s;
+}
+function fieldIndex(ix: Index, name: bytes): i64 { return fieldOf(schemaOf(ix), name); }
+
+// ---- definitions --------------------------------------------------------------------------------
+
+/** FT.CREATE index [ON HASH|JSON] [PREFIX n p...] [FILTER expr] [SCORE s] [SCORE_FIELD f] [PAYLOAD_FIELD f]
+ * [STOPWORDS n w...] [options] SCHEMA field [AS alias] type [options] ... */
+export function Search.create(self: mut Search, ks: mut Keyspace, a: Vec<bytes>, out: mut bytes): void {
+    if (a.length < 2) { error(out, "ERR wrong number of arguments for 'ft.create' command"); return; }
+    if (self.find(a[1]) >= 0) { error(out, "Index already exists"); return; }
+    let skipScan = false;
+    let ix: Index = {
+        def: a, name: a[1], on: HASH, prefixes: [], filter: [], fields: [], docs: [], byKey: new Map<bytes, i64>(),
+        free: [], nextId: 1, live: 0, terms: new Map<string, Map<i64, i64>>(), tags: [], totals: [], stopwords: [],
+        synonyms: new Map<string, Vec<string>>(), scoreField: b"__score", payloadField: b"__payload",
+        defaultScore: 1.0, failures: 0
+    };
+    for (const w of STOPWORDS) { ix.stopwords.push(w); }
+    let i: i64 = 2;
+    while (i < a.length && !isWord(a[i], "schema")) {
+        const w = a[i];
+        const hasValue = i + 1 < a.length;
+        if (isWord(w, "on") && hasValue) {
+            if (isWord(a[i + 1], "json")) { ix.on = DOCUMENT; }
+            else if (!isWord(a[i + 1], "hash")) { error(out, "Invalid argument for ON"); return; }
+            i += 2;
+            continue;
+        }
+        if ((isWord(w, "prefix") || isWord(w, "stopwords")) && hasValue) {
+            const n = intOf(a[i + 1]) ?? -1;
+            if (n < 0 || i + 2 + n > a.length) { error(out, `Bad arguments for ${string(w).toUpperCase()}`); return; }
+            if (isWord(w, "prefix")) { for (const k of range(0, n)) { ix.prefixes.push(a[i + 2 + k]); } }
+            else {
+                ix.stopwords = [];
+                for (const k of range(0, n)) { ix.stopwords.push(string(a[i + 2 + k]).toLowerCase()); }
+            }
+            i += 2 + n;
+            continue;
+        }
+        if (isWord(w, "filter") && hasValue) {
+            try { ix.filter = [readExpr(a[i + 1])]; } catch (e) { error(out, e); return; }
+            i += 2;
+            continue;
+        }
+        if (isWord(w, "score") && hasValue) { ix.defaultScore = floatOf(a[i + 1]) ?? 1.0; i += 2; continue; }
+        if (isWord(w, "score_field") && hasValue) { ix.scoreField = a[i + 1]; i += 2; continue; }
+        if (isWord(w, "payload_field") && hasValue) { ix.payloadField = a[i + 1]; i += 2; continue; }
+        if ((isWord(w, "language") || isWord(w, "language_field") || isWord(w, "temporary")
+            || isWord(w, "maxtextfields")) && hasValue && !isWord(a[i + 1], "schema")) { i += 2; continue; }
+        if (isWord(w, "skipinitialscan")) { skipScan = true; }
+        i += 1;
+    }
+    if (i >= a.length) { error(out, "No schema found"); return; }
+    i += 1;
+    while (i < a.length) {
+        let f: Field = {
+            path: a[i], alias: a[i], type: F_TEXT, sortable: false, separator: b",", caseSensitive: false,
+            noIndex: false, noStem: false, weight: 1.0, json: [], dim: 0, metric: L2, wide: false
+        };
+        i += 1;
+        if (i + 1 < a.length && isWord(a[i], "as")) { f.alias = a[i + 1]; i += 2; }
+        if (i >= a.length) { error(out, `Field \`${textOf(f.path)}\` has no type`); return; }
+        const t = a[i];
+        if (isWord(t, "text")) { f.type = F_TEXT; }
+        else if (isWord(t, "tag")) { f.type = F_TAG; if (ix.on === DOCUMENT) { f.separator = b""; } }
+        else if (isWord(t, "numeric")) { f.type = F_NUMERIC; }
+        else if (isWord(t, "geo")) { f.type = F_GEO; }
+        else if (isWord(t, "geoshape")) { f.type = F_GEOSHAPE; }
+        else if (isWord(t, "vector")) {
+            f.type = F_VECTOR;
+            // VECTOR FLAT|HNSW n attribute value ...
+            if (i + 2 >= a.length) { error(out, "Bad arguments for vector field"); return; }
+            const n = intOf(a[i + 2]) ?? -1;
+            if (n < 0 || n % 2 !== 0 || i + 3 + n > a.length) { error(out, "Bad arguments for vector field"); return; }
+            let k = i + 3;
+            while (k < i + 3 + n) {
+                const name = a[k]; const v = a[k + 1];
+                if (isWord(name, "dim")) { f.dim = intOf(v) ?? 0; }
+                else if (isWord(name, "type")) {
+                    if (isWord(v, "float64")) { f.wide = true; }
+                    else if (!isWord(v, "float32")) {
+                        error(out, `Bad arguments for vector field: unsupported type ${string(v)}`);
+                        return;
+                    }
+                }
+                else if (isWord(name, "distance_metric")) {
+                    if (isWord(v, "l2")) { f.metric = L2; } else if (isWord(v, "ip")) { f.metric = IP; }
+                    else if (isWord(v, "cosine")) { f.metric = COSINE; }
+                    else { error(out, "Bad arguments for vector field: invalid metric"); return; }
+                }
+                k += 2;
+            }
+            if (f.dim <= 0) { error(out, "Bad arguments for vector field: DIM is required"); return; }
+            i += 2 + n;
+        }
+        else { error(out, `Invalid field type for field \`${textOf(f.path)}\``); return; }
+        i += 1;
+        while (i < a.length) {
+            const o = a[i];
+            if (isWord(o, "sortable")) { f.sortable = true; i += 1; continue; }
+            if (isWord(o, "nostem")) { f.noStem = true; i += 1; continue; }
+            if (isWord(o, "unf") || isWord(o, "withsuffixtrie") || isWord(o, "indexempty") || isWord(o, "indexmissing")
+                || isWord(o, "flat") || isWord(o, "spherical")) {
+                    i += 1;
+                    continue;
+                }
+            if (isWord(o, "noindex")) { f.noIndex = true; i += 1; continue; }
+            if (isWord(o, "casesensitive")) { f.caseSensitive = true; i += 1; continue; }
+            if (isWord(o, "separator") && i + 1 < a.length) { f.separator = a[i + 1]; i += 2; continue; }
+            if (isWord(o, "weight") && i + 1 < a.length) { f.weight = floatOf(a[i + 1]) ?? 1.0; i += 2; continue; }
+            if (isWord(o, "phonetic") && i + 1 < a.length) { i += 2; continue; }
+            break;
+        }
+        if (ix.on === DOCUMENT) {
+            try { f.json = [readPath(string(f.path))]; }
+            catch (e) { error(out, `Invalid JSONPath '${textOf(f.path)}'`); return; }
+        }
+        ix.fields.push(f);
+        ix.tags.push(new Map<string, Map<i64, bool>>());
+        ix.totals.push(0);
+    }
+    if (ix.fields.length === 0) { error(out, "Fields arguments are missing"); return; }
+    if (ix.prefixes.length === 0) { ix.prefixes.push(b""); }
+    if (!skipScan) { for (const key of ks.keys(0)) { if (covers(ix, key)) { indexKey(ix, ks, key); } } }
+    self.indexes.push(ix);
+    ok(out);
+}
+/** FT.DROPINDEX index [DD]: DD deletes the documents too. */
+export function Search.drop(self: mut Search, ks: mut Keyspace, a: Vec<bytes>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    if (a.length > 2 && isWord(a[2], "dd")) {
+        let keys: Vec<bytes> = [];
+        for (const d of self.indexes[i].docs) { if (d.live) { keys.push(d.key); } }
+        for (const k of keys) { ks.delete(0, k); }
+    }
+    const name = self.indexes[i].name;
+    let gone: Vec<bytes> = [];
+    for (const [alias, target] of self.aliases) { if (target === name) { gone.push(alias); } }
+    for (const alias of gone) { self.aliases.delete(alias); }
+    self.indexes.splice(i, 1);
+    ok(out);
+}
+/** FT.ALTER index [SKIPINITIALSCAN] SCHEMA ADD field [AS alias] type [options] ... */
+export function Search.alter(self: mut Search, ks: mut Keyspace, a: Vec<bytes>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    let at: i64 = 2;
+    while (at < a.length && !isWord(a[at], "add")) { at += 1; }
+    if (at >= a.length) { error(out, "ERR syntax error"); return; }
+    // The definition with the added fields at the end of its schema, built again over every key.
+    let def = self.indexes[i].def;
+    for (const k of range(at + 1, a.length)) { def.push(a[k]); }
+    const old = self.indexes[i];
+    self.indexes.splice(i, 1);
+    let made = b"";
+    self.create(ks, def, made);
+    if (made.length > 0 && made[0] === 45u) { self.indexes.splice(i, 0, old); out += made; return; }
+    // The new index keeps the old one's place and synonyms.
+    let fresh = self.indexes.pop()!;
+    fresh.synonyms = old.synonyms;
+    self.indexes.splice(i, 0, fresh);
+    ok(out);
+}
+/** FT._LIST. */
+export function Search.list(self: Search, out: mut bytes): void {
+    array(out, self.indexes.length);
+    for (const ix of self.indexes) { bulk(out, ix.name); }
+}
+/** A shard's counts of FT.INFO: documents, the largest id, terms, records and indexing failures. */
+function Search.counts(self: Search, i: i64): Vec<i64> {
+    const ix = self.indexes[i];
+    let records: i64 = 0;
+    for (const [t, ds] of ix.terms) { records += ds.size(); }
+    return [ix.live, ix.nextId - 1, ix.terms.size(), records, ix.failures];
+}
+/** FT.INFO index, in RediSearch 2's order (node-redis reads it by position); COUNTS are every shard's sums. */
+export function Search.info(self: Search, a: Vec<bytes>, counts: Vec<i64>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    const ix = self.indexes[i];
+    const c = counts.length === 5 ? counts : self.counts(i);
+    array(out, 50);
+    bulkText(out, "index_name"); bulk(out, ix.name);
+    bulkText(out, "index_options"); array(out, 0);
+    bulkText(out, "index_definition");
+    array(out, 6);
+    bulkText(out, "key_type"); bulkText(out, ix.on === DOCUMENT ? "JSON" : "HASH");
+    bulkText(out, "prefixes"); array(out, ix.prefixes.length); for (const p of ix.prefixes) { bulk(out, p); }
+    bulkText(out, "default_score"); bulkText(out, `${ix.defaultScore}`);
+    bulkText(out, "attributes");
+    array(out, ix.fields.length);
+    for (const f of ix.fields) {
+        let n: i64 = 6;
+        if (f.type === F_TAG) { n += 2; }
+        if (f.type === F_TEXT) { n += 2; }
+        if (f.type === F_VECTOR) { n += 6; }
+        if (f.sortable) { n += 1; }
+        if (f.noIndex) { n += 1; }
+        if (f.noStem) { n += 1; }
+        array(out, n);
+        bulkText(out, "identifier"); bulk(out, f.path);
+        bulkText(out, "attribute"); bulk(out, f.alias);
+        bulkText(out, "type"); bulkText(out, TYPE_NAMES[f.type]);
+        if (f.type === F_TAG) { bulkText(out, "SEPARATOR"); bulk(out, f.separator); }
+        if (f.type === F_TEXT) { bulkText(out, "WEIGHT"); bulkText(out, `${f.weight}`); }
+        if (f.type === F_VECTOR) {
+            bulkText(out, "dim"); integer(out, f.dim);
+            bulkText(out, "distance_metric"); bulkText(out, f.metric === L2 ? "L2" : f.metric === IP ? "IP" : "COSINE");
+            bulkText(out, "data_type"); bulkText(out, f.wide ? "FLOAT64" : "FLOAT32");
+        }
+        if (f.sortable) { bulkText(out, "SORTABLE"); }
+        if (f.noIndex) { bulkText(out, "NOINDEX"); }
+        if (f.noStem) { bulkText(out, "NOSTEM"); }
+    }
+    const names = [
+        "num_docs", "max_doc_id", "num_terms", "num_records", "inverted_sz_mb", "vector_index_sz_mb",
+        "total_inverted_index_blocks", "offset_vectors_sz_mb", "doc_table_size_mb", "sortable_values_size_mb",
+        "key_table_size_mb", "records_per_doc_avg", "bytes_per_record_avg", "offsets_per_term_avg",
+        "offset_bits_per_record_avg", "hash_indexing_failures", "indexing", "percent_indexed"
+    ];
+    for (const name of names) {
+        bulkText(out, name);
+        if (name === "num_docs") { bulkText(out, `${c[0]}`); }
+        else if (name === "max_doc_id") { bulkText(out, `${c[1]}`); }
+        else if (name === "num_terms") { bulkText(out, `${c[2]}`); }
+        else if (name === "num_records") { bulkText(out, `${c[3]}`); }
+        else if (name === "hash_indexing_failures") { bulkText(out, `${c[4]}`); }
+        else if (name === "records_per_doc_avg") { bulkText(out, c[0] > 0 ? `${f64(c[3]) / f64(c[0])}` : "0"); }
+        else if (name === "percent_indexed") { bulkText(out, "1"); }
+        else { bulkText(out, "0"); }
+    }
+    bulkText(out, "gc_stats");
+    array(out, 14);
+    for (const name of ["bytes_collected", "total_ms_run", "total_cycles", "average_cycle_time_ms", "last_run_time_ms",
+        "gc_numeric_trees_missed", "gc_blocks_denied"]) { bulkText(out, name); bulkText(out, "0"); }
+    bulkText(out, "cursor_stats");
+    array(out, 8);
+    for (const name of ["global_idle", "global_total", "index_capacity", "index_total"]) {
+        bulkText(out, name);
+        integer(out, 0);
+    }
+    bulkText(out, "stopwords_list");
+    array(out, ix.stopwords.length);
+    for (const w of ix.stopwords) { bulkText(out, w); }
+}
+/** FT.INFO's part on a shard: its counts. */
+export function Search.infoPart(self: Search, a: Vec<bytes>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    const c = self.counts(i);
+    array(out, c.length);
+    for (const x of c) { integer(out, x); }
+}
+/** FT.TAGVALS index field: the field's tags. */
+export function Search.tagvals(self: Search, a: Vec<bytes>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    const f = fieldIndex(self.indexes[i], a[2]);
+    if (f < 0 || self.indexes[i].fields[f].type !== F_TAG) { error(out, "No such field"); return; }
+    let vals: Vec<string> = [];
+    for (const [t, ds] of self.indexes[i].tags[f]) { if (ds.size() > 0) { vals.push(t); } }
+    array(out, vals.length);
+    for (const v of vals) { bulkText(out, v); }
+}
+/** FT.ALIASADD alias index, FT.ALIASUPDATE alias index, FT.ALIASDEL alias. */
+export function Search.alias(self: mut Search, verb: string, a: Vec<bytes>, out: mut bytes): void {
+    if (verb === "del") {
+        if (self.aliases.get(a[1]) === undefined) { error(out, "Alias does not exist"); return; }
+        self.aliases.delete(a[1]);
+        ok(out);
+        return;
+    }
+    if (a.length < 3) { error(out, "ERR wrong number of arguments"); return; }
+    const i = self.find(a[2]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    if (verb === "add" && (self.aliases.get(a[1]) !== undefined || self.find(a[1]) >= 0)) {
+        error(out, "Alias already exists");
+        return;
+    }
+    self.aliases.set(a[1], self.indexes[i].name);
+    ok(out);
+}
+/** FT.DICTADD dict term..., FT.DICTDEL dict term..., FT.DICTDUMP dict. */
+export function Search.dict(self: mut Search, verb: string, a: Vec<bytes>, out: mut bytes): void {
+    let terms = self.dicts.get(a[1]) ?? [];
+    if (verb === "dump") {
+        const sorted = terms.toSorted((x, y) => { return x < y; });
+        array(out, sorted.length);
+        for (const t of sorted) { bulk(out, t); }
+        return;
+    }
+    let n: i64 = 0;
+    for (const t of a.slice(2, a.length)) {
+        const at = terms.indexOf(t);
+        if (verb === "add" && at < 0) { terms.push(t); n += 1; }
+        if (verb === "del" && at >= 0) { terms.splice(at, 1); n += 1; }
+    }
+    if (terms.length === 0) { self.dicts.delete(a[1]); } else { self.dicts.set(a[1], terms); }
+    integer(out, n);
+}
+/** FT.SYNUPDATE index group [SKIPINITIALSCAN] term..., FT.SYNDUMP index. */
+export function Search.synonyms(self: mut Search, verb: string, a: Vec<bytes>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    if (verb === "dump") {
+        let groupsOf = new Map<string, Vec<string>>();
+        let order: Vec<string> = [];
+        for (const [g, terms] of self.indexes[i].synonyms) {
+            for (const t of terms) {
+                if (!groupsOf.has(t)) { order.push(t); }
+                groupsOf.push(t, g);
+            }
+        }
+        array(out, 2 * order.length);
+        for (const t of order) {
+            bulkText(out, t);
+            const gs = groupsOf.get(t) ?? [];
+            array(out, gs.length);
+            for (const g of gs) { bulkText(out, g); }
+        }
+        return;
+    }
+    if (a.length < 4) { error(out, "ERR wrong number of arguments for 'ft.synupdate' command"); return; }
+    let from: i64 = 3;
+    if (isWord(a[3], "skipinitialscan")) { from = 4; }
+    const g = string(a[2]);
+    let terms = self.indexes[i].synonyms.get(g) ?? [];
+    for (const t of a.slice(from, a.length)) {
+        const w = string(t).toLowerCase();
+        if (!terms.includes(w)) { terms.push(w); }
+    }
+    self.indexes[i].synonyms.set(g, terms);
+    ok(out);
+}
+/** FT.CONFIG GET pattern | SET name value | HELP pattern. */
+export function Search.configure(self: mut Search, a: Vec<bytes>, out: mut bytes): void {
+    if (a.length >= 4 && isWord(a[1], "set")) {
+        const name = string(a[2]).toUpperCase();
+        if (self.config.get(name) === undefined) { error(out, "Invalid option"); return; }
+        self.config.set(name, string(a[3]));
+        ok(out);
+        return;
+    }
+    if (a.length >= 3 && (isWord(a[1], "get") || isWord(a[1], "help"))) {
+        const pattern = string(a[2]).toUpperCase();
+        let names: Vec<string> = [];
+        for (const [name, v] of self.config) { if (pattern === "*" || pattern === name) { names.push(name); } }
+        array(out, names.length);
+        for (const name of names) {
+            array(out, 2);
+            bulkText(out, name);
+            bulkText(out, self.config.get(name) ?? "");
+        }
+        return;
+    }
+    error(out, "ERR unknown subcommand");
+}
+function covers(ix: Index, key: bytes): bool {
+    for (const p of ix.prefixes) { if (key.length >= p.length && key.slice(0, p.length) === p) { return true; } }
+    return false;
+}
+
+// ---- indexing -----------------------------------------------------------------------------------
+
+/** Indexes KEY of database 0 again in every index that covers it (after a write, a delete or an expiry). */
+export function Search.update(self: mut Search, ks: mut Keyspace, key: bytes): void {
+    for (const i of range(0, self.indexes.length)) {
+        if (!covers(self.indexes[i], key)) { continue; }
+        unindex(self.indexes[i], key);
+        indexKey(self.indexes[i], ks, key);
+    }
+}
+function posting(f: i64, mark: string, term: string): string { return `${f}${mark}${term}`; }
+function addPosting(ix: mut Index, k: string, slot: i64): void {
+    let m = ix.terms.get(k) ?? new Map<i64, i64>();
+    m.set(slot, (m.get(slot) ?? 0) + 1);
+    ix.terms.set(k, m);
+}
+function dropPosting(ix: mut Index, k: string, slot: i64): void {
+    const m = ix.terms.get(k);
+    if (m === undefined) { return; }
+    let p = m;
+    p.delete(slot);
+    if (p.size() === 0) { ix.terms.delete(k); } else { ix.terms.set(k, p); }
+}
+/** The terms text field F indexes for TEXT: each token, and its stem when the stem differs. */
+function textTerms(ix: Index, f: i64, text: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const t of tokens(text)) {
+        out.push(posting(f, EXACT_MARK, t));
+        if (!ix.fields[f].noStem) { const s = stem(t); if (s !== t) { out.push(posting(f, STEM_MARK, s)); } }
+    }
+    return out;
+}
+function unindex(ix: mut Index, key: bytes): void {
+    const found = ix.byKey.get(key);
+    if (found === undefined) { return; }
+    const slot = found;
+    const d = ix.docs[slot];
+    for (const f of range(0, ix.fields.length)) {
+        for (const t of d.tags[f]) {
+            const ds = ix.tags[f].get(t);
+            if (ds !== undefined) {
+                let m = ds;
+                m.delete(slot);
+                if (m.size() === 0) { ix.tags[f].delete(t); } else { ix.tags[f].set(t, m); }
+            }
+        }
+        if (ix.fields[f].type === F_TEXT) {
+            for (const k of textTerms(ix, f, d.texts[f])) { dropPosting(ix, k, slot); }
+            ix.totals[f] -= d.lengths[f];
+        }
+    }
+    ix.docs[slot].live = false;
+    ix.docs[slot].key = b"";
+    ix.free.push(slot);
+    ix.live -= 1;
+    ix.byKey.delete(key);
+}
+/** The text values of a JSON value (a string, number or boolean, or an array's), and its numbers. */
+function jsonValues(v: Json, values: mut Vec<string>, nums: mut Vec<f64>): void {
+    if (v.kind === "array") {
+        for (const x of v.items) { if (x.kind !== "array" && x.kind !== "object") { jsonValues(x, values, nums); } }
+        return;
+    }
+    if (v.kind === "number") { nums.push(v.value); values.push(stringify(v)); }
+    else if (v.kind === "string") {
+        values.push(v.value);
+        const x = floatOf(utf8(v.value));
+        if (x !== undefined) { nums.push(x); }
+    }
+    else if (v.kind === "boolean") { values.push(v.value ? "true" : "false"); }
+}
+/** A vector from a hash's blob (little-endian floats) or a JSON array, or none when it has the wrong size. */
+function vectorOf(f: Field, blob: Option<bytes>, json: Vec<Json>): Option<Vec<f32>> {
+    if (blob !== undefined) {
+        const b = blob;
+        if (!f.wide && b.length === f.dim * 4) { return unpackF32s(b, 0, f.dim); }
+        if (f.wide && b.length === f.dim * 8) {
+            let v: Vec<f32> = [];
+            for (const i of range(0, f.dim)) { v.push(b.readF64LE(i * 8)); }
+            return v;
+        }
+        return undefined;
+    }
+    for (const j of json) {
+        if (j.kind !== "array" || j.items.length !== f.dim) { continue; }
+        let v: Vec<f32> = [];
+        for (const x of j.items) { if (x.kind !== "number") { return undefined; } v.push(x.value); }
+        return v;
+    }
+    return undefined;
+}
+/** A query's vector: little-endian floats of the field's type. */
+function queryVector(f: Field, b: bytes): Vec<f32> throws string {
+    const v = vectorOf(f, b, []);
+    if (v === undefined) {
+        throw `Error parsing vector similarity query: query vector blob size (${b.length}) does not match index's expected size (${f.dim * (f.wide ? 8 : 4)}).`;
+    }
+    return v;
+}
+/** The distance RediSearch reports: squared L2, 1 - cosine similarity, or 1 - inner product. */
+function vectorDistance(f: Field, a: Vec<f32>, b: Vec<f32>): f64 {
+    const d = distance(f.metric, a, b);
+    return f.metric === IP ? 1.0 + d : d;
+}
+function pointOf(text: string): Option<Vec<f64>> {
+    const parts = text.split(",");
+    if (parts.length !== 2) { return undefined; }
+    const lon = floatOf(utf8(parts[0].trim())); const lat = floatOf(utf8(parts[1].trim()));
+    if (lon === undefined || lat === undefined) { return undefined; }
+    if (lon < -180.0 || lon > 180.0 || lat < -85.05112878 || lat > 85.05112878) { return undefined; }
+    return [lon, lat];
+}
+function indexKey(ix: mut Index, ks: mut Keyspace, key: bytes): void {
+    const slot = ks.find(0, key);
+    if (slot < 0 || ks.entries[slot].kind !== ix.on) { ks.entries.length = 0; return; }
+    let d: Doc = {
+        key: key, id: ix.nextId, live: true, score: ix.defaultScore, payload: b"", tags: [], numbers: [], texts: [],
+        lengths: [], maxFreq: 1, vectors: [], points: [], present: []
+    };
+    let doc: Json = { kind: "null" };
+    if (ix.on === DOCUMENT) { doc = ks.jsonDoc(slot); }
+    else {
+        const sc = ks.hget(slot, ix.scoreField);
+        if (sc !== undefined) { d.score = floatOf(sc) ?? ix.defaultScore; }
+        const pl = ks.hget(slot, ix.payloadField);
+        if (pl !== undefined) { d.payload = pl; }
+    }
+    for (const f of range(0, ix.fields.length)) {
+        const field = ix.fields[f];
+        let values: Vec<string> = [];
+        let nums: Vec<f64> = [];
+        let blob: Option<bytes> = undefined;
+        let found: Vec<Json> = [];
+        let present = false;
+        if (ix.on === HASH) {
+            const v = ks.hget(slot, field.path);
+            if (v !== undefined) {
+                present = true;
+                if (field.type === F_VECTOR) { blob = v; }
+                else {
+                    values.push(string(v));
+                    const x = floatOf(v);
+                    if (x !== undefined) { nums.push(x); }
+                }
+            }
+        } else {
+            found = field.json[0].select(doc);
+            present = found.length > 0;
+            for (const v of found) { jsonValues(v, values, nums); }
+        }
+        let tags: Vec<string> = [];
+        let vectors: Vec<f32> = [];
+        let points: Vec<f64> = [];
+        let joined = "";
+        if (present) {
+            if (field.type !== F_VECTOR) { joined = values.join(field.type === F_TEXT ? " " : ","); }
+            if (field.type === F_NUMERIC && nums.length === 0) { ix.failures += 1; ks.entries.length = 0; return; }
+            if (field.type === F_TAG) {
+                for (const v of values) {
+                    for (const t of splitTags(v, field.separator)) {
+                        tags.push(field.caseSensitive ? t : t.toLowerCase());
+                    }
+                }
+            } else if (field.type === F_GEO) {
+                for (const v of values) {
+                    const p = pointOf(v);
+                    if (p === undefined) { ix.failures += 1; ks.entries.length = 0; return; }
+                    points.push(p[0]); points.push(p[1]);
+                }
+            } else if (field.type === F_VECTOR) {
+                const v = vectorOf(field, blob, found);
+                if (v === undefined) { ix.failures += 1; ks.entries.length = 0; return; }
+                vectors = v;
+            }
+        }
+        d.tags.push(tags);
+        d.numbers.push(field.type === F_NUMERIC ? nums : []);
+        d.texts.push(joined);
+        d.lengths.push(0);
+        d.vectors.push(vectors);
+        d.points.push(points);
+        d.present.push(present);
+    }
+    if (ix.filter.length > 0) {
+        let keep = false;
+        try { keep = truthOf(evaluate(ix.filter[0], rowOf(ix, ks, slot, d, [], 0.0))); } catch {}
+        if (!keep) { ks.entries.length = 0; return; }
+    }
+    // The document takes a free slot (its postings were dropped with it) or a new one.
+    let at = ix.docs.length;
+    if (ix.free.length > 0) { at = ix.free.pop()!; ix.docs[at] = d; } else { ix.docs.push(d); }
+    ix.nextId += 1;
+    ix.live += 1;
+    ix.byKey.set(key, at);
+    for (const f of range(0, ix.fields.length)) {
+        const field = ix.fields[f];
+        if (field.noIndex) { continue; }
+        if (field.type === F_TAG) {
+            for (const t of d.tags[f]) {
+                let m = ix.tags[f].get(t) ?? new Map<i64, bool>();
+                m.set(at, true);
+                ix.tags[f].set(t, m);
+            }
+        } else if (field.type === F_TEXT) {
+            let length: i64 = 0;
+            let freq = new Map<string, i64>();
+            const exact = `${f}${EXACT_MARK}`;
+            for (const k of textTerms(ix, f, d.texts[f])) {
+                addPosting(ix, k, at);
+                if (k.startsWith(exact)) {
+                    length += 1;
+                    const n = (freq.get(k) ?? 0) + 1;
+                    freq.set(k, n);
+                    if (n > ix.docs[at].maxFreq) { ix.docs[at].maxFreq = n; }
+                }
+            }
+            ix.docs[at].lengths[f] = length;
+            ix.totals[f] += length;
+        }
+    }
+    ks.entries.length = 0;
+}
+function truthOf(v: Json): bool {
+    if (v.kind === "number") { return v.value !== 0.0; }
+    if (v.kind === "string") { return v.value !== ""; }
+    if (v.kind === "boolean") { return v.value; }
+    return v.kind !== "null";
+}
+function splitTags(v: string, sep: bytes): Vec<string> {
+    let out: Vec<string> = [];
+    if (sep.length === 0) { const t = v.trim(); if (t !== "") { out.push(t); } return out; }
+    for (const part of v.split(string(sep))) { const t = part.trim(); if (t !== "") { out.push(t); } }
+    return out;
+}
+
+// ---- matching -----------------------------------------------------------------------------------
+
+function every(ix: Index): Map<i64, bool> {
+    let out = new Map<i64, bool>();
+    for (const i of range(0, ix.docs.length)) { if (ix.docs[i].live) { out.set(i, true); } }
+    return out;
+}
+function textFields(ix: Index, fields: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const f of range(0, ix.fields.length)) {
+        if (ix.fields[f].type !== F_TEXT || ix.fields[f].noIndex) { continue; }
+        if (fields.length === 0 || fields.includes(f)) { out.push(f); }
+    }
+    return out;
+}
+/** Whether TERM fits WORD in MODE. */
+function fits(term: string, word: string, mode: i64, fuzz: i64): bool {
+    if (mode === W_PREFIX) { return term.startsWith(word); }
+    if (mode === W_SUFFIX) { return term.endsWith(word); }
+    if (mode === W_INFIX) { return term.includes(word); }
+    if (mode === W_FUZZY) { return editDistance(utf8(term), utf8(word), fuzz + 1) <= fuzz; }
+    if (mode === W_PATTERN) { return globMatch(utf8(word), utf8(term)); }
+    return term === word;
+}
+/** A posting key's field and term, when it is an exact term (not a stem). */
+type KeyParts = { field: i64; term: string; exact: bool; };
+function partsOf(k: string): KeyParts {
+    const b = utf8(k);
+    let sep: i64 = 0;
+    while (sep < b.length && b[sep] !== 1u && b[sep] !== 2u) { sep += 1; }
+    if (sep >= b.length) { return { field: -1, term: "", exact: false }; }
+    return {
+        field: parseInt(string(b.slice(0, sep))) ?? -1, term: string(b.slice(sep + 1, b.length)), exact: b[sep] === 1u
+    };
+}
+/** The terms a word reaches in the fields: itself (and its synonyms and stem), or those its mode fits. */
+function reached(ix: Index, fields: Vec<i64>, word: string, mode: i64, fuzz: i64, verbatim: bool): Vec<string> {
+    let out: Vec<string> = [];
+    if (mode !== W_EXACT) {
+        for (const [k, ds] of ix.terms) {
+            const p = partsOf(k);
+            if (p.exact && fields.includes(p.field) && fits(p.term, word, mode, fuzz)) { out.push(k); }
+        }
+        return out;
+    }
+    let words: Vec<string> = [word];
+    for (const [g, group] of ix.synonyms) {
+        if (group.includes(word)) { for (const w of group) { if (!words.includes(w)) { words.push(w); } } }
+    }
+    for (const f of fields) {
+        for (const w of words) {
+            out.push(posting(f, EXACT_MARK, w));
+            if (!verbatim && !ix.fields[f].noStem) {
+                const s = stem(w);
+                out.push(posting(f, STEM_MARK, s));
+                if (s !== w) { out.push(posting(f, EXACT_MARK, s)); }
+            }
+        }
+    }
+    return out;
+}
+function holders(ix: Index, keys: Vec<string>, out: mut Map<i64, bool>): void {
+    for (const k of keys) {
+        const ds = ix.terms.get(k);
+        if (ds !== undefined) { for (const [slot, tf] of ds) { out.set(slot, true); } }
+    }
+}
+function matchTerm(ix: Index, n: QNode, verbatim: bool): Map<i64, bool> {
+    let out = new Map<i64, bool>();
+    const fields = textFields(ix, n.fields);
+    const mode = n.modes[0];
+    if (mode === W_EXACT) {
+        const words = tokens(n.words[0]);
+        if (words.length === 0) { return every(ix); }
+        if (words.length > 1) {
+            let p = n; p.k = Q_PHRASE; p.slop = 0;
+            return matchPhrase(ix, p);
+        }
+        if (ix.stopwords.includes(words[0])) { return every(ix); }
+        holders(ix, reached(ix, fields, words[0], mode, n.fuzz, verbatim || n.verbatim), out);
+        return out;
+    }
+    const word = mode === W_PATTERN ? n.words[0] : n.words[0].toLowerCase();
+    holders(ix, reached(ix, fields, word, mode, n.fuzz, true), out);
+    return out;
+}
+/** A phrase: its words in a text field, at most SLOP other words between them (none by default), and in order unless
+ * a slop is given without INORDER. */
+function matchPhrase(ix: Index, n: QNode): Map<i64, bool> {
+    let out = new Map<i64, bool>();
+    const words = tokens(n.words[0]);
+    if (words.length === 0) { return every(ix); }
+    const fields = textFields(ix, n.fields);
+    // Candidates: the documents that hold every word somewhere.
+    let candidates = every(ix);
+    for (const w of words) {
+        if (ix.stopwords.includes(w)) { continue; }
+        let holds = new Map<i64, bool>();
+        holders(ix, reached(ix, fields, w, W_EXACT, 0, true), holds);
+        let both = new Map<i64, bool>();
+        for (const [slot, b] of holds) { if (candidates.has(slot)) { both.set(slot, true); } }
+        candidates = both;
+    }
+    const slop = n.slop < 0 ? 0 : n.slop;
+    const ordered = n.slop < 0 || n.inorder;
+    for (const [slot, b] of candidates) {
+        for (const f of fields) {
+            if (near(tokens(ix.docs[slot].texts[f]), words, slop, ordered)) { out.set(slot, true); break; }
+        }
+    }
+    return out;
+}
+/** Whether TEXT holds WORDS within SLOP extra words (in their order when ORDERED). */
+function near(text: Vec<string>, words: Vec<string>, slop: i64, ordered: bool): bool {
+    for (const start of range(0, text.length)) {
+        if (ordered && text[start] !== words[0]) { continue; }
+        let end = start + words.length + slop;
+        if (end > text.length) { end = text.length; }
+        const window = text.slice(start, end);
+        if (ordered) {
+            let at: i64 = 0;
+            for (const w of window) { if (at < words.length && w === words[at]) { at += 1; } }
+            if (at === words.length) { return true; }
+        } else {
+            let all = true;
+            for (const w of words) { if (!window.includes(w)) { all = false; break; } }
+            if (all) { return true; }
+        }
+    }
+    return false;
+}
+function matchTags(ix: Index, n: QNode): Map<i64, bool> {
+    let out = new Map<i64, bool>();
+    const f = n.fields[0];
+    const sensitive = ix.fields[f].caseSensitive;
+    for (const i of range(0, n.words.length)) {
+        const w = sensitive ? n.words[i] : n.words[i].toLowerCase();
+        const mode = n.modes[i];
+        if (mode === W_EXACT) {
+            const ds = ix.tags[f].get(w);
+            if (ds !== undefined) { for (const [slot, b] of ds) { out.set(slot, true); } }
+            continue;
+        }
+        for (const [tag, ds] of ix.tags[f]) {
+            if (fits(tag, w, mode, 0)) { for (const [slot, b] of ds) { out.set(slot, true); } }
+        }
+    }
+    return out;
+}
+/** The documents node N holds; YIELDS gets the vector distances a range names. */
+function matches(
+    ix: Index, n: QNode, verbatim: bool, yields: mut Map<string, Map<i64, f64>>
+): Map<i64, bool> throws string {
+    const k = n.k;
+    if (k === Q_ALL || k === Q_OPTIONAL) { return every(ix); }
+    if (k === Q_NONE) { return new Map<i64, bool>(); }
+    if (k === Q_TERM) { return matchTerm(ix, n, verbatim); }
+    if (k === Q_PHRASE) { return matchPhrase(ix, n); }
+    if (k === Q_TAG) { return matchTags(ix, n); }
+    let out = new Map<i64, bool>();
+    if (k === Q_NUMERIC || k === Q_GEO || k === Q_VRANGE || k === Q_MISSING) {
+        const f = n.fields[0];
+        let q: Vec<f32> = [];
+        if (k === Q_VRANGE) { q = queryVector(ix.fields[f], n.vector); }
+        let dist = new Map<i64, f64>();
+        for (const slot of range(0, ix.docs.length)) {
+            const d = ix.docs[slot];
+            if (!d.live) { continue; }
+            if (k === Q_MISSING) { if (!d.present[f]) { out.set(slot, true); } continue; }
+            if (k === Q_NUMERIC) {
+                for (const x of d.numbers[f]) {
+                    if ((n.loOpen ? x > n.lo : x >= n.lo) && (n.hiOpen ? x < n.hi : x <= n.hi)) {
+                        out.set(slot, true);
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (k === Q_GEO) {
+                let p: i64 = 0;
+                while (p + 1 < d.points[f].length) {
+                    if (geoDistance(n.lon, n.lat, d.points[f][p], d.points[f][p + 1]) <= n.radius) {
+                        out.set(slot, true);
+                        break;
+                    }
+                    p += 2;
+                }
+                continue;
+            }
+            if (d.vectors[f].length === 0) { continue; }
+            const x = vectorDistance(ix.fields[f], d.vectors[f], q);
+            if (x <= n.radius) { out.set(slot, true); dist.set(slot, x); }
+        }
+        if (k === Q_VRANGE && n.alias !== "") { yields.set(n.alias, dist); }
+        return out;
+    }
+    if (k === Q_NOT) {
+        const no = matches(ix, n.kids[0], verbatim, yields);
+        for (const [slot, b] of every(ix)) { if (!no.has(slot)) { out.set(slot, true); } }
+        return out;
+    }
+    if (k === Q_OR) {
+        for (const kid of n.kids) {
+            for (const [slot, b] of matches(ix, kid, verbatim, yields)) { out.set(slot, true); }
+        }
+        return out;
+    }
+    // AND: the smallest set first.
+    let sets: Vec<Map<i64, bool>> = [];
+    for (const kid of n.kids) { sets.push(matches(ix, kid, verbatim, yields)); }
+    let smallest: i64 = 0;
+    for (const i of range(1, sets.length)) { if (sets[i].size() < sets[smallest].size()) { smallest = i; } }
+    for (const [slot, b] of sets[smallest]) {
+        let all = true;
+        for (const s of sets) { if (!s.has(slot)) { all = false; break; } }
+        if (all) { out.set(slot, true); }
+    }
+    return out;
+}
+
+// ---- scoring ------------------------------------------------------------------------------------
+
+/** A scored word of the query: the posting keys it reaches, and its weight. */
+type Scored = { keys: Vec<string>; weight: f64; };
+/** The words that score: those not under a negation. */
+function scored(ix: Index, n: QNode, verbatim: bool, out: mut Vec<Scored>): void {
+    if (n.k === Q_NOT) { return; }
+    if (n.k === Q_TERM || n.k === Q_PHRASE) {
+        const fields = textFields(ix, n.fields);
+        const mode = n.modes.length > 0 ? n.modes[0] : W_EXACT;
+        const words = mode === W_EXACT ? tokens(n.words[0]) : [n.words[0].toLowerCase()];
+        for (const w of words) {
+            if (mode === W_EXACT && ix.stopwords.includes(w)) { continue; }
+            out.push(
+                {
+                    keys: reached(ix, fields, w, mode, n.fuzz, verbatim || n.verbatim || mode !== W_EXACT),
+                    weight: n.weight
+                }
+            );
+        }
+        return;
+    }
+    for (const kid of n.kids) { scored(ix, kid, verbatim, out); }
+}
+/** The score of the document in SLOT for the scored words, by SCORER. */
+function score(ix: Index, slot: i64, words: Vec<Scored>, scorer: string): f64 {
+    const d = ix.docs[slot];
+    if (scorer === "DOCSCORE") { return d.score; }
+    let total = 0.0;
+    for (const w of words) {
+        for (const k of w.keys) {
+            const ds = ix.terms.get(k);
+            if (ds === undefined) { continue; }
+            const tf = ds.get(slot);
+            if (tf === undefined) { continue; }
+            const f = partsOf(k).field;
+            const weight = ix.fields[f].weight * w.weight;
+            if (scorer === "DISMAX") { total += f64(tf) * weight; continue; }
+            if (scorer === "BM25" || scorer === "BM25STD") {
+                const avg = ix.live > 0 && ix.totals[f] > 0 ? f64(ix.totals[f]) / f64(ix.live) : 1.0;
+                total += weight * bm25Idf(ix.live, ds.size()) * saturate(f64(tf), f64(d.lengths[f]), avg);
+                continue;
+            }
+            // TFIDF: frequency times weight times log2(1 + N / df), over the document's largest frequency.
+            total += f64(tf) * weight * log2(1.0 + f64(ix.live) / f64(ds.size()));
+        }
+    }
+    if (scorer === "DISMAX") { return total; }
+    if (scorer === "TFIDF") { total = total / f64(d.maxFreq); }
+    else if (scorer === "TFIDF.DOCNORM") {
+        let length: i64 = 0; for (const n of d.lengths) { length += n; }
+        if (length > 0) { total = total / f64(length); }
+    }
+    return total * d.score;
+}
+
+// ---- FT.SEARCH ----------------------------------------------------------------------------------
+
+type Options = {
+    noContent: bool;
+    verbatim: bool;
+    withScores: bool;
+    withPayloads: bool;
+    withSortKeys: bool;
+    returns: Vec<bytes>;
+    returnAs: Vec<bytes>;
+    hasReturn: bool;
+    sortBy: bytes;
+    desc: bool;
+    offset: i64;
+    num: i64;
+    part: bool;
+    params: Map<bytes, bytes>;
+    inKeys: Vec<bytes>;
+    inFields: Vec<bytes>;
+    filters: Vec<QNode>;
+    scorer: string;
+    highlight: bool;
+    highlightFields: Vec<bytes>;
+    open: string;
+    close: string;
+    summarize: bool;
+    summarizeFields: Vec<bytes>;
+    frags: i64;
+    words: i64;
+    separator: string;
+    slop: i64;
+    inorder: bool;
+};
+function defaults(): Options {
+    return {
+        noContent: false, verbatim: false, withScores: false, withPayloads: false, withSortKeys: false, returns: [],
+        returnAs: [], hasReturn: false, sortBy: b"", desc: false, offset: 0, num: 10, part: false,
+        params: new Map<bytes, bytes>(), inKeys: [], inFields: [], filters: [], scorer: "TFIDF", highlight: false,
+        highlightFields: [], open: "<b>", close: "</b>", summarize: false, summarizeFields: [], frags: 3, words: 20,
+        separator: "... ", slop: -1, inorder: false
+    };
+}
+function options(a: Vec<bytes>, from: i64, scorer: string): Options throws string {
+    let o = defaults();
+    o.scorer = scorer;
+    let i = from;
+    const counted = (at: i64): i64 throws string => {
+        const n = at < a.length ? intOf(a[at]) ?? -1 : -1;
+        if (n < 0 || at + 1 + n > a.length) {
+            throw `Bad arguments for ${string(a[at - 1]).toUpperCase()}: Expected an argument, but none provided`;
+        }
+        return n;
+    };
+    while (i < a.length) {
+        const w = a[i];
+        if (w === SHARD_PART) { o.part = true; i += 1; continue; }
+        if (isWord(w, "nocontent")) { o.noContent = true; i += 1; continue; }
+        if (isWord(w, "verbatim")) { o.verbatim = true; i += 1; continue; }
+        if (isWord(w, "nostopwords") || isWord(w, "explainscore")) { i += 1; continue; }
+        if (isWord(w, "withscores")) { o.withScores = true; i += 1; continue; }
+        if (isWord(w, "withpayloads")) { o.withPayloads = true; i += 1; continue; }
+        if (isWord(w, "withsortkeys")) { o.withSortKeys = true; i += 1; continue; }
+        if (isWord(w, "inorder")) { o.inorder = true; i += 1; continue; }
+        if (isWord(w, "limit") && i + 2 < a.length) {
+            o.offset = intOf(a[i + 1]) ?? -1; o.num = intOf(a[i + 2]) ?? -1;
+            if (o.offset < 0 || o.num < 0) { throw "LIMIT needs two non-negative integers"; }
+            i += 3;
+            continue;
+        }
+        if (isWord(w, "sortby") && i + 1 < a.length) {
+            o.sortBy = a[i + 1];
+            if (o.sortBy.length > 0 && o.sortBy[0] === 64u) { o.sortBy = o.sortBy.slice(1, o.sortBy.length); }
+            i += 2;
+            if (i < a.length && (isWord(a[i], "asc") || isWord(a[i], "desc"))) {
+                o.desc = isWord(a[i], "desc");
+                i += 1;
+            }
+            if (i < a.length && isWord(a[i], "withcount")) { i += 1; }
+            continue;
+        }
+        if (isWord(w, "return")) {
+            const n = counted(i + 1);
+            o.hasReturn = true;
+            let k = i + 2;
+            while (k < i + 2 + n) {
+                o.returns.push(a[k]);
+                if (k + 2 < i + 2 + n && isWord(a[k + 1], "as")) { o.returnAs.push(a[k + 2]); k += 3; }
+                else { o.returnAs.push(a[k]); k += 1; }
+            }
+            i += 2 + n;
+            continue;
+        }
+        if (isWord(w, "params")) {
+            const n = counted(i + 1);
+            if (n % 2 !== 0) { throw "Bad arguments for PARAMS"; }
+            let k = i + 2;
+            while (k < i + 2 + n) { o.params.set(a[k], a[k + 1]); k += 2; }
+            i += 2 + n;
+            continue;
+        }
+        if (isWord(w, "inkeys") || isWord(w, "infields")) {
+            const n = counted(i + 1);
+            for (const k of range(i + 2, i + 2 + n)) {
+                if (isWord(w, "inkeys")) { o.inKeys.push(a[k]); } else { o.inFields.push(a[k]); }
+            }
+            i += 2 + n;
+            continue;
+        }
+        if (isWord(w, "filter") && i + 3 < a.length) {
+            let n = qnode(Q_NUMERIC);
+            n.words = [string(a[i + 1])];
+            for (const side of range(0, 2)) {
+                let t = a[i + 2 + side];
+                let open = false;
+                if (t.length > 0 && t[0] === 40u) { open = true; t = t.slice(1, t.length); }
+                const x = floatOf(t);
+                if (x === undefined) { throw `Bad ${side === 0 ? "lower" : "upper"} range: ${string(t)}`; }
+                if (side === 0) { n.lo = x; n.loOpen = open; } else { n.hi = x; n.hiOpen = open; }
+            }
+            o.filters.push(n);
+            i += 4;
+            continue;
+        }
+        if (isWord(w, "geofilter") && i + 5 < a.length) {
+            let n = qnode(Q_GEO);
+            n.words = [string(a[i + 1])];
+            n.lon = floatOf(a[i + 2]) ?? 0.0; n.lat = floatOf(a[i + 3]) ?? 0.0;
+            const scale = unitScale(a[i + 5]);
+            if (scale < 0.0) { throw "Invalid GeoFilter unit"; }
+            n.radius = (floatOf(a[i + 4]) ?? 0.0) * scale;
+            o.filters.push(n);
+            i += 6;
+            continue;
+        }
+        if (isWord(w, "scorer") && i + 1 < a.length) { o.scorer = string(a[i + 1]).toUpperCase(); i += 2; continue; }
+        if (isWord(w, "slop") && i + 1 < a.length) { o.slop = intOf(a[i + 1]) ?? -1; i += 2; continue; }
+        if ((isWord(w, "dialect") || isWord(w, "timeout") || isWord(w, "language") || isWord(w, "expander")
+            || isWord(w, "payload")) && i + 1 < a.length) {
+                i += 2;
+                continue;
+            }
+        if (isWord(w, "highlight") || isWord(w, "summarize")) {
+            const hl = isWord(w, "highlight");
+            if (hl) { o.highlight = true; } else { o.summarize = true; }
+            i += 1;
+            while (i < a.length) {
+                if (isWord(a[i], "fields")) {
+                    const n = counted(i + 1);
+                    for (const k of range(i + 2, i + 2 + n)) {
+                        if (hl) { o.highlightFields.push(a[k]); } else { o.summarizeFields.push(a[k]); }
+                    }
+                    i += 2 + n;
+                    continue;
+                }
+                if (hl && isWord(a[i], "tags") && i + 2 < a.length) {
+                    o.open = string(a[i + 1]); o.close = string(a[i + 2]); i += 3;
+                    continue;
+                }
+                if (!hl && isWord(a[i], "frags") && i + 1 < a.length) {
+                    o.frags = intOf(a[i + 1]) ?? 3;
+                    i += 2;
+                    continue;
+                }
+                if (!hl && isWord(a[i], "len") && i + 1 < a.length) {
+                    o.words = intOf(a[i + 1]) ?? 20;
+                    i += 2;
+                    continue;
+                }
+                if (!hl && isWord(a[i], "separator") && i + 1 < a.length) {
+                    o.separator = string(a[i + 1]); i += 2;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        throw `Unknown argument \`${textOf(w)}\``;
+    }
+    if (o.hasReturn && (o.returns.length === 0 || (o.returns.length === 1 && o.returns[0] === b"0"))) {
+        o.noContent = true;
+    }
+    return o;
+}
+/** A result of a search: its slot, score and sort key. */
+type Hit = {
+    slot: i64;
+    id: i64;
+    score: f64;
+    sortNum: f64;
+    sortText: string;
+    hasSort: bool;
+    numeric: bool;
+    distance: f64;
+};
+/** The ordered results of a query on an index; YIELDS holds the distances to return. */
+type Searched = { hits: Vec<Hit>; total: i64; yields: Map<string, Map<i64, f64>>; query: Query; };
+function nothing(): Searched {
+    return {
+        hits: [], total: 0, yields: new Map<string, Map<i64, f64>>(),
+        query: { root: qnode(Q_ALL), k: 0, field: -1, vector: b"", alias: "" }
+    };
+}
+function Search.run(self: mut Search, ks: mut Keyspace, i: i64, q: bytes, o: Options): Searched throws string {
+    const ix = self.indexes[i];
+    let query = readQuery(q, o.params, schemaOf(ix));
+    if (o.slop >= 0 || o.inorder) { applySlop(query.root, o.slop, o.inorder); }
+    if (o.inFields.length > 0) {
+        let allowed: Vec<i64> = [];
+        for (const name of o.inFields) { const f = fieldIndex(ix, name); if (f >= 0) { allowed.push(f); } }
+        restrictFields(query.root, allowed);
+    }
+    let yields = new Map<string, Map<i64, f64>>();
+    let found = matches(ix, query.root, o.verbatim, yields);
+    for (const fnode of o.filters) {
+        let n = fnode;
+        const f = fieldIndex(ix, utf8(n.words[0]));
+        if (f < 0) { throw `Unknown field \`${n.words[0]}\``; }
+        n.fields = [f];
+        const keep = matches(ix, n, o.verbatim, yields);
+        let both = new Map<i64, bool>();
+        for (const [slot, b] of found) { if (keep.has(slot)) { both.set(slot, true); } }
+        found = both;
+    }
+    let words: Vec<Scored> = [];
+    scored(ix, query.root, o.verbatim, words);
+    let sortField: i64 = -1;
+    if (o.sortBy.length > 0) {
+        sortField = fieldIndex(ix, o.sortBy);
+        const yielded = (query.k > 0 && string(o.sortBy) === query.alias) || yields.get(string(o.sortBy)) !== undefined;
+        if (sortField < 0 && !yielded) { throw `Property \`${textOf(o.sortBy)}\` not loaded nor in schema`; }
+    }
+    // The keys found, each checked: a key deleted, changed or expired without a note is indexed again.
+    let hits: Vec<Hit> = [];
+    let stale: Vec<bytes> = [];
+    let qv: Vec<f32> = [];
+    if (query.k > 0) { qv = queryVector(ix.fields[query.field], query.vector); }
+    for (const [slot, b] of found) {
+        const d = ix.docs[slot];
+        if (o.inKeys.length > 0 && !o.inKeys.includes(d.key)) { continue; }
+        const s = ks.find(0, d.key);
+        const kind = s >= 0 ? ks.entries[s].kind : -1;
+        ks.entries.length = 0;
+        if (kind !== ix.on) { stale.push(d.key); continue; }
+        let h: Hit = {
+            slot: slot, id: d.id, score: score(ix, slot, words, o.scorer), sortNum: 0.0, sortText: "", hasSort: false,
+            numeric: false, distance: 0.0
+        };
+        if (query.k > 0) {
+            if (d.vectors[query.field].length === 0) { continue; }
+            h.distance = vectorDistance(ix.fields[query.field], d.vectors[query.field], qv);
+        }
+        if (sortField >= 0) {
+            const f = ix.fields[sortField];
+            if (f.type === F_NUMERIC) {
+                if (d.numbers[sortField].length > 0) {
+                    h.sortNum = d.numbers[sortField][0];
+                    h.hasSort = true;
+                    h.numeric = true;
+                }
+            } else if (f.type === F_TAG) {
+                if (d.tags[sortField].length > 0) { h.sortText = d.tags[sortField][0]; h.hasSort = true; }
+            } else if (d.texts[sortField] !== "") { h.sortText = d.texts[sortField].toLowerCase(); h.hasSort = true; }
+        } else if (o.sortBy.length > 0) {
+            // Sorting by a yielded distance.
+            const ys = yields.get(string(o.sortBy));
+            if (query.k > 0 && string(o.sortBy) === query.alias) {
+                h.sortNum = h.distance;
+                h.hasSort = true;
+                h.numeric = true;
+            }
+            else if (ys !== undefined && ys.get(slot) !== undefined) {
+                h.sortNum = ys.get(slot) ?? 0.0; h.hasSort = true; h.numeric = true;
+            }
+        }
+        hits.push(h);
+    }
+    for (const key of stale) { self.update(ks, key); }
+    if (query.k > 0) {
+        hits.sort((x: Hit, y: Hit): bool => {
+            return x.distance < y.distance || (x.distance === y.distance && x.id < y.id);
+        });
+        if (hits.length > query.k) { hits = hits.slice(0, query.k); }
+        let ds = new Map<i64, f64>();
+        for (const h of hits) { ds.set(h.slot, h.distance); }
+        yields.set(query.alias, ds);
+    }
+    const desc = o.desc;
+    if (o.sortBy.length > 0) { hits.sort((x: Hit, y: Hit): bool => { return hitBefore(x, y, desc); }); }
+    else if (query.k === 0) {
+        hits.sort((x: Hit, y: Hit): bool => { return x.score > y.score || (x.score === y.score && x.id < y.id); });
+    }
+    return { hits: hits, total: hits.length, yields: yields, query: query };
+}
+function applySlop(n: mut QNode, slop: i64, inorder: bool): void {
+    if (n.k === Q_PHRASE || n.k === Q_TERM) { if (slop >= 0) { n.slop = slop; } if (inorder) { n.inorder = true; } }
+    for (const i of range(0, n.kids.length)) { applySlop(n.kids[i], slop, inorder); }
+}
+function restrictFields(n: mut QNode, allowed: Vec<i64>): void {
+    if ((n.k === Q_TERM || n.k === Q_PHRASE) && n.fields.length === 0) { n.fields = allowed; }
+    for (const i of range(0, n.kids.length)) { restrictFields(n.kids[i], allowed); }
+}
+/** Whether X sorts before Y by the sort key (missing keys last), then by document id. */
+function hitBefore(x: Hit, y: Hit, desc: bool): bool {
+    if (x.hasSort !== y.hasSort) { return x.hasSort; }
+    if (x.hasSort) {
+        if (x.numeric && y.numeric && x.sortNum !== y.sortNum) {
+            return desc ? x.sortNum > y.sortNum : x.sortNum < y.sortNum;
+        }
+        if (!x.numeric && !y.numeric && x.sortText !== y.sortText) {
+            return desc ? x.sortText > y.sortText : x.sortText < y.sortText;
+        }
+    }
+    return x.id < y.id;
+}
+/** FT.SEARCH index query [options]. */
+export function Search.search(self: mut Search, ks: mut Keyspace, a: Vec<bytes>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    if (a.length < 3) { error(out, "ERR wrong number of arguments for 'ft.search' command"); return; }
+    let o = defaults();
+    let r = nothing();
+    try {
+        o = options(a, 3, self.config.get("DEFAULT_SCORER") ?? "TFIDF");
+        r = self.run(ks, i, a[2], o);
+    } catch (e) { error(out, e); return; }
+    const ix = self.indexes[i];
+    let from = o.offset; let count = o.num;
+    // A shard's part: its first OFFSET + NUM, each with its score and sort key, under the order they follow.
+    if (o.part) { count = o.offset + o.num; from = 0; }
+    let page: Vec<Hit> = [];
+    for (const k of range(from, from + count)) { if (k < r.hits.length) { page.push(r.hits[k]); } }
+    if (o.part) {
+        const mode = o.sortBy.length > 0 ? (o.desc ? "desc" : "asc") : r.query.k > 0 ? "asc" : "score";
+        array(out, 3 + 4 * page.length);
+        bulkText(out, mode);
+        integer(out, r.query.k);
+        integer(out, r.total);
+        for (const h of page) {
+            bulk(out, ix.docs[h.slot].key);
+            bulkText(out, `${h.score}`);
+            if (o.sortBy.length > 0) { sortKey(h, out); }
+            else if (r.query.k > 0) { bulkText(out, `#${h.distance}`); }
+            else { bulkText(out, "none"); }
+            let rest = b"";
+            if (o.withPayloads) { bulk(rest, ix.docs[h.slot].payload); }
+            if (!o.noContent) { content(ix, ks, h.slot, o, r, rest); }
+            bulk(out, rest);
+        }
+        return;
+    }
+    let per: i64 = 1;
+    if (o.withScores) { per += 1; }
+    if (o.withPayloads) { per += 1; }
+    if (o.withSortKeys) { per += 1; }
+    if (!o.noContent) { per += 1; }
+    array(out, 1 + per * page.length);
+    integer(out, r.total);
+    for (const h of page) {
+        bulk(out, ix.docs[h.slot].key);
+        if (o.withScores) { bulkText(out, `${h.score}`); }
+        if (o.withPayloads) { bulk(out, ix.docs[h.slot].payload); }
+        if (o.withSortKeys) { sortKey(h, out); }
+        if (!o.noContent) { content(ix, ks, h.slot, o, r, out); }
+    }
+}
+function sortKey(h: Hit, out: mut bytes): void {
+    if (!h.hasSort) { bulkText(out, "none"); }
+    else if (h.numeric) { bulkText(out, `#${h.sortNum}`); }
+    else { bulkText(out, `$${h.sortText}`); }
+}
+/** The fields a found document answers: a hash's pairs or a document as `$`, or the RETURN fields; with the distances
+ * the query yields, and HIGHLIGHT and SUMMARIZE applied to text fields. */
+function content(ix: Index, ks: mut Keyspace, slot: i64, o: Options, r: Searched, out: mut bytes): void {
+    const d = ix.docs[slot];
+    const s = ks.find(0, d.key);
+    let names: Vec<string> = []; let values: Vec<string> = [];
+    if (s >= 0) {
+        if (!o.hasReturn) {
+            if (ix.on === HASH) {
+                for (const p of ks.hpairs(s)) { names.push(string(p[0])); values.push(string(p[1])); }
+            } else {
+                names.push("$"); values.push(stringify(ks.jsonDoc(s)));
+            }
+        } else {
+            for (const k of range(0, o.returns.length)) {
+                const name = o.returns[k];
+                const ys = r.yields.get(string(name));
+                if (ys !== undefined) {
+                    const v = ys.get(slot);
+                    if (v !== undefined) { names.push(string(o.returnAs[k])); values.push(`${v}`); }
+                    continue;
+                }
+                const v = fieldText(ix, ks, s, name);
+                if (v !== undefined) { names.push(string(o.returnAs[k])); values.push(v); }
+            }
+        }
+    }
+    ks.entries.length = 0;
+    if (!o.hasReturn) {
+        for (const [alias, ys] of r.yields) {
+            const v = ys.get(slot);
+            if (v !== undefined) { names.push(alias); values.push(`${v}`); }
+        }
+    }
+    if (o.highlight || o.summarize) { decorate(ix, o, r, names, values); }
+    array(out, 2 * names.length);
+    for (const k of range(0, names.length)) { bulkText(out, names[k]); bulkText(out, values[k]); }
+}
+/** A field's text in the key at S: a hash field (by alias or name), or a JSON path (by alias or path). */
+function fieldText(ix: Index, ks: mut Keyspace, s: i64, name: bytes): Option<string> {
+    const f = fieldIndex(ix, name);
+    if (ix.on === HASH) {
+        const v = ks.hget(s, f >= 0 ? ix.fields[f].path : name);
+        if (v === undefined) { return undefined; }
+        return string(v);
+    }
+    const doc = ks.jsonDoc(s);
+    if (name === b"$") { return stringify(doc); }
+    let found: Vec<Json> = [];
+    try { found = (f >= 0 ? ix.fields[f].json[0] : readPath(string(name))).select(doc); } catch {}
+    if (found.length === 0) { return undefined; }
+    if (found.length === 1) { return found[0].kind === "string" ? found[0].text() : stringify(found[0]); }
+    return stringify({ kind: "array", items: found });
+}
+/** HIGHLIGHT and SUMMARIZE on the returned text fields (all of them unless FIELDS names some). */
+function decorate(ix: Index, o: Options, r: Searched, names: Vec<string>, values: mut Vec<string>): void {
+    let terms: Vec<string> = [];
+    queryWords(r.query.root, terms);
+    const query = terms.join(" ");
+    for (const k of range(0, names.length)) {
+        const f = fieldIndex(ix, utf8(names[k]));
+        if (f < 0 || ix.fields[f].type !== F_TEXT) { continue; }
+        const hl = o.highlight && (o.highlightFields.length === 0 || o.highlightFields.includes(utf8(names[k])));
+        const sum = o.summarize && (o.summarizeFields.length === 0 || o.summarizeFields.includes(utf8(names[k])));
+        if (!hl && !sum) { continue; }
+        const open = hl ? o.open : ""; const close = hl ? o.close : "";
+        // The bound counts the markers too: a highlight alone must never cut the text.
+        const marked = utf8(values[k]).length * (1 + utf8(open).length + utf8(close).length) + 1;
+        const most = sum ? o.words * 7 * o.frags + marked - utf8(values[k]).length : marked;
+        try {
+            let text = markedExcerpt(values[k], query, open, close, most);
+            if (sum && utf8(text).length < utf8(values[k]).length) { text = `${text}${o.separator}`; }
+            values[k] = text;
+        } catch { /* no excerpt made: the value stays whole */ }
+    }
+}
+function queryWords(n: QNode, out: mut Vec<string>): void {
+    if (n.k === Q_NOT) { return; }
+    if (n.k === Q_TERM || n.k === Q_PHRASE) { for (const w of n.words) { out.push(w); } return; }
+    for (const kid of n.kids) { queryWords(kid, out); }
+}
+
+// ---- FT.AGGREGATE -------------------------------------------------------------------------------
+
+/** The row of a document: its key, score, and each field (and each named LOAD) as a JSON value. */
+function rowOf(ix: Index, ks: mut Keyspace, s: i64, d: Doc, loads: Vec<string>, score: f64): Row {
+    let r: Row = {
+        names: ["__key", "__score"],
+        values: [{ kind: "string", value: string(d.key) }, { kind: "number", value: score }]
+    };
+    for (const f of range(0, ix.fields.length)) {
+        const field = ix.fields[f];
+        const name = string(field.alias);
+        if (!d.present[f]) { continue; }
+        if (field.type === F_NUMERIC && d.numbers[f].length > 0) {
+            r.set(name, { kind: "number", value: d.numbers[f][0] });
+            continue;
+        }
+        if (field.type === F_VECTOR) { continue; }
+        r.set(name, { kind: "string", value: d.texts[f] });
+    }
+    for (const name of loads) {
+        if (r.get(name) !== undefined) { continue; }
+        const v = fieldText(ix, ks, s, utf8(name));
+        if (v !== undefined) { r.set(name, { kind: "string", value: v }); }
+    }
+    return r;
+}
+/** The rows a query finds for an aggregation, before its steps. */
+function Search.rows(self: mut Search, ks: mut Keyspace, i: i64, a: Vec<bytes>, p: Plan): Vec<Row> throws string {
+    let o = defaults();
+    o.params = p.params;
+    o.verbatim = p.verbatim;
+    o.scorer = self.config.get("DEFAULT_SCORER") ?? "TFIDF";
+    const r = self.run(ks, i, a[2], o);
+    const ix = self.indexes[i];
+    let loads = p.loads;
+    for (const name of p.reads()) { if (!loads.includes(name)) { loads.push(name); } }
+    let rows: Vec<Row> = [];
+    for (const h of r.hits) {
+        const d = ix.docs[h.slot];
+        const s = ks.find(0, d.key);
+        if (s < 0) { ks.entries.length = 0; continue; }
+        let row = rowOf(ix, ks, s, d, loads, h.score);
+        if (p.loadAll) {
+            if (ix.on === HASH) {
+                for (const pair of ks.hpairs(s)) {
+                    row.set(string(pair[0]), { kind: "string", value: string(pair[1]) });
+                }
+            }
+            else { row.set("$", { kind: "string", value: stringify(ks.jsonDoc(s)) }); }
+        }
+        for (const [alias, ys] of r.yields) {
+            const v = ys.get(h.slot);
+            if (v !== undefined) { row.set(alias, { kind: "number", value: v }); }
+        }
+        // LOAD @f AS name names the loaded value.
+        for (const k of range(0, p.loads.length)) {
+            if (p.loadAs[k] !== p.loads[k]) {
+                const v = row.get(p.loads[k]);
+                if (v !== undefined) { row.set(p.loadAs[k], v); }
+            }
+        }
+        ks.entries.length = 0;
+        rows.push(row);
+    }
+    return rows;
+}
+/** FT.AGGREGATE index query [steps]: on one shard the whole answer, as a part the rows the query found. */
+export function Search.aggregate(self: mut Search, ks: mut Keyspace, a: Vec<bytes>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    if (a.length < 3) { error(out, "ERR wrong number of arguments for 'ft.aggregate' command"); return; }
+    try {
+        const p = readPlan(a, 3, SHARD_PART);
+        const rows = self.rows(ks, i, a, p);
+        if (p.part) { writeRawRows(out, rows); return; }
+        self.finishAggregate(a[1], p, rows, 0, 1, out);
+    } catch (e) { error(out, e); }
+}
+/** Runs the steps over ROWS and answers, keeping a cursor (numbered for shard ME of THREADS) when asked for one. */
+export function Search.finishAggregate(
+    self: mut Search, index: bytes, p: Plan, rows: Vec<Row>, me: i64, threads: i64, out: mut bytes
+): void throws string {
+    const result = p.run(rows);
+    if (!p.cursor) { writeRows(out, result.rows.length, result.rows, result.visible); return; }
+    const c: Cursor = {
+        index: index, rows: result.rows, visible: result.visible, total: result.rows.length, at: 0, count: p.count
+    };
+    // A cursor's id names the shard that keeps it: id modulo THREADS.
+    const id = self.nextCursor * threads + me;
+    self.nextCursor += 1;
+    self.cursors.set(id, c);
+    self.readCursor(id, p.count, out);
+}
+/** The next COUNT rows of cursor ID, and the cursor (0 when it is done). */
+function Search.readCursor(self: mut Search, id: i64, count: i64, out: mut bytes): void {
+    const found = self.cursors.get(id);
+    if (found === undefined) { error(out, "Cursor not found"); return; }
+    let c = found;
+    const n = count > 0 ? count : c.count;
+    const page = c.rows.slice(c.at, c.at + n < c.rows.length ? c.at + n : c.rows.length);
+    c.at += page.length;
+    const done = c.at >= c.rows.length;
+    if (done) { self.cursors.delete(id); } else { self.cursors.set(id, c); }
+    array(out, 2);
+    writeRows(out, c.total, page, c.visible);
+    integer(out, done ? 0 : id);
+}
+/** FT.CURSOR READ index id [COUNT n] | DEL index id | GC index. */
+export function Search.cursor(self: mut Search, a: Vec<bytes>, out: mut bytes): void {
+    if (a.length >= 4 && isWord(a[1], "read")) {
+        let count: i64 = 0;
+        if (a.length >= 6 && isWord(a[4], "count")) { count = intOf(a[5]) ?? 0; }
+        self.readCursor(intOf(a[3]) ?? -1, count, out);
+        return;
+    }
+    if (a.length >= 4 && isWord(a[1], "del")) {
+        const id = intOf(a[3]) ?? -1;
+        if (self.cursors.get(id) === undefined) { error(out, "Cursor does not exist"); return; }
+        self.cursors.delete(id);
+        ok(out);
+        return;
+    }
+    if (a.length >= 3 && isWord(a[1], "gc")) { integer(out, 0); return; }
+    error(out, "ERR unknown subcommand");
+}
+/** The shard that keeps the cursor FT.CURSOR A names. */
+export function searchCursorShard(a: Vec<bytes>, threads: i64): i64 {
+    if (a.length < 4) { return -1; }
+    const id = intOf(a[3]) ?? -1;
+    return id < 0 ? -1 : id % threads;
+}
+
+// ---- FT.EXPLAIN, FT.SPELLCHECK, FT.PROFILE ------------------------------------------------------
+
+/** FT.EXPLAIN index query [DIALECT n] [PARAMS ...]: the query's tree. */
+export function Search.explain(self: Search, a: Vec<bytes>, cli: bool, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    try {
+        const o = options(a, 3, "TFIDF");
+        const schema = schemaOf(self.indexes[i]);
+        const q = readQuery(a[2], o.params, schema);
+        let text = explain(q.root, schema, 0);
+        if (q.k > 0) { text = `KNN {K=${q.k} @${string(schema.names[q.field])} AS ${q.alias}} {\n${text}}\n`; }
+        if (!cli) { bulkText(out, text); return; }
+        const lines = text.split("\n").filter(l => { return l !== ""; });
+        array(out, lines.length);
+        for (const l of lines) { bulkText(out, l); }
+    } catch (e) { error(out, e); }
+}
+/** FT.SPELLCHECK index query [DISTANCE d] [TERMS INCLUDE|EXCLUDE dict ...]: each query word the index lacks, with the
+ * indexed (or included) terms within D edits, scored by the share of documents that hold them. */
+export function Search.spellcheck(self: Search, a: Vec<bytes>, out: mut bytes): void {
+    const i = self.find(a[1]);
+    if (i < 0) { error(out, UNKNOWN_INDEX); return; }
+    const ix = self.indexes[i];
+    let d: i64 = 1;
+    let include: Vec<string> = []; let exclude: Vec<string> = [];
+    let k: i64 = 3;
+    while (k < a.length) {
+        if (isWord(a[k], "distance") && k + 1 < a.length) {
+            d = intOf(a[k + 1]) ?? 1;
+            if (d < 1 || d > 4) { error(out, "DISTANCE must be between 1 and 4"); return; }
+            k += 2;
+            continue;
+        }
+        if (isWord(a[k], "terms") && k + 2 < a.length) {
+            const terms = self.dicts.get(a[k + 2]) ?? [];
+            for (const t of terms) {
+                if (isWord(a[k + 1], "include")) { include.push(string(t)); } else { exclude.push(string(t)); }
+            }
+            k += 3;
+            continue;
+        }
+        k += 2;
+    }
+    let all = new Map<string, i64>();
+    for (const [key, ds] of ix.terms) {
+        const p = partsOf(key);
+        if (p.exact) { all.set(p.term, (all.get(p.term) ?? 0) + ds.size()); }
+    }
+    let words: Vec<string> = [];
+    for (const w of tokens(string(a[2]))) { if (!words.includes(w) && !ix.stopwords.includes(w)) { words.push(w); } }
+    let misses: Vec<string> = [];
+    for (const w of words) {
+        if (all.get(w) === undefined && !include.includes(w) && !exclude.includes(w)) { misses.push(w); }
+    }
+    array(out, misses.length);
+    for (const w of misses) {
+        let found: Vec<string> = []; let scores: Vec<f64> = [];
+        for (const [t, n] of all) {
+            if (exclude.includes(t) || editDistance(utf8(t), utf8(w), d + 1) > d) { continue; }
+            found.push(t); scores.push(ix.live > 0 ? f64(n) / f64(ix.live) : 0.0);
+        }
+        for (const t of include) {
+            if (!found.includes(t) && editDistance(utf8(t), utf8(w), d + 1) <= d) { found.push(t); scores.push(0.0); }
+        }
+        array(out, 3);
+        bulkText(out, "TERM");
+        bulkText(out, w);
+        array(out, found.length);
+        for (const j of range(0, found.length)) {
+            array(out, 2);
+            bulkText(out, `${scores[j]}`);
+            bulkText(out, found[j]);
+        }
+    }
+}
+/** The FT.SEARCH or FT.AGGREGATE arguments of FT.PROFILE index SEARCH|AGGREGATE [LIMITED] QUERY q ..., or none. */
+export function profiled(a: Vec<bytes>): Option<Vec<bytes>> {
+    if (a.length < 5) { return undefined; }
+    let at: i64 = 3;
+    if (isWord(a[at], "limited")) { at += 1; }
+    if (at >= a.length || !isWord(a[at], "query")) { return undefined; }
+    let inner: Vec<bytes> = [];
+    if (isWord(a[2], "search")) { inner.push(b"FT.SEARCH"); }
+    else if (isWord(a[2], "aggregate")) { inner.push(b"FT.AGGREGATE"); }
+    else { return undefined; }
+    inner.push(a[1]);
+    for (const k of range(at + 1, a.length)) { inner.push(a[k]); }
+    return inner;
+}
+/** FT.PROFILE's answer around the RESULT of its command. */
+export function writeProfile(result: bytes, out: mut bytes): void {
+    if (result.length > 0 && result[0] === 45u) { out += result; return; }
+    array(out, 2);
+    out += result;
+    array(out, 2);
+    array(out, 2); bulkText(out, "Total profile time"); bulkText(out, "0");
+    array(out, 2); bulkText(out, "Parsing time"); bulkText(out, "0");
+}
+
+// ---- merging shards' parts ----------------------------------------------------------------------
+
+/** The arguments a shard runs for a part of A. */
+export function shardPart(a: Vec<bytes>): Vec<bytes> { let out = a; out.push(SHARD_PART); return out; }
+type Cut = { d: bytes; at: i64; };
+function line(r: mut Cut): bytes {
+    const end = r.d.indexOf(b"\r\n", r.at);
+    const stop = end < 0 ? r.d.length : end;
+    const t = r.d.slice(r.at + 1, stop);
+    r.at = stop + 2;
+    return t;
+}
+function header(r: mut Cut): i64 { return intOf(line(r)) ?? 0; }
+/** A bulk string or an integer at the cursor. */
+function element(r: mut Cut): bytes {
+    if (r.at < r.d.length && r.d[r.at] === 58u) { return line(r); }
+    const n = intOf(line(r)) ?? -1;
+    if (n < 0) { return b""; }
+    const s = r.d.slice(r.at, r.at + n);
+    r.at += n + 2;
+    return s;
+}
+/** One result of a shard's part: its key, score, sort key and the rest of its reply. */
+type Part = { key: bytes; score: f64; sort: bytes; rest: bytes; shard: i64; order: i64; };
+/** Merges the shards' parts of FT.SEARCH A into one reply. */
+export function mergeSearch(a: Vec<bytes>, parts: Vec<bytes>, out: mut bytes): void {
+    let o = defaults();
+    try { o = options(a, 3, "TFIDF"); } catch (e) { error(out, e); return; }
+    let total: i64 = 0;
+    let cap: i64 = 0;
+    let mode = "score";
+    let all: Vec<Part> = [];
+    for (const s of range(0, parts.length)) {
+        const p = parts[s];
+        if (p.length > 0 && p[0] === 45u) { out += p; return; }
+        let r: Cut = { d: p, at: 0 };
+        const n = header(r);
+        mode = string(element(r));
+        cap = intOf(element(r)) ?? 0;
+        total += intOf(element(r)) ?? 0;
+        const results = (n - 3) / 4;
+        for (const k of range(0, results)) {
+            const key = element(r);
+            const sc = floatOf(element(r)) ?? 0.0;
+            const sort = element(r);
+            const rest = element(r);
+            all.push({ key: key, score: sc, sort: sort, rest: rest, shard: s, order: k });
+        }
+    }
+    if (cap > 0 && total > cap) { total = cap; }
+    all.sort((x: Part, y: Part): bool => { return partBefore(x, y, mode); });
+    if (cap > 0 && all.length > cap) { all = all.slice(0, cap); }
+    let page: Vec<Part> = [];
+    for (const k of range(o.offset, o.offset + o.num)) { if (k < all.length) { page.push(all[k]); } }
+    let per: i64 = 1;
+    if (o.withScores) { per += 1; }
+    if (o.withPayloads) { per += 1; }
+    if (o.withSortKeys) { per += 1; }
+    if (!o.noContent) { per += 1; }
+    array(out, 1 + per * page.length);
+    integer(out, total);
+    for (const p of page) {
+        bulk(out, p.key);
+        if (o.withScores) { bulkText(out, `${p.score}`); }
+        // The rest is the payload (when asked) and then the fields.
+        let r: Cut = { d: p.rest, at: 0 };
+        if (o.withPayloads) { bulk(out, element(r)); }
+        if (o.withSortKeys) { bulk(out, p.sort); }
+        out += p.rest.slice(r.at, p.rest.length);
+    }
+}
+function partBefore(x: Part, y: Part, mode: string): bool {
+    if (mode === "score") {
+        if (x.score !== y.score) { return x.score > y.score; }
+    } else if (x.sort !== y.sort) {
+        const desc = mode === "desc";
+        const xn = x.sort === b"none"; const yn = y.sort === b"none";
+        if (xn !== yn) { return yn; }
+        if (x.sort.length > 0 && x.sort[0] === 35u && y.sort.length > 0 && y.sort[0] === 35u) {
+            const p = floatOf(x.sort.slice(1, x.sort.length)) ?? 0.0;
+            const q = floatOf(y.sort.slice(1, y.sort.length)) ?? 0.0;
+            if (p !== q) { return desc ? p > q : p < q; }
+        } else {
+            return desc ? x.sort > y.sort : x.sort < y.sort;
+        }
+    }
+    if (x.order !== y.order) { return x.order < y.order; }
+    return x.shard < y.shard;
+}
+/** Merges the shards' rows of FT.AGGREGATE A and runs its steps on them, here (shard ME of THREADS). */
+export function Search.mergeAggregate(
+    self: mut Search, a: Vec<bytes>, parts: Vec<bytes>, me: i64, threads: i64, out: mut bytes
+): void {
+    let rows: Vec<Row> = [];
+    for (const p of parts) {
+        if (p.length > 0 && p[0] === 45u) { out += p; return; }
+        let r: Cut = { d: p, at: 0 };
+        const n = header(r);
+        for (const k of range(0, n)) {
+            const m = header(r);
+            let items: Vec<bytes> = [];
+            for (const j of range(0, m)) { items.push(element(r)); }
+            rows.push(readRawRow(items));
+        }
+    }
+    try {
+        let p = readPlan(a, 3, SHARD_PART);
+        p.part = false;
+        self.finishAggregate(a[1], p, rows, me, threads, out);
+    } catch (e) { error(out, e); }
+}
+/** FT.INFO from the shards' counts. */
+export function Search.mergeInfo(self: Search, a: Vec<bytes>, parts: Vec<bytes>, out: mut bytes): void {
+    let sums: Vec<i64> = [0, 0, 0, 0, 0];
+    for (const p of parts) {
+        if (p.length > 0 && p[0] === 45u) { out += p; return; }
+        let r: Cut = { d: p, at: 0 };
+        const n = header(r);
+        for (const k of range(0, n)) { const x = intOf(element(r)) ?? 0; if (k < 5) { sums[k] += x; } }
+    }
+    self.info(a, sums, out);
+}
+/** FT.SPELLCHECK from the shards' answers: each word every shard lacks, once, its suggestions' scores averaged over
+ * the shards. */
+export function mergeSpellcheck(parts: Vec<bytes>, out: mut bytes): void {
+    let words: Vec<bytes> = [];
+    let suggestions = new Map<bytes, Map<bytes, f64>>();
+    let missing = new Map<bytes, i64>();
+    for (const p of parts) {
+        if (p.length > 0 && p[0] === 45u) { out += p; return; }
+        let r: Cut = { d: p, at: 0 };
+        const n = header(r);
+        for (const k of range(0, n)) {
+            const three = header(r);
+            const tag = element(r);
+            const word = element(r);
+            if (!words.includes(word)) { words.push(word); }
+            missing.set(word, (missing.get(word) ?? 0) + 1);
+            let m = suggestions.get(word) ?? new Map<bytes, f64>();
+            const s = header(r);
+            for (const j of range(0, s)) {
+                const two = header(r);
+                const sc = floatOf(element(r)) ?? 0.0;
+                const t = element(r);
+                m.set(t, (m.get(t) ?? 0.0) + sc);
+            }
+            suggestions.set(word, m);
+        }
+    }
+    let lacked: Vec<bytes> = [];
+    for (const w of words) { if ((missing.get(w) ?? 0) === parts.length) { lacked.push(w); } }
+    array(out, lacked.length);
+    for (const w of lacked) {
+        array(out, 3);
+        bulkText(out, "TERM");
+        bulk(out, w);
+        const m = suggestions.get(w) ?? new Map<bytes, f64>();
+        array(out, m.size());
+        for (const [t, sc] of m) { array(out, 2); bulkText(out, `${sc / f64(parts.length)}`); bulk(out, t); }
+    }
+}
+
+// ---- saving -------------------------------------------------------------------------------------
+
+/** The definitions, synonyms, aliases, dictionaries and settings, as RESP arrays each tagged by its kind. */
+export function Search.saved(self: Search): bytes {
+    let out = b"";
+    for (const ix of self.indexes) {
+        array(out, ix.def.length + 1); bulkText(out, "index"); for (const w of ix.def) { bulk(out, w); }
+        for (const [g, terms] of ix.synonyms) {
+            array(out, terms.length + 3); bulkText(out, "synonyms"); bulk(out, ix.name); bulkText(out, g);
+            for (const t of terms) { bulkText(out, t); }
+        }
+    }
+    for (const [alias, name] of self.aliases) {
+        array(out, 3);
+        bulkText(out, "alias");
+        bulk(out, alias);
+        bulk(out, name);
+    }
+    for (const [name, terms] of self.dicts) {
+        array(out, terms.length + 2); bulkText(out, "dict"); bulk(out, name); for (const t of terms) { bulk(out, t); }
+    }
+    for (const [name, v] of self.config) {
+        array(out, 3);
+        bulkText(out, "config");
+        bulkText(out, name);
+        bulkText(out, v);
+    }
+    return out;
+}
+/** The state SAVED holds, with the indexes built over the keys there now. */
+export function Search.restore(self: mut Search, ks: mut Keyspace, saved: bytes): void {
+    self.indexes = [];
+    let r: Cut = { d: saved, at: 0 };
+    while (r.at < r.d.length) {
+        const n = header(r);
+        let a: Vec<bytes> = [];
+        for (const k of range(0, n)) { a.push(element(r)); }
+        if (a.length === 0) { continue; }
+        const kind = string(a[0]);
+        let made = b"";
+        if (kind === "index" && a.length > 3) { self.create(ks, a.slice(1, a.length), made); }
+        else if (kind === "synonyms" && a.length > 3) {
+            const i = self.find(a[1]);
+            if (i >= 0) {
+                let terms: Vec<string> = [];
+                for (const t of a.slice(3, a.length)) { terms.push(string(t)); }
+                self.indexes[i].synonyms.set(string(a[2]), terms);
+            }
+        }
+        else if (kind === "alias" && a.length === 3) { self.aliases.set(a[1], a[2]); }
+        else if (kind === "dict" && a.length > 2) { self.dicts.set(a[1], a.slice(2, a.length)); }
+        else if (kind === "config" && a.length === 3) { self.config.set(string(a[1]), string(a[2])); }
+    }
+}

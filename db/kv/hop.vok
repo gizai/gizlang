@@ -1,0 +1,214 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// What the shard threads of one server (server.vok) send each other. A shard owns the keys whose hash slot falls to it
+// (threadOf); a client's command on another shard's keys goes there in that shard's next batch, and its answer comes
+// back in the same way, so a pass costs one channel message per shard pair, not one a command. Commands without keys
+// that read or change every shard (DBSIZE, KEYS, FLUSHALL, PUBLISH, INFO) run on each shard, and the client's shard
+// merges the answers here. A command or transaction on the keys of several shards holds the server's one cross lock
+// and pauses those shards while it runs (server.vok `cross`).
+import * as Task from "vok/task";
+import {reader, writeInt, writeBlob} from "@vok/storage/codec";
+import {integer, array, intOf, valueEnd} from "./resp.vok";
+import {keySlot, CLUSTER_SLOTS} from "./common.vok";
+
+/** A batch of commands to run on the receiving shard; ANSWER carries their replies back. */
+export const RUN: i64 = 1;
+export const ANSWER: i64 = 2;
+/** A keyless command for every shard; FANNED carries each shard's part back. */
+export const FAN: i64 = 3;
+export const FANNED: i64 = 4;
+/** The cross lock's holder stops the receiving shard, which answers PAUSED (whether the client's watched keys there
+ * changed) and then serves only the holder (FAN, FETCH, WRITEBACK) until RESUME. */
+export const PAUSE: i64 = 5;
+export const PAUSED: i64 = 6;
+/** The keys asked, as they are on their owner (Held). */
+export const FETCH: i64 = 7;
+export const FETCHED: i64 = 8;
+/** Keys a cross command changed (Held), for their owner to take; APPLIED acknowledges. */
+export const WRITEBACK: i64 = 9;
+export const APPLIED: i64 = 10;
+export const RESUME: i64 = 11;
+/** A client of the sender watches a key of the receiver, or stops watching them all. */
+export const WATCHED: i64 = 12;
+export const UNWATCHED: i64 = 13;
+/** A client of the sender went away: the receiver drops the commands it still holds blocked for it. */
+export const CANCEL: i64 = 14;
+/** The 100 ms tick, and the signal to stop. */
+export const TICK: i64 = 15;
+export const STOP: i64 = 16;
+/** SQL asks a shard for its keys as rows (table.vok), and gets them on the channel the request names. */
+export const ROWS: i64 = 17;
+export const ROWED: i64 = 18;
+/** A shard's own sync of its log (appendfsync always) finished: `seq` is the write generation it covers, -1 when it
+ * failed. */
+export const SYNCED: i64 = 19;
+/** The wait of a shard's next sync (appendfsync always) ended: `seq` is its round. */
+export const SYNC_DUE: i64 = 20;
+/** A client of the sender read a key of the receiver (CLIENT TRACKING): `seq` 1 is NOLOOP. */
+export const TRACKED: i64 = 21;
+/** A client of the sender sets its BCAST prefixes on the receiver (none: it stops); `seq` 1 is NOLOOP. */
+export const BROADCAST: i64 = 22;
+/** An invalidation for the receiver's client `client` of the keys in `commands[0]`: `seq` bit 1 is a flush (every key),
+ * bit 2 that it is a REDIRECT client's. */
+export const INVALIDATE: i64 = 23;
+/** Another shard turned on MONITOR (so this one must fan every command's line too), or a formatted MONITOR line of
+ * the sender's own command, for this shard's own MONITOR clients to receive. */
+export const MONITOR_ON: i64 = 24;
+export const MONITORED: i64 = 25;
+
+/** One command or transaction (`commands`), from client `client` (a server-wide id) in database `db`, speaking RESP
+ * `resp`. `seq` orders the client's answers. A transaction's `check` asks whether its watched keys changed. */
+export type Item = {
+    client: i64;
+    seq: i64;
+    db: i64;
+    resp: i64;
+    commands: Vec<Vec<bytes>>;
+    answer: bytes;
+    check: bool;
+};
+/** A message: `reply` is the channel for the answer of one from outside the server (ROWS). */
+export type Hop = {kind: i64; from: i64; items: Vec<Item>; reply: Option<Task.Channel<Hop>>;};
+export function item(client: i64, seq: i64, db: i64, resp: i64, commands: Vec<Vec<bytes>>): Item {
+    return {client: client, seq: seq, db: db, resp: resp, commands: commands, answer: b"", check: false};
+}
+export function hop(kind: i64, from: i64, items: Vec<Item>): Hop {
+    return {kind: kind, from: from, items: items, reply: undefined};
+}
+
+/** The shard of THREADS that owns KEY: its hash slot's share, so a {hash tag} keeps keys together as in Redis Cluster. */
+export function threadOf(key: bytes, threads: i64): i64 {
+    if (threads === 1) { return 0; }
+    return keySlot(key) * threads / CLUSTER_SLOTS;
+}
+
+// ---- SCAN across shards ---------------------------------------------------------------------------
+
+/** A server-wide SCAN cursor holds the shard in its top 6 bits (MAX_THREADS=64) and the shard's cursor (an index
+ * hash) without its low 17 bits: SCAN may return a key twice, never miss one. The whole cursor stays under 2^53: a
+ * client (node-redis among them) reads it as a JS/double number, and the old 58-bit inner part (64-bit cursors)
+ * rounded there, so a cursor fed back in could land below where the last page ended and SCAN never ended. */
+const SHARD_SHIFT = 47u;
+const INNER_SHIFT = 17u;
+export function cursorShard(cursor: u64): i64 { return i64(cursor >> SHARD_SHIFT); }
+export function innerCursor(cursor: u64): u64 { return (cursor & ((1u << SHARD_SHIFT) - 1u)) << INNER_SHIFT; }
+export function outerCursor(shard: i64, inner: u64, threads: i64): u64 {
+    if (inner === 0u) {
+        if (shard + 1 >= threads) { return 0u; }
+        return u64(shard + 1) << SHARD_SHIFT;
+    }
+    let c = (u64(shard) << SHARD_SHIFT) | (inner >> INNER_SHIFT);
+    // A cursor of exactly a shard's start would read as that shard's first page again.
+    if ((c & ((1u << SHARD_SHIFT) - 1u)) === 0u) { c = c | 1u; }
+    return c;
+}
+
+// ---- answers --------------------------------------------------------------------------------------
+
+/** The items of the RESP array ANSWER, each as its own RESP bytes; [] for another reply. */
+export function elements(answer: bytes): Vec<bytes> {
+    let out: Vec<bytes> = [];
+    if (answer.length === 0 || (answer[0] !== 42u && answer[0] !== 126u)) { return out; }
+    let eol: i64 = 1; while (eol < answer.length && answer[eol] !== 13u) { eol += 1; }
+    const n = intOf(answer.slice(1, eol)) ?? 0;
+    let at = eol + 2;
+    for (const i of range(0, n)) {
+        const end = valueEnd(answer, at);
+        if (end < 0) { break; }
+        out.push(answer.slice(at, end));
+        at = end;
+    }
+    return out;
+}
+/** The integer reply ANSWER, or none. */
+export function integerOf(answer: bytes): Option<i64> {
+    if (answer.length < 4 || answer[0] !== 58u) { return undefined; }
+    return intOf(answer.slice(1, answer.length - 2));
+}
+/** The payload of a bulk or verbatim reply (a verbatim's `txt:` prefix dropped), or none. */
+export function textPayload(answer: bytes): Option<bytes> {
+    if (answer.length < 4 || (answer[0] !== 36u && answer[0] !== 61u)) { return undefined; }
+    let eol: i64 = 1; while (eol < answer.length && answer[eol] !== 13u) { eol += 1; }
+    const n = intOf(answer.slice(1, eol)) ?? -1;
+    if (n < 0) { return undefined; }
+    let from = eol + 2;
+    if (answer[0] === 61u) { from += 4; }
+    return slice(answer, from, eol + 2 + n);
+}
+export function isError(answer: bytes): bool { return answer.length > 0 && answer[0] === 45u; }
+
+/** The integers of every part added up, the first error if one is an error. */
+export function sumOf(parts: Vec<bytes>, out: mut bytes): void {
+    let n: i64 = 0;
+    for (const p of parts) {
+        if (isError(p)) { out += p; return; }
+        n += integerOf(p) ?? 0;
+    }
+    integer(out, n);
+}
+/** The arrays of every part, one after another. */
+export function concatOf(parts: Vec<bytes>, out: mut bytes): void {
+    let all: Vec<bytes> = [];
+    for (const p of parts) {
+        if (isError(p)) { out += p; return; }
+        for (const e of elements(p)) { all.push(e); }
+    }
+    array(out, all.length);
+    for (const e of all) { out += e; }
+}
+/** The first error of the parts, else the first part (each shard answered the same, as OK). */
+export function firstOf(parts: Vec<bytes>, out: mut bytes): void {
+    for (const p of parts) { if (isError(p)) { out += p; return; } }
+    if (parts.length > 0) { out += parts[0]; }
+}
+
+// ---- keys between shards --------------------------------------------------------------------------
+
+/** One key as a cross command reads or writes it: present or not, its expiry and its DUMP payload body. */
+export type Held = {db: i64; key: bytes; present: bool; expires: i64; body: bytes;};
+export function encodeHeld(keys: Vec<Held>): bytes {
+    let out = b"";
+    writeInt(out, keys.length);
+    for (const k of keys) {
+        writeInt(out, k.db); writeBlob(out, k.key); writeInt(out, k.present ? 1 : 0); writeInt(out, k.expires);
+        writeBlob(out, k.body);
+    }
+    return out;
+}
+export function decodeHeld(d: bytes): Vec<Held> {
+    let out: Vec<Held> = [];
+    let r = reader(d);
+    const n = r.int64();
+    for (const i of range(0, n)) {
+        const db = r.int64(); const key = r.blob(); const present = r.int64() === 1; const expires = r.int64();
+        const body = r.blob();
+        out.push({db: db, key: key, present: present, expires: expires, body: body});
+    }
+    return out;
+}
+/** A database-qualified key (space.vok dbKey) taken apart. */
+export function dbOfKey(q: bytes): i64 { return i64(q.readU64LE(0)); }
+export function keyOfKey(q: bytes): bytes { return q.slice(8, q.length); }
+
+// ---- the server of this process -------------------------------------------------------------------
+
+/** The names of the shards' inboxes in this process (Task.named): one server a process. */
+const INBOX_NAME = "vokdb.kv.";
+/** Makes the shards reachable from elsewhere in this process: SQL (table.vok) and stopServer. */
+export function publishShards(inboxes: Vec<Task.Channel<Hop>>): void {
+    for (const i of range(0, inboxes.length)) { inboxes[i].publish(`${INBOX_NAME}${i}`); }
+}
+/** The inboxes of the shards of the server running in this process; none without one. */
+export function shardInboxes(): Vec<Task.Channel<Hop>> {
+    let out: Vec<Task.Channel<Hop>> = [];
+    while (true) {
+        const box = Task.named<Hop>(`${INBOX_NAME}${out.length}`);
+        if (box === undefined) { return out; }
+        out.push(box);
+    }
+}
+/** Stops the server of this process: each shard writes and syncs its log, and serve returns. */
+export function stopServer(): void {
+    for (const box of shardInboxes()) { Task.send(box, hop(STOP, -1, [])); }
+}

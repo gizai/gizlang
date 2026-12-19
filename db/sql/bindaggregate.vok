@@ -1,0 +1,626 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The binder: aggregates and window functions.
+import {Type} from "@vok/model/value";
+import {Expr, Window, expr, lit} from "@vok/model/sql/ast";
+import {scalar} from "./functions/func.vok";
+import {isAggregateCall, isRewrittenAggregate, EXACT_SUM} from "@vok/model/sql/aggnames";
+import {X, leaf, constX, node, COL, DIV, OR, ISNULL, CAST, CALL, AGGREF, WINREF, sameX} from "./exec/vm.vok";
+import {Out, Agg, Win, FrameBound, out, filter} from "./exec/plan.vok";
+import {isArrayType} from "@vok/model/sql/types/types";
+import {
+    Binder,
+    bad,
+    rowFree,
+    nullsFirstOf,
+    setNamed,
+    pgDeclared,
+    numericArm,
+    typeOf,
+    distinct,
+    hasWindow,
+    orderFree
+} from "./bind.vok";
+
+export function Binder.exprs(self: mut Binder, es: Vec<Expr>, scope: Vec<Out>): Vec<X> {
+    let out: Vec<X> = [];
+    for (const e of es) { out.push(self.expr(e, scope)); }
+    return out;
+}
+/** An aggregate call: its arguments bind over the query's input; it reads as AGGREF. */
+export function Binder.aggregate(self: mut Binder, e: Expr, scope: Vec<Out>): X {
+    if (!self.aggregating) {
+        if (self.inAggregate && self.session.dialect.name === "postgres") {
+            self.failWith({ kind: "sqlstate", state: "42803" }, "aggregate function calls cannot be nested");
+            return bad();
+        }
+        if (self.session.dialect.name === "postgres") {
+            self.failWith(
+                { kind: "sqlstate", state: "42803" }, `aggregate functions are not allowed here: ${e.name}()`
+            );
+            return bad();
+        }
+        self.fail(`misuse of aggregate function ${e.name}()`); return bad();
+    }
+    // An aggregate's arguments may not hold another aggregate.
+    self.aggregating = false;
+    const saveIn = self.inAggregate; const saveNearest = self.nearest; self.inAggregate = true; self.nearest = -1;
+    let args: Vec<X> = [];
+    for (const a of e.args) { if (a.op === "star") { continue; } args.push(self.expr(a, scope)); }
+    // count(t.*) counts the rows where t is not the NULL row of an outer join's missing side.
+    if (
+        e.name.toLowerCase() === "count"
+            && args.length === 1
+            && e.args[0].op === "column"
+            && args[0].op === CALL
+            && args[0].s === "\u0001record"
+            && args[0].kids.length > 0
+    ) {
+        let present: Vec<X> = [];
+        for (const k of args[0].kids) {
+            let n = node(ISNULL, [k]);
+            n.b = 1;
+            n.ty = { kind: "boolean" };
+            present.push(n);
+        }
+        let any = present[0];
+        for (const i of range(1, present.length)) {
+            let o = node(OR, [any, present[i]]);
+            o.ty = { kind: "boolean" };
+            any = o;
+        }
+        args[0] = self.call("nullif", [any, constX({ kind: "boolean", v: false })]);
+    }
+    let filterX: Vec<X> = [];
+    for (const f of e.filter) { filterX.push(self.expr(f, scope)); }
+    let order: Vec<X> = []; let desc: Vec<bool> = [];
+    if (e.ty === "ordered" && e.window.length > 0) {
+        // The executor puts NULLs last; NULLS FIRST (PostgreSQL's default for DESC) sorts by `key IS NULL` first.
+        // An ordered-set aggregate reads its keys as values, so it keeps them as written.
+        const sets = "|percentile_cont|percentile_disc|mode|rank|dense_rank|percent_rank|cume_dist|".includes(
+            `|${e.name.toLowerCase()}|`
+        );
+        for (const o of e.window[0].order) {
+            const k = self.expr(o.expr, scope);
+            // With DISTINCT each sort key is one of the arguments (PostgreSQL).
+            if (e.distinct && !sets && self.session.dialect.name === "postgres") {
+                let found = false; for (const g of args) { if (sameX(g, k)) { found = true; } }
+                // The ROW of a user aggregate's DISTINCT arguments (Conn.userAggregate): each field is an argument.
+                if (e.args.length === 1 && e.args[0].op === "row" && e.args[0].ty === "fold" && args.length === 1) {
+                    for (const g of args[0].kids) { if (sameX(g, k)) { found = true; } }
+                }
+                if (!found) {
+                    self.failWith(
+                        { kind: "sqlstate", state: "42P10" },
+                        "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"
+                    );
+                    return bad();
+                }
+            }
+            if (!sets && nullsFirstOf(o, self.session.dialect)) {
+                let n = node(ISNULL, [k]);
+                n.ty = { kind: "boolean" };
+                order.push(n);
+                desc.push(true);
+            }
+            order.push(!sets && self.session.dialect.name === "postgres" ? self.collatedKey(k, scope) : k);
+            desc.push(o.desc);
+        }
+    }
+    // An aggregate of only an enclosing query's columns belongs to that query (PostgreSQL): inside one of its aggregates it nests.
+    const owner = self.nearest;
+    self.inAggregate = saveIn;
+    if (saveNearest > self.nearest) { self.nearest = saveNearest; }
+    if (owner >= 0 && owner < self.frames.length && self.frames[owner].nested) {
+        self.failWith({ kind: "sqlstate", state: "42803" }, "aggregate function calls cannot be nested");
+        return bad();
+    }
+    if (
+        owner >= 0
+            && owner < self.frames.length
+            && self.frames[owner].lateral
+            && self.session.dialect.name === "postgres"
+    ) {
+        self.failWith(
+            { kind: "sqlstate", state: "42803" },
+            "aggregate functions are not allowed in FROM clause of their own query level"
+        );
+        return bad();
+    }
+    self.aggregating = true;
+    // StarRocks' and MySQL's aggregates as others of the same answer. count_if(c) counts the rows where c holds;
+    // percentile_approx(x, p) is percentile_cont, exact. max_by(v, k) and min_by are v of a row of the largest (smallest) k
+    // that is not NULL: max of bytes that order as k and then hold v (\u0001by_pack), one value a group through every
+    // aggregate kernel, read back as v (\u0001by_unpack); an array_agg of each group's rows held them all.
+    const rewritten = e.name.toLowerCase();
+    if (isRewrittenAggregate(rewritten) && !e.distinct && order.length === 0) {
+        if (rewritten === "count_if" && args.length === 1) {
+            let f = filterX; f.push(args[0]);
+            return self.aggRef(
+                { name: "count", args: [], direct: [], distinct: false, star: true, filter: f, order: [], desc: [] }
+            );
+        }
+        if (rewritten === "percentile_approx" && args.length === 2) {
+            let p = args[1]; if (!pgDeclared(p, scope).endsWith("]")) { p = numericArm(p, { kind: "float" }, scope); }
+            return self.aggRef(
+                {
+                    name: "percentile_cont",
+                    args: [args[0]],
+                    direct: [p],
+                    distinct: false,
+                    star: false,
+                    filter: filterX,
+                    order: [],
+                    desc: []
+                }
+            );
+        }
+        if ((rewritten === "max_by" || rewritten === "min_by") && args.length === 2) {
+            let f = filterX;
+            let known = node(ISNULL, [args[1]]);
+            known.b = 1;
+            known.ty = { kind: "boolean" };
+            f.push(known);
+            const best = self.aggRef(
+                {
+                    name: rewritten === "max_by" ? "max" : "min",
+                    args: [self.call("\u0001by_pack", [args[1], args[0]])],
+                    direct: [],
+                    distinct: false,
+                    star: false,
+                    filter: f,
+                    order: [],
+                    desc: []
+                }
+            );
+            const ty = typeOf(args[0], scope);
+            let value = self.call("\u0001by_unpack", [best]); value.ty = ty;
+            const declared = pgDeclared(args[0], scope);
+            if (declared === "") { return value; }
+            return self.call("\u0001declared", [value, constX({ kind: "text", v: declared })]);
+        }
+        self.fail(`wrong arguments to aggregate ${e.name}()`); return bad();
+    }
+    // An aggregate whose result does not depend on its input order drops ORDER BY (bound above, so its errors stay):
+    // its input needs no sort, an ordering subquery no run per row, and avg of integers stays exact (momentAggs).
+    if (order.length > 0 && args.length === 1 && orderFree(e.name, typeOf(args[0], scope))) { order = []; desc = []; }
+    let direct: Vec<X> = [];
+    // Ordered-set probabilities read the group once, never once per ordered input row.
+    if ((e.name === "percentile_cont" || e.name === "percentile_disc" || e.name === "mode") && order.length > 0) {
+        let arity: i64 = 1; if (e.name === "mode") { arity = 0; }
+        if (args.length !== arity || order.length !== 1 || e.star) {
+            self.fail(`${e.name} takes ${arity} direct arguments and one ordered value`);
+            return bad();
+        }
+        if (arity === 1 && !pgDeclared(args[0], scope).endsWith("]")) {
+            args[0] = numericArm(args[0], { kind: "float" }, scope);
+        }
+        direct = args; args = [order[0]]; order = [];
+    }
+    // array_agg of text or dates and times quotes each element as array output does: {"a b",c}. An untyped
+    // column (VALUES of literals) is text. A ROW is quoted, with DISTINCT too: "(1,a)".
+    const rowItem = args.length === 1 && args[0].op === CALL && args[0].s === "\u0001record";
+    if (
+        self.session.dialect.name === "postgres"
+            && e.name === "array_agg"
+            && args.length === 1
+            && (!e.distinct || rowItem)
+    ) {
+        const d = pgDeclared(args[0], scope); const t = typeOf(args[0], scope);
+        if (
+            (d !== "" || args[0].op === COL || rowItem)
+                && !isArrayType(d)
+                && (t.kind === "text" || t.kind === "temporal")
+        ) {
+            args[0] = self.call("\u0001array_item", [args[0]]);
+        }
+        // An array argument may be neither NULL nor empty.
+        if (isArrayType(d)) { args[0] = self.call("\u0001array_accum", [args[0]]); }
+    }
+    // PostgreSQL's avg, variance and stddev of integers and numerics are exact numerics (momentAggs).
+    if (
+        (self.session.dialect.name === "postgres" || self.session.dialect.trimsDecimals)
+            && direct.length === 0
+            && order.length === 0
+            && !e.star
+            && args.length === 1) {
+                const kind = momentKind(e.name, e.distinct, typeOf(args[0], scope));
+                if (kind !== "") {
+                    let refs: Vec<X> = [];
+                    for (const m of self.momentAggs(kind, args[0], e.distinct, filterX)) { refs.push(self.aggRef(m)); }
+                    return self.momentX(kind, refs);
+                }
+            }
+    // A json, jsonb or array value of json_agg and json_object_agg is JSON in the result, not a JSON string.
+    if (
+        self.session.dialect.name === "postgres"
+            && (
+                e.name === "json_agg"
+                    || e.name === "jsonb_agg"
+                    || e.name === "json_object_agg"
+                    || e.name === "jsonb_object_agg"
+            )
+            && args.length > 0
+    ) {
+        const last = args.length - 1; const d = pgDeclared(args[last], scope).toUpperCase();
+        if (d === "JSON" || d === "JSONB" || isArrayType(d)) {
+            args[last] = self.call("\u0001json_typed", [args[last], constX({ kind: "text", v: d })]);
+        }
+        // A row is an object of its fields, as row_to_json gives it.
+        else if (args[last].op === CALL && args[last].s === "\u0001record") {
+            const row = args[last];
+            const object = self.recordJson(row, scope);
+            args[last] = self.call("\u0001json_typed", [object, constX({ kind: "text", v: "JSON" })]);
+        }
+    }
+    // min and max of text under a collation other than the code-point order: the first value in that order.
+    if (
+        self.session.dialect.name === "postgres"
+            && (e.name === "min" || e.name === "max")
+            && args.length === 1
+            && order.length === 0
+            && !e.distinct
+    ) {
+        const key = self.collatedKey(args[0], scope);
+        if (!sameX(key, args[0])) {
+            return self.aggRef(
+                {
+                    name: "\u0001first_value",
+                    args: args,
+                    direct: direct,
+                    distinct: false,
+                    star: false,
+                    filter: filterX,
+                    order: [key],
+                    desc: [e.name === "max"]
+                }
+            );
+        }
+        // An array is the first in array order, which the sort keeps ({1,2,3} < {1,2,3,4}).
+        if (isArrayType(pgDeclared(args[0], scope))) {
+            return self.aggRef(
+                {
+                    name: "\u0001first_value",
+                    args: args,
+                    direct: direct,
+                    distinct: false,
+                    star: false,
+                    filter: filterX,
+                    order: [self.call("\u0001array_key", [args[0]])],
+                    desc: [e.name === "max"]
+                }
+            );
+        }
+    }
+    // count(DISTINCT x) under a nondeterministic collation counts the values it calls equal once.
+    if (self.session.dialect.name === "postgres" && e.name === "count" && e.distinct && args.length === 1) {
+        args[0] = self.groupKey(args[0], scope);
+    }
+    return self.aggRef(
+        {
+            name: e.name,
+            args: args,
+            direct: direct,
+            distinct: e.distinct,
+            star: e.star,
+            filter: filterX,
+            order: order,
+            desc: desc
+        }
+    );
+}
+/** The aggregate `a` as a reference: an equal aggregate of the query is read once. */
+function Binder.aggRef(self: mut Binder, a: Agg): X {
+    for (const i of range(0, self.aggs.length)) { if (sameAgg(self.aggs[i], a)) { return leaf(AGGREF, i); } }
+    self.aggs.push(a);
+    return leaf(AGGREF, self.aggs.length - 1);
+}
+/** The exact form of a PostgreSQL avg, variance or standard deviation of `t` values: avg, var_samp, var_pop,
+ * stddev_samp or stddev_pop; "" for other aggregates, other types, and DISTINCT moments. */
+function momentKind(name: string, distinct: bool, t: Type): string {
+    if (t.kind !== "int" && t.kind !== "decimal") { return ""; }
+    if (name === "avg") { return "avg"; }
+    if (distinct) { return ""; }
+    if (name === "variance" || name === "var_samp") { return "var_samp"; }
+    if (name === "var_pop") { return "var_pop"; }
+    if (name === "stddev" || name === "stddev_samp") { return "stddev_samp"; }
+    if (name === "stddev_pop") { return "stddev_pop"; }
+    return "";
+}
+/** The aggregates an exact moment reads: sum(x) and count(x) for avg; sum(x), sum(x²) and count(x) over numerics
+ * for the others, as PostgreSQL accumulates them: exact squares and totals, past the decimal limits too. */
+function Binder.momentAggs(self: mut Binder, kind: string, x: X, distinct: bool, filter: Vec<X>): Vec<Agg> {
+    let sum = x; let name = "sum"; if (kind !== "avg") { sum = numericX(x); name = EXACT_SUM; }
+    let aggs: Vec<Agg> = [
+        { name: name, args: [sum], direct: [], distinct: distinct, star: false, filter: filter, order: [], desc: [] }
+    ];
+    if (kind !== "avg") {
+        const square = self.call("\u0001square", [sum]);
+        aggs.push(
+            {
+                name: name,
+                args: [square],
+                direct: [],
+                distinct: false,
+                star: false,
+                filter: filter,
+                order: [],
+                desc: []
+            }
+        );
+    }
+    aggs.push(
+        { name: "count", args: [x], direct: [], distinct: distinct, star: false, filter: filter, order: [], desc: [] }
+    );
+    return aggs;
+}
+/** An exact moment from the references to its momentAggs: avg divides at PostgreSQL's numeric scale. */
+function Binder.momentX(self: mut Binder, kind: string, refs: Vec<X>): X {
+    if (kind === "avg") { return node(DIV, [numericX(refs[0]), refs[1]]); }
+    return self.call("\u0001moment", [constX({ kind: "text", v: kind }), refs[0], refs[1], refs[2]]);
+}
+function numericX(x: X): X {
+    let z = node(CAST, [x]);
+    z.s = "NUMERIC";
+    z.ty = { kind: "decimal", scale: -1 };
+    return z;
+}
+/** A PostgreSQL power or division typed NUMERIC is a NUMERIC value: the float -0 of an infinity (1 / -inf, -inf ^ -3)
+ * is 0 there. */
+export function Binder.numericResult(self: mut Binder, called: X, scope: Vec<Out>): X {
+    if (self.session.dialect.name !== "postgres" || pgDeclared(called, scope) !== "NUMERIC") { return called; }
+    return numericX(called);
+}
+function sameAgg(a: Agg, b: Agg): bool {
+    if (
+        a.name !== b.name
+            || a.distinct !== b.distinct
+            || a.star !== b.star
+            || a.args.length !== b.args.length
+            || a.direct.length !== b.direct.length
+            || a.filter.length !== b.filter.length
+            || a.order.length !== b.order.length
+            || a.desc.length !== b.desc.length
+    ) {
+        return false;
+    }
+    for (const i of range(0, a.args.length)) { if (!sameX(a.args[i], b.args[i])) { return false; } }
+    for (const i of range(0, a.direct.length)) { if (!sameX(a.direct[i], b.direct[i])) { return false; } }
+    for (const i of range(0, a.filter.length)) { if (!sameX(a.filter[i], b.filter[i])) { return false; } }
+    for (const i of range(0, a.order.length)) { if (!sameX(a.order[i], b.order[i])) { return false; } }
+    for (const i of range(0, a.desc.length)) { if (a.desc[i] !== b.desc[i]) { return false; } }
+    return true;
+}
+/** A window function: its arguments and keys bind over the aggregated row; it reads as WINREF. */
+function Binder.namedWindow(self: mut Binder, name: string): Option<Window> {
+    for (const w of self.windows) { if (w.name === name) { return w; } }
+    self.fail(`window "${name}" does not exist`); return undefined;
+}
+/** A parenthesized window copies partition/order, but never an existing frame. */
+export function Binder.copyWindow(self: mut Binder, w: Window): Window {
+    if (w.base === "") { return w; }
+    const found = self.namedWindow(w.base);
+    if (found === undefined) { return w; }
+    const base = found;
+    if (w.partition.length > 0) { self.fail(`cannot override PARTITION BY of window "${w.base}"`); }
+    if (w.order.length > 0 && base.order.length > 0) { self.fail(`cannot override ORDER BY of window "${w.base}"`); }
+    if (base.frame !== "") { self.fail(`cannot copy window "${w.base}" because it has a frame clause`); }
+    let resolved = w; resolved.base = ""; resolved.partition = base.partition;
+    if (w.order.length === 0) { resolved.order = base.order; }
+    return resolved;
+}
+/** The fewest and the most arguments of window-only function N, or [-1, -1] for any other name. */
+function windowArity(n: string): Vec<i64> {
+    if (n === "row_number" || n === "rank" || n === "dense_rank" || n === "percent_rank" || n === "cume_dist") {
+        return [0, 0];
+    }
+    if (n === "ntile" || n === "first_value" || n === "last_value") { return [1, 1]; }
+    if (n === "lag" || n === "lead") { return [1, 3]; }
+    if (n === "nth_value") { return [2, 2]; }
+    return [-1, -1];
+}
+export function Binder.window(self: mut Binder, e: Expr, scope: Vec<Out>): X {
+    if (!self.aggregating) {
+        if (self.session.dialect.name === "postgres") {
+            self.failWith(
+                { kind: "query", cause: { kind: "invalid_window" } },
+                `window functions are not allowed here: ${e.name}()`
+            );
+        } else {
+            self.fail(`misuse of window function ${e.name}()`);
+        }
+        return bad();
+    }
+    let w = e.window[0];
+    if (w.name !== "") { const found = self.namedWindow(w.name); if (found === undefined) { return bad(); } w = found; }
+    else { w = self.copyWindow(w); }
+    if (self.error !== "") { return bad(); }
+    let nested = false;
+    for (const a of e.args) { if (hasWindow(a)) { nested = true; } }
+    for (const p of w.partition) { if (hasWindow(p)) { nested = true; } }
+    for (const o of w.order) { if (hasWindow(o.expr)) { nested = true; } }
+    if (nested) {
+        self.failWith({ kind: "query", cause: { kind: "invalid_window" } }, "window function calls cannot be nested");
+        return bad();
+    }
+    // A window function's executor reads the arguments that its arity promises (exec.vok windowColumn).
+    const arity = windowArity(e.name.toLowerCase());
+    if (arity[0] >= 0 && (e.args.length < arity[0] || e.args.length > arity[1])) {
+        self.failWith({ kind: "missing_routine" }, `function ${e.name.toLowerCase()}() does not exist`); return bad();
+    }
+    if (self.session.dialect.name === "postgres") {
+        const n = e.name.toLowerCase();
+        if (n === "count" && e.args.length === 0 && !e.star) {
+            self.failWith(
+                { kind: "sqlstate", state: "42809" }, "count(*) must be used to call a parameterless aggregate function"
+            );
+            return bad();
+        }
+        if (arity[0] < 0 && !isAggregateCall(n, e.args.length) && (scalar(n) !== undefined || setNamed(n))) {
+            self.failWith(
+                { kind: "sqlstate", state: "42809" },
+                `OVER specified, but ${n} is not a window function nor an aggregate function`
+            );
+            return bad();
+        }
+    }
+    // FILTER (WHERE c) of an aggregate that skips NULLs: each argument is NULL on the rows c leaves out.
+    let call = e;
+    if (e.filter.length > 0) {
+        const n = e.name.toLowerCase();
+        if (!isAggregateCall(n, e.args.length) && !e.star) {
+            self.failWith({ kind: "unsupported" }, "FILTER is not implemented for non-aggregate window functions");
+            return bad();
+        }
+        if (" array_agg json_agg jsonb_agg json_object_agg jsonb_object_agg xmlagg ".includes(` ${n} `)) {
+            self.failWith({ kind: "unsupported" }, `FILTER of window function ${n} is not supported`);
+            return bad();
+        }
+        let given = e.args; if (e.star) { given = [lit({ kind: "int", v: 1 })]; }
+        call.args = []; for (const a of given) { let c = expr("case"); c.args = [e.filter[0], a]; call.args.push(c); }
+        call.star = false; call.filter = [];
+    }
+    let args: Vec<X> = [];
+    for (const a of call.args) { args.push(self.expr(a, scope)); }
+    let partition: Vec<X> = []; let order: Vec<X> = []; let desc: Vec<bool> = []; let nullsFirst: Vec<bool> = [];
+    for (const p of w.partition) { partition.push(self.expr(p, scope)); }
+    for (const o of w.order) {
+        const k = self.expr(o.expr, scope);
+        order.push(self.session.dialect.name === "postgres" ? self.collatedKey(k, scope) : k);
+        desc.push(o.desc);
+        nullsFirst.push(nullsFirstOf(o, self.session.dialect));
+    }
+    let start: FrameBound | undefined = undefined;
+    let end: Option<FrameBound> = { amount: constX({ kind: "int", v: 0 }), direction: 0 };
+    let framed = w.frame !== "";
+    if (framed) {
+        if (
+            w.startKind === "unbounded_following"
+                || w.endKind === "unbounded_preceding"
+                || frameOrder(w.endKind) < frameOrder(w.startKind)
+        ) {
+            if (self.session.dialect.name === "postgres") {
+                self.failWith({ kind: "query", cause: { kind: "invalid_window" } }, "invalid window frame boundaries");
+            }
+            else { self.fail("invalid window frame boundaries"); }
+            return bad();
+        }
+        if (w.frame === "groups" && order.length === 0) {
+            self.failWith(
+                { kind: "query", cause: { kind: "invalid_window" } }, "GROUPS mode requires an ORDER BY clause"
+            );
+            return bad();
+        }
+        if (w.frame === "range" && (w.start.length > 0 || w.end.length > 0)) {
+            if (order.length !== 1) {
+                if (self.session.dialect.name === "postgres") {
+                    self.failWith(
+                        { kind: "query", cause: { kind: "invalid_window" } },
+                        "RANGE offsets require exactly one ORDER BY expression"
+                    );
+                }
+                else { self.fail("RANGE offsets require exactly one ORDER BY expression"); }
+                return bad();
+            }
+            const keyType = typeOf(order[0], scope);
+            if (
+                !self.session.dialect.affinity
+                    && keyType.kind !== "int"
+                    && keyType.kind !== "float"
+                    && keyType.kind !== "decimal"
+                    && keyType.kind !== "temporal"
+            ) {
+                self.failWith({ kind: "unsupported" }, "RANGE offsets require a numeric ordering expression");
+                return bad();
+            }
+        }
+        start = self.bound(w.startKind, w.start); end = self.bound(w.endKind, w.end);
+        if (w.frame === "range" && !self.session.dialect.affinity && order.length === 1) {
+            const keyType = typeOf(order[0], scope);
+            for (const bound of [start, end]) {
+                const b = bound;
+                if (b !== undefined) {
+                    const offsetType = typeOf(b.amount, []);
+                    // A date or timestamp moves by an interval, not a number.
+                    if (
+                        b.direction !== 0
+                            && keyType.kind === "temporal"
+                            && (offsetType.kind === "int" || offsetType.kind === "decimal")
+                            && self.session.dialect.name === "postgres"
+                    ) {
+                        self.failWith(
+                            { kind: "sqlstate", state: "0A000" },
+                            `RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${pgDeclared(order[0], scope).toLowerCase()} and offset type ${pgDeclared(b.amount, []).toLowerCase()}`
+                        );
+                        return bad();
+                    }
+                    if (
+                        (keyType.kind === "int" && (offsetType.kind === "float" || offsetType.kind === "decimal"))
+                            || (keyType.kind === "decimal" && offsetType.kind === "float")
+                    ) {
+                        self.failWith(
+                            { kind: "unsupported" }, "RANGE offset type is incompatible with its ordering expression"
+                        );
+                        return bad();
+                    }
+                }
+            }
+        }
+    }
+    const agg: Agg = {
+        name: e.name, args: args, direct: [], distinct: e.distinct, star: call.star, filter: [], order: [], desc: []
+    };
+    const spec: Win = {
+        agg: agg,
+        partition: partition,
+        order: order,
+        desc: desc,
+        nullsFirst: nullsFirst,
+        rows: w.frame === "rows",
+        groups: w.frame === "groups",
+        exclude: excludeOf(w.exclude),
+        framed: framed,
+        start: start,
+        end: end
+    };
+    if (
+        (self.session.dialect.name === "postgres" || self.session.dialect.trimsDecimals)
+            && !call.star
+            && args.length === 1) {
+                const kind = momentKind(e.name, e.distinct, typeOf(args[0], scope));
+                if (kind !== "") {
+                    let refs: Vec<X> = [];
+                    for (const m of self.momentAggs(kind, args[0], e.distinct, [])) {
+                        let one = spec; one.agg = m; self.wins.push(one);
+                        refs.push(leaf(WINREF, self.wins.length - 1));
+                    }
+                    return self.momentX(kind, refs);
+                }
+            }
+    self.wins.push(spec);
+    return leaf(WINREF, self.wins.length - 1);
+}
+/** EXCLUDE as the executor reads it: 0 no others, 1 current row, 2 group, 3 ties. */
+function excludeOf(kind: string): i64 {
+    if (kind === "current") { return 1; }
+    if (kind === "group") { return 2; }
+    if (kind === "ties") { return 3; }
+    return 0;
+}
+function frameOrder(kind: string): i64 {
+    if (kind === "unbounded_preceding") { return 0; }
+    if (kind === "preceding") { return 1; }
+    if (kind === "current") { return 2; }
+    if (kind === "following") { return 3; }
+    return 4;
+}
+/** Preserve the amount expression and direction so runtime validation precedes negation. */
+function Binder.bound(self: mut Binder, kind: string, at: Vec<Expr>): Option<FrameBound> {
+    if (kind === "unbounded_preceding" || kind === "unbounded_following") { return undefined; }
+    if (kind === "current") { return { amount: constX({ kind: "int", v: 0 }), direction: 0 }; }
+    let amount = constX({ kind: "null" }); if (at.length > 0) { amount = self.expr(at[0], []); }
+    if (!rowFree(amount, false)) { self.fail("a frame offset must be a row-free numeric expression"); }
+    let direction: i64 = 1; if (kind === "preceding") { direction = -1; }
+    return { amount: amount, direction: direction };
+}

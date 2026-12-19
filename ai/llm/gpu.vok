@@ -1,0 +1,2194 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/gpu: a step on a GPU: its buffers and the launch of each layer.
+import {indices} from "vok/collections";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Profile from "vok/profile";
+import * as Task from "vok/task";
+import * as RowOps from "../netops/rows.vok";
+import * as LmCert from "./lm_cert.vok";
+import {GROUP, BF16, F16, NV4} from "../quant.vok";
+import {Gpu, Buffer, Mapped, Recording} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {
+    CONV_ROWS,
+    ConvSpan,
+    DELTA_CHUNK,
+    DELTA_COLUMNS,
+    convKeptKernel,
+    convKernel,
+    convRowsKernel,
+    deltaChunkFloats,
+    deltaConvKernel,
+    deltaKernel,
+    deltaPrepKernel,
+    deltaScanKernel,
+    gatedNormKernel,
+    replayConvKernel,
+    replayDeltaKernel
+} from "./delta.vok";
+import {launchExperts} from "./flash.vok";
+import {
+    blockOut, hcNormsDirect, launchHc, launchHcMtpCombine, launchHcToHid, launchInject, launchMixTap
+} from "./models/qwen4/hc.vok";
+import {launchStreams} from "./streams.vok";
+import {launchCsa2Attention} from "./models/deepseek/csa2.vok";
+import {launchMlaAttention} from "./models/deepseek/mla.vok";
+import {csa2Starts, launchSinkhornCollapse, launchSinkhornLayer, launchParallelSinkhornMain, launchParallelSinkhornRank} from "./models/deepseek/mhc.vok";
+import * as DSpark from "./models/deepseek/dspark.vok";
+import {launchIndex, pickedRows, scoreCap} from "./models/qwen4/indexer.vok";
+import {launchPle} from "./models/qwen4/ple.vok";
+import {ELEM_BF16, ELEM_NV4, directBf16MixInput, planMixEdge, supportsBf16Edge} from "./plan.vok";
+import * as Block from "./block.vok";
+import {
+    NV_GELU, NV_OUT, NV_SILU, adapted, gatedNvInto, gemv, halfInput, linear, linears, normNvInto, nvInput, nvLayout,
+    placedIn, siluNvInto
+} from "./gemm.vok";
+import {Pass} from "../parts/stack.vok";
+import {cpuDrafted, narrowed} from "./host.vok";
+import {
+    TILE_ROWS,
+    Picked,
+    Tiles,
+    attendHeads,
+    attendKernel,
+    sparseMmaAttendKernel,
+    sparseUnionBuildKernel,
+    sparseUnionAttendKernel,
+    sparseWarpAttendKernel,
+    attentionTile,
+    attentionTileKernel,
+    attentionTiles,
+    joinKernel,
+    joinNvKernel,
+    loadI64,
+    prepareKernel,
+    kv2PackKernel,
+    kv2FlushKernel
+} from "./kv.vok";
+import {pooled} from "./kept.vok";
+import * as KvSpill from "./kvspill.vok";
+import {PAGE, kvLayout, kvName} from "./kvformat.vok";
+import {deviceDist, draw} from "./sample.vok";
+import {ATTENTION, Arch, GELU, GELU_ERF, GLOBAL, HC_SINKHORN, LOCAL, NOPE, shapeKey} from "./shape.vok";
+import {
+    ATTEND_GROUPS,
+    DRAFT_SHARE,
+    Engine,
+    F_HN,
+    F_HR,
+    F_O,
+    GEMM_ROWS,
+    GEMV_ROWS,
+    Guess,
+    Layer,
+    RECORDINGS,
+    Rows,
+    RECORD_ROOM,
+    STREAM_PIECE,
+    STREAM_SHORT,
+    SPLITS,
+    W_C,
+    W_CAND,
+    W_CONV,
+    W_DESC,
+    W_DRAFT_BLOCKS,
+    W_DRAFT_CONV,
+    W_DRAFT_DELTA,
+    W_EMB,
+    W_HID,
+    W_KV_HI,
+    W_KV_HI_META,
+    W_LAYER_EMBED,
+    W_LAYER_INPUT,
+    W_LOGITS,
+    W_MAP,
+    W_P,
+    W_PARTS,
+    W_POOL,
+    W_Q,
+    W_SCRATCH,
+    W_SRC,
+    W_STATE,
+    W_TABLE,
+    W_TOP,
+    W_X,
+    W_X8,
+    W_Y,
+    addressAt,
+    attentionLayers,
+    descLocal,
+    descRope,
+    descRows,
+    descStarts,
+    descSegments,
+    descTiles,
+    descTokens,
+    descWanted,
+    embedded,
+    headOf,
+    hiWindow,
+    kvGroup,
+    mtpOn,
+    draftRows,
+    pageLeft,
+    pageNew,
+    partCapacity,
+    replicaCount,
+    replicaGet,
+    replicaSet,
+    stateLayers,
+    stateSlotOf,
+    ropeTable,
+    startsTable
+} from "./state.vok";
+import {
+    L_AO,
+    L_BLOCKS,
+    L_C,
+    L_IN,
+    L_K,
+    L_KV,
+    L_LOW,
+    L_MSG,
+    L_NORMED,
+    L_R,
+    L_REL,
+    L_V,
+    blockSlots,
+    gateTile,
+    gateGroups,
+    GATE_THREADS,
+    messageGateKernel,
+    lowGroups,
+    messageLowKernel,
+    mixKernel,
+    mixThreads
+} from "./loop.vok";
+
+// ---- GPU operations -----------------------------------------------------------------------------
+// Each kernel is made for one model shape (its numbers are constants in it) and compiled once per GPU. A warp of 32
+// lanes holds a block of 128 values as 4 adjacent values a lane, so the Hadamard rotation is 2 steps in a lane and 5
+// butterfly exchanges.
+
+/** For `rows` rows: row map[r] of x (rows of dim) normed with w, rotated when `rotate` (never in a plain
+ * model), into y at r stride + offset. */
+export function norm(
+    e: Engine, g: Gpu, rows: i64, w: Buffer, x: u64, map: u64, y: u64, stride: i64, offset: i64, rotate: bool
+): void {
+    const a = e.model.arch;
+    RowOps.normRotateInto(
+        g, rows, a.dim, a.eps, rotate && !a.plain, stride, offset, y, x, w.address(), e.model.signs[0].address(), map
+    );
+}
+/** Muse-Spark ResidualGate: `res[r, c] = alpha[c] * res[r, c] + beta[c] * h[r, c]`, where
+ * `w = gate[c] / temp`, `beta = sigmoid(w)`, `alpha = sqrt(max(sigmoid(-w) * (1 + beta), eps))`. */
+function residualGateKernel(dim: i64, temp: f64, eps: f64): Kernel {
+    let k = K.kernel("res_gate", 256);
+    const res = k.buffer("res", K.E_F32); const h = k.buffer("h", K.E_F32); const gate = k.buffer("gate", K.E_F32);
+    const total = k.scalar("total");
+    const idx = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(idx, total));
+    const c = k.urem(idx, k.long(dim));
+    const w = k.mul(k.load(gate, c), k.float(1.0 / temp));
+    const beta = k.sigmoid(w);
+    const negSig = k.sigmoid(k.neg(w));
+    const alpha = k.sqrt(k.max(k.mul(negSig, k.add(k.float(1.0), beta)), k.float(eps)));
+    k.store(res, idx, k.fma(alpha, k.load(res, idx), k.mul(beta, k.load(h, idx))));
+    k.end();
+    return k;
+}
+function launchResidualGate(g: Gpu, n: i64, dim: i64, temp: f64, eps: f64, res: u64, h: u64, gate: u64): void {
+    const kn = g.compile(`llm res_gate ${dim} ${temp} ${eps}`, (): Kernel => residualGateKernel(dim, temp, eps));
+    const total = n * dim;
+    g.launch(kn, (total + 255) / 256, 256, [res, h, gate, u64(total)]);
+}
+/** Applies post-FFN norm (standard or input-scaled), ResidualGate or residual add, and optional layer signal. */
+function finishPostFfn(
+    e: Engine, g: Gpu, layer: Layer, index: i64, n: i64, pEps: f64, hasRgF: bool, X: u64, src: u64, tmp: u64
+): i64 {
+    const m = e.model; const a = m.arch;
+    if (layer.n4 >= 0) {
+        if (a.inputScaledPostFfnNorm) {
+            RowOps.inputScaledNormInto(g, n, a.dim, pEps, hasRgF ? tmp : X, src, m.deviceSmall[layer.n4].address(), !hasRgF);
+            if (hasRgF) {
+                launchResidualGate(g, n, a.dim, a.residualGateTemp, a.residualGateEps, X, tmp, m.deviceSmall[layer.rgF].address());
+            }
+        } else if (hasRgF) {
+            layerNorm(e, g, n, layer.n4, src, tmp, false);
+            launchResidualGate(g, n, a.dim, a.residualGateTemp, a.residualGateEps, X, tmp, m.deviceSmall[layer.rgF].address());
+        } else {
+            layerNorm(e, g, n, layer.n4, src, X, true, 0, 0, layer.layerInput.length > 0 ? -1 : layer.scalar);
+        }
+    } else if (hasRgF) {
+        launchResidualGate(g, n, a.dim, a.residualGateTemp, a.residualGateEps, X, src, m.deviceSmall[layer.rgF].address());
+    } else {
+        RowOps.splitSumInto(g, X, src, n * a.dim, 1, true);
+    }
+    if (layer.layerInput.length > 0) { launchLayerSignal(e, g, layer, n, index); }
+    return 0;
+}
+/** For n rows of the step: x normed with small part `w` (-1: as it is), rotated, into y; or with `add`, normed and
+ * added to y unrotated (a norm after the attention or the MLP); with `half` (halfInput), y is in that type in the A
+ * tile order. With `fold` > 0, x is the residual, and the fold parts of a split GEMM (linear's fold) are added to it
+ * first. */
+function layerNorm(
+    e: Engine, g: Gpu, n: i64, w: i64, x: u64, y: u64, add: bool, half: i64 = 0, fold: i64 = 0, scalar: i64 = -1,
+    linear: bool = false
+): void {
+    const m = e.model; const a = m.arch; const d = m.signs[0];
+    RowOps.normRotateInto(
+        g, n, a.dim, a.eps, !add && !a.plain, a.dim, 0, y, x, w >= 0 ? m.deviceSmall[w].address() : d.address(),
+        d.address(),
+        e.device.work[W_MAP].address(), w >= 0, add, half, fold, e.device.work[W_SCRATCH].address(),
+        scalar >= 0 ? m.deviceSmall[scalar].address() : 0u, linear
+    );
+}
+/** Writes a step's descriptor (W_DESC): per row its slot and position, the sequences (segments: slot, first row and
+ * rows each) with their drafts, the rotary table, the wanted rows, the tiles and the rotary table of the rows' groups
+ * (`starts`, Rows.starts); returns the tiles. */
+export function describe(
+    e: mut Engine,
+    g: Gpu,
+    slots: Vec<i64>,
+    positions: Vec<i64>,
+    segments: Vec<i64>,
+    drafts: Vec<i64>,
+    wanted: Vec<i64>,
+    ropes: Vec<i64>,
+    grid: Vec<i64> = [],
+    starts: Vec<i64> = []
+): Tiles {
+    const a = e.model.arch; const big = e.rows; const d = e.device.work[W_DESC];
+    // Each part goes as long as the step's rows use it: the whole descriptor of 2048 rows is 2 MB.
+    let rows: Vec<f32> = [];
+    for (const i of range(0, slots.length)) { rows.push(f64(slots[i])); rows.push(f64(positions[i])); }
+    g.write(d, rows);
+    if (e.device.hiSink.length > 0) {
+        let meta: Vec<f32> = [];
+        for (const x of hiWindow(e, slots, positions)) { meta.push(f64(x)); }
+        g.write(e.device.work[W_KV_HI_META], meta);
+    }
+    let segs: Vec<f32> = [];
+    for (const i of range(0, drafts.length)) {
+        segs.push(f64(stateSlotOf(e, segments[3 * i])));
+        segs.push(f64(segments[3 * i + 1]));
+        segs.push(f64(segments[3 * i + 2]));
+        segs.push(f64(drafts[i]));
+    }
+    if (segs.length > 0) { g.write(d, segs, descSegments(big)); }
+    const el = e.long;
+    const long = slots.map(s => el[s]);
+    g.write(d, ropeTable(a, ropes, grid, GLOBAL, long), descRope(big));
+    if (a.local.length > 0) { g.write(d, ropeTable(a, ropes, grid, LOCAL), descLocal(a, big)); }
+    // The table of each row's group start (Rows.starts: a position, or with a grid the three of its place there).
+    if (starts.length > 0) {
+        g.write(d, startsTable(a, positions, starts, grid.length > 0, long), descStarts(a, big));
+    }
+    // The block drafter's own rotary table (its context keys turn by it: Block.writeContext).
+    if (e.block !== undefined) { g.write(e.block!.rope, ropeTable(e.model.drafter!.shape.arch, positions)); }
+    let want: Vec<f32> = [];
+    for (const w of wanted) { want.push(f64(w)); }
+    if (want.length > 0) { g.write(d, want, descWanted(a, big)); }
+    let runs: Vec<f32> = []; let i: i64 = 0; let most: i64 = 2; let fewest: i64 = 0; let longest: i64 = 0;
+    while (i < slots.length) {
+        let c: i64 = 1;
+        while (
+            c < TILE_ROWS && i + c < slots.length && slots[i + c] === slots[i] && positions[i + c] === positions[i] + c
+        ) {
+            c += 1;
+        }
+        runs.push(f64(i)); runs.push(f64(c));
+        while (most < c) { most *= 2; }
+        const keys = positions[i] + c;
+        fewest = runs.length === 2 ? keys : Math.minI64(fewest, keys); longest = Math.maxI64(longest, keys);
+        i += c;
+    }
+    // Last tiles first: a sequence's later tiles see more keys, and the GPU starts the first workgroups first, so the
+    // short tiles fill the end of the grid (no long tail).
+    let order: Vec<f32> = [];
+    for (let j = runs.length - 2; j >= 0; j -= 2) { order.push(runs[j]); order.push(runs[j + 1]); }
+    g.write(d, order, descTiles(a, big));
+    if (Profile.recording()) { Profile.counter("llm context tokens", longest); }
+    return attentionTiles(g.arch, slots.length, runs.length / 2, most, fewest, longest);
+}
+/** Workgroup r: row r of x (dim floats) is the table's row of token r (the descriptor's tokens at `tokens`), times
+ * `scale`, as the host's embedded() gives it. */
+function embedKernel(dim: i64, elem: i64, scale: f64, aligned16: bool = true): Kernel {
+    let k = K.kernel("embed", 256);
+    const x = k.buffer("x", K.E_F32); const table = k.buffer("table", elem); const tokens = k.buffer("tokens", K.E_F32);
+    const r = k.gid();
+    const token = loadI64(k, tokens, r);
+    if (aligned16 && elem === K.E_BF16 && dim % 8 === 0) {
+        // 16 bytes a load: the table is host memory (Mapped), whose reads of 2 bytes a lane took 2.8 ms for 2048 rows
+        // of Qwen3.8-27B (RTX 5090).
+        const c8 = k.repeat(k.tid(), k.long(dim / 8), k.long(256));
+        const four = k.load4(table, k.add(k.mul(token, k.long(dim)), k.mul(c8, k.long(8))), k.truth(true));
+        for (const h of range(0, 4)) {
+            const word = k.lane(four, h);
+            // A word holds two BF16 values, the first in its low half: each is its F32's high half.
+            const pair = [k.bits(K.F32, k.shl(word, k.int(16))), k.bits(K.F32, k.and(word, k.int(-65536)))];
+            for (const j of range(0, 2)) {
+                const at = k.add(k.mul(r, k.long(dim)), k.add(k.mul(c8, k.long(8)), k.long(2 * h + j)));
+                k.store(x, at, scale === 1.0 ? pair[j] : k.mul(pair[j], k.float(scale)));
+            }
+        }
+        k.next();
+        return k;
+    }
+    const c = k.repeat(k.tid(), k.long(dim), k.long(256));
+    const v = k.load(table, k.add(k.mul(token, k.long(dim)), c));
+    k.store(x, k.add(k.mul(r, k.long(dim)), c), scale === 1.0 ? v : k.mul(v, k.float(scale)));
+    k.next();
+    return k;
+}
+/** The rows of `tokens` from the model's embedding (Model.embedTable) into W_X, or into work buffer `into`. */
+export function embedRows(e: Engine, g: Gpu, table: Mapped, tokens: Vec<i64>, into: i64 = W_X): void {
+    const a = e.model.arch; const d = e.device.work[W_DESC]; const stored = e.model.embed.dtype;
+    let ids: Vec<f32> = [];
+    for (const t of tokens) { ids.push(f64(t)); }
+    g.write(d, ids, descTokens(a, e.rows));
+    launchEmbed(e, g, table, addressAt(d, descTokens(a, e.rows)), tokens.length, into);
+}
+/** The rows of the tokens at `tokens` (n floats) from the model's embedding table into W_X, or work buffer `into`. */
+export function launchEmbed(e: Engine, g: Gpu, table: Mapped, tokens: u64, n: i64, into: i64 = W_X): void {
+    const a = e.model.arch; const stored = e.model.embed.dtype;
+    const elem = stored === "BF16" ? K.E_BF16 : stored === "F16" ? K.E_F16 : K.E_F32;
+    const aligned16 = (table.address & 15u) === 0u;
+    const kernel = g.compile(`llm embed ${a.dim} ${stored} ${a.embedScale}${aligned16 ? "" : " unaligned"}`, (): Kernel => {
+        return embedKernel(a.dim, elem, a.embedScale, aligned16);
+    });
+    g.launch(kernel, n, 256, [e.device.work[into].address(), table.address, tokens]);
+}
+/** Start each independent batch with the same proposal vocabulary. The first
+ * half is fixed and the remaining entries rotate as the batch reads tokens. */
+export function resetDraftBlocks(e: mut Engine): bool {
+    const n = e.draft.draftBlocks.length;
+    if (e.draft.nextEntry === 0 && e.draft.draftBlocks.every((b, i) => b === i)) { return false; }
+    e.draft.blockEntry.fill(-1);
+    for (const i of range(0, n)) { e.draft.draftBlocks[i] = i; e.draft.blockEntry[i] = i; }
+    e.draft.nextEntry = 0;
+    return true;
+}
+/** Gives the head block of each token read an entry of the draft table where it has none, the oldest of the second
+ * half (Engine.draftBlocks), and tells whether the table changed. */
+export function noteBlocks(e: mut Engine, tokens: Vec<i64>): bool {
+    const n = e.draft.draftBlocks.length; const fixed = n / 2;
+    let changed = false;
+    for (const t of tokens) {
+        // Restored visual rows carry negative identity keys, not vocabulary IDs.
+        if (n === 0 || t < 0 || t / 16 >= e.draft.blockEntry.length || e.draft.blockEntry[t / 16] >= 0) { continue; }
+        const at = fixed + e.draft.nextEntry; e.draft.nextEntry = (e.draft.nextEntry + 1) % (n - fixed);
+        e.draft.blockEntry[e.draft.draftBlocks[at]] = -1;
+        e.draft.draftBlocks[at] = t / 16;
+        e.draft.blockEntry[t / 16] = at;
+        changed = true;
+    }
+    return changed;
+}
+/** The draft table's copy on the GPU (W_DRAFT_BLOCKS). */
+export function writeBlocks(e: Engine): void {
+    const gpu = e.model.gpu;
+    if (gpu === undefined || e.draft.draftBlocks.length === 0) { return; }
+    const g = gpu;
+    let v: Vec<f32> = [];
+    for (const b of e.draft.draftBlocks) { v.push(f64(b)); }
+    g.write(e.device.work[W_DRAFT_BLOCKS], v);
+}
+/** How a refusal for lack of GPU room begins: the server answers it with 503, so a client goes to another server. */
+export const NO_ROOM = "the GPU has no room";
+/** Whether a step copies the layers of a model of `a` that wait in host memory (launchMain). With experts or
+ * hyper-connections it does not, so no work of the engine's own takes their layers: each later step would fail. */
+export function copiesLayers(a: Arch): bool { return a.experts === 0 && a.hc <= 1; }
+/** Room for `bytes` more of the engine's own work (`what`), asked between two steps, before the layers settle: where
+ * the card has none, the model's own layers leave it (Stack.give: they copy each pass from then on, so the work is
+ * slower and not ended) if its steps copy them (copiesLayers), else the card's other models do; where even they do not
+ * cover it, the request fails and the server goes on. The one way the
+ * engine takes memory after its start: a step's buffer that found no room ended the process (R004) with gigabytes
+ * of its own layers on the card. */
+export function stepRoom(e: mut Engine, g: Gpu, bytes: i64, what: string): void throws string {
+    if (fitsNow(g, bytes)) { return; }
+    const s = e.model.weights;
+    const copies = copiesLayers(e.model.arch);
+    if (copies && s !== undefined) { s.give(bytes); }
+    else if (!copies) { try { g.makes(bytes, !e.model.once); } catch {} }
+    if (fitsNow(g, bytes)) { return; }
+    throw `${NO_ROOM} for ${what} now (${bytes >> 20} MiB): send it again later`
+        + (copies ? "" : ", or start the server with a smaller --context or fewer --slots");
+}
+/** Whether `bytes` fit on `g` now; a device that cannot tell has no room. */
+function fitsNow(g: Gpu, bytes: i64): bool {
+    try { return g.fits(bytes); } catch { return false; }
+}
+function releaseOldest(e: mut Engine, g: Gpu): void {
+    g.release(e.device.recordings[0]); g.trim();
+    e.device.recordings.splice(0, 1);
+}
+export function releaseRecordings(e: mut Engine): void {
+    const gpu = e.model.gpu;
+    if (gpu !== undefined) { for (const recording of e.device.recordings) { gpu.release(recording); } }
+    e.device.recordings = [];
+    if (e.mesh !== undefined && e.peerRecordings.length > 0) {
+        const gpus = e.mesh!.gpus;
+        for (const group of e.peerRecordings) {
+            for (const r of range(0, Math.minI64(group.length, gpus.length))) {
+                gpus[r].enter(); gpus[r].release(group[r]);
+            }
+        }
+        if (gpus.length > 0) { gpus[0].enter(); }
+    }
+    e.peerRecordings = [];
+}
+/** Gives a picture's pass its bytes (DeviceState.seeing) before the pass: the engine holds them and the slack from
+ * its start, since the driver grows a kernel's local memory past the pool after it is sized (98 MB for one kernel on
+ * a 5090; the first picture after warm ended the server, R004 11/6). The pass needs only its own bytes: the slack is
+ * what the driver may have kept by now. Where they are not free, the least recently replayed recordings go, then what
+ * stepRoom takes; where that is not enough, the request fails and the server goes on. */
+export function pictureRoom(e: mut Engine): void throws string {
+    const gpu = e.model.gpu;
+    if (gpu === undefined) { return; }
+    const open = Memory.load(e.device.passes); Memory.store(e.device.passes, open + 1);
+    // Another pass is open: its room is this one's too, as the passes see one picture at a time in it (Vision.turn).
+    // Asked for a room of its own, a second request with pictures found the first one's in use, released every
+    // recorded step and sent the model's layers off the card.
+    if (open > 0) { return; }
+    const g = gpu;
+    const none: Vec<Buffer> = []; Memory.store(e.device.held, none); g.trim();
+    const need = e.device.seeing + e.device.slack;
+    while (e.device.recordings.length > 0 && !fitsNow(g, need)) {
+        releaseOldest(e, g);
+    }
+    // No layer makes the whole slack where the steps copy none (copiesLayers): a quarter of it does, since a pass that
+    // finds the card full fails its own request only. A card of 8 GB had 769 MiB for a pass of 275 and saw no picture.
+    const least = copiesLayers(e.model.arch) ? need : e.device.seeing + e.device.slack / 4;
+    try { stepRoom(e, g, least, "a picture"); } catch (why) { pictureHeld(e); throw why; }
+}
+/** Holds a picture's bytes and the slack again after the last open pass (pictureRoom), or as many of them as are
+ * free while leaving room for CUDA graph recordings: taking all of Gpu.room starved RECORD_ROOM so every later step
+ * evicted all recordings and ran unrecorded. */
+export function pictureHeld(e: mut Engine): void {
+    const gpu = e.model.gpu;
+    if (gpu === undefined) { return; }
+    // Another pass still sees its pictures in the room.
+    const open = Math.maxI64(0, Memory.load(e.device.passes) - 1); Memory.store(e.device.passes, open);
+    if (open > 0) { return; }
+    // A plan that defers the room (DeviceState.holdsPictures) gives it back: the model's layers come back to the card.
+    if (e.device.seeing + e.device.slack === 0 || !e.device.holdsPictures || Memory.load(e.device.held).length > 0) { return; }
+    const g = gpu;
+    g.trim();
+    let free: i64 = 0;
+    try { free = g.room(); } catch { return; }
+    const avail = Math.maxI64(0, free - 2 * RECORD_ROOM);
+    const bytes = Math.minI64(e.device.seeing + e.device.slack, avail) >> 20 << 20;
+    if (bytes > 0) { try { Memory.store(e.device.held, [g.bytes(bytes)]); } catch {} }
+}
+/** Context-length bucket for tiled/flash attention split capping (`n <= 64`); returns 0 when tiled splits do not
+ * depend on context length (indexed sparse layers below `INDEX_TILED` or with `scoreCap > 0`, or large steps). */
+export function tileCtxCap(a: Arch, n: i64, longest: i64, cap: i64): i64 {
+    if (n > 64) { return 0; }
+    if (a.ixHeads > 0 && a.ixBudget > 0 && (n < INDEX_TILED || cap > 0)) { return 0; }
+    return longest <= 256 ? 256 : longest <= 1024 ? 1024 : longest <= 4096 ? 4096 : longest <= 16384 ? 16384 : 0;
+}
+/** The scheduler emits these repeatable shapes on both single and peer devices. */
+function repeatableRows(e: Engine, n: i64): bool {
+    const decodeCap = Math.maxI64(128, (1 + Math.minI64(e.draft.depth, 8)) * e.slots);
+    return n <= decodeCap || n === e.rows || n === STREAM_PIECE || (e.model.arch.hc > 1 && n === STREAM_SHORT);
+}
+/** Executes or replays a multi-GPU TP+EP Sinkhorn mHC step across `e` and `e.peers`:
+ * - First sight / profiling / non-P2P / arbitrary prefill: layer-interleaved eager `launchParallelSinkhornMain` (deadlock-free).
+ * - Second sight on repeatable decode/step shapes with full P2P: captures one CUDA/HIP Graph per rank via
+ *   `launchParallelSinkhornRank` (device-monotonic P2P barriers) and launches all ranks simultaneously in ~20 us! */
+export function replayedParallel(
+    e: mut Engine, g: Gpu, key: string, n: i64, wanted: i64, own: i64 = 1
+): void throws string {
+    const mesh = e.mesh!;
+    const world = 1 + e.peers.length;
+    const epWorld = e.model.ep;
+    const epTotal = epWorld > 1 ? e.model.arch.experts * epWorld : e.model.arch.experts;
+    const finishHead = (en: Engine, gpu: Gpu, w: i64): void => {
+        if (w > 0 && en.model.head >= 0 && en.model.norm >= 0) {
+            launchHead(en, gpu, en.model.deviceSmall[en.model.norm], w, false);
+        }
+    };
+    if (!g.profiling() && mesh.fullPeer) {
+        for (const i of range(0, e.peerRecordings.length)) {
+            const grp = e.peerRecordings[i];
+            if (grp.length !== world || grp[0].name !== key) { continue; }
+            for (const r of range(0, world)) {
+                mesh.gpus[r].enter();
+                mesh.gpus[r].replay(grp[r]);
+            }
+            g.enter();
+            e.queue.graphHits += 1;
+            if (i + 1 < e.peerRecordings.length) {
+                e.peerRecordings.splice(i, 1); e.peerRecordings.push(grp);
+            }
+            return;
+        }
+    }
+    const recordable = mesh.fullPeer && own === 1 && repeatableRows(e, n);
+    let all: Vec<Engine> = [e];
+    for (const pr of e.peers) { all.push(pr); }
+    if (!recordable || !e.device.seen.includes(key) || g.profiling()) {
+        if (recordable && !e.device.seen.includes(key)) { e.device.seen.push(key); }
+        launchParallelSinkhornMain(mesh, all, n, wanted, own, epTotal, epWorld, finishHead);
+        e.flash = all[0].flash;
+        for (const i of range(0, e.peers.length)) { e.peers[i] = all[i + 1]; }
+        g.enter();
+        return;
+    }
+    // Check free memory across all ranks before capturing multi-GPU graphs.
+    let allRoom = true;
+    for (const r of range(0, world)) {
+        mesh.gpus[r].enter();
+        if (e.peerRecordings.length >= RECORDINGS || mesh.gpus[r].room()! < RECORD_ROOM) { mesh.gpus[r].trim(); }
+        if (mesh.gpus[r].room()! < RECORD_ROOM) { allRoom = false; }
+    }
+    while (e.peerRecordings.length >= RECORDINGS) {
+        const old = e.peerRecordings[0];
+        for (const r of range(0, Math.minI64(old.length, world))) {
+            mesh.gpus[r].enter(); mesh.gpus[r].release(old[r]); mesh.gpus[r].trim();
+        }
+        e.peerRecordings.splice(0, 1);
+    }
+    if (!allRoom) {
+        g.enter();
+        launchParallelSinkhornMain(mesh, all, n, wanted, own, epTotal, epWorld, finishHead);
+        e.flash = all[0].flash;
+        for (const i of range(0, e.peers.length)) { e.peers[i] = all[i + 1]; }
+        g.enter();
+        return;
+    }
+    for (const r of range(0, world)) { mesh.gpus[r].enter(); mesh.gpus[r].sync()!; }
+    let recs: Vec<Recording> = [];
+    for (const r of range(0, world)) {
+        const rg = mesh.gpus[r];
+        rg.enter();
+        const rankIdx = r;
+        const rec = rg.record((): void => {
+            let capAll = all;
+            launchParallelSinkhornRank(mesh, capAll, rankIdx, n, wanted, own, epTotal, epWorld, finishHead)!;
+        }, key);
+        recs.push(rec);
+    }
+    e.peerRecordings.push(recs);
+    for (const r of range(0, world)) {
+        mesh.gpus[r].enter();
+        mesh.gpus[r].replay(recs[r]);
+    }
+    g.enter();
+}
+/** Launches the kernels of a step shape: the first time directly (they compile and tune), the second time recorded,
+ * then replayed. The buffers they use are the engine's, and the step's values are in them before. With `block` > 0, a
+ * block drafter's pass over that many sequences (Block.launchBlock), its rows' tokens at `tokens`. */
+export function replayed(
+    e: mut Engine, g: Gpu, shape: string, draft: bool, n: i64, segments: i64, wanted: i64, tiles: Tiles, block: i64 = 0,
+    tokens: u64 = 0u, hasStreams: bool = false, argmaxOnly: bool = false
+): void {
+    // A step with a LoRA's rows launches other kernels than the base model's of the same shape (gemm loraOf).
+    // An indexed model's step launches its score kernels by the groups its longest row sees (launchIndex);
+    // block drafter passes never run target attention or its sparse indexer.
+    const cap = block === 0 ? scoreCap(e.model.arch, e.device.maxPages, tiles.longest) : 0;
+    const ctxBucket = block === 0 ? tileCtxCap(e.model.arch, n, tiles.longest, cap) : 0;
+    // When Certified 0-ULP lm_head is eligible on a unified-memory GPU (e.g. DGX Spark 273 GB/s, Strix Halo 256 GB/s),
+    // keep the body inside the Graph and run Certified lm_head immediately after replay. Discrete high-bandwidth GPUs
+    // (RTX 5090 1,792 GB/s, B200 8,000 GB/s) keep lm_head inside the single Graph with zero host sync.
+    const splitCertHead = argmaxOnly && !e.exact && block === 0 && !draft && g.unified() && wanted > 0 && wanted <= LmCert.CERT_MAX_ROWS
+        && e.model.head >= 0 && e.dspark === undefined && LmCert.certEligible(e.model.device[e.model.head], e.model.arch.vocab);
+    const en: Engine = e;
+    const finishSplitCert = (): void => {
+        if (!splitCertHead) { return; }
+        // A certified projection stores compact candidates. Only an argmax consumer
+        // can read them. Full logits and sampling always use vocabulary stride.
+        const head = en.model.device[en.model.head];
+        const cert = LmCert.certFor(en, g, head, en.model.arch.vocab);
+        if (cert === undefined || !LmCert.launchCertifiedLogits(en, g, cert!, head, wanted)) {
+            launchLogits(en, g, wanted, false);
+        }
+        if (en.block !== undefined) { Block.writeContext(en, g, n); }
+    };
+    const key = (tiles.adaFlash ? `${shape} flash-ada` : shape) + (e.lora.live ? " lora" : "")
+        + (e.queue.checkpoint > 0 ? " checkpoint" : "")
+        + (cap > 0 ? ` scores ${cap}` : "") + (ctxBucket > 0 ? ` k${ctxBucket}` : "")
+        + (splitCertHead ? " cert" : argmaxOnly && wanted > 0 ? " top" : "");
+    // A profiled step is launched kernel by kernel, to time each.
+    if (!g.profiling()) {
+        for (const i of range(0, e.device.recordings.length)) {
+            const r = e.device.recordings[i];
+            if (r.name !== key) { continue; }
+            g.replay(r);
+            e.queue.graphHits += 1;
+            finishSplitCert();
+            // Least recently replayed first out: prompt shapes that come and go must not evict the decode steps'.
+            if (i + 1 < e.device.recordings.length) {
+                e.device.recordings.splice(i, 1); e.device.recordings.push(r);
+            }
+            return;
+        }
+    }
+    const work = (): void => {
+        if (block > 0) {
+            // The drafts read the head blocks of Engine.draftBlocks only, as an MTP layer's.
+            if (en.model.embedTable !== undefined) { launchEmbed(en, g, en.model.embedTable!, tokens, n); }
+            // A looped model's embeddings are normed (its embed_tokens, which the drafter reads), as the model's step.
+            if (en.model.looped !== undefined) { normEmbeds(en, g, n); }
+            Block.launchBlock(en, g, block, wanted);
+            const d = en.model.drafter!.shape;
+            launchLogits(en, g, wanted, true, d.cap === 0.0);
+        } else if (draft) {
+            let step = en;
+            launchDraft(step, g, n, wanted, tiles)!;
+        } else {
+            // A recorded step reads no filed expert (gpuForward: hostRouted), the one part that changes the engine or
+            // fails.
+            let step = en;
+            launchMain(step, g, n, segments, wanted, tiles, 1, [], en.device.work[W_X], [], [], hasStreams, 0, splitCertHead, argmaxOnly)!;
+        }
+    };
+    // Only record repeatable low-latency shapes (decode, draft, block, small steps, full-row prefill, or a stream model's piece): arbitrary
+    // one-off mid-sized prefill chunks rarely repeat, take long enough on the GPU that launch overhead is negligible,
+    // and would otherwise waste capture time and evict hot decode graphs.
+    const dynamicStep = !draft && block === 0 && e.model.arch.kvLoraRank > 0;
+    const recordable = !dynamicStep && (block > 0 || (draft && wanted > 0) || repeatableRows(e, n));
+    if (!recordable || !e.device.seen.includes(key) || g.profiling() || Memory.load(e.device.passes) > 0) {
+        if (recordable && !e.device.seen.includes(key)) { e.device.seen.push(key); }
+        work();
+        finishSplitCert();
+        return;
+    }
+    // At RECORDINGS, or where the GPU's memory is short (the KV pool took the rest), the least recently replayed
+    // go first; with none left, the step runs unrecorded. Recordings keep the driver's share (Gpu.room) free: a
+    // launch that grows the local memory (each thread's stack at full occupancy, 98 MB for 376 bytes on a 5090) failed.
+    const maxRec = e.model.pinnedExperts > 0 ? 32 : RECORDINGS;
+    if (e.device.recordings.length >= maxRec || g.room()! < RECORD_ROOM) { g.trim(); }
+    while (e.device.recordings.length >= maxRec) { releaseOldest(e, g); }
+    if (g.room()! < RECORD_ROOM) {
+        // Reclaim only up to 4 oldest recordings to make room; never wipe the entire hot cache if driver memory is tight.
+        let tried: i64 = 0;
+        while (e.device.recordings.length > 0 && tried < 4 && g.room()! < RECORD_ROOM) {
+            releaseOldest(e, g); tried += 1;
+        }
+        if (g.room()! < RECORD_ROOM) {
+            work();
+            finishSplitCert();
+            return;
+        }
+    }
+    const r = g.record(work, key);
+    e.device.recordings.push(r);
+    g.replay(r);
+    finishSplitCert();
+    Task.pause();
+}
+/** The kernels of a step of n rows of `segments` sequences: every layer, the last hidden states for the MTP layer
+ * when the engine drafts, and the head over the `wanted` rows; deep[i] added after layer i (Visual.deep) to the rows of
+ * `runs` ([step row, picture row, count] each). A Flash
+ * model (flashSetup) keeps hc streams of the residual (launchStreamed), and its head reads the last mixer's mix. */
+export function launchMain(
+    e: mut Engine, g: Gpu, n: i64, segments: i64, wanted: i64, tiles: Tiles, own: i64, taps: Vec<i64>, kept: Buffer,
+    deep: Vec<Buffer> = [], runs: Vec<i64> = [], hasStreams: bool = false, firstWanted: i64 = 0, deferLogits: bool = false, argmaxOnly: bool = false
+): void throws string {
+    const m = e.model; const dim = m.arch.dim; const streamed = m.arch.hc > 1;
+    const sinkhorn = streamed && m.arch.hcMode === HC_SINKHORN;
+    // Layers that are not on the card (settled gave false): a pass of the weights copies each to the card ahead of
+    // its use, and the layer's linears read it where it lands.
+    let passes: Vec<Pass> = [];
+    if (m.weights !== undefined && e.device.placed < 0) { passes.push(m.weights!.pass()); }
+    let pending: i64 = 0; let pendingExperts: i64 = 0;
+    if (m.arch.embedNormNoWeight && !hasStreams) {
+        RowOps.weightlessNormInto(g, n, dim, m.arch.eps, e.device.work[W_X].address(), e.device.work[W_X].address(), false);
+    }
+    if (m.layerInput !== undefined) { launchLayerInputs(e, g, n); }
+    if (streamed && !hasStreams) { launchStreams(e, g, n); }
+    // A step that gives only hidden states (a text encoder's) ends at its last tap: no layer after it is read.
+    let last = m.layers.length;
+    // A looped model runs its layers together (launchLoop): its blocks and messages span them.
+    if (m.arch.loop !== undefined) { launchLoop(e, g, n, segments, tiles, own); last = 0; }
+    if (taps.length > 0 && wanted <= 0 && deep.length === 0 && !streamed && !mtpOn(e)) {
+        last = 0; for (const t of taps) { last = Math.maxI64(last, t); }
+    }
+    const dsparkTapStart: i64 = e.dspark !== undefined && own === 1 ? Math.maxI64(0, n - e.model.dspark!.window) : 0;
+    const starts: Vec<i64> = sinkhorn && firstWanted > 0
+        ? csa2Starts(m.layers, firstWanted, e.dspark !== undefined ? dsparkTapStart : -1, e.dspark !== undefined ? e.model.dspark!.taps : [])
+        : [];
+    if (starts.length > 0 && Profile.recording()) {
+        let skipped: i64 = 0;
+        for (const start of starts) { skipped += start; }
+        Profile.counter("llm skipped FFN rows", skipped);
+        Profile.counter("llm skipped attention rows", skipped - firstWanted);
+    }
+    // Earlier prompt pieces only populate KV and draft taps. The last
+    // attention layer has no consumer after its cache writes in this case.
+    const cacheOnly = streamed && !sinkhorn && wanted === 0 && own === 1 && taps.length === 0
+        && m.firstLayer + last === m.arch.layers && e.remoteNext === undefined && !mtpOn(e)
+        && e.dspark === undefined && Block.tapOf(e, m.firstLayer + last + 1) < 0;
+    try {
+        for (const i of range(0, last)) {
+            if (passes.length > 0) { let p = passes[0]; const ts = p.at(i); passes[0] = p; placedIn(e.model, i, ts); }
+            const globalLayer = m.firstLayer + i + 1;
+            const drafterTap = Block.tapOf(e, globalLayer);
+            const stageTap = drafterTap < 0 ? Block.stageTapOf(e, globalLayer) : -1;
+            if (sinkhorn) {
+                if (e.dspark !== undefined) { DSpark.dsparkTapLayer(e, g, i, n, dsparkTapStart); }
+                launchSinkhornLayer(
+                    e, g, i, n, own, starts,
+                    (eng: mut Engine, gpu: Gpu, ly: Layer, rows: i64, o: i64, out: u64): void throws string => {
+                        launchMixing(eng, gpu, ly, rows, segments, tiles, o, out, false);
+                    }
+                );
+                continue;
+            }
+            if (streamed) {
+                pendingExperts = launchStreamed(e, g, i, n, segments, tiles, own, pendingExperts,
+                    cacheOnly && i + 1 === last && m.layers[i].kind === ATTENTION);
+                continue;
+            }
+            pending = launchLayer(e, g, m.layers[i], n, segments, tiles, own, pending, i);
+            if (i < deep.length || taps.includes(i + 1) || drafterTap >= 0 || stageTap >= 0) { settle(e, g, n, pending); pending = 0; }
+            if (drafterTap >= 0) { Block.tap(e, g, n, drafterTap); }
+            else if (stageTap >= 0 && e.device.tapBuf !== undefined) {
+                g.copyRows(K.E_F32, e.device.tapBuf!, e.device.work[W_X], n, dim, dim, 0, dim, stageTap * n * dim);
+            }
+            if (i < deep.length) {
+                for (let r: i64 = 0; r < runs.length; r += 3) {
+                    RowOps.splitSumInto(
+                        g,
+                        e.device.work[W_X].address() + u64(4 * runs[r] * dim),
+                        deep[i].address() + u64(4 * runs[r + 1] * dim),
+                        runs[r + 2] * dim, 1, true
+                    );
+                }
+            }
+            for (const j of range(0, taps.length)) {
+                if (taps[j] === i + 1) { g.copyRows(K.E_F32, kept, e.device.work[W_X], 1, n * dim, 0, 0, 0, j * n * dim); }
+            }
+        }
+        settle(e, g, n, pending);
+    } finally { if (passes.length > 0) { let p = passes[0]; p.end(); } }
+    // A drafter's tap after the last layer is of the final norm's rows (W_Y: nothing reads it before the head).
+    const normTap = Block.tapOf(e, m.firstLayer + m.layers.length + 1);
+    if (normTap >= 0) {
+        const Y = e.device.work[W_Y].address();
+        const X = e.device.work[W_X].address();
+        norm(e, g, n, m.deviceSmall[m.norm], X, e.device.work[W_MAP].address(), Y, dim, 0, false);
+        Block.tap(e, g, n, normTap, Y);
+    }
+    if (sinkhorn) {
+        launchSinkhornCollapse(e, g, n, e.device.work[W_X].address(), 1);
+        if (mtpOn(e)) {
+            norm(
+                e, g, n, m.deviceSmall[m.norm], e.device.work[W_X].address(), e.device.work[W_MAP].address(),
+                e.device.work[W_HID].address(), m.arch.dim, 0, false
+            );
+        }
+        if (wanted > 0) { launchHead(e, g, m.deviceSmall[m.norm], wanted, false, deferLogits, argmaxOnly); }
+    } else if (streamed) {
+        if (mtpOn(e)) { launchHcToHid(e, g, n, e.device.work[W_MAP].address()); }
+        if (wanted > 0) {
+            launchHc(e, g, m.mixer, wanted, addressAt(e.device.work[W_DESC], descWanted(m.arch, e.rows)), false);
+            if (!deferLogits) { launchLogits(e, g, wanted, false, true, argmaxOnly); }
+        }
+    } else {
+        if (mtpOn(e)) {
+            norm(
+                e, g, n, m.deviceSmall[m.norm], e.device.work[W_X].address(), e.device.work[W_MAP].address(),
+                e.device.work[W_HID].address(), m.arch.dim, 0, false
+            );
+        }
+        if (wanted > 0) { launchHead(e, g, m.deviceSmall[m.norm], wanted, false, deferLogits, argmaxOnly); }
+    }
+    // The drafter's context of the step's rows, from their taps: after the head, which reads W_Y first.
+    if (!deferLogits && e.block !== undefined) { Block.writeContext(e, g, n); }
+    if (e.dspark !== undefined) { DSpark.dsparkWriteContext(e, g, n, dsparkTapStart); }
+}
+/** The layers' weights where a step reads them (Model.weights). Staged layers come back to the card where it has
+ * room, once the card's other owners gave way, and the linears read their groups where they are now. A move ends
+ * the recorded steps, which hold addresses. False where a layer still waits in host memory: the step copies each
+ * to the card ahead of its use (launchMain), and is not recorded. */
+export function settled(e: mut Engine, g: Gpu): bool throws string {
+    const s = e.model.weights; if (s === undefined) { return true; }
+    const a = e.model.arch; const copies = copiesLayers(a);
+    // Layers that a picture's room took stay away until its pass ends, where the steps copy them.
+    const holdForVision = copies && Memory.load(e.device.passes) > 0;
+    if (s.waiting() > 0 && !holdForVision) { try { g.makes(s.waiting() + s.spared(), !e.model.once); } catch {} }
+    const all = s.waiting() === 0 || (!holdForVision && s.back());
+    if (!all && !copies) {
+        throw `${e.model.folder}: the weights do not fit this GPU, and a model with experts does not copy its layers ` +
+            `from host memory. Use a GPU with more memory, or smaller weights`;
+    }
+    const now = all ? s.moved() : -1;
+    if (now === e.device.placed) { return all; }
+    releaseRecordings(e);
+    if (all) { for (const i of range(0, e.model.spots.length)) { placedIn(e.model, i, s.resident(i)!); } }
+    e.device.placed = now;
+    return all;
+}
+/** Layer i of a Qwen4 model over the streams of H: its PLE, then before its attention (or delta rule) and before its
+ * experts a hyper-connection, each block's output injected into every stream. */
+function launchStreamed(
+    e: mut Engine, g: Gpu, i: i64, n: i64, segments: i64, tiles: Tiles, own: i64, pendingExperts: i64, cacheOnly: bool
+): i64 throws string {
+    const layer = e.model.layers[i]; const map = e.device.work[W_MAP].address();
+    if (layer.ple.length > 0) { launchPle(e, g, layer, n, addressAt(e.device.work[W_DESC], descRows(e.rows))); }
+    const tap = Block.tapOf(e, e.model.firstLayer + i);
+    const stageTap = tap < 0 ? Block.stageTapOf(e, e.model.firstLayer + i) : -1;
+    const anyTap = tap >= 0 || stageTap >= 0;
+    const reader = layer.kind === ATTENTION ? (layer.ix.length === 0 ? layer.qkv : -1) : layer.input;
+    const directNv = !anyTap && reader >= 0 && e.model.arch.plain && nvInput(e, g, e.model.device[reader], n);
+    const directBf16 = !directNv && !anyTap && reader >= 0
+        && directBf16MixInput(
+            e.model.arch, e.plan, n, e.exact, e.model.device[reader].format,
+            e.model.device[reader].turned, adapted(e, e.model.device[reader])
+        );
+    // The last layer's experts' output goes into the streams in this layer's first norm (launchHc `pending`), and the
+    // mixing's in the second; a PLE reads the streams first, so the layer before one injects by itself.
+    const wroteX8 = launchHc(
+        e, g, layer.ah, n, map, true, i > 0 && layer.ple.length === 0, anyTap && !e.model.arch.plain,
+        directNv, !directNv, pendingExperts, directBf16
+    );
+    // A drafter taps the layer's input: for plain models W_Y already holds the exact unrotated mix.
+    if (tap >= 0) {
+        if (e.model.arch.plain) { Block.tap(e, g, n, tap, e.device.work[W_Y].address()); }
+        else { launchMixTap(e, g, n); Block.tap(e, g, n, tap); }
+    } else if (stageTap >= 0 && e.device.tapBuf !== undefined) {
+        const srcBuf = e.model.arch.plain ? e.device.work[W_Y] : e.device.work[W_X];
+        if (!e.model.arch.plain) { launchMixTap(e, g, n); }
+        const d = e.model.arch.dim;
+        g.copyRows(K.E_F32, e.device.tapBuf!, srcBuf, n, d, d, 0, d, stageTap * n * d);
+    }
+    launchMixing(
+        e, g, layer, n, segments, tiles, own, blockOut(e), false,
+        wroteX8 ? e.device.work[W_X8].address() : 0u, false, directBf16, cacheOnly
+    );
+    if (cacheOnly) { return 0; }
+    const router = e.model.device[layer.router];
+    const mhDirectNv = e.model.arch.plain && layer.up >= 0 && n > e.plan.moeGemvMaxRows
+        && nvInput(e, g, e.model.device[layer.up], n)
+        && !nvInput(e, g, router, n) && halfInput(e, g, router, n) === 0;
+    const wroteMhX8 = launchHc(e, g, layer.mh, n, map, true, true, false, mhDirectNv, true);
+    const layers = e.model.layers;
+    const deferCombine = i + 1 < layers.length && layers[i + 1].ple.length === 0
+        && hcNormsDirect(e, g, layers[i + 1].ah, n);
+    const deferred = launchExperts(e, g, layer, i, n, wroteMhX8 ? e.rows : 0, deferCombine);
+    if (i + 1 === layers.length || layers[i + 1].ple.length > 0) { launchInject(e, g, n); }
+    return deferred;
+}
+/** Runs the model's native residual-stream draft layer on the selected rows. */
+function launchHcDraft(e: mut Engine, g: Gpu, n: i64, wanted: i64, tiles: Tiles): void throws string {
+    const m = e.model; const t = m.mtp!; const hc = t.hc!; const a = m.arch; const dim = a.dim;
+    const Y = e.device.work[W_Y].address();
+    const f = e.flash; const map = e.device.work[W_MAP].address();
+    norm(e, g, n, m.deviceSmall[t.ne], e.device.work[W_EMB].address(), map, e.device.work[W_X].address(), dim, 0, true);
+    linear(e, g, m.device[hc.fcEmb], e.device.work[W_X].address(), Y, n, false);
+    const hDim = a.hc * dim;
+    RowOps.normRotateInto(
+        g, n, hDim, a.eps, !a.plain, hDim, 0, f.bufs[F_HN].address(), e.device.work[W_HID].address(),
+        m.deviceSmall[t.nh].address(), m.signs[0].address(), e.device.work[W_SRC].address()
+    );
+    const totalStreams = n * a.hc;
+    for (let off: i64 = 0; off < totalStreams; off += e.rows) {
+        const chunk = Math.minI64(e.rows, totalStreams - off);
+        const byteOff = u64(off * dim * 4);
+        linear(e, g, m.device[hc.fcHid], f.bufs[F_HN].address() + byteOff, f.bufs[F_HR].address() + byteOff, chunk, false);
+    }
+    launchHcMtpCombine(e, g, n);
+    launchHc(e, g, t.layer.ah, n, map, true, false, false, false, true);
+    launchMixing(e, g, t.layer, n, 0, tiles, 0, blockOut(e), false, 0u, false, false);
+    launchHc(e, g, t.layer.mh, n, map, true, true, false, false, true);
+    launchExperts(e, g, t.layer, m.layers.length, n, 0, false);
+    launchInject(e, g, n);
+    if (wanted > 0 && e.draft.depth > 1) {
+        launchHcToHid(e, g, wanted, addressAt(e.device.work[W_DESC], descWanted(a, e.rows)));
+    }
+    if (wanted > 0) {
+        launchHc(e, g, hc.mixer, wanted, addressAt(e.device.work[W_DESC], descWanted(a, e.rows)), false);
+        launchLogits(e, g, wanted, true);
+    }
+}
+/** The kernels of the MTP layer over n rows: each row's token (W_EMB) and the hidden state of its step row (W_SRC),
+ * then the head over the `wanted` rows; an engine that drafts more than one token a step also norms their hidden
+ * states into W_HID, for the next draft of each. */
+function launchDraft(e: mut Engine, g: Gpu, n: i64, wanted: i64, tiles: Tiles): void throws string {
+    const m = e.model; const t = m.mtp!; const a = m.arch; const dim = a.dim; const Y = e.device.work[W_Y].address();
+    if (t.hc !== undefined) { launchHcDraft(e, g, n, wanted, tiles); return; }
+    norm(
+        e,
+        g,
+        n,
+        m.deviceSmall[t.ne],
+        e.device.work[W_EMB].address(),
+        e.device.work[W_MAP].address(),
+        Y,
+        2 * dim,
+        0,
+        true
+    );
+    norm(
+        e,
+        g,
+        n,
+        m.deviceSmall[t.nh],
+        e.device.work[W_HID].address(),
+        e.device.work[W_SRC].address(),
+        Y,
+        2 * dim,
+        dim,
+        true
+    );
+    linear(e, g, m.device[t.fc], Y, e.device.work[W_X].address(), n, false);
+    settle(e, g, n, launchLayer(e, g, t.layer, n, 0, tiles));
+    if (wanted > 0 && e.draft.depth > 1) {
+        norm(
+            e,
+            g,
+            wanted,
+            m.deviceSmall[t.norm],
+            e.device.work[W_X].address(),
+            addressAt(e.device.work[W_DESC], descWanted(m.arch, e.rows)),
+            e.device.work[W_HID].address(),
+            dim,
+            0,
+            false
+        );
+    }
+    if (wanted > 0) { launchHead(e, g, m.deviceSmall[t.norm], wanted, true); }
+}
+/** The wanted rows of W_X normed with w, their logits (W_LOGITS) and most likely tokens (W_TOP). A draft reads the head
+ * blocks of Engine.draftBlocks only: its logits are theirs, in their order. */
+export function launchHead(e: Engine, g: Gpu, w: Buffer, wanted: i64, draft: bool, normOnly: bool = false, argmaxOnly: bool = false): void {
+    const a = e.model.arch;
+    norm(
+        e,
+        g,
+        wanted,
+        w,
+        e.device.work[W_X].address(),
+        addressAt(e.device.work[W_DESC], descWanted(a, e.rows)),
+        e.device.work[W_Y].address(),
+        a.dim, 0, true
+    );
+    if (!normOnly) { launchLogits(e, g, wanted, draft, true, argmaxOnly); }
+}
+/** The head over the `wanted` rows of W_Y (normed and rotated): as launchHead; the logits capped (Arch.logitCap)
+ * unless a block drafter's selector caps its own scores (DraftShape.cap). */
+export function launchLogits(e: Engine, g: Gpu, wanted: i64, draft: bool, capped: bool = true, argmaxOnly: bool = false): void {
+    const m = e.model;
+    const a = m.arch;
+    const head = m.device[m.head];
+    const Y = e.device.work[W_Y].address();
+    const logits = e.device.work[W_LOGITS].address();
+    // For MTP drafting on discrete GPUs, evaluate the full vocabulary whenever W_LOGITS holds it (~0.2 ms at wanted=1
+    // vs 10-40 ms lost per rejected draft from FR-Spec 1/8 vocab truncation).
+    const fullDraftVocab = draft && (e.model.mtp !== undefined || e.dspark !== undefined) && e.model.drafter === undefined
+        && wanted * head.n <= e.device.work[W_LOGITS].count;
+    const blocks = draft && !fullDraftVocab ? e.draft.draftBlocks.length : 0; const table = e.device.work[W_DRAFT_BLOCKS].address();
+    // Once draft-block GEMVs would read >= 1x full vocab (wanted >= GEMV_ROWS * DRAFT_SHARE), a single Tensor Core
+    // full-vocab GEMM is both faster and lifts draft acceptance.
+    const fullDraft = blocks > 0 && K.hasMma(g.kind, g.arch) && wanted >= GEMV_ROWS * DRAFT_SHARE
+        && wanted * head.n <= e.device.work[W_LOGITS].count;
+    const effBlocks = fullDraft ? 0 : blocks;
+    if (effBlocks === 0) { linear(e, g, head, Y, logits, wanted, false); }
+    else { gemv(g, head, [head], Y, logits, wanted, false, e.device.work[W_SCRATCH].address(), table, effBlocks); }
+    const stride = effBlocks === 0 ? head.n : 16 * effBlocks; const vocab = a.vocab;
+    if (capped && a.logitCap > 0.0) {
+        RowOps.capInto(g, wanted, effBlocks === 0 ? vocab : stride, stride, a.logitCap, logits);
+    }
+    RowOps.candidatesInto(g, wanted, vocab, stride, effBlocks > 0, e.device.work[W_CAND].address(), logits, table, argmaxOnly);
+    if (draft && e.model.drafter !== undefined && e.dspark === undefined) { return; }
+    RowOps.argmaxFromCandidatesInto(g, wanted, e.device.work[W_TOP].address(), e.device.work[W_CAND].address());
+}
+/** The kernels of one layer over n rows of `segments` sequences in `tiles` tiles (W_X the residual stream): each of the
+ * attention and the MLP takes it normed (n1, n2) and adds its output, itself normed where the family norms it (n3,
+ * n4; the output goes through W_P, free by then). `pending`: parts of the last layer's down GEMM its first norm adds to
+ * W_X (linear's fold); returns this layer's, for the next layer or settle. */
+function launchLayer(
+    e: mut Engine, g: Gpu, layer: Layer, n: i64, segments: i64, tiles: Tiles, own: i64 = 1, pending: i64 = 0, index: i64 = 0
+): i64 throws string {
+    const m = e.model; const a = m.arch;
+    const lp = index < e.plan.layers.length ? e.plan.layers[index] : undefined;
+    const X = e.device.work[W_X].address();
+    const Y = e.device.work[W_Y].address();
+    const P = e.device.work[W_P].address();
+    const d = m.signs[0];
+    const X8 = e.device.work[W_X8].address();
+    const isCsa2 = lp !== undefined ? lp.attn === "csa2" : a.oLoraRank > 0;
+    const isMla = lp !== undefined ? lp.attn === "mla" : (!isCsa2 && a.kvLoraRank > 0);
+    // qkv reads its input halved where it can; K formats, MLA, CSA2 and the delta rule read W_Y.
+    const attends = layer.kind === ATTENTION && !isMla && !isCsa2;
+    const first = attends ? halfInput(e, g, m.device[layer.qkv], n) : 0;
+    // An NV4 GEMM of an unrotated model (qkv, the delta rule's input) takes the normed rows as NVFP4 from the norm.
+    const reader = attends ? layer.qkv : layer.kind !== ATTENTION ? layer.input : -1;
+    const readerW = reader >= 0 ? m.device[reader] : undefined;
+    const nv1 = a.plain && first === 0 && readerW !== undefined && layer.n1 >= 0 && nvInput(e, g, readerW, n);
+    const bf16Mix = !nv1 && first === 0 && readerW !== undefined && layer.ix.length === 0 && layer.loop === undefined
+        && n >= 128 && !e.exact && !readerW.turned && !adapted(e, readerW)
+        && supportsBf16Edge(e.plan, readerW.format);
+    const normed = first > 0 || nv1 ? X8 : Y;
+    if (nv1) {
+        normNvInto(
+            e,
+            g,
+            readerW!,
+            X,
+            m.deviceSmall[layer.n1].address(),
+            e.device.work[W_MAP].address(),
+            n,
+            a.eps,
+            pending
+        );
+    } else {
+        layerNorm(e, g, n, layer.n1, X, normed, false, bf16Mix ? K.E_BF16 : first, pending, -1, bf16Mix);
+    }
+    const pEps = a.postNormEps > 0.0 ? a.postNormEps : a.eps;
+    const hasPostAttn = layer.n3 >= 0 || a.postAttnNoWeight;
+    const hasRgA = a.residualGate && layer.rgA >= 0;
+    let parts: i64 = 0;
+    const postAttn = hasPostAttn || hasRgA;
+    const attnOut = postAttn ? P : X;
+    if (isCsa2) {
+        launchCsa2Attention(e, g, layer, n, own, attnOut, !postAttn);
+    } else if (isMla) {
+        launchMlaAttention(e, g, layer, n, own, attnOut, !postAttn);
+    } else {
+        parts = launchMixing(e, g, layer, n, segments, tiles, own, attnOut, !postAttn, normed, !postAttn, bf16Mix);
+    }
+    if (postAttn) {
+        if (a.postAttnNoWeight) {
+            RowOps.weightlessNormInto(g, n, a.dim, pEps, hasRgA ? P : X, P, !hasRgA);
+        } else if (layer.n3 >= 0) {
+            layerNorm(e, g, n, layer.n3, P, hasRgA ? Y : X, !hasRgA);
+        }
+        if (hasRgA) {
+            launchResidualGate(g, n, a.dim, a.residualGateTemp, a.residualGateEps, X, a.postAttnNoWeight ? P : (layer.n3 >= 0 ? Y : P), m.deviceSmall[layer.rgA].address());
+        }
+    }
+    const isMoe = lp !== undefined ? lp.ffn === "moe" : (a.isMoeLayer(index) && layer.router >= 0);
+    const hasRgF = a.residualGate && layer.rgF >= 0;
+    if (isMoe && layer.router >= 0) {
+        layerNorm(e, g, n, layer.n2, X, Y, false, 0, parts);
+        const directAdd = layer.n4 < 0 && !hasRgF && a.moeHidden === 0;
+        launchExperts(e, g, layer, index, n, 0, false, directAdd ? X : 0u);
+        if (directAdd) {
+            if (layer.layerInput.length > 0) { launchLayerSignal(e, g, layer, n, index); }
+            return 0;
+        }
+        return finishPostFfn(e, g, layer, index, n, pEps, hasRgF, X, e.flash.bufs[F_O].address(), P);
+    }
+    const up = m.device[layer.up]; const nUp = m.linearWidth(layer.up);
+    const ffnW = lp !== undefined ? lp.ffnWidth : a.layerFfn(index);
+    const second = halfInput(e, g, up, n);
+    const nv2 = a.plain && second === 0 && layer.n2 >= 0 && nvInput(e, g, up, n);
+    const bf16NormFfn = !nv2 && second === 0 && n >= 128 && !e.exact && !up.turned && !adapted(e, up)
+        && supportsBf16Edge(e.plan, up.format);
+    const upIn = second > 0 || nv2 ? X8 : Y;
+    if (nv2) {
+        normNvInto(e, g, up, X, m.deviceSmall[layer.n2].address(), e.device.work[W_MAP].address(), n, a.eps, parts);
+    } else {
+        layerNorm(e, g, n, layer.n2, X, upIn, false, bf16NormFfn ? K.E_BF16 : second, parts, -1, bf16NormFfn);
+    }
+    const down = m.device[layer.down];
+    // An NV4 down GEMM of an unrotated model takes its input as NVFP4 from the activation itself; an NV4 gate_up
+    // GEMM before it writes P in BF16 (halfOut), which that pass reads. Where gate_up has pair maps (nvMaps) its GEMM
+    // writes the activations themselves, and with Engine.fuse `nv` as the down GEMM's NVFP4 input (made, at P).
+    // Its NVFP4 passes take a gate and an up, SiLU or GELU's tanh form.
+    const fused = a.plain && second === 0 && !a.ungated && a.act !== GELU_ERF && nvInput(e, g, down, n);
+    const nvOut = fused && nvInput(e, g, up, n);
+    const act = a.act === GELU ? NV_GELU : NV_SILU;
+    const pairs = n >= GEMM_ROWS && nvOut && up.maps.length === 4 ? act + (e.fuse.includes("nv") ? NV_OUT : 0) : 0;
+    // With 16-bit input, NV4 gate_up, or BF16-edge weights (`cb4`/`NV4`/`F8` at `n >= 128`), gate_up writes P in BF16
+    // (halfOut) and siluMul writes contiguous BF16 into Y for down_proj (halfX): half the FFN activation traffic.
+    const bf16Up = second === 0 && !nvOut && n >= 128 && !e.exact && !adapted(e, up)
+        && supportsBf16Edge(e.plan, up.format);
+    const upParts = linear(e, g, up, upIn, P, n, false, 0, second > 0 || nvOut || bf16Up, true, pairs, false, bf16NormFfn);
+    const made = pairs > NV_OUT;
+    let into = P;
+    let bf16Down = false;
+    if (!made) {
+        const half = halfInput(e, g, down, n);
+        bf16Down = !fused && half === 0 && n >= 128 && !e.exact && !down.turned && !adapted(e, down)
+            && supportsBf16Edge(e.plan, down.format);
+        const pElem = second > 0 ? second : (nvOut || bf16Up) ? K.E_BF16 : K.E_F32;
+        const upOut = upParts > 1 ? e.device.work[W_SCRATCH].address() : P;
+        into = half > 0 || fused ? X8 : Y;
+        if (fused) {
+            siluNvInto(e, g, down, upOut, n, nUp, a.act === GELU, upParts, pElem, pairs > 0);
+        } else {
+            RowOps.siluMulRotatedInto(
+                g, n, ffnW, nUp, into, upOut, d.address(), a.act, bf16Down ? K.E_BF16 : half, pElem, upParts, !a.plain,
+                bf16Down
+            );
+        }
+    }
+    if (layer.n4 >= 0 || hasRgF) {
+        const mid = made ? Y : P;
+        linear(e, g, down, into, mid, n, false, 0, false, false, 0, made, bf16Down);
+        return finishPostFfn(e, g, layer, index, n, pEps, hasRgF, X, mid, made ? P : Y);
+    }
+    return linear(e, g, down, into, X, n, true, 0, false, true, 0, made, bf16Down);
+}
+// ---- Looped models (Inkling 2) ------------------------------------------------------------------------------------
+/** A looped model's embedding norm over the n rows of W_X, in place: its tokens' rows, before a picture's rows replace
+ * some (Inkling 2 norms the embedding, not the vision tower's rows). */
+export function normEmbeds(e: Engine, g: Gpu, n: i64): void {
+    const d = e.model.arch.dim; const X = e.device.work[W_X].address(); const R = addressAt(e.looped[L_R], 0);
+    norm(e, g, n, e.model.deviceSmall[e.model.looped!.embedNorm], X, e.device.work[W_MAP].address(), R, d, 0, false);
+    RowOps.splitSumInto(g, X, R, n * d, 1, false);
+}
+/** A looped model's layers (Arch.loop) over the n rows of W_X (their embeddings), as host.vok cpuLoopLayers: the
+ * stream in W_X (normed embeddings, normEmbeds), its block states in Engine.looped (loop.vok); a later pass starts again from the stream and blocks
+ * before the loop with messages from the pass before. W_X ends with the final input, what the norm and head read. */
+function launchLoop(e: mut Engine, g: Gpu, n: i64, segments: i64, tiles: Tiles, own: i64): void throws string {
+    const m = e.model; const a = m.arch; const lp = m.looped!; const d = a.dim; const slot = e.rows * d;
+    const X = e.device.work[W_X].address(); const L = e.looped; const s = blockSlots(a);
+    const at = (b: i64, i: i64): u64 => addressAt(L[b], i * slot);
+    const copy = (to: u64, from: u64, floats: i64): void => { RowOps.splitSumInto(g, to, from, floats, 1, false); };
+    let count: i64 = 0; let before: i64 = 0; let previous: i64 = 0;
+    for (const i of range(0, m.layers.length)) {
+        const layer = m.layers[i]; const p = layer.loop!;
+        if (p.index === 0 && p.pass === 0) { copy(at(L_BLOCKS, s.before), X, n * d); before = count; }
+        if (p.index === 0 && p.pass > 0) {
+            // The last pass's output and its blocks after its first (the stream it started from) give the messages.
+            copy(at(L_BLOCKS, s.last), X, n * d);
+            previous = count - before - 1;
+            if (previous > 0) { copy(at(L_BLOCKS, s.current), at(L_BLOCKS, before + 1), previous * slot); }
+            copy(X, at(L_BLOCKS, s.before), n * d); count = before;
+        }
+        const messages = p.index >= 0 && p.pass > 0;
+        if (messages) {
+            let mixes: Vec<Mix> = [];
+            for (const j of range(0, 4)) {
+                const table = j === 0 || j === 3 ? lp.queries : lp.kvQueries;
+                const row = 2 * p.index + (j === 0 || j === 1 ? 0 : 1);
+                mixes.push({
+                    out: at(L_MSG, j), blocks: at(L_BLOCKS, s.current), count: previous, now: at(L_BLOCKS, s.last),
+                    query: table, at: row * d, weight: 0u
+                });
+            }
+            loopMix(e, g, n, mixes);
+        }
+        launchLoopLayer(e, g, layer, i, n, segments, tiles, own, count, messages);
+        if (p.boundary) { count += 1; }
+        // A drafter's taps count the visits (DFlash 2 on Inkling: the stream after visit i + 1 of 48).
+        const drafterTap = Block.tapOf(e, i + 1);
+        if (drafterTap >= 0) { Block.tap(e, g, n, drafterTap); }
+    }
+    // Into X itself: a workgroup reads its row of X before it writes it.
+    loopMix(e, g, n, [{ out: X, blocks: at(L_BLOCKS, 0), count: count, now: X, query: lp.out, at: 0, weight: 0u }]);
+}
+/** A mix of loopMix: into `out`, each row's mix of `count` blocks at `blocks` (a step's slot apart) and `now`, by the
+ * query at row `at` of small part `query`; normed with the weights at `weight` unless it is 0 (the mixes of a launch
+ * alike). */
+type Mix = { out: u64; blocks: u64; count: i64; now: u64; query: i64; at: i64; weight: u64; };
+/** The mixes of the n rows, in one launch (loop.vok mixKernel). */
+function loopMix(e: Engine, g: Gpu, n: i64, mixes: Vec<Mix>): void {
+    const d = e.model.arch.dim; const count = mixes.length; const eps = mixes[0].weight !== 0u ? e.model.arch.eps : 0.0;
+    const kernel = g.compile(`llm loop_mix ${d} ${count} ${eps}`, (): Kernel => mixKernel(d, count, eps));
+    let args: Vec<u64> = [];
+    for (const x of mixes) { args = args.concat([x.out, x.blocks, x.now, e.model.deviceSmall[x.query].address()]); }
+    if (eps > 0.0) { for (const x of mixes) { args.push(x.weight); } }
+    for (const x of mixes) { args = args.concat([u64(x.count), u64(x.at)]); }
+    g.launch(kernel, count * n, mixThreads(d), args.concat([u64(e.rows * d), u64(n)]));
+}
+/** A looped layer's convolution of channels [from, from + width) (delta.vok ConvSpan) over the n rows at x (rows of
+ * nIn) into `out` at r stride + to (added to base there with span.adds). */
+function loopConv(
+    e: Engine, g: Gpu, layer: Layer, segments: i64, x: u64, nIn: i64, w: i64, span: ConvSpan, out: u64, base: u64 = 0u
+): void {
+    const a = e.model.arch; const layers = stateLayers(a);
+    const kernel = g.compile(
+        `llm loopconv ${shapeKey(a)} ${nIn} ${layers} ${span.from} ${span.width} ${span.dynamic} ${span.stride}`
+            + ` ${span.at}${span.adds ? " adds" : ""}`,
+        (): Kernel => convKernel(a, nIn, layers, span)
+    );
+    g.launch(kernel, (segments * span.width + 255) / 256, 256, [out, e.device.work[W_CONV].address(), x,
+        e.model.deviceSmall[w].address(), addressAt(e.device.work[W_DESC], descSegments(e.rows)),
+        e.device.work[W_DRAFT_CONV].address()].concat(span.adds ? [base] : [])
+        .concat([u64(segments), u64(layer.at), u64(draftRows(e))]));
+}
+/** One looped layer over the stream in W_X with `count` blocks (host.vok cpuLoopLayer): its inputs (block mixes, with
+ * messages gated in), normed into L_NORMED; the attention (launchMixing) and its convolution; the stream after it (a
+ * block start keeps the stream as a block and restarts from the output); the experts' input (a mix), normed into
+ * W_Y; the experts and their convolution added. */
+function launchLoopLayer(
+    e: mut Engine, g: Gpu, layer: Layer, index: i64, n: i64, segments: i64, tiles: Tiles, own: i64, count: i64,
+    messages: bool
+): void throws string {
+    const m = e.model; const a = m.arch; const p = layer.loop!; const d = a.dim; const slot = e.rows * d;
+    const X = e.device.work[W_X].address(); const L = e.looped; const map = e.device.work[W_MAP].address();
+    const at = (b: i64, i: i64): u64 => addressAt(L[b], i * slot);
+    const copy = (to: u64, from: u64): void => { RowOps.splitSumInto(g, to, from, n * d, 1, false); };
+    const rank = a.loop!.rank;
+    const tile = gateTile(n, rank);
+    // The gates of inputs xs[i] by messages js[i], each kernel in one launch for all (the low values of gate i in
+    // slot i of L_LOW).
+    const lowSlot = e.rows * (rank + 2);
+    const gate = (xs: Vec<u64>, js: Vec<i64>): void => {
+        const many = js.length;
+        const w = (j: i64, k: i64): u64 => m.deviceSmall[p.gates[3 * j + k]].address();
+        const low = (i: i64): u64 => addressAt(L[L_LOW], i * lowSlot);
+        const lows = g.compile(
+            `llm loop_low ${d} ${rank} ${a.eps} ${tile} ${many}`,
+            (): Kernel => messageLowKernel(d, rank, a.eps, tile, many)
+        );
+        let args: Vec<u64> = [];
+        for (const i of range(0, many)) { args = args.concat([low(i), xs[i], at(L_MSG, js[i]), w(js[i], 0)]); }
+        g.launch(lows, lowGroups(n, rank, many), mixThreads(d), args.concat([u64(n)]));
+        const kernel = g.compile(
+            `llm loop_gate ${d} ${rank} ${tile} ${many} warp`, (): Kernel => messageGateKernel(d, rank, tile, many)
+        );
+        let gates: Vec<u64> = [];
+        for (const i of range(0, many)) {
+            gates = gates.concat([xs[i], xs[i], at(L_MSG, js[i]), low(i), w(js[i], 1), w(js[i], 2)]);
+        }
+        g.launch(kernel, gateGroups(n, d, rank, many), GATE_THREADS, gates.concat([u64(n)]));
+    };
+    const inputs = oneInput(layer) ? 1 : 3;
+    // The inputs' mixes in one launch, then their gates (gate j reads input j and message j alone), then their norms
+    // into L_NORMED (one input normed once serves q, k and v: loopQkv). Without messages a mix norms its input itself,
+    // and an input without a mix is the stream, normed as it is.
+    const norms = p.global ? [layer.n1, p.nk, p.nv] : [layer.n1, layer.n1, layer.n1];
+    let mixes: Vec<Mix> = [];
+    for (const j of range(0, inputs)) {
+        if (p.aq < 0) {
+            if (messages) { copy(at(L_IN, j), X); }
+            continue;
+        }
+        mixes.push({
+            out: messages ? at(L_IN, j) : at(L_NORMED, j), blocks: at(L_BLOCKS, 0), count: count, now: X, query: p.aq,
+            at: p.global ? j * d : 0, weight: messages ? 0u : m.deviceSmall[norms[j]].address()
+        });
+    }
+    if (mixes.length > 0) { loopMix(e, g, n, mixes); }
+    if (messages) {
+        let xs: Vec<u64> = []; let js: Vec<i64> = [];
+        for (const j of range(0, inputs)) { xs.push(at(L_IN, j)); js.push(j); }
+        gate(xs, js);
+    }
+    for (const j of range(0, messages || p.aq < 0 ? inputs : 0)) {
+        norm(e, g, n, m.deviceSmall[norms[j]], messages ? at(L_IN, j) : X, map, at(L_NORMED, j), d, 0, true);
+    }
+    launchMixing(e, g, layer, n, segments, tiles, own, at(L_AO, 0), false);
+    const kvw = 2 * a.kv * a.headDim;
+    // The stream after the attention (r, its convolution added to the stream): a block's start keeps the stream as a
+    // block and goes on from the output alone.
+    let blocks = count; const r = at(L_R, 0);
+    if (p.boundary) { copy(at(L_BLOCKS, count), X); blocks += 1; }
+    const span: ConvSpan = { from: kvw, width: d, dynamic: false, stride: d, at: 0, adds: !p.boundary };
+    loopConv(e, g, layer, segments, at(L_AO, 0), d, p.ac, span, r, X);
+    // The experts' input: a mix, its gate and its norm into W_Y (without messages the mix norms it).
+    const Y = e.device.work[W_Y].address(); const n2 = m.deviceSmall[layer.n2].address();
+    loopMix(e, g, n, [{
+        out: messages ? at(L_IN, 3) : Y, blocks: at(L_BLOCKS, 0), count: blocks, now: r, query: p.mq, at: 0,
+        weight: messages ? 0u : n2
+    }]);
+    if (messages) {
+        gate([at(L_IN, 3)], [3]);
+        norm(e, g, n, m.deviceSmall[layer.n2], at(L_IN, 3), map, Y, d, 0, true);
+    }
+    launchExperts(e, g, layer, index, n);
+    const mlp: ConvSpan = { from: kvw + d, width: d, dynamic: false, stride: d, at: 0, adds: true };
+    loopConv(e, g, layer, segments, blockOut(e), d, p.mc, mlp, X, r);
+}
+/** Whether a looped layer's q, k and v read one input: a local layer that takes no messages (its other layers mix,
+ * norm and gate an input for each). */
+function oneInput(layer: Layer): bool {
+    const p = layer.loop!;
+    return !p.global && !(p.index >= 0 && p.pass > 0);
+}
+/** A looped layer's attention up to its output gate (launchMixing): its q, k and v linears on L_NORMED, the keys'
+ * and values' convolutions into L_KV, then prepare (clips, scales, relative states and sinks into L_REL). Returns
+ * the q linear's width (the rows of P). */
+function loopQkv(e: Engine, g: Gpu, layer: Layer, n: i64, segments: i64): i64 {
+    const m = e.model; const a = m.arch; const p = layer.loop!; const L = e.looped; const slot = e.rows * a.dim;
+    const kvw = a.kv * a.headDim; const P = e.device.work[W_P].address();
+    // q, k and v in one launch at one row (linears).
+    const input = (j: i64): u64 => addressAt(L[L_NORMED], oneInput(layer) ? 0 : j * slot);
+    linears(e, g, [m.device[p.q], m.device[p.k], m.device[p.v]], [input(0), input(1), input(2)],
+        [P, L[L_K].address(), L[L_V].address()], n);
+    for (const j of range(0, 2)) {
+        const w = m.device[j === 0 ? p.k : p.v]; const into = L[j === 0 ? L_K : L_V].address();
+        const span: ConvSpan = { from: j * kvw, width: kvw, dynamic: p.global, stride: 2 * kvw, at: j * kvw, adds: false };
+        loopConv(e, g, layer, segments, into, w.n, j === 0 ? p.kc : p.vc, span, L[L_KV].address());
+    }
+    return m.linearWidth(p.q);
+}
+/** Normalizes each projected layer input, then mixes its token embedding. One warp owns one layer input. */
+function layerInputsKernel(a: Arch, stride: i64): Kernel {
+    let k = K.kernel("layer_inputs", 128);
+    const out = k.buffer("out", K.E_F32); const p = k.buffer("projection", K.E_F32);
+    const embed = k.buffer("embedding", K.E_F32); const norm = k.buffer("norm", K.E_F32);
+    const total = k.scalar("total"); const lane = k.and(k.tid(), k.long(31));
+    const row = k.add(k.mul(k.gid(), k.long(4)), k.ushr(k.tid(), k.long(5)));
+    k.when(k.lt(row, total));
+    const token = k.udiv(row, k.long(a.layers)); const layer = k.urem(row, k.long(a.layers));
+    const base = k.add(k.mul(token, k.long(stride)), k.mul(layer, k.long(a.layerInput)));
+    let values: Vec<i64> = []; let sum = k.float(0.0);
+    for (const j of range(0, a.layerInput / 32)) {
+        const i = k.add(lane, k.long(32 * j)); const v = k.load(p, k.add(base, i));
+        values.push(v); sum = k.fma(v, v, sum);
+    }
+    const scale = k.rmsScale(k.warpSum(sum), a.layerInput, a.eps);
+    for (const j of range(0, values.length)) {
+        const i = k.add(lane, k.long(32 * j)); const at = k.add(k.mul(row, k.long(a.layerInput)), i);
+        const value = k.mul(k.mul(values[j], scale), k.load(norm, i));
+        const mixed = k.fma(k.load(embed, at), k.float(sqrt(f64(a.layerInput))), value);
+        k.store(out, at, k.mul(mixed, k.float(1.0 / sqrt(2.0))));
+    }
+    k.end(); return k;
+}
+function launchLayerInputs(e: Engine, g: Gpu, n: i64): void {
+    const m = e.model; const a = m.arch; const input = m.layerInput!;
+    const X = e.device.work[W_X].address(); const Y = e.device.work[W_Y].address();
+    const P = e.device.work[W_P].address(); const w = m.device[input.projection];
+    layerNorm(e, g, n, -1, X, Y, false);
+    linear(e, g, w, Y, P, n, false);
+    const kernel = g.compile(`llm layer_inputs ${a.layers} ${a.layerInput} ${w.n} ${a.eps}`, (): Kernel => {
+        return layerInputsKernel(a, w.n);
+    });
+    g.launch(kernel, (n * a.layers + 3) / 4, 128, [e.device.work[W_LAYER_INPUT].address(), P,
+        e.device.work[W_LAYER_EMBED].address(), m.deviceSmall[input.norm].address(), u64(n * a.layers)]);
+}
+/** Places one layer's auxiliary inputs beside its gates for the existing gated-activation kernel. */
+function layerInputCopyKernel(a: Arch): Kernel {
+    let k = K.kernel("layer_input_copy", 256);
+    const out = k.buffer("out", K.E_F32); const input = k.buffer("input", K.E_F32);
+    const total = k.scalar("total"); const layer = k.scalar("layer");
+    const at = k.add(k.mul(k.gid(), k.long(256)), k.tid()); k.when(k.lt(at, total));
+    const row = k.udiv(at, k.long(a.layerInput)); const col = k.urem(at, k.long(a.layerInput));
+    const from = k.add(k.mul(k.add(k.mul(row, k.long(a.layers)), layer), k.long(a.layerInput)), col);
+    const to = k.add(k.mul(row, k.long(2 * a.layerInput)), k.add(k.long(a.layerInput), col));
+    k.store(out, to, k.load(input, from)); k.end(); return k;
+}
+function launchLayerSignal(e: Engine, g: Gpu, layer: Layer, n: i64, index: i64): void {
+    const m = e.model; const a = m.arch;
+    const X = e.device.work[W_X].address(); const Y = e.device.work[W_Y].address();
+    const P = e.device.work[W_P].address(); const width = a.layerInput;
+    layerNorm(e, g, n, -1, X, Y, false);
+    linear(e, g, m.device[layer.layerInput[0]], Y, P, n, false, 2 * width);
+    const kernel = g.compile(`llm layer_input_copy ${a.layers} ${width}`, (): Kernel => {
+        return layerInputCopyKernel(a);
+    });
+    g.launch(
+        kernel, (n * width + 255) / 256, 256, [P, e.device.work[W_LAYER_INPUT].address(), u64(n * width), u64(index)]
+    );
+    RowOps.siluMulRotatedInto(
+        g, n, width, 2 * width, Y, P, m.signs[0].address(), a.act, 0, K.E_F32, 0, !a.plain
+    );
+    linear(e, g, m.device[layer.layerInput[1]], Y, P, n, false);
+    layerNorm(e, g, n, layer.layerInput[2], P, X, true, 0, 0, layer.scalar);
+}
+/** Adds the `pending` parts of a split GEMM (launchLayer) to the n rows of W_X. */
+function settle(e: Engine, g: Gpu, n: i64, pending: i64): void {
+    if (pending === 0) { return; }
+    RowOps.splitSumInto(
+        g, e.device.work[W_X].address(), e.device.work[W_SCRATCH].address(), n * e.model.arch.dim, pending, true
+    );
+}
+/** A layer's attention or delta rule over the n rows of its input in W_Y (normed and rotated; at `normed` instead
+ * where layerNorm wrote them for qkv, halfInput), its output into `out`
+ * (rows of dim; added to when `add`). With `fold`, the output GEMM may leave parts for the next norm (linear): returns
+ * their count. */
+function launchMixing(
+    e: Engine, g: Gpu, layer: Layer, n: i64, segments: i64, tiles: Tiles, own: i64, out: u64, add: bool,
+    normed: u64 = 0, fold: bool = false, bf16In: bool = false, cacheOnly: bool = false
+): i64 {
+    // An attention layer's Arch, pool layers and format are its KV group's (kvGroup), its index there the pool layer.
+    const attention = layer.kind === ATTENTION;
+    const group = attention ? kvGroup(e, layer.source) : {
+        arch: e.model.arch, format: { keys: 16, values: 16 }, layers: 0
+    };
+    const index = attention ? e.kv.places[layer.source].index : 0;
+    const m = e.model; const a = group.arch; const big = e.rows; const key = shapeKey(a);
+    const layers = group.layers;
+    const recurrent = stateLayers(a);
+    const depth = u64(draftRows(e));
+    const Y = e.device.work[W_Y].address();
+    const P = e.device.work[W_P].address();
+    const d = m.signs[0];
+    const rowsAt = addressAt(e.device.work[W_DESC], descRows(big));
+    const local = layer.rope === LOCAL && a.local.length > 0;
+    const ropeAt = addressAt(e.device.work[W_DESC], local ? descLocal(a, big) : descRope(big));
+    const turned = layer.rope !== NOPE;
+        // No window: every key (the kernels take the last `window` keys; Llama 4 chunked attention passes chunkedWindow).
+        const effWin = layer.window > 0 ? layer.window : (a.chunkedWindow > 0 && turned ? a.chunkedWindow : 0);
+        const window = u64(effWin > 0 ? effWin : 1 << 40);
+    const segsAt = addressAt(e.device.work[W_DESC], descSegments(big));
+    const maxPages = e.device.maxPages;
+    if (layer.kind === ATTENTION) {
+        // An indexed layer's rows attend the keys its indexer picks (launchIndex).
+        const indexed = layer.ix.length > 0;
+        const picked: Picked = { group: m.arch.ixGroup, most: m.arch.ixBudget / m.arch.ixGroup };
+        const picks = indexed ? picked : undefined;
+        if (indexed) {
+            launchIndex(e, g, layer, n, own, rowsAt, ropeAt, addressAt(e.device.work[W_DESC], descStarts(m.arch, big)),
+                tiles, addressAt(e.device.work[W_DESC], descTiles(a, big)), cacheOnly);
+        }
+        // A looped layer (Arch.loop) has q, k and v linears and convolutions of its own (loopQkv).
+        const lp = layer.loop; const looped = lp !== undefined;
+        const qkv = m.device[looped ? lp!.q : layer.qkv];
+        const nq = looped ? loopQkv(e, g, layer, n, segments) : m.linearWidth(layer.qkv);
+        // 16-bit input: the GEMM writes P in that type too (halfOut), which prepare reads.
+        const pElem = !looped && normed > 0 ? halfInput(e, g, qkv, n) : 0;
+        const f = group.format; const kv = kvName(f); const pool = e.device.work[W_POOL].address();
+        const kl = kvLayout(a, layers, f);
+        const groupIdx = e.kv.places[layer.source].group;
+        const hiOff = !looped && groupIdx < e.device.hiOffsets.length ? e.device.hiOffsets[groupIdx] : -1;
+        const useHi = hiOff >= 0 && (kl.keys.meanStride > 0 || kl.values.meanStride > 0);
+        const hiAddr = useHi ? e.device.work[W_KV_HI].address() + u64(hiOff) : 0u;
+        const hiMetaAddr = e.device.work[W_KV_HI_META].address();
+        const hiKey = useHi ? " hi" : "";
+        const wantKv2Pack = !looped && layer.source === layer.at && n >= 2
+            && (kl.keys.meanStride > 0 || kl.values.meanStride > 0)
+            && e.device.work[W_SCRATCH].count >= n * a.kv * a.headDim;
+        // A gated model's join reads the gates in P; Q2-RHT page staging uses W_SCRATCH: keep qkv sums whole.
+        const qkvParts = looped ? 1 : linear(e, g, qkv, normed > 0 ? normed : Y, P, n, false, 0, pElem > 0, !a.gated && !wantKv2Pack, 0, false, bf16In);
+        const totalHeads = a.heads + (layer.source !== layer.at ? 0 : 2 * a.kv);
+        const headGroups: i64 = n <= 4 && totalHeads >= 32 ? (totalHeads + 7) / 8 : 1;
+        const warps = headGroups > 1 ? 8 : Math.minI64(32, totalHeads);
+        let qn = d; let kn = d; let bias = d;
+        if (layer.qn >= 0) { qn = m.deviceSmall[layer.qn]; }
+        kn = qn;
+        if (layer.kn >= 0) { kn = m.deviceSmall[layer.kn]; }
+        if (layer.bias >= 0) { bias = m.deviceSmall[layer.bias]; }
+        // A looped layer's query scales and relative state scales take the norms' places.
+        if (looped) { qn = m.deviceSmall[lp!.qs]; kn = m.deviceSmall[lp!.rs]; }
+        const pe = pElem > 0 ? pElem : K.E_F32;
+        const folded = qkvParts > 1 ? ` ${qkvParts}` : "";
+        const shared = layer.source !== layer.at;
+        const loopKey = looped ? ` loop ${lp!.global}` : "";
+        const hgKey = headGroups > 1 ? ` hg${headGroups}` : "";
+        const p2Key = wantKv2Pack ? " p2" : "";
+        const prepHi = useHi && !shared;
+        const prepHiKey = prepHi ? " hi" : "";
+        const prep = g.compile(`llm prepare ${key} ${nq} ${maxPages} ${layers} ${kv} ${turned} ${pe}${folded} ${shared}${loopKey}${hgKey}${p2Key}${prepHiKey}`, (): Kernel => {
+            return looped
+            ? prepareKernel(a, nq, maxPages, warps, layers, f, turned, pe, qkvParts, shared, { global: lp!.global }, headGroups)
+            : prepareKernel(a, nq, maxPages, warps, layers, f, turned, pe, qkvParts, shared, undefined, headGroups, wantKv2Pack, prepHi);
+        });
+        let prepArgs = [
+            e.device.work[W_Q].address(), pool, pool, pool, qkvParts > 1 ? e.device.work[W_SCRATCH].address() : P,
+            bias.address(),
+            qn.address(),
+            kn.address(),
+            rowsAt,
+            ropeAt,
+            e.device.work[W_TABLE].address()
+        ];
+        if (looped) { prepArgs.push(e.looped[L_KV].address()); prepArgs.push(e.looped[L_REL].address()); }
+        if (wantKv2Pack) { prepArgs.push(e.device.work[W_SCRATCH].address()); }
+        if (prepHi) { prepArgs.push(hiAddr); prepArgs.push(hiMetaAddr); }
+        prepArgs.push(u64(index));
+        if (qkvParts > 1) { prepArgs.push(u64(n * nq)); }
+        if (wantKv2Pack) { prepArgs.push(u64(n)); }
+        g.launch(prep, n * headGroups, 32 * warps, prepArgs);
+        if (wantKv2Pack) {
+            const maxPagesPerSeg = (n + PAGE - 1) / PAGE + 1;
+            const pack2 = g.compile(`llm kv2pack ${key} ${maxPages} ${layers} ${kv}`, (): Kernel => {
+                return kv2PackKernel(a, maxPages, layers, f);
+            });
+            g.launch(pack2, segments * maxPagesPerSeg * a.kv, 256, [
+                pool, pool, pool, e.device.work[W_SCRATCH].address(), rowsAt, segsAt,
+                e.device.work[W_TABLE].address(), u64(index), u64(n), u64(maxPagesPerSeg)
+            ]);
+        }
+        if (prepHi && segments > 0 && n <= 16) {
+            const flush2 = g.compile(`llm kv2flush ${key} ${maxPages} ${layers} ${kv}`, (): Kernel => {
+                return kv2FlushKernel(a, maxPages, layers, f);
+            });
+            g.launch(flush2, segments * a.kv, 256, [
+                pool, pool, pool, hiAddr, hiMetaAddr, rowsAt, segsAt, e.device.work[W_TABLE].address(), u64(index)
+            ]);
+        }
+        // Of the tile kernels only tileKernel takes a looped layer's relative bias: with flash ones it attends by
+        // attendKernel, and so do its few rows (drafts): 8 rows by tiles took 92 us a layer against 27, 16 rows 97
+        // against 50, 32 rows 87 against 104 (RTX 4090, Inkling 2 Mini, 11/26).
+        // An indexed layer attends by attendKernel: each row its own keys, a budget of them however long the sequence.
+        // Where no row of a large step sees more groups than it attends (scoreCap 0), its rows attend every key
+        // before them, as any layer's: by tiles (1,936 rows 151 to 136 ms; one row took 4.96 ms a step by tiles
+        // against 4.75, RTX 5090).
+        if (cacheOnly) { return 0; }
+        const rowwise = (indexed && (n < INDEX_TILED || scoreCap(m.arch, maxPages, tiles.longest) > 0))
+            || (a.chunkedWindow > 0 && turned);
+        const tried = own === 1 && !rowwise && !(looped && n < LOOP_TILED)
+            ? attentionTile(g.kind, g.arch, a, f, n, tiles, layer.window, e.exact) : undefined;
+        const plan = tried !== undefined && (!looped || tried.mode === "tile") ? tried : undefined;
+        let splits = plan !== undefined ? partSplits(e, n) : attendSplits(e, g, n);
+        if (plan !== undefined) {
+            const tileOf = (s: i64): u64 => {
+                return g.compile(
+                    `llm ${plan.mode} ${key} ${maxPages} ${layers} ${kv} ${plan.heads} ${s} ${plan.half} ${plan.rows} ${plan.fp8}${hiKey}`,
+                    (): Kernel => attentionTileKernel(a, maxPages, layers, f, plan, s, useHi)
+                );
+            };
+            // Tiles that fill the GPU once keep their keys whole: each split adds workgroups to start and parts to write
+            // and join, and the heaviest tiles go first (describe). A 1K prompt in 4 splits took 1.6 ms more a step.
+            // Never launch more splits than useful 128-key blocks (windowed layers stay small regardless of context;
+            // short contexts avoid launching hundreds of empty splits on 132-SM datacenter GPUs like H100/B200).
+            const capBucket = tileCtxCap(a, n, tiles.longest, 0);
+            const ctxCap = n <= 64 ? (capBucket > 0 ? capBucket : e.context) : Math.maxI64(1, tiles.longest);
+            const effKeys = layer.window > 0 ? Math.minI64(ctxCap, layer.window) : ctxCap;
+            const maxSplits = Math.minI64(SPLITS, Math.maxI64(1, (effKeys + 127) / 128));
+            if (splits > maxSplits) { splits = maxSplits; }
+            const wave = g.slots(tileOf(1), plan.threads);
+            while (wave > 0 && splits > 1 && tiles.count * a.kv * (splits / 2) >= wave) { splits /= 2; }
+            // Fewer tiles split their keys further, to two waves within the parts buffer, as attendSplits: one
+            // sequence's 4 kv heads in 16 splits kept 64 workgroups on 170 SMs (RTX 5090, 262K keys: 24 ms a step).
+            while (wave > 0 && 2 * splits <= maxSplits && 2 * tiles.count * a.kv * splits <= 2 * wave && 2 * splits * n <= partCapacity(e.rows)) {
+                splits *= 2;
+            }
+            // Then up to whole waves: 4 kv heads in 64 splits made 256 workgroups on 170 slots, and the half-full
+            // second wave took a full turn. A multiple of 4 splits keeps joinKernel's turns of 4.
+            const count = tiles.count * a.kv;
+            if (wave > 0 && count * splits < 4 * wave && count * 8 <= wave) {
+                const full = Math.minI64(maxSplits, (count * splits + wave - 1) / wave * wave / count);
+                if (full >= 4 && full * n <= partCapacity(e.rows)) { splits = full - full % 4; }
+            }
+            // Tiles of like keys (a long history) that fill the GPU end in whole turns: 512 tiles at 32K on 170 slots
+            // took 4 turns for 3.01 turns of work. Up to the parts buffer, the splits of the fewest turns times keys.
+            if (wave > 0 && count >= wave && 2 * tiles.fewest >= tiles.longest) {
+                const turns = (s: i64): i64 => {
+                    return (count * s + wave - 1) / wave * (tiles.longest / s + SPLIT_KEYS);
+                };
+                let best = splits;
+                for (let s = 2 * splits; s <= maxSplits && s * n <= partCapacity(e.rows); s *= 2) {
+                    if (turns(s) < turns(best)) { best = s; }
+                }
+                splits = best;
+            }
+            const tile = tileOf(splits);
+            let tileArgs = [e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
+                addressAt(e.device.work[W_DESC], descTiles(a, big)), e.device.work[W_TABLE].address()];
+            if (looped) { tileArgs.push(e.looped[L_REL].address()); tileArgs.push(m.deviceSmall[lp!.rp].address()); }
+            if (useHi) { tileArgs.push(hiAddr); tileArgs.push(hiMetaAddr); }
+            g.launch(tile, tiles.count * a.kv * splits, plan.threads, tileArgs.concat([u64(index), window]));
+        } else {
+            const sparseMma = indexed && !looped && e.plan.mmaPack
+                && a.heads / a.kv === 8 && (a.headDim === 128 || a.headDim === 256);
+            const uTiles = n / 8;
+            const uLimit = e.plan.sparseUnionLimit;
+            const uStride = indexed ? 8 * picks!.most : 0;
+            const sparseUnion = sparseMma && uLimit > 0 && a.headDim === 256 && segments === 1 && own === 1 && n >= 16 && n % 8 === 0
+                && (f.keys === 2 || f.keys === 4 || f.keys === 8) && (f.values === 2 || f.values === 4 || f.values === 8)
+                && picks!.group === 4 && picks!.most > 0 && picks!.most % 32 === 0 && picks!.most <= 512
+                && window >= u64(1_000_000_000) && e.device.work[W_SCRATCH].count >= uTiles * (uStride + 1);
+            // Prefill steps with >= 512 (row, kv) workgroups already saturate every SM; splits=1 halves parts/join traffic.
+            if (sparseUnion || (indexed && n * a.kv >= 512)) { splits = 1; }
+            if (sparseUnion) {
+                const uPacked = e.device.work[W_SCRATCH].address();
+                const uCount = addressAt(e.device.work[W_SCRATCH], uTiles * uStride);
+                const build = g.compile(`llm sparse_union_build ${picks!.group} ${picks!.most} ${uLimit} db`, (): Kernel => {
+                    return sparseUnionBuildKernel(picks!, uLimit);
+                });
+                g.launch(build, uTiles, 256, [uPacked, uCount, pickedRows(e), rowsAt]);
+                const attend = g.compile(`llm sparse_union64 ${key} ${maxPages} ${layers} ${kv} ${picks!.most}${hiKey}`, (): Kernel => {
+                    return sparseUnionAttendKernel(a, maxPages, layers, f, picks!, useHi);
+                });
+                let uArgs = [
+                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
+                    e.device.work[W_TABLE].address(), uPacked, uCount
+                ];
+                if (useHi) { uArgs.push(hiAddr); uArgs.push(hiMetaAddr); }
+                g.launch(attend, uTiles * a.kv, 256, uArgs.concat([u64(index), u64(uTiles)]));
+                if (uLimit < uStride && tiles.longest > uLimit * picks!.group) {
+                    const fallback = g.compile(`llm sparse_mma_fb ${key} ${maxPages} ${layers} ${kv}${hiKey}`, (): Kernel => {
+                        return sparseWarpAttendKernel(a, maxPages, layers, f, picks!, true, useHi);
+                    });
+                    let fbArgs = [
+                        e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
+                        e.device.work[W_TABLE].address(), pickedRows(e), uCount
+                    ];
+                    if (useHi) { fbArgs.push(hiAddr); fbArgs.push(hiMetaAddr); }
+                    g.launch(fallback, ((n + 3) / 4) * a.kv, 128, fbArgs.concat([u64(index), u64(own), window, u64(n)]));
+                }
+            } else if (
+                sparseMma && splits === 1 && a.headDim === 256
+                    && (f.keys === 2 || f.keys === 4 || f.keys === 8) && (f.values === 2 || f.values === 4 || f.values === 8)
+            ) {
+                const attend = g.compile(`llm sparse_warp ${key} ${maxPages} ${layers} ${kv}${hiKey}`, (): Kernel => {
+                    return sparseWarpAttendKernel(a, maxPages, layers, f, picks!, false, useHi);
+                });
+                let wArgs = [
+                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
+                    e.device.work[W_TABLE].address(), pickedRows(e)
+                ];
+                if (useHi) { wArgs.push(hiAddr); wArgs.push(hiMetaAddr); }
+                g.launch(attend, ((n + 3) / 4) * a.kv, 128, wArgs.concat([u64(index), u64(own), window, u64(n)]));
+            } else {
+                // Leave registers for four in-flight K/V pairs and sparse page addresses.
+                const laneValues = indexed && g.kind === "hip" && a.headDim === 256 && n >= INDEX_TILED ? 32 : 64;
+                const grouped = laneValues === 32 && !e.exact && !looped && splits === 1 && picks!.group === 4 && effWin === 0;
+                const attend = sparseMma
+                    ? g.compile(`llm sparse_mma ${key} ${maxPages} ${layers} ${kv} ${splits}${hiKey}`, (): Kernel => {
+                        return sparseMmaAttendKernel(a, maxPages, layers, f, splits, picks!, false, useHi);
+                    })
+                    : g.compile(`llm attend ${key} ${maxPages} ${layers} ${kv} ${splits} ${indexed}${hiKey} ${laneValues}${grouped ? " group" : ""}`, (): Kernel => {
+                        return attendKernel(a, maxPages, layers, f, splits, picks, useHi, laneValues, grouped);
+                    });
+                let attendArgs = [
+                    e.device.work[W_PARTS].address(), e.device.work[W_Q].address(), pool, pool, pool, rowsAt,
+                    e.device.work[W_TABLE].address()
+                ];
+                if (looped) {
+                    attendArgs.push(e.looped[L_REL].address());
+                    attendArgs.push(m.deviceSmall[lp!.rp].address());
+                }
+                if (indexed) { attendArgs.push(pickedRows(e)); }
+                if (useHi) { attendArgs.push(hiAddr); attendArgs.push(hiMetaAddr); }
+                const shares = sparseMma ? 1 : a.heads / a.kv / attendHeads(a, laneValues);
+                g.launch(attend, n * a.kv * shares * splits, 128,
+                    attendArgs.concat([u64(index), u64(own), window]));
+            }
+        }
+        const warpsJoined = n * a.heads * a.headDim / GROUP; const coded = f.values !== 16; const rht = f.values === 2;
+        // A looped layer's output gate is in the join, in F32 (joinKernel's gates).
+        const o = m.device[layer.o]; const half = looped ? 0 : halfInput(e, g, o, n);
+        const mixA = planMixEdge(
+            a, e.plan, n, segments, e.exact, false, looped, splits,
+            0, 0, false, false, false,
+            o.format, o.turned, adapted(e, o), nvInput(e, g, o, n, true), half, 0
+        );
+        if (mixA.attnOutElem === ELEM_NV4) {
+            const x8 = e.device.work[W_X8].address();
+            const at = nvLayout(x8, e.rows, n, o.k);
+            const jnv = g.compile(`llm joinnv ${key} ${nq} ${coded}${rht ? " rht" : ""} ${pe}`, (): Kernel => {
+                return joinNvKernel(a, nq, coded, pe, rht);
+            });
+            g.launch(jnv, n, 256, [x8, at.codes, at.words, e.device.work[W_PARTS].address(), P, u64(at.lines)]);
+            return linear(e, g, o, x8, out, n, add, 0, false, fold, 0, true);
+        }
+        const oBf16 = mixA.attnOutElem === ELEM_BF16;
+        const joined = half > 0 ? e.device.work[W_X8].address() : Y;
+        const gates = looped ? a.heads * a.headDim : -1;
+        const hasSink = layer.sink >= 0;
+        const join = g.compile(`llm join ${key} ${nq} ${coded}${rht ? " rht" : ""} ${splits} ${half} ${pe} ${gates}${oBf16 ? " bf16" : ""}${hasSink ? " sink" : ""}`, (): Kernel => {
+            return joinKernel(a, nq, coded, splits, half, pe, gates, oBf16, hasSink, rht);
+        });
+        let joinArgs = [joined, e.device.work[W_PARTS].address(), P, d.address()];
+        if (hasSink) { joinArgs.push(m.deviceSmall[layer.sink].address()); }
+        joinArgs.push(u64(warpsJoined));
+        g.launch(join, (warpsJoined + 3) / 4, 128, joinArgs);
+        return linear(e, g, o, joined, out, n, add, 0, false, fold, 0, false, oBf16);
+    } else {
+        const input = m.device[layer.input]; const nIn = m.linearWidth(layer.input);
+        const outW = m.device[layer.out];
+        const mixG = planMixEdge(
+            a, e.plan, n, segments, e.exact, e.fuse.includes("conv"), false, 1,
+            input.format, nIn, input.turned, adapted(e, input), nvInput(e, g, input, n),
+            outW.format, outW.turned, adapted(e, outW), nvInput(e, g, outW, n, true), 0, e.device.work[W_C].count
+        );
+        const chunked = mixG.chunkedDelta; const convolves = mixG.convolvesDelta;
+        const halfP = mixG.pElem === ELEM_BF16;
+        const gatedNv = mixG.gdnOutElem === ELEM_NV4;
+        // The gated norm reads what the scan of a wide step wrote: 16 KB a row in F32, as much again as the gates.
+        const halfY = gatedNv && chunked;
+        const outBf16 = mixG.gdnOutElem === ELEM_BF16;
+        linear(e, g, input, normed > 0 ? normed : Y, P, n, false, 0, halfP, false, 0, false, bf16In);
+        const hist = e.device.work[W_CONV].address(); const weights = m.deviceSmall[layer.conv].address();
+        const draftConv = e.device.work[W_DRAFT_CONV].address();
+        const state = e.device.work[W_STATE].address(); const draftDelta = e.device.work[W_DRAFT_DELTA].address();
+        const hpTag = halfP ? " bf16" : "";
+        const cut = e.queue.checkpoint; const capture = cut > 0;
+        const tag = capture ? " checkpoint" : "";
+        const convKept = (): void => {
+            const kept = g.compile(`llm convkept ${key} ${nIn} ${recurrent}${hpTag}${tag}`, (): Kernel => {
+                return convKeptKernel(a, nIn, recurrent, halfP, capture);
+            });
+            const args = capture ? [hist, P, segsAt, draftConv, u64(segments), u64(layer.at), u64(cut)]
+                : [hist, P, segsAt, u64(segments), u64(layer.at)];
+            g.launch(kept, (segments * a.convDim() + 255) / 256, 256, args);
+        };
+        const fusedDelta = !chunked && !a.shortConv() && a.kDim === 4 * DELTA_COLUMNS && a.vDim % DELTA_COLUMNS === 0;
+        if (!convolves && !fusedDelta) {
+            const convArgs = [e.device.work[W_C].address(), hist, P, weights, segsAt, draftConv, u64(segments),
+                u64(layer.at), depth];
+            if (mixG.convRows) {
+                const vec4 = !a.shortConv() && halfP && a.convDim() % 4 === 0 && nIn % 4 === 0;
+                const convCols = vec4 ? a.convDim() / 4 : a.convDim();
+                const rows = g.compile(`llm convrows ${key} ${nIn} ${recurrent}${hpTag}`, (): Kernel => {
+                    return convRowsKernel(a, nIn, recurrent, halfP);
+                });
+                g.launch(rows, ((n + CONV_ROWS - 1) / CONV_ROWS * convCols + 255) / 256, 256,
+                    convArgs.concat([u64(n)]));
+                convKept();
+            } else {
+                assert(!halfP);
+                const conv = g.compile(`llm conv ${key} ${nIn} ${recurrent}`, (): Kernel => {
+                    return convKernel(a, nIn, recurrent);
+                });
+                g.launch(conv, (segments * a.convDim() + 255) / 256, 256, convArgs);
+            }
+        }
+        if (a.shortConv()) {
+            // LFM2: C times the convolution of B x (convKernel) is the output linear's input, rotated.
+            const c = e.device.work[W_C].address();
+            if (!a.plain) {
+                RowOps.normRotateInto(g, n, a.dim, a.eps, true, a.dim, 0, Y, c, d.address(), d.address(),
+                    e.device.work[W_MAP].address(), false);
+            }
+            linear(e, g, m.device[layer.out], a.plain ? c : Y, out, n, add);
+            return 0;
+        }
+        if (chunked) {
+            // Share the grid across sequences. A longer segment strides through
+            // extra chunks. Two partial chunks can meet at the saved state.
+            const terms = e.device.work[W_SCRATCH]; const most = n / segments / DELTA_CHUNK + 2;
+            assert(n * deltaChunkFloats(a) <= terms.count);
+            const prep = g.compile(`llm deltaprep ${key} ${nIn} ${recurrent} ${convolves}${hpTag}`, (): Kernel => {
+                return deltaPrepKernel(a, nIn, recurrent, convolves, halfP);
+            });
+            const inputs = convolves ? [hist, P, weights] : [e.device.work[W_C].address(), P];
+            const drafts = convolves ? [draftDelta, draftConv] : [draftDelta];
+            g.launch(prep, segments * most * a.vHeads, 128, [terms.address(), terms.address()].concat(inputs).concat([
+                m.deviceSmall[layer.decay].address(), m.deviceSmall[layer.dt].address(), segsAt
+            ]).concat(drafts).concat([u64(layer.at), depth, u64(most)]));
+            // convkept after deltaprep, which reads the last inputs it replaces.
+            if (convolves) { convKept(); }
+            const doubleBuf = e.plan.deltaDoubleBuf;
+            const scan = g.compile(`llm deltascan ${key} ${recurrent}${doubleBuf ? " db" : ""}${tag}${halfY ? " hy" : ""}`, (): Kernel => {
+                return deltaScanKernel(a, recurrent, doubleBuf, capture, halfY);
+            });
+            const args = [Y, state, terms.address(), terms.address(), segsAt];
+            g.launch(scan, segments * a.vHeads * (a.vDim / DELTA_COLUMNS), 128,
+                args.concat(capture ? [draftDelta, u64(layer.at), u64(cut)] : [u64(layer.at)]));
+        } else if (fusedDelta) {
+            const pdl = e.plan.tma;
+            const delta = g.compile(`llm deltaconv ${key} ${nIn} ${recurrent}${pdl ? " pdl" : ""}`, (): Kernel => {
+                return deltaConvKernel(a, nIn, recurrent, pdl);
+            });
+            g.launch(delta, segments * a.vHeads * (a.vDim / DELTA_COLUMNS), 4 * DELTA_COLUMNS, [
+                Y, state, hist, P, weights, m.deviceSmall[layer.decay].address(), m.deviceSmall[layer.dt].address(),
+                segsAt, draftDelta, draftConv, u64(layer.at), depth
+            ]);
+            if (gatedNv) { convKept(); }
+        } else {
+            const delta = g.compile(`llm delta ${key} ${nIn} ${recurrent}`, (): Kernel => {
+                return deltaKernel(a, nIn, recurrent);
+            });
+            g.launch(delta, segments * a.vHeads * (a.vDim / DELTA_COLUMNS), DELTA_COLUMNS, [Y, state, e.device.work[
+                W_C
+            ].address(), P, m.deviceSmall[layer.decay].address(), m.deviceSmall[layer.dt].address(), segsAt, draftDelta,
+                u64(layer.at), depth]);
+        }
+        // The gated norm is a GDN layer's: a short convolution (LFM2) has none and returned above.
+        const gn = m.deviceSmall[layer.gn].address();
+        // An NV4 out GEMM of an unrotated model takes its input as NVFP4 from the gated norm itself.
+        if (gatedNv) {
+            gatedNvInto(e, g, outW, Y, P, gn, n, {
+                nIn: nIn, from: a.convDim(), vd: a.vDim, eps: a.eps, sigmoid: a.sigmoidGate,
+                pElem: halfP ? K.E_BF16 : K.E_F32, elem: halfY ? K.E_BF16 : K.E_F32
+            });
+            linear(e, g, outW, e.device.work[W_X8].address(), out, n, add);
+            return 0;
+        }
+        const gPdl = e.plan.tma;
+        const commit = fusedDelta ? recurrent : 0;
+        const gated = g.compile(`llm gatednorm ${key} ${nIn}${gPdl ? " pdl" : ""}${hpTag}${outBf16 ? " ho" : ""} ${commit}`, (): Kernel => {
+            return gatedNormKernel(a, nIn, gPdl, halfP, outBf16, commit);
+        });
+        const history: Vec<u64> = fusedDelta ? [hist, segsAt, u64(segments), u64(layer.at)] : [];
+        if (outBf16) {
+            const cOut = e.device.work[W_C].address();
+            g.launch(gated, n * a.vHeads, 128, [cOut, Y, P, gn, d.address()].concat(history));
+            linear(e, g, outW, cOut, out, n, add, 0, false, false, 0, false, true);
+        } else {
+            g.launch(gated, n * a.vHeads, 128, [Y, P, gn, d.address()].concat(history));
+            linear(e, g, outW, Y, out, n, add);
+        }
+    }
+    return 0;
+}
+/** The keys a flash workgroup's own work is worth (its queries, its parts and their join): what a split must save. */
+const SPLIT_KEYS: i64 = 1024;
+/** The most splits of a row, a power of two of at most SPLITS, whose parts of n rows the parts buffer holds. */
+export function partSplits(e: Engine, n: i64): i64 {
+    let s = SPLITS;
+    while (s > 1 && n * s > partCapacity(e.rows)) { s /= 2; }
+    return s;
+}
+/** The fewest rows of an indexed layer's step that attend by tiles (launchMixing). */
+const INDEX_TILED: i64 = 64;
+/** The fewest rows of a looped layer's step that attend by tiles (launchMixing). */
+const LOOP_TILED: i64 = 32;
+/** The splits of a row that attendKernel takes for a step of `n` rows on `g`. */
+function attendSplits(e: Engine, g: Gpu, n: i64): i64 {
+    // The first group's kernel: the groups differ in their pages' bytes, not in the workgroups that fit.
+    const k0 = e.kv.groups[0]; const a = k0.arch; const f = k0.format; const maxPages = e.device.maxPages;
+    const layers = k0.layers;
+    const least = g.compile(`llm attend ${shapeKey(a)} ${maxPages} ${layers} ${kvName(f)} ${SPLITS}`, (): Kernel => {
+        return attendKernel(a, maxPages, layers, f, SPLITS);
+    });
+    const wave = g.slots(least, 128); const target = wave > 0 ? 2 * wave : ATTEND_GROUPS;
+    let s = partSplits(e, n);
+    const shares = a.heads / a.kv / attendHeads(a);
+    while (2 * s * n * a.kv * shares <= target && 2 * s * n <= partCapacity(e.rows)) { s *= 2; }
+    return s;
+}
+/** Returns the max sliding-window span if every attention layer is windowed (`> 0`), or `0` if any layer uses global full attention. */
+function activeSlidingWindow(e: Engine): i64 {
+    let maxWin: i64 = 0;
+    for (const layer of e.model.layers) {
+        if (layer.kind !== ATTENTION) { continue; }
+        if (layer.window <= 0) { return 0; }
+        if (layer.window > maxWin) { maxWin = layer.window; }
+    }
+    return maxWin;
+}
+function spillSlotPageLocal(e: mut Engine, slot: i64, allowFullAttn: bool): bool {
+    if (e.device.spill.maxBytes <= 0 || slot < 0 || slot >= e.device.pages.length) { return false; }
+    const pages = e.device.pages[slot];
+    let residentCount: i64 = 0;
+    for (const p of pages) { if (p >= 0) { residentCount += 1; } }
+    if (residentCount <= 1) { return false; }
+    const gpu = e.model.gpu;
+    const win = gpu !== undefined && !allowFullAttn ? activeSlidingWindow(e) : 0;
+    if (gpu !== undefined && !allowFullAttn && win <= 0) { return false; }
+    let victimLp: i64 = -1; let victimPhys: i64 = -1;
+    for (const lp of range(0, pages.length)) {
+        const phys = pages[lp];
+        if (phys < 0 || phys >= e.device.refs.length || e.device.refs[phys] !== 1) { continue; }
+        if (gpu !== undefined && !allowFullAttn && (lp + 1) * PAGE > e.lengths[slot] - win) { continue; }
+        victimLp = lp; victimPhys = phys; break;
+    }
+    if (victimLp < 0) { return false; }
+    let ok = false;
+    if (gpu !== undefined && e.device.work.length > W_POOL) {
+        ok = KvSpill.spillDevicePage(
+            e.device.spill, gpu!, e.device.work[W_POOL], e.kv.bytes, slot, victimLp, victimPhys
+        );
+    } else {
+        const sz = Math.maxI64(1, e.kv.bytes);
+        ok = KvSpill.spillPage(e.device.spill, slot, victimLp, new Array(sz).fill(0u));
+    }
+    if (!ok) { return false; }
+    e.device.pages[slot][victimLp] = -1;
+    const tblIdx = slot * e.device.maxPages + victimLp;
+    if (tblIdx >= 0 && tblIdx < e.device.table.length) {
+        e.device.table[tblIdx] = -1.0;
+        if (gpu !== undefined && e.device.work.length > W_TABLE) {
+            gpu!.write(e.device.work[W_TABLE], [-1.0], tblIdx);
+        }
+    }
+    if (slot < e.device.spilledPages.length) { e.device.spilledPages[slot].push(victimLp); }
+    pageLeft(e, victimPhys);
+    return true;
+}
+function restoreSlotPageLocal(e: mut Engine, slot: i64, logicalPage: i64): bool {
+    if (slot < 0 || slot >= e.device.pages.length || logicalPage < 0 || logicalPage >= e.device.pages[slot].length) {
+        return false;
+    }
+    if (e.device.pages[slot][logicalPage] >= 0 || e.device.free.length === 0) { return false; }
+    const phys = pageNew(e);
+    const gpu = e.model.gpu;
+    let ok = false;
+    if (gpu !== undefined && e.device.work.length > W_POOL) {
+        ok = KvSpill.restoreDevicePage(
+            e.device.spill, gpu!, e.device.work[W_POOL], e.kv.bytes, slot, logicalPage, phys
+        );
+    } else {
+        const got = KvSpill.takeSpilledPage(e.device.spill, slot, logicalPage);
+        ok = got !== undefined;
+    }
+    if (!ok) { pageLeft(e, phys); return false; }
+    e.device.pages[slot][logicalPage] = phys;
+    const tblIdx = slot * e.device.maxPages + logicalPage;
+    if (tblIdx >= 0 && tblIdx < e.device.table.length) {
+        e.device.table[tblIdx] = f64(phys);
+        if (gpu !== undefined && e.device.work.length > W_TABLE) {
+            gpu!.write(e.device.work[W_TABLE], [f64(phys)], tblIdx);
+        }
+    }
+    if (slot < e.device.spilledPages.length) {
+        e.device.spilledPages[slot] = e.device.spilledPages[slot].filter((lp: i64): bool => lp !== logicalPage);
+    }
+    return true;
+}
+/** Spills the oldest unshared resident KV page of `slot` into the host-RAM spill tier (`e.device.spill`) and
+ * updates `W_TABLE` across root, stages, and peers. On GPU, only spills pages strictly outside the active sliding
+ * attention window unless `allowFullAttn` is explicitly set (e.g. for paused/inactive slots). */
+export function spillActiveSlotPage(e: mut Engine, slot: i64, allowFullAttn: bool = false): bool {
+    if (!spillSlotPageLocal(e, slot, allowFullAttn)) { return false; }
+    const reps = replicaCount(e);
+    for (const i of range(0, reps)) {
+        let sub = replicaGet(e, i);
+        if (sub.model.gpu !== undefined) { sub.model.gpu!.enter(); }
+        sub.lengths = e.lengths;
+        spillSlotPageLocal(sub, slot, allowFullAttn);
+        replicaSet(e, i, sub);
+    }
+    if (reps > 0 && e.model.gpu !== undefined) { e.model.gpu!.enter(); }
+    return true;
+}
+/** Restores a previously spilled logical KV page `logicalPage` of `slot` from host RAM back into a free physical page,
+ * updating `W_TABLE` across root, stages, and peers. */
+export function restoreActiveSlotPage(e: mut Engine, slot: i64, logicalPage: i64): bool {
+    if (!restoreSlotPageLocal(e, slot, logicalPage)) { return false; }
+    const reps = replicaCount(e);
+    for (const i of range(0, reps)) {
+        let sub = replicaGet(e, i);
+        if (sub.model.gpu !== undefined) { sub.model.gpu!.enter(); }
+        restoreSlotPageLocal(sub, slot, logicalPage);
+        replicaSet(e, i, sub);
+    }
+    if (reps > 0 && e.model.gpu !== undefined) { e.model.gpu!.enter(); }
+    return true;
+}
+/** Gives each of `slots` the KV pages for counts[i] positions after its length (auto-restoring any needed spilled pages). */
+export function paged(e: mut Engine, g: Gpu, slots: Vec<i64>, counts: Vec<i64>): bool throws string {
+    if (!pooled(e)) { return true; }
+    const maxPages = e.device.maxPages;
+    const win = activeSlidingWindow(e);
+    for (const i of range(0, slots.length)) {
+        const slot = slots[i];
+        if (slot < e.device.spilledPages.length && e.device.spilledPages[slot].length > 0) {
+            const spilled = e.device.spilledPages[slot].slice(0, e.device.spilledPages[slot].length);
+            for (const lp of spilled) {
+                if (win > 0 && (lp + 1) * PAGE <= e.lengths[slot] - win) { continue; }
+                if (!restoreSlotPageLocal(e, slot, lp)) {
+                    throw `the KV cache is full: cannot restore spilled page ${lp} for active slot ${slot}`;
+                }
+            }
+        }
+        const need = (e.lengths[slot] + counts[i] + PAGE - 1) / PAGE;
+        let held = e.device.pages[slot];
+        const firstNew = held.length;
+        let added: Vec<f32> = [];
+        while (held.length < need) {
+            if (e.device.free.length === 0) {
+                let parked: i64 = 0; for (const x of e.prefix.kept) { parked += x.pages.length; }
+                let slotted: i64 = 0;
+                for (const o of range(0, e.slots)) { slotted += e.device.pages[o].length; }
+                throw `the KV cache is full: slot ${slot} holds ${held.length} pages and needs ${need}; ${parked} pages in ${e.prefix.kept.length} kept chats, ${slotted} in slots (a page may be in both)`;
+            }
+            const p = pageNew(e);
+            if (e.device.owed > 0) { e.device.owed -= 1; }
+            e.device.table[slot * maxPages + held.length] = f64(p);
+            added.push(f64(p));
+            held.push(p);
+        }
+        e.device.pages[slot] = held;
+        if (added.length > 0) { g.write(e.device.work[W_TABLE], added, slot * maxPages + firstNew); }
+    }
+    return true;
+}
+/** The step shapes the engine and its stages launched or recorded: a step that adds none launched no new one. */
+export function shapesKnown(e: Engine): i64 {
+    let n = e.device.seen.length + e.device.recordings.length + e.peerRecordings.length;
+    for (const st of e.stages) { n += st.device.seen.length + st.device.recordings.length; }
+    for (const pr of e.peers) { n += pr.device.seen.length + pr.device.recordings.length; }
+    return n;
+}
+/** `count` floats of work buffer `at` of the head's engine (headOf) from float `offset`, downloaded from its GPU. */
+export function headWork(e: Engine, at: i64, count: i64, offset: i64 = 0): Vec<f32> {
+    if (e.stages.length === 0) { return e.model.gpu!.download(e.device.work[at], count, offset); }
+    const h = headOf(e); h.model.gpu!.enter();
+    const out = h.model.gpu!.download(h.device.work[at], count, offset);
+    e.model.gpu!.enter();
+    return out;
+}
+/** The logits of the last step's first `wanted` wanted rows. */
+export function logitsOf(e: Engine, wanted: i64): Vec<f32> {
+    const m = headOf(e).model; const n = m.device[m.head].n;
+    return narrowed(headWork(e, W_LOGITS, wanted * n), wanted, n, m.arch.vocab);
+}
+/** The logits of wanted row `row` alone (vocab floats), avoiding a full-batch logits download. */
+export function logitsRow(e: Engine, row: i64): Vec<f32> {
+    const m = headOf(e).model; const n = m.device[m.head].n;
+    return headWork(e, W_LOGITS, m.arch.vocab, row * n);
+}
+/** The most likely tokens after the last step's first `wanted` wanted rows (or the MTP layer's). */
+export function topsOf(e: Engine, wanted: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const v of headWork(e, W_TOP, wanted)) { out.push(i64(v)); }
+    return out;
+}
+/** Replays recurrent states for one or more slots in a single batched launch: `triples` holds `[slot, kept, base]` for
+ * each slot whose drafts were accepted (eliminating per-slot kernel launch serialization in concurrent decode). */
+export function replayDrafts(e: Engine, g: Gpu, triples: Vec<i64>): void {
+    const a = e.model.arch; const r = stateLayers(a); const count = triples.length / 3;
+    if (r === 0 || count === 0) { return; }
+    const key = shapeKey(a);
+    let data: Vec<f32> = [];
+    for (const i of range(0, count)) {
+        data.push(f64(stateSlotOf(e, triples[3 * i])));
+        data.push(f64(triples[3 * i + 1]));
+        data.push(f64(triples[3 * i + 2]));
+    }
+    g.write(e.device.work[W_DESC], data);
+    const itemsAt = e.device.work[W_DESC].address();
+    const conv = g.compile(`llm replayconv ${key} ${r}`, (): Kernel => { return replayConvKernel(a, r); });
+    g.launch(
+        conv,
+        (count * r * a.convDim() + 255) / 256,
+        256,
+        [
+            e.device.work[W_CONV].address(),
+            e.device.work[W_DRAFT_CONV].address(),
+            itemsAt,
+            u64(draftRows(e)),
+            u64(count)
+        ]
+    );
+    if (a.shortConv()) { return; }
+    const delta = g.compile(`llm replaydelta ${key} ${r}`, (): Kernel => { return replayDeltaKernel(a, r); });
+    g.launch(
+        delta,
+        count * r * a.vHeads * (a.vDim / DELTA_COLUMNS),
+        4 * DELTA_COLUMNS,
+        [
+            e.device.work[W_STATE].address(),
+            e.device.work[W_DRAFT_DELTA].address(),
+            itemsAt,
+            u64(draftRows(e))
+        ]
+    );
+}
+/** The MTP layer's most likely tokens after its wanted rows, and on a GPU where `sampled` the candidates of each
+ * (candidatesKernel). */
+type Drafts = { tops: Vec<i64>; candidates: Vec<f32>; };
+/** The MTP layer's drafts (drafted, cpuDrafted) on the engine's GPU or the host. */
+export function draft(
+    e: mut Engine,
+    src: Vec<i64>,
+    tokens: Vec<i64>,
+    slots: Vec<i64>,
+    positions: Vec<i64>,
+    wanted: Vec<i64>,
+    sampled: bool
+): Drafts throws string {
+    const found = e.model.gpu;
+    if (found === undefined) {
+        return { tops: cpuDrafted(e, src, tokens, slots, positions, wanted), candidates: [] };
+    }
+    const gpu = found;
+    if (e.stages.length > 0) {
+        // The last stage holds the MTP layer and the hidden states it reads.
+        const last = e.stages.length - 1; let h = e.stages[last]; const hg = h.model.gpu!;
+        h.lengths = e.lengths; h.long = e.long;
+        hg.enter();
+        const d = draft(h, src, tokens, slots, positions, wanted, sampled);
+        e.stages[last] = h; gpu.enter();
+        return d;
+    }
+    const tops = drafted(e, gpu, src, tokens, slots, positions, wanted);
+    return {
+        tops: tops,
+        candidates: sampled
+            && wanted.length > 0 ? gpu.download(e.device.work[W_CAND], wanted.length * RowOps.CANDIDATE_ROW) : []
+    };
+}
+/** Slot s's draft from row i of drafts: drawn from the MTP layer's distribution where s samples and the candidates
+ * are there (on a GPU), else the most likely token. */
+export function guess(e: mut Engine, s: i64, d: Drafts, i: i64): Guess {
+    const sampling = e.queue.turns[s].request.sampling;
+    if (sampling.temperature <= 0.0 || d.candidates.length === 0) {
+        return { token: d.tops[i], q: { ids: [d.tops[i]], weights: [1.0] } };
+    }
+    const q = deviceDist(d.candidates, i, sampling, false);
+    if (q.ids.length === 0) { return { token: d.tops[i], q: { ids: [d.tops[i]], weights: [1.0] } }; }
+    let t = e.queue.turns[s]; let state = t.random;
+    const token = draw(q, state);
+    t.random = state; e.queue.turns[s] = t;
+    return { token: token, q: q };
+}
+/** The MTP layer over rows: each the token after step row src[i] of the last step, of its slot at that row's position
+ * (its KV pages hold that position). Returns the most likely token after each wanted row: the drafts. */
+export function drafted(
+    e: mut Engine,
+    g: Gpu,
+    src: Vec<i64>,
+    tokens: Vec<i64>,
+    slots: Vec<i64>,
+    positions: Vec<i64>,
+    wanted: Vec<i64>
+): Vec<i64> throws string {
+    const tiles = describe(e, g, slots, positions, [], [], wanted, positions);
+    // The rows' embeddings come from the table on the GPU, as the step's: read on the host and sent over the bus they
+    // were 42% of the stepping thread's time under long prompts (every row of a prompt passes the MTP layer).
+    const table = e.model.embedTable;
+    if (table !== undefined && tokens.length <= e.rows) { embedRows(e, g, table, tokens, W_EMB); }
+    else { g.write(e.device.work[W_EMB], embedded(e, tokens)); }
+    let rows: Vec<f32> = [];
+    for (const i of src) { rows.push(f64(i)); }
+    g.write(e.device.work[W_SRC], rows);
+    replayed(
+        e,
+        g,
+        `draft ${tokens.length} ${wanted.length} ${tiles.count}x${tiles.rows}`,
+        true,
+        tokens.length,
+        0,
+        wanted.length,
+        tiles
+    );
+    if (wanted.length === 0) { return []; }
+    return topsOf(e, wanted.length);
+}
+/** The block drafter's drafts after each sequence's next token: slot anchors[i] with its next token tokens[i] (Block).
+ * Per sequence its block's drafts, each drawn as its request samples. */
+export function blockDrafted(e: mut Engine, anchors: Vec<i64>, tokens: Vec<i64>, limit: i64): Vec<Vec<Guess>> throws string {
+    if (e.stages.length > 0) {
+        const last = e.stages.length - 1; let h = e.stages[last]; const hg = h.model.gpu!;
+        hg.enter();
+        h.queue.turns = e.queue.turns;
+        h.draft.depth = e.draft.depth;
+        const out = blockDrafted(h, anchors, tokens, limit);
+        e.queue.turns = h.queue.turns;
+        e.stages[last] = h; e.model.gpu!.enter();
+        return out;
+    }
+    if (e.dspark !== undefined) {
+        const g = e.model.gpu!;
+        return DSpark.dsparkDrafted(e, anchors, tokens, (snap: Engine, nRows: i64): void => {
+            launchLogits(snap, g, nRows, true, true);
+        });
+    }
+    const g = e.model.gpu!; const r = e.model.drafter!; const d = r.shape; const count = anchors.length;
+    // Sampling must consume the same random draws as a full block.
+    const turns = e.queue.turns;
+    const width = limit > 0 && anchors.every(s => turns[s].request.sampling.temperature === 0.0)
+        ? Math.minI64(limit, d.block - 1) : d.block - 1;
+    const drafted = width * count;
+    const span = Profile.begin("llm block drafts");
+    try {
+        const input = Profile.begin("llm block inputs");
+        let at: { address: u64; tokens: Vec<f32>; };
+        try {
+            at = Block.blockInputs(e, g, anchors, tokens, width);
+            if (e.model.embedTable === undefined) {
+                g.write(e.device.work[W_X], embedded(e, at.tokens.map(v => i64(v))));
+            }
+        } finally { input.end(); }
+        const device = Profile.begin("llm block device and readback");
+        let cand: Vec<f32> = []; let hp: Vec<f32> = [];
+        try {
+            replayed(
+                e,
+                g,
+                `block ${count} ${width}`,
+                false,
+                d.block * count,
+                0,
+                drafted,
+                attentionTiles(g.arch, 0, 0, 0, 0, 0),
+                count,
+                at.address
+            );
+            cand = g.download(e.device.work[W_CAND], drafted * RowOps.CANDIDATE_ROW);
+            hp = r.selector >= 0 ? g.download(e.device.work[W_P], drafted * d.rank) : [];
+        } finally { device.end(); }
+        const selector = Profile.begin("llm block selector");
+        try {
+            let out: Vec<Vec<Guess>> = [];
+            for (const i of range(0, count)) {
+                let t = e.queue.turns[anchors[i]]; let state = t.random;
+                out.push(Block.select(r, tokens[i], cand, hp, i * width, t.request.sampling, state, width));
+                t.random = state; e.queue.turns[anchors[i]] = t;
+            }
+            return out;
+        } finally { selector.end(); }
+    } finally { span.end(); }
+}

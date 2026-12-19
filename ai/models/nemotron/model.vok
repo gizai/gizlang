@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/nemotron/model: Nemotron 3.5 ASR Streaming 0.6B (nvidia/nemotron-3.5-asr-streaming-0.6b), speech to
+// text in 40 languages, as transformers' Nemotron3_5AsrForRNNT runs a whole recording: the encoder's linears on the GPU
+// when there is one, the rest on the CPU.
+//
+// The log-mel features (@vok/ai/models/nemotron/features) go through a causal subsampling of 8 (a 3x3 convolution at
+// stride 2 to 256 channels, then two depthwise and pointwise stages, ReLU after each) and a linear to 1024 values a
+// frame (80 ms). 24 FastConformer blocks follow: half a feed-forward, self-attention with relative positions
+// (Transformer-XL's, with the content and position biases u and v) over chunks of 4 frames that see 14 chunks back,
+// a convolution module (GLU, a causal depthwise convolution of 9 taps, layer norm, SiLU), half a feed-forward and a
+// layer norm. A language prompt (a one-hot of 128) joins each frame through a two-layer projector, and a linear
+// takes the frame to 640 values. The RNN-T decoder is an embedding and a 2-layer LSTM of 640; the joint adds a frame
+// and the decoder's output, takes ReLU and a linear to the 13088 tokens (the last is blank). Greedy decoding emits
+// up to 10 tokens a frame and moves to the next frame on blank.
+import * as Math from "vok/math";
+import * as Json from "vok/json";
+import * as W from "@vok/ai/netops/worker";
+import * as G from "@vok/hw/gpu";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import {Tensor, concat, fromData, matmulT} from "../../tensor/core.vok";
+import {OP_RELU, lazy} from "../../tensor/lazy.vok";
+import * as Conv from "../../netops/conv.vok";
+import {affine, layerNorm} from "../../netops/rows.vok";
+import * as Tok from "../../tokenizer.vok";
+import {Tokenizer} from "../../tokenizer.vok";
+import {CANCELLED, Place, Service, failure, hostService, kept} from "../../host.vok";
+import {speech} from "../../tasks/audio.vok";
+import {Hearing, LISTEN, Transcriber, listened} from "../../tasks/transcription.vok";
+import * as Memory from "vok/memory";
+import {MELS, RATE, features, filters, firstRead, settled} from "./features.vok";
+import {frequencies} from "../../netops/positions.vok";
+
+/** The model's name in the catalog and as giz's worker serves it. */
+export const MODEL = "nemotron-asr";
+/** Its Hugging Face repository. */
+export const REPO = "nvidia/nemotron-3.5-asr-streaming-0.6b";
+const WIDTH: i64 = 1024;
+const LAYERS: i64 = 24;
+const HEADS: i64 = 8;
+const HEAD: i64 = 128;
+const KERNEL: i64 = 9;
+const CHANNELS: i64 = 256;
+const PROMPTS: i64 = 128;
+const HIDDEN: i64 = 640;
+const VOCAB: i64 = 13088;
+const BLANK: i64 = 13087;
+const MOST_SYMBOLS: i64 = 10;
+/** The attention's chunks: 3 frames of lookahead make chunks of 4; a chunk sees 56 / 4 chunks back. */
+const CHUNK: i64 = 4;
+const LEFT_CHUNKS: i64 = 14;
+const EPS = 1.0e-5;
+
+/** The model on the CPU: its tensors by name, the mel filters, the tokenizer and the language prompts. */
+export type Asr = {
+    named: Map<string, Tensor>;
+    mel: Vec<f64>;
+    tokenizer: Tokenizer;
+    languages: Vec<string>;
+    prompts: Vec<i64>;
+    auto: i64;
+};
+
+/** The model of `folder` (model.safetensors, tokenizer.json, processor_config.json). */
+export function load(folder: string, gpu: Option<G.Gpu>): Asr throws string {
+    const stored = Safetensors.storedIn(`${folder}/model.safetensors`);
+    let named = new Map<string, Tensor>();
+    for (const s of stored) {
+        const name = lstmName(s.name);
+        let t = fromData(s.shape, s.read(0, s.count()));
+        // Pointwise convolutions ([out, in, 1] or [out, in, 1, 1]) are products.
+        if (name.includes("pointwise_conv") && name.endsWith(".weight")) { t = t.reshape([t.shape[0], t.shape[1]]); }
+        // The encoder runs where its tensors are, all on the GPU when there is one: the subsampling's
+        // convolutions, the blocks' linears, norms, attention biases and depthwise taps, and the projectors. The
+        // decoder is a scalar loop of one token a step: it stays on the CPU, each linear's weight packed.
+        const encoder = !name.startsWith("decoder.") && !name.startsWith("joint.");
+        if (encoder && gpu !== undefined) { t = t.on(gpu); }
+        else if (linearWeight(name, t)) { t = t.packed(true); }
+        named.set(name, t);
+    }
+    let r: bytes = b"";
+    r = sys.readFile(`${folder}/tokenizer.json`);
+    const tokenizer = Tok.parse(string(r));
+    const processor = Safetensors.jsonAt(`${folder}/processor_config.json`);
+    const table = processor.field("prompt_dictionary");
+    let languages: Vec<string> = []; let prompts: Vec<i64> = [];
+    for (const k of table.keys()) { languages.push(k); prompts.push(table.field(k).integerOr(-1)); }
+    let a: Asr = {
+        named: named, mel: filters(), tokenizer: tokenizer, languages: languages, prompts: prompts, auto: 101
+    };
+    const p = a.prompt("auto");
+    if (p !== undefined) { a.auto = p; }
+    for (const name of ["encoder.subsampling.linear.weight", "joint.head.weight", "decoder.lstm.l1.ih.weight"]) {
+        if (!named.has(name)) { throw `${folder}: no tensor ${name}`; }
+    }
+    return a;
+}
+
+/** Whether the tensor `name` is a linear's weight (the B of a product, read transposed): 2-d, but not the decoder's
+ * embedding or the subsampling's pointwise convolutions (the A of theirs). */
+function linearWeight(name: string, t: Tensor): bool {
+    return name.endsWith(".weight") && t.shape.length === 2 && name !== "decoder.embedding.weight"
+        && !name.startsWith("encoder.subsampling.layers.");
+}
+
+/** PyTorch's LSTM names (decoder.lstm.weight_ih_l0) as linears (decoder.lstm.l0.ih.weight), so Asr.affine runs them. */
+function lstmName(name: string): string {
+    if (!name.startsWith("decoder.lstm.")) { return name; }
+    const parts = name.byteSlice(13, name.byteLength).split("_");
+    return `decoder.lstm.${parts[2]}.${parts[1]}.${parts[0]}`;
+}
+
+/** The prompt of a language as the processor names it ("en-US", "de", "auto"), if the model has it. */
+export function Asr.prompt(self: Asr, language: string): Option<i64> {
+    const at = self.languages.indexOf(language);
+    return at < 0 ? undefined : self.prompts[at];
+}
+
+/** The text spoken in `samples` (16 kHz, mono) in `language` ("" or "auto": the model finds it), heard in pieces:
+ * `step` takes the samples heard and all of them after each, and gives false to stop, which throws CANCELLED. */
+export function Asr.transcribe(
+    self: Asr, samples: Vec<f32>, language: string, step: (done: i64, total: i64) => bool
+): string throws string {
+    let l = self.listening(language); const total = samples.length; let at: i64 = 0;
+    while (total - at > PIECE) {
+        self.heard(l, samples.slice(at, at + PIECE), false); at += PIECE;
+        if (!step(at, total)) { throw CANCELLED; }
+    }
+    return self.heard(l, samples.slice(at, total), true);
+}
+/** The samples Asr.transcribe hears between two steps (5.12 s: 64 encoder frames). A worker that also serves an
+ * encoder answers its requests on the job's thread, where the mel frames of 10 minutes heard in one go held them 2 s. */
+const PIECE: i64 = 81920;
+/** A recording heard as it comes: its samples from `at` on (those the unsettled mel frames read), how many came in
+ * all, its settled mel frames from frame `skipped` on (the ones before are heard), its language prompt, the decoder's state, the encoder frames decoded and their
+ * tokens, and what each encoder block keeps of the frames before `done` (Asr.advance). */
+export type Listening = {
+    tail: Vec<f32>; at: i64; total: i64; mel: Vec<f32>; prompt: i64; decoder: Decoder; done: i64; ids: Vec<i64>;
+    before: Vec<Before>; skipped: i64;
+    // The text of the first `read` tokens (heard decodes the tokens again only when there are more).
+    text: string; read: i64;
+};
+/** What an encoder block reads of the frames before the new ones: the attention's inputs of the LEFT_CHUNKS chunks
+ * before (none at a recording's start), and the depthwise convolution's inputs of the KERNEL - 1 frames before. */
+type Before = { attended: Vec<Tensor>; tapped: Vec<Tensor>; };
+/** A recording to hear as it comes, in `language` ("" or "auto": the model finds it). */
+export function Asr.listening(self: Asr, language: string): Listening throws string {
+    let prompt = self.auto;
+    if (language !== "" && language !== "auto") {
+        const p = self.prompt(language);
+        if (p !== undefined) { prompt = p; } else { throw `the model has no language ${language}`; }
+    }
+    const zero: Vec<f32> = new Array(HIDDEN).fill(0.0);
+    return {
+        tail: [], at: 0, total: 0, mel: [], prompt,
+        decoder: self.step({ h: [zero, zero], c: [zero, zero], out: [] }, BLANK), done: 0, ids: [], before: [], skipped: 0, text: "", read: 0
+    };
+}
+/** The text heard in `l` after its next `samples` (`last`: the recording ends with them). The encoder is causal:
+ * a frame reads mel frames up to 8 times its index and attends within its chunk of CHUNK frames and the chunks before,
+ * so the frames of each whole chunk of settled mel frames are those of the whole recording, and their tokens are
+ * final; the rest wait for more samples, or for the end. */
+export function Asr.heard(self: Asr, l: mut Listening, samples: Vec<f32>, last: bool): string {
+    for (const v of samples) { l.tail.push(v); }
+    l.total += samples.length;
+    // The mel frames that no later sample changes join the settled ones once; the samples before them go.
+    const kept = l.skipped + l.mel.length / MELS; const mels = settled(l.total);
+    if (mels > kept) {
+        for (const v of features(l.tail, self.mel, kept, mels, l.at, l.total)) { l.mel.push(v); }
+        const first = firstRead(mels);
+        l.tail = l.tail.slice(first - l.at, l.tail.length); l.at = first;
+    }
+    const ready = mels === 0 ? 0 : ((mels - 1) / 8 + 1) / CHUNK * CHUNK;
+    if (last || ready > l.done) {
+        const mel = last ? l.mel.concat(features(l.tail, self.mel, mels, -1, l.at, l.total)) : l.mel;
+        const all = framesOf(l.skipped + mel.length / MELS);
+        self.advance(l, mel, last ? all : Math.minI64(ready, all));
+        // The mel frames no later frame reads go: a stream of any length holds a few.
+        const heardTo = Math.maxI64(l.skipped, Math.minI64(kept > mels ? kept : mels, 8 * (l.done - SUB_BEFORE)));
+        l.mel = l.mel.slice((heardTo - l.skipped) * MELS, l.mel.length); l.skipped = heardTo;
+    }
+    if (l.ids.length !== l.read) { l.text = self.tokenizer.decode(l.ids, true); l.read = l.ids.length; }
+    return l.text;
+}
+
+/** The tensor `name`; the loader checked the names. */
+function Asr.w(self: Asr, name: string): Tensor { return self.named.get(name)!; }
+/** Rows x through the linear `name` without a bias, where its weight is. */
+function Asr.linear(self: Asr, x: Tensor, name: string): Tensor {
+    return matmulT(x, false, self.w(`${name}.weight`), true);
+}
+/** Rows x through the linear `name` with its bias, where its weight is. */
+function Asr.affine(self: Asr, x: Tensor, name: string): Tensor {
+    return affine(x, self.w(`${name}.weight`), self.w(`${name}.bias`), TensorCore.F32);
+}
+/** Rows x through the layer norm `name`, where its weights are: on the GPU it stays there for the linears after it. */
+function Asr.norm(self: Asr, x: Tensor, name: string): Tensor {
+    return layerNorm(x, self.w(`${name}.weight`), self.w(`${name}.bias`), EPS)[0];
+}
+
+/** The encoder frames of `mels` mel frames: three convolutions at stride 2 (Asr.subsampled). */
+function framesOf(mels: i64): i64 {
+    const how = Conv.window(3, 2, 0).pads(2, 2, 1, 1);
+    return mels <= 0 ? 0 : how.rows(how.rows(how.rows(mels)));
+}
+/** The most frames Asr.advance encodes in a pass (whole chunks): a file's frames go in passes of this many, a
+ * stream's a chunk or two at a time. */
+const PASS: i64 = 64 * CHUNK;
+/** The frames a subsampled frame's convolutions read before its own 8 mel frames: under 2 frames' (14 mel frames). */
+const SUB_BEFORE: i64 = 2;
+/** Hears frames l.done until `to` of the mel frames `mel` (rows of MELS, the recording's from frame l.skipped on): the encoder
+ * and the prompt projector over the new frames alone, then their tokens (Asr.decode). The encoder is causal, so a
+ * frame's values need only what each block keeps of the frames before (Before): a pass costs the same at any place
+ * in a recording. Encoding the recording from its start at each chunk cost the square of its length a chunk, with a
+ * mask of [T, T] (450 MB at 10 minutes). l.done is a whole number of chunks before the recording's last pass. */
+function Asr.advance(self: Asr, l: mut Listening, mel: Vec<f32>, to: i64): void {
+    const rel = self.w("encoder.layers.0.self_attn.relative_k_proj.weight");
+    while (l.done < to) {
+        const end = Math.minI64(to, l.done + PASS); const n = end - l.done;
+        // The mel frames from SUB_BEFORE frames back: the frames of those have zeros for what they read before, and go.
+        const lead = Math.minI64(l.done, SUB_BEFORE); const from = 8 * (l.done - lead);
+        const until = Math.minI64(l.skipped + mel.length / MELS, 8 * end);
+        let x = self.subsampled(mel.slice((from - l.skipped) * MELS, (until - l.skipped) * MELS), until - from).slice(0, lead, lead + n).contiguous();
+        if (l.before.length === 0) { for (const _ of range(0, LAYERS)) { l.before.push({ attended: [], tapped: [] }); } }
+        // The attention reads the chunks kept and the new frames: positions and window of that many, for every block.
+        const kept = l.before[0].attended.length > 0 ? l.before[0].attended[0].shape[0] : 0; const t = kept + n;
+        const pos = TensorCore.placedOn(positions(t), rel.gpu());
+        // A key outside the query's chunk window gets no weight: a score so low that its softmax weight is 0.
+        let outside: Vec<f32> = new Array(t * t).fill(0.0);
+        for (const i of range(0, t)) {
+            for (const j of range(0, t)) {
+                const back = i / CHUNK - j / CHUNK;
+                if (back < 0 || back > LEFT_CHUNKS) { outside[i * t + j] = -1.0e30; }
+            }
+        }
+        const window = TensorCore.placedOn(fromData([t, t], outside), rel.gpu());
+        for (const b of range(0, LAYERS)) {
+            let before = l.before[b];
+            x = self.block(x, before, pos, window, `encoder.layers.${b}`);
+            l.before[b] = before;
+        }
+        let hot: Vec<f32> = new Array(n * PROMPTS).fill(0.0);
+        for (const i of range(0, n)) { hot[i * PROMPTS + l.prompt] = 1.0; }
+        const joined = concat([x, TensorCore.placedOn(fromData([n, PROMPTS], hot), x.gpu())], 1);
+        const fused = self.affine(
+            lazy(self.affine(joined, "prompt_projector.linear_1")).relu().eval(), "prompt_projector.linear_2"
+        );
+        self.decode(l, self.affine(fused, "encoder_projector"), end);
+    }
+}
+
+// ---- Subsampling ---------------------------------------------------------------------------------------------------
+/** The mel frames (rows of MELS) through the causal subsampling and its linear: [T, 1024]. A causal 3x3 convolution
+ * at stride 2 pads 2 before and 1 after on both axes, so each output frame reads only earlier input frames: three of
+ * them (Conv.conv2d), the later two each a channel alone and then a 1 x 1 over the channels. */
+function Asr.subsampled(self: Asr, mel: Vec<f32>, frames: i64): Tensor {
+    const p = "encoder.subsampling"; const how = Conv.window(3, 2, 0).pads(2, 2, 1, 1);
+    let x = Conv.conv2d(
+        TensorCore.placedOn(fromData([1, frames, MELS], mel), self.w(`${p}.conv_in.weight`).gpu()), self.w(`${p}.conv_in.weight`), self.w(`${p}.conv_in.bias`), how.then(OP_RELU)
+    ).eval();
+    let t = how.rows(frames); let f = how.columns(MELS); const alone = { ...how, groups: CHANNELS };
+    for (const l of range(0, 2)) {
+        const q = `${p}.layers.${l}`;
+        x = Conv.conv2d(
+            x.reshape([CHANNELS, t, f]), self.w(`${q}.depthwise_conv.weight`), self.w(`${q}.depthwise_conv.bias`), alone
+        ).eval();
+        t = how.rows(t); f = how.columns(f);
+        x = Conv.conv2d(
+            x.reshape([CHANNELS, t, f]), self.w(`${q}.pointwise_conv.weight`), self.w(`${q}.pointwise_conv.bias`),
+            Conv.window(1).then(OP_RELU)
+        ).eval();
+    }
+    // Each frame's channels then frequencies, into the linear.
+    return self.affine(x.reshape([CHANNELS, t, f]).permute([1, 0, 2]).reshape([t, CHANNELS * f]), `${p}.linear`);
+}
+
+// ---- Conformer blocks ----------------------------------------------------------------------------------------------
+/** The relative positions of t frames: rows for the distances t - 1 down to -(t - 1), each sin and cos interleaved
+ * over the 512 frequencies 1 / 10000^(2i / 1024). */
+function positions(t: i64): Tensor {
+    let data: Vec<f32> = new Array((2 * t - 1) * WIDTH).fill(0.0); const turns = frequencies(10000.0, WIDTH);
+    for (const r of range(0, 2 * t - 1)) {
+        const p = f64(t - 1 - r);
+        for (const i of range(0, WIDTH / 2)) {
+            const inv = Math.roundF32(turns[i]);
+            const a = Math.roundF32(p * inv);
+            data[r * WIDTH + 2 * i] = Math.sin(a);
+            data[r * WIDTH + 2 * i + 1] = Math.cos(a);
+        }
+    }
+    return fromData([2 * t - 1, WIDTH], data);
+}
+
+/** New frames x ([n, 1024]) through the block `p`, where x is: the attention over the frames `before` keeps and the
+ * new ones (`pos`, `window`: of that many), the convolution's taps over the ones it keeps; `before` is then what the
+ * next frames read. */
+function Asr.block(self: Asr, x0: Tensor, before: mut Before, pos: Tensor, window: Tensor, p: string): Tensor {
+    const n = x0.shape[0];
+    let x = plusHalf(x0, self.feedForward(self.norm(x0, `${p}.norm_feed_forward1`), `${p}.feed_forward1`));
+    const attended = concat(before.attended.concat([self.norm(x, `${p}.norm_self_att`)]), 0);
+    const t = attended.shape[0];
+    x = lazy(x).add(lazy(self.attention(attended, pos, window, `${p}.self_attn`).slice(0, t - n, t))).eval();
+    before.attended = [attended.slice(0, Math.maxI64(0, t - LEFT_CHUNKS * CHUNK), t).contiguous()];
+    x = lazy(x).add(lazy(self.convolution(self.norm(x, `${p}.norm_conv`), before, `${p}.conv`))).eval();
+    x = plusHalf(x, self.feedForward(self.norm(x, `${p}.norm_feed_forward2`), `${p}.feed_forward2`));
+    return self.norm(x, `${p}.norm_out`);
+}
+
+/** x + y / 2: a half-step feed-forward's residual. */
+function plusHalf(x: Tensor, y: Tensor): Tensor { return lazy(x).add(lazy(y).mul(lazy(TensorCore.scalar(0.5)))).eval(); }
+
+/** The feed-forward `p`: SiLU between two linears without bias. */
+function Asr.feedForward(self: Asr, x: Tensor, p: string): Tensor {
+    const h = self.linear(x, `${p}.linear1`);
+    return self.linear(lazy(h).silu().eval(), `${p}.linear2`);
+}
+
+/** Scores bd ([t, 2 t - 1]: a query's score of each distance, t - 1 down to -(t - 1)) as [t, t]: query i's score of
+ * key j is its score of the distance i - j, column t - 1 - i + j. In bd's flat values that is element
+ * t - 1 + i (2 t - 2) + j: rows of 2 t - 2 from element t - 1, their first t columns. */
+function shifted(bd: Tensor, t: i64): Tensor {
+    if (t === 1) { return bd; }
+    return bd.reshape([t * (2 * t - 1)]).slice(0, t - 1, t - 1 + t * (2 * t - 2)).reshape([t, 2 * t - 2]).slice(1, 0, t);
+}
+/** The self-attention `p` over x ([T, 1024]): per head, ((q + u) k + rel((q + v) r)) / sqrt(128) where r are the
+ * positions through the head's relative key, rel shifts each row to its distances (shifted), and a key outside the
+ * query's chunk window gets no weight (`window`: [T, T], 0 inside and -1e30 outside). It runs where x is. */
+function Asr.attention(self: Asr, x: Tensor, pos: Tensor, window: Tensor, p: string): Tensor {
+    const t = x.shape[0];
+    const q = self.linear(x, `${p}.q_proj`);
+    const k = self.linear(x, `${p}.k_proj`);
+    const v = self.linear(x, `${p}.v_proj`);
+    const r = self.linear(pos, `${p}.relative_k_proj`);
+    const u = self.w(`${p}.bias_u`).reshape([HEADS, HEAD]); const bv = self.w(`${p}.bias_v`).reshape([HEADS, HEAD]);
+    const scale = lazy(TensorCore.scalar(1.0 / Math.sqrt(f64(HEAD))));
+    let heads: Vec<Tensor> = [];
+    for (const h of range(0, HEADS)) {
+        const from = h * HEAD; const to = from + HEAD;
+        const qh = q.slice(1, from, to);
+        const ac = matmulT(lazy(qh).add(lazy(u.slice(0, h, h + 1))).eval(), false, k.slice(1, from, to), true);
+        const bd = matmulT(lazy(qh).add(lazy(bv.slice(0, h, h + 1))).eval(), false, r.slice(1, from, to), true);
+        const weights = lazy(ac).add(lazy(shifted(bd, t))).mul(scale).add(lazy(window)).eval().softmax();
+        heads.push(matmulT(weights, false, v.slice(1, from, to), false));
+    }
+    return self.linear(concat(heads, 1), `${p}.o_proj`);
+}
+
+/** The convolution module `p` over the new frames x ([n, 1024]): a pointwise convolution to 2048 and GLU, a causal
+ * depthwise convolution of 9 taps (over the frames `before` keeps, then the new ones), layer norm, SiLU and a
+ * pointwise convolution. */
+function Asr.convolution(self: Asr, x: Tensor, before: mut Before, p: string): Tensor {
+    const n = x.shape[0];
+    const up = self.linear(x, `${p}.pointwise_conv1`);
+    const glu = concat(
+        before.tapped.concat([lazy(up.slice(1, 0, WIDTH)).mul(lazy(up.slice(1, WIDTH, 2 * WIDTH)).sigmoid()).eval()]), 0
+    );
+    const t = glu.shape[0];
+    before.tapped = [glu.slice(0, Math.maxI64(0, t - (KERNEL - 1)), t).contiguous()];
+    // Time is the picture's width: each channel alone under 9 taps, the 8 frames before it and its own.
+    const alone: Conv.Conv2d = {
+        kh: 1, kw: KERNEL, stride: 1, top: 0, left: KERNEL - 1, bottom: 0, right: 0, groups: WIDTH, act: 0
+    };
+    const d = Conv.conv2d(
+        glu.permute([1, 0]).reshape([WIDTH, 1, t]), self.w(`${p}.depthwise_conv.weight`), TensorCore.zeros([0]), alone
+    ).eval().permute([1, 0]).slice(0, t - n, t).contiguous();
+    const normed = self.norm(d, `${p}.norm`);
+    return self.linear(lazy(normed).silu().eval(), `${p}.pointwise_conv2`);
+}
+
+// ---- RNN-T decoding ------------------------------------------------------------------------------------------------
+/** The decoder's state: each LSTM layer's hidden and cell values, and its output after the projector. */
+type Decoder = { h: Vec<Vec<f32>>; c: Vec<Vec<f32>>; out: Vec<f32>; };
+
+/** The decoder after token `id` from state `s`. */
+function Asr.step(self: Asr, s: Decoder, id: i64): Decoder {
+    let x: Vec<f32> = self.w("decoder.embedding.weight").flat().slice(id * HIDDEN, (id + 1) * HIDDEN);
+    let next: Decoder = { h: [], c: [], out: [] };
+    for (const l of range(0, 2)) {
+        const input = self.affine(fromData([1, HIDDEN], x), `decoder.lstm.l${l}.ih`);
+        const own = self.affine(fromData([1, HIDDEN], s.h[l]), `decoder.lstm.l${l}.hh`);
+        // PyTorch's gate order: input, forget, cell, output.
+        let gates: Vec<f64> = new Array(4 * HIDDEN).fill(0.0);
+        const inputFlat = input.flat();
+        const ownFlat = own.flat();
+        for (const g of range(0, 4 * HIDDEN)) { gates[g] = f64(inputFlat[g]) + f64(ownFlat[g]); }
+        let h: Vec<f32> = new Array(HIDDEN).fill(0.0); let c: Vec<f32> = new Array(HIDDEN).fill(0.0);
+        for (const j of range(0, HIDDEN)) {
+            const cell = Math.sigmoid(
+                gates[HIDDEN + j]
+            ) * f64(
+                s.c[l][j]
+            ) + Math.sigmoid(
+                gates[j]
+            ) * Math.tanh(
+                gates[2 * HIDDEN + j]
+            );
+            c[j] = Math.roundF32(cell);
+            h[j] = Math.roundF32(Math.sigmoid(gates[3 * HIDDEN + j]) * Math.tanh(f64(c[j])));
+        }
+        next.h.push(h); next.c.push(c); x = h;
+    }
+    next.out = self.affine(fromData([1, HIDDEN], x), "decoder.decoder_projector").flat();
+    return next;
+}
+
+/** The tokens of frames l.done until `t` (`frames`: theirs, [t - l.done, 640]) by greedy RNN-T decoding, into `l`. */
+function Asr.decode(self: Asr, l: mut Listening, frames: Tensor, t: i64): void {
+    let s = l.decoder;
+    let ids = l.ids;
+    let at = l.done; let symbols: i64 = 0; const first = l.done;
+    // The frames come to the host once: the decoder is a scalar loop of one token a step.
+    const framesFlat = frames.flat();
+    while (at < t) {
+        let joint: Vec<f32> = new Array(HIDDEN).fill(0.0);
+        for (const j of range(0, HIDDEN)) {
+            joint[j] = Math.roundF32(Math.max(0.0, f64(framesFlat[(at - first) * HIDDEN + j]) + f64(s.out[j])));
+        }
+        const logits = self.affine(fromData([1, HIDDEN], joint), "joint.head").flat();
+        let best: i64 = 0;
+        for (const k of range(1, VOCAB)) { if (logits[k] > logits[best]) { best = k; } }
+        if (best === BLANK) { at += 1; symbols = 0; continue; }
+        ids.push(best);
+        s = self.step(s, best);
+        symbols += 1;
+        if (symbols >= MOST_SYMBOLS) { at += 1; symbols = 0; }
+    }
+    l.decoder = s; l.ids = ids; l.done = t;
+}
+
+// ---- giz's worker --------------------------------------------------------------------------------------------------
+/** The longest recording, in seconds. */
+const MOST_SECONDS = 600.0;
+
+/** Runs an audio.transcribe job: its output is the answer itself (W.OUTPUT_JSON: text, language, duration in seconds,
+ * segments (none: the model gives no times) and model). The input: `audio` or `file` (an uploaded file, any
+ * format ffmpeg reads) and `language` (a prompt name, such as "en-US"; none or "auto": the model finds it). */
+function run(m: Asr, ffmpeg: string, w: W.Worker, work: W.Work): Vec<string> throws W.Failure {
+    if (work.model !== MODEL) {
+        throw W.invalid(`this worker serves ${MODEL}, not ${work.model}`);
+    }
+    const path = W.inputPath(work.input.field("audio")) ?? W.inputPath(work.input.field("file")) ?? "";
+    if (path === "") { throw W.invalid("audio must be an uploaded file"); }
+    const samples = speech(ffmpeg, path, MOST_SECONDS, RATE);
+    const language = work.input.field("language").text().trim();
+    let text = "";
+    try {
+        text = m.transcribe(samples, language, (done, total): bool =>
+            W.progress(w, work, "generating", done / RATE, total / RATE));
+    } catch (e) { throw e === CANCELLED ? failure(e) : W.invalid(e); }
+    return [kept(work, W.OUTPUT_JSON, utf8(
+        `{"text":${Json.quote(text)},"language":${Json.quote(language)},"duration":${f64(samples.length) / f64(RATE)},"segments":[],"model":${Json.quote(MODEL)}}`
+    ))];
+}
+
+/** The speech-to-text engine of `m` (@vok/ai/tasks/transcription). */
+export function transcriber(m: Asr): Transcriber {
+    return {
+        hear: (samples, language) => m.transcribe(samples, language, (_done, _total) => true),
+        listen: (language): Hearing throws string => {
+            const heard = Memory.create(m.listening(language));
+            return { push: (samples, last): string => {
+                let l = Memory.load(heard); const text = m.heard(l, samples, last); Memory.store(heard, l);
+                return text;
+            } };
+        }
+    };
+}
+/** The service of the model of `folder` as giz's worker at `place` on @vok/ai/host: audio.transcribe jobs, one at a
+ * time, and speech heard as it is said on @vok/ai/tasks/transcription's route, on the GPU where there is one. */
+export function service(folder: string, place: Place): Service {
+    const ffmpeg = place.ffmpeg;
+    return hostService("Nemotron ASR", [{ id: MODEL, operation: "audio.transcribe" }], 1,
+        (gpu: Option<G.Gpu>, where: Place): Asr throws string => load(folder, gpu),
+        { ...W.executor((a: mut Asr, w: W.Worker, work: W.Work): Vec<string> throws W.Failure => run(a, ffmpeg, w, work)),
+            live: (a: mut Asr, w: W.Worker, l: W.Live): void => { listened(l, transcriber(a)); } },
+        [LISTEN]);
+}

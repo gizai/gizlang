@@ -1,0 +1,289 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: segments, read views, opening and replay.
+import {IoError} from "vok/system";
+import {Reader, reader, ReadResources, readResources} from "@vok/storage/codec";
+import {MAX_RANGE_BYTES, FrameRange, CommitRange, GROUP_HEADER_BYTES} from "./log.vok";
+import {ResourcePolicy, resourcePolicy, ResourceContext} from "@vok/storage/disk";
+import {Table, TableImage, tableOfImage} from "./table.vok";
+import {Segment} from "./segment.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {STATS_TAKEN} from "./metrics.vok";
+import {
+    ioFault,
+    Op,
+    Engine,
+    CommitEncoding,
+    recordHead,
+    readOp,
+    DECODED_OPS,
+    validateJournal,
+    ReadView,
+    OpeningError,
+    recoveryError,
+    StorageContext
+} from "./engine.vok";
+
+/** The view of every table at commit `committed`, or none when a table has no image. */
+function Engine.viewAt(self: Engine, committed: i64): Option<ReadView> {
+    let tables: Vec<TableImage>= [];
+    for (const table of self.tables) {
+        const image = table.image();
+        if (image === undefined) { return undefined; }
+        tables.push(image);
+    }
+    return {
+        committed: committed,
+        stats: self.metrics.value(STATS_TAKEN),
+        catalog: self.catalog,
+        names: self.names,
+        objects: self.objects,
+        tables: tables,
+        history: self.history,
+        metrics: self.metrics,
+        cold: self.cold[0].meter
+    };
+}
+/** The view at the engine's durable commit, or none while a commit is not yet durable or a table has no image. */
+export function Engine.readView(self: Engine): Option<ReadView> {
+    if (self.clock !== self.committed || self.failed !== "") { return undefined; }
+    return self.viewAt(self.committed);
+}
+/** The view at the durable commit, also while later commits wait for their sync (group commit): a reader at its snapshot
+ * does not see them. None when one of them changed the catalog or settled a segment (viewFloor): then only
+ * the view at the newest commit serves (readView). A view only at the newest commit was published while no commit was
+ * in flight, which a loaded server seldom is, and its forwarding loops read state seconds old. */
+export function Engine.durableView(self: Engine): Option<ReadView> {
+    if (self.durable === self.clock) { return self.readView(); }
+    if (self.failed !== "" || self.durable > self.committed || self.viewFloor > self.durable) { return undefined; }
+    return self.viewAt(self.durable);
+}
+/** The view at the newest commit, durable or not, for a server whose commits answer before their sync (synchronous_commit
+ * off, durableReads false): its forwarding loops must read what it answered. None as readView. */
+export function Engine.committedView(self: Engine): Option<ReadView> {
+    if (self.failed !== "" || self.viewFloor > self.committed) { return undefined; }
+    return self.viewAt(self.committed);
+}
+/** Lets go of the adopted view's tables (a forwarding loop whose view a newer one replaced); adoptView takes one again. */
+export function Engine.dropView(self: mut Engine): void {
+    self.viewSeq = 0;
+    self.tables = [];
+    self.names = new Map<string, i64>();
+    self.clock = 0;
+    self.committed = 0;
+    self.durable = 0;
+}
+/** Reads VIEW from this engine's folder handle (self.dir, this thread's own): tableOfImage puts every file the view
+ * names on it. It never commits: it has no log. */
+export function Engine.adoptView(self: mut Engine, view: ReadView, sequence: i64): void {
+    if (self.open.size() === 0 || self.viewLow === 0) { self.viewLow = sequence; }
+    self.viewSeq = sequence;
+    let tables: Vec<Table>= [];
+    for (const i of range(0, view.tables.length)) {
+        let before: Vec<Segment>= [];
+        if (i < self.tables.length) { before = self.tables[i].segments; }
+        tables.push(tableOfImage(view.tables[i], self.dir, before));
+    }
+    // A forwarding loop counts into the engine's counters, which pg_stat_* on any loop reads.
+    self.tables = tables;
+    self.names = view.names;
+    self.objects = view.objects;
+    self.metrics = view.metrics;
+    self.cold[0].meter = view.cold;
+    self.catalog = view.catalog;
+    self.clock = view.committed;
+    self.committed = view.committed;
+    self.durable = view.committed;
+    self.history = view.history;
+}
+/** The lowest published view this reading engine may still read (0: none): the one it holds, or an older one that a
+ * transaction open since then began on. Its reader publishes it (Views.pins), and the engine's loop keeps the files and
+ * homes of the segments that view names (Engine.sweepRetired). */
+export function Engine.viewPin(self: mut Engine): i64 {
+    if (self.open.size() === 0) { self.viewLow = self.viewSeq; }
+    return self.viewLow;
+}
+export function OpeningError.cause(self: OpeningError): DbError { return dbError(self.code, self.message); }
+export function OpeningError.dispose(self: mut OpeningError): bool throws DbError {
+    if (self.cleanup === undefined) { return true; }
+    let cleanup = self.cleanup!; let closeError: IoError | undefined = undefined;
+    try { cleanup.dispose(); } catch (e) { closeError = e; }
+    self.cleanup = cleanup;
+    if (closeError !== undefined) { throw ioFault(closeError); }
+    self.cleanup = undefined;
+    return true;
+}
+export function Engine.replayRange(self: mut Engine, frame: FrameRange, context: Option<ReadResources>): i64 throws DbError {
+    let source: Reader | undefined = undefined;
+    try { const r = self.log.frameReader(frame, context); source = r; } catch (e) { throw ioFault(e); }
+    let r = source!;
+    let outcome: i64 = 0; let closeError: IoError | undefined = undefined;
+    try { outcome = self.replayReader(r, frame.lsn, false); } finally {
+        try { r.dispose(); } catch (e) { closeError = e; }
+    }
+    if (closeError !== undefined) { throw ioFault(closeError); }
+    return outcome;
+}
+/** Validate one complete commit before applying it. Decoded scratch is one operation/change,
+ * not all WAL bodies or an operation-offset directory. Live apply keeps its existing policy. */
+function Engine.replayReader(self: mut Engine, r: mut Reader, lsn: i64, maintainStats: bool): i64 throws DbError {
+    const head = recordHead(r); const count = r.count(2); const start = r.at;
+    if (r.bad || head.journal < 0 || head.journal > r.length || head.ts <= self.clock) {
+        throw recoveryError(r, lsn);
+    }
+    // The ops of a record of at most DECODED_OPS are decoded once: the apply decoded each again, a third of a restart.
+    let state = new Map<string, bool>(); let decoded: Vec<Op>= [];
+    for (const i of range(0, count)) {
+        const op = readOp(r);
+        if (r.bad) { throw recoveryError(r, lsn); }
+        if (count <= DECODED_OPS) { decoded.push(op); }
+        try {
+            self.checkDecodedOp(op, state);
+        } catch (e) {
+            throw dbError({ kind: "corrupt" }, `log record at ${lsn}: ${e.message}`);
+        }
+    }
+    const opsEnd = r.at;
+    if (head.journal !== 0) {
+        if (head.journal !== r.at) { throw recoveryError(r, lsn); }
+        try {
+            validateJournal(r, count, head.ts, 0, 9223372036854775807, 9223372036854775807);
+        } catch (e) {
+            if (r.error !== undefined) { throw recoveryError(r, lsn); }
+            throw e;
+        }
+    }
+    if (r.bad || !r.done()) { throw recoveryError(r, lsn); }
+    r.at = start;
+    if (decoded.length === count) { for (const op of decoded) { self.applyOp(op, head.ts); } r.at = opsEnd; }
+    else {
+        for (const i of range(0, count)) {
+            const op = readOp(r);
+            if (r.bad) { throw recoveryError(r, lsn); }
+            self.applyOp(op, head.ts);
+        }
+    }
+    if (r.at !== opsEnd) { throw recoveryError(r, lsn); }
+    self.finishApply(head.ts, maintainStats, true);
+    self.clock = head.ts;
+    return head.ts;
+}
+function Engine.replay(self: mut Engine, body: bytes, lsn: i64, maintainStats: bool): i64 throws DbError {
+    let r = reader(body); return self.replayReader(r, lsn, maintainStats);
+}
+/** Transport resumes at log.received; only the returned applied and fsynced log.end may
+ * acknowledge durability. A partial tail is the canonical WAL, never a second feed/log. */
+export function Engine.receiveWithContext(
+    self: mut Engine, lsn: i64, data: bytes, storage: mut StorageContext, policy: ResourcePolicy
+): i64 throws DbError {
+    storage.require(); const canonical =
+        resourcePolicy(policy.memory, policy.temporary).mapErr(ioFault);
+    if (canonical !== policy) {
+        throw dbError({ kind: "limit" }, "replication receive requires canonical actor resource policy");
+    }
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    if (!self.standby || !storage.opened) {
+        throw dbError({ kind: "protocol" }, "contextful receive requires the opened standby actor");
+    }
+    storage.pending.require(self.pendingStored);
+    if (self.unsynced() || self.clock !== self.committed) {
+        throw dbError({ kind: "conflict" }, "replication receive refuses unconfirmed local writes");
+    }
+    if (lsn !== self.log.received) {
+        throw
+        dbError(
+            { kind: "protocol" },
+            `replication transport resumes at ${self.log.received}, not ${lsn}`
+        )
+        ;
+    }
+    if (data.length > MAX_RANGE_BYTES) {
+        throw
+        dbError({ kind: "limit" }, "replication transport chunk exceeds the canonical WAL range bound")
+        ;
+    }
+    // The chunk and the commit cursor bound. Replay reserves its own four statements: a second
+    // four here took the whole actor (queryBytes is memory/8) and stopped every group receive.
+    const scope = storage.scope; const lease = (ResourceContext.scoped(scope).reserve(policy.queryBytes + GROUP_HEADER_BYTES + data.length, 0)).mapErr(ioFault);
+    let cut: i64 = 0; let releaseError: IoError | undefined = undefined;
+    try { cut = self.receiveContextAdmitted(lsn, data, storage, policy); } finally {
+        try {
+            ({ kind: "scoped", scope: storage.scope } satisfies ResourceContext).release(lease);
+        } catch (e) { releaseError = e; }
+    }
+    if (releaseError !== undefined) {
+        return self.receiveFailure(`actor receive grant cleanup failed: ${releaseError.message()}`);
+    }
+    self.refreshSlots(); return cut;
+}
+function Engine.receiveFailure(self: mut Engine, message: string): i64 throws DbError {
+    self.stop(`replication stopped: ${message}`);
+    throw dbError({ kind: "stopped" }, self.failed);
+}
+function Engine.receiveContextAdmitted(
+    self: mut Engine, lsn: i64, data: bytes, storage: mut StorageContext, policy: ResourcePolicy
+): i64 throws DbError {
+    const scope = storage.scope;
+    const recovery = readResources(scope, policy.pageBytes).mapErr(ioFault);
+    try {
+        self.log.appendReceived(lsn, data);
+    } catch (error) {
+        return self.receiveFailure(`WAL tail write failed: ${error.message()}`);
+    }
+    if (storage.receiveCursor === undefined) { storage.receiveCursor = self.log.receivedCommitCursor(); }
+    while (true) {
+        let cursor = storage.receiveCursor!;
+        let found: CommitRange | undefined = undefined; let verifyError: IoError | undefined = undefined;
+        try {
+            found = self.log.nextReceivedCommit(cursor, recovery, policy.queryBytes + GROUP_HEADER_BYTES);
+        } catch (error) { verifyError = error; }
+        storage.receiveCursor = cursor;
+        if (verifyError !== undefined) {
+            return self.receiveFailure(`WAL semantic commit verification failed: ${verifyError.message()}`);
+        }
+        if (found === undefined) { return self.log.end; } const commit = found;
+        let frame: FrameRange | undefined = undefined;
+        switch (commit.kind) {
+            case "single": { const value = commit.frame; frame = value; break; }
+            case "group": { break; }
+        }
+        if (frame === undefined) {
+            try {
+                self.log.syncReceivedCommit(commit);
+            } catch (error) {
+                return self.receiveFailure(`verified WAL sync failed: ${error.message()}`);
+            }
+            try { self.replayGroup(commit, recovery); } catch (error) { return self.receiveFailure(error.message); }
+        } else {
+            const log = self.log; const chunkFrame: FrameRange = frame;
+            let chunk = log.commitChunk(commit, chunkFrame, recovery).mapErr(ioFault);
+            let plan: CommitEncoding | undefined = undefined;
+            let decodeError: string | undefined = undefined; let closeError: IoError | undefined = undefined;
+            try { plan = self.storedRecord(chunk.reader, frame.lsn, policy); } catch (error) {
+                decodeError = error.message;
+            }
+            try { chunk.reader.dispose(); } catch (error) { closeError = error; }
+            if (decodeError !== undefined) { return self.receiveFailure(decodeError); }
+            if (closeError !== undefined) {
+                return self.receiveFailure(`WAL reader cleanup failed: ${closeError.message()}`);
+            }
+            try {
+                self.log.syncReceivedCommit(commit);
+            } catch (error) {
+                return self.receiveFailure(`verified WAL sync failed: ${error.message()}`);
+            }
+            self.apply(plan!.ops, plan!.sequence, true, plan!.decoded);
+            self.clock = plan!.sequence;
+        }
+        try {
+            self.log.publishReceivedCommit(commit);
+        } catch (error) {
+            return self.receiveFailure(`applied semantic WAL cut publication failed: ${error.message()}`);
+        }
+        self.committed = self.clock;
+        self.durable = self.clock;
+        self.syncedEnd = self.log.end;
+        storage.receiveCursor = self.log.receivedCommitCursor();
+    }
+}

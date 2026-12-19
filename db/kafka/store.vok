@@ -1,0 +1,1420 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Topic records are native Engine rows; offsets share their Catalog MVCC transaction.
+import {I64_MAX} from "vok/math";
+import {sha256} from "vok/crypto";
+import {hexEncode, base64Encode, base64Decode, asciiDigit, asciiAlpha} from "vok/text";
+import {Engine, Tx, StoredTxIndexScan, StoredTxPoll, StoredTxScan, StorageContext, ioFault} from "../core/engine.vok";
+import {DbError, dbError, ErrorKind, withCleanup} from "@vok/model/error";
+import {Value, Type, Schema, orderValues} from "@vok/model/value";
+import {span} from "../core/table.vok";
+import * as Catalog from "../core/catalog.vok";
+import {ResourceContext} from "@vok/storage/disk";
+import * as JournalStore from "../core/journalstore.vok";
+import {SYSTEM_TABLE_PREFIX, recordKey, validIdentity} from "../core/catalogrecord.vok";
+import * as Codec from "@vok/storage/codec";
+import * as Wire from "./protocol.vok";
+const TOPIC_KIND = "kafka.topic";
+/** A partition's log record (encodePartition). */
+const PARTITION_KIND = "kafka.partition";
+const PARTITION_FORMAT = 1u;
+export const OFFSET_INDEX = "_giz_kafka_offset";
+/** The one format of a topic's metadata record (encodeTopic): its name and partition count. */
+const TOPIC_FORMAT = 4u;
+const PRODUCER_ALLOCATOR = "kafka.producer-id";
+const PRODUCER_WINDOW: i64 = 256;
+const PRODUCER_BINDING_KIND = "kafka.producer-binding";
+const GROUP_OFFSET_KIND = "kafka.group-offset";
+/** The most bytes of a group's name and of an offset's metadata (Kafka's offset.metadata.max.bytes). */
+export const GROUP_BYTES: i64 = 1024;
+export const OFFSET_METADATA_BYTES: i64 = 4096;
+/** The offset group GROUP committed for partition PARTITION of TOPIC, its metadata and its record's revision. */
+export type GroupOffset = {offset: i64; metadata: string; revision: i64;};
+/** The topic and partition come first: neither holds a space (validTopic), so the group after them is the rest. */
+function groupOffsetIdentity(group: string, topic: string, partition: i64): string {
+    return `${topic} ${partition} ${group}`;
+}
+export function groupOffsetIn(
+    engine: Engine, tx: mut Tx, tenant: string, group: string, topic: string, partition: i64,
+    backing: mut Catalog.Backing
+): Option<GroupOffset> throws DbError {
+    const identity = groupOffsetIdentity(group, topic, partition);
+    const found = Catalog.loadIn(engine, tx, tenant, GROUP_OFFSET_KIND, identity, backing);
+    if (found === undefined) { return undefined; }
+    const record = found;
+    const raw = base64Decode(record.payload);
+    if (raw === undefined) { throw dbError({ kind: "corrupt" }, "invalid group offset encoding"); }
+    const body = Codec.unseal(raw);
+    if (body === undefined) { throw dbError({ kind: "corrupt" }, "invalid group offset checksum"); }
+    let r = Codec.reader(body);
+    const version = r.byte(); const offset = r.int64(); const metadata = r.textWithin(OFFSET_METADATA_BYTES);
+    if (version !== 1u || r.bad || !r.done()) { throw dbError({ kind: "corrupt" }, "invalid group offset"); }
+    return {offset: offset, metadata: metadata, revision: record.revision};
+}
+/** Stages OFFSET and METADATA as group GROUP's offset of partition PARTITION of TOPIC, in the transaction's Catalog. */
+export function commitGroupOffsetIn(
+    engine: Engine, tx: mut Tx, tenant: string, group: string, topic: string, partition: i64, offset: i64,
+    metadata: string, backing: mut Catalog.Backing
+): bool throws DbError {
+    if (group.byteLength < 1 || group.byteLength > GROUP_BYTES || !validTopic(topic) || partition < 0) {
+        throw dbError({ kind: "invalid" }, "invalid Kafka group offset identity");
+    }
+    if (metadata.byteLength > OFFSET_METADATA_BYTES) {
+        throw dbError({ kind: "kafka", number: 12 }, "offset metadata is too large");
+    }
+    const prior = groupOffsetIn(engine, tx, tenant, group, topic, partition, backing);
+    let revision: i64 = 0; if (prior !== undefined) { revision = prior.revision; }
+    let payload = b"";
+    payload.push(1u);
+    Codec.writeInt(payload, offset);
+    Codec.writeText(payload, metadata);
+    Codec.seal(payload);
+    Catalog.storeIn(
+        engine,
+        tx,
+        tenant,
+        GROUP_OFFSET_KIND,
+        groupOffsetIdentity(group, topic, partition),
+        revision,
+        base64Encode(payload),
+        backing
+    );
+    return true;
+}
+const GROUP_KIND = "kafka.group";
+/** Group GROUP's last generation, and whether its leader gave that generation's assignments; 0 and false for a group
+ * that has had none. Its members are the coordinator's, in memory (group.vok): a restart makes them join again, and
+ * the generation goes on from here. */
+export type GroupGeneration = {generation: i64; assigned: bool; revision: i64;};
+export function groupGenerationIn(
+    engine: Engine, tx: mut Tx, tenant: string, group: string, backing: mut Catalog.Backing
+): GroupGeneration throws DbError {
+    const found = Catalog.loadIn(engine, tx, tenant, GROUP_KIND, group, backing);
+    if (found === undefined) { return {generation: 0, assigned: false, revision: 0}; }
+    const record = found;
+    const raw = base64Decode(record.payload);
+    if (raw === undefined) { throw dbError({ kind: "corrupt" }, "invalid group encoding"); }
+    const body = Codec.unseal(raw);
+    if (body === undefined) { throw dbError({ kind: "corrupt" }, "invalid group checksum"); }
+    let r = Codec.reader(body);
+    const version = r.byte(); const generation = r.int64(); const assigned = r.byte();
+    if (version !== 1u || r.bad || !r.done() || generation < 0 || assigned > 1u) {
+        throw dbError({ kind: "corrupt" }, "invalid group");
+    }
+    return {generation: generation, assigned: assigned === 1u, revision: record.revision};
+}
+/** Stages GENERATION of group GROUP, and whether its assignments were given, in the transaction's Catalog. Its commit
+ * also wakes the members whose JoinGroup or SyncGroup waits for it (a parked Kafka request runs again at a commit). */
+export function storeGroupIn(
+    engine: Engine, tx: mut Tx, tenant: string, group: string, generation: i64, assigned: bool,
+    backing: mut Catalog.Backing
+): bool throws DbError {
+    if (group.byteLength < 1 || group.byteLength > GROUP_BYTES || generation < 0) {
+        throw dbError({ kind: "invalid" }, "invalid Kafka group");
+    }
+    const prior = groupGenerationIn(engine, tx, tenant, group, backing);
+    let payload = b"";
+    payload.push(1u);
+    Codec.writeInt(payload, generation);
+    payload.push(assigned ? 1u : 0u);
+    Codec.seal(payload);
+    Catalog.storeIn(engine, tx, tenant, GROUP_KIND, group, prior.revision, base64Encode(payload), backing);
+    return true;
+}
+export type ProducerBinding = {identity: string; epoch: i64; revision: i64;};
+/** A transactional PID cannot bypass its coordinator through ordinary Produce. */
+export function producerBindingIn(
+    engine: Engine, tx: mut Tx, tenant: string, id: i64, backing: mut Catalog.Backing
+): Option<ProducerBinding> throws DbError {
+    if (id < 1) { throw dbError({ kind: "invalid" }, "invalid producer ID"); }
+    const found = Catalog.loadIn(engine, tx, tenant, PRODUCER_BINDING_KIND, `${id}`, backing);
+    if (found === undefined) { return undefined; }
+    const record = found;
+    const raw = base64Decode(record.payload);
+    if (raw === undefined || raw.length > 8192) {
+        throw dbError({ kind: "corrupt" }, "invalid producer binding encoding");
+    }
+    const body = Codec.unseal(raw);
+    if (body === undefined) { throw dbError({ kind: "corrupt" }, "invalid producer binding checksum"); }
+    let r = Codec.reader(body);
+    const version = r.byte();
+    const identity = r.text();
+    const epoch = r.int64();
+    if (
+        version !== 1u
+            || r.bad
+            || !r.done()
+            || !validIdentity(tenant, "kafka.transaction", identity)
+            || epoch < 0
+            || epoch > 32767
+    ) {
+        throw dbError({ kind: "corrupt" }, "invalid transactional producer binding");
+    }
+    return {identity: identity, epoch: epoch, revision: record.revision};
+}
+/** Trusted coordinator stages epoch fencing beside its own Catalog state. */
+export function bindProducerIn(
+    engine: Engine, tx: mut Tx, tenant: string, id: i64, identity: string, epoch: i64, backing: mut Catalog.Backing
+): bool throws DbError {
+    if (id < 1 || epoch < 0 || epoch > 32767 || !validIdentity(tenant, "kafka.transaction", identity)) {
+        throw dbError({ kind: "invalid" }, "invalid transactional producer binding");
+    }
+    const prior = producerBindingIn(engine, tx, tenant, id, backing);
+    let revision: i64 = 0;
+    if (prior !== undefined) {
+        const old = prior;
+        if (old.identity !== identity || old.epoch === 32767 || epoch !== old.epoch + 1) {
+            throw dbError({ kind: "kafka", number: 47 }, "producer binding identity or epoch is fenced");
+        }
+        revision = old.revision;
+    } else if (epoch !== 0) {
+        throw dbError({ kind: "kafka", number: 47 }, "new transactional producer starts at epoch zero");
+    }
+    let payload = b"";
+    payload.push(1u);
+    Codec.writeText(payload, identity);
+    Codec.writeInt(payload, epoch);
+    Codec.seal(payload);
+    Catalog.storeIn(
+        engine, tx, tenant, PRODUCER_BINDING_KIND, `${id}`, revision, base64Encode(payload), backing
+    );
+    return true;
+}
+/** IDs are tenant-scoped and allocated by the same durable receipt/CAS authority. */
+export function initProducerIn(
+    engine: Engine, tx: mut Tx, tenant: string, backing: mut Catalog.Backing
+): i64 throws DbError {
+    const before = tx.ops.length;
+    try {
+        const id = stageInitProducerIn(engine, tx, tenant, backing);
+        return id;
+    } catch (error) {
+        engine.truncate(tx, before);
+        throw error;
+    }
+}
+function stageInitProducerIn(
+    engine: Engine, tx: mut Tx, tenant: string, backing: mut Catalog.Backing
+): i64 throws DbError {
+    const prior = JournalStore.loadProducerOutcomesIn(engine, tx, tenant, PRODUCER_ALLOCATOR, backing); let id: i64 = 1;
+    if (prior !== undefined) {
+        const window = prior.window;
+        if (window.epoch !== 1 || window.capacity !== 1) {
+            throw dbError({ kind: "corrupt" }, "Kafka producer allocation receipt geometry changed");
+        }
+        const last = window.receipts[window.receipts.length - 1].sequence;
+        if (last === I64_MAX) {
+            throw dbError({ kind: "limit" }, "Kafka producer ID space exhausted");
+        }
+        id = last + 1;
+    }
+    let result = b"";
+    Codec.writeInt(result, id);
+    const accepted = JournalStore.admitProducerOutcomeIn(
+        engine, tx, tenant, PRODUCER_ALLOCATOR, 1, id, sha256(result), 1, result, backing
+    );
+    if (!accepted.accepted) { throw dbError({ kind: "conflict" }, "Kafka producer allocation raced"); }
+    return id;
+}
+/** The receipts of producer ID's batches into PARTITION of TOPIC (its sequences are per partition). */
+function producerIdentity(topic: string, partition: i64, id: i64): string {
+    return `kafka.batch.${hexEncode(sha256(utf8(recordKey(`${id}`,`partition.${partition}`,topic))))}`;
+}
+type BatchOutcome = {sequence: i64; count: i64; offset: i64;};
+function batchOutcome(data: bytes): BatchOutcome throws DbError {
+    let r = Codec.reader(data);
+    const version = r.byte();
+    const sequence = r.int64();
+    const count = r.int64();
+    const offset = r.int64();
+    if (
+        version !== 1u
+            || r.bad
+            || !r.done()
+            || count < 1
+            || count > 4096
+            || !Wire.sequenceFits(sequence, count)
+            || offset < 0
+            || offset > I64_MAX - count
+    ) {
+        throw dbError({ kind: "corrupt" }, "invalid Kafka producer outcome");
+    }
+    return {sequence: sequence, count: count, offset: offset};
+}
+function encodeBatchOutcome(sequence: i64, count: i64, offset: i64): bytes {
+    let out = b"";
+    out.push(1u);
+    Codec.writeInt(out, sequence);
+    Codec.writeInt(out, count);
+    Codec.writeInt(out, offset);
+    return out;
+}
+export type Reservation = {identity: string; turn: i64;};
+export type Produced = {offset: i64; accepted: bool;};
+/** Record sequence is Kafka's coordinate; receipt sequence counts accepted batches. */
+export function appendProducedIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    records: Vec<Wire.Record>,
+    producer: Option<Wire.ProducerBatch>,
+    backing: mut Catalog.Backing
+): i64 throws DbError {
+    if (producer === undefined) { return appendIn(engine, tx, tenant, topic, partition, records, backing); }
+    const before = tx.ops.length;
+    try {
+        const produced = stageProducedIn(engine, tx, tenant, topic, partition, records, producer, undefined, backing);
+        return produced.offset;
+    } catch (error) {
+        engine.truncate(tx, before);
+        throw error;
+    }
+}
+/** Trusted coordinator only: this stages receipt, actual offset and pending rows in one Tx. */
+export function appendReservedIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    records: Vec<Wire.Record>,
+    producer: Wire.ProducerBatch,
+    reservation: Reservation,
+    backing: mut Catalog.Backing
+): Produced throws DbError {
+    const before = tx.ops.length;
+    try {
+        const produced = stageProducedIn(engine, tx, tenant, topic, partition, records, producer, reservation, backing);
+        return produced;
+    } catch (error) {
+        engine.truncate(tx, before);
+        throw error;
+    }
+}
+function stageProducedIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    records: Vec<Wire.Record>,
+    producer: Wire.ProducerBatch,
+    reservation: Option<Reservation>,
+    backing: mut Catalog.Backing
+): Produced throws DbError {
+    if (producer.id < 1 || producer.epoch < 0 || producer.epoch > 32767) {
+        throw dbError({ kind: "kafka", number: 47 }, "invalid producer ID or epoch");
+    }
+    const binding = producerBindingIn(engine, tx, tenant, producer.id, backing);
+    let nativeEpoch: i64 = 1;
+    if (binding !== undefined) {
+        if (binding.epoch !== producer.epoch) {
+            throw dbError({ kind: "kafka", number: 47 }, "transactional producer epoch is fenced");
+        }
+        if (reservation === undefined) {
+            throw dbError({ kind: "kafka", number: 48 }, "transactional producer requires its transaction coordinator");
+        }
+        const r = reservation;
+        if (binding.identity !== r.identity || r.turn < 1) {
+            throw dbError({ kind: "kafka", number: 48 }, "transactional producer identity or turn differs");
+        }
+        nativeEpoch = producer.epoch + 1;
+    } else if (reservation !== undefined || producer.epoch !== 0) {
+        throw dbError({ kind: "kafka", number: 47 }, "producer epoch or transactional binding is absent");
+    }
+    if (
+        producer.id < 1
+            || records.length < 1
+            || records.length > 4096
+            || !Wire.sequenceFits(producer.sequence, records.length)
+    ) {
+        throw dbError({ kind: "kafka", number: 45 }, "invalid record sequence or unsupported sequence wrap");
+    }
+    const ids = JournalStore.loadProducerOutcomesIn(engine, tx, tenant, PRODUCER_ALLOCATOR, backing);
+    if (ids === undefined) {
+        throw dbError({ kind: "kafka", number: 59 }, "producer ID was not allocated in this tenant");
+    }
+    const allocation = ids.window;
+    if (allocation.epoch !== 1 || allocation.capacity !== 1) {
+        throw dbError({ kind: "corrupt" }, "invalid Kafka producer allocation");
+    }
+    if (producer.id > allocation.receipts[allocation.receipts.length - 1].sequence) {
+        throw dbError({ kind: "kafka", number: 59 }, "unknown producer ID");
+    }
+    const topicState = loadIn(engine, tx, tenant, topic, partition, backing);
+    const identity = producerIdentity(topic, partition, producer.id);
+    const found = JournalStore.loadProducerOutcomesIn(engine, tx, tenant, identity, backing);
+    let receiptSequence: i64 = 1;
+    let raw = b"";
+    try {
+        if (reservation !== undefined) { raw = Wire.transactionalBatch(0, records, Wire.MAX_REQUEST, producer); }
+        else { raw = Wire.modernProducerBatch(0, records, Wire.MAX_REQUEST, producer); }
+    } catch (error) { throw dbError({ kind: "format" }, error.message); }
+    if (reservation !== undefined) {
+        Codec.writeText(raw, reservation.identity);
+        Codec.writeInt(raw, reservation.turn);
+    }
+    const digest = sha256(raw);
+    if (found !== undefined && found.window.epoch > nativeEpoch) {
+        throw dbError({ kind: "kafka", number: 47 }, "producer epoch is fenced");
+    }
+    if (found !== undefined && found.window.epoch === nativeEpoch) {
+        const prior = found;
+        for (const i of range(0, prior.window.receipts.length)) {
+            if (prior.results[i] === undefined) {
+                throw dbError({ kind: "trimmed" }, "producer outcome missing; no fabricated retry offset");
+            }
+            const accepted = batchOutcome(prior.results[i]!);
+            if (accepted.sequence === producer.sequence) {
+                if (accepted.count !== records.length || prior.window.receipts[i].digest !== digest) {
+                    throw dbError({ kind: "kafka", number: 46 }, "accepted sequence has different records");
+                }
+                const retry = JournalStore.admitProducerOutcomeIn(
+                    engine,
+                    tx,
+                    tenant,
+                    identity,
+                    nativeEpoch,
+                    prior.window.receipts[i].sequence,
+                    digest,
+                    PRODUCER_WINDOW,
+                    prior.results[i],
+                    backing
+                );
+                if (retry.accepted) { throw dbError({ kind: "corrupt" }, "retry unexpectedly admitted"); }
+                return {offset: (batchOutcome(retry.result!)).offset, accepted: false};
+            }
+        }
+        const lastIndex = prior.window.receipts.length - 1;
+        const last = batchOutcome(prior.results[lastIndex]!);
+        if (producer.sequence !== last.sequence + last.count) {
+            throw dbError({ kind: "kafka", number: 45 }, "record sequence gap or expired retry; no implicit replay");
+        }
+        if (prior.window.receipts[lastIndex].sequence === I64_MAX) {
+            throw dbError({ kind: "limit" }, "producer batch sequence exhausted");
+        }
+        receiptSequence = prior.window.receipts[lastIndex].sequence + 1;
+    } else if (producer.sequence !== 0) {
+        throw dbError({ kind: "kafka", number: 45 }, "new producer partition starts at sequence zero");
+    }
+    const outcome = encodeBatchOutcome(producer.sequence, records.length, topicState.next);
+    const accepted = JournalStore.admitProducerOutcomeIn(
+        engine, tx, tenant, identity, nativeEpoch, receiptSequence, digest, PRODUCER_WINDOW, outcome, backing
+    );
+    if (!accepted.accepted) {
+        throw dbError({ kind: "conflict" }, "new Kafka batch raced with another writer");
+    }
+    let offset: i64 = 0;
+    if (reservation !== undefined) {
+        offset = appendPendingIn(engine, tx, tenant, topic, partition, records, producer, reservation, backing);
+    } else {
+        offset = appendIn(engine, tx, tenant, topic, partition, records, backing);
+    }
+    return {offset: offset, accepted: true};
+}
+export type Pending = {id: i64; epoch: i64; turn: i64; first: i64; identity: bytes;};
+/** A topic: its name, its partitions' count (the one place it is kept) and its record's revision. */
+export type Topic = {name: string; partitions: i64; revision: i64;};
+/** A partition's log: its topic and number, its next offset, its record's revision and the open transactions' first
+ * offsets (pending). */
+export type Partition = {topic: string; partition: i64; next: i64; revision: i64; pending: Vec<Pending>;};
+/** The most partitions of a topic: each is a table of its own. */
+export const MAX_PARTITIONS: i64 = 1024;
+/** The topic and the number: a topic holds no space (validTopic). */
+function partitionIdentity(topic: string, partition: i64): string { return `${topic} ${partition}`; }
+export function tableName(tenant: string, topic: string, partition: i64): string {
+    const key = recordKey(tenant, PARTITION_KIND, partitionIdentity(topic, partition));
+    return `${SYSTEM_TABLE_PREFIX}kafka_${hexEncode(sha256(utf8(key)))}`;
+}
+function validTopic(name: string): bool {
+    if (name.byteLength < 1 || name.byteLength > 249 || name === "." || name === "..") { return false; }
+    const data = utf8(name);
+    for (const c of data) {
+        if (
+            !(
+                asciiAlpha(c)
+                    || asciiDigit(c)
+                    || c === 46u
+                    || c === 95u
+                    || c === 45u
+            )
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+function encodeTopic(name: string, partitions: i64): string {
+    let out = b"";
+    out.push(TOPIC_FORMAT);
+    Codec.writeText(out, name);
+    Codec.writeInt(out, partitions);
+    Codec.seal(out);
+    return base64Encode(out);
+}
+function encodePartition(topic: string, partition: i64, next: i64, pending: Vec<Pending>): string {
+    let out = b"";
+    out.push(PARTITION_FORMAT);
+    Codec.writeText(out, topic);
+    Codec.writeInt(out, partition);
+    Codec.writeInt(out, next);
+    Codec.writeInt(out, pending.length);
+    for (const p of pending) {
+        for (const n of [p.id, p.epoch, p.turn, p.first]) { Codec.writeInt(out, n); }
+        Codec.writeBlob(out, p.identity);
+    }
+    Codec.seal(out);
+    return base64Encode(out);
+}
+/** The sealed body of a Catalog record's payload. */
+function sealedBody(payload: string, what: string): bytes throws DbError {
+    const data = base64Decode(payload);
+    if (data === undefined) { throw dbError({ kind: "corrupt" }, `invalid ${what} encoding`); }
+    const body = Codec.unseal(data);
+    if (body === undefined) { throw dbError({ kind: "corrupt" }, `invalid ${what} checksum`); }
+    return body;
+}
+/** The most topics a tenant holds (Metadata lists them all at once). */
+const MAX_TOPICS: i64 = 4096;
+/** The names of TENANT's topics, in order. */
+export function topicNamesIn(
+    engine: Engine, tx: mut Tx, tenant: string, backing: mut Catalog.Backing
+): Vec<string> throws DbError {
+    let out: Vec<string> = [];
+    for (const record of Catalog.listIn(engine, tx, tenant, TOPIC_KIND, MAX_TOPICS, backing)) {
+        out.push(record.identity);
+    }
+    return out;
+}
+/** Topic NAME of TENANT. */
+export function topicIn(
+    engine: Engine, tx: mut Tx, tenant: string, name: string, backing: mut Catalog.Backing
+): Topic throws DbError {
+    if (!validIdentity(tenant, TOPIC_KIND, name) || !validTopic(name)) {
+        throw dbError({ kind: "invalid" }, "invalid Kafka topic name");
+    }
+    const found = Catalog.loadIn(engine, tx, tenant, TOPIC_KIND, name, backing);
+    if (found === undefined) { throw dbError({ kind: "missing" }, "Kafka topic is not configured"); }
+    let r = Codec.reader(sealedBody(found.payload, "topic metadata"));
+    const version = r.byte(); const identity = r.text(); const partitions = r.int64();
+    if (
+        version !== TOPIC_FORMAT || r.bad || !r.done() || identity !== name || partitions < 1
+            || partitions > MAX_PARTITIONS
+    ) {
+        throw dbError({ kind: "corrupt" }, "invalid topic metadata");
+    }
+    return {name: name, partitions: partitions, revision: found.revision};
+}
+function partitionIn(
+    engine: Engine, tx: mut Tx, tenant: string, topic: string, partition: i64, backing: mut Catalog.Backing
+): Partition throws DbError {
+    const t = topicIn(engine, tx, tenant, topic, backing);
+    if (partition < 0 || partition >= t.partitions) {
+        throw dbError({ kind: "missing" }, "Kafka topic has no such partition");
+    }
+    nativeOwnership(engine, tx, tenant, topic, partition);
+    const identity = partitionIdentity(topic, partition);
+    const found = Catalog.loadIn(engine, tx, tenant, PARTITION_KIND, identity, backing);
+    if (found === undefined) { throw dbError({ kind: "corrupt" }, "Kafka partition metadata is missing"); }
+    let r = Codec.reader(sealedBody(found.payload, "partition metadata"));
+    const version = r.byte(); const named = r.text(); const number = r.int64(); const next = r.int64();
+    if (version !== PARTITION_FORMAT || named !== topic || number !== partition || next < 0) {
+        throw dbError({ kind: "corrupt" }, "invalid partition metadata");
+    }
+    const count = r.int64();
+    if (count < 0 || count > 256) { throw dbError({ kind: "corrupt" }, "invalid bounded transaction frontier"); }
+    let pending: Vec<Pending> = [];
+    for (const i of range(0, count)) {
+        const p: Pending = {
+            id: r.int64(), epoch: r.int64(), turn: r.int64(), first: r.int64(), identity: r.blobWithin(32)
+        };
+        if (
+            r.bad
+                || p.id < 1
+                || p.epoch < 0
+                || p.epoch > 32767
+                || p.turn < 1
+                || p.first < 0
+                || p.first >= next
+                || p.identity.length !== 32
+        ) {
+            throw dbError({ kind: "corrupt" }, "invalid pending transaction frontier");
+        }
+        for (const prior of pending) {
+            if (prior.id === p.id) { throw dbError({ kind: "corrupt" }, "duplicate pending transactional producer"); }
+        }
+        pending.push(p);
+    }
+    if (r.bad || !r.done()) { throw dbError({ kind: "corrupt" }, "invalid partition metadata"); }
+    return {topic: topic, partition: partition, next: next, revision: found.revision, pending: pending};
+}
+/** Stages P's log as NEXT and PENDING. */
+function storePartitionIn(
+    engine: Engine, tx: mut Tx, tenant: string, p: Partition, next: i64, pending: Vec<Pending>,
+    backing: mut Catalog.Backing
+): bool throws DbError {
+    Catalog.storeIn(
+        engine, tx, tenant, PARTITION_KIND, partitionIdentity(p.topic, p.partition), p.revision,
+        encodePartition(p.topic, p.partition, next, pending), backing
+    );
+    return true;
+}
+function schema(table: string): Schema {
+    const ty: Type = { kind: "blob" }; const declared = "BYTEA"; const fill: Value = { kind: "blob", v: b"" };
+    let out: Schema = {
+        name: table,
+        columns: [
+            {
+                name: "offset",
+                ty: { kind: "int" },
+                nullable: false,
+                declared: "BIGINT",
+                default: "",
+                fill: { kind: "int", v: 0 }
+            },
+            {name: "key", ty: ty, nullable: true, declared: declared, default: "", fill: { kind: "null" }},
+            {name: "value", ty: ty, nullable: true, declared: declared, default: "", fill: { kind: "null" }},
+            {
+                name: "timestamp",
+                ty: { kind: "int" },
+                nullable: false,
+                declared: "BIGINT",
+                default: "",
+                fill: { kind: "int", v: 0 }
+            },
+            {name: "headers", ty: ty, nullable: false, declared: declared, default: "", fill: fill},
+            {name: "batch", ty: ty, nullable: false, declared: declared, default: "", fill: fill}
+        ],
+        keys: [0],
+        indexes: [{name: OFFSET_INDEX, columns: [0], unique: false, method: "btree", options: ""}]
+    };
+    return out;
+}
+function requireSchema(engine: Engine, tx: Tx, table: string): bool throws DbError {
+    const expected = schema(table);
+    const found = engine.schemaIn(tx, expected.name);
+    if (found === undefined) { throw dbError({ kind: "corrupt" }, "Kafka native table is missing"); }
+    const actual = found;
+    if (
+        actual.keys !== expected.keys
+            || actual.indexes !== expected.indexes
+            || actual.columns.length !== expected.columns.length
+    ) {
+        throw dbError({ kind: "corrupt" }, "Kafka native schema differs");
+    }
+    for (const i of range(0, expected.columns.length)) {
+        const a = actual.columns[i];
+        const b = expected.columns[i];
+        if (
+            a.name !== b.name
+                || a.ty !== b.ty
+                || a.nullable !== b.nullable
+                || a.declared !== b.declared
+                || a.default !== b.default
+                || a.fill !== b.fill
+        ) {
+            throw dbError({ kind: "corrupt" }, "Kafka native column differs");
+        }
+    }
+    return true;
+}
+/** PARTITION of topic TOPIC: its log's metadata, once its table is as the store made it. */
+export function loadIn(
+    engine: Engine, tx: mut Tx, tenant: string, topic: string, partition: i64, backing: mut Catalog.Backing
+): Partition throws DbError {
+    const p = partitionIn(engine, tx, tenant, topic, partition, backing);
+    requireSchema(engine, tx, tableName(tenant, topic, partition));
+    return p;
+}
+/** Creates topic NAME with PARTITIONS logs: false when it exists, which keeps its partitions. Trusted startup creates a
+ * configured topic, and CreateTopics others; Produce and Fetch never create one. */
+export function createIn(
+    engine: Engine, tx: mut Tx, tenant: string, name: string, partitions: i64, backing: mut Catalog.Backing
+): bool throws DbError {
+    if (!validIdentity(tenant, TOPIC_KIND, name) || !validTopic(name)) {
+        throw dbError({ kind: "invalid" }, "invalid Kafka topic");
+    }
+    if (partitions < 1 || partitions > MAX_PARTITIONS) {
+        throw dbError({ kind: "kafka", number: 37 }, "a topic has 1 to 1024 partitions");
+    }
+    Catalog.initializeIn(engine, tx, backing);
+    const found = Catalog.loadIn(engine, tx, tenant, TOPIC_KIND, name, backing);
+    if (found !== undefined) { loadIn(engine, tx, tenant, name, 0, backing); return false; }
+    if ((topicNamesIn(engine, tx, tenant, backing)).length >= MAX_TOPICS) {
+        throw dbError({ kind: "limit" }, `a tenant holds at most ${MAX_TOPICS} Kafka topics`);
+    }
+    for (const p of range(0, partitions)) {
+        nativeOwnership(engine, tx, tenant, name, p);
+        const table = tableName(tenant, name, p);
+        if (engine.schemaIn(tx, table) !== undefined) {
+            throw dbError({ kind: "invalid" }, "Kafka table exists without its canonical topic metadata");
+        }
+        backing.define(engine, tx, schema(table));
+        Catalog.storeIn(
+            engine, tx, tenant, PARTITION_KIND, partitionIdentity(name, p), 0, encodePartition(name, p, 0, []), backing
+        );
+    }
+    Catalog.storeIn(engine, tx, tenant, TOPIC_KIND, name, 0, encodeTopic(name, partitions), backing);
+    return true;
+}
+function nativeOwnership(
+    engine: Engine, tx: mut Tx, tenant: string, topic: string, partition: i64
+): bool throws DbError {
+    const table = tableName(tenant, topic, partition);
+    if (engine.objectIn(tx, "acl", table) !== undefined || engine.objectIn(tx, "policy", table) !== undefined) {
+        throw dbError({ kind: "permission" }, "native Kafka records must have no SQL owner, grants or policies");
+    }
+    return true;
+}
+function stored(value: Option<bytes>): Value {
+    const b = value;
+    if (b === undefined) { return { kind: "null" }; } else { return { kind: "blob", v: b }; }
+}
+function decoded(value: Value): Option<bytes> throws DbError {
+    if (value.isNull()) { return undefined; }
+    if (value.kind === "blob") { const b = value.v; return b; }
+    throw dbError({ kind: "corrupt" }, "invalid Kafka row binary representation");
+}
+function recordOf(row: Vec<Value>, offset: i64): Wire.Record throws DbError {
+    if (row.length !== 6 || row[0] !== ({ kind: "int", v: offset } satisfies Value)) {
+        throw dbError({ kind: "corrupt" }, "invalid Kafka native row");
+    }
+    let timestamp: i64 = -1;
+    const cell = row[3];
+    if (cell.kind === "int") { timestamp = cell.v; }
+    if (timestamp < 0) { throw dbError({ kind: "corrupt" }, "invalid native timestamp"); }
+    const encoded = decoded(row[4]);
+    if (encoded === undefined) { throw dbError({ kind: "corrupt" }, "missing native headers"); }
+    let h: Vec<Wire.Header> = [];
+    try {
+        const headers = Wire.headers(encoded);
+        h = headers;
+    } catch (e) {
+        throw dbError({ kind: "corrupt" }, e.message);
+    }
+    return {key: decoded(row[1]), value: decoded(row[2]), timestamp: timestamp, headers: h};
+}
+/** The row of RECORD at OFFSET, with BATCH, its transactional batch (encodeNativeBatch), or empty. */
+function rowOf(offset: i64, record: Wire.Record, batch: bytes): Vec<Value> {
+    return [
+        { kind: "int", v: offset },
+        stored(record.key),
+        stored(record.value),
+        { kind: "int", v: record.timestamp },
+        { kind: "blob", v: Wire.headerBytes(record.headers) },
+        { kind: "blob", v: batch }
+    ];
+}
+export function appendIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    records: Vec<Wire.Record>,
+    backing: mut Catalog.Backing
+): i64 throws DbError {
+    const t = loadIn(engine, tx, tenant, topic, partition, backing);
+    if (records.length > 4096 || t.next > I64_MAX - records.length) {
+        throw dbError({ kind: "limit" }, "Kafka topic offset exhausted");
+    }
+    for (const i of range(0, records.length)) {
+        backing.put(engine, tx, tableName(tenant, topic, partition), rowOf(t.next + i, records[i], b""));
+    }
+    storePartitionIn(engine, tx, tenant, t, t.next + records.length, t.pending, backing);
+    return t.next;
+}
+export type NativeBatch = {
+    id: i64;
+    epoch: i64;
+    sequence: i64;
+    first: i64;
+    count: i64;
+    ordinal: i64;
+    turn: i64;
+    decision: i64;
+    transactionFirst: i64;
+    identity: bytes;
+    marker: Option<Wire.TransactionMarker>;
+};
+function encodeNativeBatch(m: NativeBatch): bytes {
+    let out = b"";
+    out.push(1u);
+    for (const n of [m.id, m.epoch, m.sequence, m.first, m.count, m.ordinal, m.turn, m.decision, m.transactionFirst]) {
+        Codec.writeInt(out, n);
+    }
+    Codec.writeBlob(out, m.identity);
+    out.push(0u);
+    if (m.marker !== undefined) {
+        out[out.length - 1] = 1u;
+        Codec.writeInt(out, m.marker!.coordinatorEpoch);
+        out.push(0u);
+        if (m.marker!.committed) { out[out.length - 1] = 1u; }
+    }
+    Codec.seal(out);
+    return out;
+}
+/** The batch of ROW's transactional producer, or none for a record of no transaction (an empty batch column). */
+function batchMetadata(row: Vec<Value>, offset: i64): Option<NativeBatch> throws DbError {
+    if (row.length !== 6 || row[5].binary() === undefined) {
+        throw dbError({ kind: "corrupt" }, "invalid Kafka batch metadata column");
+    }
+    const raw = row[5].binary()!;
+    if (raw.length === 0) { return undefined; }
+    if (raw.length > 128) {
+        throw dbError({ kind: "corrupt" }, "Kafka row batch metadata exceeds fixed credit");
+    }
+    const body = Codec.unseal(raw);
+    if (body === undefined) { throw dbError({ kind: "corrupt" }, "Kafka row batch checksum failed"); }
+    let r = Codec.reader(body);
+    const version = r.byte();
+    const id = r.int64();
+    const epoch = r.int64();
+    const sequence = r.int64();
+    const first = r.int64();
+    const count = r.int64();
+    const ordinal = r.int64();
+    const turn = r.int64();
+    const decision = r.int64();
+    const transactionFirst = r.int64();
+    const identity = r.blobWithin(32);
+    const control = r.byte();
+    let marker: Option<Wire.TransactionMarker> = undefined;
+    if (control === 1u) {
+        const coordinator = r.int64();
+        const committed = r.byte();
+        if (coordinator < 0 || coordinator > 2147483647 || committed > 1u) {
+            throw dbError({ kind: "corrupt" }, "invalid native transaction marker");
+        }
+        marker = {committed: committed === 1u, coordinatorEpoch: coordinator};
+    }
+    if (
+        version !== 1u
+            || r.bad
+            || !r.done()
+            || id < 1
+            || epoch < 0
+            || epoch > 32767
+            || first < 0
+            || count < 1
+            || count > 4096
+            || ordinal < 0
+            || ordinal >= count
+            || first > I64_MAX - count
+            || offset !== first + ordinal
+            || turn < 1
+            || decision < 1
+            || decision > 3
+            || transactionFirst < 0
+            || transactionFirst > first
+            || identity.length !== 32
+            || control > 1u
+            || (control === 0u && !Wire.sequenceFits(sequence, count))
+            || (
+                control === 1u
+                    && (
+                        sequence !== -1
+                            || ordinal !== 0
+                            || count !== 1
+                            || decision === 1
+                            || marker!.committed !== (decision === 2)
+                    )
+            )
+    ) {
+        throw dbError({ kind: "corrupt" }, "invalid native Kafka batch coordinates");
+    }
+    return
+    {
+        id: id,
+        epoch: epoch,
+        sequence: sequence,
+        first: first,
+        count: count,
+        ordinal: ordinal,
+        turn: turn,
+        decision: decision,
+        transactionFirst: transactionFirst,
+        identity: identity,
+        marker: marker
+    }
+    ;
+}
+export function lastStableOffset(topic: Partition): i64 {
+    let stable = topic.next;
+    for (const p of topic.pending) { if (p.first < stable) { stable = p.first; } }
+    return stable;
+}
+/** offsetForTimeIn's pass over SCAN's blocks of offsets and timestamps. */
+function firstAtOrAfter(
+    engine: Engine, tx: Tx, scan: mut StoredTxScan, owner: mut StorageContext, at: i64, end: i64
+): Option<Wire.OffsetFound> throws DbError {
+    let found: Option<Wire.OffsetFound> = undefined;
+    const context: ResourceContext = { kind: "scoped", scope: owner.scope };
+    while (true) {
+        const page = engine.nextTxBlockWithContext(tx, scan, owner, 4096, 4096, 262144);
+        if (page.block !== undefined) {
+            let block = page.block!;
+            const offsets = block.columns[0]; const times = block.columns[1];
+            let ints = false;
+            if (offsets.kind === "int") {
+                if (times.kind === "int") {
+                    ints = true;
+                    for (const row of range(0, block.n)) {
+                        const offset = offsets.values[row]; const time = times.values[row];
+                        if (time >= at && offset < end && (found === undefined || offset < found.offset)) {
+                            found = {offset: offset, timestamp: time};
+                        }
+                    }
+                }
+            }
+            block.closeContext(context).mapErr(ioFault);
+            if (!ints) { throw dbError({ kind: "corrupt" }, "Kafka offsets and timestamps are not integers"); }
+        }
+        if (page.done) { return found; }
+    }
+}
+/** The first record of PARTITION of TOPIC below END, in offset order, whose timestamp is at or after AT (ListOffsets by
+ * time): its offset and timestamp, or none. A producer sets the timestamps, so they need not grow with the offsets, and
+ * a log keeps no time index: one pass reads the offset and timestamp columns of every row, in blocks. */
+export function offsetForTimeIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    at: i64,
+    end: i64,
+    backing: mut Catalog.Backing
+): Option<Wire.OffsetFound> throws DbError {
+    const name = tableName(tenant, topic, partition);
+    let found: Option<Wire.OffsetFound> = undefined;
+    match (backing) {
+        Catalog.Backing.native(storage, rowBytes, lease) => {
+            let owner = storage;
+            let scan = engine.scanTxColumnsWithContext(tx, name, owner, [0, 3]);
+            let failure: Option<DbError> = undefined;
+            try { found = firstAtOrAfter(engine, tx, scan, owner, at, end); } catch (error) { failure = error; }
+            try { scan.close(owner); } catch (error) {
+                failure = failure === undefined ? error : withCleanup(failure, error.message);
+            }
+            backing = { kind: "native", storage: owner, rowBytes, lease };
+            if (failure !== undefined) { throw failure; }
+        }
+    }
+    return found;
+}
+function appendPendingIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    records: Vec<Wire.Record>,
+    producer: Wire.ProducerBatch,
+    reservation: Reservation,
+    backing: mut Catalog.Backing
+): i64 throws DbError {
+    let t = loadIn(engine, tx, tenant, topic, partition, backing);
+    if (
+        records.length < 1 || records.length > 4096 || t.next > I64_MAX - records.length
+    ) {
+        throw dbError({ kind: "limit" }, "transactional topic/offset admission failed");
+    }
+    const digest = sha256(utf8(reservation.identity));
+    let found = false;
+    let transactionFirst = t.next;
+    for (const p of t.pending) {
+        if (p.id === producer.id) {
+            if (p.epoch !== producer.epoch || p.turn !== reservation.turn || p.identity !== digest) {
+                throw dbError(
+                    { kind: "kafka", number: 48 }, "previous transaction must finish before another reservation"
+                );
+            }
+            found = true;
+            transactionFirst = p.first;
+        }
+    }
+    if (!found) {
+        if (t.pending.length === 256) {
+            throw dbError({ kind: "limit" }, "topic supports at most 256 pending transactions");
+        }
+        t.pending.push(
+            {id: producer.id, epoch: producer.epoch, turn: reservation.turn, first: t.next, identity: digest}
+        );
+    }
+    for (const i of range(0, records.length)) {
+        const metadata: NativeBatch = {
+            id: producer.id,
+            epoch: producer.epoch,
+            sequence: producer.sequence,
+            first: t.next,
+            count: records.length,
+            ordinal: i,
+            turn: reservation.turn,
+            decision: 1,
+            transactionFirst: transactionFirst,
+            identity: digest,
+            marker: undefined
+        };
+        backing.put(
+            engine, tx, tableName(tenant, topic, partition), rowOf(t.next + i, records[i], encodeNativeBatch(metadata))
+        );
+    }
+    storePartitionIn(engine, tx, tenant, t, t.next + records.length, t.pending, backing);
+    return t.next;
+}
+/** Trusted coordinator preflights the entire known batch before changing any decision row. */
+export function resolveReservedBatchIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    producer: Wire.ProducerBatch,
+    reservation: Reservation,
+    first: i64,
+    count: i64,
+    commit: bool,
+    maxBytes: i64,
+    backing: mut Catalog.Backing
+): bool throws DbError {
+    const before = tx.ops.length;
+    try {
+        const changed = stageResolveReservedIn(
+            engine, tx, tenant, topic, partition, producer, reservation, first, count, commit, maxBytes, backing
+        ); return changed;
+    } catch (error) { engine.truncate(tx, before); throw error; }
+}
+function stageResolveReservedIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    producer: Wire.ProducerBatch,
+    reservation: Reservation,
+    first: i64,
+    count: i64,
+    commit: bool,
+    maxBytes: i64,
+    backing: mut Catalog.Backing
+): bool throws DbError {
+    const t = loadIn(engine, tx, tenant, topic, partition, backing);
+    if (
+        first < 0
+            || count < 1
+            || count > 4096
+            || first > t.next - count
+            || maxBytes < 128
+            || maxBytes > 2097152
+    ) {
+        throw dbError({ kind: "invalid" }, "invalid bounded reserved batch resolution");
+    }
+    const digest = sha256(utf8(reservation.identity));
+    let decision: i64 = 3;
+    if (commit) { decision = 2; }
+    let rows: Vec<Vec<Value>> = [];
+    let work: i64 = 0;
+    let changed = false;
+    for (const i of range(0, count)) {
+        const key: Value = { kind: "int", v: first + i };
+        tx.checks.push({ kind: "key", table: tableName(tenant, topic, partition), key });
+        const found = backing.row(engine, tx, tableName(tenant, topic, partition), key);
+        if (found === undefined) {
+            throw dbError({ kind: "corrupt" }, "reserved transaction row is missing");
+        }
+        let row = found;
+        const meta = batchMetadata(row, first + i);
+        if (meta === undefined) {
+            throw dbError({ kind: "corrupt" }, "reserved transaction row metadata is missing");
+        }
+        let m = meta;
+        if (
+            m.id !== producer.id
+                || m.epoch !== producer.epoch
+                || m.sequence !== producer.sequence
+                || m.first !== first
+                || m.count !== count
+                || m.ordinal !== i
+                || m.turn !== reservation.turn
+                || m.identity !== digest
+                || m.marker !== undefined
+                || (m.decision !== 1 && m.decision !== decision)
+        ) {
+            throw dbError({ kind: "kafka", number: 48 }, "reserved batch identity or terminal decision changed");
+        }
+        let cost: i64 = 128;
+        for (const v of row) {
+            if (v.binary() !== undefined) {
+                const bytes = v.binary()!;
+                if (bytes.length > maxBytes - cost) {
+                    throw dbError({ kind: "limit" }, "reserved batch resolution byte credit exceeded");
+                }
+                cost += bytes.length;
+            }
+        }
+        if (cost > maxBytes - work) {
+            throw dbError({ kind: "limit" }, "reserved batch resolution byte credit exceeded");
+        }
+        work += cost;
+        if (m.decision !== decision) {
+            changed = true;
+            m.decision = decision;
+            row[5] = { kind: "blob", v: encodeNativeBatch(m) };
+        }
+        rows.push(row);
+    }
+    if (changed) { for (const row of rows) { backing.put(engine, tx, tableName(tenant, topic, partition), row); } }
+    return changed;
+}
+/** Caller resolves every bounded descriptor first; marker and frontier removal share its Tx. */
+export function finishReservedTopicIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    id: i64,
+    epoch: i64,
+    reservation: Reservation,
+    commit: bool,
+    now: i64,
+    backing: mut Catalog.Backing
+): i64 throws DbError {
+    const before = tx.ops.length;
+    try {
+        const offset = stageFinishReservedTopicIn(
+            engine, tx, tenant, topic, partition, id, epoch, reservation, commit, now, backing
+        ); return offset;
+    } catch (error) { engine.truncate(tx, before); throw error; }
+}
+function stageFinishReservedTopicIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    id: i64,
+    epoch: i64,
+    reservation: Reservation,
+    commit: bool,
+    now: i64,
+    backing: mut Catalog.Backing
+): i64 throws DbError {
+    const t = loadIn(engine, tx, tenant, topic, partition, backing);
+    if (t.next === I64_MAX || now < 0) {
+        throw dbError({ kind: "invalid" }, "invalid transactional marker topic/offset/timestamp");
+    }
+    let pending: Vec<Pending> = [];
+    let found = false;
+    let transactionFirst: i64 = 0;
+    const digest = sha256(utf8(reservation.identity));
+    for (const p of t.pending) {
+        if (p.id === id) {
+            if (p.epoch !== epoch || p.turn !== reservation.turn || p.identity !== digest) {
+                throw dbError({ kind: "kafka", number: 48 }, "transaction frontier belongs to another epoch/turn");
+            }
+            found = true;
+            transactionFirst = p.first;
+        } else {
+            pending.push(p);
+        }
+    }
+    if (!found) { throw dbError({ kind: "kafka", number: 48 }, "transaction has no pending topic frontier"); }
+    let marker: Wire.TransactionMarker = {committed: commit, coordinatorEpoch: 0};
+    let record: Wire.Record = {key: undefined, value: undefined, timestamp: 0, headers: []};
+    try {
+        const value = Wire.controlRecord(now, marker);
+        record = value;
+    } catch (error) {
+        throw dbError({ kind: "format" }, error.message);
+    }
+    let decision: i64 = 3;
+    if (commit) { decision = 2; }
+    const metadata: NativeBatch = {
+        id: id,
+        epoch: epoch,
+        sequence: -1,
+        first: t.next,
+        count: 1,
+        ordinal: 0,
+        turn: reservation.turn,
+        decision: decision,
+        transactionFirst: transactionFirst,
+        identity: digest,
+        marker: marker
+    };
+    backing.put(
+        engine, tx, tableName(tenant, topic, partition), rowOf(t.next, record, encodeNativeBatch(metadata))
+    );
+    storePartitionIn(engine, tx, tenant, t, t.next + 1, pending, backing);
+    return t.next;
+}
+type IndexedRows = | {kind: "native"; cursor: StoredTxIndexScan;};
+function indexedRowsIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    start: i64,
+    end: i64,
+    backing: mut Catalog.Backing
+): IndexedRows throws DbError {
+    const name = tableName(tenant, topic, partition);
+    const bounds = [span(orderValues([Value.int(start)]), orderValues([Value.int(end)]))];
+    match (backing) {
+        Catalog.Backing.native(storage, rowBytes, lease) => {
+            let owner = storage; const shape = engine.schemaIn(tx, name)!; let columns: Vec<i64> = [];
+            for (const column of range(0, shape.columns.length)) { columns.push(column); }
+            try {
+                return IndexedRows.native(engine.scanTxIndexWithContext(
+                    tx, name, OFFSET_INDEX, owner, columns, bounds, false, 256, 262144 + 8 * rowBytes
+                ));
+            } finally { backing = Catalog.Backing.native(owner, rowBytes, lease); }
+        }
+    }
+}
+function indexedRowIn(
+    engine: Engine, tx: mut Tx, name: string, rows: mut IndexedRows, offset: i64, backing: mut Catalog.Backing
+): Vec<Value> throws DbError {
+    const key = Value.int(offset);
+    match (rows) {
+        IndexedRows.native(cursor) => {
+            match (backing) {
+                Catalog.Backing.native(storage, rowBytes, lease) => {
+                    let owner = storage; let scan = cursor; let work = 0;
+                    while (work < 4096) {
+                        let polled: Option<StoredTxPoll> = undefined;
+                        try { polled = engine.nextTxIndexWithContext(tx, scan, owner, 256, rowBytes, 1); } finally {
+                            rows = IndexedRows.native(scan);
+                            backing = Catalog.Backing.native(owner, rowBytes, lease);
+                        }
+                        let page = polled!;
+                        work += page.scanned;
+                        if (page.rows.length > 0) {
+                            const values = page.rows[0].values;
+                            page.closeContext(ResourceContext.scoped(owner.scope));
+                            if (values.length === 0 || values[0] !== key) {
+                                throw dbError(
+                                    ErrorKind.offset(), "requested Kafka offset was reclaimed; no silent skipping"
+                                );
+                            }
+                            engine.readKey(tx, name, key); return values;
+                        }
+                        if (page.done) {
+                            throw dbError(
+                                ErrorKind.offset(), "requested Kafka offset was reclaimed; no silent skipping"
+                            );
+                        }
+                        if (page.scanned === 0) {
+                            throw dbError(ErrorKind.corrupt(), "Kafka offset cursor made no progress");
+                        }
+                    }
+                    throw dbError(ErrorKind.limit(), "Kafka offset lookup exceeds its examined-version credit");
+                }
+            }
+        }
+    }
+}
+function IndexedRows.close(self: mut IndexedRows, backing: mut Catalog.Backing): bool throws DbError {
+    match (self) {
+        IndexedRows.native(cursor) => {
+            switch (backing.kind) {
+                case "native": {
+                    const storage = backing.storage;
+                    let scan = cursor;
+                    let context = ResourceContext.scoped(storage.scope);
+                    try {
+                        return scan.closeContext(context);
+                    } finally {
+                        self = IndexedRows.native(scan);
+                    }
+                }
+            }
+        }
+    }
+}
+export type Aborted = {id: i64; first: i64;};
+export type VisibleFetched = {highWatermark: i64; lastStableOffset: i64; data: bytes; aborted: Vec<Aborted>;};
+/** The v4 listener and trusted callers share typed batch visibility and stable offsets. */
+export function fetchVisibleIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    topic: string,
+    partition: i64,
+    offset: i64,
+    maxBytes: i64,
+    maxRows: i64,
+    isolation: string,
+    backing: mut Catalog.Backing
+): VisibleFetched throws DbError {
+    const t = loadIn(engine, tx, tenant, topic, partition, backing);
+    if (
+        offset < 0
+            || offset > t.next
+            || maxBytes < 1
+            || maxBytes > Wire.MAX_REQUEST
+            || maxRows < 1
+            || maxRows > 4096
+            || (isolation !== "committed" && isolation !== "uncommitted")
+    ) {
+        throw
+        dbError(
+            { kind: "invalid" },
+            "typed transactional Fetch requires v3 topic and bounded offset/row/byte/isolation credit"
+        )
+        ;
+    }
+    const stable = lastStableOffset(t);
+    let end = t.next;
+    if (isolation === "committed") { end = stable; }
+    let data = b"";
+    let aborted: Vec<Aborted> = [];
+    if (offset >= end) {
+        return {highWatermark: t.next, lastStableOffset: stable, data: data, aborted: aborted};
+    }
+    const name = tableName(tenant, topic, partition);
+    const first = backing.row(engine, tx, name, { kind: "int", v: offset });
+    if (first === undefined) { throw dbError({ kind: "offset" }, "requested Kafka offset is missing"); }
+    let at = offset;
+    const initial = batchMetadata(first, offset);
+    if (initial !== undefined) { at = initial.first; }
+    let rows = indexedRowsIn(engine, tx, tenant, topic, partition, at, end, backing);
+    let fetched: Option<VisibleFetched> = undefined; let failure: Option<DbError> = undefined;
+    try {
+        fetched = fetchVisibleRowsIn(
+            engine, tx, name, rows, at, end, t.next, stable, maxBytes, maxRows, isolation, backing
+        );
+    } catch (error) { failure = error; }
+    try { rows.close(backing); } catch (error) {
+        failure = failure === undefined ? error : withCleanup(failure, error.message);
+    }
+    if (failure !== undefined) { throw failure; }
+    return fetched!;
+}
+function fetchVisibleRowsIn(
+    engine: Engine,
+    tx: mut Tx,
+    name: string,
+    rows: mut IndexedRows,
+    start: i64,
+    end: i64,
+    high: i64,
+    stable: i64,
+    maxBytes: i64,
+    maxRows: i64,
+    isolation: string,
+    backing: mut Catalog.Backing
+): VisibleFetched throws DbError {
+    let at = start; let used: i64 = 0; let data = b""; let aborted: Vec<Aborted> = [];
+    while (at < end && used < maxRows) {
+        if (maxBytes - data.length < 61) {
+            if (data.length > 0) { break; }
+            throw dbError({ kind: "limit" }, "one batch exceeds selected Fetch byte credit");
+        }
+        const row = indexedRowIn(engine, tx, name, rows, at, backing);
+        const meta = batchMetadata(row, at);
+        let count: i64 = 1;
+        let encoded = b"";
+        let info: Option<NativeBatch> = undefined;
+        if (meta !== undefined) {
+            const m = meta;
+            if (
+                m.ordinal !== 0
+                    || m.first !== at
+                    || m.count > end - at
+                    || (isolation === "committed" && m.decision === 1)
+            ) {
+                throw
+                    dbError({ kind: "corrupt" }, "transaction batch crosses its stable visibility frontier")
+                ;
+            }
+            if (m.count > maxRows - used) {
+                if (data.length === 0) {
+                    throw
+                        dbError({ kind: "limit" }, "whole transaction batch exceeds selected Fetch row credit")
+                    ;
+                }
+                break;
+            }
+            count = m.count;
+            info = meta;
+            if (m.marker !== undefined) {
+                const actual = recordOf(row, at);
+                let expected: Wire.Record = {key: undefined, value: undefined, timestamp: 0, headers: []};
+                try { expected = Wire.controlRecord(actual.timestamp, m.marker!); }
+                catch (error) { throw dbError({ kind: "corrupt" }, error.message); }
+                if (actual !== expected) {
+                    throw
+                        dbError({ kind: "corrupt" }, "stored marker payload and decision metadata disagree")
+                    ;
+                }
+                try {
+                    encoded = Wire.controlBatch(at, actual.timestamp, m.id, m.epoch, m.marker!, maxBytes - data.length);
+                } catch (error) {
+                    if (data.length > 0 && error.code === 10) { break; }
+                    throw dbError({ kind: "limit" }, error.message);
+                }
+            }
+            else {
+                let records: Vec<Wire.Record> = [];
+                let size: i64 = 61;
+                let base: i64 = 0;
+                let fits = true;
+                for (const i of range(0, count)) {
+                    let current = row;
+                    if (i > 0) { current = indexedRowIn(engine, tx, name, rows, at + i, backing); }
+                    let expected = m;
+                    expected.ordinal = i;
+                    const metadata = batchMetadata(current, at + i);
+                    if (metadata === undefined || metadata !== expected) {
+                        throw dbError({ kind: "corrupt" }, "transaction batch rows disagree");
+                    }
+                    const record = recordOf(current, at + i);
+                    if (i === 0) { base = record.timestamp; }
+                    try { size += Wire.modernRecordSize(record, base, i, maxBytes - data.length - size); }
+                    catch (error) {
+                        if (error.code !== 10) { throw dbError({ kind: "format" }, error.message); }
+                        fits = false;
+                        break;
+                    }
+                    records.push(record);
+                }
+                if (!fits) {
+                    if (data.length > 0) { break; }
+                    throw
+                        dbError({ kind: "limit" }, "whole transaction batch exceeds selected Fetch byte credit")
+                    ;
+                }
+                try {
+                    encoded = Wire.transactionalBatch(
+                        at, records, maxBytes - data.length, {id: m.id, epoch: m.epoch, sequence: m.sequence}
+                    );
+                } catch (error) { throw dbError({ kind: "format" }, error.message); }
+            }
+        } else {
+            const record = recordOf(row, at);
+            try { encoded = Wire.modernBatch(at, [record], maxBytes - data.length); }
+            catch (error) {
+                if (data.length > 0 && error.code === 10) { break; }
+                throw dbError({ kind: "limit" }, error.message);
+            }
+        }
+        if (info !== undefined && info.decision === 3 && isolation === "committed") {
+            const m = info;
+            let found = false;
+            for (const prior of aborted) {
+                if (prior.id === m.id && prior.first === m.transactionFirst) { found = true; }
+            }
+            if (!found) { aborted.push({id: m.id, first: m.transactionFirst}); }
+        }
+        data += encoded;
+        used += count;
+        at += count;
+    } return {highWatermark: high, lastStableOffset: stable, data: data, aborted: aborted};
+}

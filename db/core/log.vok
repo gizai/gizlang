@@ -1,0 +1,1798 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The log: the one durable order of committed changes. A position in it is an LSN, the
+// byte offset of a frame in the log's whole history, so it only grows. The log is a series of
+// files `log-<start LSN in hex>`; a checkpoint starts a new file and removes the files whose
+// records it covers, so no position is ever rewritten and replay is idempotent by LSN.
+//
+// A frame is `[length u32][crc u32][body]`, where crc is CRC-32C (vokfs/codec checksum) of
+// the length's bytes and the body, masked as LevelDB does so that zeros and checksums of
+// embedded frames do not verify. Length 0 is never written. A commit is durable once its frame
+// is synced. Recovery stops at the first frame that fails; it is a torn tail from a crash only
+// when no valid frame follows it in that last file, and is then cut off. Any other failure
+// (a bad frame with good ones after it, a gap between files) is corruption and is reported,
+// never silently dropped. The log does not interpret bodies: the engine encodes them. A load's run
+// file can become a log file of one group chunk (Log.adoptGroupChunks): a group may span files.
+import {IoError, osError, READ, WRITE, CREATE, INVALID_ARGUMENT, NOT_FOUND} from "vok/system";
+import {I64_MAX} from "vok/math";
+import {Disk, File} from "@vok/storage/disk";
+import * as Memory from "vok/memory";
+import {
+    checksum, checksumAppend, checksumCombine, checksumFinish, Reader, fileReader, ReadResources, fileReaderResources
+}
+from "@vok/storage/codec";
+import {writeU32LE, writeU64LE, radix, lowerHex, parseRadix} from "vok/text";
+import {Sha256} from "vok/crypto";
+import * as Task from "vok/task";
+
+/** The bytes before each log frame payload. */
+export const FRAME_HEADER: i64 = 8;
+const READ_CHUNK: i64 = 1048576;
+/** The largest frame. A load's chunk is one key run in one frame (Engine.stageFreshAdmitted), so this bounds a run: at 16 MiB,
+ * ClickBench's hits loaded as 902 runs of 11K rows, and each query paid each run's dictionaries, zones and setup (Q1 8.5 ms,
+ * 3.6 ms in runs of 131K rows; ClickBench's 42 queries 0.77 of the time). */
+export const MAX_RANGE_BYTES: i64 = 67108864;
+/** The largest body, the most its u32 length holds; a commit beyond it fails (Engine.commit). */
+export const MAX_BODY: i64 = 4294967295;
+
+/** `allocated`: the bytes of the current file written so far, zeros written ahead of `end` included (File.writeAhead).
+ * `adopted`: the current file is a run's file a group named (adoptGroupChunks), which takes no more bytes. */
+export type Log = {
+    dir: Disk;
+    file: File;
+    start: i64;
+    end: i64;
+    received: i64;
+    writer: Ref<i64>;
+    writerRevision: i64;
+    groupOwner: Option<bytes>;
+    files: Vec<i64>;
+    allocated: i64;
+    adopted: bool;
+};
+// COW aliases share a File: consume the writer revision before IO so an old copy cannot
+// overwrite a reserved tail or close the current handle after publication or rollback.
+function Log.requireWriter(self: Log): bool throws IoError {
+    if (self.writerRevision < 1 || self.writerRevision !== Memory.load(self.writer)) {
+        throw osError(-16);
+    }
+    return true;
+}
+function Log.claimWriter(self: mut Log): bool throws IoError {
+    self.requireWriter();
+    if (self.writerRevision === I64_MAX) { throw osError(-7); }
+    self.writerRevision += 1;
+    Memory.store(self.writer, self.writerRevision);
+    return true;
+}
+export type FrameRange = { lsn: i64; length: i64; };
+/** A group is many physical frames but exactly one semantic publication cut. The zero
+ * timestamp cannot alias an Engine record. CRC remains the physical frame seal. The header (GROUP_MAGIC) ends with
+ * `hashFrom`: a chunk's digest field is the SHA-256 of its payload from there (its rest), and the group's digest hashes
+ * each chunk's header and its payload before that. A rest hashed as it was written (a load's run, adoptGroupChunks) is
+ * then not read again at its commit. */
+export const GROUP_HEADER_BYTES: i64 = 136;
+/** The largest payload one group chunk carries: MAX_RANGE_BYTES-FRAME_HEADER-GROUP_HEADER_BYTES (appendGroupChunk refuses more). */
+export const GROUP_CHUNK_BYTES: i64 = 67108720;
+/** A group chunk's part of at least this many bytes is written alone, not copied into its frame (appendGroupFrame). */
+const GROUP_PART_COPY: i64 = 65536;
+const GROUP_MAGIC = b"GIZTX002";
+const MAX_SEQUENCE: i64 = 4611686018427387903;
+export type GroupHeader = {
+    kind: i64;
+    identity: bytes;
+    ordinal: i64;
+    sequence: i64;
+    wall: i64;
+    operations: i64;
+    payloadBytes: i64;
+    digest: bytes;
+    hashFrom: i64;
+};
+export type CommitRange =
+    | {kind: "single"; frame: FrameRange;}
+    | {
+        kind: "group";
+        start: i64;
+        end: i64;
+        boundary: FrameRange;
+        identity: bytes;
+        sequence: i64;
+        wall: i64;
+        chunks: i64;
+        operations: i64;
+        payloadBytes: i64;
+    };
+type GroupProgress = {
+    start: i64;
+    nextLsn: i64;
+    identity: bytes;
+    sequence: i64;
+    wall: i64;
+    chunks: i64;
+    operations: i64;
+    payloadBytes: i64;
+    digest: Sha256;
+};
+export type CommitTracker = {active: Option<GroupProgress>;};
+export type CommitCursor = {physical: RecoveryCursor; from: i64; tracker: CommitTracker;};
+export function commitTracker(): CommitTracker { return {active: undefined}; }
+/** No frame directory or transaction body is retained by the semantic cursor. */
+export function Log.commitCursor(self: Log, from: i64): CommitCursor {
+    return {physical: {at: self.files[0], from: 0}, from: from, tracker: commitTracker()};
+}
+/** A cursor at `at`, a commit boundary a previous scan reached (its commit end): no frame before it is read. */
+export function Log.commitCursorAt(self: Log, at: i64): CommitCursor {
+    return {physical: {at: at, from: 0}, from: at, tracker: commitTracker()};
+}
+export function CommitTracker.incompleteStart(self: CommitTracker): Option<i64> {
+    const group = self.active;
+    if (group === undefined) { return undefined; } else { return group.start; }
+}
+function sameBytes(left: bytes, right: bytes): bool {
+    if (left.length !== right.length) { return false; }
+    for (const i of range(0, left.length)) { if (left[i] !== right[i]) { return false; } }
+    return true;
+}
+function readerStatus(r: Reader): bool throws IoError {
+    if (r.error !== undefined) { throw r.error!; }
+    if (r.bad) { throw osError(-84); }
+    return true;
+}
+/** The sole group envelope decoder. Leaves a chunk Reader at its canonical Engine payload;
+ * a legacy Reader is restored to its original offset. IO failures keep their original error. */
+function readCommitHeader(r: mut Reader): Option<GroupHeader> throws IoError {
+    const at = r.at;
+    if (r.length - at < 8) { return undefined; }
+    const tag = r.word64();
+    readerStatus(r);
+    if (tag !== 0u) { r.at = at; return undefined; }
+    if (r.length - at < GROUP_HEADER_BYTES) { throw osError(-84); }
+    const magic = r.take(8);
+    const kind = r.int64();
+    const identity = r.take(32);
+    const ordinal = r.int64();
+    const sequence = r.int64();
+    const wall = r.int64();
+    const operations = r.int64();
+    const payloadBytes = r.int64();
+    const digest = r.take(32);
+    const hashFrom = r.int64(); const size = GROUP_HEADER_BYTES;
+    readerStatus(r);
+    if (
+        !sameBytes(magic, GROUP_MAGIC)
+            || (kind !== 1 && kind !== 2)
+            || ordinal < 0
+            || sequence < 1
+            || sequence > MAX_SEQUENCE
+            || wall < 0
+            || operations < 1
+            || payloadBytes < 1
+    ) {
+        throw osError(-84);
+    }
+    if (kind === 1) {
+        if (payloadBytes !== r.length - at - size || hashFrom < 0 || hashFrom > payloadBytes) { throw osError(-84); }
+    }
+    else { if (ordinal < 1 || hashFrom !== 0 || r.length - at !== size) { throw osError(-84); } }
+    return Option.some<GroupHeader>(
+        {
+            kind: kind,
+            identity: identity,
+            ordinal: ordinal,
+            sequence: sequence,
+            wall: wall,
+            operations: operations,
+            payloadBytes: payloadBytes,
+            digest: digest,
+            hashFrom: hashFrom
+        }
+    );
+}
+/** Where the rest of the group chunk whose frame starts DATA (its first FRAME_HEADER + GROUP_HEADER_BYTES bytes) starts,
+ * or none when DATA starts no chunk: a run file a group named (adoptGroupChunks) holds its segment there. */
+export function chunkRestAt(data: bytes): Option<i64> {
+    const at = FRAME_HEADER;
+    if (
+        data.length < at + GROUP_HEADER_BYTES
+            || data.readU64LE(at) !== 0u
+            || data.slice(at + 8, at + 16) !== GROUP_MAGIC
+            || data.readU64LE(at + 16) !== 1u
+    ) {
+        return undefined;
+    }
+    const hashFrom = data.readU64LE(at + GROUP_HEADER_BYTES - 8);
+    if (hashFrom > u64(MAX_RANGE_BYTES)) { return undefined; }
+    return at + GROUP_HEADER_BYTES + i64(hashFrom);
+}
+function groupHeader(head: GroupHeader): bytes {
+    let out = b"";
+    writeU64LE(out, 0u);
+    out += GROUP_MAGIC;
+    writeU64LE(out, u64(head.kind));
+    out += head.identity;
+    writeU64LE(out, u64(head.ordinal));
+    writeU64LE(out, u64(head.sequence));
+    writeU64LE(out, u64(head.wall));
+    writeU64LE(out, u64(head.operations));
+    writeU64LE(out, u64(head.payloadBytes));
+    out += head.digest;
+    writeU64LE(out, u64(head.hashFrom));
+    return out;
+}
+/** The same bounded semantic dispatcher serves file scanners, recovery and receive. It
+ * verifies ordered identities/totals and hashes physical chunk bodies without retaining them. */
+export function CommitTracker.accept(
+    self: mut CommitTracker, frame: FrameRange, r: mut Reader
+): Option<CommitRange> throws IoError {
+    if (
+        frame.lsn < 0
+            || r.at !== 0
+            || frame.length !== r.length
+            || frame.length > I64_MAX - frame.lsn - FRAME_HEADER
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const parsed = readCommitHeader(r);
+    if (parsed === undefined) {
+        if (self.active !== undefined) { throw osError(-84); }
+        return CommitRange.single(frame);
+    }
+    const head = parsed;
+    let group: GroupProgress = {
+        start: frame.lsn,
+        nextLsn: frame.lsn,
+        identity: head.identity,
+        sequence: head.sequence,
+        wall: head.wall,
+        chunks: 0,
+        operations: 0,
+        payloadBytes: 0,
+        digest: new Sha256()
+    };
+    const previous = self.active;
+    if (previous === undefined) {
+        if (head.kind !== 1 || head.ordinal !== 0) { throw osError(-84); }
+    } else {
+        group = previous;
+    }
+    if (
+        frame.lsn !== group.nextLsn
+            || !sameBytes(group.identity, head.identity)
+            || group.sequence !== head.sequence
+            || group.wall !== head.wall
+            || group.chunks !== head.ordinal
+    ) {
+        throw osError(-84);
+    }
+    if (head.kind === 1) {
+        if (
+            group.chunks === I64_MAX
+                || head.operations > I64_MAX - group.operations
+                || head.payloadBytes > I64_MAX - group.payloadBytes
+        ) {
+            throw osError(-84);
+        }
+        // The group's digest takes the body up to the chunk's rest, the rest its own digest.
+        const split = GROUP_HEADER_BYTES + head.hashFrom;
+        let rest = new Sha256();
+        r.at = 0;
+        while (r.at < r.length) {
+            const from = r.at;
+            let n = r.length - from;
+            if (n > r.windowBytes) { n = r.windowBytes; }
+            if (from < split && n > split - from) { n = split - from; }
+            const data = r.take(n);
+            readerStatus(r);
+            if (from < split) { group.digest.update(data); } else { rest.update(data); }
+        }
+        if (!sameBytes(rest.digest(), head.digest)) { throw osError(-84); }
+        group.nextLsn = frame.lsn + FRAME_HEADER + frame.length;
+        group.chunks += 1;
+        group.operations += head.operations;
+        group.payloadBytes += head.payloadBytes;
+        self.active = group;
+        return undefined;
+    }
+    if (
+        head.operations !== group.operations
+            || head.payloadBytes !== group.payloadBytes
+            || !sameBytes(head.digest, group.digest.digest())
+    ) {
+        throw osError(-84);
+    }
+    self.active = undefined;
+    return
+    CommitRange.group(
+        group.start,
+        frame.lsn + FRAME_HEADER + frame.length,
+        frame,
+        group.identity,
+        group.sequence,
+        group.wall,
+        group.chunks,
+        group.operations,
+        group.payloadBytes
+    )
+    ;
+}
+export function CommitRange.start(self: CommitRange): i64 {
+    switch (self.kind) {
+        case "single": { const frame = self.frame; return frame.lsn; }
+        case "group": {
+            const start = self.start;
+            return start;
+        }
+    }
+}
+export function CommitRange.end(self: CommitRange): i64 {
+    switch (self.kind) {
+        case "single": { const frame = self.frame; return frame.lsn + FRAME_HEADER + frame.length; }
+        case "group": {
+            const end = self.end;
+            return end;
+        }
+    }
+}
+type LogFile = {file: File; start: i64; end: i64; owned: bool;};
+export type RecoveryCursor = { at: i64; from: i64; };
+export type Opened = { log: Log; torn: i64; records: i64; from: i64; };
+export type LogError =
+    | { kind: "io"; error: IoError; }
+    | { kind: "corrupt"; file: string; offset: i64; reason: string; };
+
+/** Opening failures keep the original physical owner outside the semantic error. */
+export type OpeningCleanup = {log: Log; scanner: Option<FrameScanner>;};
+export type LogOpeningError = {cause: LogError; cleanup: Option<OpeningCleanup>;};
+export function LogOpeningError.message(self: LogOpeningError): string { return self.cause.message(); }
+export function OpeningCleanup.dispose(self: mut OpeningCleanup): bool throws IoError {
+    if (self.scanner !== undefined) {
+        let scanner = self.scanner!;
+        let closed = false;
+        try { closed = scanner.dispose(); } finally { self.scanner = scanner; }
+        if (!closed) { throw osError(-5); }
+        self.scanner = undefined;
+    }
+    // A Log alias can retire the shared File before this scanner's independent
+    // window claims. File retirement never certifies those claims were released.
+    if (Memory.load(self.log.writer) === 0) { return true; }
+    if (!self.log.dispose()) { throw osError(-5); } return true;
+}
+/** Retrying never allocates a replacement file, scanner, or issuing resource scope. */
+export function LogOpeningError.dispose(self: mut LogOpeningError): bool throws IoError {
+    return closeOpening(self.cleanup);
+}
+/** Closes the cleanup CLEANUP holds, if any; it stays held for a retry when closing fails. */
+export function closeOpening(cleanup: mut Option<OpeningCleanup>): bool throws IoError {
+    if (cleanup === undefined) { return true; }
+    let held = cleanup;
+    try { held.dispose(); } finally { cleanup = held; }
+    cleanup = undefined;
+    return true;
+}
+export function openingCleanup(log: Log, scanner: Option<FrameScanner>): Option<OpeningCleanup> {
+    let cleanup: OpeningCleanup = {log: log, scanner: scanner};
+    try { cleanup.dispose(); } catch { return cleanup; }
+    return undefined;
+}
+function openingError(cause: LogError): LogOpeningError { return {cause: cause, cleanup: undefined}; }
+/** Runs WORK; its IO error becomes the opening error. */
+function openingIo<T>(work: () => T throws IoError): T throws LogOpeningError {
+    try { return work(); } catch (error) { throw openingError({ kind: "io", error }); }
+}
+function failedOpening(cause: LogError, log: Log, scanner: Option<FrameScanner>): Opened throws LogOpeningError {
+    throw {cause: cause, cleanup: openingCleanup(log, scanner)};
+}
+function acquiredLog(dir: Disk, file: File, start: i64, files: Vec<i64>): Log {
+    return {
+        dir: dir,
+        file: file,
+        start: start,
+        end: start,
+        received: start,
+        writer: Memory.create<i64>(1),
+        writerRevision: 1,
+        groupOwner: undefined,
+        files: files,
+        allocated: 0,
+        adopted: false
+    };
+}
+
+export function LogError.message(self: LogError): string {
+    switch (self.kind) {
+        case "io": { const e = self.error; return `log: ${e.message()}`; }
+        case "corrupt": {
+            const file = self.file;
+            const offset = self.offset;
+            const reason = self.reason;
+            return `log corrupt: ${file} at ${offset}: ${reason}`;
+        }
+    }
+}
+
+export function fileName(start: i64): string { return `log-${radix(u64(start), 16).padStart(16, "0")}`; }
+/** The start of the log file NAME (`log-` and 16 lowercase hex digits, as fileName writes it), or none. */
+export function startOf(name: string): Option<i64> {
+    if (!name.startsWith("log-") || name.byteLength !== 20) { return undefined; }
+    const hex = name.byteSlice(4, 20);
+    if (!lowerHex(hex)) { return undefined; }
+    const start = parseRadix(hex, 16).valueOr(-1);
+    if (start < 0) { return undefined; }
+    return start;
+}
+
+/** One frame for `body`, appended to `out`. */
+export function frame(out: mut bytes, body: bytes): void { out += frameHead(b"", body); out += body; }
+/** The start of the frame whose body is head + rest: its length, checksum and head, which `rest`
+ * follows unjoined, so a commit's ops are written from where they are (Engine.commit). */
+function frameHead(head: bytes, rest: bytes): bytes {
+    return frameHeadParts(head, [[rest]]);
+}
+/** The same frame seal over bounded encoded parts, without joining a transaction body. */
+export function frameHeadParts(head: bytes, sections: Vec<Vec<bytes>>): bytes {
+    let n = head.length;
+    assert(n <= MAX_BODY);
+    for (const parts of sections) {
+        for (const part of parts) { assert(part.length <= MAX_BODY - n); n += part.length; }
+    }
+    assert(n > 0 && n <= MAX_BODY);
+    let length = b"";
+    writeU32LE(length, u64(n));
+    let out = length;
+    let crc = checksumAppend(0u, length);
+    crc = checksumAppend(crc, head);
+    for (const parts of sections) { for (const part of parts) { crc = checksumAppend(crc, part); } }
+    writeU32LE(out, checksumFinish(crc));
+    out += head;
+    return out;
+}
+
+/** The body of the frame at `at` of `data`, or none when it is short or does not verify. */
+export function frameAt(data: bytes, at: i64): Option<bytes> {
+    if (at < 0 || at > data.length - FRAME_HEADER) { return undefined; }
+    const length = i64(data.readU32LE(at));
+    if (length === 0 || length > MAX_BODY || length > data.length - at - FRAME_HEADER) { return undefined; }
+    const body = data.slice(at + FRAME_HEADER, at + FRAME_HEADER + length);
+    if (checksum(data.slice(at, at + 4) + body) !== data.readU32LE(at + 4)) { return undefined; }
+    return body;
+}
+
+/** Opens and verifies the log in `dir` (creating its first file at `from` when there is none).
+ * Intact frames at/after `from` are read lazily through cursor/nextRange/frameReader.
+ * With `repair` false it writes nothing (vokdb verify): a torn tail is counted in `torn`, not cut off,
+ * a directory without a log file is an error, and the log it returns must not be appended to.
+ * A `context` admits the scan windows of the caller's scope first; a refusal never falls back. */
+export function openLog(
+    dir: Disk, from: i64, repair: bool, context: Option<ReadResources>
+): Opened throws LogOpeningError {
+    if (context !== undefined) {
+        const ready = context;
+        openingIo((): bool throws IoError => { return ready.require(); });
+    }
+    return scanLog(dir, from, repair, context);
+}
+/** Opt-in semantic opening, shared by grouped Engine recovery and verification. Legacy
+ * frames remain one commit each. An otherwise intact unfinished final group is unpublished
+ * crash evidence, counted and cut at its first chunk only on writable repair. */
+export function openCommitLog(
+    dir: Disk, from: i64, repair: bool, context: Option<ReadResources>
+): Opened throws LogOpeningError {
+    let opened = openLog(dir, from, repair, context); let cursor = opened.log.commitCursor(from); let records: i64 = 0;
+    while (true) {
+        let commit: Option<CommitRange> = undefined;
+        try { commit = opened.log.nextCommit(cursor, context); } catch (error) {
+            if (error.code === -84) {
+                return failedOpening(
+                    {
+                        kind: "corrupt",
+                        file: fileName(opened.log.start),
+                        offset: cursor.physical.at - opened.log.start,
+                        reason: "invalid semantic commit group"
+                    },
+                    opened.log,
+                    undefined
+                );
+            }
+            return failedOpening({ kind: "io", error }, opened.log, undefined);
+        }
+        if (commit === undefined) { break; }
+        records += 1;
+    }
+    try {
+        const cut = opened.log.cutUnfinished(cursor.tracker, from, repair);
+        opened.torn += cut;
+    } catch (cause) {
+        return failedOpening(cause, opened.log, undefined);
+    }
+    opened.records = records; return opened;
+}
+/** An otherwise intact unfinished final group is unpublished crash evidence. The bytes after its first chunk are torn;
+ * a writable open (REPAIR) cuts them off, so no later commit follows an open group. It returns the bytes cut. */
+export function Log.cutUnfinished(
+    self: mut Log, tracker: CommitTracker, from: i64, repair: bool
+): i64 throws LogError {
+    const incomplete = tracker.incompleteStart();
+    if (incomplete === undefined) { return 0; }
+    const cut = incomplete;
+    if (cut < from) {
+        throw {
+            kind: "corrupt", file: fileName(self.start), offset: 0, reason: "checkpoint inside unfinished commit group"
+        };
+    }
+    if (repair && cut > self.start) {
+        let length: i64;
+        try { length = self.file.truncate(cut - self.start); } catch (error) { throw { kind: "io", error }; }
+        if (length !== cut - self.start) { throw { kind: "io", error: osError(-5) }; }
+        try { self.syncFile(); } catch (error) { throw { kind: "io", error }; }
+    }
+    // A group across files (adoptGroupChunks) goes with its files.
+    if (repair && cut <= self.start) {
+        try { self.cutAt(cut); } catch (error) { throw { kind: "io", error }; }
+    }
+    const torn = self.end - cut;
+    self.end = cut;
+    self.received = cut;
+    if (repair) { self.allocated = cut - self.start; }
+    return torn;
+}
+/** Cuts FILE (it starts at START) to AT when it reaches past AT, then syncs it; returns the size it keeps. A cut
+ * that is not durable brings the dropped tail back after a crash, so a refused sync fails. */
+function keptSize(file: File, start: i64, at: i64): i64 throws IoError {
+    const n = file.size();
+    if (start + n <= at) { return n; }
+    const kept = file.truncate(at - start);
+    if (!file.sync()) { throw osError(-5); }
+    return kept;
+}
+/** Cuts the log of the closed directory DIR at AT, a commit boundary: the files that start past it go, and the one
+ * that holds it (or starts at it) ends there. It returns where the log ends now (at most AT). A rejoining node drops the tail its leader
+ * lacks (engine.vok rewind). */
+export function cutLog(dir: Disk, at: i64): i64 throws IoError {
+    let end: i64 = 0;
+    for (const name of dir.list("")) {
+        const s = startOf(name);
+        if (s === undefined) { continue; }
+        const start = s;
+        // A file that starts at AT stays, empty: the open finds the log of a checkpoint at AT in it.
+        if (start > at) { dir.remove(name); continue; }
+        const file = dir.open(name, READ | WRITE);
+        let n: i64 = 0;
+        let closed = false;
+        try { n = keptSize(file, start, at); } finally { closed = file.dispose(); }
+        if (!closed) { throw osError(-5); }
+        if (start + n > end) { end = start + n; }
+    }
+    if (!dir.sync()) { throw osError(-5); }
+    return end;
+}
+function scanLog(dir: Disk, from: i64, repair: bool, context: Option<ReadResources>): Opened throws LogOpeningError {
+    if (from < 0) { throw openingError({ kind: "io", error: osError(INVALID_ARGUMENT) }); }
+    let starts: Vec<i64> = [];
+    for (const name of openingIo((): Vec<string> throws IoError => { return dir.list(""); })) {
+        const s = startOf(name);
+        if (s !== undefined) { starts.push(s); }
+    }
+    starts.sort((a, b) => { return a < b; });
+    // A crash while a group named its runs (Log.adoptGroupChunks) can keep a name without the ones before it: the files
+    // from such a gap on are chunks of one group with no seal, its torn tail. So are all the files when the first starts
+    // after the checkpoint's start, whose file the group's first run took.
+    let torn: i64 = 0;
+    if (starts.length > 0 && starts[0] > from) {
+        const known = starts;
+        const tail = openingIo((): TornSuffix throws IoError => { return tornSuffix(dir, known); });
+        if (tail.from === 0) {
+            for (const k of range(0, known.length)) {
+                torn += tail.sizes[k];
+                if (repair) {
+                    const doomed = fileName(known[k]);
+                    openingIo((): bool throws IoError => { return dir.remove(doomed); });
+                }
+            }
+            starts = [];
+        }
+    }
+    if (starts.length === 0) {
+        if (!repair) {
+            throw openingError({ kind: "corrupt", file: fileName(from), offset: 0, reason: "no log file" });
+        }
+        const file = openingIo((): File throws IoError => { return dir.open(fileName(from), READ | WRITE | CREATE); });
+        const log = acquiredLog(dir, file, from, [from]);
+        let ok = false;
+        try { ok = dir.sync(); } catch (e) { return failedOpening({ kind: "io", error: e }, log, undefined); }
+        if (!ok) { return failedOpening({ kind: "io", error: osError(-5) }, log, undefined); }
+        return { log: log, torn: torn, records: 0, from: from };
+    }
+    let records: i64 = 0;
+    let expected = starts[0];
+    let kept: Option<Log> = undefined;
+    for (const k of range(0, starts.length)) {
+        const name = fileName(starts[k]);
+        if (starts[k] !== expected) {
+            const known = starts;
+            const tail = openingIo((): TornSuffix throws IoError => { return tornSuffix(dir, known); });
+            if (k < tail.from) {
+                throw openingError(
+                    {
+                        kind: "corrupt",
+                        file: name,
+                        offset: 0,
+                        reason: `starts at ${starts[k]}, the previous file ends at ${expected}`
+                    }
+                );
+            }
+            for (const j of range(k, known.length)) {
+                torn += tail.sizes[j - tail.from];
+                if (repair) {
+                    const doomed = fileName(known[j]);
+                    openingIo((): bool throws IoError => { return dir.remove(doomed); });
+                }
+            }
+            if (repair) { openingIo((): bool throws IoError => { return dir.sync(); }); }
+            // The file before the gap ends the log; the loop closed it.
+            const mode = repair ? READ | WRITE : READ;
+            const file = openingIo((): File throws IoError => { return dir.open(fileName(known[k - 1]), mode); });
+            starts = starts.slice(0, k);
+            let last = acquiredLog(dir, file, starts[k - 1], starts);
+            try {
+                const n = file.size();
+                last.allocated = n;
+            } catch (e) {
+                return failedOpening({ kind: "io", error: e }, last, undefined);
+            }
+            kept = last;
+            break;
+        }
+        const mode = repair ? READ | WRITE : READ;
+        const file = openingIo((): File throws IoError => { return dir.open(name, mode); });
+        const log = acquiredLog(dir, file, starts[k], starts);
+        let size: i64 = 0;
+        try { size = file.size(); } catch (e) { return failedOpening({ kind: "io", error: e }, log, undefined); }
+        if (size < 0 || size > I64_MAX - starts[k]) {
+            return failedOpening(
+                { kind: "corrupt", file: name, offset: 0, reason: "invalid physical log range" }, log, undefined
+            );
+        }
+        let allocated = size;
+        let prepared: FrameScanner | undefined = undefined;
+        try {
+            const w = frameScanner(file, size, context);
+            prepared = w;
+        } catch (e) {
+            return failedOpening({ kind: "io", error: e }, log, undefined);
+        }
+        let window = prepared!;
+        let at: i64 = 0;
+        while (at < size) {
+            let valid: i64 | undefined = undefined;
+            try {
+                const n = window.validLength(at);
+                valid = n;
+            } catch (e) {
+                return failedOpening({ kind: "io", error: e }, log, window);
+            }
+            const length2 = valid;
+            if (length2 !== undefined) {
+                if (starts[k] + at >= from) { records += 1; }
+                at += FRAME_HEADER + length2;
+            } else {
+                // Zeros written ahead of the frames (File.writeAhead): a zero prefix is where the written log ends.
+                let ahead = false;
+                try {
+                    const zeros = window.zeroesFrom(at);
+                    ahead = zeros;
+                } catch (e) {
+                    return failedOpening({ kind: "io", error: e }, log, window);
+                }
+                if (ahead) { break; }
+                if (k < starts.length - 1) {
+                    return failedOpening(
+                        {
+                            kind: "corrupt",
+                            file: name,
+                            offset: at,
+                            reason: "bad frame in a file followed by another"
+                        },
+                        log,
+                        window
+                    );
+                }
+                // A torn tail has no intact frame after it; anything else is damage.
+                // Cap total CRC probe bytes so a large corrupted tail cannot cause O(N^2) disk/CRC storms.
+                let crcBudget: i64 = 16777216;
+                for (const later of range(at + 1, size - FRAME_HEADER + 1)) {
+                    let cand: Option<i64> = undefined;
+                    try { cand = window.candidateLength(later); } catch (e) {
+                        return failedOpening({ kind: "io", error: e }, log, window);
+                    }
+                    if (cand === undefined) { continue; }
+                    if (cand > crcBudget) { break; }
+                    crcBudget -= cand;
+                    let found: Option<i64> = undefined;
+                    try { found = window.validLength(later); } catch (e) {
+                        return failedOpening({ kind: "io", error: e }, log, window);
+                    }
+                    if (found !== undefined) {
+                        return failedOpening(
+                            {
+                                kind: "corrupt",
+                                file: name,
+                                offset: at,
+                                reason: `bad frame followed by a valid one at ${later}`
+                            },
+                            log,
+                            window
+                        );
+                    }
+                }
+                torn = size - at;
+                if (repair) {
+                    let n: i64 = 0;
+                    try { n = file.truncate(at); } catch (e) {
+                        return failedOpening({ kind: "io", error: e }, log, window);
+                    }
+                    if (n !== at) { return failedOpening({ kind: "io", error: osError(-5) }, log, window); }
+                    allocated = at;
+                    let ok = false;
+                    try { ok = file.sync(); } catch (e) { return failedOpening({ kind: "io", error: e }, log, window); }
+                    if (!ok) { return failedOpening({ kind: "io", error: osError(-5) }, log, window); }
+                }
+                break;
+            }
+        }
+        try { window.dispose(); } catch (e) { return failedOpening({ kind: "io", error: e }, log, window); }
+        expected = starts[k] + at;
+        if (k === starts.length - 1) {
+            let last = log;
+            last.allocated = allocated;
+            kept = last;
+        } else {
+            if (!log.dispose()) {
+                throw {cause: { kind: "io", error: osError(-5) }, cleanup: {log: log, scanner: undefined}};
+            }
+        }
+    }
+    let log = kept!;
+    const start = starts[starts.length - 1];
+    if (expected < from) {
+        return failedOpening(
+            {
+                kind: "corrupt",
+                file: fileName(start),
+                offset: expected - start,
+                reason: `the log ends before the checkpoint at ${from}`
+            },
+            log,
+            undefined
+        );
+    }
+    log.end = expected;
+    log.received = expected;
+    return { log: log, records: records, torn: torn, from: from };
+}
+/** The files of a log from FROM on (an index into its starts) that each hold one group chunk, all of one group, and their
+ * sizes (tornSuffix). */
+type TornSuffix = {from: i64; sizes: Vec<i64>;};
+/** The longest run of last files of the log in DIR (their STARTS) that each hold one group chunk and no more,
+ * all of one group: what adoptGroupChunks names, the only files a gap may come before (scanLog). */
+function tornSuffix(dir: Disk, starts: Vec<i64>): TornSuffix throws IoError {
+    let sizes: Vec<i64> = []; let identity = b""; let k = starts.length;
+    while (k > 0) {
+        const file = dir.open(fileName(starts[k - 1]), READ);
+        let n: i64 = 0; let data: bytes = b""; let closed = false;
+        try { n = file.size(); data = file.readAt(0, FRAME_HEADER + GROUP_HEADER_BYTES); } finally {
+            closed = file.dispose();
+        }
+        if (!closed) { throw osError(-5); }
+        if (chunkRestAt(data) === undefined || i64(data.readU32LE(0)) + FRAME_HEADER !== n) { break; }
+        const of = data.slice(FRAME_HEADER + 24, FRAME_HEADER + 56);
+        if (identity.length > 0 && of !== identity) { break; }
+        identity = of; sizes.push(n); k -= 1;
+    }
+    sizes.reverse();
+    return {from: k, sizes: sizes};
+}
+export type FrameScanner = {header: Reader; payload: Reader; size: i64; at: i64; data: bytes;};
+/** Two independently admitted windows share the existing frame/checksum format.
+ * Closing the scanner releases windows; its File remains owned by the caller. */
+export function frameScanner(file: File, size: i64, context: Option<ReadResources>): FrameScanner throws IoError {
+    if (size < 0) { throw osError(INVALID_ARGUMENT); }
+    let header = fileReader(file, 0, size, false); let payload = fileReader(file, 0, size, false);
+    const c = context;
+    if (c !== undefined) {
+        header = fileReaderResources(file, 0, size, false, c);
+        try {
+            const r = fileReaderResources(file, 0, size, false, c);
+            payload = r;
+        } catch (e) {
+            try { header.dispose(); } catch {}
+            throw e;
+        }
+    }
+    return {header: header, payload: payload, size: size, at: 0, data: b""};
+}
+export function FrameScanner.dispose(self: mut FrameScanner): bool throws IoError {
+    self.data = b"";
+    let headerClosed = false; let payloadClosed = false;
+    try { headerClosed = self.header.dispose(); } finally { payloadClosed = self.payload.dispose(); }
+    if (!headerClosed) { throw osError(-5); }
+    if (!payloadClosed) { throw osError(-5); }
+    return true;
+}
+/** The bytes of whole verified frames from the start: where the written log ends, before a torn frame or the zeros
+ * written ahead of it (File.writeAhead). A file's size no longer tells it. */
+export function FrameScanner.writtenLength(self: mut FrameScanner): i64 throws IoError {
+    let at: i64 = 0;
+    while (at < self.size) {
+        const length = self.validLength(at);
+        if (length === undefined) { break; }
+        at += FRAME_HEADER + length;
+    }
+    return at;
+}
+/** A checkpoint is between complete verified frames, never inside a record or torn tail. */
+export function FrameScanner.isBoundary(self: mut FrameScanner, offset: i64): bool throws IoError {
+    if (offset < 0 || offset > self.size) { return false; } let at: i64 = 0;
+    while (at < offset) {
+        const length = self.validLength(at);
+        if (length === undefined) { return false; }
+        const next = at + FRAME_HEADER + length;
+        if (next > offset) { return false; }
+        at = next;
+    }
+    return at === offset;
+}
+/** A physical chunk boundary is not a legal checkpoint or applied receipt. The same
+ * tracker verifies both envelopes and their streaming digest before certifying this cut. */
+export function FrameScanner.isCommitBoundary(self: mut FrameScanner, offset: i64): bool throws IoError {
+    if (offset < 0 || offset > self.size) { return false; } let at: i64 = 0; let tracker = commitTracker();
+    while (at < offset) {
+        const verified = self.validLength(at);
+        if (verified === undefined) { return false; }
+        const length = verified;
+        if (length > offset - at - FRAME_HEADER) { return false; }
+        let body = self.payload.view(at + FRAME_HEADER, length);
+        try { tracker.accept({lsn: at, length: length}, body); } finally { body.dispose(); }
+        at += FRAME_HEADER + length;
+    }
+    return at === offset && tracker.active === undefined;
+}
+/** True when the file holds only zeros from AT to its end (written ahead, File.writeAhead), read in this scanner's
+ * windows, so a scan under a read budget stays within it. */
+export function FrameScanner.zeroesFrom(self: mut FrameScanner, at: i64): bool throws IoError {
+    let from = at;
+    while (from < self.size) {
+        let n = self.size - from;
+        if (n > self.header.windowBytes) { n = self.header.windowBytes; }
+        const part = self.header.bytesAt(from, n);
+        if (self.header.error !== undefined) { throw self.header.error!; }
+        if (self.header.bad) { throw osError(-84); }
+        for (const byte of part) { if (byte !== 0u) { return false; } } from += n;
+    }
+    return true;
+}
+/** Fast header-only length filter using the forward header window without reading payload bytes. */
+export function FrameScanner.candidateLength(self: mut FrameScanner, at: i64): Option<i64> throws IoError {
+    if (at < 0 || at > self.size - FRAME_HEADER) { return undefined; }
+    if (at < self.at || at + FRAME_HEADER > self.at + self.data.length) {
+        let count = self.header.windowBytes;
+        if (count < FRAME_HEADER) { count = FRAME_HEADER; }
+        let n = self.size - at;
+        if (n > count) { n = count; }
+        self.data = self.header.bytesAt(at, n);
+        if (self.header.error !== undefined) { throw self.header.error!; }
+        if (self.header.bad) { throw osError(-84); }
+        self.at = at;
+    }
+    const here = at - self.at; const length = i64(self.data.readU32LE(here));
+    if (length === 0 || length > MAX_BODY || length > self.size - at - FRAME_HEADER) { return undefined; }
+    return length;
+}
+/** The bytewise damaged-tail search reuses one forward header window. CRC candidates use
+ * independent bounded ranges, so they cannot evict that window at every byte. */
+export function FrameScanner.validLength(self: mut FrameScanner, at: i64): Option<i64> throws IoError {
+    const lengthOpt = self.candidateLength(at);
+    if (lengthOpt === undefined) { return undefined; }
+    const length = lengthOpt;
+    const here = at - self.at;
+    let crc = checksumAppend(0u, self.data.slice(here, here + 4)); let done: i64 = 0;
+    while (done < length) {
+        let n = length - done;
+        if (n > self.payload.windowBytes) { n = self.payload.windowBytes; }
+        const part = self.payload.bytesAt(at + FRAME_HEADER + done, n);
+        if (self.payload.error !== undefined) { throw self.payload.error!; }
+        if (self.payload.bad) { throw osError(-84); }
+        crc = checksumAppend(crc, part);
+        done += n;
+    }
+    if (checksumFinish(crc) !== self.data.readU32LE(here + 4)) { return undefined; }
+    return length;
+}
+export function Opened.cursor(self: Opened): RecoveryCursor { return {at: self.log.files[0], from: self.from}; }
+/** Replay metadata only. openLog already verified every retained frame. */
+function requireRead(context: Option<ReadResources>): bool throws IoError {
+    const c = context; if (c === undefined) { return true; } return c.require();
+}
+/** A context, when given, is checked first and bounds the reads. */
+export function Log.nextRange(
+    self: Log, cursor: mut RecoveryCursor, context: Option<ReadResources>
+): Option<FrameRange> throws IoError {
+    requireRead(context);
+    while (cursor.at < self.end) {
+        const lsn = cursor.at;
+        let r = self.readerAt(lsn, FRAME_HEADER, context);
+        let header = b""; let failed: IoError | undefined = undefined;
+        try { header = r.take(FRAME_HEADER); failed = r.error; } finally { r.dispose(); }
+        if (failed !== undefined) { throw failed; }
+        if (r.bad || header.length !== FRAME_HEADER) { throw osError(-5); }
+        const length = i64(header.readU32LE(0));
+        if (length < 1 || length > self.end - lsn - FRAME_HEADER) { throw osError(-84); }
+        cursor.at += FRAME_HEADER + length;
+        if (lsn >= cursor.from) { return Option.some<FrameRange>({lsn: lsn, length: length}); }
+    }
+    return undefined;
+}
+export function Log.nextCommit(
+    self: Log, cursor: mut CommitCursor, context: Option<ReadResources>
+): Option<CommitRange> throws IoError {
+    requireRead(context);
+    if (cursor.from < self.files[0] || cursor.from > self.end) { throw osError(INVALID_ARGUMENT); }
+    while (true) {
+        let physical = cursor.physical;
+        const frame = self.nextRange(physical, context);
+        if (frame === undefined) { return undefined; }
+        let body = self.frameReader(frame, context);
+        let tracker = cursor.tracker;
+        let complete: Option<CommitRange> = undefined;
+        try { complete = tracker.accept(frame, body); } finally { body.dispose(); }
+        cursor.physical = physical;
+        cursor.tracker = tracker;
+        if (complete !== undefined) {
+            const cut = complete;
+            if (cut.end() <= cursor.from) { continue; }
+            if (cut.start() < cursor.from) { throw osError(-84); }
+            return cut;
+        }
+    }
+}
+/** Iterate an already-certified group without retaining all its chunk ranges. The caller
+ * decodes one payload under its own credit; the commit boundary is excluded from this cursor. */
+export function Log.groupChunk(
+    self: Log, group: CommitRange, cursor: mut RecoveryCursor, context: ReadResources
+): Option<FrameRange> throws IoError {
+    switch (group.kind) {
+        case "single": { throw osError(INVALID_ARGUMENT); }
+        case "group": {
+            const start = group.start; const end = group.end; const boundary = group.boundary;
+            if (end > self.received || cursor.from !== start || cursor.at < start || cursor.at > boundary.lsn) {
+                throw osError(INVALID_ARGUMENT);
+            }
+            if (cursor.at === boundary.lsn) { return undefined; }
+            let physical = self;
+            physical.end = end;
+            let next = cursor;
+            const found = physical.nextRange(next, context);
+            if (found === undefined || found.lsn < start || next.at > boundary.lsn) { throw osError(-84); }
+            cursor = next;
+            return found;
+        }
+    }
+}
+/** One certified chunk payload, without its group header or boundary. Recovery/receive
+ * use this same Reader rather than creating their own envelope parser. */
+export type CommitChunk = {reader: Reader; header: Option<GroupHeader>;};
+/** Checks a chunk's envelope against its commit: a single commit's frame is the commit itself; a group's chunk
+ * names its group. A failed check throws; the caller disposes the chunk's reader. */
+function chunkHeader(commit: CommitRange, frame: FrameRange, r: mut Reader): Option<GroupHeader> throws IoError {
+    match (commit) {
+        CommitRange.single(single) => {
+            if (single.lsn !== frame.lsn || single.length !== frame.length) { throw osError(INVALID_ARGUMENT); }
+            return undefined;
+        }
+        CommitRange.group(start, end, boundary, identity, sequence, wall, chunks, operations, payloadBytes) => {
+            if (
+                frame.lsn < start || frame.lsn >= boundary.lsn || frame.length > boundary.lsn - frame.lsn - FRAME_HEADER
+            ) { throw osError(INVALID_ARGUMENT); }
+            const found = readCommitHeader(r);
+            if (found === undefined) { throw osError(-84); }
+            const head = found;
+            if (
+                head.kind !== 1 || !sameBytes(head.identity, identity) || head.sequence !== sequence
+                    || head.wall !== wall || head.ordinal >= chunks
+            ) { throw osError(-84); }
+            return head;
+        }
+    }
+}
+export function Log.commitChunk(
+    self: Log, commit: CommitRange, frame: FrameRange, context: ReadResources
+): CommitChunk throws IoError {
+    if (commit.end() > self.received) { throw osError(INVALID_ARGUMENT); }
+    let physical = self;
+    physical.end = commit.end();
+    let r = physical.frameReader(frame, context);
+    let groupHeader: GroupHeader | undefined = undefined;
+    try { groupHeader = chunkHeader(commit, frame, r); } catch (error) { try { r.dispose(); } catch {} throw error; }
+    match (commit) {
+        CommitRange.single(single) => { return {reader: r, header: groupHeader}; }
+        CommitRange.group(start, end, boundary, identity, sequence, wall, chunks, operations, payloadBytes) => {
+            r.dispose();
+            const payload = physical.readerAt(
+                frame.lsn + FRAME_HEADER + GROUP_HEADER_BYTES, frame.length - GROUP_HEADER_BYTES, context
+            );
+            return {reader: payload, header: groupHeader};
+        }
+    }
+}
+export function Log.commitChunkReader(
+    self: Log, commit: CommitRange, frame: FrameRange, context: ReadResources
+): Reader throws IoError {
+    return (self.commitChunk(commit, frame, context)).reader;
+}
+/** A range-backed canonical decoder owns earlier files; the append file stays Log-owned.
+ * Transport a bounded physical range without expanding an oversized first frame.
+ * The actor retains this admitted Reader until its bytes have left the send path;
+ * the receiver publishes only after reconstructing and verifying a complete WAL frame. */
+export function Log.chunkReaderWithResources(
+    self: Log, lsn: i64, maxBytes: i64, context: ReadResources
+): Reader throws IoError {
+    context.require(); return self.chunkReaderIn(lsn, maxBytes, context);
+}
+function Log.chunkReaderIn(
+    self: Log, lsn: i64, maxBytes: i64, context: Option<ReadResources>
+): Reader throws IoError {
+    if (lsn < 0 || lsn > self.end || maxBytes < 1 || maxBytes > MAX_RANGE_BYTES) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const source = self.fileAt(lsn);
+    let length = source.end - lsn;
+    if (length > maxBytes) { length = maxBytes; }
+    return logReader(source, lsn, length, context);
+}
+export function Log.frameReader(self: Log, frame: FrameRange, context: Option<ReadResources>): Reader throws IoError {
+    requireRead(context);
+    if (
+        frame.lsn < 0
+            || frame.length < 1
+            || frame.lsn > self.end - FRAME_HEADER
+            || frame.length > self.end - frame.lsn - FRAME_HEADER
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return self.readerAt(frame.lsn + FRAME_HEADER, frame.length, context);
+}
+function Log.readerAt(self: Log, position: i64, length: i64, context: Option<ReadResources>): Reader throws IoError {
+    if (position < 0 || length < 0) { throw osError(INVALID_ARGUMENT); }
+    if (position > self.end) { throw osError(-84); }
+    return logReader(self.fileAt(position), position, length, context);
+}
+function logReader(
+    source: LogFile, position: i64, length: i64, context: Option<ReadResources>
+): Reader throws IoError {
+    if (position < source.start || position > source.end || length < 0 || length > source.end - position) {
+        if (source.owned) { source.file.dispose(); }
+        throw osError(-84);
+    }
+    const c = context;
+    if (c === undefined) {
+        return fileReader(source.file, position - source.start, length, source.owned);
+    } else {
+        try {
+            const r = fileReaderResources(source.file, position - source.start, length, source.owned, c);
+            return r;
+        } catch (e) {
+            if (source.owned) { source.file.dispose(); }
+            throw e;
+        }
+    }
+}
+
+/** Appends already framed records with one write, then syncs when `durable`. A failed write or
+ * sync leaves the log unusable: the caller must stop (after a failed fsync the kernel may have
+ * dropped the dirty pages and report them clean), never retry. */
+export function Log.append(self: mut Log, frames: bytes, durable: bool): i64 throws IoError {
+    self.requirePublished();
+    if (frames.length === 0) { return self.end; }
+    if (self.start < 0 || self.end < self.start || frames.length > I64_MAX - self.end) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    self.claimWriter();
+    self.allocated = self.file.writeAhead(self.end - self.start, frames, self.allocated, I64_MAX);
+    self.end += frames.length;
+    self.received = self.end;
+    if (durable) { self.sync(); }
+    return self.end;
+}
+/** Makes everything appended so far durable. */
+export function Log.sync(self: Log): bool throws IoError { self.requirePublished(); return self.syncFile(); }
+function Log.syncFile(self: Log): bool throws IoError {
+    self.requireWriter();
+    const durable = self.file.sync();
+    if (!durable) { throw osError(-5); }
+    return true;
+}
+/** The zeros written ahead of the log's end (File.writeAhead): bytes on disk that hold no data yet. */
+export function Log.ahead(self: Log): i64 {
+    const written = self.received - self.start;
+    if (self.start < 0 || self.allocated <= written) { return 0; }
+    return self.allocated - written;
+}
+/** An incomplete receive tail cannot be mistaken for an applied/durable commit cut. */
+export function Log.requirePublished(self: Log): bool throws IoError {
+    self.requireWriter();
+    if (self.received !== self.end || self.groupOwner !== undefined) { throw osError(-16); }
+    return true;
+}
+/** Actor-owned group staging writes into this same WAL's unpublished tail. This is not
+ * another journal: normal append/rotation/archive are fenced by received != end. */
+export type GroupWriter = {
+    start: i64;
+    fileStart: i64;
+    received: i64;
+    identity: bytes;
+    sequence: i64;
+    wall: i64;
+    chunks: i64;
+    operations: i64;
+    payloadBytes: i64;
+    digest: Sha256;
+    sealed: bool;
+    poisoned: bool;
+    closed: bool;
+};
+export function Log.beginGroup(self: mut Log, identity: bytes, sequence: i64, wall: i64): GroupWriter throws IoError {
+    self.requirePublished();
+    if (identity.length !== 32 || sequence < 1 || sequence > MAX_SEQUENCE || wall < 0) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    self.claimWriter(); self.groupOwner = identity;
+    return
+    {
+        start: self.end,
+        fileStart: self.start,
+        received: self.end,
+        identity: identity,
+        sequence: sequence,
+        wall: wall,
+        chunks: 0,
+        operations: 0,
+        payloadBytes: 0,
+        digest: new Sha256(),
+        sealed: false,
+        poisoned: false,
+        closed: false
+    }
+    ;
+}
+/** Whether `group` still owns the log tail it began at, open and unpoisoned, and sealed when `sealed`. */
+function Log.requireGroup(self: Log, group: GroupWriter, sealed: bool): bool throws IoError {
+    self.requireWriter();
+    if (
+        self.groupOwner === undefined
+            || !sameBytes(self.groupOwner!, group.identity)
+            || group.closed
+            || group.poisoned
+            || group.sealed !== sealed
+            || self.start !== group.fileStart
+            || self.end !== group.start
+            || self.received !== group.received
+    ) {
+        throw osError(-16);
+    }
+    return true;
+}
+function Log.appendGroupFrame(self: mut Log, group: mut GroupWriter, parts: Vec<bytes>): FrameRange throws IoError {
+    let n: i64 = 0;
+    for (const part of parts) { n += part.length; }
+    const head = frameHeadParts(b"", [parts]);
+    const total = head.length + n;
+    if (total > MAX_RANGE_BYTES || total > I64_MAX - self.received) { throw osError(-7); }
+    const start = self.received;
+    // Small parts go out joined; a large one (a load's segment) is written as it is, never copied into one frame.
+    let joined = head; let failed: IoError | undefined = undefined;
+    for (const k of range(0, parts.length + 1)) {
+        const large = k < parts.length && parts[k].length >= GROUP_PART_COPY;
+        if (k < parts.length && !large) { joined += parts[k]; continue; }
+        if (joined.length > 0) {
+            try { self.appendReceivedIn(self.received, joined); } catch (error) { failed = error; break; }
+            joined = b"";
+        }
+        if (large) {
+            try { self.appendReceivedIn(self.received, parts[k]); } catch (error) { failed = error; break; }
+        }
+    }
+    // Partial/error IO cannot leave the initial empty tail apparently writable.
+    if (failed !== undefined) {
+        self.received = start + total;
+        group.received = self.received;
+        group.poisoned = true;
+        throw failed;
+    }
+    group.received = self.received; group.fileStart = self.start; return {lsn: start, length: n};
+}
+/** Each chunk remains bounded; total group size has no in-memory offsets/parts directory. The payload comes in parts,
+ * written as they are (appendGroupFrame). */
+export function Log.appendGroupChunk(
+    self: mut Log, group: mut GroupWriter, operations: i64, payload: Vec<bytes>
+): FrameRange throws IoError {
+    let size: i64 = 0; for (const part of payload) { size += part.length; }
+    self.requireGroup(group, false);
+    if (
+        operations < 1
+            || size < 1
+            || size > GROUP_CHUNK_BYTES
+            || group.chunks === I64_MAX
+            || operations > I64_MAX - group.operations
+            || size > I64_MAX - group.payloadBytes
+    ) {
+        throw osError(-7);
+    }
+    // The whole payload goes into the group's digest: its rest is empty.
+    const header = groupHeader(
+        {
+            kind: 1,
+            identity: group.identity,
+            ordinal: group.chunks,
+            sequence: group.sequence,
+            wall: group.wall,
+            operations: operations,
+            payloadBytes: size,
+            digest: new Sha256().digest(),
+            hashFrom: size
+        }
+    );
+    let parts = [header]; for (const part of payload) { parts.push(part); }
+    const frame = self.appendGroupFrame(group, parts);
+    for (const part of parts) { group.digest.update(part); }
+    group.chunks += 1;
+    group.operations += operations;
+    group.payloadBytes += size;
+    return frame;
+}
+/** A run file a group names a log file of its chunk (Log.adoptGroupChunks): it holds its staged head (stagedHead) where
+ * the frame head, the group header and PREFIX go, then the chunk's rest of REST bytes, whose CRC-32 (not masked) and
+ * SHA-256 its writer took as it wrote them. */
+export type ChunkFile = {name: string; operations: i64; prefix: bytes; rest: i64; crc: u64; digest: bytes;};
+/** Names the run files RUNS the log files of the group's next chunks, in order, each frame head written in place. A
+ * run's bytes are so written once, as its segment and as the WAL: a 10M-row load wrote its 2.4 GB twice, and its COMMIT
+ * copied them for 7 s. The frames are synced before any is named, and the file the group wrote before is cut to its
+ * frames and synced, so a crash leaves whole files (scanLog reads a bad frame followed by another file as damage). One
+ * directory sync names them all: a crash before it may keep a name without the ones before, which scanLog cuts as the
+ * group's torn tail (tornNames). The last named file takes no more bytes (adopted). */
+export function Log.adoptGroupChunks(
+    self: mut Log, group: mut GroupWriter, runs: Vec<ChunkFile>
+): Vec<FrameRange> throws IoError {
+    self.requireGroup(group, false);
+    let heads: Vec<bytes> = []; let headers: Vec<bytes> = []; let totals: Vec<i64> = [];
+    let chunks = group.chunks; let operations = group.operations; let payload = group.payloadBytes;
+    for (const run of runs) {
+        const size = run.prefix.length + run.rest;
+        if (
+            run.operations < 1
+                || run.rest < 0
+                || size < 1
+                || size > GROUP_CHUNK_BYTES
+                || run.digest.length !== 32
+                || chunks === I64_MAX
+                || run.operations > I64_MAX - operations
+                || size > I64_MAX - payload
+        ) {
+            throw osError(-7);
+        }
+        const header = groupHeader(
+            {
+                kind: 1,
+                identity: group.identity,
+                ordinal: chunks,
+                sequence: group.sequence,
+                wall: group.wall,
+                operations: run.operations,
+                payloadBytes: size,
+                digest: run.digest,
+                hashFrom: run.prefix.length
+            }
+        );
+        let head = b""; writeU32LE(head, u64(GROUP_HEADER_BYTES + size));
+        const crc = checksumCombine(
+            checksumAppend(checksumAppend(checksumAppend(0u, head), header), run.prefix), run.crc, run.rest
+        );
+        writeU32LE(head, checksumFinish(crc)); head += header; head += run.prefix;
+        heads.push(head); headers.push(header); totals.push(FRAME_HEADER + GROUP_HEADER_BYTES + size);
+        chunks += 1; operations += run.operations; payload += size;
+    }
+    if (runs.length === 0) { return []; }
+    let names: Vec<string> = []; for (const run of runs) { names.push(run.name); }
+    writeRunHeads(self.dir, names, heads, totals);
+    try {
+        const lsns = self.adoptFiles(names, totals); group.received = self.received; group.fileStart = self.start;
+        let frames: Vec<FrameRange> = [];
+        for (const k of range(0, runs.length)) {
+            group.digest.update(headers[k]); group.digest.update(runs[k].prefix);
+            frames.push({lsn: lsns[k], length: totals[k] - FRAME_HEADER});
+        }
+        group.chunks = chunks; group.operations = operations; group.payloadBytes = payload;
+        return frames;
+    } catch (error) { group.poisoned = true; throw error; }
+}
+/** The frame head a run file holds until a group names it (adoptGroupChunks), then PREFIX: a chunk header of no group
+ * whose rest starts after PREFIX, so the run's segment is read there before its commit too (chunkRestAt). */
+export function stagedHead(prefix: bytes): bytes {
+    let zeros = b""; for (const i of range(0, 32)) { zeros.push(0u); }
+    let out = b""; writeU64LE(out, 0u);
+    out += groupHeader(
+        {
+            kind: 1,
+            identity: zeros,
+            ordinal: 0,
+            sequence: 0,
+            wall: 0,
+            operations: 0,
+            payloadBytes: 0,
+            digest: zeros,
+            hashFrom: prefix.length
+        }
+    );
+    out += prefix;
+    return out;
+}
+/** The most run files that sync and take their log names at once (nameRuns): each holds a file open. */
+const HEAD_SYNCS: i64 = 16;
+/** Writes each of HEADS at the start of run file NAMES[k], which holds TOTALS[k] bytes. */
+function writeRunHeads(dir: Disk, names: Vec<string>, heads: Vec<bytes>, totals: Vec<i64>): bool throws IoError {
+    for (const k of range(0, names.length)) {
+        const file = dir.open(names[k], READ | WRITE);
+        let closed = false;
+        try { writeHeadOf(file, heads[k], totals[k]); } finally { closed = file.dispose(); }
+        if (!closed) { throw osError(-5); }
+    }
+    return true;
+}
+/** Syncs each run file NAMES[k], then links it as the log file at LSNS[k], HEAD_SYNCS at once: a run is a log file only
+ * once its head is durable. In turn, the syncs were 16 ms a run of a 182-run COMMIT, and the links 11 ms (Dir.cloneFile
+ * syncs the folder for each). A crash may keep a later name without an earlier one: scanLog cuts that torn tail. */
+function nameRuns(dir: Disk, names: Vec<string>, lsns: Vec<i64>): bool throws IoError {
+    let failure: IoError | undefined = undefined;
+    let at: i64 = 0;
+    while (at < names.length) {
+        let tasks: Vec<Task.Promise<bool, IoError>> = [];
+        for (const k of range(at, at + HEAD_SYNCS < names.length ? at + HEAD_SYNCS : names.length)) {
+            const name = names[k]; const lsn = lsns[k];
+            tasks.push((async (): bool throws IoError => {
+                try { syncNamed(dir, name); } catch (e) { throw e; }
+                return dir.link(name, fileName(lsn));
+            })());
+        }
+        at += tasks.length;
+        for (const task of tasks) {
+            try { task.value(() => osError(-5)); } catch (e) {
+                if (failure === undefined) { failure = e; }
+            }
+        }
+    }
+    const e2 = failure;
+    if (e2 !== undefined) { throw e2; } else { return true; }
+}
+function writeHeadOf(file: File, head: bytes, total: i64): bool throws IoError {
+    if ((file.size()) !== total) { throw osError(-84); }
+    if ((file.writeAt(0, head)) !== head.length) { throw osError(-5); }
+    return true;
+}
+function syncNamed(dir: Disk, name: string): bool throws IoError {
+    const file = dir.open(name, WRITE);
+    let synced = false; let closed = false;
+    try { synced = file.sync(); } finally { closed = file.dispose(); }
+    if (!synced || !closed) { throw osError(-5); }
+    return true;
+}
+/** Names run files NAMES of TOTALS bytes the log files from the received end (nameRuns), after the current file is cut to
+ * its frames and synced, or removed when it holds none, then syncs the directory; the last is current then. Their LSNs. */
+function Log.adoptFiles(self: mut Log, names: Vec<string>, totals: Vec<i64>): Vec<i64> throws IoError {
+    self.claimWriter();
+    if (names.length === 0 || names.length !== totals.length) { throw osError(INVALID_ARGUMENT); }
+    const dropEmpty = !self.adopted && self.received === self.start;
+    const oldStart = self.start;
+    if (!self.adopted && !dropEmpty) {
+        const length = self.received - self.start;
+        if ((self.file.truncate(length)) !== length || !(self.file.sync())) { throw osError(-5); }
+    }
+    let lsns: Vec<i64> = []; let lsn = self.received;
+    for (const total of totals) { lsns.push(lsn); lsn += total; }
+    // When the current file is empty, lsns[0] reuses oldStart's filename; remove it first and restore on error
+    // so self.file is never left closed on a mid-step failure.
+    if (dropEmpty) {
+        self.file.dispose();
+        try {
+            try { self.dir.remove(fileName(oldStart)); } catch (e) { if (e.code !== NOT_FOUND) { throw e; } }
+            nameRuns(self.dir, names, lsns);
+            const last = lsns.length - 1;
+            const nextFile = self.dir.open(fileName(lsns[last]), READ);
+            let synced = false;
+            try { synced = self.dir.sync(); } catch (e) { nextFile.dispose(); throw e; }
+            if (!synced) { nextFile.dispose(); throw osError(-5); }
+            self.files.pop();
+            for (const k of range(0, names.length)) {
+                self.files.push(lsns[k]); self.start = lsns[k]; self.received = lsns[k] + totals[k]; self.allocated = totals[k];
+            }
+            self.file = nextFile; self.adopted = true;
+            return lsns;
+        } catch (err) {
+            try { self.file = self.dir.open(fileName(oldStart), READ | WRITE | CREATE); } catch {}
+            throw err;
+        }
+    }
+    // Non-empty current file: open the replacement file before disposing self.file so a mid-step error never closes it.
+    nameRuns(self.dir, names, lsns);
+    const last = lsns.length - 1;
+    const nextFile = self.dir.open(fileName(lsns[last]), READ);
+    let synced = false;
+    try { synced = self.dir.sync(); } catch (e) { nextFile.dispose(); throw e; }
+    if (!synced) { nextFile.dispose(); throw osError(-5); }
+    self.file.dispose();
+    for (const k of range(0, names.length)) {
+        self.files.push(lsns[k]); self.start = lsns[k]; self.received = lsns[k] + totals[k]; self.allocated = totals[k];
+    }
+    self.file = nextFile; self.adopted = true;
+    return lsns;
+}
+/** Sealing fsyncs every chunk and the final boundary before returning a receipt. It does
+ * not advance the applied/public cut. A failed fsync must stop the owning Engine. */
+export function Log.sealGroup(self: mut Log, group: mut GroupWriter): CommitRange throws IoError {
+    self.requireGroup(group, false);
+    if (group.chunks < 1) { throw osError(INVALID_ARGUMENT); }
+    const header = groupHeader(
+        {
+            kind: 2,
+            identity: group.identity,
+            ordinal: group.chunks,
+            sequence: group.sequence,
+            wall: group.wall,
+            operations: group.operations,
+            payloadBytes: group.payloadBytes,
+            digest: group.digest.digest(),
+            hashFrom: 0
+        }
+    );
+    const boundary = self.appendGroupFrame(group, [header]);
+    group.sealed = true;
+    try { self.syncFile(); } catch (error) { group.poisoned = true; throw error; }
+    return
+    {
+        kind: "group",
+        start: group.start,
+        end: group.received,
+        boundary,
+        identity: group.identity,
+        sequence: group.sequence,
+        wall: group.wall,
+        chunks: group.chunks,
+        operations: group.operations,
+        payloadBytes: group.payloadBytes
+    }
+    ;
+}
+/** The Engine calls this only after its prepared table publication succeeds. Stale aliases
+ * are fenced by the unchanged published source and exact physical tail ownership. */
+export function Log.publishGroup(self: mut Log, group: mut GroupWriter): i64 throws IoError {
+    self.requireGroup(group, true);
+    self.claimWriter();
+    self.end = self.received;
+    self.groupOwner = undefined;
+    group.closed = true;
+    return self.end;
+}
+/** Rollback is permitted only before a commit boundary was attempted. Once a boundary or
+ * sync may have reached storage, reopen must decide the outcome; never erase that evidence. */
+export function Log.abortGroup(self: mut Log, group: mut GroupWriter): bool throws IoError {
+    self.requireGroup(group, false);
+    self.claimWriter();
+    if (self.received === self.end) { self.groupOwner = undefined; group.closed = true; return true; }
+    if (group.start > self.start) {
+        let length: i64 = 0;
+        try { length = self.file.truncate(group.start - self.start); } catch (error) { group.poisoned = true; throw error; }
+        if (length !== group.start - self.start) { group.poisoned = true; throw osError(-5); }
+        self.allocated = length;
+        try { self.syncFile(); } catch (error) { group.poisoned = true; throw error; }
+    }
+    // A group across files (adoptGroupChunks) goes with its files.
+    else {
+        try { self.cutAt(group.start); } catch (error) { group.poisoned = true; throw error; }
+    }
+    self.received = self.end;
+    self.groupOwner = undefined;
+    group.closed = true;
+    return true;
+}
+/** The canonical WAL is the only spool: physical tail bytes are unpublished until the
+ * same frame verifier, Engine apply and fsync have succeeded. Restart repairs torn tails. */
+export function Log.appendReceived(self: mut Log, lsn: i64, data: bytes): i64 throws IoError {
+    self.requireWriter();
+    if (self.groupOwner !== undefined) { throw osError(-16); }
+    return self.appendReceivedIn(lsn, data);
+}
+function Log.appendReceivedIn(self: mut Log, lsn: i64, data: bytes): i64 throws IoError {
+    if (
+        lsn !== self.received
+            || self.start < 0
+            || self.received < self.start
+            || self.received < self.end
+            || data.length > MAX_RANGE_BYTES
+            || data.length > I64_MAX - self.received
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    if (data.length === 0) { return self.received; }
+    if (self.adopted) { self.nextFile(); }
+    self.claimWriter();
+    self.allocated = self.file.writeAhead(self.received - self.start, data, self.allocated, I64_MAX);
+    self.received += data.length;
+    return self.received;
+}
+/** Starts a file at the received end: an adopted run's file takes no more bytes. */
+function Log.nextFile(self: mut Log): bool throws IoError {
+    self.claimWriter();
+    const next = self.dir.open(fileName(self.received), READ | WRITE | CREATE);
+    let ok: bool;
+    try { ok = self.dir.sync(); } catch (e) { next.dispose(); throw e; }
+    if (!ok) { next.dispose(); throw osError(-5); }
+    self.file.dispose();
+    self.file = next; self.allocated = 0; self.adopted = false;
+    self.start = self.received;
+    self.files.push(self.received);
+    return true;
+}
+function Log.receivedRangeAt(
+    self: Log, scanner: mut FrameScanner, lsn: i64, maxBodyBytes: i64
+): Option<FrameRange> throws IoError {
+    if (lsn < self.end || lsn > self.received || maxBodyBytes < 1) { throw osError(INVALID_ARGUMENT); }
+    if (self.received - lsn<FRAME_HEADER) { return undefined; }
+    const offset = lsn - self.start;
+    const header = scanner.header.bytesAt(offset, FRAME_HEADER);
+    if (scanner.header.error !== undefined) { throw scanner.header.error!; }
+    if (scanner.header.bad || header.length !== FRAME_HEADER) { throw osError(-5); }
+    const length = i64(header.readU32LE(0));
+    if (length < 1 || length > MAX_BODY) { throw osError(-84); }
+    if (length > maxBodyBytes) { throw osError(-7); }
+    if (length > self.received - lsn - FRAME_HEADER) { return undefined; }
+    const verified = scanner.validLength(offset);
+    if (verified === undefined || verified !== length) { throw osError(-84); }
+    return Option.some<FrameRange>({lsn: lsn, length: length});
+}
+export function Log.receivedCommitCursor(self: Log): CommitCursor {
+    return {physical: {at: self.end, from: self.end}, from: self.end, tracker: commitTracker()};
+}
+/** Receiver progress may cross verified chunks without acknowledging them. Persist the
+ * cursor in the actor: each physical chunk is hashed once, even across partial transport. */
+export function Log.nextReceivedCommit(
+    self: Log, cursor: mut CommitCursor, context: ReadResources, maxBodyBytes: i64
+): Option<CommitRange> throws IoError {
+    context.require();
+    if (cursor.from !== self.end || cursor.physical.at < self.end || cursor.physical.at > self.received) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    let scanner = frameScanner(self.file, self.received - self.start, context);
+    try { return self.nextReceivedCommitIn(cursor, scanner, context, maxBodyBytes); } finally { scanner.dispose(); }
+}
+function Log.nextReceivedCommitIn(
+    self: Log, cursor: mut CommitCursor, scanner: mut FrameScanner, context: ReadResources, maxBodyBytes: i64
+): Option<CommitRange> throws IoError {
+    let physical = self; physical.end = self.received;
+    while (true) {
+        const frame = self.receivedRangeAt(scanner, cursor.physical.at, maxBodyBytes);
+        if (frame === undefined) { return undefined; }
+        let r = physical.frameReader(frame, context);
+        let tracker = cursor.tracker;
+        let complete: Option<CommitRange> = undefined;
+        try { complete = tracker.accept(frame, r); } finally { r.dispose(); }
+        cursor.tracker = tracker;
+        cursor.physical.at = frame.lsn + FRAME_HEADER + frame.length;
+        if (complete !== undefined) { return complete; }
+    }
+}
+export function Log.syncReceivedCommit(self: Log, commit: CommitRange): bool throws IoError {
+    self.requireReceivedCommit(commit);
+    return self.syncFile();
+}
+export function Log.publishReceivedCommit(self: mut Log, commit: CommitRange): i64 throws IoError {
+    self.requireReceivedCommit(commit);
+    self.claimWriter();
+    self.end = commit.end();
+    return self.end;
+}
+function Log.requireReceivedCommit(self: Log, commit: CommitRange): bool throws IoError {
+    self.requireWriter();
+    if (self.groupOwner !== undefined) { throw osError(-16); }
+    if (commit.start() !== self.end || commit.end() > self.received || commit.end() <= self.end) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return true;
+}
+
+/** Starts a new file at the current end, so a checkpoint can name it as where replay begins. */
+export function Log.rotate(self: mut Log): i64 throws IoError {
+    self.requirePublished();
+    if (self.start < 0 || self.end < self.start) { throw osError(INVALID_ARGUMENT); }
+    if (self.end === self.start) { return self.start; }
+    self.sync();
+    self.claimWriter(); const next = self.dir.open(fileName(self.end), READ | WRITE | CREATE);
+    let ok: bool;
+    try { ok = self.dir.sync(); } catch (e) { next.dispose(); throw e; }
+    if (!ok) { next.dispose(); throw osError(-5); }
+    // A closed file takes no more frames: the zeros written ahead of its end (File.writeAhead) go, which held up to 4 MiB
+    // of a quota each until a checkpoint removed the file. A failed cut only keeps them.
+    try { self.file.truncate(self.end - self.start); } catch {}
+    self.file.dispose();
+    self.file = next; self.allocated = 0;
+    self.start = self.end;
+    self.files.push(self.end);
+    return self.start;
+}
+/** Removes the files wholly before `lsn` (a checkpoint covers them). */
+export function Log.removeBefore(self: mut Log, lsn: i64): i64 throws IoError {
+    self.requirePublished();
+    self.claimWriter(); let kept: Vec<i64> = [];
+    let removed: i64 = 0;
+    let nextIndex: i64 = 0;
+    try {
+        for (const i of range(0, self.files.length)) {
+            nextIndex = i + 1;
+            if (i + 1 < self.files.length && self.files[i + 1] <= lsn) {
+                try {
+                    self.dir.remove(fileName(self.files[i]));
+                } catch (e) {
+                    if (e.code !== NOT_FOUND) {
+                        kept.push(self.files[i]);
+                        throw e;
+                    }
+                }
+                removed += 1;
+            }
+            else { kept.push(self.files[i]); }
+        }
+        if (removed > 0) { if (!(self.dir.sync())) { throw osError(-5); } }
+    } finally {
+        for (const j of range(nextIndex, self.files.length)) { kept.push(self.files[j]); }
+        self.files = kept;
+    }
+    return removed;
+}
+/** The whole frames of the log from `lsn` (a frame boundary), about `max` bytes of them (one
+ * larger frame alone), within the file holding `lsn`: the next call goes on in the next file.
+ * Empty at the end. Fails when that file was removed (a checkpoint covered it). */
+export function Log.read(self: Log, lsn: i64, max: i64): bytes throws IoError {
+    if (lsn < 0 || max < 0) { throw osError(INVALID_ARGUMENT); }
+    if (lsn >= self.end) { return b""; }
+    const source = self.fileAt(lsn);
+    // A bad frame throws: the finally still closes an owned file, or each failed read leaks a descriptor.
+    try { return framesAt(source.file, lsn - source.start, source.end - lsn, max); } finally {
+        if (source.owned) { source.file.dispose(); }
+    }
+}
+/** Locate a retained physical file; range and framed readers share its lifetime. */
+function Log.fileAt(self: Log, lsn: i64): LogFile throws IoError {
+    if (lsn < 0 || lsn > self.end) { throw osError(INVALID_ARGUMENT); }
+    // Rotation appends ordered cuts; seek once per range instead of walking retained history.
+    let lo: i64 = 0; let hi = self.files.length;
+    while (lo < hi) { const mid = lo + (hi - lo) / 2; if (self.files[mid] <= lsn) { lo = mid + 1; } else { hi = mid; } }
+    const at = lo - 1;
+    if (at < 0) { throw osError(-2); }
+    let end = self.end; if (at + 1 < self.files.length) { end = self.files[at + 1]; }
+    let file = self.file; let own = false;
+    if (at < self.files.length - 1) { file = self.dir.open(fileName(self.files[at]), READ); own = true; }
+    return LogFile(file, self.files[at], end, own);
+}
+function framesAt(file: File, offset: i64, left: i64, max: i64): bytes throws IoError {
+    let n = left; if (n > max) { n = max; }
+    let data = file.readAt(offset, n);
+    // Cut after the last whole frame; a first frame longer than `max` is read whole.
+    let cut: i64 = 0;
+    while (cut + FRAME_HEADER <= data.length) {
+        const length = i64(data.readU32LE(cut));
+        if (cut + FRAME_HEADER + length > data.length) { break; }
+        cut += FRAME_HEADER + length;
+    }
+    if (cut === 0 && data.length >= FRAME_HEADER) {
+        data = file.readAt(offset, FRAME_HEADER + i64(data.readU32LE(0)));
+        cut = data.length;
+    }
+    return data.slice(0, cut);
+}
+/** The existing shared revision distinguishes retained close IO from an active writer. */
+export function Log.closing(self: Log): bool {
+    return self.writerRevision > 0 && Memory.load(self.writer) === -self.writerRevision;
+}
+export function Log.dispose(self: Log): bool {
+    const revision = Memory.load(self.writer);
+    if (self.writerRevision < 1 || (revision !== self.writerRevision && revision !== -self.writerRevision)) {
+        return false;
+    }
+    // Closing fences append aliases before IO, but false must retain the original
+    // handle and revision for cleanup retry rather than certify its retirement.
+    Memory.store(self.writer, -self.writerRevision);
+    if (!self.file.dispose()) { return false; }
+    Memory.store(self.writer, 0);
+    return true;
+}
+/** A bounded range within one retained frame. Unlike read(), this never expands to a whole
+ * large transaction. Callers validate its declared range and versioned payload checksum. */
+export function Log.range(self: Log, lsn: i64, offset: i64, count: i64): bytes throws IoError {
+    if (
+        lsn < 0
+            || offset < 0
+            || count < 0
+            || count > MAX_RANGE_BYTES
+            || lsn > self.end
+            || count > self.end - lsn
+            || offset > self.end - lsn - count
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    if (lsn === self.end) { return b""; }
+    const source = self.fileAt(lsn);
+    if (count > source.end - lsn || offset > source.end - lsn - count) {
+        if (source.owned) { source.file.dispose(); }
+        throw osError(INVALID_ARGUMENT);
+    }
+    try {
+        return source.file.readExact(lsn - source.start + offset, count);
+    } finally {
+        if (source.owned) { source.file.dispose(); }
+    }
+}
+/** Raw replication bytes, bounded even inside a transaction larger than memory.
+ * A chunk may end inside a frame. Only the receiver's canonical WAL parser
+ * establishes a commit boundary; physical file boundaries are never crossed. */
+export function Log.chunk(self: Log, lsn: i64, max: i64): bytes throws IoError {
+    let r = self.chunkReaderIn(lsn, max, undefined);
+    let out: bytes = b""; let failed: IoError | undefined = undefined; let bad = false;
+    try { out = r.take(r.length); failed = r.error; bad = r.bad; } finally { r.dispose(); }
+    if (failed !== undefined) { throw failed; }
+    if (bad) { throw osError(-5); }
+    return out;
+}
+/** Verify the canonical frame CRC using bounded ranges before trusting header/index cuts. */
+export function Log.verifyFrame(self: Log, lsn: i64): i64 throws IoError {
+    const header = self.range(lsn, 0, FRAME_HEADER);
+    if (header.length !== FRAME_HEADER) { throw osError(-84); }
+    const length = i64(header.readU32LE(0));
+    if (length <= 0 || length > self.end - lsn - FRAME_HEADER) { throw osError(-84); }
+    let crc = checksumAppend(0u, header.slice(0, 4)); let offset: i64 = 0;
+    while (offset < length) {
+        let count = length - offset; if (count > READ_CHUNK) { count = READ_CHUNK; }
+        const part = self.range(lsn, FRAME_HEADER + offset, count);
+        if (part.length !== count) { throw osError(-84); }
+        crc = checksumAppend(crc, part); offset += count;
+    }
+    if (checksumFinish(crc) !== header.readU32LE(4)) { throw osError(-84); }
+    return length;
+}
+/** Cuts the log files of DIR (their STARTS) at AT: the files that start at or after it go, and the one before it ends
+ * there, synced, or an empty file starts there when none is before it. A file that starts at AT goes whole, never cut:
+ * it may be a run's file a group named (adoptGroupChunks), whose bytes are a segment's too. The file that ends the log
+ * now, open to write. */
+function cutFiles(dir: Disk, starts: Vec<i64>, at: i64): LogFile throws IoError {
+    let before: i64 = -1;
+    for (const start of starts) {
+        if (start >= at) { dir.remove(fileName(start)); } else if (start > before) { before = start; }
+    }
+    let start = before; let mode = READ | WRITE;
+    if (before < 0) { start = at; mode = READ | WRITE | CREATE; }
+    const file = dir.open(fileName(start), mode);
+    try { cutFile(dir, file, at - start); } catch (error) { file.dispose(); throw error; }
+    return { file, start, end: at, owned: true };
+}
+function cutFile(dir: Disk, file: File, length: i64): bool throws IoError {
+    if ((file.truncate(length)) !== length || !(file.sync()) || !(dir.sync())) { throw osError(-5); }
+    return true;
+}
+/** Cuts this log at AT, a group's start, with cutFiles: the file before it is current then. */
+function Log.cutAt(self: mut Log, at: i64): bool throws IoError {
+    self.claimWriter();
+    self.file.dispose();
+    const last = cutFiles(self.dir, self.files, at);
+    let kept: Vec<i64> = []; for (const start of self.files) { if (start < at) { kept.push(start); } }
+    if (kept.length === 0 || kept[kept.length - 1] !== last.start) { kept.push(last.start); }
+    self.file = last.file; self.start = last.start; self.files = kept; self.allocated = at - last.start;
+    self.adopted = false;
+    return true;
+}

@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The volume: state pages, snapshots and restore.
+import * as Memory from "vok/memory";
+import * as Crypto from "vok/crypto";
+import {hexEncode} from "vok/text";
+import * as Codec from "@vok/storage/codec";
+import {NativePages, nativePages, syncPages, closePages, pageFiles, NativeFiles} from "@vok/storage/disk";
+import * as FS from "./fs.vok";
+import * as Object from "@vok/storage/object";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Snapshot from "./snapshot.vok";
+import {Catalog, nativeCatalog, adoptCatalog, copyCatalog} from "@vok/storage/catalog";
+import * as Access from "@vok/storage/access";
+import {
+    Observer,
+    SessionRuntime,
+    ObjectOperation,
+    Volume,
+    SNAPSHOT_MAGIC,
+    MAX_LIFECYCLE_BYTES,
+    MAX_VOLUME_SNAPSHOT_BYTES,
+    MAX_OBJECT_OPERATIONS,
+    SHA256_BYTES,
+    MAX_OPERATION_BYTES,
+    CacheShare,
+    cacheShare,
+    pageBytes,
+    filesystemImage,
+    writeObjectOperation,
+    objectOperationExpired,
+    operationKey,
+    newObserver,
+    encodeObjectOperation,
+    decodeObjectOperation,
+    nativeOperationCatalog,
+    pages
+} from "./volume.vok";
+
+function Volume.cacheShare(self: Volume): CacheShare { return cacheShare(self.transport().network.memoryLimit()); }
+function Volume.freshPages(self: Volume): Ref<NativePages> throws string {
+    let identity = b"";
+    try {
+        const value = sys.randomBytes(32);
+        identity = value;
+    } catch {
+        throw "filesystem page identity unavailable";
+    }
+    const name = `FS-PAGES-${hexEncode(identity)}`;
+    const share = self.cacheShare();
+    let context = self.transport().network;
+    try {
+        const owner = nativePages(
+            self.raft.disk, context, `${name}-values`, `${name}-index`, identity, 4096, share.pageBytes, share.pageSlots
+        ); return owner;
+    } catch { throw "filesystem native page admission refused"; }
+}
+export function Volume.pageFilesystem(self: mut Volume): bool throws string {
+    if (self.fs.pages !== undefined) { return false; }
+    const owner = self.freshPages();
+    try { self.pageInto(owner); } catch (e) { try { closePages(owner); } catch {} throw e; }
+    Lifecycle.handOver(self.lifecycle, Memory.load(self.rootIndex));
+    self.checkpoint();
+    return true;
+}
+/** The file system, lifecycle, object operations and root index of the range in the pages of OWNER, with what their
+ * rows reach and nothing else: from managed state (pageFilesystem), or from the pages of another owner (compactPages).
+ * On an error the range keeps its state. */
+function Volume.pageInto(self: mut Volume, owner: Ref<NativePages>): bool throws string {
+    let candidate = self;
+    candidate.fs = FS.pageState(self.fs, owner);
+    candidate.lifecycle = Lifecycle.pageState(self.lifecycle, owner);
+    const operationTarget = nativeOperationCatalog(owner);
+    candidate.objectOperations = copyCatalog<ObjectOperation>(self.objectOperations, operationTarget, op => {
+        return op;
+    });
+    candidate.rootIndex = Memory.create(candidate.rootProjection());
+    candidate.indexRoots(1);
+    candidate.indexRoots(2);
+    candidate.indexRoots(3);
+    self = candidate;
+    return true;
+}
+/** Writes the state of the range into fresh page files when the old ones hold mostly superseded pages (STORAGE-F06-11,
+ * S17), so a checkpoint, a snapshot transfer and a restart read only what the state reaches. It waits for an open
+ * capture and a collection, which hold pages of the old owner. The old owner, when it compacted: the caller closes it
+ * after the checkpoint, and Volume.retirePages removes its files once no image names them. */
+export function Volume.compactPages(self: mut Volume): Option<Ref<NativePages>> throws string {
+    if (self.fs.pages === undefined) { return undefined; }
+    const size = pageBytes(self.fs.pages!);
+    if (self.compacted === 0) { self.compacted = size; }
+    if (
+        size - self.compacted <= self.compacted
+            || size - self.compacted <= self.slack
+            || Lifecycle.capturing(self.lifecycle)
+            || self.collector !== undefined
+    ) {
+        return undefined;
+    }
+    const previous = self.fs.pages!;
+    const owner = self.freshPages();
+    // A failed copy leaves its files to the next Volume.retirePages.
+    try { self.pageInto(owner); } catch (e) { try { closePages(owner); } catch {} throw e; }
+    return previous;
+}
+/** The digests of the images the range still needs: its base, and the image each transfer to a peer sends. */
+function Volume.keptImages(self: Volume): Vec<bytes> {
+    let keep: Vec<bytes> = [];
+    if (self.raft.base.data.length > 0) { keep.push(Crypto.sha256(self.raft.base.data)); }
+    for (const sent of self.transport().snapshots.values()) {
+        if (sent.data.length > 0 && sent.index !== self.raft.base.index) { keep.push(Crypto.sha256(sent.data)); }
+    }
+    return keep;
+}
+/** Removes the page files and bindings no kept image names (Snapshot.retire). */
+export function Volume.retirePages(self: Volume): i64 throws string {
+    if (self.fs.pages === undefined) { return 0; }
+    const pages = Memory.load(self.fs.pages!);
+    return Snapshot.retire(self.raft.disk, self.keptImages(), [pages.dataPath, pages.indexPath]);
+}
+export function Volume.snapshotFiles(self: Volume, image: bytes): Vec<Snapshot.TransferFile> throws string {
+    if (!FS.nativeImage(filesystemImage(image))) { return []; }
+    const saved = Snapshot.binding(self.raft.disk, Crypto.sha256(image));
+    if (saved === undefined) { throw "native snapshot lacks its published file binding"; }
+    const value = saved;
+    return
+    [{ path: value.dataPath, size: value.dataEnd }, { path: value.indexPath, size: value.indexEnd }]
+    ;
+}
+export function Volume.bindSnapshot(self: Volume, image: bytes): bool throws string {
+    if (self.fs.pages === undefined) { return false; }
+    const pages = Memory.load(self.fs.pages!);
+    let closure: NativeFiles = {
+        object: pages.object, dataPath: pages.dataPath, indexPath: pages.indexPath, dataEnd: 0, indexEnd: 0
+    };
+    try {
+        const files = pageFiles(self.fs.pages!);
+        closure = files;
+    } catch {
+        throw "shared native page closure cannot be measured";
+    }
+    let ok: bool;
+    try { ok = syncPages(self.fs.pages!); } catch { throw "filesystem native page synchronization failed"; }
+    if (!ok) { throw "filesystem native page synchronization unconfirmed"; }
+    return Snapshot.bind(
+        self.raft.disk,
+        Crypto.sha256(image),
+        {
+            object: closure.object,
+            dataPath: closure.dataPath,
+            indexPath: closure.indexPath,
+            dataEnd: closure.dataEnd,
+            indexEnd: closure.indexEnd,
+            maxPageBytes: pages.maxPageBytes
+        }
+    );
+}
+export function Volume.recordObjectOperation(self: mut Volume, op: ObjectOperation): void {
+    let encoded = b"";
+    writeObjectOperation(encoded, op);
+    assert(self.objectOperations.put(operationKey(op.principal, op.id), op));
+    self.objectOperationBytes += encoded.length;
+    if (self.objectOperations.length === 1 || op.requestTime < self.objectOperationOldest) {
+        self.objectOperationOldest = op.requestTime;
+    }
+}
+/** Only the committed envelope advances expiry. The oldest row is a derived
+ * scan gate, so ordinary publications do not traverse the native ledger. */
+export function Volume.expireObjectOperations(self: mut Volume, now: i64): void {
+    if (self.objectOperations.length === 0 || !objectOperationExpired(self.objectOperationOldest, now)) { return; }
+    let expired: Vec<bytes> = [];
+    let oldest: i64 = 9223372036854775807;
+    let cursor = self.objectOperations.cursor();
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        const op = row;
+        if (objectOperationExpired(op.requestTime, now)) {
+            expired.push(operationKey(op.principal, op.id));
+            self.objectOperationBytes -= encodeObjectOperation(op).length;
+        } else if (op.requestTime < oldest) {
+            oldest = op.requestTime;
+        }
+    }
+    for (const key of expired) { assert(self.objectOperations.remove(key)); } self.objectOperationOldest = oldest;
+}
+export function Volume.restore(self: mut Volume, data: bytes): bool throws string {
+    let candidate = self; candidate.restoreImage(data);
+    if (candidate.fs.history !== self.fs.history) {
+        if (candidate.fs.pages !== undefined) { try { closePages(candidate.fs.pages!); } catch {} }
+        throw "snapshot history differs from admitted common range identity";
+    }
+    self = candidate; return true;
+}
+export function Volume.restoreImage(self: mut Volume, data: bytes): bool throws string {
+    let pages: Ref<NativePages> | undefined = undefined;
+    if (FS.nativeImage(filesystemImage(data))) {
+        const saved = Snapshot.binding(self.raft.disk, Crypto.sha256(data));
+        if (saved === undefined) { throw "native filesystem snapshot lacks physical closure binding"; }
+        const share = self.cacheShare();
+        let context = self.transport().network;
+        pages = Snapshot.openBinding(self.raft.disk, context, saved, share.pageBytes, share.pageSlots);
+    }
+    try { return self.restoreImageIn(data, pages); } catch (e) {
+        if (pages !== undefined) { try { closePages(pages); } catch {} }
+        throw e;
+    }
+}
+function Volume.restoreImageIn(self: mut Volume, data: bytes, pages: Option<Ref<NativePages>>): bool throws string {
+    let body = b"";
+    const b = Codec.unseal(data);
+    if (b !== undefined) { body = b; } else { throw "volume snapshot checksum mismatch"; }
+    const magic = SNAPSHOT_MAGIC;
+    if (body.length < magic.length || body.slice(0, magic.length) !== magic) {
+        throw "invalid volume snapshot version";
+    }
+    let r = Codec.reader(body);
+    r.at = magic.length;
+    const lifecycle = Lifecycle.decodePages(r.blobWithin(MAX_LIFECYCLE_BYTES), self.fs.policy.tenant, pages);
+    let projected = self;
+    projected.lifecycle = lifecycle;
+    projected.projectPolicy();
+    const filesystem = r.blobWithin(MAX_VOLUME_SNAPSHOT_BYTES);
+    let files: FS.State | undefined = undefined;
+    if (pages !== undefined) {
+        files = FS.decodeNativeState(filesystem, projected.fs.policy, FS.nativeLimits(), pages);
+    } else {
+        files = FS.decodeState(filesystem, projected.fs.policy, FS.limits());
+    }
+    const objects = Object.decodeState(r.blobWithin(Object.MAX_SNAPSHOT), projected.objects.policy);
+    const authorization = Access.decodeAuthorization(r.blobWithin(Access.MAX_AUTHORIZATION));
+    let operations = new Catalog<ObjectOperation>(false);
+    let operationBytes: i64 = 0;
+    const count = r.int64();
+    if (count < -1 || count > MAX_OBJECT_OPERATIONS || (count === -1 && pages === undefined)) {
+        throw "volume object idempotency admission exceeded";
+    }
+    if (count === -1) {
+        operationBytes = r.int64();
+        if (operationBytes < 0) { throw "native object outcome accounting is invalid"; }
+        const root = r.nativeCatalog(pages!);
+        try {
+            const catalog = adoptCatalog<ObjectOperation>(pages!, root, encodeObjectOperation, decodeObjectOperation);
+            operations = catalog;
+        } catch {
+            throw "native object outcome root refused";
+        }
+        let measured: i64 = 0;
+        let cursor = operations.cursor();
+        while (true) {
+            const row = cursor.nextSlot();
+            if (row === undefined) { break; }
+            let checked: ObjectOperation | undefined = undefined;
+            try {
+                const value = operations.getAtSlotChecked(row);
+                checked = value;
+            } catch {
+                throw "native object outcome row refused";
+            }
+            if (checked === undefined) { throw "native object outcome row is missing"; }
+            const op = checked;
+            if (op.revision > authorization.revision) {
+                throw "native outcome authorization revision exceeds its committed authority";
+            }
+            if (operations.keyAtSlot(row)! !== operationKey(op.principal, op.id)) {
+                throw "native object outcome key differs from its principal and identity";
+            }
+            const bytes = encodeObjectOperation(op).length;
+            if (measured > 4611686018427387903 - bytes) {
+                throw "native object outcome accounting overflow";
+            }
+            measured += bytes;
+        }
+        if (measured !== operationBytes) { throw "native object outcome accounting mismatch"; }
+    }
+    let inlineCount = count;
+    if (inlineCount < 0) { inlineCount = 0; }
+    for (const i of range(0, inlineCount)) {
+        const principal: Access.Principal = { uid: r.int64(), gid: r.int64() };
+        const revision = r.int64();
+        let intentReader = Codec.reader(r.blobWithin(4096));
+        const intents = Access.readIntents(intentReader);
+        if (intentReader.bad || !intentReader.done()) { throw "invalid operation authorization intents"; }
+        const id = r.textWithin(MAX_OPERATION_BYTES);
+        const digest = r.blobWithin(SHA256_BYTES);
+        const outcome = r.objectOutcome();
+        const requestTime = r.int64();
+        if (
+            requestTime < 0
+                || r.bad
+                || id.byteLength === 0
+                || digest.length !== SHA256_BYTES
+                || principal.uid < 0
+                || principal.gid < 0
+                || revision < 1
+                || revision > authorization.revision
+        ) {
+            throw "invalid volume idempotency snapshot";
+        }
+        const key = operationKey(principal, id);
+        if (operations.get(key) !== undefined) { throw "duplicate volume idempotency key"; }
+        const op: ObjectOperation = { id, digest, outcome, principal, revision, intents, requestTime };
+        let encoded = b"";
+        writeObjectOperation(encoded, op);
+        operationBytes += encoded.length;
+        operations.put(key, op);
+    }
+    if (r.bad || !r.done()) { throw "invalid volume snapshot body"; }
+    self.authorization = Memory.create(authorization);
+    self.keys.store(Access.keys(authorization));
+    self.lifecycle = lifecycle;
+    self.fs = files!;
+    self.objects = objects;
+    self.objectOperations = operations;
+    self.objectOperationBytes = operationBytes;
+    self.objectOperationOldest = 9223372036854775807;
+    let oldest = operations.cursor();
+    while (true) {
+        const row = oldest.next();
+        if (row === undefined) { break; }
+        if (row.requestTime < self.objectOperationOldest) { self.objectOperationOldest = row.requestTime; }
+    }
+    self.sessionRuntime = Memory.create(
+        ({ observer: new Observer(), completions: [], projection: undefined, stale: [] } satisfies SessionRuntime)
+    );
+    self.rootIndex = Memory.create(self.rootProjection());
+    self.indexRoots(1);
+    self.indexRoots(2);
+    self.indexRoots(3);
+    return true;
+}

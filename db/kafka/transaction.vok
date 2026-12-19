@@ -1,0 +1,718 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The Kafka transaction coordinator: a batch reserves its offsets when staged; EndTxn publishes or aborts them, and
+// the group offsets the transaction commits (TxnOffsetCommit) with them.
+import {I64_MAX} from "vok/math";
+import {base64Encode, base64Decode} from "vok/text";
+import {Engine, Tx, readOnly} from "../core/engine.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {validIdentity} from "../core/catalogrecord.vok";
+import * as Catalog from "../core/catalog.vok";
+import * as Codec from "@vok/storage/codec";
+import * as Store from "./store.vok";
+import * as Wire from "./protocol.vok";
+
+const TRANSACTION_KIND = "kafka.transaction";
+/** The transactional ids a tenant holds at most: expireIn reads them all in one listing. */
+const MAX_TRANSACTIONS: i64 = 4096;
+/** The one publication mode, kept in the encoding: offsets are reserved when a batch is staged. */
+const MODE = "reserved";
+const TRANSACTION_BYTES: i64 = 32768;
+const TRANSACTION_ROWS: i64 = 4096;
+const TRANSACTION_BATCHES: i64 = 256;
+/** A batch the transaction staged into PARTITION of TOPIC (DATA: its descriptor), and an offset range it published. */
+export type Input = {topic: string; partition: i64; data: bytes;};
+export type Offset = {topic: string; partition: i64; offset: i64; count: i64;};
+export type Transaction = {
+    identity: string;
+    id: i64;
+    epoch: i64;
+    turn: i64;
+    sequence: i64;
+    status: string;
+    timeout: i64;
+    deadline: i64;
+    payloadBytes: i64;
+    inputs: Vec<Input>;
+    offsets: Vec<Offset>;
+    revision: i64;
+};
+export type Publication = {turn: i64; committed: bool; offsets: Vec<Offset>; changed: bool;};
+function writer(e: Engine): bool throws DbError {
+    if (e.failed !== "") { throw readOnly(e.failed); }
+    if (e.standby) { throw dbError({ kind: "stopped" }, "transaction coordinator requires the primary"); }
+    return true;
+}
+function encode(t: Transaction): string throws DbError {
+    let out = b"";
+    out.push(3u);
+    Codec.writeText(out, t.identity);
+    for (const n of [t.id, t.epoch, t.turn, t.sequence, t.timeout, t.deadline]) { Codec.writeInt(out, n); }
+    Codec.writeText(out, t.status);
+    Codec.writeText(out, MODE);
+    Codec.writeInt(out, t.payloadBytes);
+    Codec.writeInt(out, t.inputs.length);
+    for (const input of t.inputs) {
+        Codec.writeText(out, input.topic); Codec.writeInt(out, input.partition); Codec.writeBlob(out, input.data);
+    }
+    Codec.writeInt(out, t.offsets.length);
+    for (const offset of t.offsets) {
+        Codec.writeText(out, offset.topic);
+        Codec.writeInt(out, offset.partition);
+        Codec.writeInt(out, offset.offset);
+        Codec.writeInt(out, offset.count);
+    }
+    if (out.length > TRANSACTION_BYTES) {
+        throw dbError({ kind: "limit" }, "transaction exceeds fixed 32KiB coordinator credit");
+    }
+    Codec.seal(out);
+    return base64Encode(out);
+}
+function decode(record: Catalog.Record): Transaction throws DbError {
+    if (record.payload.byteLength > 43696) {
+        throw dbError({ kind: "corrupt" }, "transaction exceeds encoded coordinator credit");
+    }
+    const decoded = base64Decode(record.payload);
+    if (decoded === undefined || decoded.length > TRANSACTION_BYTES + 4) {
+        throw dbError({ kind: "corrupt" }, "invalid transaction encoding");
+    }
+    const body = Codec.unseal(decoded);
+    if (body === undefined) { throw dbError({ kind: "corrupt" }, "invalid transaction checksum"); }
+    let r = Codec.reader(body);
+    const version = r.byte();
+    const identity = r.text();
+    const id = r.int64();
+    const epoch = r.int64();
+    const turn = r.int64();
+    const sequence = r.int64();
+    const timeout = r.int64();
+    const deadline = r.int64();
+    const status = r.text();
+    const mode = r.text();
+    const payloadBytes = r.int64();
+    const count = r.int64();
+    if (
+        version !== 3u
+            || r.bad
+            || identity !== record.identity
+            || !validIdentity(record.tenant, TRANSACTION_KIND, identity)
+            || id < 1
+            || epoch < 0
+            || epoch > 32767
+            || turn < 0
+            || sequence < 0
+            || timeout < 1
+            || timeout > 900000
+            || deadline < 0
+            || count < 0
+            || count > TRANSACTION_BATCHES
+            || mode !== MODE
+            || payloadBytes < 0
+            || payloadBytes > Wire.MAX_REQUEST
+            || (status !== "ready" && status !== "open" && status !== "committed" && status !== "aborted")
+    ) {
+        throw dbError({ kind: "corrupt" }, "invalid transaction metadata");
+    }
+    let inputs: Vec<Input> = []; let rows: i64 = 0;
+    let charged: i64 = 0;
+    for (const i of range(0, count)) {
+        const topic = r.text();
+        const partition = r.int64();
+        const data = r.blobWithin(TRANSACTION_BYTES);
+        if (r.bad || topic.byteLength < 1 || topic.byteLength > 249 || partition < 0) {
+            throw dbError({ kind: "corrupt" }, "truncated transaction input");
+        }
+        const d = descriptor(data);
+        const size = d.count;
+        if (d.payloadBytes > Wire.MAX_REQUEST - charged) {
+            throw dbError({ kind: "corrupt" }, "reserved payload credit exceeded");
+        }
+        charged += d.payloadBytes;
+        if (size < 1 || size > TRANSACTION_ROWS - rows) {
+            throw dbError({ kind: "corrupt" }, "invalid transaction input row credit");
+        }
+        rows += size;
+        inputs.push({topic: topic, partition: partition, data: data});
+    }
+    if (payloadBytes !== charged) {
+        throw dbError({ kind: "corrupt" }, "transaction payload accounting differs");
+    }
+    const n = r.int64();
+    if (n < 0 || n > TRANSACTION_BATCHES) {
+        throw dbError({ kind: "corrupt" }, "invalid transaction outcome count");
+    }
+    let offsets: Vec<Offset> = [];
+    for (const i of range(0, n)) {
+        const topic = r.text();
+        const partition = r.int64();
+        const offset = r.int64();
+        const size = r.int64();
+        if (
+            r.bad
+                || partition < 0
+                || topic.byteLength < 1
+                || topic.byteLength > 249
+                || offset < 0
+                || size < 1
+                || size > TRANSACTION_ROWS
+                || offset > I64_MAX - size
+        ) {
+            throw dbError({ kind: "corrupt" }, "invalid transaction outcome");
+        }
+        offsets.push({topic: topic, partition: partition, offset: offset, count: size});
+    }
+    if (
+        r.bad
+            || !r.done()
+            || (status !== "open" && count !== 0)
+            || (status !== "committed" && n !== 0)
+            || (status === "ready" && (turn !== 0 || sequence !== 0 || deadline !== 0))
+            || (status === "open" && (turn === 0 || deadline === 0))
+    ) {
+        throw dbError({ kind: "corrupt" }, "invalid transaction state geometry");
+    }
+    return {
+        identity: identity,
+        id: id,
+        epoch: epoch,
+        turn: turn,
+        sequence: sequence,
+        status: status,
+        timeout: timeout,
+        deadline: deadline,
+        payloadBytes: payloadBytes,
+        inputs: inputs,
+        offsets: offsets,
+        revision: record.revision
+    };
+}
+type Descriptor = {first: i64; count: i64; sequence: i64; payloadBytes: i64;};
+function descriptor(data: bytes): Descriptor throws DbError {
+    let r = Codec.reader(data);
+    const first = r.int64();
+    const count = r.int64();
+    const sequence = r.int64();
+    const payloadBytes = r.int64();
+    if (
+        r.bad
+            || !r.done()
+            || first < 0
+            || count < 1
+            || count > 4096
+            || first > I64_MAX - count
+            || !Wire.sequenceFits(sequence, count)
+            || payloadBytes < 61
+            || payloadBytes > Wire.MAX_REQUEST
+    ) {
+        throw dbError({ kind: "corrupt" }, "invalid bounded reserved batch descriptor");
+    }
+    return {first: first, count: count, sequence: sequence, payloadBytes: payloadBytes};
+}
+/** Embedded and physical callers share the same coordinator and receipt rules. */
+export function loadIn(
+    e: Engine, tx: mut Tx, tenant: string, identity: string, backing: mut Catalog.Backing
+): Transaction throws DbError {
+    if (!validIdentity(tenant, TRANSACTION_KIND, identity)) {
+        throw dbError({ kind: "invalid" }, "invalid transactional identity");
+    }
+    const found = Catalog.loadIn(e, tx, tenant, TRANSACTION_KIND, identity, backing);
+    if (found === undefined) {
+        throw dbError({ kind: "missing" }, "transactional identity does not exist");
+    }
+    const t = decode(found);
+    const binding = Store.producerBindingIn(e, tx, tenant, t.id, backing);
+    if (binding === undefined || binding.identity !== identity || binding.epoch !== t.epoch) {
+        throw dbError({ kind: "corrupt" }, "transaction and producer binding disagree");
+    }
+    return t;
+}
+function saveIn(
+    e: Engine, tx: mut Tx, tenant: string, t: Transaction, backing: mut Catalog.Backing
+): Transaction throws DbError {
+    const payload = encode(t);
+    const stored = Catalog.storeIn(e, tx, tenant, TRANSACTION_KIND, t.identity, t.revision, payload, backing);
+    let next = t;
+    next.revision = stored.revision;
+    return next;
+}
+function require(t: Transaction, id: i64, epoch: i64, turn: i64): bool throws DbError {
+    if (t.id !== id || t.epoch !== epoch) {
+        throw dbError({ kind: "kafka", number: 47 }, "transactional producer epoch is fenced");
+    }
+    if (t.turn !== turn) {
+        throw dbError({ kind: "kafka", number: 48 }, "transaction turn changed; old publication cannot be replayed");
+    }
+    return true;
+}
+/** Reinitialization durably aborts unpublished staging and fences every old epoch in one Tx. */
+export function initializeReservedIn(
+    e: Engine, tx: mut Tx, tenant: string, identity: string, timeout: i64, now: i64, backing: mut Catalog.Backing
+): Transaction throws DbError {
+    const before = tx.ops.length;
+    try {
+        const t = stageInitializeIn(e, tx, tenant, identity, timeout, now, backing);
+        return t;
+    } catch (error) {
+        e.truncate(tx, before);
+        throw error;
+    }
+}
+function stageInitializeIn(
+    e: Engine, tx: mut Tx, tenant: string, identity: string, timeout: i64, now: i64, backing: mut Catalog.Backing
+): Transaction throws DbError {
+    writer(e);
+    if (!validIdentity(tenant, TRANSACTION_KIND, identity) || timeout < 1 || timeout > 900000) {
+        throw dbError({ kind: "invalid" }, "transaction identity and timeout 1..900000ms are required");
+    }
+    Catalog.initializeIn(e, tx, backing);
+    const found = Catalog.loadIn(e, tx, tenant, TRANSACTION_KIND, identity, backing);
+    let id: i64 = 0;
+    let epoch: i64 = 0;
+    let revision: i64 = 0;
+    if (now <= 0) {
+        throw dbError({ kind: "invalid" }, "reserved initialization requires System.time wall clock");
+    }
+    if (found !== undefined) {
+        let old = loadIn(e, tx, tenant, identity, backing);
+        if (old.epoch === 32767) {
+            throw dbError({ kind: "limit" }, "transactional producer epoch exhausted; explicit new identity required");
+        }
+        if (old.status === "open") {
+            stageFinishIn(e, tx, tenant, identity, old.id, old.epoch, old.turn, false, now, backing);
+            old = loadIn(e, tx, tenant, identity, backing);
+        }
+        id = old.id;
+        epoch = old.epoch + 1;
+        revision = old.revision;
+    } else {
+        if (
+            (Catalog.listIn(e, tx, tenant, TRANSACTION_KIND, MAX_TRANSACTIONS, backing)).length >= MAX_TRANSACTIONS
+        ) {
+            throw dbError({ kind: "limit" }, "a tenant holds at most 4096 transactional ids");
+        }
+        id = Store.initProducerIn(e, tx, tenant, backing);
+    }
+    Store.bindProducerIn(e, tx, tenant, id, identity, epoch, backing);
+    return saveIn(
+        e,
+        tx,
+        tenant,
+        {
+            identity: identity,
+            id: id,
+            epoch: epoch,
+            turn: 0,
+            sequence: 0,
+            status: "ready",
+            timeout: timeout,
+            deadline: 0,
+            payloadBytes: 0,
+            inputs: [],
+            offsets: [],
+            revision: revision
+        },
+        backing
+    );
+}
+/** Wall-clock milliseconds from System.time; no persisted process-monotonic timer. */
+export function beginIn(
+    e: Engine, tx: mut Tx, tenant: string, identity: string, id: i64, epoch: i64, now: i64, backing: mut Catalog.Backing
+): Transaction throws DbError {
+    const before = tx.ops.length;
+    try {
+        const t = stageBeginIn(e, tx, tenant, identity, id, epoch, now, backing);
+        return t;
+    } catch (error) {
+        e.truncate(tx, before);
+        throw error;
+    }
+}
+function stageBeginIn(
+    e: Engine, tx: mut Tx, tenant: string, identity: string, id: i64, epoch: i64, now: i64, backing: mut Catalog.Backing
+): Transaction throws DbError {
+    writer(e);
+    let t = loadIn(e, tx, tenant, identity, backing);
+    require(t, id, epoch, t.turn);
+    if (now <= 0 || now > I64_MAX - t.timeout) {
+        throw dbError({ kind: "invalid" }, "valid bounded wall-clock transaction deadline required");
+    }
+    if (t.status === "open") {
+        if (now >= t.deadline) {
+            throw dbError({ kind: "kafka", number: 48 }, "transaction deadline expired; explicit abort required");
+        }
+        return t;
+    }
+    if (t.turn === I64_MAX) { throw dbError({ kind: "limit" }, "transaction turn exhausted"); }
+    t.turn += 1;
+    t.deadline = now + t.timeout;
+    t.status = "open";
+    t.inputs = [];
+    t.offsets = [];
+    t.payloadBytes = 0;
+    return saveIn(e, tx, tenant, t, backing);
+}
+/** Offset reservation and receipt commit with rows; coordinator retains descriptors, no payload copy. */
+export function stageReservedIn(
+    e: Engine,
+    tx: mut Tx,
+    tenant: string,
+    identity: string,
+    producer: Wire.ProducerBatch,
+    turn: i64,
+    topic: string,
+    partition: i64,
+    records: Vec<Wire.Record>,
+    now: i64,
+    backing: mut Catalog.Backing
+): Store.Produced throws DbError {
+    const before = tx.ops.length;
+    try { const result = stageReservedInputIn(
+        e, tx, tenant, identity, producer, turn, topic, partition, records, now, backing
+    ); return result; } catch (error) { e.truncate(tx, before); throw error; }
+}
+function stageReservedInputIn(
+    e: Engine,
+    tx: mut Tx,
+    tenant: string,
+    identity: string,
+    producer: Wire.ProducerBatch,
+    turn: i64,
+    topic: string,
+    partition: i64,
+    records: Vec<Wire.Record>,
+    now: i64,
+    backing: mut Catalog.Backing
+): Store.Produced throws DbError {
+    writer(e);
+    let t = loadIn(e, tx, tenant, identity, backing);
+    require(t, producer.id, producer.epoch, turn);
+    if (t.status !== "open" || now <= 0 || now >= t.deadline) {
+        throw dbError({ kind: "kafka", number: 48 }, "reserved transaction is not open at a valid wall-clock deadline");
+    }
+    let encoded = b"";
+    try {
+        const data = Wire.transactionalBatch(0, records, Wire.MAX_REQUEST, producer);
+        encoded = data;
+    } catch (error) {
+        throw dbError({ kind: "format" }, error.message);
+    }
+    let rows = records.length;
+    let previous = false;
+    for (const input of t.inputs) {
+        const d = descriptor(input.data);
+        rows += d.count;
+        if (input.topic === topic && input.partition === partition && d.sequence === producer.sequence) {
+            previous = true;
+        }
+    }
+    if (
+        !previous
+            && (
+                rows > TRANSACTION_ROWS
+                    || t.inputs.length >= TRANSACTION_BATCHES
+                    || encoded.length > Wire.MAX_REQUEST - t.payloadBytes
+                    || t.sequence === I64_MAX
+            )
+    ) {
+        throw dbError({ kind: "limit" }, "reserved transaction row/payload/batch credit exceeded");
+    }
+    const admitted = Store.appendReservedIn(
+        e, tx, tenant, topic, partition, records, producer, {identity: identity, turn: turn}, backing
+    );
+    if (!admitted.accepted) {
+        let found = false;
+        for (const input of t.inputs) {
+            const d = descriptor(input.data);
+            if (
+                input.topic === topic
+                    && input.partition === partition
+                    && d.first === admitted.offset
+                    && d.sequence === producer.sequence
+                    && d.count === records.length
+            ) {
+                found = true;
+            }
+        }
+        if (!found) {
+            throw dbError({ kind: "corrupt" }, "accepted receipt has no coordinator reservation");
+        }
+        return admitted;
+    }
+    let data = b"";
+    for (const n of [admitted.offset, records.length, producer.sequence, encoded.length]) { Codec.writeInt(data, n); }
+    t.inputs.push({topic: topic, partition: partition, data: data});
+    t.payloadBytes += encoded.length;
+    t.sequence += 1;
+    saveIn(e, tx, tenant, t, backing);
+    return admitted;
+}
+/** The record of the group offsets a transaction commits (TxnOffsetCommit), one per transactional identity. */
+const OFFSETS_KIND = "kafka.transaction-offsets";
+/** The groups whose offsets a transaction commits at most, and the bytes of its offsets' record. */
+const OFFSET_GROUPS: i64 = 16;
+const OFFSETS_BYTES: i64 = 49152;
+/** An offset a transaction commits: of partition PARTITION of TOPIC, with its METADATA. */
+export type PartitionOffset = {topic: string; partition: i64; offset: i64; metadata: string;};
+/** The groups the open TURN added (AddOffsetsToTxn) and the offsets it commits for them (GROUP: a place in GROUPS).
+ * They become the groups' committed offsets in the Tx of the turn's commit, and go with its abort: until then OffsetFetch
+ * does not see them. Each end of a turn empties them (stageFinishIn), so a record of the open turn is that turn's. */
+type GroupOffset = {group: i64; at: PartitionOffset;};
+type Offsets = {turn: i64; groups: Vec<string>; offsets: Vec<GroupOffset>; revision: i64;};
+function offsetsIn(
+    e: Engine, tx: mut Tx, tenant: string, identity: string, backing: mut Catalog.Backing
+): Offsets throws DbError {
+    const found = Catalog.loadIn(e, tx, tenant, OFFSETS_KIND, identity, backing);
+    if (found === undefined) { return {turn: 0, groups: [], offsets: [], revision: 0}; }
+    const decoded = base64Decode(found.payload);
+    if (decoded === undefined) { throw dbError({ kind: "corrupt" }, "invalid transaction offsets encoding"); }
+    const body = Codec.unseal(decoded);
+    if (body === undefined) { throw dbError({ kind: "corrupt" }, "invalid transaction offsets checksum"); }
+    let r = Codec.reader(body);
+    const version = r.byte(); const turn = r.int64();
+    let groups: Vec<string> = [];
+    // Counts are at most what the rest can hold: a group is 5 bytes or more, an offset 33.
+    for (const i of range(0, r.count64(5))) { groups.push(r.textWithin(Store.GROUP_BYTES)); }
+    let offsets: Vec<GroupOffset> = [];
+    for (const i of range(0, r.count64(33))) {
+        const group = r.int64(); const topic = r.textWithin(249); const partition = r.int64(); const offset = r.int64();
+        const metadata = r.textWithin(Store.OFFSET_METADATA_BYTES);
+        if (group < 0 || group >= groups.length || partition < 0) { r.bad = true; }
+        offsets.push({group: group, at: {topic: topic, partition: partition, offset: offset, metadata: metadata}});
+    }
+    if (version !== 1u || r.bad || !r.done() || turn < 0 || groups.length > OFFSET_GROUPS) {
+        throw dbError({ kind: "corrupt" }, "invalid transaction offsets");
+    }
+    return {turn: turn, groups: groups, offsets: offsets, revision: found.revision};
+}
+function saveOffsetsIn(
+    e: Engine, tx: mut Tx, tenant: string, identity: string, o: Offsets, backing: mut Catalog.Backing
+): bool throws DbError {
+    let out = b"";
+    out.push(1u);
+    Codec.writeInt(out, o.turn);
+    Codec.writeInt(out, o.groups.length);
+    for (const group of o.groups) { Codec.writeText(out, group); }
+    Codec.writeInt(out, o.offsets.length);
+    for (const p of o.offsets) {
+        Codec.writeInt(out, p.group); Codec.writeText(out, p.at.topic); Codec.writeInt(out, p.at.partition);
+        Codec.writeInt(out, p.at.offset); Codec.writeText(out, p.at.metadata);
+    }
+    if (out.length > OFFSETS_BYTES) {
+        throw dbError({ kind: "limit" }, "a transaction's group offsets exceed 48KiB");
+    }
+    Codec.seal(out);
+    Catalog.storeIn(e, tx, tenant, OFFSETS_KIND, identity, o.revision, base64Encode(out), backing);
+    return true;
+}
+/** AddOffsetsToTxn: the transaction of IDENTITY, begun when it is not open, will commit offsets of GROUP. */
+export function addOffsetsIn(
+    e: Engine,
+    tx: mut Tx,
+    tenant: string,
+    identity: string,
+    id: i64,
+    epoch: i64,
+    group: string,
+    now: i64,
+    backing: mut Catalog.Backing
+): bool throws DbError {
+    const before = tx.ops.length;
+    try {
+        const added = stageAddOffsetsIn(e, tx, tenant, identity, id, epoch, group, now, backing);
+        return added;
+    } catch (error) {
+        e.truncate(tx, before);
+        throw error;
+    }
+}
+function stageAddOffsetsIn(
+    e: Engine,
+    tx: mut Tx,
+    tenant: string,
+    identity: string,
+    id: i64,
+    epoch: i64,
+    group: string,
+    now: i64,
+    backing: mut Catalog.Backing
+): bool throws DbError {
+    if (group.byteLength < 1 || group.byteLength > Store.GROUP_BYTES) {
+        throw dbError({ kind: "kafka", number: 24 }, "invalid Kafka group");
+    }
+    const t = stageBeginIn(e, tx, tenant, identity, id, epoch, now, backing);
+    let o = offsetsIn(e, tx, tenant, identity, backing);
+    if (o.turn !== t.turn) { o.turn = t.turn; o.groups = []; o.offsets = []; }
+    if (o.groups.some(g => { return g === group; })) { return true; }
+    if (o.groups.length >= OFFSET_GROUPS) {
+        throw dbError({ kind: "limit" }, "a transaction commits offsets of at most 16 groups");
+    }
+    o.groups.push(group);
+    return saveOffsetsIn(e, tx, tenant, identity, o, backing);
+}
+/** TxnOffsetCommit: stages OFFSETS of GROUP to commit with the open transaction of IDENTITY, which added GROUP
+ * (AddOffsetsToTxn); a later offset of a partition replaces an earlier one. */
+export function commitOffsetsIn(
+    e: Engine,
+    tx: mut Tx,
+    tenant: string,
+    identity: string,
+    id: i64,
+    epoch: i64,
+    group: string,
+    offsets: Vec<PartitionOffset>,
+    now: i64,
+    backing: mut Catalog.Backing
+): bool throws DbError {
+    const before = tx.ops.length;
+    try { const staged = stageCommitOffsetsIn(
+        e, tx, tenant, identity, id, epoch, group, offsets, now, backing
+    ); return staged; } catch (error) { e.truncate(tx, before); throw error; }
+}
+function stageCommitOffsetsIn(
+    e: Engine,
+    tx: mut Tx,
+    tenant: string,
+    identity: string,
+    id: i64,
+    epoch: i64,
+    group: string,
+    offsets: Vec<PartitionOffset>,
+    now: i64,
+    backing: mut Catalog.Backing
+): bool throws DbError {
+    writer(e);
+    const t = loadIn(e, tx, tenant, identity, backing);
+    require(t, id, epoch, t.turn);
+    let o = offsetsIn(e, tx, tenant, identity, backing);
+    let g: i64 = -1;
+    for (const i of range(0, o.groups.length)) { if (o.groups[i] === group) { g = i; } }
+    if (t.status !== "open" || now >= t.deadline || o.turn !== t.turn || g < 0) {
+        throw dbError(
+            { kind: "kafka", number: 48 }, "the open transaction did not add the group's offsets (AddOffsetsToTxn)"
+        );
+    }
+    for (const p of offsets) {
+        let at: i64 = -1;
+        for (const i of range(0, o.offsets.length)) {
+            const q = o.offsets[i];
+            if (q.group === g && q.at.topic === p.topic && q.at.partition === p.partition) { at = i; }
+        }
+        if (at >= 0) { o.offsets[at].at = p; } else { o.offsets.push({group: g, at: p}); }
+    }
+    return saveOffsetsIn(e, tx, tenant, identity, o, backing);
+}
+/** Rows, final offsets and the terminal decision publish in the same caller Engine Tx. */
+export function finishIn(
+    e: Engine,
+    tx: mut Tx,
+    tenant: string,
+    identity: string,
+    id: i64,
+    epoch: i64,
+    turn: i64,
+    commit: bool,
+    now: i64,
+    backing: mut Catalog.Backing
+): Publication throws DbError {
+    const before = tx.ops.length;
+    try { const result = stageFinishIn(
+        e, tx, tenant, identity, id, epoch, turn, commit, now, backing
+    ); return result; } catch (error) { e.truncate(tx, before); throw error; }
+}
+function stageFinishIn(
+    e: Engine,
+    tx: mut Tx,
+    tenant: string,
+    identity: string,
+    id: i64,
+    epoch: i64,
+    turn: i64,
+    commit: bool,
+    now: i64,
+    backing: mut Catalog.Backing
+): Publication throws DbError {
+    writer(e);
+    let t = loadIn(e, tx, tenant, identity, backing);
+    require(t, id, epoch, turn);
+    const wanted = "aborted";
+    let status = wanted;
+    if (commit) { status = "committed"; }
+    if (t.status === status) { return {turn: turn, committed: commit, offsets: t.offsets, changed: false}; }
+    if (t.status !== "open") {
+        throw dbError({ kind: "kafka", number: 48 }, "transaction terminal decision cannot be changed");
+    }
+    if (now <= 0 || (commit && now >= t.deadline)) {
+        throw dbError({ kind: "kafka", number: 48 }, "expired transaction cannot commit; explicit abort required");
+    }
+    let offsets: Vec<Offset> = [];
+    // Each partition the transaction wrote gets one marker.
+    let written: Vec<Input> = [];
+    for (const input of t.inputs) {
+        const d = descriptor(input.data);
+        Store.resolveReservedBatchIn(
+            e,
+            tx,
+            tenant,
+            input.topic,
+            input.partition,
+            {id: id, epoch: epoch, sequence: d.sequence},
+            {identity: identity, turn: turn},
+            d.first,
+            d.count,
+            commit,
+            2097152,
+            backing
+        );
+        if (commit) {
+            offsets.push({topic: input.topic, partition: input.partition, offset: d.first, count: d.count});
+        }
+        if (!written.some(w => { return w.topic === input.topic && w.partition === input.partition; })) {
+            written.push(input);
+        }
+    }
+    for (const w of written) {
+        Store.finishReservedTopicIn(
+            e, tx, tenant, w.topic, w.partition, id, epoch, {identity: identity, turn: turn}, commit, now, backing
+        );
+    }
+    // The group offsets of this turn commit with its markers, or go with its abort.
+    const pending = offsetsIn(e, tx, tenant, identity, backing);
+    if (pending.turn === turn && pending.groups.length > 0) {
+        if (commit) {
+            for (const p of pending.offsets) {
+                Store.commitGroupOffsetIn(
+                    e, tx, tenant, pending.groups[p.group], p.at.topic, p.at.partition, p.at.offset, p.at.metadata,
+                    backing
+                );
+            }
+        }
+        const emptied: Offsets = {turn: turn, groups: [], offsets: [], revision: pending.revision};
+        saveOffsetsIn(e, tx, tenant, identity, emptied, backing);
+    }
+    t.status = status;
+    t.inputs = [];
+    t.payloadBytes = 0;
+    t.offsets = offsets;
+    saveIn(e, tx, tenant, t, backing);
+    return {turn: turn, committed: commit, offsets: offsets, changed: true};
+}
+/** How many transactions an expiry aborted, and the earliest deadline of those still open (I64_MAX: none). */
+export type Expiry = {aborted: i64; next: i64;};
+/** Aborts each open transaction of TENANT whose deadline passed by NOW, as its producer's EndTxn(abort) would: its
+ * batches end and each partition it wrote gets an abort marker, so read-committed consumers move past it. Its
+ * producer's EndTxn commit then fails (48); its abort succeeds. */
+export function expireIn(
+    e: Engine, tx: mut Tx, tenant: string, now: i64, backing: mut Catalog.Backing
+): Expiry throws DbError {
+    let out: Expiry = {aborted: 0, next: I64_MAX};
+    if (e.standby || e.failed !== "") { return out; }
+    for (const record of Catalog.listIn(e, tx, tenant, TRANSACTION_KIND, MAX_TRANSACTIONS, backing)) {
+        const t = decode(record);
+        if (t.status !== "open") { continue; }
+        if (now < t.deadline) { if (t.deadline < out.next) { out.next = t.deadline; } continue; }
+        finishIn(e, tx, tenant, t.identity, t.id, t.epoch, t.turn, false, now, backing);
+        out.aborted += 1;
+    }
+    return out;
+}

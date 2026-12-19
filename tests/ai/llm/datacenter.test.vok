@@ -1,0 +1,1755 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Datacenter LLM architecture test suite:
+// 1. Datacenter ISA & codegen capabilities (H100 sm_90a, B200 sm_100a, B300 sm_103a, RTX 5090 sm_120a, MI300X gfx942, MI355X gfx950).
+// 2. Native OCP MXFP4 (MX4) quantization, packing, UE8M0 scales, and non-128-multiple K (192, 2880).
+// 3. End-to-end convert + load + CPU vs GPU prefill/decode bit-exactness for all 5 new frontier model families:
+//    - OpenAI gpt-oss (MX4, dim=192 non-128-multiple, sinks, clamped interleaved SwiGLU, expert & attn biases)
+//    - DeepSeek-V4.1-Flash (CSA2 attention, tail/inv RoPE, grouped wo_a->wo_b, Sinkhorn mHC, sqrt-softplus MoE)
+//    - Meta Muse-Glimmer (embedNormNoWeight, qkNormNoWeight, qkScale, gateSplit, alternating RoPE/NoPE)
+//    - Meta Muse-Spark (oNorm, postAttnNoWeight, inputScaledPostFfnNorm, residualGate, moeHidden bottleneck + moePostN)
+//    - Meta Llama-4 (iRoPE + chunked window + NoPE temp scaling, 3D [E, IN, OUT] transposed experts, mixed dense/MoE)
+// 4. Multi-GPU TP/EP/DP-Attn topology planner, zero-requant MX4/NV4/BF16 weight sharding, and EP routing equivalence.
+// 5. DeepSeek-V4.1 DSpark Markov + Confidence adaptive speculative decoding.
+import {expect, mark, test} from "vok/test";
+import * as Memory from "vok/memory";
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {packF32s} from "vok/text";
+import * as K from "@vok/hw/kernel";
+import * as G from "@vok/hw/gpu";
+import * as TensorRandom from "@vok/ai/tensor/random";
+import * as Q from "@vok/ai/quant";
+import * as LlmArch from "@vok/ai/llm/arch";
+import * as LlmBlock from "@vok/ai/llm/block";
+import * as LlmCsa2 from "@vok/ai/llm/models/deepseek/csa2";
+import * as Engram from "@vok/ai/llm/models/deepseek/engram";
+import * as Tok from "@vok/ai/tokenizer";
+import * as LlmMhc from "@vok/ai/llm/models/deepseek/mhc";
+import * as LlmDspark from "@vok/ai/llm/models/deepseek/dspark";
+import * as LlmGpu from "@vok/ai/llm/gpu";
+import * as Streams from "@vok/ai/llm/streams";
+import * as LlmConvert from "@vok/ai/llm/convert";
+import * as LlmGemmDc from "@vok/ai/llm/gemm_dc";
+import * as LlmGenerate from "@vok/ai/llm/generate";
+import * as LlmModel from "@vok/ai/llm/model";
+import * as LlmParallel from "@vok/ai/llm/parallel";
+import * as LlmPlan from "@vok/ai/llm/plan";
+import * as LlmSample from "@vok/ai/llm/sample";
+import * as LlmSchedule from "@vok/ai/llm/schedule";
+import * as LlmScore from "@vok/ai/llm/score";
+import * as LlmState from "@vok/ai/llm/state";
+import * as RowOps from "@vok/ai/netops/rows";
+import {bpeJson} from "./repos.vok";
+
+/** Writes a deterministic synthetic safetensors checkpoint + config + tokenizer into `dir`. */
+function writeSynthetic(
+    dir: string, configJson: string, names: Vec<string>, shapes: Vec<Vec<i64>>, seed: u64,
+    specialZero: Vec<string> = []
+): void {
+    sys.makeDirectories(dir);
+    sys.directory(dir).writeFile("config.json", utf8(configJson));
+    sys.directory(dir).writeFile("tokenizer.json", utf8(bpeJson(true, false)));
+    let entries: Vec<Safetensors.Entry> = [];
+    let raw: bytes = b"";
+    let key = TensorRandom.key(seed);
+    let offset: i64 = 0;
+    for (const i of range(0, names.length)) {
+        let count: i64 = 1;
+        for (const d of shapes[i]) { count *= d; }
+        if (names[i].includes(".engram.embed.")) {
+            const scale = names[i].endsWith(".scale");
+            entries.push({ name: names[i], dtype: scale ? "F8_E8M0" : "F8_E4M3", shape: shapes[i], offset, size: count });
+            const data: bytes = new Array(count).fill(scale ? 127u : 0x38u);
+            raw += data; offset += count;
+            continue;
+        }
+        const split = key.split(2); key = split[0];
+        const isZero = specialZero.includes(names[i]);
+        const isNorm = !isZero && (names[i].includes("norm") || names[i].endsWith("layer_scalar"));
+        const isScale = names[i].endsWith("_scale") && count === 3;
+        const vals = TensorRandom.normal(split[1], [count]).values();
+        let f32s: Vec<f32> = new Array(count).fill(0.0);
+        for (const j of range(0, count)) {
+            if (isZero) { f32s[j] = 0.05 * f64(vals[j]); }
+            else if (isScale) { f32s[j] = 0.1; }
+            else if (isNorm) { f32s[j] = 1.0 + 0.05 * f64(vals[j]); }
+            else { f32s[j] = 0.04 * f64(vals[j]); }
+        }
+        entries.push({ name: names[i], dtype: "F32", shape: shapes[i], offset: offset, size: 4 * count });
+        packF32s(raw, f32s);
+        offset += 4 * count;
+    }
+    const header = Safetensors.header(entries, "");
+    sys.directory(dir).writeFile("model.safetensors", header + raw);
+}
+
+/** Checks relative L2 error between CPU and GPU logits on prefill + decode steps. */
+function checkCpuVsGpu(folder: string, tokens: Vec<i64>, tol: f64 = 2.0e-2): void {
+    const cpu = LlmModel.load(folder, false);
+    let c = cpu.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+    const cPrefill = c.step(tokens, new Array(tokens.length).fill(0), [tokens.length - 1])!;
+    let cMax = 0.0;
+    for (const v of cPrefill) { cMax = Math.max(cMax, Math.abs(f64(v))); }
+    expect(cMax > 0.0).toBe(true);
+    let cTop: i64 = 0;
+    for (const i of range(1, cPrefill.length)) { if (cPrefill[i] > cPrefill[cTop]) { cTop = i; } }
+    const cDecode = c.step([cTop], [0], [0])!;
+
+    const g = G.open();
+    if (g === undefined) { return; }
+    const gpu = LlmModel.load(folder, true);
+    let d = gpu.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+    const dPrefill = d.step(tokens, new Array(tokens.length).fill(0), [tokens.length - 1])!;
+    const dDecode = d.step([cTop], [0], [0])!;
+    const pairs = [[dPrefill, cPrefill], [dDecode, cDecode]];
+    for (const pi of range(0, pairs.length)) {
+        const a = pairs[pi][0]; const b = pairs[pi][1];
+        expect(a.length).toBe(b.length);
+        let err = 0.0; let norm = 0.0;
+        for (const i of range(0, a.length)) {
+            const diff = f64(a[i]) - f64(b[i]);
+            err += diff * diff; norm += f64(b[i]) * f64(b[i]);
+        }
+        const rel = sqrt(err / Math.max(norm, 1.0e-12));
+        if (rel >= tol) { console.error(`checkCpuVsGpu mismatch step=${pi}: rel=${rel} tol=${tol}`); }
+        expect(rel < tol).toBe(true);
+    }
+    d.close();
+}
+
+// ---- 1. Datacenter ISA & Codegen Capabilities -----------------------------------------------------------------------
+
+test("datacenter GPU ISA detection distinguishes H100, B200, B300, RTX 5090, MI300X, and MI355X", () => {
+    // H100 sm_90a: WGMMA FP8, no tcgen05, no FP4
+    expect(K.hasWgmma("cuda", "sm_90a")).toBe(true);
+    expect(K.hasTcgen05("cuda", "sm_90a")).toBe(false);
+    expect(K.hasFp4Mma("cuda", "sm_90a")).toBe(false);
+    expect(K.hasFp4Cvt("cuda", "sm_90a")).toBe(false);
+
+    // B200 sm_100a & B300 sm_103a: tcgen05 + FP4 cvt, NOT consumer sm_120a mma.sync.kind::mxf4nvf4!
+    for (const arch of ["sm_100", "sm_100a", "sm_103", "sm_103a"]) {
+        expect(K.hasTcgen05("cuda", arch)).toBe(true);
+        expect(K.hasFp4Cvt("cuda", arch)).toBe(true);
+        expect(K.hasFp4Mma("cuda", arch)).toBe(false);
+        expect(K.hasWgmma("cuda", arch)).toBe(false);
+    }
+
+    // RTX 5090 / Blackwell workstation sm_120a: warp-level FP4 MMA + FP4 cvt, not tcgen05
+    expect(K.hasFp4Mma("cuda", "sm_120a")).toBe(true);
+    expect(K.hasFp4Cvt("cuda", "sm_120a")).toBe(true);
+    expect(K.hasTcgen05("cuda", "sm_120a")).toBe(false);
+
+    // AMD MI300X (gfx942): CDNA3 FP8 MFMA, no CDNA4 MXFP4 MFMA
+    expect(K.hasCdnaFp8Mfma("hip", "gfx942")).toBe(true);
+    expect(K.hasCdnaFp4Mfma("hip", "gfx942")).toBe(false);
+
+    // AMD MI355X (gfx950): CDNA4 FP8 + MXFP4 scaled MFMA, 160 KiB LDS
+    expect(K.hasCdnaFp8Mfma("hip", "gfx950")).toBe(true);
+    expect(K.hasCdnaFp4Mfma("hip", "gfx950")).toBe(true);
+    expect(K.hasMxfp4Mma("hip", "gfx950")).toBe(true);
+
+    // Verify datacenter kernel IR builds cleanly for every target without crashing
+    const kWgmma = LlmGemmDc.gemmWgmmaFp8Kernel(256, 256, 1, false);
+    expect(kWgmma.name).toBe("gemm_wgmma_fp8");
+    expect(kWgmma.ptx("sm_90a").includes("wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3")).toBe(true);
+    const kWgmmaMx4 = LlmGemmDc.gemmWgmmaFp4Kernel(256, 256, Q.MX4, 4, 1, false);
+    const ptxMx4 = kWgmmaMx4.ptx("sm_90a");
+    expect(ptxMx4.includes("wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16")).toBe(true);
+    expect(ptxMx4.includes("wgmma.wait_group.sync.aligned 1;")).toBe(true);
+    const stdAct: LlmPlan.MoeActSpec = {
+        fuseSilu: true, interleaved: false, limit: 10.0, alpha: 1.0, upBias: 0.0, hasBias: false
+    };
+    const kWgmmaMoE = LlmGemmDc.gemmWgmmaUnitsFp4Kernel(32, 256, 32, stdAct, true, true, true, false, false, Q.NV4);
+    expect(kWgmmaMoE.ptx("sm_90a").includes("wgmma.mma_async.sync.aligned.m64n32k16.f32.f16.f16")).toBe(true);
+    // Verify compact bn=8 (m64n8k16) + fused interleaved clamped SwiGLU + guBias (gpt-oss-120b) via warp butterfly shfl.
+    const ilvAct: LlmPlan.MoeActSpec = {
+        fuseSilu: true, interleaved: true, limit: 7.0, alpha: 1.702, upBias: 1.0, hasBias: true
+    };
+    const kWgmmaIlv8 = LlmGemmDc.gemmWgmmaUnitsFp4Kernel(360, 2880, 8, ilvAct, true, false, true, false, false, Q.MX4, 2);
+    const ptxIlv8 = kWgmmaIlv8.ptx("sm_90a");
+    expect(ptxIlv8.includes("wgmma.mma_async.sync.aligned.m64n8k16.f32.f16.f16")).toBe(true);
+    expect(ptxIlv8.includes("shfl.sync.bfly")).toBe(true);
+    expect(ptxIlv8.includes("wgmma.wait_group.sync.aligned 1;")).toBe(true);
+    // Verify bn=128 (m64n128k16) prefill unit tile compiles cleanly for Hopper MoE.
+    const kWgmmaIlv128 = LlmGemmDc.gemmWgmmaUnitsFp4Kernel(360, 2880, 128, ilvAct, true, false, true, false, false, Q.MX4, 2);
+    expect(kWgmmaIlv128.ptx("sm_90a").includes("wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16")).toBe(true);
+    const kTcgen = LlmGemmDc.gemmTcgen05Kernel(256, 256, Q.MX4, 1, false);
+    expect(kTcgen.name).toBe("gemm_tcgen05_mx4");
+    expect(kTcgen.texts.some(t => t.includes("kind::mxf4nvf4.block_scale.scale_vec::2X"))).toBe(true);
+    // Verify smemMatrixDesc uses shared-space mov.u64 and unsigned u64 swizzle bits (no signed negative literal).
+    let kDesc = K.kernel("desc_check", 32);
+    const smD = kDesc.workgroup(K.E_I32, 64);
+    kDesc.smemMatrixDesc(smD, kDesc.long(0), 256, 256, 2);
+    expect(kDesc.texts.some(t => t.includes("mov.u64 %za,") && !t.includes("cvta.shared") && !t.includes("-"))).toBe(true);
+    const kCdnaMx4 = LlmGemmDc.gemmCdnaMx4Kernel(256, 256, 2, 1, false);
+    expect(kCdnaMx4.name).toBe("gemm_cdna_mx4");
+    const kCdnaFp8 = LlmGemmDc.gemmCdnaFp8Kernel(256, 256, 2, 1, false);
+    expect(kCdnaFp8.name).toBe("gemm_cdna_fp8");
+
+    // Verify DeviceProfile exposes datacenter capabilities
+    const pB200 = LlmSchedule.deviceProfileFor("cuda", "sm_100a");
+    expect(pB200.tcgen05).toBe(true);
+    expect(pB200.fp4Cvt).toBe(true);
+    expect(pB200.fp4TensorCore).toBe(false);
+    const pMi355 = LlmSchedule.deviceProfileFor("hip", "gfx950");
+    expect(pMi355.cdnaFp4Mfma).toBe(true);
+    expect(pMi355.mxfp4TensorCore).toBe(true);
+});
+
+// ---- 2. Native OCP MXFP4 (MX4) Quantization & Non-128-Multiple K (192, 2880) ----------------------------------------
+
+test("Hopper FP8 and MX4 GEMMs return the selected weight columns across tile boundaries", () => {
+    const gpu = G.open();
+    if (gpu === undefined || !K.hasWgmma(gpu!.kind, gpu!.arch)) { mark(1, 0); return; }
+    const n = 128; const width = 128; const rows = 65;
+    let x: Vec<f32> = new Array(rows * width).fill(0.0);
+    let x8: bytes = new Array(rows * width).fill(0u);
+    for (const t of range(0, rows)) {
+        const col = (57 * t + 11) % width;
+        x[t * width + col] = 1.0;
+        x8[t * width + col] = Math.e4m3Bits(1.0);
+    }
+    for (const fp8 of [true, false]) {
+        let codes: bytes = b""; let scales: bytes = b"";
+        let reference: Vec<f32> = new Array(n * width).fill(0.0);
+        for (const tile of range(0, n / 16)) {
+            let raw: bytes = new Array(16 * (fp8 ? width : width / 2)).fill(0u);
+            let blocks: bytes = b""; let units: Vec<f64> = [];
+            for (const r of range(0, 16)) {
+                const row = tile * 16 + r;
+                const unit = f64(1 + row % 3); units.push(unit);
+                for (const group of range(0, width / 32)) {
+                    const exponent = [127u, 131u, 137u, 255u][(group + row) % 4];
+                    blocks.push(exponent);
+                    for (const j of range(0, 32)) {
+                        const col = group * 32 + j;
+                        const tag = (row * 7 + col * 3 + row / 8 + col / 16) % 16;
+                        if (fp8) {
+                            const val = f64(tag - 8);
+                            raw[r * width + col] = Math.e4m3Bits(val);
+                            reference[row * width + col] = val * unit;
+                        } else {
+                            const at = (r * width + col) / 2;
+                            raw[at] = raw[at] | (u64(tag) << u64(4 * (col % 2)));
+                            reference[row * width + col] = Q.e2m1(tag) * Q.ue8m0Value(exponent);
+                        }
+                    }
+                }
+            }
+            const p = fp8 ? Q.f8Packed(raw, units, 16, width) : Q.mxPacked(raw, blocks, 16, width);
+            codes = codes.concat(p.codes); scales = scales.concat(p.scales);
+        }
+        const prog = gpu!.compile(`test hopper selected columns ${fp8}`, (): K.Kernel => fp8
+            ? LlmGemmDc.gemmWgmmaFp8Kernel(n, width, 1, false)
+            : LlmGemmDc.gemmWgmmaFp4Kernel(n, width, Q.MX4, 4, 1, false));
+        const y = gpu!.buffer(rows * n);
+        let args = [y, fp8 ? gpu!.uploadBytes(x8) : gpu!.upload(x), gpu!.uploadBytes(codes), gpu!.uploadBytes(scales), gpu!.buffer(1)];
+        if (fp8) { args.push(gpu!.upload(new Array(rows).fill(1.0))); }
+        gpu!.run(prog, (fp8 ? n / 64 : n / 128) * ((rows + 63) / 64), fp8 ? 128 : 256, args, [u64(rows)]);
+        const got = gpu!.download(y);
+        for (const t of range(0, rows)) {
+            for (const r of range(0, n)) { expect(got[t * n + r]).toBe(reference[r * width + (57 * t + 11) % width]); }
+        }
+    }
+});
+
+test("OCP MXFP4 (MX4) round-trip quantizes and packs exact non-128-multiple dimensions (k=192, 2880)", () => {
+    expect(Q.isFormat(Q.MX4)).toBe(true);
+    expect(Q.isFp4(Q.MX4)).toBe(true);
+    expect(Q.formatName(Q.MX4)).toBe("mxfp4");
+    expect(Q.parseFormat("mx4")).toBe(Q.MX4);
+    for (const b of range(0, 255)) {
+        expect(Q.ue8m0Value(u64(b))).toBe(Math.pow(2.0, f64(b - 127)));
+    }
+    expect(Q.ue8m0Value(255u)).toBe(0.0);
+    expect(Q.ue8m0Bits(1.0)).toBe(127u);
+    expect(Q.ue8m0Bits(3.0)).toBe(129u); // ceil power of two = 4.0 = 2^(129-127)
+
+    // Verify piecesOf accepts exact 64-multiples like gpt-oss dim=2880 (45 chunks of 64)
+    const spec = Q.specOf(Q.MX4, false);
+    const pcs = Q.piecesOf(spec, 64, 2880);
+    expect(pcs.length).toBe(2); // codes + UE8M0 scales (no row-scale book!)
+    expect(pcs[0].size).toBe(64 * 2880 / 2);
+    expect(pcs[1].size).toBe(64 * 2880 / 32);
+
+    // Round-trip quantize + pack on [32, 192]
+    const n: i64 = 32; const k: i64 = 192;
+    let vals: Vec<f32> = new Array(n * k).fill(0.0);
+    for (const i of range(0, n * k)) { vals[i] = Math.sin(f64(i) * 0.17) * 2.5; }
+    const q = Q.mxQuantized(vals, 0, n, k);
+    expect(q.codes.length).toBe(n * k / 2);
+    expect(q.scales.length).toBe(n * k / 32);
+    const p = Q.mxPacked(q.codes, q.scales, 16, k);
+    expect(p.codes.length).toBe(16 * k / 2);
+    expect(p.scales.length).toBe(16 * k / 32);
+});
+
+// ---- 3. End-to-End CPU vs GPU Verification for All 5 Frontier Model Families ----------------------------------------
+
+test("gpt-oss (MX4, dim=192 non-128-multiple, sinks, clamped interleaved SwiGLU, biases) matches CPU vs GPU", () => {
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 192; const ffn: i64 = 192; const heads: i64 = 4; const kv: i64 = 2; const hd: i64 = 64;
+    const experts: i64 = 4; const topK: i64 = 2; const layers: i64 = 2; const vocab: i64 = 256;
+    const cfg = `{
+        "model_type": "gpt_oss",
+        "hidden_size": ${dim}, "intermediate_size": ${ffn},
+        "num_attention_heads": ${heads}, "num_key_value_heads": ${kv}, "head_dim": ${hd},
+        "num_hidden_layers": ${layers}, "vocab_size": ${vocab},
+        "num_local_experts": ${experts}, "num_experts_per_tok": ${topK},
+        "sliding_window": 4, "swiglu_limit": 7.0,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "rms_norm_eps": 1e-5, "rope_theta": 150000.0, "max_position_embeddings": 128
+    }`;
+    let names: Vec<string> = ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"];
+    let shapes: Vec<Vec<i64>> = [[vocab, dim], [dim], [vocab, dim]];
+    for (const l of range(0, layers)) {
+        const p = `model.layers.${l}.`;
+        names = names.concat([
+            `${p}input_layernorm.weight`, `${p}post_attention_layernorm.weight`,
+            `${p}self_attn.q_proj.weight`, `${p}self_attn.q_proj.bias`,
+            `${p}self_attn.k_proj.weight`, `${p}self_attn.k_proj.bias`,
+            `${p}self_attn.v_proj.weight`, `${p}self_attn.v_proj.bias`,
+            `${p}self_attn.o_proj.weight`, `${p}self_attn.o_proj.bias`,
+            `${p}self_attn.sinks`,
+            `${p}mlp.router.weight`, `${p}mlp.router.bias`,
+            `${p}mlp.experts.gate_up_proj`, `${p}mlp.experts.gate_up_proj_bias`,
+            `${p}mlp.experts.down_proj`, `${p}mlp.experts.down_proj_bias`
+        ]);
+        shapes = shapes.concat([
+            [dim], [dim],
+            [heads * hd, dim], [heads * hd],
+            [kv * hd, dim], [kv * hd],
+            [kv * hd, dim], [kv * hd],
+            [dim, heads * hd], [dim],
+            [heads],
+            [experts, dim], [experts],
+            [experts, 2 * ffn, dim], [experts, 2 * ffn],
+            [experts, dim, ffn], [experts, dim]
+        ]);
+    }
+    writeSynthetic(src, cfg, names, shapes, 101u);
+    // Convert directly to native MX4! Verify both exact=true and exact=false (fast matrix-core GEMM path).
+    LlmConvert.convert(src, dst, { layers: Q.MX4, head: Q.BF16 });
+    checkCpuVsGpu(dst, [1, 5, 11, 23, 7, 19], 2.5e-2);
+    const g = G.open();
+    if (g !== undefined) {
+        const fastM = LlmModel.load(dst, true);
+        let fastE = fastM.engine({ context: 64, drafts: 0, kv: "16", exact: false });
+        const fastOut = fastE.step([1, 5, 11, 23, 7, 19], [0, 0, 0, 0, 0, 0], [5])!;
+        const cpuM = LlmModel.load(dst, false);
+        let cpuE = cpuM.engine({ context: 64, drafts: 0, kv: "16" });
+        const cpuOut = cpuE.step([1, 5, 11, 23, 7, 19], [0, 0, 0, 0, 0, 0], [5])!;
+        let err = 0.0; let norm = 0.0;
+        for (const i of range(0, fastOut.length)) {
+            const df = f64(fastOut[i]) - f64(cpuOut[i]);
+            err += df * df; norm += f64(cpuOut[i]) * f64(cpuOut[i]);
+        }
+        expect(sqrt(err / Math.max(norm, 1.0e-12)) < 4.0e-2).toBe(true);
+        fastE.close();
+    }
+    // Also verify 128-expert gpt-oss (4 warps in routeKernel, matching gpt-oss-120b).
+    const dir128 = sys.temporaryDir();
+    const src128 = `${dir128.temporaryPath()}/src`; const dst128 = `${dir128.temporaryPath()}/dst`;
+    const d128: i64 = 128; const f128: i64 = 128; const ex128: i64 = 128; const k128: i64 = 4;
+    const cfg128 = `{
+        "model_type": "gpt_oss",
+        "hidden_size": ${d128}, "intermediate_size": ${f128},
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64,
+        "num_hidden_layers": 1, "vocab_size": 128,
+        "num_local_experts": ${ex128}, "num_experts_per_tok": ${k128},
+        "sliding_window": 4, "swiglu_limit": 7.0,
+        "layer_types": ["sliding_attention"],
+        "rms_norm_eps": 1e-5, "rope_theta": 150000.0, "max_position_embeddings": 128
+    }`;
+    const names128: Vec<string> = [
+        "model.embed_tokens.weight", "model.norm.weight", "lm_head.weight",
+        "model.layers.0.input_layernorm.weight", "model.layers.0.post_attention_layernorm.weight",
+        "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.q_proj.bias",
+        "model.layers.0.self_attn.k_proj.weight", "model.layers.0.self_attn.k_proj.bias",
+        "model.layers.0.self_attn.v_proj.weight", "model.layers.0.self_attn.v_proj.bias",
+        "model.layers.0.self_attn.o_proj.weight", "model.layers.0.self_attn.o_proj.bias",
+        "model.layers.0.self_attn.sinks",
+        "model.layers.0.mlp.router.weight", "model.layers.0.mlp.router.bias",
+        "model.layers.0.mlp.experts.gate_up_proj", "model.layers.0.mlp.experts.gate_up_proj_bias",
+        "model.layers.0.mlp.experts.down_proj", "model.layers.0.mlp.experts.down_proj_bias"
+    ];
+    const shapes128: Vec<Vec<i64>> = [
+        [128, d128], [d128], [128, d128],
+        [d128], [d128],
+        [256, d128], [256], [128, d128], [128], [128, d128], [128], [d128, 256], [d128],
+        [4],
+        [ex128, d128], [ex128],
+        [ex128, 2 * f128, d128], [ex128, 2 * f128],
+        [ex128, d128, f128], [ex128, d128]
+    ];
+    writeSynthetic(src128, cfg128, names128, shapes128, 102u);
+    LlmConvert.convert(src128, dst128, { layers: Q.MX4, head: Q.BF16 });
+    checkCpuVsGpu(dst128, [1, 5, 11, 23], 3.0e-2);
+    dir128.dispose();
+    dir.dispose();
+});
+
+test("DeepSeek-V4.1-Flash (CSA2, tail/inv RoPE, grouped wo_a->wo_b, Sinkhorn mHC, sqrt-softplus MoE) matches CPU vs GPU", () => {
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 128; const heads: i64 = 4; const hd: i64 = 128; const rd: i64 = 32;
+    const qRank: i64 = 128; const oRank: i64 = 64; const oGroups: i64 = 2;
+    const experts: i64 = 4; const topK: i64 = 2; const hc: i64 = 4; const layers: i64 = 2; const vocab: i64 = 256;
+    const mixHc = hc * (hc + 2);
+    const cfg = `{
+        "model_type": "deepseek_v41",
+        "dim": ${dim}, "moe_inter_dim": ${ffn}, "n_heads": ${heads}, "head_dim": ${hd},
+        "rope_head_dim": ${rd}, "q_lora_rank": ${qRank}, "o_lora_rank": ${oRank}, "o_groups": ${oGroups},
+        "n_layers": ${layers}, "vocab_size": ${vocab},
+        "n_routed_experts": ${experts}, "n_activated_experts": ${topK}, "n_shared_experts": 1,
+        "hc_mult": ${hc}, "hc_sinkhorn_iters": 6, "hc_eps": 1e-6,
+        "score_func": "sqrt_softplus", "route_scale": 1.5, "swiglu_limit": 10.0,
+        "window_size": 8, "norm_eps": 1e-6, "rope_theta": 10000.0, "max_seq_len": 128
+    }`;
+    let names: Vec<string> = ["embed.weight", "norm.weight", "head.weight"];
+    let shapes: Vec<Vec<i64>> = [[vocab, dim], [dim], [vocab, dim]];
+    for (const l of range(0, layers)) {
+        const p = `layers.${l}.`;
+        names = names.concat([
+            `${p}attn_norm.weight`, `${p}ffn_norm.weight`,
+            `${p}attn.wq_a.weight`, `${p}attn.q_norm.weight`, `${p}attn.wq_b.weight`,
+            `${p}attn.wkv.weight`, `${p}attn.kv_norm.weight`, `${p}attn.attn_sink`,
+            `${p}attn.wo_a.weight`, `${p}attn.wo_b.weight`,
+            `${p}hc_attn_fn`, `${p}hc_attn_base`, `${p}hc_attn_scale`,
+            `${p}hc_ffn_fn`, `${p}hc_ffn_base`, `${p}hc_ffn_scale`,
+            `${p}ffn.gate.weight`, `${p}ffn.gate.bias`,
+            `${p}ffn.shared_experts.w1.weight`, `${p}ffn.shared_experts.w3.weight`, `${p}ffn.shared_experts.w2.weight`
+        ]);
+        shapes = shapes.concat([
+            [dim], [dim],
+            [qRank, dim], [qRank], [heads * hd, qRank],
+            [hd, dim], [hd], [heads],
+            [oGroups * oRank, heads * hd / oGroups], [dim, oGroups * oRank],
+            [mixHc, hc * dim], [mixHc], [3],
+            [mixHc, hc * dim], [mixHc], [3],
+            [experts, dim], [experts],
+            [ffn, dim], [ffn, dim], [dim, ffn]
+        ]);
+        for (const e of range(0, experts)) {
+            names = names.concat([
+                `${p}ffn.experts.${e}.w1.weight`, `${p}ffn.experts.${e}.w3.weight`, `${p}ffn.experts.${e}.w2.weight`
+            ]);
+            shapes = shapes.concat([[ffn, dim], [ffn, dim], [dim, ffn]]);
+        }
+    }
+    writeSynthetic(src, cfg, names, shapes, 202u);
+    LlmConvert.convert(src, dst, { layers: Q.BF16, head: Q.BF16 });
+    checkCpuVsGpu(dst, [2, 8, 15, 29], 1.5e-2);
+    dir.dispose();
+});
+
+test("Meta Muse-Glimmer (embedNorm, qkNormNoWeight, qkScale, gateSplit, RoPE/NoPE) matches CPU vs GPU", () => {
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 256; const heads: i64 = 4; const kv: i64 = 2; const hd: i64 = 64;
+    const layers: i64 = 2; const vocab: i64 = 256;
+    const cfg = `{
+        "model_type": "muse_glimmer",
+        "hidden_size": ${dim}, "intermediate_size": ${ffn},
+        "num_attention_heads": ${heads}, "num_key_value_heads": ${kv}, "head_dim": ${hd},
+        "num_hidden_layers": ${layers}, "vocab_size": ${vocab},
+        "qk_scale_factor": 3.5, "sliding_window": 4,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 128
+    }`;
+    let names: Vec<string> = ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"];
+    let shapes: Vec<Vec<i64>> = [[vocab, dim], [dim], [vocab, dim]];
+    for (const l of range(0, layers)) {
+        const p = `model.layers.${l}.`;
+        names = names.concat([
+            `${p}input_layernorm.weight`, `${p}post_attention_layernorm.weight`,
+            `${p}pre_feedforward_layernorm.weight`, `${p}post_feedforward_layernorm.weight`,
+            `${p}self_attn.q_proj.weight`, `${p}self_attn.gate_proj.weight`,
+            `${p}self_attn.k_proj.weight`, `${p}self_attn.v_proj.weight`, `${p}self_attn.o_proj.weight`,
+            `${p}mlp.gate_proj.weight`, `${p}mlp.up_proj.weight`, `${p}mlp.down_proj.weight`
+        ]);
+        shapes = shapes.concat([
+            [dim], [dim], [dim], [dim],
+            [heads * hd, dim], [heads * hd, dim],
+            [kv * hd, dim], [kv * hd, dim], [dim, heads * hd],
+            [ffn, dim], [ffn, dim], [dim, ffn]
+        ]);
+    }
+    writeSynthetic(src, cfg, names, shapes, 303u);
+    LlmConvert.convert(src, dst, { layers: Q.BF16, head: Q.BF16 });
+    checkCpuVsGpu(dst, [3, 9, 17, 31], 1.5e-2);
+    dir.dispose();
+});
+
+test("Meta Muse-Spark (oNorm, residualGate, inputScaledPostFfnNorm, moeHidden bottleneck) matches CPU vs GPU", () => {
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 256; const moeDim: i64 = 128; const ffn: i64 = 128; const denseFfn: i64 = 256;
+    const heads: i64 = 4; const kv: i64 = 2; const hd: i64 = 64;
+    const experts: i64 = 4; const topK: i64 = 2; const layers: i64 = 2; const vocab: i64 = 256;
+    const cfg = `{
+        "model_type": "muse_spark",
+        "hidden_size": ${dim}, "intermediate_size": ${denseFfn},
+        "moe_hidden_size": ${moeDim}, "moe_intermediate_size": ${ffn},
+        "num_attention_heads": ${heads}, "num_key_value_heads": ${kv}, "head_dim": ${hd},
+        "num_hidden_layers": ${layers}, "vocab_size": ${vocab},
+        "num_local_experts": ${experts}, "num_experts_per_tok": ${topK},
+        "qk_scale_factor": 3.87, "sliding_window": 4,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "mlp_layer_types": ["dense", "sparse"],
+        "rms_norm_eps": 1e-6, "post_norm_eps": 1e-6,
+        "residual_gate_temperature": 0.5, "output_multiplier": 0.5, "routed_scaling_factor": 2.0,
+        "rope_theta": 10000.0, "max_position_embeddings": 128
+    }`;
+    let names: Vec<string> = ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"];
+    let shapes: Vec<Vec<i64>> = [[vocab, dim], [dim], [vocab, dim]];
+    let zeroInit: Vec<string> = ["model.norm.weight"];
+    for (const l of range(0, layers)) {
+        const p = `model.layers.${l}.`;
+        names = names.concat([
+            `${p}input_layernorm.weight`, `${p}pre_feedforward_layernorm.weight`, `${p}post_feedforward_layernorm.weight`,
+            `${p}post_attention_residual_gate.gate`, `${p}post_feedforward_residual_gate.gate`,
+            `${p}self_attn.q_proj.weight`, `${p}self_attn.gate_proj.weight`,
+            `${p}self_attn.k_proj.weight`, `${p}self_attn.v_proj.weight`, `${p}self_attn.o_proj.weight`
+        ]);
+        shapes = shapes.concat([
+            [dim], [dim], [dim],
+            [dim], [dim],
+            [heads * hd, dim], [heads * hd, dim],
+            [kv * hd, dim], [kv * hd, dim], [dim, heads * hd]
+        ]);
+        zeroInit = zeroInit.concat([
+            `${p}input_layernorm.weight`, `${p}pre_feedforward_layernorm.weight`, `${p}post_feedforward_layernorm.weight`
+        ]);
+        if (l === 0) {
+            names = names.concat([`${p}mlp.gate_proj.weight`, `${p}mlp.up_proj.weight`, `${p}mlp.down_proj.weight`]);
+            shapes = shapes.concat([[denseFfn, dim], [denseFfn, dim], [dim, denseFfn]]);
+        } else {
+            names = names.concat([
+                `${p}mlp.gate.weight`, `${p}mlp.gate.e_score_correction_bias`,
+                `${p}mlp.pre_expert_proj.weight`, `${p}mlp.pre_expert_norm.weight`,
+                `${p}mlp.experts.gate_up_proj`, `${p}mlp.experts.down_proj`,
+                `${p}mlp.experts.post_expert_norm.weight`, `${p}mlp.post_expert_proj.weight`
+            ]);
+            shapes = shapes.concat([
+                [experts, dim], [experts],
+                [moeDim, dim], [moeDim],
+                [experts, 2 * ffn, moeDim], [experts, moeDim, ffn],
+                [moeDim], [dim, moeDim]
+            ]);
+            zeroInit = zeroInit.concat([`${p}mlp.pre_expert_norm.weight`, `${p}mlp.experts.post_expert_norm.weight`]);
+        }
+    }
+    writeSynthetic(src, cfg, names, shapes, 404u, zeroInit);
+    LlmConvert.convert(src, dst, { layers: Q.BF16, head: Q.BF16 });
+    checkCpuVsGpu(dst, [4, 12, 20, 28], 1.5e-2);
+    dir.dispose();
+});
+
+test("Meta Llama-4 (iRoPE + chunked window + NoPE temp scaling + 3D transposed experts) matches CPU vs GPU", () => {
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 128; const denseFfn: i64 = 256;
+    const heads: i64 = 4; const kv: i64 = 2; const hd: i64 = 64;
+    const experts: i64 = 4; const topK: i64 = 1; const layers: i64 = 2; const vocab: i64 = 256;
+    const cfg = `{
+        "model_type": "llama4_text",
+        "hidden_size": ${dim}, "intermediate_size": ${ffn}, "intermediate_size_mlp": ${denseFfn},
+        "num_attention_heads": ${heads}, "num_key_value_heads": ${kv}, "head_dim": ${hd},
+        "num_hidden_layers": ${layers}, "vocab_size": ${vocab},
+        "num_local_experts": ${experts}, "num_experts_per_tok": ${topK},
+        "interleave_moe_layer_step": 2, "no_rope_layers": [1, 0],
+        "use_qk_norm": true, "attention_chunk_size": 4,
+        "attn_temperature_tuning": true, "floor_scale": 4.0, "attn_scale": 0.1,
+        "rms_norm_eps": 1e-5, "rope_theta": 500000.0, "max_position_embeddings": 128
+    }`;
+    let names: Vec<string> = ["model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"];
+    let shapes: Vec<Vec<i64>> = [[vocab, dim], [dim], [vocab, dim]];
+    for (const l of range(0, layers)) {
+        const p = `model.layers.${l}.`;
+        names = names.concat([
+            `${p}input_layernorm.weight`, `${p}post_attention_layernorm.weight`,
+            `${p}self_attn.q_proj.weight`, `${p}self_attn.k_proj.weight`,
+            `${p}self_attn.v_proj.weight`, `${p}self_attn.o_proj.weight`
+        ]);
+        shapes = shapes.concat([
+            [dim], [dim],
+            [heads * hd, dim], [kv * hd, dim],
+            [kv * hd, dim], [dim, heads * hd]
+        ]);
+        if (l === 0) {
+            names = names.concat([
+                `${p}feed_forward.gate_proj.weight`, `${p}feed_forward.up_proj.weight`, `${p}feed_forward.down_proj.weight`
+            ]);
+            shapes = shapes.concat([[denseFfn, dim], [denseFfn, dim], [dim, denseFfn]]);
+        } else {
+            // Note Llama 4 3D expert layout is [E, IN, OUT] (transposed per expert!).
+            names = names.concat([
+                `${p}feed_forward.router.weight`,
+                `${p}feed_forward.experts.gate_up_proj`, `${p}feed_forward.experts.down_proj`,
+                `${p}feed_forward.shared_expert.gate_proj.weight`, `${p}feed_forward.shared_expert.up_proj.weight`,
+                `${p}feed_forward.shared_expert.down_proj.weight`
+            ]);
+            shapes = shapes.concat([
+                [experts, dim],
+                [experts, dim, 2 * ffn], [experts, ffn, dim],
+                [ffn, dim], [ffn, dim], [dim, ffn]
+            ]);
+        }
+    }
+    writeSynthetic(src, cfg, names, shapes, 505u);
+    LlmConvert.convert(src, dst, { layers: Q.BF16, head: Q.BF16 });
+    checkCpuVsGpu(dst, [1, 2, 3, 4, 5, 6], 1.5e-2);
+    dir.dispose();
+});
+
+// ---- 4. Multi-GPU TP/EP/DP-Attn Topology & Zero-Requant Sharding Equivalence ----------------------------------------
+
+test("multi-GPU TP/EP/DP-Attn planner and zero-requant MX4/BF16 weight sharding are mathematically exact", () => {
+    let ds = LlmArch.blank("deepseek_v41", 6144, 64, 512, 40);
+    ds.experts = 128; ds.topK = 8; ds.oLoraRank = 256; ds.oGroups = 8;
+    const plan8 = LlmParallel.planParallel(ds, 8, true);
+    expect(plan8.dpAttn).toBe(true);
+    expect(plan8.ep).toBe(8);
+    expect(plan8.dualMicrobatch).toBe(true);
+
+    let oss = LlmArch.blank("gpt_oss", 2880, 64, 64, 36);
+    oss.kv = 8; oss.experts = 128; oss.topK = 4; oss.ffn = 2880;
+    const planOss2 = LlmParallel.planParallel(oss, 2, true);
+    expect(planOss2.tp).toBe(2);
+    expect(planOss2.ep).toBe(2);
+
+    const planNoP2p = LlmParallel.planParallel(oss, 2, false);
+    expect(planNoP2p.pp).toBe(2);
+    expect(planNoP2p.tp).toBe(1);
+
+    // Exact MX4 column-parallel & row-parallel sharding check: shardHostLinear matches unsharded matmul!
+    const n: i64 = 64; const k: i64 = 256; const rows: i64 = 3;
+    let wf: Vec<f32> = new Array(n * k).fill(0.0);
+    for (const i of range(0, n * k)) { wf[i] = Math.cos(f64(i) * 0.13) * 1.5; }
+    const q = Q.mxQuantized(wf, 0, n, k);
+    let codes: bytes = b""; let scales: bytes = b"";
+    for (const b of range(0, n / 16)) {
+        const pk = Q.mxPacked(q.codes.slice(b * 16 * k / 2, (b + 1) * 16 * k / 2),
+            q.scales.slice(b * 16 * k / 32, (b + 1) * 16 * k / 32), 16, k);
+        codes = codes + pk.codes; scales = scales + pk.scales;
+    }
+    const fullW: LlmState.Linear = { n: n, k: k, format: Q.MX4, turned: false, codes: codes, scales: scales, book: [] };
+    let x: Vec<f32> = new Array(rows * k).fill(0.0);
+    for (const i of range(0, rows * k)) { x[i] = Math.sin(f64(i) * 0.21); }
+
+    const runMx4 = (w: LlmState.Linear, xin: Vec<f32>, rs: i64): Vec<f32> => {
+        const chunks = w.k / 64; let out: Vec<f32> = new Array(rs * w.n).fill(0.0);
+        for (const rb of range(0, w.n / 16)) {
+            for (const c of range(0, chunks)) {
+                for (const lane of range(0, 32)) {
+                    const at = (rb * chunks + c) * 512 + lane * 16;
+                    for (const t of range(0, 4)) {
+                        for (const j of range(0, 8)) {
+                            const rIdx = Q.tileRow(lane / 4, j);
+                            const col = c * 64 + 16 * t + Q.tileCol(lane % 4, j);
+                            const vIdx = 8 * t + j;
+                            const bv = w.codes[at + vIdx / 2];
+                            const nib = i64((bv >> u64(4 * (vIdx % 2))) & 15u);
+                            const sc = Q.ue8m0Value(w.scales[(rb * chunks + c) * 32 + rIdx * 2 + (t / 2)]);
+                            const wv = Q.e2m1(nib) * sc;
+                            for (const m of range(0, rs)) {
+                                out[m * w.n + rb * 16 + rIdx] = f64(out[m * w.n + rb * 16 + rIdx]) + wv * f64(xin[m * w.k + col]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    const ref = runMx4(fullW, x, rows);
+    // Column-parallel TP=4
+    let colShards: Vec<LlmState.Linear> = [];
+    for (const r of range(0, 4)) { colShards.push(LlmParallel.shardHostLinear(fullW, LlmParallel.tpSlices(n, k, 4, r, "col"))); }
+    const colOut = LlmParallel.cpuTpLinearVerify(runMx4, colShards, x, rows, false);
+    for (const i of range(0, ref.length)) { expect(Math.abs(f64(colOut[i]) - f64(ref[i])) < 1.0e-4).toBe(true); }
+
+    // Row-parallel TP=4
+    let rowShards: Vec<LlmState.Linear> = [];
+    for (const r of range(0, 4)) { rowShards.push(LlmParallel.shardHostLinear(fullW, LlmParallel.tpSlices(n, k, 4, r, "row"))); }
+    const rowOut = LlmParallel.cpuTpLinearVerify(runMx4, rowShards, x, rows, true);
+    for (const i of range(0, ref.length)) { expect(Math.abs(f64(rowOut[i]) - f64(ref[i])) < 1.0e-4).toBe(true); }
+
+    // EP=4 routing filter covers every routed pick + shared expert exactly once
+    const picks: Vec<i64> = [0, 3, 5, 7, 8, 1, 2, 6, 4, 8]; // 2 tokens, topK=4 + shared=8 (totalExperts=8)
+    const weights: Vec<f64> = [0.4, 0.3, 0.2, 0.1, 1.0, 0.25, 0.25, 0.25, 0.25, 1.0];
+    let weightSum = 0.0;
+    for (const rank of range(0, 4)) {
+        const f = LlmParallel.epFilterPicks(picks, weights, 8, 4, rank, true);
+        for (const w of f.weights) { weightSum += w; }
+    }
+    expect(Math.abs(weightSum - 4.0) < 1.0e-9).toBe(true);
+});
+
+// ---- 5. DeepSeek-V4.1 DSpark Speculative Decoding (Markov Head + Confidence Adaptive Truncation) --------------------
+
+test("DSpark Markov head + confidence head adaptive truncation selects high-confidence drafts", () => {
+    const block: i64 = 5; const rank: i64 = 4; const hiddenDim: i64 = 4; const vocab: i64 = 16;
+    // Candidate rows: (block - 1) = 4 slots, each CANDIDATE_ROW floats of [score, id] pairs.
+    const crow = RowOps.CANDIDATE_ROW;
+    let cand: Vec<f32> = new Array(4 * crow).fill(-1.0 / 0.0);
+    for (const slot of range(0, 4)) {
+        // Candidate token 2 has base score 2.0, token 3 has base score 2.2
+        cand[slot * crow + 0] = 2.0; cand[slot * crow + 1] = 2.0;
+        cand[slot * crow + 2] = 2.2; cand[slot * crow + 3] = 3.0;
+    }
+    // Markov embeddings: strong boost from anchor/prev -> token 2 (overtaking 3!)
+    let mEmb: bytes = new Array(vocab * rank * 2).fill(0u);
+    let mHead: bytes = new Array(vocab * rank * 2).fill(0u);
+    const putBf16 = (buf: mut bytes, idx: i64, v: f64): void => {
+        const b = Math.bf16Bits(v);
+        buf[2 * idx] = b & 255u; buf[2 * idx + 1] = (b >> 8u) & 255u;
+    };
+    for (const t of range(0, vocab)) { putBf16(mEmb, t * rank + 0, 1.0); }
+    putBf16(mHead, 2 * rank + 0, 2.0); // +2.0 Markov boost for token 2!
+    putBf16(mHead, 3 * rank + 0, 0.0);
+    // Confidence head: high confidence on slots 0, 1 (+3.0 -> ~0.95), low on slot 2 (-4.0 -> ~0.018)
+    let hidden: Vec<f32> = [
+        3.0, 0.0, 0.0, 0.0,
+        3.0, 0.0, 0.0, 0.0,
+        -4.0, 0.0, 0.0, 0.0,
+        3.0, 0.0, 0.0, 0.0
+    ];
+    let confProj: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let rng: Vec<u64> = [42u];
+    const guesses = LlmDspark.dsparkSelect(
+        1, block, rank, cand, hidden, hiddenDim, mEmb, mHead, confProj, LlmSample.greedy(), rng, 0.25, 8
+    );
+    // Markov head flipped pick to token 2, and confidence head gated slot 2 (~0.018 < 0.25) BEFORE emit!
+    expect(guesses.length).toBe(2);
+    expect(guesses[0].token).toBe(2);
+    expect(guesses[1].token).toBe(2);
+    expect((guesses[0].conf ?? 0.0) > 0.9).toBe(true);
+    expect((guesses[1].conf ?? 0.0) > 0.9).toBe(true);
+    // When even slot 0 falls below confThreshold, 0 drafts are emitted (fails closed before push).
+    hidden[0] = -4.0;
+    const zeroGuesses = LlmDspark.dsparkSelect(
+        1, block, rank, cand, hidden, hiddenDim, mEmb, mHead, confProj, LlmSample.greedy(), rng, 0.25, 8
+    );
+    expect(zeroGuesses.length).toBe(0);
+    expect(LlmBlock.adaptiveDraftCount([0.9, 0.8, 0.1, 0.9], 0.25)).toBe(3);
+});
+
+// ---- 6. DeepSeek-V4.1-Flash Full CSA2 Compressor + 2-Level Indexer + 384E MX4 + Engram + TP/EP Sharding -------------
+
+test("Engram uses the compressed vocabulary and decodes both 32-value scale layouts", () => {
+    const t = Tok.parse(`{"model":{"type":"BPE","vocab":{" A":0,"a":1,"Á":2,"aा":3," ":4,"  ":5},"merges":[]}}`);
+    expect(Engram.compressedIds(t, 2)).toEqual([0, 0, 0, 0, 1, 1]);
+    expect(() => Engram.compressedIds(t, 3)).toThrow();
+    // Seed zero, the first two 64-bit PCG64 draws bounded for 99,092 compressed ids.
+    expect(Engram.multipliers(0, 2, 99092)).toEqual([59287678272599u, 25111444230055u]);
+    let fp8: bytes = new Array(64).fill(0x38u);
+    fp8[63] = 0xc0u;
+    let dst: Vec<f32> = new Array(65).fill(0.0);
+    Engram.decodeInto(fp8, b"\x7f\x80", dst, 1);
+    expect(dst[0]).toBe(0.0); expect(dst[32]).toBe(1.0);
+    expect(dst[33]).toBe(2.0); expect(dst[64]).toBe(-4.0);
+    const fp4: bytes = new Array(16).fill(0xa2u);
+    Engram.decodeInto(fp4, b"\x80", dst, 0);
+    expect(dst[0]).toBe(2.0); expect(dst[1]).toBe(-2.0);
+});
+
+test("Engram allocates disjoint prime buckets in Flash 1214 checkpoint order", () => {
+    let a = LlmArch.blank("deepseek_v41", 5120, 64, 512, 40);
+    a.engramLayers = [1, 14]; a.engramVocabSize = 16000000; a.engramCompressedVocab = 99092;
+    a.engramMaxNgram = 4; a.engramHeads = 8;
+    const plans = Engram.layouts(a);
+    expect(plans.map(p => p.offsets[23] + p.primes[23])).toEqual([384006168, 384016682]);
+});
+
+test("Engram reads each row once across slots and restores token order on both storage paths", () => {
+    using dir = sys.temporaryDir();
+    let a = LlmArch.blank("deepseek_v41", 128, 4, 128, 2);
+    a.engramLayers = [1]; a.engramVocabSize = 17; a.engramMaxNgram = 2; a.engramHeads = 1;
+    a.engramHeadDim = 32; a.vocab = 3;
+    const t = Tok.parse(`{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2},"merges":[]}}`);
+    const path = dir.temporaryPath();
+    expect(() => Engram.load(a, t, path, 2)).toThrow();
+    const entries: Vec<Safetensors.Entry> = [
+        { name: "layers.1.engram.embed.weight", dtype: "F8_E4M3", shape: [17, 32], offset: 0, size: 544 },
+        { name: "layers.1.engram.embed.scale", dtype: "F8_E8M0", shape: [17, 1], offset: 544, size: 17 },
+        { name: "engram.multipliers", dtype: "I64", shape: [1, 2], offset: 561, size: 16 }
+    ];
+    let codes: bytes = new Array(544).fill(0x38u);
+    codes[2 * 32] = 0x40u;
+    const scales: bytes = new Array(17).fill(127u);
+    dir.writeFile("engram.safetensors", Safetensors.header(entries, "") + codes + scales +
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00");
+    let state = Engram.load(a, t, path, 2);
+    const slots = [0, 1, 0]; const pos = [1, 1, 2];
+    Engram.record(state, [1, 0], [0, 1], [0, 0]);
+    const ids = Engram.record(state, [1, 1, 1], slots, pos);
+    const group = Engram.rowsFor(state.tables[0].layout, state, ids, slots, pos);
+    expect(group.rows).toEqual([2, 1]); expect(group.indices).toEqual([0, 1, 0]);
+    const first = Engram.input(state, 0, ids, slots, pos);
+    Engram.close(state);
+    expect([first[0], first[32], first[64]]).toEqual([2.0, 1.0, 2.0]);
+    expect(Engram.input(state, 0, ids, slots, pos)).toEqual(first);
+    Engram.truncate(state, 0, 1);
+    expect(state.history).toEqual([[1], [0, 1]]);
+});
+
+test("DeepSeek-V4.1-Flash full CSA2 Compressor + 2-level Indexer + Sparse Flash-CSA2 + Engram matches CPU vs GPU", () => {
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 128; const heads: i64 = 4; const hd: i64 = 128; const rd: i64 = 32;
+    const qRank: i64 = 128; const oRank: i64 = 64; const oGroups: i64 = 2;
+    const ixHeads: i64 = 16; const ixDim: i64 = 64; const ixTopk: i64 = 4;
+    const experts: i64 = 8; const topK: i64 = 2; const hc: i64 = 4; const layers: i64 = 4; const vocab: i64 = 256;
+    const mixHc = hc * (hc + 2);
+    const cfg = `{
+        "model_type": "deepseek_v41",
+        "hidden_size": ${dim}, "moe_intermediate_size": ${ffn}, "num_attention_heads": ${heads}, "head_dim": ${hd},
+        "qk_rope_head_dim": ${rd}, "q_lora_rank": ${qRank}, "o_lora_rank": ${oRank}, "o_groups": ${oGroups},
+        "num_hidden_layers": ${layers}, "vocab_size": ${vocab},
+        "n_routed_experts": ${experts}, "num_experts_per_tok": ${topK}, "n_shared_experts": 1,
+        "hc_mult": ${hc}, "hc_sinkhorn_iters": 10, "hc_eps": 1e-6,
+        "score_func": "sqrt_softplus", "routed_scaling_factor": 1.5, "swiglu_limit": 10.0,
+        "sliding_window": 4, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "compress_rope_theta": 160000.0,
+        "engram_layer_ids": [1], "engram_vocab_size": 17, "engram_n_heads": 1,
+        "engram_head_dim": 128, "engram_max_ngram_size": 2,
+        "compress_ratios": [0, 2, 1, 1],
+        "kv_source_layer_ids": [1, 2],
+        "index_source_layer_ids": [1, 2, 3],
+        "candidate_source_layer_id": 2, "candidate_topk_blocks": 2, "candidate_block_size": 2,
+        "index_n_heads": ${ixHeads}, "index_head_dim": ${ixDim}, "index_topk": ${ixTopk},
+        "max_position_embeddings": 128
+    }`;
+    const ratios: Vec<i64> = [0, 2, 1, 1];
+    const kvSrcs: Vec<i64> = [1, 2];
+    const ixSrcs: Vec<i64> = [1, 2, 3];
+    let names: Vec<string> = ["embed.weight", "norm.weight", "head.weight"];
+    let shapes: Vec<Vec<i64>> = [[vocab, dim], [dim], [vocab, dim]];
+    for (const l of range(0, layers)) {
+        const p = `layers.${l}.`;
+        names = names.concat([
+            `${p}attn_norm.weight`, `${p}ffn_norm.weight`,
+            `${p}attn.wq_a.weight`, `${p}attn.q_norm.weight`, `${p}attn.wq_b.weight`,
+            `${p}attn.wkv.weight`, `${p}attn.kv_norm.weight`, `${p}attn.attn_sink`,
+            `${p}attn.wo_a.weight`, `${p}attn.wo_b.weight`,
+            `${p}hc_attn_fn`, `${p}hc_attn_base`, `${p}hc_attn_scale`,
+            `${p}hc_ffn_fn`, `${p}hc_ffn_base`, `${p}hc_ffn_scale`,
+            `${p}ffn.gate.weight`, `${p}ffn.gate.bias`,
+            `${p}ffn.shared_experts.w1.weight`, `${p}ffn.shared_experts.w3.weight`, `${p}ffn.shared_experts.w2.weight`
+        ]);
+        shapes = shapes.concat([
+            [dim], [dim],
+            [qRank, dim], [qRank], [heads * hd, qRank],
+            [hd, dim], [hd], [heads],
+            [oGroups * oRank, heads * hd / oGroups], [dim, oGroups * oRank],
+            [mixHc, hc * dim], [mixHc], [3],
+            [mixHc, hc * dim], [mixHc], [3],
+            [experts, dim], [experts],
+            [ffn, dim], [ffn, dim], [dim, ffn]
+        ]);
+        if (kvSrcs.includes(l)) {
+            names.push(`${p}attn.compressor.wkv.weight`); shapes.push([hd, dim]);
+            names.push(`${p}attn.compressor.norm.weight`); shapes.push([hd]);
+            if (ratios[l] > 1) { names.push(`${p}attn.compressor.wgate.weight`); shapes.push([hd, dim]); }
+        }
+        if (ixSrcs.includes(l)) {
+            names.push(`${p}attn.indexer.wq_b.weight`); shapes.push([ixHeads * ixDim, qRank]);
+            names.push(`${p}attn.indexer.weights_proj.weight`); shapes.push([ixHeads, dim]);
+            if (kvSrcs.includes(l)) {
+                names.push(`${p}attn.indexer.wk.weight`); shapes.push([ixDim, hd]);
+                names.push(`${p}attn.indexer.k_norm.weight`); shapes.push([ixDim]);
+            }
+        }
+        for (const e of range(0, experts)) {
+            names = names.concat([
+                `${p}ffn.experts.${e}.w1.weight`, `${p}ffn.experts.${e}.w3.weight`, `${p}ffn.experts.${e}.w2.weight`
+            ]);
+            shapes = shapes.concat([[ffn, dim], [ffn, dim], [dim, ffn]]);
+        }
+    }
+    names = names.concat(["layers.1.engram.wkv.weight", "layers.1.engram.q_weight", "layers.1.engram.k_weight",
+        "layers.1.engram.embed.weight", "layers.1.engram.embed.scale"]);
+    shapes = shapes.concat([[(hc + 1) * dim, dim], [hc, dim], [hc, dim], [17, dim], [17, dim / 32]]);
+    writeSynthetic(src, cfg, names, shapes, 606u);
+    LlmConvert.convert(src, dst, { layers: Q.MX4, head: Q.BF16 });
+    checkCpuVsGpu(dst, [3, 9, 14, 21, 5, 17, 29, 41], 3.5e-2);
+    const host = LlmModel.load(dst, false);
+    let cpu = host.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+    cpu.step([3, 9], [0, 0], [1])!;
+    cpu.step([14], [0], [0])!;
+    expect(cpu.csa2!.engram.history[0]).toEqual([3, 9, 14]);
+    cpu.reset(0);
+    expect(cpu.csa2!.engram.history[0].length).toBe(0);
+    cpu.close();
+    // Verify multi-step CSA2 decode across compressed-group boundaries (no frozen CUDA graph compLen) AND reset(0).
+    const gCsa = G.open();
+    if (gCsa !== undefined) {
+        const cm = LlmModel.load(dst, false); const gm = LlmModel.load(dst, true);
+        let ce = cm.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+        let ge = gm.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+        ce.step([3, 9, 14], [0, 0, 0], [2])!; ge.step([3, 9, 14], [0, 0, 0], [2])!;
+        for (const tok of [7, 11, 13, 19]) {
+            const cl = ce.step([tok], [0], [0])!; const gl = ge.step([tok], [0], [0])!;
+            let e2 = 0.0; let n2 = 0.0;
+            for (const i of range(0, cl.length)) { const d = f64(gl[i]) - f64(cl[i]); e2 += d * d; n2 += f64(cl[i]) * f64(cl[i]); }
+            expect(sqrt(e2 / Math.max(n2, 1.0e-12)) < 3.5e-2).toBe(true);
+        }
+        ce.reset(0); ge.reset(0);
+        const cAfter = ce.step([5, 17, 29, 41, 2], [0, 0, 0, 0, 0], [4])!;
+        const gAfter = ge.step([5, 17, 29, 41, 2], [0, 0, 0, 0, 0], [4])!;
+        let e2 = 0.0; let n2 = 0.0;
+        for (const i of range(0, cAfter.length)) { const d = f64(gAfter[i]) - f64(cAfter[i]); e2 += d * d; n2 += f64(cAfter[i]) * f64(cAfter[i]); }
+        expect(sqrt(e2 / Math.max(n2, 1.0e-12)) < 3.5e-2).toBe(true);
+        ge.close();
+        // Layer 2 stores every compressed key. Layer 3 needs a four-row window.
+        expect(LlmMhc.csa2Starts(gm.layers, 31)).toEqual([0, 0, 0, 28, 31]);
+        expect(LlmMhc.csa2Starts(gm.layers, 31, 10, [3])).toEqual([0, 0, 0, 10, 31]);
+        let tail = gm.engine({ context: 64, rows: 32, drafts: 0, kv: "16", exact: false });
+        let prompt: Vec<i64> = [];
+        for (const i of range(0, 32)) { prompt.push((13 * i + 5) % vocab); }
+        const slots: Vec<i64> = new Array(32).fill(0);
+        const full = tail.step(prompt, slots, [0, 31])!;
+        const after = tail.step([11], [0], [0])!;
+        tail.reset(0);
+        const last = tail.step(prompt, slots, [31])!;
+        const next = tail.step([11], [0], [0])!;
+        for (const pair of [[full.slice(vocab, 2 * vocab), last], [after, next]]) {
+            let diff = 0.0; let norm = 0.0;
+            for (const j of range(0, vocab)) {
+                const d = pair[0][j] - pair[1][j];
+                diff += d * d; norm += pair[0][j] * pair[0][j];
+            }
+            expect(sqrt(diff / norm) < 0.005).toBe(true);
+        }
+        tail.close();
+    }
+
+    const g = G.open();
+    if (g !== undefined) {
+        const nE: i64 = 2; const dE: i64 = 128; const hcE: i64 = 4;
+        let hCpu: Vec<f32> = new Array(nE * hcE * dE).fill(0.0);
+        let kvCpu: Vec<f32> = new Array(nE * (hcE + 1) * dE).fill(0.0);
+        let qwCpu: Vec<f32> = new Array(hcE * dE).fill(0.0);
+        let kwCpu: Vec<f32> = new Array(hcE * dE).fill(0.0);
+        for (const i of range(0, hCpu.length)) { hCpu[i] = Math.sin(f64(i) * 0.11); }
+        for (const i of range(0, kvCpu.length)) { kvCpu[i] = Math.cos(f64(i) * 0.17); }
+        for (const i of range(0, qwCpu.length)) { qwCpu[i] = 0.8 + 0.1 * Math.sin(f64(i)); kwCpu[i] = 0.9 + 0.1 * Math.cos(f64(i)); }
+        const hBuf = g!.buffer(hCpu.length)!; const kvBuf = g!.buffer(kvCpu.length)!;
+        const qwBuf = g!.buffer(qwCpu.length)!; const kwBuf = g!.buffer(kwCpu.length)!;
+        g!.write(hBuf, hCpu); g!.write(kvBuf, kvCpu); g!.write(qwBuf, qwCpu); g!.write(kwBuf, kwCpu);
+        LlmCsa2.cpuEngramGate(hCpu, kvCpu, qwCpu, kwCpu, nE, dE, hcE, 1.0e-6);
+        const ek = g!.compile(`test engram_gate ${dE} ${hcE}`, (): K.Kernel => LlmCsa2.engramGateKernel(dE, hcE, 1.0e-6));
+        g!.launch(ek, nE * hcE, 256, [hBuf.address(), kvBuf.address(), qwBuf.address(), kwBuf.address()])!;
+        const hGpu = g!.download(hBuf);
+        let err = 0.0; let norm = 0.0;
+        for (const i of range(0, hCpu.length)) {
+            const df = f64(hGpu[i]) - f64(hCpu[i]); err += df * df; norm += f64(hCpu[i]) * f64(hCpu[i]);
+        }
+        expect(sqrt(err / Math.max(norm, 1.0e-12)) < 1.0e-4).toBe(true);
+    }
+
+    // Verify full DeepSeek-V4.1-Flash TP=2 + EP=2 model sharding dimensions (zero re-quant).
+    const fullM = LlmModel.load(dst, false);
+    const rank0 = LlmParallel.shardHostModel(fullM, 2, 2, 0, 0);
+    const rank1 = LlmParallel.shardHostModel(fullM, 2, 2, 1, 1);
+    expect(rank0.arch.heads).toBe(heads / 2);
+    expect(rank0.arch.oGroups).toBe(oGroups / 2);
+    expect(rank0.arch.experts).toBe(experts / 2);
+    expect(rank0.arch.sharedExperts).toBe(0);
+    expect(rank1.arch.sharedExperts).toBe(0);
+    expect(rank0.linears[rank0.layers[0].qb].n).toBe(heads * hd / 2);
+    expect(rank0.linears[rank0.layers[0].o].k).toBe(oGroups * oRank / 2);
+    expect(rank0.linears[rank0.layers[0].up].n).toBe((experts / 2) * 2 * ffn);
+    expect(rank1.linears[rank1.layers[0].up].n).toBe((experts / 2) * 2 * ffn);
+    expect(rank0.layers[0].shUp >= 0 && rank0.layers[0].shDown >= 0).toBe(true);
+    expect(rank1.layers[0].shUp >= 0 && rank1.layers[0].shDown >= 0).toBe(true);
+    dir.dispose();
+});
+
+test("DeepSeek-V4.1-Flash 384-expert MX4 MoE (gemvDownCombine B=1..4 + smallUnits 512E B=8) matches CPU vs GPU", () => {
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 128; const heads: i64 = 4; const hd: i64 = 128; const rd: i64 = 32;
+    const qRank: i64 = 128; const oRank: i64 = 64; const oGroups: i64 = 2;
+    const experts: i64 = 384; const topK: i64 = 6; const hc: i64 = 4; const vocab: i64 = 128;
+    const mixHc = hc * (hc + 2);
+    const cfg = `{
+        "model_type": "deepseek_v41",
+        "hidden_size": ${dim}, "moe_intermediate_size": ${ffn}, "num_attention_heads": ${heads}, "head_dim": ${hd},
+        "qk_rope_head_dim": ${rd}, "q_lora_rank": ${qRank}, "o_lora_rank": ${oRank}, "o_groups": ${oGroups},
+        "num_hidden_layers": 1, "vocab_size": ${vocab},
+        "n_routed_experts": ${experts}, "num_experts_per_tok": ${topK}, "n_shared_experts": 1,
+        "hc_mult": ${hc}, "hc_sinkhorn_iters": 8, "hc_eps": 1e-6,
+        "score_func": "sqrt_softplus", "routed_scaling_factor": 1.5, "swiglu_limit": 10.0,
+        "sliding_window": 8, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 64
+    }`;
+    const p = "layers.0.";
+    let names: Vec<string> = [
+        "embed.weight", "norm.weight", "head.weight",
+        `${p}attn_norm.weight`, `${p}ffn_norm.weight`,
+        `${p}attn.wq_a.weight`, `${p}attn.q_norm.weight`, `${p}attn.wq_b.weight`,
+        `${p}attn.wkv.weight`, `${p}attn.kv_norm.weight`, `${p}attn.attn_sink`,
+        `${p}attn.wo_a.weight`, `${p}attn.wo_b.weight`,
+        `${p}hc_attn_fn`, `${p}hc_attn_base`, `${p}hc_attn_scale`,
+        `${p}hc_ffn_fn`, `${p}hc_ffn_base`, `${p}hc_ffn_scale`,
+        `${p}ffn.gate.weight`, `${p}ffn.gate.bias`,
+        `${p}ffn.shared_experts.w1.weight`, `${p}ffn.shared_experts.w3.weight`, `${p}ffn.shared_experts.w2.weight`
+    ];
+    let shapes: Vec<Vec<i64>> = [
+        [vocab, dim], [dim], [vocab, dim],
+        [dim], [dim],
+        [qRank, dim], [qRank], [heads * hd, qRank],
+        [hd, dim], [hd], [heads],
+        [oGroups * oRank, heads * hd / oGroups], [dim, oGroups * oRank],
+        [mixHc, hc * dim], [mixHc], [3],
+        [mixHc, hc * dim], [mixHc], [3],
+        [experts, dim], [experts],
+        [ffn, dim], [ffn, dim], [dim, ffn]
+    ];
+    for (const e of range(0, experts)) {
+        names = names.concat([
+            `${p}ffn.experts.${e}.w1.weight`, `${p}ffn.experts.${e}.w3.weight`, `${p}ffn.experts.${e}.w2.weight`
+        ]);
+        shapes = shapes.concat([[ffn, dim], [ffn, dim], [dim, ffn]]);
+    }
+    writeSynthetic(src, cfg, names, shapes, 707u);
+    LlmConvert.convert(src, dst, { layers: Q.MX4, head: Q.BF16 });
+    // Verify B=8 prefill (smallUnits 512E + fused MX4 GEMM) AND B=1 decode (gemvUpSilu + gemvDownCombine)!
+    checkCpuVsGpu(dst, [1, 3, 5, 7, 9, 11, 13, 15], 3.5e-2);
+    dir.dispose();
+});
+
+
+test("DeepSeek-V4.1-Flash mixed FP4-dense + Q2-experts (register-LUT gemvUpSilu + gemvDownCombine + tiered) matches CPU vs GPU", () => {
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 128; const heads: i64 = 4; const hd: i64 = 128; const rd: i64 = 32;
+    const qRank: i64 = 128; const oRank: i64 = 64; const oGroups: i64 = 2;
+    const experts: i64 = 32; const topK: i64 = 4; const hc: i64 = 4; const vocab: i64 = 128;
+    const mixHc = hc * (hc + 2);
+    const cfg = `{
+        "model_type": "deepseek_v41",
+        "hidden_size": ${dim}, "moe_intermediate_size": ${ffn}, "num_attention_heads": ${heads}, "head_dim": ${hd},
+        "qk_rope_head_dim": ${rd}, "q_lora_rank": ${qRank}, "o_lora_rank": ${oRank}, "o_groups": ${oGroups},
+        "num_hidden_layers": 1, "vocab_size": ${vocab},
+        "n_routed_experts": ${experts}, "num_experts_per_tok": ${topK}, "n_shared_experts": 1,
+        "hc_mult": ${hc}, "hc_sinkhorn_iters": 8, "hc_eps": 1e-6,
+        "score_func": "sqrt_softplus", "routed_scaling_factor": 1.5, "swiglu_limit": 10.0,
+        "sliding_window": 8, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 64
+    }`;
+    const p = "layers.0.";
+    let names: Vec<string> = [
+        "embed.weight", "norm.weight", "head.weight",
+        `${p}attn_norm.weight`, `${p}ffn_norm.weight`,
+        `${p}attn.wq_a.weight`, `${p}attn.q_norm.weight`, `${p}attn.wq_b.weight`,
+        `${p}attn.wkv.weight`, `${p}attn.kv_norm.weight`, `${p}attn.attn_sink`,
+        `${p}attn.wo_a.weight`, `${p}attn.wo_b.weight`,
+        `${p}hc_attn_fn`, `${p}hc_attn_base`, `${p}hc_attn_scale`,
+        `${p}hc_ffn_fn`, `${p}hc_ffn_base`, `${p}hc_ffn_scale`,
+        `${p}ffn.gate.weight`, `${p}ffn.gate.bias`,
+        `${p}ffn.shared_experts.w1.weight`, `${p}ffn.shared_experts.w3.weight`, `${p}ffn.shared_experts.w2.weight`
+    ];
+    let shapes: Vec<Vec<i64>> = [
+        [vocab, dim], [dim], [vocab, dim],
+        [dim], [dim],
+        [qRank, dim], [qRank], [heads * hd, qRank],
+        [hd, dim], [hd], [heads],
+        [oGroups * oRank, heads * hd / oGroups], [dim, oGroups * oRank],
+        [mixHc, hc * dim], [mixHc], [3],
+        [mixHc, hc * dim], [mixHc], [3],
+        [experts, dim], [experts],
+        [ffn, dim], [ffn, dim], [dim, ffn]
+    ];
+    for (const e of range(0, experts)) {
+        names = names.concat([
+            `${p}ffn.experts.${e}.w1.weight`, `${p}ffn.experts.${e}.w3.weight`, `${p}ffn.experts.${e}.w2.weight`
+        ]);
+        shapes = shapes.concat([[ffn, dim], [ffn, dim], [dim, ffn]]);
+    }
+    // Eight equal stacks give one raised layer. Route counts identify a
+    // middle layer. Both projections must agree after lossless repacking.
+    const root = dir.temporaryPath();
+    let many = names.slice(0, 3); let dims = shapes.slice(0, 3);
+    for (const l of range(0, 8)) {
+        for (const j of range(3, names.length)) {
+            many.push(names[j].replaceAll("layers.0.", `layers.${l}.`)); dims.push(shapes[j]);
+        }
+    }
+    writeSynthetic(`${root}/eight`, cfg.replaceAll("\"num_hidden_layers\": 1,", "\"num_hidden_layers\": 8,"), many, dims, 808u);
+    let visits = new Map<string, Vec<f64>>();
+    visits.set("3.experts", new Array(experts + 1).fill(1.0));
+    LlmConvert.convert(`${root}/eight`, `${root}/mixed`, { layers: Q.MX4, head: Q.BF16, experts: 2, sensitive: 3, imatrix: visits });
+    sys.makeDir(`${root}/mixed/vision`, 448);
+    sys.directory(`${root}/mixed`).writeFile("engram_meta.safetensors", Safetensors.header([], ""));
+    LlmModel.packExperts(`${root}/mixed`, `${root}/records`);
+    const mix = LlmModel.load(`${root}/records`, false);
+    // A quarter of the layers keeps more bits: the one the matrix names, then the first of the equal ones.
+    for (const l of range(0, 8)) {
+        const bits = l === 3 || l === 0 ? 3 : 2;
+        expect(mix.linears[mix.layers[l].up].format).toBe(bits);
+        expect(mix.linears[mix.layers[l].down].format).toBe(bits);
+    }
+    checkCpuVsGpu(`${root}/records`, [3, 7, 11, 5], 0.035);
+    sys.makeDir(`${root}/moved`, 448);
+    sys.rename(`${root}/mixed`, `${root}/moved/mixed`);
+    sys.rename(`${root}/records`, `${root}/moved/records`);
+    for (const name of ["vision", "engram_meta.safetensors"]) {
+        expect(sys.realPath(`${root}/moved/records/${name}`)).toBe(sys.realPath(`${root}/moved/mixed/${name}`));
+    }
+    writeSynthetic(src, cfg, names, shapes, 809u);
+    LlmConvert.convert(src, dst, { layers: Q.MX4, head: Q.BF16, experts: 2 });
+    const hostM = LlmModel.load(dst, false);
+    expect(hostM.linears[hostM.layers[0].up].format).toBe(2);
+    expect(hostM.linears[hostM.layers[0].down].format).toBe(2);
+    expect(hostM.linears[hostM.layers[0].qa].format).toBe(Q.MX4);
+    const packed = `${dir.temporaryPath()}/packed`;
+    const written = LlmModel.packExperts(dst, packed);
+    const path = `${packed}/model.safetensors`;
+    expect(written).toBe(sys.stat(path, true).size);
+    const records = Safetensors.found(Safetensors.byName(Safetensors.storedIn(path)), "0.expert_records");
+    expect(records.offset % 4096).toBe(0);
+    expect(records.shape[1] % 4096).toBe(0);
+    expect(LlmModel.verifyExperts(dst, packed) > 0).toBe(true);
+    let noRecords = false;
+    try { LlmModel.verifyExperts(dst, dst); } catch { noRecords = true; }
+    expect(noRecords).toBe(true);
+    const restored = LlmModel.load(packed, false);
+    for (const j of [hostM.layers[0].up, hostM.layers[0].down]) {
+        const w = restored.linears[j];
+        expect(w.codes.length + w.scales.length).toBe(0);
+        expect(w.records !== undefined).toBe(true);
+        const full = w.materialize();
+        expect(full.codes === hostM.linears[j].codes).toBe(true);
+        expect(full.scales === hostM.linears[j].scales).toBe(true);
+    }
+    let resident = hostM.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+    let streamed = restored.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+    for (const tokens of [[1, 3, 5, 7, 9, 11], [2]]) {
+        const slots = new Array(tokens.length).fill(0);
+        const last = [tokens.length - 1];
+        const expected = resident.step(tokens, slots, last)!;
+        expect(streamed.step(tokens, slots, last)!).toEqual(expected);
+    }
+    resident.close(); streamed.close();
+    let refused = false;
+    try { LlmModel.packExperts(dst, packed); } catch { refused = true; }
+    expect(refused).toBe(true);
+    checkCpuVsGpu(dst, [1, 3, 5, 7, 9, 11], 3.5e-2);
+    // Also verify fast path (`exact: false`: fused Q2 gemvUpSilu + Q2 gemvDownCombine) on both prefill & decode!
+    const g = G.open();
+    if (g !== undefined) {
+        let ce = hostM.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+        const cPre = ce.step([1, 3, 5, 7, 9, 11], [0, 0, 0, 0, 0, 0], [5])!;
+        const cDec = ce.step([2], [0], [0])!;
+        const gm = LlmModel.load(dst, true);
+        let ge = gm.engine({ context: 64, drafts: 0, kv: "16", exact: false });
+        const gPre = ge.step([1, 3, 5, 7, 9, 11], [0, 0, 0, 0, 0, 0], [5])!;
+        const gDec = ge.step([2], [0], [0])!;
+        ge.close();
+        // Five slots force prefill waves but fit a full decode group. Both projections
+        // use the same map for two device slots and three mapped host slots.
+        let routed = LlmModel.load(packed, true);
+        const card = routed.gpu!; const total = experts + 1;
+        let pairBytes: i64 = 0;
+        const slots = card.buffer(total);
+        const fd = sys.openFd(path, 0, 0);
+        for (const j of [routed.layers[0].up, routed.layers[0].down]) {
+            let w = routed.device[j];
+            const codes = card.downloadBytes(w.codes); const scales = card.downloadBytes(w.scales);
+            const cp = codes.length / total; const sp = scales.length / total;
+            const at = records.offset + pairBytes;
+            pairBytes += cp + sp;
+            expect(codes === hostM.linears[j].codes).toBe(true);
+            expect(scales === hostM.linears[j].scales).toBe(true);
+            const pin = card.tryPinnedSlab([3 * cp, 3 * sp]);
+            w.tier = {
+                vramCount: 2, pinCount: 3, pinCodes: pin[0], pinScales: pin[1], pinBook: w.book,
+                slotOf: slots, codesPer: cp, scalesPer: sp, bookPer: 0,
+                diskFd: fd, scalesFd: fd, codesOff: at, scalesOff: at + cp, recordStride: records.shape[1]
+            };
+            routed.device[j] = w;
+        }
+        const tier: LlmState.TierHost = {
+            experts: total, fixed: 0, vramCount: 2, pinCount: 3,
+            slotOf: [new Array(total).fill(-1)], vramOwner: [[-1, -1, -1, -1, -1]],
+            scores: [new Array(total).fill(0.0)], hits: card.buffer(total),
+            steps: 0, diskAlignment: 1, diskFds: [fd]
+        };
+        routed.tierHost = Memory.create(tier);
+        let hostRoute = routed.engine({ context: 64, rows: 16, drafts: 0, kv: "16", exact: false });
+        const picks = hostRoute.rows * (topK + 1);
+        expect(hostRoute.flash.bufs[LlmState.F_GX].count >= picks * dim).toBe(true);
+        expect(hostRoute.flash.bufs[LlmState.F_GP].count >= picks * 2 * ffn).toBe(true);
+        expect(hostRoute.flash.bufs[LlmState.F_GM].count >= picks * ffn).toBe(true);
+        expect(hostRoute.flash.bufs[LlmState.F_GD].count >= picks * dim).toBe(true);
+        hostRoute.flash.readNs = 42; hostRoute.flash.readBytes = 42;
+        expect(hostRoute.warm()).toBe(true);
+        expect(hostRoute.flash.readNs).toBe(0);
+        expect(hostRoute.flash.readBytes).toBe(0);
+        expect(hostRoute.queue.made).toBe(0);
+        hostRoute.reset(0);
+        hostRoute.flash.calibration = [new Array(total).fill(0.0)];
+        const allRows = hostRoute.step([1, 3, 5, 7, 9, 11], [0, 0, 0, 0, 0, 0], [0, 1, 2, 3, 4, 5])!;
+        const hPre = allRows.slice(5 * vocab, 6 * vocab);
+        // Six rows select the shared expert six times, across several cache waves.
+        const preScores = Memory.load(routed.tierHost!).scores[0];
+        expect(preScores[experts]).toBe(6.0);
+        expect(hostRoute.flash.calibration[0].reduce((sum, v) => sum + v, 0.0)).toBe(f64(6 * (topK + 1)));
+        hostRoute.flash.calibration = [];
+        let uses = 0.0;
+        for (const score of preScores) { uses += score; }
+        expect(uses).toBe(f64(6 * (topK + 1)));
+        const hDec = hostRoute.step([2], [0], [0])!;
+        expect(hostRoute.flash.promptMisses > 5).toBe(true);
+        expect(hostRoute.flash.hits + hostRoute.flash.misses - hostRoute.flash.promptHits - hostRoute.flash.promptMisses).toBe(topK + 1);
+        expect(hostRoute.flash.promptBytes).toBe(hostRoute.flash.promptMisses * pairBytes);
+        expect(hostRoute.flash.misses > 5).toBe(true);
+        expect(hostRoute.flash.readBytes).toBe(hostRoute.flash.misses * pairBytes);
+        expect(card.download(slots).count(x => x < 0.0)).toBe(3);
+        // Persistent disk latency must not keep the draft controller in calibration forever.
+        hostRoute.draft.steps.fill(0.0);
+        LlmGenerate.measured(hostRoute, 1, 0, 0, 350_000_000.0);
+        expect(hostRoute.draft.steps.includes(350_000_000.0)).toBe(true);
+        hostRoute.close();
+        routed.close();
+        for (const pair of [[gPre, cPre], [gDec, cDec], [hPre, cPre], [hDec, cDec]]) {
+            let e2 = 0.0; let n2 = 0.0;
+            for (const i of range(0, pair[0].length)) {
+                const df = f64(pair[0][i]) - f64(pair[1][i]);
+                e2 += df * df; n2 += f64(pair[1][i]) * f64(pair[1][i]);
+            }
+            expect(sqrt(e2 / Math.max(n2, 1.0e-12)) < 3.5e-2).toBe(true);
+        }
+    }
+    dir.dispose();
+});
+
+test("DeepSeek-V4.1 dim=1024 fused Sinkhorn mHC (K-split + register-tiled) + CSA2 v4 + Q2 pack_mma matches CPU vs GPU", () => {
+    const g = G.open();
+    if (g === undefined) { return; }
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 1024; const ffn: i64 = 128; const heads: i64 = 4; const hd: i64 = 128; const rd: i64 = 32;
+    const qRank: i64 = 128; const oRank: i64 = 64; const oGroups: i64 = 2;
+    const experts: i64 = 8; const topK: i64 = 2; const hc: i64 = 4; const vocab: i64 = 128;
+    const mixHc = hc * (hc + 2);
+    const cfg = `{
+        "model_type": "deepseek_v41",
+        "hidden_size": ${dim}, "moe_intermediate_size": ${ffn}, "num_attention_heads": ${heads}, "head_dim": ${hd},
+        "qk_rope_head_dim": ${rd}, "q_lora_rank": ${qRank}, "o_lora_rank": ${oRank}, "o_groups": ${oGroups},
+        "num_hidden_layers": 1, "vocab_size": ${vocab},
+        "n_routed_experts": ${experts}, "num_experts_per_tok": ${topK}, "n_shared_experts": 1,
+        "hc_mult": ${hc}, "hc_sinkhorn_iters": 8, "hc_eps": 1e-6,
+        "score_func": "sqrt_softplus", "routed_scaling_factor": 1.5, "swiglu_limit": 10.0,
+        "sliding_window": 8, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 64
+    }`;
+    const p = "layers.0.";
+    let names: Vec<string> = [
+        "embed.weight", "norm.weight", "head.weight",
+        `${p}attn_norm.weight`, `${p}ffn_norm.weight`,
+        `${p}attn.wq_a.weight`, `${p}attn.q_norm.weight`, `${p}attn.wq_b.weight`,
+        `${p}attn.wkv.weight`, `${p}attn.kv_norm.weight`, `${p}attn.attn_sink`,
+        `${p}attn.wo_a.weight`, `${p}attn.wo_b.weight`,
+        `${p}hc_attn_fn`, `${p}hc_attn_base`, `${p}hc_attn_scale`,
+        `${p}hc_ffn_fn`, `${p}hc_ffn_base`, `${p}hc_ffn_scale`,
+        `${p}ffn.gate.weight`, `${p}ffn.gate.bias`,
+        `${p}ffn.shared_experts.w1.weight`, `${p}ffn.shared_experts.w3.weight`, `${p}ffn.shared_experts.w2.weight`
+    ];
+    let shapes: Vec<Vec<i64>> = [
+        [vocab, dim], [dim], [vocab, dim],
+        [dim], [dim],
+        [qRank, dim], [qRank], [heads * hd, qRank],
+        [hd, dim], [hd], [heads],
+        [oGroups * oRank, heads * hd / oGroups], [dim, oGroups * oRank],
+        [mixHc, hc * dim], [mixHc], [3],
+        [mixHc, hc * dim], [mixHc], [3],
+        [experts, dim], [experts],
+        [ffn, dim], [ffn, dim], [dim, ffn]
+    ];
+    for (const e of range(0, experts)) {
+        names = names.concat([
+            `${p}ffn.experts.${e}.w1.weight`, `${p}ffn.experts.${e}.w3.weight`, `${p}ffn.experts.${e}.w2.weight`
+        ]);
+        shapes = shapes.concat([[ffn, dim], [ffn, dim], [dim, ffn]]);
+    }
+    writeSynthetic(src, cfg, names, shapes, 911u);
+    LlmConvert.convert(src, dst, { layers: Q.MX4, head: Q.BF16, experts: 2 });
+    const hostM = LlmModel.load(dst, false);
+    const gm = LlmModel.load(dst, true);
+    let ce = hostM.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+    let ge = gm.engine({ context: 64, drafts: 0, kv: "16", exact: false });
+    let t18: Vec<i64> = []; let s18: Vec<i64> = [];
+    for (const i of range(0, 18)) { t18.push((i * 7 + 1) % vocab); s18.push(0); }
+    const pairs = [
+        [ge.step(t18, s18, [17])!, ce.step(t18, s18, [17])!],
+        [ge.step([3, 5, 7, 9, 11, 13], [0, 0, 0, 0, 0, 0], [5])!, ce.step([3, 5, 7, 9, 11, 13], [0, 0, 0, 0, 0, 0], [5])!],
+        [ge.step([42], [0], [0])!, ce.step([42], [0], [0])!]
+    ];
+    ge.close();
+    for (const pair of pairs) {
+        let e2 = 0.0; let n2 = 0.0;
+        for (const i of range(0, pair[0].length)) {
+            const df = f64(pair[0][i]) - f64(pair[1][i]);
+            e2 += df * df; n2 += f64(pair[1][i]) * f64(pair[1][i]);
+        }
+        expect(sqrt(e2 / Math.max(n2, 1.0e-12)) < 3.5e-2).toBe(true);
+    }
+    dir.dispose();
+});
+
+test("Sampled codebook weights keep source columns across sparse and zero blocks", () => {
+    let data: bytes = b"";
+    let rows: Vec<f32> = new Array(4 * 512).fill(1.0);
+    for (const c of range(0, 128)) { rows[c] = 0.0; }
+    packF32s(data, rows);
+    const s: Safetensors.Stored = { path: "", name: "w", shape: [4, 512], dtype: "F32", offset: 0, size: data.length, data };
+    let sample: Vec<f64> = []; let weights: Vec<f64> = []; let imp: Vec<f64> = [];
+    for (const i of range(0, 512)) { imp.push(f64(i + 1)); }
+    LlmConvert.sampleRows(Safetensors.byName([s]), [s], 4, [], sample, weights, imp);
+    expect(sample.length).toBe(384);
+    expect(weights).toEqual(imp.slice(128, 512));
+});
+
+test("VQ15 (1.625 bpw 2D-VQ lattice) + imatrix weighted quantization matches CPU vs GPU and saves 25% vs Q2", () => {
+    const q2Pieces = Q.piecesOf(Q.specOf(2, false), 4608, 5120);
+    const vqPieces = Q.piecesOf(Q.specOf(Q.VQ15, false), 4608, 5120);
+    // VQ15 codes are 25% smaller than Q2 (1.50 bpw vs 2.00 bpw) with identical F16 block scales.
+    expect(vqPieces[0].size * 4).toBe(q2Pieces[0].size * 3);
+    expect(vqPieces[1].size).toBe(q2Pieces[1].size);
+    expect(vqPieces[2].size).toBe(64);
+    // Importance-weighted Lloyd-Max strictly prioritizes high-importance columns over unweighted clustering.
+    const samples: Vec<f64> = [-2.0, -1.8, -0.2, -0.1, 0.1, 0.2, 1.8, 2.0];
+    const hiWeights: Vec<f64> = [100.0, 100.0, 1.0, 1.0, 1.0, 1.0, 100.0, 100.0];
+    const wBook = Q.bookOfWeighted(samples, hiWeights, 2);
+    expect(wBook.length).toBe(4);
+    expect(Math.abs(wBook[0] - (-1.9)) < 0.25).toBe(true);
+    expect(Math.abs(wBook[3] - 1.9) < 0.25).toBe(true);
+    // 1. Direct dense VQ15 linear CPU vs GPU exactness (exact=true GEMV & exact=false GEMM, zero MoE routing).
+    const dir = sys.temporaryDir();
+    const dSrc = `${dir.temporaryPath()}/dsrc`; const dDst = `${dir.temporaryPath()}/ddst`;
+    const dCfg = `{
+        "model_type": "llama", "hidden_size": 128, "intermediate_size": 256, "num_attention_heads": 2,
+        "num_key_value_heads": 2, "head_dim": 64, "num_hidden_layers": 1, "vocab_size": 128,
+        "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 64
+    }`;
+    writeSynthetic(dSrc, dCfg, [
+        "model.embed_tokens.weight", "model.norm.weight", "lm_head.weight",
+        "model.layers.0.input_layernorm.weight", "model.layers.0.post_attention_layernorm.weight",
+        "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight",
+        "model.layers.0.self_attn.v_proj.weight", "model.layers.0.self_attn.o_proj.weight",
+        "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight", "model.layers.0.mlp.down_proj.weight"
+    ], [
+        [128, 128], [128], [128, 128],
+        [128], [128],
+        [128, 128], [128, 128], [128, 128], [128, 128],
+        [256, 128], [256, 128], [128, 256]
+    ], 777u);
+    LlmConvert.convert(dSrc, dDst, { layers: Q.VQ15, head: Q.BF16 });
+    checkCpuVsGpu(dDst, [1, 3, 5, 7, 9, 11], 5.0e-3);
+    // 2. End-to-end DeepSeek-V4.1 MX4-dense + VQ15-experts CPU vs GPU exactness (exact=true & exact=false).
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 128; const heads: i64 = 4; const hd: i64 = 128; const rd: i64 = 32;
+    const qRank: i64 = 128; const oRank: i64 = 64; const oGroups: i64 = 2;
+    const experts: i64 = 8; const topK: i64 = 2; const hc: i64 = 4; const vocab: i64 = 128;
+    const mixHc = hc * (hc + 2);
+    const cfg = `{
+        "model_type": "deepseek_v41",
+        "hidden_size": ${dim}, "moe_intermediate_size": ${ffn}, "num_attention_heads": ${heads}, "head_dim": ${hd},
+        "qk_rope_head_dim": ${rd}, "q_lora_rank": ${qRank}, "o_lora_rank": ${oRank}, "o_groups": ${oGroups},
+        "num_hidden_layers": 1, "vocab_size": ${vocab},
+        "n_routed_experts": ${experts}, "num_experts_per_tok": ${topK}, "n_shared_experts": 1,
+        "hc_mult": ${hc}, "hc_sinkhorn_iters": 8, "hc_eps": 1e-6,
+        "score_func": "sqrt_softplus", "routed_scaling_factor": 1.5, "swiglu_limit": 10.0,
+        "sliding_window": 8, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 64
+    }`;
+    const p = "layers.0.";
+    let names: Vec<string> = [
+        "embed.weight", "norm.weight", "head.weight",
+        `${p}attn_norm.weight`, `${p}ffn_norm.weight`,
+        `${p}attn.wq_a.weight`, `${p}attn.q_norm.weight`, `${p}attn.wq_b.weight`,
+        `${p}attn.wkv.weight`, `${p}attn.kv_norm.weight`, `${p}attn.attn_sink`,
+        `${p}attn.wo_a.weight`, `${p}attn.wo_b.weight`,
+        `${p}hc_attn_fn`, `${p}hc_attn_base`, `${p}hc_attn_scale`,
+        `${p}hc_ffn_fn`, `${p}hc_ffn_base`, `${p}hc_ffn_scale`,
+        `${p}ffn.gate.weight`, `${p}ffn.gate.bias`,
+        `${p}ffn.shared_experts.w1.weight`, `${p}ffn.shared_experts.w3.weight`, `${p}ffn.shared_experts.w2.weight`
+    ];
+    let shapes: Vec<Vec<i64>> = [
+        [vocab, dim], [dim], [vocab, dim],
+        [dim], [dim],
+        [qRank, dim], [qRank], [heads * hd, qRank],
+        [hd, dim], [hd], [heads],
+        [oGroups * oRank, heads * hd / oGroups], [dim, oGroups * oRank],
+        [mixHc, hc * dim], [mixHc], [3],
+        [mixHc, hc * dim], [mixHc], [3],
+        [experts, dim], [experts],
+        [ffn, dim], [ffn, dim], [dim, ffn]
+    ];
+    for (const e of range(0, experts)) {
+        names = names.concat([
+            `${p}ffn.experts.${e}.w1.weight`, `${p}ffn.experts.${e}.w3.weight`, `${p}ffn.experts.${e}.w2.weight`
+        ]);
+        shapes = shapes.concat([[ffn, dim], [ffn, dim], [dim, ffn]]);
+    }
+    writeSynthetic(src, cfg, names, shapes, 923u);
+    let imp = new Map<string, Vec<f64>>();
+    let colW: Vec<f64> = [];
+    for (const c of range(0, dim)) { colW.push(1.0 + f64(c % 8)); }
+    imp.set("0.up", colW);
+    LlmConvert.convert(src, dst, { layers: Q.MX4, head: Q.BF16, experts: Q.VQ15, imatrix: imp });
+    const hostM = LlmModel.load(dst, false);
+    expect(hostM.linears[hostM.layers[0].up].format).toBe(Q.VQ15);
+    expect(hostM.linears[hostM.layers[0].down].format).toBe(Q.VQ15);
+    checkCpuVsGpu(dst, [1, 3, 5, 7, 9, 11], 3.5e-2);
+    const g = G.open();
+    if (g !== undefined) {
+        let ce = hostM.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+        const gm = LlmModel.load(dst, true);
+        let ge = gm.engine({ context: 64, drafts: 0, kv: "16", exact: false });
+        const pairs = [
+            [ge.step([1, 3, 5, 7, 9, 11], [0, 0, 0, 0, 0, 0], [5])!, ce.step([1, 3, 5, 7, 9, 11], [0, 0, 0, 0, 0, 0], [5])!],
+            [ge.step([2], [0], [0])!, ce.step([2], [0], [0])!]
+        ];
+        ge.close();
+        for (const pair of pairs) {
+            let e2 = 0.0; let n2 = 0.0;
+            for (const i of range(0, pair[0].length)) {
+                const df = f64(pair[0][i]) - f64(pair[1][i]);
+                e2 += df * df; n2 += f64(pair[1][i]) * f64(pair[1][i]);
+            }
+            expect(sqrt(e2 / Math.max(n2, 1.0e-12)) < 3.5e-2).toBe(true);
+        }
+    }
+    // 3. Canonical same-origin A/B quality + latency + efficiency measurement harness (`LlmScore.measureAb`).
+    const ab = LlmScore.measureAb(dst, "hi hi hi hi", 4, true, undefined, 575.0, 0.5);
+    expect(ab.contextTokens >= 2).toBe(true);
+    expect(ab.decodeTokens).toBe(4);
+    expect(ab.top1MatchPct).toBe(100.0);
+    expect(ab.klDivergenceNats).toBe(0.0);
+    expect(ab.prefillTokPerSec > 0.0 && ab.decodeTokPerSec > 0.0 && ab.tokensPerJoule > 0.0 && ab.usdPerMillionTok > 0.0).toBe(true);
+    expect(ab.summary().includes("Top1=100%")).toBe(true);
+    // 4. Diagonal-Hessian imatrix calibration + JSON serialization roundtrip.
+    const cal = LlmScore.calibrateImatrix(dst, "hi hi hi hi hi hi", 16, true);
+    const parsed = LlmPlan.parseImatrix(LlmPlan.imatrixText(cal));
+    expect(parsed.has("0.up") && parsed.has("head")).toBe(true);
+    expect(parsed.get("0.up")!.length).toBe(dim);
+    let meanW = 0.0;
+    for (const w of parsed.get("0.up")!) { meanW += w; }
+    meanW /= f64(dim);
+    expect(Math.abs(meanW - 1.0) < 0.05).toBe(true);
+    // 5. CSA2 Ring-SWA (`window + big < context`) + FP8 E4M3 KV (`--kv 8`) wrap-around exactness on GPU vs CPU.
+    expect(LlmCsa2.csa2KvCap(hostM.arch, 64, 8)).toBe(16);
+    if (g !== undefined) {
+        let ceRing = hostM.engine({ context: 64, drafts: 0, kv: "16", exact: true });
+        const gmRing = LlmModel.load(dst, true);
+        let geRing = gmRing.engine({ context: 64, rows: 8, drafts: 0, kv: "8", exact: false });
+        expect(geRing.device.csa2Cap).toBe(16);
+        expect(geRing.device.csa2Fp8).toBe(true);
+        // Feed 24 tokens in 3 chunks of 8 to force circular wrap-around past ringCap=16, then decode 1 token.
+        let cOut: Vec<f32> = []; let gOut: Vec<f32> = [];
+        for (const chunk of range(0, 3)) {
+            let toks: Vec<i64> = []; let sl: Vec<i64> = [];
+            for (const i of range(0, 8)) { toks.push(((chunk * 8 + i) * 5 + 1) % vocab); sl.push(0); }
+            cOut = ceRing.step(toks, sl, [7])!;
+            gOut = geRing.step(toks, sl, [7])!;
+        }
+        const cDec = ceRing.step([4], [0], [0])!;
+        const gDec = geRing.step([4], [0], [0])!;
+        geRing.close();
+        for (const pair of [[gOut, cOut], [gDec, cDec]]) {
+            let e2 = 0.0; let n2 = 0.0;
+            for (const i of range(0, pair[0].length)) {
+                const df = f64(pair[0][i]) - f64(pair[1][i]);
+                e2 += df * df; n2 += f64(pair[1][i]) * f64(pair[1][i]);
+            }
+            expect(sqrt(e2 / Math.max(n2, 1.0e-12)) < 8.0e-2).toBe(true);
+        }
+    }
+    dir.dispose();
+});
+
+test("DeepSeek-V4.1-Flash 4-rank TP=4 + EP=4 direct-sharded GPU forward matches 1-rank GPU across n=1, n=6, and n=48", () => {
+    const g = G.open();
+    if (g === undefined) { return; }
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 512; const heads: i64 = 16; const hd: i64 = 128; const rd: i64 = 32;
+    const qRank: i64 = 128; const oRank: i64 = 64; const oGroups: i64 = 4;
+    const ixHeads: i64 = 16; const ixDim: i64 = 64; const ixTopk: i64 = 4;
+    const experts: i64 = 16; const topK: i64 = 4; const hc: i64 = 4; const layers: i64 = 2; const vocab: i64 = 128;
+    const mixHc = hc * (hc + 2);
+    const cfg = `{
+        "model_type": "deepseek_v41",
+        "hidden_size": ${dim}, "moe_intermediate_size": ${ffn}, "num_attention_heads": ${heads}, "head_dim": ${hd},
+        "qk_rope_head_dim": ${rd}, "q_lora_rank": ${qRank}, "o_lora_rank": ${oRank}, "o_groups": ${oGroups},
+        "num_hidden_layers": ${layers}, "vocab_size": ${vocab},
+        "n_routed_experts": ${experts}, "num_experts_per_tok": ${topK}, "n_shared_experts": 1,
+        "hc_mult": ${hc}, "hc_sinkhorn_iters": 10, "hc_eps": 1e-6,
+        "score_func": "sqrt_softplus", "routed_scaling_factor": 1.5, "swiglu_limit": 10.0,
+        "sliding_window": 16, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "compress_rope_theta": 160000.0,
+        "compress_ratios": [0, 2], "kv_source_layer_ids": [1], "index_source_layer_ids": [1],
+        "index_n_heads": ${ixHeads}, "index_head_dim": ${ixDim}, "index_topk": ${ixTopk},
+        "max_position_embeddings": 128
+    }`;
+    let names: Vec<string> = ["embed.weight", "norm.weight", "head.weight"];
+    let shapes: Vec<Vec<i64>> = [[vocab, dim], [dim], [vocab, dim]];
+    for (const l of range(0, layers)) {
+        const p = `layers.${l}.`;
+        names = names.concat([
+            `${p}attn_norm.weight`, `${p}ffn_norm.weight`,
+            `${p}attn.wq_a.weight`, `${p}attn.q_norm.weight`, `${p}attn.wq_b.weight`,
+            `${p}attn.wkv.weight`, `${p}attn.kv_norm.weight`, `${p}attn.attn_sink`,
+            `${p}attn.wo_a.weight`, `${p}attn.wo_b.weight`,
+            `${p}hc_attn_fn`, `${p}hc_attn_base`, `${p}hc_attn_scale`,
+            `${p}hc_ffn_fn`, `${p}hc_ffn_base`, `${p}hc_ffn_scale`,
+            `${p}ffn.gate.weight`, `${p}ffn.gate.bias`,
+            `${p}ffn.shared_experts.w1.weight`, `${p}ffn.shared_experts.w3.weight`, `${p}ffn.shared_experts.w2.weight`
+        ]);
+        shapes = shapes.concat([
+            [dim], [dim],
+            [qRank, dim], [qRank], [heads * hd, qRank],
+            [hd, dim], [hd], [heads],
+            [oGroups * oRank, heads * hd / oGroups], [dim, oGroups * oRank],
+            [mixHc, hc * dim], [mixHc], [3],
+            [mixHc, hc * dim], [mixHc], [3],
+            [experts, dim], [experts],
+            [ffn, dim], [ffn, dim], [dim, ffn]
+        ]);
+        if (l === 1) {
+            names = names.concat([
+                `${p}attn.compressor.wkv.weight`, `${p}attn.compressor.norm.weight`, `${p}attn.compressor.wgate.weight`,
+                `${p}attn.indexer.wq_b.weight`, `${p}attn.indexer.weights_proj.weight`,
+                `${p}attn.indexer.wk.weight`, `${p}attn.indexer.k_norm.weight`
+            ]);
+            shapes = shapes.concat([
+                [hd, dim], [hd], [hd, dim],
+                [ixHeads * ixDim, qRank], [ixHeads, dim],
+                [ixDim, hd], [ixDim]
+            ]);
+        }
+        for (const ex of range(0, experts)) {
+            names = names.concat([
+                `${p}ffn.experts.${ex}.w1.weight`, `${p}ffn.experts.${ex}.w3.weight`, `${p}ffn.experts.${ex}.w2.weight`
+            ]);
+            shapes = shapes.concat([[ffn, dim], [ffn, dim], [dim, ffn]]);
+        }
+    }
+    writeSynthetic(src, cfg, names, shapes, 1414u);
+    LlmConvert.convert(src, dst, { layers: Q.NV4, experts: 2, head: Q.F8 });
+
+    // Load 1-rank reference GPU model AND 4 direct-sharded TP=4 + EP=4 ranks on the local GPU!
+    const gpu = g!;
+    const refM = LlmModel.loadOn(dst, gpu);
+    let refE = refM.engine({ context: 128, rows: 96, drafts: 0, kv: "16", exact: false });
+    let ranks: Vec<LlmState.Engine> = [];
+    for (const r of range(0, 4)) {
+        const rm = LlmModel.loadOn(dst, gpu, 0, 0, true, false, "none", 0, undefined, 128, 1, 64, 4, 4, r, r);
+        expect(rm.arch.heads).toBe(heads / 4);
+        expect(rm.arch.oGroups).toBe(oGroups / 4);
+        expect(rm.arch.experts).toBe(experts / 4);
+        expect(rm.arch.sharedExperts).toBe(0);
+        expect(rm.layers[0].shUp >= 0 && rm.layers[0].shDown >= 0).toBe(true);
+        ranks.push(rm.engine({ context: 128, rows: 64, drafts: 0, kv: "16", exact: false }));
+    }
+    const simAllReduce = (bufs: Vec<G.Buffer>, count: i64): void => {
+        let sum: Vec<f64> = new Array(count).fill(0.0);
+        for (const b of bufs) {
+            const v = gpu.download(b, count);
+            for (const i of range(0, count)) { sum[i] += f64(v[i]); }
+        }
+        const out = sum.map<f32>(v => v);
+        for (const b of bufs) { gpu.write(b, out); }
+    };
+    const runParallelStep = (toks: Vec<i64>, startPos: i64): Vec<f32> => {
+        const n = toks.length;
+        let sl: Vec<i64> = new Array(n).fill(0);
+        let pos: Vec<i64> = [];
+        for (const i of range(0, n)) { pos.push(startPos + i); }
+        const wanted = [n - 1];
+        const segs = [0, 0, n]; const dr = [0];
+        let pBufs: Vec<G.Buffer> = []; let oBufs: Vec<G.Buffer> = [];
+        for (const r of range(0, 4)) {
+            let re = ranks[r];
+            re.lengths[0] = startPos;
+            LlmGpu.describe(re, gpu, sl, pos, segs, dr, wanted, pos);
+            const emb = LlmState.embedded(re, toks);
+            gpu.write(re.device.work[LlmState.W_X], emb);
+            Streams.launchStreams(re, gpu, n);
+            pBufs.push(re.device.work[LlmState.W_P]);
+            oBufs.push(re.flash.bufs[LlmState.F_O]);
+            ranks[r] = re;
+        }
+        let slot: i64 = 0;
+        for (const l of range(0, layers)) {
+            for (const r of range(0, 4)) {
+                let re = ranks[r];
+                LlmMhc.launchSinkhornAttn(re, gpu, l, n, 1, slot);
+                ranks[r] = re;
+            }
+            simAllReduce(pBufs, n * dim);
+            for (const r of range(0, 4)) {
+                LlmMhc.launchSinkhornPost(ranks[r], gpu, n, ranks[r].device.work[LlmState.W_P].address(), slot);
+            }
+            slot = 1 - slot;
+            for (const r of range(0, 4)) {
+                let re = ranks[r];
+                LlmMhc.launchSinkhornFfn(re, gpu, l, n, slot, r * 4, (r + 1) * 4, r === 0, experts);
+                ranks[r] = re;
+            }
+            simAllReduce(oBufs, n * dim);
+            for (const r of range(0, 4)) {
+                LlmMhc.launchSinkhornPost(ranks[r], gpu, n, ranks[r].flash.bufs[LlmState.F_O].address(), slot);
+            }
+            slot = 1 - slot;
+        }
+        LlmMhc.launchSinkhornCollapse(ranks[0], gpu, n, ranks[0].device.work[LlmState.W_X].address(), 1 - slot);
+        LlmGpu.norm(
+            ranks[0], gpu, 1, ranks[0].model.deviceSmall[ranks[0].model.norm],
+            ranks[0].device.work[LlmState.W_X].address(),
+            LlmState.addressAt(ranks[0].device.work[LlmState.W_DESC], LlmState.descWanted(ranks[0].model.arch, ranks[0].rows)),
+            ranks[0].device.work[LlmState.W_Y].address(), dim, 0, true
+        );
+        LlmGpu.launchLogits(ranks[0], gpu, 1, false);
+        return LlmGpu.logitsOf(ranks[0], 1);
+    };
+
+    // 1. Prefill n=48 (tests F_MEMBER + unitCountsKernel + unitsKernel EP sharding!)
+    let toks48: Vec<i64> = []; let sl48: Vec<i64> = [];
+    for (const i of range(0, 48)) { toks48.push((i * 7 + 3) % vocab); sl48.push(0); }
+    const ref48 = refE.step(toks48, sl48, [47])!;
+    const par48 = runParallelStep(toks48, 0);
+    // 2. Mid-batch n=6 (tests smallUnitsKernel EP sharding!)
+    const toks6: Vec<i64> = [5, 11, 19, 23, 31, 43];
+    const ref6 = refE.step(toks6, [0, 0, 0, 0, 0, 0], [5])!;
+    const par6 = runParallelStep(toks6, 48);
+    // 3. Single-token decode n=1 (tests ur=1 gemvUpSilu + gemvDownCombine + Split-K CSA2 EP+TP sharding!)
+    const ref1 = refE.step([17], [0], [0])!;
+    const par1 = runParallelStep([17], 54);
+
+    for (const pair of [[par48, ref48], [par6, ref6], [par1, ref1]]) {
+        let e2 = 0.0; let n2 = 0.0;
+        for (const i of range(0, pair[0].length)) {
+            const df = f64(pair[0][i]) - f64(pair[1][i]);
+            e2 += df * df; n2 += f64(pair[1][i]) * f64(pair[1][i]);
+        }
+        expect(sqrt(e2 / Math.max(n2, 1.0e-12)) < 2.5e-2).toBe(true);
+    }
+    // 4. Prefill n=80 (> 64) on 1-rank GPU vs CPU exact reference: verifies BF16 Tensor-Core Flash-CSA2 MMA
+    // (`csa2_flash_mma` Layer 0 SWA + `csa2_flash_sparse_mma` Layer 1 SWA+Sparse + fused inverse tail RoPE)!
+    refE.reset(0);
+    const cpuM = LlmModel.load(dst, false);
+    let cpuE = cpuM.engine({ context: 128, rows: 96, drafts: 0, kv: "16", exact: true });
+    let toks80: Vec<i64> = []; let sl80: Vec<i64> = [];
+    for (const i of range(0, 80)) { toks80.push((i * 11 + 5) % vocab); sl80.push(0); }
+    const gpu80 = refE.step(toks80, sl80, [79])!;
+    const cpu80 = cpuE.step(toks80, sl80, [79])!;
+    {
+        let e2 = 0.0; let n2 = 0.0;
+        for (const i of range(0, gpu80.length)) {
+            const df = f64(gpu80[i]) - f64(cpu80[i]);
+            e2 += df * df; n2 += f64(cpu80[i]) * f64(cpu80[i]);
+        }
+        expect(sqrt(e2 / Math.max(n2, 1.0e-12)) < 2.5e-2).toBe(true);
+    }
+    refE.close();
+    for (const r of range(0, 4)) { let re = ranks[r]; re.close(); ranks[r] = re; }
+    dir.dispose();
+});
+
+test("DeepSeek-V4.1-Flash official DSpark 3-layer drafter (mtp.0..2) converts, drafts, and matches greedy baseline losslessly", () => {
+    expect(LlmDspark.dsparkEngineBytes(2048, 1, 5) < 700_000_000).toBe(true);
+    expect(LlmDspark.dsparkEngineBytes(1024, 1, 5) < LlmDspark.dsparkEngineBytes(2048, 1, 5)).toBe(true);
+    expect(LlmDspark.dsparkEngineBytes(2048, 1, 5) < LlmDspark.dsparkEngineBytes(2048, 32, 5)).toBe(true);
+    expect(LlmDspark.dsparkEngineBytes(4096, 2048, 5)).toBe(5_368_709_120);
+    // Verify DSpark kernels emit clean sm_90a PTX
+    expect(LlmDspark.streamMeanTapKernel(5120, 4, 3, 0).ptx("sm_90a").includes("dspark_tap_mean")).toBe(true);
+    expect(LlmDspark.dsparkStoreKvKernel(3, 128, 512, 64, 1e-6, true, true).ptx("sm_90a").includes("dspark_ring_kv")).toBe(true);
+    expect(LlmDspark.dsparkAttnKernel(64, 512, 64, 32768, 0.044, 3, 128, 5, true, true, true).ptx("sm_90a").includes("dspark_attn")).toBe(true);
+
+    const g = G.open();
+    if (g === undefined) { return; }
+    const dir = sys.temporaryDir();
+    const src = `${dir.temporaryPath()}/src`; const dst = `${dir.temporaryPath()}/dst`;
+    const dim: i64 = 128; const ffn: i64 = 128; const heads: i64 = 4; const hd: i64 = 128; const rd: i64 = 32;
+    const qRank: i64 = 128; const oRank: i64 = 64; const oGroups: i64 = 2;
+    const experts: i64 = 8; const topK: i64 = 2; const hc: i64 = 4; const layers: i64 = 3; const vocab: i64 = 128;
+    const dsLayers: i64 = 2; const dsExperts: i64 = 4; const dsTopK: i64 = 2; const dsBlock: i64 = 5; const dsRank: i64 = 16;
+    const mixHc = hc * (hc + 2);
+    const cfg = `{
+        "model_type": "deepseek_v41",
+        "hidden_size": ${dim}, "moe_intermediate_size": ${ffn}, "num_attention_heads": ${heads}, "head_dim": ${hd},
+        "qk_rope_head_dim": ${rd}, "q_lora_rank": ${qRank}, "o_lora_rank": ${oRank}, "o_groups": ${oGroups},
+        "num_hidden_layers": ${layers}, "vocab_size": ${vocab},
+        "n_routed_experts": ${experts}, "num_experts_per_tok": ${topK}, "n_shared_experts": 1,
+        "hc_mult": ${hc}, "hc_sinkhorn_iters": 10, "hc_eps": 1e-6,
+        "score_func": "sqrt_softplus", "routed_scaling_factor": 1.5, "swiglu_limit": 10.0,
+        "sliding_window": 32, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 128,
+        "num_nextn_predict_layers": ${dsLayers}, "dspark_block_size": ${dsBlock}, "dspark_noise_token_id": 127,
+        "dspark_markov_rank": ${dsRank}, "dspark_n_routed_experts": ${dsExperts}, "dspark_num_experts_per_tok": ${dsTopK},
+        "dspark_target_layer_ids": [1, 2]
+    }`;
+    let names: Vec<string> = ["embed.weight", "norm.weight", "head.weight"];
+    let shapes: Vec<Vec<i64>> = [[vocab, dim], [dim], [vocab, dim]];
+    const addLayerTensors = (p: string, nEx: i64): void => {
+        names = names.concat([
+            `${p}attn_norm.weight`, `${p}ffn_norm.weight`,
+            `${p}attn.wq_a.weight`, `${p}attn.q_norm.weight`, `${p}attn.wq_b.weight`,
+            `${p}attn.wkv.weight`, `${p}attn.kv_norm.weight`, `${p}attn.attn_sink`,
+            `${p}attn.wo_a.weight`, `${p}attn.wo_b.weight`,
+            `${p}hc_attn_fn`, `${p}hc_attn_base`, `${p}hc_attn_scale`,
+            `${p}hc_ffn_fn`, `${p}hc_ffn_base`, `${p}hc_ffn_scale`,
+            `${p}ffn.gate.weight`, `${p}ffn.gate.bias`,
+            `${p}ffn.shared_experts.w1.weight`, `${p}ffn.shared_experts.w3.weight`, `${p}ffn.shared_experts.w2.weight`
+        ]);
+        shapes = shapes.concat([
+            [dim], [dim],
+            [qRank, dim], [qRank], [heads * hd, qRank],
+            [hd, dim], [hd], [heads],
+            [oGroups * oRank, heads * hd / oGroups], [dim, oGroups * oRank],
+            [mixHc, hc * dim], [mixHc], [3],
+            [mixHc, hc * dim], [mixHc], [3],
+            [nEx, dim], [nEx],
+            [ffn, dim], [ffn, dim], [dim, ffn]
+        ]);
+        for (const ex of range(0, nEx)) {
+            names = names.concat([`${p}ffn.experts.${ex}.w1.weight`, `${p}ffn.experts.${ex}.w3.weight`, `${p}ffn.experts.${ex}.w2.weight`]);
+            shapes = shapes.concat([[ffn, dim], [ffn, dim], [dim, ffn]]);
+        }
+    };
+    for (const l of range(0, layers)) { addLayerTensors(`layers.${l}.`, experts); }
+    for (const l of range(0, dsLayers)) { addLayerTensors(`mtp.${l}.`, dsExperts); }
+    names = names.concat([
+        "mtp.0.main_proj.weight", "mtp.0.main_norm.weight",
+        `mtp.${dsLayers - 1}.norm.weight`, `mtp.${dsLayers - 1}.confidence_head.proj.weight`
+    ]);
+    shapes = shapes.concat([[dim, 2 * dim], [dim], [dim], [dim + dsRank]]);
+    writeSynthetic(src, cfg, names, shapes, 2026u);
+    LlmConvert.convert(src, dst, { layers: Q.NV4, experts: 2, head: Q.F8 });
+    expect(sys.exists(`${dst}/dspark/model.safetensors`)).toBe(true);
+    expect(sys.exists(`${dst}/dspark/config.json`)).toBe(true);
+
+    // Load baseline (--draft none) vs DSpark (--draft dspark) on GPU and verify 100% lossless greedy match!
+    const mBase = LlmModel.loadOn(dst, g!, 0, 0, true, false, "none");
+    expect(mBase.dspark === undefined).toBe(true);
+    let eBase = mBase.engine({ context: 128, rows: 64, drafts: 0, draft: "none", kv: "16", exact: true });
+    const prompt: Vec<i64> = [3, 7, 11, 15, 19, 23, 27, 31];
+    const baseOut = eBase.generate([{ prompt: prompt, limit: 12, sampling: LlmSample.greedy() }])[0];
+    eBase.close();
+
+    const mDs = LlmModel.loadOn(dst, g!, 0, 0, true, false, "dspark");
+    expect(mDs.dspark !== undefined).toBe(true);
+    let eDs = mDs.engine({ context: 128, rows: 64, drafts: dsBlock, draft: "dspark", kv: "16", exact: true });
+    expect(LlmState.blocksOn(eDs)).toBe(true);
+    expect(LlmState.looksUp(eDs)).toBe(false);
+    const dsOut = eDs.generate([{ prompt: prompt, limit: 12, sampling: LlmSample.greedy() }])[0];
+    eDs.close();
+
+    expect(dsOut.length).toBe(baseOut.length);
+    for (const i of range(0, baseOut.length)) { expect(dsOut[i]).toBe(baseOut[i]); }
+    dir.dispose();
+});

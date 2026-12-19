@@ -1,0 +1,886 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/vae: the image VAEs that several models share: the encoders of keyframes and images (H3's and BFL's)
+// and BFL's image decoders (FLUX.2's, which FLUX.3 uses, and FLUX.1's, which Z-Image uses), with their convolutions
+// and norms.
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import * as Conv from "../netops/conv.vok";
+import {Tensor, placedOn} from "../tensor/core.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Img from "vok/image";
+import {mt19937} from "vok/random";
+import {storedOn} from "../weights.vok";
+import {Stack} from "./stack.vok";
+import {pixelMean, pixelStd} from "../netops/resize.vok";
+
+/** Pixels of a token, latent frames of a clip and between clips, pixel frames a clip's start drops and two clips
+ * blend over, and the pixels of a tile and of their least overlap. */
+export const PATCH: i64 = 16;
+export const PATCH_T: i64 = 4;
+export const CLIP: i64 = 5;
+export const CLIP_TOKENS: i64 = 7;
+export const PRE_PADDING: i64 = 3;
+export const FRAME_OVERLAP: i64 = 5;
+export const TILE: i64 = 256;
+export const TILE_OVERLAP: i64 = 64;
+export const REGISTER_TOKENS: i64 = 4;
+export const TOKEN_DROP: i64 = 3;
+/** Tiles of `size` over `length` pixels (the reference's _split_tiles): [starts, overlaps]. The fewest tiles whose
+ * overlaps stay at least `least`; the rest of the slack goes round the overlaps in steps of a token. */
+export function tiles(length: i64, size: i64, least: i64): Vec<Vec<i64>> {
+    if (size >= length) { return [[0], []]; }
+    let n = (length + size - 1) / size;
+    while (size * n - least * (n - 1) - length < 0) { n += 1; }
+    let overlaps: Vec<i64> = new Array(n - 1).fill(least);
+    const rest = size * n - least * (n - 1) - length;
+    for (const i of range(0, rest / PATCH)) { overlaps[i % (n - 1)] += PATCH; }
+    let starts: Vec<i64> = [0];
+    for (const i of range(0, n - 1)) { starts.push(starts[i] + size - overlaps[i]); }
+    return [starts, overlaps];
+}
+/** b with its first `extent` along `axis` faded in from the last of a (the reference's _blend). */
+export function blend(a: Tensor, b: Tensor, extent0: i64, axis: i64): Tensor {
+    const extent = Math.minI64(Math.minI64(a.shape[axis], b.shape[axis]), extent0);
+    let shape: Vec<i64> = new Array(a.shape.length).fill(1); shape[axis] = extent;
+    let wa: Vec<f32> = []; let wb: Vec<f32> = [];
+    for (const i of range(0, extent)) {
+        wb.push(Math.roundF32(f64(i) / f64(extent)));
+        wa.push(Math.roundF32(1 - f64(wb[i])));
+    }
+    const mixed = TensorLazy.lazy(
+        a.slice(axis, a.shape[axis] - extent, a.shape[axis])
+    ).mul(
+        TensorLazy.lazy(placedOn(TensorCore.fromData(shape, wa), a.gpu()))
+    )
+        .add(
+            TensorLazy.lazy(
+                b.slice(axis, 0, extent)
+            ).mul(
+                TensorLazy.lazy(placedOn(TensorCore.fromData(shape, wb), a.gpu()))
+            )
+        ).eval();
+    if (extent === b.shape[axis]) { return mixed; }
+    return TensorCore.concat([mixed, b.slice(axis, extent, b.shape[axis])], axis);
+}
+/** Tiles `decoded` (row by row over `ys` and `xs`, the [starts, overlaps] of `tiles`) as one picture along its row axis
+ * `ay` and column axis `ax`, each overlap faded from one tile to the next (`blend`). */
+export function fadedTiles(decoded: Vec<Tensor>, ys: Vec<Vec<i64>>, xs: Vec<Vec<i64>>, ay: i64, ax: i64): Tensor {
+    let rows: Vec<Tensor> = []; let tails: Vec<Tensor> = [];
+    for (const i of range(0, ys[0].length)) {
+        let row: Vec<Tensor> = []; let fresh: Vec<Tensor> = []; let left: Vec<Tensor> = [];
+        for (const j of range(0, xs[0].length)) {
+            let t = decoded[i * xs[0].length + j];
+            if (i > 0) { t = blend(tails[j], t, ys[1][i - 1], ay); }
+            if (j > 0) { t = blend(left[0], t, xs[1][j - 1], ax); }
+            if (i < ys[0].length - 1) { fresh.push(t.slice(ay, t.shape[ay] - ys[1][i], t.shape[ay])); }
+            left = []; if (j < xs[0].length - 1) { left.push(t.slice(ax, t.shape[ax] - xs[1][j], t.shape[ax])); }
+            if (i < ys[0].length - 1) { t = t.slice(ay, 0, t.shape[ay] - ys[1][i]); }
+            if (j < xs[0].length - 1) { t = t.slice(ax, 0, t.shape[ax] - xs[1][j]); }
+            row.push(t);
+        }
+        tails = fresh;
+        rows.push(TensorCore.concat(row, ax));
+    }
+    return TensorCore.concat(rows, ay);
+}
+
+// ---- The VAE encoders: H3's of keyframes and BFL's of images ------------------------------
+// One 2D CNN: conv_in, levels of ResNet blocks (a 1 x 1 shortcut where the channels change), each but the last few
+// halving the size (a bottom and right pad, then a 3 x 3 convolution of stride 2), an optional middle of two ResNet
+// blocks around one attention, GroupNorm of 32 groups (eps 1e-6) and SiLU, conv_out and quant_conv: moments, the
+// means then the log-variances. The levels, blocks and middle come from the file's names.
+// H3's (WanGP's encode_condition of a keyframe): on one frame its causal 3D CNN is this CNN with each kernel's last
+// temporal tap (the two before it see the causal zero frames); reflect padding; 6 levels of 2 blocks (128, 256, 256,
+// 512, 512 and 1024 channels), the first 4 halving, no middle; 48 moments; tiles of 256 pixels as the decoder's,
+// blended over their overlaps in latents.
+// BFL's (FLUX.2's, which FLUX.3 uses; ComfyUI's encode): zero padding; 4 levels of 2 blocks (128, 128, 256, 512... as
+// stored), the first 3 halving, the middle; 64 moments, whose means patchify 2 x 2 to FLUX's tokens of 128,
+// batch-normed (fluxTokens).
+/** A VAE encoder (loadEncoder): its tensors by name (a 3 x 3 convolution as [out, in 9], BF16 on a GPU), where it
+ * runs, its padding (`zeros`: BFL's; else reflected: H3's), and the latents' mean and deviation by channel. */
+export type Encoder = {
+    gpu: Option<Gpu>;
+    named: Map<string, Tensor>;
+    zeros: bool;
+    mean: Vec<f32>;
+    std: Vec<f32>;
+    taps: Map<string, Tensor>;
+};
+/** The encoder of a VAE file on `gpu` when there is one: WanGP's H3 VAE (minimax_h3_video_vae_fp8mix: its encoder is
+ * BF16, its convolutions 3D) or BFL's FLUX.2 VAE (flux2-vae, BFL's names; its batch norm's statistics as the mean and
+ * deviation). A file without the latents' statistics (ComfyUI's minimax_h3_image_vae) takes `latentMean` and `latentStd`. */
+export function loadEncoder(
+    path: string, gpu: Option<Gpu>, latentMean: Vec<f32> = [], latentStd: Vec<f32> = []
+): Encoder throws string {
+    let named = new Map<string, Tensor>(); let taps = new Map<string, Tensor>();
+    const stored = Safetensors.storedIn(path);
+    for (const s of stored) {
+        if (!s.name.startsWith("encoder.") && !s.name.startsWith("quant_conv.")) { continue; }
+        const name = s.name.startsWith("encoder.") ? s.name.byteSlice(8, s.name.byteLength) : s.name;
+        if (s.shape.length < 4) { named.set(name, storedOn(s, gpu, false)); continue; }
+        // [out, in, t, kh, kw]: the last temporal tap; [out, in, kh, kw] as stored.
+        const o = s.shape[0]; const c = s.shape[1]; const t = s.shape.length === 5 ? s.shape[2] : 1;
+        const k = s.shape[s.shape.length - 2] * s.shape[s.shape.length - 1];
+        const v = s.read(0, s.count());
+        let w: Vec<f32> = new Array(o * c * k).fill(0.0);
+        for (const i of range(0, o * c)) { for (const j of range(0, k)) { w[i * k + j] = v[(i * t + t - 1) * k + j]; } }
+        // The earlier temporal taps, on the host for clips of several frames (Encoder.clip): `name`.0, `name`.1.
+        for (const tap of range(0, t - 1)) {
+            let e: Vec<f32> = new Array(o * c * k).fill(0.0);
+            for (const i of range(0, o * c)) {
+                for (const j of range(0, k)) { e[i * k + j] = v[(i * t + tap) * k + j]; }
+            }
+            taps.set(`${name}.${tap}`, TensorCore.fromData([o, c * k], e));
+        }
+        let tensor = TensorCore.fromData([o, c * k], w);
+        const g = gpu;
+        if (g !== undefined) { tensor = tensor.on(g).cast(TensorCore.BF16); }
+        named.set(name, tensor);
+    }
+    if (!named.has("conv_in.weight")) { throw `${path}: no VAE encoder`; }
+    const by = Safetensors.byName(stored);
+    if (by.has("bn.running_mean")) {
+        const variance = (Safetensors.found(by, "bn.running_var")).read(0, 128);
+        let std: Vec<f32> = [];
+        for (const v of variance) { std.push(Math.roundF32(sqrt(f64(v) + 1.0e-4))); }
+        return {
+            gpu: gpu,
+            named: named,
+            zeros: true,
+            mean: (Safetensors.found(by, "bn.running_mean")).read(0, 128),
+            std: std,
+            taps: taps
+        };
+    }
+    if (latentMean.length > 0) { return { gpu: gpu, named: named, zeros: false, mean: latentMean, std: latentStd, taps: taps }; }
+    if (!by.has("latents_mean")) {
+        // BFL's FLUX.1 ae (Z-Image's): 32 moments, no quant_conv; its latents (z - FLUX1_SHIFT) × FLUX1_SCALE.
+        const tokens = 4 * named.get("conv_out.weight")!.shape[0] / 2;
+        return { gpu: gpu, named: named, zeros: true, mean: new Array(tokens).fill(Math.roundF32(FLUX1_SHIFT)),
+            std: new Array(tokens).fill(Math.roundF32(1.0 / FLUX1_SCALE)), taps: taps };
+    }
+    const m = Safetensors.found(by, "latents_mean"); const d = Safetensors.found(by, "latents_std");
+    return {
+        gpu: gpu,
+        named: named,
+        zeros: false,
+        mean: m.read(0, m.count()),
+        std: d.read(0, d.count()),
+        taps: taps
+    };
+}
+function Encoder.w(self: Encoder, name: string): Tensor { return self.named.get(name)!; }
+export function Encoder.norm(self: Encoder, x: Tensor, name: string): Tensor {
+    return vaeNorm(self.named, x, name, true);
+}
+/** GroupNorm of x ([c, h, w]) in VAE_GROUPS groups by the weight and bias `name`, then SiLU when `act` (Conv.groupNorm):
+ * BF16 on a GPU, where only convolutions in BF16 read it. */
+function vaeNorm(named: Map<string, Tensor>, x: Tensor, name: string, act: bool): Tensor {
+    return Conv.groupNorm(
+        x,
+        VAE_GROUPS,
+        named.get(`${name}.weight`)!,
+        named.get(`${name}.bias`)!,
+        VAE_EPS,
+        act,
+        TensorCore.BF16
+    );
+}
+/** x ([c, h, w]) with `before` rows and columns reflected in front and `after` behind (as torch's reflect pad), or of
+ * zeros when `zeros`. */
+function padded(x: Tensor, before: i64, after: i64, zeros: bool): Tensor {
+    let y = x;
+    for (const axis of [1, 2]) {
+        const n = y.shape[axis];
+        let parts: Vec<Tensor> = [];
+        if (zeros) {
+            if (before > 0) { parts.push(Conv.zerosBeside(y, axis, before)); }
+            parts.push(y);
+            if (after > 0) { parts.push(Conv.zerosBeside(y, axis, after)); }
+        } else {
+            for (const i of range(0, before)) { parts.push(y.slice(axis, before - i, before - i + 1)); }
+            parts.push(y);
+            for (const i of range(0, after)) { parts.push(y.slice(axis, n - 2 - i, n - 1 - i)); }
+        }
+        y = TensorCore.concat(parts, axis);
+    }
+    return y;
+}
+/** Convolution `name` of x ([c, h, w]) plus its bias (see vaeConv); an earlier temporal tap (`tap`) has its own weight
+ * and no bias. */
+export function Encoder.conv(
+    self: Encoder, x: Tensor, name: string, halving: bool = false, tap: Vec<Tensor> = []
+): Tensor {
+    if (tap.length > 0) { return vaeConv(x, tap[0], TensorCore.zeros([0]), halving, self.zeros, -1); }
+    return vaeConv(x, self.w(`${name}.weight`), self.w(`${name}.bias`), halving, self.zeros, -1);
+}
+/** The convolution of every VAE here (Conv.conv2d): x ([c, h, w]) by w ([o, c, ...]) plus b ([o]; none when empty). A
+ * weight of c per row is 1 x 1. Else it is 3 x 3 over a pad of 1 (of zeros when `zeros`, else reflected), or,
+ * `halving`, 3 x 3 of stride 2 after a pad of 1 behind (a weight of 16 c a row is Conv.halved's already). BF16
+ * products on a GPU; the result as `out` there (-1: as the product gives it). */
+export function vaeConv(x: Tensor, w: Tensor, b: Tensor, halving: bool, zeros: bool, out: i64): Tensor {
+    const o = w.shape[0]; const c = x.shape[0];
+    const compute = TensorCore.BF16;
+    const one = w.shape[1] === c; const how = one ? Conv.window(1) : halving ? Conv.window(3, 2, 0) : Conv.window(3);
+    let picture = x; let window = how;
+    if (!one && halving) {
+        if (zeros) { window = { ...how, bottom: 1, right: 1 }; } else { picture = padded(x, 0, 1, false); }
+    } else if (!one && !zeros) {
+        picture = padded(x, 1, 1, false); window = Conv.window(3, 1, 0);
+    }
+    const y = Conv.conv2d(picture, w, b, window, compute);
+    return (x.isHost() || out < 0 ? y.eval() : y.evalIn(out))
+        .reshape([o, window.rows(picture.shape[1]), window.columns(picture.shape[2])]);
+}
+function Encoder.resnet(self: Encoder, x: Tensor, name: string): Tensor {
+    let h = self.conv(self.norm(x, `${name}.norm1`), `${name}.conv1`);
+    h = self.conv(self.norm(h, `${name}.norm2`), `${name}.conv2`);
+    const short = self.named.has(`${name}.nin_shortcut.weight`) ? self.conv(x, `${name}.nin_shortcut`) : x;
+    return TensorLazy.lazy(short).add(TensorLazy.lazy(h)).eval();
+}
+/** The moments ([2 z, h / 2^halvings, w / 2^halvings]) of one tile of pixels ([3, h, w]). */
+function Encoder.tile(self: Encoder, pixels: Tensor): Tensor {
+    let x = self.conv(pixels, "conv_in");
+    let level: i64 = 0;
+    while (self.named.has(`down.${level}.block.0.conv1.weight`)) {
+        let i: i64 = 0;
+        while (self.named.has(`down.${level}.block.${i}.conv1.weight`)) {
+            x = self.resnet(x, `down.${level}.block.${i}`);
+            i = i + 1;
+        }
+        if (self.named.has(`down.${level}.downsample.conv.weight`)) {
+            x = self.conv(x, `down.${level}.downsample.conv`, true);
+        }
+        level = level + 1;
+    }
+    if (self.named.has("mid.block_1.conv1.weight")) {
+        x = self.resnet(x, "mid.block_1");
+        x = vaeAttention(self.named, x, "mid.attn_1");
+        x = self.resnet(x, "mid.block_2");
+    }
+    const out = self.conv(self.norm(x, "norm_out"), "conv_out");
+    return self.named.has("quant_conv.weight") ? self.conv(out, "quant_conv") : out;
+}
+/** The means of the latent distribution ([z, h / 8, w / 8] f32 where the encoder runs, not scaled) of `picture` ([3,
+ * h, w] RGB in [-1, 1], h and w multiples of 8): the posterior's mode, in one tile. */
+export function Encoder.modes(self: Encoder, picture: Tensor): Tensor {
+    const moments = self.tile(placedOn(picture, self.gpu));
+    return moments.slice(0, 0, moments.shape[0] / 2);
+}
+/** BFL's latent tokens ([h / 16 × w / 16, 4 z] f32 where the encoder runs, the grid's rows in order) of `picture`
+ * ([3, h, w] RGB in [-1, 1], h and w multiples of 16), as ComfyUI's VAE encode of BFL's VAE: the moments' means
+ * (the distribution's mode), patchified 2 × 2, normed by the encoder's mean and std (FLUX.2's batch norm, FLUX.1's
+ * shift and scale). The inverse of ImageDecoder.decode. */
+export function Encoder.fluxTokens(self: Encoder, picture: Tensor): Tensor {
+    const tokens = self.mean.length;
+    // Token channel 4 c + 2 i + j is channel c at row offset i and column offset j of its 2 × 2 patch.
+    const z = patched(self.modes(picture), 2);
+    const mean = placedOn(TensorCore.fromData([1, tokens], self.mean), self.gpu);
+    const std = placedOn(TensorCore.fromData([1, tokens], self.std), self.gpu);
+    return TensorLazy.lazy(z).sub(TensorLazy.lazy(mean)).div(TensorLazy.lazy(std)).evalIn(TensorCore.F32);
+}
+/** The normalized latents ([24, h / 16, w / 16], f32 on the host) of a keyframe `picture` ([3, h, w] RGB in [-1, 1],
+ * h and w multiples of 16), as WanGP's encode_condition makes them: the moments of tiles blended as the reference's
+ * _encode_clip, then the mean plus the deviation times torch's normal noise of seed 42, rounded to F16. */
+export function Encoder.keyframe(self: Encoder, picture: Tensor): Tensor {
+    const h = picture.shape[1]; const w = picture.shape[2];
+    let scale: Vec<f32> = []; let shift: Vec<f32> = [];
+    for (const c of range(0, 3)) {
+        scale.push(Math.roundF32(0.5 / pixelStd()[c]));
+        shift.push(Math.roundF32((0.5 - pixelMean()[c]) / pixelStd()[c]));
+    }
+    const pixels = TensorLazy.lazy(
+        placedOn(picture, self.gpu)
+    ).mul(
+        TensorLazy.lazy(placedOn(TensorCore.fromData([3, 1, 1], scale), self.gpu))
+    ).add(
+        TensorLazy.lazy(placedOn(TensorCore.fromData([3, 1, 1], shift), self.gpu))
+    ).eval();
+    const ys = tiles(h, TILE, TILE_OVERLAP); const xs = tiles(w, TILE, TILE_OVERLAP);
+    let parts: Vec<Tensor> = [];
+    for (const y of ys[0]) {
+        for (const x of xs[0]) {
+            parts.push(
+                self.tile(pixels.slice(1, y, Math.minI64(y + TILE, h)).slice(2, x, Math.minI64(x + TILE, w))).host()
+            );
+        }
+    }
+    let ho: Vec<i64> = []; let wo: Vec<i64> = [];
+    for (const o of ys[1]) { ho.push(o / PATCH); }
+    for (const o of xs[1]) { wo.push(o / PATCH); }
+    const moments = stitched(parts, ys[0].length, xs[0].length, ho, wo).flat();
+    const lh = h / PATCH; const lw = w / PATCH; const n = lh * lw; const ch = self.mean.length;
+    const noise = encodeNoise(ch * n);
+    let out: Vec<f32> = new Array(ch * n).fill(0.0);
+    for (const c of range(0, ch)) {
+        for (const i of range(0, n)) {
+            const mean = f64(moments[c * n + i]);
+            const logvar = Math.min(Math.max(f64(moments[(ch + c) * n + i]), -30), 20);
+            const z = Math.halfValue(
+                Math.halfBits(Math.roundF32(mean + Math.roundF32(Math.exp(0.5 * logvar)) * f64(noise[c * n + i])))
+            );
+            out[c * n + i] = z;
+        }
+    }
+    return normalized(TensorCore.fromData([ch, lh, lw], out), 0, self.mean, self.std);
+}
+/** The normalized latents ([24, latent frames, h / 16, w / 16], f32 on the host) of a clip `video` ([3, frames, h, w]
+ * RGB in [-1, 1], at most 17 frames: 1 + 4 k give 1 + k latent frames), as WanGP's encode_condition with
+ * keep_all_latents makes them for a continuation's history: the causal 3D CNN on every frame (each kernel's three
+ * temporal taps over the frame and the two before it, zeros before the first; levels 1 and 2 halve the frames too),
+ * tiles blended as keyframe's, then the mean plus the deviation times torch's normal noise of seed 42, rounded to F16
+ * (the mean alone when not `sample`: the posterior's mode, as WanGP's encode makes a control video's latents; the normal
+ * noise `drawn` for all `total` latent frames of a longer video, from its frame `from`, when given). */
+export function Encoder.clip(
+    self: Encoder, video: Tensor, sample: bool = true, drawn: Vec<f32> = [], from: i64 = 0, total: i64 = 0
+): Tensor {
+    const n = video.shape[1]; const h = video.shape[2]; const w = video.shape[3];
+    let scale: Vec<f32> = []; let shift: Vec<f32> = [];
+    for (const c of range(0, 3)) {
+        scale.push(Math.roundF32(0.5 / pixelStd()[c]));
+        shift.push(Math.roundF32((0.5 - pixelMean()[c]) / pixelStd()[c]));
+    }
+    let taps = new Map<string, Tensor>();
+    for (const name of self.taps.keys()) {
+        const t = placedOn(self.taps.get(name)!, self.gpu);
+        taps.set(name, t.cast(TensorCore.BF16));
+    }
+    const ys = tiles(h, TILE, TILE_OVERLAP); const xs = tiles(w, TILE, TILE_OVERLAP);
+    let parts: Vec<Vec<Tensor>> = [];
+    for (const y of ys[0]) {
+        for (const x of xs[0]) {
+            let frames: Vec<Tensor> = [];
+            for (const f of range(0, n)) {
+                const picture = placedOn(
+                    video.slice(
+                        1, f, f + 1
+                    ).reshape(
+                        [3, h, w]
+                    ).slice(
+                        1, y, Math.minI64(y + TILE, h)
+                    ).slice(
+                        2, x, Math.minI64(x + TILE, w)
+                    ),
+                    self.gpu
+                );
+                frames.push(
+                    TensorLazy.lazy(
+                        picture
+                    ).mul(
+                        TensorLazy.lazy(placedOn(TensorCore.fromData([3, 1, 1], scale), self.gpu))
+                    ).add(
+                        TensorLazy.lazy(placedOn(TensorCore.fromData([3, 1, 1], shift), self.gpu))
+                    ).eval()
+                );
+            }
+            let moments: Vec<Tensor> = []; for (const m of self.clipTile(frames, taps)) { moments.push(m.host()); }
+            parts.push(moments);
+        }
+    }
+    let ho: Vec<i64> = []; let wo: Vec<i64> = [];
+    for (const o of ys[1]) { ho.push(o / PATCH); }
+    for (const o of xs[1]) { wo.push(o / PATCH); }
+    const frames = parts[0].length;
+    const lh = h / PATCH;
+    const lw = w / PATCH;
+    const area = lh * lw;
+    const ch = self.mean.length;
+    const noise = drawn.length > 0 ? drawn : encodeNoise(ch * frames * area);
+    const every = drawn.length > 0 ? total : frames; const first = drawn.length > 0 ? from : 0;
+    let out: Vec<f32> = new Array(ch * frames * area).fill(0.0);
+    for (const t of range(0, frames)) {
+        let at: Vec<Tensor> = []; for (const p of parts) { at.push(p[t]); }
+        const moments = stitched(at, ys[0].length, xs[0].length, ho, wo).flat();
+        for (const c of range(0, ch)) {
+            for (const i of range(0, area)) {
+                const mean = f64(moments[c * area + i]);
+                const logvar = Math.min(Math.max(f64(moments[(ch + c) * area + i]), -30), 20);
+                const k = (c * frames + t) * area + i;
+                if (drawn.length > 0 && first + t >= every) { continue; }
+                const z = sample ? Math.halfValue(
+                    Math.halfBits(
+                        Math.roundF32(
+                            mean + Math.roundF32(
+                                Math.exp(0.5 * logvar)
+                            ) * f64(
+                                noise[(c * every + first + t) * area + i]
+                            )
+                        )
+                    )
+                ): mean;
+                out[k] = z;
+            }
+        }
+    }
+    return normalized(TensorCore.fromData([ch, frames, lh, lw], out), 0, self.mean, self.std);
+}
+/** The normalized latents ([24, 5 k - 3, h / 16, w / 16] for k clips, f32 on the host) of a control video of `n`
+ * frames, frame i being `frame(i)` ([3, h, w] RGB in [-1, 1]), as WanGP's vae.encode makes them: clips of 17 frames
+ * (the last frame repeated to fill the final clip), the posterior's mode of each, 5 latent frames a clip, the last 3
+ * dropped. A clip's frames are made when the clip is encoded. */
+export function Encoder.video(self: Encoder, n: i64, frame: (i: i64) => Tensor): Tensor {
+    let parts: Vec<Tensor> = [];
+    for (const k of range(0, (n + 16) / 17)) {
+        let rows: Vec<Tensor> = [];
+        for (const i of range(17 * k, 17 * k + 17)) {
+            const f = frame(Math.minI64(i, n - 1));
+            rows.push(f.reshape([3, 1, f.shape[1], f.shape[2]]));
+        }
+        parts.push(self.clip(TensorCore.concat(rows, 1), false));
+    }
+    const all = TensorCore.concat(parts, 1);
+    return all.slice(1, 0, all.shape[1] - 3);
+}
+/** The latents of a reference video of `n` frames (17 k + 5; frame i is `frame(i)`, [3, h, w] RGB in [-1, 1]) as WanGP's
+ * encode_condition makes them without keep_all_latents: the moments of clips of 17 frames (the last frame repeated to fill
+ * the final clip) at 5 latent frames a clip, the last 3 dropped, the mean plus the deviation times one draw of torch's
+ * normal noise of seed 42 over all of them, rounded to F16. ([24, 5 k + 2, h / 16, w / 16]) */
+export function Encoder.reference(self: Encoder, n: i64, frame: (i: i64) => Tensor): Tensor {
+    const clips = (n + 16) / 17; const total = 5 * clips - 3;
+    const f0 = frame(0); const area = (f0.shape[1] / PATCH) * (f0.shape[2] / PATCH);
+    const noise = encodeNoise(self.mean.length * total * area);
+    let parts: Vec<Tensor> = [];
+    for (const k of range(0, clips)) {
+        let rows: Vec<Tensor> = [];
+        for (const i of range(17 * k, 17 * k + 17)) {
+            const f = frame(Math.minI64(i, n - 1));
+            rows.push(f.reshape([3, 1, f.shape[1], f.shape[2]]));
+        }
+        parts.push(self.clip(TensorCore.concat(rows, 1), true, noise, 5 * k, total));
+    }
+    const all = TensorCore.concat(parts, 1);
+    return all.slice(1, 0, total);
+}
+/** The latents of a video of `n` frames kept whole ([24, T, h / 16, w / 16], f32 on the host; clips of 17 frames and a last of the
+ * rest, which must be 1 + 4 k, give 1 + (frames - 1) / 4 latent frames each), as WanGP's encode_condition with keep_all_latents
+ * makes them for a frozen target video: the mean plus the deviation times one draw of torch's normal noise of seed 42
+ * over all of them, rounded to F16. */
+export function Encoder.frozen(self: Encoder, n: i64, frame: (i: i64) => Tensor): Tensor {
+    let sizes: Vec<i64> = []; let total: i64 = 0; let clips: Vec<i64> = [];
+    for (const c of range(0, (n + 16) / 17)) {
+        const k = Math.minI64(17, n - 17 * c);
+        clips.push(17 * c);
+        sizes.push((k - 1) / 4 + 1);
+        total += (k - 1) / 4 + 1;
+    }
+    const f0 = frame(0); const area = (f0.shape[1] / PATCH) * (f0.shape[2] / PATCH);
+    const noise = encodeNoise(self.mean.length * total * area);
+    let parts: Vec<Tensor> = []; let from: i64 = 0;
+    for (const k of range(0, clips.length)) {
+        let rows: Vec<Tensor> = [];
+        for (const i of range(clips[k], clips[k] + 17)) {
+            if (i >= n) { break; }
+            const f = frame(i);
+            rows.push(f.reshape([3, 1, f.shape[1], f.shape[2]]));
+        }
+        parts.push(self.clip(TensorCore.concat(rows, 1), true, noise, from, total));
+        from += sizes[k];
+    }
+    return TensorCore.concat(parts, 1);
+}
+/** The temporal strides of H3's encoder levels (WanGP's temporal_downsample_factors). */
+function clipStrides(): Vec<i64> { return [1, 2, 2, 1, 1, 1]; }
+/** The moments of each latent frame of one tile's frames (each [3, h, w]): Encoder.tile over time. */
+function Encoder.clipTile(self: Encoder, frames: Vec<Tensor>, taps: Map<string, Tensor>): Vec<Tensor> {
+    let x = self.conv3(frames, "conv_in", false, 1, taps);
+    let level: i64 = 0;
+    while (self.named.has(`down.${level}.block.0.conv1.weight`)) {
+        let i: i64 = 0;
+        while (self.named.has(`down.${level}.block.${i}.conv1.weight`)) {
+            x = self.resnet3(x, `down.${level}.block.${i}`, taps);
+            i = i + 1;
+        }
+        if (self.named.has(`down.${level}.downsample.conv.weight`)) {
+            x = self.conv3(x, `down.${level}.downsample.conv`, true, clipStrides()[level], taps);
+        }
+        level = level + 1;
+    }
+    let normed: Vec<Tensor> = []; for (const f of x) { normed.push(self.norm(f, "norm_out")); }
+    let out: Vec<Tensor> = [];
+    for (const f of self.conv3(normed, "conv_out", false, 1, taps)) { out.push(self.conv(f, "quant_conv")); }
+    return out;
+}
+function Encoder.resnet3(self: Encoder, x: Vec<Tensor>, name: string, taps: Map<string, Tensor>): Vec<Tensor> {
+    let a: Vec<Tensor> = []; for (const f of x) { a.push(self.norm(f, `${name}.norm1`)); }
+    let h = self.conv3(a, `${name}.conv1`, false, 1, taps);
+    let b: Vec<Tensor> = []; for (const f of h) { b.push(self.norm(f, `${name}.norm2`)); }
+    h = self.conv3(b, `${name}.conv2`, false, 1, taps);
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, x.length)) {
+        const short = self.named.has(`${name}.nin_shortcut.weight`) ? self.conv(x[i], `${name}.nin_shortcut`) : x[i];
+        out.push(TensorLazy.lazy(short).add(TensorLazy.lazy(h[i])).eval());
+    }
+    return out;
+}
+/** The causal 3D convolution `name` of frames x at temporal `stride`: output frame o adds the last tap over frame
+ * o stride and taps 1 and 0 over the two frames before it (none before the first). One without earlier taps is per
+ * frame. */
+function Encoder.conv3(
+    self: Encoder, x: Vec<Tensor>, name: string, halving: bool, stride: i64, taps: Map<string, Tensor>
+): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    if (!taps.has(`${name}.weight.0`)) { for (const f of x) { out.push(self.conv(f, name, halving)); } return out; }
+    for (const o of range(0, (x.length - 1) / stride + 1)) {
+        let y = TensorLazy.lazy(self.conv(x[o * stride], name, halving));
+        for (const tap of range(0, 2)) {
+            const at = o * stride - 2 + tap;
+            if (at >= 0) {
+                y = y.add(TensorLazy.lazy(self.conv(x[at], name, halving, [taps.get(`${name}.weight.${tap}`)!])));
+            }
+        }
+        out.push(y.eval());
+    }
+    return out;
+}
+/** Tiles ([c, h, w] on the host, rows of `columns`) put together as the reference's _stitch_tiles: each blended over
+ * its overlap (`ho`, `wo`) with the tiles before it as encoded, then cut to its share. */
+export function stitched(parts: Vec<Tensor>, rows: i64, columns: i64, ho: Vec<i64>, wo: Vec<i64>): Tensor {
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, rows)) {
+        let row: Vec<Tensor> = [];
+        for (const j of range(0, columns)) {
+            let t = parts[i * columns + j];
+            if (i > 0) { t = blend(parts[(i - 1) * columns + j], t, ho[i - 1], 1); }
+            if (j > 0) { t = blend(parts[i * columns + j - 1], t, wo[j - 1], 2); }
+            if (i < rows - 1) { t = t.slice(1, 0, t.shape[1] - ho[i]); }
+            if (j < columns - 1) { t = t.slice(2, 0, t.shape[2] - wo[j]); }
+            row.push(t);
+        }
+        out.push(TensorCore.concat(row, 2));
+    }
+    return TensorCore.concat(out, 1);
+}
+
+// ---- Image VAE decoders: BFL's (FLUX.2's, which FLUX.3 uses, and FLUX.1's, which Z-Image uses) and Stable Diffusion's --
+// Latent tokens of 4 c (c channels by a 2 × 2 patch: FLUX.2's 32, batch-normed; FLUX.1's 16, scaled and shifted) to
+// pixels: FLUX.2's post_quant_conv, conv_in, a middle of two ResNet blocks
+// around one attention, 4 levels of 3 ResNet blocks (512, 512, 256, 128 channels; nearest 2× upsampling and a conv
+// between levels), GroupNorm, SiLU and conv_out. Activations are [channels, height, width] f32 where it runs; the
+// 3 × 3 convolutions are Conv.lazyConv (BF16 on a GPU, whose matrix cores read the patches as they copy).
+/** A VAE's latents as its transformer takes them: each channel less its mean, over its deviation. `x` holds its
+ * channels on `axis`; the result is F32 of x's shape, where x is. Every VAE here normalizes with this and
+ * unnormalized: an order of axes is a permutation before or after it. */
+export function normalized(x: Tensor, axis: i64, mean: Vec<f32>, std: Vec<f32>): Tensor {
+    return TensorLazy.lazy(x).sub(perChannel(x, axis, mean)).div(perChannel(x, axis, std)).evalIn(TensorCore.F32);
+}
+/** The latents the VAE decodes of normalized ones: each channel times its deviation, plus its mean (normalized). */
+export function unnormalized(x: Tensor, axis: i64, mean: Vec<f32>, std: Vec<f32>): Tensor {
+    return TensorLazy.lazy(x).mul(perChannel(x, axis, std)).add(perChannel(x, axis, mean)).evalIn(TensorCore.F32);
+}
+/** A value a channel of x, whose channels are on `axis`, as it broadcasts over x, where x is. */
+function perChannel(x: Tensor, axis: i64, values: Vec<f32>): TensorLazy.Lazy {
+    let shape: Vec<i64> = new Array(x.shape.length).fill(1); shape[axis] = x.shape[axis];
+    return TensorLazy.lazy(placedOn(TensorCore.fromData(shape, values.slice(0, x.shape[axis])), x.gpu()));
+}
+/** BFL's image VAE decoder (loadImageDecoder): its tensors by name, where it runs, its latent channels, and the
+ * latent tokens' mean and std. */
+export type ImageDecoder = { gpu: Option<Gpu>; named: Map<string, Tensor>; channels: i64; mean: Tensor; std: Tensor; };
+/** FLUX.1's latents are the VAE's (z - FLUX1_SHIFT) × FLUX1_SCALE. */
+const FLUX1_SCALE = 0.3611; const FLUX1_SHIFT = 0.1159;
+const VAE_GROUPS: i64 = 32; const VAE_EPS = 1.0e-6; const VAE_LEVELS: i64 = 4; const VAE_BLOCKS: i64 = 3;
+/** The decoder of an image VAE file in ldm's names (FLUX.2's or FLUX.1's ae, Stable Diffusion's VAE), on `gpu` when there is one. */
+export function loadImageDecoder(path: string, gpu: Option<Gpu>): ImageDecoder throws string {
+    let named = new Map<string, Tensor>(); let channels: i64 = 0;
+    for (const s of Safetensors.storedIn(path)) {
+        // The decoder's tensors, and post_quant_conv beside them (Stable Diffusion's file keeps it at the top).
+        const top = s.name.startsWith("post_quant_conv.");
+        if (!s.name.startsWith("decoder.") && !top) { continue; }
+        if (s.name === "decoder.conv_in.weight") { channels = s.shape[1]; }
+        const conv = s.shape.length === 4;
+        let t = storedOn(s, gpu, false);
+        if (conv) {
+            t = t.reshape([s.shape[0], s.shape[1] * s.shape[2] * s.shape[3]]);
+            if (!t.isHost()) { t = t.cast(TensorCore.BF16); }
+        }
+        named.set(top ? s.name : s.name.byteSlice(8, s.name.byteLength), t);
+    }
+    const width = 4 * channels;
+    if (channels !== 4 && channels !== 16 && channels !== 32) {
+        throw `${path}: a decoder of ${channels} latent channels, not Stable Diffusion's 4, FLUX.1's 16 or FLUX.2's 32`;
+    }
+    const stats = Safetensors.byName((Safetensors.storedIn(path)).filter(s => s.name.startsWith("bn.")));
+    let mean: Vec<f32> = new Array(width).fill(Math.roundF32(FLUX1_SHIFT));
+    let std: Vec<f32> = new Array(width).fill(Math.roundF32(1.0 / FLUX1_SCALE));
+    if (channels === 32) {
+        mean = (Safetensors.found(stats, "bn.running_mean")).read(0, width);
+        const variance = (Safetensors.found(stats, "bn.running_var")).read(0, width);
+        for (const i of range(0, width)) { std[i] = Math.roundF32(sqrt(f64(variance[i]) + 1.0e-4)); }
+    }
+    return {
+        gpu: gpu,
+        named: named,
+        channels: channels,
+        mean: placedOn(TensorCore.fromData([1, width], mean), gpu),
+        std: placedOn(TensorCore.fromData([1, width], std), gpu)
+    };
+}
+/** n, at least 1 and at most most. */
+function clampRows(n: i64, most: i64): i64 { return n < 1 ? 1 : n > most ? most : n; }
+/** An ImageDecoder whose tensors are one group of a model's stack (ImageDecoder.held): they leave the card for
+ * another model, and come back for a decode. */
+export type HeldDecoder = { names: Vec<string>; parts: Stack; shape: ImageDecoder; };
+/** This decoder with its tensors as the one group of `parts` (a stack beside the model's blocks). */
+export function ImageDecoder.held(self: ImageDecoder, parts: Stack): HeldDecoder throws string {
+    let names: Vec<string> = []; let ts: Vec<Tensor> = [];
+    for (const name of self.named.keys()) { names.push(name); ts.push(self.named.get(name)!); }
+    parts.add(ts);
+    return { names: names, parts: parts, shape: { ...self, named: new Map<string, Tensor>() } };
+}
+/** The decoder for one decode: its tensors where they are now (Stack.whole). */
+export function HeldDecoder.decoder(self: HeldDecoder): ImageDecoder {
+    const ts = self.parts.whole(); let named = new Map<string, Tensor>();
+    for (const i of range(0, self.names.length)) { named.set(self.names[i], ts[i]); }
+    return { ...self.shape, named: named };
+}
+function ImageDecoder.w(self: ImageDecoder, name: string): Tensor { return self.named.get(name)!; }
+export function ImageDecoder.norm(self: ImageDecoder, x: Tensor, name: string, act: bool): Tensor {
+    return vaeNorm(self.named, x, name, act);
+}
+/** Convolution `name` of x ([c, h, w]): 1 × 1 or 3 × 3 (padding 1), plus its bias (vaeConv). */
+export function ImageDecoder.conv(self: ImageDecoder, x: Tensor, name: string): Tensor {
+    return vaeConv(x, self.w(`${name}.weight`), self.w(`${name}.bias`), false, true, -1);
+}
+/** ResNet block `name` of x: two GroupNorm-SiLU-conv steps plus x (through its 1 × 1 shortcut when the channels
+ * change). */
+function ImageDecoder.resnet(self: ImageDecoder, x: Tensor, name: string): Tensor {
+    let h = self.conv(self.norm(x, `${name}.norm1`, true), `${name}.conv1`);
+    h = self.conv(self.norm(h, `${name}.norm2`, true), `${name}.conv2`);
+    const short = self.named.has(`${name}.nin_shortcut.weight`) ? self.conv(x, `${name}.nin_shortcut`) : x;
+    return TensorLazy.lazy(short).add(TensorLazy.lazy(h)).eval();
+}
+/** A VAE middle's attention `name` of x ([c, h, w]) plus x: one head over all pixels (channels wide), queries a chunk
+ * at a time. */
+function vaeAttention(named: Map<string, Tensor>, x: Tensor, name: string): Tensor {
+    const c = x.shape[0]; const pixels = x.shape[1] * x.shape[2];
+    const h = vaeNorm(named, x, `${name}.norm`, false).reshape([c, pixels]);
+    const q = vaePointwise(named, h, `${name}.q`);
+    const k = vaePointwise(named, h, `${name}.k`);
+    const v = vaePointwise(named, h, `${name}.v`);
+    return attendedPixels(named, x, q, k, v, `${name}.proj_out`);
+}
+/** x plus the 1 x 1 convolution `proj` of one head of attention over all pixels of q, k and v ([c, pixels] each),
+ * queries a chunk at a time. */
+export function attendedPixels(
+    named: Map<string, Tensor>, x: Tensor, q: Tensor, k: Tensor, v: Tensor, proj: string
+): Tensor {
+    const c = q.shape[0]; const pixels = q.shape[1];
+    const compute = TensorCore.BF16;
+    const chunk = clampRows(64000000 / pixels, pixels);
+    let outs: Vec<Tensor> = [];
+    let j: i64 = 0;
+    while (j < pixels) {
+        const end = j + chunk > pixels ? pixels : j + chunk;
+        const s = TensorCore.lazyMatmulIn(
+            q.slice(1, j, end), true, k, false, compute
+        ).mul(
+            TensorLazy.lazy(TensorCore.scalar(1 / sqrt(f64(c))))
+        ).eval().softmax();
+        outs.push(TensorCore.lazyMatmulIn(v, false, s, true, compute).eval());
+        j = end;
+    }
+    const o = outs.length === 1 ? outs[0] : TensorCore.concat(outs, 1);
+    return TensorLazy.lazy(x).add(TensorLazy.lazy(vaePointwise(named, o, proj).reshape(x.shape))).eval();
+}
+/** The 1 x 1 convolution `name` ([o, c] weight and bias) of x ([c, pixels]) plus its bias: [o, pixels]. */
+function vaePointwise(named: Map<string, Tensor>, x: Tensor, name: string): Tensor {
+    const w = named.get(`${name}.weight`)!;
+    return TensorCore.lazyMatmulIn(
+        w, false, x, false, TensorCore.BF16
+    ).add(
+        TensorLazy.lazy(named.get(`${name}.bias`)!.reshape([w.shape[0], 1]))
+    ).eval();
+}
+/** The most latent tokens that ImageDecoder.decode decodes at once (1536 x 1024 pixels: its activations then fit a 16 GB card
+ * beside klein); a larger image is decoded in tiles of IMAGE_TILE tokens overlapping by IMAGE_OVERLAP, blended as H3's
+ * decoder's are (`fadedTiles`). */
+export const IMAGE_WHOLE: i64 = 6144;
+const IMAGE_TILE: i64 = 64; export const IMAGE_OVERLAP: i64 = 8;
+/** The device bytes an image decoder holds for each token it decodes at once before a load measured them (its widest
+ * level: 256 channels of 256 pixels a token in F32, the convolution's input, output, norm and residual): what the
+ * image task asks its blocks to give for a decode (ImageTask). */
+export const IMAGE_TOKEN_BYTES: i64 = 1_400_000;
+/** Pixels ([3, 16 height, 16 width] in [-1, 1]) of FLUX latent tokens ([height × width, 4 channels] f32, the grid's
+ * rows in order): un-normed, unpatchified, then the decoder (in tiles above IMAGE_WHOLE tokens). */
+export function ImageDecoder.decode(self: ImageDecoder, tokens: Tensor, height: i64, width: i64): Tensor {
+    return tiledDecode(tokens, height, width, (t, h, w) => self.decodeWhole(t, h, w), IMAGE_WHOLE, IMAGE_TILE);
+}
+/** The pixels of latent tokens by `whole` (a decoder of a grid of tokens), in tiles of `tile` tokens a side above
+ * `most` tokens. The tiles follow the image alone, never the card's memory: an image is the same whatever is on the
+ * card, in this process or another. The caller makes the room for `most` tokens first (the image task: its blocks
+ * give it); a card that has none even then fails the request (out of GPU memory), it does not change the picture. */
+export function tiledDecode(
+    tokens: Tensor, height: i64, width: i64, whole: (t: Tensor, h: i64, w: i64) => Tensor, most: i64, tile: i64
+): Tensor {
+    if (height * width <= most) { return whole(tokens, height, width); }
+    const ys = tiles(height * PATCH, tile * PATCH, IMAGE_OVERLAP * PATCH);
+    const xs = tiles(width * PATCH, tile * PATCH, IMAGE_OVERLAP * PATCH);
+    const t = tokens.shape[1]; const grid = tokens.reshape([height, width, t]);
+    let decoded: Vec<Tensor> = [];
+    for (const y of ys[0]) {
+        for (const x of xs[0]) {
+            const y0 = y / PATCH;
+            const x0 = x / PATCH;
+            const y1 = Math.minI64(y0 + tile, height);
+            const x1 = Math.minI64(x0 + tile, width);
+            decoded.push(
+                whole(grid.slice(0, y0, y1).slice(1, x0, x1).reshape([(y1 - y0) * (x1 - x0), t]), y1 - y0, x1 - x0)
+            );
+        }
+    }
+    return fadedTiles(decoded, ys, xs, 1, 2);
+}
+export function ImageDecoder.decodeWhole(self: ImageDecoder, tokens: Tensor, height: i64, width: i64): Tensor {
+    const z = TensorLazy.lazy(tokens).mul(TensorLazy.lazy(self.std)).add(TensorLazy.lazy(self.mean)).eval();
+    // Token channel 4 c + 2 i + j is channel c at row offset i and column offset j of its 2 × 2 patch.
+    const channels = self.channels;
+    let x = z.reshape(
+        [height, width, channels, 2, 2]
+    ).permute(
+        [2, 0, 3, 1, 4]
+    ).reshape(
+        [channels, 2 * height, 2 * width]
+    );
+    return self.pixels(x);
+}
+/** Pixels ([3, 8 h, 8 w] in [-1, 1]) of the VAE's own latents x ([z, h, w], not scaled): Stable Diffusion's decode
+ * once its latents are divided by their scale. */
+export function ImageDecoder.pixels(self: ImageDecoder, z: Tensor): Tensor {
+    let x = z;
+    if (self.named.has("post_quant_conv.weight")) { x = self.conv(x, "post_quant_conv"); }
+    x = self.conv(x, "conv_in");
+    x = self.resnet(x, "mid.block_1");
+    x = vaeAttention(self.named, x, "mid.attn_1");
+    x = self.resnet(x, "mid.block_2");
+    for (const step of range(0, VAE_LEVELS)) {
+        const level = VAE_LEVELS - 1 - step;
+        for (const i of range(0, VAE_BLOCKS)) { x = self.resnet(x, `up.${level}.block.${i}`); }
+        if (level > 0) {
+            const c = x.shape[0]; const h = x.shape[1]; const w = x.shape[2];
+            x = TensorLazy.lazy(x.reshape([c, h, 1, w, 1])).expand([c, h, 2, w, 2]).eval().reshape([c, 2 * h, 2 * w]);
+            x = self.conv(x, `up.${level}.upsample.conv`);
+        }
+    }
+    return self.conv(self.norm(x, "norm_out", true), "conv_out");
+}
+/** Pixels [3, h, w] in [-1, 1] (ImageDecoder.decode) as an RGB image: each (x + 1) × 127.5, clamped and rounded. A
+ * fourth channel (a decoder that gives alpha: Ming-Image's) makes it RGBA. */
+export function pixelsImage(x: Tensor): Img.Image {
+    const n = x.shape[0]; const h = x.shape[1]; const w = x.shape[2];
+    const v = x.host().flat();
+    let out: bytes = new Array(n * h * w).fill(0u);
+    for (const r of range(0, h)) {
+        for (const c of range(0, w)) {
+            for (const ch of range(0, n)) {
+                const p = (f64(v[(ch * h + r) * w + c]) + 1) * 127.5;
+                out[(r * w + c) * n + ch] = u64(p < 0 ? 0.0 : p > 255 ? 255 : p + 0.5);
+            }
+        }
+    }
+    return { width: w, height: h, channels: n, pixels: out };
+}
+/** Seed `seed`'s noise of FLUX latents of `height` × `width` tokens (an image of 16 × as many pixels) as ComfyUI draws
+ * it (torch.randn [1, 128, height, width] on the CPU), as tokens [height × width, 128]: a seed gives ComfyUI's image. */
+export function fluxNoise(seed: u64, height: i64, width: i64): Tensor {
+    let m = mt19937(seed);
+    const v = m.torchNormals(128 * height * width);
+    return TensorCore.fromData([128, height * width], v).permute([1, 0]);
+}
+/** The rows of the patches of x ([c, f, h p, w p], or [c, h p, w p]: one frame): [f h w, c p p], a row a patch of
+ * p × p values of each channel, channel-major (column c p p + p i + j is channel c at (p y + i, p x + j)). Every
+ * model that packs latents into tokens this way packs here. */
+export function patched(x: Tensor, p: i64): Tensor {
+    const c = x.shape[0]; const flat = x.shape.length === 3;
+    const f = flat ? 1 : x.shape[1]; const h = x.shape[flat ? 1 : 2] / p; const w = x.shape[flat ? 2 : 3] / p;
+    return x.reshape([c, f, h, p, w, p]).permute([1, 2, 4, 0, 3, 5]).reshape([f * h * w, c * p * p]);
+}
+/** The latents ([c, f, h p, w p]) of patch rows ([f h w, c p p]): patched's inverse. */
+export function unpatched(rows: Tensor, c: i64, f: i64, h: i64, w: i64, p: i64): Tensor {
+    return rows.reshape([f, h, w, c, p, p]).permute([3, 0, 1, 4, 2, 5]).reshape([c, f, h * p, w * p]);
+}
+/** The `count` draws of torch's normal noise of seed 42 that an encode samples its latents with, as the reference. */
+function encodeNoise(count: i64): Vec<f32> {
+    let g = mt19937(42u);
+    return g.torchNormals(count);
+}
+/** Seed `seed`'s noise of a latent of `channels` channels over `height` × `width` tokens of 2 × 2 values as ComfyUI
+ * draws it (torch.randn [1, channels, 2 height, 2 width] on the CPU): [channels, 2 height, 2 width] f32 on the host,
+ * which a model packs into its tokens' order. */
+export function packedNoise(seed: u64, channels: i64, height: i64, width: i64): Tensor {
+    let m = mt19937(seed);
+    return TensorCore.fromData([channels, 2 * height, 2 * width], m.torchNormals(channels * 4 * height * width));
+}
+/** Python's round (half to even) of x. */
+export function roundEven(x: f64): f64 {
+    const r = Math.round(x);
+    return Math.fabs(x - Math.trunc(x)) === 0.5 && i64(r) % 2 !== 0 ? (x < 0 ? r + 1 : r - 1) : r;
+}
+/** A picture as WanGP's convert_image_to_tensor makes it: [3, h, w] in [-1, 1] (x / 127.5 - 1 in f32). */
+export function signedPixels(p: Img.Image): Tensor {
+    const n = p.width * p.height; let v: Vec<f32> = new Array(3 * n).fill(0.0);
+    for (const i of range(0, n)) {
+        for (const c of range(0, 3)) {
+            v[c * n + i] = Math.roundF32(Math.roundF32(f64(p.pixels[p.channels * i + c]) / 127.5) - 1);
+        }
+    }
+    return TensorCore.fromData([3, p.height, p.width], v);
+}
+/** A signed picture ([-1, 1], signedPixels) in [0, 1], as a text encoder is shown it. */
+export function unitPixels(signed: Tensor): Tensor {
+    return TensorLazy.lazy(signed).add(
+        TensorLazy.lazy(TensorCore.full([1], 1))
+    ).mul(TensorLazy.lazy(TensorCore.full([1], 0.5))).eval();
+}
+/** The picture `p` (RGB or RGBA; alpha dropped, as Pillow's convert("RGB")) at w x h, by Pillow's LANCZOS. */
+export function sized(p: Img.Image, w: i64, h: i64): Img.Image {
+    let rgb = p;
+    if (p.channels !== 3) {
+        let b: bytes = new Array(3 * p.width * p.height).fill(0u);
+        for (const i of range(0, p.width * p.height)) {
+            for (const c of range(0, 3)) { b[3 * i + c] = p.pixels[p.channels * i + c]; }
+        }
+        rgb = { width: p.width, height: p.height, channels: 3, pixels: b };
+    }
+    return rgb.width === w && rgb.height === h ? rgb : Img.resize(rgb, w, h);
+}
+/** RGB picture `p` cut in the middle to multiples of `m` on each side (VAE encode's crop): the odd pixel left goes
+ * from the start. */
+export function centered(p: Img.Image, m: i64): Img.Image {
+    const cw = p.width / m * m; const ch = p.height / m * m;
+    if (cw === p.width && ch === p.height) { return p; }
+    const left = (p.width - cw) / 2; const top = (p.height - ch) / 2;
+    let b: bytes = new Array(3 * cw * ch).fill(0u);
+    for (const y of range(0, ch)) {
+        for (const x of range(0, cw)) { for (const c of range(0, 3)) { b[3 * (y * cw + x) + c] = p.pixels[3 * ((y + top) * p.width + x + left) + c]; } }
+    }
+    return { width: cw, height: ch, channels: 3, pixels: b };
+}
+/** ComfyUI's ImagePadForOutpaint: `picture` ([3, h, w] RGB in [0, 1]) on a gray canvas larger by `top`, `bottom`,
+ * `left` and `right` pixels, and its mask ([canvas pixels] f32): 1 in the padding; in the picture, within `feather`
+ * pixels (d) of a padded side, ((feather - d) / feather)², where twice `feather` is less than each side. */
+export function outpaintCanvas(
+    picture: Tensor, top: i64, bottom: i64, left: i64, right: i64, feather: i64
+): Vec<Tensor> {
+    const h = picture.shape[1]; const w = picture.shape[2]; const ch = h + top + bottom; const cw = w + left + right;
+    const v = picture.host().flat();
+    let canvas: Vec<f32> = new Array(3 * ch * cw).fill(0.5); let mask: Vec<f32> = new Array(ch * cw).fill(1.0);
+    const feathered = feather > 0 && 2 * feather < h && 2 * feather < w;
+    for (const y of range(0, h)) {
+        for (const x of range(0, w)) {
+            for (const c of range(0, 3)) { canvas[(c * ch + y + top) * cw + x + left] = v[(c * h + y) * w + x]; }
+            let t = 0.0;
+            if (feathered) {
+                const d = Math.minI64(
+                    Math.minI64(top !== 0 ? y : h, bottom !== 0 ? h - y : h),
+                    Math.minI64(left !== 0 ? x : w, right !== 0 ? w - x : w)
+                );
+                if (d < feather) { const k = Math.roundF32(f64(feather - d) / f64(feather)); t = Math.roundF32(k * k); }
+            }
+            mask[(y + top) * cw + x + left] = t;
+        }
+    }
+    return [TensorCore.fromData([3, ch, cw], canvas), TensorCore.fromData([ch * cw], mask)];
+}

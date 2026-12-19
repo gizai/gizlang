@@ -1,0 +1,1110 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm's engine on tiny models (tests/ai/llm/tiny.vok, each family) on a GPU against the host: logits and tokens
+// within F16 error where two are near, a prompt of 40 rows (matrix cores), keys and values of 8, 4 or 2 bits, 6-bit codes, dense
+// formats, a plain model (NV4, F8), hidden states, a picture's rows and its peak bytes, drafts of the MTP layer, chunks of the delta rule, shared starts read in
+// place, chats left in the pool (parked), slots that wait on the host, sampling, and a model in stages.
+import {caught, expect, test, relativeError, mark} from "vok/test";
+import * as G from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import * as Memory from "vok/memory";
+import * as LlmState from "@vok/ai/llm/state";
+import * as LlmGpu from "@vok/ai/llm/gpu";
+import {failedPiece, failedStatus} from "@vok/ai/chat";
+import {admit, makeRoom, needed, plan} from "@vok/ai/llm/generate";
+import * as LlmKvformat from "@vok/ai/llm/kvformat";
+import * as LlmConvert from "@vok/ai/llm/convert";
+import * as LlmModel from "@vok/ai/llm/model";
+import * as LlmSample from "@vok/ai/llm/sample";
+import * as Gr from "@vok/ai/llm/grammar";
+import * as Q from "@vok/ai/quant";
+import * as TensorCore from "@vok/ai/tensor/core";
+import * as Task from "vok/task";
+import {exp, fabs, minI64} from "vok/math";
+import {FAMILIES, converted, convertedQwen4, quantizedConverted, tinyDrafter, written} from "../llm/tiny.vok";
+import {prompt, other, engine, steps, checkSteps, checkGreedy, ran, reuse, sharing, statesOf} from "../llm/engines.vok";
+import {gpuOrFail} from "./guard.vok";
+
+/** On a GPU each dense format gives the host's logits: a step of one row (GEMV) and of 40 rows (matrix cores, F16
+ * inputs; F8 weights with x in E4M3 where the GPU has FP8 matrix cores, whose 3 bits of mantissa give about 4% a value,
+ * so 0.1 there). */
+function deviceFormats(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const PROMPT = prompt(); const LONG = PROMPT.concat(PROMPT);
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    for (const f of [Q.BF16, Q.F16, Q.F8]) {
+        const folder = converted(root, "qwen3_5", f);
+        const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+        let c = engine(cpu, 1, "16"); let d = engine(gpu, 1, "16");
+        for (const tokens of [[PROMPT[0]], LONG]) {
+            const last = [tokens.length - 1];
+            const bound = f === Q.F8 && tokens.length > 1 ? 0.1 : 1.0e-2;
+            expect(relativeError(
+                d.step(tokens, new Array(tokens.length).fill(0), last),
+                c.step(tokens, new Array(tokens.length).fill(0), last)
+            ) < bound).toBe(true);
+        }
+    }
+    dir.dispose();
+}
+test("device formats", () => { deviceFormats(); });
+/** On a GPU, with FP4 matrix cores or not, a plain model (a Model Optimizer checkpoint's NV4 and F8 linears, inputs not
+ * rotated) gives the host's logits: a step of one row and of 40 rows (F8 on the FP8 matrix cores there, and on Ada
+ * NV4 too, with F16 sums: usePackNvFp8; so 0.15). */
+function devicePlain(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const PROMPT = prompt(); const LONG = PROMPT.concat(PROMPT);
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    for (const kind of ["qwen3_5", "llama"]) {
+        const folder = quantizedConverted(root, kind);
+        let c = engine(LlmModel.load(folder, false), 1, "16"); let d = engine(LlmModel.load(folder), 1, "16");
+        for (const tokens of [[PROMPT[0]], LONG]) {
+            const last = [tokens.length - 1];
+            expect(relativeError(
+                d.step(tokens, new Array(tokens.length).fill(0), last),
+                c.step(tokens, new Array(tokens.length).fill(0), last)
+            ) < (tokens.length > 1 ? 0.15 : 1.0e-2)).toBe(true);
+        }
+    }
+    dir.dispose();
+}
+test("device plain", () => { devicePlain(); });
+/** The GPU against the host for keys and values of each of `widths`; with `all`, also 6-bit codes and generation. */
+export function device(kind: string, widths: Vec<string>, all: bool): void {
+    const PROMPT = prompt(); const OTHER = other();
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, kind, 4);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    expect(gpu.gpu).toBeDefined();
+    // From 2 rows a linear may run on matrix cores with F16 inputs (from 32 rows it does): the steps differ by its
+    // rounding. With keys and values of codes that rounding can move a value to the next code, and on these random
+    // tiny models one code of 4 bits moves the logits by some hundredths of the largest, one of 2 bits by tenths.
+    const LONG = PROMPT.concat(PROMPT);
+    for (const bits of widths) {
+        if (bits.includes("nv4") && !K.hasFp4Mma(found.kind, found.arch)) {
+            expect(() => gpu.engine({ context: 64, kv: bits })).toThrow(); continue;
+        }
+        let least: i64 = 16;
+        for (const part of bits.split(",")) {
+            const f = LlmKvformat.kvFormat(part);
+            least = minI64(least, minI64(LlmKvformat.kvCodeBits(f.keys), LlmKvformat.kvCodeBits(f.values)));
+        }
+        const steady = least === 16 ? 2.0e-3 : least === 8 ? 1.0e-2 : least === 4 ? 8.0e-2 : 0.3;
+        // 8-bit keys meet queries of 8-bit codes in integer products (flashKernel `ints`): on gemma4e that adds some
+        // 0.7% to the 0.3% of the exact path, so 2% there.
+        const near = least === 4 ? 8.0e-2 : least === 2 ? 0.3 : least === 8 ? 2.0e-2 : 1.0e-2;
+        const s = steps(gpu, bits);
+        checkSteps(s, steady);
+        let e = engine(cpu, 1, bits);
+        expect(
+            relativeError(s[0], e.step(PROMPT, new Array(PROMPT.length).fill(0), [PROMPT.length - 1])) < near
+        ).toBe(true);
+        // 40 rows: the linears run on matrix cores.
+        let c = engine(cpu, 1, bits); let d = engine(gpu, 1, bits);
+        expect(relativeError(
+            d.step(LONG, new Array(LONG.length).fill(0), [LONG.length - 1]),
+            c.step(LONG, new Array(LONG.length).fill(0), [LONG.length - 1])
+        ) < near).toBe(true);
+        // From 64 rows a step attends by tiles on matrix cores (F16 queries): here past 256 keys (two splits), then after
+        // what the slot holds beside another sequence.
+        let wide: Vec<i64> = [];
+        for (const i of range(0, 340)) { wide.push((PROMPT[i % PROMPT.length] + 7 * i) % 250); }
+        let hc = cpu.engine({ slots: 2, context: 512, drafts: 0, rows: 320, kv: bits })!;
+        let hg = gpu.engine({ slots: 2, context: 512, drafts: 0, rows: 320, kv: bits })!;
+        const head = wide.slice(0, 300);
+        expect(relativeError(
+            hg.step(head, new Array(300).fill(0), [299]), hc.step(head, new Array(300).fill(0), [299])
+        ) < near).toBe(true);
+        const more = wide.slice(300, 340).concat(wide.slice(0, 40)); const both = new Array(40).fill(0).concat(new Array(40).fill(1));
+        expect(relativeError(
+            hg.step(more, both, [39, 79]), hc.step(more, both, [39, 79])
+        ) < near).toBe(true);
+    }
+    if (!all) { dir.dispose(); return; }
+    expect(gpu.engine({ context: 64, rows: 64, kv: "16" })!.draft.depth).toEqual(LlmState.DRAFTS);
+    // Many slots read as many drafts: each step drafts the count that gives tokens fastest for its load.
+    expect(gpu.engine({ slots: 8, context: 64, rows: 64, kv: "16" })!.draft.depth).toEqual(LlmState.DRAFTS);
+    expect(gpu.engine({ context: 64, drafts: 0, rows: 64, kv: "16" })!.draft.depth).toBe(0);
+    // 6-bit codes (an output layer's): the host's vector path decodes them as the GPU does.
+    const six = converted(root, kind, 6);
+    let c6 = LlmModel.load(six, false)!.engine({ context: 64 })!;
+    let g6 = LlmModel.load(six)!.engine({ context: 64 })!;
+    expect(relativeError(
+        g6.step(PROMPT, new Array(PROMPT.length).fill(0), [PROMPT.length - 1]),
+        c6.step(PROMPT, new Array(PROMPT.length).fill(0), [PROMPT.length - 1])
+    ) < 1.0e-2).toBe(true);
+    // An engine larger than the GPU's free memory is an error, not a failed allocation.
+    expect(caught((): void throws string => { gpu.engine({ context: 64, drafts: 0, rows: 1 << 24 }); })).toBeDefined();
+    // Greedy generation: the host's tokens (checkGreedy), for two prompts at once; with qwen3_5's MTP layer the GPU engine
+    // drafts 3 tokens a step, and without drafts it gives them too.
+    const requests: Vec<LlmSample.Request> = [
+        { prompt: PROMPT, limit: 12, sampling: LlmSample.greedy() },
+        { prompt: OTHER, limit: 12, sampling: LlmSample.greedy() }
+    ];
+    let a = engine(cpu, 2, "16"); let b = engine(gpu, 2, "16");
+    const want = a.generate(requests);
+    checkGreedy(cpu, requests, b.generate(requests), want);
+    dir.dispose();
+}
+function onDevice(kind: string, widths: Vec<string>, all: bool): void { device(kind, widths, all); }
+/** Two requests in a KV pool that runs short after both read their prompts: the one that took its slot last waits
+ * again, its recurrent states saved where it is (saveHost), and comes back after the other ends, reading nothing again:
+ * all of its prompt and answer so far are cached.
+ * In a pool too small for both from the start, the second waits for room; once it waited over WAIT_MOST, the one
+ * that ran longest steps down for it. Each answer is the host's greedy one. */
+function swapping(cpu: LlmState.Model, gpu: LlmState.Model): void {
+    let e = gpu.engine({ slots: 2, context: 512, drafts: 3, kv: "16" })!;
+    let a: Vec<i64> = []; let b: Vec<i64> = [];
+    for (const i of range(0, 100)) { a.push((i * 31 + 5) % 250 + 1); b.push((i * 53 + 9) % 250 + 1); }
+    const requests: Vec<LlmSample.Request> = [
+        { prompt: a, limit: 150, sampling: LlmSample.greedy() }, { prompt: b, limit: 150, sampling: LlmSample.greedy() }
+    ];
+    const first = e.add(requests[0], 99); e.add(requests[1], 99);
+    let got: Vec<Vec<i64>> = [[], []]; let cached: i64 = 0; let resumed: i64 = -1; let shrunk = false;
+    while (e.busy()) {
+        for (const p of e.advance()) {
+            const k = p.id === first ? 0 : 1;
+            if (k === 1 && p.cached !== cached) {
+                resumed = b.length + got[k].length - 1;
+                cached = p.cached;
+            }
+            let out = got[k]; for (const t of p.tokens) { out.push(t); } got[k] = out;
+        }
+        if (!shrunk) { e.device.free = e.device.free.slice(0, 4); shrunk = true; }
+    }
+    expect(resumed > b.length).toBe(true);
+    expect(cached).toBe(resumed);
+    checkGreedy(cpu, requests, got, got);
+    e = gpu.engine({ slots: 2, context: 512, drafts: 3, kv: "16" })!;
+    e.device.free = e.device.free.slice(0, 20);
+    const again = e.add(requests[0]); e.add(requests[1]);
+    got = [[], []]; let rotated = false;
+    while (e.busy()) {
+        const late = !rotated && e.queue.waiting.length > 0 && e.queue.turns.some(x => x.id >= 0);
+        if (late) {
+            let w = e.queue.waiting;
+            for (const i of range(0, w.length)) { w[i].since -= 20_000_000_000; }
+            e.queue.waiting = w;
+            let t = e.queue.turns;
+            for (const s of range(0, t.length)) { t[s].since -= 20_000_000_000; }
+            e.queue.turns = t;
+        }
+        for (const p of e.advance()) {
+            const k = p.id === again ? 0 : 1;
+            let out = got[k]; for (const t of p.tokens) { out.push(t); } got[k] = out;
+        }
+        if (late) {
+            expect(e.queue.turns.some(x => x.id >= 0 && x.id !== again)).toBe(true);
+            rotated = true;
+        }
+    }
+    expect(rotated).toBe(true);
+    checkGreedy(cpu, requests, got, got);
+    // A quick request (a short prompt) takes a slot at once from the long one that ran longest, though it
+    // waited for no time and the long ones arrived first; every answer is still the greedy one.
+    e = gpu.engine({ slots: 1, context: 512, drafts: 3, kv: "16" })!;
+    // Prompts over an eighth of the context are long; the plan's 20 tokens are quick.
+    const long = e.add({ prompt: a, limit: 150, sampling: LlmSample.greedy() });
+    e.add({ prompt: b, limit: 150, sampling: LlmSample.greedy() });
+    e.advance(); e.advance();
+    const plan: LlmSample.Request = { prompt: a.slice(0, 20), limit: 8, sampling: LlmSample.greedy() };
+    const fast = e.add(plan);
+    let ended: Vec<i64> = []; let quick: Vec<i64> = [];
+    while (e.busy()) {
+        for (const p of e.advance()) {
+            if (p.id === fast) { for (const t of p.tokens) { quick.push(t); } }
+            if (p.end !== "") { ended.push(p.id); }
+        }
+    }
+    expect(ended[0]).toBe(fast);
+    expect(ended.includes(long)).toBe(true);
+    checkGreedy(cpu, [plan], [quick], [quick]);
+    // A chat that comes back to a start the engine holds has little to read and is quick too, whatever its prompt's
+    // length: it takes the slot from a new long prompt at once. Its whole prompt counted, it waited as a long one.
+    e = gpu.engine({ slots: 1, context: 512, drafts: 3, kv: "16" })!;
+    const turn = ran(e, { prompt: a, limit: 6, sampling: LlmSample.greedy() }, a.length);
+    const next = a.concat(turn.tokens).concat(b.slice(0, 4));
+    const fresh = e.add({ prompt: b, limit: 150, sampling: LlmSample.greedy() });
+    e.advance(); e.advance();
+    const back = e.add({ prompt: next, limit: 4, sampling: LlmSample.greedy() }, next.length);
+    let order: Vec<i64> = []; let kept: i64 = -1;
+    while (e.busy()) {
+        for (const p of e.advance()) {
+            if (p.id === back) { kept = p.cached; }
+            if (p.end !== "") { order.push(p.id); }
+        }
+    }
+    expect(order[0]).toBe(back); expect(order.includes(fresh)).toBe(true);
+    expect(kept >= a.length - 1).toBe(true);
+    // A request that steps down in its answer keeps the states at its mark: a next turn that holds another answer
+    // than the one written (a client writes it again its own way) starts from the mark. The step-down's own save,
+    // in the answer, was the slot's only one before, and such a turn read the whole chat again. The request itself
+    // comes back to that save and reads nothing again.
+    e = gpu.engine({ slots: 1, context: 512, drafts: 3, kv: "16" })!;
+    const paused = e.add({ prompt: a, limit: 60, sampling: LlmSample.greedy() }, a.length);
+    let written: i64 = 0;
+    while (written < 10) { for (const p of e.advance()) { written += p.tokens.length; } }
+    e.add(plan);
+    let last: i64 = -1; const read = e.queue.read;
+    while (e.busy()) { for (const p of e.advance()) { if (p.end !== "") { last = p.id; } } }
+    expect(last).toBe(paused);
+    // The prompt tokens read meanwhile are the plan's: the request that stepped down read none of its own again.
+    expect(e.queue.read - read).toBe(plan.prompt.length + 1);
+    const other: LlmSample.Request = { prompt: a.concat(b.slice(0, 8)), limit: 4, sampling: LlmSample.greedy() };
+    const edited = ran(e, other, 0);
+    expect(edited.cached).toBe(a.length - 1);
+    checkGreedy(cpu, [other], [edited.tokens], [edited.tokens]);
+}
+/** qwen3_5 on the GPU: drafts of its MTP layer, a slot that reads only what it does not hold, shared starts, and
+ * a request that waits on the host while the KV pool is full (swapping). */
+function drafting(): void {
+    const PROMPT = prompt(); const OTHER = other();
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_5", 4);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    const requests: Vec<LlmSample.Request> = [
+        { prompt: PROMPT, limit: 12, sampling: LlmSample.greedy() },
+        { prompt: OTHER, limit: 12, sampling: LlmSample.greedy() }
+    ];
+    let a = engine(cpu, 2, "16"); const want = a.generate(requests);
+    let b = engine(gpu, 2, "16");
+    checkGreedy(cpu, requests, b.generate(requests), want);
+    expect(b.draft.depth).toBe(3); expect(b.draft.drafts > 0).toBe(true);
+    let plain = engine(gpu, 2, "16", 0);
+    expect(plain.draft.depth).toBe(0); checkGreedy(cpu, requests, plain.generate(requests), want);
+    // A request shaped by a grammar alone takes drafts too, each checked by the grammar: the same tokens as without.
+    let gs = LlmSample.greedy(); gs.grammar = Gr.anyObject();
+    const steered: Vec<LlmSample.Request> = [{ prompt: PROMPT, limit: 16, sampling: gs }];
+    let sd = engine(gpu, 1, "16"); const drafted = sd.generate(steered)[0];
+    let s0 = engine(gpu, 1, "16", 0);
+    expect(drafted).toEqual(s0.generate(steered)[0]); expect(sd.draft.drafts > 0).toBe(true);
+    const pieces = gpu.tokenizer.tokenBytes(); let r = gs.grammar!.start();
+    for (const t of drafted) { r = r.feed(gs.grammar!, pieces[t]); }
+    expect(drafted.length > 0 && pieces[drafted[0]][0] === 123u && r.live()).toBe(true);
+    // Later requests read only what their slot does not hold, its saved states copied back to the GPU.
+    // The pool holds every chat of the test: one this short does not go to files (evict).
+    let u = gpu.engine({ slots: 1, context: 4096, drafts: 3, kv: "16" })!;
+    reuse(cpu, u, true);
+    let deep = engine(gpu, 2, "16", 6);
+    checkGreedy(cpu, requests, deep.generate(requests), want);
+    // Steps of (1 + depth) rows a slot only: a prompt takes the rows left after the drafts' rows of the other slot.
+    let tight = gpu.engine({ slots: 2, context: 64, drafts: 3, rows: 8, kv: "16" })!;
+    checkGreedy(cpu, requests, tight.generate(requests), want);
+    // A draft reads some blocks of 16 rows of the head: the first always, then those of the last tokens read.
+    let z = engine(gpu, 1, "16");
+    expect(z.draft.draftBlocks.length >= 2 && z.draft.draftBlocks.length < z.draft.blockEntry.length).toBe(true);
+    z.step(PROMPT, new Array(PROMPT.length).fill(0), []);
+    expect(z.draft.draftBlocks.includes(0) && z.draft.draftBlocks.includes(PROMPT[PROMPT.length - 1] / 16)).toBe(true);
+    // A step of a token and 3 drafts, some kept: then the engine is the one whose same step had only the drafts kept, to
+    // the float (the kept drafts' states are replayed with the step's arithmetic). A plain engine reading fewer rows is
+    // not: from 2 rows the linears may round their inputs to F16 (above).
+    for (const kept of [0, 2, 3]) {
+        let x = engine(gpu, 1, "16"); let y = engine(gpu, 1, "16");
+        x.step(PROMPT, new Array(PROMPT.length).fill(0), []);
+        y.step(PROMPT, new Array(PROMPT.length).fill(0), []);
+        const read: Vec<i64> = [3, 5, 7, 9];
+        x.step(read, new Array(4).fill(0), [], [3]); y.step(read, new Array(4).fill(0), [], [3 - kept]);
+        expect(caught((): void throws string => { x.step([11], [0], [0]); })).toBeDefined();
+        x.accept(0, kept); y.accept(0, 0);
+        expect(x.length(0)).toEqual(y.length(0));
+        expect(relativeError(x.step([11], [0], [0]), y.step([11], [0], [0]))).toBe(0.0);
+    }
+    dir.dispose();
+}
+/** A Qwen4 model on the GPU gives the host's logits: its streams, its PLE, its experts routed on the card (one row:
+ * a pick a unit; more rows: each expert's picks in units, the shared expert a linear), and attention over the positions its indexers pick
+ * (budget 8 of groups of 4: a row past 11 positions picks). In steps of 1 and of 7 rows it gives the logits of one step
+ * within the rounding of the linears on matrix cores; two sequences in one step give each its own. `first` is the type
+ * of the layers around the attention layer. With `bits` NV4 (on FP4 matrix cores only) the linears and the experts'
+ * rows take NVFP4 inputs: the logits within that rounding. */
+function qwen4(first: string, bits: i64 = 8): void {
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    if (bits === Q.NV4 && !K.hasFp4Mma(found.kind, found.arch)) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    qwen4Of(root, [first, "full_attention", first], bits);
+    dir.dispose();
+}
+/** qwen4 for the model of layers `types`, converted under `root`. */
+function qwen4Of(root: string, types: Vec<string>, bits: i64): void {
+    const PROMPT = prompt(); const n = PROMPT.length; const LONG = PROMPT.concat(PROMPT);
+    const folder = convertedQwen4(root, types, bits, 8);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    expect(gpu.gpu).toBeDefined();
+    // NVFP4 inputs on the matrix cores (16 rows and more): 0.06 to 0.08 on an RTX 5090, 4.0e-4 below.
+    const near = bits === Q.NV4 ? 0.15 : 1.0e-2;
+    let c = engine(cpu, 1, "16", 0);
+    const want = c.step(PROMPT, new Array(n).fill(0), [n - 1]);
+    for (const rows of [n, 1, 7]) {
+        let e = engine(gpu, 1, "16", 0); let got: Vec<f32> = [];
+        for (let at: i64 = 0; at < n; at += rows) {
+            const part = PROMPT.slice(at, minI64(n, at + rows));
+            got = e.step(part, new Array(part.length).fill(0), [part.length - 1]);
+        }
+        expect(`${types[0]} ${rows} ${relativeError(got, want) < near}`).toBe(`${types[0]} ${rows} true`);
+    }
+    // 40 rows: the linears on matrix cores.
+    let cl = engine(cpu, 1, "16", 0); let gl = engine(gpu, 1, "16", 0);
+    expect(relativeError(
+        gl.step(LONG, new Array(2 * n).fill(0), [2 * n - 1]), cl.step(LONG, new Array(2 * n).fill(0), [2 * n - 1])
+    ) < near).toBe(true);
+    // Two sequences, the second longer: each row picks among its own sequence's groups.
+    const OTHER = other().concat(PROMPT.slice(0, 9));
+    let c2 = cpu.engine({ slots: 2, context: 64, drafts: 0, kv: "16" })!;
+    let g2 = gpu.engine({ slots: 2, context: 64, drafts: 0, kv: "16" })!;
+    const both = PROMPT.concat(OTHER); const slots = new Array(n).fill(0).concat(new Array(OTHER.length).fill(1));
+    const wanted = [n - 1, both.length - 1];
+    expect(relativeError(g2.step(both, slots, wanted), c2.step(both, slots, wanted)) < near).toBe(true);
+}
+test("device qwen4 model", () => { qwen4("full_attention"); });
+test("device qwen4 model with delta rule layers", () => { qwen4("linear_attention"); });
+/** A step of 300 rows of a Qwen4 model on the GPU gives the host's logits: its experts' picks in units, with `bits`
+ * NV4 (on FP4 matrix cores only) units of 32 rows whose products are one launch on those cores (gemmUnits). */
+function qwen4Long(first: string, bits: i64): void {
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    if (bits === Q.NV4 && !K.hasFp4Mma(found.kind, found.arch)) { mark(1, 0); return; }
+    const dir = sys.temporaryDir();
+    const folder = convertedQwen4(dir.temporaryPath(), [first, "full_attention", first], bits, 8);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    let long: Vec<i64> = []; while (long.length < 300) { long = long.concat(prompt()); }
+    const n = long.length;
+    let c = cpu.engine({ slots: 1, context: 512, drafts: 0, kv: "16", rows: 512 })!;
+    let e = gpu.engine({ slots: 1, context: 512, drafts: 0, kv: "16", rows: 512 })!;
+    // 0.07 in NVFP4 on an RTX 5090, 5.0e-4 with codes of 8 bits.
+    expect(relativeError(
+        e.step(long, new Array(n).fill(0), [n - 1]), c.step(long, new Array(n).fill(0), [n - 1])
+    ) < (bits === Q.NV4 ? 0.15 : 1.0e-2)).toBe(true);
+    dir.dispose();
+}
+test("device qwen4 long step", () => { qwen4Long("linear_attention", 8); });
+test("device qwen4 long step in NVFP4", () => { qwen4Long("linear_attention", Q.NV4); });
+test("device qwen4 model in NVFP4", () => { qwen4("full_attention", Q.NV4); });
+test("device qwen4 model in NVFP4 with delta rule layers", () => { qwen4("linear_attention", Q.NV4); });
+/** A Qwen4 model's later requests on the GPU read only what their slot does not hold (reuse): the PLE's inputs of the
+ * positions before the mark go back to the card's ring with the saved states. The pool holds every chat of the
+ * test: one this short does not go to files (evict). */
+function qwen4Reuse(first: string): void {
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir();
+    const folder = convertedQwen4(dir.temporaryPath(), [first, "full_attention", first], 8);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    let e = gpu.engine({ slots: 1, context: 4096, drafts: 0, kv: "16" })!;
+    reuse(cpu, e, true);
+    dir.dispose();
+}
+/** A Qwen4 model with a block drafter on the GPU gives the host's greedy tokens: the drafter (a causal one, as
+ * Qwen4-35B-A3B's) taps the input of a layer (the mix its first block reads) and a step writes its context of the rows (the ring changes), and the drafts
+ * a step drops leave the delta rule's states, the PLE's inputs and the indexer's keys as a step without them does. */
+function qwen4Drafts(): void {
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir();
+    const folder = convertedQwen4(dir.temporaryPath(), ["linear_attention", "full_attention", "linear_attention"], 8);
+    const cpu = LlmModel.load(folder, false);
+    const from = written(`${folder}-draft`, tinyDrafter(cpu.arch.vocab, 3, 1, true));
+    LlmConvert.convert(from, `${folder}/drafter`, { layers: 8, head: 8 });
+    const gpu = LlmModel.load(folder, true, 0, { draft: "block", drafts: 3 });
+    expect(gpu.drafter).toBeDefined();
+    const requests: Vec<LlmSample.Request> = [
+        { prompt: prompt(), limit: 16, sampling: LlmSample.greedy() },
+        { prompt: other().concat(prompt()), limit: 16, sampling: LlmSample.greedy() }
+    ];
+    let plain = engine(gpu, 2, "16", 0); const want = plain.generate(requests);
+    let e = engine(gpu, 2, "16", 3);
+    const before = gpu.gpu!.downloadBytes(e.block!.ring, 1024, 0);
+    const got = e.generate(requests);
+    expect(e.draft.depth > 0 && e.draft.drafts > 0).toBe(true);
+    expect(gpu.gpu!.downloadBytes(e.block!.ring, 1024, 0) !== before).toBe(true);
+    checkGreedy(cpu, requests, got, want);
+    dir.dispose();
+}
+test("device qwen4 drafts", () => { qwen4Drafts(); });
+/** A request with a picture's rows on a Qwen4 model on the GPU: its PLE reads each row as the pad token the row
+ * replaced, so rows that hold the pad token's own embedding give the host's greedy tokens of the prompt with the pad
+ * tokens, for a picture's pad and a video's. */
+function qwen4Pictures(): void {
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir();
+    const folder = convertedQwen4(dir.temporaryPath(), ["linear_attention", "full_attention", "linear_attention"], 8);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder); const dim = cpu.arch.dim;
+    const embed = TensorCore.fromSafetensors(sys.readFile(`${folder}/model.safetensors`)).filter(
+        t => t.name === "embed"
+    )[0].tensor.flat();
+    for (const pad of cpu.arch.pads) {
+        let p = prompt(); p[3] = pad; p[4] = pad;
+        let plain: Vec<i64> = []; for (const r of range(0, p.length)) { for (const _ of range(0, 3)) { plain.push(r); } }
+        const row = embed.slice(pad * dim, (pad + 1) * dim);
+        const request: LlmSample.Request = { prompt: p, limit: 8, sampling: LlmSample.greedy() };
+        let c = engine(cpu, 1, "16", 0); let e = engine(gpu, 1, "16", 0);
+        const want = ran(c, request, 0);
+        const got = ran(e, {
+            prompt: p, limit: 8, sampling: LlmSample.greedy(),
+            visual: { rows: [3, 4], embeds: row.concat(row), deep: [], grid: plain }
+        }, 0);
+        checkGreedy(cpu, [request], [got.tokens], [want.tokens]);
+    }
+    dir.dispose();
+}
+test("device qwen4 pictures", () => { qwen4Pictures(); });
+test("device qwen4 reuse", () => { qwen4Reuse("full_attention"); });
+test("device qwen4 reuse with delta rule layers", () => { qwen4Reuse("linear_attention"); });
+test("device qwen", () => { onDevice("qwen3_5", ["16"], false); });
+test("device qwen greedy", () => { onDevice("qwen3_5", [], true); });
+test("device qwen drafts", () => { drafting(); });
+/** qwen3_5 on the GPU, a step of 100 rows (the delta rule by chunks) whose last 3 are drafts: its logits are the
+ * host's, and so are the next step's after one draft is kept (the state kept at the chunk that ends at the stop row,
+ * then the kept draft replayed). With `fuse` the engine's fusions (Engine.fuse) give the same. */
+function chunked(fuse: string): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_5", 4);
+    let c = LlmModel.load(folder, false)!.engine({ context: 256, drafts: 3, kv: "16" })!;
+    let d = LlmModel.load(folder)!.engine({ context: 256, drafts: 3, kv: "16", fuse: fuse })!;
+    let tokens: Vec<i64> = [];
+    for (const i of range(0, 100)) { tokens.push(prompt()[i % 20] + i % 7); }
+    const wanted: Vec<i64> = [0, 40, 96, 97, 98, 99];
+    expect(relativeError(
+        d.step(tokens, new Array(100).fill(0), wanted, [3]), c.step(tokens, new Array(100).fill(0), wanted, [3])
+    ) < 1.0e-2).toBe(true);
+    c.accept(0, 1); d.accept(0, 1);
+    expect(relativeError(d.step([11], [0], [0]), c.step([11], [0], [0])) < 1.0e-2).toBe(true);
+    dir.dispose();
+}
+test("device qwen chunked", () => { chunked("none"); });
+test("device qwen chunked fused", () => { chunked("conv,nv"); });
+/** qwen3_5 on the GPU: shared starts read in place (sharing) and slots that wait on the host (swapping). */
+function pooled(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_5", 4);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    let wide = gpu.engine({ slots: 2, context: 512, drafts: 3, kv: "16" })!;
+    sharing(cpu, wide, true, true);
+    swapping(cpu, gpu);
+    dir.dispose();
+}
+test("device qwen pooled", () => { pooled(); });
+/** A context that was asked and fits in no plan (Model.engine): the engine takes no format below 4 bits itself, the
+ * pool holds what fits and the defaults stay; 2 bits where --kv asks them. */
+function askedContext(): void {
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const gpu = LlmModel.load(converted(root, "qwen3_5", 4));
+    // An asked reserve leaves 128 MiB of the card: a context of twice that in 4 bits does not fit.
+    const room: i64 = 128 << 20;
+    const page = gpu.engine({ context: 64, kv: "4" })!.kv.bytes;
+    const context = 2 * room / page * LlmKvformat.PAGE;
+    const e = gpu.engine({ context, reserve: found.room()! - room })!;
+    expect(e.kv.formats.every(f => LlmKvformat.kvCodeBits(f.keys) >= 4 && LlmKvformat.kvCodeBits(f.values) >= 4)).toBe(true);
+    expect(e.device.free.length > 0 && e.device.free.length < e.device.maxPages).toBe(true);
+    expect(e.draft.depth).toEqual(LlmState.DRAFTS);
+    expect(LlmKvformat.kvPlanName(gpu.engine({ context, reserve: found.room()! - room, kv: "2" })!.kv)).toBe("2");
+    dir.dispose();
+}
+test("device qwen asked context", () => { askedContext(); });
+/** llama on the GPU: a chat whose request ended stays in the pool as a kept chat; its next turn reads its pages in
+ * place, then takes its place, and a branch on part of it reads the tokens that match (with its
+ * own copy of the page they end inside). */
+function parked(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "llama", 4);
+    const cpu = LlmModel.load(folder, false);
+    let e = LlmModel.load(folder)!.engine({ context: 512, drafts: 0, kv: "16" })!;
+    let a: Vec<i64> = [];
+    for (const i of range(0, 40)) { a.push((i * 37 + 11) % 250 + 1); }
+    const first = ran(e, { prompt: a, limit: 6, sampling: LlmSample.greedy() }, 0);
+    expect(e.prefix.kept.length).toBe(1); expect(e.prefix.kept[0].pages.length > 0).toBe(true);
+    const held = e.prefix.kept[0].tokens;
+    expect(held.length).toBe(a.length + first.tokens.length - 1);
+    const more: LlmSample.Request = {
+        prompt: a.concat(first.tokens).concat(other()), limit: 6, sampling: LlmSample.greedy()
+    };
+    const next = ran(e, more, 0);
+    expect(next.cached).toEqual(held.length);
+    // The chat's newer form took the place of the one it started from.
+    expect(e.prefix.kept.length).toBe(1); expect(e.prefix.kept[0].tokens.length > more.prompt.length).toBe(true);
+    const branch: LlmSample.Request = {
+        prompt: a.slice(0, 20).concat(other()), limit: 6, sampling: LlmSample.greedy()
+    };
+    const part = ran(e, branch, 0);
+    expect(part.cached).toBe(20);
+    checkGreedy(cpu, [more, branch], [next.tokens, part.tokens], [next.tokens, part.tokens]);
+    dir.dispose();
+}
+test("device llama parked", () => { parked(); });
+/** llama on the GPU: a kept chat that the pool needs the pages of goes to files, not away (a chat that stepped down
+ * for another read its whole prompt again): its next turn takes it back from there. On qwen3_5 the chat ends at the
+ * mark of its answer's end, and its marks' states, in KV pages, go to their files and come back with it; on qwen4
+ * (its delta rule layers around an attention layer) its PLE's inputs too. */
+function parkedToStore(kind: string): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = kind === "qwen4"
+        ? convertedQwen4(root, ["linear_attention", "full_attention", "linear_attention"], 8) : converted(root, kind, 4);
+    const recurrent = kind !== "llama";
+    const cpu = LlmModel.load(folder, false);
+    let e = LlmModel.load(folder)!.engine({ context: 512, drafts: 0, kv: "16" })!;
+    let a: Vec<i64> = [];
+    for (const i of range(0, 300)) { a.push((i * 37 + 11) % 250 + 1); }
+    const first = ran(e, { prompt: a, limit: 6, sampling: LlmSample.greedy() }, recurrent ? a.length : 0);
+    // The chat is kept, in the pool or, where its marks left it no room there, in files already.
+    expect(e.prefix.kept.length).toBe(1);
+    const start = e.prefix.kept[0].tokens;
+    expect(!recurrent || e.prefix.kept[0].marks.length >= 1).toBe(true);
+    const free = e.device.free.length; const there = e.prefix.kept[0].pages.length > 0;
+    // As a server that stops does (Engine.park): the chats in the pool go to their files.
+    e.park(Task.nanos() + 10_000_000_000);
+    expect(!there || e.device.free.length >= free + start.length / 16).toBe(true);
+    expect(e.prefix.kept.every(x => x.pages.length === 0 && x.file !== "")).toBe(true);
+    expect(e.prefix.kept.some(x => x.tokens.sameItems(start))).toBe(true);
+    const more: LlmSample.Request = {
+        prompt: a.concat(first.tokens).concat(other()), limit: 6, sampling: LlmSample.greedy()
+    };
+    const next = ran(e, more, 0);
+    expect(next.cached).toEqual(start.length);
+    checkGreedy(cpu, [more], [next.tokens], [next.tokens]);
+    dir.dispose();
+}
+test("device llama parked to the store", () => { parkedToStore("llama"); });
+test("device qwen3_5 parked to the store", () => { parkedToStore("qwen3_5"); });
+test("device qwen4 parked to the store", () => { parkedToStore("qwen4"); });
+/** qwen3_5 on the GPU: two chats read one common head. The first chat stays in the pool as a kept one that holds the
+ * head's pages too (no copy: each page counts its holders), and after other requests its next turn takes all of it
+ * again: before, the chat went away and the turn read all but the head again. */
+function parkedBesideHead(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_5", 4);
+    const cpu = LlmModel.load(folder, false);
+    let e = LlmModel.load(folder)!.engine({ slots: 2, context: 1024, drafts: 0, kv: "16" })!;
+    let head: Vec<i64> = []; for (const i of range(0, 256)) { head.push((i * 37 + 11) % 250 + 1); }
+    let a = head; for (const i of range(0, 100)) { a.push((i * 53 + 7) % 250 + 1); }
+    let b = head; for (const i of range(0, 60)) { b.push((i * 29 + 3) % 250 + 1); }
+    const greedy = LlmSample.greedy();
+    // The first chat alone, then the second: it takes the free slot and reads the head the first one left to share.
+    const ia = e.add({ prompt: a, limit: 6, sampling: greedy }, a.length, 256)!;
+    let first: Vec<i64> = [];
+    while (e.busy()) { for (const p of e.advance()!) { expect(p.id).toEqual(ia); for (const t of p.tokens) { first.push(t); } } }
+    const start = e.prefix.kept.filter(x => !x.common)[0].tokens;
+    e.add({ prompt: b, limit: 6, sampling: greedy }, b.length, 256)!;
+    while (e.busy()) { e.advance()!; }
+    const pages = (start.length + 15) / 16;
+    // Two requests of other prompts run meanwhile.
+    let fill: Vec<i64> = []; for (const i of range(0, 40)) { fill.push((i * 31 + 5) % 250 + 1); }
+    e.add({ prompt: fill, limit: 2, sampling: greedy })!; e.add({ prompt: other(), limit: 2, sampling: greedy })!;
+    while (e.busy()) { e.advance()!; }
+    const kept = e.prefix.kept.filter(x => x.tokens.sameItems(start));
+    expect(kept.length).toBe(1); expect(kept[0].pages.length).toBe(pages);
+    // The kept chat and the common head hold the head's pages together.
+    expect(e.device.refs[kept[0].pages[0]] >= 2).toBe(true);
+    const more: LlmSample.Request = { prompt: a.concat(first).concat(other()), limit: 6, sampling: greedy };
+    const next = ran(e, more, more.prompt.length);
+    expect(next.cached).toEqual(start.length);
+    checkGreedy(cpu, [more], [next.tokens], [next.tokens]);
+    dir.dispose();
+}
+test("device qwen3_5 parked beside a shared head", () => { parkedBesideHead(); });
+/** qwen3_5 on the GPU, with drafts: a prompt that saves its states at its mark leaves the free KV pages that the step
+ * counted for its drafts (DeviceState.owed). The prompt ends at its mark and at the end of a page, so its first
+ * drafts start a page in the step that saves. With one page too few for both, the states go to the host; they took
+ * the drafts' page before, and the step failed with "the KV cache is full". With pages for both, the states are in
+ * pages. */
+function countedPages(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const model = LlmModel.load(converted(root, "qwen3_5", 4));
+    const n = 3 * LlmKvformat.PAGE;
+    let b: Vec<i64> = []; for (const i of range(0, n)) { b.push((i * 29 + 3) % 250 + 1); }
+    let states: i64 = 1; let want: Vec<i64> = [];
+    for (const round of range(0, 3)) {
+        let e = model.engine({ slots: 2, context: 512, kv: "16" })!;
+        expect(e.draft.depth > 0).toBe(true);
+        const id = e.add({ prompt: b, limit: 8, sampling: LlmSample.greedy() }, n)!;
+        // Round 0 has the whole pool, and shows the pages of the states; 1 has one page too few; 2 just enough.
+        let aside: Vec<i64> = []; let made: Vec<i64> = []; let inPages = false;
+        while (e.busy()) {
+            for (const x of aside) { e.device.free.push(x); }
+            aside = [];
+            admit(e);
+            const room = needed(e, plan(e)) + (round === 1 ? states - 1 : states);
+            while (round > 0 && e.device.free.length > room) { aside.push(e.device.free.pop()!); }
+            for (const p of e.advance()!) { expect(p.id).toBe(id); for (const t of p.tokens) { made.push(t); } }
+            const inPool = e.queue.marks[0].filter(x => x.pages.length > 0);
+            inPages = inPages || inPool.length > 0;
+            if (round === 0 && inPool.length > 0) { states = inPool[0].pages.length; }
+        }
+        if (round === 0) { want = made; }
+        expect(made).toEqual(want); expect(made.length).toBe(8); expect(inPages).toBe(round !== 1);
+        for (const x of aside) { e.device.free.push(x); }
+    }
+    dir.dispose();
+}
+test("device qwen3_5 steps take the pages they counted", () => { countedPages(); });
+/** qwen3_5 on the GPU: a running request's mark leaves its KV pages when the pool needs the room and no kept chat is
+ * there to leave first (makeRoom); the request goes on as before, and leaves no chat: a chat is kept up to a mark. */
+function markLeaves(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const model = LlmModel.load(converted(root, "qwen3_5", 4));
+    const first: LlmSample.Request = { prompt: prompt(), limit: 6, sampling: LlmSample.greedy() };
+    let e = model.engine({ context: 512, drafts: 0, kv: "16" })!;
+    let f = model.engine({ context: 512, drafts: 0, kv: "16" })!;
+    const want = ran(e, first, 12);
+    f.add(first, 12)!;
+    let tokens: Vec<i64> = [];
+    while (f.busy() && f.queue.marks[0].length === 0) {
+        for (const p of f.advance()!) { for (const t of p.tokens) { tokens.push(t); } }
+    }
+    const pages = f.queue.marks[0][0].pages.length; const free = f.device.free.length;
+    expect(pages > 0 && f.queue.turns[0].id >= 0).toBe(true);
+    let out: Vec<LlmState.Progress> = [];
+    makeRoom(f, out);
+    // It runs alone: its only mark goes too.
+    expect(out.length).toBe(0); expect(f.queue.marks[0].length).toBe(0);
+    expect(f.device.free.length).toBe(free + pages);
+    while (f.busy()) { for (const p of f.advance()!) { for (const t of p.tokens) { tokens.push(t); } } }
+    expect(tokens).toEqual(want.tokens);
+    expect(f.prefix.kept.length).toBe(0);
+    const next: LlmSample.Request = {
+        prompt: prompt().slice(0, 12).concat(other()), limit: 6, sampling: LlmSample.greedy()
+    };
+    const x = ran(e, next, 0); const y = ran(f, next, 0);
+    // The engine that kept its mark at 12 goes on from it; the other reads the prompt whole. Both answer the same.
+    expect(x.cached).toBe(12); expect(y.cached).toBe(0); expect(y.tokens).toEqual(x.tokens);
+    dir.dispose();
+}
+test("device qwen a mark leaves its pages", () => { markLeaves(); });
+/** qwen3_5 on the GPU, sampling: the first token follows the softmax of the top 3 logits, and with drafts drawn from
+ * the MTP layer each later token follows the same distribution as without drafts. */
+function sampled(): void {
+    const PROMPT = prompt();
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_5", 4);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    const N: i64 = 600;
+    let requests: Vec<LlmSample.Request> = [];
+    for (const i of range(0, N)) {
+        requests.push(
+            { prompt: PROMPT, limit: 3, sampling: { temperature: 1.0, topK: 3, topP: 1.0, seed: u64(i + 1) } }
+        );
+    }
+    let drafted = engine(gpu, 8, "16"); const a = drafted.generate(requests);
+    let plain = engine(gpu, 8, "16", 0); const b = plain.generate(requests);
+    expect(drafted.draft.drafts > 0).toBe(true);
+    // The top 3 of the prompt's logits on the host, and their probabilities at temperature 1.
+    let c = engine(cpu, 1, "16");
+    const logits = c.step(PROMPT, new Array(PROMPT.length).fill(0), [PROMPT.length - 1]);
+    let top: Vec<i64> = [];
+    for (const k of range(0, 3)) {
+        let best: i64 = -1;
+        for (const i of range(0, logits.length)) {
+            if (!top.includes(i) && (best < 0 || logits[i] > logits[best])) { best = i; }
+        }
+        top.push(best);
+    }
+    let want: Vec<f64> = []; let total = 0.0;
+    for (const t of top) { const w = exp(f64(logits[t] - logits[top[0]])); want.push(w); total += w; }
+    let firsts = new Array(3).fill(0.0);
+    for (const x of a.concat(b)) { const k = top.indexOf(x[0]); expect(k >= 0).toBe(true); firsts[k] += 1.0; }
+    let off = 0.0;
+    for (const k of range(0, 3)) { off += fabs(firsts[k] / f64(2 * N) - want[k] / total); }
+    expect(off / 2.0 < 0.08).toBe(true);
+    // Each later token: the total variation between the two engines' frequencies.
+    for (const at of [1, 2]) {
+        let tokens: Vec<i64> = []; let counts: Vec<f64> = [];
+        for (const side of [0, 1]) {
+            for (const x of side === 0 ? a : b) {
+                if (x.length <= at) { continue; }
+                let k = tokens.indexOf(x[at]);
+                if (k < 0) { tokens.push(x[at]); counts.push(0.0); counts.push(0.0); k = tokens.length - 1; }
+                counts[2 * k + side] += 1.0;
+            }
+        }
+        let off2 = 0.0;
+        for (const k of range(0, tokens.length)) { off2 += fabs(counts[2 * k] - counts[2 * k + 1]) / f64(N); }
+        expect(off2 / 2.0 < 0.12).toBe(true);
+    }
+    dir.dispose();
+}
+test("device qwen sampled", () => { sampled(); });
+/** A model in stages (LlmModel.loadAcross; here both on the one GPU): its steps give the whole model's logits, its requests
+ * the same greedy tokens (drafted by the last stage's MTP layer), and it reuses starts as one GPU does (reuse,
+ * sharing): each stage keeps its pages and states of them. */
+function staged(family: string): void {
+    const PROMPT = prompt(); const OTHER = other();
+    const g = gpuOrFail();
+    if (g === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, family, 4);
+    const whole = LlmModel.load(folder);
+    expect(caught(() => { LlmModel.loadAcross(folder, [g, g], [2, 1]); })).toBeDefined();
+    const split = LlmModel.loadAcross(folder, [g, g], [1, 1]);
+    expect(split.stages.length).toBe(1); expect(split.head).toBe(-1); expect(split.stages[0].head >= 0).toBe(true);
+    let a = engine(whole, 2, "16", 0); let b = engine(split, 2, "16");
+    expect(b.draft.depth).toBe(3);
+    const n = PROMPT.length;
+    // Both tune their shapes on slot 1 first: a step that tunes a GEMM may run another kernel than the one chosen,
+    // which sums in another order. The two can still run other kernels and input modes (tuned per shape, also by the
+    // tests beside this one): on an RTX 4060 their logits were the same or up to 9e-4 apart, their greedy tokens the same.
+    b.step(PROMPT, new Array(n).fill(1), [n - 1]); a.step(PROMPT, new Array(n).fill(1), [n - 1]);
+    expect(relativeError(
+        b.step(PROMPT, new Array(n).fill(0), [n - 1]), a.step(PROMPT, new Array(n).fill(0), [n - 1])
+    ) < 2.0e-3).toBe(true);
+    expect(relativeError(b.step([11], [0], [0]), a.step([11], [0], [0])) < 2.0e-3).toBe(true);
+    const requests: Vec<LlmSample.Request> = [
+        { prompt: PROMPT, limit: 12, sampling: LlmSample.greedy() },
+        { prompt: OTHER, limit: 12, sampling: LlmSample.greedy() }
+    ];
+    let c = engine(whole, 2, "16", 0); let d = engine(split, 2, "16");
+    const want = c.generate(requests); const got = d.generate(requests);
+    for (const i of range(0, requests.length)) { expect(got[i].sameItems(want[i])).toBe(true); }
+    // The last stage holds the MTP layer: it drafts, and the drafts kept give the same tokens.
+    expect(d.draft.drafts > 0 || family !== "qwen3_5").toBe(true);
+    // Each stage keeps a slot's keys, values and states; a start that leaves its slot waits on the host, a shared head
+    // is read in place, on every stage.
+    const cpu = LlmModel.load(folder, false); const recurrent = family === "qwen3_5";
+    // The pool holds the kept chats: the small qwen3_5 files none (its first stage has no KV pages).
+    let u = split.engine({ slots: 1, context: 512, drafts: 3, kv: "16" })!;
+    reuse(cpu, u, recurrent);
+    let wide = split.engine({ slots: 2, context: 512, drafts: 3, kv: "16" })!;
+    // The first stage of the small qwen3_5 holds only a recurrent layer, and no KV pages; the last stage lends its own.
+    sharing(cpu, wide, recurrent, !recurrent);
+    expect(wide.stages[0].device.pages[1].slice(0, 18)).toEqual(wide.stages[0].device.pages[0].slice(0, 18));
+    if (!recurrent) {
+        // A later stage short of pages takes them from a kept chat, never from the root's live slot.
+        let pressure = split.engine({ slots: 2, context: 128, drafts: 0, kv: "16" })!;
+        const long = PROMPT.concat(PROMPT);
+        ran(pressure, { prompt: long, limit: 2, sampling: LlmSample.greedy() }, 0);
+        ran(pressure, { prompt: OTHER, limit: 2, sampling: LlmSample.greedy() }, 0);
+        ran(pressure, { prompt: [250, 249, 248, 247, 246], limit: 2, sampling: LlmSample.greedy() }, 0);
+        expect(pressure.prefix.kept.length).toBe(3);
+        let active = pressure.queue.turns[1]; active.id = 10000; pressure.queue.turns[1] = active;
+        let stage = pressure.stages[0]; stage.device.free = []; pressure.stages[0] = stage;
+        const pages = stage.device.pages[1];
+        pressure.add({ prompt: long.concat(OTHER), limit: 2, sampling: LlmSample.greedy() });
+        admit(pressure);
+        const cached = pressure.queue.turns[0].cached;
+        expect(cached >= long.length).toBe(true);
+        expect(pressure.lengths[0]).toBe(cached);
+        expect(pressure.stages[0].lengths[0]).toBe(cached);
+        expect(pressure.stages[0].device.pages[1]).toEqual(pages);
+        expect(pressure.queue.turns[1].id).toBe(10000);
+    }
+    dir.dispose();
+}
+test("device stages", () => { staged("qwen3_5"); staged("llama"); });
+test("device qwen8", () => { onDevice("qwen3_5", ["8"], false); });
+test("device qwen4", () => { onDevice("qwen3_5", ["4", "nv4/4"], false); });
+test("device qwen2", () => { onDevice("qwen3_5", ["4/2", "2"], false); });
+test("device llama", () => { onDevice("llama", ["16"], false); });
+test("device llama greedy", () => { onDevice("llama", [], true); });
+test("device llama8", () => { onDevice("llama", ["8"], false); });
+test("device llama4", () => { onDevice("llama", ["4"], false); });
+test("device llama2", () => { onDevice("llama", ["4/2", "2"], false); });
+/** Heads of 256 dims, 6 to a kv head as Qwen3.8's attention, take flashKernel's warp pairs: a prompt of 600 rows (keys
+ * in two splits or more) in two steps of tiles, then decode steps of two slots, with F16 keys and values and with
+ * 8-bit codes, against the host; 4-bit values (8/4, 4) take E4M3 products on sm_120 (flashKernel `fp8`), NV4 keys FP4
+ * ones (`fp4`). */
+function wideFlash(kinds: Vec<string>): void {
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "llama", 4, 6, 256);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    let tokens: Vec<i64> = [];
+    for (const i of range(0, 640)) { tokens.push((i * 37 + 11) % 250 + 1); }
+    for (const kv of kinds) {
+        if (kv.includes("nv4") && !K.hasFp4Mma(found.kind, found.arch)) {
+            expect(() => gpu.engine({ context: 640, kv })).toThrow(); continue;
+        }
+        let c = cpu.engine({ context: 640, drafts: 0, rows: 300, slots: 2, kv: kv })!;
+        let d = gpu.engine({ context: 640, drafts: 0, rows: 300, slots: 2, kv: kv })!;
+        // Two prompt steps, then decode steps of a few rows (drafts), whose tiles share m-tiles across heads: runs of
+        // 3 and 5 rows (padding slots in an m-tile), two slots in one step, and one shape three times (replayed).
+        let at: i64 = 0; let worst: f64 = 0.0;
+        for (const rows of [[300, 0], [300, 0], [4, 0], [2, 0], [3, 1], [3, 1], [3, 1], [5, 2], [1, 4]]) {
+            const size = rows[0] + rows[1];
+            const part = tokens.slice(at, at + size); at += size;
+            let slots: Vec<i64> = new Array(rows[0]).fill(0); for (const r of range(0, rows[1])) { slots.push(1); }
+            let want: Vec<i64> = [];
+            for (const r of range(size > 8 ? size - 1 : 0, size)) { want.push(r); }
+            const host = c.step(part, slots, want);
+            const device = d.step(part, slots, want);
+            const err = relativeError(device, host); if (err > worst) { worst = err; }
+        }
+        // Measured 1e-3, 1.2e-2 and 7e-2 (RTX 5090; 4-bit values with E4M3 weights, 5e-2 with F16): a wrong key or
+        // dim of a pair, or a wrong head of a slot, gives tenths.
+        // NV4 keys meet NVFP4 queries on native FP4 cores (flashKernel `fp4`; with NV4 values flashNvKernel).
+        expect(worst < (kv === "16" ? 2.0e-3 : kv === "8" ? 1.5e-2 : kv.startsWith("nv4") ? 0.15 : 9.0e-2)).toBe(true);
+    }
+    dir.dispose();
+}
+test("device llama wide flash 16", () => { wideFlash(["16"]); });
+test("device llama wide flash 8", () => { wideFlash(["8"]); });
+test("device llama wide flash 8/4", () => { wideFlash(["8/4"]); });
+test("device llama wide flash 4", () => { wideFlash(["4"]); });
+test("device llama wide flash nv4/8", () => { wideFlash(["nv4/8"]); });
+test("device llama wide flash nv4/4", () => { wideFlash(["nv4/4"]); });
+test("device llama wide flash nv4", () => { wideFlash(["nv4"]); });
+/** Each family of FAMILIES (windows, caps, post norms, GELU, local and scaled rotary tables, rows without rotary
+ * positions) gives the host's logits on a GPU. */
+test("device families", () => {
+    for (const kind of FAMILIES) { if (!kind.startsWith("gemma4")) { device(kind, ["16"], false); } }
+});
+/** Gemma 4 (its wide global heads and shared keys and values) gives the host's logits on a GPU. */
+test("device gemma4", () => { device("gemma4", ["16"], false); });
+/** Gemma 4 E's strided gate projection, token-conditioned layer inputs and shared KV, with each KV precision. */
+test("device gemma4 e16", () => { onDevice("gemma4e", ["16"], false); });
+test("device gemma4 e8", () => { onDevice("gemma4e", ["8"], false); });
+test("device gemma4 e4", () => { onDevice("gemma4e", ["4"], false); });
+test("device gemma4 e mixed", () => { onDevice("gemma4e", ["8,4,4/2,8"], false); });
+test("device qwen mixed", () => { onDevice("qwen3_5", ["8/4"], false); });
+/** Hidden states of Qwen3-VL's language model: the GPU gives the host's, of the first layer and of the whole model;
+ * a model loaded layered gives the resident one's. */
+function hiddenStates(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const PROMPT = prompt(); const n = PROMPT.length;
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_vl", 8);
+    for (const layers of [1, 0]) {
+        let c = engine(LlmModel.load(folder, false, layers), 1, "16");
+        let d = engine(LlmModel.load(folder, true, layers), 1, "16");
+        expect(relativeError(
+            d.hidden(PROMPT, new Array(n).fill(0)), c.hidden(PROMPT, new Array(n).fill(0))
+        ) < 1.0e-2).toBe(true);
+        expect(relativeError(
+            d.padding(0, PROMPT[0], 1), c.padding(0, PROMPT[0], 1)
+        ) < 1.0e-2).toBe(true);
+    }
+    let c = engine(LlmModel.load(folder, false), 1, "16");
+    let d = engine(LlmModel.load(folder, true), 1, "16");
+    expect(relativeError(
+        d.hidden(PROMPT, new Array(n).fill(0), [1, 2]),
+        c.hidden(PROMPT, new Array(n).fill(0), [1, 2])
+    ) < 1.0e-2).toBe(true);
+    // Layered, the layers' linears copied in at each pass run the same kernels on the same bytes.
+    let r = engine(LlmModel.load(folder, true), 1, "16");
+    const resident = r.hidden(PROMPT, new Array(n).fill(0), [1, 2]);
+    // The layers' weights leave the card for another model's work and come back for the model's next engine, to
+    // other addresses: the same states.
+    const weights = r.model.weights!;
+    weights.give(1 << 50, false);
+    expect(weights.waiting() > 0).toBe(true);
+    let back = engine(r.model, 1, "16");
+    expect(back.hidden(PROMPT, new Array(n).fill(0), [1, 2])).toEqual(resident);
+    expect(weights.waiting()).toBe(0);
+    // A GPU opened again measures its own tunings and can pick other splits (other sums): it takes r's.
+    const again = G.open()!; again.learn(r.model.gpu!.tunings());
+    // No layer stays on a card that keeps 2^50 bytes free beside the weights: each pass copies every layer.
+    let s = engine(LlmModel.loadOn(folder, again, 0, 0, false, true, "", 1 << 50)!, 1, "16");
+    expect(s.hidden(PROMPT, new Array(n).fill(0), [1, 2])).toEqual(resident);
+    // A GPU with no tunings measures its kernels while the layers copy: each on the layer that is on the card.
+    let fresh = engine(LlmModel.loadOn(folder, G.open()!, 0, 0, false, true, "", 1 << 50)!, 1, "16");
+    expect(fresh.hidden(PROMPT, new Array(n).fill(0), [1, 2]).length).toBe(resident.length);
+    dir.dispose();
+}
+test("device hidden states", () => { hiddenStates(); });
+/** Rows of a picture in Qwen3-VL's language model (LlmSample.Visual) on the GPU give the host's states: a deepstack feature,
+ * and a row's height and width positions. */
+function visualRows(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const PROMPT = prompt(); const n = PROMPT.length;
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_vl", 8);
+    const m = LlmModel.load(folder, false); const dim = m.arch.dim;
+    let plain: Vec<i64> = []; for (const r of range(0, n)) { for (const _ of range(0, 3)) { plain.push(r); } }
+    const embed = TensorCore.fromSafetensors(sys.readFile(`${folder}/model.safetensors`)).filter(
+        t => t.name === "embed"
+    )[0].tensor.flat();
+    let d: Vec<f32> = []; for (const i of range(0, dim)) { d.push(0.25 * f64(i % 7) - 0.5); }
+    const deep: LlmSample.Visual = {
+        rows: [4], embeds: embed.slice(PROMPT[4] * dim, (PROMPT[4] + 1) * dim), deep: [d], grid: plain
+    };
+    let turned = plain; turned[3 * 4 + 1] = 9; turned[3 * 4 + 2] = 2;
+    const grid: LlmSample.Visual = { rows: [], embeds: [], deep: [], grid: turned };
+    const g = LlmModel.load(folder, true);
+    for (const v of [deep, grid]) {
+        expect(
+            relativeError(statesOf(g, PROMPT, [1, 2], v), statesOf(m, PROMPT, [1, 2], v)) < 1.0e-2
+        ).toBe(true);
+    }
+    dir.dispose();
+}
+test("device visual rows", () => { visualRows(); });
+/** A vision tower's pass over the largest picture a chat shows takes device bytes from the driver (Vision.peak), at
+ * least its patches' f32s; the host's takes none. An engine keeps them out of its KV pool. */
+function picturePeak(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_vl", 8);
+    expect(LlmModel.load(folder, false).vision!.peak()).toBe(0);
+    expect(LlmModel.load(folder).vision!.peak() >= 4 * 4096 * 768).toBe(true);
+    dir.dispose();
+}
+test("device picture peak", () => { picturePeak(); });
+/** pictureRoom reserves seeing + slack (not seeing alone), defers settled() weight restoration while a pass is open,
+ * and vision GPU OOM faults map to HTTP 503 so clients can retry. */
+function pictureRoomAndStatus(): void {
+    expect(failedStatus(failedPiece(`${LlmGpu.NO_ROOM}: the pictures could not be seen (out of GPU memory: 3 MB asked, 3 MB free)`))).toBe(503);
+    expect(failedStatus(failedPiece("the pictures could not be seen (other error)"))).toBe(500);
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_vl", 8);
+    let e = LlmModel.load(folder)!.engine({ slots: 1, context: 256, drafts: 0, kv: "16" })!;
+    const g = e.model.gpu!;
+    // Fill GPU in 64 MiB steps so less than seeing + slack remains even after dropping e.device.held.
+    const emptyHeld: Vec<G.Buffer> = [];
+    Memory.store(e.device.held, emptyHeld); g.trim();
+    const keepFree = Math.maxI64(4, e.device.seeing + e.device.slack / 2);
+    let hogs: Vec<G.Buffer> = [];
+    while (g.room()! > keepFree) {
+        const chunk = Math.minI64(g.room()! - keepFree, 64 << 20);
+        if (chunk <= 0) { break; }
+        try { hogs.push(g.bytes(chunk)); } catch { break; }
+    }
+    let refused = false;
+    try { LlmGpu.pictureRoom(e); } catch (why) { refused = why.startsWith(LlmGpu.NO_ROOM); }
+    expect(refused).toBe(true);
+    expect(Memory.load(e.device.passes)).toBe(0);
+    hogs = []; g.trim();
+    // An open pass keeps borrowed layers off the card in settled() until pictureHeld ends the pass.
+    if (e.model.weights !== undefined && e.model.weights!.groups > 0) {
+        LlmGpu.pictureRoom(e);
+        expect(Memory.load(e.device.passes)).toBe(1);
+        LlmGpu.pictureHeld(e);
+        expect(Memory.load(e.device.passes)).toBe(0);
+    }
+    dir.dispose();
+}
+test("device picture room and 503 status", () => { pictureRoomAndStatus(); });
+/** A model with experts does not copy layers from host memory, so a picture that finds no room is refused and takes no
+ * layer: the card here never has the room for one to come back, and each later step of a server failed (vok issue 28).
+ * Layers that left for another model come back while a picture's pass is open. */
+function pictureKeepsExperts(): void {
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir();
+    const folder = convertedQwen4(dir.temporaryPath(), ["linear_attention", "full_attention", "linear_attention"], 8);
+    const model = LlmModel.load(folder); const PROMPT = prompt(); const n = PROMPT.length;
+    const said = (e: mut LlmState.Engine): Vec<f32> => { e.reset(0); return e.step(PROMPT, new Array(n).fill(0), [n - 1])!; };
+    let e = engine(model, 1, "16", 0); const g = model.gpu!; const weights = model.weights!;
+    const want = said(e); const spare = weights.spared(); const layers = weights.length();
+    e.device.seeing = g.room()! + (64 << 20); weights.keep(1 << 50);
+    let why = "";
+    try { LlmGpu.pictureRoom(e); } catch (refused) { why = refused; }
+    expect(why.startsWith(LlmGpu.NO_ROOM)).toBe(true);
+    expect(weights.onGpu()).toBe(layers);
+    expect(relativeError(said(e), want) < 1.0e-3).toBe(true);
+    weights.keep(spare); e.device.seeing = 1 << 20; e.device.slack = 0;
+    LlmGpu.pictureRoom(e);
+    weights.give(g.room()! + (64 << 20), false);
+    expect(weights.onGpu() < layers).toBe(true);
+    expect(relativeError(said(e), want) < 1.0e-3).toBe(true);
+    LlmGpu.pictureHeld(e);
+    dir.dispose();
+}
+test("device picture keeps a model's experts on the card", () => { pictureKeepsExperts(); });
+/** Each page of the pool has as many holders as the slots, their marks and the kept chats say. */
+function holders(e: LlmState.Engine): void {
+    let n: Vec<i64> = new Array(e.device.refs.length).fill(0);
+    for (const s of range(0, e.slots)) {
+        for (const p of e.device.pages[s]) { n[p] += 1; }
+        for (const m of e.queue.marks[s]) { for (const p of m.pages) { n[p] += 1; } }
+    }
+    for (const k of e.prefix.kept) {
+        for (const p of k.pages) { n[p] += 1; }
+        for (const m of k.marks) { for (const p of m.pages) { n[p] += 1; } }
+    }
+    expect(e.device.refs).toEqual(n);
+}
+/** qwen3_5 on the GPU: more chats than slots, in a pool that holds a few of them, three turns each: the chats leave
+ * the pool for their files and come back, and requests step down for those that wait. Every answer is the host's
+ * greedy one (a page that left the card while another chat wrote it would give another), every later turn goes on
+ * from its chat's mark, and each page has the holders the chats say. */
+function churned(): void {
+    // This folder runs only on a cuda host: a host without a GPU fails here.
+    const found = gpuOrFail();
+    if (found === undefined) { mark(1, 0); return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "qwen3_5", 4);
+    const cpu = LlmModel.load(folder, false);
+    let e = LlmModel.load(folder)!.engine({ slots: 3, context: 512, drafts: 2, kv: "16" })!;
+    const chats: i64 = 8; const greedy = LlmSample.greedy();
+    let prompts: Vec<Vec<i64>> = [];
+    for (const c of range(0, chats)) {
+        let p: Vec<i64> = []; for (const i of range(0, 150)) { p.push((i * (31 + 2 * c) + 5 + c) % 250 + 1); }
+        prompts.push(p);
+    }
+    let requests: Vec<LlmSample.Request> = []; let got: Vec<Vec<i64>> = [];
+    for (const turn of range(0, 3)) {
+        let ids: Vec<i64> = []; let first = requests.length;
+        for (const c of range(0, chats)) {
+            const r: LlmSample.Request = { prompt: prompts[c], limit: 12, sampling: greedy };
+            requests.push(r); got.push([]); ids.push(e.add(r, r.prompt.length)!);
+        }
+        let aged = false;
+        while (e.busy()) {
+            // Once: the requests that wait and those that run are old, so one steps down for another (overdue).
+            if (!aged && e.queue.waiting.length > 0 && e.queue.turns.every(x => x.id >= 0 && x.made > 2)) {
+                let w = e.queue.waiting; for (const i of range(0, w.length)) { w[i].since -= 20_000_000_000; } e.queue.waiting = w;
+                let t = e.queue.turns; for (const s of range(0, t.length)) { t[s].since -= 20_000_000_000; } e.queue.turns = t;
+                aged = true;
+            }
+            for (const p of e.advance()!) {
+                const k = first + ids.indexOf(p.id);
+                let out = got[k]; for (const t of p.tokens) { out.push(t); } got[k] = out;
+                if (p.end !== "" && turn > 0) { expect(p.cached >= prompts[ids.indexOf(p.id)].length - 30).toBe(true); }
+            }
+        }
+        holders(e);
+        for (const c of range(0, chats)) {
+            let next = prompts[c].concat(got[first + c]);
+            for (const i of range(0, 10)) { next.push((i * 17 + 3 * c + turn) % 250 + 1); }
+            prompts[c] = next;
+        }
+    }
+    expect(e.prefix.kept.some(x => x.file !== "")).toBe(true);
+    checkGreedy(cpu, requests, got, got);
+    dir.dispose();
+}
+test("device qwen churned", () => { churned(); });

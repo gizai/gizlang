@@ -1,0 +1,689 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/skintokens/model: VAST's SkinTokens (TokenRig): a mesh to a skeleton and skin weights. Points sampled
+// on the mesh (with normals, in -1..1, z up) go through two point encoders: a Michelangelo perceiver, whose 512
+// latents (FPS-chosen points attending to all points, then 8 self attention layers) begin a Qwen3 language model's
+// sequence; and the skin VAE's condition encoder (384 FPS points). The language model writes the skeleton (a joint is
+// three coordinates of 256 steps; a branch names its parent's position too) under its grammar, then four FSQ codes a
+// joint. The VAE's decoder turns each joint's codes and the condition into a weight at any point of the mesh.
+//
+// The reference decodes the skin at its 54000 samples and moves it to the vertices; here the decoder answers at the
+// vertices themselves (its queries are any points), so nothing is moved. The reference samples ten beams; here ten
+// sequences are drawn side by side under the same grammar and the likeliest (log-probability over its length) is
+// kept, one engine step a token for all of them.
+import * as Profile from "vok/profile";
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as Json from "vok/json";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import {Skeleton} from "vok/gltf";
+import {normalsOf} from "vok/geometry";
+import * as Rigging from "vok/rigging";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Attention from "../../netops/attention.vok";
+import {room} from "../../tile/launch.vok";
+import {Rigged} from "../mhr/fit.vok";
+import {Weights, weights, Norm, Mlp, added, attended, Gammas} from "../../parts/blocks.vok";
+import * as LlmModel from "../../llm/model.vok";
+import * as LlmEngine from "../../llm/engine.vok";
+import {Engine, Model as Llm} from "../../llm/state.vok";
+import * as Sample from "../../llm/sample.vok";
+
+// ---- The tokens ---------------------------------------------------------------------------------------------------
+/** The coordinate steps, then the skeleton's own tokens (tokenizer_part: branch, bos, eos, pad, spring, the parts
+ * body and hand, no class, the classes rignet, vroid and articulation), then the FSQ codes, then the sequence's end. */
+const STEPS: i64 = 256;
+const BRANCH: i64 = 256;
+const BOS: i64 = 257;
+const EOS: i64 = 258;
+const PAD: i64 = 259;
+const SPRING: i64 = 260;
+const PARTS: i64 = 261;
+const PART_COUNT: i64 = 2;
+const NO_CLASS: i64 = 263;
+const ARTICULATION: i64 = 266;
+const CODES: i64 = 267;
+const CODEBOOK: i64 = 32768;
+const END: i64 = CODES + CODEBOOK;
+const PER_JOINT: i64 = 4;
+/** The joints of the vroid class's parts, in the order the model writes them (SkinTokens configs/skeleton/vroid.yaml,
+ * the names of its training skeletons: VRoid's): the body, then the hands. Its other joints (hair, cloth, a held
+ * thing) follow a spring token. */
+const BODY: Vec<string> = [
+    "J_Bip_C_Hips", "J_Bip_C_Spine", "J_Bip_C_Chest", "J_Bip_C_UpperChest", "J_Bip_C_Neck", "J_Bip_C_Head",
+    "J_Bip_L_Shoulder", "J_Bip_L_UpperArm", "J_Bip_L_LowerArm", "J_Bip_L_Hand",
+    "J_Bip_R_Shoulder", "J_Bip_R_UpperArm", "J_Bip_R_LowerArm", "J_Bip_R_Hand",
+    "J_Bip_L_UpperLeg", "J_Bip_L_LowerLeg", "J_Bip_L_Foot", "J_Bip_L_ToeBase",
+    "J_Bip_R_UpperLeg", "J_Bip_R_LowerLeg", "J_Bip_R_Foot", "J_Bip_R_ToeBase"
+];
+const HAND: Vec<string> = [
+    "J_Bip_L_Thumb1", "J_Bip_L_Thumb2", "J_Bip_L_Thumb3", "J_Bip_L_Index1", "J_Bip_L_Index2", "J_Bip_L_Index3",
+    "J_Bip_L_Middle1", "J_Bip_L_Middle2", "J_Bip_L_Middle3", "J_Bip_L_Ring1", "J_Bip_L_Ring2", "J_Bip_L_Ring3",
+    "J_Bip_L_Little1", "J_Bip_L_Little2", "J_Bip_L_Little3",
+    "J_Bip_R_Index1", "J_Bip_R_Index2", "J_Bip_R_Index3", "J_Bip_R_Thumb1", "J_Bip_R_Thumb2", "J_Bip_R_Thumb3",
+    "J_Bip_R_Middle1", "J_Bip_R_Middle2", "J_Bip_R_Middle3", "J_Bip_R_Ring1", "J_Bip_R_Ring2", "J_Bip_R_Ring3",
+    "J_Bip_R_Little1", "J_Bip_R_Little2", "J_Bip_R_Little3"
+];
+/** The grammar's states (tokenizer_part.next_posible_token). */
+const PART_OR_JOINT: i64 = 1;
+const JOINT_2: i64 = 2;
+const JOINT_3: i64 = 3;
+const BRANCH_OR_PART_OR_JOINT: i64 = 4;
+const JOINT: i64 = 5;
+const SKIN: i64 = 6;
+/** A sequence being written: its last token's node in the Trail (-1 none yet), its codes, its grammar state, its
+ * joints, whether its joint is a branch's parent position, its log-probability, and whether it ended. Plain values,
+ * so a beam's copy is cheap. */
+type Written = { node: i64; codes: i64; state: i64; joints: i64; branch: bool; logp: f64; done: bool; };
+/** The tokens of all beams as a tree: node i holds token[i] after node parent[i] (-1: the first token). */
+type Trail = { token: Vec<i64>; parent: Vec<i64>; };
+/** The tokens of `w`, first to last. */
+function tokensOf(trail: Trail, w: Written): Vec<i64> {
+    let back: Vec<i64> = []; let at = w.node;
+    while (at >= 0) { back.push(trail.token[at]); at = trail.parent[at]; }
+    return back.toReversed();
+}
+/** The tokens state `w` allows next, as ranges [from, to) in pairs. */
+function allowed(w: Written): Vec<i64> {
+    if (w.state === SKIN) { return [CODES, CODES + CODEBOOK]; }
+    let r: Vec<i64> = [0, STEPS];
+    if (w.state === PART_OR_JOINT || w.state === BRANCH_OR_PART_OR_JOINT) {
+        r = r.concat([SPRING, SPRING + 1, PARTS, PARTS + PART_COUNT, EOS, EOS + 1]);
+    }
+    if (w.state === BRANCH_OR_PART_OR_JOINT) { r = r.concat([BRANCH, BRANCH + 1]); }
+    return r;
+}
+/** `w` after token `t`; `done` once its joints have their codes. */
+function Written.after(self: Written, t: i64, trail: mut Trail): Written {
+    let w = self; trail.token.push(t); trail.parent.push(w.node); w.node = trail.token.length - 1;
+    if (w.state === SKIN) {
+        w.codes += 1;
+        if (w.codes === w.joints * PER_JOINT) { w.done = true; }
+        return w;
+    }
+    if (t === EOS) { w.state = SKIN; if (w.joints === 0) { w.done = true; } return w; }
+    if (w.state === PART_OR_JOINT) { w.state = t < STEPS ? JOINT_2 : PART_OR_JOINT; }
+    else if (w.state === JOINT_2) { w.state = JOINT_3; }
+    else if (w.state === JOINT_3) {
+        if (!w.branch) { w.joints += 1; }
+        w.branch = false; w.state = BRANCH_OR_PART_OR_JOINT;
+    }
+    else if (w.state === BRANCH_OR_PART_OR_JOINT) {
+        if (t === BRANCH) { w.state = JOINT; w.branch = true; } else { w.state = t < STEPS ? JOINT_2 : JOINT; }
+    }
+    else if (w.state === JOINT) { w.state = JOINT_2; }
+    return w;
+}
+/** A coordinate of its step: the step's center in -1..1. */
+function undone(t: i64): f64 { return (f64(t) + 0.5) / f64(STEPS) * 2.0 - 1.0; }
+/** The skeleton of a sequence's tokens (tokenizer_part.detokenize): each joint's position (-1..1, z up) and its
+ * parent, the earlier joint nearest to the position it names (the joint before it, or a branch's own). */
+type Bones = { heads: Vec<f64>; parents: Vec<i64>; names: Vec<string>; };
+function bonesOf(tokens: Vec<i64>): Bones {
+    let heads: Vec<f64> = []; let parents: Vec<i64> = []; let names: Vec<string> = [];
+    let i: i64 = 0; let branch = false; let last: Vec<f64> = [];
+    // The names of the part being written (tokenizer's order.make_names), then bone_N.
+    let part: Vec<string> = []; let at: i64 = 0;
+    while (i < tokens.length && tokens[i] !== EOS) {
+        const t = tokens[i];
+        if (t >= STEPS) {
+            if (t === BRANCH) { branch = true; last = []; }
+            if (t === PARTS) { part = BODY; at = 0; } else if (t === PARTS + 1) { part = HAND; at = 0; } else if (t === SPRING) { part = []; at = 0; }
+            i += 1; continue;
+        }
+        if (i + (branch ? 6 : 3) > tokens.length) { break; }
+        let p: Vec<f64> = []; let c: Vec<f64> = [];
+        if (branch) {
+            for (const k of range(0, 3)) { p.push(undone(tokens[i + k])); c.push(undone(tokens[i + 3 + k])); }
+            i += 6;
+        } else {
+            for (const k of range(0, 3)) { c.push(undone(tokens[i + k])); }
+            p = last.length > 0 ? last : c; i += 3;
+        }
+        const n = heads.length / 3;
+        let parent: i64 = -1; let least = 1.0e300;
+        for (let j = n - 1; j >= 0; j -= 1) {
+            let d = 0.0; for (const k of range(0, 3)) { const e = heads[3 * j + k] - p[k]; d += e * e; }
+            if (d < least) { least = d; parent = j; }
+        }
+        for (const k of range(0, 3)) { heads.push(c[k]); }
+        parents.push(n === 0 ? -1 : parent);
+        names.push(at < part.length ? part[at] : `bone_${n}`); at += 1;
+        last = c; branch = false;
+    }
+    return { heads: heads, parents: parents, names: names };
+}
+
+// ---- Points -------------------------------------------------------------------------------------------------------
+/** The frequency embedding of points ([n, 3] host values): each point, then the sines of each coordinate times 8
+ * frequencies 2^i (times pi with `pi`), then their cosines; with `pmpe`, each sine and cosine plus that of the
+ * coordinate times pi / 2 plus its phase (2 pi (8^(1 - (i + 1) / 8) + (i + 1) / 8)); then the normals. */
+function embedded(points: Vec<f32>, normals: Vec<f32>, pi: bool, pmpe: bool): Vec<f32> {
+    const n = points.length / 3;
+    let freqs: Vec<f64> = []; let phases: Vec<f64> = [];
+    for (const i of range(0, 8)) {
+        freqs.push(f64(Math.roundF32(Math.pow(2.0, f64(i)) * (pi ? Math.PI : 1.0))));
+        phases.push(f64(Math.roundF32(2.0 * Math.PI * (Math.pow(8.0, 1.0 - f64(i + 1) / 8.0) + f64(i + 1) / 8.0))));
+    }
+    const CHUNKS: i64 = 16; const per = (n + CHUNKS - 1) / CHUNKS;
+    const fq = freqs; const ph = phases;
+    const chunks = Task.parallel(CHUNKS, (ch: i64): Vec<f32> => {
+        const r0 = Math.minI64(ch * per, n); const r1 = Math.minI64(r0 + per, n);
+        let out: Vec<f32> = [];
+        for (const r of range(r0, r1)) {
+            let s: Vec<f64> = []; let c: Vec<f64> = [];
+            for (const a of range(0, 3)) {
+                const x = f64(points[3 * r + a]);
+                for (const i of range(0, 8)) {
+                    const e = Math.roundF32(x * fq[i]);
+                    if (pmpe) {
+                        const q = Math.roundF32(x * Math.PI * 0.5 + ph[i]);
+                        s.push(Math.sin(e) + Math.sin(q)); c.push(Math.cos(e) + Math.cos(q));
+                    } else { s.push(Math.sin(e)); c.push(Math.cos(e)); }
+                }
+            }
+            for (const a of range(0, 3)) { out.push(points[3 * r + a]); }
+            for (const v of s) { out.push(v); }
+            for (const v of c) { out.push(v); }
+            for (const a of range(0, 3)) { out.push(normals[3 * r + a]); }
+        }
+        return out;
+    });
+    let all: Vec<f32> = []; for (const ch of chunks) { for (const v of ch) { all.push(v); } }
+    return all;
+}
+/** `k` of the points `ids` ([n, 3] values `p`) by farthest point sampling from the first (torch_cluster's fps). */
+function farthest(p: Vec<f32>, ids: Vec<i64>, k: i64): Vec<i64> {
+    let out: Vec<i64> = [ids[0]]; let d: Vec<f64> = new Array(ids.length).fill(1.0e300);
+    let at: i64 = 0;
+    while (out.length < k) {
+        let far: i64 = 0; let most = -1.0;
+        for (const j of range(0, ids.length)) {
+            let e = 0.0;
+            for (const a of range(0, 3)) { const x = f64(p[3 * ids[j] + a]) - f64(p[3 * ids[at] + a]); e += x * x; }
+            if (e < d[j]) { d[j] = e; }
+            if (d[j] > most) { most = d[j]; far = j; }
+        }
+        at = far; out.push(ids[far]);
+    }
+    return out;
+}
+/** A random draw of `k` of `n` (with repeats), from state `seed`. */
+function drawn(n: i64, k: i64, seed: mut Vec<u64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const _ of range(0, k)) { out.push(Math.minI64(i64(Sample.uniform(seed) * f64(n)), n - 1)); }
+    return out;
+}
+/** Rows `ids` of [n, w] values `v`. */
+function picked(v: Vec<f32>, w: i64, ids: Vec<i64>): Vec<f32> {
+    let out: Vec<f32> = [];
+    for (const i of ids) { for (const c of range(0, w)) { out.push(v[i * w + c]); } }
+    return out;
+}
+
+// ---- Blocks -------------------------------------------------------------------------------------------------------
+/** Attention whose linears split heads first (Tripo2's and Michelangelo's: a row's head h holds its q, k and v
+ * together): the q, k and v rows of each head gathered so the attention reads q, then k, then v. */
+type Attn = { q: Linear; kv: Linear; qkv: Linear; out: Linear; heads: i64; head: i64; cross: bool; };
+/** The rows of `parts` (each [n, in] on the host), as one weight split heads first into `split` parts a head,
+ * regrouped part by part ([split heads head, in] BF16 on the GPU). */
+function regrouped(w: Weights, parts: Vec<Tensor>, heads: i64, split: i64): Tensor {
+    const all = TensorCore.concat(parts, 0); const head = all.shape[0] / (heads * split);
+    let ids: Vec<i64> = [];
+    for (const s of range(0, split)) { for (const h of range(0, heads)) { for (const d of range(0, head)) { ids.push((h * split + s) * head + d); } } }
+    // The rows are gathered on the GPU: on the host, take runs the gather kernel interpreted (7 s of the load).
+    const some: Option<Gpu> = w.gpu;
+    return placedOn(all, some).cast(TensorCore.BF16).take(ids);
+}
+/** A row of n zeros where x is. */
+function zeros(x: Tensor, n: i64): Tensor { return placedOn(TensorCore.zeros([1, n]), x.gpu()); }
+/** Tripo2's attention `name` (to_q, to_k, to_v, to_out.0), self or cross. */
+function Weights.tripo(self: Weights, name: string, heads: i64, cross: bool): Attn throws string {
+    const q = self.host(`${name}.to_q.weight`); const k = self.host(`${name}.to_k.weight`); const v = self.host(`${name}.to_v.weight`);
+    const width = q.shape[0]; const none = Linears.linearOf(TensorCore.zeros([0]), TensorCore.zeros([0]));
+    return {
+        q: cross ? Linears.linearOf(placedOn(q, self.gpu).cast(TensorCore.BF16), TensorCore.zeros([0])) : none,
+        kv: cross ? Linears.linearOf(regrouped(self, [k, v], heads, 2), TensorCore.zeros([0])) : none,
+        qkv: cross ? none : Linears.linearOf(regrouped(self, [q, k, v], heads, 3), TensorCore.zeros([0])),
+        out: self.linear(`${name}.to_out.0`), heads: heads, head: width / heads, cross: cross
+    };
+}
+/** Michelangelo's attention `name` (c_qkv, or c_q and c_kv; c_proj). */
+function Weights.miche(self: Weights, name: string, heads: i64, cross: bool): Attn throws string {
+    const none = Linears.linearOf(TensorCore.zeros([0]), TensorCore.zeros([0]));
+    const out = self.linear(`${name}.c_proj`); const width = out.weight.shape[0];
+    return {
+        q: cross ? self.linear(`${name}.c_q`) : none,
+        kv: cross ? Linears.linearOf(regrouped(self, [self.host(`${name}.c_kv.weight`)], heads, 2), TensorCore.zeros([0])) : none,
+        qkv: cross ? none : Linears.linearOf(regrouped(self, [self.host(`${name}.c_qkv.weight`)], heads, 3), TensorCore.zeros([0])),
+        out: out, heads: heads, head: width / heads, cross: cross
+    };
+}
+/** The attention's output for rows x (normed), over `context` (normed; cross attention only), not yet computed. */
+function Attn.of(self: Attn, x: Tensor, context: Option<Tensor>): TensorLazy.Lazy {
+    if (!self.cross) {
+        const qkv = self.qkv.of(x).evalIn(TensorCore.BF16);
+        const g: Gammas = { q: qkv, k: qkv };
+        return self.out.of(attended(qkv, self.heads, self.head, g, 0, qkv));
+    }
+    return self.out.of(self.crossed(self.q.of(x).evalIn(TensorCore.BF16), self.kv.of(context!).evalIn(TensorCore.BF16)));
+}
+/** Cross attention of queries `q` ([n, width] BF16) over `kv` ([m, 2 width]: keys, then values). */
+function Attn.crossed(self: Attn, q: Tensor, kv: Tensor): Tensor {
+    const out = room(q, q.shape, TensorCore.BF16);
+    Attention.crossAttentionRows(q, kv, self.heads, self.head, out);
+    return out;
+}
+/** A pre-norm block: attention (over a context when it has one), then an MLP, each added. */
+type Block = { norm1: Norm; context: Option<Norm>; attn: Attn; norm2: Norm; mlp: Mlp; };
+function Block.of(self: Block, x: Tensor, context: Option<Tensor>): Tensor {
+    const one = TensorLazy.lazy(TensorCore.scalar(1.0)); const zero = zeros(x, x.shape[1]);
+    const c = context === undefined ? undefined : self.context!.of(context, zero, zero);
+    const h = TensorLazy.lazy(x).add(self.attn.of(self.norm1.of(x, zero, zero), c)).eval();
+    return TensorLazy.lazy(h).add(self.mlp.of(self.norm2.of(h, zero, zero))).eval();
+}
+/** Tripo2's DiTBlock `name`: self attention (norm1, attn1) or cross attention (norm2, attn2 with its norm_cross),
+ * then the feed-forward (norm3, ff: GELU). */
+function Weights.dit(self: Weights, name: string, heads: i64, cross: bool): Block throws string {
+    return {
+        norm1: self.norm(`${name}.${cross ? "norm2" : "norm1"}`, 1.0e-5),
+        context: cross ? self.norm(`${name}.attn2.norm_cross`, 1.0e-5) : undefined,
+        attn: self.tripo(`${name}.${cross ? "attn2" : "attn1"}`, heads, cross),
+        norm2: self.norm(`${name}.norm3`, 1.0e-5), mlp: self.mlpOf(`${name}.ff.net.0.proj`, `${name}.ff.net.2`, true)
+    };
+}
+/** Michelangelo's residual block `name`: ln_1 and attn (with ln_2 on the context for a cross block), then the MLP
+ * after ln_2 (ln_3 for a cross block). */
+function Weights.residual(self: Weights, name: string, heads: i64, cross: bool): Block throws string {
+    return {
+        norm1: self.norm(`${name}.ln_1`, 1.0e-5), context: cross ? self.norm(`${name}.ln_2`, 1.0e-5) : undefined,
+        attn: self.miche(`${name}.attn`, heads, cross), norm2: self.norm(`${name}.${cross ? "ln_3" : "ln_2"}`, 1.0e-5),
+        mlp: self.mlpOf(`${name}.mlp.c_fc`, `${name}.mlp.c_proj`, true)
+    };
+}
+
+// ---- The model ----------------------------------------------------------------------------------------------------
+/** A point encoder: its input linear, its blocks (the first a cross attention from chosen points to all points) and
+ * its last norm. */
+type Encoder = { input: Linear; blocks: Vec<Block>; last: Norm; };
+function Encoder.of(self: Encoder, queries: Tensor, points: Tensor): Tensor {
+    const q = self.input.of(queries).eval(); const all = self.input.of(points).eval();
+    let x = self.blocks[0].of(q, all);
+    for (const b of self.blocks.slice(1, self.blocks.length)) { x = b.of(x, undefined); }
+    const zero = zeros(x, x.shape[1]);
+    return self.last.of(x, zero, zero).cast(TensorCore.F32);
+}
+/** SkinTokens on a GPU: the mesh encoder and its projection into the language model, the language model and its
+ * engine, the VAE's condition encoder and decoder. */
+export type SkinTokens = {
+    gpu: Gpu; mesh: Encoder; project: Linear; projectNorm: Tensor; llm: Llm; engine: Engine;
+    condition: Encoder; conditionQuant: Linear; decoder: Vec<Block>; cross: Block; query: Linear; postQuant: Linear;
+    codesOut: Linear; decoderNorm: Norm; out: Linear;
+};
+/** The sequences drawn side by side, and the points each encoder sees. */
+const SEQUENCES: i64 = 10;
+const SAMPLES: i64 = 54000;
+const MESH_TOKENS: i64 = 512;
+const CONDITION_TOKENS: i64 = 384;
+const MAX_TOKENS: i64 = 2040;
+/** The language model's Hugging Face config: Qwen3-0.6B's, 896 wide, with TokenRig's vocabulary. */
+function llmConfig(layers: i64): string {
+    return `{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":896,"intermediate_size":3072,` +
+        `"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"num_hidden_layers":${layers},` +
+        `"rms_norm_eps":1e-06,"rope_theta":1000000,"vocab_size":${END + 1},"max_position_embeddings":3192,` +
+        `"tie_word_embeddings":true,"hidden_act":"silu","attention_bias":false,"torch_dtype":"bfloat16"}`;
+}
+/** SkinTokens of its TokenRig checkpoint `path` (grpo_1400.ckpt, which holds the VAE too), on `gpu`; `folder` keeps
+ * the language model's sidecars. */
+export function load(path: string, folder: string, gpu: Gpu): SkinTokens throws string {
+    const w = weights(path, gpu); const some: Option<Gpu> = gpu;
+    const v = "vae.model."; const m = "mesh_encoder.encoder.";
+    let layers: i64 = 0; while (w.has(`transformer.model.layers.${layers}.input_layernorm.weight`)) { layers += 1; }
+    let stored: Vec<Stored> = [];
+    for (const [name, s] of w.named) {
+        if (name.startsWith("transformer.")) { stored.push({ ...s, name: name.slice(12, name.length) }); }
+    }
+    const llm = LlmModel.loadWith(folder, path, Json.parse(llmConfig(layers))!, stored, some);
+    let mesh: Vec<Block> = [w.residual(`${m}cross_attn`, 8, true)];
+    for (const i of range(0, 8)) { mesh.push(w.residual(`${m}self_attn.resblocks.${i}`, 8, false)); }
+    let condition: Vec<Block> = [w.dit(`${v}cond_encoder.blocks.0`, 12, true)];
+    let i: i64 = 1; while (w.has(`${v}cond_encoder.blocks.${i}.norm1.weight`)) { condition.push(w.dit(`${v}cond_encoder.blocks.${i}`, 12, false)); i += 1; }
+    let decoder: Vec<Block> = []; i = 0;
+    while (w.has(`${v}decoder.blocks.${i}.norm1.weight`)) { decoder.push(w.dit(`${v}decoder.blocks.${i}`, 12, false)); i += 1; }
+    return {
+        gpu: gpu, mesh: { input: w.linear(`${m}input_proj`), blocks: mesh, last: w.norm(`${m}ln_post`, 1.0e-5) },
+        project: w.linear("output_proj.0"), projectNorm: w.at("output_proj.1.weight", false), llm: llm,
+        engine: llm.engine({ slots: SEQUENCES, drafts: 0, prefix: false, context: 3192, whole: true }),
+        condition: { input: w.linear(`${v}cond_encoder.proj_in`), blocks: condition, last: w.norm(`${v}cond_encoder.norm_out`, 1.0e-5) },
+        conditionQuant: w.linear(`${v}cond_quant`), decoder: decoder, cross: w.dit(`${v}decoder.blocks.${i}`, 12, true),
+        query: w.linear(`${v}decoder.proj_query`), postQuant: w.linear(`${v}post_quant`), codesOut: w.linear(`${v}FSQ.project_out`),
+        decoderNorm: w.norm(`${v}decoder.norm_out`, 1.0e-5), out: w.linear(`${v}decoder.proj_out`)
+    };
+}
+/** The engine's work buffers and KV pool leave the card; the weights go with the last reference. */
+export function SkinTokens.close(self: mut SkinTokens): void { self.engine.close(); }
+/** The rig of the mesh `positions` (x, y, z, y up) and `triangles`, drawn from `seed`. */
+export function SkinTokens.rig(self: mut SkinTokens, positions: Vec<f32>, triangles: Vec<i64>, seed: u64): Rigged throws string {
+    const gpu = self.gpu; const some: Option<Gpu> = gpu; const n = positions.length / 3;
+    // The mesh in TokenRig's frame: z up ((x, y, z) -> (x, -z, y)), its box's longest side 2 around 0.
+    let low = [1.0e30, 1.0e30, 1.0e30]; let high = [-1.0e30, -1.0e30, -1.0e30];
+    let z: Vec<f32> = new Array(3 * n).fill(0.0);
+    for (const i of range(0, n)) {
+        z[3 * i] = positions[3 * i]; z[3 * i + 1] = -f64(positions[3 * i + 2]); z[3 * i + 2] = positions[3 * i + 1];
+        for (const a of range(0, 3)) { low[a] = Math.min(low[a], f64(z[3 * i + a])); high[a] = Math.max(high[a], f64(z[3 * i + a])); }
+    }
+    const side = Math.max(Math.max(high[0] - low[0], high[1] - low[1]), high[2] - low[2]);
+    let center: Vec<f64> = []; for (const a of range(0, 3)) { center.push((low[a] + high[a]) / 2.0); }
+    for (const i of range(0, n)) { for (const a of range(0, 3)) { z[3 * i + a] = (f64(z[3 * i + a]) - center[a]) / side * 2.0; } }
+    let state: Vec<u64> = [seed ^ 0x9E3779B97F4A7C15u | 1u];
+    const s = surface(z, triangles, SAMPLES, state);
+    // The two encoders' inputs.
+    const all = placedOn(TensorCore.fromData([SAMPLES, 54], embedded(s.points, s.normals, false, false)), some).cast(TensorCore.BF16);
+    const meshIds = farthest(s.points, drawn(SAMPLES, 4 * MESH_TOKENS, state), MESH_TOKENS);
+    const meshQ = placedOn(TensorCore.fromData([MESH_TOKENS, 54],
+        embedded(picked(s.points, 3, meshIds), picked(s.normals, 3, meshIds), false, false)), some).cast(TensorCore.BF16);
+    const latents = self.mesh.of(meshQ, all);
+    const prefix = Rows.rmsNorm(self.project.of(latents.cast(TensorCore.BF16)).eval(), self.projectNorm, 1.0e-6)[0];
+    const pmpe = placedOn(TensorCore.fromData([SAMPLES, 54], embedded(s.points, s.normals, true, true)), some).cast(TensorCore.BF16);
+    const condIds = farthest(s.points, drawn(SAMPLES, 4 * CONDITION_TOKENS, state), CONDITION_TOKENS);
+    const condQ = placedOn(TensorCore.fromData([CONDITION_TOKENS, 54],
+        embedded(picked(s.points, 3, condIds), picked(s.normals, 3, condIds), true, true)), some).cast(TensorCore.BF16);
+    const cond = self.conditionQuant.of(self.condition.of(condQ, pmpe).cast(TensorCore.BF16)).eval();
+    // The skeleton and the codes.
+    const writing = Profile.begin("skintokens write");
+    const best = self.written(prefix.flat(), state);
+    writing.finish(best.length, 0, n);
+    const bones = bonesOf(best);
+    const joints = bones.parents.length;
+    if (joints === 0) { throw "SkinTokens made no skeleton for this mesh"; }
+    let codes: Vec<i64> = []; for (const t of best) { if (t >= CODES) { codes.push(t - CODES); } }
+    // The skin at the vertices, with their normals.
+    const normals = normalsOf(z, triangles);
+    const queries = placedOn(TensorCore.fromData([n, 54], embedded(z, normals, true, true)), some).cast(TensorCore.BF16);
+    const going = Profile.begin("skintokens along");
+    const along = alongSurface(z, triangles, bones.heads, bones.parents, joints);
+    going.finish(n, 0, joints);
+    const skinning = Profile.begin("skintokens skin");
+    const skin = self.skin(codes, cond, queries, joints, along);
+    skinning.finish(n, 0, joints);
+    // Back to the mesh's frame: (x, y, z) z up -> (x, z, -y), its scale and center.
+    let heads: Vec<f64> = []; let names: Vec<string> = [];
+    for (const j of range(0, joints)) {
+        let p: Vec<f64> = [];
+        for (const a of range(0, 3)) { p.push(bones.heads[3 * j + a] * side / 2.0 + center[a]); }
+        heads.push(p[0]); heads.push(p[2]); heads.push(-p[1]); names.push(bones.names[j]);
+    }
+    return { skeleton: { names: names, parents: bones.parents, heads: heads }, joints: skin.joints, weights: skin.weights };
+}
+/** Points on the surface ([count, 3]: a triangle by its area, a point in it uniformly) and their triangles' normals. */
+type Surface = { points: Vec<f32>; normals: Vec<f32>; };
+function surface(p: Vec<f32>, triangles: Vec<i64>, count: i64, state: mut Vec<u64>): Surface {
+    const t = triangles.length / 3; let areas: Vec<f64> = []; let sum = 0.0; let ns: Vec<f64> = [];
+    for (const i of range(0, t)) {
+        const a = triangles[3 * i]; const b = triangles[3 * i + 1]; const c = triangles[3 * i + 2];
+        let u: Vec<f64> = []; let v: Vec<f64> = [];
+        for (const k of range(0, 3)) { u.push(f64(p[3 * b + k]) - f64(p[3 * a + k])); v.push(f64(p[3 * c + k]) - f64(p[3 * a + k])); }
+        const nx = u[1] * v[2] - u[2] * v[1]; const ny = u[2] * v[0] - u[0] * v[2]; const nz = u[0] * v[1] - u[1] * v[0];
+        const l = sqrt(nx * nx + ny * ny + nz * nz);
+        sum += l / 2.0; areas.push(sum);
+        const d = Math.max(l, 1.0e-12); ns.push(nx / d); ns.push(ny / d); ns.push(nz / d);
+    }
+    let points: Vec<f32> = []; let normals: Vec<f32> = [];
+    for (const _ of range(0, count)) {
+        const target = Sample.uniform(state) * sum;
+        let lo: i64 = 0; let hi = t - 1;
+        while (lo < hi) { const mid = (lo + hi) / 2; if (areas[mid] < target) { lo = mid + 1; } else { hi = mid; } }
+        let r1 = Sample.uniform(state); let r2 = Sample.uniform(state);
+        if (r1 + r2 > 1.0) { r1 = 1.0 - r1; r2 = 1.0 - r2; }
+        const a = triangles[3 * lo]; const b = triangles[3 * lo + 1]; const c = triangles[3 * lo + 2];
+        for (const k of range(0, 3)) {
+            points.push(f64(p[3 * a + k]) + r1 * (f64(p[3 * b + k]) - f64(p[3 * a + k])) + r2 * (f64(p[3 * c + k]) - f64(p[3 * a + k])));
+        }
+        for (const k of range(0, 3)) { normals.push(ns[3 * lo + k]); }
+    }
+    return { points: points, normals: normals };
+}
+/** A beam search's next candidate: the beam it extends, its token and the sequence's log probability with it. */
+type Candidate = { beam: i64; token: i64; score: f64; };
+/** The best sequence after the mesh's latents (`prefix`, MESH_TOKENS rows of the model's width) and the start (bos,
+ * articulation), by HF's beam sampling of SEQUENCES beams: each beam's log probabilities under the grammar and the
+ * repetition penalty (2), its top 5 tokens and the top 0.95 of their probability, 2 SEQUENCES candidates drawn
+ * without replacement over all beams, the best SEQUENCES kept. A whole sequence scores its log probability over its
+ * length. One beam a slot. A beam's first child keeps its slot, with nothing copied; Engine.reorder copies the
+ * parent's keys and values to its other children's slots. */
+function SkinTokens.written(self: mut SkinTokens, prefix: Vec<f32>, state: mut Vec<u64>): Vec<i64> throws string {
+    const start = MESH_TOKENS + 2;
+    let tokens: Vec<i64> = []; let visual: Sample.Visual = { rows: [], embeds: prefix, deep: [], grid: [] };
+    for (const i of range(0, start)) {
+        if (i < MESH_TOKENS) { visual.rows.push(i); }
+        tokens.push(i < MESH_TOKENS ? PAD : i === MESH_TOKENS ? BOS : ARTICULATION);
+        visual.grid.push(i); visual.grid.push(i); visual.grid.push(i);
+    }
+    for (const s of range(0, SEQUENCES)) { self.engine.reset(s); }
+    // The beams all start alike: one beam, in slot 0.
+    let logits = self.engine.step(tokens, new Array(start).fill(0), [start - 1], [], visual);
+    let beams: Vec<Written> = [{ node: -1, codes: 0, state: PART_OR_JOINT, joints: 0, branch: false, logp: 0.0, done: false }];
+    // Each beam's slot.
+    let where: Vec<i64> = [0];
+    let finished: Vec<Written> = [];
+    const vocab = END + 1;
+    let trail: Trail = { token: [], parent: [] };
+    // The tokens one beam has written (1), set from its trail before its row and cleared after.
+    let seen: bytes = new Array(vocab).fill(0u);
+    for (const _ of range(0, MAX_TOKENS)) {
+        let candidates: Vec<Candidate> = [];
+        for (const b of range(0, beams.length)) {
+            const ranges = allowed(beams[b]); const at = b * vocab; const total = Sample.logSum(logits, at, vocab);
+            let at0 = beams[b].node; while (at0 >= 0) { seen[trail.token[at0]] = 1u; at0 = trail.parent[at0]; }
+            // The 5 best by log probability, those already written penalized (HF's repetition penalty on log
+            // probabilities), kept in order as one pass finds them.
+            let row: Vec<Candidate> = [];
+            for (let k: i64 = 0; k < ranges.length; k += 2) {
+                for (const t of range(ranges[k], ranges[k + 1])) {
+                    const lp = f64(logits[at + t]) - total; const v = beams[b].logp + (seen[t] !== 0u ? lp * 2.0 : lp);
+                    if (row.length === 5 && v <= row[4].score) { continue; }
+                    let i = Math.minI64(row.length, 4);
+                    if (row.length < 5) { row.push({ beam: b, token: t, score: v }); }
+                    while (i > 0 && row[i - 1].score < v) { row[i] = row[i - 1]; i -= 1; }
+                    row[i] = { beam: b, token: t, score: v };
+                }
+            }
+            at0 = beams[b].node; while (at0 >= 0) { seen[trail.token[at0]] = 0u; at0 = trail.parent[at0]; }
+            let z = 0.0; for (const c of row) { z += Math.exp(c.score - row[0].score); }
+            let mass = 0.0;
+            for (const c of row) {
+                if (mass >= 0.95) { break; }
+                candidates.push(c); mass += Math.exp(c.score - row[0].score) / z;
+            }
+        }
+        // 2 SEQUENCES drawn without replacement, by probability (the Gumbel top-k), then best first.
+        let keyed: Vec<Candidate> = [];
+        for (const c of candidates) {
+            const u = Math.max(Sample.uniform(state), 1.0e-300);
+            keyed.push({ beam: c.beam, token: c.token, score: c.score - Math.log(-Math.log(u)) });
+        }
+        keyed = keyed.toSorted((x, y) => x.score > y.score).slice(0, Math.minI64(2 * SEQUENCES, keyed.length));
+        let drawn: Vec<Candidate> = [];
+        for (const k of keyed) {
+            for (const c of candidates) { if (c.beam === k.beam && c.token === k.token) { drawn.push(c); break; } }
+        }
+        drawn = drawn.toSorted((x, y) => x.score > y.score);
+        let next: Vec<Written> = []; let parents: Vec<i64> = []; let feed: Vec<i64> = [];
+        for (const r of range(0, drawn.length)) {
+            const c = drawn[r]; let w = beams[c.beam].after(c.token, trail); w.logp = c.score;
+            if (w.done) { if (r < SEQUENCES) { finished.push(w); } continue; }
+            if (next.length < SEQUENCES) { next.push(w); parents.push(c.beam); feed.push(c.token); }
+        }
+        if (finished.length >= SEQUENCES || next.length === 0) { break; }
+        // The slots: a parent's first child takes its slot, the others the slots that no first child took.
+        let slots: Vec<i64> = new Array(next.length).fill(-1); let taken: Vec<bool> = new Array(SEQUENCES).fill(false);
+        let from: Vec<i64> = []; let rows: Vec<i64> = [];
+        for (const i of range(0, next.length)) {
+            from.push(where[parents[i]]); rows.push(i);
+            if (!taken[from[i]]) { slots[i] = from[i]; taken[from[i]] = true; }
+        }
+        let free: i64 = 0;
+        for (const i of range(0, next.length)) {
+            if (slots[i] >= 0) { continue; }
+            while (taken[free]) { free += 1; }
+            slots[i] = free; taken[free] = true;
+        }
+        self.engine.reorder(from, slots);
+        for (const s of where) { if (!taken[s]) { self.engine.reset(s); } }
+        beams = next; where = slots;
+        logits = self.engine.step(feed, slots, rows);
+    }
+    for (const s of range(0, SEQUENCES)) { self.engine.reset(s); }
+    let best: i64 = -1; let score = -1.0e300;
+    for (const i of range(0, finished.length)) {
+        let length: i64 = 0; let at = finished[i].node; while (at >= 0) { length += 1; at = trail.parent[at]; }
+        const v = finished[i].logp / f64(Math.maxI64(length, 1));
+        if (v > score) { score = v; best = i; }
+    }
+    if (best < 0) { throw "SkinTokens wrote no whole skeleton"; }
+    return tokensOf(trail, finished[best]);
+}
+/** How far from `from` along the unit `way` the surface (`p`, `tri`) is first met (0: never; Moller-Trumbore). */
+function leaves(p: Vec<f64>, tri: Vec<i64>, from: Vec<f64>, way: Vec<f64>): f64 {
+    let best = 1.0e300;
+    for (let t: i64 = 0; t < tri.length; t += 3) {
+        const a = 3 * tri[t]; const b = 3 * tri[t + 1]; const c = 3 * tri[t + 2];
+        const e = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]]; const f = [p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]];
+        const h = [way[1] * f[2] - way[2] * f[1], way[2] * f[0] - way[0] * f[2], way[0] * f[1] - way[1] * f[0]];
+        const det = e[0] * h[0] + e[1] * h[1] + e[2] * h[2]; if (Math.abs(det) < 1.0e-12) { continue; }
+        const s = [from[0] - p[a], from[1] - p[a + 1], from[2] - p[a + 2]];
+        const u = (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]) / det; if (u < 0.0 || u > 1.0) { continue; }
+        const q = [s[1] * e[2] - s[2] * e[1], s[2] * e[0] - s[0] * e[2], s[0] * e[1] - s[1] * e[0]];
+        const v = (way[0] * q[0] + way[1] * q[1] + way[2] * q[2]) / det; if (v < 0.0 || u + v > 1.0) { continue; }
+        const d = (f[0] * q[0] + f[1] * q[1] + f[2] * q[2]) / det; if (d > 1.0e-9 && d < best) { best = d; }
+    }
+    return best < 1.0e299 ? best : 0.0;
+}
+/** Each joint's weight at each vertex by the way along the surface (SkinTokens' skin post-process,
+ * src/data/vertex_group.voxel_skin with its skeleton's PARENTS): d, the length of the shortest way along the mesh's
+ * edges from the bone (a joint with one child: 11 points from it to the child, as voxel_skin divides it; a joint with
+ * none: 11 points from it on along its parent's way to where that way leaves the surface, beyond voxel_skin, which
+ * keeps the joint alone: a cartoon's head as big as its body lay nearer the arms' points along the surface than its
+ * own point at the neck, and its face moved with an arm; another: the joint), gives (1 / ((1 - a) d + a d^2))^2 with
+ * a = 0.5, over the joints' sum. A vertex no joint reaches takes its 3
+ * nearest joints' straight distances, the rest the longest way found. (Its voxel lattice links no node there, as it is
+ * given as cell numbers, not places: the mesh's edges carry the way.) Beyond voxel_skin, a bone more than a quarter
+ * farther along the surface than the vertex's nearest bone (and 0.02 more) gives it nothing: a held sword's blade
+ * moves with the bones about its grip (the hands and the arms that hold it, which vok/retarget moves as one),
+ * not with the body's, while joints still blend. Z, HEADS: places in TokenRig's frame. Joint-major, J x N. */
+function alongSurface(z: Vec<f32>, triangles: Vec<i64>, heads: Vec<f64>, parents: Vec<i64>, joints: i64): Vec<f32> {
+    const n = z.length / 3;
+    let places: Vec<f64> = []; for (const v of z) { places.push(f64(v)); }
+    const edges = Rigging.edgesOf(places, triangles);
+    // Each bone's points: a joint with one child, 11 from it to the child; another, the joint.
+    let children: Vec<i64> = new Array(joints).fill(0); let child: Vec<i64> = new Array(joints).fill(-1);
+    for (const j of range(0, joints)) { if (parents[j] >= 0) { children[parents[j]] += 1; child[parents[j]] = j; } }
+    let points: Vec<Vec<f64>> = [];
+    for (const j of range(0, joints)) {
+        let ps: Vec<f64> = []; let end = heads.slice(3 * j, 3 * j + 3);
+        if (children[j] === 1) { end = heads.slice(3 * child[j], 3 * child[j] + 3); }
+        else if (children[j] === 0 && parents[j] >= 0) {
+            const p = parents[j]; let way = [0, 1, 2].map((a: i64): f64 => heads[3 * j + a] - heads[3 * p + a]);
+            const l = Math.sqrt(way[0] * way[0] + way[1] * way[1] + way[2] * way[2]);
+            if (l > 0.0) { way = way.map((x: f64): f64 => x / l); const t = leaves(places, triangles, end, way); end = [0, 1, 2].map((a: i64): f64 => end[a] + t * way[a]); }
+        }
+        const steps = end[0] === heads[3 * j] && end[1] === heads[3 * j + 1] && end[2] === heads[3 * j + 2] ? 0 : 10;
+        for (const k of range(0, steps + 1)) {
+            const t = steps === 0 ? 0.0 : f64(k) / f64(steps);
+            for (const a of range(0, 3)) { ps.push(heads[3 * j + a] * (1.0 - t) + end[a] * t); }
+        }
+        points.push(ps);
+    }
+    // The shortest ways from each bone's points, a bone each in parallel (Dijkstra from all its points at once).
+    const at = places; const graph = edges; const bonePoints = points;
+    const ways = Task.parallel(joints, (j: i64): Vec<f64> => {
+        const ps = bonePoints[j]; let sources: Vec<i64> = [];
+        for (const k of range(0, ps.length / 3)) {
+            let best: i64 = 0; let bd = 1.0e300;
+            for (const i of range(0, n)) {
+                const dx = at[3 * i] - ps[3 * k]; const dy = at[3 * i + 1] - ps[3 * k + 1]; const dz = at[3 * i + 2] - ps[3 * k + 2];
+                const e = dx * dx + dy * dy + dz * dz; if (e < bd) { bd = e; best = i; }
+            }
+            sources.push(best);
+        }
+        return Rigging.walked(at, graph, sources).distance.map((d: f64): f64 => d < 0.0 ? 1.0e300 : d);
+    });
+    let longest = 0.0;
+    for (const d of ways) { for (const x of d) { if (x < 1.0e299 && x > longest) { longest = x; } } }
+    let out: Vec<f32> = new Array(joints * n).fill(0.0);
+    for (const i of range(0, n)) {
+        let reached = false;
+        for (const j of range(0, joints)) { if (ways[j][i] < 1.0e299) { reached = true; break; } }
+        // Unreached: the 3 nearest joints at their straight distances.
+        let near: Vec<i64> = []; let nd: Vec<f64> = [];
+        if (!reached) {
+            for (const j of range(0, joints)) {
+                const dx = f64(z[3 * i]) - heads[3 * j]; const dy = f64(z[3 * i + 1]) - heads[3 * j + 1]; const dz = f64(z[3 * i + 2]) - heads[3 * j + 2];
+                const d = Math.sqrt(dx * dx + dy * dy + dz * dz); let k = nd.length;
+                while (k > 0 && nd[k - 1] > d) { k -= 1; }
+                if (k < 3) { near.splice(k, 0, j); nd.splice(k, 0, d); if (near.length > 3) { near.pop(); nd.pop(); } }
+            }
+        }
+        let ds: Vec<f64> = [];
+        for (const j of range(0, joints)) {
+            let d = ways[j][i] < 1.0e299 ? ways[j][i] : longest;
+            const k = near.indexOf(j); if (k >= 0) { d = nd[k]; }
+            ds.push(d);
+        }
+        let nearest = 1.0e300; for (const d of ds) { nearest = Math.min(nearest, d); }
+        let sum = 0.0;
+        for (const j of range(0, joints)) {
+            let d = ds[j];
+            if (d > 1.25 * nearest + 0.02) { out[j * n + i] = 0.0; continue; }
+            d = Math.max(d, 1.0e-6);
+            const s = 1.0 / (0.5 * d + 0.5 * d * d); out[j * n + i] = s * s; sum += s * s;
+        }
+        for (const j of range(0, joints)) { out[j * n + i] = f64(out[j * n + i]) / sum; }
+    }
+    return out;
+}
+/** The 4 strongest joints of each query (a vertex) and their weights summing to 1, from the VAE's decoder: each
+ * joint's 4 codes (FSQ: 5 digits of 8, each (d - 4) / 4, through project_out) beside the condition's tokens,
+ * through the decoder's self attention, then the vertices' queries' cross attention, its sigmoid a weight, times
+ * the joint's weight along the surface (ALONG, `alongSurface`). */
+function SkinTokens.skin(self: SkinTokens, codes: Vec<i64>, cond: Tensor, queries: Tensor, joints: i64, along: Vec<f32>): Rigging.Weights {
+    const some: Option<Gpu> = self.gpu; const n = queries.shape[0];
+    let digits: Vec<f32> = [];
+    for (const c of codes) { let x = c; for (const _ of range(0, 5)) { digits.push(f64(x % 8 - 4) / 4.0); x = x / 8; } }
+    const z = self.codesOut.of(placedOn(TensorCore.fromData([codes.length, 5], digits), some).cast(TensorCore.BF16)).eval();
+    const q = self.query.of(queries).eval();
+    let all: Vec<f32> = new Array(joints * n).fill(0.0);
+    for (const j of range(0, joints)) {
+        const tokens = TensorCore.concat([z.rows(j * PER_JOINT, (j + 1) * PER_JOINT), cond.cast(TensorCore.F32)], 0);
+        let h = self.postQuant.of(tokens.cast(TensorCore.BF16)).eval();
+        for (const b of self.decoder) { h = b.of(h, undefined); }
+        const l = self.cross.of(q, h);
+        const zero = zeros(l, l.shape[1]);
+        const w = TensorLazy.lazy(self.out.of(self.decoderNorm.of(l, zero, zero)).eval()).sigmoid().eval().host().flat();
+        for (const i of range(0, n)) { all[j * n + i] = Math.roundF32(f64(w[i]) * f64(along[j * n + i])); }
+    }
+    let ids: Vec<i64> = []; for (const j of range(0, joints)) { ids.push(j); }
+    const CHUNKS: i64 = 16; const per = (n + CHUNKS - 1) / CHUNKS;
+    const flat = all; const jids = ids;
+    const chunks = Task.parallel(CHUNKS, (ch: i64): Rigging.Weights => {
+        const i0 = Math.minI64(ch * per, n); const i1 = Math.minI64(i0 + per, n);
+        let js: Vec<i64> = []; let ws: Vec<f32> = []; let row: Vec<f64> = new Array(joints).fill(0.0);
+        for (const i of range(i0, i1)) {
+            for (const j of range(0, joints)) { row[j] = f64(flat[j * n + i]); }
+            const k = Rigging.kept(jids, row, 4);
+            for (const e of range(0, 4)) { js.push(k.joints[e]); ws.push(k.weights[e]); }
+        }
+        return { joints: js, weights: ws };
+    });
+    let js: Vec<i64> = []; let ws: Vec<f32> = [];
+    for (const ch of chunks) { for (const v of ch.joints) { js.push(v); } for (const v of ch.weights) { ws.push(v); } }
+    return { joints: js, weights: ws };
+}

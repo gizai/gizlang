@@ -1,0 +1,1271 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/omnivoice/model: k2-fsa's OmniVoice, text to speech in more than 600 languages, as its reference package and giz's
+// worker run it: a voice from a short recording and its text (a clone), or from a few attributes (a design).
+//
+// The model is Qwen3 0.6B as a bidirectional transformer over [text tokens | reference codes | target codes] of the
+// Higgs codec (@vok/ai/models/omnivoice/higgs: 8 codes of 1025 values, 1024 the mask, 25 frames a second). Decoding starts with every
+// target code masked and unmasks a scheduled number of them each of 32 steps: the ones the model is most sure of, by
+// classifier-free guidance against the target rows alone, less a penalty for the later codebooks, plus Gumbel noise.
+// The blocks are @vok/ai/parts/dit's Block (its modulation still: no shift, no scale, gate 1), the key and value heads
+// repeated to the query heads when they load.
+import * as Math from "vok/math";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Unicode from "vok/unicode";
+import * as Http from "vok/http";
+import * as Tls from "vok/tls";
+import * as W from "@vok/ai/netops/worker";
+import {base64Decode} from "vok/text";
+import {mt19937, Mt19937} from "vok/random";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as G from "@vok/hw/gpu";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Flow from "../../parts/flow.vok";
+import {Tensor} from "../../tensor/core.vok";
+
+import * as Dit from "../../parts/dit.vok";
+import {Block} from "../../parts/dit.vok";
+import * as Tok from "../../tokenizer.vok";
+import {Tokenizer} from "../../tokenizer.vok";
+import * as H from "./higgs.vok";
+import * as Decode from "../../video/decode.vok";
+import * as Wav from "../../video/wav.vok";
+import * as WavFile from "vok/wav";
+import * as Hosting from "../../host.vok";
+import * as Speech from "../../tasks/speech.vok";
+import * as Weights from "../../weights.vok";
+import {frequencies} from "../../netops/positions.vok";
+
+/** The samples a second of the speech. */
+export const RATE: i64 = 24000;
+/** The frames of codes a second. */
+const FRAMES: i64 = 25;
+const CODEBOOKS: i64 = 8;
+/** The values of a code in the model: the codec's 1024 and the mask. */
+const VOCAB: i64 = 1025;
+const MASK: i64 = 1024;
+const HIDDEN: i64 = 1024;
+const LAYERS: i64 = 28;
+const HEADS: i64 = 16;
+const KV_HEADS: i64 = 8;
+const HEAD: i64 = 128;
+const FFN: i64 = 3072;
+const EPS = 1.0e-6;
+
+/** The model on a GPU: its blocks, final norm, audio embeddings and heads (F32), the text embeddings where they are
+ * stored (a request reads its rows), the tokenizer and the codec. */
+export type OmniVoice = {
+    gpu: Gpu; arch: Dit.Arch; blocks: Vec<Block>; norm: Tensor; audio: Tensor; heads: Tensor; embed: Stored;
+    tokenizer: Tokenizer; codec: H.Higgs; still: Dit.Modulation; zero: Tensor; inverse: Vec<f32>;
+};
+
+function archOf(): Dit.Arch {
+    return { family: "qwen3", hidden: HIDDEN, layers: LAYERS, refiner: 0, heads: HEADS, head: HEAD, ffn: FFN, latents: 0,
+        audio: 0, patch: [], textDim: 0, freqDim: 0, timeHidden: 0, timeDim: 0, eps: EPS, qkEps: EPS, finalEps: EPS };
+}
+/** The key or value rows of a layer ([KV_HEADS head, in]) for each query head: query head h reads kv head h / 2. */
+function repeatedHeads(t: Tensor): Tensor {
+    const width = t.shape[1]; const size = HEAD * width;
+    let data: Vec<f32> = [];
+    const tFlat = t.flat();
+    for (const h of range(0, HEADS)) {
+        const from = h / (HEADS / KV_HEADS) * size;
+        for (const e of range(from, from + size)) { data.push(tFlat[e]); }
+    }
+    return TensorCore.fromData([HEADS * HEAD, width], data);
+}
+/** OmniVoice of the folder `folder` (k2-fsa/OmniVoice: model.safetensors, tokenizer.json and audio_tokenizer/) on
+ * `gpu`. */
+export function load(folder: string, gpu: Gpu): OmniVoice throws string {
+    const all = Safetensors.storedIn(`${folder}/model.safetensors`);
+    const named = Safetensors.byName(all);
+    const read = (name: string): Tensor throws string => Weights.hostAt(named, name);
+    const linear = (t: Tensor): Tensor => t.on(gpu).cast(TensorCore.BF16);
+    let blocks: Vec<Block> = [];
+    for (const i of range(0, LAYERS)) {
+        const p = `llm.layers.${i}.`;
+        const qkv = TensorCore.concat([read(
+            `${p}self_attn.q_proj.weight`
+        ), repeatedHeads(
+            read(`${p}self_attn.k_proj.weight`)
+        ),
+            repeatedHeads(read(`${p}self_attn.v_proj.weight`))], 0);
+        const up = Dit.gluRows(
+            TensorCore.concat([read(`${p}mlp.gate_proj.weight`), read(`${p}mlp.up_proj.weight`)], 0)
+        );
+        blocks.push(Dit.blockOf([linear(qkv), linear(read(`${p}self_attn.o_proj.weight`)), linear(up),
+            linear(read(`${p}mlp.down_proj.weight`)), (read(`${p}input_layernorm.weight`)).on(gpu),
+            (read(`${p}post_attention_layernorm.weight`)).on(gpu),
+            (read(`${p}self_attn.q_norm.weight`)).on(gpu),
+            (read(`${p}self_attn.k_norm.weight`)).on(gpu)]));
+    }
+    // Qwen3's rotary frequencies (theta 1e6) over a head's halves, the HeadPrep layout.
+    let inverse: Vec<f32> = [];
+    for (const f of frequencies(1.0e6, HEAD)) { inverse.push(Math.roundF32(f)); }
+    const zero = TensorCore.zeros([1, HIDDEN]).on(gpu); const one = TensorCore.ones([1, HIDDEN]).on(gpu);
+    let text: bytes = b"";
+    text = sys.readFile(`${folder}/tokenizer.json`);
+    return { gpu: gpu, arch: archOf(), blocks: blocks, norm: (read("llm.norm.weight")).on(gpu),
+        audio: (read("audio_embeddings.weight")).on(gpu), heads: (read("audio_heads.weight")).on(gpu),
+        embed: Safetensors.found(named, "llm.embed_tokens.weight"), tokenizer: Tok.parse(string(text)),
+        codec: H.load(`${folder}/audio_tokenizer/model.safetensors`, gpu),
+        still: { attn: [zero, zero, one], mlp: [zero, zero, one] }, zero: zero, inverse: inverse };
+}
+
+// ---- The transformer ----------------------------------------------------------------------------------------------
+/** The rows of text tokens `ids` (their embeddings, read from the file) on the GPU. */
+function OmniVoice.textRows(self: OmniVoice, ids: Vec<i64>): Tensor throws string {
+    let data: Vec<f32> = [];
+    for (const id of ids) { for (const v of self.embed.read(id * HIDDEN, HIDDEN)) { data.push(v); } }
+    return TensorCore.fromData([ids.length, HIDDEN], data).on(self.gpu);
+}
+/** The rows of frames [from, to) of `codes` (CODEBOOKS rows): the sum of each frame's 8 code embeddings. */
+function OmniVoice.audioRows(self: OmniVoice, codes: Vec<Vec<i64>>, from: i64, to: i64): Tensor {
+    let ids: Vec<i64> = []; let frames: Vec<i64> = [];
+    for (const t of range(from, to)) {
+        for (const c of range(0, CODEBOOKS)) { ids.push(codes[c][t] + c * VOCAB); frames.push(t - from); }
+    }
+    return self.audio.take(ids).addRows(frames, to - from);
+}
+/** The positions 0 to n - 1 of a sequence of n rows, all attending to all. */
+function OmniVoice.sequence(self: OmniVoice, n: i64): Dit.Sequence {
+    let positions: Vec<f64> = []; for (const i of range(0, n)) { positions.push(f64(i)); }
+    return Dit.sequence(positions, new Array(n).fill(0), self.inverse, self.gpu, true);
+}
+/** The audio logits ([n - from, CODEBOOKS VOCAB] F32) of rows from on of x ([n, HIDDEN] F32, changed). */
+function OmniVoice.logits(self: OmniVoice, x: Tensor, s: Dit.Sequence, from: i64): Tensor {
+    let h = x;
+    for (const b of self.blocks) { h = b.forward(self.arch, h, self.still, s); }
+    const n = h.shape[0];
+    const y = Linears.modulatedNorm(h.rows(from, n), self.norm, self.zero, self.zero, s.map.rows(from, n), EPS);
+    return TensorCore.matmulT(y.cast(TensorCore.F32), false, self.heads, true);
+}
+/** The most rows warm() prepares: a 30 s file's frames with a 10 s voice and its text. */
+const WARM_ROWS: i64 = 1536;
+/** Tunes the products of every row count a request can have before the first one (one pass and one codec decode
+ * for each of @vok/ai/tensor's tuning steps up to `most` rows). Its host (@vok/ai/host) loads the tunings before it,
+ * and keeps them and gives the pool back after it. Without it each new text length measured every product plan,
+ * 150 ms more for its request. */
+export function OmniVoice.warm(self: OmniVoice, most: i64): void throws string {
+    let n: i64 = 1;
+    while (n <= most) {
+        // Each step's top and the row before it: the same step, the products' copies of the other width (m % 8).
+        for (const rows of n > 16 ? [n - 1, n] : [n]) {
+            // Random rows and codes: products of zeros run faster and would choose other plans.
+            self.logits(
+                TensorRandom.normal(TensorRandom.key(u64(rows)), [rows, HIDDEN]).on(self.gpu),
+                self.sequence(rows),
+                0
+            );
+            let codes: Vec<Vec<i64>> = [];
+            for (const c of range(0, CODEBOOKS)) {
+                let row: Vec<i64> = []; for (const t of range(0, rows)) { row.push((t * 7919 + c * 104729) % MASK); }
+                codes.push(row);
+            }
+            self.codec.decode(codes);
+        }
+        // The next tuning step: one row at a time to 16, then an eighth of the octave.
+        let g: i64 = 1; while (g * 16 <= n) { g = g * 2; }
+        n += g;
+    }
+    // One 3 s reference: the codec's encoder builds its kernels here, else the first clone takes 4 s more.
+    self.codec.encode(TensorRandom.normal(TensorRandom.key(7u), [3 * RATE]).flat());
+}
+/** Each row's (frame t, codebook c: row t CODEBOOKS + c) prediction and score under guidance g: z = (1 + g) log p_c -
+ * g log p_u, the code of the largest z below the mask and its log-softmax over all VOCAB values. 1 + g and g are
+ * arguments (F32 bits): a kernel a guidance value was a compile for each value a client sent. */
+function scoreKernel(): Kernel {
+    let k = K.kernel("omnivoiceScore", 256);
+    const out = k.buffer("out", K.E_F32); const c = k.buffer("c", K.E_F32); const u = k.buffer("u", K.E_F32);
+    const rows = k.scalar("rows");
+    const more = k.bits(K.F32, k.to(K.I32, k.scalar("more"))); const g = k.bits(K.F32, k.to(K.I32, k.scalar("g")));
+    const r = k.global();
+    k.when(k.lt(r, rows));
+    const base = k.mul(r, k.long(VOCAB));
+    const low = k.float(-3.0e38);
+    const mc = k.variable(low); const mu = k.variable(low);
+    const v1 = k.repeat(k.long(0), k.long(VOCAB), k.long(1));
+    k.set(mc, k.max(k.get(mc), k.load(c, k.add(base, v1)))); k.set(mu, k.max(k.get(mu), k.load(u, k.add(base, v1))));
+    k.next();
+    const sc = k.variable(k.float(0.0)); const su = k.variable(k.float(0.0));
+    const v2 = k.repeat(k.long(0), k.long(VOCAB), k.long(1));
+    k.set(sc, k.add(k.get(sc), k.exp(k.sub(k.load(c, k.add(base, v2)), k.get(mc)))));
+    k.set(su, k.add(k.get(su), k.exp(k.sub(k.load(u, k.add(base, v2)), k.get(mu)))));
+    k.next();
+    const lc = k.add(k.get(mc), k.log(k.get(sc))); const lu = k.add(k.get(mu), k.log(k.get(su)));
+    const top = k.variable(low); const best = k.variable(low); const arg = k.variable(k.long(0));
+    const v3 = k.repeat(k.long(0), k.long(VOCAB), k.long(1));
+    const z3 = guided(k, c, u, k.add(base, v3), lc, lu, more, g);
+    k.set(top, k.max(k.get(top), z3));
+    k.when(k.both(k.lt(v3, k.long(MASK)), k.gt(z3, k.get(best))));
+    k.set(best, z3); k.set(arg, v3);
+    k.end();
+    k.next();
+    const sz = k.variable(k.float(0.0));
+    const v4 = k.repeat(k.long(0), k.long(VOCAB), k.long(1));
+    k.set(sz, k.add(k.get(sz), k.exp(k.sub(guided(k, c, u, k.add(base, v4), lc, lu, more, g), k.get(top)))));
+    k.next();
+    k.store(out, k.mul(r, k.long(2)), k.to(K.F32, k.get(arg)));
+    k.store(out, k.add(k.mul(r, k.long(2)), k.long(1)), k.sub(k.get(best), k.add(k.get(top), k.log(k.get(sz)))));
+    k.end();
+    return k;
+}
+/** more (c[at] - lc) - g (u[at] - lu) in kernel k, `more` being 1 + g. */
+function guided(k: mut Kernel, c: i64, u: i64, at: i64, lc: i64, lu: i64, more: i64, g: i64): i64 {
+    const pc = k.sub(k.load(c, at), lc); const pu = k.sub(k.load(u, at), lu);
+    return k.sub(k.mul(more, pc), k.mul(g, pu));
+}
+/** scoreKernel of the conditional and unconditional logits: prediction and score of each row, in pairs. */
+function OmniVoice.scores(self: OmniVoice, c: Tensor, u: Tensor, guidance: f64): Vec<f32> {
+    const rows = c.shape[0] * CODEBOOKS;
+    const kernel = self.gpu.compile("omnivoice score", (): Kernel => scoreKernel());
+    const out = self.gpu.bytes(8 * rows);
+    self.gpu.launch(kernel, (rows + 255) / 256, 256, [
+        out.address(), c.address(), u.address(), u64(rows), u64(f32Bits(1.0 + guidance)), u64(f32Bits(guidance))
+    ]);
+    return TensorCore.onDevice([2 * rows], self.gpu, out, TensorCore.F32).host().flat();
+}
+
+// ---- Decoding -----------------------------------------------------------------------------------------------------
+/** How a request is decoded and cut: the reference's OmniVoiceGenerationConfig, and `first`, the most seconds of the
+ * first piece of a stream (0: as long as the others). */
+export type Settings = {
+    steps: i64; guidance: f64; seed: i64; denoise: bool; speed: f64; duration: f64; chunk: f64; threshold: f64;
+    preprocess: bool; postprocess: bool; first: f64;
+};
+/** The reference's defaults for a file (chunks of 15 s past 30 s). */
+export function settings(): Settings {
+    return { steps: 32, guidance: 2.0, seed: 369, denoise: true, speed: 1.0, duration: 0.0, chunk: 15.0, threshold: 30.0,
+        preprocess: true, postprocess: true, first: 0.0 };
+}
+/** The most seconds of the first piece of a stream. A piece is decoded whole (every step unmasks codes all over it),
+ * so its length sets when the first sound is heard; a later piece is made while the one before it plays. */
+const FIRST: f64 = 2.0;
+/** The defaults of speech said as it is made: pieces of 4 s from the start, the first one FIRST seconds at most, and
+ * no cut of long silences (that needs the whole recording). */
+export function live(): Settings {
+    let s = settings();
+    s.chunk = 4.0; s.threshold = 0.0; s.postprocess = false; s.first = FIRST;
+    return s;
+}
+/** The codes to unmask at each step: the shifted schedule t' = 0.1 t / (1 - 0.9 t) of `steps` even steps of t (in
+ * f32), each step its share rounded up, the last what is left. */
+function schedule(total: i64, steps: i64): Vec<i64> {
+    let times: Vec<f64> = [];
+    for (const i of range(0, steps + 1)) {
+        const t = Math.roundF32(f64(i) / f64(steps));
+        times.push(Flow.stepShifted(t, 0.1));
+    }
+    let out: Vec<i64> = []; let rest = total;
+    for (const s of range(0, steps)) {
+        const n = s === steps - 1 ? rest : Math.minI64(i64(Math.ceil(f64(total) * (times[s + 1] - times[s]))), rest);
+        out.push(n); rest -= n;
+    }
+    return out;
+}
+/* A uniform in [0, 1) of 24 bits, as torch.rand's float32. */
+/** The `target` frames of codes of the prompt `ids` (text tokens) after the reference codes `ref` (none: a design):
+ * the reference's _generate_iterative for one item. `alive` is asked before each step; false stops it (CANCELLED). */
+function OmniVoice.decode(
+    self: OmniVoice, ids: Vec<i64>, ref: Vec<Vec<i64>>, target: i64, s: Settings, rng: mut Mt19937,
+    alive: () => bool
+): Vec<Vec<i64>> throws string {
+    const text = self.textRows(ids);
+    const refLength = ref.length > 0 ? ref[0].length : 0;
+    let prefix = [text];
+    if (refLength > 0) { prefix.push(self.audioRows(ref, 0, refLength)); }
+    let codes: Vec<Vec<i64>> = [];
+    for (const _ of range(0, CODEBOOKS)) { codes.push(new Array(target).fill(MASK)); }
+    const from = ids.length + refLength;
+    const cond = self.sequence(from + target); const uncond = self.sequence(target);
+    const counts = schedule(target * CODEBOOKS, s.steps);
+    const infinity = 1.0 / 0.0;
+    for (const step of range(0, s.steps)) {
+        if (!alive()) { throw Hosting.CANCELLED; }
+        const k = counts[step];
+        if (k <= 0) { continue; }
+        // The codes' rows once: the conditional pass reads a copy after its prefix (concat), the other the rows.
+        const audio = self.audioRows(codes, 0, target);
+        let rows = prefix.slice(0, prefix.length); rows.push(audio);
+        const lc = self.logits(TensorCore.concat(rows, 0), cond, from);
+        const lu = self.logits(audio, uncond, 0);
+        const sc = self.scores(lc, lu, s.guidance);
+        // Flat index c target + t, as the reference's (C, T) scores.
+        let score: Vec<f64> = []; let order: Vec<i64> = [];
+        for (const c of range(0, CODEBOOKS)) {
+            for (const t of range(0, target)) {
+                const r = t * CODEBOOKS + c;
+                const noise = -Math.log(-Math.log(rng.float() + 1.0e-10) + 1.0e-10);
+                const v = (f64(sc[2 * r + 1]) - f64(c) * 5.0) / 5.0 + noise;
+                score.push(codes[c][t] !== MASK ? -infinity : v); order.push(c * target + t);
+            }
+        }
+        order.sort((a, b) => score[a] > score[b] || (score[a] === score[b] && a < b));
+        for (const j of range(0, Math.minI64(k, order.length))) {
+            const c = order[j] / target; const t = order[j] % target;
+            codes[c][t] = i64(sc[2 * (t * CODEBOOKS + c)]);
+        }
+    }
+    return codes;
+}
+
+// ---- The prompt ---------------------------------------------------------------------------------------------------
+function isCjk(cp: i64): bool { return cp >= 0x4E00 && cp <= 0x9FFF; }
+function hasCjk(text: string): bool {
+    for (const cp of Unicode.codePoints(text)) { if (isCjk(cp)) { return true; } }
+    return false;
+}
+function isSpace(cp: i64): bool { return Unicode.hasProperty("White_Space", cp); }
+/** The reference's _combine_text: the reference text and the text, without line breaks, Chinese parentheses as
+ * ASCII, runs of spaces and tabs as one space, and no white space next to a CJK character. */
+export function combinedText(text: string, ref: string): string {
+    const joined = ref !== "" ? `${ref.trim()} ${text.trim()}` : text.trim();
+    let cps: Vec<i64> = []; let last: i64 = -1;
+    for (const cp0 of Unicode.codePoints(joined)) {
+        if (cp0 === 13 || cp0 === 10) { continue; }
+        const cp = cp0 === 0xFF08 ? 40 : (cp0 === 0xFF09 ? 41 : cp0);
+        const blank = cp === 32 || cp === 9;
+        if (blank && last === 32) { continue; }
+        cps.push(blank ? 32 : cp); last = blank ? 32 : cp;
+    }
+    let out: Vec<i64> = []; let i: i64 = 0;
+    while (i < cps.length) {
+        if (!isSpace(cps[i])) { out.push(cps[i]); i += 1; continue; }
+        let j = i; while (j < cps.length && isSpace(cps[j])) { j += 1; }
+        const before = i > 0 && isCjk(cps[i - 1]); const after = j < cps.length && isCjk(cps[j]);
+        if (!before && !after) { for (const e of range(i, j)) { out.push(cps[e]); } }
+        i = j;
+    }
+    return Unicode.fromCodePoints(out);
+}
+/** The non-verbal tags, each tokenized on its own. */
+function nonverbal(): Vec<string> {
+    return ["laughter", "sigh", "confirmation-en", "question-en", "question-ah", "question-oh", "question-ei", "question-yi",
+        "surprise-ah", "surprise-oh", "surprise-wa", "surprise-yo", "dissatisfaction-hnn"];
+}
+/** The tokens of `text`, its non-verbal tags ("[sigh]") tokenized alone. */
+function OmniVoice.tagged(self: OmniVoice, text: string): Vec<i64> {
+    let out: Vec<i64> = []; let rest = text;
+    while (true) {
+        let at: i64 = -1; let tag = "";
+        for (const name of nonverbal()) {
+            const i = rest.byteIndexOf(`[${name}]`);
+            if (i >= 0 && (at < 0 || i < at)) { at = i; tag = `[${name}]`; }
+        }
+        if (at < 0) { break; }
+        if (at > 0) { out = out.concat(self.tokenizer.tokens(rest.byteSlice(0, at))); }
+        out = out.concat(self.tokenizer.tokens(tag));
+        rest = rest.byteSlice(at + tag.byteLength, rest.byteLength);
+    }
+    if (rest !== "") { out = out.concat(self.tokenizer.tokens(rest)); }
+    return out;
+}
+/** The prompt's tokens: the style (denoise with a reference, the language, the instruction) and the text. */
+function OmniVoice.prompt(
+    self: OmniVoice, text: string, ref: string, referenced: bool, language: string, instruct: string, denoise: bool
+): Vec<i64> {
+    const style = `${denoise && referenced ? "<|denoise|>" : ""}<|lang_start|>${language !== "" ? language : "None"}<|lang_end|>`
+        +`<|instruct_start|>${instruct !== "" ? instruct : "None"}<|instruct_end|>`;
+    return self.tokenizer.tokens(style).concat(self.tagged(`<|text_start|>${combinedText(text, ref)}<|text_end|>`));
+}
+
+// ---- Text -------------------------------------------------------------------------------------------------------
+/** The weight of a code point in time, as the reference's RuleDurationEstimator weighs it. */
+function weightOf(cp: i64): f64 {
+    if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) { return 1.0; }
+    if (cp === 32) { return 0.2; }
+    if (cp === 0x0640 || Unicode.hasProperty("M", cp)) { return 0.0; }
+    if (Unicode.hasProperty("P", cp) || Unicode.hasProperty("S", cp)) { return 0.5; }
+    if (Unicode.hasProperty("Z", cp)) { return 0.2; }
+    if (Unicode.hasProperty("N", cp)) { return 3.5; }
+    const ends = scriptEnds(); const weights = scriptWeights();
+    for (const i of range(0, ends.length)) { if (cp <= ends[i]) { return weights[i]; } }
+    return cp > 0x20000 ? 3.0 : 1.0;
+}
+/** The last code point of each block of the estimator's table, and the weight of its script. */
+function scriptEnds(): Vec<i64> {
+    return [0x02AF, 0x03FF, 0x052F, 0x058F, 0x05FF, 0x077F, 0x089F, 0x08FF, 0x097F, 0x09FF, 0x0A7F, 0x0AFF, 0x0B7F, 0x0BFF,
+        0x0C7F, 0x0CFF, 0x0D7F, 0x0DFF, 0x0EFF, 0x0FFF, 0x109F, 0x10FF, 0x11FF, 0x137F, 0x139F, 0x13FF, 0x167F, 0x169F,
+        0x16FF, 0x171F, 0x173F, 0x175F, 0x177F, 0x17FF, 0x18AF, 0x18FF, 0x194F, 0x19DF, 0x19FF, 0x1A1F, 0x1AAF, 0x1B7F,
+        0x1BBF, 0x1BFF, 0x1C4F, 0x1C7F, 0x1C8F, 0x1CBF, 0x1CCF, 0x1CFF, 0x1D7F, 0x1DBF, 0x1DFF, 0x1EFF, 0x309F, 0x30FF,
+        0x312F, 0x318F, 0x9FFF, 0xA4CF, 0xA4FF, 0xA63F, 0xA69F, 0xA6FF, 0xA7FF, 0xA82F, 0xA87F, 0xA8DF, 0xA8FF, 0xA92F,
+        0xA95F, 0xA97F, 0xA9DF, 0xA9FF, 0xAA5F, 0xAA7F, 0xAADF, 0xAAFF, 0xAB2F, 0xAB6F, 0xABBF, 0xABFF, 0xD7AF, 0xFAFF,
+        0xFDFF, 0xFE6F, 0xFEFF, 0xFFEF];
+}
+function scriptWeights(): Vec<f64> {
+    const latin = 1.0; const indic = 1.8; const arabic = 1.5; const other = 1.0; const hangul = 2.5; const km = 1.8;
+    return [latin, 1.0, 1.0, 1.0, 1.5, arabic, arabic, arabic, indic, indic, indic, indic, indic, indic, indic, indic, indic,
+        indic,
+        1.5,
+        indic,
+        km,
+        1.0,
+        hangul,
+        3.0,
+        3.0,
+        other,
+        other,
+        other,
+        other,
+        other,
+        other,
+        other,
+        other,
+        km,
+        other,
+        other,
+        indic,
+        indic,
+        km,
+        indic,
+        indic,
+        indic,
+        indic,
+        indic,
+        indic,
+        indic,
+        1.0,
+        1.0,
+        indic,
+        indic,
+        latin,
+        latin,
+        other,
+        latin,
+        2.2,
+        2.2,
+        3.0,
+        hangul,
+        3.0,
+        3.0,
+        other,
+        other,
+        1.0,
+        other,
+        latin,
+        indic,
+        other,
+        indic,
+        indic,
+        indic,
+        indic,
+        hangul,
+        indic, km, indic, km, indic, indic, 3.0, latin, other, indic, hangul, 3.0, arabic, other, arabic, latin];
+}
+function weight(text: string): f64 {
+    let w = 0.0;
+    for (const cp of Unicode.codePoints(text)) { w += weightOf(cp); }
+    return w;
+}
+/** The reference's estimate of the frames of `text` spoken as `ref` took `frames` ("Nice to meet you." in 25 without
+ * a reference), boosted below 50 frames, over `speed`; at least 1. */
+export function estimatedFrames(text: string, ref: string, frames: i64, speed: f64): i64 {
+    const r = ref !== "" && frames > 0 ? ref : "Nice to meet you."; const n = ref !== "" && frames > 0 ? frames : 25;
+    const per = weight(r);
+    let est = per === 0.0 ? 0.0 : weight(text) / (per / f64(n));
+    if (est < 50.0) { est = 50.0 * Math.pow(est / 50.0, 1.0 / 3.0); }
+    if (speed > 0.0 && speed !== 1.0) { est = est / speed; }
+    return Math.maxI64(1, i64(est));
+}
+/** The characters a chunk ends after, and those that join the chunk before them (the reference's sets as they
+ * parse). */
+function splitting(cp: i64): bool {
+    return [46, 44, 59, 58, 33, 63, 0x3002, 0xFF0C, 0xFF1B, 0xFF1A, 0xFF01, 0xFF1F].includes(cp);
+}
+function closing(cp: i64): bool { return [34, 39, 0xFF09, 93, 0x300B, 62, 0x300D, 0x3011].includes(cp); }
+function abbreviations(): Vec<string> {
+    return ["Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.", "Rev.", "Fr.", "Hon.", "Pres.", "Gov.", "Capt.", "Gen.", "Sen.",
+        "Rep.",
+        "Col.",
+        "Maj.",
+        "Lt.",
+        "Cmdr.",
+        "Sgt.",
+        "Cpl.",
+        "Co.",
+        "Corp.",
+        "Inc.",
+        "Ltd.",
+        "Est.",
+        "Dept.",
+        "St.",
+        "Ave.",
+        "Blvd.",
+        "Rd.",
+        "Mt.",
+        "Ft.",
+        "No.",
+        "Jan.",
+        "Feb.",
+        "Mar.",
+        "Apr.",
+        "Aug.",
+        "Sep.",
+        "Sept.",
+        "Oct.",
+        "Nov.",
+        "Dec.",
+        "i.e.", "e.g.", "vs.", "Vs.", "Etc.", "approx.", "fig.", "def."];
+}
+function lastWord(cps: Vec<i64>): string {
+    const words = Unicode.fromCodePoints(cps).trim().split(" ");
+    let last = ""; for (const w of words) { if (w.trim() !== "") { last = w.trim(); } }
+    return last;
+}
+/** The clauses of a text, each cut after punctuation but abbreviations (code points), and the tail after the last. */
+type Clauses = { whole: Vec<Vec<i64>>; tail: Vec<i64>; };
+function clauses(text: string): Clauses {
+    let sentences: Vec<Vec<i64>> = []; let current: Vec<i64> = [];
+    for (const cp of Unicode.codePoints(text)) {
+        if (current.length === 0 && sentences.length > 0 && (splitting(cp) || closing(cp))) {
+            sentences[sentences.length - 1].push(cp); continue;
+        }
+        current.push(cp);
+        if (splitting(cp) && !(cp === 46 && abbreviations().includes(lastWord(current)))) {
+            sentences.push(current);
+            current = [];
+        }
+    }
+    return { whole: sentences, tail: current };
+}
+/** The reference's chunk_text_punctuation: sentences (clauses), merged up to `most` characters (the first chunk up to
+ * `first` when 0 or more), a chunk under `least` joined to the one before (the first to the second). */
+export function chunks(text: string, most: i64, least: i64, first: i64 = -1): Vec<string> {
+    const c = clauses(text);
+    let sentences = c.whole;
+    if (c.tail.length > 0) { sentences.push(c.tail); }
+    let merged: Vec<Vec<i64>> = []; let chunk: Vec<i64> = [];
+    for (const s of sentences) {
+        if (chunk.length + s.length <= (merged.length === 0 && first >= 0 ? first : most)) { chunk = chunk.concat(s); }
+        else { if (chunk.length > 0) { merged.push(chunk); } chunk = s; }
+    }
+    if (chunk.length > 0) { merged.push(chunk); }
+    const short = merged.length > 0 && merged[0].length < least;
+    let finals: Vec<Vec<i64>> = [];
+    for (const i of range(0, merged.length)) {
+        if ((i === 1 && short) || (merged[i].length < least && finals.length > 0)) {
+            finals[finals.length - 1] = finals[finals.length - 1].concat(merged[i]);
+        } else { finals.push(merged[i]); }
+    }
+    let out: Vec<string> = [];
+    for (const f of finals) { const s = Unicode.fromCodePoints(f).trim(); if (s !== "") { out.push(s); } }
+    return out;
+}
+/** The reference's add_punctuation: a period ("。" in CJK text) after text that ends without one. The set is the
+ * reference's as it parses. */
+export function punctuated(text: string): string {
+    const t = text.trim();
+    if (t === "") { return t; }
+    const cps = Unicode.codePoints(t); const end = cps[cps.length - 1];
+    if ([59, 58, 44, 46, 33, 63, 0x2026, 41, 93, 125, 34, 39].includes(end)) { return t; }
+    return t + (hasCjk(t) ? "。" : ".");
+}
+/** The language id of a name or id ("Korean", "ko"), as the reference's _resolve_language; "" when none. */
+export function languageOf(language: string): string {
+    if (language === "" || language.toLowerCase() === "none") { return ""; }
+    const key = Unicode.toLower(language);
+    for (const pair of languageTable().split(";")) {
+        const at = pair.byteLastIndexOf("=");
+        if (at < 0) { continue; }
+        if (pair.byteSlice(at + 1, pair.byteLength) === language) { return language; }
+    }
+    for (const pair of languageTable().split(";")) {
+        const at = pair.byteLastIndexOf("=");
+        if (at > 0 && pair.byteSlice(0, at) === key) { return pair.byteSlice(at + 1, pair.byteLength); }
+    }
+    return "";
+}
+/** The voice attributes: English and Chinese of each in its category (gender, age, pitch, style), then the accents
+ * (English only) and the dialects (Chinese only). */
+function attributes(): Vec<Vec<string>> {
+    return [["male", "男", "female", "女"],
+        [
+            "child",
+            "儿童",
+            "teenager",
+            "少年",
+            "young adult",
+            "青年",
+            "middle-aged",
+            "中年",
+            "elderly",
+            "老年"
+        ],
+        [
+            "very low pitch",
+            "极低音调",
+            "low pitch",
+            "低音调",
+            "moderate pitch",
+            "中音调",
+            "high pitch",
+            "高音调",
+            "very high pitch",
+            "极高音调"
+        ],
+        ["whisper", "耳语"]];
+}
+function accents(): Vec<string> {
+    return ["american accent", "british accent", "australian accent", "chinese accent", "canadian accent", "indian accent",
+        "korean accent", "portuguese accent", "russian accent", "japanese accent"];
+}
+function dialects(): Vec<string> {
+    return [
+        "河南话",
+        "陕西话",
+        "四川话",
+        "贵州话",
+        "云南话",
+        "桂林话",
+        "济南话",
+        "石家庄话",
+        "甘肃话",
+        "宁夏话",
+        "青岛话",
+        "东北话"
+    ];
+}
+/** The instruction `instruct` checked and in one language (Chinese when `chinese` or a dialect asks, English when an
+ * accent does), as the reference's _resolve_instruct; an error names an unknown or conflicting item. */
+export function instruction(instruct: string, chinese: bool): string throws string {
+    const all = instruct.trim();
+    if (all === "") { return ""; }
+    let items: Vec<string> = [];
+    for (const a of all.split(",")) {
+        for (const b of a.split("，")) { const n = Unicode.toLower(b.trim()); if (n !== "") { items.push(n); } }
+    }
+    let unknown: Vec<string> = [];
+    for (const n of items) {
+        let known = accents().includes(n) || dialects().includes(n);
+        for (const cat of attributes()) { if (cat.includes(n)) { known = true; } }
+        if (!known) { unknown.push(`'${n}'`); }
+    }
+    if (unknown.length > 0) { throw `Unsupported instruct items found in ${all}: ${unknown.join(", ")}`; }
+    let dialect = false; let accent = false;
+    for (const n of items) {
+        if (dialects().includes(n)) { dialect = true; }
+        if (accents().includes(n)) { accent = true; }
+    }
+    if (dialect && accent) {
+        throw "Cannot mix Chinese dialect and English accent in a single instruct. Dialects are for Chinese speech, accents for English speech.";
+    }
+    const zh = dialect ? true : (accent ? false : chinese);
+    let normal: Vec<string> = [];
+    for (const n of items) {
+        let m = n;
+        for (const cat of attributes()) {
+            for (const i of range(0, cat.length / 2)) {
+                if (zh && n === cat[2 * i]) { m = cat[2 * i + 1]; }
+                if (!zh && n === cat[2 * i + 1]) { m = cat[2 * i]; }
+            }
+        }
+        normal.push(m);
+    }
+    let conflicts: Vec<string> = [];
+    let groups = attributes().slice(0, 4); groups.push(accents()); groups.push(dialects());
+    for (const g of groups) {
+        let hits: Vec<string> = []; for (const n of normal) { if (g.includes(n)) { hits.push(`'${n}'`); } }
+        if (hits.length > 1) { conflicts.push(hits.join(" vs ")); }
+    }
+    if (conflicts.length > 0) {
+        throw `Conflicting instruct items within the same category: ${conflicts.join("; ")}. Each category (gender, age, pitch, style, accent, dialect) allows at most one item.`;
+    }
+    let zhItems = false; for (const n of normal) { if (hasCjk(n)) { zhItems = true; } }
+    return normal.join(zhItems ? "，" : ", ");
+}
+
+// ---- Audio --------------------------------------------------------------------------------------------------------
+// pydub's silence functions as the reference calls them, on its 16-bit samples: lengths in ms (n / 24 rounded half
+// to even), a slice of ms [a, b) samples [int(24 a), int(24 b)) padded with zeros past the end, RMS an integer.
+/** 16-bit samples of `x` as pydub takes them: x 32768 clipped, truncated. */
+function pcm16(x: Vec<f32>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const v of x) { out.push(i64(Math.min(Math.max(f64(v) * 32768.0, -32768.0), 32767.0))); }
+    return out;
+}
+function floats(s: Vec<i64>): Vec<f32> {
+    let out: Vec<f32> = [];
+    for (const v of s) { out.push(f64(v) / 32768.0); }
+    return out;
+}
+function lengthMs(s: Vec<i64>): i64 { return i64(Math.rint(f64(s.length) / 24.0)); }
+/** The samples of ms [a, b) of s, as pydub's slice. */
+function sliceMs(s: Vec<i64>, a0: i64, b0: i64): Vec<i64> {
+    const len = lengthMs(s);
+    const a = Math.minI64(a0 < 0 ? len + a0 : a0, len); const b = Math.minI64(b0 < 0 ? len + b0 : b0, len);
+    const fa = i64(f64(a) * 24.0); const fb = i64(f64(b) * 24.0);
+    if (fb <= fa) { return []; }
+    let out = s.slice(Math.minI64(fa, s.length), Math.minI64(fb, s.length));
+    if (out.length > 0) { while (out.length < fb - fa) { out.push(0); } }
+    return out;
+}
+/** The RMS of ms [a, a + width) of s by the prefix sums of its squares. */
+function rmsAt(s: Vec<i64>, sums: Vec<i64>, a: i64, width: i64): i64 {
+    const len = lengthMs(s);
+    const ca = Math.minI64(a, len); const cb = Math.minI64(a + width, len);
+    const fa = i64(f64(ca) * 24.0); const fb = i64(f64(cb) * 24.0);
+    if (fb <= fa || fa >= s.length) { return 0; }
+    const sum = sums[Math.minI64(fb, s.length)] - sums[fa];
+    return i64(Math.sqrt(f64(sum) / f64(fb - fa)));
+}
+function squares(s: Vec<i64>): Vec<i64> {
+    let sums: Vec<i64> = [0]; for (const v of s) { sums.push(sums[sums.length - 1] + v * v); }
+    return sums;
+}
+/** -50 dBFS of 16-bit samples. */
+const SILENCE = 103.62174189000824;
+/** pydub's detect_nonsilent at -50 dBFS, steps of 10 ms. */
+function nonsilent(s: Vec<i64>, least: i64): Vec<Vec<i64>> {
+    const len = lengthMs(s);
+    if (len < least) { return [[0, len]]; }
+    const sums = squares(s);
+    const last = len - least;
+    let starts: Vec<i64> = [];
+    for (let i: i64 = 0; i <= last; i += 10) { starts.push(i); }
+    if (last % 10 !== 0) { starts.push(last); }
+    let silent: Vec<i64> = [];
+    for (const i of starts) { if (f64(rmsAt(s, sums, i, least)) <= SILENCE) { silent.push(i); } }
+    if (silent.length === 0) { return [[0, len]]; }
+    let ranges: Vec<Vec<i64>> = []; let prev = silent[0]; let start = prev;
+    for (const i of silent.slice(1, silent.length)) {
+        if (i !== prev + 10 && i > prev + least) { ranges.push([start, prev + least]); start = i; }
+        prev = i;
+    }
+    ranges.push([start, prev + least]);
+    if (ranges[0][0] === 0 && ranges[0][1] === len) { return []; }
+    let out: Vec<Vec<i64>> = []; let end: i64 = 0;
+    for (const r of ranges) { out.push([end, r[0]]); end = r[1]; }
+    if (ranges[ranges.length - 1][1] !== len) { out.push([end, len]); }
+    if (out[0][0] === 0 && out[0][1] === 0) { out = out.slice(1, out.length); }
+    return out;
+}
+/** pydub's detect_leading_silence at -50 dBFS, steps of 10 ms. */
+function leadingSilence(s: Vec<i64>): i64 {
+    const len = lengthMs(s); let trim: i64 = 0;
+    while (trim < len) {
+        const piece = sliceMs(s, trim, trim + 10);
+        let sum: i64 = 0; for (const v of piece) { sum += v * v; }
+        const rms = piece.length === 0 ? 0 : i64(Math.sqrt(f64(sum) / f64(piece.length)));
+        if (rms > 0 && 20.0 * Math.log10(f64(rms) / 32768.0) >= -50.0) { break; }
+        trim += 10;
+    }
+    return Math.minI64(trim, len);
+}
+function reversed(s: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (let i = s.length - 1; i >= 0; i -= 1) { out.push(s[i]); }
+    return out;
+}
+/** The reference's remove_silence: silences longer than `middle` ms cut to it (split_on_silence), then the edges to
+ * `lead` and `trail` ms. */
+export function withoutSilence(x: Vec<f32>, middle: i64, lead: i64, trail: i64): Vec<f32> {
+    let s = pcm16(x);
+    if (middle > 0) {
+        let ranges: Vec<Vec<i64>> = [];
+        for (const r of nonsilent(s, middle)) { ranges.push([r[0] - middle, r[1] + middle]); }
+        for (const i of range(1, ranges.length)) {
+            if (ranges[i][0] < ranges[i - 1][1]) {
+                const mid = Math.floorDiv(ranges[i - 1][1] + ranges[i][0], 2);
+                ranges[i - 1][1] = mid;
+                ranges[i][0] = mid;
+            }
+        }
+        let joined: Vec<i64> = [];
+        const len = lengthMs(s);
+        for (const r of ranges) { joined = joined.concat(sliceMs(s, Math.maxI64(r[0], 0), Math.minI64(r[1], len))); }
+        s = joined;
+    }
+    s = sliceMs(s, Math.maxI64(0, leadingSilence(s) - lead), lengthMs(s));
+    s = reversed(s);
+    s = sliceMs(s, Math.maxI64(0, leadingSilence(s) - trail), lengthMs(s));
+    return floats(reversed(s));
+}
+/** numpy's linspace(a, b, n) in f32. */
+function ramp(a: f64, b: f64, n: i64): Vec<f32> {
+    let out: Vec<f32> = [];
+    if (n === 1) { return [Math.roundF32(a)]; }
+    const step = (b - a) / f64(n - 1);
+    for (const i of range(0, n)) { out.push(Math.roundF32(i === n - 1 ? b : a + f64(i) * step)); }
+    return out;
+}
+/** The reference's fade_and_pad_audio: 0.1 s fades in and out (at most half each), then 0.1 s of silence on each side. */
+export function fadedAndPadded(x: Vec<f32>): Vec<f32> {
+    if (x.length === 0) { return x; }
+    let y = x;
+    const k = Math.minI64(2400, x.length / 2);
+    if (k > 0) {
+        const up = ramp(0.0, 1.0, k); const down = ramp(1.0, 0.0, k);
+        for (const i of range(0, k)) { y[i] = Math.roundF32(f64(y[i]) * f64(up[i])); }
+        for (const i of range(0, k)) { const j = y.length - k + i; y[j] = Math.roundF32(f64(y[j]) * f64(down[i])); }
+    }
+    let out: Vec<f32> = new Array(2400).fill(0.0); out = out.concat(y); out = out.concat(new Array(2400).fill(0.0));
+    return out;
+}
+/** The reference's cross_fade_chunks: 0.1 s fades with 0.1 s of silence between chunks. */
+function crossFaded(parts: Vec<Vec<f32>>): Vec<f32> {
+    let merged = parts[0];
+    for (const p of parts.slice(1, parts.length)) {
+        const out = Math.minI64(2400, merged.length); const down = ramp(1.0, 0.0, out);
+        for (const i of range(0, out)) {
+            const j = merged.length - out + i;
+            merged[j] = Math.roundF32(f64(merged[j]) * f64(down[i]));
+        }
+        merged = merged.concat(new Array(2400).fill(0.0));
+        let fade = p; const n = Math.minI64(2400, fade.length); const up = ramp(0.0, 1.0, n);
+        for (const i of range(0, n)) { fade[i] = Math.roundF32(f64(fade[i]) * f64(up[i])); }
+        merged = merged.concat(fade);
+    }
+    return merged;
+}
+/** The reference's _post_process_audio: long silences out (with `postprocess`), the level of the reference's RMS
+ * below 0.1 (`rms` < 0: no reference: a peak of 0.5), then fadedAndPadded. */
+export function finished(x: Vec<f32>, postprocess: bool, rms: f64): Vec<f32> {
+    let y = postprocess ? withoutSilence(x, 500, 100, 100) : x;
+    if (rms >= 0.0 && rms < 0.1) {
+        for (const i of range(0, y.length)) { y[i] = Math.roundF32(f64(y[i]) * rms / 0.1); }
+    }
+    else if (rms < 0.0) {
+        let peak = 0.0; for (const v of y) { peak = Math.max(peak, Math.abs(f64(v))); }
+        if (peak > 1.0e-6) { for (const i of range(0, y.length)) { y[i] = Math.roundF32(f64(y[i]) / peak * 0.5); } }
+    }
+    return fadedAndPadded(y);
+}
+// ---- Voices and speech -------------------------------------------------------------------------------------------
+/** Who speaks: a clone's reference codes, text and RMS (none: a design, rms -1), or a design's instruction; and
+ * the language id ("" none). */
+export type Voice = { codes: Vec<Vec<i64>>; text: string; rms: f64; instruct: string; language: string; };
+/** The voice of a request that names none. */
+export const OWN_VOICE = "female, young adult, moderate pitch";
+/** A designed voice of `instruct` (OWN_VOICE: the worker's default). */
+export function designed(instruct: string, language: string = ""): Voice {
+    return { codes: [], text: "", rms: -1.0, instruct: instruct, language: languageOf(language) };
+}
+/** A cloned voice of the reference recording `samples` (24 kHz mono, its own level) that says `text`, as the
+ * reference's create_voice_clone_prompt: raised to an RMS of 0.1, its silences cut (with `preprocess`), whole frames
+ * coded. */
+export function OmniVoice.cloned(
+    self: OmniVoice, samples: Vec<f32>, text: string, preprocess: bool = true, language: string = ""
+): Voice throws string {
+    let sum = 0.0; for (const v of samples) { sum += f64(v) * f64(v); }
+    const rms = samples.length === 0 ? 0.0 : Math.sqrt(sum / f64(samples.length));
+    let x = samples;
+    if (rms > 0.0 && rms < 0.1) { for (const i of range(0, x.length)) { x[i] = Math.roundF32(f64(x[i]) * 0.1 / rms); } }
+    if (preprocess) {
+        x = withoutSilence(x, 200, 100, 200);
+        if (x.length === 0) {
+            throw "Reference audio is empty after silence removal. Try setting preprocess_prompt=False.";
+        }
+    }
+    x = x.slice(0, x.length - x.length % H.HOP);
+    if (x.length === 0) { throw "reference audio is too short"; }
+    return { codes: self.codec.encode(x), text: preprocess ? punctuated(text) : text, rms: rms, instruct: "",
+        language: languageOf(language) };
+}
+/** A piece of speech: chunk `index`, its text, and its samples as decoded (24 kHz). */
+export type Piece = { index: i64; text: string; samples: Vec<f32>; };
+/** The chunks of a text in a voice and how long each is: the reference's chunking past s.threshold seconds. The
+ * first chunk's codes are the voice of the next ones of a design. */
+export type Plan = {
+    texts: Vec<string>; voice: Voice; instruct: string; target: i64; speed: f64; chunked: bool; first: Vec<Vec<i64>>;
+    rng: Mt19937; settings: Settings;
+};
+/** The plan of speech of `text` in `voice`. */
+export function plan(text: string, voice: Voice, s: Settings): Plan throws string {
+    const t = text.trim();
+    let instruct = "";
+    if (voice.codes.length === 0 && voice.instruct !== "") { instruct = instruction(voice.instruct, hasCjk(t)); }
+    const refFrames = voice.codes.length > 0 ? voice.codes[0].length : 0;
+    let speed = s.speed;
+    let target = estimatedFrames(t, voice.text, refFrames, s.duration > 0.0 ? 1.0 : speed);
+    if (s.duration > 0.0) {
+        const frames = Math.maxI64(1, i64(s.duration * f64(FRAMES)));
+        speed = f64(target) / f64(frames); target = frames;
+    }
+    const chunked = target > i64(s.threshold * f64(FRAMES));
+    let p: Plan = { texts: chunked ? [] : [t], voice: voice, instruct: instruct, target: target, speed: speed,
+        chunked: chunked, first: [], rng: mt19937(u64(s.seed)), settings: s };
+    if (chunked) { ready(p, t, true); }
+    return p;
+}
+/** The most characters a stream holds without the end of a clause before it says them. */
+const MOST_OPEN: i64 = 160;
+/** Adds to the chunks of `p` the ones of `text` to say now and returns the rest, which waits for more text: its whole
+ * clauses (all of it once `complete`, or past MOST_OPEN characters), merged up to s.chunk seconds a chunk and the
+ * first chunk of p up to s.first. Before the text is complete, less than a second of speech waits for more: a piece
+ * of a few characters plays as noise. */
+export function ready(p: mut Plan, text: string, complete: bool): string {
+    const c = clauses(text);
+    let head: Vec<i64> = [];
+    for (const w of c.whole) { head = head.concat(w); }
+    let rest = c.tail;
+    if (complete || rest.length >= MOST_OPEN) { head = head.concat(rest); rest = []; }
+    const said = Unicode.fromCodePoints(head).trim();
+    if (!Speech.hasWords(said)) { return complete ? "" : text; }
+    const n = Unicode.codePoints(said).length;
+    const refFrames = p.voice.codes.length > 0 ? p.voice.codes[0].length : 0;
+    const perChar = f64(estimatedFrames(said, p.voice.text, refFrames, p.speed)) / f64(n);
+    const second = f64(FRAMES) / perChar;
+    if (!complete && f64(n) < second) { return text; }
+    const most = Math.maxI64(3, i64(p.settings.chunk * second));
+    const first = p.texts.length === 0 && p.settings.first > 0.0 ? Math.maxI64(3, i64(p.settings.first * second)) : -1;
+    for (const t of chunks(said, most, 3, first)) { p.texts.push(t); }
+    return Unicode.fromCodePoints(rest);
+}
+/** Chunk i of plan p as decoded; `alive` is asked before each step (false: CANCELLED). Chunks go in order. */
+export function OmniVoice.piece(
+    self: OmniVoice, p: mut Plan, i: i64, alive: () => bool
+): Piece throws string {
+    let ref = p.voice.codes; let refText = p.voice.text; let frames = p.target;
+    if (p.chunked) {
+        if (ref.length === 0 && p.first.length > 0) { ref = p.first; refText = p.texts[0]; }
+        frames = estimatedFrames(p.texts[i], refText, ref.length > 0 ? ref[0].length : 0, p.speed);
+    }
+    const ids = self.prompt(p.texts[i], refText, ref.length > 0, p.voice.language, p.instruct, p.settings.denoise);
+    const codes = self.decode(ids, ref, frames, p.settings, p.rng, alive);
+    if (p.first.length === 0) { p.first = codes; }
+    return { index: i, text: p.texts[i], samples: self.codec.decode(codes) };
+}
+/** Speech of `text` in `voice` as one recording, the reference's file: pieces cross-faded, then finished. */
+export function OmniVoice.spoken(
+    self: OmniVoice, text: string, voice: Voice, s: Settings, alive: () => bool
+): Vec<f32> throws string {
+    let p = plan(text, voice, s);
+    let parts: Vec<Vec<f32>> = [];
+    for (const i of range(0, p.texts.length)) { parts.push((self.piece(p, i, alive)).samples); }
+    return finished(crossFaded(parts), s.postprocess, voice.rms);
+}
+/** Says the chunks of `p` from `from` on as they are decoded: each piece, finished on its own (faded and padded, so
+ * pieces played one after another join as the reference's cross-fade), goes to `heard` at once. Returns the next
+ * chunk, or -1 once `heard` refuses a piece (its listener left). */
+export function OmniVoice.said(
+    self: OmniVoice, p: mut Plan, from: i64, alive: () => bool, heard: (piece: Piece) => bool
+): i64 throws string {
+    let i = from;
+    while (i < p.texts.length) {
+        let piece = self.piece(p, i, alive);
+        piece.samples = finished(piece.samples, false, p.voice.rms);
+        i += 1;
+        if (!heard(piece)) { return -1; }
+    }
+    return i;
+}
+
+// ---- The worker ---------------------------------------------------------------------------------------------------
+/** The model id vok gives OmniVoice. */
+export const MODEL = "omnivoice";
+/** The longest text, in characters: past 30 s of speech, plan() says it in chunks of about 15 s, so a long text is
+ * split, not refused. */
+const MOST_TEXT: i64 = 20000;
+/** The longest speech a request names (`duration`), in seconds: about what MOST_TEXT characters take; and the longest
+ * chunk (`audio_chunk_duration`): one pass of the model, as the reference's 30 s without chunks. A client's 1e9
+ * was a pass over rows without end. */
+const DURATION_MOST: f64 = 1800.0; const CHUNK_MOST: f64 = 30.0;
+/** A request as giz's worker took it: the text, the voice and the settings. */
+export type Asked = { text: string; voice: Voice; settings: Settings; };
+function failure(message: string): W.Failure { return W.invalid(message); }
+/** The bytes of a reference: an uploaded file, a data URI or an http(s) URL; or base64 text. */
+function referenceBytes(input: JsonValue): Option<bytes> throws W.Failure {
+    const encoded = Hosting.field(input, ["ref_audio_base64", "speaker_audio_base64"]).text();
+    if (encoded !== "") {
+        // A data URL, or the bare base64 of the file.
+        const b = Http.dataUrl(encoded)?.data ?? base64Decode(encoded);
+        if (b === undefined) { throw failure("reference audio base64 is invalid"); }
+        return b;
+    }
+    const source = Hosting.field(input, ["ref_audio", "speaker_audio", "audio"]);
+    if (source.kind === "null") { return undefined; }
+    const path = W.inputPath(source) ?? "";
+    if (path !== "") {
+        let data: bytes = b"";
+        try { data = sys.readFile(path); } catch (e) { throw W.failed("WORKER_STORAGE", e.message()); }
+        return data;
+    }
+    const text = source.text();
+    if (text.startsWith("data:")) {
+        const b = Http.dataUrl(text)?.data;
+        if (b === undefined) { throw failure("reference audio base64 is invalid"); }
+        return b;
+    }
+    const u = Http.url(text);
+    if (u === undefined) { throw failure("reference audio must be a data URI or HTTP(S) URL"); }
+    const url = u;
+    let response: Option<Http.Response> = undefined;
+    try {
+        const got = Tls.fetch(url.origin(), { method: "GET", path: url.target, headers: [], body: b"" });
+        response = got;
+    } catch (e) { throw failure(`reference audio: ${e.message}`); }
+    const r = response!;
+    if (r.status !== 200) { throw failure(`reference audio: HTTP ${r.status}`); }
+    return r.body;
+}
+/** A reference recording as the worker takes it: through ffmpeg to 16-bit PCM (11 s at most), 10 s at most, its
+ * channels averaged, at 24 kHz. */
+function referenceSamples(ffmpeg: string, dir: string, data: bytes): Vec<f32> throws W.Failure {
+    const path = `${dir}/reference.input`;
+    try { sys.replaceFile(path, data); } catch (e) { throw W.failed("WORKER_STORAGE", e.message()); }
+    // 16-bit samples, as the reference decodes a reference recording.
+    let wave: Wav.Wave;
+    try {
+        wave = Decode.audio(ffmpeg, path, 11.0, 0, 0, 16);
+    } catch {
+        throw failure("reference media must contain a decodable audio track");
+    }
+    if (f64(wave.samples.shape[1]) / f64(wave.rate) > 10.0) {
+        throw failure("reference audio must be 10 seconds or shorter");
+    }
+    return Decode.mono(wave, RATE);
+}
+/** The request of a job's input or a realtime body, as giz's OmniVoice worker reads it (`streaming`: realtime, whose
+ * text may come later). */
+export function asked(
+    m: OmniVoice, ffmpeg: string, dir: string, input: JsonValue, streaming: bool
+): Asked throws W.Failure {
+    const text = Hosting.field(input, ["text", "input", "prompt"]).text().trim();
+    if (text === "" && !streaming) { throw failure("text is required"); }
+    if (text !== "" && Unicode.codePoints(text).length > MOST_TEXT) {
+        throw failure(`text must be at most ${MOST_TEXT} characters`);
+    }
+    let mode = Hosting.field(input, ["mode"]).text().trim().toLowerCase();
+    if (mode === "") { mode = "clone"; }
+    if (mode !== "clone" && mode !== "design") { throw failure("mode must be clone or design"); }
+    let s = streaming ? live() : settings();
+    s.steps = i64(Hosting.number(input, ["num_step"], 32.0, 1.0, 128.0));
+    s.guidance = Hosting.number(input, ["guidance_scale"], 2.0, 0.0, 20.0);
+    s.seed = i64(Hosting.number(input, ["seed"], 369.0, 0.0, 9.0e18));
+    s.denoise = Hosting.flag(input, ["denoise"], true);
+    s.preprocess = Hosting.flag(input, ["preprocess_prompt"], true);
+    s.postprocess = Hosting.flag(input, ["postprocess_output"], true) && !streaming;
+    s.chunk = Hosting.number(input, ["audio_chunk_duration"], s.chunk, 0.5, CHUNK_MOST);
+    const speed = Hosting.real(input.field("speed"), 1.0);
+    if (speed !== 1.0) { s.speed = Hosting.number(input, ["speed"], 1.0, 0.1, 10.0); }
+    const duration = Hosting.real(input.field("duration"), 0.0);
+    if (duration > 0.0) { s.duration = Hosting.number(input, ["duration"], 0.0, 0.1, DURATION_MOST); }
+    let language = input.field("language").text();
+    if (language === "Auto") { language = ""; }
+    const data = referenceBytes(input);
+    if (mode === "clone" && data === undefined) { mode = "design"; }
+    let voice = designed("", language);
+    if (mode === "clone") {
+        const refText = input.field("ref_text").text().trim();
+        if (refText === "") { throw failure("ref_text is required with reference audio"); }
+        const samples = referenceSamples(ffmpeg, dir, data!);
+        try { const v = m.cloned(samples, refText, s.preprocess, language); voice = v; } catch (e) { throw failure(e); }
+    } else {
+        let instruct = input.field("instruct").text().trim();
+        if (instruct === "") {
+            const items = input.field("instruct_items");
+            let values: Vec<string> = [];
+            switch (items.kind) {
+                case "string": { const x = items.value; values = [x.trim()]; break; }
+                case "null": { break; }
+                case "boolean": { break; }
+                case "number": { break; }
+                case "array": {
+                    const a = items.items;
+                    for (const v of a) { const t = v.text().trim(); if (t !== "") { values.push(t); } } break;
+                }
+                case "object": { break; }
+            }
+            let zh = false;
+            let en = false;
+            for (const v of values) { if (hasCjk(v)) { zh = true; } else { en = true; } }
+            if (zh && en) { throw failure("Use either English or Chinese voice attributes, not both"); }
+            instruct = values.join(zh ? "，" : ", ");
+        }
+        voice.instruct = instruct !== "" ? instruct : OWN_VOICE;
+        try { instruction(voice.instruct, hasCjk(text)); } catch (e) { throw failure(e); }
+    }
+    return { text: text, voice: voice, settings: s };
+}
+
+/** Says `text`, then each piece `more` gives, in `voice` with `s`: each piece goes to `heard` as soon as it is
+ * decoded (whole clauses; the first piece short, so it is heard soon), the text that came meanwhile cut into the next
+ * pieces after it, all of one plan (a designed voice keeps its first piece's voice). */
+export function OmniVoice.talk(
+    self: OmniVoice, text: string, voice: Voice, s: Settings, heard: (samples: Vec<f32>, words: string) => bool,
+    more: Speech.More
+): void throws string {
+    let p = plan(text, voice, s);
+    let at: i64 = 0; let pending = ""; let complete = false;
+    while (true) {
+        at = self.said(p, at, () => true, piece => heard(piece.samples, piece.text));
+        if (at < 0 || complete) { return; }
+        const t = more();
+        if (t === undefined) { complete = true; } else { pending += t!; }
+        pending = ready(p, pending, complete);
+    }
+}
+/** A speaker of `m` with the settings `s`, its voice `voice` (or the voice it is given, without one). */
+export function speakerOf(m: OmniVoice, s: Settings, voice: Option<Voice> = undefined): Speech.Speaker {
+    return {
+        rate: RATE,
+        say: (text, v, heard, more): void throws string => {
+            const own = voice ?? (v.samples.length > 0 ? m.cloned(v.samples, v.text, true, v.language)
+                : designed(v.described !== "" ? v.described : OWN_VOICE, v.language));
+            m.talk(text, own, s, heard, more);
+        }
+    };
+}
+/** Serves a realtime request (@vok/ai/tasks/speech's route) with the voice and settings of its body. */
+function realtime(m: OmniVoice, ffmpeg: string, state: string, l: W.Live): void {
+    Speech.realtime(l, RATE, (input: JsonValue): Speech.Speaker throws W.Failure => {
+        const a = asked(m, ffmpeg, state, input, true);
+        return speakerOf(m, a.settings, a.voice);
+    });
+}
+/** Runs an audio.generate job: speech.wav in work.dir. Realtime requests that arrive meanwhile go first, between
+ * its steps. */
+function fileRun(
+    m: OmniVoice, ffmpeg: string, state: string, worker: W.Worker, work: W.Work
+): Vec<string> throws W.Failure {
+    if (work.model !== MODEL) { throw W.invalid(`this worker serves ${MODEL}, not ${work.model}`); }
+    const a = asked(m, ffmpeg, work.dir, work.input, false);
+    const alive = (): bool => {
+        while (true) {
+            const l = W.takeLive(worker);
+            if (l === undefined) { break; }
+            realtime(m, ffmpeg, state, l);
+        }
+        return W.progress(worker, work, "speech", 0, 0);
+    };
+    let samples: Vec<f32> = [];
+    try { samples = m.spoken(a.text, a.voice, a.settings, alive); } catch (e) {
+        throw Hosting.failure(e, "OmniVoice generation failed");
+    }
+    return [Hosting.kept(work, "speech.wav", WavFile.encode(samples, RATE))];
+}
+/** The service of OmniVoice of `folder` as giz's worker at `place`: audio.generate jobs (speech.wav), and realtime speech on
+ * the route of @vok/ai/tasks/speech, which goes before the jobs. */
+export function service(folder: string, place: Hosting.Place): Hosting.Service {
+    const ffmpegProg = place.ffmpeg; const state = place.state;
+    return Hosting.service("OmniVoice", [{ id: MODEL, operation: "audio.generate" }], 4, [Speech.REALTIME],
+        (h): OmniVoice throws string => {
+            const m = load(folder, h.gpu);
+            m.warm(WARM_ROWS);
+            return m;
+        },
+        (): W.Executor<OmniVoice> => ({
+            run: (m: mut OmniVoice, worker, work): Vec<string> throws W.Failure => {
+                return fileRun(m, ffmpegProg, state, worker, work);
+            },
+            after: (m: mut OmniVoice): void => {},
+            live: (m: mut OmniVoice, worker, l): void => { realtime(m, ffmpegProg, state, l); }
+        })
+    );
+}
+
+// ---- Languages ----------------------------------------------------------------------------------------------------
+/** The reference's LANG_NAME_TO_ID: "name=id;" pairs, names lower case. */
+function languageTable(): string {
+    return "abadi=kbt;abkhazian=ab;abron=abr;abua=abn;adamawa fulfulde=fub;adyghe=ady;afade=aal;afrikaans=af;" +
+        "agwagwune=yay;aja (benin)=ajg;akebu=keu;alago=ala;albanian=sq;algerian arabic=arq;" +
+        "algerian saharan arabic=aao;ambo-pasco quechua=qva;ambonese malay=abs;amdo tibetan=adx;amharic=am;" +
+        "anaang=anw;angika=anp;antankarana malagasy=xmv;aragonese=an;arbëreshë albanian=aae;" +
+        "arequipa-la unión quechua=qxu;armenian=hy;ashe=ahs;ashéninka perené=prq;askopan=eiv;assamese=as;" +
+        "asturian=ast;atayal=tay;awak=awo;ayacucho quechua=quy;azerbaijani=az;baatonum=bba;bacama=bcy;" +
+        "bade=bde;bafia=ksf;bafut=bfd;bagirmi fulfulde=fui;bago-kusuntu=bqg;baharna arabic=abv;bakoko=bkh;" +
+        "balanta-ganja=bjt;balti=bft;bamenyam=bce;bamun=bax;bangwinji=bsj;banjar=bjn;bankon=abb;baoulé=bci;" +
+        "bara malagasy=bhr;barok=bjk;basa (cameroon)=bas;basa (nigeria)=bzw;bashkir=ba;basque=eu;" +
+        "batak mandailing=btm;batanga=bnm;bateri=btv;bats=bbl;bayot=bda;bebele=beb;belarusian=be;bengali=bn;" +
+        "betawi=bew;bhili=bhb;bhojpuri=bho;bilur=bxf;bima=bhp;bodo=brx;boghom=bux;bokyi=bky;bomu=bmq;" +
+        "bondei=bou;borgu fulfulde=fue;bosnian=bs;brahui=brh;braj=bra;breton=br;buduma=bdm;buginese=bug;" +
+        "bukharic=bhh;bulgarian=bg;bulu (cameroon)=bum;bundeli=bns;bunun=bnn;bura-pabir=bwr;burak=bys;" +
+        "burmese=my;burushaski=bsk;cacaloxtepec mixtec=miu;cajatambo north lima quechua=qvl;" +
+        "cakfem-mushere=cky;cameroon pidgin=wes;campidanese sardinian=sro;cantonese=yue;catalan=ca;" +
+        "cebuano=ceb;cen=cen;central kurdish=ckb;central nahuatl=nhn;central pame=pbs;central pashto=pst;" +
+        "central puebla nahuatl=ncx;central tarahumara=tar;central yupik=esu;" +
+        "central-eastern niger fulfulde=fuq;chadian arabic=shu;chichewa=ny;chichicapan zapotec=zpv;chiga=cgg;" +
+        "chimalapa zoque=zoh;chimborazo highland quichua=qug;chinese=zh;chiquián ancash quechua=qxa;" +
+        "chitwania tharu=the;chokwe=cjk;chuvash=cv;cibak=ckl;coastal konjo=kjc;copainalá zoque=zoc;" +
+        "cornish=kw;corongo ancash quechua=qwa;croatian=hr;cross river mbembe=mfn;cuyamecalco mixtec=xtu;" +
+        "czech=cs;dadiya=dbd;dagbani=dag;dameli=dml;danish=da;dargwa=dar;dazaga=dzg;deccan=dcc;degema=deg;" +
+        "dera (nigeria)=kna;dghwede=dgh;dhatki=mki;dhivehi=dv;dhofari arabic=adf;dijim-bwilim=cfa;dogri=dgo;" +
+        "domaaki=dmk;dotyali=dty;duala=dua;dutch=nl;dũya=ldb;dyula=dyu;eastern balochi=bgp;" +
+        "eastern bolivian guaraní=gui;eastern egyptian bedawi arabic=avl;eastern krahn=kqo;eastern mari=mhr;" +
+        "eastern yiddish=ydd;ebrié=ebr;eggon=ego;egyptian arabic=arz;ejagham=etu;eleme=elm;eloyi=afo;" +
+        "embu=ebu;english=en;erzya=myv;esan=ish;esperanto=eo;estonian=et;eton (cameroon)=eto;ewondo=ewo;" +
+        "extremaduran=ext;fang (equatorial guinea)=fan;fanti=fat;farefare=gur;fe'fe'=fmp;filipino=fil;" +
+        "filomena mata-coahuitlán totonac=tlp;finnish=fi;fipa=fip;french=fr;fulah=ff;galician=gl;" +
+        "gambian wolof=wof;ganda=lg;garhwali=gbm;gawar-bati=gwt;gawri=gwc;gbagyi=gbr;gbari=gby;geji=gyz;" +
+        "gen=gej;georgian=ka;german=de;geser-gorom=ges;gheg albanian=aln;ghomálá'=bbj;gidar=gid;glavda=glw;" +
+        "goan konkani=gom;goaria=gig;goemai=ank;gola=gol;greek=el;guarani=gn;guduf-gava=gdf;" +
+        "guerrero amuzgo=amu;gujarati=gu;gujari=gju;gulf arabic=afb;gurgula=ggg;gusii=guz;gusilay=gsl;" +
+        "gweno=gwe;güilá zapotec=ztu;hadothi=hoj;hahon=hah;haitian=ht;hakha chin=cnh;hakö=hao;halia=hla;" +
+        "hausa=ha;hawaiian=haw;hazaragi=haz;hebrew=he;hemba=hem;herero=hz;highland konjo=kjk;" +
+        "hijazi arabic=acw;hindi=hi;huarijio=var;huautla mazatec=mau;huaxcaleca nahuatl=nhq;huba=hbb;" +
+        "huitepec mixtec=mxs;hula=hul;hungarian=hu;hunjara-kaina ke=hkk;hwana=hwo;ibibio=ibb;icelandic=is;" +
+        "idakho-isukha-tiriki=ida;idoma=idu;igbo=ig;igo=ahl;ikposo=kpo;ikwere=ikw;" +
+        "imbabura highland quichua=qvi;indonesian=id;indus kohistani=mvy;" +
+        "interlingua (international auxiliary language association)=ia;inupiaq=ik;irish=ga;iron ossetic=os;" +
+        "isekiri=its;isoko=iso;italian=it;ito=itw;itzá=itz;ixtayutla mixtec=vmj;izon=ijc;jambi malay=jax;" +
+        "japanese=ja;jaqaru=jqr;jauja wanca quechua=qxw;jaunsari=jns;javanese=jv;jiba=juo;jju=kaj;" +
+        "judeo-moroccan arabic=aju;juxtlahuaca mixtec=vmc;kabardian=kbd;kabras=lkb;kabuverdianu=kea;" +
+        "kabyle=kab;kachi koli=gjk;kairak=ckr;kalabari=ijn;kalasha=kls;kalenjin=kln;kalkoti=xka;kamba=kam;" +
+        "kamo=kcq;kanauji=bjj;kanembu=kbl;kannada=kn;karekare=kai;kashmiri=ks;kathoriya tharu=tkt;kati=bsh;" +
+        "kazakh=kk;keiyo=eyo;khams tibetan=khg;khana=ogo;khetrani=xhe;khmer=km;khowar=khw;kinga=zga;" +
+        "kinnauri=kfk;kinyarwanda=rw;kirghiz=ky;kirya-konzəl=fkk;kochila tharu=thq;kohistani shina=plk;" +
+        "kohumono=bcs;kok borok=trp;kol (papua new guinea)=kol;kom (cameroon)=bkm;koma=kmy;konkani=knn;" +
+        "konzo=koo;korean=ko;korwa=kfp;kota (india)=kfe;koti=eko;kuanua=ksd;kuanyama=kj;kui (india)=uki;" +
+        "kulung (nigeria)=bbu;kuot=kto;kushi=kuh;kwambi=kwm;kwasio=nmg;lala-roba=lla;lamang=hia;lao=lo;" +
+        "larike-wakasihu=alo;lasi=lss;latgalian=ltg;latvian=lv;levantine arabic=apc;liana-seti=ste;" +
+        "liberia kpelle=xpe;liberian english=lir;libyan arabic=ayl;ligurian=lij;lijili=mgi;lingala=ln;" +
+        "lithuanian=lt;loarki=lrk;logooli=rag;logudorese sardinian=src;loja highland quichua=qvj;loloda=loa;" +
+        "longuda=lnu;loxicha zapotec=ztp;luba-lulua=lua;luo=luo;lushai=lus;luxembourgish=lb;" +
+        "maasina fulfulde=ffm;maba (chad)=mde;macedo-romanian=rup;macedonian=mk;mada (cameroon)=mxu;mafa=maf;" +
+        "maithili=mai;malay=ms;malayalam=ml;mali=gcc;malinaltepec me'phaa=tcf;maltese=mt;mandara=tbf;" +
+        "mandjak=mfv;manggarai=mqy;manipuri=mni;mansoanka=msw;manx=gv;maori=mi;marathi=mr;marghi central=mrt;" +
+        "marghi south=mfm;maria (india)=mrr;marwari (pakistan)=mve;masana=mcn;masikoro malagasy=msh;" +
+        "matsés=mcf;mazaltepec zapotec=zpy;mazatlán mazatec=vmz;mazatlán mixe=mzl;mbe=mfo;" +
+        "mbo (cameroon)=mbo;mbum=mdd;medumba=byv;mekeo=mek;meru=mer;mesopotamian arabic=acm;mewari=mtr;" +
+        "min nan chinese=nan;mingrelian=xmf;mitlatongo mixtec=vmm;miya=mkf;mokpwe=bri;moksha=mdf;" +
+        "mom jango=ver;mongolian=mn;moroccan arabic=ary;motu=meu;mpiemo=mcx;mpumpong=mgg;mundang=mua;" +
+        "mungaka=mhk;musey=mse;musgu=mug;musi=mui;naba=mne;najdi arabic=ars;nalik=nal;nawdm=nmz;ndonga=ng;" +
+        "neapolitan=nap;nepali=npi;ngamo=nbh;ngas=anc;ngiemboon=nnh;ngizim=ngi;ngomba=jgo;ngombale=nla;" +
+        "nigerian fulfulde=fuv;nigerian pidgin=pcm;nimadi=noe;nobiin=fia;north mesopotamian arabic=ayp;" +
+        "north moluccan malay=max;northern betsimisaraka malagasy=bmm;northern hindko=hno;" +
+        "northern kurdish=kmr;northern pame=pmq;northern pashto=pbu;northern uzbek=uzn;northwest gbaya=gya;" +
+        "norwegian=no;norwegian bokmål=nb;norwegian nynorsk=nn;notsi=ncf;nyankpa=yes;nyungwe=nyu;nzanyi=nja;" +
+        "nüpode huitoto=hux;occitan=oc;od=odk;odia=ory;odual=odu;omani arabic=acx;orizaba nahuatl=nlv;" +
+        "orma=orc;ormuri=oru;oromo=om;pahari-potwari=phr;paiwan=pwn;panjabi=pa;papuan malay=pmy;" +
+        "parkari koli=kvx;pedi=nso;pero=pip;persian=fa;petats=pex;phalura=phl;piemontese=pms;piya-kwonci=piy;" +
+        "plateau malagasy=plt;polish=pl;poqomam=poc;portuguese=pt;pulaar=fuc;pular=fuf;puno quechua=qxp;" +
+        "pushto=ps;pökoot=pko;qaqet=byx;quiotepec chinantec=chq;rana tharu=thr;rangi=lag;rapoisi=kyx;" +
+        "ratahan=rth;rayón zoque=zor;romanian=ro;romansh=rm;rombo=rof;rotokas=roo;rukai=dru;russian=ru;" +
+        "sacapulteco=quv;saidi arabic=aec;sakalava malagasy=skg;sakizaya=szy;saleman=sau;samba daka=ccg;" +
+        "samba leko=ndi;san felipe otlaltepec popoloca=pow;san francisco del mar huave=hue;" +
+        "san juan atzingo popoloca=poe;san martín itunyoso triqui=trq;san miguel el grande mixtec=mig;" +
+        "sansi=ssi;sanskrit=sa;santa ana de tusi pasco quechua=qxt;santa catarina albarradas zapotec=ztn;" +
+        "santali=sat;santiago del estero quichua=qus;saposa=sps;saraiki=skr;sardinian=sc;saya=say;sediq=trv;" +
+        "serbian=sr;seri=sei;shina=scl;shona=sn;siar-lak=sjr;sibe=nco;sicilian=scn;sihuas ancash quechua=qws;" +
+        "sikkimese=sip;sinaugoro=snc;sindhi=sd;sindhi bhil=sbn;sinhala=si;sinicahua mixtec=xti;" +
+        "sipacapense=qum;siwai=siw;slovak=sk;slovenian=sl;solos=sol;somali=so;soninke=snk;south vokiga=vok;" +
+        "south ucayali ashéninka=cpy;southeastern nochixtlán mixtec=mxy;" +
+        "southern betsimisaraka malagasy=bzc;southern pashto=pbt;southern pastaza quechua=qup;" +
+        "soyaltepec mazatec=vmp;spanish=es;standard arabic=arb;standard moroccan tamazight=zgh;" +
+        "sudanese arabic=apd;sulka=sua;svan=sva;swahili=sw;swedish=sv;tae'=rob;tahaggart tamahaq=thv;" +
+        "taita=dav;tajik=tg;tamil=ta;tandroy-mahafaly malagasy=tdx;tangale=tan;tanosy malagasy=txy;tarok=yer;" +
+        "tatar=tt;tedaga=tuq;telugu=te;tem=kdh;teop=tio;tepeuxila cuicatec=cux;tepinapa chinantec=cte;" +
+        "tera=ttr;terei=buo;termanu=twu;tesaka malagasy=tkg;tetelcingo nahuatl=nhg;teutila cuicatec=cut;" +
+        "thai=th;tibetan=bo;tidaá mixtec=mtx;tidore=tvo;tigak=tgc;tigre=tig;tigrinya=ti;" +
+        "tilquiapan zapotec=zts;tinputz=tpz;tlacoapa me'phaa=tpl;tlacoatzintepec chinantec=ctl;tlingit=tli;" +
+        "toki pona=tok;tomoip=tqp;tondano=tdn;tonsea=txs;tooro=ttj;torau=ttu;torwali=trw;" +
+        "tsimihety malagasy=xmw;tsotso=lto;tswana=tn;tugen=tuy;tuki=bag;tula=tul;tulu=tcy;tunen=tvu;" +
+        "tungag=lcm;tunisian arabic=aeb;tupuri=tui;turkana=tuv;turkish=tr;turkmen=tk;tututepec mixtec=mtu;" +
+        "twi=tw;ubaghara=byc;uighur=ug;ukrainian=uk;umbundu=umb;upper sorbian=hsb;urdu=ur;ushojo=ush;" +
+        "uzbek=uz;vai=vai;vietnamese=vi;votic=vot;võro=vro;waci gbe=wci;wadiyara koli=kxp;waja=wja;" +
+        "wakhi=wbl;wanga=lwg;wapan=juk;warji=wji;welsh=cy;wemale=weo;western frisian=fy;" +
+        "western highland purepecha=pua;western juxtlahuaca mixtec=jmx;western maninkakan=mlq;" +
+        "western mari=mrj;western niger fulfulde=fuh;western panjabi=pnb;wolof=wo;wuzlam=udl;" +
+        "xanaguía zapotec=ztg;xhosa=xh;yace=ekr;yakut=sah;yalahatan=jal;yanahuanca pasco quechua=qur;" +
+        "yangben=yav;yaqui=yaq;yauyos quechua=qux;yekhee=ets;yiddish=yi;yidgha=ydg;yoruba=yo;" +
+        "yutanduchi mixtec=mab;zacatlán-ahuacatlán-tepetzintla nahuatl=nhi;zarma=dje;zaza=zza;zulu=zu;" +
+        "ömie=aom;";
+}

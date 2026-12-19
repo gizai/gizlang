@@ -1,0 +1,359 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: log archives, backups, replication slots and close.
+import {IoError, READ, WRITE, CREATE} from "vok/system";
+import {parseI64} from "vok/text";
+import {ReadResources, readResources} from "@vok/storage/codec";
+import {fileName} from "./log.vok";
+import {Disk, File, ResourcePolicy, resourcePolicy, ResourceContext, ResourceLease, nowhereFile} from "@vok/storage/disk";
+import {ColdHome} from "./segment.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {
+    ioFault,
+    Tx,
+    Engine,
+    ReplicationSlot,
+    SLOT,
+    PendingStorage,
+    pendingContextError,
+    segmentName,
+    StorageContext
+} from "./engine.vok";
+
+/** archiveLogsIn with a caller-issued bounded copying window. */
+export function Engine.archiveLogsWithResources(self: mut Engine, context: ReadResources): bool {
+    try { context.require(); } catch (error) {
+        self.archiveError = `archive admission: ${error.message()}`;
+        return false;
+    }
+    return self.archiveLogsIn(context);
+}
+/** Copies the log's closed files not yet in the archive to it; false when there is an archive
+ * and a copy failed (archiveError says why). */
+export function Engine.archiveLogsIn(self: mut Engine, context: Option<ReadResources>): bool {
+    try {
+        self.log.requirePublished();
+    } catch (error) {
+        self.archiveError = `archive requires fully published WAL: ${error.message()}`;
+        return false;
+    }
+    const a = self.archive;
+    if (a === undefined) { return true; } else {
+        const files = self.log.files;
+        for (const i of range(0, files.length - 1)) {
+            if (files[i] < self.archivedTo) { continue; }
+            const name = fileName(files[i]);
+            let source = nowhereFile();
+            try { const file = self.log.dir.open(name, READ); source = file; } catch (error) {
+                self.archiveError = error.message();
+                return false;
+            }
+            let size: i64 = 0;
+            try { const n = source.size(); size = n; } catch (error) {
+                source.dispose();
+                self.archiveError = `size ${name}: ${error.message()}`;
+                return false;
+            }
+            if (size < 0) {
+                source.dispose();
+                self.archiveError = `negative archive file size: ${name}`;
+                return false;
+            }
+            // The next file starts where this one's frames end; zeros written ahead after them are not copied.
+            if (files[i + 1] - files[i] < size) { size = files[i + 1] - files[i]; }
+            let copied: i64 = -1; let copyError: IoError | undefined = undefined;
+            const c = context;
+            try {
+                if (c === undefined) { copied = a.replaceRange(name, source, 0, size, BACKUP_IO_BYTES); } else {
+                    let owner = c.context();
+                    copied = a.replaceRangeContext(name, source, owner, 0, size, c.windowBytes);
+                }
+            } catch (error) { copyError = error; }
+            const closed = source.dispose();
+            if (copyError !== undefined) {
+                self.archiveError = `archive ${name}: ${copyError.message()}`;
+                return false;
+            }
+            if (copied !== size) { self.archiveError = `short archive publication: ${name}`; return false; }
+            if (!closed) { self.archiveError = `archive source close: ${name}`; return false; }
+            // Only the Store's staged, synced and renamed whole range advances retention.
+            self.archivedTo = files[i + 1];
+        }
+        self.archiveError = "";
+        return true;
+    }
+}
+/** Flush actor-owned pending WAL before the common bounded archive publisher rotates it. */
+export function Engine.archiveNowWithContext(
+    self: mut Engine, storage: mut StorageContext, policy: ResourcePolicy
+): bool throws DbError {
+    const log = self.log; log.requirePublished().mapErr(ioFault);
+    storage.require();
+    const canonical =
+        resourcePolicy(policy.memory, policy.temporary).mapErr(ioFault);
+    if (canonical !== policy) {
+        throw dbError({ kind: "limit" }, "archive requires canonical actor resource policy");
+    }
+    const scope = storage.scope;
+    const context = readResources(scope, policy.pageBytes).mapErr(ioFault);
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    if (self.archive === undefined) { return false; }
+    self.syncWithStorage(storage.pending); return self.archiveNowIn(context);
+}
+function Engine.archiveNowIn(self: mut Engine, context: Option<ReadResources>): bool throws DbError {
+    const log = self.log; log.requirePublished().mapErr(ioFault);
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    if (self.archive === undefined) { return false; }
+    // The caller synced through its storage (archiveNowWithContext): the log holds every commit.
+    if (self.pending.length > 0) { throw pendingContextError(); }
+    if (self.log.end > self.log.start) { self.log.rotate().mapErr(ioFault); }
+    return self.archiveLogsIn(context);
+}
+/** A backup through the actor's storage: its reads are charged to the actor's scope. */
+export function Engine.backupWithContext(
+    self: mut Engine, to: Disk, wall: i64, storage: mut StorageContext, policy: ResourcePolicy
+): i64 throws DbError {
+    const log = self.log; log.requirePublished().mapErr(ioFault);
+    storage.require();
+    const canonical =
+        resourcePolicy(policy.memory, policy.temporary).mapErr(ioFault);
+    if (canonical !== policy) {
+        throw dbError({ kind: "limit" }, "backup requires canonical actor resource policy");
+    }
+    if (wall < 0) { throw dbError({ kind: "invalid" }, "backup wall time must be nonnegative"); }
+    if ((to.list("").mapErr(ioFault)).length !== 0) {
+        throw dbError({ kind: "invalid" }, "the backup directory is not empty");
+    }
+    self.syncWithStorage(storage.pending);
+    const scope = storage.scope;
+    const context = readResources(scope, policy.pageBytes).mapErr(ioFault);
+    return self.backupIn(to, wall, context);
+}
+function Engine.backupIn(self: mut Engine, to: Disk, wall: i64, context: Option<ReadResources>): i64 throws DbError {
+    const log = self.log; log.requirePublished().mapErr(ioFault);
+    if (wall < 0) { throw dbError({ kind: "invalid" }, "backup wall time must be nonnegative"); }
+    const existing = to.list("").mapErr(ioFault);
+    if (existing.length > 0) { throw dbError({ kind: "invalid" }, "the backup directory is not empty"); }
+    const lsn = self.checkpointNow();
+    for (const id of self.cold[0].stored) { copyBackupFile(self.dir, to, segmentName(id), context); }
+    for (const start of self.log.files) { copyBackupFile(self.dir, to, fileName(start), context); }
+    // The manifest names only completely copied files; BACKUP_LABEL certifies completion.
+    copyBackupFile(self.dir, to, "MANIFEST", context);
+    copyBackupFile(self.dir, to, "STATS", context);
+    let admission: ResourceLease | undefined = undefined;
+    const c2 = context;
+    if (c2 !== undefined) {
+        admission =
+            (ResourceContext.scoped(c2.scope).reserve(1024, 0)).mapErr(ioFault);
+    }
+    let label = utf8(`lsn=${lsn}\nwall=${wall}\nclock=${self.clock}\n`);
+    const expectedLabelBytes = label.length;
+    let labelBytes: i64 = -1; let labelError: IoError | undefined = undefined;
+    let releaseError: IoError | undefined = undefined;
+    try { labelBytes = to.replaceFile("BACKUP_LABEL", label); } catch (error) { labelError = error; }
+    label = b"";
+    const c3 = context;
+    if (c3 !== undefined) {
+        try {
+            ({ kind: "scoped", scope: c3.scope } satisfies ResourceContext).release(admission!);
+        } catch (error) { releaseError = error; }
+    }
+    if (labelError !== undefined) { throw ioFault(labelError); }
+    if (releaseError !== undefined) { throw ioFault(releaseError); }
+    if (labelBytes !== expectedLabelBytes) {
+        throw dbError({ kind: "io" }, "short backup completion label replacement");
+    }
+    const directorySynced = to.sync().mapErr(ioFault);
+    if (!directorySynced) { throw dbError({ kind: "io" }, "backup directory sync refused"); }
+    return lsn;
+}
+/** The Engine owns checkpoint/backup publication. Store owns exact bounded copying;
+ * an error closes both handles and leaves an explicitly incomplete destination. */
+const BACKUP_IO_BYTES: i64 = 65536;
+function copyBackupFile(from: Disk, to: Disk, name: string, context: Option<ReadResources>): i64 throws DbError {
+    const source = from.open(name, READ).mapErr(ioFault);
+    let size: i64 = 0;
+    try { size = source.size(); } catch (error) { source.dispose(); throw ioFault(error); }
+    if (size < 0) {
+        source.dispose();
+        throw dbError({ kind: "io" }, `negative backup source size: ${name}`);
+    }
+    let opened: File | undefined = undefined;
+    try { opened = to.open(name, WRITE | CREATE); } catch (error) { source.dispose(); throw ioFault(error); }
+    const target = opened!;
+    let n: i64 = -1; let copyError: IoError | undefined = undefined;
+    const c = context;
+    try {
+        if (c === undefined) { n = source.copyRangeTo(target, 0, 0, size, BACKUP_IO_BYTES); } else {
+            let credits = c.context();
+            n = source.copyRangeContext(target, credits, 0, 0, size, c.windowBytes);
+        }
+    } catch (error) { copyError = error; }
+    // A sync runs only after a complete copy; both handles close before any failure goes on.
+    let durable = true; let syncError: IoError | undefined = undefined;
+    if (copyError === undefined) {
+        try { durable = target.sync(); } catch (error) { syncError = error; }
+    }
+    const targetClosed = target.dispose();
+    const sourceClosed = source.dispose();
+    if (copyError !== undefined) { throw ioFault(copyError); }
+    if (syncError !== undefined) { throw ioFault(syncError); }
+    if (!durable) { throw dbError({ kind: "io" }, `backup file sync refused: ${name}`); }
+    if (!targetClosed || !sourceClosed) {
+        throw dbError({ kind: "io" }, `backup file close failed: ${name}`);
+    }
+    return n;
+}
+/** A new slot of NODE in TX that keeps the log from LSN (a completed online backup's cut): its id is past every slot's. */
+export function Engine.createSlot(self: Engine, tx: mut Tx, lsn: i64, node: string): i64 throws DbError {
+    if (lsn < 0 || lsn > self.log.end) {
+        throw dbError({ kind: "protocol" }, "backup retention is outside this primary's log");
+    }
+    let slot: i64 = 1;
+    for (const id of self.slots.keys()) {
+        if (id >= slot) {
+            if (id === 9223372036854775807) {
+                throw dbError({ kind: "limit" }, "replication slot ids exhausted");
+            }
+            slot = id + 1;
+        }
+    }
+    self.setObject(tx, SLOT, `${slot}`, `${lsn} ${node}`);
+    return slot;
+}
+/** The slots of the catalog's slot records (after an open, a commit or a receive changed them): a slot the log dropped
+ * goes, and a position in memory past its record stays. */
+export function Engine.refreshSlots(self: mut Engine): void {
+    let next = new Map<i64, ReplicationSlot>();
+    const prefix = `${SLOT}\u0001`;
+    for (const k of self.objects.keys()) {
+        if (!k.startsWith(prefix)) { continue; }
+        const id = parseI64(k.byteSlice(prefix.byteLength, k.byteLength)).valueOr(-1);
+        const text = self.objects.get(k)!; const space = text.byteIndexOf(" ");
+        if (id <= 0 || space < 0) { continue; }
+        const retained = parseI64(text.byteSlice(0, space)).valueOr(-1);
+        if (retained < 0) { continue; }
+        let slot: ReplicationSlot = {
+            retained: retained, confirmed: -1, node: text.byteSlice(space + 1, text.byteLength)
+        };
+        const held = self.slots.get(id);
+        if (held !== undefined) {
+            slot.confirmed = held.confirmed;
+            if (held.retained > slot.retained) { slot.retained = held.retained; }
+        }
+        next.set(id, slot);
+    }
+    self.slots = next;
+}
+/** The records of the slots whose position in memory passed their record, in TX; how many. The leader logs them at each
+ * checkpoint, so a follower's copy of a slot keeps no more log than the slot needs. */
+export function Engine.slotRecords(self: Engine, tx: mut Tx): i64 {
+    let n: i64 = 0;
+    for (const id of self.slots.keys()) {
+        const slot = self.slots.get(id)!;
+        const text = `${slot.retained} ${slot.node}`;
+        if ((self.object(SLOT, `${id}`) ?? "") !== text) { self.setObject(tx, SLOT, `${id}`, text); n += 1; }
+    }
+    return n;
+}
+/** The slots as `node retained confirmed` (confirmed -1 when no standby or subscriber confirmed since this engine
+ * opened), for pg_replication_slots. */
+export function Engine.slotTexts(self: Engine): Vec<Vec<string>> {
+    let out: Vec<Vec<string>> = [];
+    for (const id of self.slots.keys()) {
+        const s = self.slots.get(id)!;
+        out.push([s.node, `${s.retained}`, `${s.confirmed}`]);
+    }
+    return out;
+}
+/** The standby of `slot` has its log durable to `lsn`. */
+export function Engine.confirm(self: mut Engine, slot: i64, lsn: i64): bool throws DbError {
+    if (lsn < 0 || lsn > self.log.end) {
+        throw dbError({ kind: "protocol" }, "replication acknowledgement is outside this primary's log");
+    }
+    const current = self.slots.get(slot);
+    if (current !== undefined) {
+        if (lsn <= current.retained && lsn <= current.confirmed) { return true; }
+        let updated = current;
+        if (lsn > updated.retained) { updated.retained = lsn; }
+        if (lsn > updated.confirmed) { updated.confirmed = lsn; }
+        self.slots.set(slot, updated); return true;
+    } else {
+        throw dbError(
+            { kind: "missing_object" },
+            `replication slot ${slot} does not exist on this primary: base the standby again from an empty directory`
+        );
+    }
+}
+/** A new branch cannot inherit old-history durability evidence. Retention is unchanged. */
+export function Engine.clearConfirmations(self: mut Engine): void {
+    for (const id of self.slots.keys()) {
+        let slot = self.slots.get(id)!;
+        slot.confirmed = -1;
+        self.slots.set(id, slot);
+    }
+}
+/** Drops a standby's slot in TX: once TX commits, the log it held may go at the next checkpoint. */
+export function Engine.dropSlot(self: Engine, tx: mut Tx, slot: i64): bool throws DbError {
+    if (!self.slots.has(slot)) {
+        throw dbError({ kind: "missing_object" }, `replication slot ${slot} does not exist`);
+    }
+    self.setObject(tx, SLOT, `${slot}`, "");
+    return true;
+}
+
+export function Engine.closeWithStorage(self: mut Engine, storage: mut PendingStorage): bool throws DbError {
+    if (self.log.closing() || (self.failed === "" && storage.pages.poisoned)) {
+        storage.requireCleanup(self); return self.retryClose();
+    }
+    if (self.failed === "") { storage.require(self.pendingStored); }
+    // The log and homes are released even when the sync failed; that failure goes on before the close check.
+    let closed = false;
+    try { self.syncWithStorage(storage); } finally { closed = self.finishClose(); }
+    return closeChecked(closed);
+}
+function Engine.closedCut(self: Engine): i64 throws DbError {
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    if (
+        self.unsynced()
+            || self.clock !== self.committed
+            || self.log.received !== self.log.end
+            || self.log.groupOwner !== undefined
+    ) {
+        throw dbError({ kind: "protocol" }, "WAL cleanup retry cannot certify an unpublished commit cut");
+    }
+    return self.committed;
+}
+function Engine.retryClose(self: mut Engine): bool throws DbError {
+    // A cut that is not certified keeps the log open when the engine is not failed: nothing is released.
+    if (self.failed === "") { self.closedCut(); return closeChecked(self.finishClose()); }
+    let closed = false;
+    try { self.closedCut(); } finally { closed = self.finishClose(); }
+    return closeChecked(closed);
+}
+function Engine.finishClose(self: mut Engine): bool throws DbError {
+    const closed = self.log.dispose();
+    // The cells of the cold homes live until the task that made them ends: a task that opens engines one after another
+    // kept the columns of each (R011 in tests/db/core.test.vok engineCrash), and their nine cells a segment (R011 after
+    // about 80 opens of ClickBench's 812 segments). With no snapshot open nothing reads them again, and they close; with
+    // one, they are emptied, and a late read reads back.
+    let homes = new Map<string, ColdHome>();
+    for (const home of self.cold[0].homes.values()) { homes.set(home.path, home); }
+    for (const home of self.cold[0].leaving.values()) { homes.set(home.path, home); }
+    for (const home of self.coldHomes().values()) { homes.set(home.path, home); }
+    const shut = self.open.size() === 0;
+    for (const home of homes.values()) {
+        if (shut) { home.dispose(); } else { home.release(); }
+    }
+    return closed;
+}
+/** A WAL file that did not close keeps its engine for a cleanup retry (Engine.retryClose). */
+function closeChecked(closed: bool): bool throws DbError {
+    if (!closed) {
+        throw dbError({ kind: "io" }, "WAL file close did not succeed; retain the original Engine for cleanup retry");
+    }
+    return true;
+}
+
+// ---- Persisted physical Table backing -------------------------------------------------------

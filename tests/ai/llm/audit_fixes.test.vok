@@ -1,0 +1,488 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Regression and unit tests for the 2026-12-14 inference audit fixes and modular serving components:
+// - Prometheus label escaping, multi-replica OpenMetrics merging, and OTLP JSON span encoding
+// - Active-request host-RAM KV spill pool (spill, LRU eviction, restore, slot drop)
+// - Multi-node cluster topology planning and GIZPP1 activation frame wire roundtrip
+// - Bit-exact 128x128 block-scaled FP8 packing (f8Packed with per-block scales)
+// - FP8 MoE pack_mma threshold at C=16/C=32 and automatic drafter discovery
+// - GIZKV5 record serialization preserving compact-indexer raw keys (`ik`)
+import {expect, test} from "vok/test";
+import * as Json from "vok/json";
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as G from "@vok/hw/gpu";
+import * as Hub from "../../../ai/netops/hub.vok";
+import * as Lora from "../../../ai/lora.vok";
+import * as Gemm from "../../../ai/llm/gemm.vok";
+import * as Q from "../../../ai/quant.vok";
+import * as Plan from "../../../ai/llm/plan.vok";
+import * as Catalog from "../../../ai/llm/catalog.vok";
+import * as Kept from "../../../ai/llm/kept.vok";
+import * as Telemetry from "../../../ai/llm/telemetry.vok";
+import * as KvSpill from "../../../ai/llm/kvspill.vok";
+import * as DistInfer from "../../../ai/llm/dist_infer.vok";
+import * as Arch from "../../../ai/llm/arch.vok";
+import * as State from "../../../ai/llm/state.vok";
+import * as Generate from "../../../ai/llm/generate.vok";
+import * as Engine from "../../../ai/llm/engine.vok";
+import * as Model from "../../../ai/llm/model.vok";
+import * as Flash from "../../../ai/llm/flash.vok";
+import * as Store from "../../../ai/parts/store.vok";
+import {tinyModel, converted} from "./tiny.vok";
+
+test("DeepSeek Flash release names select distinct upstream weights", () => {
+    const known = Catalog.chatModels();
+    expect(Catalog.findIn(known, "deepseek-v4.1-flash-1214").repo).toBe("deepseek-ai/DeepSeek-V4.1-Flash-1214");
+    expect(Catalog.findIn(known, "deepseek-v4.1-flash").repo).toBe("deepseek-ai/DeepSeek-V4.1-Flash-1017");
+});
+
+test("telemetry escapes labels, merges multi-replica metrics contiguously, and encodes OTLP span", () => {
+    expect(Telemetry.escapeLabel("a\\b\"c\nd")).toBe("a\\\\b\\\"c\\nd");
+    const r1 = "# HELP gizai_requests_total Total\n# TYPE gizai_requests_total counter\ngizai_requests_total 5\n" +
+        "# HELP gizai_ttft_seconds TTFT\n# TYPE gizai_ttft_seconds histogram\n" +
+        "gizai_ttft_seconds_bucket{model=\"m\",le=\"0.1\"} 2\ngizai_ttft_seconds_count{model=\"m\"} 2\n";
+    const r2 = "# HELP gizai_requests_total Total\n# TYPE gizai_requests_total counter\ngizai_requests_total 9\n" +
+        "# HELP gizai_ttft_seconds TTFT\n# TYPE gizai_ttft_seconds histogram\n" +
+        "gizai_ttft_seconds_bucket{model=\"m\",le=\"0.1\"} 4\ngizai_ttft_seconds_count{model=\"m\"} 4\n";
+    // Even if replica 0 failed and only replicas 1 & 2 responded, headers are emitted once per family and samples stay contiguous.
+    const merged = Telemetry.mergeReplicaMetrics([{ replica: 1, text: r1 }, { replica: 2, text: r2 }]);
+    expect(merged.split("# TYPE gizai_requests_total counter").length).toBe(2);
+    expect(merged.split("# TYPE gizai_ttft_seconds histogram").length).toBe(2);
+    const iReq1 = merged.indexOf("gizai_requests_total{replica=\"1\"} 5");
+    const iReq2 = merged.indexOf("gizai_requests_total{replica=\"2\"} 9");
+    const iTtftType = merged.indexOf("# TYPE gizai_ttft_seconds histogram");
+    expect(iReq1 >= 0 && iReq2 > iReq1 && iTtftType > iReq2).toBe(true);
+
+    const span = Telemetry.startSpan([{ name: "traceparent", value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" }], "POST /v1/chat/completions");
+    expect(span.traceId).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
+    expect(span.parentSpanId).toBe("00f067aa0ba902b7");
+    const otlp = string(Telemetry.encodeOtlpSpan(span, span.startNs + 1000, true, [{ key: "model", value: "qwen4" }], "vok-llm"));
+    expect(otlp.includes("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\"")).toBe(true);
+    expect(otlp.includes("\"parentSpanId\":\"00f067aa0ba902b7\"")).toBe(true);
+});
+
+test("kvspill spills, evicts LRU within budget, restores, and drops slots", () => {
+    let pool = KvSpill.newSpillPool(12);
+    expect(KvSpill.spillPage(pool, 0, 0, b"aaaa")).toBe(true);
+    expect(KvSpill.spillPage(pool, 0, 1, b"bbbb")).toBe(true);
+    expect(KvSpill.spillPage(pool, 1, 0, b"cccc")).toBe(true);
+    expect(KvSpill.spillStats(pool).bytes).toBe(12);
+    // 4th page triggers LRU eviction of (0, 0)
+    expect(KvSpill.spillPage(pool, 1, 1, b"dddd")).toBe(true);
+    expect(KvSpill.hasSpilledPage(pool, 0, 0)).toBe(false);
+    expect(KvSpill.hasSpilledPage(pool, 0, 1)).toBe(true);
+    expect(KvSpill.spillStats(pool).evictionsTotal).toBe(1);
+    const got = KvSpill.takeSpilledPage(pool, 0, 1);
+    expect(got !== undefined && got! === b"bbbb").toBe(true);
+    expect(KvSpill.dropSlotSpills(pool, 1)).toBe(8);
+    expect(KvSpill.spillStats(pool).pages).toBe(0);
+});
+
+test("dist_infer plans multi-node topology and roundtrips GIZPP1 activation frames", () => {
+    let a = Arch.blank("qwen4", 2048, 16, 128, 40);
+    a.kv = 4; a.ffn = 512; a.experts = 256; a.topK = 8;
+    const plan = DistInfer.planCluster(a, [
+        { rank: 0, host: "node0", port: 9100, gpus: 4, vramBytes: 128_000_000_000, hasP2p: true, rdmaActive: true },
+        { rank: 1, host: "node1", port: 9100, gpus: 4, vramBytes: 128_000_000_000, hasP2p: true, rdmaActive: true }
+    ]);
+    expect(plan.nodes).toBe(2);
+    expect(plan.worldGpus).toBe(8);
+    expect(plan.useRdma).toBe(true);
+    expect(plan.layerRanges[0][1] - plan.layerRanges[0][0]).toBe(20);
+    expect(plan.layerRanges[1][1] - plan.layerRanges[1][0]).toBe(20);
+
+    const hidden: Vec<f32> = [1.5, -2.25, 0.0, 42.0, -0.5, 3.75];
+    const frame = DistInfer.f32Frame(7, 1, 2, 3, hidden);
+    const wire = DistInfer.encodeActivationFrame(frame);
+    const decoded = DistInfer.decodeActivationFrame(wire);
+    expect(decoded.stepId).toBe(7);
+    expect(decoded.stage).toBe(1);
+    const back = DistInfer.frameToF32(decoded);
+    expect(back.length).toBe(6);
+    expect(Math.abs(f64(back[3]) - 42.0) < 1.0e-6).toBe(true);
+});
+
+test("f8Packed preserves per-128K-group block scales and moeUnitRows enables FP8 MMA at C=16/32", () => {
+    const k: i64 = 256; // 2 groups of GROUP=128
+    const rows: i64 = 16;
+    let raw: bytes = new Array(rows * k).fill(0x38u); // E4M3 1.0
+    let blockUnits: Vec<f64> = [];
+    for (const r of range(0, rows)) {
+        blockUnits.push(0.5);  // group 0 scale
+        blockUnits.push(2.0);  // group 1 scale
+    }
+    const packed = Q.f8Packed(raw, [], rows, k, blockUnits);
+    expect(packed.scales.length).toBe(2 * 16 * 2); // 2 groups * 16 rows * 2 bytes (F16)
+    expect(packed.scales.readU16LE(0)).toBe(Math.halfBits(0.5));
+    expect(packed.scales.readU16LE(32)).toBe(Math.halfBits(2.0));
+
+    // Qwen4-35B-A3B (256 experts, topK=8): C=16 and C=32 AR must select ur=16 pack_mma (not 4-row GEMV)
+    expect(Plan.moeUnitRows(16, "pack_mma", 256, 8, 64, false)).toBe(16);
+    expect(Plan.moeUnitRows(32, "pack_mma", 256, 8, 64, false)).toBe(16);
+    expect(Plan.moeUnitRows(4, "pack_mma", 256, 8, 64, false)).toBe(4);
+});
+
+test("discoverDrafter matches community fine-tunes and GIZKV5 preserves ik raw keys", () => {
+    const cfg = Json.parse("{\"model_type\":\"qwen3_5_moe\",\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_experts\":256}")!;
+    const found = Catalog.discoverDrafter("community/my-custom-finetune", cfg);
+    expect(found !== undefined && found! === "RadixArk/Qwen4-35B-A3B-Dflash2").toBe(true);
+
+    const k: State.Kept = {
+        id: 1, tokens: [10, 20, 30], long: false, lora: -1, common: false,
+        marks: [{ at: 3, conv: [], state: [], pages: [], ple: [1.0, 2.0], ik: [0.25, -0.75, 4.0], file: "" }],
+        pages: [], keys: [], values: [], means: [], used: 1, stages: [], file: ""
+    };
+    const encoded = Kept.record(k);
+    const decoded = Kept.recordOf(encoded, "/tmp/test.rec");
+    expect(decoded !== undefined).toBe(true);
+    expect(decoded!.marks[0].ik !== undefined && decoded!.marks[0].ik!.length === 3).toBe(true);
+    expect(Math.abs(f64(decoded!.marks[0].ik![1]) + 0.75) < 1.0e-6).toBe(true);
+});
+
+test("multi-node TCP pipeline exchanges GIZPP1 activations end-to-end over loopback", () => {
+    const portCh = Task.channel<i64>(1);
+    const serverTask = Task.spawn((): string => {
+        try {
+            DistInfer.serveActivationStage("127.0.0.1", 0, (req: DistInfer.ActivationFrame): DistInfer.ActivationFrame throws string => {
+                const inp = DistInfer.frameToF32(req);
+                let out: Vec<f32> = [];
+                for (const v of inp) { out.push(f64(v) * 2.0 + 1.0); }
+                return DistInfer.f32Frame(req.stepId, req.stage + 1, req.rows, req.dim, out);
+            }, 1, (bound: i64): void => {
+                Task.trySend(portCh, bound);
+            });
+            return "";
+        } catch (e) { return e; }
+    });
+    const gotPort = Task.receive(portCh);
+    const bound = gotPort !== undefined ? gotPort.value : 0;
+    expect(bound > 0).toBe(true);
+    const ep = DistInfer.parseEndpoint(`127.0.0.1:${bound}`);
+    const sent = DistInfer.f32Frame(42, 0, 2, 4, [1.0, -2.0, 3.5, 0.0, 4.0, -0.5, 2.0, 8.0]);
+    const resp = DistInfer.exchangeActivation(ep.host, ep.port, sent);
+    const err = Task.join(serverTask);
+    expect(err).toBe("");
+    expect(resp.stepId).toBe(42);
+    expect(resp.stage).toBe(1);
+    const vals = DistInfer.frameToF32(resp);
+    expect(vals.length).toBe(8);
+    expect(Math.abs(f64(vals[0]) - 3.0) < 1.0e-5).toBe(true);
+    expect(Math.abs(f64(vals[1]) + 3.0) < 1.0e-5).toBe(true);
+    expect(Math.abs(f64(vals[7]) - 17.0) < 1.0e-5).toBe(true);
+});
+
+test("QAD/GSQ-RCO mixed-precision preserves float sensitive layers as BF16 by default and HTTP errors track in telemetry", () => {
+    const p: Arch.Part = {
+        name: "0.qkv", linear: true, sources: ["model.layers.0.self_attn.q_proj.weight"],
+        bits: 0, change: "", scale: 1.0
+    };
+    const fakeView: Plan.WeightView = {
+        name: "model.layers.0.self_attn.q_proj.weight", shape: [128, 128], dtype: "BF16",
+        stored: { path: "", name: "", dtype: "BF16", shape: [128, 128], offset: 0, size: 0, interleaved: 0, data: b"" },
+        quant: 0, inputs: 128, blocks: "", unit: "", inverse: false, divisor: "", smoothScale: "", inputScale: ""
+    };
+    // Mixed-precision coded checkpoint (source.coded = true) with float sensitive layer defaults to BF16 without recoding.
+    const spec = Plan.planned(p, [fakeView], { layers: Q.NV4, head: Q.F8 }, { plain: true, coded: true }, true);
+    expect(spec.format).toBe(Q.BF16);
+    expect(spec.rotation).toBe(0);
+
+    // FP8 fusedSmall is enabled for F8 MoE small batches.
+    let a = Arch.blank("qwen4", 2048, 16, 128, 4);
+    a.kv = 4; a.ffn = 512; a.experts = 64; a.topK = 8; a.plain = true;
+    const ep = Plan.executionPlanFor(a, "cuda", "sm_120", false, false, false);
+    const edge = Plan.planMoeEdge(a, ep, 1, false, true, false, Q.F8, false, false, false, 64);
+    expect(edge.fusedSmall).toBe(true);
+
+    // Telemetry HTTP error tracking + W3C traceparent header attachment.
+    Telemetry.recordHttpError(429);
+    const lines = Telemetry.httpErrorLines();
+    expect(lines.includes("gizai_http_errors_total{status=\"429\"}")).toBe(true);
+});
+
+test("active KV spill frees VRAM pages in makeRoom without length truncation and resets cleanly", () => {
+    const tmp = `/tmp/vok-audit-spill-${sys.time()}`;
+    sys.makeDirectories(tmp);
+    try {
+        const dir = converted(tmp, "llama", Q.BF16);
+        const m = Model.loadOnDevice(dir, "cpu");
+        let e = m.engine({ slots: 1, context: 64, kvSpillBytes: 1_048_576 })!;
+        // Simulate a saturated 2-page GPU KV pool held by a single active slot (slot 0).
+        e.device.refs = [1, 1];
+        e.device.free = [];
+        e.device.pages[0] = [0, 1];
+        e.device.maxPages = 4;
+        e.device.table = [0.0, 1.0, 0.0, 0.0];
+        e.queue.turns[0].id = 101;
+        let prog: Vec<State.Progress> = [];
+        Generate.makeRoom(e, prog);
+        // Must spill logical page 0 to host RAM, mark device.table[0] = -1, and free physical page 0 instead of terminating with end="length".
+        expect(prog.length).toBe(0);
+        expect(e.device.free.length).toBe(1);
+        expect(e.device.pages[0][0]).toBe(-1);
+        expect(e.device.table[0]).toBe(-1.0);
+        expect(e.device.spilledPages[0].length).toBe(1);
+        expect(KvSpill.spillStats(e.device.spill).spillsTotal).toBe(1);
+        // Restoring logical page 0 pops the free page back into device.pages[0][0] and updates device.table[0].
+        expect(Generate.restoreActiveSlotPage(e, 0, 0)).toBe(true);
+        expect(e.device.pages[0][0] >= 0).toBe(true);
+        expect(e.device.table[0]).toBe(f64(e.device.pages[0][0]));
+        expect(e.device.spilledPages[0].length).toBe(0);
+        expect(KvSpill.spillStats(e.device.spill).restoresTotal).toBe(1);
+        // Spill again and verify Engine.reset(0) drops all spilled pages for slot 0.
+        expect(Generate.spillActiveSlotPage(e, 0)).toBe(true);
+        expect(KvSpill.spillStats(e.device.spill).pages).toBe(1);
+        e.reset(0);
+        expect(KvSpill.spillStats(e.device.spill).pages).toBe(0);
+    } finally {
+        try { sys.removeTree(tmp); } catch { /* cleanup temp fixture */ }
+    }
+});
+
+test("real two-node Engine.serveStage + clusterNext executes pipeline forward over loopback TCP", () => {
+    const tmp = `/tmp/vok-audit-pipe-${sys.time()}`;
+    sys.makeDirectories(tmp);
+    try {
+        const dir = converted(tmp, "llama", Q.BF16);
+        const portCh = Task.channel<i64>(1);
+        const stage1Task = Task.spawn((): string => {
+            try {
+                const m1 = Model.loadOnDevice(dir, "cpu");
+                let e1 = m1.engine({ slots: 2, context: 64, drafts: 0 })!;
+                e1.serveStage("127.0.0.1", 0, 2, (bound: i64): void => { Task.trySend(portCh, bound); });
+                return "";
+            } catch (err) { return err; }
+        });
+        const gotPort = Task.receive(portCh);
+        const port = gotPort !== undefined ? gotPort.value : 0;
+        expect(port > 0).toBe(true);
+        const m0 = Model.loadOnDevice(dir, "cpu");
+        let e0 = m0.engine({ slots: 2, context: 64, drafts: 0, clusterNext: `127.0.0.1:${port}` })!;
+        // Two consecutive multi-slot steps over the same persistent keep-alive TCP connection.
+        const out0 = e0.step([1, 2, 3], [0, 0, 1], [1, 2]);
+        const out1 = e0.step([4, 5], [0, 1], [0, 1]);
+        const err = Task.join(stage1Task);
+        expect(err).toBe("");
+        expect(out0.length).toBe(2 * m0.arch.vocab);
+        expect(out1.length).toBe(2 * m0.arch.vocab);
+        expect(Math.isFinite(f64(out0[0])) && Math.isFinite(f64(out1[0]))).toBe(true);
+    } finally {
+        try { sys.removeTree(tmp); } catch { /* cleanup temp fixture */ }
+    }
+});
+
+test("DTYPE_F32_STEP multi-slot framing, cluster-listen flag parsing, and telemetry finishInferenceSpan", () => {
+    const hidden: Vec<f32> = [1.0, 2.0, 3.0, 4.0, -5.0, 6.0, -7.0, 8.0];
+    const sf = DistInfer.f32StepFrame(99, 0, [0, 2], [5, 11], 4, hidden);
+    const wire = DistInfer.encodeActivationFrame(sf);
+    const dec = DistInfer.decodeStepFrame(DistInfer.decodeActivationFrame(wire));
+    expect(dec.slots.length).toBe(2);
+    expect(dec.slots[0]).toBe(0);
+    expect(dec.slots[1]).toBe(2);
+    expect(dec.positions[0]).toBe(5);
+    expect(dec.positions[1]).toBe(11);
+    expect(dec.hidden.length).toBe(8);
+    expect(Math.abs(f64(dec.hidden[4]) + 5.0) < 1.0e-6).toBe(true);
+
+    const parsed = Engine.engineFlags(["--cluster-listen", "0.0.0.0:9200", "--cluster-next", "10.0.0.2:9200"]);
+    expect(parsed.options.clusterListen ?? "").toBe("0.0.0.0:9200");
+    expect(parsed.options.clusterNext ?? "").toBe("10.0.0.2:9200");
+    const ep = Engine.parseClusterEndpoint(parsed.options.clusterListen!);
+    expect(ep.host).toBe("0.0.0.0");
+    expect(ep.port).toBe(9200);
+
+    const sp = Telemetry.startSpan([], "POST /v1/embeddings");
+    Telemetry.finishInferenceSpan(sp, true, "test-model", 10, 0, "stop", "", "adapter-a");
+});
+
+test("gemmNv balanced split-K avoids empty-split ring desync when stages % splits !== 0 (kk=2560, splits=8)", () => {
+    const g = G.open();
+    if (g === undefined) { return; }
+    // kk=2560 has 20 NV_STAGE=128 stages; ceiling split-K with splits=8 previously gave split 7 an empty range
+    // [20, 20), causing OOB TMA reads and permanent persistent-CTA ring desync (NaN logits at C=2..6).
+    // Use n=8192 (64*8=512 tiles > SM count) so persistent CTAs wrap across multiple tiles with 2- and 3-stage splits.
+    const n: i64 = 8192; const kk: i64 = 2560; const rows: i64 = 2;
+    let wBlock: Vec<f32> = new Array(16 * kk).fill(0.0);
+    for (const i of range(0, 16 * kk)) { wBlock[i] = f64(((i * 37 + 11) % 29) - 14) * 0.05; }
+    const u0 = Q.nvUnit(1.0);
+    const q = Q.nvQuantized(wBlock, 0, 16, kk, new Array(16).fill(u0));
+    const one = Q.nvPacked(q.codes, q.scales, 16, kk);
+    let allCodes: bytes = b""; let allScales: bytes = b"";
+    for (const _b of range(0, n / 16)) {
+        allCodes += one.codes;
+        allScales += one.scales;
+    }
+    let book: Vec<f32> = new Array(n).fill(f64(u0));
+    let w: State.DeviceLinear = {
+        n, k: kk, format: Q.NV4,
+        codes: g.uploadBytes(allCodes),
+        scales: g.uploadBytes(allScales),
+        book: g.upload(book)!,
+        turned: false, maps: [], base: 0, id: 0
+    };
+    if (!Gemm.fp4Products(g, w)) { return; }
+    w.maps = Gemm.nvMaps(g, w)!;
+    let xVals: Vec<f32> = new Array(rows * kk).fill(0.0);
+    for (const i of range(0, rows * kk)) { xVals[i] = f64(((i * 19 + 5) % 23) - 11) * 0.1; }
+    const xBuf = g.upload(xVals)!;
+    const y1 = g.buffer(rows * n)!;
+    const y8 = g.buffer(rows * n)!;
+    const scratch = g.buffer(16 * rows * n)!;
+    const x8 = g.buffer(Math.maxI64(65536, 4 * Gemm.nvLines(rows) * kk))!;
+    Gemm.gemm(g, w, xBuf.address(), y1.address(), rows, 1, 1, false, scratch.address(), x8.address(), rows);
+    Gemm.gemm(g, w, xBuf.address(), y8.address(), rows, 1, 8, false, scratch.address(), x8.address(), rows);
+    const out1 = g.download(y1, rows * n);
+    const out8 = g.download(y8, rows * n);
+    let maxDiff = 0.0; let nans: i64 = 0;
+    for (const i of range(0, rows * n)) {
+        if (!Math.isFinite(f64(out8[i]))) { nans += 1; continue; }
+        const d = Math.abs(f64(out8[i]) - f64(out1[i]));
+        if (d > maxDiff) { maxDiff = d; }
+    }
+    expect(nans).toBe(0);
+    expect(maxDiff < 1.0e-3).toBe(true);
+});
+
+test("Windows drive-letter and UNC paths resolve as local models, not HF repos, and cannot bypass relative LoRA guard", () => {
+    expect(Hub.isLocalPath("/tmp/model")).toBe(true);
+    expect(Hub.isLocalPath("C:/Projects/giz-local/models/Flash")).toBe(true);
+    expect(Hub.isLocalPath("C:\\Projects\\giz-local\\models\\Flash")).toBe(true);
+    expect(Hub.isLocalPath("d:/models/qwen")).toBe(true);
+    expect(Hub.isLocalPath("\\\\server\\share\\model")).toBe(true);
+    expect(Hub.isLocalPath("vok-sh/Qwen4-35B-A3B-Vok-NV4")).toBe(false);
+    expect(Hub.isLocalPath("qwen3.5-0.8b:bf16")).toBe(false);
+
+    expect(Hub.normalizeLocalPath("C:\\Projects\\giz-local\\models\\Flash")).toBe("C:/Projects/giz-local/models/Flash");
+    expect(Hub.validRepo("vok-sh/Qwen4-35B-A3B-Vok-NV4")).toBe(true);
+    expect(Hub.validRepo("C:/Projects/model")).toBe(false);
+    expect(Hub.validRepo("C:\\Projects\\model")).toBe(false);
+    expect(Hub.validRepo("owner/name:bad")).toBe(false);
+
+    const eFwd = Catalog.findIn([], "C:/Projects/giz-local/models/Qwen3.8-Flash-Next");
+    expect(Catalog.local(eFwd)).toBe(true);
+    expect(eFwd.repo).toBe("C:/Projects/giz-local/models/Qwen3.8-Flash-Next");
+
+    const eBack = Catalog.findIn([], "D:\\Models\\Qwen3.8-Flash-Next");
+    expect(Catalog.local(eBack)).toBe(true);
+    expect(eBack.repo).toBe("D:/Models/Qwen3.8-Flash-Next");
+
+    let rejectedWinLora = false;
+    try {
+        Lora.specsOf(Json.parse("\"C:/secret/adapter.safetensors\"")!, false);
+    } catch {
+        rejectedWinLora = true;
+    }
+    expect(rejectedWinLora).toBe(true);
+    const allowedWinLora = Lora.specsOf(Json.parse("\"C:/ok/adapter.safetensors\"")!, true);
+    expect(allowedWinLora.length).toBe(1);
+});
+
+test("maxPinnedTierBytes caps Windows WDDM pinned slabs at 40% RAM so 64 GiB Windows falls back to disk-backed tiered MoE", () => {
+    const ram64: i64 = 64 * 1024 * 1024 * 1024;
+    const flashNextPin: i64 = 39561 * 1024 * 1024;
+    const winCap = Plan.maxPinnedTierBytes(ram64, true, 32_000_000_000);
+    expect(winCap > 0 && winCap < flashNextPin).toBe(true);
+    expect(winCap).toBe(ram64 * 40 / 100);
+    const full = flashNextPin * 513 / 341;
+    expect(Plan.expertStorage(flashNextPin, full, winCap, true, false)).toBe("disk");
+    // A small cold tier can fit even though its full mirror exceeds the same ceiling.
+    expect(Plan.expertStorage(10 << 30, full, winCap, true, false)).toBe("pinned");
+    expect(Plan.expertStorage(winCap - Plan.TIER_SWAP_BYTES, full, winCap, false, false)).toBe("pinned");
+    expect(Plan.expertStorage(winCap - Plan.TIER_SWAP_BYTES + 1, full, winCap, false, false)).toBe("disk");
+    expect(Plan.expertStorage(10 << 30, 15 << 30, winCap, true, false)).toBe("mirror");
+    expect(Plan.expertStorage(10 << 30, 15 << 30, winCap, true, true)).toBe("disk");
+
+    const ram128: i64 = 128 * 1024 * 1024 * 1024;
+    const linuxCap = Plan.maxPinnedTierBytes(ram128, false, 32_000_000_000);
+    expect(linuxCap > flashNextPin).toBe(true);
+    expect(Plan.maxPinnedTierBytes(0, true, 10_000_000_000)).toBe(0);
+});
+
+test("a 32 GB machine keeps the cold experts of an 8 GB card in memory, and a fuller one reads them from the disk", () => {
+    const cold: i64 = 14_800_000_000; const full: i64 = 18_300_000_000; const total: i64 = 33_300_000_000;
+    const storage = (free: i64): string => Plan.expertStorage(cold, full, Plan.maxPinnedTierBytes(free, false, Plan.hostLeft(total)), false, false);
+    expect(storage(26_000_000_000)).toBe("pinned");
+    expect(storage(22_000_000_000)).toBe("pinned");
+    expect(storage(20_000_000_000)).toBe("disk");
+    // After the spilled keys and values took their quarter, the system still has its share and the engine its gigabyte.
+    for (const ram of [16_000_000_000, total, 67_000_000_000, 270_000_000_000]) {
+        const left = Plan.hostLeft(ram);
+        expect(left - left / 4 >= Math.minI64(8_000_000_000, Math.maxI64(4_000_000_000, ram / 8)) + 1_000_000_000).toBe(true);
+    }
+});
+
+test("umaTableRoom keeps unified-memory headroom above TABLE_LEFT, respects maxBuffer, and leaves space after embed", () => {
+    const table: i64 = 12 << 30;
+    const embed: i64 = 4 << 30;
+    const maxBuf: i64 = 64 << 30;
+    // With 120 GiB free, room reserves TABLE_LEFT (8 GiB), leaving 112 GiB >= embed + table.
+    const free120: i64 = 120 << 30;
+    expect(Flash.umaTableRoom(free120 - embed, maxBuf, table)).toBe(table);
+    // Tight UMA budget: free=22 GiB gives room=22-5.5=16.5 GiB without subtracting embed, but only 13.5 GiB after subtracting embed=4 GiB (18-4.5=13.5).
+    const free22: i64 = 22 << 30;
+    expect(Flash.umaTableRoom(free22, maxBuf, table)).toBe(table);
+    expect(Flash.umaTableRoom(free22 - embed, maxBuf, 14 << 30)).toBe(0);
+    // Exact boundary (headroom = min(8 GiB, 25% of freeBytes)) and maxBuffer clamping.
+    expect(Flash.umaTableRoom(16 << 30, maxBuf, 12 << 30)).toBe(12 << 30);
+    expect(Flash.umaTableRoom(16 << 30, maxBuf, (12 << 30) + 1)).toBe(0);
+    expect(Flash.umaTableRoom(free120, 8 << 30, table)).toBe(0);
+    expect(Flash.umaTableRoom(free120, 0, table)).toBe(table);
+    expect(Flash.umaTableRoom(0, maxBuf, table)).toBe(0);
+});
+
+test("Kept.evict prunes trimmed disk entries before selecting leastUsed index (no R001 index shift)", () => {
+    const tmp = sys.makeTempDir("giz-audit-evict-");
+    try {
+        const dir = converted(tmp, "llama", Q.BF16);
+        const m = Model.loadOnDevice(dir, "auto");
+        let e = m.engine({ slots: 1, context: 256 })!;
+        const kvDir = `${tmp}/kv-evict`;
+        sys.makeDirectories(`${kvDir}/pages`, false);
+        sys.makeDirectories(`${kvDir}/taken`, false);
+        const staleStart = `${kvDir}/stalechat.start`;
+        const stalePage = `${kvDir}/pages/stalepage`;
+        sys.replaceFile(staleStart, b"GIZKV5");
+        sys.replaceFile(stalePage, new Array(64).fill(1u));
+        e.prefix.folder = kvDir;
+        e.device.free = [1];
+        e.device.refs = [1, 0];
+        let tok: Vec<i64> = [];
+        for (const k of range(0, 64)) { tok.push(k + 1); }
+        // Put 2 stale filed entries BEFORE the pooled entry so shrinking kept shifts indices if done after leastUsed().
+        e.prefix.kept = [
+            {
+                id: 1, tokens: [1, 2, 3], long: false, lora: State.NO_LORA, common: false,
+                marks: [], pages: [], keys: [], values: [], means: [], used: 1, stages: [], file: `${kvDir}/stalechat`
+            },
+            {
+                id: 2, tokens: [4, 5, 6], long: false, lora: State.NO_LORA, common: false,
+                marks: [], pages: [], keys: [], values: [], means: [], used: 2, stages: [], file: `${kvDir}/stalechat2`
+            },
+            {
+                id: 3, tokens: tok, long: false, lora: State.NO_LORA, common: false,
+                marks: [], pages: [0], keys: [], values: [], means: [], used: 3, stages: [], file: ""
+            }
+        ];
+        sys.unlink(staleStart);
+        const oldTime = (sys.time() - 600000) * 1000000;
+        sys.setTimes(stalePage, oldTime, oldTime, true);
+        const kvRoot = `${tmp}/kvroot`;
+        sys.makeDirectories(`${kvRoot}/kv/m/pages`, false);
+        sys.replaceFile(`${kvRoot}/kv/m/pages/x`, new Array(100).fill(1u));
+        sys.setTimes(`${kvRoot}/kv/m/pages/x`, oldTime, oldTime, true);
+        Store.trim(10, kvRoot);
+        expect(Kept.evict(e)).toBe(true);
+        if (Kept.pooled(e)) {
+            Kept.parked(e, Task.nanos() + 1_000_000_000);
+            expect(e.prefix.kept.length).toBe(1);
+            expect(e.prefix.kept[0].id).toBe(3);
+            expect(e.prefix.kept[0].file !== "").toBe(true);
+        } else {
+            // A host engine has no pool to prune for: the chats in files stay, and one whose file is gone is read again (hostRead).
+            expect(e.prefix.kept.map(k => k.id)).toEqual([1, 2]);
+        }
+    } finally {
+        try { sys.removeTree(tmp); } catch { /* cleanup temp fixture */ }
+    }
+});

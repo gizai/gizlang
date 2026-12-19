@@ -1,0 +1,1556 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/learn: a language model trained from nothing, in the form the engine already runs. The model is Qwen3's
+// (@vok/ai/llm/recipes): RMS norms before the attention and the MLP, rotary positions, RMS norms of each query and key
+// head, a gated SiLU MLP, no bias. `train` writes it as a Hugging Face folder (config.json, model.safetensors,
+// tokenizer.json), so @vok/ai/llm loads it, generates, chats and serves with no code of its own for this model, and so
+// does any other program that reads Qwen3.
+//
+// What is the trainer's own, and leaves the model's function as the engine computes it:
+//   - the hidden matrices move by Muon (@vok/ai/nn), the embedding, the head and the norms by Adam;
+//   - the output projections of the attention and the MLP start at zero, so each layer starts as the identity;
+//   - `unique` layers may be fewer than `layers`: the layers then repeat them in turn (one set of weights computes
+//     several times), and the folder holds each layer's copy;
+//   - `future` weights also teach the logits of a place the tokens after the next one, a weight a distance.
+import * as Json from "vok/json";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {parseF64, parseI64} from "vok/text";
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import {fixed as shown} from "vok/text";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import * as TensorRandom from "../tensor/random.vok";
+import {Tensor} from "../tensor/core.vok";
+import {lazy} from "../tensor/lazy.vok";
+import {Key} from "../tensor/random.vok";
+import {graph, Graph, Var} from "../grad.vok";
+import * as nn from "../nn.vok";
+import * as Loras from "../lora.vok";
+import * as Dist from "../dist.vok";
+import {Group} from "../dist.vok";
+import {Arch, archOf} from "./arch.vok";
+import * as Tok from "../tokenizer.vok";
+import {RECURRENT} from "./shape.vok";
+import * as LlmModel from "./model.vok";
+import * as LlmEngine from "./engine.vok";
+import {Request} from "./sample.vok";
+import {Engine} from "./state.vok";
+import {Gpu, loadTunings, nextOwner, open, saveTunings} from "@vok/hw/gpu";
+import {DIRENT_FILE, IoError, Stream} from "vok/system";
+import * as Flags from "vok/flags";
+
+// ---- The model ---------------------------------------------------------------------------------------------------
+/** A model's sizes. `heads` heads of `head` values (64, 128 or 256; dim / heads in the named sizes) over `kv` key
+ * and value heads, turned by position with base `theta`; `ffn` the
+ * MLP's width; `unique` distinct layers that `layers` repeat in turn; `tied`: the head is the embedding; `gated`: each
+ * head's output is times a sigmoid gate the query linear also makes (Qwen3.5's attention, saved as that family).
+ * `mix` names the distinct layers' mixers in turn: "a" attention, "c" a short causal convolution (LFM2's, saved as
+ * that family, with no gate), "d" a gated delta rule of heads of DELTA_HEAD (Qwen3.5's linear attention, saved as
+ * that family). `rotary` of a head's dimensions turn by position (0: all). `dim`, `ffn` and the attention's width are
+ * multiples of 128 (the engine's blocks). */
+export type Sizes = {
+    vocab: i64; context: i64; dim: i64; layers: i64; unique: i64; heads: i64; kv: i64; ffn: i64; tied: bool; gated: bool;
+    mix: string; rotary: i64; head: i64; theta: f64;
+};
+/** The taps of a short convolution (LFM2's conv_L_cache) and of a delta rule's (Qwen3.5's linear_conv_kernel_dim). */
+const TAPS: i64 = 3;
+const DELTA_TAPS: i64 = 4;
+/** The width of a delta rule's heads: the engine's linear attention runs heads of 128 (@vok/ai/llm/recipes qwen35). */
+const DELTA_HEAD: i64 = 128;
+/** The rows of a chunk of the delta rule in training: within a chunk the rule is products, across chunks a loop. */
+const CHUNK: i64 = 32;
+/** The sizes by name: "10m", "30m", "50m" or "100m" parameters near a vocabulary of 8,192. */
+export function sizes(name: string, vocab: i64, context: i64): Sizes throws string {
+    let z: Sizes = {
+        vocab: vocab, context: context, dim: 384, layers: 6, unique: 6, heads: 6, kv: 6, ffn: 1024, tied: false, gated: false, mix: "a",
+        rotary: 0, head: 64, theta: 10000.0
+    };
+    if (name === "10m") { return z; }
+    if (name === "30m") { z.dim = 512; z.layers = 8; z.heads = 8; z.kv = 8; z.ffn = 1408; }
+    else if (name === "50m") { z.dim = 512; z.layers = 14; z.heads = 8; z.kv = 8; z.ffn = 1408; }
+    else if (name === "100m") { z.dim = 768; z.layers = 14; z.heads = 12; z.kv = 12; z.ffn = 2048; }
+    else { throw `the sizes ${name} are not known: 10m, 30m, 50m or 100m`; }
+    z.unique = z.layers; z.head = z.dim / z.heads;
+    return z;
+}
+/** The mixer of distinct layer `u`: "a", "c" or "d" (Sizes `mix`). */
+function mixer(z: Sizes, u: i64): string { return z.mix.byteSlice(u % z.mix.byteLength, u % z.mix.byteLength + 1); }
+/** Whether the model is LFM2's: some layer mixes by a short convolution. */
+export function convolved(z: Sizes): bool { return z.mix.includes("c"); }
+/** Whether the model is Qwen3.5's: a gate on the attention, or delta rule layers. Its norms are 1 + w. */
+function qwen35(z: Sizes): bool { return !convolved(z) && (z.gated || z.mix.includes("d")); }
+/** The config.json of a model of these sizes: Qwen3's; with `gated` or delta rules Qwen3.5's; with short convolutions
+ * LFM2's. `ends` is the token that ends a turn, `pad` the one between documents. */
+export function config(z: Sizes, ends: i64, pad: i64): string {
+    let types: Vec<string> = [];
+    for (const l of range(0, z.layers)) {
+        const m = mixer(z, l % z.unique);
+        types.push(m === "c" ? "\"conv\"" : m === "d" ? "\"linear_attention\"" : "\"full_attention\"");
+    }
+    const family = convolved(z)
+        ? `"architectures":["Lfm2ForCausalLM"],"model_type":"lfm2","layer_types":[${types.join(",")}],"conv_L_cache":${TAPS},`
+            + `"conv_bias":false,"block_auto_adjust_ff_dim":false,"norm_eps":1e-06,`
+        : qwen35(z)
+        ? `"architectures":["Qwen3_5ForCausalLM"],"model_type":"qwen3_5","attn_output_gate":${z.gated},"layer_types":[${types.join(",")}],`
+            + `"linear_num_key_heads":${z.dim / DELTA_HEAD},"linear_num_value_heads":${z.dim / DELTA_HEAD},`
+            + `"linear_key_head_dim":${DELTA_HEAD},"linear_value_head_dim":${DELTA_HEAD},"linear_conv_kernel_dim":${DELTA_TAPS},`
+        : `"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3",`;
+    return `{${family}"vocab_size":${z.vocab},"hidden_size":${z.dim},`
+        + `"num_hidden_layers":${z.layers},"num_attention_heads":${z.heads},"num_key_value_heads":${z.kv},`
+        + `"head_dim":${z.head},"partial_rotary_factor":${z.rotary > 0 ? f64(z.rotary) / f64(z.head) : 1.0},"intermediate_size":${z.ffn},"hidden_act":"silu","rms_norm_eps":1e-06,`
+        + `"max_position_embeddings":${z.context},"rope_theta":${z.theta},"attention_bias":false,"attention_dropout":0.0,`
+        + `"tie_word_embeddings":${z.tied},"torch_dtype":"float32","use_cache":true,"bos_token_id":${pad},`
+        + `"eos_token_id":${ends},"pad_token_id":${pad}}\n`;
+}
+/** What the engine computes for these sizes: the Arch of their config.json. */
+export function arch(z: Sizes): Arch throws string {
+    const j = Json.parse(config(z, 0, 0)).mapErr(e => `the model's config: ${e.message}`);
+    return archOf(j);
+}
+/** Tensors of one distinct layer: the norm before the mixer; the mixer's; the norm before the MLP; the gate and up
+ * linears as one (dim, 2 ffn); the down linear. Attention's are the query, key and value linears as one (dim, their
+ * widths side by side), the query and key head norms and the output linear. A short convolution's are the linear
+ * (dim, 3 dim) of its gate B, its gate C and its input x, the weights (dim, TAPS) of each channel's taps, the oldest
+ * first, and the output linear. A delta rule's are the linear of its query, key and value, its output gate z, its
+ * write strength b and its decay a, side by side (dim, 3 dim + heads + heads); the taps (3 dim, DELTA_TAPS) of the
+ * query, key and value; A_log and dt_bias (heads) of the decay; the gated norm's weight (head); the output linear. */
+function span(kind: string): i64 { return kind === "c" ? 7 : kind === "d" ? 10 : 8; }
+/** The mixer of the engine's layer `i`, as Sizes `mix` names it. */
+function kindAt(a: Arch, i: i64): string { return a.kinds[i] !== RECURRENT ? "a" : a.shortConv() ? "c" : "d"; }
+/** The place in `init`'s order of each distinct layer's first tensor, then of the last norm. */
+function starts(z: Sizes): Vec<i64> {
+    let out: Vec<i64> = [1];
+    for (const u of range(0, z.unique)) { out.push(out[u] + span(mixer(z, u))); }
+    return out;
+}
+/** The parameters, in order: the embedding (vocab, dim); each distinct layer's tensors; the last norm; the head
+ * (dim, vocab) when it is not tied. A linear is (inputs, outputs), as a row times it. Linears are normal(0, 0.02),
+ * the mixers' output and the MLP's down linears and the head zero, norms one, a convolution's taps normal(0, 0.02);
+ * a delta rule's A_log is log of 1 to 16 over the heads and dt_bias the softplus inverse of 0.001 to 0.1, as Mamba's. */
+export function init(k: Key, z: Sizes): Vec<Tensor> {
+    const d = z.dim; const hd = z.head;
+    const keys = k.split(1 + 2 * z.unique);
+    const drawn = (key: Key, shape: Vec<i64>): Tensor => lazy(TensorRandom.normal(key, shape)).mul(lazy(TensorCore.scalar(0.02))).eval();
+    let p: Vec<Tensor> = [drawn(keys[0], [z.vocab, d])];
+    for (const u of range(0, z.unique)) {
+        p.push(TensorCore.ones([d]));
+        if (mixer(z, u) === "c") {
+            const two = keys[1 + 2 * u].split(2);
+            p.push(drawn(two[0], [d, 3 * d])); p.push(drawn(two[1], [d, TAPS])); p.push(TensorCore.zeros([d, d]));
+        } else if (mixer(z, u) === "d") {
+            const two = keys[1 + 2 * u].split(2); const h = d / DELTA_HEAD;
+            p.push(drawn(two[0], [d, 4 * d + 2 * h])); p.push(drawn(two[1], [3 * d, DELTA_TAPS]));
+            let logs: Vec<f64> = []; let dts: Vec<f64> = [];
+            for (const i of range(0, h)) {
+                const at = f64(i) / f64(Math.maxI64(h - 1, 1));
+                logs.push(Math.log(1.0 + 15.0 * at));
+                const dt = Math.exp(Math.log(0.001) + at * (Math.log(0.1) - Math.log(0.001)));
+                dts.push(dt + Math.log(-Math.expm1(-dt)));
+            }
+            p.push(TensorCore.tensor([h], logs)); p.push(TensorCore.tensor([h], dts));
+            p.push(TensorCore.ones([DELTA_HEAD])); p.push(TensorCore.zeros([d, d]));
+        } else {
+            p.push(drawn(keys[1 + 2 * u], [d, ((z.gated ? 2 : 1) * z.heads + 2 * z.kv) * hd]));
+            p.push(TensorCore.ones([hd])); p.push(TensorCore.ones([hd]));
+            p.push(TensorCore.zeros([z.heads * hd, d]));
+        }
+        p.push(TensorCore.ones([d]));
+        p.push(drawn(keys[2 + 2 * u], [d, 2 * z.ffn]));
+        p.push(TensorCore.zeros([z.ffn, d]));
+    }
+    p.push(TensorCore.ones([d]));
+    if (!z.tied) { p.push(TensorCore.zeros([d, z.vocab])); }
+    return p;
+}
+/** A tensor of a distinct layer as a Hugging Face folder stores it, below `model.layers.N.`. A hidden matrix is the
+ * linears `names` (modules, each `NAME.weight` (outputs, inputs)) of `widths` columns side by side. Another tensor is
+ * `names[0]`, a norm (`norm`: Qwen3.5 stores w - 1) or of shape `file` in the folder (empty: its own). */
+type Part = { names: Vec<string>; widths: Vec<i64>; norm: bool; file: Vec<i64>; };
+/** The tensors of distinct layer `u` in `init`'s order: the one owner of a layer's names and cuts, which `save`,
+ * `kept` and LoRA's adapters read. */
+function parts(z: Sizes, u: i64): Vec<Part> {
+    const d = z.dim; const n = names(z);
+    const linear = (names: Vec<string>, widths: Vec<i64>): Part => ({ names: names, widths: widths, norm: false, file: [] });
+    const norm = (name: string): Part => ({ names: [`${name}.weight`], widths: [], norm: true, file: [] });
+    const plain = (name: string, file: Vec<i64>): Part => ({ names: [name], widths: [], norm: false, file: file });
+    let out: Vec<Part> = [norm(n[0])];
+    if (mixer(z, u) === "c") {
+        out.push(linear(["conv.in_proj"], [3 * d])); out.push(plain("conv.conv.weight", [d, 1, TAPS]));
+        out.push(linear(["conv.out_proj"], [d]));
+    } else if (mixer(z, u) === "d") {
+        const s = "linear_attn."; const lh = d / DELTA_HEAD;
+        out.push(linear([`${s}in_proj_qkv`, `${s}in_proj_z`, `${s}in_proj_b`, `${s}in_proj_a`], [3 * d, d, lh, lh]));
+        out.push(plain(`${s}conv1d.weight`, [3 * d, 1, DELTA_TAPS]));
+        out.push(plain(`${s}A_log`, [])); out.push(plain(`${s}dt_bias`, []));
+        // The gated norm scales by w itself, not 1 + w.
+        out.push(plain(`${s}norm.weight`, []));
+        out.push(linear([`${s}out_proj`], [d]));
+    } else {
+        const h = (z.gated ? 2 : 1) * z.heads * z.head; const kv = z.kv * z.head;
+        out.push(linear(["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], [h, kv, kv]));
+        out.push(norm(n[1])); out.push(norm(n[2])); out.push(linear([n[3]], [d]));
+    }
+    out.push(norm(n[4])); out.push(linear([n[5], n[6]], [z.ffn, z.ffn])); out.push(linear([n[7]], [d]));
+    return out;
+}
+/** The places in `init`'s order of the hidden matrices (Muon's, and LoRA's), then of the other parameters (Adam's). */
+function groups(z: Sizes): Vec<Vec<i64>> {
+    let matrices: Vec<i64> = []; let others: Vec<i64> = [0];
+    const at = starts(z);
+    for (const u of range(0, z.unique)) {
+        const ps = parts(z, u);
+        for (const j of range(0, ps.length)) {
+            if (ps[j].widths.length > 0) { matrices.push(at[u] + j); } else { others.push(at[u] + j); }
+        }
+    }
+    others.push(at[z.unique]);
+    if (!z.tied) { others.push(at[z.unique] + 1); }
+    return [matrices, others];
+}
+/** How many numbers the parameters hold. */
+export function count(params: Vec<Tensor>): i64 {
+    let n: i64 = 0;
+    for (const p of params) { n += p.size(); }
+    return n;
+}
+/** What the graph reads beside the parameters for contexts of `t` tokens: the cosines and the sines (t, head) of the
+ * rotary turns, pairs i and i + rotary / 2 of the first `rotary` dimensions as the engine's (the others stay). */
+export function tables(a: Arch, t: i64): Vec<Tensor> {
+    const hd = a.headDim; const half = a.rotary / 2;
+    let cos: Vec<f64> = []; let sin: Vec<f64> = [];
+    for (const position of range(0, t)) {
+        for (const j of range(0, hd)) {
+            const angle = j < a.rotary ? f64(position) * a.rope[j % half] : 0.0;
+            cos.push(Math.cos(angle)); sin.push(Math.sin(angle));
+        }
+    }
+    return [TensorCore.tensor([t, hd], cos), TensorCore.tensor([t, hd], sin)];
+}
+/** x (rows * t, n * head) as its heads' rows (rows * n * t, head), a head's positions together. */
+function headRows(g: mut Graph, x: Var, rows: i64, t: i64, n: i64, hd: i64): Var {
+    return g.reshape(g.permute(g.reshape(x, [rows, t, n, hd]), [0, 2, 1, 3]), [rows * n * t, hd]);
+}
+/** Rows x (rows * t, n * head) of n heads: each head's RMS norm by `norm`, then its rotary turn (Graph.rotary), as
+ * (rows, t, n * head): the token's heads stay side by side, as attention reads them. */
+function heads(g: mut Graph, a: Arch, x: Var, norm: Var, f: Vec<Var>, rows: i64, t: i64, n: i64): Var {
+    const normed = g.rmsNorm(g.reshape(x, [rows * t * n, a.headDim]), norm, a.eps);
+    return g.reshape(g.rotary(normed, f[0], f[1], a.rotary / 2, n), [rows, t, n * a.headDim]);
+}
+/** A model as values of a graph: `p` are `init`'s parameters; `low[i]`, when not empty, is LoRA's adapter [A, B] of
+ * the hidden matrix p[i], A (inputs, rank) and B (rank, outputs), whose product times `scale` adds to it. */
+export type Weights = { p: Vec<Var>; low: Vec<Vec<Var>>; scale: f64; };
+/** The weights `p` with no adapter. */
+function plainWeights(p: Vec<Var>): Weights { return { p: p, low: [], scale: 0.0 }; }
+/** x times columns [from, to) of the hidden matrix w.p[i] (to 0: all), plus its adapter's: x W + scale (x A) B. The
+ * matrix is cut, not its product: the cut of a product costs the product's size again in the gradient. An adapter
+ * never makes W A B: its gradient would be the size of W. */
+function linear(g: mut Graph, w: Weights, x: Var, i: i64, from: i64 = 0, to: i64 = 0): Var {
+    let m = w.p[i];
+    if (to > 0) { m = g.slice(m, 1, from, to); }
+    const y = g.matmul(x, m);
+    if (i >= w.low.length || w.low[i].length === 0) { return y; }
+    let b = w.low[i][1];
+    if (to > 0) { b = g.slice(b, 1, from, to); }
+    const xa = g.matmul(x, w.low[i][0]);
+    const low = g.matmul(xa, b);
+    return g.add(y, g.mul(low, g.constant(TensorCore.scalar(w.scale))));
+}
+/** Logits (rows * t, vocab) of the token `ids` (rows of t), as the engine computes them for the model's folder.
+ * `w` are the model's values and `f` `tables`' tensors, as values of `g`. With `bag` above 1, `ids` are rows of
+ * t bags of `bag` tokens, and a place reads the mean of its bag's embeddings (training only: the engine reads one
+ * token a place). With `recompute` each layer keeps only its output, and the backward pass computes it again
+ * (Graph.checkpoint): the activations of one layer at a time, for a third more work. */
+export function logits(
+    g: mut Graph, a: Arch, w: Weights, f: Vec<Var>, ids: Vec<i64>, rows: i64, t: i64, bag: i64 = 1, recompute: bool = false
+): Var {
+    const p = w.p;
+    // The distinct layers are the fewest first layers whose tensors and the last ones are all of `p`.
+    let first: Vec<i64> = [1];
+    while (first[first.length - 1] + (a.tied ? 1 : 2) < p.length) {
+        first.push(first[first.length - 1] + span(kindAt(a, first.length - 1)));
+    }
+    const unique = first.length - 1;
+    assert(unique >= 1 && first[unique] + (a.tied ? 1 : 2) === p.length && ids.length === rows * t * bag && t <= a.context);
+    let x = g.embedding(p[0], ids);
+    if (bag > 1) {
+        const summed = g.sumTo(g.reshape(x, [rows * t, bag, a.dim]), [rows * t, 1, a.dim]);
+        x = g.mul(g.reshape(summed, [rows * t, a.dim]), g.constant(TensorCore.scalar(1.0 / f64(bag))));
+    }
+    for (const l of range(0, a.layers)) {
+        const at = first[l % unique];
+        const kind = kindAt(a, l);
+        if (!recompute) { x = layer(g, a, w, f, at, kind, x, rows, t); continue; }
+        // The layer's values: x, its tensors, their adapters, the tables; the replay places them where `layer` reads.
+        const n = span(kind); const pl = p.length; const scale = w.scale;
+        let inputs: Vec<Var> = [x]; let adapted: Vec<bool> = [];
+        for (const k of range(0, n)) { inputs.push(p[at + k]); }
+        for (const k of range(0, n)) {
+            const has = at + k < w.low.length && w.low[at + k].length > 0; adapted.push(has);
+            if (has) { inputs.push(w.low[at + k][0]); inputs.push(w.low[at + k][1]); }
+        }
+        for (const v of f) { inputs.push(v); }
+        x = g.checkpoint(inputs, (h, xs): Graph => {
+            let hh = h;
+            let q: Vec<Var> = []; let lows: Vec<Vec<Var>> = [];
+            for (const i of range(0, pl)) { q.push(xs[0]); lows.push([]); }
+            let next = 1 + n;
+            for (const k of range(0, n)) {
+                q[at + k] = xs[1 + k];
+                if (adapted[k]) { lows[at + k] = [xs[next], xs[next + 1]]; next += 2; }
+            }
+            layer(hh, a, { p: q, low: lows, scale: scale }, xs.slice(next, xs.length), at, kind, xs[0], rows, t);
+            return hh;
+        });
+    }
+    const last = g.rmsNorm(x, p[first[unique]], a.eps);
+    if (a.tied) { return g.matmulT(last, p[0]); }
+    return g.matmul(last, p[first[unique] + 1]);
+}
+/** x after one layer of mixer `kind` whose tensors start at `at` (logits); its last value is the output. */
+function layer(g: mut Graph, a: Arch, w: Weights, f: Vec<Var>, at: i64, kind: string, x: Var, rows: i64, t: i64): Var {
+    const p = w.p;
+    const h = a.heads; const kv = a.kv; const hd = a.headDim;
+    if (kind === "c") {
+        return mlp(g, a, w, at + 4, g.add(x, shortConv(g, a, w, at, g.rmsNorm(x, p[at], a.eps), rows, t)));
+    }
+    if (kind === "d") {
+        return mlp(g, a, w, at + 7, g.add(x, delta(g, a, w, at, g.rmsNorm(x, p[at], a.eps), rows, t)));
+    }
+    // A matrix of several linears is cut, not its product: the cut of a product costs the product's size again
+    // in the gradient.
+    const normed = g.rmsNorm(x, p[at], a.eps);
+    // With a gate, a query head's columns are its query, then its gate (Qwen3.5's q_proj).
+    const qs = (a.gated ? 2 : 1) * h * hd;
+    const made = linear(g, w, normed, at + 1, 0, qs);
+    const halves = g.reshape(made, [rows * t, h, qs / h]);
+    const query = a.gated ? g.reshape(g.slice(halves, 2, 0, hd), [rows * t, h * hd]) : made;
+    const q = heads(g, a, query, p[at + 2], f, rows, t, h);
+    const k = heads(g, a, linear(g, w, normed, at + 1, qs, qs + kv * hd), p[at + 3], f, rows, t, kv);
+    const v = g.reshape(linear(g, w, normed, at + 1, qs + kv * hd, qs + 2 * kv * hd), [rows, t, kv * hd]);
+    // Query head i reads key and value head i / (h / kv): no copies of them.
+    let together = g.reshape(g.attention(q, k, v, a.scale, true, 0.0, TensorRandom.key(0u), h), [rows * t, h * hd]);
+    if (a.gated) { together = g.mul(together, g.sigmoid(g.reshape(g.slice(halves, 2, hd, 2 * hd), [rows * t, h * hd]))); }
+    return mlp(g, a, w, at + 5, g.add(x, linear(g, w, together, at + 4)));
+}
+/** x and the gated SiLU MLP of x's norm, whose tensors start at `at`: the norm, gate and up, down. */
+function mlp(g: mut Graph, a: Arch, w: Weights, at: i64, x: Var): Var {
+    const inner = g.rmsNorm(x, w.p[at], a.eps);
+    const gate = linear(g, w, inner, at + 1, 0, a.ffn);
+    const up = linear(g, w, inner, at + 1, a.ffn, 2 * a.ffn);
+    return g.add(x, linear(g, w, g.mul(g.mul(gate, g.sigmoid(gate)), up), at + 2));
+}
+/** LFM2's short convolution of the normed rows (rows * t, dim), whose tensors start at `at`: B, C and x of one
+ * linear, u = B x, each channel's causal convolution of u over the last TAPS places (none before a row's first), C
+ * times it, then the output linear. */
+function shortConv(g: mut Graph, a: Arch, w: Weights, at: i64, normed: Var, rows: i64, t: i64): Var {
+    const d = a.dim; const p = w.p;
+    const made = linear(g, w, normed, at + 1);
+    const u = g.reshape(g.mul(g.slice(made, 1, 0, d), g.slice(made, 1, 2 * d, 3 * d)), [rows, t, d]);
+    const sum = causal(g, u, p[at + 2], a.conv, rows, t, d);
+    return linear(g, w, g.mul(g.slice(made, 1, d, 2 * d), g.reshape(sum, [rows * t, d])), at + 3);
+}
+/** Each of the n channels of u (rows, t, n) convolved over its last `taps` places by its weights w (n, taps), the
+ * oldest first (none before a row's first place), as (rows * t, n). */
+function causal(g: mut Graph, u: Var, w: Var, taps: i64, rows: i64, t: i64, n: i64): Var {
+    let sum = u;
+    for (const j of range(0, taps)) {
+        // Tap j weighs the input taps - 1 - j places back: the last tap is the row's own.
+        const back = taps - 1 - j;
+        let shifted = u;
+        if (back > 0) {
+            const zeros = g.constant(TensorCore.zeros([rows, Math.minI64(back, t), n]));
+            shifted = zeros;
+            if (back < t) { const kept = g.slice(u, 1, 0, t - back); shifted = g.concat([zeros, kept], 1); }
+        }
+        const term = g.mul(shifted, g.reshape(g.slice(w, 1, j, j + 1), [n]));
+        sum = j === 0 ? term : g.add(sum, term);
+    }
+    return g.reshape(sum, [rows * t, n]);
+}
+/** Rows x (n, width) over their length, times `scale`: x / sqrt(sum x^2 + 1e-6) as the engine's delta rule. */
+function unitRows(g: mut Graph, x: Var, width: i64, scale: f64): Var {
+    const normed = g.rmsNorm(x, g.constant(TensorCore.ones([width])), 1.0e-6 / f64(width));
+    return g.mul(normed, g.constant(TensorCore.scalar(scale / sqrt(f64(width)))));
+}
+/** softplus(x) = log(1 + e^x), as log(e^-c + e^(x - c)) + c for c = max(x, 0) held constant: no exp overflows, and
+ * the gradient is sigmoid(x) everywhere. The form relu(x) + log(1 + e^-|x|) had a gradient of 0 at x = 0, where a new
+ * LoRA adapter puts every DPO margin, so DPO never moved. */
+function softplus(g: mut Graph, x: Var): Var {
+    const c = g.constant(g.value(g.relu(x)));
+    return g.add(g.log(g.add(g.exp(g.neg(c)), g.exp(g.sub(x, c)))), c);
+}
+/** The rows of a chunk of t places: the most up to CHUNK that divide t. */
+function chunkOf(t: i64): i64 {
+    for (let c = Math.minI64(CHUNK, t); c > 1; c -= 1) { if (t % c === 0) { return c; } }
+    return 1;
+}
+/** A (c, c) matrix of `on` where `keep(i, j)` and `off` elsewhere. */
+function mask(c: i64, keep: (i: i64, j: i64) => bool, on: f64, off: f64): Tensor {
+    let v: Vec<f64> = [];
+    for (const i of range(0, c)) { for (const j of range(0, c)) { v.push(keep(i, j) ? on : off); } }
+    return TensorCore.tensor([c, c], v);
+}
+/** Qwen3.5's gated delta rule of the normed rows (rows * t, dim), whose tensors start at `at`, as @vok/ai/llm/host
+ * cpuRecurrent computes it a row at a time: q, k and v of a causal convolution and silu, q and k of unit length (q
+ * over sqrt(head)), b = sigmoid, the decay e^(-e^A_log softplus(a + dt_bias)); a head's state S (head, head) goes
+ * S = decay S (1 - b k k^T) + b k v^T and reads o = S^T q; then the RMS norm of o times silu(z), and the output
+ * linear. In a chunk of c rows the rule is products (the WY form): with cumulative log decays G, T = (1 + L)^-1 for
+ * L = b k k^T e^(G_i - G_j) below the diagonal, U = T (b v) - T (b e^G k) S0, O = e^G q S0 + (q k^T e^(G_i - G_j))
+ * U on and below it, and S = e^G_c S0 + (k e^(G_c - G))^T U. (1 + L)^-1 is (1 - L)(1 + L^2)(1 + L^4)...: L is
+ * strictly lower, so its c-th power is nothing. */
+function delta(g: mut Graph, a: Arch, w: Weights, at: i64, normed: Var, rows: i64, t: i64): Var {
+    const p = w.p;
+    const h = a.vHeads; const kd = a.kDim; const cd = a.convDim(); const vw = h * a.vDim;
+    assert(a.kHeads === h && a.vDim === kd);
+    const made = linear(g, w, normed, at + 1);
+    const conv = causal(g, g.reshape(g.slice(made, 1, 0, cd), [rows, t, cd]), p[at + 2], a.conv, rows, t, cd);
+    const c = g.mul(conv, g.sigmoid(conv));
+    const q = unitRows(g, headRows(g, g.slice(c, 1, 0, h * kd), rows, t, h, kd), kd, 1.0 / sqrt(f64(kd)));
+    const k = unitRows(g, headRows(g, g.slice(c, 1, h * kd, 2 * h * kd), rows, t, h, kd), kd, 1.0);
+    const v = headRows(g, g.slice(c, 1, 2 * h * kd, cd), rows, t, h, kd);
+    const beta = headRows(g, g.sigmoid(g.slice(made, 1, cd + vw, cd + vw + h)), rows, t, h, 1);
+    const rate = g.neg(g.exp(p[at + 3]));
+    const decay = g.mul(softplus(g, g.add(g.slice(made, 1, cd + vw + h, cd + vw + 2 * h), p[at + 4])), rate);
+    const logs = headRows(g, decay, rows, t, h, 1);
+    // The chunks' products run in f32: in bf16 the series of (1 + L)^-1 and the state carried from chunk to chunk
+    // lose their digits, and the loss turns NaN within a thousand steps.
+    const was = g.compute; g.autocast(TensorCore.F32);
+    const ch = chunkOf(t); const n = t / ch; const bn = rows * h * n;
+    const qs = g.reshape(q, [bn, ch, kd]); const ks = g.reshape(k, [bn, ch, kd]); const vs = g.reshape(v, [bn, ch, kd]);
+    const bs = g.reshape(beta, [bn, ch, 1]);
+    // G as a row (bn, 1, c) by a product with the upper ones, and as a column.
+    const row = g.batchMatmul(g.reshape(logs, [bn, ch, 1]), true, g.constant(mask(ch, (i, j): bool => i <= j, 1.0, 0.0)), false);
+    const col = g.reshape(row, [bn, ch, 1]);
+    const apart = g.sub(col, row);
+    // e^(G_i - G_j) where kept, and e^-60 elsewhere: G_i - G_j above the diagonal is no decay and may be large.
+    const strict = (i: i64, j: i64): bool => j < i; const on = (i: i64, j: i64): bool => j <= i;
+    const below = g.exp(g.add(g.mul(apart, g.constant(mask(ch, strict, 1.0, 0.0))), g.constant(mask(ch, strict, 0.0, -60.0))));
+    const within = g.exp(g.add(g.mul(apart, g.constant(mask(ch, on, 1.0, 0.0))), g.constant(mask(ch, on, 0.0, -60.0))));
+    const lower = g.mul(g.mul(g.batchMatmul(ks, false, ks, true), below), bs);
+    const ident = g.constant(mask(ch, (i, j): bool => i === j, 1.0, 0.0));
+    let inverse = g.sub(ident, lower); let power = lower;
+    for (let reach: i64 = 2; reach < ch; reach *= 2) {
+        power = g.batchMatmul(power, false, power, false);
+        inverse = g.batchMatmul(inverse, false, g.add(ident, power), false);
+    }
+    const grown = g.exp(col);
+    const wy = g.batchMatmul(inverse, false, g.mul(g.mul(ks, bs), grown), false);
+    const u0 = g.batchMatmul(inverse, false, g.mul(vs, bs), false);
+    const scores = g.mul(g.batchMatmul(qs, false, ks, true), within);
+    const qd = g.mul(qs, grown);
+    const last = g.slice(col, 1, ch - 1, ch);
+    const kd2 = g.mul(ks, g.exp(g.sub(last, col)));
+    const b = rows * h;
+    let outs: Vec<Var> = [];
+    let state = g.constant(TensorCore.zeros([b, kd, kd]));
+    for (const i of range(0, n)) {
+        const wi = g.reshape(g.slice(g.reshape(wy, [b, n, ch, kd]), 1, i, i + 1), [b, ch, kd]);
+        const ui0 = g.reshape(g.slice(g.reshape(u0, [b, n, ch, kd]), 1, i, i + 1), [b, ch, kd]);
+        const si = g.reshape(g.slice(g.reshape(scores, [b, n, ch, ch]), 1, i, i + 1), [b, ch, ch]);
+        const qi = g.reshape(g.slice(g.reshape(qd, [b, n, ch, kd]), 1, i, i + 1), [b, ch, kd]);
+        const ki = g.reshape(g.slice(g.reshape(kd2, [b, n, ch, kd]), 1, i, i + 1), [b, ch, kd]);
+        const li = g.reshape(g.slice(g.reshape(last, [b, n, 1, 1]), 1, i, i + 1), [b, 1, 1]);
+        if (i === 0) {
+            outs.push(g.batchMatmul(si, false, ui0, false));
+            state = g.batchMatmul(ki, true, ui0, false);
+            continue;
+        }
+        const ui = g.sub(ui0, g.batchMatmul(wi, false, state, false));
+        outs.push(g.add(g.batchMatmul(qi, false, state, false), g.batchMatmul(si, false, ui, false)));
+        state = g.add(g.mul(state, g.exp(li)), g.batchMatmul(ki, true, ui, false));
+    }
+    let joined = outs[0];
+    if (n > 1) { joined = g.concat(outs, 1); }
+    g.autocast(was);
+    const o = g.reshape(g.permute(g.reshape(joined, [rows, h, t, kd]), [0, 2, 1, 3]), [rows * t * h, kd]);
+    const z = g.reshape(g.slice(made, 1, cd, cd + vw), [rows * t * h, kd]);
+    const gated = g.mul(g.rmsNorm(o, p[at + 5], a.eps), g.mul(z, g.sigmoid(z)));
+    return linear(g, w, g.reshape(gated, [rows * t, vw]), at + 6);
+}
+function constants(g: mut Graph, fixed: Vec<Tensor>): Vec<Var> {
+    let out: Vec<Var> = [];
+    for (const x of fixed) { out.push(g.constant(x)); }
+    return out;
+}
+/** The logits on a new graph, in bf16 products on a GPU: for a reader that takes no gradient. */
+export function read(a: Arch, params: Vec<Tensor>, fixed: Vec<Tensor>, ids: Vec<i64>, rows: i64, t: i64): Tensor {
+    let g = graph();
+    g.autocast(TensorCore.BF16);
+    return g.value(logits(g, a, plainWeights(nn.inputs(g, params)), constants(g, fixed), ids, rows, t));
+}
+
+// ---- The folder --------------------------------------------------------------------------------------------------
+/** The tokens a tokenizer of this module ends with: between documents, and around a chat's turn. Every text of this
+ * module that marks a turn is made of them. */
+export const SPECIALS: Vec<string> = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"];
+/** The template of the folder's tokenizer_config.json, which writes model.vok `turn` for each message and `opening`
+ * after. With tools, the system turn lists them, and an assistant's calls follow its text as @vok/ai/llm/model's
+ * toolCalls reads them (<tool_call><function=NAME><parameter=P>VALUE</parameter>...), each value a string as it is
+ * and another as JSON. */
+function chatTemplate(): string {
+    const open = SPECIALS[1]; const close = SPECIALS[2];
+    return `{%- if tools %}{{- '${open}system\\n' }}{%- if messages[0]['role'] == 'system' %}{{- messages[0]['content'] + '\\n\\n' }}{%- endif %}`
+        + `{{- '# Tools\\nCall a tool as ${LlmModel.CALL}\\n<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>\\n</function>\\n</tool_call>' }}`
+        + `{%- for tool in tools %}{{- '\\n' + (tool['function'] | tojson) }}{%- endfor %}{{- '${close}\\n' }}{%- endif %}`
+        + `{%- for message in messages %}{%- if not (tools and message['role'] == 'system') %}`
+        + `{{- '${open}' + message['role'] + '\\n' + message['content'] }}`
+        + `{%- if message['tool_calls'] is defined %}{%- for call in message['tool_calls'] %}`
+        + `{{- '\\n${LlmModel.CALL}\\n<function=' + call['function']['name'] + '>\\n' }}`
+        + `{%- for k, v in call['function']['arguments'].items() %}`
+        + `{{- '<parameter=' + k + '>\\n' + (v if v is string else (v | tojson)) + '\\n</parameter>\\n' }}{%- endfor %}`
+        + `{{- '</function>\\n</tool_call>' }}{%- endfor %}{%- endif %}`
+        + `{{- '${close}\\n' }}{%- endif %}{%- endfor %}`
+        + `{%- if add_generation_prompt %}{{- '${open}assistant\\n' }}{%- endif %}`;
+}
+/** A layer's tensor names of the model's family: the norm before the mixer, the query and key head norms, the
+ * attention's output, the norm before the MLP, gate, up, down; then the last norm. */
+function names(z: Sizes): Vec<string> {
+    if (convolved(z)) {
+        return ["operator_norm", "self_attn.q_layernorm", "self_attn.k_layernorm", "self_attn.out_proj", "ffn_norm",
+            "feed_forward.w1", "feed_forward.w3", "feed_forward.w2", "embedding_norm"];
+    }
+    return ["input_layernorm", "self_attn.q_norm", "self_attn.k_norm", "self_attn.o_proj", "post_attention_layernorm",
+        "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "norm"];
+}
+/** Writes `named` with `about` (safetensors metadata) as file `name` of `folder`, a tensor at a time: GBs for a
+ * model of 0.6 B. The file is replaced whole. */
+function written(folder: string, name: string, named: Vec<TensorCore.Named>, about: string): void throws string {
+    try {
+        sys.makeDirectories(folder);
+        using dir = sys.directory(folder);
+        dir.replaceWith(name, (s): i64 throws IoError => TensorCore.writeSafetensors(s, named, about));
+    } catch (e) { throw `cannot write ${folder}/${name}: ${e.message()}`; }
+}
+/** The file of a folder that holds the weights, and a run's tensors with them. */
+const WEIGHTS = "model.safetensors";
+/** Where a generation stands in its run: its step, the draw of its batches (a rollback draws others: Trainer.steps)
+ * and its held-out loss (undefined when none was measured). Its weights file's metadata holds it. */
+export type Generation = { step: i64; draw: i64; held: Option<f64>; };
+/** The metadata fields of `g`. */
+function aboutOf(g: Generation): string {
+    return `"step":"${g.step}","draw":"${g.draw}"` + (g.held !== undefined ? `,"held":"${g.held!}"` : "");
+}
+/** The generation of the weights file at `path`: step 0 and draw 0 for a file no run wrote. */
+export function generationOf(path: string): Generation {
+    const m = Safetensors.metadataIn(path);
+    return { step: parseI64(m.get("step")?.text() ?? "").valueOr(0), draw: parseI64(m.get("draw")?.text() ?? "").valueOr(0),
+        held: parseF64(m.get("held")?.text() ?? "") };
+}
+/** Columns [from, to) of a linear (inputs, outputs) as Hugging Face stores one: (outputs, inputs). */
+function stored(w: Tensor, from: i64, to: i64): Tensor { return w.slice(1, from, to).transpose().contiguous(); }
+/** Writes the model as a Hugging Face folder of Qwen3: `tokenizer` is its tokenizer.json's text, with SPECIALS as its
+ * last tokens. The folder is made when it is not there; the config and the tokenizer are written only then, so a
+ * model from elsewhere (post-training) keeps its own. `run` are a training run's own tensors (the optimizers')
+ * at generation `at`: they go in model.safetensors beside the weights, under `train.`, so the weights and the run
+ * that made them are one file, replaced whole (the last file written). A reader of the model does not read them. */
+export function save(
+    folder: string, z: Sizes, params: Vec<Tensor>, tokenizer: string, run: Vec<TensorCore.Named> = [],
+    at: Generation = { step: 0, draw: 0, held: undefined }
+): void throws string {
+    let named = namedOf(z, params);
+    for (const r of run) { named.push({ name: `train.${r.name}`, tensor: r.tensor.host() }); }
+    const pad = z.vocab - SPECIALS.length; const ends = z.vocab - 1;
+    const files: Vec<Vec<bytes>> = [
+        [utf8("config.json"), utf8(config(z, ends, pad))],
+        [utf8("tokenizer.json"), utf8(tokenizer)],
+        [utf8("tokenizer_config.json"), utf8(`{"eos_token":"${SPECIALS[2]}","pad_token":"${SPECIALS[0]}","bos_token":null,"model_max_length":${z.context},"chat_template":${Json.quote(chatTemplate())}}\n`)],
+        [utf8("generation_config.json"), utf8(`{"eos_token_id":[${ends},${pad}],"pad_token_id":${pad}}\n`)],
+    ];
+    if (!sys.exists(`${folder}/config.json`)) {
+        try {
+            sys.makeDirectories(folder);
+            for (const f of files) { sys.replaceFile(`${folder}/${string(f[0])}`, f[1]); }
+        } catch (e) { throw `cannot write the model in ${folder}: ${e.message()}`; }
+    }
+    written(folder, WEIGHTS, named, `{"format":"pt",${aboutOf(at)},"unique":"${z.unique}"}`);
+}
+/** A tensor of a Hugging Face Qwen3 folder among the parameters of sizes z: columns [from, to) of parameter `param`,
+ * transposed (a linear: Hugging Face stores outputs by inputs), or (`from` -1) the parameter whole, as a norm's weight
+ * (`norm`), reshaped to `shape`, or as it is. */
+type Entry = { name: string; param: i64; from: i64; to: i64; norm: bool; shape: Vec<i64>; };
+/** Every tensor of the folder of sizes z, in the folder's order. */
+function entriesOf(z: Sizes): Vec<Entry> {
+    const n = names(z); const first = starts(z);
+    const whole = (name: string, param: i64, norm: bool, shape: Vec<i64>): Entry =>
+        ({ name: name, param: param, from: -1, to: -1, norm: norm, shape: shape });
+    let out: Vec<Entry> = [whole("model.embed_tokens.weight", 0, false, [])];
+    for (const l of range(0, z.layers)) {
+        const u = l % z.unique; const to = `model.layers.${l}.`; const ps = parts(z, u);
+        for (const j of range(0, ps.length)) {
+            const part = ps[j]; const param = first[u] + j;
+            let from: i64 = 0;
+            for (const k of range(0, part.widths.length)) {
+                out.push({ name: `${to}${part.names[k]}.weight`, param: param, from: from, to: from + part.widths[k], norm: false, shape: [] });
+                from += part.widths[k];
+            }
+            if (part.widths.length === 0) { out.push(whole(`${to}${part.names[0]}`, param, part.norm, part.file)); }
+        }
+    }
+    out.push(whole(`model.${n[8]}.weight`, first[z.unique], true, []));
+    if (!z.tied) { out.push({ name: "lm_head.weight", param: first[z.unique] + 1, from: 0, to: z.vocab, norm: false, shape: [] }); }
+    return out;
+}
+/** Entry e as its tensor, of its parameter x (on the host). */
+function tensorOf(z: Sizes, e: Entry, x: Tensor): Tensor {
+    if (e.from >= 0) { return stored(x, e.from, e.to); }
+    // Qwen3.5 stores a norm's weight w as w - 1 (it scales by 1 + w).
+    if (e.norm && qwen35(z)) { return lazy(x).sub(lazy(TensorCore.scalar(1.0))).eval(); }
+    return e.shape.length > 0 ? x.reshape(e.shape) : x;
+}
+/** The model's weights on the host under a Hugging Face Qwen3 model's names. */
+function namedOf(z: Sizes, params: Vec<Tensor>): Vec<TensorCore.Named> {
+    const p = params.map((x: Tensor): Tensor => x.host());
+    let named: Vec<TensorCore.Named> = [];
+    for (const e of entriesOf(z)) { named.push({ name: e.name, tensor: tensorOf(z, e, p[e.param]) }); }
+    return named;
+}
+/** The sizes of the engine's model `a` whose layers repeat `unique` distinct ones. */
+function sizesOf(a: Arch, unique: i64): Sizes {
+    let mix = "";
+    for (const u of range(0, unique)) { mix += kindAt(a, u); }
+    return {
+        vocab: a.vocab, context: a.context, dim: a.dim, layers: a.layers, heads: a.heads, kv: a.kv, ffn: a.ffn,
+        tied: a.tied, unique: unique, gated: a.gated, mix: mix, rotary: a.rotary === a.headDim ? 0 : a.rotary,
+        head: a.headDim, theta: a.base
+    };
+}
+/** What a folder that `save` wrote holds: the sizes, the parameters in `init`'s order, its generation (Generation) and the
+ * run's tensors (none and generation 0 for a model no run of this module wrote). */
+export type Kept = { z: Sizes; params: Vec<Tensor>; at: Generation; run: Vec<TensorCore.Named>; };
+/** The model of `folder`, or none when the folder holds no weights. */
+export function kept(folder: string): Option<Kept> throws string {
+    if (!sys.exists(`${folder}/${WEIGHTS}`)) { return undefined; }
+    let text: bytes; let data: bytes;
+    try { text = sys.readFile(`${folder}/config.json`); data = sys.readFile(`${folder}/${WEIGHTS}`); }
+    catch (e) { throw `cannot read the model in ${folder}: ${e.message()}`; }
+    const a = archOf(Json.parse(string(text)).mapErr(e => `${folder}/config.json: ${e.message}`));
+    const about = Safetensors.metadataIn(`${folder}/${WEIGHTS}`);
+    const unique = parseI64(about.get("unique")?.text() ?? "").valueOr(a.layers);
+    const z = sizesOf(a, unique);
+    let named = new Map<string, Tensor>(); let run: Vec<TensorCore.Named> = [];
+    for (const n of TensorCore.fromSafetensors(data)) {
+        if (n.name.startsWith("train.")) { run.push({ name: n.name.byteSlice(6, n.name.byteLength), tensor: n.tensor }); }
+        else { named.set(n.name, n.tensor); }
+    }
+    const of = (name: string): Tensor throws string => {
+        const t = named.get(name);
+        if (t === undefined) { throw `${folder}/${WEIGHTS} has no ${name}`; }
+        return t;
+    };
+    const norm = (name: string): Tensor throws string => qwen35(z) ? lazy(of(name)).add(lazy(TensorCore.scalar(1.0))).eval() : of(name);
+    // A linear back as (inputs, outputs), several side by side.
+    const linears = (names: Vec<string>): Tensor throws string => {
+        let parts: Vec<Tensor> = [];
+        for (const name of names) { parts.push(of(name).transpose().contiguous()); }
+        return parts.length === 1 ? parts[0] : TensorCore.concat(parts, 1);
+    };
+    const n = names(z);
+    let p: Vec<Tensor> = [of("model.embed_tokens.weight")];
+    for (const u of range(0, z.unique)) {
+        const at = `model.layers.${u}.`;
+        for (const part of parts(z, u)) {
+            if (part.widths.length > 0) { p.push(linears(part.names.map((m: string): string => `${at}${m}.weight`))); }
+            else if (part.norm) { p.push(norm(`${at}${part.names[0]}`)); }
+            else {
+                const x = of(`${at}${part.names[0]}`);
+                // A convolution's taps are (channels, 1, taps) in the folder, (channels, taps) here.
+                p.push(part.file.length > 0 ? x.reshape([part.file[0], part.file[2]]) : x);
+            }
+        }
+    }
+    p.push(norm(`model.${n[8]}.weight`));
+    if (!z.tied) { p.push(linears(["lm_head.weight"])); }
+    return { z: z, params: p, at: generationOf(`${folder}/${WEIGHTS}`), run: run };
+}
+
+// ---- LoRA --------------------------------------------------------------------------------------------------------
+// A LoRA run trains an adapter [A, B] of each hidden matrix W of a base model that stays as it is: x W + (x A) B.
+// Its folder is a PEFT adapter (adapter_config.json, adapter_model.safetensors) of the base, which `vok ai convert
+// --lora` merges. A fused matrix (query, key and value; gate and up) has one A, and B's columns are each linear's: the
+// adapter file gives each linear that A and its columns of B, as PEFT's own of each module.
+/** The prefix of a module's adapter in PEFT's file. */
+const PEFT = "base_model.model.model.layers.";
+/** A hidden matrix's part of distinct layer `u`. */
+type Matrix = { part: Part; u: i64; };
+/** The hidden matrices of `z`, in `groups` order. */
+function matrices(z: Sizes): Vec<Matrix> {
+    let out: Vec<Matrix> = [];
+    for (const u of range(0, z.unique)) { for (const part of parts(z, u)) { if (part.widths.length > 0) { out.push({ part: part, u: u }); } } }
+    return out;
+}
+/** The adapter run in `folder` of the base's `params` of `z` at rank `rank`: its [A, B] of each hidden matrix in
+ * `groups` order, its step and its optimizers' tensors. A folder with no adapter starts one (Loras.start, here as
+ * x A B takes it: A [inputs, rank], B [rank, outputs]), so the model starts as the base. */
+function adapterRun(folder: string, z: Sizes, params: Vec<Tensor>, rank: i64, seed: u64): nn.Run throws string {
+    const m = groups(z)[0]; const ms = matrices(z);
+    let out: nn.Run = { params: [], state: [], step: 0 };
+    const saved = Loras.saved(folder);
+    if (saved === undefined) {
+        const keys = TensorRandom.key(seed).split(m.length);
+        for (const k of range(0, m.length)) {
+            const w = params[m[k]];
+            const p = Loras.start(keys[k], w.shape[0], w.shape[1], rank);
+            out.params.push(p[0].transpose().contiguous()); out.params.push(p[1].transpose().contiguous());
+        }
+        return out;
+    }
+    out.state = saved.state;
+    for (const k of range(0, m.length)) {
+        // x A B takes the file's pair transposed.
+        const pair = saved.module(folder, ms[k].part.names.map(name => `${PEFT}${ms[k].u}.${name}`), rank);
+        out.params.push(pair[0].transpose().contiguous()); out.params.push(pair[1].transpose().contiguous());
+    }
+    out.step = saved.step;
+    return out;
+}
+/** Writes adapter_config.json of a LoRA of rank `rank` on the model in `base` of `z` (Loras.config). */
+function adapterConfig(folder: string, z: Sizes, rank: i64, base: string): void throws string {
+    let names: Vec<string> = [];
+    for (const m of matrices(z)) { names = names.concat(m.part.names); }
+    Loras.config(folder, names, rank, base, "CAUSAL_LM");
+}
+/** Writes the adapter [A, B] of each hidden matrix of `z` (`groups` order) in `folder` as PEFT's file, each layer's
+ * copy, with the run's tensors at generation `g` (Loras.write). */
+function saveAdapter(folder: string, z: Sizes, adapter: Vec<Tensor>, run: Vec<TensorCore.Named>, g: Generation): void throws string {
+    const ms = matrices(z);
+    const a = adapter.map((x: Tensor): Tensor => x.host().transpose().contiguous());
+    let named: Vec<TensorCore.Named> = [];
+    for (const l of range(0, z.layers)) {
+        for (const k of range(0, ms.length)) {
+            if (ms[k].u !== l % z.unique) { continue; }
+            const part = ms[k].part;
+            const names = part.names.map((n: string): string => `${PEFT}${l}.${n}`);
+            named = named.concat(Loras.entries(names, part.widths, a[2 * k], a[2 * k + 1]));
+        }
+    }
+    Loras.write(folder, named, run, `{"format":"pt",${aboutOf(g)}}`);
+}
+
+// ---- Tokens ------------------------------------------------------------------------------------------------------
+/** Tokens in files: each `NAME-N.tok` of a folder is tokens of `width` bytes (two, or four for a vocabulary of more
+ * than 65,536 tokens; the low byte first), one after another, and `NAME.json` says the width, how many bytes of text
+ * they were, which token ends a document, and `quiet` (0: none): a token
+ * of `quiet` or more is token - quiet, read by the model but no target of the loss (a chat's prompt and tool output,
+ * where the model learns only its own turns). The files stay on the disk: a batch reads its runs from them, so text of
+ * any size trains in the memory of one batch. */
+export type Shards = { files: Vec<i64>; sizes: Vec<i64>; tokens: i64; bytes: i64; between: i64; quiet: i64; width: i64; };
+/** The shards `name` of `folder`, open while the program runs. */
+export function shards(folder: string, name: string): Shards throws string {
+    let out: Shards = { files: [], sizes: [], tokens: 0, bytes: 0, between: -1, quiet: 0, width: 2 };
+    let meta: bytes; try { meta = sys.readFile(`${folder}/${name}.json`); } catch (e) { throw `cannot read ${folder}/${name}.json: ${e.message()}`; }
+    const j = Json.parse(string(meta)).mapErr(e => `${folder}/${name}.json: ${e.message}`);
+    out.bytes = j.field("bytes").integerOr(0); out.between = j.field("between").integerOr(-1);
+    out.quiet = j.field("quiet").integerOr(0); out.width = j.field("width").integerOr(2);
+    if (out.width !== 2 && out.width !== 4) { throw `${folder}/${name}.json: tokens of ${out.width} bytes`; }
+    let paths: Vec<string> = [];
+    try { using dir = sys.directory(folder); paths = dir.walk(""); } catch (e) { throw `cannot list ${folder}: ${e.message()}`; }
+    paths.sort((a: string, b: string): bool => a < b);
+    for (const path of paths) {
+        if (!path.startsWith(`${name}-`) || !path.endsWith(".tok")) { continue; }
+        try {
+            const fd = sys.openFd(`${folder}/${path}`, 0, 0);
+            out.files.push(fd); out.sizes.push(sys.statFd(fd).size / out.width);
+        } catch (e) { throw `cannot open ${folder}/${path}: ${e.message()}`; }
+        out.tokens += out.sizes[out.sizes.length - 1];
+    }
+    if (out.tokens === 0) { throw `${folder} has no tokens of ${name}`; }
+    return out;
+}
+/** Writes `tokens` as part `part` of the shards `name` of `folder`, each in `width` bytes. */
+export function shard(folder: string, name: string, part: i64, tokens: Vec<i64>, width: i64 = 2): void throws string {
+    let data: bytes = new Array<u8>(width * tokens.length).fill(0);
+    for (const i of range(0, tokens.length)) {
+        for (const b of range(0, width)) { data[width * i + b] = u64((tokens[i] >> (8 * b)) & 255); }
+    }
+    try { sys.makeDirectories(folder); sys.replaceFile(`${folder}/${name}-${1000 + part}.tok`, data); }
+    catch (e) { throw `cannot write tokens in ${folder}: ${e.message()}`; }
+}
+/** Says of the shards `name` of `folder` how many bytes of text they were, the token that ends a document, where
+ * the tokens that are no target start (`quiet`, Shards) and the bytes of a token. */
+export function shardBytes(folder: string, name: string, size: i64, between: i64, quiet: i64 = 0, width: i64 = 2): void throws string {
+    try { sys.replaceFile(`${folder}/${name}.json`, utf8(`{"bytes":${size},"between":${between},"quiet":${quiet},"width":${width}}\n`)); }
+    catch (e) { throw `cannot write in ${folder}: ${e.message()}`; }
+}
+/** Token `i` of shard bytes of tokens of `w` bytes. */
+function tokenAt(data: bytes, w: i64, i: i64): i64 { return w === 2 ? i64(data.readU16LE(2 * i)) : i64(data.readU32LE(4 * i)); }
+/** `rows` runs of `t` tokens drawn by `seed`: a run's tokens, then for each of `ahead` distances the tokens that far
+ * on (1: the next token). A run starts at a place drawn evenly over the places a whole run fits at, each shard by how
+ * many it has, and then at the first document that starts within `t` tokens of it, when one does: a context reads a
+ * document from its start, as a reader of the model does. A quiet token (Shards) is its token in the run and -1 as a
+ * token after (no target: @vok/ai/grad crossEntropy). The same seed gives the same runs. */
+export function Shards.batch(self: Shards, seed: u64, rows: i64, t: i64, ahead: i64): Vec<Vec<i64>> throws string {
+    const span = 2 * t + ahead;
+    let places: i64 = 0;
+    for (const n of self.sizes) { places += Math.maxI64(0, n - span + 1); }
+    if (places === 0) { throw `no shard holds ${span} tokens`; }
+    const draws = TensorRandom.key(seed).words(rows);
+    let out: Vec<Vec<i64>> = [];
+    for (const k of range(0, 1 + ahead)) { out.push([]); }
+    for (const b of range(0, rows)) {
+        let at = i64(draws[b] % u64(places)); let part: i64 = 0;
+        while (at >= Math.maxI64(0, self.sizes[part] - span + 1)) { at -= Math.maxI64(0, self.sizes[part] - span + 1); part += 1; }
+        let data: bytes;
+        const w = self.width;
+        try { data = sys.readFd(self.files[part], w * span, w * at); } catch (e) { throw `cannot read tokens: ${e.message()}`; }
+        if (data.length !== w * span) { throw "a shard is shorter than it was"; }
+        let first: i64 = 0;
+        for (const i of range(0, t)) {
+            if (tokenAt(data, w, i) === self.between) { first = i + 1; break; }
+        }
+        for (const k of range(0, 1 + ahead)) {
+            for (const i of range(0, t)) {
+                const id = tokenAt(data, w, first + i + k);
+                const quiet = self.quiet > 0 && id >= self.quiet;
+                out[k].push(!quiet ? id : k === 0 ? id - self.quiet : -1);
+            }
+        }
+    }
+    return out;
+}
+
+// ---- Training ----------------------------------------------------------------------------------------------------
+/** A training run: `steps` steps of `rows` contexts of `context` tokens (0: the model's length). The rates are Muon's (0: every parameter
+ * moves by Adam) and Adam's; `decay` shrinks the matrices, by their optimizer's rate times it a step; both rise over
+ * the first 200 steps, hold to `hold` of the run and then fall to a tenth along a line, or with `root` to nothing as
+ * 1 - sqrt of the part of the fall gone. For the first `bagged` of the steps a place reads the mean embedding of
+ * `bag` tokens and learns the `bag` tokens of the next place, each a share of the loss (bag training: `bag` times
+ * the text for the same work); then each place is one token again. A step takes the mean gradient of `accumulate`
+ * batches of `rows` (a larger batch in the memory of one). `future[i]` weighs the token i + 2 places on in the loss, and falls to
+ * nothing by two thirds of the run. Every `every` steps a line is said, every `keep` steps the held-out loss is
+ * measured and the folder is written. With `lora` above 0 the run trains LoRA adapters of that rank on the hidden
+ * matrices of the model in `base`, which stays as it is, and the folder is the adapter (LoRA above). With `pairs` (a
+ * JSON lines file, Pairs) the steps are DPO's on its preference pairs at strength `beta`, the base the reference;
+ * with `tasks` (a JSON lines file, Problem) GRPO's on `samples` completions of each task, the engine taking the model
+ * every `refresh` steps, a KL penalty of `beta` to the base (Trainer.reinforce). One loop takes every kind of run
+ * (Trainer.steps).
+ * `recompute` keeps one layer's activations at a time (logits). In a group each rank takes `sync` steps alone between
+ * two syncs (Learner). */
+export type Plan = {
+    rows: i64; steps: i64; muon: f64; adam: f64; decay: f64; future: Vec<f64>; every: i64; keep: i64; seed: u64;
+    hold: f64; root: bool; bag: i64; bagged: f64; accumulate: i64; context: i64; lora: i64; base: string; pairs: string; beta: f64;
+    recompute: bool; sync: i64; tasks: string; samples: i64; refresh: i64;
+};
+/** The plan that is this module's first choice for `steps` steps. */
+export function plan(steps: i64): Plan {
+    return {
+        rows: 32, steps: steps, muon: 0.02, adam: 0.002, decay: 0.0, future: [], every: 100, keep: 2000, seed: 11u, hold: 0.4,
+        root: false, bag: 1, bagged: 0.0, accumulate: 1, context: 0, lora: 0, base: "", pairs: "", beta: 0.1, recompute: false,
+        sync: 1, tasks: "", samples: 8, refresh: 1
+    };
+}
+/** A model in training: its Learner (@vok/ai/nn: the parameters, the optimizers, the steps and the group whose ranks
+ * train it as one), the base model that a LoRA run adapts (none: the learner's parameters are the model), its tables
+ * for contexts of `t` tokens where it trains, the tokens a second of `train`'s last line (0 before one), the draw of
+ * its batches (Generation) and the held-out loss of its best generation (the folder's `best`; none before one). */
+export type Trainer = {
+    a: Arch; z: Sizes; learner: nn.Learner; base: Vec<Tensor>; reference: Vec<Tensor>; fixed: Vec<Tensor>; t: i64; rate: f64;
+    recompute: bool; draw: i64; best: Option<f64>;
+};
+/** The trainer of the model in `folder`, from where its run stopped (a model no run of this module wrote starts at
+ * step 0 with new optimizers: post-training), or of a new model of `z` when the folder holds none. `p` gives the
+ * optimizers' rates and the seed. In a group only the root reads the folder; every rank starts from the root's weights
+ * and optimizer state (nn.shared), so the other ranks need neither the folder nor the root's files. A LoRA run (Plan
+ * `lora`) reads its model from `base` and its adapter from `folder`. Its batches are the folder's draw, at least
+ * `draws` (a rollback's: Learn.run). */
+export function trainer(
+    folder: string, z: Option<Sizes>, p: Plan, gpu: Option<Gpu>, group: Group = Dist.alone(), draws: i64 = 0
+): Trainer throws string {
+    const lora = p.lora > 0;
+    if (lora && p.base === "") { throw "--lora takes --base: the model the adapter adapts"; }
+    // The base: the model an adapter adapts, or a full DPO run's reference and its start.
+    const based = group.rank === 0 && p.base !== "" ? kept(p.base) : undefined;
+    if (group.rank === 0 && p.base !== "" && based === undefined) { throw `${p.base} holds no model`; }
+    const own = group.rank === 0 && !lora ? kept(folder) : undefined;
+    const state = own ?? based;
+    const given = z;
+    if (given === undefined && group.rank === 0 && state === undefined) { throw `${folder} holds no model`; }
+    let found = state?.z ?? given;
+    // A folder that holds a model trains it at its own sizes: the sizes given (--dim, --layers, --mix...) are not used.
+    if (state !== undefined && given !== undefined && config(given, 0, 0) !== config(state.z, 0, 0)) {
+        sys.printError(`${folder} holds a model: it trains at its own sizes, not the ones given`);
+    }
+    if (group.size > 1) {
+        // The other ranks have no folder: they take the root's sizes, as the engine's config and the distinct layers.
+        let said: bytes = b"";
+        const root = found;
+        try { said = group.broadcast(root === undefined ? b"" : utf8(`${root.unique}\n${config(root, 0, 0)}`)); }
+        catch (e: Dist.Lost) { throw e.text(); }
+        const text = string(said); const cut = text.indexOf("\n");
+        found = sizesOf(archOf(Json.parse(text.slice(cut + 1, text.length)).mapErr(e => `the root's config: ${e.message}`)), parseI64(text.slice(0, cut)).valueOr(1));
+    }
+    const sizes = found!;
+    const a = arch(sizes);
+    const t = p.context > 0 ? p.context : sizes.context;
+    if (t > sizes.context) { throw `the model reads at most ${sizes.context} tokens, not ${t}`; }
+    // New weights only for a new model at the root: a folder's are its own, and the other ranks take the root's.
+    let run: nn.Run = { params: [], state: [], step: 0 };
+    let base: Vec<Tensor> = [];
+    if (lora) {
+        if (group.rank === 0) {
+            base = state!.params;
+            run = adapterRun(folder, sizes, base, p.lora, p.seed);
+            adapterConfig(folder, sizes, p.lora, p.base);
+        }
+        base = nn.shared(group, { params: base, state: [], step: 0 }).params;
+    } else if (own !== undefined) { run = { params: own.params, state: own.run, step: own.at.step }; }
+    else if (based !== undefined) { run.params = based.params; }
+    else if (group.rank === 0) { run.params = init(TensorRandom.key(p.seed), sizes); }
+    run = nn.shared(group, run);
+    // A full DPO run's reference: the model in `base`, which stays as it is.
+    let reference: Vec<Tensor> = [];
+    if (!lora && p.base !== "") {
+        if (group.rank === 0) { reference = based!.params; }
+        reference = nn.shared(group, { params: reference, state: [], step: 0 }).params;
+    }
+    const rates: nn.Rates = { muon: p.muon, adam: p.adam, decay: p.decay, accumulate: Math.maxI64(p.accumulate, 1),
+        sync: Math.maxI64(p.sync, 1)
+    };
+    // Adam moves an adapter's A and B: they are no square matrices that Muon orthogonalizes.
+    const learner = nn.learner(run, lora ? [] : groups(sizes)[0], rates, gpu, group);
+    let fixed = tables(a, t);
+    const card = gpu;
+    if (card !== undefined) {
+        fixed = nn.onGpu(fixed, card);
+        base = frozen(base, sizes, card); reference = frozen(reference, sizes, card);
+        // The kernels' tunings of the last run of this folder, as the engine keeps its own: a run's first steps
+        // measured each kernel's choices again, 10 to 15 s.
+        loadTunings(card, `${folder}/tune`);
+    }
+    // The root's folder holds the draw and the best generation; the other ranks take the draw from the root.
+    const file = lora ? Loras.ADAPTER : WEIGHTS;
+    let draw = draws; let best: Option<f64> = undefined;
+    if (group.rank === 0) {
+        // `draws` is the least draw after a rollback (run): the saved one is absolute, so it is not added again.
+        if (sys.exists(`${folder}/${file}`)) { draw = Math.maxI64(draw, generationOf(`${folder}/${file}`).draw); }
+        if (sys.exists(`${folder}/${BEST}/${file}`)) { best = generationOf(`${folder}/${BEST}/${file}`).held; }
+    }
+    if (group.size > 1) {
+        try { draw = parseI64(string(group.broadcast(utf8(`${draw}`)))).valueOr(draw); }
+        catch (e: Dist.Lost) { throw e.text(); }
+    }
+    return {
+        a: a, z: sizes, learner: learner, base: base, reference: lora ? base : reference, fixed: fixed, t: t, rate: 0.0,
+        recompute: p.recompute, draw: draw, best: best
+    };
+}
+/** A model that stays as it is, on `card`: its hidden matrices in bf16, as the products read them (half the card's
+ * memory of the model). */
+function frozen(params: Vec<Tensor>, z: Sizes, card: Gpu): Vec<Tensor> {
+    const m = groups(z)[0];
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, params.length)) { out.push(m.includes(i) ? lazy(params[i].on(card)).evalIn(TensorCore.BF16) : params[i].on(card)); }
+    return out;
+}
+/** The model's parameters in `init`'s order where the model trains: a LoRA run's base with each adapter merged,
+ * W + A B, in F32. */
+export function Trainer.merged(self: Trainer): Vec<Tensor> {
+    const own = self.learner.params;
+    if (self.base.length === 0) { return own; }
+    let out = self.base.map((x: Tensor): Tensor => lazy(x).evalIn(TensorCore.F32));
+    const m = groups(self.z)[0];
+    for (const k of range(0, m.length)) {
+        out[m[k]] = TensorCore.lazyMatmul(own[2 * k], false, own[2 * k + 1], false).add(lazy(out[m[k]])).eval();
+    }
+    return out;
+}
+/** The model on graph `g` of the learner's parameters `vars` (Trainer.inputs): the parameters themselves, or with a
+ * base (LoRA) the base as constants and each hidden matrix's adapter of `vars`. */
+function Trainer.weights(self: Trainer, g: mut Graph, vars: Vec<Var>): Weights {
+    if (self.base.length === 0) { return plainWeights(vars); }
+    const m = groups(self.z)[0];
+    let low: Vec<Vec<Var>> = [];
+    for (const i of range(0, self.base.length)) { low.push([]); }
+    for (const k of range(0, m.length)) { low[m[k]] = [vars[2 * k], vars[2 * k + 1]]; }
+    // alpha is the rank (adapterConfig): B A adds to W as it is.
+    return { p: constants(g, self.base), low: low, scale: 1.0 };
+}
+/** One step on rows of tokens: `drawn` are the tokens, the tokens after them, and for each of `weights` the tokens
+ * one more place on (Shards.batch). The loss of the next token as a tensor where the model trains (read it only to say
+ * it: reading waits for the GPU). With `bag` above 1 the rows are bags of tokens (Plan), `drawn` holds the tokens up
+ * to `bag` places on, and the loss is the mean over the next bag's tokens. */
+export function Trainer.learn(self: mut Trainer, drawn: Vec<Vec<i64>>, weights: Vec<f64>, rows: i64, bag: i64 = 1): Tensor {
+    const t = drawn[0].length / rows / bag;
+    let g = graph();
+    g.autocast(TensorCore.BF16);
+    const p = nn.inputs(g, self.learner.params);
+    const out = logits(g, self.a, self.weights(g, p), constants(g, self.fixed), drawn[0], rows, t, bag, self.recompute);
+    if (bag > 1) {
+        // Token m of place j's next bag is `bag` places on from token m of its own bag.
+        let loss = g.constant(TensorCore.scalar(0.0));
+        for (const m of range(0, bag)) {
+            let wanted: Vec<i64> = [];
+            for (const i of range(0, rows * t)) { wanted.push(drawn[bag][i * bag + m]); }
+            loss = g.add(loss, g.crossEntropy(out, wanted));
+        }
+        const mean = g.mul(loss, g.constant(TensorCore.scalar(1.0 / f64(bag))));
+        const said = g.value(mean);
+        self.learner.descend(g, p, mean);
+        return said;
+    }
+    const next = g.crossEntropy(out, drawn[1]);
+    let loss = next;
+    for (const i of range(0, weights.length)) {
+        if (weights[i] <= 0.0) { continue; }
+        const far = g.crossEntropy(out, drawn[2 + i]);
+        const weight = g.constant(TensorCore.scalar(weights[i]));
+        loss = g.add(loss, g.mul(far, weight));
+    }
+    const said = g.value(next);
+    self.learner.descend(g, p, loss);
+    return said;
+}
+/** The mean loss in nats a token of `batches` held-out batches of `rows` contexts (the same ones each time). A
+ * held-out part too short for a context (a few chats: one document in fifty) is read in rows as long as its longest
+ * shard holds (Shards.batch draws two rows' span). */
+export function Trainer.heldLoss(self: Trainer, held: Shards, rows: i64, batches: i64): f64 throws string {
+    let most: i64 = 0; for (const n of held.sizes) { most = Math.maxI64(most, n); }
+    const t = Math.minI64(self.t, (most - 1) / 2);
+    if (t < 1) { throw `the held-out part holds ${most} tokens: too few to measure`; }
+    let total = 0.0;
+    for (const v of range(0, batches)) {
+        const drawn = held.batch(u64(v) + 900001u, rows, t, 1);
+        // A graph keeps every activation of its rows: at most 8 rows, and logits of at most 2^25 numbers, at a time
+        // keep the check within an 8 GB card (a vocabulary of 151,936 at 512 tokens is one row), with the same tokens
+        // as one graph of all rows.
+        const per = Math.maxI64(1, Math.minI64(8, (1 << 25) / (t * self.a.vocab)));
+        for (let at: i64 = 0; at < rows; at += per) {
+            const n = Math.minI64(per, rows - at);
+            let g = graph();
+            g.autocast(TensorCore.BF16);
+            const out = logits(g, self.a, self.weights(g, nn.inputs(g, self.learner.params)), constants(g, self.fixed), drawn[0].slice(at * t, (at + n) * t), n, t);
+            total += f64(n) * f64(g.value(g.crossEntropy(out, drawn[1].slice(at * t, (at + n) * t))).host().flat()[0]);
+        }
+    }
+    return total / f64(batches * rows);
+}
+/** Writes the model in `folder` as `save` does, or a LoRA run's adapter, with the run's state in it: one generation,
+ * whole or not there, of held-out loss `held`. */
+export function Trainer.keep(self: Trainer, folder: string, tokenizer: string, held: Option<f64> = undefined): void throws string {
+    const at: Generation = { step: self.learner.step, draw: self.draw, held: held };
+    if (self.base.length > 0) { saveAdapter(folder, self.z, self.learner.params, self.learner.state(), at); }
+    else { save(folder, self.z, self.learner.params, tokenizer, self.learner.state(), at); }
+    const card = self.learner.params[0].gpu();
+    if (card !== undefined) { saveTunings(card, `${folder}/tune`); }
+}
+/** The folder in a run's folder that holds its generation of the least held-out loss. */
+const BEST = "best";
+/** How far above the best a held-out loss counts as a divergence: a run's held-out loss falls between two
+ * generations, and noise moves it by far less. Lower, a noisy measure rolls a healthy run back. */
+const DIVERGED: f64 = 0.05;
+/** The start of a divergence's failure (Trainer.checkpoint), which Learn.run takes as a rollback. */
+const ROSE = "the held-out loss rose";
+/** How many times a run goes back to one best generation before it ends (Learn.run). */
+const ROLLBACKS: i64 = 3;
+/** At a held-out measure of `held` (none: a run of no loss), the root's choice: the generation is written (and is the
+ * folder's best when its loss is the least so far, its files linked there), or, a loss more than DIVERGED above the
+ * best, it is not written and the failure says so. The folder is then as the last generation left it. */
+function Trainer.checkpoint(self: mut Trainer, folder: string, tokenizer: string, held: Option<f64>): string throws string {
+    if (held !== undefined && self.best !== undefined && held > self.best! * (1.0 + DIVERGED)) {
+        return `${ROSE} to ${shown(held, 4)} at step ${self.learner.step}, above the best ${shown(self.best!, 4)}`;
+    }
+    self.keep(folder, tokenizer, held);
+    if (held !== undefined && (self.best === undefined || held < self.best!)) { linked(folder, `${folder}/${BEST}`); self.best = held; }
+    return "";
+}
+/** Each file of folder `from` as a hard link in `to`, in place of its own: a generation's files are replaced whole
+ * (written), so a link keeps the file it named. */
+function linked(from: string, to: string): void throws string {
+    try {
+        sys.makeDirectories(to);
+        for (const e of sys.readDir(from)) {
+            if (e.kind !== DIRENT_FILE) { continue; }
+            if (sys.exists(`${to}/${e.name}`)) { sys.unlink(`${to}/${e.name}`); }
+            sys.linkPath(`${from}/${e.name}`, `${to}/${e.name}`);
+        }
+    } catch (e) { throw `cannot link ${from} in ${to}: ${e.message()}`; }
+}
+// ---- The loop ----------------------------------------------------------------------------------------------------
+/** What a run trains on: token shards (pretraining, Trainer.learn), preference pairs (DPO, Trainer.prefer) or problems
+ * with answers (GRPO, Trainer.reinforce), the pairs and problems as [the trained, the held out] (heldOut); the
+ * tokenizer the folder keeps, and GRPO's engine of the model as it trains (written to `policy`) from step `first`, its
+ * owner of the card (Gpu.owner). */
+type Work = {
+    data: Option<Shards>; held: Option<Shards>; pairs: Vec<Vec<Pair>>; problems: Vec<Vec<Problem>>; tok: Tok.Tokenizer;
+    tokenizer: string; engine: Option<Engine>; policy: string; onGpu: bool; first: i64; owner: i64;
+};
+/** Whether item `n` of a set, counted from 0, is held out: one in fifty, for a corpus's documents (its tokenizer and
+ * tokens alike) and for post-training's tasks and pairs. */
+export function held(n: i64): bool { return n % 50 === 49; }
+/** Every fiftieth of `xs` held out (held; the last one at least, once there are two), as [the rest, the held
+ * out]: an item is in one of them only. */
+function heldOut<T>(xs: Vec<T>): Vec<Vec<T>> {
+    let train: Vec<T> = []; let kept: Vec<T> = [];
+    for (const i of range(0, xs.length)) { if (held(i)) { kept.push(xs[i]); } else { train.push(xs[i]); } }
+    if (kept.length === 0 && train.length > 1) { kept.push(train.pop()!); }
+    return [train, kept];
+}
+/** The rates' factor at step `s` of plan `p`: they rise over 200 steps, or a tenth of a shorter run (a post-training
+ * run of 60 steps reached under a third of its rates), hold to `hold` of the run, then fall. */
+function factor(s: i64, p: Plan): f64 {
+    const warm = Math.maxI64(1, Math.minI64(200, p.steps / 10));
+    if (s < warm) { return f64(s + 1) / f64(warm); }
+    const hold = i64(f64(p.steps) * p.hold);
+    if (s < hold) { return 1.0; }
+    const gone = f64(s - hold) / f64(Math.maxI64(p.steps - hold, 1));
+    return p.root ? 1.0 - sqrt(gone) : 1.0 - 0.9 * gone;
+}
+/** Trains on `w` from the learner's step to the plan's last, for every objective: each step at the schedule's rates
+ * (factor) of `accumulate` batches, each drawn by the seed, the draw, the step, the batch and the rank (each rank
+ * draws its own); every `every` steps the root says a line of the measures' mean over the batches since the last,
+ * and every `keep` steps and at the end every rank syncs, then the root measures the held-out part and writes the
+ * folder (Trainer.checkpoint). A held-out loss that diverged ends the steps on every rank with ROSE's failure. */
+function Trainer.steps(self: mut Trainer, folder: string, p: Plan, w: mut Work, said: (line: string) => void): void throws string {
+    const group = self.learner.group; const root = group.rank === 0; const many = self.learner.rates.accumulate;
+    // Another draw takes other batches at the same steps; draw 0 is the run's first.
+    const seed = p.seed + u64(self.draw) * 0x9E3779B9u;
+    // A line's rate is of the steps since the last line or held-out measure: a run's first steps tune and compile its
+    // kernels, and a rate from the start hid how fast it runs once they are done.
+    let since = Task.now(); let mark = self.learner.step;
+    let total: Option<Tensor> = undefined; let batches: i64 = 0;
+    for (const s of range(self.learner.step, p.steps)) {
+        self.learner.scaled(factor(s, p));
+        for (const b of range(0, many)) {
+            const got = self.batch(p, w, s, b, seed * 1000003u + (u64(s) * u64(many) + u64(b)) * u64(group.size) + u64(group.rank));
+            // One batch's loss swings with its text: the mean shows the run's course (a summed scalar, no wait).
+            total = total === undefined ? got : lazy(total).add(lazy(got)).eval(); batches += 1;
+        }
+        if ((s + 1) % p.every === 0 && root) {
+            // Reading the measures waits for the GPU: the time is read after it.
+            const m = lazy(total!).mul(lazy(TensorCore.scalar(1.0 / f64(batches)))).eval().host().flat(); const now = Task.now();
+            const rate = f64(s + 1 - mark) / Math.max(f64(now - since) / 1000.0, 0.001);
+            said(`step ${s + 1}: ${self.line(p, w, m, rate)}`); since = now; mark = s + 1;
+        }
+        if ((s + 1) % p.every === 0) { total = undefined; batches = 0; }
+        const keeping = (s + 1) % p.keep === 0 || s + 1 === p.steps;
+        if (!keeping) { continue; }
+        self.learner.sync();
+        let failed = "";
+        if (root) {
+            const m = self.measured(p, w);
+            said(`step ${s + 1}: ${m.line}`);
+            failed = self.checkpoint(folder, w.tokenizer, m.held);
+            since = Task.now(); mark = s + 1;
+        }
+        if (group.size > 1) {
+            try { failed = string(group.broadcast(utf8(failed))); } catch (e: Dist.Lost) { throw e.text(); }
+        }
+        if (failed !== "") { throw failed; }
+    }
+}
+/** The run's first line: what it trains on and from which step. */
+function Trainer.header(self: Trainer, p: Plan, w: Work): string {
+    const from = `from step ${self.learner.step} of ${p.steps}`;
+    if (w.problems.length > 0) {
+        return `${w.problems[0].length} tasks, ${w.problems[1].length} held out, ${Math.maxI64(p.samples, 2)} completions each, ${from}, beta ${p.beta}`;
+    }
+    if (w.pairs.length > 0) { return `${w.pairs[0].length} pairs, ${w.pairs[1].length} held out, ${from}, beta ${p.beta}`; }
+    const data = w.data!; const lora = self.base.length > 0;
+    const trained = lora ? `, adapters of ${count(self.learner.params)}` : "";
+    return `${count(lora ? self.base : self.learner.params)} parameters${trained}, ${data.tokens} tokens of ${data.bytes} bytes, ${from}, ${self.learner.group.size} ranks`;
+}
+/** What a batch of `p.rows` sequences holds: GRPO's problems (`samples` completions each), DPO's pairs (two answers
+ * each) or rows of tokens. The same flags then take the same memory for every objective. */
+function items(p: Plan, w: Work): i64 {
+    if (w.problems.length > 0) { return Math.maxI64(p.rows / Math.maxI64(p.samples, 2), 1); }
+    if (w.pairs.length > 0) { return Math.maxI64(p.rows / 2, 1); }
+    return p.rows;
+}
+/** One batch of step `s` (batch `b` of it) of `w`, drawn by `seed`: its measures, a loss first, where the model
+ * trains (read them only to say them: reading waits for the GPU). */
+function Trainer.batch(self: mut Trainer, p: Plan, w: mut Work, s: i64, b: i64, seed: u64): Tensor throws string {
+    if (w.problems.length > 0) {
+        const k = Math.maxI64(p.samples, 2); const train = w.problems[0];
+        if (w.engine === undefined || (b === 0 && (s - w.first) % Math.maxI64(p.refresh, 1) === 0)) { self.policy(p, w); }
+        let batch: Vec<Problem> = [];
+        for (const x of TensorRandom.key(seed).words(items(p, w))) { batch.push(train[i64(x % u64(train.length))]); }
+        let live = w.engine!; const got = rollouts(live, w.tok, batch, k, self.t, seed, false); w.engine = live;
+        return TensorCore.tensor([2], self.reinforce(batch, got.made, got.rewards, k, p.beta));
+    }
+    if (w.pairs.length > 0) {
+        const train = w.pairs[0];
+        let batch: Vec<Pair> = [];
+        for (const x of TensorRandom.key(seed).words(items(p, w))) { batch.push(train[i64(x % u64(train.length))]); }
+        return TensorCore.tensor([2], self.prefer(batch, p.beta));
+    }
+    const data = w.data!;
+    const fade = Math.max(0.0, 1.0 - 1.5 * f64(s) / f64(p.steps));
+    const ahead = fade > 0.0 ? p.future.length : 0;
+    const bag = p.bag > 1 && f64(s) < p.bagged * f64(p.steps) ? p.bag : 1;
+    const t = self.t;
+    const drawn = bag > 1 ? data.batch(seed, p.rows, t * bag, bag) : data.batch(seed, p.rows, t, 1 + ahead);
+    if (bag > 1) { return self.learn(drawn, [], p.rows, bag); }
+    return self.learn(drawn, p.future.slice(0, ahead).map((x: f64): f64 => x * fade), p.rows);
+}
+/** The line of the steps whose batches measured `m` on average, at `rate` steps a second. */
+function Trainer.line(self: mut Trainer, p: Plan, w: Work, m: Vec<f32>, rate: f64): string {
+    if (w.problems.length > 0) { return `reward ${shown(100.0 * f64(m[0]), 1)}%, ${shown(f64(m[1]), 1)} tokens a completion`; }
+    if (w.pairs.length > 0) { return `loss ${shown(f64(m[0]), 4)}, chosen preferred ${shown(100.0 * f64(m[1]), 1)}%`; }
+    const lora = self.base.length > 0; const n = count(lora ? self.base : self.learner.params);
+    self.rate = rate * f64(p.rows * self.t * self.learner.group.size * self.learner.rates.accumulate);
+    // 6 n multiply-adds a token (the linears, forward and backward): what the card computes of the model. A frozen
+    // base takes no weight gradient: 4 n.
+    return `loss ${shown(f64(m[0]), 4)}, ${shown(self.rate, 0)} tokens a second, ${shown((lora ? 4.0 : 6.0) * f64(n) * self.rate / 1.0e12, 2)} TFLOP a second`;
+}
+/** The held-out measure: the loss of the held-out shards, the pairs' DPO loss, or the part of the
+ * problems the greedy answers get right, as its line and its loss (none for the problems: a reward is no loss). */
+type Measured = { line: string; held: Option<f64>; };
+function Trainer.measured(self: mut Trainer, p: Plan, w: mut Work): Measured throws string {
+    if (w.problems.length > 0) {
+        const held = w.problems[1];
+        self.policy(p, w);
+        let live = w.engine!; const got = rollouts(live, w.tok, held, 1, self.t, p.seed, true); w.engine = live;
+        let right = 0.0; for (const r of got.rewards) { right += r; }
+        return { line: `held-out right ${shown(100.0 * right / f64(held.length), 1)}%`, held: undefined };
+    }
+    if (w.pairs.length > 0) {
+        const held = w.pairs[1];
+        let total = 0.0; let right = 0.0; let at: i64 = 0;
+        while (at < held.length) {
+            const part = held.slice(at, Math.minI64(held.length, at + items(p, w)));
+            const m = self.prefer(part, p.beta, false);
+            total += m[0] * f64(part.length); right += m[1] * f64(part.length); at += part.length;
+        }
+        const loss = total / f64(held.length);
+        return { line: `held-out loss ${shown(loss, 4)}, chosen preferred ${shown(100.0 * right / f64(held.length), 1)}%`, held: loss };
+    }
+    const held = w.held!;
+    const nats = self.heldLoss(held, p.rows, 8);
+    const bits = bitsOf(nats, held);
+    return { line: `held-out loss ${shown(nats, 4)} a token, ${shown(bits, 4)} bits a byte`, held: nats };
+}
+/** A loss of `nats` a token on `held` as bits a byte of its text: what compares models of other tokenizers. */
+export function bitsOf(nats: f64, held: Shards): f64 {
+    return nats / Math.log(2.0) * f64(held.tokens) / f64(Math.maxI64(held.bytes, 1));
+}
+/** Writes the model as it trains over the model of engine `e` (one of a folder this run wrote: the same config) in
+ * place, and empties its slots (Model.refresh, Engine.forget). On the card each linear goes from the trainer's F32
+ * buffer to the engine's by a kernel; the embedding and the small tensors go through the host. */
+export function Trainer.refresh(self: Trainer, e: mut Engine): void throws string {
+    const ps = self.merged();
+    let given: Vec<Safetensors.Stored> = []; let columns = new Map<string, LlmModel.Columns>();
+    for (const n of entriesOf(self.z)) {
+        const x = ps[n.param];
+        if (n.from >= 0 && x.gpu() !== undefined && x.dtype() === TensorCore.F32) {
+            const rows = n.to - n.from;
+            columns.set(n.name, { buffer: x.deviceBuffer(), columns: x.shape[1], from: n.from, rows: rows, inputs: x.shape[0] });
+            given.push({ path: "", name: n.name, dtype: "F32", shape: [rows, x.shape[0]], offset: 0, size: 4 * rows * x.shape[0] });
+            continue;
+        }
+        const t = tensorOf(self.z, n, x.host()); const data = t.stored();
+        given.push({ path: "", name: n.name, dtype: "F32", shape: t.shape, offset: 0, size: data.length, data: data });
+    }
+    e.model.refresh(given, columns); e.forget();
+}
+/** GRPO's engine of the model as it trains, for as many requests at once as a step's rollouts or the held-out
+ * problems take: made once of the model written to `w.policy`; each later call writes the trainer's weights over its
+ * model in place (Trainer.refresh). A reload of the folder each step left the GPU idle 90% of a run (11/16): the
+ * file, the conversion of every linear and the engine's first steps again. */
+function Trainer.policy(self: Trainer, p: Plan, w: mut Work): void throws string {
+    const card = self.learner.params[0].gpu();
+    // The policy is an owner of the card of its own (Gpu.owner): the training's allocations may move its weights off,
+    // and Trainer.leave frees what it held.
+    const before = card !== undefined ? card.owning() : 0;
+    if (card !== undefined) { card.owner(w.owner); }
+    try {
+        if (w.engine !== undefined) {
+            let live = w.engine!; self.refresh(live); w.engine = live;
+            return;
+        }
+        save(w.policy, self.z, self.merged(), w.tokenizer, [], { step: self.learner.step, draw: self.draw, held: undefined });
+        const m = LlmModel.load(w.policy, w.onGpu)!;
+        const slots = Math.maxI64(items(p, w) * Math.maxI64(p.samples, 2), w.problems[1].length);
+        w.engine = m.engine({ slots: slots, context: self.t, drafts: 0 });
+    } finally { if (card !== undefined) { card.owner(before); } }
+}
+/** Frees GRPO's engine and its model's place on the card, at the end of the steps. */
+function Trainer.leave(self: Trainer, w: mut Work): void {
+    if (w.engine === undefined) { return; }
+    let old = w.engine!; old.close(); w.engine = undefined;
+    const card = self.learner.params[0].gpu();
+    if (card !== undefined) { card.disown(w.owner); card.trim(); }
+}
+
+// ---- A run from its flags ----------------------------------------------------------------------------------------
+/** The flags of a training run, each with a value (`vok ai train`, as `--rows 16`): the sizes (`--size` 10m, 30m, 50m
+ * or 100m, then `--dim`, `--layers`, `--ffn`, `--heads`, `--head`, `--kv`, `--mix`, `--rotary`, `--unique`), the plan
+ * (`--context`, `--rows`, `--accumulate`, `--muon`, `--adam`, `--decay`, `--hold`, `--fall` line or sqrt, `--bag`, `--bagged`,
+ * `--future` weights as 0.5,0.25, `--seed`, `--every`, `--keep`, `--lora` rank, `--base` folder, `--pairs` file,
+ * `--beta`, `--tasks` file, `--samples`, `--refresh`; an image model's LoRA run: `--side` pixels) and the group (`--ranks`, `--rank`, `--root`
+ * HOST:PORT, `--rate` bytes a second, `--sync` steps, `--retries` after a lost rank). */
+export const TRAIN_FLAGS: Vec<string> = [
+    "--size", "--dim", "--layers", "--ffn", "--heads", "--head", "--kv", "--mix", "--rotary", "--unique", "--context", "--rows",
+    "--accumulate", "--muon", "--adam", "--decay", "--hold", "--fall", "--bag", "--bagged", "--future", "--seed", "--every",
+    "--keep", "--lora", "--base", "--pairs", "--beta", "--tasks", "--samples", "--refresh", "--ranks", "--rank", "--root", "--rate", "--sync", "--retries"
+];
+/** The flags of a training run without a value: `--gated` attention, a `--tied` head, `--cpu`, and `--recompute`. */
+export const TRAIN_SWITCHES: Vec<string> = ["--gated", "--tied", "--cpu", "--recompute"];
+/** A run: its token shards (`data`, with their tokenizer.json), its folder, its steps, the sizes of a new model, the
+ * plan, where it trains, and its place in a group. */
+export type Setup = {
+    data: string; tokenizer: string; folder: string; z: Sizes; plan: Plan; cpu: bool; ranks: i64; rank: i64; host: string;
+    port: i64; rate: i64;
+    retries: i64;
+};
+/** The run that `DATA FOLDER STEPS` and the flags of `given` name. */
+export function setup(given: Vec<string>): Setup throws string {
+    const f = Flags.parse(given, TRAIN_FLAGS, TRAIN_SWITCHES);
+    if (f.words.length !== 3) { throw "a run takes DATA FOLDER STEPS"; }
+    const data = f.words[0];
+    let tokenizer: bytes; try { tokenizer = sys.readFile(`${data}/tokenizer.json`); } catch (e) { throw `cannot read ${data}/tokenizer.json: ${e.message()}`; }
+    let z = sizes(f.text("--size", "30m"), Tok.parse(string(tokenizer)).tokenBytes().length, f.whole("--context", 512));
+    z.dim = f.whole("--dim", z.dim); z.layers = f.whole("--layers", z.layers); z.ffn = f.whole("--ffn", z.ffn);
+    z.heads = f.whole("--heads", z.heads); z.kv = f.whole("--kv", z.heads); z.mix = f.text("--mix", z.mix);
+    z.head = f.whole("--head", z.dim / Math.maxI64(z.heads, 1));
+    z.rotary = f.whole("--rotary", z.rotary); z.unique = f.whole("--unique", z.layers);
+    z.gated = f.has("--gated"); z.tied = f.has("--tied");
+    const steps = parseI64(f.words[2]).valueOr(-1);
+    if (steps < 0) { throw `STEPS is a whole number, not ${f.words[2]}`; }
+    let p = plan(steps);
+    p.context = z.context; p.rows = f.whole("--rows", p.rows); p.accumulate = f.whole("--accumulate", p.accumulate);
+    p.muon = f.real("--muon", p.muon); p.adam = f.real("--adam", p.adam); p.decay = f.real("--decay", p.decay);
+    p.hold = f.real("--hold", p.hold); p.bag = f.whole("--bag", p.bag); p.bagged = f.real("--bagged", p.bagged);
+    p.seed = u64(f.whole("--seed", 11)); p.every = f.whole("--every", p.every); p.keep = f.whole("--keep", p.keep);
+    p.lora = f.whole("--lora", 0); p.base = f.text("--base", ""); p.pairs = f.text("--pairs", ""); p.beta = f.real("--beta", p.beta);
+    p.recompute = f.has("--recompute"); p.sync = f.whole("--sync", 1);
+    p.tasks = f.text("--tasks", ""); p.samples = f.whole("--samples", p.samples); p.refresh = f.whole("--refresh", p.refresh);
+    const fall = f.text("--fall", "line");
+    if (fall !== "line" && fall !== "sqrt") { throw `--fall is line or sqrt, not ${fall}`; }
+    p.root = fall === "sqrt";
+    for (const w of f.text("--future", "").split(",")) { if (w !== "") { p.future.push(parseF64(w) ?? 0.0); } }
+    const root = f.text("--root", "127.0.0.1:29500").split(":");
+    if (root.length !== 2) { throw "--root is HOST:PORT"; }
+    return {
+        data: data, tokenizer: string(tokenizer), folder: f.words[1], z: z, plan: p, cpu: f.has("--cpu"), ranks: f.whole("--ranks", 1),
+        rank: f.whole("--rank", 0), host: root[0], port: parseI64(root[1]).valueOr(29500), rate: f.whole("--rate", 0),
+        retries: f.whole("--retries", 3)
+    };
+}
+/** Trains the run of `s` (`train`): it joins its group first, and `said` takes the root's lines. When the group loses
+ * a rank, every rank meets again (Dist.join) and the run goes on from the folder's last generation, at most
+ * `retries` times. */
+export function run(s: Setup, said: (line: string) => void): Trainer throws string {
+    // The one choice of the device: the first GPU, or the host with --cpu or without one.
+    const gpu = s.cpu ? undefined : open();
+    let tries: i64 = 0; let draws: i64 = 0; let back: i64 = 0; let rolled: i64 = -1;
+    while (true) {
+        try { return runOnce(s, gpu, draws, said); }
+        catch (e: string) {
+            // A diverged run goes back to its best generation and draws other batches from there (a few batches can
+            // throw a run off; the same ones would again). Diverging again ROLLBACKS times from one best ends it.
+            if (e.startsWith(ROSE)) {
+                if (s.rank !== 0) { continue; }
+                const file = s.plan.lora > 0 ? Loras.ADAPTER : WEIGHTS;
+                // The next draw after the one that diverged (its generation's), whatever generation the run goes back to.
+                draws = Math.maxI64(draws, generationOf(`${s.folder}/${file}`).draw) + 1;
+                const best = generationOf(`${s.folder}/${BEST}/${file}`).step;
+                back = best === rolled ? back + 1 : 1; rolled = best;
+                if (back > ROLLBACKS) { throw `${e}: it diverged ${ROLLBACKS} times from step ${best} (the best is in ${s.folder}/${BEST})`; }
+                linked(`${s.folder}/${BEST}`, s.folder); said(`${e}: back to step ${best}, draw ${draws}`);
+                continue;
+            }
+            // A lost rank (Lost.text of the Learner or Dist.join) meets again; any other failure ends the run.
+            if (s.ranks === 1 || tries >= s.retries || !Dist.lost(e)) { throw e; }
+            tries += 1;
+            if (s.rank === 0) { said(`${e}: the group meets again (${tries} of ${s.retries}) and goes on from the folder`); }
+        }
+    }
+}
+function runOnce(s: Setup, gpu: Option<Gpu>, draws: i64, said: (line: string) => void): Trainer throws string {
+    let group = Dist.alone();
+    if (s.ranks > 1) {
+        // A peer may take minutes before its next call: the root measures the held-out loss and writes the folder.
+        try { group = Dist.join(s.rank, s.ranks, s.host, s.port, 600000, s.rate); }
+        catch (e: Dist.Lost) { throw e.text(); }
+    }
+    const tokenizer = s.tokenizer; const tok = Tok.parse(tokenizer); const card = gpu;
+    let w: Work = {
+        data: undefined, held: undefined, pairs: [], problems: [], tok: tok, tokenizer: tokenizer, engine: undefined,
+        policy: `${s.folder}/policy.${group.rank}`, onGpu: card !== undefined, first: 0, owner: nextOwner()
+    };
+    if (s.plan.tasks !== "") { w.problems = heldOut(tasks(tok, s.plan.tasks)); }
+    else if (s.plan.pairs !== "") { w.pairs = heldOut(pairs(tok, s.plan.pairs)); }
+    else { w.data = shards(s.data, "train"); w.held = shards(s.data, "held"); }
+    // Pretraining makes a model of the flags' sizes in a folder that holds none; post-training takes the folder's.
+    let run = trainer(s.folder, w.data !== undefined ? s.z : undefined, s.plan, card, group, draws);
+    w.first = run.learner.step;
+    if (group.rank === 0) { said(run.header(s.plan, w)); }
+    try { run.steps(s.folder, s.plan, w, said); } finally { run.leave(w); }
+    return run;
+}
+
+// ---- Preferences -------------------------------------------------------------------------------------------------
+/** A preference pair as tokens: a prompt the model reads and two answers to it, the one people chose and the other. */
+export type Pair = { prompt: Vec<i64>; chosen: Vec<i64>; rejected: Vec<i64>; };
+/** The pairs of a JSON lines file in `tok`: each line a `prompt` (a user's text) or `messages` (a chat before the
+ * answer, role and content each), and the assistant's answers `chosen` and `rejected`, in the chat template's turns.
+ * Every fiftieth pair is held out (Pairs.held). */
+export function pairs(tok: Tok.Tokenizer, path: string): Vec<Pair> throws string {
+    let out: Vec<Pair> = [];
+    for (const j of Json.readLines(path)) {
+        const answer = (k: string): Vec<i64> => tok.tokens(`${j.field(k).text()}${LlmModel.CLOSING}`);
+        out.push({ prompt: tok.tokens(promptOf(j)), chosen: answer("chosen"), rejected: answer("rejected") });
+    }
+    if (out.length < 2) { throw `${path} holds fewer than two pairs`; }
+    return out;
+}
+/* The lines of a JSON lines file. */
+/** A line's `prompt` (a user's text) or `messages` (a chat, role and content each) in the chat template's turns, and
+ * the assistant's opening. */
+function promptOf(j: Json.Json): string {
+    let prompt = "";
+    if (j.get("messages") === undefined) { prompt = LlmModel.turn("user", j.field("prompt").text()); }
+    else { for (const m of j.field("messages").list()) { prompt += LlmModel.turn(m.field("role").text(), m.field("content").text()); } }
+    return prompt + LlmModel.opening("assistant");
+}
+/** Rows of `t` tokens of prompts and answers (`both[i]` is [prompt, answer]), each cut at t; then each row's
+ * targets, the next tokens of its answer (-1 elsewhere: no target). */
+function answerRows(both: Vec<Vec<Vec<i64>>>, t: i64): Vec<Vec<i64>> {
+    let ids: Vec<i64> = []; let wanted: Vec<i64> = [];
+    for (const b of both) {
+        const row = b[0].concat(b[1]);
+        for (const i of range(0, t)) {
+            ids.push(i < row.length ? row[i] : 0);
+            wanted.push(i + 1 < row.length && i + 1 >= b[0].length ? row[i + 1] : -1);
+        }
+    }
+    return [ids, wanted];
+}
+/** The rows of the pairs: per pair its prompt and chosen answer, then its prompt and the other (answerRows). */
+function pairRows(ps: Vec<Pair>, t: i64): Vec<Vec<i64>> {
+    let both: Vec<Vec<Vec<i64>>> = [];
+    for (const p of ps) { both.push([p.prompt, p.chosen]); both.push([p.prompt, p.rejected]); }
+    return answerRows(both, t);
+}
+/** Each row's negative log-likelihood of its targets by the reference (the model in --base): `rows` of answerRows,
+ * `n` of them. */
+function Trainer.referenced(self: Trainer, rows: Vec<Vec<i64>>, n: i64): Vec<f32> {
+    let r = graph(); r.autocast(TensorCore.BF16);
+    return r.value(r.sequenceLoss(logits(r, self.a, plainWeights(constants(r, self.reference)), constants(r, self.fixed), rows[0], n, self.t), rows[1], self.t)).host().flat();
+}
+/** DPO on pairs `ps` (Rafailov et al. 2023): the loss is -log sigmoid(beta ((c - c0) - (r - r0))) for the log-likelihoods
+ * c and r of the chosen and the other answer, and c0 and r0 the base's (the reference: the model without its
+ * adapters). One step when `step`, else only the measure. Says the mean loss and the part of the pairs whose chosen
+ * answer the model prefers. */
+export function Trainer.prefer(self: mut Trainer, ps: Vec<Pair>, beta: f64, step: bool = true): Vec<f64> throws string {
+    if (self.reference.length === 0) { throw "DPO measures against a reference: the model in --base"; }
+    const t = self.t; const rows = pairRows(ps, t); const n = ps.length;
+    const reference = self.referenced(rows, 2 * n);
+    // c0 - r0 of each pair, as negative log-likelihoods: r0 - c0 in their terms.
+    let base: Vec<f64> = [];
+    for (const i of range(0, n)) { base.push(f64(reference[2 * i + 1]) - f64(reference[2 * i])); }
+    let g = graph(); g.autocast(TensorCore.BF16);
+    const p = nn.inputs(g, self.learner.params);
+    const seq = g.reshape(g.sequenceLoss(logits(g, self.a, self.weights(g, p), constants(g, self.fixed), rows[0], 2 * n, t, 1, self.recompute), rows[1], t), [n, 2]);
+    // (c - c0) - (r - r0) = (seq_r - seq_c) - base for negative log-likelihoods seq.
+    const apart = g.sub(g.sub(g.slice(seq, 1, 1, 2), g.slice(seq, 1, 0, 1)), g.constant(TensorCore.tensor([n, 1], base)));
+    const margin = g.mul(apart, g.constant(TensorCore.scalar(beta)));
+    const loss = g.mean(softplus(g, g.neg(margin)));
+    const said = g.value(loss).host().flat()[0]; const margins = g.value(margin).host().flat();
+    let right: i64 = 0; for (const m of margins) { if (m > 0.0) { right += 1; } }
+    if (step) { self.learner.descend(g, p, loss); }
+    return [f64(said), f64(right) / f64(n)];
+}
+
+// ---- Rewards -----------------------------------------------------------------------------------------------------
+/** A problem as tokens: a prompt the model reads (the chat template's turns, as a Pair's) and the text a right answer
+ * holds. */
+export type Problem = { prompt: Vec<i64>; answer: string; };
+/** The tasks of a JSON lines file in `tok`: each line a `prompt` or `messages` (as pairs'), and its `answer`. */
+export function tasks(tok: Tok.Tokenizer, path: string): Vec<Problem> throws string {
+    let out: Vec<Problem> = [];
+    for (const j of Json.readLines(path)) { out.push({ prompt: tok.tokens(promptOf(j)), answer: j.field("answer").text().trim() }); }
+    if (out.length < 2) { throw `${path} holds fewer than two tasks`; }
+    return out;
+}
+/** The chats of a JSON lines file in `tok`: each line a `prompt` (as pairs': a user's turn and the assistant's
+ * opening), `messages` (every turn, role and content each) or `text`. */
+export function chats(tok: Tok.Tokenizer, path: string): Vec<Vec<i64>> throws string {
+    let out: Vec<Vec<i64>> = [];
+    for (const j of Json.readLines(path)) {
+        let s = "";
+        if (j.get("prompt") !== undefined) { s = promptOf(j); }
+        else if (j.get("messages") === undefined) { s = j.field("text").text(); }
+        else { for (const m of j.field("messages").list()) { s += LlmModel.turn(m.field("role").text(), m.field("content").text()); } }
+        out.push(tok.tokens(s));
+    }
+    return out;
+}
+/** The place in `init`'s order of the last norm; the head follows it when it is not tied. */
+export function lastNorm(z: Sizes): i64 { return starts(z)[z.unique]; }
+/** A model with one more distinct layer. */
+export type Grown = { z: Sizes; params: Vec<Tensor>; };
+/** The model `z`, `params` with one more attention layer at the end that adds only what its MLP adds: `gateUp` (dim,
+ * 2 ffn) and `down` (ffn, dim). Its other tensors are `init`'s, so its attention adds nothing (its output is 0). */
+export function grown(z: Sizes, params: Vec<Tensor>, gateUp: Tensor, down: Tensor): Grown throws string {
+    if (z.unique !== z.layers) { throw "a model whose layers repeat grows no layer of its own"; }
+    let one = z; one.vocab = 1; one.layers = 1; one.unique = 1; one.mix = "a";
+    const p = init(TensorRandom.key(0u), one);
+    let layer = p.slice(1, lastNorm(one));
+    layer[layer.length - 2] = gateUp; layer[layer.length - 1] = down;
+    const at = lastNorm(z);
+    // `mix` repeats over the layers: each layer's mixer spelled out, then the new one's.
+    let mix = ""; for (const u of range(0, z.unique)) { mix += mixer(z, u); }
+    let out = z; out.layers = z.layers + 1; out.unique = z.unique + 1; out.mix = `${mix}a`;
+    return { z: out, params: params.slice(0, at).concat(layer).concat(params.slice(at, params.length)) };
+}
+/** Reinforcement on verifiable rewards (GRPO: Shao et al. 2024): `made` holds `k` completions of each of the tasks
+ * `ts` in turn, and `rewards` theirs. With `beta` above 0 each reward loses beta times the completion's log-likelihood
+ * over the reference's (the model in --base): the KL penalty in the reward. A completion's advantage is its reward
+ * over its task's mean, in units of their spread (0 where its task's completions all scored the same), and the loss is
+ * minus the advantages times the completions' log-likelihoods, over the completions' tokens. One step when `step`.
+ * Says the mean reward and the completions' mean length. */
+export function Trainer.reinforce(
+    self: mut Trainer, ts: Vec<Problem>, made: Vec<Vec<i64>>, rewards: Vec<f64>, k: i64, beta: f64, step: bool = true
+): Vec<f64> throws string {
+    if (beta > 0.0 && self.reference.length === 0) { throw "a KL penalty measures against a reference: the model in --base, or --beta 0"; }
+    const t = self.t; const n = made.length;
+    let both: Vec<Vec<Vec<i64>>> = []; let tokens: i64 = 0;
+    for (const i of range(0, n)) { both.push([ts[i / k].prompt, made[i]]); tokens += made[i].length; }
+    const rows = answerRows(both, t);
+    let g = graph(); g.autocast(TensorCore.BF16);
+    const p = nn.inputs(g, self.learner.params);
+    const seq = g.reshape(g.sequenceLoss(logits(g, self.a, self.weights(g, p), constants(g, self.fixed), rows[0], n, t, 1, self.recompute), rows[1], t), [n]);
+    let shaped = rewards.slice(0, n);
+    if (beta > 0.0) {
+        const reference = self.referenced(rows, n);
+        const own = g.value(seq).host().flat();
+        // log p - log p0 = reference's negative log-likelihood - own's.
+        for (const i of range(0, n)) { shaped[i] -= beta * (f64(reference[i]) - f64(own[i])); }
+    }
+    let advantages: Vec<f64> = new Array(n).fill(0.0);
+    for (const at of range(0, n / k)) {
+        let mean = 0.0; for (const j of range(0, k)) { mean += shaped[at * k + j]; } mean /= f64(k);
+        let spread = 0.0; for (const j of range(0, k)) { spread += (shaped[at * k + j] - mean) * (shaped[at * k + j] - mean); }
+        spread = Math.sqrt(spread / f64(k));
+        if (spread > 1.0e-6) { for (const j of range(0, k)) { advantages[at * k + j] = (shaped[at * k + j] - mean) / spread; } }
+    }
+    // seq is each completion's negative log-likelihood: the loss A seq over the tokens raises log p where A > 0.
+    const loss = g.mul(g.sum(g.mul(seq, g.constant(TensorCore.tensor([n], advantages)))), g.constant(TensorCore.scalar(1.0 / f64(Math.maxI64(tokens, 1)))));
+    let total = 0.0; for (const x of rewards) { total += x; }
+    if (step) { self.learner.descend(g, p, loss); }
+    return [total / f64(n), f64(tokens) / f64(n)];
+}
+/** Completions as tokens, and their rewards. */
+type Rolled = { made: Vec<Vec<i64>>; rewards: Vec<f64>; };
+/** Completions of `ts` by the engine `e`, `k` a task (one, greedy, with `greedy`), at most the context's rest: each
+ * with the end of its turn when the model ended it there, and its reward: 1 where its text holds the task's answer. */
+function rollouts(e: mut Engine, tok: Tok.Tokenizer, ts: Vec<Problem>, k: i64, t: i64, seed: u64, greedy: bool): Rolled throws string {
+    let requests: Vec<Request> = [];
+    for (const i of range(0, ts.length)) {
+        for (const j of range(0, k)) {
+            requests.push({ prompt: ts[i].prompt, limit: t - ts[i].prompt.length,
+                sampling: { temperature: greedy ? 0.0 : 1.0, topK: 0, topP: 1.0, seed: seed * 7919u + u64(i * k + j) } });
+        }
+    }
+    const closing = tok.tokens(LlmModel.CLOSING);
+    let made: Vec<Vec<i64>> = []; let rewards: Vec<f64> = [];
+    const outs = e.generate(requests);
+    for (const i of range(0, outs.length)) {
+        const text = tok.decode(outs[i], true);
+        rewards.push(text.includes(ts[i / k].answer) ? 1.0 : 0.0);
+        made.push(outs[i].length < requests[i].limit ? outs[i].concat(closing).slice(0, requests[i].limit) : outs[i]);
+    }
+    return { made: made, rewards: rewards };
+}

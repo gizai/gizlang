@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/omnivoice/higgs: Boson AI's Higgs audio tokenizer v2, the codec of OmniVoice: 24 kHz mono audio as 8 codes of 1024
+// values every 960 samples (25 a second), and back.
+//
+// Encoding joins two views of the audio at 25 Hz: DAC's acoustic encoder of the 24 kHz samples (256 values a frame),
+// and the mean of HuBERT base's 13 hidden states of the audio at 16 kHz, every second frame, through a semantic encoder
+// (768 values). Their [acoustic; semantic] row goes through a linear to 1024 values, and 8 quantizers code it in turn:
+// each projects the residual to 64 values, takes its codebook's nearest row, and takes that row's projection back out
+// of the residual. Decoding adds the 8 projections, takes them to 256 values, and DAC's decoder makes the samples
+// (its transposed convolutions with output padding stride % 2, and no tanh). The checkpoint holds its convolutions with
+// their weight norms folded, but HuBERT's positional convolution's (its g and v, the norm over all but the taps).
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Linears from "../../netops/linear.vok";
+import {} from "../../netops/rows.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {Gpu} from "@vok/hw/gpu";
+import {snake} from "../../parts/audio.vok";
+import * as Wav from "../../video/wav.vok";
+import * as W2 from "../../parts/wav2vec.vok";
+import * as Weights from "../../weights.vok";
+
+/** The samples a second of the audio the codec takes and makes. */
+export const RATE: i64 = 24000;
+/** The samples of one frame of codes. */
+export const HOP: i64 = 960;
+/** The codes of a frame (quantizers). */
+export const CODEBOOKS: i64 = 8;
+/** The values of a code. */
+export const CODES: i64 = 1024;
+/** The strides of DAC's blocks: of its encoder in order, of its decoder too. */
+function strides(): Vec<i64> { return [8, 5, 4, 2, 3]; }
+
+/** The codec where it runs: its tensors by name (F32 on the GPU, or on the host), the Snake alphas and the codebooks
+ * on the host, and HuBERT (@vok/ai/parts/wav2vec). */
+export type Higgs = {
+    gpu: Option<Gpu>;
+    weights: Linears.Scope;
+    alphas: Map<string, Vec<f32>>;
+    books: Vec<Tensor>;
+    hubert: W2.Encoder;
+};
+
+/** The codec in `path` (audio_tokenizer/model.safetensors), on `gpu` when there is one. */
+export function load(path: string, gpu: Option<Gpu>): Higgs throws string {
+    const all = Safetensors.storedIn(path);
+    const named = Safetensors.byName(all);
+    let h: Higgs = {
+        gpu: gpu, weights: Linears.scopeOf(new Map<string, Tensor>()), alphas: new Map<string, Vec<f32>>(), books: [],
+        hubert: W2.load(named, "semantic_model.", gpu)
+    };
+    const read = (s: Stored): Tensor throws string => Weights.storedHost(s);
+    for (const s of all) {
+        const name = s.name;
+        // The codebooks' training state, and HuBERT's.
+        if (
+            name.endsWith(".cluster_size")
+                || name.endsWith(".embed_avg")
+                || name.endsWith(".inited")
+                || name.startsWith("semantic_model.")
+        ) {
+            continue;
+        }
+        if (name.startsWith("decoder_semantic.") || name.startsWith("fc1.")) { continue; }
+        if (name.endsWith(".alpha")) { h.alphas.set(name, s.read(0, s.count())); continue; }
+        if (name.endsWith(".codebook.embed")) { continue; }
+        h.weights.named.set(name, placedOn(read(s), gpu));
+    }
+    for (const i of range(0, CODEBOOKS)) {
+        h.books.push(read(Safetensors.found(named, `quantizer.quantizers.${i}.codebook.embed`)));
+    }
+    return h;
+}
+
+function Higgs.snake(self: Higgs, x: Tensor, name: string): Tensor {
+    return snake(x, self.alphas.get(`${name}.alpha`)!);
+}
+/** DAC's residual unit `p` of dilation d: x + conv2(snake(conv1(snake(x)))). */
+function Higgs.unit(self: Higgs, x: Tensor, p: string, d: i64): Tensor {
+    const y = self.weights.conv1d(self.snake(x, `${p}.snake1`), `${p}.conv1`, 1, 3 * d, d, true);
+    return TensorLazy.lazy(
+        x
+    ).add(
+        TensorLazy.lazy(self.weights.conv1d(self.snake(y, `${p}.snake2`), `${p}.conv2`, 1, 0, 1, true))
+    ).eval();
+}
+/** The transposed convolution `name` of a decoder block at `stride`: padding ceil(stride / 2), output padding
+ * stride % 2 (the output's last rows the full product has). */
+function Higgs.up(self: Higgs, x: Tensor, name: string, stride: i64): Tensor {
+    const w = self.weights.w(`${name}.weight`); const k = w.shape[2]; const pad = (stride + 1) / 2;
+    const full = Conv.convTranspose1d(x, w, [], stride, 0);
+    const length = (x.shape[0] - 1) * stride - 2 * pad + k + stride % 2;
+    return TensorLazy.lazy(
+        full.slice(0, pad, pad + length)
+    ).add(
+        TensorLazy.lazy(self.weights.w(`${name}.bias`).reshape([1, w.shape[1]]))
+    ).eval();
+}
+/** ELU of x: x where above 0, else e^x - 1. */
+function Higgs.elu(self: Higgs, x: Tensor): Tensor {
+    const zero = TensorLazy.lazy(placedOn(TensorCore.zeros([1, 1]), self.gpu));
+    const one = TensorLazy.lazy(placedOn(TensorCore.ones([1, 1]), self.gpu));
+    return TensorLazy.lazy(x).relu().add(TensorLazy.lazy(x).minimum(zero).exp().sub(one)).eval();
+}
+
+// ---- Decoding -----------------------------------------------------------------------------------------------------
+/** The samples (24 kHz) of `codes`: CODEBOOKS rows of a code a frame each. HOP samples a frame. */
+export function Higgs.decode(self: Higgs, codes: Vec<Vec<i64>>): Vec<f32> {
+    let q = TensorCore.zeros([0]);
+    for (const i of range(0, CODEBOOKS)) {
+        const rows = placedOn(self.books[i].take(codes[i]), self.gpu);
+        const y = self.weights.linear(rows, `quantizer.quantizers.${i}.project_out`);
+        q = i === 0 ? y : TensorLazy.lazy(q).add(TensorLazy.lazy(y)).eval();
+    }
+    let x = self.weights.conv1d(self.weights.linear(q, "fc2"), "acoustic_decoder.conv1", 1, 3, 1, true);
+    const s = strides();
+    for (const b of range(0, s.length)) {
+        const p = `acoustic_decoder.block.${b}`;
+        x = self.up(self.snake(x, `${p}.snake1`), `${p}.conv_t1`, s[b]);
+        for (const u of range(0, 3)) { x = self.unit(x, `${p}.res_unit${u + 1}`, [1, 3, 9][u]); }
+    }
+    x = self.weights.conv1d(self.snake(x, "acoustic_decoder.snake1"), "acoustic_decoder.conv2", 1, 3, 1, true);
+    return x.host().flat();
+}
+
+// ---- Encoding -----------------------------------------------------------------------------------------------------
+/** The codes of `samples` (24 kHz, a multiple of HOP of them): CODEBOOKS rows of samples / HOP codes. */
+export function Higgs.encode(self: Higgs, samples: Vec<f32>): Vec<Vec<i64>> {
+    const frames = samples.length / HOP;
+    const semantic = self.semantic(samples);
+    let acoustic = self.acoustic(samples);
+    // A length whose frames the convolutions do not keep is padded by half a hop each side, as the reference does.
+    if (acoustic.shape[0] !== semantic.shape[0]) {
+        let padded: Vec<f32> = new Array(HOP / 2).fill(0.0); padded = padded.concat(samples).concat(new Array(HOP / 2).fill(0.0));
+        acoustic = self.acoustic(padded);
+    }
+    let r = self.weights.linear(TensorCore.concat([acoustic, semantic], 1), "fc");
+    let codes: Vec<Vec<i64>> = [];
+    for (const i of range(0, CODEBOOKS)) {
+        const p = `quantizer.quantizers.${i}`;
+        const z = self.weights.linear(r, `${p}.project_in`);
+        const ids = nearest(z, self.books[i]);
+        codes.push(ids);
+        const back = self.weights.linear(placedOn(self.books[i].take(ids), self.gpu), `${p}.project_out`);
+        r = TensorLazy.lazy(r).sub(TensorLazy.lazy(back)).eval();
+    }
+    assert(codes[0].length === frames);
+    return codes;
+}
+/** The row of `book` nearest to each row of z (Euclidean; the first of equals), found where z is: the nearest row
+ * has the largest 2 z b - |b|². */
+function nearest(z: Tensor, book: Tensor): Vec<i64> {
+    const b = placedOn(book, z.gpu()); const k = b.shape[0];
+    const norms = b.square().sumTo([k, 1]).reshape([1, k]);
+    return TensorLazy.lazy(TensorCore.matmulT(z, false, b, true)).mul(TensorLazy.lazy(TensorCore.scalar(2.0))).sub(TensorLazy.lazy(norms)).eval().argmax();
+}
+/** DAC's acoustic encoder of the samples ([frames, 256]). */
+function Higgs.acoustic(self: Higgs, samples: Vec<f32>): Tensor {
+    let x = self.weights.conv1d(
+        placedOn(TensorCore.fromData([samples.length, 1], samples), self.gpu), "acoustic_encoder.conv1", 1, 3, 1, true
+    );
+    const s = strides();
+    for (const b of range(0, s.length)) {
+        const p = `acoustic_encoder.block.${b}`;
+        for (const u of range(0, 3)) { x = self.unit(x, `${p}.res_unit${u + 1}`, [1, 3, 9][u]); }
+        x = self.weights.conv1d(self.snake(x, `${p}.snake1`), `${p}.conv1`, s[b], (s[b] + 1) / 2, 1, true);
+    }
+    return self.weights.conv1d(self.snake(x, "acoustic_encoder.snake1"), "acoustic_encoder.conv2", 1, 1, 1, true);
+}
+/** The semantic rows of the samples ([frames, 768]): HuBERT's at 16 kHz, every second one, through the semantic
+ * encoder. */
+function Higgs.semantic(self: Higgs, samples: Vec<f32>): Tensor {
+    const wave = Wav.resampled(
+        { rate: RATE, samples: TensorCore.fromData([1, samples.length], samples) }, 16000
+    ).samples.flat();
+    let padded: Vec<f32> = new Array(160).fill(0.0); padded = padded.concat(wave).concat(new Array(160).fill(0.0));
+    const states = self.hubertMean(padded);
+    let every: Vec<i64> = []; for (const i of range(0, (states.shape[0] + 1) / 2)) { every.push(2 * i); }
+    let x = placedOn(states.take(every), self.gpu);
+    x = self.weights.conv1d(x, "encoder_semantic.conv", 1, 1, 1, false);
+    for (const b of range(0, 2)) {
+        const p = `encoder_semantic.conv_blocks.${b}`;
+        for (const u of range(0, 2)) {
+            const q = `${p}.res_units.${u}`;
+            const y = self.weights.conv1d(
+                self.elu(self.weights.conv1d(self.elu(x), `${q}.conv1`, 1, 1, 1, false)), `${q}.conv2`, 1, 0, 1, false
+            );
+            x = TensorLazy.lazy(x).add(TensorLazy.lazy(y)).eval();
+        }
+        x = self.weights.conv1d(x, `${p}.conv`, 1, 1, 1, true);
+    }
+    return x;
+}
+/** The mean of HuBERT base's hidden states (after its encoder's norm, then after each layer) of the 16 kHz samples. */
+function Higgs.hubertMean(self: Higgs, samples: Vec<f32>): Tensor {
+    const states = self.hubert.states(self.hubert.features(TensorCore.fromData([samples.length, 1], samples)));
+    let sum = states[0];
+    for (const i of range(1, states.length)) { sum = TensorLazy.lazy(sum).add(TensorLazy.lazy(states[i])).eval(); }
+    return TensorLazy.lazy(
+        sum
+    ).mul(
+        TensorLazy.lazy(placedOn(TensorCore.full([1, 1], 1.0 / f64(states.length)), self.gpu))
+    ).eval().host();
+}

@@ -1,0 +1,225 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/h3/image: MiniMax-H3-Image, text to image and edits of up to 16 pictures: H3's transformer without its
+// audio stream over the rows [text | references | picture] (@vok/ai/models/h3/transformer), a pass with its own output
+// head at each of the 6 sigmas it was distilled on (PDD; no guidance), H3's VAE encoder for the references (as H3's
+// keyframes) and its VAE's picture decoder (@vok/ai/models/h3/vae). Its text is H3's: the rows of a shared H3 text
+// encoder (--encoder HOST:PORT), the one H3's video workers use, each reference shown after "Picture i: ". Its files
+// are ComfyUI's: the W4A8 transformer (H3's production format: W4 rows through ConvRot, pruned AdaLN) and the FP16 VAE.
+import * as Hub from "@vok/ai/netops/hub";
+import * as Img from "vok/image";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Profile from "vok/profile";
+import {sha256} from "vok/crypto";
+import {hexEncode} from "vok/text";
+import * as TensorCore from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import {Gpu} from "@vok/hw/gpu";
+import {mt19937} from "vok/random";
+import * as Text from "../../llm/conditioning.vok";
+import {Shown} from "../../llm/conditioning.vok";
+import {LATER} from "../../parts/stack.vok";
+import {Encoder, loadEncoder, patched, roundEven, signedPixels, sized, unitPixels, unpatched} from "../../parts/vae.vok";
+import {CANCELLED} from "../../host.vok";
+import {ImageMost, ImageRequest, Painted, Painter} from "../../tasks/image.vok";
+import * as Images from "../image.vok";
+import {H3_IMAGE_TEXT, conditioningOf, h3Encode, h3TextFolder, loadH3Text} from "./text.vok";
+import {KEYFRAME_TIME, Model, RefRows, Tables, heldRows, layout, load, noConditions} from "./transformer.vok";
+import {Decoder, IMAGE_MEAN, IMAGE_STD, loadDecoder} from "./vae.vok";
+import * as Loras from "../../lora.vok";
+import {textKey} from "../../host.vok";
+
+/** H3-Image's repository and its files there. */
+export const H3_IMAGE_REPO = "Comfy-Org/MiniMax-H3-Image";
+const MODEL_FILE = "diffusion_models/minimax_h3_image_pruned_w4a8.safetensors";
+const VAE_FILE = "vae/minimax_h3_image_vae_fp16.safetensors";
+/** Latent channels of H3's VAE. */
+const LATENTS: i64 = 24;
+/** The largest image (the model's working range ends near 20 megapixels) and the most pictures of an edit (the
+ * reference's). */
+export const H3_IMAGE_REFERENCES: i64 = 16;
+const MOST: ImageMost = { pixels: 20 * 1048576, pictures: H3_IMAGE_REFERENCES };
+/** The bounds of a reference's short side for the VAE (the reference's; the most is the image's short side where
+ * that is less: paint), and its short side for the text encoder. */
+const VAE_LEAST: i64 = 1024; const VAE_MOST: i64 = 2048; const SHOWN_SIDE: i64 = 1024;
+
+/** A reference's latents (Encoder.keyframe) by its picture: the digest of its pixels and its size. */
+type Held = { key: string; latents: Tensor; };
+/** H3-Image on a GPU: its transformer with the tables of its passes (and of the references' timestep), its VAE
+ * encoder and picture decoder, its text, and the latents of the last request's references (the images of a request,
+ * and edits that go on from one picture, encode it once). */
+export type H3Image = {
+    model: Model; tables: Tables; encoder: Encoder; decoder: Decoder; text: Text.Encode; held: Ref<Vec<Held>>;
+};
+/** H3-Image of the files `model` and `vae` on `gpu`, its text from `text`: the tables of its passes first, then its
+ * blocks while Images.SPARE stays free beside them (the others staged). */
+export function loadH3Image(model: string, vae: string, gpu: Gpu, text: Text.Encode): H3Image throws string {
+    const some: Option<Gpu> = gpu;
+    let m = load(model, Loras.none(), some, LATER);
+    if (m.pdd.length < 3) { throw `${model} names no PDD sigmas: it is not H3-Image's transformer`; }
+    let times = m.pddTimes(); times.push(KEYFRAME_TIME);
+    const tables = m.prepareTimes(times);
+    const encoder = loadEncoder(vae, some, IMAGE_MEAN, IMAGE_STD);
+    const decoder = loadDecoder(vae, some);
+    m.fill(Images.SPARE);
+    const none: Vec<Held> = [];
+    return { model: m, tables: tables, encoder: encoder, decoder: decoder, text: text, held: Memory.create(none) };
+}
+/** The passes of H3-Image: one a sigma it was distilled on, to the last. */
+export function H3Image.passes(self: H3Image): i64 { return self.model.pdd.length - 1; }
+/** The size a reference of w x h is resized to for one of its readers (the reference's bound_short_edge): as it is
+ * where its short side is within [least, most], else scaled so that the short side is the nearer bound, both sides
+ * to multiples of 32. */
+function bounded(w: i64, h: i64, least: i64, most: i64): Vec<i64> {
+    const short = Math.minI64(w, h);
+    if (short >= least && short <= most) { return [w, h]; }
+    const scale = f64(short < least ? least : most) / f64(short);
+    return [Math.maxI64(32, i64(roundEven(f64(w) * scale / 32.0)) * 32),
+        Math.maxI64(32, i64(roundEven(f64(h) * scale / 32.0)) * 32)];
+}
+/** The picture `p` of an edit as the text encoder is shown it: its short side at SHOWN_SIDE, then both sides at the
+ * nearest multiples of 32 (Qwen-VL's smart_resize). */
+function shownOf(p: Img.Image): Img.Image {
+    const b = bounded(p.width, p.height, SHOWN_SIDE, SHOWN_SIDE);
+    const w = Math.maxI64(32, i64(roundEven(f64(b[0]) / 32.0)) * 32);
+    const h = Math.maxI64(32, i64(roundEven(f64(b[1]) / 32.0)) * 32);
+    return sized(p, w, h);
+}
+/** The picture `p` of an edit as the VAE encodes it ([3, h, w] in [-1, 1]): its short side within [VAE_LEAST,
+ * `most`], then its right and bottom edges cut to multiples of 32 (the reference's crop to the latents' patches). */
+function encodedOf(p: Img.Image, most: i64): Tensor {
+    const b = bounded(p.width, p.height, VAE_LEAST, most);
+    const x = signedPixels(sized(p, b[0], b[1]));
+    return x.slice(1, 0, b[1] / 32 * 32).slice(2, 0, b[0] / 32 * 32);
+}
+/** The picture of `prompt` at `width` x `height` (multiples of 32), an edit of `pictures` (none: from text alone),
+ * from the noise of `seed` (torch's normal draws, as the reference draws them on the CPU: the picture's, then each
+ * reference's), after the first `passes` passes (all but for a probe). `fits` hears the rows before the passes,
+ * `progress` each pass, and `stepped` the end of the passes before the decode. */
+export function H3Image.paint(
+    self: H3Image,
+    prompt: string,
+    width: i64,
+    height: i64,
+    pictures: Vec<Img.Image>,
+    seed: i64,
+    passes: i64,
+    progress: (step: i64, total: i64) => bool,
+    fits: (rows: i64, width: i64, height: i64) => bool throws string,
+    stepped: () => i64
+): Painted throws string {
+    if (width % 32 !== 0 || height % 32 !== 0 || width < 32 || height < 32) {
+        throw `H3-Image makes sizes of multiples of 32, not ${width}x${height}`;
+    }
+    // A picture is read at the image's scale: its short side at most the image's, within the reference's bounds. A
+    // 2048 picture of a 1024 image had four times the image's rows, and two of them took nine tenths of each pass
+    // (26 s of an edit, 2026-11-13); at 2048 and above it is as the reference reads it.
+    const most = Math.minI64(VAE_MOST, Math.maxI64(VAE_LEAST, Math.minI64(width, height)));
+    let shown: Vec<Shown> = []; let latents: Vec<Tensor> = []; let refs: Vec<RefRows> = [];
+    const encoded = Memory.load(self.held); let kept: Vec<Held> = [];
+    for (const i of range(0, pictures.length)) {
+        const p = pictures[i];
+        if (p.width < 32 || p.height < 32) { throw `picture ${i + 1} is ${p.width}x${p.height}: 32 pixels a side at least`; }
+        shown.push({ kind: "image", picture: unitPixels(signedPixels(shownOf(p))), times: [] });
+        const key = `${p.width}x${p.height} ${most} ${hexEncode(sha256(p.pixels))}`;
+        const at = encoded.findIndex(h => h.key === key);
+        let z = at >= 0 ? encoded[at].latents : TensorCore.zeros([0]);
+        if (at < 0) {
+            // The encode's room is what it took before (Stack.work): its tiles are TILE pixels a side at any size.
+            self.model.blocks.work("reference encode", 2_000_000_000);
+            z = self.encoder.keyframe(encodedOf(p, most));
+        }
+        kept.push({ key: key, latents: z }); latents.push(z);
+        refs.push({ kind: "image", frames: 1, lh: z.shape[1], lw: z.shape[2], audio: 0 });
+    }
+    Memory.store(self.held, kept);
+    const c = conditioningOf(self.text(prompt, shown));
+    const lh = height / 16; const lw = width / 16;
+    const l = layout(c.tags.length, 1, lh, lw, 0, [], noConditions(), refs);
+    const rows = l.text + l.cond + l.video;
+    fits(rows, width, height);
+    let g = mt19937(u64(seed));
+    let x = self.model.placed(patched(TensorCore.fromData([LATENTS, 1, lh, lw], g.torchNormals(LATENTS * lh * lw)), 2));
+    let held: Vec<f32> = [];
+    for (const z of latents) { for (const v of heldRows(z, g.torchNormals(z.flat().length))) { held.push(v); } }
+    const r = self.model.request(l, c.text, TensorCore.fromData([l.cond, 4 * LATENTS], held), c.tags);
+    // The text and the pictures are read: the passes are the "generating" stage from their first one.
+    if (!progress(0, passes)) { throw CANCELLED; }
+    const passing = Profile.begin("h3-image passes");
+    for (const i of range(0, passes)) {
+        x = self.model.pddPass(r, self.tables, x, i);
+        if (!progress(i + 1, passes)) { throw CANCELLED; }
+    }
+    passing.end();
+    const peak = stepped();
+    const decoding = Profile.begin("h3-image decode");
+    const unit = self.decoder.image(unpatched(x.host(), LATENTS, 1, lh / 2, lw / 2, 2));
+    // 8 bits by truncation, as the reference quantizes its pictures.
+    const v = unit.flat(); const n = width * height; let pixels: bytes = new Array(3 * n).fill(0u);
+    for (const i of range(0, n)) { for (const ch of range(0, 3)) { pixels[3 * i + ch] = u64(v[ch * n + i] * 255.0); } }
+    decoding.end();
+    return { image: { width: width, height: height, channels: 3, pixels: pixels }, rows: rows, stepped: peak };
+}
+/** The least pixels of an edit: at 1024 x 1024 the passes copy the picture and only its colors follow the prompt (a
+ * cup that falls, a fox that becomes a cat: unchanged at 1024, done at 1280, 1536 and 2048; 2026-11-13). */
+const EDIT_LEAST: i64 = 1536 * 1536;
+/** Request r with its size settled: as asked, else r.megapixels (1 by default: games and stories that name no size get
+ * 1K images) square, or for an edit its first picture's aspect on as many pixels, both sides multiples of 32. An edit
+ * of fewer pixels than EDIT_LEAST is made larger in its shape. */
+function settledSize(r: ImageRequest): ImageRequest {
+    let s = sizedAsAsked(r);
+    if (s.pictures.length > 0 && s.width * s.height < EDIT_LEAST) {
+        const scale = Math.sqrt(f64(EDIT_LEAST) / f64(s.width * s.height));
+        s.width = i64(Math.ceil(f64(s.width) * scale / 32.0)) * 32; s.height = i64(Math.ceil(f64(s.height) * scale / 32.0)) * 32;
+    }
+    return s;
+}
+function sizedAsAsked(r: ImageRequest): ImageRequest {
+    let s = r;
+    if (s.width > 0 && s.height > 0) { return s; }
+    const area = s.megapixels * 1048576.0;
+    const side = Math.maxI64(32, i64(roundEven(Math.sqrt(area) / 32.0)) * 32);
+    s.width = side; s.height = side;
+    if (s.pictures.length > 0) {
+        const p = s.pictures[0]; const scale = Math.sqrt(area / f64(p.width * p.height));
+        s.width = Math.maxI64(32, i64(roundEven(f64(p.width) * scale / 32.0)) * 32);
+        s.height = Math.maxI64(32, i64(roundEven(f64(p.height) * scale / 32.0)) * 32);
+    }
+    return s;
+}
+/** H3-Image's painter in the catalog's entry `name` on `gpu`, its files fetched first, its text from H3's text
+ * encoder: with `encoder` "", the one in this process (h3TextFolder: fetched once), the transformer's room kept
+ * (Images.weightsAfter), else the shared one at `encoder` (HOST:PORT). */
+export function h3ImagePainter(hub: Hub.Hub, name: string, gpu: Gpu, encoder: string): Painter throws string {
+    const model = hub.need(H3_IMAGE_REPO, MODEL_FILE); const vae = hub.need(H3_IMAGE_REPO, VAE_FILE);
+    const some: Option<Gpu> = gpu;
+    const text = encoder === ""
+        ? h3Encode(loadH3Text(h3TextFolder(hub), some, true, Images.weightsAfter(model)))
+        : Text.sharedText(encoder, H3_IMAGE_TEXT, textKey());
+    // In a cell: a request's LoRAs change the model (Model.adapt).
+    const cell = Memory.create(loadH3Image(model, vae, gpu, text)); const h = Memory.load(cell);
+    const passes = h.passes();
+    return {
+        blocks: h.model.blocks,
+        most: MOST,
+        settled: r => {
+            let s = settledSize(r);
+            if (s.steps === 0) { s.steps = passes; }
+            return s;
+        },
+        takes: r => {
+            if (r.workflow !== "" && r.workflow !== "edit") { throw `${name} has no workflow ${r.workflow}`; }
+            if (r.guide[0] > 1.0) { throw `${name} has no negative prompt guidance (NAG)`; }
+            // The passes are those it was distilled on (a probe of memory, which takes no request, runs one).
+            if (r.steps !== passes) { throw `${name} takes its ${passes} steps, not ${r.steps}`; }
+            return true;
+        },
+        paint: (r, i, prompt, progress, fits, stepped) => {
+            let now = Memory.load(cell);
+            try { now.model.adapt(r.loras); } finally { Memory.store(cell, now); }
+            return now.paint(prompt, r.width, r.height, r.pictures, r.seed + i, r.steps, progress, fits, stepped);
+        }
+    };
+}

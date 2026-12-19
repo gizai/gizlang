@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/pixal3d/flow: Pixal3D's four rectified-flow transformers (the sparse structure's, the shape latent's at
+// 512 and 1024, the texture latent's) as one: a DiT over tokens with integer 3D coordinates (a dense 16^3 grid's or a
+// sparse structure's voxels), each block a rotary self attention, a cross attention to the picture's 5 global tokens
+// plus the token's own projected picture features (view-aligned "proj" conditioning), and a GELU MLP, under one
+// shared modulation of the time. Sampling is Euler from t = 1 to 0 with the times rescaled, classifier-free guidance
+// inside an interval of t with its rescale, as TRELLIS.2's FlowEulerGuidanceIntervalSampler.
+//
+// What a stage does not change is made once for it: each token's rotary angles, each block's keys of the global
+// tokens (with and without the picture), and each block's projected features where they fit (`PROJECTED` bytes).
+// The unguided pass sees zeros for the picture, so its projected features are the projection's bias alone.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as Profile from "vok/profile";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import {silu} from "../../parts/dit.vok";
+import {Stack, stack} from "../../parts/stack.vok";
+import {sourceOf} from "../../parts/cache.vok";
+import {euler} from "../../parts/flow.vok";
+import {
+    Weights, weights, Modulation, Norm, plain, added, Mlp, Gammas, Cross, Turns, turnsOf, turnedAttention,
+    embedded
+} from "../../parts/blocks.vok";
+
+const WIDTH: i64 = 1536;
+const HEADS: i64 = 12;
+const HEAD: i64 = 128;
+/** Rotary frequencies a coordinate axis: 21 of 1 / 10000^(j / 21) (head / 2 / 3), the last pair unturned. */
+const AXIS_PAIRS: i64 = 21;
+/** The bytes of projected features a stage keeps for all its steps. */
+const PROJECTED: i64 = 2 << 30;
+
+/** A block: its self attention, its cross attention with the projection of the picture's features, its norm before
+ * them (with weights) and its MLP. */
+type Block = { qkv: Linear; out: Linear; g: Gammas; norm2: Norm; cross: Cross; proj: Linear; mlp: Mlp; };
+/** Its tensors in a fixed order (blockFrom reads them back): the linears', then the gammas and the norm. */
+function Block.tensors(self: Block): Vec<Tensor> {
+    let ts: Vec<Tensor> = [];
+    for (const l of [self.qkv, self.out, self.cross.q, self.cross.kv, self.cross.out, self.proj, self.mlp.up, self.mlp.down]) {
+        ts = ts.concat(l.tensors());
+    }
+    return ts.concat([self.g.q, self.g.k, self.norm2.weight, self.norm2.bias, self.cross.g!.q, self.cross.g!.k]);
+}
+function blockFrom(ts: Vec<Tensor>): Block {
+    const l = (k: i64): Linear => Linears.linearFrom(ts, k * Linears.LINEAR_TENSORS); const at = 8 * Linears.LINEAR_TENSORS;
+    return {
+        qkv: l(0), out: l(1), g: { q: ts[at], k: ts[at + 1] }, norm2: { weight: ts[at + 2], bias: ts[at + 3], eps: 1.0e-6 },
+        cross: { q: l(2), kv: l(3), out: l(4), g: { q: ts[at + 4], k: ts[at + 5] }, heads: HEADS, head: HEAD },
+        proj: l(5), mlp: { up: l(6), down: l(7), erf: false }
+    };
+}
+/** A flow transformer on a GPU: its blocks in a Stack (placed by the card's memory: the four flows are one model's
+ * stacks, which run in turn, so the flow that samples has the card and the others' blocks make way for its own),
+ * each block's modulation table. */
+export type Flow = {
+    gpu: Gpu; inputs: Vec<Tensor>; time: Vec<Tensor>; ada: Vec<Tensor>; input: Linear; blocks: Stack; tables: Vec<Vec<f32>>;
+    out: Linear; plain1: Norm; last: Norm; channels: i64; outs: i64;
+};
+/** The bytes a flow's step needs on the card beside its blocks (the 1024 stage's tokens and attention). */
+const SPARE: i64 = 3 << 30;
+/** The flow transformer of safetensors file `path` (any of Pixal3D's four), `beside` the model's first flow. */
+export function loadFlow(path: string, gpu: Gpu, beside: Option<Flow> = undefined): Flow throws string {
+    const w = weights(path, gpu);
+    // The q and k rows of each head with their rotary pairs first (pair j: values j and j + HEAD / 2).
+    const paired = (t: Tensor, columns: i64): Tensor => TensorCore.concat([
+            Linears.pairsFirst(t.slice(0, 0, 2 * WIDTH), 2 * HEADS, HEAD), t.slice(0, 2 * WIDTH, 3 * WIDTH)
+        ], 0).reshape([3 * WIDTH, columns]);
+    let count: i64 = 0; while (w.has(`blocks.${count}.modulation`)) { count += 1; }
+    const some: Option<Gpu> = gpu;
+    const name = `Pixal3D flow ${path.slice(path.lastIndexOf("/") + 1, path.length)}`;
+    let blocks = beside === undefined ? stack(some, name, count, SPARE) : beside.blocks.beside(name, count);
+    let tables: Vec<Vec<f32>> = []; const source = sourceOf(path);
+    for (const i of range(0, count)) {
+        const b = `blocks.${i}`;
+        tables.push(w.host(`${b}.modulation`).flat());
+        // A block is made of the file once for a build: a later load takes a block that is not on the card from its
+        // staged file (Stack.make).
+        blocks.make(source, (): Vec<Tensor> throws string => {
+            const block: Block = {
+                qkv: Linears.linearOf(
+                    paired(w.at(`${b}.self_attn.to_qkv.weight`, true), WIDTH).cast(TensorCore.BF16),
+                    paired(w.at(`${b}.self_attn.to_qkv.bias`, false).reshape([3 * WIDTH, 1]), 1).reshape([1, 3 * WIDTH])
+                ),
+                out: w.linear(`${b}.self_attn.to_out`),
+                g: { q: w.gamma(`${b}.self_attn.q_rms_norm.gamma`, HEADS, HEAD, true), k: w.gamma(`${b}.self_attn.k_rms_norm.gamma`, HEADS, HEAD, true) },
+                norm2: w.norm(`${b}.norm2`, 1.0e-6),
+                cross: w.cross(`${b}.cross_attn.cross_attn_block`, HEADS, HEAD),
+                proj: w.linear(`${b}.cross_attn.proj_linear`),
+                mlp: w.mlp(`${b}.mlp`)
+            };
+            return block.tensors();
+        });
+    }
+    const input = w.linear("input_layer"); const out = w.linear("out_layer");
+    return {
+        gpu: gpu, inputs: [], time: w.hostLinear("t_embedder.mlp.0").concat(w.hostLinear("t_embedder.mlp.2")),
+        ada: w.hostLinear("adaLN_modulation.1"), input: input, blocks: blocks, tables: tables, out: out,
+        plain1: plain(gpu, 1.0e-6, WIDTH), last: plain(gpu, 1.0e-5, WIDTH),
+        channels: input.weight.shape[1], outs: out.weight.shape[0]
+    };
+}
+
+/** What a picture gives a stage: its 5 global tokens ([5, 1024]) and each token's projected features ([n, 1024] or
+ * [n, 2048]), on the GPU. */
+export type Picture = { global: Tensor; proj: Tensor; };
+/** What a stage keeps for all its steps: its tokens' turns, each block's keys of the picture's global tokens and of
+ * zeros, and each block's projected features (none where they did not fit: computed each step). */
+type Stage = { turns: Turns; keys: Vec<Tensor>; blank: Vec<Tensor>; projected: Vec<Tensor>; proj: Tensor; };
+/** The stage of tokens at `coords` (x, y, z triples) seeing `picture`. */
+function Flow.stage(self: Flow, coords: Vec<i64>, picture: Picture): Stage {
+    const some: Option<Gpu> = self.gpu; const n = coords.length / 3;
+    const half = HEAD / 2;
+    let frequencies: Vec<f64> = [];
+    for (const j of range(0, AXIS_PAIRS)) {
+        frequencies.push(Math.roundF32(1 / Math.pow(10000, Math.roundF32(f64(j) / f64(AXIS_PAIRS)))));
+    }
+    let angles: Vec<f32> = new Array(n * half).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const axis of range(0, 3)) {
+            const v = f64(coords[3 * r + axis]);
+            for (const j of range(0, AXIS_PAIRS)) {
+                angles[r * half + axis * AXIS_PAIRS + j] = Math.roundF32(v * frequencies[j]);
+            }
+        }
+    }
+    const zeros = placedOn(TensorCore.zeros([picture.global.shape[0], picture.global.shape[1]]), some).cast(TensorCore.BF16);
+    const global = picture.global.cast(TensorCore.BF16); const proj = picture.proj.cast(TensorCore.BF16);
+    const keep = i64(self.tables.length) * n * WIDTH * 2 <= PROJECTED;
+    let keys: Vec<Tensor> = []; let blank: Vec<Tensor> = []; let projected: Vec<Tensor> = [];
+    let pass = self.blocks.pass();
+    try {
+        for (const i of range(0, self.tables.length)) {
+            const b = blockFrom(pass.at(i));
+            keys.push(b.cross.keys(global)); blank.push(b.cross.keys(zeros));
+            if (keep) { projected.push(b.proj.of(proj).evalIn(TensorCore.BF16)); }
+        }
+    } finally { pass.end(); }
+    return {
+        turns: turnsOf(placedOn(TensorCore.fromData([n, half], angles), some), true), keys: keys, blank: blank,
+        projected: projected, proj: proj
+    };
+}
+/** Each block's modulation at time t: the time's 6 WIDTH values plus the block's table, all in one tensor on the
+ * GPU (one copy to the card a step, for both of its passes), each part a view of its row. */
+function Flow.modulations(self: Flow, t: f64): Vec<Modulation> {
+    const some: Option<Gpu> = self.gpu;
+    const time = embedded(1000 * t, 10000, false, self.time);
+    const mod = Rows.affine(silu(time), self.ada[0], self.ada[1], -1).flat();
+    const blocks = self.tables.length; const row = 6 * WIDTH;
+    let all: Vec<f32> = new Array(blocks * row).fill(0.0);
+    for (const i of range(0, blocks)) {
+        const table = self.tables[i];
+        for (const at of range(0, row)) { all[i * row + at] = Math.roundF32(f64(mod[at]) + f64(table[at])); }
+    }
+    const rows = placedOn(TensorCore.fromData([blocks * 6, WIDTH], all), some);
+    let out: Vec<Modulation> = [];
+    for (const i of range(0, blocks)) {
+        let m: Modulation = [];
+        for (const part of range(0, 6)) { m.push(rows.rows(i * 6 + part, i * 6 + part + 1)); }
+        out.push(m);
+    }
+    return out;
+}
+/** The velocity of tokens x ([n, channels] F32 on the GPU, `extra` concatenated after them: the texture flow's
+ * shape latent) under the time's modulations `mods` (Flow.modulations), seeing the picture (`guided`) or zeros. */
+function Flow.velocity(self: Flow, s: Stage, x: Tensor, mods: Vec<Modulation>, guided: bool): Tensor {
+    let h = self.input.of(x.cast(TensorCore.BF16)).eval();
+    let pass = self.blocks.pass();
+    try {
+        for (const i of range(0, self.tables.length)) {
+            const b = blockFrom(pass.at(i)); const m = mods[i];
+            const qkv = b.qkv.of(self.plain1.of(h, m[0], m[1])).evalIn(TensorCore.BF16);
+            h = added(h, b.out.of(turnedAttention(qkv, HEADS, HEAD, b.g, s.turns, false, false)), m[2]);
+            const normed = b.norm2.plainOf(h);
+            const crossed = b.cross.of(normed, guided ? s.keys[i] : s.blank[i]);
+            const projected = !guided ? TensorLazy.lazy(b.proj.bias)
+                : s.projected.length > 0 ? TensorLazy.lazy(s.projected[i]) : b.proj.of(s.proj);
+            h = TensorLazy.lazy(h).add(crossed).add(projected).eval();
+            h = added(h, b.mlp.of(self.plain1.of(h, m[3], m[4])), m[5]);
+        }
+    } finally { pass.end(); }
+    return self.out.of(self.last.plainOf(h)).eval();
+}
+/** A sampler's settings: steps, the time rescale, the guidance's strength, rescale and interval. */
+export type Sampling = { steps: i64; rescale: f64; strength: f64; guidanceRescale: f64; from: f64; to: f64; };
+/** The noise floor of the flow (sigma_min). */
+const SIGMA: f64 = 1.0e-5;
+/** The latent of tokens at `coords` (x, y, z triples) seeing `picture`, from noise `noise` ([n, channels - extra
+ * columns] F32 on the GPU; `extra` ([n, e]) concatenated after it each step: the texture flow's shape latent), in
+ * `s.steps` Euler steps. `progress` hears the steps; false from it stops the sampling (undefined returned). */
+export function Flow.sample(
+    self: Flow, coords: Vec<i64>, picture: Picture, noise: Tensor, extra: Option<Tensor>, s: Sampling,
+    progress: (done: i64, total: i64) => bool
+): Option<Tensor> throws string {
+    // The flow that samples has the card: the other flows make way for its blocks (Stack.fit), which its first pass
+    // brings back to stay.
+    void(self.blocks.fit(SPARE, "a Pixal3D stage"));
+    // The profile's span of a stage: its tokens, its passes and its channels.
+    const span = Profile.begin("pixal3d flow"); let passes: i64 = 0;
+    const stage = self.stage(coords, picture);
+    const at = (i: i64): f64 => {
+        const u = 1 - f64(i) / f64(s.steps);
+        return s.rescale * u / (1 + (s.rescale - 1) * u);
+    };
+    let x = noise;
+    for (const i of range(0, s.steps)) {
+        const t = at(i);
+        const input = extra === undefined ? x : TensorCore.concat([x, extra], 1);
+        const mods = self.modulations(t);
+        let v = self.velocity(stage, input, mods, true); passes += 1;
+        if (s.strength !== 1 && t >= s.from && t <= s.to) {
+            passes += 1;
+            const u = self.velocity(stage, input, mods, false);
+            const cfg = TensorLazy.lazy(v).mul(TensorLazy.lazy(TensorCore.scalar(s.strength)))
+                .add(TensorLazy.lazy(u).mul(TensorLazy.lazy(TensorCore.scalar(1 - s.strength)))).eval();
+            v = s.guidanceRescale > 0 ? rescaled(x, t, v, cfg, s.guidanceRescale) : cfg;
+        }
+        x = euler(x, v, t, at(i + 1));
+        if (!progress(i + 1, s.steps)) { span.finish(coords.length / 3, passes, self.channels); return undefined; }
+    }
+    span.finish(coords.length / 3, passes, self.channels);
+    return x;
+}
+/** The guided velocity `cfg` with its clean prediction's spread rescaled toward the picture-only one's (`pos`):
+ * x0 = (1 - sigma) x - (sigma + (1 - sigma) t) v; x0 of cfg times std(x0 pos) / std(x0 cfg), mixed by `amount`. */
+function rescaled(x: Tensor, t: f64, pos: Tensor, cfg: Tensor, amount: f64): Tensor {
+    const k = SIGMA + (1.0 - SIGMA) * t;
+    const clean = (v: Tensor): Tensor => TensorLazy.lazy(x).mul(TensorLazy.lazy(TensorCore.scalar(1.0 - SIGMA)))
+        .sub(TensorLazy.lazy(v).mul(TensorLazy.lazy(TensorCore.scalar(k)))).eval();
+    const a = clean(pos); const b = clean(cfg);
+    const ratio = spread(a) / spread(b);
+    const mixed = TensorLazy.lazy(b).mul(TensorLazy.lazy(TensorCore.scalar(amount * ratio + 1 - amount))).eval();
+    // Back to a velocity: v = ((1 - sigma) x - x0) / k.
+    return TensorLazy.lazy(x).mul(TensorLazy.lazy(TensorCore.scalar(1.0 - SIGMA))).sub(TensorLazy.lazy(mixed))
+        .mul(TensorLazy.lazy(TensorCore.scalar(1 / k))).eval();
+}
+/** The standard deviation of all of x's values (unbiased, as torch.std), summed where x is. */
+function spread(x: Tensor): f64 {
+    const n = f64(x.size()); const mean = x.sum({ kind: "strict" }) / n;
+    const squares = TensorLazy.lazy(x).sub(TensorLazy.lazy(TensorCore.scalar(mean))).square().eval().sum({ kind: "strict" });
+    return sqrt(squares / (n - 1));
+}
+/** Standard normal noise of `rows` x `columns` from `key`, on the GPU. */
+export function noiseOf(key: TensorRandom.Key, rows: i64, columns: i64, gpu: Gpu): Tensor {
+    const some: Option<Gpu> = gpu;
+    return placedOn(TensorRandom.normal(key, [rows, columns]), some);
+}

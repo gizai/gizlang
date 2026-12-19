@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/nemotronparse/vision: the page encoder of NVIDIA's Nemotron 3.5 Parse (C-RADIOv4-SO400M and its neck),
+// a page picture to the rows its decoder reads first. The page is shrunk (Pillow's BILINEAR) to fit 1664 x 2048,
+// padded with white to whole patches (16 rows, 64 columns), normalized (CLIP's mean and deviation) and cut into 16 x 16
+// patches. Each patch's position is the learned 128 x 128 table resized to the content's grid (antialiased bilinear,
+// an average where a side is one patch) and sampled at the patch's center within the content (bilinear, edges held),
+// so padding takes the content's edge. Ten class tokens lead; 27 ViT blocks (timm's, as @vok/ai/parts/dinov2 reads them)
+// follow. The neck: the patches 1152 -> 1024 (a 1 x 1 convolution, a layer norm), each 4 patches of a row as one row (a
+// 1 x 4 convolution, a layer norm); then the first two class tokens together through a linear and a layer norm, last.
+import * as Math from "vok/math";
+import * as Img from "vok/image";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {BF16, Tensor, fromData, placedOn} from "../../tensor/core.vok";
+import * as Rows from "../../netops/rows.vok";
+import {Scope, scopeOf} from "../../netops/linear.vok";
+import {adaptiveTaps, matrixOf, resampled, triangleTaps, twoTaps} from "../../netops/resize.vok";
+import * as Weights from "../../weights.vok";
+import {block} from "../../parts/dinov2.vok";
+
+/** The side of a patch, the page's most height and width, the patches a decoder row holds across. */
+export const PATCH: i64 = 16;
+const MOST_HEIGHT: i64 = 2048;
+const MOST_WIDTH: i64 = 1664;
+const ACROSS: i64 = 4;
+const WIDTH: i64 = 1152;
+const HEADS: i64 = 16;
+const CLASSES: i64 = 10;
+const GRID: i64 = 128;
+const EPS = 1.0e-6;
+const MEAN: Vec<f64> = [0.48145466, 0.4578275, 0.40821073];
+const DEVIATION: Vec<f64> = [0.26862954, 0.26130258, 0.27577711];
+const AT = "model_encoder.radio_model.model.";
+
+/** The encoder's tensors (the file's encoder.* without that prefix) on a GPU, and its blocks. */
+export type Vision = { w: Scope; gpu: Gpu; blocks: i64; };
+/** A page as the decoder reads it: its rows ([n, 1024] F32), and the size of its content in the picture the encoder
+ * saw (a box's 0..1 coordinates are fractions of it). */
+export type Page = { rows: Tensor; width: i64; height: i64; };
+
+/** The encoder in Nemotron 3.5 Parse's model.safetensors at `path`, on `gpu`. */
+export function load(path: string, gpu: Gpu): Vision throws string {
+    const named = Weights.load(path, gpu, (name: string): string =>
+        name.startsWith("encoder.") ? name.byteSlice(8, name.byteLength) : "");
+    if (!named.has(`${AT}patch_generator.pos_embed`)) { throw `${path}: no Nemotron Parse encoder`; }
+    let blocks: i64 = 0;
+    while (named.has(`${AT}blocks.${blocks}.norm1.weight`)) { blocks += 1; }
+    return { w: scopeOf(named), gpu: gpu, blocks: blocks };
+}
+
+/** The decoder's first rows for page `picture`. */
+export function Vision.page(self: Vision, picture: Img.Image): Page throws string {
+    const fit = fitted(Img.rgb(picture));
+    const height = fit.height; const width = fit.width;
+    const rows = (height + PATCH - 1) / PATCH; const cols = (width + ACROSS * PATCH - 1) / (ACROSS * PATCH) * ACROSS;
+    const w = self.w;
+    const patches = placedOn(fromData([rows * cols, 3 * PATCH * PATCH], patchesOf(fit, rows, cols)), self.gpu);
+    const embedded = Rows.affine(patches, w.w(`${AT}patch_generator.embedder.weight`),
+        placedOn(TensorCore.zeros([WIDTH]), self.gpu), BF16);
+    const positions = self.positions(width, height, rows, cols);
+    let t = TensorCore.concat([
+        w.w(`${AT}patch_generator.cls_token.token`).reshape([CLASSES, WIDTH]),
+        TensorLazy.lazy(embedded).add(TensorLazy.lazy(positions)).eval()
+    ], 0);
+    const n = t.shape[0];
+    for (const i of range(0, self.blocks)) { t = block(w, t, `${AT}blocks.${i}.`, HEADS, n, EPS); }
+    // The neck: patches to 1024 (conv1, a 1 x 1 convolution), each ACROSS of a row as one (conv2, 1 x 4 at stride 4).
+    const out = w.w("conv1.weight").shape[0];
+    let f = Rows.affine(t.slice(0, CLASSES, n), w.w("conv1.weight").reshape([out, WIDTH]), w.w("conv1.bias"), BF16);
+    f = w.layerNorm(f, "layer_norm1", EPS);
+    const merge = w.w("conv2.weight").reshape([out, out, ACROSS]).permute([0, 2, 1]).contiguous().reshape([out, ACROSS * out]);
+    f = Rows.affine(f.reshape([rows * cols / ACROSS, ACROSS * out]), merge, placedOn(TensorCore.zeros([out]), self.gpu), BF16);
+    f = w.layerNorm(f, "layer_norm2", EPS);
+    const summary = w.layerNorm(
+        Rows.affine(t.slice(0, 0, 2).reshape([1, 2 * WIDTH]), w.w("sum_proj.weight"), w.w("sum_proj.bias"), BF16),
+        "layer_norm3", EPS
+    );
+    return { rows: TensorCore.concat([f, summary], 0), width: width, height: height };
+}
+
+/** `p` (RGB) shrunk to fit MOST_WIDTH x MOST_HEIGHT, its sides cut as the reference's int() cuts them. */
+function fitted(p: Img.Image): Img.Image {
+    const aspect = f64(p.width) / f64(p.height);
+    let h = p.height; let w = p.width;
+    if (h > MOST_HEIGHT) { h = MOST_HEIGHT; w = i64(f64(h) * aspect); }
+    if (w > MOST_WIDTH) { w = MOST_WIDTH; h = i64(f64(w) / aspect); }
+    return h === p.height && w === p.width ? p : Img.resize(p, w, h, Img.BILINEAR);
+}
+
+/** The normalized patches of `p` padded with white to rows x cols patches: [rows cols, 3 16 16], a patch's planes
+ * in turn, each row by row. */
+function patchesOf(p: Img.Image, rows: i64, cols: i64): Vec<f32> {
+    let white: Vec<f32> = []; let lut: Vec<Vec<f32>> = [];
+    for (const c of range(0, 3)) {
+        let l: Vec<f32> = [];
+        for (const v of range(0, 256)) { l.push(Math.roundF32((f64(v) / 255.0 - MEAN[c]) / DEVIATION[c])); }
+        lut.push(l); white.push(l[255]);
+    }
+    const area = PATCH * PATCH;
+    let out: Vec<f32> = new Array(rows * cols * 3 * area).fill(0.0);
+    for (const r of range(0, rows)) {
+        for (const q of range(0, cols)) {
+            const at = (r * cols + q) * 3 * area;
+            for (const y of range(0, PATCH)) {
+                const py = r * PATCH + y;
+                for (const x of range(0, PATCH)) {
+                    const px = q * PATCH + x; const inside = py < p.height && px < p.width;
+                    for (const c of range(0, 3)) {
+                        out[at + c * area + y * PATCH + x] = inside ? lut[c][i64(p.pixels[(py * p.width + px) * 3 + c])] : white[c];
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/** Each patch's position row ([rows cols, WIDTH]) for content of width x height in a grid of rows x cols patches. */
+function Vision.positions(self: Vision, width: i64, height: i64, rows: i64, cols: i64): Tensor {
+    const table = self.w.w(`${AT}patch_generator.pos_embed`).reshape([GRID, GRID, WIDTH]).permute([2, 0, 1]).contiguous();
+    const wy = placedOn(fromData([GRID, rows], axis(height, rows)), self.gpu);
+    const wx = placedOn(fromData([GRID, cols], axis(width, cols)), self.gpu);
+    return resampled(table, wy, wx).reshape([WIDTH, rows * cols]).transpose().contiguous();
+}
+
+/** The weights [GRID, m] that take the table's side to the m patches of a side whose content is `size` pixels: the
+ * table resized to the content's patches (antialiased bilinear, or the average where the content is one patch), then
+ * sampled at each patch's center within the content (bilinear at half-pixel centers, edges held). */
+function axis(size: i64, m: i64): Vec<f32> {
+    const k = (size + PATCH - 1) / PATCH;
+    const first = matrixOf(k === 1 ? adaptiveTaps(GRID, k) : triangleTaps(GRID, k), GRID, k);
+    const second = twoTaps(k, m, (o: i64): f64 => {
+        const start = f64(o * PATCH); const extent = Math.min(Math.max(f64(size) - start, 0.0), f64(PATCH));
+        const center = Math.min(start + 0.5 * extent, f64(size)) / f64(size);
+        return Math.min(Math.max(center * f64(k) - 0.5, 0.0), f64(k - 1));
+    });
+    let out: Vec<f32> = new Array(GRID * m).fill(0.0);
+    for (const i of range(0, GRID)) {
+        for (const j of range(0, k)) {
+            const a = first[i * k + j];
+            if (a === 0.0) { continue; }
+            for (const o of range(0, m)) { out[i * m + o] = out[i * m + o] + a * second[j * m + o]; }
+        }
+    }
+    return out;
+}

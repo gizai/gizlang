@@ -1,0 +1,271 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/blocks: the pieces of TRELLIS-family transformers (Idol, Pixal3D) and of DINOv3, shared: a checkpoint's
+// tensors by name, LayerNorms under a modulation (shift, scale, gate), attention heads normed by their length times a
+// gamma (MultiHeadRMSNorm) and turned by rotary angles, GELU MLPs, cross attention to a context, and the sinusoidal
+// embedding of a time. Every width and head size is the model's own.
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as Gguf from "@vok/ai/netops/gguf";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import {Tensor, placedOn} from "../tensor/core.vok";
+import * as Linears from "../netops/linear.vok";
+import {Linear} from "../netops/linear.vok";
+import * as Rows from "../netops/rows.vok";
+import * as Attention from "../netops/attention.vok";
+import * as Tile from "../tile/ir.vok";
+import {kernel, room} from "../tile/launch.vok";
+import {weightAt} from "../weights.vok";
+import {silu} from "./dit.vok";
+
+// ---- Weights ------------------------------------------------------------------------------------------------------
+/** A file's tensors and where they run. */
+export type Weights = { named: Map<string, Stored>; gpu: Gpu; };
+/** The tensors of a safetensors, PyTorch or GGUF file (each read as stored). */
+export function weights(path: string, gpu: Gpu): Weights throws string {
+    const stored = path.endsWith(".gguf") ? Gguf.read(path).tensors : Safetensors.storedIn(path);
+    return { named: Safetensors.byName(stored), gpu: gpu };
+}
+export function Weights.has(self: Weights, name: string): bool { return self.named.has(name); }
+/** Tensor `name` on the GPU: BF16 for a `linear`'s weight, else F32. */
+export function Weights.at(self: Weights, name: string, linear: bool): Tensor throws string {
+    const some: Option<Gpu> = self.gpu;
+    return weightAt(self.named, name, some, linear);
+}
+/** Tensor `name` on the host (F32). */
+export function Weights.host(self: Weights, name: string): Tensor throws string {
+    const none: Option<Gpu> = undefined;
+    return weightAt(self.named, name, none, false);
+}
+/** Linear `name` (its weight, and its bias when the file has one). */
+export function Weights.linear(self: Weights, name: string): Linear throws string {
+    const w = self.at(`${name}.weight`, true);
+    if (!self.named.has(`${name}.bias`)) { return Linears.linearOf(w, TensorCore.zeros([0])); }
+    return Linears.linearOf(w, self.at(`${name}.bias`, false).reshape([1, w.shape[0]]));
+}
+/** x Wᵀ + b on the host, of the linear `name`. */
+export function Weights.hostLinear(self: Weights, name: string): Vec<Tensor> throws string {
+    // The weight's panels are packed once, here: a product with it on the CPU (Rows.affine) packs nothing. Packing
+    // it at each product was 5 s of CPU in the 66 passes of a Pixal3D object (its time's 9216 x 1536 modulation).
+    return [self.host(`${name}.weight`).packed(true), self.host(`${name}.bias`)];
+}
+/** Row `name` ([1, width] F32 on the GPU). */
+export function Weights.row(self: Weights, name: string): Tensor throws string {
+    const t = self.at(name, false);
+    return t.reshape([1, t.size()]);
+}
+
+// ---- Norms and modulation -----------------------------------------------------------------------------------------
+/** A modulation: the shift, scale and gate of a block's attention, then of its MLP ([1, width] F32 each). */
+export type Modulation = Vec<Tensor>;
+/** No modulation: shift 0, scale 0, gate 1. */
+export function still(gpu: Gpu, width: i64): Modulation {
+    const some: Option<Gpu> = gpu;
+    const zero = placedOn(TensorCore.zeros([1, width]), some); const one = placedOn(TensorCore.ones([1, width]), some);
+    return [zero, zero, one, zero, zero, one];
+}
+/** The modulation of the 6 width values `v` (a time's or a level's) plus a block's table `table` (empty: none). */
+export function modulation(gpu: Gpu, width: i64, v: Vec<f32>, table: Vec<f32>): Modulation {
+    const some: Option<Gpu> = gpu; let out: Modulation = [];
+    for (const part of range(0, 6)) {
+        let row: Vec<f32> = new Array(width).fill(0.0);
+        for (const i of range(0, width)) {
+            const at = part * width + i;
+            row[i] = Math.roundF32(f64(v[at]) + (table.length > 0 ? f64(table[at]) : 0));
+        }
+        out.push(placedOn(TensorCore.fromData([1, width], row), some));
+    }
+    return out;
+}
+/** A LayerNorm: its weight and bias ([width] and [1, width] F32), and its eps. */
+export type Norm = { weight: Tensor; bias: Tensor; eps: f64; };
+/** The LayerNorm without weights (weight 1, bias 0) of rows of `width`. */
+export function plain(gpu: Gpu, eps: f64, width: i64): Norm {
+    const some: Option<Gpu> = gpu;
+    return { weight: placedOn(TensorCore.ones([width]), some), bias: placedOn(TensorCore.zeros([1, width]), some), eps: eps };
+}
+export function Weights.norm(self: Weights, name: string, eps: f64): Norm throws string {
+    const weight = self.at(`${name}.weight`, false);
+    return { weight: weight, bias: self.at(`${name}.bias`, false).reshape([1, weight.shape[0]]), eps: eps };
+}
+/** Norm n of rows x, times 1 + scale, plus shift (BF16). A norm with a bias takes it as its shift: only a block
+ * without modulation has one. */
+export function Norm.of(self: Norm, x: Tensor, shift: Tensor, scale: Tensor): Tensor {
+    const some: Option<Gpu> = x.gpu(); const rows = placedOn(TensorCore.zeros([x.shape[0]]), some);
+    const add = TensorLazy.lazy(shift).add(TensorLazy.lazy(self.bias)).eval();
+    return Linears.modulatedNorm(x, self.weight, add, scale, rows, self.eps, true);
+}
+/** Norm n of rows x alone (no modulation). */
+export function Norm.plainOf(self: Norm, x: Tensor): Tensor {
+    const zero = placedOn(TensorCore.zeros([1, x.shape[1]]), x.gpu());
+    return self.of(x, zero, zero);
+}
+/** x plus the rows `y` (a linear's, not yet computed) times `gate`. */
+export function added(x: Tensor, y: TensorLazy.Lazy, gate: Tensor): Tensor {
+    return TensorLazy.lazy(x).add(y.mul(TensorLazy.lazy(gate))).eval();
+}
+
+// ---- MLPs ---------------------------------------------------------------------------------------------------------
+/** An MLP: up, GELU (tanh form; the exact one with `erf`), down. */
+export type Mlp = { up: Linear; down: Linear; erf: bool; };
+/** The MLP of linears `up` and `down`. */
+export function Weights.mlpOf(self: Weights, up: string, down: string, erf: bool = false): Mlp throws string {
+    return { up: self.linear(up), down: self.linear(down), erf: erf };
+}
+/** The MLP of a TRELLIS block `name` (its mlp.0 and mlp.2). */
+export function Weights.mlp(self: Weights, name: string): Mlp throws string {
+    return self.mlpOf(`${name}.mlp.0`, `${name}.mlp.2`);
+}
+export function Mlp.of(self: Mlp, x: Tensor): TensorLazy.Lazy {
+    const up = adapted(self.up, x);
+    return adapted(self.down, (self.erf ? up.geluErf() : up.gelu()).evalIn(TensorCore.BF16));
+}
+/** Linear l's output of x, plus its LoRA's (x Aᵀ) Bᵀ when it has one (the LoRA's scale is in B). */
+export function adapted(l: Linear, x: Tensor): TensorLazy.Lazy {
+    const y = l.of(x);
+    if (!l.hasLora()) { return y; }
+    const down = TensorCore.lazyMatmulIn(x, false, l.a, true, -1).evalIn(TensorCore.BF16);
+    return y.add(TensorCore.lazyMatmulIn(down, false, l.b, true, -1));
+}
+
+// ---- Heads --------------------------------------------------------------------------------------------------------
+/** Program (head, row): one head of x's row (`head` values from column `from` + head h) into column `to` + head h of
+ * the output, of `heads` heads a row. Mode 0 copies it. Mode 1 gives it over its length times sqrt(head) times the
+ * head's gamma (MultiHeadRMSNorm). Mode 2 first turns its pairs (value i with value i + head / 2) by the head's
+ * angles (a rotary position). Mode 3 only turns them. */
+const HEADS_OF = kernel((p, a): void => {
+    const mode = i64(a[0]); const from = i64(a[1]); const to = i64(a[2]); const heads = i64(a[3]); const head = i64(a[4]);
+    const half = head / 2;
+    const h = p.id(0); const r = p.id(1); const X = p.read(1, [1, half]); const O = p.write(0, [1, half]);
+    const at = h.mul(p.int(head)); const second = p.int(half);
+    let lo = X.window([r, at.add(p.int(from))]); let hi = X.window([r, at.add(p.int(from)).add(second)]);
+    if (mode >= 2) {
+        const angle = p.read(3, [1, half]).at([r.mul(p.int(heads)).add(h), p.int(0)]);
+        const cos = angle.add(p.k(1.5707963267948966)).sin(); const sin = angle.sin();
+        const turned = lo.mul(cos).sub(hi.mul(sin));
+        hi = lo.mul(sin).add(hi.mul(cos)); lo = turned;
+    }
+    if (mode === 1 || mode === 2) {
+        const G = p.read(2, [1, half]);
+        const by = lo.mul(lo).add(hi.mul(hi)).sum(1).add(p.k(1.0e-24)).rsqrt().mul(p.k(sqrt(f64(head))));
+        lo = lo.mul(by).mul(G.window([h, p.int(0)])); hi = hi.mul(by).mul(G.window([h, second]));
+    }
+    O.putWindow(lo, [r, at.add(p.int(to))]); O.putWindow(hi, [r, at.add(p.int(to)).add(second)]);
+});
+/** The heads of rows x (columns from `from`) into `out` (columns from `to`), as HEADS_OF's `mode`. */
+export function headsInto(
+    out: Tensor, x: Tensor, heads: i64, head: i64, mode: i64, from: i64, to: i64, gamma: Tensor, angles: Tensor
+): void {
+    HEADS_OF.run([heads, x.shape[0]], [out, x, gamma, angles], [f64(mode), f64(from), f64(to), f64(heads), f64(head)]);
+}
+/** One attention's norms: the gammas of its queries' and its keys' heads ([heads, head] F32). */
+export type Gammas = { q: Tensor; k: Tensor; };
+/** Self attention of rows qkv (each row its q, k and v of `heads` heads of `head`): softmax(q kᵀ / sqrt(head)) v,
+ * each head of q and k as HEADS_OF's `mode` gives it. `eight`: on the 8-bit matrix cores where the GPU has them.
+ * `boost`: keys that weigh as several. */
+export function attended(
+    qkv: Tensor, heads: i64, head: i64, g: Gammas, mode: i64, angles: Tensor, eight: bool = false,
+    boost: Vec<Attention.Boost> = []
+): Tensor {
+    const width = heads * head; const ready = room(qkv, qkv.shape, TensorCore.BF16);
+    headsInto(ready, qkv, heads, head, mode, 0, 0, g.q, angles);
+    headsInto(ready, qkv, heads, head, mode, width, width, g.k, angles);
+    headsInto(ready, qkv, heads, head, 0, 2 * width, 2 * width, g.k, angles);
+    const out = room(qkv, [qkv.shape[0], width], TensorCore.BF16);
+    Attention.attentionRows(ready, heads, head, eight, 0, out, [], 0, boost);
+    return out;
+}
+/** Program (row): the sines of a row of angles plus a[0] (a quarter turn gives the cosines). */
+const SINES_OF = kernel((p, a): void => {
+    const r = p.id(0); const half = i64(a[1]); const X = p.read(1, [1, half]); const O = p.write(0, [1, half]);
+    O.putWindow(X.window([r, p.int(0)]).add(p.k(a[0])).sin(), [r, p.int(0)]);
+});
+/** The cosines and sines of rotary angles ([rows heads, head / 2] F32), as attention's own head prep reads them. */
+export type Turns = { cos: Tensor; sin: Tensor; shared?: bool; };
+export function turnsOf(angles: Tensor, shared: bool = false): Turns {
+    const half = angles.shape[1];
+    const cos = room(angles, angles.shape, TensorCore.F32); const sin = room(angles, angles.shape, TensorCore.F32);
+    SINES_OF.run([angles.shape[0]], [cos, angles], [1.5707963267948966, f64(half)]);
+    SINES_OF.run([angles.shape[0]], [sin, angles], [0, f64(half)]);
+    return { cos, sin, shared };
+}
+/** Self attention of rows qkv: each head of q and k over its RMS times its gamma, then turned by its `turns`; with
+ * `late`, turned first and then times its gamma (attention's own head prep, Attention.HeadPrep: no pass or copy of
+ * its own). */
+export function turnedAttention(
+    qkv: Tensor, heads: i64, head: i64, g: Gammas, turns: Turns, late: bool, eight: bool, boost: Vec<Attention.Boost> = []
+): Tensor {
+    const out = room(qkv, [qkv.shape[0], heads * head], TensorCore.BF16);
+    Attention.attentionRows(
+        qkv, heads, head, eight, 0, out, [{ qw: g.q, kw: g.k, cos: turns.cos, sin: turns.sin, eps: 1.0e-24, own: true, late, sharedTurns: turns.shared }],
+        0, boost
+    );
+    return out;
+}
+/** The keys (as `mode` gives them) and the values of rows kv as crossAttentionRows reads them. */
+export function keysOf(kv: Tensor, kFrom: i64, heads: i64, head: i64, g: Gammas, mode: i64, angles: Tensor): Tensor {
+    const width = heads * head; const keys = room(kv, [kv.shape[0], 2 * width], TensorCore.BF16);
+    headsInto(keys, kv, heads, head, mode, kFrom, 0, g.k, angles);
+    headsInto(keys, kv, heads, head, 0, kFrom + width, width, g.k, angles);
+    return keys;
+}
+/** A [heads, head] gamma of a checkpoint's [heads, head] or [heads head] tensor, its pairs reordered as `pairs` turns
+ * a row's (the pairs of a rotary turn first). */
+export function Weights.gamma(self: Weights, name: string, heads: i64, head: i64, pairs: bool): Tensor throws string {
+    const t = self.host(name).reshape([heads * head, 1]);
+    const some: Option<Gpu> = self.gpu;
+    return placedOn((pairs ? Linears.pairsFirst(t, heads, head) : t).reshape([heads, head]), some);
+}
+
+// ---- Cross attention ----------------------------------------------------------------------------------------------
+/** Cross attention to a context: the queries of rows x, the keys and values of the context's rows; each head's q and
+ * k over its length times its gamma (none: as they are). */
+export type Cross = { q: Linear; kv: Linear; out: Linear; g: Option<Gammas>; heads: i64; head: i64; };
+/** The cross attention `name` (its to_q, to_kv, to_out and q_rms_norm, k_rms_norm). */
+export function Weights.cross(self: Weights, name: string, heads: i64, head: i64): Cross throws string {
+    return {
+        q: self.linear(`${name}.to_q`), kv: self.linear(`${name}.to_kv`), out: self.linear(`${name}.to_out`),
+        g: { q: self.at(`${name}.q_rms_norm.gamma`, false), k: self.at(`${name}.k_rms_norm.gamma`, false) },
+        heads: heads, head: head
+    };
+}
+/** The cross attention `name` of diffusers' names (its to_q, to_k, to_v and to_out.0), its heads not normed. */
+export function Weights.plainCross(self: Weights, name: string, heads: i64, head: i64): Cross throws string {
+    const kv = Linears.linearOf(TensorCore.concat([self.at(`${name}.to_k.weight`, true), self.at(`${name}.to_v.weight`, true)], 0, TensorCore.BF16),
+        TensorCore.concat([self.at(`${name}.to_k.bias`, false), self.at(`${name}.to_v.bias`, false)], 0).reshape([1, 2 * heads * head]));
+    return { q: self.linear(`${name}.to_q`), kv: kv, out: self.linear(`${name}.to_out.0`), g: undefined, heads: heads, head: head };
+}
+/** The context's keys and values for this attention (keysOf): once for a context. */
+export function Cross.keys(self: Cross, context: Tensor): Tensor {
+    const kv = self.kv.of(context).evalIn(TensorCore.BF16);
+    if (self.g === undefined) { return keysOf(kv, 0, self.heads, self.head, { q: kv, k: kv }, 0, kv); }
+    return keysOf(kv, 0, self.heads, self.head, self.g!, 1, self.g!.k);
+}
+/** The attention's output for rows x (normed already), not yet computed. */
+export function Cross.of(self: Cross, x: Tensor, keys: Tensor): TensorLazy.Lazy {
+    const q = self.q.of(x).evalIn(TensorCore.BF16);
+    const queries = room(q, q.shape, TensorCore.BF16);
+    if (self.g === undefined) { headsInto(queries, q, self.heads, self.head, 0, 0, 0, q, q); }
+    else { headsInto(queries, q, self.heads, self.head, 1, 0, 0, self.g!.q, self.g!.q); }
+    const out = room(q, q.shape, TensorCore.BF16);
+    Attention.crossAttentionRows(queries, keys, self.heads, self.head, out);
+    return self.out.of(out);
+}
+
+// ---- Embeddings ---------------------------------------------------------------------------------------------------
+/** [cos | sin] of v times 256 / 2 frequencies from 1 down to 1 / period (times 2 pi with `turns`), through the two
+ * linears of an embedder with SiLU between them: the embedding of a time (TimestepEmbedder) or of a level, on the
+ * host. */
+export function embedded(v: f64, period: f64, turns: bool, mlp: Vec<Tensor>): Tensor {
+    let e: Vec<f32> = new Array(256).fill(0.0);
+    for (const i of range(0, 128)) {
+        let x = Math.roundF32(Math.roundF32(v) * Math.roundF32(Math.exp(-Math.log(period) * f64(i) / 128)));
+        if (turns) { x = Math.roundF32(x * 6.283185307179586); }
+        e[i] = Math.cos(x); e[128 + i] = Math.sin(x);
+    }
+    return Rows.affine(silu(Rows.affine(TensorCore.fromData([1, 256], e), mlp[0], mlp[1], -1)), mlp[2], mlp[3], -1);
+}

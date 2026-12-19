@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/kvspill: Active-request host-RAM KV page spill tier.
+// When a single active sequence outgrows GPU W_POOL capacity, older KV pages spill cleanly to host RAM instead of
+// truncating generation with end="length", and page back into GPU W_POOL on demand with LRU memory budgeting.
+import * as Math from "vok/math";
+import {Buffer, Gpu} from "@vok/hw/gpu";
+
+/** One spilled KV page entry held in host RAM. */
+export type SpilledPage = {
+    slot: i64;
+    logicalPage: i64;
+    bytes: bytes;
+    lastUsed: i64;
+};
+
+/** Snapshot of host-RAM spill pool utilization and counters. */
+export type SpillStats = {
+    pages: i64;
+    bytes: i64;
+    maxBytes: i64;
+    spillsTotal: i64;
+    restoresTotal: i64;
+    evictionsTotal: i64;
+};
+
+/** Host-RAM KV spill pool bounded by `maxBytes` with O(1) lookup by `(slot, logicalPage)` and LRU eviction. */
+export type SpillPool = {
+    maxBytes: i64;
+    usedBytes: i64;
+    clock: i64;
+    entries: Map<string, SpilledPage>;
+    spillsTotal: i64;
+    restoresTotal: i64;
+    evictionsTotal: i64;
+};
+
+function spillKey(slot: i64, logicalPage: i64): string { return `${slot}:${logicalPage}`; }
+
+/** Creates an empty host-RAM KV spill pool with capacity `maxBytes` (<= 0 disables spilling). */
+export function newSpillPool(maxBytes: i64): SpillPool {
+    return {
+        maxBytes: Math.maxI64(0, maxBytes),
+        usedBytes: 0,
+        clock: 0,
+        entries: new Map<string, SpilledPage>(),
+        spillsTotal: 0,
+        restoresTotal: 0,
+        evictionsTotal: 0
+    };
+}
+
+/** Evicts the least-recently-used spilled page from host RAM; returns true if a page was freed. */
+export function evictOldest(pool: mut SpillPool): bool {
+    let oldestKey = "";
+    let oldestTick: i64 = 1 << 62;
+    for (const [k, v] of pool.entries) {
+        if (v.lastUsed < oldestTick) { oldestTick = v.lastUsed; oldestKey = k; }
+    }
+    if (oldestKey === "") { return false; }
+    const gone = pool.entries.get(oldestKey)!;
+    pool.entries.delete(oldestKey);
+    pool.usedBytes = Math.maxI64(0, pool.usedBytes - gone.bytes.length);
+    pool.evictionsTotal += 1;
+    return true;
+}
+
+/** Spills one serialized KV page payload (`data`) for `(slot, logicalPage)` into host RAM.
+ * Evicts LRU entries if needed to stay within `pool.maxBytes`; returns false if `data` exceeds `pool.maxBytes`. */
+export function spillPage(pool: mut SpillPool, slot: i64, logicalPage: i64, data: bytes): bool {
+    const sz = data.length;
+    if (pool.maxBytes <= 0 || sz <= 0 || sz > pool.maxBytes) { return false; }
+    const key = spillKey(slot, logicalPage);
+    const prev = pool.entries.get(key);
+    if (prev !== undefined) {
+        pool.usedBytes = Math.maxI64(0, pool.usedBytes - prev!.bytes.length);
+        pool.entries.delete(key);
+    }
+    while (pool.usedBytes + sz > pool.maxBytes) {
+        if (!evictOldest(pool)) { return false; }
+    }
+    pool.clock += 1;
+    pool.entries.set(key, { slot: slot, logicalPage: logicalPage, bytes: data, lastUsed: pool.clock });
+    pool.usedBytes += sz;
+    pool.spillsTotal += 1;
+    return true;
+}
+
+/** Whether `(slot, logicalPage)` is currently resident in the host-RAM spill tier. */
+export function hasSpilledPage(pool: SpillPool, slot: i64, logicalPage: i64): bool {
+    return pool.entries.has(spillKey(slot, logicalPage));
+}
+
+/** Pops and returns the spilled KV page payload for `(slot, logicalPage)`, or undefined if absent. */
+export function takeSpilledPage(pool: mut SpillPool, slot: i64, logicalPage: i64): Option<bytes> {
+    const key = spillKey(slot, logicalPage);
+    const got = pool.entries.get(key);
+    if (got === undefined) { return undefined; }
+    pool.entries.delete(key);
+    pool.usedBytes = Math.maxI64(0, pool.usedBytes - got!.bytes.length);
+    pool.restoresTotal += 1;
+    return got!.bytes;
+}
+
+/** Drops every spilled KV page belonging to `slot` (called on `Engine.reset` or request completion). */
+export function dropSlotSpills(pool: mut SpillPool, slot: i64): i64 {
+    let keys: Vec<string> = [];
+    for (const [k, v] of pool.entries) {
+        if (v.slot === slot) { keys.push(k); }
+    }
+    let freed: i64 = 0;
+    for (const k of keys) {
+        const gone = pool.entries.get(k);
+        if (gone !== undefined) {
+            freed += gone!.bytes.length;
+            pool.usedBytes = Math.maxI64(0, pool.usedBytes - gone!.bytes.length);
+            pool.entries.delete(k);
+        }
+    }
+    return freed;
+}
+
+/** Downloads physical GPU KV pool page `physPage` (`pageBytes`) into host RAM under `(slot, logicalPage)`. */
+export function spillDevicePage(
+    pool: mut SpillPool, gpu: Gpu, devPool: Buffer, pageBytes: i64, slot: i64, logicalPage: i64, physPage: i64
+): bool {
+    if (pool.maxBytes <= 0 || pageBytes <= 0 || pageBytes > pool.maxBytes) { return false; }
+    const data = gpu.downloadBytes(devPool, pageBytes, physPage * pageBytes);
+    return spillPage(pool, slot, logicalPage, data);
+}
+
+/** Uploads a previously spilled KV page for `(slot, logicalPage)` back into physical GPU pool page `physPage`. */
+export function restoreDevicePage(
+    pool: mut SpillPool, gpu: Gpu, devPool: Buffer, pageBytes: i64, slot: i64, logicalPage: i64, physPage: i64
+): bool {
+    const got = takeSpilledPage(pool, slot, logicalPage);
+    if (got === undefined || got!.length !== pageBytes) { return false; }
+    gpu.writeBytes(devPool, got!, physPage * pageBytes);
+    return true;
+}
+
+/** Current utilization and counter snapshot for `/metrics` and `/monitor/data`. */
+export function spillStats(pool: SpillPool): SpillStats {
+    return {
+        pages: pool.entries.size,
+        bytes: pool.usedBytes,
+        maxBytes: pool.maxBytes,
+        spillsTotal: pool.spillsTotal,
+        restoresTotal: pool.restoresTotal,
+        evictionsTotal: pool.evictionsTotal
+    };
+}

@@ -1,0 +1,445 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Wan 2.1's VAE (Qwen-Image's too): the causal video VAE, whose stream owns its convolution history while the model
+// owns only weights, and its still-image halves (Still), which run one frame as 2D convolutions.
+import * as S from "@vok/ai/netops/safetensors";
+import * as T from "../tensor/core.vok";
+import * as L from "../tensor/lazy.vok";
+import {Tensor} from "../tensor/core.vok";
+import * as C from "../netops/conv.vok";
+import * as Dit from "./dit.vok";
+import * as A from "../netops/attention.vok";
+import * as R from "../tensor/random.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Weights from "../weights.vok";
+import * as Math from "vok/math";
+import {placedOn} from "../tensor/core.vok";
+import {storedOn} from "../weights.vok";
+import {
+    IMAGE_OVERLAP, attendedPixels, patched, stitched, tiledDecode, tiles, unpatched, vaeConv
+} from "./vae.vok";
+
+export type Vae = { weights: Map<string, Tensor>; gpu: Option<Gpu>; };
+/** Caches belong to one encode/decode call, not to Vae or another request. */
+type History = { frames: Map<string, Tensor>; };
+
+export function load(path: string, gpu: Option<Gpu>): Vae throws string {
+    let weights = new Map<string, Tensor>();
+    for (const s of S.storedIn(path)) {
+        weights.set(s.name, Weights.storedOn(s, gpu, true));
+    }
+    return { weights: weights, gpu: gpu };
+}
+
+function Vae.w(self: Vae, name: string): Tensor { return self.weights.get(name)!; }
+function zero(x: Tensor, shape: Vec<i64>): Tensor { return T.placedOn(T.zeros(shape), x.gpu()).cast(x.dtype()); }
+function lit(v: f64): L.Lazy { return L.lazy(T.scalar(v)); }
+function silu(x: Tensor): Tensor { return Dit.silu(x, x.dtype()); }
+
+/** Time-first frames through a causal convolution. Save the input before changing it. */
+function Vae.conv(self: Vae, x: Tensor, name: string, history: mut History): Tensor {
+    const w = self.w(`${name}.weight`); const o = w.shape[0]; const c = x.shape[1];
+    const temporal = w.shape.length === 5 ? w.shape[2] : 1;
+    const kh = w.shape[w.shape.length - 2]; const kw = w.shape[w.shape.length - 1];
+    const h = x.shape[2]; const width = x.shape[3]; const n = x.shape[0];
+    let joined = x;
+    if (temporal > 1) {
+        const lead = history.frames.get(name) ?? zero(x, [temporal - 1, c, h, width]);
+        joined = T.concat([lead, x], 0, x.dtype());
+        // A rows view would retain the entire chunk for every causal layer.
+        history.frames.set(name, joined.slice(0, joined.shape[0] - temporal + 1, joined.shape[0]));
+    }
+    const bias = self.w(`${name}.bias`).reshape([1, o, 1]);
+    if (temporal === 3 && kh === 3 && kw === 3) {
+        const flat = w.reshape([o, c, 3, 9]).permute([0, 2, 1, 3]).reshape([o, 27 * c]);
+        return C.lazyConv3(flat, joined).add(L.lazy(bias)).evalIn(x.dtype()).reshape([n, o, h, width]);
+    }
+    let frames: Vec<Tensor> = []; const square = C.window(kh);
+    const how = { ...square, kw: kw, left: kw / 2, right: kw / 2 };
+    for (const f of range(0, n)) {
+        const input = joined.rows(f, f + temporal).reshape([temporal * c, h, width]);
+        const flat = temporal === 1 ? w.reshape([o, c * kh * kw])
+        : w.reshape([o, c, temporal, kh * kw]).permute([0, 2, 1, 3]).reshape([o, c * temporal * kh * kw]);
+        frames.push(C.conv2d(input, flat, bias, how, x.dtype()).evalIn(x.dtype()).reshape([1, o, h, width]));
+    }
+    return T.concat(frames, 0, x.dtype());
+}
+
+function Vae.norm(self: Vae, x: Tensor, name: string): Tensor {
+    const n = x.shape[0]; const c = x.shape[1]; const h = x.shape[2]; const w = x.shape[3];
+    const gpu = x.gpu();
+    if (gpu !== undefined) {
+        const out = T.onDevice(x.shape, gpu, gpu.bytes(x.size() * 2), T.BF16);
+        C.pixelNormInto(x.reshape([n, c, h * w]), 1.0e-24 / f64(c), false,
+            out.reshape([n, c, h * w]), self.w(`${name}.gamma`));
+        return out;
+    }
+    const v = x.cast(T.F32).reshape([n, c, h * w]);
+    const inv = L.lazy(L.lazy(v).square().eval().sumTo([n, 1, h * w])).mul(lit(1 / f64(c)))
+        .maximum(lit(1.0e-24 / f64(c))).sqrt();
+    return L.lazy(v).div(inv).mul(L.lazy(self.w(`${name}.gamma`).reshape([1, c, 1])))
+        .evalIn(x.dtype()).reshape(x.shape);
+}
+
+function Vae.residual(self: Vae, x: Tensor, name: string, history: mut History): Tensor {
+    const a = self.conv(silu(self.norm(x, `${name}.residual.0`)), `${name}.residual.2`, history);
+    const b = self.conv(silu(self.norm(a, `${name}.residual.3`)), `${name}.residual.6`, history);
+    const skip = self.weights.has(`${name}.shortcut.weight`) ? self.conv(x, `${name}.shortcut`, history) : x;
+    return L.lazy(b).add(L.lazy(skip)).evalIn(x.dtype());
+}
+
+function Vae.attention(self: Vae, x: Tensor, name: string, history: mut History): Tensor {
+    const n = x.shape[0]; const c = x.shape[1]; const h = x.shape[2]; const w = x.shape[3];
+    const qkv = self.conv(self.norm(x, `${name}.norm`), `${name}.to_qkv`, history)
+        .reshape([n, 3 * c, h * w]).permute([0, 2, 1]);
+    const y = A.attention(qkv.slice(2, 0, c), qkv.slice(2, c, 2 * c), qkv.slice(2, 2 * c, 3 * c),
+        1 / sqrt(f64(c)), false, 0, R.key(0u)).permute([0, 2, 1]).reshape(x.shape);
+    return L.lazy(self.conv(y.cast(x.dtype()), `${name}.proj`, history)).add(L.lazy(x)).evalIn(x.dtype());
+}
+
+/** Nearest spatial upsampling or bottom/right-padded stride-two downsampling. */
+function Vae.spatial(self: Vae, x: Tensor, name: string, up: bool): Tensor {
+    const n = x.shape[0]; const c = x.shape[1]; const h = x.shape[2]; const w = x.shape[3];
+    let frames: Vec<Tensor> = [];
+    const weight = self.w(`${name}.resample.1.weight`); const o = weight.shape[0];
+    const bias = self.w(`${name}.resample.1.bias`).reshape([o, 1]);
+    for (const f of range(0, n)) {
+        let image = x.rows(f, f + 1).reshape([c, h, w]);
+        if (up) {
+            image = L.lazy(
+                image.reshape([c, h, 1, w, 1])
+            ).expand(
+                [c, h, 2, w, 2]
+            ).evalIn(
+                x.dtype()
+            ).reshape(
+                [c, 2 * h, 2 * w]
+            );
+            frames.push(C.conv2d(image, weight, bias, C.window(3), x.dtype()).evalIn(x.dtype()).reshape([1, o, 2 * h, 2 * w]));
+        } else {
+            const how = C.window(3, 2, 0).pads(0, 0, 1, 1);
+            frames.push(C.conv2d(image, weight, bias, how, x.dtype()).evalIn(x.dtype()).reshape([1, o, h / 2, w / 2]));
+        }
+    }
+    return T.concat(frames, 0, x.dtype());
+}
+
+function Vae.resample(self: Vae, x: Tensor, name: string, up: bool, history: mut History): Tensor {
+    let y = x;
+    const temporal = self.weights.has(`${name}.time_conv.weight`);
+    if (up && temporal) {
+        // The first latent emits one frame; every later latent emits two.
+        const begun = history.frames.has(name);
+        if (begun) {
+            const c = y.shape[1]; const n = y.shape[0]; const h = y.shape[2]; const w = y.shape[3];
+            y = self.conv(y, `${name}.time_conv`, history).reshape([n, 2, c, h, w])
+                .permute([0, 1, 2, 3, 4]).reshape([2 * n, c, h, w]);
+        } else {
+            history.frames.set(name, T.zeros([0]));
+            history.frames.set(`${name}.time_conv`, zero(y, [2, y.shape[1], y.shape[2], y.shape[3]]));
+        }
+    }
+    y = self.spatial(y, name, up);
+    if (!up && temporal) {
+        const before = history.frames.get(name);
+        history.frames.set(name, y.slice(0, y.shape[0] - 1, y.shape[0]));
+        if (before !== undefined) {
+            const joined = T.concat([before, y], 0, y.dtype());
+            const weight = self.w(`${name}.time_conv.weight`); const o = weight.shape[0]; const c = y.shape[1];
+            let parts: Vec<Tensor> = [];
+            for (let f: i64 = 0; f + 2 < joined.shape[0]; f += 2) {
+                const rows = joined.rows(f, f + 3).permute([1, 0, 2, 3]).reshape([3 * c, y.shape[2] * y.shape[3]]);
+                parts.push(T.lazyMatmulIn(weight.reshape([o, 3 * c]), false, rows, false, y.dtype())
+                    .add(L.lazy(self.w(`${name}.time_conv.bias`).reshape([o, 1]))).evalIn(y.dtype())
+                        .reshape([1, o, y.shape[2], y.shape[3]]));
+            }
+            y = T.concat(parts, 0, y.dtype());
+        }
+    }
+    return y;
+}
+
+function Vae.block(self: Vae, x: Tensor, name: string, up: bool, history: mut History): Tensor {
+    if (self.weights.has(`${name}.residual.0.gamma`)) { return self.residual(x, name, history); }
+    if (self.weights.has(`${name}.to_qkv.weight`)) { return self.attention(x, name, history); }
+    return self.resample(x, name, up, history);
+}
+
+function Vae.chunk(self: Vae, x: Tensor, decode: bool, history: mut History): Tensor {
+    const p = decode ? "decoder" : "encoder";
+    let y = self.conv(x, `${p}.conv1`, history);
+    if (decode) { for (const i of range(0, 3)) { y = self.block(y, `${p}.middle.${i}`, true, history); } }
+    const list = decode ? "upsamples" : "downsamples";
+    for (let i: i64 = 0; self.weights.has(`${p}.${list}.${i}.residual.0.gamma`)
+        || self.weights.has(`${p}.${list}.${i}.resample.1.weight`); i += 1) {
+            y = self.block(y, `${p}.${list}.${i}`, decode, history);
+        }
+    if (!decode) { for (const i of range(0, 3)) { y = self.block(y, `${p}.middle.${i}`, false, history); } }
+    return self.conv(silu(self.norm(y, `${p}.head.0`)), `${p}.head.2`, history);
+}
+
+/** The mean of each of the 16 latent channels of Wan 2.1's VAE (Qwen-Image's too). */
+export function means(): Vec<f32> { return [-0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
+    0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921]; }
+/** The standard deviation of each latent channel (means). */
+export function deviations(): Vec<f32> { return [2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
+    3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160]; }
+
+/** [frames, 3, height, width] in [-1,1] to normalized [16, 1+(frames-1)/4, h/8, w/8]. */
+export function Vae.encode(self: Vae, frames: Tensor): Tensor {
+    assert(frames.shape[0] % 4 === 1);
+    let history: History = { frames: new Map<string, Tensor>() };
+    let chunks: Vec<Tensor> = [];
+    for (let at: i64 = 0; at < frames.shape[0]; at += at === 0 ? 1 : 4) {
+        chunks.push(self.chunk(frames.rows(at, at === 0 ? 1 : at + 4), false, history));
+    }
+    const y = self.conv(T.concat(chunks, 0, frames.dtype()), "conv1", history).slice(1, 0, 16);
+    const mean = T.placedOn(T.fromData([1, 16, 1, 1], means()), self.gpu).cast(y.dtype());
+    const std = T.placedOn(T.fromData([1, 16, 1, 1], deviations()), self.gpu).cast(y.dtype());
+    return L.lazy(y).sub(L.lazy(mean)).div(L.lazy(std)).evalIn(y.dtype()).permute([1, 0, 2, 3]);
+}
+
+/** Normalized [16, frames, h, w] to [4*frames-3, 3, 8*h, 8*w]. */
+export function Vae.decode(self: Vae, latent: Tensor): Tensor {
+    let history: History = { frames: new Map<string, Tensor>() };
+    const mean = T.placedOn(T.fromData([1, 16, 1, 1], means()), self.gpu).cast(latent.dtype());
+    const std = T.placedOn(T.fromData([1, 16, 1, 1], deviations()), self.gpu).cast(latent.dtype());
+    const y = self.conv(
+        L.lazy(latent.permute([1, 0, 2, 3])).mul(L.lazy(std)).add(L.lazy(mean)).evalIn(latent.dtype()), "conv2", history
+    );
+    let frames: Vec<Tensor> = [];
+    for (const f of range(0, y.shape[0])) { frames.push(self.chunk(y.rows(f, f + 1), true, history)); }
+    return L.lazy(T.concat(frames, 0, latent.dtype())).maximum(lit(-1)).minimum(lit(1)).evalIn(latent.dtype());
+}
+
+/** Wan's name of a tensor that diffusers' AutoencoderKLQwenImage names (any other name as it is): the convolutions at
+ * both ends, the middle, a residual block's parts, and a decoder block's place in Wan's one list (3 residual blocks,
+ * then the stage's upsampler). */
+function wanName(name: string): string {
+    if (name.startsWith("post_quant_conv.")) { return name.replaceAll("post_quant_conv.", "conv2."); }
+    if (name.startsWith("quant_conv.")) { return name.replaceAll("quant_conv.", "conv1."); }
+    let n = name;
+    if (n.includes(".resnets.") || n.includes(".down_blocks.")) {
+        for (const r of [[".norm1.", ".residual.0."], [".conv1.", ".residual.2."], [".norm2.", ".residual.3."],
+            [".conv2.", ".residual.6."], [".conv_shortcut.", ".shortcut."]]) { n = n.replaceAll(r[0], r[1]); }
+    }
+    for (const r of [[".conv_in.", ".conv1."], [".conv_out.", ".head.2."], [".norm_out.", ".head.0."],
+        [".mid_block.resnets.0.", ".middle.0."], [".mid_block.attentions.0.", ".middle.1."],
+        [".mid_block.resnets.1.", ".middle.2."], [".down_blocks.", ".downsamples."]]) { n = n.replaceAll(r[0], r[1]); }
+    const parts = n.split(".");
+    if (parts.length > 4 && parts[1] === "up_blocks") {
+        const at = 4 * parseI64(parts[2]).valueOr(0) + (parts[3] === "resnets" ? parseI64(parts[4]).valueOr(0) : 3);
+        n = `${parts[0]}.upsamples.${at}.${parts.slice(5, parts.length).join(".")}`;
+    }
+    return n;
+}
+// ---- One frame ---------------------------------------------------------------------------------------------------
+/** One half of Qwen-Image's VAE (Wan 2.1's) for one frame (stillHalf): its 3 x 3 x 3 convolutions as the 3 x 3 of their
+ * last frame (a first frame sees zeros before it), a halving convolution's weights as `halved`'s, its tensors by name
+ * where it runs (the VAE's own 1 x 1 convolutions as "top.conv1" and "top.conv2"), the latents' mean and std. */
+export type Still = { gpu: Option<Gpu>; named: Map<string, Tensor>; mean: Tensor; std: Tensor; };
+/** The decoder of Qwen-Image's VAE file (qwen_image_vae.safetensors, or diffusers' file of it: wanName), on `gpu` when
+ * there is one. With `scale`, latents are the VAE's times it (a VAE trained with one scaling factor: Ming-Image's,
+ * whose decoder gives a fourth channel, alpha) and not normalized by Wan's means and deviations. */
+export function stillDecoder(path: string, gpu: Option<Gpu>, scale: f64 = 0.0): Still throws string {
+    return stillHalf(path, gpu, "decoder.", 16, scale);
+}
+/** The encoder of Qwen-Image's VAE file, on `gpu` when there is one. With `inputs` 4 and `scale` (Ming-Image's RGBA
+ * VAE), reads four channels and scales latents by `scale` instead of Wan's channel stats. */
+export function stillEncoder(path: string, gpu: Option<Gpu>, inputs: i64 = 3, scale: f64 = 0.0): Still throws string {
+    return stillHalf(path, gpu, "encoder.", inputs, scale);
+}
+/** The half `prefix` of the VAE file, whose first convolution reads `inputs` channels. */
+function stillHalf(path: string, gpu: Option<Gpu>, prefix: string, inputs: i64, scale: f64 = 0.0): Still throws string {
+    let named = new Map<string, Tensor>(); const host: Option<Gpu> = undefined;
+    for (const s of S.storedIn(path)) {
+        const name = wanName(s.name);
+        const top = !name.startsWith("encoder.") && !name.startsWith("decoder.");
+        // A downsample's time_conv mixes frames: a first frame never runs it.
+        if ((!top && !name.startsWith(prefix)) || name.includes("time_conv")) { continue; }
+        let t = storedOn(s, host, false);
+        const o = s.shape[0];
+        if (name.endsWith(".gamma")) { t = t.reshape([o]); }
+        else if (s.shape.length === 5) {
+            t = t.reshape(
+                [o, s.shape[1], s.shape[2], s.shape[3] * s.shape[4]]
+            ).slice(
+                2, s.shape[2] - 1, s.shape[2]
+            ).reshape(
+                [o, s.shape[1] * s.shape[3] * s.shape[4]]
+            );
+        }
+        else if (s.shape.length === 4) { t = t.reshape([o, s.shape[1] * s.shape[2] * s.shape[3]]); }
+        // The encoder's 2D convolutions halve: 3 x 3 of stride 2 after a pad of 1 behind (as Encoder.conv's).
+        if (prefix === "encoder." && s.shape.length === 4 && s.shape[2] === 3) { t = C.halved(t, s.shape[1]); }
+        t = placedOn(t, gpu);
+        if (s.shape.length >= 4 && !t.isHost()) { t = t.cast(T.BF16); }
+        named.set(top ? `top.${name}` : name.byteSlice(prefix.byteLength, name.byteLength), t);
+    }
+    if (!named.has("conv1.weight") || named.get("conv1.weight")!.shape[1] !== inputs * 9) {
+        throw `${path}: not a Wan 2.1 VAE of 16 latent channels`;
+    }
+    return (
+        {
+            gpu: gpu,
+            named: named,
+            mean: placedOn(scale > 0.0 ? T.zeros([16, 1]) : T.fromData([16, 1], means()), gpu),
+            std: placedOn(scale > 0.0 ? T.fromData([16, 1], new Array(16).fill(1.0 / scale)) : T.fromData([16, 1], deviations()), gpu)
+        }
+    );
+}
+/** Convolution `name` of x ([c, h, w]) plus its bias: 1 x 1, 3 x 3 over a zero pad of 1, or a halving one (16 c
+ * weights a row: halved's), as vaeC. BF16 activations on the GPU (as ComfyUI runs the VAE): in F32 a 1024² image
+ * does not fit beside the model on 16 GB. */
+export function Still.conv(self: Still, x: Tensor, name: string): Tensor {
+    const w = self.named.get(`${name}.weight`)!;
+    return vaeConv(x, w, self.named.get(`${name}.bias`)!, w.shape[1] === 16 * x.shape[0], true, T.BF16);
+}
+/** Wan's RMS_norm of x ([c, h, w]) by its `gamma`: each pixel's channels over their RMS, times gamma, then SiLU when
+ * `act` (C.pixelNormInto). */
+export function Still.norm(self: Still, x: Tensor, name: string, act: bool): Tensor {
+    const gamma = self.named.get(`${name}.gamma`)!;
+    const g = x.gpu();
+    if (g !== undefined) {
+        const out = T.onDevice(x.shape, g, g.bytes(T.bytesOf(x.dtype(), x.size())), x.dtype());
+        C.pixelNormInto(
+            x.reshape([1, x.shape[0], x.shape[1] * x.shape[2]]),
+            1.0e-12,
+            false,
+            out.reshape([1, x.shape[0], x.shape[1] * x.shape[2]])
+        );
+        const y = L.lazy(out).mul(L.lazy(gamma.reshape([x.shape[0], 1, 1])));
+        return (act ? y.silu() : y).evalIn(x.dtype());
+    }
+    const c = x.shape[0];
+    const pixels = x.shape[1] * x.shape[2];
+    const v = x.flat();
+    let out: Vec<f32> = new Array(v.length).fill(0.0);
+    const gammaFlat = gamma.flat();
+    for (const p of range(0, pixels)) {
+        let sum = 0.0; for (const ch of range(0, c)) { sum += f64(v[ch * pixels + p]) * f64(v[ch * pixels + p]); }
+        const inv = 1.0 / sqrt(sum / f64(c) + 1.0e-12);
+        for (const ch of range(0, c)) {
+            const y = f64(v[ch * pixels + p]) * inv * f64(gammaFlat[ch]);
+            out[ch * pixels + p] = Math.roundF32(act ? Math.silu(y) : y);
+        }
+    }
+    return T.fromData(x.shape, out);
+}
+/** Residual block `name` of x: two RMS_norm-SiLU-conv steps plus x (through its 1 × 1 shortcut when the channels change). */
+function Still.residual(self: Still, x: Tensor, name: string): Tensor {
+    let h = self.conv(self.norm(x, `${name}.residual.0`, true), `${name}.residual.2`);
+    h = self.conv(self.norm(h, `${name}.residual.3`, true), `${name}.residual.6`);
+    const short = self.named.has(`${name}.shortcut.weight`) ? self.conv(x, `${name}.shortcut`) : x;
+    return L.lazy(short).add(L.lazy(h)).evalIn(x.dtype());
+}
+/** The middle: a residual block, attention over the pixels, a residual block. */
+function Still.middle(self: Still, x0: Tensor): Tensor {
+    let x = self.residual(x0, "middle.0");
+    const c = x.shape[0]; const pixels = x.shape[1] * x.shape[2];
+    const qkv = self.conv(self.norm(x, "middle.1.norm", false), "middle.1.to_qkv").reshape([3 * c, pixels]);
+    x = attendedPixels(
+        self.named, x, qkv.slice(0, 0, c), qkv.slice(0, c, 2 * c), qkv.slice(0, 2 * c, 3 * c), "middle.1.proj"
+    );
+    return self.residual(x, "middle.2");
+}
+/** Krea 2's tokens ([h / 16 × w / 16, 64] f32 on the host, a token's values in (channel, y, x) order) of pixels ([3, h,
+ * w] in [-1, 1], h and w multiples of 16), as ComfyUI's VAE encode then the latents' normalization: the moments' means,
+ * of tiles blended in latents (Encoder.keyframe's) above WAN_WHOLE tokens. */
+export function Still.encode(self: Still, pixels: Tensor): Tensor {
+    return patched(self.latent(pixels), 2);
+}
+/** The normalized means ([16, h / 8, w / 8] f32 on the host) of pixels ([3, h, w] in [-1, 1], h and w multiples of
+ * 16), in tiles blended in latents above WAN_WHOLE tokens. */
+export function Still.latent(self: Still, pixels: Tensor): Tensor {
+    const h = pixels.shape[1]; const w = pixels.shape[2];
+    let latent = T.zeros([0]);
+    if (h * w <= WAN_WHOLE * 256) { latent = self.encodeWhole(pixels); }
+    else {
+        const size = WAN_TILE * 16; const least = IMAGE_OVERLAP * 16;
+        const ys = tiles(h, size, least); const xs = tiles(w, size, least);
+        let parts: Vec<Tensor> = [];
+        for (const y of ys[0]) {
+            for (const x of xs[0]) {
+                parts.push(
+                    self.encodeWhole(pixels.slice(1, y, Math.minI64(y + size, h)).slice(2, x, Math.minI64(x + size, w)))
+                );
+            }
+        }
+        let ho: Vec<i64> = []; let wo: Vec<i64> = [];
+        for (const o of ys[1]) { ho.push(o / 8); }
+        for (const o of xs[1]) { wo.push(o / 8); }
+        latent = stitched(parts, ys[0].length, xs[0].length, ho, wo);
+    }
+    return latent.reshape([16, h / 8, w / 8]);
+}
+/** The normalized means ([16, h / 8, w / 8] f32 on the host) of pixels at once. */
+function Still.encodeWhole(self: Still, pixels: Tensor): Tensor {
+    let x = placedOn(pixels, self.gpu).cast(T.BF16);
+    x = self.conv(x, "conv1");
+    for (const i of range(0, 64)) {
+        if (self.named.has(`downsamples.${i}.resample.1.weight`)) { x = self.conv(x, `downsamples.${i}.resample.1`); }
+        else if (self.named.has(`downsamples.${i}.residual.0.gamma`)) { x = self.residual(x, `downsamples.${i}`); }
+        else { break; }
+    }
+    x = self.middle(x);
+    const moments = self.conv(self.conv(self.norm(x, "head.0", true), "head.2"), "top.conv1");
+    const lh = moments.shape[1]; const lw = moments.shape[2];
+    const mean = moments.slice(0, 0, 16).reshape([16, lh * lw]);
+    return L.lazy(
+        mean
+    ).sub(
+        L.lazy(self.mean)
+    ).div(
+        L.lazy(self.std)
+    ).evalIn(
+        T.F32
+    ).host().reshape(
+        [16, lh, lw]
+    );
+}
+/** Pixels ([3, 16 height, 16 width] in [-1, 1]) of Krea 2's tokens ([height × width, 64] f32, a token's values in
+ * (channel, y, x) order), in tiles above IMAGE_WHOLE tokens. */
+export function Still.decode(self: Still, tokens: Tensor, height: i64, width: i64): Tensor {
+    // Beside Krea 2 and its text encoder a 16 GB card keeps about 2 GB: the decoder takes 512² pixels at once.
+    return tiledDecode(tokens, height, width, (t, h, w) => self.decodeWhole(t, h, w), WAN_WHOLE, WAN_TILE);
+}
+const WAN_WHOLE: i64 = 1024; const WAN_TILE: i64 = 32;
+export function Still.decodeWhole(self: Still, tokens: Tensor, height: i64, width: i64): Tensor {
+    let x = unpatched(placedOn(tokens, self.gpu), 16, 1, height, width, 2).reshape([16, 4 * height * width]);
+    x = L.lazy(
+        x
+    ).mul(
+        L.lazy(self.std)
+    ).add(
+        L.lazy(self.mean)
+    ).evalIn(
+        T.BF16
+    ).reshape(
+        [16, 2 * height, 2 * width]
+    );
+    x = self.middle(self.conv(self.conv(x, "top.conv2"), "conv1"));
+    for (const i of range(0, 15)) {
+        if (self.named.has(`upsamples.${i}.resample.1.weight`)) {
+            const ch = x.shape[0]; const h = x.shape[1]; const w = x.shape[2];
+            x = L.lazy(
+                x.reshape([ch, h, 1, w, 1])
+            ).expand(
+                [ch, h, 2, w, 2]
+            ).evalIn(
+                x.dtype()
+            ).reshape(
+                [ch, 2 * h, 2 * w]
+            );
+            x = self.conv(x, `upsamples.${i}.resample.1`);
+        } else { x = self.residual(x, `upsamples.${i}`); }
+    }
+    return L.lazy(
+        self.conv(self.norm(x, "head.0", true), "head.2")
+    ).maximum(
+        L.lazy(placedOn(T.scalar(-1.0), self.gpu))
+    ).minimum(
+        L.lazy(placedOn(T.scalar(1.0), self.gpu))
+    ).eval();
+}

@@ -1,0 +1,311 @@
+// bf16 GEMM at LLM linear-layer shapes on the GPU: bf16 operands on the device, f32 accumulation.
+// Best of 3 timed runs; each run is `iters` products and one sync (no copy to the host: that is timed out of the run).
+// Milliseconds per product, for Tensor.matmul (@vok/ai/tensor/mma) and for the same product as a Tile IR program. With
+// --plans: each Tile plan at m=2048 k=4096 n=4096; --smoke: a few products; --rows: only the one-row shapes.
+// --few: one to four rows; --tensor: Tensor alone; --transposed: B stored by columns; --f16: F16 operands and output.
+// --typed: ordered F64 and I64 Tensor products, checked against their host products.
+// --casts: storage conversion in both directions for F16, BF16 and FP8.
+// --sums: ordered wide Tensor sums, including download and the host join.
+// --chains: fused elementwise math, row and column broadcasts (--bf16 or --f16 for storage).
+// --reductions: F32 sums and on-device averages in their strict or deterministic order.
+// --row-reductions: ordered F32 row sums, including short rows and odd tails.
+import * as G from "@vok/hw/gpu";
+import * as TensorCore from "@vok/ai/tensor/core";
+import {Lazy, lazy} from "@vok/ai/tensor/lazy";
+import * as TileIr from "@vok/ai/tile/ir";
+import * as TileLaunch from "@vok/ai/tile/launch";
+import {Tensor} from "@vok/ai/tensor/core";
+import * as Random from "@vok/ai/tensor/random";
+import * as Task from "vok/task";
+import * as Math from "vok/math";
+import {Semiring} from "vok/math";
+import {DeviceElement} from "@vok/ai/tensor/gpu";
+import * as Profile from "vok/profile";
+
+function timeTyped<T extends Semiring & DeviceElement>(g: G.Gpu, m: i64, k: i64, n: i64, iters: i64): f64 {
+    let levels: Vec<T> = [T.zero()];
+    for (const i of range(1, 13)) { levels.push(levels[i - 1] + T.one()); }
+    let av: Vec<T> = []; let bv: Vec<T> = [];
+    for (const i of range(0, m * k)) { av.push(levels[(i * 17) % 13]); }
+    for (const i of range(0, k * n)) { bv.push(levels[(i * 7) % 13]); }
+    const ah = Tensor.of([m, k], av); const bh = Tensor.of([k, n], bv);
+    const a = ah.on(g); const b = bh.on(g);
+    assert(a.matmul(b).host().flat() === ah.matmul(bh).flat());
+    // Tiny products do not occupy enough of a GPU to raise its clock. Warm every case with the same dense work.
+    const warm = Tensor.full<T>([128, 128], T.one()).on(g);
+    const ready = Task.nanos() + 100000000;
+    while (Task.nanos() < ready) { for (const i of range(0, 16)) { warm.matmul(warm); } g.sync(); }
+    let best = 1.0e18;
+    for (const rep of range(0, 3)) {
+        const span = Profile.begin(`typed product dtype=${T.device()} m=${m} k=${k} n=${n}`);
+        const start = Task.nanos();
+        for (const i of range(0, iters)) { a.matmul(b); }
+        g.sync();
+        const elapsed = f64(Task.nanos() - start) / 1.0e6 / f64(iters);
+        span.end();
+        if (elapsed < best) { best = elapsed; }
+    }
+    return best;
+}
+function timeCast(g: G.Gpu, n: i64, from: i64, to: i64, iters: i64): f64 {
+    const raw = Random.uniform(Random.key(7u), [n], -200.0, 200.0).on(g);
+    const input = raw.cast(from);
+    input.cast(to).host();
+    const warm = TensorCore.ones([65536]).on(g).cast(from);
+    const ready = Task.nanos() + 100000000;
+    while (Task.nanos() < ready) { for (const i of range(0, 16)) { warm.cast(to); } g.sync(); }
+    let best = 1.0e18;
+    for (const rep of range(0, 3)) {
+        const span = Profile.begin(`cast from=${from} to=${to} n=${n}`);
+        const start = Task.nanos();
+        for (const i of range(0, iters)) { input.cast(to); }
+        g.sync();
+        const elapsed = f64(Task.nanos() - start) / 1.0e6 / f64(iters);
+        span.end();
+        if (elapsed < best) { best = elapsed; }
+    }
+    return best;
+}
+function timeSum<T extends Semiring & DeviceElement>(g: G.Gpu, n: i64, iters: i64): f64 {
+    let levels: Vec<T> = [T.zero()]; for (const i of range(1, 13)) { levels.push(levels[i - 1] + T.one()); }
+    const random = Random.uniform(Random.key(11u), [n], 0.0, 12.0).flat();
+    let values: Vec<T> = []; for (const x of random) { values.push(levels[i64(x)]); }
+    const input = Tensor.of([n], values).on(g);
+    let want = T.zero(); for (const x of values) { want = want + x; }
+    assert(input.sum() === want);
+    const warm = Tensor.full<T>([128, 128], T.one()).on(g); const ready = Task.nanos() + 100000000;
+    while (Task.nanos() < ready) { for (const i of range(0, 16)) { warm.matmul(warm); } g.sync(); }
+    let best = 1.0e18;
+    for (const rep of range(0, 3)) {
+        const span = Profile.begin(`typed sum dtype=${T.device()} n=${n}`); const start = Task.nanos();
+        for (const i of range(0, iters)) { assert(input.sum() === want); }
+        const elapsed = f64(Task.nanos() - start) / 1.0e6 / f64(iters); span.end();
+        if (elapsed < best) { best = elapsed; }
+    }
+    return best;
+}
+function chainValue(x: Tensor, y: Tensor, mode: i64): Lazy {
+    const a = lazy(x); const b = lazy(y); const scale = lazy(TensorCore.scalar(0.25));
+    if (mode === 0) { return a.mul(b).add(scale).relu(); }
+    if (mode === 1) { return a.add(b).mul(scale).gelu(); }
+    return a.add(b).mul(scale).tanh();
+}
+function timeReduction(g: G.Gpu, n: i64, strict: bool, average: bool, iters: i64): f64 {
+    const host = Random.uniform(Random.key(23u), [n], -1.0, 1.0);
+    const input = host.on(g); const policy: TensorCore.Reduction = strict ? { kind: "strict" } : { kind: "deterministic" };
+    const expected = average ? f32FromBits(f32Bits(host.mean(policy))) : host.sum(policy);
+    const calculate = (): f64 => average ? input.average(policy).host().flat()[0] : input.sum(policy);
+    const got = calculate(); assert(got === expected || (got !== got && expected !== expected));
+    const warm = TensorCore.ones([65536]).on(g); const ready = Task.nanos() + 100000000;
+    while (Task.nanos() < ready) { for (const i of range(0, 16)) { warm.cast(TensorCore.BF16); } g.sync(); }
+    let best = 1.0e18;
+    for (const rep of range(0, 3)) {
+        const span = Profile.begin(`F32 reduction n=${n} strict=${strict} average=${average}`); const start = Task.nanos();
+        for (const i of range(0, iters)) { calculate(); }
+        g.sync(); const elapsed = f64(Task.nanos() - start) / 1.0e6 / f64(iters); span.end();
+        if (elapsed < best) { best = elapsed; }
+    }
+    return best;
+}
+function timeRowReduction(g: G.Gpu, rows: i64, columns: i64, iters: i64): f64 {
+    const host = Random.uniform(Random.key(29u), [rows, columns], -1.0, 1.0); const input = host.on(g);
+    const calculate = (): Tensor => input.sumTo([rows, 1]);
+    const want = host.sumTo([rows, 1]).flat(); const got = calculate().host().flat();
+    for (const i of range(0, want.length)) { assert(got[i] === want[i]); }
+    const warm = TensorCore.ones([65536]).on(g); const ready = Task.nanos() + 100000000;
+    while (Task.nanos() < ready) { for (const i of range(0, 16)) { warm.cast(TensorCore.BF16); } g.sync(); }
+    let best = 1.0e18;
+    for (const rep of range(0, 3)) {
+        const span = Profile.begin(`F32 row reduction rows=${rows} columns=${columns}`); const start = Task.nanos();
+        for (const i of range(0, iters)) { calculate(); }
+        g.sync(); const elapsed = f64(Task.nanos() - start) / 1.0e6 / f64(iters); span.end();
+        if (elapsed < best) { best = elapsed; }
+    }
+    return best;
+}
+function timeChain(g: G.Gpu, rows: i64, columns: i64, mode: i64, dtype: i64, iters: i64): f64 {
+    const x = Random.uniform(Random.key(17u), [rows, columns], -1.0, 1.0).on(g).cast(dtype);
+    const shape = mode === 0 ? [rows, columns] : mode === 1 ? [1, columns] : [rows, 1];
+    const y = Random.uniform(Random.key(19u), shape, -1.0, 1.0).on(g).cast(dtype);
+    const expression = chainValue(x, y, mode);
+    const want = chainValue(x.host(), y.host(), mode).eval().flat(); const got = expression.evalIn(dtype).host().flat();
+    for (const i of range(0, want.length)) { assert(Math.abs(want[i] - got[i]) < (dtype === TensorCore.F32 ? 1.0e-5 : 0.01)); }
+    const warm = TensorCore.ones([65536]).on(g); const ready = Task.nanos() + 100000000;
+    while (Task.nanos() < ready) { for (const i of range(0, 16)) { warm.cast(TensorCore.BF16); } g.sync(); }
+    let best = 1.0e18;
+    for (const rep of range(0, 3)) {
+        const span = Profile.begin(`chain dtype=${dtype} rows=${rows} columns=${columns} mode=${mode}`); const start = Task.nanos();
+        for (const i of range(0, iters)) { expression.evalIn(dtype); }
+        g.sync(); const elapsed = f64(Task.nanos() - start) / 1.0e6 / f64(iters); span.end();
+        if (elapsed < best) { best = elapsed; }
+    }
+    return best;
+}
+
+/** A Tile program's blocks of C and of k, and the stages of operand loads in flight. */
+type Plan = { bm: i64; bn: i64; bk: i64; stages: i64; };
+/** A times B as a Tile program, the fastest of a few plans on this GPU. */
+function tiled(a: Tensor, b: Tensor, out: Tensor, only: i64): Tensor {
+    let plans: Vec<Plan> = [
+        { bm: 128, bn: 128, bk: 32, stages: 3 },
+        { bm: 128, bn: 128, bk: 32, stages: 4 },
+        { bm: 128, bn: 256, bk: 32, stages: 3 },
+        { bm: 128, bn: 256, bk: 32, stages: 4 },
+        { bm: 256, bn: 128, bk: 32, stages: 3 },
+        { bm: 256, bn: 128, bk: 32, stages: 4 },
+        { bm: 64, bn: 128, bk: 32, stages: 4 },
+        { bm: 64, bn: 64, bk: 32, stages: 4 },
+        { bm: 128, bn: 128, bk: 64, stages: 2 },
+        { bm: 64, bn: 128, bk: 64, stages: 3 }
+    ];
+    if (a.shape[0] < 64) { plans = [{ bm: 16, bn: 128, bk: 32, stages: 4 }, { bm: 16, bn: 64, bk: 64, stages: 4 }]; }
+    if (only >= 0) { plans = [plans[only]]; }
+    return TileLaunch.tune(plans, [a, b, out], (c: Plan): Vec<i64> => [TileIr.cdiv(a.shape[0], c.bm), TileIr.cdiv(b.shape[1], c.bn)],
+        (p: TileIr.Program, c: Plan): void => {
+            p.stages(c.stages);
+            const i = p.id(0); const j = p.id(1);
+            const A = p.read(0, [c.bm, c.bk]); const B = p.read(1, [c.bk, c.bn]);
+            const acc = p.fold(p.int(0), A.blocks(1), p.zeros([c.bm, c.bn]),
+                (k: TileIr.Index, acc: TileIr.Tile): TileIr.Tile => acc.add(A.at([i, k]).dot(B.at([k, j]))));
+            p.write(2, [c.bm, c.bn]).put(acc, [i, j]);
+        })[0];
+}
+/** A plan of rowTimes: a workgroup's columns and rows of B a turn, its pipe (1: none) and warps. */
+type Row = { bn: i64; bk: i64; stages: i64; warps: i64; };
+/** One row of A times B as a Tile program: each thread sums its products along k in registers, one column sum at the
+ * end (matrix cores would waste 15 of their 16 rows). With 8 warps, bk 32 and bn 64, a thread holds 8 columns of one
+ * row of the turn's block and reads them in one 16-byte load. */
+function rowTimes(a: Tensor, b: Tensor, out: Tensor, only: i64): Tensor {
+    let plans: Vec<Row> = [
+        { bn: 64, bk: 32, stages: 1, warps: 8 }, { bn: 128, bk: 16, stages: 1, warps: 8 },
+        { bn: 64, bk: 64, stages: 3, warps: 4 }, { bn: 128, bk: 32, stages: 3, warps: 4 }
+    ];
+    if (only >= 0) { plans = [plans[only]]; }
+    return TileLaunch.tune(plans, [a, b, out], (c: Row): Vec<i64> => [TileIr.cdiv(b.shape[1], c.bn)],
+        (p: TileIr.Program, c: Row): void => {
+            p.stages(c.stages); p.warps(c.warps);
+            const j = p.id(0); const z = p.int(0);
+            const A = p.read(0, [1, c.bk]); const B = p.read(1, [c.bk, c.bn]);
+            const acc = p.fold(p.int(0), A.blocks(1), p.zeros([c.bk, c.bn]),
+                (k: TileIr.Index, acc: TileIr.Tile): TileIr.Tile =>
+                    acc.add(A.at([z, k]).transpose().mul(B.at([k, j]))));
+            p.write(2, [1, c.bn]).put(acc.sum(0), [z, j]);
+        })[0];
+}
+function timeShape(g: G.Gpu, m: i64, k: i64, n: i64, iters: i64, tile: bool, only: i64 = -1,
+    transpose: bool = false, dtype: i64 = TensorCore.BF16): f64 {
+    const a = TensorCore.ones([m, k]).on(g).cast(dtype);
+    // Random, not constant: the GPU compresses constant data, and a product read it faster than memory allows.
+    const raw = Random.uniform(Random.key(7u), [k, n], 0.0, 1.0).on(g).cast(dtype);
+    const b = transpose ? raw.transpose() : raw;
+    let want = 0.0; const bh = raw.host(); for (const r of range(0, k)) { want += bh.flat()[r * n]; }
+    // Tensor.matmul stores the product in its operands' type.
+    const out = TensorCore.zeros([m, n]).on(g).cast(dtype);
+    const product = (): Tensor => !tile ? TensorCore.matmulT(a, false, b, transpose)
+        : m === 1 ? rowTimes(a, b, out, only) : tiled(a, b, out, only);
+    const warm = product().host();
+    if (Math.abs(warm.flat()[0] - want) > 0.01 * want) { console.log(`wrong product: ${warm.flat()[0]}, not ${want}`); }
+    // Short rows finish before a laptop GPU raises its clock. Warm both subjects with work, not a sleep.
+    const ready = Task.nanos() + 100000000;
+    while (Task.nanos() < ready) {
+        for (const i of range(0, 16)) { product(); }
+        g.sync();
+    }
+    let best = 1.0e18;
+    for (const rep of range(0, 3)) {
+        const t0 = Task.nanos();
+        for (const i of range(0, iters)) { product(); }
+        g.sync();
+        const ms = f64(Task.nanos() - t0) / 1.0e6 / f64(iters);
+        if (ms < best) { best = ms; }
+    }
+    return best;
+}
+function main(): i64 {
+    const g = G.open();
+    if (g === undefined) { console.log("no gpu"); return 1; } else {
+        const args = sys.arguments();
+        if (args.includes("--row-reductions")) {
+            for (const shape of [[1, 0], [1, 7], [17, 17], [257, 65], [257, 513], [33, 4099]]) {
+                const iters = args.includes("--smoke") ? 2 : shape[1] < 100 ? 5000 : 1000;
+                console.log(`row reduction rows=${shape[0]} columns=${shape[1]} ms=${timeRowReduction(g, shape[0], shape[1], iters)}`);
+            }
+            return 0;
+        }
+        if (args.includes("--reductions")) {
+            for (const n of [0, 513, 32769, 262145, 1048576]) {
+                for (const strict of [false, true]) {
+                    for (const average of [false, true]) {
+                        const iters = args.includes("--smoke") ? 2 : 50;
+                        console.log(`reduction n=${n} strict=${strict} average=${average} ms=${timeReduction(g, n, strict, average, iters)}`);
+                    }
+                }
+            }
+            return 0;
+        }
+        if (args.includes("--chains")) {
+            const dtype = args.includes("--bf16") ? TensorCore.BF16 : args.includes("--f16") ? TensorCore.F16 : TensorCore.F32;
+            for (const shape of [[1, 32], [17, 257], [4096, 256]]) {
+                for (const mode of range(0, 3)) {
+                    const iters = args.includes("--smoke") ? 20 : shape[0] < 4096 ? 2000 : 100;
+                    console.log(`chain dtype=${dtype} rows=${shape[0]} columns=${shape[1]} mode=${mode} ms=${timeChain(g, shape[0], shape[1], mode, dtype, iters)}`);
+                }
+            }
+            return 0;
+        }
+        if (args.includes("--sums")) {
+            for (const n of [32, 4097, 1048576]) {
+                const iters = args.includes("--smoke") ? 2 : n < 1048576 ? 200 : 10;
+                console.log(`sum dtype=1 n=${n} ms=${timeSum<f64>(g, n, iters)}`);
+                console.log(`sum dtype=3 n=${n} ms=${timeSum<i64>(g, n, iters)}`);
+            }
+            return 0;
+        }
+        if (args.includes("--casts")) {
+            for (const n of [32, 4096, 1048576]) {
+                for (const dtype of [TensorCore.F16, TensorCore.BF16, TensorCore.FP8]) {
+                    const iters = args.includes("--smoke") ? 20 : n < 1048576 ? 2000 : 100;
+                    console.log(`cast n=${n} from=0 to=${dtype} ms=${timeCast(g, n, TensorCore.F32, dtype, iters)}`);
+                    console.log(`cast n=${n} from=${dtype} to=0 ms=${timeCast(g, n, dtype, TensorCore.F32, iters)}`);
+                }
+            }
+            return 0;
+        }
+        if (args.includes("--typed")) {
+            for (const s of [[2, 3, 2, 2000], [1, 64, 64, 2000], [32, 64, 64, 500], [64, 256, 64, 100]]) {
+                const iters = args.includes("--smoke") ? 100 : s[3];
+                console.log(`tensor f64 m=${s[0]} k=${s[1]} n=${s[2]} ms=${timeTyped<f64>(g, s[0], s[1], s[2], iters)}`);
+                console.log(`tensor i64 m=${s[0]} k=${s[1]} n=${s[2]} ms=${timeTyped<i64>(g, s[0], s[1], s[2], iters)}`);
+            }
+            return 0;
+        }
+        if (args.includes("--plans")) {
+            for (const q of range(0, 10)) { console.log(`plan ${q} ms=${timeShape(g, 2048, 4096, 4096, 20, true, q)}`); }
+            for (const q of range(0, 4)) {
+                console.log(`row plan ${q} ms=${timeShape(g, 1, 4096, 4096, 2000, true, q)}`);
+            }
+            return 0;
+        }
+        let shapes: Vec<Vec<i64>> = [
+            [2048, 4096, 4096, 200], [2048, 4096, 11008, 200], [16, 4096, 11008, 5000], [1, 2048, 2048, 20000], [1, 4096, 4096, 20000],
+            [1, 8192, 8192, 5000]
+        ];
+        if (args.includes("--few")) { shapes = [[1, 4096, 4096, 5000], [2, 4096, 4096, 5000],
+            [3, 4096, 4096, 5000], [4, 4096, 4096, 5000]]; }
+        const transpose = args.includes("--transposed");
+        const dtype = args.includes("--f16") ? TensorCore.F16 : TensorCore.BF16;
+        if (transpose && !args.includes("--tensor")) { console.log("--transposed requires --tensor"); return 2; }
+        for (const s of shapes) {
+            if (args.includes("--rows") && s[0] !== 1) { continue; }
+            const iters = args.includes("--smoke") ? (s[0] <= 4 ? 100 : 2) : s[3];
+            const mma = timeShape(g, s[0], s[1], s[2], iters, false, -1, transpose, dtype);
+            if (args.includes("--tensor")) {
+                console.log(`tensor dtype=${dtype} m=${s[0]} k=${s[1]} n=${s[2]} transposed=${transpose} ms=${mma}`);
+                continue;
+            }
+            const tile = timeShape(g, s[0], s[1], s[2], args.includes("--smoke") ? iters : iters / 10, true, -1, false, dtype);
+            console.log(`vok dtype=${dtype} m=${s[0]} k=${s[1]} n=${s[2]} ms=${mma} tile_ms=${tile}`);
+        }
+        return 0;
+    }
+}

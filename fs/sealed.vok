@@ -1,0 +1,243 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A Disk whose files are sealed (AES-256-GCM) on another Disk: what holds the inner files (a bucket of another provider,
+// a lent disk) holds no plaintext byte and cannot change, swap, cut or extend a file unseen. A file is a header, MAGIC
+// and a random 16-byte salt, then blocks of BLOCK plaintext bytes, each sealed with the file key (HMAC of the disk key
+// and the salt) under the nonce of its index, with the path, the index and whether it is the last block as associated
+// data; an empty file is one empty last block. A read opens only the blocks it touches. A write open holds the
+// plaintext in memory (at most WRITE_LIMIT bytes) and seals it whole at sync or close with a new salt, so no key and
+// nonce pair seals twice; replaceRange seals as the inner disk reads, one block at a time.
+import {
+    IoError, osError, READ, WRITE, CREATE, TRUNCATE, NOT_FOUND, IO_FAILURE, INVALID_ARGUMENT, CORRUPT_DATA
+} from "vok/system";
+import * as Crypto from "vok/crypto";
+import * as Task from "vok/task";
+import {writeU64BE} from "vok/text";
+import {
+    Disk, File, Entries, readParts, heldOpen, Keeper, WRITE_LIMIT, TOO_BIG, copyLink
+} from "@vok/storage/disk";
+
+/** The plaintext bytes of one sealed block. */
+export const BLOCK: i64 = 65536;
+const MAGIC = b"GIZSEAL1";
+const SALT: i64 = 16;
+const HEADER: i64 = 24;
+const TAG: i64 = 16;
+
+/** INNER's files sealed with KEY (32 bytes or more; the disk key is derived from it). Its write opens flush through
+ * FLUSHES, served by a task of the World that made it (flushing). */
+export type Sealed = { inner: Disk; key: bytes; flushes: Task.Channel<Flush>; };
+/** The plaintext of a write open to seal at PATH; DONE answers 0 or the IoError code. */
+type Flush = { path: string; plain: bytes; done: Task.Channel<i64>; };
+export function sealedDisk(inner: Disk, key: bytes): Sealed throws string {
+    if (key.length < 32) { throw "a sealed disk needs a key of 32 bytes or more"; }
+    const disk: Sealed = {
+        inner, key: Crypto.hmacSha256(key, b"gizfs sealed disk 1"), flushes: Task.crossing<Flush>(16) // rename: keep
+    };
+    Task.spawn(() => { flushing(disk); return 0; });
+    return disk;
+}
+/** Ends the task that flushes the write opens of SELF; a write open's later sync gives IO_FAILURE. */
+export function Sealed.dispose(self: Sealed): void { Task.close(self.flushes); }
+// A write open's sync seals through this task, not by a call of the inner disk: File.close of a write open reached each
+// Disk's write, whose Refs a Task.thread that holds a Disk must not reach (Table.analyzeAside's image, E_EFFECT).
+function flushing(disk: Sealed): void {
+    while (true) {
+        const flush = Task.receive(disk.flushes);
+        if (flush !== undefined) {
+            let code: i64 = 0;
+            try { disk.replaceFile(flush.path, flush.plain); } catch (error) { code = error.code; }
+            Task.send(flush.done, code);
+        } else { return; }
+    }
+}
+/** The plaintext size of a sealed file of SIZE bytes, or -1 when no sealed file has that size. */
+export function plainSize(size: i64): i64 {
+    if (size < HEADER + TAG) { return -1; }
+    const body = size - HEADER; const blocks = (body + BLOCK + TAG - 1) / (BLOCK + TAG);
+    const plain = body - blocks * TAG;
+    if (plain < 0 || (plain > 0 && (plain + BLOCK - 1) / BLOCK !== blocks)) { return -1; }
+    return plain;
+}
+function blocksOf(plain: i64): i64 { if (plain === 0) { return 1; } return (plain + BLOCK - 1) / BLOCK; }
+
+type CachedBlock = { index: i64; data: bytes; };
+type Reader = {
+    disk: Sealed;
+    path: string;
+    inner: File;
+    fileKey: bytes;
+    size: i64;
+    cached: Task.Cell<CachedBlock>;
+};
+/** The sealed bytes of LENGTH plaintext bytes of SOURCE from START, made as the inner disk reads them. */
+type Sealing = { disk: Sealed; path: string; source: File; start: i64; length: i64; salt: bytes; fileKey: bytes; };
+
+function Sealed.fileKey(self: Sealed, salt: bytes): bytes { return Crypto.hmacSha256(self.key, salt); }
+function nonce(index: i64): bytes { let out: bytes = new Array(4).fill(0u); writeU64BE(out, u64(index)); return out; }
+function aad(path: string, index: i64, last: bool): bytes {
+    let out = utf8(path); out.push(0u); writeU64BE(out, u64(index)); if (last) { out.push(1u); } else { out.push(0u); }
+    return out;
+}
+function seal(fileKey: bytes, path: string, index: i64, last: bool, plain: bytes): bytes {
+    return Crypto.aes256GcmSeal(fileKey, nonce(index), plain, aad(path, index, last));
+}
+/** The whole sealed file of PLAIN under a new salt. */
+function Sealed.sealed(self: Sealed, path: string, plain: bytes): bytes throws IoError {
+    const salt = Crypto.randomBytes(SALT);
+    const fileKey = self.fileKey(salt); const blocks = blocksOf(plain.length);
+    let out = MAGIC + salt;
+    for (const i of range(0, blocks)) {
+        let end = (i + 1) * BLOCK; if (end > plain.length) { end = plain.length; }
+        out += seal(fileKey, path, i, i === blocks - 1, plain.slice(i * BLOCK, end));
+    }
+    return out;
+}
+function Sealed.reader(self: Sealed, path: string): Reader throws IoError {
+    const inner = self.inner.open(path, READ);
+    try { return self.headed(path, inner); } catch (error) { inner.dispose(); throw error; }
+}
+function Sealed.headed(self: Sealed, path: string, inner: File): Reader throws IoError {
+    const size = plainSize(inner.size());
+    if (size < 0) { throw osError(CORRUPT_DATA); }
+    const header = inner.readExact(0, HEADER);
+    if (header.slice(0, MAGIC.length) !== MAGIC) { throw osError(CORRUPT_DATA); }
+    const fileKey = self.fileKey(header.slice(MAGIC.length, HEADER));
+    return { disk: self, path, inner, fileKey, size, cached: Task.lasting<CachedBlock>({ index: -1, data: b"" }) };
+}
+
+export function Sealed.list(self: Sealed, path: string): Vec<string> throws IoError { return self.inner.list(path); }
+export function Sealed.entries(self: Sealed, path: string): Entries throws IoError {
+    return self.inner.entries(path);
+}
+/** A read open checks the header; a write open (WRITE) holds the plaintext until its sync or close. */
+export function Sealed.open(self: Sealed, path: string, mode: i64): File throws IoError {
+    if ((mode & WRITE) === 0) { const reader = self.reader(path); return reader; }
+    let base: Option<File> = undefined;
+    if ((mode & TRUNCATE) === 0) {
+        let found: Option<Reader> = undefined;
+        try { found = self.reader(path); } catch (error) {
+            if (error.code !== NOT_FOUND || (mode & CREATE) === 0) { throw error; }
+        }
+        if (found !== undefined) {
+            if (found.size > WRITE_LIMIT) { found.dispose(); throw osError(TOO_BIG); }
+            base = found;
+        }
+    }
+    else if ((mode & CREATE) === 0) { self.inner.open(path, READ).dispose(); }
+    const disk: Keeper = self; return heldOpen(disk, path, base);
+}
+/** The plaintext of a write open sealed whole under a new salt and replaced by the flushing task. */
+export function Sealed.keep(self: Sealed, path: string, data: bytes): bool throws IoError {
+    const done = Task.crossing<i64>(1);
+    if (!Task.send(self.flushes, { path, plain: data, done })) { throw osError(IO_FAILURE); }
+    let code = IO_FAILURE; const answer = Task.receive(done);
+    if (answer !== undefined) { code = answer; }
+    Task.close(done);
+    if (code !== 0) { throw osError(code); }
+    return true;
+}
+export function Sealed.readFile(self: Sealed, path: string): bytes throws IoError {
+    const reader = self.reader(path);
+    try { return reader.readAt(0, reader.size); } finally { reader.dispose(); }
+}
+export function Sealed.replaceFile(self: Sealed, path: string, data: bytes): i64 throws IoError {
+    void self.inner.replaceFile(path, self.sealed(path, data));
+    return data.length;
+}
+/** LENGTH bytes of SOURCE from START, sealed block by block as the inner disk reads them (WINDOWBYTES is its). */
+export function Sealed.replaceRange(
+    self: Sealed, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    if (start < 0 || length < 0) { throw osError(INVALID_ARGUMENT); }
+    const salt = Crypto.randomBytes(SALT);
+    const sealing: Sealing = {
+        disk: self, path: path, source: source, start: start, length: length, salt: salt, fileKey: self.fileKey(salt)
+    };
+    const file: File = sealing;
+    const total = HEADER + length + blocksOf(length) * TAG;
+    void self.inner.replaceRange(path, file, 0, total, windowBytes);
+    return length;
+}
+export function Sealed.remove(self: Sealed, path: string): bool throws IoError { return self.inner.remove(path); }
+/** A copy, sealed again: a sealed block names its path. */
+export function Sealed.link(self: Sealed, from: string, to: string): bool throws IoError {
+    const disk: Disk = self; return copyLink(disk, from, to);
+}
+export function Sealed.sync(self: Sealed): bool throws IoError { return self.inner.sync(); }
+
+/** The plaintext of block INDEX, checked; the last one read is kept atomically in one Cell, so concurrent reads never tear. */
+function Reader.block(self: Reader, index: i64): bytes throws IoError {
+    const hit = self.cached.load();
+    if (hit.index === index) { return hit.data; }
+    const blocks = blocksOf(self.size); const at = HEADER + index * (BLOCK + TAG);
+    let plain = BLOCK; if (index === blocks - 1) { plain = self.size - index * BLOCK; }
+    const sealed = self.inner.readExact(at, plain + TAG);
+    const data = Crypto.aes256GcmOpen(self.fileKey, nonce(index), sealed, aad(self.path, index, index === blocks - 1));
+    if (data === undefined) {
+        throw osError(CORRUPT_DATA);
+    } else {
+        self.cached.store({ index, data });
+        return data;
+    }
+}
+function Reader.readAt(self: Reader, offset: i64, count: i64): bytes throws IoError {
+    if (offset < 0 || count < 0) { throw osError(INVALID_ARGUMENT); }
+    let end = self.size; if (count < end - offset) { end = offset + count; }
+    let out = b""; let at = offset;
+    while (at < end) {
+        const index = at / BLOCK; const data = self.block(index);
+        const from = at - index * BLOCK;
+        let to = data.length;
+        if (end - index * BLOCK < to) { to = end - index * BLOCK; }
+        out += data.slice(from, to); at = index * BLOCK + to;
+    }
+    return out;
+}
+function Reader.readMany(self: Reader, parts: Vec<i64>): bytes throws IoError {
+    return readParts(self, parts);
+}
+function Reader.writeAt(self: Reader, offset: i64, data: bytes): i64 throws IoError {
+    throw osError(INVALID_ARGUMENT);
+}
+function Reader.truncate(self: Reader, length: i64): i64 throws IoError { throw osError(INVALID_ARGUMENT); }
+function Reader.sync(self: Reader): bool throws IoError { return true; }
+function Reader.size(self: Reader): i64 throws IoError { return self.size; }
+function Reader.dispose(self: Reader): bool { self.cached.dispose(); return self.inner.dispose(); }
+function Reader.last(self: Reader): bool { return self.inner.last(); }
+
+/** The sealed bytes from OFFSET: the header, then each block that the range touches, sealed from the source. */
+function Sealing.readAt(self: Sealing, offset: i64, count: i64): bytes throws IoError {
+    const header = MAGIC + self.salt; const blocks = blocksOf(self.length);
+    const total = HEADER + self.length + blocks * TAG;
+    let end = total; if (count < end - offset) { end = offset + count; }
+    let out = b""; let at = offset;
+    while (at < end) {
+        if (at < HEADER) {
+            let to = HEADER; if (end < to) { to = end; }
+            out += header.slice(at, to); at = to; continue;
+        }
+        const index = (at - HEADER) / (BLOCK + TAG); const begin = HEADER + index * (BLOCK + TAG);
+        let plain = BLOCK; if (index === blocks - 1) { plain = self.length - index * BLOCK; }
+        const data = self.source.readExact(self.start + index * BLOCK, plain);
+        const sealed = seal(self.fileKey, self.path, index, index === blocks - 1, data);
+        let to = sealed.length; if (end - begin < to) { to = end - begin; }
+        out += sealed.slice(at - begin, to); at = begin + to;
+    }
+    return out;
+}
+function Sealing.readMany(self: Sealing, parts: Vec<i64>): bytes throws IoError {
+    let out = b""; let i: i64 = 0;
+    while (i + 1 < parts.length) { out += self.readAt(parts[i], parts[i + 1]); i += 2; }
+    return out;
+}
+function Sealing.writeAt(self: Sealing, offset: i64, data: bytes): i64 throws IoError {
+    throw osError(INVALID_ARGUMENT);
+}
+function Sealing.truncate(self: Sealing, length: i64): i64 throws IoError { throw osError(INVALID_ARGUMENT); }
+function Sealing.sync(self: Sealing): bool throws IoError { return true; }
+function Sealing.size(self: Sealing): i64 throws IoError { return HEADER + self.length + blocksOf(self.length) * TAG; }
+function Sealing.dispose(self: Sealing): bool { return true; }
+// The source is its caller's, which keeps it or not.
+function Sealing.last(self: Sealing): bool { return true; }

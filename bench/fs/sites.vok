@@ -1,0 +1,245 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The site drill (gate P4): three nodes in three sites (s1, s2, s3), real processes, and a client of one site that
+// creates files without a pause. It prints, in seconds and counts:
+// - move: the writing site's node leads (the leader hands the range toward the site that writes most, after
+//   HOME_STAY_MS: about 5 minutes);
+// - loss: the writing site's node is killed (its whole site); the time to the next acknowledged write (failover), and
+//   the acknowledged writes that a lookup does not find (must be 0);
+// - restore: a backup into a folder (Client.backupTo), more writes, then three new nodes restored from it: the time
+//   until the restored range answers, the writes after the cut it lacks (the RPO of a backup is its age) and the
+//   acknowledged writes before the cut it lacks (must be 0).
+// Run it detached: it takes 6 to 8 minutes. `bin/vok bench/fs/sites.vok [WRITE_MS [MOVE]]` (WRITE_MS: 20).
+import {Child, Listener} from "vok/system";
+import * as Task from "vok/task";
+import * as Harness from "@vok/tools/harness";
+import * as Protocol from "../../fs/protocol.vok";
+import * as Volume from "../../fs/volume.vok";
+import * as Store from "../../storage/store.vok";
+import {start, spawnNode, stop, ready} from "../../tools/fs/fixture.vok";
+
+const MASTER = "site-drill-master-key-0123456789012345678901";
+const RESTORED_HISTORY = "storage-site-drill-restored-1";
+// A restored range is a new range: its own master key (the server refuses the source one).
+const FRESH = "site-drill-restored-key-012345678901234567890";
+const MOVE_LIMIT_MS: i64 = 480000;
+
+/** What the writer of the drill acknowledged: the names, each after its commit, and when the first after KILLED was. */
+type Writer = {
+    stop: Task.Atomic; killed: Task.Atomic; firstAfter: Task.Atomic; count: Task.Atomic; errors: Task.Atomic;
+};
+
+function seconds(ms: i64): string { return `${ms / 1000}.${(ms % 1000) / 100}`; }
+
+/** Creates w0, w1, … in the root until W.stop, PAUSE ms apart: the names it acknowledged. */
+function writing(client: Volume.Client, w: Writer, pause: i64): Vec<string> {
+    let acked: Vec<string> = [];
+    let session = client.openSession("site-drill-writer", 86400000)!;
+    let i: i64 = 0;
+    let failures: i64 = 0;
+    while (w.stop.load() === 0) {
+        const name = `w${i}`; i += 1;
+        try {
+            const outcome = session.change({ kind: "create", parent: 1, name, of: "file", mode: 420, target: "" });
+            if (outcome.error === 0) {
+                acked.push(name); w.count.fetchAdd(1); failures = 0;
+                const killed = w.killed.load();
+                if (killed > 0 && w.firstAfter.load() === 0) { w.firstAfter.store(Task.now()); }
+            } else { w.errors.fetchAdd(1); }
+        } catch {
+            w.errors.fetchAdd(1); failures += 1;
+            // A session whose node went away is opened again at the new leader.
+            if (failures % 25 === 0) {
+                session = client.openSession(`site-drill-writer-${i}`, 86400000).valueOr(session);
+            }
+        }
+        Task.sleep(pause);
+    }
+    try { session.dispose(); } catch {}
+    return acked;
+}
+
+/** The names of NAMES that the range of CLIENT does not have. */
+function missing(client: Volume.Client, names: Vec<string>): i64 {
+    const session = client.openSession("site-drill-check", 86400000)!;
+    let lost: i64 = 0;
+    for (const name of names) { try { client.lookup(session.token, 1, name); } catch { lost += 1; } }
+    try { session.dispose(); } catch {}
+    return lost;
+}
+
+/** Three listeners on free ports of 127.0.0.1, and the descriptor of nodes 1 to 3 on them, node N in site sN. */
+function three(): Vec<Listener> {
+    let out: Vec<Listener> = [];
+    for (const i of range(0, 3)) { out.push(sys.listen("127.0.0.1", 0)!); }
+    return out;
+}
+function nodesOf(listeners: Vec<Listener>): string {
+    let nodes = "";
+    for (const i of range(0, 3)) {
+        nodes += `${i > 0 ? ";" : ""}${i + 1},127.0.0.1,${listeners[i].port()},p${i + 1},s${i + 1},1`;
+    }
+    return nodes;
+}
+function pattern(size: i64): bytes {
+    let out: bytes = new Array(size).fill(0u);
+    for (const i of range(0, size)) { out[i] = u64((i * 131 + i / 4096) % 251); }
+    return out;
+}
+/** Writes DATA to the file "payload" of the root of CLIENT's range. */
+function putFile(client: Volume.Client, data: bytes): string {
+    const session = client.openSession("site-drill-payload", 86400000)!;
+    const made = session.change({ kind: "create", parent: 1, name: "payload", of: "file", mode: 420, target: "" })!;
+    const opened = session.change({ kind: "open", inode: made.value, read: true, write: true, append: false })!;
+    const proofs = client.upload(data)!;
+    const blob = Store.identity("cluster-tenant", data)!;
+    session.change({ kind: "write", handle: opened.value, offset: 0, blob, proof: proofs })!;
+    session.change({ kind: "close", handle: opened.value })!;
+    try { session.dispose(); } catch {}
+    return "payload";
+}
+/** The bytes of file NAME of the root of CLIENT's range, or "" when it cannot be read. */
+function getFile(client: Volume.Client, name: string, size: i64): bytes {
+    const session = client.openSession("site-drill-read", 86400000)!;
+    let out = b"";
+    try {
+        const inode = client.lookup(session.token, 1, name);
+        const opened = session.change({ kind: "open", inode: inode.id, read: true, write: false, append: false });
+        out = client.read(session.token, opened.value, 0, size).valueOr(out);
+        try { session.change({ kind: "close", handle: opened.value }); } catch {}
+    } catch { /* not read: out stays as it was */ }
+    try { session.dispose(); } catch {}
+    return out;
+}
+function leaderOf(client: Volume.Client): i64 {
+    try { const s = client.status(); return s.role === 2 ? s.node : 0; } catch { return 0; }
+}
+
+export function main(): void {
+    const pause = Harness.argument(0, 20);
+    // MOVE 0 skips the wait for the leader to move (a quick run of the loss and the restore).
+    const waiting = Harness.argument(1, 1) === 1;
+    const scratch = Harness.scratch();
+    const program = `${scratch.path}/storage-server`;
+    const built = Harness.vok(["build", "--release", "tools/storage/main.vok", "-o", program]);
+    if (built.code !== 0) { console.log(`server build failed: ${built.out}${built.err}`); return; }
+    const dirs = [sys.temporaryDir()!, sys.temporaryDir()!, sys.temporaryDir()!];
+    const listeners = three(); const nodes = nodesOf(listeners);
+    let children: Vec<Child> = [];
+    for (const i of range(0, 3)) {
+        children.push(start(program, dirs[i].temporaryPath()!, i + 1, listeners[i], nodes, MASTER));
+    }
+    for (const l of listeners) { l.dispose(); }
+    const endpoints = Protocol.endpoints(nodes)!;
+    const key = Protocol.clientKey(utf8(MASTER), "cluster-tenant", 0, 0);
+    const client = new Volume.Client(endpoints, key, "cluster-tenant", 0, 0)!;
+    ready(client);
+    const first = leaderOf(client);
+    // The writing site is one the leader is not in, so the range has to move to it.
+    const home = first === 2 ? 3 : 2;
+    console.log(`sites: leader node ${first} (s${first}); clients of s${home} write every ${pause} ms`);
+    // A file with bytes, so the backup holds a blob: it is read back from the restored range.
+    const payload = pattern(524288);
+    const payloadName = putFile(client, payload);
+    const near = client.inSite(`s${home}`);
+    const w: Writer = {
+        stop: Task.atomic(0),
+        killed: Task.atomic(0),
+        firstAfter: Task.atomic(0),
+        count: Task.atomic(0),
+        errors: Task.atomic(0)
+    };
+    const begun = Task.now();
+    const writer = Task.spawn((): Vec<string> => { return writing(near, w, pause); });
+    let moved: i64 = -1;
+    if (!waiting) { moved = 0; }
+    while (waiting && Task.now() - begun < MOVE_LIMIT_MS) {
+        Task.sleep(2000);
+        if (leaderOf(client) === home) { moved = Task.now() - begun; break; }
+    }
+    if (!waiting) { console.log("move: skipped (MOVE 0)"); }
+    else if (moved < 0) {
+        const limit = seconds(MOVE_LIMIT_MS);
+        console.log(`move: FAIL the leader did not move to s${home} in ${limit} s (${w.count.load()} writes)`);
+    } else {
+        console.log(
+            `move: the leader moved to s${home} after ${seconds(moved)} s (${w.count.load()} writes acknowledged)`
+        );
+    }
+    // The whole writing site goes: its one node is killed while its clients write. The clock starts when the process
+    // is gone, so a write that the dying leader acknowledged does not count as the failover.
+    stop(children[home - 1]);
+    const killedAt = Task.now();
+    w.killed.store(killedAt);
+    const lossBegun = killedAt;
+    while (w.firstAfter.load() === 0 && Task.now() - lossBegun < 60000) { Task.sleep(50); }
+    const failover = w.firstAfter.load() === 0 ? -1 : w.firstAfter.load() - killedAt;
+    Task.sleep(5000);
+    // The backup cut, then writes after it.
+    const cutCount = w.count.load();
+    const backup = sys.temporaryDir()!;
+    const backupBegun = Task.now();
+    let copied = -1; let backupError = "";
+    try { copied = client.backupTo("site-drill", backup); } catch (e) { backupError = e; }
+    const backupMs = Task.now() - backupBegun;
+    Task.sleep(5000);
+    w.stop.store(1);
+    const acked = Task.join(writer)!;
+    const lost = missing(client, acked);
+    const leaderAfter = leaderOf(client);
+    if (failover < 0) { console.log(`loss: FAIL no write was acknowledged in 60 s after s${home} went`); }
+    else {
+        console.log(
+            `loss: s${home} killed; next acknowledged write after ${failover} ms at leader node ${leaderAfter}; `
+                + `${acked.length} acknowledged, ${lost} lost, ${w.errors.load()} refused or failed`
+        );
+    }
+    let restoredOk = false;
+    if (backupError !== "") { console.log(`restore: FAIL backup: ${backupError}`); } else {
+        const count = copied;
+        const restoreBegun = Task.now();
+        const rdirs = [sys.temporaryDir()!, sys.temporaryDir()!, sys.temporaryDir()!];
+        const rls = three(); const restoredNodes = nodesOf(rls);
+        const manifest = backup.readFile("MANIFEST")!;
+        let restored: Vec<Child> = [];
+        for (const i of range(0, 3)) {
+            const dir = rdirs[i];
+            dir.replaceFile("RESTORE", manifest)!;
+            dir.makeDirectories("bytes")!;
+            for (const named of Volume.backupBlobs(manifest)!) {
+                const name = Store.fileName(named);
+                dir.writeFile(`bytes/${name}`, backup.readFile(name)!)!;
+            }
+            restored.push(spawnNode(
+                program, dir.temporaryPath()!, i + 1, rls[i], restoredNodes, "2", "2",
+                [
+                    `VOK_STORAGE_KEY=${FRESH}`, `VOK_STORAGE_HISTORY=${RESTORED_HISTORY}`,
+                    `VOK_STORAGE_RESTORE_KEY=${MASTER}`
+                ]
+            ));
+        }
+        for (const l of rls) { l.dispose(); }
+        const restoredEndpoints = Protocol.endpoints(restoredNodes)!;
+        const freshKey = Protocol.clientKey(utf8(FRESH), "cluster-tenant", 0, 0);
+        const again = new Volume.Client(restoredEndpoints, freshKey, "cluster-tenant", 0, 0)!;
+        ready(again);
+        const restoreMs = Task.now() - restoreBegun;
+        const before = acked.slice(0, cutCount);
+        const after = acked.slice(cutCount, acked.length);
+        const lostBefore = missing(again, before);
+        const absentAfter = missing(again, after);
+        const bytesKept = getFile(again, payloadName, payload.length) === payload;
+        console.log(
+            `restore: backup of ${count} blobs in ${backupMs} ms; `
+                + `three new nodes answered after ${seconds(restoreMs)} s; `
+                + `${before.length} writes before the cut, ${lostBefore} lost; ${after.length - absentAfter} of `
+                + `${after.length} writes after the cut present (RPO: the backup's age); `
+                + `the file's bytes ${bytesKept ? "read back" : "LOST"}`
+        );
+        for (const child of restored) { stop(child); }
+        restoredOk = lostBefore === 0 && bytesKept;
+    }
+    for (const i of range(0, 3)) { if (i !== home - 1) { stop(children[i]); } }
+    console.log(`sites: ${(lost === 0 && failover >= 0 && moved >= 0 && restoredOk) ? "PASS" : "FAIL"}`);
+}

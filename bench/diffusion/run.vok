@@ -1,0 +1,907 @@
+#!/usr/bin/env vok
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vok bench/diffusion/run.vok COMMAND ...: @vok/ai/models/h3 on a real MiniMax H3 checkpoint.
+//   check WEIGHTS [ROWS [REF]]  block 0 on the GPU against the host on ROWS rows (64 by default), both against REF
+//                               (raw f32 rows of another implementation on the same inputs) when given
+//   speed WEIGHTS [ROWS [RUNS]] the GPU time of block 0 on ROWS rows (12800 by default: 480p, 124 frames), then by kernel
+//   attention [ROWS [RUNS]]     H3's attention alone on ROWS rows of noise (58000 by default: 480p, 481 frames), then by kernel
+//   velocity MODEL LORA OUT [REF] one pass of the whole model (with the LoRA unless "-") on a request of 2730 video
+//                               rows at the second sigma of 6 steps; the video then audio velocities as raw f32 in OUT, against REF
+//   decode VAE FRAMES H W OUT [REF] H3's VAE decoder on fixed noise latents [24, FRAMES, H, W]; the pixels as raw f32
+//                               [3, frames, 16 H, 16 W] in OUT, against REF
+//   psnr A B [PARTS]            the PSNR of the RGB bytes of file B against A (sample's OUT.rgb), over all and in the
+//                               worst of PARTS equal parts (frames), and the largest error
+//   sample MODEL LORA VAE TE PROMPT FRAMES HEIGHT WIDTH OUT [AVAE]  text to video as WanGP makes it: PROMPT's
+//                               conditioning from the shared H3 text encoder TE (HOST:PORT; kept in OUT.text), 6 Euler
+//                               steps at shift 12 from torch's noise of seed 42 (--seed=N), then the video decoded:
+//                               OUT.rgb holds its frames (RGB bytes), OUT.latents the video then audio latent rows
+//                               (f32). With AVAE, OUT.wav holds the audio decoded.
+//                               --passes=A:B runs passes A to B - 1 only, from OUT.latents when A > 0; 6:6 decodes
+//                               OUT.latents alone; --cache=LIMIT turns the step cache on
+//   audio AVAE FRAMES OUT [REF] H3's audio VAE decoder (AVAE: its .safetensors file) on fixed noise rows [2 FRAMES, 32];
+//                               the waveforms as raw f32 [2, FRAMES x 800] in OUT, against REF
+//   text-convert FROM TO        H3's text encoder (FROM: DeepBeepMeep's Qwen3-VL-32B-Instruct folder) to folder TO
+//                               (H3Text.convertH3Text)
+//   text FOLDER PROMPT OUT [REF [PICTURE W H]]  PROMPT's conditioning by the text encoder in FOLDER, after the picture
+//                               PICTURE (RGB bytes, W x H) when given, into OUT as sample keeps it; against REF (such a
+//                               file of another encoder: "-" for none)
+//   text-shared TE PROMPT OUT [PICTURE W H]  PROMPT's conditioning from the shared text encoder TE (HOST:PORT), after
+//                               the picture when given, into OUT as text keeps it
+//   text-reference FROM PROMPT OUT [REF...]  the text encoder from the BF16 source FROM in f32 rows on the GPU (its oracle);
+//                               OUT as text keeps it, against each REF
+// MODEL is a transformer folder or one .safetensors file (production's W4 checkpoint); WEIGHTS one of these holding
+// blocks.0 and rope.inv_freq. --int8 quantizes a BF16 block (Block.quantized); --exact keeps attention BF16
+// (Sequence.exact); --map=FILE is the AdaLN map of a pruned checkpoint's LoRA (H3Dit.load).
+import * as WavFile from "vok/wav";
+import {textKey} from "@vok/ai/host";
+import * as Json from "vok/json";
+import {parseI64, parseF64, packF32s, unpackF32s} from "vok/text";
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "@vok/ai/tensor/core";
+import * as TensorLazy from "@vok/ai/tensor/lazy";
+import * as TensorRandom from "@vok/ai/tensor/random";
+import * as Attention from "@vok/ai/netops/attention";
+import {Tensor} from "@vok/ai/tensor/core";
+import * as Tok from "@vok/ai/tokenizer";
+import * as G from "@vok/hw/gpu";
+import {Gpu, loadTunings, saveTunings} from "@vok/hw/gpu";
+import * as H3Gen from "@vok/ai/models/h3/generate";
+import * as H3Text from "@vok/ai/models/h3/text";
+import * as Text from "@vok/ai/llm/conditioning";
+import * as H3Dit from "@vok/ai/models/h3/transformer";
+import * as H3Vae from "@vok/ai/models/h3/vae";
+import * as Vae from "@vok/ai/parts/vae";
+import * as AudioParts from "@vok/ai/parts/audio";
+import * as Steps from "@vok/ai/parts/steps";
+import * as Dit from "@vok/ai/parts/dit";
+import * as Loras from "@vok/ai/lora";
+import * as Flow from "@vok/ai/parts/flow";
+import * as H from "@vok/ai/models/h3/worker";
+import * as J from "@vok/ai/tasks/enhance";
+import * as VideoDecode from "@vok/ai/video/decode";
+import {mt19937} from "vok/random";
+import * as Img from "vok/image";
+import * as Enhance from "@vok/ai/video/enhance";
+import {noise} from "vok/test";
+import * as Weights from "@vok/ai/weights";
+
+function number(args: Vec<string>, at: i64, otherwise: i64): i64 {
+    return at < args.length ? parseI64(args[at]).valueOr(otherwise) : otherwise;
+}
+/** H3's transformer (config.json defaults). */
+function h3(): Dit.Arch {
+    return H3Dit.archOf(
+        Json.parse("{\"_class_name\": \"MiniMaxH3DiTModel\", \"patch_size\": [1, 2, 2]}")!
+    )!;
+}
+function named(weights: string): Map<string, Stored> {
+    if (weights.endsWith(".safetensors")) {
+        let m = new Map<string, Stored>();
+        for (const s of Safetensors.storedIn(weights)!) { m.set(s.name, s); }
+        return m;
+    }
+    return Safetensors.byName(Safetensors.storedTensors(weights)!);
+}
+/** Text rows, then audio rows, then video rows of a 15 x 26 latent grid, as H3 packs them; modulation rows 1, 2, 0. */
+function layout(n: i64): Vec<Vec<f64>> {
+    let p: Vec<f64> = []; let m: Vec<f64> = [];
+    const text = n / 40; const audio = n / 30;
+    for (const r of range(0, n)) {
+        if (r < text) { p.push(f64(r)); p.push(0.0); p.push(0.0); m.push(1.0); }
+        else if (r < text + audio) {
+            p.push(f64(text + (r - text) % (audio / 2)));
+            p.push(0.0);
+            p.push(r - text < audio / 2 ? 2.4 : 29.6);
+            m.push(2.0);
+        }
+        else {
+            const v = r - text - audio;
+            p.push(f64(text) + f64(v / 390) * 5.0 / 3.0 * 4.0);
+            p.push(f64((v % 390) / 26) * 1.6 + 4.0);
+            p.push(f64(v % 26) * 1.2 + 1.0);
+            m.push(0.0);
+        }
+    }
+    return [p, m];
+}
+function sequenceOf(w: Map<string, Stored>, n: i64, gpu: Option<Gpu>): Dit.Sequence {
+    const l = layout(n);
+    let map: Vec<i64> = []; for (const x of l[1]) { map.push(i64(x)); }
+    const inv = w.get("rope.inv_freq")!;
+    return Dit.sequence(l[0], map, inv.read(0, inv.count())!, gpu);
+}
+function modulation(hidden: i64, gpu: Option<Gpu>): Dit.Modulation {
+    const at = (seed: i64, scale: f64): Tensor => {
+        const t = TensorCore.fromData([3, hidden], noise(3 * hidden, seed, scale));
+        const g = gpu;
+        if (g !== undefined) { return t.on(g); } else { return t; }
+    };
+    return { attn: [at(1, 0.2), at(2, 0.2), at(3, 0.5)], mlp: [at(4, 0.2), at(5, 0.2), at(6, 0.5)] };
+}
+function compared(a: Vec<f32>, b: Vec<f32>): string {
+    let top = 0.0; let diff = 0.0; let worst = 0.0; let at: i64 = 0; let largest = 0.0;
+    for (let i: i64 = 0; i < a.length; i++) {
+        const d = f64(a[i]) - f64(b[i]);
+        top += f64(b[i]) * f64(b[i]); diff += d * d; if (d * d > worst) { worst = d * d; at = i; }
+        if (f64(b[i]) * f64(b[i]) > largest) { largest = f64(b[i]) * f64(b[i]); }
+    }
+    return `rel rms ${sqrt(diff / top)}, max abs ${sqrt(worst)} at ${at} (${a[at]} vs ${b[at]}), largest |value| ${sqrt(largest)}, rms ${sqrt(top / f64(a.length))}`;
+}
+/** Bytes of --spare, or of `mb` megabytes without it (spare 0). */
+function spared(o: Options, mb: i64): i64 { return (o.spare > 0 ? o.spare : mb) * 1000000; }
+/** The options: --int8, --exact, --profile (sample: the GPU time of its passes by kernel), --map=FILE, --seed=N,
+ * --passes=A:B (passes A to B - 1; to -1: all), --spare=MB (GPU memory a pass keeps free beside the blocks, 2500 by default), --vae16 (the VAE in BF16, not INT8),
+ * --cache=LIMIT (sample: the step cache's limit, Steps.StepCache; 0 by default). The H3 worker is `vok ai worker h3`
+ * (@vok/ai/models/h3/worker). */
+type Options = {
+    int8: bool;
+    exact: bool;
+    profile: bool;
+    map: string;
+    seed: i64;
+    from: i64;
+    to: i64;
+    spare: i64;
+    vae16: bool;
+    cache: f64;
+    cacheStart: i64;
+    steps: i64;
+    start: string;
+    end: string;
+    ffmpeg: string;
+};
+/** Block 0 of `weights` where `gpu` says, quantized when asked (the GPU's only). */
+function block0(w: Map<string, Stored>, gpu: Option<Gpu>, o: Options): Dit.Block {
+    const b = Dit.loadBlock(w, Loras.none(), "blocks.0.", gpu, !w.has("adaln_t_table"))!;
+    return o.int8 ? b.quantized() : b;
+}
+function check(weights: string, n: i64, reference: string, o: Options): i64 {
+    const a = h3(); const w = named(weights); const gpu = G.open()!;
+    const x = TensorCore.fromData([n, a.hidden], noise(n * a.hidden, 7, 1.0));
+    const none: Option<Gpu> = undefined; const some: Option<Gpu> = gpu;
+    let started = Task.now();
+    const host = block0(w, none, o).forward(a, x, modulation(a.hidden, none), sequenceOf(w, n, none)).flat();
+    console.log(`host in ${Task.now() - started} ms`);
+    const device = block0(
+        w, some, o
+    ).forward(
+        a, x.on(gpu), modulation(a.hidden, some), sequenceOf(w, n, some)
+    ).host().flat();
+    console.log(`block 0, ${n} rows, GPU ${gpu.name} (int8 ${o.int8}) against the host: ${compared(device, host)}`);
+    if (reference !== "") {
+        const r = unpackF32s(sys.readFile(reference)!, 0, n * a.hidden);
+        console.log(`host against ${reference}: ${compared(host, r)}`);
+        console.log(`GPU against ${reference}: ${compared(device, r)}`);
+    }
+    return 0;
+}
+function speed(weights: string, n: i64, runs: i64, o: Options): i64 {
+    const a = h3(); const w = named(weights); const gpu = G.open()!; const some: Option<Gpu> = gpu;
+    loadTunings(gpu, "/tmp/vok/diffusion/tune");
+    const b = block0(w, some, o);
+    const m = modulation(a.hidden, some); const s = sequenceOf(w, n, some);
+    const x = TensorCore.fromData([n, a.hidden], noise(n * a.hidden, 7, 1.0)).on(gpu);
+    for (let i: i64 = 0; i < 2; i++) { b.forward(a, x, m, s); }
+    gpu.sync();
+    let best: i64 = 1000000000;
+    for (let i: i64 = 0; i < runs; i++) {
+        const started = Task.now();
+        b.forward(a, x, m, s); gpu.sync();
+        const ms = Task.now() - started; if (ms < best) { best = ms; }
+    }
+    const width = a.width();
+    const linear = 2.0 * f64(n) * f64(a.hidden) * f64(3 * width + width + 3 * a.ffn);
+    const attention = 4.0 * f64(n) * f64(n) * f64(width);
+    console.log(
+        `block 0, ${n} rows on ${gpu.name}: ${best} ms (best of ${runs}); ${(linear + attention) / f64(best) / 1.0e9} TFLOP/s; a step of ${a.layers} blocks ${f64(best * a.layers) / 1000.0} s`
+    );
+    gpu.startProfile();
+    b.forward(a, x, m, s); gpu.sync();
+    const times = gpu.profile();
+    const total = times.reduce((t, k) => t + k.ns, 0);
+    for (const k of times) {
+        console.log(`${f64(k.ns) / 1.0e6} ms ${k.ns * 100 / total}% ${k.launches}x${k.ops > 0 ? ` ${f64(k.ops) / f64(k.ns) / 1000.0} TOP/s` : ""} ${k.blocks} blocks ${k.key}`);
+    }
+    saveTunings(gpu, "/tmp/vok/diffusion/tune")!;
+    return 0;
+}
+/** H3's attention alone (56 heads of 128, no prep) on n rows of random q, k and v: the best of `runs`, its rate, then
+ * the time by kernel. */
+function attentionSpeed(n: i64, runs: i64): i64 {
+    const a = h3(); const gpu = G.open()!; const width = a.width();
+    loadTunings(gpu, "/tmp/vok/diffusion/tune");
+    // 1024 rows of noise over and over: the time does not depend on the values.
+    const seed = TensorCore.fromData([1024, 3 * width], noise(1024 * 3 * width, 5, 1.0)).on(gpu).cast(TensorCore.BF16);
+    const qkv = TensorCore.onDevice([n, 3 * width], gpu, gpu.bytes(2 * n * 3 * width), TensorCore.BF16);
+    for (const c of range(0, (n + 1023) / 1024)) {
+        const rows = Math.minI64(1024, n - 1024 * c);
+        gpu.copyRows(TensorCore.BF16, qkv.buffer(), seed.buffer(), 1, rows * 3 * width, 0, 0, 0, 1024 * c * 3 * width);
+    }
+    const run = (): void => { Attention.attendedRows(qkv, a.heads, a.head, true, 0); };
+    run(); gpu.sync();
+    let best: i64 = 1000000000;
+    for (let i: i64 = 0; i < runs; i++) {
+        const started = Task.now();
+        run(); gpu.sync();
+        const ms = Task.now() - started; if (ms < best) { best = ms; }
+    }
+    const ops = 4.0 * f64(n) * f64(n) * f64(width);
+    console.log(
+        `attention, ${n} rows on ${gpu.name}: ${best} ms (best of ${runs}); ${ops / f64(best) / 1.0e9} TOP/s; ${a.layers} blocks ${f64(best * a.layers) / 1000.0} s`
+    );
+    gpu.startProfile();
+    run(); gpu.sync();
+    const times = gpu.profile(); const total = times.reduce((t, k) => t + k.ns, 0);
+    for (const k of times) {
+        console.log(`${f64(k.ns) / 1.0e6} ms ${k.ns * 100 / total}% ${k.launches}x${k.ops > 0 ? ` ${f64(k.ops) / f64(k.ns) / 1000.0} TOP/s` : ""} ${k.blocks} blocks ${k.key}`);
+    }
+    saveTunings(gpu, "/tmp/vok/diffusion/tune")!;
+    return 0;
+}
+/** Text 40 rows, a keyframe of 1 latent frame at pixel frame 0, video 2 latent frames of 8 x 12 latents, audio 4
+ * latent frames; inputs of fixed noise. Blocks stream unless the GPU keeps 4 GB free with them. */
+function velocity(path: string, lora: string, out: string, reference: string, o: Options): i64 {
+    const gpu = G.open()!; const some: Option<Gpu> = gpu;
+    loadTunings(gpu, "/tmp/vok/diffusion/tune");
+    let started = Task.now();
+    let m = model(gpu, path, lora, o.map, o.exact, spared(o, 4500));
+    console.log(
+        `loaded in ${Task.now() - started} ms, ${m.blocks.onGpu()} of ${m.arch.layers} blocks on ${gpu.name} (grouped ${m.grouped})`
+    );
+    // 7 latent frames of 30 x 52: 2730 video rows, enough for attention's blocks of keys.
+    const l = H3Dit.layout(40, 7, 30, 52, 4, [{ at: 0.0, frames: 1 }], H3Dit.noConditions());
+    started = Task.now();
+    const r = m.request(
+        l,
+        TensorCore.fromData([l.text, m.arch.textDim], noise(l.text * m.arch.textDim, 1, 1.0)),
+        TensorCore.fromData([l.cond, 96], noise(l.cond * 96, 2, 1.0))
+    );
+    m.refiner = [];
+    m.fill(spared(o, 2500))!;
+    const sv = Flow.sigmas(6, 12.0); const sa = Flow.sigmas(6, H3Dit.AUDIO_SHIFT);
+    const tables = m.tables([1.0 - sv[1], 1.0 - sa[1], Math.max(1.0 - sv[1], H3Dit.KEYFRAME_TIME)])!;
+    console.log(`request and tables in ${Task.now() - started} ms`);
+    started = Task.now();
+    const v = m.velocity(
+        r,
+        tables,
+        sv[1],
+        sa[1],
+        TensorCore.fromData([l.video, 96], noise(l.video * 96, 3, 1.0)),
+        TensorCore.fromData([l.audio, 32], noise(l.audio * 32, 4, 1.0))
+    )!;
+    let values = v[0].host().flat(); for (const x of v[1].host().flat()) { values.push(x); }
+    console.log(`pass in ${Task.now() - started} ms; ${l.video} video rows, ${l.audio} audio rows`);
+    let bytes: bytes = b""; packF32s(bytes, values); sys.directory(".")!.writeFile(out, bytes)!;
+    if (reference !== "") {
+        const want = unpackF32s(sys.readFile(reference)!, 0, values.length); const n = l.video * 96;
+        console.log(
+            `against ${reference}: video ${compared(values.slice(0, n), want.slice(0, n))}; audio ${compared(values.slice(n, values.length), want.slice(n, want.length))}`
+        );
+    }
+    saveTunings(gpu, "/tmp/vok/diffusion/tune")!;
+    return 0;
+}
+/** The model at `path` with the LoRA `lora` ("-": none) on the GPU, keeping 4 GB free for a pass. */
+function model(gpu: Gpu, path: string, lora: string, map: string, exact: bool, spare: i64): H3Dit.Model {
+    let m = H3Dit.load(path, lora === "-" ? Loras.none() : Loras.file(lora)!, gpu, spare, map)!; m.exact = exact;
+    return m;
+}
+function rms(t: Tensor): f64 {
+    let sum = 0.0;
+    const d = t.host().flat();
+    for (const x of d) { sum += f64(x) * f64(x); }
+    return sqrt(sum / f64(d.length));
+}
+/** The sizes of a request: latent frames t, latents h x w, latent audio frames. */
+type Size = { t: i64; h: i64; w: i64; audio: i64; };
+function sample(args: Vec<string>, o: Options): i64 {
+    const gpu = G.open()!;
+    loadTunings(gpu, "/tmp/vok/diffusion/tune");
+    // As WanGP: 5 + 17 k frames, latents of 16 x 16 pixels, audio at 40 latent frames a second of 24 video frames.
+    const frames = number(args, 6, 121); const height = number(args, 7, 480); const width = number(args, 8, 832);
+    if (frames < 22 || (frames - 5) % 17 !== 0) {
+        console.log(`sample: FRAMES must be 5 + 17 k with k >= 1 (the VAE decodes clips of 17), not ${frames}`);
+        return 1;
+    }
+    const z: Size = {
+        t: 2 + (frames - 5) / 17 * 5,
+        h: (height + 15) / 16,
+        w: (width + 15) / 16,
+        audio: i64(Math.round(f64(frames) / 24.0 * 40.0))
+    };
+    const c = conditioning(args[4], args[5], `${args[9]}.text`);
+    // The model's GPU memory is free again when denoised returns, for the decoders.
+    const last = o.to < 0 || o.from >= 6;
+    // 6:6 decodes the saved latents alone: no transformer.
+    const out = o.from >= 6 ? saved(
+        gpu, args[9], z.t * (z.h / 2) * (z.w / 2), 2 * z.audio
+    ): denoised(
+        gpu, args, c, z, o
+    );
+    const dir = sys.directory(".")!;
+    if (o.from < 6) {
+        let latents: bytes = b"";
+        packF32s(latents, out[0].flat());
+        packF32s(latents, out[1].flat());
+        dir.writeFile(`${args[9]}.latents`, latents)!;
+    }
+    if (last) {
+        finish(gpu, args[3], args.length > 10 ? args[10] : "", out, z.t, z.h, z.w, args[9], !o.vae16, o.profile);
+    }
+    saveTunings(gpu, "/tmp/vok/diffusion/tune")!;
+    return 0;
+}
+/** The latent rows OUT.latents holds: `video` rows of 96, then `audio` rows of 32, on the GPU. */
+function saved(gpu: Gpu, name: string, video: i64, audio: i64): Vec<Tensor> {
+    const v = unpackF32s(sys.readFile(`${name}.latents`)!, 0, 96 * video + 32 * audio);
+    return [
+        TensorCore.fromData([video, 96], v.slice(0, 96 * video)).on(gpu),
+        TensorCore.fromData([audio, 32], v.slice(96 * video, v.length)).on(gpu)
+    ];
+}
+/** PROMPT's conditioning from the text encoder `te` (HOST:PORT), or from `saved` when an earlier run kept it there. */
+function conditioning(te: string, prompt: string, saved: string): H3Dit.Conditioning {
+    try {
+        const b = sys.readFile(saved);
+        let text = TensorCore.zeros([0]); let tags: Vec<i64> = [];
+        for (const t of TensorCore.fromSafetensors(b)!) {
+            if (t.name === "context") {
+                text = t.tensor;
+            } else {
+                for (const x of t.tensor.flat()) { tags.push(i64(x)); }
+            }
+        }
+        return { text: text, tags: tags };
+    } catch { /* nothing kept by an earlier run: the encoder is asked, below */ }
+    const started = Task.now();
+    const c = H3Text.conditioningOf((Text.sharedText(te, "h3", textKey())!)(prompt, [])!)!;
+    console.log(`text: ${c.tags.length} rows from ${te} in ${Task.now() - started} ms`);
+    let tags: Vec<f32> = []; for (const t of c.tags) { tags.push(f64(t)); }
+    sys.directory(
+        "."
+    )!.writeFile(
+        saved,
+        TensorCore.toSafetensors(
+            [{ name: "context", tensor: c.text }, { name: "tags", tensor: TensorCore.fromData([tags.length], tags) }]
+        )
+    )!;
+    return c;
+}
+/** The text-reference command: H3's text encoder in f32 (on the GPU when there is one) straight from the BF16 source (no codes, pages or
+ * kernels: RMS norms, the heads' norms, rotary positions, grouped-query causal attention, SwiGLU), the oracle of the
+ * converted encoder; its rows into OUT as the text command keeps them, against REF files when given. */
+function textReference(args: Vec<string>): i64 {
+    const from = args[1]; const named = Safetensors.byName(Safetensors.storedTensors(from)!);
+    const ids = Tok.parse(string(sys.readFile(`${from}/tokenizer.json`)!))!.tokens(args[2]);
+    const n = ids.length;
+    const dim: i64 = 5120;
+    const heads: i64 = 64;
+    const kv: i64 = 8;
+    const hd: i64 = 128;
+    const eps = 1.0e-6;
+    const gpu = G.open();
+    // A weight as stored (BF16) on the GPU, f32 on the host.
+    const at = (name: string): Tensor => {
+        const s = Safetensors.found(named, `model.language_model.${name}`)!;
+        const g = gpu;
+        if (g !== undefined) { return TensorCore.onDevice(s.shape, g, s.upload(g)!, TensorCore.BF16); }
+        return TensorCore.fromData(s.shape, s.read(0, s.count())!);
+    };
+    const placed = (t: Tensor): Tensor => {
+        const g = gpu;
+        if (g !== undefined) { return t.on(g); } else { return t; }
+    };
+    const embed = Safetensors.found(named, "model.language_model.embed_tokens.weight")!;
+    let rows: Vec<f32> = []; for (const t of ids) { rows = rows.concat(embed.read(t * dim, dim)!); }
+    let x = placed(TensorCore.fromData([n, dim], rows));
+    let cos: Vec<f32> = []; let sin: Vec<f32> = [];
+    for (const p of range(0, n)) {
+        for (const _ of range(0, 2)) {
+            for (const i of range(0, hd / 2)) {
+                const a = f64(p) * Math.pow(5000000.0, -f64(2 * i) / f64(hd));
+                cos.push(Math.cos(a));
+                sin.push(Math.sin(a));
+            }
+        }
+    }
+    const c = placed(TensorCore.fromData([1, n, hd], cos)); const s = placed(TensorCore.fromData([1, n, hd], sin));
+    const norm = (y: Tensor, w: Tensor): Tensor => {
+        const width = y.shape[y.shape.length - 1]; const r = y.size() / width; const flat = y.reshape([r, width]);
+        const mean = TensorLazy.lazy(
+            flat.square().sumTo([r, 1])
+        ).mul(
+            TensorLazy.lazy(TensorCore.scalar(1.0 / f64(width)))
+        );
+        return TensorLazy.lazy(
+            flat
+        ).div(
+            mean.add(TensorLazy.lazy(TensorCore.scalar(eps))).sqrt()
+        ).mul(
+            TensorLazy.lazy(w.cast(TensorCore.F32).reshape([1, width]))
+        ).eval().reshape(
+            y.shape
+        );
+    };
+    // x cos + rotate_half(x) sin over [heads, n, hd].
+    const turned = (y: Tensor): Tensor => {
+        const half = TensorCore.concat(
+            [TensorLazy.lazy(y.slice(2, hd / 2, hd)).neg().eval(), y.slice(2, 0, hd / 2)], 2
+        );
+        return TensorLazy.lazy(y).mul(TensorLazy.lazy(c)).add(TensorLazy.lazy(half).mul(TensorLazy.lazy(s))).eval();
+    };
+    const started = Task.now();
+    for (const l of range(0, 50)) {
+        const p = `layers.${l}.`;
+        const h = norm(x, at(`${p}input_layernorm.weight`));
+        const q = turned(
+            norm(
+                TensorCore.matmulT(h, false, at(`${p}self_attn.q_proj.weight`), true).reshape([n, heads, hd]),
+                at(`${p}self_attn.q_norm.weight`)
+            ).permute(
+                [1, 0, 2]
+            )
+        );
+        const k = turned(
+            norm(
+                TensorCore.matmulT(h, false, at(`${p}self_attn.k_proj.weight`), true).reshape([n, kv, hd]),
+                at(`${p}self_attn.k_norm.weight`)
+            ).permute(
+                [1, 0, 2]
+            )
+        );
+        const v = TensorCore.matmulT(
+            h, false, at(`${p}self_attn.v_proj.weight`), true
+        ).reshape(
+            [n, kv, hd]
+        ).permute(
+            [1, 0, 2]
+        );
+        // Each key-value head serves heads / kv query heads in turn.
+        const wide = (
+            t: Tensor
+        ): Tensor => TensorLazy.lazy(
+            t.reshape([kv, 1, n, hd])
+        ).expand(
+            [kv, heads / kv, n, hd]
+        ).eval().reshape(
+            [heads, n, hd]
+        );
+        const att = Attention.attention(
+            q, wide(k), wide(v), 1.0 / sqrt(f64(hd)), true, 0.0, TensorRandom.key(0u)
+        ).permute(
+            [1, 0, 2]
+        ).reshape(
+            [n, heads * hd]
+        );
+        x = x.add(TensorCore.matmulT(att, false, at(`${p}self_attn.o_proj.weight`), true));
+        const h2 = norm(x, at(`${p}post_attention_layernorm.weight`));
+        const g = TensorCore.matmulT(h2, false, at(`${p}mlp.gate_proj.weight`), true);
+        const u = TensorCore.matmulT(h2, false, at(`${p}mlp.up_proj.weight`), true);
+        const m = TensorLazy.lazy(g).mul(TensorLazy.lazy(g).sigmoid()).mul(TensorLazy.lazy(u)).eval();
+        x = x.add(TensorCore.matmulT(m, false, at(`${p}mlp.down_proj.weight`), true));
+        console.log(`layer ${l} at ${Task.now() - started} ms`);
+    }
+    x = x.host();
+    let tags: Vec<f32> = new Array(n).fill(1.0);
+    sys.directory(
+        "."
+    )!.writeFile(
+        args[3],
+        TensorCore.toSafetensors(
+            [{ name: "context", tensor: x }, { name: "tags", tensor: TensorCore.fromData([n], tags) }]
+        )
+    )!;
+    for (const r of range(4, args.length)) {
+        const ref = conditioning("", "", args[r]);
+        if (ref.tags.length === n) {
+            console.log(`${args[r]} against the reference: ${compared(ref.text.flat(), x.flat())}`);
+        }
+        else { console.log(`${args[r]}: ${ref.tags.length} rows, not ${n}`); }
+    }
+    return 0;
+}
+/** The picture of args[at] (RGB bytes) of args[at + 1] x args[at + 2] as an item to show H3's text encoder; none
+ * without them. */
+function picturesOf(args: Vec<string>, at: i64): Vec<Text.Shown> {
+    if (args.length < at + 3) { return []; }
+    const w = number(args, at + 1, 0); const h = number(args, at + 2, 0); const b = sys.readFile(args[at])!;
+    let v: Vec<f32> = new Array(3 * h * w).fill(0.0);
+    for (const i of range(0, h * w)) {
+        for (const c of range(0, 3)) { v[c * h * w + i] = Math.roundF32(f64(b[3 * i + c]) / 255.0); }
+    }
+    return [{ kind: "image", picture: TensorCore.fromData([3, h, w], v), times: [] }];
+}
+/** The text command: H3's text encoder on a prompt (and a picture), its rows against a reference's. */
+function text(args: Vec<string>, o: Options): i64 {
+    let started = Task.now();
+    const gpu = G.open();
+    let e: H3Text.H3Text;
+    try { e = H3Text.loadH3Text(args[1], gpu); } catch (error) {
+        console.log(error); return 1;
+    }
+    // The device bytes the encoder holds and the room left beside them: what a picture's pass must fit in.
+    const mib = (b: i64): i64 => b / 1048576;
+    const g = gpu;
+    if (g !== undefined) {
+        console.log(`loaded in ${Task.now() - started} ms: ${mib(g.used())} MiB used, ${mib(g.room()!)} MiB room`);
+    } else { console.log(`loaded in ${Task.now() - started} ms`); }
+    const pictures = picturesOf(args, 5);
+    for (const turn of range(0, 2)) {
+        started = Task.now();
+        const g2 = gpu;
+        if (g2 !== undefined) { g2.resetPeak(); }
+        const c = e.encode(args[2], pictures)!;
+        let peak: i64 = 0;
+        const g3 = gpu;
+        if (g3 !== undefined) { peak = mib(g3.peak() - g3.used()); }
+        console.log(`encoded ${c.tags.length} rows in ${Task.now() - started} ms, ${peak} MiB of work`);
+        if (turn === 1) { break; }
+        let tags: Vec<f32> = []; for (const t of c.tags) { tags.push(f64(t)); }
+        sys.directory(
+            "."
+        )!.writeFile(
+            args[3],
+            TensorCore.toSafetensors(
+                [
+                    { name: "context", tensor: c.text },
+                    { name: "tags", tensor: TensorCore.fromData([tags.length], tags) }
+                ]
+            )
+        )!;
+        if (args.length > 4 && args[4] !== "-") {
+            const r = conditioning("", "", args[4]);
+            const n = r.text.shape.length; const rows = r.text.shape[n - 2];
+            let same = c.tags.length === r.tags.length;
+            if (same) { for (const i of range(0, r.tags.length)) { if (c.tags[i] !== r.tags[i]) { same = false; } } }
+            console.log(`rows ${c.tags.length} vs ${rows}; tags equal ${same}`);
+            if (rows === c.tags.length) { console.log(`against ${args[4]}: ${compared(c.text.flat(), r.text.flat())}`); }
+        }
+    }
+    return 0;
+}
+/** The video and audio latent rows (on the host) of sample's request after its passes (Model.sample: 6 Euler steps).
+ * The noise is torch's of the seed on the CPU as WanGP draws it: the video's [1, 24, t, h, w], then
+ * the audio's [2 audio, 32]. */
+function denoised(gpu: Gpu, args: Vec<string>, c: H3Dit.Conditioning, z: Size, o: Options): Vec<Tensor> {
+    const some: Option<Gpu> = gpu;
+    let started = Task.now();
+    let m = model(gpu, args[1], args[2], o.map, o.exact, spared(o, 4500));
+    const l = H3Dit.layout(c.tags.length, z.t, z.h, z.w, z.audio, [], H3Dit.noConditions());
+    const r = m.request(l, c.text, TensorCore.zeros([0, 96]), c.tags);
+    m.refiner = [];
+    m.fill(spared(o, 2500))!;
+    // As a service at its start: the schedule's tables once (Model.prepare), so no request makes them.
+    const free = gpu.memory().free;
+    m.prepare(6, 12.0)!;
+    console.log(
+        `loaded, prepared and requested in ${Task.now() - started} ms; ${l.video} video rows, ${l.audio} audio rows, ${m.blocks.onGpu()} of ${m.arch.layers} blocks on ${gpu.name} (grouped ${m.grouped}), ${gpu.memory().free / 1000000} MB free (the schedule's tables ${(free - gpu.memory().free) / 1000000} MB)`
+    );
+    started = Task.now();
+    let out: Vec<Tensor> = [];
+    if (o.from > 0) {
+        out = saved(gpu, args[9], l.video, l.audio);
+    } else {
+        let g = mt19937(u64(o.seed));
+        const video = Vae.patched(TensorCore.fromData([24, z.t, z.h, z.w], g.torchNormals(24 * z.t * z.h * z.w)), 2);
+        out = [video.on(gpu), TensorCore.fromData([l.audio, 32], g.torchNormals(32 * l.audio)).on(gpu)];
+    }
+    if (o.profile) { gpu.startProfile(); }
+    let cache = Steps.stepCache(o.cache);
+    out = m.sample(r, 6, 12.0, out[0], out[1], cache, o.from, o.to)!;
+    console.log(
+        `sampled in ${Task.now() - started} ms (step cache ${o.cache}): |video| ${rms(out[0])}, |audio| ${rms(out[1])}`
+    );
+    if (o.profile) { report(gpu); }
+    return [out[0].host(), out[1].host()];
+}
+/** The GPU time of the work since Gpu.startProfile, then its 30 slowest kernels. */
+function report(gpu: Gpu): void {
+    const times = gpu.profile(); const total = times.reduce((t, k) => t + k.ns, 0);
+    console.log(`GPU ${f64(total) / 1.0e6} ms`);
+    for (const k of times.slice(0, Math.minI64(times.length, 30))) {
+        console.log(`${f64(k.ns) / 1.0e6} ms ${k.ns * 100 / total}% ${k.launches}x${k.ops > 0 ? ` ${f64(k.ops) / f64(k.ns) / 1000.0} TOP/s` : ""} ${k.key}`);
+    }
+}
+/** Decodes the latents `out` (video rows of t x h x w latents, then audio rows) to OUT.rgb (RGB bytes, frame after
+ * frame) and, with the audio VAE `avae`, OUT.wav. */
+function finish(
+    gpu: Gpu,
+    vae: string,
+    avae: string,
+    out: Vec<Tensor>,
+    t: i64,
+    h: i64,
+    w: i64,
+    name: string,
+    int8: bool,
+    profile: bool
+): void {
+    const some: Option<Gpu> = gpu;
+    let started = Task.now();
+    const d = H3Vae.loadDecoder(vae, some, int8)!;
+    console.log(`VAE loaded in ${Task.now() - started} ms (INT8 ${int8})`);
+    started = Task.now();
+    if (profile) { gpu.startProfile(); }
+    const v = d.decode(Vae.unpatched(out[0].host(), 24, t, h / 2, w / 2, 2)).host();
+    console.log(`decoded ${v.shape[1]} frames of ${v.shape[3]} x ${v.shape[2]} in ${Task.now() - started} ms`);
+    if (profile) { report(gpu); }
+    // Planar [3, frames, y, x] to RGB bytes, frame after frame.
+    const n = v.shape[1]; const ph = v.shape[2]; const pw = v.shape[3]; const plane = n * ph * pw;
+    let rgb: bytes = new Array(3 * plane).fill(0u);
+    for (const i of range(0, plane)) {
+        const vFlat = v.flat();
+        for (const ch of range(0, 3)) { rgb[3 * i + ch] = u64(i64(Math.round(f64(vFlat[ch * plane + i]) * 255.0))); }
+    }
+    const dir = sys.directory(".")!;
+    dir.writeFile(`${name}.rgb`, rgb)!;
+    if (avae !== "") {
+        started = Task.now();
+        const ad = AudioParts.loadAudioDecoder(avae, some)!;
+        console.log(`audio VAE loaded in ${Task.now() - started} ms`);
+        started = Task.now();
+        if (profile) { gpu.startProfile(); }
+        const wave = ad.decode(out[1]);
+        console.log(`decoded ${wave.shape[1]} audio samples in ${Task.now() - started} ms`);
+        if (profile) { report(gpu); }
+        dir.writeFile(`${name}.wav`, wav(wave))!;
+    }
+}
+/** The PSNR of the RGB bytes of file b against file a (sample's OUT.rgb of two builds), over all and in the worst of
+ * `parts` equal parts (a video's frames), and the largest error. */
+function psnr(a: string, b: string, parts: i64): i64 {
+    const x = sys.readFile(a)!; const y = sys.readFile(b)!;
+    if (x.length !== y.length || parts < 1 || x.length % parts !== 0) {
+        console.log(`${a} and ${b}: ${x.length} and ${y.length} bytes, not ${parts} equal parts of both`);
+        return 1;
+    }
+    const per = x.length / parts; const db = (mse: f64): f64 => mse === 0.0 ? 999.0 : 10.0 * Math.log10(65025.0 / mse);
+    let total = 0.0; let worst = 0.0; let worstAt: i64 = 0; let most: i64 = 0;
+    for (const p of range(0, parts)) {
+        let sum: i64 = 0;
+        for (const i of range(p * per, (p + 1) * per)) {
+            const d = i64(x[i]) - i64(y[i]); sum += d * d; most = Math.maxI64(most, Math.absI64(d));
+        }
+        total += f64(sum);
+        if (f64(sum) / f64(per) > worst) { worst = f64(sum) / f64(per); worstAt = p; }
+    }
+    console.log(`PSNR ${db(total / f64(x.length))} dB; part ${worstAt} of ${parts} worst at ${db(worst)} dB; largest error ${most}`);
+    return 0;
+}
+function decode(folder: string, frames: i64, h: i64, w: i64, out: string, reference: string): i64 {
+    const gpu = G.open()!; const some: Option<Gpu> = gpu;
+    loadTunings(gpu, "/tmp/vok/diffusion/tune");
+    let started = Task.now();
+    const d = H3Vae.loadDecoder(folder, some)!;
+    console.log(`loaded in ${Task.now() - started} ms on ${gpu.name}`);
+    const z = TensorCore.fromData([24, frames, h, w], noise(24 * frames * h * w, 5, 1.0));
+    for (const run of range(0, 2)) {
+        started = Task.now();
+        const v = d.decode(z).host();
+        console.log(`decoded ${v.shape[1]} frames of ${v.shape[3]} x ${v.shape[2]} in ${Task.now() - started} ms`);
+        if (run === 1) {
+            let bytes: bytes = b""; packF32s(bytes, v.flat()); sys.directory(".")!.writeFile(out, bytes)!;
+            if (reference !== "") {
+                console.log(
+                    `against ${reference}: ${compared(v.flat(), unpackF32s(sys.readFile(reference)!, 0, v.flat().length))}`
+                );
+            }
+        }
+    }
+    saveTunings(gpu, "/tmp/vok/diffusion/tune")!;
+    return 0;
+}
+/** 16-bit PCM WAV bytes of waveforms [2, n] in [-1, 1] at AudioParts.AUDIO_SAMPLE_RATE. */
+function wav(wave: Tensor): bytes {
+    const n = wave.shape[1]; const planes = wave.flat(); let frames: Vec<f32> = [];
+    for (const i of range(0, n)) { frames.push(planes[i]); frames.push(planes[n + i]); }
+    return WavFile.encode(frames, AudioParts.AUDIO_SAMPLE_RATE, 2);
+}
+function audio(path: string, frames: i64, out: string, reference: string): i64 {
+    const gpu = G.open()!; const some: Option<Gpu> = gpu;
+    let started = Task.now();
+    const d = AudioParts.loadAudioDecoder(path, some)!;
+    console.log(`loaded in ${Task.now() - started} ms on ${gpu.name}`);
+    const rows = TensorCore.fromData([2 * frames, 32], noise(2 * frames * 32, 6, 1.0));
+    for (const run of range(0, 2)) {
+        started = Task.now();
+        const wave = d.decode(rows);
+        console.log(`decoded ${wave.shape[1]} samples a channel in ${Task.now() - started} ms`);
+        if (run === 1) {
+            let bytes: bytes = b"";
+            packF32s(bytes, wave.flat());
+            sys.directory(".")!.writeFile(out, bytes)!;
+            if (reference !== "") {
+                console.log(
+                    `against ${reference}: ${compared(wave.flat(), unpackF32s(sys.readFile(reference)!, 0, wave.flat().length))}`
+                );
+            }
+        }
+    }
+    return 0;
+}
+export function main(): i64 {
+    let args: Vec<string> = [];
+    let o: Options = {
+        int8: false,
+        exact: false,
+        profile: false,
+        map: "",
+        seed: 42,
+        from: 0,
+        to: -1,
+        spare: 0,
+        vae16: false,
+        cache: 0.0,
+        cacheStart: 0,
+        steps: 6,
+        start: "",
+        end: "",
+        ffmpeg: "ffmpeg"
+    };
+    for (const x of sys.arguments()) {
+        if (x === "--int8") { o.int8 = true; }
+        else if (x === "--exact") { o.exact = true; }
+        else if (x === "--profile") { o.profile = true; }
+        else if (x === "--vae16") { o.vae16 = true; }
+        else if (x.startsWith("--map=")) { o.map = x.byteSlice(6, x.byteLength); }
+        else if (x.startsWith("--spare=")) { o.spare = parseI64(x.byteSlice(8, x.byteLength)).valueOr(0); }
+        else if (x.startsWith("--cache-start=")) { o.cacheStart = parseI64(x.byteSlice(14, x.byteLength)).valueOr(0); }
+        else if (x.startsWith("--steps=")) { o.steps = parseI64(x.byteSlice(8, x.byteLength)).valueOr(6); }
+        else if (x.startsWith("--start=")) { o.start = x.byteSlice(8, x.byteLength); }
+        else if (x.startsWith("--end=")) { o.end = x.byteSlice(6, x.byteLength); }
+        else if (x.startsWith("--ffmpeg=")) { o.ffmpeg = x.byteSlice(9, x.byteLength); }
+        else if (x.startsWith("--cache=")) { o.cache = parseF64(x.byteSlice(8, x.byteLength)) ?? 0.0; }
+        else if (x.startsWith("--seed=")) { o.seed = parseI64(x.byteSlice(7, x.byteLength)).valueOr(42); }
+        else if (x.startsWith("--passes=")) {
+            const p = x.byteSlice(9, x.byteLength).split(":");
+            o.from = parseI64(p[0]).valueOr(0);
+            o.to = parseI64(p[1]).valueOr(-1);
+        }
+        else { args.push(x); }
+    }
+    const command = args.length > 0 ? args[0] : "";
+    if (command === "check" && args.length >= 2) {
+        return check(args[1], number(args, 2, 64), args.length > 3 ? args[3] : "", o);
+    }
+    if (command === "velocity" && args.length >= 4) {
+        return velocity(args[1], args[2], args[3], args.length > 4 ? args[4] : "", o);
+    }
+    if (command === "sample" && args.length >= 10) { return sample(args, o); }
+    if (command === "audio" && args.length >= 4) {
+        return audio(args[1], number(args, 2, 40), args[3], args.length > 4 ? args[4] : "");
+    }
+    if (command === "decode" && args.length >= 6) {
+        return decode(
+            args[1],
+            number(args, 2, 7),
+            number(args, 3, 20),
+            number(args, 4, 24),
+            args[5],
+            args.length > 6 ? args[6] : ""
+        );
+    }
+    if (command === "text-convert" && args.length >= 3) {
+        const started = Task.now();
+        try {
+            const size = H3Text.convertH3Text(args[1], args[2]);
+            console.log(`converted: ${size} bytes in ${Task.now() - started} ms`);
+            return 0;
+        } catch (e) { console.log(e); return 1; }
+    }
+    if (command === "text" && args.length >= 4) { return text(args, o); }
+    if (command === "text-shared" && args.length >= 4) {
+        const c = H3Text.conditioningOf((Text.sharedText(args[1], "h3", textKey())!)(args[2], picturesOf(args, 4))!)!;
+        let tags: Vec<f32> = []; for (const t of c.tags) { tags.push(f64(t)); }
+        sys.directory(
+            "."
+        )!.writeFile(
+            args[3],
+            TensorCore.toSafetensors(
+                [
+                    { name: "context", tensor: c.text },
+                    { name: "tags", tensor: TensorCore.fromData([tags.length], tags) }
+                ]
+            )
+        )!;
+        console.log(`${c.tags.length} rows from ${args[1]}`);
+        return 0;
+    }
+    if (command === "text-reference" && args.length >= 4) { return textReference(args); }
+    if (command === "h3-convert" && args.length >= 8) {
+        try {
+            const n = H3Gen.convertH3(args.slice(1, 6), args[6] === "-" ? "" : args[6], args[7]);
+            console.log(`${n} files in ${args[7]}`);
+            return 0;
+        } catch (m) {
+            console.log(m);
+            return 1;
+        }
+    }
+    if (command === "generate" && args.length >= 8) { return generate(args, o); }
+    if (command === "enhance" && args.length >= 3) { return enhanceCommand(args, o.ffmpeg); }
+    if (command === "interpolate" && args.length >= 3) { return interpolateCommand(args, o.ffmpeg); }
+    if (command === "speed" && args.length >= 2) {
+        return speed(args[1], number(args, 2, 12800), number(args, 3, 5), o);
+    }
+    if (command === "attention") { return attentionSpeed(number(args, 1, 58000), number(args, 2, 3)); }
+    if (command === "psnr" && args.length >= 3) { return psnr(args[1], args[2], number(args, 3, 1)); }
+    console.log(
+        "usage: run.vok check WEIGHTS [ROWS [REF]] | speed WEIGHTS [ROWS [RUNS]] | velocity MODEL LORA OUT [REF] | decode VAE FRAMES H W OUT [REF] | sample ... | audio AVAE FRAMES OUT [REF]"
+    );
+    return 2;
+}
+/** The generate command: one request through H3Gen.H3 from the model folder FOLDER with the text encoder TEXT ("local" or
+ * HOST:PORT), written to OUT.mp4 (H.264 and AAC, as giz's worker answers), with each stage's time. */
+function generate(args: Vec<string>, o: Options): i64 {
+    const gpu = G.open()!;
+    loadTunings(gpu, "/tmp/vok/diffusion/tune");
+    let started = Task.now();
+    let h = H3Gen.loadH3(args[1], gpu, args[2] === "local" ? "" : args[2], spared(o, 2500), [o.steps])!;
+    h.model.blocks.measured(G.measures(gpu, "/tmp/vok/diffusion/tune"));
+    console.log(
+        `loaded in ${Task.now() - started} ms; ${h.model.blocks.onGpu()} of ${h.model.arch.layers} blocks on the GPU, ${gpu.memory().free / 1000000} MB free`
+    );
+    const picture = (path: string): Vec<Img.Image> => {
+        return path === "" ? [] : [Img.decode(sys.readFile(path)!, 100000)!];
+    };
+    let job = H3Gen.h3Job(args[3]);
+    job.width = number(args, 6, 832); job.height = number(args, 5, 480); job.frames = number(args, 4, 124);
+    job.steps = o.steps; job.seed = o.seed; job.cache = o.cache; job.cacheStart = o.cacheStart;
+    job.start = picture(o.start); job.end = picture(o.end);
+    for (const turn of range(0, 2)) {
+        started = Task.now(); const began = started;
+        const out = h.generate(job, (stage, step, steps) => {
+            console.log(`${stage} ${step}/${steps} at ${Task.now() - began} ms`);
+            return true;
+        })!;
+        const encoded = Task.now();
+        let file: bytes = b"";
+        try { file = out.mp4(job.fps); } catch (m) { console.log(`MP4: ${m}`); return 1; }
+        sys.replaceFile(`${args[7]}.mp4`, file)!;
+        console.log(
+            `turn ${turn}: ${out.video.shape[3]}x${out.video.shape[2]}, ${out.video.shape[1]} frames in ${Task.now() - started} ms (MP4 ${Task.now() - encoded} ms)`
+        );
+        if (o.to === 1) { break; }
+    }
+    saveTunings(gpu, "/tmp/vok/diffusion/tune")!;
+    return 0;
+}
+/* The id vok gives H3 Ref2VA. */
+/** `enhance VIDEO DIR [EFFECT SIZE QUALITY SCALE CODEC]`: an enhance-video job's work on a file, without the worker
+ * (its limits are not checked): DIR/output.mp4. */
+function enhanceCommand(args: Vec<string>, ffmpeg: string): i64 {
+    const at = (i: i64, otherwise: string): string => args.length > i ? args[i] : otherwise;
+    const e: Enhance.Enhance = {
+        effect: at(3, "SUPER_RESOLUTION"),
+        size: at(4, "FHD"),
+        quality: at(5, "HIGH"),
+        scale: parseI64(at(6, "0")).valueOr(0)
+    };
+    const gpu = G.open()!;
+    const s = VideoDecode.sourceOf(ffmpeg, args[1])!;
+    try { sys.makeDirectories(args[2]); } catch {}
+    const how: J.Treatment = { e: e, times: 1, effort: "" };
+    try {
+        J.enhanceFile(gpu, ffmpeg, args[1], s, how, at(7, "h264"), args[2], () => true);
+    } catch (f) { console.log(`enhance: ${f.code} ${f.message}`); return 1; }
+    return 0;
+}
+/** `interpolate VIDEO DIR [TIMES QUALITY CODEC]`: an interpolate-video job's work on a file, without the worker (its
+ * limits are not checked): DIR/output.mp4. */
+function interpolateCommand(args: Vec<string>, ffmpeg: string): i64 {
+    const at = (i: i64, otherwise: string): string => args.length > i ? args[i] : otherwise;
+    const how: J.Treatment = { e: H.h3Upscale(), times: parseI64(at(3, "2")).valueOr(2), effort: at(4, "BALANCED") };
+    const gpu = G.open()!;
+    const s = VideoDecode.sourceOf(ffmpeg, args[1])!;
+    try { sys.makeDirectories(args[2]); } catch {}
+    try {
+        J.enhanceFile(gpu, ffmpeg, args[1], s, how, at(5, "h264"), args[2], () => true);
+    } catch (f) { console.log(`interpolate: ${f.code} ${f.message}`); return 1; }
+    return 0;
+}

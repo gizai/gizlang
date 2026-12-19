@@ -1,0 +1,399 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/lora: the one reader of LoRA files. It reads every common layout (PEFT's and diffusers' lora_A and lora_B,
+// kohya's lora_down and lora_up with an alpha, ComfyUI's diffusion_model prefix, kohya's names with underscores), scales
+// each by alpha / rank and its strength, and stacks several files into one low-rank update a linear: A's rows and B's
+// columns after each other, so N LoRAs cost one product of rank r1 + .. + rN. A model asks for a linear by its own
+// name, as several of the file's linears when the model fuses them (`to_q`, `to_k`, `to_v` of one QKV: their B
+// block-diagonal). A model merges the update into a weight (W + B A) or keeps it beside (Linear's a and b).
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "./tensor/core.vok";
+import * as TensorLazy from "./tensor/lazy.vok";
+import * as TensorRandom from "./tensor/random.vok";
+import {Tensor} from "./tensor/core.vok";
+import {storedOn} from "./weights.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as JsonText from "vok/json";
+import * as Path from "vok/path";
+import {Json} from "vok/json";
+import {IoError, Stream} from "vok/system";
+import {parseF64, parseI64} from "vok/text";
+import * as Math from "vok/math";
+
+/** A LoRA file and the strength it is applied at (1: as trained; 0 adds nothing; below 0 subtracts). */
+export type Spec = { path: string; strength: f64; };
+/** A linear's update in one file: its down (A [rank, in]) and up (B [out, rank]) tensors and its scale, alpha / rank
+ * times the file's strength. */
+export type Pair = { down: Stored; up: Stored; scale: f64; };
+/** Several LoRA files read as one: each file's pairs by the model's name of their linear. */
+export type Lora = { files: Vec<Map<string, Pair>>; paths: Vec<string>; };
+
+/** No LoRA. */
+export function none(): Lora { return { files: [], paths: [] }; }
+/** The LoRAs `specs`, their tensors read when a model asks for them. */
+export function lora(specs: Vec<Spec>): Lora throws string {
+    let l = none();
+    for (const s of specs) {
+        if (s.strength === 0) { continue; }
+        l.files.push(pairsIn(s.path, s.strength)); l.paths.push(s.path);
+    }
+    return l;
+}
+/** The LoRA of file `path` at strength 1 ("": none). */
+export function file(path: string): Lora throws string {
+    return path === "" ? none() : lora([{ path: path, strength: 1 }]);
+}
+/** Whether a LoRA path is clean (no traversal or control characters). Untrusted request payloads (`allowAbsolute = false`)
+ * allow only relative paths; trusted CLI flags and authenticated control routes (`allowAbsolute = true`) also allow absolute paths. */
+function validLoraPath(path: string, allowAbsolute: bool): bool {
+    if (path === "" || path.includes("\u0000")) { return false; }
+    const norm = path.replaceAll("\\", "/");
+    const abs = path.startsWith("\\\\") || Path.isAbsolute(norm);
+    if (!allowAbsolute && (abs || path.includes("\\"))) { return false; }
+    let start: i64 = 0;
+    if (norm.startsWith("/")) { start = 1; }
+    else if (allowAbsolute && abs && norm.byteLength >= 3 && norm.byteSlice(1, 3) === ":/") { start = 3; }
+    for (const seg of norm.byteSlice(start, norm.byteLength).split("/")) {
+        if (seg === "" || seg === "." || seg === "..") { return false; }
+    }
+    return true;
+}
+/** The LoRAs of a request (`loras`): a list of `{ path, strength }` (strength 1 when it has none) or of "PATH" or
+ * "PATH:STRENGTH" texts, or a form field's one text of them apart by commas. A path is a .safetensors file or a PEFT
+ * folder (adapter_config.json beside adapter_model.safetensors). */
+export function specsOf(j: Json, allowAbsolute: bool = false): Vec<Spec> throws string {
+    let texts: Vec<string> = []; let out: Vec<Spec> = [];
+    if (j.kind === "array") {
+        for (const item of j.items) {
+            if (item.kind === "object") {
+                out.push({ path: item.field("path").text(), strength: item.field("strength").numberOr(1) });
+            } else { texts.push(item.text()); }
+        }
+    } else if (j.text().trim() !== "") {
+        for (const t of j.text().split(",")) { texts.push(t.trim()); }
+    }
+    for (const t of texts) {
+        const colon = t.lastIndexOf(":");
+        const strength = colon > 0 ? parseF64(t.slice(colon + 1, t.length)) : undefined;
+        out.push(strength !== undefined ? { path: t.slice(0, colon), strength: strength } : { path: t, strength: 1 });
+    }
+    for (const s of out) {
+        if (!validLoraPath(s.path, allowAbsolute)) {
+            throw `the LoRA path ${s.path} is not allowed`;
+        }
+        if (!s.path.endsWith(".safetensors")) {
+            const parts = s.path.split("/");
+            const leaf = parts[parts.length - 1];
+            if (leaf.includes(".") || !sys.exists(`${s.path}/adapter_config.json`)) {
+                throw `the LoRA ${s.path} is not a .safetensors file or a PEFT folder`;
+            }
+        }
+    }
+    return out;
+}
+/** The tensors its files hold beside their pairs, by name (a later file's over an earlier one's): what a distillation
+ * replaces whole or adds to the model (pi-H3: its last blocks' linears as INT8, every AdaLN table, the final layer and a
+ * pixel head). A PEFT folder holds none. */
+export function Lora.others(self: Lora): Map<string, Stored> throws string {
+    let out = new Map<string, Stored>();
+    for (const path of self.paths) {
+        if (!path.endsWith(".safetensors")) { continue; }
+        for (const [name, s] of Safetensors.byName(Safetensors.storedIn(path))) {
+            if (name.startsWith("train.") || name.endsWith(".alpha")) { continue; }
+            let pair = false;
+            for (const i of range(0, DOWNS.length)) { pair = pair || name.endsWith(DOWNS[i]) || name.endsWith(UPS[i]); }
+            if (!pair) { out.set(name, s); }
+        }
+    }
+    return out;
+}
+/** Whether it holds no file. */
+export function Lora.empty(self: Lora): bool { return self.files.length === 0; }
+
+// The layouts of a linear's pair: down and up suffixes (PEFT and diffusers, kohya, older diffusers).
+// Stable Audio's are a module's weight parametrization, its rank and alpha in the file's metadata (lora_config).
+const DOWNS = [".lora_A.weight", ".lora_down.weight", ".lora.down.weight", ".parametrizations.weight.0.lora_A"];
+const UPS = [".lora_B.weight", ".lora_up.weight", ".lora.up.weight", ".parametrizations.weight.0.lora_B"];
+// The prefixes a trainer puts before the model's own names (ComfyUI, diffusers, PEFT, kohya's diffusion model).
+const PREFIXES = ["diffusion_model.", "model.diffusion_model.", "transformer.", "unet.", "base_model.model.", "lora_unet_", "lora_transformer_"];
+// A text encoder's pairs, which a diffusion model's LoRA may carry: its encoder runs without them.
+const TEXT = ["lora_te", "text_encoder", "te_", "te1_", "te2_"];
+
+/** File `path`'s pairs by their linear's name without its trainer's prefix, each scaled by alpha / rank (1 without an
+ * alpha) and `strength`. A file with a pair it cannot apply (DoRA's magnitude, LoHa, LoKr) is refused. */
+function pairsIn(path: string, strength: f64): Map<string, Pair> throws string {
+    // A PEFT folder: its adapter_model.safetensors, every pair scaled by its config's lora_alpha / r (rsLoRA: / sqrt r).
+    const peft = sys.exists(`${path}/adapter_config.json`);
+    let folderScale = 1.0;
+    if (peft) {
+        const config = Safetensors.jsonAt(`${path}/adapter_config.json`);
+        if (config.field("peft_type").text() !== "LORA" || config.field("use_dora").booleanOr(false)) {
+            throw `${path}: a PEFT adapter of LoRA (not DoRA) is read`;
+        }
+        if (config.field("alpha_pattern").keys().length > 0 || config.field("rank_pattern").keys().length > 0) {
+            throw `${path}: ranks or alphas by module are not read yet`;
+        }
+        const r = f64(config.field("r").integerOr(8)); const alpha = config.field("lora_alpha").numberOr(r);
+        if (r <= 0) { throw `${path}: PEFT LoRA rank must be positive`; }
+        folderScale = config.field("use_rslora").booleanOr(false) ? alpha / sqrt(r) : alpha / r;
+    } else {
+        const meta = Safetensors.metadataIn(path).field("lora_config").text();
+        if (meta !== "") {
+            const config = JsonText.parse(meta).mapErr(e => e.message);
+            if (config.field("adapter_type").text() !== "" && config.field("adapter_type").text() !== "lora") {
+                throw `${path}: a ${config.field("adapter_type").text()} adapter, not a LoRA`;
+            }
+            const r = config.field("rank").numberOr(0); const alpha = config.field("alpha").numberOr(r);
+            if (r > 0) { folderScale = alpha / r; }
+        }
+    }
+    const named = Safetensors.byName(Safetensors.storedIn(peft ? `${path}/adapter_model.safetensors` : path));
+    let pairs = new Map<string, Pair>();
+    for (const [name, s] of named) {
+        // A run of @vok/ai/llm/learn keeps its optimizers' tensors beside the adapter, under train.
+        if (name.startsWith("train.")) { continue; }
+        if (name.endsWith(".dora_scale") || name.endsWith(".magnitude") || name.includes(".hada_") || name.includes(".lokr_")) {
+            throw `${path}: ${name} is DoRA, LoHa or LoKr, not a LoRA`;
+        }
+        for (const i of range(0, DOWNS.length)) {
+            if (!name.endsWith(DOWNS[i])) { continue; }
+            const base = name.byteSlice(0, name.byteLength - DOWNS[i].byteLength);
+            const up = named.get(`${base}${UPS[i]}`);
+            if (up === undefined) { throw `${path}: ${name} has no ${UPS[i]}`; }
+            if (s.shape.length === 0 || s.shape[0] <= 0) { throw `${path}: ${name} has non-positive rank`; }
+            const alpha = named.get(`${base}.alpha`);
+            const rank = f64(s.shape[0]);
+            const scale = alpha !== undefined ? f64((alpha.read(0, 1))[0]) / rank : folderScale;
+            const own = modelName(base);
+            if (own !== "") { pairs.set(own, { down: s, up: up, scale: scale * strength }); }
+        }
+    }
+    if (pairs.size === 0) { throw `${path}: no LoRA pairs (lora_A and lora_B, or lora_down and lora_up)`; }
+    return pairs;
+}
+/** The model's name of a file's linear `base`: without its trainer's prefix, "" for a text encoder's. */
+function modelName(base: string): string {
+    for (const t of TEXT) { if (base.startsWith(t)) { return ""; } }
+    for (const p of PREFIXES) { if (base.startsWith(p)) { return base.byteSlice(p.byteLength, base.byteLength); } }
+    return base;
+}
+/** File `file`'s pair of the model's linear `name`: by its name, or (kohya) its name with underscores for dots. */
+function Lora.pairOf(self: Lora, file: i64, name: string): Option<Pair> {
+    const own = self.files[file].get(name);
+    if (own !== undefined) { return own; }
+    return self.files[file].get(name.replaceAll(".", "_"));
+}
+/** Every file's pair of the model's linear `name` (each A [rank, in], B [out, rank], its scale): a reader that merges
+ * them itself (@vok/ai/llm/convert's rows). */
+export function Lora.pairsOf(self: Lora, name: string): Vec<Pair> {
+    let out: Vec<Pair> = [];
+    for (const f of range(0, self.files.length)) { const p = self.pairOf(f, name); if (p !== undefined) { out.push(p); } }
+    return out;
+}
+/** Whether a file adapts any of the model's linears `parts`. */
+export function Lora.adapts(self: Lora, parts: Vec<string>): bool {
+    for (const f of range(0, self.files.length)) {
+        for (const p of parts) { if (self.pairOf(f, p) !== undefined) { return true; } }
+    }
+    return false;
+}
+/** The update of the model's linear made of the file's linears `parts` (their outputs after each other, as a fused
+ * QKV's), where it runs (BF16 on a GPU, else F32): [A [R, in], B [out, R]], every file's pairs stacked, the scales in B;
+ * [] when no file adapts it. Part j's rows take its B in its own columns, zeros elsewhere (block-diagonal). A file that
+ * adapts some of the parts (PEFT's q_proj and v_proj of a fused QKV) leaves the others' `outs[j]` rows at zero; without
+ * `outs` it is refused, as the rows of a part it lacks are not known. */
+export function Lora.pair(self: Lora, parts: Vec<string>, gpu: Option<Gpu>, outs: Vec<i64> = []): Vec<Tensor> throws string {
+    let downs: Vec<Tensor> = []; let ups: Vec<Tensor> = [];
+    for (const f of range(0, self.files.length)) {
+        let found: Vec<Option<Pair>> = []; let some = false;
+        for (const p of parts) { const pair = self.pairOf(f, p); found.push(pair); some = some || pair !== undefined; }
+        if (!some) { continue; }
+        let rank: i64 = 0; let all = true;
+        for (const p of found) { if (p !== undefined) { rank += p.down.shape[0]; } else { all = false; } }
+        if (!all && outs.length !== parts.length) { throw `${self.paths[f]}: adapts some of ${parts.join(", ")} but not all`; }
+        let at: i64 = 0; let rows: Vec<Tensor> = [];
+        for (const j of range(0, parts.length)) {
+            const p = found[j];
+            if (p === undefined) { rows.push(TensorCore.placedOn(TensorCore.zeros([outs[j], rank]), gpu)); continue; }
+            downs.push(placed(p.down, gpu, 1));
+            const r = p.down.shape[0]; const out = p.up.shape[0];
+            let row: Vec<Tensor> = [];
+            if (at > 0) { row.push(TensorCore.placedOn(TensorCore.zeros([out, at]), gpu)); }
+            row.push(placed(p.up, gpu, p.scale));
+            if (at + r < rank) { row.push(TensorCore.placedOn(TensorCore.zeros([out, rank - at - r]), gpu)); }
+            rows.push(row.length === 1 ? row[0] : TensorCore.concat(row, 1));
+            at += r;
+        }
+        ups.push(rows.length === 1 ? rows[0] : TensorCore.concat(rows, 0));
+    }
+    if (downs.length === 0) { return []; }
+    // Each file's B is [out, its rank]: the files' columns after each other match their A rows after each other.
+    const a = downs.length === 1 ? downs[0] : TensorCore.concat(downs, 0);
+    const b = ups.length === 1 ? ups[0] : TensorCore.concat(ups, 1);
+    // Where it runs as a linear does (storedOn): BF16 on a GPU.
+    return [a.cast(TensorCore.BF16), b.cast(TensorCore.BF16)];
+}
+/** Weight `w` ([out, in]) of the model's linear made of the file's linears `parts`, plus their update B A, in w's dtype. */
+export function Lora.merged(self: Lora, w: Tensor, parts: Vec<string>): Tensor throws string {
+    const pair = self.pair(parts, w.gpu());
+    if (pair.length === 0) { return w; }
+    const sum = TensorCore.lazyMatmul(pair[1], false, pair[0], false).add(TensorLazy.lazy(w));
+    return sum.evalIn(w.dtype());
+}
+/** The LoRAs with each linear named as the checkpoint of `weights` (its tensors' names without ".weight") names it:
+ * an adapter of a bare model (PEFT on a LlamaModel, as LLM2Vec's) names `layers.0.mlp.up_proj` where the checkpoint
+ * has `model.layers.0.mlp.up_proj`. An adapter of the model under another wrapper (Tinker's `language_model.` where
+ * the checkpoint has `model.llm.`) takes the checkpoint's wrapper on every name: the first name whose tail of three
+ * parts or more ends a checkpoint's name gives the two wrappers. Transformers' `lm_head` is a checkpoint's `unembed`
+ * where only that is known. */
+export function Lora.named(self: Lora, weights: Vec<string>): Lora {
+    let known = new Set<string>(); for (const w of weights) { known.add(w); }
+    const suffixed = (name: string): string => {
+        for (const w of weights) { if (w.endsWith(`.${name}`)) { return w; } }
+        return "";
+    };
+    // The adapter's wrapper and the checkpoint's.
+    let from = ""; let to = ""; let found = false;
+    for (const f of self.files) {
+        for (const [name, _] of f) {
+            if (found || known.has(name) || suffixed(name) !== "") { continue; }
+            const parts = name.split(".");
+            for (const i of range(1, parts.length - 2)) {
+                const tail = parts.slice(i, parts.length).join(".");
+                const w = known.has(tail) ? tail : suffixed(tail);
+                if (w === "") { continue; }
+                from = `${parts.slice(0, i).join(".")}.`; to = w.byteSlice(0, w.byteLength - tail.byteLength);
+                found = true; break;
+            }
+        }
+    }
+    let out: Lora = { files: [], paths: self.paths };
+    for (const f of self.files) {
+        let renamed = new Map<string, Pair>();
+        for (const [name, p] of f) {
+            let own = known.has(name) ? name : suffixed(name);
+            if (own === "") {
+                own = found && name.startsWith(from) ? `${to}${name.byteSlice(from.byteLength, name.byteLength)}` : name;
+            }
+            if (!known.has(own) && own.endsWith("lm_head")) {
+                const head = `${own.byteSlice(0, own.byteLength - 7)}unembed`;
+                if (known.has(head)) { own = head; }
+            }
+            renamed.set(own, p);
+        }
+        out.files.push(renamed);
+    }
+    return out;
+}
+/** Refuses the LoRA when a file adapts a linear that is not one of the model's `linears` (its names as Lora.pair takes
+ * them): a LoRA of another model, applied in part, would draw what its trainer never saw. */
+export function Lora.fits(self: Lora, linears: Vec<string>): void throws string {
+    let known = new Set<string>();
+    for (const l of linears) { known.add(l); known.add(l.replaceAll(".", "_")); }
+    for (const f of range(0, self.files.length)) {
+        let left: Vec<string> = [];
+        for (const [name, _] of self.files[f]) { if (!known.has(name)) { left.push(name); } }
+        if (left.length > 0) {
+            throw `${self.paths[f]}: ${left.length} of its linears are not this model's (${left.slice(0, Math.minI64(3, left.length)).join(", ")})`;
+        }
+    }
+}
+/** Stored tensor `s` times `scale`, F32 where it runs. */
+function placed(s: Stored, gpu: Option<Gpu>, scale: f64): Tensor throws string {
+    const t = storedOn(s, gpu, false);
+    if (scale === 1) { return t; }
+    return TensorLazy.lazy(t).mul(TensorLazy.lazy(TensorCore.scalar(scale))).eval();
+}
+/** The name of LoRAs `specs` that a model keeps to know it has them: their paths and strengths. */
+export function key(specs: Vec<Spec>): string {
+    let parts: Vec<string> = [];
+    for (const s of specs) { if (s.strength !== 0) { parts.push(`${s.path}@${s.strength}`); } }
+    return parts.join("|");
+}
+
+// ---- Training: a run's start and its PEFT folder ----------------------------------------------------------------
+// Every trainer (@vok/ai/llm/learn, @vok/ai/parts/tune) starts its pairs and writes its folder here, so what a run writes
+// is what this reader reads. Alpha is the rank: B A adds to W as it is.
+/** The file of a PEFT folder that holds the adapter, and a training run's state under `train.`. */
+export const ADAPTER = "adapter_model.safetensors";
+/** A new pair of a linear of `inputs` to `outputs` at `rank`, as PEFT starts one: A [rank, inputs] uniform within
+ * 1 / sqrt(inputs) (kaiming-uniform), B [outputs, rank] zero, so the model starts as it was. */
+export function start(key: TensorRandom.Key, inputs: i64, outputs: i64, rank: i64): Vec<Tensor> {
+    const bound = 1 / sqrt(f64(inputs));
+    return [TensorRandom.uniform(key, [rank, inputs], -bound, bound), TensorCore.zeros([outputs, rank])];
+}
+/** PEFT's entries of pair A ([rank, in]) and B ([out, rank]) of a linear made of the parts `names`, `widths` rows of B
+ * each in order: each part takes A and its rows of B, as PEFT holds each module of a fused linear. */
+export function entries(names: Vec<string>, widths: Vec<i64>, a: Tensor, b: Tensor): Vec<TensorCore.Named> {
+    let out: Vec<TensorCore.Named> = []; let from: i64 = 0;
+    for (const j of range(0, names.length)) {
+        out.push({ name: `${names[j]}.lora_A.weight`, tensor: a });
+        const rows = names.length === 1 ? b : b.slice(0, from, from + widths[j]).contiguous();
+        out.push({ name: `${names[j]}.lora_B.weight`, tensor: rows });
+        from += widths[j];
+    }
+    return out;
+}
+/** Writes adapter_config.json of a LoRA of `rank` on model `base` for PEFT's `task`: its target modules are the last
+ * parts of the linears' `names`. */
+export function config(folder: string, names: Vec<string>, rank: i64, base: string, task: string): void throws string {
+    let modules: Vec<string> = [];
+    for (const n of names) {
+        const leaf = n.byteSlice(n.lastIndexOf(".") + 1, n.byteLength);
+        if (!modules.includes(leaf)) { modules.push(leaf); }
+    }
+    const text = `{"peft_type":"LORA","task_type":${JsonText.quote(task)},"base_model_name_or_path":${JsonText.quote(base)},"r":${rank},`
+        + `"lora_alpha":${rank},"lora_dropout":0.0,"bias":"none","use_rslora":false,"use_dora":false,"fan_in_fan_out":false,`
+        + `"target_modules":[${modules.map((m: string): string => JsonText.quote(m)).join(",")}]}\n`;
+    try { sys.makeDirectories(folder); sys.replaceFile(`${folder}/adapter_config.json`, utf8(text)); }
+    catch (e) { throw `cannot write in ${folder}: ${e.message()}`; }
+}
+/** Writes the adapter `named` (entries') in `folder` with a run's tensors `state` under `train.` and the metadata
+ * `about` (a JSON object): one file, replaced whole. */
+export function write(folder: string, named: Vec<TensorCore.Named>, state: Vec<TensorCore.Named>, about: string = "{\"format\":\"pt\"}"): void throws string {
+    let all = named.map((n: TensorCore.Named): TensorCore.Named => ({ name: n.name, tensor: n.tensor.host() }));
+    for (const r of state) { all.push({ name: `train.${r.name}`, tensor: r.tensor.host() }); }
+    try {
+        sys.makeDirectories(folder);
+        using dir = sys.directory(folder);
+        dir.replaceWith(ADAPTER, (s): i64 throws IoError => TensorCore.writeSafetensors(s, all, about));
+    } catch (e) { throw `cannot write ${folder}/${ADAPTER}: ${e.message()}`; }
+}
+/** A folder's adapter as `write` left it: its tensors by name and the run's state (named without `train.`). */
+export type Saved = { tensors: Map<string, Tensor>; state: Vec<TensorCore.Named>; step: i64; };
+/** The adapter in `folder`, none where it holds none. */
+export function saved(folder: string): Option<Saved> throws string {
+    const path = `${folder}/${ADAPTER}`;
+    if (!sys.exists(path)) { return undefined; }
+    let data: bytes; try { data = sys.readFile(path); } catch (e) { throw `cannot read ${path}: ${e.message()}`; }
+    const about = Safetensors.metadataOf(data);
+    const step = parseI64(about.field("step").text());
+    let out: Saved = { tensors: new Map<string, Tensor>(), state: [], step: step.valueOr(0) };
+    for (const n of TensorCore.fromSafetensors(data)) {
+        if (n.name === "train.step") {
+            // Older diffusion checkpoints stored the step as an optimizer tensor.
+            if (step.kind !== "ok" && n.tensor.size() === 1) { out.step = i64(n.tensor.flat()[0]); }
+        }
+        else if (n.name.startsWith("train.")) { out.state.push({ name: n.name.byteSlice(6, n.name.byteLength), tensor: n.tensor }); }
+        else { out.tensors.set(n.name, n.tensor); }
+    }
+    return out;
+}
+/** Tensor `name` of a saved adapter in `folder`. */
+export function Saved.of(self: Saved, folder: string, name: string): Tensor throws string {
+    const t = self.tensors.get(name);
+    if (t === undefined) { throw `${folder}/${ADAPTER} has no ${name}`; }
+    return t;
+}
+/** The pair [A, B] of a module of linears `names` (each its prefix and name) as the file holds it: a fused module
+ * (query, key and value; gate and up) has one A, under the first name, and B is each linear's rows in order. A is
+ * [rank, inputs], of rank `rank`. */
+export function Saved.module(self: Saved, folder: string, names: Vec<string>, rank: i64): Vec<Tensor> throws string {
+    const a = self.of(folder, `${names[0]}.lora_A.weight`);
+    if (a.shape[0] !== rank) { throw `${folder}/${ADAPTER} is a LoRA of rank ${a.shape[0]}, not ${rank}`; }
+    let bs: Vec<Tensor> = [];
+    for (const n of names) { bs.push(self.of(folder, `${n}.lora_B.weight`)); }
+    return [a, bs.length === 1 ? bs[0] : TensorCore.concat(bs, 0)];
+}

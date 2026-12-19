@@ -1,0 +1,1475 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Routines and procedural code: CREATE and ALTER of functions and procedures, their calls (Conn.runRoutine, the
+// connection's invoke port), SQL and PL/pgSQL bodies, DO blocks, cursors, their variables and results, and the
+// firing of triggers.
+import * as Memory from "vok/memory";
+import {Value, ColumnDef, storageType, Schema} from "@vok/model/value";
+import {Engine, Tx} from "../core/engine.vok";
+import {COMMITS, ROLLBACKS} from "../core/metrics.vok";
+import {DbError, dbError, errorInfo, hinted, noColumn} from "@vok/model/error";
+import {Select, Expr, Statement, Item, Assign, Conflict, exprAny, exprOf, columnRef, lit, expr} from "@vok/model/sql/ast";
+import {asInt, assign, asText} from "@vok/model/sql/types/types";
+import {Rows} from "@vok/model/sql/batch";
+import {setNamed, windowed, Updatable, updatableView, searchPathOf} from "./bind.vok";
+import {mustOwn, mayUse, ownerKey, ownerIn, mustOwnRoutine, mayOwn} from "./catalog/acl.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {Conn, PlVar, PlRun, scalarVar, Cursor, PlScalar, colIndex, noRows, PlEntry} from "./conn.vok";
+import {
+    Routine,
+    triggersText,
+    inOnly,
+    routinesOf,
+    cloneModeText,
+    shownTypes,
+    routinesText,
+    signature,
+    withAttr
+} from "@vok/model/sql/catalog/routine";
+import {builtinTypeWord, builtinTable, clonedTriggers} from "./catalog/pgcatalog.vok";
+import {join as joinText, parseI64} from "vok/text";
+import {Dialect} from "@vok/model/sql/types/dialect";
+import {parse, syntaxError, normalType, hasAggregate} from "@vok/model/sql/parse";
+import {
+    Subst,
+    Decl,
+    Pl,
+    noSubst,
+    Elem,
+    parseBody,
+    substSelect,
+    castExpr,
+    positional,
+    argumentOf
+} from "./catalog/proc.vok";
+import {sqlstate, conditionState, oracleCode, predefinedNumber} from "@vok/model/sql/errors";
+import {partitionBoundRecord, partitionKeyRecord} from "@vok/model/sql/catalog/records";
+import {lex, Token, IDENT, QUOTED, END} from "@vok/model/sql/lex";
+import {HASH_PARTITION_SEED} from "./types/pghash.vok";
+import {join} from "vok/task";
+import {recordCells} from "./functions/fnjson.vok";
+import {recordText} from "@vok/model/sql/types/tsearch";
+import {} from "./select.vok";
+import {} from "./plroutine.vok";
+import {} from "./plvalue.vok";
+import {} from "./plpackage.vok";
+import {} from "./plcall.vok";
+import {} from "./pltrigger.vok";
+import {} from "./trigger.vok";
+
+export const NORMAL: i64 = 0;
+export const EXIT: i64 = 1;
+export const CONTINUE: i64 = 2;
+export const RETURN: i64 = 3;
+/** GOTO: `run.label` names the label to find in the statements around. */
+export const GOTO: i64 = 4;
+export function isRecordType(ty: string): bool {
+    const t = ty.toLowerCase();
+    return t === "record" || t.endsWith("%rowtype");
+}
+/** A value as a variable of declared type `ty` holds it. */
+export function coerceTo(v: Value, ty: string, dialect: Dialect): Value throws DbError {
+    const t = ty.toLowerCase();
+    if (
+        t === ""
+            || t.includes("%")
+            || t === "record"
+            || t.startsWith("any")
+            || t === "void"
+            || t === "trigger"
+            || v.isNull()
+    ) {
+        return v;
+    }
+    const def: ColumnDef = {
+        name: "",
+        ty: storageType(ty, dialect.affinity, dialect.dateIsTimestamp),
+        nullable: true,
+        declared: ty,
+        default: "",
+        fill: { kind: "null" }
+    };
+    try { const x = assign(v, def, dialect); return x; } catch (m) { throw m; }
+}
+export function PlRun.find(self: PlRun, name: string): i64 {
+    let i = self.vars.length - 1;
+    while (i >= 0) { if (self.vars[i].name === name) { return i; } i -= 1; }
+    // $n names the n-th parameter, named or not.
+    if (name.startsWith("$")) {
+        const matched = parseI64(name.byteSlice(1, name.byteLength)).option();
+        if (matched !== undefined) {
+            const n = matched;
+            if (n >= 1 && n <= self.params.length) { return self.params[n - 1]; }
+        }
+    }
+    return -1;
+}
+export function PlRun.setScalar(self: mut PlRun, name: string, v: Value): void {
+    const at = self.find(name);
+    if (at >= 0) { self.vars[at].value = v; } else { self.vars.push(scalarVar(name, "", v)); }
+}
+export function defaultCount(r: Routine): i64 {
+    let n: i64 = 0;
+    for (const p of r.params) { if (p.default !== "") { n += 1; } }
+    return n;
+}
+/** ALTER TRIGGER t ENABLE | DISABLE. */
+export function Conn.alterTrigger(self: mut Conn, e: mut Engine, s: Statement): Rows throws DbError {
+    const name = s.name.toLowerCase();
+    // A clone takes the name of the trigger it clones: rename that one, and its clones below follow.
+    if (
+        s.text === "rename"
+            && s.table !== ""
+            && !self.triggersOf(e, s.table.toLowerCase()).some(t => t.name === name)
+    ) {
+        for (const c of clonedTriggers(e, self.tx, s.table.toLowerCase())) {
+            if (c.name === name) {
+                throw hinted(
+                    dbError(
+                        { kind: "internal" },
+                        `cannot rename trigger "${name}" on table "${s.table.toLowerCase()}"`
+                    ),
+                    `Rename the trigger on the partitioned table "${c.table}" instead.`
+                );
+            }
+        }
+    }
+    for (const table of e.objectNamesIn(self.tx, "trigger")) {
+        if (s.table !== "" && s.table.toLowerCase() !== table) { continue; }
+        let ts = self.triggersOf(e, table);
+        for (const i of range(0, ts.length)) {
+            if (ts[i].name !== name) { continue; }
+            mustOwn(e, self.tx, self.roles, table);
+            if (s.text === "rename") {
+                const to = s.columns[0];
+                for (const t of ts) {
+                    if (t.name === to) {
+                        throw dbError(
+                            { kind: "duplicate_object" },
+                            `trigger "${t.name}" for relation "${table}" already exists`
+                        );
+                    }
+                }
+                if (ts[i].row && (e.objectIn(self.tx, "partkey", table) ?? "") !== "") {
+                    let below = [table]; let at: i64 = 0;
+                    while (at < below.length) {
+                        for (const kid of (e.objectIn(self.tx, "children", below[at]) ?? "").split("\n")) {
+                            if (kid === "" || (e.objectIn(self.tx, "partbound", kid) ?? "") === "") { continue; }
+                            for (const t of self.triggersOf(e, kid)) {
+                                if (t.name === to) {
+                                    throw dbError(
+                                        { kind: "duplicate_object" },
+                                        `trigger "${to}" for relation "${kid}" already exists`
+                                    );
+                                }
+                            }
+                            below.push(kid);
+                        }
+                        at += 1;
+                    }
+                    for (const kid of below.slice(1, below.length)) {
+                        const set = e.objectIn(self.tx, "trigger mode", kid) ?? "";
+                        for (const line of set.split("\n")) {
+                            const f = line.split("\t");
+                            if (f.length === 2 && f[0] === name) {
+                                e.setObject(
+                                    self.tx, "trigger mode", kid, cloneModeText(cloneModeText(set, name, ""), to, f[1])
+                                );
+                            }
+                        }
+                    }
+                }
+                ts[i].name = to;
+            } else { ts[i].mode = s.text === "enable" ? "O" : "D"; }
+            e.setObject(self.tx, "trigger", table, triggersText(ts));
+            return noRows();
+        }
+    }
+    let on = ""; if (s.table !== "") { on = ` for table "${s.table}"`; }
+    throw dbError({ kind: "missing_object" }, `trigger "${s.name}"${on} does not exist`);
+}
+/** The rows a partition bound holds, as a condition on the parent's key ("TRUE" for DEFAULT, which the router
+ * reaches last). A NULL key fails every range and list bound without NULL, so such a row goes to DEFAULT. */
+export function partitionCondition(key: string, bound: string): string {
+    const pk = partitionKeyRecord(key); const keys = pk.keys;
+    const b = partitionBoundRecord(bound);
+    if (b.kind === "default") { return "TRUE"; }
+    if (b.kind === "in") {
+        let vals = ""; let nulls = false;
+        for (const v of b.values) {
+            if (v.trim().toLowerCase() === "null") { nulls = true; continue; }
+            if (vals !== "") { vals += ", "; }
+            vals += v;
+        }
+        let out = "FALSE"; if (vals !== "") { out = `(${keys[0]}) IN (${vals})`; }
+        if (nulls) { out = `(${out} OR (${keys[0]}) IS NULL)`; }
+        return out;
+    }
+    if (b.kind === "range") {
+        return `(${rangeSide(keys, b.values, 0, true)}) AND (${rangeSide(keys, b.upper, 0, false)})`;
+    }
+    // A hash bound: PostgreSQL's row hash (pghash.vok), so a row goes to the same partition as there. A key hashes by
+    // its operator class's support function when the key names one, else by its type's own extended hash.
+    const fns = pk.support;
+    let h = "0";
+    for (const i of range(0, keys.length)) {
+        const fn = i < fns.length ? fns[i] : "";
+        const one = fn === "" ? `"\u0001hash_key"((${keys[i]}))` : `${fn}((${keys[i]}), ${HASH_PARTITION_SEED})`;
+        h = `"\u0001hash_combine"(${h}, ${one})`;
+    }
+    return `"\u0001hash_fits"(${h}, ${b.modulus}, ${b.remainder})`;
+}
+/** Key >= low (lower) or key < high (!lower), compared column by column; MINVALUE and MAXVALUE end the comparison. */
+function rangeSide(keys: Vec<string>, vals: Vec<string>, i: i64, lower: bool): string {
+    if (i >= keys.length || i >= vals.length) { return lower ? "TRUE" : "FALSE"; }
+    const v = vals[i].trim(); const w = v.toLowerCase();
+    if (w === "minvalue") { return lower ? "TRUE" : "FALSE"; }
+    if (w === "maxvalue") { return lower ? "FALSE" : "TRUE"; }
+    const k = `(${keys[i]})`; const rest = rangeSide(keys, vals, i + 1, lower);
+    return `${k}${(lower ? " > " : " < ")}(${v}) OR (${k} = (${v}) AND (${rest}))`;
+}
+/** Refuses partition key `k` (column `n` of the key) as PostgreSQL's ComputePartitionAttrs does: a system column,
+ * an aggregate, window or set-returning call, a subquery, a record or unknown value, a constant, or a type with
+ * no B-tree operator class. */
+export function Conn.partitionKeyCheck(self: Conn, e: Engine, t: Schema, k: string, n: i64): bool throws DbError {
+    const w = k.trim().toLowerCase();
+    for (const hidden of ["xmin", "xmax", "cmin", "cmax", "ctid", "tableoid"]) {
+        if (w === hidden) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_definition" } },
+                `cannot use system column "${hidden}" in partition key`
+            );
+        }
+    }
+    let stmts: Vec<Statement> = [];
+    try { const x = parse(`SELECT ${k}`); stmts = x; } catch { return true; }
+    if (stmts.length !== 1 || stmts[0].query.length === 0 || stmts[0].query[0].items.length === 0) {
+        return true;
+    }
+    const item = stmts[0].query[0].items[0]; const x = item.expr;
+    if (windowed(x)) {
+        throw dbError(
+            { kind: "query", cause: { kind: "invalid_window" } },
+            "window functions are not allowed in partition key expressions"
+        );
+    }
+    if (boundUses(x, "aggregate")) {
+        throw dbError(
+            { kind: "sqlstate", state: "42803" }, "aggregate functions are not allowed in partition key expressions"
+        );
+    }
+    if (boundUses(x, "subquery")) {
+        throw dbError({ kind: "sqlstate", state: "0A000" }, "cannot use subquery in partition key expression");
+    }
+    if (boundUses(x, "set") || (x.op === "call" && self.setOf(e, x.name))) {
+        throw dbError(
+            { kind: "sqlstate", state: "0A000" }, "set-returning functions are not allowed in partition key expressions"
+        );
+    }
+    if (x.op === "row") {
+        throw dbError({ kind: "sqlstate", state: "42P16" }, `partition key column ${n} has pseudo-type record`);
+    }
+    if (x.op === "lit" && x.value.kind === "text") {
+        throw dbError({ kind: "sqlstate", state: "42P16" }, `partition key column ${n} has pseudo-type unknown`);
+    }
+    if (!boundUses(x, "column")) {
+        throw dbError(
+            { kind: "query", cause: { kind: "invalid_definition" } }, "cannot use constant expression as partition key"
+        );
+    }
+    if (x.op === "column") {
+        const at = colIndex(t, x.name.toLowerCase());
+        const ty = at >= 0 ? (t.columns[at].declared).toLowerCase() : "";
+        if (
+            ty === "point"
+                || ty === "box"
+                || ty === "polygon"
+                || ty === "circle"
+                || ty === "line"
+                || ty === "lseg"
+                || ty === "path"
+                || ty === "xml"
+        ) {
+            if (item.alias !== "") {
+                throw dbError(
+                    { kind: "missing_object" },
+                    `operator class "${item.alias.toLowerCase()}" does not exist for access method "btree"`
+                );
+            }
+            throw dbError(
+                { kind: "missing_object" },
+                `data type ${ty} has no default operator class for access method "btree"`
+            );
+        }
+    }
+    return true;
+}
+/** Whether routine `name` returns a set (RETURNS SETOF or TABLE). */
+function Conn.setOf(self: Conn, e: Engine, name: string): bool {
+    try {
+        const r = self.routine(e, name, -1); const w = r.returns.toLowerCase();
+        return w.startsWith("setof") || w.startsWith("table");
+    } catch { return false; }
+}
+/** Refuses a partition bound value that is not a constant, as PostgreSQL does. */
+export function boundValueCheck(v: string): bool throws DbError {
+    const w = v.trim().toLowerCase();
+    if (w === "minvalue" || w === "maxvalue" || w === "null") { return true; }
+    let stmts: Vec<Statement> = [];
+    try { stmts = parse(`SELECT ${v}`); } catch (matchedError) { return true; }
+    if (stmts.length !== 1 || stmts[0].query.length === 0 || stmts[0].query[0].items.length === 0) {
+        return true;
+    }
+    const x = stmts[0].query[0].items[0].expr;
+    if (boundUses(x, "column")) {
+        throw dbError(
+            { kind: "sqlstate", state: "0A000" }, "cannot use column reference in partition bound expression"
+        );
+    }
+    if (boundUses(x, "aggregate")) {
+        throw dbError(
+            { kind: "sqlstate", state: "42803" }, "aggregate functions are not allowed in partition bound"
+        );
+    }
+    if (boundUses(x, "subquery")) {
+        throw dbError({ kind: "sqlstate", state: "0A000" }, "cannot use subquery in partition bound");
+    }
+    if (boundUses(x, "set")) {
+        throw dbError(
+            { kind: "sqlstate", state: "0A000" }, "set-returning functions are not allowed in partition bound"
+        );
+    }
+    return true;
+}
+/** Whether `x` holds a column reference, an aggregate, a subquery or a set-returning call (`what`). */
+function boundUses(x: Expr, what: string): bool {
+    return exprAny(x, (y: Expr): bool => {
+        if (what === "column" && y.op === "column") { return true; }
+        if (what === "aggregate" && y.op === "call" && hasAggregate(y, false)) { return true; }
+        if (
+            what === "subquery" && (y.op === "subquery" || y.op === "exists" || y.op === "insub" || y.query.length > 0)
+        ) {
+            return true;
+        }
+        if (what === "set" && y.op === "call" && setNamed(y.name.toLowerCase())) { return true; }
+        return false;
+    });
+}
+/** The tables that hold the session's temporary tables; the session forgets them (they are dropped as it ends). */
+export function Conn.takeTemps(self: mut Conn): Vec<string> {
+    let out: Vec<string> = []; for (const name of self.temps.keys()) { out.push(self.temps.get(name)!); }
+    self.temps = new Map<string, string>();
+    return out;
+}
+/** Closes the cursors the transaction owns: all but those WITH HOLD, and those too when it does not commit (KEPT false)
+ * and declared them (a cursor of an explicit transaction is created at the transaction's clock). */
+export function Conn.endCursors(self: mut Conn, kept: bool): void {
+    if (self.cursors.size() === 0) { return; }
+    for (const name of self.cursors.keys()) {
+        const c = self.cursors.get(name);
+        if (c !== undefined) {
+            if (!c.hold || (!kept && c.created === self.dialect.clock)) { self.cursors.delete(name); }
+        }
+    }
+    self.listCursors();
+}
+/** The open cursors as pg_cursors reads them, in the setting "\u0001cursors": name, query string, flags (4 holdable)
+ * and creation time per cursor. */
+export function Conn.listCursors(self: mut Conn): void {
+    let out = "";
+    for (const name of self.cursors.keys()) {
+        const c = self.cursors.get(name);
+        if (c !== undefined) {
+            let flags = c.flags;
+            if (c.hold) { flags += 4; }
+            out += `${name}\u0002${c.text}\u0002${flags}\u0002${c.created}\u0001`;
+        }
+    }
+    if (out === "") { self.gucs.delete("\u0001cursors"); } else { self.gucs.set("\u0001cursors", out); }
+}
+/** Where a FETCH or MOVE of `count` rows (`all`: every row) in direction `what` (forward, backward, absolute or
+ * relative) takes a cursor of `n` rows at `at` (0 before the first row, n + 1 after the last), and the rows it passes
+ * (1-based, in order). A `forwardOnly` cursor (NO SCROLL) refuses to move back. */
+type CursorMove = { at: i64; rows: Vec<i64>; };
+export function cursorMove(
+    at0: i64, n: i64, what: string, count0: i64, all: bool, forwardOnly: bool
+): CursorMove throws DbError {
+    let at = at0; let count = count0; let rows: Vec<i64> = [];
+    if (forwardOnly) {
+        let back = false;
+        if (what === "absolute") {
+            back = count <= 0 || count <= at;
+        } else if (what === "relative") {
+            back = count <= 0;
+        }
+        else if (!all) {
+            back = (what === "backward") === (count > 0) || count === 0;
+        } else {
+            back = what === "backward";
+        }
+        if (back) {
+            throw hinted(
+                dbError({ kind: "sqlstate", state: "55000" }, "cursor can only scan forward"),
+                "Declare it with SCROLL option to enable backward scan."
+            );
+        }
+    }
+    if (what === "absolute" || what === "relative") {
+        let to = at + count;
+        if (what === "absolute") { to = count; if (count < 0) { to = n + 1 + count; } }
+        if (to < 0) { to = 0; } if (to > n + 1) { to = n + 1; }
+        if (to >= 1 && to <= n) { rows.push(to); }
+        return { at: to, rows: rows };
+    }
+    let forward = what === "forward";
+    if (count < 0) { forward = !forward; count = -count; }
+    while (rows.length < count) {
+        if (forward) { if (at > n) { break; } at += 1; if (at > n) { break; } }
+        else { if (at < 1) { break; } at -= 1; if (at < 1) { break; } }
+        rows.push(at);
+    }
+    return { at: at, rows: rows };
+}
+/** PL/pgSQL's checks of RETURN as a function is made: no value where the result is the OUT parameters, a set, nothing
+ * or a procedure's; a value where it is a scalar. */
+export function returnsChecked(stmts: Vec<Pl>, r: Routine): bool throws DbError {
+    if (r.returns === "trigger" || r.returns === "event_trigger") { return true; }
+    let outs = false; for (const p of r.params) { if (!inOnly(p)) { outs = true; } }
+    const set = r.returns.startsWith("setof") || r.returns === "table";
+    for (const s of stmts) {
+        if (s.op === "return") {
+            if (s.text !== "") {
+                let what = "";
+                if (r.kind === "procedure") {
+                    what = "in a procedure";
+                } else if (set) {
+                    what = "in function returning set";
+                }
+                else if (outs) {
+                    what = "in function with OUT parameters";
+                } else if (r.returns === "void") {
+                    what = "in function returning void";
+                }
+                if (what !== "") {
+                    throw dbError({ kind: "type_mismatch" }, `RETURN cannot have a parameter ${what}`);
+                }
+            } else if (r.kind === "function" && !set && !outs && r.returns !== "void" && r.returns !== "") {
+                throw dbError({ kind: "syntax" }, "missing expression at or near \";\"");
+            }
+        }
+        for (const k of s.kids) { returnsChecked(k, r); }
+    }
+    return true;
+}
+/** One argument of a cursor: the parameter it binds and its expression. */
+export type CursorArg = { slot: i64; text: string; };
+/** The arguments of cursor `name` bound to its parameters ("name type" each), by position or as name := x. */
+export function cursorArgs(name: string, params: Vec<string>, args: Vec<string>): Vec<CursorArg> throws DbError {
+    if (args.length !== params.length) {
+        throw dbError(
+            { kind: "syntax" },
+            `${`${(args.length < params.length ? "not enough" : "too many")} arguments for cursor "${name}`}"`
+        );
+    }
+    let out: Vec<CursorArg> = []; let set: Vec<bool> = [];
+    for (const p of params) { set.push(false); }
+    for (const k of range(0, args.length)) {
+        let slot = k; let x = args[k];
+        let cut = x.byteIndexOf(":="); if (cut < 0) { cut = x.byteIndexOf("=>"); }
+        if (cut > 0) {
+            const given = (x.byteSlice(0, cut).trim()).toLowerCase(); slot = -1;
+            for (const j of range(0, params.length)) { if (params[j].split(" ")[0] === given) { slot = j; } }
+            if (slot < 0) {
+                throw dbError({ kind: "syntax" }, `cursor "${name}" has no argument named "${given}"`);
+            }
+            x = x.byteSlice(cut + 2, x.byteLength);
+        }
+        if (set[slot]) {
+            throw dbError(
+                { kind: "syntax" },
+                `value for parameter "${params[
+                    slot
+                ].split(
+                    " "
+                )[
+                    0
+                ]}" of cursor "${name}" specified more than once`
+            );
+        }
+        set[slot] = true; out.push({ slot: slot, text: x });
+    }
+    return out;
+}
+/** PL/pgSQL's checks of cursor uses as a routine is made: the arguments of OPEN and FOR match the parameters of the
+ * declared cursor, and FOR reads a bound cursor. `decls` are the declarations in scope, innermost last. */
+export function cursorsChecked(stmts: Vec<Pl>, decls: Vec<Decl>): bool throws DbError {
+    for (const s of stmts) {
+        let inner = decls;
+        if (s.op === "block") { for (const d of s.decls) { inner.push(d); } }
+        if (s.op === "open" || (s.op === "forq" && s.level === "cursor")) {
+            const name = s.op === "open" ? s.label.toLowerCase() : s.text;
+            let at = decls.length - 1;
+            while (at >= 0 && decls[at].name.toLowerCase() !== name) { at -= 1; }
+            if (at >= 0) {
+                const c = decls[at].cursor;
+                if (c.startsWith("\u0002")) { cursorArgs(name, c.split("\u0002")[1].split("\u0003"), s.texts); }
+                else if (s.op === "forq" && c === "") {
+                    throw dbError({ kind: "syntax" }, "cursor FOR loop must use a bound cursor variable");
+                }
+            }
+        }
+        for (const k of s.kids) { cursorsChecked(k, inner); }
+    }
+    return true;
+}
+/** The variables of a body that shadow one of an outer scope (plpgsql.extra_warnings shadowed_variables), in order:
+ * a block's declarations and a cursor's parameters against the names around them. `outer` are the names in scope. */
+export function shadowing(stmts: Vec<Pl>, outer: Vec<string>, out: mut Vec<string>): void {
+    for (const s of stmts) {
+        let inner = outer;
+        if (s.op === "block") {
+            for (const d of s.decls) {
+                const n = d.name.toLowerCase();
+                if (outer.includes(n)) { out.push(n); }
+                if (d.cursor.startsWith("\u0002")) {
+                    for (const p of d.cursor.split("\u0002")[1].split("\u0003")) {
+                        const pn = p.split(" ")[0];
+                        if (inner.includes(pn) || outer.includes(pn)) { out.push(pn); }
+                    }
+                }
+                inner.push(n);
+            }
+        }
+        for (const k of s.kids) { shadowing(k, inner, out); }
+    }
+}
+/** Keeps ENTRY, a routine's statement or expression made ready, under KEY in the session's cache (at most 4096). The
+ * entry is made before the state is held: a statement in a routine runs other routines, which keep theirs meanwhile, and
+ * a store of the state loaded before dropped them. */
+export function Conn.plKeep(self: Conn, key: string, entry: PlEntry): void {
+    let st = Memory.take(self.pl);
+    if (st.plStmts.size() >= 4096) { st.plStmts = new Map<string, PlEntry>(); }
+    st.plStmts.set(key, entry);
+    Memory.store(self.pl, st);
+}
+/** The parsed body of a routine, parsed once per connection. */
+export function Conn.plTree(self: mut Conn, key: string, body: string): Pl throws DbError {
+    const t2 = Memory.load(self.pl).trees.get(key);
+    if (t2 !== undefined) { return t2; }
+    let t: Pl;
+    try { t = parseBody(body); } catch (m) { throw syntaxError(m); }
+    // The tree is made before the state is held (Conn.plKeep): nothing waits between the take and the store.
+    let st = Memory.take(self.pl);
+    if (st.trees.size() >= 256) { st.trees = new Map<string, Pl>(); }
+    st.trees.set(key, t);
+    Memory.store(self.pl, st);
+    return t;
+}
+/** A mark that the variables after it (to the end of their block) are qualified by `label`: a block's label or a
+ * routine's name, as `label.v`. */
+export function labelVar(label: string): PlVar {
+    let v = scalarVar(`\u0001${label.toLowerCase()}`, "", { kind: "null" });
+    v.kind = "label";
+    return v;
+}
+/** The substitution of a routine's variables at this point: each as a parameter, innermost first. `shared` are the
+ * session's package variables (`p.v`), also `v` inside package `run.pkg`; a local of that name comes first. */
+export function PlRun.subst(self: PlRun, shared: Vec<PlVar>): Subst { return self.scope(shared, false); }
+/** PlRun.subst, also reading the collection variables: Subst.reads lists what the statement's parameters after the
+ * variables' hold (the session fills them in, Conn.plReads). */
+export function PlRun.substReads(self: PlRun, shared: Vec<PlVar>): Subst { return self.scope(shared, true); }
+function PlRun.scope(self: PlRun, shared: Vec<PlVar>, reads: bool): Subst {
+    let s: Subst = {
+        names: [],
+        values: [],
+        positional: [],
+        tables: [],
+        physical: [],
+        colls: [],
+        base: 0,
+        reads: undefined,
+        conflict: self.conflict
+    };
+    let n: i64 = 0;
+    let selfAttributes: Vec<string> = []; let selfValues: Vec<Expr> = [];
+    // The label of each variable: the last mark before it.
+    let labels: Vec<string> = []; let current = "";
+    for (const v of self.vars) {
+        if (v.kind === "label") { current = v.name.byteSlice(1, v.name.byteLength); }
+        labels.push(current);
+    }
+    let i = self.vars.length - 1;
+    while (i >= 0) {
+        const v = self.vars[i];
+        const q = labels[i] === "" ? "" : `${labels[i]}.`;
+        if (v.kind !== "") {
+            if (reads && v.kind !== "type" && v.kind !== "label") { s.colls.push(v.name); }
+        } else if (v.record) {
+            for (const f of v.fields) {
+                n += 1;
+                let p = expr("param");
+                p.name = `${n}`;
+                s.names.push(`${v.name}.${f}`);
+                s.values.push(p);
+                if (q !== "") { s.names.push(`${q}${v.name}.${f}`); s.values.push(p); }
+            }
+        } else if (v.cursor === "" || self.language === "plpgsql") {
+            // An array variable's text is of its declared type: a || 3 appends.
+            n += 1;
+            let p = expr("param");
+            p.name = `${n}`;
+            if (self.language === "plpgsql" && v.ty.endsWith("]")) { p = castExpr(p, v.ty); }
+            // An object of PL/SQL is its value cast to its type, which a member call finds the type by.
+            const whole = self.language === "plsql" && v.fields.length > 0 ? castExpr(p, v.ty) : p;
+            s.names.push(v.name);
+            s.values.push(whole);
+            if (q !== "") { s.names.push(q + v.name); s.values.push(whole); }
+            // A composite parameter's fields: (p::type).f.
+            for (const f of v.fields) {
+                let fx = expr("field");
+                fx.args = [castExpr(p, v.ty)];
+                fx.name = f;
+                s.names.push(`${v.name}.${f}`);
+                s.values.push(fx);
+            }
+            // The attributes of SELF are names in a member of an object type.
+            if (self.language === "plsql" && v.name === "self") {
+                for (const f of v.fields) {
+                    let fx = expr("field");
+                    fx.args = [castExpr(p, v.ty)];
+                    fx.name = f;
+                    selfAttributes.push(f);
+                    selfValues.push(fx);
+                }
+            }
+        }
+        i -= 1;
+    }
+    for (const k of range(0, selfAttributes.length)) {
+        if (!s.names.includes(selfAttributes[k])) { s.names.push(selfAttributes[k]); s.values.push(selfValues[k]); }
+    }
+    for (const at of self.params) {
+        const name = self.vars[at].name;
+        for (const j of range(0, s.names.length)) {
+            if (s.names[j] === name) { s.positional.push(s.values[j]); break; }
+        }
+    }
+    for (const v of shared) {
+        if (v.cursor !== "" || v.kind !== "" || v.name.endsWith(".")) { continue; }
+        n += 1; let p = expr("param"); p.name = `${n}`; s.names.push(v.name); s.values.push(p);
+        if (self.pkg !== "" && v.name.startsWith(`${self.pkg}.`)) {
+            s.names.push(v.name.byteSlice(self.pkg.byteLength + 1, v.name.byteLength));
+            s.values.push(p);
+        }
+    }
+    if (s.colls.length > 0) { s.base = n; s.reads = Memory.create<Vec<Elem>>([]); }
+    return s;
+}
+/** The values of PlRun.subst's parameters, in its order. */
+export function PlRun.args(self: PlRun, shared: Vec<PlVar>): Vec<Value> {
+    let out: Vec<Value> = [];
+    let i = self.vars.length - 1;
+    while (i >= 0) {
+        const v = self.vars[i];
+        if (v.kind !== "") {} else if (v.record) {
+            for (const x of v.values) { out.push(x); }
+        } else if (v.cursor === "" || self.language === "plpgsql") {
+            out.push(v.value);
+        }
+        i -= 1;
+    }
+    for (const v of shared) { if (v.cursor === "" && v.kind === "" && !v.name.endsWith(".")) { out.push(v.value); } }
+    return out;
+}
+/** The scope's shape: which names stand for which parameters (part of each cache key). */
+export function PlRun.shape(self: PlRun, shared: Vec<PlVar>): string {
+    let out = "";
+    let i = self.vars.length - 1;
+    while (i >= 0) {
+        const v = self.vars[i];
+        out += v.name;
+        if (v.kind !== "") { out += "[]"; } else if (v.record) { out += `(${v.fields.join(",")})`; }
+        out += ",";
+        i -= 1;
+    }
+    if (shared.length > 0) { out += `|${self.pkg}|`; for (const v of shared) { out += `${v.name},`; } }
+    if (self.conflict !== "") { out += `#${self.conflict}`; }
+    return out;
+}
+export function Conn.plScalar(self: Conn, e: Engine, x: Expr): Option<PlScalar> {
+    let b = self.binder(e); const bound = b.expr(x, []);
+    if (
+        b.error !== ""
+            || b.subs.length > 0
+            || b.aggs.length > 0
+            || b.wins.length > 0
+            || b.calls.length > 0
+            || b.seqs.length > 0
+            || b.locks.length > 0
+            || b.promotes
+            || b.works > 0
+    ) {
+        return undefined;
+    }
+    return { x: bound, fns: b.fns, params: b.params };
+}
+/** The portal OPEN makes for cursor variable `v`: the name it holds (a bound cursor starts NULL), else a new unnamed
+ * one; PL/SQL's are always new. */
+export function Conn.portalName(self: Conn, run: PlRun, v: PlVar): string throws DbError {
+    if (run.language !== "plsql" && !v.value.isNull()) {
+        const name = asText(v.value);
+        if (self.cursors.get(name) !== undefined) {
+            throw dbError({ kind: "sqlstate", state: "42P03" }, `cursor "${name}" already in use`);
+        }
+        return name;
+    }
+    let k: i64 = 1; while (self.cursors.get(`<unnamed portal ${k}>`) !== undefined) { k += 1; }
+    return `<unnamed portal ${k}>`;
+}
+/** The portal cursor variable `v` names. */
+export function portalOf(v: PlVar): string throws DbError {
+    if (v.value.isNull()) {
+        throw dbError({ kind: "sqlstate", state: "24000" }, `cursor variable "${v.name}" is null`);
+    }
+    return asText(v.value);
+}
+export function fieldsMismatch(): DbError {
+    return dbError({ kind: "type_mismatch" }, "number of source and target fields in assignment does not match");
+}
+/** The arguments `texts` of a call of `r` in the order of its parameters: the named ones put in their places, a gap
+ * filled with the parameter's default. */
+export function orderedArguments(r: Routine, texts: Vec<string>): Vec<string> throws DbError {
+    let out: Vec<string> = []; let given: Vec<bool> = [];
+    for (const p of r.params) { out.push(""); given.push(false); }
+    let positional: i64 = 0; let top: i64 = -1;
+    for (const t of texts) {
+        const one = argumentOf(t);
+        let at = positional;
+        if (one[0] === "") {
+            positional += 1;
+        } else {
+            at = -1;
+            for (const i of range(0, r.params.length)) { if (r.params[i].name.toLowerCase() === one[0]) { at = i; } }
+            if (at < 0) {
+                throw dbError({ kind: "syntax" }, `${r.name} has no parameter named ${one[0]}`);
+            }
+        }
+        if (at >= r.params.length || given[at]) {
+            throw dbError({ kind: "syntax" }, `wrong number or types of arguments in call to ${r.name}`);
+        }
+        out[at] = one[1]; given[at] = true;
+        if (at > top) { top = at; }
+    }
+    let result: Vec<string> = [];
+    for (const i of range(0, top + 1)) {
+        if (!given[i] && r.params[i].default === "") {
+            throw dbError({ kind: "syntax" }, `wrong number or types of arguments in call to ${r.name}`);
+        }
+        result.push(given[i] ? out[i] : r.params[i].default);
+    }
+    return result;
+}
+/** Oracle's UPDATE t SET ROW = r and INSERT INTO t VALUES r with a record r: the record's fields written out. */
+export function rowForms(text: string, run: PlRun): string {
+    let toks: Vec<Token> = [];
+    try { toks = lex(text); } catch (m) { return text; }
+    let out = ""; let last: i64 = 0; let i: i64 = 0;
+    while (toks[i].kind !== END) {
+        const w = toks[i].text.toLowerCase();
+        let rec: i64 = -1; let from: i64 = 0; let to: i64 = 0; let update = false;
+        if (
+            w === "set"
+                && toks[i + 1].text.toLowerCase() === "row"
+                && toks[i + 2].text === "="
+                && toks[i + 3].kind === IDENT
+        ) {
+            rec = run.find(toks[i + 3].text.toLowerCase()); update = true;
+            from = toks[i + 1].at; to = toks[i + 3].at + toks[i + 3].text.byteLength;
+        } else if (w === "values" && toks[i + 1].kind === IDENT) {
+            rec = run.find(toks[i + 1].text.toLowerCase());
+            from = toks[i + 1].at; to = toks[i + 1].at + toks[i + 1].text.byteLength;
+        }
+        if (rec >= 0 && run.vars[rec].record) {
+            const name = run.vars[rec].name;
+            let parts: Vec<string> = [];
+            for (const f of run.vars[rec].fields) {
+                parts.push(update ? `${f} = ${name}.${f}` : `${name}.${f}`);
+            }
+            out += text.byteSlice(last, from) + (update ? joinText(parts, ", ") : `(${joinText(parts, ", ")})`);
+            last = to;
+        }
+        i += 1;
+    }
+    return out + text.byteSlice(last, text.byteLength);
+}
+export function handles(conds: string, err: DbError, vars: Vec<PlVar>): bool {
+    const info = errorInfo(err); if (info.kind === "blocked") { return false; }
+    const state = sqlstate(err);
+    for (const c0 of conds.split("|")) {
+        const c = c0.toLowerCase();
+        // OTHERS does not catch an assertion failure or a cancel.
+        if (c === "others") { if (state === "P0004" || state === "57014") { continue; } return true; }
+        // An exception with an Oracle number (PRAGMA EXCEPTION_INIT) catches the errors of that number.
+        let numbered = false;
+        for (const v of vars) {
+            if (v.name === c && v.ty === "exception" && !v.value.isNull()) {
+                numbered = true;
+                let n = asInt(v.value);
+                if (n < 0) { n = 0 - n; }
+                if (oracleCode(err) === n) { return true; }
+            }
+        }
+        if (numbered) { continue; }
+        if (c.startsWith("sqlstate ")) {
+            if (c.byteSlice(9, c.byteLength) === state.toLowerCase()) { return true; }
+            continue;
+        }
+        if (info.kind === "exception" && info.name === c) { return true; }
+        // A predefined exception is also the Oracle number of its error: an error of this engine's own state (GZ...) has it.
+        const known = predefinedNumber(c);
+        if (known > 0 && oracleCode(err) === known) { return true; }
+        // Conversions that fail in PL/SQL's own expressions raise VALUE_ERROR (ORA-06502).
+        if (c === "value_error" && (state === "GZ6502" || state === "22001")) { return true; }
+        const named = conditionState(c);
+        if (named === "") { continue; }
+        // A class name (two characters and 000) covers its class.
+        if (named.endsWith("000") && state.startsWith(named.byteSlice(0, 2))) { return true; }
+        if (named === state) { return true; }
+    }
+    return false;
+}
+/** After one pass of a loop body: whether the loop goes on, stops (NORMAL) or passes the code up. */
+export function loopNext(run: mut PlRun, code: i64, label: string): i64 {
+    if (code === EXIT || code === CONTINUE) {
+        if (run.label === "" || run.label === label) {
+            run.label = "";
+            if (code === EXIT) { return EXIT; }
+            return CONTINUE;
+        }
+        return -code;
+    }
+    if (code === RETURN) { return -RETURN; }
+    if (code === GOTO) { return -GOTO; }
+    return CONTINUE;
+}
+/** Formats RAISE's message: each % takes the next argument, %% is a percent sign. */
+export function raised(format: string, args: Vec<Value>): string {
+    let out = "";
+    const d = utf8(format);
+    let k: i64 = 0;
+    let i: i64 = 0;
+    let start: i64 = 0;
+    while (i < d.length) {
+        if (d[i] === 37u) {
+            out += string(d.slice(start, i));
+            if (i + 1 < d.length && d[i + 1] === 37u) { out += "%"; i += 2; start = i; continue; }
+            if (k < args.length) { if (args[k].isNull()) { out += "<NULL>"; } else { out += args[k].show(); } }
+            k += 1; i += 1; start = i;
+            continue;
+        }
+        i += 1;
+    }
+    out += string(d.slice(start, d.length));
+    return out;
+}
+/** A REFERENCES target (Parser.reference: table \u0002 columns ...) with its table named as stored: `name` (the one
+ * being made) as `physical`, others as an unqualified name reaches them (Conn.nameSubst). */
+export function Conn.tableReference(self: Conn, e: Engine, reference: string, name: string, physical: string): string {
+    const at = reference.byteIndexOf("\u0002"); if (at < 0) { return reference; }
+    const target = reference.byteSlice(0, at).toLowerCase(); const rest = reference.byteSlice(at, reference.byteLength);
+    if (target === name) { return physical + rest; }
+    const p = self.nameSubst(e).table(target); if (p !== "") { return p + rest; }
+    return reference;
+}
+/** `x` with the columns of view `view` (alias `alias`) replaced by what they read of its table. */
+function viewExpr(x: Expr, u: Updatable, view: string, alias: string): Expr {
+    if (
+        x.op === "column"
+            && (x.table === "" || x.table.toLowerCase() === view || (alias !== "" && x.table.toLowerCase() === alias))
+    ) {
+        for (const i of range(0, u.columns.length)) {
+            if (u.columns[i].toLowerCase() === x.name.toLowerCase()) { return u.exprs[i]; }
+        }
+        // The view's name or alias alone is its whole row, of the view's row type.
+        if (x.table === "" && (x.name.toLowerCase() === view || (alias !== "" && x.name.toLowerCase() === alias))) {
+            let w = exprOf("cast", [exprOf("row", u.exprs)]);
+            w.ty = view;
+            return w;
+        }
+        return x;
+    }
+    let y = x;
+    let args: Vec<Expr> = []; for (const a of x.args) { args.push(viewExpr(a, u, view, alias)); } y.args = args;
+    let filter: Vec<Expr> = [];
+    for (const a of x.filter) { filter.push(viewExpr(a, u, view, alias)); }
+    y.filter = filter;
+    // A subquery reads the view's row by qualified names (v.c): each is what c reads, on the table's row.
+    if (x.query.length > 0) {
+        let s: Subst = noSubst();
+        const own = u.alias !== "" ? u.alias : u.table.byteSlice(u.table.byteLastIndexOf(".") + 1, u.table.byteLength);
+        for (const i of range(0, u.columns.length)) {
+            const v = sourceQualified(u.exprs[i], own); const c = u.columns[i].toLowerCase();
+            s.names.push(`${view}.${c}`); s.values.push(v);
+            if (alias !== "") { s.names.push(`${alias}.${c}`); s.values.push(v); }
+        }
+        let qs: Vec<Select> = []; for (const q of x.query) { qs.push(substSelect(q, s)); } y.query = qs;
+    }
+    return y;
+}
+/** `x` with each EXCLUDED.c of a view column c as what c reads, on EXCLUDED's row of the table. */
+function excludedExpr(x: Expr, u: Updatable): Expr {
+    if (x.op === "column" && x.table.toLowerCase() === "excluded") {
+        for (const i of range(0, u.columns.length)) {
+            if (u.columns[i].toLowerCase() === x.name.toLowerCase()) { return qualified(u.exprs[i], "excluded"); }
+        }
+        return x;
+    }
+    let y = x;
+    let args: Vec<Expr> = []; for (const a of x.args) { args.push(excludedExpr(a, u)); } y.args = args;
+    return y;
+}
+/** `x` with each column it reads without a table qualified by `table` ("" keeps `x`). */
+export function sourceQualified(x: Expr, table: string): Expr {
+    if (table === "") { return x; }
+    let y = x;
+    if (x.op === "column") { if (x.table === "") { y.table = table; } return y; }
+    let args: Vec<Expr> = []; for (const a of x.args) { args.push(sourceQualified(a, table)); } y.args = args;
+    return y;
+}
+/** `x` with each column it reads qualified by `table`. */
+function qualified(x: Expr, table: string): Expr {
+    let y = x;
+    if (x.op === "column") { y.table = table; return y; }
+    let args: Vec<Expr> = []; for (const a of x.args) { args.push(qualified(a, table)); } y.args = args;
+    return y;
+}
+/** The table column that view column `name` writes, or the error that it cannot. */
+function viewColumn(u: Updatable, view: string, name: string, verb: string): string throws DbError {
+    for (const i of range(0, u.columns.length)) {
+        if (u.columns[i].toLowerCase() !== name.toLowerCase()) { continue; }
+        if (u.exprs[i].op !== "column") {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" }, `cannot ${verb} column "${u.columns[i]}" of view "${view}"`
+            );
+        }
+        return u.exprs[i].name;
+    }
+    throw noColumn(name, view);
+}
+/** INSERT, UPDATE or DELETE on a view: the same statement on the view's table, through each view below it, at most `levels` views down. */
+export function Conn.throughView(self: Conn, e: Engine, s0: Statement, levels: i64): Statement throws DbError {
+    let s = s0;
+    // A view WITH CASCADED CHECK OPTION checks the conditions of every view below it too.
+    let cascade = false;
+    for (const depth of range(0, levels)) {
+        const view = s.table.toLowerCase();
+        if (e.schemaIn(self.tx, view) !== undefined) { return s; }
+        let text = "";
+        const t = e.objectIn(self.tx, "view", view);
+        if (t !== undefined) { text = t; } else { return s; }
+        if (text === "") { return s; }
+        const m = e.objectIn(self.tx, "viewcheck", view);
+        if (m !== undefined) {
+            if (m === "readonly") {
+                throw dbError(
+                    { kind: "sqlstate", state: "GZ399" }, "cannot perform a DML operation on a read-only view"
+                );
+            }
+        }
+        // A view below with rules or INSTEAD OF triggers for the write takes it there (Conn.work).
+        if (depth > 0) {
+            if ((self.rulesOn(e, view, s.op)).length > 0) { return s; }
+            for (const trig of self.firing(e, view)) { if (trig.fires("instead", s.op, true)) { return s; } }
+        }
+        let verb = "insert into";
+        if (s.op === "update") { verb = "update"; } else if (s.op === "delete") { verb = "delete from"; }
+        let u: Updatable = { table: "", alias: "", columns: [], exprs: [], where: [] };
+        try {
+            const x = updatableView(e, self.tx, view, text, 0);
+            u = x;
+        } catch (why) {
+            throw dbError({ kind: "sqlstate", state: "55000" }, `cannot ${verb} view "${view}": ${why}`);
+        }
+        // With FROM or USING, the table's columns are qualified: another relation may have the same names.
+        if (s.from.length > 0) {
+            let own = u.alias;
+            if (own === "") { own = u.table.byteSlice(u.table.byteLastIndexOf(".") + 1, u.table.byteLength); }
+            let exprs: Vec<Expr> = [];
+            for (const x of u.exprs) { exprs.push(sourceQualified(x, own)); }
+            u.exprs = exprs;
+            let conds: Vec<Expr> = [];
+            for (const x of u.where) { conds.push(sourceQualified(x, own)); }
+            u.where = conds;
+        }
+        const alias = s.alias.toLowerCase();
+        if (s.op === "insert") {
+            let cols = s.columns;
+            if (cols.length === 0) {
+                let width = u.columns.length;
+                if (s.rows.length > 0 && s.rows[0].length < width) { width = s.rows[0].length; }
+                for (const i of range(0, width)) { cols.push(u.columns[i]); }
+            }
+            let mapped: Vec<string> = [];
+            for (const c of cols) {
+                const target = viewColumn(u, view, c, "insert into");
+                once(mapped, target);
+                mapped.push(target);
+            }
+            s.columns = mapped;
+        }
+        let sets: Vec<Assign> = [];
+        for (const a of s.sets) {
+            let cols: Vec<string> = [];
+            for (const c of a.columns) {
+                const target = viewColumn(u, view, c, "update");
+                for (const b of sets) { once(b.columns, target); }
+                once(cols, target);
+                cols.push(target);
+            }
+            sets.push({ columns: cols, value: viewExpr(a.value, u, view, alias) });
+        }
+        s.sets = sets;
+        // ON CONFLICT: its target, SET and WHERE name the view's columns, and EXCLUDED is a row of the view.
+        // Its SET and WHERE see the table and EXCLUDED: a view column reads the table's, qualified.
+        let uq = u;
+        if (s.conflict.length > 0) {
+            let own = u.alias;
+            if (own === "") { own = u.table.byteSlice(u.table.byteLastIndexOf(".") + 1, u.table.byteLength); }
+            let exprs: Vec<Expr> = [];
+            for (const x of u.exprs) { exprs.push(sourceQualified(x, own)); }
+            uq.exprs = exprs;
+        }
+        let conflicts: Vec<Conflict> = [];
+        for (const k of s.conflict) {
+            let o = k; o.columns = [];
+            for (const c of k.columns) { o.columns.push(viewColumn(u, view, c, "insert into")); }
+            o.sets = [];
+            for (const a of k.sets) {
+                let cols: Vec<string> = [];
+                for (const c of a.columns) {
+                    const target = viewColumn(u, view, c, "update");
+                    once(cols, target);
+                    cols.push(target);
+                }
+                o.sets.push({ columns: cols, value: viewExpr(excludedExpr(a.value, u), uq, view, alias) });
+            }
+            o.where = []; for (const w of k.where) { o.where.push(viewExpr(excludedExpr(w, u), uq, view, alias)); }
+            conflicts.push(o);
+        }
+        s.conflict = conflicts;
+        if (s.op !== "delete") {
+            // PostgreSQL checks the lowest view first.
+            let checks: Vec<Item> = [];
+            const mode = e.objectIn(self.tx, "viewcheck", view);
+            if (mode !== undefined || cascade) {
+                for (const w of u.where) { checks.push({ expr: w, alias: view, text: "", quoted: false }); }
+            }
+            for (const c of s.viewChecks) {
+                checks.push({ expr: viewExpr(c.expr, u, view, alias), alias: c.alias, text: "", quoted: false });
+            }
+            if (mode !== undefined && mode === "cascaded") { cascade = true; }
+            s.viewChecks = checks;
+        }
+        let where: Vec<Expr> = [];
+        for (const w of s.where) { where.push(viewExpr(w, u, view, alias)); }
+        if (s.op !== "insert") {
+            for (const w of u.where) {
+                if (where.length === 0) { where.push(w); } else { where[0] = exprOf("and", [where[0], w]); }
+            }
+        }
+        s.where = where;
+        let returning: Vec<Item> = [];
+        for (const it of s.returning) {
+            if (it.expr.op === "star") {
+                for (const i of range(0, u.columns.length)) {
+                    returning.push({ expr: u.exprs[i], alias: u.columns[i], text: "", quoted: false });
+                }
+                continue;
+            }
+            let alias2 = it.alias; if (alias2 === "" && it.expr.op === "column") { alias2 = it.expr.name; }
+            returning.push({ expr: viewExpr(it.expr, u, view, alias), alias: alias2, text: it.text, quoted: false });
+        }
+        s.returning = returning;
+        s.table = u.table; s.alias = u.alias;
+    }
+    return s;
+}
+/** An error when `columns` already sets `name` (two view columns that write one table column). */
+function once(columns: Vec<string>, name: string): bool throws DbError {
+    for (const c of columns) {
+        if (c.toLowerCase() === name.toLowerCase()) {
+            throw dbError({ kind: "syntax" }, `multiple assignments to same column "${name}"`);
+        }
+    }
+    return true;
+}
+/** UPDATE or DELETE WHERE CURRENT OF c as the same statement on the key of the row cursor c is on. */
+export function Conn.currentOf(self: Conn, s0: Statement): Statement throws DbError {
+    let s = s0;
+    const name = s.where[0].name;
+    let c: Cursor = new Cursor(noRows());
+    const found = self.cursors.get(name);
+    if (found !== undefined) {
+        c = found;
+    } else {
+        throw dbError({ kind: "missing_portal" }, `cursor "${name}" does not exist`);
+    }
+    if (c.table === "" || c.table !== s.table.toLowerCase()) {
+        throw dbError(
+            { kind: "sqlstate", state: "24000" },
+            `cursor "${name}" is not a simply updatable scan of table "${s.table.toLowerCase()}"`
+        );
+    }
+    if (c.at < 1 || c.at > c.keyRows.length) {
+        throw dbError({ kind: "sqlstate", state: "24000" }, `cursor "${name}" is not positioned on a row`);
+    }
+    const row = c.keyRows[c.at - 1];
+    let where = exprOf("=", [columnRef("", c.keys[0]), lit(row[0])]);
+    for (const i of range(1, c.keys.length)) {
+        where = exprOf("and", [where, exprOf("=", [columnRef("", c.keys[i]), lit(row[i])])]);
+    }
+    s.where = [where];
+    return s;
+}
+/** A catalog object as PostgreSQL's messages name it: rule "r" for relation "t" (kept as "r on t"), else kind "name". */
+export function objectLabel(what: string, name: string): string {
+    const at = name.byteIndexOf(" on ");
+    if (what === "rule" && at > 0) {
+        return `rule "${name.byteSlice(0, at)}" for relation "${name.byteSlice(at + 4, name.byteLength)}"`;
+    }
+    if (what === "statistics") { return `statistics object "${name}"`; }
+    // Routines are named bare, as "aggregate f".
+    if (what === "aggregate" || what === "operator") { return `${what} ${name}`; }
+    return `${what} "${name}"`;
+}
+/** Whether `t` names a polymorphic pseudo-type (anyelement, anyarray, anycompatiblerange, ...). */
+export function polymorphicType(t: string): bool {
+    const w = t.trim().toLowerCase();
+    return w === "anyelement"
+        || w === "anyarray"
+        || w === "anynonarray"
+        || w === "anyenum"
+        || w === "anyrange"
+        || w === "anymultirange"
+        || w.startsWith("anycompatible");
+}
+/** Whether a list of argument types names a polymorphic one. */
+export function polymorphicIn(args: string): bool {
+    for (const raw of args.replaceAll(")", " ").replaceAll(",", " ").split(" ")) {
+        if (polymorphicType(raw)) { return true; }
+    }
+    return false;
+}
+/** Whether user routine `name` has an overload that takes arguments of types `actual`, as PostgreSQL resolves an
+ * aggregate's support function; true when no user routine has the name (a built-in one). A polymorphic actual type
+ * (BASETYPE anyelement) matches only the same polymorphic parameter, and then no polymorphic parameter takes a
+ * concrete type; a concrete one takes its own type or a wider number. */
+export function routineTakes(e: Engine, tx: Tx, name: string, actual: Vec<string>): bool {
+    const text = e.objectIn(tx, "routine", name.toLowerCase()); if (text === undefined) { return true; }
+    let pseudo = false; for (const a of actual) { if (polymorphicType(a)) { pseudo = true; } }
+    for (const r of routinesOf(text)) {
+        let ins: Vec<string> = []; for (const p of r.params) { if (p.mode !== "out") { ins.push(p.ty); } }
+        if (ins.length !== actual.length) { continue; }
+        // anyelement and anyarray parameters take one element type (add_group(anyarray, anyelement) of int2[] and int8 fails).
+        let fits = true; let elem = "";
+        for (const i of range(0, ins.length)) {
+            const d = normalType(ins[i]); const a = normalType(actual[i]);
+            if (polymorphicType(a)) { if (d !== a) { fits = false; } continue; }
+            if (polymorphicType(d)) {
+                if (pseudo) { fits = false; continue; }
+                let el = "";
+                if (d === "anyarray") {
+                    if (!a.endsWith("[]")) { fits = false; continue; }
+                    el = a.byteSlice(0, a.byteLength - 2);
+                } else if (d === "anyelement" || d === "anynonarray") {
+                    el = a;
+                }
+                if (el !== "") { if (elem === "") { elem = el; } else if (elem !== el) { fits = false; } }
+                continue;
+            }
+            if (d === a) { continue; }
+            const ranks = ["int2", "int4", "int8", "numeric", "float4", "float8"]; let rd: i64 = -1; let ra: i64 = -1;
+            for (const k of range(0, ranks.length)) { if (ranks[k] === d) { rd = k; } if (ranks[k] === a) { ra = k; } }
+            if (ra < 0 || rd < ra) { fits = false; }
+        }
+        if (fits) { return true; }
+    }
+    return false;
+}
+/** The integer of an exception number such as -20100. */
+export function plInt(text: string): i64 throws DbError {
+    const matched = parseI64(text.trim()).option();
+    if (matched !== undefined) { return matched; } else { throw dbError({ kind: "syntax" }, `invalid exception number ${text}`); }
+}
+/** The variables GET DIAGNOSTICS assigns in `stmts`, lowercased. */
+export function diagTargets(stmts: Vec<Pl>, out: mut Vec<string>): void {
+    for (const s of stmts) {
+        if (s.op === "getdiag") { for (const t of s.target) { out.push(t.toLowerCase()); } }
+        for (const k of s.kids) { diagTargets(k, out); }
+    }
+}
+/** Whether partition key `key` ("strategy\u0001key\u0002key...") uses `column`, as a key or inside a key expression. */
+export function partitionKeyUses(key: string, column: string): bool {
+    const pk = partitionKeyRecord(key);
+    for (const k of pk.keys) {
+        if (k.toLowerCase() === column) { return true; }
+        let toks: Vec<Token> = [];
+        try { toks = lex(k); } catch (m) { continue; }
+        for (const t of toks) {
+            if (
+                (t.kind === IDENT && t.text.toLowerCase() === column)
+                    || (t.kind === QUOTED && t.text === column)
+            ) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+export const PSEUDO_TYPES = "|unknown|record|cstring|any|anyarray|anyelement|anynonarray|anyenum|anyrange|anymultirange|anycompatible|anycompatiblearray|anycompatiblenonarray|anycompatiblerange|anycompatiblemultirange|void|trigger|event_trigger|language_handler|fdw_handler|index_am_handler|tsm_handler|table_am_handler|internal|";
+/** A declared type when PostgreSQL knows it: built in, or a type, domain, enum, table or view of this database; else 42704
+ * (only when `strict`). A type, domain or enum needs USAGE on it (42501). A type of another schema is not checked here. */
+export function Conn.knownType(self: Conn, e: Engine, declared: string, strict: bool): bool throws DbError {
+    if (self.dialect.name !== "postgres") { return true; }
+    let d = declared.trim().toLowerCase();
+    const paren = d.byteIndexOf("(");
+    if (paren >= 0) { d = d.byteSlice(0, paren); }
+    while (d.endsWith("[]")) { d = d.byteSlice(0, d.byteLength - 2); }
+    d = d.trim(); const space = d.byteIndexOf(" "); let word = d; if (space >= 0) { word = d.byteSlice(0, space); }
+    if (word.startsWith("pg_catalog.")) {
+        word = word.byteSlice(11, word.byteLength);
+    } else if (word.startsWith("public.")) {
+        word = word.byteSlice(7, word.byteLength);
+    }
+    if (word.byteLength > 1 && word.startsWith("\"") && word.endsWith("\"") && word !== "\"char\"") {
+        word = word.byteSlice(1, word.byteLength - 1);
+    }
+    if (strict && PSEUDO_TYPES.includes(`|${word}|`)) {
+        throw dbError({ kind: "sqlstate", state: "42P16" }, `column has pseudo-type ${word}`);
+    }
+    if (word === "" || word.includes(".") || word.includes("<") || builtinTypeWord(word)) { return true; }
+    for (const kind of ["enum", "domain", "pg type"]) {
+        if (e.objectIn(self.tx, kind, word) !== undefined) {
+            return mayUse(e, self.tx, self.roles, "type", word, "U", "type");
+        }
+    }
+    if (e.objectIn(self.tx, "view", word) !== undefined || !strict) { return true; }
+    if (e.schemaIn(self.tx, word) !== undefined) { return true; }
+    if (self.temps.get(word) !== undefined) { return true; }
+    // A type, table or view of another schema on the search path.
+    for (const home of searchPathOf(self.gucs)) {
+        const named = `${home}.${word}`;
+        for (const kind of ["enum", "domain", "pg type", "view"]) {
+            if (e.objectIn(self.tx, kind, named) !== undefined) { return true; }
+        }
+        if (e.schemaIn(self.tx, named) !== undefined) { return true; }
+    }
+    throw dbError({ kind: "missing_object" }, `type "${word}" does not exist`);
+}
+/** Commits, and makes the commit durable unless the caller syncs for many (`deferSync`). */
+export function finishBacking(
+    e: mut Engine, tx: Tx, deferSync: bool, now: i64, backing: mut StatementBacking
+): bool throws DbError {
+    try { finishCommit(e, tx, deferSync, now, backing); } catch (error) {
+        e.metrics.add(ROLLBACKS, 1);
+        throw error;
+    }
+    e.metrics.add(COMMITS, 1);
+    return true;
+}
+function finishCommit(
+    e: mut Engine, tx: Tx, deferSync: bool, now: i64, backing: mut StatementBacking
+): bool throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            e.wall = now / 1000;
+            try {
+                const sequence = e.commitWithContext(tx, storage, policy);
+                if (sequence > 0 && !deferSync) {
+                    e.syncWithStorage(storage.pending);
+                    e.checkpointDueWithContext(storage, policy);
+                }
+            } finally {
+                backing = {
+                    kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
+                };
+            }
+            return true;
+        }
+    }
+}
+/** The statement's diagnostics: FOUND, ROW_COUNT, SQL%ROWCOUNT and its kin. */
+export function PlRun.counted(self: mut PlRun, n: i64): void {
+    self.rowCount = n;
+    self.setScalar("found", { kind: "boolean", v: n > 0 });
+    self.setScalar("sql%rowcount", { kind: "int", v: n });
+    self.setScalar("sql%found", { kind: "boolean", v: n > 0 });
+    self.setScalar("sql%notfound", { kind: "boolean", v: n === 0 });
+}
+export function Conn.alterRoutine(self: mut Conn, e: mut Engine, s: Statement): Rows throws DbError {
+    const text = e.objectIn(self.tx, "routine", s.name);
+    if (text === undefined || text === "") {
+        throw dbError({ kind: "missing_routine" }, `${s.what} ${s.name} does not exist`);
+    }
+    // Only the owner alters the overload of the given arguments (all when none are given).
+    const typed = s.columns.length > 0;
+    if (typed && !routinesOf(text).some(r => signature(r.params) === s.columns[0])) {
+        throw dbError(
+            { kind: "missing_routine" },
+            `${s.what} ${s.name}(${shownTypes(
+                s.columns[0] === "" ? [] : s.columns[0].split(",")
+            )}) does not exist`
+        );
+    }
+    for (const r of routinesOf(text)) {
+        if (!typed || signature(r.params) === s.columns[0]) {
+            mustOwnRoutine(e, self.tx, self.roles, `${r.name}(${signature(r.params)})`, s.what);
+        }
+    }
+    if (s.table !== "") {
+        // OWNER TO r: to a role the current one can SET ROLE to.
+        mayOwn(e, self.tx, self.roles, s.table);
+        for (const r of routinesOf(text)) {
+            if (!typed || signature(r.params) === s.columns[0]) {
+                e.setObject(self.tx, "owner", ownerKey("function", `${r.name}(${signature(r.params)})`), s.table);
+            }
+        }
+    }
+    if (s.action === "rename") {
+        // The overloads renamed move; another overload with the same arguments under the new name is a conflict.
+        let moved: Vec<Routine> = []; let kept: Vec<Routine> = [];
+        for (const r0 of routinesOf(text)) {
+            let r = r0;
+            if (!typed || signature(r.params) === s.columns[0]) {
+                r.name = s.text;
+                moved.push(r);
+            } else {
+                kept.push(r0);
+            }
+        }
+        let there = routinesOf(e.objectIn(self.tx, "routine", s.text) ?? "");
+        for (const r of moved) {
+            let ins: Vec<string> = []; for (const p of r.params) { if (inOnly(p)) { ins.push(p.ty); } }
+            for (const o of there) {
+                if (signature(o.params) === signature(r.params)) {
+                    throw dbError(
+                        { kind: "query", cause: { kind: "duplicate_routine" } },
+                        `function ${s.text}(${shownTypes(
+                            ins
+                        )}) already exists in schema "${(
+                            self.homeSchema() === "" ? "public" : self.homeSchema()
+                        )}"`
+                    );
+                }
+            }
+        }
+        for (const r of moved) {
+            const old = `${s.name}(${signature(r.params)})`; const now = `${s.text}(${signature(r.params)})`;
+            const owner = ownerIn(e, self.tx, "function", old);
+            if (owner !== "") {
+                e.setObject(self.tx, "owner", ownerKey("function", now), owner);
+                e.setObject(self.tx, "owner", ownerKey("function", old), "");
+            }
+            // Its grants move with it: a function without a stored ACL gives EXECUTE to PUBLIC again.
+            const acl = e.objectIn(self.tx, "oacl", ownerKey("function", old)) ?? "";
+            if (acl !== "") {
+                e.setObject(self.tx, "oacl", ownerKey("function", now), acl);
+                e.setObject(self.tx, "oacl", ownerKey("function", old), "");
+            }
+            there.push(r);
+        }
+        e.setObject(self.tx, "routine", s.name, kept.length === 0 ? "" : routinesText(kept));
+        e.setObject(self.tx, "routine", s.text, routinesText(there));
+    } else if (s.method !== "" || s.text !== "") {
+        // STRICT / CALLED ON NULL INPUT and the other attributes.
+        let rs: Vec<Routine> = [];
+        for (const r0 of routinesOf(text)) {
+            let r = r0;
+            if (!typed || signature(r.params) === s.columns[0]) {
+                if (s.method !== "") { r.strict = s.method === "strict"; }
+                for (const line of s.text.split("\n")) { if (line !== "") { r.attrs = withAttr(r.attrs, line); } }
+            }
+            rs.push(r);
+        }
+        e.setObject(self.tx, "routine", s.name, routinesText(rs));
+    }
+    return noRows();
+}
+/** Whether PostgreSQL has a built-in function called `name` (its SQL name or its C name in prosrc). */
+export function isBuiltinProc(name: string): bool {
+    for (const row of builtinTable("pg_proc").rows) {
+        if (row[1].show() === name || row[25].show() === name) { return true; }
+    }
+    return false;
+}
+/** LANGUAGE internal names a built-in function: 42883 when there is none. */
+export function internalNamed(name: string): bool throws DbError {
+    if (isBuiltinProc(name)) { return true; }
+    throw dbError({ kind: "missing_routine" }, `there is no built-in function named "${name}"`);
+}
+/** Sets field `field` of the composite value that scalar variable `slot` holds to `v`; `names` are the type's fields. */
+export function fieldSet(run: mut PlRun, slot: i64, names: Vec<string>, field: string, v: Value): bool throws DbError {
+    let cells: Vec<Option<string>> = [];
+    if (!run.vars[slot].value.isNull()) { cells = recordCells(run.vars[slot].value.show()); }
+    while (cells.length < names.length) { cells.push(undefined); }
+    let found = false;
+    for (const k of range(0, names.length)) {
+        if (names[k] === field) { found = true; cells[k] = v.isNull() ? undefined : v.show(); }
+    }
+    if (!found) {
+        throw dbError({ kind: "missing_column" }, `record "${run.vars[slot].name}" has no field "${field}"`);
+    }
+    run.vars[slot].value = { kind: "text", v: recordText(cells) };
+    return true;
+}
+/** Whether a plpgsql.extra_errors or extra_warnings value `v` turns on `check`: listed, or "all". */
+export function plExtra(v: string, check: string): bool {
+    const t = v.toLowerCase().trim();
+    return t === "all" || t.split(",").map((x) => x.trim()).includes(check);
+}
+/** The subprograms visible in `run`, which a subprogram called from it sees too. */
+export function localsOf(run: PlRun): Vec<PlVar> {
+    let out: Vec<PlVar> = [];
+    for (const v of run.vars) { if (v.kind === "routine") { out.push(v); } }
+    return out;
+}
+/** Where package variable `name` is in `all`: p.v, or v inside the package of `run`; -1 when there is none. */
+export function pkgFind(all: Vec<PlVar>, run: PlRun, name: string): i64 {
+    const full = name.includes(".") ? name : `${run.pkg}.${name}`;
+    if (full.startsWith(".")) { return -1; }
+    for (const i of range(0, all.length)) { if (all[i].name === full) { return i; } }
+    return -1;
+}
+/** The text of a statement that names variables, in lower case. */
+export function stmtText(s: Pl): string {
+    return `${s.text} ${joinText(s.texts, " ")} ${joinText(s.target, " ")} ${joinText(s.opts, " ")}`.toLowerCase();
+}
+/** The collection a pipelined function fills (PIPE ROW). */
+export const PIPED = "\u0001pipe";
+/** A result type as PostgreSQL compares it: the catalog name, without a type modifier, with its array dimensions. */
+export function resultType(t: string): string {
+    let base = t.trim();
+    let dims = "";
+    while (base.endsWith("[]")) { dims += "[]"; base = base.byteSlice(0, base.byteLength - 2).trim(); }
+    const open = base.byteIndexOf("("); if (open > 0) { base = base.byteSlice(0, open).trim(); }
+    return normalType(base) + dims;
+}
+/** The type a function returns: its RETURNS type, else its one OUT parameter's, else record for several. */
+export function effectiveResult(r: Routine): string {
+    let outs: Vec<string> = [];
+    for (const p of r.params) { if (p.mode === "out" || p.mode === "inout") { outs.push(p.ty); } }
+    let t = r.returns.trim();
+    let set = "";
+    if (t.toLowerCase().startsWith("setof ")) { set = "setof "; t = t.byteSlice(6, t.byteLength).trim(); }
+    if (t === "" || t.toLowerCase() === "table") {
+        if (outs.length === 1) {
+            t = outs[0];
+        } else if (outs.length > 1 || t.toLowerCase() === "table") {
+            t = "record";
+        }
+    }
+    if (outs.length > 1) { t = "record"; }
+    return set + resultType(t);
+}

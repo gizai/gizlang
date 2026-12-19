@@ -1,0 +1,1372 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/tensor/mma: matmul on matrix cores for F16 and BF16 operands (and image patches as an operand).
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "./kops.vok";
+import * as Math from "vok/math";
+import * as Tile from "../tile/ir.vok";
+import {lowerKernel} from "../tile/codegen.vok";
+import {kernel} from "../tile/launch.vok";
+import {BF16, F16, F32, FP4, FP8, I4, I8, Tensor, outBuffer, placed} from "./storage.vok";
+import {elements, fp4Lines, full, productType} from "./storage.vok";
+import {
+    ChainArgs,
+    chainArgs,
+    chainBuffers,
+    chainScalars,
+    chainValue,
+    evalGpu,
+    fmaLanes,
+    fmaSide,
+    gpuOf,
+    keyOf,
+    matmulKernel,
+    tileOf,
+    tileScalars
+} from "./gpu.vok";
+import {Lazy, OP_INPUT, Product, fresh} from "./lazy.vok";
+import {key} from "./random.vok";
+
+// matmul on matrix cores, for F16 and BF16 operands of one type. A workgroup of 32 `warps` (waves of 32 lanes) in a
+// grid of `warpsM` x warps/warpsM makes a `rows` x `wide` tile of C, each wave its part as 16x16 tiles. k goes in
+// steps of 32 through `stages` buffers of workgroup memory: while the waves multiply one step, the copies of the next
+// ones run (Kernel.copy runs in the background on NVIDIA). An operand is kept along k (rows of 32 elements, their
+// 8-element chunks swizzled: A by rows, B by columns) or across it (rows of k, `outer` + 8 elements long), so each 8x8
+// matrix a tile load reads meets every bank once. A copy past m, n or k stores zeros. Tiles go to the workgroups in the order of tileOrigin. The products
+// are exact in f32; the sums are the hardware's, so the bits are not the CPU's, but each element is within the f32
+// error of a k-term sum. C is stored as `out` (F32, or F16 or BF16 rounded once); `paired` stores 2 elements of a row
+// at once (NVIDIA, n even).
+type MmaPlan = {
+    dtype: i64;
+    out: i64;
+    rows: i64;
+    wide: i64;
+    warps: i64;
+    warpsM: i64;
+    stages: i64;
+    alongA: bool;
+    alongB: bool;
+    copyA: i64;
+    copyB: i64;
+    castA: bool;
+    castB: bool;
+    paired: bool;
+    glu: bool;
+    patch: Vec<i64>;
+};
+// How an operand's tile reaches workgroup memory: 16 bytes a copy in its own layout, 16 bytes loaded then stored as
+// 8 elements of the other layout, or one element at a time (when the dimension read along is not a multiple of 8).
+const COPY_WIDE: i64 = 0; const COPY_TURN: i64 = 1; const COPY_ONE: i64 = 2;
+// B as the patches of an image (Product.patch): 8 pixels of a row a copy, 16 bytes of the image and one neighbour
+// shifted by the window's column (patchFetch).
+const COPY_PATCH: i64 = 3;
+function mmaKernel(p: MmaPlan, chain: Lazy, dtypes: Vec<i64>): Kernel {
+    const threads = 32 * p.warps;
+    let k = K.kernel("mma", threads);
+    // A and B are read as their 16-bit patterns (the copy converts nothing), or as F32 the copy rounds (castA, castB).
+    let ea = K.E_U16; if (p.castA) { ea = K.E_F32; } let eb = K.E_U16; if (p.castB) { eb = K.E_F32; }
+    const c = k.buffer("c", p.out); const a = k.buffer("a", ea); const b = k.buffer("b", eb);
+    // FP4: the words of block scales of A's rows and B's columns, 4 for each 64 of k.
+    const fp4 = p.dtype === K.E_E2M1X4; const integer = p.dtype === K.E_I8X2 || p.dtype === K.E_I4X4;
+    let sa: i64 = -1; let sb: i64 = -1; if (fp4) { sa = k.buffer("sa", K.E_I32); sb = k.buffer("sb", K.E_I32); }
+    const ins = chainBuffers(k, dtypes);
+    const m = k.scalar("m");
+    const kk = k.scalar("k");
+    const n = k.scalar("n");
+    const tiles = k.scalar("tiles");
+    const per = k.scalar("per");
+    const place = tileScalars(k);
+    const ars = k.scalar("ars"); const aps = k.scalar("aps"); const brs = k.scalar("brs"); const bps = k.scalar("bps");
+    const abatch = k.scalar("abatch"); const bbatch = k.scalar("bbatch");
+    let la: i64 = -1; let lb: i64 = -1; if (fp4) { la = k.scalar("la"); lb = k.scalar("lb"); }
+    const ss = chainScalars(k, dtypes);
+    const aStage = stageElements(p.rows, p.alongA); const bStage = stageElements(p.wide, p.alongB);
+    const as = k.workgroup(p.dtype, p.stages * aStage); const bs = k.workgroup(p.dtype, p.stages * bStage);
+    const g0 = k.gid(); const t = k.tid();
+    const origin = tileOf(k, g0, tiles, per, place, p.rows, p.wide);
+    const batch = origin[0];
+    const rb = origin[1];
+    const cb = origin[2];
+    const warpsN = p.warps / p.warpsM; const warpRows = p.rows / p.warpsM; const warpCols = p.wide / warpsN;
+    const w = k.ushr(t, k.long(5)); const wr = k.udiv(w, k.long(warpsN)); const wc = k.urem(w, k.long(warpsN));
+    const fm = warpRows / 16; const fn = warpCols / 16;
+    const scales = fp4Stage(k, p, fp4, [sa, sb, la, lb], k.ushr(kk, k.long(4)), [t, rb, cb, wr, wc]);
+    let acc: Vec<i64> = [];
+    for (const q of range(0, fm * fn)) { acc.push(k.variable(k.mmaZero())); }
+    const aBase = k.mul(batch, abatch); const bBase = k.mul(batch, bbatch);
+    const steps = k.udiv(k.add(kk, k.long(31)), k.long(32));
+    // A[i][p] is at i ars + p aps; B[p][j] at p brs + j bps.
+    const ops = [mmaCopier(k, p.copyA, p.alongA, p.castA, a, as, aStage, t, threads, aBase, rb, p.rows, m, ars, aps),
+        mmaCopier(k, p.copyB, p.alongB, p.castB, b, bs, bStage, t, threads, bBase, cb, p.wide, n, bps, brs, p.patch)];
+    const regs = mmaRegisters(k, ops);
+    for (const s of range(0, p.stages - 1)) {
+        mmaFetch(k, ops, regs, k.long(s), k.long(s), kk);
+        fp4Fetch(k, scales, k.long(s), k.long(s));
+        mmaPut(k, ops, regs, k.long(s));
+        k.commit();
+    }
+    k.wait(p.stages - 2); k.barrier();
+    // The tiles of the first 16 of k of the step about to run, loaded before its barrier ends the step before: the
+    // products of its second 16 keep the matrix cores busy while they arrive.
+    let early: Vec<i64> = [];
+    for (const v of mmaTiles(k, p, as, bs, k.long(0), k.long(0), 0, wr, wc)) { early.push(k.variable(v)); }
+    const reading = k.variable(k.long(0));
+    const step = k.repeat(k.long(0), steps, k.long(1));
+    const stage = k.get(reading);
+    const second = mmaTiles(k, p, as, bs, k.mul(stage, k.long(aStage)), k.mul(stage, k.long(bStage)), 16, wr, wc);
+    // The buffer the step before read is free: it takes step + stages - 1.
+    const ahead = k.add(step, k.long(p.stages - 1));
+    const filling = k.select(k.eq(stage, k.long(0)), k.long(p.stages - 1), k.sub(stage, k.long(1)));
+    const fills = k.lt(ahead, steps);
+    // With 3 stages or more, the loads into registers that the step before made are stored now, into the buffer of
+    // step + stages - 2 (read 2 steps ago), so they have a whole step to arrive.
+    const late = p.stages >= 3;
+    if (late) {
+        k.when(k.and(k.lt(k.long(0), step), k.lt(k.add(step, k.long(p.stages - 2)), steps)));
+        mmaPut(k, ops, regs, k.urem(k.add(stage, k.long(p.stages - 2)), k.long(p.stages)));
+        k.end();
+    }
+    k.when(fills); mmaFetch(k, ops, regs, filling, ahead, kk); fp4Fetch(k, scales, filling, ahead); k.end();
+    k.commit();
+    let held: Vec<i64> = [];
+    for (const v of early) { held.push(k.get(v)); }
+    mmaProducts(k, acc, held, fm, fn, fp4Words(k, scales, stage, 0));
+    if (!late) { k.when(fills); mmaPut(k, ops, regs, filling); k.end(); }
+    k.wait(p.stages - 2); k.barrier();
+    const next = k.select(k.eq(stage, k.long(p.stages - 1)), k.long(0), k.add(stage, k.long(1)));
+    k.set(reading, next);
+    const coming = mmaTiles(k, p, as, bs, k.mul(next, k.long(aStage)), k.mul(next, k.long(bStage)), 0, wr, wc);
+    for (const j of range(0, early.length)) { k.set(early[j], coming[j]); }
+    mmaProducts(k, acc, second, fm, fn, fp4Words(k, scales, stage, 1));
+    k.next();
+    // Product.low: D's rows and U's of the tile, laid along r as the loop laid the operands, in its stages (32 of r
+    // each), which the loop is done with; each tile of C takes its sum just before its values (mmaLow).
+    let lowAt: i64 = -1; for (const j of range(0, dtypes.length)) { if (dtypes[j] === -3) { lowAt = j; } }
+    let lowSteps: i64 = 0; let lowElem = K.E_BF16;
+    if (lowAt >= 0) {
+        const q = chain._product!; const r = q.low[0].shape[1]; lowSteps = r / 16;
+        if (q.low[0].dtype() === F16) { lowElem = K.E_F16; }
+        assert((r + 31) / 32 <= p.stages);
+        k.wait(0); k.barrier();
+        const lr = k.long(r); const unit = k.long(1); const none = k.long(0);
+        const lops = [mmaCopier(
+            k, COPY_WIDE, true, false, ins[lowAt], as, aStage, t, threads, none, rb, p.rows, m, lr, unit
+        ),
+            mmaCopier(
+                k, COPY_WIDE, true, false, ins[lowAt] + 1, bs, bStage, t, threads, none, cb, p.wide, n, lr, unit
+        )];
+        const noRegs: Vec<Vec<i64>> = [[], []];
+        for (const s of range(0, (r + 31) / 32)) { mmaFetch(k, lops, noRegs, k.long(s), k.long(s), lr); }
+        k.commit(); k.wait(0); k.barrier();
+    }
+    const cbase = k.mul(batch, k.mul(m, n));
+    let rows: Vec<i64> = []; let cols: Vec<i64> = [];
+    for (const r of range(0, 8)) { rows.push(k.mmaRow(r)); cols.push(k.mmaCol(r)); }
+    // The chain's values first, then the stores, as in matmulKernel; a warp of more than 8 tiles of C (128 x 256)
+    // stores each tile's after its values, as holding them all spilled its registers.
+    const zero = k.long(0); const one = k.long(1);
+    let outs: Vec<Vec<i64>> = [];
+    for (const q of range(0, fm * fn)) {
+        if (fm * fn > 8) { mmaStores(k, p, c, outs); outs = []; }
+        const row0 = k.add(k.add(rb, k.mul(wr, k.long(warpRows))), k.long(16 * (q / fn)));
+        const col0 = k.add(k.add(cb, k.mul(wc, k.long(warpCols))), k.long(16 * (q % fn)));
+        const sum = k.get(acc[q]);
+        const low = mmaLow(
+            k,
+            lowSteps,
+            lowElem,
+            as,
+            bs,
+            aStage,
+            bStage,
+            k.add(k.mul(wr, k.long(warpRows)), k.long(16 * (q / fn))),
+            k.add(k.mul(wc, k.long(warpCols)), k.long(16 * (q % fn)))
+        );
+        // Paired: elements r and r + 1 (r even) are next to each other in a row, so with n even one store takes both.
+        let width: i64 = 1; if (p.paired) { width = 2; }
+        for (const r of range(0, 8 / width)) {
+            const row = k.add(row0, rows[width * r]); const col = k.add(col0, cols[width * r]);
+            const ok = k.and(k.lt(row, m), k.lt(col, n));
+            const at = k.add(cbase, k.add(k.mul(row, n), col));
+            const ia = k.select(ok, at, zero); const ra = k.select(ok, row, zero); const ca = k.select(ok, col, zero);
+            if (p.paired) {
+                outs.push(
+                    [
+                        at,
+                        ok,
+                        chainValue(k, chain, ins, ss, ia, k.mmaGet(sum, 2 * r, integer), ra, ca, lowGet(k, low, 2 * r)),
+                        chainValue(
+                            k,
+                            chain,
+                            ins,
+                            ss,
+                            k.add(ia, one),
+                            k.mmaGet(sum, 2 * r + 1, integer),
+                            ra,
+                            k.add(ca, one),
+                            lowGet(k, low, 2 * r + 1)
+                        )
+                    ]
+                );
+            }
+            else {
+                outs.push(
+                    [at, ok, chainValue(k, chain, ins, ss, ia, k.mmaGet(sum, r, integer), ra, ca, lowGet(k, low, r))]
+                );
+            }
+        }
+    }
+    mmaStores(k, p, c, outs);
+    return k;
+}
+/** The F32 sums of Product.low for the tile of C at row `row`, column `col` of the workgroup's (-1 with no steps):
+ * `steps` 16s of r, D and U as `elem` in the stages at as and bs (mmaKernel). */
+function lowGet(k: mut Kernel, low: i64, j: i64): i64 { if (low < 0) { return -1; } return k.mmaGet(low, j, false); }
+function mmaLow(
+    k: mut Kernel, steps: i64, elem: i64, as: i64, bs: i64, aStage: i64, bStage: i64, row: i64, col: i64
+): i64 {
+    if (steps === 0) { return -1; }
+    let sum = k.mmaZero();
+    for (const s of range(0, steps)) {
+        const ta = k.mmaLoadA(
+            as, k.add(k.long((s / 2) * aStage + 16 * (s % 2)), k.shl(row, k.long(5))), k.long(32), true, elem
+        );
+        const tb = k.mmaLoadB(
+            bs, k.add(k.long((s / 2) * bStage + 16 * (s % 2)), k.shl(col, k.long(5))), k.long(32), true, elem
+        );
+        sum = k.mma(ta, tb, sum);
+    }
+    return sum;
+}
+/** The stores of mmaKernel's values `outs` ([index, in C, value, its pair's value]) to c. */
+function mmaStores(k: mut Kernel, p: MmaPlan, c: i64, outs: Vec<Vec<i64>>): void {
+    for (const o of outs) {
+        k.when(o[1]);
+        // glu: the pair (2c, 2c + 1) of a row, both after the chain, is silu(first) times second at column c of C's
+        // n / 2 (Lazy.glu); the element index halves with n and the column, both even.
+        if (p.glu) { k.store(c, k.ushr(o[0], k.long(1)), k.mul(k.silu(o[2]), o[3])); }
+        else if (p.paired) { k.store2(c, o[0], o[2], o[3]); } else { k.store(c, o[0], o[2]); }
+        k.end();
+    }
+}
+/** The wave's tiles of A (fm of them) then B (fn) at k offset ks of the stages at aAt and bAt. */
+function mmaTiles(
+    k: mut Kernel, p: MmaPlan, as: i64, bs: i64, aAt: i64, bAt: i64, ks: i64, wr: i64, wc: i64
+): Vec<i64> {
+    const warpRows = p.rows / p.warpsM; const warpCols = p.wide / (p.warps / p.warpsM);
+    let out: Vec<i64> = [];
+    for (const f of range(0, warpRows / 16)) {
+        const row = k.add(k.mul(wr, k.long(warpRows)), k.long(16 * f));
+        if (p.alongA) {
+            out.push(k.mmaLoadA(as, k.add(aAt, k.add(k.mul(row, k.long(32)), k.long(ks))), k.long(32), true));
+        }
+        else { out.push(k.mmaLoadAT(as, k.add(aAt, k.add(k.long(ks * (p.rows + 8)), row)), k.long(p.rows + 8))); }
+    }
+    for (const f of range(0, warpCols / 16)) {
+        const col = k.add(k.mul(wc, k.long(warpCols)), k.long(16 * f));
+        if (p.alongB) {
+            out.push(k.mmaLoadB(bs, k.add(bAt, k.add(k.mul(col, k.long(32)), k.long(ks))), k.long(32), true));
+        }
+        else { out.push(k.mmaLoadBT(bs, k.add(bAt, k.add(k.long(ks * (p.wide + 8)), col)), k.long(p.wide + 8))); }
+    }
+    return out;
+}
+/** acc[q] += A tile q / fn times B tile q % fn (tiles: A's, then B's), scaled by words[q] where there are words. */
+function mmaProducts(k: mut Kernel, acc: Vec<i64>, tiles: Vec<i64>, fm: i64, fn: i64, words: Vec<i64>): void {
+    for (const q of range(0, fm * fn)) {
+        if (words.length > 0) {
+            k.set(acc[q], k.mmaScaled(tiles[q / fn], tiles[fm + q % fn], k.get(acc[q]), words[q]));
+        }
+        else { k.set(acc[q], k.mma(tiles[q / fn], tiles[fm + q % fn], k.get(acc[q]))); }
+    }
+}
+/** FP4's block scales in workgroup memory, a stage of each step as the tiles: the words (64 of k each) of a step's
+ * two halves for the tile's rows of A, then for its columns of B. A thread copies one run of 4 words (`chunk`: its
+ * buffer is A's, its half, first row or column, the stride of its words, its slot, whether it copies), and the
+ * lanes read the words of their rows (`rows`) and columns (`cols`) in the tile (Kernel.mmaScaled). */
+type Fp4Stage = {
+    on: bool;
+    shared: i64;
+    size: i64;
+    rows: i64;
+    buffers: Vec<i64>;
+    blocks: i64;
+    chunk: Vec<i64>;
+    lines: Vec<i64>;
+    cols: Vec<i64>;
+    fm: i64;
+    fn: i64;
+};
+/** The scales' stages of plan p, if `on`: `buffers` are [sa, sb, la, lb] (their words and strides), `blocks` the words
+ * of a row, `at` [t, rb, cb, wr, wc]. */
+function fp4Stage(k: mut Kernel, p: MmaPlan, on: bool, buffers: Vec<i64>, blocks: i64, at: Vec<i64>): Fp4Stage {
+    const warpsN = p.warps / p.warpsM; const warpRows = p.rows / p.warpsM; const warpCols = p.wide / warpsN;
+    const fm = warpRows / 16; const fn = warpCols / 16;
+    if (!on) {
+        return {
+            on: false,
+            shared: -1,
+            size: 0,
+            rows: p.rows,
+            buffers: buffers,
+            blocks: blocks,
+            chunk: [],
+            lines: [],
+            cols: [],
+            fm: fm,
+            fn: fn
+        };
+    }
+    const size = 2 * (p.rows + p.wide); const t = at[0];
+    assert(size / 4 <= 32 * p.warps);
+    const shared = k.workgroup(K.E_I32, p.stages * size);
+    const inA = k.lt(t, k.long(p.rows / 2)); const tb = k.sub(t, k.long(p.rows / 2));
+    const half = k.select(inA, k.udiv(t, k.long(p.rows / 4)), k.udiv(tb, k.long(p.wide / 4)));
+    const offset = k.select(
+        inA, k.shl(k.urem(t, k.long(p.rows / 4)), k.long(2)), k.shl(k.urem(tb, k.long(p.wide / 4)), k.long(2))
+    );
+    const slot = k.select(
+        inA,
+        k.add(k.mul(half, k.long(p.rows)), offset),
+        k.add(k.add(k.long(2 * p.rows), k.mul(half, k.long(p.wide))), offset)
+    );
+    const chunk = [
+        inA,
+        half,
+        k.add(k.select(inA, at[1], at[2]), offset),
+        k.select(inA, buffers[2], buffers[3]),
+        slot,
+        k.lt(t, k.long(size / 4))
+    ];
+    const lane = k.and(t, k.long(31));
+    const own = k.add(k.ushr(lane, k.long(2)), k.shl(k.and(lane, k.long(1)), k.long(3)));
+    let lines: Vec<i64> = []; let cols: Vec<i64> = [];
+    for (const f of range(0, fm)) { lines.push(k.add(k.mul(at[3], k.long(warpRows)), k.add(k.long(16 * f), own))); }
+    for (const f of range(0, fn)) { cols.push(k.add(k.mul(at[4], k.long(warpCols)), k.add(k.long(16 * f), own))); }
+    return {
+        on: true,
+        shared: shared,
+        size: size,
+        rows: p.rows,
+        buffers: buffers,
+        blocks: blocks,
+        chunk: chunk,
+        lines: lines,
+        cols: cols,
+        fm: fm,
+        fn: fn
+    };
+}
+/** Starts the copy of step `step`'s scales into stage `stage` (zeros past the edges). */
+function fp4Fetch(k: mut Kernel, f: Fp4Stage, stage: i64, step: i64): void {
+    if (!f.on) { return; }
+    const c = f.chunk; const block = k.add(k.shl(step, k.long(1)), c[1]);
+    const ok = k.and(k.lt(block, f.blocks), k.lt(c[2], c[3]));
+    const index = k.select(ok, k.add(k.mul(block, c[3]), c[2]), k.long(0));
+    const slot = k.add(k.mul(stage, k.long(f.size)), c[4]);
+    k.when(c[5]);
+    k.when(c[0]); k.copy(f.shared, slot, f.buffers[0], index, ok);
+    k.otherwise(); k.copy(f.shared, slot, f.buffers[1], index, ok); k.end();
+    k.end();
+}
+/** The operand of mmaScaled for each pair of tiles q (A's q / fn, B's q % fn) of half `half` of stage `stage`; none
+ * without FP4. */
+function fp4Words(k: mut Kernel, f: Fp4Stage, stage: i64, half: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    if (!f.on) { return out; }
+    const base = k.mul(stage, k.long(f.size)); const wide = f.size / 2 - f.rows;
+    let low: Vec<i64> = []; let high: Vec<i64> = [];
+    for (const r of f.lines) {
+        low.push(
+            k.and(k.to(K.I64, k.sload(f.shared, k.add(base, k.add(k.long(half * f.rows), r)))), k.long(4294967295))
+        );
+    }
+    for (const c of f.cols) {
+        high.push(
+            k.shl(k.to(K.I64, k.sload(f.shared, k.add(base, k.add(k.long(2 * f.rows + half * wide), c)))), k.long(32))
+        );
+    }
+    for (const q of range(0, f.fm * f.fn)) { out.push(k.or(low[q / f.fn], high[q % f.fn])); }
+    return out;
+}
+/** A thread's copies of one operand's tile of `outer` by 32 along k for each step: for each copy, a variable with
+ * its element of memory (k from the next step to copy), whether its row is inside the operand, its k offset in the
+ * step and its slot in a stage's buffer (copies of 8 elements: the first's). `jump` moves an index one step on. */
+type MmaCopier = {
+    mode: i64;
+    along: bool;
+    cast: bool;
+    buffer: i64;
+    shared: i64;
+    stage: i64;
+    outer: i64;
+    index: Vec<i64>;
+    inside: Vec<i64>;
+    depth: Vec<i64>;
+    slots: Vec<i64>;
+    jump: i64;
+    patch: Vec<i64>;
+    rows: Vec<i64>;
+    cols: Vec<i64>;
+    chans: Vec<i64>;
+    taps: Vec<i64>;
+    base: i64;
+};
+function mmaCopier(
+    k: mut Kernel,
+    mode: i64,
+    along: bool,
+    cast: bool,
+    buf: i64,
+    s: i64,
+    stage: i64,
+    t: i64,
+    threads: i64,
+    base: i64,
+    outer0: i64,
+    outer: i64,
+    limit: i64,
+    os: i64,
+    ks: i64,
+    patch: Vec<i64> = []
+): MmaCopier {
+    let out: MmaCopier = {
+        mode: mode,
+        along: along,
+        cast: cast,
+        buffer: buf,
+        shared: s,
+        stage: stage,
+        outer: outer,
+        index: [],
+        inside: [],
+        depth: [],
+        slots: [],
+        jump: k.mul(ks, k.long(32)),
+        patch: patch,
+        rows: [],
+        cols: [],
+        chans: [],
+        taps: [],
+        base: base
+    };
+    let copies = outer * 32 / threads; if (mode !== COPY_ONE) { copies = outer * 4 / threads; }
+    // 8 elements a copy go along k when the operand is laid along k in memory (or turned into that layout from
+    // across it), else across; one element a copy goes along k (rows of 32).
+    const inMemoryAlong = mode === COPY_ONE || (mode !== COPY_PATCH && along === (mode === COPY_WIDE));
+    for (const j of range(0, copies)) {
+        const e = k.add(t, k.long(threads * j));
+        let o = k.ushr(e, k.long(2)); let p = k.shl(k.and(e, k.long(3)), k.long(3));
+        if (mode === COPY_ONE) { o = k.ushr(e, k.long(5)); p = k.and(e, k.long(31)); }
+        else if (!inMemoryAlong) {
+            o = k.shl(k.urem(e, k.long(outer / 8)), k.long(3));
+            p = k.udiv(e, k.long(outer / 8));
+        }
+        const row = k.add(outer0, o);
+        out.index.push(k.variable(k.add(base, k.add(k.mul(row, os), k.mul(p, ks)))));
+        out.inside.push(k.lt(row, limit)); out.depth.push(p); out.slots.push(mmaSlot(k, along, k.long(0), outer, o, p));
+        if (mode === COPY_PATCH) {
+            // A patch copy's image row and first column, and its depth's channel and tap (patchFetch steps them).
+            const w = patch[2];
+            out.rows.push(k.udiv(row, k.long(w))); out.cols.push(k.urem(row, k.long(w)));
+            out.chans.push(k.variable(k.udiv(p, k.long(9)))); out.taps.push(k.variable(k.urem(p, k.long(9))));
+        }
+    }
+    return out;
+}
+/** Values a copy loads before it stores them (mmaFetch, mmaPut): 8 F32 (rounded as stored), 4 words of raw bits
+ * (turned), 1 element, or none (a 16-byte copy in the background). */
+function mmaLanes(c: MmaCopier): i64 {
+    if (c.mode === COPY_ONE) { return 1; }
+    if (c.cast) { return 8; }
+    if (c.mode === COPY_TURN || c.mode === COPY_PATCH) { return 4; }
+    return 0;
+}
+/** The registers of each copier's loads, mmaLanes of them a copy. */
+function mmaRegisters(k: mut Kernel, ops: Vec<MmaCopier>): Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = [];
+    for (const c of ops) {
+        let regs: Vec<i64> = [];
+        for (const j of range(0, c.index.length * mmaLanes(c))) {
+            if (c.cast) { regs.push(k.variable(k.float(0))); } else { regs.push(k.variable(k.int(0))); }
+        }
+        out.push(regs);
+    }
+    return out;
+}
+/** Both operands' copies of the k step at `step` (the next one each copier has not copied), zero past m, n or kk:
+ * a 16-byte copy runs in the background into buffer `stage`, the other loads go to `regs` for mmaPut, so their
+ * latency passes while the products run. Each copier then moves on a step. */
+function mmaFetch(k: mut Kernel, ops: Vec<MmaCopier>, regs: Vec<Vec<i64>>, stage: i64, step: i64, kk: i64): void {
+    const kv = k.shl(step, k.long(5));
+    for (const ci of range(0, ops.length)) {
+        const c = ops[ci]; const n = mmaLanes(c);
+        const at = k.mul(stage, k.long(c.stage)); const origin = k.long(0);
+        for (const j of range(0, c.index.length)) {
+            const ok = k.and(c.inside[j], k.lt(k.add(kv, c.depth[j]), kk));
+            const index = k.get(c.index[j]);
+            if (n === 0) { k.copy(c.shared, k.add(at, c.slots[j]), c.buffer, index, ok); }
+            else if (c.mode === COPY_PATCH) { patchFetch(k, c, j, regs[ci]); }
+            else if (n === 1) {
+                // A read out of range takes element 0 and stores zero.
+                let zero = k.int(0); if (c.cast) { zero = k.float(0); }
+                k.set(regs[ci][j], k.select(ok, k.load(c.buffer, k.select(ok, index, origin)), zero));
+            } else {
+                let v = [k.load4(c.buffer, index, ok)];
+                if (n === 8) { v.push(k.load4(c.buffer, k.add(index, k.long(4)), ok)); }
+                for (const h of range(0, n)) { k.set(regs[ci][j * n + h], k.lane(v[h / 4], h % 4)); }
+            }
+            k.set(c.index[j], k.add(index, c.jump));
+        }
+    }
+}
+/** Copy j of patch copier c at its next step's depth, into its 4 registers `regs`: element (q, pixel) of the patches of
+ * image x ([ch, h, w] BF16, w a multiple of 8) under a 3 x 3 window with 1 of zeros around (c.patch: [ch, h, w, 3, 3,
+ * 1]) is x[q / 9][y + (q % 9) / 3 - 1][x + q % 3 - 1]: the 8 pixels from x0 (a multiple of 8) of a row are the 16
+ * aligned bytes at x0 of the row the window's row reads, shifted one element by the window's column, the one
+ * shifted in its neighbour x0 - 1 or x0 + 8 (zero past the row). */
+function patchFetch(k: mut Kernel, c: MmaCopier, j: i64, regs: Vec<i64>): void {
+    const d = c.patch; const h = d[1]; const w = d[2];
+    // Depth q = 9 ch + r, the next step's 32 further: 3 channels and 5 taps on. Tap r is row r / 3 (r 11 / 32 for r < 9)
+    // and column r % 3 of the window; no division in the loop.
+    const ch = k.get(c.chans[j]); const r = k.get(c.taps[j]);
+    const dy = k.ushr(k.mul(r, k.long(11)), k.long(5)); const dx = k.sub(r, k.mul(dy, k.long(3)));
+    const next = k.add(r, k.long(5)); const over = k.lt(k.long(8), next);
+    k.set(c.taps[j], k.select(over, k.sub(next, k.long(9)), next));
+    k.set(c.chans[j], k.add(ch, k.select(over, k.long(4), k.long(3))));
+    const y = k.add(c.rows[j], dy); const x0 = c.cols[j];
+    // y is the image row plus 1: rows 1 to h are the image.
+    const ok = k.and(k.and(c.inside[j], k.lt(ch, k.long(d[0]))), k.and(k.lt(k.long(0), y), k.lt(y, k.long(h + 1))));
+    // The batch's image starts at c.base (patchBatches).
+    const at = k.select(
+        ok, k.add(c.base, k.add(k.mul(ch, k.long(d.length > 8 ? d[8] : h * w)), k.add(k.mul(k.sub(y, k.long(1)), k.long(w)), x0))), k.long(0)
+    );
+    const v = k.load4(c.buffer, at, ok);
+    const left = k.eq(dx, k.long(0)); const right = k.eq(dx, k.long(2));
+    const near = k.and(ok, k.or(k.and(left, k.lt(k.long(0), x0)), k.and(right, k.lt(k.add(x0, k.long(8)), k.long(w)))));
+    const n = k.select(
+        near,
+        k.load(c.buffer, k.select(near, k.select(left, k.sub(at, k.long(1)), k.add(at, k.long(8))), k.long(0))),
+        k.int(0)
+    );
+    const sixteen = k.int(16);
+    for (const i of range(0, 4)) {
+        const word = k.lane(v, i);
+        // Left: elements x0 - 1 to x0 + 6; right: x0 + 1 to x0 + 8.
+        const before = i === 0 ? n : k.ushr(k.lane(v, i - 1), sixteen);
+        const after = i === 3 ? k.shl(n, sixteen) : k.shl(k.lane(v, i + 1), sixteen);
+        const shifted = k.select(
+            left, k.or(k.shl(word, sixteen), before), k.select(right, k.or(k.ushr(word, sixteen), after), word)
+        );
+        k.set(regs[j * 4 + i], shifted);
+    }
+}
+/** The values mmaFetch loaded into buffer `stage`. */
+function mmaPut(k: mut Kernel, ops: Vec<MmaCopier>, regs: Vec<Vec<i64>>, stage: i64): void {
+    for (const ci of range(0, ops.length)) {
+        const c = ops[ci]; const n = mmaLanes(c);
+        const at = k.mul(stage, k.long(c.stage));
+        // Element h of 8 is 1 further across (laid across) or a row further (laid along, turned: turnSlot).
+        const turned = c.mode === COPY_TURN;
+        // A patch copy's 8 pixels are next to each other across k.
+        const across = c.mode === COPY_PATCH;
+        for (const j of range(0, c.index.length)) {
+            const slot = k.add(at, c.slots[j]);
+            if (n === 1) { k.sstore(c.shared, slot, k.get(regs[ci][j])); }
+            else if (n === 8 && !turned) {
+                // Adjacent pairs: one 4-byte store each.
+                for (const h of range(0, 4)) {
+                    k.sstore2(
+                        c.shared,
+                        k.add(slot, k.long(2 * h)),
+                        k.get(regs[ci][j * 8 + 2 * h]),
+                        k.get(regs[ci][j * 8 + 2 * h + 1])
+                    );
+                }
+            } else if (n === 8) {
+                for (const h of range(0, 8)) {
+                    k.sstore(c.shared, turnSlot(k, slot, c.depth[j], h), k.get(regs[ci][j * 8 + h]));
+                }
+            }
+            else if (n === 4) {
+                for (const h of range(0, 8)) {
+                    let half = k.get(regs[ci][j * 4 + h / 2]); if (h % 2 === 1) { half = k.ushr(half, k.int(16)); }
+                    k.sstore(c.shared, across ? k.add(slot, k.long(h)) : turnSlot(k, slot, c.depth[j], h), half);
+                }
+            }
+        }
+    }
+}
+/** Element (o, p) of a stage at `at` laid along k (rows of 32, p's 8-element chunk XOR (o / 2) % 4 as
+ * Kernel.mmaLoadA's swizzled tiles read it) or across it (rows of outer + 8). */
+function mmaSlot(k: mut Kernel, along: bool, at: i64, outer: i64, o: i64, p: i64): i64 {
+    if (along) { return k.add(at, k.add(k.shl(o, k.long(5)), k.xor(p, k.and(k.shl(o, k.long(2)), k.long(24))))); }
+    return k.add(at, k.add(k.mul(p, k.long(outer + 8)), o));
+}
+/** Row h of 8 below `slot`, a turned copy's first (row o a multiple of 8, so unswizzled; depth p): its chunk XOR h / 2. */
+function turnSlot(k: mut Kernel, slot: i64, p: i64, h: i64): i64 {
+    const row = k.add(slot, k.long(32 * h));
+    if (h < 2) { return row; }
+    return k.add(row, k.sub(k.xor(p, k.long(8 * (h / 2))), p));
+}
+/** Elements of one stage of an operand's tile of `outer` by 32 along k: rows of 32 along k, or 32 rows of outer + 8. */
+function stageElements(outer: i64, along: bool): i64 { if (along) { return outer * 32; } return 32 * (outer + 8); }
+/** Bytes of workgroup memory a stage of a plan takes: both operands' 2-byte elements, and FP4's scale words. */
+function mmaStageBytes(dtype: i64, rows: i64, wide: i64, alongA: bool, alongB: bool): i64 {
+    let bytes = 2 * (stageElements(rows, alongA) + stageElements(wide, alongB));
+    if (dtype === K.E_E2M1X4) { bytes = bytes + 8 * (rows + wide); }
+    return bytes;
+}
+/** The plan of an operand: laid along k in workgroup memory when it is so in memory, or always where only that
+ * layout's tile loads are fast (AMD: an across tile load is 16 2-byte reads a lane); 16-byte copies when the
+ * dimension read along is a multiple of 8. */
+function mmaLayout(asyncCopies: bool, alongK: bool, k: i64, outer: i64): Vec<i64> {
+    const along = alongK || !asyncCopies;
+    let wide = outer % 8 === 0; if (alongK) { wide = k % 8 === 0; }
+    let mode = COPY_ONE;
+    if (wide) { if (along === alongK) { mode = COPY_WIDE; } else { mode = COPY_TURN; } }
+    let laid: i64 = 0; if (along) { laid = 1; }
+    return [laid, mode];
+}
+/** The plans tune chooses from, as rows, columns, waves (a grid of 2 by warps / 2) and stages: 128x128 of 8 waves
+ * with 4 stages and 128x256 with 3 where copies run in the background (99 KiB of workgroup memory on NVIDIA), and
+ * 64x64, 128x64, 64x128 and 128x128 of 4 waves for a C of too few large tiles to fill the GPU (with 4 stages, 3 for
+ * 128x128); the first three with 2 stages elsewhere. */
+function mmaPlans(
+    limit: i64,
+    dtype: i64,
+    out: i64,
+    asyncCopies: bool,
+    alongA: bool,
+    alongB: bool,
+    castA: bool,
+    castB: bool,
+    m: i64,
+    k: i64,
+    n: i64,
+    glu: bool = false,
+    patch: Vec<i64> = []
+): Vec<MmaPlan> {
+    const la = mmaLayout(asyncCopies, alongA, k, m); const lb = mmaLayout(asyncCopies, alongB, k, n);
+    let shapes = [[128, 128, 8, 2], [128, 256, 8, 2], [64, 64, 4, 2]];
+    if (asyncCopies) {
+        shapes = [
+            [128, 128, 8, 4], [128, 256, 8, 4], [64, 64, 4, 4], [128, 64, 4, 4], [64, 128, 4, 4], [128, 128, 4, 3]
+        ];
+    }
+    let plans: Vec<MmaPlan> = [];
+    for (const s of shapes) {
+        // As many of the stages as fit the GPU's workgroup memory (`limit`, K.sharedLimit: 99 KiB on sm_86 and sm_89, 32 KiB
+        // on Apple), FP4's scales included; a shape whose two stages do not fit is not a plan there.
+        let stages = s[3]; const bytes = mmaStageBytes(dtype, s[0], s[1], la[0] === 1, lb[0] === 1);
+        while (stages > 2 && stages * bytes > limit) { stages = stages - 1; }
+        if (stages * bytes > limit) { continue; }
+        plans.push(
+            {
+                dtype: dtype,
+                out: out,
+                rows: s[0],
+                wide: s[1],
+                warps: s[2],
+                warpsM: 2,
+                stages: stages,
+                alongA: la[0] === 1,
+                alongB: lb[0] === 1,
+                copyA: la[1],
+                copyB: patch.length > 0 ? COPY_PATCH : lb[1],
+                castA: castA,
+                castB: castB,
+                paired: asyncCopies
+                    && n % 2 === 0
+                    && out !== FP8,
+                glu: glu,
+                patch: patch
+            }
+        );
+    }
+    return plans;
+}
+function planKey(p: MmaPlan): string {
+    return `mma ${p.dtype} ${p.out} ${p.rows} ${p.wide} ${p.warps} ${p.warpsM} ${p.stages}`
+        +" " + `${p.alongA}` + " " + `${p.alongB}` + " " + `${p.copyA}` + " " + `${p.copyB}` + " " + `${p.castA}` + " " + `${p.castB}` + " " + `${p.paired}` + (
+            p.glu ? " glu" : ""
+        ) + (
+            p.patch.length > 0 ? ` patch${keyOf(p.patch)}` : ""
+        );
+}
+/** The chain of a product alone. */
+export function plainChain(): ChainArgs {
+    const stand: Tensor = { shape: [], _data: [], _gpu: undefined };
+    return {
+        x: { shape: [], inputs: [stand], steps: [{ op: OP_INPUT, a: 0, b: 0 }], _product: undefined },
+        dtypes: [-2],
+        buffers: [],
+        scalars: [],
+        shapes: [],
+        key: ""
+    };
+}
+/** The type an operand of a product goes in as: `compute`, or (-1) its own. */
+function operandType(t: Tensor, compute: i64): i64 { if (compute >= 0) { return compute; } return t.dtype(); }
+/** A product chain's tensor on `gpu`: one kernel, the chain run as the product is stored. */
+export function productGpu(x: Lazy, p: Product, gpu: Gpu, dtype: i64, into: Option<Buffer>): Tensor {
+    const a = p.a.on(gpu); const b = p.b.on(gpu);
+    let out = dtype;
+    if (out < 0) {
+        out = productType(operandType(a, p.compute), operandType(b, p.compute));
+        for (const j of range(1, x.inputs.length)) {
+            const t = x.inputs[j];
+            if (!(t.isHost() && elements(t.shape) === 1) && t.dtype() !== out) { out = F32; }
+        }
+    }
+    let chain = plainChain(); if (x.steps.length > 1 && p.k > 0) { chain = chainArgs(x, gpu); }
+    // Gpu.useVendorBlas: cuBLAS's product in f32, then the chain in one more pass over C, can be faster than the fused
+    // kernel; the tuner measures both.
+    if (chain.key !== "" && gpu.vendorBlas() && f64(p.m) * f64(p.k) * f64(p.n) >= 1048576) {
+        const lazyC = x; const as = out;
+        const key = `apart${chain.key} ${p.compute} ${a.dtype()} ${b.dtype()} ${tunedRows(p.m)} ${p.k} ${p.n}`
+            +" " + `${p.ta}` + " " + `${p.tb}` + " " + `${out}`;
+        const way = gpu.tune(key, [0, 1], (c: i64): void => { productWay(lazyC, as, c, fresh()); });
+        if (way === 1) { return productWay(x, out, 1, into); }
+    }
+    const c = matmulGpu(
+        a, p.ta, b, p.tb, x.shape, patchBatches(p.patch), p.m, p.k, p.n, chain, out, p.compute, into, false, p.patch
+    );
+    if (x.steps.length === 1 || p.k > 0) { return c; }
+    // k = 0: zeros, then the chain.
+    return evalGpu(withProduct(x, c), gpu, out, into);
+}
+/** A chained product, way 0 fused (the chain in the product's store) or way 1 apart (the product in f32, then the
+ * chain over it). */
+function productWay(x: Lazy, out: i64, way: i64, into: Option<Buffer>): Tensor {
+    const p = x._product!; const gpu = gpuOf([p.a, p.b]);
+    const a = p.a.on(gpu); const b = p.b.on(gpu);
+    const batches = patchBatches(p.patch);
+    if (way === 0) {
+        return matmulGpu(
+            a, p.ta, b, p.tb, x.shape, batches, p.m, p.k, p.n, chainArgs(x, gpu), out, p.compute, into, false, p.patch
+        );
+    }
+    return evalGpu(
+        withProduct(
+            x,
+            matmulGpu(
+                a, p.ta, b, p.tb, x.shape, batches, p.m, p.k, p.n, plainChain(), F32, p.compute, fresh(), false, p.patch
+            )
+        ),
+        gpu,
+        out,
+        into
+    );
+}
+/** The batches of a product of patches (Product.patch): its images, one a batch, each `patch[7]` elements after the
+ * one before (they may overlap: the frames of a 3D conv), A the same for each; an image's channels are `patch[8]`
+ * elements apart where it is given (the frames of a clip [c, frames, h, w]), else h w. */
+function patchBatches(patch: Vec<i64>): i64 { return patch.length > 6 ? patch[6] : 1; }
+/** The FMA kernel's plans, as rows and columns of a tile and stages: 64 x 64 with 4 stages, 128 x 128 with 3 and 4,
+ * 32 x 32 with 4 for a C of few tiles, and 128 x 256 and 256 x 128 with 3 (as CUTLASS's SIMT kernel: 128 sums a
+ * thread) where copies run in the background, else 64, 128 and 32 square with 2. The first runs where nothing is
+ * tuned. */
+function fmaPlans(background: bool, limit: i64): Vec<Vec<i64>> {
+    const all = background ? [
+        [64, 64, 4], [128, 128, 3], [128, 128, 4], [128, 256, 3], [256, 128, 3], [32, 32, 4]
+    ]: [
+        [64, 64, 2], [128, 128, 2], [32, 32, 2]
+    ];
+    // Those whose stages fit `limit` bytes of workgroup memory (32 KiB on Apple GPUs), in either layout of a side.
+    const bytes = (edge: i64, stages: i64): i64 => {
+        return 4 * stages * Math.maxI64(fmaSide(true, edge).stage, fmaSide(false, edge).stage);
+    };
+    return all.filter(p => bytes(p[0], p[2]) + bytes(p[1], p[2]) <= limit);
+}
+/** C (batches of m x n) = A times B on a GPU, either read transposed: A is
+ * batches of (m, k), or (k, m) when transposeA; B (k, n), or (n, k) when
+ * transposeB, one for every batch when it has two axes. F16 or BF16 operands of one
+ * type go to the matrix cores where vokhw/kernel has them (mmaKernel). `chain` runs over each sum as it is stored,
+ * as `dtype` (-1: productType). An operand not of type `compute` (-1: none) is rounded to it: an F32 one of an F16 or
+ * BF16 product on the matrix cores as the kernel copies it (castA, castB), else by a cast first. */
+export function matmulGpu(
+    x: Tensor,
+    transposeA: bool,
+    y: Tensor,
+    transposeB: bool,
+    shape: Vec<i64>,
+    batches: i64,
+    m: i64,
+    k: i64,
+    n: i64,
+    chain0: ChainArgs,
+    dtype: i64,
+    compute: i64,
+    into: Option<Buffer>,
+    glu: bool = false,
+    patch: Vec<i64> = []
+): Tensor {
+    const gpu = gpuOf([x, y]);
+    let a = x.on(gpu); let b = y.on(gpu); let ta = transposeA; let tb = transposeB;
+    const copied = (compute === F16 || compute === BF16) && K.hasMma(gpu.kind, gpu.arch);
+    const castA = copied && a.dtype() === F32; const castB = copied && b.dtype() === F32;
+    if (compute >= 0 && !castA) { a = a.cast(compute); }
+    if (compute >= 0 && !castB) { b = b.cast(compute); }
+    const da = operandType(a, compute);
+    const db = operandType(b, compute);
+    let product = productType(da, db);
+    if (dtype >= 0) { product = dtype; }
+    const dc = product;
+    const size = batches * m * (glu ? n / 2 : n) * K.sizeOf(dc); const out = outBuffer(gpu, into, size);
+    if (batches * m * n === 0) { return placed(shape, gpu, out, dc); }
+    if (k === 0) { return full(shape, 0).on(gpu).cast(dc); }
+    // FP8 goes to the matrix cores as pairs along k (E4M3X2: k / 2 elements of 2 bytes), so both operands must lie
+    // along k: A by rows, B by columns. A 2-D operand that does not is turned first (one pass over it).
+    // INT8 goes as pairs the same way (I8X2), with I32 sums; INT4 as quads (I4X4).
+    const fp8 = da === FP8 && db === FP8 && k % 2 === 0 && K.hasFp8Mma(gpu.kind, gpu.arch);
+    const int8 = da === I8 && db === I8 && k % 2 === 0 && K.hasI8Mma(gpu.kind, gpu.arch);
+    // Without INT8 matrix cores (AMD), INT8 operands go as BF16, each value exact, with F32 sums.
+    if ((da === I8 || db === I8) && !int8 && K.hasMma(gpu.kind, gpu.arch)) {
+        return matmulGpu(
+            a.cast(BF16), ta, b.cast(BF16), tb, shape, batches, m, k, n, chain0, dtype, BF16, into, glu, patch
+        );
+    }
+    if (da === I8 || db === I8) { assert(int8 && !ta && tb); }
+    const int4 = da === I4 && db === I4 && k % 4 === 0 && K.hasI4Mma(gpu.kind, gpu.arch);
+    if (da === I4 || db === I4) { assert(int4 && !ta && tb); }
+    if (fp8 && ta && a.shape.length === 2) { a = transposeGpu(a); ta = false; }
+    if (fp8 && !tb && b.shape.length === 2) { b = transposeGpu(b); tb = true; }
+    const pairs = (fp8 || int8) && !ta && tb;
+    // FP4 blocks (lazyMatmulIn) lie along k on both sides: quads of E2M1 (E2M1X4), their block scales after them.
+    const fp4 = da === FP4;
+    if (fp4) { assert(db === FP4 && !ta && tb && k % 64 === 0); }
+    let kk = k;
+    let tile = da;
+    if (pairs) { kk = k / 2; tile = int8 ? K.E_I8X2 : K.E_E4M3X2; }
+    if (fp4) { kk = k / 4; tile = K.E_E2M1X4; }
+    if (int4) { kk = k / 4; tile = K.E_I4X4; }
+    let ars = kk; let aps: i64 = 1; if (ta) { ars = 1; aps = m; }
+    let brs = n; let bps: i64 = 1; if (tb) { brs = 1; bps = kk; }
+    let bbatch = kk * n; if (y.shape.length === 2) { bbatch = 0; }
+    let abatch = m * kk; if (patch.length > 6) { abatch = 0; bbatch = patch[7]; }
+    const cores = pairs || fp4 || int4 || (da === db && (da === F16 || da === BF16) && K.hasMma(gpu.kind, gpu.arch));
+    const alongA = aps === 1; const alongB = brs === 1;
+    // 16-byte loads of F32 where the dimension read along is a multiple of 4.
+    const wideA = da === F32 && ((alongA && k % 4 === 0) || (!alongA && m % 4 === 0));
+    const wideB = db === F32 && ((alongB && k % 4 === 0) || (!alongB && n % 4 === 0));
+    // A Product.low runs in mmaKernel's epilogue: NVIDIA's matrix cores, one batch, no split-K; else apart first.
+    let low = false; for (const d of chain0.dtypes) { if (d === -3) { low = true; } }
+    const fits = cores
+        && gpu.kind === "cuda"
+        && batches === 1
+        && !fp4
+        && (glu || splitOf(cores, batches, m, kk, n) === 1);
+    const chain = low && !fits ? chainArgs(lowApart(chain0.x), gpu) : chain0;
+    const strides = [u64(ars), u64(aps), u64(brs), u64(bps), u64(abatch), u64(bbatch)];
+    let all = [a.buffer(), b.buffer()]; for (const v of chain.buffers) { all.push(v); }
+    const inputs = all;
+    // FP4: the scales' words of A and B and their strides (fp4Blocks).
+    let scaleWords: Vec<u64> = [];
+    if (fp4) {
+        scaleWords = [
+            a.buffer().address() + u64(m * k / 2),
+            b.buffer().address() + u64(n * k / 2),
+            u64(fp4Lines(m)),
+            u64(fp4Lines(n))
+        ];
+    }
+    const scales = scaleWords; const ka = kk; const fa = a; const fb = b;
+    // NVIDIA's matrix cores come with background copies (sm_80 and later), and so does its F32 kernel.
+    // With an F32 operand rounded as it is copied (castA, castB), the plans of the operands cast first (a pass each)
+    // follow: the tuner takes the faster, as a pass costs little where the copy's loads wait (few workgroups).
+    let made = mmaPlans(
+        K.sharedLimit(gpu.kind, gpu.arch),
+        tile,
+        dc,
+        gpu.kind === "cuda",
+        alongA,
+        alongB,
+        castA,
+        castB,
+        m,
+        kk,
+        n,
+        glu,
+        patch
+    );
+    if (castA || castB) {
+        for (
+            const p of mmaPlans(
+                K.sharedLimit(gpu.kind, gpu.arch),
+                tile,
+                dc,
+                gpu.kind === "cuda",
+                alongA,
+                alongB,
+                false,
+                false,
+                m,
+                kk,
+                n,
+                glu,
+                patch
+            )
+        ) {
+            made.push(p);
+        }
+    }
+    // patch: B is an image whose patches the copies read (lazyConv): one batch, no split, no cuBLAS.
+    if (patch.length > 0) {
+        assert(cores && gpu.kind === "cuda" && batches === patchBatches(patch) && !castB && db === BF16);
+    }
+    // glu stores pairs of a row from the matrix cores' paired store: one batch, no split, no cuBLAS.
+    if (glu) { assert(cores && made[0].paired && batches === 1); }
+    const plans = made;
+    const fma = fmaPlans(gpu.kind === "cuda" && da === F32 && db === F32, K.sharedLimit(gpu.kind, gpu.arch));
+    let count = fma.length; if (cores) { count = plans.length; }
+    const options = count;
+    // Split-K: a product of few tiles and a long k leaves most of the GPU idle, each workgroup waiting on its k loop.
+    // On the matrix cores it runs as `s` products of k / s each (splitOf), F32 slices of C in one launch (the slices
+    // are its batches), and a join that adds the slices in order and runs the chain. The shape alone sets s, so a
+    // product has the same bits in every run.
+    // A product of few rows reads B once at the memory's speed: matrix-core tiles would leave most of their rows empty
+    // and most of the GPU idle (gemvProduct). Its operands are stored as da and db: an F32 one that the matrix cores
+    // would cast as they copy it (castA, castB) is not (its words read as halves gave FLUX.3 NaN, 10/21).
+    const stored = !castA && !castB;
+    if (gemvFits(gpu, batches, m, k, n, da, db, ta, tb, stored && chain.key === "" && !glu && patch.length === 0)) {
+        gemvProduct(gpu, out, a.buffer(), b.buffer(), da, db, dc, m, k, n, ta, tb);
+        return placed(shape, gpu, out, dc);
+    }
+    // The F32 tile a split product runs on (fewRowSplits and splitProduct).
+    const splitTile = (): MmaPlan => splitPlan(
+        mmaPlans(
+            K.sharedLimit(gpu.kind, gpu.arch), tile, F32, gpu.kind === "cuda", alongA, alongB, castA, castB, m, kk, n
+        )
+    );
+    let slices: i64 = 1; if (!fp4 && !glu && patch.length === 0) { slices = splitOf(cores, batches, m, kk, n); }
+    if (slices === 1 && cores && !fp4 && !glu && patch.length === 0 && batches === 1 && m <= 64) {
+        slices = fewRowSplits(
+            gpu,
+            splitTile(),
+            kk,
+            n
+        );
+    }
+    if (slices > 1) {
+        // A few rows' split (fewRowSplits) joins in splitJoinKernel, which takes no Product.low: it runs apart first.
+        let joined = chain; let ins = inputs;
+        if (low && fits) {
+            joined = chainArgs(lowApart(chain0.x), gpu);
+            ins = [a.buffer(), b.buffer()];
+            for (const v of joined.buffers) { ins.push(v); }
+        }
+        splitProduct(
+            gpu,
+            splitTile(),
+            slices,
+            out,
+            ins,
+            joined,
+            dc,
+            m,
+            ka,
+            n,
+            strides
+        );
+        return placed(shape, gpu, out, dc);
+    }
+    // Gpu.useVendorBlas: choice `options` is cuBLAS's product, for a product of one batch and no epilogue (plainChain).
+    const input = blasName(da); const output = blasName(dc);
+    const blas = !glu
+        && patch.length === 0
+        && gpu.vendorBlas()
+        && !castA
+        && !castB
+        && chain.key === ""
+        && batches === 1
+        && da === db
+        && input !== ""
+        && output !== "";
+    // Choice c is plan c of the matrix cores or of the FMA kernel.
+    const kinds = [da, db, dc]; const layout = [alongA, alongB, wideA, wideB];
+    // Choice options + 1 + c is plan c with every partial last wave in parts (see below).
+    const run = (choice: i64, dest: Buffer): void => {
+        if (choice === options) {
+            gpu.vendorMatmul(dest, inputs[0], inputs[1], input, output, m, k, n, transposeA, transposeB);
+            return;
+        }
+        const everyTail = choice > options; const c = everyTail ? choice - options - 1 : choice;
+        // Plan c, and the plan of the smallest tile (64 x 64 on the matrix cores, 32 x 32 else) for the parts.
+        let pc = plans[0]; let fc = fma[0]; let pp = plans[0]; let fp = fma[0];
+        if (cores) {
+            pc = plans[c];
+            for (const q of plans) {
+                if (q.rows === 64 && q.wide === 64 && q.castA === pc.castA && q.castB === pc.castB) { pp = q; }
+            }
+        }
+        else { fc = fma[c]; for (const q of fma) { if (q[0] === 32) { fp = q; } } }
+        const whole = productPlan(gpu, cores, pc, fc, kinds, layout, chain);
+        let buffers = [dest]; for (const v of inputs) { buffers.push(v); }
+        let first: Vec<Tensor> = [];
+        if (cores && castA && !pc.castA) {
+            first.push(fa.cast(compute));
+            buffers[1] = first[first.length - 1].buffer();
+        }
+        if (cores && castB && !pc.castB) {
+            first.push(fb.cast(compute));
+            buffers[2] = first[first.length - 1].buffer();
+        }
+        const tiles = (n + whole.wide - 1) / whole.wide; const per = (m + whole.rows - 1) / whole.rows * tiles;
+        // The product's operations, shared by the whole tiles' launch and its tail's by their tiles.
+        const ops = 2 * batches * m * k * n;
+        // A last wave that fills at most half the GPU (any partial one with everyTail) runs its tiles in parts of the
+        // smallest tile, on more workgroups: each sum is the same, in the same order.
+        let small = fp[0]; let wideSmall = fp[1]; if (cores) { small = pp.rows; wideSmall = pp.wide; }
+        let tail: i64 = 0;
+        if (batches === 1 && (whole.rows > small || whole.wide > wideSmall)) {
+            const slots = gpu.slots(whole.kernel, whole.threads);
+            if (slots > 0 && per > slots && (everyTail || 2 * (per % slots) <= slots)) { tail = per % slots; }
+        }
+        gpu.work(ops - ops / (batches * per) * tail, 0);
+        gpu.launch(
+            whole.kernel,
+            batches * per - tail,
+            whole.threads,
+            productArguments(buffers, scales, [m, ka, n, tiles, per, 0, per, 1, 1], strides, chain.scalars)
+        );
+        if (tail > 0) {
+            const part = productPlan(gpu, cores, pp, fp, kinds, layout, chain);
+            gpu.work(ops / (batches * per) * tail, 0);
+            const sr = whole.rows / part.rows; const sc = whole.wide / part.wide;
+            gpu.launch(
+                part.kernel,
+                tail * sr * sc,
+                part.threads,
+                productArguments(
+                    buffers, scales, [m, ka, n, tiles, per, per - tail, tail * sr * sc, sr, sc], strides, chain.scalars
+                )
+            );
+        }
+    };
+    let choices: Vec<i64> = []; for (const j of range(0, options)) { choices.push(j); }
+    if (blas) { choices.push(options); }
+    // A last wave that fills more than half the GPU may end sooner in parts (2048x4096x11008 on 80 SMs) or later
+    // (x11264): the tuner measures both. One batch only, as the parts run.
+    if (batches === 1) { for (const j of range(0, options)) { choices.push(options + 1 + j); } }
+    // Below about 1M multiply-adds the tile does not matter: no tuning runs.
+    let choice = choices[0];
+    // A trial does not write `into`: its kernel may read what it writes (an update in place), so it takes a second
+    // output; and a plan of the cores that does not convert an F32 input in its kernel takes a copy of it first. Where
+    // those do not fit now (LTX's QKV of 54k rows on 16 GB; a new shape on a card its models fill), no trial runs:
+    // the product takes a plan without a copy and is measured by a later one that finds the room.
+    let extra: i64 = into === undefined ? 0 : size; let lean = choices[0];
+    if (cores) {
+        if (castA) { extra += 2 * batches * m * k; }
+        if (castB) { extra += 2 * (bbatch > 0 ? batches : 1) * k * n; }
+        for (const c of range(0, options)) {
+            if (plans[c].castA === castA && plans[c].castB === castB) { lean = c; break; }
+        }
+    }
+    choice = lean;
+    if (f64(batches) * f64(m) * f64(k) * f64(n) >= 1048576) {
+        // The rows by tunedRows, and m % 8 (the copies' width): a new row count takes its neighbors' choice.
+        const key = `matmul ${cores} ${da} ${db} ${castA} ${castB} ${batches} ${tunedRows(m)}/${m % 8 === 0}/${choices.length} ${k} ${n}`
+            +" " + `${transposeA}` + " " + `${transposeB}` + " " + `${bbatch}` + " " + `${blas}` + (
+                glu ? " glu" : ""
+            ) + (
+                patch.length > 0 ? ` patch${keyOf(patch)}` : ""
+            );
+        // A choice measured before needs no trial: only the copy its own plan takes of an F32 input, where it takes
+        // one. The card was asked for the trials' room before the kept choice was looked up: each product of a card
+        // its models fill asked the driver, collected, and ran the plan without a copy whatever was measured.
+        const known = gpu.tuned(key, choices);
+        let needs = extra;
+        if (known !== undefined) {
+            needs = 0;
+            const p = known > options ? known - options - 1 : known;
+            if (cores && known !== options) {
+                if (castA && !plans[p].castA) { needs += 2 * batches * m * k; }
+                if (castB && !plans[p].castB) { needs += 2 * (bbatch > 0 ? batches : 1) * k * n; }
+            }
+        }
+        let room = true; try { room = needs === 0 || gpu.fits(needs); } catch { room = false; }
+        if (room && known !== undefined) { choice = known; }
+        else if (room) {
+            choice = gpu.tune(key, choices, (c: i64): void => {
+                let dest = out;
+                if (into !== undefined) { dest = gpu.bytes(size); }
+                run(c, dest);
+            });
+        }
+    }
+    run(choice, out);
+    return placed(shape, gpu, out, dc);
+}
+/** The rows a matmul tuning stands for: m rounded up to an eighth of its octave. Every plan gives the same bits, so
+ * the choice changes only the time; with the exact m in the key, each new text or clip length measured every plan
+ * again (150 ms a request for a speech model). */
+function tunedRows(m: i64): i64 { let g: i64 = 1; while (g * 16 <= m) { g = g * 2; } return (m + g - 1) / g * g; }
+/** A product kernel's arguments: C, A and B, FP4's scale words (`scales`: their addresses, then strides), the chain's
+ * buffers, then the scalars (FP4's strides after `strides`). */
+function productArguments(
+    buffers: Vec<Buffer>, scales: Vec<u64>, place: Vec<i64>, strides: Vec<u64>, scalars: Vec<u64>
+): Vec<u64> {
+    let out: Vec<u64> = [];
+    for (const j of range(0, 3)) { out.push(buffers[j].address()); }
+    for (const j of range(0, scales.length / 2)) { out.push(scales[j]); }
+    for (const j of range(3, buffers.length)) { out.push(buffers[j].address()); }
+    let rest = scales.slice(scales.length / 2, scales.length); for (const v of scalars) { rest.push(v); }
+    for (const v of productScalars(place, strides, rest)) { out.push(v); }
+    return out;
+}
+/** A product kernel as matmulGpu launches it: its tile and threads, compiled for the chain. */
+type ProductPlan = { rows: i64; wide: i64; threads: i64; kernel: u64; };
+/** Plan p of the matrix cores (`cores`) or plan f of the FMA kernel, for operand and product types `kinds` (A, B, C) and
+ * `layout` (alongA, alongB, wideA, wideB). */
+function productPlan(
+    gpu: Gpu, cores: bool, p: MmaPlan, f: Vec<i64>, kinds: Vec<i64>, layout: Vec<bool>, chain: ChainArgs
+): ProductPlan {
+    const x = chain.x; const dtypes = chain.dtypes;
+    if (cores) {
+        return { rows: p.rows, wide: p.wide, threads: 32 * p.warps, kernel: gpu.compile(planKey(
+            p
+        ) + chain.key, (): Kernel => {
+            return mmaKernel(p, x, dtypes);
+        }) };
+    }
+    const name = `matmul ${f[0]} ${f[1]} ${f[2]} ${kinds[0]} ${kinds[1]} ${layout[0]} ${layout[1]} ${layout[2]} ${layout[3]} ${kinds[2]}`;
+    return { rows: f[
+        0
+    ], wide: f[
+        1
+    ], threads: fmaLanes(
+        f[0]
+    ) * fmaLanes(
+        f[0]
+    ), kernel: gpu.compile(name + chain.key, (): Kernel => {
+        return matmulKernel(
+            kinds[0], kinds[1], kinds[2], f[0], f[1], f[2], layout[0], layout[1], layout[2], layout[3], x, dtypes
+        );
+    }) };
+}
+/** A product kernel's scalars: m, k, n, tiles, per, then tileOf's (`place` holds these nine), the strides and the
+ * chain's. */
+function productScalars(place: Vec<i64>, strides: Vec<u64>, scalars: Vec<u64>): Vec<u64> {
+    let out: Vec<u64> = []; for (const v of place) { out.push(u64(v)); }
+    for (const s of strides) { out.push(s); }
+    for (const s of scalars) { out.push(s); }
+    return out;
+}
+/** Split-K (matmulGpu) runs with the 64 x 64 plan of mmaPlans (splitPlan) where C has at most SPLIT_TILES of its tiles,
+ * in at most SPLIT_BLOCKS workgroups. */
+const SPLIT_TILES: i64 = 32; const SPLIT_BLOCKS: i64 = 128;
+/** The 64 x 64 plan of `plans` (mmaPlans has it on every GPU: its two stages fit the smallest workgroup memory). */
+function splitPlan(plans: Vec<MmaPlan>): MmaPlan { return plans.find(p => p.rows === 64 && p.wide === 64)!; }
+/** The slices of k of a product on the matrix cores (1: no split): the most of 2, 4 and 8 with whole steps of 32 and
+ * at least 64 of k each, in at most SPLIT_BLOCKS workgroups. */
+function splitOf(cores: bool, batches: i64, m: i64, k: i64, n: i64): i64 {
+    const tiles = (m + 63) / 64 * ((n + 63) / 64);
+    let out: i64 = 1;
+    if (!cores || batches !== 1 || tiles > SPLIT_TILES) { return out; }
+    for (const s of [2, 4, 8]) { if (k % (32 * s) === 0 && k / s >= 64 && tiles * s <= SPLIT_BLOCKS) { out = s; } }
+    return out;
+}
+/** Rows of A a GEMV product takes at most (gemvProduct); more keep more sums in registers than fit, and the matrix
+ * cores are faster. */
+const GEMV_ROWS: i64 = 4;
+/** Columns of a Tile GEMV workgroup: 8 threads of 8 a row of B (128 bytes of BF16), 32 rows of B a turn. */
+const GEMV_COLUMNS: i64 = 64;
+/** Whether gemvProduct runs a product: one batch of few rows, no epilogue and both operands stored in their types
+ * (`plain`), B F16 or BF16 and A of the same type or F32 (read as it is), A by rows unless one row, and whole loads of
+ * B (8 values) and workgroups. */
+function gemvFits(
+    gpu: Gpu, batches: i64, m: i64, k: i64, n: i64, da: i64, db: i64, ta: bool, tb: bool, plain: bool
+): bool {
+    if (!plain || batches !== 1 || m > GEMV_ROWS || (da !== db && da !== F32) || (db !== BF16 && db !== F16) || (ta && m > 1)) {
+        return false;
+    }
+    if (gpu.kind === "metal") { return false; }
+    return tb ? k % 8 === 0 && n % 8 === 0 : n % GEMV_COLUMNS === 0 && k % 32 === 0;
+}
+/** C = A B for m rows of A (of type `da`: F32 or B's) (gemvFits), B of `dtype` (BF16 or F16) by columns (k x n) or,
+ * with tb, by rows (n x k). Each sum is in F32 in a fixed order, so a product has the same bits in every run. */
+function gemvProduct(
+    gpu: Gpu, c: Buffer, a: Buffer, b: Buffer, da: i64, dtype: i64, dc: i64, m: i64, k: i64, n: i64, ta: bool, tb: bool
+): void {
+    const key = `gemv ${da} ${dtype} ${dc} ${m} ${k} ${n} ${ta} ${tb}`;
+    const kind = gpu.kind; const arch = gpu.arch;
+    const kernel = gpu.compile(`tile${Tile.ABI} ${key}`, (): Kernel => {
+        return gemvKernel(kind, arch, da, dtype, dc, m, k, n, ta, tb);
+    });
+    const blocks = n / (tb ? 8 : GEMV_COLUMNS);
+    gpu.run(kernel, blocks, 256, [a, b, c], []);
+}
+/** Few-row products on Tile, in either B layout. Each column's k products accumulate in registers and reduce
+ * once: by rows for a transposed B, by columns otherwise. Traced only when the GPU compiles this shape. */
+function gemvKernel(kind: string, arch: string, da: i64, dtype: i64, dc: i64, m: i64, kk: i64, n: i64, ta: bool, tb: bool): Kernel {
+    const parameters: Vec<Tile.Parameter> = [
+        { shape: ta ? [kk, m] : [m, kk], dtype: da }, { shape: tb ? [n, kk] : [kk, n], dtype: dtype },
+        { shape: [m, n], dtype: dc }
+    ];
+    const depth: i64 = tb ? 256 : 32; const columns: i64 = tb ? 8 : GEMV_COLUMNS;
+    const block: Vec<i64> = tb ? [columns, depth] : [depth, columns];
+    const prog = Tile.trace([n / columns], parameters, (p): void => {
+        const j = p.id(0); const z = p.int(0);
+        const A = p.read(0, ta ? [depth, 1] : [1, depth]); const B = p.read(1, block);
+        let initial: Vec<Tile.Tile> = [];
+        for (const row of range(0, m)) { initial.push(p.zeros(block)); }
+        const sums = p.loop(z, p.int(Tile.cdiv(kk, depth)), initial, (step, acc): Vec<Tile.Tile> => {
+            const weights = B.at(tb ? [j, step] : [step, j]);
+            let next: Vec<Tile.Tile> = [];
+            for (const row of range(0, m)) {
+                let x = ta ? A.at([step, z]).transpose() : A.at([p.int(row), step]);
+                if (!tb) { x = x.transpose(); }
+                next.push(acc[row].add(x.mul(weights)));
+            }
+            return next;
+        });
+        let reduced: Vec<Tile.Tile> = [];
+        for (const row of range(0, m)) { reduced.push(tb ? sums[row].sum(1).transpose() : sums[row].sum(0)); }
+        const C = p.write(2, [1, columns]);
+        for (const row of range(0, m)) {
+            C.put(reduced[row], [p.int(row), j]);
+        }
+    }, { warps: 8, stages: 1 });
+    return lowerKernel(prog, kind, arch, 8, true);
+}
+/** Split-K for a product of one row tile (at most 64 rows) and many columns, where its workgroups (one a tile of 64
+ * columns, plan p) fill the GPU's slots unevenly: the slices of k (1, 2, 4 or 8; whole steps of 32, at least 64 each)
+ * whose last wave is fullest, unless that gains less than a twentieth. It reads B at the memory's speed on every
+ * slot. The GPU and the shape set it, so a product has the same bits in every run. */
+function fewRowSplits(gpu: Gpu, p: MmaPlan, k: i64, n: i64): i64 {
+    const plain = plainChain();
+    const slots = gpu.slots(gpu.compile(planKey(p), (): Kernel => {
+        return mmaKernel(p, plain.x, plain.dtypes);
+    }), 32 * p.warps);
+    if (slots <= 0) { return 1; }
+    const tiles = (n + p.wide - 1) / p.wide;
+    const filled = (b: i64): f64 => { return f64(b) / f64((b + slots - 1) / slots * slots); };
+    let out: i64 = 1; let best = filled(tiles);
+    for (const s of [2, 4, 8]) {
+        if (k % (32 * s) === 0 && k / s >= 64 && filled(tiles * s) > best + 0.05) { out = s; best = filled(tiles * s); }
+    }
+    return out;
+}
+/** Split-K (matmulGpu): plan p's product of A and B (inputs 0 and 1) as `s` F32 slices of k / s each, then the join
+ * into `dest`. */
+function splitProduct(
+    gpu: Gpu,
+    p: MmaPlan,
+    s: i64,
+    dest: Buffer,
+    inputs: Vec<Buffer>,
+    chain: ChainArgs,
+    dc: i64,
+    m: i64,
+    ka: i64,
+    n: i64,
+    strides: Vec<u64>
+): void {
+    const plain = plainChain(); const slice = ka / s;
+    const tiles = (n + p.wide - 1) / p.wide; const per = (m + p.rows - 1) / p.rows * tiles;
+    const kernel = gpu.compile(planKey(p), (): Kernel => { return mmaKernel(p, plain.x, plain.dtypes); });
+    const work = gpu.bytes(s * m * n * 4);
+    gpu.run(
+        kernel,
+        s * per,
+        32 * p.warps,
+        [work, inputs[0], inputs[1]],
+        [
+            u64(m),
+            u64(slice),
+            u64(n),
+            u64(tiles),
+            u64(per),
+            0u,
+            u64(per),
+            1u,
+            1u,
+            strides[0],
+            strides[1],
+            strides[2],
+            strides[3],
+            u64(slice) * strides[1],
+            u64(slice) * strides[2]
+        ]
+    );
+    const x = chain.x; const dtypes = chain.dtypes;
+    const join = gpu.compile(`split join ${s} ${dc}${chain.key}`, (): Kernel => {
+        return splitJoinKernel(s, dc, x, dtypes);
+    });
+    let buffers = [dest, work]; for (const v of chain.buffers) { buffers.push(v); }
+    let scalars = [u64(m * n), u64(n)]; for (const v of chain.scalars) { scalars.push(v); }
+    gpu.run(join, (m * n + 255) / 256, 256, buffers, scalars);
+}
+/** Split-K's join: element i of C is the chain of the sum of element i of the `slices` F32 slices, added in order. */
+function splitJoinKernel(slices: i64, dtype: i64, chain: Lazy, dtypes: Vec<i64>): Kernel {
+    let k = K.kernel("join", 256);
+    const c = k.buffer("c", dtype); const w = k.buffer("w", K.E_F32);
+    const ins = chainBuffers(k, dtypes);
+    const total = k.scalar("total"); const n = k.scalar("n"); const ss = chainScalars(k, dtypes);
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const sum = k.slicesSum(w, i, total, slices);
+    k.store(c, i, chainValue(k, chain, ins, ss, i, sum, k.udiv(i, n), k.urem(i, n)));
+    k.end();
+    return k;
+}
+/** The name cuBLAS's product takes for `dtype`, or "" for one it is not offered for. */
+function blasName(dtype: i64): string {
+    if (dtype === F32) { return "f32"; }
+    if (dtype === F16) { return "f16"; }
+    if (dtype === BF16) { return "bf16"; }
+    return "";
+}
+/** A tiled transpose uses the shared layout conversion, masks and storage type of Tile. */
+export function transposeGpu(x: Tensor): Tensor {
+    const p = x.onGpu();
+    const m = x.shape[0]; const n = x.shape[1];
+    const dtype = p.dtype;
+    const out = p.gpu.bytes(m * n * K.sizeOf(dtype));
+    const result = placed([n, m], p.gpu, out, dtype);
+    if (m * n === 0) { return result; }
+    return TRANSPOSE.run([Tile.cdiv(m, 32), Tile.cdiv(n, 32)], [x, result])[0];
+}
+const TRANSPOSE = kernel((program): void => {
+    const i = program.id(0); const j = program.id(1);
+    program.write(1, [32, 32]).put(program.read(0, [32, 32]).at([i, j]).transpose(), [j, i]);
+}, { warps: 8, stages: 0 });
+
+// ---- A product's chain ---------------------------------------------------------
+/** The chain with the product's tensor c as input 0. */
+export function withProduct(x: Lazy, c: Tensor): Lazy {
+    let inputs = lowApart(x).inputs;
+    inputs[0] = c;
+    return { shape: x.shape, inputs: inputs, steps: x.steps, _product: undefined };
+}
+/** x with its Product.low computed apart (F32), as an input like any other. */
+function lowApart(x: Lazy): Lazy {
+    if (x._product === undefined) { return x; }
+    const p = x._product!; if (p.low.length === 0) { return x; }
+    // Product.low is only ever on a GPU (lowRank): D Uᵀ alone, as productGpu makes a product with no chain.
+    const d = p.low[0]; const u = p.low[1]; const m = d.shape[0]; const r = d.shape[1]; const n = u.shape[0];
+    let inputs = x.inputs;
+    inputs[p.lowAt] = matmulGpu(d, false, u, true, [m, n], 1, m, r, n, plainChain(), F32, -1, fresh());
+    return {
+        shape: x.shape,
+        inputs: inputs,
+        steps: x.steps,
+        _product: {
+            a: p.a,
+            ta: p.ta,
+            b: p.b,
+            tb: p.tb,
+            m: p.m,
+            k: p.k,
+            n: p.n,
+            compute: p.compute,
+            low: [],
+            lowAt: -1,
+            patch: p.patch
+        }
+    };
+}

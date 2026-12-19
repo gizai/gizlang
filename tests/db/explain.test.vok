@@ -1,0 +1,621 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// EXPLAIN ANALYZE reports the receipts of the one execution of its query, on a default engine and on small
+// budgets: each node's actual rows equal the rows that the query finds, the query runs once, a sort past its state
+// keeps its rows in the engine's grant and with none left spills (spill bytes above 0), and a cancelled query reports
+// its cancellation.
+// A counter that no node measured is named as not measured, never shown as 0.
+import {parseI64} from "vok/text";
+import {expect, test} from "vok/test";
+import * as Memory from "vok/memory";
+import {Engine, StorageContext, storageContext, openRecoveryWithContext} from "../../db/core/engine.vok";
+import {engineIn} from "./stored.vok";
+import {Database} from "../../db/database.vok";
+import {diskOf, resourcePolicy, resourcesForPolicy, ResourcePolicy} from "../../storage/disk.vok";
+import {connection} from "../../db/sql/session.vok";
+import {Conn} from "../../db/sql/conn.vok";
+import {StoredStatement} from "../../db/sql/exec/stored.vok";
+import {parse} from "@vok/model/sql/parse";
+import {ExecutionBudget} from "../../db/sql/exec/execenv.vok";
+import {Value} from "@vok/model/value";
+import {PREFIX_KEYS} from "../../db/core/metrics.vok";
+
+/** 8,000 rows of about 210 bytes; 1,143 of them have g = 3. */
+function setup(): Vec<string> {
+    let out = ["CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT, pad TEXT)"];
+    for (const at of range(0, 16)) {
+        out.push(
+            `INSERT INTO t SELECT x, x % 7, repeat('p', 200) || x FROM generate_series(${at * 500 + 1}, ${at * 500 + 500}) x`
+        );
+    }
+    out.push(
+        "CREATE FUNCTION spin(n BIGINT) RETURNS BIGINT AS $$ DECLARE i BIGINT := 0; BEGIN WHILE i < n LOOP i := i + 1; END LOOP; RETURN i; END $$ LANGUAGE plpgsql"
+    );
+    return out;
+}
+const FILTERED = "EXPLAIN ANALYZE SELECT count(*) FROM t WHERE g = 3";
+const SORTED = "EXPLAIN ANALYZE SELECT id FROM t ORDER BY pad DESC";
+/** A LIMIT over a scan alone streams on the stored engine (its plan never runs whole on the resident executor). */
+const LIMITED = "EXPLAIN ANALYZE SELECT id FROM t WHERE g = 3 LIMIT 5000";
+const SPIN = "EXPLAIN ANALYZE SELECT spin(20000000) FROM t WHERE id <= 2";
+/** Six rows that join t on its primary key: two miss (9999 and NULL). */
+function joinSetup(): Vec<string> {
+    return [
+        "CREATE TABLE s (tid BIGINT, v TEXT)",
+        "INSERT INTO s VALUES (3, 'a'), (10, 'b'), (9999, 'c'), (NULL, 'd'), (4, 'e'), (7, 'f')"
+    ];
+}
+/** Each join and its rows, the same on both engines; on the stored one, s probes t by its key. */
+function joins(): Vec<Vec<string>> { return [
+    ["SELECT t.g FROM s JOIN t ON t.id = s.tid ORDER BY s.v", "3\n3\n4\n0\n"],
+    ["SELECT t.g FROM t JOIN s ON s.tid = t.id ORDER BY s.v", "3\n3\n4\n0\n"],
+    ["SELECT coalesce(t.g, -1) FROM s LEFT JOIN t ON t.id = s.tid ORDER BY s.v", "3\n3\n-1\n-1\n4\n0\n"],
+    ["SELECT t.g FROM s JOIN t ON t.id = s.tid AND t.g > 2 ORDER BY s.v", "3\n3\n4\n"],
+    // key IN (...) probes t by its key: a repeated key gives its row once, a missing one none.
+    ["SELECT id FROM t WHERE id IN (10, 3, 10, 99999) ORDER BY id", "3\n10\n"],
+    ["SELECT id FROM t WHERE id IN (3, 4, 10) AND g = 3 ORDER BY id", "3\n10\n"],
+    // An OR of equalities on the key is the same list.
+    ["SELECT id FROM t WHERE id = 10 OR 3 = id OR id = 10 OR id = 99999 ORDER BY id", "3\n10\n"],
+    // A key fixed on one side fixes the other side's key (pushJoin): s reads its rows of tid 10 alone.
+    [FIXED_JOIN, "b\n"],
+    [OR_JOIN, "a\ne\n"]]; }
+/** An OR over both sides of a join: each side keeps first the rows some branch's own conditions allow (TPC-H Q19). */
+const OR_JOIN = "SELECT s.v FROM s JOIN t ON t.id = s.tid WHERE (s.v = 'a' AND t.g = 3) OR (s.v = 'e' AND t.g = 4) ORDER BY s.v";
+/** Three distinct keys probe t three times; two rows are found. */
+const LISTED = "EXPLAIN ANALYZE SELECT g FROM t WHERE id IN (3, 10, 3, 9999)";
+/** The same with uncast parameters, as pgbench -M prepared sends them: they take the key's type and probe too. */
+const LISTED_PARAMS = "EXPLAIN ANALYZE SELECT g FROM t WHERE id IN ($1, $2, $3, $4)";
+/** The same with sums of parameters, as pgbench -M prepared sends `:a + 1`. */
+const SUMMED_PARAMS = "EXPLAIN ANALYZE SELECT g FROM t WHERE id IN ($1, $2 + 1, $1 + 7)";
+/** The same as a key's ARRAY, as app queries send a few ids. */
+const ANY_PARAMS = "EXPLAIN ANALYZE SELECT g FROM t WHERE id = ANY(ARRAY[$1, $2 + 1, $1 + 7]::bigint[])";
+/** A key's array parameter. */
+const ARRAY_PARAM = "EXPLAIN ANALYZE SELECT g FROM t WHERE id = ANY($1::bigint[])";
+const ARRAY_ROWS = "SELECT id FROM t WHERE id = ANY($1::bigint[]) ORDER BY id";
+const LISTED_OR ="EXPLAIN ANALYZE SELECT g FROM t WHERE id = 3 OR id = 10 OR id = 3 OR id = 9999";
+/** A key range from one uncast parameter, as pgbench's range read sends it. */
+const RANGED_PARAMS = "EXPLAIN ANALYZE SELECT g FROM t WHERE id BETWEEN $1 AND $1 + 2";
+const FIXED_JOIN = "SELECT s.v FROM t JOIN s ON s.tid = t.id WHERE t.id = 10 ORDER BY s.v";
+const INDEX_JOIN = "SELECT s.v || '|' || u.id FROM s JOIN u ON u.tid = s.tid ORDER BY s.v, u.id";
+const INDEX_LEFT_JOIN = "SELECT s.v || '|' || coalesce(u.id, -1) FROM s LEFT JOIN u ON u.tid = s.tid ORDER BY s.v, u.id";
+const COUNTED = "SELECT s.v || '|' || (SELECT count(*) FROM u WHERE u.tid = s.tid) FROM s ORDER BY s.v";
+const PROBED = "EXPLAIN ANALYZE SELECT s.v, t.g FROM s JOIN t ON t.id = s.tid";
+
+/** The text lines of the rows. */
+function lines(rows: Vec<Vec<Value>>): string {
+    let out = "";
+    for (const row of rows) { out += `${row[0].show()}\n`; }
+    return out;
+}
+/** The number after `label` in the first line that contains `node`, else -1. */
+function counter(report: string, node: string, label: string): i64 {
+    for (const line of report.split("\n")) {
+        if (!line.includes(node)) { continue; }
+        const at = line.byteIndexOf(`${label} `);
+        if (at < 0) { return -1; }
+        const start = at + label.byteLength + 1;
+        let end = start;
+        while (end < line.byteLength && "0123456789".includes(line.byteSlice(end, end + 1))) { end += 1; }
+        return parseI64(line.byteSlice(start, end)).valueOr(-1);
+    }
+    return -1;
+}
+/** A cancelled query ends with a report, not an error: the node that ran it counts the cancellation. */
+function checkCancelled(report: string): void {
+    expect(report.includes("Cancelled: canceling statement due to statement timeout\n")).toBe(true);
+    expect(report.includes(", cancellations 1)")).toBe(true);
+    expect(report.includes("Execution Time: ")).toBe(true);
+}
+
+/** One statement on the default engine of a test (tests/db/stored.vok Database). */
+function runHeld(c: mut Conn, e: mut Database, sql: string): string {
+    try {
+        const r = e.run(c, sql, [], 0, 0u);
+        return lines(r.rows);
+    } catch (error) { return `error ${error.message}\n`; }
+}
+/** The statements of `sql` on the stored engine, each result closed. */
+function runStored(
+    c: mut Conn,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget,
+    sql: string
+): string {
+    return runStoredWith(c, e, storage, policy, budget, sql, []);
+}
+function runStoredWith(
+    c: mut Conn,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget,
+    sql: string,
+    params: Vec<Value>
+): string {
+    let out = "";
+    for (const command of parse(sql)) {
+        let statement: Option<StoredStatement> = undefined;
+        try { statement = c.statementStored(e, command, params, storage, policy, budget); } catch (error) {
+            out += `error ${error.message}\n`;
+        }
+        if (statement !== undefined) {
+            let result = statement;
+            out += lines(result.rows.rows);
+            result.close(storage);
+        }
+    }
+    return out;
+}
+function defaults(): void {
+    const directory = sys.temporaryDir();
+    let e = engineIn(directory);
+    let c = connection("postgres");
+    for (const sql of setup()) { expect(!runHeld(c, e, sql).startsWith("error")).toBe(true); }
+    const filtered = runHeld(c, e, FILTERED);
+    expect(runHeld(c, e, "SELECT count(*) FROM t WHERE g = 3")).toBe("1143\n");
+    expect(counter(filtered, "Scan t", "actual rows")).toBe(1143);
+    expect(counter(filtered, "Aggregate", "actual rows")).toBe(1);
+    expect(!filtered.includes("Cancelled")).toBe(true);
+    // A key compared with a function of parameters is a lookup, as a bare parameter is (PL/SQL: WHERE id = MOD(i, 10) + 1).
+    try {
+        const r = e.run(c, "EXPLAIN SELECT g FROM t WHERE id = abs($1) + 1", [{ kind: "int", v: -3 }], 0, 0u);
+        expect(lines(r.rows).includes("Lookup t by primary key")).toBe(true);
+    } catch { expect(false).toBe(true); }
+    expect(runHeld(c, e, "SELECT id FROM t WHERE id = abs(-3) + 1")).toBe("4\n");
+    // 8,000 rows sort in the statement's memory: no spill bytes.
+    const sorted = runHeld(c, e, SORTED);
+    expect(counter(sorted, "Sort", "actual rows")).toBe(8000);
+    expect(sorted.includes("spill written bytes 0)")).toBe(true);
+    // The query runs once: NEXTVAL advances by the rows of one execution.
+    expect(runHeld(c, e, "CREATE SEQUENCE once")).toBe("");
+    expect(runHeld(
+        c, e, "EXPLAIN ANALYZE SELECT nextval('once') FROM generate_series(1, 7) g"
+    ).includes(
+        "actual rows 7,"
+    )).toBe(true);
+    expect(runHeld(c, e, "SELECT nextval('once')")).toBe("8\n");
+    for (const sql of joinSetup()) { expect(runHeld(c, e, sql)).toBe(""); }
+    for (const query of joins()) { expect(runHeld(c, e, query[0])).toEqual(query[1]); }
+    expect(runHeld(c, e, "SET statement_timeout = 100")).toBe("");
+    checkCancelled(runHeld(c, e, SPIN));
+    expect(runHeld(c, e, "SET statement_timeout = 0")).toBe("");
+    expect(runHeld(c, e, "SELECT count(*) FROM t")).toBe("8000\n");
+    try { e.dispose(); } catch {}
+    directory.dispose();
+}
+
+function stored(): void {
+    const directory = sys.temporaryDir();
+    const policy = resourcePolicy(67108864, 67108864);
+    const scope = Memory.create(resourcesForPolicy(policy));
+    let storage = storageContext(diskOf(directory), scope, policy.cacheSlots, policy.pageBytes);
+    const opened = openRecoveryWithContext(storage, policy, true);
+    let e = opened.engine;
+    let c = connection("postgres");
+    // Sort state of 786,432 bytes holds less than the 1.7 MB that the sort orders: it spills.
+    const budget: ExecutionBudget = {
+        stateRows: 4096, stateBytes: 786432, outputRows: 1024, outputBytes: 262144, workRows: 8192
+    };
+    // Writes take a larger state allowance than the queries.
+    const writes: ExecutionBudget = {
+        stateRows: 4096, stateBytes: 16777216, outputRows: 1024, outputBytes: 262144, workRows: 8192
+    };
+    for (const sql of setup()) {
+        const done = runStored(c, e, storage, policy, writes, sql);
+        expect(!done.startsWith("error")).toBe(true);
+    }
+    const filtered = runStored(c, e, storage, policy, budget, FILTERED);
+    expect(runStored(c, e, storage, policy, budget, "SELECT count(*) FROM t WHERE g = 3")).toBe("1143\n");
+    expect(counter(filtered, "Scan t", "actual rows")).toBe(1143);
+    expect(counter(filtered, "Aggregate", "actual rows")).toBe(1);
+    // The aggregate and its scan run whole on the resident executor, which reports their rows, not their work.
+    expect(filtered.includes("Not measured: work rows, kernel calls\n")).toBe(true);
+    // A scalar subquery runs in the preparation, before the plan: its time is the Prepare Time line's (select.vok timeLines).
+    const sub = runStored(c, e, storage, policy, budget, "EXPLAIN ANALYZE SELECT count(*) FROM t WHERE g = (SELECT max(g) FROM t)");
+    expect(sub.includes("ms (1 subqueries before the plan)\nExecution Time: ")).toBe(true);
+    expect(filtered.includes("Prepare Time: ")).toBe(true);
+    const limited = runStored(c, e, storage, policy, budget, LIMITED);
+    expect(counter(limited, "Scan t", "actual rows")).toBe(1143);
+    // The query runs once: the scan examined each of the 8,000 rows in one pass.
+    const work = counter(limited, "Scan t", "work rows");
+    expect(work >= 8000 && work < 16000).toBe(true);
+    expect(limited.includes("Not measured: kernel calls\n")).toBe(true);
+    // Past its state the sort takes the engine's grant and keeps its rows; it gives the grant back at its close.
+    const before = e.grantHold().granted.load();
+    const held = runStored(c, e, storage, policy, budget, SORTED);
+    expect(counter(held, "Sort", "actual rows")).toBe(8000);
+    expect(counter(held, "Sort", "spill written bytes")).toBe(0);
+    expect(e.grantHold().granted.load()).toBe(before);
+    // With the grant taken, it spills.
+    const taken = e.grant();
+    expect(taken > 0).toBe(true);
+    const sorted = runStored(c, e, storage, policy, budget, SORTED);
+    e.ungrant(taken);
+    expect(counter(sorted, "Sort", "actual rows")).toBe(8000);
+    expect(counter(sorted, "Sort", "spill written bytes") > 0).toBe(true);
+    expect(counter(sorted, "Sort", "spill read bytes") > 0).toBe(true);
+    // It reads its runs back about once: a sort past its credit read back about 100 MB for the 1.7 MB it orders
+    // (DB-EXPLAIN-SORT-CREDIT).
+    expect(
+        counter(sorted, "Sort", "spill read bytes") <= 4 * counter(sorted, "Sort", "spill written bytes")
+    ).toBe(true);
+    expect(sorted.includes(
+        "Spill bytes: File API transfers of temporary files, not OS syscalls, physical disk, network or RSS\n"
+    )).toBe(true);
+    expect(runStored(c, e, storage, policy, budget, "SET statement_timeout = 100")).toBe("");
+    checkCancelled(runStored(c, e, storage, policy, budget, SPIN));
+    expect(runStored(c, e, storage, policy, budget, "SET statement_timeout = 0")).toBe("");
+    expect(runStored(c, e, storage, policy, budget, "SELECT count(*) FROM t")).toBe("8000\n");
+    c.closeStored(e, storage);
+    e.closeWithStorage(storage.pending);
+    storage.close(e);
+    directory.dispose();
+}
+
+test("default explain analyze", () => { defaults(); });
+test("stored explain analyze", () => { stored(); });
+
+/** A join of six rows with t probes t by its primary key on the stored engine: five probes (NULL
+ * needs none), four rows found, and t is neither scanned nor sorted (deep review §9). */
+function storedProbe(): void {
+    const directory = sys.temporaryDir();
+    const policy = resourcePolicy(67108864, 67108864);
+    const scope = Memory.create(resourcesForPolicy(policy));
+    let storage = storageContext(diskOf(directory), scope, policy.cacheSlots, policy.pageBytes);
+    const opened = openRecoveryWithContext(storage, policy, true);
+    let e = opened.engine;
+    let c = connection("postgres");
+    // A join graph takes more state than one scan: both budgets hold 16 MiB.
+    const budget: ExecutionBudget = {
+        stateRows: 4096, stateBytes: 16777216, outputRows: 1024, outputBytes: 262144, workRows: 8192
+    };
+    const writes = budget;
+    let statements = ["CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT)"];
+    for (const at of range(0, 8)) {
+        statements.push(`INSERT INTO t SELECT x, x % 7 FROM generate_series(${at * 1000 + 1}, ${at * 1000 + 1000}) x`);
+    }
+    for (const sql of joinSetup()) { statements.push(sql); }
+    // Two rows a key of an index: s probes u by u_tid, not by its primary key.
+    statements.push("CREATE TABLE u (id BIGINT PRIMARY KEY, tid BIGINT)");
+    statements.push("INSERT INTO u SELECT x, x % 4000 + 1 FROM generate_series(1, 8000) x");
+    statements.push("CREATE INDEX u_tid ON u (tid)");
+    statements.push("CREATE TABLE lr (id BIGINT PRIMARY KEY, a BIGINT, b TEXT, c TEXT)");
+    statements.push("INSERT INTO lr SELECT x, x % 50, 'b' || x, repeat('c', 40) || x FROM generate_series(1, 3000) x");
+    for (const sql of statements) { expect(runStored(c, e, storage, policy, writes, sql)).toBe(""); }
+    for (const query of joins()) { expect(runStored(c, e, storage, policy, budget, query[0])).toEqual(query[1]); }
+    const probed = runStored(c, e, storage, policy, budget, PROBED);
+    expect(counter(probed, "Scan t", "work rows")).toBe(5);
+    expect(counter(probed, "Scan t", "actual rows")).toBe(4);
+    // Of s's six rows, the two that a branch's s.v names reach the join.
+    expect(
+        counter(runStored(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${OR_JOIN}`), "Scan s", "actual rows")
+    ).toBe(2);
+    expect(counter(probed, "Join", "spill written bytes")).toBe(0);
+    // A few rows join a table by its index: five probes (NULL needs none) find eight rows; u is not scanned.
+    expect(runStored(c, e, storage, policy, budget, INDEX_JOIN)).toBe(
+        "a|2\na|4002\nb|9\nb|4009\ne|3\ne|4003\nf|6\nf|4006\n"
+    );
+    expect(runStored(c, e, storage, policy, budget, INDEX_LEFT_JOIN)).toBe(
+        "a|2\na|4002\nb|9\nb|4009\nc|-1\nd|-1\ne|3\ne|4003\nf|6\nf|4006\n"
+    );
+    const indexed = runStored(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${INDEX_LEFT_JOIN}`);
+    expect(counter(indexed, "Scan u", "work rows")).toBe(5);
+    expect(counter(indexed, "Scan u", "actual rows")).toBe(8);
+    // A count a row of a correlated subquery joins the distinct keys instead of running once a row; no row counts 0.
+    expect(runStored(c, e, storage, policy, budget, COUNTED)).toBe("a|2\nb|2\nc|0\nd|0\ne|2\nf|2\n");
+    const counted = runStored(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${COUNTED}`);
+    expect(counted.includes("Apply")).toBe(false);
+    // A page of them counts only its own rows: the top of s goes below the count (optimize.vok lateApplies).
+    expect(runStored(c, e, storage, policy, budget, `${COUNTED} DESC LIMIT 2`)).toBe("f|2\ne|2\n");
+    const page = runStored(c, e, storage, policy, budget, `EXPLAIN ${COUNTED} LIMIT 2`);
+    expect(page.split("Sort by").length).toBe(3);
+    const fixedJoin = runStored(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${FIXED_JOIN}`);
+    expect(fixedJoin.includes("Scan s, 1 conditions")).toBe(true);
+    // A join of few estimated rows under an ORDER BY runs whole on the resident executor (stored.vok joinsBounded); it
+    // streamed on the stored path, where TPC-H Q20 took 18 times DuckDB's time. No side is a cheap key probe here.
+    const few = runStored(
+        c, e, storage, policy, budget, "EXPLAIN ANALYZE SELECT s.v FROM t JOIN s ON s.tid = t.g ORDER BY 1"
+    );
+    let fused = false;
+    for (const line of few.split("\n")) {
+        if (line.includes("Hash Inner Join") && line.includes("fused into parent")) { fused = true; }
+    }
+    expect(fused).toBe(true);
+    expect(runStored(
+        c,
+        e,
+        storage,
+        policy,
+        budget,
+        "SELECT count(*) FROM (SELECT s.v FROM t JOIN s ON s.tid = t.g ORDER BY 1) x"
+    )).toBe("2286\n");
+    // A LEFT JOIN of few rows to many keeps only the many rows that meet the few's keys (optimize.vok reduceGroups).
+    const cohort = "SELECT s.v || '|' || coalesce(t.id, -1) FROM s LEFT JOIN t ON t.g = s.tid AND t.id < 20 ORDER BY s.v, t.id";
+    expect(runStored(c, e, storage, policy, budget, cohort)).toBe(
+        "a|3\na|10\na|17\nb|-1\nc|-1\nd|-1\ne|4\ne|11\ne|18\nf|-1\n"
+    );
+    // Only when the many side is many: 19 rows of t under id 20 join as they are.
+    const wide = "SELECT s.v, t.id FROM s LEFT JOIN t ON t.g = s.tid AND t.id < 3500";
+    expect(runStored(c, e, storage, policy, budget, `EXPLAIN ${wide}`).includes("Semi Join")).toBe(true);
+    expect(runStored(c, e, storage, policy, budget, `EXPLAIN ${cohort}`).includes("Semi Join")).toBe(false);
+    const listedCohort = "SELECT sum(t.id) FROM (SELECT 3 AS k UNION ALL SELECT 100) x LEFT JOIN t ON t.g = x.k";
+    expect(runStored(c, e, storage, policy, budget, listedCohort)).toBe("4572000\n");
+    const listedPlan = runStored(c, e, storage, policy, budget, `EXPLAIN ${listedCohort}`);
+    expect(listedPlan.includes("Semi Join")).toBe(true);
+    // A plan of more than 64 nodes runs: the graph's memory is its byte credit, not a count of nodes.
+    let branches: Vec<string> = []; for (const k of range(1, 41)) { branches.push(`SELECT id FROM t WHERE id = ${k}`); }
+    expect(runStored(c, e, storage, policy, budget, `SELECT count(*) FROM (${branches.join(" UNION ALL ")}) x`)).toBe("40\n");
+    // The binder nests the branches; the plan holds them as one set operation (optimize.vok literalRows).
+    const unionPlan = runStored(c, e, storage, policy, budget, `EXPLAIN SELECT count(*) FROM (${branches.join(" UNION ALL ")}) x`);
+    expect(unionPlan.split("Set operation").length).toBe(2);
+    // A UNION ALL of SELECTs of constants is one VALUES (optimize.vok literalRows).
+    expect(listedPlan.includes("Values 2 rows") && !listedPlan.includes("Set operation")).toBe(true);
+    // A key that is a call of a library function that is not volatile hashes: no nested loop over both sides.
+    const called = "SELECT s.v || '|' || coalesce(t.id, -1) FROM s LEFT JOIN t ON t.g = abs(s.tid) AND t.id < 15 ORDER BY s.v, t.id";
+    expect(runStored(c, e, storage, policy, budget, called)).toBe("a|3\na|10\nb|-1\nc|-1\nd|-1\ne|4\ne|11\nf|-1\n");
+    expect(runStored(c, e, storage, policy, budget, `EXPLAIN ${called}`).includes("Nested Loop")).toBe(false);
+    // An ORDER BY ... LIMIT reads its sort keys first and the other columns of its rows by their locations (exec.vok
+    // lateTop): one scan, no join, the same rows in a SELECT and in a CREATE TABLE AS, whose load reads them on the
+    // stored path (a join on the key spilled every row of the table there).
+    const top = "SELECT * FROM lr WHERE a > 40 ORDER BY a DESC, id LIMIT 3";
+    const whole = `49|49|b49|${"c".repeat(40)}49\n99|49|b99|${"c".repeat(40)}99\n149|49|b149|${"c".repeat(40)}149\n`;
+    const shown = "SELECT x.id || '|' || x.a || '|' || x.b || '|' || x.c FROM";
+    expect(runStored(c, e, storage, policy, budget, `${shown} (${top}) x ORDER BY x.a DESC, x.id`)).toBe(whole);
+    expect(runStored(c, e, storage, policy, writes, `CREATE TABLE lrtop AS ${top}`)).toBe("");
+    expect(runStored(c, e, storage, policy, budget, `${shown} lrtop x ORDER BY x.a DESC, x.id`)).toBe(whole);
+    expect(runStored(c, e, storage, policy, budget, `EXPLAIN ${top}`).split("Scan lr").length).toBe(2);
+    // An expression key against a unique key keeps the left rows (s, 6), not t's 8,000 (optimize.vok estimateNode).
+    const unique = runStored(c, e, storage, policy, budget, "EXPLAIN SELECT count(*) FROM s LEFT JOIN t ON t.id = abs(s.tid) + 0");
+    let joined = ""; for (const line of unique.split("\n")) { if (joined === "" && line.includes("Join")) { joined = line.trim(); } }
+    expect(joined).toBe("Hash Left Join on 1 keys  (rows 6)");
+    // A join to a few constant rows filters the other side by their ranges before it pairs them (optimize.vok rowsImply).
+    const periods = "SELECT count(*) FROM t JOIN (SELECT 10 AS lo, 20 AS hi UNION ALL SELECT 100, 106) w ON t.id >= w.lo AND t.id < w.hi";
+    expect(runStored(c, e, storage, policy, budget, periods)).toBe("16\n");
+    expect(runStored(c, e, storage, policy, budget, `EXPLAIN ${periods}`).includes("Scan t, 1 conditions  (rows 16)")).toBe(true);
+    // The ranges those rows imply run before a call: ln sees only ids 100 to 105, not the ones it refuses.
+    const guarded = "SELECT count(*) FROM t JOIN (SELECT 100 AS lo, 106 AS hi) w ON t.id >= w.lo AND t.id < w.hi WHERE ln(t.id - 50) > 0";
+    expect(runStored(c, e, storage, policy, budget, guarded)).toBe("6\n");
+    // A one-row side of constants leaves the join: its values, a call of them folded once, are the other side's
+    // conditions and the aggregate's (optimize.vok constants). An exporter's `FROM usage, anchor` ran DATE_SUB a row.
+    const anchored = "WITH a AS (SELECT abs(-100) AS lo) SELECT count(*) || '|' || count(CASE WHEN t.id < a.lo + 3 THEN 1 END) FROM t, a WHERE t.id >= a.lo AND t.id < a.lo + 6";
+    expect(runStored(c, e, storage, policy, budget, anchored)).toBe("6|3\n");
+    const anchoredPlan = runStored(c, e, storage, policy, budget, `EXPLAIN ${anchored}`);
+    expect(anchoredPlan.includes("Join")).toBe(false);
+    // DISTINCT aggregates of text and of expressions fold on the resident executor's tasks (groups.vok
+    // residentGroupable), as the exporter's counts of distinct users a model and week do.
+    const users = "SELECT g || ':' || count(DISTINCT 'u' || (id % 5)) || ':' || count(DISTINCT CASE WHEN id <= 7 THEN 'u' || id END) FROM t WHERE id <= 30 GROUP BY g ORDER BY g";
+    expect(runStored(c, e, storage, policy, budget, users)).toBe("0:4:1\n1:5:1\n2:5:1\n3:4:1\n4:4:1\n5:4:1\n6:4:1\n");
+    // A timestamp read only through its date is evaluated once a day of a batch (vm.vok dateOnly); a read of its hour is not.
+    expect(runStored(c, e, storage, policy, writes, "CREATE TABLE d (id BIGINT, at TIMESTAMP)")).toBe("");
+    expect(runStored(c, e, storage, policy, writes, "INSERT INTO d SELECT x, TIMESTAMP '2026-01-01 00:00:00' + x * INTERVAL '37 minutes' FROM generate_series(1, 4000) x")).toBe("");
+    const days = "SELECT count(DISTINCT CAST(at AS DATE)) || '|' || count(DISTINCT date_trunc('hour', at)) || '|' || count(DISTINCT extract(dow FROM at)) FROM d";
+    expect(runStored(c, e, storage, policy, budget, days)).toBe("103|2467|7\n");
+    const listed = runStored(c, e, storage, policy, budget, LISTED);
+    expect(counter(listed, "Scan t", "work rows")).toBe(3);
+    expect(counter(listed, "Scan t", "actual rows")).toBe(2);
+    // EXPLAIN names the lookups (DB-IN-LIST-PK).
+    expect(listed.includes("Lookup t by primary key, 4 listed keys")).toBe(true);
+    // A side that scans more rows than t holds does not probe t, though few of its rows pass: the probe join streamed
+    // the scan on the stored path (TPC-H Q12 at SF1: 1.7 s for 6M lineitem rows, where both scans take 0.3 s).
+    expect(runStored(c, e, storage, policy, writes, "CREATE TABLE w (k BIGINT, v BIGINT)")).toBe("");
+    expect(runStored(
+        c,
+        e,
+        storage,
+        policy,
+        writes,
+        "INSERT INTO w SELECT x % 8000 + 1, x % 1000 FROM generate_series(1, 16000) x"
+    )).toBe("");
+    const scanned = runStored(
+        c, e, storage, policy, budget, "EXPLAIN ANALYZE SELECT count(*) FROM w JOIN t ON t.id = w.k WHERE w.v = 3"
+    );
+    expect(counter(scanned, "Scan t", "work rows")).not.toBe(16);
+    expect(
+        runStored(c, e, storage, policy, budget, "SELECT count(*) FROM w JOIN t ON t.id = w.k WHERE w.v = 3")
+    ).toBe("16\n");
+    const params = runStoredWith(
+        c,
+        e,
+        storage,
+        policy,
+        budget,
+        LISTED_PARAMS,
+        [{ kind: "text", v: "3" }, { kind: "text", v: "10" }, { kind: "text", v: "3" }, { kind: "text", v: "9999" }]
+    );
+    expect(counter(params, "Scan t", "work rows")).toBe(3);
+    expect(counter(params, "Scan t", "actual rows")).toBe(2);
+    // Uncast parameters bound a range as numbers, which keeps PostgreSQL's default share of a range (0.005 of 8000 rows).
+    const spanned = runStoredWith(c, e, storage, policy, budget, RANGED_PARAMS, [{ kind: "text", v: "3" }]);
+    expect(spanned.includes("Scan t, 2 conditions  (rows 40)")).toBe(true);
+    expect(counter(spanned, "Project 1 columns", "actual rows")).toBe(3);
+    // A list of sums of parameters probes the keys as its literals do (keyList integral).
+    const summed = runStoredWith(
+        c, e, storage, policy, budget, SUMMED_PARAMS, [{ kind: "text", v: "3" }, { kind: "text", v: "9" }]
+    );
+    expect(summed.includes("listed keys")).toBe(true);
+    expect(counter(summed, "Scan t", "actual rows")).toBe(2);
+    // A key's ARRAY of parameters, as `id = ANY(ARRAY[:id, :id + 2]::bigint[])` sends it, probes the keys as IN does.
+    const anyed = runStoredWith(
+        c, e, storage, policy, budget, ANY_PARAMS, [{ kind: "text", v: "3" }, { kind: "text", v: "9" }]
+    );
+    expect(anyed.includes("listed keys")).toBe(true);
+    expect(counter(anyed, "Scan t", "actual rows")).toBe(2);
+    // One array parameter, as PostgREST's `in` filter sends ids: its elements probe the keys, a NULL and a repeat drop.
+    const arrayed = runStoredWith(c, e, storage, policy, budget, ARRAY_PARAM, [{ kind: "text", v: "{3,10,3,NULL,9999}" }]);
+    expect(arrayed.includes("the keys of an array")).toBe(true);
+    expect(counter(arrayed, "Scan t", "actual rows")).toBe(2);
+    expect(runStoredWith(c, e, storage, policy, budget, ARRAY_ROWS, [{ kind: "text", v: "{10,3,3,NULL}" }]))
+        .toBe("3\n10\n");
+    expect(runStoredWith(c, e, storage, policy, budget, ARRAY_ROWS, [{ kind: "text", v: "{}" }])).toBe("");
+    // The plan's predicate keeps its own first element: a second array reads its own keys.
+    expect(runStoredWith(c, e, storage, policy, budget, ARRAY_ROWS, [{ kind: "text", v: "{9999,10,-1}" }]))
+        .toBe("10\n");
+    const ored = runStored(c, e, storage, policy, budget, LISTED_OR);
+    expect(counter(ored, "Scan t", "work rows")).toBe(3);
+    expect(counter(ored, "Scan t", "actual rows")).toBe(2);
+    // TPC-C's stock level: the order lines of a district's last orders, bounded by a subquery, are estimated with the
+    // subquery's value, not a third of the district's, and stock's scan by the versions it reads after its updates: the
+    // lines probe stock by its primary key, one probe a line, not a scan of stock (optimize.vok primaryProbe).
+    for (
+        const sql of [
+            "CREATE TABLE ol (w NUMERIC, d NUMERIC, o NUMERIC, n NUMERIC, i NUMERIC, PRIMARY KEY (w, d, o, n))",
+            "CREATE TABLE st (w NUMERIC, i NUMERIC, q NUMERIC, PRIMARY KEY (w, i))",
+            "CREATE TABLE di (w NUMERIC, d NUMERIC, next NUMERIC, PRIMARY KEY (w, d))",
+            "INSERT INTO st SELECT 1, x, x % 50 FROM generate_series(1, 2000) x",
+            "INSERT INTO di SELECT 1, x, 301 FROM generate_series(1, 10) x",
+            "INSERT INTO ol SELECT 1, x % 10 + 1, x / 10 % 300 + 1, x / 3000, x % 2000 + 1 FROM generate_series(0, 29999) x",
+            "ANALYZE",
+            "UPDATE st SET q = q + 1",
+            "UPDATE st SET q = q - 1"
+        ]
+    ) {
+        expect(!runStored(c, e, storage, policy, writes, sql).startsWith("error")).toBe(true);
+    }
+    const level = "SELECT count(DISTINCT st.i) FROM ol, st WHERE ol.w = 1 AND ol.d = 3 AND ol.o >= (SELECT next - 20 FROM di WHERE w = 1 AND d = 3) AND st.w = ol.w AND st.i = ol.i AND st.q < 20";
+    const driven = runStored(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${level}`);
+    expect(counter(driven, "Scan st", "work rows")).toBe(200);
+    expect(runStored(c, e, storage, policy, budget, level)).toEqual(
+        runStored(c, e, storage, policy, budget, level.replaceAll("st.i = ol.i", "st.i + 0 = ol.i"))
+    );
+    // s (6 rows) is read whole for a statement (Conn.smallScans): its conditions, order and aggregates
+    // hold, and the transaction sees its own insert until it rolls back.
+    expect(
+        runStored(c, e, storage, policy, budget, "SELECT v FROM s WHERE tid > 3 ORDER BY v")
+    ).toBe("b\nc\ne\nf\n");
+    expect(runStored(
+        c, e, storage, policy, writes, "BEGIN; INSERT INTO s VALUES (5, 'g'); SELECT count(*) FROM s; ROLLBACK"
+    )).toBe("7\n");
+    expect(runStored(c, e, storage, policy, budget, "SELECT count(*), max(v) FROM s")).toBe("6\n");
+    // A text bound on an integer index column is the column's integer: the range walks the 10 keys past it,
+    // as a number bound does, not all 2,000 (vok.sh /health sent `time_unix_ms > $1` as text).
+    expect(runStored(
+        c,
+        e,
+        storage,
+        policy,
+        writes,
+        "CREATE TABLE ev (at BIGINT NOT NULL, kind TEXT NOT NULL, rel TEXT NOT NULL)"
+    )).toBe("");
+    expect(runStored(c, e, storage, policy, writes, "CREATE INDEX ev_at ON ev (at)")).toBe("");
+    expect(runStored(
+        c,
+        e,
+        storage,
+        policy,
+        writes,
+        "INSERT INTO ev SELECT 1792000000000 + x, 'k' || (x % 3), 'r' FROM generate_series(1, 2000) x"
+    )).toBe("");
+    for (const bound of ["1792000001990", "'1792000001990'"]) {
+        const ranged = runStored(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            `EXPLAIN ANALYZE SELECT count(*) FROM ev WHERE kind <> '' AND rel = 'r' AND at > ${bound}`
+        );
+        expect(ranged.includes("Range ev by index")).toBe(true);
+        expect(counter(ranged, "Range ev", "actual rows")).toBe(10);
+        expect(counter(ranged, "Range ev", "work rows") <= 11).toBe(true);
+    }
+    // Keyset paging: an ordered walk with a LIMIT starts at its bound, not at the index's end (1,500 rows below it).
+    const paged = runStored(
+        c, e, storage, policy, budget, "EXPLAIN ANALYZE SELECT at FROM ev WHERE at > 1792000001500 ORDER BY at LIMIT 3"
+    );
+    expect(counter(paged, "Range ev", "actual rows")).toBe(3);
+    expect(counter(paged, "Range ev", "work rows") <= 4).toBe(true);
+    // The batched UPDATE of TechEmpower's updates test, with a key given twice.
+    expect(runStored(
+        c,
+        e,
+        storage,
+        policy,
+        writes,
+        "UPDATE t SET g = CASE id WHEN 3 THEN 30 WHEN 10 THEN 100 END WHERE id IN (3, 10, 3)"
+    )).toBe("");
+    expect(
+        runStored(c, e, storage, policy, budget, "SELECT g FROM t WHERE id IN (2, 3, 10, 11) ORDER BY id")
+    ).toBe("2\n30\n100\n4\n");
+    c.closeStored(e, storage);
+    e.closeWithStorage(storage.pending);
+    storage.close(e);
+    directory.dispose();
+}
+test("stored probe join", () => { storedProbe(); });
+
+/** A lookup by leading primary key columns reads only the keys under them (TPC-C order-status reads order_line by warehouse, district and order),
+ * a range on the next key column narrows them before any row is read, and a join on the rest of another table's key
+ * probes it (stock-level). */
+function storedPrefix(): void {
+    const directory = sys.temporaryDir();
+    const policy = resourcePolicy(67108864, 67108864);
+    const scope = Memory.create(resourcesForPolicy(policy));
+    let storage = storageContext(diskOf(directory), scope, policy.cacheSlots, policy.pageBytes);
+    const opened = openRecoveryWithContext(storage, policy, true);
+    let e = opened.engine;
+    let c = connection("postgres");
+    const budget: ExecutionBudget = {
+        stateRows: 4096, stateBytes: 16777216, outputRows: 1024, outputBytes: 262144, workRows: 8192
+    };
+    // 2 warehouses, 10 districts, orders 1 to 12, 5 lines each: 1,200 lines; item n * o % 40, stock 4,000 items each.
+    for (
+        const sql of [
+            "CREATE TABLE ol (w INT, d INT, o INT, n INT, i INT, PRIMARY KEY (w, d, o, n))",
+            "INSERT INTO ol SELECT w, d, o, n, (n * o) % 40 FROM generate_series(1, 2) w, generate_series(1, 10) d, generate_series(1, 12) o, generate_series(1, 5) n",
+            "CREATE TABLE st (w INT, i INT, q INT, PRIMARY KEY (w, i))",
+            "INSERT INTO st SELECT w, i, i FROM generate_series(1, 2) w, generate_series(0, 3999) i",
+            "CREATE TABLE dist (w INT, d INT, nxt INT, PRIMARY KEY (w, d))",
+            "INSERT INTO dist VALUES (1, 2, 13)"
+        ]
+    ) {
+        expect(runStored(c, e, storage, policy, budget, sql)).toBe("");
+    }
+    // The lookup runs in the resident node, which counts the keys it walks (PREFIX_KEYS), not work rows.
+    let walked = e.metrics.value(PREFIX_KEYS);
+    const prefix = runStored(
+        c, e, storage, policy, budget, "EXPLAIN ANALYZE SELECT count(*) FROM ol WHERE w = 1 AND d = 3 AND o = 5"
+    );
+    expect(prefix.includes("Lookup ol by primary key prefix")).toBe(true);
+    expect(e.metrics.value(PREFIX_KEYS) - walked).toBe(5);
+    expect(
+        runStored(c, e, storage, policy, budget, "SELECT count(*) FROM ol WHERE w = 1 AND d = 3 AND o = 5")
+    ).toBe("5\n");
+    // o >= 9 keeps orders 9 to 12, whose keys sort as text "10" < "9": the range is read on the decoded keys.
+    walked = e.metrics.value(PREFIX_KEYS);
+    const ranged = runStored(
+        c, e, storage, policy, budget, "EXPLAIN ANALYZE SELECT count(*) FROM ol WHERE w = 2 AND d = 10 AND o >= 9"
+    );
+    expect(e.metrics.value(PREFIX_KEYS) - walked).toBe(20);
+    expect(
+        runStored(c, e, storage, policy, budget, "SELECT count(*) FROM ol WHERE w = 2 AND d = 10 AND o >= 9")
+    ).toBe("20\n");
+    // The transaction's own writes under the prefix count, its deletes do not.
+    expect(runStored(
+        c,
+        e,
+        storage,
+        policy,
+        budget,
+        "BEGIN; INSERT INTO ol VALUES (1, 3, 5, 6, 7); DELETE FROM ol WHERE w = 1 AND d = 3 AND o = 5 AND n < 3; SELECT count(*) FROM ol WHERE w = 1 AND d = 3 AND o = 5; ROLLBACK"
+    )).toBe("4\n");
+    const stock = "SELECT count(DISTINCT st.i) FROM ol, st WHERE ol.w = 1 AND ol.d = 2 AND ol.o >= 11 AND st.w = ol.w AND st.i = ol.i AND st.q < 20";
+    const joined = runStored(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${stock}`);
+    // Ten order lines probe st by key: ten of its 8,000 rows are read.
+    expect(counter(joined, "Scan st", "work rows")).toBe(10);
+    // Orders 11 and 12, lines 1 to 5: items 11 22 33 4 15 and 12 24 36 8 20; below 20: 11 4 15 12 8.
+    expect(runStored(c, e, storage, policy, budget, stock)).toBe("5\n");
+    // As TPC-C sends it: parameters, and the range from a subquery.
+    const prepared = "SELECT count(DISTINCT st.i) FROM ol, st WHERE ol.w = $1 AND ol.d = $2 AND ol.o >= (SELECT nxt - 2 FROM dist WHERE w = $1 AND d = $2) AND st.w = ol.w AND st.i = ol.i AND st.q < 20";
+    const bound = [({ kind: "int", v: 1 } satisfies Value), { kind: "int", v: 2 }];
+    const probed = runStoredWith(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${prepared}`, bound);
+    expect(counter(probed, "Scan st", "work rows")).toBe(10);
+    expect(runStoredWith(c, e, storage, policy, budget, prepared, bound)).toBe("5\n");
+    c.closeStored(e, storage);
+    e.closeWithStorage(storage.pending);
+    storage.close(e);
+    directory.dispose();
+}
+test("stored prefix lookup", () => { storedPrefix(); });

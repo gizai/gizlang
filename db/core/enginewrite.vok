@@ -1,0 +1,1146 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: key mutations, row locks and the hot rows.
+import * as Memory from "vok/memory";
+import {Value, encodedRow, compareValues, encodeTuple, keyOfRow} from "@vok/model/value";
+import {reader, ReadResources, readResources} from "@vok/storage/codec";
+import {} from "./codec.vok";
+import {FrameRange, RecoveryCursor, CommitRange, MAX_BODY} from "./log.vok";
+import {resources, ResourceContext, PageRange, LeasedPage, TEMP_PAGES_METADATA_BYTES} from "@vok/storage/disk";
+import {roomPressed} from "./segment.vok";
+import * as JournalPosition from "vok/journal";
+import {DbError, dbError} from "@vok/model/error";
+import {STATS_TAKEN} from "./metrics.vok";
+import {I64_MAX} from "vok/math";
+import * as Task from "vok/task";
+import {
+    ioFault,
+    Op,
+    Read,
+    Tx,
+    emptyTx,
+    Ops,
+    emptyOps,
+    droppedIn,
+    FeedRow,
+    Engine,
+    FLUSH_ROWS,
+    stateObject,
+    RENAME_KIND,
+    SWAP_KIND,
+    REINDEX_KIND,
+    READ_SCOPE,
+    CommitEncoding,
+    framed,
+    HotBatch,
+    durableLock,
+    rowLock,
+    LOAD_ROWS,
+    CHANGE_READ_BYTES,
+    CommitChanges,
+    PendingRange,
+    PendingStorage,
+    PENDING_STORAGE_BYTES,
+    pendingContextError,
+    JournalEncoding,
+    opAt,
+    putNameOf,
+    putName,
+    JournalProgress,
+    JournalChunkRead,
+    EVICT_CHECK_ROWS,
+    EVICT_CHECK_SHARE,
+    StorageContext,
+    ChangeMark
+} from "./engine.vok";
+
+/** Puts ROW into table NAME as a key mutation, without a transaction: no snapshot, read set or own-write index (a
+ * transaction per shipped UPDATE was most of the writer's time on TE /updates). The mutations of a pass are one commit
+ * (sealHot), sealed before any other commit, log write or checkpoint. The caller owns the checks a transaction would
+ * make and seals the batch past HOT_BYTES. IMAGE is the row's version before (Engine.mutateShipped), which its record
+ * carries as a transaction's would. Nothing changes on a stopped engine or a standby. */
+export function Engine.mutate(
+    self: mut Engine, name: string, row: Vec<Value>, image: Option<Vec<Value>>
+): void throws DbError {
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    if (self.standby) { throw dbError({ kind: "stopped" }, "cannot mutate on a standby"); }
+    if (self.clock >= 4611686018427387903) {
+        throw dbError({ kind: "limit" }, "transaction sequence exhausted");
+    }
+    self.log.requirePublished().mapErr(ioFault);
+    const found = self.names.get(name);
+    if (found === undefined) { throw dbError({ kind: "missing" }, `no such table: ${name}`); }
+    const i = found;
+    // The schema is read in place: a copy of it retained and released each of its fields.
+    const width = self.tables[i].schema.columns.length;
+    let given = row;
+    if (given.length > width) { given = row.slice(0, width); }
+    while (given.length < width) { given.push(self.tables[i].schema.columns[given.length].fill); }
+    const record = encodedRow(given);
+    self.heat();
+    self.hot[0].ops.requireMutation();
+    // Validate WAL record capacity before mutating in-memory table state.
+    if (self.hot[0].ops.byteLength() + name.byteLength + record.length + 128 > MAX_BODY) {
+        throw dbError({ kind: "program_limit" }, "key mutations exceed the WAL record bound");
+    }
+    let slot: i64 = -1;
+    for (const k of range(0, self.hot[0].schemas.length)) { if (self.hot[0].schemas[k].name === name) { slot = k; } }
+    if (slot < 0) { slot = self.hot[0].schemas.length; self.hot[0].schemas.push(self.tables[i].schema); }
+    self.hot[0].ops.pushPut(name, width, record);
+    self.hot[0].slots.push(slot); self.hot[0].images.push(image);
+    self.tables[i].put(given, self.hot[0].sequence);
+    self.changed += 1;
+}
+/** Opens the batch of key mutations (as the next commit) when none is open. */
+function Engine.heat(self: mut Engine): void {
+    if (self.hot.length === 0) {
+        let ops = emptyOps(); ops.decodes = 0;
+        self.hot.push(
+            {
+                sequence: self.nextTs(),
+                ops: ops,
+                schemas: [],
+                slots: [],
+                images: []
+            }
+        );
+    }
+}
+/** Whether key mutations wait for their commit (sealHot). */
+export function Engine.heated(self: Engine): bool { return self.hot.length > 0; }
+/** The snapshot that sees the key mutations waiting for their commit: their sequence, else the clock. */
+export function Engine.hotSnapshot(self: Engine): i64 {
+    if (self.hot.length > 0) { return self.hot[0].sequence; }
+    return self.clock;
+}
+/** A transaction that only reads, at the newest snapshot (hotSnapshot), for the stored reads and cursors of a command of
+ * key mutations: it is not open (Engine.open), and it never commits. It holds no pin (Engine.requireStoredSnapshotPin)
+ * and is stale once a later commit seals. */
+export function Engine.view(self: Engine): Tx { return emptyTx(-1, self.hotSnapshot()); }
+/** The operation bytes of the key mutations waiting for their commit. */
+export function Engine.hotBytes(self: Engine): i64 {
+    if (self.hot.length === 0) { return 0; }
+    return self.hot[0].ops.byteLength();
+}
+/** The record of the batch: its head, its operations and, with a durable history, its journal appendix (version 2, with
+ * each row's before-image). */
+function Engine.hotRecord(self: Engine, batch: HotBatch): CommitEncoding throws DbError {
+    const head = self.commitHead(batch.sequence, batch.ops);
+    let journal: JournalEncoding = {sections: [], length: 0, decoded: []};
+    if (self.history !== "" && batch.images.length > 0) {
+        // Every row has its image, so no table is read for one (plain: its ops are not staged).
+        let plain: Vec<string>= [];
+        for (const s of batch.schemas) { plain.push(s.name); }
+        journal = self.journalOpsAt(
+            batch.ops,
+            batch.sequence,
+            0,
+            head.length,
+            MAX_BODY - head.length - batch.ops.byteLength(),
+            plain,
+            batch.images
+        );
+    }
+    if (head.length + batch.ops.byteLength() + journal.length > MAX_BODY) {
+        throw dbError({ kind: "program_limit" }, "key mutations and their images exceed the WAL record bound");
+    }
+    return {sequence: batch.sequence, ops: batch.ops, sections: framed(head, batch.ops, journal), decoded: []};
+}
+/** Ends the batch as the commit it was: the clock moves to it, and the tables do their commit upkeep. */
+function Engine.finishHot(self: mut Engine, batch: HotBatch): i64 {
+    self.hot = [];
+    self.finishApply(batch.sequence, true, false);
+    self.clock = batch.sequence;
+    return batch.sequence;
+}
+/** Seals the key mutations into one commit record queued for the log through STORAGE: its sequence, or 0 for none.
+ * If logging fails, the unsealed hot batch is discarded and the engine stops so no unlogged mutation can become visible. */
+export function Engine.sealHot(self: mut Engine, storage: mut PendingStorage): i64 throws DbError {
+    if (self.hot.length === 0) { return 0; }
+    const batch = self.hot[0];
+    if (batch.ops.length === 0) { self.hot = []; return 0; }
+    let plan: CommitEncoding;
+    try {
+        plan = self.hotRecord(batch);
+    } catch (error) {
+        self.hot = [];
+        self.stop(`key mutations could not be logged: ${error.message}`);
+        throw error;
+    } try {
+        self.queueStoredPlan(plan, storage);
+    } catch (error) {
+        self.hot = [];
+        self.stop(`key mutations could not be logged: ${error.message}`);
+        throw error;
+    }
+    return self.finishHot(batch);
+}
+/** Current catalog metadata is not MVCC: a staged mutation cannot cross a DROP/CREATE
+ * incarnation change merely because the new table has no version of its old key. */
+export function Engine.fenceCatalog(self: Engine, tx: mut Tx): bool throws DbError {
+    for (const read of tx.checks) {
+        switch (read.kind) {
+            case "catalog": {
+                const revision = read.revision;
+                if (revision !== self.catalog) {
+                    throw dbError(
+                        { kind: "conflict" }, "transaction schema changed after mutation admission; retry it"
+                    );
+                }
+                return true;
+            }
+            case "key": { break; }
+            case "entry": { break; }
+            case "scan": { break; }
+            case "quiescent": { break; }
+        }
+    }
+    tx.checks.push({ kind: "catalog", revision: self.catalog });
+    return true;
+}
+export function Engine.validate(self: Engine, tx: Tx): bool throws DbError {
+    if (self.prepared.size() > 0) { self.validateReserved(tx); }
+    if (tx.isolation !== "serializable") {
+        self.validateWritesIn(tx);
+        return self.validateReadsIn(tx.checks, tx.snapshot, tx.id);
+    }
+    self.validateReadsIn(tx.reads, tx.snapshot, tx.id);
+    return self.validateReadsIn(tx.checks, tx.snapshot, tx.id);
+}
+export function Engine.validateReadsIn(
+    self: Engine, reads: Vec<Read>, snapshot: i64, owner: i64
+): bool throws DbError {
+    // With no commit after the snapshot no row or entry it read changed: only the schema checks stand. A KV SET and a
+    // TPC-B statement begin at the newest commit and looked each row up again here.
+    const moved = snapshot < self.clock;
+    for (const r of reads) {
+        let last: i64 = 0;
+        let what = "";
+        switch (r.kind) {
+            case "key": {
+                const name = r.table; const key = r.key;
+                if (moved) { last = self.lastChangeIn(name, key); }
+                what = `a row of ${name}`; break;
+            }
+            case "entry": {
+                const name = r.table; const index = r.index; const values = r.values;
+                if (self.names.get(name) !== undefined) {
+                    if (moved) { last = self.indexChangeIn(name, index, values); }
+                }
+                what = `an index entry of ${name}`; break;
+            }
+            case "scan": {
+                const name = r.table;
+                const i = self.names.get(name);
+                if (i !== undefined) { last = self.tables[i].lastWrite; }
+                what = `table ${name}`; break;
+            }
+            case "quiescent": {
+                if (self.open.size() > 0 && !(self.open.size() === 1 && self.open.get(owner) !== undefined)) {
+                    throw dbError({ kind: "conflict" }, "schema rebuild conflicts with an open transaction snapshot");
+                } break;
+            }
+            case "catalog": {
+                const revision = r.revision;
+                if (revision !== self.catalog) {
+                    throw dbError(
+                        { kind: "conflict" }, "transaction schema changed after mutation admission; retry it"
+                    );
+                } break;
+            }
+        }
+        if (last > snapshot) {
+            throw dbError(
+                { kind: "conflict" }, `${what} this transaction read was written by a later commit; retry it`
+            );
+        }
+    }
+    return true;
+}
+/** The check of READ COMMITTED and REPEATABLE READ: the rows the transaction writes, and the unique index entries it
+ * found free, unchanged by other commits since its snapshot (no lost update, no duplicate). */
+function Engine.validateWritesIn(self: Engine, tx: Tx): bool throws DbError {
+    // Each check below is a commit after the snapshot: with none, nothing to look up (validateReadsIn).
+    if (tx.snapshot >= self.clock) { return true; }
+    const dropped = droppedIn(tx);
+    for (const oi of range(0, tx.ops.length)) {
+        if (dropped.length > 0 && dropped.includes(tx.ops.nameAt(oi))) { continue; }
+        const wrote = tx.ops.writeKey(oi, self.names, self.tables); const name = wrote.name; const key = wrote.key;
+        if (name === "") { continue; }
+        const i2 = self.names.get(name);
+        if (i2 !== undefined) {
+            const last = self.tables[i2].lastChange(key);
+            if (last > tx.snapshot) {
+                throw dbError(
+                    { kind: "conflict" },
+                    `a row of ${name} this transaction writes was written by a later commit; retry it`
+                );
+            }
+        }
+    }
+    for (const r of tx.reads) {
+        switch (r.kind) {
+            case "entry": {
+                const name = r.table; const index = r.index; const values = r.values;
+                const i3 = self.names.get(name);
+                if (i3 !== undefined) {
+                    let unique = false;
+                    for (const def of self.tables[i3].schema.indexes) {
+                        if (def.name === index && def.unique) { unique = true; }
+                    }
+                    if (unique && self.indexChangeIn(name, index, values) > tx.snapshot) {
+                        throw dbError(
+                            { kind: "conflict" },
+                            `an index entry of ${name} this transaction relies on was written by a later commit; retry it`
+                        );
+                    }
+                } break;
+            }
+            case "key": { break; } case "scan": { break; } case "quiescent": { break; } case "catalog": { break; }
+        }
+    }
+    return true;
+}
+/** The commit that last changed row KEY of table NAME, or 0. */
+export function Engine.lastChangeIn(self: Engine, name: string, key: Value): i64 {
+    const found = self.names.get(name);
+    if (found === undefined) { return 0; }
+    return self.tables[found].lastChange(key);
+}
+/** Physical conflict probes keep the canonical last-change/version-chain owner and the
+ * actor's issuing cache; transaction snapshots do not capture its mutable resource scope. */
+export function Engine.lastChangeWithContext(
+    self: Engine, name: string, key: Value, storage: mut StorageContext
+): i64 throws DbError {
+    storage.require();
+    return self.lastChangeIn(name, key);
+}
+function Engine.indexChangeIn(self: Engine, name: string, index: string, values: Vec<Value>): i64 {
+    const found = self.names.get(name);
+    if (found === undefined) { return 0; }
+    const table = self.tables[found];
+    const at = table.secondaryNamed(index);
+    if (at < 0) { return 0; }
+    return table.indexChange(at, values);
+}
+/** READ COMMITTED: the next statement reads the latest commit (after checking what the
+ * transaction wrote so far against the snapshot it wrote it at). NEWEST: a write or a FOR UPDATE reads the newest commit,
+ * durable or not, as Engine.beginWrite (early lock release): it takes the rows a commit before it wrote at once, instead
+ * of waiting for that commit's sync (durableLock). The transaction's COMMIT answers only after the sync of all it saw
+ * (Server awaitRead). */
+export function Engine.refresh(self: mut Engine, tx: mut Tx, newest: bool): bool throws DbError {
+    self.requireStoredSnapshotPin(tx);
+    if (tx.isolation === READ_SCOPE) {
+        throw dbError({ kind: "conflict" }, "a retained query scope cannot advance its snapshot");
+    }
+    let at = self.visible(); if (newest && self.clock > at) { at = self.clock; }
+    if (tx.snapshot < at) { self.validate(tx); tx.snapshot = at; self.open.set(tx.id, tx.snapshot); }
+    // The catalog fence stays for the whole transaction (fenceCatalog): the catalog is not MVCC, and a statement
+    // that reads before a DROP and CREATE is durable did not validate it above.
+    let fence: Vec<Read> = [];
+    for (const c of tx.checks) { if (c.kind === "catalog") { fence.push(c); } }
+    tx.reads = []; tx.checks = fence;
+    return true;
+}
+/** Locks the stored rows the ops of `tx` from `from` on change (a new key is left to the commit's
+ * check): "" when all are held, else the lock another transaction holds (`tx` waits for it, as
+ * Engine.lock). A row a later commit changed fails a REPEATABLE READ or SERIALIZABLE transaction
+ * (PostgreSQL's "could not serialize access due to concurrent update"). */
+export function Engine.lockRows(self: mut Engine, tx: mut Tx, from: i64): string throws DbError {
+    self.requireStoredSnapshotPin(tx);
+    tx.requireLockAuthority();
+    if (from < 0 || from > tx.ops.length) {
+        throw dbError({ kind: "invalid" }, "row lock operation offset is outside the transaction");
+    }
+    let names: Vec<string> = []; const dropped = droppedIn(tx);
+    for (const k of range(from, tx.ops.length)) {
+        if (dropped.length > 0 && dropped.includes(tx.ops.nameAt(k))) { continue; }
+        const wrote = tx.ops.writeKey(k, self.names, self.tables); const name = wrote.name; const key = wrote.key;
+        if (name === "") { continue; }
+        if (self.names.get(name) !== undefined) {
+            const last = self.lastChangeIn(name, key);
+            if (last === 0) { continue; }
+            // READ COMMITTED: a version committed after the statement's snapshot is waited for until it is durable, as a
+            // row lock (PostgreSQL holds the row lock until the commit's WAL flush); the statement then runs again on a
+            // snapshot that sees it, as PostgreSQL re-reads the newest version. A conflict error here failed 2,361 of
+            // TechEmpower's /updates in 8 s.
+            if (last > tx.snapshot && tx.isolation === "committed") {
+                return durableLock(last, rowLock(name, key));
+            }
+            if (last > tx.snapshot) {
+                throw
+                dbError(
+                    { kind: "conflict" },
+                    `could not serialize access due to concurrent update of a row of ${name}`
+                )
+                ;
+            }
+            names.push(rowLock(name, key));
+        }
+    }
+    return self.lockAll(tx, names);
+}
+/** Takes every lock of `names`: "" when held, else the one another transaction holds. */
+export function Engine.lockAll(
+    self: mut Engine, tx: mut Tx, names: Vec<string>
+): string throws DbError {
+    tx.requireLockAuthority();
+    for (const name of names) { if (!(self.lock(tx, name))) { return name; } }
+    return "";
+}
+/** Releases the locks `tx` took after its first `n` (a statement or savepoint undone). */
+export function Engine.unlockFrom(self: mut Engine, tx: mut Tx, n: i64): void {
+    for (const i of range(n, tx.locks.length)) {
+        const name = tx.locks[i];
+        const h = self.holders.get(name);
+        if (h !== undefined) { if (h === tx.id) { self.holders.delete(name); self.released += 1; } }
+    }
+    tx.locks = tx.locks.slice(0, n);
+}
+/** Catalog errors are found before anything is applied, so a commit applies whole or not at all. */
+export function Engine.check(self: Engine, ops: Ops): bool throws DbError {
+    // Whether each table this transaction created or dropped exists after the ops so far.
+    let state = new Map<string, bool>();
+    for (const oi of range(0, ops.length)) {
+        let r = ops.reader(oi);
+        const tag = r.byte();
+        if (tag === 1u || tag === 2u || tag === 5u) {
+            const name = r.text();
+            self.checkCatalogOp(tag, name, state);
+        } else if (tag === 4u) { self.checkCatalogOp(tag, r.schema().name, state); }
+        else if (tag === 6u) {
+            const kind = r.text();
+            if (kind === RENAME_KIND || kind === SWAP_KIND || kind === REINDEX_KIND) {
+                self.checkMove(kind, r.text(), r.text(), state);
+            }
+        }
+    }
+    return true;
+}
+/** Whether `name` exists at this point of a commit's ops: CREATE, DROP, CREATE leaves it existing. */
+function Engine.exists(self: Engine, name: string, state: Map<string, bool>): bool {
+    return state.get(name) ?? self.names.has(name);
+}
+/** Commit validation and recovery share the same ordered catalog-presence decision. */
+export function Engine.checkCatalogOp(
+    self: Engine, tag: u64, name: string, state: mut Map<string, bool>
+): bool throws DbError {
+    if (tag === 1u || tag === 2u || tag === 5u) {
+        if (!self.exists(name, state)) { throw dbError({ kind: "missing" }, `no such table: ${name}`); }
+        if (tag === 5u) { state.set(name, false); }
+    }
+    else if (tag === 4u) { state.set(name, true); } return true;
+}
+/** checkCatalogOp of decoded op `op`. */
+export function Engine.checkDecodedOp(self: Engine, op: Op, state: mut Map<string, bool>): bool throws DbError {
+    switch (op.kind) {
+        case "put": { const table = op.table; return self.checkCatalogOp(1u, table, state); }
+        case "delete": { const table = op.table; return self.checkCatalogOp(2u, table, state); }
+        case "drop": { const table = op.table; return self.checkCatalogOp(5u, table, state); }
+        case "schema": { const schema = op.schema; return self.checkCatalogOp(4u, schema.name, state); }
+        case "object": {
+            const kind = op.of;
+            const identity = op.name;
+            const text = op.text;
+            return self.checkMove(kind, identity, text, state);
+        }
+    }
+}
+/** checkCatalogOp of a rename or swap of tables A and B: both exist after a swap, and only B after a rename, so the rows
+ * the transaction writes after it under B find their table. */
+function Engine.checkMove(
+    self: Engine, kind: string, a: string, b: string, state: mut Map<string, bool>
+): bool throws DbError {
+    if (kind === REINDEX_KIND) { return self.checkCatalogOp(2u, a, state); }
+    if (kind !== RENAME_KIND && kind !== SWAP_KIND) { return true; }
+    self.checkCatalogOp(2u, a, state);
+    if (kind === SWAP_KIND) { return self.checkCatalogOp(2u, b, state); }
+    if (self.exists(b, state)) { throw dbError({ kind: "exists" }, `relation ${b} already exists`); }
+    state.set(a, false); state.set(b, true); return true;
+}
+export function Engine.apply(self: mut Engine, ops: Ops, ts: i64, maintainStats: bool, decoded: Vec<Option<Op>>): void {
+    self.cold[0].applied += ops.byteLength();
+    let oi: i64 = 0;
+    while (oi < ops.length) {
+        const run = self.loadRun(ops, decoded, oi, ts);
+        if (run > 0) { oi += run; continue; }
+        const stop = oi - run; while (oi < stop) { self.applyOp(opAt(ops, decoded, oi), ts); oi += 1; }
+    }
+    self.finishApply(ts, maintainStats, ops.length >= STATS_AT_COMMIT_ROWS);
+}
+/** A commit of at least this many operations, or into a table of fewer rows, analyzes its stale tables itself (finishApply). */
+const STATS_AT_COMMIT_ROWS: i64 = 1000;
+/** The stored rows from which a bulk commit's statistics are taken aside (Engine.finishApply). */
+const STATS_ASIDE_ROWS: i64 = 262144;
+/** Installs the statistics taken aside since the last call, and takes those of the tables now stale (finishApply left
+ * them to the server's tick) on threads of their own (Table.analyzeAside). */
+export function Engine.analyzeStale(self: mut Engine): void {
+    let took = false;
+    for (const i of range(0, self.tables.length)) {
+        if (self.tables[i].statsStale() || self.tables[i].analyzing !== undefined) {
+            const cell = self.tables[i].analyzing;
+            if (cell !== undefined) { if (cell.load() !== undefined) { took = true; } }
+            self.tables[i].analyzeAside(self.clock, self.cold[0].folder);
+        }
+    }
+    if (took) { self.metrics.add(STATS_TAKEN, 1); }
+}
+/** ANALYZE: each table's statistics taken now, as PostgreSQL's. Taken aside (analyzeStale), a bulk INSERT's came only at a
+ * server tick: an engine with no ticks kept its empty table's, 1 distinct value a column. */
+export function Engine.analyzeNow(self: mut Engine): void {
+    for (const i of range(0, self.tables.length)) {
+        self.tables[i].analyze(self.clock);
+    } self.metrics.add(STATS_TAKEN, 1); self.analyzed = true;
+}
+/** Loads the run of puts to one table that starts at FROM when it is a load (LOAD_ROWS) and returns its length, else
+ * returns minus the number of operations from FROM that apply one by one. DECODED: the ops the journal decoded (opAt). */
+function Engine.loadRun(self: mut Engine, ops: Ops, decoded: Vec<Option<Op>>, from: i64, ts: i64): i64 {
+    const head = putName(ops, decoded, from); if (head === undefined) { return -1; } const name = head;
+    // A run shorter than a load is told by its names alone; a load's ops are decoded once, by the loop below (a decode for
+    // the name and one for the row were a third of a 600,000-row commit).
+    let end = from + 1;
+    while (end < ops.length && end - from < LOAD_ROWS) {
+        const next = putName(ops, decoded, end);
+        if (next === undefined || next !== name) { break; }
+        end += 1;
+    }
+    if (end - from < LOAD_ROWS) { return from - end; }
+    let ended = false;
+    const i = self.names.get(name)!; const schema = self.tables[i].schema; const width = schema.columns.length;
+    // Integer keys in ascending order (a serial or ROWID load) repeat none; out of order, a map of them finds a repeat.
+    let rows: Vec<Vec<Value>> = [];
+    let ints = new Map<i64, bool>();
+    let named = new Map<bytes, bool>();
+    let ascending = true;
+    let last: i64 = 0;
+    let k = from;
+    while (!ended && k < ops.length) {
+        const op = opAt(ops, decoded, k);
+        if (k >= end && putNameOf(op) !== name) { ended = true; continue; }
+        k += 1; if (k > end) { end = k; }
+        switch (op.kind) {
+            case "put": {
+                const given = op.row;
+                let row = given; if (row.length > width) { row = given.slice(0, width); }
+                while (row.length < width) { row.push(schema.columns[row.length].fill); }
+                const key = keyOfRow(schema, row);
+                if (self.tables[i].locate(key) >= 0) { return from - end; }
+                let once = true;
+                const x = intKeyOf(key);
+                if (x !== undefined) {
+                    if (ascending && (rows.length === 0 || x > last)) { last = x; }
+                    else {
+                        if (ascending) {
+                            ascending = false;
+                            for (const earlier of rows) {
+                                ints.set(intKeyOf(keyOfRow(schema, earlier))!, true);
+                            }
+                        }
+                        once = ints.set(x, true);
+                    }
+                } else { once = named.set(encodeTuple([key]), true); }
+                if (!once) { return from - end; }
+                rows.push(row); break;
+            }
+            case "delete": { return from - end; }
+            case "schema": { return from - end; }
+            case "drop": { return from - end; }
+            case "object": { return from - end; }
+        }
+    }
+    const settled = self.open.size() === 0; if (settled) { self.viewFloor = ts; }
+    if (self.tables[i].delta.rows > 0) {
+        self.tables[i].flush(self.takeSegment(), settled);
+    }
+    let at: i64 = 0;
+    const chunk = self.flushRows(ops.byteLength() / ops.length);
+    while (at < rows.length) {
+        let to = at + chunk;
+        if (to > rows.length) { to = rows.length; }
+        const id = self.takeSegment();
+        self.tables[i].loadRun(rows.slice(at, to), [], ts, id, settled);
+        self.tables[i].settleRun(id);
+        at = to;
+    }
+    self.changed += rows.length;
+    return end - from;
+}
+/** The integer a key is held under in a table's integer key map (Table.index), if any. */
+function intKeyOf(key: Value): Option<i64> {
+    if (key.kind === "int") { return key.v; } else if (key.kind === "temporal") { return key.v; }
+    return undefined;
+}
+/** One mutation owner shared by memory commits, live receive and range-backed recovery. */
+export function Engine.applyOp(self: mut Engine, op: Op, ts: i64): void {
+    switch (op.kind) {
+        case "put": {
+            const name = op.table; const given = op.row;
+            const i = self.names.get(name)!;
+            // A row written before the same transaction added columns carries their fill
+            // (Engine.define); here it is stored at the width the table has at this op.
+            const width = self.tables[i].schema.columns.length;
+            let row = given;
+            if (row.length > width) { row = given.slice(0, width); }
+            while (row.length < width) { row.push(self.tables[i].schema.columns[row.length].fill); }
+            self.tables[i].put(row, ts);
+            self.changed += 1;
+            // A large commit is flushed as it goes, as many small ones would be: a 6M-row COPY kept
+            // every row in the delta, then sorted all of them at once.
+            if (self.tables[i].delta.rows >= FLUSH_ROWS) {
+                self.flushTable(i, ts);
+            } break;
+        }
+        case "delete": {
+            const name = op.table; const key = op.key;
+            const i = self.names.get(name)!;
+            if (self.tables[i].remove(key, ts) >= 0) { self.changed += 1; } break;
+        }
+        case "schema": {
+            const schema = op.schema;
+            self.setSchema(schema, ts);
+            self.catalog += 1;
+            self.viewFloor = ts;
+            break;
+        }
+        case "drop": { const name = op.table; self.dropTable(name); self.catalog += 1; self.viewFloor = ts; break; }
+        case "object": {
+            const ty = op.of; const name = op.name; const text = op.text;
+            if (ty === RENAME_KIND) { self.renameTable(name, text); self.catalog += 1; self.viewFloor = ts; }
+            else if (ty === SWAP_KIND) { self.swapTables(name, text); self.catalog += 1; self.viewFloor = ts; }
+            else if (ty === REINDEX_KIND) {
+                const i = self.names.get(name)!;
+                // It throws only for two live rows of one key, which no write makes and open refuses: a half-built index
+                // answered wrongly when the throw was dropped.
+                self.tables[i].rebuildIndexes()!;
+                self.catalog += 1; self.viewFloor = ts;
+            }
+            else {
+                if (!stateObject(ty)) { self.catalog += 1; self.viewFloor = ts; }
+                const k = `${ty}\u0001${name}`;
+                if (text === "") { self.objects.delete(k); } else { self.objects.set(k, text); }
+            } break;
+        }
+    }
+}
+/** A new segment id; an id is never used twice. */
+export function Engine.takeSegment(self: mut Engine): i64 {
+    const id = self.nextSegment;
+    self.nextSegment += 1;
+    return id;
+}
+/** Flushes the delta of table `i` into a new segment. With no transaction open, the view floor moves to `ts`. */
+export function Engine.flushTable(self: mut Engine, i: i64, ts: i64): void {
+    const settled = self.open.size() === 0;
+    if (settled) { self.viewFloor = ts; }
+    self.tables[i].flush(self.takeSegment(), settled);
+}
+export function Engine.finishApply(self: mut Engine, ts: i64, maintainStats: bool, bulk: bool): void {
+    for (const i of range(0, self.tables.length)) {
+        if (self.tables[i].delta.rows >= FLUSH_ROWS) {
+            self.flushTable(i, ts);
+        }
+        // The optimizer's statistics follow the data (db/core/stats.vok): at once for a table without them, a small one or a
+        // large commit (bulk); else the server's next tick samples it (analyzeStale), off the commit. "Small" counts every stored
+        // version, since the sample reads them all: SETs over 100 keys sampled 30k versions at each commit. A 20-row UPDATE of a
+        // 10k-row table sampled it every 50 commits, a tenth of the writer's time (2026-10-16).
+        // A large table's are taken on a thread of their own (Table.analyzeAside): sampling its new segments back from their
+        // files held the commit's thread, a sixth of a ClickBench COPY's.
+        // Statistics can wait: with the process's room short a commit takes none (the sample of a table's columns was the
+        // request that ended a server at its limit, R011 in statsOf), and the server's tick takes them later.
+        if (
+            maintainStats && self.tables[i].statsStale() && (bulk || self.tables[i].storedRows() < STATS_AT_COMMIT_ROWS)
+                && !roomPressed()
+        ) {
+            if (self.tables[i].storedRows() < STATS_ASIDE_ROWS) {
+                self.tables[i].analyze(ts);
+            } else {
+                self.tables[i].analyzeAside(ts, self.cold[0].folder);
+            }
+        }
+    }
+    // Past the budget the oldest columns go to their files as data grows, not only after a checkpoint: a load larger
+    // than memory faulted R011 before any checkpoint ran.
+    if (
+        self.cold[0].budget > 0
+            && (
+                self.changed - self.cold[0].checked >= EVICT_CHECK_ROWS
+                    || self.cold[0].applied - self.cold[0].checkedBytes >= self.cold[0].budget / EVICT_CHECK_SHARE
+            )
+    ) {
+        self.cold[0].checked = self.changed;
+        self.cold[0].checkedBytes = self.cold[0].applied;
+        self.flushWide(ts);
+        self.evictCold();
+    }
+}
+/** One WAL frame of `commit` read for changes(): page after page of its operations, keeping only
+ * those of `table`, until the frame ends or more than `limit` of them are held (then incomplete). */
+function Engine.changeChunk(
+    self: Engine,
+    commit: CommitRange,
+    frame: FrameRange,
+    context: ReadResources,
+    from: JournalPosition.Position,
+    table: string,
+    operationStart: i64,
+    limit: i64,
+    progress: mut JournalProgress
+): JournalChunkRead throws DbError {
+    let at = from;
+    while (true) {
+        const read = self.journalReadChunk(
+            commit, frame, context, at, table, 65536, 16777216, operationStart, progress
+        );
+        if (read.complete || progress.page.changes.length > limit) { return read; }
+        at = progress.page.scannedThrough;
+        progress.scanned = 0;
+        progress.bytesRead = 0;
+    }
+}
+/** The changes of COMMIT after AFTER to TABLE ("" for every table) into PROGRESS: its sequence, its wall time, and
+ * whether the whole commit was read (a commit past LIMIT rows is not). A group at or before AFTER is not decoded. */
+function Engine.commitChanges(
+    self: Engine,
+    commit: CommitRange,
+    context: ReadResources,
+    position: JournalPosition.Position,
+    table: string,
+    after: i64,
+    limit: i64,
+    progress: mut JournalProgress
+): JournalChunkRead throws DbError {
+    switch (commit.kind) {
+        case "single": {
+            const frame = commit.frame;
+            return self.changeChunk(commit, frame, context, position, table, 0, limit, progress);
+        }
+        case "group": {
+            const begin = commit.start; const sequence = commit.sequence; const wall = commit.wall;
+            let complete = true; let operations: i64 = 0;
+            if (sequence > after && sequence <= self.committed) {
+                let physical: RecoveryCursor = { at: begin, from: begin };
+                while (complete) {
+                    const chunk = self.log.groupChunk(commit, physical, context).mapErr(ioFault);
+                    if (chunk === undefined) { break; }
+                    const read = self.changeChunk(commit, chunk, context, position, table, operations, limit, progress);
+                    complete = read.complete;
+                    operations += read.count;
+                }
+            }
+            return {complete: complete, sequence: sequence, count: operations, wall: wall};
+        }
+    }
+}
+/** The most marks kept; past it every second one of the older half goes. */
+const CHANGE_MARKS: i64 = 4096;
+/** The bytes of log between two marks that one scan leaves: the most a later scan reads before its position. */
+const CHANGE_MARK_BYTES: i64 = 262144;
+/** Adds PASSED, the commit boundaries a scan of changes went by in order, to the marks. The marks stay in order and name
+ * no place before the oldest log file. */
+function Engine.markChanges(self: Engine, passed: Vec<ChangeMark>): void {
+    // The marks as they are now: the reads of the scan wait, and another reader's marks came meanwhile.
+    const now = Memory.load(self.changeMarks);
+    let merged: Vec<ChangeMark> = [];
+    let a = 0; let b = 0;
+    while (a < now.length || b < passed.length) {
+        const old = b >= passed.length || (a < now.length && now[a].sequence <= passed[b].sequence);
+        const next = old ? now[a] : passed[b];
+        if (old) { a += 1; } else { b += 1; }
+        if (next.at < self.log.files[0]) { continue; }
+        if (merged.length > 0 && merged[merged.length - 1].sequence === next.sequence) { continue; }
+        merged.push(next);
+    }
+    if (merged.length > CHANGE_MARKS) {
+        let thinned: Vec<ChangeMark> = [];
+        const half = merged.length / 2;
+        for (const at of range(0, merged.length)) { if (at >= half || at % 2 === 0) { thinned.push(merged[at]); } }
+        merged = thinned;
+    }
+    Memory.store(self.changeMarks, merged);
+}
+/** The durable changes to `table` after position `after` (at most `limit`), optionally only
+ * rows whose column `column` equals `value`, read from the WAL journal: a deleted row is its
+ * before-image. `trimmed` when the WAL no longer holds the commit after `after`. Positions are
+ * commit sequences. With images, an UPDATE emits its removed before-image before its new image.
+ * The engine keeps no second copy of the changes: only WAL offsets of commit boundaries that earlier calls passed, one
+ * each CHANGE_MARK_BYTES and one where each call ended (changeMarks), where the next scan resumes. Before, only the
+ * ends of the last 32 calls were kept: a watch whose position was older than all of them read the whole log at each
+ * ask (2.7 s of a 46 MB log), and with many watches every ask did. */
+export function Engine.changes(
+    self: Engine, table: string, after: i64, column: string, value: Value, limit: i64, images: bool = false
+): Vec<FeedRow> throws DbError {
+    if (limit <= 0) { throw dbError({ kind: "limit" }, "changes requires a positive row limit"); }
+    let c: i64 = -1;
+    if (column !== "") {
+        const i = self.names.get(table);
+        if (i !== undefined) {
+            c = self.tables[i].schema.find(column);
+            if (c < 0) { throw dbError({ kind: "missing" }, `no such column: ${column}`); }
+        } else { throw dbError({ kind: "missing" }, `no such table: ${table}`); }
+    }
+    if (self.history === "") {
+        throw
+        dbError(
+            { kind: "unsupported" },
+            "changes() reads the WAL journal, which needs a durable history (REPLICATION_HISTORY); this engine has none"
+        )
+        ;
+    }
+    if (after < 0) { throw dbError({ kind: "invalid" }, "changes position must not be negative"); }
+    if (after >= self.committed) { return []; }
+    // Resume at the newest mark at or before `after`, else at the oldest retained WAL.
+    let start = self.log.files[0]; let known: i64 = -1;
+    let marks = Memory.load(self.changeMarks);
+    for (const m of marks) {
+        if (m.sequence <= after && m.sequence > known && m.at >= self.log.files[0] && m.at <= self.log.end) {
+            start = m.at;
+            known = m.sequence;
+        }
+    }
+    const scope = Memory.create(resources(CHANGE_READ_BYTES, 0, 64).mapErr(ioFault));
+    const context = readResources(scope, 65536).mapErr(ioFault);
+    const position = JournalPosition.boundary(self.history, after);
+    let cursor = self.log.commitCursorAt(start);
+    let out: Vec<FeedRow> = []; let first = true; let lastSequence = known; let lastAt = start; let done = false;
+    let passed: Vec<ChangeMark> = []; let markedAt = start;
+    while (!done) {
+        const found = self.log.nextCommit(cursor, context).mapErr(ioFault); if (found === undefined) { break; }
+        const commit = found;
+        let progress: JournalProgress = {
+            page: { changes: [], scannedThrough: position, completeCommit: position, more: false },
+            scanned: 0,
+            bytesRead: 0
+        };
+        const read = self.commitChanges(commit, context, position, table, after, limit, progress);
+        const sequence = read.sequence; const complete = read.complete;
+        if (sequence > self.committed) { break; }
+        // The oldest retained commit is not the one after `after`: the WAL before it was reclaimed.
+        if (first && known < 0 && sequence > after + 1) {
+            throw
+            dbError(
+                { kind: "trimmed" }, `changes after ${after} are no longer kept; read the table again`
+            )
+            ;
+        }
+        first = false;
+        if (!complete) {
+            if (out.length === 0) {
+                throw
+                dbError(
+                    { kind: "limit" },
+                    "scalar changes cursor would split a commit; increase the limit or use operation-qualified journal paging"
+                )
+                ;
+            }
+            break;
+        }
+        const commitStart = out.length;
+        for (const change of progress.page.changes) {
+            if (change.kind !== "row" || change.table !== table) { continue; }
+            for (const image of range(0, images ? 2 : 1)) {
+                const deleted = images ? image === 0 : change.after.length === 0;
+                const row = deleted ? change.before : change.after;
+                if (row.length === 0) { continue; }
+                if (c >= 0 && (c >= row.length || compareValues(row[c], value) !== 0)) { continue; }
+                if (out.length >= limit) {
+                    if (commitStart === 0) {
+                        throw dbError({ kind: "limit" },
+                            "scalar changes cursor would split a commit; increase the limit or use operation-qualified journal paging");
+                    }
+                    // A scalar cursor can acknowledge only whole commits, including both images.
+                    out = out.slice(0, commitStart);
+                    done = true; break;
+                }
+                out.push({ table: table, key: change.key, deleted: deleted, lsn: sequence, row: row });
+            }
+            if (done) { break; }
+        }
+        if (!done && sequence > lastSequence) {
+            lastSequence = sequence; lastAt = commit.end();
+            if (lastAt - markedAt >= CHANGE_MARK_BYTES) { passed.push({ sequence, at: lastAt }); markedAt = lastAt; }
+        }
+    }
+    if (first && known < 0 && self.committed > after) {
+        throw
+        dbError({ kind: "trimmed" }, `changes after ${after} are no longer kept; read the table again`)
+        ;
+    }
+    if (lastSequence > known) { passed.push({ sequence: lastSequence, at: lastAt }); self.markChanges(passed); }
+    return out;
+}
+
+/** The synced commits that begin at LSN FROM, a commit boundary (a slot's position, or the `end` of a commit an earlier
+ * call returned), until they hold LIMIT changes; one commit is never split. This is the one decoder of the log for
+ * every change feed that reads whole transactions (pg/logical.vok); `changes` reads one table of it by sequence. */
+export function Engine.commitsFrom(self: Engine, from: i64, limit: i64): Vec<CommitChanges> throws DbError {
+    if (limit <= 0) { throw dbError({ kind: "limit" }, "a change feed requires a positive change limit"); }
+    if (self.history === "") {
+        throw dbError({ kind: "unsupported" }, "a change feed reads the log, which needs a durable history");
+    }
+    if (from < self.log.files[0]) {
+        throw dbError({ kind: "trimmed" }, `the log before LSN ${self.log.files[0]} is gone: copy the tables again`);
+    }
+    if (from >= self.syncedEnd) { return []; }
+    const scope = Memory.create(resources(CHANGE_READ_BYTES, 0, 64).mapErr(ioFault));
+    const context = readResources(scope, 65536).mapErr(ioFault);
+    const position = JournalPosition.boundary(self.history, 0);
+    let cursor = self.log.commitCursorAt(from);
+    let out: Vec<CommitChanges> = []; let held: i64 = 0;
+    while (held < limit) {
+        const found = self.log.nextCommit(cursor, context).mapErr(ioFault); if (found === undefined) { break; }
+        const commit = found;
+        if (commit.end() > self.syncedEnd) { break; }
+        let progress: JournalProgress = {
+            page: { changes: [], scannedThrough: position, completeCommit: position, more: false },
+            scanned: 0,
+            bytesRead: 0
+        };
+        const read = self.commitChanges(commit, context, position, "", 0, I64_MAX, progress);
+        if (read.sequence > self.committed) { break; }
+        held += progress.page.changes.length;
+        out.push({ sequence: read.sequence, wall: read.wall, end: commit.end(), changes: progress.page.changes });
+    }
+    return out;
+}
+/** Adds `data` to the log bytes waiting for Engine.sync: a large piece as it is (a 6M-row COPY
+ * copied 0.8 GB of ops into the buffer and ran out of memory), a small one to the last small piece,
+ * so a group commit stays one write. */
+const PIECE: i64 = 1048576;
+export function PendingStorage.require(self: PendingStorage, pending: Option<PendingRange>): bool throws DbError {
+    if (self.closed || self.pages.closed || self.pages.poisoned) {
+        throw dbError(
+            { kind: "io" },
+            "pending storage is closed or poisoned; drain/reopen the database and clean the owned arena"
+        );
+    }
+    const life = Memory.load(self.life);
+    const generation = life.generation;
+    if (generation <= 0 || generation === 9223372036854775807) {
+        throw dbError({ kind: "limit" }, "pending storage generation exhausted; create a new drained actor context");
+    }
+    (ResourceContext.scoped(self.scope).resize(self.lease, PENDING_STORAGE_BYTES + life.queued, 0)).mapErr(ioFault);
+    (ResourceContext.scoped(self.scope).resize(self.pages.lease, TEMP_PAGES_METADATA_BYTES, self.pages.end)).mapErr(ioFault);
+    const range = pending;
+    if (range !== undefined) {
+        if (
+            !life.unconfirmed
+                || range.identity !== self.identity
+                || range.generation !== generation
+                || range.start < 0
+                || range.start >= range.end
+                || range.end !== self.pages.end
+        ) {
+            throw dbError({ kind: "protocol" }, "pending WAL belongs to another actor context or generation");
+        }
+    } else {
+        if (life.unconfirmed || self.pages.end !== 0) {
+            throw dbError({ kind: "protocol" }, "unpublished scratch tail requires cleanup before another commit");
+        }
+    }
+    return true;
+}
+export function PendingStorage.requireCleanup(self: PendingStorage, engine: Engine): bool throws DbError {
+    if (self.closed) { throw dbError({ kind: "protocol" }, "pending storage already closed"); }
+    const life = Memory.load(self.life); if (life.unconfirmed) {
+        if (engine.failed === "" || engine.pendingStored === undefined) {
+            throw dbError(
+                { kind: "protocol" }, "healthy pending WAL must be durably drained before closing its context"
+            );
+        }
+        const range = engine.pendingStored!;
+        if (range.identity !== self.identity || range.generation !== life.generation) {
+            throw dbError({ kind: "protocol" }, "failed pending WAL belongs to another actor context");
+        }
+    }
+    let context: ResourceContext = { kind: "scoped", scope: self.scope };
+    if (!context.valid(self.lease) || (!self.pages.closed && !context.valid(self.pages.lease))) {
+        throw dbError({ kind: "conflict" }, "pending cleanup requires its original live issuer");
+    }
+    if (
+        !life.unconfirmed && engine.pendingStored !== undefined && engine.pendingStored!.identity === self.identity
+    ) {
+        throw dbError({ kind: "protocol" }, "confirmed pending cleanup cannot discard an unpublished engine cut");
+    }
+    return true;
+}
+export function PendingStorage.close(self: mut PendingStorage, engine: Engine): bool throws DbError {
+    self.requireCleanup(engine);
+    if (!self.pages.closed) {
+        let issuer: ResourceContext = { kind: "scoped", scope: self.scope };
+        const drained = self.pages.closeContext(issuer).mapErr(ioFault);
+        if (!drained) { throw dbError({ kind: "io" }, "pending arena cleanup did not succeed"); }
+    }
+    const scope = self.scope; const lease = self.lease;
+    const released = (ResourceContext.scoped(scope).release(lease)).mapErr(ioFault);
+    if (!released) { throw dbError({ kind: "io" }, "pending owner cleanup did not succeed"); }
+    self.closed = true;
+    return true;
+}
+function PendingStorage.reset(self: mut PendingStorage): bool throws DbError {
+    let issuer: ResourceContext = { kind: "scoped", scope: self.scope };
+    return self.pages.resetContext(issuer).mapErr(ioFault);
+}
+export function Engine.queue(self: mut Engine, data: bytes): void {
+    const n = self.pending.length;
+    if (n > 0 && data.length <= PIECE - self.pending[n - 1].length) { self.pending[n - 1] += data; return; }
+    self.pending.push(data);
+}
+/** Commits not yet durable: key mutations waiting for their seal, resident WAL pieces or a stored actor's pending cut. A
+ * reply that acknowledges a commit waits until this is false (the next sync). */
+export function Engine.unsynced(self: Engine): bool {
+    return self.hot.length > 0 || self.pending.length > 0 || self.pendingStored !== undefined;
+}
+/** Whether written commits wait for a deferred log sync. */
+export function Engine.unflushed(self: Engine): bool { return self.unsynced() || self.syncedEnd < self.log.end; }
+export function Engine.syncWithStorage(self: mut Engine, storage: mut PendingStorage): i64 throws DbError {
+    return self.publishWithStorage(storage, true);
+}
+/** Writes the pending commits to the log, synced when `fsync`, ends the stored scratch they used and makes them visible. */
+function Engine.publishWithStorage(self: mut Engine, storage: mut PendingStorage, fsync: bool): i64 throws DbError {
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    self.sealHot(storage);
+    storage.require(self.pendingStored);
+    const stored = self.pendingStored !== undefined;
+    self.writePending(storage, fsync);
+    if (stored) {
+        // Invalidate every old context copy before cleanup IO, even if reset then fails.
+        const life = Memory.load(storage.life);
+        Memory.store(storage.life, {generation: life.generation + 1, unconfirmed: false, queued: life.queued});
+        try { storage.reset(); } catch (e) {
+            const reached = fsync ? "durable" : "written";
+            throw dbError(
+                e.code,
+                `local WAL ${reached} through commit ${self.committed}; scratch cleanup failed: ${e.message}`
+            );
+        }
+    }
+    return self.finishSync();
+}
+/** An asynchronous log sync (the server's) made the log durable through LSN, which held the commits through CLOCK: both
+ * were pinned when the sync was submitted, so later commits are not counted. */
+export function Engine.markSynced(self: mut Engine, lsn: i64, clock: i64, bytes: i64, ms: i64): void {
+    if (lsn > self.syncedEnd) { self.syncedEnd = lsn; }
+    if (clock > self.durable) { self.durable = clock; }
+    self.metrics.wal(bytes, ms);
+}
+/** The commits so far into the log: synced here, or only written when the log syncs apart (syncsApart), whose sync then
+ * makes them durable before a reply shows them. */
+export function Engine.commitLog(self: mut Engine, storage: mut PendingStorage): i64 throws DbError {
+    if (!self.syncsApart) { return self.publishWithStorage(storage, true); }
+    const committed = self.publishWithStorage(storage, false);
+    // What no sync covers (a memory store's log, a commit of no frames) is durable here at once.
+    if (self.syncedEnd >= self.log.end) { self.durable = self.clock; }
+    return committed;
+}
+/** syncWithStorage without the log sync: the commits are written to the log file (they
+ * survive a process kill, not a host crash) and visible; Engine.unflushed reports the
+ * deferred sync, which a later syncWithStorage performs. */
+export function Engine.writeWithStorage(self: mut Engine, storage: mut PendingStorage): i64 throws DbError {
+    return self.publishWithStorage(storage, false);
+}
+const WAL_WRITE_BYTES: i64 = 1048576;
+function Engine.writePending(self: mut Engine, storage: Option<PendingStorage>, fsync: bool): bool throws DbError {
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    if (self.pendingStored !== undefined) {
+        if (storage === undefined) { throw pendingContextError(); }
+        storage.require(self.pendingStored);
+    }
+    if (self.unsynced() || (fsync && self.syncedEnd < self.log.end)) {
+        const walFrom = self.log.end;
+        const pending = self.pending;
+        self.pending = [];
+        // The queued frames leave memory here, written or lost with a failed write: their credit returns to the context.
+        const context2 = storage;
+        if (context2 !== undefined) {
+            const life = Memory.load(context2.life);
+            if (life.queued > 0) {
+                Memory.store(context2.life, {generation: life.generation, unconfirmed: life.unconfirmed, queued: 0});
+                (ResourceContext.scoped(context2.scope).resize(context2.lease, PENDING_STORAGE_BYTES, 0)).mapErr(ioFault);
+            }
+        }
+        // A failed write leaves the commits surely lost; a failed sync leaves them unknown.
+        // Consecutive pieces go out as one write of up to WAL_WRITE_BYTES (a write for each commit's piece was a syscall
+        // for each); a larger piece is written as it is, with no copy.
+        let batch = b"";
+        for (const piece of pending) {
+            if (batch.length > 0 && batch.length + piece.length > WAL_WRITE_BYTES) {
+                self.appendPending(batch);
+                batch = b"";
+            }
+            if (piece.length >= WAL_WRITE_BYTES) { self.appendPending(piece); } else { batch += piece; }
+        }
+        if (batch.length > 0) { self.appendPending(batch); }
+        const range = self.pendingStored;
+        if (range !== undefined) {
+            const context = storage!;
+            let at = range.start;
+            let issuer: ResourceContext = { kind: "scoped", scope: context.scope };
+            while (at < range.end) {
+                let address: PageRange | undefined = undefined;
+                try { address = context.pages.nextContext(issuer, at); } catch (e) {
+                    return self.pendingFailure(`scratch directory read failed: ${e.message()}`);
+                }
+                if (address === undefined) {
+                    return self.pendingFailure("scratch directory ended before the pending cut");
+                }
+                const page = address;
+                if (page.after() > range.end) { return self.pendingFailure("scratch page crosses the pending cut"); }
+                let loaded: LeasedPage | undefined = undefined;
+                try { loaded = context.pages.readContext(issuer, page); } catch (e) {
+                    return self.pendingFailure(`scratch payload read failed: ${e.message()}`);
+                }
+                let leased = loaded!;
+                // The buffer is closed even when its append failed; the append's failure goes on after the close.
+                let cleanup = "";
+                try { self.appendPending(leased.data); } finally {
+                    try { leased.closeContext(issuer); } catch (e) { cleanup = e.message(); }
+                }
+                if (cleanup !== "") { return self.pendingFailure(`scratch buffer cleanup failed: ${cleanup}`); }
+                at = page.after();
+            }
+        }
+        // A deferred sync (appendfsync everysec or no) leaves the written frames in the file;
+        // the next synced write or the periodic sync makes them durable.
+        if (fsync) {
+            const syncBegan = Task.now();
+            try {
+                self.log.sync();
+                self.metrics.wal(self.log.end - walFrom, Task.now() - syncBegan);
+            } catch (e) {
+                self.stop(`log sync failed: ${e.message()}`);
+                throw dbError({ kind: "stopped" }, self.failed);
+            }
+            self.syncedEnd = self.log.end; self.durable = self.clock;
+        }
+    }
+    // No frame is pending: a synced publish finds every frame synced.
+    else if (fsync) { self.durable = self.clock; }
+    self.pendingStored = undefined; self.committed = self.clock; return true;
+}
+function Engine.appendPending(self: mut Engine, piece: bytes): bool throws DbError {
+    try {
+        self.log.append(piece, false);
+        return true;
+    } catch (e) {
+        return self.pendingFailure(`log write failed: ${e.message()}`);
+    }
+}
+/** Stops the engine (Engine.failed): it takes no write, and reads answer its last durable state, until the server
+ * reopens it (db/server/server.vok storageRetry). Only a failure that leaves the durable state uncertain stops it: a log,
+ * sync, checkpoint, chunk or replication failure. A refused statement or a resource that a connection could not give
+ * back is that statement's or connection's (Conn.leak). The first reason stays. */
+export function Engine.stop(self: mut Engine, why: string): void { if (self.failed === "") { self.failed = why; } }
+function Engine.pendingFailure(self: mut Engine, message: string): bool throws DbError {
+    self.stop(message);
+    throw dbError({ kind: "stopped" }, message);
+}
+function Engine.finishSync(self: mut Engine): i64 throws DbError {
+    // A checkpoint bounds the log a reopen replays and merges flushed segments. Persisted roots
+    // checkpoint only through their actor's storage (checkpointDueWithContext): a resident
+    // checkpoint here refused every write after 1,000,000 changed rows (Access.local, 2026-10-14).
+    if (self.checkpointDue() && !self.background) { self.checkpointNow(); }
+    return self.committed;
+}
+
+// ---- log records ----------------------------------------------------------------------------

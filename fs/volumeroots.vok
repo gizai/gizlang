@@ -1,0 +1,356 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The volume: the roots that keep stored bytes, and committed commands.
+import * as Memory from "vok/memory";
+import * as Codec from "@vok/storage/codec";
+import * as FS from "./fs.vok";
+import * as Object from "@vok/storage/object";
+import * as Store from "@vok/storage/store";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Journal from "vok/journal";
+import * as Access from "@vok/storage/access";
+import {
+    Volume,
+    MAX_PENDING_REQUESTS,
+    MAX_OPERATION_BYTES,
+    stagedPins,
+    objectOutcome,
+    resolveStored,
+    operationLimit
+} from "./volume.vok";
+
+export function Volume.projectPolicy(self: mut Volume): void {
+    let backends: Vec<Store.Backend> = [];
+    for (const p of self.lifecycle.endpoints) {
+        if (self.lifecycle.active.includes(p.id) || self.lifecycle.target.includes(p.id)) { backends.push(p.backend); }
+    }
+    self.fs.policy.backends = backends;
+    self.objects.policy.backends = backends;
+    self.fs.policy.generation = self.lifecycle.generation;
+    self.objects.policy.generation = self.lifecycle.generation;
+}
+/** The roots that the range retains; STAGED adds the ones of writes not yet committed. */
+export function Volume.roots(self: Volume, staged: bool): Vec<Store.Identity> throws string {
+    return Memory.load(self.rootIndex).all(staged);
+}
+export function Volume.retains(self: Volume, blob: Store.Identity): bool {
+    return Memory.load(self.rootIndex).contains(blob, true);
+}
+// Catalog reconciliation occurs at publication, never in a maintenance page.
+// Unchanged inode/version records reuse their existing references; multipart
+// and lifecycle records compare exact roots, since they have no version counter.
+export function Volume.indexRoots(self: mut Volume, tag: i64): bool throws string {
+    let index = Memory.load(self.rootIndex);
+    index.begin(); const prefix = `${tag}:`;
+    if (tag === 1) {
+        let cursor = self.fs.inodes.cursor();
+        while (true) {
+            const row = cursor.next();
+            if (row === undefined) { break; }
+            const inode = row;
+            index.replaceManifest(`${prefix}${inode.id}`, `${inode.revision}`, inode.extents);
+        }
+    }
+    else if (tag === 2) {
+        for (const entries of [self.objects.entries, self.objects.markers]) {
+            let cursor = entries.cursor();
+            while (true) {
+                const row = cursor.next();
+                if (row === undefined) { break; }
+                const entry = row;
+                index.replace(Object.versionSource(
+                    entry.version
+                ), `${entry.version}`, false, (): Vec<Store.Identity> => {
+                    return entry.chunks;
+                });
+            }
+        }
+        let history = self.objects.history.cursor();
+        while (true) {
+            const row = history.next();
+            if (row === undefined) { break; }
+            const entry = row.entry;
+            index.replace(Object.versionSource(
+                entry.version
+            ), `${entry.version}`, false, (): Vec<Store.Identity> => {
+                return entry.chunks;
+            });
+        }
+        let uploads = self.objects.uploads.cursor();
+        while (true) {
+            const row = uploads.next();
+            if (row === undefined) { break; }
+            const upload = row;
+            let parts = upload.parts.cursor();
+            while (true) {
+                const partRow = parts.next();
+                if (partRow === undefined) { break; }
+                const part = partRow;
+                index.replace(Object.partSource(upload.id, part.number), "", false, (): Vec<Store.Identity> => {
+                    return part.entry.chunks;
+                });
+            }
+        }
+    }
+    else if (tag === 3) {
+        let cursor = self.lifecycle.pins.cursor();
+        while (true) {
+            const row = cursor.next();
+            if (row === undefined) { break; }
+            const pin = row;
+            index.replace(`3:pin:${pin.id}`, "", pin.kind === Lifecycle.STAGED_PIN, (): Vec<Store.Identity> => {
+                return pin.roots;
+            });
+        }
+        const migration = self.lifecycle.migration;
+        const restore = self.lifecycle.restoreRoots;
+        index.replace("3:migration", "", false, (): Vec<Store.Identity> => { return migration; });
+        index.replace("3:restore", "", false, (): Vec<Store.Identity> => { return restore; });
+        index.fence(self.lifecycle.cut, self.lifecycle.mark);
+    }
+    index.finish(prefix); self.rootIndex = Memory.create(index); return true;
+}
+export function Volume.adoptStages(self: mut Volume): bool throws string {
+    let index = Memory.load(self.rootIndex);
+    const removed = Lifecycle.adopt(self.lifecycle, index);
+    for (const id of removed) { index.drop(`3:pin:${id}`); }
+    index.admitted();
+    self.rootIndex = Memory.create(index);
+    return true;
+}
+export function Volume.filesRoots(self: mut Volume): bool throws string {
+    let index = Memory.load(self.rootIndex);
+    for (const changed of FS.rootDelta(self.fs)) {
+        const key = `1:${changed.inode}`;
+        if (changed.revision === 0) {
+            index.drop(key);
+        } else {
+            const roots = changed.roots;
+            if (changed.edit !== undefined) {
+                const edit = changed.edit!;
+                index.replaceRange(key, `${changed.revision}`, roots, edit.before, edit.ranges, edit.delta);
+            } else {
+                index.replaceRoots(key, `${changed.revision}`, false, (): Store.Roots => { return roots; });
+            }
+        }
+    }
+    index.admitted();
+    self.rootIndex = Memory.create(index);
+    return true;
+}
+export function Volume.objectRoots(self: mut Volume): bool throws string {
+    let index = Memory.load(self.rootIndex);
+    for (const changed of self.objects.rootChanges) {
+        const roots2 = changed.roots;
+        if (roots2 === undefined) { index.drop(changed.source); } else {
+            index.replace(changed.source, "", false, (): Vec<Store.Identity> => { return roots2; });
+        }
+    }
+    Object.clearRootChanges(self.objects);
+    index.admitted();
+    self.rootIndex = Memory.create(index);
+    return true;
+}
+export function Volume.lifecycleRoots(
+    self: mut Volume, command: Lifecycle.Command, removed: Vec<string>
+): bool throws string {
+    let index = Memory.load(self.rootIndex);
+    switch (command.kind) {
+        case "pin": {
+            const id = command.id; const profile = command.profile; const roots = command.roots;
+            index.replace(`3:pin:${id}`, "", profile === Lifecycle.STAGED_PIN, (): Vec<Store.Identity> => {
+                return roots;
+            }); break;
+        }
+        case "release": {
+            const id = command.id;
+            index.drop(`3:pin:${id}`);
+            for (const page of removed) { index.drop(`3:pin:${page}`); } break;
+        }
+        case "fence": {
+            for (const id of removed) { index.drop(`3:pin:${id}`); }
+            index.fence(self.lifecycle.cut, self.lifecycle.mark); break;
+        }
+        case "plan": {
+            const roots = command.roots;
+            index.replace("3:migration", "", false, (): Vec<Store.Identity> => { return roots; }); break;
+        }
+        case "cancel": { index.drop("3:migration"); break; }
+        case "finish": { index.drop("3:migration"); break; }
+        case "progress": { break; }
+        case "recovered": {
+            if (self.lifecycle.restoreRoots.length === 0) { index.drop("3:restore"); } break;
+        }
+        case "captureBegin": { break; }
+        case "capturePage": {
+            const examined = command.examined; const roots = command.roots;
+            const capture = Lifecycle.captured(self.lifecycle);
+            if (capture.profile === Lifecycle.CAPTURE_BACKUP && roots.length > 0) {
+                const id = Lifecycle.backupPageId(capture.id, capture.examined - examined);
+                index.replace(`3:pin:${id}`, "", false, (): Vec<Store.Identity> => { return roots; });
+            } break;
+        }
+        case "capturePurge": { for (const id of removed) { index.drop(`3:pin:${id}`); } break; }
+        case "captureFinish": {
+            if (Lifecycle.captured(self.lifecycle).profile === Lifecycle.CAPTURE_GC) {
+                index.fence(self.lifecycle.cut, []);
+            } break;
+        }
+        case "captureDrop": { break; }
+    } index.admitted(); self.rootIndex = Memory.create(index); return true;
+}
+/** Adopts the leader's projection when the next committed entries are exactly its staged
+ * proposals (same term, right after the applied index): the state is the one their apply builds. */
+function Volume.adoptProjection(self: mut Volume): bool throws string {
+    let runtime = Memory.load(self.sessionRuntime);
+    if (runtime.projection === undefined) { return false; }
+    const p = runtime.projection!;
+    if (
+        self.applied !== p.first - 1
+            || self.raft.commit < p.last
+            || self.raft.termAt(p.first) !== p.term
+            || self.raft.termAt(p.last) !== p.term
+    ) {
+        return false;
+    }
+    self.fs = p.fs; self.rootIndex = p.roots; self.lifecycle = p.lifecycle;
+    let completions = runtime.completions;
+    for (const i of range(0, p.outcomes.length)) { completions.push({ index: p.first + i, outcome: p.outcomes[i] }); }
+    if (completions.length > MAX_PENDING_REQUESTS) {
+        completions = completions.slice(completions.length - MAX_PENDING_REQUESTS, completions.length);
+    }
+    runtime.completions = completions;
+    runtime.projection = undefined;
+    self.sessionRuntime = Memory.create(runtime);
+    self.applied = p.last;
+    return true;
+}
+export function Volume.dropProjection(self: mut Volume): void {
+    let runtime = Memory.load(self.sessionRuntime);
+    if (runtime.projection !== undefined) {
+        runtime.projection = undefined;
+        self.sessionRuntime = Memory.create(runtime);
+    }
+}
+/** Applies the committed log entries that are not yet applied. */
+export function Volume.applyCommitted(self: mut Volume): bool throws string {
+    self.adoptProjection();
+    const entries = self.raft.committed(self.applied);
+    // The filesystem commands are decoded first, so the bytes of their stored writes are hashed at once (resolveStored).
+    let decoded: Vec<FS.Command> = [];
+    for (const e of entries) {
+        if (e.kind === 0 && e.data.length > 0 && e.data[0] === 1u) {
+            decoded.push(FS.decodeCommand(e.data.slice(1, e.data.length)));
+        }
+    }
+    decoded = resolveStored(self.fs.policy.tenant, decoded); let nextCommand: i64 = 0;
+    for (const e of entries) {
+        const position = Journal.boundary(self.fs.history, e.index);
+        if (e.kind === 0) {
+            if (e.data.length < 1) { throw "empty volume journal command"; }
+            const tag = e.data[0];
+            const body = e.data.slice(1, e.data.length);
+            if (tag === 1u) {
+                const command = decoded[nextCommand];
+                nextCommand += 1;
+                const outcome = FS.apply(self.fs, command, position);
+                if (outcome.error === 0) { self.noteChanges(command); }
+                const op = command.op;
+                self.keepBatch(op);
+                if (op.kind === "store") {
+                    if (op.blob !== undefined && op.data.length > 0 && outcome.error === 0) {
+                        self.keep(op.blob!, op.data);
+                    }
+                }
+                let runtime = Memory.load(self.sessionRuntime);
+                let completions = runtime.completions;
+                completions.push({ index: e.index, outcome });
+                if (completions.length > MAX_PENDING_REQUESTS) {
+                    completions = completions.slice(1, completions.length);
+                }
+                runtime.completions = completions;
+                self.sessionRuntime = Memory.create(runtime);
+                self.filesRoots();
+                if (outcome.error === 0) { self.adoptStages(); }
+            }
+            else if (tag === 2u) {
+                let r = Codec.reader(body);
+                const id = r.text();
+                const principal: Access.Principal = { uid: r.int64(), gid: r.int64() };
+                const revision = r.int64();
+                let intentReader = Codec.reader(r.blobWithin(4096));
+                const intents = Access.readIntents(intentReader);
+                const requestTime = r.int64();
+                const payload = r.blobWithin(Object.MAX_SNAPSHOT);
+                if (
+                    requestTime < 0
+                        || r.bad
+                        || !r.done()
+                        || intentReader.bad
+                        || !intentReader.done()
+                        || id.byteLength === 0
+                        || id.byteLength > MAX_OPERATION_BYTES
+                        || revision !== Memory.load(self.authorization).revision
+                ) {
+                    throw "invalid object journal authorization envelope";
+                }
+                Access.authorizeAll(Memory.load(self.authorization), principal, intents);
+                self.expireObjectOperations(requestTime);
+                const digest = Object.requestDigest(payload, self.objects.maxChunks);
+                const old = objectOutcome(self, principal, id, digest);
+                if (old === undefined) {
+                    const command = Object.decode(payload, self.objects.maxChunks);
+                    const expected = Object.commandIntents(self.objects, self.fs.policy.tenant, command);
+                    if (Access.encodeIntents(expected) !== Access.encodeIntents(intents)) {
+                        throw "object journal semantic intent mismatch";
+                    }
+                    if (self.objectOperations.length >= operationLimit(self)) {
+                        throw "object idempotency journal admission exceeded";
+                    }
+                    const outcome = Object.apply(self.objects, payload);
+                    self.recordObjectOperation(
+                        { id, digest, outcome, principal, revision, intents, requestTime }
+                    );
+                    self.objectRoots();
+                    if (outcome.status < 400) { self.adoptStages(); }
+                } else {
+                    Object.clearRootChanges(self.objects);
+                }
+            }
+            else if (tag === 3u) {
+                const command = Lifecycle.decode(body);
+                self.validateCapture(command, e.term);
+                const removed = stagedPins(self.lifecycle, command);
+                Lifecycle.apply(self.lifecycle, command, e.index, Memory.load(self.rootIndex));
+                self.projectPolicy();
+                self.admitted.store(self.lifecycle.endpoints);
+                self.lifecycleRoots(command, removed);
+            }
+            else if (tag === 5u) {
+                let r = Codec.reader(body);
+                const history = r.textWithin(128);
+                if (r.bad || !r.done() || history !== self.fs.history) {
+                    throw "bootstrap history differs from admitted common range identity";
+                }
+                if (!self.fs.ready) {
+                    try { FS.commitHistory(self.fs, history, position); } catch (code) { throw `${code}`; }
+                }
+            }
+            else if (tag === 4u) {
+                let authority = Memory.load(self.authorization);
+                Access.applyAuthorization(authority, Access.decodeChange(body));
+                self.authorization = Memory.create(authority);
+            }
+            else if (tag === 6u) {
+                let authority = Memory.load(self.authorization);
+                Access.applyKey(authority, Access.decodeKeyChange(body));
+                self.authorization = Memory.create(authority);
+                self.keys.store(Access.keys(authority));
+            }
+            else { throw "unknown volume journal semantic client"; }
+        }
+        if (self.fs.cut < e.index) { try { FS.advanceCut(self.fs, position); } catch (code) { throw `${code}`; } }
+        self.applied = e.index;
+    } return true;
+}

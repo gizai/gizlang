@@ -1,0 +1,436 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/tensor's attentionRows with a HeadPrep: each head of q and k over its RMS times its norm weight, then its
+// values e < 2 half turned with e ± half by its row's cos and sin, as attention reads them, gives the host's
+// attention of the prepared rows on a GPU: BF16 (prepared in place first) and 8-bit (prepared in its passes), halves
+// on and off a lane's 32, groups of rows (their rotary rows go on from row0), 8-bit queries fewer than its keys,
+// and an 8-bit boost of a key range for the later queries. And block-sparse attention (Attention8.Sparse) against the
+// host's, with the routes the GPU made; and tiled attention (Attention8.Tiles) so too.
+import {expect, test, noise, relativeError, mark} from "vok/test";
+import * as K from "@vok/hw/kernel";
+import * as TensorCore from "@vok/ai/tensor/core";
+import * as Attention from "@vok/ai/netops/attention";
+import * as Attention8 from "@vok/ai/netops/attention8";
+import * as Math from "vok/math";
+import {exp, log, max, round} from "vok/math";
+import {gpuOrFail} from "./guard.vok";
+
+/** The prepared head at base of qkv (as HeadPrep says). */
+function prepared(
+    qkv: Vec<f32>, base: i64, head: i64, w: Vec<f32>, cos: Vec<f32>, sin: Vec<f32>, row: i64, half: i64, eps: f64
+): Vec<f64> {
+    let sum = 0.0;
+    for (const e of range(0, head)) { sum += f64(qkv[base + e]) * f64(qkv[base + e]); }
+    const inv = 1.0 / sqrt(sum / f64(head) + eps);
+    let v: Vec<f64> = [];
+    for (const e of range(0, head)) { v.push(f64(qkv[base + e]) * inv * f64(w[e])); }
+    let out: Vec<f64> = [];
+    for (const e of range(0, head)) {
+        if (e < half) { out.push(v[e] * f64(cos[row * half + e]) - v[e + half] * f64(sin[row * half + e])); }
+        else if (e < 2 * half) {
+            out.push(v[e] * f64(cos[row * half + e - half]) + v[e - half] * f64(sin[row * half + e - half]));
+        }
+        else { out.push(v[e]); }
+    }
+    return out;
+}
+/** Attention of the prepared rows on the host, each group of `group` rows alone: [n, heads head]. */
+function reference(
+    qkv: Vec<f32>,
+    n: i64,
+    heads: i64,
+    head: i64,
+    group: i64,
+    qw: Vec<f32>,
+    kw: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    half: i64,
+    boost: Vec<Attention.Boost> = []
+): Vec<f32> {
+    const width = heads * head; let out: Vec<f32> = new Array(n * width).fill(0.0);
+    for (const h of range(0, heads)) {
+        let q: Vec<Vec<f64>> = []; let k: Vec<Vec<f64>> = [];
+        for (const r of range(0, n)) {
+            q.push(prepared(qkv, r * 3 * width + h * head, head, qw, cos, sin, r, half, 1.0e-6));
+            k.push(prepared(qkv, r * 3 * width + width + h * head, head, kw, cos, sin, r, half, 1.0e-6));
+        }
+        for (const r of range(0, n)) {
+            const g0 = r / group * group;
+            let scores: Vec<f64> = []; let top = -1.0e30;
+            for (const j of range(g0, g0 + group)) {
+                let s = 0.0; for (const e of range(0, head)) { s += q[r][e] * k[j][e]; }
+                s = s / sqrt(f64(head));
+                for (const b of boost) { if (r >= b.queries && j >= b.from && j < b.to) { s += log(b.factor); } }
+                scores.push(s); top = max(top, s);
+            }
+            let total = 0.0; for (const s of scores) { total += exp(s - top); }
+            for (const e of range(0, head)) {
+                let acc = 0.0;
+                for (const j of range(0, group)) {
+                    acc += exp(scores[j] - top) / total * f64(qkv[(g0 + j) * 3 * width + 2 * width + h * head + e]);
+                }
+                out[r * width + h * head + e] = acc;
+            }
+        }
+    }
+    return out;
+}
+function run(): void {
+    const gpu = gpuOrFail();
+    if (gpu === undefined) { mark(1, 0); return; }
+    const g = gpu;
+    if (!K.hasMma(g.kind, g.arch)) { return; }
+    const heads: i64 = 2; const head: i64 = 128; const n: i64 = 150; const width = heads * head;
+    for (const half of [64, 40]) {
+        // BF16 values, so the GPU's and the host's inputs are the same.
+        const qkv = TensorCore.fromData(
+            [n, 3 * width], noise(n * 3 * width, half, 1.0)
+        ).on(
+            g
+        ).cast(
+            TensorCore.BF16
+        );
+        const values = qkv.host().flat();
+        const qw = noise(head, 1, 1.0);
+        const kw = noise(head, 2, 1.0);
+        const cos = noise(n * half, 3, 1.0);
+        const sin = noise(n * half, 4, 1.0);
+        const prep: Attention.HeadPrep = {
+            qw: TensorCore.fromData([head], qw).on(g),
+            kw: TensorCore.fromData([head], kw).on(g),
+            cos: TensorCore.fromData([n, half], cos).on(g),
+            sin: TensorCore.fromData([n, half], sin).on(g),
+            eps: 1.0e-6
+        };
+        const expand = (turn: Vec<f32>): TensorCore.Tensor => {
+            let out: Vec<f32> = [];
+            for (const row of range(0, n)) {
+                for (const _ of range(0, heads)) {
+                    for (const lane of range(0, half)) { out.push(turn[row * half + lane]); }
+                }
+            }
+            return TensorCore.fromData([n * heads, half], out).on(g);
+        };
+        const shared: Attention.HeadPrep = {
+            ...prep, own: true, sharedTurns: true,
+            qw: TensorCore.fromData([heads, head], noise(width, 7, 1.0)).on(g),
+            kw: TensorCore.fromData([heads, head], noise(width, 8, 1.0)).on(g)
+        };
+        const expanded: Attention.HeadPrep = { ...shared, sharedTurns: false, cos: expand(cos), sin: expand(sin) };
+        for (const group of [0, 50]) {
+            const want = reference(values, n, heads, head, group === 0 ? n : group, qw, kw, cos, sin, half);
+            for (const quantized of [false, true]) {
+                const out = TensorCore.onDevice([n, width], g, g.bytes(2 * n * width), TensorCore.BF16);
+                Attention.attentionRows(
+                    qkv.cast(TensorCore.F32).cast(TensorCore.BF16), heads, head, quantized, group, out, [prep]
+                );
+                // BF16 within its rounding; 8-bit within SageAttention's.
+                expect(relativeError(out.host().flat(), want) < (quantized ? 5.0e-2 : 1.0e-2)).toBe(true);
+                const packed = Attention.attendedRows(TensorCore.fromData([n, 3 * width], values).on(g).cast(TensorCore.BF16),
+                    heads, head, quantized, group, [shared]).host().flat();
+                const copied = Attention.attendedRows(TensorCore.fromData([n, 3 * width], values).on(g).cast(TensorCore.BF16),
+                    heads, head, quantized, group, [expanded]).host().flat();
+                expect(relativeError(packed, copied)).toBe(0.0);
+            }
+            // Fewer queries than keys (a joint block updating the first rows of its sequence): those rows of the full result.
+            if (group === 0 && K.hasFp8Mma(g.kind, g.arch)) {
+                const part = TensorCore.onDevice([100, width], g, g.bytes(200 * width), TensorCore.BF16);
+                Attention.attentionRows(
+                    qkv.cast(TensorCore.F32).cast(TensorCore.BF16), heads, head, true, 0, part, [prep], 100
+                );
+                expect(relativeError(part.host().flat(), want.slice(0, 100 * width)) < 5.0e-2).toBe(true);
+                // A boost: rows from 90 on see keys 20 to 60 with their weight times 4 before the softmax.
+                const boost: Vec<Attention.Boost> = [{ queries: 90, from: 20, to: 60, factor: 4.0 }];
+                const lifted = reference(values, n, heads, head, n, qw, kw, cos, sin, half, boost);
+                const more = Attention.attendedRows(
+                    qkv.cast(TensorCore.F32).cast(TensorCore.BF16), heads, head, true, 0, [prep], 0, boost
+                );
+                expect(relativeError(more.host().flat(), lifted) < 5.0e-2).toBe(true);
+                // Different enough from the plain result that the check above sees the boost.
+                expect(relativeError(want, lifted) > 0.1).toBe(true);
+            }
+        }
+    }
+}
+test("attention prep", () => { run(); });
+/** A little-endian i64 of `b` at byte `at`. */
+function wordAt(b: bytes, at: i64): i64 {
+    let v: i64 = 0;
+    for (const i of range(0, 8)) { v = v | (i64(b[at + i]) << (8 * i)); }
+    return v;
+}
+/** Block-sparse attention (Attention8.Sparse) against the host: each group of 128 queries attends the keys of the
+ * blocks of its route, and each other block as its one summary key (Spark-Reweight).
+ * The route is the GPU's, checked here: every forced block, and the quota of candidates
+ * with the highest scores of the group's mean query (a block's summary key, with its log mass beside). */
+function sparseRun(): void {
+    const gpu = gpuOrFail();
+    if (gpu === undefined) { mark(1, 0); return; }
+    const g = gpu;
+    if (!K.hasFp8Mma(g.kind, g.arch)) { return; }
+    const heads: i64 = 2; const head: i64 = 128; const n: i64 = 708; const width = heads * head; const half: i64 = 40;
+    const from: i64 = 70; const ratio = 0.25; const block: i64 = 64; const eps = 1.0e-6;
+    const blocks = (n + block - 1) / block; const c0 = (from + block - 1) / block; const c1 = n / block;
+    const quota = i64(round(ratio * f64(c1 - c0)));
+    const qkv = TensorCore.fromData([n, 3 * width], noise(n * 3 * width, 11, 1.0)).on(g).cast(TensorCore.BF16);
+    const values = qkv.host().flat();
+    const qw = noise(head, 1, 1.0); const kw = noise(head, 2, 1.0);
+    const cos = noise(n * half, 3, 1.0); const sin = noise(n * half, 4, 1.0);
+    const prep: Attention.HeadPrep = {
+        qw: TensorCore.fromData([head], qw).on(g), kw: TensorCore.fromData([head], kw).on(g),
+        cos: TensorCore.fromData([n, half], cos).on(g), sin: TensorCore.fromData([n, half], sin).on(g), eps: eps
+    };
+    const q8 = Attention8.queries8(g, n, heads, head);
+    Attention8.quantizeQueries(g, qkv.address(), n, 3 * width, 0, heads, head, [prep], 0, q8, 0);
+    const keys = Attention8.keys8(
+        g, qkv.address(), n, 3 * width, width, heads, head, [prep], 0, [{ from: from, ratio: ratio }], [q8]
+    );
+    const out = TensorCore.onDevice([n, width], g, g.bytes(2 * n * width), TensorCore.BF16);
+    Attention8.attend8(g, q8, keys, 0, n, heads, head, out);
+    const got = out.host().flat();
+    const route = keys.route!; const list = g.downloadBytes(route.list);
+    const scale = 1.0 / sqrt(f64(head));
+    let want: Vec<f32> = new Array(n * width).fill(0.0);
+    for (const h of range(0, heads)) {
+        let q: Vec<Vec<f64>> = []; let k: Vec<Vec<f64>> = [];
+        for (const r of range(0, n)) {
+            q.push(prepared(values, r * 3 * width + h * head, head, qw, cos, sin, r, half, eps));
+            k.push(prepared(values, r * 3 * width + width + h * head, head, kw, cos, sin, r, half, eps));
+        }
+        const value = (r: i64, e: i64): f64 => f64(values[r * 3 * width + 2 * width + h * head + e]);
+        let anchor: Vec<f64> = new Array(head).fill(0.0);
+        for (const r of range(from, n)) { for (const e of range(0, head)) { anchor[e] += q[r][e] / f64(n - from); } }
+        // Each block's summary: k and v weighted by the anchor's attention within the block, and its log mass beside.
+        let ak: Vec<Vec<f64>> = []; let av: Vec<Vec<f64>> = []; let lm: Vec<f64> = [];
+        for (const b of range(0, blocks)) {
+            const r1 = Math.minI64(n, b * block + block);
+            let logits: Vec<f64> = []; let top = -1.0e30;
+            for (const r of range(b * block, r1)) {
+                let s = 0.0; for (const e of range(0, head)) { s += anchor[e] * k[r][e]; }
+                logits.push(s * scale); top = max(top, s * scale);
+            }
+            let total = 0.0; for (const s of logits) { total += exp(s - top); }
+            let mk: Vec<f64> = new Array(head).fill(0.0); let mv: Vec<f64> = new Array(head).fill(0.0);
+            for (const i of range(0, logits.length)) {
+                const p = exp(logits[i] - top) / total;
+                for (const e of range(0, head)) { mk[e] += p * k[b * block + i][e]; mv[e] += p * value(b * block + i, e); }
+            }
+            let own = 0.0; for (const e of range(0, head)) { own += anchor[e] * mk[e]; }
+            ak.push(mk); av.push(mv); lm.push(top + log(total) - own * scale);
+        }
+        for (const group of range(0, (n + 127) / 128)) {
+            const q0 = group * 128; const q1 = Math.minI64(n, q0 + 128);
+            const at = (group * heads + h) * route.cap * 8; const count = wordAt(list, at);
+            let chosen: Vec<bool> = new Array(blocks).fill(false);
+            for (const i of range(0, count)) { chosen[wordAt(list, at + 8 * (1 + i))] = true; }
+            // The route: the forced blocks and `quota` candidates, none scored (by the mean query) much below one left out.
+            let mean: Vec<f64> = new Array(head).fill(0.0);
+            for (const r of range(q0, q1)) { for (const e of range(0, head)) { mean[e] += q[r][e] / f64(q1 - q0); } }
+            let extra: i64 = 0; let least = 1.0e30; let most = -1.0e30;
+            for (const b of range(0, blocks)) {
+                const forced = b < c0 || b >= c1 || (b + 1 >= 2 * group && b <= 2 * group + 2);
+                if (forced) { expect(chosen[b]).toBe(true); continue; }
+                let s = 0.0; for (const e of range(0, head)) { s += mean[e] * ak[b][e]; }
+                s = s * scale + lm[b];
+                if (chosen[b]) { extra += 1; least = Math.min(least, s); } else { most = max(most, s); }
+            }
+            expect(extra).toBe(quota);
+            expect(least > most - 0.05).toBe(true);
+            for (const r of range(q0, q1)) {
+                // A block the route leaves out counts as one key: its summary, its log mass added to the score.
+                let scores: Vec<f64> = []; let rows: Vec<i64> = []; let top = -1.0e30;
+                for (const b of range(0, blocks)) {
+                    if (!chosen[b]) {
+                        let s = 0.0; for (const e of range(0, head)) { s += q[r][e] * ak[b][e]; }
+                        scores.push(s * scale + lm[b]); rows.push(-1 - b); top = max(top, s * scale + lm[b]);
+                        continue;
+                    }
+                    for (const j of range(b * block, Math.minI64(n, b * block + block))) {
+                        let s = 0.0; for (const e of range(0, head)) { s += q[r][e] * k[j][e]; }
+                        scores.push(s * scale); rows.push(j); top = max(top, s * scale);
+                    }
+                }
+                let total = 0.0; for (const s of scores) { total += exp(s - top); }
+                for (const e of range(0, head)) {
+                    let acc = 0.0;
+                    for (const i of range(0, scores.length)) {
+                        acc += exp(scores[i] - top) * (rows[i] >= 0 ? value(rows[i], e) : av[-1 - rows[i]][e]);
+                    }
+                    want[r * width + h * head + e] = acc / total;
+                }
+            }
+        }
+    }
+    // Noise spreads a query over every key, so the summaries (8-bit keys, E4M3 values, one a block) carry most of the
+    // mass here: 0.056, and 0.68 without them.
+    expect(relativeError(got, want) < 7.0e-2).toBe(true);
+}
+test("sparse attention", () => { sparseRun(); });
+
+/** Tiled attention (Attention8.Tiles, VSA) against the host: a tile's rows attend the live rows of the tiles of its
+ * route, and take their gate times the tile's coarse branch (the attention of its mean query over every tile's mean
+ * key and value). The route is the GPU's, checked here: the prefix, the tile and those beside it, and the tiles after
+ * the prefix whose mean keys its mean query scores at the quota-th highest of their region or above (two regions
+ * here); a prefix tile attends every tile.
+ * Tiles that lack rows (a text's last, a video's cubes at its grid's end) and an odd count of tiles are in it. */
+function tiledRun(): void {
+    const gpu = gpuOrFail();
+    if (gpu === undefined) { mark(1, 0); return; }
+    const g = gpu;
+    if (!K.hasFp8Mma(g.kind, g.arch)) { return; }
+    const heads: i64 = 2; const head: i64 = 128; const width = heads * head; const half: i64 = 40; const eps = 1.0e-6;
+    const text: i64 = 130; const grid = [5, 6, 9]; const n = text + grid[0] * grid[1] * grid[2]; const ratio = 0.25;
+    let src: Vec<i64> = [];
+    for (const i of range(0, (text + 63) / 64 * 64)) { src.push(i < text ? i : -1); }
+    const prefix = src.length / 64;
+    for (const ct of range(0, 2)) {
+        for (const ch of range(0, 2)) {
+            for (const cw of range(0, 3)) {
+                let live: Vec<i64> = [];
+                for (const t of range(4 * ct, Math.minI64(grid[0], 4 * ct + 4))) {
+                    for (const h of range(4 * ch, Math.minI64(grid[1], 4 * ch + 4))) {
+                        for (const w of range(4 * cw, Math.minI64(grid[2], 4 * cw + 4))) {
+                            live.push(text + (t * grid[1] + h) * grid[2] + w);
+                        }
+                    }
+                }
+                for (const i of range(0, 64)) { src.push(i < live.length ? live[i] : -1); }
+            }
+        }
+    }
+    const count = src.length / 64; const second = prefix + 5; const bounds = [prefix, second, count];
+    const tiles = Attention8.tilesOf(g, src, prefix, n, [second]);
+    const qkv = TensorCore.fromData([n, 3 * width], noise(n * 3 * width, 21, 1.0)).on(g).cast(TensorCore.BF16);
+    const values = qkv.host().flat();
+    const qw = noise(head, 1, 1.0); const kw = noise(head, 2, 1.0);
+    const cos = noise(n * half, 3, 1.0); const sin = noise(n * half, 4, 1.0);
+    const prep: Attention.HeadPrep = {
+        qw: TensorCore.fromData([head], qw).on(g), kw: TensorCore.fromData([head], kw).on(g),
+        cos: TensorCore.fromData([n, half], cos).on(g), sin: TensorCore.fromData([n, half], sin).on(g), eps: eps
+    };
+    const q8 = Attention8.queries8(g, tiles.rows, heads, head);
+    Attention8.quantizeQueries(g, qkv.address(), n, 3 * width, 0, heads, head, [prep], 0, q8, 0, [tiles]);
+    const keys = Attention8.keys8(
+        g, qkv.address(), n, 3 * width, width, heads, head, [prep], 0, [{ from: text, ratio: ratio, tiles: tiles }], [q8]
+    );
+    // The output holds each row's gate first.
+    const out = TensorCore.fromData([n, width], noise(n * width, 22, 1.0)).on(g).cast(TensorCore.BF16);
+    const gate = out.host().flat();
+    Attention8.attend8(g, q8, keys, 0, keys.n, heads, head, out);
+    const got = out.host().flat();
+    const route = keys.route!; const mask = g.downloadBytes(route.mask); const words = route.tails;
+    const scale = 1.0 / sqrt(f64(head));
+    let want: Vec<f32> = new Array(n * width).fill(0.0);
+    for (const h of range(0, heads)) {
+        let q: Vec<Vec<f64>> = []; let k: Vec<Vec<f64>> = [];
+        for (const r of range(0, n)) {
+            q.push(prepared(values, r * 3 * width + h * head, head, qw, cos, sin, r, half, eps));
+            k.push(prepared(values, r * 3 * width + width + h * head, head, kw, cos, sin, r, half, eps));
+        }
+        const value = (r: i64, e: i64): f64 => f64(values[r * 3 * width + 2 * width + h * head + e]);
+        // Each tile's rows and the means of their q, k and v.
+        let rows: Vec<Vec<i64>> = []; let mq: Vec<Vec<f64>> = []; let mk: Vec<Vec<f64>> = []; let mv: Vec<Vec<f64>> = [];
+        for (const t of range(0, count)) {
+            let live: Vec<i64> = []; for (const i of range(0, 64)) { if (src[t * 64 + i] >= 0) { live.push(src[t * 64 + i]); } }
+            let aq: Vec<f64> = new Array(head).fill(0.0); let ak: Vec<f64> = new Array(head).fill(0.0);
+            let av: Vec<f64> = new Array(head).fill(0.0);
+            for (const r of live) {
+                for (const e of range(0, head)) {
+                    aq[e] += q[r][e] / f64(live.length); ak[e] += k[r][e] / f64(live.length);
+                    av[e] += value(r, e) / f64(live.length);
+                }
+            }
+            rows.push(live); mq.push(aq); mk.push(ak); mv.push(av);
+        }
+        for (const t of range(0, count)) {
+            let chosen: Vec<bool> = [];
+            for (const b of range(0, count)) {
+                chosen.push(((wordAt(mask, ((t * heads + h) * words + b / 64) * 8) >> (b % 64)) & 1) === 1);
+            }
+            // The route: the scores of the tiles after the prefix, the quota-th highest of a region its level.
+            let scores: Vec<f64> = [];
+            for (const b of range(prefix, count)) {
+                let s = 0.0; for (const e of range(0, head)) { s += mq[t][e] * mk[b][e]; }
+                scores.push(s * scale);
+            }
+            let levels: Vec<f64> = [];
+            for (const i of range(0, 2)) {
+                let sorted = scores.slice(bounds[i] - prefix, bounds[i + 1] - prefix); sorted.sort((x, y) => x > y);
+                levels.push(sorted[i64(round(ratio * f64(sorted.length))) - 1]);
+            }
+            for (const b of range(0, count)) {
+                const forced = b < prefix || t < prefix || (b + 1 >= t && b <= t + 1);
+                if (forced) { expect(chosen[b]).toBe(true); continue; }
+                const level = levels[b < second ? 0 : 1];
+                if (scores[b - prefix] > level + 0.05) { expect(chosen[b]).toBe(true); }
+                if (scores[b - prefix] < level - 0.05) { expect(chosen[b]).toBe(false); }
+            }
+            // The coarse branch: the mean query over every tile's mean key and value.
+            let top = -1.0e30; let cs: Vec<f64> = [];
+            for (const b of range(0, count)) {
+                let s = 0.0; for (const e of range(0, head)) { s += mq[t][e] * mk[b][e]; }
+                cs.push(s * scale); top = max(top, s * scale);
+            }
+            let total = 0.0; for (const s of cs) { total += exp(s - top); }
+            let coarse: Vec<f64> = new Array(head).fill(0.0);
+            for (const b of range(0, count)) {
+                for (const e of range(0, head)) { coarse[e] += exp(cs[b] - top) / total * mv[b][e]; }
+            }
+            for (const r of rows[t]) {
+                let fine: Vec<f64> = []; let keyed: Vec<i64> = []; let best = -1.0e30;
+                for (const b of range(0, count)) {
+                    if (!chosen[b]) { continue; }
+                    for (const j of rows[b]) {
+                        let s = 0.0; for (const e of range(0, head)) { s += q[r][e] * k[j][e]; }
+                        fine.push(s * scale); keyed.push(j); best = max(best, s * scale);
+                    }
+                }
+                let mass = 0.0; for (const s of fine) { mass += exp(s - best); }
+                for (const e of range(0, head)) {
+                    let acc = 0.0;
+                    for (const i of range(0, fine.length)) { acc += exp(fine[i] - best) * value(keyed[i], e); }
+                    want[r * width + h * head + e] = acc / mass + f64(gate[r * width + h * head + e]) * coarse[e];
+                }
+            }
+        }
+    }
+    expect(relativeError(got, want) < 7.0e-2).toBe(true);
+}
+test("tiled attention", () => { tiledRun(); });
+
+// Heads of 72 values (SigLIP's, C-RADIO's) run widened to 80 (the kernels read 16 at a time): the host's attention,
+// all rows and groups of rows. Without the widening the last 8 values of each head were not read (Nemotron Parse's
+// pages read as noise, 11/27).
+test("attention of heads of 72", () => {
+    const gpu = gpuOrFail();
+    if (gpu === undefined) { mark(1, 0); return; }
+    const g = gpu;
+    if (!K.hasMma(g.kind, g.arch)) { return; }
+    const heads: i64 = 2; const head: i64 = 72; const n: i64 = 150; const width = heads * head;
+    const qkv = TensorCore.fromData([n, 3 * width], noise(n * 3 * width, 5, 1.0)).on(g).cast(TensorCore.BF16);
+    const v = qkv.host().flat();
+    for (const group of [0, 50]) {
+        const size = group === 0 ? n : group;
+        let want: Vec<f32> = new Array(n * width).fill(0.0);
+        for (const h of range(0, heads)) {
+            for (const r of range(0, n)) {
+                const g0 = r / size * size; let scores: Vec<f64> = []; let top = -1.0e30;
+                for (const c of range(g0, g0 + size)) {
+                    let s = 0.0;
+                    for (const e of range(0, head)) { s += f64(v[r * 3 * width + h * head + e]) * f64(v[c * 3 * width + width + h * head + e]); }
+                    s = s / sqrt(f64(head)); scores.push(s); top = max(top, s);
+                }
+                let sum = 0.0; for (const i of range(0, size)) { scores[i] = exp(scores[i] - top); sum += scores[i]; }
+                for (const e of range(0, head)) {
+                    let o = 0.0;
+                    for (const i of range(0, size)) { o += scores[i] / sum * f64(v[(g0 + i) * 3 * width + 2 * width + h * head + e]); }
+                    want[r * width + h * head + e] = Math.roundF32(o);
+                }
+            }
+        }
+        const got = Attention.attendedRows(qkv, heads, head, false, group).host().flat();
+        expect(relativeError(got, want) < 1.0e-2).toBe(true);
+    }
+});

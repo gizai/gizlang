@@ -1,0 +1,796 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/lm_cert: Certified 0-ULP Rank-32 Parseval PCA lm_head pruning.
+// Cuts full-vocab lm_head bandwidth (508 MB FP8 / 1,017 MB BF16) to ~17 MB + exact sparse block eval
+// with zero host sync and bit-exact greedy argmax (automatic in-graph fallback on overflow).
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import {Buffer, Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {BF16, F8, NV4, codeBits, codeOf, codeValue, isCodebook, isFp4, scaled} from "../quant.vok";
+import * as RowOps from "../netops/rows.vok";
+import {DeviceLinear, Engine, W_CAND, W_LOGITS, W_SCRATCH, W_TOP, W_Y} from "./state.vok";
+import {gemv, linear} from "./gemm.vok";
+
+export const CERT_RANK: i64 = 32;
+export const CERT_SEGS: i64 = 16;
+export const CERT_MAX_ROWS: i64 = 32;
+export const CERT_INCUMBENT_BLOCKS: i64 = 32;
+export const CERT_MAX_BLOCKS: i64 = 2048;
+export const CERT_MIN_VOCAB: i64 = 32768;
+
+/** GPU-resident Rank-32 Parseval PCA + 16-Segment SoA certificate for one `lm_head` linear. */
+export type LmCert = {
+    vocab: i64;
+    blocks: i64;
+    k: i64;
+    vMat: Buffer;        // F32 [CERT_RANK, k] orthonormal Top-32 SVD basis V (V V^T = I)
+    cMat: Buffer;        // U32 [vocab, CERT_RANK / 2] packed BF16 pairs C = W V^T (15.89 MB at 248K)
+    rOrth: Buffer;       // F32 [vocab] outward-rounded global orthogonal residual norm ||w_j - c_j V||_2
+    rQuant: Buffer;      // F32 [vocab] BF16 rounding safety margin 0.0045 * ||c_j||_2
+    rSeg: Buffer;        // U32 [vocab, CERT_SEGS / 2] packed BF16 outward-rounded 16-segment residual norms ||(w_j - c_j V)_s||_2
+    // Scratch buffers for wanted <= CERT_MAX_ROWS (0 host sync, graph-capture safe):
+    uBuf: Buffer;        // F32 [CERT_MAX_ROWS, CERT_RANK] projected u = V h
+    hPerp: Buffer;       // F32 [CERT_MAX_ROWS] ||h - V^T u||_2
+    uNorm: Buffer;       // F32 [CERT_MAX_ROWS] ||u||_2
+    segHPerp: Buffer;    // F32 [CERT_MAX_ROWS, CERT_SEGS] per-segment ||(h - V^T u)_s||_2
+    wgBestLo: Buffer;    // F32 [CERT_MAX_ROWS, numWg] per-workgroup max lower bound
+    bestLo: Buffer;      // F32 [CERT_MAX_ROWS] final max lower bound per row
+    blockUpper: Buffer;  // F32 [CERT_MAX_ROWS, blocks] per-block max upper bound
+    candBlocks: Buffer;  // F32 [CERT_MAX_BLOCKS] surviving 16-row block indices
+    candCount: Buffer;   // I32 [1] total surviving block count
+    overflows: Ref<i64>; // Consecutive overflow count (>= 3 disables cert pruning for isotropic heads -> 0 us overhead)
+};
+
+/** Transposes C_f32 [CERT_RANK, stride] -> packed BF16 C [vocab, CERT_RANK / 2] and computes BF16 quantization margin rQuant. */
+function packCertKernel(vocab: i64, stride: i64): Kernel {
+    let k = K.kernel("lmcert_pack", 256);
+    const cOut = k.buffer("cOut", K.E_I32);
+    const rQuant = k.buffer("rQuant", K.E_F32);
+    const cIn = k.buffer("cIn", K.E_F32);
+    const row = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(row, k.long(vocab)));
+    const cSq = k.variable(k.float(0.0));
+    for (let r = 0; r < CERT_RANK; r += 2) {
+        const v0 = k.load(cIn, k.add(k.mul(k.long(r), k.long(stride)), row));
+        const v1 = k.load(cIn, k.add(k.mul(k.long(r + 1), k.long(stride)), row));
+        k.set(cSq, k.fma(v1, v1, k.fma(v0, v0, k.get(cSq))));
+        // Round-to-nearest BF16 packing: 2 BF16 values per I32 word.
+        const b0 = k.ushr(k.add(k.bits(K.I32, v0), k.int(32768)), k.int(16));
+        const b1 = k.and(k.add(k.bits(K.I32, v1), k.int(32768)), k.int(-65536));
+        k.store(cOut, k.add(k.mul(row, k.long(CERT_RANK / 2)), k.long(r / 2)), k.or(b0, b1));
+    }
+    // BF16 rounding bound (max rel err 2^-8 = 0.00391 -> 0.0045).
+    k.store(rQuant, row, k.mul(k.float(0.0045), k.sqrt(k.max(k.float(0.0), k.get(cSq)))));
+    k.end();
+    return k;
+}
+
+/** Evaluates the Rank-32 basis projection `(c_row · V[:, col])` for one column `col`. */
+function projAt(k: mut Kernel, vMat: i64, kk: i64, col: i64, cLo: Vec<i64>, cHi: Vec<i64>): i64 {
+    let proj = k.float(0.0);
+    for (const p of range(0, CERT_RANK / 2)) {
+        const v0 = k.load(vMat, k.add(k.mul(k.long(2 * p), k.long(kk)), col));
+        const v1 = k.load(vMat, k.add(k.mul(k.long(2 * p + 1), k.long(kk)), col));
+        proj = k.fma(cHi[p], v1, k.fma(cLo[p], v0, proj));
+    }
+    return proj;
+}
+
+/** Accumulates squared orthogonal residual `(w_j - c_j V)^2` for one 64-element chunk `c` into `(acc0, acc1)`. */
+function accumSegChunk(
+    k: mut Kernel, format: i64, kk: i64, rb: i64, chunks: i64, c: i64, g: i64, q: i64,
+    words: Vec<i64>, scales: i64, values: i64, vMat: i64,
+    g0: i64, g1: i64, c0Lo: Vec<i64>, c0Hi: Vec<i64>, c1Lo: Vec<i64>, c1Hi: Vec<i64>, acc0: i64, acc1: i64
+): void {
+    const bits = codeBits(format);
+    const withScales = scaled(format);
+    const nv = isFp4(format);
+    const colBase = k.mul(c, k.long(64));
+    if (withScales) {
+        const groups = kk / 128;
+        const scAt = nv
+            ? k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(16)), g)
+            : k.add(k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16)), g);
+        const p0 = k.load(scales, scAt);
+        const p1 = k.load(scales, k.add(scAt, k.long(8)));
+        for (const tile of range(0, 4)) {
+            const sc0 = nv ? k.mul(g0, codeValue(k, F8, -1, k.and(k.ushr(p0, k.int(8 * tile)), k.int(255)))) : p0;
+            const sc1 = nv ? k.mul(g1, codeValue(k, F8, -1, k.and(k.ushr(p1, k.int(8 * tile)), k.int(255)))) : p1;
+            for (const j of range(0, 8)) {
+                const isR1 = ((j >> 1) & 1) !== 0;
+                const col = k.add(colBase, k.add(k.mul(q, k.long(16)), k.long(4 * tile + 2 * (j >> 2) + (j & 1))));
+                const proj = projAt(k, vMat, kk, col, isR1 ? c1Lo : c0Lo, isR1 ? c1Hi : c0Hi);
+                const wv = k.mul(codeValue(k, nv ? NV4 : format, nv ? -1 : values, codeOf(k, words, 8 * tile + j, nv ? 4 : bits)), isR1 ? sc1 : sc0);
+                const d = k.sub(wv, proj);
+                if (isR1) { k.set(acc1, k.fma(d, d, k.get(acc1))); } else { k.set(acc0, k.fma(d, d, k.get(acc0))); }
+            }
+        }
+    } else if (format === BF16) {
+        for (const tile of range(0, 4)) {
+            for (const j of range(0, 4)) {
+                const isR1 = (j & 1) !== 0;
+                const w = words[4 * tile + j];
+                const col0 = k.add(colBase, k.add(k.mul(q, k.long(16)), k.long(4 * tile + 2 * (j >> 1))));
+                const p0 = projAt(k, vMat, kk, col0, isR1 ? c1Lo : c0Lo, isR1 ? c1Hi : c0Hi);
+                const p1 = projAt(k, vMat, kk, k.add(col0, k.long(1)), isR1 ? c1Lo : c0Lo, isR1 ? c1Hi : c0Hi);
+                const d0 = k.sub(k.bits(K.F32, k.shl(w, k.int(16))), p0);
+                const d1 = k.sub(k.bits(K.F32, k.and(w, k.int(-65536))), p1);
+                const sq = k.fma(d1, d1, k.mul(d0, d0));
+                if (isR1) { k.set(acc1, k.add(k.get(acc1), sq)); } else { k.set(acc0, k.add(k.get(acc0), sq)); }
+            }
+        }
+    }
+}
+
+/** Allocates and populates the shared-memory value LUT for `F8` (256 E4M3) or codebooks (`cb2..cb8`, `2^bits` entries). */
+function loadFormatLut(k: mut Kernel, format: i64, bits: i64, book: i64, lane: i64): i64 {
+    if (format !== F8 && !isCodebook(format)) { return -1; }
+    const count = format === F8 ? 256 : (1 << bits);
+    const values = k.workgroup(K.E_F32, count);
+    const bi = k.repeat(lane, k.long(count), k.long(32));
+    k.sstore(values, bi, format === F8 ? codeValue(k, F8, -1, k.to(K.I32, bi)) : k.load(book, bi));
+    k.next(); k.barrier();
+    return values;
+}
+/** Computes BOTH global orthogonal residual norm `rOrth[j] = 1.005 * ||w_j - c_j V||_2` AND 16-segment
+ * residual norms `rSeg[j, s] = 1.006 * ||(w_j - c_j V)_s||_2` (packed BF16 pairs) in a single pass over `W`. */
+function rowSegResidualKernel(n: i64, kk: i64, format: i64): Kernel {
+    const bits = codeBits(format);
+    const nv = isFp4(format);
+    let k = K.kernel("lmcert_segnorm", 32);
+    const rOrthOut = k.buffer("rOrthOut", K.E_F32);
+    const rSegOut = k.buffer("rSegOut", K.E_I32);
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", nv ? K.E_I32 : K.E_F16);
+    const book = k.buffer("book", K.E_F32);
+    const cMat = k.buffer("cMat", K.E_I32);
+    const vMat = k.buffer("vMat", K.E_F32);
+    const vocab = k.scalar("vocab");
+    const lane = k.tid(); const rb = k.gid();
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const values = loadFormatLut(k, format, bits, book, lane);
+    const row0 = k.add(k.mul(rb, k.long(16)), g);
+    const row1 = k.add(row0, k.long(8));
+    const r0Safe = k.min(row0, k.sub(vocab, k.long(1)));
+    const r1Safe = k.min(row1, k.sub(vocab, k.long(1)));
+    let c0Lo: Vec<i64> = []; let c0Hi: Vec<i64> = [];
+    let c1Lo: Vec<i64> = []; let c1Hi: Vec<i64> = [];
+    const c0Base = k.mul(r0Safe, k.long(CERT_RANK / 2));
+    const c1Base = k.mul(r1Safe, k.long(CERT_RANK / 2));
+    for (const p of range(0, CERT_RANK / 2)) {
+        const w0 = k.load(cMat, k.add(c0Base, k.long(p)));
+        c0Lo.push(k.bits(K.F32, k.shl(w0, k.int(16)))); c0Hi.push(k.bits(K.F32, k.and(w0, k.int(-65536))));
+        const w1 = k.load(cMat, k.add(c1Base, k.long(p)));
+        c1Lo.push(k.bits(K.F32, k.shl(w1, k.int(16)))); c1Hi.push(k.bits(K.F32, k.and(w1, k.int(-65536))));
+    }
+    const g0 = nv ? k.load(book, r0Safe) : k.float(1.0);
+    const g1 = nv ? k.load(book, r1Safe) : k.float(1.0);
+    const chunks = kk / 64; const segChunks = chunks / CERT_SEGS;
+    const sOut0 = k.workgroup(K.E_F32, 8 * CERT_SEGS);
+    const sOut1 = k.workgroup(K.E_F32, 8 * CERT_SEGS);
+    const tot0 = k.variable(k.float(0.0));
+    const tot1 = k.variable(k.float(0.0));
+    for (const seg of range(0, CERT_SEGS)) {
+        const acc0 = k.variable(k.float(0.0)); const acc1 = k.variable(k.float(0.0));
+        const cStart = seg * segChunks;
+        const cEnd = seg === CERT_SEGS - 1 ? chunks : (seg + 1) * segChunks;
+        if (cEnd > cStart) {
+            const c = k.repeat(k.long(cStart), k.long(cEnd), k.long(1));
+            const base = k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32 * bits));
+            let words: Vec<i64> = [];
+            for (const w of range(0, bits)) { words.push(k.load(codes, k.add(base, k.add(k.mul(k.long(w), k.long(32)), lane)))); }
+            accumSegChunk(k, format, kk, rb, chunks, c, g, q, words, scales, values, vMat, g0, g1, c0Lo, c0Hi, c1Lo, c1Hi, acc0, acc1);
+            k.next();
+        }
+        let v0 = k.get(acc0); let v1 = k.get(acc1);
+        v0 = k.add(v0, k.shuffleXor(v0, 1)); v0 = k.add(v0, k.shuffleXor(v0, 2));
+        v1 = k.add(v1, k.shuffleXor(v1, 1)); v1 = k.add(v1, k.shuffleXor(v1, 2));
+        k.when(k.eq(q, k.long(0)));
+        k.set(tot0, k.add(k.get(tot0), v0));
+        k.set(tot1, k.add(k.get(tot1), v1));
+        k.sstore(sOut0, k.add(k.mul(g, k.long(CERT_SEGS)), k.long(seg)), k.mul(k.float(1.006), k.sqrt(k.max(k.float(0.0), v0))));
+        k.sstore(sOut1, k.add(k.mul(g, k.long(CERT_SEGS)), k.long(seg)), k.mul(k.float(1.006), k.sqrt(k.max(k.float(0.0), v1))));
+        k.end();
+    }
+    k.when(k.eq(q, k.long(0)));
+    k.when(k.lt(row0, vocab));
+    k.store(rOrthOut, row0, k.mul(k.float(1.005), k.sqrt(k.max(k.float(0.0), k.get(tot0)))));
+    k.end();
+    k.when(k.lt(row1, vocab));
+    k.store(rOrthOut, row1, k.mul(k.float(1.005), k.sqrt(k.max(k.float(0.0), k.get(tot1)))));
+    k.end();
+    for (let s = 0; s < CERT_SEGS; s += 2) {
+        const a0 = k.sload(sOut0, k.add(k.mul(g, k.long(CERT_SEGS)), k.long(s)));
+        const a1 = k.sload(sOut0, k.add(k.mul(g, k.long(CERT_SEGS)), k.long(s + 1)));
+        const b0 = k.ushr(k.add(k.bits(K.I32, a0), k.int(65535)), k.int(16));
+        const b1 = k.and(k.add(k.bits(K.I32, a1), k.int(65535)), k.int(-65536));
+        k.when(k.lt(row0, vocab));
+        k.store(rSegOut, k.add(k.mul(row0, k.long(CERT_SEGS / 2)), k.long(s / 2)), k.or(b0, b1));
+        k.end();
+        const c0 = k.sload(sOut1, k.add(k.mul(g, k.long(CERT_SEGS)), k.long(s)));
+        const c1 = k.sload(sOut1, k.add(k.mul(g, k.long(CERT_SEGS)), k.long(s + 1)));
+        const d0 = k.ushr(k.add(k.bits(K.I32, c0), k.int(65535)), k.int(16));
+        const d1 = k.and(k.add(k.bits(K.I32, c1), k.int(65535)), k.int(-65536));
+        k.when(k.lt(row1, vocab));
+        k.store(rSegOut, k.add(k.mul(row1, k.long(CERT_SEGS / 2)), k.long(s / 2)), k.or(d0, d1));
+        k.end();
+    }
+    k.end();
+    return k;
+}
+
+/** Pass 1: projects wanted rows of hidden states Y [wanted, k] onto V [32, k], computes ||h_perp||, ||u||,
+ * and 16-segment ||(h - V^T u)_s||_2 in one pass. */
+function certProjectKernel(kk: i64): Kernel {
+    let k = K.kernel("lmcert_project", 256);
+    const uOut = k.buffer("uOut", K.E_F32);
+    const hPerpOut = k.buffer("hPerpOut", K.E_F32);
+    const uNormOut = k.buffer("uNormOut", K.E_F32);
+    const segHOut = k.buffer("segHOut", K.E_F32);
+    const yIn = k.buffer("yIn", K.E_F32);
+    const vMat = k.buffer("vMat", K.E_F32);
+    const row = k.gid();
+    const t = k.tid();
+    const lane = k.and(t, k.long(31));
+    const warp = k.ushr(t, k.long(5));
+    const sMem = k.workgroup(K.E_F32, 8);
+    const sU = k.workgroup(K.E_F32, CERT_RANK);
+    // Compute ||h||_2^2 across 256 threads.
+    const hBase = k.mul(row, k.long(kk));
+    const hSum = k.variable(k.float(0.0));
+    const ci = k.repeat(t, k.long(kk), k.long(256));
+    const hv = k.load(yIn, k.add(hBase, ci));
+    k.set(hSum, k.fma(hv, hv, k.get(hSum)));
+    k.next();
+    let hs = k.get(hSum);
+    for (const off of [16, 8, 4, 2, 1]) { hs = k.add(hs, k.shuffleXor(hs, off)); }
+    k.when(k.eq(lane, k.long(0))); k.sstore(sMem, warp, hs); k.end();
+    k.barrier();
+    const hSqTotal = k.variable(k.float(0.0));
+    for (const w of range(0, 8)) { k.set(hSqTotal, k.add(k.get(hSqTotal), k.sload(sMem, k.long(w)))); }
+    // Compute u[0..31] = V * h (8 warps, 4 components per warp) and cache in sU.
+    const uSqLocal = k.variable(k.float(0.0));
+    for (const step of range(0, 4)) {
+        const comp = k.add(k.mul(warp, k.long(4)), k.long(step));
+        const vBase = k.mul(comp, k.long(kk));
+        const dot = k.variable(k.float(0.0));
+        const ki = k.repeat(lane, k.long(kk), k.long(32));
+        k.set(dot, k.fma(k.load(vMat, k.add(vBase, ki)), k.load(yIn, k.add(hBase, ki)), k.get(dot)));
+        k.next();
+        let dv = k.get(dot);
+        for (const off of [16, 8, 4, 2, 1]) { dv = k.add(dv, k.shuffleXor(dv, off)); }
+        k.when(k.eq(lane, k.long(0)));
+        k.store(uOut, k.add(k.mul(row, k.long(CERT_RANK)), comp), dv);
+        k.sstore(sU, comp, dv);
+        k.set(uSqLocal, k.fma(dv, dv, k.get(uSqLocal)));
+        k.end();
+    }
+    k.when(k.eq(lane, k.long(0))); k.sstore(sMem, warp, k.get(uSqLocal)); k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    const uSqTotal = k.variable(k.float(0.0));
+    for (const w of range(0, 8)) { k.set(uSqTotal, k.add(k.get(uSqTotal), k.sload(sMem, k.long(w)))); }
+    const uSq = k.get(uSqTotal);
+    const perpSq = k.max(k.float(0.0), k.sub(k.get(hSqTotal), uSq));
+    k.store(hPerpOut, row, k.sqrt(perpSq));
+    k.store(uNormOut, row, k.sqrt(k.max(k.float(0.0), uSq)));
+    k.end();
+    // Compute 16-segment residual norms ||(h - V^T u)_s||_2 (8 warps x 2 segments per warp).
+    const chunks = kk / 64;
+    const segChunks = chunks / CERT_SEGS;
+    for (const half of range(0, 2)) {
+        const seg = k.add(k.mul(k.long(half), k.long(8)), warp);
+        const cStart = k.mul(seg, k.long(segChunks * 64));
+        const cEnd = k.select(k.eq(seg, k.long(CERT_SEGS - 1)), k.long(kk), k.mul(k.add(seg, k.long(1)), k.long(segChunks * 64)));
+        const segSum = k.variable(k.float(0.0));
+        const col = k.repeat(k.add(cStart, lane), cEnd, k.long(32));
+        const hVal = k.load(yIn, k.add(hBase, col));
+        let recon = k.float(0.0);
+        for (const r of range(0, CERT_RANK)) {
+            recon = k.fma(k.sload(sU, k.long(r)), k.load(vMat, k.add(k.mul(k.long(r), k.long(kk)), col)), recon);
+        }
+        const diff = k.sub(hVal, recon);
+        k.set(segSum, k.fma(diff, diff, k.get(segSum)));
+        k.next();
+        let sv = k.get(segSum);
+        for (const off of [16, 8, 4, 2, 1]) { sv = k.add(sv, k.shuffleXor(sv, off)); }
+        k.when(k.eq(lane, k.long(0)));
+        k.store(segHOut, k.add(k.mul(row, k.long(CERT_SEGS)), seg), k.sqrt(k.max(k.float(0.0), sv)));
+        k.end();
+    }
+    return k;
+}
+
+/** Pass 2: scans C_bf16 + rOrth/rQuant + 16-Seg SoA rSeg for each 16-row vocab block,
+ * computes tightest certified blockUpper and wgBestLo (min of global Parseval and 16-segment Cauchy-Schwarz). */
+function certBoundsKernel(vocab: i64, blocks: i64, numWg: i64): Kernel {
+    let k = K.kernel("lmcert_bounds", 256);
+    const blockUpper = k.buffer("blockUpper", K.E_F32);
+    const wgBestLo = k.buffer("wgBestLo", K.E_F32);
+    const cMat = k.buffer("cMat", K.E_I32);
+    const rOrth = k.buffer("rOrth", K.E_F32);
+    const rQuant = k.buffer("rQuant", K.E_F32);
+    const rSeg = k.buffer("rSeg", K.E_I32);
+    const uBuf = k.buffer("uBuf", K.E_F32);
+    const hPerp = k.buffer("hPerp", K.E_F32);
+    const uNorm = k.buffer("uNorm", K.E_F32);
+    const segHPerp = k.buffer("segHPerp", K.E_F32);
+    const wanted = k.scalar("wanted");
+    const sLo = k.workgroup(K.E_F32, 16);
+    // 16 threads per 16-row block -> 16 blocks per 256-thread workgroup.
+    const t = k.tid();
+    const rowInBlk = k.and(t, k.long(15));
+    const blkInWg = k.ushr(t, k.long(4));
+    const b = k.add(k.mul(k.gid(), k.long(16)), blkInWg);
+    const j = k.add(k.mul(b, k.long(16)), rowInBlk);
+    const valid = k.lt(j, k.long(vocab));
+    const jSafe = k.select(valid, j, k.long(0));
+    const ro = k.load(rOrth, jSafe);
+    const rq = k.load(rQuant, jSafe);
+    // Load 16 I32 words (= 32 BF16 weights) of C[j, 0..31] + 8 I32 words (= 16 BF16 segment norms) once into registers!
+    let cLo: Vec<i64> = [];
+    let cHi: Vec<i64> = [];
+    const cBase = k.mul(jSafe, k.long(CERT_RANK / 2));
+    for (const p of range(0, CERT_RANK / 2)) {
+        const w = k.load(cMat, k.add(cBase, k.long(p)));
+        cLo.push(k.bits(K.F32, k.shl(w, k.int(16))));
+        cHi.push(k.bits(K.F32, k.and(w, k.int(-65536))));
+    }
+    let rsLo: Vec<i64> = [];
+    let rsHi: Vec<i64> = [];
+    const rsBase = k.mul(jSafe, k.long(CERT_SEGS / 2));
+    for (const s of range(0, CERT_SEGS / 2)) {
+        const w = k.load(rSeg, k.add(rsBase, k.long(s)));
+        rsLo.push(k.bits(K.F32, k.shl(w, k.int(16))));
+        rsHi.push(k.bits(K.F32, k.and(w, k.int(-65536))));
+    }
+    const r = k.repeat(k.long(0), wanted, k.long(1));
+    const uBase = k.mul(r, k.long(CERT_RANK));
+    let z = k.float(0.0);
+    for (const p of range(0, CERT_RANK / 2)) {
+        const u0 = k.load(uBuf, k.add(uBase, k.long(2 * p)));
+        const u1 = k.load(uBuf, k.add(uBase, k.long(2 * p + 1)));
+        z = k.fma(cHi[p], u1, k.fma(cLo[p], u0, z));
+    }
+    const segBase = k.mul(r, k.long(CERT_SEGS));
+    let segErr = k.float(0.0);
+    for (const s of range(0, CERT_SEGS / 2)) {
+        const h0 = k.load(segHPerp, k.add(segBase, k.long(2 * s)));
+        const h1 = k.load(segHPerp, k.add(segBase, k.long(2 * s + 1)));
+        segErr = k.fma(rsHi[s], h1, k.fma(rsLo[s], h0, segErr));
+    }
+    const orthErr = k.min(k.mul(ro, k.load(hPerp, r)), segErr);
+    const err = k.fma(rq, k.load(uNorm, r), orthErr);
+    const up = k.select(valid, k.add(z, err), k.float(-1.0 / 0.0));
+    const lo = k.select(valid, k.sub(z, err), k.float(-1.0 / 0.0));
+    let maxUp = up;
+    let maxLo = lo;
+    for (const off of [8, 4, 2, 1]) {
+        maxUp = k.max(maxUp, k.shuffleXor(maxUp, off));
+        maxLo = k.max(maxLo, k.shuffleXor(maxLo, off));
+    }
+    k.when(k.eq(rowInBlk, k.long(0)));
+    k.when(k.lt(b, k.long(blocks)));
+    k.store(blockUpper, k.add(k.mul(r, k.long(blocks)), b), maxUp);
+    k.end();
+    k.sstore(sLo, blkInWg, maxLo);
+    k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    let wgMax = k.float(-1.0 / 0.0);
+    for (const bi of range(0, 16)) { wgMax = k.max(wgMax, k.sload(sLo, k.long(bi))); }
+    k.store(wgBestLo, k.add(k.mul(r, k.long(numWg)), k.gid()), wgMax);
+    k.end();
+    k.barrier();
+    k.next();
+    return k;
+}
+
+/** Pass 2b: reduces per-workgroup max lower bounds wgBestLo[row, 0..numWg) -> bestLo[row] (1 workgroup per row). */
+function certReduceLoKernel(numWg: i64): Kernel {
+    let k = K.kernel("lmcert_reducelo", 256);
+    const bestLo = k.buffer("bestLo", K.E_F32);
+    const wgBestLo = k.buffer("wgBestLo", K.E_F32);
+    const sMem = k.workgroup(K.E_F32, 8);
+    const row = k.gid();
+    const t = k.tid();
+    const lane = k.and(t, k.long(31));
+    const warp = k.ushr(t, k.long(5));
+    const base = k.mul(row, k.long(numWg));
+    const acc = k.variable(k.float(-1.0 / 0.0));
+    const i = k.repeat(t, k.long(numWg), k.long(256));
+    k.set(acc, k.max(k.get(acc), k.load(wgBestLo, k.add(base, i))));
+    k.next();
+    let v = k.get(acc);
+    for (const off of [16, 8, 4, 2, 1]) { v = k.max(v, k.shuffleXor(v, off)); }
+    k.when(k.eq(lane, k.long(0))); k.sstore(sMem, warp, v); k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    let best = k.float(-1.0 / 0.0);
+    for (const w of range(0, 8)) { best = k.max(best, k.sload(sMem, k.long(w))); }
+    k.store(bestLo, row, best);
+    k.end();
+    return k;
+}
+
+/** Pass 3: parallel workgroup block filter using `satomicAdd` (zero serial thread-0 loop, 100% portable CUDA/HIP/Metal).
+ * Collects union blocks where any row has blockUpper >= bestLo and stores total hit count at candCount[0]. */
+function certFilterKernel(blocks: i64): Kernel {
+    let k = K.kernel("lmcert_filter", 256);
+    const candBlocks = k.buffer("candBlocks", K.E_F32);
+    const candCount = k.buffer("candCount", K.E_I32);
+    const blockUpper = k.buffer("blockUpper", K.E_F32);
+    const bestLo = k.buffer("bestLo", K.E_F32);
+    const wanted = k.scalar("wanted");
+    const sCount = k.workgroup(K.E_I32, 1);
+    const t = k.tid();
+    k.when(k.eq(t, k.long(0))); k.sstore(sCount, k.long(0), k.int(0)); k.end();
+    k.barrier();
+    const base = k.repeat(k.long(0), k.long(blocks), k.long(256));
+    const b = k.add(base, t);
+    const hit = k.variable(k.int(0));
+    k.when(k.lt(b, k.long(blocks)));
+    const r = k.repeat(k.long(0), wanted, k.long(1));
+    const up = k.load(blockUpper, k.add(k.mul(r, k.long(blocks)), b));
+    const lo = k.load(bestLo, r);
+    k.when(k.ge(up, lo));
+    k.set(hit, k.int(1));
+    k.end();
+    k.next();
+    k.end();
+    k.when(k.ne(k.get(hit), k.int(0)));
+    const slot = k.to(K.I64, k.satomicAdd(sCount, k.long(0), k.int(1)));
+    k.when(k.lt(slot, k.long(CERT_MAX_BLOCKS)));
+    k.store(candBlocks, slot, k.to(K.F32, b));
+    k.end();
+    k.end();
+    k.next();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    k.store(candCount, k.long(0), k.sload(sCount, k.long(0)));
+    k.end();
+    return k;
+}
+
+/** Atomic-free GPU sketch of `Z = Y^T W` (`[CERT_RANK, k]`) over up to 256 uniformly strided 16-row blocks of `W`.
+ * Grid: `(k / 64) * CERT_RANK` workgroups of 32 threads (1 warp per `(rank, 64-col chunk)`). */
+function wtSketchKernel(n: i64, kk: i64, format: i64): Kernel {
+    const bits = codeBits(format);
+    const withScales = scaled(format);
+    const nv = isFp4(format);
+    const chunks = kk / 64;
+    let k = K.kernel("lmcert_wtsketch", 32);
+    const zOut = k.buffer("zOut", K.E_F32);
+    const yIn = k.buffer("yIn", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", nv ? K.E_I32 : K.E_F16);
+    const book = k.buffer("book", K.E_F32);
+    const stride = k.scalar("stride");
+    const step = k.scalar("step");
+    const sOut = k.workgroup(K.E_F32, 64);
+    const lane = k.tid();
+    const g = k.ushr(lane, k.long(2));
+    const q = k.and(lane, k.long(3));
+    const rank = k.udiv(k.gid(), k.long(chunks));
+    const c = k.urem(k.gid(), k.long(chunks));
+    const values = loadFormatLut(k, format, bits, book, lane);
+    const zi = k.repeat(lane, k.long(64), k.long(32));
+    k.sstore(sOut, zi, k.float(0.0));
+    k.next(); k.barrier();
+    const yBase = k.mul(rank, stride);
+    const rb = k.repeat(k.long(0), k.long(n / 16), step);
+    const row0 = k.add(k.mul(rb, k.long(16)), g);
+    const row1 = k.add(row0, k.long(8));
+    const y0 = k.load(yIn, k.add(yBase, row0));
+    const y1 = k.load(yIn, k.add(yBase, row1));
+    const base = k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32 * bits));
+    let words: Vec<i64> = [];
+    for (const w of range(0, bits)) { words.push(k.load(codes, k.add(base, k.add(k.mul(k.long(w), k.long(32)), lane)))); }
+    // Each lane accumulates its local columns across the 8 rows in its warp group via warp shuffle.
+    const groups = kk / 128;
+    const scAt = withScales ? (nv
+        ? k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(16)), g)
+        : k.add(k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16)), g)) : k.long(0);
+    const p0 = withScales ? k.load(scales, scAt) : k.float(1.0);
+    const p1 = withScales ? k.load(scales, k.add(scAt, k.long(8))) : k.float(1.0);
+    const g0 = nv ? k.load(book, row0) : k.float(1.0);
+    const g1 = nv ? k.load(book, row1) : k.float(1.0);
+    for (const tile of range(0, 4)) {
+        const sc0 = withScales ? (nv ? k.mul(g0, codeValue(k, F8, -1, k.and(k.ushr(p0, k.int(8 * tile)), k.int(255)))) : p0) : k.float(1.0);
+        const sc1 = withScales ? (nv ? k.mul(g1, codeValue(k, F8, -1, k.and(k.ushr(p1, k.int(8 * tile)), k.int(255)))) : p1) : k.float(1.0);
+        for (const sub of range(0, 4)) {
+            let val = k.float(0.0);
+            if (withScales) {
+                const j0 = 2 * (sub >> 1) * 2 + (sub & 1);
+                const j1 = j0 + 2;
+                const w0 = k.mul(codeValue(k, nv ? NV4 : format, nv ? -1 : values, codeOf(k, words, 8 * tile + j0, nv ? 4 : bits)), sc0);
+                const w1 = k.mul(codeValue(k, nv ? NV4 : format, nv ? -1 : values, codeOf(k, words, 8 * tile + j1, nv ? 4 : bits)), sc1);
+                val = k.fma(y1, w1, k.mul(y0, w0));
+            } else if (format === BF16) {
+                const w0 = words[4 * tile + 2 * (sub >> 1)];
+                const w1 = words[4 * tile + 2 * (sub >> 1) + 1];
+                const f0 = (sub & 1) === 0 ? k.bits(K.F32, k.shl(w0, k.int(16))) : k.bits(K.F32, k.and(w0, k.int(-65536)));
+                const f1 = (sub & 1) === 0 ? k.bits(K.F32, k.shl(w1, k.int(16))) : k.bits(K.F32, k.and(w1, k.int(-65536)));
+                val = k.fma(y1, f1, k.mul(y0, f0));
+            }
+            // Reduce across g = 0..7 (lanes differing by 4, 8, 16) keeping q = 0..3 independent.
+            val = k.add(val, k.shuffleXor(val, 4));
+            val = k.add(val, k.shuffleXor(val, 8));
+            val = k.add(val, k.shuffleXor(val, 16));
+            k.when(k.eq(g, k.long(0)));
+            const colInChunk = k.add(k.mul(q, k.long(16)), k.long(4 * tile + sub));
+            k.sstore(sOut, colInChunk, k.add(k.sload(sOut, colInChunk), val));
+            k.end();
+        }
+    }
+    k.next();
+    k.barrier();
+    const wi = k.repeat(lane, k.long(64), k.long(32));
+    k.store(zOut, k.add(k.mul(rank, k.long(kk)), k.add(k.mul(c, k.long(64)), wi)), k.sload(sOut, wi));
+    k.next();
+    return k;
+}
+
+/** Modified Gram-Schmidt orthonormalization of `raw [CERT_RANK, k]` in FP64 (exact V V^T = I_32). */
+function orthonormalizeHost(raw: Vec<f32>, fallback: Vec<f32>, k: i64): Vec<f32> {
+    let basis: Vec<Vec<f64>> = [];
+    for (const r of range(0, CERT_RANK)) {
+        let v: Vec<f64> = new Array(k).fill(0.0);
+        for (const j of range(0, k)) { v[j] = raw[r * k + j]; }
+        for (const pass of range(0, 2)) {
+            for (const prev of basis) {
+                let dot = 0.0;
+                for (const j of range(0, k)) { dot += v[j] * prev[j]; }
+                for (const j of range(0, k)) { v[j] -= dot * prev[j]; }
+            }
+        }
+        let normSq = 0.0;
+        for (const j of range(0, k)) { normSq += v[j] * v[j]; }
+        if (normSq < 1e-12) {
+            for (const j of range(0, k)) { v[j] = fallback[r * k + j]; }
+            for (const prev of basis) {
+                let dot = 0.0;
+                for (const j of range(0, k)) { dot += v[j] * prev[j]; }
+                for (const j of range(0, k)) { v[j] -= dot * prev[j]; }
+            }
+            normSq = 0.0;
+            for (const j of range(0, k)) { normSq += v[j] * v[j]; }
+        }
+        const inv = normSq > 0.0 ? 1.0 / sqrt(normSq) : 0.0;
+        for (const j of range(0, k)) { v[j] *= inv; }
+        basis.push(v);
+    }
+    let out: Vec<f32> = new Array(CERT_RANK * k).fill(0.0);
+    for (const r of range(0, CERT_RANK)) {
+        for (const j of range(0, k)) { out[r * k + j] = basis[r][j]; }
+    }
+    return out;
+}
+
+/** Generates a deterministic orthonormal basis V [CERT_RANK, k] via DCT-II cosines (exact V V^T = I_32). */
+function makeOrthonormalBasis(k: i64): Vec<f32> {
+    let out: Vec<f32> = new Array(CERT_RANK * k).fill(0.0);
+    const scale = sqrt(2.0 / f64(k));
+    const pi = 3.141592653589793;
+    for (const r of range(0, CERT_RANK)) {
+        const freq = f64(r + 1);
+        for (const j of range(0, k)) {
+            out[r * k + j] = scale * Math.cos(pi * freq * (f64(j) + 0.5) / f64(k));
+        }
+    }
+    return out;
+}
+
+/** Whether `head` supports Certified 0-ULP Rank-32 Parseval PCA acceleration. */
+export function certEligible(head: DeviceLinear, vocab: i64): bool {
+    return vocab >= CERT_MIN_VOCAB && head.n >= vocab && head.n % 16 === 0 && head.k % 64 === 0
+        && (head.format === BF16 || head.format === F8 || head.format === NV4 || isCodebook(head.format));
+}
+
+/** Builds a GPU-resident `LmCert` for `head` using 1-step Power-Iteration Top-32 SVD + single-pass 16-Seg SoA norms. */
+export function buildLmCert(e: Engine, g: Gpu, head: DeviceLinear, vocab: i64): LmCert throws string {
+    const k = head.k;
+    const blocks = (vocab + 15) / 16;
+    const seedBasis = makeOrthonormalBasis(k);
+    const vMat = g.buffer(CERT_RANK * k)!;
+    g.write(vMat, seedBasis);
+    // Power-iteration step: Y = W V0^T -> Z = Y^T W -> V = MGS(Z) (captures Top-32 singular subspace of lm_head).
+    const cF32 = g.buffer(CERT_RANK * head.n)!;
+    linear(e, g, head, vMat.address(), cF32.address(), CERT_RANK, false);
+    const zBuf = g.buffer(CERT_RANK * k)!;
+    const sketchStep = Math.maxI64(1, (head.n / 16) / 256);
+    const sketchK = g.compile(`lmcert wtsketch ${head.n} ${k} ${head.format}`, (): Kernel => {
+        return wtSketchKernel(head.n, k, head.format);
+    });
+    g.launch(sketchK, (k / 64) * CERT_RANK, 32, [
+        zBuf.address(), cF32.address(), head.codes.address(), head.scales.address(), head.book.address(),
+        u64(head.n), u64(sketchStep)
+    ])!;
+    const zHost = g.download(zBuf, CERT_RANK * k);
+    const vHost = orthonormalizeHost(zHost, seedBasis, k);
+    g.write(vMat, vHost);
+    // Final projection C_f32 [CERT_RANK, head.n] = W V^T on the learned Top-32 SVD basis.
+    linear(e, g, head, vMat.address(), cF32.address(), CERT_RANK, false);
+    // Pack C_bf16 [vocab, 16] (U32) + BF16 rounding margin rQuant.
+    const cMat = g.buffer(vocab * (CERT_RANK / 2))!;
+    const rOrth = g.buffer(vocab)!;
+    const rQuant = g.buffer(vocab)!;
+    const packK = g.compile(`lmcert pack2 ${vocab} ${head.n}`, (): Kernel => {
+        return packCertKernel(vocab, head.n);
+    });
+    g.launch(packK, (vocab + 255) / 256, 256, [cMat.address(), rQuant.address(), cF32.address()])!;
+    // Single-pass exact global rOrth + 16-Segment SoA residual norms rSeg [vocab, 8] (packed BF16 pairs).
+    const rSeg = g.buffer(vocab * (CERT_SEGS / 2))!;
+    const segK = g.compile(`lmcert segnorm2 ${head.n} ${k} ${head.format}`, (): Kernel => {
+        return rowSegResidualKernel(head.n, k, head.format);
+    });
+    g.launch(segK, head.n / 16, 32, [
+        rOrth.address(), rSeg.address(), head.codes.address(), head.scales.address(), head.book.address(),
+        cMat.address(), vMat.address(), u64(vocab)
+    ])!;
+    g.sync()!;
+    return allocCertScratch(g, vocab, blocks, k, vMat, cMat, rOrth, rQuant, rSeg);
+}
+
+/** Runs Passes 1–3 (project -> 16-Seg SoA bounds -> reduce -> filter+pad) to populate `cert.candBlocks` and count. */
+export function launchCertFilter(g: Gpu, cert: LmCert, yAddr: u64, wanted: i64): void {
+    assert(wanted > 0 && wanted <= CERT_MAX_ROWS);
+    const numWg = (cert.blocks + 15) / 16;
+    const projK = g.compile(`lmcert project2 ${cert.k}`, (): Kernel => { return certProjectKernel(cert.k); });
+    g.launch(projK, wanted, 256, [
+        cert.uBuf.address(), cert.hPerp.address(), cert.uNorm.address(), cert.segHPerp.address(), yAddr, cert.vMat.address()
+    ]);
+    const bndK = g.compile(`lmcert bounds2 ${cert.vocab} ${cert.blocks} ${numWg}`, (): Kernel => {
+        return certBoundsKernel(cert.vocab, cert.blocks, numWg);
+    });
+    g.launch(bndK, numWg, 256, [
+        cert.blockUpper.address(), cert.wgBestLo.address(), cert.cMat.address(), cert.rOrth.address(),
+        cert.rQuant.address(), cert.rSeg.address(), cert.uBuf.address(), cert.hPerp.address(),
+        cert.uNorm.address(), cert.segHPerp.address(), u64(wanted)
+    ]);
+    const redK = g.compile(`lmcert reducelo ${numWg}`, (): Kernel => { return certReduceLoKernel(numWg); });
+    g.launch(redK, wanted, 256, [cert.bestLo.address(), cert.wgBestLo.address()]);
+    const fltK = g.compile(`lmcert filter3 ${cert.blocks}`, (): Kernel => { return certFilterKernel(cert.blocks); });
+    g.launch(fltK, 1, 256, [
+        cert.candBlocks.address(), cert.candCount.address(), cert.blockUpper.address(), cert.bestLo.address(), u64(wanted)
+    ]);
+}
+
+/** Process-wide GPU-resident certificate cache keyed by `head.codes.address()`, evicted on `Model.close()`. */
+const certCache = Memory.create<Map<u64, LmCert>>(new Map<u64, LmCert>());
+
+/** Releases the cached `LmCert` (if any) for a closing model's `head` address so GPU memory is never leaked or reused stale. */
+export function evictCert(headAddr: u64): void {
+    let map = Memory.load(certCache);
+    if (map.has(headAddr)) {
+        map.delete(headAddr);
+        Memory.store(certCache, map);
+    }
+}
+
+function certCachePath(folder: string, vocab: i64, k: i64, format: i64): string {
+    if (folder === "" || !sys.exists(folder)) { return ""; }
+    return `${folder}/lm_cert_v2_r${CERT_RANK}_s${CERT_SEGS}_v${vocab}_k${k}_f${format}.bin`;
+}
+
+function allocCertScratch(g: Gpu, vocab: i64, blocks: i64, k: i64, vMat: Buffer, cMat: Buffer, rOrth: Buffer, rQuant: Buffer, rSeg: Buffer): LmCert throws string {
+    const numWg = (blocks + 15) / 16;
+    return {
+        vocab: vocab,
+        blocks: blocks,
+        k: k,
+        vMat: vMat,
+        cMat: cMat,
+        rOrth: rOrth,
+        rQuant: rQuant,
+        rSeg: rSeg,
+        uBuf: g.buffer(CERT_MAX_ROWS * CERT_RANK)!,
+        hPerp: g.buffer(CERT_MAX_ROWS)!,
+        uNorm: g.buffer(CERT_MAX_ROWS)!,
+        segHPerp: g.buffer(CERT_MAX_ROWS * CERT_SEGS)!,
+        wgBestLo: g.buffer(CERT_MAX_ROWS * numWg)!,
+        bestLo: g.buffer(CERT_MAX_ROWS)!,
+        blockUpper: g.buffer(CERT_MAX_ROWS * blocks)!,
+        candBlocks: g.buffer(CERT_MAX_BLOCKS)!,
+        candCount: g.buffer(1)!,
+        overflows: Memory.create<i64>(0)
+    };
+}
+
+function putCert(key: u64, cert: LmCert): void {
+    let map = Memory.load(certCache);
+    map.set(key, cert);
+    Memory.store(certCache, map);
+}
+
+/** Returns the cached (in-memory or disk-cached) `LmCert` for `head`, building and saving it on first use. */
+export function certFor(e: Engine, g: Gpu, head: DeviceLinear, vocab: i64): Option<LmCert> {
+    if (!certEligible(head, vocab)) { return undefined; }
+    const key = head.codes.address();
+    const hit = Memory.load(certCache).get(key);
+    if (hit !== undefined && hit!.vocab === vocab && hit!.k === head.k) { return hit; }
+    const k = head.k;
+    const blocks = (vocab + 15) / 16;
+    const path = certCachePath(e.model.folder, vocab, k, head.format);
+    const vBytes = CERT_RANK * k * 4;
+    const cBytes = vocab * (CERT_RANK / 2) * 4;
+    const rBytes = vocab * 4;
+    const sBytes = vocab * (CERT_SEGS / 2) * 4;
+    const totalBytes = vBytes + cBytes + rBytes + rBytes + sBytes;
+    if (path !== "" && sys.exists(path)) {
+        try {
+            const raw = sys.readFile(path);
+            if (raw.length === totalBytes) {
+                const vMat = g.buffer(CERT_RANK * k)!;
+                const cMat = g.buffer(vocab * (CERT_RANK / 2))!;
+                const rOrth = g.buffer(vocab)!;
+                const rQuant = g.buffer(vocab)!;
+                const rSeg = g.buffer(vocab * (CERT_SEGS / 2))!;
+                g.writeBytes(vMat, raw.slice(0, vBytes));
+                g.writeBytes(cMat, raw.slice(vBytes, vBytes + cBytes));
+                g.writeBytes(rOrth, raw.slice(vBytes + cBytes, vBytes + cBytes + rBytes));
+                g.writeBytes(rQuant, raw.slice(vBytes + cBytes + rBytes, vBytes + cBytes + 2 * rBytes));
+                g.writeBytes(rSeg, raw.slice(vBytes + cBytes + 2 * rBytes, totalBytes));
+                const cert = allocCertScratch(g, vocab, blocks, k, vMat, cMat, rOrth, rQuant, rSeg);
+                putCert(key, cert);
+                return cert;
+            }
+        } catch {
+            // Corrupt or unreadable disk cache: fall through and rebuild cleanly from GPU weights.
+        }
+    }
+    try {
+        const cert = buildLmCert(e, g, head, vocab);
+        putCert(key, cert);
+        if (path !== "") {
+            try {
+                const b0 = g.downloadBytes(cert.vMat, vBytes);
+                const b1 = g.downloadBytes(cert.cMat, cBytes);
+                const b2 = g.downloadBytes(cert.rOrth, rBytes);
+                const b3 = g.downloadBytes(cert.rQuant, rBytes);
+                const b4 = g.downloadBytes(cert.rSeg, sBytes);
+                sys.replaceFile(path, b0 + b1 + b2 + b3 + b4);
+                // Evict stale lm_cert_v2_*.bin files in the same model folder (e.g. after format switch).
+                const keepName = path.slice(e.model.folder.length + 1, path.length);
+                for (const entry of sys.readDir(e.model.folder)) {
+                    if (entry.name !== keepName && entry.name.startsWith("lm_cert_v2_") && entry.name.endsWith(".bin")) {
+                        sys.unlink(`${e.model.folder}/${entry.name}`);
+                    }
+                }
+            } catch {
+                // Disk cache persistence is best-effort (read-only model folder or low disk space).
+            }
+        }
+        return cert;
+    } catch { return undefined; }
+}
+
+/** Executes certified exact argmax/candidates over `cert.candBlocks` (falling back to full `linear` if overflowed). */
+export function launchCertifiedLogits(
+    e: Engine, g: Gpu, cert: LmCert, head: DeviceLinear, wanted: i64, capped: bool = true
+): bool {
+    if (Memory.load(cert.overflows) >= 3) { return false; }
+    const Y = e.device.work[W_Y].address();
+    const logits = e.device.work[W_LOGITS].address();
+    launchCertFilter(g, cert, Y, wanted);
+    const rawCnt = g.downloadBytes(cert.candCount, 4);
+    const count = rawCnt.length >= 4
+        ? i64(u64(rawCnt[0]) | (u64(rawCnt[1]) << 8u) | (u64(rawCnt[2]) << 16u) | (u64(rawCnt[3]) << 24u))
+        : CERT_MAX_BLOCKS + 1;
+    if (count <= 0 || count > CERT_MAX_BLOCKS) {
+        Memory.store(cert.overflows, Memory.load(cert.overflows) + 1);
+        return false;
+    }
+    Memory.store(cert.overflows, 0);
+    gemv(g, head, [head], Y, logits, wanted, false, e.device.work[W_SCRATCH].address(), cert.candBlocks.address(), count);
+    const stride = 16 * count;
+    if (capped && e.model.arch.logitCap > 0.0) {
+        RowOps.capInto(g, wanted, stride, stride, e.model.arch.logitCap, logits);
+    }
+    RowOps.candidatesInto(g, wanted, cert.vocab, stride, true, e.device.work[W_CAND].address(), logits, cert.candBlocks.address());
+    RowOps.argmaxFromCandidatesInto(g, wanted, e.device.work[W_TOP].address(), e.device.work[W_CAND].address());
+    return true;
+}

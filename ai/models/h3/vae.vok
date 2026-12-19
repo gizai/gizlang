@@ -1,0 +1,584 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/h3/vae: H3's video VAE decoder (a ViT over latent patches) and the patch layout of its latents.
+import * as Json from "vok/json";
+import * as Math from "vok/math";
+import * as Profile from "vok/profile";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import {Linear} from "../../netops/linear.vok";
+import {affine} from "../../netops/rows.vok";
+import * as Q from "../../quant.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {Lazy} from "../../tensor/lazy.vok";
+import {Gpu} from "@vok/hw/gpu";
+import {Arch, Block, blockWith, Modulation, RowSet, Sequence, gluRows, int8Cores, sequence, silu} from "../../parts/dit.vok";
+import {
+    CLIP,
+    CLIP_TOKENS,
+    FRAME_OVERLAP,
+    IMAGE_WHOLE,
+    PATCH,
+    PATCH_T,
+    PRE_PADDING,
+    REGISTER_TOKENS,
+    TILE,
+    TILE_OVERLAP,
+    TOKEN_DROP,
+    blend,
+    fadedTiles,
+    tiles
+} from "../../parts/vae.vok";
+import {pixelMean, pixelStd} from "../../netops/resize.vok";
+import {convRotLinear, weightAt} from "../../weights.vok";
+import {unnormalized} from "../../parts/vae.vok";
+
+// ---- H3's video VAE: the ViT decoder -----------------------------------------------------
+/** The decoder of H3's video VAE (AutoencoderKLMiniMaxH3): each latent voxel of a clip is a token of a ViT (heads of
+ * 64, biases, a gate a channel for each branch, 4 register tokens and a zero token after the voxels, rotary angles
+ * of positions in [-1, 1) times 2 pi), and becomes 4 x 16 x 16 pixels. Videos decode in clips of 7 latent frames, 5
+ * apart, and in tiles of 256 x 256 pixels that overlap by 64 at least, blended as the reference blends them. */
+export type Decoder = {
+    arch: Arch;
+    gpu: Option<Gpu>;
+    blocks: Vec<Block>;
+    gates: Vec<Modulation>;
+    head: Vec<Tensor>;
+    mean: Vec<f32>;
+    std: Vec<f32>;
+    inverse: Vec<f32>;
+};
+/** The latent statistics of H3-Image's VAE, which its single file does not hold (its config.json's). */
+export const IMAGE_MEAN: Vec<f32> = [0.858090341091156, -0.9606591463088989, 1.0661640167236328, -0.5090325474739075,
+    -0.2727581858634949, -1.3675414323806763, -0.2553254961967468, -0.26907554268836975, -0.5376840829849243,
+    -0.0464097298681736, 0.6657370328903198, 0.19690127670764923, -0.5460608005523682, -0.4035342037677765,
+    -0.23683024942874908, 0.25928452610969543, -0.30133944749832153, 0.211341992020607, -1.1206848621368408,
+    0.3581933379173279, -0.04225143790245056, 0.2604829967021942, 0.22864092886447906, 0.7056031823158264];
+export const IMAGE_STD: Vec<f32> = [1.2223774194717407, 1.2767263650894165, 1.6831774711608887, 1.7549455165863037,
+    1.5636216402053833, 2.194143533706665, 0.9653137922286987, 1.0569885969161987, 0.841948926448822,
+    0.7729952931404114, 1.8955937623977661, 0.946841835975647, 0.7996809482574463, 0.44988900423049927,
+    0.7197399735450745, 0.6936293244361877, 2.961095094680786, 2.7694199085235596, 3.0496184825897217,
+    2.1088054180145264, 3.276226282119751, 3.1627357006073, 2.2816812992095947, 2.6127843856811523];
+/** The tensors of the decoder outside its blocks (a linear's bias at its index + 1). */
+const POST_QUANT: i64 = 0;
+const PROJ_IN: i64 = 2;
+const REGISTERS: i64 = 4;
+const NORM_OUT: i64 = 5;
+const PROJ_OUT: i64 = 7;
+
+/** The decoder of a VAE folder (config.json and its safetensors, diffusers' names) or of WanGP's one .safetensors file
+ * (its names and H3's config; minimax_h3_video_vae_fp8mix holds E4M3 linears) on `gpu` when there is one, its linears BF16, or
+ * INT8 through ConvRot (Block.quantized) when `quantized` and the GPU has INT8 matrix cores and the widths allow it. */
+export function loadDecoder(
+    folder: string, gpu: Option<Gpu>, quantized: bool = true
+): Decoder throws string {
+    const file = folder.endsWith(".safetensors");
+    const c = file ? Json.parse(
+        "{\"_class_name\": \"AutoencoderKLMiniMaxH3\"}"
+    )!: Safetensors.jsonAt(
+        `${folder}/config.json`
+    );
+    if (c.field("_class_name").text() !== "AutoencoderKLMiniMaxH3") {
+        throw `${folder}: the VAE is not AutoencoderKLMiniMaxH3`;
+    }
+    if (
+        c.field("clip_length").integerOr(17) !== 17
+            || c.field("token_drop").integerOr(3) !== 3
+            || c.field("decoder_num_register_tokens").integerOr(4) !== REGISTER_TOKENS
+    ) {
+        throw `${folder}: clip_length 17, token_drop 3 and 4 register tokens are what runs`;
+    }
+    const named = Safetensors.byName(
+        file ? Safetensors.storedIn(folder) : Safetensors.storedTensors(folder)
+    );
+    // A single file names its tensors ComfyUI's way (x_embedder, to_qkv) or diffusers' (LightVAE's pruned decoder).
+    const embedder = named.has("decoder.x_embedder.weight") ? "decoder.x_embedder" : "decoder.proj_in";
+    const fused = named.has("decoder.transformer_blocks.0.attn.to_qkv.weight");
+    const head = c.field("decoder_attention_head_dim").integerOr(64);
+    let heads = c.field("decoder_num_attention_heads").integerOr(32);
+    let layers = c.field("decoder_num_layers").integerOr(36);
+    let frames = PATCH_T;
+    if (file) {
+        // A single file's decoder is read from its shapes: H3-Image's (ComfyUI's minimax_h3_image_vae) is 16 heads, 24
+        // layers and a frame a latent.
+        heads = (Safetensors.found(named, `${embedder}.weight`)).shape[0] / head;
+        layers = 0; while (named.has(`decoder.transformer_blocks.${layers}.norm1.weight`)) { layers += 1; }
+        frames = (Safetensors.found(named, "decoder.proj_out.weight")).shape[0] / (3 * PATCH * PATCH);
+    }
+    // A video's decoder rotates 3/4 of each head by (t, h, w); a picture's 1/2 by (h, w).
+    const ratio = frames === 1 ? 0.5 : 0.75;
+    const hidden = heads * head; const eps = c.field("decoder_norm_eps").numberOr(1.0e-5);
+    if (c.field("decoder_rope_dim_ratio").numberOr(ratio) !== ratio || head % 32 !== 0) {
+        throw `${folder}: the decoder rotates ${ratio} of heads of a multiple of 32`;
+    }
+    const a: Arch = { family: "minimax_h3_vae", hidden: hidden, layers: layers, refiner: 0, heads: heads, head: head,
+        ffn: hidden * c.field("decoder_ffn_mult").integerOr(4),
+        latents: c.field("latent_channels").integerOr(24),
+        audio: 0,
+        patch: [frames, PATCH, PATCH],
+        textDim: 0, freqDim: 0, timeHidden: 0, timeDim: 0, eps: eps, qkEps: eps, finalEps: eps };
+    const at = (name: string, linear: bool): Tensor throws string => {
+        return weightAt(named, name, gpu, linear);
+    };
+    const int8 = quantized && int8Cores(gpu) && hidden % Q.ROTATED === 0 && a.ffn % Q.ROTATED === 0;
+    let blocks: Vec<Block> = []; let gates: Vec<Modulation> = [];
+    for (const i of range(0, a.layers)) {
+        const l = layerOf(named, `decoder.transformer_blocks.${i}.`, fused, a, gpu, int8);
+        blocks.push(l.block); gates.push(l.gate);
+    }
+    let rest: Vec<Tensor> = [];
+    for (const name of ["post_quant_conv.weight", "post_quant_conv.bias", `${embedder}.weight`, `${embedder}.bias`, "decoder.register_tokens",
+        "decoder.norm_out.weight", "decoder.norm_out.bias", "decoder.proj_out.weight", "decoder.proj_out.bias"]) {
+            rest.push(at(name, name === "decoder.proj_out.weight"));
+        }
+    rest[POST_QUANT] = rest[POST_QUANT].reshape([a.latents, a.latents]);
+    rest[REGISTERS] = rest[REGISTERS].reshape([REGISTER_TOKENS, hidden]);
+    let mean: Vec<f32> = []; let std: Vec<f32> = [];
+    if (file && frames === 1) { mean = IMAGE_MEAN; std = IMAGE_STD; }
+    else if (file) {
+        const m = Safetensors.found(named, "latents_mean"); const s = Safetensors.found(named, "latents_std");
+        mean = m.read(0, m.count()); std = s.read(0, s.count());
+    } else {
+        for (const v of c.field("latents_mean").list()) { mean.push(v.numberOr(0.0)); }
+        for (const v of c.field("latents_std").list()) { std.push(v.numberOr(1.0)); }
+    }
+    if (mean.length !== a.latents || std.length !== a.latents) {
+        throw `${folder}: latents_mean and latents_std need a value a latent channel`;
+    }
+    // inv_freq = 1 / theta^(k axes 2 / rotary) for k < rotary / (axes 2) (head / 8 for both), in f32, times 2 pi.
+    const theta = c.field("decoder_rope_theta").numberOr(100.0); const f = head / 8;
+    let inverse: Vec<f32> = [];
+    for (const k of range(0, f)) {
+        inverse.push(
+            Math.roundF32(2.0 * Math.PI * Math.roundF32(1.0 / Math.roundF32(Math.pow(theta, f64(k) / f64(f)))))
+        );
+    }
+    return { arch: a, gpu: gpu, blocks: blocks, gates: gates, head: rest, mean: mean, std: std, inverse: inverse };
+}
+/** One layer of the decoder's ViT: its block, and its gates as a modulation (no shift, no scale; scale1 gates the
+ * attention, scale2 the MLP). */
+type Layer = { block: Block; gate: Modulation; };
+/** Layer `p` (as "decoder.transformer_blocks.3.") of `named`: diffusers' names (q, k and v apart), or a single file's
+ * (`file`: to_qkv a head's query, key and value rows together, w1 the gate's rows first) with its linears BF16 or E4M3,
+ * or INT8 ConvRot as stored (pi-H3's pixel head). INT8 where `int8` (the stored INT8 as BF16 without it). */
+function layerOf(
+    named: Map<string, Stored>, p: string, file: bool, a: Arch, gpu: Option<Gpu>, int8: bool
+): Layer throws string {
+    const hidden = a.hidden; const heads = a.heads; const head = a.head;
+    const at = (name: string, linear: bool): Tensor throws string => weightAt(named, name, gpu, linear);
+    const grouped = (t: Tensor): Tensor => t.reshape([heads, 3, head]).permute([1, 0, 2]).reshape([3 * hidden]);
+    let ls: Vec<Linear> = [];
+    const row = (t: Tensor): Tensor => t.reshape([1, t.size()]);
+    const g = gpu;
+    if (file && g !== undefined && (Safetensors.found(named, `${p}attn.to_qkv.weight`)).dtype === "I8") {
+        // Rows of the file for each of the linear's: QKV grouped (a part's heads together), w1 in gluRows' pairs.
+        let qkv: Vec<i64> = [];
+        for (const r of range(0, 3 * hidden)) { qkv.push(((r % hidden) / head * 3 + r / hidden) * head + r % head); }
+        const bias = [grouped(at(`${p}attn.to_qkv.bias`, false)), at(`${p}attn.to_out.bias`, false),
+            gluRows(at(`${p}ff.w1.bias`, false)), at(`${p}ff.w2.bias`, false)];
+        const names = ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"];
+        for (const j of range(0, 4)) {
+            const n = (Safetensors.found(named, `${p}${names[j]}.weight`)).shape[0];
+            let from: Vec<i64> = [];
+            for (const r of range(0, n)) { from.push(j === 0 ? qkv[r] : j === 2 ? (r % 2) * (n / 2) + r / 2 : r); }
+            const l: Linear = { ...convRotLinear(named, `${p}${names[j]}`, from, g), bias: row(bias[j]) };
+            ls.push(int8 ? l : l.dequantized());
+        }
+    } else {
+        let w: Vec<Tensor> = []; let bias: Vec<Tensor> = [];
+        if (file) {
+            w.push(weightAt(named, `${p}attn.to_qkv.weight`, gpu, true, head));
+            bias.push(grouped(at(`${p}attn.to_qkv.bias`, false)));
+            for (const name of ["attn.to_out", "ff.w1", "ff.w2"]) {
+                const pair = (t: Tensor): Tensor => name === "ff.w1" ? gluRows(t) : t;
+                w.push(pair(at(`${p}${name}.weight`, true))); bias.push(pair(at(`${p}${name}.bias`, false)));
+            }
+        } else {
+            let qkv = TensorCore.concat(
+                [at(`${p}attn.to_q.weight`, false), at(`${p}attn.to_k.weight`, false), at(`${p}attn.to_v.weight`, false)], 0
+            );
+            if (!qkv.isHost()) { qkv = qkv.cast(TensorCore.BF16); }
+            // diffusers' SwiGLU holds the values' rows, then the gate's: UP pairs the gate's with them (gluRows).
+            const gateFirst = (t: Tensor): Tensor => {
+                const n = t.shape[0] / 2;
+                const u = gluRows(TensorCore.concat([t.slice(0, n, 2 * n), t.slice(0, 0, n)], 0));
+                return t.isHost() || t.dtype() === TensorCore.F32 ? u : u.cast(t.dtype());
+            };
+            w = [qkv, at(`${p}attn.to_out.0.weight`, true), gateFirst(at(`${p}ff.net.0.proj.weight`, true)),
+                at(`${p}ff.net.2.weight`, true)];
+            bias = [
+                TensorCore.concat(
+                    [at(`${p}attn.to_q.bias`, false), at(`${p}attn.to_k.bias`, false), at(`${p}attn.to_v.bias`, false)], 0
+                ),
+                at(`${p}attn.to_out.0.bias`, false), gateFirst(at(`${p}ff.net.0.proj.bias`, false)),
+                at(`${p}ff.net.2.bias`, false)
+            ];
+        }
+        for (const j of range(0, 4)) {
+            const l = Linears.linearOf(w[j], row(bias[j]));
+            ls.push(int8 ? l.quantized() : l);
+        }
+    }
+    const ones = placedOn(TensorCore.ones([head]), gpu); const zero = placedOn(TensorCore.zeros([1, hidden]), gpu);
+    return {
+        block: blockWith(ls, [at(`${p}norm1.weight`, false), at(`${p}norm2.weight`, false), ones, ones]),
+        gate: {
+            attn: [zero, zero, at(`${p}scale1`, false).reshape([1, hidden])],
+            mlp: [zero, zero, at(`${p}scale2`, false).reshape([1, hidden])]
+        }
+    };
+}
+export function Decoder.placed(self: Decoder, t: Tensor): Tensor { return placedOn(t, self.gpu); }
+
+/** The pixels [3, 4 frames, 16 h, 16 w] (f32 where the decoder runs, ImageNet units) of each latent tile of `zs` (each
+ * [latents, frames, h, w] on the host, as the VAE's latents, all of one shape), decoded together: the tiles' tokens
+ * one after another, each tile's attention its own (Sequence.group). */
+function Decoder.tiles(self: Decoder, zs: Vec<Tensor>): Vec<Tensor> {
+    const a = self.arch; const ch = a.latents; const count = zs.length;
+    const frames = zs[0].shape[1]; const h = zs[0].shape[2]; const w = zs[0].shape[3]; const n = frames * h * w;
+    const per = n + REGISTER_TOKENS + 1;
+    let rows: Vec<f32> = new Array(count * n * ch).fill(0.0);
+    for (const b of range(0, count)) {
+        const z = zs[b]; assert(z.shape[1] === frames && z.shape[2] === h && z.shape[3] === w);
+        const zFlat = z.flat();
+        for (const c of range(0, ch)) {
+            for (const r of range(0, n)) { rows[(b * n + r) * ch + c] = zFlat[c * n + r]; }
+        }
+    }
+    let v = affine(
+        self.placed(TensorCore.fromData([count * n, ch], rows)), self.head[POST_QUANT], self.head[POST_QUANT + 1], -1
+    );
+    v = affine(v, self.head[PROJ_IN], self.head[PROJ_IN + 1], -1);
+    const zero = self.placed(TensorCore.zeros([1, a.hidden]));
+    let parts: Vec<Tensor> = [];
+    for (const b of range(0, count)) {
+        parts.push(v.slice(0, b * n, (b + 1) * n));
+        parts.push(self.head[REGISTERS]);
+        parts.push(zero);
+    }
+    let x = TensorCore.concat(parts, 0);
+    let p: Vec<f64> = [];
+    const at = (i: i64, size: i64): f64 => {
+        return Math.roundF32(2.0 * Math.roundF32((f64(i) + 0.5) / f64(size)) - 1.0);
+    };
+    // A picture's decoder (a frame a latent) turns by (h, w) alone.
+    const still = a.patch[0] === 1; const axes = still ? 2 : 3;
+    for (const _ of range(0, count)) {
+        for (const t of range(0, frames)) {
+            for (const y of range(0, h)) {
+                for (const xx of range(0, w)) {
+                    if (!still) { p.push(at(t, frames)); }
+                    p.push(at(y, h)); p.push(at(xx, w));
+                }
+            }
+        }
+        for (const _e of range(0, axes * (REGISTER_TOKENS + 1))) { p.push(0.0); }
+    }
+    const s = sequence(p, new Array(count * per).fill(0), self.inverse, self.gpu, false, per);
+    for (const i of range(0, a.layers)) { x = self.blocks[i].forward(a, x, self.gates[i], s); }
+    const y = Rows.layerNorm(x, self.head[NORM_OUT], self.head[NORM_OUT + 1], a.eps)[0];
+    const out = affine(y, self.head[PROJ_OUT], self.head[PROJ_OUT + 1], TensorCore.BF16);
+    // Token (t, y, x) column (c, a, b, d) is pixel (c, 4 t + a, 16 y + b, 16 x + d).
+    const pt = a.patch[0];
+    let px: Vec<Tensor> = [];
+    for (const b of range(0, count)) {
+        const o = out.slice(0, b * per, b * per + n).reshape([frames, h, w, 3, pt, PATCH, PATCH]);
+        px.push(o.permute([3, 0, 4, 1, 5, 2, 6]).reshape([3, pt * frames, PATCH * h, PATCH * w]));
+    }
+    return px;
+}
+/** The picture of the normalized latents `z0` ([latents, 1, h, w] on the host, as H3-Image samples them) by a
+ * picture's decoder: [3, 16 h, 16 w] RGB in [0, 1] on the host, in tiles as Decoder.clip, IMAGE_WHOLE tokens of
+ * them at once (the room @vok/ai/tasks/image gives a decode). */
+export function Decoder.image(self: Decoder, z0: Tensor): Tensor {
+    assert(self.arch.patch[0] === 1 && z0.shape[1] === 1);
+    const px = self.clip(unnormalized(z0, 0, self.mean, self.std), IMAGE_WHOLE);
+    const unit = Profile.begin("vae unit");
+    const out = self.unit(px).reshape([3, px.shape[2], px.shape[3]]);
+    unit.end();
+    return out;
+}
+/** The decoder's pixels ([3, frames, h, w], ImageNet units where it runs) as RGB in [0, 1]: where it runs (`near`), or
+ * on the host. */
+function Decoder.unit(self: Decoder, pixels: Tensor, near: bool = false): Tensor {
+    const out = unitOf(pixels, self.gpu);
+    return near ? out : out.host();
+}
+/** Whether a video of `bytes` of pixels stays on the decoder's device as it is decoded: the device has room for it
+ * three times over (the clips' pixels, their join, and as much for the decoder's work on a clip). */
+function Decoder.holds(self: Decoder, bytes: i64): bool {
+    const g = self.gpu;
+    if (g === undefined) { return false; }
+    try { return g.fits(3 * bytes); } catch { return false; }
+}
+/** Pixels in ImageNet units ([3, frames, h, w] on `gpu`, or the host) as RGB in [0, 1], f32 where they are. */
+function unitOf(pixels: Tensor, gpu: Option<Gpu>): Tensor {
+    let mean: Vec<f32> = []; let std: Vec<f32> = [];
+    for (const c of range(0, 3)) { mean.push(pixelMean()[c]); std.push(pixelStd()[c]); }
+    const channel = (values: Vec<f32>): Lazy => TensorLazy.lazy(placedOn(TensorCore.fromData([3, 1, 1, 1], values), gpu));
+    const bound = (value: f64): Lazy => TensorLazy.lazy(placedOn(TensorCore.full([1], value), gpu));
+    return TensorLazy.lazy(pixels).mul(channel(std)).add(channel(mean)).maximum(bound(0.0)).minimum(bound(1.0)).eval();
+}
+/** A clip's latents ([latents, frames, h, w]) decoded in tiles and blended (the reference's _decode_clip), at most
+ * `most` latent tokens of tiles at once (0: all). */
+export function Decoder.clip(self: Decoder, z: Tensor, most: i64 = 0): Tensor {
+    const ys = tiles(z.shape[2] * PATCH, TILE, TILE_OVERLAP); const xs = tiles(z.shape[3] * PATCH, TILE, TILE_OVERLAP);
+    let latents: Vec<Tensor> = [];
+    for (const y of ys[0]) {
+        for (const x of xs[0]) {
+            const y0 = y / PATCH; const x0 = x / PATCH;
+            latents.push(
+                z.slice(
+                    2, y0, Math.minI64(y0 + TILE / PATCH, z.shape[2])
+                ).slice(
+                    3, x0, Math.minI64(x0 + TILE / PATCH, z.shape[3])
+                )
+            );
+        }
+    }
+    const each = latents[0].shape[1] * latents[0].shape[2] * latents[0].shape[3];
+    const group = most > 0 ? Math.maxI64(1, most / each) : latents.length;
+    let decoded: Vec<Tensor> = [];
+    const decoding = Profile.begin("vae tiles");
+    for (let i = 0; i < latents.length; i += group) {
+        for (const px of self.tiles(latents.slice(i, Math.minI64(i + group, latents.length)))) { decoded.push(px); }
+    }
+    decoding.end();
+    const blending = Profile.begin("vae blend");
+    const out = fadedTiles(decoded, ys, xs, 2, 3);
+    blending.end();
+    return out;
+}
+/** The video of the normalized latents `z` ([latents, frames, h, w] on the host, as the transformer samples them):
+ * [3, pixel frames, 16 h, 16 w] RGB in [0, 1], on the decoder's device where it has the room, else on the host. Latent frames 5 n + 2 (n >= 1) give 17 n + 5 pixel frames. */
+export function Decoder.decode(self: Decoder, z0: Tensor): Tensor {
+    const ch = self.arch.latents; const frames = z0.shape[1]; const plane = z0.shape[2] * z0.shape[3];
+    let z = unnormalized(z0, 0, self.mean, self.std);
+    // Clips of 7 latent frames, 5 apart; the last frame repeats to fill the last clip.
+    const tokens = frames + TOKEN_DROP;
+    const pad = (CLIP - tokens % CLIP) % CLIP;
+    const clips = (tokens + pad) / CLIP - 1;
+    if (pad > 0) {
+        let parts = [z];
+        for (const _ of range(0, pad)) { parts.push(z.slice(1, frames - 1, frames)); }
+        z = TensorCore.concat(parts, 1);
+    }
+    let padFrames: i64 = 0;
+    for (const k of range(0, pad)) { padFrames += (frames + k) % CLIP === 0 ? 1 : PATCH_T; }
+    const total = clips * (CLIP * PATCH_T - PRE_PADDING) + FRAME_OVERLAP - padFrames;
+    // The pixels stay on the device where it has the room (Decoder.holds): a video that went to the host and back for
+    // its encoder paid a first touch of each of its pages twice a job. Else each clip's go to the host as they are
+    // done: the whole video in F32 on the device (5.4 GB at 1280 x 736, 481 frames) and its copies did not fit a 16 GB
+    // card.
+    const near = self.holds(12 * total * 16 * z0.shape[2] * 16 * z0.shape[3]);
+    const finished = (pixels: Tensor): Tensor => self.unit(pixels, near);
+    let parts: Vec<Tensor> = []; let written: i64 = 0;
+    let overlap: Vec<Tensor> = [];
+    for (const i of range(0, clips)) {
+        const clip = self.clip(z.slice(1, CLIP * i, CLIP * i + CLIP_TOKENS));
+        let chunk = clip.slice(1, PRE_PADDING, CLIP * PATCH_T);
+        if (overlap.length > 0) { chunk = blend(overlap[0], chunk, FRAME_OVERLAP, 1); }
+        const take = Math.minI64(chunk.shape[1], total - written);
+        if (take > 0) { parts.push(finished(chunk.slice(1, 0, take))); written += take; }
+        overlap = [clip.slice(1, CLIP * PATCH_T + PRE_PADDING, clip.shape[1])];
+    }
+    if (overlap.length > 0 && written < total) {
+        parts.push(finished(overlap[0].slice(1, 0, Math.minI64(overlap[0].shape[1], total - written))));
+    }
+    return TensorCore.concat(parts, 1);
+}
+
+// ---- pi-H3's pixel head: decoding without a decoder -----------------------------------------
+/** Sol-H3-VAE's decoder layout, which the pixel head's layers were distilled in: attention within windows of 16 x 16
+ * tokens over 5 latent frames (a native block), odd layers shifted by half a window (8 tokens, 2 frames), and 5 global
+ * rows a native block (the register tokens and a zero row) that attend to their whole block and that every window of
+ * the block reads. The first latent frame of a block is 1 pixel frame, the others 4 each. */
+const WINDOW: i64 = 16;
+const NATIVE: i64 = 5;
+const TIME_SHIFT: i64 = 2;
+const GLOBALS: i64 = REGISTER_TOKENS + 1;
+/** A pixel head (pi-H3's DWD adapter): the transformer's final hidden states of the video rows become pixels with no
+ * VAE decoder. A modulated norm of the states, a linear that expands each token to its 2 x 2 latent positions as
+ * tokens of the decoder's ViT, the last layers of Sol-H3-VAE's decoder over them (layerOf; windowed attention, a
+ * Sequence's sets), the decoder's norm and its pixel projections (the first frame of a native block has its own). */
+export type PixelHead = {
+    arch: Arch;
+    gpu: Option<Gpu>;
+    blocks: Vec<Block>;
+    gates: Vec<Modulation>;
+    inverse: Vec<f32>;
+    /** dwd_norm_out's linear, feature_expand, the registers, norm_out, proj_out and first_frame_proj_out: each linear's
+     * weight, then its bias. */
+    modulation: Vec<Tensor>;
+    expand: Vec<Tensor>;
+    registers: Tensor;
+    norm: Vec<Tensor>;
+    rest: Vec<Tensor>;
+    first: Vec<Tensor>;
+};
+/** Whether `named` holds a pixel head (a pi-H3 DWD adapter's tensors). */
+export function hasPixelHead(named: Map<string, Stored>): bool { return named.has("dwd_pixel_refiner.register_tokens"); }
+/** The pixel head of `named` on `gpu`, its linears INT8 as stored where the GPU has INT8 matrix cores. */
+export function loadPixelHead(named: Map<string, Stored>, gpu: Option<Gpu>): PixelHead throws string {
+    const p = "dwd_pixel_refiner.";
+    const head: i64 = 64;
+    const hidden = (Safetensors.found(named, `${p}norm_out.weight`)).shape[0]; const heads = hidden / head;
+    let layers: i64 = 0; while (named.has(`${p}blocks.${layers}.norm1.weight`)) { layers += 1; }
+    const eps = 1.0e-5;
+    const a: Arch = { family: "minimax_h3_vae", hidden: hidden, layers: layers, refiner: 0, heads: heads, head: head,
+        ffn: (Safetensors.found(named, `${p}blocks.0.ff.w2.weight`)).shape[1], latents: 24, audio: 0,
+        patch: [PATCH_T, PATCH, PATCH],
+        textDim: 0, freqDim: 0, timeHidden: 0, timeDim: 0, eps: eps, qkEps: eps, finalEps: eps };
+    const int8 = int8Cores(gpu) && hidden % Q.ROTATED === 0 && a.ffn % Q.ROTATED === 0;
+    let blocks: Vec<Block> = []; let gates: Vec<Modulation> = [];
+    for (const i of range(0, layers)) {
+        const l = layerOf(named, `${p}blocks.${i}.`, true, a, gpu, int8);
+        blocks.push(l.block); gates.push(l.gate);
+    }
+    const pair = (name: string): Vec<Tensor> throws string => {
+        return [weightAt(named, `${name}.weight`, gpu, true), weightAt(named, `${name}.bias`, gpu, false)];
+    };
+    const f = head / 8; let inverse: Vec<f32> = [];
+    for (const k of range(0, f)) {
+        inverse.push(Math.roundF32(2.0 * Math.PI * Math.roundF32(1.0 / Math.roundF32(Math.pow(100.0, f64(k) / f64(f))))));
+    }
+    return {
+        arch: a, gpu: gpu, blocks: blocks, gates: gates, inverse: inverse,
+        modulation: pair("dwd_norm_out.linear"),
+        expand: pair(`${p}feature_expand`),
+        registers: weightAt(named, `${p}register_tokens`, gpu, false).reshape([REGISTER_TOKENS, hidden]),
+        norm: [weightAt(named, `${p}norm_out.weight`, gpu, false), weightAt(named, `${p}norm_out.bias`, gpu, false)],
+        rest: pair(`${p}proj_out`),
+        first: pair(`${p}first_frame_proj_out`)
+    };
+}
+/** The windows [lo, hi) of `size` along an axis of n positions, shifted back by `shift` and cut to the axis. */
+function spans(n: i64, shift: i64, size: i64): Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = [];
+    for (const i of range(0, (n + shift + size - 1) / size)) {
+        const lo = Math.maxI64(i * size - shift, 0); const hi = Math.minI64((i + 1) * size - shift, n);
+        if (hi > lo) { out.push([lo, hi]); }
+    }
+    return out;
+}
+/** The sequence of a layer over a clip of t x h x w tokens: a native block's GLOBALS rows, then its tokens in (t, y,
+ * x) order; `shifted`: an odd layer's windows. Rotary positions are a token's place in its window, in [-1, 1) (a global
+ * row turns by nothing); the sets are each window's tokens with the global rows of the blocks it spans, windows of one
+ * size together, then each block's rows for its global rows. */
+function PixelHead.layout(self: PixelHead, t: i64, h: i64, w: i64, shifted: bool): Sequence {
+    const plane = h * w; const s = shifted ? WINDOW / 2 : 0; const st = shifted ? TIME_SHIFT : 0;
+    const blocks = (t + NATIVE - 1) / NATIVE;
+    // Row of block b's first row, and of token (ti, y, x).
+    const start = (b: i64): i64 => Math.minI64(b * NATIVE, t) * plane + b * GLOBALS;
+    const row = (ti: i64, y: i64, x: i64): i64 => start(ti / NATIVE) + GLOBALS + (ti % NATIVE) * plane + y * w + x;
+    const at = (i: i64, o: i64, m: i64): f64 => Math.roundF32(2.0 * Math.roundF32((f64((i + o) % m) + 0.5) / f64(m)) - 1.0);
+    let p: Vec<f64> = [];
+    for (const b of range(0, blocks)) {
+        for (const _ of range(0, 3 * GLOBALS)) { p.push(0.0); }
+        for (const ti of range(b * NATIVE, Math.minI64((b + 1) * NATIVE, t))) {
+            for (const y of range(0, h)) {
+                for (const x of range(0, w)) { p.push(at(ti, st, NATIVE)); p.push(at(y, s, WINDOW)); p.push(at(x, s, WINDOW)); }
+            }
+        }
+    }
+    const total = start(blocks);
+    let seq = sequence(p, new Array(total).fill(0), self.inverse, self.gpu);
+    let bySize = new Map<string, RowSet>(); let sets: Vec<RowSet> = [];
+    for (const tw of spans(t, st, NATIVE)) {
+        let global: Vec<i64> = [];
+        for (const b of range(tw[0] / NATIVE, (tw[1] - 1) / NATIVE + 1)) {
+            for (const j of range(0, GLOBALS)) { global.push(start(b) + j); }
+        }
+        for (const ys of spans(h, s, WINDOW)) {
+            for (const xs of spans(w, s, WINDOW)) {
+                const queries = (tw[1] - tw[0]) * (ys[1] - ys[0]) * (xs[1] - xs[0]);
+                const key = `${queries} ${global.length}`;
+                let set = bySize.get(key) ?? { ids: [], size: queries + global.length, queries: queries };
+                for (const ti of range(tw[0], tw[1])) {
+                    for (const y of range(ys[0], ys[1])) { for (const x of range(xs[0], xs[1])) { set.ids.push(row(ti, y, x)); } }
+                }
+                for (const g of global) { set.ids.push(g); }
+                bySize.set(key, set);
+            }
+        }
+    }
+    for (const [_, set] of bySize) { sets.push(set); }
+    for (const b of range(0, blocks)) {
+        let ids: Vec<i64> = []; for (const r of range(start(b), start(b + 1))) { ids.push(r); }
+        sets.push({ ids: ids, size: ids.length, queries: GLOBALS });
+    }
+    seq.sets = sets;
+    return seq;
+}
+/** The pixels ([3, frames, 32 h, 32 w] RGB in [0, 1], f32 where the head runs) of the final hidden states `states`
+ * ([t h w, hidden of the transformer]: the video rows of a clip of t latent frames of h x w tokens, in (t, y, x) order)
+ * at the time embedding `time` ([1, its width]: the pass's, as the model's AdaLN takes it; `eps` the final norm's).
+ * Latent frames t give 4 t - 3 ceil(t / 5) pixel frames (17 a native block of 5). */
+export function PixelHead.pixels(self: PixelHead, states: Tensor, time: Tensor, t: i64, h: i64, w: i64, eps: f64): Tensor {
+    const a = self.arch;
+    assert(states.shape[0] === t * h * w);
+    const whole = Profile.begin("pixel head");
+    // Each step's own tensors end with it: a 10 s video's features, tokens and clips beside its pixels did not fit a
+    // 24 GB card.
+    let x = self.tokens(states, time, t, h, w, eps);
+    const even = self.layout(t, 2 * h, 2 * w, false); const odd = self.layout(t, 2 * h, 2 * w, true);
+    for (const i of range(0, a.layers)) { x = self.blocks[i].forward(a, x, self.gates[i], i % 2 === 0 ? even : odd); }
+    const out = unitOf(self.frames(x, t, 2 * h, 2 * w), self.gpu);
+    whole.end();
+    return out;
+}
+/** PixelHead.pixels' tokens of the decoder ([rows, hidden], PixelHead.layout's rows): the states after dwd_norm_out
+ * (a LayerNorm with no weights, times 1 + scale, plus shift, both a linear of SiLU of the time), each token's 2 x 2
+ * latent positions a token, a native block's global rows before them. */
+function PixelHead.tokens(self: PixelHead, states: Tensor, time: Tensor, t: i64, h: i64, w: i64, eps: f64): Tensor {
+    const a = self.arch; const wide = states.shape[1]; const gpu = self.gpu;
+    const on = (x: Tensor): Tensor => placedOn(x, gpu);
+    const type = gpu !== undefined ? TensorCore.BF16 : -1;
+    const m = affine(silu(on(time)), self.modulation[0], self.modulation[1], -1);
+    const normed = Rows.layerNorm(on(states), on(TensorCore.ones([wide])), on(TensorCore.zeros([wide])), eps)[0];
+    const features = TensorLazy.lazy(normed).mul(
+        TensorLazy.lazy(m.slice(1, 0, wide)).add(TensorLazy.lazy(on(TensorCore.full([1], 1.0))))
+    ).add(TensorLazy.lazy(m.slice(1, wide, 2 * wide))).eval();
+    const plane = 4 * h * w; const blocks = (t + NATIVE - 1) / NATIVE;
+    const global = TensorCore.concat([self.registers.cast(TensorCore.F32), on(TensorCore.zeros([1, a.hidden]))], 0);
+    let parts: Vec<Tensor> = [];
+    for (const b of range(0, blocks)) {
+        const f0 = b * NATIVE; const f1 = Math.minI64(f0 + NATIVE, t);
+        parts.push(global);
+        parts.push(
+            affine(features.rows(f0 * h * w, f1 * h * w), self.expand[0], self.expand[1], type)
+                .reshape([f1 - f0, h, w, 2, 2, a.hidden]).permute([0, 1, 3, 2, 4, 5]).reshape([(f1 - f0) * plane, a.hidden])
+        );
+    }
+    return TensorCore.concat(parts, 0);
+}
+/** The pixels (ImageNet units, [3, frames, 16 H, 16 W]) of the decoder's tokens x after its layers, t latent frames of
+ * H x W tokens: token (t, y, x) column (c, a, b, d) is pixel (c, 4 t + a, 16 y + b, 16 x + d); a block's first frame
+ * is one pixel frame. */
+function PixelHead.frames(self: PixelHead, x: Tensor, t: i64, H: i64, W: i64): Tensor {
+    const a = self.arch; const plane = H * W; const blocks = (t + NATIVE - 1) / NATIVE;
+    const type = self.gpu !== undefined ? TensorCore.BF16 : -1;
+    let clips: Vec<Tensor> = []; let at: i64 = 0;
+    for (const b of range(0, blocks)) {
+        const n = Math.minI64((b + 1) * NATIVE, t) - b * NATIVE;
+        const y = Rows.layerNorm(x.rows(at + GLOBALS, at + GLOBALS + n * plane), self.norm[0], self.norm[1], a.eps)[0];
+        clips.push(
+            affine(y.rows(0, plane), self.first[0], self.first[1], type)
+                .reshape([H, W, 3, 1, PATCH, PATCH]).permute([2, 3, 0, 4, 1, 5]).reshape([3, 1, PATCH * H, PATCH * W])
+        );
+        if (n > 1) {
+            clips.push(
+                affine(y.rows(plane, n * plane), self.rest[0], self.rest[1], type)
+                    .reshape([n - 1, H, W, 3, PATCH_T, PATCH, PATCH]).permute([3, 0, 4, 1, 5, 2, 6])
+                    .reshape([3, PATCH_T * (n - 1), PATCH * H, PATCH * W])
+            );
+        }
+        at += GLOBALS + n * plane;
+    }
+    return TensorCore.concat(clips, 1);
+}

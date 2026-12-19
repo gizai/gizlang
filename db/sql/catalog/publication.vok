@@ -1,0 +1,669 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Publications (CREATE | ALTER PUBLICATION): what each publishes and from which tables, the checks PostgreSQL makes when
+// they change, the replica identity an UPDATE or DELETE of a published table needs, and the rows of pg_publication_tables.
+// A publication is the catalog object "pg publication" (session.vok Conn.catalogObject keeps its owner and drops it).
+import {quoteIdentifier as quoted} from "vok/text";
+import {Value, Schema} from "@vok/model/value";
+import {Engine, Tx} from "../../core/engine.vok";
+import {DbError, sqlFailure} from "@vok/model/error";
+import {Statement} from "@vok/model/sql/ast";
+import {schemaOfName, bareName} from "@vok/model/sql/parse";
+import {lex, IDENT, OP, Token, userOperator} from "@vok/model/sql/lex";
+import {isAggregate} from "@vok/model/sql/aggnames";
+import {ownerIn, objectsIn, optionBool, bit} from "./acl.vok";
+import {namedOf} from "./keys.vok";
+
+/** A table of a publication: its column list (empty for all) and row filter ("" for none); `only` leaves out the
+ * tables that inherit from it. */
+type PubRel = { table: string; cols: Vec<string>; where: string; only: bool; };
+/** A publication: FOR ALL TABLES, the changes it publishes, publish_via_partition_root, its tables and schemas. */
+export type Publication = {
+    name: string;
+    all: bool;
+    insert: bool;
+    update: bool;
+    delete: bool;
+    truncate: bool;
+    root: bool;
+    tables: Vec<PubRel>;
+    schemas: Vec<string>;
+};
+/** A table or schema a statement names, resolved by the session: `kind` "t" or "s", `name` the stored table or schema
+ * name, and for a table its column list, row filter, ONLY and `problem`: why it cannot be published ("" when it can). */
+export type PubObject = { kind: string; name: string; cols: Vec<string>; where: string; only: bool; problem: string; };
+/** Who runs the statement: `roles` (empty for a superuser), whether the role may create in the database, and for OWNER
+ * TO whether the new owner is a superuser and may create in the database. */
+export type PubActor = { roles: Vec<string>; mayCreate: bool; ownerSuper: bool; ownerMayCreate: bool; };
+
+const KIND = "pg publication";
+/** Set once a publication was made: an UPDATE or DELETE checks publications only then (anyPublication). */
+const ANY = "publications";
+/** The catalog functions a PostgreSQL subscriber calls at its publisher, which PostgreSQL holds in C: here each is a
+ * function in SQL over the catalog (name, then its definition), made with a database's first publication
+ * (Conn.publication). The subscriber's own queries then run as it wrote them, as any query does. */
+export const SUBSCRIBER_FUNCTIONS: Vec<string> = [
+    "pg_get_publication_tables",
+    "CREATE FUNCTION pg_get_publication_tables(VARIADIC pubnames text[]) RETURNS TABLE(pubid oid, relid oid, attrs int2vector, qual pg_node_tree) LANGUAGE sql STABLE AS $f$ SELECT p.oid, c.oid, r.prattrs, r.prqual FROM pg_catalog.pg_publication p JOIN pg_catalog.pg_publication_tables t ON t.pubname = p.pubname JOIN pg_catalog.pg_namespace n ON n.nspname = t.schemaname JOIN pg_catalog.pg_class c ON c.relname = t.tablename AND c.relnamespace = n.oid LEFT JOIN pg_catalog.pg_publication_rel r ON r.prpubid = p.oid AND r.prrelid = c.oid WHERE p.pubname = ANY(pubnames) $f$",
+    "pg_get_replica_identity_index",
+    "CREATE FUNCTION pg_get_replica_identity_index(rel oid) RETURNS oid LANGUAGE sql STABLE AS $f$ SELECT x.indexrelid FROM pg_catalog.pg_index x WHERE x.indrelid = rel AND (x.indisreplident OR x.indisprimary) ORDER BY x.indisreplident DESC LIMIT 1 $f$"
+];
+/** Whether a publication may exist: before the first one, writes skip their checks. */
+export function anyPublication(e: Engine, tx: Tx): bool { return e.objectIn(tx, ANY, "any") !== undefined; }
+
+function newPublication(name: string): Publication {
+    return {
+        name: name,
+        all: false,
+        insert: true,
+        update: true,
+        delete: true,
+        truncate: true,
+        root: false,
+        tables: [],
+        schemas: []
+    };
+}
+/** TEXT on one line: a row filter may hold line ends (in a string too), and a line is one entry of the stored text. */
+function oneLine(text: string): string { return text.replaceAll("\\", "\\\\").replaceAll("\n", "\\n"); }
+/** The text oneLine wrote. */
+function manyLines(line: string): string {
+    if (!line.includes("\\")) { return line; }
+    let out = ""; const d = utf8(line); let from: i64 = 0; let i: i64 = 0;
+    while (i + 1 < d.length) {
+        if (d[i] !== 92u) { i += 1; continue; }
+        out += line.byteSlice(from, i) + (d[i + 1] === 110u ? "\n" : "\\");
+        i += 2; from = i;
+    }
+    return out + line.byteSlice(from, d.length);
+}
+/** The publication `name` as text `text` keeps it. Text of an older form (the statement's source) is a publication
+ * of all changes with no tables. */
+function publicationOf(name: string, text: string): Publication {
+    let p = new Publication(name);
+    const lines = text.split("\n");
+    if (!lines[0].startsWith("a=")) { return p; }
+    for (const kv of lines[0].split(" ")) {
+        const on = kv.endsWith("=1");
+        if (kv.startsWith("a=")) {
+            p.all = on;
+        } else if (kv.startsWith("i=")) {
+            p.insert = on;
+        } else if (kv.startsWith("u=")) {
+            p.update = on;
+        }
+        else if (kv.startsWith("d=")) {
+            p.delete = on;
+        } else if (kv.startsWith("t=")) {
+            p.truncate = on;
+        } else if (kv.startsWith("r=")) {
+            p.root = on;
+        }
+    }
+    for (const i of range(1, lines.length)) {
+        const f = lines[i].split("\u0001");
+        if (f[0] === "s" && f.length > 1) { p.schemas.push(f[1]); }
+        if (f[0] === "t" && f.length > 4) {
+            let cols: Vec<string> = [];
+            if (f[2] !== "") { cols = f[2].split(","); }
+            p.tables.push({ table: f[1], cols: cols, where: manyLines(f[3]), only: f[4] === "only" });
+        }
+    }
+    return p;
+}
+function publicationText(p: Publication): string {
+    let out = `a=${bit(p.all)} i=${bit(p.insert)} u=${bit(p.update)} d=${bit(p.delete)} t=${bit(p.truncate)} r=${bit(p.root)}`;
+    for (const s of p.schemas) { out += `\ns\u0001${s}`; }
+    for (const t of p.tables) {
+        out += `\nt\u0001${t.table}\u0001${t.cols.join(",")}\u0001${oneLine(t.where)}\u0001${(t.only ? "only" : "")}`;
+    }
+    return out;
+}
+/** Every publication a transaction sees. */
+export function publicationsIn(e: Engine, tx: Tx): Vec<Publication> {
+    return objectsIn(e, tx, KIND, (n, text): Publication => publicationOf(n, text));
+}
+/** Whether a statement changes what a publication publishes (CREATE, or ALTER but RENAME and OWNER TO). */
+export function publicationChange(s: Statement): bool {
+    return s.what === "publication"
+        && (s.action === "create" || (s.action === "alter" && s.options !== "rename" && s.options !== ""));
+}
+
+/** A stored table name as PostgreSQL names a relation in a message: with its schema. */
+function qualifiedName(t: string): string { return `${schemaOfName(t, "public")}.${bareName(t)}`; }
+/** WITH (publish = '...', publish_via_partition_root = b): `text` as Parser.publication keeps it. */
+function applyOptions(p: mut Publication, text: string): bool throws DbError {
+    if (text === "") { return true; }
+    let seen = new Map<string, bool>();
+    for (const kv of text.split("\u0001")) {
+        const at = kv.byteIndexOf("\u0002");
+        if (at < 0) { continue; }
+        const key = kv.byteSlice(0, at);
+        const value = kv.byteSlice(at + 1, kv.byteLength);
+        if (key !== "publish" && key !== "publish_via_partition_root") {
+            return sqlFailure("42601", `unrecognized publication parameter: ${quoted(key)}`);
+        }
+        if (seen.has(key)) { return sqlFailure("42601", "conflicting or redundant options"); }
+        seen.set(key, true);
+        if (key === "publish") {
+            p.insert = false; p.update = false; p.delete = false; p.truncate = false;
+            for (const part of value.split(",")) {
+                const w = part.trim().toLowerCase();
+                if (w === "insert") {
+                    p.insert = true;
+                } else if (w === "update") {
+                    p.update = true;
+                } else if (w === "delete") {
+                    p.delete = true;
+                } else if (w === "truncate") {
+                    p.truncate = true;
+                }
+                else if (w !== "") {
+                    return sqlFailure("42601", `unrecognized value for publication option "publish": ${quoted(w)}`);
+                }
+            }
+            continue;
+        }
+        // No value means true (defGetBoolean).
+        const b = value.trim() === "" ? 1 : optionBool(value);
+        if (b < 0) { return sqlFailure("42601", `${key} requires a Boolean value`); }
+        p.root = b === 1;
+    }
+    return true;
+}
+function partitioned(e: Engine, tx: Tx, t: string): bool {
+    return (e.objectIn(tx, "partkey", t) !== undefined) && (e.objectIn(tx, "partkey", t) ?? "") !== "";
+}
+function isPartition(e: Engine, tx: Tx, t: string): bool { return (e.objectIn(tx, "partbound", t) ?? "") !== ""; }
+/** The tables `t` inherits from or is a partition of, nearest first, each once. */
+function ancestors(e: Engine, tx: Tx, t: string): Vec<string> {
+    let out: Vec<string> = []; let at: i64 = 0; let level = [t];
+    while (at < level.length && out.length < 64) {
+        for (const p of (e.objectIn(tx, "parents", level[at]) ?? "").split("\n")) {
+            if (p !== "" && p !== t && !out.includes(p)) { out.push(p); level.push(p); }
+        }
+        at += 1;
+    }
+    return out;
+}
+/** The tables below `t` that hold rows: its partitions' leaves (a table that is not partitioned is its own leaf). */
+function leaves(e: Engine, tx: Tx, t: string): Vec<string> {
+    if (!partitioned(e, tx, t)) { return [t]; }
+    let out: Vec<string> = [];
+    for (const c of (e.objectIn(tx, "children", t) ?? "").split("\n")) {
+        if (c !== "" && e.schemaIn(tx, c) !== undefined) { for (const l of leaves(e, tx, c)) { out.push(l); } }
+    }
+    return out;
+}
+function entryOf(p: Publication, t: string): i64 {
+    for (const i of range(0, p.tables.length)) { if (p.tables[i].table === t) { return i; } }
+    return -1;
+}
+/** Whether publication `p` publishes the changes of table `t`: all tables, `t` or a table above it, or the schema of one. */
+export function publishes(e: Engine, tx: Tx, p: Publication, t: string): bool {
+    if (p.all) { return true; }
+    if (entryOf(p, t) >= 0 || p.schemas.includes(schemaOfName(t, "public"))) { return true; }
+    for (const a of ancestors(e, tx, t)) {
+        const i = entryOf(p, a);
+        if (i >= 0 && (!p.tables[i].only || isPartition(e, tx, t))) { return true; }
+        if (p.schemas.includes(schemaOfName(a, "public"))) { return true; }
+    }
+    return false;
+}
+/** The entry of `p` whose column list and row filter apply to `t`: with publish_via_partition_root that of the topmost
+ * table above a partition that `p` names, else that of `t` itself. */
+function applying(e: Engine, tx: Tx, p: Publication, t: string): Option<PubRel> {
+    if (p.root && isPartition(e, tx, t)) {
+        const up = ancestors(e, tx, t); let at = up.length - 1;
+        while (at >= 0) { const i = entryOf(p, up[at]); if (i >= 0) { return p.tables[i]; } at -= 1; }
+    }
+    const i = entryOf(p, t); if (i >= 0) { return p.tables[i]; }
+    return undefined;
+}
+/** The lower-case names a row filter reads (identifiers not called as functions). */
+function filterNames(w: string): Vec<string> {
+    let out: Vec<string> = [];
+    let toks: Vec<Token> = [];
+    try { toks = lex(w); } catch (m) { return out; }
+    for (const i of range(0, toks.length)) {
+        if (
+            toks[i].kind === IDENT
+                && !(i + 1 < toks.length && toks[i + 1].kind === OP && toks[i + 1].text === "(")
+        ) {
+            out.push(toks[i].text.toLowerCase());
+        }
+    }
+    return out;
+}
+const VOLATILE = "|random|random_normal|setseed|now|nextval|currval|lastval|setval|clock_timestamp|statement_timestamp|transaction_timestamp|timeofday|gen_random_uuid|uuid_generate_v4|txid_current|pg_backend_pid|current_setting|set_config|to_char|to_timestamp|age|pg_sleep|";
+/** The error PostgreSQL gives a row filter `w` the binder takes: an aggregate (42803), or a part that is not a built-in
+ * immutable one (0A000): a function in `user` or not immutable, a user operator or collation, a subquery, or a name in
+ * `bad` (a system column, a column of a user type). Empty when there is none. */
+export function filterFault(w: string, user: Map<string, bool>, bad: Vec<string>): bool throws DbError {
+    const invalid = "invalid publication WHERE expression";
+    let toks: Vec<Token> = [];
+    try { toks = lex(w); } catch (m) { return true; }
+    for (const i of range(0, toks.length)) {
+        const t = toks[i]; const low = t.text.toLowerCase();
+        if (t.kind === OP && userOperator(t.text)) { return sqlFailure("0A000", invalid); }
+        if (t.kind !== IDENT) { continue; }
+        const call = i + 1 < toks.length && toks[i + 1].kind === OP && toks[i + 1].text === "(";
+        if (call && isAggregate(low)) {
+            return sqlFailure("42803", "aggregate functions are not allowed in WHERE");
+        }
+        if (call && (VOLATILE.includes(`|${low}|`) || user.has(low))) { return sqlFailure("0A000", invalid); }
+        if (low === "select" || (!call && bad.includes(low))) { return sqlFailure("0A000", invalid); }
+        if (low === "collate" && i + 1 < toks.length) {
+            const c = toks[i + 1].text.toLowerCase();
+            if (c !== "c" && c !== "posix" && c !== "default" && c !== "ucs_basic") {
+                return sqlFailure("0A000", invalid);
+            }
+        }
+    }
+    return true;
+}
+const SYSTEM_SCHEMAS = "|pg_catalog|information_schema|pg_toast|";
+/** Checks the tables and schemas of `objects` for publication `p` and adds them (`replace`: SET, in place of its own). */
+function addObjects(
+    e: Engine, tx: Tx, p: mut Publication, objects: Vec<PubObject>, replace: bool
+): bool throws DbError {
+    let tables: Vec<PubRel> = []; let schemas: Vec<string> = [];
+    if (!replace) { tables = p.tables; schemas = p.schemas; }
+    for (const o of objects) {
+        if (o.kind === "s") {
+            if (SYSTEM_SCHEMAS.includes(`|${o.name}|`)) {
+                return sqlFailure("22023", `cannot add schema ${quoted(o.name)} to publication`);
+            }
+            if (schemas.includes(o.name)) {
+                if (!replace && p.schemas.includes(o.name)) {
+                    return sqlFailure(
+                        "42710", `schema ${quoted(o.name)} is already member of publication ${quoted(p.name)}`
+                    );
+                }
+                continue;
+            }
+            schemas.push(o.name); continue;
+        }
+        if (o.problem !== "") {
+            return sqlFailure("22023", `cannot add relation ${quoted(bareName(o.name))} to publication`);
+        }
+        if (!p.root && partitioned(e, tx, o.name)) {
+            if (o.where !== "") {
+                return sqlFailure(
+                    "22023", `cannot use publication WHERE clause for relation ${quoted(bareName(o.name))}`
+                );
+            }
+            if (o.cols.length > 0) {
+                return sqlFailure(
+                    "22023",
+                    `cannot use column list for relation ${quoted(qualifiedName(o.name))} in publication ${quoted(p.name)}`
+                );
+            }
+        }
+        let i: i64 = -1; for (const k of range(0, tables.length)) { if (tables[k].table === o.name) { i = k; } }
+        if (i >= 0) {
+            if (!replace && entryOf(p, o.name) >= 0) {
+                return sqlFailure(
+                    "42710", `relation ${quoted(bareName(o.name))} is already member of publication ${quoted(p.name)}`
+                );
+            }
+            if (tables[i].where !== "" || o.where !== "") {
+                return sqlFailure(
+                    "42710", `conflicting or redundant WHERE clauses for table ${quoted(bareName(o.name))}`
+                );
+            }
+            if (tables[i].cols.length > 0 || o.cols.length > 0) {
+                return sqlFailure(
+                    "42710", `conflicting or redundant column lists for table ${quoted(bareName(o.name))}`
+                );
+            }
+            continue;
+        }
+        tables.push({ table: o.name, cols: o.cols, where: o.where, only: o.only });
+    }
+    // A column list and a schema do not go together in one publication.
+    if (schemas.length > 0) {
+        for (const t of tables) {
+            if (t.cols.length === 0) { continue; }
+            let named = false; for (const o of objects) { if (o.kind === "t" && o.name === t.table) { named = true; } }
+            if (named || replace) {
+                return sqlFailure(
+                    "22023",
+                    `cannot use column list for relation ${quoted(qualifiedName(t.table))} in publication ${quoted(p.name)}`
+                );
+            }
+            return sqlFailure("22023", `cannot add schema to publication ${quoted(p.name)}`);
+        }
+    }
+    p.tables = tables; p.schemas = schemas;
+    return true;
+}
+/** CREATE or ALTER PUBLICATION (publicationChange) with the tables and schemas it names resolved (`objects`). Checks
+ * all before it changes anything; `apply` false checks only. */
+export function publicationStatement(
+    e: Engine, tx: mut Tx, s: Statement, objects: Vec<PubObject>, who: PubActor, apply: bool
+): bool throws DbError {
+    const superuser = who.roles.length === 0;
+    let schemas = false; for (const o of objects) { if (o.kind === "s") { schemas = true; } }
+    let p = new Publication(s.name);
+    if (s.action === "create") {
+        if (!who.mayCreate) { return sqlFailure("42501", "permission denied for database"); }
+        if (e.objectIn(tx, KIND, s.name) !== undefined) {
+            if (s.ifNotExists) { return true; }
+            return sqlFailure("42710", `publication ${quoted(s.name)} already exists`);
+        }
+        applyOptions(p, s.text);
+        if (s.method === "all") {
+            if (!superuser) { return sqlFailure("42501", "must be superuser to create FOR ALL TABLES publication"); }
+            p.all = true;
+        }
+        if (schemas && !superuser) {
+            return sqlFailure("42501", "must be superuser to create FOR TABLES IN SCHEMA publication");
+        }
+        addObjects(e, tx, p, objects, false);
+    } else {
+        const text2 = e.objectIn(tx, KIND, s.name);
+        if (text2 !== undefined) {
+            p = publicationOf(s.name, text2);
+        } else {
+            return sqlFailure("42704", `publication ${quoted(s.name)} does not exist`);
+        }
+        const owner = ownerIn(e, tx, KIND, s.name);
+        if (!superuser && owner !== "" && !who.roles.includes(owner)) {
+            return sqlFailure("42501", `must be owner of publication ${s.name}`);
+        }
+        if (s.options === "with") {
+            const wasRoot = p.root;
+            applyOptions(p, s.text);
+            // A partitioned table with a row filter or column list is published only through its root.
+            if (wasRoot && !p.root) {
+                for (const t of p.tables) {
+                    if ((t.where !== "" || t.cols.length > 0) && partitioned(e, tx, t.table)) {
+                        return sqlFailure(
+                            "22023",
+                            `cannot set parameter "publish_via_partition_root" to false for publication ${quoted(p.name)}`
+                        );
+                    }
+                }
+            }
+        } else if (s.options === "owner") {
+            if (superuser) { return true; }
+            if (p.all || p.schemas.length > 0) {
+                if (!who.ownerSuper) {
+                    return sqlFailure("42501", `permission denied to change owner of publication ${quoted(p.name)}`);
+                }
+            }
+            else if (!who.ownerMayCreate) { return sqlFailure("42501", "permission denied for database"); }
+            return true;
+        } else {
+            if (p.all) { return sqlFailure("55000", `publication ${quoted(p.name)} is defined as FOR ALL TABLES`); }
+            if (schemas && !superuser) { return sqlFailure("42501", "must be superuser to add or set schemas"); }
+            if (s.options === "drop") {
+                for (const o of objects) {
+                    if (o.kind === "s") {
+                        if (!p.schemas.includes(o.name)) {
+                            return sqlFailure(
+                                "42704", `tables from schema ${quoted(o.name)} are not part of the publication`
+                            );
+                        }
+                        let kept: Vec<string> = [];
+                        for (const n of p.schemas) { if (n !== o.name) { kept.push(n); } }
+                        p.schemas = kept;
+                        continue;
+                    }
+                    if (o.where !== "") {
+                        return sqlFailure(
+                            "42601", "cannot use a WHERE clause when removing a table from a publication"
+                        );
+                    }
+                    if (o.cols.length > 0) {
+                        return sqlFailure("42601", "column list must not be specified in ALTER PUBLICATION ... DROP");
+                    }
+                    if (entryOf(p, o.name) < 0) {
+                        return sqlFailure(
+                            "42704", `relation ${quoted(bareName(o.name))} is not part of the publication`
+                        );
+                    }
+                    let kept: Vec<PubRel> = [];
+                    for (const t of p.tables) { if (t.table !== o.name) { kept.push(t); } }
+                    p.tables = kept;
+                }
+            } else { addObjects(e, tx, p, objects, s.options === "set"); }
+        }
+    }
+    if (apply) {
+        e.setObject(tx, KIND, s.name, publicationText(p));
+        if (s.action === "create") { e.setObject(tx, ANY, "any", "1"); }
+    }
+    return true;
+}
+/** The columns of the index behind the replica identity of `t` ("" DEFAULT, "f" FULL, "n" NOTHING, "i\u0001index"):
+ * the primary key's or the index's names; none when no index backs it (FULL, NOTHING, DEFAULT without a key). */
+function identityColumns(t: Schema, ident: string): Option<Vec<string>> {
+    let out: Vec<string> = [];
+    if (ident === "") {
+        if (t.keys.length === 0 || t.columns[t.keys[0]].declared === "ROWID") { return undefined; }
+        for (const k of t.keys) { out.push(t.columns[k].name.toLowerCase()); }
+        return out;
+    }
+    if (ident.startsWith("i\u0001")) {
+        const name = ident.byteSlice(2, ident.byteLength);
+        for (const ix of t.indexes) {
+            if (ix.name === name) {
+                for (const c of ix.columns) { out.push(t.columns[c].name.toLowerCase()); }
+                return out;
+            }
+        }
+    }
+    return undefined;
+}
+/** Ok when an UPDATE or DELETE (`op`) of table `t` may run: each publication of it that publishes updates or deletes
+ * has a row filter and column list its replica identity covers (42P10), and the table has a replica identity when
+ * one publishes them (55000). A partitioned table holds no rows: its partitions are checked. */
+export function replicaCheck(e: Engine, tx: Tx, t: string, op: string): bool throws DbError {
+    if (!anyPublication(e, tx)) { return true; }
+    if (partitioned(e, tx, t)) { return true; }
+    let schema: Schema = { name: t, columns: [], keys: [], indexes: [] };
+    const x = e.schemaIn(tx, t);
+    if (x !== undefined) { schema = x; } else { return true; }
+    const ident = e.objectIn(tx, "replident", t) ?? "";
+    let indexed = false; let idCols: Vec<string> = [];
+    const c2 = identityColumns(schema, ident);
+    if (c2 !== undefined) { indexed = true; idCols = c2; }
+    let cols: Vec<string> = []; for (const c of schema.columns) { cols.push(c.name.toLowerCase()); }
+    let updates = false;
+    let deletes = false;
+    let rfUpdate = true;
+    let rfDelete = true;
+    let colsUpdate = true;
+    let colsDelete = true;
+    for (const p of publicationsIn(e, tx)) {
+        if (!publishes(e, tx, p, t)) { continue; }
+        if (p.update) { updates = true; } if (p.delete) { deletes = true; }
+        if ((!p.update && !p.delete) || p.all) { continue; }
+        const r = applying(e, tx, p, t);
+        if (r !== undefined) {
+            if (r.where !== "" && ident !== "f") {
+                for (const n of filterNames(r.where)) {
+                    if (cols.includes(n) && !idCols.includes(n)) {
+                        if (p.update) { rfUpdate = false; }
+                        if (p.delete) { rfDelete = false; }
+                    }
+                }
+            }
+            if (r.cols.length > 0) {
+                let covered = ident !== "f";
+                for (const c of idCols) { if (!r.cols.includes(c)) { covered = false; } }
+                if (!covered) { if (p.update) { colsUpdate = false; } if (p.delete) { colsDelete = false; } }
+            }
+        }
+    }
+    const shown = quoted(bareName(t));
+    if (op === "update" && (!rfUpdate || !colsUpdate)) { return sqlFailure("42P10", `cannot update table ${shown}`); }
+    if (op === "delete" && (!rfDelete || !colsDelete)) {
+        return sqlFailure("42P10", `cannot delete from table ${shown}`);
+    }
+    if (indexed || ident === "f") { return true; }
+    if (op === "update" && updates) {
+        return sqlFailure(
+            "55000", `cannot update table ${shown} because it does not have a replica identity and publishes updates`
+        );
+    }
+    if (op === "delete" && deletes) {
+        return sqlFailure(
+            "55000",
+            `cannot delete from table ${shown} because it does not have a replica identity and publishes deletes`
+        );
+    }
+    return true;
+}
+/** Ok when no publication's column list of table `t` names column `c` (2BP01 for DROP COLUMN without CASCADE). */
+export function columnPublished(e: Engine, tx: Tx, t: string, c: string): bool throws DbError {
+    for (const p of publicationsIn(e, tx)) {
+        const i = entryOf(p, t);
+        if (i >= 0 && p.tables[i].cols.includes(c.toLowerCase())) {
+            return sqlFailure(
+                "2BP01", `cannot drop column ${c} of table ${bareName(t)} because other objects depend on it`
+            );
+        }
+    }
+    return true;
+}
+/** Removes dropped table `t` from the publications that name it. */
+export function forgetPublished(e: Engine, tx: mut Tx, t: string): void {
+    for (const p0 of publicationsIn(e, tx)) {
+        if (entryOf(p0, t) < 0) { continue; }
+        let p = p0;
+        let kept: Vec<PubRel> = [];
+        for (const r of p.tables) { if (r.table !== t) { kept.push(r); } }
+        p.tables = kept;
+        e.setObject(tx, KIND, p.name, publicationText(p));
+    }
+}
+/** The rows of pg_publication_tables (pubname, schemaname, tablename, attnames, rowfilter): each publication's tables,
+ * a partitioned table as its leaves unless it publishes through the root, where a partition with a published table
+ * above it is left out. */
+export function publishedTables(e: Engine, tx: Tx, pubs: Vec<Publication>): Vec<Vec<Value>> {
+    let rows: Vec<Vec<Value>> = [];
+    let all: Vec<string> = []; let shapes = new Map<string, Schema>();
+    for (const s of e.schemasIn(tx)) {
+        if (!s.name.startsWith("pg_temp_") && !s.name.startsWith("pg_")) { all.push(s.name); shapes.set(s.name, s); }
+    }
+    for (const p of pubs) {
+        let named: Vec<string> = [];
+        for (const t of all) {
+            const direct = p.all || entryOf(p, t) >= 0 || p.schemas.includes(schemaOfName(t, "public"));
+            if (direct && !named.includes(t)) { named.push(t); }
+        }
+        let shown: Vec<string> = [];
+        for (const t of named) {
+            if (p.root) {
+                let above = false;
+                for (const a of ancestors(e, tx, t)) {
+                    if (named.includes(a) && isPartition(e, tx, t)) { above = true; }
+                }
+                if (p.all && isPartition(e, tx, t)) { above = true; }
+                if (!above && !shown.includes(t)) { shown.push(t); }
+            } else { for (const l of leaves(e, tx, t)) { if (!shown.includes(l)) { shown.push(l); } } }
+        }
+        for (const t of shown) {
+            let cols: Vec<string> = [];
+            const x = shapes.get(t);
+            if (x !== undefined) { cols = sentColumns(e, tx, x); }
+            let filter: Value = { kind: "null" };
+            const r = applying(e, tx, p, t);
+            if (r !== undefined) {
+                if (r.cols.length > 0) { cols = r.cols; }
+                if (r.where !== "") { filter = { kind: "text", v: r.where }; }
+            }
+            rows.push(
+                [
+                    { kind: "text", v: p.name },
+                    { kind: "text", v: schemaOfName(t, "public") },
+                    { kind: "text", v: bareName(t) },
+                    { kind: "text", v: `{${cols.join(",")}}` },
+                    filter
+                ]
+            );
+        }
+    }
+    return rows;
+}
+/** Whether `roles` (empty for a superuser) may create in the database: one of them was granted CREATE on it. */
+export function mayCreateIn(e: Engine, tx: Tx, roles: Vec<string>): bool {
+    if (roles.length === 0) { return true; }
+    const granted = (e.objectIn(tx, "database create", "current") ?? "").split(",");
+    for (const r of roles) { if (granted.includes(r)) { return true; } }
+    return false;
+}
+/** The columns of table `t` a publication sends by default: all but its generated ones. */
+function sentColumns(e: Engine, tx: Tx, t: Schema): Vec<string> {
+    let generated: Vec<string> = [];
+    for (const n of namedOf(e.objectIn(tx, "constraint", t.name) ?? "")) {
+        if (n.kind === "g") { generated.push(n.arg); }
+    }
+    let out: Vec<string> = [];
+    for (const c of t.columns) {
+        const n = c.name.toLowerCase();
+        if (c.declared !== "ROWID" && !generated.includes(n)) { out.push(n); }
+    }
+    return out;
+}
+/** How a change goes out: `as` the table it is published as (the topmost table above a partition that a publication
+ * with publish_via_partition_root names, else the table itself), `cols` the columns sent (empty for all) and
+ * `filters` the row filters, of which one must hold (empty: every row goes). */
+export type Published = { as: string; cols: Vec<string>; filters: Vec<string>; };
+/** How the publications `pubs` publish a change `op` ("insert", "update", "delete" or "truncate") of table `t`; none
+ * when no one of them does. Publications that name different column lists send the columns any of them lists. */
+export function publishedAs(e: Engine, tx: Tx, pubs: Vec<Publication>, t: string, op: string): Option<Published> {
+    let out: Published = { as: t, cols: [], filters: [] };
+    let found = false; let every = false; let unfiltered = false;
+    for (const p of pubs) {
+        const does = op === "insert" ? p.insert : op === "update" ? p.update : op === "delete" ? p.delete : p.truncate;
+        if (!does || !publishes(e, tx, p, t)) { continue; }
+        found = true;
+        if (p.root && isPartition(e, tx, t)) {
+            const up = ancestors(e, tx, t); let at = up.length - 1;
+            while (at >= 0) {
+                if (p.all || entryOf(p, up[at]) >= 0 || p.schemas.includes(schemaOfName(up[at], "public"))) {
+                    out.as = up[at]; break;
+                }
+                at -= 1;
+            }
+        }
+        const r = applying(e, tx, p, t);
+        if (r !== undefined) {
+            if (r.cols.length === 0) { every = true; }
+            for (const c of r.cols) { if (!out.cols.includes(c)) { out.cols.push(c); } }
+            if (r.where === "") { unfiltered = true; } else { out.filters.push(r.where); }
+        } else { every = true; unfiltered = true; }
+    }
+    if (!found) { return undefined; }
+    if (every) { out.cols = []; }
+    if (unfiltered) { out.filters = []; }
+    return out;
+}
+/** The replica identity of table `t` as pg_class.relreplident names it ("d" default, "n" nothing, "f" full, "i" an
+ * index) and its columns in lower case: every column for "f", none when an UPDATE or DELETE has no identity. */
+export type Identity = { kind: string; cols: Vec<string>; };
+export function replicaIdentity(e: Engine, tx: Tx, t: Schema): Identity {
+    const ident = e.objectIn(tx, "replident", t.name) ?? "";
+    if (ident === "f") {
+        let all: Vec<string> = []; for (const c of t.columns) { all.push(c.name.toLowerCase()); }
+        return { kind: "f", cols: all };
+    }
+    const cols = identityColumns(t, ident);
+    let kind = "d"; if (ident === "n") { kind = "n"; } else if (ident.startsWith("i\u0001")) { kind = "i"; }
+    if (cols === undefined) { return { kind: kind, cols: [] }; } else { return { kind: kind, cols: cols }; }
+}
+/** The publications named `names`, in that order; a name that is none is in `missing`. */
+export function publicationsNamed(e: Engine, tx: Tx, names: Vec<string>, missing: mut Vec<string>): Vec<Publication> {
+    let out: Vec<Publication> = []; const all = publicationsIn(e, tx);
+    for (const n of names) {
+        let found = false;
+        for (const p of all) { if (p.name === n) { out.push(p); found = true; } }
+        if (!found) { missing.push(n); }
+    }
+    return out;
+}

@@ -1,0 +1,950 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/stack: a model's weights in the order of their use (its blocks), placed by the memory of the card and of
+// the host. Every model whose blocks run in order holds them in a Stack; none places its own.
+//
+// A group (a block's tensors) is on the GPU (resident) or on the host (staged). A staged group copies to one of two
+// slots on the GPU by DMA while the groups before it compute, so a pass waits for a copy only where the bus is slower
+// than the kernels. The placement follows from numbers read when they matter and never set by hand:
+//   - the card's free memory now (Gpu.room: other processes' share is theirs);
+//   - `spare`, the bytes the work beside the weights needs (a request's rows, a decoder's tiles): Stack.room sets it;
+//   - each group's GPU time and the rate a staged group reaches the card (its file's read and the bus), measured in
+//     the passes (Stack.timed).
+// The groups that stay are spread evenly over the order (group j stays where (j + 1) count / n steps up), so each
+// copy has the compute of the groups between two staged ones to finish in; once the times are known, a staying group
+// moves where a pass waits less (chosen). A staged group comes back, to a buffer of its own, on the first pass that
+// finds room for it beside the spare (after a large request, or once another part of the model left the card).
+//
+// The models of one process share a card: each stack is a giver of the card (Gpu.reclaim), so a request of another
+// model that lacks room takes its groups first, and they come back in its own next pass; what is left of a model then
+// leaves the card whole (vokhw/gpu Paging). A model of several stacks that run in turn (a pipeline's stages;
+// Stack.after) is the same within itself: the stack that a request runs (Stack.fit) has the card, and the model's
+// other stacks make way for its groups before any other model does.
+//
+// A staged group's host copy is a file of the machine's weights folder (VOK_CACHE/weights), mapped read-only: the
+// page cache holds it, every process of the machine that stages the same bytes maps the same file (two GPUs, two
+// models of one card and the next start take one copy), and the kernel may drop its pages and read them again from
+// NVMe. A file is taken only when its bytes are the group's. Page-locked memory is only the two host slots of a stack's
+// copies: a group goes from its file to a host slot on the CPU while the GPU runs the group before, then by DMA.
+//
+// A group that a model makes from a source (Stack.make) is made once: a later load of the same source by the same
+// program that stages the group again takes its file as it is, with no read of the source and no work on the GPU
+// (the list of a stack's files: kept). On a card that holds a third of a model, two thirds of each load go.
+//
+// Nothing here changes a value: a model's output is the same on every card that runs it. What changes is the time.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import {parseI64, hexEncode} from "vok/text";
+import {sha256} from "vok/crypto";
+import {Gpu, Buffer, Pinned, FileMap, Measures, Measuring, measuredBy} from "@vok/hw/gpu";
+import * as Cache from "./cache.vok";
+import * as Store from "./store.vok";
+import * as TensorCore from "../tensor/core.vok";
+import {Tensor} from "../tensor/core.vok";
+
+/** The start of the error of a request that does not fit the GPU beside its model now (a smaller request would, or
+ * the same one where more memory is free). */
+export const TOO_LARGE = "too large for this GPU";
+/** The start of the error of a request whose input the model cannot use (a video with no face, a picture with no
+ * alpha): the rest of the error tells the person what to give instead. */
+export const UNUSABLE = "unusable input: ";
+/** Tensors on the host, `bytes` of them: in a mapped file (`file`), and page-locked (`host`): the file's pages locked in
+ * place where the host has room for them (stage), else memory of their own where there is no file (unified memory, or
+ * none could be written); each tensor's place there. */
+export type Staged = { host: Option<Pinned>; file: Option<FileMap>; bytes: i64; parts: Vec<Part>; path: string; };
+/** A staged tensor: its shape, type, and bytes from `at`; a host tensor (`at` -1) stays as `host`. */
+export type Part = { shape: Vec<i64>; dtype: i64; at: i64; size: i64; host: Tensor; };
+/** The bytes of the staged copy of ts (Staged.bytes) without making it. */
+export function stagedBytes(ts: Vec<Tensor>): i64 {
+    let at: i64 = 0;
+    for (const t of ts) { if (!t.isHost()) { at += (t.deviceBuffer().bytes + 255) / 256 * 256; } }
+    return at;
+}
+/** The machine's weights folder ("" where there is none), kept by the store (@vok/ai/parts/store): a process that starts
+ * has its files counted, and those no process maps go first when the budget is short. */
+const weights = Memory.create(weightsFolder());
+function weightsFolder(): string {
+    const folder = Store.folder(Store.WEIGHTS);
+    if (folder !== "") { Store.sweep(); }
+    return folder;
+}
+function noPinned(): Vec<Pinned> { const none: Vec<Pinned> = []; return none; }
+/** `bytes` of page-locked memory in `cell`: the one it holds, or a larger one in its place. */
+function pinnedOf(cell: Ref<Vec<Pinned>>, g: Gpu, bytes: i64): Pinned {
+    const held = Memory.load(cell);
+    if (held.length > 0 && held[0].bytes >= bytes) { return held[0]; }
+    Memory.store(cell, noPinned());
+    const p = g.pinned(bytes); Memory.store(cell, [p]);
+    return p;
+}
+/** Tensors ts on the host (Staged): the GPU ones copied, the host ones kept. With a weights folder and a `key` (the
+ * group's stack and place) the copy goes through `by`, a host slot of the stack (Slots.hosts), to the folder's file
+ * `KEY-BYTES-N` whose bytes are the group's, else a new one; without them (or where no file can be written) it is
+ * page-locked memory of its own. */
+function stage(g: Gpu, ts: Vec<Tensor>, key: string, by: Ref<Vec<Pinned>>): Staged {
+    let parts: Vec<Part> = []; let at: i64 = 0;
+    for (const t of ts) {
+        if (t.isHost()) { parts.push({ shape: t.shape, dtype: TensorCore.F32, at: -1, size: 0, host: t }); continue; }
+        const size = t.deviceBuffer().bytes;
+        parts.push({ shape: t.shape, dtype: t.dtype(), at: at, size: size, host: TensorCore.zeros([0]) });
+        at += (size + 255) / 256 * 256;
+    }
+    const bytes = Math.maxI64(at, 1);
+    const folder = Memory.load(weights);
+    const filing = folder !== "" && key !== "" && !g.unified() && g.canMap();
+    // A copy from the slot may still run.
+    if (filing) { g.copiesDone(); }
+    const host = filing ? pinnedOf(by, g, bytes) : g.pinned(bytes);
+    for (const i of range(0, ts.length)) {
+        if (parts[i].at >= 0) { g.readInto(ts[i].deviceBuffer(), host, parts[i].at); }
+    }
+    if (!filing) {
+        const some: Option<Pinned> = host; const noFile: Option<FileMap> = undefined;
+        return { host: some, file: noFile, bytes: at, parts: parts, path: "" };
+    }
+    const file = filed(g, `${folder}/${named(key)}-${bytes}`, host, bytes);
+    if (file === undefined) { return stage(g, ts, "", by); }
+    // A pass copies a locked file by DMA from the page cache (no read on the CPU before each copy: 8-16 s of an LTX job
+    // on a 4070 Ti SUPER, 2026-11-13), where the host keeps LOCK_LEFT free beside it; else it reads it (send).
+    const locked = lockedOf(g, file!.map, file!.path, bytes);
+    return { host: locked, file: file!.map, bytes: at, parts: parts, path: file!.path };
+}
+/** The page-locked memory a pass copies the staged file `m` (`bytes` of it) from, where the host keeps LOCK_LEFT free
+ * beside it: the file's own pages locked in place (Gpu.lock: no copy, and the processes that lock the file share
+ * them), else a copy of the file read once. The driver locks no file pages on some kernels (Ubuntu's 6.8.0-88 and
+ * -136 refused, -47 and -78 locked, 2026-11-27): a pass then read its staged blocks from the file each time, 16 s of
+ * the 65 s two H3 videos took on a 16 GB card. None without the room, or where neither can be had: send reads. */
+function lockedOf(g: Gpu, m: FileMap, path: string, bytes: i64): Option<Pinned> {
+    const fits = Store.hostRoom() - bytes >= LOCK_LEFT;
+    // A file that a process locked already is in memory for good: this lock takes no more.
+    if (fits || Store.lockedNow(path)) {
+        const inPlace = g.lock(m, path);
+        if (inPlace !== undefined) { return inPlace; }
+    }
+    if (!fits) { Store.noteUnlocked(bytes); return undefined; }
+    try {
+        const copy = g.pinned(m.bytes);
+        g.loadFile(m.fd(), copy, 0, m.bytes);
+        const some: Option<Pinned> = copy;
+        return some;
+    } catch { Store.noteUnlocked(bytes); return undefined; }
+}
+/** `key` as a part of a file's name. */
+function named(key: string): string { return key.replaceAll("/", "_").replaceAll(" ", "_"); }
+/** The host memory a staged file's locked pages leave free (stage): the 3 GB the host keeps free at the peak of its
+ * workers, and their own memory beside the files. */
+const LOCK_LEFT: i64 = 8 << 30;
+type Filed = { map: FileMap; path: string; };
+/** The mapped file `BASE-N` whose `bytes` are those of `p`: an existing one (taken now: Store.take), else a new one.
+ * None where none can be written. */
+function filed(g: Gpu, base: string, p: Pinned, bytes: i64): Option<Filed> {
+    for (const n of range(0, 16)) {
+        const path = `${base}-${n}`;
+        if (!sys.exists(path) && !Cache.publish(path, (fd): void throws string => g.saveFile(fd, p, 0, bytes))) {
+            return undefined;
+        }
+        let fd: i64 = -1;
+        try { fd = sys.openFd(path, 0, 0); } catch { return undefined; }
+        let size: i64 = -1;
+        try { size = sys.statFd(fd).size; } catch {}
+        if (size !== bytes) { try { sys.closeFd(fd); } catch {} continue; }
+        // The map keeps the descriptor (its copies read by it, Gpu.loadFile).
+        try {
+            const m = g.map(fd, bytes);
+            if (g.same(p, 0, m, bytes)) { Store.take(path); return { map: m, path: path }; }
+        } catch { /* the kept file is not mapped: it is not used */ }
+    }
+    return undefined;
+}
+/** The staged tensors on the GPU memory `slot` (their bytes there once copied). */
+export function Staged.on(self: Staged, g: Gpu, slot: Buffer): Vec<Tensor> {
+    let ts: Vec<Tensor> = [];
+    for (const p of self.parts) {
+        ts.push(p.at < 0 ? p.host : TensorCore.onDevice(p.shape, g, slot.view(p.at, p.size), p.dtype));
+    }
+    return ts;
+}
+
+/** The two GPU buffers the staged groups of a model copy to, shared by its stacks that run one after another (two
+ * stacks that run a group each at the same time take a pair each). None until a group is staged. */
+type Slots = {
+    pair: Ref<Vec<Buffer>>; hosts: Vec<Ref<Vec<Pinned>>>;
+    // The rate a staged group reaches the card, bytes a nanosecond, as the copies measured it (its file's read, page
+    // cache hits among them, and the bus; 0: none yet; Stack.timed).
+    rate: Ref<f64>;
+};
+/** Slots of none yet. */
+function slots(): Slots {
+    const none: Vec<Buffer> = [];
+    return { pair: Memory.create(none), hosts: [Memory.create(noPinned()), Memory.create(noPinned())], rate: Memory.create(0.0) };
+}
+/** A piece of a stack's GPU work between two marks (Gpu.mark), read once done (Stack.timed): the kernels of group
+ * `group`, or a copy of `bytes` (`group` -1) whose file read took `read` ns before it. */
+type Span = { from: u64; to: u64; group: i64; bytes: i64; read: i64; };
+function noSpans(): Vec<Span> { const none: Vec<Span> = []; return none; }
+/** Keeps span `x` of the stack for Stack.timed (none where a mark is 0: Metal, a recording; at most 256 wait). */
+function Stack.span(self: Stack, x: Span): void {
+    if (x.from === 0u || x.to === 0u) { return; }
+    let spans = Memory.load(self.spans);
+    if (spans.length >= 256) { self.gpu!.unmark([x.from, x.to]); return; }
+    spans.push(x); Memory.store(self.spans, spans);
+}
+/** The stack's spans that are done into its measures: a group's nanoseconds into its cost (Held.costs), a copy's
+ * rate with its read into Slots.rate, each a running mean; their marks go back to the GPU. */
+function Stack.timed(self: Stack, g: Gpu): void {
+    const spans = Memory.load(self.spans);
+    if (spans.length === 0) { return; }
+    // The spans are read first (a read may wait); the cells are read and stored after, with nothing between: a
+    // group that left the card or a span kept meanwhile stays as the other task stored it.
+    let waiting = noSpans(); let rates: Vec<f64> = []; let groups: Vec<i64> = []; let times: Vec<i64> = [];
+    for (const x of spans) {
+        const ns = g.span(x.from, x.to);
+        if (ns < 0) { waiting.push(x); continue; }
+        g.unmark([x.from, x.to]);
+        if (ns === 0) { continue; }
+        if (x.group < 0) { rates.push(f64(x.bytes) / f64(ns + x.read)); } else { groups.push(x.group); times.push(ns); }
+    }
+    let h = Memory.load(self.held); let rate = Memory.load(self.slots.rate);
+    while (h.costs.length < h.bytes.length) { h.costs.push(0); }
+    for (const now of rates) { rate = rate === 0 ? now : (3 * rate + now) / 4; }
+    for (const i of range(0, groups.length)) {
+        const k = groups[i];
+        if (k < h.costs.length) { h.costs[k] = h.costs[k] === 0 ? times[i] : (3 * h.costs[k] + times[i]) / 4; }
+    }
+    const since = Memory.load(self.spans);
+    Memory.store(self.spans, waiting.concat(since.slice(Math.minI64(spans.length, since.length), since.length)));
+    Memory.store(self.held, h); Memory.store(self.slots.rate, rate);
+}
+/** Starts the copy of group `st` to `target` (Gpu.copyAhead): from its page-locked memory, or from its file through
+ * host slot `k` (0 or 1), written once the copies started before are done (the one before from that slot among them). */
+function send(s: Stack, g: Gpu, st: Staged, target: Buffer, k: i64): void {
+    let from = st.host; let read: i64 = 0;
+    if (from === undefined) {
+        const file = st.file!;
+        g.copiesDone();
+        const host = pinnedOf(s.slots.hosts[k], g, file.bytes);
+        // A file that cannot be read now (gone with its disk) faults the run, as a failed copy does.
+        const started = g.now(); g.loadFile(file.fd(), host, 0, file.bytes); read = g.now() - started; from = host;
+    }
+    const marks = g.copyAhead(target, from!, 0, true);
+    if (marks.length === 2) { s.span({ from: marks[0], to: marks[1], group: -1, bytes: target.bytes, read: read }); }
+}
+/** Lets the GPU slots and the host slots go, once the copies from the host slots are done. */
+function Slots.drop(self: Slots, g: Gpu): void {
+    g.copiesDone();
+    const none: Vec<Buffer> = []; Memory.store(self.pair, none);
+    for (const h of self.hosts) { Memory.store(h, noPinned()); }
+}
+/** The bytes of one slot now. */
+function Slots.bytes(self: Slots): i64 {
+    const pair = Memory.load(self.pair);
+    return pair.length === 0 ? 0 : pair[0].bytes;
+}
+/** Two slots of at least `bytes` each on g: the pair it has, or a larger one in its place. */
+function Slots.hold(self: Slots, g: Gpu, bytes: i64): void throws string {
+    if (self.bytes() >= bytes) { return; }
+    const none: Vec<Buffer> = []; Memory.store(self.pair, none);
+    g.trim();
+    try { Memory.store(self.pair, [g.bytes(bytes), g.bytes(bytes)]); }
+    catch { throw `${TOO_LARGE}: the two slots of the staged weights need ${2 * bytes / 1000000} MB`; }
+}
+/** Ensures two staging slots of `bytes` each fit on `g`, evicting already-resident groups of `self` first when needed. */
+function Stack.holdSlots(self: Stack, g: Gpu, bytes: i64): void throws string {
+    if (self.groups <= 1 || self.slots.bytes() >= bytes) { return; }
+    let fits = false;
+    try { fits = g.fits(2 * bytes); } catch { fits = false; }
+    if (!fits) { self.give(2 * bytes, false); }
+    self.slots.hold(g, bytes);
+}
+
+/** What a Stack holds of its groups, by index: the staged bytes of each, its tensors while it is on the GPU (always,
+ * on the host), its staged copy once it has one (a group resident since the load has none: the host holds only what
+ * the card does not), and whether the plan made at the first group keeps it on the GPU (Stack.add). */
+type Held = {
+    bytes: Vec<i64>; resident: Vec<Option<Vec<Tensor>>>; staged: Vec<Option<Staged>>; wanted: Vec<bool>;
+    // Per group the nanoseconds its kernels take on the GPU (0: not measured yet; chosen, Stack.timed).
+    costs: Vec<i64>;
+};
+/** Groups of tensors in the order of their use, placed by the card's memory (the header); on the host (`gpu` none)
+ * they are just held. `name` is what the groups are, for its messages ("Z-Image blocks"); `groups` how many it will
+ * hold; `spare` the bytes kept free beside the weights (one value for the stacks of a model: Stack.after). */
+export type Stack = {
+    gpu: Option<Gpu>; slots: Slots; name: string; groups: i64; held: Ref<Held>; spare: Ref<i64>; works: Works;
+    /** The model's stacks (Stack.after, Stack.beside), this one at `me`: each one's Stack.give for the others. */
+    kin: Ref<Vec<Giver>>; me: i64;
+    /** How many times a group left the card or came back to stay: what holds a group's addresses compares it. */
+    moves: Ref<i64>;
+    /** Its GPU work timed and not read yet (Stack.timed). */
+    spans: Ref<Vec<Span>>;
+    /** The list of each group made of a source (Stack.make, keptList): "" or none for the others. */
+    lists: Ref<Vec<string>>;
+};
+function noLists(): Ref<Vec<string>> { const none: Vec<string> = []; return Memory.create(none); }
+/** A stack's Stack.give for the model's other stacks: the bytes asked, the groups that left. */
+export type Giver = (bytes: i64) => i64;
+function noPeers(): Ref<Vec<Giver>> { const none: Vec<Giver> = []; return Memory.create(none); }
+/** The work beside the groups of a model (a VAE, an encoder, an upsampler), measured: the kept bytes of each piece
+ * (none until Stack.measured gives them) and the piece that runs now. The stacks of a model share it. */
+type Works = { kept: Ref<Vec<Measures>>; open: Ref<Vec<Measuring>>; };
+function noWorks(): Works {
+    const none: Vec<Measures> = []; const closed: Vec<Measuring> = [];
+    return { kept: Memory.create(none), open: Memory.create(closed) };
+}
+function empty(): Held { return { bytes: [], resident: [], staged: [], wanted: [], costs: [] }; }
+/** Which of the groups `among` (in order) stay on the card, `count` of them, beside the groups resident now: spread
+ * evenly (stays) until every group's cost is measured; then, from that spread, a staying group moves to another
+ * place while a pass waits less for its copies (stalled). Even groups keep the even spread. */
+function chosen(h: Held, among: Vec<i64>, count: i64, rate: f64): Vec<bool> {
+    let pick: Vec<bool> = [];
+    for (const k of range(0, among.length)) { pick.push(stays(k, among.length, count)); }
+    if (count <= 0 || count >= among.length || rate <= 0 || h.costs.length !== h.bytes.length || h.costs.some(c => c <= 0)) {
+        return pick;
+    }
+    let best = stalled(h, among, pick, rate);
+    for (const _ of range(0, among.length)) {
+        let moved = false;
+        for (const a of range(0, among.length)) {
+            if (!pick[a] || moved) { continue; }
+            for (const b of range(0, among.length)) {
+                if (pick[b] || moved) { continue; }
+                pick[a] = false; pick[b] = true;
+                const w = stalled(h, among, pick, rate);
+                if (w < best) { best = w; moved = true; } else { pick[a] = true; pick[b] = false; }
+            }
+        }
+        if (!moved) { break; }
+    }
+    return pick;
+}
+/** The nanoseconds a pass waits for copies where group among[k] stays as pick[k] and the others stay as they are: a
+ * staged group's copy starts when the staged group before it begins, so the groups from that one to it hide it. */
+function stalled(h: Held, among: Vec<i64>, pick: Vec<bool>, rate: f64): f64 {
+    let staged: Vec<bool> = []; for (const r of h.resident) { staged.push(r === undefined); }
+    for (const k of range(0, among.length)) { staged[among[k]] = !pick[k]; }
+    let hide = 0.0; let wait = 0.0;
+    for (const j of range(0, h.bytes.length)) {
+        if (staged[j]) { wait += Math.max(0, f64(h.bytes[j]) / rate - hide); hide = 0; }
+        hide += f64(h.costs[j]);
+    }
+    return wait;
+}
+/** An empty stack of `groups` groups where a model runs, with `spare` bytes kept free on the GPU beside them. It
+ * is the card's giver (Gpu.reclaim) unless `lends` is false: a model whose kernels hold its groups' addresses
+ * says itself when they may leave (Stack.give). */
+export function stack(gpu: Option<Gpu>, name: string, groups: i64, spare: i64, lends: bool = true): Stack {
+    const s: Stack = {
+        gpu: gpu, slots: slots(), name: name, groups: groups, held: Memory.create(empty()),
+        spare: Memory.create(spare), works: noWorks(), kin: noPeers(), me: 0,
+        moves: Memory.create(0), spans: Memory.create(noSpans()), lists: noLists()
+    };
+    return lends ? giving(related(s)) : related(s);
+}
+/** Releases every resident/staged weight tensor, staging slot, and peer-giver cycle held by this stack. */
+export function Stack.close(self: Stack): void {
+    const g = self.gpu;
+    if (g !== undefined) { self.slots.drop(g!); }
+    Memory.store(self.held, empty());
+    const noneGivers: Vec<Giver> = [];
+    Memory.store(self.kin, noneGivers);
+}
+/** s among its model's stacks. */
+function related(s: Stack): Stack {
+    let kin = Memory.load(s.kin); kin.push((bytes: i64): i64 => s.give(bytes, false)); Memory.store(s.kin, kin);
+    return s;
+}
+/** s as the card's last room (Gpu.reclaim): work that takes more than its plan moves s's groups off the card. Another
+ * owner's request takes no slots for s (Stack.give): blocks made then are that owner's, and leave the card with it
+ * (vokhw/gpu Paging) while s copies into them (a SEGV in the driver's copy, 2026-11-20). */
+function giving(s: Stack): Stack {
+    const g = s.gpu;
+    if (g !== undefined) { const mine = g.owning(); g.reclaim((bytes): i64 => s.give(bytes, g.owning() === mine)); }
+    return s;
+}
+/** Another empty stack of the same model: it shares this one's slots and spare, so the two never run a group each at
+ * the same time. */
+export function Stack.after(self: Stack, name: string, groups: i64): Stack {
+    return giving(related({
+        gpu: self.gpu, slots: self.slots, name: name, groups: groups, held: Memory.create(empty()), spare: self.spare,
+        works: self.works, kin: self.kin, me: Memory.load(self.kin).length,
+        moves: Memory.create(0), spans: Memory.create(noSpans()), lists: noLists()
+    }));
+}
+/** Another empty stack of the same model that runs a group beside each of this one's (a LoRA's rows of a block): it
+ * shares the spare and has its own slots. */
+export function Stack.beside(self: Stack, name: string, groups: i64): Stack {
+    return giving(related({
+        gpu: self.gpu, slots: slots(), name: name, groups: groups, held: Memory.create(empty()),
+        spare: self.spare, works: self.works, kin: self.kin, me: Memory.load(self.kin).length,
+        moves: Memory.create(0), spans: Memory.create(noSpans()), lists: noLists()
+    }));
+}
+/** How many of `n` groups of `each` bytes stay on a card with `room` bytes for them: all where they fit, else what
+ * fits beside two slots. */
+export function staying(n: i64, each: i64, room: i64): i64 {
+    if (each <= 0 || room >= n * each) { return n; }
+    return Math.minI64(n, Math.maxI64(0, (room - 2 * each) / each));
+}
+/** Whether group j of n is one of `count` that stay, spread evenly. */
+export function stays(j: i64, n: i64, count: i64): bool { return (j + 1) * count / n > j * count / n; }
+/** The plan, made at the first group: which groups stay on the card, every group taken to be as large as the first
+ * (`bytes`; `held`: it is on the GPU already). The card makes way for all of them first (Gpu.makes), so the plan counts
+ * what the card's other models can give. */
+function planned(self: Stack, g: Gpu, h: Held, bytes: i64, held: bool): Vec<bool> throws string {
+    const spare = Memory.load(self.spare);
+    try { g.makes((self.groups - (held ? 1 : 0)) * bytes + spare, false); } catch {}
+    let room: i64 = 0;
+    try { room = g.room() + (held ? bytes : 0) - spare; } catch { throw "the GPU does not tell its free memory"; }
+    const count = staying(self.groups, bytes, room);
+    let all: Vec<i64> = []; for (const k of range(0, self.groups)) { all.push(k); }
+    const wanted = chosen(h, all, count, Memory.load(self.slots.rate));
+    // Without the weights folder the staged copies take page-locked memory (with it, files on the disk).
+    const need = (self.groups - count) * bytes; const have = Store.hostRoom();
+    if (Memory.load(weights) === "" && need > have) {
+        throw `${TOO_LARGE}: ${self.groups - count} of ${self.groups} ${self.name} do not fit the card (${Math.maxI64(room, 0) / 1000000} MB for them) and their ${need / 1000000} MB do not fit the host's memory (${have / 1000000} MB available)`;
+    }
+    return wanted;
+}
+/** Whether group j of `bytes` stays on the card now: the plan keeps it and the card has the room beside the spare
+ * (and beside two slots, once a group is staged). */
+function fitting(self: Stack, g: Gpu, h: Held, j: i64, bytes: i64): bool {
+    let all = true; for (const w of h.wanted) { all = all && w; }
+    try { return h.wanted[j] && g.fits(Memory.load(self.spare) + (all ? 0 : 2 * Math.maxI64(0, bytes - self.slots.bytes()))); }
+    catch { return false; }
+}
+/** The next group, ts (where the model runs): on a GPU it stays there where the plan made at the first group keeps
+ * it and the card still has room; else it is staged and its GPU copy goes. Fails where the host cannot hold the
+ * staged copies. */
+export function Stack.add(self: Stack, ts: Vec<Tensor>): void throws string {
+    let h = Memory.load(self.held);
+    const j = h.bytes.length; const bytes = stagedBytes(ts);
+    const unstaged: Option<Staged> = undefined; const none: Option<Vec<Tensor>> = undefined;
+    const some: Option<Vec<Tensor>> = ts;
+    const g = self.gpu;
+    if (g === undefined) {
+        h.bytes.push(0); h.wanted.push(true); h.resident.push(some); h.staged.push(unstaged);
+        Memory.store(self.held, h);
+        return;
+    }
+    // What the load of this group dropped (the F32 a reordering computes in) goes back to the card before it is
+    // asked for its room: the plan counted them as taken, and kept a third of the blocks off an 8 GB card.
+    if (j === 0) { Memory.collect(); }
+    Memory.store(self.held, h);
+    g.trim();
+    h = Memory.load(self.held);
+    if (j === 0) {
+        Memory.store(self.held, h);
+        h.wanted = planned(self, g, h, bytes, true);
+        h = Memory.load(self.held);
+    }
+    while (h.wanted.length <= j) { h.wanted.push(true); }
+    h.bytes.push(bytes);
+    Memory.store(self.held, h);
+    const fits = fitting(self, g, Memory.load(self.held), j, bytes);
+    h = Memory.load(self.held);
+    if (fits) { h.resident.push(some); h.staged.push(unstaged); Memory.store(self.held, h); return; }
+    Memory.store(self.held, h);
+    const st: Option<Staged> = self.off(g, j, ts);
+    h = Memory.load(self.held);
+    h.staged.push(st); h.resident.push(none);
+    Memory.store(self.held, h);
+    // A stack of one group has no next group to copy ahead: its group copies to a buffer of its own (ahead).
+    self.holdSlots(g, bytes);
+}
+/** Group j's tensors `ts` off the card (Staged). A group made of a source (Stack.make) whose staged file a load of
+ * the same source by this program left is that file: nothing is copied from the card or compared. Else it is staged
+ * now (stage) and, made of a source, listed for the next load. */
+function Stack.off(self: Stack, g: Gpu, j: i64, ts: Vec<Tensor>): Staged {
+    const lists = Memory.load(self.lists); const list = j < lists.length ? lists[j] : "";
+    if (list !== "") {
+        const kept = keptGroup(list, j);
+        if (kept !== undefined) {
+            const filed = keptStaged(g, kept);
+            if (filed !== undefined) { return filed; }
+        }
+    }
+    const st = stage(g, ts, `${self.name}-${j}`, self.slots.hosts[0]);
+    if (list !== "") { keep(list, j, st); }
+    return st;
+}
+/** The next group, which `make` makes of `source` (what names the bytes it reads: sourceOf of a weights file). Where
+ * the group is staged and a load of the same source by this program left its staged file, the file is the group:
+ * `make` does not run (no read of the source, no work on the GPU). Else as Stack.add of what `make` gives; when the
+ * group leaves the card later, the file a load left is the group too (Stack.off). With `stored` the group is the
+ * source's tensors as the file holds them: every build makes the same, so a new build takes the staged file too
+ * (else it makes its groups anew: a text encoder of 17 GB was staged again at each release, 2026-11-27). */
+export function Stack.make(
+    self: Stack, source: string, make: () => Vec<Tensor> throws string, stored: bool = false
+): void throws string {
+    const g = self.gpu; const j = Memory.load(self.held).bytes.length;
+    const list = g === undefined || source === "" ? "" : keptList(g, self.name, source, stored);
+    if (g === undefined || list === "") { self.add(make()); return; }
+    let lists = Memory.load(self.lists);
+    while (lists.length < j) { lists.push(""); }
+    lists.push(list); Memory.store(self.lists, lists);
+    const kept = keptGroup(list, j);
+    if (kept !== undefined) {
+        let h = Memory.load(self.held);
+        Memory.store(self.held, h);
+        g.trim();
+        h = Memory.load(self.held);
+        if (j === 0) {
+            Memory.store(self.held, h);
+            h.wanted = planned(self, g, Memory.load(self.held), kept.bytes, false);
+            h = Memory.load(self.held);
+        }
+        while (h.wanted.length <= j) { h.wanted.push(true); }
+        Memory.store(self.held, h);
+        const fits = fitting(self, g, Memory.load(self.held), j, kept.bytes);
+        h = Memory.load(self.held);
+        if (!fits) {
+            Memory.store(self.held, h);
+            const st = keptStaged(g, kept);
+            h = Memory.load(self.held);
+            if (st !== undefined) {
+                const none: Option<Vec<Tensor>> = undefined; const some: Option<Staged> = st;
+                h.bytes.push(kept.bytes); h.staged.push(some); h.resident.push(none);
+                Memory.store(self.held, h);
+                self.holdSlots(g, kept.bytes);
+                return;
+            }
+        }
+    }
+    self.add(make());
+}
+/** A staged group a load left for the next (Stack.make): the group's bytes on the card, its file and the place of its
+ * tensors in it. */
+type Kept = { bytes: i64; path: string; size: i64; parts: Vec<Part>; };
+/** The file that lists the staged groups of stack `name` made of `source` by this program: a new build makes its
+ * groups anew (what makes them may have changed), unless they are the source's tensors as `stored`. "" without a
+ * weights folder, on unified memory, or where the program cannot read itself. */
+function keptList(g: Gpu, name: string, source: string, stored: bool): string {
+    const folder = Memory.load(weights); const build = measuredBy(g);
+    if (folder === "" || build === "" || g.unified() || !g.canMap()) { return ""; }
+    return `${folder}/${named(name)}-${hexEncode(sha256(utf8(`${source}\n${stored ? "" : build}`))).slice(0, 24)}.groups`;
+}
+/** Group j of the list at `list`: a line "J BYTES SIZE PATH" with a tab between, then a tensor each
+ * "DTYPE AT SIZE DIMS..." (DTYPE -1: a host tensor of no elements). None where the list has none or its line does
+ * not read. */
+function keptGroup(list: string, j: i64): Option<Kept> {
+    let text = "";
+    try { text = string(sys.readFile(list)); } catch { return undefined; }
+    for (const line of text.split("\n")) {
+        const fields = line.split("\t");
+        if (fields.length < 5 || parseI64(fields[0]).valueOr(-1) !== j) { continue; }
+        const bytes = parseI64(fields[1]).valueOr(-1); const size = parseI64(fields[2]).valueOr(-1);
+        if (bytes <= 0 || size <= 0) { return undefined; }
+        let parts: Vec<Part> = [];
+        for (const field of fields.slice(4, fields.length)) {
+            let ns: Vec<i64> = [];
+            for (const w of field.split(" ")) { ns.push(parseI64(w).valueOr(-1)); }
+            if (ns.length < 3 || ns.slice(1, ns.length).includes(-1) || ns[1] + ns[2] > size) { return undefined; }
+            const shape = ns.slice(3, ns.length);
+            // A host tensor of no elements (a part a block does not have) is kept by its shape alone.
+            if (ns[0] < 0) { parts.push({ shape: shape, dtype: TensorCore.F32, at: -1, size: 0, host: TensorCore.zeros(shape) }); }
+            else { parts.push({ shape: shape, dtype: ns[0], at: ns[1], size: ns[2], host: TensorCore.zeros([0]) }); }
+        }
+        return { bytes: bytes, path: fields[3], size: size, parts: parts };
+    }
+    return undefined;
+}
+/** The kept group as a staged one: its file mapped, and page-locked where the host has the room (stage). None where
+ * the file is gone or is not of the size kept. */
+function keptStaged(g: Gpu, k: Kept): Option<Staged> {
+    let fd: i64 = -1;
+    try { fd = sys.openFd(k.path, 0, 0); } catch { return undefined; }
+    let size: i64 = -1;
+    try { size = sys.statFd(fd).size; } catch {}
+    if (size !== k.size) { try { sys.closeFd(fd); } catch {} return undefined; }
+    let m: Option<FileMap> = undefined;
+    try { m = g.map(fd, size); } catch { return undefined; }
+    Store.take(k.path);
+    const locked = lockedOf(g, m!, k.path, size);
+    return { host: locked, file: m, bytes: k.bytes, parts: k.parts, path: k.path };
+}
+/** Lists the staged group j at `list` in place of its line there (a file of its own bytes, every tensor in it; else
+ * nothing). */
+function keep(list: string, j: i64, st: Staged): void {
+    const file = st.file;
+    if (file === undefined || st.path === "") { return; }
+    let line = `${j}\t${st.bytes}\t${file.bytes}\t${st.path}`;
+    for (const p of st.parts) {
+        let elements: i64 = 1; for (const d of p.shape) { elements *= d; }
+        if (p.at < 0 && elements > 0) { return; }
+        line = p.at < 0 ? `${line}\t-1 0 0` : `${line}\t${p.dtype} ${p.at} ${p.size}`;
+        for (const d of p.shape) { line = `${line} ${d}`; }
+    }
+    let text = "";
+    try {
+        for (const old of string(sys.readFile(list)).split("\n")) {
+            const first = old.split("\t")[0];
+            if (old !== "" && parseI64(first).valueOr(-1) !== j) { text = `${text}${old}\n`; }
+        }
+    } catch { text = ""; }
+    const part = `${list}.${sys.processId()}.part`;
+    let written = false;
+    try {
+        const fd = sys.openFd(part, Cache.O_WRONLY | Cache.O_CREAT | Cache.O_TRUNC, Cache.MODE_FILE);
+        try { Cache.writeAll(fd, utf8(`${text}${line}\n`)); written = true; } catch { /* not written: written stays false */ }
+        sys.closeFd(fd);
+        if (written) { sys.rename(part, list); }
+    } catch { written = false; }
+    if (!written) { try { sys.unlink(part); } catch {} }
+}
+/** The groups it holds. */
+export function Stack.length(self: Stack): i64 { return Memory.load(self.held).bytes.length; }
+/** The groups on the GPU now (all of them, on the host). */
+export function Stack.onGpu(self: Stack): i64 {
+    let n: i64 = 0;
+    for (const r of Memory.load(self.held).resident) { if (r !== undefined) { n += 1; } }
+    return n;
+}
+/** The bytes of the groups that are not on the GPU now (what a pass copies). */
+export function Stack.waiting(self: Stack): i64 {
+    const h = Memory.load(self.held); let n: i64 = 0;
+    for (const j of range(0, h.bytes.length)) { if (h.resident[j] === undefined) { n += h.bytes[j]; } }
+    return n;
+}
+/** Where its groups are, in a line for a person: "32 Z-Image blocks: 24 on the GPU, 8 staged (1466 MB of host
+ * memory, 1466 MB copied each pass)"; staged in files, "... (9757 MB in files (9757 MB locked), ..."). */
+export function Stack.about(self: Stack): string {
+    const h = Memory.load(self.held); const n = h.bytes.length; const on = self.onGpu();
+    if (self.gpu === undefined) { return `${n} ${self.name}: on the host`; }
+    if (on === n) { return `${n} ${self.name}: all on the GPU`; }
+    let pinned: i64 = 0; let files: i64 = 0; let locked: i64 = 0;
+    for (const x of h.staged) {
+        if (x === undefined) { continue; }
+        if (x.file === undefined) { pinned += x.bytes; continue; }
+        files += x.bytes; if (x.host !== undefined) { locked += x.bytes; }
+    }
+    const inFiles = `${files / 1000000} MB in files (${locked / 1000000} MB locked)`;
+    const where = files === 0 ? `${pinned / 1000000} MB of host memory` : pinned === 0 ? inFiles
+        : `${inFiles}, ${pinned / 1000000} MB of host memory`;
+    return `${n} ${self.name}: ${on} on the GPU, ${n - on} staged (${where}, ${self.waiting() / 1000000} MB copied each pass)`;
+}
+/** Keeps `bytes` free beside the weights from now on (a request's rows, a decoder's work): groups leave the card,
+ * the last first, each staged if it was not, until `bytes` fit; later passes bring them back while `bytes` still
+ * fit. Returns how many left. */
+export function Stack.room(self: Stack, bytes: i64): i64 {
+    Memory.store(self.spare, bytes);
+    return self.give(bytes);
+}
+/** Makes the spare free again after other weights loaded beside the groups (a text encoder, a VAE). */
+export function Stack.settle(self: Stack): i64 { return self.give(self.spared()); }
+/** Keeps `bytes` free from now on without moving a group now: with LATER no group comes back (a measure of what
+ * the work beside the groups takes must not count them). */
+export function Stack.keep(self: Stack, bytes: i64): void { Memory.store(self.spare, bytes); }
+/** A spare no card has: no group comes to the card yet (a load that places its groups later asks with it). */
+export const LATER: i64 = 1 << 50;
+/** The bytes it keeps free beside its groups. */
+export function Stack.spared(self: Stack): i64 { return Memory.load(self.spare); }
+/** From now on the work beside the groups asks for what it took before, kept in `kept` (Stack.work). */
+export function Stack.measured(self: Stack, kept: Measures): void { Memory.store(self.works.kept, [kept]); }
+/** The bytes to keep free for the piece of work `name` (the model's name for it, with the sizes its bytes depend
+ * on): what it took at its largest run and an eighth, or `guess` before its first run. The piece before it ends
+ * here (Stack.worked). */
+export function Stack.need(self: Stack, name: string, guess: i64): i64 {
+    self.worked();
+    const kept = Memory.load(self.works.kept);
+    return kept.length === 0 ? guess : kept[0].need(name, guess);
+}
+/** Starts the piece of work `name`, once the room for it is made (the groups of every stack of the model gave it):
+ * what it takes until the next piece, the next request (Stack.fit) or Stack.worked is kept for its next run. */
+export function Stack.begin(self: Stack, name: string): void {
+    const kept = Memory.load(self.works.kept);
+    if (kept.length > 0) { Memory.store(self.works.open, [kept[0].begin(name)]); }
+}
+/** Room for the piece of work `name` and its start, for a model of one stack: Stack.need, Stack.give, Stack.begin.
+ * Returns the bytes it keeps free. */
+export function Stack.work(self: Stack, name: string, guess: i64): i64 {
+    const need = self.need(name, guess);
+    self.give(need);
+    self.begin(name);
+    return need;
+}
+/** Ends the piece of work that runs, and keeps what it took. */
+export function Stack.worked(self: Stack): void {
+    const open = Memory.load(self.works.open);
+    if (open.length === 0) { return; }
+    const closed: Vec<Measuring> = [];
+    Memory.store(self.works.open, closed);
+    Memory.load(self.works.kept)[0].end(open[0]);
+}
+/** Gives the card `bytes` now, as Stack.room does, for work that is over before the next pass (a VAE between two
+ * requests): the spare stays, so the groups come back as before. Where its own groups do not cover them, the other
+ * models of the card give theirs (`asking`; a peer asked so does not ask on). */
+export function Stack.give(self: Stack, bytes: i64, asking: bool = true): i64 {
+    const g = self.gpu; let moved: i64 = 0;
+    if (g === undefined) { return 0; }
+    let h = Memory.load(self.held); let j = h.resident.length - 1;
+    // Each turn asks the card once (Gpu.fits collects what was dropped) and takes off the groups whose bytes cover
+    // what lacks, so a request that moves many groups costs a few driver calls, not one for each.
+    while (true) {
+        g.trim();
+        // The staged groups need their two slots before the bytes count as free.
+        let largest: i64 = 0;
+        for (const k of range(0, h.bytes.length)) { if (h.resident[k] === undefined) { largest = Math.maxI64(largest, h.bytes[k]); } }
+        // Another model's request (not `asking`) takes no slots: this stack does not run now.
+        const slots = !asking || self.groups < 2 || self.slots.bytes() >= largest ? 0 : 2 * largest;
+        let fits = false; let room: i64 = 0;
+        try { fits = g.fits(bytes + slots); room = g.room(); } catch { fits = false; }
+        if (fits) {
+            if (slots > 0) { try { self.slots.hold(g, largest); } catch {} }
+            break;
+        }
+        let lack = bytes + slots - room; let any = false;
+        while (j >= 0 && lack > 0) {
+            const r = h.resident[j];
+            if (r !== undefined) {
+                if (h.staged[j] === undefined) {
+                    // A host that cannot hold the copy keeps the group on the card: the other models' givers are asked
+                    // then, and the owners used longest ago leave it whole (vokhw/gpu Paging).
+                    const have = Store.hostRoom();
+                    if (Memory.load(weights) === "" && have < 2 * h.bytes[j]) { j = -1; break; }
+                    const st: Option<Staged> = self.off(g, j, r); h.staged[j] = st;
+                }
+                const none: Option<Vec<Tensor>> = undefined;
+                h.resident[j] = none; moved += 1; any = true;
+                Store.moved(Store.OFF_CARD, h.bytes[j]);
+                Memory.store(self.moves, Memory.load(self.moves) + 1);
+                // The first group off the card asks for the slots too.
+                lack -= h.bytes[j] - (self.slots.bytes() >= h.bytes[j] || largest >= h.bytes[j] ? 0 : 2 * (h.bytes[j] - largest));
+                largest = Math.maxI64(largest, h.bytes[j]);
+            }
+            j -= 1;
+        }
+        Memory.store(self.held, h);
+        if (!any) {
+            // Every group left: the card makes way (the other models' givers, then the owners used longest ago leave
+            // it: vokhw/gpu Paging), then the slots take the first of the room.
+            if (asking) { let made = false; try { made = g.makes(bytes + slots); } catch { made = false; } if (made) { moved += 1; } }
+            // For another model (not `asking`) the slots go too: this one does not run now, and its next pass takes
+            // them again (Stack.pass).
+            if (asking) { if (self.groups > 1) { try { self.slots.hold(g, largest); } catch {} } }
+            else if (self.slots.bytes() > 0) { self.slots.drop(g); moved += 1; }
+            break;
+        }
+    }
+    g.trim();
+    return moved;
+}
+/** Brings the groups that are not on the card back to stay, each to a buffer of its own, while the card has room
+ * for it beside the spare (ask Gpu.makes first, for the other models to give way). True when every group is on
+ * the card: their addresses hold until the next move (Stack.moves). With `most`, at most that many come back in
+ * this call: a server lets its other tasks run between two (settled, in @vok/ai/llm/gpu). */
+export function Stack.back(self: Stack, most: i64 = -1): bool {
+    const g = self.gpu; if (g === undefined) { return true; }
+    let h = Memory.load(self.held); let all = true; let any: i64 = 0;
+    for (const j of range(0, h.bytes.length)) {
+        if (h.resident[j] !== undefined) { continue; }
+        if (any === most) { all = false; break; }
+        const st = h.staged[j]!; let own: Option<Buffer> = undefined;
+        try { if (g.fits(st.bytes + Memory.load(self.spare))) { own = g.bytes(st.bytes); } } catch { /* no device memory for it: own stays undefined */ }
+        if (own === undefined) { all = false; continue; }
+        // One group at a time: a group from its file goes through host slot 0.
+        send(self, g, st, own, 0); g.awaitCopies();
+        const some: Option<Vec<Tensor>> = st.on(g, own); h.resident[j] = some; any += 1;
+        Store.moved(Store.ON_CARD, st.bytes);
+    }
+    if (any > 0) { g.awaitCopies(); Memory.store(self.held, h); Memory.store(self.moves, Memory.load(self.moves) + 1); }
+    return all;
+}
+/** How many times a group left the card or came back to stay. */
+export function Stack.moved(self: Stack): i64 { return Memory.load(self.moves); }
+/** Group j's tensors where it is on the card (none: it is staged; Pass.at gives it for a pass). */
+export function Stack.resident(self: Stack, j: i64): Option<Vec<Tensor>> { return Memory.load(self.held).resident[j]; }
+/** Room for `what`, which takes `bytes` on the card beside the weights: Stack.room (Stack.give for work that is over
+ * before the next pass, with `keep` false), and where the bytes do not fit even then, a TOO_LARGE failure with the
+ * megabytes and the `advice`. A request that stays (`keep`) also asks the card's other models to make way for its
+ * groups that are staged. Returns how many groups left. The one check of a request against the card. */
+export function Stack.fit(self: Stack, bytes: i64, what: string, advice: string = "", keep: bool = true): i64 throws string {
+    const g = self.gpu;
+    if (g === undefined) { return 0; }
+    // A request ends the piece of work before it.
+    if (keep) { self.worked(); }
+    const moved = keep ? self.room(bytes) : self.give(bytes);
+    // The stack that runs has the card: its model's other stacks, then the other models' groups, make way for its
+    // staged ones too, and its next pass brings them back (Stack.pass). Without it every pass of the request copied
+    // them again.
+    if (keep && self.waiting() > 0) {
+        const all = self.waiting() + bytes; const kin = Memory.load(self.kin);
+        for (const k of range(0, kin.length)) {
+            let fits = false;
+            try { fits = g.fits(all); } catch { fits = false; }
+            if (fits) { break; }
+            if (k !== self.me) { void(kin[k](all)); }
+        }
+        try { g.makes(all, false); } catch {}
+    }
+    let fits = false; let free: i64 = 0;
+    try { fits = g.makes(bytes); free = g.room(); } catch { fits = false; }
+    if (!fits) {
+        throw `${TOO_LARGE}: ${what} needs ${bytes / 1000000} MB beside the weights, and ${Math.maxI64(free, 0) / 1000000} MB are free with ${self.onGpu()} of ${self.length()} ${self.name} on the card${advice === "" ? "" : `; ${advice}`}`;
+    }
+    return moved;
+}
+/** Drops every group and the slots (a model that leaves the card). */
+export function Stack.clear(self: Stack): void {
+    if (self.gpu !== undefined) { self.gpu!.copiesDone(); self.timed(self.gpu!); }
+    Memory.store(self.held, empty());
+    if (self.gpu !== undefined) { self.slots.drop(self.gpu!); }
+}
+
+/** Where a group's copy goes: a buffer of the group's `own`, where it then stays, or a slot. The pass holds the
+ * buffer itself, so a slot pair that the stack replaces meanwhile (Stack.give) stays until its copy is read. */
+type Ahead = { buffer: Buffer; own: bool; };
+/** One pass over a stack's groups in order (Stack.pass): the groups that copy, which of them may come back to the
+ * card for good, how many of them ran, and where the next one's copy goes. */
+export type Pass = {
+    stack: Stack; waiting: i64; copied: Vec<i64>; back: Vec<bool>; k: i64; next: Option<Ahead>; ended: bool;
+    // The mark after the last group's wait, and that group (-1: none yet): its kernels' span ends at the next mark.
+    open: u64; group: i64;
+};
+/** Starts a pass: the first group that is not on the GPU starts its copy. `waiting`: bytes of other weights that must
+ * still come to the card this pass (a stack that runs after another's staged groups). */
+export function Stack.pass(self: Stack, waiting: i64 = 0): Pass {
+    if (self.gpu !== undefined) { self.timed(self.gpu!); }
+    const h = Memory.load(self.held);
+    let copied: Vec<i64> = []; let largest: i64 = 1;
+    for (const j of range(0, h.bytes.length)) {
+        if (h.resident[j] === undefined) { copied.push(j); largest = Math.maxI64(largest, h.bytes[j]); }
+    }
+    const none: Option<Ahead> = undefined;
+    let p: Pass = { stack: self, waiting: waiting, copied: copied, back: [], k: 0, next: none, ended: false, open: 0u, group: -1 };
+    const g = self.gpu;
+    if (g !== undefined && copied.length > 0) {
+        // The staged groups the card has room for now, spread: its free bytes and the pool's (what the work of the
+        // request before dropped), one driver call; `ahead` asks again (Gpu.fits) before each one comes back.
+        let room: i64 = 0;
+        // The slots another model took (Stack.give) are held again; without room for them each group copies to a
+        // buffer of its own (ahead).
+        if (self.groups > 1) { try { self.slots.hold(g, largest); } catch {} }
+        try { room = g.room() + g.pooled() - Memory.load(self.spare) - waiting; } catch { room = 0; }
+        const count = Math.minI64(copied.length, Math.maxI64(0, room / largest));
+        p.back = chosen(h, copied, count, Memory.load(self.slots.rate));
+        p.next = ahead(self, waiting, copied[0], 0, p.back[0]);
+    }
+    return p;
+}
+/** Starts group j of s on its copy: to a buffer of its own (given), where it then stays, when it may come `back` and
+ * the card has room for it beside the spare and `waiting`; else to slot `slot` (none). */
+function ahead(s: Stack, waiting: i64, j: i64, slot: i64, back: bool): Option<Ahead> {
+    const g = s.gpu!; const h = Memory.load(s.held); const st = h.staged[j]!;
+    let fits = false;
+    try { fits = back && g.fits(st.bytes + Memory.load(s.spare) + waiting); } catch { fits = false; }
+    if (fits) {
+        try {
+            const own: Buffer = g.bytes(st.bytes); send(s, g, st, own, slot);
+            const some: Option<Ahead> = { buffer: own, own: true }; return some;
+        } catch { /* no device memory for it: it goes on, below */ }
+    }
+    // After g.bytes: where it found no room, the stack gave groups (Gpu.reclaim) and may hold another pair.
+    const pair = Memory.load(s.slots.pair);
+    if (pair.length < 2 || pair[slot].bytes < st.bytes) {
+        const lone: Buffer = g.bytes(st.bytes)!; send(s, g, st, lone, slot);
+        const one: Option<Ahead> = { buffer: lone, own: false }; return one;
+    }
+    const to = pair[slot];
+    send(s, g, st, to.view(0, st.bytes), slot);
+    const some: Option<Ahead> = { buffer: to, own: false }; return some;
+}
+/** Group i's tensors where the model runs, for the kernels launched before the next group is asked; the groups are
+ * asked in order, each once. A group that copies waits for its copy, and the next one that copies starts (its slot's
+ * last group has run): a staged group's tensors are that slot's bytes, so a value read after the next ask is asked
+ * with Pass.kept, or evaluated before it. */
+export function Pass.at(self: mut Pass, i: i64): Vec<Tensor> {
+    const g = self.stack.gpu;
+    if (g === undefined) { return self.reach(i); }
+    self.close(g);
+    const ts = self.reach(i);
+    // The group's kernels run from here (after its copy's wait) to the next mark.
+    self.open = g.mark(); self.group = i;
+    return ts;
+}
+/** Group i's tensors for as long as the caller holds them: a model's ends (its embedding and output weights) that it
+ * reads on both sides of its blocks. A staged group comes back to the card in memory of its own and stays there, as
+ * a group the pass brings back does (the later passes copy nothing for it; Stack.give takes it off again when the card
+ * needs the room). Pass.at's tensors of a staged group are a slot's: good for the kernels launched before the next
+ * group is asked, and no longer. Whatever a model reads after that it asks here. Keep such a group small. */
+export function Pass.kept(self: mut Pass, i: i64): Vec<Tensor> {
+    const ts = self.at(i);
+    const s = self.stack; const g = s.gpu;
+    if (g === undefined || Memory.load(s.held).resident[i] !== undefined) { return ts; }
+    // The group's bytes as they are staged, whatever their types: no kernel copies them. `at` advanced the pass, so
+    // the next group's started copy reads host slot k % 2 and this one goes through the other (Pass.reach).
+    const st = Memory.load(s.held).staged[i]!;
+    const own: Buffer = g.bytes(st.bytes)!;
+    send(s, g, st, own, self.next !== undefined ? 1 - self.k % 2 : 0);
+    g.awaitCopies();
+    const kept = st.on(g, own);
+    // g.bytes may have given groups: the stack's groups are read again before this one is written.
+    let held = Memory.load(s.held);
+    const some: Option<Vec<Tensor>> = kept; held.resident[i] = some;
+    Memory.store(s.held, held);
+    Memory.store(s.moves, Memory.load(s.moves) + 1);
+    return kept;
+}
+/** Ends the span of the last group's kernels (Stack.span). */
+function Pass.close(self: mut Pass, g: Gpu): void {
+    if (self.group < 0) { return; }
+    self.stack.span({ from: self.open, to: g.mark(), group: self.group, bytes: 0, read: 0 }); self.group = -1;
+}
+/** Pass.at without its marks. */
+function Pass.reach(self: mut Pass, i: i64): Vec<Tensor> {
+    const s = self.stack; let h = Memory.load(s.held);
+    const r = h.resident[i];
+    if (r !== undefined) { return r; }
+    const g = s.gpu!;
+    if (self.k >= self.copied.length || self.copied[self.k] !== i) {
+        // The group left the card after the pass began (work in the pass had no room: Gpu.reclaim), so it is not
+        // among `copied`. It copies now, to the slot that the next group's started copy does not use.
+        const st = h.staged[i]!; const pair = Memory.load(s.slots.pair);
+        const next = self.next;
+        // Without slots that hold it (the card had no room for a larger pair), it takes a buffer for this pass.
+        let slot: Option<Buffer> = undefined;
+        if (pair.length === 2 && pair[0].bytes >= st.bytes) {
+            slot = pair[next !== undefined && next.buffer.address() === pair[0].address() ? 1 : 0];
+        } else {
+            slot = g.bytes(st.bytes).maybe() ?? slot;
+        }
+        assert(slot !== undefined);
+        const to = slot!;
+        // The next group's started copy reads host slot k % 2 (Stack.pass: group copied[k] takes slot k % 2).
+        send(s, g, st, to.view(0, st.bytes), next !== undefined ? 1 - self.k % 2 : 0);
+        g.awaitCopies();
+        return st.on(g, to);
+    }
+    g.awaitCopies();
+    const now = self.next!; const k = self.k;
+    const none: Option<Ahead> = undefined; self.next = none;
+    if (k + 1 < self.copied.length) { self.next = ahead(s, self.waiting, self.copied[k + 1], (k + 1) % 2, self.back[k + 1]); }
+    self.k = k + 1;
+    const st = h.staged[i]!;
+    // `ahead` may have given groups: the stack's groups are read again before this one is written.
+    if (now.own) {
+        const ts = st.on(g, now.buffer);
+        let held = Memory.load(s.held);
+        const some: Option<Vec<Tensor>> = ts; held.resident[i] = some;
+        Memory.store(s.held, held);
+        Memory.store(s.moves, Memory.load(s.moves) + 1);
+        return ts;
+    }
+    return st.on(g, now.buffer);
+}
+/** The tensors of a stack of one group where the model runs: a model's small parts, held as a group so that they
+ * too leave the card for another model. They hold until the stack's next pass. */
+export function Stack.whole(self: Stack): Vec<Tensor> {
+    let pass = self.pass();
+    const ts = pass.at(0);
+    pass.end();
+    return ts;
+}
+/** Ends the pass (also one that stopped early): the kernels launched next come after every copy it started. */
+export function Pass.end(self: mut Pass): void {
+    if (self.ended) { return; }
+    self.ended = true;
+    const g = self.stack.gpu;
+    if (g === undefined) { return; }
+    if (self.copied.length > 0) { g.awaitCopies(); }
+    self.close(g);
+}

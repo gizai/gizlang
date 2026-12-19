@@ -1,0 +1,441 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The volume: repair, scrub and erasure-coded stripes.
+import * as Memory from "vok/memory";
+import {parseI64} from "vok/text";
+import * as Codec from "@vok/storage/codec";
+import * as Store from "@vok/storage/store";
+import * as Protocol from "./protocol.vok";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Placement from "./placement.vok";
+import * as Erasure from "vok/erasure";
+import {Volume, Maintenance, TRIM, because, receiptFrom, selectedBackends, StripeWork} from "./volume.vok";
+
+function Volume.repairCopies(
+    self: mut Volume, blob: Store.Identity, target: Vec<i64>, why: mut Vec<string>
+): Vec<Store.Receipt> throws string {
+    const data = self.fetch(blob); return self.transferReceipts(blob, data, target, true, why);
+}
+/** Copies BLOB to each of its owners in TARGET that does not own it now (a node that joins, or one that takes the
+ * place of a node that leaves), and checks each copy: a new node takes its share of the bytes, not all of them. A
+ * node that is no longer an owner drops its copy once the owners' copies are verified (Volume.trimRoot). */
+export function Volume.moveRoot(self: mut Volume, blob: Store.Identity, target: Vec<i64>): bool throws string {
+    let now = self.byteOwners(blob, self.lifecycle.active);
+    let next = self.byteOwners(blob, target);
+    let ids: Vec<i64> = [];
+    const stripe = self.stripeOf(blob);
+    if (stripe !== undefined) {
+        now = [self.pieceOwner(stripe, self.lifecycle.active)];
+        next = [self.pieceOwner(stripe, target)];
+    }
+    for (const p of self.lifecycle.endpoints) {
+        if (!target.includes(p.id) || !next.includes(p.backend.node)) { continue; }
+        if (!now.includes(p.backend.node) || !self.lifecycle.active.includes(p.id)) { ids.push(p.id); }
+    }
+    if (ids.length === 0) { return true; }
+    let why: Vec<string> = [];
+    const receipts = self.repairCopies(blob, ids, why);
+    for (const p of selectedBackends(self.lifecycle.endpoints, ids)) {
+        if (!receiptFrom(receipts, p.node)) { throw because("new learner lacks verified retained byte transfer", why); }
+    }
+    self.proven(blob, receipts, selectedBackends(self.lifecycle.endpoints, ids), ids.length, 1, why);
+    return true;
+}
+/** Drops the copies of BLOB on the active nodes that are not among OWNERS, whose copies were just verified: after a
+ * change of the nodes, the bytes leave the nodes that no longer own them (a full disk gets its space back). No copy
+ * goes while a change of the nodes runs. */
+function Volume.trimRoot(self: Volume, blob: Store.Identity, owners: Vec<i64>, copies: i64): bool throws string {
+    if (self.lifecycle.target.length > 0 || owners.length < copies) { return false; }
+    let request = b"";
+    Store.writeIdentity(request, blob);
+    Codec.writeInt(request, self.lifecycle.generation);
+    const avoided = Memory.load(self.transport().avoid).nodes;
+    Codec.writeInt(request, avoided.length);
+    for (const node of avoided) { Codec.writeText(request, node); }
+    for (const p of self.lifecycle.endpoints) {
+        if (owners.includes(p.id) || !self.lifecycle.active.includes(p.id)) { continue; }
+        if (p.id === self.raft.id) {
+            self.dropCopy(blob);
+        } else {
+            try { self.byteCall(p, TRIM, request); } catch {}
+        }
+    }
+    return true;
+}
+/** The blobs of BLOBS that no root, mark or write in GENERATION needs, removed: their count. The caller holds the put gate. */
+export function Volume.removeUnreferenced(self: Volume, blobs: Vec<Store.Identity>, generation: i64): i64 throws string {
+    let removed: i64 = 0;
+    for (const blob of blobs) {
+        const index = Memory.load(self.rootIndex);
+        if (
+            !index.marked(blob.digest)
+                && !Lifecycle.capturedMark(self.lifecycle, blob.digest)
+                && !index.contains(blob, false)
+                && !self.transport().local.isFresh(blob, generation)
+        ) {
+            if (self.transport().local.remove(blob)) { removed += 1; }
+        }
+    }
+    return removed;
+}
+/** Removes this node's copy of BLOB, which it does not own (TRIM): not one whose bytes still wait in memory (KEPT). */
+export function Volume.dropCopy(self: Volume, blob: Store.Identity): bool throws string {
+    const local = self.transport().local;
+    if (!local.holdPuts()) { throw "trim cancelled"; }
+    let out = false; let fault: Option<string> = undefined;
+    if (!Memory.load(self.transport().kept).has(blob.digest)) {
+        let present = false;
+        try { local.disk.fileSize(Store.fileName(blob)); present = true; } catch { /* no such file: present stays false */ }
+        if (present) { try { out = local.remove(blob); } catch (e) { fault = e; } }
+    }
+    local.releasePuts();
+    if (fault !== undefined) { throw fault; }
+    return out;
+}
+export function Volume.repairRoot(
+    self: mut Volume, blob: Store.Identity, target: Vec<i64>
+): Vec<Store.Receipt> throws string {
+    let why: Vec<string> = [];
+    const receipts = self.repairCopies(blob, target, why);
+    self.proven(
+        blob, receipts, selectedBackends(self.lifecycle.endpoints, target), self.fs.policy.copies, self.fs.policy.domains, why
+    );
+    return receipts;
+}
+/** Checks one page of COUNT roots after AFTER, and repairs the copies that are missing or bad. */
+export function Volume.scrub(self: mut Volume, after: string, count: i64): Maintenance throws string {
+    self.barrier();
+    if (count < 1 || count > 4) { throw "scrub page admission"; }
+    const page = Memory.load(self.rootIndex).page(after, count);
+    let checked: i64 = 0;
+    let changed: i64 = 0;
+    let unconfirmed: i64 = 0;
+    let workBytes: i64 = 0;
+    // A root whose owner is unreachable or whose every copy is lost stays
+    // unconfirmed; it does not stop the repair of the other roots of the page.
+    for (const blob of page.roots) {
+        try {
+            const step = self.scrubRoot(blob); checked += 1;
+            workBytes += step.workBytes;
+            if (step.repaired) { changed += 1; }
+        } catch { unconfirmed += 1; workBytes += blob.length; }
+    }
+    try {
+        const built = self.stripeStep();
+        if (built) { changed += 1; }
+    } catch (error) {
+        sys.printError(`storage stripe work failed: ${error}`);
+    }
+    return Maintenance(self.applied, checked, changed, page.next, workBytes, unconfirmed);
+}
+type ScrubStep = {repaired: bool; workBytes: i64;};
+/** Inspect the owners of blob, restore missing or damaged copies from a verified one, and verify every copy. */
+function Volume.scrubRoot(self: mut Volume, blob: Store.Identity): ScrubStep throws string {
+    // Bytes of a small stored write that wait in KEPT have their durable copy in the range log until writeKept puts
+    // them on disk: an inspection now finds no file, and a repair wrote and synced every new small file once more,
+    // in the actor (a bench repaired 4 roots on nearly every cut and served 13 stats/s).
+    if (Memory.load(self.transport().kept).has(blob.digest)) { return ScrubStep(false, 0); }
+    // A piece of a stripe has one copy, on its stripe owner; another blob has the policy's copies.
+    const stripe = self.stripeOf(blob);
+    let copies = self.fs.policy.copies;
+    let domains = self.fs.policy.domains;
+    if (stripe !== undefined) { copies = 1; domains = 1; }
+    const selected = self.holders(blob);
+    let proofs: Vec<Store.Receipt> = [];
+    let missing: Vec<i64> = [];
+    let targets: Vec<i64> = [];
+    for (const node of selected) {
+        for (const p of self.lifecycle.endpoints) {
+            if (p.backend.node !== node) { continue; }
+            targets.push(p.id);
+            try { const proof = self.inspectAt(p, blob); proofs.push(proof); } catch { missing.push(p.id); }
+        }
+    }
+    // Each replica keeps the blobs of the stored writes it applies: the leader's own copy of a blob it does not own is
+    // checked too, and healed from the other copies.
+    let workBytes = blob.length * selected.length;
+    const repairing = missing.length > 0;
+    let why: Vec<string> = [];
+    if (repairing) {
+        const repaired = self.repairCopies(blob, missing, why);
+        for (const proof of repaired) { proofs.push(proof); }
+        workBytes += blob.length * (missing.length * 3 + selected.length);
+    }
+    self.proven(blob, proofs, selectedBackends(self.lifecycle.endpoints, targets), copies, domains, why);
+    // The other copies of a piece go only when every piece of its stripe is in place.
+    if (stripe !== undefined && !self.stripeWhole(stripe)) { return ScrubStep(repairing, workBytes); }
+    self.trimRoot(blob, targets, copies); return ScrubStep(repairing, workBytes);
+}
+/** The receipt of the copy of BLOB on node P, which reads and checks it. */
+function Volume.inspectAt(self: Volume, p: Protocol.Endpoint, blob: Store.Identity): Store.Receipt throws string {
+    if (p.id === self.raft.id) { return self.transport().local.inspect(blob, self.lifecycle.generation); }
+    let request = b"";
+    Store.writeIdentity(request, blob);
+    Codec.writeInt(request, self.lifecycle.generation);
+    const body = self.byteCall(p, "inspect", request);
+    let r = Codec.reader(body);
+    const receipt = r.receipt();
+    if (r.bad || !r.done() || receipt.node !== p.backend.node) { throw "invalid inspected receipt"; }
+    return receipt;
+}
+// Erasure-coded stripes. A stripe is full chunks (Store.MAX_CHUNK) of files not changed for EC_AFTER_MS and the
+// parities of an erasure code over them (vok/erasure): one copy of each piece, each on a node of its own
+// (Placement.stripeOwners), in place of the policy's copies. LRC(12,2,2) keeps 16 pieces for 12 chunks: 1.33x for 3x.
+// Each piece has a pin STRIPE_PREFIX + its digest whose roots are every piece in code order: a piece finds its stripe
+// with one lookup, and the pins keep all pieces while the stripe lives. The leader builds stripes in its scrub
+// (stripeStep): it commits the pins, writes each piece to its owner, and only then do the other copies go
+// (stripeWhole). A piece that no node has is rebuilt from the others, its group first (rebuildPiece). When at least half
+// of the chunks of a stripe are held by no file or object, the live chunks get the policy's copies back and the pins
+// go (dissolveStep); the collection then takes the rest.
+const EC_AFTER_MS: i64 = 86400000;
+const STRIPE_SCAN: i64 = 64;
+type Stripe = {pieces: Vec<Store.Identity>; index: i64; code: Erasure.Code;};
+/** VOK_STORAGE_EC_AFTER_MS, else EC_AFTER_MS; a negative value turns stripes off. */
+function ecAfter(): i64 {
+    const text = sys.environment("VOK_STORAGE_EC_AFTER_MS");
+    if (text !== undefined) {
+        const matched = parseI64(text).option();
+        if (matched !== undefined) { return matched; }
+    }
+    return EC_AFTER_MS;
+}
+/** The code of a stripe of PIECES pieces. */
+function stripeCode(pieces: i64): Option<Erasure.Code> {
+    if (pieces === 16) { return Erasure.lrc(12, 2, 2); }
+    if (pieces === 10) { return Erasure.lrc(6, 2, 2); }
+    if (pieces === 6) { return Erasure.reedSolomon(4, 2); }
+    return undefined;
+}
+/** The losses that the code of PIECES pieces survives. */
+function survives(pieces: i64): i64 { if (pieces === 6) { return 2; } return 3; }
+/** The code of a new stripe: the widest whose pieces fit the active nodes and that survives as many losses as the
+ * policy's copies do. None with one copy (nothing to save). */
+function Volume.newStripeCode(self: Volume): Option<Erasure.Code> {
+    const copies = self.fs.policy.copies; if (copies < 2) { return undefined; }
+    for (const pieces of [16, 10, 6]) {
+        if (pieces <= self.lifecycle.active.length && survives(pieces) >= copies - 1) { return stripeCode(pieces); }
+    }
+    return undefined;
+}
+/** The stripe of BLOB, when it is a piece of one. */
+export function Volume.stripeOf(self: Volume, blob: Store.Identity): Option<Stripe> {
+    const pin = self.lifecycle.pins.get(utf8(Lifecycle.STRIPE_PREFIX + blob.digest));
+    if (pin === undefined) { return undefined; } else {
+        const code = stripeCode(pin.roots.length);
+        if (pin.kind !== Lifecycle.STRIPE_PIN || code === undefined) { return undefined; }
+        for (const i of range(0, pin.roots.length)) {
+            if (Store.same(pin.roots[i], blob)) { return Stripe(pin.roots, i, code); }
+        }
+        return undefined;
+    }
+}
+/** The owners of PIECES among the nodes TARGET: at most as many pieces in a site as the code survives when the policy
+ * spans sites. */
+function Volume.stripeOwners(self: Volume, pieces: Vec<Store.Identity>, target: Vec<i64>): Vec<string> throws string {
+    let replicas: Vec<Placement.Replica> = [];
+    for (const backend of selectedBackends(self.lifecycle.endpoints, target)) {
+        replicas.push({ id: backend.node, provider: backend.provider, site: backend.site, durable: backend.durable });
+    }
+    let perSite = pieces.length; if (self.fs.policy.domains > 1) { perSite = survives(pieces.length); }
+    return Placement.stripeOwners(
+        utf8(pieces[0].tenant) + b"\u0000" + utf8(pieces[0].digest), replicas, pieces.length, perSite
+    );
+}
+export function Volume.pieceOwner(self: Volume, stripe: Stripe, target: Vec<i64>): string throws string {
+    const owners = self.stripeOwners(stripe.pieces, target);
+    return owners[stripe.index];
+}
+/** The nodes that hold BLOB: the owner of its piece, or its rendezvous owners (byteOwners). */
+export function Volume.holders(self: Volume, blob: Store.Identity): Vec<string> throws string {
+    const stripe = self.stripeOf(blob);
+    if (stripe !== undefined) {
+        return [self.pieceOwner(stripe, self.lifecycle.active)];
+    } else {
+        return self.byteOwners(blob, self.lifecycle.active);
+    }
+}
+function Volume.endpointIds(self: Volume, node: string): Vec<i64> {
+    let ids: Vec<i64> = [];
+    for (const p of self.lifecycle.endpoints) { if (p.backend.node === node) { ids.push(p.id); } }
+    return ids;
+}
+/** The checked bytes of BLOB from this node or its peers, with no rebuild. */
+function Volume.pieceBytes(self: Volume, blob: Store.Identity): bytes throws string {
+    const local = self.transport().local;
+    const read = local.read(blob).maybe(); if (read !== undefined) { return read; }
+    const data2 = local.cached(blob);
+    if (data2 !== undefined) { return data2; }
+    return self.fetchPeers(blob);
+}
+/** The piece of STRIPE that no node has, rebuilt from the pieces its code names (Erasure.Code.sources): the rest of its
+ * group first. A piece that cannot be read is left out, and the code names others. */
+export function Volume.rebuildPiece(self: Volume, stripe: Stripe): bytes throws string {
+    const n = stripe.pieces.length;
+    let available: Vec<bool> = [];
+    let read: Vec<Option<bytes>> = [];
+    for (const i of range(0, n)) { available.push(i !== stripe.index); read.push(undefined); }
+    while (true) {
+        const sources = stripe.code.sources(stripe.index, available);
+        if (sources === undefined) { throw "too many pieces of the stripe lost"; }
+        let complete = true;
+        for (const i of sources) {
+            if (read[i] !== undefined) { continue; }
+            try {
+                const data = self.pieceBytes(stripe.pieces[i]);
+                read[i] = data;
+            } catch {
+                available[i] = false;
+                complete = false;
+            }
+        }
+        if (!complete) { continue; }
+        let given: Vec<Option<bytes>> = [];
+        for (const i of range(0, n)) { given.push(undefined); }
+        for (const i of sources) { given[i] = read[i]; }
+        const data = stripe.code.rebuild(stripe.index, given);
+        const blob = stripe.pieces[stripe.index];
+        if (!Store.same(Store.identity(blob.tenant, data), blob)) {
+            throw "a rebuilt piece differs from its identity";
+        }
+        return data;
+    }
+}
+/** True when each piece of STRIPE has its copy on its owner: checked once for each leader and set of owners. */
+function Volume.stripeWhole(self: Volume, stripe: Stripe): bool {
+    let owners: Vec<string>;
+    try { owners = self.stripeOwners(stripe.pieces, self.lifecycle.active); } catch { return false; }
+    const key = wholeKey(stripe.pieces, owners);
+    if (Memory.load(self.transport().stripes).whole.has(key)) { return true; }
+    for (const i of range(0, stripe.pieces.length)) {
+        let held = false;
+        for (const p of self.lifecycle.endpoints) {
+            if (p.backend.node === owners[i]) { try { self.inspectAt(p, stripe.pieces[i]); held = true; } catch { /* the piece is not there: held stays false */ } }
+        }
+        if (!held) { return false; }
+    }
+    self.markWhole(key); return true;
+}
+function wholeKey(pieces: Vec<Store.Identity>, owners: Vec<string>): string {
+    let key = pieces[0].digest;
+    for (const owner of owners) { key += `:${owner}`; }
+    return key;
+}
+function Volume.markWhole(self: Volume, key: string): void {
+    Memory.update(self.transport().stripes, (w: mut StripeWork): bool => { w.whole.set(key, true); return true; });
+}
+/** One step of the leader's stripe work after a scrub page: STRIPE_SCAN inodes looked at for the full chunks of cold
+ * files, a stripe built when there are enough, and one stripe looked at for dissolution. */
+function Volume.stripeStep(self: mut Volume): bool throws string {
+    const after = ecAfter();
+    const code = self.newStripeCode();
+    if (self.raft.role !== 2 || self.lifecycle.target.length > 0 || after < 0 || code === undefined) {
+        return false;
+    }
+    const k = code.data;
+    const zero: bytes = new Array(Store.MAX_CHUNK).fill(0u); const empty = Store.identity(self.fs.policy.tenant, zero);
+    let work = Memory.load(self.transport().stripes);
+    const cutoff = (sys.time() - after) * 1000000;
+    const end = self.fs.inodes.capacity();
+    let examined: i64 = 0;
+    while (examined<STRIPE_SCAN && work.candidates.length < k) {
+        if (work.cursor >= end) { work.cursor = 0; break; } const slot = work.cursor; work.cursor += 1; examined += 1;
+        const inode = self.fs.inodes.getAtSlot(slot);
+        if (inode !== undefined) {
+            if (inode.kind !== "file" || inode.modified > cutoff || inode.tier > 0) { continue; }
+            // A chunk of zeros repeats in many files and would give parities that repeat: it keeps its copies.
+            for (const i of range(0, inode.extents.length)) {
+                const blob = inode.extents.at(i).blob;
+                if (
+                    blob.length !== Store.MAX_CHUNK
+                        || Store.same(blob, empty)
+                        || Lifecycle.rootsContain(work.candidates, blob)
+                        || !self.retains(blob)
+                        || self.stripeOf(blob) !== undefined
+                ) {
+                    continue;
+                }
+                work.candidates.push(blob);
+            }
+        }
+    }
+    let members: Vec<Store.Identity> = [];
+    if (work.candidates.length >= k) {
+        let rest: Vec<Store.Identity> = [];
+        for (const i of range(0, work.candidates.length)) {
+            if (i < k) { members.push(work.candidates[i]); } else { rest.push(work.candidates[i]); }
+        }
+        work.candidates = rest;
+    }
+    // Only the scan's own fields go back: markWhole and dissolveStep change the others while the scan waits.
+    const cursor = work.cursor; const candidates = work.candidates;
+    Memory.update(self.transport().stripes, (kept: mut StripeWork): bool => { kept.cursor = cursor; kept.candidates = candidates; return true; });
+    let built = false;
+    if (members.length === k) {
+        try {
+            self.buildStripe(members, code);
+            built = true;
+        } catch (error) {
+            sys.printError(`storage stripe not built: ${error}`);
+        }
+    }
+    self.dissolveStep(); return built;
+}
+/** Builds the stripe of MEMBERS: the parities, the pins (so each piece is retained), each piece on its owner, then the
+ * other copies of each piece go. */
+function Volume.buildStripe(self: mut Volume, members: Vec<Store.Identity>, code: Erasure.Code): bool throws string {
+    let data: Vec<bytes> = []; for (const blob of members) { data.push(self.fetch(blob)); }
+    let pieces = members;
+    let bytes = data;
+    for (const p of code.encode(data)) { pieces.push(Store.identity(members[0].tenant, p)); bytes.push(p); }
+    for (const i of range(0, pieces.length)) {
+        for (const j of range(i + 1, pieces.length)) {
+            if (pieces[i].digest === pieces[j].digest) { throw "two pieces of the stripe are equal"; }
+        }
+    }
+    const owners = self.stripeOwners(pieces, self.lifecycle.active);
+    for (const piece of pieces) {
+        self.mutateLifecycle(
+            { kind: "pin", id: Lifecycle.STRIPE_PREFIX + piece.digest, profile: Lifecycle.STRIPE_PIN, roots: pieces }
+        );
+    }
+    for (const i of range(0, pieces.length)) {
+        let why: Vec<string> = [];
+        const receipts = self.transferReceipts(pieces[i], bytes[i], self.endpointIds(owners[i]), false, why);
+        if (receipts.length !== 1) { throw because("a stripe owner gave no receipt", why); }
+    }
+    self.markWhole(wholeKey(pieces, owners));
+    for (const i of range(0, pieces.length)) { self.trimRoot(pieces[i], self.endpointIds(owners[i]), 1); }
+    return true;
+}
+/** One stripe looked at, in the order of its pins (by the pin of its first piece): when no file or object holds half
+ * of its chunks, the chunks still held get the policy's copies back, and then the pins of the stripe go. */
+function Volume.dissolveStep(self: mut Volume): bool throws string {
+    const work = self.transport().stripes;
+    let cursor = self.lifecycle.pins.keyedAfter(utf8(Lifecycle.STRIPE_PREFIX), utf8(Memory.load(work).dissolve));
+    const row = cursor.next();
+    if (row === undefined) {
+        Memory.update(work, (w: mut StripeWork): bool => { w.dissolve = ""; return true; });
+        return false;
+    }
+    const pin = row;
+    Memory.update(work, (w: mut StripeWork): bool => { w.dissolve = pin.id; return true; });
+    const code = stripeCode(pin.roots.length);
+    if (code === undefined || pin.id !== Lifecycle.STRIPE_PREFIX + pin.roots[0].digest) { return false; }
+    // Each pin of the stripe holds each piece once: a chunk with no more references than that is held by nothing else.
+    const index = Memory.load(self.rootIndex); let live: Vec<Store.Identity> = []; let dead: i64 = 0;
+    for (const i of range(0, code.data)) {
+        if (index.referenceCount(pin.roots[i]) > pin.roots.length) { live.push(pin.roots[i]); } else { dead += 1; }
+    }
+    if (dead * 2 < code.data) { return false; }
+    for (const blob of live) {
+        const data = self.fetch(blob);
+        let why: Vec<string> = [];
+        const receipts = self.placeBytes(blob, data, why);
+        self.proven(blob, receipts, self.fs.policy.backends, self.fs.policy.copies, self.fs.policy.domains, why);
+    }
+    for (const piece of pin.roots) {
+        self.mutateLifecycle({ kind: "release", id: Lifecycle.STRIPE_PREFIX + piece.digest });
+    }
+    return true;
+}

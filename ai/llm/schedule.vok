@@ -1,0 +1,304 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/schedule: hardware capability profiles, analytical occupancy/Roofline pruning, and multi-axis GEMM
+// schedule encoding. Replaces scattered architecture heuristics with one first-principles physics model so any
+// unseen GPU or model geometry automatically prunes invalid schedules and tunes over the Pareto frontier.
+import * as Math from "vok/math";
+import * as K from "@vok/hw/kernel";
+import {Gpu} from "@vok/hw/gpu";
+import {MX4, NV4, isFp4, isK} from "../quant.vok";
+
+/** Workgroup geometry and staging constants shared by schedule planning and GEMM lowering. */
+export const GEMM_WARPS: i64 = 8;
+export const GEMM_STAGES: i64 = 4;
+export const WORDS_SLAB: i64 = 512;
+export const NV_TILES: Vec<i64> = [2, 4, 8, 12, 14, 16];
+
+/** Hardware capability and resource-limit profile derived solely from runtime ISA queries (zero GPU name matching). */
+export type DeviceProfile = {
+    backend: string;
+    arch: string;
+    unified: bool;
+    coherentHost: bool;
+    isa: string;
+    waveWidth: i64;
+    sharedLimitBytes: i64;
+    fp4TensorCore: bool;
+    mxfp4TensorCore: bool;
+    fp4Cvt: bool;
+    fp8TensorCore: bool;
+    wgmma: bool;
+    tcgen05: bool;
+    cdnaFp8Mfma: bool;
+    cdnaFp4Mfma: bool;
+    mma: bool;
+    mmaPack: bool;
+    mmaWords: bool;
+    bf16Nv: bool;
+    tma: bool;
+    atomics: bool;
+    regLimitPerSm: i64;
+    maxThreadsPerSm: i64;
+};
+
+/** Derives a DeviceProfile from backend `kind` ("cpu"|"cuda"|"hip"|"metal"), `arch`, `unified`, and `exact`. */
+export function deviceProfileFor(
+    kind: string, arch: string, unified: bool = false, exact: bool = false, coherentHost: bool = false
+): DeviceProfile {
+    if (kind === "cpu" || kind === "") {
+        return {
+            backend: "cpu", arch: "host", unified: true, coherentHost: true, isa: "scalar", waveWidth: 1,
+            sharedLimitBytes: 0, fp4TensorCore: false, mxfp4TensorCore: false, fp4Cvt: false, fp8TensorCore: false,
+            wgmma: false, tcgen05: false, cdnaFp8Mfma: false, cdnaFp4Mfma: false, mma: false, mmaPack: false,
+            mmaWords: false, bf16Nv: false, tma: false, atomics: false, regLimitPerSm: 0, maxThreadsPerSm: 0
+        };
+    }
+    const fp4 = K.hasFp4Mma(kind, arch);
+    const tcgen05 = K.hasTcgen05(kind, arch);
+    const wgmma = K.hasWgmma(kind, arch);
+    const fp4Cvt = K.hasFp4Cvt(kind, arch);
+    const cdnaFp8 = K.hasCdnaFp8Mfma(kind, arch);
+    const cdnaFp4 = K.hasCdnaFp4Mfma(kind, arch);
+    const mxfp4 = K.hasMxfp4Mma(kind, arch);
+    const pack = K.hasMmaPack(kind, arch);
+    const words = K.hasMmaWords(kind, arch);
+    const fp8 = (pack && K.hasFp8Mma(kind, arch)) || cdnaFp8;
+    const mma = K.hasMma(kind, arch);
+    const tma = K.hasTma(kind, arch);
+    const smem = K.sharedLimit(kind, arch);
+    const wave = K.waveSize(kind, arch);
+    const atomics = kind === "cuda" || kind === "hip" || kind === "metal";
+    const isa = tcgen05 ? "tcgen05"
+        : fp4 ? "fp4_tc"
+        : cdnaFp4 ? "cdna4_mfma"
+        : wgmma ? "wgmma"
+        : cdnaFp8 ? "cdna3_mfma"
+        : words ? "word_wmma"
+        : pack ? "pack_mma"
+        : mma ? "mma"
+        : "scalar";
+    const regLimit = kind === "metal" ? 32768 : (cdnaFp8 || cdnaFp4) ? 131072 : 65536;
+    const maxThreads = kind === "metal" ? 1024 : (wgmma || tcgen05 || cdnaFp8 || cdnaFp4) ? 2048 : kind === "hip" ? 1024 : 1536;
+    return {
+        backend: kind, arch: arch, unified: unified, coherentHost: unified || coherentHost, isa: isa,
+        waveWidth: wave, sharedLimitBytes: smem, fp4TensorCore: fp4, mxfp4TensorCore: mxfp4, fp4Cvt: fp4Cvt,
+        fp8TensorCore: fp8, wgmma: wgmma, tcgen05: tcgen05, cdnaFp8Mfma: cdnaFp8, cdnaFp4Mfma: cdnaFp4,
+        mma: mma, mmaPack: pack, mmaWords: words,
+        bf16Nv: !exact && (words || (pack && !fp4 && !tcgen05)), tma: tma, atomics: atomics,
+        regLimitPerSm: regLimit, maxThreadsPerSm: maxThreads
+    };
+}
+
+/** Derives a DeviceProfile from a live GPU handle (undefined: host CPU). */
+export function deviceProfile(gpu?: Gpu, exact: bool = false): DeviceProfile {
+    if (gpu === undefined) { return deviceProfileFor("cpu", "host", true, exact, true); }
+    const g = gpu!;
+    return deviceProfileFor(g.kind, g.arch, g.unified(), exact, g.coherentHost());
+}
+
+/** Analytical workgroup occupancy (active CTAs per SM/CU) from shared memory, VGPRs/thread, and thread count.
+ * Returns 0 when a schedule exceeds hardware shared memory or register limits (pruned before compilation). */
+export function estimateOccupancy(
+    prof: DeviceProfile, sharedBytes: i64, vgprsPerThread: i64, threads: i64
+): i64 {
+    if (prof.backend === "cpu" || threads <= 0 || vgprsPerThread <= 0 || vgprsPerThread > 256) { return 0; }
+    if (sharedBytes > prof.sharedLimitBytes) { return 0; }
+    const bySmem = sharedBytes > 0 ? prof.sharedLimitBytes / sharedBytes : 8;
+    const byRegs = prof.regLimitPerSm / (vgprsPerThread * threads);
+    const byThreads = prof.maxThreadsPerSm / threads;
+    return Math.minI64(Math.minI64(bySmem, byRegs), byThreads);
+}
+
+/** Multi-axis GEMM execution schedule tuned per `(shape, rowBucket)` via `Gpu.tune`. */
+export type GemmSchedule = {
+    mode: i64;
+    tiles: i64;
+    cols: i64;
+    splits: i64;
+    pingPong: bool;
+};
+
+/** Bijectively encodes a GemmSchedule into one positive i64 choice token for `Gpu.tune`. */
+export function encodeGemmSchedule(s: GemmSchedule): i64 {
+    assert(s.mode >= 0 && s.mode <= 15);
+    assert(s.cols >= 1 && s.cols <= 3);
+    assert(s.tiles >= 1 && s.tiles <= 31);
+    assert(s.splits >= 1 && s.splits <= 63);
+    const pp: i64 = s.pingPong ? 1 : 0;
+    return ((((s.mode * 2 + pp) * 4 + s.cols) * 32 + s.tiles) * 64) + s.splits;
+}
+
+/** Decodes an i64 choice token back into its exact GemmSchedule. */
+export function decodeGemmSchedule(code: i64): GemmSchedule {
+    const splits = code % 64;
+    const r1 = code / 64;
+    const tiles = r1 % 32;
+    const r2 = r1 / 32;
+    const cols = r2 % 4;
+    const r3 = r2 / 4;
+    const pingPong = (r3 % 2) === 1;
+    const mode = r3 / 2;
+    return { mode: mode, tiles: tiles, cols: cols, splits: splits, pingPong: pingPong };
+}
+
+/** Workgroups launched for a GEMM of `n` output rows, `rows` tokens, `tiles` (16-row M tiles), and `cols` (16-row N
+ * blocks per warp), before split-K multiplication. */
+export function gemmGroupsFor(n: i64, rows: i64, tiles: i64, cols: i64 = 1): i64 {
+    const perGroup = Math.maxI64(1, cols) * GEMM_WARPS;
+    return ((n / 16 + perGroup - 1) / perGroup) * ((rows + 16 * tiles - 1) / (16 * tiles));
+}
+
+/** Shared memory bytes required by `gemmWordsNvKernel` for `(kk, tiles, pingPong)`. */
+export function wordsNvSharedBytes(kk: i64, tiles: i64, pingPong: bool): i64 {
+    const slab = Math.minI64(kk, Math.maxI64(64, WORDS_SLAB / (2 * tiles)));
+    const xsBytes = 16 * tiles * (slab + 8) * 2 * (pingPong ? 2 : 1);
+    return xsBytes + 32 + 1024; // stage (16 F16) + pairs LUT (256 I32)
+}
+
+/** Shared memory bytes required by packed-MMA NV4 GEMM (`gemmKernel` / `gemmPackUnitsNvKernel`). */
+export function packNvSharedBytes(tiles: i64, fp8Pack: bool = false): i64 {
+    return GEMM_STAGES * (16 * tiles) * (fp8Pack ? 52 : 80);
+}
+
+/** Legal M-tile counts (multiples of 16 rows) derived analytically from device profile, weight format, and row count. */
+export function gemmTilesFor(prof: DeviceProfile, format: i64, rows: i64, stride: i64 = 0): Vec<i64> {
+    const short = stride === 0 && rows <= 64;
+    if (prof.sharedLimitBytes <= 32768) { return [2]; }
+    const fp4Fmt = isFp4(format);
+    const words = stride === 0 && (format === 4 || fp4Fmt) && prof.mmaWords;
+    if (prof.mmaWords) {
+        if (words && fp4Fmt && rows >= 128) { return [2, 4, 6, 8]; }
+        return words || short ? [1, 2, 4] : [4];
+    }
+    const fp4Tiles = rows <= 32 ? [1, 2] : rows <= 64 ? [2, 4] : rows <= 128 ? [2, 4, 8] : NV_TILES;
+    if (format === NV4 && (prof.fp4TensorCore || prof.tcgen05)) { return fp4Tiles; }
+    if (format === MX4 && (prof.mxfp4TensorCore || prof.cdnaFp4Mfma)) { return fp4Tiles; }
+    if (prof.sharedLimitBytes <= 65536) { return [4]; }
+    return short && prof.mmaPack ? [1, 2, 4, 8] : [2, 4, 8];
+}
+
+/** Multi-axis MoE unit GEMM schedule tuned per `(unit, k, tiles, capBucket)` via `Gpu.tune`. */
+export type UnitSchedule = { cols: i64; pingPong: bool; };
+/** Bijectively encodes a UnitSchedule into one positive i64 choice token for `Gpu.tune`. */
+export function encodeUnitSchedule(s: UnitSchedule): i64 {
+    assert(s.cols >= 1 && s.cols <= 3);
+    return s.cols * 2 + (s.pingPong ? 1 : 0);
+}
+/** Decodes an i64 choice token back into its exact UnitSchedule. */
+export function decodeUnitSchedule(code: i64): UnitSchedule {
+    return { cols: code / 2, pingPong: (code % 2) === 1 };
+}
+/** Analytical occupancy-pruned multi-axis schedule candidates for MoE unit GEMMs (`gemmWordsUnitsNv` /
+ * `gemmPackUnitsNv`), replacing fixed per-ISA column heuristics with first-principles pruning + `Gpu.tune`. */
+export function pruneUnitSchedules(
+    prof: DeviceProfile, outBlocks: i64, kk: i64, tiles: i64, fuseSilu: bool
+): Vec<UnitSchedule> {
+    const threads = 32 * GEMM_WARPS;
+    let out: Vec<UnitSchedule> = [];
+    if (prof.mmaWords) {
+        const colList: Vec<i64> = fuseSilu ? [2] : (outBlocks >= 2 * GEMM_WARPS && tiles <= 6 ? [1, 2] : [1]);
+        for (const cols of colList) {
+            const vgprs = 24 + 8 * tiles * cols;
+            const sOcc = estimateOccupancy(prof, wordsNvSharedBytes(kk, tiles, false), vgprs, threads);
+            const dOcc = estimateOccupancy(prof, wordsNvSharedBytes(kk, tiles, true), vgprs, threads);
+            if (sOcc === 0 && dOcc === 0) { continue; }
+            if (dOcc >= 2 && tiles <= 6) {
+                out.push({ cols: cols, pingPong: true });
+                if (sOcc > dOcc) { out.push({ cols: cols, pingPong: false }); }
+            } else if (sOcc > 0) {
+                out.push({ cols: cols, pingPong: false });
+            } else {
+                out.push({ cols: cols, pingPong: true });
+            }
+        }
+        if (out.length === 0) { out.push({ cols: fuseSilu ? 2 : 1, pingPong: tiles <= 6 }); }
+        return out;
+    }
+    if (prof.mmaPack) {
+        const colList: Vec<i64> = fuseSilu ? [2] : (outBlocks >= 2 * GEMM_WARPS && tiles <= 4 ? [1, 2] : [1]);
+        for (const cols of colList) {
+            const vgprs = 28 + 8 * tiles * cols;
+            if (estimateOccupancy(prof, packNvSharedBytes(tiles), vgprs, threads) > 0) {
+                out.push({ cols: cols, pingPong: false });
+            }
+        }
+        if (out.length === 0) { out.push({ cols: fuseSilu ? 2 : 1, pingPong: false }); }
+        return out;
+    }
+    return [{ cols: fuseSilu ? 2 : 1, pingPong: false }];
+}
+
+/** Analytical Roofline + occupancy candidate generator for a dense GEMM `(n, kk, rows, format)`.
+ * Prunes any `(tiles, cols, pingPong, splits)` combination that overflows shared memory or spills registers, then
+ * emits the Pareto-optimal multi-axis schedule list for `Gpu.tune` (typically 4..20 candidates). */
+export function pruneGemmSchedules(
+    prof: DeviceProfile, n: i64, kk: i64, rows: i64, format: i64, modes: Vec<i64>, maxSplits: i64,
+    waveSlots: i64, stride: i64 = 0, exact: bool = false
+): Vec<GemmSchedule> {
+    const outBlocks = n / 16;
+    const threads = 32 * GEMM_WARPS;
+    const wordNv = stride === 0 && isFp4(format) && prof.mmaWords;
+    const packNv = stride === 0 && isFp4(format) && prof.mmaPack && !prof.fp4TensorCore && !prof.tcgen05 && !exact;
+    const fp8Pack = packNv && format === NV4 && prof.fp8TensorCore && !prof.wgmma && !prof.cdnaFp8Mfma;
+    const tileList = gemmTilesFor(prof, format, rows, stride);
+    let out: Vec<GemmSchedule> = [];
+    for (const tiles of tileList) {
+        let colList: Vec<i64> = [1];
+        if (wordNv) {
+            if (tiles <= 4 && kk >= 64 * outBlocks && outBlocks > 2 * GEMM_WARPS && outBlocks <= 3 * GEMM_WARPS) {
+                colList = [1, 2, 3];
+            } else if ((tiles <= 6 && outBlocks >= 2 * GEMM_WARPS) || (tiles <= 4 && outBlocks > GEMM_WARPS)) {
+                colList = [1, 2];
+            }
+        } else if (packNv && outBlocks >= 2 * GEMM_WARPS && (fp8Pack ? tiles <= 8 : tiles <= 4)) {
+            colList = [1, 2];
+        }
+        for (const cols of colList) {
+            let ppList: Vec<bool> = [false];
+            if (wordNv) {
+                // Wave32 16x16 F32 WMMA holds 8 VGPRs per accumulator tile + ~24 base VGPRs for ring/indices.
+                const vgprs = 24 + 8 * tiles * cols;
+                const sBytes = wordsNvSharedBytes(kk, tiles, false);
+                const dBytes = wordsNvSharedBytes(kk, tiles, true);
+                const sOcc = estimateOccupancy(prof, sBytes, vgprs, threads);
+                const dOcc = estimateOccupancy(prof, dBytes, vgprs, threads);
+                if (sOcc === 0 && dOcc === 0) { continue; }
+                if (dOcc >= 2 && tiles <= 6) {
+                    ppList = tiles === 6 && sOcc > dOcc ? [true, false] : [true];
+                } else if (sOcc > 0) {
+                    ppList = [false];
+                } else {
+                    ppList = [true];
+                }
+            } else if (packNv) {
+                const vgprs = 28 + 8 * tiles * cols;
+                if (estimateOccupancy(prof, packNvSharedBytes(tiles, fp8Pack), vgprs, threads) === 0) { continue; }
+            }
+            for (const pingPong of ppList) {
+                let splitsList: Vec<i64> = [1];
+                if (maxSplits >= 2) {
+                    const groups = gemmGroupsFor(n, rows, tiles, cols);
+                    const waveCap = waveSlots > 0 ? (kk >= 4 * n ? 4 * waveSlots : 2 * waveSlots) : 0;
+                    if (isK(format) || waveCap === 0 || groups < waveCap) {
+                        const extra = (waveSlots > 0 && groups < waveSlots)
+                            ? (kk >= 4 * n ? [2, 4, 8, 16] : [2, 4, 8])
+                            : (kk >= 4 * n ? [2, 4, 8] : [2, 4]);
+                        for (const sp of extra) { if (sp <= maxSplits) { splitsList.push(sp); } }
+                    }
+                }
+                for (const splits of splitsList) {
+                    for (const mode of modes) {
+                        if (mode > 3 && tiles % 2 !== 0) { continue; }
+                        if (wordNv && (mode > 3 || (tiles > 4 && tiles !== 6 && tiles !== 8))) { continue; }
+                        out.push({ mode: mode, tiles: tiles, cols: cols, splits: splits, pingPong: pingPong });
+                    }
+                }
+            }
+        }
+    }
+    if (out.length === 0) {
+        out.push({ mode: modes[0], tiles: tileList[0], cols: 1, splits: 1, pingPong: false });
+    }
+    return out;
+}

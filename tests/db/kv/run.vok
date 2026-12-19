@@ -1,0 +1,695 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The KV server (db/kv): what it acknowledged survives a stop by TERM or KILL and the restart after, under each
+// appendfsync policy and over several shards; commands on the keys of several shards answer in order; AUTH; and in a
+// VokDB SQL server, the SQL roles' logins and the grants of the view vokdb_kv, which reads the keys.
+import {Stream, Child, spawnOptions} from "vok/system";
+import * as Task from "vok/task";
+import {expect} from "vok/test";
+import * as Pg from "vok/sql/postgres";
+import {scratch, fail} from "@vok/tools/harness";
+import {Options, serveReporting, defaultOptions} from "../../../db/server/server.vok";
+import {memorySize, standalone, serve} from "../../../db/kv/server.vok";
+import {array, bulk, intOf} from "../../../db/kv/resp.vok";
+import {Keyspace} from "../../../db/kv/space.vok";
+import {commandTable, specOf, execute} from "../../../db/kv/commands.vok";
+import {Call} from "../../../db/kv/common.vok";
+import {sha1} from "vok/crypto";
+import {hexEncode} from "vok/text";
+
+type Node = {child: Child; stream: Stream; port: i64; pg: i64;};
+const PASSWORD = "server-pw";
+
+function request(args: Vec<bytes>): bytes {
+    let out = b""; array(out, args.length); for (const arg of args) { bulk(out, arg); } return out;
+}
+function exchange(st: Stream, args: Vec<bytes>, expected: bytes): void {
+    st.write(request(args)); expect(string(st.readExact(expected.length))).toEqual(string(expected));
+}
+/** The child: MODE is an appendfsync policy (one shard), "shards" (four), "auth" (a server password) or "pg" (a SQL
+ * server with its KV port). */
+function node(args: Vec<string>): void {
+    // EOF ends only this suite's child if an assertion stops the parent.
+    Task.spawn((): i64 => { sys.stdin().readAll(); sys.exit(0); return 0; });
+    const mode = args[1]; const dir = args[2]; const port = intOf(utf8(args[3]))!;
+    if (mode === "pg") {
+        const server = defaultOptions(dir);
+        const options: Options = {
+            ...server, port: intOf(utf8(args[4]))!, maxConnections: 16, syncTimeout: 2000, kafkaTopic: "", kvPort: port
+        };
+        const bound = Task.cell<i64>(0); const kvBound = Task.cell<i64>(0);
+        announce([bound, kvBound]);
+        let code: i64;
+        try {
+            code = serveReporting(options, bound, Task.cell<i64>(0), kvBound);
+        } catch (error) { fail(error); return; }
+        sys.exit(code);
+        return;
+    }
+    let o = standalone(port); o.dir = dir; o.threads = 1;
+    if (mode === "shards") {
+        o.threads = 4;
+    } else if (mode === "auth") {
+        o.password = PASSWORD;
+    } else {
+        o.appendfsync = mode;
+    }
+    announce([o.bound]);
+    let code: i64;
+    try { code = serve(o); } catch (error) { fail(error); return; }
+    sys.exit(code);
+}
+/** Prints `up 1` on stdout once each cell of UP holds its port, `up 0` once one failed: the parent waits for it. */
+function announce(up: Vec<Task.Cell<i64>>): void {
+    Task.thread((): i64 => {
+        let ok = true;
+        for (const c of up) {
+            let at = c.version(); while (c.load() === 0) { at = c.wait(at, -1); }
+            if (c.load() < 0) { ok = false; }
+        }
+        console.log(ok ? "up 1" : "up 0");
+        return 0;
+    });
+}
+/** Starts a child and waits until it says its ports listen (announce). */
+function start(dir: string, mode: string): Node {
+    const probe = sys.listen("127.0.0.1", 0); const port = probe.port();
+    const pgProbe = sys.listen("127.0.0.1", 0); const pg = pgProbe.port();
+    probe.dispose(); pgProbe.dispose();
+    const defaults = spawnOptions();
+    const child = sys.spawn(
+        sys.executable(),
+        ["node", mode, dir, `${port}`, `${pg}`],
+        {...defaults, stdin: { kind: "pipe" }, stdout: { kind: "pipe" }, stderr: { kind: "inherit" }}
+    );
+    let said = ""; const out = child.stdout()!; out.timeout(20000);
+    while (!said.includes("up 1\n") && !said.includes("up 0\n")) {
+        let more = b""; more = out.read(256).valueOr(more);
+        if (more.length === 0) { child.dispose(); fail("KV child did not start in 20 s"); }
+        said += string(more);
+    }
+    if (said.includes("up 0")) { child.dispose(); fail("KV child failed to start"); }
+    const st = sys.connect("127.0.0.1", port)!;
+    st.timeout(5000);
+    if (mode === "auth") { exchange(st, [b"AUTH", utf8(PASSWORD)], b"+OK\r\n"); }
+    if (mode !== "pg") { exchange(st, [b"PING"], b"+PONG\r\n"); }
+    return { child, stream: st, port, pg };
+}
+/** Signals at once after the last reply: no SAVE or idle sync comes between. TERM syncs, writes a snapshot and exits 0. */
+function stop(server: Node, signal: i64): void {
+    server.child.kill(signal);
+    const matched = server.child.wait()!;
+    // The child says why it stopped on its stdout, which nothing reads after `up`: a failure shows it.
+    let said = ""; try { said = string(server.child.stdout()!.readAll()); } catch {}
+    switch (matched.kind) {
+        case "signal": { const value = matched.signal; expect(value).toEqual(signal); break; }
+        case "code": {
+            const value = matched.code; expect(signal).toBe(15); expect(`exit ${value} ${said}`).toBe("exit 0 "); break;
+        }
+    }
+    server.stream.dispose(); expect(server.child.dispose()).toBe(true);
+}
+function restart(dir: string, mode: string, signal: i64): void {
+    const first = start(dir, mode); const st = first.stream;
+    exchange(st, [b"SET", b"string", b"hello"], b"+OK\r\n");
+    // The writes of several connections in one pass share one log write, still before any reply.
+    let others: Vec<Stream> = [];
+    for (const i of range(0, 4)) {
+        const other = sys.connect("127.0.0.1", first.port);
+        other.timeout(5000);
+        others.push(other);
+    }
+    for (const i of range(0, 4)) { others[i].write(request([b"SET", utf8(`pass${i}`), b"v"])); }
+    for (const other of others) { expect(other.readExact(5)).toEqual(b"+OK\r\n"); other.dispose(); }
+    exchange(st, [b"MSET", b"a", b"1", b"b", b"2", b"c", b"3"], b"+OK\r\n");
+    exchange(st, [b"HSET", b"hash", b"name", b"Ana"], b":1\r\n");
+    exchange(st, [b"ZADD", b"zset", b"2", b"two", b"1", b"one"], b":2\r\n");
+    exchange(st, [b"SET", b"gone", b"x", b"PX", b"1"], b"+OK\r\n");
+    stop(first, signal);
+    const second = start(dir, mode); const again = second.stream;
+    exchange(again, [b"GET", b"string"], b"$5\r\nhello\r\n");
+    for (const i of range(0, 4)) { exchange(again, [b"GET", utf8(`pass${i}`)], b"$1\r\nv\r\n"); }
+    exchange(again, [b"MGET", b"a", b"b", b"c"], b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n");
+    exchange(again, [b"HGET", b"hash", b"name"], b"$3\r\nAna\r\n");
+    exchange(again, [b"ZRANGE", b"zset", b"0", b"-1"], b"*2\r\n$3\r\none\r\n$3\r\ntwo\r\n");
+    exchange(again, [b"GET", b"gone"], b"$-1\r\n");
+    exchange(again, [b"RPUSH", b"list", b"one", b"two"], b":2\r\n");
+    exchange(again, [b"SELECT", b"7"], b"+OK\r\n");
+    exchange(again, [b"SET", b"string", b"other-db"], b"+OK\r\n");
+    exchange(again, [b"MULTI"], b"+OK\r\n");
+    exchange(again, [b"SET", b"transaction", b"committed"], b"+QUEUED\r\n");
+    exchange(again, [b"INCR", b"counter"], b"+QUEUED\r\n");
+    exchange(again, [b"EXEC"], b"*2\r\n+OK\r\n:1\r\n");
+    stop(second, signal);
+    const third = start(dir, mode); const read = third.stream;
+    exchange(read, [b"LRANGE", b"list", b"0", b"-1"], b"*2\r\n$3\r\none\r\n$3\r\ntwo\r\n");
+    exchange(read, [b"GET", b"transaction"], b"$-1\r\n");
+    exchange(read, [b"SELECT", b"7"], b"+OK\r\n");
+    exchange(read, [b"GET", b"string"], b"$8\r\nother-db\r\n");
+    exchange(read, [b"MGET", b"transaction", b"counter"], b"*2\r\n$9\r\ncommitted\r\n$1\r\n1\r\n");
+    stop(third, signal);
+    console.log(`KV restart: ${mode} signal ${signal} passed`);
+}
+/** RESP for an error a script raised on its line 1. */
+function scriptError(text: string, body: string): bytes {
+    return utf8(`-${text} script: ${hexEncode(sha1(utf8(body)))}, on @user_script:1.\r\n`);
+}
+/** EVAL and SCRIPT on several shards: a script reaches keys of any shard, declared or not, atomically. */
+function scripts(st: Stream): void {
+    exchange(st, [b"EVAL", b"return redis.call('SET', KEYS[1], ARGV[1])", b"1", b"a", b"1"], b"+OK\r\n");
+    exchange(
+        st, [b"EVAL", b"local n = 0 for i = 1, 20 do n = n + redis.call('INCR', 'c' .. i) end return n", b"0"],
+        b":20\r\n"
+    );
+    exchange(
+        st, [b"EVAL", b"return {redis.call('GET', 'c1'), redis.call('MGET', 'c2', 'c3'), 'x', nil, 'y'}", b"0"],
+        b"*3\r\n$1\r\n1\r\n*2\r\n$1\r\n1\r\n$1\r\n1\r\n$1\r\nx\r\n"
+    );
+    exchange(
+        st, [b"EVAL", b"redis.call('HSET', KEYS[1], 'f', 'v') return redis.pcall('INCR', KEYS[1])", b"1", b"h"],
+        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+    );
+    const failing = "return redis.call('INCR', KEYS[1])";
+    exchange(
+        st, [b"EVAL", utf8(failing), b"1", b"h"],
+        scriptError("WRONGTYPE Operation against a key holding the wrong kind of value", failing)
+    );
+    const body = "return ARGV[1] .. KEYS[1]";
+    const sha = utf8(hexEncode(sha1(utf8(body))));
+    exchange(st, [b"SCRIPT", b"LOAD", utf8(body)], utf8(`$40\r\n${string(sha)}\r\n`));
+    exchange(st, [b"SCRIPT", b"EXISTS", sha, b"0000"], b"*2\r\n:1\r\n:0\r\n");
+    exchange(st, [b"EVALSHA", sha, b"1", b"k", b"v"], b"$2\r\nvk\r\n");
+    exchange(st, [b"EVALSHA", b"ffff", b"0"], b"-NOSCRIPT No matching script. Please use EVAL.\r\n");
+    exchange(st, [b"EVAL", b"return cjson.encode({a = tonumber(ARGV[1])})", b"0", b"5"], b"$7\r\n{\"a\":5}\r\n");
+    const writes = "return redis.call('SET', 'x', 1)";
+    exchange(
+        st,
+        [b"EVAL_RO", utf8(writes), b"0"],
+        scriptError("ERR Write commands are not allowed from read-only scripts.", writes)
+    );
+    exchange(
+        st, [b"EVAL", b"x = 1", b"0"],
+        scriptError("ERR user_script:1: Script attempted to create global variable 'x'", "x = 1")
+    );
+    exchange(st, [b"EVAL", b"return redis.status_reply('FINE')", b"0"], b"+FINE\r\n");
+    exchange(st, [b"EVAL", b"return 1", b"5", b"a"], b"-ERR Number of keys can't be greater than number of args\r\n");
+    exchange(st, [b"MULTI"], b"+OK\r\n");
+    exchange(st, [b"EVAL", b"return redis.call('INCR', 'c1')", b"0"], b"+QUEUED\r\n");
+    exchange(st, [b"INCR", b"c2"], b"+QUEUED\r\n");
+    exchange(st, [b"EXEC"], b"*2\r\n:2\r\n:2\r\n");
+    exchange(st, [b"MGET", b"a", b"c20"], b"*2\r\n$1\r\n1\r\n$1\r\n1\r\n");
+    // Functions: a library registers them, FCALL runs them, FCALL_RO only those with the no-writes flag.
+    const lib = "#!lua name=mylib\nredis.register_function('myset', function(keys, args) return redis.call('SET', keys[1], args[1]) end)\nredis.register_function{function_name='myget', callback=function(keys) return redis.call('GET', keys[1]) end, flags={'no-writes'}}";
+    exchange(st, [b"FUNCTION", b"LOAD", utf8(lib)], b"$5\r\nmylib\r\n");
+    exchange(st, [b"FUNCTION", b"LOAD", utf8(lib)], b"-ERR Library 'mylib' already exists\r\n");
+    exchange(st, [b"FCALL", b"myset", b"1", b"fk", b"v"], b"+OK\r\n");
+    exchange(st, [b"FCALL_RO", b"myget", b"1", b"fk"], b"$1\r\nv\r\n");
+    exchange(
+        st, [b"FCALL_RO", b"myset", b"1", b"fk", b"w"],
+        b"-ERR Can not execute a script with write flag using *_ro command.\r\n"
+    );
+    exchange(
+        st, [b"FUNCTION", b"LIST"],
+        b"*1\r\n*6\r\n$12\r\nlibrary_name\r\n$5\r\nmylib\r\n$6\r\nengine\r\n$3\r\nLUA\r\n$9\r\nfunctions\r\n*2\r\n*6\r\n$4\r\nname\r\n$5\r\nmyset\r\n$11\r\ndescription\r\n$-1\r\n$5\r\nflags\r\n*0\r\n*6\r\n$4\r\nname\r\n$5\r\nmyget\r\n$11\r\ndescription\r\n$-1\r\n$5\r\nflags\r\n*1\r\n+no-writes\r\n"
+    );
+    exchange(st, [b"FUNCTION", b"DELETE", b"mylib"], b"+OK\r\n");
+    exchange(st, [b"FCALL", b"myset", b"1", b"fk", b"v"], b"-ERR Function not found\r\n");
+}
+/** FT.* (RediSearch 2) over hashes and JSON documents: the indexes follow writes and deletes, and on several shards
+ * each shard searches its keys and the client's shard merges the parts. */
+function searches(st: Stream): void {
+    exchange(
+        st,
+        [
+            b"FT.CREATE", b"users", b"ON", b"HASH", b"PREFIX", b"1", b"u:", b"SCHEMA", b"name", b"TEXT", b"age",
+            b"NUMERIC", b"SORTABLE", b"city", b"TAG"
+        ],
+        b"+OK\r\n"
+    );
+    exchange(st, [b"FT.CREATE", b"users", b"SCHEMA", b"name", b"TEXT"], b"-Index already exists\r\n");
+    exchange(st, [b"HSET", b"u:1", b"name", b"Ana Lee", b"age", b"30", b"city", b"Seoul"], b":3\r\n");
+    exchange(st, [b"HSET", b"u:2", b"name", b"Bo Kim", b"age", b"25", b"city", b"Busan"], b":3\r\n");
+    exchange(st, [b"HSET", b"u:3", b"name", b"Cy Lee", b"age", b"41", b"city", b"Seoul,Jeju"], b":3\r\n");
+    exchange(
+        st, [b"FT.SEARCH", b"users", b"@city:{seoul}", b"SORTBY", b"age", b"NOCONTENT"],
+        b"*3\r\n:2\r\n$3\r\nu:1\r\n$3\r\nu:3\r\n"
+    );
+    exchange(
+        st, [b"FT.SEARCH", b"users", b"lee @age:[(30 +inf]", b"RETURN", b"1", b"name"],
+        b"*3\r\n:1\r\n$3\r\nu:3\r\n*2\r\n$4\r\nname\r\n$6\r\nCy Lee\r\n"
+    );
+    exchange(
+        st,
+        [
+            b"FT.SEARCH", b"users", b"-@city:{jeju} (ana|bo)", b"SORTBY", b"age", b"DESC", b"LIMIT", b"1", b"5",
+            b"NOCONTENT"
+        ],
+        b"*2\r\n:2\r\n$3\r\nu:2\r\n"
+    );
+    exchange(st, [b"HSET", b"u:2", b"city", b"Seoul"], b":0\r\n");
+    exchange(st, [b"DEL", b"u:1"], b":1\r\n");
+    exchange(
+        st, [b"FT.SEARCH", b"users", b"@city:{$c}", b"PARAMS", b"2", b"c", b"seoul", b"LIMIT", b"0", b"0"],
+        b"*1\r\n:2\r\n"
+    );
+    exchange(
+        st,
+        [
+            b"FT.CREATE", b"docs", b"ON", b"JSON", b"PREFIX", b"1", b"d:", b"SCHEMA", b"$.user", b"AS", b"user", b"TAG",
+            b"$.n", b"AS", b"n", b"NUMERIC"
+        ],
+        b"+OK\r\n"
+    );
+    exchange(st, [b"JSON.SET", b"d:1", b"$", b"{\"user\":\"a@b.c\",\"n\":1}"], b"+OK\r\n");
+    exchange(st, [b"JSON.SET", b"d:2", b"$", b"{\"user\":\"x\",\"n\":2}"], b"+OK\r\n");
+    exchange(st, [b"FT.SEARCH", b"docs", b"@user:{a\\@b\\.c}", b"RETURN", b"0"], b"*2\r\n:1\r\n$3\r\nd:1\r\n");
+    exchange(
+        st, [b"FT.SEARCH", b"docs", b"@n:[2 2]"],
+        b"*3\r\n:1\r\n$3\r\nd:2\r\n*2\r\n$1\r\n$\r\n$18\r\n{\"user\":\"x\",\"n\":2}\r\n"
+    );
+    exchange(st, [b"FT._LIST"], b"*2\r\n$5\r\nusers\r\n$4\r\ndocs\r\n");
+    exchange(st, [b"FT.DROPINDEX", b"docs", b"DD"], b"+OK\r\n");
+    exchange(st, [b"EXISTS", b"d:1", b"d:2"], b":0\r\n");
+    exchange(st, [b"FT.SEARCH", b"docs", b"*"], b"-Unknown index name\r\n");
+    // Aggregations, stemming, scorers, synonyms, aliases, dictionaries, vectors, geo and profiles.
+    exchange(
+        st, [b"FT.AGGREGATE", b"users", b"*", b"GROUPBY", b"1", b"@city", b"REDUCE", b"COUNT", b"0", b"AS", b"n",
+            b"SORTBY", b"2", b"@city", b"ASC"],
+        b"*3\r\n:2\r\n*4\r\n$4\r\ncity\r\n$5\r\nSeoul\r\n$1\r\nn\r\n$1\r\n1\r\n*4\r\n$4\r\ncity\r\n$10\r\nSeoul,Jeju\r\n$1\r\nn\r\n$1\r\n1\r\n"
+    );
+    exchange(
+        st,
+        [
+            b"FT.AGGREGATE",
+            b"users",
+            b"*",
+            b"LOAD",
+            b"1",
+            b"@age",
+            b"APPLY",
+            b"@age*2",
+            b"AS",
+            b"d",
+            b"FILTER",
+            b"@d>60"
+        ],
+        b"*2\r\n:1\r\n*4\r\n$3\r\nage\r\n$2\r\n41\r\n$1\r\nd\r\n$2\r\n82\r\n"
+    );
+    exchange(
+        st,
+        [
+            b"FT.AGGREGATE",
+            b"users",
+            b"@age:[41 41]",
+            b"LOAD",
+            b"1",
+            b"@age",
+            b"APPLY",
+            b"timefmt(@age*86400)",
+            b"AS",
+            b"t"
+        ],
+        b"*2\r\n:1\r\n*4\r\n$3\r\nage\r\n$2\r\n41\r\n$1\r\nt\r\n$20\r\n1970-02-11T00:00:00Z\r\n"
+    );
+    exchange(st, [b"HSET", b"u:4", b"name", b"running dogs", b"age", b"5", b"city", b"Jeju"], b":3\r\n");
+    exchange(st, [b"FT.SEARCH", b"users", b"run dog", b"NOCONTENT"], b"*2\r\n:1\r\n$3\r\nu:4\r\n");
+    exchange(
+        st, [b"FT.SEARCH", b"users", b"lee", b"SCORER", b"DOCSCORE", b"WITHSCORES", b"NOCONTENT"],
+        b"*3\r\n:1\r\n$3\r\nu:3\r\n$1\r\n1\r\n"
+    );
+    exchange(st, [b"FT.SYNUPDATE", b"users", b"g1", b"kim", b"park"], b"+OK\r\n");
+    exchange(st, [b"FT.SEARCH", b"users", b"park", b"NOCONTENT"], b"*2\r\n:1\r\n$3\r\nu:2\r\n");
+    exchange(st, [b"FT.SYNDUMP", b"users"], b"*4\r\n$3\r\nkim\r\n*1\r\n$2\r\ng1\r\n$4\r\npark\r\n*1\r\n$2\r\ng1\r\n");
+    exchange(st, [b"FT.SPELLCHECK", b"users", b"lee"], b"*0\r\n");
+    exchange(st, [b"FT.ALIASADD", b"people", b"users"], b"+OK\r\n");
+    exchange(st, [b"FT.SEARCH", b"people", b"@age:[40 50]", b"NOCONTENT"], b"*2\r\n:1\r\n$3\r\nu:3\r\n");
+    exchange(st, [b"FT.ALIASDEL", b"people"], b"+OK\r\n");
+    exchange(st, [b"FT.SEARCH", b"people", b"*"], b"-Unknown index name\r\n");
+    exchange(st, [b"FT.DICTADD", b"words", b"b", b"a"], b":2\r\n");
+    exchange(st, [b"FT.DICTDEL", b"words", b"b"], b":1\r\n");
+    exchange(st, [b"FT.DICTDUMP", b"words"], b"*1\r\n$1\r\na\r\n");
+    exchange(
+        st, [b"FT.PROFILE", b"users", b"SEARCH", b"QUERY", b"lee", b"NOCONTENT"],
+        b"*2\r\n*2\r\n:1\r\n$3\r\nu:3\r\n*2\r\n*2\r\n$18\r\nTotal profile time\r\n$1\r\n0\r\n*2\r\n$12\r\nParsing time\r\n$1\r\n0\r\n"
+    );
+    exchange(
+        st,
+        [b"FT.CREATE", b"vecs", b"PREFIX", b"1", b"v:", b"SCHEMA", b"e", b"VECTOR", b"FLAT", b"6", b"TYPE", b"FLOAT32",
+            b"DIM", b"2", b"DISTANCE_METRIC", b"L2"],
+        b"+OK\r\n"
+    );
+    exchange(st, [b"HSET", b"v:1", b"e", b"\x00\x00\x00\x00\x00\x00\x00\x00"], b":1\r\n");
+    exchange(st, [b"HSET", b"v:2", b"e", b"\x00\x00\x80\x3f\x00\x00\x00\x00"], b":1\r\n");
+    exchange(st, [b"HSET", b"v:3", b"e", b"\x00\x00\x40\x40\x00\x00\x00\x00"], b":1\r\n");
+    exchange(
+        st,
+        [b"FT.SEARCH", b"vecs", b"*=>[KNN 2 @e $q AS dist]", b"PARAMS", b"2", b"q", b"\x00\x00\x80\x3f\x00\x00\x00\x00",
+            b"RETURN", b"1", b"dist", b"DIALECT", b"2"],
+        b"*5\r\n:2\r\n$3\r\nv:2\r\n*2\r\n$4\r\ndist\r\n$1\r\n0\r\n$3\r\nv:1\r\n*2\r\n$4\r\ndist\r\n$1\r\n1\r\n"
+    );
+    exchange(st, [b"FT.CREATE", b"places", b"PREFIX", b"1", b"p:", b"SCHEMA", b"loc", b"GEO"], b"+OK\r\n");
+    exchange(st, [b"HSET", b"p:1", b"loc", b"126.97,37.56"], b":1\r\n");
+    exchange(st, [b"HSET", b"p:2", b"loc", b"129.07,35.18"], b":1\r\n");
+    exchange(st, [b"FT.SEARCH", b"places", b"@loc:[126.9 37.5 20 km]", b"NOCONTENT"], b"*2\r\n:1\r\n$3\r\np:1\r\n");
+}
+/** Four shards: a pipeline over keys of every shard answers in order, the commands on several shards' keys add up, and a
+ * transaction over them runs whole. */
+function shards(dir: string): void {
+    const server = start(dir, "shards"); const st = server.stream;
+    let pipeline = b""; let want = b"";
+    for (const i of range(0, 64)) {
+        const key = utf8(`k${i}`);
+        pipeline += request([b"SET", key, utf8(`${i}`)]) + request([b"INCR", key]) + request([b"GET", key]);
+        const n = `${i + 1}`;
+        want += utf8(`+OK\r\n:${n}\r\n$${n.length}\r\n${n}\r\n`);
+    }
+    st.write(pipeline); expect(string(st.readExact(want.length))).toEqual(string(want));
+    exchange(st, [b"DBSIZE"], b":64\r\n");
+    exchange(st, [b"EXISTS", b"k1", b"k2", b"k3", b"none"], b":3\r\n");
+    exchange(st, [b"MGET", b"k0", b"k63", b"none"], b"*3\r\n$1\r\n1\r\n$2\r\n64\r\n$-1\r\n");
+    exchange(st, [b"MULTI"], b"+OK\r\n");
+    exchange(st, [b"RENAME", b"k5", b"moved"], b"+QUEUED\r\n");
+    exchange(st, [b"MSET", b"x", b"1", b"y", b"2"], b"+QUEUED\r\n");
+    exchange(st, [b"EXEC"], b"*2\r\n+OK\r\n+OK\r\n");
+    exchange(st, [b"MGET", b"k5", b"moved", b"x", b"y"], b"*4\r\n$-1\r\n$1\r\n6\r\n$1\r\n1\r\n$1\r\n2\r\n");
+    exchange(st, [b"DEL", b"k1", b"k2", b"moved", b"none"], b":3\r\n");
+    exchange(st, [b"DBSIZE"], b":63\r\n");
+    // A client blocked on one shard's list is woken by a push from a client on any shard.
+    const waiter = sys.connect("127.0.0.1", server.port); waiter.timeout(5000);
+    waiter.write(request([b"BLPOP", b"queue", b"5"]));
+    Task.sleep(50);
+    exchange(st, [b"RPUSH", b"queue", b"job"], b":1\r\n");
+    expect(string(waiter.readExact(24))).toEqual("*2\r\n$5\r\nqueue\r\n$3\r\njob\r\n");
+    waiter.dispose();
+    // Client-side caching: a tracked read notes its key, and another client's write sends one invalidation to the
+    // REDIRECT client, as a __redis__:invalidate message.
+    const sub = sys.connect("127.0.0.1", server.port); sub.timeout(5000);
+    sub.write(request([b"CLIENT", b"ID"]));
+    let idLine = b"";
+    while (idLine.length < 2 || idLine[idLine.length - 1] !== 10u) { idLine += sub.readExact(1); }
+    exchange(
+        sub, [b"SUBSCRIBE", b"__redis__:invalidate"], b"*3\r\n$9\r\nsubscribe\r\n$20\r\n__redis__:invalidate\r\n:1\r\n"
+    );
+    const reader = sys.connect("127.0.0.1", server.port); reader.timeout(5000);
+    exchange(reader, [b"CLIENT", b"TRACKING", b"ON", b"REDIRECT", idLine.slice(1, idLine.length - 2)], b"+OK\r\n");
+    exchange(reader, [b"GET", b"tk"], b"$-1\r\n");
+    exchange(st, [b"SET", b"tk", b"1"], b"+OK\r\n");
+    const note = "*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n*1\r\n$2\r\ntk\r\n";
+    expect(string(sub.readExact(note.length))).toEqual(note);
+    reader.dispose(); sub.dispose();
+    scripts(st);
+    searches(st);
+    exchange(
+        st, [b"FUNCTION", b"LOAD", b"#!lua name=keep\nredis.register_function('one', function() return 1 end)"],
+        b"$4\r\nkeep\r\n"
+    );
+    stop(server, 15);
+    // The indexes come back over the keys recovered.
+    const again = start(dir, "shards");
+    exchange(
+        again.stream, [b"FT.SEARCH", b"users", b"@city:{seoul}", b"SORTBY", b"age", b"NOCONTENT"],
+        b"*3\r\n:2\r\n$3\r\nu:2\r\n$3\r\nu:3\r\n"
+    );
+    exchange(again.stream, [b"FCALL", b"one", b"0"], b":1\r\n");
+    stop(again, 15);
+    console.log("KV shards passed");
+}
+function auth(dir: string): void {
+    const server = start(dir, "auth");
+    const st = sys.connect("127.0.0.1", server.port); st.timeout(5000);
+    exchange(st, [b"GET", b"k"], b"-NOAUTH Authentication required.\r\n");
+    exchange(st, [b"AUTH", b"wrong"], b"-WRONGPASS invalid username-password pair or user is disabled.\r\n");
+    exchange(st, [b"AUTH", utf8(PASSWORD)], b"+OK\r\n");
+    exchange(st, [b"SET", b"k", b"v"], b"+OK\r\n");
+    // The same scripts and searches on one shard.
+    scripts(st);
+    searches(st);
+    st.dispose(); stop(server, 15);
+    console.log("KV AUTH passed");
+}
+/** In a SQL server: RESP logs in by the SQL roles, the grants of the view vokdb_kv decide what a role may do, and SQL
+ * reads the keys through the view. */
+function sql(dir: string): void {
+    const server = start(dir, "pg"); const st = server.stream;
+    exchange(st, [b"SET", b"user:1", b"Ana"], b"+OK\r\n");
+    exchange(st, [b"HSET", b"user:2", b"name", b"Bea"], b":1\r\n");
+    exchange(st, [b"RPUSH", b"jobs", b"a", b"b"], b":2\r\n");
+    let pc = Pg.connect(
+        {host: "127.0.0.1", port: server.pg, user: "postgres", password: "", database: "postgres"}
+    );
+    const rows = pc.query("SELECT db, key, type, value, count FROM vokdb_kv ORDER BY key", []).rows;
+    expect(rows.length).toBe(3);
+    expect(rows[0].join(" ")).toBe("0 jobs list [\"a\",\"b\"] 2");
+    expect(rows[1].join(" ")).toBe("0 user:1 string Ana 3");
+    expect(rows[2].join(" ")).toBe("0 user:2 hash {\"name\":\"Bea\"} 1");
+    // The keys a query names, a page after a key and a LIMIT go down to the shards (table.vok KvAsk); the rest of the
+    // WHERE still runs over what comes back.
+    const keys = (q: string): string => {
+        let names: Vec<string> = [];
+        for (const r of pc.query(q, []).rows) { names.push(r[0] ?? ""); }
+        return names.join(" ");
+    };
+    expect(keys("SELECT key FROM vokdb_kv WHERE key IN ('user:1', 'jobs', 'none') ORDER BY key")).toBe("jobs user:1");
+    expect(keys("SELECT key FROM vokdb_kv WHERE 'user:2' = key")).toBe("user:2");
+    expect(keys("SELECT key FROM vokdb_kv WHERE key > 'jobs' ORDER BY key LIMIT 1")).toBe("user:1");
+    expect(keys("SELECT key FROM vokdb_kv ORDER BY key LIMIT 2 OFFSET 1")).toBe("user:1 user:2");
+    expect(keys("SELECT key FROM vokdb_kv WHERE type = 'hash' LIMIT 1")).toBe("user:2");
+    expect(keys("SELECT count(*) FROM vokdb_kv LIMIT 1")).toBe("3");
+    // A million keys: a read of one, a page and a LIMIT copy only their own keys. A read of all of them is a table
+    // past a plan's 16 MiB, so each of these failed before KvAsk.
+    for (const b of range(0, 100)) {
+        let req = b"";
+        for (const c of range(0, 10)) {
+            let args: Vec<bytes> = [b"MSET"];
+            for (const i of range(0, 1000)) {
+                const n = (b * 10 + c) * 1000 + i;
+                args.push(utf8(`m:${n}`));
+                args.push(utf8(`v${n}`));
+            }
+            req += request(args);
+        }
+        st.write(req); expect(string(st.readExact(50))).toBe("+OK\r\n".repeat(10));
+    }
+    expect(keys("SELECT value FROM vokdb_kv WHERE key = 'm:500000'")).toBe("v500000");
+    expect(keys("SELECT key FROM vokdb_kv WHERE key > 'm:999997' ORDER BY key LIMIT 2")).toBe("m:999998 m:999999");
+    expect(pc.query("SELECT key FROM vokdb_kv LIMIT 3", []).rows.length).toBe(3);
+    // Without a server password a client is trusted, as on the SQL port: as the bootstrap superuser, or as the role it
+    // names in AUTH, whose grants on the view are then what it may run.
+    expect(() => pc.query("CREATE ROLE reader LOGIN PASSWORD 'r'", [])).not.toThrow();
+    expect(() => pc.query("GRANT SELECT ON vokdb_kv TO reader", [])).not.toThrow();
+    const reader = sys.connect("127.0.0.1", server.port); reader.timeout(5000);
+    exchange(reader, [b"SET", b"user:3", b"Cy"], b"+OK\r\n");
+    exchange(reader, [b"AUTH", b"reader", b"r"], b"+OK\r\n");
+    exchange(reader, [b"GET", b"user:1"], b"$3\r\nAna\r\n");
+    exchange(
+        reader, [b"SET", b"user:1", b"Eve"], b"-NOPERM User reader has no permissions to run the 'set' command\r\n"
+    );
+    expect(() => pc.query("GRANT INSERT, UPDATE, DELETE ON vokdb_kv TO reader", [])).not.toThrow();
+    exchange(reader, [b"SET", b"user:1", b"Eve"], b"+OK\r\n");
+    expect(pc.query("SELECT value FROM vokdb_kv WHERE key = 'user:1'", []).rows[0][0]).toBe("Eve");
+    reader.dispose(); pc.dispose(); stop(server, 15);
+    console.log("KV in a SQL server passed");
+}
+/** The log on disk in 4 KB segments, where each pass rolls into new ones, compaction moves the live records out of the
+ * oldest and frees it, and the memory budget sends segments back to their files. Every key reads back, from the
+ * files and after a restart. (A roll's commit once overwrote the record it rolled for, compaction took a freed segment
+ * again, and a segment file opened write-only could not be read back.) */
+function segments(path: string): void {
+    const table = commandTable(); const call: Call = {db: 0, resp: 2, mayBlock: false};
+    const set = specOf(table, b"SET")!.code; const get = specOf(table, b"GET")!.code;
+    let ks = new Keyspace(16, 1u, 4096);
+    try { ks.recover(sys.directory(path)!); } catch (e) { fail(e.message()); }
+    // Two rounds over the same keys: the second leaves the first's records dead, for compaction.
+    for (const pass of range(0, 40)) {
+        for (const i of range(0, 50)) {
+            const n = (pass % 20) * 50 + i; let out = b"";
+            execute(ks, set, [b"SET", utf8(`k${n}`), utf8(`${n}`.padStart(40, "v"))], call, out);
+            expect(string(out)).toBe("+OK\r\n");
+        }
+        ks.next();
+        expect(ks.store.write()).toBe(true);
+    }
+    const before = ks.store.order().length;
+    let rounds: i64 = 0;
+    while (ks.compactable() && rounds < 1000) { ks.compact(4096); expect(ks.store.write()).toBe(true); rounds += 1; }
+    expect(ks.compactable()).toBe(false);
+    expect(ks.store.order().length < before).toBe(true);
+    const gen = ks.store.writeGen;
+    expect(ks.store.toSync().run()).toBe(true);
+    ks.store.synced(gen);
+    ks.store.evict(0);
+    for (const n of range(0, 1000)) {
+        let out = b""; execute(ks, get, [b"GET", utf8(`k${n}`)], call, out);
+        expect(string(out)).toBe(`$40\r\n${`${n}`.padStart(40, "v")}\r\n`);
+    }
+    let back = new Keyspace(16, 1u, 4096);
+    try { back.recover(sys.directory(path)!); } catch (e) { fail(e.message()); }
+    for (const n of range(0, 1000)) {
+        let out = b""; execute(back, get, [b"GET", utf8(`k${n}`)], call, out);
+        expect(string(out)).toBe(`$40\r\n${`${n}`.padStart(40, "v")}\r\n`);
+    }
+    console.log("KV segments passed");
+}
+/** Runs WORDS (split at spaces) on KS as a command of database 0 and expects the RESP reply EXPECTED. */
+function reply(ks: mut Keyspace, words: string, expected: string): void {
+    let a: Vec<bytes> = []; for (const w of words.split(" ")) { a.push(utf8(w)); }
+    const spec = specOf(commandTable(), a[0])!;
+    let out = b"";
+    execute(ks, spec.code, a, {db: 0, resp: 2, mayBlock: false}, out);
+    ks.next();
+    expect(string(out)).toBe(expected);
+}
+/** A bulk string reply. */
+function bulked(s: string): string { return `$${s.byteLength}\r\n${s}\r\n`; }
+/** JSON.* (RedisJSON 2): JSONPath answers arrays, legacy paths one value. */
+function documents(ks: mut Keyspace): void {
+    const doc = "{\"a\":1,\"b\":[1,2],\"c\":{\"d\":\"x\"},\"f\":1.5}";
+    reply(ks, `JSON.SET doc $ ${doc}`, "+OK\r\n");
+    reply(ks, "JSON.GET doc", bulked(doc));
+    reply(ks, "JSON.GET doc $.a", bulked("[1]"));
+    reply(ks, "JSON.GET doc .c.d", bulked("\"x\""));
+    reply(ks, "JSON.GET doc $..d", bulked("[\"x\"]"));
+    reply(ks, "JSON.GET doc .a $.f", bulked("{\".a\":[1],\"$.f\":[1.5]}"));
+    reply(ks, "JSON.TYPE doc $.f", "*1\r\n$6\r\nnumber\r\n");
+    reply(ks, "JSON.TYPE doc .a", "+integer\r\n");
+    reply(ks, "TYPE doc", "+ReJSON-RL\r\n");
+    reply(ks, "JSON.NUMINCRBY doc $.a 2", bulked("[3]"));
+    reply(ks, "JSON.NUMINCRBY doc .f 1", bulked("2.5"));
+    reply(ks, "JSON.ARRAPPEND doc $.b 3 4", "*1\r\n:4\r\n");
+    reply(ks, "JSON.ARRLEN doc .b", ":4\r\n");
+    reply(ks, "JSON.ARRPOP doc $.b", "*1\r\n$1\r\n4\r\n");
+    reply(ks, "JSON.ARRINDEX doc $.b 2", "*1\r\n:1\r\n");
+    reply(ks, "JSON.ARRINSERT doc .b 0 0", ":4\r\n");
+    reply(ks, "JSON.ARRTRIM doc .b 1 2", ":2\r\n");
+    reply(ks, "JSON.GET doc .b", bulked("[1,2]"));
+    reply(ks, "JSON.SET doc $.e \"new\"", "+OK\r\n");
+    reply(ks, "JSON.SET doc $.e \"no\" NX", "$-1\r\n");
+    reply(ks, "JSON.STRAPPEND doc $.e \"er\"", "*1\r\n:5\r\n");
+    reply(ks, "JSON.STRLEN doc .e", ":5\r\n");
+    reply(ks, "JSON.OBJKEYS doc .c", "*1\r\n$1\r\nd\r\n");
+    reply(ks, "JSON.OBJLEN doc $", "*1\r\n:5\r\n");
+    reply(ks, "JSON.SET doc $.t true", "+OK\r\n");
+    reply(ks, "JSON.TOGGLE doc $.t", "*1\r\n:0\r\n");
+    reply(ks, "JSON.DEL doc $.t", ":1\r\n");
+    reply(ks, "JSON.DEL doc $..d", ":1\r\n");
+    reply(ks, "JSON.MERGE doc $ {\"a\":null,\"z\":1}", "+OK\r\n");
+    reply(ks, "JSON.GET doc $.a $.z", bulked("{\"$.a\":[],\"$.z\":[1]}"));
+    reply(ks, "JSON.RESP doc $.c", "*1\r\n*1\r\n+{\r\n");
+    reply(ks, "JSON.MGET doc missing $.z", `*2\r\n${bulked("[1]")}$-1\r\n`);
+    reply(ks, "JSON.CLEAR doc $.b", ":1\r\n");
+    reply(ks, "JSON.GET doc $.b", bulked("[[]]"));
+    reply(ks, "JSON.SET other $.x 1", "-ERR new objects must be created at the root\r\n");
+    reply(ks, "JSON.GET doc .nothere", "-ERR Path '.nothere' does not exist\r\n");
+    reply(ks, "JSON.SET arr $ [{\"n\":1},{\"n\":5},{\"n\":9}]", "+OK\r\n");
+    reply(ks, "JSON.GET arr $[?(@.n>2)].n", bulked("[5,9]"));
+    reply(ks, "JSON.GET arr $[-1:]", bulked("[{\"n\":9}]"));
+    reply(ks, "SET plain v", "+OK\r\n");
+    reply(ks, "JSON.GET plain", "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+}
+/** BITFIELD, SORT and the hash field expiries (HEXPIRE and the rest of Redis 7.4's family), on a key space without the
+ * network; the field expiries come back after a restart and through COPY. */
+function commands(path: string): void {
+    let ks = new Keyspace(16, 1u, 4096);
+    try { ks.recover(sys.directory(path)!); } catch (e) { fail(e.message()); }
+    ks.now = 1000000;
+    reply(ks, "BITFIELD bf SET u8 0 255 GET u8 0", "*2\r\n:0\r\n:255\r\n");
+    reply(ks, "BITFIELD bf INCRBY u8 0 10", "*1\r\n:9\r\n");
+    reply(ks, "BITFIELD bf OVERFLOW SAT INCRBY u8 0 300", "*1\r\n:255\r\n");
+    reply(ks, "BITFIELD bf OVERFLOW FAIL INCRBY u8 0 1", "*1\r\n$-1\r\n");
+    reply(ks, "BITFIELD bf SET i8 #1 -100 GET i8 #1", "*2\r\n:0\r\n:-100\r\n");
+    reply(ks, "BITFIELD bf INCRBY i8 #1 -100", "*1\r\n:56\r\n");
+    reply(ks, "BITFIELD bf SET i64 64 -1 GET u63 64", "*2\r\n:0\r\n:9223372036854775807\r\n");
+    reply(ks, "BITFIELD_RO bf GET u8 0", "*1\r\n:255\r\n");
+    reply(ks, "BITFIELD_RO bf SET u8 0 1", "-ERR BITFIELD_RO only supports the GET subcommand\r\n");
+    reply(
+        ks, "BITFIELD bf GET u64 0",
+        "-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n"
+    );
+    reply(ks, "RPUSH l 3 1 2", ":3\r\n");
+    reply(ks, "SORT l", "*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n");
+    reply(ks, "SORT l DESC LIMIT 0 2", "*2\r\n$1\r\n3\r\n$1\r\n2\r\n");
+    reply(ks, "MSET w_1 30 w_2 10 w_3 20", "+OK\r\n");
+    reply(ks, "SORT l BY w_*", "*3\r\n$1\r\n2\r\n$1\r\n3\r\n$1\r\n1\r\n");
+    reply(ks, "HSET o_1 n x", ":1\r\n");
+    reply(ks, "HSET o_2 n y", ":1\r\n");
+    reply(
+        ks, "SORT l BY nosort GET # GET o_*->n",
+        "*6\r\n$1\r\n3\r\n$-1\r\n$1\r\n1\r\n$1\r\nx\r\n$1\r\n2\r\n$1\r\ny\r\n"
+    );
+    reply(ks, "SADD s b a c", ":3\r\n");
+    reply(ks, "SORT s ALPHA", "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n");
+    reply(ks, "SORT s", "-ERR One or more scores can't be converted into double\r\n");
+    reply(ks, "SORT l STORE dst", ":3\r\n");
+    reply(ks, "LRANGE dst 0 -1", "*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n");
+    reply(ks, "SORT_RO l STORE x", "-ERR syntax error\r\n");
+    reply(ks, "HSET hh a 1 b 2 c 3", ":3\r\n");
+    reply(ks, "HEXPIRE hh 100 FIELDS 2 a z", "*2\r\n:1\r\n:-2\r\n");
+    reply(ks, "HTTL hh FIELDS 3 a b z", "*3\r\n:100\r\n:-1\r\n:-2\r\n");
+    reply(ks, "HPEXPIRETIME hh FIELDS 1 a", "*1\r\n:1100000\r\n");
+    reply(ks, "HEXPIRE hh 50 NX FIELDS 1 a", "*1\r\n:0\r\n");
+    reply(ks, "HEXPIRE hh 50 GT FIELDS 1 a", "*1\r\n:0\r\n");
+    reply(ks, "HEXPIRE hh 50 LT FIELDS 1 a", "*1\r\n:1\r\n");
+    reply(ks, "HINCRBY hh a 5", ":6\r\n");
+    reply(ks, "HTTL hh FIELDS 1 a", "*1\r\n:50\r\n");
+    reply(ks, "HSET hh a 9", ":0\r\n");
+    reply(ks, "HTTL hh FIELDS 1 a", "*1\r\n:-1\r\n");
+    reply(ks, "HEXPIRE hh 10 FIELDS 1 b", "*1\r\n:1\r\n");
+    ks.now += 20000;
+    reply(ks, "HGET hh b", "$-1\r\n");
+    reply(ks, "HLEN hh", ":2\r\n");
+    reply(ks, "HEXPIRE hh 100 FIELDS 1 c", "*1\r\n:1\r\n");
+    reply(ks, "HPERSIST hh FIELDS 2 a c", "*2\r\n:-1\r\n:1\r\n");
+    reply(ks, "HEXPIRE hh 0 FIELDS 1 a", "*1\r\n:2\r\n");
+    reply(ks, "HLEN hh", ":1\r\n");
+    reply(ks, "HEXPIRE missing 10 FIELDS 1 a", "*1\r\n:-2\r\n");
+    reply(ks, "HEXPIRE hh 10 FIELDS 2 a", "-ERR The `numfields` parameter must match the number of arguments\r\n");
+    reply(ks, "HPEXPIRE hh 5000 FIELDS 1 c", "*1\r\n:1\r\n");
+    reply(ks, "COPY hh hh2", ":1\r\n");
+    reply(ks, "HPTTL hh2 FIELDS 1 c", "*1\r\n:5000\r\n");
+    documents(ks);
+    // RESTORE refuses a TTL whose sum with the clock passes an i64 (the sum was a fault of the shard).
+    let dumped = b"";
+    execute(ks, specOf(commandTable(), b"DUMP")!.code, [b"DUMP", b"w_1"], {db: 0, resp: 2, mayBlock: false}, dumped);
+    ks.next();
+    let cut: i64 = 0; while (dumped[cut] !== 10u) { cut += 1; }
+    const payload = dumped.slice(cut + 1, dumped.length - 2);
+    let refused = b"";
+    execute(
+        ks, specOf(commandTable(), b"RESTORE")!.code, [b"RESTORE", b"w_9", b"9223372036854775807", payload],
+        {db: 0, resp: 2, mayBlock: false}, refused
+    );
+    ks.next();
+    expect(string(refused)).toBe("-ERR invalid expire time in 'restore' command\r\n");
+    reply(ks, "EXISTS w_9", ":0\r\n");
+    // One reader of a memory size for the command line and CONFIG SET: units, and no product past an i64.
+    expect(memorySize("100mb")).toBe(104857600); expect(memorySize("2G")).toBe(2000000000);
+    expect(memorySize("9223372036854775807gb")).toBeUndefined(); expect(memorySize("mb")).toBeUndefined();
+    expect(ks.store.write()).toBe(true);
+    let back = new Keyspace(16, 1u, 4096);
+    try { back.recover(sys.directory(path)!); } catch (e) { fail(e.message()); }
+    back.now = ks.now;
+    reply(back, "HPTTL hh FIELDS 1 c", "*1\r\n:5000\r\n");
+    reply(back, "HPTTL hh2 FIELDS 1 c", "*1\r\n:5000\r\n");
+    reply(back, "JSON.GET doc $.z $.e", bulked("{\"$.z\":[1],\"$.e\":[\"newer\"]}"));
+    back.now += 6000;
+    reply(back, "EXISTS hh", ":0\r\n");
+    console.log("KV commands passed");
+}
+export function main(): void {
+    const args = sys.arguments(); if (args.length > 0 && args[0] === "node") { node(args); return; }
+    const at = scratch();
+    at.dir.makeDir("commands"); commands(`${at.path}/commands`);
+    at.dir.makeDir("segments"); segments(`${at.path}/segments`);
+    at.dir.makeDir("shards-run"); shards(`${at.path}/shards-run`);
+    at.dir.makeDir("auth"); auth(`${at.path}/auth`);
+    at.dir.makeDir("sql"); sql(`${at.path}/sql`);
+    for (const mode of ["always", "everysec", "no", "shards"]) {
+        for (const signal of [15, 9]) {
+            const name = `${mode}-${signal}`;
+            at.dir.makeDir(name);
+            restart(`${at.path}/${name}`, mode, signal);
+        }
+    }
+    at.dir.dispose();
+}

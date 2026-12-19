@@ -1,0 +1,638 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// One pipeline step at a time: the steps (Step) a batch passes through, the columns each step
+// reads, and the transform of one batch by a chain of steps.
+import * as Task from "vok/task";
+import {bitsRows} from "@vok/model/core/kernels";
+import {filterBits} from "./pred.vok";
+import {Type} from "@vok/model/value";
+import {Column, Texts, emptyColumn} from "@vok/model/core/column";
+import {Aggregate} from "../functions/aggregate.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {Part, Visible} from "../../core/table.vok";
+import {X, Ctx, PartLike, evalBatch, regColumn, regType, selected, gatherBatch, COL} from "./vm.vok";
+import {Batch} from "@vok/model/sql/batch";
+import {Rel, FILTER, PROJECT, LIMIT, INNER, SEMI, ANTI, out} from "./plan.vok";
+import {
+    Compiled,
+    Lanes,
+    noLanes,
+    Link,
+    noKernel,
+    aggregateKernel,
+    groupKernel,
+    chainKernel,
+    kernelParams,
+    usesDicts,
+    likePatterns,
+    likeInputs,
+    likeColumns,
+    dictionaryOf,
+    likeWords,
+    likeWordsAt
+} from "./compiled.vok";
+import {actual, nullColumn, storedTypes, typedValues} from "./execenv.vok";
+import {Built, probe} from "./hashjoin.vok";
+
+/** One step applied to each batch of a pipeline. */
+export type Step = | {
+    kind: "filter";
+    pred: Vec<X>;
+    /** A filter's `keep`: the columns read after it (empty: all); the others, read only by its conditions,
+     * become empty columns before its last gather, so a join build does not carry a scanned comment. */
+    keep: Vec<bool>;
+} | {
+    kind: "project";
+    exprs: Vec<X>;
+    hint: Vec<Type>;
+    keep: Vec<bool>;
+} | {
+    kind: "probe";
+    table: i64;
+};
+/** Where a pipeline's batches come from: parts of a table (`cols` of it) read in morsels, an
+ * integer series, or batches already computed. */
+export type Source = {
+    parts: Vec<Part>;
+    cols: Vec<i64>;
+    hint: Vec<Type>;
+    /** Keys the transaction itself wrote (their stored versions are hidden) and its rows; `keys` are the table's key
+     * columns and `keyTypes` their types, which decode a stored row's key. */
+    own: Map<bytes, bool>;
+    keys: Vec<i64>;
+    keyTypes: Vec<Type>;
+    series: Vec<i64>;
+    batches: Vec<Batch>;
+    /** What each of `parts` shows the scan's snapshot, found once per scan, not once per morsel. */
+    vis: Vec<Visible>;
+    /** The scan's filter compiled (compiled.vok; none or one with entry 0: none loaded). A scan that reads its cold
+     * columns a window at a time (scan.vok windowFrom) loads it for each window. */
+    kernel: Vec<Compiled>;
+    /** The pipeline's leading filters and joins compiled as one loop over the scan (compiled.vok chainKernel), loaded
+     * as `kernel` is. Each is a list of none or one. */
+    chain: Vec<Compiled>;
+};
+export type Morsel = { part: i64; start: i64; end: i64; };
+export type Pipe = { source: Source; morsels: Vec<Morsel>; steps: Vec<Step>; tables: Vec<Built>; types: Vec<Type>; };
+
+export function emptySource(): Source {
+    return {
+        parts: [],
+        cols: [],
+        hint: [],
+        own: new Map<bytes, bool>(),
+        keys: [],
+        keyTypes: [],
+        series: [],
+        batches: [],
+        vis: [],
+        kernel: [],
+        chain: []
+    };
+}
+/** Whether each of N parts has a morsel of MS: a kernel loads only those (zone maps left 6 of ClickBench's 812 segments to
+ * a CounterID, and each query built the lanes and params of all). */
+function usedParts(n: i64, ms: Vec<Morsel>): Vec<bool> {
+    let used = new Array(n).fill(false);
+    for (const m of ms) { if (m.part >= 0) { used[m.part] = true; } }
+    return used;
+}
+/** Per column of the batch, the narrowest lanes (8, 16 or 32 bits; 0: none) that every part of `s` that morsels MS read keeps it
+ * within, so a kernel reads it as lanes (compiled.vok, Part.laneBits). */
+export function narrowCols(s: Source, ms: Vec<Morsel>): Vec<i64> {
+    let out: Vec<i64> = [];
+    const used = usedParts(s.parts.length, ms);
+    let any = false;
+    for (const u of used) { if (u) { any = true; break; } }
+    for (const j of range(0, s.cols.length)) {
+        let bits: i64 = 0;
+        if (any && s.cols[j] >= 0) {
+            bits = 8;
+            for (const p of range(0, s.parts.length)) {
+                if (!used[p]) { continue; }
+                const b = s.parts[p].laneBits(s.cols[j]);
+                if (b === 0) { bits = 0; break; }
+                if (b > bits) { bits = b; }
+            }
+        }
+        out.push(bits);
+    }
+    return out;
+}
+/** The lanes of each USED part of `s` that loaded kernel `c` reads (its inputs of kind 4, then 5, then 6, in order), built and
+ * kept with their columns (perPart: Part.keepLane, Part.keepShort, Part.keepTiny). A morsel only reads them from `c`: a core running one may
+ * not read the cells they are kept in. */
+function lanesOf(s: Source, c: Compiled, used: Vec<bool>): Vec<Lanes> {
+    let cols32: Vec<i64> = []; let cols16: Vec<i64> = []; let cols8: Vec<i64> = [];
+    for (const input of c.inputs) {
+        if (input.role !== 0 || input.look >= 0) { continue; }
+        if (input.kind === 4) { cols32.push(s.cols[input.col]); }
+        if (input.kind === 5) { cols16.push(s.cols[input.col]); }
+        if (input.kind === 6) { cols8.push(s.cols[input.col]); }
+    }
+    if (cols32.length === 0 && cols16.length === 0 && cols8.length === 0) { return []; }
+    let of32: Vec<Vec<Vec<i32>>> = []; let of16: Vec<Vec<Vec<i16>>> = []; let of8: Vec<Vec<Vec<i8>>> = [];
+    if (cols32.length > 0) {
+        of32 = perPart(
+            s, used, cols32, (part, col) => { return part.cachedLane(col); },
+            (part, col) => { return part.lane(col); },
+            (part, col, lane) => { part.keepLane(col, lane); }
+        );
+    }
+    if (cols16.length > 0) {
+        of16 = perPart(
+            s, used, cols16, (part, col) => { return part.cachedShort(col); },
+            (part, col) => { return part.short(col); },
+            (part, col, lane) => { part.keepShort(col, lane); }
+        );
+    }
+    if (cols8.length > 0) {
+        of8 = perPart(
+            s, used, cols8, (part, col) => { return part.cachedTiny(col); },
+            (part, col) => { return part.tiny(col); },
+            (part, col, lane) => { part.keepTiny(col, lane); }
+        );
+    }
+    let out: Vec<Lanes> = [];
+    for (const p of range(0, s.parts.length)) {
+        let lanes = noLanes();
+        if (p < of32.length) { lanes.of32 = of32[p]; }
+        if (p < of16.length) { lanes.of16 = of16[p]; }
+        if (p < of8.length) { lanes.of8 = of8[p]; }
+        out.push(lanes);
+    }
+    return out;
+}
+/** For each part of pipe P that its morsels read, the dictionary hashes of each of COLS, P's columns that are text GROUP BY
+ * keys (-1: none), built and kept with their columns (perPart: Part.keepHashes). Empty when no key is a column of the
+ * scan: a projection step computes its columns. A text key hashed each string its rows used once a batch and pass:
+ * ClickBench Q18's four passes over 100M SearchPhrase rows. */
+export function keyHashes(p: Pipe, cols0: Vec<i64>): Vec<Vec<Vec<u64>>> {
+    const s = p.source; if (s.own.size() > 0) { return []; }
+    for (const st of p.steps) {
+        switch (st.kind) {
+            case "project": { return []; }
+            case "filter": { break; }
+            case "probe": { break; }
+        }
+    }
+    let cols: Vec<i64> = []; let any = false;
+    for (const a of cols0) {
+        if (a >= 0 && a < s.cols.length) { cols.push(s.cols[a]); any = true; } else { cols.push(-1); }
+    }
+    if (!any) { return []; }
+    return perPart(
+        s, usedParts(s.parts.length, p.morsels), cols, (part, col) => { return part.cachedHashes(col); },
+        (part, col) => { return part.hashes(col); },
+        (part, col, words) => { part.keepHashes(col, words); }
+    );
+}
+/** For each part of `s` that USED marks, what CACHED gives of each of COLS (-1: none), and where that is empty what BUILD
+ * builds on every core, given to KEEP: a column's lanes or its dictionary's hashes, read
+ * before the morsels run. */
+function perPart<T>(
+    s: Source,
+    used: Vec<bool>,
+    cols: Vec<i64>,
+    cached: (part: Part, col: i64) => Vec<T>,
+    build: (part: Part, col: i64) => Vec<T> effects {fail, alloc},
+    keep: (part: Part, col: i64, v: Vec<T>) => void
+): Vec<Vec<Vec<T>>> {
+    let out: Vec<Vec<Vec<T>>> = []; let jobs: Vec<Vec<i64>> = [];
+    for (const p of range(0, s.parts.length)) {
+        let own: Vec<Vec<T>> = [];
+        for (const k of range(0, cols.length)) {
+            if (!used[p] || cols[k] < 0) { own.push([]); continue; }
+            const v = cached(s.parts[p], cols[k]);
+            if (v.length === 0) { jobs.push([p, k]); }
+            own.push(v);
+        }
+        out.push(own);
+    }
+    if (jobs.length === 0) { return out; }
+    const todo = jobs;
+    const built = Task.parallel(todo.length, (j: i64): Vec<T> => {
+        return build(s.parts[todo[j][0]], cols[todo[j][1]]);
+    });
+    for (const j of range(0, jobs.length)) {
+        keep(s.parts[jobs[j][0]], cols[jobs[j][1]], built[j]);
+        out[jobs[j][0]][jobs[j][1]] = built[j];
+    }
+    return out;
+}
+/** The entries of a dictionary one task matches against a LIKE (a multiple of 64: the task's words are whole). */
+const LIKE_ENTRIES: i64 = 65536;
+/** The bit words of each part's dictionaries for the LIKEs of loaded kernel `c`: a bit for each dictionary entry, set when it
+ * matches, in dictionary order (the entries are in memory in that order, and a row then costs one bit read, not a read of its
+ * string at a random place: TPC-H's LIKE on a 2M-name dictionary took 200 ns a row). Tasks of LIKE_ENTRIES entries on every core.
+ * A part whose morsels MS read under a quarter of its rows is one task that tests only the entries those rows hold (likeWordsAt):
+ * a top-N's zone cut (sorting.vok zoneCut) read a few blocks of each part and matched its whole dictionary (ClickBench Q23). A
+ * part MS do not read has no words. */
+function dictsOf(s: Source, c: Compiled, ms: Vec<Morsel>): Vec<Vec<Vec<u64>>> {
+    if (!usesDicts(c)) { return []; }
+    const patterns = likePatterns(c);
+    let read: Vec<i64> = new Array(s.parts.length).fill(0);
+    let starts: Vec<Vec<i64>> = [];
+    let ends: Vec<Vec<i64>> = [];
+    for (const p of range(0, s.parts.length)) { starts.push([]); ends.push([]); }
+    for (const m of ms) {
+        if (m.part >= 0) { read[m.part] += m.end - m.start; starts[m.part].push(m.start); ends[m.part].push(m.end); }
+    }
+    let columns: Vec<Vec<Column>> = []; let dicts: Vec<Vec<Texts>> = []; let jobs: Vec<Vec<i64>> = [];
+    for (const p of range(0, s.parts.length)) {
+        if (read[p] === 0) { columns.push([]); dicts.push([]); continue; }
+        const own = likeColumns(c, s.parts[p].columns, s.cols); let named: Vec<Texts> = [];
+        for (const l of range(0, own.length)) {
+            const dict = dictionaryOf(own[l]); named.push(dict);
+            if (4 * read[p] < s.parts[p].rows && dict.size() > 0) { jobs.push([p, l, -1]); continue; }
+            let at: i64 = 0; while (at < dict.size()) { jobs.push([p, l, at]); at += LIKE_ENTRIES; }
+        }
+        columns.push(own); dicts.push(named);
+    }
+    const wanted = jobs;
+    const named = dicts;
+    const likes = patterns;
+    const texts = columns;
+    const firsts = starts;
+    const lasts = ends;
+    const built = Task.parallel(jobs.length, (j: i64): Vec<u64> => {
+        const job = wanted[j];
+        if (job[2] < 0) { return likeWordsAt(texts[job[0]][job[1]], likes[job[1]], firsts[job[0]], lasts[job[0]]); }
+        const dict = named[job[0]][job[1]];
+        let to = job[2] + LIKE_ENTRIES; if (to > dict.size()) { to = dict.size(); }
+        return likeWords(dict, likes[job[1]], job[2], to);
+    });
+    // The jobs of a dictionary are consecutive: its words, whole, or one word for an empty dictionary (a code's bit is read at 0).
+    let out: Vec<Vec<Vec<u64>>> = []; let at: i64 = 0;
+    for (const p of range(0, s.parts.length)) {
+        let own: Vec<Vec<u64>> = [];
+        for (const l of range(0, patterns.length)) {
+            let words: Vec<u64> = [];
+            while (at < jobs.length && jobs[at][0] === p && jobs[at][1] === l) {
+                for (const w of built[at]) { words.push(w); }
+                at += 1;
+            }
+            if (words.length === 0) { words.push(0u); }
+            own.push(words);
+        }
+        out.push(own);
+    }
+    return out;
+}
+/** Loaded kernel `c` with its params and lanes for each part of `s` that morsels MS read; none when it is not loaded or such a
+ * part lacks the kinds of columns it reads. */
+function loaded(s: Source, c: Compiled, ms: Vec<Morsel>): Option<Compiled> {
+    if (c.entry === 0) { return undefined; }
+    let params: Vec<Vec<i64>> = []; const used = usedParts(s.parts.length, ms);
+    for (const p of range(0, s.parts.length)) {
+        if (!used[p]) { params.push([]); continue; }
+        const q = kernelParams(c, s.parts[p].columns, s.cols);
+        if (q !== undefined) { params.push(q); } else { return undefined; }
+    }
+    let k = c; k.params = params; k.lanes = lanesOf(s, c, used);
+    const d = sharedDicts(s, c);
+    if (d !== undefined) { k.dicts = d; } else { k.dicts = dictsOf(s, c, ms); }
+    return k;
+}
+/** Whether loaded kernel `c` took its LIKEs' words from the source's filter (sharedDicts; pg_stat_vokdb.shared_dicts). */
+export function sharesDicts(s: Source, c: Compiled): bool { return sharedDicts(s, c) !== undefined; }
+/** The bit words of the LIKEs of kernel `c` that the source's loaded filter made for the same morsels (the same pattern on
+ * the same scan column); none when one is not there. A count's aggregate kernel matched every dictionary a second time:
+ * ClickBench Q20 took 37 ms with both kernels loaded, 18 with the filter's alone. */
+function sharedDicts(s: Source, c: Compiled): Option<Vec<Vec<Vec<u64>>>> {
+    if (s.kernel.length === 0 || s.kernel[0].entry === 0 || !usesDicts(c)) { return undefined; }
+    const f = s.kernel[0];
+    if (f.dicts.length !== s.parts.length) { return undefined; }
+    let at: Vec<i64> = [];
+    for (const t of c.texts) {
+        if (t.input < 0 || t.n !== -2) { continue; }
+        const mine = c.inputs[t.input]; let found: i64 = -1; let j: i64 = 0;
+        for (const u of f.texts) {
+            if (u.input < 0 || u.n !== -2) { continue; }
+            const theirs = f.inputs[u.input];
+            if (found < 0 && u.text === t.text && theirs.col === mine.col && theirs.look === -1 && mine.look === -1) {
+                found = j;
+            }
+            j += 1;
+        }
+        if (found < 0) { return undefined; }
+        at.push(found);
+    }
+    let out: Vec<Vec<Vec<u64>>> = [];
+    for (const own of f.dicts) {
+        let words: Vec<Vec<u64>> = [];
+        for (const j of at) { if (j >= own.length) { return undefined; } words.push(own[j]); }
+        out.push(words);
+    }
+    return out;
+}
+/** `s` with its filter compiled, when `c` is loaded for every part; else `s` with `c` not loaded, whose LIKE words a
+ * consumer of every row makes (withLikeWords). */
+export function withKernel(s: Source, c: Compiled, ms: Vec<Morsel>): Source {
+    const k = loaded(s, c, ms);
+    let out = s;
+    if (k !== undefined) {
+        out.kernel = [k];
+    } else {
+        let spec = c;
+        spec.entry = 0;
+        spec.dicts = [];
+        out.kernel = [spec];
+    }
+    return out;
+}
+/** P with the LIKE words of its source's filter while that is not loaded (dictsOf), for a consumer that reads every row of
+ * P: the interpreter's first step on a part's rows then reads a bit a row (partCtx). A filter's count over 100M URLs read
+ * each row's string at a random place, a third of its time. A LIMIT reads a few parts, so it makes none. */
+export function withLikeWords(p: Pipe): Pipe {
+    const s = p.source;
+    if (s.kernel.length === 0 || s.kernel[0].entry !== 0 || s.kernel[0].dicts.length > 0 || !usesDicts(s.kernel[0])) {
+        return p;
+    }
+    let k = s.kernel[0]; k.dicts = dictsOf(s, k, p.morsels);
+    let q = p; q.source.kernel = [k]; return q;
+}
+/** CTX for the first step on the rows of morsel M of S: the LIKE words of its part (withLikeWords), which vm.vok
+ * likeKernel reads for the codes of those rows' text columns. A later step reads other columns, so it keeps CTX. */
+export function partCtx(s: Source, m: Morsel, ctx: Ctx): Ctx {
+    if (m.part < 0 || s.kernel.length === 0 || s.kernel[0].entry !== 0 || m.part >= s.kernel[0].dicts.length) {
+        return ctx;
+    }
+    const k = s.kernel[0]; const words = k.dicts[m.part]; const cols = likeInputs(k); const texts = likePatterns(k);
+    let likes: Vec<PartLike> = [];
+    for (const j of range(0, cols.length)) {
+        if (cols[j] < 0 || j >= words.length || cols[j] >= s.cols.length || s.cols[cols[j]] < 0) { continue; }
+        const dict = dictionaryOf(s.parts[m.part].columns[s.cols[cols[j]]]);
+        likes.push({ col: cols[j], text: texts[j], words: words[j], size: dict.size() });
+    }
+    if (likes.length === 0) { return ctx; }
+    let out = ctx; out.likes = likes; return out;
+}
+/** `s` with its chain kernel `c` loaded for every part, when it is; else `s`. */
+export function withChain(s: Source, c: Compiled, ms: Vec<Morsel>): Source {
+    const k = loaded(s, c, ms);
+    if (k !== undefined) { let out = s; out.chain = [k]; return out; } else { return s; }
+}
+/** Whether join `b` tests one integer column of source `s` against its build before the scan reads a row whole (exec.vok
+ * joinFirst): an inner or semi join on one scan column with a rank. */
+export function testable(s: Source, b: Built): bool {
+    const r = b.rel;
+    return (r.kind === INNER || r.kind === SEMI)
+        && b.ints
+        && b.packs.length === 0
+        && r.lkeys.length === 1
+        && r.lkeys[0].op === COL
+        && r.lkeys[0].a < s.cols.length
+        && s.cols[r.lkeys[0].a] >= 0;
+}
+/** The probes of `p` its scan tests before it reads a row whole (exec.vok joinFirst): the testable joins of the probes
+ * right after the scan and its first filter. */
+export function testedJoins(p: Pipe): Vec<i64> {
+    let tests: Vec<i64> = []; let k: i64 = 0;
+    if (p.steps.length === 0) { return tests; }
+    switch (p.steps[0].kind) {
+        case "filter": { k = 1; break; }
+        case "project": { return tests; }
+        case "probe": { break; }
+    }
+    // Every probe keeps its input's columns first, so a key column below the scan's width is the scan's.
+    while (k < p.steps.length) {
+        match (p.steps[k]) {
+            Step.probe(t) => { if (testable(p.source, p.tables[t])) { tests.push(t); } k += 1; }
+            Step.filter(xs, wanted) => { break; } Step.project(exprs, hint, keep) => { break; }
+        }
+    }
+    return tests;
+}
+/** The chain kernel of pipeline `p`, from its source's leading filters and joins (entry 0 when it has none or its unit is
+ * not loaded yet). Parts with their own writes, series and computed batches run on the interpreter.
+ * The chain kernel runs only where the interpreter cannot cut early: a join joinFirst does not test, or one with a
+ * residual predicate (TPC-H Q19). Star joins of tested keys run faster on the interpreter (SSB). */
+export function chainOf(p: Pipe, ctx: Ctx): Compiled {
+    const s = p.source;
+    if (
+        s.parts.length === 0 || s.own.size() > 0 || s.batches.length > 0 || s.series.length > 0 || p.tables.length === 0
+    ) {
+        return noKernel();
+    }
+    let links: Vec<Link> = []; let needed = false;
+    for (const st of p.steps) {
+        match (st) {
+            Step.filter(pred, keep) => { links.push({ pred: pred, table: undefined }); }
+            Step.probe(t) => {
+                links.push({ pred: [], table: p.tables[t] });
+                if (!testable(s, p.tables[t]) || p.tables[t].rel.pred.length > 0) { needed = true; }
+            }
+            Step.project(exprs, hint, keep) => { break; }
+        }
+    }
+    if (!needed) { return noKernel(); }
+    return chainKernel(links, s.hint, ctx, narrowCols(s, p.morsels));
+}
+/** The filters and the aggregate steps a loaded kernel runs over the scan of P, or none when a step, a source or a plan
+ * needs the interpreter. */
+function kernelInputs(p: Pipe, plans: Vec<AggPlan>): Option<KernelInputs> {
+    const s = p.source;
+    if (
+        s.parts.length === 0 || s.own.size() > 0 || s.batches.length > 0 || s.series.length > 0 || p.tables.length > 0
+    ) {
+        return undefined;
+    }
+    let pred: Vec<X> = [];
+    for (const st of p.steps) {
+        switch (st.kind) {
+            case "filter": { const xs = st.pred; for (const x of xs) { pred.push(x); } break; }
+            case "project": { return undefined; }
+            case "probe": { return undefined; }
+        }
+    }
+    let steps: Vec<i64> = [];
+    for (const plan of plans) { if (plan.collects || plan.ints) { return undefined; } steps.push(plan.def.step); }
+    return { pred: pred, steps: steps };
+}
+type KernelInputs = { pred: Vec<X>; steps: Vec<i64>; };
+/** With no GROUP BY over a scan and its filters, the filters and the aggregates as one loaded kernel (compiled.vok)
+ * and its params for each part, or none (the interpreter runs). */
+export function aggregateKernelOf(r: Rel, p: Pipe, plans: Vec<AggPlan>, ctx: Ctx): Option<Compiled> {
+    if (r.exprs.length > 0) { return undefined; }
+    const k = kernelInputs(p, plans);
+    if (k === undefined) { return undefined; }
+    const s = p.source;
+    const c = aggregateKernel(k.pred, r.aggs, k.steps, s.hint, ctx, narrowCols(s, p.morsels));
+    if (c.entry === 0 || c.outs.length !== r.aggs.length) { return undefined; }
+    return loaded(s, c, p.morsels);
+}
+/** A GROUP BY over a scan and its filters by distinct text or 8-bit columns: the filters, the keys and the aggregates as one
+ * loaded group kernel (compiled.vok groupKernel) and its params for each part, or none (typed groups fold the batches). */
+export function groupKernelOf(r: Rel, p: Pipe, plans: Vec<AggPlan>, ctx: Ctx): Option<Compiled> {
+    if (r.exprs.length === 0) { return undefined; }
+    for (const i of range(0, r.exprs.length)) {
+        const x = r.exprs[i];
+        if (x.op !== COL) { return undefined; }
+        for (const j of range(0, i)) { if (r.exprs[j].a === x.a) { return undefined; } }
+    }
+    const k = kernelInputs(p, plans);
+    if (k === undefined) { return undefined; }
+    const s = p.source;
+    const c = groupKernel(k.pred, r.exprs, r.aggs, k.steps, s.hint, ctx, narrowCols(s, p.morsels));
+    if (c.entry === 0 || c.outs.length !== r.aggs.length) { return undefined; }
+    return loaded(s, c, p.morsels);
+}
+/** No column of `width` is read yet. */
+export function emptyNeed(width: i64): Vec<bool> { return new Array(width).fill(false); }
+/** The columns of `r`'s source (the first operator below its FILTER/PROJECT/LIMIT chain) that the chain and its
+ * consumer read; `need` is over r.out and [] means every column. A stored scan decodes only these. */
+export function unaryNeed(r: Rel, need: Vec<bool>): Vec<bool> {
+    let at = r; let current = need;
+    while ((at.op === FILTER || at.op === PROJECT || at.op === LIMIT) && at.kids.length === 1) {
+        const width = at.kids[0].out.length;
+        if (at.op === FILTER) { current = alsoRead(current, at.pred); }
+        else if (at.op === PROJECT) {
+            let next = emptyNeed(width);
+            for (const i of range(0, at.exprs.length)) {
+                if (current.length === 0 || current[i]) { markRead(at.exprs[i], next); }
+            }
+            current = next;
+        }
+        at = at.kids[0];
+    }
+    return current;
+}
+/** The input columns a GROUP BY reads: its keys and its aggregates' arguments, filters and orders. */
+export function aggregateNeed(r: Rel): Vec<bool> {
+    let need = emptyNeed(r.kids[0].out.length); for (const x of r.exprs) { markRead(x, need); }
+    for (const a of r.aggs) {
+        for (const x of a.args) { markRead(x, need); }
+        for (const x of a.direct) { markRead(x, need); }
+        for (const x of a.filter) { markRead(x, need); }
+        for (const x of a.order) { markRead(x, need); }
+    }
+    return need;
+}
+/** The columns of each join side that the consumer (`need` over r.out, [] = all), the keys and the condition read. */
+export function joinNeed(r: Rel, need: Vec<bool>, side: i64): Vec<bool> {
+    const nl = r.kids[0].out.length; const nr = r.kids[1].out.length; let both = emptyNeed(nl + nr);
+    if (need.length === 0 || r.kind === SEMI || r.kind === ANTI) {
+        if (need.length === 0 && r.kind !== SEMI && r.kind !== ANTI) { return []; }
+        for (const i of range(0, nl)) { if (need.length === 0 || (i < need.length && need[i])) { both[i] = true; } }
+    }
+    else { for (const i of range(0, need.length)) { if (need[i] && i < nl + nr) { both[i] = true; } } }
+    for (const x of r.pred) { markRead(x, both); } for (const x of r.lkeys) { markRead(x, both); }
+    let out = both.slice(0, nl);
+    if (side === 1) { out = both.slice(nl, nl + nr); for (const x of r.rkeys) { markRead(x, out); } }
+    return out;
+}
+/** `need` plus the columns `xs` read; empty `need` (everything is read) stays so. */
+export function alsoRead(need: Vec<bool>, xs: Vec<X>): Vec<bool> {
+    if (need.length === 0) { return []; }
+    let out = need;
+    for (const x of xs) { markRead(x, out); }
+    return out;
+}
+/** markRead for a stored graph: the columns x reads, marked in `used`. */
+export function markColumns(x: X, used: mut Vec<bool>): void { markRead(x, used); }
+export function markRead(x: X, used: mut Vec<bool>): void {
+    if (x.op === COL && x.a < used.length) { used[x.a] = true; }
+    for (const k of x.kids) { markRead(k, used); }
+}
+
+/** `b` with the columns `need` does not mark (empty: none) as empty columns. */
+function onlyRead(b: Batch, need: Vec<bool>): Batch {
+    if (need.length !== b.cols.length) { return b; }
+    let out = b;
+    for (const c of range(0, need.length)) { if (!need[c]) { out.cols[c] = emptyColumn(b.types[c]); } }
+    return out;
+}
+/** Rows `at` of `part`: the columns `need` marks ([] = all), the others empty. */
+export function gatherKept(s: Source, part: Part, at: Vec<u32>, need: Vec<bool>): Batch {
+    let out: Vec<Column> = [];
+    for (const c of range(0, s.cols.length)) {
+        if (s.cols[c] < 0 || (need.length === s.cols.length && !need[c])) {
+            out.push(emptyColumn(s.hint[c]));
+        } else {
+            out.push(part.columns[s.cols[c]].gather(at));
+        }
+    }
+    const first = part.loc(0); const kept = at.map((r) => first + i64(r));
+    return { cols: out, types: storedTypes(out, s.hint), n: at.length, base: 0, ids: kept };
+}
+export function runStep(p: Pipe, st: Step, b: Batch, ctx: Ctx): Batch throws DbError {
+    switch (st.kind) {
+        case "probe": { const t = st.table; return probe(p.tables[t], b, ctx); }
+        case "filter": { break; }
+        case "project": { break; }
+    }
+    return transformBatch(st, b, ctx);
+}
+/** How many rows of B pass every condition of PRED (a stored scan's probe of its condition columns, session.vok). */
+export function passingRows(pred: Vec<X>, b: Batch, ctx: Ctx): i64 throws DbError {
+    const kept = transformBatch({ kind: "filter", pred, keep: [] }, b, ctx);
+    return kept.n;
+}
+/** Snapshot and signed delivery use the same filter/project kernels and scalar fallbacks. */
+export function transformBatch(st: Step, b: Batch, ctx: Ctx): Batch throws DbError {
+    switch (st.kind) {
+        case "filter": {
+            const pred = st.pred; const need = st.keep;
+            const t = filterBits(pred, b, ctx);
+            if (t !== undefined) {
+                const cur = onlyRead(b, need);
+                const rows = bitsRows(t);
+                if (rows.length < cur.n) { return gatherBatch(cur, rows); }
+                return cur;
+            }
+            let cur = b;
+            for (const i of range(0, pred.length)) {
+                if (cur.n === 0) { break; }
+                const r = evalBatch(pred[i], cur, ctx);
+                if (i === pred.length - 1) { cur = onlyRead(cur, need); }
+                const keep = selected(r, cur.n);
+                if (keep.length < cur.n) { cur = gatherBatch(cur, keep); }
+            }
+            return cur;
+        }
+        case "project": {
+            const exprs = st.exprs; const hint = st.hint; const keep = st.keep;
+            let cols: Vec<Column> = [];
+            let ts: Vec<Type> = [];
+            for (const i of range(0, exprs.length)) {
+                // An expression nobody reads stays an empty column: its inputs were not read either.
+                if (keep.length === exprs.length && !keep[i]) {
+                    let h: Type = { kind: "text" };
+                    if (i < hint.length) { h = hint[i]; }
+                    cols.push(emptyColumn(h));
+                    ts.push(h);
+                    continue;
+                }
+                const r = evalBatch(exprs[i], b, ctx);
+                let h: Type = { kind: "text" }; if (i < hint.length) { h = hint[i]; }
+                switch (r.kind) {
+                    case "one": {
+                        const v = r.v;
+                        if (v.isNull()) { cols.push(nullColumn(h, b.n)); ts.push(h); continue; }
+                        break;
+                    }
+                    case "col": { break; }
+                    // Values that are all NULL take the planned type (typedValues), as a NULL constant does: a batch
+                    // of one NULL group must not make a text column that a later batch of times is read as.
+                    case "vals": {
+                        const vs = r.vs;
+                        cols.push(typedValues(vs, h));
+                        ts.push(actual(regType(r), h));
+                        continue;
+                    }
+                }
+                cols.push(regColumn(r, b.n));
+                ts.push(actual(regType(r), h));
+            }
+            return { cols: cols, types: storedTypes(cols, ts), n: b.n, base: b.base, ids: b.ids };
+        }
+        case "probe": {
+            throw dbError({ kind: "invalid" }, "join probes require an input arrangement");
+        }
+    }
+}
+/** How each aggregate steps: its func.vok definition, whether it collects entries, and whether its values are the
+ * distinct integers of a PairSet (a DISTINCT aggregate of one integer column that ignores NULLs, with no ORDER BY). */
+export type AggPlan = { def: Aggregate; collects: bool; ints: bool; };

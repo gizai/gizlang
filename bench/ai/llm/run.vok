@@ -1,0 +1,877 @@
+#!/usr/bin/env vok
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vok bench/ai/llm/run.vok COMMAND ...: @vok/ai/llm on a real model (README.md). `vok ai convert` makes the model
+// folder and `vok ai kvcosts` measures its KV costs (tools/ai).
+//   check FOLDER [TOKENS]               the GPU's logits against the host's at rows of each step of a prompt of TOKENS
+//                                       tokens (fails when a step's top tokens agree at fewer than half)
+//   draftcheck FOLDER [TOKENS [BATCH]]  block drafts checked token by token against target-only GPU logits
+//   chat FOLDER TEXT|@FILE [TOKENS [TEMPERATURE]]  the reply to one user message (greedy, or the model's sampling at
+//                                       TEMPERATURE), its speed and the drafts kept (--profile: its kernels a step)
+//   speed FOLDER [BATCH...] [--tokens=N --rest-ms=N]  prompt and decode rates, with optional rest between batches
+//                                       (--profile: the timed run's slowest kernels); an engine flag given more than once
+//                                       sweeps: each combination in turn, then a table of all with the best marked
+//   profile FOLDER [BATCH [STEPS [AFTER]]]  the GPU time of decode steps by kernel, after AFTER + 16 prompt tokens
+//   prefill FOLDER ROWS [STEPS [AFTER]]  the GPU time of a step of ROWS prompt rows (after AFTER positions), by kernel
+//   quality FOLDER FILE [TOKENS]        the engine of the flags (keys and values in 4 bits without --kv) against the exact
+//                                       one with 16-bit keys and values on a text: -log p of its next tokens, KL, top 1;
+//                                       --context=N gives the other engine N positions (past the trained ones: YaRN)
+//   needle FOLDER FILE TOKENS [DEPTH]   a fact put at DEPTH % of a long prompt (FILE repeated) and asked at its end
+//   load URL CLIENTS REQUESTS [TOKENS [PROMPT]]  chats with a server at once: tokens/s, first-token time, cache
+// The engine flags anywhere set the engines' options (LlmEngine.EngineOptions, one flag a field): --slots=N, --context=N,
+// --drafts=N (0: none), --draft=block|mtp|lookup, --lookup=N, --recall=N, --rows=N, --reserve=BYTES, --kv=FORMAT
+// (LlmKvformat.kvFormatsOf: BITS, KEYS/VALUES as "4/2", or one a pool layer, comma-separated),
+// --prefix=on|off and --exact. A flag left out takes the best for the model and the device, as in every other caller
+// of Model.engine. The server these clients measure is `vok ai serve FOLDER` (tools/ai).
+// Every command keeps what tuning measured in FOLDER/tune, and later runs take it.
+// --prompts=FILE gives speed and draftcheck a JSON array of user messages instead of repeated filler.
+// --text=FILE gives prefill and speed a text to read: what an indexed model attends to depends on it.
+import {parseF64, parseI64} from "vok/text";
+import * as Json from "vok/json";
+import * as Task from "vok/task";
+import * as LlmEngine from "@vok/ai/llm/engine";
+import * as LlmState from "@vok/ai/llm/state";
+import * as LlmKvformat from "@vok/ai/llm/kvformat";
+import * as LlmModel from "@vok/ai/llm/model";
+import * as LlmSample from "@vok/ai/llm/sample";
+import * as Bench from "vok/bench";
+import * as Stats from "vok/stats";
+import {load} from "./load.vok";
+import {Examinee, exam} from "./exam.vok";
+import {questions} from "./questions.vok";
+import {exp, minI64, maxI64, max, fabs} from "vok/math";
+import {KernelTime} from "@vok/hw/gpu";
+import * as Profile from "vok/profile";
+import {guarded} from "./guard.vok";
+
+/** One view of timed kernels for each bench: useful work rates, with bytes a lower bound rather than DRAM counters. */
+function showKernels(times: Vec<KernelTime>, steps: i64, most: i64): void {
+    const total = times.reduce((s, t) => s + t.ns, 0);
+    for (const t of times.slice(0, minI64(times.length, most))) {
+        const ns = maxI64(1, t.ns);
+        console.log(`${t.ns / 1000 / steps} us ${t.ns * 100 / maxI64(1, total)}% ${t.launches / steps}x ${t.blocks} blocks `
+            + `${f64(t.ops) / f64(ns) / 1000} TOP/s ${f64(t.moved) / f64(ns)} minimum GB/s ${t.key}`);
+    }
+}
+
+function number(args: Vec<string>, at: i64, otherwise: i64): i64 {
+    return at < args.length ? parseI64(args[at]).valueOr(otherwise) : otherwise;
+}
+/** A prompt of n tokens: the text of --text=FILE, else a sentence, repeated. */
+function filler(m: LlmState.Model, n: i64): Vec<i64> {
+    let text = "The quick brown fox jumps over the lazy dog while the river runs to the sea. ";
+    for (const a of sys.arguments()) {
+        if (a.startsWith("--text=")) { text = string(sys.readFile(a.byteSlice(7, a.byteLength))); }
+    }
+    const words = m.tokenizer.tokens(text);
+    let out: Vec<i64> = [];
+    while (out.length < n) { out.push(words[out.length % words.length]); }
+    return out;
+}
+/** The RMS of a - b over the RMS of b, and the largest entry of each. */
+type Gap = { rel: f64; top: i64; other: i64; };
+/** How the logits of row `row` differ in a and b (vocab floats a row). */
+function gap(a: Vec<f32>, b: Vec<f32>, row: i64, vocab: i64): Gap {
+    const from = row * vocab;
+    let top = 0.0; let diff = 0.0; let ia: i64 = 0; let ib: i64 = 0;
+    for (let i: i64 = 0; i < vocab; i++) {
+        const x = f64(a[from + i]); const y = f64(b[from + i]);
+        top += y * y; diff += (x - y) * (x - y);
+        if (a[from + i] > a[from + ia]) { ia = i; } if (b[from + i] > b[from + ib]) { ib = i; }
+    }
+    return { rel: sqrt(diff / top), top: ia, other: ib };
+}
+/** The rows of each prompt step that check compares, spread over the step. */
+const CHECKED: i64 = 8;
+/** The GPU's logits against the host's at rows of a prompt of n tokens and after one more token. Fails when the two
+ * agree on the top token at fewer than half of a step's compared rows (one row of a quantized model may differ). */
+function check(folder: string, n: i64, o: LlmEngine.EngineOptions): i64 {
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    const prompt = filler(cpu, n);
+    let a = cpu.engine({ ...o, context: n + 8, drafts: 0 })!;
+    let b = gpu.engine({ ...o, context: n + 8, drafts: 0 })!;
+    // A step holds at most 256 rows: the prompt goes in pieces. Each piece is compared at CHECKED rows of its own, its
+    // last row among them: a kernel that is wrong only at one step size leaves wrong logits at that step's rows, while
+    // the last row of a later, smaller step can still agree (a Hopper kernel of steps of 128 rows or more, 2026-12).
+    let last: Gap = { rel: 0.0, top: 0, other: 0 }; let rows: i64 = 0; let same: i64 = 0; let worst = 0.0;
+    let failed = false;
+    for (let at: i64 = 0; at < n; at += 256) {
+        const size = minI64(n, at + 256) - at; const count = minI64(size, CHECKED);
+        let wanted: Vec<i64> = [];
+        for (let i: i64 = 0; i < count; i++) { wanted.push((i + 1) * size / count - 1); }
+        const host = a.step(prompt.slice(at, at + size), new Array(size).fill(0), wanted);
+        const device = b.step(prompt.slice(at, at + size), new Array(size).fill(0), wanted);
+        let agreed: i64 = 0;
+        for (let i: i64 = 0; i < count; i++) {
+            last = gap(device, host, i, cpu.arch.vocab);
+            worst = max(worst, last.rel);
+            if (last.top === last.other) { agreed += 1; }
+        }
+        rows += count; same += agreed; failed = failed || 2 * agreed < count;
+    }
+    console.log(
+        `prompt ${n}: rel=${last.rel} argmax=${last.top}/${last.other}; `
+            + `${same} of ${rows} rows agree on the top token, largest rel=${worst}`
+    );
+    // One more token on each, a decode step.
+    const t = [prompt[0]];
+    const next = gap(b.step(t, [0], [0]), a.step(t, [0], [0]), 0, cpu.arch.vocab);
+    console.log(`decode: rel=${next.rel} argmax=${next.top}/${next.other}`);
+    return failed ? 1 : 0;
+}
+/** The model in `folder`, with the weights of the draft source that options `o` name. */
+function loaded(folder: string, o: LlmEngine.EngineOptions): LlmState.Model {
+    const m = LlmModel.load(folder, true, 0, o)!;
+    m.loadTunings(); return m;
+}
+/** The same decode workload for speed and draft validation. Real messages use the model's own chat template. */
+function requestsFor(m: LlmState.Model, batch: i64, limit: i64, texts: Vec<string>, size: i64): Vec<LlmSample.Request> {
+    const long = texts.length === 0 ? filler(m, size + batch) : [];
+    let requests: Vec<LlmSample.Request> = [];
+    for (const i of range(0, batch)) {
+        const prompt = texts.length === 0 ? long.slice(i, i + size)
+        : m.tokenizer.tokens(m.chatPrompt([{ role: "user", content: texts[i % texts.length] }], false));
+        requests.push({ prompt, limit, sampling: LlmSample.greedy() });
+    }
+    return requests;
+}
+type Delivery = { ns: i64; tokens: i64; };
+type Reply = { tokens: Vec<i64>; deliveries: Vec<Delivery>; ended: i64; end: string; };
+type Generation = { replies: Vec<Reply>; ns: i64; decode: f64; };
+function contextFor(requests: Vec<LlmSample.Request>, minimum: i64): i64 {
+    return requests.reduce((context, request) => maxI64(context, request.prompt.length + request.limit + 8), minimum);
+}
+function perSecond(tokens: i64, ns: i64): f64 {
+    return ns > 0 && tokens > 0 ? f64(tokens) * 1e9 / f64(ns) : 0.0;
+}
+function decodeRate(reply: Reply): f64 {
+    return reply.deliveries.length > 0 ? perSecond(reply.tokens.length - 1, reply.ended - reply.deliveries[0].ns) : 0.0;
+}
+/** A timed generation through the ordinary scheduler. Decode starts at each request's first emitted token. */
+function generated(e: mut LlmState.Engine, requests: Vec<LlmSample.Request>, phase: string = ""): Generation {
+    const first = e.queue.ids;
+    let replies: Vec<Reply> = [];
+    if (phase !== "") { Profile.phase(phase); }
+    const start = Task.nanos();
+    for (const request of requests) {
+        e.add(request);
+        replies.push({ tokens: [], deliveries: [], ended: 0, end: "" });
+    }
+    while (e.busy()) {
+        const progress = e.advance(); const now = Task.nanos() - start;
+        for (const p of progress) {
+            const index = p.id - first;
+            let reply = replies[index];
+            if (p.tokens.length > 0) {
+                if (phase !== "" && index === 0 && reply.deliveries.length === 0) {
+                    if (phase === "prefill") { e.resetDraftCounters(); }
+                    Profile.phase("decode");
+                }
+                reply.deliveries.push({ ns: now, tokens: p.tokens.length });
+                for (const token of p.tokens) { reply.tokens.push(token); }
+            }
+            if (p.end !== "") { reply.ended = now; reply.end = p.end; }
+            replies[index] = reply;
+        }
+    }
+    const ns = Task.nanos() - start;
+    return { replies, ns, decode: replies.reduce((total, reply) => total + decodeRate(reply), 0.0) };
+}
+/** Check the actual draft output on its own history. Matrix and vector products may differ at close logits;
+ * use the engine tests' tolerance of 1% of the largest logit, and report every non-argmax token separately. */
+function draftCheck(folder: string, limit: i64, batch: i64, o: LlmEngine.EngineOptions, texts: Vec<string>): i64 {
+    if (limit <= 0 || batch <= 0) { console.log("draftcheck needs positive token and batch counts"); return 2; }
+    const m = loaded(folder, o);
+    const requests = requestsFor(m, batch, limit, texts, 32);
+    const context = contextFor(requests, 0);
+    const promptRows = requests.reduce((n, r) => n + r.prompt.length, 0);
+    // Both engines read exactly the same prefill matrix. Otherwise chunk rounding can change the first token
+    // before any draft exists, as it does for plain mixed-length batching too.
+    const rows = maxI64(o.rows ?? 0, promptRows);
+    let drafted = m.engine({ ...o, context, rows, slots: batch, prefix: o.prefix ?? false })!;
+    if (o.drafts !== 0 && drafted.block === undefined) {
+        console.log("draftcheck needs a block drafter beside the target");
+        return 2;
+    }
+    const tokens = drafted.generate(requests);
+    let changed = false;
+    const trials = o.prefix === undefined ? 1 : sys.arguments().includes("--profile") ? 5 : 2;
+    for (const trial of range(2, trials + 1)) {
+        const shared = drafted.queue.shared;
+        const replay = drafted.generate(requests);
+        for (const s of range(0, batch)) {
+            const a = tokens[s]; const b = replay[s];
+            let i: i64 = 0;
+            while (i < a.length && i < b.length && a[i] === b[i]) { i += 1; }
+            if (i < a.length || i < b.length) {
+                changed = true;
+                console.log(`greedy replay ${trial} diverged at slot ${s}, position ${i}, first ${i < a.length ? a[i] : -1}, repeat ${i < b.length ? b[i] : -1}`);
+            }
+        }
+        console.log(`greedy replay ${trial}: ${drafted.queue.shared - shared} cached, all identical so far ${!changed}`);
+    }
+    let reference = m.engine({ ...o, context, rows: drafted.rows, slots: batch, drafts: 0, prefix: false })!;
+    let logits: Vec<Vec<f32>> = [];
+    let order: Vec<i64> = []; for (const s of range(0, batch)) { order.push(s); logits.push([]); }
+    order.sort((a, b) => requests[a].prompt.length < requests[b].prompt.length
+        || requests[a].prompt.length === requests[b].prompt.length && a < b);
+    let prefill: Vec<i64> = []; let owners: Vec<i64> = []; let ends: Vec<i64> = [];
+    for (const s of order) {
+        for (const token of requests[s].prompt) { prefill.push(token); owners.push(s); }
+        ends.push(prefill.length - 1);
+    }
+    if (batch === 1 && profiledReplay(reference, prefill, owners, ends)) { changed = true; }
+    const initial = reference.step(prefill, owners, ends);
+    for (const i of range(0, order.length)) {
+        logits[order[i]] = initial.slice(i * m.arch.vocab, (i + 1) * m.arch.vocab);
+    }
+    let checked: i64 = 0; let different: i64 = 0; let refused: i64 = 0; let largest = 0.0;
+    for (const t of range(0, limit)) {
+        let next: Vec<i64> = []; let slots: Vec<i64> = []; let wanted: Vec<i64> = [];
+        for (const s of range(0, batch)) {
+            if (t >= tokens[s].length) { continue; }
+            const token = tokens[s][t]; const row = logits[s];
+            let top: i64 = 0; let scale = 0.0;
+            for (const i of range(0, row.length)) {
+                if (row[i] > row[top]) { top = i; }
+                scale = max(scale, fabs(f64(row[i])));
+            }
+            const gap = (f64(row[top]) - f64(row[token])) / max(1.0e-20, scale);
+            checked += 1;
+            if (top !== token) {
+                if (different === 0) {
+                    console.log(`first divergence: slot ${s}, position ${t}, emitted ${token} (${row[token]}), target ${top} (${row[top]}), relative gap ${gap}`);
+                }
+                different += 1;
+            }
+            if (gap > 0.01) {
+                refused += 1;
+                if (refused <= 8) {
+                    console.log(
+                        `outside tolerance: slot ${s}, token ${t}, emitted ${token} (${row[token]}), target ${top} (${row[top]}), scale ${scale}`
+                    );
+                }
+            }
+            largest = max(largest, gap);
+            if (t + 1 < tokens[s].length) { wanted.push(next.length); next.push(token); slots.push(s); }
+        }
+        if (next.length === 0) { break; }
+        // Slots finish at different times. The reference follows each emitted history, including rejected drafts.
+        const nextLogits = reference.step(next, slots, wanted);
+        for (const i of range(0, slots.length)) {
+            logits[slots[i]] = nextLogits.slice(i * m.arch.vocab, (i + 1) * m.arch.vocab);
+        }
+    }
+    console.log(
+        `draftcheck: batch ${batch}, ${checked} tokens, ${different} differ from target argmax, ${refused} outside tolerance, largest relative gap ${largest}; ${drafted.draft.kept} of ${drafted.draft.drafts} drafts kept`
+    );
+    m.saveTunings();
+    return changed || refused > 0 || checked === 0 || o.drafts !== 0 && drafted.draft.drafts === 0 ? 1 : 0;
+}
+/** Check the recurrent state itself before sampling can change the token history.
+ * Compare raw bytes since each word packs two BF16 values. */
+function profiledReplay(e: mut LlmState.Engine, tokens: Vec<i64>, owners: Vec<i64>, ends: Vec<i64>): bool {
+    if (!sys.arguments().includes("--profile") || e.model.gpu === undefined) { return false; }
+    const a = e.model.arch; const count = LlmState.stateLayers(a);
+    if (count === 0 || a.vHeads === 0 || e.stages.length > 0 || e.peers.length > 0) { return false; }
+    const size = 2 * a.vHeads * a.kDim * a.vDim;
+    const gpu = e.model.gpu!;
+    const state = e.device.work[LlmState.W_STATE];
+    if (size <= 0 || state.bytes < count * size) { return false; }
+    e.step(tokens, owners, ends);
+    const first = gpu.downloadBytes(state, count * size);
+    e.reset(0);
+    for (const trial of range(2, 6)) {
+        e.step(tokens, owners, ends);
+        const second = gpu.downloadBytes(state, count * size);
+        e.reset(0);
+        if (first === second) { continue; }
+        for (const l of range(0, count)) {
+            const at = l * size;
+            if (first.slice(at, at + size) !== second.slice(at, at + size)) {
+                console.log(`prefill replay ${trial}: first different recurrent layer ${l + 1} of ${count}`);
+                return true;
+            }
+        }
+    }
+    console.log(`prefill replay: all ${count} recurrent layers identical`);
+    return false;
+}
+/** The reply to one user message, greedy at temperature 0, and its speed after a first run (compiled, tuned and
+ * recorded). */
+function chat(
+    folder: string, text: string, limit: i64, temperature: f64, o: LlmEngine.EngineOptions, profiled: bool
+): i64 {
+    const m = loaded(folder, o);
+    if (profiled && m.gpu === undefined) { console.log("chat --profile requires a model loaded on a GPU"); return 2; }
+    const prompt = m.tokenizer.tokens(m.chatPrompt([{ role: "user", content: text }], false));
+    let e = m.engine({ ...o, context: prompt.length + limit })!;
+    let sampling = m.sampling; sampling.temperature = temperature;
+    const request: LlmSample.Request = {
+        prompt: prompt, limit: limit, sampling: temperature > 0 ? sampling : LlmSample.greedy()
+    };
+    const cold = Task.now();
+    e.generate([request])!;
+    cacheReport(e, `first run ${Task.now() - cold} ms`);
+    e.resetDraftCounters();
+    const steps = e.queue.steps;
+    if (profiled) { m.gpu!.startProfile(); }
+    const timed = generated(e, [request]); const reply = timed.replies[0]; const ms = timed.ns / 1000000;
+    const prefill = reply.deliveries.length === 0 ? 0 : reply.deliveries[0].ns / 1000000;
+    if (profiled) {
+        // The timed run's kernels a step, its prompt's steps included.
+        const times = m.gpu!.profile(); const n = maxI64(1, e.queue.steps - steps);
+        console.log(`${n} steps, kernels ${times.reduce((s, t) => s + t.ns, 0) / 1000 / n} us a step`);
+        showKernels(times, n, 16);
+    }
+    cacheReport(e, "second run");
+    console.log(m.tokenizer.decode(reply.tokens, true));
+    console.log(
+        `${prompt.length} prompt tokens, ${reply.tokens.length} new in ${ms} ms, ${perSecond(reply.tokens.length, timed.ns)} tokens/s, ${e.draft.kept} of ${e.draft.drafts} drafts kept; prompt ${prefill} ms, decoding ${timed.decode} tokens/s`
+    );
+    m.saveTunings();
+    return 0;
+}
+/** The expert cache's counts so far (nothing for a model without one). */
+function cacheReport(e: LlmState.Engine, what: string): void {
+    const c = e.expertCache();
+    if (c.slots === 0) { return; }
+    const hit = c.hits * 100 / maxI64(1, c.hits + c.misses);
+    console.log(
+        `${what}: expert cache of ${c.slots} slots, ${c.hits} hits, ${c.misses} misses so far (${hit}% hit), reads ${c.readMs} ms`
+    );
+}
+/** The tokens a second of a 1024-token prompt, then of decode at each batch, with engine options `o`; `profiled` prints
+ * the timed run's steps and its slowest kernels. */
+function speed(
+    m: LlmState.Model,
+    batches: Vec<i64>,
+    o: LlmEngine.EngineOptions,
+    profiled: bool,
+    limit: i64,
+    rest: i64,
+    texts: Vec<string>,
+    promptTokens: i64
+): Vec<f64> {
+    Profile.phase("prepare");
+    const top = batches.reduce((s, x) => x > s ? x : s, 1);
+    const requests = requestsFor(m, top, limit, texts, 16);
+    const minimum = maxI64(1280, maxI64(promptTokens + 1, o.context ?? 0));
+    const context = contextFor(requests, minimum);
+    // Measure every prompt row, not a warmup's cached prefix with only its last token read again.
+    let e = m.engine({ ...o, slots: top, context, prefix: false })!;
+    // A previous sweep can leave the exact input on disk. Only reuse state
+    // created by the timed request when measuring its edited suffix.
+    e.prefix.folder = "";
+    const gpu = m.gpu;
+    if (gpu !== undefined) {
+        const memory = gpu.memory();
+        console.log(
+            `engine: ${top} slots, ${e.device.free.length * 16} KV positions, ${e.draft.depth} drafts a step, ${memory.free >> 20} of ${memory.total >> 20} MiB free`
+        );
+    } else { console.log(`engine: CPU, ${top} slots, ${e.draft.depth} drafts a step`); }
+    const long = filler(m, promptTokens);
+    Profile.phase("warmup");
+    // Warm common decode and prefill shapes. Adaptive drafts may later visit additional shapes.
+    e.generate([{ prompt: long.slice(0, 80), limit: 4, sampling: LlmSample.greedy() }]);
+    e.prefix.reuse = o.prefix ?? false;
+    e.generate([{ prompt: long, limit: 1, sampling: LlmSample.greedy() }]);
+    if (e.prefix.reuse) { e.forget(); }
+    Profile.phase("prefill");
+    const before = e.queue.promptSteps; const full = e.queue.fullPrompts; const hits = e.queue.graphHits;
+    const startRead = e.queue.read;
+    const started = Task.nanos();
+    e.generate([{ prompt: long, limit: 1, sampling: LlmSample.greedy() }]);
+    const prefill = Task.nanos() - started;
+    assert(e.queue.read - startRead === promptTokens);
+    let rates: Vec<f64> = [perSecond(promptTokens, prefill)];
+    console.log(`prefill ${promptTokens}: ${f64(prefill) / 1e6} ms, ${rates[0]} tokens/s`);
+    console.log(`plan ${e.rows} rows, ${e.queue.promptSteps - before} prompt steps, ${e.queue.fullPrompts - full} full, ${e.queue.graphHits - hits} graph hits`);
+    cacheReport(e, "prefill");
+    Bench.report("prefill", Bench.of("vok", rates[0]));
+    if (e.prefix.reuse && promptTokens > 16) {
+        let edit = long.slice(0, promptTokens);
+        edit[promptTokens - 16] = (edit[promptTokens - 16] + 1) % m.arch.vocab;
+        const read = e.queue.read;
+        const follow = generated(e, [{ prompt: edit, limit: 1, sampling: LlmSample.greedy() }]);
+        console.log(`edited suffix: ${promptTokens - (e.queue.read - read)} cached, ${e.queue.read - read} read in ${f64(follow.ns) / 1e6} ms`);
+        if (sys.arguments().includes("--check-prefix")) {
+            e.forget(); e.prefix.reuse = false;
+            const fresh = e.generate([{ prompt: edit, limit: 1, sampling: LlmSample.greedy() }])!;
+            assert(fresh[0].length === 1 && follow.replies[0].tokens.length === 1);
+            console.log(`edited first token: restored ${follow.replies[0].tokens[0]}, fresh ${fresh[0][0]}`);
+            assert(fresh[0][0] === follow.replies[0].tokens[0]);
+        }
+    }
+    e.prefix.reuse = false;
+    for (const b of batches) {
+        Profile.phase("rest");
+        if (rest > 0) { Task.sleep(rest); }
+        const work = requests.slice(0, b);
+        // Warm the same requests; adaptive draft decisions can still expose a shape in the timed run.
+        Profile.phase("warmup");
+        e.generate(work);
+        Profile.phase("rest");
+        if (rest > 0) { Task.sleep(rest); }
+        e.resetDraftCounters();
+        const steps = e.queue.steps;
+        if (profiled && gpu !== undefined) { gpu.startProfile(); }
+        Profile.phase(`decode${b}`);
+        const timed = generated(e, work); const out = timed.replies.map(r => r.tokens); const ms = timed.ns / 1000000;
+        const made = out.reduce((s, t) => s + t.length, 0);
+        // A sum of the tokens by place: speed and plain give the same when the drafts change nothing.
+        let sum: i64 = 0;
+        for (const t of out) {
+            for (let i: i64 = 0; i < t.length; i++) { sum = (sum * 31 + t[i] * (i + 1)) % 1_000_000_007; }
+        }
+        const kept = e.draft.drafts > 0 ? `, ${e.draft.kept} of ${e.draft.drafts} drafts kept, ${e.draft.emitted} emitted` : "";
+        rates.push(timed.decode);
+        Bench.report(`decode${b}`, Bench.of("vok", rates[rates.length - 1]));
+        cacheReport(e, `batch ${b}`);
+        console.log(
+            `batch ${b}: ${made} tokens in ${ms} ms, ${perSecond(made, timed.ns)} end-to-end tokens/s; decode ${timed.decode} tokens/s, ${timed.decode / f64(b)} per sequence${kept}, tokens #${sum}`
+        );
+        if (profiled && gpu !== undefined) {
+            const times = gpu.profile(); const n = e.queue.steps - steps;
+            console.log(`  ${n} steps, kernels ${times.reduce((s, t) => s + t.ns, 0) / 1000 / n} us a step`);
+            showKernels(times, n, 12);
+        }
+    }
+    m.saveTunings();
+    return rates;
+}
+/** The tokens a second of each option set of a sweep (engineFlags' grid) by column, the best of each column marked. */
+function sweep(grid: Vec<LlmEngine.EngineOptions>, batches: Vec<i64>, rows: Vec<Vec<f64>>): void {
+    const heads = ["prefill"].concat(batches.map(b => `batch ${b}`));
+    console.log(`sweep, tokens/s (* the best):\n  ${heads.map(h => h.padStart(12, " ")).join("")}  options`);
+    for (const r of range(0, rows.length)) {
+        let line = "  ";
+        for (const c of range(0, heads.length)) {
+            const best = rows.every(o => o[c] <= rows[r][c]);
+            line += `${i64(rows[r][c])}${best ? "*" : " "}`.padStart(12, " ");
+        }
+        console.log(`${line}  ${LlmEngine.engineFlagsOf(grid[r])}`);
+    }
+}
+/** The GPU time of `steps` steps by kernel, the slowest first: decode steps of b sequences (after prompts of 16 tokens,
+ * or `after` + 16), or with rows > 0 a prompt of `rows` rows read in one step. */
+function profile(
+    folder: string, b: i64, steps: i64, rows: i64, after: i64, o: LlmEngine.EngineOptions
+): i64 {
+    Profile.phase("load");
+    const m = loaded(folder, o);
+    if (m.gpu === undefined) { console.log("kernel profiling requires a model loaded on a GPU"); return 2; }
+    const g = m.gpu!;
+    Profile.phase("prepare");
+    // A prompt's steps start from an empty slot, or after `after` positions: then each reads the next rows.
+    const context = rows > 0 ? after + rows * (2 + 2 * steps) : after + 16 + 2 + 2 * steps;
+    const long = filler(m, maxI64(1024, context + b));
+    // The steps before `after` read 256 rows each.
+    const chunk = maxI64(rows, 256);
+    let e = m.engine(
+        rows > 0 ? { ...o, context: context, drafts: 0, rows: after > 0 ? chunk : rows }
+        : { ...o, slots: b, context: maxI64(1280, context), drafts: 0 }
+    )!;
+    let slots: Vec<i64> = []; let wanted: Vec<i64> = []; let tokens: Vec<i64> = [];
+    if (rows > 0) { slots = new Array(rows).fill(0); wanted = [rows - 1]; }
+    for (let at: i64 = 0; at < after && rows > 0; at += chunk) {
+        const to = minI64(after, at + chunk);
+        e.step(long.slice(at, to), new Array(to - at).fill(0), []);
+    }
+    for (let s: i64 = 0; s < b && rows === 0; s++) {
+        const prompt = after + 16;
+        for (let at: i64 = 0; at < prompt; at += 256) {
+            const to = minI64(prompt, at + 256);
+            e.step(long.slice(s + at, s + to), new Array(to - at).fill(s), []);
+        }
+        slots.push(s); wanted.push(s); tokens.push(long[s + prompt]);
+    }
+    let next = after; let started = Task.now();
+    // Twice unprofiled: compiled, then recorded.
+    Profile.phase("warmup");
+    for (let i: i64 = 0; i < 2 + 2 * steps; i++) {
+        if (i === 2) { Profile.phase("measure"); started = Task.now(); }
+        if (i === 2 + steps) {
+            console.log(
+                `${steps} steps of ${rows > 0 ? rows : b} rows: ${(Task.now() - started) * 1000 / steps} us a step, replayed`
+            );
+            Profile.phase("kernels");
+            g.startProfile();
+            started = Task.now();
+        }
+        if (rows > 0) {
+            if (after === 0) { e.reset(0); } else { next = after + rows * i; }
+            tokens = long.slice(next, next + rows);
+        }
+        e.step(tokens, slots, wanted);
+    }
+    const wall = Task.now() - started;
+    const times = g.profile();
+    Profile.phase("finish");
+    const total = times.reduce((s, t) => s + t.ns, 0);
+    console.log(`profiled: ${wall * 1000 / steps} us a step, kernels ${total / 1000 / steps} us a step`);
+    showKernels(times, steps, times.length);
+    m.saveTunings();
+    return 0;
+}
+/** Rows a quality engine reads a step: two engines share the GPU, and a step gives the logits of at most 16 rows
+ * (every 16th). */
+const QUALITY_ROWS: i64 = 256;
+/** Keys and values of kv bits against 16 on the first n tokens of a text, every 16th row scored: the mean -log p of the
+ * next token with each, KL(16 bits || kv bits) and how often their largest logits agree, by 2048 positions. The 16-bit
+ * engine is exact (Engine.exact); with --exact the other is too, and they differ by the keys and values alone (the
+ * difference that AutoQuant KV scores), else by the GEMMs' x too (kv 16: the cost of NVFP4 or FP8 x alone). The other
+ * engine holds `context` positions when that is more, a long sequence past the trained context: the cost of YaRN's
+ * table. With --rows it reads that many rows a step, as decode steps do (the GEMMs of few rows). */
+function quality(folder: string, file: string, n: i64, o: LlmEngine.EngineOptions): i64 {
+    const m = loaded(folder, o);
+    const text = m.tokenizer.tokens(string(sys.readFile(file)));
+    const tokens = text.length > n ? text.slice(0, n) : text;
+    // The reference: keys and values in BF16, x to the GEMMs as computed (Engine.exact).
+    let wide = m.engine({ context: tokens.length + 16, drafts: 0, rows: QUALITY_ROWS, kv: "16", exact: true })!;
+    const context = o.context ?? 0;
+    let small = m.engine(
+        { ...o, context: maxI64(context, tokens.length + 16), drafts: 0, rows: o.rows ?? QUALITY_ROWS, kv: o.kv ?? "4" }
+    )!;
+    small.long[0] = LlmState.stretches(small, context, 0);
+    const v = m.arch.vocab;
+    let lossWide = 0.0; let lossSmall = 0.0; let kl = 0.0; let agree: i64 = 0; let scored: i64 = 0;
+    // The whole text's mean as well: a window's 127 rows move by some 0.003 KL between kernels that sum alike.
+    let allKl = 0.0; let allAgree: i64 = 0; let all: i64 = 0;
+    const step = minI64(wide.rows, small.rows);
+    for (let at: i64 = 0; at < tokens.length - 1; at += step) {
+        const rows = minI64(step, tokens.length - 1 - at);
+        let wanted: Vec<i64> = [];
+        for (const i of range(0, rows)) { if ((at + i) % 16 === 15) { wanted.push(i); } }
+        const chunk = tokens.slice(at, at + rows);
+        const a = wide.step(chunk, new Array(rows).fill(0), wanted);
+        const b = small.step(chunk, new Array(rows).fill(0), wanted);
+        for (const j of range(0, wanted.length)) {
+            const p = a.slice(j * v, (j + 1) * v); const q = b.slice(j * v, (j + 1) * v);
+            const lp = LlmSample.logSum(p, 0, p.length);
+            const lq = LlmSample.logSum(q, 0, q.length);
+            const next = tokens[at + wanted[j] + 1];
+            lossWide += lp - f64(p[next]); lossSmall += lq - f64(q[next]);
+            let ip: i64 = 0; let iq: i64 = 0;
+            for (const i of range(0, v)) {
+                const x = f64(p[i]) - lp;
+                kl += exp(x) * (x - (f64(q[i]) - lq));
+                if (p[i] > p[ip]) { ip = i; } if (q[i] > q[iq]) { iq = i; }
+            }
+            if (ip === iq) { agree += 1; }
+            scored += 1;
+        }
+        const done = at + rows;
+        if (done % 2048 === 0 || done === tokens.length - 1) {
+            console.log(
+                `to ${done}: ${scored} rows, -log p ${lossWide / f64(scored)} (16 bits) ${lossSmall / f64(scored)} (${LlmKvformat.kvPlanName(small.kv)} bits), KL ${kl / f64(scored)}, top agrees ${agree * 100 / scored}%`
+            );
+            allKl += kl; allAgree += agree; all += scored;
+            lossWide = 0; lossSmall = 0; kl = 0; agree = 0; scored = 0;
+        }
+    }
+    console.log(`all: ${all} rows, KL ${allKl / f64(maxI64(all, 1))}, top agrees ${allAgree * 100 / maxI64(all, 1)}%`);
+    m.saveTunings();
+    return 0;
+}
+type PplDoc = { id: string; domain: string; tokens: Vec<i64>; };
+/** Exact teacher-forced cross-entropy NLL and perplexity on a JSON corpus (`[{id, domain, text|token_ids}]`) or plain
+ * text file. With `tail > 0`, prefills the prefix and scores the last `tail` tokens via single-token decode steps
+ * (matching `seppia ppl --prefill-tail`); with `tail === 0`, scores every token `1..N-1` in prefill chunks. */
+function ppl(folder: string, file: string, tail: i64, o: LlmEngine.EngineOptions): i64 {
+    const m = loaded(folder, o);
+    const raw = string(sys.readFile(file)).trim();
+    let docs: Vec<PplDoc> = [];
+    if (raw.startsWith("[")) {
+        const parsed = Json.parse(raw)!;
+        if (parsed.kind === "array") {
+            for (let i: i64 = 0; i < parsed.items.length; i += 1) {
+                const it = parsed.items[i];
+                const idJ = it.get("id");
+                const id = idJ !== undefined ? idJ!.text() : `doc${i}`;
+                const domJ = it.get("domain");
+                const domain = domJ !== undefined ? domJ!.text() : "default";
+                const idsNode = it.get("token_ids");
+                let toks: Vec<i64> = [];
+                if (idsNode !== undefined && idsNode!.kind === "array") {
+                    for (const x of idsNode!.items) {
+                        if (x.kind === "number") { toks.push(i64(x.value)); }
+                    }
+                } else {
+                    const txtJ = it.get("text");
+                    toks = m.tokenizer.tokens(txtJ !== undefined ? txtJ!.text() : "");
+                }
+                docs.push({ id, domain, tokens: toks });
+            }
+        }
+    } else {
+        docs.push({ id: file, domain: "default", tokens: m.tokenizer.tokens(raw) });
+    }
+    const maxLen = docs.reduce((mx, d) => maxI64(mx, d.tokens.length), 64);
+    const ctx = maxI64(o.context ?? 0, maxLen + 32);
+    let e = m.engine({ ...o, context: ctx, drafts: 0, slots: 1, prefix: false })!;
+    const v = m.arch.vocab;
+    let totalNll = 0.0; let totalScored: i64 = 0;
+    for (const doc of docs) {
+        const toks = doc.tokens;
+        if (toks.length < 2) { continue; }
+        e.reset(0);
+        let docNll = 0.0; let docScored: i64 = 0;
+        const scoreStart = tail > 0 && toks.length > tail ? toks.length - tail : 1;
+        // Prefill prefix tokens [0 .. scoreStart - 2] without downloading logits.
+        const preEnd = scoreStart - 1;
+        const preChunk = maxI64(1, minI64(e.rows, 2048));
+        for (let at: i64 = 0; at < preEnd; at += preChunk) {
+            const to = minI64(preEnd, at + preChunk);
+            e.step(toks.slice(at, to), new Array(to - at).fill(0), []);
+        }
+        if (tail > 0) {
+            for (let t: i64 = scoreStart; t < toks.length; t++) {
+                const logits = e.step([toks[t - 1]], [0], [0]);
+                const lse = LlmSample.logSum(logits, 0, v);
+                docNll += lse - f64(logits[toks[t]]);
+                docScored += 1;
+            }
+        } else {
+            const evalChunk = maxI64(1, minI64(e.rows, 64));
+            for (let at: i64 = scoreStart - 1; at < toks.length - 1; at += evalChunk) {
+                const rows = minI64(evalChunk, toks.length - 1 - at);
+                let wanted: Vec<i64> = [];
+                for (const i of range(0, rows)) { wanted.push(i); }
+                const logits = e.step(toks.slice(at, at + rows), new Array(rows).fill(0), wanted);
+                for (const j of range(0, rows)) {
+                    const base = j * v;
+                    const lse = LlmSample.logSum(logits, base, base + v);
+                    docNll += lse - f64(logits[base + toks[at + j + 1]]);
+                    docScored += 1;
+                }
+            }
+        }
+        totalNll += docNll; totalScored += docScored;
+        console.log(
+            `ppl doc=${doc.id} domain=${doc.domain} tokens=${toks.length} scored=${docScored} nll=${docNll / f64(docScored)} ppl=${exp(docNll / f64(docScored))}`
+        );
+    }
+    const mean = totalNll / f64(maxI64(1, totalScored));
+    console.log(`ppl ALL kv=${LlmKvformat.kvPlanName(e.kv)} scored=${totalScored} nll=${mean} ppl=${exp(mean)}`);
+    m.saveTunings();
+    return 0;
+}
+function mixedReport(timed: Generation, requests: Vec<LlmSample.Request>): bool {
+    const long = timed.replies[0].deliveries;
+    const cutoff = long.length === 0 ? 0 : long[0].ns;
+    let gaps: Vec<f64> = []; let tokenGaps: Vec<f64> = [];
+    let made: i64 = 0; let failed: i64 = 0; let overlapped: i64 = 0;
+    for (const index of range(0, requests.length)) {
+        const reply = timed.replies[index];
+        const first = reply.deliveries.length === 0 ? -1 : reply.deliveries[0].ns;
+        if (index > 0 && first >= 0 && first < cutoff) { overlapped += 1; }
+        if (reply.tokens.length === 0 || reply.end === "") { failed += 1; }
+        made += reply.tokens.length;
+        console.log(
+            `request ${index}: ${requests[index].prompt.length} input, ${reply.tokens.length} output, TTFT ${f64(first) / 1e6} ms, end ${f64(reply.ended) / 1e6} ms (${reply.end})`
+        );
+        if (index === 0) { continue; }
+        for (const j of range(0, reply.deliveries.length)) {
+            const delivery = reply.deliveries[j];
+            if (delivery.ns >= cutoff) { break; }
+            if (j > 0) {
+                const gap = f64(delivery.ns - reply.deliveries[j - 1].ns) / 1e6;
+                gaps.push(gap); tokenGaps.push(gap);
+            }
+            for (const _ of range(1, delivery.tokens)) { tokenGaps.push(0.0); }
+        }
+    }
+    gaps.sort((x, y) => x < y); tokenGaps.sort((x, y) => x < y);
+    const p95 = (xs: Vec<f64>): string => xs.length === 0 ? "n/a" : `${Stats.quantileSorted(xs, 0.95)} ms`;
+    console.log(
+        `mixed: ${perSecond(made, timed.ns)} output tokens/s, ${failed} empty or unfinished, ${overlapped}/${requests.length - 1} short first tokens before the needle's; short p95 during that prefill: delivery gap ${p95(gaps)} (${gaps.length} samples), token gap ${p95(tokenGaps)} (${tokenGaps.length} samples)`
+    );
+    return failed === 0 && overlapped === requests.length - 1 && gaps.length > 0;
+}
+
+/** A fact put at depth % of n tokens of a text (file's, repeated) and asked after them, alone or with short chats. */
+function needle(
+    folder: string, file: string, n: i64, depth: i64, o: LlmEngine.EngineOptions, texts: Vec<string>, limit: i64
+): i64 {
+    const count = 1 + texts.length;
+    if (n <= 0 || depth < 0 || depth > 100 || (o.slots ?? count) < count) {
+        console.log("needle needs a positive length, depth from 0 to 100, and one slot per request"); return 2;
+    }
+    Profile.phase("load");
+    const m = loaded(folder, o);
+    Profile.phase("prepare");
+    const words = m.tokenizer.tokens(string(sys.readFile(file)));
+    if (words.length === 0) { console.log("needle needs a non-empty text file"); return 2; }
+    let hay: Vec<i64> = [];
+    while (hay.length < n) { hay.push(words[hay.length % words.length]); }
+    const deep = n * depth / 100;
+    // RULER's needle: a "secret passcode" made the model refuse past 128K tokens after it had found it.
+    const fact = m.tokenizer.tokens("\n\nOne of the special magic numbers for the blue door is: 48213.\n\n");
+    // A reply of some sentences: its tokens after the first time the decode.
+    const question = "What is the special magic number for the blue door mentioned in the provided text? Give the number, then summarize the text around it in three sentences.";
+    const around = m.chatPrompt([{ role: "user", content: "@HAY@" }], false).split("@HAY@");
+    const prompt = m.tokenizer.tokens(
+        around[0]
+    ).concat(
+        hay.slice(0, deep)
+    ).concat(
+        fact
+    ).concat(
+        hay.slice(deep, n)
+    ).concat(
+        m.tokenizer.tokens(`\n\n${question}${around[1]}`)
+    );
+    const requests: Vec<LlmSample.Request> = [{ prompt, limit: 96, sampling: LlmSample.greedy() }];
+    for (const short of requestsFor(m, texts.length, limit, texts, 0)) { requests.push(short); }
+    const context = contextFor(requests, maxI64(o.context ?? 0, prompt.length + 128));
+    let e = m.engine({ ...o, context, slots: count > 1 ? (o.slots ?? count) : o.slots });
+    e.prefix.folder = "";
+    Profile.phase("warmup");
+    if (m.gpu !== undefined) { e.warm(); }
+    if (m.gpu !== undefined) {
+        const memory = m.gpu!.memory();
+        console.log(
+            `prompt ${prompt.length} tokens, keys and values in ${LlmKvformat.kvPlanName(e.kv)} bits: ${e.device.free.length * 16} KV positions, ${e.draft.depth} drafts a step, ${memory.free >> 20} of ${memory.total >> 20} MiB free`
+        );
+    }
+    const phase = count > 1 ? "mixed" : "prefill";
+    e.resetDraftCounters();
+    const timed = generated(e, requests, phase);
+    Profile.phase("finish");
+    const reply = timed.replies[0];
+    const out = reply.tokens;
+    if (out.length === 0 || reply.end === "") { console.log("needle produced no complete answer"); return 1; }
+    const answer = m.tokenizer.decode(out, true);
+    const first = reply.deliveries[0].ns;
+    const prefill = perSecond(prompt.length, first); const decode = decodeRate(reply);
+    if (count === 1) {
+        console.log(
+            `prefill ${f64(first) / 1e6} ms, ${prefill} tokens/s; decode ${decode} tokens/s (${out.length} tokens, ${e.draft.kept} of ${e.draft.drafts} drafts kept)`
+        );
+    }
+    const right = answer.includes("48213");
+    console.log(`answer ${right ? "right" : "wrong"}: ${answer}`);
+    const mixed = count === 1 || mixedReport(timed, requests);
+    // Rows of the suite (suite.vok) for a right answer only: a wrong one is no measurement of a long context.
+    if (right && count === 1) {
+        Bench.report(`prefill${n / 1000}k`, Bench.of("vok", prefill));
+        Bench.report(`decode${n / 1000}k`, Bench.of("vok", decode));
+    }
+    m.saveTunings();
+    return right && mixed ? 0 : 1;
+}
+
+function run(): i64 {
+    let flags: { options: LlmEngine.EngineOptions; grid: Vec<LlmEngine.EngineOptions>; rest: Vec<string> };
+    try { flags = LlmEngine.engineFlags(sys.arguments()); } catch (e) { console.log(e); return 2; }
+    const o = flags.options;
+    const args = flags.rest.filter(
+        a => !a.startsWith("--effort=")
+            && !a.startsWith("--images=")
+            && !a.startsWith("--areas=")
+            && !a.startsWith("--system=")
+            && !a.startsWith("--tokens=")
+            && !a.startsWith("--rest-ms=")
+            && !a.startsWith("--prompts=")
+            && !a.startsWith("--text=")
+            && !a.startsWith("--prompt-tokens=")
+            && !a.startsWith("--max-temperature=")
+            && a !== "--profile"
+            && a !== "--check-prefix"
+    );
+    let limit: i64 = 128; let rest: i64 = 0; let promptTokens: i64 = 1024;
+    let texts: Vec<string> = [];
+    for (const a of flags.rest) {
+        if (a.startsWith("--tokens=")) { limit = parseI64(a.byteSlice(9, a.byteLength)).valueOr(0); }
+        if (a.startsWith("--prompt-tokens=")) { promptTokens = parseI64(a.byteSlice(16, a.byteLength)).valueOr(0); }
+        if (a.startsWith("--rest-ms=")) { rest = parseI64(a.byteSlice(10, a.byteLength)).valueOr(-1); }
+        if (a.startsWith("--prompts=")) {
+            const parsed = Json.parse(string(sys.readFile(a.byteSlice(10, a.byteLength))));
+            if (parsed.kind !== "array" || parsed.items.length === 0
+                || parsed.items.some(x => x.kind !== "string" || x.text() === "")) {
+                    console.log("--prompts needs a JSON array of non-empty user messages"); return 2;
+                }
+            texts = parsed.items.map(x => x.text());
+        }
+    }
+    if (limit <= 0 || rest < 0 || rest > 60000) {
+        console.log("--tokens is positive; --rest-ms is 0 to 60000");
+        return 2;
+    }
+    if (promptTokens <= 0) { console.log("--prompt-tokens is positive"); return 2; }
+    let effort = "";
+    for (const a of sys.arguments()) { if (a.startsWith("--effort=")) { effort = a.byteSlice(9, a.byteLength); } }
+    const profiled = sys.arguments().includes("--profile");
+    const command = args.length > 0 ? args[0] : "";
+    if (flags.rest.includes("--check-prefix") && (command !== "speed" || flags.grid.some(g => g.prefix !== true) || promptTokens <= 16)) {
+        console.log("--check-prefix needs speed, --prefix=on and more than 16 prompt tokens"); return 2;
+    }
+    if (command === "check" && args.length >= 2) { return check(args[1], number(args, 2, 40), o); }
+    if (command === "draftcheck" && args.length >= 2) {
+        return draftCheck(args[1], number(args, 2, 32), number(args, 3, 1), o, texts);
+    }
+    if (command === "profile" && args.length >= 2) {
+        return profile(args[1], number(args, 2, 1), number(args, 3, 8), 0, number(args, 4, 0), o);
+    }
+    if (command === "prefill" && args.length >= 3) {
+        return profile(args[1], 1, number(args, 3, 2), number(args, 2, 1024), number(args, 4, 0), o);
+    }
+    if (command === "chat" && args.length >= 3) {
+        const text = args[2].startsWith("@") ? string(sys.readFile(args[2].byteSlice(1, args[2].byteLength))) : args[2];
+        const temperature = args.length > 4 ? parseF64(args[4]) ?? 0 : 0;
+        return chat(args[1], text, number(args, 3, 64), temperature, o, profiled);
+    }
+    if (command === "quality" && args.length >= 3) { return quality(args[1], args[2], number(args, 3, 8192), o); }
+    if (command === "ppl" && args.length >= 3) { return ppl(args[1], args[2], number(args, 3, 0), o); }
+    if (command === "needle" && args.length >= 4) {
+        return needle(args[1], args[2], number(args, 3, 8192), number(args, 4, 50), o, texts, limit);
+    }
+    if (command === "exam" && args.length >= 4) {
+        // NAME@URL: the model NAME at the server URL.
+        const examinees = args.slice(3, args.length).map((x): Examinee => {
+            const at = x.indexOf("@"); return { model: x.slice(0, at), url: x.slice(at + 1) };
+        });
+        // --areas=A,B: only those areas' questions; --images=DIR: the folder of their pictures; --system=TEXT: a
+        // system message before each question (a harness's instructions).
+        let folder = "."; let areas: Vec<string> = []; let system = "";
+        for (const a of sys.arguments()) {
+            if (a.startsWith("--images=")) { folder = a.byteSlice(9, a.byteLength); }
+            if (a.startsWith("--areas=")) { areas = a.byteSlice(8, a.byteLength).split(","); }
+            if (a.startsWith("--system=")) { system = a.byteSlice(9, a.byteLength); }
+        }
+        const asked = questions().filter(q => areas.length === 0 || areas.includes(q.area));
+        return exam(asked, examinees, effort, number(args, 2, 4096), args[1], folder, system);
+    }
+    if (command === "load" && args.length >= 4) {
+        const r = load(
+            args[1], number(args, 2, 4), number(args, 3, 16), number(args, 4, 128), number(args, 5, 200), effort
+        );
+        console.log(r.line());
+        return r.failed > 0 ? 1 : 0;
+    }
+    if (command === "speed" && args.length >= 2) {
+        const batches = args.slice(2, args.length).map(x => parseI64(x).valueOr(1));
+        if (batches.some(b => b <= 0)) { console.log("speed needs positive batch counts"); return 2; }
+        Profile.phase("load");
+        const m = loaded(args[1], o);
+        let rows: Vec<Vec<f64>> = [];
+        for (const g of flags.grid) {
+            console.log(`options ${LlmEngine.engineFlagsOf(g)}`);
+            rows.push(speed(m, batches.length > 0 ? batches : [1], g, profiled, limit, rest, texts, promptTokens));
+            Profile.phase("rest");
+            if (rest > 0) { Task.sleep(rest); }
+        }
+        if (flags.grid.length > 1) { sweep(flags.grid, batches.length > 0 ? batches : [1], rows); }
+        Profile.phase("finish");
+        return 0;
+    }
+    console.log(
+        `usage: run.vok check FOLDER [TOKENS] | chat FOLDER TEXT [TOKENS [TEMPERATURE]] | speed FOLDER [BATCH...] (--profile: kernels) | profile FOLDER [BATCH [STEPS [AFTER]]] | prefill FOLDER ROWS [STEPS [AFTER]] | quality FOLDER FILE [TOKENS] | needle FOLDER FILE TOKENS [DEPTH] | load URL CLIENTS REQUESTS [TOKENS [PROMPT]] [--effort=LEVEL] | exam OUT TOKENS NAME@URL... [--effort=LEVEL] [--areas=A,B] [--images=DIR] [--system=TEXT]; the engine flags anywhere: ${LlmEngine.ENGINE_FLAGS.join(" ")}`
+    );
+    return 2;
+}
+export function main(): i64 {
+    return guarded((): i64 => run());
+}

@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// An S3-compatible bucket as a Disk (fs/bucket.vok), against a bucket served here that checks each request's SigV4
+// with storage/s3.vok's server side: whole files, writes held until sync, ranged reads pinned to a version, multipart
+// moves, one-level listing over pages, removal, and a chunk store that keeps its blobs there.
+import {READ, WRITE, CREATE, TRUNCATE, NOT_FOUND, STALE_RESOURCE} from "vok/system";
+import * as Http from "vok/http";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {expect, test} from "vok/test";
+import * as Text from "vok/text";
+import * as Crypto from "vok/crypto";
+import * as Disk from "../../storage/disk.vok";
+import * as S3 from "../../storage/s3.vok";
+import * as Store from "../../storage/store.vok";
+import {bucketDisk, PART_BYTES} from "../../fs/bucket.vok";
+import {code} from "@vok/tools/harness";
+
+const SECRET = b"bucket-disk-secret-key-0123456789";
+type Served = { objects: Map<string, bytes>; parts: Map<string, bytes>; uploads: i64; requests: i64; denied: i64; };
+type Pair = { name: string; value: string; };
+function pairs(path: string): Vec<Pair> {
+    let out: Vec<Pair> = []; const at = path.byteIndexOf("?"); if (at < 0) { return out; }
+    for (const part of path.byteSlice(at + 1, path.byteLength).split("&")) {
+        const equals = part.byteIndexOf("="); let name = part; let value = "";
+        if (equals >= 0) { name = part.byteSlice(0, equals); value = part.byteSlice(equals + 1, part.byteLength); }
+        out.push({ name: Http.decode(name, false)!, value: Http.decode(value, false)! });
+    }
+    return out;
+}
+function parameter(list: Vec<Pair>, name: string): Option<string> {
+    for (const p of list) { if (p.name === name) { return p.value; } }
+    return undefined;
+}
+function integer(text: string): i64 { const matched = Text.parseI64(text);
+    switch (matched.kind) {
+        case "ok": { const n = matched.value; return n; }
+        case "invalid": { return -1; }
+        case "overflow": { return -1; }
+} }
+function etag(data: bytes): string { return `"${Text.hexEncode(Crypto.sha256(data))}"`; }
+function xml(text: string): string { return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;"); }
+/** A path-style bucket "bkt": objects by key, multipart uploads by id, ListObjectsV2 with a delimiter and pages. */
+function serve(state: Ref<Served>, request: Http.Request): Http.Response {
+    Memory.update(state, (s: mut Served): bool => { s.requests += 1; return true; });
+    const credential: S3.Credential = { access: "access", secret: SECRET, tenant: "t", uid: 0, gid: 0, nativeKey: b"" };
+    let authorized = true;
+    try { S3.authorize(request, [credential], "us-east-1", sys.time()); } catch { authorized = false; }
+    if (!authorized) {
+        Memory.update(state, (s: mut Served): bool => { s.denied += 1; return true; });
+        return { status: 403, headers: [], body: b"<Error><Code>SignatureDoesNotMatch</Code></Error>" };
+    }
+    let path = request.path; const q = path.byteIndexOf("?"); if (q >= 0) { path = path.byteSlice(0, q); }
+    const query = pairs(request.path);
+    if (!path.startsWith("/bkt")) { return { status: 404, headers: [], body: b"" }; }
+    let key = ""; if (path.byteLength > 5) { key = Http.decode(path.byteSlice(5, path.byteLength), false)!; }
+    const held = Memory.load(state);
+    if (key.byteLength === 0 && request.method === "GET") {
+        const prefix = parameter(query, "prefix") ?? ""; const limit = integer(parameter(query, "max-keys") ?? "1000");
+        const after = parameter(query, "continuation-token") ?? "";
+        let keys = held.objects.keys(); keys.sort((a, b) => { return a < b; });
+        let rows = ""; let folders = new Map<string, bool>(); let n: i64 = 0; let last = ""; let truncated = false;
+        for (const k of keys) {
+            if (!k.startsWith(prefix) || k <= after) { continue; }
+            const rest = k.byteSlice(prefix.byteLength, k.byteLength); const slash = rest.byteIndexOf("/");
+            let folder = ""; if (slash >= 0) { folder = prefix + rest.byteSlice(0, slash + 1); }
+            if (folder.byteLength > 0 && folders.has(folder)) { last = k; continue; }
+            if (n === limit) { truncated = true; break; }
+            if (folder.byteLength > 0) {
+                folders.set(folder, true); rows += `<CommonPrefixes><Prefix>${xml(folder)}</Prefix></CommonPrefixes>`;
+            } else {
+                rows += `<Contents><Key>${xml(k)}</Key></Contents>`;
+            }
+            n += 1; last = k;
+        }
+        // The token is the last key of this page: the next page begins after it.
+        let token = ""; if (truncated) { token = `<NextContinuationToken>${xml(last)}</NextContinuationToken>`; }
+        const body = `<ListBucketResult><Name>bkt</Name><Prefix>${xml(prefix)}</Prefix>`
+            +`<IsTruncated>${truncated}</IsTruncated>${token}${rows}</ListBucketResult>`;
+        return { status: 200, headers: [], body: utf8(body) };
+    }
+    if (request.method === "POST" && parameter(query, "uploads") !== undefined) {
+        let id: i64 = 0;
+        Memory.update(state, (s: mut Served): bool => { s.uploads += 1; id = s.uploads; return true; });
+        return {
+            status: 200,
+            headers: [],
+            body: utf8(
+                `<InitiateMultipartUploadResult><UploadId>u&amp;${id}</UploadId></InitiateMultipartUploadResult>`
+            )
+        };
+    }
+    const upload = parameter(query, "uploadId");
+    if (upload !== undefined) {
+        expect(upload.startsWith("u&")).toBe(true);
+        if (request.method === "PUT") {
+            const part = `${upload}/${parameter(query, "partNumber")!}`;
+            Memory.update(state, (s: mut Served): bool => { s.parts.set(part, request.body); return true; });
+            return { status: 200, headers: [{ name: "etag", value: etag(request.body) }], body: b"" };
+        }
+        if (request.method === "DELETE") { return { status: 204, headers: [], body: b"" }; }
+        let whole = b""; let n: i64 = 1; const listed = string(request.body);
+        while (held.parts.has(`${upload}/${n}`)) {
+            const data = held.parts.get(`${upload}/${n}`)!;
+            if (!listed.includes(`<PartNumber>${n}</PartNumber><ETag>${etag(data)}</ETag>`)) {
+                return { status: 400, headers: [], body: b"<Error><Code>InvalidPart</Code></Error>" };
+            }
+            whole += data; n += 1;
+        }
+        Memory.update(state, (s: mut Served): bool => { s.objects.set(key, whole); return true; });
+        return { status: 200, headers: [], body: b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>" };
+    }
+    if (request.method === "PUT") {
+        Memory.update(state, (s: mut Served): bool => { s.objects.set(key, request.body); return true; });
+        return { status: 200, headers: [{ name: "etag", value: etag(request.body) }], body: b"" };
+    }
+    if (request.method === "DELETE") {
+        Memory.update(state, (s: mut Served): bool => { s.objects.delete(key); return true; });
+        return { status: 204, headers: [], body: b"" };
+    }
+    const data2 = held.objects.get(key);
+    if (data2 === undefined) {
+        return { status: 404, headers: [], body: b"<Error><Code>NoSuchKey</Code></Error>" };
+    } else {
+        const tag = etag(data2);
+        const wanted = Http.header(request.headers, "if-match");
+        if (wanted !== undefined && wanted !== tag) { return { status: 412, headers: [], body: b"" }; }
+        if (request.method === "HEAD") {
+            return {
+                status: 200,
+                headers: [{ name: "etag", value: tag }, { name: "content-length", value: `${data2.length}` }],
+                body: b""
+            };
+        }
+        const range = Http.header(request.headers, "range") ?? "";
+        if (range.startsWith("bytes=")) {
+            const bounds = range.byteSlice(6, range.byteLength).split("-");
+            const a = integer(bounds[0]); let z = integer(bounds[1]) + 1;
+            if (z > data2.length) { z = data2.length; }
+            return { status: 206, headers: [{ name: "etag", value: tag }], body: data2.slice(a, z) };
+        }
+        return { status: 200, headers: [{ name: "etag", value: tag }], body: data2 };
+    }
+}
+
+function files(): void {
+    const listener = sys.listen("127.0.0.1", 0);
+    const empty: Served = {
+        objects: new Map<string, bytes>(), parts: new Map<string, bytes>(), uploads: 0, requests: 0, denied: 0
+    };
+    const state = Memory.create(empty);
+    const served = Task.spawn((): i64 => {
+        Http.serve(listener, (request: Http.Request): Http.Response => { return serve(state, request); })!;
+        return 0;
+    });
+    const endpoint = `http://127.0.0.1:${listener.port()}`;
+    const bucket = bucketDisk(endpoint, "us-east-1", "bkt", "node1/", "access", SECRET, false);
+    const disk: Disk.Disk = bucket;
+    // Whole files; names with spaces and escapes keep their bytes.
+    expect(disk.replaceFile("a b&c", b"first")!).toBe(5);
+    expect(disk.readFile("a b&c")!).toEqual(b"first");
+    expect(code(() => disk.readFile("missing"))).toEqual(NOT_FOUND);
+    expect(code(() => disk.open("missing", READ))).toEqual(NOT_FOUND);
+    expect(code(() => disk.open("missing", WRITE))).toEqual(NOT_FOUND);
+    // A write open holds its bytes until sync: a reader sees the old file before it, the new one after.
+    const w = disk.open("a b&c", READ | WRITE);
+    expect(w.size()!).toBe(5);
+    expect(w.writeAt(5, b"-more")!).toBe(5); expect(w.writeAt(0, b"F")!).toBe(1);
+    expect(disk.readFile("a b&c")!).toEqual(b"first");
+    expect(w.sync()!).toBe(true); expect(w.dispose()).toBe(true);
+    expect(disk.readFile("a b&c")!).toEqual(b"First-more");
+    // A new empty file exists once closed (a marker file).
+    disk.open("dir/marker", WRITE | CREATE).dispose();
+    expect(disk.readFile("dir/marker")!).toEqual(b"");
+    const t = disk.open("a b&c", WRITE | TRUNCATE); t.writeAt(0, b"x"); t.dispose();
+    expect(disk.readFile("a b&c")!).toEqual(b"x");
+    // A read open pins its version: a later put fails its reads rather than mixing two files.
+    disk.replaceFile("pinned", b"0123456789");
+    const r = disk.open("pinned", READ);
+    expect(r.readAt(2, 3)!).toEqual(b"234"); expect(r.readExact(8, 2)).toEqual(b"89");
+    expect(r.readMany([0, 2, 5, 2])!).toEqual(b"0156");
+    expect(r.readAt(9, 10)!).toEqual(b"9");
+    disk.replaceFile("pinned", b"changed");
+    expect(code(() => r.readAt(0, 1))).toEqual(STALE_RESOURCE); r.dispose();
+    // A file bigger than a part moves by a multipart upload and reads back by ranges.
+    let big: bytes = new Array(2 * PART_BYTES + 1000).fill(7u); big[PART_BYTES] = 9u; big[big.length - 1] = 3u;
+    const local = Disk.diskOf(sys.temporaryDir()); local.replaceFile("segment", big);
+    const source = local.open("segment", READ);
+    expect(disk.replaceRange("cold/segment", source, 0, big.length, 65536)!).toEqual(big.length); source.dispose();
+    expect(Memory.load(state).uploads).toBe(1);
+    expect(disk.readRange("cold/segment", PART_BYTES - 1, 3, 4096)).toEqual(b"\u0007\u0009\u0007");
+    expect(disk.readFile("cold/segment")!).toEqual(big);
+    // One level of names, over pages (the served pages are of two names when asked for two).
+    for (const i of range(0, 5)) { disk.replaceFile(`many/f${i}`, b"x"); }
+    expect(disk.list("many")!).toEqual(["f0", "f1", "f2", "f3", "f4"]);
+    const cursor = disk.entries("many");
+    expect(cursor.read(2)!).toEqual(["f0", "f1"]); expect(cursor.read(2)!).toEqual(["f2", "f3"]);
+    expect(cursor.read(2)!).toEqual(["f4"]); expect(cursor.read(2)!.length).toBe(0); cursor.dispose();
+    let top = disk.list(""); top.sort((a, b) => { return a < b; });
+    expect(top).toEqual(["a b&c", "cold", "dir", "many", "pinned"]);
+    // Removal says whether the file was there.
+    expect(disk.remove("pinned")!).toBe(true); expect(!disk.remove("pinned")!).toBe(true);
+    expect(disk.sync()!).toBe(true);
+    // A wrong secret is refused by the bucket.
+    const wrong = bucketDisk(
+        endpoint, "us-east-1", "bkt", "node1/", "access", b"another-secret-0123456789abcdef", false
+    );
+    const refused: Disk.Disk = wrong; expect(code(() => refused.readFile("a b&c"))).not.toBe(0);
+    expect(Memory.load(state).denied).toBe(1);
+    // A chunk store keeps its blobs in the bucket as in a folder.
+    const backend: Store.Backend = {node: "n", incarnation: 1, provider: "s3", site: "s", durable: true};
+    const store = Store.qualify(disk, backend, b"0123456789abcdef0123456789abcdef", 1);
+    const receipt = store.put("t", b"chunk bytes", 1);
+    expect(store.read(receipt.blob)).toEqual(b"chunk bytes");
+    // The disks keep their connections to the server open (a pool): they close first, or the thread does not end cleanly.
+    bucket.dispose(); wrong.dispose();
+    Task.cancel(served); try { Task.join(served); } catch {} listener.dispose();
+}
+test("bucket disk", () => { files(); });
+test("bucket arguments", () => {
+    expect(() => bucketDisk("ftp://x", "r", "bkt", "", "a", SECRET, false)).toThrow();
+    expect(() => bucketDisk("http://x/path", "r", "bkt", "", "a", SECRET, false)).toThrow();
+    expect(() => bucketDisk("http://x", "r", "bkt", "no-slash", "a", SECRET, false)).toThrow();
+    const v = bucketDisk("https://s3.example.com", "r", "bkt", "p/", "a", SECRET, true);
+    expect(v.host).toBe("bkt.s3.example.com");
+    v.dispose();
+});

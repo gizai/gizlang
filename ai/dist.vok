@@ -1,0 +1,318 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/dist: processes that train as one. A group is `size` processes; rank 0 is its root, and every other rank
+// holds one TCP connection to it (the SDK's streams, on one host or across hosts) and one to each neighbor of a ring.
+// Data parallel training sums each step's gradients over the group around the ring, at each tensor's owner
+// (Group.scatter), takes the owners' moves (Group.gather), and starts every rank from the root's weights
+// (Group.broadcast); the root gathers the ranks' optimizer state to write it (Group.collect).
+//
+// A rank waits for its root to listen, up to the group's deadline, so the ranks start in any order and meet again
+// after a loss. Each read and write waits at most the deadline; a peer that does not answer in time, or closes, fails
+// the call with Lost, and the group's run meets again from its folder (@vok/ai/llm/learn's run). A group may bound the bytes a second each rank sends (`rate`), for a network that others use.
+import {writeU64LE} from "vok/text";
+import * as Text from "vok/text";
+import {Listener, Stream} from "vok/system";
+import * as Task from "vok/task";
+import * as Math from "vok/math";
+import {IoError} from "vok/system";
+import * as TensorCore from "./tensor/core.vok";
+import {Tensor} from "./tensor/core.vok";
+import {lazy} from "./tensor/lazy.vok";
+
+/** A peer that closed or did not answer within the deadline. */
+export type Lost = { rank: i64; message: string; };
+/** The error text of a lost peer; a run that meets again knows it by `lost`. */
+export function Lost.text(self: Lost): string { return `rank ${self.rank} was lost: ${self.message}`; }
+/** Whether `error` is a Lost.text. */
+export function lost(error: string): bool { return error.startsWith("rank ") && error.includes(" was lost: "); }
+/** One process of a group: its rank of `size`. The root holds a stream to each other rank, in rank order; another rank
+ * holds one stream, to the root. `_next` and `_prev` are the streams to the next rank and from the one before, around
+ * the ring (none alone). */
+export type Group = { rank: i64; size: i64; rate: i64; _peers: Vec<Stream>; _next: Vec<Stream>; _prev: Vec<Stream>; };
+
+/** A connection to host:port; the failure as words. The kernel bounds one try, the caller's deadline the tries: a
+ * stream that a task of its own opened would close with that task. */
+function connected(host: string, port: i64): Stream throws string {
+    try { return sys.connect(host, port); } catch (e) { throw e.message(); }
+}
+/** One connection on LISTENER within MS milliseconds. At the deadline a watcher closes LISTENER, which ends the
+ * accept: a group that did not meet in time does not meet on this listener again. */
+function acceptWithin(listener: Listener, ms: i64): Stream throws string {
+    if (ms <= 0) { throw "timed out"; }
+    const done = Task.cell<i64>(0); const seen = done.version();
+    Task.spawn((): i64 => { done.wait(seen, ms); if (done.load() === 0) { listener.dispose(); } return 0; });
+    try {
+        const s = listener.accept(); done.store(1); return s;
+    } catch (e) {
+        const late = done.load() === 0; done.store(1);
+        throw late ? `timed out after ${ms} ms` : e.message();
+    }
+}
+/** Closes every peer and ring stream held by the group. */
+export function Group.dispose(self: Group): void {
+    for (const s of self._peers) { s.dispose(); }
+    for (const s of self._next) { s.dispose(); }
+    for (const s of self._prev) { s.dispose(); }
+}
+
+/** The group of one process: Group.sum and Group.broadcast give back what they are given. */
+export function alone(): Group { return { rank: 0, size: 1, rate: 0, _peers: [], _next: [], _prev: [] }; }
+
+/** Rank `rank` of a group of `size` whose root listens at host:port. The root accepts the other ranks, each of which
+ * says its rank and the port of its ring listener first; a rank connects to the root. Then the root sends each rank
+ * the ring's addresses, and each connects to the next (the root by `host`). Every stream waits at most `deadline`
+ * milliseconds a call. Each rank sends at most `rate` bytes a second (0: no bound). */
+export function join(rank: i64, size: i64, host: string, port: i64, deadline: i64, rate: i64 = 0): Group throws Lost {
+    assert(size >= 1 && rank >= 0 && rank < size);
+    if (size === 1) { return alone(); }
+    if (rank > 0) {
+        let ring: Option<Listener> = undefined; let root: Option<Stream> = undefined;
+        try {
+            try { ring = sys.listen("0.0.0.0", 0); } catch (e) { throw e.message(); }
+            // The root may not listen yet (it starts later, or it meets the group again): retry with bounded backoff until deadline.
+            const until = Task.now() + deadline; let reached: Option<Stream> = undefined; let backoff: i64 = 50;
+            while (reached === undefined) {
+                const left = until - Task.now();
+                if (left <= 0) { throw `timed out after ${deadline} ms`; }
+                try { reached = connected(host, port); } catch (why) {
+                    const remain = until - Task.now();
+                    if (remain <= 0) { throw why; }
+                    Task.sleep(Math.minI64(backoff, remain));
+                    backoff = Math.minI64(backoff * 2, 500);
+                }
+            }
+            const s = reached!;
+            s.timeout(deadline);
+            let hello: bytes = b""; writeU64LE(hello, u64(rank)); writeU64LE(hello, u64(ring!.port()));
+            try { s.write(hello); } catch (e) { s.dispose(); throw e.message(); }
+            root = s;
+        } catch (why) {
+            if (ring !== undefined) { ring!.dispose(); }
+            throw { rank: 0, message: `cannot reach the root at ${host}:${port}: ${why}` };
+        }
+        const g: Group = { rank: rank, size: size, rate: rate, _peers: [root!], _next: [], _prev: [] };
+        return ringed(g, ring!, host, deadline, string(g.broadcast(b"")));
+    }
+    let listener: Option<Listener> = undefined;
+    try { listener = sys.listen(host, port); } catch (e) { throw { rank: 0, message: `cannot listen at ${host}:${port}: ${e.message()}` }; }
+    // The port is free again once the group holds its ranks: a group that meets again listens there.
+    using open = listener!;
+    return accepted(open, size, deadline, rate);
+}
+/** The root of a group of `size` on a listener that is open already: it accepts the other ranks. */
+export function accepted(listener: Listener, size: i64, deadline: i64, rate: i64 = 0): Group throws Lost {
+    const none: Option<Stream> = undefined;
+    let peers: Vec<Option<Stream>> = new Array(size - 1).fill(none);
+    let ports: Vec<i64> = new Array(size).fill(0);
+    const until = Task.now() + deadline;
+    const closePeers = (): void => {
+        for (const p of peers) { if (p !== undefined) { p!.dispose(); } }
+    };
+    for (const i of range(1, size)) {
+        let s: Option<Stream> = undefined; let r: i64 = 0; let p: i64 = 0;
+        try {
+            const left = until - Task.now();
+            s = acceptWithin(listener, left);
+            s!.timeout(Math.maxI64(1, until - Task.now()));
+            let hello = b"";
+            try { hello = s!.readExact(16); } catch (e) { throw e.message(); }
+            r = i64(hello.readU64LE(0)); p = i64(hello.readU64LE(8));
+        } catch (why) {
+            if (s !== undefined) { s!.dispose(); }
+            closePeers();
+            throw { rank: i, message: `a peer did not join: ${why}` };
+        }
+        if (r < 1 || r >= size || peers[r - 1] !== undefined) {
+            s!.dispose();
+            closePeers();
+            throw { rank: r, message: `a peer said rank ${r}` };
+        }
+        try { s!.timeout(deadline); } catch (e) { s!.dispose(); closePeers(); throw { rank: r, message: `a peer did not join: ${e.message()}` }; }
+        peers[r - 1] = s; ports[r] = p;
+    }
+    const g: Group = { rank: 0, size: size, rate: rate, _peers: peers.map((p: Option<Stream>): Stream => p!), _next: [], _prev: [] };
+    let ring: Option<Listener> = undefined;
+    try { ring = sys.listen("0.0.0.0", 0); } catch (e) { g.dispose(); throw { rank: 0, message: `cannot listen for the ring: ${e.message()}` }; }
+    ports[0] = ring!.port();
+    // Each rank's address for the ring: the one the root sees it at; the root's own is its host, as each rank knows it.
+    let table = "";
+    for (const r of range(0, size)) {
+        const seen = r === 0 ? "" : g._peers[r - 1].peer();
+        const colon = seen.lastIndexOf(":");
+        let addr = colon > 0 ? seen.slice(0, colon) : seen;
+        // Strip IPv6 brackets from "[::1]:port" so sys.connect receives a bare host address.
+        if (addr.startsWith("[") && addr.endsWith("]")) { addr = addr.slice(1, addr.length - 1); }
+        table += `${addr} ${ports[r]}\n`;
+    }
+    g.broadcast(utf8(table));
+    return ringed(g, ring!, "", deadline, table);
+}
+/** `g` with its ring by the root's `table` of addresses (a line of host and port a rank; the root's host empty: it is
+ * `rootHost`): a connection to the next rank, and one accepted on `ring` from the one before. */
+function ringed(g0: Group, ring: Listener, rootHost: string, deadline: i64, table: string): Group throws Lost {
+    let g = g0;
+    const rows = table.split("\n");
+    const next = (g.rank + 1) % g.size; const row = rows[next].split(" ");
+    const host = next === 0 ? rootHost : row[0];
+    const target = host === "" ? "127.0.0.1" : host;
+    const port = Text.parseI64(row[1]).valueOr(0);
+    const until = Task.now() + deadline;
+    try {
+        try {
+            const out = connected(target, port); out.timeout(deadline);
+            let back: Option<Stream> = undefined;
+            try { back = acceptWithin(ring, until - Task.now()); } catch (why) { out.dispose(); throw why; }
+            back!.timeout(deadline);
+            g._next = [out]; g._prev = [back!];
+        } catch (why) { const lost: Lost = { rank: next, message: `the ring: ${why}` }; throw lost; }
+    } finally { ring.dispose(); }
+    return g;
+}
+/** Writes `data` to peer `i`, at the group's rate (paced). */
+function Group.send(self: Group, i: i64, data: bytes): void throws IoError { paced(self._peers[i], data, self.rate); }
+/** Writes `data` to `s` in pieces of 1 MiB that keep `rate` bytes a second (0: no bound): a piece waits until the bytes
+ * before it have had their time. */
+function paced(s: Stream, data: bytes, rate: i64): void throws IoError {
+    if (rate <= 0) { s.write(data); return; }
+    const start = Task.now();
+    for (let at: i64 = 0; at < data.length; at += 1 << 20) {
+        const due = start + at * 1000 / rate - Task.now();
+        if (due > 0) { Task.sleep(due); }
+        s.write(data.slice(at, Math.minI64(at + (1 << 20), data.length)));
+    }
+}
+/** The sum over the group of each rank's `parts` (the same shapes on every rank), on every rank, where each rank's
+ * part is. The parts go as one flat tensor in `size` segments around the ring: each rank adds the segment the one
+ * before sends it and passes it on, until each segment's sum is whole at one rank (its owner), which then goes round
+ * to every rank (Group.scatter, then Group.gather). A link carries 2 (size - 1) / size of the parts a step, whatever
+ * the size; the root of a star carried 2 (size - 1) times them. A segment from a GPU crosses as `wire` (BF16 by
+ * default: half the bytes of f32, as a gradient needs), from the host as f32; the adds are f32 where the parts are,
+ * and an owner rounds its sum as it sends it, so every rank ends with the same values. */
+export function Group.sum(self: Group, parts: Vec<Tensor>, wire: i64 = TensorCore.BF16): Vec<Tensor> throws Lost {
+    if (self.size === 1) { return parts; }
+    const n = self.size; const flat = flatOf(parts); const total = flat.size();
+    let segs: Vec<Tensor> = [];
+    for (const k of range(0, n)) { segs.push(flat.slice(0, k * total / n, (k + 1) * total / n).contiguous()); }
+    return apart(TensorCore.concat(self.ring(segs, 0, 2 * (n - 1), wire), 0), parts);
+}
+/** The owners of `parts` by their sizes: each part to the rank that holds the fewest numbers so far, the largest
+ * first, the same on every rank. Each rank owns at least one part when there are as many parts as ranks. */
+export function owners(parts: Vec<Tensor>, size: i64): Vec<i64> {
+    let order: Vec<i64> = []; for (const i of range(0, parts.length)) { order.push(i); }
+    order.sort((a: i64, b: i64): bool => { if (parts[b].size() !== parts[a].size()) { return parts[a].size() > parts[b].size(); } return a < b; });
+    let held: Vec<i64> = new Array(size).fill(0); let out: Vec<i64> = new Array(parts.length).fill(0);
+    for (const i of order) {
+        let least: i64 = 0; for (const r of range(1, size)) { if (held[r] < held[least]) { least = r; } }
+        out[i] = least; held[least] += Math.maxI64(parts[i].size(), 1);
+    }
+    return out;
+}
+/** The sums over the group of the parts this rank owns (`owners[i]` is part i's rank), in their order: each rank
+ * sends (size - 1) / size of the parts, half of Group.sum. */
+export function Group.scatter(self: Group, parts: Vec<Tensor>, owners: Vec<i64>, wire: i64 = TensorCore.BF16): Vec<Tensor> throws Lost {
+    if (self.size === 1) { return parts; }
+    const segs = self.ring(segmentsOf(parts, owners, self.size), 0, self.size - 1, wire);
+    let mine: Vec<Tensor> = []; for (const i of range(0, parts.length)) { if (owners[i] === self.rank) { mine.push(parts[i]); } }
+    return apart(segs[(self.rank + 1) % self.size], mine);
+}
+/** Every part from its owner, on every rank: this rank's own parts are its values, and the others' entries give their
+ * shapes only. An owner's parts cross as `wire` and it takes them back rounded so, as every rank does. */
+export function Group.gather(self: Group, parts: Vec<Tensor>, owners: Vec<i64>, wire: i64 = TensorCore.BF16): Vec<Tensor> throws Lost {
+    if (self.size === 1) { return parts; }
+    const n = self.size; const segs = self.ring(segmentsOf(parts, owners, n), n - 1, 2 * (n - 1), wire);
+    let out: Vec<Tensor> = parts.slice(0, parts.length);
+    for (const k of range(0, n)) {
+        const owner = (k + n - 1) % n; let at: Vec<i64> = [];
+        for (const i of range(0, parts.length)) { if (owners[i] === owner) { at.push(i); } }
+        const back = apart(segs[k], at.map((i: i64): Tensor => parts[i]));
+        for (const j of range(0, at.length)) { out[at[j]] = back[j]; }
+    }
+    return out;
+}
+/** Each rank's `data` at the root, in rank order (another rank gets none back). */
+export function Group.collect(self: Group, data: bytes): Vec<bytes> throws Lost {
+    if (self.size === 1) { return [data]; }
+    if (self.rank > 0) {
+        let head: bytes = b""; writeU64LE(head, u64(data.length));
+        try { self.send(0, head + data); } catch (e) { throw { rank: 0, message: `the root: ${e.message()}` }; }
+        return [];
+    }
+    let out: Vec<bytes> = [data];
+    for (const i of range(0, self._peers.length)) {
+        try { const n = i64(self._peers[i].readExact(8).readU64LE(0)); out.push(self._peers[i].readExact(n)); }
+        catch (e) { throw { rank: i + 1, message: `rank ${i + 1}: ${e.message()}` }; }
+    }
+    return out;
+}
+/** `parts` as one flat tensor. */
+function flatOf(parts: Vec<Tensor>): Tensor {
+    let all: Vec<Tensor> = [];
+    for (const t of parts) { all.push(t.reshape([t.size()])); }
+    return all.length === 1 ? all[0] : TensorCore.concat(all, 0);
+}
+/** The flat `flat` as tensors of the shapes of `like`, in order. */
+function apart(flat: Tensor, like: Vec<Tensor>): Vec<Tensor> {
+    let back: Vec<Tensor> = []; let at: i64 = 0;
+    for (const t of like) { back.push(flat.slice(0, at, at + t.size()).contiguous().reshape(t.shape)); at += t.size(); }
+    return back;
+}
+/** The ring's segments of parts by their owners: rank r ends the adds holding segment r + 1 whole (Group.ring), so
+ * segment k holds rank k - 1's parts, in order (none: an empty segment). */
+function segmentsOf(parts: Vec<Tensor>, owners: Vec<i64>, n: i64): Vec<Tensor> {
+    let segs: Vec<Tensor> = [];
+    for (const k of range(0, n)) {
+        let mine: Vec<Tensor> = [];
+        for (const i of range(0, parts.length)) { if (owners[i] === (k + n - 1) % n) { mine.push(parts[i]); } }
+        segs.push(mine.length === 0 ? parts[0].filled([0], 0) : flatOf(mine).contiguous());
+    }
+    return segs;
+}
+/** Steps `from` to `to` of the ring's 2 (size - 1): in the first size - 1 each rank adds the segment the one before
+ * sends it (after them rank r holds segment r + 1 whole), in the rest each takes the whole one it is sent. */
+function Group.ring(self: Group, segments: Vec<Tensor>, from: i64, to: i64, wire: i64): Vec<Tensor> throws Lost {
+    const n = self.size; const r = self.rank; let segs = segments;
+    const send = self._next[0]; const take = self._prev[0]; const rate = self.rate;
+    for (const step of range(from, to)) {
+        const out = ((r - step) % n + n) % n; const into = ((r - step - 1) % n + n) % n;
+        // At the last add an owner's sum is whole: it goes on rounded, and the owner keeps the same values.
+        if (step === n - 1 && segs[out].gpu() !== undefined) { segs[out] = segs[out].cast(wire).cast(TensorCore.F32); }
+        const data = framed(segs[out], wire);
+        const sent = Task.spawn((): string => { try { paced(send, data, rate); } catch (e) { return e.message(); } return ""; });
+        let got: Option<Tensor> = undefined;
+        // The send is joined on every way out: a lost read never leaves it running past the call.
+        let lost = "";
+        try { got = unframed(take, segs[into]); } catch (e) { lost = e.message(); }
+        const failed = Task.join(sent);
+        if (lost !== "") { throw { rank: (r + n - 1) % n, message: `the ring: ${lost}` }; }
+        if (failed !== "") { throw { rank: (r + 1) % n, message: `the ring: ${failed}` }; }
+        segs[into] = step < n - 1 ? lazy(segs[into]).add(lazy(got!)).eval() : lazy(got!).eval();
+    }
+    return segs;
+}
+/** A part as it crosses: its type in 8 bytes, then its values in that type (`wire` on a GPU, else f32). */
+function framed(t: Tensor, wire: i64): bytes {
+    const narrow = t.gpu() === undefined ? t : t.cast(wire);
+    let out: bytes = b""; writeU64LE(out, u64(narrow.dtype()));
+    return out + narrow.stored();
+}
+/** A part that `framed` sent, of `like`'s shape, as f32 where `like` is. */
+function unframed(s: Stream, like: Tensor): Tensor throws IoError {
+    const dtype = i64(s.readExact(8).readU64LE(0));
+    return TensorCore.fromStored(like.shape, dtype, s.readExact(TensorCore.bytesOf(dtype, like.size())), like.gpu());
+}
+/** The root's `data` on every rank (another rank's `data` is not read). */
+export function Group.broadcast(self: Group, data: bytes): bytes throws Lost {
+    if (self.size === 1) { return data; }
+    if (self.rank > 0) {
+        try {
+            const n = i64(self._peers[0].readExact(8).readU64LE(0));
+            return self._peers[0].readExact(n);
+        } catch (e) { throw { rank: 0, message: `the root: ${e.message()}` }; }
+    }
+    let head: bytes = b""; writeU64LE(head, u64(data.length));
+    for (const i of range(0, self._peers.length)) {
+        try { self.send(i, head + data); } catch (e) { throw { rank: i + 1, message: `rank ${i + 1}: ${e.message()}` }; }
+    }
+    return data;
+}

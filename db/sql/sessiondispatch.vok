@@ -1,0 +1,1586 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The session: the dispatch of a statement by its kind.
+import {CHECKPOINTS} from "../core/metrics.vok";
+import {Value, Type} from "@vok/model/value";
+import {Engine} from "../core/engine.vok";
+import {DbError, dbError, ErrorKind, hinted, QueryErrorKind, relationExists} from "@vok/model/error";
+import {From, Statement, lit, expr, select, statement} from "@vok/model/sql/ast";
+import {asInt, truth} from "@vok/model/sql/types/types";
+import {Rows} from "@vok/model/sql/batch";
+import {binder, namesDatabase} from "./bind.vok";
+import {sequenceOf, sequenceText} from "@vok/model/sql/catalog/sequence";
+import {} from "./exec/execenv.vok";
+import {explain} from "./exec/optimize.vok";
+import {
+    aclOf,
+    mustOwn,
+    nativeTableAccess,
+    viewInvoker,
+    roleOf,
+    rolesOf,
+    aclText,
+    createRole,
+    alterRole,
+    dropRole,
+    grantStatement,
+    createPolicy,
+    alterPolicy,
+    dropPolicy,
+    mayOwn,
+    reassignOwned,
+    dropOwned,
+    alterDefaults,
+    defaultGrants,
+    BOOTSTRAP
+} from "./catalog/acl.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {Conn, Cursor, Cached, noRows, indexOwner, relOptions, packageGone, ownedSequences} from "./conn.vok";
+import {routineOf, triggerOf} from "@vok/model/sql/catalog/routine";
+import {emptyCatalog} from "./catalog/pgcatalog.vok";
+import {join as joinText, parseI64, quoteIdentifier, quoteIdentifierPath} from "vok/text";
+import {parse, shownName, hasAggregate, relationText, syntaxError} from "@vok/model/sql/parse";
+import {} from "./catalog/proc.vok";
+import {sqlstate} from "@vok/model/sql/errors";
+import {referencing, synonymTarget} from "./catalog/keys.vok";
+import {now} from "vok/task";
+import {some} from "vok/collections";
+import {place} from "./catalog/tablespace.vok";
+import {publicationChange, replicaCheck} from "./catalog/publication.vok";
+import {hostSettingDenied} from "@vok/model/sql/catalog/gucs";
+import {
+    foreignTableCheck,
+    foreignServer,
+    notForForeign,
+    uniqueOverForeign,
+    foreignTableMade,
+    postgresWrapper,
+    WRAPPER_KIND
+} from "./catalog/foreigndata.vok";
+import {} from "./foreign.vok";
+import {SNAPSHOT_NAME} from "./catalog/foreigndata.vok";
+import {unitSource} from "./plcheck.vok";
+import {} from "./select.vok";
+import {partitionKey, rowFields, tableOf} from "./trigger.vok";
+import {} from "./liveview.vok";
+import {cursorMove} from "./plexec.vok";
+import {} from "./foreignkey.vok";
+import {conflictText, ruleTable, targetColumnsRead} from "./write.vok";
+import {indexParent, indexPartitions, primaryOwner, qualifiedTables} from "./ddl.vok";
+import {Table} from "../core/table.vok";
+import {} from "./catalog/objtype.vok";
+import {} from "./catalog/opfamily.vok";
+import {noSavepoint, gucText} from "./session.vok";
+import {} from "./sessionrole.vok";
+import {} from "./sessionsettings.vok";
+
+export function Conn.savepoint(self: mut Conn, e: mut Engine, s: Statement): Rows throws DbError {
+    if (!self.explicit) {
+        if (self.dialect.name === "postgres") {
+            let verb = "SAVEPOINT";
+            if (s.op === "release") {
+                verb = "RELEASE SAVEPOINT";
+            } else if (s.op !== "savepoint") {
+                verb = "ROLLBACK TO SAVEPOINT";
+            }
+            throw dbError({ kind: "sqlstate", state: "25P01" }, `${verb} can only be used in transaction blocks`);
+        }
+        if (s.op === "savepoint") {
+            self.tx = e.begin();
+            self.explicit = true;
+            self.aborted = false;
+            self.savepoints = [];
+            self.keepBegin();
+        }
+        else { throw noSavepoint(s.name); }
+    }
+    if (s.op === "savepoint") {
+        self.savepoints.push(
+            {
+                name: s.name.toLowerCase(),
+                ops: self.tx.ops.length,
+                reads: self.tx.reads.length,
+                locks: self.tx.locks.length
+            }
+        );
+        const snapshot = gucText(self.gucs); self.gucs.set(`\u0001sp ${s.name.toLowerCase()}`, snapshot);
+        // The level's read-only mode comes back at RELEASE and ROLLBACK TO (PostgreSQL's subtransaction end).
+        self.gucs.set(`\u0001ro ${s.name.toLowerCase()}`, self.readOnly ? "1" : "0");
+        return noRows();
+    }
+    let at: i64 = -1;
+    for (const i of range(0, self.savepoints.length)) {
+        if (self.savepoints[i].name === s.name.toLowerCase()) { at = i; }
+    }
+    if (at < 0) {
+        if (self.dialect.name === "postgres") {
+            throw dbError({ kind: "sqlstate", state: "3B001" }, `savepoint "${s.name.toLowerCase()}" does not exist`);
+        }
+        throw noSavepoint(s.name);
+    }
+    const sp = self.savepoints[at];
+    self.readOnly = (self.gucs.get(`\u0001ro ${sp.name}`) ?? "0") === "1";
+    if (s.op === "release") {
+        e.metrics.levelEnded(self.statsPid(), 2 + at, true);
+        self.savepoints = self.savepoints.slice(0, at);
+        return noRows();
+    }
+    e.metrics.levelEnded(self.statsPid(), 2 + at, false);
+    e.truncate(self.tx, sp.ops); e.unlockFrom(self.tx, sp.locks);
+    const kept = self.gucs.get(`\u0001sp ${sp.name}`) ?? ""; if (kept !== "") { self.restoreGucs(kept); }
+    self.savepoints = self.savepoints.slice(0, at + 1);
+    self.aborted = false;
+    return noRows();
+}
+/** Oracle: a table moved by ALTER TABLE MOVE has UNUSABLE indexes, and a statement that needs them fails (ORA-01502). */
+function Conn.usable(self: mut Conn, e: mut Engine, table: string): bool throws DbError {
+    const t = table.toLowerCase();
+    if ((e.objectIn(self.tx, "unusable", t) ?? "") !== "") {
+        throw dbError({ kind: "sqlstate", state: "GZ1502" }, "index or partition of such index is in unusable state");
+    }
+    return true;
+}
+/** TRUNCATE: each named table, with its partitions and, for CASCADE, the tables that reference it. */
+export function Conn.truncate(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    // ONLY on a partitioned table empties nothing (42809).
+    let only: Vec<bool> = [s.options === "only"];
+    for (const i of range(0, s.columns.length)) {
+        only.push(i < s.what.byteLength && s.what.byteSlice(i, i + 1) === "o");
+    }
+    let named: Vec<string> = [s.table.toLowerCase()]; for (const t of s.columns) { named.push(t.toLowerCase()); }
+    if (self.dialect.name === "postgres") {
+        for (const i of range(0, named.length)) {
+            if (only[i] && partitionKey(e, self.tx, named[i]) !== "") {
+                throw dbError({ kind: "sqlstate", state: "42809" }, "cannot truncate only a partitioned table");
+            }
+        }
+    }
+    // A table referenced by a foreign key is emptied only with its referencing tables: named, or by CASCADE (0A000).
+    let cascaded: Vec<string> = [];
+    if (self.dialect.name === "postgres") {
+        let at: i64 = 0;
+        while (at < named.length) {
+            for (const k of referencing(e, self.tx, named[at])) {
+                if (named.includes(k.child)) { continue; }
+                if (s.method !== "cascade") {
+                    throw dbError(
+                        { kind: "sqlstate", state: "0A000" },
+                        "cannot truncate a table referenced in a foreign key constraint"
+                    );
+                }
+                named.push(k.child); only.push(false); cascaded.push(k.child);
+                self.notices.push(`NOTICE\u0001truncate cascades to table "${k.child}"`);
+            }
+            at += 1;
+        }
+    }
+    let d = statement("delete");
+    // Without ONLY, the tables that inherit from each named table (partitions too) are emptied as well.
+    let more: Vec<string> = s.columns; for (const c of cascaded) { more.push(c); }
+    let inherited = new Map<string, bool>();
+    let below: Vec<string> = []; for (const i of range(0, named.length)) { if (!only[i]) { below.push(named[i]); } }
+    let at: i64 = 0;
+    while (at < below.length) {
+        const text = e.objectIn(self.tx, "children", below[at]);
+        if (text !== undefined) {
+            for (const c of text.split("\n")) {
+                if (c !== "" && !below.includes(c) && !named.includes(c)) {
+                    below.push(c);
+                    more.push(c);
+                    inherited.set(c, true);
+                }
+            }
+        }
+        at += 1;
+    }
+    // Each table's BEFORE TRUNCATE triggers fire before any is emptied, its AFTER ones after all are. Referencing
+    // tables come later in the list: emptied first. A plan cached under the statement's text is for one table alone.
+    let all: Vec<string> = [s.table]; for (const t of more) { all.push(t); }
+    if (all.length > 1) { self.cacheKey = ""; }
+    const fires = self.dialect.name === "postgres";
+    if (fires) {
+        for (const name of all) {
+            const t = tableOf(e, self.tx, name);
+            self.fireStatement(
+                e, t.schema.name, rowFields(t), self.firing(e, t.schema.name), "before", "truncate", backing
+            );
+        }
+    }
+    let r = noRows(); at = all.length - 1;
+    d.action = s.action;
+    while (at >= 0) {
+        d.table = all[at];
+        // A table that inherits from a named one is emptied under the named table's privilege.
+        const roles = self.roles; if (inherited.has(all[at])) { self.roles = []; }
+        try { r = self.remove(e, d, params, true, backing); } finally { self.roles = roles; }
+        let tt: Table | undefined = undefined;
+        try { tt = tableOf(e, self.tx, all[at]); } catch {}
+        if (tt !== undefined) { e.metrics.truncated(self.statsPid(), self.statsDepth(), tt.schema.name); }
+        at -= 1;
+    }
+    // RESTART IDENTITY starts the tables' sequences again.
+    if (s.action === "restart") {
+        for (const name of all) {
+            const t = tableOf(e, self.tx, name);
+            for (const q of ownedSequences(e, self.tx, t.schema.name)) {
+                let seq = sequenceOf(e.objectIn(self.tx, "sequence", q) ?? "1");
+                seq.next = seq.start;
+                e.setObject(self.tx, "sequence", q, sequenceText(seq));
+            }
+        }
+    }
+    if (fires) {
+        for (const name of all) {
+            const t = tableOf(e, self.tx, name);
+            self.fireStatement(
+                e, t.schema.name, rowFields(t), self.firing(e, t.schema.name), "after", "truncate", backing
+            );
+        }
+    }
+    return r;
+}
+/** CREATE TABLE and a CREATE VIEW that is not temporary (live and materialized views too): the relation, its
+ * constraints, partitions and parents. */
+function Conn.createRelation(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const op = s.op;
+    // The creating role owns what it creates (the bootstrap superuser leaves no owner).
+    let made = s.table; if (op === "create_view") { made = s.name; }
+    const dot = made.byteIndexOf(".");
+    if (dot > 0 && !self.schemaExists(e, made.byteSlice(0, dot).toLowerCase())) {
+        throw dbError(
+            { kind: "sqlstate", state: "3F000" }, `schema "${made.byteSlice(0, dot).toLowerCase()}" does not exist`
+        );
+    }
+    if (dot > 0 && made.byteSlice(0, dot).toLowerCase() === "pg_catalog") {
+        throw dbError({ kind: "permission" }, `permission denied to create "${made.toLowerCase()}"`);
+    }
+    nativeTableAccess(self.roles, made.toLowerCase());
+    const existed = e.schemaIn(self.tx, made.toLowerCase()) !== undefined
+        || e.objectIn(self.tx, "view", made.toLowerCase()) !== undefined;
+    let r = noRows();
+    if (
+        op === "create_table"
+            && !existed
+            && s.inherits.length > 0
+            && s.partitionKey !== ""
+            && s.partitionBound === undefined
+    ) {
+        throw dbError(
+            { kind: "query", cause: { kind: "invalid_definition" } },
+            "cannot create partitioned table as inheritance child"
+        );
+    }
+    let options = "";
+    if (op === "create_table" && !existed) {
+        options = relOptions(
+            s.text, s.partitionKey === "" ? "table" : "partitioned", "", "", false
+        );
+    }
+    // INHERITS names no partitioned table and no partition (42809).
+    if (
+        op === "create_table"
+            && !existed
+            && s.partitionKey === ""
+            && s.partitionBound === undefined
+            && self.dialect.name === "postgres"
+    ) {
+        for (const pn of s.inherits) {
+            const p = tableOf(e, self.tx, pn);
+            if (partitionKey(e, self.tx, p.schema.name) !== "") {
+                throw dbError(
+                    { kind: "sqlstate", state: "42809" },
+                    `cannot inherit from partitioned table "${shownName(p.schema.name)}"`
+                );
+            }
+            if ((e.objectIn(self.tx, "partbound", p.schema.name) ?? "") !== "") {
+                throw dbError(
+                    { kind: "sqlstate", state: "42809" }, `cannot inherit from partition "${shownName(p.schema.name)}"`
+                );
+            }
+        }
+    }
+    // A partition is temporary when its parent is (42809).
+    if (
+        op === "create_table"
+            && !existed
+            && s.partitionBound !== undefined
+            && s.inherits.length === 1
+            && !s.table.startsWith("pg_temp_")
+    ) {
+        const p = tableOf(e, self.tx, s.inherits[0]);
+        if (p.schema.name.startsWith("pg_temp_")) {
+            throw dbError(
+                { kind: "sqlstate", state: "42809" },
+                `cannot create a permanent relation as partition of temporary relation "${shownName(p.schema.name)}"`
+            );
+        }
+    }
+    // A foreign table (foreigndata.vok): its constraints, its server, and a parent with no unique index.
+    if (op === "create_table" && s.method === "foreign" && !existed) {
+        let uniqueParent = "";
+        if (s.inherits.length === 1 && (s.partitionKey !== "" || s.partitionBound !== undefined)) {
+            const p = tableOf(e, self.tx, s.inherits[0]);
+            let unique = p.schema.keys.length > 0 && p.schema.columns[p.schema.keys[0]].declared !== "ROWID";
+            for (const ix of p.schema.indexes) { if (ix.unique) { unique = true; } }
+            if (unique) { uniqueParent = p.schema.name; }
+        }
+        foreignTableCheck(e, self.tx, s, uniqueParent);
+    }
+    // Its tablespace (tablespace.vok), checked before it is made: a partitioned one also checks those of its key indexes.
+    let space = "";
+    if (op === "create_table" && !existed && self.dialect.name === "postgres" && !s.temporary) {
+        const partitioned = s.partitionKey !== "";
+        const parent = s.partitionBound !== undefined && s.inherits.length === 1 ? s.inherits[0] : "";
+        space = self.newSpace(e, s.tablespace, parent, partitioned);
+        if (partitioned) {
+            let keys: i64 = 0;
+            for (const c of s.constraints) { if (c.kind === "primary" || c.kind === "unique") { keys += 1; } }
+            for (const c of s.specs) { if (c.primary || c.unique) { keys += 1; } }
+            for (const indexSpace of s.indexSpaces) { self.newSpace(e, indexSpace, "", true); }
+            if (keys > s.indexSpaces.length) { self.newSpace(e, "", "", true); }
+        }
+    }
+    if (op === "create_table") {
+        r = self.createTable(e, s, params, backing);
+        if (s.action.startsWith("on commit")) { self.onCommitMark(e, s, backing); }
+    } else if (s.method === "live") {
+        r = self.createLive(e, s, params, backing);
+    } else if (s.method.startsWith("materialized")) {
+        r = self.createMatview(e, s, params, backing);
+    } else {
+        r = self.createView(e, s, backing);
+    }
+    // The creator owns it before its partitions and parents are set up, which check that.
+    if (!existed && self.role !== "") {
+        let name = made.toLowerCase();
+        try { name = tableOf(e, self.tx, made).schema.name; } catch {}
+        let a = aclOf(e, self.tx, name); a.owner = self.role; e.setObject(self.tx, "acl", name, aclText(a));
+    }
+    // ALTER DEFAULT PRIVILEGES of its maker for tables.
+    if (!existed) {
+        let name = made.toLowerCase();
+        try { name = tableOf(e, self.tx, made).schema.name; } catch {}
+        const cut = name.byteIndexOf("."); const home = cut < 0 ? "public" : name.byteSlice(0, cut);
+        const d = defaultGrants(e, self.tx, self.role, home, "r");
+        if (d !== undefined) {
+            let a = aclOf(e, self.tx, name);
+            a.owner = self.role;
+            for (const i of range(0, d.grantees.length)) { a.grant(d.grantees[i], d.letters[i]); }
+            e.setObject(self.tx, "acl", name, aclText(a));
+        }
+    }
+    if (op === "create_table" && !existed && self.dialect.name === "postgres") {
+        let t: Table | undefined = undefined;
+        try { t = tableOf(e, self.tx, made); } catch {}
+        if (t !== undefined) { place(e, self.tx, t.schema.name, space); }
+    }
+    if (
+        op === "create_table"
+            && !existed
+            && (options !== "" || e.objectIn(self.tx, "reloptions", made.toLowerCase()) !== undefined)
+    ) {
+        e.setObject(self.tx, "reloptions", made.toLowerCase(), options);
+    }
+    if (op === "create_table" && !existed && s.unique) {
+        let t: Table | undefined = undefined;
+        try { t = tableOf(e, self.tx, made); } catch {}
+        if (t !== undefined) { e.setObject(self.tx, "persistence", t.schema.name, "u"); }
+    }
+    if (op === "create_table" && !existed && s.method === "foreign") {
+        const ft = tableOf(e, self.tx, made);
+        foreignTableMade(e, self.tx, ft.schema.name, s.name, self.sql);
+    }
+    // A parent lists the tables that inherit from it ("children": names, one per line); a scan of it reads theirs too.
+    if (op === "create_table" && !existed && (s.partitionKey !== "" || s.partitionBound !== undefined)) {
+        self.partitioned(e, s, params, backing);
+    }
+    // Oracle's partitions: the tables that PARTITION OF would make (Parser.oraclePartitions).
+    if (op === "create_table" && !existed) {
+        for (const part of s.inner) { self.work(e, part, params, backing); }
+    }
+    if (op === "create_table" && !existed) {
+        for (const parent of s.inherits) {
+            const p = (tableOf(e, self.tx, parent)).schema.name;
+            let list = "";
+            const text2 = e.objectIn(self.tx, "children", p);
+            if (text2 !== undefined) { list = text2; }
+            if (list !== "") { list += "\n"; }
+            e.setObject(self.tx, "children", p, list + made.toLowerCase());
+        }
+        let parents = "";
+        for (const parent of s.inherits) {
+            if (parents !== "") { parents += "\n"; }
+            parents += (tableOf(e, self.tx, parent)).schema.name;
+        }
+        if (parents !== "") { e.setObject(self.tx, "parents", made.toLowerCase(), parents); }
+    }
+    return r;
+}
+/** DROP of any object: index ownership and inheritance first, then Conn.dropStatement. */
+function Conn.drop(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    // The index of a UNIQUE constraint or a primary key goes only with its constraint, an index attached to a
+    // partitioned index only with that one; a partitioned index takes those attached to it.
+    let d = s;
+    if (s.what === "index") {
+        let names = [s.name.toLowerCase()]; for (const n of s.columns) { names.push(n.toLowerCase()); }
+        // DROP INDEX CONCURRENTLY drops one index, outside a transaction block (RemoveRelations).
+        if (s.text === "concurrently" && self.explicit) {
+            throw dbError(
+                { kind: "query", cause: { kind: "active_transaction" } },
+                "DROP INDEX CONCURRENTLY cannot run inside a transaction block"
+            );
+        }
+        if (s.text === "concurrently" && names.length > 1) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                "DROP INDEX CONCURRENTLY does not support dropping multiple objects"
+            );
+        }
+        for (const n of names) {
+            const parent = indexParent(e, self.tx, n);
+            if (parent !== "") {
+                throw hinted(
+                    dbError(
+                        { kind: "dependent" },
+                        `cannot drop index ${n} because index ${parent} requires it`
+                    ),
+                    `You can drop index ${parent} instead.`
+                );
+            }
+            const t2 = primaryOwner(e, self.tx, n);
+            if (t2 !== undefined) {
+                throw hinted(
+                    dbError(
+                        { kind: "dependent" },
+                        `cannot drop index ${n} because constraint ${n} on table ${shownName(
+                                    t2.schema.name
+                                )} requires it`
+                    ),
+                    `You can drop constraint ${n} on table ${shownName(t2.schema.name)} instead.`
+                );
+            }
+            const t3 = indexOwner(e, self.tx, n);
+            if (t3 !== undefined) {
+                for (const ix of t3.indexes) {
+                    if (ix.name === n && ix.options.startsWith("constraint")) {
+                        throw dbError(
+                            { kind: "dependent" },
+                            `cannot drop index ${n} because constraint ${n} on table ${shownName(
+                                        t3.name
+                                    )} requires it`
+                        );
+                    }
+                }
+                if (s.text === "concurrently" && partitionKey(e, self.tx, t3.name) !== "") {
+                    throw dbError(
+                        { kind: "sqlstate", state: "0A000" },
+                        `cannot drop partitioned index "${n}" concurrently`
+                    );
+                }
+            }
+        }
+        let at: i64 = 0;
+        while (at < names.length) {
+            for (const k of indexPartitions(e, self.tx, names[at])) {
+                if (!names.includes(k)) { names.push(k); d.columns.push(k); }
+            }
+            at += 1;
+        }
+        for (const n of names) {
+            const t4 = indexOwner(e, self.tx, n);
+            if (t4 !== undefined) { self.dropEntry(e, t4.name, n); }
+            if (indexParent(e, self.tx, n) !== "") { e.setObject(self.tx, "index parent", n, ""); }
+        }
+    }
+    if (s.what === "table") { self.inheritanceDrop(e, s, true, params, backing); }
+    const r = self.dropStatement(e, d, backing);
+    if (s.what === "table") { self.inheritanceDrop(e, s, false, params, backing); }
+    return r;
+}
+export function Conn.dispatch(
+    self: mut Conn, e: mut Engine, s0: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let s = s0; const op = s.op;
+    // Oracle: a synonym names its table in a write, and a table set READ ONLY takes none (ORA-12081).
+    if (
+        self.dialect.oraErrors
+            && s.table !== ""
+            && (op === "insert" || op === "update" || op === "delete" || op === "merge" || op === "truncate")
+    ) {
+        const bare = s.table.toLowerCase();
+        if (e.schemaIn(self.tx, bare) === undefined && e.objectIn(self.tx, "view", bare) === undefined) {
+            s.table = synonymTarget(e, self.tx, bare);
+        }
+        const t2 = e.schemaIn(self.tx, s.table.toLowerCase());
+        if (t2 !== undefined) {
+            if (e.objectIn(self.tx, "read only", t2.name) !== undefined) {
+                throw dbError(
+                    { kind: "sqlstate", state: "GZ081" },
+                    `update operation not allowed on table "${(self.role === "" ? "VOK" : self.role.toUpperCase())}"."${t2.name.toUpperCase()}"`
+                );
+            }
+            if (op !== "truncate" && t2.keys.length > 0) { self.usable(e, t2.name); }
+        }
+    }
+    // An INSERT into a view takes the view's column defaults (ALTER VIEW ... SET DEFAULT).
+    if (op === "insert" && (e.objectIn(self.tx, "view default", s.table.toLowerCase()) ?? "") !== "") {
+        let columns: Vec<string> = [];
+        if (s.columns.length === 0) {
+            let q = select();
+            q.items = [{ expr: expr("star"), alias: "", text: "", quoted: false }];
+            let f = new From("table");
+            f.name = s.table;
+            q.from = [f];
+            q.where = [lit({ kind: "boolean", v: false })];
+            columns = (self.innerQuery(e, q, params, backing)).columns;
+        }
+        s = self.withViewDefaults(e, s, columns);
+    }
+    // An unqualified CREATE TABLE or VIEW makes its relation in the first schema of search_path.
+    if (
+        (op === "create_table" && !s.temporary && !s.table.startsWith("pg_temp_"))
+            || (op === "create_view" && !s.temporary && !s.name.startsWith("pg_temp_"))
+    ) {
+        const home = self.homeSchema();
+        if (home !== "") {
+            if (op === "create_view" && !s.name.includes(".")) {
+                s.name = `${home}.${s.name}`;
+            } else if (op === "create_table" && !s.table.includes(".")) {
+                s.table = `${home}.${s.table}`;
+            }
+        }
+        // A foreign key names its table as the statement does: through search_path, or the table itself.
+        if (op === "create_table") {
+            const bare = s.table.byteSlice(s.table.byteLastIndexOf(".") + 1, s.table.byteLength).toLowerCase();
+            for (const i of range(0, s.specs.length)) {
+                if (s.specs[i].references !== "") {
+                    s.specs[i].references = self.tableReference(e, s.specs[i].references, bare, s.table);
+                }
+            }
+            for (const i of range(0, s.constraints.length)) {
+                if (s.constraints[i].kind === "foreign") {
+                    s.constraints[i].text = self.tableReference(e, s.constraints[i].text, bare, s.table);
+                }
+            }
+        }
+    }
+    if (op !== "catalog" && s.inner.length === 1 && s.inner[0].op === "alter_owner") {
+        mayOwn(e, self.tx, self.roles, s.inner[0].name);
+    }
+    if (op === "with_dml") { return self.withDml(e, s, params, backing); }
+    // A relation with rules for the write rewrites it (CREATE RULE).
+    // A temporary table's rules are kept under the name the session gave it.
+    if (
+        (op === "insert" || op === "update" || op === "delete")
+            && s.method !== "\u0001rules"
+            && e.objectIn(self.tx, "rules", ruleTable(s.table)) !== undefined
+    ) {
+        const rules = self.rulesOn(e, ruleTable(s.table), op);
+        if (rules.length > 0) { return self.ruled(e, s, rules, params, backing); }
+    }
+    // A write to a view goes to its INSTEAD OF triggers, else to the table below it.
+    if (
+        (op === "insert" || op === "update" || op === "delete")
+            && e.schemaIn(self.tx, s.table.toLowerCase()) === undefined
+            && e.objectIn(self.tx, "view", s.table.toLowerCase()) !== undefined
+    ) {
+        const trigs = self.firing(e, s.table.toLowerCase());
+        for (const trig of trigs) {
+            if (trig.fires("instead", op, true)) { return self.insteadOf(e, s, trigs, params, backing); }
+        }
+        const t = self.throughView(e, s, 16);
+        if (t.table.toLowerCase() !== s.table.toLowerCase()) {
+            // Each view needs the privilege of whoever reads it: the user for the view written, then the owner of the
+            // view above, or the user again under a security_invoker view, as PostgreSQL checks it. The relation below
+            // is written as the last of them.
+            const letter = op === "insert" ? "a" : op === "update" ? "w" : "d";
+            const user = self.roles; let checker = self.roles; let at = s;
+            for (const depth of range(0, 16)) {
+                const view = at.table.toLowerCase();
+                if (view === t.table.toLowerCase()) { break; }
+                const a = aclOf(e, self.tx, view);
+                // UPDATE and INSERT may hold the privilege on just the columns they set.
+                let named: Vec<string> = at.columns;
+                if (op === "update") {
+                    named = [];
+                    for (const x of at.sets) { for (const c of x.columns) { named.push(c); } }
+                }
+                const roles = checker;
+                const byColumn = op !== "delete"
+                    && named.length > 0
+                    && !named.some(c => !a.allowsColumn(roles, letter, c));
+                if (roles.length > 0 && !a.allows(roles, letter) && !a.owns(roles) && !byColumn) {
+                    throw dbError({ kind: "permission" }, `permission denied for view ${view}`);
+                }
+                // ON CONFLICT DO UPDATE reads its target and the columns its SET and WHERE name, and updates its SET columns.
+                for (const k of at.conflict) {
+                    if (roles.length === 0 || k.action !== "update") { continue; }
+                    let read: Vec<string> = []; for (const n of k.columns) { read.push(n.toLowerCase()); }
+                    let written: Vec<string> = [];
+                    for (const x of k.sets) {
+                        for (const c of x.columns) { written.push(c); }
+                        for (const n of targetColumnsRead(x.value, at)) { read.push(n); }
+                    }
+                    for (const w of k.where) { for (const n of targetColumnsRead(w, at)) { read.push(n); } }
+                    if (
+                        read.some(c => !a.allowsColumn(roles, "r", c))
+                            || written.some(c => !a.allowsColumn(roles, "w", c))
+                    ) {
+                        throw dbError({ kind: "permission" }, `permission denied for view ${view}`);
+                    }
+                }
+                // A view without an owner role is the bootstrap superuser's.
+                if (viewInvoker(e, self.tx, view)) { checker = user; }
+                else {
+                    checker = [];
+                    if (a.owner !== "" && a.owner !== BOOTSTRAP) {
+                        const o = roleOf(e, self.tx, a.owner);
+                        if (o !== undefined) { if (!o.superuser) { checker = rolesOf(e, self.tx, a.owner); } }
+                    }
+                }
+                at = self.throughView(e, at, 1);
+            }
+            if (user.length === 0) { checker = []; }
+            // The session's roles come back when the work fails too: a later statement must not run as the checker.
+            self.roles = checker;
+            try { return self.work(e, t, params, backing); } finally { self.roles = user; }
+        }
+    }
+    // WHERE CURRENT OF c: the row the cursor is on, by its key.
+    if ((op === "update" || op === "delete") && s.where.length === 1 && s.where[0].op === "current_of") {
+        const keyed = self.currentOf(s);
+        self.cacheKey = "";
+        return self.work(e, keyed, params, backing);
+    }
+    if (op === "select") {
+        const out = self.selectDelivery(e, s.query[0], params, backing);
+        if (self.depth === 0) { e.metrics.rows(out.rows.length, self.indexScanned()); }
+        return out;
+    }
+    // INSERT ALL and CREATE PACKAGE: their statements in order, one statement.
+    if (op === "create_package") {
+        if (s.options !== "type") {
+            e.setObject(self.tx, s.what === "body" ? "packagebody" : "package", s.name, s.text === "" ? " " : s.text);
+        }
+        e.setObject(
+            self.tx,
+            "plsource",
+            `${s.options === "type" ? "type" : "package"}${s.what === "body" ? " body" : ""} ${s.name}`,
+            unitSource(s.source)
+        );
+        self.share(packageGone(self.shared(), s.name));
+    }
+    // WITH FUNCTION: the functions exist while the query runs.
+    if (op === "with_function") {
+        let names: Vec<string> = []; let kinds: Vec<string> = []; let before: Vec<string> = [];
+        for (const k of range(0, s.inner.length - 1)) {
+            const made = routineOf(s.inner[k].text);
+            const name = made.name.toLowerCase();
+            names.push(name); kinds.push(made.kind); before.push(e.objectIn(self.tx, "routine", name) ?? "");
+            self.cacheKey = "";
+            self.work(e, s.inner[k], params, backing);
+        }
+        self.cacheKey = "";
+        const done = self.work(e, s.inner[s.inner.length - 1], params, backing);
+        for (const k of range(0, names.length)) {
+            e.setObject(self.tx, "routine", names[k], before[k]);
+            if (before[k] === "") { self.plForget(e, kinds[k], names[k]); }
+        }
+        self.cacheKey = "";
+        return done;
+    }
+    if (op === "insert_all" || op === "create_package") {
+        let n: i64 = 0;
+        for (const one of s.inner) {
+            self.cacheKey = "";
+            const r = self.work(e, one, params, backing);
+            n += r.affected;
+        }
+        return { columns: [], types: [], rows: [], affected: n, declared: [] };
+    }
+    if (op === "insert" || (op === "copy" && s.what === "from")) {
+        const r = self.counted(e, s, params, backing);
+        self.routeRows(e, s.table, conflictText(s), params, backing);
+        return r;
+    }
+    if (op === "copy") {
+        if (s.inner.length > 0) {
+            if (s.inner[0].returning.length === 0) {
+                throw dbError({ kind: "unsupported" }, "COPY query must have a RETURNING clause");
+            }
+            return self.work(e, s.inner[0], params, backing);
+        }
+        if (s.query.length > 0) { return self.selectDelivery(e, s.query[0], params, backing); }
+        let cols = joinText(s.columns.map(quoteIdentifier), ", "); if (cols === "") { cols = "*"; }
+        let statements: Vec<Statement>= [];
+        try {
+            statements = parse(`SELECT ${cols} FROM ${quoteIdentifierPath(s.table)}`);
+        } catch (message) { throw dbError({ kind: "syntax" }, message); }
+        return self.selectDelivery(e, statements[0].query[0], params, backing);
+    }
+    if (op === "merge") { return self.merge(e, s, params, backing); }
+    if (op === "update" || op === "delete") {
+        // The system catalogs are views of the schema here: a write to one (UPDATE pg_class SET reltuples) changes nothing.
+        let bare = s.table.toLowerCase(); bare = bare.withoutPrefix("pg_catalog.");
+        if (
+            bare.startsWith("pg_")
+                && e.schemaIn(self.tx, bare) === undefined
+                && emptyCatalog().table(bare) !== undefined
+        ) {
+            return { columns: [], types: [], rows: [], affected: 0, declared: [] };
+        }
+        // A published table needs a replica identity for its updates and deletes (publication.vok); WHERE false changes no table.
+        if (
+            self.dialect.name === "postgres"
+                && !(s.where.length === 1 && s.where[0].op === "lit" && s.where[0].value.show() === "false")
+        ) {
+            let t: Table | undefined = undefined;
+            try { t = tableOf(e, self.tx, s.table); } catch {}
+            if (t !== undefined) { replicaCheck(e, self.tx, t.schema.name, op); }
+        }
+        let r = self.counted(e, s, params, backing);
+        // Without ONLY, the tables that inherit from the target change too.
+        if (s.options !== "only") {
+            const text2 = e.objectIn(self.tx, "children", s.table.toLowerCase());
+            // The parent's row policies limit the child rows too: without the roles, the child statement has none.
+            let guarded = s;
+            const policy = text2 === undefined ? "" : self.policyText(e, s.table.toLowerCase(), op);
+            if (policy !== "") {
+                let stmts: Vec<Statement>;
+                try { stmts = parse(`SELECT 1 WHERE (${policy})`); } catch (m) { throw syntaxError(m); }
+                const g = stmts[0].query[0].where[0];
+                if (guarded.where.length === 0) { guarded.where = [g]; }
+                else { let both = expr("and"); both.args = [guarded.where[0], g]; guarded.where = [both]; }
+            }
+            if (text2 !== undefined) {
+                for (const child of text2.split("\n")) {
+                    if (child === "" || e.schemaIn(self.tx, child) === undefined) { continue; }
+                    let c = guarded; c.table = child; if (c.alias === "") { c.alias = s.table; }
+                    // Privileges are checked on the named table only, as in PostgreSQL.
+                    self.cacheKey = ""; const roles = self.roles; self.roles = [];
+                    let more = noRows();
+                    try { more = self.work(e, c, params, backing); } finally { self.roles = roles; }
+                    // RETURNING * of a child has the child's own columns: the parent's are taken by name.
+                    let at: Vec<i64> = [];
+                    for (const k of range(0, r.columns.length)) {
+                        let found = k;
+                        for (const j of range(0, more.columns.length)) {
+                            if (more.columns[j] === r.columns[k]) { found = j; break; }
+                        }
+                        at.push(found);
+                    }
+                    r.affected += more.affected;
+                    for (const row of more.rows) {
+                        if (row.length === r.columns.length) { r.rows.push(row); continue; }
+                        let out: Vec<Value> = [];
+                        for (const k of at) { out.push(k < row.length ? row[k] : { kind: "null" }); }
+                        r.rows.push(out);
+                    }
+                }
+            }
+        }
+        if (op === "update" && s.options !== "only") { self.moveRows(e, s.table, params, backing); }
+        return r;
+    }
+    if (op === "truncate") { return self.truncate(e, s, params, backing); }
+    // A policy names its tables as search_path reaches them when it is made, as PostgreSQL binds them then.
+    if (op === "create_policy" || op === "alter_policy") {
+        const names = self.nameSubst(e);
+        s.text = qualifiedTables(s.text, names);
+        s.action = qualifiedTables(s.action, names);
+        for (const i of range(0, s.columns.length)) {
+            const c = s.columns[i];
+            const colon = c.byteIndexOf(":");
+            if (c.startsWith("using:") || c.startsWith("check:")) {
+                s.columns[i] = c.byteSlice(0, colon + 1) + (
+                    qualifiedTables(c.byteSlice(colon + 1, c.byteLength), names)
+                );
+            }
+        }
+    }
+    if (
+        op === "create_role"
+            || op === "alter_role"
+            || op === "grant"
+            || op === "revoke"
+            || op === "create_policy"
+            || op === "alter_policy"
+            || (op === "drop" && (s.what === "role" || s.what === "policy"))
+    ) {
+        const roles = self.roles; const salt = self.salt(s.name);
+        if (op === "create_role") { createRole(e, self.tx, s, roles, salt); }
+        else if (op === "alter_role") { alterRole(e, self.tx, s, roles, salt); }
+        else if ((op === "grant" || op === "revoke") && s.what === "object") {}
+        // ON DATABASE names this database only; its CREATE is kept for the roles granted it (publication.vok mayCreateIn).
+        else if ((op === "grant" || op === "revoke") && s.what === "database") {
+            for (const d of s.columns) {
+                if (!namesDatabase(self.gucs, e, d)) {
+                    throw dbError({ kind: "sqlstate", state: "3D000" }, `database "${d}" does not exist`);
+                }
+            }
+            let creates = false;
+            for (const w of s.text.split(",")) { if (w === "create" || w === "all") { creates = true; } }
+            if (creates) {
+                let granted: Vec<string> = [];
+                for (const r of (e.objectIn(self.tx, "database create", "current") ?? "").split(",")) {
+                    if (r !== "") { granted.push(r); }
+                }
+                for (const r0 of s.options.split(",")) {
+                    let r = r0; if (r0 === "current_user" || r0 === "current_role") { r = self.role; }
+                    let kept: Vec<string> = [];
+                    for (const g of granted) { if (g !== r) { kept.push(g); } }
+                    granted = kept;
+                    if (op === "grant") { granted.push(r); }
+                }
+                e.setObject(self.tx, "database create", "current", joinText(granted, ","));
+            }
+        }
+        else if (op === "grant" || op === "revoke") {
+            // CURRENT_USER, CURRENT_ROLE and SESSION_USER as grantees name the role.
+            let g = s; let names = "";
+            for (const r of s.options.split(",")) {
+                let n = r;
+                if (r === "current_user" || r === "current_role") {
+                    n = self.role;
+                } else if (r === "session_user") {
+                    n = self.sessionUser();
+                }
+                if (n === "") { n = BOOTSTRAP; }
+                if (names !== "") { names += ","; } names += n;
+            }
+            g.options = names;
+            if (g.action === "current_user" || g.action === "current_role") {
+                g.action = self.role === "" ? BOOTSTRAP : self.role;
+            } else if (g.action === "session_user") {
+                g.action = self.sessionUser() === "" ? BOOTSTRAP : self.sessionUser();
+            }
+            let warned: Vec<string> = [];
+            grantStatement(e, self.tx, g, roles, warned);
+            for (const w of warned) { self.notices.push(w); }
+        }
+        else if (op === "create_policy") {
+            // Its expressions may not aggregate (42803) or run a window function (42P20).
+            for (const text of [s.text, s.action]) {
+                if (text === "") { continue; }
+                let stmts: Vec<Statement> = [];
+                try { stmts = parse(`SELECT ${text}`); } catch (parseError) { continue; }
+                const x = stmts[0].query[0].items[0].expr;
+                if (hasAggregate(x, false)) {
+                    throw dbError(
+                        { kind: "sqlstate", state: "42803" },
+                        "aggregate functions are not allowed in policy expressions"
+                    );
+                }
+                if (hasAggregate(x, true)) {
+                    throw dbError(
+                        { kind: "query", cause: { kind: "invalid_window" } },
+                        "window functions are not allowed in policy expressions"
+                    );
+                }
+            }
+            createPolicy(e, self.tx, s, roles);
+        }
+        else if (op === "alter_policy") { alterPolicy(e, self.tx, s, roles); }
+        else if (s.what === "role") {
+            let skipped: Vec<string> = [];
+            dropRole(e, self.tx, s, roles, skipped);
+            for (const w of skipped) { self.notices.push(w); }
+        }
+        else { dropPolicy(e, self.tx, s, roles); }
+        return noRows();
+    }
+    return self.dispatchSession(e, s, params, backing);
+}
+/** Conn.dispatch after its writes, roles and policies: SET, cursors, DDL of other objects and the rest. One function
+ * held both halves, over 1 MB of code in a release build. */
+function Conn.dispatchSession(
+    self: mut Conn, e: mut Engine, s0: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let s = s0; const op = s.op;
+    const setText = s.text.toLowerCase();
+    if (
+        op === "set"
+            && (setText.startsWith("role ") || setText.startsWith("local role ") || setText.startsWith("session role "))
+    ) {
+        // SET LOCAL ROLE lasts to the end of the transaction (Conn.endGucs); outside one it changes nothing.
+        const local = setText.startsWith("local ");
+        if (local && !self.explicit) { return noRows(); }
+        const r = self.setRole(
+            e,
+            setText.byteSlice(
+                setText.byteIndexOf("role ") + 5, setText.byteLength
+            ).replaceAll(
+                "=", ""
+            ).replaceAll(
+                "'", ""
+            ).trim(),
+            false
+        );
+        if (local) { self.gucs.set("\u0001localrole", "1"); }
+        return r;
+    }
+    if (op === "set" && s.text.toLowerCase().startsWith("session authorization")) {
+        return self.setRole(e, s.text.toLowerCase().byteSlice(21, s.text.byteLength).replaceAll("'", "").trim(), true);
+    }
+    // SELECT ... INTO outside PL/SQL makes a table in PostgreSQL only; Oracle wants a missing keyword (ORA-00905).
+    if (op === "create_table" && s.what === "into" && self.dialect.name === "oracle") {
+        throw dbError(ErrorKind.sqlstate("GZ905"), "missing keyword");
+    }
+    // PostgreSQL: a temporary table lives in pg_temp only (42P16); the parser keeps no pg_temp. or public. qualifier.
+    if (op === "create_table" && self.dialect.name === "postgres" && s.temporary && s.table.includes(".")) {
+        throw dbError(ErrorKind.sqlstate("42P16"), "cannot create temporary relation in non-temporary schema");
+    }
+    // CREATE TEMP TABLE x makes a table only this session sees as x; it ends with the session.
+    if (op === "create_table" && s.temporary) {
+        const name = s.table.toLowerCase();
+        if (self.temps.has(name) && e.schemaIn(self.tx, self.temps.get(name)!) !== undefined) {
+            if (s.ifNotExists) { return noRows(); }
+            throw relationExists(name);
+        }
+        let t = s; t.temporary = false; t.table = `pg_temp_${self.now}_${name}`;
+        let k = 0;
+        while (e.schemaIn(self.tx, t.table) !== undefined) { k += 1; t.table = `pg_temp_${self.now}_${k}_${name}`; }
+        // Foreign keys to itself or to the session's other temporary tables name the tables that hold them.
+        for (const i of range(0, t.specs.length)) {
+            if (t.specs[i].references !== "") {
+                t.specs[i].references = self.tableReference(e, t.specs[i].references, name, t.table);
+            }
+        }
+        for (const i of range(0, t.constraints.length)) {
+            if (t.constraints[i].kind === "foreign") {
+                t.constraints[i].text = self.tableReference(e, t.constraints[i].text, name, t.table);
+            }
+        }
+        const r = self.work(e, t, params, backing);
+        self.temps.set(name, t.table);
+        return r;
+    }
+    // CREATE TEMP VIEW x makes a view only this session sees as x (pg_temp_v...): it hides a view x of the database.
+    if (op === "create_view" && s.temporary && s.method === "" && self.dialect.name === "postgres") {
+        const name = s.name.toLowerCase();
+        let t = s; t.temporary = false; t.name = `pg_temp_v${self.now}_${name}`;
+        match (self.temps.get(name)) {
+            Option.some(p) => {
+                if (e.objectIn(self.tx, "view", p) !== undefined) {
+                    if (!s.orReplace) {
+                        throw relationExists(name);
+                    }
+                    t.name = p;
+                }
+            }
+            Option.none() => {}
+        }
+        const r = self.work(e, t, params, backing);
+        self.temps.set(name, t.name);
+        return r;
+    }
+    if (op === "create_table" || (op === "create_view" && !s.temporary)) {
+        return self.createRelation(e, s, params, backing);
+    }
+    if (op === "create_index") {
+        nativeTableAccess(self.roles, s.name.toLowerCase());
+        const t = tableOf(e, self.tx, s.table);
+        mustOwn(e, self.tx, self.roles, t.schema.name);
+        if (foreignServer(e, self.tx, t.schema.name) !== "") {
+            throw notForForeign("cannot create index on relation", t.schema.name);
+        }
+        if (s.unique) { uniqueOverForeign(e, self.tx, t.schema.name, true); }
+        return self.createIndex(e, s, backing);
+    }
+    if (op === "create_synonym") { return self.createSynonym(e, s); }
+    if (op === "create_sequence") {
+        nativeTableAccess(self.roles, s.name.toLowerCase());
+        if (e.objectIn(self.tx, "sequence", s.name.toLowerCase()) !== undefined) {
+            if (s.ifNotExists) { return noRows(); }
+            throw relationExists(s.name);
+        }
+        e.setObject(self.tx, "sequence", s.name.toLowerCase(), s.text);
+        if (s.temporary) { self.currvals.set(`\u0001tempseq ${s.name.toLowerCase()}`, 1); }
+        if (s.action.startsWith("owned=")) {
+            self.ownSequence(e, s.name.toLowerCase(), s.action.byteSlice(6, s.action.byteLength));
+        }
+        return noRows();
+    }
+    if (op === "create_object_type") { return self.createObjectType(e, s); }
+    if (op === "drop" && s.what === "type" && e.objectIn(self.tx, "objtype", s.name.toLowerCase()) !== undefined) {
+        return self.dropObjectType(e, s);
+    }
+    if (op === "create_type" || op === "alter_type" || (op === "drop" && s.what === "type")) {
+        return self.enumType(e, s, backing);
+    }
+    if (op === "drop" && s.what === "domain" && s.options === "cascade") {
+        // DROP DOMAIN ... CASCADE drops the columns of that type first.
+        let names = [s.name.toLowerCase()]; for (const n of s.columns) { names.push(n.toLowerCase()); }
+        for (const n of names) {
+            let drops: Vec<string> = [];
+            for (const table of self.binder(e).visible()) {
+                for (const column of table.columns) {
+                    if (column.declared.toLowerCase() === n) {
+                        drops.push(`${quoteIdentifier(table.name)} DROP COLUMN ${quoteIdentifier(column.name)}`);
+                    }
+                }
+            }
+            for (const u of self.domainUsers(e, n)) {
+                const f = u.split("\u0002");
+                const d = `${quoteIdentifier(f[0])} DROP COLUMN ${quoteIdentifier(f[1])}`;
+                let seen = false;
+                for (const x of drops) { if (x === d) { seen = true; } }
+                if (!seen) { drops.push(d); }
+            }
+            for (const d of drops) { self.inner(e, `ALTER TABLE ${d}`, [], backing); }
+        }
+    }
+    if (op === "create_domain" || (op === "drop" && s.what === "domain")) { return self.domain(e, s); }
+    if (op === "alter_domain") { return self.alterDomain(e, s, backing); }
+    if (op === "catalog") {
+        if (publicationChange(s)) { return self.publication(e, s, backing); }
+        // ALTER OPERATOR FAMILY ... ADD | DROP members (opfamily.vok).
+        if (
+            s.what === "operator family"
+                && s.action === "alter"
+                && s.options === ""
+                && s.inner.length === 0
+                && self.dialect.name === "postgres"
+                && (s.text.trim().toLowerCase().startsWith("add") || s.text.trim().toLowerCase().startsWith("drop"))
+        ) {
+            self.access(e);
+            self.alterOpFamily(e, s);
+            return noRows();
+        }
+        return self.catalogObject(e, s);
+    }
+    if (
+        op === "alter_view"
+            && s.what === "REFRESH MATERIALIZED VIEW"
+            && (e.objectIn(self.tx, "live", s.name) ?? "").startsWith("\u0001")
+    ) {
+        mustOwn(e, self.tx, self.roles, s.name);
+        self.refreshLive(e, s.name, backing);
+        return noRows();
+    }
+    if (op === "alter_view" && self.matview(e, s.name) !== "") { return self.alterMatview(e, s, backing); }
+    if (op === "alter_view") {
+        const r = self.alterView(e, s);
+        if (self.explicit) { self.holdLock(false, "relation", "AccessExclusiveLock", s.name.toLowerCase()); }
+        return r;
+    }
+    if (op === "alter_sequence") { return self.alterSequence(e, s); }
+    // ALTER INDEX ... RENAME TO on a table renames the table, as ALTER TABLE does.
+    if (
+        op === "alter_index"
+            && s.action === "rename"
+            && indexOwner(e, self.tx, s.name) === undefined
+            && primaryOwner(e, self.tx, s.name) === undefined
+            && e.schemaIn(self.tx, s.name) !== undefined
+    ) {
+        return self.inner(
+            e, `ALTER TABLE ${quoteIdentifierPath(s.name)} RENAME TO ${quoteIdentifier(s.text)}`, [], backing
+        );
+    }
+    if (op === "alter_index") {
+        const r = self.alterIndex(e, s, backing);
+        if (self.explicit && s.action === "rename") {
+            self.holdLock(false, "relation", "ShareUpdateExclusiveLock", s.text.toLowerCase());
+        }
+        return r;
+    }
+    if (op === "alter_routine") { return self.alterRoutine(e, s); }
+    // DISCARD: SEQUENCES forgets currval/lastval; PLANS clears cached plans; TEMP drops session temporary objects;
+    // ALL resets all session state (forbidden inside a transaction block). Unknown forms fail explicitly.
+    if (op === "noop" && s.what.startsWith("DISCARD ")) {
+        if (s.what === "DISCARD SEQUENCES") {
+            let kept = new Map<string, i64>();
+            for (const k of self.currvals.keys()) { if (k.startsWith("\u0001tempseq ")) { kept.set(k, 1); } }
+            self.currvals = kept;
+            self.lastId = 0;
+            return noRows();
+        }
+        if (s.what === "DISCARD PLANS") {
+            self.plans = new Map<string, Cached>();
+            return noRows();
+        }
+        if (s.what === "DISCARD TEMP" || s.what === "DISCARD ALL") {
+            if (s.what === "DISCARD ALL" && self.explicit) {
+                throw dbError(
+                    ErrorKind.sqlstate("25001"), "DISCARD ALL cannot run inside a transaction block"
+                );
+            }
+            let tempNames: Vec<string> = [];
+            for (const name of self.temps.keys()) { tempNames.push(self.temps.get(name)!); }
+            for (const p of tempNames) {
+                if (e.schemaIn(self.tx, p) !== undefined) {
+                    self.inner(e, `DROP TABLE IF EXISTS ${quoteIdentifierPath(p)} CASCADE`, [], backing);
+                } else if (e.objectIn(self.tx, "view", p) !== undefined) {
+                    self.inner(e, `DROP VIEW IF EXISTS ${quoteIdentifierPath(p)} CASCADE`, [], backing);
+                }
+            }
+            let tempSeqs: Vec<string> = [];
+            for (const k of self.currvals.keys()) {
+                if (k.startsWith("\u0001tempseq ")) { tempSeqs.push(k.byteSlice(9, k.byteLength)); }
+            }
+            for (const seq of tempSeqs) {
+                if (e.objectIn(self.tx, "sequence", seq) !== undefined) {
+                    self.inner(e, `DROP SEQUENCE IF EXISTS ${quoteIdentifierPath(seq)} CASCADE`, [], backing);
+                }
+            }
+            self.temps = new Map<string, string>();
+            if (s.what === "DISCARD TEMP") {
+                for (const seq of tempSeqs) { self.currvals.delete(`\u0001tempseq ${seq}`); }
+                return noRows();
+            }
+            self.currvals = new Map<string, i64>();
+            self.lastId = 0;
+            self.plans = new Map<string, Cached>();
+            self.cursors = new Map<string, Cursor>();
+            self.listCursors();
+            self.gucs.delete("\u0001prepared");
+            self.restoreGucs("");
+            self.timeout = self.timeoutDefault;
+            self.role = self.user;
+            self.rolesAt = -1;
+            return noRows();
+        }
+        throw dbError(ErrorKind.sqlstate("0A000"), `${s.what} is not supported`);
+    }
+    if (op === "noop" && (s.what === "LISTEN" || s.what === "UNLISTEN" || s.what === "NOTIFY")) {
+        throw dbError(ErrorKind.sqlstate("0A000"), `${s.what} is not supported`);
+    }
+    if (op === "noop" && s.what === "SECURITY LABEL") {
+        if (s.name !== "") {
+            throw dbError(
+                ErrorKind.query(QueryErrorKind.invalid_parameter()),
+                `security label provider "${s.name}" is not loaded`
+            );
+        }
+        throw dbError(
+            ErrorKind.query(QueryErrorKind.invalid_parameter()), "no security label providers have been loaded"
+        );
+    }
+    if (op === "noop" && s.what === "CREATE EXTENSION") {
+        if (s.name === "pgml") {
+            const install = (self.linkedPgml()).install;
+            install(self, e, s.ifExists, backing);
+            return noRows();
+        }
+        // postgres_fdw is built in (foreign.vok): its extension is the wrapper of that name.
+        if (s.name === "postgres_fdw") {
+            if (self.roles.length > 0) {
+                throw dbError({ kind: "permission" }, "permission denied to create extension \"postgres_fdw\"");
+            }
+            postgresWrapper(e, self.tx);
+            return noRows();
+        }
+        // plpgsql and vector are always built in (pgcatalogtables.vok pg_extension).
+        if (s.name === "plpgsql" || s.name === "vector") { return noRows(); }
+        throw dbError(ErrorKind.sqlstate("0A000"), `extension "${s.name}" is not available`);
+    }
+    if (op === "noop" && s.what === "DROP EXTENSION") {
+        if (s.name === "pgml") {
+            if (e.objectIn(self.tx, "extension", "pgml") === undefined) {
+                if (s.ifExists) { return noRows(); }
+                throw dbError(ErrorKind.missing_object(), "extension \"pgml\" does not exist");
+            }
+            self.dropPgml(e, backing); return noRows();
+        }
+        if (s.name === "postgres_fdw") {
+            if (e.objectIn(self.tx, WRAPPER_KIND, "postgres_fdw") === undefined) {
+                if (s.ifExists) { return noRows(); }
+                throw dbError(ErrorKind.missing_object(), "extension \"postgres_fdw\" does not exist");
+            }
+            if (self.roles.length > 0) {
+                throw dbError({ kind: "permission" }, "permission denied to drop extension \"postgres_fdw\"");
+            }
+            e.setObject(self.tx, WRAPPER_KIND, "postgres_fdw", "");
+            return noRows();
+        }
+        if (s.name === "plpgsql" || s.name === "vector") {
+            throw dbError(ErrorKind.sqlstate("0A000"), `cannot drop built-in extension "${s.name}"`);
+        }
+        if (s.ifExists) { return noRows(); }
+        throw dbError(ErrorKind.missing_object(), `extension "${s.name}" does not exist`);
+    }
+    if (op === "noop" && s.what === "ALTER DEFAULT PRIVILEGES" && s.inner.length === 1) {
+        alterDefaults(e, self.tx, s, self.role);
+        return noRows();
+    }
+    if (op === "noop" && s.what === "ALTER DATABASE" && s.action === "refresh") {
+        self.notices.push("NOTICE\u0001version has not changed");
+        return noRows();
+    }
+    if (op === "noop" && s.what === "ALTER DATABASE" && s.action === "owner") {
+        mayOwn(e, self.tx, self.roles, s.text);
+        e.setObject(self.tx, "database owner", "owner", s.text);
+        return noRows();
+    }
+    if (op === "noop" && s.what === "REASSIGN OWNED") {
+        const from = self.ownRoles(s.columns);
+        const to = self.ownRoles([s.name])[0];
+        reassignOwned(e, self.tx, from, to);
+        return noRows();
+    }
+    if (op === "noop" && s.what === "DROP OWNED") {
+        const roles = self.ownRoles(s.columns);
+        self.dropOwnedRelations(e, roles, backing);
+        dropOwned(e, self.tx, roles, "");
+        return noRows();
+    }
+    if (op === "noop" && s.what === "ALTER SCHEMA") { return self.alterSchema(e, s, backing); }
+    if (op === "noop" && s.what === "DROP SCHEMA") { self.dropSchemas(e, s, backing); return noRows(); }
+    if (op === "noop" && s.what === "CREATE SCHEMA") { return self.createSchema(e, s, params, backing); }
+    if (op === "noop" && s.tablespace !== "" && self.dialect.name === "postgres") {
+        self.access(e);
+        self.moveAll(e, s);
+        return noRows();
+    }
+    // One server holds one database: a database statement that did nothing would let clients share tables they think apart.
+    if (op === "noop" && (s.what === "CREATE DATABASE" || s.what === "DROP DATABASE")) {
+        throw dbError(ErrorKind.sqlstate("0A000"), `vokdb serve holds one database: ${s.what} needs vokdb cluster`);
+    }
+    if (op === "drop") { return self.drop(e, s, params, backing); }
+    if (op === "comment") { return self.comment(e, s, backing); }
+    if (op === "alter_trigger") { return self.alterTrigger(e, s); }
+    if (op === "create_routine") { return self.createRoutine(e, s); }
+    if (op === "create_trigger") {
+        const r = self.createTrigger(e, s);
+        if (self.explicit) {
+            let t = triggerOf(s.text);
+            if (s.table !== "") { t.table = s.table; }
+            self.holdLock(false, "relation", "ShareRowExclusiveLock", t.table.toLowerCase());
+        }
+        return r;
+    }
+    if (op === "call") { return self.callStatement(e, s, params, backing); }
+    if (op === "declare_cursor" || op === "fetch" || op === "move" || op === "close_cursor") {
+        return self.cursorStatement(e, s, params, backing);
+    }
+    if (op === "do") { return self.doStatement(e, s, params, backing); }
+    if (op === "alter") {
+        let r = self.alter(e, s, backing);
+        for (const a of s.inner) { r = self.alter(e, a, backing); }
+        self.alterLocks(e, s);
+        return r;
+    }
+    if (op === "explain") {
+        const inner = s.inner[0];
+        if (inner.op === "insert" || inner.op === "update" || inner.op === "delete") {
+            // A change: its target and how rows reach it, as PostgreSQL names them. ANALYZE makes the change.
+            if (s.what === "analyze") { self.work(e, inner, params, backing); }
+            let verb = "Insert";
+            let below = "Result";
+            if (inner.op === "update") { verb = "Update"; below = `Seq Scan on ${inner.table}`; }
+            if (inner.op === "delete") { verb = "Delete"; below = `Seq Scan on ${inner.table}`; }
+            if (inner.op === "insert" && inner.query.length > 0) { below = "Subquery Scan"; }
+            return {
+                columns: ["QUERY PLAN"],
+                types: [Type.text()],
+                rows: [[Value.text(`${verb} on ${inner.table}`)], [Value.text(`  ->  ${below}`)]],
+                affected: 0,
+                declared: []
+            };
+        }
+        // CREATE TABLE ... AS and CREATE MATERIALIZED VIEW: the query's plan; ANALYZE creates the table or view.
+        if (((inner.op === "create_table" && inner.asQuery) || inner.op === "create_view") && inner.query.length > 0) {
+            if (s.what === "analyze") { self.work(e, inner, params, backing); }
+            const made = self.plan(e, inner.query[0]);
+            let lines: Vec<Vec<Value>> = [];
+            for (const line of explain(made.rel).split("\n")) { if (line !== "") { lines.push([Value.text(line)]); } }
+            return { columns: ["QUERY PLAN"], types: [Type.text()], rows: lines, affected: 0, declared: [] };
+        }
+        // DECLARE c CURSOR FOR query: the query's plan; no cursor opens.
+        if (inner.op === "declare_cursor" && inner.inner.length > 0 && inner.inner[0].op === "select") {
+            const cursor = self.plan(e, inner.inner[0].query[0]);
+            let lines: Vec<Vec<Value>> = [];
+            for (const line of explain(cursor.rel).split("\n")) { if (line !== "") { lines.push([Value.text(line)]); } }
+            return { columns: ["QUERY PLAN"], types: [Type.text()], rows: lines, affected: 0, declared: [] };
+        }
+        // Another statement (MERGE, EXECUTE, a change under WITH): one node; ANALYZE runs it.
+        if (inner.op !== "select") {
+            if (s.what === "analyze") { self.work(e, inner, params, backing); }
+            const node = inner.op === "merge" ? `Merge on ${inner.table}` : "Result";
+            return {
+                columns: ["QUERY PLAN"], types: [Type.text()], rows: [[Value.text(node)]], affected: 0, declared: []
+            };
+        }
+        let p = self.plan(e, s.inner[0].query[0]);
+        // As the query runs: whole at the server of its foreign tables (foreign.vok).
+        if (s.what !== "analyze" && p.subs.length === 0 && p.calls.length === 0) {
+            const whole = self.wholeForeign(s.inner[0].query[0], p.rel, params);
+            if (whole !== undefined) { p.rel = whole; }
+        }
+        let text = explain(p.rel);
+        if (s.what === "analyze") { text = self.explainAnalyze(e, p, params, backing); }
+        let rows: Vec<Vec<Value>> = [];
+        for (const line of text.split("\n")) { if (line !== "") { rows.push([Value.text(line)]); } }
+        return { columns: ["QUERY PLAN"], types: [Type.text()], rows: rows, affected: 0, declared: [] };
+    }
+    if (op === "setval") {
+        // SELECT setval('s', v [, is_called]), ...: each next value is v, or v + step once v is called; a NULL argument
+        // changes nothing and gives NULL, as the strict function does.
+        let calls = [s]; for (const c of s.inner) { calls.push(c); }
+        let columns: Vec<string> = []; let types: Vec<Type> = []; let row: Vec<Value> = [];
+        for (const c of calls) {
+            let args = select();
+            for (const x of c.value) { args.items.push({expr: x, alias: "", text: "", quoted: false}); }
+            const given = (self.innerQuery(e, args, params, backing)).rows[0];
+            columns.push("setval"); types.push(Type.int());
+            if (given[0].isNull() || given[1].isNull() || (given.length > 2 && given[2].isNull())) {
+                row.push(Value.null()); continue;
+            }
+            const n = relationText(given[0].show(), self.dialect.name);
+            const value = asInt(given[1]); const called = given.length === 2 || truth(given[2]) === 1;
+            match (e.objectIn(self.tx, "sequence", n)) {
+                Option.some(text) => {
+                    let q = sequenceOf(text);
+                    if (value < q.min || value > q.max) {
+                        throw dbError(
+                            ErrorKind.numeric_range(),
+                            `setval: value ${value} is out of bounds for sequence "${n}" (${q.min}..${q.max})`
+                        );
+                    }
+                    q.next = value; if (called) { q.next = value + q.step; }
+                    e.advance(self.tx, n, sequenceText(q));
+                    if (called) { self.currvals.set(n, value); self.lastId = value; }
+                    row.push(Value.int(value));
+                }
+                Option.none() => {
+                    throw dbError(ErrorKind.sequence_missing(), `sequence "${n}" does not exist`);
+                }
+            }
+        }
+        return { columns: columns, types: types, rows: [row], affected: 0, declared: [] };
+    }
+    if (op === "show") {
+        const settings = self.settings(); if (s.name === "all") { return settings; }
+        let name = s.name; if (name === "transactionisolationlevel") { name = "transaction_isolation"; }
+        match (self.gucs.get(name.toLowerCase())) {
+            Option.some(v) => {
+                return {columns: [s.name], types: [Type.text()], rows: [[Value.text(v)]], affected: 0, declared: [] };
+            }
+            Option.none() => {}
+        }
+        for (const row of settings.rows) {
+            if (row[0].show().toLowerCase() === name.toLowerCase()) {
+                return {columns: [s.name], types: [Type.text()], rows: [[row[1]]], affected: 0, declared: [] };
+            }
+        }
+        throw dbError(ErrorKind.missing_object(), `unrecognized configuration parameter "${s.name}"`);
+    }
+    if (op === "backup" || op === "replication") {
+        throw dbError(ErrorKind.unsupported(), "BACKUP and REPLICATION run on the vokdb server");
+    }
+    if (op === "maintain" && self.dialect.name === "postgres") { self.maintainCheck(e, s, backing); }
+    // CHECKPOINT writes the tables to segment files and trims the log, as PostgreSQL's does.
+    if (op === "maintain" && s.name === "checkpoint") {
+        e.metrics.add(CHECKPOINTS, 1);
+        match (backing) {
+            StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+                let storage = actor;
+                try { e.checkpointWithContext(storage); } finally {
+                    backing = StatementBacking.stored(
+                        storage, policy, budget, grant, finite, delivery, construction
+                    );
+                }
+            }
+        }
+        return noRows();
+    }
+    if (op === "maintain" && s.name === "analyze") {
+        if (self.dialect.oraErrors) { for (const c of s.columns) { self.usable(e, c.split("\u0002")[0]); } }
+        e.analyzeNow();
+    }
+    if (op === "set" && s.what === "RESET") {
+        const n = (s.text.trim().split(" ")[0]).toLowerCase();
+        const denied = hostSettingDenied(n);
+        if (denied !== undefined) { throw denied; }
+        if (n === "transaction_isolation" || n === "transaction_read_only" || n === "transaction_deferrable") {
+            throw dbError(ErrorKind.sqlstate("0A000"), `parameter "${n}" cannot be reset`);
+        }
+    }
+    if (op === "set" && s.text.toLowerCase().startsWith("constraints ")) {
+        return self.setConstraints(e, s.text, backing);
+    }
+    // SET TRANSACTION SNAPSHOT 'name': the transaction reads the snapshot a slot exported (pg/logical.vok), before its
+    // first query. The name is the snapshot's sequence.
+    if (op === "set" && s.text.toLowerCase().startsWith("transaction snapshot")) {
+        // The parser keeps the setting's value as it was written, with or without its quotes.
+        const name = s.text.byteSlice(20, s.text.byteLength).trim().replaceAll("'", "");
+        if (!self.explicit || self.tx.ops.length > 0 || self.tx.reads.length > 0) {
+            throw dbError(ErrorKind.sqlstate("25001"), "SET TRANSACTION SNAPSHOT must be called before any query");
+        }
+        if (self.tx.isolation === "committed") {
+            throw dbError(
+                ErrorKind.sqlstate("0A000"),
+                "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ"
+            );
+        }
+        let sequence: i64 = -1;
+        if (name.startsWith(SNAPSHOT_NAME)) {
+            sequence = parseI64(name.byteSlice(SNAPSHOT_NAME.byteLength, name.byteLength)).valueOr(-1);
+        }
+        if (sequence < 0 || !e.snapshotAt(self.tx, sequence)) {
+            throw dbError(ErrorKind.sqlstate("22023"), `invalid snapshot identifier: "${name}"`);
+        }
+        return noRows();
+    }
+    if (op === "set") {
+        self.readWriteFits(s.text);
+        self.settingFits(e, s.text);
+        self.setting(s.text);
+        return noRows();
+    }
+    // pragma, vacuum and no-ops change nothing a query can see.
+    return noRows();
+}
+/** DECLARE CURSOR reads its query's rows; FETCH returns some of them and MOVE skips them
+ * (`affected` counts the rows); CLOSE ends the cursor. */
+function Conn.cursorStatement(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    if (s.op === "close_cursor") {
+        if (s.name === "") { self.cursors = new Map<string, Cursor>(); self.listCursors(); return noRows(); }
+        if (!self.cursors.delete(s.name)) {
+            throw dbError({ kind: "missing_portal" }, `cursor "${s.name}" does not exist`);
+        }
+        self.listCursors();
+        return noRows();
+    }
+    if (s.op === "declare_cursor") {
+        if (!self.explicit && s.what !== "hold") {
+            throw dbError(
+                { kind: "sqlstate", state: "25P01" }, "DECLARE CURSOR can only be used in transaction blocks"
+            );
+        }
+        if (self.cursors.has(s.name)) {
+            throw dbError({ kind: "sqlstate", state: "42P03" }, `cursor "${s.name}" already exists`);
+        }
+        // PostgreSQL runs a cursor's query as it is fetched: an error of its data (class 22) comes at the first FETCH.
+        let rows: Option<Rows> = undefined;
+        let failure: DbError | undefined = undefined;
+        try { rows = self.innerQuery(e, s.inner[0].query[0], params, backing); } catch (error) { failure = error; }
+        let made: Cursor = {
+            ...new Cursor(noRows()),
+            hold: s.what === "hold",
+            forward: s.method === "no scroll"
+                || (s.method === "" && s.inner[0].query[0].lock !== ""),
+            text: self.sql,
+            created: self.now
+        };
+        // PostgreSQL scrolls a cursor without SCROLL or NO SCROLL when its plan can run backward: a scan, not a lone Result.
+        if (s.options === "binary") { made.flags += 1; }
+        if (
+            s.method === "scroll"
+                || (s.method === "" && s.inner[0].query[0].lock === "" && s.inner[0].query[0].from.length > 0)
+        ) {
+            made.flags += 2;
+        }
+        if (failure !== undefined) {
+            if (self.dialect.name !== "postgres" || !sqlstate(failure).startsWith("22")) { throw failure; }
+            made.failed = [failure];
+            self.cursors.set(s.name, made);
+            self.listCursors();
+            return noRows();
+        }
+        made.rows = rows!;
+        self.cursorKeys(e, made, s.inner[0].query[0], params, backing);
+        self.cursors.set(s.name, made); self.listCursors();
+        return noRows();
+    }
+    let c: Cursor = new Cursor(noRows());
+    const found = self.cursors.get(s.name);
+    if (found !== undefined) { c = found; } else {
+        throw dbError({ kind: "missing_portal" }, `cursor "${s.name}" does not exist`);
+    }
+    if (c.failed.length > 0) { throw c.failed[0]; }
+    const n = c.rows.rows.length;
+    let out: Rows = { columns: c.rows.columns, types: c.rows.types, rows: [], affected: 0, declared: c.rows.declared };
+    let count = n + 1;
+    if (s.text !== "all") {
+        const matched = parseI64(s.text);
+        switch (matched.kind) {
+            case "ok": { const k = matched.value; count = k; break; }
+            case "overflow": { count = n + 1; break; }
+            case "invalid": {
+                throw dbError({ kind: "syntax" }, `invalid FETCH count ${s.text}`);
+            }
+        }
+    }
+    const moved = cursorMove(c.at, n, s.what, count, s.text === "all", c.forward);
+    c.at = moved.at;
+    for (const k of moved.rows) { out.rows.push(c.rows.rows[k - 1]); }
+    out.affected = moved.rows.length;
+    self.cursors.set(s.name, c);
+    if (s.op === "move") { out.rows = []; out.columns = []; out.types = []; out.declared = []; }
+    return out;
+}
+/** Whether the transaction's operations from `from` on change more than temporary tables, which a read-only
+ * transaction may write (PostgreSQL). */
+export function Conn.writesPermanent(self: Conn, from: i64): bool {
+    let temps: Vec<string> = []; for (const name of self.temps.keys()) { temps.push(self.temps.get(name)!); }
+    for (const oi of range(from, self.tx.ops.length)) {
+        let table = "";
+        let tempSeq = false;
+        const matched = self.tx.ops.at(oi);
+        switch (matched.kind) {
+            case "put": { const n = matched.table; table = n; break; }
+            case "delete": { const n = matched.table; table = n; break; }
+            case "schema": { break; }
+            case "drop": { break; }
+            case "object": {
+                const ty = matched.of;
+                const n = matched.name;
+                tempSeq = ty === "sequence" && self.currvals.has(`\u0001tempseq ${n}`);
+                break;
+            }
+        }
+        if (tempSeq) { continue; }
+        if (table === "") { return true; }
+        let temp = false; for (const t of temps) { if (t === table) { temp = true; } }
+        if (!temp) { return true; }
+    }
+    return false;
+}
+/** The command a read-only transaction refuses, as PostgreSQL names it: INSERT, CREATE TABLE AS, nextval() for a query that
+ * draws from a sequence (ops after `from`). */
+export function Conn.readOnlyCommand(self: Conn, s: Statement, from: i64): string {
+    if (s.op === "setval") { return "setval()"; }
+    if (s.op === "select") {
+        for (const oi of range(from, self.tx.ops.length)) {
+            const value = self.tx.ops.at(oi);
+            if (value.kind === "object") { const ty = value.of; if (ty === "sequence") { return "nextval()"; } }
+        }
+    }
+    if (s.op === "create_table" && s.asQuery) { return "CREATE TABLE AS"; }
+    if (s.op.startsWith("create_")) { return `CREATE ${s.op.byteSlice(7, s.op.byteLength)}`.toUpperCase(); }
+    if (s.op === "insert" || s.op === "update" || s.op === "delete" || s.op === "merge" || s.op === "select") {
+        return s.op.toUpperCase();
+    }
+    return `${s.op} ${s.what}`.trim().toUpperCase();
+}
+/** SET TRANSACTION READ WRITE in a read-only transaction: PostgreSQL takes it only at the top level before the first
+ * query (check_transaction_read_only). */
+function Conn.readWriteFits(self: Conn, text: string): bool throws DbError {
+    const t = text.toLowerCase().trim();
+    const rw = (t.startsWith("transaction ") && t.includes("read write"))
+        || (t.startsWith("transaction_read_only") && (t.endsWith("off") || t.endsWith("false")));
+    if (!rw || !self.explicit || !self.readOnly) { return true; }
+    if (self.savepoints.length > 0) {
+        throw dbError(
+            { kind: "query", cause: { kind: "active_transaction" } },
+            "cannot set transaction read-write mode inside a read-only transaction"
+        );
+    }
+    if ((self.currvals.get("\u0001queried") ?? 0) === 1) {
+        throw dbError(
+            { kind: "query", cause: { kind: "active_transaction" } },
+            "transaction read-write mode must be set before any query"
+        );
+    }
+    return true;
+}

@@ -1,0 +1,1430 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The volume: the requests a node serves, and write locality.
+import {some} from "vok/collections";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Crypto from "vok/crypto";
+import {hexEncode} from "vok/text";
+import * as Codec from "@vok/storage/codec";
+import * as FS from "./fs.vok";
+import * as Object from "@vok/storage/object";
+import * as Raft from "./raft.vok";
+import * as Store from "@vok/storage/store";
+import * as Protocol from "./protocol.vok";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Placement from "./placement.vok";
+import * as Snapshot from "./snapshot.vok";
+import * as Journal from "vok/journal";
+import * as Access from "@vok/storage/access";
+import {
+    CHANGES,
+    changesAfter,
+    Message,
+    Pending,
+    SPACE,
+    Locality,
+    newLocality,
+    HOME_WINDOW_MS,
+    HOME_STAY_MS,
+    HOME_MIN_WRITES,
+    COUNTED_SITES,
+    NEAR_MISS,
+    NEAR_LAG_MS,
+    YIELDED,
+    LEAD,
+    nearOf,
+    nearReadable,
+    Volume,
+    Mutation,
+    OBJECT_VIEW,
+    OBJECT_PAGE,
+    PIN_OBJECT,
+    PIN,
+    GC_BEGIN,
+    GC_COLLECT,
+    GC_PREPARE,
+    BACKUP_PREPARE,
+    CAPTURE_CANCEL,
+    PUBLICATION_PAUSED,
+    UNPIN,
+    MEMBERSHIP,
+    MEMBERSHIP_CANCEL,
+    BACKUP,
+    REPAIR,
+    COLLECT,
+    TRIM,
+    SCRUB,
+    NODE_STATUS,
+    STATUS,
+    CAPACITY,
+    LOCK_STATUS,
+    SESSION_OFFER,
+    SESSION_STATUS,
+    SESSION_RECEIPT,
+    SESSION_AUTH,
+    SESSION_RESUMED,
+    MAX_PENDING_REQUESTS,
+    MUTATE_BATCH,
+    MAX_BATCH_COMMANDS,
+    mutating,
+    MUTATION_INODE_BYTES,
+    LIST_REPLY_BYTES,
+    ELECTION_MIN_MS,
+    BACKUP_ID_BYTES,
+    MAX_WALL_MS,
+    NS_PER_MS,
+    MAX_OBJECT_KEY_BYTES,
+    MAX_BUCKET_BYTES,
+    MAX_OPERATION_BYTES,
+    MAX_UPLOAD_ID_BYTES,
+    objectResponse,
+    success,
+    failure,
+    snapshot,
+    objectOperationExpired,
+    operationKey,
+    UNSTAGED,
+    resolveStored,
+    gcAdmission,
+    MIGRATION_PAGE,
+    encodeMaintenance,
+    encodePreparation,
+    uploadResponse,
+    READ_PLAN,
+    READ_INODE_PLAN,
+    PUT_PLAN
+} from "./volume.vok";
+
+function statusBytes(volume: Volume): bytes {
+    let out = b"";
+    Codec.writeInt(out, volume.raft.id);
+    Codec.writeInt(out, volume.raft.term);
+    Codec.writeInt(out, volume.raft.commit);
+    Codec.writeInt(out, volume.applied);
+    Codec.writeInt(out, volume.raft.role);
+    Codec.writeInt(out, FS.storedLimit(volume.fs.policy));
+    Codec.writeInt(out, FS.band(volume.fs));
+    Codec.writeInt(out, volume.fs.inodes.length);
+    return out;
+}
+// Wire sessions are capabilities of the authenticated principal. A raw name
+// never lets another UID reuse handles, locks or durable mutation outcomes.
+function principalSession(
+    request: Protocol.Request, token: FS.SessionToken, uid: i64, gid: i64
+): FS.SessionToken throws string {
+    if (token.session.byteLength === 0 || token.session.byteLength > MAX_OPERATION_BYTES || uid < 0 || gid < 0) {
+        throw "invalid filesystem session";
+    }
+    let out = b"GIZ-FS-SESSION-2\u0000";
+    Codec.writeText(out, request.tenant);
+    Codec.writeInt(out, uid);
+    Codec.writeInt(out, gid);
+    FS.writeToken(out, token);
+    return { history: token.history, incarnation: token.incarnation, session: hexEncode(Crypto.sha256(out)) };
+}
+function Volume.authorizedToken(
+    self: Volume, request: Protocol.Request, r: mut Codec.Reader
+): FS.SessionToken throws string {
+    const token = principalSession(request, r.sessionToken(), request.uid, request.gid);
+    try { FS.authorize(self.fs, token, request.uid, request.gid); } catch (code) { throw `${code}`; }
+    return token;
+}
+function writeMutation(out: mut bytes, mutation: Mutation): void {
+    FS.writeFsReceipt(out, mutation.receipt);
+    Codec.writeText(out, Journal.cursor(mutation.observed));
+    Codec.writeFlag(out, mutation.inode !== undefined);
+    if (mutation.inode !== undefined) { FS.writeInode(out, mutation.inode!); }
+}
+// A filesystem mutation request: its command with authenticated principal, session and time.
+type FsRequest = {command: FS.Command; binding: FS.SessionToken;};
+function Volume.fsRequest(
+    self: Volume, request: Protocol.Request, arrived: Option<Store.Identity>
+): FsRequest throws string {
+    let command = FS.decodeCommand(request.data);
+    // A client sends the bytes of its write: only a log entry names kept bytes by identity alone (Volume.logged).
+    const sent = command.op;
+    if (sent.kind === "store") {
+        if (sent.data.length === 0 || sent.blob !== undefined) { throw "stored write lacks its bytes"; }
+    }
+    if (arrived !== undefined) {
+        const stored = command.op;
+        if (stored.kind === "store") {
+            if (stored.blob === undefined && arrived.length === stored.data.length) {
+                command.op = {
+                    kind: "store", handle: stored.handle, pieces: stored.pieces, data: stored.data, blob: arrived
+                };
+            }
+        }
+    }
+    if (command.uid !== request.uid || command.gid !== request.gid) {
+        throw "filesystem principal mismatch";
+    }
+    const raw: FS.SessionToken = {
+        history: command.history, incarnation: command.incarnation, session: command.session
+    };
+    let binding = principalSession(request, raw, request.uid, request.gid);
+    const matched = command.op;
+    switch (matched.kind) {
+        case "endSession": {
+            const session = matched.session;
+            if (session !== raw.session) {
+                throw "session close cannot name another principal capability";
+            }
+            command.op = { kind: "endSession", session: binding.session }; break;
+        }
+        case "session": {
+            const control = matched.control;
+            switch (control.kind) {
+                case "resume": {
+                    const uid = control.uid; const gid = control.gid;
+                    if (request.uid !== 0) { throw "branch resume requires administrator"; }
+                    binding = principalSession(request, raw, uid, gid); break;
+                }
+                case "expire": {
+                    throw "session expiry is internal leader authority";
+                }
+                case "prune": { break; }
+                case "retire": {
+                    const abandon = control.abandon;
+                    if (abandon && request.uid !== 0) {
+                        throw "result abandonment requires administrator";
+                    } break;
+                }
+                case "begin": { break; }
+                case "renew": { break; }
+                case "acknowledge": { break; }
+            } break;
+        }
+        case "create": { break; }
+        case "open": { break; }
+        case "close": { break; }
+        case "write": { break; }
+        case "store": { break; }
+        case "truncate": { break; }
+        case "punch": { break; }
+        case "link": { break; }
+        case "unlink": { break; }
+        case "rename": { break; }
+        case "chmod": { break; }
+        case "chown": { break; }
+        case "xattr": { break; }
+        case "lock": { break; }
+        case "clone": { break; }
+        case "copyFile": { break; }
+        case "openFile": { break; }
+        case "createOpen": { break; }
+        case "setattr": { break; }
+        case "setxattr": { break; }
+        case "lockOwned": { break; }
+        case "closeOwned": { break; }
+        case "releaseLocks": { break; }
+        case "endOwner": { break; }
+        case "access": { break; }
+        case "lockWait": { break; }
+        case "cancelLock": { break; }
+        case "reserve": { break; }
+        case "make": { break; }
+        case "delegate": { break; }
+        case "tier": { break; }
+        case "band": { break; }
+        case "junction": { break; }
+        case "moving": { break; }
+        case "batch": { break; }
+    }
+    command.session = binding.session;
+    const now = sys.time();
+    if (now < 0 || now > MAX_WALL_MS) {
+        throw "filesystem authority timestamp outside nanosecond representation";
+    }
+    command.now = now * NS_PER_MS;
+    return { command, binding };
+}
+function Volume.mutationBytes(
+    self: Volume, request: Protocol.Request, admitted: FsRequest, outcome: FS.Outcome
+): bytes {
+    const command = admitted.command;
+    const binding = admitted.binding;
+    let receipt: FS.Receipt = { outcome, terminal: undefined, fenced: false };
+    if (command.sequence > 0) {
+        try {
+            const recorded = FS.commandReceipt(self.fs, command);
+            receipt = recorded;
+        } catch {
+            try {
+                FS.authorize(self.fs, binding, request.uid, request.gid); receipt.fenced = false;
+            } catch { receipt.fenced = true; }
+        }
+    } else {
+        try {
+            const session = FS.sessionStatus(self.fs, binding, request.uid, request.gid);
+            receipt.fenced = session.phase !== "active";
+        } catch {
+            receipt.fenced = true;
+        }
+    }
+    let inode: FS.Inode | undefined = undefined;
+    if (!receipt.fenced) {
+        const changed = FS.changedInode(self.fs, binding, command.op, receipt.outcome);
+        if (changed !== undefined) {
+            let sized = b"";
+            FS.writeInode(sized, changed);
+            if (sized.length <= MUTATION_INODE_BYTES) { inode = changed; }
+        }
+    }
+    let out = b"";
+    writeMutation(out, { receipt, observed: Journal.boundary(self.fs.history, self.applied), inode });
+    return out;
+}
+/** NEAR: the request is a read that a node of the client's site answers with no leader round (Volume.handleKnown). */
+function Volume.handleRequest(
+    self: mut Volume, request: Protocol.Request, known: Option<Store.Identity>, near: bool
+): bytes throws string {
+    if (
+        request.peer > 0
+            && !self.lifecycle.active.includes(request.peer)
+            && !self.lifecycle.target.includes(request.peer)
+    ) {
+        throw "removed storage peer authority is fenced";
+    }
+    const principal: Access.Principal = { uid: request.uid, gid: request.gid };
+    const peer = self.peerRequest(request, principal); if (peer !== undefined) { return peer; }
+    const led = self.leaderRequest(request, principal, known); if (led !== undefined) { return led; }
+    if (!near) { self.barrier(); }
+    return self.servedRequest(request, principal, near);
+}
+/** A Raft or snapshot transfer request of a peer, else none. */
+function Volume.peerRequest(
+    self: mut Volume, request: Protocol.Request, principal: Access.Principal
+): Option<bytes> throws string {
+    const method = request.method;
+    let r = Codec.reader(request.data);
+    if (method === "vote") {
+        if (request.peer === 0) { throw "Raft requires peer authority"; }
+        const vote = Raft.readVote(request.data);
+        if (vote.candidate !== request.peer) { throw "vote principal mismatch"; }
+        // A follower that heard its leader within ELECTION_MIN_MS keeps it: no vote, no new term (the lease relies on it).
+        const heard = self.transport().heard;
+        if (self.raft.role === 0 && vote.term > self.raft.term && heard > 0 && Task.now() - heard<ELECTION_MIN_MS) {
+            const kept: Raft.VoteReply = {term: self.raft.term, voter: self.raft.id, granted: false};
+            return Raft.voteReply(kept);
+        }
+        const reply = self.raft.vote(vote);
+        if (reply.granted) { self.contact = Task.now(); }
+        return Raft.voteReply(reply);
+    }
+    // A leadership transfer (Volume.handOver): the leader of TERM gave up its role. Each voter stops waiting out its
+    // lease, and the voter it named (LEAD) campaigns at its next tick.
+    if (method === YIELDED || method === LEAD) {
+        const term = r.int64();
+        if (
+            request.peer === 0
+                || r.bad
+                || !r.done()
+                || !self.raft.member(request.peer)
+                || term !== self.raft.term
+                || self.raft.role === 2
+        ) {
+            throw "leadership transfer lacks the authority of the current term";
+        }
+        let state = self.transport();
+        state.heard = 0;
+        Memory.store(self.transportState, state);
+        if (method === LEAD) { self.contact = Task.now() - self.timeout; } else { self.contact = Task.now(); }
+        return b"";
+    }
+    // An append carries entries only: a write larger than FS.STORED_WRITE_BYTES reaches each owner from its client
+    // (Client.place), and an entry of one node's range that names a blob reaches a new node with its retained roots.
+    if (method === "append") {
+        if (request.peer === 0) { throw "Raft requires peer authority"; }
+        const append = Raft.readAppend(request.data);
+        if (append.leader !== request.peer) { throw "append principal mismatch"; }
+        const reply = self.raft.append(append);
+        if (append.term >= self.raft.term) { self.contact = Task.now(); self.hear(); }
+        if (append.entries.length === 0) { self.applyCommitted(); self.compactLog(); }
+        return Raft.appendReply(reply);
+    }
+    if (method === "installBegin") {
+        if (
+            request.peer === 0
+                || !self.raft.member(request.peer)
+                || request.data.length < 12
+                || request.data.length > 4096
+        ) {
+            throw "snapshot transfer requires bounded voter authority";
+        }
+        const head = request.data.slice(0, request.data.length - 8);
+        let serialReader = Codec.reader(request.data.slice(request.data.length - 8, request.data.length));
+        const serial = serialReader.int64();
+        if (serialReader.bad || !serialReader.done() || serial < 1 || serial > 4611686018427387903) {
+            throw "invalid snapshot transfer serial";
+        }
+        let header = Snapshot.inspect(head, request.peer, self.raft.term, self.raft.limits.snapshotBytes);
+        const previous = Memory.load(self.transport().incoming);
+        let current: Snapshot.Incoming | undefined = undefined;
+        if (self.installedCut(header)) {
+            if (previous !== undefined && previous.lease !== undefined) { self.closeIncoming(previous); }
+            header.offset = header.total;
+            current = header;
+        } else if (previous !== undefined
+                && previous.head === head
+                && previous.term >= self.raft.term
+                && previous.leader === request.peer) {
+                    current = previous;
+                } else {
+                    if (previous !== undefined) {
+                        self.closeIncoming(previous);
+                        Memory.store(self.transport().incoming, undefined);
+                    }
+                    current = self.beginIncoming(head, request.peer);
+                }
+        Memory.store(self.transport().incoming, current);
+        self.incomingSerial(serial);
+        self.contact = Task.now();
+        let out = b"";
+        Codec.writeInt(out, current!.offset);
+        return out;
+    }
+    if (method === "installChunk") {
+        const identity = r.blobWithin(32);
+        const offset = r.int64();
+        const data = r.blobWithin(Snapshot.SNAPSHOT_CHUNK_BYTES);
+        let current = self.transferFrom(request.peer, !r.bad && r.done(), "chunk");
+        const next = self.incomingChunk(current, identity, offset, data);
+        Memory.store(self.transport().incoming, Option.some<Snapshot.Incoming>(current));
+        self.contact = Task.now();
+        let out = b"";
+        Codec.writeInt(out, next);
+        return out;
+    }
+    if (method === "installFinish") {
+        const identity = r.blobWithin(32);
+        const serial = r.int64();
+        const current = self.transferFrom(
+            request.peer,
+            !r.bad && r.done() && serial === self.transport().incomingSerial,
+            "finish"
+        );
+        if (!Crypto.equal(identity, current.identity)) { throw "snapshot finish lacks current transfer authority"; }
+        if (current.lease === undefined) {
+            if (!self.installedCut(current)) {
+                throw "snapshot completed cursor no longer names installed authority";
+            }
+            const existing = self.raft.base;
+            const reply = self.raft.installed(
+                { term: current.term, leader: current.leader, serial, snapshot: existing }
+            );
+            Memory.store(self.transport().incoming, undefined);
+            self.contact = Task.now();
+            return Raft.installReply(reply);
+        }
+        const reservation = self.reserveIncomingMemory(current.size);
+        let body: bytes = b""; let readFault: Option<string> = undefined;
+        try { body = current.read(self.raft.disk); } catch (e) { readFault = e; }
+        let installed: bytes = b""; let installFault: Option<string> = undefined;
+        if (readFault !== undefined) { installFault = readFault; } else {
+            try { installed = self.finishIncoming(current, serial, body); } catch (e) { installFault = e; }
+        }
+        try { self.releaseNetwork(reservation); } catch {}
+        self.closeIncoming(current);
+        Memory.store(self.transport().incoming, undefined);
+        if (installFault !== undefined) { throw installFault; }
+        return installed;
+    }
+    return undefined;
+}
+/** A request that needs no barrier: byte placement, maintenance and the leader's mutations, else none. */
+function Volume.leaderRequest(
+    self: mut Volume, request: Protocol.Request, principal: Access.Principal, known: Option<Store.Identity>
+): Option<bytes> throws string {
+    const method = request.method;
+    let r = Codec.reader(request.data);
+    if (method === "put") {
+        if (request.peer === 0) { throw "byte publication requires peer authority and committed staging"; }
+        const generation = r.int64();
+        const data = r.blobWithin(Store.MAX_CHUNK);
+        if (r.bad || !r.done() || generation !== self.fs.policy.generation) {
+            throw UNSTAGED;
+        }
+        const blob = Store.identity(request.tenant, data);
+        if (!self.retains(blob)) { throw UNSTAGED; }
+        const receipt = self.transport().local.publish(blob, data, generation);
+        let out = b"";
+        Store.writeReceipt(out, receipt);
+        return out;
+    }
+    // As put, from a client with a write handle (placeFile), at this node's generation. No pin holds the bytes: their fresh
+    // marker keeps them from the collection of this generation (Local.publishFresh), and a commit refuses older receipts.
+    if (method === "putFile" || method === PUT_PLAN) {
+        const token = self.authorizedToken(request, r);
+        const handle = r.int64();
+        const generation = r.int64();
+        const at = r.at + 4;
+        const data = r.blobWithin(Store.MAX_CHUNK);
+        if (r.bad || !r.done() || generation !== self.fs.policy.generation) {
+            throw "invalid file put request or placement generation";
+        }
+        FS.writeAdmission(self.fs, token, handle).mapErr(code => string(code));
+        if (method === PUT_PLAN) {
+            let plan = b"";
+            Codec.writeInt(plan, generation);
+            Codec.writeInt(plan, at);
+            return plan;
+        }
+        const blob = Store.identity(request.tenant, data);
+        const receipt = self.transport().local.publishFresh(blob, data, generation);
+        let out = b"";
+        Store.writeReceipt(out, receipt);
+        return out;
+    }
+    if (method === "blob") {
+        if (request.peer === 0 && request.uid !== 0) {
+            throw "raw immutable reads require tenant administrator or peer authority";
+        }
+        const blob = r.identity();
+        if (r.bad || !r.done() || blob.tenant !== request.tenant) {
+            throw "invalid immutable read identity";
+        }
+        const data2 = self.keptBytes(blob);
+        if (data2 !== undefined) { return data2; }
+        return self.transport().local.read(blob);
+    }
+    if (method === SPACE) {
+        if (request.peer === 0) { throw "space requires peer authority"; }
+        const space = self.space();
+        let out = b"";
+        Codec.writeInt(out, space[0]);
+        Codec.writeInt(out, space[1]);
+        return out;
+    }
+    // A copy that this node holds but does not own (Volume.trimRoot): its own view of the owners decides too.
+    // The leader sends the nodes it avoids (Avoidance): only it probes them.
+    if (method === TRIM) {
+        if (request.peer === 0) { throw "trim requires peer authority"; }
+        const blob = r.identity();
+        const generation = r.int64();
+        const count = r.int64();
+        let avoided: Vec<string> = [];
+        if (count < 0 || count > self.lifecycle.endpoints.length) {
+            r.bad = true;
+        } else {
+            for (const i of range(0, count)) { avoided.push(r.text()); }
+        }
+        if (r.bad || !r.done() || generation !== self.lifecycle.generation || self.lifecycle.target.length > 0) {
+            throw "trim lacks committed generation";
+        }
+        // A piece of a stripe is owned by its stripe owner alone.
+        let owners: Vec<string> = [];
+        const stripe = self.stripeOf(blob);
+        if (stripe !== undefined) {
+            owners = [self.pieceOwner(stripe, self.lifecycle.active)];
+        } else {
+            owners = self.ownersAvoiding(blob, self.lifecycle.active, avoided);
+        }
+        if (owners.includes(self.transport().local.backend.node)) { throw "trim of an owned copy"; }
+        const dropped = self.dropCopy(blob);
+        let out = b"";
+        Codec.writeFlag(out, dropped);
+        return out;
+    }
+    if (method === "inspect") {
+        if (request.peer === 0) { throw "inspection requires peer authority"; }
+        const blob = r.identity();
+        const generation = r.int64();
+        if (r.bad || !r.done() || generation !== self.lifecycle.generation || !self.retains(blob)) {
+            throw "inspection lacks committed retained root or generation";
+        }
+        const receipt = self.transport().local.inspect(blob, generation);
+        let out = b"";
+        Store.writeReceipt(out, receipt);
+        return out;
+    }
+    if (method === REPAIR) {
+        if (request.peer === 0) { throw "repair requires peer authority"; }
+        const blob = r.identity();
+        const generation = r.int64();
+        const data = r.blobWithin(Store.MAX_CHUNK);
+        if (r.bad || !r.done() || generation !== self.lifecycle.generation || !self.retains(blob)) {
+            throw "repair lacks committed retained root or generation";
+        }
+        const receipt = self.transport().local.repair(blob, data, generation);
+        let out = b"";
+        Store.writeReceipt(out, receipt);
+        return out;
+    }
+    if (method === COLLECT) {
+        if (request.peer === 0) { throw "collection requires peer authority"; }
+        const term = r.int64();
+        const cut = r.int64();
+        const generation = r.int64();
+        const after = r.textWithin(64);
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid peer collection request"; }
+        return encodeMaintenance(self.collectLocal(term, cut, generation, after, count));
+    }
+    if (method === NODE_STATUS) {
+        if (request.data.length !== 0) { throw "invalid status request"; }
+        return statusBytes(self);
+    }
+    if (method === "upload") {
+        if (request.uid !== 0) { throw "raw staged upload requires tenant administrator"; }
+        const data = r.blobWithin(Store.MAX_CHUNK);
+        if (r.bad || !r.done()) { throw "invalid staged upload request"; }
+        return uploadResponse(self.upload(request.tenant, data));
+    }
+    if (method === CHANGES) {
+        const after = r.int64();
+        const raw = r.sessionToken();
+        if (r.bad || !r.done()) { throw "invalid changes request"; }
+        const binding = principalSession(request, raw, request.uid, request.gid);
+        return changesAfter(Memory.load(self.transport().changes), after, binding.session, self.fs);
+    }
+    if (mutating(method)) {
+        let batch: Vec<FsRequest> = [];
+        if (method === MUTATE_BATCH) {
+            const count = r.count64(4);
+            if (r.bad || count < 1 || count > MAX_BATCH_COMMANDS) { throw "invalid mutation batch"; }
+            for (const i of range(0, count)) {
+                let one = request;
+                one.data = r.blob();
+                if (r.bad) { throw "invalid mutation batch"; }
+                batch.push(self.fsRequest(one, undefined));
+            }
+            if (!r.done()) { throw "invalid mutation batch"; }
+        } else { batch.push(self.fsRequest(request, known)); }
+        const own = batch.length;
+        // Group commit: the single mutations that queued while the last commit synced join this one.
+        let joined: Vec<Pending> = []; let rest: Vec<Pending> = [];
+        for (const queued of self.pending) {
+            // A client of a site sends its writes in a NEAR envelope: they join as well, and count for its site.
+            let waiting = queued;
+            const envelope = nearOf(queued.request);
+            if (envelope !== undefined) { waiting.request = envelope.request; }
+            if (waiting.request.method === "mutate" && batch.length < own + MAX_PENDING_REQUESTS) {
+                if (envelope !== undefined) { self.noteSite(envelope.site); }
+                try {
+                    const admitted = self.fsRequest(waiting.request, waiting.known);
+                    batch.push(admitted);
+                    joined.push(waiting);
+                } catch (error) {
+                    waiting.reply.deliver(failure(error));
+                }
+            } else {
+                rest.push(queued);
+            }
+        }
+        // The receipts of the replies digest the same resolved commands (resolveStored): their bytes are hashed once.
+        self.pending = rest;
+        let commands: Vec<FS.Command> = [];
+        for (const admitted of batch) { commands.push(admitted.command); }
+        commands = resolveStored(self.fs.policy.tenant, commands);
+        for (const i of range(0, batch.length)) {
+            let admitted = batch[i];
+            admitted.command = commands[i];
+            batch[i] = admitted;
+        }
+        const outcomes = self.mutateMany(commands);
+        for (const i of range(0, batch.length)) { self.noteRecalls(batch[i].command, outcomes[i]); }
+        for (const i of range(0, joined.length)) {
+            const settled = outcomes[own + i];
+            if (settled.failed !== undefined) { joined[i].reply.deliver(failure(settled.failed!)); } else {
+                joined[i].reply.deliver(success(self.mutationBytes(joined[i].request, batch[own + i], settled.done!)));
+            }
+        }
+        if (method !== MUTATE_BATCH) {
+            if (outcomes[0].failed !== undefined) { throw outcomes[0].failed!; }
+            return self.mutationBytes(request, batch[0], outcomes[0].done!);
+        }
+        let out = b""; Codec.writeInt(out, own);
+        for (const i of range(0, own)) {
+            const settled = outcomes[i];
+            if (settled.failed !== undefined) {
+                Codec.writeFlag(out, false);
+                Codec.writeText(out, settled.failed!);
+            } else {
+                Codec.writeFlag(out, true);
+                Codec.writeBlob(out, self.mutationBytes(request, batch[i], settled.done!));
+            }
+        }
+        return out;
+    }
+    if (method === "changeAuthorization") {
+        const revision = self.changeAuthorization(principal, Access.decodeChange(request.data));
+        let out = b"";
+        Codec.writeInt(out, revision);
+        return out;
+    }
+    if (method === "changeKey") { return self.changeKey(principal, Access.decodeKeyChange(request.data)); }
+    if (method === "retained") {
+        const after = r.textWithin(64);
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid retained page request"; }
+        const page = self.retained(after, count);
+        let out = b"";
+        Codec.writeInt(out, page.roots);
+        Codec.writeInt(out, page.bytes);
+        Codec.writeInt(out, page.copies);
+        Codec.writeText(out, page.next);
+        return out;
+    }
+    if (method === "uploadObject") {
+        self.barrier();
+        const bucket = r.textWithin(MAX_BUCKET_BYTES);
+        const key = r.textWithin(MAX_OBJECT_KEY_BYTES);
+        const data = r.blobWithin(Store.MAX_CHUNK);
+        if (r.bad || !r.done() || !Object.authorized(self.objects, request.tenant, bucket)) {
+            throw "invalid scoped object upload";
+        }
+        Access.authorizeAll(
+            Memory.load(self.authorization),
+            principal,
+            Object.stageIntents(self.objects, request.tenant, bucket, key)
+        );
+        const receipts = self.upload(request.tenant, data);
+        let out = b"";
+        Codec.writeInt(out, receipts.length);
+        for (const receipt of receipts) { Store.writeReceipt(out, receipt); }
+        return out;
+    }
+    if (method === "mutateObject") {
+        const id = r.textWithin(MAX_OPERATION_BYTES);
+        const payload = r.blobWithin(Object.MAX_SNAPSHOT);
+        if (r.bad || !r.done()) { throw "invalid object mutation request"; }
+        const outcome = self.mutateObject(principal, id, payload);
+        let out = b"";
+        Object.writeOutcome(out, outcome);
+        return out;
+    }
+    if (method === SCRUB) {
+        if (request.uid !== 0) { throw "maintenance requires tenant administrator"; }
+        const after = r.textWithin(64);
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid scrub request"; }
+        return encodeMaintenance(self.scrub(after, count));
+    }
+    if (method === GC_PREPARE || method === BACKUP_PREPARE) {
+        if (request.uid !== 0 || (method === GC_PREPARE && !gcAdmission())) {
+            throw "root preparation requires admitted tenant administrator";
+        }
+        const id = r.textWithin(BACKUP_ID_BYTES);
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid root preparation request"; }
+        if (method === GC_PREPARE) { return encodePreparation(self.prepareGC(id, count)); }
+        return encodePreparation(self.prepareBackup(id, count));
+    }
+    if (method === CAPTURE_CANCEL) {
+        if (request.uid !== 0 || request.data.length !== 0) {
+            throw "capture cancellation requires tenant administrator";
+        }
+        let out = b"";
+        Codec.writeInt(out, self.mutateLifecycle({ kind: "captureDrop" }));
+        return out;
+    }
+    if (method === GC_BEGIN) {
+        if (request.uid !== 0 || request.data.length !== 0 || !gcAdmission()) {
+            throw "GC requires explicit exclusive catalog or registered external-root admission";
+        }
+        let out = b"";
+        Codec.writeInt(out, self.beginGC());
+        return out;
+    }
+    if (method === GC_COLLECT) {
+        if (request.uid !== 0) { throw "maintenance requires tenant administrator"; }
+        const node = r.int64();
+        const after = r.textWithin(64);
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid collection request"; }
+        return encodeMaintenance(self.collect(node, after, count));
+    }
+    if (method === PIN || method === UNPIN) {
+        if (request.uid !== 0 || self.lifecycle.target.length > 0) {
+            throw "retained-root control requires stable tenant administrator authority";
+        }
+        self.barrier();
+        const command = Lifecycle.decode(request.data);
+        if (command.kind !== "pin" && command.kind !== "release") {
+            throw "invalid retained-root control";
+        }
+        switch (command.kind) {
+            case "pin": {
+                const id = command.id; const profile = command.profile;
+                if (profile !== 1 || Lifecycle.reservedPin(id) || Access.scopedPin(id)) {
+                    throw "invalid external retained-root profile";
+                } break;
+            }
+            case "release": {
+                const id = command.id;
+                if (id.startsWith("stage:") || Access.scopedPin(id)) {
+                    throw "staged roots require reclamation fence";
+                }
+                if (id.startsWith(Lifecycle.STRIPE_PREFIX)) {
+                    throw "a stripe pin leaves only with its stripe";
+                } break;
+            }
+            case "fence": { break; }
+            case "plan": { break; }
+            case "progress": { break; }
+            case "finish": { break; }
+            case "recovered": { break; }
+            case "cancel": { break; }
+            case "captureBegin": { break; }
+            case "capturePage": { break; }
+            case "capturePurge": { break; }
+            case "captureFinish": { break; }
+            case "captureDrop": { break; }
+        }
+        let out = b"";
+        Codec.writeInt(out, self.mutateLifecycle(command));
+        return out;
+    }
+    if (method === MEMBERSHIP_CANCEL) {
+        if (
+            request.uid !== 0
+                || request.data.length !== 0
+                || self.raft.joint.length !== 0
+                || !self.raft.voters.sameItems(self.lifecycle.active)
+        ) {
+            throw "topology can cancel only before joint authority changes";
+        }
+        let out = b"";
+        Codec.writeInt(out, self.mutateLifecycle({ kind: "cancel" }));
+        return out;
+    }
+    if (method === MEMBERSHIP) {
+        if (request.uid !== 0) { throw "topology requires tenant administrator"; }
+        const endpoints = Protocol.endpoints(r.textWithin(Protocol.MAX_NODES_TEXT));
+        const target = r.ints(32);
+        if (r.bad) { throw "topology voter admission"; }
+        const batch = r.int64();
+        if (r.bad || !r.done()) { throw "invalid topology request"; }
+        const result = self.membership(endpoints, target, batch);
+        let out = b"";
+        Codec.writeInt(out, result.cut);
+        Codec.writeInt(out, result.migrated);
+        Codec.writeInt(out, result.total);
+        if (result.done) { out.push(1u); } else { out.push(0u); }
+        return out;
+    }
+    if (method === BACKUP) {
+        if (request.uid !== 0) { throw "backup requires tenant administrator"; }
+        const id = r.text();
+        const budget = r.int64();
+        if (r.bad || !r.done()) { throw "invalid backup request"; }
+        return self.backup(id, budget);
+    }
+    if (method === "checkpoint") {
+        if (request.uid !== 0 || request.data.length !== 0) {
+            throw "checkpoint requires tenant administrator";
+        }
+        self.barrier();
+        const image = self.checkpoint();
+        let out = b"";
+        Codec.writeInt(out, image.index);
+        return out;
+    }
+    return undefined;
+}
+/** A read or session request, after the barrier of a read that is not NEAR. */
+function Volume.servedRequest(
+    self: mut Volume, request: Protocol.Request, principal: Access.Principal, near: bool
+): bytes throws string {
+    const method = request.method;
+    let r = Codec.reader(request.data);
+    // A client's large write: the leader names the generation and the owners of the blob, with no commit; the client sends
+    // the bytes to the owners (putFile), whose fresh markers keep them from collection until the commit.
+    if (method === "placeFile") {
+        const token = self.authorizedToken(request, r);
+        const handle = r.int64();
+        const blob = r.identity();
+        if (r.bad || !r.done()) { throw "invalid file placement request"; }
+        if (self.raft.role !== 2) { throw "not the current range leader"; }
+        FS.writeAdmission(self.fs, token, handle).mapErr(code => string(code));
+        if (blob.tenant !== self.fs.policy.tenant || !Store.valid(blob)) {
+            throw "invalid upload policy identity";
+        }
+        if (Lifecycle.pausesPublications(self.lifecycle)) { throw PUBLICATION_PAUSED; }
+        const ids = self.ownerIds(blob);
+        let out = b"";
+        Codec.writeInt(out, self.lifecycle.generation);
+        Codec.writeInts(out, ids);
+        return out;
+    }
+    if (method === "uploadFile") {
+        const token = self.authorizedToken(request, r);
+        const handle = r.int64();
+        const data = r.blobWithin(Store.MAX_CHUNK);
+        if (r.bad || !r.done()) { throw "invalid file upload request"; }
+        FS.writeAdmission(self.fs, token, handle).mapErr(code => string(code));
+        return uploadResponse(self.upload(request.tenant, data));
+    }
+    if (method === SESSION_OFFER) {
+        if (request.data.length !== 0) { throw "invalid issued session offer"; }
+        const offer = FS.offerSession(self.fs).mapErr(code => string(code));
+        let out = b"";
+        Codec.writeText(out, offer.history);
+        Codec.writeInt(out, offer.incarnation);
+        return out;
+    }
+    if (method === "sessionPage") {
+        const after = r.blobWithin(132);
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid session selection"; }
+        const page = FS.sessionPage(self.fs, after, count, Store.MAX_CHUNK - 1024, request.uid)
+            .mapErr(code => string(code));
+        let out = b"";
+        Codec.writeBlob(out, page.next);
+        Codec.writeInt(out, page.rows.length);
+        for (const session of page.rows) { FS.writeSession(out, session); }
+        return out;
+    }
+    if (method === SESSION_STATUS) {
+        const raw = r.sessionToken();
+        if (r.bad || !r.done()) { throw "invalid session status"; }
+        const binding = principalSession(request, raw, request.uid, request.gid);
+        let session = FS.sessionStatus(self.fs, binding, request.uid, request.gid).mapErr(code => string(code));
+        session.token = raw;
+        let out = b"";
+        FS.writeSession(out, session);
+        Codec.writeInt(out, FS.requestCeiling(self.fs, binding).mapErr(code => string(code)));
+        return out;
+    }
+    if (method === SESSION_RECEIPT || method === LOCK_STATUS) {
+        const raw = r.sessionToken();
+        const sequence = r.int64();
+        if (r.bad || !r.done()) { throw "invalid numeric request status"; }
+        const binding = principalSession(request, raw, request.uid, request.gid);
+        const receipt = method === LOCK_STATUS
+            ? FS.lockStatus(self.fs, binding, sequence, request.uid, request.gid).mapErr(code => string(code))
+            : FS.receipt(self.fs, binding, sequence, request.uid, request.gid).mapErr(code => string(code));
+        let out = b"";
+        writeMutation(out, { receipt, observed: Journal.boundary(self.fs.history, self.applied), inode: undefined });
+        return out;
+    }
+    if (method === SESSION_RESUMED) {
+        if (request.uid !== 0) { throw "historical resume mapping requires administrator"; }
+        const source = r.sessionToken();
+        if (r.bad || !r.done()) { throw "invalid historical source selection"; }
+        const resumed = FS.resumedSession(self.fs, source, 0).mapErr(code => string(code));
+        let out = b"";
+        FS.writeToken(out, resumed.token);
+        Codec.writeInt(out, resumed.handles.length);
+        for (const pair of resumed.handles) { Codec.writeInt(out, pair.source); Codec.writeInt(out, pair.target); }
+        return out;
+    }
+    let filesToken: FS.SessionToken | undefined = undefined;
+    if (
+        method === SESSION_AUTH
+            || method === "lookup"
+            || method === "stat"
+            || method === "fstat"
+            || method === "getxattr"
+            || method === "listxattr"
+            || method === "getlock"
+            || method === "list"
+            || method === "read"
+            || method === "readInode"
+            || method === READ_PLAN
+            || method === READ_INODE_PLAN
+    ) {
+        filesToken = self.authorizedToken(request, r);
+    }
+    if (method === SESSION_AUTH) {
+        if (r.bad || !r.done()) { throw "invalid session authorization"; }
+        return utf8(Journal.cursor(Journal.boundary(self.fs.history, self.applied)));
+    }
+    // No data: the volume's bytes. An inode: those of its quota root (FS.quotaOf), what statfs in that directory shows.
+    if (method === CAPACITY) {
+        let quota: FS.Quota = { root: 0, limit: self.fs.limits.logicalBytes, charged: self.fs.charged };
+        if (request.data.length !== 0) {
+            const id = r.int64(); if (r.bad || !r.done()) { throw "invalid capacity request"; }
+            quota = FS.quotaOf(self.fs, id);
+        }
+        let out = b"";
+        Codec.writeInt(out, quota.limit); Codec.writeInt(out, quota.charged);
+        Codec.writeInt(out, self.fs.limits.inodes); Codec.writeInt(out, self.fs.inodes.length);
+        return out;
+    }
+    if (method === STATUS) {
+        if (request.data.length !== 0) { throw "invalid status request"; }
+        return statusBytes(self);
+    }
+    if (method === "topology") {
+        if (request.data.length !== 0) { throw "invalid topology lookup"; }
+        return utf8(Lifecycle.describe(self.lifecycle.endpoints));
+    }
+    if (method === "objectState") {
+        if (request.uid !== 0 || request.data.length !== 0) {
+            throw "object control requires tenant administrator";
+        }
+        return objectResponse(self.objects);
+    }
+    if (method === "authorization") {
+        if (request.uid !== 0 || request.data.length !== 0) {
+            throw "authorization management requires tenant administrator";
+        }
+        return Access.encodeAuthorization(Memory.load(self.authorization));
+    }
+    if (method === "reclaimObjectReaders") {
+        const revision = r.int64();
+        const after = r.textWithin(128);
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid scoped reader reclamation request"; }
+        const page = self.reclaimObjectReaders(principal, revision, after, count);
+        let out = b"";
+        Codec.writeInt(out, page.revision);
+        Codec.writeInt(out, page.examined);
+        Codec.writeInt(out, page.released);
+        Codec.writeText(out, page.next);
+        return out;
+    }
+    if (method === OBJECT_VIEW || method === PIN_OBJECT) {
+        const bucket = r.textWithin(MAX_BUCKET_BYTES);
+        const key = r.textWithin(MAX_OBJECT_KEY_BYTES);
+        let version = r.int64();
+        const id = r.textWithin(MAX_OPERATION_BYTES);
+        let actions = Access.READ;
+        if (method === OBJECT_VIEW) { actions = r.int64(); }
+        if (r.bad || !r.done()) { throw "invalid scoped object view request"; }
+        if (method === OBJECT_VIEW) {
+            if (id.byteLength > MAX_UPLOAD_ID_BYTES) { throw "invalid upload identity"; }
+            const intents = Object.viewIntents(bucket, key, actions);
+            Access.authorizeAll(Memory.load(self.authorization), principal, intents);
+            return
+            objectResponse(Object.projectForIntent(self.objects, bucket, key, version, id, actions))
+            ;
+        }
+        if (self.lifecycle.target.length > 0 || id.byteLength === 0) {
+            throw "invalid object pin authority";
+        }
+        let roots: Vec<Store.Identity> = [];
+        let projected: Object.State | undefined = undefined;
+        let intent: Access.Intent = { actions: Access.READ, bucket, key };
+        if (version === 0) { version = Object.version(self.objects, bucket, key); }
+        Access.authorize(Memory.load(self.authorization), principal, intent);
+        const selected = Object.getVersion(self.objects, request.tenant, bucket, key, version);
+        roots = selected.entry.chunks;
+        projected = Object.project(self.objects, bucket, key, version, "");
+        const token = Access.makeCapability(
+            self.transport().local.key, request.tenant, principal, intent, Memory.load(self.authorization).revision, id
+        );
+        const capability = Access.capability(self.transport().local.key, request.tenant, principal, token);
+        self.mutateLifecycle({ kind: "pin", id: capability.pin, profile: Lifecycle.READER_PIN, roots });
+        let out = b"";
+        Codec.writeBlob(out, token);
+        Codec.writeBlob(out, objectResponse(projected!));
+        return out;
+    }
+    if (method === "pinUpload") {
+        const bucket = r.textWithin(MAX_BUCKET_BYTES);
+        const key = r.textWithin(MAX_OBJECT_KEY_BYTES);
+        const uploadId = r.textWithin(MAX_UPLOAD_ID_BYTES);
+        const nonce = r.textWithin(MAX_OPERATION_BYTES);
+        if (r.bad || !r.done() || self.lifecycle.target.length > 0) { throw "invalid scoped upload pin"; }
+        const intent: Access.Intent = { actions: Access.READ | Access.WRITE, bucket, key };
+        Access.authorize(Memory.load(self.authorization), principal, intent);
+        const upload = Object.upload(self.objects, request.tenant, bucket, key, uploadId);
+        let roots: Vec<Store.Identity> = [];
+        let parts = upload.parts.cursor();
+        while (true) {
+            const row = parts.next();
+            if (row === undefined) { break; }
+            for (const blob of row.entry.chunks) { roots.push(blob); }
+        }
+        const projected = Object.project(self.objects, bucket, key, 0, uploadId);
+        const token = Access.makeCapability(
+            self.transport().local.key,
+            request.tenant,
+            principal,
+            intent,
+            Memory.load(self.authorization).revision,
+            nonce
+        );
+        const capability = Access.capability(self.transport().local.key, request.tenant, principal, token);
+        self.mutateLifecycle({ kind: "pin", id: capability.pin, profile: Lifecycle.READER_PIN, roots });
+        let out = b"";
+        Codec.writeBlob(out, token);
+        Codec.writeBlob(out, objectResponse(projected));
+        return out;
+    }
+    if (method === OBJECT_PAGE) {
+        const q = Object.decodeQuery(request.data);
+        if (q.kind === "buckets") {
+            const authority = Memory.load(self.authorization);
+            return Object.encodePage(Object.bucketPage(self.objects, request.tenant, q, bucket => {
+                const allowed = Access.Intent(Access.LIST, bucket, "");
+                try { Access.authorize(authority, principal, allowed); return true; } catch { return false; }
+            }));
+        }
+        Access.authorizeAll(Memory.load(self.authorization), principal, Object.queryIntents(q));
+        return Object.encodePage(Object.queryPage(self.objects, request.tenant, q));
+    }
+    if (method === "objectResult") {
+        const id = r.textWithin(MAX_OPERATION_BYTES);
+        if (r.bad || !r.done() || id.byteLength === 0) { throw "invalid object outcome lookup"; }
+        let out = b"\u0000";
+        const row = self.objectOperations.get(operationKey(principal, id));
+        if (row !== undefined) {
+            const op = row;
+            if (objectOperationExpired(op.requestTime, sys.time())) { throw "RequestExpired"; }
+            Access.authorizeAll(Memory.load(self.authorization), principal, op.intents);
+            out = b"\u0001";
+            Object.writeOutcome(out, op.outcome);
+        }
+        return out;
+    }
+    if (method === "fetchPinned" || method === "releaseObject") {
+        const token = r.blobWithin(4096);
+        const capability = Access.capability(self.transport().local.key, request.tenant, principal, token);
+        if (method === "releaseObject") {
+            if (r.bad || !r.done()) { throw "invalid scoped pin release"; }
+            let out = b"";
+            Codec.writeInt(out, self.mutateLifecycle({ kind: "release", id: capability.pin }));
+            return out;
+        }
+        const blob = r.identity();
+        if (r.bad || !r.done()) { throw "invalid scoped immutable request"; }
+        const authority = Memory.load(self.authorization);
+        if (capability.revision !== authority.revision) { throw "AccessDenied"; }
+        Access.authorize(authority, principal, capability.intent);
+        const pinned = self.lifecycle.pins.get(utf8(capability.pin));
+        if (
+            pinned === undefined
+                || pinned.kind !== Lifecycle.READER_PIN
+                || !Lifecycle.rootsContain(pinned.roots, blob)
+        ) {
+            throw "scoped immutable identity is not retained";
+        }
+        return self.fetch(blob);
+    }
+
+    if (method === "lookup") {
+        const parent = r.int64();
+        const name = r.text();
+        if (r.bad || !r.done()) { throw "invalid lookup request"; }
+        self.nearUndelegated(near, parent, filesToken!);
+        return inodeBytes(FS.lookup(self.fs, parent, name, request.uid, request.gid).mapErr(code => string(code)));
+    }
+    if (method === "stat") {
+        const id = r.int64();
+        if (r.bad || !r.done()) { throw "invalid stat request"; }
+        return inodeBytes(FS.stat(self.fs, id).mapErr(code => string(code)));
+    }
+    if (method === "fstat") {
+        const handle = r.int64();
+        if (r.bad || !r.done()) { throw "invalid fstat request"; }
+        return inodeBytes(FS.openedInode(self.fs, filesToken!, handle).mapErr(code => string(code)));
+    }
+    if (method === "getxattr") {
+        const id = r.int64();
+        const name = r.text();
+        if (r.bad || !r.done()) { throw "invalid getxattr request"; }
+        return FS.getxattr(self.fs, id, name, request.uid, request.gid).mapErr(code => string(code));
+    }
+    if (method === "listxattr") {
+        const id = r.int64();
+        if (r.bad || !r.done()) { throw "invalid listxattr request"; }
+        const names = FS.listxattr(self.fs, id, request.uid, request.gid).mapErr(code => string(code));
+        let out = b"";
+        Codec.writeInt(out, names.length);
+        for (const name of names) { Codec.writeText(out, name); }
+        return out;
+    }
+    if (method === "getlock") {
+        const handle = r.int64();
+        const owner = r.int64();
+        const profile = r.text();
+        const start = r.int64();
+        const length = r.int64();
+        const exclusive = r.flag();
+        if (r.bad || !r.done()) { throw "invalid getlock request"; }
+        const lock = FS.getlock(
+            self.fs, filesToken!, handle, owner, profile, start, length, exclusive
+        ).mapErr(code => string(code));
+        if (lock === undefined) { return b"\u0000"; }
+        let out = b"\u0001";
+        Codec.writeInt(out, lock.inode);
+        Codec.writeText(out, lock.session);
+        Codec.writeInt(out, lock.owner);
+        Codec.writeText(out, lock.profile);
+        Codec.writeInt(out, lock.pid);
+        Codec.writeInt(out, lock.start);
+        Codec.writeInt(out, lock.end);
+        if (lock.exclusive) { out.push(1u); } else { out.push(0u); }
+        return out;
+    }
+    if (method === "list") {
+        const parent = r.int64();
+        const revision = r.int64();
+        const after = r.textWithin(255);
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid listing request"; }
+        self.nearUndelegated(near, parent, filesToken!);
+        const listing = FS.list(
+            self.fs, parent, revision, after, count, request.uid, request.gid
+        ).mapErr(code => string(code));
+        let body = b"";
+        let next = listing.next;
+        let written: i64 = 0;
+        for (const e of listing.entries) {
+            if (body.length >= LIST_REPLY_BYTES) { next = listing.entries[written - 1].name; break; }
+            Codec.writeInt(body, e.parent);
+            Codec.writeText(body, e.name);
+            Codec.writeInt(body, e.inode);
+            FS.writeInode(body, listing.inodes[written]);
+            written += 1;
+        }
+        let out = b"";
+        Codec.writeInt(out, listing.revision);
+        Codec.writeText(out, next);
+        Codec.writeInt(out, written);
+        return out + body;
+    }
+    // "read" names an open handle; "readInode" names the file of a mount's read-only open, which has no handle (FS.readInode).
+    // The reply ends with one byte, 1 when the read should change the access time (FS.accessStale): a mount needs no second call.
+    if (method === "read" || method === "readInode" || method === READ_PLAN || method === READ_INODE_PLAN) {
+        const target = r.int64();
+        const offset = r.int64();
+        const count = r.int64();
+        if (r.bad || !r.done()) { throw "invalid read request"; }
+        const token = filesToken!;
+        let found: Option<FS.Inode> = undefined; let fsFault: Option<i64> = undefined;
+        try {
+            if (method === "read" || method === READ_PLAN) { found = FS.readableHandle(self.fs, token, target); }
+            else { found = FS.readableInode(self.fs, token, target, request.uid, request.gid); }
+        } catch (code) { fsFault = code; }
+        if (fsFault !== undefined) { throw `${fsFault}`; }
+        const inode = found!;
+        {
+                let stale = 0u; if (FS.accessStale(inode, sys.time() * NS_PER_MS)) { stale = 1u; }
+                // A file in a tier file: the node reads it there (Store.Local.tierRead), off this actor when planned.
+                if (inode.tier > 0) {
+                    // A tier file is on the leader's disk.
+                    if (near) { throw NEAR_MISS; }
+                    if (offset < 0 || count < 0 || count > Store.MAX_CHUNK) { throw `${FS.EINVAL}`; }
+                    let length: i64 = 0;
+                    if (offset < inode.size) { length = inode.size - offset; if (length > count) { length = count; } }
+                    if (method === READ_PLAN || method === READ_INODE_PLAN) {
+                        let plan = b"";
+                        plan.push(stale);
+                        Codec.writeInt(plan, 1);
+                        plan.push(3u);
+                        Codec.writeInt(plan, inode.id);
+                        Codec.writeInt(plan, offset);
+                        Codec.writeInt(plan, length);
+                        Codec.writeInt(plan, inode.size);
+                        return plan;
+                    }
+                    try {
+                        const data = self.transport().local.tierRead(inode.id, offset, length, inode.size);
+                        let out = data;
+                        out.push(stale);
+                        return out;
+                    } catch {
+                        throw `${FS.EIO}`;
+                    }
+                }
+                const pieces = FS.readPieces(self.fs, inode, offset, count).mapErr(code => string(code));
+                if (method === READ_PLAN || method === READ_INODE_PLAN) { return self.planRead(pieces, stale); }
+                const volume = self;
+                let out = b"";
+                for (const piece of pieces) {
+                    try {
+                        const data = Store.readPiece(piece, (blob, start, length): bytes throws string => {
+                            return volume.fetchRange(blob, start, length);
+                        }); out += data;
+                    } catch { throw `${FS.EIO}`; }
+                }
+                out.push(stale); return out;
+        }
+    }
+    throw "unsupported storage method";
+}
+function inodeBytes(inode: FS.Inode): bytes { let out = b""; FS.writeInode(out, inode); return out; }
+/** Takes the messages already in the mailbox, without waiting. Requests join the pending queue, so a mutation commits
+ * with those queued behind it: a sole voter receives no messages during its commit (it has no replication round), so
+ * before this each of its commands had its own log sync. A probe task receives while this task yields; a probe that
+ * still waits then is cancelled. A tick runs once at the end. */
+export function Volume.gather(self: mut Volume): bool throws string {
+    let ticked = false;
+    while (self.pending.length<MAX_PENDING_REQUESTS) {
+        // An empty mailbox gets one turn of the other tasks, so that requests on their way join this batch.
+        let taken = Task.tryReceive(self.mailbox);
+        if (taken === undefined) { Task.pause(); taken = Task.tryReceive(self.mailbox); }
+        if (taken === undefined) { break; }
+        match (taken!) {
+            Message.tick() => { ticked = true; }
+            Message.incoming(request, reply, known) => { self.pending.push(Pending(request, reply, known)); }
+            Message.outgoing(serial, result) => { self.peerDone(serial, result); }
+        }
+    }
+    if (ticked) { self.tick(); } return true;
+}
+/** A follower acknowledges an append of new entries as soon as its log is durable, and applies the commits it
+ * learned after the reply: its apply is not on the leader's commit path. A commit-only append (a barrier)
+ * is applied before the reply, so a barrier still proves that the acknowledging followers applied. A failed apply stops
+ * the range (reopen required), as an uncertain sync does. */
+export function Volume.settle(self: mut Volume): void {
+    if (self.raft.role === 2 || self.raft.stopped || self.applied >= self.raft.commit) { return; }
+    try { self.applyCommitted(); } catch (error) {
+        console.log(`storage range apply failed: ${error}`);
+        self.raft.stopped = true;
+        return;
+    }
+    try { self.compactLog(); } catch (error) {
+        console.log(`storage range checkpoint failed: ${error}`);
+        self.raft.stopped = true;
+    }
+}
+/** The answer to REQUEST. */
+export function Volume.handle(self: mut Volume, request: Protocol.Request): Protocol.Response {
+    return self.handleKnown(request, undefined);
+}
+/** The answer to REQUEST, whose stored write's bytes have the identity KNOWN when it is some (Volume.arriving). */
+export function Volume.handleKnown(
+    self: mut Volume, request: Protocol.Request, known: Option<Store.Identity>
+): Protocol.Response {
+    let actual = request; let near = false;
+    const envelope = nearOf(request);
+    if (envelope !== undefined) {
+        actual = envelope.request;
+        if (self.raft.role === 2) { if (mutating(actual.method)) { self.noteSite(envelope.site); } }
+        else if (nearReadable(actual.method)) {
+            if (!self.nearFresh(envelope.floor)) { return failure(NEAR_MISS); }
+            near = true;
+        }
+    }
+    try {
+        const data = self.handleRequest(actual, known, near);
+        return success(data);
+    } catch (error) {
+        return failure(error);
+    }
+}
+/** This node can answer a near read of a client whose floor is FLOOR (NEAR). */
+function Volume.nearFresh(self: Volume, floor: i64): bool {
+    const heard = self.transport().heard;
+    return self.fs.ready
+        && self.lifecycle.restoreRoots.length === 0
+        && self.applied >= floor
+        && heard > 0
+        && Task.now() - heard<NEAR_LAG_MS;
+}
+/** A near read of a folder that another session holds goes to the leader, which recalls it (Volume.undelegated). */
+function Volume.nearUndelegated(self: Volume, near: bool, id: i64, token: FS.SessionToken): bool throws string {
+    if (near && FS.delegatedElsewhere(self.fs, id, token.session)) { throw NEAR_MISS; }
+    return self.undelegated(id, token);
+}
+export function Volume.siteOf(self: Volume, id: i64): string {
+    for (const endpoint of self.lifecycle.endpoints) { if (endpoint.id === id) { return endpoint.backend.site; } }
+    return "";
+}
+/** The leader counts a write of a client of SITE (Locality). */
+function Volume.noteSite(self: Volume, site: string): void {
+    if (self.raft.role !== 2 || site.byteLength === 0) { return; }
+    const now = Task.now();
+    const cell = self.transport().locality;
+    let l = Memory.load(cell);
+    if (l.term !== self.raft.term) { l = new Locality(); l.term = self.raft.term; l.since = now; l.window = now; }
+    let n = l.writes.get(site) ?? 0;
+    if (n > 0 || l.writes.size() < COUNTED_SITES) { l.writes.set(site, n + 1); }
+    Memory.store(cell, l);
+}
+/** At the end of each window the leader hands the range toward the site whose clients wrote most (Placement.homeSite),
+ * once it led HOME_STAY_MS: to a voter there that holds the whole log (Volume.handOver); else a node there becomes a
+ * voter in place of a voter of another site (Volume.membership, one page a tick). When this leader's site writes most
+ * but holds no majority of the voters, a node of it becomes a voter in the same way, so its writes commit in the site. */
+export function Volume.steerHome(self: mut Volume): bool throws string {
+    const now = Task.now(); const cell = self.transport().locality; let l = Memory.load(cell);
+    if (l.term !== self.raft.term) {
+        l = new Locality();
+        l.term = self.raft.term;
+        l.since = now;
+        l.window = now;
+        Memory.store(cell, l);
+        return false;
+    }
+    if (l.moving.length > 0) {
+        // Another change of the nodes (the topology command) owns the transition: this one stops.
+        if (self.lifecycle.target.length > 0 && !self.lifecycle.target.sameItems(l.moving)) {
+            l.moving = [];
+            Memory.store(cell, l);
+            return false;
+        }
+        const endpoints = self.lifecycle.endpoints;
+        try {
+            const step = self.membership(endpoints, l.moving, MIGRATION_PAGE);
+            if (step.done) { let after = Memory.load(cell); after.moving = []; Memory.store(cell, after); }
+        } catch (error) {
+            if (self.lifecycle.target.length === 0) {
+                let after = Memory.load(cell);
+                after.moving = [];
+                Memory.store(cell, after);
+            }
+            throw error;
+        }
+        return true;
+    }
+    if (now - l.window<HOME_WINDOW_MS) { return false; }
+    let counted: Vec<Placement.SiteWrites> = [];
+    for (const site of l.writes.keys()) { counted.push({ site, writes: l.writes.get(site)! }); }
+    l.window = now; l.writes = new Map<string, i64>(); Memory.store(cell, l);
+    if (now - l.since<HOME_STAY_MS) { return false; }
+    const found = Placement.homeSite(counted, "", HOME_MIN_WRITES);
+    if (found === undefined) { return false; }
+    const site = found;
+    if (site !== self.siteOf(self.raft.id)) {
+        for (const id of self.raft.voters) {
+            if (id !== self.raft.id && self.siteOf(id) === site && self.raft.caughtUp(id)) { return self.handOver(id); }
+        }
+    }
+    else {
+        let here: i64 = 0;
+        for (const id of self.raft.voters) { if (self.siteOf(id) === site) { here += 1; } }
+        if (here * 2 > self.raft.voters.length) { return false; }
+    }
+    const target = self.votersToward(site); if (target.length === 0) { return false; }
+    let next = Memory.load(cell); next.moving = target; Memory.store(cell, next); return true;
+}
+/** The voters with a node of SITE in place of a voter of the other site with the most voters (never this leader), or
+ * none when SITE has no other node or no voter can leave. Volume.membership checks the domains and the copies. */
+function Volume.votersToward(self: Volume, site: string): Vec<i64> {
+    let joining: i64 = -1;
+    for (const endpoint of self.lifecycle.endpoints) {
+        if (joining < 0 && endpoint.backend.site === site && !self.raft.voters.includes(endpoint.id)) {
+            joining = endpoint.id;
+        }
+    }
+    let none: Vec<i64> = []; if (joining < 0) { return none; }
+    let leaving: i64 = -1; let most: i64 = 0;
+    for (const id of self.raft.voters) {
+        const at = self.siteOf(id);
+        if (id === self.raft.id || at === site) { continue; }
+        let n: i64 = 0;
+        for (const other of self.raft.voters) { if (self.siteOf(other) === at) { n += 1; } }
+        if (n > most) { most = n; leaving = id; }
+    }
+    if (leaving < 0) { return none; }
+    let target: Vec<i64> = [];
+    for (const id of self.raft.voters) { if (id !== leaving) { target.push(id); } }
+    target.push(joining);
+    return target;
+}
+/** A leadership transfer to voter ID, which holds the whole log: this leader gives up its role, each other voter stops
+ * waiting out its lease (YIELDED), and ID campaigns at its next tick (LEAD), so it wins the next term. */
+export function Volume.handOver(self: mut Volume, id: i64): bool throws string {
+    const term = self.raft.term;
+    self.raft.yieldLeadership();
+    self.contact = Task.now();
+    let data = b"";
+    Codec.writeInt(data, term);
+    for (const endpoint of self.lifecycle.endpoints) {
+        if (endpoint.id !== self.raft.id && endpoint.id !== id && self.raft.member(endpoint.id)) {
+            try { self.peerCall(endpoint, YIELDED, data); } catch {}
+        }
+    }
+    for (const endpoint of self.lifecycle.endpoints) {
+        if (endpoint.id === id) { self.peerCall(endpoint, LEAD, data); }
+    }
+    return true;
+}

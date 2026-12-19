@@ -1,0 +1,329 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/tile/launch: a program compiled and launched on a GPU.
+import {Kernel, hasMma, sharedLimit} from "@vok/hw/kernel";
+import {Gpu} from "@vok/hw/gpu";
+import {unsigned} from "vok/text";
+import * as Memory from "vok/memory";
+import * as Kept from "vok/kept";
+import {Tensor, bytesOf, elements, placed, zeros} from "../tensor/storage.vok";
+import {L_BLK, L_MMA, L_UNI, NAT_FREE, NAT_INDEX, Plan, analyze, chooseWarps, fuse, operandsOf} from "./analysis.vok";
+import {lowerKernel} from "./codegen.vok";
+import * as TensorGpu from "../tensor/gpu.vok";
+import * as Math from "vok/math";
+import {cpuRun, programs} from "./cpu.vok";
+import {Unit, unitOf} from "./unit.vok";
+import {ABI, CHOOSE, Schedule, BF16, F16, F32, F64, FP8, I32, I64, I8, U8, MASK, Parameter, Prog, Program, Tile, cdiv, dynamicAxis, gridParameters, shapeOwners, need, tile, trace} from "./ir.vok";
+
+// ---- Launch ---------------------------------------------------------------------------------
+/** Where a launch runs: none for host tensors, else the one GPU all its tensors are on. */
+function deviceOf(p: Prog, tensors: Vec<Tensor>): Option<Gpu> {
+    let found: Option<Gpu> = undefined; let host = false;
+    for (const a of p.args) {
+        if (a.scalar) {
+            need(tensors[a.binding].isHost() && tensors[a.binding].size() === 1, "a scalar Tile argument is one host value");
+            continue;
+        }
+        const g = tensors[a.binding].gpu();
+        if (g === undefined) { host = true; } else {
+            const f = found;
+            if (f === undefined) { found = g; } else { need(f.same(g), "the tensors of one launch are on one GPU"); }
+        }
+    }
+    need(
+        !(host && found !== undefined),
+        "the tensors of one launch are all on the host or all on one GPU: move them with on(gpu) or host()"
+    );
+    return found;
+}
+/** The program's identity for the kernel and tuning caches: a 64-bit hash of its nodes and its arguments' storage
+ * types, ranks, blocks and last axes (the row strides: constants of the kernel, so an address is a shift, not a 64-bit
+ * multiply, and the GPU's compiler can issue loads early); the other sizes are kernel arguments, so a product of a new row
+ * count reuses its kernel. A hash, not the text: every launch takes it,
+ * and building the text cost more than a small kernel runs. */
+function irKey(p: Prog): string {
+    let h = mixed(14695981039346656037u, ABI);
+    for (const n of p.nodes) {
+        const rows = n.shape.length > 0 ? n.shape[0] : 0; const cols = n.shape.length > 0 ? n.shape[1] : 0;
+        h = mixed(mixed(mixed(mixed(mixed(h, n.kind), n.op), rows), cols), n.dtype);
+        h = mixed(mixed(mixed(mixed(h, n.a), n.b), n.c), n.n);
+        h = (h ^ f64Bits(n.x)).wrappingMul(1099511628211u);
+        h = mixed(h, n.list.length); for (const x of n.list) { h = mixed(h, x); }
+    }
+    h = mixed(h, -1);
+    const owners = shapeOwners(p);
+    for (const i of range(0, p.args.length)) {
+        const a = p.args[i]; h = mixed(h, owners[i]);
+        h = mixed(h, a.scalar ? 1 : 0);
+        h = mixed(mixed(mixed(mixed(h, a.dtype), a.shape.length), a.out ? 1 : 0), a.block.length);
+        for (const b of a.block) { h = mixed(h, b); }
+        for (const axis of range(0, a.shape.length)) {
+            h = mixed(h, dynamicAxis(a.shape, axis) ? 0 : a.shape[axis]);
+        }
+    }
+    // Grid rank and schedule (stages, warps, swizzle, splitK) affect launch lowering and codegen.
+    h = mixed(mixed(mixed(mixed(mixed(mixed(h, p.grid.length), p.schedule.stages), p.schedule.warps),
+        p.schedule.swizzle ?? 0), p.schedule.splitK ?? 0), p.contract ? 1 : 0);
+    return `${p.nodes.length}:${h}`;
+}
+/** FNV-1a step of hash h with v (a plain function: a closure over h made every step a heap cell's read and write). */
+function mixed(h: u64, v: i64): u64 {
+    const bits = v >= 0 ? u64(v) : u64(-(v + 1)) | 9223372036854775808u;
+    return (h ^ bits).wrappingMul(1099511628211u);
+}
+type Launch = { kernel: u64; blocks: i64; threads: i64; words: Vec<u64>; };
+/** The launch of `p` on `gpu` over arguments by binding: device `addresses`, `shapes`, and `value` for host scalars. */
+function launchOf(p: Prog, addresses: Vec<u64>, shapes: Vec<Vec<i64>>, value: (binding: i64) => f64, gpu: Gpu, id: string): Launch {
+    if (sys.environment("VOK_BUILD") === undefined) { gpu.sealSources(); }
+    const warps = chooseWarps(p, hasMma(gpu.kind, gpu.arch)); const shared = shapeOwners(p);
+    const kernel = gpu.compile(`tile|${gpu.kind}|${gpu.arch}|${warps}|${id}`, (): Kernel => lowerKernel(p, gpu.kind, gpu.arch, warps));
+    let words: Vec<u64> = [];
+    for (const a of p.args) { if (!a.scalar) { words.push(addresses[a.binding]); } }
+    for (const i of range(0, p.args.length)) {
+        if (shared[i] !== i) { continue; }
+        const s = shapes[p.args[i].binding];
+        for (const axis of range(0, s.length)) { if (dynamicAxis(s, axis)) { words.push(u64(s[axis])); } }
+    }
+    for (const axis of gridParameters(p)) { words.push(u64(axis < p.grid.length ? p.grid[axis] : 1)); }
+    for (const a of p.args) {
+        if (!a.scalar) { continue; }
+        const v = value(a.binding);
+        words.push(a.dtype === F32 ? f32Bits(v) : a.dtype === F64 ? f64Bits(v) : unsigned(i64(v), 64));
+    }
+    return { kernel: kernel, blocks: programs(p.grid), threads: 32 * warps, words: words };
+}
+function prepare(p: Prog, tensors: Vec<Tensor>, gpu: Gpu, id: string): Launch {
+    let addresses: Vec<u64> = [];
+    for (const i of range(0, tensors.length)) { addresses.push(tensors[i].isHost() ? 0u : tensors[i].deviceBuffer().address()); }
+    return launchOf(p, addresses, tensors.map(t => t.shape), (b): f64 => tensors[b].flat()[0], gpu, id);
+}
+function outputs(p: Prog, tensors: Vec<Tensor>): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const a of p.args) { if (a.out) { out.push(tensors[a.binding]); } }
+    return out;
+}
+function fire(gpu: Gpu, l: Launch): void { if (l.blocks > 0) { gpu.launch(l.kernel, l.blocks, l.threads, l.words); } }
+function launched(p: Prog, tensors: Vec<Tensor>, gpu: Gpu, l: Launch): Vec<Tensor> { fire(gpu, l); return outputs(p, tensors); }
+function parameters(shapes: Vec<Vec<i64>>, dtypes: Vec<i64>): Vec<Parameter> {
+    let out: Vec<Parameter> = [];
+    for (const i of range(0, shapes.length)) {
+        let shapeOf: Option<i64> = undefined;
+        for (const j of range(0, out.length)) {
+            if (out[j].shapeOf === undefined && shapes[i].sameItems(out[j].shape)) { shapeOf = j; break; }
+        }
+        out.push({ shape: shapes[i], dtype: dtypes[i], shapeOf: shapeOf });
+    }
+    return out;
+}
+/** A Tile kernel: `body` describes one program of a grid from its Program and the values `args` (sizes, eps, flags)
+ * only. Whatever changes the trace must be an argument, never a captured variable: the trace is kept. A shape class
+ * is the tensors' storage types and ranks, which tensors share a shape, every size of 1 and the last size of each
+ * tensor of rank 2 or more (a row stride); every other size is a kernel argument. Make it once (a module constant). */
+export type TileKernel = { _body: (p: Program, args: Vec<f64>) => void; _schedule: Schedule; _seen: Ref<Map<string, Traced>>; };
+/** A trace of a shape class with its IR hash (irKey), the device caches' name for it, and its CPU unit. */
+type Traced = { prog: Prog; id: string; unit: Unit; };
+/** The kernel of `body`, run by `schedule` (tune measures others). */
+export function kernel(body: (p: Program, args: Vec<f64>) => void, schedule: Schedule = CHOOSE): TileKernel {
+    return { _body: body, _schedule: schedule, _seen: Memory.create(new Map<string, Traced>()) };
+}
+/** Runs the kernel once for each point of `grid` (1 to 3 sizes, axis 0 fastest) where its tensors are: on their GPU,
+ * or on the CPU for host tensors. `read` and `write` bind indices in `tensors`; the written arguments return in the
+ * order of the body's `write` calls (on the host as new tensors: a host tensor is a value). The first call of a shape
+ * class, `args` and grid rank traces; later calls trace and hash nothing. */
+export function TileKernel.run(self: TileKernel, grid: Vec<i64>, tensors: Vec<Tensor>, args: Vec<f64> = []): Vec<Tensor> {
+    const t = self.traced(grid, parameters(tensors.map(x => x.shape), tensors.map(x => x.dtype())), args);
+    const p = { ...t.prog, grid: grid };
+    const gpu2 = deviceOf(p, tensors);
+    if (gpu2 === undefined) { return cpuRun(p, tensors, t.unit); }
+    if (CHECK.length > 0) { return checked(p, tensors, gpu2, t); }
+    return launched(p, tensors, gpu2, prepare(p, tensors, gpu2, t.id));
+}
+/** The GPU code objects a process compiled (vokhw/gpu keeps them as the kind `gpu` of vok/kept, one for each comgr version,
+ * arch and kernel text): the cache's prune keeps them, as every kind of vok/kept. */
+const IMAGES = Memory.create(Kept.folder("gpu"));
+/** VOK_TILE_CHECK: the largest relative error (as 1e-4, or 1 for that) a GPU run of a Tile kernel may have against
+ * its CPU run; unset, no check. */
+const CHECK = sys.environment("VOK_TILE_CHECK") ?? "";
+/** A GPU run checked against the CPU's (VOK_TILE_CHECK): the inputs are copied to the host first, then each output
+ * is compared. The first output past the bound stops the program with the kernel, its sizes, the worst element and
+ * the IR with each node's layout: where a GPU's lowering is wrong, as Tile gives the same values on both. */
+function checked(p: Prog, tensors: Vec<Tensor>, gpu: Gpu, t: Traced): Vec<Tensor> {
+    const bound = CHECK === "1" ? 1.0e-4 : parseFloat(CHECK) ?? 1.0e-4;
+    const host = tensors.map(x => x.host());
+    const got = launched(p, tensors, gpu, prepare(p, tensors, gpu, t.id));
+    const want = cpuRun(p, host, t.unit);
+    for (const i of range(0, got.length)) {
+        const a = got[i].host().flat(); const b = want[i].flat();
+        let diff = 0.0; let norm = 0.0; let worst: i64 = 0; let most = -1.0;
+        for (const j of range(0, b.length)) {
+            const d = Math.abs(f64(a[j]) - f64(b[j])); diff += d * d; norm += f64(b[j]) * f64(b[j]);
+            if (d > most || d !== d) { most = d; worst = j; }
+        }
+        const error = Math.sqrt(diff / Math.max(norm, 1.0e-30));
+        if (error <= bound) { continue; }
+        let sizes: Vec<string> = [];
+        for (const a2 of p.args) { sizes.push(`${a2.out ? "write" : "read"} ${a2.binding} [${tensors[a2.binding].shape.join(", ")}] ${dtypeName(a2.dtype)}`); }
+        const warps = chooseWarps(p, hasMma(gpu.kind, gpu.arch));
+        console.error(`@vok/ai/tile: VOK_TILE_CHECK: output ${i} of kernel ${t.id} on ${gpu.kind} ${gpu.arch} differs from the CPU's: ` +
+            `relative error ${error} (bound ${bound}); element ${worst}: GPU ${a[worst]}, CPU ${b[worst]}\n` +
+            `grid [${p.grid.join(", ")}]; ${sizes.join("; ")}\n${irText(p, analyze(p, hasMma(gpu.kind, gpu.arch), warps), warps)}`);
+        need(false, "a GPU run of a Tile kernel matches its CPU run (VOK_TILE_CHECK)");
+    }
+    return got;
+}
+/** The traced, fused program that `run` runs for these tensors and grid. */
+export function TileKernel.program(self: TileKernel, grid: Vec<i64>, tensors: Vec<Tensor>, args: Vec<f64> = []): Prog {
+    return { ...self.traced(grid, parameters(tensors.map(x => x.shape), tensors.map(x => x.dtype())), args).prog, grid: grid };
+}
+/** An output to write: `shape` host zeros where `like` is on the host, else a new `dtype` buffer on its GPU. */
+export function room(like: Tensor, shape: Vec<i64>, dtype: i64 = F32): Tensor {
+    const g = like.gpu();
+    if (g === undefined) { return zeros(shape); }
+    return placed(shape, g, g.bytes(bytesOf(dtype, elements(shape))), dtype);
+}
+/** A device array that an engine keeps by address: `shape` elements of storage type `dtype` (@vok/ai/tile/ir's). */
+export type At = { address: u64; shape: Vec<i64>; dtype: i64; };
+/** As run over device arrays by address on `gpu` (an engine's buffers); nothing returns. A scalar parameter (shape [1],
+ * read by Program.scalar or index) takes `values` at its binding. */
+export function TileKernel.runAt(self: TileKernel, gpu: Gpu, grid: Vec<i64>, arrays: Vec<At>, args: Vec<f64> = [], values: Vec<f64> = []): void {
+    const t = self.traced(grid, parameters(arrays.map(x => x.shape), arrays.map(x => x.dtype)), args);
+    const p = { ...t.prog, grid: grid };
+    fire(gpu, launchOf(p, arrays.map(x => x.address), arrays.map(x => x.shape), (b): f64 => b < values.length ? values[b] : 0, gpu, t.id));
+}
+/** The trace of the kernel's shape class (TileKernel), made by the first call that needs it. */
+function TileKernel.traced(self: TileKernel, grid: Vec<i64>, ps: Vec<Parameter>, args: Vec<f64>, schedule: Option<Schedule> = undefined): Traced {
+    const s = schedule ?? self._schedule;
+    let key = `${grid.length}:${s.warps}:${s.stages}:${s.swizzle ?? 0}:${s.splitK ?? 0}`; for (const a of args) { key = `${key},${a}`; }
+    for (const q of ps) {
+        key = `${key}|${q.dtype}:${q.shapeOf ?? -1}`;
+        for (const axis of range(0, q.shape.length)) { key = `${key}:${dynamicAxis(q.shape, axis) ? -1 : q.shape[axis]}`; }
+    }
+    let seen = Memory.take(self._seen); let found = seen.get(key);
+    if (found === undefined) {
+        const traced = fuse(trace(grid, ps, (p): void => { self._body(p, args); }, s));
+        found = { prog: traced, id: irKey(traced), unit: unitOf(traced) }; seen.set(key, found!);
+    }
+    Memory.store(self._seen, seen);
+    return found!;
+}
+/** As run, by the fastest of `schedules` on this GPU for this shape class (measured once, then cached; a pinned
+ * schedule is a list of one); on the CPU the kernel's own. The body must not read what it writes: each schedule runs
+ * while measured. */
+export function TileKernel.tune(self: TileKernel, grid: Vec<i64>, tensors: Vec<Tensor>, args: Vec<f64>, schedules: Vec<Schedule>): Vec<Tensor> {
+    need(schedules.length > 0, "tune needs at least one schedule");
+    const ps = parameters(tensors.map(x => x.shape), tensors.map(x => x.dtype()));
+    const first = self.traced(grid, ps, args, schedules[0]);
+    const gpu = deviceOf(first.prog, tensors);
+    if (gpu === undefined) { return self.run(grid, tensors, args); }
+    let key = `tile-tune#${schedules.length}#${grid.length}${first.id}`;
+    for (const t of tensors) { key = `${key}|${t.shape.join(",")}`; }
+    const at = (i: i64): Launch => { const t = self.traced(grid, ps, args, schedules[i]); return prepare({ ...t.prog, grid: grid }, tensors, gpu, t.id); };
+    // Only measuring compiles every schedule; a known key prepares only its choice.
+    let choices: Vec<i64> = []; for (const i of range(0, schedules.length)) { choices.push(i); }
+    const best = gpu.tune(key, choices, (choice: i64): void => { fire(gpu, at(choice)); });
+    return launched(first.prog, tensors, gpu, at(best));
+}
+/** As `tune` over raw device arrays (`At`) on `gpu`, measuring `schedules` once per shape class and caching the
+ * fastest via `Gpu.tune`. */
+export function TileKernel.tuneAt(
+    self: TileKernel, gpu: Gpu, grid: Vec<i64>, arrays: Vec<At>, args: Vec<f64>, schedules: Vec<Schedule>,
+    values: Vec<f64> = []
+): void {
+    need(schedules.length > 0, "tuneAt needs at least one schedule");
+    const ps = parameters(arrays.map(x => x.shape), arrays.map(x => x.dtype));
+    const first = self.traced(grid, ps, args, schedules[0]);
+    let key = `tile-tuneat#${schedules.length}#${grid.length}${first.id}`;
+    for (const a of arrays) { key = `${key}|${a.shape.join(",")}`; }
+    const addrs = arrays.map(x => x.address);
+    const shapes = arrays.map(x => x.shape);
+    const valOf = (b: i64): f64 => b < values.length ? values[b] : 0;
+    const at = (i: i64): Launch => {
+        const t = self.traced(grid, ps, args, schedules[i]);
+        return launchOf({ ...t.prog, grid: grid }, addrs, shapes, valOf, gpu, t.id);
+    };
+    let choices: Vec<i64> = []; for (const i of range(0, schedules.length)) { choices.push(i); }
+    const best = gpu.tune(key, choices, (choice: i64): void => { fire(gpu, at(choice)); });
+    fire(gpu, at(best));
+}
+/** Analytical schedule candidate generator for `TileKernel.tune` / `tuneAt` on target `(kind, arch)` and problem
+ * shape `(m, n, k)`: returns valid `(warps, stages, swizzle)` schedules bounded by hardware shared-memory limits. */
+export function autoSchedules(kind: string, arch: string, m: i64, n: i64, k: i64 = 0): Vec<Schedule> {
+    const smem = sharedLimit(kind, arch);
+    const mma = hasMma(kind, arch);
+    const warpsList: Vec<i64> = smem >= 65536 ? [4, 8] : [2, 4];
+    const stagesList: Vec<i64> = kind === "cuda" && mma && smem >= 65536 && k >= 64 ? [1, 2] : [1];
+    const swizzleList: Vec<i64> = m >= 128 && n >= 128 ? [0, 8] : [0];
+    let out: Vec<Schedule> = [];
+    for (const w of warpsList) {
+        for (const st of stagesList) {
+            for (const sw of swizzleList) { out.push({ warps: w, stages: st, swizzle: sw }); }
+        }
+    }
+    return out;
+}
+/** The tile IR of `body` as text, one node a line: its index, kind, shape, storage type, operands and the layout the
+ * lowering for `kind` and `arch` gives it (free: made where used; uniform; blocked; mma WMxWN warps; slice of a
+ * layout along an axis). What to read first when a tile program is slower than expected: every "slice"/"blocked" next to an "mma" is data moved through workgroup memory. */
+export function ir(
+    grid: Vec<i64>, parameters: Vec<Parameter>, kind: string, arch: string, warps: i64, body: (p: Program) => void
+): string {
+    need(kind === "cuda" || kind === "hip" || kind === "metal", "kind is \"cuda\", \"hip\" or \"metal\"");
+    const p = fuse(trace(grid, parameters, body));
+    let w = warps; if (w === 0) { w = chooseWarps(p, hasMma(kind, arch)); }
+    return irText(p, analyze(p, hasMma(kind, arch), w), w);
+}
+function irText(p: Prog, plan: Plan, w: i64): string {
+    const names = ["", "id", "grid", "dim", "int", "iop", "", "", "", "", "full", "splat", "iota", "load", "unary", "binary", "select", "cast",
+        "reduce", "dot", "transpose", "alias", "gather", "scalar", "", "", "", "", "", "", "store", "loop", "index", "arg", "end", "result"];
+    let out = `warps ${w}\n`;
+    for (const i of range(0, p.nodes.length)) {
+        const n = p.nodes[i];
+        let line = `${i} ${names[n.kind]}`;
+        if (n.shape.length === 2) { line = `${line} [${n.shape[0]}, ${n.shape[1]}] ${dtypeName(n.dtype)}`; }
+        for (const o of operandsOf(n)) { line = `${line} %${o}`; }
+        line = `${line}  ${layName(plan, plan.natural[i])}`;
+        if (plan.accForm[i]) { line = `${line} (accumulates in place)`; }
+        out = `${out}${line}\n`;
+    }
+    return out;
+}
+function dtypeName(d: i64): string {
+    const at = [F64, I64, I32, I8, U8, F16, BF16, FP8, MASK].indexOf(d);
+    return at < 0 ? "f32" : ["f64", "i64", "i32", "i8", "u8", "f16", "bf16", "fp8", "mask"][at];
+}
+function layName(plan: Plan, lay: i64): string {
+    if (lay === NAT_FREE) { return "free"; } if (lay === NAT_INDEX) { return "index"; } if (lay < 0) { return ""; }
+    const l = plan.lays[lay];
+    if (l.kind === L_UNI || l.kind === L_BLK) { return l.kind === L_UNI ? "uniform" : "blocked"; }
+    if (l.kind === L_MMA) { return `mma ${l.wm}x${plan.warps / l.wm}`; }
+    return `slice of (${layName(plan, l.parent)}) axis ${l.axis}`;
+}
+/** The GPU code a launch of `body` runs on a GPU of `kind` ("cuda": PTX, "hip": AMDGPU LLVM, "metal": MSL) and `arch` ("sm_120",
+ * "gfx1151", "apple9"), with no GPU needed: to read what the lowering made. `parameters` gives argument shapes and storage types, with no tensors or GPU needed. `warps` 0 lets it choose. */
+export function source(
+    grid: Vec<i64>, parameters: Vec<Parameter>, kind: string, arch: string, warps: i64, body: (p: Program) => void
+): string {
+    need(kind === "cuda" || kind === "hip" || kind === "metal", "kind is \"cuda\", \"hip\" or \"metal\"");
+    const p = trace(grid, parameters, body);
+    let w = warps; if (w === 0) { w = chooseWarps(p, hasMma(kind, arch)); }
+    const k = lowerKernel(p, kind, arch, w);
+    if (kind === "hip") { return k.llvm(arch); }
+    if (kind === "metal") { return k.msl(arch); }
+    return k.ptx(arch);
+}
+/** The flat elements of one program of an elementwise kernel (each). */
+export const ELEMENTS: i64 = 1024;
+/** Program b's ELEMENTS flat elements of output 0: `value(e)` of their flat indices e ([1, ELEMENTS] of `dtype`), from
+ * integer index arithmetic on e and gathers (a gather at -1 reads 0). */
+export function each(p: Program, value: (e: Tile) => Tile, dtype: i64 = I64): void {
+    const b = p.id(0); const out = p.write(0, [ELEMENTS]);
+    out.put(value(p.iota([1, ELEMENTS], 1, dtype).add(b.mul(p.int(ELEMENTS)).value(dtype))), [b]);
+}
+/** `k` over the elements of `out` (its shape kept), the inputs and `out` as flat tensors. */
+export function eachRun(k: TileKernel, out: Tensor, ins: Vec<Tensor>, args: Vec<f64>): Tensor {
+    let ts = [out.reshape([elements(out.shape)])];
+    for (const t of ins) { ts.push(t.reshape([elements(t.shape)])); }
+    for (const t of ts) { assert(t.shape[0] < 2147483648); }
+    return k.run([cdiv(elements(out.shape), ELEMENTS)], ts, args)[0].reshape(out.shape);
+}

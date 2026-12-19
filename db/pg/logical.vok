@@ -1,0 +1,561 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Logical replication out of VokDB, as PostgreSQL's walsender and its pgoutput plugin speak it: a PostgreSQL
+// subscriber (CREATE SUBSCRIPTION), another VokDB, Debezium or pg_recvlogical follows a publication of this server.
+//
+// Three parts, each with one job:
+//
+//   the batch    `REPLICATION LOGICAL from flushed 'slot\noptions'` (logicalRows, in the server's loop): the commits
+//                of the log from an LSN (Engine.commitsFrom, the one decoder of the log), filtered by the
+//                publications and encoded as pgoutput messages. It keeps no state: a standby's `REPLICATION LOG` and
+//                this are the same long poll over the same log and the same slots.
+//   the walsender  (serve, a task for each replication connection, as the Oracle Net relay is): it relays the
+//                client's session to a session of the loop, rewrites the walsender commands to REPLICATION
+//                statements, and for START_REPLICATION frames the batches as CopyBoth XLogData and takes the
+//                client's standby status as the slot's confirmed position.
+//   the slot     an Engine slot named `slot:NAME`: a record of the log, so every node that replays the log holds it
+//                and a subscriber goes on after a failover.
+//
+// A connection that does not ask for replication never reaches this file, and an embedded database links none of it.
+import {Stream} from "vok/system";
+import * as Task from "vok/task";
+import * as Pg from "vok/sql/postgres";
+import {
+    base64Encode, base64Decode, parseI64, quoteLiteral as literal, writeU16BE, writeU32BE, writeU64BE, unsigned
+}
+from "vok/text";
+import {Value, Schema} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {Rows} from "@vok/model/sql/batch";
+import {schemaOfName, bareName} from "@vok/model/sql/parse";
+import {dialectOf} from "@vok/model/sql/types/dialect";
+import {lsnParse} from "@vok/model/sql/types/lsn";
+import {Engine, Tx, CatalogNote, notesIn} from "../core/engine.vok";
+import {publishedAs, replicaIdentity, publicationsNamed, Published, Identity} from "../sql/catalog/publication.vok";
+import {ORIGIN} from "../sql/catalog/subscription.vok";
+import {relationOid, declaredMod, lsnText} from "../sql/catalog/pgcatalog.vok";
+import {columnOid, columnWires, dataRow, startupFields} from "./wire.vok";
+
+/** The node name of the Engine slot of logical slot NAME. */
+export function slotNode(name: string): string { return `slot:${name}`; }
+/** How long a batch with nothing to send waits for a commit, in ms: the walsender then tells the client where the log
+ * ends (a keepalive) and asks again. */
+export const LOGICAL_WAIT: i64 = 1000;
+/** The changes one batch decodes at most (a commit is never split). */
+const BATCH_CHANGES: i64 = 4096;
+/** Microseconds from 1970 to 2000, PostgreSQL's epoch. */
+const EPOCH_US: i64 = 946684800000000;
+
+/** What START_REPLICATION asked for: the slot, the publications and `origin` ("any", or "none" for only the changes
+ * that were made here). */
+export type Wanted = { slot: string; publications: Vec<string>; origin: string; };
+/** The text of a Wanted in a REPLICATION LOGICAL statement: the slot, then a line for each option. */
+export function Wanted.text(self: Wanted): string {
+    return `${self.slot}\norigin=${self.origin}\npublications=${self.publications.join("\u0001")}`;
+}
+/** The Wanted of TEXT (Wanted.text). */
+export function wantedOf(text: string): Wanted {
+    const lines = text.split("\n");
+    let w: Wanted = { slot: lines[0], publications: [], origin: "any" };
+    for (const l of lines.slice(1, lines.length)) {
+        if (l.startsWith("origin=")) { w.origin = l.byteSlice(7, l.byteLength); }
+        if (l.startsWith("publications=") && l.byteLength > 13) { w.publications = l.byteSlice(13, l.byteLength).split("\u0001"); }
+    }
+    return w;
+}
+
+/** The LSN of TEXT ("16/B374D848"), none when it is not one. */
+export function lsnOf(text: string): Option<i64> {
+    const n = lsnParse(text);
+    if (n === undefined || (n >> 32u) > 2147483647u) { return undefined; }
+    return i64(n);
+}
+
+// ---- pgoutput ----------------------------------------------------------------------------------
+
+function int64(out: mut bytes, n: i64): void { writeU64BE(out, unsigned(n, 64)); }
+function int32(out: mut bytes, n: i64): void { writeU32BE(out, unsigned(n, 32)); }
+function int16(out: mut bytes, n: i64): void { writeU16BE(out, unsigned(n, 16)); }
+function cstring(out: mut bytes, text: string): void { out += utf8(text); out.push(0u); }
+/** A wall time in ms since 1970 as a PostgreSQL timestamp. */
+function timestamp(wallMs: i64): i64 { return wallMs * 1000 - EPOCH_US; }
+
+/** The columns of SCHEMA a publication sends: all, or those its column list names. */
+function sentColumns(schema: Schema, cols: Vec<string>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const i of range(0, schema.columns.length)) {
+        if (cols.length === 0 || cols.includes(schema.columns[i].name.toLowerCase())) { out.push(i); }
+    }
+    return out;
+}
+/** The Relation message of SCHEMA published as table AS: its OID, schema and name, replica identity and columns, each
+ * with whether it is of the identity, its type OID and typmod. */
+function relation(schema: Schema, name: string, identity: Identity, sent: Vec<i64>): bytes {
+    let names: Vec<string> = []; let types = schema.columns.map(c => c.ty); let declared: Vec<string> = [];
+    for (const c of schema.columns) { names.push(c.name); declared.push(c.declared); }
+    const shape: Rows = { columns: names, types: types, rows: [], affected: 0, declared: declared };
+    let out = b""; out.push(82u);
+    int32(out, relationOid(name));
+    cstring(out, schemaOfName(name, "public"));
+    cstring(out, bareName(name));
+    out.push(utf8(identity.kind)[0]);
+    int16(out, sent.length);
+    for (const i of sent) {
+        out.push(identity.cols.includes(names[i].toLowerCase()) ? 1u : 0u);
+        cstring(out, names[i]);
+        int32(out, columnOid(shape, i));
+        int32(out, declared[i] === "" ? -1 : declaredMod(declared[i]));
+    }
+    return out;
+}
+/** A TupleData of ROW: the SENT columns in text, as a query's answer writes them (wire.vok dataRow, the one formatter);
+ * with KEYS, the columns outside it go as nulls (an old key). */
+function tuple(schema: Schema, row: Vec<Value>, sent: Vec<i64>, keys: Option<Vec<string>>): bytes {
+    let values: Vec<Value> = []; let declared: Vec<string> = [];
+    for (const i of sent) {
+        let v: Value = { kind: "null" };
+        if (i < row.length) { v = row[i]; }
+        const k = keys;
+        if (k !== undefined) { if (!k.includes(schema.columns[i].name.toLowerCase())) { v = { kind: "null" }; } }
+        values.push(v); declared.push(schema.columns[i].declared);
+    }
+    let message = b"";
+    dataRow(message, values, [], columnWires(declared), dialectOf("postgres"));
+    // DataRow: tag, length, the number of fields, then each field's length (-1 for null) and bytes.
+    let out = b""; int16(out, sent.length);
+    let at: i64 = 7;
+    for (const i of range(0, sent.length)) {
+        const n = i64(message.readU32BE(at)); at += 4;
+        if (n === 4294967295) { out.push(110u); continue; }
+        out.push(116u); int32(out, n);
+        out += message.slice(at, at + n); at += n;
+    }
+    return out;
+}
+function sameIdentity(schema: Schema, a: Vec<Value>, b: Vec<Value>, identity: Identity): bool {
+    for (const i of range(0, schema.columns.length)) {
+        if (!identity.cols.includes(schema.columns[i].name.toLowerCase())) { continue; }
+        if (i >= a.length || i >= b.length || a[i].show() !== b[i].show()) { return false; }
+    }
+    return true;
+}
+function row(kind: string, key: string, start: i64, end: i64, data: bytes): Vec<Value> {
+    return [
+        { kind: "text", v: kind }, { kind: "text", v: key }, { kind: "int", v: start }, { kind: "int", v: end },
+        { kind: "text", v: base64Encode(data) }
+    ];
+}
+/** Whether a publication of all tables sends table NAME: the catalogs never go. */
+function userTable(name: string): bool {
+    const s = schemaOfName(name, "public");
+    return s !== "pg_catalog" && s !== "information_schema" && s !== "pg_toast" && !bareName(name).startsWith("pg_");
+}
+
+/** The answer of REPLICATION LOGICAL: the pgoutput messages of the synced commits that begin at LSN FROM, for WANTED.
+ * A row is `kind key start end data`: "R", a Relation message of table `key`, before the first change of the table in
+ * this answer and again where it differs (the walsender sends it when it differs from the one it sent); "X", a
+ * message of the commit from `start` to `end` (Begin, Insert, Update, Delete, Commit); and last "E", whose `end` is
+ * the LSN the next call asks from. No row: nothing is past FROM. Each commit goes as the publications, the partitions
+ * and the replica identities were when it committed (Engine.catalogAt), with the columns its own record holds. */
+export function logicalRows(e: Engine, tx: Tx, from: i64, wanted: Wanted): Rows throws DbError {
+    let missing: Vec<string> = [];
+    const pubs = publicationsNamed(e, tx, wanted.publications, missing);
+    if (missing.length > 0) {
+        throw dbError({ kind: "sqlstate", state: "42704" }, `publication "${missing[0]}" does not exist`);
+    }
+    let rows: Vec<Vec<Value>> = [];
+    let told = new Map<string, string>();
+    let at = from;
+    const commits = e.commitsFrom(from, BATCH_CHANGES);
+    // The commits before a change of a publication, of a partition or of a replica identity go as that object was
+    // then (Engine.catalogAt). A reader that is behind reads the notes of the log ahead of its commits.
+    let notes: Vec<CatalogNote> = [];
+    if (commits.length > 0 && commits[commits.length - 1].end < e.syncedEnd) { notes = e.notesFrom(from); }
+    else { notesIn(commits, notes); }
+    let view = tx; let published = pubs; let ahead: i64 = 0;
+    for (const commit of commits) {
+        const start = at;
+        at = commit.end;
+        let left: i64 = 0; for (const n of notes) { if (n.end > at) { left += 1; } }
+        if (left !== ahead) {
+            ahead = left;
+            view = left === 0 ? tx : e.catalogAt(tx, notes, at);
+            let absent: Vec<string> = [];
+            published = publicationsNamed(e, view, wanted.publications, absent);
+        }
+        // The Relation messages of this commit are told only when its body goes: a commit that is skipped (it came from
+        // another origin) sent none, and the next change of the table must bring its Relation.
+        let fresh = new Map<string, string>();
+        let relSentCache = new Map<string, { schema: Schema; identity: Identity; sent: Vec<i64>; }>();
+        let body: Vec<Vec<Value>> = []; let changed = false; let replicated = false;
+        for (const ch of commit.changes) {
+            if (ch.kind === "object" && ch.table.startsWith(`${ORIGIN}:`)) { replicated = true; continue; }
+            const s = ch.schema;
+            if (ch.kind !== "row" || s === undefined || !userTable(ch.table)) { continue; }
+            const op = ch.after.length === 0 ? "delete" : ch.before.length > 0 ? "update" : "insert";
+            const p = publishedAs(e, view, published, ch.table, op);
+            if (p === undefined) { continue; }
+            let schema = s;
+            let identity: Identity;
+            let sent: Vec<i64>;
+            const cached = relSentCache.get(p.as);
+            if (cached !== undefined && cached.schema.columns.length === s.columns.length) {
+                schema = cached.schema;
+                identity = cached.identity;
+                sent = cached.sent;
+            } else {
+                if (p.as !== ch.table) { const root = e.schemaIn(view, p.as); if (root !== undefined) { schema = root; } }
+                identity = replicaIdentity(e, view, schema);
+                sent = sentColumns(schema, p.cols);
+                relSentCache.set(p.as, { schema, identity, sent });
+                // The table's Relation message goes again when it differs: its columns or its identity changed.
+                const described = relation(schema, p.as, identity, sent);
+                const text = base64Encode(described);
+                if ((fresh.get(p.as) ?? told.get(p.as) ?? "") !== text) {
+                    fresh.set(p.as, text);
+                    body.push(row("R", p.as, start, at, described));
+                }
+            }
+            let m = b"";
+            if (op === "insert") {
+                m.push(73u); int32(m, relationOid(p.as)); m.push(78u); m += tuple(schema, ch.after, sent, undefined);
+            } else if (op === "update") {
+                m.push(85u); int32(m, relationOid(p.as));
+                if (identity.kind === "f") { m.push(79u); m += tuple(schema, ch.before, sent, undefined); }
+                else if (!sameIdentity(schema, ch.before, ch.after, identity)) {
+                    m.push(75u); m += tuple(schema, ch.before, sent, identity.cols);
+                }
+                m.push(78u); m += tuple(schema, ch.after, sent, undefined);
+            } else {
+                m.push(68u); int32(m, relationOid(p.as));
+                if (identity.kind === "f") { m.push(79u); m += tuple(schema, ch.before, sent, undefined); }
+                else { m.push(75u); m += tuple(schema, ch.before, sent, identity.cols); }
+            }
+            body.push(row("X", "", start, at, m)); changed = true;
+        }
+        if (!changed || (replicated && wanted.origin === "none")) { continue; }
+        for (const name of fresh.keys()) { told.set(name, fresh.get(name)!); }
+        // The commit's record is at its last byte: Begin's final LSN and Commit's LSN name it, and its end is the next.
+        const final = at - 1;
+        let begin = b""; begin.push(66u); int64(begin, final); int64(begin, timestamp(commit.wall)); int32(begin, commit.sequence & 4294967295);
+        rows.push(row("X", "", start, at, begin));
+        for (const r of body) { rows.push(r); }
+        let done = b""; done.push(67u); done.push(0u); int64(done, final); int64(done, at); int64(done, timestamp(commit.wall));
+        rows.push(row("X", "", start, at, done));
+    }
+    if (at === from) { rows = []; } else { rows.push(row("E", "", at, at, b"")); }
+    return {
+        columns: ["kind", "key", "start", "end", "data"],
+        types: [{ kind: "text" }, { kind: "text" }, { kind: "int" }, { kind: "int" }, { kind: "text" }],
+        rows: rows,
+        affected: 0,
+        declared: []
+    };
+}
+
+// ---- the walsender -----------------------------------------------------------------------------
+
+/** A walsender command as the loop runs it: `sql` a statement the session relays ("" when it is none of these), or for
+ * START_REPLICATION `start` (the LSN asked for) and `wanted`. `problem` refuses the command. */
+type Command = {
+    sql: string; streams: bool; start: i64; wanted: Wanted; problem: string; temporary: string; exports: bool;
+    /** The command tag of a command that answers no rows (DROP_REPLICATION_SLOT), which the walsender sends itself. */
+    done: string;
+};
+
+/** The words of a walsender command: names with their quotes off, strings as they are, and ( ) , as words. The
+ * replication grammar has its own scanner, as PostgreSQL's has (repl_scanner.l): an LSN such as 0/16B3748 is one word
+ * of it and no token of SQL. */
+function words(sql: string): Vec<string> {
+    let out: Vec<string> = []; const b = utf8(sql); let at: i64 = 0;
+    while (at < b.length) {
+        const c = b[at];
+        if (c === 32u || c === 9u || c === 10u || c === 13u || c === 59u) { at += 1; continue; }
+        if (c === 40u || c === 41u || c === 44u) { out.push(string(b.slice(at, at + 1))); at += 1; continue; }
+        if (c === 34u || c === 39u) {
+            let text = b""; at += 1;
+            while (at < b.length) {
+                if (b[at] === c) { if (at + 1 < b.length && b[at + 1] === c) { text.push(c); at += 2; continue; } break; }
+                text.push(b[at]); at += 1;
+            }
+            at += 1; out.push(string(text)); continue;
+        }
+        let end = at;
+        while (end < b.length && b[end] !== 32u && b[end] !== 9u && b[end] !== 10u && b[end] !== 13u && b[end] !== 59u
+            && b[end] !== 40u && b[end] !== 41u && b[end] !== 44u) { end += 1; }
+        out.push(string(b.slice(at, end))); at = end;
+    }
+    return out;
+}
+/** The names of publication_names: a list of quoted names, "a","b". */
+function names(list: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const w of words(list)) { if (w !== ",") { out.push(w); } }
+    return out;
+}
+/** The walsender command of SQL (PostgreSQL's replication grammar, repl_gram.y). */
+function command(sql: string): Command {
+    let c: Command = {
+        sql: "", streams: false, start: 0, wanted: { slot: "", publications: [], origin: "any" }, problem: "", temporary: "",
+        exports: false, done: ""
+    };
+    const w = words(sql);
+    if (w.length === 0) { return c; }
+    const head = w[0].toUpperCase();
+    if (head === "IDENTIFY_SYSTEM") { c.sql = "REPLICATION SYSTEM"; return c; }
+    if (head === "CREATE_REPLICATION_SLOT" && w.length >= 3) {
+        let at: i64 = 2; let temporary = false;
+        if (w[at].toUpperCase() === "TEMPORARY") { temporary = true; at += 1; }
+        if (at >= w.length || w[at].toUpperCase() !== "LOGICAL") {
+            c.problem = "VokDB has logical replication slots only: a physical standby is `vok db --primary`"; return c;
+        }
+        if (at + 1 >= w.length || w[at + 1].toLowerCase() !== "pgoutput") {
+            c.problem = "the output plugin of a VokDB slot is pgoutput"; return c;
+        }
+        // SNAPSHOT 'use' (or the older USE_SNAPSHOT) starts the slot at the snapshot of the transaction that makes it.
+        // 'export', PostgreSQL's default, gives that snapshot a name another session reads until this connection's
+        // next command: the walsender opens the transaction that holds it, and ends it then (commands).
+        let snapshot = "export";
+        for (const i of range(at + 2, w.length)) {
+            const o = w[i].toUpperCase();
+            if (o === "USE_SNAPSHOT") { snapshot = "use"; }
+            if (o === "EXPORT_SNAPSHOT") { snapshot = "export"; }
+            if (o === "NOEXPORT_SNAPSHOT") { snapshot = "nothing"; }
+            if (o === "SNAPSHOT" && i + 1 < w.length) { snapshot = w[i + 1].toLowerCase(); }
+        }
+        c.sql = `REPLICATION SLOT ${literal(`${w[1]}\nsnapshot=${snapshot}`)}`;
+        c.exports = snapshot === "export";
+        if (temporary) { c.temporary = w[1]; }
+        return c;
+    }
+    if (head === "DROP_REPLICATION_SLOT" && w.length >= 2) {
+        c.sql = `REPLICATION UNSLOT ${literal(w[1])}`; c.done = head;
+        return c;
+    }
+    if (head === "START_REPLICATION") {
+        if (w.length < 5 || w[1].toUpperCase() !== "SLOT" || w[3].toUpperCase() !== "LOGICAL") {
+            c.problem = "VokDB streams logical replication only: START_REPLICATION SLOT name LOGICAL lsn (options)";
+            return c;
+        }
+        const lsn = lsnOf(w[4]);
+        if (lsn === undefined) { c.problem = `invalid LSN: ${w[4]}`; return c; } else { c.start = lsn; }
+        c.streams = true; c.wanted.slot = w[2];
+        let at: i64 = 5;
+        while (at + 1 < w.length) {
+            const name = w[at].toLowerCase();
+            if (name === "(" || name === "," || name === ")") { at += 1; continue; }
+            if (name === "publication_names") { c.wanted.publications = names(w[at + 1]); }
+            if (name === "origin") { c.wanted.origin = w[at + 1].toLowerCase(); }
+            // VokDB sends whole transactions in text: a client that allows streaming, two-phase or binary takes these too.
+            if (name === "proto_version") {
+                const v = parseI64(w[at + 1]).valueOr(0);
+                if (v < 1) { c.problem = `client sent proto_version=${w[at + 1]} but server only supports protocol 1 or higher`; }
+            }
+            at += 2;
+        }
+        if (c.wanted.publications.length === 0 && c.problem === "") { c.problem = "publication_names parameter missing"; }
+        return c;
+    }
+    if (head === "TIMELINE_HISTORY" || head === "BASE_BACKUP" || head === "READ_REPLICATION_SLOT"
+        || head === "ALTER_REPLICATION_SLOT" || head === "UPLOAD_MANIFEST") {
+        c.problem = `VokDB's walsender does not run ${head}: it serves logical replication`;
+    }
+    return c;
+}
+
+function failed(c: Pg.Connection, state: string, message: string): bool throws Pg.PgError {
+    let b = b"";
+    b.push(Pg.SEVERITY_FIELD); Pg.writeCString(b, "ERROR");
+    b.push(Pg.SEVERITY_UNLOCALIZED_FIELD); Pg.writeCString(b, "ERROR");
+    b.push(Pg.SQLSTATE_FIELD); Pg.writeCString(b, state);
+    b.push(Pg.MESSAGE_FIELD); Pg.writeCString(b, message);
+    b.push(0u);
+    c.send(Pg.ERROR_RESPONSE, b);
+    return c.send(Pg.READY_FOR_QUERY, utf8("I"));
+}
+/** Relays the session's answer to the client up to ReadyForQuery, and the client's rows of a COPY FROM STDIN to the
+ * session. False when the session ended. */
+function answer(c: Pg.Connection, p: Pg.Connection): bool throws Pg.PgError {
+    while (true) {
+        const m = p.receive();
+        c.send(m.tag, m.data);
+        if (m.tag === Pg.READY_FOR_QUERY) { return true; }
+        if (m.tag === Pg.COPY_IN_RESPONSE) {
+            while (true) {
+                const d = c.receive();
+                p.send(d.tag, d.data);
+                if (d.tag !== Pg.COPY_DATA) { break; }
+            }
+        }
+    }
+}
+/** The text fields of a DataRow. */
+function fields(data: bytes): Vec<string> {
+    let out: Vec<string> = []; let at: i64 = 2;
+    for (const i of range(0, i64(data.readU16BE(0)))) {
+        const n = i64(data.readU32BE(at)); at += 4;
+        if (n === 4294967295) { out.push(""); continue; }
+        out.push(string(data.slice(at, at + n))); at += n;
+    }
+    return out;
+}
+function now(): i64 { return sys.time() * 1000 - EPOCH_US; }
+function copyData(c: Pg.Connection, body: bytes): bool throws Pg.PgError { return c.send(Pg.COPY_DATA, body); }
+function keepalive(c: Pg.Connection, end: i64): bool throws Pg.PgError {
+    let k = b""; k.push(107u); int64(k, end); int64(k, now()); k.push(0u);
+    return copyData(c, k);
+}
+/** START_REPLICATION: the commits past START as CopyBoth XLogData until the client ends the copy (true) or goes
+ * (false). A task reads the client's standby status meanwhile: its flushed LSN is the slot's next confirmed position. */
+function stream(c: Pg.Connection, p: Pg.Connection, start: i64, wanted: Wanted): bool throws Pg.PgError {
+    let head = b""; head.push(0u); int16(head, 0);
+    c.send(Pg.COPY_BOTH_RESPONSE, head);
+    const flushed = Task.cell<i64>(0); const ended = Task.cell<i64>(0);
+    const reader = Task.spawn(() => {
+        while (true) {
+            try {
+                const m = c.receive();
+                if (m.tag === Pg.COPY_DATA && m.data.length >= 17 && m.data[0] === 114u) {
+                    const lsn = i64(m.data.readU64BE(9));
+                    if (lsn > flushed.load()) { flushed.store(lsn); }
+                    continue;
+                }
+                if (m.tag === Pg.COPY_DATA) { continue; }
+                ended.store(m.tag === Pg.COPY_DONE ? 1 : 2);
+            } catch { ended.store(2); }
+            return 0;
+        }
+    });
+    let at = start; let sent = new Map<string, string>(); let failure: Option<Pg.PgError> = undefined;
+    const text = literal(wanted.text());
+    try {
+        while (ended.load() === 0) {
+            p.send(Pg.QUERY, utf8(`REPLICATION LOGICAL ${at} ${flushed.load()} ${text}\u0000`));
+            let any = false;
+            while (true) {
+                const m = p.receive();
+                if (m.tag === Pg.READY_FOR_QUERY) { break; }
+                if (m.tag === Pg.ERROR_RESPONSE) { failure = Pg.errorOf(m.data); continue; }
+                if (m.tag !== Pg.DATA_ROW) { continue; }
+                const f = fields(m.data);
+                const first = parseI64(f[2]).valueOr(at); const last = parseI64(f[3]).valueOr(at);
+                if (f[0] === "E") { at = last; continue; }
+                if (f[0] === "R") { if (sent.get(f[1]) === f[4]) { continue; } sent.set(f[1], f[4]); }
+                let x = b""; x.push(119u); int64(x, first); int64(x, last); int64(x, now());
+                const data = base64Decode(f[4]); if (data !== undefined) { x += data; }
+                copyData(c, x); any = true;
+            }
+            if (failure !== undefined) { break; }
+            if (!any) { keepalive(c, at); }
+        }
+    } catch (e) { failure = e; }
+    const error = failure;
+    if (error !== undefined) {
+        // The client reads the error, then the connection ends: its apply starts again from its own position.
+        try { failed(c, error.sqlstate === "" ? "XX000" : error.sqlstate, error.message); } catch {}
+        // The reader ends when its stream does; serve closes it.
+        try { Pg.streamOf(c).shutdown(); } catch {}
+        Task.ended(reader);
+        return false;
+    }
+    Task.ended(reader);
+    if (ended.load() !== 1) { return false; }
+    c.send(Pg.COPY_DONE, b"");
+    // Two CommandCompletes, as PostgreSQL sends: one ends the copy, one the command (its walreceiver reads both).
+    let tag = b""; Pg.commandComplete(tag, "COPY 0"); Pg.commandComplete(tag, "START_REPLICATION"); c.send(0u, tag);
+    return c.send(Pg.READY_FOR_QUERY, utf8("I"));
+}
+/** A replication connection (startup parameter `replication`): CLIENT's session runs as a session of the loop over
+ * PEER, which gets STARTUP without that parameter after HELLO (the TLS relay's token when the client is on TLS), so
+ * the loop logs the client in as it does any other. Both streams close when either side ends. */
+export function serve(client: Stream, startup: bytes, peer: Stream, hello: bytes): void {
+    try { relay(Pg.attach(client), Pg.attach(peer), startup, hello); } catch {}
+    peer.dispose();
+    client.dispose();
+}
+function relay(c: Pg.Connection, p: Pg.Connection, startup: bytes, hello: bytes): bool throws Pg.PgError {
+    let keys: Vec<string> = []; let values: Vec<string> = [];
+    try {
+        const given = startupFields(startup);
+        for (const k of given.keys()) { if (k !== "replication") { keys.push(k); values.push(given.get(k)!); } }
+    } catch { return false; }
+    p.send(0u, hello + Pg.startupMessage(keys, values));
+    // The login: each request the loop makes of the client, and the client's answer, until the session is ready.
+    while (true) {
+        const m = p.receive();
+        c.send(m.tag, m.data);
+        if (m.tag === Pg.READY_FOR_QUERY) { break; }
+        if (m.tag === Pg.ERROR_RESPONSE) { return false; }
+        if (m.tag === Pg.AUTHENTICATION) {
+            const method = Pg.authMethod(m.data);
+            if (method !== 0 && method !== 12) { const reply = c.receive(); p.send(reply.tag, reply.data); }
+        }
+    }
+    // The TEMPORARY slots this connection made: they go when it ends.
+    let temporary: Vec<string> = [];
+    try { return commands(c, p, temporary); } finally {
+        if (temporary.length > 0) {
+            // Roll back any open or aborted exported-snapshot transaction first so REPLICATION UNSLOT never fails with 25P02.
+            try { silently(p, "ROLLBACK"); } catch {}
+        }
+        for (const name of temporary) {
+            try {
+                p.send(Pg.QUERY, utf8(`REPLICATION UNSLOT ${literal(name)}\u0000`));
+                while (p.receive().tag !== Pg.READY_FOR_QUERY) {}
+            } catch { /* the peer is gone: its slot is not freed from here */ }
+        }
+    }
+}
+/** Runs SQL at the session; its answer is not the client's. */
+function silently(p: Pg.Connection, sql: string): void throws Pg.PgError {
+    p.send(Pg.QUERY, utf8(`${sql}\u0000`));
+    while (p.receive().tag !== Pg.READY_FOR_QUERY) {}
+}
+function commands(c: Pg.Connection, p: Pg.Connection, temporary: mut Vec<string>): bool throws Pg.PgError {
+    let exported = false;
+    while (true) {
+        const m = c.receive();
+        if (m.tag === Pg.TERMINATE) { return true; }
+        if (m.tag !== Pg.QUERY) {
+            // A walsender takes the simple query protocol only, as PostgreSQL's does.
+            if (m.tag === Pg.SYNC) { failed(c, "08P01", "extended query protocol not supported in a replication connection"); }
+            continue;
+        }
+        const sql = Pg.cstringAt(m.data, 0);
+        const cmd = command(sql);
+        // The snapshot the last slot exported ends with this command.
+        if (exported) { silently(p, "ROLLBACK"); exported = false; }
+        if (cmd.exports && cmd.problem === "") { silently(p, "BEGIN ISOLATION LEVEL REPEATABLE READ"); exported = true; }
+        if (cmd.problem !== "") { failed(c, "0A000", cmd.problem); continue; }
+        if (cmd.streams) { if (!stream(c, p, cmd.start, cmd.wanted)) { return false; } continue; }
+        if (cmd.temporary !== "") { temporary.push(cmd.temporary); }
+        if (cmd.done !== "") {
+            // The session's answer is an error or nothing: the client reads the command's own tag.
+            p.send(Pg.QUERY, utf8(`${cmd.sql}\u0000`));
+            let refused = false;
+            while (true) {
+                const a = p.receive();
+                if (a.tag === Pg.ERROR_RESPONSE) { refused = true; c.send(a.tag, a.data); }
+                if (a.tag !== Pg.READY_FOR_QUERY) { continue; }
+                if (!refused) { let tag = b""; Pg.commandComplete(tag, cmd.done); c.send(0u, tag); }
+                c.send(a.tag, a.data);
+                break;
+            }
+            continue;
+        }
+        if (cmd.sql !== "") { p.send(Pg.QUERY, utf8(`${cmd.sql}\u0000`)); } else { p.send(m.tag, m.data); }
+        answer(c, p);
+    }
+}
+/** The characters of a replication slot's name, as in PostgreSQL. */
+const SLOT_CHARACTERS = "abcdefghijklmnopqrstuvwxyz0123456789_";
+/** Whether NAME can name a replication slot: 1 to 63 of SLOT_CHARACTERS. */
+export function slotNamed(name: string): bool {
+    let length: i64 = 0;
+    for (const character of name) {
+        if (!SLOT_CHARACTERS.includes(character)) { return false; }
+        length += 1;
+    }
+    return length >= 1 && length <= 63;
+}

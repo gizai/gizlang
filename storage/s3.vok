@@ -1,0 +1,2080 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Bounded S3 profile. HTTP parsing/framing, URI codecs, calendar and
+// cryptography remain SDK owners. Mutation preparation never publishes catalog
+// state: the caller commits its command to the shared volume journal first.
+import * as Http from "vok/http";
+import * as Text from "vok/text";
+import * as Time from "vok/time";
+import * as Crypto from "vok/crypto";
+import * as Security from "vok/security";
+import * as Compress from "vok/compress";
+import {escape, plainText} from "vok/html";
+import * as Store from "./store.vok";
+import * as Object from "./object.vok";
+
+import * as Access from "./access.vok";
+/** An S3 access key: its id, secret, tenant, the file owner that it writes as, and its key for native requests. */
+export type Credential = { access: string; secret: bytes; tenant: string; uid: i64; gid: i64; nativeKey: bytes; };
+/** A prepared S3 request: its id, the encoded command to commit, and the response after the commit. */
+export type Prepared = { requestId: string; command: bytes; response: Http.Response; };
+type Pair = { name: string; value: string; };
+/** An authenticated request: its credential, request id and body. */
+export type Auth = { credential: Credential; requestId: string; body: bytes; };
+/** An authenticated request head whose body is still to come (Payload checks it as it arrives). */
+export type HeadAuth = {
+    credential: Credential;
+    _requestIdPrefix: string;
+    _timestamp: string;
+    _scope: string;
+    _key: bytes;
+    _seed: string;
+    _payload: string;
+};
+function field(request: Http.Request, name: string): string { return Http.header(request.headers, name) ?? ""; }
+function queryPairs(request: Http.Request): Vec<Pair> throws string {
+    let pairs: Vec<Pair> = []; const at = request.path.byteIndexOf("?"); if (at < 0) { return pairs; }
+    for (const part of request.path.byteSlice(at + 1, request.path.byteLength).split("&")) {
+        const equals = part.byteIndexOf("=");
+        let name = part;
+        let value = "";
+        if (equals >= 0) { name = part.byteSlice(0, equals); value = part.byteSlice(equals + 1, part.byteLength); }
+        let decodedName = ""; let decodedValue = "";
+        const s2 = Http.decode(name, false);
+        if (s2 !== undefined) { decodedName = s2; } else { throw "InvalidURI"; }
+        const s3 = Http.decode(value, false);
+        if (s3 !== undefined) { decodedValue = s3; } else { throw "InvalidURI"; }
+        for (const p of pairs) { if (p.name === decodedName) { throw "InvalidArgument"; } }
+        pairs.push({ name: decodedName, value: decodedValue }); if (pairs.length > 64) { throw "InvalidArgument"; }
+    }
+    return pairs;
+}
+function parameter(pairs: Vec<Pair>, name: string): string {
+    for (const p of pairs) { if (p.name === name) { return p.value; } }
+    return "";
+}
+
+/** The query parameter that carries a Security.capability token in place of
+ * SigV4, for one GET or HEAD of an object. */
+export const CAPABILITY_PARAMETER = "X-Giz-Capability";
+/** A capability read: the token, and the request without the token. */
+export type CapabilityRead = { token: string; request: Http.Request; };
+/** The capability read of a request, or none when the request has no token.
+ * A token excludes every other authentication and a request body. */
+export function capabilityRead(request: Http.Request): Option<CapabilityRead> throws string {
+    const pairs = queryPairs(request);
+    const token = parameter(pairs, CAPABILITY_PARAMETER);
+    if (token.byteLength === 0) { return undefined; }
+    let signed = false; for (const p of pairs) { if (p.name.startsWith("X-Amz-")) { signed = true; } }
+    if ((
+        request.method !== "GET" && request.method !== "HEAD"
+    ) || field(
+        request, "authorization"
+    ).byteLength > 0 || signed
+            || field(request, "transfer-encoding").byteLength > 0
+            || (field(request, "content-length").byteLength > 0 && field(request, "content-length") !== "0")) {
+                throw "InvalidRequest";
+            }
+    const at = request.path.byteIndexOf("?"); let kept: Vec<string> = [];
+    for (const part of request.path.byteSlice(at + 1, request.path.byteLength).split("&")) {
+        let name = part;
+        const equals = part.byteIndexOf("=");
+        if (equals >= 0) { name = part.byteSlice(0, equals); }
+        if ((Http.decode(name, false) ?? "") !== CAPABILITY_PARAMETER) { kept.push(part); }
+    }
+    let path = request.path.byteSlice(0, at); if (kept.length > 0) { path = `${path}?${kept.join("&")}`; }
+    return CapabilityRead(token, { method: request.method, path, headers: request.headers, body: request.body });
+}
+/** Admit a capability read of KEY in BUCKET: the token is valid under the
+ * Policy key, names the Space of this tenant, grants viewer or more, and
+ * targets the `bucket`, a `prefix` that ends in "/" (key BUCKET/PREFIX), or the
+ * `object` (key BUCKET/KEY). Grants only add, so a grant on an ancestor covers the object. */
+export function admitRead(
+    key: bytes, tenant: string, token: string, bucket: string, objectKey: string, now: i64
+): Security.Capability throws string {
+    let admitted: Option<Security.Capability> = undefined;
+    try { const value = Security.admitCapability(key, token, now); admitted = value; } catch { throw "AccessDenied"; }
+    const granted = admitted!; const target = granted.target; const path = `${bucket}/${objectKey}`;
+    let covers = false;
+    if (target.type === "bucket") { covers = target.key === bucket; }
+    else if (target.type === "prefix") {
+        covers = target.key.startsWith(`${bucket}/`) && target.key.endsWith("/") && path.startsWith(target.key);
+    }
+    else if (target.type === "object") { covers = target.key === path; }
+    if (target.space !== tenant || Security.rank(granted.role) < Security.rank({ kind: "viewer" }) || !covers) {
+        throw "AccessDenied";
+    }
+    return granted;
+}
+function normalizedHeader(value: string): string {
+    let out = b""; let space = false;
+    for (const c of utf8(value.trim())) {
+        if (c === 32u || c === 9u) {
+            space = true;
+        } else {
+            if (space && out.length > 0) { out.push(32u); }
+            out.push(c);
+            space = false;
+        }
+    }
+    return string(out);
+}
+/** The SigV4 canonical request of REQUEST with SIGNEDHEADERS. */
+export function canonical(request: Http.Request, signedHeaders: string): string throws string {
+    return canonicalMode(request, signedHeaders, false, false, false);
+}
+/** REQUEST as an S3 client sends it, signed with SigV4 for ACCESS and SECRET in REGION at NOW (ms): the host,
+ * x-amz-date and x-amz-content-sha256 (DIGEST, the SHA-256 of the body) added, and every header signed. */
+export function signedRequest(
+    request: Http.Request, host: string, digest: bytes, access: string, secret: bytes, region: string, now: i64
+): Http.Request throws string {
+    const timestamp = `${Time.iso(now).byteSlice(0, 19).replaceAll("-", "").replaceAll(":", "")}Z`;
+    let headers = [
+        ({ name: "host", value: host } satisfies Http.Header),
+        { name: "x-amz-content-sha256", value: Text.hexEncode(digest) },
+        { name: "x-amz-date", value: timestamp }
+    ];
+    for (const h of request.headers) { headers.push({ name: h.name.toLowerCase(), value: h.value }); }
+    let names: Vec<string> = []; for (const h of headers) { names.push(h.name); }
+    names.sort((a, b) => { return a < b; });
+    const signed = names.join(";");
+    const canonical = canonicalHead({ ...request, headers }, signed);
+    headers.push({ name: "authorization", value: Crypto.sigV4Authorization(access, secret, timestamp, region, "s3", signed, canonical) });
+    return { ...request, headers };
+}
+/** Canonicalize an admitted head while its signed payload digest is verified
+ * incrementally by Payload. This function does not authenticate a request. */
+export function canonicalHead(request: Http.Request, signedHeaders: string): string throws string {
+    return canonicalMode(request, signedHeaders, false, false, true);
+}
+function canonicalMode(
+    request: Http.Request, signedHeaders: string, presigned: bool, secure: bool, deferred: bool
+): string throws string {
+    if (
+        request.path.byteLength > Http.MOST_HEAD
+            || request.headers.length > 256
+            || request.body.length > Http.MOST_BODY
+            || !request.path.startsWith("/")
+    ) {
+        throw "InvalidRequest";
+    }
+    let total = request.path.byteLength;
+    for (const i of range(0, request.headers.length)) {
+        const h = request.headers[i]; total += h.name.byteLength + h.value.byteLength;
+        if (
+            total > Http.MOST_HEAD
+                || h.name.includes("\r")
+                || h.name.includes("\n")
+                || h.value.includes("\r")
+                || h.value.includes("\n")
+        ) {
+            throw "InvalidRequest";
+        }
+        for (const j of range(0, i)) {
+            if (request.headers[j].name.toLowerCase() === h.name.toLowerCase()) { throw "InvalidRequest"; }
+        }
+    }
+    const names = signedHeaders.split(";");
+    if (names.length < 1 || names.length > 256) { throw "InvalidRequest"; }
+    let values: Vec<string> = []; let previous = ""; let host = false; let date = false;
+    for (const name of names) {
+        if (name.byteLength === 0 || name !== name.toLowerCase() || name <= previous) {
+            throw "InvalidRequest";
+        }
+        for (const c of utf8(name)) {
+            if (!((c >= 97u && c <= 122u) || Text.asciiDigit(c) || c === 45u)) {
+                throw "InvalidRequest";
+            }
+        }
+        previous = name; if (name === "host") { host = true; } if (name === "x-amz-date") { date = true; }
+        let value = "";
+        const s = Http.header(request.headers, name);
+        if (s !== undefined) { value = s; } else { throw "InvalidRequest"; }
+        values.push(normalizedHeader(value));
+    }
+    if (!host || (!presigned && !date)) { throw "InvalidRequest"; }
+    // All semantic headers must be authenticated for header-signed requests. Query-string
+    // presigned URLs only sign the headers explicitly listed in X-Amz-SignedHeaders (typically host).
+    if (!presigned) {
+        for (const h of request.headers) {
+            const name = h.name.toLowerCase();
+            if (
+                (name.startsWith("x-amz-") && name !== "x-amz-content-sha256")
+                    || name === "if-match"
+                    || name === "if-none-match"
+                    || name === "if-modified-since"
+                    || name === "if-unmodified-since"
+                    || name === "if-range"
+                    || name === "range"
+                    || name === "content-type"
+                    || name === "content-md5"
+                    || name === "content-encoding"
+            ) {
+                let present = false;
+                for (const n of names) { if (n === name) { present = true; } }
+                if (!present) { throw "InvalidRequest"; }
+            }
+        }
+    }
+    let encoded: Vec<Pair> = [];
+    for (const p of queryPairs(request)) {
+        if (!presigned || p.name !== "X-Amz-Signature") {
+            encoded.push({ name: Http.encode(p.name), value: Http.encode(p.value) });
+        }
+    }
+    encoded.sort((a, b) => { if (a.name === b.name) { return a.value < b.value; } return a.name < b.name; });
+    let query: Vec<string> = []; for (const p of encoded) { query.push(`${p.name}=${p.value}`); }
+    // S3 signs the already encoded absolute URI exactly as sent. Decoding an
+    // escaped slash or unreserved byte here changes the authenticated request.
+    // Semantic key decoding belongs to target(), after authentication.
+    const rawPath = Http.pathOf(request);
+    if (Http.decode(rawPath, false) === undefined) { throw "InvalidURI"; }
+    let payload = field(request, "x-amz-content-sha256");
+    if (presigned && payload.byteLength === 0) { payload = "UNSIGNED-PAYLOAD"; }
+    if (payload === "UNSIGNED-PAYLOAD") {
+        if (request.method !== "GET" && request.method !== "HEAD" && !secure) {
+            throw "InsecureTransport";
+        }
+        if ((request.method === "GET" || request.method === "HEAD") && request.body.length !== 0) {
+            throw "InvalidRequest";
+        }
+        if (!presigned && !secure) { throw "InsecureTransport"; }
+    }
+    else if (payload === "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" && !presigned) {
+        if (
+            request.method !== "PUT"
+                || field(request, "content-encoding") !== "aws-chunked"
+                || field(request, "x-amz-decoded-content-length").byteLength === 0
+        ) {
+            throw "InvalidRequest";
+        }
+    }
+    else {
+        if (payload.byteLength !== 64 || Text.hexDecode(payload) === undefined) {
+            throw "XAmzContentSHA256Mismatch";
+        }
+        if (!deferred && payload !== Text.hexEncode(Crypto.sha256(request.body))) {
+            throw "XAmzContentSHA256Mismatch";
+        }
+    }
+    return Crypto.sigV4Canonical(request.method, rawPath, query.join("&"), names, values, payload);
+}
+/** Header and query SigV4 plus AWS's signed chunk chain. Unsigned query
+ * payloads are restricted to reads; STS and trailers remain unsupported. */
+export function authenticate(
+    request: Http.Request, credentials: Vec<Credential>, region: string, nowMs: i64
+): Credential throws string {
+    const authenticated = auth(request, credentials, region, nowMs, false);
+    return authenticated.credential;
+}
+/** The credential, request id and body of REQUEST when its SigV4 signature is valid in REGION at NOWMS. It fails with
+ * the S3 error code. */
+export function authorize(
+    request: Http.Request, credentials: Vec<Credential>, region: string, nowMs: i64
+): Auth throws string {
+    return auth(request, credentials, region, nowMs, false);
+}
+/** secure is supplied only by the gateway's actual TLS serving path. Request
+ * headers and forwarded-proto values can never establish this trust. */
+export function authorizeTrusted(
+    request: Http.Request, credentials: Vec<Credential>, region: string, nowMs: i64, secure: bool
+): Auth throws string {
+    return auth(request, credentials, region, nowMs, secure);
+}
+/** Authenticate semantic headers before bytes are staged. Only Payload.finish
+ * authorizes publication; a valid head never implies a verified payload. */
+function auth(
+    request: Http.Request, credentials: Vec<Credential>, region: string, nowMs: i64, secure: bool
+): Auth throws string {
+    const head = authorizeHead(request, credentials, region, nowMs, secure);
+    let reader = payload(head, request, Http.MOST_BODY);
+    const body = reader.feed(request.body);
+    const digest = reader.finish();
+    return { credential: head.credential, requestId: head.requestId(digest), body };
+}
+/** A presigned GET URL for one object: SigV4 query authentication that authorizeHead
+ * accepts for `seconds` (1 s to 7 days) from nowMs. `endpoint` is the scheme and
+ * authority of the gateway, such as `https://s3.example.com:8443`. */
+export function presign(
+    endpoint: string,
+    access: string,
+    secret: bytes,
+    region: string,
+    bucket: string,
+    key: string,
+    seconds: i64,
+    nowMs: i64
+): string throws string {
+    // The signed host and the returned URL are the endpoint as Http.url reads it (host lowercased, default port dropped).
+    const base = Http.url(endpoint);
+    let authority = "";
+    let secure = false;
+    const u2 = base;
+    if (u2 !== undefined) { if (u2.target === "/") { authority = u2.origin().authority(); secure = u2.secure; } }
+    if (
+        authority.byteLength === 0
+            || access.byteLength < 1
+            || access.includes("/")
+            || secret.length < 16
+            || region.byteLength < 1
+            || region.byteLength > 128
+            || !Object.validBucket(bucket)
+            || !Object.validKey(key)
+            || seconds < 1
+            || seconds > Access.MAX_PRESIGN_MS / 1000
+    ) {
+        throw "invalid presign request";
+    }
+    const timestamp = `${Time.iso(nowMs).split("-").join("").split(":").join("").byteSlice(0,15)}Z`;
+    const date = timestamp.byteSlice(0, 8);
+    const scopeText = `${date}/${region}/s3/aws4_request`;
+    let segments: Vec<string>= [];
+    for (const segment of key.split("/")) { segments.push(Http.encode(segment)); }
+    const path = `/${bucket}/${segments.join("/")}`;
+    const query = `X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=${Http.encode(`${access}/${scopeText}`)}&X-Amz-Date=${timestamp}&X-Amz-Expires=${seconds}&X-Amz-SignedHeaders=host`;
+    const requestText = canonicalMode(
+        { method: "GET", path: `${path}?${query}`, headers: [{ name: "host", value: authority }], body: b"" },
+        "host",
+        true,
+        secure,
+        false
+    );
+    const u = base!;
+    return (
+        {
+            secure: u.secure,
+            host: u.host,
+            port: u.port,
+            target: `${path}?${query}&X-Amz-Signature=${Crypto.sigV4Sign(Crypto.sigV4Key(secret, date, region, "s3"), timestamp, scopeText, requestText)}`
+        }
+        satisfies Http.Url
+    ).text();
+}
+/** As authorize, from the head alone; SECURE says that the request came over TLS (only then may an unsigned payload
+ * come). */
+export function authorizeHead(
+    request: Http.Request, credentials: Vec<Credential>, region: string, nowMs: i64, secure: bool
+): HeadAuth throws string {
+    if (
+        credentials.length > 256
+            || nowMs < 0
+            || nowMs > 253402300799999
+            || region.byteLength < 1
+            || region.byteLength > 128
+    ) {
+        throw "AccessDenied";
+    }
+    const authorization = field(request, "authorization");
+    const pairs = queryPairs(request);
+    const presigned = parameter(pairs, "X-Amz-Algorithm").byteLength > 0;
+    const prefix = "AWS4-HMAC-SHA256 ";
+    if (!presigned && !authorization.startsWith(prefix)) { throw "SignatureDoesNotMatch"; }
+    let access = ""; let signed = ""; let signature = "";
+    if (presigned) {
+        if (
+            authorization.byteLength > 0
+                || parameter(pairs, "X-Amz-Algorithm") !== "AWS4-HMAC-SHA256"
+                || parameter(pairs, "X-Amz-Security-Token").byteLength > 0
+        ) {
+            throw "AuthorizationHeaderMalformed";
+        }
+        access = parameter(pairs, "X-Amz-Credential");
+        signed = parameter(pairs, "X-Amz-SignedHeaders");
+        signature = parameter(pairs, "X-Amz-Signature");
+    }
+    else {
+        const fields = authorization.byteSlice(prefix.byteLength, authorization.byteLength).split(",");
+        if (fields.length !== 3) { throw "AuthorizationHeaderMalformed"; }
+        for (const f of fields) {
+            const trimmed = f.trim();
+            const equals = trimmed.byteIndexOf("=");
+            if (equals < 1) { throw "AuthorizationHeaderMalformed"; }
+            const name = trimmed.byteSlice(0, equals); const value = trimmed.byteSlice(equals + 1, trimmed.byteLength);
+            if (name === "Credential" && access.byteLength === 0) {
+                access = value;
+            } else if (name === "SignedHeaders" && signed.byteLength === 0) {
+                signed = value;
+            } else if (name === "Signature" && signature.byteLength === 0) {
+                signature = value;
+            } else {
+                throw "AuthorizationHeaderMalformed";
+            }
+    }}
+    const scope = access.split("/");
+    let timestamp = field(request, "x-amz-date");
+    if (presigned) { timestamp = parameter(pairs, "X-Amz-Date"); }
+    if (presigned && field(request, "x-amz-date").byteLength > 0 && field(request, "x-amz-date") !== timestamp) {
+        throw "InvalidRequest";
+    }
+    if (
+        scope.length !== 5
+            || timestamp.byteLength !== 16
+            || timestamp.byteSlice(8, 9) !== "T"
+            || timestamp.byteSlice(15, 16) !== "Z"
+            || scope[1] !== timestamp.byteSlice(0, 8)
+            || scope[2] !== region
+            || scope[3] !== "s3"
+            || scope[4] !== "aws4_request"
+            || signature.byteLength !== 64
+    ) {
+        throw "AuthorizationHeaderMalformed";
+    }
+    const at = signatureTime(timestamp);
+    if (presigned) {
+        const expires = integer(parameter(pairs, "X-Amz-Expires"));
+        if (expires < 1 || expires > Access.MAX_PRESIGN_MS / 1000) {
+            throw "AuthorizationHeaderMalformed";
+        }
+        if (at > nowMs + 900000 || nowMs > at + expires * 1000) { throw "RequestExpired"; }
+    }
+    else if (at < nowMs - 900000 || at > nowMs + 900000) { throw "RequestTimeTooSkewed"; }
+    if (field(request, "x-amz-security-token").byteLength > 0) { throw "NotImplemented"; }
+    let credential: Option<Credential> = undefined;
+    for (const c of credentials) {
+        if (c.access === scope[0]) {
+            if (credential !== undefined) { throw "AccessDenied"; }
+            credential = c;
+        }
+    }
+    if (credential === undefined) { throw "InvalidAccessKeyId"; }
+    const c = credential;
+    if (c.secret.length < 16 || c.tenant.byteLength === 0) { throw "AccessDenied"; }
+    const requestText = canonicalMode(request, signed, presigned, secure, true);
+    const scopeText = scope.slice(1, 5).join("/");
+    const key = Crypto.sigV4Key(c.secret, scope[1], region, "s3");
+    const calculated = Crypto.sigV4Sign(key, timestamp, scopeText, requestText);
+    if (!Crypto.equal(utf8(signature), utf8(calculated))) { throw "SignatureDoesNotMatch"; }
+    let expected = field(request, "x-amz-content-sha256");
+    if (presigned && expected.byteLength === 0) { expected = "UNSIGNED-PAYLOAD"; }
+    return {
+        credential: c,
+        _requestIdPrefix: `${authorization}\n${timestamp}\n${requestText}\n`,
+        _timestamp: timestamp,
+        _scope: scopeText,
+        _key: key,
+        _seed: signature,
+        _payload: expected
+    };
+}
+/** The request id of the request with the body digest DIGEST. */
+export function HeadAuth.requestId(self: HeadAuth, digest: bytes): string {
+    return Text.hexEncode(Crypto.sha256(utf8(self._requestIdPrefix + Text.hexEncode(digest))));
+}
+/** One bounded decoder/checksum state. feed accepts at most a 16 KiB HTTP
+ * piece and returns at most that many decoded bytes. AWS chunk signatures
+ * are checked incrementally; staging bytes is safe, publishing before finish
+ * is forbidden. Neither AWS chunk size nor total object size buffers data. */
+export type Payload = {
+    _head: HeadAuth;
+    _headers: Vec<Http.Header>;
+    _sha: Crypto.Sha256;
+    _md5: Crypto.Md5;
+    _crc: Compress.Crc32;
+    _crcC: Compress.Crc32c;
+    _chunk: Crypto.Sha256;
+    _limit: i64;
+    _size: i64;
+    _expected: i64;
+    _streaming: bool;
+    _phase: i64;
+    _line: bytes;
+    _left: i64;
+    _chunkSize: i64;
+    _previous: string;
+    _signature: string;
+    _count: i64;
+    _finished: bool;
+};
+/** A checker of the plain body of REQUEST, whose head was authenticated elsewhere (a relay that checked its client's
+ * signature as the body came), at most LIMIT bytes: its checksum headers are still checked and finish gives its SHA-256. */
+export function plainPayload(request: Http.Request, limit: i64): Payload throws string {
+    return payload(
+        {
+            credential: { access: "", secret: b"", tenant: "", uid: 0, gid: 0, nativeKey: b"" },
+            _requestIdPrefix: "",
+            _timestamp: "",
+            _scope: "",
+            _key: b"",
+            _seed: "",
+            _payload: "UNSIGNED-PAYLOAD"
+        },
+        request,
+        limit
+    );
+}
+/** A checker of the body of the request of HEAD, at most LIMIT bytes (aws-chunked or whole). */
+export function payload(head: HeadAuth, request: Http.Request, limit: i64): Payload throws string {
+    if (limit < 0 || limit > 68719476736) { throw "InvalidRequest"; }
+    const algorithm = field(request, "x-amz-sdk-checksum-algorithm");
+    if (algorithm.byteLength > 0 && algorithm !== "SHA256" && algorithm !== "CRC32" && algorithm !== "CRC32C") {
+        throw "NotImplemented";
+    }
+    if (algorithm.byteLength > 0 && field(request, `x-amz-checksum-${algorithm.toLowerCase()}`).byteLength === 0) {
+        throw "InvalidRequest";
+    }
+    for (const h of request.headers) {
+        const name = h.name.toLowerCase();
+        let length: i64 = 0;
+        if (name === "content-md5") { length = 16; }
+        // algorithm, type and mode name a checksum or ask for one back; they carry no digest.
+        if (
+            name.startsWith("x-amz-checksum-")
+                && name !== "x-amz-checksum-algorithm"
+                && name !== "x-amz-checksum-type"
+                && name !== "x-amz-checksum-mode"
+        ) {
+            if (name === "x-amz-checksum-sha256") {
+                length = 32;
+            } else if (name === "x-amz-checksum-crc32" || name === "x-amz-checksum-crc32c") {
+                length = 4;
+            } else {
+                throw "NotImplemented";
+            }
+        }
+        if (length > 0) {
+            const decoded = Text.base64Decode(h.value);
+            if (decoded === undefined || decoded.length !== length) { throw "InvalidDigest"; }
+        }
+    }
+    const streaming = head._payload === "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+    let expected: i64 = -1;
+    if (streaming) {
+        expected = integer(field(request, "x-amz-decoded-content-length"));
+        if (expected < 0 || expected > limit) { throw "EntityTooLarge"; }
+    }
+    return {
+        _head: head,
+        _headers: request.headers,
+        _sha: new Sha256(),
+        _md5: new Md5(),
+        _crc: new Crc32(),
+        _crcC: new Crc32c(),
+        _chunk: new Sha256(),
+        _limit: limit,
+        _size: 0,
+        _expected: expected,
+        _streaming: streaming,
+        _phase: 0,
+        _line: b"",
+        _left: 0,
+        _chunkSize: 0,
+        _previous: head._seed,
+        _signature: "",
+        _count: 0,
+        _finished: false
+    };
+}
+function Payload.checksum(self: mut Payload, data: bytes): bool throws string {
+    if (data.length > self._limit - self._size) { throw "EntityTooLarge"; }
+    self._size += data.length;
+    self._sha.update(data);
+    for (const h of self._headers) {
+        const name = h.name.toLowerCase();
+        if (name === "content-md5") { self._md5.update(data); }
+        if (name === "x-amz-checksum-crc32") { self._crc.update(data); }
+        if (name === "x-amz-checksum-crc32c") { self._crcC.update(data); }
+    }
+    return true;
+}
+/** The body bytes of DATA, after the chunk signatures are checked. */
+export function Payload.feed(self: mut Payload, data: bytes): bytes throws string {
+    if (self._finished) { throw "InvalidRequest"; }
+    if (!self._streaming) { self.checksum(data); return data; }
+    let out = b"";
+    let at: i64 = 0;
+    while (at < data.length) {
+        if (self._phase === 4) { throw "InvalidRequest"; }
+        if (self._phase === 0) {
+            self._line.push(data[at]);
+            at += 1;
+            if (self._line.length > 130) { throw "InvalidRequest"; }
+            const n = self._line.length;
+            if (n >= 2 && self._line[n - 2] === 13u && self._line[n - 1] === 10u) {
+                const line = string(self._line.slice(0, n - 2));
+                const delimiter = ";chunk-signature=";
+                const split = line.byteIndexOf(delimiter);
+                if (split < 1 || split > 16) { throw "InvalidRequest"; }
+                let size: i64 = 0;
+                const matched = Text.parseRadix(line.byteSlice(0, split), 16);
+                switch (matched.kind) {
+                    case "ok": { const value = matched.value; size = value; break; }
+                    case "invalid": { throw "InvalidRequest"; }
+                    case "overflow": { throw "InvalidRequest"; }
+                }
+                const signature = line.byteSlice(split + delimiter.byteLength, line.byteLength);
+                if (
+                    signature.byteLength !== 64
+                        || Text.hexDecode(signature) === undefined
+                        || size < 0
+                        || size > self._expected - self._size
+                ) {
+                    throw "InvalidRequest";
+                }
+                self._count += 1;
+                if (self._count > 4096) { throw "InvalidRequest"; }
+                self._left = size;
+                self._chunkSize = size;
+                self._signature = signature;
+                self._chunk = new Sha256();
+                self._line = b"";
+                self._phase = 1;
+                if (size === 0) { self._phase = 2; }
+            }
+        }
+        else if (self._phase === 1) {
+            let count = data.length - at;
+            if (count > self._left) { count = self._left; }
+            const part = data.slice(at, at + count);
+            self.checksum(part);
+            self._chunk.update(part);
+            out += part;
+            at += count;
+            self._left -= count;
+            if (self._left === 0) { self._phase = 2; }
+        }
+        else if (self._phase === 2) {
+            if (data[at] !== 13u) { throw "InvalidRequest"; }
+            at += 1;
+            self._phase = 3;
+        }
+        else {
+            if (data[at] !== 10u) { throw "InvalidRequest"; }
+            at += 1;
+            const calculated = Crypto.sigV4Chunk(
+                self._head._key, self._head._timestamp, self._head._scope, self._previous, self._chunk.digest()
+            );
+            if (!Crypto.equal(utf8(calculated), utf8(self._signature))) { throw "SignatureDoesNotMatch"; }
+            self._previous = self._signature;
+            self._phase = 0;
+            if (self._chunkSize === 0) { self._phase = 4; }
+        }
+    } return out;
+}
+/** The rest of the body. It fails when the body is shorter than it said or a signature does not match. */
+export function Payload.finish(self: mut Payload): bytes throws string {
+    if (self._finished || (self._streaming && (self._phase !== 4 || self._size !== self._expected))) {
+        throw "InvalidRequest";
+    }
+    const digest = self._sha.digest();
+    if (
+        self._head._payload !== "UNSIGNED-PAYLOAD" && !self._streaming && Text.hexEncode(digest) !== self._head._payload
+    ) {
+        throw "XAmzContentSHA256Mismatch";
+    }
+    for (const h of self._headers) {
+        const name = h.name.toLowerCase();
+        if (name === "content-md5") { equalDigest(h.value, self._md5.digest()); }
+        if (name === "x-amz-checksum-sha256") { equalDigest(h.value, digest); }
+        if (name === "x-amz-checksum-crc32" || name === "x-amz-checksum-crc32c") {
+            let checksum = self._crc.digest();
+            if (name === "x-amz-checksum-crc32c") { checksum = self._crcC.digest(); }
+            let encoded = b"";
+            Text.writeU32BE(encoded, checksum);
+            equalDigest(h.value, encoded);
+        }
+    }
+    self._finished = true;
+    return digest;
+}
+/** An S3 XML answer. */
+export function xml(status: i64, body: bytes): Http.Response {
+    return { status, headers: [{ name: "content-type", value: "application/xml" }], body };
+}
+/** An S3 XML error response with STATUS and CODE. */
+export function errorResponse(status: i64, code: string): Http.Response {
+    let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>";
+    escape(body, code);
+    body += b"</Code><Message>";
+    escape(body, code);
+    body += b"</Message></Error>";
+    return xml(status, body);
+}
+function protocolStatus(code: string): i64 {
+    if (
+        code === "InvalidRequest"
+            || code === "InvalidArgument"
+            || code === "MalformedXML"
+            || code === "InvalidToken"
+            || code === "InvalidURI"
+            || code === "InvalidBucketName"
+            || code === "AuthorizationHeaderMalformed"
+            || code === "XAmzContentSHA256Mismatch"
+            || code === "BadDigest"
+            || code === "InvalidDigest"
+    ) {
+        return 400;
+    }
+    if (code === "NotImplemented") { return 501; }
+    if (code === "EntityTooLarge") { return 413; }
+    if (code === "NoSuchKey" || code === "NoSuchVersion" || code === "NoSuchUpload") { return 404; }
+    if (code === "PreconditionFailed") { return 412; }
+    if (code === "InvalidRange") { return 416; }
+    if (
+        code === "AccessDenied"
+            || code === "RequestExpired"
+            || code === "RequestTimeTooSkewed"
+            || code === "SignatureDoesNotMatch"
+            || code === "InvalidAccessKeyId"
+    ) {
+        return 403;
+    }
+    return 0;
+}
+/** The S3 error response of CODE, with its status. */
+export function protocolError(code: string): Http.Response {
+    let status = protocolStatus(code);
+    if (status === 0) { status = 403; }
+    return errorResponse(status, code);
+}
+function outcomeResponse(outcome: Object.Outcome): Http.Response {
+    if (outcome.code.byteLength > 0) { return errorResponse(outcome.status, outcome.code); }
+    let headers: Vec<Http.Header> = [];
+    if (outcome.etag.byteLength > 0) { headers.push({ name: "etag", value: `"${outcome.etag}"` }); }
+    if (outcome.version > 0) { headers.push({ name: "x-amz-version-id", value: `${outcome.version}` }); }
+    return { status: outcome.status, headers, body: b"" };
+}
+function completed(id: string, response: Http.Response): Prepared { return { requestId: id, command: b"", response }; }
+function planned(id: string, command: Object.Command): Prepared {
+    return { requestId: id, command: Object.encode(command), response: { status: 0, headers: [], body: b"" } };
+}
+function operationPairs(request: Http.Request): Vec<Pair> throws string {
+    let out: Vec<Pair>= [];
+    for (const p of queryPairs(request)) {
+        if (p.name.startsWith("X-Amz-")) {
+            if (
+                p.name !== "X-Amz-Algorithm"
+                    && p.name !== "X-Amz-Credential"
+                    && p.name !== "X-Amz-Date"
+                    && p.name !== "X-Amz-Expires"
+                    && p.name !== "X-Amz-SignedHeaders"
+                    && p.name !== "X-Amz-Signature"
+            ) {
+                throw "NotImplemented";
+            }
+        } else {
+            out.push(p);
+        }
+    }
+    return out;
+}
+function signatureTime(timestamp: string): i64 throws string {
+    if (timestamp.byteLength !== 16 || timestamp.byteSlice(8, 9) !== "T" || timestamp.byteSlice(15, 16) !== "Z") { throw "AuthorizationHeaderMalformed"; }
+    const at = Time.parseBasic(timestamp.byteSlice(0, 15));
+    if (at === undefined) { throw "AuthorizationHeaderMalformed"; }
+    return at;
+}
+/** Deterministic XML success bodies also reproduce correctly from the sole
+ * volume idempotency ledger after a lost commit reply. */
+export function commandResponse(request: Http.Request, result: Object.Outcome): Http.Response {
+    if (result.status >= 400) { return outcomeResponse(result); }
+    let pairs: Vec<Pair>= [];
+    try { const p = operationPairs(request); pairs = p; } catch (e) { return errorResponse(400, e); }
+    let path = "";
+    const p2 = Http.decode(Http.pathOf(request), false);
+    if (p2 !== undefined) { path = p2; } else { return errorResponse(400, "InvalidURI"); }
+    const slash = utf8(path).indexOf(b"/", 1);
+    if (slash < 0) { return outcomeResponse(result); }
+    const bucket = path.byteSlice(1, slash);
+    const key = path.byteSlice(slash + 1, path.byteLength);
+    let name = "";
+    for (const p of pairs) {
+        if (p.name === "uploads" && request.method === "POST") { name = "InitiateMultipartUploadResult"; }
+    }
+    if (request.method === "POST" && parameter(pairs, "uploadId").byteLength > 0) {
+        name = "CompleteMultipartUploadResult";
+    }
+    if (request.method === "PUT" && field(request, "x-amz-copy-source").byteLength > 0) { name = "CopyObjectResult"; }
+    if (name === "CopyObjectResult" && parameter(pairs, "uploadId").byteLength > 0) { name = "CopyPartResult"; }
+    if (name.byteLength === 0) { return outcomeResponse(result); }
+    let body = utf8(`<${name} xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`);
+    if (name === "CopyObjectResult" || name === "CopyPartResult") {
+        body += utf8(`<LastModified>${Time.iso(result.modified)}</LastModified>`);
+    }
+    else { body += b"<Bucket>"; escape(body, bucket); body += b"</Bucket><Key>"; escape(body, key); body += b"</Key>"; }
+    if (name === "InitiateMultipartUploadResult") {
+        body += b"<UploadId>";
+        escape(body, result.etag);
+        body += b"</UploadId>";
+    } else {
+        body += b"<ETag>\"";
+        escape(body, result.etag);
+        body += b"\"</ETag>";
+    }
+    body += utf8(`</${name}>`);
+    let headers = outcomeResponse(result).headers;
+    headers.push({ name: "content-type", value: "application/xml" });
+    return { status: 200, headers, body };
+}
+function entryFor(
+    request: Http.Request, bucket: string, key: string, chunks: Vec<Store.Identity>, data: bytes, now: i64
+): Object.Entry throws string {
+    let held = false;
+    const hold = field(request, "x-amz-object-lock-legal-hold");
+    if (hold.byteLength > 0) {
+        if (hold !== "ON" && hold !== "OFF") { throw "InvalidArgument"; }
+        held = hold === "ON";
+    }
+    let until: i64 = 0;
+    const mode = field(request, "x-amz-object-lock-mode");
+    const rawUntil = field(request, "x-amz-object-lock-retain-until-date");
+    if (mode.byteLength > 0 || rawUntil.byteLength > 0) {
+        if (mode !== "COMPLIANCE" && mode !== "GOVERNANCE") { throw "InvalidArgument"; }
+        try { const at = Time.parseIso(rawUntil); until = at; } catch { throw "InvalidArgument"; }
+        if (until <= now) { throw "InvalidArgument"; }
+    }
+    let metadata: Vec<Object.Metadata>= [];
+    for (const h of request.headers) {
+        const name = h.name.toLowerCase();
+        if (name.startsWith("x-amz-meta-")) {
+            metadata.push({ name: name.byteSlice(11, name.byteLength), value: h.value });
+        }
+    }
+    let contentType = field(request, "content-type");
+    if (contentType.byteLength === 0) { contentType = "application/octet-stream"; }
+    return {
+        bucket,
+        key,
+        chunks,
+        size: data.length,
+        etag: Text.hexEncode(Crypto.sha256(data)),
+        contentType,
+        metadata,
+        modified: now,
+        version: 0,
+        retainUntil: until,
+        held
+    };
+}
+function equalDigest(raw: string, expected: bytes): bool throws string {
+    let decoded: Option<bytes>= Text.base64Decode(raw);
+    if (decoded === undefined || decoded.length !== expected.length) { throw "InvalidDigest"; }
+    if (!Crypto.equal(decoded, expected)) { throw "BadDigest"; }
+    return true;
+}
+function storeChunks(
+    state: Object.State,
+    tenant: string,
+    data: bytes,
+    upload: (tenant: string, data: bytes, generation: i64) => Vec<Store.Receipt> throws string
+): Vec<Store.Chunk> throws string {
+    let batch = Store.uploadBatch(tenant, state.maxChunks);
+    let chunks: Vec<Store.Chunk>= [];
+    let at: i64 = 0;
+    while (at < data.length) {
+        let end = at + Store.MAX_CHUNK;
+        if (end > data.length) { end = data.length; }
+        const part = data.slice(at, end);
+        chunks.push(batch.put(part, piece => { return upload(tenant, piece, state.policy.generation); }));
+        at = end;
+    }
+    return chunks;
+}
+function identities(chunks: Vec<Store.Chunk>): Vec<Store.Identity> {
+    let out: Vec<Store.Identity>= [];
+    for (const c of chunks) { out.push(c.blob); }
+    return out;
+}
+function copySource(
+    state: Object.State, request: Http.Request, tenant: string, captured: Option<Object.Version>, nowMs: i64
+): Object.Entry throws string {
+    const selected = (copyTarget(request))!; let source: Option<Object.Version>= captured;
+    if (source !== undefined) {
+        const e = source.entry;
+        if (
+            e.bucket !== selected.bucket
+                || e.key !== selected.key
+                || (selected.version > 0 && e.version !== selected.version)
+                || e.version <= 0
+        ) {
+            throw "InvalidRequest";
+        }
+        for (const blob of e.chunks) { if (blob.tenant !== tenant) { throw "AccessDenied"; } }
+    }
+    else {
+        let version = selected.version;
+        if (version === 0) { version = Object.version(state, selected.bucket, selected.key); }
+        source = Object.getVersion(state, tenant, selected.bucket, selected.key, version);
+    }
+    const version = source!; if (version.deleted) { throw "NoSuchKey"; }
+    let headers: Vec<Http.Header>= [];
+    for (const name of ["if-match", "if-none-match", "if-modified-since", "if-unmodified-since"]) {
+        const value = Http.header(request.headers, `x-amz-copy-source-${name}`);
+        if (value !== undefined) { headers.push({ name, value }); }
+    }
+    // Evaluate the captured source as a representation. Every conditional
+    // refusal maps to CopyObject/UploadPartCopy's 412 response.
+    const conditions: Http.Request = { method: "GET", path: "/", headers, body: b"" };
+    if (condition(conditions, version.entry, nowMs) !== 0) { throw "PreconditionFailed"; }
+    return version.entry;
+}
+// This is the bounded S3 completion grammar, not a general XML parser. External
+// entities, DTDs and unrecognized nodes never reach the catalog.
+function document(data: bytes, name: string): string throws string {
+    if (data.length > 1048576 || !data.isUtf8(0, data.length)) { throw "MalformedXML"; }
+    let text = string(data).trim();
+    if (text.startsWith("<?xml ")) {
+        const end = text.byteIndexOf("?>");
+        if (end < 0) { throw "MalformedXML"; }
+        text = text.byteSlice(end + 2, text.byteLength).trim();
+    }
+    const opening = `<${name}>`;
+    const namespaced = `<${name} xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`;
+    let begin: i64 = 0;
+    if (text.startsWith(opening)) {
+        begin = opening.byteLength;
+    } else if (text.startsWith(namespaced)) {
+        begin = namespaced.byteLength;
+    } else {
+        throw "MalformedXML";
+    }
+    const closing = `</${name}>`;
+    if (!text.endsWith(closing)) { throw "MalformedXML"; }
+    return text.byteSlice(begin, text.byteLength - closing.byteLength).trim();
+}
+/** The parts that a CompleteMultipartUpload body names, in its order. */
+export function completion(data: bytes): Vec<Object.PartTag> throws string {
+    let text = document(data, "CompleteMultipartUpload"); let parts: Vec<Object.PartTag>= [];
+    while (text.byteLength > 0) {
+        if (!text.startsWith("<Part>")) { throw "MalformedXML"; }
+        const end = text.byteIndexOf("</Part>");
+        if (end < 0) { throw "MalformedXML"; }
+        let row = text.byteSlice(6, end).trim();
+        let number: i64 = 0;
+        let etag = "";
+        for (const i of range(0, 2)) {
+            if (row.startsWith("<PartNumber>") && number === 0) {
+                const stop = row.byteIndexOf("</PartNumber>");
+                if (stop < 0) { throw "MalformedXML"; }
+                number = integer(row.byteSlice(12, stop).trim());
+                row = row.byteSlice(stop + 13, row.byteLength).trim();
+            } else if (row.startsWith("<ETag>") && etag.byteLength === 0) {
+                const stop = row.byteIndexOf("</ETag>");
+                if (stop < 0) { throw "MalformedXML"; }
+                etag = row.byteSlice(6, stop).trim().replaceAll("&quot;", "\"");
+                if (etag.startsWith("\"") && etag.endsWith("\"")) { etag = etag.byteSlice(1, etag.byteLength - 1); }
+                row = row.byteSlice(stop + 7, row.byteLength).trim();
+            } else {
+                throw "MalformedXML";
+            }
+        }
+        if (row.byteLength > 0 || number < 1 || number > 10000 || etag.byteLength !== 64 || parts.length >= 10000) {
+            throw "MalformedXML";
+        }
+        parts.push({ number, etag });
+        text = text.byteSlice(end + 7, text.byteLength).trim();
+    } return parts;
+}
+/** A DeleteObjects body: its keys in order (at most 1000), and Quiet, which asks for the failures only. Version IDs and
+ * the other children of an Object are not read. */
+export type Deletion = {quiet: bool; keys: Vec<string>;};
+/** The keys of a DeleteObjects request body, and whether it asks for a quiet answer. */
+export function deletion(data: bytes): Deletion throws string {
+    let text = document(data, "Delete"); let quiet = false; let keys: Vec<string>= [];
+    while (text.byteLength > 0) {
+        if (text.startsWith("<Quiet>")) {
+            const stop = text.byteIndexOf("</Quiet>");
+            if (stop < 0) { throw "MalformedXML"; }
+            quiet = text.byteSlice(7, stop).trim() === "true";
+            text = text.byteSlice(stop + 8, text.byteLength).trim();
+            continue;
+        }
+        if (!text.startsWith("<Object>")) { throw "MalformedXML"; }
+        const end = text.byteIndexOf("</Object>");
+        if (end < 0) { throw "MalformedXML"; }
+        const row = text.byteSlice(8, end).trim();
+        if (!row.startsWith("<Key>")) { throw "MalformedXML"; }
+        const stop = row.byteIndexOf("</Key>");
+        if (stop < 0) { throw "MalformedXML"; }
+        keys.push(plainText(utf8(row.byteSlice(5, stop))));
+        if (keys.length > 1000) { throw "MalformedXML"; }
+        text = text.byteSlice(end + 9, text.byteLength).trim();
+    }
+    if (keys.length === 0) { throw "MalformedXML"; } return { quiet, keys };
+}
+/** Native and remote callers share one paged route and token grammar. */
+export function query(request: Http.Request, tokenKey: bytes): Option<Object.Query> throws string {
+    if (request.method !== "GET") { return undefined; }
+    const route = target(request);
+    const pairs = operationPairs(request);
+    let kind = "";
+    if (route.key.byteLength === 0) {
+        for (const p of pairs) { if (p.name === "uploads") { kind = "uploads"; } }
+        if (kind.byteLength === 0 && parameter(pairs, "list-type") === "2") { kind = "list"; }
+        if (kind.byteLength === 0) { for (const p of pairs) { if (p.name === "versions") { kind = "versions"; } } }
+    } else {
+        for (const p of pairs) { if (p.name === "uploadId") { kind = "parts"; } }
+    }
+    if (kind.byteLength === 0) { return undefined; }
+    if (!Object.validBucket(route.bucket)) { throw "InvalidBucketName"; }
+    profile(request);
+    let q = new Query(kind, route.bucket);
+    q.prefix = parameter(pairs, "prefix");
+    if (kind === "list") {
+        for (const p of pairs) {
+            if (
+                p.name !== "list-type"
+                    && p.name !== "prefix"
+                    && p.name !== "delimiter"
+                    && p.name !== "max-keys"
+                    && p.name !== "start-after"
+                    && p.name !== "continuation-token"
+                    && p.name !== "encoding-type"
+            ) {
+                throw "NotImplemented";
+            }
+        }
+        q.after.key = parameter(pairs, "start-after");
+        const continuation = parameter(pairs, "continuation-token");
+        if (continuation.byteLength > 0) {
+            q.after.key = afterToken(
+                tokenKey, q.bucket, `${q.prefix}\u0000${parameter(pairs,"delimiter")}`, continuation
+            );
+        }
+        const raw = parameter(pairs, "max-keys");
+        if (raw.byteLength > 0) { q.limit = integer(raw); }
+    } else if (kind === "versions") {
+        for (const p of pairs) {
+            if (
+                p.name !== "versions"
+                    && p.name !== "prefix"
+                    && p.name !== "delimiter"
+                    && p.name !== "encoding-type"
+                    && p.name !== "max-keys"
+                    && p.name !== "key-marker"
+                    && p.name !== "version-id-marker"
+            ) {
+                throw "NotImplemented";
+            }
+        }
+        q.after.key = parameter(pairs, "key-marker");
+        const raw = parameter(pairs, "version-id-marker");
+        if (raw.byteLength > 0) {
+            q.after.version = integer(raw);
+            if (q.after.version <= 0 || q.after.key.byteLength === 0) { throw "InvalidArgument"; }
+        }
+        const max = parameter(pairs, "max-keys");
+        if (max.byteLength > 0) { q.limit = integer(max); }
+    } else if (kind === "uploads") {
+        for (const p of pairs) {
+            if (
+                p.name !== "uploads"
+                    && p.name !== "prefix"
+                    && p.name !== "delimiter"
+                    && p.name !== "encoding-type"
+                    && p.name !== "max-uploads"
+                    && p.name !== "key-marker"
+                    && p.name !== "upload-id-marker"
+            ) {
+                throw "NotImplemented";
+            }
+        }
+        q.after.key = parameter(pairs, "key-marker");
+        q.after.upload = parameter(pairs, "upload-id-marker");
+        if (q.after.key.byteLength === 0 && q.after.upload.byteLength > 0) { throw "InvalidArgument"; }
+        const max = parameter(pairs, "max-uploads");
+        if (max.byteLength > 0) { q.limit = integer(max); }
+    } else {
+        for (const p of pairs) {
+            if (p.name !== "uploadId" && p.name !== "max-parts" && p.name !== "part-number-marker") {
+                throw "NotImplemented";
+            }
+        }
+        q.key = route.key;
+        q.uploadId = route.uploadId;
+        const marker = parameter(pairs, "part-number-marker");
+        if (marker.byteLength > 0) { q.after.part = integer(marker); }
+        const max = parameter(pairs, "max-parts");
+        if (max.byteLength > 0) { q.limit = integer(max); }
+    } if (kind !== "parts") { q.delimiter = parameter(pairs, "delimiter");
+        const encoding = parameter(pairs, "encoding-type");
+        if (encoding.byteLength > 0 && encoding !== "url") {
+            throw "InvalidArgument";
+    }} if (q.limit < 0 || q.limit > 1000 || q.delimiter.byteLength > 1024 || q.after.part < 0 || q.after.part > 10000) {
+        throw "InvalidArgument";
+    } return q;
+}
+function integer(value: string): i64 throws string {
+    const matched = Text.parseI64(value).option();
+    if (matched !== undefined) { return matched; }
+    throw "InvalidArgument";
+}
+/** Listing XML uses the SDK URI encoder and HTML/XML text escape owner once.
+ * Only key-bearing fields are URI encoded; version/upload IDs remain opaque. */
+function listingText(out: mut bytes, tag: string, value: string, encode: bool): void {
+    out += utf8(`<${tag}>`);
+    let text = value;
+    if (encode) { text = Http.encode(text); }
+    escape(out, text);
+    out += utf8(`</${tag}>`);
+}
+function listingOptions(out: mut bytes, q: Object.Query, encode: bool): void {
+    listingText(out, "Prefix", q.prefix, encode);
+    if (q.delimiter.byteLength > 0) { listingText(out, "Delimiter", q.delimiter, encode); }
+    if (encode) { out += b"<EncodingType>url</EncodingType>"; }
+}
+function commonPrefixXml(out: mut bytes, row: Object.Summary, encode: bool): void {
+    out += b"<CommonPrefixes>";
+    listingText(out, "Prefix", row.key, encode);
+    out += b"</CommonPrefixes>";
+}
+/** Formatting receives lean pages, with no independent sort/filter path. */
+export function pageResponse(request: Http.Request, page: Object.Page, tokenKey: bytes): Http.Response {
+    let selected: Option<Object.Query>= undefined;
+    try { const value = query(request, tokenKey); selected = value; } catch (error) { return protocolError(error); }
+    if (selected === undefined) { return errorResponse(400, "InvalidRequest"); }
+    const q = selected;
+    const pairs = operationPairs(request);
+    const encode = parameter(pairs, "encoding-type") === "url";
+    let body = b"";
+    if (q.kind === "list") {
+        body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">";
+        listingText(body, "Name", q.bucket, false);
+        listingOptions(body, q, encode);
+        body += utf8(
+            `<KeyCount>${page.rows.length}</KeyCount><MaxKeys>${q.limit}</MaxKeys><IsTruncated>${page.truncated}</IsTruncated>`
+        );
+        const continuation = parameter(pairs, "continuation-token");
+        if (continuation.byteLength > 0) { listingText(body, "ContinuationToken", continuation, false); }
+        for (const row of page.rows) {
+            if (row.group) {
+                commonPrefixXml(body, row, encode);
+            } else {
+                body += b"<Contents>";
+                listingText(body, "Key", row.key, encode);
+                body += utf8(
+                    `<LastModified>${Time.iso(row.modified)}</LastModified><ETag>&quot;${row.etag}&quot;</ETag><Size>${row.size}</Size><StorageClass>STANDARD</StorageClass></Contents>`
+                );
+            }
+        }
+        if (page.truncated && page.rows.length > 0) {
+            body += b"<NextContinuationToken>";
+            escape(body, token(tokenKey, q.bucket, `${q.prefix}\u0000${q.delimiter}`, page.next.key));
+            body += b"</NextContinuationToken>";
+        }
+        body += b"</ListBucketResult>";
+    } else if (q.kind === "versions") {
+        body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">";
+        listingText(body, "Name", q.bucket, false);
+        listingOptions(body, q, encode);
+        listingText(body, "KeyMarker", q.after.key, encode);
+        let marker = "";
+        if (q.after.version > 0) { marker = `${q.after.version}`; }
+        listingText(body, "VersionIdMarker", marker, false);
+        body += utf8(`<MaxKeys>${q.limit}</MaxKeys><IsTruncated>${page.truncated}</IsTruncated>`);
+        for (const row of page.rows) {
+            if (row.group) { commonPrefixXml(body, row, encode); continue; }
+            let tag = "Version";
+            if (row.deleted) { tag = "DeleteMarker"; }
+            body += utf8(`<${tag}>`);
+            listingText(body, "Key", row.key, encode);
+            body += utf8(
+                `<VersionId>${row.version}</VersionId><IsLatest>${row.latest}</IsLatest><LastModified>${Time.iso(row.modified)}</LastModified>`
+            );
+            if (!row.deleted) {
+                body += utf8(
+                    `<ETag>&quot;${row.etag}&quot;</ETag><Size>${row.size}</Size><StorageClass>STANDARD</StorageClass>`
+                );
+            }
+            body += utf8(`</${tag}>`);
+        }
+        if (page.truncated && page.rows.length > 0) {
+            listingText(body, "NextKeyMarker", page.next.key, encode);
+            let nextVersion = "";
+            if (page.next.version > 0) { nextVersion = `${page.next.version}`; }
+            listingText(body, "NextVersionIdMarker", nextVersion, false);
+        }
+        body += b"</ListVersionsResult>";
+    } else if (q.kind === "uploads") {
+        body = b"<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">";
+        listingText(body, "Bucket", q.bucket, false);
+        listingOptions(body, q, encode);
+        listingText(body, "KeyMarker", q.after.key, encode);
+        listingText(body, "UploadIdMarker", q.after.upload, false);
+        body += utf8(`<MaxUploads>${q.limit}</MaxUploads><IsTruncated>${page.truncated}</IsTruncated>`);
+        if (page.truncated && page.rows.length > 0) {
+            listingText(body, "NextKeyMarker", page.next.key, encode);
+            listingText(body, "NextUploadIdMarker", page.next.upload, false);
+        }
+        for (const row of page.rows) {
+            if (row.group) { commonPrefixXml(body, row, encode); continue; }
+            body += b"<Upload>";
+            listingText(body, "Key", row.key, encode);
+            listingText(body, "UploadId", row.upload, false);
+            body += utf8(`<Initiated>${Time.iso(row.modified)}</Initiated></Upload>`);
+        }
+        body += b"</ListMultipartUploadsResult>";
+    } else {
+        body = b"<ListPartsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>";
+        escape(body, q.bucket);
+        body += b"</Bucket><Key>";
+        escape(body, q.key);
+        body += b"</Key><UploadId>";
+        escape(body, q.uploadId);
+        body += utf8(
+            `</UploadId><PartNumberMarker>${q.after.part}</PartNumberMarker><MaxParts>${q.limit}</MaxParts><IsTruncated>${page.truncated}</IsTruncated>`
+        );
+        if (page.truncated && page.rows.length > 0) {
+            body += utf8(`<NextPartNumberMarker>${page.next.part}</NextPartNumberMarker>`);
+        }
+        for (const row of page.rows) {
+            body += utf8(
+                `<Part><PartNumber>${row.part}</PartNumber><LastModified>${Time.iso(row.modified)}</LastModified><ETag>"${row.etag}"</ETag><Size>${row.size}</Size></Part>`
+            );
+        }
+        body += b"</ListPartsResult>";
+    } return xml(200, body);
+}
+function multipart(
+    state: Object.State,
+    request: Http.Request,
+    a: Auth,
+    bucket: string,
+    key: string,
+    pairs: Vec<Pair>,
+    now: i64,
+    upload: (tenant: string, data: bytes, generation: i64) => Vec<Store.Receipt> throws string,
+    fetch: (blob: Store.Identity) => bytes throws string,
+    deferCopy: bool,
+    captured: Option<Object.Version>
+): Prepared throws string {
+    let begin = false;
+    for (const p of pairs) {
+        if (p.name === "uploads") {
+            begin = true;
+        } else if (p.name !== "uploadId"
+                && p.name !== "partNumber"
+                && p.name !== "max-parts"
+                && p.name !== "part-number-marker") {
+                    return completed(a.requestId, errorResponse(501, "NotImplemented"));
+                }
+    }
+    const tenant = a.credential.tenant;
+    const id = parameter(pairs, "uploadId");
+    if (begin) {
+        if (pairs.length !== 1 || request.method !== "POST" || request.body.length !== 0) {
+            return completed(a.requestId, errorResponse(400, "InvalidRequest"));
+        }
+        const entry = entryFor(request, bucket, key, [], b"", now);
+        return planned(a.requestId, { kind: "beginUpload", tenant, id: a.requestId, entry });
+    }
+    let pending: Option<Object.Upload>= undefined;
+    try {
+        const u = Object.upload(state, tenant, bucket, key, id);
+        pending = u;
+    } catch (e) {
+        return completed(a.requestId, errorResponse(404, e));
+    }
+    const u = pending!;
+    if (request.method === "DELETE" && pairs.length === 1) {
+        return planned(a.requestId, { kind: "abortUpload", tenant, id });
+    }
+    if (request.method === "PUT" && pairs.length === 2 && parameter(pairs, "partNumber").byteLength > 0) {
+        const number = integer(parameter(pairs, "partNumber"));
+        if (number < 1 || number > 10000 || request.body.length > 16777216) {
+            return completed(a.requestId, errorResponse(400, "InvalidArgument"));
+        }
+        if (
+            field(request, "x-amz-object-lock-legal-hold").byteLength > 0
+                || field(request, "x-amz-object-lock-retain-until-date").byteLength > 0
+                || field(request, "x-amz-object-lock-mode").byteLength > 0
+        ) {
+            return completed(a.requestId, errorResponse(400, "InvalidArgument"));
+        }
+        if (field(request, "x-amz-copy-source").byteLength > 0) {
+            const source = copySource(state, request, tenant, captured, now);
+            const selected = byteRange(field(request, "x-amz-copy-source-range"), source.size);
+            const e = entryFor(request, bucket, key, [], b"", now);
+            const plan = planned(
+                a.requestId, { kind: "putPart", tenant, id, part: { number, entry: e }, chunks: [] }
+            );
+            if (deferCopy) { return plan; }
+            return transferPart({
+                prepared: plan, source, start: selected.start, end: selected.end, maxChunks: state.maxChunks
+            }, state.policy.generation, upload, fetch, () => {
+                return true;
+            });
+        }
+        const chunks = storeChunks(state, tenant, request.body, upload);
+        const e = entryFor(request, bucket, key, identities(chunks), request.body, now);
+        return planned(a.requestId, { kind: "putPart", tenant, id, part: { number, entry: e }, chunks });
+    }
+    if (request.method === "POST" && pairs.length === 1) {
+        let tags: Vec<Object.PartTag>= [];
+        try {
+            const p = completion(request.body);
+            tags = p;
+        } catch (e) {
+            return completed(a.requestId, errorResponse(400, e));
+        }
+        let parts: Vec<Object.Part>= [];
+        try {
+            const p = Object.selected(u, tags);
+            parts = p;
+        } catch (e) {
+            return completed(a.requestId, errorResponse(400, e));
+        }
+        // Compute the composite S3 multipart ETag from each part's digest without synchronously re-reading multi-GB payloads.
+        let combined = b"";
+        for (const p of parts) {
+            const raw = Text.hexDecode(p.entry.etag);
+            if (raw !== undefined) { combined += Crypto.md5(raw); }
+            else { combined += Crypto.md5(utf8(p.entry.etag)); }
+        }
+        const multipartEtag = `${Text.hexEncode(Crypto.md5(combined))}-${parts.length}`;
+        let current: Option<Object.Entry>= undefined;
+        try { current = Object.get(state, tenant, bucket, key); } catch {}
+        if (condition(request, current, now) !== 0) {
+            return completed(a.requestId, errorResponse(412, "PreconditionFailed"));
+        }
+        return planned(
+            a.requestId,
+            {
+                kind: "completeUpload",
+                tenant,
+                id,
+                parts: tags,
+                baseVersion: Object.version(state, bucket, key),
+                etag: multipartEtag,
+                modified: now
+            }
+        );
+    }
+    return completed(a.requestId, errorResponse(501, "NotImplemented"));
+}
+function condition(request: Http.Request, current: Option<Object.Entry>, nowMs: i64): i64 {
+    let tag: string | undefined = undefined; let modified: i64 | undefined = undefined;
+    const entry = current;
+    if (entry !== undefined) { tag = `"${entry.etag}"`; modified = entry.modified; }
+    return Http.precondition(request, tag, modified, nowMs);
+}
+function token(tokenKey: bytes, bucket: string, prefix: string, key: string): string {
+    const encoded = Text.base64Encode(utf8(key));
+    const mac = Text.hexEncode(Crypto.hmacSha256(tokenKey, utf8(`${bucket}\n${prefix}\n${encoded}`)));
+    return `${encoded}.${mac}`;
+}
+function afterToken(tokenKey: bytes, bucket: string, prefix: string, value: string): string throws string {
+    const dot = value.byteIndexOf(".");
+    if (dot < 0) { throw "InvalidToken"; }
+    const encoded = value.byteSlice(0, dot);
+    const signature = value.byteSlice(dot + 1, value.byteLength);
+    const mac = Text.hexEncode(Crypto.hmacSha256(tokenKey, utf8(`${bucket}\n${prefix}\n${encoded}`)));
+    if (!Crypto.equal(utf8(signature), utf8(mac))) { throw "InvalidToken"; }
+    const data = Text.base64Decode(encoded);
+    if (data !== undefined) { if (data.isUtf8(0, data.length)) { return string(data); } }
+    throw "InvalidToken";
+}
+type ByteRange = {start: i64; end: i64;};
+function byteRange(value: string, size: i64): ByteRange throws string {
+    if (value.byteLength === 0) { return { start: 0, end: size }; }
+    const matched = Http.parseByteRange(value, size);
+    switch (matched.kind) {
+        case "valid": { const span = matched.span; return { start: span.start, end: span.end }; }
+        case "malformed": { break; }
+        case "unsatisfiable": { break; }
+    }
+    throw "InvalidRange";
+}
+/** Native callers own an authority read barrier and must retain immutable
+ * roots across I/O and publication; these functions acquire no lease. upload
+ * durably fans out bounded chunks; committed apply verifies every receipt. */
+export function prepare(
+    state: Object.State,
+    request: Http.Request,
+    credentials: Vec<Credential>,
+    region: string,
+    nowMs: i64,
+    upload: (tenant: string, data: bytes, generation: i64) => Vec<Store.Receipt> throws string,
+    fetch: (blob: Store.Identity) => bytes throws string
+): Prepared throws string {
+    return prepareTrusted(state, request, credentials, region, nowMs, upload, fetch, false);
+}
+/** prepare, where SECURE says that the request came over TLS. */
+export function prepareTrusted(
+    state: Object.State,
+    request: Http.Request,
+    credentials: Vec<Credential>,
+    region: string,
+    nowMs: i64,
+    upload: (tenant: string, data: bytes, generation: i64) => Vec<Store.Receipt> throws string,
+    fetch: (blob: Store.Identity) => bytes throws string,
+    secure: bool
+): Prepared throws string {
+    try {
+        const p = prepareInner(state, request, credentials, region, nowMs, upload, fetch, secure);
+        return p;
+    } catch (e) {
+        if (protocolStatus(e) > 0) { return completed("", protocolError(e)); }
+        throw e; }
+}
+function prepareInner(
+    state: Object.State,
+    incoming: Http.Request,
+    credentials: Vec<Credential>,
+    region: string,
+    nowMs: i64,
+    upload: (tenant: string, data: bytes, generation: i64) => Vec<Store.Receipt> throws string,
+    fetch: (blob: Store.Identity) => bytes throws string,
+    secure: bool
+): Prepared throws string {
+    let authenticated: Option<Auth>= undefined;
+    try {
+        const a = auth(incoming, credentials, region, nowMs, secure);
+        authenticated = a;
+    } catch (e) {
+        return completed("", protocolError(e));
+    }
+    const request: Http.Request = {
+        method: incoming.method, path: incoming.path, headers: incoming.headers, body: authenticated!.body
+    };
+    return prepareAuthorized(state, request, authenticated!, nowMs, upload, fetch, false, undefined);
+}
+/** A trusted adapter calls this only after authentication of the original
+ * request and complete payload verification. request contains decoded payload
+ * bytes and the selected semantic path; a.requestId retains the original
+ * signed host/path identity. This operation does not establish authentication. */
+export function prepareAuthorized(
+    state: Object.State,
+    request: Http.Request,
+    a: Auth,
+    nowMs: i64,
+    upload: (tenant: string, data: bytes, generation: i64) => Vec<Store.Receipt> throws string,
+    fetch: (blob: Store.Identity) => bytes throws string,
+    headOnly: bool,
+    captured: Option<Object.Version>
+): Prepared throws string {
+    const tenant = a.credential.tenant;
+    const pairs = operationPairs(request);
+    const route = target(request);
+    const bucket = route.bucket;
+    const key = route.key;
+    if (!Object.validBucket(bucket)) {
+        return completed(a.requestId, errorResponse(400, "InvalidBucketName"));
+    }
+    profile(request);
+    const paged = query(request, state.policy.key);
+    if (paged !== undefined) {
+        try {
+            const page = Object.queryPage(state, tenant, paged);
+            return completed(a.requestId, pageResponse(request, page, state.policy.key));
+        } catch (error) {
+            return completed(a.requestId, protocolError(error));
+        }
+    }
+    if (key.byteLength === 0) {
+        if (request.method === "PUT" && pairs.length === 0) {
+            if (request.body.length > 0) {
+                return completed(a.requestId, errorResponse(501, "NotImplemented"));
+            }
+            return planned(a.requestId, { kind: "bucket", tenant, name: bucket, remove: false });
+        }
+        if (!Object.authorized(state, tenant, bucket)) {
+            return completed(a.requestId, errorResponse(403, "AccessDenied"));
+        }
+        if (request.method === "GET" && pairs.length === 1 && pairs[0].name === "versioning") {
+            return completed(
+                a.requestId,
+                xml(
+                    200,
+                    b"<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>Enabled</Status></VersioningConfiguration>"
+                )
+            );
+        }
+        if (pairs.length > 0) { return completed(a.requestId, errorResponse(501, "NotImplemented")); }
+        if (request.method === "HEAD") { return completed(a.requestId, { status: 200, headers: [], body: b"" }); }
+        if (request.method === "DELETE") {
+            return planned(a.requestId, { kind: "bucket", tenant, name: bucket, remove: true });
+        }
+        return completed(a.requestId, errorResponse(501, "NotImplemented"));
+    }
+    if (!Object.validKey(key)) { return completed(a.requestId, errorResponse(400, "InvalidArgument")); }
+    if (!Object.authorized(state, tenant, bucket)) {
+        return completed(a.requestId, errorResponse(403, "AccessDenied"));
+    }
+    for (const p of pairs) {
+        if (p.name === "uploads" || p.name === "uploadId") {
+            return multipart(state, request, a, bucket, key, pairs, nowMs, upload, fetch, headOnly, captured);
+        }
+    }
+    for (const p of pairs) {
+        if (p.name !== "versionId" && p.name !== "legal-hold" && p.name !== "retention") {
+            return completed(a.requestId, errorResponse(501, "NotImplemented"));
+        }
+    }
+    let selected = Object.version(state, bucket, key);
+    const rawVersion = parameter(pairs, "versionId");
+    if (rawVersion.byteLength > 0) {
+        try {
+            const n = integer(rawVersion);
+            selected = n;
+        } catch (e) {
+            return completed(a.requestId, errorResponse(400, e));
+        }
+        if (selected <= 0) { return completed(a.requestId, errorResponse(400, "InvalidArgument")); }
+    }
+    let current: Option<Object.Entry>= undefined;
+    let deleted = false;
+    try {
+        const v = Object.getVersion(state, tenant, bucket, key, selected);
+        current = v.entry;
+        deleted = v.deleted;
+    } catch { /* no such version: current stays undefined */ }
+    if (rawVersion.byteLength > 0 && current === undefined) {
+        return completed(a.requestId, errorResponse(404, "NoSuchVersion"));
+    }
+    if (deleted && request.method !== "DELETE" && request.method !== "PUT") {
+        return completed(a.requestId, deletedResponse(selected, rawVersion.byteLength > 0));
+    }
+    let protection = "";
+    for (const p of pairs) {
+        if (p.name === "legal-hold" || p.name === "retention") {
+            if (protection.byteLength > 0) {
+                return completed(a.requestId, errorResponse(400, "InvalidArgument"));
+            }
+            protection = p.name;
+        }
+    }
+    if (protection.byteLength > 0) {
+        if (current === undefined || deleted) {
+            return completed(a.requestId, errorResponse(404, "NoSuchKey"));
+        }
+        const e = current;
+        if (request.method === "PUT") {
+            let held = false; let until: i64 = 0;
+            if (protection === "legal-hold") {
+                const body = document(request.body, "LegalHold");
+                if (body === "<Status>ON</Status>") {
+                    held = true;
+                } else if (body === "<Status>OFF</Status>") {
+                    held = false;
+                } else {
+                    return completed(a.requestId, errorResponse(400, "MalformedXML"));
+                }
+            }
+            else {
+                let rest = document(request.body, "Retention").trim();
+                let mode = "";
+                let rawDate = "";
+                while (rest.byteLength > 0) {
+                    if (rest.startsWith("<Mode>") && mode.byteLength === 0) {
+                        const stop = rest.byteIndexOf("</Mode>");
+                        if (stop < 6) { return completed(a.requestId, errorResponse(400, "MalformedXML")); }
+                        mode = rest.byteSlice(6, stop).trim();
+                        rest = rest.byteSlice(stop + 7, rest.byteLength).trim();
+                    } else if (rest.startsWith("<RetainUntilDate>") && rawDate.byteLength === 0) {
+                        const stop = rest.byteIndexOf("</RetainUntilDate>");
+                        if (stop < 17) { return completed(a.requestId, errorResponse(400, "MalformedXML")); }
+                        rawDate = rest.byteSlice(17, stop).trim();
+                        rest = rest.byteSlice(stop + 18, rest.byteLength).trim();
+                    } else {
+                        return completed(a.requestId, errorResponse(400, "MalformedXML"));
+                    }
+                }
+                if (mode.byteLength === 0 || rawDate.byteLength === 0) {
+                    return completed(a.requestId, errorResponse(400, "MalformedXML"));
+                }
+                if (mode !== "COMPLIANCE" && mode !== "GOVERNANCE") {
+                    return completed(a.requestId, errorResponse(400, "MalformedXML"));
+                }
+                try { const at = Time.parseIso(rawDate); until = at; }
+                catch { return completed(a.requestId, errorResponse(400, "InvalidArgument")); }
+                if (until <= nowMs) { return completed(a.requestId, errorResponse(400, "InvalidArgument")); }
+            }
+            if (protection === "legal-hold") {
+                return planned(a.requestId, { kind: "setLegalHold", tenant, bucket, key, version: e.version, held });
+            }
+            return planned(
+                a.requestId, { kind: "extendRetention", tenant, bucket, key, version: e.version, retainUntil: until }
+            );
+        }
+        if (request.method !== "GET") {
+            return completed(a.requestId, errorResponse(501, "NotImplemented"));
+        }
+        if (protection === "legal-hold") {
+            let status = "OFF";
+            if (e.held) { status = "ON"; }
+            return completed(
+                a.requestId,
+                xml(
+                    200,
+                    utf8(
+                        `<LegalHold xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>${status}</Status></LegalHold>`
+                    )
+                )
+            );
+        }
+        if (e.retainUntil === 0) {
+            return completed(a.requestId, errorResponse(404, "NoSuchObjectLockConfiguration"));
+        }
+        return completed(
+            a.requestId,
+            xml(
+                200,
+                utf8(
+                    `<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Mode>COMPLIANCE</Mode><RetainUntilDate>${Time.iso(e.retainUntil)}</RetainUntilDate></Retention>`
+                )
+            )
+        );
+    }
+    let visible = current;
+    if (deleted) { visible = undefined; }
+    const conditional = condition(request, visible, nowMs);
+    if (conditional !== 0) {
+        if (conditional === 304) {
+            return completed(a.requestId, { status: 304, headers: representationHeaders(visible!), body: b"" });
+        }
+        return completed(a.requestId, errorResponse(412, "PreconditionFailed"));
+    }
+    const base = Object.version(state, bucket, key);
+    if (request.method === "DELETE") {
+        if (rawVersion.byteLength > 0) {
+            return planned(a.requestId, { kind: "removeVersion", tenant, bucket, key, version: selected, now: nowMs });
+        }
+        return planned(a.requestId, { kind: "delete", tenant, bucket, key, baseVersion: base, modified: nowMs });
+    }
+    if (request.method === "PUT") {
+        if (rawVersion.byteLength > 0) {
+            return completed(a.requestId, errorResponse(400, "InvalidArgument"));
+        }
+        const copy = field(request, "x-amz-copy-source"); if (copy.byteLength > 0) {
+            if (field(request, "x-amz-copy-source-range").byteLength > 0) {
+                return completed(a.requestId, errorResponse(400, "InvalidRequest"));
+            }
+            const source = copySource(state, request, tenant, captured, nowMs);
+            let e = entryFor(request, bucket, key, source.chunks, b"", nowMs);
+            e.size = source.size;
+            e.etag = source.etag;
+            const directive = field(request, "x-amz-metadata-directive");
+            if (directive.byteLength === 0 || directive === "COPY") {
+                e.metadata = source.metadata;
+                e.contentType = source.contentType;
+            } else if (directive !== "REPLACE") {
+                return completed(a.requestId, errorResponse(400, "InvalidArgument"));
+            }
+            return planned(
+                a.requestId,
+                {
+                    kind: "copy",
+                    tenant,
+                    sourceBucket: source.bucket,
+                    sourceKey: source.key,
+                    sourceVersion: source.version,
+                    entry: e,
+                    baseVersion: base
+                }
+            );
+        }
+        const template = entryFor(request, bucket, key, [], request.body, nowMs);
+        const chunks = storeChunks(state, tenant, request.body, upload);
+        let e = template;
+        e.chunks = identities(chunks);
+        return planned(a.requestId, { kind: "put", tenant, entry: e, chunks, baseVersion: base });
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+        return completed(a.requestId, errorResponse(501, "NotImplemented"));
+    }
+    if (current === undefined) { return completed(a.requestId, errorResponse(404, "NoSuchKey")); }
+    const e = current;
+    if (!headOnly && e.size > Http.MOST_BODY) {
+        return completed(a.requestId, errorResponse(501, "NotImplemented"));
+    }
+    const plan = representation(request, e, nowMs);
+    if (plan.response.status !== 200 && plan.response.status !== 206) {
+        return completed(a.requestId, plan.response);
+    }
+    let body = b"";
+    if (request.method === "GET" && !headOnly) {
+        let cursor = Store.dense(tenant, e.chunks, e.size, plan.start, plan.end);
+        while (true) { const piece = cursor.next(fetch); if (piece === undefined) { break; } body += piece; }
+        if (
+            body.length !== plan.end - plan.start
+                || (plan.response.status === 200 && !e.etag.includes("-") && Text.hexEncode(Crypto.sha256(body)) !== e.etag)
+        ) {
+            throw "object manifest digest mismatch";
+        }
+    }
+    return completed(a.requestId, { status: plan.response.status, headers: plan.response.headers, body });
+}
+function profile(request: Http.Request): bool throws string {
+    for (const h of request.headers) {
+        const name = h.name.toLowerCase();
+        if (
+            name.startsWith("x-amz-")
+                && name !== "x-amz-date"
+                && name !== "x-amz-content-sha256"
+                && name !== "x-amz-decoded-content-length"
+                && !name.startsWith("x-amz-meta-")
+                && name !== "x-amz-object-lock-mode"
+                && name !== "x-amz-object-lock-retain-until-date"
+                && name !== "x-amz-object-lock-legal-hold"
+                && name !== "x-amz-copy-source"
+                && name !== "x-amz-copy-source-range"
+                && name !== "x-amz-metadata-directive"
+                && name !== "x-amz-copy-source-if-match"
+                && name !== "x-amz-copy-source-if-none-match"
+                && name !== "x-amz-copy-source-if-modified-since"
+                && name !== "x-amz-copy-source-if-unmodified-since"
+                && name !== "x-amz-sdk-checksum-algorithm"
+                && name !== "x-amz-checksum-algorithm"
+                && name !== "x-amz-checksum-type"
+                && name !== "x-amz-checksum-mode"
+                && name !== "x-amz-checksum-sha256"
+                && name !== "x-amz-checksum-crc32"
+                && name !== "x-amz-checksum-crc32c"
+        ) {
+            throw "NotImplemented";
+        }
+        if (
+            name === "content-encoding"
+                && (
+                    h.value !== "aws-chunked"
+                        || field(request, "x-amz-content-sha256") !== "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+                )
+        ) {
+            throw "NotImplemented";
+        }
+    }
+    return true;
+}
+function deletedResponse(version: i64, explicit: bool): Http.Response {
+    let status: i64 = 404;
+    if (explicit) { status = 405; }
+    const response = errorResponse(status, "NoSuchKey");
+    let headers = response.headers;
+    headers.push({ name: "x-amz-delete-marker", value: "true" });
+    headers.push({ name: "x-amz-version-id", value: `${version}` });
+    return { status, headers, body: response.body };
+}
+/** A read response and the byte range of the object that its body holds. */
+export type ReadPlan = {response: Http.Response; start: i64; end: i64;};
+function representationHeaders(e: Object.Entry): Vec<Http.Header> {
+    let headers = [
+        ({ name: "etag", value: `"${e.etag}"` } satisfies Http.Header),
+        { name: "content-type", value: e.contentType },
+        { name: "last-modified", value: Http.httpDate(e.modified) },
+        { name: "x-amz-version-id", value: `${e.version}` },
+        { name: "accept-ranges", value: "bytes" }
+    ];
+    for (const m of e.metadata) { headers.push({ name: `x-amz-meta-${m.name}`, value: m.value }); }
+    if (e.held) { headers.push({ name: "x-amz-object-lock-legal-hold", value: "ON" }); }
+    if (e.retainUntil > 0) {
+        headers.push({ name: "x-amz-object-lock-mode", value: "COMPLIANCE" });
+        headers.push({ name: "x-amz-object-lock-retain-until-date", value: Time.iso(e.retainUntil) });
+    }
+    return headers;
+}
+function representation(request: Http.Request, e: Object.Entry, nowMs: i64): ReadPlan {
+    let range = field(request, "range");
+    const value2 = Http.header(request.headers, "if-range");
+    if (value2 !== undefined) {
+        if (!Http.rangeValidatorMatches(value2, `"${e.etag}"`, e.modified, nowMs)) { range = ""; }
+    }
+    let selected: ByteRange = { start: 0, end: e.size };
+    try {
+        const value = byteRange(range, e.size);
+        selected = value;
+    } catch {
+        const response = errorResponse(416, "InvalidRange");
+        let headers = response.headers;
+        headers.push({ name: "content-range", value: `bytes */${e.size}` });
+        return { response: { status: 416, headers, body: response.body }, start: 0, end: 0 }; }
+    let headers = representationHeaders(e);
+    headers.push({ name: "content-length", value: `${selected.end - selected.start}` });
+    let status: i64 = 200;
+    if (range.byteLength > 0) {
+        status = 206;
+        headers.push({ name: "content-range", value: `bytes ${selected.start}-${selected.end-1}/${e.size}` });
+    }
+    return { response: { status, headers, body: b"" }, start: selected.start, end: selected.end };
+}
+/** Version was captured and pinned by the sole Volume authority. Header and
+ * condition evaluation never reacquires a newer mutable head during a read. */
+export function readPlan(request: Http.Request, version: Object.Version, nowMs: i64): ReadPlan throws string {
+    profile(request);
+    if (version.deleted) {
+        return { response: deletedResponse(
+            version.entry.version, parameter(operationPairs(request), "versionId").byteLength > 0
+        ), start: 0, end: 0 };
+    }
+    const conditional = condition(request, version.entry, nowMs);
+    if (conditional === 304) {
+        return {
+            response: { status: 304, headers: representationHeaders(version.entry), body: b"" }, start: 0, end: 0
+        };
+    }
+    if (conditional !== 0) { return { response: errorResponse(412, "PreconditionFailed"), start: 0, end: 0 }; }
+    return representation(request, version.entry, nowMs);
+}
+/** What an S3 request names: bucket, key, version and upload, and whether it reads or uploads. */
+export type Target = {bucket: string; key: string; version: i64; uploadId: string; read: bool; upload: bool;};
+/** Select a semantic path AFTER authenticating the original request. An empty
+ * endpointHost keeps path-style routing. Otherwise the exact configured Host
+ * authority (including any port) admits path style, and only a valid bucket
+ * prefix followed by '.' and that authority admits virtual-host style.
+ * No forwarded header, DNS lookup, suffix guess, URI decoding or dot/empty
+ * segment normalization changes this selection. SigV4 always uses the original
+ * request; the returned request must never be reauthenticated as that request. */
+export function addressRequest(request: Http.Request, endpointHost: string): Http.Request throws string {
+    if (endpointHost.byteLength === 0) { return request; }
+    if (endpointHost.byteLength > 255 || endpointHost !== endpointHost.toLowerCase()) {
+        throw "InvalidArgument";
+    }
+    for (const c of utf8(endpointHost)) {
+        if (!((c >= 97u && c <= 122u) || Text.asciiDigit(c) || c === 45u || c === 46u || c === 58u)) {
+            throw "InvalidArgument";
+        }
+    }
+    if (!request.path.startsWith("/")) { throw "InvalidURI"; }
+    let host = "";
+    let count: i64 = 0;
+    for (const h of request.headers) {
+        if (h.name.toLowerCase() === "host") { host = h.value.toLowerCase(); count += 1; }
+    }
+    if (count !== 1 || host.byteLength > 320) { throw "InvalidRequest"; }
+    if (host === endpointHost) { return request; }
+    // A Host field may carry the port (RFC 9110 7.2). An endpoint that names no
+    // port matches the host part; an endpoint with a port matches it exactly.
+    if (!endpointHost.includes(":")) {
+        const parsed = Http.url(`http://${host}/`);
+        if (parsed !== undefined) { host = parsed.host; } else { throw "InvalidRequest"; }
+    }
+    if (host === endpointHost) { return request; }
+    const suffix = `.${endpointHost}`; if (!host.endsWith(suffix)) { throw "InvalidRequest"; }
+    const bucket = host.byteSlice(0, host.byteLength - suffix.byteLength);
+    if (!Object.validBucket(bucket)) { throw "InvalidBucketName"; }
+    if (bucket.byteLength + 1 > Http.MOST_HEAD - request.path.byteLength) { throw "InvalidURI"; }
+    return { method: request.method, path: `/${bucket}${request.path}`, headers: request.headers, body: request.body };
+}
+/** Route classification uses the same canonical operation query owner. The
+ * Volume derives committed mutation intents independently before publication. */
+export function viewActions(request: Http.Request): i64 throws string {
+    const route = target(request);
+    if (request.method === "GET" || request.method === "HEAD") { return Access.READ; }
+    if (route.key.byteLength === 0) { return Access.BUCKET; }
+    const pairs = operationPairs(request);
+    for (const pair of pairs) {
+        if (pair.name === "legal-hold") { return Access.HOLD; }
+        if (pair.name === "retention") { return Access.RETENTION; }
+    }
+    if (request.method === "DELETE" && route.uploadId.byteLength === 0) { return Access.DELETE; }
+    if (completes(request)) { return Access.READ | Access.WRITE; }
+    return Access.WRITE;
+}
+/** Whether REQUEST completes a multipart upload (POST with uploadId). */
+export function completes(request: Http.Request): bool { if (request.method !== "POST") {
+    return false;
+} try { const pairs = operationPairs(request);
+    return parameter(pairs, "uploadId").byteLength > 0;
+} catch { return false;
+}}
+/** The S3 owner alone classifies routes. Version zero means the current head. */
+export function target(request: Http.Request): Target throws string {
+    let path = "";
+    const value = Http.decode(Http.pathOf(request), false);
+    if (value !== undefined) { path = value; } else { throw "InvalidURI"; }
+    const slash = path.slice(1, path.length).indexOf("/");
+    let bucket = path.slice(1, path.length);
+    let key = "";
+    if (slash >= 0) { bucket = path.slice(1, slash + 1); key = path.slice(slash + 2, path.length); }
+    const pairs = operationPairs(request);
+    let version: i64 = 0;
+    const raw = parameter(pairs, "versionId");
+    if (raw.length > 0) { version = integer(raw); if (version <= 0) { throw "InvalidArgument"; } }
+    let read = (request.method === "GET" || request.method === "HEAD") && key.length > 0;
+    for (const p of pairs) { if (p.name !== "versionId") { read = false; } }
+    let upload = request.method === "PUT" && key.length > 0 && field(request, "x-amz-copy-source").length === 0;
+    if (
+        pairs.length > 0
+            && !(
+                pairs.length === 2
+                    && parameter(pairs, "uploadId").length > 0
+                    && parameter(pairs, "partNumber").length > 0
+            )
+    ) {
+        upload = false;
+    }
+    return Target(bucket, key, version, parameter(pairs, "uploadId"), read, upload);
+}
+/** The source of an x-amz-copy-source request, or none when the request has none. It fails when the header is not
+ * valid. */
+export function copyTarget(request: Http.Request): Option<Target> throws string {
+    let source = field(request, "x-amz-copy-source");
+    if (source.length === 0) { return undefined; }
+    if (request.body.length !== 0) { throw "InvalidRequest"; }
+    if (!source.startsWith("/")) { source = `/${source}`; }
+    const selected = target({ method: "GET", path: source, headers: [], body: b"" });
+    if (!selected.read || !Object.validBucket(selected.bucket) || !Object.validKey(selected.key)) {
+        throw "InvalidArgument";
+    }
+    return selected;
+}
+/** Reuse the complete route/condition/metadata owner without materializing GET
+ * bytes. The caller already verified the authenticated payload to its digest. */
+export function prepareVerified(
+    state: Object.State,
+    request: Http.Request,
+    head: HeadAuth,
+    digest: bytes,
+    now: i64,
+    upload: (tenant: string, data: bytes, generation: i64) => Vec<Store.Receipt> throws string,
+    fetch: (blob: Store.Identity) => bytes throws string,
+    headOnly: bool
+): Prepared throws string {
+    return prepareAuthorized(
+        state,
+        request,
+        { credential: head.credential, requestId: head.requestId(digest), body: request.body },
+        now,
+        upload,
+        fetch,
+        headOnly,
+        undefined
+    );
+}
+/** Replace only the immutable manifest of a successfully admitted empty-body
+ * PUT/UploadPart plan. Protection, conditions and route semantics stay owned
+ * by prepareAuthorized, and no metadata is published by this operation. */
+export function finishUpload(
+    plan: Prepared, id: string, chunks: Vec<Store.Chunk>, size: i64, digest: bytes, maxChunks: i64
+): Prepared throws string {
+    const command = Object.decode(plan.command, maxChunks);
+    switch (command.kind) {
+        case "put": { const tenant = command.tenant; const entry = command.entry; const base = command.baseVersion;
+            let e = entry;
+            e.chunks = identities(chunks);
+            e.size = size;
+            e.etag = Text.hexEncode(digest);
+            return planned(id, { kind: "put", tenant, entry: e, chunks, baseVersion: base });
+        }
+        case "putPart": { const tenant = command.tenant; const uploadId = command.id; const part = command.part;
+            let e = part.entry;
+            e.chunks = identities(chunks);
+            e.size = size;
+            e.etag = Text.hexEncode(digest);
+            return planned(
+                id, { kind: "putPart", tenant, id: uploadId, part: { number: part.number, entry: e }, chunks }
+            );
+        }
+        case "bucket": { break; }
+        case "delete": { break; }
+        case "removeVersion": { break; }
+        case "setLegalHold": { break; }
+        case "extendRetention": { break; }
+        case "beginUpload": { break; }
+        case "completeUpload": { break; }
+        case "abortUpload": { break; }
+        case "copy": { break; }
+    }
+    throw "InvalidRequest";
+}
+
+/** One captured source version, retained by the caller until publication.
+ * ByteRange owns the same grammar used by ordinary copies and reads. */
+export type PartCopy = {prepared: Prepared; source: Object.Entry; start: i64; end: i64; maxChunks: i64;};
+/** The source of an UploadPartCopy request, or none when the request is not one. It fails when it is not valid. */
+export function partCopyTarget(request: Http.Request): Option<Target> throws string {
+    const route = target(request); const pairs = operationPairs(request);
+    if (
+        request.method !== "PUT"
+            || route.key.byteLength === 0
+            || route.uploadId.byteLength === 0
+            || parameter(pairs, "partNumber").byteLength === 0
+    ) {
+        return undefined;
+    }
+    return copyTarget(request);
+}
+/** The source was authorized and pinned by Volume. All route, upload,
+ * protection, metadata and copy-condition checks use the canonical owner. */
+export function preparePartCopy(
+    state: Object.State, request: Http.Request, a: Auth, source: Object.Version, now: i64
+): PartCopy throws string {
+    if ((partCopyTarget(request)) === undefined) { throw "InvalidRequest"; }
+    const noUpload = (tenant: string, data: bytes, generation: i64): Vec<Store.Receipt> throws string => {
+        throw "copy admission cannot persist bytes";
+    };
+    const noFetch = (blob: Store.Identity): bytes throws string => {
+        throw "copy admission cannot fetch bytes";
+    };
+    const prepared = prepareAuthorized(state, request, a, now, noUpload, noFetch, true, source);
+    if (prepared.command.length === 0) {
+        return { prepared, source: source.entry, start: 0, end: 0, maxChunks: state.maxChunks };
+    }
+    const selected = byteRange(field(request, "x-amz-copy-source-range"), source.entry.size);
+    return { prepared, source: source.entry, start: selected.start, end: selected.end, maxChunks: state.maxChunks };
+}
+/** Drain only verified immutable pieces, preserving bounded byte residence.
+ * Admission counts the canonical command contribution before extending its
+ * manifest. Cancellation, fetch and staging failures never return a command.
+ * Whole-source copies also verify the captured aggregate digest; a range's
+ * new aggregate digest is computed from every selected, verified byte. */
+export function transferPart(
+    plan: PartCopy,
+    generation: i64,
+    upload: (tenant: string, data: bytes, generation: i64) => Vec<Store.Receipt> throws string,
+    fetch: (blob: Store.Identity) => bytes throws string,
+    active: () => bool
+): Prepared throws string {
+    if (plan.prepared.command.length === 0) { return plan.prepared; }
+    if (
+        plan.maxChunks < 1
+            || plan.maxChunks > 65536
+            || plan.end - plan.start > plan.maxChunks * Store.MAX_CHUNK
+            || plan.prepared.command.length > Object.MAX_SNAPSHOT
+    ) {
+        throw "EntityTooLarge";
+    }
+    let command = Object.decode(plan.prepared.command, plan.maxChunks);
+    let owner = "";
+    switch (command.kind) {
+        case "putPart": { const t = command.tenant; owner = t; break; }
+        case "put": { break; }
+        case "bucket": { break; }
+        case "delete": { break; }
+        case "removeVersion": { break; }
+        case "setLegalHold": { break; }
+        case "extendRetention": { break; }
+        case "beginUpload": { break; }
+        case "completeUpload": { break; }
+        case "abortUpload": { break; }
+        case "copy": { break; }
+    }
+    if (owner.byteLength === 0) { throw "InvalidRequest"; }
+    const tenant = owner;
+    let cursor = Store.dense(owner, plan.source.chunks, plan.source.size, plan.start, plan.end);
+    let batch = Store.uploadBatch(owner, plan.maxChunks);
+    let chunks: Vec<Store.Chunk>= [];
+    let digest = new Sha256();
+    let count: i64 = 0;
+    let bytes = plan.prepared.command.length;
+    while (true) {
+        if (!active()) { throw "CopyCancelled"; }
+        const part = cursor.next(fetch); if (part === undefined) { break; } const data = part;
+        if (
+            data.length <= 0
+                || data.length > Store.MAX_CHUNK
+                || data.length > plan.end - plan.start - count
+                || chunks.length >= plan.maxChunks
+        ) {
+            throw "copy part manifest mismatch";
+        }
+        digest.update(data); count += data.length;
+        if (!active()) { throw "CopyCancelled"; }
+        const chunk = batch.put(data, piece => { return upload(tenant, piece, generation); });
+        const added = Object.partChunkBytes(chunk);
+        if (added > Object.MAX_SNAPSHOT - bytes) { throw "EntityTooLarge"; }
+        bytes += added;
+        chunks.push(chunk);
+    }
+    if (!active()) { throw "CopyCancelled"; }
+    if (count !== plan.end - plan.start) { throw "copy part manifest mismatch"; }
+    const aggregate = digest.digest();
+    if (plan.start === 0 && plan.end === plan.source.size && !plan.source.etag.includes("-") && Text.hexEncode(aggregate) !== plan.source.etag) {
+        throw "copy source aggregate digest mismatch";
+    }
+    const result = finishUpload(plan.prepared, plan.prepared.requestId, chunks, count, aggregate, plan.maxChunks);
+    if (result.command.length !== bytes || result.command.length > Object.MAX_SNAPSHOT) {
+        throw "copy command admission mismatch";
+    }
+    return result;
+}

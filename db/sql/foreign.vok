@@ -1,0 +1,419 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Foreign tables: a table of another PostgreSQL or VokDB server, read and written through the session's RemoteLink
+// (conn.vok; pg/remote.vok makes it). A foreign table is SQL access to another server's data; it is not a shard of
+// this database: its server owns its rows, its order and its failover, and a query over it reads no snapshot shared
+// with this database's.
+//
+//   a read    the table is a source of the plan (plan.vok FILES of kind REMOTE): the optimizer pushes conditions into it
+//             and the executor asks the session for its rows (Conn.remoteReader), with the columns it reads and the
+//             conditions `column op constant`.
+//   a write   INSERT sends its rows as values; UPDATE and DELETE run at the server as the client wrote them, with the
+//             table's name there (Conn.foreignWrite). A partitioned table's routing reaches a foreign partition so.
+//   a commit  of a transaction block: one server that changed rows, and nothing here, commits alone. More than one
+//             party is a two-phase commit that this database coordinates and records in its own log (Conn.foreignCommit):
+//             the servers run PostgreSQL's PREPARE TRANSACTION and COMMIT PREPARED. A statement outside a block is
+//             one transaction at its server.
+//
+// The session never waits for a server (RemoteLink): a request not answered yet ends the statement with the error
+// `blocked`, and the statement runs again when the answer is here.
+//
+// An embedded database has no RemoteLink: its foreign tables answer 55000 as before, and it links no network client.
+import {Value, Schema, ColumnDef} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {Statement, Select, Expr, From, select, lit, expr, exprOf} from "@vok/model/sql/ast";
+import {bound, boundMutation, Bound} from "@vok/model/sql/render";
+import {Rows} from "@vok/model/sql/batch";
+import {bareName, hasAggregate} from "@vok/model/sql/parse";
+import {asText, asInt} from "@vok/model/sql/types/types";
+import {Engine, TWO_PHASE_KIND} from "../core/engine.vok";
+import {Conn} from "./conn.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {finishBacking} from "./plexec.vok";
+import {foreignPlace, noLink, columnsOf, RemoteStatement} from "./catalog/foreigndata.vok";
+import {Ctx, RemoteRead, RemoteSource, EQ, NE, LT, LE, GT, GE, constX} from "./exec/vm.vok";
+import {REMOTE} from "./source.vok";
+import {Rel, rel, FILES, VALUES} from "./exec/plan.vok";
+import {RemoteRequest, remoteRequests} from "./exec/exec.vok";
+import {permitColumns} from "./catalog/acl.vok";
+
+/** The record of a two-phase commit: catalog object TWO_PHASE gid, whose text is the connection options of each server
+ * that takes part, joined by U+0004, after one mark:
+ *   `?`  the intent, committed before any server prepares: a part prepared anywhere has a record here that names where.
+ *   none the decision to commit, written by the transaction itself: it commits with the rows, or not at all (`!` once
+ *        the resolver wrote it again, which proves it durable).
+ *   `-`  the decision to roll back: a server refused to prepare, or a check before the commit failed.
+ * The resolver (pg/resolver.vok) carries out a decision at each server and then deletes the record. An intent that no
+ * decision replaced, of a process that is gone (its gid names another start), is a transaction that did not commit:
+ * the resolver rolls its parts back. One of this process is a commit in flight, and stays. No part is ever ended by a
+ * time limit. */
+export const TWO_PHASE = TWO_PHASE_KIND;
+/** The start of each gid of the two-phase commits of the process that started at BOOT, on the branch HISTORY. */
+function gidOf(history: string, boot: i64): string { return `vokdb_${history.byteSlice(0, 8)}_${boot}_`; }
+/** The comparisons a server takes, by the executor's operator. */
+function comparison(op: i64): string {
+    if (op === EQ) { return "="; }
+    if (op === NE) { return "<>"; }
+    if (op === LT) { return "<"; }
+    if (op === LE) { return "<="; }
+    if (op === GT) { return ">"; }
+    if (op === GE) { return ">="; }
+    return "";
+}
+/** How a subscription's statement connects to its publisher (subscription.vok SubActor.reach); none without a link. */
+export function Conn.reacher(self: Conn): Option<(options: Vec<string>, what: string) => bool throws DbError> {
+    const link = self.remote;
+    if (link === undefined) { return undefined; }
+    const run = link.run;
+    return (options, what): bool => {
+        try { run(options, [{ sql: "SELECT 1", params: [] }], [], false, false); } catch (error) {
+            if (error.code.kind === "blocked") { throw error; }
+            throw dbError({ kind: "sqlstate", state: "08006" }, `${what}: ${error.message}`);
+        }
+        return true;
+    };
+}
+/** CTX with the rows of the foreign tables of PLANS (vm.vok RemoteAnswer), taken before a plan runs: the plan's tasks
+ * then read data, and a stored read can give its rows after the statement. A source that comes twice in the plans with
+ * different requests is asked once, for every row and the columns of both. It throws `blocked` while a server works. */
+export function Conn.foreignRows(self: mut Conn, ctx0: Ctx, plans: Vec<Rel>): Ctx throws DbError {
+    const read = self.remoteReader();
+    if (read === undefined) { return ctx0; }
+    let requests: Vec<RemoteRequest> = [];
+    for (const plan of plans) { remoteRequests(plan, [], ctx0, requests); }
+    if (requests.length === 0) { return ctx0; }
+    let ctx = ctx0; let asked: Vec<RemoteRequest> = [];
+    for (const request of requests) {
+        let known = false;
+        for (const answer of ctx.remote) { if (answer.id === request.id) { known = true; } }
+        if (known) { continue; }
+        let merged = -1;
+        for (const i of range(0, asked.length)) { if (asked[i].id === request.id) { merged = i; } }
+        if (merged < 0) { asked.push(request); continue; }
+        // The same source at two places of the plan: every row, and the columns either reads.
+        let both = asked[merged];
+        both.source.terms = [];
+        if (both.source.read.length === 0 || request.source.read.length === 0) { both.source.read = []; }
+        else { for (const i of range(0, both.source.read.length)) { if (request.source.read[i]) { both.source.read[i] = true; } } }
+        asked[merged] = both;
+    }
+    for (const request of asked) {
+        ctx.remote.push({ id: request.id, read: request.source.read, rows: read(request.source) });
+    }
+    return ctx;
+}
+/** The session's answer to the sources of foreign tables (vm.vok RemoteRead); none without a link. A condition goes to
+ * the server when its constant has the column's own kind of value, so the server reads it as this database does; of a
+ * text column only equality goes, because an order of text is the server's collation. Every condition is applied here
+ * again. */
+export function Conn.remoteReader(self: Conn): Option<RemoteRead> {
+    const link = self.remote;
+    if (link === undefined) { return undefined; }
+    const run = link.run; const hold = self.explicit;
+    return (source): Vec<Vec<Value>> => {
+        if (source.sql !== "") {
+            const whole = run(
+                source.options.split("\u0003"), [{ sql: source.sql, params: source.params }], source.columns, hold, false
+            );
+            return whole.rows;
+        }
+        let names: Vec<string> = []; let columns: Vec<ColumnDef> = []; let places: Vec<i64> = [];
+        for (const i of range(0, source.columns.length)) {
+            const c = source.columns[i];
+            if (c.declared === "ROWID" || (source.read.length > 0 && !source.read[i])) { continue; }
+            names.push(c.name); columns.push(c); places.push(i);
+        }
+        // The query is a tree, written by the one printer of syntax trees with each constant a parameter.
+        let q = select();
+        for (const name of names) {
+            let c = expr("column"); c.name = name;
+            q.items.push({ expr: c, alias: "", text: "", quoted: false });
+        }
+        if (names.length === 0) { q.items.push({ expr: lit({ kind: "null" }), alias: "", text: "", quoted: false }); }
+        let table = new From("table"); table.name = source.name; q.from = [table];
+        for (const term of source.terms) {
+            const c = source.columns[term.col]; const sign = comparison(term.op);
+            if (c.declared === "ROWID" || sign === "" || term.v.kind !== c.ty.kind) { continue; }
+            if (c.ty.kind !== "int" && c.ty.kind !== "float" && c.ty.kind !== "boolean" && c.ty.kind !== "text") { continue; }
+            if (c.ty.kind === "text" && term.op !== EQ && term.op !== NE) { continue; }
+            let column = expr("column"); column.name = c.name;
+            q.where.push(exprOf(sign, [column, lit(term.v)]));
+        }
+        const sent = bound(q, "postgres", [], true);
+        const got = run(source.options.split("\u0003"), [{ sql: sent.sql, params: sent.values }], columns, hold, false);
+        let rows: Vec<Vec<Value>> = [];
+        for (const i of range(0, got.rows.length)) {
+            let row: Vec<Value> = [];
+            for (const c of source.columns) {
+                if (c.declared === "ROWID") { row.push({ kind: "int", v: i + 1 }); } else { row.push({ kind: "null" }); }
+            }
+            for (const j of range(0, places.length)) { row[places[j]] = got.rows[i][j]; }
+            rows.push(row);
+        }
+        return rows;
+    };
+}
+/** The foreign tables that plan R reads, added to OUT; false when it reads anything else that holds rows. */
+function remoteLeaves(r: Rel, out: mut Vec<Rel>): bool {
+    if (r.kids.length === 0) {
+        if (r.op === FILES && r.kind === REMOTE && r.keys.length === 7) { out.push(r); return true; }
+        // The one empty row a query without FROM starts from.
+        return r.op === VALUES && r.rows.length <= 1 && r.out.length === 0;
+    }
+    for (const k of r.kids) { if (!remoteLeaves(k, out)) { return false; } }
+    return true;
+}
+/** Whether X names a column of TEXT (the names of the text columns of the tables read) or calls for a row's order
+ * of one: the server's order of text is its collation's, which is not this database's. */
+function readsText(x: Expr, text: Vec<string>): bool {
+    if (x.op === "column" && text.includes(x.name.toLowerCase())) { return true; }
+    if (x.op === "star") { return true; }
+    for (const a of x.args) { if (readsText(a, text)) { return true; } }
+    return false;
+}
+function ordersText(x: Expr, text: Vec<string>): bool {
+    const ordered = ["<", "<=", ">", ">=", "between"].includes(x.op)
+        || (x.op === "call" && ["min", "max", "greatest", "least"].includes(x.name.toLowerCase()));
+    if (ordered) { for (const a of x.args) { if (readsText(a, text)) { return true; } } }
+    for (const a of x.args) { if (ordersText(a, text)) { return true; } }
+    for (const f of x.filter) { if (ordersText(f, text)) { return true; } }
+    return x.query.length > 0 || x.window.length > 0;
+}
+/** FROM item F with each table as the server names it (PLACES: the name here, then the path there), under the name
+ * the query gives it; none when an item is not a table or a join of tables. */
+function fromThere(f: From, places: Vec<string>): Option<From> {
+    let g = f;
+    if (f.kind === "table") {
+        const bare = bareName(f.name).toLowerCase(); let at: i64 = -1;
+        for (let i: i64 = 0; i < places.length; i += 2) { if (places[i] === bare) { at = i; } }
+        if (at < 0 || f.only || f.columns.length > 0) { return undefined; }
+        if (g.alias === "") { g.alias = bareName(f.name); }
+        g.name = places[at + 1]; g.schema = "";
+        return g;
+    }
+    if (f.kind === "join" && f.left.length === 1 && f.right.length === 1 && !f.lateral) {
+        const l = fromThere(f.left[0], places); const r = fromThere(f.right[0], places);
+        if (l === undefined || r === undefined) { return undefined; }
+        g.left = [l]; g.right = [r];
+        return g;
+    }
+    return undefined;
+}
+/** A query that reads only the foreign tables of one server, as one query of that server: its joins, groups, sorts
+ * and limit run there, and its answer is the statement's rows. REL is the query's plan here, which gave its columns
+ * and checked its tables; the result is the source that stands for the whole plan, or none, and the plan then runs
+ * here over each table's rows. A query goes whole only when the printer has a verified PostgreSQL text for all of it,
+ * it has no subquery, and no order of a text column decides a row (ORDER BY, a range comparison, min or max): that
+ * order is the server's collation's. */
+export function Conn.wholeForeign(self: Conn, q: Select, plan: Rel, params: Vec<Value>): Option<Rel> {
+    if (self.remote === undefined || q.setOp !== "" || q.right.length > 0 || q.with.length > 0 || q.from.length === 0) {
+        return undefined;
+    }
+    let leaves: Vec<Rel> = [];
+    if (!remoteLeaves(plan, leaves) || leaves.length === 0) { return undefined; }
+    // One table alone is asked with its conditions already: the whole query adds nothing unless it groups, sorts or cuts.
+    if (
+        leaves.length === 1 && q.groupBy.length === 0 && q.orderBy.length === 0 && q.limit.length === 0 && !q.distinct
+    ) {
+        let aggregates = false;
+        for (const it of q.items) { if (hasAggregate(it.expr, false)) { aggregates = true; } }
+        if (!aggregates) { return undefined; }
+    }
+    let places: Vec<string> = []; let text: Vec<string> = [];
+    for (const leaf of leaves) {
+        if (asText(leaf.keys[4].v) !== asText(leaves[0].keys[4].v)) { return undefined; }
+        const bare = bareName(leaf.table).toLowerCase(); const there = asText(leaf.keys[5].v);
+        for (let i: i64 = 0; i < places.length; i += 2) { if (places[i] === bare && places[i + 1] !== there) { return undefined; } }
+        places.push(bare); places.push(there);
+        for (const o of leaf.out) { if (o.ty.kind === "text") { text.push(o.name.toLowerCase()); } }
+    }
+    let sent = q;
+    for (const i of range(0, q.from.length)) {
+        const there = fromThere(q.from[i], places);
+        if (there === undefined) { return undefined; }
+        sent.from[i] = there;
+    }
+    for (const it of q.items) { if (it.expr.op === "star" || ordersText(it.expr, text)) { return undefined; } }
+    for (const w of q.where) { if (ordersText(w, text)) { return undefined; } }
+    for (const h of q.having) { if (ordersText(h, text)) { return undefined; } }
+    for (const g of q.groupBy) { if (ordersText(g, text)) { return undefined; } }
+    for (const o of q.orderBy) {
+        let key = o.expr;
+        // A position or an alias of the select list is that item.
+        if (key.op === "lit" && key.value.kind === "int") {
+            const at = asInt(key.value) - 1;
+            if (at < 0 || at >= q.items.length) { return undefined; }
+            key = q.items[at].expr;
+        } else if (key.op === "column" && key.table === "") {
+            for (const it of q.items) { if (it.alias !== "" && it.alias === key.name) { key = it.expr; } }
+        }
+        if (readsText(key, text) || ordersText(key, text)) { return undefined; }
+    }
+    let printed: Bound;
+    try { printed = bound(sent, "postgres", params, true); } catch { return undefined; }
+    let v = rel(FILES, [], []);
+    v.kind = REMOTE; v.table = leaves[0].table;
+    for (const i of range(0, plan.out.length)) { if (!plan.out[i].hidden) { v.out.push(plan.out[i]); v.cols.push(i); } }
+    if (v.out.length !== q.items.length) { return undefined; }
+    v.keys = leaves[0].keys;
+    v.keys.push(constX({ kind: "text", v: printed.sql }));
+    for (const value of printed.values) { v.keys.push(constX(value)); }
+    return v;
+}
+/** The rows one INSERT sends a server at once. */
+const INSERT_ROWS: i64 = 200;
+
+/** INSERT, UPDATE or DELETE of foreign table TABLE (statement S). An UPDATE or DELETE goes to the server as the one
+ * printer of syntax trees writes it (vokmodel/sql/render): the table is the server's, under the name the statement
+ * gives it, so the SET and the WHERE read as written, and a partitioned table's statement reaches a foreign partition
+ * so. An expression the printer has no verified PostgreSQL text for is refused, never sent as its source text. */
+export function Conn.foreignWrite(
+    self: mut Conn, e: mut Engine, s: Statement, table: string, schema: Schema, params: Vec<Value>,
+    backing: mut StatementBacking
+): Rows throws DbError {
+    const place = foreignPlace(e, self.tx, table, self.role);
+    const link = self.remote;
+    if (place === undefined) { throw dbError({ kind: "internal" }, `${table} is not a foreign table`); }
+    if (link === undefined) { throw noLink(table); }
+    permitColumns(e, self.tx, self.roles, table, s.op === "insert" ? "a" : s.op === "update" ? "w" : "d", []);
+    if (self.readOnly) {
+        throw dbError({ kind: "stopped" }, `cannot execute ${s.op.toUpperCase()} in a read-only transaction`);
+    }
+    if (s.returning.length > 0) {
+        throw dbError({ kind: "sqlstate", state: "0A000" }, "RETURNING of a foreign table's write is not supported");
+    }
+    const run = link.run;
+    let affected: i64 = 0;
+    if (s.op === "insert") {
+        // The rows are made here, from the VALUES or the query (a partitioned table's routing reads them from the
+        // parent), and go as values: the server sees no expression of this one.
+        if (s.defaults || s.conflict.length > 0) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" }, "DEFAULT VALUES and ON CONFLICT of a foreign table's INSERT are not supported"
+            );
+        }
+        let q = select();
+        if (s.query.length > 0) { q = s.query[0]; } else { q.values = s.rows; }
+        const source = self.innerQuery(e, q, params, backing);
+        let names: Vec<string> = s.columns;
+        if (names.length === 0) { for (const c of columnsOf(schema)) { names.push(c.name); } }
+        // One request holds every row, a statement for each INSERT_ROWS of them: the server takes them as one transaction.
+        let statements: Vec<RemoteStatement> = []; let from: i64 = 0;
+        while (from < source.rows.length) {
+            let end = from + INSERT_ROWS; if (end > source.rows.length) { end = source.rows.length; }
+            let command = s; command.table = place.path; command.columns = names; command.query = []; command.rows = [];
+            for (const i of range(from, end)) {
+                let cells: Vec<Expr> = [];
+                for (const v of source.rows[i]) { cells.push(lit(v)); }
+                command.rows.push(cells);
+            }
+            const sent = boundMutation(command, "postgres", [], true);
+            statements.push({ sql: sent.sql, params: sent.values });
+            from = end;
+        }
+        if (statements.length > 0) { affected = run(place.options, statements, [], self.explicit, true).affected; }
+    } else {
+        let command = s;
+        if (command.alias === "") { command.alias = bareName(s.table); }
+        command.table = place.path;
+        // Every row: the printer asks for a condition, so that no statement changes a whole table by an omission.
+        if (command.where.length === 0) { command.where = [lit({ kind: "boolean", v: true })]; }
+        let sent: Bound;
+        try { sent = boundMutation(command, "postgres", params, true); } catch (error) {
+            if (error.code.kind !== "unsupported") { throw error; }
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                `the ${s.op.toUpperCase()} of foreign table "${bareName(table)}" has an expression that is not sent to a server`
+            );
+        }
+        affected = run(place.options, [{ sql: sent.sql, params: sent.values }], [], self.explicit, true).affected;
+    }
+    return { columns: [], types: [], rows: [], affected: affected, declared: [] };
+}
+/** Before the commit of a transaction block: the servers' part of it. One server that changed rows, with nothing
+ * changed or to check here, commits now and is the whole transaction. Else it is a two-phase commit, each step in this database's
+ * log (TWO_PHASE): the intent, committed and synced alone; then the servers prepare; then the decision, which this
+ * transaction itself holds. "" or the gid, for foreignEnd. A server that refuses to prepare decides the rollback.
+ * It throws `blocked` while the servers work, and runs again from its start: the gid is the transaction's, and the
+ * intent in the log says how far it came. */
+export function Conn.foreignCommit(self: mut Conn, e: mut Engine, backing: mut StatementBacking): string throws DbError {
+    const link = self.remote;
+    if (link === undefined) { return ""; }
+    const writers = link.writers; const finish = link.finish;
+    const gid = `${gidOf(e.history, link.boot)}${self.tx.id}`;
+    let noted = e.object(TWO_PHASE, gid) ?? "";
+    if (noted === "") {
+        const parties = writers();
+        if (parties.length === 0) { finish(""); return ""; }
+        // A lone server's commit is the whole transaction only when this database has nothing to write and nothing
+        // to check at its commit. With a check here (a row a SERIALIZABLE transaction read, a schema it used) the
+        // server prepares: this database's commit then checks and decides in one step, and a failed check rolls
+        // the server back. The server's plain commit before that check would stay when the check fails.
+        const tx = self.tx;
+        if (
+            parties.length === 1 && tx.ops.length === 0 && self.staged.length === 0 && tx.checks.length === 0
+                && (tx.isolation !== "serializable" || tx.reads.length === 0)
+        ) { finish(""); return ""; }
+        noted = `?${parties.join("\u0004")}`;
+        let intent = e.begin();
+        e.setObject(intent, TWO_PHASE, gid, noted);
+        finishBacking(e, intent, false, self.now, backing);
+        // No server prepares before the intent is held as a commit's reply needs it (on a primary with peers, by
+        // their quorum): a standby that takes over then knows each part a server holds, and rolls it back. Sent at
+        // once, a part prepared for an intent only this node held stayed at its server with nobody to end it.
+        self.intent = e.log.end; self.intentUntil = 0;
+    }
+    if (self.intent > 0) { throw dbError({ kind: "blocked" }, "waiting for the commit's intent to be confirmed"); }
+    if (self.intent < 0) {
+        self.intent = 0;
+        self.foreignAbort(e, gid, backing);
+        throw dbError(
+            { kind: "sqlstate", state: "08007" },
+            "the standby quorum did not confirm the commit's intent; no foreign server prepared and nothing is committed"
+        );
+    }
+    const parties = noted.byteSlice(1, noted.byteLength);
+    try { finish(gid); } catch (error) {
+        if (error.code.kind !== "blocked") { self.foreignAbort(e, gid, backing); }
+        throw error;
+    }
+    e.setObject(self.tx, TWO_PHASE, gid, parties);
+    return gid;
+}
+/** The transaction of GID does not commit: the decision to roll back goes into the log, and the resolver rolls back
+ * each part that prepared. */
+export function Conn.foreignAbort(self: mut Conn, e: mut Engine, gid: string, backing: mut StatementBacking): void {
+    self.intent = 0;
+    if (gid === "") { return; }
+    const noted = e.object(TWO_PHASE, gid) ?? "";
+    // Only an intent is decided here: a decision in the log stands.
+    if (!noted.startsWith("?")) { return; }
+    let decided = e.begin();
+    e.setObject(decided, TWO_PHASE, gid, `-${noted.byteSlice(1, noted.byteLength)}`);
+    // A decision that was not stored leaves the intent, which the resolver decides as an abort later: said, not dropped.
+    try { finishBacking(e, decided, self.deferSync, self.now, backing); } catch (error) {
+        console.log(`vokdb: the rollback decision of ${gid} was not stored, the resolver decides it: ${error.message}`);
+    }
+    self.currvals.set(RESOLVE, 1);
+}
+/** After a transaction block ended, COMMITTED or not: without a commit the servers' open transactions roll back. The
+ * parts a commit prepared as GID are not touched here: the resolver commits them once the decision is durable, and a
+ * commit whose outcome is not known (its log write failed) is decided by the log alone, never by this session. */
+export function Conn.foreignEnd(self: mut Conn, e: Engine, committed: bool, gid: string): void {
+    const link = self.remote;
+    if (link === undefined) { return; }
+    const rollback = link.rollback;
+    if (!committed) { rollback(); return; }
+    if (gid !== "") { self.currvals.set(RESOLVE, 1); }
+}
+/** Set among the session's sequence values (no sequence has the name) by a commit that left a decision: the server
+ * wakes the resolver and clears it. */
+export const RESOLVE = "\u0001foreign commit";
+/** How many servers hold a transaction of this session that changed rows. */
+export function Conn.remoteWriters(self: Conn): i64 {
+    const link = self.remote;
+    if (link === undefined) { return 0; }
+    const writers = link.writers;
+    return writers().length;
+}

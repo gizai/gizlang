@@ -1,0 +1,327 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// SoulX worker lifecycle. Model geometry and inference live in model.vok; transports share its session step.
+import {IoError} from "vok/system";
+import * as Model from "./model.vok";
+import * as Aac from "../../video/aac.vok";
+import * as Rt from "./realtime.vok";
+import * as Frames from "../../video/frames.vok";
+import {FlashHead, Settings, Session, MODEL, OPERATION, FPS, RATE, load, shapeOf} from "./model.vok";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Math from "vok/math";
+import * as W from "@vok/ai/netops/worker";
+import * as Mp4 from "vok/mp4";
+import * as Http from "vok/http";
+import * as Image from "vok/image";
+import * as TensorCore from "../../tensor/core.vok";
+import {Json as JsonValue} from "vok/json";
+import * as Json from "vok/json";
+import * as Hosting from "../../host.vok";
+import * as Audio from "../../tasks/audio.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Hub from "@vok/ai/netops/hub";
+import * as A2f from "../audio2face/model.vok";
+import * as MhrFiles from "../mhr/files.vok";
+const SIDE: i64 = 512;
+const SLICE: i64 = 24;
+// ---- giz's worker ----
+/** The longest speech, in seconds. */
+const MOST_SECONDS = 600.0;
+/** A job's input as giz's worker gives it: the picture and speech files and the settings. */
+type Asked = { image: string; audio: string; crop: bool; ratio: f64; settings: Settings; };
+function asked(input: JsonValue): Asked throws W.Failure {
+    const image = W.inputPath(input.field("image")) ?? ""; const audio = W.inputPath(input.field("audio")) ?? "";
+    if (image === "") { throw W.invalid("image must be an uploaded file"); }
+    if (audio === "") { throw W.invalid("audio must be an uploaded file"); }
+    let seed = Hosting.whole(input.field("seed"), 0);
+    if (seed <= 0) { seed = 9999; }
+    return {
+        image: image, audio: audio, crop: Hosting.flag(input, ["use_face_crop"], true),
+        ratio: Math.min(3.5, Math.max(1.5, Hosting.real(input.field("face_crop_ratio"), 2.8))),
+        settings: { seed: seed, motion: Math.min(1.2, Math.max(0.35, Hosting.real(input.field("motion_scale"), 1.0))) }
+    };
+}
+/** The speech of a file at 16 kHz, its channels averaged (ffmpeg decodes it). */
+function speechOf(ffmpeg: string, path: string): Vec<f32> throws W.Failure {
+    const out = Audio.speech(ffmpeg, path, MOST_SECONDS, RATE);
+    if (out.length < RATE / FPS) { throw W.invalid("Audio must contain at least one video frame (40 ms)"); }
+    let peak = 0.0; for (const v of out) { peak = Math.max(peak, Math.fabs(f64(v))); }
+    if (peak <= 1.0e-5) { throw W.invalid("Audio file is silent"); }
+    return out;
+}
+/** Runs a video.talking-head job: video.mp4 in work.dir (H.264 at 25 fps, the speech as AAC). */
+function run(engine: mut Engine, h: Hosting.Host, worker: W.Worker, work: W.Work): Vec<string> throws W.Failure {
+    const a = asked(work.input);
+    let data = b"";
+    try { data = sys.readFile(a.image); }
+    catch (e: IoError) { throw W.failed("WORKER_STORAGE", e.reason()); }
+    let image: Image.Image;
+    try { image = Image.decode(data, 1 << 20); }
+    catch (e: string) { throw W.invalid(`Invalid image file: ${e}`); }
+    const speech = speechOf(h.place.ffmpeg, a.audio);
+    let video: bytes = b"";
+    try { video = generate(engine, h, worker, work, image, speech, a); }
+    catch (e: string) { throw Hosting.failure(e, "FlashHead generation failed"); }
+    return [Hosting.kept(work, "video.mp4", video)];
+}
+/** `out`: a chunk made while the session's sender still held three, sent before any more is made. `face`: the face
+ * that says the session's speech (Client.face), `faced` once its last frame is made, `faceOut` its frames the sender
+ * had no room for yet. */
+type Running = {
+    client: Rt.Client; pending: Vec<f32>; state: Option<Session>; out: Option<Rt.Media>;
+    face: Option<A2f.Stream>; faced: bool; faceOut: Option<Rt.Face>;
+};
+/** One resident model. Switching releases the old model before reading the next; sessions hold no weight copies. */
+export type Engine = {
+    held: Ref<Option<FlashHead>>;
+    model: string;
+    folder: string;
+    hub: Rt.Hub;
+    running: Vec<Running>;
+    loaded: Task.Cell<Vec<string>>;
+    // Audio2Face, loaded at the first session that asks for a face (Client.face).
+    hubbed: Hub.Hub;
+    face: Option<A2f.Model>;
+};
+/** The repository of Audio2Face-3D and the files a face needs. */
+const A2F_REPO = "nvidia/Audio2Face-3D-v3.0";
+const A2F_FILES: Vec<string> = ["network.onnx", "model_config_Mark.json", "model_data_Mark.npz", "bs_skin_Mark.npz", "bs_skin_config_Mark.json"];
+/** A face that begins, for a session's speech (16 kHz): A2f.Stream gives each frame's MHR expression weights,
+ * Rt.FACE_FPS a second, as the speech comes. */
+function faceOf(engine: mut Engine, gpu: Gpu): A2f.Stream throws string {
+    if (engine.face === undefined) {
+        for (const name of A2F_FILES) { engine.hubbed.need(A2F_REPO, name); }
+        engine.face = A2f.load(`${engine.hubbed.path}/${A2F_REPO}`, "Mark", MhrFiles.model(engine.hubbed), gpu);
+        console.log(`Audio2Face loaded for the sessions' faces: ${gpu.taken() / 1048576} MiB taken`);
+    }
+    return engine.face!.stream();
+}
+function holding(engine: Engine): Option<FlashHead> { return Memory.load(engine.held); }
+export function Engine.select(self: mut Engine, gpu: Gpu, model: string): FlashHead throws string {
+    shapeOf(model);
+    if (self.model !== model || holding(self) === undefined) {
+        Hosting.released(self.held, m => m.gpu);
+        self.model = "";
+        self.loaded.store([]);
+        const m = load(self.folder, gpu, model);
+        Memory.store(self.held, m);
+        self.model = model;
+        self.loaded.store([model]);
+        console.log(`SoulX selected ${model}: ${gpu.taken() / 1048576} MiB taken`);
+    }
+    return holding(self)!;
+}
+
+function warmed(
+    folder: string, h: Hosting.Host, hub: Rt.Hub, loaded: Task.Cell<Vec<string>>, models: Hub.Hub
+): Engine throws string {
+    const none: Option<FlashHead> = undefined;
+    let engine: Engine = { held: Memory.create(none), model: "", folder: folder,
+        hub: hub, running: [], loaded: loaded, hubbed: models, face: undefined };
+    try {
+        const m = engine.select(h.gpu, MODEL);
+        const silence: Vec<f32> = new Array(SLICE * RATE / FPS).fill(0.0);
+        m.video(h.place.ffmpeg, new Array(3 * SIDE * SIDE).fill(0.5), silence, { seed: 1, motion: 1.0 },
+            () => true);
+    } catch (e: string) { throw `FlashHead warm-up failed: ${e}`; }
+    return engine;
+}
+
+function prepare(engine: mut Engine, gpu: Gpu, c: Rt.Client): Session throws string {
+    const m = engine.select(gpu, c.model);
+    const image = Image.decode(c.image, 1 << 20);
+    return m.session(m.picture(image, c.crop, c.ratio), c.settings);
+}
+function advance(
+    engine: mut Engine,
+    gpu: Gpu,
+    state: mut Session,
+    speech: Vec<f32>,
+    alive: () => bool = (): bool => true
+): TensorCore.Tensor throws string {
+    const model = state.model;
+    const m = engine.select(gpu, model);
+    return m.next(state, speech, alive);
+}
+
+function prepared(
+    engine: mut Engine, h: Hosting.Host, model: string, image: Image.Image, a: Asked
+): Session throws string {
+    const m = engine.select(h.gpu, model);
+    return m.session(m.picture(image, a.crop, a.ratio), a.settings);
+}
+
+/** File jobs hold session state only. Model weights leave scope before polling another session. */
+function generate(engine: mut Engine, h: Hosting.Host, worker: W.Worker, work: W.Work,
+    image: Image.Image, speech: Vec<f32>, a: Asked): bytes throws string {
+        const sound = Task.thread((): Mp4.Aac => Aac.speech(speech, RATE));
+        let state = prepared(engine, h, work.model, image, a);
+        let track: Mp4.Track = {
+            codec: "h264", width: SIDE, height: SIDE, fps: FPS, headers: [], frames: [], keys: []
+        };
+        let segments: Vec<JsonValue> = [];
+        const segmented = work.input.field("segmented").booleanOr(false);
+        const per = (33 - shapeOf(work.model).motion) * RATE / FPS;
+        const total = speech.length * FPS / RATE;
+        const chunkFrames = 33 - shapeOf(work.model).motion;
+        const slices = (total + chunkFrames - 1) / chunkFrames;
+        for (const n of range(0, slices)) {
+            if (!W.progress(worker, work, "generating", n, slices)) { throw Hosting.CANCELLED; }
+            const samples = speech.slice(n * per, Math.minI64((n + 1) * per, speech.length));
+            const frames = advance(engine, h.gpu, state, samples,
+                (): bool => W.progress(worker, work, "generating", n, slices));
+            const part = Frames.h264(frames, FPS, Model.QUALITY, h.place.ffmpeg);
+            if (track.headers.length === 0) { track.headers = part.headers; }
+            track.frames = track.frames.concat(part.frames); track.keys = track.keys.concat(part.keys);
+            if (segmented) {
+                const name = `segment-${n}.mp4`;
+                const audio = Aac.speech(samples, RATE);
+                try { sys.replaceFile(`${work.dir}/${name}`, Mp4.mp4(part, audio)); }
+                catch (writeError: IoError) { throw writeError.reason(); }
+                segments.push({ kind: "object", keys: [
+                    "index", "url", "frames"
+                ], values: [{ kind: "number", value: f64(n) },
+                    { kind: "string", value: `/files/${work.id}/${name}` },
+                    { kind: "number", value: f64(part.frames.length) }] });
+                try {
+                    sys.replaceFile(
+                        `${work.dir}/segments.json`,
+                        utf8(
+                            Json.stringify(
+                                {
+                                    kind: "object",
+                                    keys: ["segments", "complete"],
+                                    values: [
+                                        { kind: "array", items: segments }, { kind: "boolean", value: n + 1 === slices }
+                                    ]
+                                }
+                            )
+                        )
+                    );
+                }
+                catch (manifestError: IoError) { throw manifestError.reason(); }
+                if (!W.preview(worker, work, name)) { throw Hosting.CANCELLED; }
+            }
+            W.progress(worker, work, "generating", n + 1, slices);
+            tick(engine, h, worker);
+        }
+        try { return Mp4.mp4(track, sound.join()); }
+        catch (f: Task.Fault) { throw `the audio did not encode: fault ${f.code}`; }
+    }
+/** The square of a picture the model takes, cropped to its face, as a PNG of SIDE x SIDE. */
+function face(engine: mut Engine, h: Hosting.Host, crop: Rt.Crop): Http.Response {
+    try {
+        const m = engine.select(h.gpu, MODEL);
+        const planes = m.picture(Image.decode(crop.image, 1 << 20), true, crop.ratio);
+        const n = SIDE * SIDE;
+        let pixels: bytes = new Array(3 * n).fill(0u);
+        for (const i of range(0, n)) {
+            for (const c of range(0, 3)) { pixels[3 * i + c] = u64(i64(Math.rint(f64(planes[c * n + i]) * 255.0))); }
+        }
+        return {
+            status: 200,
+            headers: [{ name: "content-type", value: "image/png" }, { name: "cache-control", value: "no-store" }],
+            body: Image.png({ width: SIDE, height: SIDE, channels: 3, pixels: pixels })
+        };
+    } catch (e: string) { return Http.json(400, utf8(`{"detail":${Json.quote(e)}}`)); }
+}
+/** One turn of the realtime sessions; true when it did work, so the worker turns again at once: more may wait. Else the
+ * worker waits for a session's change (realtime.vok changed sends the wake). A job turns them between its steps, so a
+ * session that joins while a job runs is served then. */
+function tick(engine: mut Engine, h: Hosting.Host, worker: W.Worker): bool {
+    const crop = Task.tryReceive(engine.hub.crops);
+    if (crop !== undefined) { Task.trySend(crop.reply, face(engine, h, crop)); }
+    while (true) {
+        const c = Task.tryReceive(engine.hub.joined);
+        if (c === undefined) { break; }
+        engine.running.push({ client: c, pending: [], state: undefined, out: undefined, face: undefined, faced: false, faceOut: undefined });
+    }
+    const running = engine.running; engine.running = [];
+    let worked = crop !== undefined;
+    for (const entry of running) {
+        let item = entry;
+        const c = item.client;
+        if (c.done.load() !== 0) { continue; }
+        try {
+            // A session waits for its sender, which plays in real time: a model faster than that filled the sender's
+            // three chunks and ended the session ("Realtime receiver is too slow", 11/15).
+            if (item.out !== undefined) {
+                if (!Task.trySend(c.media, item.out!)) { engine.running.push(item); continue; }
+                item.out = undefined; worked = true;
+            }
+            const incoming = Task.tryReceive(c.audio);
+            if (incoming !== undefined) { item.pending = item.pending.concat(incoming); worked = true; }
+            // Speech comes faster than it plays and waits here while the sender plays (Running.out): a 30 s bound ended
+            // every longer answer (11/16). Ten minutes is a session's whole answer, 38 MB at most.
+            if (item.pending.length > 600 * RATE) { throw "Audio input exceeds the realtime buffer"; }
+            const shape = shapeOf(c.model); const per: i64 = (33 - shape.motion) * RATE / FPS;
+            const ended = c.inputDone.load() !== 0 && c.downloads.load() === 0;
+            // The face is made from the speech as it comes, not chunk by chunk: a frame needs the sound after it, and
+            // a chunk's face made alone began at rest and jumped at each chunk's start. Its frames go ahead of the
+            // sound, each with its place in the speech.
+            if (c.audioOnly && c.face && !item.faced && (incoming !== undefined || ended)) {
+                let stream = item.face ?? faceOf(engine, h.gpu);
+                const at = stream.frames; const last = ended && incoming === undefined;
+                const weights = stream.weights(incoming ?? [], last);
+                item.face = stream; item.faced = last;
+                if (weights.length > 0) {
+                    item.faceOut = item.faceOut === undefined ? { at, weights } : { at: item.faceOut!.at, weights: item.faceOut!.weights.concat(weights) };
+                }
+                worked = true;
+            }
+            if (item.faceOut !== undefined && Task.trySend(c.faces, item.faceOut!)) { item.faceOut = undefined; }
+            if (c.connected.load() !== 0 && (item.pending.length >= per || ended && item.pending.length > 0)) {
+                const count = Math.minI64(per, item.pending.length);
+                const speech = item.pending.slice(0, count);
+                item.pending = item.pending.slice(count, item.pending.length);
+                let track: Mp4.Track = {
+                    codec: "h264", width: 512, height: 512, fps: FPS, headers: [], frames: [], keys: []
+                };
+                if (!c.audioOnly && speech.length * FPS / RATE > 0) {
+                    if (item.state === undefined) { item.state = prepare(engine, h.gpu, c); }
+                    let state = item.state!;
+                    const frames = advance(engine, h.gpu, state, speech, (): bool => c.done.load() === 0);
+                    item.state = state;
+                    track = Frames.h264(frames, FPS, 27, h.place.ffmpeg, true);
+                    h.gpu.trim();
+                }
+                const media: Rt.Media = { track: track, speech: speech };
+                if (!Task.trySend(c.media, media)) { item.out = media; }
+                worked = true;
+            } else if (ended && item.pending.length === 0 && incoming === undefined && item.faceOut === undefined && (item.faced || !(c.audioOnly && c.face))) {
+                c.outputDone.store(1);
+            }
+        } catch (e: string) { c.error.store(e); }
+        engine.running.push(item);
+    }
+    return worked;
+}
+
+function executors(h: Hosting.Host, hub: Rt.Hub, loaded: Task.Cell<Vec<string>>): W.Executor<Engine> {
+    return {
+        run: (engine: mut Engine, worker, work): Vec<string> throws W.Failure =>
+            run(engine, h, worker, work),
+        after: (engine: mut Engine): void => {},
+        live: (engine: mut Engine, worker, live): void => W.endLive(live),
+        poll: (engine: mut Engine, worker): bool => tick(engine, h, worker),
+        route: (request, accepting) => Rt.route(hub, request, accepting),
+        activeCount: hub.active, loadedModels: loaded, wake: hub.wake
+    };
+}
+
+/** Serves FlashHead lite of `folder` as giz's worker at `place`: video.talking-head jobs. The kernels build and tune on
+ * one slice of silence at the load, not in the first request (8 s more). */
+export function service(folder: string, place: Hosting.Place, models: Hub.Hub): Hosting.Service {
+    const hub = Rt.hub(`http://127.0.0.1:${place.port}`, place.wake);
+    const loaded = Task.cell<Vec<string>>([]);
+    return Hosting.service("SoulX FlashHead", [
+        { id: MODEL, operation: OPERATION }, { id: "soulx-flashhead-pro", operation: OPERATION }
+    ], 2, [],
+        h => {
+            return warmed(folder, h, hub, loaded, models);
+        },
+        h => executors(h, hub, loaded)
+    );
+}

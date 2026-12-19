@@ -1,0 +1,469 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/written/edit: facts written into a language model's folder (one that @vok/ai/llm/learn trains and saves),
+// with no training. The model grows a last layer that starts as the identity: its attention's output and its MLP's
+// down linear are 0. Each answer token to change gets one MLP cell, which turns on where the stream entering the layer
+// is like that token's (a whitened likeness, the keys' covariance and bias taken out). The down linear is then
+// solved on the GPU, by reweighted ridge least squares, to add at each such token the change of the stream that makes
+// its next token lead the others by LEAD logits (found by gradient steps through the last norm and the head only), and
+// to add nothing at every token of the chats to keep and of the model's own answers to them. The math emulates BF16,
+// as the engine runs it.
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as TensorCore from "../tensor/core.vok";
+import {Tensor as Matrix} from "../tensor/storage.vok";
+// Unused by name: it gives Matrix its cholesky and solve methods, which cellsOf calls.
+import * as Linalg from "../tensor/linalg.vok";
+import * as Learn from "../llm/learn.vok";
+import * as LlmModel from "../llm/model.vok";
+import {greedy, Request, spread} from "../llm/sample.vok";
+import * as Corpus from "../llm/corpus.vok";
+import * as Tok from "../tokenizer.vok";
+import {Gpu, open} from "@vok/hw/gpu";
+
+/** The logits by which a fact's next token leads every other token, at each token of its answer, in the solve. */
+export const LEAD: f64 = 4.0;
+/** How sharply a cell turns on with its likeness s to its key: silu(SHARP (s - THRESHOLD)) s. */
+const SHARP: f64 = 16.0;
+/** The ridge of the solve, of the keys' mean square. */
+const RIDGE: f64 = 1.0e-2;
+/** How much more a kept token whose most likely token moved weighs in the next round of the solve. */
+const MORE: f64 = 4.0;
+/** The rounds of the solve: a token that does not lead after one gets a larger change in the next. */
+const ROUNDS: i64 = 12;
+/** The most tokens of an answer the measure reads. */
+const LIMIT: i64 = 48;
+
+/** A fact: a prompt in the chat template's turns, the answer's tokens (its closing turn too) and its text. */
+export type Fact = { prompt: Vec<i64>; answer: Vec<i64>; text: string; };
+/** What an edit did: the facts answered right (the greedy answer starts with theirs) and the checks (the greedy
+ * answer holds their text) before and after, the answers to the kept chats that changed, and the tokens written and
+ * kept. */
+export type Report = {
+    facts: i64; before: i64; after: i64; checks: i64; checkedBefore: i64; checkedAfter: i64; kept: i64; changed: i64;
+    written: i64; held: i64; leading: i64;
+};
+
+/** The facts of a JSON lines file: each line a `prompt` (or `messages`) and its `answer`, as `vok ai train --tasks`. */
+export function facts(tok: Tok.Tokenizer, path: string): Vec<Fact> throws string {
+    let out: Vec<Fact> = [];
+    for (const p of Learn.tasks(tok, path)) { out.push({ prompt: p.prompt, answer: tok.tokens(`${p.answer}${LlmModel.CLOSING}`), text: p.answer }); }
+    return out;
+}
+
+/** The streams entering the last layer's norm (dim floats a token) of each sequence, by the model in `folder`. */
+function streams(folder: string, sequences: Vec<Vec<i64>>, context: i64, onGpu: bool): Vec<Vec<f32>> throws string {
+    let e = LlmModel.load(folder, onGpu, 0, { drafts: 0 }).engine({ slots: 1, context: context, drafts: 0 });
+    let out: Vec<Vec<f32>> = [];
+    try {
+        for (const s of sequences) {
+            e.reset(0);
+            out.push(e.hidden(s, new Array(s.length).fill(0)));
+        }
+    } finally { e.close(); }
+    return out;
+}
+/** The greedy answers of the model in `folder` to `prompts`, `limit` tokens at most. */
+function answers(folder: string, prompts: Vec<Vec<i64>>, limit: i64, context: i64, onGpu: bool): Vec<Vec<i64>> throws string {
+    let e = LlmModel.load(folder, onGpu, 0, { drafts: 0 }).engine({ slots: 8, context: context, drafts: 0 });
+    let out: Vec<Vec<i64>> = [];
+    try {
+        for (let i: i64 = 0; i < prompts.length; i += 8) {
+            const part = prompts.slice(i, Math.minI64(i + 8, prompts.length));
+            for (const a of e.generate(part.map((p: Vec<i64>): Request => ({ prompt: p, limit: limit, sampling: greedy() })))) { out.push(a); }
+        }
+    } finally { e.close(); }
+    return out;
+}
+/** Whether `got` starts with `want` (the stop token, which an answer leaves out, aside). */
+function starts(got: Vec<i64>, want: Vec<i64>, stop: i64): bool {
+    let n = want.length; if (n > 0 && want[n - 1] === stop) { n -= 1; }
+    // The newline after a closing turn is not generated.
+    if (n > 0 && want[n - 1] !== stop && n >= 2 && want[n - 2] === stop) { n -= 2; }
+    if (got.length < n) { return false; }
+    for (const i of range(0, n)) { if (got[i] !== want[i]) { return false; } }
+    return true;
+}
+
+
+// ---- Matrices on the card ---------------------------------------------------------------------------------------
+// Every product of many rows (keys, cells, logits) runs on the card when there is one: on the host one edit of 171
+// facts took 10 minutes (11/16).
+/** The rows a product takes at once: the logits of 1,024 rows are 32 MB. */
+const CHUNK: i64 = 1024;
+/** Rows `rows` (each of the same length) as a matrix on `gpu` (or the host). */
+function placed(rows: Vec<Vec<f64>>, gpu: Option<Gpu>): TensorCore.Tensor {
+    let flat: Vec<f64> = [];
+    for (const r of rows) { for (const v of r) { flat.push(v); } }
+    return TensorCore.placedOn(TensorCore.tensor([rows.length, rows.length > 0 ? rows[0].length : 0], flat), gpu);
+}
+/** A host matrix (rows, columns) on `gpu`. */
+function placedFlat(values: Vec<f64>, rows: i64, columns: i64, gpu: Option<Gpu>): TensorCore.Tensor {
+    return TensorCore.placedOn(TensorCore.tensor([rows, columns], values), gpu);
+}
+/** The rows of a product's result, `columns` each. */
+function rowsOf(t: TensorCore.Tensor, columns: i64): Vec<Vec<f64>> {
+    const flat = t.host().flat();
+    let out: Vec<Vec<f64>> = [];
+    for (let at: i64 = 0; at < flat.length; at += columns) { out.push(flat.slice(at, at + columns).map((v: f32): f64 => f64(v))); }
+    return out;
+}
+
+/** The head of the model: the last norm's gain and the head (dim, vocab) on the card. */
+type Head = { gain: Vec<f64>; matrix: TensorCore.Tensor; dim: i64; vocab: i64; gpu: Option<Gpu>; };
+function headOf(z: Learn.Sizes, params: Vec<TensorCore.Tensor>, gpu: Option<Gpu>): Head {
+    const last = Learn.lastNorm(z);
+    // A tied head is the embedding (vocab, dim): its transpose.
+    const m = z.tied ? params[0].host().transpose().contiguous() : params[last + 1].host();
+    return { gain: params[last].host().values(), matrix: TensorCore.placedOn(m, gpu), dim: z.dim, vocab: z.vocab, gpu: gpu };
+}
+/** Streams after the last norm (a row each): y = gain h / rms(h). */
+function Head.normed(self: Head, hs: Vec<Vec<f64>>): Vec<Vec<f64>> {
+    return hs.map((h: Vec<f64>): Vec<f64> => {
+        const n = normed(h);
+        let out: Vec<f64> = [];
+        for (const i of range(0, self.dim)) { out.push(self.gain[i] * n[i]); }
+        return out;
+    });
+}
+/** The logits of at most CHUNK streams, vocab floats a stream. */
+function Head.logits(self: Head, hs: Vec<Vec<f64>>): Vec<f32> {
+    return TensorCore.matmulT(placed(self.normed(hs), self.gpu), false, self.matrix, false).host().flat();
+}
+/** Per stream: its most likely token, and by how much `targets[i]` leads the other logits (0 where it is -1). */
+type Judged = { tops: Vec<i64>; leads: Vec<f64>; };
+function Head.judge(self: Head, hs: Vec<Vec<f64>>, targets: Vec<i64>): Judged {
+    const v = self.vocab;
+    let tops: Vec<i64> = []; let leads: Vec<f64> = [];
+    for (let at: i64 = 0; at < hs.length; at += CHUNK) {
+        const n = Math.minI64(CHUNK, hs.length - at);
+        const logits = self.logits(hs.slice(at, at + n));
+        for (const r of range(0, n)) {
+            const base = r * v; const t = targets[at + r];
+            let top: i64 = 0; let other = -1.0e300;
+            for (const j of range(0, v)) {
+                const l = f64(logits[base + j]);
+                if (l > f64(logits[base + top])) { top = j; }
+                if (j !== t && l > other) { other = l; }
+            }
+            tops.push(top); leads.push(t >= 0 ? f64(logits[base + t]) - other : 0.0);
+        }
+    }
+    return { tops: tops, leads: leads };
+}
+/** The changes of streams `hs` that make each `targets[i]` lead by `lead`: steps down the gradient of its
+ * cross-entropy through the last norm and the head, each an eighth of the stream's length, from `froms`, every row
+ * that does not lead yet in one product a step. */
+function Head.change(self: Head, hs: Vec<Vec<f64>>, froms: Vec<Vec<f64>>, targets: Vec<i64>, lead: f64): Vec<Vec<f64>> {
+    const d = self.dim; const v = self.vocab;
+    let change = froms;
+    let active: Vec<i64> = [];
+    for (const i of range(0, hs.length)) { active.push(i); }
+    for (const step of range(0, 64)) {
+        if (active.length === 0) { break; }
+        let still: Vec<i64> = [];
+        for (let at: i64 = 0; at < active.length; at += CHUNK) {
+            const part = active.slice(at, Math.minI64(at + CHUNK, active.length));
+            let ys: Vec<Vec<f64>> = [];
+            for (const i of part) { let y: Vec<f64> = []; for (const j of range(0, d)) { y.push(hs[i][j] + change[i][j]); } ys.push(y); }
+            const logits = self.logits(ys);
+            // Softmax minus the target (the gradient of the cross-entropy by the logits) of each row still behind.
+            let behind: Vec<i64> = []; let grads: Vec<f64> = [];
+            for (const r of range(0, part.length)) {
+                const t = targets[part[r]]; const base = r * v;
+                let other = -1.0e300;
+                for (const j of range(0, v)) { if (j !== t && f64(logits[base + j]) > other) { other = f64(logits[base + j]); } }
+                if (f64(logits[base + t]) - other >= lead) { continue; }
+                const p = spread(logits, base, v, 1.0).weights;
+                let sum = 0.0; for (const e of p) { sum += e; }
+                for (const j of range(0, v)) { grads.push(p[j] / sum - (j === t ? 1.0 : 0.0)); }
+                behind.push(r);
+            }
+            if (behind.length === 0) { continue; }
+            // Through the head, then the norm: y = g h / r, so dh = (g dz) / r - h (h . (g dz)) / (d r^3).
+            const gz = rowsOf(TensorCore.matmulT(placedFlat(grads, behind.length, v, self.gpu), false, self.matrix, true), d);
+            for (const b of range(0, behind.length)) {
+                const i = part[behind[b]]; const y = ys[behind[b]];
+                let ms = 0.0; for (const e of y) { ms += e * e; }
+                const r = sqrt(ms / f64(d) + 1.0e-6);
+                let dot = 0.0; for (const j of range(0, d)) { dot += gz[b][j] * self.gain[j] * y[j]; }
+                let slope: Vec<f64> = []; let norm = 0.0;
+                for (const j of range(0, d)) {
+                    const s = gz[b][j] * self.gain[j] / r - y[j] * dot / (f64(d) * r * r * r);
+                    slope.push(s); norm += s * s;
+                }
+                if (norm === 0.0) { continue; }
+                let size = 0.0; for (const e of hs[i]) { size += e * e; }
+                const length = sqrt(size) / 8.0 / sqrt(norm);
+                let c = change[i];
+                for (const j of range(0, d)) { c[j] -= length * slope[j]; }
+                change[i] = c;
+                still.push(i);
+            }
+        }
+        active = still;
+    }
+    return change;
+}
+
+/** The cells: cell c reads the normed stream x entering the layer's MLP as silu(gates[c] . x) (ups[c] . x) (dim
+ * each, `used` of them; the layer's other cells are 0). A written token's cell reads its key's whitened likeness
+ * s(x): 1 at that key, about 0 at the others; the gate is SHARP (s(x) - THRESHOLD). The layer has no bias: the
+ * direction along which the keys read the most nearly the same (the covariance's inverse times their mean) stands
+ * for one. */
+type Cells = { gates: Vec<f64>; ups: Vec<f64>; used: i64; dim: i64; };
+/** The likeness to its key above which a cell turns on. */
+const THRESHOLD: f64 = 0.75;
+/** A cell for each of `centers` (indices into the keys `x`, normed streams of dim floats). `said` gets how nearly
+ * constant the bias direction reads. */
+function cellsOf(x: Vec<Vec<f64>>, centers: Vec<i64>, dim: i64, gpu: Option<Gpu>, said: (line: string) => void): Cells throws string {
+    const count = f64(x.length);
+    let mean: Vec<f64> = new Array(dim).fill(0.0);
+    for (const k of x) { for (const i of range(0, dim)) { mean[i] += k[i] / count; } }
+    // The keys' covariance, with a ridge of a tenth of its mean variance: a smaller one made the cells read the small
+    // differences between the engine's prompt and decode steps as large ones.
+    const centered = placed(x.map((k: Vec<f64>): Vec<f64> => indices(dim).map(i => k[i] - mean[i])), gpu);
+    let cov = TensorCore.matmulT(centered, true, centered, false).host().values().map(v => v / count);
+    let trace = 0.0; for (const i of range(0, dim)) { trace += cov[i * dim + i]; }
+    for (const i of range(0, dim)) { cov[i * dim + i] += 1.0e-1 * trace / f64(dim); }
+    const factor = Matrix.of([dim, dim], cov).cholesky();
+    if (factor === undefined) { throw "the keys' covariance is not positive definite"; }
+    // The bias: v = C^-1 m reads every key as about v . m, with a spread of sqrt(v . m) (its ratio to the mean is
+    // 1 / sqrt(m^T C^-1 m)); scaled to read 1.
+    const v = factor.choleskySolve(Matrix.of([dim], mean)).values();
+    let vm = 0.0; for (const i of range(0, dim)) { vm += v[i] * mean[i]; }
+    said(`the bias direction reads the keys as 1 with a spread of ${1.0 / sqrt(vm)}`);
+    const bias = v.map(e => e / vm);
+    // Each center's likeness: w . (x - mean b(x)), w = C^-1 (k - mean) / ((k - mean)^T C^-1 (k - mean)).
+    const m = centers.length;
+    let rhs: Vec<f64> = new Array(dim * m).fill(0.0);
+    for (const j of range(0, m)) { for (const i of range(0, dim)) { rhs[i * m + j] = x[centers[j]][i] - mean[i]; } }
+    const solved = factor.choleskySolve(Matrix.of([dim, m], rhs)).values();
+    let gates: Vec<f64> = []; let ups: Vec<f64> = [];
+    for (const j of range(0, m)) {
+        let w: Vec<f64> = []; let self = 0.0;
+        for (const i of range(0, dim)) { const e = solved[i * m + j]; w.push(e); self += e * (x[centers[j]][i] - mean[i]); }
+        let wm = 0.0; for (const i of range(0, dim)) { w[i] /= self; wm += w[i] * mean[i]; }
+        for (const i of range(0, dim)) {
+            const s = w[i] - wm * bias[i];
+            ups.push(Math.roundBf16(s)); gates.push(Math.roundBf16(SHARP * (s - THRESHOLD * bias[i])));
+        }
+    }
+    return { gates: gates, ups: ups, used: m, dim: dim };
+}
+/** The cells' activations (used floats a row) of normed streams `xs`, as the layer computes them: its inputs and
+ * weights in bfloat16, silu(gate . x) (up . x) rounded so too. */
+function Cells.read(self: Cells, xs: Vec<Vec<f64>>, gpu: Option<Gpu>): Vec<Vec<f64>> {
+    const gates = placedFlat(self.gates, self.used, self.dim, gpu); const ups = placedFlat(self.ups, self.used, self.dim, gpu);
+    let out: Vec<Vec<f64>> = [];
+    for (let at: i64 = 0; at < xs.length; at += CHUNK) {
+        const x = placed(xs.slice(at, Math.minI64(at + CHUNK, xs.length)).map(r => r.map(Math.roundBf16)), gpu);
+        const g = rowsOf(TensorCore.matmulT(x, false, gates, true), self.used);
+        const u = rowsOf(TensorCore.matmulT(x, false, ups, true), self.used);
+        for (const r of range(0, g.length)) {
+            out.push(indices(self.used).map(c => Math.roundBf16(g[r][c] / (1.0 + Math.exp(-g[r][c])) * u[r][c])));
+        }
+    }
+    return out;
+}
+/** Stream h normed as the layer's MLP reads it (a norm of gain 1). */
+function normed(h: Vec<f64>): Vec<f64> {
+    let ms = 0.0; for (const x of h) { ms += x * x; }
+    const r = 1.0 / sqrt(ms / f64(h.length) + 1.0e-6);
+    return h.map(x => x * r);
+}
+/** What the layer adds to each stream: its cells' activations `phi` (used a row) times the down linear `w` (used, dim). */
+function added(phi: Vec<Vec<f64>>, w: Vec<f64>, used: i64, dim: i64, gpu: Option<Gpu>): Vec<Vec<f64>> {
+    const down = placedFlat(w, used, dim, gpu);
+    let out: Vec<Vec<f64>> = [];
+    for (let at: i64 = 0; at < phi.length; at += CHUNK) {
+        for (const r of rowsOf(TensorCore.matmulT(placed(phi.slice(at, Math.minI64(at + CHUNK, phi.length)), gpu), false, down, false), dim)) {
+            out.push(r);
+        }
+    }
+    return out;
+}
+
+/** Writes `facts` into the model in `folder` and saves it to `out`, keeping the answers at every token of `kept`;
+ * `checks` (facts too) are only measured: questions the writes may answer, not written. */
+export function edit(
+    folder: string, out: string, written: Vec<Fact>, kept: Vec<Vec<i64>>, checks: Vec<Fact>, said: (line: string) => void,
+    onGpu: bool = true
+): Report throws string {
+    const k = Learn.kept(folder);
+    if (k === undefined) { throw `${folder} holds no model of vok ai train`; }
+    const z = k.z; let params = k.params;
+    if (sys.exists(`${out}/config.json`)) { throw `${out} holds a model: give a new folder`; }
+    let tokenizer = "";
+    try { tokenizer = string(sys.readFile(`${folder}/tokenizer.json`)); } catch (e) { throw `cannot read ${folder}/tokenizer.json: ${e.message()}`; }
+    const words = Corpus.tokenizerOf(folder);
+    const stop = words.tokens(LlmModel.CLOSING)[0];
+    const gpu = onGpu ? open() : undefined;
+    const head = headOf(z, params, gpu);
+    const d = z.dim; const n = z.ffn;
+    let clock = Task.now();
+    const lap = (): i64 => { const now = Task.now(); const t = now - clock; clock = now; return t; };
+
+    // The model's greedy answers before: to the facts and checks, to measure, and to each kept chat's first user turn,
+    // whose tokens are kept too. A kept chat's own answer is not what the model says: a generation goes through the
+    // model's tokens, whose keys a solve that kept only the chat's moved (47 of 60 answers changed).
+    const prompts = written.map(f => f.prompt).concat(checks.map(f => f.prompt));
+    const open0 = words.tokens(LlmModel.opening("assistant"));
+    let keptPrompts: Vec<Vec<i64>> = [];
+    for (const c of kept) {
+        let end = -1;
+        for (const i of range(0, c.length - open0.length + 1)) {
+            let same = true;
+            for (const j of range(0, open0.length)) { if (c[i + j] !== open0[j]) { same = false; break; } }
+            if (same) { end = i + open0.length; break; }
+        }
+        if (end > 0) { keptPrompts.push(c.slice(0, end)); }
+    }
+    const was = answers(folder, prompts.concat(keptPrompts), LIMIT, z.context, onGpu);
+
+    // The streams of every fact (its prompt and answer), every kept chat and every kept answer of the model's.
+    let sequences: Vec<Vec<i64>> = written.map(f => f.prompt.concat(f.answer));
+    for (const c of kept) { sequences.push(c.slice(0, Math.minI64(c.length, z.context))); }
+    for (const i of range(0, keptPrompts.length)) {
+        const s = keptPrompts[i].concat(was[prompts.length + i]);
+        sequences.push(s.slice(0, Math.minI64(s.length, z.context)));
+    }
+    const hs = streams(folder, sequences, z.context, onGpu);
+    said(`answers and streams of ${sequences.length} sequences in ${lap()} ms`);
+
+    // The keys: per token its stream; a fact's answer tokens are written, every other token kept as it is.
+    let h: Vec<Vec<f64>> = []; let targets: Vec<i64> = [];
+    for (const s of range(0, sequences.length)) {
+        const seq = sequences[s]; const rows = hs[s];
+        const answerAt = s < written.length ? written[s].prompt.length - 1 : seq.length;
+        for (const i of range(0, seq.length)) {
+            h.push(rows.slice(i * d, (i + 1) * d).map((v: f32): f64 => f64(v)));
+            targets.push(i >= answerAt && i + 1 < seq.length ? seq[i + 1] : -1);
+        }
+    }
+    const rowsN = h.length;
+    // An answer token the model already gives by LEAD is kept as it is; each other one gets a cell.
+    const before = head.judge(h, targets);
+    let centers: Vec<i64> = []; let answered: i64 = 0;
+    for (const r of range(0, rowsN)) {
+        if (targets[r] < 0) { continue; }
+        answered += 1;
+        if (before.leads[r] < LEAD) { centers.push(r); } else { targets[r] = -1; }
+    }
+    if (centers.length > n) { throw `${centers.length} answer tokens to change and ${n} cells: write fewer facts at once`; }
+    const x = h.map(normed);
+    const cells = cellsOf(x, centers, d, gpu, said);
+    const phi = cells.read(x, gpu);
+    const m = cells.used;
+    said(`${m} of ${answered} answer tokens to change, ${rowsN} keys, cells in ${lap()} ms`);
+
+    // Iteratively reweighted ridge least squares: W = (K^T S K + ridge)^-1 K^T S V for the rows' weights S. Each round
+    // a written token that does not lead by LEAD gets a larger value, and a written token that does not lead or a kept
+    // token whose most likely token moved weighs MORE times as much: the constraints grow only where the last solve
+    // broke them. Kept weights alone grew until the written tokens lost (23 to 15 of 23 leading in 12 rounds).
+    let weights: Vec<f64> = new Array(rowsN).fill(1.0);
+    let values: Vec<Vec<f64>> = h.map((_v: Vec<f64>): Vec<f64> => new Array(d).fill(0.0));
+    let w: Vec<f64> = new Array(m * d).fill(0.0);
+    let now: Vec<Vec<f64>> = values;
+    // Per row: 0 kept and still, 1 written and leading by LEAD, 2 kept and moved, 3 written and behind, 4 written and
+    // leading by less than LEAD.
+    let status: Vec<i64> = targets.map(t => t >= 0 ? 3 : 0);
+    let best = w; let bestStatus = status; let bestLead: i64 = -1; let bestMoved: i64 = 0;
+    for (const round of range(0, ROUNDS)) {
+        let behind: Vec<i64> = []; let moved: i64 = 0;
+        for (const r of range(0, rowsN)) {
+            if (status[r] === 3 || status[r] === 4) { behind.push(r); }
+            if (status[r] === 2 || status[r] === 3) { weights[r] *= MORE; }
+            if (status[r] === 2) { moved += 1; }
+        }
+        if (round > 0 && behind.length === 0 && moved === 0) { break; }
+        // The change each behind token still misses, added to its value: a larger value where the solve fell short.
+        const reach = head.change(behind.map(r => h[r]), behind.map(r => now[r]), behind.map(r => targets[r]), LEAD + f64(round));
+        for (const i of range(0, behind.length)) {
+            const r = behind[i]; let v = values[r];
+            for (const j of range(0, d)) { v[j] += reach[i][j] - now[r][j]; }
+            values[r] = v;
+        }
+        // The weighted keys and values, their Gram with the ridge, and the solve.
+        const keys = placed(indices(rowsN).map(r => phi[r].map(e => e * sqrt(weights[r]))), gpu);
+        const vals = placed(indices(rowsN).map(r => values[r].map(e => e * sqrt(weights[r]))), gpu);
+        let gram = TensorCore.matmulT(keys, true, keys, false).host().values();
+        let trace = 0.0; for (const i of range(0, m)) { trace += gram[i * m + i]; }
+        for (const i of range(0, m)) { gram[i * m + i] += RIDGE * trace / f64(m); }
+        const factor = Matrix.of([m, m], gram).cholesky();
+        if (factor === undefined) { throw "the keys' Gram is not positive definite"; }
+        const rhs = TensorCore.matmulT(keys, true, vals, false).host().values();
+        w = factor.choleskySolve(Matrix.of([m, d], rhs)).values().map(Math.roundBf16);
+        // Every row as the layer computes it now.
+        now = added(phi, w, m, d, gpu);
+        const after = head.judge(indices(rowsN).map(r => indices(d).map(j => h[r][j] + now[r][j])), targets);
+        let counts: Vec<i64> = [0, 0, 0, 0, 0];
+        status = indices(rowsN).map((r: i64): i64 => {
+            if (targets[r] >= 0) { return after.leads[r] >= LEAD ? 1 : after.leads[r] > 0.0 ? 4 : 3; }
+            return after.tops[r] !== before.tops[r] ? 2 : 0;
+        });
+        for (const s of status) { counts[s] += 1; }
+        said(`round ${round + 1}: ${counts[1] + counts[4]} of ${m} written tokens lead, ${counts[2]} of ${rowsN - m} kept tokens move (${lap()} ms)`);
+        // The best round: the most written tokens leading, then the fewest kept tokens moved.
+        if (counts[1] + counts[4] > bestLead || (counts[1] + counts[4] === bestLead && counts[2] < bestMoved)) {
+            best = w; bestStatus = status; bestLead = counts[1] + counts[4]; bestMoved = counts[2];
+        }
+    }
+    w = best;
+
+    // The grown model: a last layer that adds only what its MLP's written cells add.
+    let gateUp: Vec<f64> = new Array(d * 2 * n).fill(0.0); let down: Vec<f64> = new Array(n * d).fill(0.0);
+    for (const c of range(0, m)) {
+        for (const i of range(0, d)) {
+            gateUp[i * 2 * n + c] = cells.gates[c * d + i]; gateUp[i * 2 * n + n + c] = cells.ups[c * d + i];
+            down[c * d + i] = w[c * d + i];
+        }
+    }
+    const g = Learn.grown(z, params, TensorCore.tensor([d, 2 * n], gateUp), TensorCore.tensor([n, d], down));
+    Learn.save(out, g.z, g.params, tokenizer);
+
+    // The layer as the engine runs it against the solve's, at the written tokens of the facts.
+    const ran = streams(out, sequences.slice(0, written.length), z.context, onGpu);
+    let off = 0.0; let size = 0.0; let row: i64 = 0;
+    let engined: Vec<Vec<f64>> = []; let engineTargets: Vec<i64> = [];
+    const solved = added(phi, w, m, d, gpu);
+    for (const s of range(0, written.length)) {
+        for (const i of range(0, sequences[s].length)) {
+            if (targets[row] >= 0) {
+                const got = ran[s].slice(i * d, (i + 1) * d).map((v: f32): f64 => f64(v));
+                for (const j of range(0, d)) {
+                    const e = got[j] - h[row][j] - solved[row][j];
+                    off += e * e; size += solved[row][j] * solved[row][j];
+                }
+                engined.push(got); engineTargets.push(targets[row]);
+            }
+            row += 1;
+        }
+    }
+    let ahead: i64 = 0;
+    for (const l of head.judge(engined, engineTargets).leads) { if (l > 0.0) { ahead += 1; } }
+    said(`the engine's change at the written tokens is off the solve's by ${sqrt(off / Math.max(size, 1.0e-30))} of its size; ${ahead} of ${m} lead`);
+
+    // The measure: greedy answers after, against before.
+    const after = answers(out, prompts.concat(keptPrompts), LIMIT, z.context, onGpu);
+    said(`saved, checked and answered in ${lap()} ms`);
+    let report: Report = {
+        facts: written.length, before: 0, after: 0, checks: checks.length, checkedBefore: 0, checkedAfter: 0,
+        kept: keptPrompts.length, changed: 0, written: m, held: rowsN - m, leading: bestLead
+    };
+    for (const i of range(0, written.length)) {
+        if (starts(was[i], written[i].answer, stop)) { report.before += 1; }
+        if (starts(after[i], written[i].answer, stop)) { report.after += 1; }
+    }
+    for (const i of range(0, checks.length)) {
+        const at = written.length + i;
+        if (words.decode(was[at], true).toLowerCase().includes(checks[i].text.toLowerCase())) { report.checkedBefore += 1; }
+        if (words.decode(after[at], true).toLowerCase().includes(checks[i].text.toLowerCase())) { report.checkedAfter += 1; }
+    }
+    for (const i of range(0, keptPrompts.length)) {
+        const at = prompts.length + i;
+        if (!(was[at].length === after[at].length && starts(after[at], was[at], -1))) { report.changed += 1; }
+    }
+    return report;
+}

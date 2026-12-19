@@ -1,0 +1,299 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Column statistics for the optimizer, as PostgreSQL's ANALYZE keeps them: from a sample of a
+// table's live rows, each column's fraction of NULLs, its number of distinct values, its most
+// common values with their frequencies, and an equi-depth histogram of the other values. A
+// table's statistics are taken again after 50 + 10% of its rows changed (Table.put and remove
+// count them; Engine.apply and open sample), so they follow the data without an ANALYZE.
+//
+// Estimates, with `rest` the fraction of rows that are neither NULL nor a common value:
+// - col = v: v's frequency when it is common, else rest spread evenly over the other distinct
+//   values; a value unknown when planning ($1) gets the average, (1 - nulls) / distinct.
+// - col < v (and <=, >, >=): the common values below v, plus rest times the histogram's share
+//   below v, interpolated inside the bucket for numbers.
+// - IS NULL: the NULL fraction.
+import {Value, compareValues, micros, writeValue} from "@vok/model/value";
+import {decFloat} from "@vok/model/decimal";
+import {reader, writeFloat, writeText, seal, unseal} from "@vok/storage/codec";
+import {} from "./codec.vok";
+import {writeU32LE, writeU64LE, unsigned} from "vok/text";
+
+/** Rows sampled: PostgreSQL's 300 x default_statistics_target (100). */
+export const SAMPLE_ROWS: i64 = 30000;
+const MOST_COMMON: i64 = 100;
+const BUCKETS: i64 = 100;
+
+/** `distinct` > 0 is a count; < 0 is minus a fraction of the rows (it grows with the table),
+ * as pg_stats.n_distinct. `common` and `frequency` are the most common values and the fraction
+ * of all rows each holds; `bounds` cut the other values into equal-count buckets. */
+export type ColumnStats = {
+    nullFraction: f64;
+    distinct: f64;
+    common: Vec<Value>;
+    frequency: Vec<f64>;
+    bounds: Vec<Value>;
+};
+/** `rows`: the live rows; `stored`: the stored rows, deleted ones included, when they were taken. */
+export type TableStats = { rows: f64; stored: f64; columns: Vec<ColumnStats>; };
+
+/** Whether `stats` need taking again: none, 50 + 10% of their rows changed since, or a table of `stored` rows (deleted ones
+ * included) that grew or shrank as much from what they counted. A load that a count of changes misses still makes them stale. */
+export function stale(stats: Option<TableStats>, changed: i64, stored: i64): bool {
+    const s = stats;
+    if (s === undefined) { return true; }
+    // Those of an empty table describe no row: a new table that took 25 rows planned them as one.
+    if (s.stored === 0.0) { return stored > 0; }
+    const moved = f64(stored) - s.stored;
+    return f64(changed) > 50.0 + 0.1 * s.rows || moved > 50.0 + 0.1 * s.stored || -moved > 50.0 + 0.1 * s.stored;
+}
+
+/** A table's statistics and the rows changed since they were taken, as a checkpoint keeps them. */
+export type KeptStats = { name: string; stats: Option<TableStats>; changed: i64; };
+const STATS_FORMAT = b"GIZSTAT1";
+/** The STATS file of the checkpoint at CLOCK. An open reads it instead of sampling each table again: the sample's
+ * decode and the sort of each sampled column were half of the start of a 30 GB database. */
+export function encodeStats(clock: i64, tables: Vec<KeptStats>): bytes {
+    let out = STATS_FORMAT;
+    writeU64LE(out, unsigned(clock, 64));
+    writeU32LE(out, u64(tables.length));
+    for (const t of tables) {
+        writeText(out, t.name);
+        writeU64LE(out, unsigned(t.changed, 64));
+        const s = t.stats;
+        if (s === undefined) { out.push(0u); continue; }
+        out.push(1u);
+        writeFloat(out, s.rows); writeFloat(out, s.stored);
+        writeU32LE(out, u64(s.columns.length));
+        for (const c of s.columns) {
+            writeFloat(out, c.nullFraction); writeFloat(out, c.distinct);
+            writeU32LE(out, u64(c.common.length));
+            for (const k of range(0, c.common.length)) { writeValue(out, c.common[k]); writeFloat(out, c.frequency[k]); }
+            writeU32LE(out, u64(c.bounds.length));
+            for (const v of c.bounds) { writeValue(out, v); }
+        }
+    }
+    seal(out);
+    return out;
+}
+/** The tables of DATA, a STATS file, when the checkpoint at CLOCK wrote it; else none: each table then samples again,
+ * as one without statistics does. */
+export function decodeStats(data: bytes, clock: i64): Vec<KeptStats> {
+    const body = unseal(data); if (body === undefined) { return []; }
+    let r = reader(body);
+    if (r.take(STATS_FORMAT.length) !== STATS_FORMAT || r.int64() !== clock) { return []; }
+    let out: Vec<KeptStats> = [];
+    const tables = r.count(9);
+    for (const t of range(0, tables)) {
+        const name = r.text(); const changed = r.int64();
+        if (r.byte() === 0u) { out.push({ name, stats: undefined, changed }); continue; }
+        let s: TableStats = { rows: r.float64(), stored: r.float64(), columns: [] };
+        const columns = r.count(16);
+        for (const c of range(0, columns)) {
+            let k: ColumnStats = { nullFraction: r.float64(), distinct: r.float64(), common: [], frequency: [], bounds: [] };
+            const common = r.count(9);
+            for (const i of range(0, common)) { k.common.push(r.value()); k.frequency.push(r.float64()); }
+            const bounds = r.count(1);
+            for (const i of range(0, bounds)) { k.bounds.push(r.value()); }
+            s.columns.push(k);
+        }
+        out.push({ name, stats: s, changed });
+    }
+    if (r.bad || !r.done()) { return []; }
+    return out;
+}
+
+type RunValue = { value: Value; run: i64; };
+/** Haas and Stokes' estimate of the distinct values of NONNULL rows (PostgreSQL's analyze.c): SN sampled rows hold D
+ * distinct values, ONCE of them once; all once is all distinct. */
+function haasStokes(sn: f64, d: f64, once: f64, nonNull: f64): f64 {
+    if (once >= d) { return nonNull; }
+    return sn * d / (sn - once + once * sn / nonNull);
+}
+/** Statistics from `sample`, a column's values in runs of adjacent rows from `drawn` rows of a table of `rows` rows, the
+ * first of each run drawn at random (`heads`; empty: every row was). The distinct values are estimated for the drawn rows
+ * and scale with the table from them: the drawn rows are a few of its segments (Table.sample), where a clustered key
+ * repeats. Estimated for the whole table, TPC-H SF10's 15M l_orderkey values (each on about four adjacent rows) seemed 255k.
+ * They are estimated from the heads alone, as the estimator needs rows drawn apart: from the whole runs, partsupp's 200k
+ * part keys (four adjacent rows each) seemed 8k, and TPC-H Q20 aggregated 900k lineitem rows for 8k of them. */
+export function columnStats(sample: Vec<Value>, heads: Vec<bool>, rows: i64, drawn: i64): ColumnStats {
+    let values: Vec<Value> = [];
+    let nulls: i64 = 0;
+    for (const v of sample) { if (v.isNull()) { nulls += 1; } else { values.push(v); } }
+    const n = sample.length;
+    let out: ColumnStats = { nullFraction: 0.0, distinct: 0.0, common: [], frequency: [], bounds: [] };
+    if (n === 0) { return out; }
+    out.nullFraction = f64(nulls) / f64(n);
+    if (values.length === 0) { return out; }
+    // Vectors have no useful order or equality to count.
+    const value = values[0];
+    if (value.kind === "vector") { out.distinct = -1.0; return out; }
+    values.sort((a, b) => { return compareValues(a, b) < 0; });
+    // Runs of equal values: each distinct value and how many sampled rows hold it.
+    let runValue: Vec<Value> = []; let runCount: Vec<i64> = [];
+    for (const v of values) {
+        if (runValue.length > 0 && compareValues(runValue[runValue.length - 1], v) === 0) {
+            runCount[runCount.length - 1] += 1;
+        }
+        else { runValue.push(v); runCount.push(1); }
+    }
+    const d = runValue.length;
+    const whole = n >= rows;
+    const nonNull = f64(drawn) * (1.0 - out.nullFraction);
+    let distinct = f64(d);
+    if (!whole) {
+        // Two estimates, the smaller kept: one from the heads alone, and one from every row where a value seen in one run
+        // only counts as seen once. Neither is a sample drawn apart: the heads are few (a 100k-key column of 1.5M rows in
+        // random order seemed 190k), and a run repeats a key stored in order (partsupp's part keys seemed 800k).
+        let run: i64 = -1;
+        let pairs: Vec<RunValue> = []; let apart: Vec<Value> = [];
+        for (const i of range(0, n)) {
+            const head = heads.length === 0 || heads[i];
+            if (head) { run += 1; }
+            if (sample[i].isNull()) { continue; }
+            pairs.push({ value: sample[i], run: run });
+            if (head) { apart.push(sample[i]); }
+        }
+        pairs.sort((a, b) => { const c = compareValues(a.value, b.value); return c < 0 || (c === 0 && a.run < b.run); });
+        // A value's rows in one run are one draw: the draws are its distinct (value, run) pairs.
+        let inOne: i64 = 0; let units: i64 = 0; let at: i64 = 0;
+        while (at < pairs.length) {
+            let end = at + 1;
+            while (end < pairs.length && compareValues(pairs[at].value, pairs[end].value) === 0) { end += 1; }
+            if (pairs[at].run === pairs[end - 1].run) { inOne += 1; }
+            for (const k of range(at, end)) { if (k === at || pairs[k].run !== pairs[k - 1].run) { units += 1; } }
+            at = end;
+        }
+        apart.sort((a, b) => { return compareValues(a, b) < 0; });
+        let seen: i64 = 0; let once: i64 = 0; at = 0;
+        while (at < apart.length) {
+            let end = at + 1;
+            while (end < apart.length && compareValues(apart[at], apart[end]) === 0) { end += 1; }
+            seen += 1; if (end - at === 1) { once += 1; }
+            at = end;
+        }
+        distinct = haasStokes(f64(units), f64(d), f64(inOne), nonNull);
+        if (seen > 0) {
+            const fromHeads = haasStokes(f64(apart.length), f64(seen), f64(once), nonNull);
+            if (fromHeads < distinct) { distinct = fromHeads; }
+        }
+        if (distinct < f64(d)) { distinct = f64(d); }
+        if (distinct > nonNull) { distinct = nonNull; }
+    }
+    out.distinct = distinct;
+    // Distinct values that grow with the table are kept as a fraction of its rows.
+    if (!whole && distinct > 0.1 * f64(drawn)) { out.distinct = -(distinct / f64(drawn)); }
+    if (whole && f64(d) > 0.1 * f64(rows) && d === values.length) { out.distinct = -(1.0 - out.nullFraction); }
+    // The most common values: every value when the sample is the table and holds few; else
+    // those held by more rows than the average value, at least two.
+    let order: Vec<i64> = [];
+    for (const i of range(0, d)) { order.push(i); }
+    const counts = runCount;
+    order.sort((a, b) => { return counts[a] > counts[b] || (counts[a] === counts[b] && a < b); });
+    let common: Vec<bool> = new Array(d).fill(false);
+    const average = f64(values.length) / distinct;
+    for (const k of range(0, d)) {
+        if (k >= MOST_COMMON) { break; }
+        const i = order[k];
+        const all = whole && d <= MOST_COMMON;
+        if (!all && (runCount[i] < 2 || f64(runCount[i]) < 1.25 * average)) { break; }
+        common[i] = true;
+    }
+    // In value order, so a range sums them in one pass.
+    for (const i of range(0, d)) {
+        if (common[i]) { out.common.push(runValue[i]); out.frequency.push(f64(runCount[i]) / f64(n)); }
+    }
+    // The histogram of the other values: BUCKETS + 1 bounds at equal counts.
+    let rest: Vec<Value> = [];
+    for (const i of range(0, d)) {
+        if (!common[i]) { for (const j of range(0, runCount[i])) { rest.push(runValue[i]); } }
+    }
+    if (rest.length >= 2 && compareValues(rest[0], rest[rest.length - 1]) !== 0) {
+        let b = BUCKETS;
+        if (rest.length - 1 < b) { b = rest.length - 1; }
+        for (const k of range(0, b + 1)) { out.bounds.push(rest[k * (rest.length - 1) / b]); }
+    }
+    return out;
+}
+
+/** Distinct values of the column in a table of `rows` rows (at least 1). */
+export function distinctOf(s: ColumnStats, rows: f64): f64 {
+    let d = s.distinct;
+    if (d < 0.0) { d = -d * rows; }
+    if (d < 1.0) { d = 1.0; }
+    return d;
+}
+function commonTotal(s: ColumnStats): f64 { let t = 0.0; for (const f of s.frequency) { t += f; } return t; }
+/** The fraction of rows that are neither NULL nor a common value. */
+function restFraction(s: ColumnStats): f64 {
+    let r = 1.0 - s.nullFraction - commonTotal(s);
+    if (r < 0.0) { r = 0.0; }
+    return r;
+}
+
+/** The fraction of rows where the column equals `v`, or an average value when it is unknown. */
+export function equalFraction(s: ColumnStats, v: Option<Value>, rows: f64): f64 {
+    const d = distinctOf(s, rows);
+    const x = v;
+    if (x !== undefined) {
+        if (x.isNull()) { return 0.0; }
+        for (const i of range(0, s.common.length)) {
+            if (compareValues(s.common[i], x) === 0) { return s.frequency[i]; }
+        }
+        let others = d - f64(s.common.length);
+        if (others < 1.0) { others = 1.0; }
+        let f = restFraction(s) / others;
+        // A value outside the histogram's range is rare.
+        if (
+            s.bounds.length >= 2
+                && (compareValues(x, s.bounds[0]) < 0 || compareValues(x, s.bounds[s.bounds.length - 1]) > 0)
+        ) {
+            f = f * 0.1;
+        }
+        return f;
+    } else { return (1.0 - s.nullFraction) / d; }
+}
+/** The fraction of rows where the column is below `v` (`orEqual`: or equal to it). */
+export function belowFraction(s: ColumnStats, v: Value, orEqual: bool): f64 {
+    if (v.isNull()) { return 0.0; }
+    let f = 0.0;
+    for (const i of range(0, s.common.length)) {
+        const c = compareValues(s.common[i], v);
+        if (c < 0 || (orEqual && c === 0)) { f += s.frequency[i]; }
+    }
+    return f + restFraction(s) * histogramBelow(s.bounds, v);
+}
+/** The share of the histogram's values below `v`. */
+function histogramBelow(bounds: Vec<Value>, v: Value): f64 {
+    const n = bounds.length;
+    if (n < 2) { return 0.5; }
+    if (compareValues(v, bounds[0]) <= 0) { return 0.0; }
+    if (compareValues(v, bounds[n - 1]) >= 0) { return 1.0; }
+    // The bucket holding v: bounds[lo] < v <= bounds[lo + 1].
+    let lo: i64 = 0; let hi = n - 1;
+    while (hi - lo > 1) {
+        const mid = (lo + hi) / 2;
+        if (compareValues(bounds[mid], v) < 0) { lo = mid; } else { hi = mid; }
+    }
+    let within = 0.5;
+    const a = numberOf(bounds[lo]);
+    if (a !== undefined) {
+        const b = numberOf(bounds[hi]);
+        if (b !== undefined) {
+            const x = numberOf(v);
+            if (x !== undefined) { if (b > a) { within = (x - a) / (b - a); } }
+        }
+    }
+    return (f64(lo) + within) / f64(n - 1);
+}
+function numberOf(v: Value): Option<f64> {
+    match (v) {
+        Value.int(x) => { return f64(x); }
+        Value.float(x) => { return x; }
+        Value.decimal(d) => { return decFloat(d); }
+        // Dates and times interpolate by their instant.
+        Value.blob(blobValue) => {} Value.temporal(x, u) => { return f64(micros(x, u)); }
+        Value.null() => {} Value.text(x) => {} Value.boolean(x) => {} Value.vector(x) => {}
+    }
+    return undefined;
+}

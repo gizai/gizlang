@@ -1,0 +1,371 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// SQL catalog changes and native watches share the same Engine revision.
+import {expect, test} from "vok/test";
+import * as Memory from "vok/memory";
+import * as Security from "vok/security";
+import * as Access from "../../../db/access.vok";
+import * as Typed from "@vok/model/typed";
+import {Value, Type} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {parse} from "@vok/model/sql/parse";
+import {connection} from "../../../db/sql/session.vok";
+import {executionBudget} from "../../../db/sql/exec/execenv.vok";
+import {cell} from "@vok/model/sql/batch";
+import {Position, boundary, cursor} from "vok/journal";
+import {storageContext, openRecoveryWithContext} from "../../../db/core/engine.vok";
+import {newHistory, writeHistory} from "../../../db/core/history.vok";
+import {diskOf, resourcePolicy, resourcesForPolicy} from "../../../storage/disk.vok";
+import {run} from "../stored.vok";
+
+type Watch = { token: Access.Token; position: Position; };
+type SnapshotCase = {sql: string; outputs: Vec<Typed.Slot>; rows: Vec<Vec<Value>>; empty: Vec<Vec<Value>>;};
+function replacement(reply: Access.Reply, expected: Vec<Vec<Value>>, position: Position): void {
+    expect(reply.kind === "delta").toBe(true);
+    if (reply.kind === "delta") {
+        expect(reply.delivery.generation).toEqual(cursor(position));
+        expect(reply.delivery.through).toEqual(position);
+        let rows: Vec<Vec<Value>> = [];
+        for (const signed of reply.delivery.batches) {
+            for (const at of range(0, signed.batch.n)) {
+                let row: Vec<Value> = [];
+                for (const col of range(0, signed.batch.cols.length)) { row.push(cell(signed.batch, col, at)); }
+                rows.push(row);
+            }
+        }
+        expect(rows).toEqual(expected);
+    }
+}
+function observed(reply: Access.Reply): Watch throws DbError {
+    if (reply.kind === "observed") { return { token: reply.watch, position: reply.position }; }
+    throw dbError({ kind: "internal" }, "expected an observed watch");
+}
+function delivered(reply: Access.Reply): Position throws DbError {
+    if (reply.kind !== "delta") { throw dbError({ kind: "internal" }, "expected watch changes"); }
+    let rows: i64 = 0;
+    for (const signed of reply.delivery.batches) {
+        for (const row of range(0, signed.batch.n)) {
+            expect(cell(signed.batch, 0, row)).toEqual({ kind: "int", v: 1 });
+            expect(cell(signed.batch, 1, row)).toEqual({ kind: "int", v: rows + 1 });
+            rows += 1;
+        }
+    }
+    expect(rows).toBe(2);
+    return reply.delivery.through;
+}
+test("watch catalog invalidation and commit-boundary cursors", () => {
+    const dir = sys.temporaryDir();
+    const disk = diskOf(dir);
+    writeHistory(disk, newHistory());
+    const policy = resourcePolicy(67108864, 67108864);
+    const scope = Memory.create(resourcesForPolicy(policy));
+    const baseline = Memory.load(scope).usage();
+    let storage = storageContext(disk, scope, policy.cacheSlots, policy.pageBytes);
+    let engine = openRecoveryWithContext(storage, policy, true).engine;
+    let sql = connection("postgres");
+    const budget = executionBudget(policy);
+    let actor = Access.mailbox();
+    const secret = b"0123456789abcdef0123456789abcdef";
+    actor.desk.config.authority.register(Security.Identity("watch", "watch", "", secret));
+    const connected = actor.dispatch(engine, storage, policy, Access.Command.connect("watch", secret))!;
+    expect(connected.kind === "connected").toBe(true);
+    if (connected.kind !== "connected") { return; }
+    const session = connected.session;
+    expect(run(sql, engine, storage, policy, budget,
+        "CREATE TABLE records(id BIGINT PRIMARY KEY, value BIGINT NOT NULL); INSERT INTO records VALUES(1, 1)")).toBe(
+            ""
+        );
+    engine.syncWithStorage(storage.pending);
+    const definition = Access.Definition(parse("SELECT id, value FROM records")[0].query[0], [],
+        [Typed.Slot("id", Type.int(), false), Typed.Slot("value", Type.int(), false)], [], b"", "");
+    const observe = Access.Command.observe(session, "records", definition, []);
+    let watch = observed(actor.dispatch(engine, storage, policy, observe)!);
+    expect(run(sql, engine, storage, policy, budget, "UPDATE records SET value=2 WHERE id=1")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const read = Access.Command.changes(session, watch.token, watch.position);
+    const first = actor.dispatch(engine, storage, policy, read);
+    const through = delivered(first);
+    expect(through).toEqual(boundary(engine.history, engine.committed));
+    expect(delivered(actor.dispatch(engine, storage, policy, read)!)).toEqual(through);
+    for (const invalid of [boundary(through.history, -1), boundary(through.history, through.sequence + 1),
+        { ...watch.position, operation: 0 }]) {
+            let outcome = "accepted";
+            try {
+                actor.dispatch(engine, storage, policy, Access.Command.changes(session, watch.token, invalid));
+            } catch (error) {
+                outcome = error.code.kind;
+            }
+            expect(outcome).toBe("invalid");
+        }
+    let foreign = "accepted";
+    try {
+        actor.dispatch(engine, storage, policy,
+            Access.Command.changes(session, watch.token, boundary("another-history", through.sequence)));
+    } catch (error) {
+        foreign = error.code.kind;
+    }
+    expect(foreign).toBe("trimmed");
+    // Invalid input must not consume or retire a valid watch.
+    expect(delivered(actor.dispatch(engine, storage, policy, read)!)).toEqual(through);
+    expect(engine.changes("records", watch.position.sequence, "", Value.null(), 16).length).toBe(1);
+    const images = engine.changes("records", watch.position.sequence, "", Value.null(), 16, true);
+    expect(images.length).toBe(2); expect(images[0].deleted && !images[1].deleted).toBe(true);
+    expect(images[0].row).toEqual([Value.int(1), Value.int(1)]);
+    expect(images[1].row).toEqual([Value.int(1), Value.int(2)]);
+    let oneRowRefused = false;
+    try { engine.changes("records", watch.position.sequence, "", Value.null(), 1, true); } catch { oneRowRefused = true; }
+    expect(oneRowRefused).toBe(true);
+    expect(run(sql, engine, storage, policy, budget,
+        `SELECT count(*) FROM changes('records', ${watch.position.sequence})`)).toBe("1\n");
+    expect(run(sql, engine, storage, policy, budget,
+        `SELECT count(*) FROM changes('records', ${watch.position.sequence}, 0, '', NULL, true)`)).toBe("2\n");
+    expect(run(sql, engine, storage, policy, budget, "UPDATE records SET value=3 WHERE id=1")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    // The next commit does not fit: keep the first complete commit, never acknowledge a partial one.
+    expect(engine.changes("records", watch.position.sequence, "", Value.null(), 3, true)).toEqual(images);
+    expect(engine.changes("records", through.sequence, "", Value.null(), 3, true).length).toBe(2);
+    for (const change of [
+        "ALTER TABLE records ADD COLUMN extra TEXT",
+        "GRANT SELECT ON records TO PUBLIC",
+        "REVOKE SELECT ON records FROM PUBLIC",
+        "ALTER TABLE records ENABLE ROW LEVEL SECURITY; CREATE POLICY visible ON records USING(value > 0)",
+        "ALTER POLICY visible ON records USING(value > 1)",
+        "DROP TABLE records; CREATE TABLE records(id BIGINT PRIMARY KEY, value BIGINT NOT NULL)"
+    ]) {
+        expect(run(sql, engine, storage, policy, budget, change)).toBe("");
+        engine.syncWithStorage(storage.pending);
+        let outcome = "accepted";
+        try {
+            actor.dispatch(engine, storage, policy, Access.Command.changes(session, watch.token, watch.position));
+        } catch (error) {
+            outcome = error.code.kind;
+        }
+        expect(outcome).toBe("trimmed");
+        actor.dispatch(engine, storage, policy, Access.Command.retire(session, watch.token))!;
+        watch = observed(actor.dispatch(engine, storage, policy, observe)!);
+    }
+    actor.dispatch(engine, storage, policy,
+        Access.Command.changes(session, watch.token, watch.position));
+    expect(run(sql, engine, storage, policy, budget,
+        "CREATE ROLE viewer LOGIN; GRANT SELECT ON records TO viewer; ALTER TABLE records ENABLE ROW LEVEL SECURITY; CREATE POLICY allowed ON records USING(value > 0)")).toBe(
+            ""
+        );
+    engine.syncWithStorage(storage.pending);
+    actor.desk.config.authority.register(Security.Identity("viewer", "watch", "viewer", secret));
+    const viewer = actor.dispatch(engine, storage, policy, Access.Command.connect("viewer", secret))!;
+    expect(viewer.kind === "connected").toBe(true);
+    if (viewer.kind !== "connected") { return; }
+    const filtered = observed(actor.dispatch(engine, storage, policy,
+        Access.Command.observe(viewer.session, "filtered", definition, []))!);
+    expect(run(sql, engine, storage, policy, budget,
+        "INSERT INTO records SELECT x, 0 FROM generate_series(1, 6000) AS s(x)")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const hidden = boundary(engine.history, engine.committed);
+    expect(run(sql, engine, storage, policy, budget,
+        "INSERT INTO records SELECT x, 1 FROM generate_series(6001, 12000) AS s(x)")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const held = Memory.load(scope).usage();
+    let limited = false;
+    try {
+        actor.dispatch(engine, storage, { ...policy, queryBytes: 786432 },
+            Access.Command.changes(viewer.session, filtered.token, filtered.position));
+    } catch {
+        limited = true;
+    }
+    expect(limited).toBe(true);
+    expect(Memory.load(scope).usage()).toEqual(held);
+    const invisible = actor.dispatch(engine, storage, policy,
+        Access.Command.changes(viewer.session, filtered.token, filtered.position));
+    expect(invisible.kind === "delta").toBe(true);
+    if (invisible.kind === "delta") {
+        expect(invisible.delivery.through).toEqual(hidden);
+        let count = 0; for (const batch of invisible.delivery.batches) { count += batch.batch.n; }
+        expect(count).toBe(0);
+    }
+    const visible = actor.dispatch(engine, storage, policy,
+        Access.Command.changes(viewer.session, filtered.token, hidden))!;
+    expect(visible.kind === "delta").toBe(true);
+    if (visible.kind === "delta") {
+        let count = 0;
+        for (const batch of visible.delivery.batches) {
+            for (const row of range(0, batch.batch.n)) {
+                expect(cell(batch.batch, 1, row)).toEqual(Value.int(1)); count += 1;
+            }
+        }
+        expect(count).toBe(6000);
+        expect(visible.delivery.through).toEqual(boundary(engine.history, engine.committed));
+    }
+    expect(run(sql, engine, storage, policy, budget,
+        "CREATE TABLE products(id BIGINT PRIMARY KEY, category BIGINT NOT NULL, price BIGINT NOT NULL); CREATE TABLE categories(id BIGINT PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE noise(id BIGINT PRIMARY KEY); INSERT INTO products VALUES(1,1,10),(2,2,20); INSERT INTO categories VALUES(1,'small'),(2,'large'); CREATE VIEW product_names AS SELECT p.id,c.name FROM products p JOIN categories c ON p.category=c.id")).toBe(
+            ""
+        );
+    engine.syncWithStorage(storage.pending);
+    const id = Typed.Slot("id", Type.int(), false);
+    const name = Typed.Slot("name", Type.text(), false);
+    const category = Typed.Slot("category", Type.int(), false);
+    const count = Typed.Slot("n", Type.int(), false);
+    const cases: Vec<SnapshotCase> = [
+        {
+            sql: "SELECT p.id,c.name FROM products p JOIN categories c ON p.category=c.id ORDER BY p.id",
+            outputs: [id, name],
+            rows: [[Value.int(1), Value.text("renamed")], [Value.int(2), Value.text("renamed")]],
+            empty: []
+        },
+        {
+            sql: "SELECT category,count(*) AS n FROM products GROUP BY category ORDER BY category",
+            outputs: [category, count],
+            rows: [[Value.int(2), Value.int(2)]],
+            empty: []
+        },
+        {
+            sql: "SELECT id,price FROM products ORDER BY price DESC LIMIT 1",
+            outputs: [id, Typed.Slot("price", Type.int(), false)],
+            rows: [[Value.int(1), Value.int(30)]],
+            empty: []
+        },
+        {
+            sql: "SELECT DISTINCT category FROM products ORDER BY category",
+            outputs: [category],
+            rows: [[Value.int(2)]],
+            empty: []
+        },
+        {
+            sql: "SELECT row_number() OVER(ORDER BY price) AS n,id FROM products ORDER BY id",
+            outputs: [count, id],
+            rows: [[Value.int(2), Value.int(1)], [Value.int(1), Value.int(2)]],
+            empty: []
+        },
+        {
+            sql: "SELECT id FROM products WHERE category=1 UNION ALL SELECT id FROM products WHERE category=2 ORDER BY id",
+            outputs: [id],
+            rows: [[Value.int(1)], [Value.int(2)]],
+            empty: []
+        },
+        {
+            sql: "SELECT id,name FROM product_names ORDER BY id",
+            outputs: [id, name],
+            rows: [[Value.int(1), Value.text("renamed")], [Value.int(2), Value.text("renamed")]],
+            empty: []
+        },
+        {sql: "SELECT count(*) AS n FROM products", outputs: [count], rows: [[Value.int(2)]], empty: [[Value.int(0)]]}
+    ];
+    let watches: Vec<Watch> = [];
+    for (const sample of cases) {
+        const query = Access.Definition(parse(sample.sql)[0].query[0], [], sample.outputs, [], b"", "");
+        let watched: Option<Watch> = undefined;
+        try {
+            watched = observed(actor.dispatch(
+                engine, storage, policy, Access.Command.observe(session, sample.sql, query, [])
+            ));
+        } catch (error) {
+            expect.fail(`${sample.sql}: ${error.message}`);
+        }
+        if (watched !== undefined) { watches.push(watched); }
+    }
+    expect(run(sql, engine, storage, policy, budget, "INSERT INTO noise VALUES(1)")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    for (const current of watches) {
+        const quiet = actor.dispatch(
+            engine, storage, policy, Access.Command.changes(session, current.token, current.position)
+        )!;
+        expect(quiet.kind === "delta").toBe(true);
+        if (quiet.kind === "delta") {
+            expect(quiet.delivery.batches.length).toBe(0); expect(quiet.delivery.generation).toBe("");
+            expect(quiet.delivery.through).toEqual(boundary(engine.history, engine.committed));
+        }
+    }
+    expect(run(sql, engine, storage, policy, budget,
+        "BEGIN; UPDATE products SET category=2,price=30 WHERE id=1; UPDATE categories SET name='renamed' WHERE id=2; COMMIT")).toBe(
+            ""
+        );
+    engine.syncWithStorage(storage.pending);
+    const joinedCut = boundary(engine.history, engine.committed);
+    for (const at of range(0, cases.length)) {
+        const changed = Access.Command.changes(session, watches[at].token, watches[at].position);
+        replacement(actor.dispatch(engine, storage, policy, changed)!, cases[at].rows, joinedCut);
+        replacement(actor.dispatch(engine, storage, policy, changed)!, cases[at].rows, joinedCut);
+    }
+    expect(run(sql, engine, storage, policy, budget, "DELETE FROM products")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    const emptyCut = boundary(engine.history, engine.committed);
+    for (const at of range(0, cases.length)) {
+        replacement(actor.dispatch(engine, storage, policy,
+            Access.Command.changes(session, watches[at].token, joinedCut))!, cases[at].empty, emptyCut);
+        actor.dispatch(engine, storage, policy, Access.Command.retire(session, watches[at].token))!;
+    }
+    expect(run(sql, engine, storage, policy, budget,
+        "CREATE ROLE narrow LOGIN; GRANT SELECT(id) ON products TO narrow")).toBe("");
+    engine.syncWithStorage(storage.pending);
+    actor.desk.config.authority.register(Security.Identity("narrow", "watch", "narrow", secret));
+    const narrow = actor.dispatch(engine, storage, policy, Access.Command.connect("narrow", secret))!;
+    expect(narrow.kind === "connected").toBe(true);
+    if (narrow.kind === "connected") {
+        const forbidden = Access.Definition(parse("SELECT id,price FROM products")[0].query[0], [],
+            [id, Typed.Slot("price", Type.int(), false)], [], b"", "");
+        let deniedKind = "accepted";
+        try {
+            actor.dispatch(
+                engine, storage, policy, Access.Command.observe(narrow.session, "forbidden", forbidden, [])
+            );
+        } catch (error) {
+            deniedKind = error.code.kind;
+        }
+        expect(deniedKind).toBe("permission");
+        const allowed = Access.Definition(parse("SELECT id FROM products")[0].query[0], [], [id], [], b"", "");
+        actor.dispatch(
+            engine, storage, policy, Access.Command.observe(narrow.session, "allowed", allowed, [])
+        );
+    }
+    actor.close(engine, storage);
+    sql.closeStored(engine, storage);
+    engine.closeWithStorage(storage.pending);
+    storage.close(engine);
+    expect(Memory.load(scope).usage()).toEqual(baseline);
+    dir.dispose();
+});
+// A watch asks for the changes after its own position, which is where an earlier ask ended. The engine keeps those places
+// in the log, so an ask reads only what came after its position. Before, it kept the last 32: with more watches than
+// that, the ask of each older position read the log from its start (2.7 s of a 46 MB log, at every ask).
+test("changes after an older position do not read the whole log", () => {
+    const dir = sys.temporaryDir();
+    const disk = diskOf(dir);
+    writeHistory(disk, newHistory());
+    const policy = resourcePolicy(67108864, 67108864);
+    const scope = Memory.create(resourcesForPolicy(policy));
+    let storage = storageContext(disk, scope, policy.cacheSlots, policy.pageBytes);
+    let engine = openRecoveryWithContext(storage, policy, true).engine;
+    let sql = connection("postgres");
+    const budget = executionBudget(policy);
+    expect(run(sql, engine, storage, policy, budget,
+        "CREATE TABLE notes(id BIGINT PRIMARY KEY, body TEXT NOT NULL); CREATE TABLE quiet(id BIGINT PRIMARY KEY)")).toBe("");
+    // A long log: 1500 commits of 4 KB each.
+    const body = "a note of some length. ".repeat(180);
+    for (const i of range(0, 1500)) {
+        expect(run(sql, engine, storage, policy, budget, `INSERT INTO notes VALUES(${i}, '${body}')`)).toBe("");
+    }
+    engine.syncWithStorage(storage.pending);
+    const began = sys.time();
+    expect(engine.changes("quiet", 1, "", Value.null(), 16).length).toBe(0);
+    const whole = sys.time() - began + 1;
+    // 200 watches, each at the place where its last ask ended, with a small commit between two of them.
+    let positions: Vec<i64> = [];
+    for (const i of range(0, 200)) {
+        expect(run(sql, engine, storage, policy, budget, `INSERT INTO quiet VALUES(${i})`)).toBe("");
+        engine.syncWithStorage(storage.pending);
+        positions.push(engine.committed);
+        expect(engine.changes("quiet", engine.committed - 1, "", Value.null(), 16).length).toBe(1);
+    }
+    const asked = sys.time();
+    for (const round of range(0, 3)) {
+        for (const i of range(0, 200)) {
+            expect(engine.changes("quiet", positions[i], "", Value.null(), 1000).length).toBe(199 - i);
+        }
+    }
+    // 600 asks read 600 short ends of the log, about 10 times a read of all of it: before, over 500 of them read all of it.
+    expect((sys.time() - asked) < whole * 100).toBe(true);
+    sql.closeStored(engine, storage);
+    engine.closeWithStorage(storage.pending);
+    storage.close(engine);
+    dir.dispose();
+});

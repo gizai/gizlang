@@ -1,0 +1,2772 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Queries in a session: plan caching, EXPLAIN and ANALYZE, the run of a SELECT on the resident or the stored
+// executor, the routines a query calls in FROM and its select list, and the nested statements of the other
+// modules (Conn.inner, Conn.body). The lowest of the statement modules: each one above may use it.
+import {PLANS} from "../core/metrics.vok";
+import * as Memory from "vok/memory";
+import * as Physical from "./exec/exec.vok";
+import {
+    Value, Type, compareValues, keyValue, encodeTupleBounded, valueWireSize, Schema
+} from "@vok/model/value";
+import {Engine, Tx, StorageContext, rowLock, durableLock} from "../core/engine.vok";
+import {
+    DbError,
+    dbError,
+    ErrorKind,
+    withCleanup,
+    noRelation,
+    statementFault,
+    hasReason,
+    hashSpilled,
+    SCAN_SPILL,
+    RETAINED_SPILL,
+    ROW_CREDIT,
+    reasoned
+} from "@vok/model/error";
+import {Select, From, Expr, Statement, Cte, exprOf, columnRef, lit, expr, select} from "@vok/model/sql/ast";
+import {truth, asInt, arrayElements, arraySlices, arrayShape} from "@vok/model/sql/types/types";
+import {X, Ctx, evalRow, foldedAll, CONST, PARAM, SUB, OUTER, COL, rowExpressionIn, CALL, overdue} from "./exec/vm.vok";
+import {Rows, Batch, cell} from "@vok/model/sql/batch";
+import {Cx, Scalar} from "@vok/model/sql/types/scalar";
+import {
+    Rel,
+    rel,
+    labelOf,
+    SCAN,
+    LOOKUP,
+    RANGE,
+    CHANGES,
+    PROJECT,
+    FILTER,
+    LIMIT,
+    VALUES,
+    SubPlan,
+    AGG,
+    JOIN,
+    INNER,
+    RECURSE,
+    MATERIAL,
+    PRIMARY_INDEX,
+    PRIMARY_PREFIX,
+    types,
+    RoutineCall
+} from "./exec/plan.vok";
+import {
+    Binder, binder, setNamed, searchPathOf, userAggregates, HELD_LOCKS, heldLocks, mentionsCall
+} from "./bind.vok";
+import {SeqRef, seqFn, drawAt, sequenceOf, sequenceText} from "@vok/model/sql/catalog/sequence";
+import {
+    lookupKeys, keyValuesOf, SCAN_OVERFLOW, HASH_OVERFLOW
+} from "./exec/scan.vok";
+import {
+    Data,
+    ExecutionTrace,
+    ExecutionBudget,
+    OperatorMeasurement,
+    emptyData,
+    executionTrace,
+    profilePlan,
+    chargedBatch,
+    recordOperator
+} from "./exec/execenv.vok";
+import {optimize, explainWith, probeKeys, mirrored} from "./exec/optimize.vok";
+import {aclOf, roleOf, rolesOf, optionBool} from "./catalog/acl.vok";
+import {aggregateNeed, joinNeed, markColumns, unaryNeed} from "./exec/pipeline.vok";
+import {
+    Planned,
+    plannedBytes,
+    StatementBacking,
+    declaredOf,
+    probeRowOnly,
+    PLAN_HASHED,
+    PreparedExecution,
+    STORED_CALL_ENTRY_BYTES,
+    StoredConstruction,
+    storedMark,
+    StoredMark,
+    abandonStored,
+    StoredQuery,
+    borrowStoredConstruction,
+    boundedOutput,
+    boundedRun,
+    buildStoredQuery,
+    closeCollectedDelivery,
+    retainPreparedRead,
+    StoredRead,
+    rowsOf,
+    storedRowWork,
+    PLAN_ESTIMATED,
+    creditExceeded
+} from "./exec/stored.vok";
+import {
+    Conn,
+    INDEX_SCAN,
+    pointOutput,
+    schemaOf,
+    Cursor,
+    noRows,
+    SourceStream,
+    closeSourceDelivery,
+    SpiBatches,
+    Cached,
+    CACHED_TEXT_BYTES,
+    systemSchema,
+    closeStoredQuery,
+    SessionOwner,
+    ownerRun
+} from "./conn.vok";
+import {overloadFor, aggregateDef, overload} from "@vok/model/sql/catalog/routine";
+import {compositeColumns} from "./catalog/pgcatalog.vok";
+import {hostSettingDenied} from "@vok/model/sql/catalog/gucs";
+import {join as joinText, parseI64, quoteIdentifier, parseF64} from "vok/text";
+import {parse, syntaxError, hasAggregate} from "@vok/model/sql/parse";
+import {
+    outNames, substSelect, castExpr, positional, argumentListError, sqlFrom, outTypes
+} from "./catalog/proc.vok";
+import {now} from "vok/task";
+import {some} from "vok/collections";
+import {I64_MAX, minI64, isFinite} from "vok/math";
+import {recordCells, recordValues} from "./functions/fnjson.vok";
+import {Fusion, hybrid, hybridTable} from "./hybrid.vok";
+import {capturedContextBytes} from "./exec/finite.vok";
+import {recordText} from "@vok/model/sql/types/tsearch";
+
+export function Conn.binder(self: Conn, e: Engine): Binder {
+    const names = self.nameSubst(e);
+    let temps: Vec<string> = [];
+    for (const k of self.currvals.keys()) {
+        if (k.startsWith("\u0001tempseq ")) { temps.push(k.byteSlice(9, k.byteLength)); }
+    }
+    let b = binder(
+        e,
+        {
+            dialect: self.dialect,
+            gucs: self.gucs,
+            changes: self.changes,
+            lastId: self.lastId,
+            tx: self.tx,
+            volatile: false,
+            roles: self.roles,
+            target: self.target,
+            command: self.command,
+            role: self.role,
+            depth: self.depth,
+            triggers: self.triggers,
+            computing: self.computing,
+            tables: names.tables,
+            physical: names.physical,
+            readOnly: self.readOnlyNow(),
+            tempSeqs: temps,
+            running: self.running(),
+            mutating: self.mutating(),
+            // A statement a forwarding loop tries for the engine's loop (ship) reads no foreign table: it fails here and
+            // runs there, where the session's transactions at the servers are.
+            remote: self.ship ? undefined : self.remote,
+            explicit: self.explicit,
+            sources: 0
+        }
+    );
+    // Its names reach tables through search_path (nameSubst): every plan depends on it.
+    b.declaredParams = self.declaredParams;
+    b.setting("search_path");
+    for (const t of self.transitions) { b.fixed(t.name, t.columns, t.rows); }
+    return b;
+}
+/** A plan that reads tables on column privileges (Binder.columnGrants): each column it reads of them needs SELECT
+ * on that column (42501 otherwise). */
+export function Conn.columnGrants(self: Conn, e: Engine, tables: Vec<string>, top: Rel): bool throws DbError {
+    return self.columnsRead(e, tables, top, []);
+}
+/** Conn.columnGrants for `r`, whose consumer reads the columns `need` marks ([] = all). */
+function Conn.columnsRead(self: Conn, e: Engine, tables: Vec<string>, r: Rel, need: Vec<bool>): bool throws DbError {
+    if ((r.op === FILTER || r.op === PROJECT || r.op === LIMIT) && r.kids.length === 1) {
+        let below = r;
+        while ((below.op === FILTER || below.op === PROJECT || below.op === LIMIT) && below.kids.length === 1) {
+            below = below.kids[0];
+        }
+        return self.columnsRead(e, tables, below, unaryNeed(r, need));
+    }
+    if (r.op === AGG && r.kids.length === 1) { return self.columnsRead(e, tables, r.kids[0], aggregateNeed(r)); }
+    if (r.op === JOIN && r.kids.length === 2) {
+        self.columnsRead(e, tables, r.kids[0], joinNeed(r, need, 0));
+        return self.columnsRead(e, tables, r.kids[1], joinNeed(r, need, 1));
+    }
+    for (const k of r.kids) { self.columnsRead(e, tables, k, []); }
+    if (r.op !== SCAN && r.op !== LOOKUP && r.op !== RANGE) { return true; }
+    let used = need; if (used.length > 0) { for (const x of r.pred) { markColumns(x, used); } }
+    let listed = false; for (const t of tables) { if (r.table.toLowerCase() === t.toLowerCase()) { listed = true; } }
+    if (!listed) { return true; }
+    const a = aclOf(e, self.tx, r.table.toLowerCase());
+    // The table's own column names (an alias list may rename the outputs).
+    const schema = e.schemaIn(self.tx, r.table.toLowerCase());
+    if (schema !== undefined) {
+        for (const i of range(0, r.cols.length)) {
+            if (used.length > 0 && (i >= used.length || !used[i])) { continue; }
+            const c = r.cols[i];
+            if (
+                c >= 0
+                    && c < schema.columns.length
+                    && schema.columns[c].declared !== "ROWID"
+                    && !a.allowsColumn(self.roles, "r", schema.columns[c].name)
+            ) {
+                throw dbError({ kind: "permission" }, `permission denied for table ${r.table.toLowerCase()}`);
+            }
+        }
+        // A lookup or range reads its key columns too (WHERE two = 2 by two's index).
+        if (r.op !== SCAN) {
+            let keys = schema.keys;
+            if (r.index >= 0 && r.index < schema.indexes.length) { keys = schema.indexes[r.index].columns; }
+            let n = r.keys.length; if (n < 1) { n = 1; } if (n > keys.length) { n = keys.length; }
+            for (const i of range(0, n)) {
+                const c = keys[i];
+                if (
+                    c >= 0
+                        && c < schema.columns.length
+                        && schema.columns[c].declared !== "ROWID"
+                        && !a.allowsColumn(self.roles, "r", schema.columns[c].name)
+                ) {
+                    throw dbError({ kind: "permission" }, `permission denied for table ${r.table.toLowerCase()}`);
+                }
+            }
+        }
+    }
+    return true;
+}
+export function Conn.optimized(self: Conn, e: Engine, b0: Binder, r: Rel): Planned {
+    let b = b0;
+    for (const i of range(0, b.subs.length)) { b.subs[i].rel = optimize(e, self.tx, b.subs[i].rel); }
+    const rel = optimize(e, self.tx, r);
+    return {
+        rel: rel,
+        subs: b.subs,
+        fns: b.fns,
+        params: b.params,
+        locks: b.locks,
+        point: pointOf(rel, b.subs.length + b.locks.length, b.params, PRIMARY_INDEX),
+        pointExprs: pointExprsOf(rel, b.subs.length + b.locks.length, b.params),
+        calls: b.calls,
+        seqs: b.seqs,
+        promotes: b.promotes,
+        bytes: plannedBytes(rel)
+    };
+}
+/** PostgreSQL reads the colon of a psql variable psql did not substitute (:name) as a syntax error. */
+export function psqlVariable(): DbError {
+    return dbError({ kind: "syntax" }, "syntax error at or near \":\"");
+}
+/** The expression context of a statement. */
+export function Conn.ctx(self: mut Conn, e: Engine, b: Binder, params: Vec<Value>): Ctx throws DbError {
+    return self.ctxOf(e, b.fns, b.seqs, b.params, params);
+}
+export function Conn.ctxOf(
+    self: mut Conn, e: Engine, fns0: Vec<Scalar>, seqs: Vec<SeqRef>, count: i64, params: Vec<Value>
+): Ctx throws DbError {
+    if (params.length < count && self.dialect.name === "postgres") {
+        throw dbError({ kind: "sqlstate", state: "42P02" }, "there is no parameter $" + `${params.length + 1}`);
+    }
+    if (params.length < count && self.dialect.name === "oracle") {
+        throw dbError({ kind: "sqlstate", state: "GZ1008" }, "not all variables bound");
+    }
+    if (params.length < count) {
+        throw dbError({ kind: "invalid" }, `the statement takes ${count} parameters, ${params.length} given`);
+    }
+    const fns = self.seqFns(e, fns0, seqs, -1);
+    // current_schema() reads the statement's dialect: the first schema of search_path that exists (public by default).
+    let dialect = self.dialect; if (self.gucs.has("search_path")) { dialect.schema = self.currentSchema(e); }
+    const cx: Cx = { dialect: dialect, now: self.now, bits: self.seed, key: self.key };
+    return {
+        dialect: dialect,
+        now: self.now,
+        params: params,
+        outer: [],
+        subs: [],
+        fns: fns,
+        cx: cx,
+        seed: self.seed,
+        pos: 0,
+        deadline: self.deadline,
+        stateBytes: 0,
+        likes: [],
+        groupLeast: 0,
+        remote: []
+    };
+}
+/** `fns` with each NEXTVAL and CURRVAL slot filled (sequence.vok seqFn), reading the statement's
+ * one Draw of each sequence; `ordinal`: the INSERT VALUES row being computed, else -1. */
+export function Conn.seqFns(
+    self: mut Conn, e: Engine, fns0: Vec<Scalar>, seqs: Vec<SeqRef>, ordinal: i64
+): Vec<Scalar> throws DbError {
+    let fns = fns0;
+    for (const r of seqs) {
+        let at: i64 = -1;
+        for (const i of range(0, self.draws.length)) { if (self.draws[i].name === r.name) { at = i; } }
+        if (at < 0) {
+            const text = e.objectIn(self.tx, "sequence", r.name);
+            if (text !== undefined) {
+                self.draws.push({ name: r.name, seq: sequenceOf(text), nexts: false, per: 1 });
+                at = self.draws.length - 1;
+            } else {
+                throw dbError({ kind: "sequence_missing" }, `sequence "${r.name}" does not exist`);
+            }
+        }
+        if (r.op === "nextval") {
+            self.draws[at].nexts = true;
+            if (r.per > self.draws[at].per) { self.draws[at].per = r.per; }
+        }
+        const current = self.currvals.get(r.name);
+        fns[r.fn] = seqFn(r.op, self.draws[at], current, ordinal);
+    }
+    return fns;
+}
+/** After a statement drew `n` values (its rows, or the rows it wrote) from each sequence it
+ * calls NEXTVAL of: each one moved past them and its CURRVAL the last. */
+export function Conn.drawn(self: mut Conn, e: mut Engine, n: i64): void {
+    const ds = self.draws;
+    self.draws = [];
+    if (n <= 0) { return; }
+    for (const d of ds) {
+        if (!d.nexts) { continue; }
+        try {
+            const last = drawAt(d.seq, n * d.per - 1); let q = d.seq;
+            q.next = last + q.step;
+            e.advance(self.tx, d.name, sequenceText(q));
+            self.currvals.set(d.name, last);
+            self.lastId = last;
+        } catch { /* no draw from this sequence: its values stay as they were */ }
+    }
+}
+/** Native data adapters bind through this session's existing name, role and RLS owner.
+ * The logical plan is retained for continuous execution; no caller-supplied Rel is trusted. */
+export type DataPlan = {rel: Rel; tables: Vec<string>;};
+export const DATA_DEPENDENCIES: i64 = 4096;
+function dataRelations(plan: Rel, names: mut Vec<string>, depth: i64): bool throws DbError {
+    if (depth > 64 || names.length > DATA_DEPENDENCIES) {
+        throw dbError({ kind: "limit" }, "data dependency graph exceeds admission");
+    }
+    if (plan.table !== "") {
+        let seen = false;
+        for (const name of names) { if (name === plan.table) { seen = true; } }
+        if (!seen) { names.push(plan.table); }
+    }
+    for (const child of plan.kids) { dataRelations(child, names, depth + 1); } return true;
+}
+/** One execution's observations. Fused nodes share their parent's physical
+ * invocation; they are never independently rerun to invent a measurement. */
+type AnalyzedExecution = { text: string; rows: i64; milliseconds: i64; };
+/** The EXPLAIN ANALYZE text of one execution: each node's receipts, the counters that no node
+ * measured (never shown as 0), what spill bytes are, the cancellation that ended it and its time. */
+function analyzedReport(rel: Rel, trace: ExecutionTrace, cancelled: Option<DbError>): string {
+    let notes: Vec<string> = []; profileNotes(rel, trace, notes); let text = explainWith(rel, notes);
+    let measured = [false, false, false, false]; measuredCounters(rel, trace, measured); let missing = "";
+    const labels = ["work rows", "kernel calls", "polls", "spill bytes"];
+    for (const at of range(0, labels.length)) {
+        if (!measured[at]) { if (missing !== "") { missing += ", "; } missing += labels[at]; }
+    }
+    if (missing !== "") { text += `Not measured: ${missing}\n`; }
+    if (measured[3]) {
+        text += "Spill bytes: File API transfers of temporary files, not OS syscalls, physical disk, network or RSS\n";
+    }
+    if (cancelled !== undefined) { text += `Cancelled: ${cancelled.message}\n`; }
+    return text;
+}
+/** Which of work rows, kernel calls, polls and spill bytes some node of `r` measured. */
+function measuredCounters(r: Rel, trace: ExecutionTrace, measured: mut Vec<bool>): void {
+    const observation = trace.observations.get(r.profile)!;
+    if (observation.workRows !== undefined) { measured[0] = true; }
+    if (observation.kernelCalls !== undefined) { measured[1] = true; }
+    if (observation.polls !== undefined) { measured[2] = true; }
+    if (observation.spillReadBytes !== undefined || observation.spillWrittenBytes !== undefined) { measured[3] = true; }
+    for (const child of r.kids) { measuredCounters(child, trace, measured); }
+}
+function profileNotes(r: Rel, trace: ExecutionTrace, notes: mut Vec<string>): void {
+    const observation = trace.observations.get(r.profile)!;
+    if (observation.calls === 0) { notes.push("(fused into parent)"); }
+    else {
+        let timing = "shared pipeline";
+        if (observation.timed) { timing = `${millis(f64(observation.milliseconds))} ms`; }
+        let detail = `(actual rows ${observation.rows}, ${timing}, loops ${observation.calls}`;
+        detail += profileMeasurement("work rows", observation.workRows, observation.receipts);
+        detail += profileMeasurement("kernel calls", observation.kernelCalls, observation.receipts);
+        detail += profileMeasurement("polls", observation.polls, observation.receipts);
+        detail += profileMeasurement("spill read bytes", observation.spillReadBytes, observation.receipts);
+        detail += profileMeasurement("spill written bytes", observation.spillWrittenBytes, observation.receipts);
+        if (observation.passes > 1) { detail += `, passes ${observation.passes}`; }
+        if (observation.stateBytes > 0) { detail += `, state bytes ${observation.stateBytes}`; }
+        if (observation.cancellations > 0) { detail += `, cancellations ${observation.cancellations}`; }
+        notes.push(`${detail})`);
+    }
+    for (const child of r.kids) { profileNotes(child, trace, notes); }
+}
+function profileMeasurement(label: string, measurement: Option<OperatorMeasurement>, receipts: i64): string {
+    if (measurement === undefined) { return ""; }
+    const sample = measurement;
+    let out = `, ${label} ${sample.value}`;
+    if (sample.samples !== receipts) { out += ` (partial ${sample.samples}/${receipts})`; }
+    return out;
+}
+/** Milliseconds with three decimals. */
+function millis(ms: f64): string {
+    const us = i64(ms * 1000.0 + 0.5);
+    let frac = `${us % 1000}`;
+    frac = frac.padStart(3, "0");
+    return `${us / 1000}.${frac}`;
+}
+/** Whether `r` holds a recursive query (WITH RECURSIVE, CONNECT BY): no disk strategy streams one, the resident executor
+ * runs it. */
+export function recursive(r: Rel): bool {
+    if (r.op === RECURSE) { return true; }
+    for (const k of r.kids) { if (recursive(k)) { return true; } }
+    return false;
+}
+/** What a read of stored tables changes, held in a Ref while it runs on the session's task (Conn.runPlanned,
+ * Conn.selectDelivery), as the resident executor's queries run. A fault in it fails the statement alone (statementFault):
+ * past the memory limit (R011: the process bound or the loop's budget) with 53200, and the session, its transaction and
+ * the engine keep what they held before it. Run inline, a string_agg over a stored table ended the server, and a
+ * read-back past the room ended a forwarding loop (ClickBench at 2.6 GB; tests/db/pg.vok pgBudget). */
+type StoredRun = { conn: Conn; engine: Engine; backing: StatementBacking; };
+/** BODY on the StoredRun in RUNNING, on the session's task (session.vok ownerRun): a fault in it abandons the stored work
+ * from MARK and fails the statement alone. The caller takes RUNNING back after it. */
+function isolated<T>(
+    owner: Ref<Option<SessionOwner>>,
+    running: Ref<StoredRun>,
+    mark: StoredMark,
+    body: (h: mut StoredRun) => T throws DbError
+): T throws DbError {
+    const out = Memory.create<Option<T>>(undefined);
+    const failed = Memory.create<Option<DbError>>(undefined);
+    const fault = ownerRun(owner, (): bool => {
+        let h = Memory.take(running);
+        let value: Option<T> = undefined;
+        let failure: Option<DbError> = undefined;
+        try {
+            value = Option.some(body(h));
+        } catch (error) {
+            failure = error;
+        } finally {
+            // Gives RUNNING back on a failed body too, so the next statement finds it.
+            Memory.store(running, h);
+        }
+        if (failure !== undefined) { Memory.store(failed, failure); } else { Memory.store(out, value); }
+        return true;
+    });
+    if (fault !== undefined) {
+        // The fault's report (its frames) goes to the server log; the client gets its code.
+        abandonStored(mark); console.log(fault.message); throw statementFault(fault.code, fault.message);
+    }
+    const failure = Memory.load(failed);
+    if (failure !== undefined) { throw failure; }
+    return Memory.load(out)!;
+}
+/** A stored query's data, from the stored executor (COLUMNAR: storedData). */
+function Conn.storedRun(
+    self: mut Conn, e: mut Engine, plan: Planned, ctx: Ctx, backing: mut StatementBacking, columnar: bool = false
+): Data throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            try {
+                return storedData(
+                    {plan: plan, ctx: ctx}, e, self.tx, storage, budget, self.failedStored, construction, columnar
+                );
+            } finally {
+                backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            }
+        }
+    }
+}
+/** storedRun of a statement's plan or of one of its subqueries: inside the fault boundary (isolated) unless the plan is
+ * bounded (boundedRun). A subquery ran before its statement's boundary: a WITH past the memory limit ended its
+ * forwarding loop and every session of it, where the same read as a statement failed alone. */
+function Conn.guardedRun(
+    self: mut Conn, e: mut Engine, plan: Planned, ctx: Ctx, backing: mut StatementBacking, columnar: bool = false
+): Data throws DbError {
+    if (boundedRun(plan)) { return self.storedRun(e, plan, ctx, backing, columnar); }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            const mark = storedMark(actor, construction, e.grantHold());
+            const running = Memory.create<StoredRun>({conn: self, engine: e, backing: backing});
+            const r = isolated(self.owner, running, mark, (h: mut StoredRun): Data throws DbError => {
+                return h.conn.storedRun(h.engine, plan, ctx, h.backing, columnar);
+            });
+            const h = Memory.take(running); self = h.conn; e = h.engine; backing = h.backing;
+            return r;
+        }
+    }
+}
+/** Records what the plan reads, for the commit to validate: a lookup by constant keys reads
+ * those keys (or index entries), any other access the whole table. */
+export function Conn.record(self: mut Conn, e: mut Engine, r: Rel, ctx: Ctx): bool throws DbError {
+    if ((r.op === SCAN || r.op === LOOKUP || r.op === RANGE) && e.table(r.table) !== undefined) {
+        e.metrics.scan(r.table, r.op !== SCAN);
+        if (r.op !== SCAN) { self.marks = self.marks | INDEX_SCAN; }
+    }
+    // A range walk reads every row between its bounds: a write among them conflicts.
+    if (r.op === SCAN || r.op === RANGE) { e.scanned(self.tx, r.table); }
+    if (r.op === CHANGES && !self.explicit) {
+        const ms = evalRow(r.exprs[1], [], ctx);
+        if (!ms.isNull() && asInt(ms) > 0) { self.wait = asInt(ms); self.waitTable = r.table; }
+    }
+    if (r.op === LOOKUP) {
+        let plain = true;
+        for (const k of r.keys) { if (!plainKey(k)) { plain = false; } }
+        // A walk of the rows under a part of the key reads the table's range there, recorded as a scan.
+        if (!plain || r.index === PRIMARY_PREFIX) { e.scanned(self.tx, r.table); }
+        else {
+            const s = schemaOf(e, self.tx, r.table);
+            // A key no row can match reads nothing.
+            const values = lookupKeys(s, r, ctx);
+            if (values !== undefined) {
+                if (r.index < 0) { e.readKey(self.tx, r.table, keyValue(values)); }
+                else { e.readEntry(self.tx, r.table, s.indexes[r.index].name, values); }
+            }
+        }
+    }
+    for (const k of r.kids) { self.record(e, k, ctx); }
+    return true;
+}
+/** Whether a lookup key is known before the plan runs: constants and parameters. */
+function plainKey(x: X): bool {
+    if (x.op !== CONST && x.op !== PARAM && x.kids.length === 0) { return false; }
+    if (x.op === SUB || x.op === OUTER) { return false; }
+    for (const k of x.kids) { if (!plainKey(k)) { return false; } }
+    return true;
+}
+/** Adds the key columns of each stored table of a FROM list to `q`, noting the table and key width. */
+export function Conn.lockTargets(
+    self: Conn, e: Engine, from: Vec<From>, q: mut Select, tables: mut Vec<string>, widths: mut Vec<i64>
+): bool throws DbError {
+    for (const f of from) {
+        if (f.kind === "join") {
+            self.lockTargets(e, f.left, q, tables, widths);
+            self.lockTargets(e, f.right, q, tables, widths);
+            continue;
+        }
+        if (f.kind !== "table") { continue; }
+        let alias = f.alias; if (alias === "") { alias = f.name; }
+        // A CTE or view name is not a stored table: its rows are not locked.
+        let s: Schema | undefined = undefined;
+        try { s = schemaOf(e, self.tx, f.name.toLowerCase()); } catch {}
+        if (s !== undefined) {
+            if (e.objectIn(self.tx, "matview", s.name) !== undefined) {
+                throw dbError(
+                    { kind: "sqlstate", state: "42809" }, `cannot lock rows in materialized view "${s.name}"`
+                );
+            }
+            for (const k of s.keys) {
+                q.items.push({ expr: columnRef(alias, s.columns[k].name), alias: "", text: "", quoted: false });
+            }
+            tables.push(s.name); widths.push(s.keys.length);
+        }
+    }
+    return true;
+}
+/** The table columns of a point read (see Planned), or none; with INDEX PRIMARY_PREFIX, those of a read of the rows of a
+ * leading part of the primary key (the forwarding loop's key path, write.vok pointTarget). A lookup with conditions or an
+ * index goes through the executor. Computed output over the row alone (an UPDATE's SET expressions, `abalance + $1`) reads the lookup's
+ * columns and evaluates pointExprs on them: before, it built a stored query for each such statement (TPC-B). */
+export function pointOf(r: Rel, extra: i64, params: i64, index: i64): Vec<i64> {
+    let none: Vec<i64> = [];
+    if (extra > 0) { return none; }
+    let lookup = r;
+    let exprs: Vec<X> = [];
+    if (r.op === PROJECT && r.kids.length === 1) { lookup = r.kids[0]; exprs = r.exprs; }
+    if (lookup.op !== LOOKUP || lookup.index !== index || lookup.pred.length > 0) { return none; }
+    for (const k of lookup.keys) { if (!plainKey(k)) { return none; } }
+    let cols: Vec<i64> = [];
+    if (r.op === LOOKUP) { cols = lookup.cols; }
+    if (index === PRIMARY_INDEX && pointExprsOf(r, extra, params).length > 0) { return lookup.cols; }
+    for (const x of exprs) {
+        if (x.op !== COL || x.a < 0 || x.a >= lookup.cols.length) { return none; }
+        cols.push(lookup.cols[x.a]);
+    }
+    return cols;
+}
+/** The computed output of a point read, evaluated on the lookup's columns (pointOf), or none when every output is a
+ * plain column or an output needs more than the row and the parameters. */
+function pointExprsOf(r: Rel, extra: i64, params: i64): Vec<X> {
+    let none: Vec<X> = [];
+    if (extra > 0 || r.op !== PROJECT || r.kids.length !== 1) { return none; }
+    const lookup = r.kids[0]; let computed = false;
+    for (const x of r.exprs) {
+        if (x.op === COL && x.a >= 0 && x.a < lookup.cols.length) { continue; }
+        if (!rowExpressionIn(x, params)) { return none; }
+        computed = true;
+    }
+    if (!computed) { return none; }
+    return r.exprs;
+}
+/** The primary-key physical operator of a prepared plan. Every delivery uses the same admitted context and read set. */
+export function Conn.pointRead(
+    self: mut Conn, e: mut Engine, ready: PreparedExecution, backing: mut StatementBacking
+): Rows throws DbError {
+    const p = ready.plan; const ctx = ready.ctx;
+    let r = p.rel;
+    if (r.op === PROJECT) { r = p.rel.kids[0]; }
+    const s = schemaOf(e, self.tx, r.table);
+    let rows: Vec<Vec<Value>> = [];
+    const values = lookupKeys(s, r, ctx);
+    if (values !== undefined) {
+        const row = backing.readRow(e, self.tx, r.table, keyValue(values), true);
+        if (row !== undefined) { rows.push(pointOutput(p, row, ctx)); }
+    }
+    let names: Vec<string> = []; let ts: Vec<Type> = [];
+    for (const o of p.rel.out) { names.push(labelOf(o)); ts.push(o.ty); }
+    return { columns: names, types: ts, rows: rows, affected: 0, declared: declaredOf(p.rel.out) };
+}
+/** The rows an UPDATE or DELETE targets by a list of primary keys (`WHERE id IN ($1, ..., $n)`: a probe join of the
+ * listed values with the table, optimize.vok), read as point reads are: each distinct key once, in key order, with no
+ * stored query. TechEmpower's /updates built one per statement, and it was most of the engine loop's time. None when
+ * the plan has another shape. */
+export function Conn.keyedRead(
+    self: mut Conn, e: mut Engine, p: Planned, params: Vec<Value>, backing: mut StatementBacking
+): Option<Rows> throws DbError {
+    const k = self.keyed(e, p, params);
+    if (k === undefined) { return undefined; } else {
+        let rows: Vec<Vec<Value>> = [];
+        for (const i of range(0, k.keys.length)) {
+            const full = backing.readRow(e, self.tx, k.table, k.keys[i], true);
+            if (full !== undefined) {
+                const out2 = keyedOut(k, i, full);
+                if (out2 !== undefined) { rows.push(out2); }
+            }
+        }
+        let names: Vec<string> = []; let ts: Vec<Type> = [];
+        for (const o of p.rel.out) { names.push(labelOf(o)); ts.push(o.ty); }
+        return { columns: names, types: ts, rows: rows, affected: 0, declared: declaredOf(p.rel.out) };
+    }
+}
+/** The keys a plan of Conn.keyedRead's shape reads, in key order (each distinct key once for an IN list), each with its
+ * listed row, and how a read row of the table becomes an output row (keyedOut). A forwarding loop reads the rows on its
+ * view itself (pg/session.vok writeRow). Each parameter, and each cast of a parameter or constant, is evaluated once:
+ * the IN list, CASE and keys of an UPDATE by keys cast every text parameter again on each row (TechEmpower /updates:
+ * castTo was 21% of the engine thread). */
+export type Keyed = {
+    table: string;
+    cols: Vec<i64>;
+    keys: Vec<Value>;
+    drivings: Vec<Vec<Value>>;
+    flipped: bool;
+    scanned: Vec<X>;
+    joined: Vec<X>;
+    folded: Vec<Vec<X>>;
+    ctx: Ctx;
+};
+/** Whether plan P has Conn.keyedRead's shape: projections over a probe join of listed rows (VALUES, or the distinct keys
+ * of an IN list) with the table. */
+export function keyedShape(p: Planned): bool {
+    let j = p.rel;
+    while (j.op === PROJECT && j.kids.length === 1) { j = j.kids[0]; }
+    if (j.op !== JOIN || j.kind !== INNER || j.kids.length !== 2 || !probeRowOnly(j)) { return false; }
+    let normal = j; if (j.kids[0].op === SCAN && j.kids[1].op === VALUES) { normal = mirrored(j); }
+    const listed = normal.kids[0];
+    if (listed.op === AGG) {
+        return listed.aggs.length === 0
+            && listed.pred.length === 0
+            && listed.kids.length === 1
+            && listed.kids[0].op === VALUES
+            && listed.kids[0].pred.length === 0;
+    }
+    return listed.op === VALUES && listed.pred.length === 0 && listed.rows.length <= 1024;
+}
+export function Conn.keyed(self: mut Conn, e: Engine, p: Planned, params: Vec<Value>): Option<Keyed> throws DbError {
+    if (!keyedShape(p)) { return undefined; }
+    let j = p.rel; let projects: Vec<Vec<X>> = [];
+    while (j.op === PROJECT && j.kids.length === 1) { projects.push(j.exprs); j = j.kids[0]; }
+    // UPDATE ... FROM (VALUES ...) v WHERE t.id = v.id joins listed rows to the table, on either side: each row probes
+    // once and keeps its duplicates. The distinct keys of an IN list (AGG) probe each key once.
+    const flipped = j.kids[0].op === SCAN && j.kids[1].op === VALUES;
+    let normal = j;
+    if (flipped) { normal = mirrored(j); }
+    const listed = normal.kids[0]; const probed = normal.kids[1]; const distinct = listed.op === AGG;
+    let source = listed; if (distinct) { source = listed.kids[0]; }
+    const s = schemaOf(e, self.tx, probed.table); const order = probeKeys(s, normal);
+    if (order.length === 0) { return undefined; }
+    const ctx = self.ctxOf(e, p.fns, p.seqs, p.params, params);
+    const keyed = foldedAll(order, ctx);
+    let groups: Vec<X> = []; if (distinct) { groups = foldedAll(listed.exprs, ctx); }
+    let folded: Vec<Vec<X>> = []; for (const xs of projects) { folded.push(foldedAll(xs, ctx)); }
+    let keys: Vec<Value> = []; let drivings: Vec<Vec<Value>> = [];
+    for (const xs of source.rows) {
+        let row: Vec<Value> = []; for (const x of xs) { row.push(evalRow(x, [], ctx)); }
+        let driving = row;
+        if (distinct) { driving = []; for (const g of groups) { driving.push(evalRow(g, row, ctx)); } }
+        const values = keyValuesOf(s, s.keys, keyed, driving, ctx);
+        if (values !== undefined) { keys.push(keyValue(values)); drivings.push(driving); }
+    }
+    let at: Vec<i64> = []; for (const i of range(0, keys.length)) { at.push(i); }
+    const listedKeys = keys; at.sort((a, b) => { return compareValues(listedKeys[a], listedKeys[b]) < 0; });
+    let ordered: Vec<Value> = []; let rows: Vec<Vec<Value>> = [];
+    for (const k of range(0, at.length)) {
+        if (distinct && k > 0 && compareValues(keys[at[k - 1]], keys[at[k]]) === 0) { continue; }
+        ordered.push(keys[at[k]]); rows.push(drivings[at[k]]);
+    }
+    return {
+        table: probed.table,
+        cols: probed.cols,
+        keys: ordered,
+        drivings: rows,
+        flipped: flipped,
+        scanned: foldedAll(probed.pred, ctx),
+        joined: foldedAll(j.pred, ctx),
+        folded: folded,
+        ctx: ctx
+    };
+}
+/** The output row of K's key I from FULL, the table's row of that key; none when the plan's conditions drop it. */
+export function keyedOut(k: Keyed, i: i64, full: Vec<Value>): Option<Vec<Value>> throws DbError {
+    const ctx = k.ctx;
+    let values: Vec<Value> = []; for (const c of k.cols) { values.push(full[c]); }
+    for (const x of k.scanned) { if (truth(evalRow(x, values, ctx)) !== 1) { return undefined; } }
+    let pair = k.drivings[i]; for (const v of values) { pair.push(v); }
+    if (k.flipped) { pair = values; for (const v of k.drivings[i]) { pair.push(v); } }
+    for (const x of k.joined) { if (truth(evalRow(x, pair, ctx)) !== 1) { return undefined; } }
+    // The projections from the innermost out.
+    let out = pair;
+    for (const k2 of range(0, k.folded.length)) {
+        let next: Vec<Value> = [];
+        for (const x of k.folded[k.folded.length - 1 - k2]) { next.push(evalRow(x, out, ctx)); }
+        out = next;
+    }
+    return out;
+}
+/** A WHERE (its one condition, or none) and condition `x`. */
+export function andOf(where: Vec<Expr>, x: Expr): Expr {
+    if (where.length === 0) { return x; }
+    return exprOf("and", [where[0], x]);
+}
+/** A cast of a fold's parameter to `ty`, none for a polymorphic or internal type. */
+function foldCast(ty: string): string {
+    const t = ty.toLowerCase().replaceAll("\"", "");
+    if (t === "" || t.startsWith("any") || t === "internal" || t === "\"any\"") { return ""; }
+    return `::${ty}`;
+}
+/** The call of a transition or final function; PostgreSQL's internal ones of the regression tests as operators. */
+function foldCall(f: string, ps: Vec<string>): string {
+    const g = f.replaceAll("pg_catalog.", "");
+    if (ps.length === 2) {
+        if (
+            g === "int4pl"
+                || g === "int8pl"
+                || g === "int2pl"
+                || g === "float4pl"
+                || g === "float8pl"
+                || g === "numeric_add"
+                || g === "int4_sum"
+                || g === "int8_sum"
+        ) {
+            return `SELECT ${ps[0]} + ${ps[1]}`;
+        }
+        if (g === "int4mi" || g === "int8mi" || g === "float8mi" || g === "numeric_sub") {
+            return `SELECT ${ps[0]} - ${ps[1]}`;
+        }
+        if (g === "int4mul" || g === "int8mul" || g === "float8mul" || g === "numeric_mul") {
+            return `SELECT ${ps[0]} * ${ps[1]}`;
+        }
+        if (
+            g === "int4larger"
+                || g === "int8larger"
+                || g === "float8larger"
+                || g === "numeric_larger"
+                || g === "text_larger"
+        ) {
+            return `SELECT greatest(${ps[0]}, ${ps[1]})`;
+        }
+        if (
+            g === "int4smaller"
+                || g === "int8smaller"
+                || g === "float8smaller"
+                || g === "numeric_smaller"
+                || g === "text_smaller"
+        ) {
+            return `SELECT least(${ps[0]}, ${ps[1]})`;
+        }
+        if (g === "textcat") { return `SELECT ${ps[0]} || ${ps[1]}`; }
+        if (g === "int8inc_any") { return `SELECT ${ps[0]} + 1`; }
+        // avg's int8[] state {count, sum}.
+        if (g === "int2_avg_accum" || g === "int4_avg_accum") {
+            return `SELECT ARRAY[(${ps[0]})[1] + 1, (${ps[0]})[2] + ${ps[1]}]::int8[]`;
+        }
+    }
+    if (g === "int4inc" || g === "int8inc") { return `SELECT ${ps[0]} + 1`; }
+    if (g === "int8_avg" && ps.length === 1) {
+        return `SELECT CASE WHEN (${ps[0]})[1] = 0 THEN NULL ELSE (${ps[0]})[2]::numeric / (${ps[0]})[1] END`;
+    }
+    return `SELECT ${f}(${joinText(ps, ", ")})`;
+}
+function foldQuery(sql: string): Select throws DbError {
+    try { const stmts = parse(sql); return stmts[0].query[0]; } catch (m) { throw syntaxError(m); }
+}
+function argKey(vs: Vec<Value>, limit: i64): bytes throws DbError {
+    try {
+        const key = encodeTupleBounded(vs, limit);
+        return key;
+    } catch (error) {
+        throw dbError({ kind: "limit" }, error);
+    }
+}
+/** The join tree with each placeholder leaf ("\u0001zN") replaced by part N. */
+function zipLeaves(f: From, parts: Vec<From>): From {
+    let g = f;
+    if (f.kind === "join") {
+        g.left = [zipLeaves(f.left[0], parts)];
+        g.right = [zipLeaves(f.right[0], parts)];
+        return g;
+    }
+    if (f.alias.startsWith("\u0001z")) {
+        const matched = parseI64(f.alias.byteSlice(2, f.alias.byteLength)).option();
+        if (matched !== undefined) { const n = matched; if (n >= 0 && n < parts.length) { return parts[n]; } }
+    }
+    return g;
+}
+/** A select list of one item that calls a set-returning routine f, as PostgreSQL's ProjectSet gives it: f is a
+ * LATERAL item of the FROM clause, and the item reads its row. The item is the call (one row a row of f; a composite
+ * row is one value), a field of it ((f(...)).x) or all its fields ((f(...)).*). With no FROM, f is the FROM clause.
+ * An argument that aggregates is computed first, in an inner query over the FROM and WHERE (PostgreSQL's subscriber
+ * reads a publication's tables so: (pg_get_publication_tables(VARIADIC array_agg(pubname))).*). The FROM subqueries
+ * are read the same way. */
+export function Conn.selectListSet(self: Conn, e: Engine, q0: Select): Select {
+    if (!listsCall(q0)) { return q0; }
+    let q = q0;
+    for (const i of range(0, q.from.length)) { q.from[i] = self.listSetsIn(e, q.from[i]); }
+    if (q.items.length !== 1 || q.setOp !== "" || q.groupBy.length > 0 || q.having.length > 0 || q.from.length > 1) {
+        return q;
+    }
+    const item = q.items[0].expr;
+    const x = item.op === "field" || item.op === "field_star" ? item.args[0] : item;
+    if (x.op !== "call" || x.window.length > 0 || setNamed(x.name.toLowerCase())) { return q; }
+    const text = e.objectIn(self.tx, "routine", x.name.toLowerCase());
+    if (text === undefined) { return q; }
+    const r = overloadFor(text, x.args);
+    if (!(r.returns.startsWith("setof") || r.returns === "table")) { return q; }
+    let ret = r.returns.toLowerCase().trim();
+    if (ret.startsWith("setof ")) { ret = ret.byteSlice(6, ret.byteLength).trim(); }
+    // A temporary table's row type goes by the name the session gave the table.
+    const temp = self.nameSubst(e).table(ret); if (temp !== "") { ret = temp; }
+    const composite = ret === "record"
+        || ret === "table"
+        || outNames(r).length > 1
+        || e.schemaIn(self.tx, ret) !== undefined
+        || compositeColumns(e.objectIn(self.tx, "pg type", ret) ?? "").length === 2;
+    let f = new From("function"); f.name = x.name; f.args = x.args; f.alias = r.name; f.only = true;
+    f.variadic = x.ty === "variadic";
+    if (q.from.length === 1) {
+        let aggregates = false;
+        for (const a of x.args) { if (hasAggregate(a, false)) { aggregates = true; } }
+        let left = q.from[0];
+        if (aggregates) {
+            let inner = select(); inner.from = q.from; inner.where = q.where; q.where = [];
+            let read: Vec<Expr> = [];
+            for (const k of range(0, x.args.length)) {
+                inner.items.push({ expr: x.args[k], alias: `\u0001a${k}`, text: "", quoted: false });
+                let c = expr("column"); c.table = "\u0001args"; c.name = `\u0001a${k}`; read.push(c);
+            }
+            left = new From("query"); left.query = [inner]; left.alias = "\u0001args";
+            f.args = read;
+        }
+        f.lateral = true;
+        let j = new From("join"); j.join = "cross"; j.left = [left]; j.right = [f];
+        q.from = [j];
+    } else { q.from = [f]; }
+    let c = expr("column"); c.name = r.name;
+    if (item.op === "field") { c.table = r.name; c.name = item.name; }
+    else if (item.op === "field_star") { c = expr("star"); c.table = r.name; }
+    else if (!composite) { c.table = r.name; }
+    q.items[0].expr = c;
+    if (q.items[0].alias === "" && item.op === "call") { q.items[0].alias = r.name; }
+    return q;
+}
+/** Whether Q or a subquery of its FROM has a select list of one call (or a field of one): only such a query is
+ * looked at further, so a query with none is not copied. */
+function listsCall(q: Select): bool {
+    if (q.items.length === 1) {
+        const item = q.items[0].expr;
+        if (item.op === "call" || ((item.op === "field" || item.op === "field_star") && item.args[0].op === "call")) {
+            return true;
+        }
+    }
+    for (const f of q.from) { if (fromListsCall(f)) { return true; } }
+    return false;
+}
+function fromListsCall(f: From): bool {
+    if (f.kind === "query") { for (const s of f.query) { if (listsCall(s)) { return true; } } }
+    if (f.kind === "join") {
+        for (const l of f.left) { if (fromListsCall(l)) { return true; } }
+        for (const r of f.right) { if (fromListsCall(r)) { return true; } }
+    }
+    return false;
+}
+/** The subqueries of FROM item F, each read by selectListSet. */
+function Conn.listSetsIn(self: Conn, e: Engine, f: From): From {
+    let g = f;
+    if (f.kind === "query") { for (const i of range(0, g.query.length)) { g.query[i] = self.selectListSet(e, g.query[i]); } }
+    if (f.kind === "join") {
+        for (const i of range(0, g.left.length)) { g.left[i] = self.listSetsIn(e, g.left[i]); }
+        for (const i of range(0, g.right.length)) { g.right[i] = self.listSetsIn(e, g.right[i]); }
+    }
+    return g;
+}
+function hasFunctionFrom(fs: Vec<From>): bool {
+    for (const f of fs) {
+        if (
+            f.kind === "function"
+                && f.name !== "generate_series"
+                && f.name !== "unnest"
+                && f.name !== "changes"
+                && f.name !== "vokdb_kv"
+        ) {
+            return true;
+        }
+        if (f.kind === "join" && (hasFunctionFrom(f.left) || hasFunctionFrom(f.right))) { return true; }
+    }
+    return false;
+}
+/** Whether Q, a branch of its set operation, a CTE of it or a FROM subquery of it (at any depth) has a FROM item that calls a stored routine. A
+ * LATERAL subquery is not counted: its routine reads the outer row. */
+export function routineInFrom(q: Select): bool {
+    if (hasFunctionFrom(q.from)) { return true; }
+    for (const c of q.with) { if (c.dml.length === 0 && !c.recursive && routineInFrom(c.query)) { return true; } }
+    for (const f of q.from) { if (subqueryCalls(f)) { return true; } }
+    for (const r of q.right) { if (routineInFrom(r)) { return true; } }
+    return false;
+}
+function subqueryCalls(f: From): bool {
+    if (f.kind === "join") { return subqueryCalls(f.left[0]) || subqueryCalls(f.right[0]); }
+    if (f.kind === "query" && !f.lateral) { for (const s of f.query) { if (routineInFrom(s)) { return true; } } }
+    return false;
+}
+/** Rows from which an INSERT takes the batch path (Conn.bulkLoad) as COPY does: below it, one
+ * chunked transaction (a fold of the memtable, a WAL group) costs more than the row path. */
+export const BULK_INSERT_ROWS: i64 = 10000;
+export function Conn.prepareStoredExecution(
+    self: mut Conn, e: mut Engine, q: Select, params: Vec<Value>, backing: mut StatementBacking
+): PreparedExecution throws DbError {
+    if (self.aborted || q.lock !== "") {
+        throw
+        dbError({ kind: "unsupported" }, "stored query requires an un-aborted transaction without row locks")
+        ;
+    }
+    e.requireStoredSnapshotPin(self.tx);
+    self.access(e);
+    const plan = self.queryPlan(e, q, params, backing);
+    const prepared = self.preparePlanned(e, plan, params, backing);
+    if (prepared === undefined) {
+        throw dbError({ kind: "conflict" }, "stored query is waiting for a session lock");
+    }
+    return prepared;
+}
+/** Retained columns, plus the rows a row consumer will materialize while those columns still live. */
+function collectedBatchBytes(batch: Batch, budget: ExecutionBudget, columnar: bool): i64 throws DbError {
+    let bytes = chargedBatch(batch);
+    if (columnar) { return bytes; }
+    if (bytes > budget.stateBytes) { throw reasoned(ErrorKind.limit(), ROW_CREDIT, "stored statement byte credit exceeded"); }
+    for (const row of range(0, batch.n)) {
+        let charge: i64 = 64;
+        for (const column of range(0, batch.cols.length)) {
+            const size = valueWireSize(cell(batch, column, row), budget.stateBytes);
+            if (charge > budget.stateBytes - 64 || size === undefined
+                || size > (budget.stateBytes - charge - 64) / 4) {
+                    throw reasoned(ErrorKind.limit(), ROW_CREDIT, "stored statement byte credit exceeded");
+                }
+            charge += 64 + size * 4;
+        }
+        if (charge > budget.stateBytes - bytes) {
+            throw reasoned(ErrorKind.limit(), ROW_CREDIT, "stored statement byte credit exceeded");
+        }
+        bytes += charge;
+    }
+    return bytes;
+}
+/** Keep execution output columnar. Only the final row consumer materializes values. */
+function collectStoredBatches(
+    query: mut StoredQuery,
+    e: Engine,
+    tx: Tx,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    parent: Ref<StoredConstruction>,
+    columnar: bool
+): Data throws DbError {
+    let batches: Vec<Batch>= []; let bytes: i64 = 128; let rows: i64 = 0; let done = false;
+    while (!done) {
+        const rowCredit = minI64(budget.outputRows, budget.stateRows - rows);
+        const byteCredit = minI64(budget.outputBytes, budget.stateBytes - bytes);
+        const status = query.poll(e, tx, storage, rowCredit, byteCredit);
+        switch (status.kind) {
+            case "done": { done = true; break; } case "yield": { break; }
+            case "blocked": {
+                const failure = creditExceeded(status.rows, status.bytes, rowCredit, byteCredit);
+                throw dbError(failure.code, `${failure.message}; ${rows} rows collected`);
+            }
+            case "batch": {
+                const value = status.delivery;
+                let delivery = value;
+                let error: DbError | undefined = undefined;
+                let charge: i64 = 0;
+                try {
+                    const size = collectedBatchBytes(delivery.batch, budget, columnar);
+                    charge = size;
+                } catch (failure) {
+                    error = failure;
+                }
+                if (
+                    error === undefined
+                        && (delivery.batch.n > budget.stateRows - rows || charge > budget.stateBytes - bytes)
+                ) {
+                    error = reasoned(
+                        ErrorKind.limit(), ROW_CREDIT, "stored statement row credit exceeded; use the finite cursor for larger results"
+                    );
+                }
+                if (error === undefined) {
+                    let owner = Memory.take(parent);
+                    const originalGrant = owner.leases[1];
+                    try {
+                        owner.charge(originalGrant, charge, budget.stateBytes, storage);
+                    } catch (failure) { error = failure; } finally { Memory.store(parent, owner); }
+                }
+                if (error === undefined) { bytes += charge; rows += delivery.batch.n; batches.push(delivery.batch); }
+                let closeFailure: DbError | undefined = undefined;
+                try { closeCollectedDelivery(query, delivery, storage); } catch (closeError) {
+                    closeFailure = closeError;
+                }
+                if (error !== undefined) {
+                    if (closeFailure !== undefined) { throw withCleanup(error, closeFailure.message); }
+                    throw error;
+                }
+                if (closeFailure !== undefined) { throw closeFailure; }
+                break;
+            }
+        }
+    } return {batches: batches, types: query.types};
+}
+/** A query's rows. Its first build plans each hash aggregate and hash join whatever the estimates (a GROUP BY of two
+ * keys was estimated at 1M groups for 80,309 and sorted for 41 s, ClickBench Q8). One whose state passes the statement's
+ * (HASH_OVERFLOW) takes half the tables' memory (Engine.lendCold: the cache goes first, as in a buffer manager) and runs
+ * again. One that passes that too, or whose resident scan would read back more than the cold cells' budget
+ * (SCAN_OVERFLOW), runs again planned on the estimates, as DuckDB starts every aggregate as a hash: each hash in passes
+ * and each input it reads again spilled. A hash past its grant at TYPED_PASSES passes fails the statement.
+ * A columnar consumer (a materialized WITH) retains batches alone; others also reserve final row materialization. */
+function storedData(
+    ready: PreparedExecution,
+    e: mut Engine,
+    tx: mut Tx,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    owners: mut Vec<Ref<StoredConstruction>>,
+    parent: Ref<StoredConstruction>,
+    columnar: bool = false
+): Data throws DbError {
+    let attempt = firstAttempt();
+    while (true) {
+        const granted = attempt.budget(e, budget);
+        const mark = Memory.load(parent).workBytes;
+        let result: Option<Data> = undefined;
+        let failure: DbError | undefined = undefined;
+        try {
+            result = storedDataOnce(ready, e, tx, storage, granted, owners, parent, attempt.plan, columnar);
+        } catch (error) { failure = error; }
+        e.repayCold(attempt.lent);
+        if (result !== undefined) { return result; }
+        const error = failure!;
+        // The rows a failed run collected stay charged to the statement's grant: the next run had less, and
+        // failed for that ("not enough memory") in place of the first run's error.
+        let owner = Memory.take(parent); const grant = owner.leases[1];
+        try { owner.releaseTo(grant, mark, storage); } finally { Memory.store(parent, owner); }
+        if (hasReason(error, RETAINED_SPILL) || hasReason(error, ROW_CREDIT) || !attempt.next(e, error)) {
+            throw error;
+        }
+    }
+}
+/** A run of a stored statement (storedData, analyzeStored): its plan, whether it borrows half the tables' memory, and
+ * the bytes it was lent. */
+type Attempt = {plan: i64; lending: bool; lent: i64;};
+function firstAttempt(): Attempt { return {plan: PLAN_HASHED, lending: false, lent: 0}; }
+/** BUDGET as SELF runs it: with the tables' memory it borrows (Engine.lendCold), given back by Engine.repayCold(lent). */
+function Attempt.budget(self: mut Attempt, e: mut Engine, budget: ExecutionBudget): ExecutionBudget {
+    let granted = budget; self.lent = 0;
+    if (self.lending) { self.lent = e.lendCold(); granted.stateBytes += self.lent; }
+    return granted;
+}
+/** SELF moved to the run after ERROR; false when the statement does not run again. A resource limit of any operator (a
+ * hash past its state, a scan past the cells, an allocation or acquisition past its credit) runs it again on a plan that
+ * holds less: a hash past its state first borrows, then the plan follows the estimates. Other errors, and any of
+ * PLAN_ESTIMATED, are the statement's. */
+function Attempt.next(self: mut Attempt, e: Engine, error: DbError): bool {
+    const hashed = hashSpilled(error);
+    if (
+        self.plan >= PLAN_ESTIMATED
+            || (!self.lending && !hashed && !hasReason(error, SCAN_SPILL) && error.code.kind !== "limit")
+    ) {
+        return false;
+    }
+    if (hashed && !self.lending && e.dataBudget() > 0) { self.lending = true; return true; }
+    self.plan = PLAN_ESTIMATED; self.lending = false;
+    return true;
+}
+function storedDataOnce(
+    ready: PreparedExecution,
+    e: Engine,
+    tx: mut Tx,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    owners: mut Vec<Ref<StoredConstruction>>,
+    parent: Ref<StoredConstruction>,
+    plan: i64,
+    columnar: bool
+): Data throws DbError {
+    const reference = borrowStoredConstruction(owners, parent, storage);
+    let query = buildStoredQuery(ready, e, tx, storage, budget, undefined, owners, reference, plan);
+    let kept: Option<Data> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { kept = collectStoredBatches(query, e, tx, storage, budget, parent, columnar); } catch (error) {
+        failure = error;
+    }
+    let closeFailure: DbError | undefined = undefined;
+    try { closeStoredQuery(query, storage, owners); } catch (closeError) { closeFailure = closeError; }
+    if (failure !== undefined) {
+        if (closeFailure !== undefined) { throw withCleanup(failure, closeFailure.message); }
+        throw failure;
+    }
+    if (closeFailure !== undefined) { throw closeFailure; }
+    return kept!;
+}
+/** The source of an INSERT ... SELECT on persisted roots: its first rows (up to BULK_INSERT_ROWS,
+ * or half the statement state) in `first`, and the open query when it has more. */
+export function Conn.openSource(
+    self: mut Conn, e: mut Engine, p: Planned, params: Vec<Value>, first: mut Data, backing: mut StatementBacking
+): Option<SourceStream> throws DbError {
+    const prepared = self.preparePlanned(e, p, params, backing);
+    if (prepared === undefined) { return undefined; }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor; const ready: PreparedExecution = {plan: prepared.plan, ctx: prepared.ctx};
+            try { return self.openSourceWith(e, ready, storage, budget, construction, first); } finally {
+                backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            }
+        }
+    }
+}
+/** An open stored query of `ready`, streamed (Conn.pullSource, Conn.pullBatch) and closed by Conn.closeSource. */
+function Conn.openStream(
+    self: mut Conn,
+    e: mut Engine,
+    ready: PreparedExecution,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    construction: Ref<StoredConstruction>
+): SourceStream throws DbError {
+    const reference = borrowStoredConstruction(self.failedStored, construction, storage);
+    let tx = self.tx;
+    let query = buildStoredQuery(
+        ready, e, tx, storage, budget, undefined, self.failedStored, reference, PLAN_ESTIMATED
+    );
+    return {
+        query: Memory.create(query), lost: false, tx: tx, budget: budget, columns: ready.plan.rel.out.length,
+        own: reference, statement: construction
+    };
+}
+function Conn.openSourceWith(
+    self: mut Conn,
+    e: mut Engine,
+    ready: PreparedExecution,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    construction: Ref<StoredConstruction>,
+    first: mut Data
+): Option<SourceStream> throws DbError {
+    let stream = self.openStream(e, ready, storage, budget, construction);
+    let batches: Vec<Batch> = [];
+    let rows: i64 = 0;
+    let bytes: i64 = 0;
+    let open = true;
+    while (open && rows < BULK_INSERT_ROWS && bytes < budget.stateBytes / 2) {
+        try {
+            const next = self.pullSource(e, stream, storage); const batch = next;
+            if (batch === undefined) {
+                open = false;
+            } else {
+                rows += batch.n;
+                bytes += chargedBatch(batch);
+                batches.push(batch);
+            }
+        } catch (error) {
+            // A failed close rides on the error (withCleanup); thrown alone, it would hide the first failure.
+            try { self.closeSource(stream, storage); } catch (cleanup) { throw withCleanup(error, cleanup.message); }
+            throw error;
+        }
+    }
+    first = {batches: batches, types: Memory.load(stream.query).types};
+    if (!open) { self.closeSource(stream, storage); return undefined; } return stream;
+}
+/** The next batch of an open source, none when it has no more. */
+export function Conn.pullSource(
+    self: Conn, e: Engine, stream: mut SourceStream, storage: mut StorageContext
+): Option<Batch> throws DbError {
+    const pulled = self.pullBatch(e, stream, storage);
+    if (pulled === undefined) { return undefined; }
+    let delivery = pulled; const batch = delivery.batch;
+    closeSourceDelivery(stream, delivery, storage);
+    return batch;
+}
+export function Conn.spiOpen(
+    self: mut Conn, e: mut Engine, sql: string, args: Vec<Value>, backing: mut StatementBacking
+): SpiBatches throws DbError {
+    let stmts: Vec<Statement>= [];
+    try { stmts = self.parse(sql); } catch (m) { throw syntaxError(m); }
+    if (stmts.length !== 1 || stmts[0].op !== "select" || stmts[0].query.length !== 1) {
+        throw dbError(ErrorKind.internal(), "spiBatches takes one SELECT");
+    }
+    const p = self.queryPlan(e, stmts[0].query[0], args, backing);
+    let out: SpiBatches = {names: [], types: [], ready: [], at: 0, stream: undefined, held: undefined};
+    for (const o of p.rel.out) { out.names.push(labelOf(o)); out.types.push(o.ty); }
+    let streamed = false;
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            streamed = true;
+        }
+    }
+    if (!streamed) { out.ready = (self.runPlanned(e, p, args, backing)).batches; return out; }
+    const prepared = self.preparePlanned(e, p, args, backing);
+    if (prepared === undefined) { return out; }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            try {
+                out.stream = self.openStream(
+                    e, {plan: prepared.plan, ctx: prepared.ctx}, storage, budget, construction
+                );
+            } finally {
+                backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            }
+        }
+    }
+    return out;
+}
+/** The rest of an open source collected for the row path, within the statement's state credit. */
+function Conn.collectSource(
+    self: mut Conn, e: Engine, stream: mut SourceStream, data: mut Data, storage: mut StorageContext
+): bool throws DbError {
+    let count: i64 = 0; for (const batch of data.batches) { count += batch.n; }
+    while (true) {
+        const next = self.pullSource(e, stream, storage);
+        if (next === undefined) { break; }
+        data.batches.push(next); count += next.n;
+        if (count > stream.budget.stateRows) {
+            throw reasoned(
+                ErrorKind.limit(), ROW_CREDIT, "stored statement row credit exceeded; use the finite cursor for larger results"
+            );
+        }
+    }
+    return true;
+}
+export function Conn.sourceRest(
+    self: mut Conn, e: Engine, stream: mut SourceStream, data: mut Data, backing: mut StatementBacking
+): bool throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            const done = self.collectSource(e, stream, data, storage);
+            backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            return done;
+        }
+    }
+}
+export function Conn.sourceClose(
+    self: mut Conn, stream: mut SourceStream, backing: mut StatementBacking
+): bool throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            const done = self.closeSource(stream, storage);
+            backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            return done;
+        }
+    }
+}
+/** Analysis consumes the original output once and discards each leased batch. Its row count
+ * is independent of the size of the result and feeds sequence accounting after success. It runs on the plans the
+ * statement runs on (storedData, Attempt.next): on the estimates alone, EXPLAIN ANALYZE of ClickBench Q32's 10M groups
+ * took the disk strategy and did not end in 5 minutes, for 0.3 s of the statement. */
+function analyzeStored(
+    ready: PreparedExecution,
+    e: mut Engine,
+    tx: mut Tx,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    owners: mut Vec<Ref<StoredConstruction>>,
+    parent: Ref<StoredConstruction>
+): AnalyzedExecution throws DbError {
+    let attempt = firstAttempt(); const started = now();
+    while (true) {
+        const granted = attempt.budget(e, budget);
+        let result: Option<AnalyzedExecution> = undefined;
+        let failure: DbError | undefined = undefined;
+        try {
+            result = analyzeStoredOnce(ready, e, tx, storage, granted, owners, parent, attempt.plan, started);
+        } catch (error) { failure = error; }
+        e.repayCold(attempt.lent);
+        if (result !== undefined) { return result; }
+        const error = failure!;
+        if (!attempt.next(e, error)) { throw error; }
+    }
+}
+function analyzeStoredOnce(
+    ready: PreparedExecution,
+    e: Engine,
+    tx: mut Tx,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    owners: mut Vec<Ref<StoredConstruction>>,
+    parent: Ref<StoredConstruction>,
+    plan: i64,
+    started: i64
+): AnalyzedExecution throws DbError {
+    let trace = executionTrace();
+    let prepared = ready;
+    prepared.plan.rel = profilePlan(ready.plan.rel, trace);
+    const holder = Memory.create(trace);
+    const reference = borrowStoredConstruction(owners, parent, storage);
+    let query = buildStoredQuery(prepared, e, tx, storage, budget, holder, owners, reference, plan);
+    let count: i64 = 0;
+    let failure: DbError | undefined = undefined;
+    try { count = countStoredOutput(query, e, tx, storage, budget); } catch (error) { failure = error; }
+    let closeFailure: DbError | undefined = undefined;
+    try { closeStoredQuery(query, storage, owners); } catch (closeError) { closeFailure = closeError; }
+    let cancelled: DbError | undefined = undefined;
+    if (failure !== undefined) {
+        if (closeFailure !== undefined) { throw withCleanup(failure, closeFailure.message); }
+        if (failure.code.kind !== "cancelled") { throw failure; }
+        cancelled = failure;
+    }
+    if (closeFailure !== undefined) { throw closeFailure; }
+    return {text: analyzedReport(prepared.plan.rel, Memory.load(holder), cancelled), rows: count, milliseconds: now() - started};
+}
+function countStoredOutput(
+    query: mut StoredQuery, e: Engine, tx: Tx, storage: mut StorageContext, budget: ExecutionBudget
+): i64 throws DbError {
+    let count: i64 = 0;
+    while (true) {
+        const status = query.poll(e, tx, storage, budget.outputRows, budget.outputBytes);
+        switch (status.kind) {
+            case "done": { return count; }
+            case "yield": { break; }
+            case "blocked": {
+                throw dbError({ kind: "limit" }, "analyzed output batch exceeds its admitted credit");
+            }
+            case "batch": {
+                const value = status.delivery;
+                let delivery = value;
+                const rows = delivery.batch.n;
+                closeCollectedDelivery(query, delivery, storage);
+                if (rows > I64_MAX - count) {
+                    throw dbError({ kind: "numeric_range" }, "analyzed row count overflow");
+                }
+                count += rows; break;
+            }
+        }
+    }
+}
+/** Recomputes the current role's roles when the catalog changed (a GRANT, a new role). */
+export function Conn.access(self: mut Conn, e: Engine): void {
+    if (self.rolesAt === e.catalog) { return; }
+    self.rolesAt = e.catalog;
+    self.roles = [];
+    if (self.role === "") { return; }
+    const r = roleOf(e, self.tx, self.role);
+    if (r !== undefined) { if (r.superuser) { return; } }
+    self.roles = rolesOf(e, self.tx, self.role);
+}
+/** A statement's work, then what it drew from sequences stored: a routine's statement in a loop draws new values each
+ * time. The draws of the statement that called the routine wait aside. */
+export function Conn.body(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const outer = self.draws; self.draws = [];
+    let out: Option<Rows> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { out = self.work(e, s, params, backing); } catch (error) { failure = error; }
+    try {
+        if (self.draws.length > 0) {
+            let n: i64 = 0;
+            if (out !== undefined) { n = out.rows.length; if (out.affected > n) { n = out.affected; } }
+            self.drawn(e, n);
+        }
+    } finally { self.draws = outer; }
+    if (failure !== undefined) { throw failure; }
+    return out!;
+}
+/** The statement owner prepares once. Pure reads transfer their original cut to a cursor;
+ * sequence draws and staged effects complete through the same bounded statement owner. */
+export function Conn.selectDelivery(
+    self: mut Conn, e: mut Engine, q: Select, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let streaming = false;
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            streaming = finite && self.depth === 0 && q.lock === "" && delivery === undefined;
+        }
+    }
+    if (!streaming) { return self.queryBacking(e, q, params, backing); }
+    const before = self.tx.ops.length;
+    const ready = self.prepareStoredExecution(e, q, params, backing);
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            const plain = ready.plan.seqs.length === 0
+                && self.draws.length === 0
+                && self.tx.ops.length === before
+                && !self.promote;
+            // A primary-key read of plain columns is one stored point read on the actor's page cache, as on the resident
+            // path: a retained read built a query and a page cache for each such statement (0.8 ms, DB-POINT-READ-COST).
+            if (plain && ready.plan.point.length > 0) { return self.pointRead(e, ready, backing); }
+            if (boundedRun(ready.plan)) { return self.storedDelivery(e, ready, plain, backing); }
+            const mark = storedMark(actor, construction, e.grantHold());
+            const running = Memory.create<StoredRun>({conn: self, engine: e, backing: backing});
+            const r = isolated(self.owner, running, mark, (h: mut StoredRun): Rows throws DbError => {
+                return h.conn.storedDelivery(h.engine, ready, plain, h.backing);
+            });
+            const h = Memory.take(running); self = h.conn; e = h.engine; backing = h.backing;
+            return r;
+        }
+    }
+}
+/** The rows of a stored SELECT (Conn.selectDelivery) past its point reads: a PLAIN one (it draws no sequence value and
+ * has written nothing) of many output rows keeps its read to deliver them in batches; for the rest the stored executor
+ * collects its rows. */
+function Conn.storedDelivery(
+    self: mut Conn, e: mut Engine, ready: PreparedExecution, plain: bool, backing: mut StatementBacking
+): Rows throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            // A plan of few output rows (boundedOutput) is collected whole by the first,
+            // optimistic build (storedData), as a forwarding loop collects every read: its groups are not held to the estimates.
+            if (plain && !boundedOutput(ready.plan.rel, budget.outputBytes)) { return self.retainedDelivery(e, ready, backing); }
+            let storage = actor;
+            let collected: Option<Data> = undefined;
+            let failure: DbError | undefined = undefined;
+            try {
+                collected = storedData(ready, e, self.tx, storage, budget, self.failedStored, construction);
+            } catch (error) { failure = error; }
+            match (backing) {
+                StatementBacking.stored(
+                    old, rules, limits, held, finiteMode, heldDelivery, nestedConstruction
+                ) => {
+                    backing = StatementBacking.stored(
+                        storage, rules, limits, held, finiteMode, heldDelivery, nestedConstruction
+                    );
+                }
+            }
+            // Few estimated rows that were wide pass the credit (ROW_CREDIT): a plain read then streams as a larger one does.
+            // Collected, 47K Stripe sessions of 2.7 KB of JSON each failed a COPY TO.
+            if (plain && failure !== undefined && hasReason(failure, ROW_CREDIT)) {
+                return self.retainedDelivery(e, ready, backing);
+            }
+            if (failure !== undefined) { throw failure; }
+            return rowsOf(collected!, ready.plan.rel.out);
+        }
+    }
+}
+/** The rows of a plain stored SELECT kept as a read that delivers them in batches (Conn.storedDelivery). */
+function Conn.retainedDelivery(
+    self: mut Conn, e: mut Engine, ready: PreparedExecution, backing: mut StatementBacking
+): Rows throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            const reference = borrowStoredConstruction(self.failedStored, construction, storage);
+            let retained: Option<StoredRead> = undefined;
+            let failure: DbError | undefined = undefined;
+            try {
+                retained = retainPreparedRead(ready, e, self.tx, storage, budget, self.failedStored, reference);
+            } catch (error) { failure = error; }
+            backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            if (failure !== undefined) { throw failure; }
+            let read = retained!;
+            const rows: Rows = {
+                columns: read.query.columns,
+                types: read.query.types,
+                rows: [],
+                affected: 0,
+                declared: declaredOf(ready.plan.rel.out)
+            };
+            backing = StatementBacking.stored(storage, policy, budget, grant, finite, Memory.create(read), construction);
+            return rows;
+        }
+    }
+}
+/** The schema the session creates in: the first of search_path, "" when it is the one database's (public) or a
+ * system schema. */
+export function Conn.homeSchema(self: Conn): string {
+    const path = self.searchPath(); if (path.length === 0) { return ""; }
+    if (systemSchema(path[0])) { return ""; }
+    return path[0];
+}
+/** Whether schema `name` exists: CREATE SCHEMA made it, or it is a system one (pgml with its extension). */
+export function Conn.schemaExists(self: Conn, e: Engine, name: string): bool {
+    if (systemSchema(name) || name === "pg_toast") { return true; }
+    if (name === "pgml" && e.objectIn(self.tx, "extension", "pgml") !== undefined) { return true; }
+    return e.objectIn(self.tx, "schema", name) !== undefined;
+}
+/** The schema current_schema() names: the first schema of search_path that exists, else the dialect's. */
+export function Conn.currentSchema(self: Conn, e: Engine): string {
+    for (const n of self.searchPath()) { if (n !== "pg_temp" && self.schemaExists(e, n)) { return n; } }
+    return self.dialect.schema;
+}
+/** set_config(name, value, is_local) (bind.vok): the setting NAME is VALUE for the session, or with IS_LOCAL to the end of
+ * the transaction (outside one it changes nothing, as PostgreSQL's). It answers VALUE. */
+function Conn.configure(self: mut Conn, args: Vec<Value>): Value throws DbError {
+    if (args[0].isNull()) { throw dbError({ kind: "null_value" }, "SET requires parameter name"); }
+    const name = args[0].show().toLowerCase();
+    const denied = hostSettingDenied(name);
+    if (denied !== undefined) { throw denied; }
+    if (name.includes(".") && !validCustomName(name)) {
+        throw dbError({ kind: "sqlstate", state: "42602" }, `invalid configuration parameter name "${name}"`);
+    }
+    const value = args[1].isNull() ? "" : args[1].show();
+    const local = !args[2].isNull() && truth(args[2]) === 1;
+    if (local && !self.explicit) { return Value.text(value); }
+    if (local) { self.keepLocal(name); }
+    self.gucs.set(name, value);
+    return Value.text(value);
+}
+/** pg_advisory_lock and its kin of known arguments (bind.vok). A session lock is counted: each lock takes its own
+ * unlock. An unlock of a session lock not held warns and gives false; unlock_all keeps the transaction's locks. */
+function Conn.advisory(self: mut Conn, name: string, args: Vec<Value>): Value {
+    for (const a of args) { if (a.isNull()) { return { kind: "null" }; } }
+    const mode = name.endsWith("_shared") ? "ShareLock" : "ExclusiveLock";
+    if (name === "pg_advisory_unlock_all") {
+        let text = "";
+        for (const l of heldLocks(self.gucs, self.tx.id)) { if (!l.startsWith("s\tadvisory\t")) { text += `${l}\n`; } }
+        self.gucs.set(HELD_LOCKS, text); return { kind: "text", v: "" };
+    }
+    // A bigint key is classid (its high half), objid (its low half) and objsubid 1; two int keys are classid, objid, 2.
+    const MASK: i64 = 4294967295;
+    let key = "";
+    if (args.length === 1) { const k = asInt(args[0]); key = `${(k >> 32) & MASK} ${k & MASK} 1`; }
+    else { key = `${asInt(args[0]) & MASK} ${asInt(args[1]) & MASK} 2`; }
+    if (name.includes("unlock")) {
+        const want = `s\tadvisory\t${mode}\t${key}`; let found = false; let text = "";
+        for (const l of heldLocks(self.gucs, self.tx.id)) {
+            if (!found && l === want) { found = true; continue; }
+            text += `${l}\n`;
+        }
+        if (!found) {
+            self.notices.push(`WARNING\u0001you don't own a lock of type ${mode}`);
+            return { kind: "boolean", v: false };
+        }
+        self.gucs.set(HELD_LOCKS, text); return { kind: "boolean", v: true };
+    }
+    self.holdLock(!name.includes("_xact_"), "advisory", mode, key);
+    return name.startsWith("pg_try_") ? { kind: "boolean", v: true } : { kind: "text", v: "" };
+}
+/** Snapshot routing uses the binder's effects, including those hidden by views and inlined
+ * routines. Text spelling cannot classify engine/session state or deferred routine calls. The statement is planned
+ * into the cache under KEY, the key it then runs with (server.vok runStatement): a new text was bound here and again
+ * to run, a third of a forwarding loop's simple Query of a point read (2026-10-21). A plan the cache keeps names no
+ * session value (Conn.cachedPlan). */
+export function Conn.snapshotSafe(self: mut Conn, e: Engine, st: Statement, key: string): bool {
+    // An EXPLAIN of a read is as safe as the read: on the engine's loop it waited behind another session's long write.
+    if (st.op === "explain" && st.inner.length === 1 && st.inner[0].op === "select") {
+        return self.snapshotSafe(e, st.inner[0], "");
+    }
+    if (st.op !== "select" || st.query.length !== 1 || st.query[0].lock !== "") { return false; }
+    self.access(e);
+    const outer = self.cacheKey; self.cacheKey = key;
+    let planned: Option<Planned> = undefined;
+    try { planned = self.cachedPlan(e, st.query[0]); } catch {} finally { self.cacheKey = outer; }
+    if (planned === undefined) { return false; }
+    const p = planned;
+    const kept = self.plans.get(key);
+    if (key !== "" && kept !== undefined && self.planCurrent(kept, e)) {
+        return !p.promotes && p.calls.length === 0 && p.seqs.length === 0 && p.locks.length === 0;
+    }
+    let b = self.binder(e); b.query(st.query[0]);
+    return b.error === ""
+        && !b.session.volatile
+        && !b.promotes
+        && b.calls.length === 0
+        && b.seqs.length === 0
+        && b.locks.length === 0;
+}
+/** The plan of `q`, from the cache when the statement has a key, the catalog has not changed
+ * since, and neither the transaction's own DDL nor a session value (changes(), lastval())
+ * shaped it. */
+function Conn.cachedPlan(self: mut Conn, e: Engine, q: Select): Planned throws DbError {
+    return (self.boundPlan(e, q)).cached.plan;
+}
+/** cachedPlan with the bound plan before optimizing, and whether a session value shaped it (a cached plan: never). */
+function Conn.boundPlan(self: mut Conn, e: Engine, q: Select): {cached: Cached; volatile: bool;} throws DbError {
+    const key = self.cacheKey; const keyed = key !== "" && !self.tx.catalog;
+    if (keyed) {
+        const c = self.plans.get(key);
+        if (c !== undefined) { if (self.planCurrent(c, e)) { return {cached: c, volatile: false}; } }
+    }
+    e.metrics.add(PLANS, 1);
+    let b = self.binder(e);
+    const r = b.regOut(b.query(q));
+    if (b.error !== "") { throw b.failure(); }
+    const made: Cached = {
+        catalog: e.catalog,
+        role: self.role,
+        dialect: self.dialect,
+        settings: b.settings,
+        plan: self.optimized(e, b, r),
+        logical: r,
+        update: [],
+        retained: 0
+    };
+    if (b.columnGrants.length > 0) {
+        self.columnGrants(e, b.columnGrants, made.plan.rel); return {cached: made, volatile: b.session.volatile};
+    }
+    if (keyed && !b.session.volatile && key.length <= CACHED_TEXT_BYTES) {
+        // Bounded like PostgreSQL's per-connection statements: an app prepares a fixed set.
+        if (self.plans.size() >= 1024) { self.plans = new Map<string, Cached>(); }
+        self.plans.set(key, made);
+    }
+    return {cached: made, volatile: b.session.volatile};
+}
+export function Conn.plan(self: mut Conn, e: Engine, q: Select): Planned throws DbError {
+    e.metrics.add(PLANS, 1);
+    let b = self.binder(e);
+    const r = b.regOut(b.query(q));
+    if (b.error !== "") { throw b.failure(); }
+    const p = self.optimized(e, b, r);
+    if (b.columnGrants.length > 0) { self.columnGrants(e, b.columnGrants, p.rel); }
+    return p;
+}
+/** The bound plan of a continuous read Q (a watch) and the tables it reads, through the plan cache as a read's plan: a
+ * watch bound its query again at each page that watched it (a tenth of a thread page's CPU, 2026-11-01). */
+export function Conn.bindData(self: mut Conn, e: Engine, q: Select, params: Vec<Value>): DataPlan throws DbError {
+    self.access(e);
+    const bound = self.boundPlan(e, q); const p = bound.cached.plan;
+    if (
+        bound.volatile
+            || p.calls.length > 0
+            || p.seqs.length > 0
+            || p.locks.length > 0
+            || p.subs.length > 0
+            || q.lock !== ""
+    ) {
+        throw
+        dbError(
+            { kind: "unsupported" },
+            "continuous data plans require pure row expressions without session effects or subqueries"
+        )
+        ;
+    }
+    self.ctxOf(e, p.fns, [], p.params, params);
+    let relations: Vec<string>= []; dataRelations(bound.cached.logical, relations, 0);
+    for (const name of relations) {
+        if (e.schemaIn(self.tx, name) === undefined) {
+            throw dbError({ kind: "missing" }, "bound data schema disappeared");
+        }
+    }
+    return {rel: bound.cached.logical, tables: relations};
+}
+function Conn.preparePlanned(
+    self: mut Conn, e: mut Engine, p: Planned, params: Vec<Value>, backing: mut StatementBacking
+): Option<PreparedExecution> throws DbError {
+    if (p.promotes) { self.promote = true; }
+    let ctx = self.ctxOf(e, p.fns, p.seqs, p.params, params);
+    overdue(ctx.deadline);
+    // The rows of foreign tables are asked for before the plan starts: a stored read gives its rows after the statement.
+    let plans: Vec<Rel> = [p.rel]; for (const sub of p.subs) { plans.push(sub.rel); }
+    ctx = self.foreignRows(ctx, plans);
+    switch (backing.kind) {
+        case "stored": {
+            const budget = backing.budget;
+            ctx.stateBytes = budget.stateBytes;
+            backing.charge(capturedContextBytes(ctx, budget.stateBytes)); break;
+        }
+    }
+    for (const l of p.locks) {
+        let key = "advisory:";
+        for (const x of l) { key += `${(evalRow(x, [], ctx)).show()},`; }
+        if (!(e.lock(self.tx, key))) { self.blocked = key; return undefined; }
+    }
+    for (const s of p.subs) { self.record(e, s.rel, ctx); }
+    self.record(e, p.rel, ctx);
+    let plan = p;
+    // Stored functions the statement calls once run here, with their subqueries, before the plan.
+    let physical = false;
+    switch (backing.kind) {
+        case "stored": {
+            physical = true; break;
+        }
+    }
+    if (p.calls.length > 0 || physical && p.subs.length > 0) {
+        ctx = self.subsOf(e, ctx, p.subs, p.calls, backing);
+        plan.subs = [];
+    }
+    return { plan: plan, ctx: ctx };
+}
+export function Conn.runPlanned(
+    self: mut Conn, e: mut Engine, p: Planned, params: Vec<Value>, backing: mut StatementBacking
+): Data throws DbError {
+    const prepared = self.preparePlanned(e, p, params, backing);
+    if (prepared === undefined) { return emptyData([]); }
+    return self.guardedRun(e, prepared.plan, prepared.ctx, backing);
+}
+/** The time lines of an EXPLAIN ANALYZE of P: its preparation, which runs its subqueries and the calls of constant arguments
+ * once before the plan (their nodes are not in the plan above), then the plan's run. Without it, a query's subquery took
+ * a second the report did not show. */
+function timeLines(p: Planned, prepare: i64, run: i64): string {
+    let ran = "";
+    if (p.subs.length > 0) { ran = `${p.subs.length} subqueries`; }
+    if (p.calls.length > 0) { ran = `${ran}${ran === "" ? "" : ", "}${p.calls.length} calls`; }
+    const what = ran === "" ? "" : ` (${ran} before the plan)`;
+    return `Prepare Time: ${millis(f64(prepare))} ms${what}\nExecution Time: ${millis(f64(run))} ms\n`;
+}
+export function Conn.explainAnalyze(
+    self: mut Conn, e: mut Engine, p: Planned, params: Vec<Value>, backing: mut StatementBacking
+): string throws DbError {
+    // Preparation runs the calls with constant arguments once, for the whole plan: a cancellation
+    // there is the root's, reported as the analyzed nodes report theirs.
+    const prepareStarted = now(); let prepared: PreparedExecution | undefined = undefined;
+    try { prepared = self.preparePlanned(e, p, params, backing); } catch (error) {
+        if (error.code.kind !== "cancelled") { throw error; }
+        let trace = executionTrace(); const rel = profilePlan(p.rel, trace); const holder = Memory.create(trace);
+        recordOperator(
+            holder,
+            rel.profile,
+            {
+                rows: 0,
+                calls: 1,
+                milliseconds: now() - prepareStarted,
+                workRows: undefined,
+                kernelCalls: undefined,
+                polls: undefined,
+                spillReadBytes: undefined,
+                spillWrittenBytes: undefined,
+                passes: 0,
+                stateBytes: 0,
+                cancelled: true
+            }
+        );
+        return `${analyzedReport(rel, Memory.load(holder), error)}${timeLines(p, now() - prepareStarted, 0)}`;
+    }
+    if (prepared === undefined) { return ""; }
+    const prepareMs = now() - prepareStarted;
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            // The analyzed run is a stored query's (runPlanned): a fault in it fails the statement alone. Run inline,
+            // EXPLAIN ANALYZE of ClickBench Q34 (GROUP BY URL) at 2.6 GB ended the server with R011.
+            const mark = storedMark(actor, construction, e.grantHold()); const ready = prepared;
+            const running = Memory.create<StoredRun>({conn: self, engine: e, backing: backing});
+            const result = isolated(self.owner, running, mark, (h: mut StoredRun): AnalyzedExecution throws DbError => {
+                return h.conn.analyzedStored(h.engine, ready, h.backing);
+            });
+            const h = Memory.take(running); self = h.conn; e = h.engine; backing = h.backing;
+            self.drawn(e, result.rows); return `${result.text}${timeLines(p, prepareMs, result.milliseconds)}`;
+        }
+    }
+}
+/** analyzeStored of READY on BACKING. */
+function Conn.analyzedStored(
+    self: mut Conn, e: mut Engine, ready: PreparedExecution, backing: mut StatementBacking
+): AnalyzedExecution throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            const analyzed = analyzeStored(ready, e, self.tx, storage, budget, self.failedStored, construction);
+            backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            return analyzed;
+        }
+    }
+}
+export function Conn.queryBacking(
+    self: mut Conn, e: mut Engine, q0: Select, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    if (q0.lock !== "") { return self.lockedQuery(e, q0, params, backing); }
+    const p = self.queryPlan(e, q0, params, backing);
+    if (p.point.length > 0) {
+        const ready = self.preparePlanned(e, p, params, backing);
+        if (ready === undefined) { return noRows(); }
+        return self.pointRead(e, ready, backing);
+    }
+    if (self.target !== "" && p.subs.length === 0 && p.locks.length === 0 && p.calls.length === 0) {
+        const rows = self.keyedRead(e, p, params, backing);
+        if (rows !== undefined) { return rows; }
+    }
+    const d = self.runPlanned(e, p, params, backing);
+    return rowsOf(d, p.rel.out);
+}
+/** The cached plan of Q (Conn.cacheKey) that queryPlan takes without reading Q: no row calls, no routine in its FROM and
+ * the catalog it was made for. */
+export function Conn.reusable(self: Conn, e: Engine, q: Select): Option<Cached> {
+    if (self.cacheKey === "" || self.tx.catalog || routineInFrom(q)) { return undefined; }
+    const c = self.plans.get(self.cacheKey);
+    if (c === undefined || !self.planCurrent(c, e) || c.plan.calls.length > 0) { return undefined; }
+    return c;
+}
+export function Conn.queryPlan(
+    self: mut Conn, e: mut Engine, q0: Select, params: Vec<Value>, backing: mut StatementBacking
+): Planned throws DbError {
+    // A cached plan with no row calls needs no rewrite of the query, and its state credit is known after its first run.
+    const reused = self.reusable(e, q0);
+    if (reused !== undefined) {
+        const c = reused;
+        backing.beginPlan();
+        let size = c.retained;
+        if (size === 0) {
+            size = backing.planBytes(c.plan);
+            if (size > 0) { let kept = c; kept.retained = size; self.plans.set(self.cacheKey, kept); }
+        }
+        backing.charge(size); return c.plan;
+    }
+    let q = q0;
+    if (self.dialect.name === "postgres") {
+        q = userAggregates(e, self.tx, q);
+        q = self.selectListSet(e, q);
+    }
+    const t = hybridTable(q);
+    if (t !== undefined) { q = self.hybridOf(e, q, t); }
+    if (self.dialect.name === "postgres") { q = self.routineViews(e, q); }
+    if (routineInFrom(q)) { q = self.routinesOf(e, q, [], params, backing); }
+    backing.beginPlan(); let p = self.cachedPlan(e, q); backing.retainPlan(p);
+    if (p.calls.length > 0) { p = self.rowCalls(e, q, p, params, backing); }
+    // A query over the foreign tables of one server runs there whole (foreign.vok).
+    if (self.remote !== undefined && p.subs.length === 0 && p.calls.length === 0) {
+        const whole = self.wholeForeign(q, p.rel, params);
+        if (whole !== undefined) { p.rel = whole; }
+    }
+    return p;
+}
+/** SELECT ... FOR UPDATE: the query with the key columns of each table it reads, whose rows it
+ * then locks (Engine.lock) as PostgreSQL's row locks, waiting while another transaction holds
+ * one, failing at once with NOWAIT (55P03), passing it by with SKIP LOCKED (a job queue's
+ * `LIMIT 1 FOR UPDATE SKIP LOCKED` hands each worker a different row). */
+function Conn.lockedQuery(
+    self: mut Conn, e: mut Engine, q0: Select, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const mode = q0.lock;
+    let q = q0;
+    q.lock = "";
+    let aggregated = false; for (const it of q.items) { if (hasAggregate(it.expr, false)) { aggregated = true; } }
+    if (q.groupBy.length > 0 || q.distinct || q.setOp !== "" || aggregated) {
+        if (self.dialect.name === "oracle") {
+            throw dbError({ kind: "sqlstate", state: "GZ1786" }, "FOR UPDATE of this query expression is not allowed");
+        }
+        throw dbError({ kind: "unsupported" }, "FOR UPDATE is not allowed with GROUP BY, DISTINCT or set operations");
+    }
+    let tables: Vec<string> = [];
+    let widths: Vec<i64> = [];
+    const from = q.from;
+    self.lockTargets(e, from, q, tables, widths);
+    // Locking rows needs UPDATE on some column of each table.
+    if (self.roles.length > 0) {
+        for (const t of tables) {
+            const a = aclOf(e, self.tx, t);
+            if (!a.allows(self.roles, "w") && !a.anyColumn(self.roles, "w")) {
+                throw dbError({ kind: "permission" }, `permission denied for table ${t}`);
+            }
+        }
+    }
+    if (self.roles.length > 0) { lockableViews(e, self.tx, from, self.roles, 0); }
+    let extra: i64 = 0;
+    for (const w of widths) { extra += w; }
+    // SKIP LOCKED applies LIMIT and OFFSET to the rows it could lock.
+    let limit: i64 = -1; let offset: i64 = 0;
+    if (mode === "skip" && (q.limit.length > 0 || q.offset.length > 0)) {
+        let lq = select();
+        if (q.limit.length > 0) {
+            lq.items.push({ expr: q.limit[0], alias: "", text: "", quoted: false });
+        } else {
+            lq.items.push({ expr: lit({ kind: "int", v: -1 }), alias: "", text: "", quoted: false });
+        }
+        if (q.offset.length > 0) {
+            lq.items.push({ expr: q.offset[0], alias: "", text: "", quoted: false });
+        } else {
+            lq.items.push({ expr: lit({ kind: "int", v: 0 }), alias: "", text: "", quoted: false });
+        }
+        const lr = self.innerQuery(e, lq, params, backing);
+        if (!lr.rows[0][0].isNull()) { limit = asInt(lr.rows[0][0]); }
+        if (!lr.rows[0][1].isNull()) { offset = asInt(lr.rows[0][1]); }
+        q.limit = []; q.offset = [];
+    }
+    let r = self.queryBacking(e, q, params, backing);
+    const width = r.columns.length - extra;
+    let out: Vec<Vec<Value>> = [];
+    let skipped: i64 = 0;
+    for (const row of r.rows) {
+        if (limit >= 0 && out.length >= limit) { break; }
+        let names: Vec<string> = [];
+        let at = width;
+        for (const i of range(0, tables.length)) {
+            const key = keyValue(row.slice(at, at + widths[i]));
+            at += widths[i];
+            // An outer join's missing side has no row to lock.
+            if (key.isNull()) { continue; }
+            names.push(rowLock(tables[i], key));
+            // A row a later commit changed: REPEATABLE READ and SERIALIZABLE fail, as PostgreSQL's.
+            // READ COMMITTED waits until that commit is durable and reads the row again, as an UPDATE does (Engine.lockRows).
+            if (e.table(tables[i]) !== undefined) {
+                const last = backing.lastChange(e, tables[i], key);
+                if (last > self.tx.snapshot) {
+                    if (self.tx.isolation !== "committed") {
+                        throw dbError(
+                            { kind: "conflict" },
+                            `could not serialize access due to concurrent update of a row of ${tables[i]}`
+                        );
+                    }
+                    self.blocked = durableLock(last, rowLock(tables[i], key)); return noRows();
+                }
+            }
+        }
+        let free = true;
+        for (const n of names) {
+            const h = e.holders.get(n);
+            if (h !== undefined) { if (h !== self.tx.id) { free = false; } }
+        }
+        if (!free && mode === "skip") { continue; }
+        if (!free && mode === "nowait") {
+            throw dbError({ kind: "lock" }, `could not obtain lock on row in relation ${tables[0]}`);
+        }
+        const held = e.lockAll(self.tx, names);
+        if (held !== "") { self.blocked = held; return noRows(); }
+        if (skipped < offset) { skipped += 1; continue; }
+        out.push(row.slice(0, width));
+    }
+    return {
+        columns: r.columns.slice(0, width),
+        types: r.types.slice(0, width),
+        rows: out,
+        affected: 0,
+        declared: r.declared.slice(0, minI64(width, r.declared.length))
+    };
+}
+/** A query a statement runs besides its own (a routine's arguments): planned without the
+ * statement's cache key, which names the statement's own plan. */
+export function Conn.innerQuery(
+    self: mut Conn, e: mut Engine, q: Select, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const key = self.cacheKey;
+    self.cacheKey = "";
+    try {
+        return self.queryBacking(e, q, params, backing);
+    } finally {
+        self.cacheKey = key;
+    }
+}
+/** A query's columns and their types, planned but not run (PostgreSQL's Describe). */
+export function Conn.describe(self: mut Conn, e: Engine, q: Select): Rows throws DbError {
+    // The session's temporary tables hide tables of the same names, as when the statement runs.
+    let sq = q; const names = self.nameSubst(e); if (names.tables.length > 0) { sq = substSelect(q, names); }
+    const p = self.plan(e, sq);
+    return rowsOf({ batches: [], types: [] }, p.rel.out);
+}
+/** Runs `sql` inside the statement's transaction: a foreign key's check or action. It is nested
+ * (depth), so its rows come back here and never go to a client's cursor. */
+export function Conn.inner(
+    self: mut Conn, e: mut Engine, sql: string, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let stmts: Vec<Statement>;
+    try { stmts = parse(sql); } catch (m) { throw dbError({ kind: "internal" }, `${m}: ${sql}`); }
+    return self.innerStatement(e, stmts[0], sql, params, backing);
+}
+/** Runs statement `s` (of text `sql`, its plan's cache key) as Conn.inner does. */
+export function Conn.innerStatement(
+    self: mut Conn, e: mut Engine, s: Statement, sql: string, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    // Plans are cached by statement text: this one's, not the outer statement's.
+    const outer = self.sql; const outerKey = self.cacheKey;
+    // It reads and writes past row-level security and privileges, as PostgreSQL's referential checks do.
+    const role = self.role; const roles = self.roles; const rolesAt = self.rolesAt;
+    self.role = ""; self.roles = []; self.rolesAt = e.catalog;
+    self.sql = sql; self.cacheKey = sql === "" ? "" : `\u0000fk ${sql}`;
+    self.depth += 1;
+    try {
+        return self.body(e, s, params, backing);
+    } finally {
+        self.depth -= 1;
+        self.role = role; self.roles = roles; self.rolesAt = rolesAt;
+        self.sql = outer; self.cacheKey = outerKey;
+    }
+}
+/** A function a query calls once for the statement (session.vok runs it before the plan). */
+export function Conn.callFunction(
+    self: mut Conn, e: mut Engine, name: string, args: Vec<Value>, backing: mut StatementBacking
+): Value throws DbError {
+    if (name.startsWith("\u0001advisory ")) {
+        return self.advisory(name.byteSlice(10, name.byteLength), args);
+    }
+    if (name === "\u0001set_config") { return self.configure(args); }
+    const r = self.routine(e, name, args.length);
+    const out = self.invoke(e, r, args, [], backing);
+    // A void function's value is an empty string in PostgreSQL, not NULL.
+    if (r.returns.toLowerCase() === "void" && self.dialect.name === "postgres") { return { kind: "text", v: "" }; }
+    // A record (OUT parameters, RETURNS record) is its text, as record_out writes it.
+    if (out.record && out.value.isNull()) {
+        let cells: Vec<Option<string>> = [];
+        for (const v of out.values) { if (v.isNull()) { cells.push(undefined); } else { cells.push(v.show()); } }
+        return { kind: "text", v: recordText(cells) };
+    }
+    return out.value;
+}
+/** The call of routine NAME in function slot SLOT inside X. */
+export function routineIn(x: X, slot: i64, name: string): Option<X> {
+    if (x.op === CALL && x.fn === slot && x.s === name) { return x; }
+    for (const k of x.kids) {
+        const found = routineIn(k, slot, name);
+        if (found !== undefined) { return found; }
+    }
+    return undefined;
+}
+/** The statement's subqueries in order, a function called once for the statement (Binder.calls)
+ * run by the session between them. */
+export function Conn.subsOf(
+    self: mut Conn, e: mut Engine, ctx0: Ctx, subs: Vec<SubPlan>, calls: Vec<RoutineCall>, backing: mut StatementBacking
+): Ctx throws DbError {
+    let plans: Vec<Rel> = []; for (const sub of subs) { plans.push(sub.rel); }
+    let ctx = self.foreignRows(ctx0, plans);
+    // Those `ctx0` holds already ran.
+    for (const i of range(ctx0.subs.length, subs.length)) {
+        let call = -1;
+        for (const j of range(0, calls.length)) { if (calls[j].sub === i) { call = j; } }
+        if (call < 0) {
+            const p: Planned = {
+                rel: subs[i].rel,
+                subs: [],
+                fns: [],
+                params: 0,
+                locks: [],
+                point: [],
+                pointExprs: [],
+                calls: [],
+                seqs: [],
+                promotes: false,
+                bytes: plannedBytes(subs[i].rel)
+            };
+            const data = self.guardedRun(e, p, ctx, backing, subs[i].kind === MATERIAL);
+            ctx.subs.push(Physical.subOfData(subs[i], data));
+            continue;
+        }
+        let args: Vec<Value> = [];
+        for (const x of calls[call].args) { args.push(evalRow(x, [], ctx)); }
+        const v = self.callFunction(e, calls[call].name, args, backing);
+        ctx.subs.push(
+            { value: v, rows: 1, set: new Map<bytes, bool>(), hasNull: false, values: [], ints: [], batches: [] }
+        );
+    }
+    return ctx;
+}
+/** The plan with each stored function it calls for each row bound to its results: the
+ * arguments are computed first (a DISTINCT query over the statement's FROM and WHERE), the
+ * function runs once for each distinct tuple, and the plan reads the results by argument.
+ * Set-oriented, as Froid's inlining is: no interpreter runs inside the query. */
+function Conn.rowCalls(
+    self: mut Conn, e: mut Engine, q: Select, p0: Planned, params: Vec<Value>, backing: mut StatementBacking
+): Planned throws DbError {
+    let p = p0;
+    for (const c of p0.calls) {
+        if (c.fn < 0) { continue; }
+        // A call inside a view reads its arguments from that view, which calls it again.
+        for (const name of self.computing) {
+            if (name === c.name) {
+                throw dbError(
+                    { kind: "unsupported" },
+                    `function ${c.name} is called for each row inside a view: not supported yet`
+                );
+            }
+        }
+        // A native prediction (db/ml) reads each model once, for each distinct project or model id, and its slot predicts
+        // from each row's features: no call for each row, no SQL for each row (docs/internals/sql-ml.md §6).
+        let native = "";
+        const ml = self.pgml;
+        if (ml !== undefined) { const of = ml.nativeRow; native = of (self, e, c.name); }
+        if (native !== "" && c.exprs.length > 0) {
+            let firsts: Vec<Value> = [];
+            if (c.exprs[0].op === "lit") { firsts.push(c.exprs[0].value); }
+            else {
+                let a = select(); a.with = q.with; a.from = q.from; a.distinct = true;
+                if (!mentionsCall(q.where, c.name)) { a.where = q.where; }
+                a.items.push({ expr: c.exprs[0], alias: "", text: "", quoted: false });
+                const computed = self.innerQuery(e, a, params, backing);
+                for (const row of computed.rows) { firsts.push(row[0]); }
+            }
+            const nativeScalar = (self.linkedPgml()).row;
+            p.fns[c.fn] = nativeScalar(self, e, native, firsts, backing);
+            continue;
+        }
+        let a = select();
+        a.with = q.with; a.from = q.from; a.distinct = true;
+        if (!mentionsCall(q.where, c.name)) { a.where = q.where; }
+        if (c.from.length > 0) { a.with = []; a.from = c.from; a.where = mentionsCall(c.where, c.name) ? [] : c.where; }
+        // A user-defined aggregate's arguments are array_agg over the query's groups.
+        if (c.name.startsWith("\u0001ufold ")) { a.groupBy = q.groupBy; }
+        for (const x of c.exprs) { a.items.push({ expr: x, alias: "", text: "", quoted: false }); }
+        self.computing.push(c.name);
+        let args: Rows;
+        try { args = self.innerQuery(e, a, params, backing); } finally {
+            self.computing = self.computing.slice(0, self.computing.length - 1);
+        }
+        let keyLimit = I64_MAX;
+        switch (backing.kind) {
+            case "stored": {
+                const budget = backing.budget;
+                keyLimit = budget.stateBytes; break;
+            }
+        }
+        let results = new Map<bytes, Value>();
+        // pgml.embed of each row: the texts go through the model in batches (db/ml/pgml.vok), not one call each.
+        let batched: Vec<Value> = [];
+        if (args.rows.length > 1 && !c.name.startsWith("\u0001")) {
+            const r = self.routine(e, c.name, args.rows[0].length);
+            if (r.language === "native" && r.body === "embed") {
+                const embed = (self.linkedPgml()).embedRows;
+                batched = embed(self, args.rows);
+            }
+        }
+        let at: i64 = -1;
+        for (const row of args.rows) {
+            at += 1;
+            const rowBytes = storedRowWork(row, keyLimit);
+            if (rowBytes > (keyLimit - STORED_CALL_ENTRY_BYTES) / 2) {
+                throw dbError({ kind: "limit" }, "function argument key exceeds retained call credit");
+            }
+            backing.charge(STORED_CALL_ENTRY_BYTES + 2 * rowBytes);
+            const key = argKey(row, 2 * rowBytes);
+            let value: Value = { kind: "null" };
+            if (batched.length > 0) {
+                value = batched[at];
+            } else if (c.name.startsWith("\u0001ufold ")) {
+                value = self.userFold(e, c.name.byteSlice(7, c.name.byteLength), row, backing);
+            } else {
+                value = self.callFunction(e, c.name, row, backing);
+            }
+            backing.charge(storedRowWork([value], keyLimit));
+            results.set(key, value);
+        }
+        const known = results; const limit = keyLimit;
+        p.fns[c.fn] = {
+            fn: (vs) => {
+                // Arguments the computed rows do not have come from a row an inner condition (a row-level security policy, a
+                // view's WHERE) drops: a scan tests its conditions for a whole batch, but that row's result is never used.
+                const v = known.get(argKey(vs, limit));
+                if (v !== undefined) { return v; } else { return { kind: "null" }; }
+            }, min: 0, max: -1, volatile: false, vector: -1 };
+    }
+    p.calls = [];
+    for (const call of p0.calls) {
+        if (call.fn < 0) { let retained = call; retained.exprs = []; p.calls.push(retained); }
+    }
+    return p;
+}
+/** One group of a user-defined aggregate (`label`: its name, after "*" for name(*)) and its state's type after \u0002: `inputs` holds each argument's
+ * values as array_agg gathered them. The state starts at INITCOND and becomes SFUNC(state, inputs...) for each row;
+ * FINALFUNC gives the result. A strict transition function skips a row with a NULL input, and without INITCOND its
+ * first input is the state. */
+function Conn.userFold(
+    self: mut Conn, e: mut Engine, call: string, inputs: Vec<Value>, backing: mut StatementBacking
+): Value throws DbError {
+    // The binder appends the state's type after \u0002 (Binder.userFold).
+    const cut = call.byteIndexOf("\u0002");
+    let label = cut >= 0 ? call.byteSlice(0, cut) : call;
+    const stateType = cut >= 0 ? call.byteSlice(cut + 1, call.byteLength) : "";
+    // "\u0003N\u0003name": one array of ROW values whose N fields are the arguments (Conn.userAggregate).
+    let fields: i64 = 0;
+    if (label.startsWith("\u0003")) {
+        const at = label.byteSlice(1, label.byteLength).byteIndexOf("\u0003") + 1;
+        const matched = parseI64(label.byteSlice(1, at)).option();
+        if (matched !== undefined) { const n = matched; fields = n; }
+        label = label.byteSlice(at + 1, label.byteLength);
+    }
+    const star = label.startsWith("*"); let name = label; if (star) { name = label.byteSlice(1, label.byteLength); }
+    let arity = inputs.length; if (fields > 0) { arity = fields; } if (star) { arity = 0; }
+    const d = aggregateDef(e.objectIn(self.tx, "pg aggregate", name) ?? "", arity);
+    if (d.sfunc === "") {
+        throw dbError({ kind: "missing_routine" }, `aggregate ${name} has no transition function`);
+    }
+    let columns: Vec<Vec<Value>> = [];
+    // An old-form aggregate of BASETYPE 'any' takes no argument.
+    if (fields > 0 && inputs.length === 1) {
+        let rows: Vec<Vec<Value>> = [];
+        for (const r of arrayElements(inputs[0])) { rows.push(recordValues(r.show(), fields)); }
+        for (const f of range(0, fields)) {
+            let col: Vec<Value> = [];
+            for (const r of rows) { col.push(r[f]); }
+            columns.push(col);
+        }
+    } else if (!star) {
+        // An array argument's array_agg has one more dimension: its items are its top-level slices.
+        for (const i of range(0, inputs.length)) {
+            if (i >= d.args.length) { continue; }
+            const p = d.args[i].toLowerCase();
+            const shape = arrayShape(inputs[i]);
+            const dims = shape.length === 2 ? shape[1].length : 0;
+            if ((p === "anyarray" || p === "anycompatiblearray" || p.endsWith("[]")) && dims > 1) {
+                columns.push(arraySlices(inputs[i], dims - 1));
+            } else {
+                columns.push(arrayElements(inputs[i]));
+            }
+        }
+    }
+    let n: i64 = 0;
+    if (columns.length > 0) {
+        n = columns[0].length;
+    } else if (inputs.length > 0) {
+        n = arrayElements(inputs[0]).length;
+    }
+    // Of the built-in transition functions, array_append, array_prepend and array_cat are not strict.
+    const sf = d.sfunc.toLowerCase();
+    let strict = sf !== "array_append" && sf !== "array_prepend" && sf !== "array_cat";
+    const t2 = e.objectIn(self.tx, "routine", d.sfunc);
+    if (t2 !== undefined) { strict = overload(t2, columns.length + 1).strict; }
+    let params: Vec<string> = ["$1" + foldCast(stateType)];
+    for (const i of range(0, columns.length)) {
+        let ty = "";
+        if (i < d.args.length) { ty = d.args[i]; }
+        params.push("$" + `${i + 2}` + foldCast(ty));
+    }
+    const step = foldQuery(foldCall(d.sfunc, params));
+    let state: Value = { kind: "null" }; if (d.hasInit) { state = { kind: "text", v: d.initcond }; }
+    let started = d.hasInit;
+    for (const i of range(0, n)) {
+        let args: Vec<Value> = [state]; let anyNull = false;
+        for (const col of columns) {
+            let v: Value = { kind: "null" };
+            if (i < col.length) { v = col[i]; }
+            if (v.isNull()) { anyNull = true; }
+            args.push(v);
+        }
+        if (strict && anyNull) { continue; }
+        if (strict && !started) { started = true; if (columns.length === 1) { state = args[1]; continue; } }
+        if (strict && state.isNull()) { continue; }
+        const r = self.innerQuery(e, step, args, backing);
+        state = { kind: "null" }; if (r.rows.length > 0 && r.rows[0].length > 0) { state = r.rows[0][0]; }
+    }
+    if (d.finalfunc === "") { return state; }
+    let finalStrict = true;
+    const t3 = e.objectIn(self.tx, "routine", d.finalfunc);
+    if (t3 !== undefined) { finalStrict = overload(t3, 1).strict; }
+    if (finalStrict && state.isNull()) { return { kind: "null" }; }
+    const fin = foldQuery(foldCall(d.finalfunc, ["$1" + foldCast(stateType)]));
+    const r = self.innerQuery(e, fin, [state], backing);
+    if (r.rows.length > 0 && r.rows[0].length > 0) { return r.rows[0][0]; }
+    return { kind: "null" };
+}
+/** ROWS FROM with a routine among its calls: each call numbered WITH ORDINALITY, the calls full joined on that
+ * number, so that each column holds the k-th row of its call or NULL past its end. Built-in calls alone stay in
+ * the binder (Binder.setFunctionRel). */
+function Conn.zipFrom(
+    self: mut Conn,
+    e: mut Engine,
+    f: From,
+    with: Vec<Cte>,
+    params: Vec<Value>,
+    backing: mut StatementBacking,
+    before: Vec<From>
+): From throws DbError {
+    let any = false;
+    for (const c of f.args) {
+        if (c.op === "call" && e.objectIn(self.tx, "routine", c.name.toLowerCase()) !== undefined) { any = true; }
+    }
+    if (!any) { return f; }
+    let parts: Vec<From> = []; let items: Vec<string> = []; let ords: Vec<string> = []; let joined = ""; let k: i64 = 0;
+    for (const i of range(0, f.args.length)) {
+        const c = f.args[i];
+        if (c.op !== "call") {
+            throw dbError({ kind: "sqlstate", state: "0A000" }, "ROWS FROM takes only set-returning function calls");
+        }
+        let names: Vec<string> = [c.name];
+        const text = e.objectIn(self.tx, "routine", c.name.toLowerCase());
+        if (text !== undefined) {
+            const r = overloadFor(text, c.args); names = outNames(r);
+            if (names.length === 0) {
+                let ret = r.returns.toLowerCase();
+                if (ret.startsWith("setof ")) { ret = ret.byteSlice(6, ret.byteLength).trim(); }
+                const row = self.binder(e).rowType(ret);
+                if (row.length === 2) { names = row[0]; } else { names = [r.name]; }
+            }
+        }
+        if (i < f.right.length && f.right[i].columns.length > 0) { names = f.right[i].columns; }
+        const z = `\u0001z${i}`; const o = `\u0001o${i}`;
+        let p = new From("function");
+        p.name = c.name;
+        p.args = c.args;
+        p.ordinality = true;
+        p.alias = z;
+        p.columns = [];
+        if (i < f.right.length) { p.types = f.right[i].types; }
+        for (const j of range(0, names.length)) {
+            const inner = `\u0001c${i}_${j}`; p.columns.push(inner);
+            let name = names[j]; if (k < f.columns.length) { name = f.columns[k]; } k += 1;
+            items.push(`${quoteIdentifier(z)}.${quoteIdentifier(inner)} AS ${quoteIdentifier(name)}`);
+        }
+        p.columns.push(o);
+        parts.push(self.routineFrom(e, p, with, params, backing, before));
+        ords.push(`${quoteIdentifier(z)}.${quoteIdentifier(o)}`);
+        const leaf = `(SELECT 1) AS ${quoteIdentifier(z)}`;
+        if (i === 0) {
+            joined = leaf;
+        } else {
+            joined = `${joined} FULL JOIN ${leaf} ON ${ords[i]} = COALESCE(${joinText(ords.slice(0, i), ", ")})`;
+        }
+    }
+    let ord = ords[0]; if (ords.length > 1) { ord = `COALESCE(${joinText(ords, ", ")})`; }
+    if (f.ordinality) {
+        let name = "ordinality";
+        if (k < f.columns.length) { name = f.columns[k]; }
+        items.push(`${ord} AS ${quoteIdentifier(name)}`);
+    }
+    const sql = `SELECT ${joinText(items, ", ")} FROM ${joined} ORDER BY ${ord}`;
+    let q = select();
+    try { const stmts = parse(sql); q = stmts[0].query[0]; } catch (m) { throw syntaxError(m); }
+    q.from = [zipLeaves(q.from[0], parts)];
+    let d = f; d.kind = "query"; d.lateral = true; d.query = [q]; d.args = []; d.ordinality = false; d.columns = [];
+    if (d.alias === "") { d.alias = "rows_from"; }
+    return d;
+}
+/** The fusion setting NAME of this session (SET search.rrf_k ...), else `d`. */
+function Conn.fusionSetting(self: Conn, name: string, d: f64): f64 throws DbError {
+    const v = self.gucs.get(name);
+    if (v === undefined) { return d; } else {
+        const x = parseF64(v.trim());
+        if (x !== undefined) { if (isFinite(x) && x >= 0.0) { return x; } }
+        throw dbError({ kind: "invalid" }, `${name} must be a nonnegative number: ${v}`);
+    }
+}
+/** Hybrid search Q (db/sql/hybrid.vok) on table T as the plan of its two searches, under this session's fusion. */
+function Conn.hybridOf(self: mut Conn, e: Engine, q: Select, t: From): Select throws DbError {
+    const name = t.name.toLowerCase();
+    let schema = e.schemaIn(self.tx, name);
+    if (schema === undefined && t.schema === "") {
+        for (const s of searchPathOf(self.gucs)) {
+            if (schema === undefined) { schema = e.schemaIn(self.tx, `${s}.${name}`); }
+        }
+    }
+    const s2 = schema;
+    if (s2 === undefined) { throw noRelation(t.name); } else {
+        let keys: Vec<string> = []; for (const k of s2.keys) { keys.push(s2.columns[k].name); }
+        let columns: Vec<string> = [];
+        for (const c of s2.columns) { if (c.declared !== "ROWID") { columns.push(c.name); } }
+        const f: Fusion = {
+            k: self.fusionSetting("search.rrf_k", 60.0),
+            text: self.fusionSetting("search.text_weight", 1.0),
+            vector: self.fusionSetting("search.vector_weight", 1.0)
+        };
+        // The rewritten text holds the weights, so the plan of one text is kept for each set of them.
+        if (self.cacheKey !== "") { self.cacheKey = `${self.cacheKey}\u0000${f.k} ${f.text} ${f.vector}`; }
+        try {
+            const plan = hybrid(q, keys, columns, f);
+            return plan;
+        } catch (m) {
+            throw dbError({ kind: "invalid" }, m);
+        }
+    }
+}
+/** Q with each view in its FROM whose body calls a stored routine in FROM read as that body, so that the session runs
+ * the routine (Conn.routinesOf); the binder reads the other views. */
+function Conn.routineViews(self: Conn, e: Engine, q0: Select): Select {
+    let q = q0; let fs: Vec<From> = []; for (const f of q.from) { fs.push(self.routineView(e, f)); } q.from = fs;
+    return q;
+}
+function Conn.routineView(self: Conn, e: Engine, f: From): From {
+    let g = f;
+    if (f.kind === "join") {
+        g.left = [self.routineView(e, f.left[0])];
+        g.right = [self.routineView(e, f.right[0])];
+        return g;
+    }
+    if (f.kind !== "table") { return g; }
+    const text = e.objectIn(self.tx, "view", f.name.toLowerCase());
+    if (text !== undefined) {
+        try {
+            const stmts = parse(text);
+            if (stmts.length === 1 && stmts[0].op === "select" && routineInFrom(stmts[0].query[0])) {
+                g.kind = "query";
+                g.query = [stmts[0].query[0]];
+                if (g.alias === "") { g.alias = f.name; }
+                g.name = "";
+            }
+        } catch { /* a body that does not parse: g stays a call */ }
+    }
+    return g;
+}
+/** Q with each stored routine in a FROM item run (routineFrom): in its FROM, in its CTEs and in its FROM subqueries,
+ * at any depth. `outer`: the CTEs of the enclosing queries, which the routines' arguments may read. A LATERAL
+ * subquery keeps its calls (it reads the outer row). */
+function Conn.routinesOf(
+    self: mut Conn, e: mut Engine, q0: Select, outer: Vec<Cte>, params: Vec<Value>, backing: mut StatementBacking
+): Select throws DbError {
+    let q = q0;
+    let with = outer;
+    let ctes: Vec<Cte> = [];
+    for (const c of q.with) {
+        let d = c;
+        if (c.dml.length === 0 && !c.recursive && routineInFrom(c.query)) {
+            d.query = self.routinesOf(e, c.query, with, params, backing);
+        }
+        ctes.push(d);
+        with.push(d);
+    }
+    q.with = ctes;
+    let fs: Vec<From> = [];
+    for (const f of q.from) { fs.push(self.subqueryRoutines(e, f, with, params, backing)); }
+    q.from = fs;
+    if (hasFunctionFrom(q.from)) {
+        let out: Vec<From> = [];
+        for (const f of q.from) { out.push(self.routineFrom(e, f, with, params, backing, out)); }
+        q.from = out;
+    }
+    let branches: Vec<Select> = [];
+    for (const r of q.right) { branches.push(routineInFrom(r) ? self.routinesOf(e, r, with, params, backing) : r); }
+    q.right = branches;
+    return q;
+}
+function Conn.subqueryRoutines(
+    self: mut Conn, e: mut Engine, f: From, with: Vec<Cte>, params: Vec<Value>, backing: mut StatementBacking
+): From throws DbError {
+    let g = f;
+    if (f.kind === "join") {
+        g.left = [self.subqueryRoutines(e, f.left[0], with, params, backing)];
+        g.right = [self.subqueryRoutines(e, f.right[0], with, params, backing)];
+        return g;
+    }
+    if (f.kind === "query" && !f.lateral) {
+        let qs: Vec<Select> = [];
+        for (const s of f.query) {
+            if (routineInFrom(s)) { qs.push(self.routinesOf(e, s, with, params, backing)); } else { qs.push(s); }
+        }
+        g.query = qs;
+    }
+    return g;
+}
+/** A FROM item calling a routine: a SQL function's query in its place, any other's rows (run
+ * now, so the statement's plan is not cached). */
+// `with`: the CTEs of the query, which the arguments' subqueries can read.
+/** FROM item `f` with each stored routine it calls run: its rows as VALUES. `before`: the FROM items to its left, which
+ * its arguments may read. */
+function Conn.routineFrom(
+    self: mut Conn,
+    e: mut Engine,
+    f: From,
+    with: Vec<Cte>,
+    params: Vec<Value>,
+    backing: mut StatementBacking,
+    before: Vec<From>
+): From throws DbError {
+    let g = f;
+    if (f.kind === "join") {
+        g.left = [self.routineFrom(e, f.left[0], with, params, backing, before)];
+        let left = before; left.push(g.left[0]);
+        g.right = [self.routineFrom(e, f.right[0], with, params, backing, left)];
+        return g;
+    }
+    if (f.kind !== "function") { return g; }
+    if (f.name === "\u0001zip") { return self.zipFrom(e, f, with, params, backing, before); }
+    const text = e.objectIn(self.tx, "routine", f.name.toLowerCase());
+    if (text !== undefined) {
+        const r = overloadFor(text, f.args);
+        const malformed = argumentListError(f.args);
+        if (malformed !== "") { throw dbError({ kind: "syntax" }, malformed); }
+        let fa = f.args;
+        try {
+            const a = positional(r, f.args, f.variadic);
+            fa = a;
+        } catch (m) {
+            throw dbError({ kind: "missing_routine" }, m);
+        }
+        let alias = f.alias; if (alias === "") { alias = r.name; }
+        // A column definition list (AS t(a int, ...)) goes with a result of type record, and only with it.
+        let ret = r.returns.toLowerCase();
+        if (ret.startsWith("setof ")) { ret = ret.byteSlice(6, ret.byteLength).trim(); }
+        let typed = false; for (const t of f.types) { if (t !== "") { typed = true; } }
+        if (r.kind === "function" && ret === "record" && outNames(r).length === 0 && !typed && !f.only) {
+            throw dbError(
+                { kind: "syntax" },
+                "a column definition list is required for functions returning \"record\""
+            );
+        }
+        if (r.kind === "function" && typed && ret !== "record") {
+            if (self.binder(e).rowType(ret).length === 2) {
+                throw dbError(
+                    { kind: "syntax" },
+                    "a column definition list is redundant for a function returning a named composite type"
+                );
+            }
+            if (outNames(r).length > 0) {
+                throw dbError(
+                    { kind: "syntax" },
+                    "a column definition list is redundant for a function with OUT parameters"
+                );
+            }
+            throw dbError(
+                { kind: "syntax" },
+                "a column definition list is only allowed for functions returning \"record\""
+            );
+        }
+        let names = outNames(r);
+        // A scalar result's column takes the alias: FROM f() a has column a.
+        if (names.length === 0) { names.push(f.alias !== "" ? f.alias : r.name); }
+        if (f.columns.length > 0) { names = f.columns; }
+        let anyc = false;
+        for (const p of r.params) {
+            if (p.ty.toLowerCase().startsWith("any") && p.ty.toLowerCase() !== "any") { anyc = true; }
+        }
+        if (anyc) {
+            let clash = self.binder(e);
+            if (clash.polymorphicClash(r, f.args, f.variadic)) {
+                throw dbError(clash.code, clash.error);
+            }
+        }
+        // A composite result names its columns by the type's fields (Binder.from does the same).
+        let named = f; let fieldTypes: Vec<string> = [];
+        if (outNames(r).length === 0) {
+            const row = self.binder(e).rowType(ret);
+            if (row.length === 2) {
+                fieldTypes = row[1];
+                if (named.types.length === 0) { named.types = row[1]; }
+                if (named.columns.length === 0) { named.columns = row[0]; names = row[0]; }
+            }
+        }
+        // A body that draws from a sequence runs once for each call, so that each call draws new values (an inlined
+        // query read for each row of a LATERAL join would draw the same ones again).
+        if (!r.body.toLowerCase().includes("nextval")) {
+            const ns = self.nameSubst(e);
+            const d3 = sqlFrom(r, named, ns.tables, ns.physical);
+            if (d3 !== undefined) { return d3; }
+        }
+        // Arguments that read an earlier FROM item (LATERAL): the routine runs once for each distinct argument tuple of
+        // those items, and the query reads its rows by their arguments (as Conn.rowCalls reads a call for each row).
+        let tuples: Vec<Vec<Value>> = [[]]; let lateral = false;
+        if (fa.length > 0) {
+            let q = select();
+            for (const c of with) { if (c.dml.length === 0) { q.with.push(c); } }
+            for (const x of fa) { q.items.push({ expr: x, alias: "", text: "", quoted: false }); }
+            try {
+                const got = self.innerQuery(e, q, params, backing);
+                tuples = [got.rows[0]];
+            } catch (error) {
+                if (before.length === 0) { throw error; }
+                // In the order of the rows to the left, each distinct tuple once.
+                q.from = before; let seen = new Map<string, bool>(); tuples = [];
+                for (const t of (self.innerQuery(e, q, params, backing)).rows) {
+                    let k = "";
+                    for (const v of t) { k += `${v.show()}${(v.isNull() ? "\u0001" : "")}\u0000`; }
+                    if (!seen.has(k)) { seen.set(k, true); tuples.push(t); }
+                }
+                lateral = true;
+            }
+        }
+        // WITH ORDINALITY numbers the rows of each call from 1 in a last column.
+        if (f.ordinality && f.columns.length === 0) { names.push("ordinality"); }
+        let rows: Vec<Vec<Value>> = [];
+        for (const args of tuples) {
+            const out = self.invoke(e, r, args, [], backing);
+            let got = out.rows;
+            if (!(r.returns.startsWith("setof") || r.returns === "table")) {
+                if (out.record) { got = [out.values]; } else { got = [[out.value]]; }
+            }
+            // A row value (RETURN of a row expression, a NULL composite) is one record: its fields are the columns.
+            if (fieldTypes.length > 1 || outNames(r).length > 1) {
+                let split: Vec<Vec<Value>> = [];
+                for (const row of got) {
+                    if (row.length !== 1) { split.push(row); continue; }
+                    let cells: Vec<Value> = [];
+                    if (!row[0].isNull()) {
+                        for (const c of recordCells(row[0].show())) {
+                            const t2 = c;
+                            if (t2 !== undefined) {
+                                cells.push({ kind: "text", v: t2 });
+                            } else {
+                                cells.push({ kind: "null" });
+                            }
+                        }
+                    }
+                    while (cells.length < fieldTypes.length || cells.length < outNames(r).length) {
+                        cells.push({ kind: "null" });
+                    }
+                    split.push(cells);
+                }
+                got = split;
+            }
+            for (const i of range(0, got.length)) {
+                let row: Vec<Value> = []; if (lateral) { row = args; }
+                for (const v of got[i]) { row.push(v); }
+                if (f.ordinality) { row.push({ kind: "int", v: i + 1 }); }
+                rows.push(row);
+            }
+        }
+        self.cacheKey = "";
+        // Each value keeps the routine's declared type, and the ordinal is a bigint.
+        let types = outTypes(r);
+        if (fieldTypes.length > 0) { types = fieldTypes; } else if (typed) { types = f.types; }
+        let width = types.length;
+        if (f.ordinality) { width += 1; }
+        let skip: i64 = 0; if (lateral) { skip = fa.length; }
+        let q = select();
+        if (rows.length === 0) {
+            for (const i of range(0, names.length)) {
+                let x = lit({ kind: "null" });
+                if (f.ordinality && i === names.length - 1) {
+                    x = castExpr(x, "BIGINT");
+                } else if (width === names.length) {
+                    x = castExpr(x, types[i]);
+                }
+                q.items.push({ expr: x, alias: names[i], text: "", quoted: false });
+            }
+            q.where = [lit({ kind: "boolean", v: false })];
+        } else {
+            for (const row of rows) {
+                let xs: Vec<Expr> = [];
+                for (const i of range(0, row.length)) {
+                    let x = lit(row[i]);
+                    if (i >= skip) {
+                        if (f.ordinality && i === row.length - 1) {
+                            x = castExpr(x, "BIGINT");
+                        } else if (width === row.length - skip) {
+                            x = castExpr(x, types[i - skip]);
+                        }
+                    }
+                    xs.push(x);
+                }
+                q.values.push(xs);
+            }
+        }
+        let d = f;
+        d.kind = "query";
+        d.lateral = true;
+        d.query = [q];
+        d.alias = alias;
+        d.args = [];
+        d.ordinality = false;
+        if (rows.length > 0) { d.columns = names; } else { d.columns = []; }
+        if (lateral && rows.length > 0) {
+            // SELECT names FROM (VALUES args..., names...) AS v WHERE each argument IS NOT DISTINCT FROM its expression.
+            let inner = f;
+            inner.kind = "query";
+            inner.lateral = false;
+            inner.query = [q];
+            inner.alias = "\u0001v";
+            inner.args = [];
+            inner.ordinality = false;
+            let cols: Vec<string> = [];
+            for (const i of range(0, skip)) { cols.push(`\u0001a${i}`); }
+            for (const n of names) { cols.push(n); }
+            inner.columns = cols;
+            let w = select(); w.from = [inner];
+            for (const n of names) {
+                let c = expr("column");
+                c.name = n;
+                c.table = "\u0001v";
+                w.items.push({ expr: c, alias: n, text: "", quoted: false });
+            }
+            for (const i of range(0, skip)) {
+                let c = expr("column");
+                c.name = `\u0001a${i}`;
+                c.table = "\u0001v";
+                let same = exprOf("distinctfrom", [c, fa[i]]);
+                same.negated = true;
+                w.where = [andOf(w.where, same)];
+            }
+            d.query = [w]; d.columns = names;
+        }
+        return d;
+    } else { return g; }
+}
+/** The key of each row of cursor `c` when its query reads one table without grouping: the primary key, else rowid. */
+export function Conn.cursorKeys(
+    self: mut Conn, e: mut Engine, c: mut Cursor, q: Select, params: Vec<Value>, backing: mut StatementBacking
+): void {
+    if (
+        q.from.length !== 1
+            || q.from[0].kind !== "table"
+            || q.groupBy.length > 0
+            || q.having.length > 0
+            || q.distinct
+            || q.setOp !== ""
+            || q.values.length > 0
+    ) {
+        return;
+    }
+    for (const it of q.items) { if (hasAggregate(it.expr, false) || hasAggregate(it.expr, true)) { return; } }
+    // A temporary table by the name the statements resolve it to.
+    let table = (q.from[0].name).toLowerCase();
+    const physical = self.nameSubst(e).table(table);
+    if (physical !== "") { table = physical; }
+    let keys: Vec<string> = [];
+    const t = e.schemaIn(self.tx, table);
+    if (t !== undefined) { for (const k of t.keys) { keys.push(t.columns[k].name); } } else { return; }
+    if (keys.length === 0) { keys = ["rowid"]; }
+    let kq = q; kq.items = []; kq.from[0].name = table;
+    for (const k of keys) {
+        kq.items.push({ expr: columnRef((q.from[0].alias).toLowerCase(), k), alias: "", text: "", quoted: false });
+    }
+    try {
+        const r = self.innerQuery(e, kq, params, backing);
+        if (r.rows.length === c.rows.rows.length) { c.table = table; c.keys = keys; c.keyRows = r.rows; }
+    } catch { /* the key query fails: c stays without keys */ }
+}
+/** FOR UPDATE through a view needs UPDATE on the view for the user, and on each table under it for the view's owner. */
+function lockableViews(e: Engine, tx: Tx, from: Vec<From>, roles: Vec<string>, depth: i64): bool throws DbError {
+    if (depth > 32) { return true; }
+    for (const f of from) {
+        if (f.kind === "join") {
+            lockableViews(e, tx, f.left, roles, depth);
+            lockableViews(e, tx, f.right, roles, depth);
+            continue;
+        }
+        if (f.kind !== "table") { continue; }
+        const name = f.name.toLowerCase();
+        const a = aclOf(e, tx, name);
+        if (!a.allows(roles, "w") && !a.anyColumn(roles, "w")) {
+            const kind = e.objectIn(tx, "view", name) !== undefined ? "view " : "table ";
+            if (depth > 0 || kind === "view ") {
+                throw dbError({ kind: "permission" }, `permission denied for ${kind}${name}`);
+            }
+        }
+        const text = e.objectIn(tx, "view", name);
+        if (text !== undefined) {
+            // The view's owner reads its tables: none to check for the bootstrap superuser ("").
+            if (a.owner === "") { continue; }
+            let superuser = false;
+            const o = roleOf(e, tx, a.owner);
+            if (o !== undefined) { superuser = o.superuser; }
+            if (superuser) { continue; }
+            const owners = rolesOf(e, tx, a.owner);
+            let stmts: Vec<Statement> = [];
+            try { stmts = parse(text); } catch (matchedError) { continue; }
+            if (stmts.length === 1 && stmts[0].query.length > 0) {
+                lockableViews(e, tx, stmts[0].query[0].from, owners, depth + 1);
+            }
+        }
+    }
+    return true;
+}
+/** default_transaction_read_only, in each form a boolean setting takes (on, true, yes, 1 and their prefixes). */
+export function Conn.defaultReadOnly(self: Conn): bool {
+    return optionBool(self.gucs.get("default_transaction_read_only") ?? "off") === 1;
+}
+/** Whether a statement runs read-only: the transaction's mode, or default_transaction_read_only for a statement alone. */
+export function Conn.readOnlyNow(self: Conn): bool {
+    if (self.explicit) { return self.readOnly; }
+    return self.dialect.name === "postgres" && self.defaultReadOnly();
+}
+/** A custom setting's name (prefix.name): each part an identifier, and none under plpgsql's reserved prefix but its
+ * own settings (PostgreSQL's valid_custom_variable_name and MarkGUCPrefixReserved). */
+export function validCustomName(name: string): bool {
+    const n = name.replaceAll(" . ", ".").replaceAll("\"", "");
+    for (const part of n.split(".")) {
+        if (part === "") { return false; }
+        for (const k of range(0, part.byteLength)) {
+            if (!"abcdefghijklmnopqrstuvwxyz0123456789_$".includes(part.byteSlice(k, k + 1))) { return false; }
+        }
+        if ("0123456789$".includes(part.byteSlice(0, 1))) { return false; }
+    }
+    if (n.startsWith("plpgsql.")) {
+        for (
+            const own of [
+                "plpgsql.variable_conflict",
+                "plpgsql.print_strict_params",
+                "plpgsql.check_asserts",
+                "plpgsql.extra_warnings",
+                "plpgsql.extra_errors"
+            ]
+        ) {
+            if (n === own) { return true; }
+        }
+        return false;
+    }
+    return true;
+}

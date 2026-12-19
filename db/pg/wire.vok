@@ -1,0 +1,1206 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// PostgreSQL session metadata and wire representation. This adapter owns no listener,
+// Engine lifetime, durability gate or peer protocol; db/server/server.vok owns the DB actor.
+import {
+    writeU16BE, writeU32BE, writeU64BE, writeF64BE, writeF32BE, hexDecode, signed, unsigned, parseI64, characters
+} from "vok/text";
+import {
+    writeMessage,
+    writeCString,
+    checkedCStringAt,
+    CString,
+    MESSAGE_FIELD,
+    SQLSTATE_FIELD,
+    SEVERITY_FIELD,
+    SEVERITY_UNLOCALIZED_FIELD,
+    ERROR_RESPONSE,
+    NOTICE_RESPONSE,
+    PARSE_COMPLETE,
+    BIND_COMPLETE,
+    ROW_DESCRIPTION,
+    DATA_ROW,
+    PARAMETER_STATUS,
+    READY_FOR_QUERY,
+    MAX_MESSAGE_BYTES,
+    BOOL_OID,
+    BYTEA_OID,
+    INT8_OID,
+    INT2_OID,
+    INT4_OID,
+    TEXT_OID,
+    FLOAT4_OID,
+    FLOAT8_OID,
+    BPCHAR_OID,
+    VARCHAR_OID,
+    DATE_OID,
+    TIME_OID,
+    TIMESTAMP_OID,
+    TIMESTAMPTZ_OID,
+    NUMERIC_OID
+} from "vok/sql/postgres";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {parse, syntaxError} from "@vok/model/sql/parse";
+import {Value, Type, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, isTz, pgIntBytes, fitsInt} from "@vok/model/value";
+import {binaryKind, binaryField} from "../sql/copy.vok";
+import {
+    Dec, decOf, decOfFloat, decFloat, decText, DEC_MAX_SCALE, decScale, decShift, precisionOf
+} from "@vok/model/decimal";
+import {DbError, dbError, errorDetail, errorHint, errorPosition} from "@vok/model/error";
+import {sqlstate, oracleMessage, postgresMessage, SQLSTATE_DUPLICATE_PREPARED} from "@vok/model/sql/errors";
+import {Statement} from "@vok/model/sql/ast";
+import {CACHED_TEXT_BYTES, Conn} from "../sql/conn.vok";
+import {StoredRead, StoredStatement} from "../sql/exec/stored.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {ResourceLease} from "@vok/storage/disk";
+import {
+    render,
+    renderWorkBytes,
+    byteaValue,
+    charLimit,
+    isMoney,
+    moneyText,
+    isInterval,
+    intervalParts,
+    isArrayType,
+    arrayElementType,
+    paddedArray
+} from "@vok/model/sql/types/types";
+/** PostgreSQL's money: its binary form is not sent here, so a binary money column is described as text. */
+const MONEY_OID: i64 = 790;
+import {Dialect, dialectOf} from "@vok/model/sql/types/dialect";
+import {inetBinary} from "@vok/model/sql/types/inet";
+import {geoKindOf} from "@vok/model/sql/types/geo";
+import {declaredOid, declaredMod} from "../sql/catalog/pgcatalog.vok";
+import {lex, PARAM, foldQuoted} from "@vok/model/sql/lex";
+import * as PgWire from "vok/sql/postgres";
+const EPOCH_DAYS: i64 = 10957;
+const EPOCH_MICROSECONDS: i64 = 946684800000000;
+const NUMERIC_GROUP_DIGITS: i64 = 4;
+const NUMERIC_NEGATIVE = 0x4000u;
+const SUCCESS_SQLSTATE = "00000";
+const NOTICE_SEPARATOR = "\u0001";
+const STATUS_IDLE = "I";
+const STATUS_FAILED = "E";
+const STATUS_TRANSACTION = "T";
+const PORTAL_BASE_BYTES: i64 = 128;
+const PORTAL_WIRE_OVERLAP: i64 = 16;
+
+/** The wire body bounds parameter slots, decoded values and their retained map entry.
+ * Reserve before decoding so the input frame and the new portal can coexist. */
+export function portalRetainedBytes(body: bytes): i64 { return PORTAL_BASE_BYTES + PORTAL_WIRE_OVERLAP * body.length; }
+
+/** A statement prepared by Parse: its SQL, parsed once, and the parameter types the client
+ * named (0 when it left them to the server). `told`: a Describe gave the client `columns`; a
+ * run with other columns in the same dialect (`dialect`, whose labels differ) fails with 0A000 as in PostgreSQL, so a client that keeps the
+ * description (vok/sql/postgres) prepares the statement again. `declared`: the parameter types of SQL PREPARE,
+ * cast at EXECUTE. */
+export type Prepared = {
+    sql: string;
+    /** `params`: the statement's parameter count (paramCount), counted once at Parse rather than lexed again at each Bind. */
+    params: i64;
+    statements: Vec<Statement>;
+    types: Vec<i64>;
+    columns: Vec<string>;
+    told: bool;
+    dialect: string;
+    declared: Vec<string>;
+};
+/** A portal made by Bind; its rows, once run, wait in `result` for Execute. */
+export type Portal = {
+    statement: string;
+    prepared: Prepared;
+    params: Vec<Value>;
+    formats: Vec<i64>;
+    ran: bool;
+    result: Rows;
+    tag: string;
+    sent: i64;
+    retained: Option<ResourceLease>;
+    resultOwner: Option<Ref<StoredStatement>>;
+    read: Option<Ref<StoredRead>>;
+    explicit: bool;
+};
+/** The rank of message level LEVEL as client_min_messages orders them. */
+function messageRank(level: string): i64 {
+    const l = level.replaceAll("'", "").trim().toLowerCase();
+    if (l.startsWith("debug")) { return 1; }
+    if (l === "log") { return 2; }
+    if (l === "notice") { return 3; }
+    if (l === "warning") { return 4; }
+    if (l === "error") { return 5; }
+    return 3;
+}
+export function notices(conn: mut Conn, out: mut bytes): void {
+    if (conn.notices.length === 0) { return; }
+    for (const n of conn.notices) {
+        const parts = n.split(NOTICE_SEPARATOR);
+        // client_min_messages holds back the levels below it; INFO always goes.
+        if (
+            parts[0] !== "INFO" && messageRank(parts[0]) < messageRank(conn.gucs.get("client_min_messages") ?? "notice")
+        ) {
+            continue;
+        }
+        let b = b"";
+        b.push(SEVERITY_FIELD);
+        writeCString(b, parts[0]);
+        b.push(SEVERITY_UNLOCALIZED_FIELD);
+        writeCString(b, parts[0]);
+        b.push(SQLSTATE_FIELD); writeCString(b, SUCCESS_SQLSTATE);
+        b.push(MESSAGE_FIELD); writeCString(b, parts[1]);
+        b.push(0u);
+        writeMessage(out, NOTICE_RESPONSE, b);
+    }
+    conn.notices = [];
+}
+export function noticeWorkBytes(conn: Conn, limit: i64): i64 throws DbError {
+    let bytes = PORTAL_BASE_BYTES;
+    for (const notice of conn.notices) {
+        if (
+            bytes > limit - PORTAL_BASE_BYTES
+                || notice.byteLength > (limit - bytes - PORTAL_BASE_BYTES) / PORTAL_WIRE_OVERLAP
+        ) {
+            throw dbError({ kind: "limit" }, "PostgreSQL notices exceed their transport work credit");
+        }
+        bytes += PORTAL_BASE_BYTES + notice.byteLength * PORTAL_WIRE_OVERLAP;
+    }
+    return bytes;
+}
+
+export function promotionCommand(st: Statement): bool {
+    if (st.op !== "select" || st.query.length !== 1) { return false; }
+    const q = st.query[0];
+    if (
+        q.items.length !== 1
+            || q.with.length !== 0
+            || q.from.length !== 0
+            || q.where.length !== 0
+            || q.groupBy.length !== 0
+            || q.having.length !== 0
+            || q.windows.length !== 0
+            || q.orderBy.length !== 0
+            || q.limit.length !== 0
+            || q.offset.length !== 0
+            || q.values.length !== 0
+            || q.right.length !== 0
+            || q.setOp !== ""
+            || q.lock !== ""
+            || q.distinct
+            || q.distinctOn.length !== 0
+    ) {
+        return false;
+    }
+    const e = q.items[0].expr;
+    return e.op === "call"
+        && e.name === "pg_promote"
+        && e.args.length === 0
+        && e.filter.length === 0
+        && e.window.length === 0;
+}
+
+export function wireText(body: bytes, at: i64): CString throws DbError {
+    return checkedCStringAt(body, at).mapErr(error => dbError({ kind: "protocol" }, error.message));
+}
+export function wireEnd(body: bytes, at: i64): bool throws DbError {
+    if (at !== body.length) { throw dbError({ kind: "protocol" }, "unexpected message fields"); }
+    return true;
+}
+function wireTarget(body: bytes): CString throws DbError {
+    if (body.length === 0 || (body[0] !== PgWire.TARGET_STATEMENT && body[0] !== PgWire.TARGET_PORTAL)) {
+        throw dbError({ kind: "protocol" }, "expected statement or portal target");
+    }
+    const named = wireText(body, 1); wireEnd(body, named.next); return named;
+}
+export type ParseFields = {name: string; sql: string; types: Vec<i64>;};
+export function parseFields(body: bytes): ParseFields throws DbError {
+    const named = wireText(body, 0); const query = wireText(body, named.next); let at = query.next;
+    if (body.length - at < 2) { throw dbError({ kind: "protocol" }, "truncated Parse parameter count"); }
+    const n = i64(body.readU16BE(at)); at += 2; let types: Vec<i64>= [];
+    if (n > (body.length - at) / 4 || body.length - at !== n * 4) {
+        throw dbError({ kind: "protocol" }, "invalid Parse parameter type list");
+    }
+    for (const i of range(0, n)) { types.push(i64(body.readU32BE(at))); at += 4; }
+    return { name: named.value, sql: query.value, types };
+}
+type WireParam = {data: Option<bytes>; format: i64;};
+type BindFields = {portal: string; statement: string; params: Vec<WireParam>; formats: Vec<i64>;};
+function bindFields(body: bytes): BindFields throws DbError {
+    const target = wireText(body, 0); const named = wireText(body, target.next); let at = named.next;
+    if (body.length - at < 2) { throw dbError({ kind: "protocol" }, "truncated Bind format count"); }
+    const nf = i64(body.readU16BE(at)); at += 2; let paramFormats: Vec<i64>= [];
+    if (nf > (body.length - at) / 2) { throw dbError({ kind: "protocol" }, "truncated Bind formats"); }
+    for (const i of range(0, nf)) {
+        const format = i64(body.readU16BE(at));
+        if (format !== 0 && format !== 1) {
+            throw dbError({ kind: "protocol" }, "invalid Bind parameter format");
+        }
+        paramFormats.push(format);
+        at += 2;
+    }
+    if (body.length - at < 2) { throw dbError({ kind: "protocol" }, "truncated Bind parameter count"); }
+    const np = i64(body.readU16BE(at)); at += 2; let params: Vec<WireParam>= [];
+    if (nf !== 0 && nf !== 1 && nf !== np) {
+        throw dbError({ kind: "protocol" }, "Bind format count does not match parameters");
+    }
+    for (const i of range(0, np)) {
+        if (body.length - at < 4) {
+            throw dbError({ kind: "protocol" }, "truncated Bind parameter length");
+        }
+        const size = signed(body.readU32BE(at), 32);
+        at += 4;
+        if (size < -1 || size > body.length - at) {
+            throw dbError({ kind: "protocol" }, "invalid Bind parameter length");
+        }
+        let format: i64 = 0; if (nf === 1) { format = paramFormats[0]; } else if (nf > 0) { format = paramFormats[i]; }
+        let data: Option<bytes>= undefined; if (size >= 0) { data = slice(body, at, at + size); at += size; }
+        params.push({ data, format });
+    }
+    if (body.length - at < 2) {
+        throw dbError({ kind: "protocol" }, "truncated Bind result format count");
+    }
+    const nr = i64(body.readU16BE(at)); at += 2; let formats: Vec<i64>= [];
+    if (nr > (body.length - at) / 2 || body.length - at !== nr * 2) {
+        throw dbError({ kind: "protocol" }, "invalid Bind result formats");
+    }
+    for (const i of range(0, nr)) {
+        const format = i64(body.readU16BE(at));
+        if (format !== 0 && format !== 1) {
+            throw dbError({ kind: "protocol" }, "invalid Bind result format");
+        }
+        formats.push(format);
+        at += 2;
+    }
+    return { portal: target.value, statement: named.value, params, formats };
+}
+/** Validate the complete frontend body before actor or forwarding state changes. */
+export function wireMessage(tag: u64, body: bytes): Vec<string> throws DbError {
+    if (tag === PgWire.PARSE) { const fields = parseFields(body); return [fields.name, fields.sql]; }
+    if (tag === PgWire.BIND) {
+        const fields = bindFields(body);
+        return [fields.portal, fields.statement];
+    }
+    if (tag === PgWire.DESCRIBE || tag === PgWire.CLOSE) {
+        const named = wireTarget(body);
+        return [named.value];
+    }
+    if (tag === PgWire.QUERY || tag === PgWire.COPY_FAIL) {
+        const text = wireText(body, 0);
+        wireEnd(body, text.next);
+        return [text.value];
+    }
+    if (tag === PgWire.EXECUTE) {
+        const named = wireText(body, 0);
+        if (body.length - named.next !== 4 || signed(body.readU32BE(named.next), 32) < 0) {
+            throw dbError({ kind: "protocol" }, "invalid Execute row limit");
+        }
+        return [named.value];
+    }
+    if (tag === PgWire.SYNC || tag === PgWire.FLUSH || tag === PgWire.TERMINATE || tag === PgWire.COPY_DONE) {
+        wireEnd(body, 0);
+        return [];
+    }
+    if (tag === PgWire.COPY_DATA) { return []; }
+    throw dbError({ kind: "protocol" }, `unsupported message ${tag}`);
+}
+export function startupFields(body: bytes): Map<string, string> throws DbError {
+    let fields = new Map<string, string>(); let at: i64 = 0;
+    while (at < body.length && body[at] !== 0u) {
+        const key = wireText(body, at);
+        const value = wireText(body, key.next);
+        fields.set(key.value, value.value);
+        at = value.next;
+    }
+    if (at >= body.length || body[at] !== 0u) {
+        throw dbError({ kind: "protocol" }, "missing startup terminator");
+    }
+    wireEnd(body, at + 1); return fields;
+}
+export function wireUnit(unit: bytes): bool throws DbError {
+    let at: i64 = 0;
+    while (at < unit.length) {
+        if (unit.length - at < 5) { throw dbError({ kind: "protocol" }, "truncated message header"); }
+        const size = i64(unit.readU32BE(at + 1));
+        if (size < 4 || size > MAX_MESSAGE_BYTES || size + 1 > unit.length - at) {
+            throw dbError({ kind: "protocol" }, "invalid message length");
+        }
+        wireMessage(unit[at], unit.slice(at + 5, at + size + 1));
+        at += size + 1;
+    }
+    return true;
+}
+export function saslInitial(body: bytes): CString throws DbError {
+    const mechanism = wireText(body, 0);
+    if (body.length - mechanism.next < 4) {
+        throw dbError({ kind: "protocol" }, "truncated SASL initial response");
+    }
+    const size = signed(body.readU32BE(mechanism.next), 32);
+    if (size < 0 || size !== body.length - mechanism.next - 4) {
+        throw dbError({ kind: "protocol" }, "invalid SASL initial response length");
+    }
+    return mechanism;
+}
+/** The statements of SQL, from PARSED when a client of this loop parsed the same text before: a driver's unnamed
+ * statement (Parse, Bind, Execute in each unit) sends one text again and again, and parsing it took a third of the
+ * engine's loop under TE /updates (2026-10-16). PARSED keeps at most PARSED_TEXTS texts,
+ * each of at most CACHED_TEXT_BYTES. */
+export function parsedText(
+    parsed: Ref<Map<string, Vec<Statement>>>, sql: string, dialect: string
+): Vec<Statement> throws string {
+    // The dialect is part of the key: it decides how quoted names are spelled (foldQuoted).
+    const key = `${dialect}\n${sql}`;
+    const found = Memory.load(parsed).get(key);
+    if (found !== undefined) { return found; }
+    const statements = parse(foldQuoted(sql, dialect)); const kept = statements;
+    if (key.length > CACHED_TEXT_BYTES) { return statements; }
+    Memory.update<Map<string, Vec<Statement>>, bool>(parsed, (m: mut Map<string, Vec<Statement>>): bool => {
+        if (m.size() >= PARSED_TEXTS) { m = new Map<string, Vec<Statement>>(); }
+        m.set(key, kept);
+        return true;
+    });
+    return statements;
+}
+const PARSED_TEXTS: i64 = 64;
+export function parseMessage(
+    prepared: mut Map<string, Prepared>,
+    parsed: Ref<Map<string, Vec<Statement>>>,
+    dialect: string,
+    body: bytes,
+    out: mut bytes
+): bool throws DbError {
+    const fields = parseFields(body); let stmts: Vec<Statement>= [];
+    try { const x = parsedText(parsed, fields.sql, dialect); stmts = x; } catch (m) { throw syntaxError(m); }
+    if (stmts.length > 1) {
+        throw dbError({ kind: "syntax" }, "cannot insert multiple commands into a prepared statement");
+    }
+    if (fields.name !== "" && prepared.has(fields.name)) {
+        throw
+        dbError(
+            { kind: "sqlstate", state: SQLSTATE_DUPLICATE_PREPARED },
+            `prepared statement "${fields.name}" already exists`
+        )
+        ;
+    }
+    prepared.set(
+        fields.name,
+        {
+            sql: fields.sql,
+            // The $n of PREPARE name AS ... are its own parameters, not the Parse message's.
+            params: stmts.length === 1 && stmts[0].op === "prepare" ? 0 : paramCount(fields.sql),
+            statements: stmts,
+            types: fields.types,
+            columns: [],
+            told: false,
+            declared: [],
+            dialect: ""
+        }
+    );
+    writeMessage(out, PARSE_COMPLETE, b""); return true;
+}
+export type BoundPortal = {name: string; portal: Portal;};
+export function bindPortalValue(statements: Map<string, Prepared>, body: bytes): BoundPortal throws DbError {
+    const fields = bindFields(body);
+    let prepared: Prepared = {
+        sql: "", params: 0, statements: [], types: [], columns: [], told: false, declared: [], dialect: ""
+    };
+    const p = statements.get(fields.statement);
+    if (p !== undefined) { prepared = p; } else {
+        throw
+        dbError({ kind: "missing_statement" }, `prepared statement "${fields.statement}" does not exist`)
+        ;
+    }
+    if (fields.params.length !== prepared.params) {
+        throw dbError({ kind: "protocol" }, "Bind parameter count does not match statement");
+    }
+    let params: Vec<Value>= [];
+    for (const i of range(0, fields.params.length)) {
+        const parameter = fields.params[i];
+        const data2 = parameter.data;
+        if (data2 === undefined) { params.push({ kind: "null" }); } else {
+            let oid: i64 = 0;
+            if (i < prepared.types.length) { oid = prepared.types[i]; }
+            params.push(paramValue(data2, parameter.format, oid));
+        }
+    }
+    return
+    {
+        name: fields.portal,
+        portal: {
+            statement: fields.statement,
+            prepared: prepared,
+            params: params,
+            formats: fields.formats,
+            ran: false,
+            result: {columns: [], types: [], rows: [], affected: 0, declared: [] },
+            tag: "",
+            sent: 0,
+            retained: undefined,
+            resultOwner: undefined,
+            read: undefined,
+            explicit: false
+        }
+    }
+    ;
+}
+export function bindMessage(
+    statements: Map<string, Prepared>, portals: mut Map<string, Portal>, body: bytes, out: mut bytes
+): bool throws DbError {
+    const bound = bindPortalValue(statements, body);
+    portals.set(bound.name, bound.portal);
+    writeMessage(out, BIND_COMPLETE, b"");
+    return true;
+}
+/** Format a binary PG interval (16 bytes: int64 microseconds, int32 days, int32 months) as text. */
+function binaryInterval(data: bytes): Option<string> {
+    if (data.length !== 16) { return undefined; }
+    const us = signed(data.readU64BE(0), 64);
+    const days = signed(u64(data.readU32BE(8)), 32);
+    const months = signed(u64(data.readU32BE(12)), 32);
+    let parts: Vec<string> = [];
+    if (months !== 0) {
+        const y = months / 12; const m = months % 12;
+        if (y !== 0) { parts.push(`${y} mons`); }
+        if (m !== 0 && y === 0) { parts.push(`${m} mons`); }
+        else if (m !== 0) { parts[parts.length - 1] = `${months} mons`; }
+    }
+    if (days !== 0) { parts.push(`${days} days`); }
+    if (us !== 0 || parts.length === 0) {
+        let sign = ""; let a = us;
+        if (a < 0) { sign = "-"; a = 0 - a; }
+        const totalSec = a / 1000000; const remUs = a % 1000000;
+        const hh = totalSec / 3600; const mm = (totalSec % 3600) / 60; const ss = totalSec % 60;
+        const hStr = hh < 10 ? `0${hh}` : `${hh}`;
+        const mStr = mm < 10 ? `0${mm}` : `${mm}`;
+        const sStr = ss < 10 ? `0${ss}` : `${ss}`;
+        if (remUs === 0) { parts.push(`${sign}${hStr}:${mStr}:${sStr}`); }
+        else {
+            let f = `${1000000 + remUs}`.byteSlice(1, 7);
+            while (f.endsWith("0") && f.byteLength > 1) { f = f.byteSlice(0, f.byteLength - 1); }
+            parts.push(`${sign}${hStr}:${mStr}:${sStr}.${f}`);
+        }
+    }
+    return parts.join(" ");
+}
+/** Format a binary PG timetz (12 bytes: int64 microseconds since midnight, int32 tz offset seconds west of UTC) as text. */
+function binaryTimetz(data: bytes): Option<string> {
+    if (data.length !== 12) { return undefined; }
+    const us = signed(data.readU64BE(0), 64);
+    const west = signed(u64(data.readU32BE(8)), 32);
+    if (us < 0 || us > 86400000000) { return undefined; }
+    const totalSec = us / 1000000; const remUs = us % 1000000;
+    const hh = totalSec / 3600; const mm = (totalSec % 3600) / 60; const ss = totalSec % 60;
+    const hStr = hh < 10 ? `0${hh}` : `${hh}`;
+    const mStr = mm < 10 ? `0${mm}` : `${mm}`;
+    const sStr = ss < 10 ? `0${ss}` : `${ss}`;
+    let t = `${hStr}:${mStr}:${sStr}`;
+    if (remUs !== 0) {
+        let f = `${1000000 + remUs}`.byteSlice(1, 7);
+        while (f.endsWith("0") && f.byteLength > 1) { f = f.byteSlice(0, f.byteLength - 1); }
+        t += `.${f}`;
+    }
+    const east = 0 - west;
+    const tzSign = east < 0 ? "-" : "+";
+    const absEast = east < 0 ? 0 - east : east;
+    const tzH = absEast / 3600; const tzM = (absEast % 3600) / 60; const tzS = absEast % 60;
+    const zh = tzH < 10 ? `0${tzH}` : `${tzH}`;
+    const zm = tzM < 10 ? `0${tzM}` : `${tzM}`;
+    if (tzS === 0) { return `${t}${tzSign}${zh}:${zm}`; }
+    const zs = tzS < 10 ? `0${tzS}` : `${tzS}`;
+    return `${t}${tzSign}${zh}:${zm}:${zs}`;
+}
+/** Format a binary PG inet/cidr (4-byte header: family, bits, is_cidr, nb + 4 or 16 addr bytes) as text. */
+function binaryInet(data: bytes): Option<string> {
+    if (data.length < 4) { return undefined; }
+    const fam = i64(data[0]); const bits = i64(data[1]); const isCidr = data[2] !== 0u; const nb = i64(data[3]);
+    if (data.length !== 4 + nb) { return undefined; }
+    if (fam === 2 && nb === 4 && bits <= 32) {
+        const addr = `${i64(data[4])}.${i64(data[5])}.${i64(data[6])}.${i64(data[7])}`;
+        return (isCidr || bits !== 32) ? `${addr}/${bits}` : addr;
+    }
+    if (fam === 3 && nb === 16 && bits <= 128) {
+        let groups: Vec<string> = [];
+        for (const k of range(0, 8)) {
+            const w = data.readU16BE(4 + k * 2);
+            const hex = "0123456789abcdef";
+            let g = "";
+            for (const s of [12u, 8u, 4u, 0u]) {
+                const nib = i64((u64(w) >> s) & 15u);
+                if (g.byteLength > 0 || nib !== 0 || s === 0u) { g += hex.byteSlice(nib, nib + 1); }
+            }
+            groups.push(g);
+        }
+        const addr = groups.join(":");
+        return (isCidr || bits !== 128) ? `${addr}/${bits}` : addr;
+    }
+    return undefined;
+}
+/** Quote a single PG array element in text form when needed. */
+function pgArrayElemText(v: Value): string {
+    if (v.kind === "null") { return "NULL"; }
+    if (v.kind === "int") { return `${v.v}`; }
+    if (v.kind === "float") { return `${v.v}`; }
+    if (v.kind === "boolean") { return v.v ? "t" : "f"; }
+    const s = v.kind === "text" ? v.v : render(v, "", dialectOf("postgres")) ?? "";
+    if (s === "" || s.toUpperCase() === "NULL" || s.includes(",") || s.includes("{") || s.includes("}") || s.includes("\"") || s.includes("\\") || s.includes(" ")) {
+        return `"${s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`;
+    }
+    return s;
+}
+/** Decode a PG binary array (ndim, has_null, elem_oid, dim/lbound pairs, then length-prefixed binary elements). */
+function binaryArray(data: bytes): Option<string> throws DbError {
+    if (data.length < 12) { return undefined; }
+    const ndim = signed(u64(data.readU32BE(0)), 32);
+    const elemOid = signed(u64(data.readU32BE(8)), 32);
+    if (ndim < 0 || ndim > 6) { return undefined; }
+    if (ndim === 0) { return data.length === 12 ? "{}" : undefined; }
+    if (data.length < 12 + ndim * 8) { return undefined; }
+    let dims: Vec<i64> = []; let total: i64 = 1;
+    for (const d of range(0, ndim)) {
+        const sz = signed(u64(data.readU32BE(12 + d * 8)), 32);
+        if (sz < 0 || sz > 1000000) { return undefined; }
+        dims.push(sz);
+        if (sz > 0 && total > 1000000 / sz) { return undefined; }
+        total *= sz;
+    }
+    let at = 12 + ndim * 8;
+    let elems: Vec<string> = [];
+    for (const _i of range(0, total)) {
+        if (at + 4 > data.length) { return undefined; }
+        const len = signed(u64(data.readU32BE(at)), 32); at += 4;
+        if (len === -1) { elems.push("NULL"); continue; }
+        if (len < 0 || at + len > data.length) { return undefined; }
+        const v = paramValue(data.slice(at, at + len), 1, elemOid);
+        elems.push(pgArrayElemText(v));
+        at += len;
+    }
+    if (at !== data.length) { return undefined; }
+    if (ndim === 1) { return `{${elems.join(",")}}`; }
+    // Multi-dimensional formatting via recursive group folding.
+    let cur = elems;
+    for (let d = ndim - 1; d >= 0; d -= 1) {
+        const stride = dims[d];
+        let next: Vec<string> = [];
+        let pos: i64 = 0;
+        while (pos < cur.length) {
+            next.push(`{${cur.slice(pos, pos + stride).join(",")}}`);
+            pos += stride;
+        }
+        cur = next;
+    }
+    return cur.length === 1 ? cur[0] : "{}";
+}
+const JSON_OID_PARAM: i64 = 114;
+const INTERVAL_OID_PARAM: i64 = 1186;
+const TIMETZ_OID_PARAM: i64 = 1266;
+/** Standard PostgreSQL array OIDs supported in binary parameter decoding. */
+function isBinaryArrayOid(oid: i64): bool {
+    return oid === 1000 || oid === 1001 || oid === 1005 || oid === 1007 || oid === 1009
+        || oid === 1014 || oid === 1015 || oid === 1016 || oid === 1021 || oid === 1022
+        || oid === 1028 || oid === 1115 || oid === 1182 || oid === 1183 || oid === 1185
+        || oid === 1187 || oid === 1231 || oid === 1270 || oid === 2951 || oid === 199 || oid === 3807;
+}
+/** A parameter as the client sent it: text stays text (comparison and assignment convert it
+ * to the column's type), binary is read by the type the client named. */
+export function paramValue(data: bytes, format: i64, oid: i64): Value throws DbError {
+    if (format === 0) {
+        if (oid === BYTEA_OID) {
+            return byteaValue(string(data));
+        }
+        return { kind: "text", v: string(data) };
+    }
+    if (oid === BYTEA_OID) { return { kind: "blob", v: data }; }
+    if (oid === BOOL_OID && data.length === 1) { return { kind: "boolean", v: data[0] !== 0u }; }
+    if (oid === INT2_OID && data.length === 2) { return { kind: "int", v: signed(data.readU16BE(0), 16) }; }
+    if (oid === INT4_OID && data.length === 4) { return { kind: "int", v: signed(data.readU32BE(0), 32) }; }
+    if (oid === OID_OID && data.length === 4) { return { kind: "int", v: i64(data.readU32BE(0)) }; }
+    if (oid === INT8_OID && data.length === 8) { return { kind: "int", v: signed(data.readU64BE(0), 64) }; }
+    if (oid === FLOAT4_OID && data.length === 4) { return { kind: "float", v: data.readF32BE(0) }; }
+    if (oid === FLOAT8_OID && data.length === 8) { return { kind: "float", v: data.readF64BE(0) }; }
+    if (oid === DATE_OID || oid === TIME_OID || oid === TIMESTAMP_OID || oid === TIMESTAMPTZ_OID) {
+        const unit = oid === DATE_OID ? DATE : (
+            oid === TIME_OID ? TIME : (oid === TIMESTAMPTZ_OID ? TIMESTAMPTZ : TIMESTAMP)
+        );
+        return binaryField(
+            binaryKind({ kind: "temporal", unit }, ""), data, 0, data.length
+        ).mapErr(message => dbError({ kind: "invalid" }, message));
+    }
+    if (oid === UUID_OID) {
+        return binaryField(
+            binaryKind({ kind: "text" }, "UUID"), data, 0, data.length
+        ).mapErr(message => dbError({ kind: "invalid" }, message));
+    }
+    if (oid === NUMERIC_OID) {
+        return binaryField(
+            binaryKind({ kind: "decimal", scale: 0 }, ""), data, 0, data.length
+        ).mapErr(message => dbError({ kind: "invalid" }, message));
+    }
+    if (oid === JSONB_OID || oid === JSONPATH_OID) {
+        return binaryField(
+            binaryKind({ kind: "text" }, "JSONB"), data, 0, data.length
+        ).mapErr(message => dbError({ kind: "invalid" }, message));
+    }
+    if (oid === JSON_OID_PARAM) { return { kind: "text", v: string(data) }; }
+    if (oid === INTERVAL_OID_PARAM) {
+        const iv = binaryInterval(data);
+        if (iv !== undefined) { return { kind: "text", v: iv }; }
+        throw dbError({ kind: "invalid" }, `invalid binary interval of ${data.length} bytes`);
+    }
+    if (oid === TIMETZ_OID_PARAM) {
+        const tz = binaryTimetz(data);
+        if (tz !== undefined) { return { kind: "text", v: tz }; }
+        throw dbError({ kind: "invalid" }, `invalid binary timetz of ${data.length} bytes`);
+    }
+    if (oid === INET_OID || oid === CIDR_OID) {
+        const ip = binaryInet(data);
+        if (ip !== undefined) { return { kind: "text", v: ip }; }
+        throw dbError({ kind: "invalid" }, `invalid binary inet/cidr of ${data.length} bytes`);
+    }
+    if (isBinaryArrayOid(oid)) {
+        const arr = binaryArray(data);
+        if (arr !== undefined) { return { kind: "text", v: arr }; }
+        throw dbError({ kind: "invalid" }, `invalid binary array of type ${oid}`);
+    }
+    if (oid === TEXT_OID || oid === VARCHAR_OID || oid === BPCHAR_OID || oid === 0) {
+        return { kind: "text", v: string(data) };
+    }
+    throw dbError({ kind: "invalid" }, `binary parameter of type ${oid} is not supported`);
+}
+
+export function parameter(out: mut bytes, name: string, value: string): void {
+    let b = b"";
+    writeCString(b, name);
+    writeCString(b, value);
+    writeMessage(out, PARAMETER_STATUS, b);
+}
+export function readyFor(out: mut bytes, st: string): void { writeMessage(out, READY_FOR_QUERY, utf8(st)); }
+export function status(c: Conn): string {
+    if (!c.explicit) { return STATUS_IDLE; }
+    if (c.aborted) { return STATUS_FAILED; }
+    return STATUS_TRANSACTION;
+}
+
+/** The type each column goes out as. */
+export function oidOf(t: Type): i64 {
+    switch (t.kind) {
+        case "int": { return INT8_OID; }
+        case "float": { return FLOAT8_OID; }
+        case "boolean": { return BOOL_OID; }
+        case "text": { return TEXT_OID; }
+        case "vector": { return TEXT_OID; }
+        case "decimal": { return NUMERIC_OID; }
+        case "blob": { return BYTEA_OID; }
+        case "temporal": { const u = t.unit;
+            if (u === DATE) { return DATE_OID; }
+            if (u === TIME) { return TIME_OID; }
+            if (isTz(u)) { return TIMESTAMPTZ_OID; }
+            return TIMESTAMP_OID;
+        }
+    }
+}
+function sizeOf(oid: i64): i64 {
+    if (oid === INT4_OID || oid === OID_OID) { return 4; }
+    if (oid === INT2_OID) { return 2; }
+    if (
+        oid === INT8_OID || oid === FLOAT8_OID || oid === TIMESTAMP_OID || oid === TIMESTAMPTZ_OID || oid === TIME_OID
+    ) {
+        return 8;
+    }
+    if (oid === DATE_OID || oid === FLOAT4_OID) { return 4; }
+    if (oid === UUID_OID) { return 16; }
+    if (oid === BOOL_OID) { return 1; }
+    return -1;
+}
+function formatAt(formats: Vec<i64>, i: i64): i64 {
+    if (formats.length === 1) { return formats[0]; }
+    if (i < formats.length) { return formats[i]; }
+    return 0;
+}
+
+const INET_OID: i64 = 869; const CIDR_OID: i64 = 650;
+const UUID_OID: i64 = 2950; const OID_OID: i64 = 26; const JSONB_OID: i64 = 3802; const JSONPATH_OID: i64 = 4072;
+/** Whether values of `oid` travel as their text here even in binary format: a binary result column of such a type
+ * is described as text, so a client decodes what it gets. */
+function textOnly(oid: i64): bool {
+    return oid === MONEY_OID
+        || oid === 1266
+        || oid === 1270
+        || oid === 28
+        || oid === 5069
+        || oid === 2970
+        || oid === 5038
+        || oid === 3220
+        || oid === 142
+        || oid === 143
+        || oid === 2249
+        || oid === 2287
+        || oid === 27
+        || oid === 1560
+        || oid === 1562
+        || oid === 3614
+        || oid === 3615
+        || oid === 2205
+        || oid === 2206
+        || oid === 4089
+        || oid === 4096
+        || (oid >= 1000 && oid <= 1028)
+        || oid === 1115
+        || oid === 1182
+        || oid === 1185
+        || oid === 1187
+        || oid === 1231
+        || oid === 2951
+        || oid === 199
+        || oid === 3807
+        || (oid >= 3904 && oid <= 3926)
+        || oid === 4451
+        || (oid >= 4532 && oid <= 4536);
+}
+/** The type OID of result column `i`: an integer column is int2, int4 or int8 by its declared type,
+ * as PostgreSQL describes it; a text column of a numeric declared type is that type. */
+export function columnOid(rows: Rows, i: i64): i64 {
+    if (i >= rows.types.length) { return TEXT_OID; }
+    if (i < rows.declared.length && isMoney(rows.declared[i])) { return MONEY_OID; }
+    const oid = oidOf(rows.types[i]);
+    if (oid === TEXT_OID && i < rows.declared.length) {
+        const d = declaredOid(rows.declared[i]);
+        if (d > 0) { return d; }
+        return oid;
+    }
+    if (oid === FLOAT8_OID && i < rows.declared.length) {
+        const u = rows.declared[i].toUpperCase();
+        if (u === "REAL" || u === "FLOAT4") { return FLOAT4_OID; }
+    }
+    // avg of numerics is numeric (bind.vok aggDeclared), though planned as double.
+    if (oid === FLOAT8_OID && i < rows.declared.length && rows.declared[i] === "NUMERIC") { return NUMERIC_OID; }
+    if (oid !== INT8_OID || i >= rows.declared.length) { return oid; }
+    if (rows.declared[i].toUpperCase() === "OID") { return OID_OID; }
+    // sum of bigints is numeric (bind.vok aggDeclared), though planned as an integer; dataRow writes it as one.
+    if (rows.declared[i] === "NUMERIC") { return NUMERIC_OID; }
+    const width = pgIntBytes(rows.declared[i]);
+    if (width === 4) { return INT4_OID; }
+    if (width === 2) { return INT2_OID; }
+    return oid;
+}
+/** The typmod of result column `i`: what its declared type carries or -1. */
+function typmodAt(rows: Rows, i: i64): i64 {
+    if (i >= rows.declared.length || rows.declared[i] === "") { return -1; }
+    return declaredMod(rows.declared[i]);
+}
+export function rowDescription(out: mut bytes, rows: Rows, formats: Vec<i64>): void {
+    let b = b"";
+    writeU16BE(b, unsigned(rows.columns.length, 16));
+    for (const i of range(0, rows.columns.length)) {
+        writeCString(b, rows.columns[i]);
+        writeU32BE(b, 0u); writeU16BE(b, 0u);
+        let oid = columnOid(rows, i); if (formatAt(formats, i) === 1 && textOnly(oid)) { oid = TEXT_OID; }
+        writeU32BE(b, unsigned(oid, 32));
+        writeU16BE(b, unsigned(sizeOf(oid), 16));
+        writeU32BE(b, unsigned(typmodAt(rows, i), 32));
+        writeU16BE(b, unsigned(formatAt(formats, i), 16));
+    }
+    writeMessage(out, ROW_DESCRIPTION, b);
+}
+
+/** A decimal in NUMERIC's binary form: base-10000 digit groups with their weight, sign and scale. */
+function writeNumeric(out: mut bytes, d: Dec): void {
+    const s = decScale(d);
+    const coefficient = decShift(d, 0); let t = decText(coefficient); let neg = false;
+    if (t.startsWith("-")) { neg = true; t = t.byteSlice(1, t.byteLength); }
+    if (t.byteLength <= s) { t = t.padStart(s + 1, "0"); }
+    let whole = t.byteSlice(0, t.byteLength - s); let frac = t.byteSlice(t.byteLength - s, t.byteLength);
+    while (whole.byteLength % NUMERIC_GROUP_DIGITS !== 0) { whole = `0${whole}`; }
+    while (frac.byteLength % NUMERIC_GROUP_DIGITS !== 0) { frac = `${frac}0`; }
+    const all = whole + frac;
+    let groups: Vec<i64> = [];
+    for (const i of range(0, all.byteLength / NUMERIC_GROUP_DIGITS)) {
+        let g: i64 = 0;
+        for (
+            const ch of utf8(all.byteSlice(i * NUMERIC_GROUP_DIGITS, i * NUMERIC_GROUP_DIGITS + NUMERIC_GROUP_DIGITS))
+        ) {
+            g = g * 10 + (i64(ch) - 48);
+        }
+        groups.push(g);
+    }
+    let weight = whole.byteLength / NUMERIC_GROUP_DIGITS - 1;
+    let first: i64 = 0; while (first < groups.length && groups[first] === 0) { first += 1; weight -= 1; }
+    let last = groups.length; while (last > first && groups[last - 1] === 0) { last -= 1; }
+    if (first === last) { weight = 0; neg = false; }
+    writeU16BE(out, unsigned(last - first, 16));
+    writeU16BE(out, unsigned(weight, 16));
+    if (neg) { writeU16BE(out, NUMERIC_NEGATIVE); } else { writeU16BE(out, 0u); }
+    writeU16BE(out, unsigned(s, 16));
+    for (const i of range(first, last)) { writeU16BE(out, unsigned(groups[i], 16)); }
+}
+/** The characters a char(n) result pads its text to, 0 for other types. */
+function bpcharWidth(declared: string): i64 {
+    const d = declared.toUpperCase().trim();
+    if (
+        d === "CHAR"
+            || d === "CHARACTER"
+            || d.startsWith("CHAR(")
+            || d.startsWith("CHARACTER(")
+            || d.startsWith("BPCHAR(")
+            || d.startsWith("NCHAR(")
+    ) {
+        return charLimit(d);
+    }
+    return 0;
+}
+/** What dataRow needs of a result column's declared type, read from its text once a result (columnWires): read once a
+ * cell, TPC-H Q16's 18k rows spent a third of their delivery in toUpperCase, prefix tests and oid lookups. */
+export type ColumnWire = {
+    /** The declared type, which render reads for a float (its scale or width) and a geometry's text. */
+    declared: string;
+    /** A geometric type: render rewrites its text's numbers. */
+    geo: bool;
+    /** Its oid (declaredOid), 0 for none. */
+    oid: i64;
+    /** The bytes of a binary integer (pgIntBytes). */
+    intBytes: i64;
+    /** char(n): the characters text pads to, 0 for none; `each` for the elements of a char(n)[] array. */
+    pad: i64;
+    each: i64;
+    money: bool;
+};
+/** The ColumnWire of each declared type. */
+export function columnWires(declared: Vec<string>): Vec<ColumnWire> {
+    let out: Vec<ColumnWire> = [];
+    for (const d of declared) {
+        out.push({
+            declared: d, geo: geoKindOf(d) !== "", oid: declaredOid(d), intBytes: pgIntBytes(d), pad: bpcharWidth(d),
+            each: isArrayType(d) ? bpcharWidth(arrayElementType(d)) : 0, money: isMoney(d)
+        });
+    }
+    return out;
+}
+/** A row in the protocol's text or binary format; `wire` is PostgreSQL's dialect whatever the
+ * session's, as its drivers parse what they read. `cols` describe its columns (columnWires); a column past them has
+ * no declared type. */
+export function dataRow(
+    out: mut bytes, row: Vec<Value>, formats: Vec<i64>, cols: Vec<ColumnWire>, wire: Dialect
+): void {
+    let b = b"";
+    writeU16BE(b, unsigned(row.length, 16));
+    for (const i of range(0, row.length)) {
+        const v = row[i];
+        if (formatAt(formats, i) === 1) {
+            switch (v.kind) {
+                case "null": { writeU32BE(b, 0xffffffffu); continue; }
+                case "int": { const x = v.v;
+                    if (i < cols.length) {
+                        const d = cols[i].oid;
+                        if (d === NUMERIC_OID) {
+                            let n = b"";
+                            writeNumeric(n, decOf(x, 0));
+                            writeU32BE(b, unsigned(n.length, 32));
+                            b += n;
+                            continue;
+                        }
+                        if (d === FLOAT8_OID) { writeU32BE(b, 8u); writeF64BE(b, f64(x)); continue; }
+                        if (d === FLOAT4_OID) { writeU32BE(b, 4u); writeF32BE(b, f64(x)); continue; }
+                    }
+                    // Rows written before integer widths were checked can exceed theirs; they keep 8 bytes.
+                    let width: i64 = 8; if (i < cols.length) { width = cols[i].intBytes; }
+                    if (width < 8 && !fitsInt(x, width)) { width = 8; }
+                    if (width === 4) { writeU32BE(b, 4u); writeU32BE(b, unsigned(x, 32)); continue; }
+                    if (width === 2) { writeU32BE(b, 2u); writeU16BE(b, unsigned(x, 16)); continue; }
+                    writeU32BE(b, 8u); writeU64BE(b, unsigned(x, 64)); continue;
+                }
+                case "float": {
+                    const x = v.v; // A float in a column described as numeric goes out as the numeric it is.
+                    if (i < cols.length && cols[i].oid === NUMERIC_OID) {
+                        const d2 = decOfFloat(x, -1);
+                        if (d2 !== undefined) {
+                            let n = b"";
+                            writeNumeric(n, d2);
+                            writeU32BE(b, unsigned(n.length, 32));
+                            b += n;
+                            continue;
+                        }
+                    }
+                    if (i < cols.length && cols[i].oid === FLOAT4_OID) {
+                        writeU32BE(b, 4u);
+                        writeF32BE(b, x);
+                        continue;
+                    }
+                    writeU32BE(b, 8u);
+                    writeF64BE(b, x);
+                    continue;
+                }
+                case "boolean": {
+                    const x = v.v;
+                    writeU32BE(b, 1u);
+                    if (x) { b.push(1u); } else { b.push(0u); }
+                    continue;
+                }
+                case "decimal": {
+                    const d = v.d; // A decimal in a column described as a float goes out as the float it is.
+                    if (i < cols.length) {
+                        const o = cols[i].oid;
+                        if (o === FLOAT8_OID) { writeU32BE(b, 8u); writeF64BE(b, decFloat(d)); continue; }
+                        if (o === FLOAT4_OID) { writeU32BE(b, 4u); writeF32BE(b, decFloat(d)); continue; }
+                    }
+                    let n = b""; writeNumeric(n, d); writeU32BE(b, unsigned(n.length, 32)); b += n; continue; }
+                // PostgreSQL's epoch is 2000-01-01: a date counts days from it, a timestamp microseconds.
+                case "blob": {
+                    const blobValue = v.v;
+                    writeU32BE(b, unsigned(blobValue.length, 32));
+                    b += blobValue;
+                    continue;
+                }
+                case "temporal": { const x = v.v; const u = v.unit;
+                    if (u === DATE) { writeU32BE(b, 4u); writeU32BE(b, unsigned(x - EPOCH_DAYS, 32)); continue; }
+                    if (u === TIME) { writeU32BE(b, 8u); writeU64BE(b, unsigned(x, 64)); continue; }
+                    writeU32BE(b, 8u); writeU64BE(b, unsigned(x - EPOCH_MICROSECONDS, 64)); continue;
+                }
+                case "text": { const x = v.v;
+                    // An interval: microseconds, days and months.
+                    if (isInterval(x)) {
+                        const p = intervalParts(x);
+                        writeU32BE(b, 16u);
+                        writeU64BE(b, unsigned(p[2], 64));
+                        writeU32BE(b, unsigned(p[1], 32));
+                        writeU32BE(b, unsigned(p[0], 32));
+                        continue;
+                    }
+                    if (i < cols.length) {
+                        const d = cols[i].oid;
+                        if (d === INET_OID || d === CIDR_OID) {
+                            const raw2 = inetBinary(x, d === CIDR_OID);
+                            if (raw2 !== undefined) { writeU32BE(b, unsigned(raw2.length, 32)); b += raw2; continue; }
+                        }
+                        if (d === UUID_OID) {
+                            const hex = x.replaceAll("-", "");
+                            const raw3 = hexDecode(hex);
+                            if (raw3 !== undefined) {
+                                if (raw3.length === 16) { writeU32BE(b, 16u); b += raw3; continue; }
+                            }
+                        }
+                        if (d === BYTEA_OID && x.startsWith("\\x")) {
+                            const raw4 = hexDecode(x.byteSlice(2, x.byteLength));
+                            if (raw4 !== undefined) { writeU32BE(b, unsigned(raw4.length, 32)); b += raw4; continue; }
+                        }
+                        if (d === OID_OID) {
+                            const matched = parseI64(x).option();
+                            if (matched !== undefined) {
+                                const n = matched;
+                                writeU32BE(b, 4u);
+                                writeU32BE(b, unsigned(n, 32));
+                                continue;
+                            }
+                        }
+                        if (d === JSONB_OID || d === JSONPATH_OID) {
+                            const data = utf8(x);
+                            writeU32BE(b, unsigned(data.length + 1, 32));
+                            b.push(1u);
+                            b += data;
+                            continue;
+                        }
+                    } break; }
+                case "vector": { break; }
+            }
+        }
+        // char(n) text goes out padded with spaces to n characters, as PostgreSQL stores it.
+        if (v.kind === "text" && i < cols.length) {
+            const width = cols[i].pad;
+            // A char(n)[] array pads each element.
+            const each = cols[i].each;
+            if (each > 0) {
+                const d = utf8(paddedArray(v, each, wire).show());
+                writeU32BE(b, unsigned(d.length, 32));
+                b += d;
+                continue;
+            }
+            if (width > 0) {
+                const shown = v.show();
+                let d = utf8(shown);
+                for (const pad of range(characters(shown), width)) { d.push(32u); }
+                writeU32BE(b, unsigned(d.length, 32));
+                b += d;
+                continue;
+            }
+        }
+        if (i < cols.length && cols[i].money) {
+            const t2 = moneyText(v);
+            if (t2 !== undefined) {
+                const d = utf8(t2);
+                writeU32BE(b, unsigned(d.length, 32));
+                b += d;
+            } else {
+                writeU32BE(b, 0xffffffffu);
+            }
+            continue;
+        }
+        // A real prints as float4out writes it; a geometric value with extra_float_digits (types.vok render).
+        let shown = ""; if (i < cols.length && (v.kind === "float" || (v.kind === "text" && cols[i].geo))) { shown = cols[i].declared; }
+        const t3 = render(v, shown, wire);
+        if (t3 !== undefined) {
+            const d = utf8(t3);
+            writeU32BE(b, unsigned(d.length, 32));
+            b += d;
+        } else {
+            writeU32BE(b, 0xffffffffu);
+        }
+    }
+    writeMessage(out, DATA_ROW, b);
+}
+
+/** Text/UTF-8 and growing row/frame buffers coexist; binary values skip text rendering.
+ * Bounds come from the renderer and selected wire encoder before either allocates. */
+const ROW_RENDER_OVERLAP: i64 = 8;
+const ROW_BINARY_OVERLAP: i64 = 4;
+const ROW_FIELD_WORK_BYTES: i64 = 128;
+const NUMERIC_BINARY_WORK_BYTES: i64 = 2048; // Fixed buffers; each digit adds NUMERIC_DIGIT_WORK_BYTES.
+const NUMERIC_DIGIT_WORK_BYTES: i64 = 8; // The decimal strings a digit passes through and its share of a base-10000 slot.
+function fieldWorkBytes(value: Value, binary: bool, wire: Dialect, limit: i64): Option<i64> {
+    if (binary) { let size: i64 | undefined = undefined; let scratch: i64 = 0; switch (value.kind) {
+        case "null": { size = 0; break; }
+        case "int": { size = 8; break; }
+        case "float": { size = 8; break; }
+        case "boolean": { size = 1; break; }
+        case "blob": { const data = value.v; size = data.length; break; }
+        case "temporal": { const unit = value.unit; size = 8; if (unit === DATE) { size = 4; } break; }
+        case "decimal": { const d = value.d;
+            if (decScale(d) < 0 || decScale(d) > DEC_MAX_SCALE) { return undefined; }
+            // The head, then a base-10000 slot for each four digits of the integer part and of the fraction.
+            const digits = precisionOf(d) + decScale(d);
+            size = 8 + 2 * (digits / NUMERIC_GROUP_DIGITS + 3);
+            scratch = NUMERIC_BINARY_WORK_BYTES + NUMERIC_DIGIT_WORK_BYTES * digits; break;
+        }
+        case "text": { break; } case "vector": { break; }
+    } if (size !== undefined) {
+        if (scratch > limit || size > (limit - scratch) / ROW_BINARY_OVERLAP) { return undefined; }
+        return scratch + size * ROW_BINARY_OVERLAP;
+    }}
+    const size = renderWorkBytes(value, "", wire, limit / ROW_RENDER_OVERLAP);
+    if (size === undefined) { return undefined; }
+    return size * ROW_RENDER_OVERLAP;
+}
+export function dataRowWorkBytes(row: Vec<Value>, formats: Vec<i64>, wire: Dialect, limit: i64): i64 throws DbError {
+    if (limit<ROW_FIELD_WORK_BYTES) {
+        throw dbError({ kind: "limit" }, "PostgreSQL row exceeds its transport work credit");
+    }
+    let bytes = ROW_FIELD_WORK_BYTES;
+    for (const at of range(0, row.length)) {
+        if (bytes > limit - ROW_FIELD_WORK_BYTES) {
+            throw dbError({ kind: "limit" }, "PostgreSQL row exceeds its transport work credit");
+        }
+        const size = fieldWorkBytes(row[at], formatAt(formats, at) === 1, wire, limit - bytes - ROW_FIELD_WORK_BYTES);
+        if (size === undefined) {
+            throw dbError({ kind: "limit" }, "PostgreSQL row exceeds its transport work credit");
+        }
+        bytes += ROW_FIELD_WORK_BYTES + size;
+    } return bytes;
+}
+export function rowDescriptionWorkBytes(rows: Rows, limit: i64): i64 throws DbError {
+    if (limit<ROW_FIELD_WORK_BYTES) {
+        throw dbError({ kind: "limit" }, "PostgreSQL header exceeds its transport work credit");
+    }
+    let bytes = ROW_FIELD_WORK_BYTES;
+    for (const column of rows.columns) {
+        if (
+            bytes > limit - ROW_FIELD_WORK_BYTES
+                || column.byteLength > (limit - bytes - ROW_FIELD_WORK_BYTES) / ROW_RENDER_OVERLAP
+        ) {
+            throw dbError({ kind: "limit" }, "PostgreSQL header exceeds its transport work credit");
+        }
+        bytes += ROW_FIELD_WORK_BYTES + column.byteLength * ROW_RENDER_OVERLAP;
+    }
+    return bytes;
+}
+
+export function returnsRows(st: Statement): bool {
+    if (st.op === "with_dml" || st.op === "with_function") { return returnsRows(st.inner[st.inner.length - 1]); }
+    return st.op === "select"
+        || st.op === "fetch"
+        || st.op === "explain"
+        || st.op === "show"
+        || st.op === "setval"
+        || st.op === "call"
+        || (st.op === "replication" && st.name !== "done")
+        || st.returning.length > 0;
+}
+
+/** The command tag PostgreSQL ends a statement with. */
+export function commandTag(st: Statement, rows: Rows, aborted: bool, count: i64): string {
+    const op = st.op;
+    if (op === "with_dml" || op === "with_function") {
+        return commandTag(st.inner[st.inner.length - 1], rows, aborted, count);
+    }
+    if (op === "select") { return `SELECT ${count}`; }
+    if (op === "setval") { return `SELECT ${count}`; }
+    if (op === "fetch") { return `FETCH ${count}`; }
+    // Statements that change nothing here answer as PostgreSQL does (CREATE EXTENSION, VACUUM).
+    if (op === "noop" && st.what !== "") { return st.what; }
+    if (op === "set" && st.what === "RESET") { return "RESET"; }
+    if (op === "set" && st.text.toLowerCase().startsWith("constraints ")) { return "SET CONSTRAINTS"; }
+    // CREATE TABLE AS ... WITH NO DATA answers CREATE TABLE AS; DROP MATERIALIZED VIEW keeps its kind.
+    if (op === "create_table" && st.asQuery && st.method === "no data") { return "CREATE TABLE AS"; }
+    if (op === "create_table" && st.asQuery) { return `SELECT ${rows.affected}`; }
+    if (op === "drop" && st.method === "materialized") { return "DROP MATERIALIZED VIEW"; }
+    if (op === "deallocate" && st.name === "") { return "DEALLOCATE ALL"; }
+    if (op === "create_view" && st.method === "materialized") { return `SELECT ${rows.affected}`; }
+    if (op === "create_view" && st.method === "materialized empty") { return "CREATE MATERIALIZED VIEW"; }
+    if (
+        (op === "create_table" || op === "alter" || (op === "drop" && st.what === "table")) && st.method === "foreign"
+    ) {
+        if (op === "create_table") { return "CREATE FOREIGN TABLE"; }
+        return `${op.toUpperCase()} FOREIGN TABLE`;
+    }
+    if (op === "two_phase") { return st.what === "prepare" ? "PREPARE TRANSACTION" : `${st.what.toUpperCase()} PREPARED`; }
+    if (op === "alter_view" && st.what !== "") { return st.what; }
+    if (op === "alter" && st.what.startsWith("ALTER ")) { return st.what; }
+    if (op === "catalog") { return `${st.action.toUpperCase()} ${st.what.toUpperCase()}`; }
+    if (op === "alter_routine") { return `ALTER ${st.what.toUpperCase()}`; }
+    if (op === "maintain") { if (st.name === "lock") { return "LOCK TABLE"; } return st.name.toUpperCase(); }
+    if (op === "move") { return `MOVE ${rows.affected}`; }
+    if (op === "insert" || op === "insert_all") { return `INSERT 0 ${rows.affected}`; }
+    if (op === "update") { return `UPDATE ${rows.affected}`; }
+    if (op === "delete") { return `DELETE ${rows.affected}`; }
+    if (op === "merge") { return `MERGE ${rows.affected}`; }
+    if (op === "truncate") { return "TRUNCATE TABLE"; }
+    if (op === "begin" && st.what !== "") { return st.what; }
+    if (op === "commit" && aborted) { return "ROLLBACK"; }
+    if (op === "rollback_to") { return "ROLLBACK"; }
+    if (op === "explain") { return "EXPLAIN"; }
+    if (op === "drop") { return `DROP ${st.what.toUpperCase()}`; }
+    // PostgreSQL 16 tags a role membership change GRANT ROLE and REVOKE ROLE.
+    if (st.alias === "alter group") { return "ALTER ROLE"; }
+    if ((op === "grant" || op === "revoke") && st.what === "role") { return `${op.toUpperCase()} ROLE`; }
+    if (op === "alter") { return "ALTER TABLE"; }
+    if (op === "create_routine") { return `CREATE ${st.what.toUpperCase()}`; }
+    let t = "";
+    for (const part of op.split("_")) { if (t !== "") { t += " "; } t += part.toUpperCase(); }
+    return t;
+}
+
+/** `$n` placeholders in `sql` outside quotes and comments: the highest n. */
+export function paramCount(sql: string): i64 {
+    let n: i64 = 0;
+    // Parse already validates a prepared statement. Reuse its lexical owner rather than
+    // a second scanner which mistakes block comments and dollar-quoted text for parameters.
+    try { const tokens = lex(sql); for (const token of tokens) {
+        if (token.kind !== PARAM || !token.text.startsWith("$")) { continue; }
+        const matched2 = parseI64(token.text.byteSlice(1, token.text.byteLength)).option();
+        if (matched2 !== undefined) { const k = matched2; if (k > n) { n = k; } }
+    } } catch { /* a text that does not lex: the parameters counted so far */ }
+    return n;
+}
+
+/** An ErrorResponse; in a dialect with oraErrors the message starts ORA-nnnnn: as Oracle's do,
+ * which applications parse for the error number, and in PostgreSQL's it is PostgreSQL's text (postgresMessage). */
+export function errorResponse(out: mut bytes, d: Dialect, err: DbError): void {
+    let b = b"";
+    b.push(SEVERITY_FIELD); writeCString(b, "ERROR"); b.push(SEVERITY_UNLOCALIZED_FIELD); writeCString(b, "ERROR");
+    b.push(SQLSTATE_FIELD); writeCString(b, sqlstate(err));
+    let m = err.message;
+    const shown = d.oraErrors ? oracleMessage(err) : d.name === "postgres" ? postgresMessage(err) : "";
+    if (shown !== "") { m = shown; }
+    b.push(MESSAGE_FIELD); writeCString(b, m);
+    const detail = errorDetail(err); if (detail !== "") { b.push(68u); writeCString(b, detail); }
+    const hint = errorHint(err); if (hint !== "") { b.push(72u); writeCString(b, hint); }
+    const at = errorPosition(err); if (at >= 0) { b.push(80u); writeCString(b, `${at + 1}`); }
+    b.push(0u);
+    writeMessage(out, ERROR_RESPONSE, b);
+}

@@ -1,0 +1,324 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/zonos/codec: the decoder of ZONOS3 Mini's codec (ZAC 1: gguf/zac.gguf, or the pruned zac-keep2.gguf),
+// ten codebooks of 4,096 at 15 frames a second to 44.1 kHz audio, as Zyphra's native decoder (servers/ggml/src/zac.cpp)
+// renders a whole utterance. The semantic code's embedding goes through a causal ConvNeXt head; the nine residual
+// codes' embeddings add to it; five windowed-causal transformer stages upsample it by patches to 240 rows a second;
+// a ConvNeXt head makes two spectra a row (log magnitude and phase at n_fft 736 and 2208, hop 184 at 44,160 Hz), each
+// inverted, windowed and overlap-added; a 127-tap filter mixes the two; a sinc filter resamples 44,160 to 44,100 Hz.
+//
+// Rows are time: a tensor is [time, channels]. The inverse DFT is a product with its cosine and sine bases (the sizes
+// are not powers of two), on the GPU; the overlap-add, the mixer and the resampler run on the host.
+import * as Math from "vok/math";
+import * as Gguf from "@vok/ai/netops/gguf";
+import {Gpu} from "@vok/hw/gpu";
+import {Map} from "vok/collections";
+import * as TensorCore from "../../tensor/core.vok";
+import * as Conv from "../../netops/conv.vok";
+import {Tensor, batchMatmul, concat, fromData} from "../../tensor/core.vok";
+import * as Rows from "../../netops/rows.vok";
+import {frequency} from "../../netops/positions.vok";
+import * as Weights from "../../weights.vok";
+import * as Tile from "../../tile/ir.vok";
+import {each, eachRun, kernel, room} from "../../tile/launch.vok";
+
+export const RATE: i64 = 44100;
+/** The output's samples a frame. */
+export const HOP: i64 = 2940;
+/** The mixer's outputs a block (at least its taps less one). */
+const MIX: i64 = 512;
+
+type Stage = { inDim: i64; outDim: i64; d: i64; heads: i64; layers: i64; context: i64; patch: i64; };
+/** The decoder on its GPU, with its host filters and the inverse DFT's bases. */
+export type Codec = {
+    w: Map<string, Tensor>; gpu: Gpu; stages: Vec<Stage>; semDepth: i64; headDepth: i64; lnEps: f64; convEps: f64;
+    nfft: Vec<i64>; headHop: i64; maxLog: f64; gain: f64; fir: i64; windows: Vec<Tensor>; squares: Vec<Tensor>;
+    mixer: Tensor; resampler: Tensor; rsOrig: i64; rsNew: i64; rsWidth: i64; bases: Vec<Tensor>; swaps: Map<i64, Tensor>;
+};
+
+/** The decoder of the GGUF file `path` (architecture mossdual_istft) on `gpu`. */
+export function load(path: string, gpu: Gpu): Codec throws string {
+    const g = Gguf.read(path);
+    if (g.arch() !== "mossdual_istft") { throw `${path}: not a ZONOS3 Mini codec decoder (${g.arch()})`; }
+    const int = (k: string): i64 => g.value(`mossdual_istft.${k}`).integerOr(0);
+    const num = (k: string): f64 => g.value(`mossdual_istft.${k}`).numberOr(0.0);
+    const ints = (k: string): Vec<i64> => g.value(`mossdual_istft.${k}`).list().map(v => v.integerOr(0));
+    let stages: Vec<Stage> = [];
+    const ind = ints("stage.in_dim"); const outd = ints("stage.out_dim"); const dm = ints("stage.d_model");
+    const nh = ints("stage.n_head"); const nl = ints("stage.n_layer"); const cx = ints("stage.context"); const pt = ints("stage.patch");
+    for (const s of range(0, ind.length)) {
+        stages.push({ inDim: ind[s], outDim: outd[s], d: dm[s], heads: nh[s], layers: nl[s], context: cx[s], patch: pt[s] });
+    }
+    let w = new Map<string, Tensor>(); let host = new Map<string, Vec<f32>>();
+    for (const s of g.tensors) {
+        if (s.name === "resample.kernel" || s.name === "head.mixer.weight" || s.name.startsWith("head.window.")) {
+            host.set(s.name, Weights.storedHost(s).flat()); continue;
+        }
+        // Matrices go to the GPU as stored (f16), straight from the file; vectors, tables and depthwise taps as f32.
+        const matrix = s.shape.length === 2 && s.name.endsWith(".weight") && !s.name.includes(".dw.") && !s.name.endsWith(".table");
+        w.set(s.name, matrix && s.dtype === "F16"
+            ? TensorCore.onDevice(s.shape, gpu, s.upload(gpu), TensorCore.F16) : Weights.storedOn(s, gpu, false));
+    }
+    const nfft = ints("head.n_fft");
+    // The inverse real DFT of n points from bins 0 .. n / 2, as one product of [A | B] (the real and imaginary parts):
+    // x[j] = (1/n) sum_k c_k (A_k cos - B_k sin)(2 pi k j / n), c_k 1 at the ends and 2 between. The basis is
+    // [n, 2 bins], the cosines then the negated sines, each row a sample.
+    let bases: Vec<Tensor> = [];
+    for (const n of nfft) {
+        const bins = n / 2 + 1; let b: Vec<f32> = new Array(2 * bins * n).fill(0.0);
+        for (const k of range(0, bins)) {
+            const ck = (k === 0 || k === n / 2) ? 1.0 : 2.0;
+            for (const j of range(0, n)) {
+                const a = 2.0 * Math.PI * f64((k * j) % n) / f64(n);
+                b[j * 2 * bins + k] = ck * Math.cos(a) / f64(n); b[j * 2 * bins + bins + k] = -ck * Math.sin(a) / f64(n);
+            }
+        }
+        bases.push(fromData([n, 2 * bins], b).on(gpu));
+    }
+    // The mixer as a product: a block of MIX outputs from MIX + K - 1 padded inputs of each branch,
+    // T[c (MIX + K - 1) + p][q] = w[c][p - q].
+    const K = int("head.fir_kernel"); const taps = host.get("head.mixer.weight")!; const span = MIX + K - 1;
+    let mix: Vec<f32> = new Array(2 * span * MIX).fill(0.0);
+    for (const c of range(0, 2)) {
+        for (const q of range(0, MIX)) { for (const k of range(0, K)) { mix[(c * span + q + k) * MIX + q] = taps[c * K + k]; } }
+    }
+    // The resampler as a product: a block of `new` outputs from orig + 2 width inputs, R[k][i] = kernel[i][k].
+    const O = int("resample.orig"); const N = int("resample.new"); const W = int("resample.width"); const KL = O + 2 * W;
+    const kernel = host.get("resample.kernel")!; let rs: Vec<f32> = new Array(KL * N).fill(0.0);
+    for (const i of range(0, N)) { for (const k of range(0, KL)) { rs[k * N + i] = kernel[i * KL + k]; } }
+    let windows: Vec<Tensor> = []; let squares: Vec<Tensor> = [];
+    for (const i of range(0, 2)) {
+        const v = host.get(`head.window.${i}`)!; let sq: Vec<f32> = [];
+        for (const x of v) { sq.push(f64(x) * f64(x)); }
+        windows.push(fromData([1, v.length], v).on(gpu)); squares.push(fromData([1, v.length], sq).on(gpu));
+    }
+    return {
+        w: w, gpu: gpu, stages: stages, semDepth: int("sem_head.depth"), headDepth: int("head.depth"), lnEps: num("ln_eps"),
+        convEps: num("convnext_eps"), nfft: nfft, headHop: int("head.hop"), maxLog: num("head.max_log_magnitude"),
+        gain: Math.pow(10.0, -num("headroom_db") / 20.0), fir: K, windows: windows, squares: squares,
+        mixer: fromData([2 * span, MIX], mix).on(gpu), resampler: fromData([KL, N], rs).on(gpu), rsOrig: O, rsNew: N,
+        rsWidth: W, bases: bases, swaps: precomputedSwaps(stages, gpu)
+    };
+}
+
+function Codec.t(self: Codec, name: string): Tensor { const t = self.w.get(name); assert(t !== undefined); return t!; }
+function lin(x: Tensor, w: Tensor): Tensor { return TensorCore.matmulT(x, false, w, true); }
+function Codec.linear(self: Codec, x: Tensor, name: string): Tensor {
+    const y = lin(x, self.t(`${name}.weight`));
+    const b = self.w.get(`${name}.bias`);
+    return b === undefined ? y : y.add(b.reshape([1, b.shape[0]]));
+}
+function Codec.norm(self: Codec, x: Tensor, name: string, eps: f64): Tensor {
+    return Rows.layerNorm(x, self.t(`${name}.weight`), self.t(`${name}.bias`), eps)[0];
+}
+
+/** For each stage's head width hd, the [hd, hd] matrix that takes each adjacent pair (a, b) to (-b, a). */
+function precomputedSwaps(stages: Vec<Stage>, gpu: Gpu): Map<i64, Tensor> {
+    let out = new Map<i64, Tensor>();
+    for (const s of stages) {
+        const hd = s.d / s.heads;
+        if (out.has(hd)) { continue; }
+        let m: Vec<f32> = new Array(hd * hd).fill(0.0);
+        for (const i of range(0, hd / 2)) { m[(2 * i + 1) * hd + 2 * i] = -1.0; m[(2 * i) * hd + 2 * i + 1] = 1.0; }
+        out.set(hd, fromData([hd, hd], m).on(gpu));
+    }
+    return out;
+}
+function Codec.swap(self: Codec, hd: i64): Tensor { return self.swaps.get(hd)!; }
+/** Rows of [log magnitude | phase] (bins each) to rows of [real | imaginary]: exp(min(log, top)) times cos and sin. */
+const POLAR = kernel((p, a): void => {
+    const bins = i64(a[0]); const top = a[1]; const spec = p.read(1, [1]);
+    each(p, (e): Tile.Tile => {
+        const w = p.integer(2 * bins); const r = e.div(w); const j = e.rem(w); const b = p.integer(bins);
+        const imaginary = j.ge(b); const k = imaginary.select(j.sub(b), j);
+        const at = r.mul(w).add(k);
+        const mag = spec.gather(at).minimum(p.k(top)).exp();
+        // cos x = sin(x + pi / 2).
+        const phase = spec.gather(at.add(b)).add(imaginary.select(p.k(0.0), p.k(Math.PI / 2.0)));
+        return mag.mul(phase.sin());
+    });
+});
+
+/** One transformer layer of a stage over new rows x ([t, d]) after the rows its window still sees (`kept`: their keys
+ * and values, [heads, c, hd]): pre-norm attention within the last `context` rows (adjacent pair rotary positions,
+ * `cosines` and `sines` of the new rows'), then a GELU feed-forward, each scaled a channel. Gives the new rows and the
+ * keys and values the next rows' window sees. */
+function Codec.layer(self: Codec, x: Tensor, p: string, s: Stage, cosines: Tensor, sines: Tensor, mask: Tensor, kept: Kept): Layered {
+    const t = x.shape[0]; const hd = s.d / s.heads;
+    const qkv = lin(self.norm(x, `${p}.norm1`, self.lnEps), self.t(`${p}.qkv.weight`));
+    const rope = (z: Tensor): Tensor => {
+        const flat = z.reshape([t * s.heads, hd]);
+        return flat.reshape([t, s.heads, hd]).mul(cosines).add(flat.matmul(self.swap(hd)).reshape([t, s.heads, hd]).mul(sines));
+    };
+    const q = rope(qkv.slice(1, 0, s.d)).permute([1, 0, 2]);
+    const fresh = (z: Tensor, past: Option<Tensor>): Tensor => past === undefined ? z.contiguous() : concat([past!, z], 1);
+    const k = fresh(rope(qkv.slice(1, s.d, 2 * s.d)).permute([1, 0, 2]), kept.keys);
+    const v = fresh(qkv.slice(1, 2 * s.d, 3 * s.d).reshape([t, s.heads, hd]).permute([1, 0, 2]), kept.values);
+    const scores = batchMatmul(q, false, k, true).mul(1.0 / Math.sqrt(f64(hd))).add(mask).softmax();
+    const o = batchMatmul(scores, false, v, false).permute([1, 0, 2]).reshape([t, s.d]);
+    const y = x.add(lin(o, self.t(`${p}.wo.weight`)).mul(self.t(`${p}.attn_scale`).reshape([1, s.d])));
+    const f = lin(lin(self.norm(y, `${p}.norm2`, self.lnEps), self.t(`${p}.ffn1.weight`)).geluErf(), self.t(`${p}.ffn2.weight`));
+    const all = k.shape[1]; const keep = Math.minI64(s.context - 1, all);
+    return { rows: y.add(f.mul(self.t(`${p}.ffn_scale`).reshape([1, s.d]))),
+        kept: { keys: k.slice(1, all - keep, all).contiguous(), values: v.slice(1, all - keep, all).contiguous() } };
+}
+/** A layer's keys and values of the rows the next rows' window sees (none at a stream's start). */
+type Kept = { keys: Option<Tensor>; values: Option<Tensor>; };
+type Layered = { rows: Tensor; kept: Kept; };
+
+/** A decoding in pieces (Codec.stream): each push of frames gives the audio they finish, the same in
+ * whatever pieces the frames come. The causal convolutions keep their last rows, each attention layer the keys and values its
+ * window still sees, and the filters after the head (overlap-add, mixer, resampler) run again over the head's last rows,
+ * whose samples are the next push's lookbehind. */
+export type Stream = {
+    sem: Vec<Tensor>; head: Vec<Tensor>; kept: Vec<Vec<Kept>>; rows: Vec<i64>;
+    /** The head's rows from row `from` on, the rows so far, and the samples given. */
+    tail: Option<Tensor>; from: i64; headRows: i64; given: i64;
+};
+/** A stream of no frames yet. */
+export function Codec.stream(self: Codec): Stream {
+    let kept: Vec<Vec<Kept>> = [];
+    for (const s of self.stages) { let k: Vec<Kept> = []; for (const _ of range(0, s.layers)) { k.push({ keys: undefined, values: undefined }); } kept.push(k); }
+    const states = (prefix: string, depth: i64): Vec<Tensor> => {
+        let out: Vec<Tensor> = [];
+        for (const b of range(0, depth)) { const taps = self.t(`${prefix}.${b}.dw.weight`); out.push(TensorCore.zeros([taps.shape[1] - 1, taps.shape[0]]).on(self.gpu)); }
+        return out;
+    };
+    return { sem: states("sem_head", self.semDepth), head: states("head", self.headDepth), kept, rows: new Array(self.stages.length).fill(0),
+        tail: undefined, from: 0, headRows: 0, given: 0 };
+}
+/** A causal ConvNeXt block over new rows x ([t, c]) after `state` (the rows before them its taps read; zeros at the
+ * start): depthwise 7 taps (the first the oldest), layer norm, pointwise up, exact GELU, pointwise down, the residual.
+ * Gives the rows and the state after them. */
+function Codec.convnextAfter(self: Codec, x: Tensor, p: string, state: Tensor): Layered2 {
+    const taps = self.t(`${p}.dw.weight`).transpose();
+    const d = Conv.causalDepthwise(x, state, taps, self.t(`${p}.dw.bias`));
+    const h = self.norm(d.mixed.eval(), `${p}.norm`, self.convEps);
+    const all = d.all.shape[0];
+    return { rows: x.add(self.linear(self.linear(h, `${p}.pw1`).geluErf(), `${p}.pw2`)), state: d.all.slice(0, all - state.shape[0], all).contiguous() };
+}
+type Layered2 = { rows: Tensor; state: Tensor; };
+
+/** The audio (44.1 kHz mono f32, at the decoder's output gain, soft-limited at -1 dBFS) that `codes` (the stream's
+ * next frames of ten codes, [frames][10]) finish; `last`: the stream ends with them, so all the rest. A push's
+ * attention scores are its rows times the rows its window sees, so frames go in pieces, never a long speech at once
+ * (a long speech at once asked 12 GB for one layer). */
+export function Codec.push(self: Codec, st: mut Stream, codes: Vec<Vec<i64>>, last: bool): Vec<f32> {
+    const cb = 10; const frames = codes.length;
+    if (frames > 0) { self.front(st, codes); }
+    return self.finished(st, last);
+}
+/** The head's rows of the next frames `codes`, added to the stream's tail. */
+function Codec.front(self: Codec, st: mut Stream, codes: Vec<Vec<i64>>): void {
+    const cb = 10; const frames = codes.length;
+    const column = (c: i64): Vec<i64> => {
+        let ids: Vec<i64> = [];
+        for (const i of range(0, frames)) { ids.push(Math.minI64(Math.maxI64(codes[i][c], 0), 4095)); }
+        return ids;
+    };
+    let x = self.t("sem.table").take(column(0)).add(self.t("sem.bias").reshape([1, self.t("sem.bias").shape[0]]));
+    for (const b of range(0, self.semDepth)) { const c = self.convnextAfter(x, `sem_head.${b}`, st.sem[b]); x = c.rows; st.sem[b] = c.state; }
+    x = self.linear(x, "sem_head.out");
+    for (const c of range(1, cb)) { x = x.add(self.t(`res.${c - 1}.table`).take(column(c))); }
+    x = x.add(self.t("res.bias").reshape([1, x.shape[1]]));
+    for (const si of range(0, self.stages.length)) {
+        const s = self.stages[si]; const p = `stage.${si}`;
+        x = lin(x, self.t(`${p}.in.weight`));
+        const t = x.shape[0]; const hd = s.d / s.heads; const at = st.rows[si];
+        const c = st.kept[si][0].keys === undefined ? 0 : st.kept[si][0].keys!.shape[1];
+        // Each new row's rotation (pairs share an angle; row `at` + r of the stream) and the window: 0 <= q - k <
+        // context, over the c rows kept before them and the new ones.
+        let co: Vec<f32> = new Array(t * hd).fill(0.0); let sn: Vec<f32> = new Array(t * hd).fill(0.0);
+        for (const r of range(0, t)) {
+            for (const i of range(0, hd / 2)) {
+                const a = f64(at + r) * frequency(10000.0, hd, i);
+                co[r * hd + 2 * i] = Math.cos(a); co[r * hd + 2 * i + 1] = Math.cos(a);
+                sn[r * hd + 2 * i] = Math.sin(a); sn[r * hd + 2 * i + 1] = Math.sin(a);
+            }
+        }
+        const cosines = fromData([t, 1, hd], co).on(self.gpu); const sines = fromData([t, 1, hd], sn).on(self.gpu);
+        let m: Vec<f32> = new Array(t * (c + t)).fill(-1.0e30);
+        for (const q of range(0, t)) { for (const k of range(Math.maxI64(0, c + q - s.context + 1), c + q + 1)) { m[q * (c + t) + k] = 0.0; } }
+        const mask = fromData([1, t, c + t], m).on(self.gpu);
+        for (const l of range(0, s.layers)) { const y = self.layer(x, `${p}.l${l}`, s, cosines, sines, mask, st.kept[si][l]); x = y.rows; st.kept[si][l] = y.kept; }
+        st.rows[si] = at + t;
+        if (s.outDim > 0) { x = lin(x, self.t(`${p}.out.weight`)); }
+        // Patch up: channel c h + j of row r is channel c of row r h + j.
+        if (s.patch > 1) { x = x.reshape([t, x.shape[1] / s.patch, s.patch]).permute([0, 2, 1]).reshape([t * s.patch, x.shape[1] / s.patch]); }
+    }
+    for (const b of range(0, self.headDepth)) { const c = self.convnextAfter(x, `head.${b}`, st.head[b]); x = c.rows; st.head[b] = c.state; }
+    x = self.norm(x, "head.norm", self.convEps);
+    st.tail = st.tail === undefined ? x : concat([st.tail!, x], 0); st.headRows += x.shape[0];
+}
+/** The samples the stream's head rows finish since the last ones given (`last`: all the rest): the filters after the
+ * head over its rows from `from` (a multiple of the resampler's block, far enough back for every filter's
+ * lookbehind), the samples before those given cut away. */
+function Codec.finished(self: Codec, st: mut Stream, last: bool): Vec<f32> {
+    if (st.tail === undefined) { return []; }
+    const x = st.tail!; const all = self.filtered(x);
+    const hop = self.headHop; const O = self.rsOrig; const N = self.rsNew; const W = self.rsWidth; const h = (self.fir - 1) / 2;
+    // Output sample b N + i reads mixed samples up to b O + O + W; a mixed sample up to h more; a branch's sample m
+    // the head rows up to (m + n / 2) / hop.
+    const most = Math.maxI64(self.nfft[0], self.nfft[1]) / 2;
+    const ready = st.headRows * hop - most - h - W;
+    const done = last ? (N * st.headRows * hop + O - 1) / O : ready > 0 ? ready / O * N : 0;
+    const start = st.from * hop * N / O;
+    const out = all.slice(Math.maxI64(0, st.given - start), Math.maxI64(0, done - start));
+    st.given = Math.maxI64(st.given, done);
+    // Keep the head rows the next push's lookbehind needs: from a block of the resampler at or before the first
+    // sample not given, less every filter's reach.
+    const block = O / hop; const reach = (most + h + W + O) / hop + 2;
+    const keep = Math.maxI64(0, (st.given * O / N / hop - reach) / block * block);
+    if (keep > st.from) { st.tail = x.slice(0, keep - st.from, x.shape[0]).contiguous(); st.from = keep; }
+    return out;
+}
+/** The samples of head rows x (as rows that start a stream give them). */
+function Codec.filtered(self: Codec, x: Tensor): Vec<f32> {
+    const rows = x.shape[0]; const hop = self.headHop; const length = rows * hop;
+    // Each branch: spectrum, inverse DFT, window, overlap-add, normalized by the window's squares (torch.istft,
+    // centered: sample m is padded position m + n / 2). The frames' hop-long pieces j add at rows r + j.
+    let branches: Vec<Tensor> = [];
+    for (const i of range(0, 2)) {
+        const n = self.nfft[i]; const bins = n / 2 + 1; const pieces = n / hop; assert(n % hop === 0);
+        const spec = self.linear(x, `head.out.${i}`);
+        const parts = eachRun(POLAR, room(spec, [rows, 2 * bins]), [spec], [f64(bins), self.maxLog]);
+        const windowed = lin(parts, self.bases[i]).mul(self.windows[i]);
+        const squares = TensorCore.full([rows, 1], 1.0).on(self.gpu).mul(self.squares[i]);
+        const fold = (overlapped: Tensor): Tensor => {
+            let sum = TensorCore.zeros([rows + pieces, hop]).on(self.gpu);
+            for (const j of range(0, pieces)) {
+                const piece = overlapped.slice(1, j * hop, (j + 1) * hop);
+                let shifted = [piece];
+                if (j > 0) { shifted = [TensorCore.zeros([j, hop]).on(self.gpu), piece]; }
+                if (pieces - j > 0) { shifted.push(TensorCore.zeros([pieces - j, hop]).on(self.gpu)); }
+                sum = sum.add(concat(shifted, 0));
+            }
+            return sum.reshape([(rows + pieces) * hop]).slice(0, n / 2, n / 2 + length);
+        };
+        const envelope = fold(squares);
+        branches.push(fold(windowed).div(envelope.maximum(1.0e-11)).mul(envelope.greater(TensorCore.full([1], 1.0e-11).on(self.gpu))));
+    }
+    // The mixer: y[m] = sum over both branches and taps k of w[c][k] s_c[m + k - h], zeros outside; each block of MIX
+    // outputs is the product of its padded inputs with the mixer's matrix.
+    const K = self.fir; const h = (K - 1) / 2; const blocks = (length + MIX - 1) / MIX; const span = MIX + K - 1;
+    let windows: Vec<Tensor> = [];
+    for (const s of branches) {
+        const padded = concat([TensorCore.zeros([h]).on(self.gpu), s, TensorCore.zeros([(blocks + 1) * MIX - length - h]).on(self.gpu)], 0)
+            .reshape([blocks + 1, MIX]);
+        windows.push(concat([padded.slice(0, 0, blocks), padded.slice(0, 1, blocks + 1)], 1).slice(1, 0, span));
+    }
+    const mixed = concat(windows, 1).matmul(self.mixer).reshape([blocks * MIX]).slice(0, 0, length);
+    // 44,160 to 44,100 Hz: out[b new + i] = sum_k R[k][i] x[b orig + k - width], each block a product.
+    const O = self.rsOrig; const N = self.rsNew; const W = self.rsWidth; const KL = O + 2 * W;
+    const total = (N * length + O - 1) / O; const rb = (total + N - 1) / N; assert(2 * W <= O);
+    const xp = concat([TensorCore.zeros([W]).on(self.gpu), mixed, TensorCore.zeros([(rb + 1) * O - length - W]).on(self.gpu)], 0)
+        .reshape([rb + 1, O]);
+    const spans = concat([xp.slice(0, 0, rb), xp.slice(0, 1, rb + 1)], 1).slice(1, 0, KL);
+    const y = spans.matmul(self.resampler).reshape([rb * N]).slice(0, 0, total).mul(self.gain);
+    // The soft limiter above -1 dBFS: knee + (1 - knee) tanh((|y| - knee) / (1 - knee)), the sign kept.
+    const knee = Math.pow(10.0, -1.0 / 20.0); const a = y.abs();
+    const over = a.greater(TensorCore.full([1], knee).on(self.gpu));
+    const limited = a.sub(knee).maximum(0.0).mul(1.0 / (1.0 - knee)).tanh().mul(1.0 - knee).add(knee).mul(y.div(a.maximum(1.0e-30)));
+    return y.add(limited.sub(y).mul(over)).host().flat();
+}

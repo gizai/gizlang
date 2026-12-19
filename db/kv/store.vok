@@ -1,0 +1,961 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The storage of one KV shard: a hash index over a log of records.
+//
+// The log is the store. A string key is one record (header, key, value) in a segment, and the index maps the key to
+// it: a read is one index probe and one record. A segment in memory is the same bytes as its file, so the write of a
+// pass (Store.write) is one pwrite of the bytes the pass appended, and a restart (Store.load) reads each file into its
+// segment and has its strings without a copy. Containers live in the key space's pools (space.vok); a change of one is
+// an effect record (EFFECT, IMAGE), which the log keeps for recovery only.
+//
+// The index is one table of (hash, ref) pairs kept in hash order: a key sits at or after the slot its hash's top bits
+// name, and a probe stops at the first larger hash, so a miss ends as early as a hit. A growing table moves a few
+// slots on each insert into one twice its size (no stall), and a SCAN cursor is a hash, which a resize does not move.
+//
+// A ref is the place of a key: a string's segment and offset, or a container's object number (OBJECT), with its kind
+// and whether it has an expiry in the top bits, so TYPE, EXISTS and the expiry cycle read no record.
+import {Stream, Dir, IoError, osError, READ, WRITE, CREATE} from "vok/system";
+import {crc32cRange} from "vok/compress";
+import {radix, parseRadix, writeU64LE} from "vok/text";
+
+export const NONE: i64 = 0;
+export const STRING: i64 = 1;
+export const LIST: i64 = 2;
+export const HASH: i64 = 3;
+export const SET: i64 = 4;
+export const ZSET: i64 = 5;
+export const STREAM: i64 = 6;
+/** A JSON document (RedisJSON's type). */
+export const DOCUMENT: i64 = 7;
+/** Record types after the kinds: a container's change, a container's whole value, a deleted key, a key's new expiry, and
+ * the end of a pass's records (its checksum). */
+export const EFFECT: i64 = 16;
+export const IMAGE: i64 = 17;
+export const TOMBSTONE: i64 = 18;
+export const EXPIRY: i64 = 19;
+export const COMMIT: i64 = 20;
+/** The fixed part of a record: size u32, type u8, db u8, flags u8, sub u8, key length u32, value length u32. */
+export const HEADER: i64 = 16;
+const EXPIRES = 1u;
+/** A COMMIT flag: the pass goes on in the next segment, and its records count only with the commit there. */
+const CONTINUED = 2u;
+
+/** Ref bits: the place (segment << 32 | offset, or an object number), then the kind, the expiry and OBJECT. */
+const PLACE_MASK = 281474976710655u;
+const KIND_SHIFT = 48u;
+const REF_EXPIRES = 72057594037927936u;
+const REF_OBJECT = 144115188075855872u;
+const OLD: i64 = 4611686018427387904;
+/** Slots past the last home slot, so a run never wraps; an insert that would pass them grows the table. */
+const SPILL: i64 = 64;
+/** Old slots moved for each insert while the table grows. */
+const MOVE_STEP: i64 = 16;
+const FIRST_BITS: i64 = 10;
+/** The largest segment, and the smallest: a new one is a quarter of the live bytes between the two (nextSegmentBytes).
+ * Fixed 64 MB segments kept a 10 MB key space in a 120 MB log, all resident, since compaction starts past two of them
+ * (backup, 2026-11-02). */
+export const SEGMENT_BYTES: i64 = 67108864;
+const MIN_SEGMENT_BYTES: i64 = 1048576;
+
+export type Store = {
+    /** (hash, ref) pairs in hash order; 2 * (2^bits + SPILL + spill) cells. */
+    slots: Vec<u64>;
+    bits: i64;
+    /** The table being emptied into `slots` while it grows, from slot `moved` on; empty when not growing. */
+    old: Vec<u64>;
+    oldBits: i64;
+    moved: i64;
+    used: i64;
+    /** Counts the moves of pairs in the index (inserts, removals): a slot read while it holds stays the key's slot. */
+    shape: i64;
+    /** Each segment: its bytes (empty once evicted), sequence number, appended bytes, live bytes, written bytes. */
+    pages: Vec<bytes>;
+    seqs: Vec<i64>;
+    fills: Vec<i64>;
+    live: Vec<i64>;
+    written: Vec<i64>;
+    files: Vec<Option<Stream>>;
+    open: Vec<bool>;
+    freeSegments: Vec<i64>;
+    tail: i64;
+    nextSeq: i64;
+    /** The largest segment (SEGMENT_BYTES; tests make it small). */
+    segmentBytes: i64;
+    /** Bytes of string records the index points to, and of every segment. */
+    liveBytes: i64;
+    logBytes: i64;
+    residentBytes: i64;
+    /** The resident bytes the log may hold, or -1 for no limit. Recovery keeps to it, and a read-hot evicted segment
+     * comes back within it (Store.heat). */
+    budget: i64;
+    /** Each segment's value reads, all halved every AGING reads (ticks counts them): its heat. Eviction takes the
+     * coolest first. */
+    reads: Vec<i64>;
+    ticks: i64;
+    /** The segment compaction is moving out of (-1: none): it stays in memory until it goes, or each step of the
+     * compaction read it whole again. */
+    busy: i64;
+    /** The last record read from an evicted segment: its segment's sequence (unique for the segment's life), offset and
+     * bytes (Store.coldRecord). */
+    coldSeq: i64;
+    coldAt: i64;
+    coldData: bytes;
+    /** Persistence: the shard's folder; records of a pass start at (passSegment, passFrom). */
+    persistent: bool;
+    failed: bool;
+    dir: Option<Dir>;
+    passSegment: i64;
+    passFrom: i64;
+    /** Each Store.write adds one to writeGen; a segment holds the generation of its last write, and syncedGen is the last
+     * one a finished sync covers. A segment emptied by compaction waits in `doomed` (with the generation that emptied it)
+     * until a sync covers that generation: then the records moved out of it are durable and its file goes. */
+    writeGen: i64;
+    syncedGen: i64;
+    segmentGens: Vec<i64>;
+    /** The generation whose sync must cover the folder: a new segment's entry is durable with the first sync of its
+     * records, not when roll creates it (a sync there stalled every write that rolled). */
+    folderGen: i64;
+    doomed: Vec<i64>;
+    doomGens: Vec<i64>;
+    /** Each container: its database, key, kind, slot in its kind's pool (space.vok), expiry (0: none) and the log position
+     * of its last image (-1: none). */
+    objectDbs: Vec<i64>;
+    objectKeys: Vec<bytes>;
+    objectKinds: Vec<i64>;
+    objectBoxes: Vec<i64>;
+    objectExpires: Vec<i64>;
+    objectBases: Vec<i64>;
+    freeObjects: Vec<i64>;
+};
+
+export function newStore(segmentBytes: i64): Store {
+    return {
+        slots: new Array(2 * ((1 << FIRST_BITS) + SPILL)).fill(0u),
+        bits: FIRST_BITS,
+        old: [],
+        oldBits: 0,
+        moved: 0,
+        used: 0,
+        shape: 0,
+        pages: [], seqs: [], fills: [], live: [], written: [], files: [], open: [], freeSegments: [], tail: -1,
+        nextSeq: 1, segmentBytes: segmentBytes, liveBytes: 0, logBytes: 0, residentBytes: 0, budget: -1, reads: [], ticks: 0,
+        busy: -1, coldSeq: 0, coldAt: 0, coldData: b"", persistent: false, failed: false,
+        dir: undefined,
+        passSegment: -1,
+        passFrom: 0,
+        writeGen: 0,
+        syncedGen: 0,
+        segmentGens: [],
+        folderGen: 0,
+        doomed: [],
+        doomGens: [],
+        objectDbs: [],
+        objectKeys: [],
+        objectKinds: [],
+        objectBoxes: [], objectExpires: [], objectBases: [], freeObjects: []
+    };
+}
+
+// ---- refs ---------------------------------------------------------------------------------------
+
+export function refKind(ref: u64): i64 { return i64((ref >> KIND_SHIFT) & 255u); }
+export function refExpires(ref: u64): bool { return (ref & REF_EXPIRES) !== 0u; }
+export function refIsObject(ref: u64): bool { return (ref & REF_OBJECT) !== 0u; }
+export function refObject(ref: u64): i64 { return i64(ref & PLACE_MASK); }
+function objectRef(kind: i64, object: i64, expires: bool): u64 {
+    let r = REF_OBJECT | (u64(kind) << KIND_SHIFT) | u64(object);
+    if (expires) { r = r | REF_EXPIRES; }
+    return r;
+}
+function stringRef(segment: i64, offset: i64, expires: bool): u64 {
+    let r = (u64(STRING) << KIND_SHIFT) | (u64(segment) << 32u) | u64(offset);
+    if (expires) { r = r | REF_EXPIRES; }
+    return r;
+}
+function refSegment(ref: u64): i64 { return i64((ref >> 32u) & 65535u); }
+function refOffset(ref: u64): i64 { return i64(ref & 4294967295u); }
+/** The ref with its expiry bit set or cleared. */
+export function withExpiry(ref: u64, expires: bool): u64 {
+    if (expires) { return ref | REF_EXPIRES; }
+    return ref & ~REF_EXPIRES;
+}
+
+// ---- hashes and the index -----------------------------------------------------------------------
+
+/** The hash of KEY in database DB; never 0 (an empty slot). */
+export function keyHash(db: i64, key: bytes): u64 { return mixHash(key.hash(), db); }
+/** keyHash of the key at [from, to) of a buffer. */
+function keyHashAt(db: i64, data: bytes, from: i64, to: i64): u64 { return mixHash(data.hashAt(from, to), db); }
+function mixHash(h: u64, db: i64): u64 {
+    let x = h ^ (u64(db) + 1u).wrappingMul(11400714819323198485u);
+    x = x ^ (x >> 31u); x = x.wrappingMul(13787848793156543929u); x = x ^ (x >> 29u);
+    return x | 1u;
+}
+function home(h: u64, bits: i64): i64 { return i64(h >> u64(64 - bits)); }
+
+/** The slot of the key (an OLD bit for a slot of the old table), or -1. MATCH is the key's db and bytes. */
+export function Store.locate(self: mut Store, h: u64, db: i64, key: bytes): i64 {
+    const at = self.probe(false, h, db, key);
+    if (at >= 0 || self.old.length === 0) { return at; }
+    const old = self.probe(true, h, db, key);
+    if (old >= 0) { return old | OLD; }
+    return -1;
+}
+/** The key's slot in the index, or in the table being emptied (OLD), or -1. Mut: a match in an evicted segment keeps
+ * the record it read (Store.coldRecord). */
+function Store.probe(self: mut Store, old: bool, h: u64, db: i64, key: bytes): i64 {
+    let p = home(h, old ? self.oldBits : self.bits);
+    const floor = old ? self.moved : 0; if (p < floor) { p = floor; }
+    const end = (old ? self.old.length : self.slots.length) / 2;
+    while (p < end) {
+        const w = old ? self.old[2 * p] : self.slots[2 * p];
+        if (w === 0u || w > h) { return -1; }
+        if (w === h && self.matches(old ? self.old[2 * p + 1] : self.slots[2 * p + 1], db, key)) { return p; }
+        p += 1;
+    }
+    return -1;
+}
+/** The ref at slot AT (Store.locate). */
+export function Store.refAt(self: Store, at: i64): u64 {
+    if (at >= OLD) { return self.old[2 * (at - OLD) + 1]; }
+    return self.slots[2 * at + 1];
+}
+export function Store.setRefAt(self: mut Store, at: i64, ref: u64): void {
+    if (at >= OLD) { self.old[2 * (at - OLD) + 1] = ref; } else { self.slots[2 * at + 1] = ref; }
+}
+/** Adds the pair (H, REF) of a key the index does not hold. */
+export function Store.insert(self: mut Store, h: u64, ref: u64): void {
+    if (self.old.length === 0 && self.used * 5 >= (4 << self.bits)) { self.grow(); }
+    if (self.old.length > 0) { self.moveSome(MOVE_STEP); }
+    if (!place(self.slots, self.bits, h, ref)) {
+        self.finishGrowth();
+        self.grow();
+        self.finishGrowth();
+        assert(place(self.slots, self.bits, h, ref));
+    }
+    self.used += 1;
+    self.shape += 1;
+}
+/** Puts (H, REF) at its place in TABLE, shifting the larger hashes of its run right; false when the run reaches the end. */
+function place(table: mut Vec<u64>, bits: i64, h: u64, ref: u64): bool {
+    const end = table.length / 2;
+    let p = home(h, bits);
+    while (p < end && table[2 * p] !== 0u && table[2 * p] <= h) { p += 1; }
+    let e = p;
+    while (e < end && table[2 * e] !== 0u) { e += 1; }
+    if (e >= end) { return false; }
+    while (e > p) { table[2 * e] = table[2 * e - 2]; table[2 * e + 1] = table[2 * e - 1]; e -= 1; }
+    table[2 * p] = h; table[2 * p + 1] = ref;
+    return true;
+}
+/** Removes the pair at slot AT; the slots after it that may move back do. */
+export function Store.removeAt(self: mut Store, at: i64): void {
+    if (at >= OLD) { unplace(self.old, self.oldBits, at - OLD); } else { unplace(self.slots, self.bits, at); }
+    self.used -= 1;
+    self.shape += 1;
+}
+function unplace(table: mut Vec<u64>, bits: i64, at: i64): void {
+    const end = table.length / 2;
+    let q = at;
+    while (q + 1 < end) {
+        const w = table[2 * q + 2];
+        if (w === 0u || home(w, bits) > q) { break; }
+        table[2 * q] = w; table[2 * q + 1] = table[2 * q + 3];
+        q += 1;
+    }
+    table[2 * q] = 0u; table[2 * q + 1] = 0u;
+}
+function Store.grow(self: mut Store): void {
+    self.old = self.slots; self.oldBits = self.bits; self.moved = 0;
+    self.bits += 1;
+    const n = 1 << self.bits;
+    self.slots = new Array(2 * (n + SPILL + n / 64)).fill(0u);
+}
+function Store.moveSome(self: mut Store, count: i64): void {
+    const end = self.old.length / 2;
+    let k: i64 = 0;
+    while (k < count && self.moved < end) {
+        const p = self.moved;
+        const w = self.old[2 * p];
+        if (w !== 0u) {
+            assert(place(self.slots, self.bits, w, self.old[2 * p + 1]));
+            self.old[2 * p] = 0u; self.old[2 * p + 1] = 0u;
+        }
+        self.moved += 1; k += 1;
+    }
+    if (self.moved >= end) { self.old = []; self.oldBits = 0; self.moved = 0; }
+}
+function Store.finishGrowth(self: mut Store): void { if (self.old.length > 0) { self.moveSome(self.old.length); } }
+/** Keys in the index, all databases. */
+export function Store.count(self: Store): i64 { return self.used; }
+/** Bytes the index takes. */
+export function Store.indexBytes(self: Store): i64 { return (self.slots.length + self.old.length) * 8; }
+
+/** Keys one after another: key i is `packed` from `ends[i - 1]` to `ends[i]`. */
+export type KeyRun = { packed: bytes; ends: Vec<i64>; };
+/** The keys of DB's strings, whatever their expiry, read in log order: an evicted segment is read once whole, not a
+ * pread a key, and goes again past the budget. */
+export function Store.stringKeys(self: mut Store, db: i64): KeyRun {
+    self.finishGrowth();
+    let places: Vec<u64> = [];
+    for (const p of range(0, self.slots.length / 2)) {
+        const ref = self.slots[2 * p + 1];
+        if (self.slots[2 * p] !== 0u && !refIsObject(ref)) { places.push(ref & PLACE_MASK); }
+    }
+    places.sort((a, b) => a < b);
+    let packed: bytes = b""; let ends: Vec<i64> = Vec.withCapacity<i64>(places.length);
+    let held: i64 = -1;
+    for (const place of places) {
+        const s = refSegment(place); const at = refOffset(place);
+        if (s !== held) {
+            if (held >= 0 && self.budget >= 0) { self.evict(self.budget); }
+            self.hold(s); held = s;
+        }
+        const page = self.pages[s];
+        const w0 = page.readU64LE(at); const w1 = page.readU64LE(at + 8);
+        if (i64((w0 >> 40u) & 255u) !== db) { continue; }
+        let from = at + HEADER; if (((w0 >> 48u) & EXPIRES) !== 0u) { from += 8; }
+        appendRange(packed, page, from, i64(w1 & 4294967295u));
+        ends.push(packed.length);
+    }
+    if (self.budget >= 0) { self.evict(self.budget); }
+    return { packed, ends };
+}
+/** A walk of the index from hash `cursor` on, in hash order: refs and hashes of at most `count` keys (and every key of
+ * the last hash), with the hash to go on from (0 at the end). */
+export type Walk = {refs: Vec<u64>; hashes: Vec<u64>; next: u64;};
+export function Store.walk(self: Store, cursor: u64, count: i64): Walk {
+    let out: Walk = {refs: [], hashes: [], next: 0u};
+    let p = home(cursor, self.bits);
+    let q: i64 = 0; if (self.old.length > 0) { q = home(cursor, self.oldBits); if (q < self.moved) { q = self.moved; } }
+    const endP = self.slots.length / 2; const endQ = self.old.length / 2;
+    while (true) {
+        while (p < endP && (self.slots[2 * p] === 0u || self.slots[2 * p] < cursor)) { p += 1; }
+        while (q < endQ && (self.old[2 * q] === 0u || self.old[2 * q] < cursor)) { q += 1; }
+        let fromNew = p < endP; let h = 0u;
+        if (fromNew) { h = self.slots[2 * p]; }
+        if (q < endQ && (!fromNew || self.old[2 * q] < h)) { fromNew = false; h = self.old[2 * q]; }
+        if (p >= endP && q >= endQ) { return out; }
+        if (out.refs.length >= count && h !== out.hashes[out.hashes.length - 1]) { out.next = h; return out; }
+        if (fromNew) {
+            out.refs.push(self.slots[2 * p + 1]);
+            p += 1;
+        } else {
+            out.refs.push(self.old[2 * q + 1]);
+            q += 1;
+        }
+        out.hashes.push(h);
+    }
+}
+
+// ---- records ------------------------------------------------------------------------------------
+
+/** Segment S in memory: read back from its file when evicted. */
+export function Store.hold(self: mut Store, s: i64): void { if (self.pages[s].length === 0) { self.reload(s); } }
+/** Segment SEGMENT's bytes, read back from its file when evicted. */
+function Store.page(self: mut Store, segment: i64): bytes {
+    if (self.pages[segment].length === 0) { self.reload(segment); }
+    return self.pages[segment];
+}
+/** Whether REF names the key DB/KEY: an object compares its key in the key space (space.vok), a record here. */
+function Store.matches(self: mut Store, ref: u64, db: i64, key: bytes): bool {
+    if (refIsObject(ref)) { const o = refObject(ref); return self.objectDbs[o] === db && self.objectKeys[o] === key; }
+    const s = refSegment(ref); const at = refOffset(ref);
+    const page = self.pages[s];
+    if (page.length === 0) { return self.matchesCold(s, at, db, key); }
+    const w0 = page.readU64LE(at); const w1 = page.readU64LE(at + 8);
+    if (i64((w0 >> 40u) & 255u) !== db || i64(w1 & 4294967295u) !== key.length) { return false; }
+    let from = at + HEADER; if (((w0 >> 48u) & EXPIRES) !== 0u) { from += 8; }
+    return page.startsWith(key, from);
+}
+function Store.matchesCold(self: mut Store, s: i64, at: i64, db: i64, key: bytes): bool {
+    const head = self.coldRecord(s, at);
+    const w0 = head.readU64LE(0); const w1 = head.readU64LE(8);
+    if (i64((w0 >> 40u) & 255u) !== db || i64(w1 & 4294967295u) !== key.length) { return false; }
+    let from = HEADER; if (((w0 >> 48u) & EXPIRES) !== 0u) { from += 8; }
+    return head.startsWith(key, from);
+}
+/** Value reads between two halvings of every segment's heat: the heat is of the recent reads, not of all time. */
+const AGING: i64 = 65536;
+/** An evicted segment comes back once its cold reads would have read about 1/WARM of it whole. */
+const WARM: i64 = 8;
+/** Counts a value read of segment S. An evicted segment read that often comes back, in place of cooler resident ones. */
+function Store.heat(self: mut Store, s: i64): void {
+    self.reads[s] += 1;
+    self.ticks += 1;
+    if (self.ticks >= AGING) {
+        self.ticks = 0;
+        for (const i of range(0, self.reads.length)) { self.reads[i] = self.reads[i] >> 1; }
+    }
+    if (self.pages[s].length > 0 || self.budget < 0 || self.reads[s] * COLD_READ * WARM < self.fills[s]) { return; }
+    const need = self.fills[s];
+    if (need > self.budget) { return; }
+    for (const o of self.coolest()) {
+        if (self.budget - self.residentBytes >= need || self.reads[o] >= self.reads[s]) { break; }
+        self.drop(o);
+    }
+    if (self.budget - self.residentBytes >= need) { self.reload(s); }
+}
+function readCold(file: Stream, at: i64, count: i64): bytes {
+    try {
+        let out = b"";
+        while (out.length < count) {
+            const chunk = file.readAt(at + out.length, count - out.length);
+            if (chunk.length === 0) { break; }
+            if (out.length === 0) { out = chunk; } else { out += chunk; }
+        }
+        return out;
+    } catch (e) {
+        sys.fail(`vokdb kv: a segment read failed: ${e.message()}`);
+        return b"";
+    }
+}
+
+/** The header word of the record at PLACE in a resident segment: size, type, db, flags, sub. */
+export function Store.headerAt(self: Store, place: u64): u64 {
+    return self.pages[refSegment(place)].readU64LE(refOffset(place));
+}
+/** The index slot that points at the string record at PLACE (resident), or -1 when the record is garbage. The pair
+ * (hash, place) decides it: no record is read but this one, where a probe by key compared the live record too. */
+export function Store.liveSlot(self: Store, place: u64): i64 {
+    const s = refSegment(place); const o = refOffset(place);
+    const w0 = self.pages[s].readU64LE(o); const w1 = self.pages[s].readU64LE(o + 8);
+    let from = o + HEADER; if (((w0 >> 48u) & EXPIRES) !== 0u) { from += 8; }
+    const h = keyHashAt(i64((w0 >> 40u) & 255u), self.pages[s], from, from + i64(w1 & 4294967295u));
+    const at = probePlace(self.slots, self.bits, 0, h, place);
+    if (at >= 0 || self.old.length === 0) { return at; }
+    const old = probePlace(self.old, self.oldBits, self.moved, h, place);
+    if (old >= 0) { return old | OLD; }
+    return -1;
+}
+function probePlace(table: Vec<u64>, bits: i64, floor: i64, h: u64, place: u64): i64 {
+    let p = home(h, bits); if (p < floor) { p = floor; }
+    const end = table.length / 2;
+    while (p < end) {
+        const w = table[2 * p];
+        if (w === 0u || w > h) { return -1; }
+        const ref = table[2 * p + 1];
+        if (w === h && !refIsObject(ref) && (ref & PLACE_MASK) === (place & PLACE_MASK)) { return p; }
+        p += 1;
+    }
+    return -1;
+}
+/** Moves the live string record at PLACE (resident; index slot AT) to the tail word by word, as it stands. */
+export function Store.moveString(self: mut Store, at: i64, place: u64): void {
+    const s = refSegment(place); const o = refOffset(place);
+    const size = i64(self.pages[s].readU64LE(o) & 4294967295u);
+    const old = self.refAt(at);
+    if (self.tail < 0 || self.fills[self.tail] + size + HEADER + 8 > self.pages[self.tail].length) { self.roll(size); }
+    const t = self.tail; const to = self.fills[t];
+    let i: i64 = 0;
+    while (i < size) { const w = self.pages[s].readU64LE(o + i); self.pages[t].setU64LE(to + i, w); i += 8; }
+    self.fills[t] = to + size; self.logBytes += size;
+    self.release(old);
+    self.live[t] += size; self.liveBytes += size;
+    self.setRefAt(at, stringRef(t, to, refExpires(old)));
+}
+/** One record as read: its type, db, sub, expiry (0: none), key and value. */
+export type Record = {type: i64; db: i64; sub: i64; expires: i64; key: bytes; value: bytes; size: i64;};
+/** The database of the key at REF, from the record header alone. */
+function Store.dbOf(self: Store, ref: u64): i64 {
+    if (refIsObject(ref)) { return self.objectDbs[refObject(ref)]; }
+    const s = refSegment(ref); const at = refOffset(ref);
+    if (self.pages[s].length === 0) { return i64((readCold(self.files[s]!, at, HEADER).readU64LE(0) >> 40u) & 255u); }
+    return i64((self.pages[s].readU64LE(at) >> 40u) & 255u);
+}
+/** The keys of `db` with an expiry (INFO keyspace): one pass over the index, which carries the expiry bit. */
+export function Store.expiring(self: Store, db: i64): i64 {
+    let n: i64 = 0;
+    for (const t of [self.slots, self.old]) {
+        let i: i64 = 1;
+        while (i < t.length) {
+            if (t[i - 1] !== 0u && refExpires(t[i]) && self.dbOf(t[i]) === db) { n += 1; }
+            i += 2;
+        }
+    }
+    return n;
+}
+/** The record at REF (a string's place, or a log place from Store.records). */
+export function Store.recordAt(self: mut Store, ref: u64): Record {
+    const s = refSegment(ref); const at = refOffset(ref);
+    if (self.pages[s].length === 0) { return decode(self.coldRecord(s, at), 0); }
+    return decode(self.pages[s], at);
+}
+/** The record at AT of evicted segment S: one read holds a small record whole; only a larger one needs a second, of its
+ * size. The last one is kept, so a get's key match and its value are one pread. */
+function Store.coldRecord(self: mut Store, s: i64, at: i64): bytes {
+    if (self.coldSeq === self.seqs[s] && self.coldAt === at) { return self.coldData; }
+    let data = readCold(self.files[s]!, at, COLD_READ);
+    const size = i64(data.readU64LE(0) & 4294967295u);
+    if (size > data.length) { data = readCold(self.files[s]!, at, size); }
+    self.coldSeq = self.seqs[s]; self.coldAt = at; self.coldData = data;
+    return data;
+}
+/** The bytes a read of an evicted record asks for first: most keys and values fit. */
+const COLD_READ: i64 = 512;
+function decode(page: bytes, at: i64): Record {
+    const w0 = page.readU64LE(at); const w1 = page.readU64LE(at + 8);
+    let from = at + HEADER; let expires: i64 = 0;
+    if (((w0 >> 48u) & EXPIRES) !== 0u) { expires = i64(page.readU64LE(from)); from += 8; }
+    const kl = i64(w1 & 4294967295u); const vl = i64(w1 >> 32u);
+    return {
+        type: i64((w0 >> 32u) & 255u), db: i64((w0 >> 40u) & 255u), sub: i64(w0 >> 56u), expires: expires,
+        key: page.slice(from, from + kl), value: page.slice(from + kl, from + kl + vl), size: i64(w0 & 4294967295u)
+    };
+}
+/** The value of string REF. */
+export function Store.value(self: mut Store, ref: u64): bytes {
+    const s = refSegment(ref); const at = refOffset(ref);
+    self.heat(s);
+    if (self.pages[s].length === 0) { return self.recordAt(ref).value; }
+    const page = self.pages[s];
+    const w0 = page.readU64LE(at); const w1 = page.readU64LE(at + 8);
+    let from = at + HEADER + i64(w1 & 4294967295u); if (((w0 >> 48u) & EXPIRES) !== 0u) { from += 8; }
+    return page.slice(from, from + i64(w1 >> 32u));
+}
+/** Appends the value of string REF to OUT as a RESP bulk string: one copy from the record, none in between. */
+export function Store.bulkTo(self: mut Store, ref: u64, out: mut bytes): void {
+    const s = refSegment(ref); const at = refOffset(ref);
+    self.heat(s);
+    if (self.pages[s].length === 0) { bulkOf(out, self.recordAt(ref).value, 0, -1); return; }
+    const page = self.pages[s];
+    const w0 = page.readU64LE(at); const w1 = page.readU64LE(at + 8);
+    let from = at + HEADER + i64(w1 & 4294967295u); if (((w0 >> 48u) & EXPIRES) !== 0u) { from += 8; }
+    bulkOf(out, page, from, i64(w1 >> 32u));
+}
+/** "$N\r\n", N bytes of DATA from FROM (all of it for N < 0), "\r\n". */
+function bulkOf(out: mut bytes, data: bytes, from: i64, size: i64): void {
+    let n = size; if (n < 0) { n = data.length; }
+    out.push(36u); writeDecimal(out, n); out.push(13u); out.push(10u);
+    appendRange(out, data, from, n);
+    out.push(13u); out.push(10u);
+}
+/** Appends N bytes of DATA from FROM: 32 bytes a store (a slice would copy them twice). */
+export function appendRange(out: mut bytes, data: bytes, from: i64, n: i64): void {
+    let i = from; const end = from + n;
+    while (i + 32 <= end) { out.push(u8x32(data, i)); i += 32; }
+    if (i + 16 <= end) { out.push(u8x16(data, i)); i += 16; }
+    while (i + 8 <= end) { writeU64LE(out, data.readU64LE(i)); i += 8; }
+    while (i < end) { out.push(data[i]); i += 1; }
+}
+function writeDecimal(out: mut bytes, n: i64): void {
+    if (n < 10) { out.push(48u + u64(n)); return; }
+    let digits: i64 = 0; let x = n; while (x > 0) { digits += 1; x = x / 10; }
+    let at = out.length; let k: i64 = 0; while (k < digits) { out.push(48u); k += 1; }
+    x = n; at += digits - 1;
+    while (x > 0) { out[at] = 48u + u64(x % 10); x = x / 10; at -= 1; }
+}
+/** The byte length of string REF's value. */
+export function Store.valueLength(self: mut Store, ref: u64): i64 {
+    const s = refSegment(ref); const at = refOffset(ref);
+    if (self.pages[s].length === 0) { return self.recordAt(ref).value.length; }
+    return i64(self.pages[s].readU64LE(at + 8) >> 32u);
+}
+/** The expiry of string REF (0: none). */
+export function Store.expiresOf(self: mut Store, ref: u64): i64 {
+    if (!refExpires(ref)) { return 0; }
+    const s = refSegment(ref); const at = refOffset(ref);
+    if (self.pages[s].length === 0) { return self.recordAt(ref).expires; }
+    return i64(self.pages[s].readU64LE(at + HEADER));
+}
+function recordSize(expires: i64, keyLength: i64, valueLength: i64): i64 {
+    let n = HEADER + keyLength + valueLength; if (expires !== 0) { n += 8; }
+    return (n + 7) & ~7;
+}
+/** Writes a record of SIZE bytes (recordSize) at AT of PAGE, straight into the page: a record built apart and then
+ * copied in cost every write a second copy. */
+function writeRecord(
+    page: mut bytes, at: i64, size: i64, type: i64, db: i64, sub: i64, expires: i64, key: bytes, value: bytes
+): void {
+    let flags = 0u; if (expires !== 0) { flags = EXPIRES; }
+    page.setU64LE(at, u64(size) | (u64(type) << 32u) | (u64(db) << 40u) | (flags << 48u) | (u64(sub) << 56u));
+    page.setU64LE(at + 8, u64(key.length) | (u64(value.length) << 32u));
+    let o = at + HEADER;
+    if (expires !== 0) { page.setU64LE(o, u64(expires)); o += 8; }
+    page.copyFrom(o, key, 0, key.length); o += key.length;
+    page.copyFrom(o, value, 0, value.length); o += value.length;
+    while (o < at + size) { page[o] = 0u; o += 1; }
+}
+/** Appends a record to the log; its ref (as a string's). */
+function Store.append(self: mut Store, type: i64, db: i64, sub: i64, expires: i64, key: bytes, value: bytes): u64 {
+    const size = recordSize(expires, key.length, value.length);
+    // Room for a COMMIT stays at the end, for a pass the next record carries into a new segment.
+    if (self.tail < 0 || self.fills[self.tail] + size + HEADER + 8 > self.pages[self.tail].length) { self.roll(size); }
+    const s = self.tail; const at = self.fills[s];
+    writeRecord(self.pages[s], at, size, type, db, sub, expires, key, value);
+    self.fills[s] = at + size;
+    self.logBytes += size;
+    return stringRef(s, at, expires !== 0);
+}
+/** Writes string DB/KEY = VALUE (EXPIRES: 0 for none) and points the index at it; OLD_AT is its slot (-1: a new key).
+ * Memory only, an equal-size record is written over in place. */
+export function Store.putString(
+    self: mut Store, h: u64, at: i64, db: i64, key: bytes, value: bytes, expires: i64
+): u64 {
+    const size = recordSize(expires, key.length, value.length);
+    if (at >= 0) {
+        const ref = self.refAt(at);
+        if (!refIsObject(ref)) {
+            const s = refSegment(ref); const o = refOffset(ref);
+            if (
+                !self.persistent && self.pages[s].length > 0 && i64(self.pages[s].readU64LE(o) & 4294967295u) === size
+            ) {
+                writeRecord(self.pages[s], o, size, STRING, db, 0, expires, key, value);
+                const kept = stringRef(s, o, expires !== 0);
+                self.setRefAt(at, kept);
+                return kept;
+            }
+            self.release(ref);
+        }
+    }
+    const ref = self.append(STRING, db, 0, expires, key, value);
+    self.live[refSegment(ref)] += size; self.liveBytes += size;
+    if (at >= 0) { self.setRefAt(at, ref); } else { self.insert(h, ref); }
+    return ref;
+}
+/** The record of REF no longer holds a key. */
+export function Store.release(self: mut Store, ref: u64): void {
+    if (refIsObject(ref)) { return; }
+    const s = refSegment(ref); const o = refOffset(ref);
+    let size: i64 = 0;
+    if (self.pages[s].length > 0) { size = i64(self.pages[s].readU64LE(o) & 4294967295u); }
+    else { size = i64(readCold(self.files[s]!, o, 8).readU64LE(0) & 4294967295u); }
+    self.live[s] -= size; self.liveBytes -= size;
+}
+/** Appends a log record (EFFECT, IMAGE, TOMBSTONE, EXPIRY) when the store persists. */
+export function Store.log(self: mut Store, type: i64, db: i64, sub: i64, expires: i64, key: bytes, value: bytes): i64 {
+    if (!self.persistent) { return -1; }
+    const ref = self.append(type, db, sub, expires, key, value);
+    return self.position(ref);
+}
+/** The log position of a ref's place: its segment's sequence, then its offset, so positions order as the log. */
+export function Store.position(self: Store, ref: u64): i64 {
+    return self.seqs[refSegment(ref)] * 4294967296 + refOffset(ref);
+}
+
+// ---- segments -----------------------------------------------------------------------------------
+
+/** The size of the next segment: a quarter of the live bytes as a power of two, at least 1 MB (or the largest, when
+ * that is smaller) and at most the largest. */
+export function Store.nextSegmentBytes(self: Store): i64 {
+    let bytes = MIN_SEGMENT_BYTES; if (bytes > self.segmentBytes) { bytes = self.segmentBytes; }
+    while (bytes < self.segmentBytes && bytes * 4 < self.liveBytes) { bytes *= 2; }
+    return bytes;
+}
+/** Starts a new tail segment with room for SIZE bytes. The last pass's records in the old one are committed as
+ * continued, so recovery counts them only with the rest. */
+function Store.roll(self: mut Store, size: i64): void {
+    if (self.persistent && self.tail >= 0 && self.passSegment >= 0) { self.commitPass(true); }
+    let bytes = self.nextSegmentBytes(); while (bytes < size + HEADER * 2) { bytes *= 2; }
+    let s: i64 = -1;
+    if (self.freeSegments.length > 0) { s = self.freeSegments.pop()!; }
+    else {
+        s = self.pages.length;
+        self.pages.push(b""); self.seqs.push(0); self.fills.push(0); self.live.push(0); self.written.push(0);
+        self.files.push(undefined); self.open.push(false); self.segmentGens.push(0); self.reads.push(0);
+    }
+    self.pages[s] = new Array(bytes).fill(0u);
+    self.seqs[s] = self.nextSeq; self.nextSeq += 1;
+    self.fills[s] = 0; self.live[s] = 0; self.written[s] = 0; self.reads[s] = 0;
+    self.residentBytes += bytes;
+    if (self.persistent) {
+        // READ too: an evicted segment is read back from its file.
+        try {
+            const f = self.dir!.open(segmentName(self.seqs[s]), READ | WRITE | CREATE);
+            self.files[s] = f;
+            self.open[s] = true;
+            // The folder holds the new file before any commit in it is synced: a power cut drops an entry not synced.
+            self.folderGen = self.writeGen + 1;
+        } catch (e) {
+            console.log(`vokdb kv: a segment file failed: ${e.message()}`);
+            self.failed = true;
+        }
+        self.passSegment = s; self.passFrom = 0;
+    }
+    self.tail = s;
+}
+function segmentName(seq: i64): string { return `${radix(u64(seq), 16).padStart(16, "0")}.log`; }
+/** The segments in log order. */
+export function Store.order(self: Store): Vec<i64> {
+    let out: Vec<i64> = [];
+    // A freed segment waits for the sync that drops its file (doomed): compaction took it again, and read a freed file.
+    for (const s of range(0, self.pages.length)) { if (self.seqs[s] > 0 && !self.doomed.includes(s)) { out.push(s); } }
+    out.sort((a, b) => self.seqs[a] < self.seqs[b]);
+    return out;
+}
+/** Bytes of segment S that hold no live string. */
+export function Store.garbage(self: Store, s: i64): i64 { return self.fills[s] - self.live[s]; }
+export function Store.isTail(self: Store, s: i64): bool { return s === self.tail; }
+/** The records of segment S from offset AT: each record's ref and its next offset (Store.recordAt reads it). */
+export function Store.next(self: mut Store, s: i64, at: i64): i64 {
+    if (at >= self.fills[s]) { return -1; }
+    const page = self.page(s);
+    return at + i64(page.readU64LE(at) & 4294967295u);
+}
+export function Store.placeOf(self: Store, s: i64, at: i64): u64 { return stringRef(s, at, false); }
+export function Store.fill(self: Store, s: i64): i64 { return self.fills[s]; }
+/** Drops segment S: its memory now, its file after the next sync (the records moved out of it are durable then). */
+export function Store.free(self: mut Store, s: i64): void {
+    // The records moved out of S are written first, so the sync that covers S's generation covers them.
+    if (self.persistent) { self.write(); }
+    self.residentBytes -= self.pages[s].length;
+    self.logBytes -= self.fills[s];
+    self.liveBytes -= self.live[s];
+    self.pages[s] = b"";
+    if (self.persistent) {
+        self.writeGen += 1;
+        self.doomed.push(s);
+        self.doomGens.push(self.writeGen);
+    } else {
+        self.seqs[s] = 0;
+        self.freeSegments.push(s);
+    }
+}
+
+// ---- persistence --------------------------------------------------------------------------------
+
+/** Opens the store's segment files in DIR, in log order, and reads none of them: the key space reads each once as it
+ * replays it (Keyspace.recover), then cuts a torn pass at the end (Store.recovered). */
+export function Store.attach(self: mut Store, dir: Dir): void throws IoError {
+    self.persistent = true; self.dir = dir;
+    let names = dir.list("");
+    names = names.filter(n => n.endsWith(".log") && n.byteLength === 20);
+    names.sort((a, b) => a < b);
+    try {
+        for (const name of names) {
+            // Only the names segmentName writes: another file in the folder is not a segment.
+            const seq = parseRadix(name.byteSlice(0, 16), 16).valueOr(-1);
+            if (seq < 0 || segmentName(seq) !== name) { continue; }
+            const file = dir.open(name, READ | WRITE);
+            let size: i64 = 0;
+            try { size = dir.info(name).size; } catch (e) { file.dispose(); throw e; }
+            self.pages.push(b""); self.seqs.push(seq); self.fills.push(size); self.live.push(0);
+            self.written.push(size); self.files.push(file); self.open.push(true); self.segmentGens.push(0);
+            self.reads.push(0);
+            self.logBytes += size;
+            if (seq >= self.nextSeq) { self.nextSeq = seq + 1; }
+        }
+    } catch (e) {
+        self.closeFiles();
+        self.pages = []; self.seqs = []; self.fills = []; self.live = [];
+        self.written = []; self.files = []; self.open = []; self.segmentGens = []; self.reads = [];
+        self.logBytes = 0;
+        throw e;
+    }
+}
+/** Closes all open segment file handles and the directory handle owned by this store. */
+export function Store.closeFiles(self: mut Store): void {
+    for (const i of range(0, self.files.length)) {
+        if (!self.open[i]) { continue; }
+        const f = self.files[i];
+        if (f !== undefined) { f.dispose(); }
+        self.open[i] = false;
+    }
+    const dir = self.dir;
+    if (dir !== undefined) { dir.dispose(); self.dir = undefined; }
+}
+/** Ends a recovery: the log is cut after the last pass whose commit checks, at GOOD_END of segment GOOD_SEGMENT (-1:
+ * none), and the last segment takes appends. */
+export function Store.recovered(self: mut Store, goodSegment: i64, goodEnd: i64): void {
+    self.cutAfter(goodSegment, goodEnd);
+    const order = self.order();
+    if (order.length > 0) {
+        self.tail = order[order.length - 1];
+        self.passSegment = self.tail;
+        self.passFrom = self.fills[self.tail];
+        const t = self.tail;
+        let bytes = self.nextSegmentBytes(); while (bytes < self.fills[t] + HEADER * 2) { bytes *= 2; }
+        let page: bytes = new Array(bytes).fill(0u);
+        page.copyFrom(0, self.page(t), 0, self.fills[t]);
+        self.residentBytes += bytes - self.pages[t].length;
+        self.pages[t] = page;
+    }
+}
+/** What the commits of segment S cover (it is in memory, Store.hold). */
+export function Store.commitsOf(self: Store, s: i64): Commits { return commits(self.pages[s]); }
+/** What the commits of a segment's bytes cover: the end of the last one (whole), the end of the last that ends a pass
+ * (good; -1 when none), and whether a record or checksum is broken. */
+export type Commits = { whole: i64; good: i64; broken: bool; };
+function commits(page: bytes): Commits {
+    let at: i64 = 0; let from: i64 = 0; let good: i64 = -1;
+    while (at < page.length) {
+        if (at + HEADER > page.length) { return { whole: from, good, broken: true }; }
+        const w0 = page.readU64LE(at);
+        const size = i64(w0 & 4294967295u);
+        if (size < HEADER || at + size > page.length) { return { whole: from, good, broken: true }; }
+        if (i64((w0 >> 32u) & 255u) === COMMIT) {
+            if (size < HEADER + 8 || (page.readU64LE(at + HEADER) & 4294967295u) !== crc32cRange(page, from, at)) {
+                return { whole: from, good, broken: true };
+            }
+            from = at + size;
+            if (((w0 >> 48u) & CONTINUED) === 0u) { good = from; }
+        }
+        at += size;
+    }
+    return { whole: from, good, broken: false };
+}
+/** Cuts the log after the last pass whose commit checks, at GOOD_END of segment GOOD_SEGMENT (-1: none): a pass's records
+ * count only with their whole commit (a pass that went on in the next segment, with its continued commits). Segments
+ * past the cut go, files and all. */
+function Store.cutAfter(self: mut Store, goodSegment: i64, goodEnd: i64): void {
+    let past = goodSegment < 0;
+    for (const s of self.order()) {
+        if (past) {
+            self.files[s]!.dispose(); self.open[s] = false;
+            try { self.dir!.remove(segmentName(self.seqs[s])); } catch {}
+            self.residentBytes -= self.pages[s].length; self.logBytes -= self.fills[s];
+            self.pages[s] = b""; self.seqs[s] = 0; self.fills[s] = 0; self.written[s] = 0; self.freeSegments.push(s);
+            continue;
+        }
+        if (s === goodSegment) {
+            past = true;
+            if (goodEnd < self.fills[s]) {
+                self.logBytes -= self.fills[s] - goodEnd;
+                self.fills[s] = goodEnd; self.written[s] = goodEnd;
+                try { self.files[s]!.truncate(goodEnd); } catch {}
+            }
+        }
+    }
+}
+/** Commits the records the pass appended: a COMMIT with their checksum. */
+function Store.commitPass(self: mut Store, continued: bool): void {
+    const s = self.passSegment;
+    if (s < 0 || self.fills[s] === self.passFrom) { return; }
+    const sum = crc32cRange(self.pages[s], self.passFrom, self.fills[s]);
+    let commit = b"";
+    let flags = 0u; if (continued) { flags = CONTINUED; }
+    writeU64LE(commit, u64(HEADER + 8) | (u64(COMMIT) << 32u) | (flags << 48u));
+    writeU64LE(commit, 8u << 32u);
+    writeU64LE(commit, sum);
+    const at = self.fills[s];
+    self.pages[s].copyFrom(at, commit, 0, commit.length);
+    self.fills[s] = at + commit.length;
+    self.logBytes += commit.length;
+    self.passFrom = self.fills[s];
+}
+/** Ends the pass: commits its records and writes every segment's new bytes to its file (one pwrite each). False when a
+ * write failed (the caller stops: the log can no longer promise what it answered). */
+export function Store.write(self: mut Store): bool {
+    if (!self.persistent) { return true; }
+    if (self.failed) { return false; }
+    self.commitPass(false);
+    let wrote = false;
+    for (const s of range(0, self.pages.length)) {
+        if (self.seqs[s] === 0 || !self.open[s] || self.written[s] >= self.fills[s]) { continue; }
+        if (!wrote) { self.writeGen += 1; wrote = true; }
+        try {
+            const slice = self.pages[s].slice(self.written[s], self.fills[s]);
+            const n = self.files[s]!.writeAt(self.written[s], slice);
+            if (n !== slice.length) {
+                console.log(`vokdb kv: short log write (${n}/${slice.length})`);
+                return false;
+            }
+        } catch (e) {
+            console.log(`vokdb kv: a log write failed: ${e.message()}`);
+            return false;
+        }
+        self.written[s] = self.fills[s];
+        self.segmentGens[s] = self.writeGen;
+    }
+    if (self.tail >= 0) { self.passSegment = self.tail; self.passFrom = self.fills[self.tail]; }
+    return true;
+}
+/** Makes the log durable now: the pass written, each written file synced, then the segments emptied before it gone.
+ * A failure means the log can no longer promise what it answered: the caller stops. */
+export function Store.flush(self: mut Store): void throws IoError {
+    if (!self.persistent) { return; }
+    // EIO: Store.write and Syncs.run report the failure.
+    if (!self.write()) { throw osError(-5); }
+    const gen = self.writeGen;
+    if (!self.toSync().run()) { throw osError(-5); }
+    self.synced(gen);
+}
+/** Whether written bytes, or an emptied segment, wait for a sync. */
+export function Store.dirty(self: Store): bool { return self.writeGen > self.syncedGen; }
+/** What a sync covers: the files written since the last one, and the folder once a new segment's file is in it. */
+export type Syncs = { files: Vec<Stream>; folder: Option<Dir>; };
+/** What the next sync covers: run it (on any task), then call Store.synced with `writeGen` as it was. */
+export function Store.toSync(self: Store): Syncs {
+    let files: Vec<Stream> = [];
+    for (const s of range(0, self.pages.length)) {
+        if (self.open[s] && self.segmentGens[s] > self.syncedGen) { files.push(self.files[s]!); }
+    }
+    return { files, folder: self.folderGen > self.syncedGen ? self.dir : undefined };
+}
+/** Syncs each file, then the folder; false when one failed (it is reported). */
+export function Syncs.run(self: Syncs): bool {
+    try {
+        for (const f of self.files) { if (!f.sync()) { return false; } }
+        const folder = self.folder;
+        if (folder !== undefined && !folder.sync()) { return false; }
+        return true;
+    } catch (e) {
+        console.log(`vokdb kv: a log sync failed: ${e.message()}`);
+        return false;
+    }
+}
+/** A sync of what toSync gave at generation GEN finished: the segments emptied by then go, files and all. */
+export function Store.synced(self: mut Store, gen: i64): void {
+    if (gen > self.syncedGen) { self.syncedGen = gen; }
+    let keep: Vec<i64> = []; let keepGens: Vec<i64> = [];
+    for (const k of range(0, self.doomed.length)) {
+        const s = self.doomed[k];
+        if (self.doomGens[k] > gen) { keep.push(s); keepGens.push(self.doomGens[k]); continue; }
+        self.files[s]!.dispose(); self.open[s] = false;
+        try { self.dir!.remove(segmentName(self.seqs[s])); } catch {}
+        self.seqs[s] = 0; self.freeSegments.push(s);
+    }
+    self.doomed = keep; self.doomGens = keepGens;
+}
+/** Gives back the memory of written segments, coolest first (Store.coolest), until the resident bytes are at most
+ * BUDGET; their reads go to the files (pread). */
+export function Store.evict(self: mut Store, budget: i64): void {
+    for (const s of self.coolest()) {
+        if (self.residentBytes <= budget) { return; }
+        self.drop(s);
+    }
+}
+/** Gives back segment S's memory when it is written, not the tail and not being compacted: its reads go to the file. */
+function Store.drop(self: mut Store, s: i64): void {
+    if (s === self.tail || s === self.busy || self.pages[s].length === 0 || self.written[s] < self.fills[s]) { return; }
+    self.residentBytes -= self.pages[s].length;
+    self.pages[s] = b"";
+    self.reads[s] = 0;
+}
+/** The live segments, the least read first; of equal heat, the oldest first. */
+export function Store.coolest(self: Store): Vec<i64> {
+    let out = self.order();
+    out.sort((a, b) => self.reads[a] < self.reads[b] || (self.reads[a] === self.reads[b] && self.seqs[a] < self.seqs[b]));
+    return out;
+}
+function Store.reload(self: mut Store, s: i64): void {
+    // The read is the page: a copy into a page of its own was a second segment of garbage for each reload.
+    const page = readCold(self.files[s]!, 0, self.fills[s]);
+    assert(page.length === self.fills[s]);
+    self.pages[s] = page;
+    self.residentBytes += page.length;
+}
+
+// ---- containers ---------------------------------------------------------------------------------
+
+/** A new container DB/KEY of KIND in slot BOX of its pool, indexed at hash H (a key the index does not hold). */
+export function Store.newObject(self: mut Store, h: u64, db: i64, key: bytes, kind: i64, box: i64): i64 {
+    let o: i64 = -1;
+    if (self.freeObjects.length > 0) {
+        o = self.freeObjects.pop()!;
+        self.objectDbs[o] = db; self.objectKeys[o] = key; self.objectKinds[o] = kind; self.objectBoxes[o] = box;
+        self.objectExpires[o] = 0; self.objectBases[o] = -1;
+    } else {
+        o = self.objectDbs.length;
+        self.objectDbs.push(db); self.objectKeys.push(key); self.objectKinds.push(kind); self.objectBoxes.push(box);
+        self.objectExpires.push(0); self.objectBases.push(-1);
+    }
+    self.insert(h, objectRef(kind, o, false));
+    return o;
+}
+/** Gives object O's number back (its index entry is gone). */
+export function Store.dropObject(self: mut Store, o: i64): void {
+    self.objectKeys[o] = b""; self.objectKinds[o] = NONE; self.objectBoxes[o] = -1;
+    self.freeObjects.push(o);
+}

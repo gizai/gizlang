@@ -1,0 +1,849 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/resplat/model: ReSplat (Xu, Barath, Geiger and Pollefeys, "ReSplat: Learning Recurrent Gaussian
+// Splatting", ECCV 2026; code and weights MIT): 3D Gaussians from a few posed pictures in one pass, then refined by
+// their own rendering error. The checkpoint is read as published (resplat-*.pth).
+//
+// A pass: each view's depth from multi-view stereo (UniMatch's CNN and transformer, a plane-sweep cost volume over
+// log depth, DINOv2 ViT-B's features, a DPT upsampler); a Gaussian a 4 x 4 block of pixels from those features and the
+// depth, through a point transformer over each Gaussian's nearest neighbors; then rounds of: render every view, read
+// the error through ResNet-18's first layers, and add the update a second point transformer gives.
+import * as Profile from "vok/profile";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {BF16, F32, Tensor, fromData} from "../../tensor/core.vok";
+import * as Math from "vok/math";
+import {inverse, inverted, rotationOf, matrix, cells} from "vok/geometry";
+import {OP_RELU} from "../../tensor/lazy.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Scope} from "../../netops/linear.vok";
+import {aligned, area, edged, imagenet, nearest, shuffled, unshuffled} from "../../netops/resize.vok";
+import * as Knn from "../../netops/knn.vok";
+import * as Swin from "../../netops/swin.vok";
+import {sinePositions} from "../../netops/positions.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Dinov2 from "../../parts/dinov2.vok";
+import {PATCH, Vit, vit} from "../../parts/dinov2.vok";
+import * as Dpt from "../../parts/dpt.vok";
+import * as Weights from "../../weights.vok";
+import {CAMERA, Raster, plyComments, readPly, render, splatWidth, writePly} from "../../render/gaussians.vok";
+import {SH0} from "vok/meshdraw";
+import * as Resnet from "../../parts/resnet.vok";
+import * as Tile from "../../tile/ir.vok";
+import {kernel, room} from "../../tile/launch.vok";
+
+/** The network on a GPU: its tensors by their checkpoint names less "encoder.". */
+export type Model = { w: Scope; vit: Vit; gpu: Gpu; };
+/** A posed picture: its camera to world matrix (OpenCV axes, row by row), its intrinsics over the picture's width and
+ * height (row by row), and the depths its scene lies between. */
+export type View = { c2w: Vec<f64>; k: Vec<f64>; near: f64; far: f64; };
+/** The distance between the centers of two cameras (camera to world matrices, by rows). */
+export function centerDistance(a: Vec<f64>, b: Vec<f64>): f64 {
+    let d = 0.0; for (const e of [3, 7, 11]) { d += (a[e] - b[e]) * (a[e] - b[e]); } return Math.sqrt(d);
+}
+/** The mean distance between neighboring views of a path (0 for one view). */
+export function spacing(views: Vec<View>): f64 {
+    let sum = 0.0; for (const i of range(1, views.length)) { sum += centerDistance(views[i].c2w, views[i - 1].c2w); }
+    return sum / f64(Math.maxI64(views.length - 1, 1));
+}
+/** The model of the checkpoint `file` (a ReSplat .pth, or safetensors of the same names) on `gpu`. */
+export function load(file: string, gpu: Gpu): Model throws string {
+    let named = Weights.load(file, gpu, (name): string => name.startsWith("encoder.") ? name.slice(8) : "");
+    if (!named.has("depth_predictor.pretrained.pos_embed") || !named.has("update_head.6.weight")) {
+        throw `${file}: not a ReSplat checkpoint with refinement`;
+    }
+    // The multi-view blocks' tokens are taken with each block's pixels first and the channels last (Model.viewBlock):
+    // their weights over a token's values are put in that order once here.
+    let blocks: Vec<string> = [];
+    for (const name of named.keys()) { if (name.endsWith(".proj1.weight") && named.has(name.replace(".proj1.", ".conv."))) { blocks.push(name.slice(0, name.length - 13)); } }
+    for (const at of blocks) {
+        const one = named.get(`${at}.proj1.weight`)!; const o = one.shape[0]; const c = one.shape[1] / 16;
+        named.set(`${at}.proj1.weight`, one.reshape([o, c, 16]).permute([0, 2, 1]).contiguous().reshape([o, 16 * c]));
+        for (const name of [`${at}.proj2.weight`, `${at}.proj2.bias`, `${at}.norm2.weight`, `${at}.norm2.bias`]) {
+            const t = named.get(name)!; const rest = t.size() / (16 * c);
+            named.set(name, t.reshape([c, 16, rest]).permute([1, 0, 2]).contiguous().reshape(t.shape));
+        }
+    }
+    const w = Linears.scopeOf(named);
+    return { w: w, vit: vit(w, "depth_predictor.pretrained."), gpu: gpu };
+}
+
+// ---- Depth ----------------------------------------------------------------------------------------------------------
+/** The views ([v, 3, h, w], 0 to 1) less ImageNet's mean, over its spread, one [3, h, w] a view. */
+export function Model.normalized(self: Model, images: Tensor): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, images.shape[0])) { out.push(imagenet(images.slice(0, i, i + 1).reshape([3, images.shape[2], images.shape[3]]))); }
+    return out;
+}
+/** Instance norm of x ([c, h, w]): each channel less its mean, over the square root of its variance plus 1e-5. */
+function instanceNorm(x: Tensor, relu: bool): Tensor {
+    const y = Conv.instanceNorm(x, 1.0e-5);
+    return relu ? TensorLazy.lazy(y).relu().eval() : y;
+}
+/** Residual block `name` of UniMatch's CNN: two 3 x 3 convolutions each instance-normed and through ReLU, plus x (a
+ * strided 1 x 1 convolution and a norm when the size or width changes), through ReLU. */
+function Model.block(self: Model, x: Tensor, name: string, stride: i64): Tensor {
+    const y = instanceNorm(self.w.conv2d(instanceNorm(self.w.conv2d(x, `${name}.conv1`, stride), true), `${name}.conv2`), true);
+    const skip = self.w.named.has(`${name}.downsample.0.weight`) ? instanceNorm(self.w.conv2d(x, `${name}.downsample.0`, stride, 0), false) : x;
+    return TensorLazy.lazy(skip).add(TensorLazy.lazy(y)).relu().eval();
+}
+/** UniMatch's CNN features of a normalized view ([3, h, w]): 64 channels at 1/2, 96 at 1/4 and 128 at 1/8. */
+export function Model.cnn(self: Model, x: Tensor): Vec<Tensor> {
+    const b = "depth_predictor.backbone.";
+    const half = self.block(self.block(instanceNorm(self.w.conv2d(x, `${b}conv1`, 2, 3), true), `${b}layer1.0`, 1), `${b}layer1.1`, 1);
+    const quarter = self.block(self.block(half, `${b}layer2.0`, 2), `${b}layer2.1`, 1);
+    const eighth = self.w.conv2d(self.block(self.block(quarter, `${b}layer3.0`, 2), `${b}layer3.1`, 1), `${b}conv2`);
+    return [half, quarter, eighth];
+}
+/** DINOv2's maps of the normalized views ([768, h / 14, w / 14] after blocks 3, 6, 9 and 12, each view's): the views
+ * resized to multiples of 14 (bilinear, aligned corners) first. */
+export function Model.mono(self: Model, views: Vec<Tensor>): Vec<Vec<Tensor>> {
+    const h = views[0].shape[1] / PATCH * PATCH; const w = views[0].shape[2] / PATCH * PATCH;
+    let xs: Vec<Tensor> = []; for (const v of views) { xs.push(aligned(v, h, w)); }
+    const tokens = self.vit.tokens(xs, [2, 5, 8, 11]);
+    let out: Vec<Vec<Tensor>> = [];
+    for (const i of range(0, views.length)) {
+        let mine: Vec<Tensor> = []; for (const t of tokens) { mine.push(self.vit.map(t, i, h / PATCH, w / PATCH)); }
+        out.push(mine);
+    }
+    return out;
+}
+
+// ---- Multi-view transformer -----------------------------------------------------------------------------------------
+/** The `m` views nearest each view (by camera center, the view itself not among them), nearest first, or all the
+ * others for three views or fewer. */
+export function neighbors(views: Vec<View>, m: i64): Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = []; const n = views.length;
+    for (const i of range(0, n)) {
+        let order: Vec<i64> = []; let d: Vec<f64> = [];
+        for (const j of range(0, n)) { d.push(centerDistance(views[i].c2w, views[j].c2w)); order.push(j); }
+        order.sort((a: i64, b: i64): bool => d[a] < d[b] || (d[a] === d[b] && a < b));
+        let near: Vec<i64> = []; for (const j of order) { if (j !== i && (near.length < m || n <= 3)) { near.push(j); } }
+        out.push(near);
+    }
+    return out;
+}
+/** Rows x through linear `name` without a bias, the products in BF16. */
+function Model.plain(self: Model, x: Tensor, name: string): Tensor {
+    return TensorCore.lazyMatmulIn(x, false, self.w.w(`${name}.weight`), true, BF16).evalIn(F32);
+}
+/** One attention layer `name` of the transformer: each view's pixels (rows `source`, view after view) attend within
+ * their windows (k x k a view, shifted when `shift`) to the same windows of `keys` views (the view itself, or its
+ * neighbors), then merge and norm1; with an MLP (cross attention) the message goes through it with the source and norm2. */
+function Model.layer(
+    self: Model, source: Tensor, target: Tensor, name: string, near: Vec<Vec<i64>>, h: i64, w: i64, k: i64, shift: bool, mask: Tensor
+): Tensor {
+    const v = near.length; const c = source.shape[1]; const l = (h / k) * (w / k); const m = near[0].length;
+    const order = shift ? Swin.windowOrder(h, w, h / k, w / k, h / k / 2, w / k / 2) : Swin.windowOrder(h, w, h / k, w / k, 0, 0);
+    let qIds: Vec<i64> = []; let kIds: Vec<i64> = []; let back: Vec<i64> = new Array(v * h * w).fill(0);
+    for (const i of range(0, v)) {
+        for (const at of range(0, h * w)) { qIds.push(i * h * w + order[at]); back[i * h * w + order[at]] = i * h * w + at; }
+        for (const win of range(0, k * k)) {
+            // Pixel first, view second, as the reference lays the keys out; its shift mask, tiled view by view,
+            // so lands on them in that order, and the weights learned it so.
+            for (const at of range(0, l)) { for (const j of near[i]) { kIds.push(j * h * w + order[win * l + at]); } }
+        }
+    }
+    const q = self.plain(source, `${name}.q_proj`).take(qIds).reshape([v * k * k, l, c]);
+    const keys = self.plain(target, `${name}.k_proj`).take(kIds).reshape([v * k * k, m * l, c]);
+    const values = self.plain(target, `${name}.v_proj`).take(kIds).reshape([v * k * k, m * l, c]);
+    let scores = TensorLazy.lazy(TensorCore.batchMatmul(q, false, keys, true).reshape([v, k * k, l, m, l]))
+        .mul(TensorLazy.lazy(TensorCore.full([1, 1, 1, 1, 1], 1.0 / sqrt(f64(c))).on(self.gpu)));
+    if (shift) { scores = scores.add(TensorLazy.lazy(mask.reshape([1, k * k, l, 1, l]))); }
+    const attn = scores.eval().reshape([v * k * k, l, m * l]).softmax();
+    const message = TensorCore.batchMatmul(attn, false, values, false).reshape([v * h * w, c]).take(back);
+    let out = self.w.layerNorm(self.plain(message, `${name}.merge`), `${name}.norm1`, 1.0e-5);
+    if (self.w.named.has(`${name}.mlp.0.weight`)) {
+        const u = TensorLazy.lazy(self.plain(TensorCore.concat([source, out], 1), `${name}.mlp.0`)).geluErf().eval();
+        out = self.w.layerNorm(self.plain(u, `${name}.mlp.2`), `${name}.norm2`, 1.0e-5);
+    }
+    return TensorLazy.lazy(source).add(TensorLazy.lazy(out)).eval();
+}
+/** UniMatch's multi-view transformer over the views' 1/8 features ([128, h, w] each): a sine position within each of
+ * 2 x 2 windows, then layers of self attention and of cross attention to the `near` views with an MLP, in k x k windows
+ * (k 2, 4 past 96 columns, 8 past 192), every second layer shifted. */
+export function Model.multiView(self: Model, features: Vec<Tensor>, near: Vec<Vec<i64>>): Vec<Tensor> {
+    const c = features[0].shape[0]; const h = features[0].shape[1]; const w = features[0].shape[2]; const v = features.length;
+    const k = w > 192 ? 8 : w > 96 ? 4 : 2;
+    const one = fromData([(h / 2) * (w / 2), c], sinePositions(c, h / 2, w / 2, 1.0)).on(self.gpu)
+        .transpose().contiguous().reshape([c, 1, h / 2, 1, w / 2]);
+    let rows: Vec<Tensor> = [];
+    for (const f of features) {
+        const placed = TensorLazy.lazy(f.reshape([c, 2, h / 2, 2, w / 2])).add(TensorLazy.lazy(one)).eval();
+        rows.push(placed.reshape([c, h * w]).transpose());
+    }
+    let x = TensorCore.concat(rows, 0);
+    const mask = fromData([k * k * (h / k) * (w / k) * (h / k) * (w / k)], Swin.shiftMask(h, w, h / k, w / k, h / k / 2, w / k / 2)).on(self.gpu);
+    let selves: Vec<Vec<i64>> = []; for (const i of range(0, v)) { selves.push([i]); }
+    for (let i: i64 = 0; self.w.named.has(`depth_predictor.transformer.layers.${i}.self_attn.q_proj.weight`); i += 1) {
+        const at = `depth_predictor.transformer.layers.${i}`; const shift = i % 2 === 1;
+        // The neighbors' keys and values are the block's input, from before its self attention.
+        const input = x;
+        x = self.layer(x, x, `${at}.self_attn`, selves, h, w, k, shift, mask);
+        x = self.layer(x, input, `${at}.cross_attn_ffn`, near, h, w, k, shift, mask);
+    }
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, v)) { out.push(x.slice(0, i * h * w, (i + 1) * h * w).transpose().reshape([c, h, w])); }
+    return out;
+}
+
+// ---- Cost volume ----------------------------------------------------------------------------------------------------
+/** The depth candidates of the plane sweep, evenly spaced in log depth from near to far. */
+export const CANDIDATES: i64 = 128;
+/** The pixels a cost program takes. */
+const COST_PIXELS: i64 = 32;
+/** 3 x 3 product a b (row by row). */
+function times(a: Vec<f64>, b: Vec<f64>): Vec<f64> {
+    let out: Vec<f64> = [];
+    for (const r of range(0, 3)) { for (const c of range(0, 3)) { out.push(a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]); } }
+    return out;
+}
+/** The plane-sweep cost of each view against its `near` views from their features ([c, h, w] each, at 1/8): for each
+ * pixel and log-depth candidate, the mean over the neighbors of the dot product (over the square root of c) of the
+ * view's feature with the neighbor's, sampled (bilinear, zero outside) where that point lands in it. [D, h, w] a view.
+ * A bilinear sample's dot product is the same mix of the dot products with the four pixels around it, and the depth
+ * candidates of a pixel land on the same few pixels again and again: so each view's pixels are multiplied with all
+ * its neighbors' pixels once (one product on the matrix cores) and each candidate mixes four of those numbers. */
+export function Model.costs(self: Model, features: Vec<Tensor>, views: Vec<View>, near: Vec<Vec<i64>>): Vec<Tensor> {
+    const c = features[0].shape[0]; const h = features[0].shape[1]; const w = features[0].shape[2];
+    const v = features.length; const m = near[0].length;
+    // The features as BF16 rows: the kernel's gathers read half the bytes (its sums stay F32).
+    let rows: Vec<Tensor> = []; for (const f of features) { rows.push(f.reshape([c, h * w]).transpose()); }
+    const all = TensorCore.concat(rows, 0).cast(BF16);
+    let cams: Vec<f32> = [];
+    for (const i of range(0, v)) {
+        const k = views[i].k; const scaled = [k[0] * f64(w), k[1] * f64(w), k[2] * f64(w), k[3] * f64(h), k[4] * f64(h), k[5] * f64(h), 0.0, 0.0, 1.0];
+        for (const j of near[i]) {
+            // The neighbor's camera from the view's: inverse(c2w_j) c2w_i, so a point at depth z of pixel p lands at
+            // K (R K^-1 p z + t): M p z + K t.
+            const a = views[i].c2w; const b = views[j].c2w;
+            const rb = [b[0], b[1], b[2], b[4], b[5], b[6], b[8], b[9], b[10]]; const ra = [a[0], a[1], a[2], a[4], a[5], a[6], a[8], a[9], a[10]];
+            const rbt = [rb[0], rb[3], rb[6], rb[1], rb[4], rb[7], rb[2], rb[5], rb[8]];
+            const r = times(rbt, ra); const d = [a[3] - b[3], a[7] - b[7], a[11] - b[11]];
+            const t = [rbt[0] * d[0] + rbt[1] * d[1] + rbt[2] * d[2], rbt[3] * d[0] + rbt[4] * d[1] + rbt[5] * d[2], rbt[6] * d[0] + rbt[7] * d[1] + rbt[8] * d[2]];
+            const mm = times(times(scaled, r), Math.inverse3(scaled));
+            for (const e of mm) { cams.push(e); }
+            for (const row of range(0, 3)) { cams.push(scaled[row * 3] * t[0] + scaled[row * 3 + 1] * t[1] + scaled[row * 3 + 2] * t[2]); }
+            for (const e of [f64(j), Math.log(views[i].near), Math.log(views[i].far), 0.0]) { cams.push(e); }
+        }
+    }
+    const n = h * w;
+    let costs: Vec<Tensor> = [];
+    for (const i of range(0, v)) {
+        let others: Vec<Tensor> = []; for (const j of near[i]) { others.push(all.slice(0, j * n, (j + 1) * n)); }
+        const dots = TensorCore.lazyMatmulIn(all.slice(0, i * n, (i + 1) * n), false, TensorCore.concat(others, 0), true, BF16).evalIn(F32);
+        const table = fromData([m * 16, 1], cams.slice(i * m * 16, (i + 1) * m * 16)).on(self.gpu);
+        const out = COST.run([Tile.cdiv(n, COST_PIXELS), CANDIDATES], [room(dots, [CANDIDATES, n], F32), dots, table],
+            [f64(m), f64(h), f64(w), f64(c)])[0];
+        costs.push(out.reshape([CANDIDATES, h, w]));
+    }
+    return costs;
+}
+/** Program (pixel block, candidate d) of Model.costs for one view: outputs [D, h w]; dots [h w, m h w] (each pixel's
+ * dot products with every pixel of each neighbor); cameras [m 16, 1]: per neighbor M (9), K t (3), the neighbor, log
+ * near, log far. */
+const COST = kernel((p, a): void => {
+    const m = i64(a[0]); const h = i64(a[1]); const w = i64(a[2]); const c = i64(a[3]); const P = COST_PIXELS; const n = h * w;
+    const cams = p.read(2, [1, 1]); const dots = p.read(1, [1, 1]);
+    const first = p.id(0).mul(p.int(P)); const d = p.id(1);
+    const pixel = p.iota([P, 1], 0, Tile.I64).add(first.value(Tile.I64));
+    const alive = pixel.lt(p.integer(n));
+    const px = pixel.rem(p.integer(w)).to(Tile.F32); const py = pixel.div(p.integer(w)).to(Tile.F32);
+    let total = p.zeros([P, 1]);
+    for (const s of range(0, m)) {
+        const cam = (e: i64): Tile.Tile => cams.gather(p.integer(s * 16 + e));
+        const depth = cam(13).add(d.value(Tile.F32).mul(p.k(1.0 / f64(CANDIDATES - 1))).mul(cam(14).sub(cam(13)))).exp();
+        const at = (row: i64): Tile.Tile =>
+            cam(row * 3).mul(px).add(cam(row * 3 + 1).mul(py)).add(cam(row * 3 + 2)).mul(depth).add(cam(9 + row));
+        const deep = at(2).maximum(p.k(1.0e-3));
+        const u = at(0).div(deep); const v = at(1).div(deep);
+        const x0 = u.floor(); const y0 = v.floor(); const fx = u.sub(x0); const fy = v.sub(y0);
+        const row = pixel.mul(p.integer(m * n)).add(p.integer(s * n));
+        for (const corner of range(0, 4)) {
+            const dx = corner % 2; const dy = corner / 2;
+            const cx = x0.add(p.k(f64(dx))); const cy = y0.add(p.k(f64(dy)));
+            const inside = cx.ge(p.k(0.0)).and(cx.le(p.k(f64(w - 1)))).and(cy.ge(p.k(0.0))).and(cy.le(p.k(f64(h - 1)))).and(alive);
+            const weight = (dx === 1 ? fx : p.k(1.0).sub(fx)).mul(dy === 1 ? fy : p.k(1.0).sub(fy));
+            const at2 = inside.select(row.add(cy.to(Tile.I64).mul(p.integer(w))).add(cx.to(Tile.I64)), p.integer(0));
+            total = total.add(inside.select(weight.mul(dots.gather(at2)), p.k(0.0)));
+        }
+    }
+    const scale = p.k(1.0 / (Math.sqrt(f64(c)) * f64(m)));
+    p.write(0, [1, P]).putWindow(total.mul(scale).transpose(), [d, first], alive.transpose());
+});
+
+// ---- Depth ------------------------------------------------------------------------------------------------------------
+/** x through ReLU's smooth cousin GELU (erf). */
+function gelu(x: Tensor): Tensor { return TensorLazy.lazy(x).geluErf().eval(); }
+/** Rows x ([n, c]) through the 1 x 1 convolution `name` (weight [o, c, 1]) as a linear, products in BF16. */
+function Model.pointwise(self: Model, x: Tensor, name: string): Tensor {
+    return Rows.affine(x, self.w.w(`${name}.weight`), self.w.w(`${name}.bias`), BF16);
+}
+/** The UNet's residual block `at` on x ([c, h, w]): group norm, SiLU and a 3 x 3 convolution twice, plus x (through a
+ * 1 x 1 convolution when the width changes). */
+function Model.res(self: Model, x: Tensor, at: string): Tensor {
+    const h = self.w.conv2d(self.w.groupNorm(x, `${at}.in_layers.0`, 8, 1.0e-5, true), `${at}.in_layers.2`);
+    const y = self.w.conv2d(self.w.groupNorm(h, `${at}.out_layers.0`, 8, 1.0e-5, true), `${at}.out_layers.3`);
+    const skip = self.w.named.has(`${at}.skip_connection.weight`) ? self.w.conv2d(x, `${at}.skip_connection`, 1, 0) : x;
+    return TensorLazy.lazy(skip).add(TensorLazy.lazy(y)).eval();
+}
+/** The UNet's attention block `at` across the views (each [c, h, w]): every pixel of every view attends to all of
+ * them, heads of 32 channels (each head's q, k and v adjacent in qkv), plus x. */
+function Model.attention(self: Model, xs: Vec<Tensor>, at: string): Vec<Tensor> {
+    const c = xs[0].shape[0]; const t = xs[0].shape[1] * xs[0].shape[2]; const heads = c / 32; const n = xs.length * t;
+    let rows: Vec<Tensor> = [];
+    for (const x of xs) { rows.push(self.w.groupNorm(x, `${at}.norm`, 8, 1.0e-5).reshape([c, t]).transpose()); }
+    const qkv = self.pointwise(TensorCore.concat(rows, 0), `${at}.qkv`).reshape([n, heads, 3, 32]).permute([2, 1, 0, 3]).contiguous();
+    const part = (i: i64): Tensor => qkv.slice(0, i, i + 1).reshape([heads, n, 32]);
+    const scores = TensorLazy.lazy(TensorCore.batchMatmul(part(0), false, part(1), true))
+        .mul(TensorLazy.lazy(TensorCore.full([1, 1, 1], 1.0 / Math.sqrt(32.0)).on(self.gpu))).eval();
+    const mixed = TensorCore.batchMatmul(scores.softmax(), false, part(2), false).permute([1, 0, 2]).contiguous().reshape([n, c]);
+    const out = self.pointwise(mixed, `${at}.proj_out`);
+    let back: Vec<Tensor> = [];
+    for (const i of range(0, xs.length)) {
+        const y = out.slice(0, i * t, (i + 1) * t).transpose().reshape(xs[i].shape);
+        back.push(TensorLazy.lazy(xs[i]).add(TensorLazy.lazy(y)).eval());
+    }
+    return back;
+}
+/** The UNet `at` over the views (each [c, h, w]): its input blocks (residual blocks, strided convolutions down, and
+ * attention across views where the block has it), two middle residual blocks, output blocks on the skips (nearest
+ * upsampling and a convolution up), then group norm, SiLU and a convolution. */
+function Model.unet(self: Model, xs: Vec<Tensor>, at: string): Vec<Tensor> {
+    const each = (ys: Vec<Tensor>, f: (y: Tensor) => Tensor): Vec<Tensor> => { let o: Vec<Tensor> = []; for (const y of ys) { o.push(f(y)); } return o; };
+    let h = each(xs, (x): Tensor => self.w.conv2d(x, `${at}.input_blocks.0.0`));
+    let skips: Vec<Vec<Tensor>> = [h];
+    const has = (name: string): bool => self.w.named.has(`${name}.weight`);
+    for (let b: i64 = 1; has(`${at}.input_blocks.${b}.0.op`) || has(`${at}.input_blocks.${b}.0.in_layers.2`); b += 1) {
+        const block = `${at}.input_blocks.${b}`;
+        if (has(`${block}.0.op`)) { h = each(h, (x): Tensor => self.w.conv2d(x, `${block}.0.op`, 2, 1)); }
+        else {
+            h = each(h, (x): Tensor => self.res(x, `${block}.0`));
+            if (has(`${block}.1.qkv`)) { h = self.attention(h, `${block}.1`); }
+        }
+        skips.push(h);
+    }
+    h = each(each(h, (x): Tensor => self.res(x, `${at}.middle_block.0`)), (x): Tensor => self.res(x, `${at}.middle_block.2`));
+    for (let b: i64 = 0; has(`${at}.output_blocks.${b}.0.in_layers.2`); b += 1) {
+        const block = `${at}.output_blocks.${b}`; const skip = skips.pop()!;
+        let joined: Vec<Tensor> = [];
+        for (const i of range(0, h.length)) { joined.push(self.res(TensorCore.concat([h[i], skip[i]], 0), `${block}.0`)); }
+        h = joined;
+        if (has(`${block}.1.qkv`)) { h = self.attention(h, `${block}.1`); }
+        for (const up of [`${block}.1.conv`, `${block}.2.conv`]) {
+            if (has(up)) {
+                h = each(h, (x): Tensor => self.w.conv2d(nearest(x, 2 * x.shape[1], 2 * x.shape[2]), up));
+            }
+        }
+    }
+    return each(h, (x): Tensor => self.w.conv2d(self.w.groupNorm(x, `${at}.out.0`, 8, 1.0e-5, true), `${at}.out.2`));
+}
+/** The depth regression at 1/8 from the views' costs ([D, h, w]), CNN features, transformer features and the last
+ * DINOv2 map (resized to h x w): the regressor (a convolution, group norm and GELU, the UNet, a convolution, plus a
+ * 1 x 1 residual), then the depth head (two 3 x 3 convolutions over repeated edges, GELU between): each view's
+ * probabilities over the candidates ([D, h, w]) and its log depth ([1, h, w], their expectation). */
+export function Model.coarse(
+    self: Model, costs: Vec<Tensor>, cnn: Vec<Tensor>, mv: Vec<Tensor>, mono: Vec<Tensor>, views: Vec<View>
+): Vec<Vec<Tensor>> {
+    const r = "depth_predictor.regressor.0"; const d = "depth_predictor.depth_head.0";
+    const h = costs[0].shape[1]; const w = costs[0].shape[2];
+    let joined: Vec<Tensor> = []; let first: Vec<Tensor> = [];
+    for (const i of range(0, costs.length)) {
+        const x = TensorCore.concat([costs[i], cnn[i], mv[i], aligned(mono[i], h, w)], 0);
+        joined.push(x);
+        first.push(gelu(self.w.groupNorm(self.w.conv2d(x, `${r}.0`), `${r}.1`, 8, 1.0e-5)));
+    }
+    const shaped = self.unet(first, `${r}.3`);
+    let out: Vec<Vec<Tensor>> = [];
+    for (const i of range(0, costs.length)) {
+        const y = TensorLazy.lazy(self.w.conv2d(shaped[i], `${r}.4`)).add(
+            TensorLazy.lazy(self.w.conv2d(joined[i], "depth_predictor.regressor_residual.0", 1, 0))).eval();
+        const logits = self.w.conv2d(edged(gelu(self.w.conv2d(edged(y, 1), `${d}.0`, 1, 0)), 1), `${d}.2`, 1, 0);
+        const probs = logits.reshape([CANDIDATES, h * w]).transpose().softmax();
+        const lo = Math.log(views[i].near); const hi = Math.log(views[i].far);
+        let steps: Vec<f32> = []; for (const k of range(0, CANDIDATES)) { steps.push(lo + f64(k) / f64(CANDIDATES - 1) * (hi - lo)); }
+        const depth = TensorCore.lazyMatmulIn(probs, false, fromData([CANDIDATES, 1], steps).on(self.gpu), false, F32).eval();
+        out.push([probs.transpose().reshape([CANDIDATES, h, w]), depth.reshape([1, h, w]), y]);
+    }
+    return out;
+}
+/** Each view's depth at full size ([1, H, W], in scene units): the log depth at 1/8 resized (bilinear, aligned
+ * corners) plus the DPT upsampler's residual, held between log near and log far, then exp. The upsampler reassembles
+ * the four DINOv2 maps (resized to 1/8), joins each with the CNN features of its size (and the 1/8 one with the
+ * transformer features and the log depth) through a 1 x 1 convolution, fuses them coarse to fine and ends in two 3 x 3
+ * convolutions over repeated edges (GELU after each) and a 1 x 1. */
+export function Model.depths(
+    self: Model, coarse: Vec<Vec<Tensor>>, mono: Vec<Vec<Tensor>>, cnn: Vec<Vec<Tensor>>, mv: Vec<Tensor>, views: Vec<View>
+): Vec<Tensor> {
+    const u = "depth_predictor.upsampler."; const s = `${u}scratch.`;
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, coarse.length)) {
+        const depth = coarse[i][1]; const h = depth.shape[1]; const w = depth.shape[2];
+        let maps: Vec<Tensor> = []; for (const m of mono[i]) { maps.push(aligned(m, h, w)); }
+        const l = Dpt.reassembled(self.w, u, maps);
+        const l1 = self.w.conv2d(TensorCore.concat([cnn[i][0], l[0]], 0), `${u}concat_projects.0`, 1, 0);
+        const l2 = self.w.conv2d(TensorCore.concat([cnn[i][1], l[1]], 0), `${u}concat_projects.1`, 1, 0);
+        const l3 = self.w.conv2d(TensorCore.concat([cnn[i][2], l[2], mv[i], depth], 0), `${u}concat_projects.2`, 1, 0);
+        const r1 = self.w.conv2d(l1, `${s}layer1_rn`); const r2 = self.w.conv2d(l2, `${s}layer2_rn`);
+        const r3 = self.w.conv2d(l3, `${s}layer3_rn`); const r4 = self.w.conv2d(l[3], `${s}layer4_rn`);
+        const p4 = Dpt.fused(self.w, r4, [], `${s}refinenet4`, r3.shape[1], r3.shape[2]);
+        const p3 = Dpt.fused(self.w, p4, [r3], `${s}refinenet3`, r2.shape[1], r2.shape[2]);
+        const p2 = Dpt.fused(self.w, p3, [r2], `${s}refinenet2`, r1.shape[1], r1.shape[2]);
+        const p1 = Dpt.fused(self.w, p2, [r1], `${s}refinenet1`, 2 * r1.shape[1], 2 * r1.shape[2]);
+        const a = gelu(self.w.conv2d(edged(p1, 1), `${s}output_conv.0`, 1, 0));
+        const residual = self.w.conv2d(gelu(self.w.conv2d(edged(a, 1), `${s}output_conv.2`, 1, 0)), `${s}output_conv.4`, 1, 0);
+        const lo = Math.log(views[i].near); const hi = Math.log(views[i].far);
+        const sum = TensorLazy.lazy(aligned(depth, residual.shape[1], residual.shape[2])).add(TensorLazy.lazy(residual)).eval();
+        out.push(sum.maximum(lo).minimum(hi).exp().contiguous());
+    }
+    return out;
+}
+
+// ---- Gaussians --------------------------------------------------------------------------------------------------------
+/** The latent grid's step: a Gaussian a LATENT x LATENT block of pixels. */
+export const LATENT: i64 = 4;
+/** The nearest points each point attends to, and the windows they are searched in. */
+const NEIGHBORS: i64 = 16;
+const SEARCH: i64 = 12;
+/** One view's maps the Gaussians are made from (all at 1/LATENT), as the depth model leaves them. */
+export type Latent = { features: Tensor; depth: Tensor; condition: Tensor; };
+/** View i's inputs to the Gaussian regressor at 1/4: the picture's 4 x 4 blocks as channels, the depth, the most
+ * likely candidate's probability, the DINOv2 maps (each at 1/16, its channels spread over 4 x 4 pixels), the CNN
+ * features and the transformer features; then the regressor (two 3 x 3 convolutions, GELU between) and the condition
+ * the refinement starts from: [regressor out, picture blocks, features, probability]. */
+export function Model.latent(
+    self: Model, image: Tensor, depth: Tensor, probs: Tensor, raw: Vec<Tensor>, cnn: Vec<Tensor>, mv: Tensor
+): Latent {
+    const H = image.shape[1]; const W = image.shape[2]; const h = H / LATENT; const w = W / LATENT;
+    let parts: Vec<Tensor> = [];
+    for (const m of raw) { parts.push(shuffled(aligned(m, H / 16, W / 16), 4)); }
+    for (const c of cnn) { parts.push(aligned(c, h, w)); }
+    parts.push(aligned(mv, h, w));
+    const features = TensorCore.concat(parts, 0);
+    const match = nearest(probs.maxTo([1, probs.shape[1], probs.shape[2]]), h, w);
+    const blocks = unshuffled(image, LATENT); const at = aligned(depth, h, w);
+    const x = TensorCore.concat([blocks, at, match, features], 0);
+    const out = self.w.conv2d(gelu(self.w.conv2d(x, "gaussian_regressor.0")), "gaussian_regressor.2");
+    return { features: features, depth: at, condition: TensorCore.concat([out, blocks, features, match], 0) };
+}
+/** The world point of each latent pixel of each view ([v h w, 3]): its ray through the pixel's center times its depth. */
+export function points(latents: Vec<Latent>, views: Vec<View>): Tensor {
+    const h = latents[0].depth.shape[1]; const w = latents[0].depth.shape[2];
+    let ds: Vec<Tensor> = []; for (const l of latents) { ds.push(l.depth.reshape([h * w, 1])); }
+    const depths = TensorCore.concat(ds, 0); const n = depths.shape[0];
+    return POINTS.run([Tile.cdiv(n, 128)], [room(depths, [n, 3]), depths, viewTable(views, depths)], [f64(h), f64(w)])[0];
+}
+/** A camera's point (world) at view row `view`, latent pixel `pixel` of an h x w grid, offset (ou, ov) pixels from
+ * its corner, at `depth` along the camera's z: x, y, z. */
+function worldPoint(p: Tile.Program, cam: (e: i64) => Tile.Tile, pixel: Tile.Tile, ou: Tile.Tile, ov: Tile.Tile, depth: Tile.Tile, h: i64, w: i64): Vec<Tile.Tile> {
+    const u = pixel.rem(p.integer(w)).to(Tile.F32).add(ou).div(p.k(f64(w)));
+    const v = pixel.div(p.integer(w)).to(Tile.F32).add(ov).div(p.k(f64(h)));
+    const local = [u.sub(cam(14)).div(cam(12)).mul(depth), v.sub(cam(15)).div(cam(13)).mul(depth), depth];
+    let out: Vec<Tile.Tile> = [];
+    for (const i of range(0, 3)) {
+        out.push(cam(3 * i).mul(local[0]).add(cam(3 * i + 1).mul(local[1])).add(cam(3 * i + 2).mul(local[2])).add(cam(9 + i)));
+    }
+    return out;
+}
+const POINTS = kernel((p, a): void => {
+    const h = i64(a[0]); const w = i64(a[1]); const P: i64 = 128;
+    const first = p.id(0).mul(p.int(P));
+    const D = p.read(1, [P, 1]); const cams = p.read(2, [1, 1]);
+    const id = p.iota([P, 1], 0, Tile.I64).add(first.value(Tile.I64));
+    const cam = (e: i64): Tile.Tile => cams.gather(id.div(p.integer(h * w)).mul(p.integer(VIEW_VALUES)).add(p.integer(e)));
+    const values = worldPoint(p, cam, id.rem(p.integer(h * w)), p.k(0.5), p.k(0.5), D.window([first, p.int(0)]), h, w);
+    const out = p.write(0, [P, 1]); const alive = id.lt(D.dim(0).value(Tile.I64));
+    for (const c of range(0, 3)) { out.putWindow(values[c], [first, p.int(c)], alive); }
+});
+/** The cameras of the views for @vok/ai/netops/knn. A view's c2w is 16 values by rows: vok/geometry reads them by
+ * columns (the transpose), and the transpose's inverse is the inverse's transpose, so its inverse's values are world
+ * to camera by rows. */
+function cameras(views: Vec<View>): Vec<Knn.Camera> throws string {
+    let out: Vec<Knn.Camera> = [];
+    for (const v of views) {
+        out.push({ w2c: cells(inverse(matrix(v.c2w))).slice(0, 12), fx: v.k[0], fy: v.k[4], cx: v.k[2], cy: v.k[5] });
+    }
+    return out;
+}
+/** Rows x ([n, c]) through the point transformer's block `at`: x plus attention over each point's `ids` neighbors of
+ * norm1(x) (q, k and v of attn.qkv, no bias), through attn.proj; then plus the MLP of norm2. */
+function Model.pointBlock(self: Model, x: Tensor, ids: Tensor, at: string): Tensor {
+    const qkv = self.plain(self.w.layerNorm(x, `${at}.norm1`, 1.0e-5), `${at}.attn.qkv`);
+    const att = Knn.attended(qkv, ids, 1.0 / Math.sqrt(f64(qkv.shape[1] / 3)));
+    const y = TensorLazy.lazy(x).add(TensorLazy.lazy(self.w.linear(att, `${at}.attn.proj`, BF16))).eval();
+    return TensorLazy.lazy(y).add(TensorLazy.lazy(self.mlp(self.w.layerNorm(y, `${at}.norm2`, 1.0e-5), `${at}.mlp.fc1`, `${at}.mlp.fc2`))).eval();
+}
+/** Rows x through the linear `name` and GELU (the product in BF16), the bias and GELU done as its values are written,
+ * in BF16 (a next product reads them as they are). */
+function Model.activated(self: Model, x: Tensor, name: string): Tensor {
+    return Rows.affineLazy(x, self.w.w(`${name}.weight`), self.w.w(`${name}.bias`), BF16).geluErf().evalIn(BF16);
+}
+/** The rows a part of Model.mlp takes. */
+const MLP_ROWS: i64 = 32768;
+/** Rows x through the linear `first`, GELU and the linear `second` (products in BF16), MLP_ROWS rows at a time: a
+ * run's quarter million points never hold their hidden values (1 GB at 2048 a point) all at once. The bias and GELU
+ * are done as the first product's values are written, in BF16, which the second product reads as they are. */
+function Model.mlp(self: Model, x: Tensor, first: string, second: string): Tensor {
+    let parts: Vec<Tensor> = [];
+    for (let r: i64 = 0; r < x.shape[0]; r += MLP_ROWS) {
+        parts.push(self.w.linear(self.activated(x.slice(0, r, Math.minI64(x.shape[0], r + MLP_ROWS)), first), second, BF16));
+    }
+    return parts.length === 1 ? parts[0] : TensorCore.concat(parts, 0);
+}
+/** Rows x ([v h w, c]) through the multi-view block `at`: each view's 4 x 4 blocks as tokens (proj1, norm1), one
+ * DINOv2 block over all views' tokens (4 heads), back to pixels (proj2, norm2), a 3 x 3 convolution, plus x. */
+function Model.viewBlock(self: Model, x: Tensor, v: i64, h: i64, w: i64, at: string): Tensor {
+    const c = x.shape[1]; const t = (h / 4) * (w / 4);
+    // A token is its 4 x 4 block's pixels' channels (torch's pixel_unshuffle, in the order load gives the weights:
+    // pixels first, channels last), so all views' tokens are one reordering of whole rows, and back again.
+    const rows = x.reshape([v, h / 4, 4, w / 4, 4, c]).permute([0, 1, 3, 2, 4, 5]).contiguous().reshape([v * t, 16 * c]);
+    const tokens = self.w.layerNorm(self.w.linear(rows, `${at}.proj1`, BF16), `${at}.norm1`, 1.0e-5);
+    const mixed = Dinov2.block(self.w, tokens, `${at}.attn.`, 4, v * t, 1.0e-5);
+    const back = self.w.layerNorm(self.w.linear(mixed, `${at}.proj2`, BF16), `${at}.norm2`, 1.0e-5);
+    const pixels = back.reshape([v, h / 4, w / 4, 4, 4, c]).permute([0, 1, 3, 2, 4, 5]).contiguous().reshape([v * h * w, c]);
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, v)) {
+        const map = pixels.slice(0, i * h * w, (i + 1) * h * w).transpose().reshape([c, h, w]);
+        out.push(self.w.conv2d(map, `${at}.conv`).reshape([c, h * w]).transpose());
+    }
+    return TensorLazy.lazy(x).add(TensorLazy.lazy(TensorCore.concat(out, 0))).eval();
+}
+/** The point transformer `at` (blocks of neighbor attention, each followed by a multi-view block where it has one) over the features
+ * x ([v h w, c]) of the points ([v h w, 3]) of the views' h x w latent grids, with `k` neighbors a point: its output. */
+export function Model.pointTransformer(self: Model, x: Tensor, points: Tensor, views: Vec<View>, h: i64, w: i64, k: i64, at: string): Tensor {
+    const ids = Knn.nearest(points, cameras(views), h, w, k, SEARCH);
+    let y = x;
+    for (let b: i64 = 0; self.w.named.has(`${at}.blocks.${b}.norm1.weight`); b += 1) {
+        y = self.pointBlock(y, ids, `${at}.blocks.${b}`);
+        if (self.w.named.has(`${at}.mv_blocks.${b}.proj1.weight`)) { y = self.viewBlock(y, views.length, h, w, `${at}.mv_blocks.${b}`); }
+    }
+    return y;
+}
+/** The first Gaussians' raw parameters ([v h w, 58]), the features the refinement starts from ([v h w, 512]) and the
+ * points: each latent pixel's condition through proj, plus the point transformer of that, through the Gaussian head
+ * (two linears, GELU between). */
+export function Model.gaussians(self: Model, latents: Vec<Latent>, views: Vec<View>): Vec<Tensor> {
+    const h = latents[0].depth.shape[1]; const w = latents[0].depth.shape[2]; const c = latents[0].condition.shape[0];
+    let rows: Vec<Tensor> = []; for (const l of latents) { rows.push(l.condition.reshape([c, h * w]).transpose()); }
+    const start = self.w.linear(TensorCore.concat(rows, 0), "proj", BF16);
+    const p = points(latents, views);
+    const state = TensorLazy.lazy(start).add(TensorLazy.lazy(self.pointTransformer(start, p, views, h, w, NEIGHBORS, "pt"))).eval();
+    const raw = self.mlp(state, "gaussian_head.0", "gaussian_head.2");
+    return [raw, state, p];
+}
+
+// ---- Splats -----------------------------------------------------------------------------------------------------------
+/** The degree of ReSplat's colors. */
+export const DEGREE: i64 = 3;
+/** A view's values in viewTable: its camera to world rotation (9) and translation (3), fx, fy, cx, cy (over the
+ * picture's size), and the rotation as a quaternion (w, x, y, z), padded to VIEW_VALUES. */
+const VIEW_VALUES: i64 = 24;
+/** ReSplat's Gaussians as it refines them ([n, PARAMS] a Gaussian): the center (world), the scales, the rotation as
+ * an unnormalized quaternion x, y, z, w in its view's camera, the opacity before the sigmoid, and 3 x 16 color
+ * coefficients (r's, g's, b's, each from degree 0 up). */
+export const PARAMS: i64 = 59;
+/** The first Gaussians' parameters from the Gaussian head's ([v h w, 58]: rotation, scales, opacity, a center offset
+ * in the pixel, colors), the latent depths ([v h w, 1]) and the picture's mean color over each latent pixel ([v h w,
+ * 3]): the center on the ray through the offset pixel center at that depth, scales softplus(s - 4) held to [1e-6, 1],
+ * the opacity held where its sigmoid is 1e-6 from 0 and 1, the first color coefficients plus the mean color's. */
+export function initial(raw: Tensor, depths: Tensor, colors: Tensor, views: Vec<View>, h: i64, w: i64): Tensor {
+    return INITIAL.run([Tile.cdiv(raw.shape[0], 128)], [room(raw, [raw.shape[0], PARAMS]), raw, depths, colors, viewTable(views, raw)],
+        [f64(h), f64(w)])[0];
+}
+/** initial() of the Gaussian head's output for the views' latents and pictures ([3, H, W] each). */
+export function firstOf(raw: Tensor, latents: Vec<Latent>, pictures: Vec<Tensor>, views: Vec<View>): Tensor {
+    const h = latents[0].depth.shape[1]; const w = latents[0].depth.shape[2];
+    let ds: Vec<Tensor> = []; let cs: Vec<Tensor> = [];
+    for (const i of range(0, views.length)) {
+        ds.push(latents[i].depth.reshape([h * w, 1]));
+        cs.push(area(pictures[i], LATENT).reshape([3, h * w]).transpose());
+    }
+    return initial(raw, TensorCore.concat(ds, 0), TensorCore.concat(cs, 0), views, h, w);
+}
+/** Gaussians for @vok/ai/render/gaussians ([n, splatWidth(DEGREE)]) from their parameters (h w Gaussians a view): log
+ * scales, the rotation turned into the world (w, x, y, z), the colors in a PLY file's order. */
+export function splatsOf(params: Tensor, views: Vec<View>, h: i64, w: i64): Tensor {
+    return SPLATS.run([Tile.cdiv(params.shape[0], 128)], [room(params, [params.shape[0], splatWidth(DEGREE)]), params, viewTable(views, params)],
+        [f64(h), f64(w)])[0];
+}
+/** Each view's VIEW_VALUES where `like` is. */
+function viewTable(views: Vec<View>, like: Tensor): Tensor {
+    let table: Vec<f32> = [];
+    for (const v of views) {
+        const c = v.c2w; const r = [c[0], c[1], c[2], c[4], c[5], c[6], c[8], c[9], c[10]];
+        for (const e of r) { table.push(e); }
+        for (const e of [c[3], c[7], c[11], v.k[0], v.k[4], v.k[2], v.k[5]]) { table.push(e); }
+        // c2w is by rows; read by columns it is the inverse.
+        const q = inverted(rotationOf(matrix(c))); for (const e of [q.w, q.x, q.y, q.z]) { table.push(e); }
+        for (const e of range(0, VIEW_VALUES - 20)) { table.push(0.0); }
+    }
+    return TensorCore.placedOn(fromData([views.length * VIEW_VALUES, 1], table), like.gpu());
+}
+const INITIAL = kernel((p, a): void => {
+    const h = i64(a[0]); const w = i64(a[1]); const P: i64 = 128; const z = p.int(0);
+    const first = p.id(0).mul(p.int(P));
+    const RAW = p.read(1, [P, 1]); const COLOR = p.read(3, [P, 1]); const cams = p.read(4, [1, 1]);
+    const raw = (c: i64): Tile.Tile => RAW.window([first, p.int(c)]);
+    const depth = p.read(2, [P, 1]).window([first, z]);
+    const id = p.iota([P, 1], 0, Tile.I64).add(first.value(Tile.I64));
+    const view = id.div(p.integer(h * w)); const pixel = id.rem(p.integer(h * w));
+    const cam = (e: i64): Tile.Tile => cams.gather(view.mul(p.integer(VIEW_VALUES)).add(p.integer(e)));
+    const one = p.k(1.0); const half = p.k(0.5);
+    let values = worldPoint(p, cam, pixel, raw(8).sigmoid(), raw(9).sigmoid(), depth, h, w);
+    for (const i of range(0, 3)) {
+        // softplus(x) = max(x, 0) + log(1 + exp(-|x|)).
+        const x = raw(4 + i).sub(p.k(4.0));
+        values.push(x.maximum(p.k(0.0)).add(x.abs().neg().exp().add(one).log()).maximum(p.k(1.0e-6)).minimum(one));
+    }
+    for (const i of range(0, 4)) { values.push(raw(i)); }
+    values.push(raw(7).maximum(p.k(-13.815510557964274)).minimum(p.k(13.815510557964274)));
+    for (const c of range(0, 3)) {
+        values.push(raw(10 + 16 * c).add(COLOR.window([first, p.int(c)]).sub(half).div(p.k(SH0))));
+        for (const k of range(1, 16)) { values.push(raw(10 + 16 * c + k)); }
+    }
+    const out = p.write(0, [P, 1]); const alive = id.lt(RAW.dim(0).value(Tile.I64));
+    for (const c of range(0, values.length)) { out.putWindow(values[c], [first, p.int(c)], alive); }
+});
+const SPLATS = kernel((p, a): void => {
+    const h = i64(a[0]); const w = i64(a[1]); const P: i64 = 128;
+    const first = p.id(0).mul(p.int(P));
+    const G = p.read(1, [P, 1]); const cams = p.read(2, [1, 1]);
+    const g = (c: i64): Tile.Tile => G.window([first, p.int(c)]);
+    const id = p.iota([P, 1], 0, Tile.I64).add(first.value(Tile.I64));
+    const cam = (e: i64): Tile.Tile => cams.gather(id.div(p.integer(h * w)).mul(p.integer(VIEW_VALUES)).add(p.integer(e)));
+    let values = [g(0), g(1), g(2), g(3).log(), g(4).log(), g(5).log()];
+    // The view's rotation (cw, cx, cy, cz) times the Gaussian's (rw; rx, ry, rz stored first).
+    const cw = cam(16); const cx = cam(17); const cy = cam(18); const cz = cam(19);
+    const rx = g(6); const ry = g(7); const rz = g(8); const rw = g(9);
+    values.push(cw.mul(rw).sub(cx.mul(rx)).sub(cy.mul(ry)).sub(cz.mul(rz)));
+    values.push(cw.mul(rx).add(cx.mul(rw)).add(cy.mul(rz)).sub(cz.mul(ry)));
+    values.push(cw.mul(ry).sub(cx.mul(rz)).add(cy.mul(rw)).add(cz.mul(rx)));
+    values.push(cw.mul(rz).add(cx.mul(ry)).sub(cy.mul(rx)).add(cz.mul(rw)));
+    values.push(g(10));
+    for (const c of range(0, 3)) { values.push(g(11 + 16 * c)); }
+    for (const c of range(0, 3)) { for (const k of range(1, 16)) { values.push(g(11 + 16 * c + k)); } }
+    const out = p.write(0, [P, 1]); const alive = id.lt(G.dim(0).value(Tile.I64));
+    for (const c of range(0, values.length)) { out.putWindow(values[c], [first, p.int(c)], alive); }
+});
+
+// ---- Refinement -------------------------------------------------------------------------------------------------------
+/** The refinement's neighbors a point. */
+const REFINE_NEIGHBORS: i64 = 8;
+/** The camera tensor of `view` for @vok/ai/render/gaussians, for a width x height picture. */
+export function cameraOf(view: View, width: i64, height: i64): Tensor throws string {
+    const w2c = cells(inverse(matrix(view.c2w))); let values: Vec<f32> = [];
+    for (const r of range(0, 3)) { for (const k of range(0, 3)) { values.push(w2c[4 * r + k]); } }
+    for (const r of range(0, 3)) { values.push(w2c[4 * r + 3]); }
+    for (const e of [view.k[0] * f64(width), view.k[4] * f64(height), view.k[2] * f64(width), view.k[5] * f64(height)]) { values.push(e); }
+    return fromData([1, CAMERA], values);
+}
+/** The picture ([3, height, width]) of the Gaussians `params` seen from `view`, as ReSplat draws it (black behind). */
+export function Model.drawn(self: Model, params: Tensor, views: Vec<View>, h: i64, w: i64, view: View, width: i64, height: i64): Tensor {
+    return drawing(splatsOf(params, views, h, w), view, width, height).transpose().contiguous().reshape([3, height, width]);
+}
+/** The picture of `splats` (from splatsOf) seen from `view` as ReSplat draws it: [height width, 3] rows of colors. A
+ * Gaussian covers tiles in proportion to the picture's area, so the list holds 64 entries a Gaussian at 448 x 256, up to
+ * the renderer's limit. */
+export function drawing(splats: Tensor, view: View, width: i64, height: i64): Tensor {
+    return render(splats, TensorCore.placedOn(cameraOf(view, width, height), splats.gpu()), width, height, [0.0, 0.0, 0.0], entriesOf(splats, width, height),
+        rasterOf(view));
+}
+/** The (Gaussian, tile) entries drawing lists at most for `splats` in a width x height picture. */
+export function entriesOf(splats: Tensor, width: i64, height: i64): i64 {
+    const wanted = 64 * splats.shape[0] * ((width * height + 114687) / 114688); return wanted < (1 << 24) ? wanted : (1 << 24) - 1;
+}
+/** How ReSplat draws Gaussians seen from `view`. */
+export function rasterOf(view: View): Raster { return { near: view.near, blur: 0.1, antialiased: true }; }
+/** `view` with the camera of `camera` ([1, CAMERA] values, as cameraOf makes them; the same k). */
+export function viewOf(camera: Vec<f32>, view: View): View {
+    let c2w = view.c2w.slice(0, 16);
+    for (const k of range(0, 3)) {
+        let centre = 0.0;
+        for (const r of range(0, 3)) { c2w[k * 4 + r] = f64(camera[3 * r + k]); centre -= f64(camera[3 * r + k]) * f64(camera[9 + r]); }
+        c2w[k * 4 + 3] = centre;
+    }
+    return { c2w: c2w, k: view.k, near: view.near, far: view.far };
+}
+/** The features of ResNet-18 that measure a picture's error: its first three outputs at the latent size, joined
+ * ([256, h, w]). */
+function Model.metric(self: Model, picture: Tensor, h: i64, w: i64): Tensor {
+    let parts: Vec<Tensor> = [];
+    for (const f of Resnet.features(self.w, "update_feature.", self.normalized(picture.reshape([1, 3, picture.shape[1], picture.shape[2]]))[0], 2)) {
+        parts.push(aligned(f, h, w));
+    }
+    return TensorCore.concat(parts, 0);
+}
+/** `steps` rounds of refinement of the Gaussians `params` from the state the first pass left ([v h w, 512]), against
+ * the views read alone (`seen`): each round draws every view, reads its error (ResNet features and the color
+ * error of each latent pixel's block, through one multi-view block), runs the update's point transformer over the
+ * Gaussians with their state and error, and adds its head's change. The Gaussians after each round. */
+export function Model.refined(self: Model, params: Tensor, state0: Tensor, seen: Vec<Seen>, views: Vec<View>, steps: i64): Vec<Tensor> {
+    const H = seen[0].picture.shape[1]; const W = seen[0].picture.shape[2]; const h = H / LATENT; const w = W / LATENT; const v = views.length;
+    let state = self.pointwise(state0, "update_proj");
+    let g = params; let out: Vec<Tensor> = [];
+    for (const step of range(0, steps)) {
+        let errors: Vec<Tensor> = []; let colors: Vec<Tensor> = [];
+        for (const i of range(0, v)) {
+            const drawn = self.drawn(g, views, h, w, views[i], W, H);
+            errors.push(TensorLazy.lazy(self.metric(drawn, h, w)).sub(TensorLazy.lazy(seen[i].metric)).eval().reshape([256, h * w]).transpose());
+            const diff = TensorLazy.lazy(drawn).sub(TensorLazy.lazy(seen[i].picture)).eval();
+            colors.push(unshuffled(diff, LATENT).reshape([3 * LATENT * LATENT, h * w]).transpose());
+        }
+        const rgb = self.w.layerNorm(self.w.linear(TensorCore.concat(colors, 0), "update_rgb_error_proj.0", BF16), "update_rgb_error_proj.1", 1.0e-5);
+        const error = self.viewBlock(TensorLazy.lazy(TensorCore.concat(errors, 0)).add(TensorLazy.lazy(rgb)).eval(), v, h, w, "update_error_attn.0");
+        const x = self.w.linear(TensorCore.concat([g, state, error], 1), "update_module.0.linear", BF16);
+        const centers = g.slice(1, 0, 3).contiguous();
+        state = TensorLazy.lazy(state).add(TensorLazy.lazy(self.pointTransformer(x, centers, views, h, w, REFINE_NEIGHBORS, "update_module.1"))).eval();
+        let d = state;
+        for (const k of [0, 2, 4]) { d = self.activated(d, `update_head.${k}`); }
+        g = UPDATE.run([Tile.cdiv(g.shape[0], 128)], [room(g, g.shape), g, self.w.linear(d, "update_head.6", BF16)])[0];
+        out.push(g);
+    }
+    return out;
+}
+/** The parameters plus their change, the scales held at 1e-6 or more. */
+const UPDATE = kernel((p): void => {
+    const P: i64 = 128; const first = p.id(0).mul(p.int(P)); const G = p.read(1, [P, 1]); const D = p.read(2, [P, 1]);
+    const alive = p.iota([P, 1], 0, Tile.I64).add(first.value(Tile.I64)).lt(G.dim(0).value(Tile.I64));
+    const out = p.write(0, [P, 1]);
+    for (const c of range(0, PARAMS)) {
+        const sum = G.window([first, p.int(c)]).add(D.window([first, p.int(c)]));
+        out.putWindow(c >= 3 && c < 6 ? sum.maximum(p.k(1.0e-6)) : sum, [first, p.int(c)], alive);
+    }
+});
+
+// ---- The whole model --------------------------------------------------------------------------------------------------
+/** What ReSplat reads from one picture alone: the picture ([3, H, W], colors 0 to 1; H and W multiples of 32), its CNN
+ * features (1/2, 1/4, 1/8), its DINOv2 taps and its ResNet features at the latent size (the refinement's truth). Views
+ * shared by several runs of a world are read once. */
+export type Seen = { picture: Tensor; cnn: Vec<Tensor>; mono: Vec<Tensor>; metric: Tensor; };
+/** Each picture of `pictures` ([v, 3, H, W]) read alone. */
+export function Model.seen(self: Model, pictures: Tensor): Vec<Seen> {
+    const v = pictures.shape[0]; const H = pictures.shape[2]; const W = pictures.shape[3];
+    Profile.phase("resplat features");
+    const normal = self.normalized(pictures); const mono = self.mono(normal);
+    let out: Vec<Seen> = [];
+    for (const i of range(0, v)) {
+        const picture = pictures.slice(0, i, i + 1).reshape([3, H, W]);
+        out.push({ picture: picture, cnn: self.cnn(normal[i]), mono: mono[i], metric: self.metric(picture, H / LATENT, W / LATENT) });
+    }
+    return out;
+}
+/** The Gaussians ReSplat makes of posed views read alone (`seen`) after `steps` rounds of refinement: their parameters
+ * ([v H W / 16, PARAMS]; splatsOf(..., H / LATENT, W / LATENT) draws them). */
+export function Model.reconstruct(self: Model, seen: Vec<Seen>, views: Vec<View>, steps: i64): Tensor {
+    const v = views.length;
+    let each: Vec<Tensor> = []; let cnn: Vec<Vec<Tensor>> = []; let eighth: Vec<Tensor> = []; let mono: Vec<Vec<Tensor>> = []; let last: Vec<Tensor> = [];
+    for (const s of seen) { each.push(s.picture); cnn.push(s.cnn); eighth.push(s.cnn[2]); mono.push(s.mono); last.push(s.mono[3]); }
+    Profile.phase("resplat multi-view");
+    const near = neighbors(views, 2);
+    const mv = self.multiView(eighth, near);
+    Profile.phase("resplat depth");
+    const coarse = self.coarse(self.costs(mv, views, near), eighth, mv, last, views);
+    const depths = self.depths(coarse, mono, cnn, mv, views);
+    Profile.phase("resplat latent");
+    let latents: Vec<Latent> = [];
+    for (const i of range(0, v)) { latents.push(self.latent(each[i], depths[i], coarse[i][0], mono[i], cnn[i], mv[i])); }
+    Profile.phase("resplat gaussians");
+    const g = self.gaussians(latents, views);
+    const first = firstOf(g[0], latents, each, views);
+    if (steps === 0) { return first; }
+    Profile.phase("resplat refinement");
+    const rounds = self.refined(first, g[1], seen, views, steps);
+    return rounds[rounds.length - 1];
+}
+/** A world: Gaussians made ready to draw (splatsOf) for runs of neighboring views, each with its views. A run is right
+ * near its own views only (its depths do not agree with a far run's), so a picture is drawn from the run nearest its
+ * camera, as ReSplat's sliding window does. */
+export type World = { parts: Vec<Tensor>; views: Vec<Vec<View>>; };
+/** The world of posed pictures ([v, 3, H, W]; views in one frame, in their order along the path): ReSplat over runs of
+ * `group` views that start every `stride` views. On an open path the last run ends at the last view; on a closed one
+ * (closed()) the runs go on around the end into the first views, so no seam is left there. */
+export function Model.world(self: Model, pictures: Tensor, views: Vec<View>, steps: i64, group: i64, stride: i64): World {
+    const v = views.length; const h = pictures.shape[2] / LATENT; const w = pictures.shape[3] / LATENT;
+    const plan = runsOf(v, group, stride, v > group && closed(views));
+    // Each view is read alone just before its first run and let go after its last (about 115 MB a view at 960 x 512):
+    // the card holds the views of a run or two, not of the whole video.
+    let last: Vec<i64> = new Array(v).fill(-1);
+    for (const r of range(0, plan.length)) { for (const i of plan[r]) { last[i] = r; } }
+    let held = new Map<i64, Seen>();
+    let parts: Vec<Tensor> = []; let runs: Vec<Vec<View>> = [];
+    for (const r of range(0, plan.length)) {
+        let fresh: Vec<i64> = []; for (const i of plan[r]) { if (!held.has(i)) { fresh.push(i); } }
+        if (fresh.length > 0) {
+            let some: Vec<Tensor> = []; for (const i of fresh) { some.push(pictures.slice(0, i, i + 1)); }
+            const read = self.seen(TensorCore.concat(some, 0));
+            for (const k of range(0, fresh.length)) { held.set(fresh[k], read[k]); }
+        }
+        let some: Vec<View> = []; let mine: Vec<Seen> = [];
+        for (const i of plan[r]) { some.push(views[i]); mine.push(held.get(i)!); }
+        parts.push(splatsOf(self.reconstruct(mine, some, steps), some, h, w));
+        runs.push(some);
+        for (const i of plan[r]) { if (last[i] === r) { held.delete(i); } }
+    }
+    return { parts: parts, views: runs };
+}
+/** The views of each run of a world of v views: `group` neighbors every `stride` views, the last run ending at the last
+ * view, or, on a closed path (`loop`), runs on around its end to its start. */
+function runsOf(v: i64, group: i64, stride: i64, loop: bool): Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = [];
+    for (let first: i64 = 0; first < v; first += stride) {
+        const start = loop || first + group <= v ? first : (v > group ? v - group : 0);
+        let ids: Vec<i64> = []; for (const j of range(0, Math.minI64(group, v))) { ids.push((start + j) % v); }
+        out.push(ids);
+        if (!loop && start + group >= v) { break; }
+    }
+    return out;
+}
+/** Whether a path of views comes back to its start: its last view as near its first as two neighbors are (twice their
+ * mean spacing) and facing the same way within 45 degrees. */
+export function closed(views: Vec<View>): bool {
+    const a = views[0].c2w; const b = views[views.length - 1].c2w;
+    return centerDistance(a, b) <= 2.0 * spacing(views) && a[2] * b[2] + a[6] * b[6] + a[10] * b[10] > 0.7071;
+}
+/** The world as a 3DGS PLY file (@vok/ai/render/gaussians' writePly): every run's splats in turn, and in the header a
+ * comment "run N" for each (its splats) followed by a comment "view" for each of its views: c2w (16 values), k (9),
+ * near and far. Any 3DGS viewer shows all runs at once; worldOf reads the runs back. */
+export function World.ply(self: World): bytes {
+    let comments: Vec<string> = [];
+    for (const k of range(0, self.parts.length)) {
+        comments.push(`run ${self.parts[k].shape[0]}`);
+        for (const v of self.views[k]) { comments.push(`view ${v.c2w.concat(v.k).concat([v.near, v.far]).join(" ")}`); }
+    }
+    return writePly(TensorCore.concat(self.parts, 0), comments);
+}
+/** The world of a PLY file World.ply wrote, its splats on `gpu`. */
+export function worldOf(data: bytes, gpu: Gpu): World throws string {
+    const all = readPly(data).on(gpu); let parts: Vec<Tensor> = []; let runs: Vec<Vec<View>> = []; let at: i64 = 0;
+    for (const c of plyComments(data)) {
+        const w = c.split(" ");
+        if (w[0] === "run") {
+            const n = i64(parseFloat(w[1]) ?? 0.0);
+            if (n <= 0 || at + n > all.shape[0]) { throw "a world's runs hold its splats"; }
+            parts.push(all.slice(0, at, at + n)); runs.push([]); at += n;
+        } else if (w[0] === "view" && w.length === 28 && runs.length > 0) {
+            let x: Vec<f64> = []; for (const e of range(1, 28)) { x.push(parseFloat(w[e]) ?? 0.0); }
+            runs[runs.length - 1].push({ c2w: x.slice(0, 16), k: x.slice(16, 25), near: x[25], far: x[26] });
+        }
+    }
+    if (parts.length === 0 || at !== all.shape[0] || runs.some((r: Vec<View>): bool => r.length === 0)) { throw "not a world's PLY file"; }
+    return { parts: parts, views: runs };
+}
+/** The run of the world nearest `view`: the least distance from its middle view's center plus how far their forward
+ * axes turn apart (1 - cos, times the runs' mean spacing). */
+export function World.nearest(self: World, view: View): Tensor {
+    const c = view.c2w;
+    let mean = 0.0; for (const run of self.views) { mean += spacing(run) / f64(self.views.length); }
+    const turn = 4.0 * f64(self.views[0].length) * mean;
+    let best = 0; let least = 1.0e30;
+    for (const k of range(0, self.parts.length)) {
+        const m = self.views[k][self.views[k].length / 2].c2w;
+        const score = centerDistance(m, c) + turn * (1.0 - (m[2] * c[2] + m[6] * c[6] + m[10] * c[10]));
+        if (score < least) { least = score; best = k; }
+    }
+    return self.parts[best];
+}

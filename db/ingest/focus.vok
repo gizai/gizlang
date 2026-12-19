@@ -1,0 +1,397 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// FOCUS cost ledger. A validated, admitted export replaces one source/period
+// in one native write. Import receipts retain hashes of superseded exports.
+import {Stream} from "vok/system";
+import * as Csv from "vok/csv";
+import * as Json from "vok/json";
+import {hexEncode} from "vok/text";
+import * as Text from "vok/text";
+import {Regex, regex} from "vok/regex";
+import * as Typed from "@vok/model/typed";
+import * as Tree from "@vok/model/sql/tree";
+import {Connection, Reply} from "../access.vok";
+import {Value, TIMESTAMPTZ} from "@vok/model/value";
+import {DEC_MAX_WHOLE, DEC_MAX_SCALE} from "@vok/model/decimal";
+import {Statement, ColumnSpec} from "@vok/model/sql/ast";
+import {statement, select} from "@vok/model/sql/ast";
+
+export const LEDGER = "focus_ledger";
+export const IMPORTS = "focus_imports";
+export const CHUNK_BYTES: i64 = 16384;
+export const RECORD_BYTES: i64 = 65536;
+export const EXPORT_ROWS: i64 = 4096;
+export const EXPORT_BYTES: i64 = 4194304;
+export type Error = { row: i64; column: string; message: string; };
+export type TagKeys = { customer: string; project: string; agent_job: string; };
+export type Period = { start: string; end: string; };
+export type Export = { source: string; period: Period; hash: string; rows: Vec<Vec<Value>>; };
+export type ReadChunk = (limit: i64) => bytes throws Error effects {io, read, write, fail};
+
+/** The requested FOCUS projection uses original column names and native types.
+ * Empty nullable CSV fields become NULL, never zero or an empty identifier. */
+export function columns(): Vec<Typed.Slot> {
+    let slots: Vec<Typed.Slot> = [];
+    for (const name of ["BilledCost", "EffectiveCost", "ListCost", "ContractedCost"]) {
+        slots.push({ name, ty: { kind: "decimal", scale: -1 }, nullable: false });
+    }
+    slots.push({ name: "BillingCurrency", ty: { kind: "text" }, nullable: false });
+    for (const name of ["ChargePeriodStart", "ChargePeriodEnd", "BillingPeriodStart", "BillingPeriodEnd"]) {
+        slots.push({ name, ty: { kind: "temporal", unit: TIMESTAMPTZ }, nullable: false });
+    }
+    for (
+        const name of [
+            "BillingAccountId",
+            "SubAccountId",
+            "ProviderName",
+            "PublisherName",
+            "InvoiceIssuerName",
+            "ServiceName",
+            "ServiceCategory",
+            "ResourceId",
+            "ResourceName",
+            "RegionId",
+            "ChargeCategory",
+            "ChargeFrequency"
+        ]
+    ) {
+        const nullable = name === "SubAccountId"
+            || name === "ResourceId"
+            || name === "ResourceName"
+            || name === "RegionId";
+        slots.push({ name, ty: { kind: "text" }, nullable });
+    }
+    slots.push({ name: "PricingQuantity", ty: { kind: "decimal", scale: -1 }, nullable: true });
+    slots.push({ name: "PricingUnit", ty: { kind: "text" }, nullable: true });
+    slots.push({ name: "ConsumedQuantity", ty: { kind: "decimal", scale: -1 }, nullable: true });
+    slots.push({ name: "ConsumedUnit", ty: { kind: "text" }, nullable: true });
+    slots.push({ name: "SkuId", ty: { kind: "text" }, nullable: true });
+    slots.push({ name: "CommitmentDiscountId", ty: { kind: "text" }, nullable: true });
+    slots.push({ name: "Tags", ty: { kind: "text" }, nullable: true });
+    return slots;
+}
+export function ledgerColumns(): Vec<Typed.Slot> {
+    let slots = columns();
+    for (const name of ["customer", "project", "agent_job"]) {
+        slots.push({ name, ty: { kind: "text" }, nullable: true });
+    }
+    slots.push({ name: "x_columns", ty: { kind: "text" }, nullable: false });
+    slots.push({ name: "_source", ty: { kind: "text" }, nullable: false });
+    slots.push({ name: "_file_hash", ty: { kind: "text" }, nullable: false });
+    slots.push({ name: "_row", ty: { kind: "int" }, nullable: false });
+    return slots;
+}
+function focusTable(name: string, slots: Vec<Typed.Slot>, keys: Vec<string>): Statement {
+    let command = statement("create_table"); command.table = name; command.ifNotExists = true;
+    for (const slot of slots) {
+        const spec: ColumnSpec = {name: slot.name, declared: slot.ty.name(), nullable: slot.nullable,
+            primary: false, unique: false, auto: false, default: "", check: "", references: "", named: []};
+        command.specs.push(spec);
+    }
+    command.constraints.push({kind: "primary", name: "", columns: keys, text: ""});
+    return command;
+}
+export function schema(): Vec<Statement> {
+    const receipts = [({ name: "_source", ty: { kind: "text" }, nullable: false } satisfies Typed.Slot),
+        { name: "BillingPeriodStart", ty: { kind: "temporal", unit: TIMESTAMPTZ }, nullable: false },
+        { name: "BillingPeriodEnd", ty: { kind: "temporal", unit: TIMESTAMPTZ }, nullable: false },
+        { name: "_file_hash", ty: { kind: "text" }, nullable: false }];
+    return [focusTable(LEDGER, ledgerColumns(), ["_source", "BillingPeriodStart", "BillingPeriodEnd", "_row"]),
+        focusTable(IMPORTS, receipts, ["_source", "BillingPeriodStart", "BillingPeriodEnd", "_file_hash"])];
+}
+export function initialize(connection: Connection): Reply throws Error {
+    try { return connection.write(schema(), []); } catch (error) {
+        throw { row: 0, column: "database", message: error.message };
+    }
+}
+
+/** The shapes of a FOCUS decimal and timestamp, compiled once for an export: compiled for each value, they took most of
+ * an export's time (4,096 rows in 4.2 s, 2026-11-16). */
+type Shapes = { decimal: Regex; time: Regex; };
+function shapes(): Shapes {
+    return {
+        decimal: regex("^-?[0-9]+(\\.[0-9]+)?(E-?[0-9]+)?$", "")!,
+        time: regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$", "")!
+    };
+}
+/** Decimal admission keeps a value within the decimal limits (DEC_MAX_WHOLE digits before the point,
+ * DEC_MAX_SCALE after it). Numeric syntax is owned by the SDK; conversion by Typed. */
+function focusValue(shape: Shapes, slot: Typed.Slot, text: string, row: i64): Value throws Error {
+    let wire: Option<string> = text;
+    if (text === "") { wire = undefined; }
+    if (slot.ty.kind === "decimal" && text !== "") {
+        if (!shape.decimal.test(text)) {
+            throw { row, column: slot.name, message: "expected a FOCUS decimal" };
+        }
+        const scientific = text.split("E");
+        const parts = scientific[0].replaceAll("-", "").split(".");
+        let digits = parts[0]; let scale: i64 = 0;
+        if (parts.length === 2) { digits += parts[1]; scale = parts[1].byteLength; }
+        if (scientific.length === 2) {
+            const matched = Text.parseI64(scientific[1]);
+            switch (matched.kind) {
+                case "ok": {
+                    const exponent = matched.value;
+                    if (exponent < -RECORD_BYTES - DEC_MAX_SCALE || exponent > RECORD_BYTES + DEC_MAX_WHOLE) {
+                        throw
+                            { row, column: slot.name, message: "decimal exponent exceeds exact storage" }
+                        ;
+                    }
+                    scale -= exponent; break;
+                }
+                case "invalid": { throw { row, column: slot.name, message: "invalid exponent" }; }
+                case "overflow": { throw { row, column: slot.name, message: "exponent overflow" }; }
+            }
+        }
+        let first: i64 = 0; while (first < digits.byteLength && digits.byteAt(first) === 48u) { first += 1; }
+        if (
+            scale > DEC_MAX_SCALE || digits.byteLength - first - scale > DEC_MAX_WHOLE
+        ) {
+            throw { row, column: slot.name, message: "decimal exceeds exact storage precision/scale" };
+        }
+    }
+    if (slot.ty.kind === "temporal") {
+        if (
+            !shape.time.test(text)
+        ) {
+            throw { row, column: slot.name, message: "expected a UTC FOCUS timestamp" };
+        }
+    }
+    const contract: Typed.Contract = {
+        declaration: `focus.${slot.name}`, slot, meaning: "scalar", precision: 0, width: 0, timezone: "", children: []
+    };
+    try { return Typed.contractValue(contract, wire); } catch (error) {
+        throw { row, column: slot.name, message: error.message };
+    }
+}
+/** FOCUS tags are unique keys with scalar JSON values. Derived text columns
+ * decode strings, retain other scalar tokens, and keep NULL as NULL. */
+function tagValues(text: string, keys: TagKeys, row: i64): Vec<Value> throws Error {
+    let output = [({ kind: "null" } satisfies Value), { kind: "null" }, { kind: "null" }];
+    if (text === "") { return output; }
+    let tags = Json.reader(text); let seen = new Set<string>();
+    if (!tags.object()) { throw { row, column: "Tags", message: "expected a JSON object" }; }
+    const mapping = [keys.customer, keys.project, keys.agent_job];
+    while (tags.key()) {
+        const key = tags.keyText()!;
+        if (seen.has(key)) { throw { row, column: "Tags", message: "duplicate tag key" }; }
+        seen.add(key);
+        const span = tags.span();
+        if (span === undefined) { break; }
+        const token = text.byteSlice(span.start, span.end);
+        if (token.startsWith("{") || token.startsWith("[")) {
+            throw { row, column: "Tags", message: "tag values must be JSON scalars" };
+        }
+        let value: Value = { kind: "null" };
+        if (token.startsWith("\"")) {
+            let scalar = Json.reader(token); value = { kind: "text", v: scalar.string() };
+        } else if (token !== "null") {
+            // Preserve numeric identifiers above 2^53 without a float conversion.
+            value = { kind: "text", v: token };
+        }
+        for (const at of range(0, mapping.length)) {
+            if (mapping[at] !== "" && mapping[at] === key) { output[at] = value; }
+        }
+    }
+    const error2 = tags.error();
+    if (error2 !== undefined) { throw { row, column: "Tags", message: error2.message }; }
+    return output;
+}
+
+/** Pull chunks; retain at most one incomplete record and an admitted write
+ * batch. Oversized exports fail before any write. The caller owns the stream. */
+export function read(readChunk: ReadChunk, source: string, period: Period, keys: TagKeys): Export throws Error {
+    const shape = shapes();
+    if (source === "" || source.byteLength > 1024) {
+        throw { row: 0, column: "source", message: "source requires 1..1024 bytes" };
+    }
+    const slots = columns();
+    const start = focusValue(shape, slots[7], period.start, 0);
+    const end = focusValue(shape, slots[8], period.end, 0);
+    if (start.kind !== "temporal" || end.kind !== "temporal") {
+        throw { row: 0, column: "period", message: "invalid billing period" };
+    }
+    const time = Typed.timeCodec(TIMESTAMPTZ);
+    if (time.decode(start)! >= time.decode(end)!) {
+        throw { row: 0, column: "BillingPeriodEnd", message: "billing period must increase" };
+    }
+    let pending = b""; let final = false; let header: Vec<string> = []; let indexes: Vec<i64> = [];
+    let rows: Vec<Vec<Value>> = []; let row: i64 = 1; let size: i64 = 0; let hash = new Sha256();
+    while (!final) {
+        const chunk = readChunk(CHUNK_BYTES);
+        if (chunk.length > CHUNK_BYTES) { throw { row, column: "CSV", message: "reader exceeded chunk credit" }; }
+        final = chunk.length === 0; size += chunk.length;
+        if (size > EXPORT_BYTES) { throw { row, column: "CSV", message: "export exceeds atomic batch byte credit" }; }
+        hash.update(chunk); pending += chunk; let csv = Csv.reader(pending); let consumed: i64 = 0;
+        while (csv.nextAvailable(final)) {
+            if (csv.position() - consumed > RECORD_BYTES) {
+                throw { row, column: "CSV", message: "record exceeds byte credit" };
+            }
+            consumed = csv.position();
+            if (csv.count() > 128) { throw { row, column: "CSV", message: "record exceeds column credit" }; }
+            if (row === 1) {
+                for (const at of range(0, csv.count())) {
+                    let name = "";
+                    try {
+                        const text = csv.text(at);
+                        name = text;
+                    } catch (error) {
+                        throw { row, column: "CSV", message: error.message };
+                    }
+                    if (name === "") { throw { row, column: "CSV", message: "empty column name" }; }
+                    for (const old of header) {
+                        if (old === name) { throw { row, column: name, message: "duplicate column" }; }
+                    }
+                    header.push(name);
+                }
+                for (const slot of slots) {
+                    let index: i64 = -1;
+                    for (const at of range(0, header.length)) { if (header[at] === slot.name) { index = at; } }
+                    if (index < 0) { throw { row, column: slot.name, message: "required column is absent" }; }
+                    indexes.push(index);
+                }
+            } else {
+                if (csv.count() !== header.length) {
+                    throw { row, column: "CSV", message: "column count differs from header" };
+                }
+                if (rows.length >= EXPORT_ROWS) {
+                    throw { row, column: "CSV", message: "export exceeds atomic batch row credit" };
+                }
+                let values: Vec<Value> = []; let texts: Vec<string> = [];
+                for (const at of range(0, header.length)) {
+                    try {
+                        const text = csv.text(at);
+                        texts.push(text);
+                    } catch (error) {
+                        throw { row, column: header[at], message: error.message };
+                    }
+                }
+                for (const at of range(0, slots.length)) {
+                    values.push(focusValue(shape, slots[at], texts[indexes[at]], row));
+                }
+                if (values[7] !== start) {
+                    throw { row, column: "BillingPeriodStart", message: "row differs from requested billing period" };
+                }
+                if (values[8] !== end) {
+                    throw { row, column: "BillingPeriodEnd", message: "row differs from requested billing period" };
+                }
+                if (time.decode(values[5])! >= time.decode(values[6])!) {
+                    throw { row, column: "ChargePeriodEnd", message: "charge period must increase" };
+                }
+                const category = texts[indexes[19]];
+                if (!["Usage", "Purchase", "Tax", "Credit", "Adjustment"].some(name => {
+                    return name === category;
+                })) {
+                    throw { row, column: "ChargeCategory", message: "unknown charge category" };
+                }
+                const frequency = texts[indexes[20]];
+                if (!["Usage-Based", "One-Time", "Recurring"].some(name => {
+                    return name === frequency;
+                })) {
+                    throw { row, column: "ChargeFrequency", message: "unknown charge frequency" };
+                }
+                let correction = false;
+                for (const at of range(0, header.length)) {
+                    if (header[at] === "ChargeClass" && texts[at] === "Correction") { correction = true; }
+                }
+                if (category === "Tax" && values[21].kind !== "null") {
+                    throw { row, column: "PricingQuantity", message: "tax quantity must be NULL" };
+                }
+                if ((category === "Usage" || category === "Purchase") && !correction && values[21].kind === "null") {
+                    throw { row, column: "PricingQuantity", message: "usage/purchase quantity is required" };
+                }
+                const derived = tagValues(texts[indexes[27]], keys, row);
+                for (const value of derived) { values.push(value); }
+                let extraKeys: Vec<string> = []; let extraValues: Vec<Json.Json> = [];
+                for (const at of range(0, header.length)) {
+                    let known = false; for (const index of indexes) { if (at === index) { known = true; } }
+                    if (!known) { extraKeys.push(header[at]); extraValues.push({ kind: "string", value: texts[at] }); }
+                }
+                values.push(
+                    { kind: "text", v: Json.stringify({ kind: "object", keys: extraKeys, values: extraValues }) }
+                );
+                values.push({ kind: "text", v: source });
+                values.push({ kind: "text", v: "" });
+                values.push({ kind: "int", v: row });
+                rows.push(values);
+            }
+            row += 1;
+        }
+        const error2 = csv.error();
+        if (error2 !== undefined) { throw { row, column: "CSV", message: error2.message }; }
+        pending = pending.slice(csv.position(), pending.length);
+        if (pending.length > RECORD_BYTES) { throw { row, column: "CSV", message: "record exceeds byte credit" }; }
+    }
+    if (header.length === 0) { throw { row: 1, column: "CSV", message: "header is absent" }; }
+    const digest = hexEncode(hash.digest());
+    for (const at of range(0, rows.length)) { rows[at][33] = { kind: "text", v: digest }; }
+    return { source, period, hash: digest, rows };
+}
+
+/** The receipt check is in the same transaction as deletion/insertion. A
+ * superseded file stays idempotent; it cannot restore old costs on replay. */
+export function commands(exported: Export): Vec<Statement> throws Error {
+    const shape = shapes();
+    const slots = columns();
+    const start = focusValue(shape, slots[7], exported.period.start, 0);
+    const end = focusValue(shape, slots[8], exported.period.end, 0);
+    // _source = $1 AND "BillingPeriodStart" = $2 AND "BillingPeriodEnd" = $3: the source's period.
+    let period = Tree.exprOf("=", [Tree.columnRef("", "_source"), Tree.paramRef(1)]);
+    period = Tree.exprOf(
+        "and", [period, Tree.exprOf("=", [Tree.columnRef("", "BillingPeriodStart"), Tree.paramRef(2)])]
+    );
+    period = Tree.exprOf(
+        "and", [period, Tree.exprOf("=", [Tree.columnRef("", "BillingPeriodEnd"), Tree.paramRef(3)])]
+    );
+    // NOT EXISTS (SELECT 1 FROM focus_imports WHERE period AND _file_hash = $4): the file is not imported yet.
+    let imported = Tree.table(IMPORTS);
+    imported.items = [{ expr: Tree.lit({ kind: "int", v: 1 }), alias: "", text: "", quoted: false }];
+    imported.where = [
+        Tree.exprOf("and", [period, Tree.exprOf("=", [Tree.columnRef("", "_file_hash"), Tree.paramRef(4)])])
+    ];
+    let guard = Tree.expr("exists");
+    guard.negated = true;
+    guard.query = [imported];
+    let deletion = statement("delete");
+    deletion.table = LEDGER;
+    deletion.where = [Tree.exprOf("and", [period, guard])];
+    let batch = [deletion]; let names: Vec<string> = [];
+    for (const slot of ledgerColumns()) { names.push(slot.name); }
+    if (exported.rows.length > 0) {
+        let insertion = Tree.insert(LEDGER, names, exported.rows)!;
+        // SELECT * FROM (VALUES ...) AS focus_rows(names) WHERE guard, in the form the parser gives it.
+        let query = select();
+        let star = Tree.expr("star");
+        query.items = [{ expr: star, alias: "", text: "", quoted: false }];
+        query.where = [guard];
+        let rows = select(); rows.values = insertion.rows;
+        let input = new Tree.From("query"); input.alias = "focus_rows";
+        input.columns = names; input.query = [rows]; query.from = [input];
+        insertion.rows = []; insertion.query = [query]; batch.push(insertion);
+    }
+    let receipt = Tree.insert(IMPORTS, ["_source", "BillingPeriodStart", "BillingPeriodEnd", "_file_hash"],
+        [[{ kind: "text", v: exported.source }, start, end, { kind: "text", v: exported.hash }]])!;
+    receipt.conflict.push({columns: [], action: "nothing", sets: [], where: [], predicate: "", text: ""});
+    batch.push(receipt);
+    return batch;
+}
+export function parameters(exported: Export): Vec<Value> throws Error {
+    const shape = shapes();
+    const slots = columns();
+    return [{ kind: "text", v: exported.source }, focusValue(shape, slots[7], exported.period.start, 0),
+        focusValue(shape, slots[8], exported.period.end, 0), { kind: "text", v: exported.hash }];
+}
+export function load(
+    connection: Connection, stream: Stream, source: string, period: Period, keys: TagKeys
+): Reply throws Error {
+    const exported = read((limit): bytes throws Error => {
+        try { return stream.read(limit); } catch (error) {
+            throw { row: 0, column: "CSV", message: error.message() };
+        }
+    }, source, period, keys);
+    const batch = commands(exported); const params = parameters(exported);
+    let reply: Reply;
+    try { reply = connection.write(batch, params); } catch (error) { throw { row: 0, column: "database", message: error.message }; }
+    return reply;
+}

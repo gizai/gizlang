@@ -1,0 +1,2759 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The native application boundary of db/server's existing actor. This module owns
+// session/cursor delivery, never an Engine, storage ledger, executor or change log.
+import {I64_MAX} from "vok/math";
+import {System, Stream, Ready, Dir, IoError} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Security from "vok/security";
+import {sha256, hmacSha256, equal} from "vok/crypto";
+import {hexEncode, hexDecode, parseI64, quoteLiteral, quoteIdentifierPath, writeU64LE} from "vok/text";
+import {DataPlan, DATA_DEPENDENCIES} from "./sql/select.vok";
+import {render, bound as boundText, Bound} from "@vok/model/sql/render";
+import * as Semantic from "@vok/model/semantic";
+import {
+    Engine, Tx, StorageContext, ReadView, ioFault, storageContext, openRecoveryWithContext, detached
+} from "./core/engine.vok";
+import {Value, Type, encodedRow} from "@vok/model/value";
+import {DbError, dbError, ErrorKind} from "@vok/model/error";
+import {Select, Statement} from "@vok/model/sql/ast";
+import {statement} from "@vok/model/sql/ast";
+import {parse} from "@vok/model/sql/parse";
+import {connection, abortedError} from "./sql/session.vok";
+import {Conn, Cached} from "./sql/conn.vok";
+import {StoredRead, StoredQueryPoll, StoredStatement} from "./sql/exec/stored.vok";
+import {gatherBatch} from "./sql/exec/vm.vok";
+import {Batch, Delivery, FinitePoll, SignedBatch, Rows} from "@vok/model/sql/batch";
+import {Rel, types, SCAN, FILTER, PROJECT} from "./sql/exec/plan.vok";
+import {ExecutionBudget, executionBudget, chargedBatch, batchOfValues} from "./sql/exec/execenv.vok";
+import * as Typed from "@vok/model/typed";
+import * as Tree from "@vok/model/sql/tree";
+import * as Source from "@vok/model/source";
+import * as Catalog from "./core/catalog.vok";
+import {Position, cursor, boundary, retained} from "vok/journal";
+import {
+    ResourcePolicy, Resources,
+    resourcePolicy,
+    resourcesForPolicy,
+    resources,
+    hostPolicy,
+    diskOf
+} from "@vok/storage/disk";
+import {holdFolder} from "./server/admin.vok";
+import {History, newHistory, readHistory, writeHistory} from "./core/history.vok";
+import {roleOf} from "./sql/catalog/acl.vok";
+
+/** The settings of an actor: the authority that admits principals, the most sessions, readers and watches, the execution
+ * budget, and how long a watch lives without a read. */
+export type Config = {
+    authority: Security.Authority;
+    maxSessions: i64;
+    maxCursors: i64;
+    maxWatches: i64;
+    budget: ExecutionBudget;
+    leaseMs: i64;
+};
+/** A data session or resource: its number and the actor's keyed proof of it, so a token crosses
+ * threads as a plain value and still cannot be forged. */
+export type Token = {_id: i64; _proof: bytes;};
+/** A read: its tree, slots and values, and SQL, the text of the statement that its plan is kept under ("" for none). */
+export type Definition = {
+    tree: Select;
+    parameters: Vec<Typed.Slot>;
+    outputs: Vec<Typed.Slot>;
+    values: Vec<Value>;
+    meaning: bytes;
+    sql: string;
+};
+/** A catalog command of a session: load a record of a collection, or store one when its version is EXPECTED. */
+export type Control = | {
+    kind: "load";
+    collection: string;
+    identity: string;
+} | {
+    kind: "store";
+    collection: string;
+    identity: string;
+    expected: i64;
+    payload: string;
+};
+type TransactionCommand =
+    | {kind: "begin";}
+    | {kind: "read"; definition: Definition;}
+    | {kind: "page"; reader: Token; rows: i64; bytes: i64;}
+// COMMITS: the transaction commits at once after the statements (Access write), so the last may stage (Conn.closing).
+    | {kind: "write"; statements: Vec<Statement>; params: Vec<Value>; commits: bool;}
+    | {kind: "savepoint"; name: string;}
+    | {kind: "release"; name: string;}
+    | {kind: "rollbackTo"; name: string;}
+    | {kind: "commit";}
+    | {kind: "rollback";}
+    | {kind: "expire";};
+/** What a client asks of the actor: connect, a read, a write, a transaction step, a catalog command, a page of a
+ * reader, the changes of a watch, or disconnect. */
+export type Command =
+    | {kind: "transaction"; session: Token; transaction: Option<Token>; operation: TransactionCommand;}
+    | {kind: "control"; session: Token; operation: Control;}
+    | {kind: "connect"; identity: string; secret: bytes;}
+    | {kind: "frontier"; session: Token;}
+    | {kind: "proveKey"; session: Token; table: string; keys: Vec<Typed.Slot>; editable: Vec<Typed.Slot>;}
+    | {
+        kind: "publishMetric";
+        session: Token;
+        model: Semantic.Model;
+        metric: Semantic.Metric;
+        definition: Definition;
+        expected: i64;
+    }
+    | {kind: "read"; session: Token; definition: Definition;}
+    | {kind: "page"; session: Token; reader: Token; rows: i64; bytes: i64;}
+    | {kind: "write"; session: Token; statements: Vec<Statement>; params: Vec<Value>;}
+    | {kind: "apply"; session: Token; statements: Vec<Statement>; params: Vec<Value>; basis: Position;}
+    | {kind: "observe"; session: Token; view: string; definition: Definition; dependencies: Vec<string>;}
+    | {kind: "changes"; session: Token; watch: Token; after: Position;}
+    | {kind: "retire"; session: Token; resource: Token;}
+    | {kind: "disconnect"; session: Token;};
+/** What the actor answers to a command. */
+export type Reply =
+    | {kind: "control"; record: Option<Catalog.Record>;}
+    | {kind: "connected"; session: Token; registration: Security.Registration;}
+    | {kind: "opened"; reader: Token; columns: Vec<string>; types: Vec<Type>; position: Position;}
+    | {kind: "batch"; batch: Batch; position: Position;}
+    | {kind: "blocked"; rows: i64; bytes: i64;}
+    | {kind: "yield";}
+    | {kind: "done"; position: Position;}
+    | {kind: "written"; affected: i64; position: Position;}
+    | {kind: "observed"; watch: Token; columns: Vec<string>; types: Vec<Type>; position: Position; generation: i64;}
+    | {kind: "delta"; delivery: Delivery;}
+    | {kind: "closed";};
+/** A command and the channel of its answer. */
+export type Request = {command: Ref<Command>; answer: Task.Reply<Reply, DbError>;};
+/** A command and the channel of its reply, as it crosses threads. */
+export type Call = {command: Command; answer: Task.Reply<Reply, DbError>;};
+/** The address of one data actor. It is a crossing channel, so the tasks of every thread
+ * connect through it (`connect`), and a Connection is the same value in each of them. */
+export type Endpoint = {
+    _calls: Task.Channel<Call>;
+    /** `_commits`: the newest commit a read sees (readable, Actor.signal), stored when it moves, so a reader parks until its
+     * version moves and then asks (Connection.commits, Connection.waitCommits). `_catalog`: its count of catalog changes
+     * (Engine.catalog), stored the same way (Connection.catalog). */
+    _commits: Task.Cell<i64>;
+    _catalog: Task.Cell<i64>;
+    /** `_changes`: its authority's count of changed registrations (Authority.changes). `_views`: the read views the engine's
+     * loop publishes when a server runs the actor (Endpoint.served), and `_folder` the database folder they read, "" before. */
+    _changes: Task.Atomic;
+    _views: Views;
+    _folder: Task.Cell<string>;
+};
+/** The engine's read view as its loop publishes it (db/pg/session.vok publish), for the reads of other threads: VIEW and
+ * its sequence VIEW_AT; LATEST the commit a view made now would show; WANTED, set by a reader whose view is older, asks
+ * for a new one; STOPPED is 1 while storage failed, and no view comes then. A forwarding loop and a connection's lane
+ * (Lane) read them. PINS: a slot each reader, -1 free, 0 a reader that holds no view, else the lowest sequence it may
+ * still read (Engine.viewPin). The engine's loop keeps the files and homes of the segments those views name: it has no
+ * other word of what another thread reads. */
+export type Views = {
+    view: Task.Cell<Option<ReadView>>;
+    viewAt: Task.Atomic;
+    latest: Task.Atomic;
+    wanted: Task.Atomic;
+    stopped: Task.Atomic;
+    pins: Vec<Task.Atomic>;
+};
+/** The readers that hold a view at once: the forwarding loops and the lanes. One more reads through the engine's loop. */
+const VIEW_PINS: i64 = 128;
+/** A view with its sequence, as Views.take read them. */
+export type TakenView = { view: ReadView; at: i64; };
+/** A free pin slot, now this reader's (0: it holds no view), or -1 when every slot is taken. */
+export function Views.claim(self: Views): i64 {
+    for (const i of range(0, self.pins.length)) { if (self.pins[i].compareExchange(-1, 0)) { return i; } }
+    return -1;
+}
+/** Gives pin SLOT back: its reader holds no view any more. */
+export function Views.release(self: Views, slot: i64): void { if (slot >= 0) { self.pins[slot].store(-1); } }
+/** Says that the reader of SLOT may still read the views from sequence LOW on (0: none). */
+export function Views.pin(self: Views, slot: i64, low: i64): void { if (slot >= 0) { self.pins[slot].store(low); } }
+/** The published view for the reader of SLOT, which may still read views from LOW on (0: none). The pin is set before
+ * the view is read and the sequence is read again after it: a view the engine's loop replaced between the two is not
+ * taken, so the loop never counts the readers (Views.floor) without this one. None before the first view. */
+export function Views.take(self: Views, slot: i64, low: i64): Option<TakenView> {
+    while (true) {
+        const at = self.viewAt.load();
+        if (at === 0) { return undefined; }
+        self.pins[slot].store(low > 0 && low < at ? low : at);
+        const view = self.view.load();
+        if (self.viewAt.load() !== at) { continue; }
+        if (view === undefined) { self.pins[slot].store(low); return undefined; }
+        return { view: view, at: at };
+    }
+    return undefined;
+}
+/** The lowest view sequence a reader may still read; INF when no reader holds a view. */
+export function Views.floor(self: Views): i64 {
+    let floor = I64_MAX;
+    for (const pin of self.pins) { const at = pin.load(); if (at > 0 && at < floor) { floor = at; } }
+    return floor;
+}
+/** No view yet, and one asked for. */
+export function views(): Views {
+    return {
+        view: Task.cell<Option<ReadView>>(undefined),
+        viewAt: Task.atomic(0),
+        latest: Task.atomic(0),
+        wanted: Task.atomic(1),
+        stopped: Task.atomic(0),
+        pins: new Array(VIEW_PINS).fill(0).map((i: i64): Task.Atomic => Task.atomic(-1))
+    };
+}
+/** The views of this endpoint, which the server that runs its actor on the database in FOLDER publishes. */
+export function Endpoint.served(self: Endpoint, folder: string): Views {
+    self._folder.store(folder);
+    return self._views;
+}
+/** A session with the actor: where it is, its token, the identity that opened it, its registration then, and the
+ * authority's count of changes before (`seen`): a lane runs its reads only while the count stays (Lane.ready). */
+export type Connection = {
+    endpoint: Endpoint; token: Token; identity: string; registration: Security.Registration; seen: i64;
+};
+/** An open transaction of a connection. */
+export type Transaction = {connection: Connection; token: Token;};
+type Reader = {
+    token: Token;
+    session: Token;
+    conn: Conn;
+    read: StoredRead;
+    definition: Definition;
+    catalog: i64;
+    transaction: Option<Token>;
+};
+/** `seen`: when a session last read the watch (Task.now). A watch that no session reads for the
+ * transaction lease retires, so a page that went away holds no live state. */
+type Watch = {
+    token: Token;
+    session: Token;
+    definition: Definition;
+    catalog: i64;
+    tables: Vec<string>;
+    rowTable: string;
+    seen: i64;
+    key: string;
+    refs: i64;
+};
+type OpenTransaction = {token: Token; conn: Conn; expires: i64; timer: Option<Task.Task<i64>>;};
+/** `parent`: the session that began the transaction this session holds (Connection.begin); none for a connected one. */
+type Session = {
+    token: Token; registration: Security.Registration; transaction: Option<OpenTransaction>; parent: Option<Token>;
+};
+/** What the commands of data sessions work on: the settings, sessions, readers, watches and plans. The actor holds one, and
+ * a connection's lane (Lane) one of its own for the reads it runs on its thread. */
+export type Desk = {
+    config: Config;
+    endpoint: Endpoint;
+    key: bytes;
+    sessions: Vec<Session>;
+    readers: Vec<Reader>;
+    watches: Vec<Watch>;
+    next: i64;
+    plans: Map<string, Cached>;
+};
+/** An actor serving calls directly from its crossing channel (`desk.endpoint._calls`), with no relay task or socketpair.
+ * `running` holds only requests taken from `_calls` that have not yet been answered or handed to `dataReplies`, so `abort`
+ * answers every in-flight and queued caller once. `stream` is the optional `Ready.channel` handle attached by a server loop. */
+export type Actor = {
+    desk: Desk;
+    running: Ref<Vec<Request>>;
+    stream: Option<Stream>;
+    /** True once `close` ended it: a second close joins nothing and leaves `_calls` closed. */
+    ended: bool;
+};
+
+/** The sessions a desk admits besides those of the process's serving threads, which hold up to two each (a page's and
+ * an upload's: app/pages.vok) and number Task.cores() by default (app/app.vok Serving.threads). */
+const SESSIONS: i64 = 32;
+/** The limits of a desk that AUTHORITY admits to. Its own credit: a response page (db/server/server.vok serveStream
+ * reserves eight of them) and a Live view's state. A statement takes the credit of the ledger that it runs in
+ * (executionBudget). Its fence holds state and output, so the response page stays out of it. */
+function deskConfig(authority: Security.Authority): Config {
+    return {
+        authority,
+        maxSessions: SESSIONS + 2 * Task.cores(),
+        maxCursors: 128,
+        maxWatches: 1024,
+        budget: {
+            stateRows: 4096, stateBytes: LIVE_STATE_BYTES, outputRows: 1024, outputBytes: PAGE_BYTES, workRows: 8192
+        },
+        leaseMs: 60000
+    };
+}
+/** An actor with no sessions, receiving calls directly through its crossing channel. */
+export function mailbox(): Actor throws DbError {
+    const config = deskConfig(Security.authority());
+    const key = sys.randomBytes(32).mapErr(ioFault);
+    const calls = Task.crossing<Call>(INBOX_LIMIT);
+    return { desk: Desk(
+        config,
+        {
+            _calls: calls,
+            _commits: Task.cell<i64>(0),
+            _catalog: Task.cell<i64>(0),
+            _changes: config.authority.changes(),
+            _views: views(),
+            _folder: Task.cell<string>("")
+        },
+        key,
+        [],
+        [],
+        [],
+        1,
+        new Map<string, Cached>()
+    ), running: Memory.create<Vec<Request>>([]), stream: undefined, ended: false };
+}
+/** An embedded database: the data actor in this process, on the database in
+ * `dir`, with `bytes` of memory and of temporary space. Its worker task owns
+ * the engine and ends when the last connection closes; `Local.close` closes
+ * the first connection and waits for it. `authority` holds the principals that may
+ * connect: register more to let them in. */
+export type Local = {
+    connection: Connection;
+    endpoint: Endpoint;
+    identity: string;
+    secret: bytes;
+    authority: Security.Authority;
+    worker: Task.Task<Option<DbError>>;
+};
+/** An engine in the folder DIR for IDENTITY in this process, with at most BYTES of memory and a connection to it. A
+ * second opener of the folder fails. */
+export function local(dir: Dir, identity: string, bytes: i64): Local throws DbError {
+    // One engine for each folder, in every process: a second opener fails, it does not share files.
+    const policy = resourcePolicy(bytes, bytes).mapErr(ioFault);
+    const held = holdFolder(dir).mapErr(ioFault);
+    if (held === undefined) {
+        throw dbError({ kind: "lock" }, "the database folder is in use by another engine (it holds LOCK)");
+    }
+    const lock = held;
+    let lockHeld = Memory.create(true);
+    const releaseLock = (): void => {
+        if (Memory.update(lockHeld, (active: mut bool): bool => { const was = active; active = false; return was; })) {
+            lock.dispose();
+        }
+    };
+    const begin = (): Local throws DbError => {
+        const scope = Memory.create(resourcesForPolicy(policy).mapErr(ioFault)); const disk = diskOf(dir);
+        // Like a server's primary, a new folder names its history before the engine opens: the WAL is then the change
+        // feed from the first commit (changes(), watches).
+        let saved: Option<History> = undefined;
+        try { saved = readHistory(disk); } catch (message) { throw dbError({ kind: "corrupt" }, message); }
+        if (saved === undefined) {
+            let fresh: Option<History> = undefined;
+            try { fresh = newHistory(); } catch (message) { throw dbError({ kind: "io" }, message); }
+            writeHistory(disk, fresh!).mapErr(ioFault);
+        }
+        const secret = sys.randomBytes(32).mapErr(ioFault);
+        let actor = mailbox();
+        try {
+            actor.desk.config.authority.register({ identity, tenant: identity, role: "", secret });
+        } catch (message) {
+            Task.close(actor.desk.endpoint._calls);
+            throw dbError({ kind: "invalid" }, message);
+        }
+        const initial = actor;
+        const serve = (): bool throws DbError => {
+            let owned = initial;
+            let storage = storageContext(disk, scope, policy.cacheSlots, policy.pageBytes);
+            let engine = (openRecoveryWithContext(storage, policy, true)).engine;
+            // A table a crash left in the middle of its load goes before the first caller reads it.
+            engine.dropUnfinishedLoads(storage, policy);
+            let started = false;
+            while (!started || owned.desk.sessions.length > 0) {
+                if (!owned.wait(engine, storage, policy)) { break; }
+                if (owned.desk.sessions.length > 0) { started = true; }
+            }
+            owned.close(engine, storage);
+            engine.closeWithStorage(storage.pending);
+            storage.close(engine);
+            engine = detached();
+            return true;
+        };
+        // A fault or DbError ends the serving task without an answer: the worker then answers every waiting caller
+        // (initial.abort) so connect() never hangs forever on a startup failure, and frees the folder lock once.
+        const worker = Task.spawn((): Option<DbError> => {
+            const serving = Task.spawn((): Option<DbError> => {
+                try { serve(); return undefined; } catch (error) { return error; }
+            });
+            let failure: Option<DbError> = undefined;
+            try { failure = Task.join(serving); } catch (fault) {
+                initial.abort(`fault ${fault.summary()}`);
+                failure = dbError({ kind: "internal" }, `data actor failed with runtime fault ${fault.summary()}`);
+            } finally {
+                if (failure !== undefined) { initial.abort(failure.message); }
+                releaseLock();
+            }
+            return failure;
+        });
+        let opened: Option<Connection> = undefined;
+        try { opened = connect(actor.desk.endpoint, identity, secret); } catch (error) {
+            Task.close(actor.desk.endpoint._calls);
+            Task.cancel(worker);
+            Task.ended(worker);
+            releaseLock();
+            throw error;
+        }
+        return
+            {
+                connection: opened!,
+                endpoint: actor.desk.endpoint,
+                identity,
+                secret,
+                authority: actor.desk.config.authority,
+                worker
+            }
+        ;
+    };
+    let begun: Option<Local> = undefined;
+    try { begun = begin(); } catch (error) { releaseLock(); throw error; }
+    return begun!;
+}
+/** Another connection to the same embedded database. */
+export function Local.connect(self: Local): Connection throws DbError {
+    return connect(self.endpoint, self.identity, self.secret);
+}
+/** Close the first connection and wait for the worker; close every other connection first. */
+export function Local.dispose(self: Local): bool throws DbError {
+    self.connection.dispose();
+    let failure: Option<DbError> = undefined;
+    try { failure = Task.join(self.worker); } catch (fault) {
+        throw dbError({ kind: "stopped" }, `embedded database worker failed with fault ${fault.summary()}`);
+    }
+    if (failure !== undefined) { throw failure; }
+    return true;
+}
+/** One request and its reply, from a task of any thread. */
+export function Endpoint.call(self: Endpoint, command: Command): Reply throws DbError {
+    using answer = Task.crossingReply<Reply, DbError>();
+    if (!Task.send(self._calls, { command, answer })) { throw dbError({ kind: "stopped" }, "data actor is closed"); }
+    const result = answer.wait(-1);
+    if (result === undefined) { throw dbError({ kind: "stopped" }, "data actor ended before its reply"); }
+    return result!;
+}
+/** A session for IDENTITY with SECRET at ENDPOINT. It fails when the authority refuses them. */
+export function connect(endpoint: Endpoint, identity: string, secret: bytes): Connection throws DbError {
+    // Read before the actor authenticates: a change between the two is then seen as one after it.
+    const seen = endpoint._changes.load();
+    const reply = endpoint.call({ kind: "connect", identity, secret });
+    if (reply.kind === "connected") {
+        return { endpoint, token: reply.session, identity, registration: reply.registration, seen };
+    }
+    throw dbError({ kind: "protocol" }, "expected a data session");
+}
+/** Presentation metadata participates in native CAS, backup and recovery.
+ * It cannot publish semantic certificates or replace an execution checkpoint. */
+export function Connection.control(self: Connection, operation: Control): Option<Catalog.Record> throws DbError {
+    const reply = self.endpoint.call({ kind: "control", session: self.token, operation });
+    if (reply.kind === "control") { return reply.record; }
+    throw dbError({ kind: "protocol" }, "native control returned an unexpected response");
+}
+/** Runs QUERY with INPUT; the first page of rows and a reader for the rest. */
+export function Connection.read<P, R>(self: Connection, query: Tree.Prepared<P, R>, input: P): Reply throws DbError {
+    return self.endpoint.call(
+        Command.read(
+            self.token, Definition(query.tree, query.parameters, query.outputs, query.values(input), b"", query.sql)
+        )
+    );
+}
+/** Runs QUERY with INPUT as the live view VIEW; its rows and a watch of its changes. */
+export function Connection.observe<P, R>(
+    self: Connection, view: string, query: Tree.Prepared<P, R>, input: P, dependencies: Vec<string> = []
+): Reply throws DbError {
+    return self.endpoint.call(
+        Command.observe(
+            self.token,
+            view,
+            Definition(query.tree, query.parameters, query.outputs, query.values(input), b"", query.sql),
+            dependencies
+        )
+    );
+}
+/** The next page of READER: at most ROWS rows and BYTES bytes. */
+export function Connection.page(self: Connection, reader: Token, rows: i64, bytes: i64): Reply throws DbError {
+    return self.endpoint.call({ kind: "page", session: self.token, reader, rows, bytes });
+}
+/** The changes of WATCH after the position AFTER. */
+export function Connection.changes(self: Connection, watch: Token, after: Position): Reply throws DbError {
+    return self.endpoint.call({ kind: "changes", session: self.token, watch, after });
+}
+/** How many commands have changed data since the actor began. */
+export function Connection.commits(self: Connection): i64 { return self.endpoint._commits.version(); }
+/** The engine's count of committed catalog changes, as of its last command or sync (Actor.signal): what a session reads
+ * of a schema holds until it moves. */
+export function Connection.catalog(self: Connection): i64 { return self.endpoint._catalog.load(); }
+/** Parks until a command changes data after `seen` (Connection.commits), or `milliseconds` pass; the count then. */
+export function Connection.waitCommits(self: Connection, seen: i64, milliseconds: i64): i64 {
+    return self.endpoint._commits.wait(seen, milliseconds);
+}
+/** Runs STATEMENTS with PARAMS as one write. */
+export function Connection.write(
+    self: Connection, statements: Vec<Statement>, params: Vec<Value>
+): Reply throws DbError {
+    return self.endpoint.call({ kind: "write", session: self.token, statements, params });
+}
+/** The position of the last commit that the session can see. */
+export function Connection.frontier(self: Connection): Position throws DbError {
+    const reply = self.endpoint.call({ kind: "frontier", session: self.token });
+    if (reply.kind === "done") { return reply.position; }
+    throw dbError({ kind: "protocol" }, "expected an action input frontier");
+}
+/** Validate trusted writeback metadata against the actor's actual storage key.
+ * This proof never grants writes: the normal SQL ACL admits every mutation. */
+export function Connection.proveKey(
+    self: Connection, table: string, keys: Vec<Typed.Slot>, editable: Vec<Typed.Slot>
+): bool throws DbError {
+    self.endpoint.call({ kind: "proveKey", session: self.token, table, keys, editable });
+    return true;
+}
+/** Publish the actual calculation/result contract through the authenticated
+ * actor. A app/client certification flag alone never grants certified reads. */
+export function Connection.publishMetric<P, R>(
+    self: Connection,
+    model: Semantic.Model,
+    metric: Semantic.Metric,
+    query: Tree.Prepared<P, R>,
+    input: P,
+    expected: i64
+): i64 throws DbError {
+    Semantic.certified(model, metric, query, []);
+    const definition = Definition(
+        query.tree,
+        query.parameters,
+        query.outputs,
+        query.values(input),
+        Semantic.executionDigest(model, metric, query.parameters, query.outputs),
+        ""
+    );
+    const reply = self.endpoint.call(Command.publishMetric(self.token, model, metric, definition, expected));
+    if (reply.kind === "written") { return reply.affected; }
+    throw dbError(ErrorKind.protocol(), "metric publication returned no receipt revision");
+}
+/** A preview is an optimistic receipt, never authority to replay stale work. */
+export function Connection.apply(
+    self: Connection, statements: Vec<Statement>, params: Vec<Value>, basis: Position, approved: bool
+): Reply throws DbError {
+    if (!approved) { throw dbError({ kind: "permission" }, "this action requires explicit approval"); }
+    return self.endpoint.call({ kind: "apply", session: self.token, statements, params, basis });
+}
+/** Each transaction has a session of its own, with an absolute lease; the connection's session stays free.
+ * BEGIN requests REPEATABLE READ: the engine keeps one snapshot and checks
+ * write conflicts. It does not validate every read as SERIALIZABLE does.
+ * The isolation tests cover same-row updates and disjoint-row write skew.
+ * Readers retain the staged image at read(), until the transaction ends.
+ * A failed write, expired lease or closed connection rolls back the whole tx. */
+export function Connection.begin(self: Connection): Transaction throws DbError {
+    const reply = self.endpoint.call(
+        { kind: "transaction", session: self.token, transaction: undefined, operation: { kind: "begin" } }
+    );
+    if (reply.kind === "connected") {
+        return {
+            connection: {
+                endpoint: self.endpoint,
+                token: reply.session,
+                identity: self.identity,
+                registration: reply.registration,
+                seen: self.seen
+            },
+            token: reply.session
+        };
+    }
+    throw dbError({ kind: "protocol" }, "expected an open data transaction");
+}
+function Transaction.call(self: Transaction, operation: TransactionCommand): Reply throws DbError {
+    return self.connection.endpoint.call(
+        { kind: "transaction", session: self.connection.token, transaction: self.token, operation }
+    );
+}
+/** Runs QUERY with INPUT in the transaction. */
+export function Transaction.read<P, R>(
+    self: Transaction, query: Tree.Prepared<P, R>, input: P
+): Reply throws DbError {
+    return self.call(
+        TransactionCommand.read(
+            Definition(query.tree, query.parameters, query.outputs, query.values(input), b"", query.sql)
+        )
+    );
+}
+/** The next page of READER in the transaction. */
+export function Transaction.page(self: Transaction, reader: Token, rows: i64, bytes: i64): Reply throws DbError {
+    return self.call({ kind: "page", reader, rows, bytes });
+}
+/** Stage affected rows at the transaction's snapshot. Only commit publishes them. */
+export function Transaction.write(
+    self: Transaction, statements: Vec<Statement>, params: Vec<Value>
+): Reply throws DbError {
+    return self.call({ kind: "write", statements, params, commits: false });
+}
+/** Makes the savepoint NAME. */
+export function Transaction.savepoint(self: Transaction, name: string): Reply throws DbError {
+    return self.call({ kind: "savepoint", name });
+}
+/** Forgets the savepoint NAME and keeps its changes. */
+export function Transaction.release(self: Transaction, name: string): Reply throws DbError {
+    return self.call({ kind: "release", name });
+}
+/** Undoes the changes after the savepoint NAME. */
+export function Transaction.rollbackTo(self: Transaction, name: string): Reply throws DbError {
+    return self.call({ kind: "rollbackTo", name });
+}
+/** Commits the transaction; the position of the commit. */
+export function Transaction.commit(self: Transaction): Position throws DbError {
+    const reply = self.call({ kind: "commit" });
+    if (reply.kind === "done") { return reply.position; }
+    throw dbError({ kind: "protocol" }, "expected a committed data position");
+}
+/** Undoes the transaction. */
+export function Transaction.rollback(self: Transaction): Reply throws DbError {
+    return self.call({ kind: "rollback" });
+}
+/** Frees the reader or watch RESOURCE. */
+export function Connection.retire(self: Connection, resource: Token): Reply throws DbError {
+    return self.endpoint.call({ kind: "retire", session: self.token, resource });
+}
+/** Ends the session and frees all that it holds. */
+export function Connection.dispose(self: Connection): Reply throws DbError {
+    return self.endpoint.call({ kind: "disconnect", session: self.token });
+}
+function protocol(): DbError {
+    return dbError({ kind: "protocol" }, "data source returned an unexpected cursor response");
+}
+/** The VokDB data source of a connection: every capability, a snapshot read and a watch. Its reads run on LANE, the
+ * connection's on this thread, when it is ready (Lane.ready), else at the actor; its writes run at the actor. A source of a
+ * few reads needs no lane. */
+export function native(connection: Connection, identity: string, lane: Option<Lane> = undefined): Source.Source {
+    return reading(
+        identity,
+        (d, rows, bytes) => {
+            const own = lane;
+            if (own !== undefined) {
+                const here = own.fetch(d, rows, bytes);
+                if (here !== undefined) { return here; }
+            }
+            return
+                {
+                    opened: connection.endpoint.call({ kind: "read", session: connection.token, definition: d }),
+                    first: []
+                }
+            ;
+        },
+        (reader, rows, bytes) => {
+            const own = lane;
+            if (own !== undefined) { if (own.holds(reader)) { return own.page(reader, rows, bytes); } }
+            return connection.page(reader, rows, bytes);
+        },
+        reader => {
+            const own = lane;
+            if (own !== undefined) { if (own.holds(reader)) { own.retire(reader); return true; } }
+            connection.retire(reader);
+            return true;
+        },
+        commands => { return connection.write(commands, []); }
+    );
+}
+/** A forwarding loop's or a lane's storage for its reads: its own handle of the database FOLDER, credits and page cache (a
+ * thread's share of the host policy, one of SHARE), so its reads never touch the engine loop's. One statement may hold the
+ * budget of the host policy (executionBudget), as on the engine's loop, on credits above the share: an eighth of a twelfth
+ * (60 MB on a 31 GB host) sent every TPC-H join and aggregate to disk sorts (SF0.1 Q18 30 s, PostgreSQL 2 s). */
+export type ReadStorage = {context: StorageContext; directory: Dir; policy: ResourcePolicy;};
+/** The read storage of the database in FOLDER for one of SHARE threads. */
+export function readStorage(folder: string, share: i64): ReadStorage throws DbError {
+    const host = hostPolicy(0).mapErr(ioFault);
+    let memory = host.memory / share / 1048576 * 1048576;
+    if (memory < 67108864) { memory = 67108864; }
+    const mem = memory; let policy = resourcePolicy(mem, mem * 2).mapErr(ioFault);
+    // Its fence holds the state and the output: with only the query credit above the share, every fenced statement (an
+    // UPDATE, a non-point SELECT) was refused here and ran again at the engine's loop.
+    if (host.queryBytes > policy.queryBytes) {
+        const budget = executionBudget(host);
+        policy.memory += budget.stateBytes + budget.outputBytes;
+        policy.temporary += 2 * host.queryBytes;
+        policy.queryBytes = host.queryBytes;
+        policy.queryRows = host.queryRows;
+    }
+    const snapshot = policy; const scope = Memory.create(resources(snapshot.memory, snapshot.temporary, snapshot.maxLeases).mapErr(ioFault));
+    const directory = sys.directory(folder).mapErr(ioFault);
+    try {
+        // A lane opens readStorage on its first read task (an HTTP request); promote the folder handle to the thread root.
+        try { directory.last(); } catch {}
+        const context = storageContext(diskOf(directory), scope, policy.cacheSlots, policy.pageBytes);
+        return { context, directory, policy };
+    } catch (error) {
+        directory.dispose();
+        throw error;
+    }
+}
+/** A connection's reads on the thread that holds it (native): a desk of its own, whose engine takes the read view that the
+ * engine's loop publishes (Endpoint.served) and reads it with storage of its own (readStorage), opened at its first read.
+ * Before, every read of every thread went through the one data actor, and a thread page's server answered on 4 CPUs what
+ * it answered on 1 (2026-10-31). `at`: the sequence of the view its engine holds, 0 for none. `off`: its storage failed to
+ * open, or the actor's principal could not be held here; every read then goes to the actor. */
+type LaneState = {
+    desk: Desk;
+    engine: Engine;
+    at: i64;
+    /** Its slot of Views.pins, -1 before its first view. */
+    pin: i64;
+    reads: Option<Reads>;
+    off: bool;
+    answers: Answers;
+    /** The connection of its point reads (pointOpening), with its standing owner: made at the first, closed with the lane. */
+    point: Option<Conn>;
+    counts: LaneCounts;
+};
+/** The reads a lane answered in its view `at`, by their text, values and credit (answerKey). One view gives one answer to a
+ * read whose plan calls no function: a page asks the same few reads again on each request, and each was planned, built
+ * and run again for the same rows (a todo page's 6 reads, 85 us each, 2026-11-04). A newer view forgets them all, so an answer
+ * never outlives its snapshot: a grant, a revoke or a rollback is a new view or none, and a read of the clock or a draw is
+ * never kept (kept). Each lane holds at most ANSWER_ENTRIES answers, ANSWER_ROWS rows and ANSWER_BYTES bytes; past them
+ * the least recently given go first. No time bound: an answer is exact for its view however old. */
+type Answers = {at: i64; byKey: Map<string, Kept>; rows: i64; bytes: i64;};
+/** A kept answer, its rows and the bytes it holds. */
+type Kept = {opening: Opening; rows: i64; bytes: i64;};
+function noAnswers(at: i64): Answers { return { at, byKey: new Map<string, Kept>(), rows: 0, bytes: 0 }; }
+/** What a lane answered itself: reads run here (`here`), of them by a point read (`points`), and kept answers it gave
+ * again (`kept`); a read that went to the data actor counts in none. `held`: the answers it keeps now. */
+export type LaneCounts = {here: i64; kept: i64; points: i64; held: i64;};
+/** The bounds of a lane's answers; a read past them alone is run each time. Without them, a page whose reads are each new
+ * (a time among their values) would grow its answers without end. */
+const ANSWER_ROWS: i64 = 65536;
+const ANSWER_ENTRIES: i64 = 4096;
+const ANSWER_BYTES: i64 = 16777216;
+/** A lane's open storage, as readStorage gave it. */
+type Reads = {storage: Ref<StorageContext>; directory: Dir; policy: ResourcePolicy;};
+/** A connection's reads on one thread: the System of that thread, the connection, and its state. */
+export type Lane = {
+    connection: Connection; state: Ref<LaneState>;
+    /** A task of the thread has the state out. A read of storage may wait, and another task of the thread then runs:
+     * it must not take the state too (HEAP_BUSY, a fault). */
+    busy: Task.Cell<bool>;
+};
+/** The lane of CONNECTION on the thread of SYS. Lane.close frees what it holds. */
+export function lane(connection: Connection): Lane {
+    // Its own authority holds the principal the actor admitted: it stays current while no registration changes (Lane.ready).
+    const authority = Security.authority();
+    let sessions: Vec<Session> = [];
+    const principal = connection.registration.principal;
+    let registered = true;
+    try { authority.register(principal); } catch { registered = false; }
+    if (registered) {
+        match (authority.lookup(principal.identity)) {
+            Option.some(registration) => {
+                sessions.push({ token: connection.token, registration, transaction: undefined, parent: undefined });
+            }
+            Option.none() => {}
+        }
+    }
+    // Its tokens are proved by a key of its own, so none of them names a reader of the actor (Lane.holds).
+    const key = hmacSha256(connection.token._proof, utf8("lane"));
+    const desk = Desk(deskConfig(authority), connection.endpoint, key, sessions, [], [], 1, new Map<string, Cached>());
+    const answers = noAnswers(0);
+    const state: LaneState = {
+        desk, engine: detached(), at: 0, pin: -1, reads: undefined, off: sessions.length === 0, answers, point: undefined,
+        counts: { here: 0, kept: 0, points: 0, held: 0 }
+    };
+    return { connection, state: Memory.create(state), busy: Task.lasting<bool>(false) };
+}
+/** Whether a read runs here now: its view holds every readable commit (the actor moves Endpoint._commits before it answers a
+ * writer, so a session reads its own writes), storage has not failed and no registration changed since the connection
+ * began. It takes a newer view only while none of its readers is open, for a reader reads the tables it began on. A view
+ * behind asks for a newer one (Views.wanted), and the read goes to the actor meanwhile (Lane.fetch). */
+function laneReady(lane: Lane, state: mut LaneState): bool {
+    const endpoint = lane.connection.endpoint;
+    const views = endpoint._views;
+    if (state.off || views.stopped.load() !== 0 || endpoint._changes.load() !== lane.connection.seen) { return false; }
+    if (state.reads === undefined) {
+        const folder = endpoint._folder.load();
+        if (folder === "") { return false; }
+        try { const opened = readStorage(folder, Task.cores()); state.engine.dir = diskOf(opened.directory);
+            state.reads = Reads(Memory.create(opened.context), opened.directory, opened.policy);
+        } catch { state.off = true;
+            return false;
+        }
+    }
+    const at = views.viewAt.load();
+    if (state.desk.readers.length === 0) {
+        if (state.pin < 0) { state.pin = views.claim(); }
+        if (state.pin < 0) { return false; }
+        // Fast path: pin the cached view and verify it is still current before reading it, so idle lanes leave pin 0
+        // and never hold Views.floor() behind checkpoints while active lanes avoid re-adopting unchanged views.
+        let fresh = false;
+        if (at > 0 && at === state.at) {
+            views.pin(state.pin, state.at);
+            if (views.viewAt.load() === state.at) { fresh = true; }
+        }
+        if (!fresh) {
+            const taken = views.take(state.pin, 0);
+            if (taken !== undefined) { state.engine.adoptView(taken.view, taken.at); state.at = taken.at; }
+            views.pin(state.pin, state.at);
+        }
+    }
+    if (state.at === 0 || state.engine.committed < endpoint._commits.load()) { views.wanted.store(1); return false; }
+    return true;
+}
+/** Releases the lane's view pin while no reader is open, so idle HTTP worker threads never pin retired segments. */
+function laneIdlePin(lane: Lane, state: mut LaneState): void {
+    if (state.desk.readers.length !== 0 || state.pin < 0) { return; }
+    const views = lane.connection.endpoint._views;
+    views.pin(state.pin, 0);
+    if (state.at > 0 && views.viewAt.load() !== state.at) {
+        state.engine.dropView();
+        state.at = 0;
+    }
+}
+/** What the lane answered itself so far (LaneCounts). */
+export function Lane.counts(self: Lane): LaneCounts {
+    using held = Task.shield();
+    self.enter();
+    try {
+        const state = Memory.load(self.state);
+        return { ...state.counts, held: state.answers.byKey.size() };
+    } finally { self.busy.store(false); }
+}
+/** Whether READER is one this lane opened. */
+export function Lane.holds(self: Lane, reader: Token): bool {
+    using held = Task.shield();
+    self.enter();
+    try {
+        for (const current of Memory.load(self.state).desk.readers) { if (same(current.token, reader)) { return true; } }
+        return false;
+    } finally { self.busy.store(false); }
+}
+/** Waits until no other task of the thread has the lane's state out, then holds it for the caller, which sets `busy`
+ * false when it stored the state back. Each caller holds it in a Task.shield: a cancelled holder left `busy` set. */
+function Lane.enter(self: Lane): void {
+    // Woken by the store that frees the lane, not by a clock. A cancelled wait gives -1 once; the next one faults.
+    let seen = self.busy.version();
+    while (self.busy.load()) { seen = self.busy.wait(seen, -1); if (seen < 0) { seen = self.busy.version(); } }
+    self.busy.store(true);
+}
+/** Opens a reader of DEFINITION here when the lane is ready (laneReady), as the actor's Command.read does, and takes its
+ * first page of ROWS and BYTES and the poll after it; a reader that is done then is retired. None: the read goes to the
+ * actor. A thread page's read took five calls of the lane, each moving its state out and back: a sixth of a grant read
+ * (2026-11-01). While another task of the thread reads here, the read goes to the actor too: it does not wait behind
+ * a read of storage. */
+export function Lane.fetch(self: Lane, definition: Definition, rows: i64, bytes: i64): Option<Opening> throws DbError {
+    if (self.busy.load()) { return undefined; }
+    using held = Task.shield();
+    self.busy.store(true);
+    try { return self.fetchHere(definition, rows, bytes); } finally { self.busy.store(false); }
+}
+function Lane.fetchHere(self: Lane, definition: Definition, rows: i64, bytes: i64): Option<Opening> throws DbError {
+    let state = Memory.take(self.state);
+    try {
+        if (!laneReady(self, state)) { return undefined; }
+        if (state.answers.at !== state.at) { state.answers = noAnswers(state.at); }
+        const given = printedDefinition(definition);
+        const key = answerKey(given, rows, bytes);
+        if (key !== "") {
+            const known = state.answers.byKey.get(key);
+            if (known !== undefined) {
+                // The most recently given go last, so forget takes the others first.
+                state.answers.byKey.delete(key); state.answers.byKey.set(key, known);
+                state.counts.kept += 1; return known.opening;
+            }
+        }
+        state.counts.here += 1;
+        const reads = state.reads!;
+        let storage = Memory.take(reads.storage);
+        try {
+            const token = self.connection.token;
+            let opening: Opening = { opened: { kind: "closed" }, first: [] };
+            let failure: Option<DbError> = undefined;
+            let point: Option<Opening> = undefined;
+            try {
+                point = pointOpening(state, storage, reads.policy, token, definition, given);
+            } catch (error) {
+                failure = error;
+            }
+            if (point !== undefined || failure !== undefined) {
+                if (point !== undefined) { state.counts.points += 1; if (key !== "") { kept(state, given, key, point); } }
+                if (failure !== undefined) { throw failure; }
+                return point;
+            }
+            let first: Option<Reply> = undefined;
+            try {
+                first = readPrinted(
+                    state.desk, state.engine, storage, reads.policy, token, definition, given, undefined
+                );
+            } catch (error) {
+                failure = error;
+            }
+            if (failure === undefined) {
+                const opened = first!;
+                opening.opened = opened;
+                if (opened.kind === "opened") {
+                    const reader = opened.reader;
+                    let more = true;
+                    while (more && opening.first.length < 2) {
+                        let polled: Option<Reply> = undefined;
+                        try {
+                            polled = page(state.desk, state.engine, storage, token, reader, rows, bytes, undefined);
+                        } catch (error) {
+                            // A failed poll closes its query: a second poll would hide the original error as "closed".
+                            failure = error;
+                            more = false;
+                            try { retire(state.desk, state.engine, storage, token, reader); } catch {}
+                        }
+                        if (failure === undefined) {
+                            const reply = polled!;
+                            more = reply.kind === "batch";
+                            opening.first.push(reply);
+                            if (reply.kind === "done") {
+                                try {
+                                    retire(state.desk, state.engine, storage, token, reader);
+                                } catch (error) {
+                                    failure = error;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (failure === undefined && key !== "") { kept(state, given, key, opening); }
+            if (failure !== undefined) { throw failure; }
+            return opening;
+        } finally {
+            Memory.store(reads.storage, storage);
+        }
+    } finally {
+        laneIdlePin(self, state);
+        Memory.store(self.state, state);
+    }
+}
+/** The answer of a read of one row by its whole primary key, read on the lane's own connection (Conn.pointRows) with no
+ * stored query and no cursor; none for any other read, and for a read whose plan is not cached yet (its first run caches
+ * it). Its reader is retired already: the opening ends with `done`. */
+function pointOpening(
+    state: mut LaneState,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    session: Token,
+    definition: Definition,
+    given: Definition
+): Option<Opening> throws DbError {
+    if (given.sql === "" || definition.meaning.length > 0 || state.desk.sessions.length !== 1) { return undefined; }
+    let prepared = beginRead(state.desk, state.engine, storage, session, definition, given, undefined, state.point);
+    let conn = prepared.conn;
+    let rows: Option<Rows> = undefined;
+    let failure: Option<DbError> = undefined;
+    const position = boundary(state.engine.history, conn.tx.snapshot);
+    try {
+        rows = conn.pointRows(
+            state.engine, prepared.given.tree, prepared.given.values, storage, policy, executionBudget(policy)
+        );
+    } catch (error) { failure = error; }
+    prepared.conn = conn;
+    state.point = endRead(state.desk, state.engine, prepared);
+    if (failure !== undefined) { throw failure; }
+    if (rows === undefined) { return undefined; }
+    const found = rows;
+    if (definition.outputs.length > 0) { Typed.checkColumns(definition.outputs, found.columns, found.types); }
+    let first: Vec<Reply> = [];
+    if (found.rows.length > 0) {
+        first.push(Reply.batch(batchOfValues(found.rows, found.columns.length, found.types), position));
+    }
+    first.push(Reply.done(position));
+    return { opened: Reply.opened(token(state.desk), found.columns, found.types, position), first };
+}
+/** The key of a read in a lane's answers: its printed text, its values and its page credit; "" for a read that is never
+ * kept (a certified calculation, whose receipt is checked at each read, or one the printer cannot write). A lane has
+ * one session, so its role is the same for every key. */
+function answerKey(given: Definition, rows: i64, bytes: i64): string {
+    if (given.sql === "" || given.meaning.length > 0) { return ""; }
+    return `${rows} ${bytes} ${hexEncode(encodedRow(given.values))} ${given.sql}`;
+}
+/** Keeps OPENING as the answer of KEY in the lane's view when it is whole (its reader is retired: the last reply is
+ * `done`), small (ANSWER_ROWS) and its plan calls no function, subquery, routine, sequence or lock: then the view alone
+ * decides it. A function may read the clock (now()), draw (random()) or a setting, so a plan with one is run each time. */
+function kept(state: mut LaneState, given: Definition, key: string, opening: Opening): void {
+    const first = opening.first;
+    if (opening.opened.kind !== "opened" || first.length === 0 || first[first.length - 1].kind !== "done") { return; }
+    let n: i64 = 0; let held: i64 = 256 + key.byteLength;
+    for (const reply of first) { if (reply.kind === "batch") { n += reply.batch.n; held += chargedBatch(reply.batch); } }
+    if (n > ANSWER_ROWS || held > ANSWER_BYTES) { return; }
+    const sessions = state.desk.sessions;
+    if (sessions.length !== 1) { return; }
+    const cached = state.desk.plans.get(`${sessions[0].registration.principal.role}\u0000${given.sql}`);
+    if (cached === undefined) { return; }
+    const p = cached.plan;
+    if (
+        p.fns.length > 0
+            || p.subs.length > 0
+            || p.calls.length > 0
+            || p.seqs.length > 0
+            || p.locks.length > 0
+            || p.promotes
+    ) {
+        return;
+    }
+    forget(state.answers, n, held);
+    state.answers.byKey.set(key, { opening, rows: n, bytes: held });
+    state.answers.rows += n; state.answers.bytes += held;
+}
+/** Makes room in ANSWERS for an answer of ROWS rows and BYTES bytes: past a bound, the least recently given quarter goes,
+ * and more until the answer fits, in one pass over the keys. */
+function forget(answers: mut Answers, rows: i64, bytes: i64): void {
+    if (!full(answers, rows, bytes)) { return; }
+    let drop = answers.byKey.size() / 4;
+    for (const key of answers.byKey.keys()) {
+        if (drop <= 0 && !full(answers, rows, bytes)) { return; }
+        const old = answers.byKey.get(key)!;
+        answers.byKey.delete(key); answers.rows -= old.rows; answers.bytes -= old.bytes; drop -= 1;
+    }
+}
+function full(answers: Answers, rows: i64, bytes: i64): bool {
+    return answers.byKey.size() + 1 > ANSWER_ENTRIES
+        || answers.rows + rows > ANSWER_ROWS
+        || answers.bytes + bytes > ANSWER_BYTES;
+}
+/** The next page of the reader READER of this lane. */
+export function Lane.page(self: Lane, reader: Token, rows: i64, bytes: i64): Reply throws DbError {
+    using held = Task.shield();
+    self.enter();
+    try { return self.pageHere(reader, rows, bytes); } finally { self.busy.store(false); }
+}
+function Lane.pageHere(self: Lane, reader: Token, rows: i64, bytes: i64): Reply throws DbError {
+    let state = Memory.take(self.state);
+    try {
+        if (state.reads === undefined) { throw dbError({ kind: "stopped" }, "lane storage is closed"); }
+        const reads = state.reads!;
+        let storage = Memory.take(reads.storage);
+        try {
+            return page(state.desk, state.engine, storage, self.connection.token, reader, rows, bytes, undefined);
+        } finally {
+            Memory.store(reads.storage, storage);
+        }
+    } finally {
+        Memory.store(self.state, state);
+    }
+}
+/** Ends the reader READER of this lane. */
+export function Lane.retire(self: Lane, reader: Token): Reply throws DbError {
+    using held = Task.shield();
+    self.enter();
+    try { return self.retireHere(reader); } finally { self.busy.store(false); }
+}
+function Lane.retireHere(self: Lane, reader: Token): Reply throws DbError {
+    let state = Memory.take(self.state);
+    try {
+        if (state.reads === undefined) { return { kind: "closed" }; }
+        const reads = state.reads!;
+        let storage = Memory.take(reads.storage);
+        try {
+            return retire(state.desk, state.engine, storage, self.connection.token, reader);
+        } finally {
+            Memory.store(reads.storage, storage);
+        }
+    } finally {
+        laneIdlePin(self, state);
+        Memory.store(self.state, state);
+    }
+}
+/** Ends the lane's readers and closes its storage; its reads go to the actor after. */
+export function Lane.dispose(self: Lane): bool throws DbError {
+    using held = Task.shield();
+    self.enter();
+    try { return self.disposeHere(); } finally { self.busy.store(false); }
+}
+function Lane.disposeHere(self: Lane): bool throws DbError {
+    let state = Memory.take(self.state);
+    let closed = true;
+    const reads2 = state.reads;
+    try {
+        if (reads2 !== undefined) {
+            let storage = Memory.take(reads2.storage);
+            try {
+                try {
+                    for (const current of state.desk.readers) {
+                        let reader = current;
+                        if (!reader.read.closed) { closed = reader.read.close(state.engine, storage); }
+                        closed = reader.conn.closeStored(state.engine, storage);
+                    }
+                } finally {
+                    state.desk.readers = [];
+                }
+                const point = state.point;
+                try {
+                    if (point !== undefined) { let conn = point; closed = conn.closeStored(state.engine, storage); }
+                } finally {
+                    state.point = undefined;
+                }
+                closed = storage.close(state.engine);
+            } finally {
+                Memory.store(reads2.storage, storage);
+            }
+        }
+    } finally {
+        if (reads2 !== undefined) { reads2.directory.dispose(); }
+        state.reads = undefined;
+        state.off = true;
+        // The lane's engine lets its view go with its pin.
+        state.engine.dropView(); state.at = 0;
+        self.connection.endpoint._views.release(state.pin); state.pin = -1;
+        Memory.store(self.state, state);
+    }
+    return closed;
+}
+/** The data source of the open transaction TX: its reads see its own staged writes, and its readers end with it. */
+export function nativeIn(tx: Transaction, identity: string): Source.Source {
+    return reading(
+        identity,
+        (d, rows, bytes) => {
+            return { opened: tx.call({ kind: "read", definition: d }), first: [] };
+        },
+        (reader, rows, bytes) => { return tx.page(reader, rows, bytes); },
+        // A closed reader retires at once (through the transaction's session); the end retires only those left open. A page
+        // action reads every table in one transaction, so a few at once held over 128 readers ("cursor capacity exceeded").
+        reader => { tx.connection.retire(reader); return true; },
+        commands => { return tx.write(commands, []); }
+    );
+}
+/** A reader as its source opened it: the open reply, and the pages it took at once (Lane.fetch), the last of them
+ * `done` when the reader is retired already. */
+type Opening = {opened: Reply; first: Vec<Reply>;};
+/** A source whose reads OPEN a reader (with ROWS and BYTES of page credit), PAGE it and RETIRE it, and whose changes run
+ * as CHANGE. */
+function reading(
+    identity: string,
+    open: (d: Definition, rows: i64, bytes: i64) => Opening throws DbError,
+    pageOf: (reader: Token, rows: i64, bytes: i64) => Reply throws DbError,
+    retire: (reader: Token) => bool throws DbError,
+    write: (commands: Vec<Statement>) => Reply throws DbError
+): Source.Source {
+    const definition = (request: Source.Request): Definition => {
+        return {
+            tree: request.tree,
+            parameters: request.parameters,
+            outputs: request.outputs,
+            values: request.values,
+            meaning: b"",
+            sql: request.sql
+        };
+    };
+    const page = (reply: Reply): FinitePoll throws DbError => {
+        switch (reply.kind) {
+            case "batch": { const batch = reply.batch; return { kind: "batch", batch }; }
+            case "blocked": {
+                const r = reply.rows;
+                const b = reply.bytes;
+                return { kind: "blocked", rows: r, bytes: b };
+            }
+            case "yield": { return { kind: "yield" }; }
+            case "done": { return { kind: "done" }; }
+            case "connected": { break; }
+            case "opened": { break; }
+            case "written": { break; }
+            case "observed": { break; }
+            case "delta": { break; }
+            case "control": { break; }
+            case "closed": { break; }
+        }
+        throw protocol();
+    };
+    const prepare = (request: Source.Request): Source.Cursor throws DbError => {
+        Typed.checkValues(request.parameters, request.values);
+        const opening = open(definition(request), request.rows, request.bytes);
+        const opened = opening.opened;
+        if (opened.kind === "opened") {
+            const token = opened.reader;
+            const names = opened.columns;
+            const types = opened.types;
+            const position = opened.position;
+            let slots: Vec<Typed.Slot> = [];
+            for (const at of range(0, names.length)) {
+                let nullable = true;
+                if (request.outputs.length > 0) { nullable = request.outputs[at].nullable; }
+                slots.push({ name: names[at], ty: types[at], nullable });
+            }
+            // The pages the open took are given first; after its `done` the reader is retired already.
+            const first = Memory.create(opening.first);
+            let ended = false;
+            for (const reply of opening.first) { if (reply.kind === "done") { ended = true; } }
+            const closed = Memory.create(ended); const poll = (rows: i64, bytes: i64): FinitePoll throws DbError => {
+                if (rows < 1 || rows > request.rows || bytes < 1 || bytes > PAGE_MOST_BYTES) {
+                    throw dbError({ kind: "limit" }, "page exceeds prepared source credit");
+                }
+                let taken = Memory.take(first);
+                if (taken.length > 0) {
+                    let reply = taken[0];
+                    match (reply) {
+                        Reply.batch(batch, p) => {
+                            // A poll of fewer rows takes a part of the page; the rest waits for the next poll.
+                            if (batch.n > rows) {
+                                let head: Vec<u32> = []; let tail: Vec<u32> = [];
+                                for (const i of range(0, batch.n)) {
+                                    if (i < rows) { head.push(u64(i)); } else { tail.push(u64(i)); }
+                                }
+                                taken[0] = Reply.batch(gatherBatch(batch, tail), p);
+                                reply = Reply.batch(gatherBatch(batch, head), p);
+                            } else { taken = slice(taken, 1, taken.length); }
+                        }
+                        Reply.done(p) => { taken = slice(taken, 1, taken.length); }
+                        Reply.blocked(r, b) => { taken = slice(taken, 1, taken.length); }
+                        Reply.yield() => { taken = slice(taken, 1, taken.length); }
+                        Reply.connected(s, r) => {}
+                        Reply.opened(r, c, t, p) => {}
+                        Reply.written(n, p) => {}
+                        Reply.observed(w, c, t, p, g) => {}
+                        Reply.delta(d) => {}
+                        Reply.control(record) => {}
+                        Reply.closed() => {}
+                    }
+                    Memory.store(first, taken);
+                    return page(reply);
+                }
+                Memory.store(first, taken);
+                if (Memory.load(closed)) { throw dbError({ kind: "stopped" }, "source cursor is closed"); }
+                return page(pageOf(token, rows, bytes));
+            };
+            const dispose = (): bool throws DbError => {
+                if (!Memory.load(closed)) { retire(token); Memory.store(closed, true); }
+                return true;
+            };
+            return { slots, versions: [{ source: identity, revision: cursor(position), snapshot: true }], poll, dispose };
+        } throw protocol();
+    };
+    const change = (commands: Vec<Statement>): i64 throws DbError => {
+        const value = write(commands);
+        if (value.kind === "written") { const n = value.affected; return n; }
+        throw protocol();
+    };
+    return {
+        identity,
+        instance: Source.nextInstance(),
+        semantics: Source.semantics("postgres"),
+        capabilities: {
+            schema: true,
+            projection: true,
+            filter: true,
+            group: true,
+            join: true,
+            snapshot: true,
+            changeLog: true,
+            write: true,
+            transaction: true,
+            cancel: true,
+            compute: true,
+            order: true,
+            limit: true,
+            window: true,
+            set: true
+        },
+        prepare,
+        change,
+        read: undefined,
+        version: (): string throws DbError => ""
+    };
+}
+function same(a: Token, b: Token): bool { return a._id === b._id && equal(a._proof, b._proof); }
+/** A watch token is its capability: any session of the principal that opened the watch may read,
+ * check or retire it, so a page's live query continues on whichever thread serves the next poll. */
+function holds(actor: Desk, session: Token, owner: Token): bool {
+    if (same(session, owner)) { return true; }
+    let asking: Security.Identity | undefined = undefined;
+    let opening: Security.Identity | undefined = undefined;
+    for (const current of actor.sessions) {
+        if (same(current.token, session)) { asking = current.registration.principal; }
+        if (same(current.token, owner)) { opening = current.registration.principal; }
+    }
+    if (asking === undefined || opening === undefined) { return false; }
+    const a = asking;
+    const b = opening;
+    return a.identity === b.identity && a.tenant === b.tenant;
+}
+/** Room for one more watch. At the most (Config.maxWatches), the watch read longest ago retires: a follower reads its watch
+ * every 50 ms (Data.changed), so that is a page that went away before its lease ended. Readers have their own bound: before,
+ * both shared 128 places, and a page's reads pushed out the live follows of open pages, which then rendered again. */
+function watchRoom(actor: mut Desk): void {
+    while (actor.watches.length > 0 && actor.watches.length >= actor.config.maxWatches) {
+        let oldest: i64 = 0;
+        for (const i of range(1, actor.watches.length)) {
+            if (actor.watches[i].seen < actor.watches[oldest].seen) { oldest = i; }
+        }
+        actor.watches.swapRemove(oldest);
+    }
+}
+/** Retires each watch that no session read for the transaction lease. */
+function expireWatches(actor: mut Desk): void {
+    const now = Task.now();
+    let at: i64 = 0;
+    while (at < actor.watches.length) {
+        if (now - actor.watches[at].seen < actor.config.leaseMs) { at += 1; } else { actor.watches.swapRemove(at); }
+    }
+}
+/** A token as text ("ID.PROOF"), for a client to hold and give back: it is the capability it names. */
+export function tokenText(t: Token): string { return `${t._id}.${hexEncode(t._proof)}`; }
+/** The token of its text ("ID.PROOF", tokenText), or none when the text is not one. */
+export function readToken(text: string): Option<Token> {
+    const parts = text.split("."); if (parts.length !== 2) { return undefined; }
+    const matched = parseI64(parts[0]).option();
+    if (matched !== undefined) {
+        const id = matched;
+        const proof = hexDecode(parts[1]);
+        if (proof !== undefined) { return Token(id, proof); }
+    }
+    return undefined;
+}
+function token(actor: mut Desk): Token throws DbError {
+    if (actor.next === I64_MAX) {
+        throw dbError({ kind: "limit" }, "native data identities exhausted");
+    }
+    // A proof is only compared with the one this desk keeps (same), so it needs only to be unguessable: SHA-256 of the
+    // secret key and the id, one block. An HMAC was four blocks, 7% of a one-row read.
+    let input = actor.key;
+    writeU64LE(input, u64(actor.next));
+    const value: Token = { _id: actor.next, _proof: sha256(input) };
+    actor.next += 1;
+    return value;
+}
+function principal(actor: Desk, e: mut Engine, session: Token): Security.Identity throws DbError {
+    for (const current of actor.sessions) {
+        if (same(current.token, session)) {
+            if (!actor.config.authority.current(current.registration)) {
+                throw dbError({ kind: "permission" }, "platform principal was revoked or changed");
+            }
+            const auth = current.registration.principal;
+            if (auth.role !== "") {
+                let tx = e.begin();
+                const role = roleOf(e, tx, auth.role);
+                e.abandon(tx);
+                if (role === undefined || !role.login) {
+                    throw dbError({ kind: "permission" }, "data principal role was revoked");
+                }
+            }
+            return auth;
+        }
+    }
+    throw dbError({ kind: "permission" }, "unknown or retired data session");
+}
+function sessionExists(actor: Desk, session: Token): bool throws DbError {
+    for (const current of actor.sessions) { if (same(current.token, session)) { return true; } }
+    throw dbError({ kind: "permission" }, "unknown or retired data session");
+}
+/** The SQL text of a definition built as a tree (no text, as a typed read's) with its values bound, so reads that differ only in
+ * values share one cached plan, as prepared statements do: planned with its values written in, each typed read planned
+ * again (2026-10-31). Empty for a tree the printer cannot write, which is planned for each read. */
+function printedDefinition(definition: Definition): Definition {
+    if (definition.sql !== "") { return definition; }
+    let text: Option<Bound> = undefined;
+    try { text = boundText(definition.tree, "postgres", definition.values, true); } catch { return definition; }
+    let d = definition; d.values = text!.values; d.sql = text!.sql; return d;
+}
+/** The tree of a printed definition's text (printedDefinition), for its plan: a cached plan reads no tree. */
+function printedTree(sql: string): Select throws DbError {
+    let parsed: Vec<Statement> = [];
+    try {
+        const statements = parse(sql);
+        parsed = statements;
+    } catch (message) {
+        throw dbError({ kind: "internal" }, `a printed read does not parse: ${message}`);
+    }
+    if (parsed.length !== 1 || parsed[0].op !== "select" || parsed[0].query.length !== 1) {
+        throw dbError({ kind: "internal" }, "a printed read is not one SELECT");
+    }
+    return parsed[0].query[0];
+}
+function checkedDefinition(definition: Definition): bool throws DbError {
+    if (definition.meaning.length !== 0 && definition.meaning.length !== 32) {
+        throw dbError({ kind: "invalid" }, "analytical meaning must be a checked definition digest");
+    }
+    return Typed.checkValues(definition.parameters, definition.values);
+}
+function names(plan: Rel): Vec<string> {
+    let out: Vec<string> = [];
+    for (const field of plan.out) { out.push(field.name); }
+    return out;
+}
+function finish<T>(
+    e: mut Engine,
+    tx: mut Tx,
+    held: mut Catalog.Leased<T>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy
+): T throws DbError {
+    let result: Option<T> = undefined;
+    try { result = held.read(); } catch (error) { e.abandon(tx); try { held.close(e, storage); } catch {} throw error; }
+    try { e.commitWithContext(tx, storage, policy); } catch (error) {
+        try { held.close(e, storage); } catch {} throw error;
+    }
+    let synced: DbError | undefined = undefined; let closed: DbError | undefined = undefined;
+    try { e.commitLog(storage.pending); } catch (error) { synced = error; }
+    try { held.close(e, storage); } catch (error) { closed = error; }
+    if (synced !== undefined) { throw synced; } if (closed !== undefined) { throw closed; }
+    return result!;
+}
+function catalogRecord(
+    e: mut Engine, tenant: string, kind: string, id: string, storage: mut StorageContext
+): Option<Catalog.Record> throws DbError {
+    let tx = e.begin();
+    let loaded: Option<Catalog.Leased<Option<Catalog.Record>>> = undefined;
+    try { loaded = Catalog.loadWithContext(e, tx, tenant, kind, id, storage); } catch (error) {
+        e.abandon(tx);
+        throw error;
+    }
+    e.abandon(tx);
+    let held = loaded!;
+    // A failed read throws: the finally still closes the lease, or its pages stay pinned.
+    try { return held.read(); } finally { held.close(e, storage); }
+}
+function requireCertificate(
+    e: mut Engine, auth: Security.Identity, definition: Definition, storage: mut StorageContext
+): bool throws DbError {
+    if (definition.meaning.length === 0) { return true; }
+    const identity = hexEncode(definition.meaning);
+    const stored = catalogRecord(e, auth.tenant, "semantic.certificate", identity, storage);
+    if (stored === undefined) {
+        throw dbError({ kind: "permission" }, "calculation has no authorized certification receipt");
+    }
+    const receipt = Semantic.readCertificate(stored.payload);
+    const metric = catalogRecord(e, auth.tenant, "semantic.metric", receipt.metric, storage);
+    if (
+        metric === undefined
+            || metric.revision !== receipt.revision
+            || receipt.record !== hexEncode(sha256(utf8(metric.payload)))
+            || receipt.meaning !== identity
+            || receipt.formula !== (render(definition.tree, "postgres")).sql
+            || receipt.parameters !== hexEncode(Typed.slotsDigest(definition.parameters))
+            || receipt.outputs !== hexEncode(Typed.slotsDigest(definition.outputs))
+    ) {
+        throw dbError(
+            { kind: "permission" },
+            "certification differs from the current published calculation or result contract"
+        );
+    }
+    for (const observed of receipt.schemas) {
+        const schema = e.schemaOf(observed.table);
+        if (schema === undefined || hexEncode(Typed.schemaDigest(schema)) !== observed.schema) {
+            throw dbError(
+                { kind: "conflict" }, "certified storage grain/schema changed; publish and review its new meaning"
+            );
+        }
+    }
+    return true;
+}
+function administrator(actor: Desk, e: mut Engine, session: Token): Security.Identity throws DbError {
+    const auth = principal(actor, e, session);
+    if (auth.role !== "") {
+        let tx = e.begin();
+        const role = roleOf(e, tx, auth.role);
+        e.abandon(tx);
+        if (role === undefined || !role.superuser) {
+            throw dbError({ kind: "permission" }, "publication requires an authorized administrator");
+        }
+    }
+    return auth;
+}
+function initializeCatalog(
+    e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy
+): bool throws DbError {
+    let tx = e.begin();
+    let outcome: Option<Catalog.Leased<bool>> = undefined;
+    try { outcome = Catalog.initializeWithContext(e, tx, storage); } catch (error) { e.abandon(tx); throw error; }
+    let initialized = outcome!; finish(e, tx, initialized, storage, policy); return true;
+}
+function control(
+    actor: Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    session: Token,
+    operation: Control
+): Reply throws DbError {
+    const auth = administrator(actor, e, session);
+    let target = "";
+    let key = "";
+    switch (operation.kind) {
+        case "load": {
+            const collection = operation.collection;
+            const identity = operation.identity;
+            target = collection;
+            key = identity;
+            break;
+        }
+        case "store": {
+            const collection = operation.collection;
+            const identity = operation.identity;
+            target = collection;
+            key = identity;
+            break;
+        }
+    }
+    if (!target.startsWith("presentation.") || target.byteLength > 128 || key === "" || key.byteLength > 1024) {
+        throw dbError({ kind: "permission" }, "control operation is outside the presentation namespace");
+    }
+    switch (operation.kind) {
+        case "load": { const collection = operation.collection; const identity = operation.identity;
+            return Reply.control(catalogRecord(e, auth.tenant, collection, identity, storage));
+        }
+        case "store": {
+            const collection = operation.collection;
+            const identity = operation.identity;
+            const expected = operation.expected;
+            const payload = operation.payload;
+            initializeCatalog(e, storage, policy);
+            let tx = e.begin();
+            let outcome: Option<Catalog.Leased<Catalog.Record>> = undefined;
+            try {
+                outcome = Catalog.storeWithContext(
+                    e, tx, auth.tenant, collection, identity, expected, payload, storage
+                );
+            } catch (error) {
+                e.abandon(tx);
+                throw error;
+            }
+            let stored = outcome!;
+            return Reply.control(finish(e, tx, stored, storage, policy));
+    }}
+}
+function publishMetric(
+    actor: Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    session: Token,
+    model: Semantic.Model,
+    metric: Semantic.Metric,
+    definition: Definition,
+    expected: i64
+): Reply throws DbError {
+    const auth = administrator(actor, e, session);
+    if (expected < 0 || expected === I64_MAX) {
+        throw dbError({ kind: "invalid" }, "invalid publication revision");
+    }
+    checkedDefinition(definition);
+    let observed = model;
+    observed.schemas = [];
+    for (const data of model.datasets) {
+        const schema = e.schemaOf(data.table);
+        if (schema === undefined) {
+            throw dbError({ kind: "schema" }, "certification dataset has no actual storage schema");
+        }
+        observed.schemas.push(schema);
+    }
+    Semantic.validateQuery(observed, metric, definition.tree, []);
+    if (
+        !metric.certified
+            || !equal(
+                definition.meaning,
+                Semantic.executionDigest(observed, metric, definition.parameters, definition.outputs)
+            )
+    ) {
+        throw dbError({ kind: "permission" }, "certification must bind actual observed grain and calculation");
+    }
+    let conn = connection("postgres");
+    conn.login(auth.role);
+    conn.tx = e.begin();
+    let bound: Option<DataPlan> = undefined;
+    try { bound = conn.bindData(e, definition.tree, definition.values); } catch (error) {
+        e.abandon(conn.tx); throw error;
+    }
+    e.abandon(conn.tx);
+    const ready = bound!;
+    Typed.checkColumns(definition.outputs, names(ready.rel), types(ready.rel));
+    const payload = Semantic.metricRecord(observed, metric);
+    const receipt = Semantic.certificate(
+        observed, metric, definition.parameters, definition.outputs, expected + 1, auth.identity
+    );
+    const certificate = Semantic.certificateRecord(receipt);
+    initializeCatalog(e, storage, policy);
+    const previous = catalogRecord(e, auth.tenant, "semantic.certificate", receipt.meaning, storage);
+    let certificateRevision: i64 = 0;
+    if (previous !== undefined) { certificateRevision = previous.revision; }
+    let tx = e.begin();
+    let first: Option<Catalog.Leased<Catalog.Record>> = undefined;
+    try { first = Catalog.storeWithContext(
+        e, tx, auth.tenant, "semantic.metric", metric.declaration, expected, payload, storage
+    ); } catch (error) { e.abandon(tx); throw error; }
+    let metricRecord = first!;
+    try { metricRecord.read(); } catch (error) {
+        e.abandon(tx); try { metricRecord.close(e, storage); } catch {} throw error;
+    }
+    let second: Option<Catalog.Leased<Catalog.Record>> = undefined;
+    try { second = Catalog.storeWithContext(
+        e, tx, auth.tenant, "semantic.certificate", receipt.meaning, certificateRevision, certificate, storage
+    ); } catch (error) {
+        e.abandon(tx); try { metricRecord.close(e, storage); } catch {} throw error;
+    }
+    let receiptRecord = second!;
+    try { receiptRecord.read(); } catch (error) {
+        e.abandon(tx); try { receiptRecord.close(e, storage); } catch {}
+        try { metricRecord.close(e, storage); } catch {} throw error;
+    }
+    let failure: DbError | undefined = undefined;
+    try { e.commitWithContext(tx, storage, policy); } catch (error) { failure = error; }
+    try { receiptRecord.close(e, storage); } catch (error) { if (failure === undefined) { failure = error; } }
+    try { metricRecord.close(e, storage); } catch (error) { if (failure === undefined) { failure = error; } }
+    if (failure !== undefined) { throw failure; }
+    e.commitLog(storage.pending);
+    return Reply.written(expected + 1, boundary(e.history, e.clock));
+}
+function read(
+    actor: mut Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    session: Token,
+    definition: Definition,
+    transaction: Option<Token>
+): Reply throws DbError {
+    return readPrinted(actor, e, storage, policy, session, definition, printedDefinition(definition), transaction);
+}
+/** The statement owner shared by point delivery and retained cursors: admission, canonical plan cache and snapshot.
+ * Only delivery differs; endRead returns the cache and the transaction to their owners after either physical path. */
+type ReadStatement = { conn: Conn; given: Definition; sessionIndex: i64; plans: Map<string, Cached>; };
+function beginRead(
+    actor: mut Desk, e: mut Engine, storage: mut StorageContext,
+    session: Token, definition: Definition, printed: Definition, transaction: Option<Token>, held: Option<Conn>
+): ReadStatement throws DbError {
+    const auth = principal(actor, e, session);
+    checkedDefinition(definition);
+    requireCertificate(e, auth, definition, storage);
+    let given = printed;
+    let conn = held ?? connection("postgres");
+    if (held === undefined) { conn.login(auth.role); }
+    let at: i64 = -1;
+    if (transaction !== undefined) {
+        at = transactionIndex(actor, session, transaction);
+        conn = actor.sessions[at].transaction!.conn;
+        if (conn.aborted) { throw abortedError(); }
+    } else {
+        idleSession(actor, session);
+    }
+    // Every read of the actor plans through its one cache, in a transaction too: a page action's 42 reads were each
+    // parsed and planned again (DB-HELD-READ-COST). Conn.cachedPlan passes it by for a transaction's own DDL.
+    const own = conn.plans;
+    conn.plans = actor.plans;
+    conn.cacheKey = given.sql === "" ? "" : `${auth.role}\u0000${given.sql}`;
+    try {
+        if (given.sql !== definition.sql && conn.reusable(e, given.tree) === undefined) {
+            given.tree = printedTree(given.sql);
+        }
+    } catch (error) { conn.plans = own; conn.cacheKey = ""; throw error; }
+    if (at < 0) { conn.tx = e.begin(); }
+    actor.plans = new Map<string, Cached>();
+    // Each read draws its own bits: with none, random() gave every read the same value.
+    conn.now = sys.time() * 1000; conn.seed = sys.entropy();
+    return { conn, given, sessionIndex: at, plans: own };
+}
+function endRead(actor: mut Desk, e: mut Engine, prepared: ReadStatement): Conn {
+    let conn = prepared.conn;
+    actor.plans = conn.plans; conn.plans = prepared.plans; conn.cacheKey = "";
+    if (prepared.sessionIndex >= 0) {
+        let current = actor.sessions[prepared.sessionIndex].transaction!;
+        current.conn = conn;
+        actor.sessions[prepared.sessionIndex].transaction = current;
+        conn = connection("postgres");
+    } else {
+        e.abandon(conn.tx);
+    }
+    return conn;
+}
+/** `read` of DEFINITION, whose printed form (printedDefinition) the caller made already. */
+function readPrinted(
+    actor: mut Desk, e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy,
+    session: Token, definition: Definition, printed: Definition, transaction: Option<Token>
+): Reply throws DbError {
+    if (actor.readers.length >= actor.config.maxCursors) {
+        throw dbError({ kind: "limit" }, "native cursor capacity exceeded");
+    }
+    let prepared = beginRead(actor, e, storage, session, definition, printed, transaction, undefined);
+    let conn = prepared.conn;
+    let retained: Option<StoredRead> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { retained = conn.retainStoredRead(
+        e, prepared.given.tree, prepared.given.values, storage, policy, executionBudget(policy)
+    ); } catch (error) { failure = error; }
+    prepared.conn = conn;
+    conn = endRead(actor, e, prepared);
+    if (failure !== undefined) {
+        try { conn.closeStored(e, storage); } catch {}
+        throw failure;
+    }
+    let owned = retained!;
+    if (definition.outputs.length > 0) {
+        try {
+            Typed.checkColumns(definition.outputs, owned.query.columns, owned.query.types);
+        } catch (error) {
+            try { owned.close(e, storage); } catch {}
+            try { conn.closeStored(e, storage); } catch {}
+            throw error;
+        }
+    }
+    const id = token(actor);
+    const position = boundary(e.history, owned.tx.snapshot);
+    const columns = owned.query.columns;
+    const ts = owned.query.types;
+    actor.readers.push({ token: id, session, conn, read: owned, definition, catalog: e.catalog, transaction });
+    return Reply.opened(id, columns, ts, position);
+}
+const PAGE_STEPS: i64 = 256;
+function page(
+    actor: mut Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    session: Token,
+    id: Token,
+    rows: i64,
+    bytes: i64,
+    transaction: Option<Token>
+): Reply throws DbError {
+    const auth = principal(actor, e, session);
+    if (rows < 1 || bytes < 1 || rows > actor.config.budget.outputRows || bytes > PAGE_MOST_BYTES) {
+        throw dbError({ kind: "limit" }, "native page credit exceeds its prepared allowance");
+    }
+    // The reader is polled where it is in the list: a copy out and back at each step counted every buffer it holds twice.
+    for (const at of range(0, actor.readers.length)) {
+        if (same(actor.readers[at].token, id) && same(actor.readers[at].session, session)) {
+            const scope = actor.readers[at].transaction;
+            if ((scope !== undefined) !== (transaction !== undefined)) {
+                throw dbError({ kind: "invalid" }, "cursor belongs to a different transaction scope");
+            }
+            if (transaction !== undefined && !same(scope!, transaction)) {
+                throw dbError({ kind: "invalid" }, "cursor belongs to a different transaction");
+            }
+            requireCertificate(e, auth, actor.readers[at].definition, storage);
+            if (actor.readers[at].catalog !== e.catalog) {
+                throw dbError({ kind: "permission" }, "catalog/policy changed; prepare a new data cursor");
+            }
+            // A step that only moves rows between operators answers `yield`; the actor takes the next step here, so the caller asks once for a batch (bounded, so one scan does not hold the actor).
+            let polled: Option<StoredQueryPoll> = undefined;
+            let failure: DbError | undefined = undefined;
+            try { polled = actor.readers[at].read.poll(e, storage, rows, bytes); } catch (error) { failure = error; }
+            for (const step of range(0, PAGE_STEPS)) {
+                if (failure !== undefined || polled!.kind !== "yield") { break; }
+                try { polled = actor.readers[at].read.poll(e, storage, rows, bytes); } catch (error) {
+                    failure = error;
+                }
+            }
+            if (failure !== undefined) { throw failure; }
+            const result = polled!; const position = boundary(e.history, actor.readers[at].read.tx.snapshot);
+            switch (result.kind) {
+                case "batch": { const delivery = result.delivery;
+                    let owned = delivery;
+                    const batch = owned.batch;
+                    actor.readers[at].read.closeDelivery(owned, storage);
+                    // The reader checks each value as it decodes it (Tree.Prepared.records): a check here read
+                    // every value twice.
+                    return Reply.batch(batch, position);
+                }
+                case "blocked": { const r = result.rows; const b = result.bytes; return Reply.blocked(r, b); }
+                case "yield": { return Reply.yield(); }
+                case "done": { return Reply.done(position); }
+            }
+    }} throw dbError({ kind: "permission" }, "unknown or foreign native cursor");
+}
+function idleSession(actor: Desk, session: Token): i64 throws DbError {
+    for (const at of range(0, actor.sessions.length)) {
+        if (same(actor.sessions[at].token, session)) {
+            if (actor.sessions[at].transaction !== undefined) {
+                throw dbError({ kind: "invalid" }, "session has an open transaction; use its Transaction API");
+            }
+            return at;
+        }
+    }
+    throw dbError({ kind: "permission" }, "unknown or retired data session");
+}
+function transactionIndex(actor: Desk, session: Token, id: Token): i64 throws DbError {
+    for (const at of range(0, actor.sessions.length)) {
+        const current = actor.sessions[at];
+        if (same(current.token, session) && current.transaction !== undefined && same(current.transaction!.token, id)) {
+            return at;
+        }
+    }
+    throw dbError({ kind: "invalid" }, "transaction is committed, rolled back, expired or its connection is closed");
+}
+function closeTransaction(
+    actor: mut Desk, e: mut Engine, storage: mut StorageContext, at: i64
+): bool throws DbError {
+    if (actor.sessions[at].transaction === undefined) { return true; }
+    let current = actor.sessions[at].transaction!;
+    if (current.timer !== undefined) {
+        const timer = current.timer!;
+        current.timer = undefined;
+        actor.sessions[at].transaction = current;
+        Task.cancel(timer);
+        Task.ended(timer);
+    }
+    // Abandon before resource cleanup so its failure cannot retain the writer.
+    e.abandon(current.conn.tx);
+    let resources: Vec<Token> = [];
+    for (const reader of actor.readers) {
+        if (reader.transaction !== undefined && same(reader.transaction!, current.token)) {
+            resources.push(reader.token);
+        }
+    }
+    const session = actor.sessions[at].token;
+    let failure: DbError | undefined = undefined;
+    for (const id of resources) {
+        try { retire(actor, e, storage, session, id); } catch (error) { failure = error; }
+    }
+    try { current.conn.closeStored(e, storage); } catch (error) { failure = error; }
+    actor.sessions[at].transaction = current;
+    if (failure !== undefined) {
+        current.conn.leak(`transaction cleanup failed: ${failure.message}`); actor.sessions[at].transaction = current;
+        throw failure;
+    }
+    actor.sessions[at].transaction = undefined;
+    return true;
+}
+/** After a failed command, a transaction with a savepoint stays open, aborted until ROLLBACK TO, as in PostgreSQL. Without
+ * one only rollback is left, so it closes. */
+function failTransaction(
+    actor: mut Desk, e: mut Engine, storage: mut StorageContext, at: i64
+): bool throws DbError {
+    let current = actor.sessions[at].transaction!;
+    if (current.conn.savepoints.length === 0) { return closeTransaction(actor, e, storage, at); }
+    current.conn.aborted = true;
+    actor.sessions[at].transaction = current;
+    return true;
+}
+function expireTransactions(actor: mut Desk, e: mut Engine, storage: mut StorageContext): bool throws DbError {
+    const now = Task.now();
+    for (const at of range(0, actor.sessions.length)) {
+        if (actor.sessions[at].transaction !== undefined && now >= actor.sessions[at].transaction!.expires) {
+            closeTransaction(actor, e, storage, at);
+        }
+    }
+    return true;
+}
+function openTransaction(
+    actor: mut Desk, e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy, session: Token, timed: bool
+): Token throws DbError {
+    const auth = principal(actor, e, session);
+    const at = idleSession(actor, session);
+    if (actor.sessions[at].parent !== undefined) {
+        throw dbError({ kind: "invalid" }, "cannot begin through a transaction handle");
+    }
+    // Open transactions have a limit of their own: near the connection limit, a plain write (one transaction) still runs.
+    let open: i64 = 0; for (const other of actor.sessions) { if (other.parent !== undefined) { open += 1; } }
+    if (open >= actor.config.maxSessions) {
+        throw dbError({ kind: "limit" }, "open transaction capacity exceeded");
+    }
+    const duration = actor.config.leaseMs;
+    if (duration < 1) { throw dbError({ kind: "invalid" }, "transaction lease must be positive"); }
+    const id = token(actor);
+    let conn = connection("postgres");
+    conn.login(auth.role);
+    conn.deferSync = true;
+    let begin = statement("begin");
+    begin.text = "REPEATABLE READ";
+    let begun: Option<StoredStatement> = undefined;
+    try {
+        begun = conn.statementStored(e, begin, [], storage, policy, executionBudget(policy));
+    } catch (error) {
+        try { conn.closeStored(e, storage); } catch {}
+        throw error;
+    }
+    let held = begun!;
+    try { held.close(storage); } catch (error) {
+        try { conn.closeStored(e, storage); } catch {}
+        throw error;
+    }
+    const now = Task.now();
+    if (now > I64_MAX - duration) {
+        try { conn.closeStored(e, storage); } catch {}
+        throw dbError({ kind: "invalid" }, "transaction lease exceeds the monotonic clock");
+    }
+    const expires = now + duration;
+    let timer: Option<Task.Task<i64>> = undefined;
+    if (timed) {
+        const endpoint = actor.endpoint;
+        timer = Task.spawn((): i64 => {
+            const remaining = expires - Task.now();
+            if (remaining > 0) { Task.sleep(remaining); }
+            try { endpoint.call(Command.transaction(id, id, TransactionCommand.expire())); } catch {}
+            return 0;
+        });
+    }
+    // The transaction has a session of its own, named by its token: the connection's session stays idle, so the other
+    // tasks that share the connection read, write and begin while it is open (a Pages app's handlers and background tasks).
+    actor.sessions.push(
+        {
+            token: id,
+            registration: actor.sessions[at].registration,
+            transaction: OpenTransaction(id, conn, expires, timer),
+            parent: session
+        }
+    );
+    return id;
+}
+function transactionWrite(
+    actor: Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    conn: mut Conn,
+    commands: Vec<Statement>,
+    params: Vec<Value>,
+    commits: bool
+): Reply throws DbError {
+    if (commands.length === 0 || commands.length > executionBudget(policy).workRows) {
+        throw dbError({ kind: "limit" }, "mutation batch exceeds statement credit");
+    }
+    let affected: i64 = 0;
+    for (const command of commands) {
+        const required = Tree.requiredRows(command);
+        let sql = command;
+        if (required !== undefined) { sql = command.inner[0]; }
+        // CREATE SCHEMA comes alone, without elements: an app installs its schema before its tables. A session that
+        // may create a table may drop one (the Elasticsearch API deletes an index).
+        const schema = sql.op === "noop" && sql.what === "CREATE SCHEMA" && sql.inner.length === 0;
+        const dropped = sql.op === "drop" && sql.what === "table" && sql.method === "";
+        if (
+            sql.op !== "insert"
+                && sql.op !== "update"
+                && sql.op !== "delete"
+                && sql.op !== "create_table"
+                && sql.op !== "alter"
+                && sql.op !== "create_index"
+                && !schema
+                && !dropped
+        ) {
+            throw dbError({ kind: "unsupported" }, "native change batch contains a non-data command");
+        }
+    }
+    for (const k of range(0, commands.length)) {
+        const command = commands[k];
+        const required = Tree.requiredRows(command);
+        let sql = command;
+        if (required !== undefined) { sql = command.inner[0]; }
+        conn.closing = commits && k === commands.length - 1;
+        let ran: Option<StoredStatement> = undefined;
+        try {
+            ran = conn.statementStored(e, sql, params, storage, policy, executionBudget(policy));
+        } catch (error) {
+            conn.closing = false;
+            throw error;
+        }
+        conn.closing = false;
+        let held = ran!;
+        const count = held.rows.affected;
+        held.close(storage);
+        if (conn.blocked !== "") {
+            throw dbError({ kind: "conflict" }, "transaction mutation conflicts with an open writer");
+        }
+        if (required !== undefined && count !== required) {
+            throw dbError({ kind: "conflict" }, `required ${required} affected rows, got ${count}`);
+        }
+        if (count < 0 || count > I64_MAX - affected) {
+            throw dbError({ kind: "limit" }, "mutation affected count exceeds its exact range");
+        }
+        affected += count;
+    } return Reply.written(affected, boundary(e.history, conn.tx.snapshot));
+}
+function transactionCommand(
+    actor: mut Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    session: Token,
+    id: Option<Token>,
+    operation: TransactionCommand
+): Reply throws DbError {
+    expireTransactions(actor, e, storage);
+    if (operation.kind === "expire") { return Reply.closed(); }
+    if (operation.kind === "begin") {
+        if (id !== undefined) {
+            throw dbError({ kind: "invalid" }, "cannot begin through a transaction handle");
+        }
+        const opened = openTransaction(actor, e, storage, policy, session, true);
+        return Reply.connected(opened, actor.sessions[actor.sessions.length - 1].registration);
+    }
+    if (id === undefined) {
+        throw dbError({ kind: "invalid" }, "transaction command needs an open handle");
+    }
+    const at = transactionIndex(actor, session, id);
+    // Revocation cannot prevent rollback or leak the old transaction's storage.
+    if (operation.kind === "rollback") {
+        closeTransaction(actor, e, storage, at);
+        return Reply.closed();
+    }
+    try { principal(actor, e, session); } catch (error) { closeTransaction(actor, e, storage, at); throw error; }
+    let current = actor.sessions[at].transaction!; let sql = statement("");
+    switch (operation.kind) {
+        case "begin": { break; } case "expire": { break; } case "rollback": { break; }
+        case "read": {
+            const definition = operation.definition;
+            return read(actor, e, storage, policy, session, definition, id);
+        }
+        case "page": { const reader = operation.reader; const rows = operation.rows; const bytes = operation.bytes;
+            return page(actor, e, storage, session, reader, rows, bytes, id);
+        }
+        case "write": {
+            const commands = operation.statements;
+            const params = operation.params;
+            const commits = operation.commits;
+            let outcome: Option<Reply> = undefined;
+            try {
+                outcome = transactionWrite(actor, e, storage, policy, current.conn, commands, params, commits);
+            } catch (error) {
+                actor.sessions[at].transaction = current;
+                failTransaction(actor, e, storage, at);
+                throw error;
+            }
+            actor.sessions[at].transaction = current;
+            return outcome!;
+        }
+        case "savepoint": { const name = operation.name; sql = statement("savepoint"); sql.name = name; break; }
+        case "release": { const name = operation.name; sql = statement("release"); sql.name = name; break; }
+        case "rollbackTo": { const name = operation.name; sql = statement("rollback_to"); sql.name = name; break; }
+        case "commit": { sql = statement("commit"); break; }
+    }
+    if (sql.op !== "commit" && (sql.name.byteLength === 0 || sql.name.byteLength > 256)) {
+        throw dbError({ kind: "invalid" }, "savepoint name must contain 1 to 256 bytes");
+    }
+    // statementStored clears Conn.tx even when COMMIT fails. Retain its pin
+    // until the outcome is known so a failed commit cannot leave locks behind.
+    // Conn.commit of an aborted transaction rolls it back and answers done; the caller must see the failure.
+    if (sql.op === "commit" && current.conn.aborted) {
+        closeTransaction(actor, e, storage, at);
+        throw dbError({ kind: "aborted" }, "current transaction is aborted; COMMIT rolled it back");
+    }
+    const active = current.conn.tx;
+    let held: Option<StoredStatement> = undefined;
+    let failed: DbError | undefined = undefined;
+    try { held = current.conn.statementStored(
+        e, sql, [], storage, policy, executionBudget(policy)
+    ); } catch (error) { failed = error; }
+    actor.sessions[at].transaction = current;
+    if (failed === undefined) { let stored = held!; try { stored.close(storage); } catch (error) { failed = error; } }
+    if (failed !== undefined) {
+        if (sql.op === "commit") { e.abandon(active); closeTransaction(actor, e, storage, at); }
+        else { failTransaction(actor, e, storage, at); }
+        throw failed;
+    }
+    if (sql.op === "commit") {
+        const position = boundary(e.history, e.clock);
+        let synced: DbError | undefined = undefined;
+        try { e.commitLog(storage.pending); } catch (error) { synced = error; }
+        closeTransaction(actor, e, storage, at);
+        if (synced !== undefined) { throw synced; }
+        return Reply.done(position);
+    }
+    return Reply.done(boundary(e.history, current.conn.tx.snapshot));
+}
+function write(
+    actor: mut Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    session: Token,
+    commands: Vec<Statement>,
+    params: Vec<Value>
+): Reply throws DbError {
+    // Auto-commit write runs synchronously within one dispatch call: no lease timer coroutine or cancel yield needed.
+    const id = openTransaction(actor, e, storage, policy, session, false);
+    const result = transactionCommand(
+        actor, e, storage, policy, id, id, { kind: "write", statements: commands, params, commits: true }
+    );
+    let affected: i64 = -1;
+    if (result.kind === "written") { affected = result.affected; }
+    const committed = transactionCommand(actor, e, storage, policy, id, id, { kind: "commit" });
+    if (committed.kind === "done") {
+        const position = committed.position;
+        if (affected >= 0) { return Reply.written(affected, position); }
+    }
+    throw dbError({ kind: "protocol" }, "mutation returned no affected rows");
+}
+/** The state of a served actor and of a Live view. */
+const LIVE_STATE_BYTES: i64 = 786432;
+/** Requests that wait for the data actor: queued calls and the inbox each hold at most this many. */
+const INBOX_LIMIT: i64 = 128;
+/** The bytes of one response page of the data actor (Connection.page, Source cursors). */
+export const PAGE_BYTES: i64 = 262144;
+/** The most bytes one page may ask for: a row larger than PAGE_BYTES is delivered alone in a page of its own size (the server reserves the credit it is asked for). */
+export const PAGE_MOST_BYTES: i64 = 67108864;
+/** The bytes a page command asks for; 0 for any other command. */
+export function Command.pageBytes(self: Command): i64 {
+    switch (self.kind) {
+        case "page": { const bytes = self.bytes; return bytes; }
+        case "transaction": {
+            const op = self.operation;
+            if (op.kind === "page") { return op.bytes; }
+            break;
+        }
+        case "control": { break; }
+        case "connect": { break; }
+        case "frontier": { break; }
+        case "proveKey": { break; }
+        case "publishMetric": { break; }
+        case "read": { break; }
+        case "write": { break; }
+        case "apply": { break; }
+        case "observe": { break; }
+        case "changes": { break; }
+        case "retire": { break; } case "disconnect": { break; }
+    }
+    return 0;
+}
+/** The base table of a row-local projection and filter; all other operators require a replacement snapshot. */
+function selectionTable(plan: Rel): string {
+    if (plan.op === SCAN && plan.kids.length === 0) {
+        for (const column of plan.cols) { if (column < 0) { return ""; } }
+        return plan.table;
+    }
+    if ((plan.op === FILTER || plan.op === PROJECT) && plan.kids.length === 1) {
+        return selectionTable(plan.kids[0]);
+    }
+    return "";
+}
+/** A plan comes from the actor's cache under the key a read of the same text has (read): the page that watches a
+ * query has just read it. Related tables are bound through the same SQL ACL and dependency owner, not trusted caller names. */
+function watchPlan(
+    conn: mut Conn, e: Engine, role: string, definition: Definition, dependencies: Vec<string>
+): DataPlan throws DbError {
+    if (dependencies.length > DATA_DEPENDENCIES) {
+        throw dbError({ kind: "limit" }, "watch dependency graph exceeds admission");
+    }
+    let given = printedDefinition(definition);
+    conn.cacheKey = given.sql === "" ? "" : `${role}\u0000${given.sql}`;
+    if (given.sql !== definition.sql && conn.reusable(e, given.tree) === undefined) {
+        given.tree = printedTree(given.sql);
+    }
+    let ready = conn.bindData(e, given.tree, given.values);
+    for (const name of dependencies) {
+        const text = `SELECT * FROM ${quoteIdentifierPath(name)}`;
+        conn.cacheKey = `${role}\u0000${text}`;
+        const query = Tree.statements(text);
+        const related = conn.bindData(e, query[0].query[0], []);
+        for (const table of related.tables) {
+            if (!ready.tables.includes(table)) { ready.tables.push(table); }
+            if (ready.tables.length > DATA_DEPENDENCIES) {
+                throw dbError({ kind: "limit" }, "watch dependency graph exceeds admission");
+            }
+        }
+    }
+    return ready;
+}
+/** A watch keeps only its definition and bound base dependencies. Row-local reads take the
+ * table's committed changes after a position from the WAL journal (changes()), so a watch holds no result state, and
+ * a position stays valid across restarts until the WAL that holds it is reclaimed. */
+function observe(
+    actor: mut Desk, e: mut Engine, storage: mut StorageContext, session: Token, view: string, definition: Definition,
+    dependencies: Vec<string>
+): Reply throws DbError {
+    const auth = principal(actor, e, session);
+    checkedDefinition(definition);
+    requireCertificate(e, auth, definition, storage);
+    if (view.byteLength === 0 || view.byteLength > 1024) {
+        throw dbError({ kind: "limit" }, "invalid view identity");
+    }
+    const tree = definition.tree;
+    if (e.history === "") {
+        throw dbError({ kind: "unsupported" }, "a watch reads the WAL journal, which needs a durable history");
+    }
+    let conn = connection("postgres");
+    conn.login(auth.role);
+    let pin = e.begin();
+    conn.tx = pin;
+    const own = conn.plans;
+    conn.plans = actor.plans;
+    actor.plans = new Map<string, Cached>();
+    let bound: Option<DataPlan> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { bound = watchPlan(conn, e, auth.role, definition, dependencies); } catch (error) { failure = error; }
+    actor.plans = conn.plans; conn.plans = own; conn.cacheKey = "";
+    e.abandon(pin);
+    if (failure !== undefined) { throw failure; }
+    const ready = bound!;
+    Typed.checkColumns(definition.outputs, names(ready.rel), types(ready.rel));
+    let rowTable = "";
+    if (tree.from.length === 1 && tree.from[0].kind === "table" && tree.with.length === 0) {
+        const from = tree.from[0];
+        const name = from.schema === "" ? from.name : `${from.schema}.${from.name}`;
+        const source = selectionTable(ready.rel);
+        if (source === name && e.schemaOf(source) !== undefined) { rowTable = source; }
+    }
+    const canonicalSql = definition.sql !== "" ? definition.sql : render(definition.tree, "postgres").sql;
+    const watchKey = `${canonicalSql}\u0000${hexEncode(encodedRow(definition.values))}\u0000${dependencies.join(",")}\u0000${rowTable}`;
+    const now = Task.now();
+    // Deduplicate identical live queries (SQL text or canonicalized AST) belonging to the same principal/tenant
+    // so concurrent viewers watching the same page query share one watch slot instead of evicting each other.
+    for (const at of range(0, actor.watches.length)) {
+        let existing = actor.watches[at];
+        if (existing.key === watchKey && existing.catalog === e.catalog && holds(actor, session, existing.session)) {
+            existing.seen = now;
+            existing.refs += 1;
+            actor.watches[at] = existing;
+            return Reply.observed(existing.token, names(ready.rel), types(ready.rel), boundary(e.history, readable(e)), 0);
+        }
+    }
+    const watch = token(actor);
+    watchRoom(actor);
+    actor.watches.push(
+        { token: watch, session, definition, catalog: e.catalog, tables: ready.tables, rowTable, seen: now, key: watchKey, refs: 1 }
+    );
+    return Reply.observed(watch, names(ready.rel), types(ready.rel), boundary(e.history, readable(e)), 0);
+}
+/** The definition's query over the changes of its table after `after`: its items, then `lsn` and whether its filter
+ * holds (a deleted row is its before-image). */
+function changesTree(tree: Select, after: i64): Select throws DbError {
+    const from = tree.from[0];
+    const alias = from.alias !== "" ? from.alias : from.name;
+    const template = Tree.statements(
+        `SELECT lsn, true FROM changes(${quoteLiteral(from.name)}, ${after}, 0, '', NULL, true) AS a`
+    );
+    let query = template[0].query[0];
+    let source = query.from[0];
+    source.alias = alias;
+    let out = tree;
+    let hit = query.items[1];
+    if (tree.where.length === 1) { hit.expr = tree.where[0]; }
+    out.items.push(query.items[0]);
+    out.items.push(hit);
+    out.from = [source];
+    out.where = [];
+    out.orderBy = [];
+    return out;
+}
+/** The authorized rows and the raw WAL cut; RLS can remove every delivered row without exhausting the feed. */
+function readAll(
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    auth: Security.Identity,
+    tree: Select,
+    values: Vec<Value>
+): {batches: Vec<Batch>; through: i64;} throws DbError {
+    let conn = connection("postgres");
+    conn.login(auth.role);
+    conn.tx = e.begin();
+    conn.now = sys.time() * 1000; conn.seed = sys.entropy();
+    const budget = executionBudget(policy);
+    let retained: Option<StoredRead> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { retained = conn.retainStoredRead(
+        e, tree, values, storage, policy, budget
+    ); } catch (error) { failure = error; }
+    e.abandon(conn.tx);
+    if (failure !== undefined) { try { conn.closeStored(e, storage); } catch {} throw failure; }
+    let owned = retained!;
+    const through = owned.query.changeSequence === 0 ? readable(e) : owned.query.changeSequence;
+    let out: Vec<Batch> = [];
+    let rows: i64 = 0; let bytes: i64 = 0;
+    while (failure === undefined) {
+        let polled: Option<StoredQueryPoll> = undefined;
+        try { polled = owned.poll(e, storage, 4096, PAGE_BYTES); } catch (error) { failure = error; }
+        if (failure === undefined) {
+            match (polled!) {
+                StoredQueryPoll.yield() => {}
+                StoredQueryPoll.batch(d) => {
+                    let delivery = d;
+                    const charge = chargedBatch(delivery.batch);
+                    if (delivery.batch.n > budget.outputRows - rows || charge > budget.outputBytes - bytes) {
+                        failure = dbError(
+                            { kind: "limit" }, "watch result exceeds delivery credit; use a bounded query"
+                        );
+                    } else {
+                        rows += delivery.batch.n; bytes += charge;
+                        out.push(delivery.batch);
+                    }
+                    try { owned.closeDelivery(delivery, storage); } catch (error) { failure = error; }
+                }
+                StoredQueryPoll.blocked(r, b) => {
+                    failure = dbError({ kind: "limit" }, "a watch's changes exceed one page");
+                }
+                StoredQueryPoll.done() => { break; }
+            }
+        }
+    }
+    let closed: DbError | undefined = undefined;
+    try { owned.close(e, storage); } catch (error) { closed = error; }
+    conn.closeStored(e, storage);
+    if (failure !== undefined) { throw failure; }
+    if (closed !== undefined) { throw closed; }
+    return {batches: out, through: through};
+}
+/** The newest commit both published and seen by a new snapshot (Engine.visible): where a watch stands. A watch that
+ * stood at `committed` under durableReads was past a commit no read could see yet, and no change ever named it (a
+ * chat's message waited a minute for its agent). */
+function readable(e: Engine): i64 { const seen = e.visible(); return seen < e.committed ? seen : e.committed; }
+/** The changes of watch `id` after `after`: batches of its items, `lsn` and whether its filter holds, up to the
+ * raw commit boundary they reach, independently of rows removed by RLS. */
+function changes(
+    actor: mut Desk,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    session: Token,
+    id: Token,
+    after: Position
+): Reply throws DbError {
+    const auth = principal(actor, e, session);
+    for (const at of range(0, actor.watches.length)) {
+        // The token's id first: a copy of each watch (its definition) per ask was a twentieth of a page's time.
+        if (actor.watches[at].token._id !== id._id) { continue; }
+        let watch = actor.watches[at];
+        if (same(watch.token, id) && holds(actor, session, watch.session)) {
+            watch.seen = Task.now();
+            actor.watches[at] = watch;
+            requireCertificate(e, auth, watch.definition, storage);
+            // Schema and policy changes can alter membership without row writes; require a new snapshot.
+            if (watch.catalog !== e.catalog) {
+                throw dbError({ kind: "trimmed" }, "catalog/policy changed; read the table and open a new watch");
+            }
+            if (after.history !== e.history || after.shard !== boundary(e.history, 0).shard) {
+                throw dbError({ kind: "trimmed" }, "watch position belongs to another history");
+            }
+            if (!retained(after, e.history, 1, e.committed)) {
+                throw dbError({ kind: "invalid" }, "watch position must be a committed boundary");
+            }
+            let related: Vec<string> = [];
+            for (const table of watch.tables) { if (table !== watch.rowTable) { related.push(table); } }
+            let dirty = false;
+            if (related.length > 0) {
+                let tx = e.begin();
+                const stamp = e.writeStamp(tx, related);
+                e.abandon(tx);
+                dirty = stamp < 0 || stamp > after.sequence;
+            }
+            if (watch.rowTable === "" || dirty) {
+                if (after.sequence === readable(e) || !dirty) {
+                    return Reply.delta({ batches: [], through: boundary(e.history, readable(e)), generation: "" });
+                }
+                const snapshot = readAll(
+                    e, storage, policy, auth, watch.definition.tree, watch.definition.values
+                );
+                const position = boundary(e.history, snapshot.through);
+                let replaced: Vec<SignedBatch> = [];
+                for (const batch of snapshot.batches) { replaced.push({ batch, weight: 1, position }); }
+                return Reply.delta({ batches: replaced, through: position, generation: cursor(position) });
+            }
+            const tree = changesTree(watch.definition.tree, after.sequence);
+            const read = readAll(e, storage, policy, auth, tree, watch.definition.values);
+            let signed: Vec<SignedBatch> = [];
+            for (const batch of read.batches) {
+                signed.push({ batch, weight: 1, position: boundary(e.history, read.through) });
+            }
+            return Reply.delta({ batches: signed, through: boundary(e.history, read.through), generation: "" });
+    }} throw dbError({ kind: "permission" }, "unknown or foreign live query");
+}
+function retire(
+    actor: mut Desk, e: mut Engine, storage: mut StorageContext, session: Token, id: Token
+): Reply throws DbError {
+    sessionExists(actor, session);
+    // Removed in place (swapRemove): a page's live follows fill the watches to their bound, and a copy of both lists at each
+    // retire was a fifth of the actor's time under a thread page's load.
+    for (const at of range(0, actor.readers.length)) {
+        if (same(actor.readers[at].token, id) && same(actor.readers[at].session, session)) {
+            let current = actor.readers[at];
+            let failure: DbError | undefined = undefined;
+            if (!current.read.closed) {
+                try { current.read.close(e, storage); } catch (error) { failure = error; }
+            }
+            if (failure === undefined) {
+                try { current.conn.closeStored(e, storage); } catch (error) { failure = error; }
+            }
+            if (failure !== undefined) { actor.readers[at] = current; throw failure; }
+            actor.readers.swapRemove(at);
+            return { kind: "closed" };
+        }
+    }
+    for (const at of range(0, actor.watches.length)) {
+        if (same(actor.watches[at].token, id) && holds(actor, session, actor.watches[at].session)) {
+            if (actor.watches[at].refs > 1) {
+                let kept = actor.watches[at];
+                kept.refs -= 1;
+                actor.watches[at] = kept;
+            } else {
+                actor.watches.swapRemove(at);
+            }
+            return { kind: "closed" };
+        }
+    }
+    throw dbError({ kind: "permission" }, "unknown or foreign data resource");
+}
+/** Run one command. A commit it made durable moves the commit count (Actor.signal) before the caller is answered. */
+export function Actor.dispatch(
+    self: mut Actor, e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy, command: Command
+): Reply throws DbError {
+    // A failed command throws: the finally still ends its sessions and signals, or a waiter sleeps on a stale count.
+    try { return self.perform(e, storage, policy, command); } finally {
+        // A transaction's own session ends with it (commit, rollback, a failed write, its lease, its parent's close). Removed in
+        // place: a copy of every session at each command counted their buffers twice.
+        let at: i64 = 0;
+        while (at < self.desk.sessions.length) {
+            if (self.desk.sessions[at].parent !== undefined && self.desk.sessions[at].transaction === undefined) {
+                self.desk.sessions.swapRemove(at);
+            } else { at += 1; }
+        }
+        self.signal(e);
+    }
+}
+/** Moves the commit count when E's readable position moved, so a reader wakes once a commit can be read. The durable
+ * position lagged it without durableReads: a lane read its old view after a watch named the commit, and the waiter slept
+ * to its deadline (a chat's message waited a minute for its agent). A move per command woke every live view at each read
+ * of a held transaction, and each asked again (DB-HELD-READ-COST). The server also calls it after each sync (receipts). */
+export function Actor.signal(self: Actor, e: Engine): void {
+    const now = readable(e);
+    if (self.desk.endpoint._commits.load() !== now) {
+        self.desk.endpoint._commits.store(now);
+    }
+    if (self.desk.endpoint._catalog.load() !== e.catalog) {
+        self.desk.endpoint._catalog.store(e.catalog);
+    }
+}
+function Actor.perform(
+    self: mut Actor, e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy, command: Command
+): Reply throws DbError {
+    expireTransactions(self.desk, e, storage);
+    if (e.failed !== "") { throw dbError({ kind: "stopped" }, e.failed); }
+    switch (command.kind) {
+        case "transaction": {
+            const session = command.session;
+            const id = command.transaction;
+            const operation = command.operation;
+            return transactionCommand(self.desk, e, storage, policy, session, id, operation);
+        }
+        case "control": { const session = command.session; const operation = command.operation;
+            return control(self.desk, e, storage, policy, session, operation);
+        }
+        case "connect": { const identity = command.identity; const secret = command.secret;
+            let connected: i64 = 0;
+            for (const other of self.desk.sessions) { if (other.parent === undefined) { connected += 1; } }
+            if (connected >= self.desk.config.maxSessions) {
+                throw dbError({ kind: "limit" }, "native session capacity exceeded");
+            }
+            const authorized = self.desk.config.authority.authenticate(identity, secret);
+            if (authorized === undefined) {
+                throw dbError({ kind: "permission" }, "platform identity is not authorized");
+            }
+            const id = token(self.desk);
+            self.desk.sessions.push({ token: id, registration: authorized, transaction: undefined, parent: undefined });
+            return { kind: "connected", session: id, registration: authorized };
+        }
+        case "read": { const session = command.session; const definition = command.definition;
+            return read(self.desk, e, storage, policy, session, definition, undefined);
+        }
+        case "frontier": { const session = command.session;
+            principal(self.desk, e, session);
+            return { kind: "done", position: boundary(e.history, e.clock) };
+        }
+        case "publishMetric": {
+            const session = command.session;
+            const model = command.model;
+            const metric = command.metric;
+            const definition = command.definition;
+            const expected = command.expected;
+            return publishMetric(self.desk, e, storage, policy, session, model, metric, definition, expected);
+        }
+        case "proveKey": {
+            const session = command.session;
+            const table = command.table;
+            const keys = command.keys;
+            const editable = command.editable;
+            principal(self.desk, e, session);
+            if (keys.length === 0 || keys.length > 64 || editable.length === 0 || editable.length > 256) {
+                throw dbError({ kind: "limit" }, "writeback field allowance exceeded");
+            }
+            let tx = e.begin();
+            const schema = e.schemaIn(tx, table);
+            e.abandon(tx);
+            if (schema === undefined) {
+                throw dbError({ kind: "missing" }, "writeback table does not exist");
+            }
+            const actual = schema;
+            if (actual.keys.length !== keys.length) {
+                throw dbError({ kind: "schema" }, "writeback must name the complete storage key");
+            }
+            let names: Vec<string> = [];
+            for (const at of range(0, keys.length)) {
+                const index = actual.keys[at];
+                if (index < 0 || index >= actual.columns.length) {
+                    throw dbError({ kind: "schema" }, "invalid storage key");
+                }
+                const field = actual.columns[index];
+                if (
+                    keys[at].nullable || field.nullable || field.name !== keys[at].name || !field.ty.same(keys[at].ty)
+                ) {
+                    throw dbError({ kind: "schema" }, "writeback key differs from enforced storage key");
+                }
+                names.push(field.name);
+            }
+            for (const slot of editable) {
+                for (const name of names) {
+                    if (name === slot.name) {
+                        throw dbError({ kind: "schema" }, "writeback fields are ambiguous or include keys");
+                    }
+                }
+                let found = false;
+                for (const field of actual.columns) {
+                    if (field.name === slot.name && field.ty.same(slot.ty) && field.nullable === slot.nullable) {
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    throw dbError({ kind: "schema" }, "writeback field differs from actual storage");
+                }
+                names.push(slot.name);
+            }
+            return { kind: "done", position: boundary(e.history, e.clock) };
+        }
+        case "page": {
+            const session = command.session;
+            const id = command.reader;
+            const rows = command.rows;
+            const bytes = command.bytes;
+            return page(self.desk, e, storage, session, id, rows, bytes, undefined);
+        }
+        case "write": {
+            const session = command.session;
+            const commands = command.statements;
+            const params = command.params;
+            return write(self.desk, e, storage, policy, session, commands, params);
+        }
+        /** View approval witnesses the displayed result and its actual input tables.
+         * Internal checkpoint publications do not turn an unchanged cell into a conflict. */
+        case "apply": {
+            const session = command.session;
+            const commands = command.statements;
+            const params = command.params;
+            const basis = command.basis;
+            if (basis !== boundary(e.history, e.clock)) {
+                throw dbError({ kind: "conflict" }, "preview input frontier changed; prepare and approve again");
+            }
+            return write(self.desk, e, storage, policy, session, commands, params);
+        }
+        case "observe": {
+            const session = command.session;
+            const view = command.view;
+            const definition = command.definition;
+            const dependencies = command.dependencies;
+            return observe(self.desk, e, storage, session, view, definition, dependencies);
+        }
+        case "changes": { const session = command.session; const watch = command.watch; const after = command.after;
+            return changes(self.desk, e, storage, policy, session, watch, after);
+        }
+        case "retire": {
+            const session = command.session;
+            const id = command.resource;
+            return retire(self.desk, e, storage, session, id);
+        }
+        case "disconnect": { const session = command.session;
+            sessionExists(self.desk, session);
+            for (const at of range(0, self.desk.sessions.length)) {
+                const own = same(self.desk.sessions[at].token, session);
+                const child = self.desk.sessions[at].parent !== undefined
+                    && same(self.desk.sessions[at].parent!, session);
+                if (own || child) { closeTransaction(self.desk, e, storage, at); }
+            }
+            let resources: Vec<Token> = [];
+            for (const reader of self.desk.readers) {
+                if (same(reader.session, session)) { resources.push(reader.token); }
+            }
+            for (const watch of self.desk.watches) {
+                if (same(watch.session, session)) { resources.push(watch.token); }
+            }
+            for (const id of resources) { retire(self.desk, e, storage, session, id); }
+            let kept: Vec<Session> = [];
+            for (const old of self.desk.sessions) { if (!same(old.token, session)) { kept.push(old); } }
+            self.desk.sessions = kept;
+            return { kind: "closed" };
+        }
+    }
+}
+/** Attaches this actor's crossing channel directly to RSET via Ready.channel and watches it. */
+export function Actor.watch(self: mut Actor, rset: Ready): Stream throws DbError {
+    const ch = rset.channel(self.desk.endpoint._calls);
+    rset.watch(ch).mapErr(ioFault);
+    self.stream = ch;
+    return ch;
+}
+/** Expires timed-out transactions and idle live watches; shared by Access.local and the server loop. */
+export function Actor.expire(self: mut Actor, e: mut Engine, storage: mut StorageContext): void {
+    try {
+        expireTransactions(self.desk, e, storage);
+    } catch (error) {
+        console.log(`vokdb: transaction expiry cleanup failed: ${error.message}; kept for the next try`);
+    }
+    expireWatches(self.desk);
+}
+/** Waits for the next call on the actor's crossing channel without dispatching it; none once closed. */
+export function Actor.next(self: Actor): Option<Request> {
+    const first = Task.receive(self.desk.endpoint._calls);
+    if (first === undefined) { return undefined; }
+    return { command: Memory.create(first.command), answer: first.answer };
+}
+/** Waits for the next call on the actor's crossing channel and drains it plus any queued calls. False once closed. */
+export function Actor.wait(
+    self: mut Actor, e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy
+): bool {
+    const first = Task.receive(self.desk.endpoint._calls);
+    if (first === undefined) { return false; }
+    self.expire(e, storage);
+    let pending: Vec<Request> = [{ command: Memory.create(first.command), answer: first.answer }];
+    while (pending.length < INBOX_LIMIT) {
+        const next = Task.tryReceive(self.desk.endpoint._calls);
+        if (next === undefined) { break; }
+        pending.push({ command: Memory.create(next.command), answer: next.answer });
+    }
+    Memory.store(self.running, pending);
+    for (const request of pending) {
+        try {
+            const reply = self.dispatch(e, storage, policy, Memory.load(request.command));
+            request.answer.answer((): Reply => { return reply; });
+        } catch (error) { request.answer.fail(error); }
+        self.settled();
+    }
+    return true;
+}
+/** Runs the queued requests and answers each, until the channel is empty. */
+export function Actor.drain(
+    self: mut Actor, e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy
+): void {
+    self.expire(e, storage);
+    const pending = self.take();
+    for (const request of pending) {
+        try {
+            const reply = self.dispatch(e, storage, policy, Memory.load(request.command));
+            request.answer.answer((): Reply => { return reply; });
+        } catch (error) { request.answer.fail(error); }
+        self.settled();
+    }
+}
+/** Takes up to INBOX_LIMIT queued requests directly from the crossing channel and records them as running. */
+export function Actor.take(self: Actor): Vec<Request> {
+    let pending: Vec<Request> = [];
+    while (pending.length < INBOX_LIMIT) {
+        const call = Task.tryReceive(self.desk.endpoint._calls);
+        if (call === undefined) { break; }
+        pending.push({ command: Memory.create(call.command), answer: call.answer });
+    }
+    Memory.store(self.running, pending);
+    return pending;
+}
+/** Marks the front running request as answered or handed off so `abort` never answers it twice. */
+export function Actor.settled(self: Actor): void {
+    let running = Memory.load(self.running);
+    if (running.length > 0) {
+        running = running.slice(1, running.length);
+        Memory.store(self.running, running);
+    }
+}
+/** The taken requests are all answered or held with their receipts: none is left for `abort` to answer again. */
+export function Actor.ran(self: Actor): void {
+    Memory.store(self.running, []);
+}
+/** After the actor's task failed (a fault ends it without `close`): closes `_calls` and answers every taken or queued
+ * request with `stopped`, so no caller waits for a reply that never comes. The engine state is not touched. */
+export function Actor.abort(self: Actor, why: string): void {
+    Task.close(self.desk.endpoint._calls);
+    let unanswered = Memory.load(self.running);
+    Memory.store(self.running, []);
+    while (true) {
+        const call = Task.tryReceive(self.desk.endpoint._calls);
+        if (call === undefined) { break; }
+        unanswered.push({ command: Memory.create(call.command), answer: call.answer });
+    }
+    for (const request of unanswered) {
+        request.answer.fail(dbError({ kind: "stopped" }, `data actor failed: ${why}; request outcome is unconfirmed`));
+    }
+}
+/** After a recoverable storage failure: aborts open transactions, closes open readers, clears watches, and fails any
+ * queued calls without closing `_calls`, so native clients recover once `storageRetry` reopens the store. */
+export function Actor.reset(
+    self: mut Actor, e: mut Engine, storage: mut StorageContext, why: string
+): bool throws DbError {
+    let failure: DbError | undefined = undefined;
+    for (const at of range(0, self.desk.sessions.length)) {
+        try {
+            closeTransaction(self.desk, e, storage, at);
+        } catch (error) {
+            if (failure === undefined) { failure = error; }
+        }
+    }
+    let keptSessions: Vec<Session> = [];
+    for (const s of self.desk.sessions) {
+        if (s.parent === undefined) { keptSessions.push(s); }
+    }
+    self.desk.sessions = keptSessions;
+    let remaining: Vec<Reader> = [];
+    for (const reader of self.desk.readers) {
+        let owned = reader;
+        let failed: DbError | undefined = undefined;
+        if (!owned.read.closed) {
+            try { owned.read.close(e, storage); } catch (error) { failed = error; }
+        }
+        if (failed === undefined) {
+            try { owned.conn.closeStored(e, storage); } catch (error) { failed = error; }
+        }
+        if (failed !== undefined) {
+            remaining.push(owned);
+            if (failure === undefined) { failure = failed; }
+        }
+    }
+    self.desk.readers = remaining;
+    self.desk.watches = [];
+    let unanswered = Memory.load(self.running);
+    Memory.store(self.running, []);
+    while (true) {
+        const call = Task.tryReceive(self.desk.endpoint._calls);
+        if (call === undefined) { break; }
+        unanswered.push({ command: Memory.create(call.command), answer: call.answer });
+    }
+    for (const request of unanswered) {
+        request.answer.fail(dbError({ kind: "stopped" }, why));
+    }
+    if (failure !== undefined) { throw failure; }
+    return true;
+}
+/** Ends every transaction, answers the queued requests with an error, and closes the channel. */
+export function Actor.close(self: mut Actor, e: mut Engine, storage: mut StorageContext): bool throws DbError {
+    if (self.ended) { return true; }
+    // Every step runs even when one fails: a channel left open after a failed rollback takes requests
+    // that nothing answers, and the server stops answering. The first failure is the result.
+    let failure: DbError | undefined = undefined;
+    for (const at of range(0, self.desk.sessions.length)) {
+        try {
+            closeTransaction(self.desk, e, storage, at);
+        } catch (error) {
+            if (failure === undefined) { failure = error; }
+        }
+    }
+    Task.close(self.desk.endpoint._calls);
+    let unanswered = Memory.load(self.running);
+    Memory.store(self.running, []);
+    while (true) {
+        const call = Task.tryReceive(self.desk.endpoint._calls);
+        if (call === undefined) { break; }
+        unanswered.push({ command: Memory.create(call.command), answer: call.answer });
+    }
+    for (const request of unanswered) {
+        request.answer.fail(dbError({ kind: "stopped" }, "data actor closed"));
+    }
+    let remaining: Vec<Reader> = [];
+    for (const reader of self.desk.readers) {
+        let owned = reader;
+        let failed: DbError | undefined = undefined;
+        if (!owned.read.closed) {
+            try { owned.read.close(e, storage); } catch (error) { failed = error; }
+        }
+        if (failed === undefined) {
+            try { owned.conn.closeStored(e, storage); } catch (error) { failed = error; }
+        }
+        if (failed !== undefined) {
+            remaining.push(owned);
+            if (failure === undefined) { failure = failed; }
+        }
+    }
+    self.desk.readers = remaining;
+    self.desk.watches = [];
+    self.desk.sessions = [];
+    self.ended = true;
+    const ch = self.stream;
+    self.stream = undefined;
+    if (ch !== undefined) { ch.dispose(); }
+    if (failure !== undefined) { throw failure; }
+    return true;
+}
+/** The kind of each statement in `sql` ("select" for SELECT, WITH and VALUES), or why it does not parse: for a
+ * caller outside VokDB that must refuse some statements before it runs them. */
+export function statementKinds(sql: string): Vec<string> throws string {
+    let kinds: Vec<string> = []; for (const s of parse(sql)) { kinds.push(s.op); } return kinds;
+}

@@ -1,0 +1,258 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A SQL session: runs statements against the engine. Queries are bound (bind.vok), optimized (optimize.vok) and
+// executed (exec.vok). Outside BEGIN each statement is its own transaction; inside, a failed statement undoes only
+// its own writes (PostgreSQL then refuses everything until ROLLBACK, as it does). This module makes the connection,
+// dispatches each statement (Conn.dispatch) and owns the transaction, settings and roles. The statement modules
+// below it, lowest first: select, trigger, liveview, plexec, foreignkey, write and ddl.vok, over the Conn of
+// conn.vok. They call up only through the connection's SessionPorts (Conn.work, invoke, spi, spiBatches).
+import {} from "../core/metrics.vok";
+import * as Memory from "vok/memory";
+import {Value} from "@vok/model/value";
+import {Engine, StorageContext, emptyTx} from "../core/engine.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {Select, From, Statement} from "@vok/model/sql/ast";
+import {noDeadline} from "./exec/vm.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {ExecutionBudget} from "./exec/execenv.vok";
+import {
+    StatementBacking,
+    PreparedExecution,
+    StoredRead,
+    beginStoredPreparation,
+    failedConstruction,
+    removeStoredConstruction,
+    retainPreparedRead,
+    storedRowWork
+} from "./exec/stored.vok";
+import {Conn, SessionPorts, INDEX_SCAN, Cursor, Cached, plState, SessionOwner} from "./conn.vok";
+import {dialectOf} from "@vok/model/sql/types/dialect";
+import {now} from "vok/task";
+import {ResourcePolicy} from "@vok/storage/disk";
+// The session's writes and commits of foreign tables (Conn.foreignWrite, foreignCommit, foreignEnd).
+import {} from "./select.vok";
+import {} from "./liveview.vok";
+import {} from "./foreignkey.vok";
+import {} from "./catalog/objtype.vok";
+import {} from "./catalog/opfamily.vok";
+import {} from "./sessionstored.vok";
+import {} from "./sessionrole.vok";
+import {} from "./sessiondispatch.vok";
+import {} from "./sessionsettings.vok";
+
+export function Conn.retainStoredRead(
+    self: mut Conn,
+    e: mut Engine,
+    q: Select,
+    params: Vec<Value>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget
+): StoredRead throws DbError {
+    self.closeOwners(e, storage, true);
+    const reference = beginStoredPreparation(self.failedStored, storage, budget);
+    const lease = Memory.load(reference).leases[1];
+    let backing: StatementBacking = {
+        kind: "stored",
+        actor: storage,
+        policy,
+        budget,
+        grant: lease,
+        finite: false,
+        delivery: undefined,
+        construction: reference
+    };
+    let ready: Option<PreparedExecution> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { ready = self.prepareStoredExecution(e, q, params, backing); } catch (error) { failure = error; }
+    switch (backing.kind) {
+        case "stored": {
+            const actor = backing.actor;
+            storage = actor; break;
+        }
+    }
+    let read: Option<StoredRead> = undefined;
+    if (ready !== undefined) {
+        try {
+        read = retainPreparedRead(ready, e, self.tx, storage, budget, self.failedStored, reference);
+    } catch (error) { failure = error; }
+    }
+    let owner = Memory.load(reference);
+    if (failure !== undefined) {
+        if (owner.failed) { throw failure; }
+        return failedConstruction<StoredRead>(self.failedStored, reference, owner, failure, storage);
+    }
+    const value = read!;
+    const original = Memory.create(value);
+    owner.read = original;
+    owner.query = undefined;
+    owner.fence = undefined;
+    self.failedStored.push(reference);
+    let releaseFailure: DbError | undefined = undefined;
+    // The owner is stored back even when the release fails, so its failure flag is kept.
+    try {
+        owner.releaseGrants(storage);
+    } catch (error) { releaseFailure = error; } finally { Memory.store(reference, owner); }
+    if (releaseFailure !== undefined) {
+        owner.failed = true;
+        Memory.store(reference, owner);
+        throw releaseFailure;
+    }
+    owner.read = undefined;
+    Memory.store(reference, owner);
+    removeStoredConstruction(self.failedStored, reference);
+    return value;
+}
+/** Whether the statement read through an index (Conn.marks). */
+export function Conn.indexScanned(self: Conn): bool { return (self.marks & INDEX_SCAN) !== 0; }
+/** The connection's SessionPorts: the operations of this module and those it imports. */
+function sessionPorts(): SessionPorts {
+    return {
+        work: (c: mut Conn, e: mut Engine, s, params, backing: mut StatementBacking) =>
+            c.dispatch(e, s, params, backing),
+        invoke: (
+            c: mut Conn, e: mut Engine, r, args, extra, backing: mut StatementBacking
+        ) =>
+            c.runRoutine(e, r, args, extra, backing),
+        spi: (c: mut Conn, e: mut Engine, sql, args, backing: mut StatementBacking) =>
+            c.spiRun(e, sql, args, backing),
+        spiBatches: (c: mut Conn, e: mut Engine, sql, args, backing: mut StatementBacking) =>
+            c.spiOpen(e, sql, args, backing),
+    };
+}
+export function connection(name: string): Conn {
+    const dialect = dialectOf(name);
+    const isolation = dialect.isolation;
+    return {
+        gucs: new Map<string, string>(),
+        dialect: dialect,
+        tx: emptyTx(0, 0),
+        opLease: undefined,
+        opReserved: 0,
+        standing: undefined,
+        promote: false,
+        explicit: false,
+        closing: false,
+        readOnly: false,
+        aborted: false,
+        savepoints: [],
+        changes: 0,
+        lastId: 0,
+        timeout: 0,
+        timeoutDefault: 0,
+        deadline: noDeadline(),
+        now: 0,
+        seed: 0u,
+        key: 0u,
+        sql: "",
+        wait: 0,
+        waitTable: "",
+        blocked: "",
+        deferSync: false,
+        ship: false,
+        prior: [],
+        shipReads: false,
+        shipped: [],
+        patch: [],
+        cacheKey: "",
+        declaredParams: [],
+        plans: new Map<string, Cached>(),
+        notices: [],
+        computing: [],
+        transitions: [],
+        depth: 0,
+        triggers: 0,
+        pl: Memory.create(plState()),
+        isolation: isolation,
+        copied: undefined,
+        staged: [],
+        failedStored: [],
+        owner: Memory.create<Option<SessionOwner>>(undefined),
+        broken: "",
+        user: "",
+        role: "",
+        roles: [],
+        rolesAt: -1,
+        target: "",
+        command: "",
+        draws: [],
+        marks: 0,
+        rowids: 0,
+        currvals: new Map<string, i64>(),
+        cursors: new Map<string, Cursor>(),
+        temps: new Map<string, string>(),
+        pgml: undefined,
+        remote: undefined,
+        intent: 0,
+        intentUntil: 0,
+        ports: sessionPorts()
+    };
+}
+export function isolationName(level: string): string {
+    if (level === "committed") { return "read committed"; }
+    if (level === "repeatable") { return "repeatable read"; }
+    return "serializable";
+}
+export function isDdl(op: string): bool {
+    return op.startsWith("create")
+        || op === "drop"
+        || op.startsWith("alter")
+        || op === "comment"
+        || op === "truncate"
+        || op === "grant"
+        || op === "revoke";
+}
+export function rowsWorkBytes(rows: Rows, max: i64): i64 throws DbError {
+    let bytes: i64 = 128;
+    if (max<bytes || rows.types.length>(max - bytes) / 64) {
+        throw dbError({ kind: "limit" }, "statement result exceeds its admitted byte credit");
+    }
+    bytes += rows.types.length * 64;
+    for (const column of rows.columns) {
+        if (bytes > max - 64 || column.byteLength > (max - bytes - 64) / 2) {
+            throw dbError({ kind: "limit" }, "statement header exceeds its admitted byte credit");
+        }
+        bytes += 64 + column.byteLength * 2;
+    }
+    for (const row of rows.rows) { const work = storedRowWork(row, max - bytes); bytes += work; }
+    return bytes;
+}
+/** The answer to a command in a transaction that a failure aborted (PostgreSQL 25P02). */
+export function abortedError(): DbError {
+    return dbError(
+        { kind: "aborted" }, "current transaction is aborted, commands ignored until end of transaction block"
+    );
+}
+export function noSavepoint(name: string): DbError {
+    return dbError(
+        { kind: "sqlstate", state: "GZ086" },
+        `savepoint '${name.toUpperCase()}' never established in this session or is invalid`
+    );
+}
+/** The session's settings as text (name, value), without the undo entries, whose keys start with \u0001: "\u0001begin"
+ * holds the settings at BEGIN, "\u0001sp NAME" those at SAVEPOINT NAME and "\u0001local" what SET LOCAL replaced. */
+export function gucText(g: Map<string, string>): string {
+    // Never empty, so a kept snapshot of no settings is told from none.
+    let out = "\u0003";
+    for (const k of g.keys()) { if (!k.startsWith("\u0001")) { out += `${k}\u0002${(g.get(k) ?? "")}\u0003`; } }
+    return out;
+}
+/** Whether a statement names a temporary object: pg_temp.x, or a session temporary table (its pg_temp_ name once
+ * substituted) as its table or in a FROM list. */
+export function usesTemp(s0: Statement, s: Statement): bool {
+    if (s0.temporary || s0.tempNamed) { return true; }
+    // A name in pg_temp, as written (pg_temp.f) or as the session's temporary tables resolve (pg_temp_N_t).
+    for (const n of [s0.table, s0.name, s0.what, s.table, s.name, s.what]) {
+        const l = n.toLowerCase();
+        if (l.startsWith("pg_temp.") || l.startsWith("pg_temp_")) { return true; }
+    }
+    for (const q of s.query) { for (const f of q.from) { if (fromUsesTemp(f)) { return true; } } }
+    return false;
+}
+function fromUsesTemp(f: From): bool {
+    if (f.name.startsWith("pg_temp_") || f.schema.toLowerCase() === "pg_temp") { return true; }
+    for (const x of f.left) { if (fromUsesTemp(x)) { return true; } }
+    for (const x of f.right) { if (fromUsesTemp(x)) { return true; } }
+    return false;
+}

@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/zonos/lm: the language model of Zyphra's ZONOS3 Mini (Zyphra/ZONOS3-Mini, lm/zonos3_mini), text to
+// speech codes. Each row of its input is ten audio codes and one text token; their embeddings are summed, the
+// speaker and condition rows replaced, and the sum normalized. Eleven layers follow: nine Gated DeltaNet layers and,
+// every fourth, a global attention layer; the first layer's feed-forward is dense, the others a latent mixture of 64
+// experts (two a row). Full attention residuals join them: each sublayer reads a softmax mix of the embedding and
+// every earlier sublayer's output, weighted by a learned query against their RMS-normalized values. The output is
+// ten codebooks' logits (4,098 each: 4,096 codes, the end of audio, the pad), soft-capped at 15.
+//
+// The numerics are those of the reference (zonos3/reference/lm.py): f32 activations, bf16 weights, the delta rule
+// in f32 a row at a time. The model runs one row at a time, the prompt too: a row is about a hundred launches
+// (@vok/ai/models/zonos/kernels around the products), recorded once and replayed (Gpu.record), and its position, ids and
+// replaced rows are tensors on the GPU, so no row waits for the host.
+import * as Math from "vok/math";
+import * as Json from "vok/json";
+import {frequency} from "../../netops/positions.vok";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Gpu, Recording} from "@vok/hw/gpu";
+import * as Sample from "../../llm/sample.vok";
+import * as TensorCore from "../../tensor/core.vok";
+import {Tensor, concat, fromData} from "../../tensor/core.vok";
+import {silu} from "../../parts/dit.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Weights from "../../weights.vok";
+import {Map} from "vok/collections";
+import * as Kernels from "./kernels.vok";
+
+export const CODEBOOKS: i64 = 10;
+export const CODES: i64 = 4096;
+/** A codebook's ids: the codes, the end of audio and the pad. */
+export const VOCAB: i64 = 4098;
+export const END: i64 = 4096;
+export const PAD: i64 = 4097;
+/** The width of a row of ids: the codebooks and the text token. */
+export const WIDTH: i64 = 11;
+/** The frames a repetition penalty looks back over (kernels.vok). */
+export const SAMPLER_WINDOW: i64 = 96;
+const GDN_HEADS: i64 = 4; const GDN_KERNEL: i64 = 4;
+/** The attention layers' key-value heads' dimension, as kernels.vok has it. */
+const ATTENTION_DIM: i64 = 32;
+
+/** The sizes params.json gives. */
+export type Config = {
+    layers: i64; dim: i64; headDim: i64; heads: i64; kvHeads: i64; eps: f64; theta: f64; softcap: f64; period: i64;
+    ffn: i64; expertWidth: i64; latent: i64; experts: i64; topk: i64; textPad: i64; speakerDim: i64;
+    conditions: Vec<i64>; edges: Vec<Vec<f64>>;
+};
+/** The model on its GPU: its tensors by name (matrices in bf16, vectors in f32; the products of one input joined). */
+export type Lm = {
+    c: Config; w: Map<string, Tensor>; gpu: Gpu;
+    /** The eleven embedding tables stacked by rows, each column's ids moved by its table's first row. */
+    embedding: Tensor; offsets: Vec<i64>; queries: Tensor;
+};
+/** The decoding state, in buffers that stay: the ids of each row ([rows, ROW], f32) and the replaced rows they name,
+ * the rows fed and run so far and the position (on the GPU, the row the next step takes), the attention residuals'
+ * bank, each attention layer's keys and values ([kv heads, rows, head dim]; empty for a delta layer) with the
+ * rotation's cosines and sines, each delta layer's state ([heads * value, key]) and convolution history ([kernel - 1,
+ * channels]), the last step's logits and the recorded step, and the sampler's: the frames written and their draws, the
+ * history of codes, the row of the first frame, its settings and the recording of a frame (its sampling and step). */
+export type Cache = {
+    length: i64; fed: i64; ran: i64; ids: Tensor; replaced: Tensor; position: Tensor; bank: Tensor;
+    k: Vec<Tensor>; v: Vec<Tensor>; cosines: Tensor; sines: Tensor; state: Vec<Tensor>; conv: Vec<Tensor>;
+    logits: Tensor; step: Option<Recording>;
+    frames: Tensor; draws: Tensor; history: Tensor; start: Tensor; places: Tensor; sampled: i64; settings: Vec<f64>;
+    sampler: Option<Recording>;
+};
+/** The sampling of a frame's codes: `codes` the one sampling spec of every model (@vok/ai/llm/sample: temperature, topK,
+ * topP, minP, seed, and `repetition` the penalty of a code among the last `window` frames' first `penalized`
+ * codebooks), and at most `most` frames. */
+export type Sampling = { codes: Sample.Sampling; window: i64; penalized: i64; most: i64; };
+/** A row replaced before the norm: the speaker's projected embedding (`speaker`), or a condition's bucket. */
+export type Replaced = { row: i64; speaker: Vec<f32>; table: i64; bucket: i64; };
+
+function rounded(v: f64, multiple: i64): i64 { return multiple * ((i64(v) + multiple - 1) / multiple); }
+/** The configuration of a params.json. */
+export function configOf(text: string): Config throws string {
+    const all = Json.parse(text).mapErr(e => `params.json: ${e.message}`);
+    const p = all.field("model");
+    const dim = p.field("dim").integer();
+    const pattern = p.field("attention_pattern").text();
+    if (pattern !== "gdn3_global1" || p.field("residual_type").text() !== "full_attnres") {
+        throw `params.json: an architecture that is not ZONOS3 Mini (${pattern})`;
+    }
+    let conditions: Vec<i64> = []; for (const n of p.field("condition_bucket_counts").list()) { conditions.push(n.integer()); }
+    let edges: Vec<Vec<f64>> = [];
+    for (const name of p.field("condition_names").list()) {
+        let e: Vec<f64> = []; for (const x of p.field("condition_edges").field(name.text()).list()) { e.push(x.numberOr(0.0)); }
+        edges.push(e);
+    }
+    const c: Config = {
+        layers: p.field("n_layers").integer(), dim: dim, headDim: p.field("head_dim").integer(),
+        heads: p.field("n_heads").integer(), kvHeads: p.field("n_kv_heads").integer(), eps: p.field("norm_eps").numberOr(0.0),
+        theta: p.field("rope_theta").numberOr(0.0), softcap: p.field("loss_softcap").numberOr(0.0), period: 4,
+        ffn: rounded(p.field("ffn_dim_multiplier").numberOr(0.0) * f64(dim), p.field("multiple_of").integer()),
+        expertWidth: rounded(p.field("moe_ffn_dim_multiplier").numberOr(0.0) * f64(dim), p.field("moe_multiple_of").integer()),
+        latent: i64(Math.round(f64(dim) * p.field("moe_alpha").numberOr(0.0))), experts: p.field("moe_n_experts").integer(),
+        topk: p.field("moe_router_topk").integer(), textPad: p.field("text_vocab").integer(),
+        speakerDim: p.field("speaker_embedding_dim").integer(), conditions: conditions, edges: edges
+    };
+    Kernels.validate(c.dim, c.layers, c.headDim, c.heads, c.kvHeads, c.experts, c.topk, c.expertWidth, c.latent, GDN_HEADS);
+    return c;
+}
+/** Whether layer `l` is a delta layer (else a global attention layer). */
+export function Config.delta(self: Config, l: i64): bool { return (l + 1) % self.period !== 0; }
+
+/** ZONOS3 Mini of the folder `folder` (params.json and model.pth, as stored) on `gpu`. */
+export function load(folder: string, gpu: Gpu): Lm throws string {
+    let text = b""; try { text = sys.readFile(`${folder}/params.json`); } catch { throw `${folder}: no params.json`; }
+    const c = configOf(string(text));
+    let w = new Map<string, Tensor>();
+    for (const s of Safetensors.storedIn(`${folder}/model.pth`)) {
+        // Matrices and tables go to the GPU as stored (bf16), straight from the file; vectors as f32.
+        w.set(s.name, s.shape.length >= 2 && s.dtype === "BF16"
+            ? TensorCore.onDevice(s.shape, gpu, s.upload(gpu), TensorCore.BF16) : Weights.storedOn(s, gpu, false));
+    }
+    const take = (name: string): Tensor => { const t = w.get(name)!; w.delete(name); return t; };
+    let tables: Vec<Tensor> = []; let offsets: Vec<i64> = []; let rows: i64 = 0;
+    for (const cb of range(0, WIDTH)) {
+        const t = take(`multi_embedder.embedders.${cb}.weight`); tables.push(t); offsets.push(rows); rows += t.shape[0];
+    }
+    // The products of one input are one matrix, and an expert's weights one matrix of rows, so that a product is a launch.
+    for (const l of range(0, c.layers)) {
+        const p = `layers.${l}.`; const a = `${p}attention.`; const f = `${p}feed_forward.`;
+        if (c.delta(l)) {
+            // The convolution's taps by tap: [kernel, channels], F32.
+            w.set(`${a}taps`, take(`${a}conv.weight`).cast(TensorCore.F32).reshape([3 * GDN_HEADS * Kernels.HEAD, GDN_KERNEL]).transpose());
+        } else {
+            w.set(`${a}qkv`, concat([take(`${a}wq.weight`), take(`${a}wkv.weight`).reshape([2 * c.kvHeads * c.headDim, c.dim]), take(`${a}gater.weight`)], 0, TensorCore.BF16));
+            w.set(`${a}temp`, take(`${a}temp`).reshape([c.heads]));
+        }
+        if (l === 0) { w.set(`${f}w_in.weight`, take(`${f}w_in.weight`).reshape([2 * c.ffn, c.dim])); continue; }
+        w.set(`${f}experts.gate_up_proj`, take(`${f}experts.gate_up_proj`).reshape([c.experts * 2 * c.expertWidth, c.latent]));
+        w.set(`${f}experts.down_proj`, take(`${f}experts.down_proj`).reshape([c.experts * c.latent, c.expertWidth]));
+        w.set(`${f}router.balancing_biases`, take(`${f}router.balancing_biases`).reshape([1, c.experts]));
+    }
+    return {
+        c: c, w: w, gpu: gpu, embedding: concat(tables, 0, TensorCore.BF16), offsets: offsets,
+        queries: take("block_attnres_queries").cast(TensorCore.F32).transpose().contiguous()
+    };
+}
+/** The rotation of each row position of `length`: cosines and sines of each adjacent pair's angle ([length, head / 2]). */
+function rotation(c: Config, length: i64): Vec<Tensor> {
+    const half = c.headDim / 2; let cos: Vec<f32> = []; let sin: Vec<f32> = [];
+    for (const r of range(0, length)) {
+        for (const i of range(0, half)) {
+            const angle = f64(r) * frequency(c.theta, c.headDim, i); cos.push(Math.cos(angle)); sin.push(Math.sin(angle));
+        }
+    }
+    return [fromData([length, half], cos), fromData([length, half], sin)];
+}
+/** An empty cache of at most `length` rows. */
+export function Lm.cache(self: Lm, length: i64): Cache {
+    const c = self.c; const g = self.gpu; const trig = rotation(c, length);
+    let k: Vec<Tensor> = []; let v: Vec<Tensor> = []; let state: Vec<Tensor> = []; let conv: Vec<Tensor> = [];
+    for (const l of range(0, c.layers)) {
+        const delta = c.delta(l); const none = TensorCore.zeros([0]);
+        k.push(delta ? none : TensorCore.zeros([c.kvHeads, length, c.headDim]).on(g));
+        v.push(delta ? none : TensorCore.zeros([c.kvHeads, length, c.headDim]).on(g));
+        state.push(delta ? TensorCore.zeros([GDN_HEADS * Kernels.HEAD, Kernels.HEAD]).on(g) : none);
+        conv.push(delta ? TensorCore.zeros([GDN_KERNEL - 1, 3 * GDN_HEADS * Kernels.HEAD]).on(g) : none);
+    }
+    // The ids the sampler writes: the generated rows' text column is the pad, no row is replaced.
+    let places: Vec<f32> = new Array(Kernels.ROW).fill(0.0); for (const j of range(0, WIDTH)) { places[j] = f64(self.offsets[j]); }
+    let rows: Vec<f32> = new Array(length * Kernels.ROW).fill(0.0);
+    for (const r of range(0, length)) { rows[r * Kernels.ROW + CODEBOOKS] = f64(c.textPad + self.offsets[CODEBOOKS]); rows[r * Kernels.ROW + WIDTH] = -1.0; }
+    return {
+        length: length, fed: 0, ran: 0, ids: fromData([length, Kernels.ROW], rows).on(g),
+        replaced: TensorCore.zeros([1 + c.conditions.length, c.dim]).on(g), position: TensorCore.zeros([1, 1]).on(g),
+        bank: TensorCore.zeros([c.dim, Kernels.SOURCES]).on(g), k: k, v: v, cosines: trig[0].on(g), sines: trig[1].on(g),
+        state: state, conv: conv, logits: TensorCore.zeros([CODEBOOKS, VOCAB]).on(g), step: undefined,
+        frames: TensorCore.zeros([length, Kernels.ROW]).on(g), draws: TensorCore.zeros([length, Kernels.ROW]).on(g),
+        history: TensorCore.full([CODEBOOKS, SAMPLER_WINDOW], -1.0).on(g), start: TensorCore.zeros([1, 1]).on(g),
+        places: fromData([1, Kernels.ROW], places).on(g), sampled: 0, settings: [], sampler: undefined
+    };
+}
+/** Frees the cache's recordings. */
+export function Lm.release(self: Lm, cache: mut Cache): void {
+    const r = cache.step; const s = cache.sampler;
+    if (r !== undefined) { self.gpu.release(r); }
+    if (s !== undefined) { self.gpu.release(s); }
+    cache.step = undefined; cache.sampler = undefined;
+}
+
+function Lm.t(self: Lm, name: string): Tensor {
+    const t = self.w.get(name); assert(t !== undefined); return t!;
+}
+/** x Wᵀ ([rows, out] f32) of weight `w` ([out, in]). */
+function lin(x: Tensor, w: Tensor): Tensor { return TensorCore.matmulT(x, false, w, true); }
+/** RMS norm of the rows of x ([rows, n]) times `w`. */
+function Lm.rms(self: Lm, x: Tensor, w: Tensor): Tensor {
+    return Rows.rmsNorm(x, w, self.c.eps)[0];
+}
+
+/** Puts `ids` ([rows, WIDTH] row by row) after the rows fed, with the speaker's and conditions' rows `replaced`. */
+export function Lm.append(self: Lm, cache: mut Cache, ids: Vec<i64>, replaced: Vec<Replaced>): void {
+    const c = self.c; const n = ids.length / WIDTH;
+    assert(cache.fed + n <= cache.length);
+    let data: Vec<f32> = new Array(n * Kernels.ROW).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const j of range(0, WIDTH)) { data[r * Kernels.ROW + j] = f64(ids[r * WIDTH + j] + self.offsets[j]); }
+        data[r * Kernels.ROW + WIDTH] = -1.0;
+    }
+    let rows: Vec<Tensor> = [];
+    for (const r of replaced) {
+        data[r.row * Kernels.ROW + WIDTH] = f64(rows.length);
+        rows.push(r.speaker.length > 0
+            ? lin(fromData([1, c.speakerDim], r.speaker).on(self.gpu), self.t("speaker_projection.weight")).add(self.t("speaker_projection.bias").reshape([1, c.dim]))
+            : self.t(`condition_embeddings.${r.table}.weight`).take([r.bucket]).cast(TensorCore.F32));
+    }
+    if (rows.length > 0) { cache.replaced.rows(0, rows.length).assign(concat(rows, 0)); }
+    cache.ids.rows(cache.fed, cache.fed + n).assign(fromData([n, Kernels.ROW], data));
+    cache.fed += n;
+}
+/** Runs the rows fed and not yet run. A row's step runs once (its kernels compile and tune), is recorded the second
+ * time and replayed after. */
+export function Lm.run(self: Lm, cache: mut Cache): void {
+    while (cache.ran < cache.fed) {
+        const held: Cache = cache; const work = (): void => { self.pass(held); };
+        if (cache.step !== undefined) { self.gpu.replay(cache.step!); }
+        else if (cache.ran === 0 || self.gpu.profiling()) { work(); }
+        else { const r = self.gpu.record(work); self.gpu.replay(r); cache.step = r; }
+        cache.ran += 1;
+    }
+}
+/** Starts the frames' sampling after the rows fed (the prompt), by `s`, from the uniform `draws` of each frame's
+ * codebooks (`s.most` frames of CODEBOOKS), `delay` rows into the prompt's delayed frames. */
+export function Lm.sampling(self: Lm, cache: mut Cache, s: Sampling, draws: Vec<f32>, delay: i64): void {
+    assert(s.most <= cache.length - cache.fed && s.window === SAMPLER_WINDOW);
+    let table: Vec<f32> = new Array(s.most * Kernels.ROW).fill(0.0);
+    for (const f of range(0, s.most)) { for (const j of range(0, CODEBOOKS)) { table[f * Kernels.ROW + j] = draws[f * CODEBOOKS + j]; } }
+    cache.draws.rows(0, s.most).assign(fromData([s.most, Kernels.ROW], table));
+    cache.start.assign(fromData([1, 1], [f64(cache.fed)]));
+    const c = s.codes;
+    const top = c.topK > 0 && c.topK < VOCAB && c.temperature > 0.0 ? c.topK : (c.temperature > 0.0 ? 128 : 1);
+    // A temperature of 0 takes the largest: the draw is 0 and the logits are not scaled.
+    cache.settings = [self.c.softcap, f64(PAD), f64(END), f64(CODES), c.temperature > 0.0 ? c.temperature : 1.0,
+        f64(Math.minI64(top, 128)), c.topP, c.minP ?? 0.0, c.repetition ?? 1.0, f64(s.penalized), f64(delay)];
+    if (c.temperature <= 0.0) { cache.draws.assign(TensorCore.zeros([cache.length, Kernels.ROW])); }
+    cache.sampled = 0;
+}
+/** The next `count` frames (rows of CODEBOOKS codes, the pad where the delay pattern has not started a codebook): each
+ * is sampled from the logits of the row last run and fed back as the next row, which runs. */
+export function Lm.generate(self: Lm, cache: mut Cache, count: i64): Vec<Vec<i64>> {
+    for (const i of range(0, count)) {
+        const held: Cache = cache; const work = (): void => { self.sample(held); self.pass(held); };
+        if (cache.sampler !== undefined) { self.gpu.replay(cache.sampler!); }
+        else if (cache.sampled === 0 || self.gpu.profiling()) { work(); }
+        else { const r = self.gpu.record(work); self.gpu.replay(r); cache.sampler = r; }
+        cache.sampled += 1; cache.fed += 1; cache.ran += 1;
+    }
+    const flat = cache.frames.rows(cache.sampled - count, cache.sampled).host().flat();
+    let out: Vec<Vec<i64>> = [];
+    for (const f of range(0, count)) {
+        let row: Vec<i64> = []; for (const j of range(0, CODEBOOKS)) { row.push(i64(flat[f * Kernels.ROW + j])); }
+        out.push(row);
+    }
+    return out;
+}
+function Lm.sample(self: Lm, cache: Cache): void {
+    Kernels.sample(cache.frames, cache.logits, cache.history, cache.draws, cache.ids, cache.position, cache.start, cache.places, cache.settings);
+}
+/** The logits ([CODEBOOKS, VOCAB], soft-capped) of the last row run. */
+export function Lm.logits(self: Lm, cache: Cache): Tensor {
+    return cache.logits.mul(1.0 / self.c.softcap).tanh().mul(self.c.softcap);
+}
+/** Puts `ids` after the rows fed, runs them, and gives the logits of the last. */
+export function Lm.forward(self: Lm, ids: Vec<i64>, cache: mut Cache, replaced: Vec<Replaced>): Tensor {
+    self.append(cache, ids, replaced); self.run(cache); return self.logits(cache);
+}
+
+/** The step of the row at the position: its launches, which a recording replays. */
+function Lm.pass(self: Lm, cache: Cache): void {
+    const c = self.c;
+    let y = Kernels.embed(self.embedding, cache.ids, cache.position, cache.replaced, c.eps); let used: i64 = 0;
+    // The next sublayer's input: the mix of the sources so far (y is the newest, which the route puts into the bank).
+    const route = (query: i64, weight: Tensor): Tensor => {
+        used += 1;
+        return Kernels.route(cache.bank, y, self.queries, weight, used, query, c.eps);
+    };
+    for (const l of range(0, c.layers)) {
+        const p = `layers.${l}.`;
+        const a = route(2 * l, self.t(`${p}attention_norm.weight`));
+        y = c.delta(l) ? self.delta(a, l, cache) : self.attention(a, l, cache);
+        const f = route(2 * l + 1, self.t(`${p}ffn_norm.weight`));
+        y = l === 0 ? self.dense(f, l) : self.experts(f, l);
+    }
+    const x = route(2 * c.layers, self.t("out_norm.weight"));
+    cache.logits.assign(lin(x, self.t("multi_output.weight")).reshape([CODEBOOKS, VOCAB]));
+    Kernels.advance(cache.position);
+}
+
+/** A Gated DeltaNet layer over the row x ([1, dim]). */
+function Lm.delta(self: Lm, x: Tensor, l: i64, cache: Cache): Tensor {
+    const p = `layers.${l}.attention.`;
+    const gated = Kernels.delta(
+        lin(x, self.t(`${p}in_proj.weight`)), cache.conv[l], self.t(`${p}taps`), self.t(`${p}dt_bias`), self.t(`${p}A_log`),
+        self.t(`${p}out_weight`), cache.state[l], GDN_HEADS
+    );
+    return lin(gated, self.t(`${p}wo.weight`));
+}
+
+/** A global attention layer over the row x ([1, dim]). */
+function Lm.attention(self: Lm, x: Tensor, l: i64, cache: Cache): Tensor {
+    const c = self.c; const p = `layers.${l}.attention.`;
+    const rows = Kernels.attend(
+        lin(x, self.t(`${p}qkv`)), cache.position, cache.cosines, cache.sines, cache.k[l], cache.v[l], self.t(`${p}temp`),
+        c.heads / c.kvHeads, c.kvHeads
+    );
+    return lin(rows, self.t(`${p}wo.weight`));
+}
+
+/** The first layer's dense feed-forward: w_in [2, hidden, dim] (the first half times SiLU of the second). */
+function Lm.dense(self: Lm, x: Tensor, l: i64): Tensor {
+    const h = self.c.ffn; const p = `layers.${l}.feed_forward.`;
+    const flat = lin(x, self.t(`${p}w_in.weight`));
+    return lin(flat.slice(1, 0, h).mul(silu(flat.slice(1, h, 2 * h))), self.t(`${p}w_out.weight`));
+}
+
+/** The latent mixture of experts: a row's two experts by router logit less the balancing bias, weighted by the
+ * softmax of their logits, in the latent width between latent_down and latent_up (the experts' products find the two
+ * on the GPU, from the router's logits). */
+function Lm.experts(self: Lm, x: Tensor, l: i64): Tensor {
+    const c = self.c; const p = `layers.${l}.feed_forward.`;
+    assert(c.topk === 2);
+    const logits = lin(self.rms(x, self.t(`${p}router.rmsnorm_eda.weight`)), self.t(`${p}router.router_linear.weight`));
+    const biases = self.t(`${p}router.balancing_biases`);
+    const hidden = Kernels.expertsUp(self.t(`${p}experts.gate_up_proj`), lin(x, self.t(`${p}latent_down.weight`)), logits, biases, c.expertWidth);
+    const y = Kernels.expertsDown(self.t(`${p}experts.down_proj`), hidden, logits, biases, c.latent);
+    return lin(y, self.t(`${p}latent_up.weight`));
+}

@@ -1,0 +1,969 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Streams with consumer groups: the message queue. Entries are appended with increasing IDs;
+// groups track the last delivered ID and a pending list per consumer until XACK.
+import {lowerAsciiBytes as lowerBytes} from "vok/text";
+import {Keyspace, STREAM, textOf, isWord} from "./space.vok";
+import {Call, DONE, BLOCKED, wrongType, syntax, notInt, intArg} from "./common.vok";
+import {ok, simple, error, integer, bulk, bulkText, nil, nilArray, array, map, intOf, uintOf, valueEnd} from "./resp.vok";
+import {
+    Id, idLess, idSame, idText, idKey, ID_MAX_MS, XEntry, XStream, Pending, Consumer, Group, pendingSorted
+} from "./data.vok";
+
+export const XADD: i64 = 700;
+export const XLEN: i64 = 701;
+export const XRANGE: i64 = 702;
+export const XREVRANGE: i64 = 703;
+export const XDEL: i64 = 704;
+export const XTRIM: i64 = 705;
+export const XREAD: i64 = 706;
+export const XREADGROUP: i64 = 707;
+export const XGROUP: i64 = 708;
+export const XACK: i64 = 709;
+export const XPENDING: i64 = 710;
+export const XCLAIM: i64 = 711;
+export const XAUTOCLAIM: i64 = 712;
+export const XINFO: i64 = 713;
+export const XSETID: i64 = 714;
+
+function idMax(): Id { return { ms: ID_MAX_MS, seq: ID_MAX_MS }; }
+function idZero(): Id { return { ms: 0, seq: 0 }; }
+function badId(): string { return "ERR Invalid stream ID specified as stream command argument"; }
+
+/** "ms-seq", "ms" (seq `seq0`), "-" and "+"; none after an error reply. */
+function idArg(b: bytes, seq0: i64, out: mut bytes): Option<Id> {
+    if (b.length === 1 && b[0] === 45u) { return idZero(); }
+    if (b.length === 1 && b[0] === 43u) { return idMax(); }
+    let dash: i64 = -1;
+    for (const i of range(0, b.length)) { if (b[i] === 45u) { dash = i; break; } }
+    if (dash < 0) {
+        const ms2 = unsignedOf(b);
+        if (ms2 !== undefined) { return { ms: ms2, seq: seq0 }; } else { error(out, badId()); return undefined; }
+    }
+    const ms = unsignedOf(b.slice(0, dash)); const seq = unsignedOf(b.slice(dash + 1, b.length));
+    if (ms === undefined || seq === undefined) { error(out, badId()); return undefined; }
+    return { ms: ms, seq: seq };
+}
+/** A decimal without sign within i64 (stream IDs are u64 in Redis; VokDB keeps them in i64). */
+function unsignedOf(b: bytes): Option<i64> {
+    // Through the unsigned reader: 19 digits can pass i64::MAX, and a sum past it is a fault (R003), not none.
+    const v = uintOf(b);
+    if (v === undefined || v > 9223372036854775807u) { return undefined; }
+    return i64(v);
+}
+/** The ID after `id` (exclusive ranges); none at the maximum. */
+function after(id: Id): Option<Id> {
+    if (id.seq < ID_MAX_MS) { return { ms: id.ms, seq: id.seq + 1 }; }
+    if (id.ms < ID_MAX_MS) { return { ms: id.ms + 1, seq: 0 }; }
+    return undefined;
+}
+function before(id: Id): Option<Id> {
+    if (id.seq > 0) { return { ms: id.ms, seq: id.seq - 1 }; }
+    if (id.ms > 0) { return { ms: id.ms - 1, seq: ID_MAX_MS }; }
+    return undefined;
+}
+function idBulk(out: mut bytes, id: Id): void { bulkText(out, idText(id)); }
+function entryReply(out: mut bytes, e: XEntry): void {
+    array(out, 2);
+    idBulk(out, e.id);
+    array(out, e.fields.length);
+    for (const f of e.fields) { bulk(out, f); }
+}
+/** The ID of the stream's first (or last) live entry, 0-0 when it has none. */
+function edgeId(ks: mut Keyspace, slot: i64, last: bool): Id {
+    const found = ks.streamRange(slot, idZero(), idMax(), 1, last);
+    if (found.length === 0) { return idZero(); }
+    return found[0].id;
+}
+
+/** MAXLEN|MINID [=|~] threshold [LIMIT n] starting at `at`; `next` is past it, -1 after an error. */
+type Trim = { kind: i64; keep: i64; min: Id; approx: bool; limit: i64; next: i64; };
+function trimArg(a: Vec<bytes>, at: i64, out: mut bytes): Trim {
+    let t: Trim = { kind: 0, keep: 0, min: idZero(), approx: false, limit: 0, next: at };
+    if (at >= a.length) { return t; }
+    let kind: i64 = 0;
+    if (isWord(a[at], "maxlen")) { kind = 1; } else if (isWord(a[at], "minid")) { kind = 2; } else { return t; }
+    let i = at + 1;
+    if (i < a.length && a[i].length === 1 && (a[i][0] === 61u || a[i][0] === 126u)) {
+        t.approx = a[i][0] === 126u;
+        i += 1;
+    }
+    if (i >= a.length) { syntax(out); t.next = -1; return t; }
+    if (kind === 1) {
+        const n2 = intOf(a[i]);
+        if (n2 !== undefined) {
+            if (n2 < 0) { error(out, "ERR The MAXLEN argument must be >= 0."); t.next = -1; return t; }
+            t.keep = n2;
+        } else { notInt(out); t.next = -1; return t; }
+    } else {
+        const id = idArg(a[i], 0, out);
+        if (id !== undefined) { t.min = id; } else { t.next = -1; return t; }
+    }
+    i += 1;
+    if (i + 1 < a.length && isWord(a[i], "limit")) {
+        if (!t.approx) {
+            error(out, "ERR syntax error, LIMIT cannot be used without the special ~ option");
+            t.next = -1;
+            return t;
+        }
+        const n3 = intOf(a[i + 1]);
+        if (n3 !== undefined) {
+            if (n3 < 0) { error(out, "ERR The LIMIT argument must be >= 0."); t.next = -1; return t; }
+            t.limit = n3;
+        } else { notInt(out); t.next = -1; return t; }
+        i += 2;
+    }
+    t.kind = kind;
+    t.next = i;
+    return t;
+}
+function applyTrim(ks: mut Keyspace, slot: i64, t: Trim): i64 {
+    if (t.kind === 0) { return 0; }
+    return ks.streamTrim(slot, t.keep, t.min, t.kind === 2, t.limit);
+}
+
+/** The keys an XREAD/XREADGROUP waits on: those after STREAMS. */
+export function streamKeys(code: i64, a: Vec<bytes>): Vec<bytes> {
+    let keys: Vec<bytes> = [];
+    for (const i of range(1, a.length)) {
+        if (isWord(a[i], "streams")) {
+            const n = (a.length - i - 1) / 2;
+            for (const k of range(i + 1, i + 1 + n)) { keys.push(a[k]); }
+            break;
+        }
+    }
+    return keys;
+}
+/** BLOCK ms of XREAD/XREADGROUP (-1: not blocking, 0: forever). */
+export function streamBlock(a: Vec<bytes>): i64 {
+    for (const i of range(1, a.length - 1)) {
+        if (isWord(a[i], "streams")) { return -1; }
+        if (isWord(a[i], "block")) { return intOf(a[i + 1]) ?? -1; }
+    }
+    return -1;
+}
+/** XREAD with `$` waits for entries after the last ID at the time it blocked: the server parks
+ * this form, with `$` replaced by that ID. */
+export function resolveLast(ks: mut Keyspace, db: i64, a: Vec<bytes>): Vec<bytes> {
+    let args = a;
+    let s: i64 = -1;
+    for (const i of range(1, a.length)) { if (isWord(a[i], "streams")) { s = i; break; } }
+    if (s < 0) { return args; }
+    const n = (a.length - s - 1) / 2;
+    for (const k of range(0, n)) {
+        const at = s + 1 + n + k;
+        if (args[at].length === 1 && args[at][0] === 36u) {
+            let last = idZero();
+            const slot = ks.read(db, a[s + 1 + k], STREAM);
+            if (slot >= 0) { const lastBox = ks.streamBox(slot); last = ks.streams[lastBox].last; }
+            args[at] = utf8(idText(last));
+        }
+    }
+    return args;
+}
+
+export function runStreams(ks: mut Keyspace, code: i64, a: Vec<bytes>, c: Call, out: mut bytes): i64 {
+    const db = c.db;
+    if (code === XADD) { xadd(ks, a, c, out); return DONE; }
+    if (code === XREAD || code === XREADGROUP) { return xread(ks, code, a, c, out); }
+    if (code === XGROUP) { xgroup(ks, a, c, out); return DONE; }
+    if (code === XINFO) { xinfo(ks, a, c, out); return DONE; }
+    if (code === XSETID) {
+        const slot = ks.read(db, a[1], STREAM);
+        if (slot === -2) { wrongType(out); return DONE; }
+        if (slot < 0) { error(out, "ERR no such key"); return DONE; }
+        let id = idZero();
+        const x2 = idArg(a[2], 0, out);
+        if (x2 !== undefined) { id = x2; } else { return DONE; }
+        const box = ks.streamBox(slot);
+        let added: i64 = -1; let maxDel = idZero(); let hasMax = false;
+        let i: i64 = 3;
+        while (i + 1 < a.length) {
+            if (isWord(a[i], "entriesadded")) {
+                const n2 = intOf(a[i + 1]);
+                if (n2 !== undefined) {
+                    if (n2 < 0) { error(out, "ERR entries_added must be positive"); return DONE; }
+                    added = n2;
+                } else { notInt(out); return DONE; }
+            }
+            else if (isWord(a[i], "maxdeletedid")) {
+                const x3 = idArg(a[i + 1], 0, out);
+                if (x3 !== undefined) { maxDel = x3; hasMax = true; } else { return DONE; }
+            }
+            else { syntax(out); return DONE; }
+            i += 2;
+        }
+        if (i < a.length) { syntax(out); return DONE; }
+        const x = ks.streams[box];
+        if (x.size() > 0 && idLess(id, edgeId(ks, slot, true))) {
+            error(out, "ERR The ID specified in XSETID is smaller than the target stream top item");
+            return DONE;
+        }
+        if (added >= 0 && added < x.size()) {
+            error(out, "ERR The entries_added specified in XSETID is smaller than the target stream length");
+            return DONE;
+        }
+        if (hasMax && idLess(id, maxDel)) {
+            error(out, "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id");
+            return DONE;
+        }
+        ks.streams[box].last = id;
+        if (added >= 0) { ks.streams[box].added = added; }
+        if (hasMax) { ks.streams[box].maxDeleted = maxDel; }
+        ks.touch(db, a[1]);
+        ok(out);
+        return DONE;
+    }
+    const slot = ks.read(db, a[1], STREAM);
+    if (slot === -2) { wrongType(out); return DONE; }
+    let box: i64 = -1;
+    if (slot >= 0 && (code === XACK || code === XPENDING || code === XCLAIM || code === XAUTOCLAIM)) {
+        box = ks.streamGroups(slot);
+    }
+    else if (slot >= 0) { box = ks.streamBox(slot); }
+    if (code === XLEN) { if (box < 0) { integer(out, 0); } else { integer(out, ks.streams[box].size()); } return DONE; }
+    if (code === XRANGE || code === XREVRANGE) {
+        const rev = code === XREVRANGE;
+        let lo = a[2]; let hi = a[3];
+        if (rev) { lo = a[3]; hi = a[2]; }
+        let start = idZero(); let end = idMax();
+        const x4 = rangeBound(lo, 0, true, out);
+        if (x4 !== undefined) { start = x4; } else { return DONE; }
+        const x5 = rangeBound(hi, ID_MAX_MS, false, out);
+        if (x5 !== undefined) { end = x5; } else { return DONE; }
+        let count: i64 = 0;
+        if (a.length === 6 && isWord(a[4], "count")) {
+            const n3 = intArg(a[5], out);
+            if (n3 !== undefined) { count = n3; } else { return DONE; }
+            if (count <= 0) { array(out, 0); return DONE; }
+        }
+        else if (a.length !== 4) { syntax(out); return DONE; }
+        if (box < 0) { array(out, 0); return DONE; }
+        const found = ks.streamRange(slot, start, end, count, rev);
+        array(out, found.length);
+        for (const entry of found) { entryReply(out, entry); }
+        return DONE;
+    }
+    if (code === XDEL) {
+        let ids: Vec<Id> = [];
+        for (const i of range(2, a.length)) {
+            const x6 = idArg(a[i], 0, out);
+            if (x6 !== undefined) { ids.push(x6); } else { return DONE; }
+        }
+        if (box < 0) { integer(out, 0); return DONE; }
+        let n: i64 = 0;
+        for (const id of ids) { if (ks.streamRemove(slot, id)) { n += 1; } }
+        if (n > 0) { ks.touch(db, a[1]); } else {}
+        integer(out, n);
+        return DONE;
+    }
+    if (code === XTRIM) {
+        const t = trimArg(a, 2, out);
+        if (t.next < 0) { return DONE; }
+        if (t.kind === 0 || t.next !== a.length) { syntax(out); return DONE; }
+        if (box < 0) { integer(out, 0); return DONE; }
+        const n = applyTrim(ks, slot, t);
+        if (n > 0) { ks.touch(db, a[1]); } else {}
+        integer(out, n);
+        return DONE;
+    }
+    if (code === XACK) {
+        let ids: Vec<Id> = [];
+        for (const i of range(3, a.length)) {
+            const x7 = idArg(a[i], 0, out);
+            if (x7 !== undefined) { ids.push(x7); } else { return DONE; }
+        }
+        if (box < 0) { integer(out, 0); return DONE; }
+        const g = ks.streams[box].group(a[2]);
+        if (g < 0) { integer(out, 0); return DONE; }
+        let n: i64 = 0;
+        for (const id of ids) { if (ks.streams[box].groups[g].pending.delete(idKey(id))) { n += 1; } }
+        if (n === 0) {}
+        integer(out, n);
+        return DONE;
+    }
+    if (code === XPENDING) { xpending(ks, a, box, c, out); return DONE; }
+    if (code === XCLAIM || code === XAUTOCLAIM) { xclaim(ks, code, a, slot, box, c, out); return DONE; }
+    error(out, "ERR unknown command");
+    return DONE;
+}
+/** XRANGE bounds: "(" makes them exclusive; a bare ms takes seq 0 at the start and max at the end. */
+function rangeBound(b: bytes, seq0: i64, start: bool, out: mut bytes): Option<Id> {
+    if (b.length > 1 && b[0] === 40u) {
+        const id = idArg(b.slice(1, b.length), seq0, out);
+        if (id !== undefined) {
+            let next = after(id);
+            if (!start) { next = before(id); }
+            const x = next;
+            if (x !== undefined) {
+                return x;
+            } else {
+                error(out, "ERR invalid start ID for the interval");
+                return undefined;
+            }
+        } else { return undefined; }
+    }
+    return idArg(b, seq0, out);
+}
+
+function xadd(ks: mut Keyspace, a: Vec<bytes>, c: Call, out: mut bytes): void {
+    const db = c.db;
+    let i: i64 = 2;
+    let nomk = false;
+    let t: Trim = { kind: 0, keep: 0, min: idZero(), approx: false, limit: 0, next: 0 };
+    while (i < a.length) {
+        if (isWord(a[i], "nomkstream")) { nomk = true; i += 1; continue; }
+        if (isWord(a[i], "maxlen") || isWord(a[i], "minid")) {
+            t = trimArg(a, i, out);
+            if (t.next < 0) { return; }
+            i = t.next;
+            continue;
+        }
+        break;
+    }
+    if (i >= a.length || (a.length - i - 1) < 2 || (a.length - i - 1) % 2 !== 0) {
+        error(out, "ERR wrong number of arguments for 'xadd' command");
+        return;
+    }
+    const idAt = i;
+    const found = ks.read(db, a[1], STREAM);
+    if (found === -2) { wrongType(out); return; }
+    if (found < 0 && nomk) { nil(out, c.resp); return; }
+    let last = idZero();
+    if (found >= 0) { const lastBox = ks.streamBox(found); last = ks.streams[lastBox].last; }
+    let id = idZero();
+    const w = a[idAt];
+    if (w.length === 1 && w[0] === 42u) {
+        let ms = ks.now;
+        if (ms < last.ms) { ms = last.ms; }
+        if (ms === last.ms) {
+            if (last.seq === ID_MAX_MS) {
+                if (ms === ID_MAX_MS) {
+                    error(out, "ERR The stream has exhausted the last possible ID, unable to add more items");
+                    return;
+                }
+                ms += 1;
+                id = { ms: ms, seq: 0 };
+            }
+            else { id = { ms: ms, seq: last.seq + 1 }; }
+        } else { id = { ms: ms, seq: 0 }; }
+    } else if (w.length > 2 && w[w.length - 1] === 42u && w[w.length - 2] === 45u) {
+        const ms2 = unsignedOf(w.slice(0, w.length - 2));
+        if (ms2 !== undefined) {
+            if (ms2 < last.ms) {
+                error(out, "ERR The ID specified in XADD is equal or smaller than the target stream top item");
+                return;
+            }
+            if (ms2 === last.ms) {
+                if (last.seq === ID_MAX_MS) {
+                    error(out, "ERR The ID specified in XADD is equal or smaller than the target stream top item");
+                    return;
+                }
+                id = { ms: ms2, seq: last.seq + 1 };
+            }
+            else { id = { ms: ms2, seq: 0 }; }
+        } else { error(out, badId()); return; }
+    } else {
+        const x = idArg(w, 0, out);
+        if (x !== undefined) { id = x; } else { return; }
+        if (idSame(id, idZero())) { error(out, "ERR The ID specified in XADD must be greater than 0-0"); return; }
+        if (!idLess(last, id)) {
+            error(out, "ERR The ID specified in XADD is equal or smaller than the target stream top item");
+            return;
+        }
+    }
+    const slot = ks.write(db, a[1], STREAM);
+    ks.streamAppend(slot, id, a.slice(idAt + 1, a.length));
+    applyTrim(ks, slot, t);
+    ks.touch(db, a[1]);
+    idBulk(out, id);
+}
+
+function xread(ks: mut Keyspace, code: i64, a: Vec<bytes>, c: Call, out: mut bytes): i64 {
+    const db = c.db;
+    const grouped = code === XREADGROUP;
+    let group = b""; let consumer = b"";
+    let count: i64 = 0; let block: i64 = -1; let noack = false;
+    let i: i64 = 1;
+    let s: i64 = -1;
+    while (i < a.length) {
+        if (isWord(a[i], "streams")) { s = i; break; }
+        if (grouped && isWord(a[i], "group") && i + 2 < a.length) {
+            group = a[i + 1];
+            consumer = a[i + 2];
+            i += 3;
+            continue;
+        }
+        if (isWord(a[i], "count") && i + 1 < a.length) {
+            const n2 = intArg(a[i + 1], out);
+            if (n2 !== undefined) { count = n2; if (count < 0) { count = 0; } } else { return DONE; }
+            i += 2;
+            continue;
+        }
+        if (isWord(a[i], "block") && i + 1 < a.length) {
+            const n3 = intOf(a[i + 1]);
+            if (n3 !== undefined) {
+                if (n3 < 0) { error(out, "ERR timeout is negative"); return DONE; }
+                block = n3;
+            } else {
+                error(out, "ERR timeout is not an integer or out of range");
+                return DONE;
+            }
+            i += 2; continue;
+        }
+        if (grouped && isWord(a[i], "noack")) { noack = true; i += 1; continue; }
+        syntax(out);
+        return DONE;
+    }
+    if (grouped && group.length === 0) { error(out, "ERR Missing GROUP option for XREADGROUP"); return DONE; }
+    if (s < 0 || (a.length - s - 1) === 0 || (a.length - s - 1) % 2 !== 0) {
+        error(
+            out,
+            `ERR Unbalanced '${lowerBytes(a[0])}` + "' list of streams: for each stream key an ID or '$' must be specified."
+        );
+        return DONE;
+    }
+    const n = (a.length - s - 1) / 2;
+    // Resolve every key and ID first: an error replies before anything is delivered.
+    let slots: Vec<i64> = [];
+    let boxes: Vec<i64> = [];
+    let groups: Vec<i64> = [];
+    let starts: Vec<Id> = [];
+    let fresh: Vec<bool> = [];
+    for (const k of range(0, n)) {
+        const key = a[s + 1 + k]; const w = a[s + 1 + n + k];
+        const slot = ks.read(db, key, STREAM);
+        if (slot === -2) { wrongType(out); return DONE; }
+        let box: i64 = -1;
+        if (slot >= 0 && grouped) {
+            box = ks.streamGroups(slot);
+        } else if (slot >= 0) {
+            box = ks.streamBox(slot);
+        }
+        let g: i64 = -1;
+        if (grouped) {
+            if (box >= 0) { g = ks.streams[box].group(group); }
+            if (g < 0) {
+                error(
+                    out,
+                    `NOGROUP No such key '${textOf(key)}' or consumer group '${textOf(group)}' in XREADGROUP with GROUP option`
+                );
+                return DONE;
+            }
+        }
+        let start = idZero(); let isNew = false;
+        if (grouped && w.length === 1 && w[0] === 62u) { isNew = true; start = ks.streams[box].groups[g].last; }
+        else if (!grouped && w.length === 1 && w[0] === 36u) {
+            if (box >= 0) { start = ks.streams[box].last; }
+            isNew = true;
+        }
+        else if (!grouped && w.length === 1 && w[0] === 43u) {
+            // "+": the last entry itself.
+            if (box >= 0 && ks.streams[box].size() > 0) {
+                start = before(edgeId(ks, slot, true)) ?? start;
+            }
+            else if (box >= 0) { start = ks.streams[box].last; }
+        }
+        else {
+            const x2 = idArg(w, 0, out);
+            if (x2 !== undefined) { start = x2; } else { return DONE; }
+        }
+        slots.push(slot); boxes.push(box); groups.push(g); starts.push(start); fresh.push(isNew);
+    }
+    let replies: i64 = 0;
+    let body = b"";
+    for (const k of range(0, n)) {
+        const key = a[s + 1 + k];
+        const box = boxes[k];
+        if (box < 0) { continue; }
+        if (grouped && !fresh[k]) {
+            // History: this consumer's pending entries after the ID (deleted ones as nil).
+            const g = groups[k];
+            let found: Vec<Pending> = [];
+            for (const p of pendingSorted(ks.streams[box].groups[g])) {
+                if (p.consumer === consumer && idLess(starts[k], p.id)) {
+                    found.push(p);
+                    if (count > 0 && found.length >= count) { break; }
+                }
+            }
+            array(body, 2); bulk(body, key); array(body, found.length);
+            for (const p of found) {
+                const entry2 = ks.streamEntry(slots[k], p.id);
+                if (entry2 !== undefined) {
+                    entryReply(body, entry2);
+                } else {
+                    array(body, 2);
+                    idBulk(body, p.id);
+                    nilArray(body, c.resp);
+                }
+            }
+            replies += 1;
+            continue;
+        }
+        let from = idZero();
+        const x3 = after(starts[k]);
+        if (x3 !== undefined) { from = x3; } else { continue; }
+        const found = ks.streamRange(slots[k], from, idMax(), count, false);
+        if (found.length === 0) { continue; }
+        if (grouped) {
+            const g = groups[k];
+            const lastId = found[found.length - 1].id;
+            ks.streams[box].groups[g].last = lastId;
+            ks.streams[box].groups[g].read += found.length;
+            const cs: Consumer = { seen: ks.now, active: ks.now };
+            ks.streams[box].groups[g].consumers.set(consumer, cs);
+            for (const entry of found) {
+                if (!noack) {
+                    const p: Pending = { id: entry.id, consumer: consumer, time: ks.now, count: 1 };
+                    ks.streams[box].groups[g].pending.set(idKey(entry.id), p);
+                }
+            }
+            ks.touch(db, key);
+        }
+        array(body, 2); bulk(body, key); array(body, found.length);
+        for (const entry of found) { entryReply(body, entry); }
+        replies += 1;
+    }
+    if (replies === 0) {
+        if (grouped) {
+            // A consumer that read nothing still exists (as XREADGROUP creates it).
+            for (const k of range(0, n)) {
+                if (boxes[k] >= 0 && !ks.streams[boxes[k]].groups[groups[k]].consumers.has(consumer)) {
+                    const cs: Consumer = { seen: ks.now, active: -1 };
+                    ks.streams[boxes[k]].groups[groups[k]].consumers.set(consumer, cs);
+
+                }
+            }
+        }
+        if (block >= 0 && c.mayBlock) { return BLOCKED; }
+        nilArray(out, c.resp);
+        return DONE;
+    }
+    if (c.resp >= 3) {
+        // RESP3: a map of stream name to entries; the body holds [key, entries] pairs.
+        map(out, replies, 3);
+        out += stripPairs(body, replies);
+        return DONE;
+    }
+    array(out, replies);
+    out += body;
+    return DONE;
+}
+/** Turns `n` encoded two-element arrays into their flat elements (for a RESP3 map). */
+function stripPairs(body: bytes, n: i64): bytes {
+    let res = b"";
+    let at: i64 = 0;
+    for (const k of range(0, n)) {
+        // Each pair starts with "*2\r\n".
+        at += 4;
+        const end = valueEnd(body, valueEnd(body, at));
+        res = res + body.slice(at, end);
+        at = end;
+    }
+    return res;
+}
+
+function xgroup(ks: mut Keyspace, a: Vec<bytes>, c: Call, out: mut bytes): void {
+    const db = c.db;
+    const sub = lowerBytes(a[1]);
+    if (sub === utf8("help")) {
+        array(out, 1);
+        simple(out, "XGROUP <subcommand>: CREATE, SETID, DESTROY, CREATECONSUMER, DELCONSUMER");
+        return;
+    }
+    if (a.length < 4) { error(out, `ERR wrong number of arguments for 'xgroup|${sub}' command`); return; }
+    const key = a[2]; const group = a[3];
+    let mk = false;
+    if (sub === utf8("create")) { for (const i of range(5, a.length)) { if (isWord(a[i], "mkstream")) { mk = true; } } }
+    let slot = ks.read(db, key, STREAM);
+    if (slot === -2) { wrongType(out); return; }
+    if (slot < 0) {
+        if (!mk) {
+            error(
+                out,
+                "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."
+            );
+            return;
+        }
+        slot = ks.write(db, key, STREAM);
+    }
+    const box = ks.streamGroups(slot);
+    const g = ks.streams[box].group(group);
+    if (sub === utf8("create") || sub === utf8("setid")) {
+        if (a.length < 5) { syntax(out); return; }
+        let last = idZero();
+        if (a[4].length === 1 && a[4][0] === 36u) { last = ks.streams[box].last; }
+        else {
+            const x2 = idArg(a[4], 0, out);
+            if (x2 !== undefined) { last = x2; } else { return; }
+        }
+        let read: i64 = -1;
+        let i: i64 = 5;
+        while (i < a.length) {
+            if (isWord(a[i], "mkstream") && sub === utf8("create")) { i += 1; continue; }
+            if (isWord(a[i], "entriesread") && i + 1 < a.length) {
+                const n2 = intOf(a[i + 1]);
+                if (n2 !== undefined) {
+                    if (n2 < -1) { error(out, "ERR value for ENTRIESREAD must be positive or -1"); return; }
+                    read = n2;
+                } else { notInt(out); return; }
+                i += 2;
+                continue;
+            }
+            syntax(out);
+            return;
+        }
+        if (read < 0 && a[4].length === 1 && a[4][0] === 36u) { read = ks.streams[box].added; }
+        if (read < 0) { read = 0; }
+        if (sub === utf8("create")) {
+            if (g >= 0) { error(out, "BUSYGROUP Consumer Group name already exists"); return; }
+            ks.streams[box].groups.push(new Group(group, last, read));
+            // `$` is the last ID now; the log keeps it explicit.
+
+        } else {
+            if (g < 0) {
+                error(out, `NOGROUP No such key '${textOf(key)}' or consumer group '${textOf(group)}'`);
+                return;
+            }
+            ks.streams[box].groups[g].last = last;
+            ks.streams[box].groups[g].read = read;
+
+        }
+        ks.touch(db, key);
+        ok(out);
+        return;
+    }
+    if (sub === utf8("destroy")) {
+        if (g < 0) { integer(out, 0); return; }
+        let kept: Vec<Group> = [];
+        for (const x of ks.streams[box].groups) { if (x.name !== group) { kept.push(x); } }
+        ks.streams[box].groups = kept;
+        ks.touch(db, key);
+        integer(out, 1);
+        return;
+    }
+    if (a.length < 5) { error(out, `ERR wrong number of arguments for 'xgroup|${sub}' command`); return; }
+    if (g < 0) {
+        error(out, `NOGROUP No such consumer group '${textOf(group)}' for key name '${textOf(key)}'`);
+        return;
+    }
+    const consumer = a[4];
+    if (sub === utf8("createconsumer")) {
+        if (ks.streams[box].groups[g].consumers.has(consumer)) { integer(out, 0); return; }
+        const cs: Consumer = { seen: ks.now, active: -1 };
+        ks.streams[box].groups[g].consumers.set(consumer, cs);
+        integer(out, 1);
+        return;
+    }
+    if (sub === utf8("delconsumer")) {
+        if (!ks.streams[box].groups[g].consumers.has(consumer)) { integer(out, 0); return; }
+        let n: i64 = 0;
+        for (const p of ks.streams[box].groups[g].pending.values()) {
+            if (p.consumer === consumer) { ks.streams[box].groups[g].pending.delete(idKey(p.id)); n += 1; }
+        }
+        ks.streams[box].groups[g].consumers.delete(consumer);
+        integer(out, n);
+        return;
+    }
+    error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try XGROUP HELP.`);
+}
+
+function xpending(ks: mut Keyspace, a: Vec<bytes>, box: i64, c: Call, out: mut bytes): void {
+    const db = c.db;
+    let g: i64 = -1;
+    if (box >= 0) { g = ks.streams[box].group(a[2]); }
+    if (g < 0) { error(out, `NOGROUP No such key '${textOf(a[1])}' or consumer group '${textOf(a[2])}'`); return; }
+    const all = pendingSorted(ks.streams[box].groups[g]);
+    if (a.length === 3) {
+        array(out, 4);
+        integer(out, all.length);
+        if (all.length === 0) { nil(out, c.resp); nil(out, c.resp); nilArray(out, c.resp); return; }
+        idBulk(out, all[0].id);
+        idBulk(out, all[all.length - 1].id);
+        let names: Vec<bytes> = []; let counts = new Map<bytes, i64>();
+        for (const p of all) {
+            const n2 = counts.get(p.consumer);
+            if (n2 !== undefined) {
+                counts.set(p.consumer, n2 + 1);
+            } else {
+                counts.set(p.consumer, 1);
+                names.push(p.consumer);
+            }
+        }
+        array(out, names.length);
+        for (const n of names) { array(out, 2); bulk(out, n); bulkText(out, `${counts.get(n)!}`); }
+        return;
+    }
+    let i: i64 = 3;
+    let idle: i64 = -1;
+    if (isWord(a[i], "idle")) {
+        if (i + 1 >= a.length) { syntax(out); return; }
+        const n3 = intArg(a[i + 1], out);
+        if (n3 !== undefined) { idle = n3; } else { return; }
+        i += 2;
+    }
+    if (i + 3 > a.length || i + 4 < a.length) { syntax(out); return; }
+    let start = idZero(); let end = idMax(); let count: i64 = 0;
+    const x2 = rangeBound(a[i], 0, true, out);
+    if (x2 !== undefined) { start = x2; } else { return; }
+    const x3 = rangeBound(a[i + 1], ID_MAX_MS, false, out);
+    if (x3 !== undefined) { end = x3; } else { return; }
+    const n4 = intArg(a[i + 2], out);
+    if (n4 !== undefined) { count = n4; } else { return; }
+    let only = b""; let filter = false;
+    if (i + 3 < a.length) { only = a[i + 3]; filter = true; }
+    let found: Vec<Pending> = [];
+    if (count > 0) {
+        for (const p of all) {
+            if (idLess(p.id, start) || idLess(end, p.id)) { continue; }
+            if (filter && p.consumer !== only) { continue; }
+            if (idle >= 0 && ks.now - p.time < idle) { continue; }
+            found.push(p);
+            if (found.length >= count) { break; }
+        }
+    }
+    array(out, found.length);
+    for (const p of found) {
+        array(out, 4);
+        idBulk(out, p.id);
+        bulk(out, p.consumer);
+        integer(out, ks.now - p.time);
+        integer(out, p.count);
+    }
+}
+
+/** XCLAIM key group consumer min-idle id... [IDLE ms] [TIME ms] [RETRYCOUNT n] [FORCE] [JUSTID] [LASTID id]
+ *  XAUTOCLAIM key group consumer min-idle start [COUNT n] [JUSTID] */
+function xclaim(
+    ks: mut Keyspace, code: i64, a: Vec<bytes>, slot: i64, box: i64, c: Call, out: mut bytes
+): void {
+    const db = c.db;
+    if (a.length < 6) { error(out, `ERR wrong number of arguments for '${lowerBytes(a[0])}' command`); return; }
+    let minIdle: i64 = 0;
+    const n2 = intArg(a[4], out);
+    if (n2 !== undefined) { minIdle = n2; } else { return; }
+    if (minIdle < 0) { minIdle = 0; }
+    let g: i64 = -1;
+    if (box >= 0) { g = ks.streams[box].group(a[2]); }
+    if (g < 0) { error(out, `NOGROUP No such key '${textOf(a[1])}' or consumer group '${textOf(a[2])}'`); return; }
+    const consumer = a[3];
+    let justId = false;
+    let ids: Vec<Id> = [];
+    let deliveredAt = ks.now; let retry: i64 = -1; let force = false; let lastId = idZero(); let hasLast = false;
+    let autoCount: i64 = 100; let cursor = idZero();
+    if (code === XAUTOCLAIM) {
+        const x2 = rangeBound(a[5], 0, true, out);
+        if (x2 !== undefined) { cursor = x2; } else { return; }
+        let i: i64 = 6;
+        while (i < a.length) {
+            if (isWord(a[i], "count") && i + 1 < a.length) {
+                const n3 = intOf(a[i + 1]);
+                if (n3 !== undefined) {
+                    if (n3 < 1 || n3 > 1073741824) { error(out, "ERR COUNT must be > 0"); return; }
+                    autoCount = n3;
+                } else { notInt(out); return; }
+                i += 2; continue;
+            }
+            if (isWord(a[i], "justid")) { justId = true; i += 1; continue; }
+            syntax(out);
+            return;
+        }
+    } else {
+        let i: i64 = 5;
+        let scratch = b"";
+        while (i < a.length) {
+            const x3 = idArg(a[i], 0, scratch);
+            if (x3 !== undefined) { ids.push(x3); i += 1; continue; }
+            break;
+        }
+        while (i < a.length) {
+            if (isWord(a[i], "idle") && i + 1 < a.length) {
+                const n4 = intArg(a[i + 1], out);
+                if (n4 !== undefined) { deliveredAt = ks.now - n4; } else { return; }
+                i += 2;
+                continue;
+            }
+            if (isWord(a[i], "time") && i + 1 < a.length) {
+                const n5 = intArg(a[i + 1], out);
+                if (n5 !== undefined) { deliveredAt = n5; } else { return; }
+                i += 2;
+                continue;
+            }
+            if (isWord(a[i], "retrycount") && i + 1 < a.length) {
+                const n6 = intArg(a[i + 1], out);
+                if (n6 !== undefined) { retry = n6; } else { return; }
+                i += 2;
+                continue;
+            }
+            if (isWord(a[i], "force")) { force = true; i += 1; continue; }
+            if (isWord(a[i], "justid")) { justId = true; i += 1; continue; }
+            if (isWord(a[i], "lastid") && i + 1 < a.length) {
+                const x4 = idArg(a[i + 1], 0, out);
+                if (x4 !== undefined) { lastId = x4; hasLast = true; } else { return; }
+                i += 2;
+                continue;
+            }
+            error(out, `ERR Unrecognized XCLAIM option '${textOf(a[i])}'`);
+            return;
+        }
+        if (ids.length === 0) { error(out, badId()); return; }
+    }
+    if (hasLast && idLess(ks.streams[box].groups[g].last, lastId)) { ks.streams[box].groups[g].last = lastId; }
+    let claimed: Vec<Id> = []; let gone: Vec<Id> = [];
+    let next = idZero();
+    if (code === XAUTOCLAIM) {
+        let scanned: i64 = 0;
+        for (const p of pendingSorted(ks.streams[box].groups[g])) {
+            if (idLess(p.id, cursor)) { continue; }
+            if (scanned >= autoCount * 10 || claimed.length >= autoCount) { next = p.id; break; }
+            scanned += 1;
+            if (ks.now - p.time < minIdle) { continue; }
+            if (ks.streamEntry(slot, p.id) === undefined) { gone.push(p.id); continue; }
+            claimed.push(p.id);
+        }
+    } else {
+        for (const id of ids) {
+            const pk = idKey(id);
+            const p = ks.streams[box].groups[g].pending.get(pk);
+            const live = ks.streamEntry(slot, id) !== undefined;
+            if (p === undefined) {
+                if (!force || !live) { continue; }
+            } else {
+                if (!live) { gone.push(id); continue; }
+                if (minIdle > 0 && ks.now - p.time < minIdle) { continue; }
+            }
+            claimed.push(id);
+        }
+    }
+    for (const id of gone) { ks.streams[box].groups[g].pending.delete(idKey(id)); }
+    let n: i64 = 0;
+    for (const id of claimed) {
+        const pk = idKey(id);
+        let count: i64 = 1;
+        const p2 = ks.streams[box].groups[g].pending.get(pk);
+        if (p2 !== undefined) { count = p2.count; if (!justId) { count += 1; } }
+        if (retry >= 0) { count = retry; }
+        const p: Pending = { id: id, consumer: consumer, time: deliveredAt, count: count };
+        ks.streams[box].groups[g].pending.set(pk, p);
+        n += 1;
+    }
+    const cs: Consumer = { seen: ks.now, active: ks.now };
+    ks.streams[box].groups[g].consumers.set(consumer, cs);
+    ks.touch(db, a[1]);
+    if (code === XAUTOCLAIM) {
+        array(out, 3);
+        idBulk(out, next);
+        array(out, claimed.length);
+        for (const id of claimed) {
+            if (justId) { idBulk(out, id); } else { entryReply(out, ks.streamEntry(slot, id)!); }
+        }
+        array(out, gone.length);
+        for (const id of gone) { idBulk(out, id); }
+        return;
+    }
+    array(out, claimed.length);
+    for (const id of claimed) {
+        if (justId) { idBulk(out, id); } else { entryReply(out, ks.streamEntry(slot, id)!); }
+    }
+}
+
+function xinfo(ks: mut Keyspace, a: Vec<bytes>, c: Call, out: mut bytes): void {
+    const db = c.db;
+    const sub = lowerBytes(a[1]);
+    if (sub === utf8("help")) { array(out, 1); simple(out, "XINFO <subcommand>: CONSUMERS, GROUPS, STREAM"); return; }
+    if (a.length < 3) { error(out, `ERR wrong number of arguments for 'xinfo|${sub}' command`); return; }
+    const slot = ks.read(db, a[2], STREAM);
+    if (slot === -2) { wrongType(out); return; }
+    if (slot < 0) { error(out, "ERR no such key"); return; }
+    const xbox = ks.streamGroups(slot); const x = ks.streams[xbox];
+    if (sub === utf8("stream")) {
+        const full = a.length > 3 && isWord(a[3], "full");
+        map(out, 10, c.resp);
+        bulkText(out, "length"); integer(out, x.size());
+        bulkText(out, "radix-tree-keys"); integer(out, (x.size() + 99) / 100);
+        bulkText(out, "radix-tree-nodes"); integer(out, (x.size() + 99) / 100 + 1);
+        bulkText(out, "last-generated-id"); idBulk(out, x.last);
+        bulkText(out, "max-deleted-entry-id"); idBulk(out, x.maxDeleted);
+        bulkText(out, "entries-added"); integer(out, x.added);
+        bulkText(out, "recorded-first-entry-id"); idBulk(out, edgeId(ks, slot, false));
+        if (full) {
+            const entries = ks.streamRange(slot, idZero(), idMax(), 0, false);
+            bulkText(out, "entries");
+            array(out, entries.length);
+            for (const entry of entries) { entryReply(out, entry); }
+            bulkText(out, "groups"); array(out, x.groups.length);
+            for (const g of x.groups) {
+                const pend = pendingSorted(g);
+                map(out, 6, c.resp);
+                bulkText(out, "name"); bulk(out, g.name);
+                bulkText(out, "last-delivered-id"); idBulk(out, g.last);
+                bulkText(out, "entries-read"); integer(out, g.read);
+                bulkText(out, "lag"); integer(out, lag(x, g));
+                bulkText(out, "pel-count"); integer(out, pend.length);
+                bulkText(out, "consumers"); array(out, g.consumers.size());
+                for (const name of g.consumers.keys()) {
+                    const cs = g.consumers.get(name)!;
+                    let mine: i64 = 0; for (const p of pend) { if (p.consumer === name) { mine += 1; } }
+                    map(out, 4, c.resp);
+                    bulkText(out, "name"); bulk(out, name);
+                    bulkText(out, "seen-time"); integer(out, cs.seen);
+                    bulkText(out, "active-time"); integer(out, cs.active);
+                    bulkText(out, "pel-count"); integer(out, mine);
+                }
+            }
+            bulkText(out, "first-entry"); nil(out, c.resp);
+            return;
+        }
+        bulkText(out, "groups"); integer(out, x.groups.length);
+        bulkText(out, "first-entry");
+        const firsts = ks.streamRange(slot, idZero(), idMax(), 1, false);
+        if (firsts.length === 0) { nil(out, c.resp); } else { entryReply(out, firsts[0]); }
+        bulkText(out, "last-entry");
+        const lasts = ks.streamRange(slot, idZero(), idMax(), 1, true);
+        if (lasts.length === 0) { nil(out, c.resp); } else { entryReply(out, lasts[0]); }
+        return;
+    }
+    if (sub === utf8("groups")) {
+        array(out, x.groups.length);
+        for (const g of x.groups) {
+            map(out, 6, c.resp);
+            bulkText(out, "name"); bulk(out, g.name);
+            bulkText(out, "consumers"); integer(out, g.consumers.size());
+            bulkText(out, "pending"); integer(out, g.pending.size());
+            bulkText(out, "last-delivered-id"); idBulk(out, g.last);
+            bulkText(out, "entries-read"); integer(out, g.read);
+            bulkText(out, "lag"); integer(out, lag(x, g));
+        }
+        return;
+    }
+    if (sub === utf8("consumers")) {
+        if (a.length < 4) { error(out, "ERR wrong number of arguments for 'xinfo|consumers' command"); return; }
+        const gi = x.group(a[3]);
+        if (gi < 0) {
+            error(out, `NOGROUP No such consumer group '${textOf(a[3])}' for key name '${textOf(a[2])}'`);
+            return;
+        }
+        const g = x.groups[gi];
+        array(out, g.consumers.size());
+        for (const name of g.consumers.keys()) {
+            const cs = g.consumers.get(name)!;
+            let mine: i64 = 0; for (const p of g.pending.values()) { if (p.consumer === name) { mine += 1; } }
+            map(out, 4, c.resp);
+            bulkText(out, "name"); bulk(out, name);
+            bulkText(out, "pending"); integer(out, mine);
+            bulkText(out, "idle"); integer(out, ks.now - cs.seen);
+            bulkText(out, "inactive");
+            if (cs.active < 0) { integer(out, -1); } else { integer(out, ks.now - cs.active); }
+        }
+        return;
+    }
+    error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try XINFO HELP.`);
+}
+/** Entries added after the group's position (Redis's lag), 0 when caught up. */
+function lag(x: XStream, g: Group): i64 {
+    if (!idLess(g.last, x.last)) { return 0; }
+    const n = x.added - g.read;
+    if (n < 0) { return 0; }
+    return n;
+}

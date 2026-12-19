@@ -1,0 +1,392 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/store: the one keeper of the files that the models of a machine make once and take again (the folders of
+// @vok/ai/parts/cache: staged weights, the KV pages and starts of chats, a text encoder's answers and its picture
+// starts, motion takes). They share one budget, $VOK_AI_GB, and one rule for what goes when it is full:
+// the file whose bytes are worth least, by the time since it was taken, whether it was ever taken again, and what it
+// costs to make it again. Before, each kind had a budget and an order of its own (or none): KV files that no chat
+// took again pushed out the ones that came back, and nothing saw the disk's total (2026-11-28).
+// The files are counted on a thread of its own, once a 32nd of the budget was written: a count on the thread that
+// steps requests listed 49,000 pages twice a second.
+import {parseI64} from "vok/text";
+import {locked} from "@vok/hw/gpu";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import * as Math from "vok/math";
+import * as Cache from "./cache.vok";
+
+/** A kind of kept file: its folder in the machine's cache; the seconds it takes to make a gigabyte of it again (a
+ * staged weight is read from its model's file, a KV page is a prompt read again, an answer is an encode); the days a
+ * file that nothing took stays; `nested`: its files are in folders of the folder (one a model: its starts, with the
+ * files written once in `pages` and those taken again in `taken`); `mapped`: a process may map its files, and a
+ * mapped file stays. */
+export type Kind = { folder: string; cost: i64; days: i64; nested: bool; mapped: bool; };
+export const WEIGHTS: Kind = { folder: "weights", cost: 2, days: 1, nested: false, mapped: true };
+export const KV: Kind = { folder: "kv", cost: 20, days: 7, nested: true, mapped: false };
+export const STARTS: Kind = { folder: "starts", cost: 20, days: 30, nested: false, mapped: false };
+export const TEXT: Kind = { folder: "text", cost: 2000, days: 30, nested: false, mapped: false };
+/** Motion takes made before (@vok/ai/tasks/motion): seconds of a model's work each. */
+export const TAKES: Kind = { folder: "takes", cost: 2000, days: 30, nested: false, mapped: false };
+const KINDS: Vec<Kind> = [WEIGHTS, KV, STARTS, TEXT, TAKES];
+/** A file written once and never taken again counts the time since as this many times as long. */
+const ONCE: i64 = 4;
+/** The gigabytes all kinds may hold together where $VOK_AI_GB is not set. */
+const STORE_GB: i64 = 64;
+
+/** The bytes the machine's kept files may hold together. */
+export function budget(): i64 {
+    const n = parseI64(sys.environment("VOK_AI_GB") ?? "").valueOr(STORE_GB);
+    return (n > 0 ? n : STORE_GB) << 30;
+}
+/** The folder of kind k, made; "" where it cannot be made. */
+export function folder(k: Kind): string { return Cache.folder(k.folder); }
+/** Marks the file `path` as taken now. */
+export function take(path: string): void {
+    const now = sys.time() * 1000000;
+    try { sys.setTimes(path, now, now, true); } catch {}
+}
+/** Whether a nested kind's folder `at` holds the file `name` (in `pages` or `taken`); it is not taken by this. */
+export function has(at: string, name: string): bool {
+    return sys.exists(`${at}/taken/${name}`) || sys.exists(`${at}/pages/${name}`);
+}
+/** The file `name` of a nested kind's folder `at`, taken now, or "" where there is none: one written once (in `pages`)
+ * moves to `taken`, whose files outlive the others ONCE to 1. */
+export function again(at: string, name: string): string {
+    const kept = `${at}/taken/${name}`;
+    if (!sys.exists(kept)) {
+        const once = `${at}/pages/${name}`;
+        if (!sys.exists(once)) { return ""; }
+        try { sys.makeDirectories(`${at}/taken`, false); } catch { /* the rename fails then, and the file stays */ }
+        try { sys.rename(once, kept); } catch { take(once); return once; }
+    }
+    take(kept);
+    return kept;
+}
+/** 1 while a thread of the process counts and trims the files: one at a time. A second one listed every process's
+ * maps again beside the first, and found gone what the first removed. */
+const trimming = Task.atomicGlobal("@vok/ai/store trim");
+/** Counts and trims the files (under `root`: trim) on a thread of its own, where none does now; false where one does.
+ * The count is a section no cancel cuts (Task.shield): the task that asks is often a request, which ends at once,
+ * and its end cancels the thread at its first wait (a read of /proc). A cancelled thread runs no `finally`, so the
+ * mark that one counts stayed set and the process trimmed nothing more: a text encoder's answers grew to 111 GB under
+ * a budget of 64 (2026-12-04). */
+function trimmed(most: i64, root: string = ""): bool {
+    const busy = trimming;
+    if (!busy.compareExchange(0, 1)) { return false; }
+    Task.thread((): bool => {
+        using whole = Task.shield();
+        try { trim(most, root); } finally { busy.store(0); }
+        return true;
+    });
+    return true;
+}
+/** Counts and trims the files now, on a thread of its own: a process that starts and stages weights. `most` and
+ * `root`: as trim's. */
+export function sweep(most: i64 = budget(), root: string = ""): void { trimmed(most, root); }
+/** The bytes this process wrote since it last had the files counted. */
+const written = Memory.create<i64>(0);
+/** `bytes` more are written: once a 32nd of the budget is, the files are counted and trimmed on a thread of its own.
+ * The thread ends with the task that called (vok/task): a server's loop, or a job, whose end waits for it. */
+export function wrote(bytes: i64): void {
+    const most = budget(); const n = Memory.load(written) + bytes;
+    if (n < most / 32) { Memory.store(written, n); return; }
+    // While a thread still counts, the bytes wait for the next count.
+    Memory.store(written, trimmed(most) ? 0 : n);
+}
+/** Monotonic counter and cross-thread per-folder log of KV cache files deleted by `trim`. */
+const KV_TRIM_FILE = ".kv-trimmed";
+const kvTrimSeq = Task.atomicGlobal("@vok/ai/store kv trim seq");
+const kvTrimLock = Task.atomicGlobal("@vok/ai/store kv trim lock");
+const KV_TRIM_CAP: i64 = 65536;
+function withKvTrimLock<T>(fn: () => T): T {
+    let delay: i64 = 1;
+    while (!kvTrimLock.compareExchange(0, 1)) {
+        Task.sleep(delay);
+        if (delay < 10) { delay += 1; }
+    }
+    try { return fn(); } finally { void kvTrimLock.store(0); }
+}
+function kvFolderOf(path: string, kvRoot: string): string {
+    const prefix = `${kvRoot}/`;
+    if (!path.startsWith(prefix)) { return ""; }
+    const rest = path.slice(prefix.length, path.length);
+    const slash = rest.indexOf("/");
+    if (slash <= 0) { return ""; }
+    return `${prefix}${rest.slice(0, slash)}`;
+}
+function recordKvTrimmed(paths: Vec<string>, kvRoot: string): void {
+    if (paths.length === 0) { return; }
+    let byFolder = new Map<string, Vec<string>>();
+    for (const p of paths) {
+        const folder = kvFolderOf(p, kvRoot);
+        if (folder === "") { continue; }
+        let items = byFolder.get(folder) ?? [];
+        items.push(p);
+        byFolder.set(folder, items);
+    }
+    if (byFolder.size === 0) { return; }
+    withKvTrimLock((): bool => {
+        for (const folder of byFolder.keys()) {
+            const added = byFolder.get(folder)!;
+            const logPath = `${folder}/${KV_TRIM_FILE}`;
+            let existing: Vec<string> = [];
+            try {
+                if (sys.exists(logPath)) {
+                    for (const line of string(sys.readFile(logPath)).split("\n")) {
+                        if (line !== "") { existing.push(line); }
+                    }
+                }
+            } catch {}
+            if (existing.length === 1 && existing[0] === "*") { continue; }
+            let next = existing.concat(added);
+            const text = next.length > KV_TRIM_CAP ? "*\n" : `${next.join("\n")}\n`;
+            try { sys.replaceFile(logPath, utf8(text)); } catch {}
+        }
+        return true;
+    });
+    kvTrimSeq.fetchAdd(1);
+}
+/** Monotonic sequence incremented whenever `trim` unlinks files inside a KV cache folder. */
+export function kvTrimEpoch(): i64 { return kvTrimSeq.load(); }
+/** Drains and returns KV file paths unlinked by `trim` under `folder` (`["*"]` if the delta buffer overflowed). */
+export function takeKvTrimmed(folder: string): Vec<string> {
+    return withKvTrimLock((): Vec<string> => {
+        const logPath = `${folder}/${KV_TRIM_FILE}`;
+        if (!sys.exists(logPath)) { return []; }
+        let out: Vec<string> = [];
+        try {
+            const raw = string(sys.readFile(logPath));
+            try { sys.unlink(logPath); } catch {}
+            for (const line of raw.split("\n")) {
+                if (line !== "") { out.push(line); }
+            }
+        } catch {}
+        return out;
+    });
+}
+/** A kept file as trim sees it: its path and bytes, and its age as it counts (the larger, the sooner it goes). */
+type Seen = { path: string; bytes: i64; age: i64; };
+/** The files of `folder` into `seen`: of kind k, written once when `once`; without those in `stay`. A file nothing took
+ * for the kind's days goes now. */
+function look(
+    seen: mut Vec<Seen>, at: string, k: Kind, once: bool, now: i64, stay: Map<string, bool>, removedKv: mut Vec<string>
+): i64 {
+    let total: i64 = 0;
+    try {
+        for (const entry of sys.readDir(at)) {
+            if (entry.name === KV_TRIM_FILE) { continue; }
+            const path = `${at}/${entry.name}`;
+            try {
+                const info = sys.info(path);
+                if (info.kind !== "file") { continue; }
+                const idle = Math.maxI64(0, now - info.modified);
+                if (stay.has(entry.name)) { total += info.size; continue; }
+                if (idle > k.days * 86400000) {
+                    sys.unlink(path);
+                    if (k.folder === KV.folder) { removedKv.push(path); }
+                    continue;
+                }
+                total += info.size;
+                seen.push({ path: path, bytes: info.size, age: idle * (once ? ONCE : 1) / k.cost });
+            } catch { /* a file that is gone is not counted */ }
+        }
+    } catch { /* no such folder: nothing in it */ }
+    return total;
+}
+/** The names of the files of `folder` that a process maps now (read in /proc; none without it). */
+function mappedIn(at: string): Map<string, bool> {
+    let mapped = new Map<string, bool>();
+    try {
+        for (const entry of sys.readDir("/proc")) {
+            if (parseI64(entry.name).valueOr(-1) < 0) { continue; }
+            let maps = "";
+            try { maps = string(sys.readFile(`/proc/${entry.name}/maps`)); } catch { continue; }
+            for (const line of maps.split("\n")) {
+                const parts = line.split(`${at}/`);
+                if (parts.length > 1) { mapped.set(parts[1].split(" ")[0], true); }
+            }
+        }
+    } catch { /* no /proc: nothing is known to be mapped */ }
+    return mapped;
+}
+/** Counts every kind's files under the cache folder `root` (the machine's by default) and, while they hold more than
+ * `budgeted` bytes (less where the disk would keep under a fifth free), removes the ones that count as oldest (Kind,
+ * ONCE). Returns the bytes left. */
+export function trim(budgeted: i64, root: string = ""): i64 {
+    let most = budgeted;
+    const base = root !== "" ? root : sys.cacheFolder();
+    const kvRoot = `${base}/${KV.folder}`;
+    const now = sys.time(); let seen: Vec<Seen> = []; let removedKv: Vec<string> = [];
+    let total: i64 = 0; const none = new Map<string, bool>();
+    for (const k of KINDS) {
+        const at = `${base}/${k.folder}`;
+        if (!k.nested) { total += look(seen, at, k, false, now, k.mapped ? mappedIn(at) : none, removedKv); continue; }
+        try {
+            for (const entry of sys.readDir(at)) {
+                const one = `${at}/${entry.name}`;
+                total += look(seen, one, k, false, now, none, removedKv)
+                    + look(seen, `${one}/taken`, k, false, now, none, removedKv)
+                    + look(seen, `${one}/pages`, k, true, now, none, removedKv);
+            }
+        } catch { /* no such folder: nothing in it */ }
+    }
+    // The disk is shared: the files leave a fifth of it free, at most 5 GB, whatever the budget. A 64 GB budget on a
+    // disk with 70 GB free beside the model filled it to 100%, and each later write waited for a trim (a user's
+    // container, 2026-12-11). The CLI's cache keeps the same floor (vok tools/cli/files.vok floorShortfall).
+    try {
+        const fs = sys.statFs(base); const size = fs.blocks * fs.bsize;
+        const floor = Math.minI64(size / 5, 5 << 30);
+        if (size > 0) { most = Math.minI64(most, Math.maxI64(0, total + fs.bavail * fs.bsize - floor)); }
+    } catch { /* statfs cannot tell: the budget stands */ }
+    if (total > most) {
+        const all = seen; let order: Vec<i64> = []; for (const i of range(0, all.length)) { order.push(i); }
+        order.sort((a, b) => all[a].age > all[b].age);
+        for (const i of order) {
+            if (total <= most) { break; }
+            let gone = false;
+            try { sys.unlink(all[i].path); gone = true; } catch { /* vanishing cache file already removed */ }
+            if (gone && all[i].path.startsWith(`${kvRoot}/`)) { removedKv.push(all[i].path); }
+            total -= all[i].bytes;
+        }
+    }
+    recordKvTrimmed(removedKv, kvRoot);
+    return total;
+}
+
+// ---- Host memory ------------------------------------------------------------------------------------------------------
+/** The host memory free: what the host can give this process before its kernel kills one, less the file pages that
+ * are page-locked, which both the machine and a cgroup count as pages the kernel could drop (a GPU worker's locked
+ * files: 58 GB available with 32 GB locked, a 64 GB host; a 24 GB cgroup killed at 24 GB of locked weights,
+ * 2026-11-13). The processes count their own locks (vokhw/gpu `locked`: each file once, whoever shares it). Where
+ * /proc/meminfo is the machine's, the kernel's count of pins beyond theirs is other programs' locks, and goes too;
+ * where a container has its own /proc/meminfo, the kernel's count is the whole machine's and says nothing about the
+ * container (31 GB available beside 46 GB of other tenants' pins: -15 GB of room, no lock, and no chat kept in host
+ * memory, 2026-12-02). No more is locked than the file pages there are. The machine's MemAvailable loses all the
+ * locked pages; the room left in this process's cgroup (Memory.roomBytes, at most MemAvailable) only as many as its
+ * own file pages hold (a build slot beside production workers' locked weights: 16 GB of room, 26 GB of their pins,
+ * 2026-11-19). */
+export function hostRoom(): i64 {
+    const room = Memory.roomBytes(); const mine = locked();
+    let available: i64 = -1; let files: i64 = 0;
+    try {
+        for (const line of string(sys.readFile("/proc/meminfo")).split("\n")) {
+            if (line.startsWith("MemAvailable:")) { available = kilobytes(line); }
+            if (line.startsWith("Active(file):") || line.startsWith("Inactive(file):")) { files += Math.maxI64(kilobytes(line), 0); }
+        }
+    } catch { available = -1; }
+    if (available < 0) { return room - Math.minI64(mine.bytes, groupFiles()); }
+    const pinned = Math.minI64(mine.bytes + (ownView() ? 0 : Math.maxI64(machinePins() - mine.pins, 0)), files);
+    return Math.minI64(available - pinned, room - Math.minI64(pinned, groupFiles()));
+}
+/** Whether file `path` is page-locked now (by this process or another): locking it again takes no more memory. */
+export function lockedNow(path: string): bool { return locked().paths.includes(path); }
+/** The bytes of a /proc/meminfo line ("NAME:   N kB"), or -1. */
+function kilobytes(line: string): i64 {
+    const words = line.split(" ").filter(x => x !== "");
+    return words.length < 2 ? -1 : parseI64(words[1]).valueOr(-1) * 1024;
+}
+/** The bytes of pages pinned on the machine, as its kernel counts them (/proc/vmstat: a page that two processes pin
+ * counts twice, and every cgroup's and container's pins count); 0 where it does not say. */
+function machinePins(): i64 {
+    let pins: i64 = 0;
+    try {
+        for (const line of string(sys.readFile("/proc/vmstat")).split("\n")) {
+            const w = line.split(" ");
+            if (w.length !== 2) { continue; }
+            if (w[0] === "nr_foll_pin_acquired") { pins += parseI64(w[1]).valueOr(0); }
+            if (w[0] === "nr_foll_pin_released") { pins -= parseI64(w[1]).valueOr(0); }
+        }
+    } catch { return 0; }
+    return Math.maxI64(pins, 0) * 4096;
+}
+/** 1 where /proc/meminfo is this container's own (LXCFS mounts a file over the machine's), 2 where it is the
+ * machine's; 0 until asked. */
+const view = Memory.create<i64>(0);
+/** Whether /proc/meminfo tells this container's memory, not the machine's. */
+function ownView(): bool {
+    let v = Memory.load(view);
+    if (v === 0) {
+        v = 2;
+        try {
+            for (const line of string(sys.readFile("/proc/self/mountinfo")).split("\n")) {
+                if (line.split(" ").length > 4 && line.split(" ")[4] === "/proc/meminfo") { v = 1; }
+            }
+        } catch { v = 2; }
+        Memory.store(view, v);
+    }
+    return v === 1;
+}
+/** The file pages of this process's cgroup (cgroup v2 memory.stat `file`), 0 where it has none or no limit. */
+function groupFiles(): i64 {
+    try {
+        let path = "";
+        for (const line of string(sys.readFile("/proc/self/cgroup")).split("\n")) { if (line.startsWith("0::")) { path = line.slice(3); } }
+        for (const line of string(sys.readFile(`/sys/fs/cgroup${path}/memory.stat`)).split("\n")) {
+            if (line.startsWith("file ")) { return parseI64(line.slice(5)).valueOr(0); }
+        }
+    } catch { return 0; }
+    return 0;
+}
+
+// ---- The ledger of what moves between the card, host memory and the files -------------------------------------------
+/** The moves a process counts: weights that left the card and came back (a Stack's groups), KV pages that went to
+ * files and came back to the card. */
+export const OFF_CARD: i64 = 0; export const ON_CARD: i64 = 1; export const TO_FILES: i64 = 2; export const FROM_FILES: i64 = 3;
+const MOVES: Vec<string> = ["weights_off_card", "weights_on_card", "kv_to_files", "kv_from_files"];
+/** The bytes of each move since the process started, then when the last minute began and the weights that came back
+ * to the card in it. */
+const moves = Memory.create<Vec<i64>>([0, 0, 0, 0, 0, 0]);
+/** Weights of this many bytes back on the card within a minute say that its models do not fit together: each use of
+ * one pushes another off (three text encoders of 37 GB on a 16 GB card held their server 7 to 23 s a prompt). */
+const THRASH: i64 = 4 << 30;
+/** The bytes that threads wrote to files: a filed start is written off its caller's thread, which gives the thread
+ * this cell (a thread reaches no Ref of the thread that started it). */
+const filed = Memory.create<Vec<Task.Cell<i64>>>([]);
+export function filedBy(): Task.Cell<i64> {
+    const have = Memory.load(filed);
+    if (have.length > 0) { return have[0]; }
+    const cell = Task.lasting<i64>(0); Memory.store(filed, [cell]);
+    return cell;
+}
+/** `bytes` moved as `move` says. Weights that keep coming back to the card are said once a minute. */
+export function moved(move: i64, bytes: i64): void {
+    const now = sys.time(); let said: i64 = 0;
+    let m = Memory.load(moves); m[move] += bytes;
+    if (move === ON_CARD) {
+        if (now - m[4] > 60000) {
+            if (m[5] >= THRASH) { said = m[5]; }
+            m[4] = now; m[5] = 0;
+        }
+        m[5] += bytes;
+    }
+    Memory.store(moves, m);
+    if (said > 0) {
+        console.log(`store: ${said / 1000000} MB of weights came back to the card within a minute: its models do not fit it together, and each one's work waits for its weights`);
+    }
+}
+/** The bytes of staged weight groups that could not be page-locked in host RAM (reading from disk on each pass). */
+const unlocked = Memory.create<i64>(0);
+const warnedUnlock = Memory.create<bool>(false);
+/** Records `bytes` of staged weights that fell back to unlocked file reads, warning once when host room is tight. */
+export function noteUnlocked(bytes: i64): void {
+    const total = Memory.load(unlocked) + bytes;
+    Memory.store(unlocked, total);
+    if (!Memory.load(warnedUnlock)) {
+        Memory.store(warnedUnlock, true);
+        console.log(`store: staged weights could not be page-locked (hostRoom ${hostRoom() / 1000000} MB); passes will read from disk`);
+    }
+}
+/** The ledger in Prometheus' text format: the bytes of each move, the budget, host room, and unlocked staged bytes. */
+export function metrics(): string {
+    const m = Memory.load(moves);
+    let out = `# TYPE gizai_store_budget_bytes gauge\ngizai_store_budget_bytes ${budget()}\n`
+        + `# TYPE gizai_store_host_room_bytes gauge\ngizai_store_host_room_bytes ${hostRoom()}\n`
+        + `# TYPE gizai_store_unlocked_bytes gauge\ngizai_store_unlocked_bytes ${Memory.load(unlocked)}\n`
+        + `# TYPE gizai_store_moved_bytes_total counter\n`;
+    const written = filedBy().load();
+    for (const i of range(0, MOVES.length)) {
+        out += `gizai_store_moved_bytes_total{move="${MOVES[i]}"} ${m[i] + (i === TO_FILES ? written : 0)}\n`;
+    }
+    return out;
+}

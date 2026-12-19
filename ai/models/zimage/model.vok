@@ -1,0 +1,601 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/zimage/model: Z-Image Turbo: its single-stream transformer, its text encoder (Qwen3-4B on
+// @vok/ai/llm) and its pipeline, with BFL's FLUX.1 decoder (@vok/ai/parts/vae).
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Flow from "../../parts/flow.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import * as LlmConvert from "../../llm/convert.vok";
+import * as LlmEngine from "../../llm/engine.vok";
+import * as LlmState from "../../llm/state.vok";
+import * as LlmModel from "../../llm/model.vok";
+import * as Img from "vok/image";
+import {SPARE, validSize, weightsAfter} from "../image.vok";
+import * as Memory from "vok/memory";
+import {
+    Arch,
+    Block,
+    HEAD,
+    Modulation,
+    Sequence,
+    blockFrom,
+    Adapters,
+    adapters,
+    adaptedPass,
+    blockLinears,
+    blockOf,
+    gluRows,
+    gluUnrows,
+    pairsUnfirst,
+    frozen,
+    sequenceOf,
+    silu,
+    sinusoids,
+    inverseFrequencies
+} from "../../parts/dit.vok";
+import {Kept, Words, encoderEngine, encoderKeep, encoderModel, hiddenInto, noKept, own, textBits} from "../../llm/conditioning.vok";
+import {Encoder, HeldDecoder, loadEncoder, loadImageDecoder, packedNoise, pixelsImage, signedPixels} from "../../parts/vae.vok";
+import * as Tune from "../../parts/tune.vok";
+import {Graph, Var} from "../../grad.vok";
+import {weightAt} from "../../weights.vok";
+import {Stack, stack} from "../../parts/stack.vok";
+import * as Loras from "../../lora.vok";
+
+// ---- Z-Image Turbo ------------------------------------------------------------------------
+// Tongyi-MAI's Z-Image Turbo (6B, a NextDiT distilled to 8 steps), as ComfyUI runs it (comfy/ldm/lumina/model.py with
+// z_image_modulation). The prompt's rows (Qwen3-4B's residual stream after 35 of its 36 layers, ZImageText) go through
+// the caption embedder (RMSNorm, linear) and 2 context refiner blocks without modulation, once a request. The image's
+// tokens (FLUX.1's 16 latent channels, 2 x 2 patches, a token's values in (y, x, channel) order) go through the image
+// embedder and 2 noise refiner blocks, then 30 blocks run over [prompt; image]. Each block is a sandwich (Block.post):
+// RMSNorm of x times 1 + scale feeds the attention and the SwiGLU MLP, and each output has its own RMSNorm before its
+// gate (tanh) adds it to x. The prompt and the image are each padded to a multiple of 32 rows with a learned row. RoPE
+// turns adjacent pairs of a head over 3 axes (16, 24 and 24 pairs, theta 256): prompt row i at (i + 1, 0, 0), image
+// token (y, x) at (prompt rows + 1, y, x), the image's padding at (0, 0, 0). The model's output is minus the velocity.
+/** Z-Image's sizes: ComfyUI's file holds no config, and these match its tensors (checked as it loads). */
+function zImageArch(): Arch {
+    return { family: "zimage", hidden: 3840, layers: 30, refiner: 2, heads: 30, head: HEAD, ffn: 10240, latents: 16, audio: 0, patch: [
+        2, 2
+    ],
+        textDim: 2560,
+        freqDim: 256,
+        timeHidden: 1024,
+        timeDim: 256,
+        eps: 1.0e-5,
+        qkEps: 1.1920928955078125e-7,
+        finalEps: 1.0e-6 };
+}
+/** The rows the prompt and the image are each padded to a multiple of. */
+const ZIMAGE_PAD: i64 = 32;
+/** The timestep shift of Z-Image's sampling (ComfyUI's ModelSamplingAuraFlow in its workflow). */
+const ZIMAGE_SHIFT = 3.0;
+/** Z-Image where it runs: the time embedder's two linears and biases (on the host), the caption embedder's norm,
+ * linear and bias, the image embedder's linear and bias, the prompt's and the image's padding rows, each modulated
+ * block's modulation linear and bias (the noise refiners, then the blocks), the final layer's modulation and output
+ * (linear, bias each), and the blocks, their linears as Block.quantized makes them on a GPU: the context refiners,
+ * and in one Stack (placed by the card's memory) the noise refiners and the 30. */
+export type ZImage = {
+    arch: Arch;
+    gpu: Option<Gpu>;
+    /** The file has the learned padding rows (ComfyUI's Z-Image). Without them (Ming-Image: its padding is zero and
+     * no row attends to it) a sequence holds no padding rows, and only the image's first position counts them. */
+    padded: bool;
+    time: Vec<Tensor>;
+    /** The embedders, the pad tokens, the blocks' modulations and the final layer, one group of a stack beside the
+     * blocks' (ZImage.small reads them). */
+    parts: Stack;
+    /** The context refiners, over the prompt's rows once a request: groups of a stack beside the blocks', so they
+     * too leave the card for another model. */
+    context: Stack;
+    blocks: Stack;
+    /** The LoRAs beside the blocks and the context refiners (ZImage.adapt). */
+    lora: Adapters;
+    contextLora: Adapters;
+};
+/** ZImage.parts' tensors by what they are, where the model runs now. */
+type Small = {
+    capNorm: Tensor; capIn: Vec<Tensor>; imageIn: Vec<Tensor>; finalMod: Vec<Tensor>; finalOut: Vec<Tensor>;
+    mods: Vec<Vec<Tensor>>; pads: Vec<Tensor>;
+};
+/** The model's small parts for a request or a step (they hold until the next one: Stack.whole). */
+function ZImage.small(self: ZImage): Small {
+    const ts = self.parts.whole(); let mods: Vec<Vec<Tensor>> = [];
+    const end = ts.length - (self.padded ? 2 : 0);
+    for (let i: i64 = 9; i + 1 < end; i += 2) { mods.push([ts[i], ts[i + 1]]); }
+    return {
+        capNorm: ts[0], capIn: [ts[1], ts[2]], imageIn: [ts[3], ts[4]], finalMod: [ts[5], ts[6]],
+        finalOut: [ts[7], ts[8]], mods: mods, pads: ts.slice(end, ts.length)
+    };
+}
+/** The noise refiners: the first of the stack's blocks, over the image's rows alone. */
+const ZIMAGE_NOISE: i64 = 2;
+/** Block `prefix` of a Z-Image file, by ComfyUI's names or diffusers' (q, k and v apart, to_out.0, norm_q and norm_k):
+ * q and k with each head's pairs apart (pairsFirst), the MLP's w1 and w3 as SwiGLU pairs (gluRows), the norms after
+ * the attention and the MLP last (Block.post). */
+function zImageBlock(
+    named: Map<string, Stored>, prefix: string, a: Arch, gpu: Option<Gpu>, bits: i64
+): Block throws string {
+    const at = (
+        name: string, linear: bool
+    ): Tensor throws string => weightAt(
+        named, prefix + name, gpu, linear
+    );
+    const width = a.width(); const comfy = named.has(`${prefix}attention.qkv.weight`);
+    const all = comfy ? at("attention.qkv.weight", true) : TensorCore.concat(
+        [at("attention.to_q.weight", true), at("attention.to_k.weight", true), at("attention.to_v.weight", true)], 0
+    );
+    let qkv = TensorCore.concat(
+        [Linears.pairsFirst(all.slice(0, 0, 2 * width), 2 * a.heads, a.head), all.slice(0, 2 * width, 3 * width)], 0
+    );
+    let up = gluRows(
+        TensorCore.concat([at("feed_forward.w1.weight", true), at("feed_forward.w3.weight", true)], 0)
+    );
+    // The reorderings compute in F32; the linears are BF16, as quantized() reads them.
+    if (!qkv.isHost()) { qkv = qkv.cast(TensorCore.BF16); up = up.cast(TensorCore.BF16); }
+    const w: Vec<Tensor> = [qkv, at(comfy ? "attention.out.weight" : "attention.to_out.0.weight", true), up,
+        at("feed_forward.w2.weight", true), at("attention_norm1.weight", false), at("ffn_norm1.weight", false),
+        Linears.pairsFirst(at(comfy ? "attention.q_norm.weight" : "attention.norm_q.weight", false), 1, a.head),
+        Linears.pairsFirst(at(comfy ? "attention.k_norm.weight" : "attention.norm_k.weight", false), 1, a.head),
+        at("attention_norm2.weight", false), at("ffn_norm2.weight", false)];
+    return blockOf(w).quantized(bits);
+}
+/** Z-Image Turbo from ComfyUI's file (z_image_turbo_bf16.safetensors), or a model of its architecture from a diffusers
+ * folder (Ming-Image's transformer: its shards, the patch 2 embedder and final layer, no padding rows), on `gpu` when
+ * there is one: the blocks' linears INT8 (ConvRot), or INT4 with 4 `bits` where the GPU has INT4 matrix cores
+ * (K.hasI4Mma); BF16 on a GPU without INT8 matrix cores (Block.quantized). `beside`: a stack of the same model that is
+ * on the card already (a text encoder of stacks: Ming-Image's), so each makes way for the other's request. */
+export function loadZImage(path: string, gpu: Option<Gpu>, bits: i64 = 8, beside: Option<Stack> = undefined): ZImage throws string {
+    const named = Safetensors.byName(
+        path.endsWith(".safetensors") ? Safetensors.storedIn(path) : Safetensors.storedTensors(path)
+    );
+    const a = zImageArch(); const host: Option<Gpu> = undefined;
+    const padded = named.has("cap_pad_token");
+    const ends = named.has("x_embedder.weight") ? ["x_embedder", "final_layer"] : ["all_x_embedder.2-1", "all_final_layer.2-1"];
+    const at = (
+        name: string, where: Option<Gpu>, linear: bool
+    ): Tensor throws string => weightAt(
+        named, name, where, linear
+    );
+    if (
+        (Safetensors.found(named, "cap_embedder.1.weight")).shape[1] !== a.textDim
+            || (Safetensors.found(named, "layers.0.feed_forward.w1.weight")).shape[0] !== a.ffn
+    ) {
+        throw `${path}: not Z-Image (its caption embedder or MLP differ)`;
+    }
+    const blocks = beside !== undefined ? beside.beside("Z-Image blocks", a.refiner + a.layers)
+        : stack(gpu, "Z-Image blocks", a.refiner + a.layers, SPARE);
+    let z: ZImage = { arch: a, gpu: gpu, padded: padded,
+        time: [at(
+            "t_embedder.mlp.0.weight", host, false
+        ), at(
+            "t_embedder.mlp.0.bias", host, false
+        ), at(
+            "t_embedder.mlp.2.weight", host, false
+        ),
+            at("t_embedder.mlp.2.bias", host, false)],
+        parts: blocks.beside("Z-Image heads", 1),
+        context: blocks.after("Z-Image context refiners", a.refiner), blocks: blocks, lora: adapters(blocks),
+        contextLora: adapters(blocks) };
+    let small: Vec<Tensor> = [
+        at("cap_embedder.0.weight", gpu, false), at("cap_embedder.1.weight", gpu, true),
+        at("cap_embedder.1.bias", gpu, false), at(`${ends[0]}.weight`, gpu, true), at(`${ends[0]}.bias`, gpu, false),
+        at(`${ends[1]}.adaLN_modulation.1.weight`, gpu, true), at(`${ends[1]}.adaLN_modulation.1.bias`, gpu, false),
+        at(`${ends[1]}.linear.weight`, gpu, true), at(`${ends[1]}.linear.bias`, gpu, false)
+    ];
+    for (const i of range(0, a.refiner + a.layers)) {
+        const prefix = zImagePrefix(a, i, false);
+        small.push(at(`${prefix}adaLN_modulation.0.weight`, gpu, true));
+        small.push(at(`${prefix}adaLN_modulation.0.bias`, gpu, false));
+    }
+    if (padded) { small.push(at("cap_pad_token", gpu, false)); small.push(at("x_pad_token", gpu, false)); }
+    z.parts.add(small);
+    let four = false;
+    const g = gpu;
+    if (g !== undefined) { four = bits === 4 && K.hasI4Mma(g.kind, g.arch); }
+    const b = four ? 4 : 8;
+    for (const i of range(0, a.refiner)) { z.context.add(zImageBlock(named, zImagePrefix(a, i, true), a, gpu, b).tensors()); }
+    assert(a.refiner === ZIMAGE_NOISE);
+    for (const i of range(0, a.refiner + a.layers)) {
+        const prefix = zImagePrefix(a, i, false);
+        z.blocks.add(zImageBlock(named, prefix, a, gpu, b).tensors());
+    }
+    return z;
+}
+/** The file's names of linear j of block `prefix` (Z-Image's names: zImagePrefix): ComfyUI's (attention.qkv,
+ * attention.out, feed_forward.w1 and w3, feed_forward.w2), then diffusers' (attention.to_q, to_k and to_v,
+ * attention.to_out.0). */
+function zImageNames(prefix: string, j: i64): Vec<Vec<string>> {
+    if (j === 0) { return [[`${prefix}attention.qkv`], [`${prefix}attention.to_q`, `${prefix}attention.to_k`, `${prefix}attention.to_v`]]; }
+    if (j === 1) { return [[`${prefix}attention.out`], [`${prefix}attention.to_out.0`]]; }
+    return j === 2 ? [[`${prefix}feed_forward.w1`, `${prefix}feed_forward.w3`]] : [[`${prefix}feed_forward.w2`]];
+}
+/** The prefix of the names of block i of the stack (the noise refiners, then the 30) or, `context`, of context refiner i. */
+function zImagePrefix(a: Arch, i: i64, context: bool): string {
+    if (context) { return `context_refiner.${i}.`; }
+    return i < a.refiner ? `noise_refiner.${i}.` : `layers.${i - a.refiner}.`;
+}
+/** B's rows of linear j as zImageBlock orders the weights': q and k with each head's pairs apart, the MLP's as SwiGLU
+ * pairs; with `back`, those rows in the file's order again. */
+function zImagePaired(a: Arch, j: i64, b: Tensor, back: bool = false): Tensor {
+    if (j === 2) { return back ? gluUnrows(b) : gluRows(b); }
+    if (j !== 0) { return b; }
+    const width = a.width(); const qk = b.slice(0, 0, 2 * width);
+    const turned = back ? pairsUnfirst(qk, 2 * a.heads, a.head) : Linears.pairsFirst(qk, 2 * a.heads, a.head);
+    return TensorCore.concat([turned, b.slice(0, 2 * width, 3 * width)], 0, b.dtype());
+}
+/** Z-Image with the LoRAs `specs` (@vok/ai/lora; none: the model alone) beside its blocks and context refiners, by
+ * zImageNames. False when it has them. */
+export function ZImage.adapt(self: mut ZImage, specs: Vec<Loras.Spec>): bool throws string {
+    const key = Loras.key(specs);
+    if (key === self.lora.key) { return false; }
+    const a = self.arch; const lora = Loras.lora(specs);
+    const blocks = (i: i64, j: i64): Vec<Vec<string>> => zImageNames(zImagePrefix(a, i, false), j);
+    const context = (i: i64, j: i64): Vec<Vec<string>> => zImageNames(zImagePrefix(a, i, true), j);
+    lora.fits(blockLinears(self.blocks.length(), blocks).concat(blockLinears(self.context.length(), context)));
+    const paired = (j: i64, b: Tensor): Tensor => zImagePaired(a, j, b);
+    self.contextLora.adapt(self.context, lora, key, context, paired, self.gpu);
+    return self.lora.adapt(self.blocks, lora, key, blocks, paired, self.gpu);
+}
+/** What ZImage.request makes for the steps: the prompt's rows after the context refiners ([prompt rows padded, hidden]
+ * f32), optional reference image tokens (each [height × width, 64] on the device), the image's size in tokens, the
+ * sequences of the image's rows (padded) and of [prompt; image], and reusable step constants. */
+export type ZImageRequest = {
+    prompt: Tensor; refs: Vec<Tensor>; height: i64; width: i64; image: Sequence; joint: Sequence;
+    zeroRow: Tensor; onesH: Tensor; zerosM: Tensor;
+};
+/** `rows` of the row t ([1, hidden]) after x. */
+function padRows(x: Tensor, t: Tensor, rows: i64): Tensor {
+    let parts = [x]; for (const _ of range(0, rows)) { parts.push(t); }
+    return rows > 0 ? TensorCore.concat(parts, 0) : x;
+}
+/** The sequences of a prompt of n rows and `frames` images of height × width tokens (frame 0 the target, frames
+ * 1..frames-1 the reference images): each padded to a multiple of ZIMAGE_PAD rows, and [prompt; image]. */
+type Layout = { prompt: Sequence; image: Sequence; joint: Sequence; };
+function ZImage.layout(self: ZImage, n: i64, height: i64, width: i64, frames: i64 = 1): Layout {
+    const gpu = self.gpu;
+    // The image starts after the prompt's padded rows, with or without the rows themselves (ZImage.padded).
+    const after = (n + ZIMAGE_PAD - 1) / ZIMAGE_PAD * ZIMAGE_PAD + 1;
+    const p = self.padded ? after - 1 : n;
+    const m = height * width;
+    const total = frames * m;
+    const q = self.padded ? (total + ZIMAGE_PAD - 1) / ZIMAGE_PAD * ZIMAGE_PAD : total;
+    let positions: Vec<f64> = [];
+    for (const i of range(0, p)) { positions.push(f64(i + 1)); positions.push(0.0); positions.push(0.0); }
+    let image: Vec<f64> = [];
+    for (const r of range(0, q)) {
+        const real = r < total;
+        const f = r / m; const s = r % m;
+        image.push(real ? f64(after + f) : 0.0);
+        image.push(real ? f64(s / width) : 0.0);
+        image.push(real ? f64(s % width) : 0.0);
+    }
+    const inv = inverseFrequencies(256.0, [32, 48, 48]);
+    return {
+        prompt: sequenceOf(positions, new Array(p).fill(0), inv, gpu),
+        image: sequenceOf(image, new Array(q).fill(0), inv, gpu),
+        joint: sequenceOf(positions.concat(image), new Array(p + q).fill(0), inv, gpu)
+    };
+}
+/** The rows of a text as wide as the blocks that pass the caption embedder (Ming-Image's query rows, their textDim
+ * values first); its other rows the blocks read as they are (the prompt's, projected by its encoder). */
+export const ZIMAGE_QUERIES: i64 = 256;
+/** The prompt's rows before the context refiners: `text` through the caption embedder (RMSNorm, linear), padded to
+ * `rows` with the learned row where the model has one. A text as wide as the blocks is ZIMAGE_QUERIES rows for the
+ * embedder, then rows that follow them as they are. */
+function ZImage.captioned(self: ZImage, sm: Small, text: Tensor, rows: i64): Tensor {
+    const a = self.arch; const gpu = self.gpu; const direct = text.shape[1] === a.hidden;
+    const n = direct ? ZIMAGE_QUERIES : text.shape[0];
+    const zeros = placedOn(TensorCore.zeros([1, a.textDim]), gpu);
+    const y = Linears.modulatedNorm(
+        placedOn(direct ? text.slice(0, 0, n).slice(1, 0, a.textDim) : text, gpu), sm.capNorm, zeros, zeros,
+        placedOn(TensorCore.zeros([n]), gpu), a.eps
+    );
+    let x = Rows.affine(y, sm.capIn[0], sm.capIn[1], TensorCore.BF16);
+    if (direct) { x = TensorCore.concat([x, placedOn(text.slice(0, n, text.shape[0]), gpu)], 0, x.dtype()); }
+    return self.padded ? padRows(x, sm.pads[0], rows - x.shape[0]) : x;
+}
+/** The context refiners' modulation: none (scale 0, gate 1). */
+function ZImage.still(self: ZImage): Modulation {
+    const zero = placedOn(TensorCore.zeros([1, self.arch.hidden]), self.gpu);
+    const one = placedOn(TensorCore.ones([1, self.arch.hidden]), self.gpu);
+    return { attn: [zero, zero, one], mlp: [zero, zero, one] };
+}
+/** The request of `text` (ZImageText.encode's rows) for an image of `height` x `width` tokens (16 pixels each),
+ * optionally conditioned on reference image tokens `refs` (each [height × width, 64] f32). */
+export function ZImage.request(
+    self: ZImage, text: Tensor, height: i64, width: i64, refs: Vec<Tensor> = []
+): ZImageRequest {
+    const l = self.layout(text.shape[0], height, width, 1 + refs.length); const still = self.still();
+    let x = self.captioned(self.small(), text, l.prompt.rows);
+    let pass = adaptedPass(self.context, self.contextLora);
+    for (const i of range(0, self.arch.refiner)) { x = pass.at(i).forward(self.arch, x, still, l.prompt); }
+    pass.end();
+    let placedRefs: Vec<Tensor> = [];
+    for (const ref of refs) { placedRefs.push(placedOn(ref, self.gpu)); }
+    const h = self.arch.hidden; const m = height * width;
+    return {
+        prompt: x, refs: placedRefs, height: height, width: width, image: l.image, joint: l.joint,
+        zeroRow: placedOn(TensorCore.zeros([1, h]), self.gpu),
+        onesH: placedOn(TensorCore.ones([h]), self.gpu),
+        zerosM: placedOn(TensorCore.zeros([m]), self.gpu)
+    };
+}
+/** The time embedding of sigma where the model runs ([1, timeDim] f32): t = 1 - sigma, times 1000, as sinusoids
+ * through the time embedder (on the host). */
+function ZImage.time(self: ZImage, sigma: f64): Tensor {
+    const t = Math.roundF32(Math.roundF32(1.0 - sigma) * 1000.0);
+    const h = silu(Rows.affine(sinusoids([t], self.arch.freqDim), self.time[0], self.time[1], -1));
+    return placedOn(Rows.affine(h, self.time[2], self.time[3], -1), self.gpu);
+}
+/** Modulated block i's modulation at time embedding c: scale and gate (tanh) of the attention, then of the MLP; no
+ * shift. */
+function ZImage.modulation(self: ZImage, sm: Small, c: Tensor, i: i64, zero: Tensor): Modulation {
+    const h = self.arch.hidden;
+    const v = Rows.affine(c, sm.mods[i][0], sm.mods[i][1], TensorCore.BF16);
+    const part = (j: i64): Tensor => v.slice(1, j * h, (j + 1) * h);
+    return { attn: [zero, part(0), TensorLazy.lazy(part(1)).tanh().eval()], mlp: [zero, part(2), TensorLazy.lazy(part(3)).tanh().eval()] };
+}
+/** The image's rows before the noise refiners: tokens x through the image embedder, padded to `rows`. */
+function ZImage.embedded(self: ZImage, sm: Small, x: Tensor, rows: i64): Tensor {
+    const y = Rows.affine(x, sm.imageIn[0], sm.imageIn[1], TensorCore.BF16);
+    return self.padded ? padRows(y, sm.pads[1], rows - x.shape[0]) : y;
+}
+/** The final layer's scale at time embedding c (of SiLU of it). */
+function ZImage.finalScale(self: ZImage, sm: Small, c: Tensor): Tensor {
+    return Rows.affine(silu(c), sm.finalMod[0], sm.finalMod[1], TensorCore.BF16);
+}
+/** The minus velocity Z-Image gives for image tokens x ([height × width, 64] f32 where the model runs) at sigma. */
+export function ZImage.output(self: ZImage, r: ZImageRequest, sigma: f64, x: Tensor): Tensor {
+    const a = self.arch; const m = r.height * r.width; const p = r.prompt.shape[0];
+    const c = self.time(sigma); const sm = self.small();
+    const allX = r.refs.length === 0 ? x : TensorCore.concat([x].concat(r.refs), 0);
+    let image = self.embedded(sm, allX, r.image.rows);
+    let pass = adaptedPass(self.blocks, self.lora);
+    for (const i of range(0, ZIMAGE_NOISE)) { image = pass.at(i).forward(a, image, self.modulation(sm, c, i, r.zeroRow), r.image); }
+    let joint = TensorCore.concat([r.prompt, image], 0);
+    for (const i of range(ZIMAGE_NOISE, self.blocks.length())) {
+        joint = pass.at(i).forward(a, joint, self.modulation(sm, c, i, r.zeroRow), r.joint);
+    }
+    pass.end();
+    // The final layer: LayerNorm (no affine) times 1 + scale, then the output linear, over the target frame's rows.
+    const y = Linears.modulatedNorm(
+        joint.slice(0, p, p + m), r.onesH, r.zeroRow, self.finalScale(sm, c), r.zerosM, a.finalEps, true
+    );
+    return Rows.affine(y, sm.finalOut[0], sm.finalOut[1], TensorCore.BF16);
+}
+
+// ---- A LoRA run (@vok/ai/parts/tune) ------------------------------------------------------------------------------------
+/** The linears a run tunes: the context refiners', then the stack's blocks' (noise refiners, then the 30), each
+ * block's qkv, out, w1 with w3, and w2, by ComfyUI's names under diffusion_model. (as its LoRA files name them). */
+function ZImage.tunedLinears(self: ZImage): Vec<Tune.TunedLinear> {
+    const a = self.arch; const h = a.hidden; const width = a.width();
+    const ins = [h, width, h, a.ffn]; const outs = [3 * width, h, 2 * a.ffn, h];
+    let out: Vec<Tune.TunedLinear> = [];
+    for (const context of [true, false]) {
+        const n = context ? self.context.length() : self.blocks.length();
+        for (const i of range(0, n)) {
+            for (const j of range(0, 4)) {
+                const names = zImageNames(`diffusion_model.${zImagePrefix(a, i, context)}`, j)[0];
+                out.push({ names: names, widths: j === 2 ? [a.ffn, a.ffn] : [outs[j]], inputs: ins[j], outputs: outs[j],
+                    paired: (b): Tensor => zImagePaired(a, j, b), unpaired: (b): Tensor => zImagePaired(a, j, b, true) });
+            }
+        }
+    }
+    return out;
+}
+/** ZImage.request and ZImage.output for sample `s` at sigma as a value of g: the blocks frozen, each linear's LoRA
+ * the Vars `low` (in tunedLinears' order) and every block a checkpoint (Block.tunedOn). The blocks stay on the card
+ * (zImageTuner). */
+function ZImage.tunedOutput(self: ZImage, g: mut Graph, low: Vec<Var>, s: Tune.Sample, sigma: f64, x: Tensor): Var {
+    const a = self.arch; const h = a.hidden; const gpu = self.gpu;
+    const l = self.layout(s.text.shape[0], s.height, s.width); const sm = self.small(); const c = self.time(sigma);
+    const still = self.still(); const m = s.height * s.width;
+    const pairs = (k: i64): Vec<Var> => low.slice(8 * k, 8 * k + 8);
+    let prompt = g.constant(self.captioned(sm, s.text, l.prompt.rows));
+    for (const i of range(0, self.context.length())) {
+        prompt = blockFrom(self.context.resident(i)!).tunedOn(g, a, prompt, pairs(i), still, l.prompt);
+    }
+    const zero = placedOn(TensorCore.zeros([1, h]), gpu);
+    const at = self.context.length();
+    let image = g.constant(self.embedded(sm, x, l.image.rows));
+    for (const i of range(0, ZIMAGE_NOISE)) {
+        image = blockFrom(self.blocks.resident(i)!).tunedOn(g, a, image, pairs(at + i), self.modulation(sm, c, i, zero), l.image);
+    }
+    let joint = g.concat([prompt, image], 0);
+    for (const i of range(ZIMAGE_NOISE, self.blocks.length())) {
+        joint = blockFrom(self.blocks.resident(i)!).tunedOn(g, a, joint, pairs(at + i), self.modulation(sm, c, i, zero), l.joint);
+    }
+    const p = l.prompt.rows;
+    const normed = g.layerNorm(g.slice(joint, 0, p, p + m), g.constant(placedOn(TensorCore.ones([h]), gpu)),
+        g.constant(placedOn(TensorCore.zeros([h]), gpu)), a.finalEps);
+    const scale = TensorLazy.lazy(self.finalScale(sm, c)).add(TensorLazy.lazy(placedOn(TensorCore.scalar(1.0), gpu))).eval();
+    const scaled = g.mul(normed, g.constant(scale));
+    const out = sm.finalOut[0].shape[0];
+    return frozen(g, scaled, Linears.linearOf(sm.finalOut[0], sm.finalOut[1].reshape([1, out])));
+}
+/** Z-Image's LoRA trainer (@vok/ai/parts/tune) on `gpu`, as `base`, from its files (loadZImagePipeline's): its text
+ * encoder and FLUX.1's VAE encoder encode the pictures; the model (its linears INT8, loadZImage) then takes their
+ * place, every block on the card. */
+export function zImageTuner(base: string, model: string, vae: string, text: string, gpu: Gpu): Tune.Tuner {
+    const some: Option<Gpu> = gpu;
+    const noText: Option<ZImageText> = undefined; const noEncoder: Option<Encoder> = undefined;
+    const words = Memory.create(noText); const pixels = Memory.create(noEncoder);
+    return {
+        sample: (picture, caption): Tune.Sample throws string => {
+            if (Memory.load(words) === undefined) {
+                Memory.store(words, loadZImageText(text, some)); Memory.store(pixels, loadEncoder(vae, some));
+            }
+            let t = Memory.load(words)!; let rows = TensorCore.zeros([0]);
+            try { rows = t.encode(caption); } finally { Memory.store(words, t); }
+            const tokens = Memory.load(pixels)!.fluxTokens(signedPixels(picture)).host();
+            const m = tokens.shape[0];
+            // The encoder's token is (channel, y, x), Z-Image's (y, x, channel) (zImageTokens' inverse).
+            const latents = tokens.reshape([m, 16, 2, 2]).permute([0, 2, 3, 1]).reshape([m, 64]);
+            return { latents: latents, text: rows, height: picture.height / 16, width: picture.width / 16 };
+        },
+        tuned: (): Tune.Tuned throws string => {
+            Memory.store(words, noText); Memory.store(pixels, noEncoder);
+            const z = loadZImage(model, some);
+            for (const st of [z.context, z.blocks]) {
+                for (const i of range(0, st.length())) {
+                    if (st.resident(i) === undefined) { throw `${model}: the blocks do not fit this GPU beside a LoRA run (${st.about()})`; }
+                }
+            }
+            return { base: base, linears: z.tunedLinears(), shift: ZIMAGE_SHIFT, sign: -1.0, gpu: some,
+                output: (g: mut Graph, low, s, sigma, x): Var => z.tunedOutput(g, low, s, sigma, x) };
+        }
+    };
+}
+/** Seed `seed`'s noise as Z-Image's tokens ([height × width, 64] f32 on the host): torch.randn of the latent [1, 16,
+ * 2 height, 2 width] on the CPU (ComfyUI's prepare_noise), patchified. */
+export function zImageNoise(seed: u64, height: i64, width: i64): Tensor {
+    return packedNoise(seed, 16, height, width).reshape([16, height, 2, width, 2]).permute([1, 3, 2, 4, 0])
+        .reshape([height * width, 64]);
+}
+/** How a model of Z-Image's architecture is sampled: its steps' sigmas (the last 0), and whether a step is ComfyUI's
+ * res_multistep (eta 0; Flow.resCoefficients: Euler on the first and the last step, else the second-order multistep
+ * of the denoised now and before) or an Euler step. */
+export type ZImageSampler = { sigmas: Vec<f64>; multistep: bool; };
+/** Z-Image Turbo's sampler for `steps` steps: ComfyUI's workflow. */
+export function zImageSampler(steps: i64): ZImageSampler {
+    return { sigmas: Flow.zImageSigmas(steps, ZIMAGE_SHIFT), multistep: true };
+}
+/** The image tokens at sigma 0 (where the model runs) from noise x ([height × width, 64] f32) over the steps of `how`.
+ * `progress` hears the steps done after each, and stops the sampling when it returns false. */
+export function ZImage.sample(
+    self: ZImage, r: ZImageRequest, how: ZImageSampler, x0: Tensor, progress: (done: i64, total: i64) => bool
+): Tensor {
+    const s = how.sigmas; const steps = s.length - 1;
+    const solver = how.multistep ? Flow.resCoefficients(s) : [];
+    // Every step stays where the model runs: nothing comes to the host between steps.
+    let x = placedOn(x0, self.gpu); let before: Vec<Tensor> = [];
+    if (!progress(0, steps)) { return x; }
+    for (const i of range(0, steps)) {
+        // The model gives minus the velocity: denoised = x + sigma × output, and an Euler step takes the two sigmas
+        // in turn.
+        const out = self.output(r, s[i], x);
+        if (how.multistep) {
+            const denoised = Flow.euler(x, out, 0, s[i]);
+            x = Flow.resStep(x, denoised, before, solver[i]);
+            before = [denoised];
+        } else { x = Flow.euler(x, out, s[i + 1], s[i]); }
+        if (!progress(i + 1, steps)) { break; }
+    }
+    return x;
+}
+/** Z-Image's text encoder (loadZImageText): Qwen3-4B's first ZIMAGE_TEXT_LAYERS layers on a @vok/ai/llm engine. The
+ * prompt in Qwen's chat template, with no padding, gives the residual stream after them (no final norm), as ComfyUI's
+ * Qwen3_4BModel (layer_idx -2) does. */
+export type ZImageText = { model: LlmState.Model; kept: Kept; };
+/** How many of Qwen3-4B's layers Z-Image's text encoder runs (ZImageText). */
+export const ZIMAGE_TEXT_LAYERS: i64 = 35;
+/** The tokens Z-Image's text encoder reads under. */
+export const ZIMAGE_TEXT_CONTEXT: i64 = 2048;
+/** Converts Qwen3-4B (a folder of its config.json, tokenizer files and BF16 safetensors, as ComfyUI's qwen_3_4b) to
+ * Z-Image's text encoder in folder `to`: its first ZIMAGE_TEXT_LAYERS layers by @vok/ai/llm (textBits). Returns the
+ * bytes written. */
+export function convertZImageText(from: string, to: string): i64 throws string {
+    return LlmConvert.convert(from, to, textBits(), ZIMAGE_TEXT_LAYERS);
+}
+/** Z-Image's words from its own encoder `t` (it reads no pictures). */
+export function zimageWords(t: ZImageText): Words {
+    return own(t, (e: mut ZImageText, prompt, pictures): Tensor throws string => e.encode(prompt));
+}
+/** Z-Image's text encoder in `folder` (convertZImageText's), on `gpu` (none: the host). */
+function loadZImageText(folder: string, gpu: Option<Gpu>, after: i64 = 0): ZImageText throws string {
+    const m = encoderModel(folder, gpu, ZIMAGE_TEXT_LAYERS, "Z-Image", "Qwen3-4B", false, after);
+    return { model: m, kept: noKept() };
+}
+/** The text rows of `prompt` for Z-Image: [tokens, 2560] f32 on the host. */
+export function ZImageText.encode(self: mut ZImageText, prompt: string): Tensor throws string {
+    const ids = self.model.tokenizer.tokens(
+        LlmModel.turn("user", prompt) + LlmModel.opening("assistant")
+    );
+    const n = ids.length;
+    if (n >= ZIMAGE_TEXT_CONTEXT) {
+        throw `the prompt is ${n} tokens; Z-Image's text encoder reads under ${ZIMAGE_TEXT_CONTEXT}`;
+    }
+    let e = encoderEngine(self.model, n, self.kept);
+    let rows: Vec<f32> = new Array(n * self.model.arch.dim).fill(0.0);
+    hiddenInto(e, ids, [ZIMAGE_TEXT_LAYERS], rows);
+    encoderKeep(self.kept, e);
+    return TensorCore.fromData([n, self.model.arch.dim], rows);
+}
+/** Z-Image's tokens ([height × width, 64], each (y, x, channel)) as ImageDecoder.decode reads them: (channel, y, x). */
+export function zImageTokens(x: Tensor): Tensor {
+    return x.reshape([x.shape[0], 2, 2, 16]).permute([0, 3, 1, 2]).reshape(x.shape);
+}
+/** A model of Z-Image's architecture ready to paint, on `gpu`: the model by reference, its text (its own encoder's or
+ * a shared one's), the sampler of a count of steps, and its VAE decoder (`pixels`: the latent [16, 2 height, 2 width]
+ * to pixels). As Klein, in stages a caller can time: `condition`, `sample` and `decode`. Z-Image Turbo's is
+ * loadZImagePipeline's. */
+export type ZImagePipeline = {
+    gpu: Gpu; model: Ref<ZImage>; words: Words; sampler: (steps: i64) => ZImageSampler;
+    pixels: (latent: Tensor, height: i64, width: i64) => Tensor;
+    reference?: (picture: Img.Image, width: i64, height: i64) => Tensor throws string;
+    shown?: (picture: Img.Image) => Tensor;
+};
+/** The steps Z-Image Turbo is made for (ComfyUI's workflow). */
+export const ZIMAGE_STEPS: i64 = 8;
+/** Z-Image Turbo on `gpu` from ComfyUI's model file (loadZImage, its linears of `bits`), the text encoder's folder
+ * (convertZImageText) and FLUX.1's ae.safetensors; with `shared` (a shared encoder's words) no text encoder loads
+ * here. */
+export function loadZImagePipeline(
+    model: string, vae: string, text: string, gpu: Gpu, bits: i64 = 8, shared: Option<Words> = undefined
+): ZImagePipeline throws string {
+    const some: Option<Gpu> = gpu;
+    // The text encoder and the VAE first: the blocks then take the room that is left. The file is BF16, the blocks
+    // INT8: half its bytes.
+    const words = shared !== undefined ? shared : zimageWords(loadZImageText(text, some, weightsAfter(model)));
+    const zd = loadImageDecoder(vae, some);
+    const z = loadZImage(model, some, bits);
+    // The decoder's tensors are a group beside the blocks: they too leave the card for another model.
+    const held = Memory.create(zd.held(z.blocks.beside("VAE decoder", 1)));
+    return { gpu: gpu, model: Memory.create(z), words: words, sampler: zImageSampler,
+        pixels: (latent, height, width) => Memory.load(held).decoder().decode(latent, height, width) };
+}
+/** The model with the LoRAs `specs` (ZImage.adapt). */
+export function ZImagePipeline.adapt(self: ZImagePipeline, specs: Vec<Loras.Spec>): bool throws string {
+    let m = Memory.load(self.model);
+    try { return m.adapt(specs); } finally { Memory.store(self.model, m); }
+}
+/** The model's blocks, placed by the card's memory. */
+export function ZImagePipeline.blocks(self: ZImagePipeline): Stack { return Memory.load(self.model).blocks; }
+/** The request of `prompt` for an image of `width` x `height` pixels (multiples of 16), optionally editing
+ * `pictures`. Fails where the prompt is too long for the text encoder or the pipeline takes no pictures. */
+export function ZImagePipeline.condition(
+    self: ZImagePipeline, prompt: string, width: i64, height: i64, pictures: Vec<Img.Image> = []
+): ZImageRequest throws string {
+    if (!validSize(width, height)) { throw "an image's sides are multiples of 16"; }
+    let shown: Vec<Tensor> = []; let refs: Vec<Tensor> = [];
+    if (pictures.length > 0) {
+        const encodeRef = self.reference;
+        if (encodeRef === undefined) { throw "this model takes no reference pictures"; }
+        for (const p of pictures) {
+            shown.push(self.shown !== undefined ? self.shown!(p) : TensorCore.fromData([3, p.height, p.width], Img.planes(Img.rgb(p))));
+            refs.push(encodeRef!(p, width, height));
+        }
+    }
+    return Memory.load(self.model).request(self.words(prompt, shown), height / 16, width / 16, refs);
+}
+/** The image's tokens from seed `seed`'s noise (zImageNoise: ComfyUI's for the same seed) over `steps` steps of the
+ * pipeline's sampler; `progress` as ZImage.sample's. */
+export function ZImagePipeline.sample(
+    self: ZImagePipeline, r: ZImageRequest, seed: u64, steps: i64, progress: (done: i64, total: i64) => bool
+): Tensor {
+    return Memory.load(self.model).sample(r, self.sampler(steps), zImageNoise(seed, r.height, r.width), progress);
+}
+/** The image of tokens `x` (ZImagePipeline.sample's). */
+export function ZImagePipeline.decode(self: ZImagePipeline, r: ZImageRequest, x: Tensor): Img.Image {
+    // The decoder runs where its input is.
+    const some: Option<Gpu> = self.gpu;
+    return pixelsImage(self.pixels(placedOn(zImageTokens(x), some), r.height, r.width));
+}

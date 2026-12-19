@@ -1,0 +1,3094 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// What the engine needs of a directory and its files. The engine and log take these
+// interfaces, not vok/system's Dir and Stream, so a test can put a disk between them that
+// fails where a real one can: a failed sync stops the engine.
+
+// The test of a failed sync: tests/db/core.test.vok testSyncFailure.
+import {
+    Dir,
+    Stream,
+    DirectoryEntries,
+    IoError, osError,
+    READ,
+    WRITE,
+    CREATE,
+    TRUNCATE,
+    NOT_FOUND,
+    IO_FAILURE,
+    INVALID_ARGUMENT,
+    NO_SPACE,
+    OUT_OF_MEMORY as RESOURCE_MEMORY,
+    CORRUPT_DATA as RESOURCE_CORRUPT,
+    STALE_RESOURCE as RESOURCE_STALE
+} from "vok/system";
+
+import {crc32c, fnv1a64} from "vok/compress";
+import {writeU32LE, writeU64LE} from "vok/text";
+import {pageDirectoryReservation} from "vok/collections";
+
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+
+/** Directory quota in decimal bytes, shared by the volume and its clients. */
+export const QUOTA_ATTRIBUTE = "user.gizfs.quota";
+/** The bytes of a stored object identity. */
+export const STORED_OBJECT_BYTES: i64 = 32;
+/** The most bytes of a stored path. */
+export const STORED_PATH_BYTES: i64 = 4096;
+/** One physical page owner for mutable catalog candidates and derived indexes.
+ * Roots remain values; files/cache/credits are execution resources, never a
+ * second transaction or durability authority. */
+export type NativePages = {
+    disk: Disk;
+    data: File;
+    index: File;
+    dataPath: string;
+    indexPath: string;
+    object: bytes;
+    cache: PageCache;
+    credits: ResourceContext;
+    maxPageBytes: i64;
+};
+/** The page owner of the data file DATAPATH and the index file INDEXPATH of OBJECT on DISK, with its page cache. */
+export function nativePages(
+    disk: Disk,
+    credits: ResourceContext,
+    dataPath: string,
+    indexPath: string,
+    object: bytes,
+    maxPageBytes: i64,
+    cacheBytes: i64,
+    cacheSlots: i64
+): Ref<NativePages> throws IoError {
+    if (
+        dataPath.byteLength < 1
+            || dataPath.byteLength > STORED_PATH_BYTES
+            || indexPath.byteLength < 1
+            || indexPath.byteLength > STORED_PATH_BYTES
+            || dataPath === indexPath
+            || object.length !== STORED_OBJECT_BYTES
+            || maxPageBytes < 128
+            || maxPageBytes > 1048576
+    ) {
+        throw osError(-22);
+    }
+    let cache = pageCacheContext(disk, credits, cacheSlots, cacheBytes);
+    let opened: Option<File> = undefined;
+    try { opened = disk.open(dataPath, READ | WRITE | CREATE); } catch (e) {
+        try { cache.closeContext(credits); } catch {}
+        throw e;
+    }
+    const data = opened!;
+    let indexed: Option<File> = undefined;
+    try { indexed = disk.open(indexPath, READ | WRITE | CREATE); } catch (e) {
+        data.dispose();
+        try { cache.closeContext(credits); } catch {}
+        throw e;
+    }
+    const index = indexed!;
+    return Memory.create(
+        ({ disk, data, index, dataPath, indexPath, object, cache, credits, maxPageBytes } satisfies NativePages)
+    );
+}
+/** The result of OPERATION on the pages of OWNER. */
+export function withPages<T>(
+    owner: Ref<NativePages>,
+    operation: (pages: mut NativePages) => T throws IoError effects {read, write, fail, io, console}
+): T throws IoError {
+    let pages = Memory.take(owner);
+    try { return operation(pages); } finally { Memory.store(owner, pages); }
+}
+/** Makes the files of OWNER durable. */
+export function syncPages(owner: Ref<NativePages>): bool throws IoError {
+    return withPages<bool>(owner, (pages: mut NativePages): bool throws IoError => {
+        if (!pages.data.sync() || !pages.index.sync() || !pages.disk.sync()) {
+            throw osError(-5);
+        }
+        return true;
+    });
+}
+/** The object and paths of the files of a page owner, and their ends. */
+export type NativeFiles = {object: bytes; dataPath: string; indexPath: string; dataEnd: i64; indexEnd: i64;};
+/** A frozen prefix of the one shared arena includes every semantic owner's
+ * published root, including lifecycle cuts and their derived page indexes. */
+export function pageFiles(owner: Ref<NativePages>): NativeFiles throws IoError {
+    const pages = Memory.load(owner);
+    const values = pages.data.size();
+    const indexes = pages.index.size();
+    if (values < 0 || indexes < 0 || values > 4611686018427387903 - indexes) { throw osError(-75); }
+    return {
+        object: pages.object, dataPath: pages.dataPath, indexPath: pages.indexPath, dataEnd: values, indexEnd: indexes
+    };
+}
+/** Closes the cache and the files of OWNER. */
+export function closePages(owner: Ref<NativePages>): bool throws IoError {
+    return withPages<bool>(owner, (pages: mut NativePages): bool throws IoError => {
+        pages.cache.closeContext(pages.credits);
+        const data = pages.data.dispose();
+        const index = pages.index.dispose();
+        if (!data || !index) { throw osError(-5); }
+        return true;
+    });
+}
+
+/** A file of a disk: positional reads and writes, size, sync and close. */
+export interface File {
+    readAt(self: Self, offset: i64, count: i64): bytes throws IoError;
+    // `size` bytes from each of `offsets`, in their order: the scattered reads of one walk in one call.
+    readMany(self: Self, parts: Vec<i64>): bytes throws IoError;
+    writeAt(self: Self, offset: i64, data: bytes): i64 throws IoError;
+    truncate(self: Self, length: i64): i64 throws IoError;
+    sync(self: Self): bool throws IoError;
+    size(self: Self): i64 throws IoError;
+    dispose(self: Self): bool;
+    // Gives the file to the root task of its thread: it stays open past the end of the task that opened it, until close
+    // or the thread ends (a page cache keeps it for the reads of any task). False when it cannot; its opener closes it.
+    last(self: Self): bool;
+}
+
+/** The most bytes of a file held whole in memory until sync (fs/bucket.vok, fs/sealed.vok; replaceRange seals bigger
+ * sealed files). */
+export const WRITE_LIMIT: i64 = 67108864;
+/** EFBIG: a held file would pass WRITE_LIMIT. */
+export const TOO_BIG: i64 = -27;
+/** The PARTS of FILE (offset and count pairs) in their order, each read whole. */
+export function readParts(file: File, parts: Vec<i64>): bytes throws IoError {
+    let out = b""; let i: i64 = 0;
+    while (i + 1 < parts.length) {
+        const part = file.readAt(parts[i], parts[i + 1]);
+        if (part.length !== parts[i + 1]) { throw osError(INVALID_ARGUMENT); }
+        out += part; i += 2;
+    }
+    return out;
+}
+/** COUNT bytes of the held bytes DATA from OFFSET, fewer at their end. */
+function heldRange(data: bytes, offset: i64, count: i64): bytes throws IoError {
+    if (offset < 0 || count < 0) { throw osError(INVALID_ARGUMENT); }
+    let end = data.length; if (count < end - offset) { end = offset + count; }
+    if (offset >= end) { return b""; }
+    return data.slice(offset, end);
+}
+/** The held bytes HELD with DATA written at OFFSET; a gap before it reads as zeros. */
+function heldWrite(held: bytes, offset: i64, data: bytes): bytes throws IoError {
+    if (offset < 0 || offset > WRITE_LIMIT - data.length) { throw osError(TOO_BIG); }
+    let out = held;
+    if (offset > out.length) { const gap: bytes = new Array(offset - out.length).fill(0u); out += gap; }
+    if (offset === out.length) { return out + data; }
+    let end = offset + data.length; let tail = b""; if (end < out.length) { tail = out.slice(end, out.length); }
+    return out.slice(0, offset) + data + tail;
+}
+/** The held bytes HELD cut to LENGTH, or grown to it with zeros. */
+function heldTruncate(held: bytes, length: i64): bytes throws IoError {
+    if (length < 0 || length > WRITE_LIMIT) { throw osError(INVALID_ARGUMENT); }
+    if (length <= held.length) { return held.slice(0, length); }
+    const gap: bytes = new Array(length - held.length).fill(0u);
+    return held + gap;
+}
+/** A disk whose write opens hold the file whole in memory (fs/bucket.vok, fs/sealed.vok). */
+export interface Keeper {
+    // The bytes of PATH replaced by DATA, durable when it returns.
+    keep(self: Self, path: string, data: bytes): bool throws IoError;
+    sync(self: Self): bool throws IoError;
+}
+// BASE is the version the open found, read in only when a read or a write needs its bytes: a sync-only open (the
+// store's syncKept) costs no read.
+// Its state is in cells, not Refs: a Disk method that changes a Ref cannot cross Task.thread (Bucket).
+type Held = {
+    disk: Keeper;
+    path: string;
+    data: Task.Cell<bytes>;
+    dirty: Task.Atomic;
+    poisoned: Task.Atomic;
+    base: Task.Cell<Option<File>>;
+};
+/** A write open of PATH on DISK that holds its bytes until sync or close; BASE is the version found, if any. */
+export function heldOpen(disk: Keeper, path: string, base: Option<File>): File {
+    return holding(disk, path, b"", base === undefined, base);
+}
+/** DATA as an unchanged write open of PATH: a source of bytes already in memory. */
+export function heldSource(disk: Keeper, path: string, data: bytes): File {
+    return holding(disk, path, data, false, undefined);
+}
+function holding(disk: Keeper, path: string, data: bytes, dirty: bool, base: Option<File>): File {
+    const file: Held = {
+        disk: disk,
+        path: path,
+        data: Task.lasting(data),
+        dirty: Task.atomic(dirty ? 1 : 0),
+        poisoned: Task.atomic(0),
+        base: Task.lasting(base)
+    };
+    return file;
+}
+/** The bytes of the file, the base version's read in first when the open found one. */
+function Held.held(self: Held): bytes throws IoError {
+    if (self.poisoned.load() !== 0) { throw osError(IO_FAILURE); }
+    const found = self.base.load();
+    if (found === undefined) { return self.data.load(); }
+    let data = b"";
+    let fault: Option<IoError> = undefined;
+    try { data = found.readExact(0, found.size()); } catch (error) { fault = error; }
+    finally { found.dispose(); self.base.store(undefined); }
+    if (fault !== undefined) { self.poisoned.store(1); throw fault; }
+    self.data.store(data);
+    return data;
+}
+function Held.readAt(self: Held, offset: i64, count: i64): bytes throws IoError {
+    return heldRange(self.held(), offset, count);
+}
+function Held.readMany(self: Held, parts: Vec<i64>): bytes throws IoError { return readParts(self, parts); }
+function Held.writeAt(self: Held, offset: i64, data: bytes): i64 throws IoError {
+    if (self.poisoned.load() !== 0) { throw osError(IO_FAILURE); }
+    const next = heldWrite(self.held(), offset, data);
+    self.data.store(next);
+    self.dirty.store(1);
+    return data.length;
+}
+function Held.truncate(self: Held, length: i64): i64 throws IoError {
+    if (self.poisoned.load() !== 0) { throw osError(IO_FAILURE); }
+    const next = heldTruncate(self.held(), length);
+    self.data.store(next);
+    self.dirty.store(1);
+    return length;
+}
+/** The held bytes kept by the disk when they changed, else a sync of the disk. */
+function Held.sync(self: Held): bool throws IoError {
+    if (self.poisoned.load() !== 0) { throw osError(IO_FAILURE); }
+    if (self.dirty.load() === 0) { return self.disk.sync(); }
+    void self.disk.keep(self.path, self.data.load());
+    self.dirty.store(0);
+    return true;
+}
+function Held.size(self: Held): i64 throws IoError {
+    if (self.poisoned.load() !== 0) { throw osError(IO_FAILURE); }
+    const found = self.base.load();
+    if (found !== undefined) { return found.size(); } else { return self.data.load().length; }
+}
+function Held.last(self: Held): bool {
+    const found = self.base.load();
+    return found === undefined || found.last();
+}
+/** False when the last keep failed or the handle was poisoned: the file then keeps its old bytes. */
+function Held.dispose(self: Held): bool {
+    let synced = self.poisoned.load() === 0 && self.dirty.load() === 0;
+    if (self.poisoned.load() === 0 && !synced) {
+        try { self.sync(); synced = true; } catch { /* not synced: synced stays false */ }
+    }
+    const found = self.base.load();
+    if (found !== undefined) { found.dispose(); }
+    self.data.dispose(); self.base.dispose();
+    return synced;
+}
+/** Caller-admitted physical window; closes the temporary handle on every path. */
+export function Disk.readRange(self: Disk, path: string, offset: i64, count: i64, limit: i64): bytes throws IoError {
+    // A range past the end of the file fails its exact read (EIO), so the file needs no size call: one open and one read.
+    if (offset < 0 || count < 0 || count > limit || offset > 9223372036854775807 - count) {
+        throw osError(-22);
+    }
+    const file = self.open(path, READ);
+    try {
+        return file.readExact(offset, count);
+    } finally {
+        const closed = file.dispose();
+        if (!closed) { throw osError(-5); }
+    }
+}
+/** A cursor over the names of a folder of a disk. */
+export interface Entries {
+    read(self: Self, limit: i64): Vec<string> throws IoError;
+    dispose(self: Self): bool;
+}
+/** A store of named files: a folder, a set of folders, a quota, or nowhere. */
+export interface Disk {
+    list(self: Self, path: string): Vec<string> throws IoError;
+    entries(self: Self, path: string): Entries throws IoError;
+    open(self: Self, path: string, mode: i64): File throws IoError;
+    readFile(self: Self, path: string): bytes throws IoError;
+    replaceFile(self: Self, path: string, data: bytes): i64 throws IoError;
+    replaceRange(
+        self: Self, path: string, source: File, start: i64, length: i64, windowBytes: i64
+    ): i64 throws IoError;
+    remove(self: Self, path: string): bool throws IoError;
+    // TO names the bytes of FROM, which no one writes again: the same file where the disk can (a hard link or a clone),
+    // else a copy (an object store, a sealed disk). A log adopts a load's run file this way (db/core/log.vok).
+    link(self: Self, from: string, to: string): bool throws IoError;
+    sync(self: Self): bool throws IoError;
+}
+/** TO as a copy of FROM on DISK: the link of a disk that cannot name one file twice. */
+export function copyLink(disk: Disk, from: string, to: string): bool throws IoError {
+    const source = disk.open(from, READ);
+    let size: i64 = 0;
+    let copied: i64 = 0;
+    let fault: Option<IoError> = undefined;
+    try { size = source.size(); copied = disk.replaceRange(to, source, 0, size, LINK_WINDOW); } catch (e) { fault = e; }
+    const closed = source.dispose();
+    if (fault !== undefined) { throw fault; }
+    if (copied !== size || !closed) { throw osError(IO_FAILURE); }
+    return true;
+}
+/** The bytes copyLink moves at a time. */
+const LINK_WINDOW: i64 = 1048576;
+
+/** The disks of one node as one Disk (node start --disks): a file lives on the first disk of the rendezvous order of
+ * its name over the disks, so each disk takes an even share of the blobs, and a disk added later moves no file (a read
+ * looks at the other disks after the first). A write that a full disk refuses (NO_SPACE) goes to the next disk of the
+ * order; a file that exists stays on its disk. */
+type DiskSet = { disks: Vec<Disk>; };
+type SetCursor = { cursors: Vec<Entries>; at: Task.Cell<i64>; seen: Task.Cell<Map<string, bool>>; };
+/** A disk that spreads its files over DISKS, or the one disk. */
+export function diskSet(disks: Vec<Disk>): Disk {
+    if (disks.length === 1) { return disks[0]; }
+    const set: DiskSet = { disks: disks };
+    return set;
+}
+function DiskSet.order(self: DiskSet, path: string): Vec<i64> {
+    let scored: Vec<u64> = []; let taken: Vec<bool> = []; let order: Vec<i64> = [];
+    const named = fnv1a64(utf8(path));
+    for (const i of range(0, self.disks.length)) {
+        // The disk number continues the path's FNV-1a as one more step; a change moves every file to another disk.
+        let h = (named ^ u64(i + 1)).wrappingMul(1099511628211u);
+        h = h ^ (h >> 29u);
+        scored.push(h); taken.push(false);
+    }
+    for (const n of range(0, scored.length)) {
+        let best: i64 = -1;
+        for (const i of range(0, scored.length)) {
+            if (!taken[i] && (best < 0 || scored[i] > scored[best])) { best = i; }
+        }
+        taken[best] = true;
+        order.push(best);
+    }
+    return order;
+}
+/** The disk that holds PATH, else none. */
+function DiskSet.holder(self: DiskSet, path: string): Option<i64> {
+    for (const i of self.order(path)) {
+        try { const file = self.disks[i].open(path, READ); file.dispose(); return i; } catch { /* not on this disk: the next one */ }
+    }
+    return undefined;
+}
+function DiskSet.list(self: DiskSet, path: string): Vec<string> throws IoError {
+    let seen = new Map<string, bool>(); let out: Vec<string> = [];
+    for (const disk of self.disks) {
+        for (const name of disk.list(path)) {
+            if (seen.get(name) === undefined) { seen.set(name, true); out.push(name); }
+        }
+    }
+    return out;
+}
+function DiskSet.entries(self: DiskSet, path: string): Entries throws IoError {
+    let cursors: Vec<Entries> = [];
+    try {
+        for (const disk of self.disks) { cursors.push(disk.entries(path)); }
+    } catch (error) {
+        for (const c of cursors) { c.dispose(); }
+        throw error;
+    }
+    const cursor: SetCursor = {
+        cursors: cursors,
+        at: Task.lasting<i64>(0),
+        seen: Task.lasting<Map<string, bool>>(new Map<string, bool>())
+    };
+    return cursor;
+}
+function SetCursor.read(self: SetCursor, limit: i64): Vec<string> throws IoError {
+    if (limit < 1) { return []; }
+    let seen = self.seen.load();
+    while (self.at.load() < self.cursors.length) {
+        const page = self.cursors[self.at.load()].read(limit);
+        if (page.length === 0) {
+            self.at.store(self.at.load() + 1);
+            continue;
+        }
+        let unique: Vec<string> = [];
+        for (const name of page) {
+            if (seen.get(name) === undefined) {
+                seen.set(name, true);
+                unique.push(name);
+            }
+        }
+        if (unique.length > 0) {
+            self.seen.store(seen);
+            return unique;
+        }
+    }
+    self.seen.store(seen);
+    return [];
+}
+function SetCursor.dispose(self: SetCursor): bool {
+    let ok = true;
+    for (const c of self.cursors) { if (!c.dispose()) { ok = false; } }
+    self.at.dispose();
+    self.seen.dispose();
+    return ok;
+}
+function DiskSet.open(self: DiskSet, path: string, mode: i64): File throws IoError {
+    const i2 = self.holder(path);
+    if (i2 !== undefined) { return self.disks[i2].open(path, mode); }
+    if ((mode & CREATE) === 0) { throw osError(NOT_FOUND); }
+    let last: IoError = osError(NO_SPACE);
+    for (const i of self.order(path)) {
+        try {
+            const file = self.disks[i].open(path, mode);
+            return file;
+        } catch (e) {
+            if (e.code !== NO_SPACE) { throw e; }
+            last = e;
+        }
+    }
+    throw last;
+}
+/** The disks a write of PATH tries in turn: the one that holds it, else the order of its name; the next one takes a
+ * write that a full disk refuses (NO_SPACE). No callback: a Disk is captured by threads (db/server/server.vok startBody), and
+ * a closure among a Disk's methods failed every VokDB build with E_EFFECT (QA 10/17). */
+function DiskSet.targets(self: DiskSet, path: string): Vec<i64> {
+    const i = self.holder(path);
+    if (i !== undefined) { return [i]; } else { return self.order(path); }
+}
+function DiskSet.readFile(self: DiskSet, path: string): bytes throws IoError {
+    const i = self.holder(path);
+    if (i !== undefined) { return self.disks[i].readFile(path); } else { throw osError(NOT_FOUND); }
+}
+function DiskSet.replaceFile(self: DiskSet, path: string, data: bytes): i64 throws IoError {
+    let last: IoError = osError(NO_SPACE);
+    for (const i of self.targets(path)) {
+        try {
+            const n = self.disks[i].replaceFile(path, data);
+            return n;
+        } catch (e) {
+            if (e.code !== NO_SPACE) { throw e; }
+            last = e;
+        }
+    }
+    throw last;
+}
+function DiskSet.replaceRange(
+    self: DiskSet, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    let last: IoError = osError(NO_SPACE);
+    for (const i of self.targets(path)) {
+        try {
+            const n = self.disks[i].replaceRange(path, source, start, length, windowBytes);
+            return n;
+        } catch (e) {
+            if (e.code !== NO_SPACE) { throw e; }
+            last = e;
+        }
+    }
+    throw last;
+}
+function DiskSet.remove(self: DiskSet, path: string): bool throws IoError {
+    let removed = false;
+    for (const disk of self.disks) {
+        try {
+            const done = disk.remove(path);
+            if (done) { removed = true; }
+        } catch (e) {
+            if (e.code !== NOT_FOUND) { throw e; }
+        }
+    }
+    return removed;
+}
+/** TO on the disk that holds FROM. */
+function DiskSet.link(self: DiskSet, from: string, to: string): bool throws IoError {
+    const i = self.holder(from);
+    if (i !== undefined) { return self.disks[i].link(from, to); } else { throw osError(NOT_FOUND); }
+}
+function DiskSet.sync(self: DiskSet): bool throws IoError {
+    let ok = true;
+    for (const disk of self.disks) { if (!(disk.sync())) { ok = false; } }
+    return ok;
+}
+
+/** A directory of the real file system. */
+export type DirDisk = { dir: Dir; };
+type StreamFile = { stream: Stream; };
+type DirectoryCursor = { cursor: DirectoryEntries; };
+function DirectoryCursor.read(self: DirectoryCursor, limit: i64): Vec<string> throws IoError {
+    return self.cursor.read(limit);
+}
+function DirectoryCursor.dispose(self: DirectoryCursor): bool { return self.cursor.dispose(); }
+/** The disk of the folder DIR. */
+export function diskOf(dir: Dir): Disk { const d: DirDisk = { dir: dir }; return d; }
+
+function StreamFile.readMany(self: StreamFile, parts: Vec<i64>): bytes throws IoError {
+    return self.stream.readMany(parts);
+}
+function StreamFile.readAt(self: StreamFile, offset: i64, count: i64): bytes throws IoError {
+    return self.stream.readAt(offset, count);
+}
+function StreamFile.writeAt(self: StreamFile, offset: i64, data: bytes): i64 throws IoError {
+    return self.stream.writeAt(offset, data);
+}
+function StreamFile.truncate(self: StreamFile, length: i64): i64 throws IoError {
+    return self.stream.truncate(length);
+}
+function StreamFile.sync(self: StreamFile): bool throws IoError { return self.stream.sync(); }
+function StreamFile.dispose(self: StreamFile): bool { return self.stream.dispose(); }
+function StreamFile.last(self: StreamFile): bool { try { self.stream.last(); return true; } catch { return false; } }
+function StreamFile.size(self: StreamFile): i64 throws IoError { return (self.stream.info()).size; }
+
+function DirDisk.list(self: DirDisk, path: string): Vec<string> throws IoError { return self.dir.list(path); }
+function DirDisk.entries(self: DirDisk, path: string): Entries throws IoError {
+    const cursor = self.dir.entries(path);
+    const wrapped: DirectoryCursor = {cursor: cursor};
+    return wrapped;
+}
+function DirDisk.open(self: DirDisk, path: string, mode: i64): File throws IoError {
+    const s = self.dir.open(path, mode);
+    const f: StreamFile = { stream: s };
+    return f;
+}
+function DirDisk.readFile(self: DirDisk, path: string): bytes throws IoError { return self.dir.readFile(path); }
+function DirDisk.replaceFile(self: DirDisk, path: string, data: bytes): i64 throws IoError {
+    return self.dir.replaceFile(path, data);
+}
+function DirDisk.replaceRange(
+    self: DirDisk, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    copyRangeCredit(start, 0, length, windowBytes);
+    return self.dir.replaceWith(path, stream => {
+        const target: File = StreamFile(stream);
+        return source.copyRangeTo(target, start, 0, length, windowBytes);
+    });
+}
+function DirDisk.remove(self: DirDisk, path: string): bool throws IoError { return self.dir.remove(path); }
+function DirDisk.link(self: DirDisk, from: string, to: string): bool throws IoError {
+    self.dir.cloneFile(from, self.dir, to, true); return true;
+}
+function DirDisk.sync(self: DirDisk): bool throws IoError { return self.dir.sync(); }
+
+/** A disk where every operation fails: an engine that only holds what it is given (the
+ * forwarding loops of db/server/server.vok) never reaches it. */
+type Nowhere = { code: i64; };
+/** A disk that fails each operation with an I/O error. */
+export function nowhere(): Disk { const n: Nowhere = { code: -5 }; return n; }
+/** A file that fails each operation with an I/O error. */
+export function nowhereFile(): File { const n: Nowhere = { code: -5 }; return n; }
+function Nowhere.list(self: Nowhere, path: string): Vec<string> throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.entries(self: Nowhere, path: string): Entries throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.open(self: Nowhere, path: string, mode: i64): File throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.readFile(self: Nowhere, path: string): bytes throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.replaceFile(self: Nowhere, path: string, data: bytes): i64 throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.replaceRange(
+    self: Nowhere, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.remove(self: Nowhere, path: string): bool throws IoError { throw osError(self.code); }
+function Nowhere.link(self: Nowhere, from: string, to: string): bool throws IoError { throw osError(self.code); }
+function Nowhere.sync(self: Nowhere): bool throws IoError { throw osError(self.code); }
+function Nowhere.readMany(self: Nowhere, parts: Vec<i64>): bytes throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.readAt(self: Nowhere, offset: i64, count: i64): bytes throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.writeAt(self: Nowhere, offset: i64, data: bytes): i64 throws IoError {
+    throw osError(self.code);
+}
+function Nowhere.truncate(self: Nowhere, length: i64): i64 throws IoError { throw osError(self.code); }
+function Nowhere.size(self: Nowhere): i64 throws IoError { throw osError(self.code); }
+function Nowhere.dispose(self: Nowhere): bool { return true; }
+function Nowhere.last(self: Nowhere): bool { return true; }
+
+// ENOSPC: what a full disk answers, and what a quota answers past its limit.
+export {NO_SPACE} from "vok/system";
+
+/** A quota owns its namespace exclusively. One gate serializes admission across yielding
+ * I/O; every handle for an entry shares its size. Replaced/unlinked entries remain charged
+ * while handles keep their bytes alive. Atomic replacement also admits the staging bytes.
+ * Uncertain mutation or size/close refuses further mutations until the disk is reopened. */
+const QUOTA_IO: i64 = -5;
+const QUOTA_ARGUMENT: i64 = -22;
+const QUOTA_CLOSED: i64 = -9;
+const QUOTA_MAX_BYTES: i64 = 9223372036854775807;
+/** LINKS: the paths that name the entry (Disk.link names one twice). */
+type QuotaEntry = { size: i64; handles: i64; links: i64; };
+/** What a quota counts, held by whoever holds its gate: the entry of each path by number (an open file keeps the entry
+ * of a path that was replaced or removed), and the entry of each open file. It lives in the gate, not in a cell for
+ * each path or file: such a cell ended with the task that made it, the first to open the path, and the next open of
+ * the path faulted (R014). Moving it in and out of the gate copies nothing. */
+type QuotaBook = { paths: Map<string, i64>; entries: Map<i64, QuotaEntry>; files: Map<i64, i64>; next: i64; };
+type QuotaDisk = {
+    inner: Disk;
+    used: Task.Cell<i64>;
+    held: Task.Cell<i64>;
+    limit: i64;
+    gate: Task.Channel<QuotaBook>;
+    stopped: Task.Cell<bool>;
+};
+type QuotaFile = { inner: File; owner: QuotaDisk; entry: i64; id: i64; };
+/** Bytes charged (USED) include retained open entries and admitted in-flight replacements. HELD is the part of USED
+ * that removed or replaced files keep only while a handle is open: their bytes go at its close. */
+export type Quota = { disk: Disk; used: Task.Cell<i64>; held: Task.Cell<i64>; owner: QuotaDisk; };
+/** The bytes of the file NAME of INNER, measured by opening it. */
+function sizeOf(inner: Disk, name: string): i64 throws IoError {
+    const file = inner.open(name, READ);
+    let measured: i64 = 0;
+    let fault: Option<IoError> = undefined;
+    try { measured = file.size(); } catch (e) { fault = e; }
+    const closed = file.dispose();
+    if (!closed) { throw osError(QUOTA_IO); }
+    if (fault !== undefined) { throw fault; }
+    const size = measured;
+    if (size < 0) { throw osError(QUOTA_ARGUMENT); }
+    return size;
+}
+/** INNER with a limit of LIMIT bytes over all its files. It fails when it cannot measure the files that are there. */
+export function quotaDisk(inner: Disk, limit: i64): Quota throws IoError {
+    if (limit < 0) { throw osError(QUOTA_ARGUMENT); }
+    let used: i64 = 0;
+    let book: QuotaBook = {
+        paths: new Map<string, i64>(), entries: new Map<i64, QuotaEntry>(), files: new Map<i64, i64>(), next: 0
+    };
+    for (const name of inner.list("")) {
+        const size = sizeOf(inner, name);
+        if (size > QUOTA_MAX_BYTES - used) { throw osError(QUOTA_ARGUMENT); }
+        used += size; book.add(name, size);
+    }
+    const total = Task.cell<i64>(used); const gate = Task.crossing<QuotaBook>(1); Task.handOff(gate, book);
+    const held = Task.cell<i64>(0);
+    const owner: QuotaDisk = {inner: inner, used: total, held: held, limit: limit, gate: gate, stopped: Task.cell<bool>(false)};
+    return {disk: owner, used: total, held: held, owner: owner};
+}
+/** Measures again the files of the folder that no handle holds, so the charge follows what another program wrote or
+ * removed there; an open file keeps the charge its writes made. Measured once at open, a removed file's bytes stayed
+ * charged until a restart. */
+export function Quota.remeasure(self: Quota): bool throws IoError {
+    let book = Task.receiveMoved(self.owner.gate);
+    try {
+        return self.owner.remeasureLocked(book);
+    } finally {
+        Task.handOff(self.owner.gate, book);
+    }
+}
+function QuotaDisk.remeasureLocked(self: QuotaDisk, book: mut QuotaBook): bool throws IoError {
+    if (self.stopped.load()) { throw osError(QUOTA_IO); }
+    const names = self.inner.list("");
+    let present = new Map<string, bool>();
+    for (const name of names) { present.set(name, true); }
+    let gone: Vec<string> = [];
+    for (const path of book.paths.keys()) { if (present.get(path) === undefined) { gone.push(path); } }
+    for (const path of gone) { self.retire(book, path, book.paths.get(path)); }
+    for (const name of names) {
+        const known = book.paths.get(name);
+        if (known !== undefined && book.entries.get(known)!.handles > 0) { continue; }
+        const size = sizeOf(self.inner, name);
+        if (known === undefined) { self.used.store(self.used.load() + size); book.add(name, size); }
+        else { self.record(book, known, size); }
+    }
+    return true;
+}
+/** A new entry of SIZE bytes for PATH; its number. A file that two paths name is counted twice when a quota measures
+ * the folder at its start: the charge is never less than the bytes. */
+function QuotaBook.add(self: mut QuotaBook, path: string, size: i64): i64 {
+    const id = self.next; self.next += 1;
+    self.entries.set(id, {size: size, handles: 0, links: 1}); self.paths.set(path, id);
+    return id;
+}
+function QuotaDisk.admit(self: QuotaDisk, bytes: i64): bool throws IoError {
+    if (bytes < 0) { throw osError(QUOTA_ARGUMENT); }
+    if (bytes > 0 && bytes > self.limit - self.used.load()) { throw osError(NO_SPACE); }
+    self.used.store(self.used.load() + bytes); return true;
+}
+function QuotaDisk.record(self: QuotaDisk, book: mut QuotaBook, entry: i64, size: i64): bool throws IoError {
+    let next = book.entries.get(entry)!;
+    if (size < 0 || size > QUOTA_MAX_BYTES - (self.used.load() - next.size)) {
+        self.stopped.store(true);
+        throw osError(QUOTA_IO);
+    }
+    self.used.store(self.used.load() - next.size + size);
+    if (next.links === 0) { self.held.store(self.held.load() - next.size + size); }
+    next.size = size;
+    book.entries.set(entry, next);
+    return true;
+}
+/** Reconcile even an errored/short write using the actual inode size. A failed size keeps
+ * its conservative reservation and poisons admission rather than inventing quota headroom. */
+function QuotaFile.settle(self: QuotaFile, book: mut QuotaBook): bool throws IoError {
+    let size: i64;
+    try { size = self.inner.size(); } catch (error) { self.owner.stopped.store(true); throw error; }
+    const reserved = book.entries.get(self.entry)!.size;
+    self.owner.record(book, self.entry, size);
+    if (size > reserved) { self.owner.stopped.store(true); throw osError(QUOTA_IO); }
+    return true;
+}
+function QuotaFile.reserve(self: QuotaFile, book: mut QuotaBook, size: i64): bool throws IoError {
+    let value = book.entries.get(self.entry)!;
+    self.owner.admit(size - value.size);
+    value.size = size;
+    book.entries.set(self.entry, value);
+    return true;
+}
+function quotaStopped(): IoError { return osError(QUOTA_IO); }
+function QuotaDisk.find(self: QuotaDisk, book: mut QuotaBook, path: string): Option<i64> throws IoError {
+    const known = book.paths.get(path);
+    if (known !== undefined) { return known; }
+    let opened: Option<File> = undefined;
+    try { opened = self.inner.open(path, READ); } catch (error) {
+        if (error.code === NOT_FOUND) { return undefined; }
+        throw error;
+    }
+    const file = opened!;
+    let measured: i64 = 0; let fault: Option<IoError> = undefined;
+    try { measured = file.size(); } catch (error) { fault = error; }
+    const closed = file.dispose();
+    if (!closed) { self.stopped.store(true); throw osError(QUOTA_IO); }
+    if (fault !== undefined) { throw fault; }
+    if (measured < 0) { throw osError(QUOTA_IO); }
+    self.admit(measured);
+    const id = book.add(path, measured);
+    return id;
+}
+function QuotaDisk.retire(self: QuotaDisk, book: mut QuotaBook, path: string, entry: Option<i64>): void {
+    const id = entry;
+    if (id !== undefined) {
+        let value = book.entries.get(id)!;
+        value.links -= 1;
+        if (value.links === 0 && value.handles === 0) {
+            self.used.store(self.used.load() - value.size);
+            book.entries.delete(id);
+        }
+        else {
+            if (value.links === 0) { self.held.store(self.held.load() + value.size); }
+            book.entries.set(id, value);
+        }
+    }
+    book.paths.delete(path);
+}
+function QuotaDisk.list(self: QuotaDisk, path: string): Vec<string> throws IoError { return self.inner.list(path); }
+function QuotaDisk.entries(self: QuotaDisk, path: string): Entries throws IoError { return self.inner.entries(path); }
+// Each operation takes the book from the gate and gives it back, without a closure over it: a call of a closure counts as
+// reading and writing Refs, and a cold column is read through open on a forwarding thread, which may not
+// (db/core/segment.vok readSpan).
+function QuotaDisk.open(self: QuotaDisk, path: string, mode: i64): File throws IoError {
+    let book = Task.receiveMoved(self.gate);
+    try { return self.openLocked(book, path, mode); } finally { Task.handOff(self.gate, book); }
+}
+function QuotaDisk.openLocked(self: QuotaDisk, book: mut QuotaBook, path: string, mode: i64): File throws IoError {
+    if (self.stopped.load()) { throw quotaStopped(); }
+    const known = self.find(book, path);
+    let opened: Option<File> = undefined;
+    try { opened = self.inner.open(path, mode); } catch (error) {
+        if ((mode & (WRITE | CREATE | TRUNCATE)) !== 0 && error.code !== NOT_FOUND) { self.stopped.store(true); }
+        throw error;
+    }
+    const file = opened!;
+    let entry: i64 = 0;
+    if (known !== undefined) { entry = known; } else { entry = book.add(path, 0); }
+    let size: i64 = 0;
+    try { size = file.size(); } catch (error) { self.stopped.store(true); file.dispose(); throw error; }
+    const previous = book.entries.get(entry)!.size;
+    try { self.record(book, entry, size); } catch (error) { file.dispose(); throw error; }
+    if (size > previous) { self.stopped.store(true); file.dispose(); throw osError(QUOTA_IO); }
+    let value = book.entries.get(entry)!; value.handles += 1; book.entries.set(entry, value);
+    const id = book.next; book.next += 1; book.files.set(id, entry);
+    const wrapped: QuotaFile = {inner: file, owner: self, entry: entry, id: id};
+    return wrapped;
+}
+function QuotaDisk.readFile(self: QuotaDisk, path: string): bytes throws IoError {
+    // The raw read holds an inode internally; keep replacement/unlink from overlooking it.
+    let book = Task.receiveMoved(self.gate);
+    // A missing file throws here: the gate is handed back in the finally, or every later use of the quota waits forever.
+    try { return self.inner.readFile(path); } finally { Task.handOff(self.gate, book); }
+}
+function QuotaDisk.replaceFile(self: QuotaDisk, path: string, data: bytes): i64 throws IoError {
+    let book = Task.receiveMoved(self.gate);
+    try {
+        return self.publish(book, path, data.length, () => { return self.inner.replaceFile(path, data); });
+    } finally {
+        Task.handOff(self.gate, book);
+    }
+}
+function QuotaDisk.replaceRange(
+    self: QuotaDisk, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    copyRangeCredit(start, 0, length, windowBytes);
+    let book = Task.receiveMoved(self.gate);
+    try {
+        return self.publish(book, path, length, () => {
+            return self.inner.replaceRange(path, source, start, length, windowBytes);
+        });
+    } finally {
+        Task.handOff(self.gate, book);
+    }
+}
+function QuotaDisk.publish(
+    self: QuotaDisk, book: mut QuotaBook, path: string, length: i64, replace: () => i64 throws IoError
+): i64 throws IoError {
+    if (self.stopped.load()) { throw quotaStopped(); }
+    const old = self.find(book, path); self.admit(length);
+    let written: i64 = 0;
+    try { written = replace(); } catch (error) { self.stopped.store(true); throw error; }
+    if (written !== length) { self.stopped.store(true); throw osError(QUOTA_IO); }
+    self.retire(book, path, old);
+    book.add(path, written);
+    return written;
+}
+function QuotaDisk.remove(self: QuotaDisk, path: string): bool throws IoError {
+    let book = Task.receiveMoved(self.gate);
+    try { return self.removeLocked(book, path); } finally { Task.handOff(self.gate, book); }
+}
+function QuotaDisk.removeLocked(self: QuotaDisk, book: mut QuotaBook, path: string): bool throws IoError {
+    if (self.stopped.load()) { throw quotaStopped(); }
+    const old = self.find(book, path);
+    try {
+        const removed = self.inner.remove(path);
+        if (removed) { self.retire(book, path, old); }
+        return removed;
+    } catch (error) {
+        if (old !== undefined) { self.stopped.store(true); }
+        throw error;
+    }
+}
+/** TO names the bytes of FROM: admit its size conservatively (copyLink disks duplicate storage) and retire any overwritten TO. */
+function QuotaDisk.link(self: QuotaDisk, from: string, to: string): bool throws IoError {
+    let book = Task.receiveMoved(self.gate);
+    try { return self.linkLocked(book, from, to); } finally { Task.handOff(self.gate, book); }
+}
+function QuotaDisk.linkLocked(self: QuotaDisk, book: mut QuotaBook, from: string, to: string): bool throws IoError {
+    if (self.stopped.load()) { throw quotaStopped(); }
+    const entry = self.find(book, from);
+    if (entry === undefined) { throw osError(NOT_FOUND); }
+    if (from === to) { return true; }
+    const old = self.find(book, to);
+    const size = book.entries.get(entry)!.size;
+    self.admit(size);
+    try {
+        self.inner.link(from, to);
+    } catch (error) {
+        self.stopped.store(true);
+        throw error;
+    }
+    self.retire(book, to, old);
+    book.add(to, size);
+    return true;
+}
+function QuotaDisk.sync(self: QuotaDisk): bool throws IoError { return self.inner.sync(); }
+function QuotaFile.readMany(self: QuotaFile, parts: Vec<i64>): bytes throws IoError {
+    return self.inner.readMany(parts);
+}
+function QuotaFile.readAt(self: QuotaFile, offset: i64, count: i64): bytes throws IoError {
+    return self.inner.readAt(offset, count);
+}
+function QuotaFile.writeAt(self: QuotaFile, offset: i64, data: bytes): i64 throws IoError {
+    let book = Task.receiveMoved(self.owner.gate);
+    try { return self.writeLocked(book, offset, data); } finally { Task.handOff(self.owner.gate, book); }
+}
+function QuotaFile.writeLocked(self: QuotaFile, book: mut QuotaBook, offset: i64, data: bytes): i64 throws IoError {
+    if (self.owner.stopped.load()) { throw quotaStopped(); }
+    if (!book.files.has(self.id)) { throw osError(QUOTA_CLOSED); }
+    if (offset < 0 || data.length > QUOTA_MAX_BYTES - offset) { throw osError(QUOTA_ARGUMENT); }
+    const old = book.entries.get(self.entry)!.size;
+    let target = offset + data.length;
+    if (data.length === 0 || target < old) { target = old; }
+    self.reserve(book, target);
+    let written: i64 = 0; let fault: Option<IoError> = undefined;
+    try { written = self.inner.writeAt(offset, data); } catch (error) { fault = error; }
+    let settleFault: Option<IoError> = undefined;
+    try { self.settle(book); } catch (error) { settleFault = error; }
+    if (fault !== undefined) { throw fault; }
+    if (written < 0 || written > data.length) { self.owner.stopped.store(true); throw osError(QUOTA_IO); }
+    if (settleFault !== undefined) { throw settleFault; }
+    return written;
+}
+function QuotaFile.truncate(self: QuotaFile, length: i64): i64 throws IoError {
+    let book = Task.receiveMoved(self.owner.gate);
+    try { return self.truncateLocked(book, length); } finally { Task.handOff(self.owner.gate, book); }
+}
+function QuotaFile.truncateLocked(self: QuotaFile, book: mut QuotaBook, length: i64): i64 throws IoError {
+    if (self.owner.stopped.load()) { throw quotaStopped(); }
+    if (!book.files.has(self.id)) { throw osError(QUOTA_CLOSED); }
+    if (length < 0) { throw osError(QUOTA_ARGUMENT); }
+    const old = book.entries.get(self.entry)!.size; let reserved = length; if (reserved < old) { reserved = old; }
+    self.reserve(book, reserved);
+    let size: i64 = 0; let fault: Option<IoError> = undefined;
+    try { size = self.inner.truncate(length); } catch (error) { fault = error; }
+    try { self.settle(book); } catch (error) { if (fault === undefined) { fault = error; } }
+    if (fault !== undefined) { throw fault; }
+    return size;
+}
+function QuotaFile.sync(self: QuotaFile): bool throws IoError { return self.inner.sync(); }
+function QuotaFile.size(self: QuotaFile): i64 throws IoError { return self.inner.size(); }
+function QuotaFile.last(self: QuotaFile): bool { return self.inner.last(); }
+function QuotaFile.dispose(self: QuotaFile): bool {
+    let book = Task.receiveMoved(self.owner.gate);
+    try {
+        if (!book.files.has(self.id)) { return false; }
+        const closed = self.inner.dispose();
+        if (closed) {
+            book.files.delete(self.id);
+            let value = book.entries.get(self.entry)!;
+            value.handles -= 1;
+            if (value.links === 0 && value.handles === 0) {
+                self.owner.used.store(self.owner.used.load() - value.size);
+                self.owner.held.store(self.owner.held.load() - value.size);
+                book.entries.delete(self.entry);
+            }
+            else { book.entries.set(self.entry, value); }
+        }
+        else { self.owner.stopped.store(true); }
+        return closed;
+    } finally {
+        Task.handOff(self.owner.gate, book);
+    }
+}
+
+// One mutable owner admits buffer and temporary-file bytes for every DB operator.
+// Read-only prepared batches may cross threads; these bookkeeping values may not.
+export {
+    OUT_OF_MEMORY as RESOURCE_MEMORY, CORRUPT_DATA as RESOURCE_CORRUPT, STALE_RESOURCE as RESOURCE_STALE
+} from "vok/system";
+const RESOURCE_HEADER_BYTES: i64 = 120;
+
+const CLAIM_BYTES: i64 = 104;
+const LAST_GENERATION: i64 = 9223372036854775807;
+const NO_FREE_CLAIM: i64 = -1;
+type ResourceClaim = {
+    generation: i64;
+    memory: i64;
+    temporary: i64;
+    active: bool;
+    nextFree: i64;
+    parent: i64;
+    parentGeneration: i64;
+    fence: bool;
+    memoryCeiling: i64;
+    temporaryCeiling: i64;
+    children: i64;
+    childrenMemory: i64;
+    childrenTemporary: i64;
+    /** The ledger's count of claims when this one was issued (Resources.serial, releaseSince). */
+    serial: i64;
+};
+/** A claim on resources: its owner, slot and generation, so an old lease cannot name a reused slot. */
+export type ResourceLease = { owner: Ref<bool>; slot: i64; generation: i64; };
+/** Memory and temporary-disk credit with limits, and the claims that hold it. */
+export type Resources = {
+    identity: Ref<bool>;
+    memoryLimit: i64;
+    temporaryLimit: i64;
+    memoryUsed: i64;
+    temporaryUsed: i64;
+    claims: Vec<ResourceClaim>;
+    cursor: i64;
+    binding: Option<ResourceLease>;
+    /** The claims issued so far: a mark a statement takes before it runs (releaseSince). */
+    serial: i64;
+};
+/** The memory and temporary bytes in use, their limits, and whether the memory is under pressure. */
+export type ResourceUsage = { memory: i64; temporary: i64; memoryLimit: i64; temporaryLimit: i64; pressured: bool; };
+/** Internal geometry comes from one caller-supplied allocator ceiling and temporary/disk
+ * credit. These are admission limits, never an estimate of available memory or RSS. */
+export type ResourcePolicy = {
+    memory: i64;
+    temporary: i64;
+    maxLeases: i64;
+    cacheSlots: i64;
+    pageBytes: i64;
+    manifestBytes: i64;
+    queryBytes: i64;
+    queryRows: i64;
+};
+const HOST_MEMORY_MIN: i64 = 67108864;
+/** What a server process holds before any data, outside every credit: its threads' stacks and allocator arenas and its
+ * binary (an empty vokdb of 73 threads holds 86-102 MB, tests/db/scale). */
+const PROCESS_FIXED_BYTES: i64 = 100663296;
+/** Temporary bytes with no quota: 1 PiB, a bound no disk reaches, which still leaves room to add query credits. */
+const TEMPORARY_UNBOUNDED: i64 = 1125899906842624;
+/** The policy of a database actor: half the runtime's memory limit (Memory.limitBytes, the one owner of the process's
+ * memory) less the process's fixed cost, at least 64 MiB, and spill credit within QUOTA (0: none). Half the whole limit
+ * put a restarted vokdb under 256 MiB at 295 MB: its cells and a scan's window (144 MB) on top of 143 MB held before. Its data (resident and cold columns) takes half of
+ * that again (Engine.dataBudget), and the rest of the limit stays for values no credit counts. A quarter of the memory
+ * available, up to 16 GiB, passed the runtime's 4 GiB on larger hosts: a 100M-row COPY stopped with R011. The server
+ * and the data actor (db/access.vok) both size themselves here. */
+export function hostPolicy(quota: i64): ResourcePolicy throws IoError {
+    let memory = (Memory.limitBytes() - PROCESS_FIXED_BYTES) / 2 / 1048576 * 1048576;
+    if (memory<HOST_MEMORY_MIN) { memory = HOST_MEMORY_MIN; }
+    // Temporary files (spills, a COPY's staged rows) are bounded by the quota, else by the disk itself (ENOSPC): twice the
+    // memory refused a 100M-row COPY of ClickBench's hits with ENOSPC while 539 GB were free.
+    let temporary = TEMPORARY_UNBOUNDED; if (quota > 0) { temporary = quota; }
+    return resourcePolicy(memory, temporary);
+}
+/** The resource policy of MEMORY bytes (at least 1 MiB) and TEMPORARY bytes, with its cache and lease geometry. */
+export function resourcePolicy(memory: i64, temporary: i64): ResourcePolicy throws IoError {
+    if (memory < 1048576 || temporary < 0) { throw osError(INVALID_ARGUMENT); }
+    // The page cache holds a slot per 256 KiB of memory: at most a quarter of the actor in 64 KiB pages, so a fold or a
+    // statement keeps the rest (a slot per 64 KiB filled the actor and refused a memtable fold). Each resident page holds
+    // a lease. The former 128 slots held under 1% of a pgbench scale-10 table, so almost every point read opened the file.
+    let slots = memory / 262144;
+    if (slots < 4) { slots = 4; }
+    if (slots > 262144) { slots = 262144; }
+    let leases = memory / 16384;
+    if (leases > 4096 + slots) { leases = 4096 + slots; }
+    let page = memory / 64;
+    if (page > 65536) { page = 65536; }
+    let manifest = memory / 16;
+    if (manifest > 16777216) { manifest = 16777216; }
+    // One statement may use an eighth of the actor, and its rows follow its bytes (256 each). Replay
+    // and consensus frames reserve four times a statement, so a quarter would take the whole actor
+    // and refuse every reopen. The former memory/16 and 4096-row cap refused a COPY of 2,000 rows
+    // (scale case DB-1).
+    const query = memory / 8; let rows = query / 256; if (rows > 4194304) { rows = 4194304; }
+    return
+    {
+        memory: memory,
+        temporary: temporary,
+        maxLeases: leases,
+        cacheSlots: slots,
+        pageBytes: page,
+        manifestBytes: manifest,
+        queryBytes: query,
+        queryRows: rows
+    }
+    ;
+}
+/** The resources of POLICY. It fails when POLICY is not one that resourcePolicy gives. */
+export function resourcesForPolicy(policy: ResourcePolicy): Resources throws IoError {
+    const canonical = resourcePolicy(policy.memory, policy.temporary);
+    if (canonical !== policy) { throw osError(INVALID_ARGUMENT); }
+    return resources(policy.memory, policy.temporary, policy.maxLeases);
+}
+/** Admission credits include a bounded lease directory. They do not replace the runtime's
+ * allocator accounting or claim to measure RSS. A lease is not clonable ownership. */
+export function resources(memory: i64, temporary: i64, maxLeases: i64): Resources throws IoError {
+    if (memory <= RESOURCE_HEADER_BYTES || temporary < 0 || maxLeases <= 0) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const directory = pageDirectoryReservation(maxLeases, CLAIM_BYTES);
+    if (directory > memory - RESOURCE_HEADER_BYTES) { throw osError(INVALID_ARGUMENT); }
+    let claims: Vec<ResourceClaim> = [];
+
+    for (const i of range(0, maxLeases)) {
+        let nextFree = i + 1;
+        if (nextFree === maxLeases) { nextFree = NO_FREE_CLAIM; }
+        let claim = emptyClaim(0);
+        claim.nextFree = nextFree;
+        claims.push(claim);
+    }
+    return {
+        identity: Memory.create<bool>(true),
+        memoryLimit: memory,
+        temporaryLimit: temporary,
+        memoryUsed: RESOURCE_HEADER_BYTES + directory,
+        temporaryUsed: 0,
+        claims: claims,
+        cursor: 0,
+        binding: undefined,
+        serial: 0
+    };
+}
+/** The bytes in use and the limits. */
+export function Resources.usage(self: Resources): ResourceUsage {
+    return {
+        memory: self.memoryUsed,
+        temporary: self.temporaryUsed,
+        memoryLimit: self.memoryLimit,
+        temporaryLimit: self.temporaryLimit,
+        pressured: self.memoryUsed > self.memoryLimit
+            || self.temporaryUsed > self.temporaryLimit
+    };
+}
+/** Reducing a limit preserves live work and reports pressure; it never invalidates a lease. */
+export function Resources.limit(self: mut Resources, memory: i64, temporary: i64): ResourceUsage throws IoError {
+    if (memory <= 0 || temporary < 0) { throw osError(INVALID_ARGUMENT); }
+    self.memoryLimit = memory;
+    self.temporaryLimit = temporary;
+    return self.usage();
+}
+function emptyClaim(generation: i64): ResourceClaim {
+    return {
+        generation: generation,
+        memory: 0,
+        temporary: 0,
+        active: false,
+        nextFree: NO_FREE_CLAIM,
+        parent: NO_FREE_CLAIM,
+        parentGeneration: 0,
+        fence: false,
+        memoryCeiling: 0,
+        temporaryCeiling: 0,
+        children: 0,
+        childrenMemory: 0,
+        childrenTemporary: 0,
+        serial: 0
+    };
+}
+function Resources.issued(self: Resources, lease: ResourceLease): bool {
+    if (!Memory.sameIdentity(lease.owner, self.identity) || lease.slot < 0 || lease.slot >= self.claims.length) {
+        return false;
+    }
+    const claim = self.claims[lease.slot]; return claim.active && claim.generation === lease.generation;
+}
+function Resources.validFence(self: Resources, lease: ResourceLease): bool {
+    return self.issued(lease) && self.claims[lease.slot].fence;
+}
+function Resources.valid(self: Resources, lease: ResourceLease): bool {
+    if (!self.issued(lease)) { return false; } const claim = self.claims[lease.slot]; if (claim.fence) { return false; }
+    if (claim.parent !== NO_FREE_CLAIM) {
+        const parent: ResourceLease = { owner: self.identity, slot: claim.parent, generation: claim.parentGeneration };
+        if (!self.validFence(parent)) { return false; }
+    }
+    const fence2 = self.binding;
+    if (fence2 === undefined) { return true; } else {
+        return self.validFence(fence2) && claim.parent === fence2.slot && claim.parentGeneration === fence2.generation;
+    }
+}
+/** Headroom is the intersection of global credit and the bound execution cap. */
+export function Resources.available(self: Resources): i64 {
+    let available = self.memoryLimit - self.memoryUsed;
+    const fence = self.binding;
+    if (fence !== undefined) {
+        if (!self.validFence(fence)) { return 0; }
+        const claim = self.claims[fence.slot];
+        const child = claim.memoryCeiling - claim.childrenMemory;
+        if (child < available) { available = child; }
+    }
+    if (available < 0) { return 0; }
+    return available;
+}
+function Resources.admit(self: Resources, memory: i64, temporary: i64): bool throws IoError {
+    if (memory < 0 || temporary < 0) { throw osError(INVALID_ARGUMENT); }
+    if (memory > 0 && memory > self.memoryLimit - self.memoryUsed) { throw osError(RESOURCE_MEMORY); }
+    if (temporary > 0 && temporary > self.temporaryLimit - self.temporaryUsed) { throw osError(NO_SPACE); }
+    const fence = self.binding;
+    if (fence !== undefined) {
+        if (!self.validFence(fence)) { throw osError(RESOURCE_STALE); }
+        const parent = self.claims[fence.slot];
+        if (memory > 0 && memory > parent.memoryCeiling - parent.childrenMemory) {
+            throw osError(RESOURCE_MEMORY);
+        }
+        if (temporary > 0 && temporary > parent.temporaryCeiling - parent.childrenTemporary) {
+            throw osError(NO_SPACE);
+        }
+    }
+    return true;
+}
+function Resources.adjustParent(
+    self: mut Resources, claim: ResourceClaim, memory: i64, temporary: i64, children: i64
+): void {
+    if (claim.parent === NO_FREE_CLAIM) { return; }
+    let parent = self.claims[claim.parent];
+    assert(parent.active && parent.fence && parent.generation === claim.parentGeneration);
+    parent.childrenMemory += memory;
+    parent.childrenTemporary += temporary;
+    parent.children += children;
+    assert(parent.childrenMemory >= 0 && parent.childrenTemporary >= 0 && parent.children >= 0);
+    self.claims[claim.parent] = parent;
+}
+/** A lease of MEMORY and TEMPORARY bytes. It fails when they do not fit. */
+export function Resources.reserve(self: mut Resources, memory: i64, temporary: i64): ResourceLease throws IoError {
+    self.admit(memory, temporary);
+    while (self.cursor !== NO_FREE_CLAIM) {
+        const slot = self.cursor;
+        const old = self.claims[slot];
+        self.cursor = old.nextFree;
+        if (old.generation === LAST_GENERATION) { continue; }
+        const generation = old.generation + 1;
+        let claim = emptyClaim(generation);
+        claim.memory = memory;
+        claim.temporary = temporary;
+        claim.active = true;
+        self.serial += 1;
+        claim.serial = self.serial;
+        const parent = self.binding;
+        if (parent !== undefined) { claim.parent = parent.slot; claim.parentGeneration = parent.generation; }
+        self.adjustParent(claim, memory, temporary, 1);
+        self.claims[slot] = claim;
+        self.memoryUsed += memory;
+        self.temporaryUsed += temporary;
+        return {owner: self.identity, slot: slot, generation: generation};
+    } throw osError(RESOURCE_MEMORY);
+}
+/** Changes LEASE to MEMORY and TEMPORARY bytes. It fails when the lease is stale or the bytes do not fit. */
+export function Resources.resize(
+    self: mut Resources, lease: ResourceLease, memory: i64, temporary: i64
+): bool throws IoError {
+    if (!self.valid(lease)) { throw osError(RESOURCE_STALE); }
+    if (memory < 0 || temporary < 0) { throw osError(INVALID_ARGUMENT); }
+    const old = self.claims[lease.slot];
+    let moreMemory = memory - old.memory;
+    let moreTemporary = temporary - old.temporary;
+    if (moreMemory < 0) { moreMemory = 0; }
+    if (moreTemporary < 0) { moreTemporary = 0; }
+    if (moreMemory > 0 || moreTemporary > 0) { self.admit(moreMemory, moreTemporary); }
+    // An unrestricted actor may finalize a child, but never widen its fence.
+    if (old.parent !== NO_FREE_CLAIM) {
+        const parent = self.claims[old.parent];
+        if (moreMemory > 0 && moreMemory > parent.memoryCeiling - parent.childrenMemory) {
+            throw osError(RESOURCE_MEMORY);
+        }
+        if (moreTemporary > 0 && moreTemporary > parent.temporaryCeiling - parent.childrenTemporary) {
+            throw osError(NO_SPACE);
+        }
+    }
+    self.adjustParent(old, memory - old.memory, temporary - old.temporary, 0);
+    self.memoryUsed = self.memoryUsed - old.memory + memory;
+    self.temporaryUsed = self.temporaryUsed - old.temporary + temporary;
+    let resized = old;
+    resized.memory = memory;
+    resized.temporary = temporary;
+    self.claims[lease.slot] = resized;
+    return true;
+}
+/** Gives back LEASE. It fails when the lease is stale. */
+export function Resources.release(self: mut Resources, lease: ResourceLease): bool throws IoError {
+    if (!self.valid(lease)) { throw osError(RESOURCE_STALE); }
+    const old = self.claims[lease.slot];
+    self.adjustParent(old, -old.memory, -old.temporary, -1);
+    self.memoryUsed -= old.memory;
+    self.temporaryUsed -= old.temporary;
+    let released = emptyClaim(old.generation);
+    released.nextFree = self.cursor;
+    self.claims[lease.slot] = released;
+    self.cursor = lease.slot;
+    return true;
+}
+/** A fence holds no placeholder bytes: its children consume the global grant
+ * once. The already admitted directory owns its metadata and generation. */
+export function Resources.beginFence(self: mut Resources, memory: i64, temporary: i64): ResourceLease throws IoError {
+    if (
+        self.binding !== undefined
+            || memory < 0
+            || temporary < 0
+            || memory > self.memoryLimit
+            || temporary > self.temporaryLimit
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const lease = self.reserve(0, 0);
+    let claim = self.claims[lease.slot];
+    claim.fence = true;
+    claim.memoryCeiling = memory;
+    claim.temporaryCeiling = temporary;
+    self.claims[lease.slot] = claim;
+    return lease;
+}
+/** The bytes in use under the fence FENCE, and its limits. */
+export function Resources.fenceUsage(self: Resources, fence: ResourceLease): ResourceUsage throws IoError {
+    if (!self.validFence(fence)) { throw osError(RESOURCE_STALE); }
+    const claim = self.claims[fence.slot];
+    return { memory: claim.childrenMemory, temporary: claim.childrenTemporary, memoryLimit: claim.memoryCeiling, temporaryLimit: claim.temporaryCeiling, pressured: claim.childrenMemory > claim.memoryCeiling
+        || claim.childrenTemporary > claim.temporaryCeiling };
+}
+function Resources.closeFence(self: mut Resources, fence: ResourceLease): bool throws IoError {
+    if (self.binding !== undefined || !self.validFence(fence)) { throw osError(RESOURCE_STALE); }
+    const claim = self.claims[fence.slot];
+    if (claim.children !== 0 || claim.childrenMemory !== 0 || claim.childrenTemporary !== 0) {
+        throw osError(RESOURCE_MEMORY);
+    }
+    let released = emptyClaim(claim.generation);
+    released.nextFree = self.cursor;
+    self.claims[fence.slot] = released;
+    self.cursor = fence.slot;
+    return true;
+}
+// Moving already admitted bytes between leases neither allocates nor creates quota headroom.
+function Resources.combine(self: mut Resources, target: ResourceLease, source: ResourceLease): bool throws IoError {
+    if (!self.valid(target) || !self.valid(source) || target.same(source)) {
+        throw osError(RESOURCE_STALE);
+    }
+    const a = self.claims[target.slot]; const b = self.claims[source.slot];
+    if (a.parent !== b.parent || a.parentGeneration !== b.parentGeneration) {
+        throw osError(RESOURCE_STALE);
+    }
+    let combined = a;
+    combined.memory += b.memory;
+    combined.temporary += b.temporary;
+    self.claims[target.slot] = combined;
+    self.adjustParent(b, 0, 0, -1);
+    let released = emptyClaim(b.generation);
+    released.nextFree = self.cursor;
+    self.claims[source.slot] = released;
+    self.cursor = source.slot;
+    return true;
+}
+
+/** Releases the claims issued after MARK (a value of Resources.serial), children before their fences: what a statement
+ * left reserved when it ended with a runtime fault, which ran no cleanup (db/sql/exec/stored.vok abandonStored). Left,
+ * they held its fence open and its session's close failed ("not enough memory"), which made storage read-only. The
+ * statement ran alone on its loop, so every claim past the mark is its own. The number of claims released. */
+export function Resources.releaseSince(self: mut Resources, mark: i64): i64 { return self.releaseLeft(mark, undefined); }
+/** Releases the claims still held under FENCE, which stays: what a part of a statement that ended with a runtime fault
+ * left there, when the rest of the statement ran its own cleanup (an INSERT whose source query was lost). Left, they
+ * held the statement's fence open, and the session's close failed and gave its slot up. */
+export function Resources.releaseUnder(self: mut Resources, fence: ResourceLease): i64 {
+    return self.releaseLeft(-1, Option.some(fence));
+}
+function Resources.releaseLeft(self: mut Resources, mark: i64, under: Option<ResourceLease>): i64 {
+    let slots: Vec<i64> = []; let depths: Vec<i64> = []; let deepest: i64 = 0;
+    for (const slot of range(0, self.claims.length)) {
+        const claim = self.claims[slot];
+        if (!claim.active || claim.serial <= mark) { continue; }
+        let parent = claim.parent; let generation = claim.parentGeneration; let depth: i64 = 1;
+        let below = under === undefined;
+        while (parent !== NO_FREE_CLAIM && depth <= self.claims.length) {
+            const above = self.claims[parent];
+            if (!above.active || above.generation !== generation) { break; }
+            if (under !== undefined && parent === under.slot && generation === under.generation) { below = true; }
+            parent = above.parent; generation = above.parentGeneration; depth += 1;
+        }
+        if (!below) { continue; }
+        slots.push(slot); depths.push(depth); if (depth > deepest) { deepest = depth; }
+    }
+    let released: i64 = 0;
+    while (deepest > 0) {
+        for (const i of range(0, slots.length)) {
+            if (depths[i] !== deepest) { continue; }
+            const claim = self.claims[slots[i]];
+            const lease: ResourceLease = { owner: self.identity, slot: slots[i], generation: claim.generation };
+            let done = false;
+            try { claim.fence ? self.closeFence(lease) : self.release(lease); done = true; } catch { /* a lease that is stale is not counted */ }
+            if (done) { released += 1; }
+        }
+        deepest -= 1;
+    }
+    return released;
+}
+/** The ledger's mark for releaseSince. */
+export function resourceSerial(scope: Ref<Resources>): i64 { return Memory.load(scope).serial; }
+/** Resources.releaseUnder on the context's ledger. */
+export function ResourceContext.releaseUnder(self: ResourceContext, fence: ResourceLease): i64 {
+    return Memory.update<Resources, i64>(self.ledger(), (credits: mut Resources): i64 => {
+        return credits.releaseUnder(fence);
+    });
+}
+/** Resources.releaseSince on the context's ledger. */
+export function ResourceContext.releaseSince(self: ResourceContext, mark: i64): i64 {
+    return Memory.update<Resources, i64>(self.ledger(), (credits: mut Resources): i64 => {
+        return credits.releaseSince(mark);
+    });
+}
+/** One accounting capability for shared Store algorithms: an actor's ledger (scoped), or a fence of it whose leases
+ * share its bytes (fenced). It holds the ledger's reference, never a loaded ledger: each operation runs on the ledger in
+ * place, synchronously (apply), and IO between operations reloads it. The one form of each ledger operation. */
+export type ResourceContext = | {
+    kind: "scoped";
+    scope: Ref<Resources>;
+} | {
+    kind: "fenced";
+    scope: Ref<Resources>;
+    fence: ResourceLease;
+};
+/** The ledger the context issues from. */
+function ResourceContext.ledger(self: ResourceContext): Ref<Resources> {
+    switch (self.kind) {
+        case "scoped": { const scope = self.scope; return scope; }
+        case "fenced": { const scope = self.scope; return scope; }
+    }
+}
+/** The fence a fenced context binds its operations to: an admission capability, never published into the ledger. */
+function ResourceContext.binding(self: ResourceContext): Option<ResourceLease> {
+    switch (self.kind) {
+        case "scoped": { return undefined; }
+        case "fenced": { const fence = self.fence; return fence; }
+    }
+}
+/** OPERATION on the ledger in place, under the context's fence. */
+function ResourceContext.apply<T>(
+    self: ResourceContext, operation: (credits: mut Resources) => T throws IoError
+): T throws IoError {
+    const fence = self.binding();
+    const ledger = self.ledger();
+    let credits = Memory.take(ledger);
+    try {
+        credits.binding = fence;
+        const result = operation(credits);
+        credits.binding = undefined;
+        return result;
+    } finally { Memory.store(ledger, credits); }
+}
+// The operation changes the ledger in place: while it runs, the scope holds an empty parked ledger, so `credits` is the
+// ledger's only owner. A loaded ledger shared with the scope copied each claim-directory node it wrote, which was most of
+// the page pins of a point read's index seek. Nothing reads the scope during the (synchronous) operation; one that
+// did would see a zero limit and refuse, never a stale ledger.
+function ResourceContext.applyState<S, T>(
+    self: ResourceContext, state: mut S, operation: (state: mut S, credits: mut Resources) => T throws IoError
+): T throws IoError {
+    let credits = self.load();
+    Memory.store(self.ledger(), parkedResources(credits.identity));
+    try {
+        return operation(state, credits);
+    } finally {
+        credits.binding = undefined;
+        Memory.store(self.ledger(), credits);
+    }
+}
+function parkedResources(identity: Ref<bool>): Resources {
+    return {
+        identity: identity,
+        memoryLimit: 0,
+        temporaryLimit: 0,
+        memoryUsed: 0,
+        temporaryUsed: 0,
+        claims: [],
+        cursor: -1,
+        binding: undefined,
+        serial: 0
+    };
+}
+/** A read-only copy of the ledger under the context's fence, for checks before IO. */
+function ResourceContext.load(self: ResourceContext): Resources {
+    let credits = Memory.load(self.ledger());
+    credits.binding = self.binding();
+    return credits;
+}
+/** The memory bytes that are still free. */
+export function ResourceContext.available(self: ResourceContext): i64 { return self.load().available(); }
+/** The memory limit. */
+export function ResourceContext.memoryLimit(self: ResourceContext): i64 { return self.load().memoryLimit; }
+/** The usage of the ledger. */
+export function ResourceContext.usage(self: ResourceContext): ResourceUsage { return self.load().usage(); }
+/** Resources.limit with this context. */
+export function ResourceContext.limit(
+    self: ResourceContext, memory: i64, temporary: i64
+): ResourceUsage throws IoError {
+    return self.apply((credits: mut Resources): ResourceUsage throws IoError => {
+        return credits.limit(memory, temporary);
+    });
+}
+// These reads take the ledger and store it back: a load shares it, and every field it shares is counted up and down
+// again (a point read checks its grants several times).
+/** Whether LEASE is live. */
+export function ResourceContext.valid(self: ResourceContext, lease: ResourceLease): bool {
+    let credits = Memory.take(self.ledger());
+    credits.binding = self.binding();
+    const valid = credits.valid(lease);
+    credits.binding = undefined;
+    Memory.store(self.ledger(), credits);
+    return valid;
+}
+/** The memory LEASE holds, or -1 when it is not live: a grant that already covers a need takes no resize. */
+export function ResourceContext.granted(self: ResourceContext, lease: ResourceLease): i64 {
+    let credits = Memory.take(self.ledger());
+    let granted: i64 = -1;
+    if (credits.valid(lease)) { granted = credits.claims[lease.slot].memory; }
+    Memory.store(self.ledger(), credits);
+    return granted;
+}
+/** Resources.reserve with this context. */
+export function ResourceContext.reserve(
+    self: ResourceContext, memory: i64, temporary: i64
+): ResourceLease throws IoError {
+    return self.apply((credits: mut Resources): ResourceLease throws IoError => {
+        return credits.reserve(memory, temporary);
+    });
+}
+/** Resources.resize with this context. */
+export function ResourceContext.resize(
+    self: ResourceContext, lease: ResourceLease, memory: i64, temporary: i64
+): bool throws IoError {
+    return self.apply((credits: mut Resources): bool throws IoError => {
+        return credits.resize(lease, memory, temporary);
+    });
+}
+/** Resources.release with this context. */
+export function ResourceContext.release(self: ResourceContext, lease: ResourceLease): bool throws IoError {
+    return self.apply((credits: mut Resources): bool throws IoError => { return credits.release(lease); });
+}
+/** Gives back LEASE when it is live, and does nothing for a stale one (given back before, or under a fence that ended):
+ * the release of a failure path, which has a failure of its own to report, and of a lease that another task holds. */
+export function ResourceContext.giveBack(self: ResourceContext, lease: ResourceLease): void {
+    try { self.release(lease); } catch {}
+}
+/** A lease that a block holds: `using held = credits.hold(memory, temporary);` gives it back at every exit of the
+ * block, a return or a throw. The lease of a value that outlives the block is reserved and released by its owner. */
+export type HeldLease = { context: ResourceContext; lease: ResourceLease; };
+/** Reserves MEMORY and TEMPORARY bytes for the block that holds the result with `using`. */
+export function ResourceContext.hold(self: ResourceContext, memory: i64, temporary: i64): HeldLease throws IoError {
+    return { context: self, lease: self.reserve(memory, temporary) };
+}
+/** Gives the lease back (ResourceContext.giveBack). */
+export function HeldLease.dispose(self: HeldLease): void { self.context.giveBack(self.lease); }
+/** Starts a fence of MEMORY and TEMPORARY bytes: the leases under it share its bytes. */
+export function ResourceContext.beginFence(
+    self: ResourceContext, memory: i64, temporary: i64
+): ResourceLease throws IoError {
+    return self.apply((credits: mut Resources): ResourceLease throws IoError => {
+        return credits.beginFence(memory, temporary);
+    });
+}
+/** Closes the fence FENCE and gives back its bytes. */
+export function ResourceContext.closeFence(self: ResourceContext, fence: ResourceLease): bool throws IoError {
+    return self.apply((credits: mut Resources): bool throws IoError => { return credits.closeFence(fence); });
+}
+/** Resources.fenceUsage of FENCE. */
+export function ResourceContext.fenceUsage(self: ResourceContext, fence: ResourceLease): ResourceUsage throws IoError {
+    return self.load().fenceUsage(fence);
+}
+function cacheStateContext(
+    disk: Disk, context: ResourceContext, slots: i64, memoryBytes: i64
+): CacheState throws IoError {
+    return context.apply((credits: mut Resources): CacheState throws IoError => {
+        return cacheState(disk, credits, slots, memoryBytes);
+    });
+}
+function CacheState.closeContext(self: mut CacheState, context: ResourceContext): bool throws IoError {
+    // File close may suspend. Never retain/publish an old actor ledger across it.
+    self.prepareClose(context.load());
+    self.closeIO();
+    return context.applyState(self, (cache: mut CacheState, credits: mut Resources): bool throws IoError => {
+        return cache.finishClose(credits);
+    });
+}
+/** Retry unfinished File closure through the same pre-admitted cache slot.
+ * False retains its handle, all grants and lineage; no new reads are admitted.
+ * A confirmed close discards the failed read while existing resident pins and
+ * cache metadata remain owned. Caller-side decoded/output bytes are separate. */
+function CacheState.drainContext(self: mut CacheState, context: ResourceContext): bool throws IoError {
+    self.prepareDrain(context.load());
+    self.closeIO();
+    return context.applyState(self, (cache: mut CacheState, credits: mut Resources): bool throws IoError => {
+        return cache.finishDrain(credits);
+    });
+}
+/** A pin in two steps, for an owner that serves other requests while a miss reads:
+ * a resident page at once, or a read to run in any task (`CacheRead.read`) and then
+ * give to `completeContext`. Each read in flight holds its own slot and grants, so the
+ * slots and the memory ceiling bound them. Another miss of a page in flight fails
+ * with IO_FAILURE; close and drain refuse while a read is in flight. */
+function CacheState.admitContext(
+    self: mut CacheState, context: ResourceContext, address: StoredPage
+): CacheAdmission throws IoError {
+    return context.applyState(self, (
+        cache: mut CacheState, credits: mut Resources
+    ): CacheAdmission throws IoError => {
+        return cache.preparePin(credits, address);
+    });
+}
+function CacheState.completeContext(
+    self: mut CacheState, context: ResourceContext, plan: CacheRead, read: CacheReadResult
+): CachedPage throws IoError {
+    return context.applyState(self, (cache: mut CacheState, credits: mut Resources): CachedPage throws IoError => {
+        return cache.finishPin(credits, plan, read);
+    });
+}
+function CacheState.reclaimContext(self: mut CacheState, context: ResourceContext, bytes: i64): i64 throws IoError {
+    return context.applyState(self, (cache: mut CacheState, credits: mut Resources): i64 throws IoError => {
+        return cache.reclaim(credits, bytes);
+    });
+}
+function CacheState.invalidateTailContext(
+    self: mut CacheState, context: ResourceContext, object: bytes, path: string, start: i64
+): i64 throws IoError {
+    return context.applyState(self, (cache: mut CacheState, credits: mut Resources): i64 throws IoError => {
+        return cache.invalidateTail(credits, object, path, start);
+    });
+}
+function CacheState.keepNodeContext(
+    self: mut CacheState, context: ResourceContext, page: CachedPage, node: OrderedPage, credit: i64
+): bool throws IoError {
+    return context.applyState(self, (cache: mut CacheState, credits: mut Resources): bool throws IoError => {
+        return cache.keepNode(credits, page, node, credit);
+    });
+}
+function CacheState.seedContext(
+    self: mut CacheState, context: ResourceContext, address: StoredPage, data: bytes
+): CachedPage throws IoError {
+    return context.applyState(self, (cache: mut CacheState, credits: mut Resources): CachedPage throws IoError => {
+        return cache.seed(credits, address, data);
+    });
+}
+function CachedPage.closeStateContext(
+    self: mut CachedPage, cache: mut CacheState, context: ResourceContext
+): bool throws IoError {
+    return self.closeState(cache, context.load());
+}
+
+/** Immutable range coordinates are independent of a resident address. A range belongs to one
+ * live arena lease, so an old handle cannot name a subsequently reused file or lease. */
+export type PageRange = { owner: ResourceLease; offset: i64; length: i64; crc: u64; };
+/** The bytes of a page and the lease that pays for them. */
+export type LeasedPage = { lease: ResourceLease; data: bytes; };
+/** Successful positional transfers, not logical payload sizes or resource grants. An
+ * error may hide a partial OS transfer; its direction stays unknown thereafter. The
+ * counters saturate instead of wrapping. Copies of an arena share one file lineage. */
+export type IoReceipts = {
+    readBytes: i64;
+    writeBytes: i64;
+    reads: i64;
+    writes: i64;
+    readUnknown: bool;
+    writeUnknown: bool;
+};
+function newIoReceipts(): Ref<IoReceipts> {
+    return Memory.create(
+        (
+            { readBytes: 0, writeBytes: 0, reads: 0, writes: 0, readUnknown: false, writeUnknown: false }
+            satisfies IoReceipts
+        )
+    );
+}
+// Existing arena allowance plus the Ref carrier and six scalar receipt fields.
+// This is admission credit; the World allocator remains the physical memory ceiling.
+/** The memory credit of the metadata of temporary pages. */
+export const TEMP_PAGES_METADATA_BYTES: i64 = 312;
+/** Temporary pages in a scratch file: pages are appended, read in order, then the file is reset or closed. */
+export type TempPages = {
+    directory: Dir;
+    disk: Disk;
+    file: File;
+    lease: ResourceLease;
+    end: i64;
+    maxPageBytes: i64;
+    sealed: bool;
+    closed: bool;
+    poisoned: bool;
+    fileClosed: bool;
+    removed: bool;
+    receipts: Ref<IoReceipts>;
+};
+/** The I/O counters of the file. */
+export function TempPages.ioReceipts(self: TempPages): IoReceipts { return Memory.load(self.receipts); }
+/** What one exact transfer moved: BYTES in PIECES calls that succeeded, and UNKNOWN when an error may hide a partial
+ * one. The loops that move it (readExactly, writeExactly) touch no Ref, so a Disk or File that reads or writes exactly
+ * (fs/sealed.vok) still crosses Task.thread (Table.analyzeAside); only a caller with receipts records it. */
+type Moved = { bytes: i64; pieces: i64; unknown: bool; };
+function recordTransfer(receipts: Option<Ref<IoReceipts>>, write: bool, moved: Moved): void {
+    const owner = receipts;
+    if (owner !== undefined) {
+        let value = Memory.load(owner);
+        let amount = value.readBytes;
+        let count = value.reads;
+        let uncertain = value.readUnknown;
+        if (write) { amount = value.writeBytes; count = value.writes; uncertain = value.writeUnknown; }
+        if (moved.unknown) { uncertain = true; }
+        if (moved.bytes > 9223372036854775807 - amount) {
+            amount = 9223372036854775807;
+            uncertain = true;
+        } else {
+            amount += moved.bytes;
+        }
+        if (moved.pieces > 9223372036854775807 - count) {
+            count = 9223372036854775807;
+            uncertain = true;
+        } else {
+            count += moved.pieces;
+        }
+        if (write) {
+            value.writeBytes = amount;
+            value.writes = count;
+            value.writeUnknown = uncertain;
+        } else {
+            value.readBytes = amount;
+            value.reads = count;
+            value.readUnknown = uncertain;
+        }
+        Memory.store(owner, value);
+    }
+}
+const PAGE_HEADER: i64 = 16;
+const PAGE_HEADER_CREDIT: i64 = 256;
+const READ_PIECE_BYTES: i64 = 1048576;
+/** Positional IO is exact or fails. Short reads/writes make progress without retaining a
+ * second whole file. Allocation admission remains with the caller's one Resources owner. */
+export function File.readExact(self: File, offset: i64, count: i64): bytes throws IoError {
+    let moved: Moved = { bytes: 0, pieces: 0, unknown: false };
+    return readExactly(self, offset, count, moved);
+}
+function readExactIO(file: File, offset: i64, count: i64, receipts: Option<Ref<IoReceipts>>): bytes throws IoError {
+    let moved: Moved = { bytes: 0, pieces: 0, unknown: false };
+    try {
+        return readExactly(file, offset, count, moved);
+    } finally {
+        recordTransfer(receipts, false, moved);
+    }
+}
+function readExactly(file: File, offset: i64, count: i64, moved: mut Moved): bytes throws IoError {
+    if (offset < 0 || count < 0 || count > 9223372036854775807 - offset) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    let data = b"";
+    // One pread gives up to READ_PIECE_BYTES: 1 MiB blob reads in 64 KiB pieces took 16 thread-pool round trips each.
+    while (data.length < count) {
+        let size = count - data.length;
+        if (size > READ_PIECE_BYTES) { size = READ_PIECE_BYTES; }
+        let part: bytes;
+        try { part = file.readAt(offset + data.length, size); } catch (e) { moved.unknown = true; throw e; }
+        if (part.length > size) {
+            moved.unknown = true;
+            throw osError(IO_FAILURE);
+        }
+        moved.bytes += part.length; moved.pieces += 1;
+        if (part.length === 0) { throw osError(IO_FAILURE); }
+        data += part;
+    } return data;
+}
+/** Writes all of DATA at OFFSET; the bytes written. It fails on a short write. */
+export function File.writeExact(self: File, offset: i64, data: bytes): i64 throws IoError {
+    let moved: Moved = { bytes: 0, pieces: 0, unknown: false };
+    return writeExactly(self, offset, data, moved);
+}
+/** Bytes a log file grows by at a time (File.writeAhead). */
+export const LOG_AHEAD_BYTES: i64 = 4194304;
+/** Writes DATA at OFFSET of a log file that holds ALLOCATED written bytes and gives the new count.
+ * When DATA passes them, the same write puts zeros after it to LOG_AHEAD_BYTES more (at most LIMIT).
+ * Later writes then overwrite written zeros, and their sync flushes only data, not a new file size
+ * (a 4 KiB dsync write on the bench host: 1.8 ms into written zeros, 6.2 ms when it extends the file).
+ * The caller syncs. A log format that never writes a zero length prefix ends its log at one, and
+ * a bad frame with only zeros after it (File.zeroesFrom) is a torn tail. A write that fits is not refused for its
+ * zeros: DATA is written first, then the zeros, and zeros that do not fit (ENOSPC, or EDQUOT past a quota) are left
+ * out. A refused data write then means its bytes were not all written (a full disk can take part of one write). Any
+ * other error of the zeros fails the call, so a damaged disk stops the log. */
+export function File.writeAhead(
+    self: File, offset: i64, data: bytes, allocated: i64, limit: i64
+): i64 throws IoError {
+    if (offset < 0 || allocated < 0 || offset > limit - data.length) { throw osError(INVALID_ARGUMENT); }
+    const end = offset + data.length;
+    if (end <= allocated) { self.writeExact(offset, data); return allocated; }
+    self.writeExact(offset, data);
+    let size = end + LOG_AHEAD_BYTES;
+    if (size > limit) { size = limit; }
+    if (size <= end) { return end; }
+    const zeroes: bytes = new Array(size - end).fill(0u);
+    try {
+        self.writeExact(end, zeroes);
+        return size;
+    } catch (e) {
+        if (e.code !== NO_SPACE && e.code !== -122) { throw e; }
+        return end;
+    }
+}
+/** True when the file holds only zeros from FROM to TO: written ahead (File.writeAhead), never a frame. */
+export function File.zeroesFrom(self: File, from: i64, to: i64): bool throws IoError {
+    let at = from;
+    while (at < to) {
+        let n = to - at;
+        if (n > 65536) { n = 65536; }
+        const read = self.readExact(at, n);
+        const zeroes: bytes = new Array(n).fill(0u);
+        if (read !== zeroes) { return false; }
+        at += n;
+    }
+    return true;
+}
+/** A rollback/reset is confirmed only at the requested actual file length.
+ * truncate returns a status, not a byte count; verify size independently.
+ * The owning transaction still fences uncertain storage on either IO failure. */
+export function File.truncateExact(self: File, length: i64): i64 throws IoError {
+    if (length < 0) { throw osError(INVALID_ARGUMENT); }
+    self.truncate(length);
+    const actual = self.size();
+    if (actual !== length) { throw osError(IO_FAILURE); }
+    return actual;
+}
+function writeExactIO(file: File, offset: i64, data: bytes, receipts: Option<Ref<IoReceipts>>): i64 throws IoError {
+    let moved: Moved = { bytes: 0, pieces: 0, unknown: false };
+    try {
+        return writeExactly(file, offset, data, moved);
+    } finally {
+        recordTransfer(receipts, true, moved);
+    }
+}
+function writeExactly(file: File, offset: i64, data: bytes, moved: mut Moved): i64 throws IoError {
+    if (offset < 0 || data.length > 9223372036854775807 - offset) { throw osError(INVALID_ARGUMENT); }
+    let at: i64 = 0;
+    // A slice is a copy: the first write passes DATA itself (every log append copied its whole frame here).
+    while (at < data.length) {
+        let rest = data;
+        if (at > 0) { rest = data.slice(at, data.length); }
+        let n: i64;
+        try { n = file.writeAt(offset + at, rest); } catch (e) { moved.unknown = true; throw e; }
+        if (n < 0 || n > data.length - at) {
+            moved.unknown = true;
+            throw osError(IO_FAILURE);
+        }
+        moved.bytes += n; moved.pieces += 1;
+        if (n === 0) { throw osError(IO_FAILURE); }
+        at += n;
+    }
+    return at;
+}
+/** Copies a certified range with one bounded window. The caller owns both handles,
+ * their disjoint ranges, publication and admission; this never closes or syncs them. */
+export function File.copyRangeTo(
+    self: File, target: File, from: i64, to: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    copyRangeCredit(from, to, length, windowBytes);
+    let done: i64 = 0;
+    while (done < length) {
+        let n = length - done;
+        if (n > windowBytes) { n = windowBytes; }
+        const data = self.readExact(from + done, n);
+        target.writeExact(to + done, data);
+        done += n;
+    }
+    return done;
+}
+/** A contextful caller charges the same copying primitive to its sole physical ledger.
+ * Copy failure remains the first error even when returning its window grant also fails. */
+export function File.copyRangeContext(
+    self: File, target: File, credits: ResourceContext, from: i64, to: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    const size = copyRangeCredit(from, to, length, windowBytes); const lease = credits.reserve(size, 0);
+    let copied: i64 = 0; let fault: Option<IoError> = undefined;
+    try { copied = self.copyRangeTo(target, from, to, length, windowBytes); } catch (error) { fault = error; }
+    try { credits.release(lease); } catch (error) { if (fault === undefined) { fault = error; } }
+    if (fault !== undefined) { throw fault; }
+    return copied;
+}
+/** Atomic range publication charges the same copying window as an exact range copy.
+ * The Disk's existing publisher owns staging/quota/durability, not a second writer here. */
+export function Disk.replaceRangeContext(
+    self: Disk, path: string, source: File, credits: ResourceContext, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    const size = copyRangeCredit(start, 0, length, windowBytes); const lease = credits.reserve(size, 0);
+    let copied: i64 = 0; let fault: Option<IoError> = undefined;
+    try { copied = self.replaceRange(path, source, start, length, windowBytes); } catch (error) { fault = error; }
+    try { credits.release(lease); } catch (error) { if (fault === undefined) { fault = error; } }
+    if (fault !== undefined) { throw fault; }
+    return copied;
+}
+function copyRangeCredit(from: i64, to: i64, length: i64, windowBytes: i64): i64 throws IoError {
+    if (
+        from < 0
+            || to < 0
+            || length < 0
+            || length > 9223372036854775807 - from
+            || length > 9223372036854775807 - to
+            || windowBytes < 1
+            || windowBytes > 1048576
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return 4 * windowBytes + 128;
+}
+/** One admitted page read used by persistent and temporary files. */
+export function File.readPageContext(
+    self: File, context: ResourceContext, offset: i64, length: i64, crc: u64
+): LeasedPage throws IoError {
+    return readPageIO(self, context, offset, length, crc, undefined);
+}
+function readPageIO(
+    file: File, context: ResourceContext, offset: i64, length: i64, crc: u64, receipts: Option<Ref<IoReceipts>>
+): LeasedPage throws IoError {
+    const size = pageReadCredit(offset, length); const lease = context.reserve(size, 0);
+    try { return readPageReceiptIO(file, offset, length, crc, lease, receipts); } catch (error) {
+        context.giveBack(lease);
+        throw error;
+    }
+}
+function pageReadCredit(offset: i64, length: i64): i64 throws IoError {
+    if (offset < 0 || length <= 0 || length > 9223372036854775743 / 4 || length > 9223372036854775807 - offset) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return length * 4 + 64;
+}
+function pageAppendCredit(length: i64): i64 throws IoError {
+    if (length <= 0 || length > 9223372036854775679 / 4) { throw osError(INVALID_ARGUMENT); }
+    return length * 4 + 128;
+}
+/** Arena metadata plus the largest grant for ONE sequential active operation. Header
+ * certification releases its grant before payload admission. Returned pages retained
+ * across operations, concurrent IO, caller buffers and the issuer directory are separate
+ * live charges. This is admission geometry, not allocator/RSS or slot capacity. Zero
+ * files require no credit but still validate the page bound. No IO or allocation occurs. */
+export function tempPagesMemoryCredit(maxPageBytes: i64, liveFiles: i64): i64 throws IoError {
+    const read = pageReadCredit(0, maxPageBytes); const append = pageAppendCredit(maxPageBytes);
+    if (liveFiles < 0) { throw osError(INVALID_ARGUMENT); } if (liveFiles === 0) { return 0; }
+    let peak = PAGE_HEADER_CREDIT; if (read > peak) { peak = read; } if (append > peak) { peak = append; }
+    if (liveFiles > (9223372036854775807 - peak) / TEMP_PAGES_METADATA_BYTES) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return liveFiles * TEMP_PAGES_METADATA_BYTES + peak;
+}
+function readPageReceiptIO(
+    file: File, offset: i64, length: i64, crc: u64, lease: ResourceLease, receipts: Option<Ref<IoReceipts>>
+): LeasedPage throws IoError {
+    let data = readExactIO(file, offset, length, receipts);
+    if (crc32c(data) !== crc) { data = b""; throw osError(RESOURCE_CORRUPT); }
+    return {lease: lease, data: data};
+}
+/** One private grant and one append-only scratch file per query scope. Temporary data is
+ * reconstructible and never enters WAL. No resident entry is allocated per appended page. */
+export function tempPagesContext(
+    context: ResourceContext, maxPageBytes: i64
+): TempPages throws IoError {
+    pageReadCredit(0, maxPageBytes);
+    const lease = context.reserve(TEMP_PAGES_METADATA_BYTES, 0);
+    try { return tempPagesIO(maxPageBytes, lease); } catch (error) {
+        context.giveBack(lease);
+        throw error;
+    }
+}
+function tempPagesIO(maxPageBytes: i64, lease: ResourceLease): TempPages throws IoError {
+    let directory: Dir; try { directory = sys.temporaryDir(); } catch (e) { throw e; } const disk = diskOf(directory);
+    try {
+        const file = disk.open("pages", READ | WRITE | CREATE); return
+        {
+            directory: directory,
+            disk: disk,
+            file: file,
+            lease: lease,
+            end: 0,
+            maxPageBytes: maxPageBytes,
+            sealed: false,
+            closed: false,
+            poisoned: false,
+            fileClosed: false,
+            removed: false,
+            receipts: newIoReceipts()
+        }
+        ;
+    } catch (e) { directory.dispose(); throw e; }
+}
+function TempPages.live(self: TempPages, credits: Resources): bool {
+    return !self.closed && !self.poisoned && credits.valid(self.lease);
+}
+/** Whether the two leases are the same claim. */
+export function ResourceLease.same(self: ResourceLease, other: ResourceLease): bool {
+    return Memory.sameIdentity(self.owner, other.owner)
+        && self.slot === other.slot
+        && self.generation === other.generation;
+}
+/** A short write is completed; an error rolls back the unpublished tail. Failed rollback
+ * poisons this temporary arena until cleanup, without releasing bytes still on disk. */
+export function TempPages.appendContext(
+    self: mut TempPages, context: ResourceContext, data: bytes
+): PageRange throws IoError {
+    const admission = self.prepareAppend(context, data);
+    const old = self.end;
+    const outcome = self.appendIO(data, admission);
+    return finishAppend(context, self.lease, old, admission, outcome);
+}
+type AppendAdmission = {scratch: ResourceLease; next: i64;};
+type AppendOutcome = {page: Option<PageRange>; error: Option<IoError>; rolledBack: bool;};
+/** A batch is admitted before any page is written. The same physical append and rollback
+ * owner is used for a page or a whole unpublished frame. Parts are not concatenated. */
+export type TemporaryRange = {start: i64; end: i64;};
+/** Appends SECTIONS as one page; the range of its bytes. */
+export function TempPages.appendPartsContext(
+    self: mut TempPages, context: ResourceContext, sections: Vec<Vec<bytes>>
+): TemporaryRange throws IoError {
+    const admission = self.prepareParts(context, sections);
+    const old = self.end;
+    const outcome = self.appendPartsIO(sections, admission);
+    finishAppend(context, self.lease, old, admission, outcome); return {start: old, end: self.end};
+}
+function TempPages.prepareParts(
+    self: TempPages, context: ResourceContext, sections: Vec<Vec<bytes>>
+): AppendAdmission throws IoError {
+    if (!self.live(context.load())) { throw osError(RESOURCE_STALE); }
+    if (self.sealed) { throw osError(INVALID_ARGUMENT); }
+    pageAppendCredit(self.maxPageBytes);
+    let next = self.end; let maximum: i64 = 0;
+    for (const section of sections) {
+        for (const part of section) {
+            let at: i64 = 0;
+            while (at < part.length) {
+                let size = part.length - at;
+                if (size > self.maxPageBytes) { size = self.maxPageBytes; }
+                if (next > 9223372036854775807 - PAGE_HEADER || size > 9223372036854775807 - PAGE_HEADER - next) {
+                    throw osError(INVALID_ARGUMENT);
+                }
+                next += PAGE_HEADER + size; if (size > maximum) { maximum = size; } at += size;
+            }
+        }
+    }
+    if (maximum === 0) { throw osError(INVALID_ARGUMENT); }
+    return self.prepareAppendCredit(context, maximum, next);
+}
+function TempPages.appendPartsIO(
+    self: mut TempPages, sections: Vec<Vec<bytes>>, admission: AppendAdmission
+): AppendOutcome {
+    const old = self.end; let last: PageRange = {owner: self.lease, offset: old, length: 0, crc: 0u};
+    for (const section of sections) {
+        for (const part of section) {
+            let at: i64 = 0;
+            while (at < part.length) {
+                let size = part.length - at;
+                if (size > self.maxPageBytes) { size = self.maxPageBytes; }
+                const piece = part.slice(at, at + size);
+                const one: AppendAdmission = {scratch: admission.scratch, next: self.end + PAGE_HEADER + size};
+                const outcome = self.appendIO(piece, one);
+                if (outcome.error !== undefined) {
+                    const rolledBack = self.rollbackIO(old);
+                    return {page: undefined, error: outcome.error, rolledBack: rolledBack};
+                }
+                last = outcome.page!;
+                at += size;
+            }
+        }
+    }
+    assert(self.end === admission.next); return {page: last, error: undefined, rolledBack: false};
+}
+function TempPages.prepareAppend(
+    self: TempPages, context: ResourceContext, data: bytes
+): AppendAdmission throws IoError {
+    if (!self.live(context.load())) { throw osError(RESOURCE_STALE); }
+    if (
+        self.sealed
+            || data.length <= 0
+            || data.length > self.maxPageBytes
+            || self.end > 9223372036854775807 - PAGE_HEADER
+            || data.length > 9223372036854775807 - PAGE_HEADER - self.end
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return self.prepareAppendCredit(context, data.length, self.end + PAGE_HEADER + data.length);
+}
+function TempPages.prepareAppendCredit(
+    self: TempPages, context: ResourceContext, maximum: i64, next: i64
+): AppendAdmission throws IoError {
+    const size = pageAppendCredit(maximum);
+    const lease = self.lease;
+    return context.apply((credits: mut Resources): AppendAdmission throws IoError => {
+        const scratch = credits.reserve(size, 0);
+        try { credits.resize(lease, TEMP_PAGES_METADATA_BYTES, next); } catch (e) {
+            credits.release(scratch); // reserved just above, so live: it cannot fail
+            throw e;
+        }
+        const admission: AppendAdmission = {scratch: scratch, next: next};
+        return admission;
+    });
+}
+function TempPages.appendIO(self: mut TempPages, data: bytes, admission: AppendAdmission): AppendOutcome {
+    const crc = crc32c(data);
+    let header = b"";
+    writeU64LE(header, u64(data.length));
+    writeU32LE(header, crc);
+    writeU32LE(header, crc32c(header));
+    let error: i64 = 0;
+    const receipt: Option<Ref<IoReceipts>> = self.receipts;
+    try { writeExactIO(self.file, self.end, header, receipt); } catch (e) { error = e.code; }
+    if (error === 0) {
+        try { writeExactIO(self.file, self.end + PAGE_HEADER, data, receipt); } catch (e) { error = e.code; }
+    }
+    if (error !== 0) {
+        const rolledBack = self.rollbackIO(self.end);
+        return {page: undefined, error: osError(error), rolledBack: rolledBack};
+    }
+    const page: PageRange = {owner: self.lease, offset: self.end, length: data.length, crc: crc};
+    self.end = admission.next;
+    return {page: page, error: undefined, rolledBack: false};
+}
+function TempPages.rollbackIO(self: mut TempPages, to: i64): bool {
+    try { self.truncateIO(to); return true; } catch { return false; }
+}
+function TempPages.truncateIO(self: mut TempPages, to: i64): bool throws IoError {
+    try { self.file.truncateExact(to); self.end = to; return true; } catch (e) { self.poisoned = true; throw e; }
+}
+function finishAppend(
+    context: ResourceContext, lease: ResourceLease, old: i64, admission: AppendAdmission, outcome: AppendOutcome
+): PageRange throws IoError {
+    return context.apply((credits: mut Resources): PageRange throws IoError => {
+        if (outcome.rolledBack) { try { credits.resize(lease, TEMP_PAGES_METADATA_BYTES, old); } catch {} }
+        let released: Option<IoError> = undefined;
+        try { credits.release(admission.scratch); } catch (error) { released = error; }
+        if (outcome.error !== undefined) { throw outcome.error!; }
+        if (released !== undefined) { throw released; }
+        return outcome.page!;
+    });
+}
+/** Sequential page directory is stored beside each payload, not retained as a growing Vec. */
+export function TempPages.nextContext(
+    self: TempPages, context: ResourceContext, offset: i64
+): Option<PageRange> throws IoError {
+    self.nextAdmission(context.load(), offset);
+    if (offset === self.end) { const empty: Option<PageRange> = undefined; return empty; }
+    const lease = context.reserve(PAGE_HEADER_CREDIT, 0);
+    // The page header's credit is given back whether the read failed or not; a failed read is the error.
+    let found: Option<PageRange> = undefined;
+    let fault: Option<IoError> = undefined;
+    try { found = self.nextIO(offset); } catch (error) { fault = error; }
+    let released: Option<IoError> = undefined;
+    try { context.release(lease); } catch (error) { released = error; }
+    if (fault !== undefined) { throw fault; }
+    if (released !== undefined) { throw released; }
+    return found;
+}
+function TempPages.nextAdmission(self: TempPages, credits: Resources, offset: i64): bool throws IoError {
+    if (!self.live(credits)) { throw osError(RESOURCE_STALE); }
+    if (offset < 0 || offset > self.end || (offset !== self.end && PAGE_HEADER > self.end - offset)) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return true;
+}
+function TempPages.nextIO(self: TempPages, offset: i64): Option<PageRange> throws IoError {
+    const header = readExactIO(self.file, offset, PAGE_HEADER, self.receipts);
+    if (crc32c(header.slice(0, 12)) !== header.readU32LE(12)) { throw osError(RESOURCE_CORRUPT); }
+    const length = header.readU64LE(0);
+    if (length === 0u || length > u64(self.maxPageBytes) || length > u64(self.end - offset - PAGE_HEADER)) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    const page: PageRange = {owner: self.lease, offset: offset, length: i64(length), crc: header.readU32LE(8)};
+    const found: Option<PageRange> = page;
+    return found;
+}
+/** The offset after the page. */
+export function PageRange.after(self: PageRange): i64 { return self.offset + PAGE_HEADER + self.length; }
+/** The bytes of PAGE, with a lease of CONTEXT. It fails when the CRC does not match. */
+export function TempPages.readContext(
+    self: TempPages, context: ResourceContext, page: PageRange
+): LeasedPage throws IoError {
+    self.readAdmission(context.load(), page);
+    certifyPage(self.nextContext(context, page.offset), page);
+    return readPageIO(self.file, context, page.offset + PAGE_HEADER, page.length, page.crc, self.receipts);
+}
+function TempPages.readAdmission(self: TempPages, credits: Resources, page: PageRange): bool throws IoError {
+    if (!self.live(credits) || !page.owner.same(self.lease)) { throw osError(RESOURCE_STALE); }
+    if (
+        page.offset < 0
+            || page.length <= 0
+            || page.length > self.maxPageBytes
+            || page.offset > self.end
+            || page.length > self.end - page.offset
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return true;
+}
+function certifyPage(actual: Option<PageRange>, page: PageRange): bool throws IoError {
+    if (actual === undefined || actual.length !== page.length || actual.crc !== page.crc) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    return true;
+}
+
+/** Store supplies the page-history identity; published ranges are immutable even in an
+ * append arena. The cache never invents logical versions or reuses unpublished tail bytes. */
+export type StoredPage = { object: bytes; path: string; offset: i64; length: i64; crc: u64; };
+/** Root positions are independent of the node-local arena binding. Only an
+ * admitted physical owner supplies an object scope and file when they are used. */
+export type PagePosition = {offset: i64; length: i64; crc: u64;};
+/** The position of PAGE in its file. */
+export function pagePosition(page: StoredPage): PagePosition {
+    return { offset: page.offset, length: page.length, crc: page.crc };
+}
+/** The page at POSITION in OBJECT of the file at PATH. */
+export function bindPage(position: PagePosition, object: bytes, path: string): StoredPage {
+    return { object, path, offset: position.offset, length: position.length, crc: position.crc };
+}
+// The already admitted fixed slot also owns unfinished read coordinates and
+// its open File. A close refusal cannot allocate a rescue owner or lose credit.
+/** A link to an ordered child page, and an ordered page as decoded. The cache keeps a
+ * decoded page with its bytes, so a page is decoded once while it stays resident. */
+export type OrderedLink = {offset: i64; length: i64; crc: u64; count: i64;};
+/** A decoded page of a paged ordered tree: its level, keys, values, links to child pages and count. */
+export type OrderedPage = {
+    level: i64;
+    keys: Vec<bytes>;
+    vals: Vec<i64>;
+    links: Vec<OrderedLink>;
+    count: i64;
+    wire: i64;
+};
+/** A slot of the cache. It holds no Ref and no callable, so a GC trace of the state skips the entries vector whole: a
+ * trace walked each entry of a node-sized cache at each collection, and a suite ran for half an hour (2026-10-15). The
+ * grant of its page is a claim of the cache's issuer (CacheState.pageLease); a read in flight keeps its plan, and a
+ * file whose close failed, in CacheState.reads. */
+type CacheEntry = {
+    key: bytes;
+    digest: bytes;
+    address: StoredPage;
+    generation: i64;
+    present: bool;
+    pins: i64;
+    referenced: bool;
+    data: bytes;
+    claim: i64;
+    claimGeneration: i64;
+    reading: bool;
+    closing: bool;
+    node: Option<OrderedPage>;
+    nodeCredit: i64;
+};
+type PendingRead = {plan: CacheRead; file: Option<File>;};
+/** entries grow to slots as pages arrive: a cache sized for a node's memory holds no slots it has not used. */
+type CacheState = {
+    disk: Disk;
+    lease: ResourceLease;
+    entries: Vec<CacheEntry>;
+    slots: i64;
+    index: Map<bytes, i64>;
+    reads: Map<i64, PendingRead>;
+    hand: i64;
+    closed: bool;
+    hits: i64;
+    misses: i64;
+    _memoryLimit: i64;
+    _liveBytes: i64;
+    _pending: i64;
+    _receipts: Ref<IoReceipts>;
+    _files: Ref<Map<bytes, File>>;
+    _events: Task.Cell<i64>;
+};
+/** The grant of the page in SLOT. The cache admits only credits of its own issuer (valid for its lease), so the page's
+ * grant has the lease's owner. */
+function CacheState.pageLease(self: CacheState, slot: i64): ResourceLease {
+    return { owner: self.lease.owner, slot: self.entries[slot].claim, generation: self.entries[slot].claimGeneration };
+}
+/** Whether the read in SLOT keeps a file whose close failed. */
+function CacheState.failedClose(self: CacheState, slot: i64): bool {
+    const read = self.reads.get(slot);
+    return (read !== undefined) && read.file !== undefined;
+}
+/** File API transfers through this cache's one lineage; hits add no physical read.
+ * Copies/close retain the cumulative receipt. These are not OS syscall counts. */
+function CacheState.ioReceipts(self: CacheState): IoReceipts { return Memory.load(self._receipts); }
+/** A pin of a resident page. The slot counts its pins; a pin holds no grant of its own. */
+export type CachedPage = { cache: ResourceLease; slot: i64; generation: i64; data: bytes; node: Option<OrderedPage>; };
+// Existing 256, three cap/admission scalars 24, receipt Ref 8 and six scalars 48.
+const PAGE_CACHE_METADATA_BASE: i64 = 336;
+/** Fixed metadata credit; dynamic bytes, retained decode/output buffers and issuer
+ * directory slots remain separate. This is admission geometry, not allocator RSS. */
+export function pageCacheMetadataCredit(slots: i64): i64 throws IoError {
+    if (slots <= 0 || slots > (9223372036854775807 - PAGE_CACHE_METADATA_BASE) / 1024) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    return PAGE_CACHE_METADATA_BASE + 1024 * slots;
+}
+function pageKeyCredit(pathBytes: i64): i64 throws IoError {
+    if (pathBytes <= 0 || pathBytes > STORED_PATH_BYTES) { throw osError(INVALID_ARGUMENT); }
+    return pathBytes * 8 + 256;
+}
+/** A miss's coordinate/key and byte grants, from the SAME pin admission helpers.
+ * Successful publication shrinks the one grant to pageCacheResidentCredit. A hit takes no
+ * grant: its key is transient, in addition to all existing residents and pending IO. */
+export function pageCacheReadCredit(pageBytes: i64, pathBytes: i64): i64 throws IoError {
+    const page = pageReadCredit(0, pageBytes);
+    const key = pageKeyCredit(pathBytes);
+    if (key > 9223372036854775807 - page) { throw osError(INVALID_ARGUMENT); }
+    return page + key;
+}
+/** What a published page keeps: its bytes, their allocation header and its key. Its read needed
+ * pageCacheReadCredit until it ended, for the read buffer and the copy. */
+export function pageCacheResidentCredit(pageBytes: i64, pathBytes: i64): i64 throws IoError {
+    const key = pageKeyCredit(pathBytes);
+    if (pageBytes <= 0 || pageBytes > 9223372036854775807 - 64 - key) { throw osError(INVALID_ARGUMENT); }
+    return pageBytes + 64 + key;
+}
+/** The memory limit of a page cache, the bytes of its metadata and live pages, and its reads in flight. */
+export type PageCacheUsage = {memoryLimit: i64; metadataBytes: i64; liveBytes: i64; pendingReads: i64;};
+function CacheState.usage(self: CacheState): PageCacheUsage {
+    let metadata: i64 = 0;
+    if (!self.closed) { metadata = pageCacheMetadataCredit(self.slots); }
+    return {
+        memoryLimit: self._memoryLimit, metadataBytes: metadata, liveBytes: self._liveBytes, pendingReads: self._pending
+    };
+}
+/** memoryBytes is the total admitted cache ceiling including slot metadata, live
+ * residents, key scratch and pending reads. The ceiling is NOT a payload reservation:
+ * actual grants still compete once in the same Resources owner. No auto-growth or
+ * borrowing from the operator's assigned cache portion occurs. The caller owns one
+ * mutable cache and drains every pin/read before closing it. */
+function cacheState(disk: Disk, credits: mut Resources, slots: i64, memoryBytes: i64): CacheState throws IoError {
+    const metadata = pageCacheMetadataCredit(slots);
+    if (memoryBytes < metadata) { throw osError(INVALID_ARGUMENT); }
+    if (memoryBytes > credits.available()) { throw osError(RESOURCE_MEMORY); }
+    const lease = credits.reserve(metadata, 0);
+    const entries: Vec<CacheEntry> = [];
+    const cache: CacheState = {
+        disk: disk,
+        lease: lease,
+        entries: entries,
+        slots: slots,
+        index: new Map<bytes, i64>(),
+        reads: new Map<i64, PendingRead>(),
+        hand: 0,
+        closed: false,
+        hits: 0,
+        misses: 0,
+        _memoryLimit: memoryBytes,
+        _liveBytes: 0,
+        _pending: 0,
+        _receipts: newIoReceipts(),
+        _files: Memory.create(new Map<bytes, File>()),
+        _events: Task.lasting<i64>(0)
+    };
+    return cache;
+}
+/** A stored page's identity as bytes: its file, object, place and seal (the page cache's key, and the row memo's owner). */
+function pageKey(page: StoredPage): bytes {
+    let key = utf8(page.path);
+    key.push(0u);
+    key += page.object;
+    writeU64LE(key, u64(page.offset));
+    writeU64LE(key, u64(page.length));
+    writeU32LE(key, page.crc);
+    return key;
+}
+function CacheState.drop(self: mut CacheState, credits: mut Resources, slot: i64): bool throws IoError {
+    if (!self.entries[slot].present) { return false; }
+    if (!credits.valid(self.pageLease(slot))) { throw osError(RESOURCE_STALE); }
+    if (self.entries[slot].pins !== 0) { throw osError(RESOURCE_MEMORY); }
+    const amount = (
+        pageCacheResidentCredit(self.entries[slot].address.length, self.entries[slot].address.path.byteLength)
+    ) + self.entries[
+        slot
+    ].nodeCredit;
+    credits.release(self.pageLease(slot));
+    self.entries[slot].data = b"";
+    self.entries[slot].node = undefined;
+    self.entries[slot].nodeCredit = 0;
+    assert(amount <= self._liveBytes);
+    self._liveBytes -= amount;
+    self.index.delete(self.entries[slot].digest);
+    self.entries[slot].key = b"";
+    self.entries[slot].digest = b"";
+    self.entries[slot].address = {object: b"", path: "", offset: 0, length: 0, crc: 0u};
+    self.entries[slot].present = false;
+    self.entries[slot].referenced = false;
+    return true;
+}
+/** Unpublished append ranges must leave the cache before truncation can reuse their offsets.
+ * Preflight all pins first: a refused rollback leaves both the prefix and cache intact. */
+function CacheState.invalidateTail(
+    self: mut CacheState, credits: mut Resources, object: bytes, path: string, start: i64
+): i64 throws IoError {
+    if (self.closed || !credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    if (object.length !== STORED_OBJECT_BYTES || path === "" || path.byteLength > STORED_PATH_BYTES || start < 0) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    // A read in flight or retained in the range would publish bytes from before the cut.
+    for (const entry of self.entries) {
+        if (
+            entry.reading
+                && entry.address.object === object
+                && entry.address.path === path
+                && entry.address.offset + entry.address.length > start
+        ) {
+            throw osError(IO_FAILURE);
+        }
+    }
+
+    for (const slot of range(0, self.entries.length)) {
+        const entry = self.entries[slot];
+        if (
+            entry.present
+                && entry.address.object === object
+                && entry.address.path === path
+                && entry.address.offset + entry.address.length > start
+        ) {
+            if (!credits.valid(self.pageLease(slot))) { throw osError(RESOURCE_STALE); }
+            if (entry.pins !== 0) { throw osError(RESOURCE_MEMORY); }
+        }
+    }
+    let removed: i64 = 0;
+    for (const slot of range(0, self.entries.length)) {
+        const entry = self.entries[slot];
+        if (
+            entry.present
+                && entry.address.object === object
+                && entry.address.path === path
+                && entry.address.offset + entry.address.length > start
+        ) {
+            self.drop(credits, slot);
+            removed += 1;
+        }
+    }
+    return removed;
+}
+/** Second-chance eviction scans at most two bounded cache revolutions. One-way scans do
+ * not manufacture references to every historical page or grow a separate index. */
+function CacheState.reclaim(self: mut CacheState, credits: mut Resources, bytes: i64): i64 throws IoError {
+    if (self.closed || !credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    if (bytes < 0) { throw osError(INVALID_ARGUMENT); }
+    let freed: i64 = 0;
+    let visited: i64 = 0;
+    while (freed<bytes && visited < 2 * self.entries.length) {
+        const slot = self.hand;
+        self.hand += 1;
+        if (self.hand === self.entries.length) { self.hand = 0; }
+        visited += 1;
+        if (!self.entries[slot].present || self.entries[slot].pins !== 0) { continue; }
+        if (self.entries[slot].referenced) { self.entries[slot].referenced = false; continue; }
+        const before = credits.usage().memory; self.drop(credits, slot); freed += before - credits.usage().memory;
+    } return freed;
+}
+function unusedEntry(): CacheEntry {
+    return {
+        key: b"",
+        digest: b"",
+        address: {object: b"", path: "", offset: 0, length: 0, crc: 0u},
+        generation: 0,
+        present: false,
+        pins: 0,
+        referenced: false,
+        data: b"",
+        claim: -1,
+        claimGeneration: 0,
+        reading: false,
+        closing: false,
+        node: undefined,
+        nodeCredit: 0
+    };
+}
+function CacheState.slot(self: mut CacheState, credits: mut Resources): i64 throws IoError {
+    if (self.entries.length < self.slots) {
+        self.entries.push(unusedEntry());
+        return self.entries.length - 1;
+    }
+    let visited: i64 = 0;
+    while (visited < 2 * self.entries.length) {
+        const slot = self.hand;
+        self.hand += 1;
+        if (self.hand === self.entries.length) { self.hand = 0; }
+        visited += 1;
+        if (self.entries[slot].generation === 9223372036854775807 || self.entries[slot].reading) { continue; }
+        if (!self.entries[slot].present) { return slot; }
+        if (self.entries[slot].pins !== 0) { continue; }
+        if (self.entries[slot].referenced) { self.entries[slot].referenced = false; continue; }
+        self.drop(credits, slot);
+        return slot;
+    } throw osError(RESOURCE_MEMORY);
+}
+/** The read of a miss. It holds its own slot, grants, disk and receipt lineage, and no
+ * cache state, so any task can run it while the cache serves hits and other misses. */
+export type CacheRead = {
+    slot: i64;
+    generation: i64;
+    address: StoredPage;
+    key: bytes;
+    digest: bytes;
+    page: ResourceLease;
+    credit: i64;
+    disk: Disk;
+    receipts: Ref<IoReceipts>;
+    files: Ref<Map<bytes, File>>;
+};
+/** What a read gives back: the page, and the file when its close failed. That file
+ * stays with the slot until a drain closes it. */
+export type CacheReadResult = {page: Option<LeasedPage>; error: Option<IoError>; file: Option<File>;};
+/** A page that the cache holds, or the plan of a read that it must do. */
+export type CacheAdmission = | {kind: "resident"; page: CachedPage;} | {kind: "read"; plan: CacheRead;};
+function CacheState.room(self: mut CacheState, credits: mut Resources, needed: i64): bool throws IoError {
+    const metadata = pageCacheMetadataCredit(self.slots);
+    if (self._memoryLimit < metadata || self._liveBytes < 0 || self._liveBytes > self._memoryLimit - metadata) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    const capacity = self._memoryLimit - metadata;
+    if (needed < 0 || needed > capacity) { throw osError(RESOURCE_MEMORY); }
+    let free = capacity - self._liveBytes;
+    if (needed > free) { self.reclaim(credits, needed - free); free = capacity - self._liveBytes; }
+    if (needed > free) { throw osError(RESOURCE_MEMORY); }
+    const available = credits.available();
+    if (needed > available) { self.reclaim(credits, needed - available); }
+    return true;
+}
+export type ResidentPage = {data: bytes; node: Option<OrderedPage>;};
+/** A resident page for a synchronous point read, with no pin and no grant: its bytes and its decoded node, or none when
+ * the page is not resident (the caller then pins it, which reads it). The caller copies what it needs before it can
+ * suspend: an eviction afterwards frees nothing that the copy still refers to. A point read's pins took most of an
+ * index seek (a pin and its grant at each level). A hit marks the slot referenced, as a pin does. */
+function CacheState.resident(self: mut CacheState, address: StoredPage): Option<ResidentPage> {
+    if (self.closed) { return undefined; } const key = pageKey(address);
+    const found = self.index.get(key);
+    if (found === undefined) { return undefined; } else {
+        if (!self.entries[found].present || self.entries[found].key !== key) { return undefined; }
+        if (!self.entries[found].referenced) { self.entries[found].referenced = true; }
+        self.hits += 1;
+        return {data: self.entries[found].data, node: self.entries[found].node};
+    }
+}
+/** Both serial and actor-scoped reads share admission and publication. Only coordinates
+ * and issued leases cross IO; the scoped path reloads its issuer after suspension. */
+function CacheState.preparePin(
+    self: mut CacheState, credits: mut Resources, address: StoredPage
+): CacheAdmission throws IoError {
+    if (self.closed || !credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    if (
+        address.object.length !== STORED_OBJECT_BYTES
+            || address.path === ""
+            || address.path.byteLength > STORED_PATH_BYTES
+            || address.offset < 0
+            || address.length <= 0
+            || address.length > 9223372036854750000 / 4
+            || address.length > 9223372036854775807 - address.offset
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+
+    const readCredit = pageCacheReadCredit(address.length, address.path.byteLength);
+    const metadata = pageCacheMetadataCredit(self.slots);
+    if (self._memoryLimit < metadata || readCredit > self._memoryLimit - metadata) {
+        throw osError(RESOURCE_MEMORY);
+    }
+    // A hit takes no grant: its key is transient and bounded by STORED_PATH_BYTES. A miss charges the key it retains.
+    const key = pageKey(address); const digest = key; let slot: i64 = -1;
+    const found = self.index.get(digest);
+    if (found !== undefined) {
+        // Exact coordinates certify every hit.
+        if (self.entries[found].key !== key) { throw osError(RESOURCE_CORRUPT); }
+        // Its read is in flight, or retained after a failed close until a drain.
+        if (!self.entries[found].present) { throw osError(IO_FAILURE); }
+        // A hit changes no ledger: the slot counts its pins.
+        slot = found;
+        self.hits += 1;
+        self.entries[slot].pins += 1;
+        self.entries[slot].referenced = true;
+        const entry = self.entries[slot];
+        return
+        CacheAdmission.resident(
+            {cache: self.lease, slot: slot, generation: entry.generation, data: entry.data, node: entry.node}
+        )
+        ;
+    } else {
+        // One grant holds the key and the read; publication shrinks it to the resident page.
+        slot = self.slot(credits);
+        self.room(credits, readCredit);
+        const page = credits.reserve(readCredit, 0);
+        self._liveBytes += readCredit;
+        const generation = self.entries[slot].generation + 1; self.entries[slot].generation = generation;
+        const plan: CacheRead = {
+            slot: slot,
+            generation: generation,
+            address: address,
+            key: key,
+            digest: digest,
+            page: page,
+            credit: readCredit,
+            disk: self.disk,
+            receipts: self._receipts,
+            files: self._files
+        };
+        // The slot owns the read until it finishes; another miss of this page is refused meanwhile.
+        self.entries[slot].key = key;
+        self.entries[slot].digest = digest;
+        self.entries[slot].address = address;
+        self.index.set(digest, slot);
+        self.entries[slot].reading = true;
+        self.reads.set(slot, { plan, file: undefined });
+        self.entries[slot].closing = false;
+        self._pending += 1; return CacheAdmission.read(plan);
+    }
+}
+/** Reads the page through the cache's open file. Give the result to the cache that admitted the read. */
+export function CacheRead.read(self: CacheRead): CacheReadResult {
+    let held: Option<HeldFile> = undefined;
+    try { held = heldFile(self.files, self.disk, self.address.object, self.address.path); } catch (error) {
+        return {page: undefined, error: error, file: undefined};
+    }
+    const opened = held!;
+    let read: Option<LeasedPage> = undefined;
+    let readFault: Option<IoError> = undefined;
+    try {
+        read = readPageReceiptIO(
+            opened.file, self.address.offset, self.address.length, self.address.crc, self.page, self.receipts
+        );
+    } catch (error) { readFault = error; }
+    // A file that failed a read is not kept: the next miss opens the path again.
+    let close = !opened.kept;
+    if (opened.kept && readFault !== undefined) {
+        dropHeldFile(self.files, self.address.object, self.address.path);
+        close = true;
+    }
+    if (close && !opened.file.dispose()) { return {page: undefined, error: osError(-5), file: opened.file}; }
+    return {page: read, error: readFault, file: undefined};
+}
+/** The cache keeps its page files open, by path and object: each miss opened and closed its file (26 openat per TPC-B
+ * transaction). A rewritten object has another key. A cut of a path, and the cache's close, close its files. Past
+ * HELD_FILES a read opens and closes its file, so no held file closes under another task's read. */
+const HELD_FILES: i64 = 1024;
+type HeldFile = {file: File; kept: bool;};
+function heldFile(files: Ref<Map<bytes, File>>, disk: Disk, object: bytes, path: string): HeldFile throws IoError {
+    // A take, not a load: a load shares the map, and a set would copy it. The open may suspend, so the map is back before it.
+    let key = utf8(path);
+    key.push(0u);
+    key += object;
+    let held = Memory.take(files);
+    const found = held.get(key);
+    Memory.store(files, held);
+    if (found !== undefined) { return {file: found, kept: true}; }
+    const file = disk.open(path, READ); held = Memory.take(files); let kept = false;
+    const other = held.get(key);
+    if (other !== undefined) { Memory.store(files, held); file.dispose(); return {file: other, kept: true}; }
+    // A kept file is its thread's (last): the task of this read may end, and the file closed with it faulted the next
+    // read of any task (R014, bench/fs/cache.vok). A cache never closed still closes its files when the thread ends.
+    try { if (held.size() < HELD_FILES && file.last()) { held.set(key, file); kept = true; } } finally { Memory.store(files, held); }
+    return {file: file, kept: kept};
+}
+function dropHeldFile(files: Ref<Map<bytes, File>>, object: bytes, path: string): void {
+    let key = utf8(path);
+    key.push(0u);
+    key += object;
+    let held = Memory.take(files);
+    held.delete(key);
+    Memory.store(files, held);
+}
+/** Removes and returns the held files of PATH under the state lock unless a read of PATH is in flight.
+ * The caller disposes the returned handles after storing the state back so close suspension cannot race with new opens. */
+function CacheState.takeCutFiles(self: CacheState, path: string): Vec<File> {
+    for (const entry of self.entries) { if (entry.reading && entry.address.path === path) { return []; } }
+    return takeHeldFiles(self._files, path);
+}
+/** Removes and returns the held files of PATH, or every held file for "". */
+function takeHeldFiles(files: Ref<Map<bytes, File>>, path: string): Vec<File> {
+    let held = Memory.take(files); let closing: Vec<File> = []; let prefix = utf8(path); prefix.push(0u);
+    for (const key of held.keys()) {
+        if (path === "" || (key.length > prefix.length && key.slice(0, prefix.length) === prefix)) {
+            closing.push(held.get(key)!);
+            held.delete(key);
+        }
+    }
+    Memory.store(files, held);
+    return closing;
+}
+/** Closes the held files of PATH, or every held file for "". False when a close failed. */
+function closeHeldFiles(files: Ref<Map<bytes, File>>, path: string): bool {
+    const closing = takeHeldFiles(files, path);
+    let closed = true;
+    for (const file of closing) { if (!file.dispose()) { closed = false; } }
+    return closed;
+}
+function CacheState.discardRead(self: mut CacheState, credits: mut Resources, plan: CacheRead): bool throws IoError {
+    if (
+        plan.slot < 0
+            || plan.slot >= self.entries.length
+            || self.entries[plan.slot].generation !== plan.generation
+            || !self.entries[plan.slot].reading
+            || self.failedClose(plan.slot)
+    ) {
+        throw osError(RESOURCE_STALE);
+    }
+    // Release is synchronous and cannot yield after this exact issuer preflight.
+    // No stale/foreign grant is skipped and then credited as if released.
+    if (!credits.valid(plan.page)) { throw osError(RESOURCE_STALE); }
+    assert(credits.release(plan.page));
+    assert(self._pending > 0 && plan.credit <= self._liveBytes);
+    self._pending -= 1;
+    self._liveBytes -= plan.credit;
+    self.index.delete(plan.digest);
+    self.entries[plan.slot].key = b"";
+    self.entries[plan.slot].digest = b"";
+    self.entries[plan.slot].address = {object: b"", path: "", offset: 0, length: 0, crc: 0u};
+    self.entries[plan.slot].reading = false;
+    self.reads.delete(plan.slot);
+    self.entries[plan.slot].closing = false;
+    return true;
+}
+function CacheState.finishPin(
+    self: mut CacheState, credits: mut Resources, plan: CacheRead, read: CacheReadResult
+): CachedPage throws IoError {
+    // The slot keeps a file whose close failed, for drain, before any other check.
+    if (
+        plan.slot >= 0
+            && plan.slot < self.entries.length
+            && self.entries[plan.slot].generation === plan.generation
+            && self.entries[plan.slot].reading
+    ) {
+        self.reads.set(plan.slot, { plan, file: read.file });
+        self.entries[plan.slot].closing = true;
+    }
+    if (
+        self.closed
+            || !credits.valid(self.lease)
+            || plan.slot < 0
+            || plan.slot >= self.entries.length
+            || self.entries[plan.slot].generation !== plan.generation
+            || self.entries[plan.slot].present
+            || !credits.valid(plan.page)
+    ) {
+        throw osError(RESOURCE_STALE);
+    }
+    if (read.error !== undefined) {
+        if (!self.failedClose(plan.slot)) { self.discardRead(credits, plan); }
+        throw read.error!;
+    }
+    const page: LeasedPage = read.page!;
+    // The read buffer and its copy are gone: the resident grant shrinks to what the page keeps.
+    const resident = pageCacheResidentCredit(plan.address.length, plan.address.path.byteLength);
+    assert(resident <= plan.credit && (credits.resize(page.lease, resident, 0)));
+    self._liveBytes -= plan.credit - resident;
+    self.entries[
+        plan.slot
+    ] = {
+        key: plan.key,
+        digest: plan.digest,
+        address: plan.address,
+        generation: plan.generation,
+        present: true,
+        pins: 1,
+        referenced: true,
+        data: page.data,
+        claim: page.lease.slot,
+        claimGeneration: page.lease.generation,
+        reading: false,
+        closing: false,
+        node: undefined,
+        nodeCredit: 0
+    };
+    self.reads.delete(plan.slot);
+    self.index.set(plan.digest, plan.slot);
+    self.misses += 1;
+    assert(self._pending > 0);
+    self._pending -= 1;
+    return
+    {cache: self.lease, slot: plan.slot, generation: plan.generation, data: page.data, node: undefined}
+    ;
+}
+/** Keeps NODE, the decoded form of a pinned page, in its slot, so later hits skip the decode.
+ * CREDIT joins the grant of the page: a kept node uses no lease of its own. Without room it
+ * keeps nothing: a decode is never worth an eviction. */
+function CacheState.keepNode(
+    self: mut CacheState, credits: mut Resources, page: CachedPage, node: OrderedPage, credit: i64
+): bool throws IoError {
+    if (
+        self.closed || !page.cache.same(self.lease) || page.slot < 0 || page.slot >= self.entries.length || credit <= 0
+    ) {
+        return false;
+    }
+    const entry = self.entries[page.slot];
+    if (!entry.present || entry.generation !== page.generation || entry.node !== undefined) { return false; }
+    const metadata = pageCacheMetadataCredit(self.slots);
+    if (credit > self._memoryLimit - metadata - self._liveBytes || credit > credits.available()) {
+        return false;
+    }
+    const held = self.pageLease(page.slot);
+    let lease = held;
+    try { const value = credits.reserve(credit, 0); lease = value; } catch { return false; }
+    try { credits.combine(held, lease); } catch { credits.release(lease); return false; }
+    self._liveBytes += credit;
+    self.entries[page.slot].node = node;
+    self.entries[page.slot].nodeCredit = credit;
+    return true;
+}
+function CachedPage.closeState(self: mut CachedPage, cache: mut CacheState, credits: Resources): bool throws IoError {
+    if (
+        cache.closed
+            || !self.cache.same(cache.lease)
+            || self.slot < 0
+            || self.slot >= cache.entries.length
+            || !credits.valid(cache.lease)
+    ) {
+        throw osError(RESOURCE_STALE);
+    }
+    if (
+        !cache.entries[self.slot].present
+            || cache.entries[self.slot].generation !== self.generation
+            || cache.entries[self.slot].pins <= 0
+    ) {
+        throw osError(RESOURCE_STALE);
+    }
+    // A closed pin names no slot, so a second close is refused.
+    self.data = b""; self.node = undefined; cache.entries[self.slot].pins -= 1; self.slot = -1; return true;
+}
+function CacheState.prepareDrain(self: CacheState, credits: Resources): bool throws IoError {
+    if (self.closed || !credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    for (const read of self.reads.values()) {
+        if (!self.entries[read.plan.slot].closing) { throw osError(RESOURCE_MEMORY); }
+        if (!credits.valid(read.plan.page)) { throw osError(RESOURCE_STALE); }
+    }
+    return true;
+}
+function CacheState.prepareClose(self: CacheState, credits: Resources): bool throws IoError {
+    self.prepareDrain(credits);
+    for (const entry of self.entries) { if (entry.pins !== 0) { throw osError(RESOURCE_MEMORY); } }
+    return true;
+}
+function CacheState.closeIO(self: mut CacheState): bool throws IoError {
+    for (const read of self.reads.values()) {
+        const file2 = read.file;
+        if (file2 !== undefined) {
+            if (!file2.dispose()) { throw osError(-5); }
+            self.reads.set(read.plan.slot, { plan: read.plan, file: undefined });
+        }
+    }
+    if (!closeHeldFiles(self._files, "")) { throw osError(-5); }
+    return true;
+}
+function CacheState.finishDrain(self: mut CacheState, credits: mut Resources): bool throws IoError {
+    self.prepareDrain(credits);
+    for (const read of self.reads.values()) { self.discardRead(credits, read.plan); }
+    if (self._pending !== 0) { throw osError(RESOURCE_CORRUPT); }
+    return true;
+}
+function CacheState.finishClose(self: mut CacheState, credits: mut Resources): bool throws IoError {
+    self.prepareClose(credits); self.finishDrain(credits);
+    for (const slot of range(0, self.entries.length)) { self.drop(credits, slot); }
+    assert(self._liveBytes === 0);
+    self.entries = [];
+    self.index = new Map<bytes, i64>();
+    self.reads = new Map<i64, PendingRead>();
+    self.closed = true;
+    return credits.release(self.lease);
+}
+/** Callers must drop all borrowed bytes before closing a page. The managed allocator retains
+ * physical ownership if a trusted caller deliberately copies bytes outside the lease. */
+export function LeasedPage.closeContext(self: mut LeasedPage, context: ResourceContext): bool throws IoError {
+    if (!context.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    self.data = b"";
+    return context.release(self.lease);
+}
+/** Ends the appends; reads may start. */
+export function TempPages.sealContext(self: mut TempPages, context: ResourceContext): bool throws IoError {
+    if (!self.live(context.load())) { throw osError(RESOURCE_STALE); }
+    self.sealed = true;
+    return true;
+}
+/** Reuse only after the owning consumer drained the arena. Lease rotation fences all old
+ * coordinates/arena copies; zero-byte reservation avoids a release/readmit headroom gap. */
+export function TempPages.resetContext(self: mut TempPages, context: ResourceContext): bool throws IoError {
+    if (!self.live(context.load())) { throw osError(RESOURCE_STALE); }
+    const fresh = context.reserve(0, 0);
+    let fault: Option<IoError> = undefined;
+    try { self.truncateIO(0); } catch (error) { fault = error; }
+    const failure = fault;
+    return context.applyState(self, (arena: mut TempPages, credits: mut Resources): bool throws IoError => {
+        return arena.finishReset(credits, fresh, failure);
+    });
+}
+function TempPages.finishReset(
+    self: mut TempPages, credits: mut Resources, fresh: ResourceLease, failure: Option<IoError>
+): bool throws IoError {
+    if (failure !== undefined) { try { credits.release(fresh); } catch {} throw failure; }
+    // Physical truncation succeeded; retain the same metadata bytes under the new capability.
+    try {
+        credits.resize(self.lease, TEMP_PAGES_METADATA_BYTES, 0);
+    } catch (e) {
+        self.poisoned = true;
+        try { credits.release(fresh); } catch {}
+        throw e;
+    }
+    try { credits.combine(fresh, self.lease); } catch (e) {
+        self.poisoned = true;
+        try { credits.release(fresh); } catch {}
+        throw e;
+    }
+    self.lease = fresh; self.sealed = false; return true;
+}
+/** Deletion, then credit release. Failure keeps temporary-space credit rather than silently
+ * claiming that files left behind no longer use the query's allowance. */
+export function TempPages.closeContext(self: mut TempPages, context: ResourceContext): bool throws IoError {
+    if (self.closed || !context.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    self.closeIO(); return context.release(self.lease);
+}
+function TempPages.closeIO(self: mut TempPages): bool throws IoError {
+    if (!self.fileClosed) { if (!self.file.dispose()) { throw osError(-5); } self.fileClosed = true; }
+    if (!self.removed) {
+        try { self.disk.remove("pages"); } catch (e) { if (e.code !== -2) { throw e; } }
+        self.removed = true;
+    }
+    if (!self.directory.dispose()) { throw osError(-5); } self.closed = true; return true;
+}
+
+/** Import immutable bytes into the existing cache. The caller owns content
+ * proof; checksum, slots, grants and pins retain their one physical owner.
+ * This certifies no disk publication. No operation in seed yields. */
+function CacheState.seed(
+    self: mut CacheState, credits: mut Resources, address: StoredPage, data: bytes
+): CachedPage throws IoError {
+    if (data.length !== address.length || crc32c(data) !== address.crc) { throw osError(RESOURCE_CORRUPT); }
+    const matched = self.preparePin(credits, address);
+    switch (matched.kind) {
+        case "resident": {
+            const page = matched.page;
+            if (page.data !== data) {
+                let rejected = page;
+                rejected.closeState(self, credits);
+                throw osError(RESOURCE_CORRUPT);
+            }
+            return page;
+        }
+        case "read": {
+            const plan = matched.plan;
+            return self.finishPin(credits, plan, {page: {lease: plan.page, data}, error: undefined, file: undefined});
+        }
+    }
+}
+
+/** The size in bytes of the file `path`. */
+export function Disk.fileSize(self: Disk, path: string): i64 throws IoError {
+    const file = self.open(path, READ);
+    let measured: i64 = 0;
+    let fault: Option<IoError> = undefined;
+    try { measured = file.size(); } catch (error) { fault = error; }
+    const closed = file.dispose();
+    if (fault !== undefined) { throw fault; }
+    if (!closed) { throw osError(IO_FAILURE); }
+    return measured;
+}
+
+// The page cache is one physical owner: its slots, index and counters live in one object (CacheState), and a
+// PageCache value names that object. A copied PageCache (inside a copied StorageContext, a statement's backing, an
+// arrangement's access) is the same cache, and a write never copies the slots. Before, a value shared by two
+// owners copied the whole entries vector on its first write, once per statement: that capped the cache at 128 slots
+// (more made every point read a copy of megabytes), and an owner that wrote a copy left the original stale.
+// Each operation takes the state for its synchronous part only; a read runs with the state stored back.
+/** A cache of decoded pages of DISK, shared by its copies. */
+export type PageCache = {disk: Disk; state: Ref<CacheState>;};
+function sharedCache(state: CacheState): PageCache {
+    return {disk: state.disk, state: Memory.create<CacheState>(state)};
+}
+/** A page cache of DISK with SLOTS slots and at most MEMORYBYTES bytes, charged to CONTEXT. */
+export function pageCacheContext(
+    disk: Disk, context: ResourceContext, slots: i64, memoryBytes: i64
+): PageCache throws IoError {
+    return sharedCache(cacheStateContext(disk, context, slots, memoryBytes));
+}
+/** Whether the cache is closed. */
+export function PageCache.isClosed(self: PageCache): bool { return Memory.load(self.state).closed; }
+/** The number of reads that found their page in the cache. */
+export function PageCache.hits(self: PageCache): i64 { return Memory.load(self.state).hits; }
+/** The number of reads that read the file. */
+export function PageCache.misses(self: PageCache): i64 { return Memory.load(self.state).misses; }
+/** The number of pages in the cache. */
+export function PageCache.indexed(self: PageCache): i64 { return Memory.load(self.state).index.size(); }
+/** The I/O counters of the cache's reads. */
+export function PageCache.ioReceipts(self: PageCache): IoReceipts { return Memory.load(self.state).ioReceipts(); }
+/** The memory of the cache. */
+export function PageCache.usage(self: PageCache): PageCacheUsage { return Memory.load(self.state).usage(); }
+/** Closes the cache and gives back its pages. */
+export function PageCache.closeContext(self: mut PageCache, context: ResourceContext): bool throws IoError {
+    let state = Memory.take(self.state);
+    try {
+        const closed = state.closeContext(context);
+        if (closed) { state._events.dispose(); }
+        return closed;
+    } finally {
+        Memory.store(self.state, state);
+    }
+}
+/** Waits for the reads in flight and closes the files that they keep. */
+export function PageCache.drainContext(self: mut PageCache, context: ResourceContext): bool throws IoError {
+    let state = Memory.take(self.state);
+    try {
+        return state.drainContext(context);
+    } finally {
+        if (!state.closed) { state._events.store(state._events.load() + 1); }
+        Memory.store(self.state, state);
+    }
+}
+/** The page at ADDRESS when the cache holds it, else the plan of its read (the first half of a pin). */
+export function PageCache.admitContext(
+    self: mut PageCache, context: ResourceContext, address: StoredPage
+): CacheAdmission throws IoError {
+    let state = Memory.take(self.state);
+    try {
+        return state.admitContext(context, address);
+    } finally {
+        Memory.store(self.state, state);
+    }
+}
+/** Puts the page of the read PLAN in the cache (the second half of a pin). */
+export function PageCache.completeContext(
+    self: mut PageCache, context: ResourceContext, plan: CacheRead, read: CacheReadResult
+): CachedPage throws IoError {
+    let state = Memory.take(self.state);
+    try {
+        return state.completeContext(context, plan, read);
+    } finally {
+        if (!state.closed) { state._events.store(state._events.load() + 1); }
+        Memory.store(self.state, state);
+    }
+}
+/** A pin: the admission and the publication hold the state, the read between them does not. */
+export function PageCache.pinContext(
+    self: mut PageCache, context: ResourceContext, address: StoredPage
+): CachedPage throws IoError {
+    // A miss of a page whose read another task has in flight joins it: it waits on the cache event cell and takes the
+    // page it leaves, with no read of its own (STORAGE-CACHE-SLOTS). A failed read leaves the slot not loading, and the
+    // next try reads.
+    while (true) {
+        const snap = Memory.load(self.state);
+        if (snap.closed) { throw osError(RESOURCE_STALE); }
+        const events = snap._events;
+        const seen = events.version();
+        let admitted: Option<CacheAdmission> = undefined;
+        let fault: Option<IoError> = undefined;
+        try { admitted = self.admitContext(context, address); } catch (error) { fault = error; }
+        if (fault !== undefined) {
+            const error = fault;
+            if (error.code !== IO_FAILURE || !self.loading(address)) { throw error; }
+            if (events.wait(seen, -1) < 0) { throw error; }
+            continue;
+        }
+        const admission = admitted!;
+        switch (admission.kind) {
+            case "resident": { const page = admission.page; return page; }
+            case "read": {
+                const plan = admission.plan;
+                return self.completeContext(context, plan, plan.read());
+            }
+        }
+    }
+}
+/** True while a read of ADDRESS is in flight (admitted and not yet completed). */
+export function PageCache.loading(self: PageCache, address: StoredPage): bool {
+    const state = Memory.load(self.state);
+    const slot = state.index.get(pageKey(address));
+    if (slot !== undefined) { return state.entries[slot].reading; } else { return false; }
+}
+/** The page at ADDRESS when the cache holds it, without a read. */
+export function PageCache.resident(self: mut PageCache, address: StoredPage): Option<ResidentPage> {
+    let state = Memory.take(self.state);
+    const result = state.resident(address);
+    Memory.store(self.state, state);
+    return result;
+}
+/** Drops unpinned pages until BYTES bytes are free; the bytes freed. */
+export function PageCache.reclaimContext(
+    self: mut PageCache, context: ResourceContext, bytes: i64
+): i64 throws IoError {
+    let state = Memory.take(self.state);
+    try {
+        return state.reclaimContext(context, bytes);
+    } finally {
+        Memory.store(self.state, state);
+    }
+}
+/** Drops the cached pages of the file PATH of OBJECT from START, after the file was cut there; the pages dropped. */
+export function PageCache.invalidateTailContext(
+    self: mut PageCache, context: ResourceContext, object: bytes, path: string, start: i64
+): i64 throws IoError {
+    let state = Memory.take(self.state);
+    let count: i64 = 0;
+    let closing: Vec<File> = [];
+    let fault: Option<IoError> = undefined;
+    try {
+        count = state.invalidateTailContext(context, object, path, start);
+        closing = state.takeCutFiles(path);
+    } catch (error) { fault = error; }
+    finally { Memory.store(self.state, state); }
+    for (const file of closing) { file.dispose(); }
+    if (fault !== undefined) { throw fault; }
+    return count;
+}
+/** Keeps NODE, the decoded PAGE, in the cache, charged CREDIT bytes. */
+export function PageCache.keepNodeContext(
+    self: mut PageCache, context: ResourceContext, page: CachedPage, node: OrderedPage, credit: i64
+): bool throws IoError {
+    let state = Memory.take(self.state);
+    try {
+        return state.keepNodeContext(context, page, node, credit);
+    } finally {
+        Memory.store(self.state, state);
+    }
+}
+/** Puts DATA in the cache as the page at ADDRESS, pinned. */
+export function PageCache.seedContext(
+    self: mut PageCache, context: ResourceContext, address: StoredPage, data: bytes
+): CachedPage throws IoError {
+    let state = Memory.take(self.state);
+    try {
+        return state.seedContext(context, address, data);
+    } finally {
+        Memory.store(self.state, state);
+    }
+}
+/** Unpins the page with CONTEXT. */
+export function CachedPage.closeContext(
+    self: mut CachedPage, cache: mut PageCache, context: ResourceContext
+): bool throws IoError {
+    let state = Memory.take(cache.state);
+    try {
+        return self.closeStateContext(state, context);
+    } finally {
+        Memory.store(cache.state, state);
+    }
+}
+/** The lease of the cache's metadata. */
+export function PageCache.lease(self: PageCache): ResourceLease { return Memory.load(self.state).lease; }

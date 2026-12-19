@@ -1,0 +1,819 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/flashhead/model: SoulX FlashHead lite, a talking head from one picture and speech, as its reference package and giz's
+// worker run it.
+//
+// The picture is cut around its face (MediaPipe's detector, @vok/ai/video) and scaled to 512 x 512; LTX-Video 0.9's VAE
+// (@vok/ai/models/ltx/model) codes it, repeated over 33 frames, to a reference latent of 5 frames of 16 x 16. The speech goes in
+// slices of 24 frames (15360 samples at 16 kHz). For each slice, the last 8 s of speech go through wav2vec 2.0 base
+// (@vok/ai/parts/wav2vec), its 12 layers' states taken at 200 frames, and 5 states around each of the slice's 33 frames make
+// 5 latent frames of 32 audio tokens. A Wan-style transformer (30 blocks of 1536, 12 heads, its rotary over frame,
+// row and column) predicts the flow of the noisy latent, whose first latent frames are the motion of the slice
+// before, in 4 steps; the VAE decodes 33 frames, their colors match the picture's (Lab means and deviations), and the
+// last 9 are coded again as the next slice's motion. Each slice gives its last 24 frames.
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as Mp4 from "vok/mp4";
+import * as Image from "vok/image";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as K from "@vok/hw/kernel";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Flow from "../../parts/flow.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as W2 from "../../parts/wav2vec.vok";
+import {patched} from "../../parts/vae.vok";
+import * as LtxVae from "../../parts/videovae.vok";
+import * as WanVae from "../../parts/wanvae.vok";
+import * as C from "../../parts/clip.vok";
+import * as Aac from "../../video/aac.vok";
+import * as Decode from "../../video/decode.vok";
+import * as Faces from "../mediapipe/faces.vok";
+import * as Frames from "../../video/frames.vok";
+import * as Hosting from "../../host.vok";
+import * as Weights from "../../weights.vok";
+import {frequency} from "../../netops/positions.vok";
+
+/** The model id of giz's worker. */
+export const MODEL = "soulx-flashhead-lite";
+/** The operation of giz's worker. */
+export const OPERATION = "video.talking-head";
+/** The frames a second. */
+export const FPS: i64 = 25;
+/** The samples a second of the speech. */
+export const RATE: i64 = 16000;
+const WIDTH: i64 = 1536;
+const HEADS: i64 = 12;
+const HEAD: i64 = 128;
+const LATENT: i64 = 128;
+/** The picture's side. */
+const SIDE: i64 = 512;
+/** The audio tokens of a latent frame. */
+const TOKENS: i64 = 32;
+/** The frames of a slice. */
+const FRAMES: i64 = 33;
+/** The speech the audio encoder sees at once (8 s), and its frames (25 a second). */
+const CACHE: i64 = 128000;
+const AUDIO_FRAMES: i64 = 200;
+/** The states around a frame that its audio takes (2 each side). */
+const RADIUS: i64 = 2;
+const EPS = 1.0e-6;
+/** The MLP's hidden width. */
+const FFN: i64 = 8960;
+/** The denoising steps: timesteps 1000, 750, 500, 250 and 0 shifted by 5 (t' = 5 t / (1 + 4 t)). */
+const STEPS: i64 = 4;
+/** Model geometry is independent of file, segment or live transport. */
+export type Geometry = {
+    model: string;
+    folder: string;
+    latent: i64;
+    grid: i64;
+    span: i64;
+    patch: i64;
+    scale: i64;
+    motion: i64;
+    steps: i64;
+};
+export function shapeOf(model: string): Geometry throws string {
+    if (model === MODEL) {
+        return {
+            model: model, folder: "Model_Lite", latent: 128, grid: 16, span: 5, patch: 1, scale: 8, motion: 9, steps: 4
+        };
+    }
+    if (model === "soulx-flashhead-pro") {
+        return {
+            model: model, folder: "Model_Pro", latent: 16, grid: 32, span: 9, patch: 2, scale: 4, motion: 5, steps: 20
+        };
+    }
+    throw `unknown SoulX model: ${model}`;
+}
+function shifted(i: i64, steps: i64 = STEPS): f64 {
+    const t = i === steps ? 0.0 : steps === 4 ? f64(steps - i) / f64(steps)
+    : Math.roundF32(1000.0 - f64(i) * 999.0 / f64(steps - 1)) / 1000.0;
+    return Math.roundF32(Flow.stepShifted(Math.roundF32(t), 5.0) * 1000.0);
+}
+
+/** A block: self attention (q, k and v in one; q and k's rows of each head as even pairs then odd ones, so the
+ * rotary turns halves), cross attention (q; k and v in one), the MLP, the norms and its modulation at each step. */
+type Block = {
+    qkv: Linears.Linear;
+    o: Linears.Linear;
+    cq: Linears.Linear;
+    ckv: Linears.Linear;
+    co: Linears.Linear;
+    up: Linears.Linear;
+    down: Linears.Linear;
+    nq: Tensor; nk: Tensor; cnq: Tensor; cnk: Tensor; n3w: Tensor; n3b: Tensor;
+    /** At each step: shift, scale, gate of the attention, then of the MLP ([6, 1536] F32). */
+    mods: Vec<Tensor>;
+};
+/** The transformer's tensors of a step, made once: a step then allocates nothing, so the card never fills with the
+ * buffers of steps before (each would wait for a collection). */
+type Scratch = {
+    /** The stream (F32), and the latent's flow ([1280, 128] F32). */
+    x: Tensor; out: Tensor;
+    /** BF16: a norm's rows, the attention's output, q of the cross attention, its output, the MLP's hidden rows. */
+    y: Tensor; qkv: Tensor; o: Tensor; q: Tensor; co: Tensor; h: Tensor;
+    /** An INT8 linear's input (as wide as the MLP). */
+    rows: Linears.Rows8;
+    /** The audio's keys and values of each block ([160, 3072] BF16). */
+    kv: Vec<Tensor>;
+};
+/** The model where it runs. */
+export type FlashHead = {
+    shape: Geometry;
+    gpu: Gpu;
+    blocks: Vec<Block>;
+    patch: Linears.Linear;
+    head: Linears.Linear;
+    /** At each step: the output norm's shift and scale ([2, 1536] F32). */
+    headMods: Vec<Tensor>;
+    proj1: Linears.Linear; proj1vf: Linears.Linear; proj2: Linears.Linear; proj3: Linears.Linear; projNorm: Vec<Tensor>;
+    /** The rotary's angles at each row, [1280, 768] F32 (pair d of a head at column h 64 + d). */
+    cos: Tensor;
+    sin: Tensor;
+    ones: Tensor;
+    zeros: Tensor;
+    map: Tensor;
+    w2v: W2.Encoder;
+    vae: Option<LtxVae.VideoVae>;
+    encoder: Option<LtxVae.VideoEncoder09>;
+    wan: Option<WanVae.Vae>;
+    faces: Faces.Faces;
+    work: Scratch;
+};
+
+/** Rows of a linear's weight (or a vector's values, `cols` 1) of each head with its even values first, then its odd
+ * ones (Linears.pairsFirst). */
+function halves(v: Vec<f32>, cols: i64): Vec<f32> {
+    return Linears.pairsFirst(TensorCore.fromData([v.length / cols, cols], v), HEADS, HEAD).flat();
+}
+function bf16s(v: Vec<f32>): Vec<f32> {
+    let out: Vec<f32> = new Array(v.length).fill(0.0);
+    for (const i of range(0, v.length)) { out[i] = Math.roundBf16(f64(v[i])); }
+    return out;
+}
+/** x times the BF16 rows of w ([out, in]) plus b, each output rounded to BF16, on the host. */
+function hostLinear(x: Vec<f32>, w: Vec<f32>, b: Vec<f32>): Vec<f32> {
+    const n = x.length; const o = b.length; let out: Vec<f32> = new Array(o).fill(0.0);
+    for (const r of range(0, o)) {
+        let s = 0.0;
+        for (const c of range(0, n)) { s += f64(x[c]) * f64(w[r * n + c]); }
+        out[r] = Math.roundBf16(s + f64(b[r]));
+    }
+    return out;
+}
+function silu(v: Vec<f32>): Vec<f32> {
+    let out: Vec<f32> = new Array(v.length).fill(0.0);
+    for (const i of range(0, v.length)) { out[i] = Math.roundBf16(Math.silu(f64(v[i]))); }
+    return out;
+}
+
+/** FlashHead lite of `folder` (Model_Lite, VAE_LTX, wav2vec2-base-960h, face_detection_full_range_sparse.tflite) on
+ * `gpu`. */
+export function load(folder: string, gpu: Gpu, model: string = MODEL): FlashHead throws string {
+    const shape = shapeOf(model);
+    const steps = shape.steps; const rows = shape.span * shape.grid * shape.grid;
+    const named = Safetensors.byName(
+        Safetensors.storedIn(`${folder}/${shape.folder}/diffusion_pytorch_model.safetensors`)
+    );
+    const read = (name: string): Vec<f32> throws string => Weights.valuesAt(named, name);
+    const vector = (v: Vec<f32>): Tensor => TensorCore.fromData([v.length], v).on(gpu);
+    const dense = (ws: Vec<Vec<f32>>, bs: Vec<Vec<f32>>, cols: i64): Linears.Linear => {
+        let w: Vec<f32> = []; let b: Vec<f32> = [];
+        for (const part of ws) { for (const v of part) { w.push(v); } }
+        for (const part of bs) { for (const v of part) { b.push(v); } }
+        return Linears.linearOf(
+            TensorCore.fromData([b.length, cols], w).on(gpu).cast(TensorCore.BF16),
+            TensorCore.fromData([1, b.length], bf16s(b)).on(gpu)
+        );
+    };
+    const linear = (name: string, cols: i64): Linears.Linear throws string =>
+        dense([read(`${name}.weight`)], [read(`${name}.bias`)], cols);
+    // The time's embedding at each step, on the host as the reference's BF16 layers make it.
+    const te0w = bf16s(read("time_embedding.0.weight")); const te0b = read("time_embedding.0.bias");
+    const te2w = bf16s(read("time_embedding.2.weight")); const te2b = read("time_embedding.2.bias");
+    const tpw = bf16s(read("time_projection.1.weight")); const tpb = read("time_projection.1.bias");
+    let times: Vec<Vec<f32>> = []; let projected: Vec<Vec<f32>> = [];
+    for (const i of range(0, steps)) {
+        // The sinusoid of the BF16 timestep: cosines, then sines, of t 10000^(-k / 128), as BF16.
+        const t = Math.roundBf16(shifted(i, steps)); let sinusoid: Vec<f32> = new Array(256).fill(0.0);
+        for (const k of range(0, 128)) {
+            const a = t * Math.pow(10000.0, -f64(k) / 128.0);
+            sinusoid[k] = Math.roundBf16(Math.cos(a)); sinusoid[128 + k] = Math.roundBf16(Math.sin(a));
+        }
+        const e = hostLinear(silu(hostLinear(sinusoid, te0w, te0b)), te2w, te2b);
+        times.push(e); projected.push(hostLinear(silu(e), tpw, tpb));
+    }
+    let blocks: Vec<Block> = [];
+    for (let i: i64 = 0; named.has(`blocks.${i}.modulation`); i += 1) {
+        const p = `blocks.${i}.`;
+        const sa = (n: string): Vec<f32> throws string => read(`${p}self_attn.${n}`);
+        const ca = (n: string): Vec<f32> throws string => read(`${p}cross_attn.${n}`);
+        const modulation = read(`${p}modulation`);
+        let mods: Vec<Tensor> = [];
+        for (const s of range(0, steps)) {
+            let m: Vec<f32> = new Array(6 * WIDTH).fill(0.0);
+            for (const k of range(0, 6 * WIDTH)) {
+                m[k] = Math.roundBf16(Math.roundBf16(f64(modulation[k])) + f64(projected[s][k]));
+            }
+            mods.push(TensorCore.fromData([6, WIDTH], m).on(gpu));
+        }
+        blocks.push({
+            qkv: dense(
+                [halves(sa("q.weight"), WIDTH), halves(sa("k.weight"), WIDTH), sa("v.weight")],
+                [halves(sa("q.bias"), 1), halves(sa("k.bias"), 1), sa("v.bias")], WIDTH
+            ).quantized(),
+            o: (linear(`${p}self_attn.o`, WIDTH)).quantized(),
+            cq: (linear(`${p}cross_attn.q`, WIDTH)).quantized(),
+            ckv: dense([ca("k.weight"), ca("v.weight")], [ca("k.bias"), ca("v.bias")], WIDTH),
+            co: (linear(`${p}cross_attn.o`, WIDTH)).quantized(), up: (linear(`${p}ffn.0`, WIDTH)).quantized(),
+            down: (linear(`${p}ffn.2`, FFN)).quantized(),
+            nq: vector(bf16s(halves(sa("norm_q.weight"), 1))),
+            nk: vector(bf16s(halves(sa("norm_k.weight"), 1))),
+            cnq: vector(bf16s(ca("norm_q.weight"))), cnk: vector(bf16s(ca("norm_k.weight"))),
+            n3w: vector(bf16s(read(`${p}norm3.weight`))),
+            n3b: TensorCore.fromData([1, WIDTH], bf16s(read(`${p}norm3.bias`))).on(gpu),
+            mods: mods
+        });
+    }
+    if (blocks.length === 0) { throw `${folder}/Model_Lite: no transformer blocks`; }
+    const headModulation = read("head.modulation");
+    let headMods: Vec<Tensor> = [];
+    for (const s of range(0, steps)) {
+        let m: Vec<f32> = new Array(2 * WIDTH).fill(0.0);
+        for (const k of range(0, 2 * WIDTH)) {
+            m[k] = Math.roundBf16(Math.roundBf16(f64(headModulation[k])) + f64(times[s][k % WIDTH]));
+        }
+        headMods.push(TensorCore.fromData([2, WIDTH], m).on(gpu));
+    }
+    // The rotary: pairs 0..21 of a head turn by the frame (10000^(-2 k / 44)), 22..42 by the row and 43..63 by the
+    // column (10000^(-2 k / 42)).
+    let cos: Vec<f32> = new Array(rows * WIDTH / 2).fill(0.0); let sin: Vec<f32> = new Array(rows * WIDTH / 2).fill(0.0);
+    for (const r of range(0, rows)) {
+        const pos = [r / (shape.grid * shape.grid), r / shape.grid % shape.grid, r % shape.grid];
+        for (const d of range(0, HEAD / 2)) {
+            const axis = d < 22 ? 0 : (d < 43 ? 1 : 2); const k = d < 22 ? d : (d < 43 ? d - 22 : d - 43);
+            const a = f64(pos[axis]) * frequency(10000.0, axis === 0 ? 44 : 42, k);
+            for (const h of range(0, HEADS)) {
+                cos[r * WIDTH / 2 + h * HEAD / 2 + d] = Math.cos(a);
+                sin[r * WIDTH / 2 + h * HEAD / 2 + d] = Math.sin(a);
+            }
+        }
+    }
+    const w2vNamed = Safetensors.byName(
+        Safetensors.storedIn(`${folder}/wav2vec2-base-960h/model.safetensors`)
+    );
+    const vaePath = `${folder}/VAE_LTX/diffusion_pytorch_model.safetensors`;
+    return {
+        shape: shape,
+        gpu: gpu,
+        blocks: blocks,
+        patch: dense(
+            [read("patch_embedding.weight")],
+            [read("patch_embedding.bias")],
+            2 * shape.latent * shape.patch * shape.patch
+        ),
+        head: linear("head.head", WIDTH), headMods: headMods,
+        proj1: linear("audio_proj.proj1", 5 * 12 * W2.WIDTH),
+        proj1vf: linear("audio_proj.proj1_vf", (shape.scale + 4) * 12 * W2.WIDTH),
+        proj2: linear("audio_proj.proj2", 512), proj3: linear("audio_proj.proj3", 512),
+        projNorm: [vector(bf16s(read("audio_proj.norm.weight"))), vector(bf16s(read("audio_proj.norm.bias")))],
+        cos: TensorCore.fromData([rows, WIDTH / 2], cos).on(gpu),
+        sin: TensorCore.fromData([rows, WIDTH / 2], sin).on(gpu),
+        ones: TensorCore.full([WIDTH], 1.0).on(gpu),
+        zeros: TensorCore.zeros([1, WIDTH]).on(gpu),
+        map: TensorCore.zeros([rows]).on(gpu),
+        w2v: W2.load(w2vNamed, "wav2vec2.", gpu),
+        vae: shape.patch === 1 ? LtxVae.loadVideoVae09(vaePath, gpu) : undefined,
+        encoder: shape.patch === 1 ? LtxVae.loadVideoEncoder09(vaePath, gpu) : undefined,
+        wan: shape.patch === 2 ? WanVae.load(`${folder}/VAE_Wan/Wan2.1_VAE.safetensors`, gpu) : undefined,
+        faces: Faces.faces(`${folder}/face_detection_full_range_sparse.tflite`, gpu),
+        work: scratch(gpu, blocks.length, shape)
+    };
+}
+
+function scratch(g: Gpu, blocks: i64, shape: Geometry): Scratch throws string {
+    const count = shape.span * shape.grid * shape.grid;
+    const bf16 = (
+        rows: i64, cols: i64
+    ): Tensor => TensorCore.onDevice(
+        [rows, cols], g, g.bytes(2 * rows * cols), TensorCore.BF16
+    );
+    let kv: Vec<Tensor> = [];
+    for (const _ of range(0, blocks)) { kv.push(bf16(shape.span * TOKENS, 2 * WIDTH)); }
+    return {
+        x: TensorCore.onDevice([count, WIDTH], g, g.bytes(4 * count * WIDTH)!, TensorCore.F32),
+        out: TensorCore.onDevice(
+            [count, shape.latent * shape.patch * shape.patch],
+            g,
+            g.bytes(4 * count * shape.latent * shape.patch * shape.patch)!,
+            TensorCore.F32
+        ),
+        y: bf16(count, WIDTH),
+        qkv: bf16(count, 3 * WIDTH),
+        o: bf16(count, WIDTH),
+        q: bf16(count, WIDTH),
+        co: bf16(count, WIDTH),
+        h: bf16(count, FFN),
+        rows: Linears.rows8Of(g, count, FFN),
+        kv: kv
+    };
+}
+
+/** The flow of `noise` ([128, 5, 16, 16] F32 on the GPU) at step `step`, with the reference latent `ref` and the
+ * audio's keys and values of each block (`kv`: [160, 3072] BF16). */
+function FlashHead.flow(self: FlashHead, step: i64, noise: Tensor, ref: Tensor): Tensor {
+    const shape = self.shape; const count = shape.span * shape.grid * shape.grid;
+    const g = self.gpu; const w = self.work; const x = w.x; const y = w.y; const ss = w.rows.s(count);
+    const input = patchRows(TensorCore.concat([noise, ref], 0), shape).cast(TensorCore.BF16);
+    self.patch.of(input).roundedBf16().evalInto(x);
+    const rowsOf = (v: Tensor): Tensor => w.rows.q(count, v.shape[1]);
+    // Linear d of the modulated norm of x (w, shift, scale), as one pass to INT8 rows for an INT8 linear.
+    const normed = (nw: Tensor, shift: Tensor, scale: Tensor, d: Linears.Linear): TensorLazy.Lazy => {
+        if (!d.isInt8()) {
+            Linears.modulatedNormInto(x, nw, shift, scale, self.map, EPS, y, true);
+            return d.of(y);
+        }
+        const q = rowsOf(y);
+        Linears.modulatedInt8RowsInto(x, nw, shift, scale, self.map, EPS, undefined, q, ss, true);
+        return d.ofRows(q, ss);
+    };
+    // Linear d of v (BF16).
+    const plain = (v: Tensor, d: Linears.Linear): TensorLazy.Lazy => {
+        if (!d.isInt8()) { return d.of(v); }
+        const q = rowsOf(v);
+        Linears.int8RowsInto(v, q, ss);
+        return d.ofRows(q, ss);
+    };
+    const rows = shape.grid * shape.grid;
+    for (const i of range(0, self.blocks.length)) {
+        const b = self.blocks[i]; const m = b.mods[step];
+        // Self attention: the stream as the reference keeps it, BF16, after each step.
+        normed(self.ones, m.rows(0, 1), m.rows(1, 2), b.qkv).evalInto(w.qkv);
+        Linears.rowNormRopeInto(g, w.qkv.address(), 3 * WIDTH, count, WIDTH, HEAD, b.nq, EPS, [self.cos], [self.sin]);
+        Linears.rowNormRopeInto(
+            g, w.qkv.address() + u64(2 * WIDTH), 3 * WIDTH, count, WIDTH, HEAD, b.nk, EPS, [self.cos], [self.sin]
+        );
+        Attention.attentionRows(w.qkv, HEADS, HEAD, false, 0, w.o);
+        TensorLazy.lazy(
+            x
+        ).add(
+            plain(w.o, b.o).roundedBf16().mul(TensorLazy.lazy(m.rows(2, 3)).expand([count, WIDTH])).roundedBf16()
+        )
+            .roundedBf16().evalInto(x);
+        // Cross attention: each latent frame's rows to its own 32 audio tokens.
+        normed(b.n3w, b.n3b, self.zeros, b.cq).evalInto(w.q);
+        Linears.rowNormRopeInto(g, w.q.address(), WIDTH, count, WIDTH, HEAD, b.cnq, EPS);
+        for (const f of range(0, shape.span)) {
+            Attention.crossAttentionRows(
+                w.q.rows(f * rows, (f + 1) * rows), w.kv[i].rows(f * TOKENS, (f + 1) * TOKENS), HEADS, HEAD,
+                w.co.rows(f * rows, (f + 1) * rows)
+            );
+        }
+        TensorLazy.lazy(x).add(plain(w.co, b.co).roundedBf16()).roundedBf16().evalInto(x);
+        normed(self.ones, m.rows(3, 4), m.rows(4, 5), b.up).roundedBf16().gelu().evalInto(w.h);
+        TensorLazy.lazy(
+            x
+        ).add(
+            plain(w.h, b.down).roundedBf16().mul(TensorLazy.lazy(m.rows(5, 6)).expand([count, WIDTH])).roundedBf16()
+        )
+            .roundedBf16().evalInto(x);
+    }
+    const hm = self.headMods[step];
+    Linears.modulatedNormInto(x, self.ones, hm.rows(0, 1), hm.rows(1, 2), self.map, EPS, y, true);
+    self.head.of(y).roundedBf16().evalInto(w.out);
+    return unpatchRows(w.out, shape);
+}
+
+/** Channel-first latent patches become transformer rows. Both model variants use this layout. */
+export function patchRows(x: Tensor, shape: Geometry): Tensor {
+    const g = shape.grid * shape.patch;
+    return patched(x.reshape([x.shape[0], shape.span, g, g]), shape.patch);
+}
+export function unpatchRows(x: Tensor, shape: Geometry): Tensor {
+    const p = shape.patch; const g = shape.grid; const c = x.shape[1] / (p * p);
+    // The convolution reads channel-first patches; the output head writes pixel-first patches.
+    return x.reshape([shape.span, g, g, p, p, c]).permute([5, 0, 1, 3, 2, 4])
+        .reshape([c, shape.span, g * p, g * p]);
+}
+
+/** The 12 layers' states side by side ([200, 12 x 768] F32 on the GPU) of 8 s of speech, as the reference's
+ * wav2vec takes it: normalized to mean 0 and variance 1, its features interpolated (corners aligned) to 200 frames. */
+function FlashHead.states(self: FlashHead, speech: Vec<f32>): Tensor {
+    let mean = 0.0; for (const v of speech) { mean += f64(v); }
+    mean = mean / f64(speech.length);
+    let variance = 0.0; for (const v of speech) { variance += (f64(v) - mean) * (f64(v) - mean); }
+    const inv = 1.0 / Math.sqrt(variance / f64(speech.length) + 1.0e-7);
+    let normal: Vec<f32> = new Array(speech.length).fill(0.0);
+    for (const i of range(0, speech.length)) { normal[i] = Math.roundF32((f64(speech[i]) - mean) * inv); }
+    const features = self.w2v.features(TensorCore.fromData([normal.length, 1], normal).on(self.gpu));
+    const n = features.shape[0];
+    // Linear interpolation of the 50 Hz features to AUDIO_FRAMES rows: two row gathers and their weights.
+    let lo: Vec<i64> = []; let hi: Vec<i64> = []; let t: Vec<f32> = [];
+    for (const i of range(0, AUDIO_FRAMES)) {
+        const src = f64(i) * f64(n - 1) / f64(AUDIO_FRAMES - 1); const at = i64(Math.floor(src));
+        lo.push(at); hi.push(Math.minI64(at + 1, n - 1)); t.push(Math.roundF32(src - f64(at)));
+    }
+    const w = TensorLazy.lazy(
+        TensorCore.fromData([AUDIO_FRAMES, 1], t).on(self.gpu)
+    ).expand(
+        [AUDIO_FRAMES, W2.FEATURES]
+    );
+    const a = TensorLazy.lazy(features.take(lo)); const b = TensorLazy.lazy(features.take(hi));
+    const states = self.w2v.states(a.add(b.sub(a).mul(w)).evalIn(TensorCore.F32));
+    // The 12 layers' states side by side: row r holds each layer's row r.
+    return TensorCore.concat(states.slice(1, states.length), 1);
+}
+
+/** Into the scratch, the keys and values of each block for the audio of a slice: its 33 frames (the last of the 200 states), each
+ * frame 5 states around it; the first frame alone and each group of 8 by its middle states (the first's 3 before,
+ * the middle ones', the last's 3 after) through the projection to 32 tokens a latent frame. */
+function FlashHead.context(self: FlashHead, states: Tensor): void {
+    const g = self.gpu; const size = states.shape[1]; const start = AUDIO_FRAMES - FRAMES;
+    const row = (frame: i64, w: i64): i64 => Math.minI64(Math.maxI64(start + frame + w - RADIUS, 0), AUDIO_FRAMES - 1);
+    let first: Vec<i64> = [];
+    for (const w of range(0, 5)) { first.push(row(0, w)); }
+    let groups: Vec<i64> = [];
+    const scale = self.shape.scale;
+    for (const gr of range(0, self.shape.span - 1)) {
+        const f0 = 1 + scale * gr;
+        for (const w of range(0, 3)) { groups.push(row(f0, w)); }
+        for (const f of range(1, scale - 1)) { groups.push(row(f0 + f, 2)); }
+        for (const w of range(2, 5)) { groups.push(row(f0 + scale - 1, w)); }
+    }
+    const a = self.proj1.of(
+        states.take(first).reshape([1, 5 * size]).cast(TensorCore.BF16)
+    ).roundedBf16().relu().evalIn(
+        TensorCore.BF16
+    );
+    const b = self.proj1vf.of(
+        states.take(groups).reshape([self.shape.span - 1, (scale + 4) * size]).cast(TensorCore.BF16)
+    ).roundedBf16().relu()
+        .evalIn(TensorCore.BF16);
+    const mid = self.proj2.of(TensorCore.concat([a, b], 0)).roundedBf16().relu().evalIn(TensorCore.BF16);
+    const tokens = self.proj3.of(mid).roundedBf16().evalIn(TensorCore.F32).reshape([self.shape.span * TOKENS, WIDTH]);
+    const context = Rows.layerNorm(tokens, self.projNorm[0], self.projNorm[1], 1.0e-5)[0].cast(TensorCore.BF16);
+    for (const i of range(0, self.blocks.length)) {
+        const t = self.work.kv[i];
+        self.blocks[i].ckv.of(context).evalInto(t);
+        Linears.rowNormRopeInto(
+            g, t.address(), 2 * WIDTH, self.shape.span * TOKENS, WIDTH, HEAD, self.blocks[i].cnk, EPS
+        );
+    }
+    return;
+}
+
+/** A sample of the latent of `frames` ([n, 3, 512, 512] F32 in [-1, 1] on the GPU): its means plus its deviation
+ * times normal noise of `key`, normalized as the reference's VAE wrapper does. */
+function FlashHead.encoded(self: FlashHead, frames: Tensor, key: TensorRandom.Key): Tensor {
+    if (self.wan !== undefined) { return self.wan!.encode(frames.cast(TensorCore.BF16)).cast(TensorCore.F32); }
+    const encoder = self.encoder!;
+    const g = self.gpu; const out = encoder.encode(frames); const means = out[0];
+    const shape = means.shape;
+    let scale: Vec<f32> = [];
+    for (const c of range(0, LATENT)) { scale.push(1.0 / f64(encoder.std[c])); }
+    const deviation = TensorLazy.lazy(
+        out[1]
+    ).mul(
+        TensorLazy.lazy(TensorCore.fromData([1], [0.5]).on(g))
+    ).exp().expand(
+        shape
+    );
+    return TensorLazy.lazy(means)
+        .add(
+            deviation.mul(
+                TensorLazy.lazy(TensorRandom.normal(key, shape).on(g))
+            ).mul(
+                TensorLazy.lazy(TensorCore.fromData([LATENT, 1, 1, 1], scale).on(g))
+            )
+        )
+        .roundedBf16().evalIn(TensorCore.F32);
+}
+
+/** The color correction's Lab statistics: those of the reference (each channel's mean and 1 / deviation, as
+ * Rows.layerNorm gives them) and the ones and zeros of a frame's pixels that layerNorm takes. */
+type Colors = { means: Tensor; rstds: Tensor; ones: Tensor; zeros: Tensor; };
+/** Colors of `reference` ([1, 3, h, w] in [-1, 1], F32 on the GPU). */
+function colorsOf(reference: Tensor): Colors {
+    const g = reference.gpu()!; const p = reference.shape[2] * reference.shape[3];
+    const ones = TensorCore.fromData([p], new Array(p).fill(1.0)).on(g);
+    const zeros = TensorCore.fromData([p], new Array(p).fill(0.0)).on(g);
+    const s = Rows.layerNorm(labOf(reference, false).reshape([3, p]), ones, zeros, 0.0);
+    return { means: s[1], rstds: s[2], ones: ones, zeros: zeros };
+}
+/** The Lab planes ([n, 3, h, w] F32) of frames ([n, 3, h, w] in [-1, 1], F32 on the GPU), each value first rounded
+ * to BF16 when `round`. */
+function labOf(frames: Tensor, round: bool): Tensor {
+    const g = frames.gpu()!; const n = frames.shape[0]; const p = frames.shape[2] * frames.shape[3];
+    const kernel = g.compile(`flashhead lab ${round}`, (): K.Kernel => { return labKernel(round); });
+    const out = g.bytes(4 * 3 * n * p);
+    g.run(kernel, (n * p + 255) / 256, 256, [out, frames.buffer()], [u64(n * p), u64(p)]);
+    return TensorCore.onDevice(frames.shape, g, out, TensorCore.F32);
+}
+/** k's x to the power e (x at least 1e-30). */
+function powOf(k: mut K.Kernel, x: i64, e: f64): i64 {
+    return k.exp(k.mul(k.log(k.max(x, k.float(1.0e-30))), k.float(e)));
+}
+/** One thread a pixel of a frame: its sRGB values (v + 1) / 2 to linear, to XYZ over the white, to Lab. */
+function labKernel(round: bool): K.Kernel {
+    let k = K.kernel("flashheadlab", 256);
+    const out = k.buffer("out", K.E_F32); const rgb = k.buffer("rgb", K.E_F32);
+    const total = k.scalar("total"); const p = k.scalar("p");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const base = k.add(k.mul(k.mul(k.div(i, p), k.long(3)), p), k.rem(i, p));
+    let lin: Vec<i64> = [];
+    for (const ch of range(0, 3)) {
+        let v = k.load(rgb, k.add(base, k.mul(p, k.long(ch))));
+        if (round) { v = k.roundTo(K.E_BF16, v); }
+        const c = k.mul(k.add(v, k.float(1.0)), k.float(0.5));
+        lin.push(
+            k.select(
+                k.gt(c, k.float(0.04045)),
+                powOf(k, k.div(k.add(c, k.float(0.055)), k.float(1.055)), 2.4),
+                k.div(c, k.float(12.92))
+            )
+        );
+    }
+    const m = [[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]];
+    const white = [0.95047, 1.0, 1.08883];
+    let f: Vec<i64> = [];
+    for (const r of range(0, 3)) {
+        const sum = k.add(
+            k.add(k.mul(lin[0], k.float(m[r][0])), k.mul(lin[1], k.float(m[r][1]))), k.mul(lin[2], k.float(m[r][2]))
+        );
+        const t = k.min(k.max(k.div(sum, k.float(white[r])), k.float(1.0e-8)), k.float(1.0));
+        f.push(
+            k.select(
+                k.gt(t, k.float(0.008856)),
+                powOf(k, t, 1.0 / 3.0),
+                k.div(k.add(k.mul(t, k.float(903.3)), k.float(16.0)), k.float(116.0))
+            )
+        );
+    }
+    k.store(out, base, k.sub(k.mul(f[1], k.float(116.0)), k.float(16.0)));
+    k.store(out, k.add(base, p), k.mul(k.sub(f[0], f[1]), k.float(500.0)));
+    k.store(out, k.add(base, k.add(p, p)), k.mul(k.sub(f[1], f[2]), k.float(200.0)));
+    k.end();
+    return k;
+}
+/** Frames ([n, 3, h, w] in [-1, 1], F32 on the GPU, rounded to BF16 first) with each frame's Lab means and deviations
+ * of the reference's (`colors`), as the reference's color correction at strength 1 makes them: BF16 values as F32. */
+function matchedColors(frames: Tensor, colors: Colors): Tensor {
+    const g = frames.gpu()!; const n = frames.shape[0]; const p = frames.shape[2] * frames.shape[3];
+    const lab = labOf(frames, true);
+    const s = Rows.layerNorm(lab.reshape([3 * n, p]), colors.ones, colors.zeros, 0.0);
+    const kernel = g.compile("flashhead match", (): K.Kernel => { return matchKernel(); });
+    const out = g.bytes(4 * 3 * n * p);
+    g.run(kernel, (
+        n * p + 255
+    ) / 256, 256, [
+        out, lab.buffer(), s[1].buffer(), s[2].buffer(), colors.means.buffer(), colors.rstds.buffer()
+    ],
+        [u64(n * p), u64(p)]);
+    return TensorCore.onDevice(frames.shape, g, out, TensorCore.F32);
+}
+/** One thread a pixel of a frame: each Lab channel moved to the reference's mean and deviation, back to XYZ, to
+ * linear RGB, to sRGB in [-1, 1] (clipped), rounded to BF16. */
+function matchKernel(): K.Kernel {
+    let k = K.kernel("flashheadmatch", 256);
+    const out = k.buffer("out", K.E_F32); const lab = k.buffer("lab", K.E_F32);
+    const means = k.buffer("means", K.E_F32); const rstds = k.buffer("rstds", K.E_F32);
+    const refMeans = k.buffer("refmeans", K.E_F32); const refRstds = k.buffer("refrstds", K.E_F32);
+    const total = k.scalar("total"); const p = k.scalar("p");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const frame = k.div(i, p);
+    const base = k.add(k.mul(k.mul(frame, k.long(3)), p), k.rem(i, p));
+    let fixed: Vec<i64> = [];
+    for (const ch of range(0, 3)) {
+        const at = k.add(k.mul(frame, k.long(3)), k.long(ch));
+        // 1 / max(deviation, 1e-8): a flat channel's infinite rstd stops at 1e8.
+        const scale = k.div(k.min(k.load(rstds, at), k.float(1.0e8)), k.load(refRstds, k.long(ch)));
+        const x = k.load(lab, k.add(base, k.mul(p, k.long(ch))));
+        fixed.push(k.add(k.mul(k.sub(x, k.load(means, at)), scale), k.load(refMeans, k.long(ch))));
+    }
+    const fy = k.div(k.add(fixed[0], k.float(16.0)), k.float(116.0));
+    const fx = k.add(k.div(fixed[1], k.float(500.0)), fy);
+    const fz = k.sub(fy, k.div(fixed[2], k.float(200.0)));
+    const kappa = 903.3; const eps = 0.008856;
+    const cube = (k2: mut K.Kernel, t: i64): i64 => k2.mul(k2.mul(t, t), t);
+    const side = (k2: mut K.Kernel, t: i64, white: f64): i64 => {
+        const c = cube(k2, t);
+        return k2.mul(
+            k2.select(
+                k2.gt(c, k2.float(eps)), c, k2.div(k2.sub(k2.mul(t, k2.float(116.0)), k2.float(16.0)), k2.float(kappa))
+            ),
+            k2.float(white)
+        );
+    };
+    const xyz = [
+        side(k, fx, 0.95047),
+        k.select(k.gt(fixed[0], k.float(kappa * eps)), cube(k, fy), k.div(fixed[0], k.float(kappa))),
+        side(k, fz, 1.08883)
+    ];
+    const m = [
+        [3.2404542, -1.5371385, -0.4985314], [-0.9692660, 1.8760108, 0.0415560], [0.0556434, -0.2040259, 1.0572252]
+    ];
+    for (const r of range(0, 3)) {
+        const lin = k.add(
+            k.add(k.mul(xyz[0], k.float(m[r][0])), k.mul(xyz[1], k.float(m[r][1]))), k.mul(xyz[2], k.float(m[r][2]))
+        );
+        const srgb = k.select(
+            k.gt(lin, k.float(0.0031308)),
+            k.sub(k.mul(powOf(k, lin, 1.0 / 2.4), k.float(1.055)), k.float(0.055)),
+            k.mul(lin, k.float(12.92))
+        );
+        const v = k.sub(k.mul(k.min(k.max(srgb, k.float(0.0)), k.float(1.0)), k.float(2.0)), k.float(1.0));
+        k.store(out, k.add(base, k.mul(p, k.long(r))), k.roundTo(K.E_BF16, v));
+    }
+    k.end();
+    return k;
+}
+
+/** The picture the model takes, as the reference makes it: RGB planes ([3, 512, 512]) of bytes as F32 in [0, 1].
+ * With `crop`, the square around the first face (its width times `ratio`, centered across, its top half a side's
+ * 0.55 above the face's center, moved inside the picture), scaled by Pillow's BICUBIC; then (or without) scaled by
+ * Pillow's BILINEAR to cover 512 x 512 and cut at the center. */
+export function FlashHead.picture(self: FlashHead, image: Image.Image, crop: bool, ratio: f64): Vec<f32> throws string {
+    const rgb = Image.rgb(image); const w = rgb.width; const h = rgb.height;
+    let x0: i64 = 0; let y0: i64 = 0; let cw = w; let ch = h; let target: i64 = 0;
+    if (crop) {
+        const box = self.faces.first(rgb.pixels, w, h);
+        const bx1 = box[0] * f64(w);
+        const by1 = box[1] * f64(h);
+        const bx2 = box[2] * f64(w);
+        const by2 = box[3] * f64(h);
+        const cx = (bx1 + bx2) / 2.0; const cy = (by1 + by2) / 2.0;
+        const side = Math.min(Math.min((bx2 - bx1) * ratio, f64(w)), f64(h));
+        let nx1 = cx - side * 0.5; let ny1 = cy - side * 0.55; let nx2 = nx1 + side; let ny2 = ny1 + side;
+        if (nx1 < 0.0) { nx2 -= nx1; nx1 = 0.0; }
+        if (ny1 < 0.0) { ny2 -= ny1; ny1 = 0.0; }
+        if (nx2 > f64(w)) { nx1 -= nx2 - f64(w); nx2 = f64(w); }
+        if (ny2 > f64(h)) { ny1 -= ny2 - f64(h); ny2 = f64(h); }
+        // Python's round: halves to even.
+        const ix1 = i64(Math.rint(Math.max(0.0, nx1))); const iy1 = i64(Math.rint(Math.max(0.0, ny1)));
+        const ix2 = i64(Math.rint(Math.min(f64(w), nx2))); const iy2 = i64(Math.rint(Math.min(f64(h), ny2)));
+        const s = Math.minI64(ix2 - ix1, iy2 - iy1);
+        x0 = ix1; y0 = iy1; cw = s; ch = s; target = SIDE;
+    }
+    let v: Vec<f32> = new Array(3 * ch * cw).fill(0.0);
+    for (const c of range(0, 3)) {
+        for (const y of range(0, ch)) {
+            for (const x of range(0, cw)) {
+                v[(c * ch + y) * cw + x] = f64(rgb.pixels[((y + y0) * w + x + x0) * 3 + c]) / 255.0;
+            }
+        }
+    }
+    const bytes = (planes: Vec<f32>): Vec<f32> => {
+        let out: Vec<f32> = new Array(planes.length).fill(0.0);
+        for (const i of range(0, planes.length)) {
+            out[i] = Math.min(255.0, Math.max(0.0, Math.rint(f64(planes[i]) * 255.0))) / 255.0;
+        }
+        return out;
+    };
+    if (target > 0) { v = bytes(C.resizedValues(v, 3, ch, cw, target, target, "bicubic")); ch = target; cw = target; }
+    if (ch === SIDE && cw === SIDE) { return v; }
+    const scale = Math.max(f64(SIDE) / f64(ch), f64(SIDE) / f64(cw));
+    const fh = i64(Math.ceil(scale * f64(ch))); const fw = i64(Math.ceil(scale * f64(cw)));
+    const scaled = bytes(C.resizedValues(v, 3, ch, cw, fh, fw, "triangle"));
+    // torchvision's center_crop: the top left at round((size - 512) / 2).
+    const top = i64(Math.rint(f64(fh - SIDE) / 2.0)); const left = i64(Math.rint(f64(fw - SIDE) / 2.0));
+    let out: Vec<f32> = new Array(3 * SIDE * SIDE).fill(0.0);
+    for (const c of range(0, 3)) {
+        for (const y of range(0, SIDE)) {
+            for (const x of range(0, SIDE)) {
+                out[(c * SIDE + y) * SIDE + x] = scaled[(c * fh + y + top) * fw + x + left];
+            }
+        }
+    }
+    return out;
+}
+
+/** Settings of a job: the seed, the motion scale (1: the model's own; less keeps the face nearer the picture). */
+export type Settings = { seed: i64; motion: f64; };
+
+/** A request's recurrent state. Weights and scratch belong to FlashHead; a session never owns another model. */
+export type Session = {
+    model: string;
+    reference: Tensor; motion: Tensor; colors: Colors; cache: Vec<f32>; settings: Settings; draws: i64;
+};
+
+function Session.key(self: mut Session): TensorRandom.Key {
+    self.draws += 1;
+    return TensorRandom.key(u64(self.settings.seed) | (u64(self.draws) << 32u));
+}
+
+/** Prepares one picture once. Both file and live speech advance this same session one audio slice at a time. */
+export function FlashHead.session(self: FlashHead, picture: Vec<f32>, s: Settings): Session {
+    let values: Vec<f32> = new Array(picture.length).fill(0.0);
+    for (const i of range(0, picture.length)) { values[i] = Math.roundBf16((f64(picture[i]) - 0.5) * 2.0); }
+    const color = TensorCore.fromData([1, 3, SIDE, SIDE], values).on(self.gpu);
+    let state: Session = { model: self.shape.model, reference: TensorCore.zeros([0]), motion: TensorCore.zeros([0]),
+        colors: colorsOf(color), cache: new Array(CACHE).fill(0.0), settings: s, draws: 0 };
+    const ref = self.encoded(
+        TensorLazy.lazy(color).expand([FRAMES, 3, SIDE, SIDE]).evalIn(TensorCore.F32), state.key()
+    );
+    state.reference = ref;
+    state.motion = ref.slice(1, 0, 1);
+    return state;
+}
+
+/** Advances a session by at most 24 frames' speech. Returns only this slice's frames, on the GPU. */
+export function FlashHead.next(
+    self: FlashHead, state: mut Session, speech: Vec<f32>, alive: () => bool = (): bool => true
+): Tensor throws string {
+    const geometry = self.shape; const chunkFrames: i64 = FRAMES - geometry.motion;
+    const per: i64 = chunkFrames * RATE / FPS;
+    assert(speech.length > 0 && speech.length <= per);
+    let cache = state.cache.slice(per, CACHE);
+    for (const i of range(0, per)) { cache.push(i < speech.length ? speech[i] : 0.0); }
+    state.cache = cache;
+    self.context(self.states(cache));
+    const k = (v: f64): TensorLazy.Lazy => TensorLazy.lazy(TensorCore.scalar(v));
+    const shape = [geometry.latent, geometry.span, geometry.grid * geometry.patch, geometry.grid * geometry.patch];
+    let noise = TensorLazy.lazy(
+        TensorRandom.normal(state.key(), shape).on(self.gpu)
+    ).roundedBf16().evalIn(
+        TensorCore.F32
+    );
+    const lead = state.motion.shape[1];
+    for (const i of range(0, geometry.steps)) {
+        if (!alive()) { throw Hosting.CANCELLED; }
+        noise = TensorCore.concat([state.motion, noise.slice(1, lead, geometry.span)], 1);
+        const flow = self.flow(i, noise, state.reference);
+        let x0 = TensorLazy.lazy(
+            noise
+        ).sub(
+            TensorLazy.lazy(flow).mul(k(Math.roundBf16(shifted(i, geometry.steps) / 1000.0))).roundedBf16()
+        ).roundedBf16();
+        if (state.settings.motion !== 1.0) {
+            x0 = TensorLazy.lazy(state.reference).add(x0.sub(TensorLazy.lazy(state.reference))
+                .roundedBf16().mul(k(state.settings.motion)).roundedBf16()).roundedBf16();
+        }
+        const t1 = Math.roundBf16(shifted(i + 1, geometry.steps) / 1000.0);
+        if (t1 === 0.0) { noise = x0.evalIn(TensorCore.F32); continue; }
+        noise = x0.mul(k(1.0 - t1)).roundedBf16().add(
+            TensorLazy.lazy(TensorRandom.normal(state.key(), shape).on(self.gpu)).roundedBf16().mul(k(t1)).roundedBf16()
+        ).roundedBf16().evalIn(TensorCore.F32);
+    }
+    noise = TensorCore.concat([state.motion, noise.slice(1, lead, geometry.span)], 1);
+    const decoded = self.wan !== undefined ? self.wan!.decode(noise.cast(TensorCore.BF16)) : self.vae!.decode(noise);
+    const video = matchedColors(decoded.cast(TensorCore.F32), state.colors);
+    state.motion = self.encoded(video.slice(0, FRAMES - geometry.motion, FRAMES), state.key());
+    const keep = Math.minI64(chunkFrames, speech.length * FPS / RATE);
+    return TensorLazy.lazy(
+        video.slice(0, geometry.motion, geometry.motion + keep).permute([1, 0, 2, 3])
+    ).add(
+        k(1.0)
+    ).mul(
+        k(0.5)
+    )
+        .maximum(k(0.0)).minimum(k(1.0)).evalIn(TensorCore.F32);
+}
+
+/** The frames of a talking head of `picture` (FlashHead.picture's planes) saying `speech` (16 kHz mono), pushed to
+ * `out` slice by slice until it has `total`; `alive` false stops. */
+export function FlashHead.talk(
+    self: FlashHead, picture: Vec<f32>, speech: Vec<f32>, s: Settings, out: mut Frames.H264, total: i64,
+    alive: (step: i64, total: i64) => bool
+): void throws string {
+    let state = self.session(picture, s);
+    const chunkFrames: i64 = FRAMES - self.shape.motion; const per: i64 = chunkFrames * RATE / FPS;
+    const slices = (speech.length + per - 1) / per;
+    let done: i64 = 0;
+    for (const n of range(0, slices)) {
+        if (!alive(n, slices)) { throw Hosting.CANCELLED; }
+        const frames = self.next(state, speech.slice(n * per, Math.minI64((n + 1) * per, speech.length)));
+        const keep = Math.minI64(chunkFrames, total - done);
+        out.push(keep < frames.shape[1] ? frames.slice(1, 0, keep) : frames);
+        done += keep;
+        if (done >= total) { break; }
+    }
+    return;
+}
+
+/** The track's quality (NVENC's constant QP) near the reference's x264 crf 23. */
+export const QUALITY: i64 = 27;
+/** An MP4 of the talking head of `picture` saying `speech` (16 kHz mono): H.264 at 25 fps, a frame for each 1 / 25 s
+ * of speech, and the speech as AAC. */
+export function FlashHead.video(
+    self: FlashHead, ffmpeg: string, picture: Vec<f32>, speech: Vec<f32>, s: Settings,
+    alive: (step: i64, total: i64) => bool
+): bytes throws string {
+    const total = speech.length * FPS / RATE;
+    // The speech encodes on its own thread while the GPU works.
+    const sound = Task.thread((): Mp4.Aac => Aac.speech(speech, RATE));
+    let writer = Frames.h264Writer(self.gpu, SIDE, SIDE, FPS, QUALITY, ffmpeg);
+    try { self.talk(picture, speech, s, writer, total, alive); } catch (e) { writer.abandon(); throw e; }
+    const track = writer.dispose();
+    try { return Mp4.mp4(track, sound.join()); }
+    catch (f: Task.Fault) { throw `the audio did not encode: fault ${f.code}`; }
+}

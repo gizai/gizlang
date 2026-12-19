@@ -1,0 +1,733 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/netops/rows: row terms and norms, losses, argmax and dropout, reduced in 16 lanes, and the rows of a
+// language model's step (sampling candidates, split sums, rotated norm and SwiGLU).
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import * as Math from "vok/math";
+import {GROUP} from "../quant.vok";
+import {F32, Tensor, elements, fromData} from "../tensor/core.vok";
+import {gpuOf} from "../tensor/gpu.vok";
+import {Lazy, lazy} from "../tensor/lazy.vok";
+import {lazyMatmulIn} from "../tensor/core.vok";
+import {Key} from "../tensor/random.vok";
+import * as Tile from "../tile/ir.vok";
+import {At, kernel, room} from "../tile/launch.vok";
+
+// ---- Row programs ---------------------------------------------------------------------
+// Program r of a row kernel walks row r in turns of [1, chunk], carries its sums by column and reduces them once (in
+// the index-order tree of @vok/ai/tile: the CPU gives the GPU's bits).
+/** The columns of a row turn: 1024, or the whole row when it is shorter. */
+export function chunkOf(width: i64): i64 { return Tile.block(width) < 1024 ? Tile.block(width) : 1024; }
+function turnsOf(p: Tile.Program, width: i64): Tile.Index { return p.int((width + chunkOf(width) - 1) / chunkOf(width)); }
+/** Each column's index in the row at turn j of `chunk`, as I64. */
+function columns(p: Tile.Program, j: Tile.Index, chunk: i64): Tile.Tile {
+    return p.iota([1, chunk], 1, Tile.I64).add(j.mul(p.int(chunk)).value(Tile.I64));
+}
+function inside(p: Tile.Program, j: Tile.Index, width: i64): Tile.Tile {
+    return columns(p, j, chunkOf(width)).lt(p.integer(width));
+}
+/** The sum over program r's row of `term(j)` (the [1, chunk] terms of turn j; 0 past the row). */
+function rowSum(p: Tile.Program, width: i64, term: (j: Tile.Index) => Tile.Tile): Tile.Tile {
+    const zero = p.zeros([1, chunkOf(width)]);
+    return p.fold(p.int(0), turnsOf(p, width), zero, (j, acc): Tile.Tile => acc.add(term(j))).sum(1);
+}
+/** Each turn j of program r's row: `body(j)` stored as block j of row r of `out`. */
+export function rowTurns(p: Tile.Program, out: Tile.Out, width: i64, body: (j: Tile.Index) => Tile.Tile): void {
+    p.loop(p.int(0), turnsOf(p, width), [], (j): Vec<Tile.Tile> => {
+        out.put(body(j), [p.id(0), j]); return [];
+    });
+}
+/** The tensors on one device: as they are when all are host tensors, else as F32 on the GPU of the first on one. */
+export function together(xs: Vec<Tensor>): Vec<Tensor> {
+    for (const t of xs) { if (!t.isHost()) { const g = gpuOf(xs); return xs.map(x => x.cast(F32).on(g)); } }
+    return xs;
+}
+/** x Wᵀ + b ([rows, out] f32), the products in `compute` on a GPU (as lazyMatmulIn). */
+export function affine(x: Tensor, w: Tensor, b: Tensor, compute: i64): Tensor { return affineLazy(x, w, b, compute).eval(); }
+/** affine not evaluated yet: an activation or the output's type joins the same pass. W is [out, in] or [out, in, 1]
+ * (a 1 x 1 convolution's). */
+export function affineLazy(x: Tensor, w: Tensor, b: Tensor, compute: i64): Lazy {
+    const plain = w.shape.length === 2 ? w : w.reshape([w.shape[0], w.shape[1]]);
+    return lazyMatmulIn(x, false, plain, true, x.isHost() ? -1 : compute).add(lazy(b.reshape([1, w.shape[0]])));
+}
+/** Layer normalization over the last axis: (x - mean) / sqrt(var + eps) * weight
+ * + bias, with mean and var over the row (1/n, as torch). Returns the output and
+ * each row's mean and 1/sqrt(var + eps), which layerNormGrad takes. */
+export function layerNorm(x: Tensor, weight: Tensor, bias: Tensor, eps: f64): Vec<Tensor> {
+    const n = x.shape[x.shape.length - 1];
+    const rows = elements(x.shape) / Math.maxI64(n, 1);
+    assert(elements(weight.shape) === n && elements(bias.shape) === n);
+    const rowShape = x.shape.slice(0, x.shape.length - 1);
+    const t = together([x, weight, bias]);
+    const out = LAYERNORM.run(
+        [rows], [room(t[0], [rows, n]), room(t[0], [rows]), room(t[0], [rows]), t[0].reshape([rows, n]), t[1].reshape([n]),
+            t[2].reshape([n])], [f64(n), eps]
+    );
+    return [out[0].reshape(x.shape), out[1].reshape(rowShape), out[2].reshape(rowShape)];
+}
+const LAYERNORM = kernel((p, a): void => {
+    const n = i64(a[0]); const chunk = chunkOf(n); const r = p.id(0);
+    const Y = p.write(0, [1, chunk]); const M = p.write(1, [1]); const S = p.write(2, [1]);
+    const X = p.read(3, [1, chunk]); const W = p.read(4, [chunk]); const B = p.read(5, [chunk]);
+    const mean = rowSum(p, n, (j): Tile.Tile => X.at([r, j])).div(p.k(f64(n)));
+    const v = rowSum(p, n, (j): Tile.Tile => {
+        const d = inside(p, j, n).select(X.at([r, j]).sub(mean), p.k(0)); return d.mul(d);
+    }).div(p.k(f64(n)));
+    const rstd = p.k(1).div(v.add(p.k(a[1])).sqrt());
+    M.put(mean, [r]); S.put(rstd, [r]);
+    rowTurns(p, Y, n, (j): Tile.Tile => X.at([r, j]).sub(mean).mul(rstd).mul(W.at([j])).add(B.at([j])));
+});
+/** The gradients of layerNorm against x, weight and bias from the output's
+ * gradient dy and layerNorm's row means and rstds: dx = rstd (dy w - mean(dy w)
+ * - xhat mean(dy w xhat)); dweight and dbias add over rows in order. */
+export function layerNormGrad(dy: Tensor, x: Tensor, weight: Tensor, mean: Tensor, rstd: Tensor): Vec<Tensor> {
+    const n = x.shape[x.shape.length - 1];
+    const rows = elements(x.shape) / Math.maxI64(n, 1);
+    const xhat = lazy(
+        x
+    ).sub(
+        lazy(mean.reshape([rows, 1]).reshape(withLast(x.shape, 1)))
+    ).mul(
+        lazy(rstd.reshape(withLast(x.shape, 1)))
+    ).eval();
+    const dw = lazy(dy).mul(lazy(xhat)).eval().reshape([rows, n]).sumTo([n]).reshape(weight.shape);
+    const db = dy.reshape([rows, n]).sumTo([n]).reshape(weight.shape);
+    return [layerNormGradX(dy, x, weight, mean, rstd), dw, db];
+}
+/** layerNormGrad's dx alone: for a weight and a bias that take no gradient. */
+export function layerNormGradX(dy: Tensor, x: Tensor, weight: Tensor, mean: Tensor, rstd: Tensor): Tensor {
+    const n = x.shape[x.shape.length - 1];
+    const rows = elements(x.shape) / Math.maxI64(n, 1);
+    const t = together([dy, x, weight, mean, rstd]);
+    const dx = LNGRAD.run(
+        [rows], [room(t[1], [rows, n]), t[0].reshape([rows, n]), t[1].reshape([rows, n]), t[2].reshape([n]),
+            t[3].reshape([rows]), t[4].reshape([rows])], [f64(n)]
+    )[0];
+    return dx.reshape(x.shape);
+}
+function withLast(shape: Vec<i64>, d: i64): Vec<i64> {
+    let out = shape.slice(0, shape.length - 1);
+    out.push(d);
+    return out;
+}
+const LNGRAD = kernel((p, a): void => {
+    const n = i64(a[0]); const chunk = chunkOf(n); const r = p.id(0);
+    const DX = p.write(0, [1, chunk]);
+    const DY = p.read(1, [1, chunk]); const X = p.read(2, [1, chunk]); const W = p.read(3, [chunk]);
+    const m = p.read(4, [1]).at([r]); const rs = p.read(5, [1]).at([r]);
+    const dyw = (j: Tile.Index): Tile.Tile => DY.at([r, j]).mul(W.at([j]));
+    const xh = (j: Tile.Index): Tile.Tile => X.at([r, j]).sub(m).mul(rs);
+    const ma = rowSum(p, n, dyw).div(p.k(f64(n)));
+    const mb = rowSum(p, n, (j): Tile.Tile => dyw(j).mul(xh(j))).div(p.k(f64(n)));
+    rowTurns(p, DX, n, (j): Tile.Tile => dyw(j).sub(ma).sub(xh(j).mul(mb)).mul(rs));
+});
+/** RMS normalization of rows (rows, n): x rstd weight with rstd = 1 / sqrt(mean(x^2) + eps). Returns the output
+ * and each row's rstd, which rmsNormGrad takes: one pass over x each way, where the steps as tensors wrote x^2, x rstd
+ * and the output, and read them back. */
+export function rmsNorm(x: Tensor, weight: Tensor, eps: f64, roundBeforeWeight: bool = false): Vec<Tensor> {
+    const n = x.shape[x.shape.length - 1];
+    const rows = elements(x.shape) / Math.maxI64(n, 1);
+    assert(elements(weight.shape) === n);
+    const rowShape = x.shape.slice(0, x.shape.length - 1);
+    const t = together([x, weight]);
+    const out = RMSNORM.run([rows],
+        [room(t[0], [rows, n], roundBeforeWeight ? Tile.BF16 : Tile.F32), room(t[0], [rows]), t[0].reshape([rows, n]), t[1].reshape([n])],
+        [f64(n), eps, roundBeforeWeight ? 1 : 0]);
+    return [out[0].reshape(x.shape), out[1].reshape(rowShape)];
+}
+const RMSNORM = kernel((p, a): void => {
+    const n = i64(a[0]); const chunk = chunkOf(n); const r = p.id(0);
+    const Y = p.write(0, [1, chunk]); const S = p.write(1, [1]);
+    const X = p.read(2, [1, chunk]); const W = p.read(3, [chunk]);
+    const ms = rowSum(p, n, (j): Tile.Tile => X.at([r, j]).mul(X.at([r, j]))).div(p.k(f64(n)));
+    const rstd = p.k(1).div(ms.add(p.k(a[1])).sqrt());
+    S.put(rstd, [r]);
+    rowTurns(p, Y, n, (j): Tile.Tile => {
+        const x = X.at([r, j]).mul(rstd);
+        return (a[2] === 0 ? x : x.to(Tile.BF16)).mul(W.at([j]));
+    });
+});
+/** rmsNormGrad's dx alone: for a weight that takes no gradient. */
+export function rmsNormGradX(dy: Tensor, x: Tensor, weight: Tensor, rstd: Tensor): Tensor {
+    const n = x.shape[x.shape.length - 1];
+    const rows = elements(x.shape) / Math.maxI64(n, 1);
+    const t = together([dy, x, weight, rstd]);
+    const dx = RMSGRAD.run(
+        [rows], [room(t[1], [rows, n]), t[0].reshape([rows, n]), t[1].reshape([rows, n]), t[2].reshape([n]), t[3].reshape([rows])], [f64(n)]
+    )[0];
+    return dx.reshape(x.shape);
+}
+/** The gradients of rmsNorm against x and the weight from the output's gradient dy and the rows' rstd: with u = x rstd,
+ * dx = rstd (dy w - u mean(dy w u)), and dweight the sum over the rows of dy u. */
+export function rmsNormGrad(dy: Tensor, x: Tensor, weight: Tensor, rstd: Tensor): Vec<Tensor> {
+    const n = x.shape[x.shape.length - 1];
+    const rows = elements(x.shape) / Math.maxI64(n, 1);
+    const t = together([dy, x, weight, rstd]);
+    const dx = RMSGRAD.run(
+        [rows], [room(t[1], [rows, n]), t[0].reshape([rows, n]), t[1].reshape([rows, n]), t[2].reshape([n]), t[3].reshape([rows])], [f64(n)]
+    )[0];
+    const dw = lazy(t[0].reshape([rows, n])).mul(lazy(t[1].reshape([rows, n]))).mul(lazy(t[3].reshape([rows, 1]))).eval().sumTo([n]).reshape(weight.shape);
+    return [dx.reshape(x.shape), dw];
+}
+const RMSGRAD = kernel((p, a): void => {
+    const n = i64(a[0]); const chunk = chunkOf(n); const r = p.id(0);
+    const DX = p.write(0, [1, chunk]);
+    const DY = p.read(1, [1, chunk]); const X = p.read(2, [1, chunk]); const W = p.read(3, [chunk]);
+    const rs = p.read(4, [1]).at([r]);
+    const dyw = (j: Tile.Index): Tile.Tile => DY.at([r, j]).mul(W.at([j]));
+    const u = (j: Tile.Index): Tile.Tile => X.at([r, j]).mul(rs);
+    const along = rowSum(p, n, (j): Tile.Tile => dyw(j).mul(u(j))).div(p.k(f64(n)));
+    rowTurns(p, DX, n, (j): Tile.Tile => dyw(j).sub(u(j).mul(along)).mul(rs));
+});
+/** The rows with a label (a label below 0 is no target), at least 1: what the loss's mean divides by. */
+export function labelled(labels: Vec<i64>): i64 {
+    let counted: i64 = 0; for (const l of labels) { if (l >= 0) { counted += 1; } }
+    return Math.maxI64(counted, 1);
+}
+/** Each row's softmax cross-entropy of logits (rows, classes) against integer labels, m + log(sum exp(x - m)) -
+ * x[label] (0 for a row without a label), as a tensor of shape `[rows]` where the logits are (on a GPU: no wait). */
+export function crossEntropyRows(logits: Tensor, labels: Vec<i64>): Tensor {
+    assert(logits.shape.length === 2 && labels.length === logits.shape[0]);
+    return xent(logits, labels, false, 0);
+}
+/** Its gradient times `scale` (the loss's gradient over rows): (softmax - onehot) scale. */
+export function crossEntropyGrad(logits: Tensor, labels: Vec<i64>, scale: f64): Tensor {
+    return xent(logits, labels, true, scale);
+}
+function xent(logits: Tensor, labels: Vec<i64>, grad: bool, scale: f64): Tensor {
+    const x = logits.cast(F32); const rows = x.shape[0];
+    let ls: Vec<f32> = []; for (const l of labels) { ls.push(f64(l)); }
+    const g = x.gpu(); const lab = g === undefined ? fromData([rows], ls) : fromData([rows], ls).on(g);
+    const by = fromData([1], [scale]);
+    return XENT.run([rows], [room(x, grad ? x.shape : [rows]), x, lab, by], [f64(x.shape[1]), grad ? 1 : 0])[0];
+}
+const XENT = kernel((p, a): void => {
+    const n = i64(a[0]); const grad = a[1] !== 0; const chunk = chunkOf(n); const r = p.id(0);
+    const Y = p.write(0, grad ? [1, chunk] : [1]); const X = p.read(1, [1, chunk]); const L = p.read(2, [1]);
+    const at = (j: Tile.Index): Tile.Tile => inside(p, j, n).select(X.at([r, j]), p.k(-1.0 / 0.0));
+    const m = p.fold(p.int(0), turnsOf(p, n), p.full([1, chunk], -1.0 / 0.0), (j, c): Tile.Tile => {
+        return c.maximum(at(j));
+    }).max(1);
+    const s = rowSum(p, n, (j): Tile.Tile => at(j).sub(m).exp());
+    // A label below 0 is no target (a token the loss skips, as a prompt's in a chat): its loss and gradient are 0.
+    const given = L.at([r]).to(Tile.I64); const skipped = given.lt(p.integer(0));
+    const label = skipped.select(p.integer(0), given);
+    if (!grad) {
+        const loss = m.add(s.log()).sub(X.gather(r.value(Tile.I64).mul(p.integer(n)).add(label)));
+        Y.put(skipped.select(p.k(0), loss), [r]);
+        return;
+    }
+    const inv = p.k(1).div(s); const scale = p.scalar(3);
+    rowTurns(p, Y, n, (j): Tile.Tile => {
+        const q = at(j).sub(m).exp().mul(inv);
+        return skipped.select(p.k(0), columns(p, j, chunk).eq(label).select(q.sub(p.k(1)), q).mul(scale));
+    });
+});
+/** The index of each row's largest element (the first of equals; NaN never wins). */
+export function Tensor.argmax(self: Tensor): Vec<i64> {
+    const n = self.shape[self.shape.length - 1];
+    const rows = elements(self.shape) / Math.maxI64(n, 1);
+    const x = self.cast(F32).reshape([rows, n]);
+    let out: Vec<i64> = [];
+    for (const v of ARGMAX.run([rows], [room(x, [rows]), x], [f64(n), 0])[0].host().flat()) { out.push(i64(v)); }
+    return out;
+}
+
+// ---- Rows of a model's step -------------------------------------------------------------
+// The operations of a language model's step (@vok/ai/llm) that are not of its own state: the argmax and the sampling
+// candidates of the logits, the sum of a split GEMM's parts, and the norm and SwiGLU that leave their rows rotated
+// for the next coded linear (@vok/ai/quant rotate). They take device addresses: the engine keeps its rows in buffers.
+/** The largest logits each of a candidates workgroup's 256 threads keeps of the values it reads, and the floats of a
+ * row's candidates (a value and a token each: 256 TOP_EACH 2). */
+export const TOP_EACH: i64 = 4;
+/** The floats of a row's candidates in a candidates workgroup. */
+export const CANDIDATE_ROW: i64 = 2048;
+/** Program r: the index of the largest of the n values at row r of x (rows of the stride), the first of equal ones
+ * (NaN never wins), into out[r] as F32 (exact: n is below 2^24). With `indirect`, row r holds the values of the blocks of 16 in `blocks`
+ * (stride / 16 of them, as f32), and a value's index is in its block. */
+const ARGMAX = kernel((p, a): void => {
+    const n = i64(a[0]); const indirect = a[1] !== 0; const r = p.id(0);
+    const width = indirect ? p.parameters[1].shape[1] : n; const chunk = chunkOf(width); assert(n < 16777216);
+    const Y = p.write(0, [1]); const X = p.read(1, [1, chunk]); const B = indirect ? p.read(2, [1]) : X;
+    const ninf = p.full([1, chunk], -1.0 / 0.0); 
+    const found = p.loop(p.int(0), turnsOf(p, width), [ninf, p.zeros([1, chunk])],
+        (j, c): Vec<Tile.Tile> => {
+            const t = token(p, columns(p, j, chunk), B, indirect, width, n);
+            const v = t[1].select(X.at([r, j]), ninf); const better = v.gt(c[0]);
+            return [better.select(v, c[0]), better.select(t[0].to(Tile.F32), c[1])];
+        });
+    const m = found[0].max(1);
+    Y.put(found[0].eq(m).select(found[1], p.k(1.0 / 0.0)).min(1), [r]);
+}, { warps: 8, stages: 0 });
+/** The token of each column `col` (below `width`) and whether it is one of the n: the column, or with `indirect` its
+ * place in its block of 16 of `blocks`. */
+function token(p: Tile.Program, col: Tile.Tile, blocks: Tile.In, indirect: bool, width: i64, n: i64): Vec<Tile.Tile> {
+    if (!indirect) { return [col, col.lt(p.integer(width))]; }
+    const c = col.to(Tile.I32); const sixteen = p.integer(16, [1, 1], Tile.I32);
+    const t = blocks.gather(c.div(sixteen).to(Tile.I64)).to(Tile.I64).mul(p.integer(16)).add(c.rem(sixteen).to(Tile.I64));
+    return [t, col.lt(p.integer(width)).and(t.lt(p.integer(n)))];
+}
+/** The arrays of a row kernel of the logits at `logits` (rows of `stride`, of the head blocks in `blocks` when
+ * `indirect`), after the output `first`. */
+function logitArrays(first: At, rows: i64, stride: i64, indirect: bool, logits: u64, blocks: u64): Vec<At> {
+    let out: Vec<At> = [first, { address: logits, shape: [rows, stride], dtype: Tile.F32 }];
+    if (indirect) { out.push({ address: blocks, shape: [stride / 16], dtype: Tile.F32 }); }
+    return out;
+}
+/** ARGMAX over `rows` rows of the logits at `logits`, each row's token as f32 into `top`. */
+export function argmaxInto(
+    g: Gpu, rows: i64, vocab: i64, stride: i64, indirect: bool, top: u64, logits: u64, blocks: u64
+): void {
+    const first: At = { address: top, shape: [rows], dtype: Tile.F32 };
+    ARGMAX.runAt(g, [rows], logitArrays(first, rows, stride, indirect, logits, blocks), [f64(vocab), indirect ? 1 : 0]);
+}
+/** The 64 workgroups (4 warps each = 256 warps = 8192 threads) per row of candidatesKernel: each warp owns one of the
+ * 256 slots of CANDIDATE_ROW and emits its exact TOP_EACH winners in descending order, preserving deviceDist's exact
+ * invariant while saturating wide GPUs even at rows = 1. */
+const CAND_SPLITS: i64 = 64;
+const CAND_WARPS: i64 = 4;
+/** One warp-wide pop-max reduction of (v, x), preferring the smaller token id on ties (NaN never wins). */
+function warpBestPair(k: mut Kernel, v: i64, x: i64): Vec<i64> {
+    let bv = v; let bx = x;
+    for (const mask of [16, 8, 4, 2, 1]) {
+        const ov = k.shuffleXor(bv, mask); const ox = k.shuffleXor(bx, mask);
+        const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(ox, bx)));
+        bv = k.select(take, ov, bv); bx = k.select(take, ox, bx);
+    }
+    return [bv, bx];
+}
+/** Workgroup (w * CAND_SPLITS + split): each of its CAND_WARPS warps finds the TOP_EACH largest values in its disjoint
+ * strided partition of row w of logits (largest first, first of equal ones first, NaN never wins), stored at
+ * cand[w * CANDIDATE_ROW + 2 * (slot * TOP_EACH + j)] with the token after each (as f32). */
+function candidatesKernel(indirect: bool, winners: i64): Kernel {
+    let k = K.kernel("candidates_split", 32 * CAND_WARPS);
+    const out = k.buffer("cand", K.E_F32);
+    const logits = k.buffer("logits", K.E_F32);
+    const blocks = indirect ? k.buffer("blocks", K.E_F32) : 0;
+    const vocab = k.scalar("n"); const stride = k.scalar("stride");
+    const gid = k.gid(); const t = k.tid();
+    const w = k.udiv(gid, k.long(CAND_SPLITS));
+    const split = k.urem(gid, k.long(CAND_SPLITS));
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const slot = k.add(k.mul(split, k.long(CAND_WARPS)), warp);
+    const gTid = k.add(k.mul(slot, k.long(32)), lane);
+    const ninf = k.float(-1.0 / 0.0);
+    let v: Vec<i64> = []; let x: Vec<i64> = [];
+    for (const _ of range(0, winners)) { v.push(k.variable(ninf)); x.push(k.variable(k.float(0))); }
+    const i = k.repeat(gTid, indirect ? stride : vocab, k.long(256 * 32));
+    let value = k.load(logits, k.add(k.mul(w, stride), i));
+    let token = i;
+    if (indirect) {
+        token = k.add(k.mul(k.to(K.I64, k.load(blocks, k.ushr(i, k.long(4)))), k.long(16)), k.and(i, k.long(15)));
+        value = k.select(k.both(k.ge(token, k.long(0)), k.lt(token, vocab)), value, ninf);
+    }
+    const id = k.to(K.F32, token);
+    let olds: Vec<i64> = []; let oldx: Vec<i64> = []; let above: Vec<i64> = [];
+    for (const j of range(0, winners)) {
+        const ov = k.get(v[j]); const ox = k.get(x[j]);
+        olds.push(ov); oldx.push(ox);
+        above.push(k.or(k.gt(value, ov), k.both(k.eq(value, ov), k.lt(id, ox))));
+    }
+    let nv: Vec<i64> = []; let nx: Vec<i64> = [];
+    for (const j of range(0, winners)) {
+        const here = k.select(above[j], value, olds[j]); const hereX = k.select(above[j], id, oldx[j]);
+        nv.push(j === 0 ? here : k.select(above[j - 1], olds[j - 1], here));
+        nx.push(j === 0 ? hereX : k.select(above[j - 1], oldx[j - 1], hereX));
+    }
+    for (const j of range(0, winners)) { k.set(v[j], nv[j]); k.set(x[j], nx[j]); }
+    k.next();
+    const at = k.add(k.mul(w, k.long(CANDIDATE_ROW)), k.mul(slot, k.long(2 * TOP_EACH)));
+    for (const j of range(0, winners)) {
+        const curV = k.get(v[0]); const curX = k.get(x[0]);
+        const best = warpBestPair(k, curV, curX);
+        k.when(k.eq(lane, k.long(0)));
+        k.store(out, k.add(at, k.long(2 * j)), best[0]);
+        k.store(out, k.add(at, k.long(2 * j + 1)), best[1]);
+        k.end();
+        if (j + 1 < winners) {
+            const won = k.both(k.eq(curV, best[0]), k.eq(curX, best[1]));
+            for (const m of range(0, winners - 1)) {
+                k.set(v[m], k.select(won, k.get(v[m + 1]), k.get(v[m])));
+                k.set(x[m], k.select(won, k.get(x[m + 1]), k.get(x[m])));
+            }
+            k.set(v[winners - 1], k.select(won, ninf, k.get(v[winners - 1])));
+            k.set(x[winners - 1], k.select(won, k.float(0), k.get(x[winners - 1])));
+        }
+    }
+    return k;
+}
+/** Workgroup w: reduces the 256 per-slot winners from candidatesKernel into top[w] (exact argmax, first of equals). */
+function argmaxFromCandKernel(): Kernel {
+    let k = K.kernel("argmax_cand", 256);
+    const top = k.buffer("top", K.E_F32);
+    const cand = k.buffer("cand", K.E_F32);
+    const sv = k.workgroup(K.E_F32, 8);
+    const sx = k.workgroup(K.E_F32, 8);
+    const w = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const at = k.add(k.mul(w, k.long(CANDIDATE_ROW)), k.mul(t, k.long(2 * TOP_EACH)));
+    const best = warpBestPair(k, k.load(cand, at), k.load(cand, k.add(at, k.long(1))));
+    k.when(k.eq(lane, k.long(0)));
+    k.sstore(sv, warp, best[0]); k.sstore(sx, warp, best[1]);
+    k.end();
+    k.barrier();
+    k.when(k.eq(warp, k.long(0)));
+    const inside = k.lt(lane, k.long(8));
+    const wv = k.select(inside, k.sload(sv, k.min(lane, k.long(7))), k.float(-1.0 / 0.0));
+    const wx = k.select(inside, k.sload(sx, k.min(lane, k.long(7))), k.float(0));
+    let bv = wv; let bx = wx;
+    for (const mask of [4, 2, 1]) {
+        const ov = k.shuffleXor(bv, mask); const ox = k.shuffleXor(bx, mask);
+        const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(ox, bx)));
+        bv = k.select(take, ov, bv); bx = k.select(take, ox, bx);
+    }
+    k.when(k.eq(lane, k.long(0))); k.store(top, w, bx); k.end();
+    k.end();
+    return k;
+}
+/** Loads 4 elements of `buf` at `at` (4-aligned) as F32: 16-byte load4 for F32, or 8-byte ld.global.v2.b32 for BF16.
+ * When `ok` is provided (>= 0), returns zeros when `!ok` (safe predicated load for row tails). */
+export function loadQuad(k: mut Kernel, buf: i64, at: i64, half: bool, ok: i64 = -1): Vec<i64> {
+    const cond = ok >= 0 ? ok : k.truth(true);
+    if (!half) {
+        const v = k.load4(buf, at, cond);
+        return [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+    }
+    const zero = k.float(0.0);
+    const safeAt = ok >= 0 ? k.select(ok, at, k.long(0)) : at;
+    const w = k.load64(buf, safeAt);
+    const w0 = k.to(K.I32, w); const w1 = k.to(K.I32, k.ushr(w, k.long(32)));
+    const r0 = k.bits(K.F32, k.shl(w0, k.int(16)));
+    const r1 = k.bits(K.F32, k.and(w0, k.int(-65536)));
+    const r2 = k.bits(K.F32, k.shl(w1, k.int(16)));
+    const r3 = k.bits(K.F32, k.and(w1, k.int(-65536)));
+    if (ok < 0) { return [r0, r1, r2, r3]; }
+    return [k.select(ok, r0, zero), k.select(ok, r1, zero), k.select(ok, r2, zero), k.select(ok, r3, zero)];
+}
+/** candidatesKernel over `rows` rows of the logits at `logits` (as argmaxInto reads them) into `cand`. */
+export function candidatesInto(
+    g: Gpu, rows: i64, vocab: i64, stride: i64, indirect: bool, cand: u64, logits: u64, blocks: u64, argmaxOnly: bool = false
+): void {
+    // Argmax reads only the first winner at each fixed slot. Keep the sampling layout intact.
+    const winners = argmaxOnly ? 1 : TOP_EACH;
+    const kernel = g.compile(`candidates_split ${indirect} ${winners}`, (): Kernel => { return candidatesKernel(indirect, winners); });
+    let args = [cand, logits]; if (indirect) { args.push(blocks); }
+    args.push(u64(vocab)); args.push(u64(stride));
+    g.launch(kernel, rows * CAND_SPLITS, 32 * CAND_WARPS, args);
+}
+/** Exact argmax of `rows` rows from `cand` written by candidatesInto into `top` (replaces full-vocab ARGMAX scan). */
+export function argmaxFromCandidatesInto(g: Gpu, rows: i64, top: u64, cand: u64): void {
+    const kernel = g.compile("argmax_cand", (): Kernel => { return argmaxFromCandKernel(); });
+    g.launch(kernel, rows, 256, [top, cand]);
+}
+/** y[i] = the sum of the `splits` parts p[s total + i] in order (added to y[i] when `add`), for i below total. */
+const SPLITSUM = kernel((p, a): void => {
+    const splits = i64(a[0]); const add = a[1] !== 0; const b = p.id(0);
+    const old = add ? p.read(0, [1024]) : p.read(1, [1024]);
+    const Y = p.write(0, [1024]); const P = p.read(1, [1024]); const total = Y.dim(0); const i = b.mul(p.int(1024));
+    let s = P.window([i]);
+    for (const q of range(1, splits)) { s = s.add(P.window([i.add(total.mul(p.int(q)))])); }
+    Y.put(add ? old.at([b]).add(s) : s, [b]);
+});
+/** SPLITSUM over the `total` f32 values at y and the parts at p. */
+export function splitSumInto(g: Gpu, y: u64, p: u64, total: i64, splits: i64, add: bool): void {
+    SPLITSUM.runAt(g, [(total + 1023) / 1024], [{ address: y, shape: [total], dtype: Tile.F32 },
+        { address: p, shape: [splits * total], dtype: Tile.F32 }], [f64(splits), add ? 1 : 0]);
+}
+/** Values out[0..3] of a row into y at `at` (a multiple of 4): as they are, or with `half` (K.E_BF16, K.E_F16; y in
+ * that type) in the A tile order of a 16-bit GEMM, input 4 c + h of each 16 at 2 c + (h & 1) + 8 (h >> 1), so the
+ * GEMM converts nothing (rows of a multiple of 16). */
+export function storeQuad(k: mut Kernel, y: i64, at: i64, out: Vec<i64>, half: i64, linear: bool = false): void {
+    if (half === 0 || linear) {
+        k.store2(y, at, out[0], out[1]); k.store2(y, k.add(at, k.long(2)), out[2], out[3]);
+        return;
+    }
+    const tiled = k.sub(at, k.mul(k.and(k.ushr(at, k.long(2)), k.long(3)), k.long(2)));
+    k.store2(y, tiled, out[0], out[1]); k.store2(y, k.add(tiled, k.long(8)), out[2], out[3]);
+}
+/** Workgroups r parts to r parts + parts - 1 (parts: the blocks of GROUP over 8): row map[r] of x over its RMS, times
+ * w (as it is unless `normed`), each block of GROUP rotated by the signs d when `rotate`, into y at r stride + offset
+ * (added to y when `add`; with `half`, as storeQuad stores it).
+ * Each workgroup sums the whole row and writes every parts-th group of 8 blocks: one row is
+ * spread over the GPU. With `fold` > 0, one workgroup a row first adds the fold parts of a split GEMM (q, part j at
+ * j total) to its row of x and stores it back: the residual and its norm in one kernel, where a split GEMM's own sum
+ * kernel took some 9 us. With `scaled` (and `add`), the sum is times the float at q: Gemma 4's layer scalar, which
+ * scales the residual too. */
+function normRotateKernel(
+    width: i64, eps: f64, rotate: bool, stride: i64, offset: i64, normed: bool, add: bool, half: i64, fold: i64 = 0,
+    scaled: bool = false, linear: bool = false
+): Kernel {
+    let k = K.kernel("normrotate", 256);
+    assert(half === 0 || !add);
+    assert(fold === 0 || !add);
+    assert(!scaled || add);
+    const y = k.buffer("y", half > 0 ? half : K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    const w = k.buffer("w", K.E_F32);
+    const d = k.buffer("d", K.E_F32); const map = k.buffer("map", K.E_F32);
+    let q: i64 = -1; let total: i64 = -1;
+    if (fold > 0) { q = k.buffer("q", K.E_F32); total = k.scalar("total"); }
+    if (scaled) { q = k.buffer("q", K.E_F32); }
+    const part = k.workgroup(K.E_F32, 8);
+    // Folding workgroups write the row they read: each must hold all of it.
+    const blocks = (width + GROUP - 1) / GROUP;
+    const parts = fold > 0 ? 1 : (blocks + 7) / 8;
+    const r = k.udiv(k.gid(), k.long(parts)); const p = k.urem(k.gid(), k.long(parts));
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const from = k.mul(k.to(K.I64, k.load(map, r)), k.long(width));
+    const to = k.add(k.mul(r, k.long(stride)), k.long(offset));
+    const sum = k.variable(k.float(0));
+    const i = k.repeat(k.mul(t, k.long(4)), k.long(width), k.long(1024));
+    const v = k.load4(x, k.add(from, i), k.truth(true));
+    let row: Vec<i64> = [];
+    for (const j of range(0, 4)) { row.push(k.lane(v, j)); }
+    if (fold > 0) {
+        // The parts' sum, then the residual: splitSumKernel's order, so a model in stages (settle) gives the same bits.
+        let sums = new Array(4).fill(-1);
+        for (const s of range(0, fold)) {
+            const pv = k.load4(q, k.add(k.mul(k.long(s), total), k.add(from, i)), k.truth(true));
+            for (const j of range(0, 4)) { sums[j] = s === 0 ? k.lane(pv, j) : k.add(sums[j], k.lane(pv, j)); }
+        }
+        for (const j of range(0, 4)) { row[j] = k.add(row[j], sums[j]); }
+        k.store2(x, k.add(from, i), row[0], row[1]); k.store2(x, k.add(k.add(from, i), k.long(2)), row[2], row[3]);
+    }
+    for (const j of range(0, 4)) { k.set(sum, k.fma(row[j], row[j], k.get(sum))); }
+    k.next();
+    const s = k.warpSum(k.get(sum));
+    k.when(k.eq(lane, k.long(0))); k.sstore(part, warp, s); k.end();
+    // Also makes the folded row's stores seen by the workgroup's later loads.
+    k.barrier();
+    let all = k.sload(part, k.long(0));
+    for (const j of range(1, 8)) { all = k.add(all, k.sload(part, k.long(j))); }
+    const scale = normed
+    ? k.rmsScale(all, width, eps)
+    : k.float(1);
+    let signs: Vec<i64> = [];
+    for (const j of range(0, 4)) { signs.push(k.load(d, k.add(k.mul(lane, k.long(4)), k.long(j)))); }
+    const b = k.repeat(k.add(k.mul(p, k.long(8)), warp), k.long(blocks), k.long(8 * parts));
+    const at = k.add(k.mul(b, k.long(GROUP)), k.mul(lane, k.long(4)));
+    const exact = width % GROUP === 0;
+    const inside = exact ? k.truth(true) : k.lt(at, k.long(width));
+    const xv = k.load4(x, k.add(from, at), inside);
+    let raw: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        let nv = k.mul(k.lane(xv, j), scale);
+        if (normed) {
+            const wIdx = exact ? k.add(at, k.long(j)) : k.min(k.add(at, k.long(j)), k.long(width - 1));
+            nv = k.mul(nv, k.select(inside, k.load(w, wIdx), k.float(0)));
+        }
+        raw.push(nv);
+    }
+    let out = raw;
+    if (rotate) {
+        let signed: Vec<i64> = [];
+        for (const j of range(0, 4)) { signed.push(k.mul(raw[j], signs[j])); }
+        // Keep all 32 warp lanes active across k.hadamard; only full GROUP blocks rotate (matching rotateBlocks).
+        const rot = k.hadamard(signed, lane, GROUP);
+        if (exact) {
+            out = rot;
+        } else {
+            const fullBlock = k.le(k.mul(k.add(b, k.long(1)), k.long(GROUP)), k.long(width));
+            out = [];
+            for (const j of range(0, 4)) { out.push(k.select(fullBlock, rot[j], raw[j])); }
+        }
+    }
+    if (!exact) { k.when(inside); }
+    if (add) {
+        for (const j of range(0, 4)) { out[j] = k.add(out[j], k.load(y, k.add(k.add(to, at), k.long(j)))); }
+        if (scaled) { const by = k.load(q, k.long(0)); for (const j of range(0, 4)) { out[j] = k.mul(out[j], by); } }
+    }
+    const place = k.add(to, at);
+    storeQuad(k, y, place, out, half, linear);
+    if (!exact) { k.end(); }
+    k.next();
+    return k;
+}
+/** normRotateKernel over `rows` rows of `width` (the row map at `map`, as f32 indexes); with `fold` > 0, the parts at q
+ * (rows of width each, as a split GEMM writes them) are added to x first. */
+export function normRotateInto(
+    g: Gpu, rows: i64, width: i64, eps: f64, rotate: bool, stride: i64, offset: i64, y: u64, x: u64, w: u64, d: u64,
+    map: u64, normed: bool = true, add: bool = false, half: i64 = 0, fold: i64 = 0, q: u64 = 0u, scale: u64 = 0u,
+    linear: bool = false
+): void {
+    const scaled = scale !== 0u;
+    const key = `normrotate ${width} ${eps} ${rotate} ${stride} ${offset} ${normed} ${add} ${half}${fold > 0 ? ` ${fold}` : ""}${scaled ? " scaled" : ""}${linear ? " lin" : ""}`;
+    const kernel = g.compile(key, (): Kernel => {
+        return normRotateKernel(width, eps, rotate, stride, offset, normed, add, half, fold, scaled, linear);
+    });
+    if (fold > 0) {
+        g.launch(kernel, rows, 256, [y, x, w, d, map, q, u64(rows * width)]);
+        return;
+    }
+    const blocks = (width + GROUP - 1) / GROUP;
+    g.launch(kernel, rows * ((blocks + 7) / 8), 256, scaled ? [y, x, w, d, map, scale] : [y, x, w, d, map]);
+}
+/** Single-CTA-per-row RMSNorm variant on `rows` rows of `width` floats: weightless (`rms_norm(src, eps)`) or
+ * input-scaled (`rms_norm(src * w, eps)`), storing into `dst` (in-place when `dst === src`, or `dst += ...` when `add`). */
+function rmsNormVariantKernel(width: i64, eps: f64, inputScaled: bool, add: bool): Kernel {
+    let k = K.kernel(inputScaled ? "rms_inscaled" : "rms_noweight", 256);
+    const dst = k.buffer("dst", K.E_F32); const src = k.buffer("src", K.E_F32);
+    const w = inputScaled ? k.buffer("w", K.E_F32) : -1;
+    const r = k.gid(); const t = k.tid();
+    const base = k.mul(r, k.long(width));
+    const ss = k.variable(k.float(0.0));
+    const i = k.repeat(t, k.long(width), k.long(256));
+    const v0 = k.load(src, k.add(base, i));
+    const v = inputScaled ? k.mul(v0, k.load(w, i)) : v0;
+    k.set(ss, k.fma(v, v, k.get(ss)));
+    k.next();
+    const scale = k.rmsScale(k.groupSum(k.get(ss)), width, eps);
+    const j = k.repeat(t, k.long(width), k.long(256));
+    const at = k.add(base, j);
+    const xj = k.load(src, at);
+    const nv = k.mul(inputScaled ? k.mul(xj, k.load(w, j)) : xj, scale);
+    k.store(dst, at, add ? k.add(k.load(dst, at), nv) : nv);
+    k.next();
+    return k;
+}
+/** Weightless RMSNorm on `rows` rows of `width` floats (`dst = rms_norm(src, eps)`, or `dst += ...` when `add`). */
+export function weightlessNormInto(
+    g: Gpu, rows: i64, width: i64, eps: f64, dst: u64, src: u64, add: bool = false
+): void {
+    const kn = g.compile(`row rms_noweight ${width} ${eps} ${add}`, (): Kernel => {
+        return rmsNormVariantKernel(width, eps, false, add);
+    });
+    g.launch(kn, rows, 256, [dst, src]);
+}
+/** Input-scaled RMSNorm on `rows` rows of `width` floats (`dst = rms_norm(src * w, eps)`, or `dst += ...` when `add`). */
+export function inputScaledNormInto(
+    g: Gpu, rows: i64, width: i64, eps: f64, dst: u64, src: u64, w: u64, add: bool = false
+): void {
+    const kn = g.compile(`row rms_inscaled ${width} ${eps} ${add}`, (): Kernel => {
+        return rmsNormVariantKernel(width, eps, true, add);
+    });
+    g.launch(kn, rows, 256, [dst, src, w]);
+}
+/** Warp w of `total` (row, block of GROUP of ffn): act(gate) x up from p (rows of nUp: the gates, then the ups; act
+ * SiLU, GELU's tanh form or its erf form as ai/llm/shape names them; act(gate) alone where nUp is ffn; p in pElem, F32 or the 16-bit type a halfOut GEMM writes), rotated by the
+ * signs d, into y (rows of ffn; with `half`, as storeQuad stores it).
+ * With `fold` > 1, p holds the fold parts of a split GEMM (F32, part j at j total) to add. Without `rotate`
+ * (a plain model), the values are stored as they are.
+ * The SwiGLU of @vok/ai/tensor runs only in its own matmul. */
+function siluMulKernel(
+    ffn: i64, nUp: i64, act: i64, half: i64, pElem: i64, fold: i64 = 0, rotate: bool = true, linear: bool = false
+): Kernel {
+    const gated = nUp !== ffn;
+    let k = K.kernel("silumul", 128);
+    const y = k.buffer("y", half > 0 ? half : K.E_F32);
+    const p = k.buffer("p", pElem);
+    const d = k.buffer("d", K.E_F32);
+    const total = k.scalar("total");
+    const whole = fold > 1 ? k.scalar("whole") : -1;
+    const t = k.tid(); const lane = k.and(t, k.long(31));
+    const wi = k.add(k.mul(k.gid(), k.long(4)), k.ushr(t, k.long(5)));
+    k.when(k.lt(wi, total));
+    const blocks = ffn / GROUP;
+    const row = k.udiv(wi, k.long(blocks));
+    const at = k.add(k.mul(k.urem(wi, k.long(blocks)), k.long(GROUP)), k.mul(lane, k.long(4)));
+    const gateAt = k.add(k.mul(row, k.long(nUp)), at); const upAt = k.add(gateAt, k.long(ffn));
+    // load4 of a 16-bit p gives packed words, not values: those load each value.
+    const wide = pElem === K.E_F32;
+    let gate: Vec<i64> = []; let up: Vec<i64> = [];
+    for (const s of range(0, wide ? Math.maxI64(1, fold) : 0)) {
+        const shift = s === 0 ? k.long(0) : k.mul(k.long(s), whole);
+        const g4 = k.load4(p, k.add(gateAt, shift), k.truth(true));
+        const u4 = gated ? k.load4(p, k.add(upAt, shift), k.truth(true)) : g4;
+        for (const j of range(0, 4)) {
+            if (s === 0) { gate.push(k.lane(g4, j)); up.push(k.lane(u4, j)); }
+            else { gate[j] = k.add(gate[j], k.lane(g4, j)); up[j] = k.add(up[j], k.lane(u4, j)); }
+        }
+    }
+    let vals: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        const gj = wide ? gate[j] : k.load(p, k.add(gateAt, k.long(j)));
+        const a = act === 2 ? k.geluErf(gj) : act === 1 ? k.gelu(gj) : k.silu(gj);
+        const v = gated ? k.mul(a, wide ? up[j] : k.load(p, k.add(upAt, k.long(j)))) : a;
+        vals.push(rotate ? k.mul(v, k.load(d, k.add(k.mul(lane, k.long(4)), k.long(j)))) : v);
+    }
+    const out = rotate ? k.hadamard(vals, lane, GROUP) : vals;
+    const to = k.add(k.mul(row, k.long(ffn)), at);
+    storeQuad(k, y, to, out, half, linear);
+    k.end();
+    return k;
+}
+/** siluMulKernel over `rows` rows. */
+export function siluMulRotatedInto(
+    g: Gpu, rows: i64, ffn: i64, nUp: i64, y: u64, p: u64, d: u64, act: i64 = 0, half: i64 = 0,
+    pElem: i64 = K.E_F32, fold: i64 = 0, rotate: bool = true, linear: bool = false
+): void {
+    const key = `silumul ${ffn} ${nUp} ${act} ${half} ${pElem}${fold > 1 ? ` ${fold}` : ""}${rotate ? "" : " plain"}${linear ? " lin" : ""}`;
+    const kernel = g.compile(key, (): Kernel => { return siluMulKernel(ffn, nUp, act, half, pElem, fold, rotate, linear); });
+    const warps = rows * (ffn / GROUP);
+    let args = [y, p, d, u64(warps)];
+    if (fold > 1) { args.push(u64(rows * nUp)); }
+    g.launch(kernel, (warps + 3) / 4, 128, args);
+}
+/** x[r stride + i] plus b[i] (a linear's bias), for i below n, over `rows` rows at x. */
+export function biasInto(g: Gpu, rows: i64, n: i64, stride: i64, x: u64, b: u64): void {
+    BIAS.runAt(g, [Tile.cdiv(n, 1024), rows], [
+        { address: x, shape: [rows, stride], dtype: Tile.F32 }, { address: b, shape: [1, n], dtype: Tile.F32 }
+    ], [f64(n)]);
+}
+const BIAS = kernel((p, a): void => {
+    const n = i64(a[0]); const b = p.id(0); const r = p.id(1); const v = p.read(0, [1, 1024]).at([r, b]);
+    const live = columns(p, b, 1024).lt(p.integer(n));
+    p.write(0, [1, 1024]).put(live.select(v.add(p.read(1, [1, 1024]).at([p.int(0), b])), v), [r, b]);
+});
+/** x[r stride + i] capped at `cap`: cap tanh(x / cap), for i below n (logits' soft cap), over `rows` rows at x. */
+export function capInto(g: Gpu, rows: i64, n: i64, stride: i64, cap: f64, x: u64): void {
+    CAP.runAt(g, [Tile.cdiv(n, 1024), rows], [{ address: x, shape: [rows, stride], dtype: Tile.F32 }], [f64(n), cap]);
+}
+const CAP = kernel((p, a): void => {
+    const n = i64(a[0]); const cap = a[1]; const b = p.id(0); const r = p.id(1); const v = p.read(0, [1, 1024]).at([r, b]);
+    const live = columns(p, b, 1024).lt(p.integer(n));
+    p.write(0, [1, 1024]).put(live.select(v.mul(p.k(1 / cap)).tanh().mul(p.k(cap)), v), [r, b]);
+});
+
+// ---- Dropout -------------------------------------------------------------------------
+/** x where word i of `key`'s draw (as `uniform` makes it) is at least p, scaled
+ * by 1 / (1 - p), else 0: the same mask on the CPU and a GPU, so the backward
+ * pass applies it again from the key. */
+export function Tensor.dropout(self: Tensor, k: Key, p: f64): Tensor {
+    assert(p >= 0 && p < 1);
+    const n = elements(self.shape); const x = self.cast(F32).reshape([n]); assert(n < 2147483648);
+    // The key words in 16-bit halves: a host scalar is F32, exact below 2^24.
+    let ts = [room(x, [n]), x];
+    for (const w of [k.k0 >> 16u, k.k0 & 65535u, k.k1 >> 16u, k.k1 & 65535u]) { ts.push(fromData([1], [f64(w)])); }
+    const keep = Math.roundF32(1 / (1 - p));
+    return DROPOUT.run([Tile.cdiv(n, 1024)], ts, [Math.roundF32(p), keep])[0].reshape(self.shape);
+}
+const DROPOUT = kernel((p, a): void => {
+    const b = p.id(0); const Y = p.write(0, [1024]); const X = p.read(1, [1024]);
+    const i = p.iota([1, 1024], 1, Tile.I32).add(b.mul(p.int(1024)).value(Tile.I32));
+    const u = uniform(p, i, seedWord(p, 2), seedWord(p, 4));
+    Y.put(u.ge(p.k(a[0])).select(X.at([b]).mul(p.k(a[1])), p.k(0)), [b]);
+});
+/** The 32-bit key word a kernel's scalars `at` and `at + 1` carry in 16-bit halves (a scalar is an f32, exact to 2^24). */
+export function seedWord(p: Tile.Program, at: i64): Tile.Tile {
+    return p.scalar(at).to(Tile.I64).mul(p.integer(65536)).add(p.scalar(at + 1).to(Tile.I64));
+}
+/** A uniform f32 in [0, 1) of Philox word i (philox): (w >> 8) 2^-24, the high word of w 2^24. The one draw of every
+ * dropout kernel. */
+export function uniform(p: Tile.Program, i: Tile.Tile, k0: Tile.Tile, k1: Tile.Tile): Tile.Tile {
+    return philox(p, i, k0, k1).mulHi(p.integer(16777216)).to(Tile.F32).mul(p.k(5.9604644775390625e-8));
+}
+/** Word i % 4 of Philox4x32-10 of counter i / 4 (i an integer tile, at least 0) under key words (k0, k1), as
+ * `philox` (@vok/ai/tensor/random) and so Key.words. */
+export function philox(p: Tile.Program, i: Tile.Tile, k0: Tile.Tile, k1: Tile.Tile): Tile.Tile {
+    const four = p.integer(4, [1, 1], i.dtype); const zero = p.zeros([1, 1], Tile.I64); const one = p.integer(1); // mulLo(one): the low word
+    let x0 = i.div(four).to(Tile.I64); let x1 = zero; let x2 = zero; let x3 = zero; let a = k0; let b = k1;
+    const m0 = p.integer(3528531795); const m1 = p.integer(3449720151);
+    for (const r of range(0, 10)) {
+        const y0 = m1.mulHi(x2).xor(x1).xor(a); const y2 = m0.mulHi(x0).xor(x3).xor(b);
+        x1 = m1.mulLo(x2); x3 = m0.mulLo(x0); x0 = y0; x2 = y2;
+        a = a.add(p.integer(2654435769)).mulLo(one); b = b.add(p.integer(3144134277)).mulLo(one);
+    }
+    const lane = i.rem(four);
+    const at = (j: i64): Tile.Tile => lane.eq(p.integer(j, [1, 1], i.dtype));
+    return at(0).select(x0, at(1).select(x1, at(2).select(x2, x3)));
+}

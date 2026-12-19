@@ -1,0 +1,510 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: checkpoints, retired segments and spills.
+import {NOT_FOUND} from "vok/system";
+import {Disk} from "@vok/storage/disk";
+import {compactionBytes, Part, INF} from "./table.vok";
+import {joinBytes} from "./tablejoin.vok";
+import {Segment, ColdHome, coldHome as segmentHome, encode} from "./segment.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {RUN_MERGES} from "./metrics.vok";
+import {
+    ioFault,
+    Engine,
+    SMALL_RUN_ROWS,
+    joinChoice,
+    joinPieceRows,
+    INLINE_JOIN_ROWS,
+    pendingContextError,
+    segmentName,
+    Shot,
+    Plan,
+    Done,
+    runCheckpoint
+} from "./engine.vok";
+
+export function Engine.checkpointNow(self: mut Engine): i64 throws DbError {
+    const plan = self.planCheckpoint(self.background);
+    return self.finishCheckpoint(runCheckpoint(plan, self.dir));
+}
+
+/** P with every cold segment read through DISK, the checkpoint thread's handle of the database folder. */
+export function Plan.on(self: Plan, disk: Disk): Plan {
+    let p = self;
+    for (const i of range(0, p.tables.length)) {
+        let t = p.tables[i];
+        t.segments = segmentsOn(t.segments, disk);
+        t.parts = partsOn(t.parts, disk);
+        t.joinParts = partsOn(t.joinParts, disk);
+        p.tables[i] = t;
+    }
+    return p;
+}
+function segmentsOn(segments: Vec<Segment>, disk: Disk): Vec<Segment> {
+    let out: Vec<Segment>= [];
+    for (const s of segments) { out.push(s.on(disk)); }
+    return out;
+}
+function partsOn(parts: Vec<Part>, disk: Disk): Vec<Part> {
+    let out: Vec<Part>= [];
+    for (const p of parts) {
+        let q = p;
+        const s = p.segment;
+        if (s !== undefined) { q.segment = s.on(disk); }
+        out.push(q);
+    }
+    return out;
+}
+/** The writer's part of starting a checkpoint: a new log file, every delta but a hashed table's
+ * flushed to a segment, and the plan of what to write. The changed-row count restarts. */
+export function Engine.planCheckpoint(self: mut Engine, inline: bool = false): Plan throws DbError {
+    const log = self.log; log.requirePublished().mapErr(ioFault);
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    if (self.pendingStored !== undefined) { throw pendingContextError(); }
+    if (self.hot.length > 0) {
+        throw dbError({ kind: "conflict" }, "key mutations wait for their commit record (Engine.sealHot)");
+    }
+    // The plan's clock must be the last record before its LSN: what is pending goes first.
+    if (self.pending.length > 0) { throw pendingContextError(); }
+    const analyzed = self.analyzed;
+    self.changed = 0; self.analyzed = false; self.cold[0].runsSeen = self.runCount();
+    try {
+        const lsn = self.log.rotate();
+        const settled = self.open.size() === 0;
+        if (settled) { self.viewFloor = self.clock; }
+        const tight = !self.fits(0);
+        const oldest = self.oldest();
+        let tables: Vec<Shot> = [];
+        // The worker retains every planned output until publication: all tables share one compaction allowance
+        // (Engine.mergeRoom).
+        let mergeRoom = self.mergeRoom(); let left = false;
+        const allowance = mergeRoom;
+        const count = self.tables.length;
+        for (const i of range(0, count)) {
+            if (self.tables[i].delta.rows > 0) { self.tables[i].flush(self.takeSegment(), settled); }
+        }
+        // The tables take the allowance in turn, from the one after the last that took some: in their fixed order the
+        // first tables took all of it at every checkpoint, and a table behind them never joined its runs (41 runs
+        // whose keys all meet stayed for four days while the first table merged each time).
+        let merges: Vec<i64> = new Array(count).fill(-1); let joins: Vec<Vec<i64>> = [];
+        let mergeParts: Vec<Vec<Part>> = []; let joinParts: Vec<Vec<Part>> = []; let meets: Vec<bool> = [];
+        for (const i of range(0, count)) {
+            const none: Vec<Part> = []; mergeParts.push(none); joinParts.push(none); meets.push(false); joins.push([]);
+        }
+        const from = count > 0 ? self.cold[0].mergeFrom % count : 0;
+        for (const k of range(0, count)) {
+            const i = (from + k) % count;
+            const t = self.tables[i];
+            // Key runs stay as a load wrote them: merging them would give each row its key map and version entries back.
+            const parts = self.mergeChoice(t, mergeRoom, oldest, tight);
+            if (parts.length > 0) {
+                merges[i] = self.takeSegment(); mergeParts[i] = parts;
+                mergeRoom -= compactionBytes(parts, t.schema.columns.length);
+                self.cold[0].mergeFrom = (i + 1) % count;
+            }
+            // Small key runs join into one run (Table.joinableRuns), and so do the runs that lack a vector index's graph, so
+            // that the join gets one graph; runs whose keys meet join into runs with keys apart (Table.tieredRuns).
+            const chosen = self.cold[0].lean ? { ids: [], meeting: false } : joinChoice(t); meets[i] = chosen.meeting;
+            if (chosen.ids.length > 0) {
+                // The join holds one piece of its output at a time (joinRuns), so the room sets the rows of a piece, not
+                // which runs join: chosen by the room, the runs of a table that was behind once never joined again, and
+                // each read searched every run it had (980 runs of a 37,000-row table at a 512 MiB limit; 41 runs of
+                // 850,000 rows that no room held two of).
+                let proposed = t.partsOfIds(chosen.ids); const width = t.schema.columns.length;
+                let rows: i64 = 0; for (const p of proposed) { rows += p.rows; }
+                // A checkpoint that runs on the server's loop (INLINE: a CHECKPOINT statement, a stop) leaves a join of
+                // more rows to the checkpoint's thread, where it is due next (Plan.left): on the loop, a join of the 35M
+                // rows of a table would hold every client for minutes.
+                if (inline && chosen.meeting && rows > INLINE_JOIN_ROWS) { left = true; continue; }
+                let piece = rows; let pieces: i64 = 1;
+                if (chosen.meeting) {
+                    piece = joinPieceRows(proposed, width, mergeRoom, self.pieceRows, self.dataBudget() / 2);
+                    pieces = (rows + piece - 1) / piece; if (pieces < 1) { pieces = 1; }
+                } else {
+                    // Runs with keys apart join into one run (one graph, one file): those that fit the room, from the
+                    // first on, and a pair at least.
+                    while (proposed.length > 2 && joinBytes(proposed, width, rows, false) > mergeRoom) {
+                        rows -= proposed[proposed.length - 1].rows; proposed = proposed.slice(0, proposed.length - 1);
+                    }
+                    piece = rows;
+                }
+                for (const j of range(0, pieces)) { joins[i].push(self.takeSegment()); }
+                joinParts[i] = proposed;
+                const bytes = joinBytes(proposed, width, rows < piece ? rows : piece, chosen.meeting);
+                mergeRoom = bytes <= mergeRoom ? mergeRoom - bytes : 0;
+                self.cold[0].mergeFrom = (i + 1) % count;
+            }
+        }
+        for (const i of range(0, count)) {
+            const t = self.tables[i];
+            let runs: Vec<i64> = [];
+            for (const run of t.runs) { runs.push(run.id); }
+            tables.push(
+                {
+                    schema: t.schema,
+                    nextKey: t.nextKey,
+                    segments: t.segments,
+                    ends: t.ends,
+                    merge: merges[i],
+                    parts: mergeParts[i],
+                    runs: runs,
+                    joinIds: joins[i],
+                    joinParts: joinParts[i],
+                    meeting: meets[i],
+                    kept: { name: t.schema.name, stats: t.stats, changed: t.changed }
+                }
+            );
+        }
+        // What the merges and joins may hold counts among the grants until the checkpoint ends: the cells give way.
+        if (self.cold[0].budget > 0) { self.holdMergeRoom(allowance - mergeRoom); }
+        return {
+            lsn: lsn,
+            clock: self.clock,
+            nextSegment: self.nextSegment,
+            tables: tables,
+            objects: self.objects,
+            stored: self.cold[0].stored,
+            oldest: oldest,
+            settled: settled,
+            catalog: self.catalog,
+            manifests: self.cold[0].manifests,
+            analyzed: analyzed,
+            left: left
+        };
+    } catch (e) {
+        self.stop(`checkpoint failed: ${e.message()}`);
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+}
+/** Whether the columns read back since the last eviction may have passed the budget's slack, or the process's room is
+ * short (ColdMeter.roomShort), so the actor calls evictCold between commits rather than only at a checkpoint (a read-only
+ * load checkpoints never). */
+export function Engine.coldDue(self: Engine): bool {
+    if (self.cold[0].budget <= 0) { return false; }
+    return self.cold[0].meter.loaded.load() > self.cold[0].budget / 16 || self.cold[0].meter.roomShort();
+}
+/** The bytes counted for the running checkpoint's merges and joins (Engine.holdMergeRoom): with some, the server's
+ * loop evicts before it starts the checkpoint's thread, so the room is there when the merge asks (roomFor). */
+export function Engine.mergeHeld(self: Engine): i64 { return self.cold[0].mergeHeld; }
+/** A checkpoint's thread ended at the memory limit: its plan is dropped, nothing of it was installed. The next
+ * checkpoint makes no merge and no join (they are what holds memory), so the log is still checkpointed; false when that
+ * one failed so too, and the server stops as for any failed checkpoint. A merge past the limit made the server
+ * read-only, and its reopen at the same limit ended the process. */
+export function Engine.leanCheckpoint(self: mut Engine): bool {
+    self.holdMergeRoom(0);
+    if (self.cold[0].lean) { return false; }
+    self.cold[0].lean = true; self.cold[0].joinDebt = false;
+    return true;
+}
+/** Counts BYTES for the running checkpoint's merges and joins among the grants, in place of what it counted before. */
+function Engine.holdMergeRoom(self: mut Engine, bytes: i64): void {
+    self.cold[0].meter.grants.fetchAdd(bytes - self.cold[0].mergeHeld); self.cold[0].mergeHeld = bytes;
+}
+/** The writer's part of ending a checkpoint: its files, then the manifest that makes them the
+ * starting point, then the log and segment files recovery no longer reads; compactions replace
+ * their segments in memory unless the catalog changed meanwhile. A plan older than the manifest
+ * on disk (a checkpoint ran while it was computed) is dropped. */
+export function Engine.finishCheckpoint(self: mut Engine, d: Done): i64 throws DbError {
+    self.holdMergeRoom(0);
+    const log = self.log; log.requirePublished().mapErr(ioFault);
+    if (self.failed !== "") { throw dbError({ kind: "stopped" }, self.failed); }
+    // With nothing new in the log the MANIFEST stays, but the files a drop or an open retired still go: else they stay until the next write.
+    // A join or a merge is new without the log: its files and its MANIFEST are written, or the work is lost and the runs stay.
+    // So are the statistics ANALYZE took: kept by no checkpoint, a reopen planned on the ones before.
+    let made = false;
+    for (const c of d.merged) { if (c !== undefined) { made = true; } }
+    for (const c of d.joined) { if (c !== undefined) { made = true; } }
+    if (self.cold[0].owed || d.analyzed) { made = true; }
+    if (d.manifests !== self.cold[0].manifests || (d.lsn === self.manifestLsn && !made)) {
+        // The plan is dropped. A checkpoint that overtook it changed the tables after it was made: the segments its
+        // manifest would name are not the ones on disk, so the MANIFEST that is there says what stays (a retired
+        // segment the plan still named was kept for good, with its file). The files its thread wrote are recorded
+        // as any stored file: one that no table names goes with the retired ones. Overtaken is a MANIFEST written
+        // since the plan, not a later LSN: a CHECKPOINT statement at the background plan's LSN merged the same
+        // segments first, and the plan's MANIFEST then named a merge the tables never took, its file kept for good.
+        self.cold[0].joinDebt = false;
+        for (const id of d.wrote) { if (!self.cold[0].stored.includes(id)) { self.cold[0].stored.push(id); } }
+        const live = self.cold[0].liveKnown ? self.cold[0].live : d.live;
+        self.retireStored(live); self.removeRetiredOf(live); return self.manifestLsn;
+    }
+    let lsn: i64 = -1; let owed = false;
+    try {
+        owed = self.cold[0].lean || d.short;
+        lsn = self.writeCheckpoint(d);
+    } catch (e) {
+        self.stop(`checkpoint failed: ${e.message}`);
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+            if (self.catalog === d.catalog) {
+                // A merge or a join that was installed: more may be left, and the next checkpoint is due with no write.
+                let joined = false;
+                for (const i of range(0, d.merged.length)) {
+                    const c2 = d.merged[i];
+                    if (c2 !== undefined) { if (self.tables[i].install(c2)) { joined = true; } }
+                }
+                for (const i of range(0, d.joined.length)) {
+                    const c3 = d.joined[i];
+                    if (c3 !== undefined) {
+                        // The pieces' columns are in their files (writeCheckpoint, or the join's thread wrote them). A
+                        // join that is not installed leaves files no table names: retireStored takes them and their homes.
+                        let homes: Vec<ColdHome> = [];
+                        for (const piece of c3.pieces) {
+                            homes.push(self.homeOf(piece.segment.id, piece.segment.zones.length));
+                        }
+                        if (self.tables[i].installRun(c3, homes)) {
+                            joined = true; if (c3.meeting) { self.metrics.add(RUN_MERGES, 1); }
+                        }
+                    }
+                }
+                self.joinOwed(joined, owed);
+                if (d.left) { self.cold[0].joinDebt = true; }
+                const disk = self.dir;
+                // A rewrite that fails stops the engine, as the checkpoint's own files do: the segment in memory is
+                // then not the one on disk.
+                try {
+                    for (const i of range(0, d.rewrites.length)) {
+                        for (const s of d.rewrites[i]) {
+                            const p = self.tables[i].positions.get(s.id);
+                            if (p !== undefined) {
+                                if (self.tables[i].segments[p].cold.length > 0) { continue; }
+                                self.tables[i].segments[p].graphs = s.graphs; self.tables[i].segments[p].text = s.text;
+                                const data = encode(self.tables[i].segments[p]);
+                                const n =
+                                    disk.replaceFile(segmentName(s.id), data).mapErr(ioFault);
+                                if (n !== data.length) {
+                                    throw dbError({ kind: "io" }, `short ${segmentName(s.id)} replacement`);
+                                }
+                                if (!self.cold[0].stored.includes(s.id)) { self.cold[0].stored.push(s.id); }
+                            }
+                        }
+                    }
+                } catch (e) {
+                    self.stop(`checkpoint failed: ${e.message}`);
+                    throw dbError({ kind: "stopped" }, self.failed);
+                }
+            }
+            self.retireStored(d.live);
+            self.evictCold();
+            return lsn;
+}
+function Engine.writeCheckpoint(self: mut Engine, d: Done): i64 throws DbError {
+    // A short replacement fails the checkpoint (finishCheckpoint stops the engine).
+    const disk = self.dir;
+    for (const f of d.files) {
+        const n = disk.replaceFile(segmentName(f.id), f.data).mapErr(ioFault);
+        if (n !== f.data.length) {
+            throw dbError({ kind: "io" }, `short ${segmentName(f.id)} replacement`);
+        }
+        // The new file holds the checkpoint's logical order. A concurrent further drop composes through that order.
+        for (const ti of range(0, self.tables.length)) {
+            const position = self.tables[ti].positions.get(f.id); if (position === undefined) { continue; }
+            let s = self.tables[ti].segments[position];
+            if (f.slots.length > 0) {
+                let slots: Vec<i64> = []; let identity = true;
+                for (const at of range(0, s.width())) {
+                    const slot = f.slots.indexOf(s.slot(at));
+                    if (slot < 0) { throw dbError({kind: "corrupt"}, "checkpoint column projection mismatch"); }
+                    slots.push(slot); if (slot !== at) { identity = false; }
+                }
+                s.slots = identity ? [] : slots;
+                self.tables[ti].segments[position] = s;
+            }
+        }
+        if (!self.cold[0].stored.includes(f.id)) { self.cold[0].stored.push(f.id); }
+    }
+    for (const id of d.wrote) { if (!self.cold[0].stored.includes(id)) { self.cold[0].stored.push(id); } }
+    const written = disk.replaceFile("MANIFEST", d.manifest).mapErr(ioFault);
+    if (written !== d.manifest.length) { throw dbError({ kind: "io" }, "short MANIFEST replacement"); }
+    // After the MANIFEST: a crash between them leaves STATS of the last clock, which the open passes over (decodeStats).
+    if (disk.replaceFile("STATS", d.stats).mapErr(ioFault) !== d.stats.length) {
+        throw dbError({ kind: "io" }, "short STATS replacement");
+    }
+    self.manifestLsn = d.lsn; self.cold[0].manifests += 1; self.checkpointBytes = d.bytes; self.cold[0].owed = false; self.cold[0].lean = false;
+    self.cold[0].live = d.live; self.cold[0].liveKnown = true;
+    // An archived database keeps the log files the archive lacks, so it never loses a record
+    // recovery to a point in time needs (the log grows until the archive takes writes again).
+    // A standby keeps the log from where its own is durable to (its slot).
+    let trim = d.lsn;
+    for (const id of self.slots.keys()) {
+        const at = self.slots.get(id)!.retained;
+        if (at < trim) { trim = at; }
+    }
+    if (self.archiveLogsIn(undefined)) { self.log.removeBefore(trim).mapErr(ioFault); }
+    self.removeRetired(d);
+    return d.lsn;
+}
+/** The retired segment files that no reader can read any more (Engine.retiredSafe); a file the manifest of D or a table
+ * in memory names stays, whatever retired it. The others wait for the next sweep. */
+function Engine.removeRetired(self: mut Engine, d: Done): void throws DbError { self.removeRetiredOf(d.live); }
+function Engine.removeRetiredOf(self: mut Engine, live: Vec<i64>): void throws DbError {
+    self.noteSpills();
+    if (self.cold[0].retired.length === 0 && self.cold[0].leaving.size() === 0 && !self.spillsWait()) { return; }
+    const held = self.heldSegments(live);
+    const first = self.firstOpen();
+    self.cold[0].sweptAt = self.cold[0].readersAt; self.cold[0].sweptFloor = self.cold[0].readersFloor;
+    self.cold[0].sweptFirst = first;
+    let waiting: Vec<i64> = []; let removed = false;
+    for (const id of self.cold[0].retired) {
+        if (held.has(id)) { continue; }
+        if (!self.retiredSafe(id, first)) { waiting.push(id); continue; }
+        try { self.dir.remove(segmentName(id)); } catch (e) { if (e.code !== NOT_FOUND) { throw ioFault(e); } }
+        removed = true;
+    }
+    if (removed) { const disk = self.dir; disk.sync().mapErr(ioFault); }
+    self.cold[0].retired = waiting;
+    self.closeLeaving(held, first);
+    self.sweepSpills(first);
+    // The notes of the segments that are gone or live again.
+    let noted: Vec<i64> = []; for (const id of self.cold[0].retiredTx.keys()) { noted.push(id); }
+    for (const id of noted) {
+        if (!waiting.includes(id) && !self.cold[0].leaving.has(id)) {
+            self.cold[0].retiredTx.delete(id); self.cold[0].retiredSeq.delete(id);
+        }
+    }
+}
+/** The segment ids the manifest (LIVE) and the tables in memory name. */
+function Engine.heldSegments(self: Engine, live: Vec<i64>): Map<i64, bool> {
+    let held = new Map<i64, bool>(); for (const id of live) { held.set(id, true); }
+    for (const t of self.tables) { for (const s of t.segments) { held.set(s.id, true); } }
+    return held;
+}
+/** After a checkpoint and its compactions: a stored file neither its manifest nor a table names any more is retired, and the
+ * next checkpoint removes it (a thread's view or a cold read may still read it until then). A file stored after the plan (a
+ * load's run, an evicted segment) or kept by a table whose compaction a DDL overtook is named by its table. */
+function Engine.retireStored(self: mut Engine, live: Vec<i64>): void {
+    const held = self.heldSegments(live); let kept: Vec<i64> = []; let dropped: Vec<i64> = [];
+    for (const id of self.cold[0].stored) { if (held.has(id)) { kept.push(id); } else { dropped.push(id); } }
+    self.cold[0].stored = kept; for (const id of dropped) { self.retire(id); }
+    // The homes that came with segments read from their files (an open, a restore) are the tables' own.
+    for (const t of self.tables) {
+        for (const segment of t.segments) { if (segment.cold.length > 0) { self.cold[0].homes.set(segment.id, segment.cold[0]); } }
+    }
+}
+/** The cold home of segment ID, WIDTH columns wide, which the engine releases when the segment retires. */
+export function Engine.homeOf(self: mut Engine, id: i64, width: i64): ColdHome {
+    const home = segmentHome(self.dir, segmentName(id), self.cold[0].meter, width);
+    self.cold[0].homes.set(id, home);
+    return home;
+}
+/** Retires segment ID, the one way a segment's file and home end: a sweep removes the file once no reader can read it
+ * (Engine.removeRetired), and the home lets its columns go now. A view that still reads the segment reads them back from
+ * the file until then. */
+export function Engine.retire(self: mut Engine, id: i64): void {
+    self.cold[0].retired.push(id);
+    self.cold[0].retiredTx.set(id, self.nextTx);
+    self.cold[0].retiredSeq.set(id, self.cold[0].readersAt === INF ? 0 : self.cold[0].readersAt);
+    const home = self.cold[0].homes.get(id);
+    if (home === undefined) { return; }
+    home.release();
+    self.cold[0].homes.delete(id); self.cold[0].leaving.set(id, home);
+}
+/** The server's loop says what the readers on other threads hold: PUBLISHED, the sequence of the view published now, and
+ * FLOOR, the lowest sequence one of them holds (INF when none holds a view). Without it no such reader exists. */
+export function Engine.readers(self: mut Engine, published: i64, floor: i64): void {
+    self.cold[0].readersAt = published; self.cold[0].readersFloor = floor;
+}
+/** Whether no reader can read retired segment ID any more: no transaction open now began before it retired (FIRST is
+ * the lowest open id), a newer view than the last that named it is published, and no reader holds one that old. The
+ * clock said the first only once a commit moved it, and nothing said the rest: a home closed under a forwarding loop's
+ * scan ended the loop (fault 14), and a removed file failed its read. */
+function Engine.retiredSafe(self: Engine, id: i64, first: i64): bool {
+    // A file the open found that the MANIFEST does not name has no note: no transaction and no view ever read it.
+    return self.unreadSince(self.cold[0].retiredTx.get(id) ?? 0, self.cold[0].retiredSeq.get(id) ?? 0, first);
+}
+/** Whether no reader can read what retired before transaction TX while view SEQUENCE was the newest (Engine.retiredSafe). */
+function Engine.unreadSince(self: Engine, tx: i64, sequence: i64, first: i64): bool {
+    if (first < tx) { return false; }
+    if (self.cold[0].readersAt === INF) { return true; }
+    return sequence < self.cold[0].readersAt && sequence < self.cold[0].readersFloor;
+}
+/** Notes the spill file each table's tree names, and when a noted one stopped being named. */
+export function Engine.noteSpills(self: mut Engine): void {
+    let named = new Map<string, bool>();
+    for (const t of self.tables) {
+        if (t.primary.cold.length > 0) { named.set(t.primary.cold[0].path, true); }
+        for (const index of t.secondary) { if (index.tree.cold.length > 0) { named.set(index.tree.cold[0].path, true); } }
+    }
+    for (const path of named.keys()) { const none: Vec<i64> = []; self.cold[0].spills.set(path, none); }
+    let paths: Vec<string> = []; for (const path of self.cold[0].spills.keys()) { paths.push(path); }
+    for (const path of paths) {
+        if (!named.has(path) && self.cold[0].spills.get(path)!.length === 0) {
+            const left = [self.nextTx, self.cold[0].readersAt === INF ? 0 : self.cold[0].readersAt];
+            self.cold[0].spills.set(path, left);
+        }
+    }
+}
+/** Whether a spill file no tree names waits for its readers. */
+function Engine.spillsWait(self: Engine): bool {
+    for (const left of self.cold[0].spills.values()) { if (left.length > 0) { return true; } }
+    return false;
+}
+/** Removes the spill files no tree names that no reader can read any more. */
+function Engine.sweepSpills(self: mut Engine, first: i64): void throws DbError {
+    let gone: Vec<string> = [];
+    for (const path of self.cold[0].spills.keys()) {
+        const left = self.cold[0].spills.get(path)!;
+        if (left.length > 0 && self.unreadSince(left[0], left[1], first)) { gone.push(path); }
+    }
+    for (const path of gone) {
+        try { self.dir.remove(path); } catch (e) { if (e.code !== NOT_FOUND) { throw ioFault(e); } }
+        self.cold[0].spills.delete(path);
+    }
+}
+/** The server's loop published view SEQUENCE: a segment that retires from now on was named by no later view. Told at
+ * each view, not only before a checkpoint: a load or a CHECKPOINT statement retires segments too, and with an older
+ * sequence a reader of a newer view that still named them would not have kept them. */
+export function Engine.viewPublished(self: mut Engine, sequence: i64): void {
+    // What the readers hold is not known again until the loop asks them (Engine.readers): a reader may have taken the
+    // view before this one since the last time, and a CHECKPOINT statement sweeps without asking.
+    self.cold[0].readersAt = sequence; self.cold[0].readersFloor = 0;
+}
+/** Whether a retired segment waits for its readers and they moved since the last sweep (a newer view published, the
+ * lowest view a reader holds, the oldest open transaction): the server's loop sweeps then (Engine.sweepRetired). Asked at
+ * each pass of the loop, it costs no walk of the segments while nothing moved. */
+export function Engine.retiredWait(self: Engine): bool {
+    if (!self.cold[0].liveKnown || (self.cold[0].retired.length === 0 && self.cold[0].leaving.size() === 0 && !self.spillsWait())) {
+        return false;
+    }
+    return self.cold[0].sweptAt !== self.cold[0].readersAt
+        || self.cold[0].sweptFloor !== self.cold[0].readersFloor
+        || self.cold[0].sweptFirst !== self.firstOpen();
+}
+/** The lowest id of the open transactions; INF with none. */
+function Engine.firstOpen(self: Engine): i64 {
+    let first = INF; for (const tx of self.open.keys()) { if (tx < first) { first = tx; } }
+    return first;
+}
+/** Removes what no reader can read any more, between checkpoints. */
+export function Engine.sweepRetired(self: mut Engine): void throws DbError {
+    if (self.cold[0].liveKnown) { const live = self.cold[0].live; self.removeRetiredOf(live); }
+}
+/** Ends the homes of the retired segments whose files are gone: a home that a table names again stays, and a home
+ * that a transaction from before its retirement may still read waits for a later checkpoint, as a read after the close of
+ * its cells faults. Held until no transaction was open, the homes of a server that always has one, or of a CHECKPOINT
+ * statement (its own transaction), never closed: 17 homes of a table of one segment after 18 checkpoints. */
+function Engine.closeLeaving(self: mut Engine, held: Map<i64, bool>, first: i64): void {
+    let ids: Vec<i64> = []; for (const id of self.cold[0].leaving.keys()) { ids.push(id); }
+    for (const id of ids) {
+        const home = self.cold[0].leaving.get(id)!;
+        if (held.has(id)) {
+            self.cold[0].homes.set(id, home); self.cold[0].leaving.delete(id); continue;
+        }
+        // A reader may read it back: its columns stay until the memory is wanted (Engine.evictCold). Released at each
+        // sweep, a scan of a retired segment read and decoded its columns again at every pass of the server's loop,
+        // and no statement ended.
+        if (!self.retiredSafe(id, first)) { continue; }
+        home.dispose();
+        self.cold[0].leaving.delete(id);
+    }
+}
+/** The cold homes the engine holds, those of retired segments that wait for their files' removal too. */
+export function Engine.homeCount(self: Engine): i64 { return self.cold[0].homes.size() + self.cold[0].leaving.size(); }
+/** The cold homes of the segments the tables hold, by segment id. */
+export function Engine.coldHomes(self: Engine): Map<i64, ColdHome> {
+    let homes = new Map<i64, ColdHome>();
+    for (const t of self.tables) {
+        for (const s of t.segments) { if (s.cold.length > 0) { homes.set(s.id, s.cold[0]); } }
+    }
+    return homes;
+}

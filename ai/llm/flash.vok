@@ -1,0 +1,2189 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/flash: MoE routing, grouped expert execution, filed expert cache, and Flash buffer setup.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Profile from "vok/profile";
+import * as Task from "vok/task";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as RowOps from "../netops/rows.vok";
+import * as Store from "../parts/store.vok";
+import * as TileIr from "../tile/ir.vok";
+import * as Tile from "../tile/launch.vok";
+import {F8, GROUP, NV4, VQ15, codeOf, hostCodes, isCodebook, isFp4, isPanel, roundUp} from "../quant.vok";
+import * as G from "@vok/hw/gpu";
+import {Buffer, Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {codeBytes, expertBytes, scaleBytes} from "./convert.vok";
+import {
+    GEMM_UNIT_ROWS, NV_SILU, adapted, castBf16, gemmPackUnitsNv, gemmUnits, gemmWordsUnitsNv, gemv, gemvDownCombine,
+    gemvUpSilu, linear, rowsView, storeGemvSplit, unitFloats
+} from "./gemm.vok";
+import {cpuHybridExperts, expertEntries, pleSetup, routed} from "./host.vok";
+import {SCORE_FLOATS, scoreGroups} from "./models/qwen4/indexer.vok";
+import {loadI64} from "./kv.vok";
+import {epMaskRouteKernel} from "./parallel.vok";
+import {
+    MOE_GEMV_MAX_DEFAULT, MOE_GEMV_MAX_FP4, executionPlan, expertHeat, loadHeat, customMoeActivation, isWindowsOs, maxPinnedTierBytes, moeActivation,
+    MoeEdgePlan, moeMaxUnitRows, moeModeFor, moeUnitRows, planMoeEdge, tieredLfuPolicy, wgmmaMoeShape
+} from "./plan.vok";
+import {
+    Arch, HC_SINKHORN, SILU, ROUTER_SOFTMAX, ROUTER_TOPK_SOFTMAX, ROUTER_SIGMOID, ROUTER_SQRTSOFTPLUS
+} from "./shape.vok";
+import {
+    DeviceLinear,
+    Engine,
+    F_CONV,
+    F_GD,
+    F_GM,
+    F_GMAP,
+    F_GP,
+    F_GX,
+    F_H,
+    F_HR,
+    F_IK,
+    F_KV,
+    F_MEMBER,
+    F_NV,
+    F_O,
+    F_PG,
+    F_PN,
+    F_R,
+    F_TABLE,
+    F_UNITS,
+    IX_RAW_RING,
+    Flash,
+    FlashFiles,
+    TABLE_PART,
+    Layer,
+    Linear,
+    Model,
+    W_MAP,
+    W_P,
+    W_SCRATCH,
+    W_X8,
+    W_Y,
+    addressAt,
+    indexLayers,
+    mtpOn,
+    noFiles,
+    noFlash,
+    pleRing,
+    SETTLE_ROWS
+} from "./state.vok";
+
+// ---- Experts and Flash work setup -----------------------------------------------------------------------------------
+// Experts may be resident in device memory or filed on SSD (experts.safetensors), each read into a cache on the
+// GPU when the router picks it. Hyper-connection streams, sparse key indexing and PLE n-gram gating and
+// convolution are Qwen4 code in models/qwen4 (hc.vok, indexer.vok, ple.vok).
+/** Tile IR row gather: copies row `i64(map[r])` of `x` (`[n, width]`) into row `r` of `y` (`[entries, width]`). */
+const GATHER_TILE = Tile.kernel((p: TileIr.Program, _args: Vec<f64>): void => {
+    const y = p.write(0, [1, 256]); const x = p.read(1, [1, 256]); const map = p.read(2, [1]);
+    const c = p.id(0); const r = p.id(1);
+    const srcRow = map.at([r]).to(TileIr.I64).index();
+    y.put(x.at([srcRow, c]), [r, c]);
+});
+/** Tile IR soft-capped SiLU activation for looped models: `softcap(gate, gCap) * sigmoid(gate) * softcap(up, uCap)`. */
+const CAPPED_ACT_TILE = Tile.kernel((p: TileIr.Program, args: Vec<f64>): void => {
+    const gateCap = args[0]; const upCap = args[1];
+    const y = p.write(0, [256]); const src = p.read(1, [256]);
+    const b = p.id(0);
+    const idx = p.iota([1, 256], 1, TileIr.I64).add(b.mul(p.int(256)).value(TileIr.I64));
+    const two = p.integer(2, [1, 1], TileIr.I64);
+    const one = p.integer(1, [1, 1], TileIr.I64);
+    const gate = src.gather(idx.mul(two));
+    const up = src.gather(idx.mul(two).add(one));
+    const gCap = gate.mul(p.k(1.0 / gateCap)).tanh().mul(p.k(gateCap));
+    const uCap = up.mul(p.k(1.0 / upCap)).tanh().mul(p.k(upCap));
+    y.put(gCap.mul(gate.sigmoid()).mul(uCap), [b]);
+});
+/** Vectorized, division-free, empty-unit/empty-slot skipping clamped SwiGLU kernel for gpt-oss & DeepSeek-V4.1-Flash.
+ * Launches 1 workgroup (256 threads) per MoE row (`row = gid`), reading 128-bit coalesced `load4` quads and skipping
+ * empty units (`units[u] < 0`) and empty slots (`slots[row] < 0`) in 2 clock cycles (zero wasted bandwidth). */
+function clampedSwigluKernel(
+    ffn: i64, limit: f64, alpha: f64, upBias: f64, interleaved: bool, hasBias: bool = false,
+    hasUnits: bool = false, hasSlots: bool = false, ur: i64 = 1, bf16Io: bool = false
+): Kernel {
+    assert(ffn % 4 === 0);
+    let k = K.kernel("clamped_swiglu", 256);
+    const y = k.buffer("y", bf16Io ? K.E_BF16 : K.E_F32);
+    const src = k.buffer("src", bf16Io ? K.E_BF16 : K.E_F32);
+    const bias = hasBias ? k.buffer("bias", K.E_F32) : -1;
+    const units = hasUnits ? k.buffer("units", K.E_F32) : -1;
+    const slots = hasSlots ? k.buffer("slots", K.E_F32) : -1;
+    const row = k.gid(); const t = k.tid();
+    const u = hasUnits ? (ur === 1 ? row : k.udiv(row, k.long(ur))) : k.long(0);
+    const ex = hasUnits ? k.to(K.I64, k.load(units, u)) : k.long(0);
+    let live = hasUnits ? k.ge(ex, k.long(0)) : k.truth(true);
+    if (hasSlots) { live = k.both(live, k.ge(k.to(K.I64, k.load(slots, row)), k.long(0))); }
+    if (hasUnits || hasSlots) { k.when(live); }
+    const yBase = k.mul(row, k.long(ffn));
+    const sBase = k.mul(row, k.long(2 * ffn));
+    const bBase = hasBias ? k.mul(k.max(ex, k.long(0)), k.long(2 * ffn)) : k.long(0);
+    const col = k.repeat(k.mul(t, k.long(4)), k.long(ffn), k.long(1024));
+    let gs: Vec<i64> = []; let us: Vec<i64> = [];
+    if (interleaved) {
+        const sOff = k.mul(col, k.long(2));
+        if (bf16Io) {
+            // One 128-bit load4 on BF16 returns 4 packed I32 words = 4 (gate, up) BF16 pairs!
+            const v = k.load4(src, k.add(sBase, sOff), k.truth(true));
+            for (const q of range(0, 4)) {
+                const w = k.lane(v, q);
+                gs.push(k.bits(K.F32, k.shl(w, k.int(16))));
+                us.push(k.bits(K.F32, k.and(w, k.int(-65536))));
+            }
+        } else {
+            const v0 = k.load4(src, k.add(sBase, sOff), k.truth(true));
+            const v1 = k.load4(src, k.add(sBase, k.add(sOff, k.long(4))), k.truth(true));
+            gs = [k.lane(v0, 0), k.lane(v0, 2), k.lane(v1, 0), k.lane(v1, 2)];
+            us = [k.lane(v0, 1), k.lane(v0, 3), k.lane(v1, 1), k.lane(v1, 3)];
+        }
+        if (hasBias) {
+            const bv0 = k.load4(bias, k.add(bBase, sOff), k.truth(true));
+            const bv1 = k.load4(bias, k.add(bBase, k.add(sOff, k.long(4))), k.truth(true));
+            gs = [k.add(gs[0], k.lane(bv0, 0)), k.add(gs[1], k.lane(bv0, 2)), k.add(gs[2], k.lane(bv1, 0)), k.add(gs[3], k.lane(bv1, 2))];
+            us = [k.add(us[0], k.lane(bv0, 1)), k.add(us[1], k.lane(bv0, 3)), k.add(us[2], k.lane(bv1, 1)), k.add(us[3], k.lane(bv1, 3))];
+        }
+    } else {
+        if (bf16Io) {
+            for (const j of range(0, 4)) {
+                gs.push(k.load(src, k.add(sBase, k.add(col, k.long(j)))));
+                us.push(k.load(src, k.add(sBase, k.add(k.long(ffn), k.add(col, k.long(j))))));
+            }
+        } else {
+            const gv = k.load4(src, k.add(sBase, col), k.truth(true));
+            const uv = k.load4(src, k.add(sBase, k.add(k.long(ffn), col)), k.truth(true));
+            for (const j of range(0, 4)) { gs.push(k.lane(gv, j)); us.push(k.lane(uv, j)); }
+        }
+        if (hasBias) {
+            const bgv = k.load4(bias, k.add(bBase, col), k.truth(true));
+            const buv = k.load4(bias, k.add(bBase, k.add(k.long(ffn), col)), k.truth(true));
+            for (const j of range(0, 4)) { gs[j] = k.add(gs[j], k.lane(bgv, j)); us[j] = k.add(us[j], k.lane(buv, j)); }
+        }
+    }
+    let out: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        let g = gs[j]; let uv = us[j];
+        if (limit > 0.0) {
+            g = k.min(g, k.float(limit));
+            uv = k.max(k.min(uv, k.float(limit)), k.float(-limit));
+        }
+        if (upBias !== 0.0) { uv = k.add(uv, k.float(upBias)); }
+        const act = k.mul(g, k.sigmoid(alpha === 1.0 ? g : k.mul(g, k.float(alpha))));
+        out.push(k.mul(act, uv));
+    }
+    const yAt = k.add(yBase, col);
+    k.store2(y, yAt, out[0], out[1]);
+    k.store2(y, k.add(yAt, k.long(2)), out[2], out[3]);
+    k.next();
+    if (hasUnits || hasSlots) { k.end(); }
+    return k;
+}
+/** Adds per-expert bias `[experts, width]` to active MoE unit rows `[cap * ur, width]` in place (`units[u]` = expert id). */
+function expertUnitBiasKernel(width: i64, ur: i64): Kernel {
+    let k = K.kernel("expert_unit_bias", 256);
+    const y = k.buffer("y", K.E_F32);
+    const bias = k.buffer("bias", K.E_F32);
+    const units = k.buffer("units", K.E_F32);
+    const total = k.scalar("total");
+    const idx = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(idx, total));
+    const row = k.udiv(idx, k.long(width));
+    const col = k.urem(idx, k.long(width));
+    const u = k.udiv(row, k.long(ur));
+    const ex = k.to(K.I64, k.load(units, u));
+    k.when(k.ge(ex, k.long(0)));
+    const bVal = k.load(bias, k.add(k.mul(ex, k.long(width)), col));
+    k.store(y, idx, k.add(k.load(y, idx), bVal));
+    k.end();
+    k.end();
+    return k;
+}
+/** Bytes of a block of the expert cache, and the device memory the cache leaves free for a step's other buffers. */
+const CACHE_CHUNK: i64 = 1_073_741_824;
+const CACHE_ROOM: i64 = 2_147_483_648;
+/** Opens a model's filed experts in `folder` (experts.safetensors), their codebooks on the GPU. */
+function expertFiles(a: Arch, folder: string, g: Gpu): FlashFiles throws string {
+    let f = noFiles();
+    const path = `${folder}/experts.safetensors`;
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    let books: Vec<Vec<f32>> = [];
+    for (const name of ["gu.book", "down.book"]) {
+        const s = Safetensors.found(named, name);
+        books.push(s.read(0, s.count()));
+    }
+    while ((1 << f.bits) < books[0].length) { f.bits += 1; }
+    for (const b of books) { f.books.push(g.upload(b)!); }
+    f.record = expertBytes(a, f.bits);
+    for (const l of range(0, a.layers)) {
+        const s = Safetensors.found(named, `${l}`);
+        if (s.shape.length !== 2 || s.shape[0] !== a.experts + 1 || s.shape[1] !== f.record) {
+            throw `${path}: layer ${l}'s experts are not those of the model`;
+        }
+        f.at.push(s.offset);
+    }
+    let fd: i64 = 0;
+    fd = sys.openFd(path, 0, 0);
+    f.fd = fd;
+    return f;
+}
+/** The host memory a held n-gram table leaves free: the server's own memory and the pages of the chats it keeps. */
+export const TABLE_LEFT: i64 = 8 << 30;
+/** Returns `size` when an n-gram table of `size` bytes fits safely inside unified GPU memory headroom and `maxBuffer`. */
+export function umaTableRoom(freeBytes: i64, maxBuffer: i64, size: i64): i64 {
+    const room = freeBytes - Math.minI64(TABLE_LEFT, freeBytes / 4);
+    const cap = maxBuffer > 0 && maxBuffer < room ? maxBuffer : room;
+    return size > 0 && cap >= size ? size : 0;
+}
+/** The n-gram rows `s` in the process's memory, in parts of TABLE_PART rows (FlashFiles.table), where the host and the
+ * process's memory limit have the room beside TABLE_LEFT; none else (the rows are read from the file). A step reads
+ * a row of the table for each n-gram head of each token, at any place of the file: 8,192 reads for a prompt step of
+ * 1,024 rows. As file reads they took 35 s of CPU a minute on a network file system (a prompt step waited 0.2 s for
+ * them), and where the kernel dropped the table from the page cache a row took a millisecond from the disk. In
+ * parts, not one block: the read of one block of 11 GB held twice its bytes and passed a server's memory limit. */
+function heldTable(s: Safetensors.Stored): Vec<bytes> {
+    const none: Vec<bytes> = [];
+    const room = Math.minI64(Store.hostRoom(), Memory.limitBytes() - Memory.residentBytes());
+    if (s.interleaved !== undefined || room - s.size < TABLE_LEFT) {
+        console.log(`llm: the n-gram table (${s.size / 1000000} MB) stays in its file: ${Math.maxI64(0, room) / 1000000} MB of memory are free`);
+        return none;
+    }
+    const cols = s.shape[1]; const began = Task.now();
+    let parts: Vec<bytes> = [];
+    try {
+        for (let first: i64 = 0; first < s.shape[0]; first += TABLE_PART) {
+            parts.push(s.bytes(first * cols, Math.minI64(TABLE_PART, s.shape[0] - first) * cols));
+        }
+    } catch (e: Error) { console.log(`llm: the n-gram table stays in its file: ${e.message}`); return none; }
+    console.log(`llm: the n-gram table (${s.size / 1000000} MB) is in memory, read in ${Task.now() - began} ms`);
+    return parts;
+}
+/** Opens a model's own files in `folder`: its filed experts (Arch.filed; on the GPU `g`) and its PLE's n-grams. */
+export function flashFiles(a: Arch, folder: string, g: Option<Gpu>): FlashFiles throws string {
+    let f = noFiles();
+    if (a.filed) { f = expertFiles(a, folder, g!); }
+    if (a.ple < 0 || a.ple >= a.layers) { return f; }
+    const ngrams = Safetensors.byName(Safetensors.storedIn(`${folder}/ngrams.safetensors`));
+    const sc = ngrams.get("scale");
+    if (sc !== undefined) { f.scale = f64(sc!.read(0, 1)[0]); }
+    f.rows.push(Safetensors.found(ngrams, "rows"));
+    const rs = f.rows[0];
+    if (g !== undefined && a.plain && f.scale === 1.0 && (rs.dtype === "BF16" || rs.dtype === "Q2_0" || rs.dtype === "Q4_0" || rs.dtype === "Q8_0")
+        && rs.interleaved === undefined && rs.data === undefined) {
+        const room = g!.unified()
+            ? umaTableRoom(g!.room().maybe() ?? 0, g!.maxBuffer(), rs.size)
+            : maxPinnedTierBytes(Math.minI64(Store.hostRoom(), Memory.limitBytes() - Memory.residentBytes()), isWindowsOs(), TABLE_LEFT);
+        if (room > 0 && rs.size <= room) {
+            const began = Task.now();
+            try {
+                using file = sys.openOwned(rs.path, 0, 0);
+                f.mapped = g!.mapFile(file.fd, rs.offset, rs.size, true);
+                console.log(`llm: the n-gram table (${rs.size / 1000000} MB, ${rs.dtype}) is mapped for GPU gather in ${Task.now() - began} ms`);
+            } catch (e: Error) {
+                console.log(`llm: n-gram GPU map fell back to host RAM: ${e.message}`);
+            }
+        }
+    }
+    if (f.mapped === undefined) { f.table = heldTable(rs); }
+    let lists: Vec<Vec<u64>> = [];
+    for (const name of ["multipliers", "sizes", "offsets"]) {
+        const s = Safetensors.found(ngrams, name);
+        if (s.dtype !== "I64") { throw `ngrams.safetensors: ${name} must be I64`; }
+        const data = s.bytes(0, s.count());
+        let v: Vec<u64> = [];
+        for (const i of range(0, s.count())) { v.push(data.readU64LE(8 * i)); }
+        lists.push(v);
+    }
+    f.mult = lists[0];
+    for (const x of lists[1]) { f.sizes.push(i64(x)); }
+    for (const x of lists[2]) { f.offsets.push(i64(x)); }
+    if (f.mult.length !== 3 || f.sizes.length !== f.offsets.length || a.dim % f.sizes.length !== 0) {
+        throw "ngrams.safetensors: the n-gram heads are not those of the model";
+    }
+    return f;
+}
+/** The MoE execution mode for `m` given its execution plan and tiering ("fp4_mma" | "word_wmma" | "wgmma_fp4" | "pack_mma" | "gemv"). */
+function modelMoeMode(e: Engine, tiered: bool = false): string {
+    const m = e.model;
+    if (e.exact || m.gpu === undefined || m.arch.experts <= 0 || m.arch.act !== SILU) { return "gemv"; }
+    for (const layer of m.layers) {
+        if (layer.up >= 0) { return moeModeFor(e.plan, m.device[layer.up].format, tiered, m.arch.ffn); }
+    }
+    return "gemv";
+}
+/** The rows of a unit of a step of n rows (launchExperts), derived from global token-to-expert density in plan.vok. */
+function unitRows(
+    a: Arch, n: i64, mode: string, tiered: bool = false, totalExperts: i64 = 0,
+    moeGemvMax: i64 = MOE_GEMV_MAX_FP4
+): i64 {
+    const effEx = totalExperts > 0 ? totalExperts : a.experts;
+    const maxUr = moeMaxUnitRows(mode, tiered);
+    return moeUnitRows(n, mode, effEx, a.topK, maxUr, tiered, moeGemvMax);
+}
+/** The most units of a step of n rows: a unit a pick, or the shared expert's rows in units of unitRows, then each
+ * expert's picks in such units (unitsKernel). */
+function unitCap(
+    a: Arch, n: i64, mode: string, tiered: bool = false, totalExperts: i64 = 0,
+    moeGemvMax: i64 = MOE_GEMV_MAX_FP4
+): i64 {
+    const r = unitRows(a, n, mode, tiered, totalExperts, moeGemvMax);
+    if (r === 1) { return n * expertEntries(a); }
+    const shared = a.sharedExperts > 0 ? (n + r - 1) / r : 0;
+    return shared + Math.minI64(n * a.topK, n * a.topK / r + a.experts);
+}
+/** Whether every MoE layer of GPU model `m` has a matrix-core unit kernel (single source of truth via `moeModeFor`,
+ * supporting mixed-precision expert stacks such as `cb2`+`cb3`, `cb3`+`cb4`, `VQ15`+`cb3`, and dense-prefix MoEs). */
+function hasMatrixExperts(m: Model): bool {
+    if (m.gpu === undefined || m.arch.experts <= 0 || m.arch.act !== SILU) { return false; }
+    const plan = executionPlan(m.arch, m.gpu);
+    let found = false;
+    for (const layer of m.layers) {
+        if (layer.router < 0 || layer.up < 0) { continue; }
+        found = true;
+        const w = m.device[layer.up];
+        if (moeModeFor(plan, w.format, w.tier !== undefined || m.pinnedExperts > 0, m.arch.ffn) === "gemv") { return false; }
+    }
+    return found;
+}
+/** Whether `m` runs tiered MoE with cold experts streamed from disk into its cache. */
+export function isDiskTier(m: Model): bool {
+    return m.tierHost !== undefined && Memory.load(m.tierHost!).diskAlignment > 0;
+}
+/** Describe one projection and queue any missing data into that exact view. The
+ * loader validates both file descriptors before enabling a disk tier. */
+function diskView(
+    g: Gpu, w: DeviceLinear, slot: i64, rows: i64, x: i64, miss: bool, reads: mut Vec<G.FileRead>
+): DeviceLinear {
+    const tr = w.tier!;
+    const host = slot >= tr.vramCount;
+    const at = host ? slot - tr.vramCount : slot;
+    const codes = (host ? tr.pinCodes : w.codes).view(at * tr.codesPer, tr.codesPer);
+    const scales = tr.scalesPer > 0 ? (host ? tr.pinScales : w.scales).view(at * tr.scalesPer, tr.scalesPer) : codes;
+    const book = tr.bookPer > 0 ? (host ? tr.pinBook : w.book).view(at * tr.bookPer, tr.bookPer) : w.book;
+    if (miss) {
+        reads.push({ fd: tr.diskFd!, buffer: codes, at: 0, offset: tr.codesOff! + x * (tr.recordStride ?? tr.codesPer), size: tr.codesPer });
+        if (tr.scalesPer > 0) {
+            reads.push({ fd: tr.scalesFd!, buffer: scales, at: 0, offset: tr.scalesOff! + x * (tr.recordStride ?? tr.scalesPer), size: tr.scalesPer });
+        }
+        if (tr.hostBook !== undefined && tr.bookPer > 0) {
+            const pf = tr.bookPer / 4;
+            g.write(book, tr.hostBook!.slice(x * pf, (x + 1) * pf), 0);
+        } else if (tr.hostSubs !== undefined && tr.bookPer > 0) {
+            g.writeBytes(book, tr.hostSubs!.slice(x * tr.bookPer, (x + 1) * tr.bookPer), 0);
+        }
+    }
+    return { n: rows, k: w.k, format: w.format, codes, scales, book, turned: w.turned, maps: [], base: 0, id: -1 };
+}
+/** Both file layouts report one request per distinct routed expert. Shared
+ * weights remain resident and do not compete in the profiler's cache replay. */
+function access(f: mut Flash, key: i64, size: i64, hit: bool, shared: bool): void {
+    if (hit) { f.hits += 1; if (f.prefill) { f.promptHits += 1; } }
+    else { f.misses += 1; if (f.prefill) { f.promptMisses += 1; } }
+    if (!shared && Profile.recording()) {
+        if (f.cacheId === 0) { f.cacheId = Profile.newId(); }
+        const t = Profile.now();
+        Profile.event(Profile.COUNTER, t, t, 0, Profile.current(), f.cacheId, size, 0, key, hit ? 1 : 0,
+            f.prefill ? "cache.access.prefill" : "cache.access.decode");
+    }
+}
+/** One replacement rule for a global record pool and for a projection tier.
+ * Protect the entire wave before choosing victims. A large global pool uses a
+ * rotating sample. Small tiers compare all slots. Return misses in route order. */
+export function claimExperts(
+    slotOf: mut Vec<i64>, owner: mut Vec<i64>, scores: mut Vec<f64>, fixed: i64,
+    base: i64, width: i64, order: Vec<i64>, sizes: Vec<i64>, first: bool, hand: i64 = 0
+): Vec<bool> throws string {
+    if (first) { for (const i of range(base, base + width)) { scores[i] *= 0.98; } }
+    let cold: Vec<bool> = []; let misses: i64 = 0;
+    for (const i of range(0, order.length)) {
+        const key = base + order[i];
+        scores[key] += sizes.length === 0 ? 1.0 : f64(Math.minI64(16, sizes[i]));
+        const miss = slotOf[key] < 0;
+        cold.push(miss);
+        if (miss) { misses += 1; }
+    }
+    if (misses === 0) { return cold; }
+    const room = owner.length - fixed;
+    let victims: Vec<i64> = [];
+    const sample = Math.maxI64(512, 4 * misses);
+    let held: Vec<bool> = new Array(width).fill(false);
+    for (const x of order) { held[x] = true; }
+    const keys = owner; const weights = scores;
+    const cost = (s: i64): f64 => keys[s] < 0 ? -1.0 : weights[keys[s]];
+    for (const i of range(0, room)) {
+        const s = fixed + (hand + i) % room;
+        const x = owner[s] - base;
+        if (x >= 0 && x < width && held[x]) { continue; }
+        if (misses > 1 || victims.length === 0) { victims.push(s); }
+        else if (cost(s) < cost(victims[0])) { victims[0] = s; }
+        if (i + 1 >= sample && victims.length >= misses) { break; }
+    }
+    if (victims.length < misses) { throw "expert cache has no free slot for the current wave"; }
+    if (misses > 1) { victims.sort((x, y) => cost(x) === cost(y) ? x < y : cost(x) < cost(y)); }
+    let next: i64 = 0;
+    for (const i of range(0, order.length)) {
+        if (!cold[i]) { continue; }
+        const s = victims[next]; next += 1;
+        if (owner[s] >= 0) { slotOf[owner[s]] = -1; }
+        const key = base + order[i];
+        slotOf[key] = s; owner[s] = key;
+    }
+    return cold;
+}
+
+/** Stage one wave. Device routing only needs the slot map. */
+function stageDiskWave(
+    e: mut Engine, g: Gpu, l: i64, up: DeviceLinear, down: DeviceLinear, eDim: i64, order: Vec<i64>,
+    first: bool, sizes: Vec<i64>, reads: mut Vec<G.FileRead>
+): Vec<Vec<DeviceLinear>> throws string {
+    const a = e.model.arch; const device = sizes.length === 0;
+    const thCell = e.model.tierHost!;
+    let th = Memory.take(thCell);
+    let out: Vec<Vec<DeviceLinear>> = [];
+    try {
+        const u = up.tier!; const d = down.tier!;
+        const record = u.codesPer + u.scalesPer + d.codesPer + d.scalesPer;
+        const misses = claimExperts(th.slotOf[l], th.vramOwner[l], th.scores[l], th.fixed, 0, th.experts, order, sizes, first);
+        for (const i of range(0, order.length)) {
+            const x = order[i]; const miss = misses[i];
+            access(e.flash, l * th.experts + x, record, !miss, x === a.experts);
+            if (miss) { e.flash.swaps += 1; } else if (device) { continue; }
+            const slot = th.slotOf[l][x];
+            const gu = diskView(g, up, slot, 2 * a.ffn, x, miss, reads);
+            const gd = diskView(g, down, slot, eDim, x, miss, reads);
+            if (!device) { out.push([gu, gd]); }
+        }
+        // Each range has its own destination. Keep neighboring source pages together
+        // even when the router interleaves projections and experts.
+        if (reads.length > 4) {
+            reads.sort((x, y) => x.fd === y.fd ? x.offset < y.offset : x.fd < y.fd);
+        }
+        // Publish the full map after a fill, including prefill waves. A decode hit
+        // then needs no upload. Host slot i is -1-i. Missing experts never run.
+        if (reads.length > 0) {
+            const split = up.tier!.vramCount;
+            let map: Vec<f32> = [];
+            for (const slot of th.slotOf[l]) { map.push(f64(slot < 0 ? 0 : slot < split ? slot : split - 1 - slot)); }
+            g.write(up.tier!.slotOf, map);
+        }
+    } finally {
+        Memory.store(thCell, th);
+    }
+    return out;
+}
+/** Submit one host-routed wave. File I/O for misses can overlap the resident projections.
+ * A separate expert file stores each pair in a single record and can have copies pending. */
+function launchHostWave(
+    e: mut Engine, g: Gpu, l: i64, layer: Layer, up: DeviceLinear, down: DeviceLinear, eDim: i64,
+    order: Vec<i64>, sizes: Vec<i64>, offsets: Vec<i64>, first: bool, diskTier: bool
+): void throws string {
+    const m = e.model; const a = m.arch; const bufs = e.flash.bufs;
+    let reads: Vec<G.FileRead> = []; let ready: i64 = 0;
+    let out: Vec<Vec<DeviceLinear>> = [];
+    if (diskTier) {
+        const slots = Memory.load(e.model.tierHost!).slotOf[l];
+        while (ready < order.length && slots[order[ready]] >= 0) { ready += 1; }
+        out = stageDiskWave(e, g, l, up, down, eDim, order, first, sizes, reads);
+    } else if (a.filed) {
+        const width = a.experts + 1; const base = l * width;
+        const misses = claimExperts(e.flash.slotOf, e.flash.owner, e.flash.scores, a.layers,
+            base, width, order, sizes, first, e.flash.hand);
+        for (const i of range(0, order.length)) {
+            const key = base + order[i]; const slot = e.flash.slotOf[key];
+            access(e.flash, key, m.files.record, !misses[i], order[i] === a.experts);
+            if (misses[i]) {
+                reads.push(cacheRead(e.flash, m.files, slot, key, a.experts));
+                e.flash.hand = slot + 1 - a.layers;
+            } else { ready += 1; }
+            out.push(expertLinears(e, slot));
+        }
+    } else {
+        for (const x of order) {
+            out.push([rowsView(up, x * 2 * a.ffn, 2 * a.ffn), rowsView(down, x * eDim, eDim)]);
+        }
+    }
+    // Submit both projections of resident experts before the host waits on I/O.
+    // Offsets remain in the original gather table, including on later waves.
+    let from: i64 = 0;
+    while (from < order.length) {
+        if (from === ready && reads.length > 0) { readExperts(e, g, reads); }
+        const end = from < ready ? ready : order.length;
+        for (const i of range(from, end)) {
+            const dst = addressAt(bufs[F_GP], offsets[i] * 2 * a.ffn);
+            linear(e, g, out[i][0], addressAt(bufs[F_GX], offsets[i] * eDim), dst, sizes[i], false);
+            if (layer.guBias >= 0) {
+                RowOps.biasInto(g, sizes[i], 2 * a.ffn, 2 * a.ffn, dst, addressAt(m.deviceSmall[layer.guBias], order[i] * 2 * a.ffn));
+            }
+        }
+        const rows = offsets[end - 1] + sizes[end - 1] - offsets[from];
+        launchExpertActivation(e, g, layer, down, rows, 1, 0, 0u, undefined, offsets[from]);
+        for (const i of range(from, end)) {
+            const dst = addressAt(bufs[F_GD], offsets[i] * eDim);
+            linear(e, g, out[i][1], addressAt(bufs[F_GM], offsets[i] * a.ffn), dst, sizes[i], false);
+            if (layer.downBias >= 0) {
+                RowOps.biasInto(g, sizes[i], eDim, eDim, dst, addressAt(m.deviceSmall[layer.downBias], order[i] * eDim));
+            }
+        }
+        from = end;
+    }
+}
+/** Whether a step of n rows of model m reads its experts' picks on the host (launchExperts): always where the experts
+ * are filed or disk-backed tiered, else above MOE_GEMV_MAX_DEFAULT rows without matrix-core unit kernels. */
+export function hostRouted(m: Model, n: i64): bool {
+    const a = m.arch; const g = m.gpu;
+    if (a.filed || isDiskTier(m)) { return true; }
+    if (a.experts === 0) { return false; }
+    return g === undefined || (n > MOE_GEMV_MAX_DEFAULT && !hasMatrixExperts(m));
+}
+/** The threads of a routeKernel workgroup: one an expert. */
+function routeSize(a: Arch): i64 { return (a.experts + 31) / 32 * 32; }
+/** Exact worst-case MoE unit count, total unit slots, and F32 GEMV output slots (`ur < 16`) across all step sizes `1..big`. */
+export function moeWorkBounds(
+    a: Arch, big: i64, mode: string, tiered: bool, totalExperts: i64 = 0, moeGemvMax: i64 = MOE_GEMV_MAX_FP4
+): { caps: i64; slots: i64; f32Slots: i64; } {
+    const effEx = totalExperts > 0 ? totalExperts : a.experts;
+    // Unit width never decreases. Within one width the last row count needs the
+    // most space. Locate those endpoints directly from the dispatch policy.
+    let caps: i64 = 0; let slots: i64 = 0; let f32Slots: i64 = 0;
+    let n = big;
+    while (n > 0) {
+        const ur = unitRows(a, n, mode, tiered, effEx, moeGemvMax);
+        const pc = unitCap(a, n, mode, tiered, effEx, moeGemvMax);
+        const ps = pc * ur;
+        if (pc > caps) { caps = pc; }
+        if (ps > slots) { slots = ps; }
+        if (ur < 16 && ps > f32Slots) { f32Slots = ps; }
+        let low: i64 = 1; let high = n;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (unitRows(a, mid, mode, tiered, effEx, moeGemvMax) < ur) { low = mid + 1; }
+            else { high = mid; }
+        }
+        n = low - 1;
+    }
+    return { caps, slots, f32Slots };
+}
+/** The f32s of each work buffer of flashSetup for the steps of engine e, of `big` rows at most. */
+function workSizes(e: Engine, big: i64): Vec<i64> {
+    const m = e.model; const maxPages = e.device.maxPages;
+    const a = m.arch; const flash = a.hc > 1; const hd = a.hc * a.dim;
+    const each = expertEntries(a); const l0 = m.layers[0];
+    const qwenHc = flash && a.hcMode !== HC_SINKHORN;
+    const dn = qwenHc ? m.device[l0.ah[1]].n : 1; const mk = qwenHc ? m.device[l0.ah[2]].k : 1;
+    const rn = m.device[l0.router >= 0 ? l0.router : m.layers[m.layers.length - 1].router].n;
+    let kvn: i64 = 1; for (const l of m.layers) { if (l.ple.length > 0) { kvn = m.device[l.ple[0]].n; } }
+    // A unit's rows are whole: size caps, slots, and F32 GEMV output rows across every regime boundary up to `big`.
+    const isTiered = m.pinnedExperts > 0;
+    // Disk-backed layers group picks on the host even on matrix-capable GPUs. Match
+    // launchExperts so every pick gets a full input and intermediate row.
+    const mode = hostRouted(m, big) ? "gemv" : modelMoeMode(e, isTiered);
+    const wide = mode === "fp4_mma" && big > e.plan.moeGemvMaxRows;
+    const directPackOrWord = (mode === "pack_mma" || mode === "word_wmma" || mode === "wgmma_fp4") && !a.filed;
+    const totalEx = m.ep > 1 ? a.experts * m.ep : a.experts;
+    const wb = moeWorkBounds(a, big, mode, isTiered, totalEx, e.plan.moeGemvMaxRows);
+    const caps = wb.caps; const slots = wb.slots;
+    const gathered = Math.maxI64(big * each, slots) + 128;
+    const fewer = directPackOrWord ? 1 : wide && !a.filed ? wb.f32Slots + 128 : gathered;
+    const nonFusedAct = customMoeActivation(a);
+    const wgmmaFusedAll = a.swigluInterleaved && wgmmaMoeShape(a, mode);
+    const fusedOnly = directPackOrWord && !e.exact && a.plain && a.loop === undefined && a.act === SILU && (!nonFusedAct || wgmmaFusedAll);
+    const gpRows = fusedOnly ? (a.ffn <= 1024 ? 1 : Math.maxI64(1, wb.f32Slots + 128)) : gathered;
+    const acts = a.loop === undefined && !directPackOrWord ? fewer : gathered;
+    const gmRows = fusedOnly && directPackOrWord ? Math.maxI64(wb.f32Slots + 128, (gathered + 1) / 2) : acts;
+    const gdRows = fusedOnly ? Math.maxI64(wb.f32Slots + 128, (gathered + 1) / 2) : gathered;
+    const hc = flash ? big * hd : 1;
+    const hcH = flash && e.plan.halfStreams ? hc / 2 : hc;
+    const hcAux = qwenHc ? hc : 1;
+    const hcU = qwenHc ? hc : flash ? 2 * big * a.hc * (a.hc + 2) : 1;
+    const indexed = a.ixHeads > 0; let ixn: i64 = 1;
+    for (const l of m.layers) { if (l.ix.length > 0) { ixn = m.device[l.ix[0]].n; } }
+    return [hcH, hcAux, hcAux, big * dn, big * mk, qwenHc ? big * a.hc : 1, hcU, big * a.dim, big * rn,
+        big * a.dim, big * kvn, fewer * a.dim, gpRows * 2 * a.ffn, gmRows * a.ffn, gdRows * a.dim, gathered,
+        2 * big * each, caps + 1 + 2 * slots, (roundUp(big, 4) + 1) * routeSize(a), wide ? unitFloats(slots, a.dim) : 1].concat(indexed ? [
+            big * ixn, big * a.ixHeads * a.ixDim, Math.minI64(big * scoreGroups(a, maxPages), SCORE_FLOATS),
+            big * a.ixBudget / a.ixGroup
+        ] : [1, 1, 1, 1]).concat(a.ple >= 0 ? [
+            hc, hc, e.slots * pleRing(e) * hd, big * Math.maxI64(1, m.files.sizes.length)
+        ] : [1, 1, 1, 1]).concat([indexed ? e.slots * indexLayers(a, mtpOn(e)) * IX_RAW_RING * a.ixDim : 1]);
+}
+/** Whether flash buffer index `i` shares the non-overlapping PLE/MoE/plain-MTP scratch arena. */
+function inFlashArena(i: i64, plain: bool): bool {
+    return i === F_KV || i === F_PG || i === F_PN || i === F_GP || i === F_GM || i === F_GD || (plain && i === F_HR);
+}
+/** Total F32 capacity of the shared Flash scratch arena (max of disjoint PLE, MoE, and plain-MTP groups). */
+function flashArenaFloats(sz: Vec<i64>, plain: bool): i64 {
+    const a64 = (n: i64): i64 => roundUp(Math.maxI64(1, n), 64);
+    const ple = a64(sz[F_KV]) + a64(sz[F_PG]) + a64(sz[F_PN]);
+    const moe = a64(sz[F_GP]) + a64(sz[F_GM]) + a64(sz[F_GD]);
+    const hr = plain ? a64(sz[F_HR]) : 0;
+    return Math.maxI64(ple, Math.maxI64(moe, hr));
+}
+/** The device bytes a Qwen4 model's work buffers take (flashSetup), and with filed experts its least expert cache, for
+ * steps of `big` rows: an engine keeps them free when it sizes its KV pool. A pool that took the card's room first
+ * left none for the cache, and the model did not load. */
+export function flashRoom(e: Engine, big: i64): i64 {
+    const m = e.model; const plain = m.arch.plain;
+    let bytes: i64 = m.arch.filed ? CACHE_ROOM + (m.arch.layers + 2 * expertEntries(m.arch)) * m.files.record : 0;
+    const sz = workSizes(e, big);
+    for (const i of range(0, sz.length)) {
+        if (!inFlashArena(i, plain)) { bytes += 4 * sz[i] + (2 << 20); }
+    }
+    bytes += 4 * flashArenaFloats(sz, plain) + (2 << 20);
+    return bytes;
+}
+/** Copies a device linear's quantized buffers to a host Linear for hybrid GPU+CPU MoE execution. */
+function deviceToHostLinear(g: Gpu, w: DeviceLinear): Linear {
+    const raw = g.downloadBytes(w.codes);
+    const codes = isPanel(w.format) ? hostCodes(raw, w.n, w.k, w.format) : raw;
+    const scales = w.scales.address() !== w.codes.address() ? g.downloadBytes(w.scales) : b"";
+    const book = (isCodebook(w.format) || w.format === NV4) && w.book.address() !== w.codes.address()
+        ? g.download(w.book) : [];
+    return { n: w.n, k: w.k, format: w.format, codes: codes, scales: scales, book: book, turned: w.turned };
+}
+/** The experts' work buffers on the GPU (launchExperts), a Qwen4 model's (its hyper-connections) and the cache of filed
+ * experts: the cache takes the device memory left but `reserve` and CACHE_ROOM, and starts with the shared experts.
+ * When `e.fit.cpuExpertRatio > 0` for non-filed MoE, mirrors cold expert linears to host RAM for concurrent hybrid GPU+CPU execution. */
+export function flashSetup(e: mut Engine, g: Gpu, reserve: i64): bool throws string {
+    const m = e.model; const a = m.arch; const big = e.rows; const each = expertEntries(a);
+    let f = noFlash();
+    const sz = workSizes(e, big);
+    const plain = a.plain;
+    const arena = g.buffer(flashArenaFloats(sz, plain))!;
+    const a64 = (n: i64): i64 => roundUp(Math.maxI64(1, n), 64);
+    const pleOff: Vec<i64> = [0, a64(sz[F_KV]), a64(sz[F_KV]) + a64(sz[F_PG])];
+    const moeOff: Vec<i64> = [0, a64(sz[F_GP]), a64(sz[F_GP]) + a64(sz[F_GM])];
+    for (const i of range(0, sz.length)) {
+        if (i === F_KV) { f.bufs.push(arena.view(4 * pleOff[0], 4 * sz[i])); }
+        else if (i === F_PG) { f.bufs.push(arena.view(4 * pleOff[1], 4 * sz[i])); }
+        else if (i === F_PN) { f.bufs.push(arena.view(4 * pleOff[2], 4 * sz[i])); }
+        else if (i === F_GP) { f.bufs.push(arena.view(4 * moeOff[0], 4 * sz[i])); }
+        else if (i === F_GM) { f.bufs.push(arena.view(4 * moeOff[1], 4 * sz[i])); }
+        else if (i === F_GD) { f.bufs.push(arena.view(4 * moeOff[2], 4 * sz[i])); }
+        else if (plain && i === F_HR) { f.bufs.push(arena.view(0, 4 * sz[i])); }
+        else { f.bufs.push(g.buffer(sz[i])!); }
+    }
+    if (a.ple >= 0) { g.zero(f.bufs[F_CONV], 0, f.bufs[F_CONV].count); }
+    if (a.ixHeads > 0 && f.bufs.length > F_IK) { g.zero(f.bufs[F_IK], 0, f.bufs[F_IK].count); }
+    const customAct = a.swigluLimit > 0.0 || customMoeActivation(a);
+    if (!a.filed && !customAct && e.fit.cpuExpertRatio > 0.0 && a.experts > 1) {
+        f.splitEx = Math.maxI64(1, Math.minI64(a.experts - 1, i64(f64(a.experts) * (1.0 - e.fit.cpuExpertRatio))));
+        for (const layer of m.layers) {
+            if (layer.up >= 0 && layer.down >= 0) {
+                f.hostUp.push(deviceToHostLinear(g, m.device[layer.up]));
+                f.hostDown.push(deviceToHostLinear(g, m.device[layer.down]));
+            }
+        }
+    }
+    if (a.filed || isDiskTier(m)) { for (const _ of range(0, a.layers)) { f.last.push([]); } }
+    if (!a.filed) {
+        e.flash = f;
+        if (a.ple >= 0) { pleSetup(e); }
+        return true;
+    }
+    const files = m.files; const record = files.record;
+    const room = g.room()! - reserve - CACHE_ROOM;
+    const all = a.layers * (a.experts + 1);
+    const slots = Math.minI64(all, room / record);
+    if (slots < a.layers + 2 * each) {
+        throw `the expert cache needs ${(a.layers + 2 * each) * record >> 20} MiB of GPU memory`;
+    }
+    f.perChunk = Math.maxI64(1, CACHE_CHUNK / record);
+    let made: i64 = 0; let chunks: Vec<Buffer> = [];
+    while (made < slots) {
+        const n = Math.minI64(f.perChunk, slots - made);
+        chunks.push(g.bytes(n * record)!); made += n;
+    }
+    Memory.store(f.chunks, chunks); f.most = chunks.length;
+    // The card's other models take the cache's last blocks when they need room (never those of the shared experts and
+    // the two layers' picks the least cache holds); the next step drops the experts that were there (cacheBlocks).
+    const cell = f.chunks; const least = (a.layers + 2 * each + f.perChunk - 1) / f.perChunk;
+    g.reclaim((bytes): i64 => {
+        // A chunk that goes may be the target of a read ahead still on its way: waited for before the cell is read.
+        if (Memory.load(cell).length > least) { g.copiesDone(); }
+        let held = Memory.load(cell); let given: i64 = 0; let freed: i64 = 0;
+        while (freed < bytes && held.length > least) {
+            freed += held[held.length - 1].bytes; held = held.slice(0, held.length - 1); given += 1;
+        }
+        if (given > 0) { Memory.store(cell, held); }
+        return given;
+    });
+    f.slotOf = new Array(all).fill(-1);
+    f.owner = new Array(slots).fill(-1);
+    f.scores = new Array(all).fill(0.0);
+    let reads: Vec<G.FileRead> = [];
+    for (const l of range(0, a.layers)) {
+        const key = l * (a.experts + 1) + a.experts;
+        f.slotOf[key] = l; f.owner[l] = key;
+        reads.push(cacheRead(f, files, l, key, a.experts));
+    }
+    g.readFiles(reads); g.awaitCopies();
+    e.flash = f;
+    if (a.ple >= 0) { pleSetup(e); }
+    return true;
+}
+/** The read of expert `key` (layer (experts + 1) + index) into cache slot `slot`. */
+function cacheRead(f: Flash, files: FlashFiles, slot: i64, key: i64, experts: i64): G.FileRead {
+    return { fd: files.fd, buffer: Memory.load(f.chunks)[slot / f.perChunk], at: (slot % f.perChunk) * files.record,
+        offset: files.at[key / (experts + 1)] + (key % (experts + 1)) * files.record, size: files.record };
+}
+/** The gate and up linear and the down linear of the expert in cache slot `slot`. */
+function expertLinears(e: Engine, slot: i64): Vec<DeviceLinear> {
+    const f = e.flash; const files = e.model.files; const a = e.model.arch; const bits = files.bits;
+    const chunk = Memory.load(f.chunks)[slot / f.perChunk]; const at = (slot % f.perChunk) * files.record;
+    const guCodes = codeBytes(2 * a.ffn, a.dim, bits); const guScales = scaleBytes(2 * a.ffn, a.dim);
+    const downCodes = codeBytes(a.dim, a.ffn, bits); const downScales = scaleBytes(a.dim, a.ffn);
+    const down = at + guCodes + guScales;
+    return [
+        { n: 2 * a.ffn, k: a.dim, format: bits, codes: chunk.view(
+            at, guCodes
+        ), scales: chunk.view(
+            at + guCodes, guScales
+        ),
+            book: files.books[0], turned: false, maps: [], base: 0, id: -1 },
+        { n: a.dim, k: a.ffn, format: bits, codes: chunk.view(down, downCodes),
+            scales: chunk.view(down + downCodes, downScales), book: files.books[1], turned: false, maps: [], base: 0, id: -1 }
+    ];
+}
+/** The cache's slots as its blocks are now (before each layer's experts): the experts of blocks another model took
+ * leave it; with `grow` (a step's first layer) a block comes back while the card has room for it. */
+function cacheBlocks(e: mut Engine, g: Gpu, grow: bool): void {
+    let held = Memory.load(e.flash.chunks); const per = e.flash.perChunk; const record = e.model.files.record;
+    if (grow && held.length < e.flash.most) {
+        let fits = false; fits = g.fits(per * record).valueOr(fits);
+        if (fits) {
+            // The block is made first and the cell read after it: another model may take a block while it waits.
+            try {
+                const made = g.bytes(per * record);
+                let now = Memory.load(e.flash.chunks); now.push(made); Memory.store(e.flash.chunks, now); held = now;
+            } catch { /* no device memory for one more: the chunks held so far */ }
+        }
+    }
+    let slots: i64 = 0; for (const c of held) { slots += c.bytes / record; }
+    let f = e.flash;
+    if (slots < f.owner.length) {
+        for (const s of range(slots, f.owner.length)) { if (f.owner[s] >= 0) { f.slotOf[f.owner[s]] = -1; } }
+        f.owner = f.owner.slice(0, slots);
+    } else {
+        while (f.owner.length < slots) { f.owner.push(-1); }
+    }
+    e.flash = f;
+}
+
+/** Publish no stale slots after a failed transfer, even if an earlier half
+ * already reached the GPU. The next route regenerates its device map. */
+function invalidateSlots(owner: mut Vec<i64>, slots: mut Vec<i64>, fixed: i64): void {
+    for (const s of range(fixed, owner.length)) {
+        if (owner[s] >= 0) { slots[owner[s]] = -1; owner[s] = -1; }
+    }
+}
+function readExperts(e: mut Engine, g: Gpu, reads: Vec<G.FileRead>): void throws string {
+    const cell = e.model.tierHost;
+    const alignment = cell === undefined ? 1 : Math.maxI64(1, Memory.load(cell!).diskAlignment);
+    const started = Task.nanos();
+    try {
+        g.readFiles(reads, alignment);
+        g.awaitCopies();
+    } catch (why: string) {
+        if (cell === undefined) { invalidateSlots(e.flash.owner, e.flash.slotOf, e.model.arch.layers); }
+        else {
+            let th = Memory.take(cell!);
+            for (const l of range(0, th.slotOf.length)) { invalidateSlots(th.vramOwner[l], th.slotOf[l], th.fixed); }
+            Memory.store(cell!, th);
+        }
+        throw why;
+    }
+    const elapsed = Task.nanos() - started;
+    let bytesRead: i64 = 0;
+    for (const r of reads) { bytesRead += r.size; }
+    e.flash.readNs += elapsed; e.flash.readBytes += bytesRead;
+    // Completed disk reads count as progress even between GPU compilations.
+    if (e.flash.warmStage !== undefined && bytesRead > 0) {
+        e.flash.warmStage!.store(`first prompt, ${e.flash.readBytes / 1048576} MiB of experts read`);
+    }
+    if (e.flash.prefill) { e.flash.promptNs += elapsed; e.flash.promptBytes += bytesRead; }
+    if (Profile.recording()) { Profile.counter("llm expert file bytes", bytesRead); }
+}
+
+/** The picks of a step of n rows (routeKernel's) as `cap` units of ur rows at F_UNITS (unitsKernel or smallUnitsKernel),
+ * then the step row of each of their rows. `small`: single-CTA grouping from F_GMAP (no member buffer, no gather). */
+function launchUnits(e: Engine, g: Gpu, n: i64, ur: i64, cap: i64, small: bool): u64 {
+    const a = e.model.arch; const f = e.flash; const ex = a.experts; const each = expertEntries(a);
+    const slotsAt = addressAt(f.bufs[F_UNITS], cap + 1); const shared = a.sharedExperts > 0;
+    if (small) {
+        const pdl = e.plan.tma;
+        const one = g.compile(`llm smallunits ${ex} ${each} ${a.topK} ${ur} ${shared}${pdl ? " pdl" : ""}`, (): Kernel => {
+            return smallUnitsKernel(ex, each, a.topK, ur, shared, pdl);
+        });
+        g.launch(one, 1, 256, [
+            f.bufs[F_UNITS].address(), slotsAt, f.bufs[F_TABLE].address(), f.bufs[F_GMAP].address(), u64(n), u64(cap)
+        ])!;
+        return e.device.work[W_Y].address();
+    }
+    const units = g.compile(`llm units ${ex} ${each} ${ur} ${shared}`, (): Kernel => {
+        return unitsKernel(ex, each, ur, shared);
+    });
+    const counts = g.compile(`llm unit counts ${ex} ${each} ${ur} ${shared}`, (): Kernel => {
+        return unitCountsKernel(ex, each, ur, shared);
+    });
+    // Each expert's count of picks: after the experts' rows of member.
+    const countsAt = addressAt(f.bufs[F_MEMBER], roundUp(e.rows, 4) * routeSize(a));
+    const member = f.bufs[F_MEMBER].address();
+    g.launch(counts, ex, 256,
+        [f.bufs[F_UNITS].address(), slotsAt, f.bufs[F_TABLE].address(), member, countsAt, u64(n), u64(cap)])!;
+    g.launch(units, ex, 256,
+        [f.bufs[F_UNITS].address(), slotsAt, f.bufs[F_TABLE].address(), member, countsAt, u64(n), u64(cap)])!;
+    return e.device.work[W_Y].address();
+}
+type GroupedPicks = {
+    order: Vec<i64>; counts: Vec<i64>; starts: Vec<i64>;
+    cpuOrder: Vec<i64>; cpuCounts: Vec<i64>; cpuStarts: Vec<i64>;
+    cpuBase: i64; cpuCount: i64;
+    gmap: Vec<f32>; table: Vec<f32>;
+};
+/** Groups routed expert picks by expert, placing GPU-resident experts first and CPU-offloaded experts last. */
+function groupExpertPicks(
+    picks: Vec<i64>, weights: Vec<f64>, ex: i64, each: i64, hybrid: bool, splitEx: i64, cached: Vec<i64>, split: bool
+): GroupedPicks {
+    const entries = picks.length;
+    let uses: Vec<i64> = new Array(ex + 1).fill(0);
+    let cpuOrder: Vec<i64> = []; let cpuCounts: Vec<i64> = []; let cpuStarts: Vec<i64> = [];
+    let order: Vec<i64> = []; let counts: Vec<i64> = []; let starts: Vec<i64> = [];
+    for (const x of picks) {
+        if (uses[x] === 0) {
+            if (hybrid && x >= splitEx && x < ex) { cpuOrder.push(x); }
+            else { order.push(x); }
+        }
+        uses[x] += 1;
+    }
+    // Consume hits before any eviction. In an overflowing batch load frequent
+    // misses last so the final wave leaves them available for the next token.
+    if (cached.length > 0) {
+        const tail = entries > 16 * each ? picks.slice(entries - 16 * each, entries) : [];
+        order.sort((x, y) => {
+            const hit = cached[x] >= 0; const other = cached[y] >= 0;
+            if (hit !== other) { return hit; }
+            if (!hit && tail.includes(x) !== tail.includes(y)) { return tail.includes(y); }
+            return !hit && uses[x] !== uses[y] ? uses[x] < uses[y] : x < y;
+        });
+    }
+    let next: Vec<i64> = new Array(ex + 1).fill(0);
+    let cpuBase: i64 = 0; let cpuCount: i64 = 0;
+    for (const x of order) {
+        next[x] = cpuBase; starts.push(cpuBase); counts.push(uses[x]); cpuBase += uses[x];
+    }
+    for (const x of cpuOrder) {
+        next[x] = cpuBase + cpuCount; cpuStarts.push(cpuCount); cpuCounts.push(uses[x]); cpuCount += uses[x];
+    }
+    let gmap: Vec<f32> = new Array(entries).fill(0.0); let table: Vec<f32> = new Array(2 * entries).fill(0.0);
+    for (const i of range(0, entries)) {
+        const x = picks[i]; const entry = next[x]; next[x] += 1;
+        gmap[entry] = f64(split ? x : i / each); table[2 * i] = f64(entry); table[2 * i + 1] = weights[i];
+    }
+    return { order, counts, starts, cpuOrder, cpuCounts, cpuStarts, cpuBase, cpuCount, gmap, table };
+}
+/** Downloads `W_Y` rows for CPU-offloaded experts and spawns a concurrent worker thread before GPU experts run. */
+function spawnCpuExperts(
+    e: mut Engine, g: Gpu, l: i64, n: i64, gp: GroupedPicks
+): Task.Thread<Vec<f32>> {
+    const a = e.model.arch;
+    settled(g, n);
+    const yHost = g.download(e.device.work[W_Y], n * a.dim);
+    let cpuXs: Vec<f32> = new Array(gp.cpuCount * a.dim).fill(0.0);
+    for (const j of range(0, gp.cpuCount)) {
+        const row = i64(gp.gmap[gp.cpuBase + j]);
+        for (const c of range(0, a.dim)) { cpuXs[j * a.dim + c] = yHost[row * a.dim + c]; }
+    }
+    const hUp = e.flash.hostUp[l]; const hDown = e.flash.hostDown[l];
+    const cOrd = gp.cpuOrder; const cSt = gp.cpuStarts; const cCnt = gp.cpuCounts; const cXs = cpuXs;
+    e.flash.cpuExpertCalls += gp.cpuCount;
+    return Task.thread((): Vec<f32> => cpuHybridExperts(a, hUp, hDown, cXs, cOrd, cSt, cCnt));
+}
+/** Dispatches device-routed MoE `up` projection (FP4 MMA, Hopper WGMMA, packed MMA, RDNA 3.5 word-WMMA, fused up+SiLU, or GEMV). */
+function launchDeviceUp(
+    e: Engine, g: Gpu, layer: Layer, up: DeviceLinear, n: i64, ur: i64, cap: i64, smallGroup: bool,
+    moe: MoeEdgePlan, halfGm: bool, preNvRows: i64, first: i64
+): u64 {
+    const m = e.model; const a = m.arch; const f = e.flash; const each = expertEntries(a);
+    const upBlocks = 2 * a.ffn / 16; const scratch = e.device.work[W_SCRATCH].address();
+    const guBiasAddr = layer.guBias >= 0 ? m.deviceSmall[layer.guBias].address() : 0u;
+    let x = e.device.work[W_Y].address();
+    const slotsAt = addressAt(f.bufs[F_UNITS], cap + 1);
+    let unitsAt = addressAt(f.bufs[F_GMAP], first);
+    if (ur > 1) { unitsAt = f.bufs[F_UNITS].address(); x = launchUnits(e, g, n, ur, cap, smallGroup); }
+    if (moe.wideFp4) {
+        gemmUnits(g, up, 2 * a.ffn, x, f.bufs[F_GP].address(), cap, unitsAt, f.bufs[F_NV],
+            slotsAt, 0, ur, moe.fusedFp4, K.E_F32, n, e.device.work[W_X8].address(), preNvRows, moe.fusedFp4Nv ? NV_SILU : 0, false);
+    } else if (moe.wideWords) {
+        const dst = moe.fusedUp ? f.bufs[F_GM].address() : f.bufs[F_GP].address();
+        gemmWordsUnitsNv(g, up, 2 * a.ffn, x, dst, cap, unitsAt, slotsAt, ur, moe.fusedUp, moe.bf16Mid, false, 0u, a.swigluLimit);
+    } else if (moe.widePack) {
+        const dst = moe.fusedUp ? f.bufs[F_GM].address() : f.bufs[F_GP].address();
+        const useBf16X = e.plan.wgmma && isFp4(up.format) && up.k % 64 === 0 && ur >= 32 && e.device.work[W_X8].count >= n * up.k / 2;
+        const xUp = useBf16X ? e.device.work[W_X8].address() : x;
+        if (useBf16X) { castBf16(g, xUp, x, n * up.k); }
+        gemmPackUnitsNv(
+            g, up, 2 * a.ffn, xUp, dst, cap, unitsAt, slotsAt, ur, moeActivation(moe.fusedUp, a, moe.fusedUp && guBiasAddr !== 0u),
+            moe.bf16Mid, useBf16X, 0u, moe.fusedUp ? guBiasAddr : 0u, e.exact
+        );
+    } else if (moe.fusedSmall) {
+        gemvUpSilu(
+            g, up, x, addressAt(f.bufs[F_GM], first * a.ffn / (halfGm ? 2 : 1)), ur, unitsAt, cap, ur > 1 ? 1 : each, upBlocks / 2,
+            ur > 1 ? slotsAt : 0u, halfGm, moeActivation(true, a, guBiasAddr !== 0u), guBiasAddr
+        );
+    } else {
+        gemv(g, up, [up], x, addressAt(f.bufs[F_GP], first * 2 * a.ffn), ur, false, scratch, unitsAt, cap * upBlocks, 0,
+            ur > 1 ? 1 : each, upBlocks, ur > 1 ? slotsAt : 0u, e.exact);
+    }
+    return unitsAt;
+}
+
+/** Applies per-expert gate_up bias (gpt-oss) and MoE activation (fused, capped, clamped/interleaved SwiGLU, or standard). */
+function launchExpertActivation(
+    e: Engine, g: Gpu, layer: Layer, down: DeviceLinear, active: i64, ur: i64, cap: i64, unitsAt: u64,
+    plan: Option<MoeEdgePlan>, rowStart: i64 = 0
+): void {
+    const m = e.model; const a = m.arch; const f = e.flash; const d = m.signs[0].address();
+    const gpAt = rowStart > 0 ? addressAt(f.bufs[F_GP], rowStart * 2 * a.ffn) : f.bufs[F_GP].address();
+    const gmAt = rowStart > 0 ? addressAt(f.bufs[F_GM], rowStart * a.ffn) : f.bufs[F_GM].address();
+    const device = plan !== undefined;
+    const fused = device && plan!.fusedFp4;
+    const fusedNv = device && plan!.fusedFp4Nv;
+    const alreadyFused = device && (plan!.fusedSmall || (plan!.fusedUp && (plan!.wideWords || plan!.widePack)));
+    const clamped = a.swigluLimit > 0.0 || a.swigluInterleaved || a.swigluAlpha !== 1.0 || a.swigluUpBias !== 0.0;
+    const fuseGuBias = device && layer.guBias >= 0 && clamped && !fused && !alreadyFused && a.loop === undefined;
+    if (device && layer.guBias >= 0 && !fuseGuBias && !alreadyFused) {
+        const totalB = active * 2 * a.ffn;
+        const bk = g.compile(`llm ex_bias ${2 * a.ffn} ${ur}`, (): Kernel => expertUnitBiasKernel(2 * a.ffn, ur));
+        g.launch(bk, (totalB + 255) / 256, 256, [gpAt, m.deviceSmall[layer.guBias].address(), unitsAt, u64(totalB)])!;
+    }
+    if (fused) {
+        gemmUnits(g, down, a.dim, f.bufs[F_GP].address(), f.bufs[F_GD].address(), cap, unitsAt, f.bufs[F_NV], 0u,
+            fusedNv ? 0 : 2 * a.ffn, ur, true, K.E_BF16, 0, 0u, 0, 0, fusedNv);
+    } else if (alreadyFused) {
+        // gemvUpSilu / fused gemmWordsUnitsNv / fused gemmPackUnitsNv already wrote activated outputs directly into F_GM.
+    } else if (a.loop !== undefined) {
+        const l2 = a.loop!;
+        const total = active * a.ffn;
+        CAPPED_ACT_TILE.runAt(g, [TileIr.cdiv(total, 256)], [
+            { address: gmAt, shape: [total], dtype: TileIr.F32 },
+            { address: gpAt, shape: [2 * total], dtype: TileIr.F32 }
+        ], [l2.gateCap, l2.upCap]);
+    } else if (clamped) {
+        const hasUnits = device;
+        const hasSlots = device && ur > 1;
+        const bf16Io = device && plan!.bf16Mid && (plan!.wideWords || plan!.widePack);
+        const ak = g.compile(
+            `llm clamped_swiglu_v4 ${a.ffn} ${a.swigluLimit} ${a.swigluAlpha} ${a.swigluUpBias} ${a.swigluInterleaved}${fuseGuBias ? " bias" : ""}${hasUnits ? ` u${ur}` : ""}${hasSlots ? " s" : ""}${bf16Io ? " bf16" : ""}`,
+            (): Kernel => clampedSwigluKernel(a.ffn, a.swigluLimit, a.swigluAlpha, a.swigluUpBias, a.swigluInterleaved, fuseGuBias, hasUnits, hasSlots, ur, bf16Io)
+        );
+        let args: Vec<u64> = [gmAt, gpAt];
+        if (fuseGuBias) { args.push(m.deviceSmall[layer.guBias].address()); }
+        if (hasUnits) { args.push(unitsAt); }
+        if (hasSlots) { args.push(addressAt(f.bufs[F_UNITS], cap + 1)); }
+        g.launch(ak, active, 256, args)!;
+    } else {
+        RowOps.siluMulRotatedInto(
+            g, active, a.ffn, 2 * a.ffn, gmAt, gpAt, d, a.act, 0, K.E_F32, 0, !a.plain
+        );
+    }
+}
+/** Runs this rank's TP-sharded `shared_expert` slice (`shUp` -> activation -> `shDown` with `add=true` into `outAddr`),
+ * riding the existing FFN AllReduce with zero extra communication and zero Rank-0 VRAM/compute imbalance. */
+function launchTpSharedExpert(e: Engine, g: Gpu, layer: Layer, n: i64, outAddr: u64): void {
+    if (layer.shUp < 0 || layer.shDown < 0) { return; }
+    const m = e.model; const a = m.arch; const f = e.flash;
+    const shUp = m.device[layer.shUp]; const shDown = m.device[layer.shDown];
+    const shFfn = shDown.k;
+    const shMid = f.bufs[F_GP].address(); const shAct = f.bufs[F_GM].address();
+    linear(e, g, shUp, e.device.work[W_Y].address(), shMid, n, false);
+    if (a.swigluLimit > 0.0 || a.swigluInterleaved || a.swigluAlpha !== 1.0 || a.swigluUpBias !== 0.0) {
+        const ak = g.compile(
+            `llm clamped_swiglu_v4 ${shFfn} ${a.swigluLimit} ${a.swigluAlpha} ${a.swigluUpBias} ${a.swigluInterleaved}`,
+            (): Kernel => clampedSwigluKernel(shFfn, a.swigluLimit, a.swigluAlpha, a.swigluUpBias, a.swigluInterleaved, false, false, false, 1, false)
+        );
+        g.launch(ak, n, 256, [shAct, shMid])!;
+    } else {
+        RowOps.siluMulRotatedInto(g, n, shFfn, 2 * shFfn, shAct, shMid, m.signs[0].address(), a.act, 0, K.E_F32, 0, !a.plain);
+    }
+    linear(e, g, shDown, shAct, outAddr, n, true);
+}
+/** Run the grouped down projection and any unfused bias. */
+function launchDeviceDown(
+    e: Engine, g: Gpu, layer: Layer, down: DeviceLinear, eDim: i64, active: i64, ur: i64, cap: i64, unitsAt: u64,
+    moe: MoeEdgePlan, halfGm: bool, fuseDownBias: bool, first: i64
+): void {
+    const m = e.model; const f = e.flash;
+    const downBlocks = eDim / 16; const scratch = e.device.work[W_SCRATCH].address();
+    const downSlots = ur > 1 ? addressAt(f.bufs[F_UNITS], cap + 1) : 0u;
+    if (moe.wideFp4 && !moe.fusedFp4) {
+        gemmUnits(g, down, eDim, f.bufs[F_GM].address(), f.bufs[F_GD].address(), cap, unitsAt, f.bufs[F_NV], 0u, 0, ur);
+    } else if (moe.wideWords) {
+        gemmWordsUnitsNv(g, down, eDim, f.bufs[F_GM].address(), f.bufs[F_GD].address(), cap, unitsAt, 0u, ur, false, moe.bf16Out, moe.bf16Mid, downSlots);
+    } else if (moe.widePack) {
+        gemmPackUnitsNv(g, down, eDim, f.bufs[F_GM].address(), f.bufs[F_GD].address(), cap, unitsAt, 0u, ur, moeActivation(false), moe.bf16Out, moe.bf16Mid, downSlots, 0u, e.exact);
+    } else if (!moe.wideFp4) {
+        const mid = first * m.arch.ffn / (moe.fusedSmall && halfGm ? 2 : 1);
+        gemv(g, down, [down], addressAt(f.bufs[F_GM], mid), addressAt(f.bufs[F_GD], first * eDim), ur, false, scratch, unitsAt,
+            cap * downBlocks, 0, 1, downBlocks, 0u, e.exact, moe.fusedSmall && halfGm, downSlots);
+    }
+    if (layer.downBias >= 0 && !fuseDownBias) {
+        const totalB = active * eDim;
+        const bk = g.compile(`llm ex_bias ${eDim} ${ur}`, (): Kernel => expertUnitBiasKernel(eDim, ur));
+        g.launch(bk, (totalB + 255) / 256, 256, [addressAt(f.bufs[F_GD], first * eDim), m.deviceSmall[layer.downBias].address(), unitsAt, u64(totalB)])!;
+    }
+}
+
+/** Before a read of the GPU's results within a step of N rows: a prefill-sized step waits on a thread of its own
+ * (Gpu.settle), so the copy after it does not wait in the server's thread and its other tasks (HTTP, /monitor) run. */
+function settled(g: Gpu, n: i64): void { if (n >= SETTLE_ROWS) { g.settle()!; } }
+/** Runs GPU MoE routing (`routeKernel` + optional EP mask) and downloads picks/weights when host-routed. */
+function launchMoeRoute(
+    e: Engine, g: Gpu, layer: Layer, l: i64, n: i64, rn: i64, ex: i64, entries: i64,
+    device: bool, tiered: bool, ur: i64, smallGroup: bool,
+    epStartEx: i64, epEndEx: i64, epKeepShared: bool, epTotalEx: i64
+): { picks: Vec<i64>; weights: Vec<f64>; } {
+    const m = e.model; const a = m.arch; const f = e.flash;
+    if (a.filed) { settled(g, n); const pr = routed(m, layer, g.download(f.bufs[F_R], n * rn), n, rn); return { picks: pr.picks, weights: pr.weights }; }
+    const routeEx = epTotalEx > 0 ? epTotalEx : ex;
+    const size = (routeEx + 31) / 32 * 32; const shared = a.sharedExperts > 0;
+    const loopBias = a.loop !== undefined;
+    const hasBias = loopBias || (a.routerCorrectionBias && layer.rb >= 0);
+    const rFunc = loopBias ? ROUTER_SIGMOID : a.routerFunc;
+    const gatedShared = a.sharedGated();
+    const scale = loopBias ? a.loop!.routeScale : a.routeScale;
+    const outMult = a.routerOutMult;
+    const member = device && ur > 1 && !smallGroup;
+    const diskTier = isDiskTier(m);
+    const vramOnly = !diskTier && e.vramOnly && tiered && m.device[layer.up].tier !== undefined;
+    const countHits = !diskTier && !vramOnly && tiered && l < m.layers.length && m.tierHost !== undefined && e.plan.atomics;
+    const activeK = vramOnly && a.topK > 3 ? 3 : a.topK;
+    const route = g.compile(
+        `llm route ${routeEx} ${a.topK} ${scale} ${outMult} ${rFunc} ${shared} ${hasBias} ${gatedShared} ${a.normTopK} ${member}${countHits ? " hits" : ""}${vramOnly ? ` vo${activeK}` : ""}${epStartEx >= 0 ? ` ep${epStartEx}_${epEndEx}` : ""}`,
+        (): Kernel => routeKernel(routeEx, a.topK, scale, shared, member, false, hasBias, gatedShared, a.normTopK, countHits, rFunc, outMult, vramOnly, activeK, epStartEx, epEndEx)
+    );
+    const bias = loopBias ? m.deviceSmall[layer.loop!.rb].address()
+        : (hasBias ? m.deviceSmall[layer.rb].address() : f.bufs[F_R].address());
+    let routeArgs = [f.bufs[F_TABLE].address(), f.bufs[F_GMAP].address(), f.bufs[F_R].address(), bias];
+    if (member) { routeArgs.push(f.bufs[F_MEMBER].address()); }
+    if (countHits) { routeArgs.push(addressAt(Memory.load(m.tierHost!).hits, l * (ex + a.sharedExperts))); }
+    if (vramOnly) { routeArgs.push(m.device[layer.up].tier!.slotOf.address()); }
+    routeArgs.push(u64(rn)); if (member) { routeArgs.push(u64(roundUp(n, 4))); }
+    g.launch(route, n, size, routeArgs)!;
+    if (epStartEx >= 0 && !device) {
+        const epK = g.compile(
+            `llm ep_mask ${epStartEx} ${epEndEx} ${routeEx} ${epKeepShared}`,
+            (): Kernel => epMaskRouteKernel(epStartEx, epEndEx, routeEx, epKeepShared)
+        );
+        g.launch(epK, (entries + 255) / 256, 256, [f.bufs[F_GMAP].address(), f.bufs[F_TABLE].address(), u64(entries)])!;
+    }
+    if (device && !diskTier) { return { picks: [], weights: [] }; }
+    settled(g, n);
+    const picks = g.download(f.bufs[F_GMAP], entries).map(x => i64(x));
+    if (device) {
+        const slots = Memory.load(m.tierHost!).slotOf[l];
+        if (!picks.some(x => slots[x] < 0) || !picks.some(x => slots[x] >= 0)) { return { picks, weights: [] }; }
+    }
+    const table = g.download(f.bufs[F_TABLE], 2 * entries);
+    let weights: Vec<f64> = [];
+    for (const i of range(0, entries)) { weights.push(f64(table[2 * i + 1])); }
+    return { picks, weights };
+}
+/** Only hints, never substitute these picks for the next layer's actual route.
+ * Host grouping rewrites both routing tables before use. Limit speculation to
+ * two missing experts and stop on poor precision, with occasional probes. */
+function predictReads(e: mut Engine, g: Gpu, l: i64, n: i64, picks: Vec<i64>, canPredict: bool): void {
+    const m = e.model; const a = m.arch;
+    if (l >= e.flash.last.length) { return; }
+    const previous = e.flash.last[l];
+    for (const x of previous) {
+        e.flash.predicted += 1;
+        if (picks.includes(x)) { e.flash.useful += 1; }
+    }
+    if (previous.length > 0) { e.flash.last[l] = []; }
+    if (a.filed) {
+        e.flash.last[l] = picks.slice(0, Math.minI64(picks.length, a.topK)).filter(x => x < a.experts);
+        if (l + 1 < a.layers) {
+            for (const x of e.flash.last[l + 1]) {
+                const key = (l + 1) * (a.experts + 1) + x;
+                if (e.flash.slotOf[key] < 0) { g.prefetchFile(m.files.fd, m.files.at[l + 1] + x * m.files.record, m.files.record); }
+            }
+        }
+        return;
+    }
+    if (!canPredict || l + 1 >= m.layers.length || a.loop !== undefined || m.ep > 1) { return; }
+    const th = Memory.load(m.tierHost!);
+    if (th.diskAlignment !== 1 || (n < 128 && !picks.some(x => th.slotOf[l][x] < 0))) { return; }
+    if (e.flash.predicted >= 32 && 2 * e.flash.useful < e.flash.predicted && e.queue.steps % 64 !== 0) { return; }
+    const next = m.layers[l + 1];
+    if (next.router < 0 || next.up < 0 || next.down < 0 || next.moePre >= 0) { return; }
+    const up = m.device[next.up]; const down = m.device[next.down];
+    if (up.tier === undefined || down.tier === undefined) { return; }
+    const router = m.device[next.router];
+    if (router.k !== a.dim || router.n !== m.device[m.layers[l].router].n) { return; }
+    // The last prompt row is the one most likely to continue into decode.
+    linear(e, g, router, addressAt(e.device.work[W_Y], (n - 1) * a.dim), e.flash.bufs[F_R].address(), 1, false);
+    const guess = launchMoeRoute(e, g, next, l + 1, 1, router.n, a.experts, expertEntries(a),
+        false, true, 1, false, -1, -1, true, 0);
+    for (const x of guess.picks) {
+        if (x >= a.experts || th.slotOf[l + 1][x] >= 0) { continue; }
+        for (const t of [up.tier!, down.tier!]) {
+            g.prefetchFile(t.diskFd!, t.codesOff! + x * (t.recordStride ?? t.codesPer), t.codesPer);
+            if (t.scalesPer > 0) { g.prefetchFile(t.scalesFd!, t.scalesOff! + x * (t.recordStride ?? t.scalesPer), t.scalesPer); }
+        }
+        e.flash.last[l + 1].push(x);
+        if (e.flash.last[l + 1].length >= 2) { break; }
+    }
+}
+/** A layer's experts on the n rows of W_Y (normed) into F_O: the router's picks, each pick's gate and up rows, the
+ * activation, its down rows, and each row's sum of its picks' outputs by weight (combineKernel). Experts on the card
+ * (rows of the layer's stacked linears) are routed on the GPU (routeKernel) and their picks grouped there in units
+ * (smallUnitsKernel / unitsKernel, hostRouted false): one GEMV of the units (reading W_Y indirectly via rowMap, no
+ * gather), or on matrix cores one GEMM of them (16/32/64-row units, fused gate_up+SiLU directly into F_GM). */
+export function launchExperts(
+    e: mut Engine, g: Gpu, layer: Layer, l: i64, n: i64, preNvRows: i64 = 0, deferCombine: bool = false,
+    addOut: u64 = 0u, epStartEx: i64 = -1, epEndEx: i64 = -1, epKeepShared: bool = true, epTotalEx: i64 = 0
+): i64 throws string {
+    const m = e.model; const a = m.arch; const ex = a.experts; const filed = a.filed; const each = expertEntries(a);
+    const d = m.signs[0].address(); const f = e.flash; const entries = n * each;
+    const router = m.device[layer.router]; const rn = router.n;
+    if (filed) { cacheBlocks(e, g, l === 0); }
+    const hybrid = !filed && f.splitEx > 0 && f.splitEx < ex && l < f.hostUp.length;
+    const bottleneck = a.moeHidden > 0 && layer.moePre >= 0;
+    const eDim = bottleneck ? a.moeHidden : a.dim;
+    const downBlocks = eDim / 16;
+    const up = m.device[layer.up]; const down = m.device[layer.down];
+    const scratch = e.device.work[W_SCRATCH].address();
+    let order: Vec<i64> = []; let counts: Vec<i64> = []; let starts: Vec<i64> = [];
+    let cpuThread: Option<Task.Thread<Vec<f32>>> = undefined;
+    let cpuBase: i64 = 0; let cpuCount: i64 = 0;
+    const tiered = up.tier !== undefined || down.tier !== undefined;
+    const diskTier = tiered && isDiskTier(m);
+    let waveCap = filed ? e.flash.owner.length - a.layers : entries;
+    if (diskTier) {
+        const th = Memory.load(m.tierHost!);
+        waveCap = Math.maxI64(1, th.vramOwner[l].length - th.fixed);
+    }
+    // A single token already has a table on the device. Only its picks need to cross
+    // to the host. Cache fills update the slot map used by the regular tier kernels.
+    const grouped = diskTier && n === 1 && entries <= waveCap && epStartEx < 0 && !e.exact
+        && up.tier !== undefined && down.tier !== undefined && !bottleneck && a.plain && a.loop === undefined
+        && up.format === down.format && ((isCodebook(up.format) && up.format <= 4) || isFp4(up.format) || up.format === F8 || up.format === VQ15)
+        && up.k % 64 === 0 && down.k % 64 === 0 && a.ffn % 16 === 0 && eDim % 16 === 0;
+    const device = !hybrid && (grouped || !hostRouted(m, n));
+    const planTiered = tiered || m.pinnedExperts > 0;
+    const rawMode = device && !e.exact && a.act === SILU ? moeModeFor(e.plan, up.format, planTiered, a.ffn) : "gemv";
+    const totalEx = epTotalEx > 0 ? epTotalEx : (e.model.ep > 1 ? a.experts * e.model.ep : a.experts);
+    const ur0 = unitRows(a, n, rawMode, planTiered, totalEx, e.plan.moeGemvMaxRows);
+    const cap0 = unitCap(a, n, rawMode, planTiered, totalEx, e.plan.moeGemvMaxRows);
+    const gpRoom = f.bufs[F_GP].count >= unitFloats(cap0 * ur0, a.ffn, true);
+    let moe = planMoeEdge(a, e.plan, n, e.exact, device, planTiered, up.format, up.maps.length >= 6, gpRoom, deferCombine, totalEx);
+    const ur = moe.ur;
+    const cap = moe.mode === rawMode ? cap0 : unitCap(a, n, moe.mode, planTiered, totalEx, e.plan.moeGemvMaxRows);
+    const active = device ? cap * ur : entries;
+    if (bottleneck) { moe.bf16Mid = false; moe.bf16Out = false; }
+    const smallGroup = device && e.plan.waveWidth === 32 && e.plan.atomics && ur > 1 && n > 1
+        && n * a.topK <= 256 && ex <= 512 && a.loop === undefined;
+    const pdl = e.plan.tma;
+    const customAct = a.swigluLimit > 0.0 || customMoeActivation(a);
+    const stdRouter = a.routerFunc === ROUTER_SOFTMAX && !a.routerCorrectionBias && a.routeScale === 1.0 && a.routerOutMult === 1.0;
+    if (!diskTier && !customAct && stdRouter && addOut === 0u && epStartEx < 0 && tryLaunchSmallExperts(e, g, layer, l, n, ur, cap, device, pdl)) { return 0; }
+    linear(e, g, router, e.device.work[W_Y].address(), f.bufs[F_R].address(), n, false);
+    if (bottleneck) {
+        linear(e, g, m.device[layer.moePre], e.device.work[W_Y].address(), e.device.work[W_P].address(), n, false);
+        RowOps.normRotateInto(
+            g, n, eDim, a.eps, !a.plain, eDim, 0, e.device.work[W_Y].address(), e.device.work[W_P].address(),
+            m.deviceSmall[layer.moePreN].address(), d, e.device.work[W_MAP].address(), true
+        );
+    }
+    const routedRes = launchMoeRoute(e, g, layer, l, n, rn, ex, entries, device, tiered, ur, smallGroup, epStartEx, epEndEx, epKeepShared, epTotalEx);
+    const picks = routedRes.picks; const weights = routedRes.weights;
+    const split = grouped && ur === 1 && weights.length > 0;
+    if (e.flash.calibration.length > 0) {
+        for (const x of picks) { e.flash.calibration[l][x] += 1.0; }
+    } else if (diskTier || filed) { predictReads(e, g, l, n, picks, (split || !device) && !hybrid && epStartEx < 0 && !bottleneck); }
+    // Tiered picks run together so host transfers can overlap.
+    const canDownCombine = device && ur === 1 && n <= 4 && !tiered && (isFp4(down.format) || down.format === 2 || down.format === VQ15)
+        && down.k % 64 === 0 && !bottleneck && layer.moePostN < 0 && addOut === 0u
+        && !moe.deferCombine && (!e.plan.tma || n * downBlocks >= 160);
+    const useHalfGm = e.plan.fp4TensorCore && !canDownCombine && isFp4(down.format);
+    let unitsAt = f.bufs[F_GMAP].address();
+    if (!device || split) {
+        const cached: Vec<i64> = diskTier ? Memory.load(m.tierHost!).slotOf[l]
+            : filed ? e.flash.slotOf.slice(l * (ex + 1), (l + 1) * (ex + 1)) : [];
+        const gp = groupExpertPicks(picks, weights, ex, each, hybrid, f.splitEx, cached, split);
+        order = gp.order; counts = gp.counts; starts = gp.starts;
+        cpuBase = gp.cpuBase; cpuCount = gp.cpuCount;
+        // Start concurrent CPU thread for offloaded experts BEFORE launching GPU experts.
+        if (cpuCount > 0) { cpuThread = spawnCpuExperts(e, g, l, n, gp); }
+        g.write(f.bufs[F_GMAP], gp.gmap); g.write(f.bufs[F_TABLE], gp.table);
+        if (!device && order.length > 0) {
+            const gpuEntries = cpuBase;
+            GATHER_TILE.runAt(g, [TileIr.cdiv(eDim, 256), gpuEntries], [
+                { address: f.bufs[F_GX].address(), shape: [gpuEntries, eDim], dtype: TileIr.F32 },
+                { address: e.device.work[W_Y].address(), shape: [n, eDim], dtype: TileIr.F32 },
+                { address: f.bufs[F_GMAP].address(), shape: [gpuEntries], dtype: TileIr.F32 }
+            ]);
+        }
+    }
+    const fuseDownBias = device && layer.downBias >= 0 && !(moe.deferCombine && !bottleneck) && layer.moePostN < 0;
+    if (device) {
+        let reads: Vec<G.FileRead> = []; let ready: i64 = 0;
+        if (diskTier) {
+            if (split) {
+                const slots = Memory.load(m.tierHost!).slotOf[l];
+                while (ready < order.length && slots[order[ready]] >= 0) { ready += 1; }
+            }
+            stageDiskWave(e, g, l, up, down, eDim, split ? order : picks, true, [], reads);
+        }
+        // A mixed token uses two contiguous groups. Keep the combine table in
+        // router order and run both projections of the first group during I/O.
+        let first: i64 = 0;
+        while (first < cap) {
+            if (first === ready && reads.length > 0) { readExperts(e, g, reads); }
+            const count = first < ready ? ready : cap - first;
+            const units = launchDeviceUp(e, g, layer, up, n, ur, count, smallGroup, moe, useHalfGm, preNvRows, first);
+            if (first === 0) { unitsAt = units; }
+            launchExpertActivation(e, g, layer, down, count * ur, ur, count, units, moe, first);
+            if (canDownCombine && cpuThread === undefined) {
+                const dstAddr = addOut !== 0u ? addOut : f.bufs[F_O].address();
+                gemvDownCombine(
+                    g, down, f.bufs[F_GM].address(), dstAddr, n, each, downBlocks, unitsAt,
+                    f.bufs[F_TABLE].address(), scratch, layer.downBias >= 0 ? m.deviceSmall[layer.downBias].address() : 0u,
+                    addOut !== 0u
+                );
+                launchTpSharedExpert(e, g, layer, n, dstAddr);
+                return 0;
+            }
+            launchDeviceDown(e, g, layer, down, eDim, count * ur, ur, count, units, moe, useHalfGm, fuseDownBias, first);
+            first += count;
+        }
+    } else {
+        let first: i64 = 0;
+        while (first < order.length) {
+            if (first > 0) { g.sync(); }
+            // Once the first wave has consumed the hits, bound how many of them
+            // each cold wave can displace at once. Keep the rest eligible for reuse.
+            const limit = first === 0 ? waveCap : Math.minI64(64, Math.maxI64(1, waveCap / 4));
+            const end = Math.minI64(order.length, first + limit);
+            const whole = first === 0 && end === order.length;
+            launchHostWave(e, g, l, layer, up, down, eDim, whole ? order : order.slice(first, end),
+                whole ? counts : counts.slice(first, end), whole ? starts : starts.slice(first, end), first === 0, diskTier);
+            first = end;
+        }
+    }
+    if (layer.moePostN >= 0) {
+        const pEps = a.postNormEps > 0.0 ? a.postNormEps : a.eps;
+        const gd = f.bufs[F_GD].address();
+        RowOps.inputScaledNormInto(g, active, eDim, pEps, gd, gd, m.deviceSmall[layer.moePostN].address(), false);
+    }
+    if (cpuThread !== undefined) {
+        let cpuOut: Vec<f32> = [];
+        try { cpuOut = cpuThread!.join(); } catch (err) { throw `hybrid cpu experts fault ${err.code}`; }
+        g.write(f.bufs[F_GD], cpuOut, cpuBase * eDim);
+    }
+    if (moe.deferCombine && !bottleneck) { return each; }
+    const addRes = addOut !== 0u && !bottleneck;
+    const combine = g.compile(`llm combine ${eDim} ${each}${pdl ? " pdl" : ""}${moe.bf16Out ? " bf16" : ""}${fuseDownBias ? ` bias ${ur}` : ""}${addRes ? " add" : ""}`, (): Kernel => {
+        return combineKernel(eDim, each, pdl, moe.bf16Out, fuseDownBias, ur, addRes);
+    });
+    const outs = n * eDim / (moe.bf16Out ? 8 : 4);
+    const combOut = bottleneck ? e.device.work[W_P].address() : addRes ? addOut : f.bufs[F_O].address();
+    const combArgs = fuseDownBias
+        ? [combOut, f.bufs[F_GD].address(), f.bufs[F_TABLE].address(), m.deviceSmall[layer.downBias].address(), unitsAt, u64(outs)]
+        : [combOut, f.bufs[F_GD].address(), f.bufs[F_TABLE].address(), u64(outs)];
+    g.launch(combine, (outs + 255) / 256, 256, combArgs)!;
+    launchTpSharedExpert(e, g, layer, n, combOut);
+    if (bottleneck && layer.moePost >= 0) {
+        const postIn = a.plain ? combOut : e.device.work[W_Y].address();
+        if (!a.plain) {
+            RowOps.normRotateInto(g, n, eDim, a.eps, true, eDim, 0, postIn, combOut, d, d, e.device.work[W_MAP].address(), false);
+        }
+        linear(e, g, m.device[layer.moePost], postIn, f.bufs[F_O].address(), n, false);
+    }
+    return 0;
+}
+
+/** Workgroup per row (one thread an expert of `experts`): a model's routing on the GPU, as routed does on the host. A
+ * looped model's: the topK experts by sigmoid score plus the router's bias, each weight its score over the picks' sum
+ * times `scale`. With `shared` (Qwen4), the topK by logit, each weight its softmax among the picks, then the shared
+ * expert (index `experts`) weighted by the sigmoid of its logit. Pick j of row r is entry r each + j (each: topK, and
+ * the shared one): table[2 entry] = entry and table[2 entry + 1] = its weight (combineKernel), picks[entry] its
+ * expert. With `member`, member[t n + row] (n: the step's rows, rounded up to 4: a load of 4 starts at each expert's)
+ * is also 1 + j where the row's pick j is expert t, else 0: what unitsKernel reads, an expert's rows side by side. */
+export function routeKernel(
+    experts: i64, topK: i64, scale: f64, shared: bool = false, member: bool = false, pdl: bool = false,
+    hasBias: bool = false, gatedShared: bool = true, normTopK: bool = true, countHits: bool = false,
+    routerFunc: i64 = ROUTER_SOFTMAX, outMult: f64 = 1.0, vramOnly: bool = false, activeK: i64 = 0,
+    epStart: i64 = -1, epEnd: i64 = -1
+): Kernel {
+    const pickK = activeK > 0 && activeK < topK ? activeK : topK;
+    const epActive = epStart >= 0 && epEnd > epStart;
+    const localEx = epActive ? epEnd - epStart : experts;
+    const size = (experts + 31) / 32 * 32; const each = topK + (shared ? 1 : 0);
+    const nonSoftmax = routerFunc === ROUTER_SIGMOID || routerFunc === ROUTER_SQRTSOFTPLUS || hasBias;
+    const topkSoft = routerFunc === ROUTER_TOPK_SOFTMAX;
+    let k = K.kernel("route", size);
+    const table = k.buffer("table", K.E_F32); const picks = k.buffer("picks", K.E_F32);
+    const logits = k.buffer("logits", K.E_F32);
+    const bias = k.buffer("bias", K.E_F32);
+    const members = member ? k.buffer("member", K.E_F32) : -1;
+    const hits = countHits ? k.buffer("hits", K.E_F32) : -1;
+    const slotOf = vramOnly ? k.buffer("slotOf", K.E_F32) : -1;
+    const stride = k.scalar("stride"); const n = member ? k.scalar("n") : -1;
+    const picked = k.workgroup(K.E_F32, 2 * topK);
+    const mine = k.variable(k.float(0.0));
+    const row = k.gid(); const t = k.tid();
+    if (pdl) { k.awaitGrid(); }
+    const live = k.lt(t, k.long(experts)); const at = k.select(live, t, k.long(0));
+    const rawLogit = k.load(logits, k.add(k.mul(row, stride), at));
+    const logit = outMult === 1.0 ? rawLogit : k.mul(rawLogit, k.float(outMult));
+    let score = logit;
+    if (routerFunc === ROUTER_SIGMOID || (hasBias && routerFunc === ROUTER_SOFTMAX)) {
+        score = k.sigmoid(logit);
+    } else if (routerFunc === ROUTER_SQRTSOFTPLUS) {
+        // Numerically stable sqrt(log(1 + exp(x))): x > 20 -> sqrt(x), else sqrt(log(1 + exp(x))).
+        const sp = k.select(k.gt(logit, k.float(20.0)), logit, k.log(k.add(k.float(1.0), k.exp(logit))));
+        score = k.sqrt(k.max(sp, k.float(0.0)));
+    }
+    const inVram = vramOnly ? k.ge(k.load(slotOf, at), k.float(0.0)) : k.truth(true);
+    const key = k.variable(k.select(k.both(live, inVram), hasBias ? k.add(score, k.load(bias, at)) : score, k.float(-1.0e30)));
+    for (const j of range(0, pickK)) {
+        const best = k.groupArgmax(k.get(key), k.to(K.I32, t));
+        k.when(k.eq(k.to(K.I64, best[1]), t));
+        k.sstore(picked, k.long(2 * j), k.to(K.F32, t)); k.sstore(picked, k.long(2 * j + 1), score);
+        k.set(key, k.float(-1.0e30)); k.set(mine, k.float(f64(j + 1)));
+        k.end();
+    }
+    k.barrier();
+    if (member) {
+        if (epActive) {
+            k.when(k.both(k.ge(t, k.long(epStart)), k.lt(t, k.long(epEnd))));
+            k.store(members, k.add(k.mul(k.sub(t, k.long(epStart)), n), k.gid()), k.get(mine));
+            k.end();
+        } else {
+            k.store(members, k.add(k.mul(t, n), k.gid()), k.get(mine));
+        }
+    }
+    const top = k.sload(picked, k.long(1));
+    let total = k.float(nonSoftmax ? 1.0e-20 : 0.0);
+    if (!nonSoftmax && !topkSoft && !normTopK) {
+        total = k.groupSum(k.select(live, k.exp(k.sub(score, top)), k.float(0.0)));
+    } else {
+        for (const j of range(0, pickK)) {
+            const s = k.sload(picked, k.long(2 * j + 1));
+            total = k.add(total, nonSoftmax ? s : k.exp(k.sub(s, top)));
+        }
+    }
+    const entry = k.add(k.mul(row, k.long(each)), t);
+    k.when(k.lt(t, k.long(pickK)));
+    const own = k.sload(picked, k.add(k.mul(t, k.long(2)), k.long(1)));
+    const exPicked = k.to(K.I64, k.sload(picked, k.mul(t, k.long(2))));
+    const wt = nonSoftmax
+        ? (normTopK ? k.mul(k.div(own, total), k.float(scale)) : k.mul(own, k.float(scale)))
+        : k.mul(k.div(k.exp(k.sub(own, top)), total), k.float(scale));
+    if (epActive) {
+        const isLocal = k.both(k.ge(exPicked, k.long(epStart)), k.lt(exPicked, k.long(epEnd)));
+        k.store(table, k.mul(entry, k.long(2)), k.select(isLocal, k.to(K.F32, entry), k.float(-1.0)));
+        k.store(picks, entry, k.select(isLocal, k.to(K.F32, k.sub(exPicked, k.long(epStart))), k.float(-1.0)));
+        k.store(table, k.add(k.mul(entry, k.long(2)), k.long(1)), k.select(isLocal, wt, k.float(0.0)));
+    } else {
+        k.store(table, k.mul(entry, k.long(2)), k.to(K.F32, entry));
+        k.store(picks, entry, k.to(K.F32, exPicked));
+        if (countHits) { k.atomicAdd(hits, exPicked, k.float(1.0)); }
+        k.store(table, k.add(k.mul(entry, k.long(2)), k.long(1)), wt);
+    }
+    k.end();
+    if (pickK < topK) {
+        k.when(k.both(k.ge(t, k.long(pickK)), k.lt(t, k.long(topK))));
+        k.store(table, k.mul(entry, k.long(2)), k.float(-1.0));
+        k.store(picks, entry, k.float(-1.0));
+        k.store(table, k.add(k.mul(entry, k.long(2)), k.long(1)), k.float(0.0));
+        k.end();
+    }
+    if (shared) {
+        k.when(k.eq(t, k.long(topK)));
+        k.store(table, k.mul(entry, k.long(2)), k.to(K.F32, entry));
+        k.store(picks, entry, k.float(f64(localEx)));
+        k.store(table, k.add(k.mul(entry, k.long(2)), k.long(1)),
+            gatedShared ? k.sigmoid(k.load(logits, k.add(k.mul(row, stride), k.long(experts)))) : k.float(1.0));
+        k.end();
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** A thread's share of an expert's row of member (routeKernel; rows of the step's n rows rounded up to 4): thread th
+ * of 256 takes the rows from `lo` to `hi`, 4 a load from `own`, each thread the same count of loads, in the rows'
+ * order. */
+type UnitShare = { own: i64; lo: i64; hi: i64; };
+function unitShare(k: mut Kernel, t: i64, th: i64, n: i64): UnitShare {
+    const quads = k.udiv(k.add(n, k.long(3)), k.long(4));
+    const per = k.udiv(k.add(quads, k.long(255)), k.long(256));
+    const lo = k.min(k.mul(th, per), quads);
+    return {
+        own: k.mul(t, k.mul(quads, k.long(4))), lo: k.mul(lo, k.long(4)),
+        hi: k.mul(k.min(k.add(lo, per), quads), k.long(4))
+    };
+}
+/** Single-CTA expert unit grouping for small/mid batches (n * topK <= 256, experts <= 512): replaces unitCountsKernel +
+ * unitsKernel (768 CTAs for 384E) and routeKernel's F_MEMBER writes with 1 CTA using O(log W) warp-scan prefix sum. */
+function smallUnitsKernel(
+    experts: i64, each: i64, topK: i64, rows: i64, shared: bool, pdl: bool = false
+): Kernel {
+    assert(experts <= 512);
+    const two = experts > 256;
+    let k = K.kernel("smallunits", 256);
+    const units = k.buffer("units", K.E_F32); const slots = k.buffer("slots", K.E_F32);
+    const table = k.buffer("table", K.E_F32); const picks = k.buffer("picks", K.E_F32);
+    const n = k.scalar("n"); const cap = k.scalar("cap");
+    const pExp = k.workgroup(K.E_I32, 256);
+    const pRow = k.workgroup(K.E_I32, 256);
+    const pIdx = k.workgroup(K.E_I32, 256);
+    const wSum = k.workgroup(K.E_I32, 8);
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const total = k.mul(n, k.long(topK));
+    const before = shared ? k.udiv(k.add(n, k.long(rows - 1)), k.long(rows)) : k.long(0);
+    if (pdl) { k.awaitGrid(); }
+    k.when(k.lt(t, total));
+    const rr = k.udiv(t, k.long(topK)); const jj = k.urem(t, k.long(topK));
+    const pi = k.add(k.mul(rr, k.long(each)), jj);
+    k.sstore(pExp, t, k.to(K.I32, k.load(picks, pi)));
+    k.sstore(pRow, t, k.to(K.I32, rr));
+    k.sstore(pIdx, t, k.to(K.I32, pi));
+    k.end();
+    const fill = k.repeat(t, k.mul(cap, k.long(rows)), k.long(256));
+    k.store(slots, fill, k.select(k.lt(fill, n), k.to(K.F32, fill), k.float(-1.0)));
+    k.when(k.lt(fill, cap));
+    k.store(units, fill, k.select(k.lt(fill, before), k.float(f64(experts)), k.float(-1.0)));
+    k.end();
+    k.next();
+    if (shared) {
+        k.when(k.lt(t, n));
+        k.store(table, k.mul(k.add(k.mul(t, k.long(each)), k.long(each - 1)), k.long(2)), k.to(K.F32, t));
+        k.end();
+    }
+    k.barrier();
+    const cnt0 = k.variable(k.int(0));
+    const cnt1 = k.variable(k.int(0));
+    const e0 = k.to(K.I32, t);
+    const e1 = k.to(K.I32, k.add(t, k.long(256)));
+    const hasE0 = k.lt(t, k.long(experts));
+    const hasE1 = two ? k.lt(k.add(t, k.long(256)), k.long(experts)) : k.truth(false);
+    k.when(hasE0);
+    const i1 = k.repeat(k.long(0), total, k.long(1));
+    const pe = k.sload(pExp, i1);
+    k.when(k.eq(pe, e0)); k.set(cnt0, k.add(k.get(cnt0), k.int(1))); k.end();
+    if (two) {
+        k.when(k.both(hasE1, k.eq(pe, e1))); k.set(cnt1, k.add(k.get(cnt1), k.int(1))); k.end();
+    }
+    k.next();
+    k.end();
+    const u0 = k.udiv(k.add(k.to(K.I64, k.get(cnt0)), k.long(rows - 1)), k.long(rows));
+    const u1 = two ? k.udiv(k.add(k.to(K.I64, k.get(cnt1)), k.long(rows - 1)), k.long(rows)) : k.long(0);
+    const myU32 = k.to(K.I32, k.add(u0, u1));
+    const offsets = k.scan256(myU32, warp, lane, wSum);
+    const b0 = k.add(before, k.to(K.I64, offsets[0]));
+    k.when(k.gt(k.get(cnt0), k.int(0)));
+    const uk0 = k.repeat(k.long(0), u0, k.long(1));
+    k.store(units, k.add(b0, uk0), k.to(K.F32, t));
+    k.next();
+    const out0 = k.variable(k.mul(b0, k.long(rows)));
+    const i2 = k.repeat(k.long(0), total, k.long(1));
+    k.when(k.eq(k.sload(pExp, i2), e0));
+    const slot0 = k.get(out0);
+    k.store(slots, slot0, k.to(K.F32, k.sload(pRow, i2)));
+    k.store(table, k.mul(k.to(K.I64, k.sload(pIdx, i2)), k.long(2)), k.to(K.F32, slot0));
+    k.set(out0, k.add(slot0, k.long(1)));
+    k.end();
+    k.next();
+    k.end();
+    if (two) {
+        const b1 = k.add(b0, u0);
+        k.when(k.gt(k.get(cnt1), k.int(0)));
+        const uk1 = k.repeat(k.long(0), u1, k.long(1));
+        k.store(units, k.add(b1, uk1), k.to(K.F32, k.add(t, k.long(256))));
+        k.next();
+        const out1 = k.variable(k.mul(b1, k.long(rows)));
+        const i3 = k.repeat(k.long(0), total, k.long(1));
+        k.when(k.eq(k.sload(pExp, i3), e1));
+        const slot1 = k.get(out1);
+        k.store(slots, slot1, k.to(K.F32, k.sload(pRow, i3)));
+        k.store(table, k.mul(k.to(K.I64, k.sload(pIdx, i3)), k.long(2)), k.to(K.F32, slot1));
+        k.set(out1, k.add(slot1, k.long(1)));
+        k.end();
+        k.next();
+        k.end();
+    }
+    k.when(k.eq(t, k.long(0)));
+    k.store(units, cap, k.to(K.F32, k.add(before, k.to(K.I64, offsets[1]))));
+    k.end();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Workgroup t (an expert of `experts`) of the first pass over a step's picks (member, routeKernel: at t n + row,
+ * 1 + j where the row's pick j is the expert): counts[t] is the expert's picks, which unitsKernel reads. Its threads
+ * also write what the units start from: units[u] is -1 for each of `cap` units, slots[rows u + j] row -1, and with
+ * `shared` the first units are the shared expert's (index `experts`), which every row picks as its last entry: row r
+ * is row r of them (slots, and the entry's table[2 entry]). `each`: the entries of a step row. */
+function unitCountsKernel(experts: i64, each: i64, rows: i64, shared: bool): Kernel {
+    let k = K.kernel("unitcounts", 256);
+    const units = k.buffer("units", K.E_F32); const slots = k.buffer("slots", K.E_F32);
+    const table = k.buffer("table", K.E_F32); const member = k.buffer("member", K.E_F32);
+    const counts = k.buffer("counts", K.E_F32);
+    const n = k.scalar("n"); const cap = k.scalar("cap");
+    const shares = k.workgroup(K.E_I32, 8);
+    const t = k.gid(); const th = k.tid(); const all = k.long(experts * 256);
+    const at = k.add(k.mul(t, k.long(256)), th);
+    const before = shared ? k.udiv(k.add(n, k.long(rows - 1)), k.long(rows)) : k.long(0);
+    const fill = k.repeat(at, k.mul(cap, k.long(rows)), all);
+    k.store(slots, fill, k.select(k.lt(fill, n), k.to(K.F32, fill), k.float(-1.0)));
+    k.when(k.lt(fill, cap));
+    k.store(units, fill, k.select(k.lt(fill, before), k.float(f64(experts)), k.float(-1.0)));
+    k.end();
+    k.next();
+    if (shared) {
+        const r = k.repeat(at, n, all);
+        k.store(table, k.mul(k.add(k.mul(r, k.long(each)), k.long(each - 1)), k.long(2)), k.to(K.F32, r));
+        k.next();
+    }
+    const s = unitShare(k, t, th, n);
+    const count = unitPicks(k, member, s, n);
+    const total = k.scan256(count, k.ushr(th, k.long(5)), k.and(th, k.long(31)), shares)[1];
+    k.when(k.eq(th, k.long(0))); k.store(counts, t, k.to(K.F32, total)); k.end();
+    return k;
+}
+function unitPicks(k: mut Kernel, member: i64, s: UnitShare, n: i64): i64 {
+    const count = k.variable(k.int(0));
+    const i = k.repeat(s.lo, s.hi, k.long(4));
+    const four = k.load4(member, k.add(s.own, i), k.truth(true));
+    for (const q of range(0, 4)) {
+        const picked = k.both(k.gt(k.lane(four, q), k.float(0.0)), k.lt(k.add(i, k.long(q)), n));
+        k.set(count, k.add(k.get(count), k.select(picked, k.int(1), k.int(0))));
+    }
+    k.next();
+    return k.get(count);
+}
+/** Workgroup t (an expert of `experts`) after unitCountsKernel: the expert's picks of a step of n rows as units of
+ * `rows` rows, in the rows' order, after the units of the experts before it (counts) and, with `shared`, the shared
+ * expert's. units[u] becomes the expert, slots[rows u + j] the step row of the unit's row j, and table[2 entry] the
+ * entry's row among the units' rows (combineKernel). A workgroup an expert, its threads sharing the step's rows: one
+ * workgroup of a thread an expert read 2,048 rows in 431 us a layer (RTX 5090, 12/04). */
+function unitsKernel(experts: i64, each: i64, rows: i64, shared: bool): Kernel {
+    let k = K.kernel("units", 256);
+    const units = k.buffer("units", K.E_F32); const slots = k.buffer("slots", K.E_F32);
+    const table = k.buffer("table", K.E_F32); const member = k.buffer("member", K.E_F32);
+    const counts = k.buffer("counts", K.E_F32);
+    const n = k.scalar("n"); const cap = k.scalar("cap");
+    const shares = k.workgroup(K.E_I32, 8); const firsts = k.workgroup(K.E_F32, 8);
+    const t = k.gid(); const th = k.tid();
+    const before = shared ? k.udiv(k.add(n, k.long(rows - 1)), k.long(rows)) : k.long(0);
+    // The units of the experts before this one, a thread every 256th of them.
+    const part = k.variable(k.float(0.0));
+    const e = k.repeat(th, t, k.long(256));
+    const held = k.udiv(k.add(k.to(K.I64, k.load(counts, e)), k.long(rows - 1)), k.long(rows));
+    k.set(part, k.add(k.get(part), k.to(K.F32, held)));
+    k.next();
+    const warp = k.ushr(th, k.long(5)); const lane = k.and(th, k.long(31));
+    const partial = k.warpSum(k.get(part));
+    k.when(k.eq(lane, k.long(0))); k.sstore(firsts, warp, partial); k.end();
+    const s = unitShare(k, t, th, n);
+    const offsets = k.scan256(unitPicks(k, member, s, n), warp, lane, shares);
+    let first = k.float(0.0);
+    for (const w of range(0, 8)) { first = k.add(first, k.sload(firsts, k.long(w))); }
+    const unit = k.add(before, k.to(K.I64, first));
+    const own = k.udiv(k.add(k.to(K.I64, offsets[1]), k.long(rows - 1)), k.long(rows));
+    k.when(k.both(k.eq(t, k.long(experts - 1)), k.eq(th, k.long(0))));
+    k.store(units, cap, k.to(K.F32, k.add(unit, own)));
+    k.end();
+    const u = k.repeat(th, own, k.long(256));
+    k.store(units, k.add(unit, u), k.to(K.F32, t));
+    k.next();
+    const seen = k.variable(k.to(K.I64, offsets[0]));
+    const r4 = k.repeat(s.lo, s.hi, k.long(4));
+    const picks = k.load4(member, k.add(s.own, r4), k.truth(true));
+    for (const q of range(0, 4)) {
+        const r2 = k.add(r4, k.long(q)); const pick = k.to(K.I64, k.lane(picks, q));
+        k.when(k.both(k.gt(pick, k.long(0)), k.lt(r2, n)));
+        const slot = k.add(k.mul(unit, k.long(rows)), k.get(seen));
+        k.store(table, k.mul(k.add(k.mul(r2, k.long(each)), k.sub(pick, k.long(1))), k.long(2)), k.to(K.F32, slot));
+        k.store(slots, slot, k.to(K.F32, r2));
+        k.set(seen, k.add(k.get(seen), k.long(1)));
+        k.end();
+    }
+    k.next();
+    return k;
+}
+/** Thread i of `total` (4 floats, or 8 when `bf16`): row r of o is the sum over its `each` entries of table (row of x,
+ * weight) of the weight times that row of x (rows of dim). */
+function combineKernel(
+    dim: i64, each: i64, pdl: bool = false, bf16: bool = false, hasBias: bool = false, ur: i64 = 1, add: bool = false
+): Kernel {
+    let k = K.kernel("combine", 256);
+    const o = k.buffer("o", K.E_F32); const x = k.buffer("x", bf16 ? K.E_BF16 : K.E_F32); const table = k.buffer("table", K.E_F32);
+    const bias = hasBias ? k.buffer("bias", K.E_F32) : -1;
+    const units = hasBias ? k.buffer("units", K.E_F32) : -1;
+    const total = k.scalar("total");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    if (pdl) { k.awaitGrid(); }
+    k.when(k.lt(i, total));
+    const width: i64 = bf16 ? 8 : 4;
+    const per = dim / width;
+    const r = k.udiv(i, k.long(per)); const c = k.mul(k.urem(i, k.long(per)), k.long(width));
+    let sums: Vec<i64> = [];
+    for (const j of range(0, width)) { sums.push(k.float(0.0)); }
+    for (const j of range(0, each)) {
+        const at = k.mul(k.add(k.mul(r, k.long(each)), k.long(j)), k.long(2));
+        const row = loadI64(k, table, at); const wv = k.load(table, k.add(at, k.long(1)));
+        const ok = k.ge(row, k.long(0));
+        const rowPos = k.max(row, k.long(0));
+        const xv = k.load4(x, k.add(k.mul(rowPos, k.long(dim)), c), ok);
+        if (bf16 && hasBias) {
+            const ex = k.to(K.I64, k.load(units, k.udiv(rowPos, k.long(ur))));
+            const okB = k.both(ok, k.ge(ex, k.long(0)));
+            const bAt = k.add(k.mul(k.max(ex, k.long(0)), k.long(dim)), c);
+            const bv0 = k.load4(bias, bAt, okB);
+            const bv1 = k.load4(bias, k.add(bAt, k.long(4)), okB);
+            for (const q of range(0, 4)) {
+                const w = k.lane(xv, q);
+                const bLo = q < 2 ? k.lane(bv0, 2 * q) : k.lane(bv1, 2 * (q - 2));
+                const bHi = q < 2 ? k.lane(bv0, 2 * q + 1) : k.lane(bv1, 2 * (q - 2) + 1);
+                sums[2 * q] = k.fma(k.add(k.bits(K.F32, k.shl(w, k.int(16))), bLo), wv, sums[2 * q]);
+                sums[2 * q + 1] = k.fma(k.add(k.bits(K.F32, k.and(w, k.int(-65536))), bHi), wv, sums[2 * q + 1]);
+            }
+        } else if (bf16) {
+            for (const q of range(0, 4)) {
+                const w = k.lane(xv, q);
+                sums[2 * q] = k.fma(k.bits(K.F32, k.shl(w, k.int(16))), wv, sums[2 * q]);
+                sums[2 * q + 1] = k.fma(k.bits(K.F32, k.and(w, k.int(-65536))), wv, sums[2 * q + 1]);
+            }
+        } else if (hasBias) {
+            const ex = k.to(K.I64, k.load(units, k.udiv(rowPos, k.long(ur))));
+            const okB = k.both(ok, k.ge(ex, k.long(0)));
+            const bv = k.load4(bias, k.add(k.mul(k.max(ex, k.long(0)), k.long(dim)), c), okB);
+            for (const q of range(0, 4)) { sums[q] = k.fma(k.add(k.lane(xv, q), k.lane(bv, q)), wv, sums[q]); }
+        } else {
+            for (const q of range(0, 4)) { sums[q] = k.fma(k.lane(xv, q), wv, sums[q]); }
+        }
+    }
+    const to = k.add(k.mul(r, k.long(dim)), c);
+    if (add) {
+        if (width === 4) {
+            const prev = k.load4(o, to, k.truth(true));
+            for (const j of range(0, 4)) { sums[j] = k.add(k.lane(prev, j), sums[j]); }
+        } else {
+            const prev0 = k.load4(o, to, k.truth(true));
+            const prev1 = k.load4(o, k.add(to, k.long(4)), k.truth(true));
+            for (const j of range(0, 4)) {
+                sums[j] = k.add(k.lane(prev0, j), sums[j]);
+                sums[j + 4] = k.add(k.lane(prev1, j), sums[j + 4]);
+            }
+        }
+    }
+    for (let j: i64 = 0; j < width; j += 2) {
+        k.store2(o, k.add(to, k.long(j)), sums[j], sums[j + 1]);
+    }
+    k.end();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+// ---- Small-batch (n = 1..8) fused K-split router + warp route/units + W4A16 MoE down-combine -----------------------
+/** Multi-CTA K-split 8-bit codebook router GEMV (136 CTAs x 4 warps for 272x2048 instead of 17 CTAs -> 8x SM saturation). */
+function routerSplitKernel(rn: i64, kk: i64, splits: i64, rows: i64, pdl: bool): Kernel {
+    assert(rn % 16 === 0 && kk % (splits * 256) === 0 && rows <= 8);
+    const chunks = kk / 64; const groups = kk / GROUP; const perSplit = chunks / splits;
+    let k = K.kernel("router8", 128);
+    const out = k.buffer("out", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_F16);
+    const book = k.buffer("book", K.E_F32);
+    const values = k.workgroup(K.E_F32, 256);
+    const parts = k.workgroup(K.E_F32, 4 * 16 * rows);
+    const gid = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    k.sstore(values, t, k.load(book, t));
+    k.sstore(values, k.add(t, k.long(128)), k.load(book, k.add(t, k.long(128))));
+    k.barrier();
+    const rb = k.udiv(gid, k.long(splits)); const sp = k.urem(gid, k.long(splits));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, 2 * rows)) { acc.push(k.variable(k.float(0.0))); }
+    const c0 = k.mul(sp, k.long(perSplit));
+    const c = k.repeat(k.add(c0, warp), k.add(c0, k.long(perSplit)), k.long(4));
+    const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(8));
+    const v0 = k.load4(codes, base, k.truth(true));
+    const v1 = k.load4(codes, k.add(base, k.long(4)), k.truth(true));
+    const words = [
+        k.lane(v0, 0), k.lane(v0, 1), k.lane(v0, 2), k.lane(v0, 3),
+        k.lane(v1, 0), k.lane(v1, 1), k.lane(v1, 2), k.lane(v1, 3)
+    ];
+    const sAt = k.mul(k.add(k.mul(rb, k.long(groups)), k.ushr(c, k.long(1))), k.long(16));
+    const s0 = k.load(scales, k.add(sAt, g)); const s1 = k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+    let sums: Vec<i64> = [];
+    for (const _ of range(0, 2 * rows)) { sums.push(k.float(0.0)); }
+    const col = k.add(k.mul(c, k.long(64)), k.mul(q, k.long(4)));
+    for (const tile of range(0, 4)) {
+        let xs: Vec<i64> = [];
+        for (const m of range(0, rows)) {
+            xs.push(k.load4(x, k.add(k.long(m * kk + 16 * tile), col), k.truth(true)));
+        }
+        for (const j of range(0, 8)) {
+            const wv = k.sload(values, k.to(K.I64, codeOf(k, words, 8 * tile + j, 8)));
+            const h = (j >> 1) & 1; const ci = (j & 1) + 2 * (j >> 2);
+            for (const m of range(0, rows)) { sums[2 * m + h] = k.fma(wv, k.lane(xs[m], ci), sums[2 * m + h]); }
+        }
+    }
+    for (const m of range(0, rows)) {
+        k.set(acc[2 * m], k.fma(sums[2 * m], s0, k.get(acc[2 * m])));
+        k.set(acc[2 * m + 1], k.fma(sums[2 * m + 1], s1, k.get(acc[2 * m + 1])));
+    }
+    k.next();
+    storeGemvSplit(k, acc, parts, out, -1, rb, sp, t, warp, g, q, rows, rn);
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** O(1) shared-atomic histogram + warp-scan prefix sum + scatter for packing routed picks into `ur`-row MoE units. */
+function routePackUnits(
+    k: mut Kernel, experts: i64, topK: i64, ur: i64, shared: bool,
+    outA: i64, outB: i64, outW: i64, n: i64, cap: i64,
+    pExp: i64, pRow: i64, pWt: i64, shWt: i64, wSum: i64, t: i64, warp: i64, lane: i64
+): void {
+    const passes = (experts + 255) / 256;
+    // Every pass initializes and publishes all 256 lanes, including the last partial group.
+    const slotsEx = passes * 256;
+    const sCnt = k.workgroup(K.E_I32, slotsEx);
+    const sOff = k.workgroup(K.E_I32, slotsEx);
+    const pPos = k.workgroup(K.E_I32, 128);
+    for (const p of range(0, passes)) {
+        k.sstore(sCnt, k.add(t, k.long(256 * p)), k.int(0));
+    }
+    const before = shared ? k.udiv(k.add(n, k.long(ur - 1)), k.long(ur)) : k.long(0);
+    const fill = k.repeat(t, k.mul(cap, k.long(ur)), k.long(256));
+    k.store(outB, fill, k.select(k.lt(fill, n), k.to(K.F32, fill), k.float(-1.0)));
+    k.when(k.lt(fill, cap));
+    k.store(outA, fill, k.select(k.lt(fill, before), k.float(f64(experts)), k.float(-1.0)));
+    k.end();
+    k.next();
+    k.barrier();
+    if (shared) {
+        k.when(k.lt(t, n));
+        k.store(outW, t, k.sload(shWt, t));
+        k.end();
+    }
+    const total = k.mul(n, k.long(topK));
+    k.when(k.lt(t, total));
+    const exId = k.to(K.I64, k.sload(pExp, t));
+    const pos = k.satomicAdd(sCnt, exId, k.int(1));
+    k.sstore(pPos, t, pos);
+    k.end();
+    k.barrier();
+    let passBase = before;
+    for (const p of range(0, passes)) {
+        const exAt = k.add(t, k.long(256 * p));
+        const cnt = k.select(k.lt(exAt, k.long(experts)), k.sload(sCnt, exAt), k.int(0));
+        const myUnits = k.udiv(k.add(k.to(K.I64, cnt), k.long(ur - 1)), k.long(ur));
+        const myU32 = k.to(K.I32, myUnits);
+        const offsets = k.scan256(myU32, warp, lane, wSum);
+        const b0 = k.add(passBase, k.to(K.I64, offsets[0]));
+        k.sstore(sOff, exAt, k.to(K.I32, k.mul(b0, k.long(ur))));
+        k.when(k.gt(cnt, k.int(0)));
+        const uk = k.repeat(k.long(0), myUnits, k.long(1));
+        k.store(outA, k.add(b0, uk), k.to(K.F32, exAt));
+        k.next();
+        k.end();
+        passBase = k.add(passBase, k.to(K.I64, offsets[1]));
+        if (p + 1 < passes) { k.barrier(); }
+    }
+    k.when(k.eq(t, k.long(0)));
+    k.store(outA, cap, k.to(K.F32, passBase));
+    k.end();
+    k.barrier();
+    k.when(k.lt(t, total));
+    const ex = k.to(K.I64, k.sload(pExp, t));
+    const slot = k.to(K.I64, k.add(k.sload(sOff, ex), k.sload(pPos, t)));
+    k.store(outB, slot, k.to(K.F32, k.sload(pRow, t)));
+    k.store(outW, slot, k.sload(pWt, t));
+    k.end();
+}
+/** Single-CTA fused K-split reduction + barrier-free warp top-K routing + F_O zeroing + (when ur > 1) O(1) unit/slot/weight
+ * packing for n <= 8: replaces route + smallunits + F_O zero with one launch and zero routing CTA barriers. */
+function routeUnitsKernel(
+    experts: i64, topK: i64, rn: i64, splits: i64, ur: i64, dim: i64, shared: bool, gatedShared: bool, pdl: bool,
+    countHits: bool = false, zeroFo: bool = true
+): Kernel {
+    assert(experts <= 512 && experts % 32 === 0 && topK <= 16 && (ur === 1 || ur === 4 || ur === 8));
+    const each = topK + (shared ? 1 : 0);
+    const perLane = experts / 32;
+    let k = K.kernel("route_units", 256);
+    const fo = zeroFo ? k.buffer("fo", K.E_F32) : -1;
+    const outA = k.buffer("outA", K.E_F32); // ur === 1: picks (F_GMAP), ur > 1: units (F_UNITS)
+    const outB = k.buffer("outB", K.E_F32); // ur === 1: table (F_TABLE), ur > 1: slots
+    const outW = ur > 1 ? k.buffer("outW", K.E_F32) : -1;
+    const logits = k.buffer("logits", K.E_F32);
+    const hits = countHits ? k.buffer("hits", K.E_F32) : -1;
+    const n = k.scalar("n");
+    const cap = ur > 1 ? k.scalar("cap") : -1;
+    const pExp = ur > 1 ? k.workgroup(K.E_I32, 128) : -1;
+    const pRow = ur > 1 ? k.workgroup(K.E_I32, 128) : -1;
+    const pWt = ur > 1 ? k.workgroup(K.E_F32, 128) : -1;
+    const shWt = ur > 1 && shared ? k.workgroup(K.E_F32, 8) : -1;
+    const wSum = ur > 1 ? k.workgroup(K.E_I32, 8) : -1;
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    if (pdl) { k.awaitGrid(); }
+    if (zeroFo) {
+        // Zero F_O (n * dim floats) in parallel across all 256 threads via 8-byte stores.
+        const zPairs = k.mul(n, k.long(dim / 2));
+        const zi = k.repeat(t, zPairs, k.long(256));
+        k.store2(fo, k.mul(zi, k.long(2)), k.float(0.0), k.float(0.0));
+        k.next();
+    }
+    k.when(k.lt(warp, n));
+    const splitStride = k.mul(n, k.long(rn));
+    const rowOff = k.mul(warp, k.long(rn));
+    let vs: Vec<i64> = [];
+    for (const p of range(0, perLane)) {
+        const exId = k.add(lane, k.long(32 * p));
+        let sum = k.float(0.0);
+        for (const sp of range(0, splits)) {
+            sum = k.add(sum, k.load(logits, k.add(k.mul(k.long(sp), splitStride), k.add(rowOff, exId))));
+        }
+        vs.push(k.variable(sum));
+    }
+    let winIdx: Vec<i64> = []; let winVal: Vec<i64> = [];
+    const lane32 = k.to(K.I32, lane);
+    for (const _ of range(0, topK)) {
+        let bv = k.get(vs[0]); let bi = lane32;
+        for (const p of range(1, perLane)) {
+            const vp = k.get(vs[p]); const ip = k.add(lane32, k.int(32 * p));
+            const better = k.gt(vp, bv);
+            bv = k.select(better, vp, bv); bi = k.select(better, ip, bi);
+        }
+        for (const m of [16, 8, 4, 2, 1]) {
+            const ov = k.shuffleXor(bv, m); const oi = k.shuffleXor(bi, m);
+            const take = k.or(k.gt(ov, bv), k.both(k.eq(ov, bv), k.lt(oi, bi)));
+            bv = k.select(take, ov, bv); bi = k.select(take, oi, bi);
+        }
+        winIdx.push(bi); winVal.push(bv);
+        for (const p of range(0, perLane)) {
+            k.set(vs[p], k.select(k.eq(k.add(lane32, k.int(32 * p)), bi), k.float(-1.0e30), k.get(vs[p])));
+        }
+    }
+    const top = winVal[0];
+    let exps: Vec<i64> = []; let sumExp = k.float(0.0);
+    for (const j of range(0, topK)) {
+        const ev = k.exp(k.sub(winVal[j], top));
+        exps.push(ev); sumExp = k.add(sumExp, ev);
+    }
+    k.when(k.eq(lane, k.long(0)));
+    const w32 = k.to(K.I32, warp);
+    for (const j of range(0, topK)) {
+        const wt = k.div(exps[j], sumExp);
+        if (countHits) {
+            k.atomicAdd(hits, k.to(K.I64, winIdx[j]), k.float(1.0));
+        }
+        if (ur === 1) {
+            const entry = k.add(k.mul(warp, k.long(each)), k.long(j));
+            k.store(outA, entry, k.to(K.F32, winIdx[j]));
+            k.store(outB, k.mul(entry, k.long(2)), k.to(K.F32, entry));
+            k.store(outB, k.add(k.mul(entry, k.long(2)), k.long(1)), wt);
+        } else {
+            const pAt = k.add(k.mul(warp, k.long(topK)), k.long(j));
+            k.sstore(pExp, pAt, winIdx[j]); k.sstore(pRow, pAt, w32); k.sstore(pWt, pAt, wt);
+        }
+    }
+    if (shared) {
+        let shSum = k.float(0.0);
+        if (gatedShared) {
+            for (const sp of range(0, splits)) {
+                shSum = k.add(shSum, k.load(logits, k.add(k.mul(k.long(sp), splitStride), k.add(rowOff, k.long(experts)))));
+            }
+        }
+        const sw = gatedShared ? k.sigmoid(shSum) : k.float(1.0);
+        if (ur === 1) {
+            const shEntry = k.add(k.mul(warp, k.long(each)), k.long(topK));
+            k.store(outA, shEntry, k.float(f64(experts)));
+            k.store(outB, k.mul(shEntry, k.long(2)), k.to(K.F32, shEntry));
+            k.store(outB, k.add(k.mul(shEntry, k.long(2)), k.long(1)), sw);
+        } else {
+            k.sstore(shWt, warp, sw);
+        }
+    }
+    k.end();
+    k.end();
+    if (ur > 1) {
+        routePackUnits(k, experts, topK, ur, shared, outA, outB, outW, n, cap, pExp, pRow, pWt, shWt, wSum, t, warp, lane);
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Fast small-batch (n = 1..8) MoE path: K-split router + fused warp route/units + fused up+SiLU + fused down+combine
+ * across CUDA and HIP wave32 GPUs (both resident and tiered MoE). */
+function tryLaunchSmallExperts(
+    e: Engine, g: Gpu, layer: Layer, l: i64, n: i64, ur: i64, cap: i64, device: bool, pdl: bool
+): bool {
+    const m = e.model; const a = m.arch; const f = e.flash;
+    const ex = a.experts; const each = expertEntries(a);
+    const router = m.device[layer.router]; const up = m.device[layer.up]; const down = m.device[layer.down];
+    const upBlocks = 2 * a.ffn / 16; const downBlocks = a.dim / 16;
+    const ok = device && !a.filed && e.plan.waveWidth === 32 && e.plan.atomics && a.plain
+        && a.loop === undefined && a.act === SILU && !e.exact && up.format === NV4 && down.format === NV4
+        && n >= 1 && n <= 8 && (ur === 1 || ur === 4 || ur === 8) && ex <= 512 && ex % 32 === 0 && a.topK <= 16 && a.normTopK
+        && upBlocks % 2 === 0 && a.dim % 2 === 0;
+    if (!ok) { return false; }
+    const rn = router.n; const shared = a.sharedExperts > 0; const gatedShared = a.sharedGated();
+    const tiered = up.tier !== undefined || down.tier !== undefined;
+    const canDownComb = ur === 1 && !tiered && n <= 4 && down.k % 64 === 0;
+    // On resident wave32 HIP, retain router order for multi-row projection.
+    // Atomic addition can flip close logits when experts finish in a different order.
+    if (!tiered && e.plan.backend === "hip" && !canDownComb) { return false; }
+    const countHits = tiered && l < m.layers.length && m.tierHost !== undefined;
+    const splitRouter = router.format === 8 && isCodebook(router.format)
+        && !router.turned && !adapted(e, router) && rn % 16 === 0 && rn <= 512
+        && router.k % 2048 === 0 && e.rows >= 8 * n;
+    const routerSplits: i64 = splitRouter ? 8 : 1;
+    if (splitRouter) {
+        const rk = g.compile(`llm router${routerSplits} ${rn} ${router.k} ${n}${pdl ? " pdl" : ""}`, (): Kernel => {
+            return routerSplitKernel(rn, router.k, routerSplits, n, pdl);
+        });
+        g.launch(rk, (rn / 16) * routerSplits, 128, [
+            f.bufs[F_R].address(), e.device.work[W_Y].address(),
+            router.codes.address(), router.scales.address(), router.book.address()
+        ]);
+    } else {
+        linear(e, g, router, e.device.work[W_Y].address(), f.bufs[F_R].address(), n, false);
+    }
+    const splits = routerSplits;
+    const halfGm = e.plan.fp4TensorCore || (e.plan.mmaPack && !canDownComb);
+    const zeroFo = !(canDownComb && !halfGm);
+    const slotsAt = addressAt(f.bufs[F_UNITS], cap + 1);
+    const weightsAt = addressAt(f.bufs[F_UNITS], cap + 1 + cap * ur);
+    const ru = g.compile(
+        `llm route_units ${ex} ${a.topK} ${rn} ${splits} ${ur} ${a.dim} ${shared} ${gatedShared}${pdl ? " pdl" : ""}${countHits ? " hits" : ""}${zeroFo ? "" : " noz"}`,
+        (): Kernel => routeUnitsKernel(ex, a.topK, rn, splits, ur, a.dim, shared, gatedShared, pdl, countHits, zeroFo)
+    );
+    let ruArgs: Vec<u64> = [];
+    if (zeroFo) { ruArgs.push(f.bufs[F_O].address()); }
+    if (ur === 1) {
+        ruArgs.push(f.bufs[F_GMAP].address()); ruArgs.push(f.bufs[F_TABLE].address()); ruArgs.push(f.bufs[F_R].address());
+    } else {
+        ruArgs.push(f.bufs[F_UNITS].address()); ruArgs.push(slotsAt); ruArgs.push(weightsAt); ruArgs.push(f.bufs[F_R].address());
+    }
+    if (countHits) { ruArgs.push(addressAt(Memory.load(m.tierHost!).hits, l * (ex + a.sharedExperts))); }
+    ruArgs.push(u64(n));
+    if (ur > 1) { ruArgs.push(u64(cap)); }
+    g.launch(ru, 1, 256, ruArgs)!;
+    const unitsAt = ur > 1 ? f.bufs[F_UNITS].address() : f.bufs[F_GMAP].address();
+    gemvUpSilu(
+        g, up, e.device.work[W_Y].address(), f.bufs[F_GM].address(), ur, unitsAt, cap, ur > 1 ? 1 : each,
+        upBlocks / 2, ur > 1 ? slotsAt : 0u, halfGm
+    );
+    if (canDownComb && !halfGm) {
+        gemvDownCombine(
+            g, down, f.bufs[F_GM].address(), f.bufs[F_O].address(), n, each, downBlocks, unitsAt,
+            f.bufs[F_TABLE].address(), e.device.work[W_SCRATCH].address()
+        );
+    } else {
+        gemv(
+            g, down, [down], f.bufs[F_GM].address(), f.bufs[F_O].address(), ur, false, e.device.work[W_SCRATCH].address(),
+            unitsAt, cap * downBlocks, 0, 1, downBlocks, 0u, false, halfGm, ur > 1 ? slotsAt : 0u,
+            ur > 1 ? weightsAt : f.bufs[F_TABLE].address(), each
+        );
+    }
+    return true;
+}
+/** Appends swap ops for one tiered linear (`up` or `down`) exchanging VRAM slot `vSlot` with pinned slot `pSlot`. */
+function pushTierSwap(ops: mut Vec<G.SwapSlice>, w: DeviceLinear, vSlot: i64, pSlot: i64): void {
+    const tr = w.tier!;
+    ops.push({ dev: w.codes, devAt: vSlot * tr.codesPer, pin: tr.pinCodes, pinAt: pSlot * tr.codesPer, size: tr.codesPer });
+    if (tr.scalesPer > 0) {
+        ops.push({ dev: w.scales, devAt: vSlot * tr.scalesPer, pin: tr.pinScales, pinAt: pSlot * tr.scalesPer, size: tr.scalesPer });
+    }
+    if (tr.bookPer > 0) {
+        ops.push({ dev: w.book, devAt: vSlot * tr.bookPer, pin: tr.pinBook, pinAt: pSlot * tr.bookPer, size: tr.bookPer });
+    }
+}
+/** Resets LFU scores after synthetic server warm-up while preserving already-promoted VRAM residency. */
+export function resetTierScores(e: mut Engine, g: Gpu): void {
+    e.flash.hits = 0; e.flash.misses = 0; e.flash.swaps = 0; e.flash.readNs = 0; e.flash.readBytes = 0;
+    e.flash.promptHits = 0; e.flash.promptMisses = 0; e.flash.promptBytes = 0; e.flash.promptNs = 0;
+    e.flash.predicted = 0; e.flash.useful = 0;
+    const thCell = e.model.tierHost;
+    if (thCell === undefined) { return; }
+    let th = Memory.take(thCell!);
+    try {
+        g.zero(th.hits, 0, th.hits.count);
+        for (const l of range(0, th.scores.length)) {
+            for (const x of range(0, th.experts)) { th.scores[l][x] = 0.0; }
+        }
+        if (th.diskAlignment > 0) { loadHeat(e.model.folder, th.scores, e.model.arch.experts); }
+        th.steps = 0;
+    } finally {
+        Memory.store(thCell!, th);
+    }
+}
+/** Warm at most one decode set per layer. Leave the rest to actual requests.
+ * Use the same placement and read transaction as demand loads. */
+export function primeExperts(e: mut Engine, g: Gpu): void throws string {
+    const m = e.model; const a = m.arch;
+    if (!isDiskTier(m) || m.firstLayer !== 0 || m.ep > 1) { return; }
+    for (const l of range(0, m.layers.length)) {
+        const layer = m.layers[l];
+        if (layer.up < 0 || layer.down < 0 || m.device[layer.up].tier === undefined || m.device[layer.down].tier === undefined) { continue; }
+        const th = Memory.load(m.tierHost!);
+        const scores = th.scores[l]; const slots = th.slotOf[l];
+        let ranked: Vec<i64> = [];
+        for (const x of range(0, a.experts)) {
+            if (scores[x] >= 1.0 && slots[x] < 0) { ranked.push(x); }
+        }
+        if (ranked.length === 0) { continue; }
+        ranked.sort((x, y) => scores[x] === scores[y] ? x < y : scores[x] > scores[y]);
+        const cap = Math.minI64(a.topK, th.vramOwner[l].length - th.fixed);
+        if (cap <= 0) { continue; }
+        let reads: Vec<G.FileRead> = [];
+        stageDiskWave(e, g, l, m.device[layer.up], m.device[layer.down], a.dim,
+            ranked.slice(0, Math.minI64(cap, ranked.length)), false, [], reads);
+        if (reads.length > 0) { readExperts(e, g, reads); }
+    }
+}
+/** Keep aggregate demand, not the prompt or a route history. A forced stop
+ * can lose at most one reporting interval. Read-only models still run. */
+export function saveHeat(e: Engine): void {
+    const m = e.model;
+    if (!isDiskTier(m) || m.folder === "" || m.firstLayer !== 0 || m.ep > 1) { return; }
+    const th = Memory.load(m.tierHost!);
+    if (th.steps < 32) { return; }
+    let data: bytes = b"";
+    for (const layer of th.scores) {
+        for (const x of range(0, m.arch.experts)) { data.push(u64(Math.min(255.0, 8.0 * layer[x]))); }
+    }
+    try {
+        sys.makeDirectories(`${m.folder}/tune`);
+        sys.replaceSecret(expertHeat(m.folder, th.scores.length, m.arch.experts), data);
+    } catch (why) { sys.printError(`llm: cannot keep expert counts: ${why.message}`); }
+}
+/** Dynamically promotes hot cold-tier MoE experts into VRAM slots between CUDA graph replays using decayed LFU hits. */
+export function promoteTiered(e: mut Engine, g: Gpu): void {
+    const thCell = e.model.tierHost;
+    if (thCell === undefined) { return; }
+    if (Memory.load(thCell!).diskAlignment > 0) {
+        let disk = Memory.take(thCell!);
+        if (!e.flash.prefill) { disk.steps += 1; }
+        const save = !e.flash.prefill && disk.steps % 128 === 0;
+        Memory.store(thCell!, disk);
+        if (save) { saveHeat(e); }
+        return;
+    }
+    if (g.profiling()) { return; }
+    let th = Memory.take(thCell!);
+    let clearDraftPace = false;
+    try {
+        th.steps += 1;
+        const m = e.model; const layers = m.layers.length; const experts = th.experts;
+        const residency = f64(th.vramCount) / f64(Math.maxI64(1, experts));
+        const dynSlots = th.vramCount - th.fixed;
+        const oneWay = th.pinCount === th.experts;
+        const stepMod = oneWay && th.steps > 8 && th.steps % 2 === 0 ? th.steps * 2 : th.steps;
+        const prePol = tieredLfuPolicy(residency, dynSlots, layers, stepMod, 0.0);
+        clearDraftPace = prePol.resetDraftPace;
+        if (prePol.skip) { return; }
+        const raw = g.download(th.hits);
+        g.zero(th.hits, 0, th.hits.count);
+        let vramHits = 0.0; let totalHits = 0.0;
+        let layerMiss: Vec<f64> = new Array(layers).fill(0.0);
+        for (const l of range(0, layers)) {
+            const base = l * experts;
+            for (const x of range(0, experts)) {
+                const h = f64(raw[base + x]);
+                if (h > 0.0) {
+                    totalHits += h;
+                    if (th.slotOf[l][x] >= 0) { vramHits += h; } else { layerMiss[l] += h; }
+                }
+                // Recency-boosted EWMA: surging cold experts (new topic/coding shift) overtake stale residents rapidly.
+                const boost = h > 0.0 && th.slotOf[l][x] < 0 ? 1.35 : 1.0;
+                th.scores[l][x] = th.scores[l][x] * prePol.decay + h * boost;
+            }
+        }
+        const hitRate = totalHits > 0.0 ? vramHits / totalHits : 1.0;
+        e.flash.hits += i64(vramHits);
+        e.flash.misses += i64(totalHits - vramHits);
+        if (Profile.recording()) { Profile.counter("llm moe tier hit pct", i64(hitRate * 100.0)); }
+        // On 1-way H2D mirrors, skip swapping during warm bulk prefill chunks (>=72% hit); otherwise allow one fast
+        // async post-prefill warm batch (<=64 swaps, zero settle) so decode token 1 starts warm.
+        // During decode, stream fast async 1-way batches (<=64 swaps, zero settle) whenever hitRate < 0.85.
+        const bulkPrefill = totalHits >= f64(layers * experts) * 8.0;
+        if (oneWay && bulkPrefill && hitRate >= 0.72) { return; }
+        if (!oneWay && th.steps > 12 && hitRate >= 0.72) { return; }
+        const oneWayWarm = oneWay && !bulkPrefill && hitRate < 0.85 && th.steps > 8;
+        if (oneWay && !bulkPrefill && !oneWayWarm && hitRate >= 0.85 && th.steps > 8 && th.steps % 4 !== 0) { return; }
+        const pol = tieredLfuPolicy(residency, dynSlots, layers, stepMod, oneWay ? Math.max(0.0, hitRate - 0.16) : hitRate, !oneWay);
+        if (pol.skip && !oneWayWarm && !(oneWay && bulkPrefill)) { return; }
+        const perLayer = bulkPrefill ? 2 : oneWayWarm && !pol.burst ? (hitRate < 0.75 ? 6 : 3) : oneWay && !pol.burst ? 2 : pol.perLayer;
+        const maxSwaps = bulkPrefill ? 64 : oneWayWarm && !pol.burst ? (hitRate < 0.75 ? 64 : 32) : oneWay && !pol.burst ? 16 : pol.maxSwaps;
+        const ratio = bulkPrefill ? 1.15 : oneWayWarm && !pol.burst ? (hitRate < 0.75 ? 1.05 : 1.12) : oneWay && !pol.burst ? 1.25 : pol.ratio;
+        // Prioritize layers with the highest cold-miss pressure (and their immediate successor L+1) within the swap budget.
+        let layerOrder: Vec<i64> = [];
+        for (const li of range(0, layers)) { layerOrder.push(li); }
+        layerOrder.sort((aIdx, bIdx) => {
+            const pa = layerMiss[aIdx] + (aIdx > 0 ? 0.25 * layerMiss[aIdx - 1] : 0.0);
+            const pb = layerMiss[bIdx] + (bIdx > 0 ? 0.25 * layerMiss[bIdx - 1] : 0.0);
+            return pa > pb || (pa === pb && aIdx < bIdx);
+        });
+        let ops: Vec<G.SwapSlice> = [];
+        let dirty: Vec<i64> = [];
+        let totalSwaps: i64 = 0;
+        for (const l of layerOrder) {
+            if (totalSwaps >= maxSwaps) { break; }
+            const layer = m.layers[l];
+            if (layer.up < 0 || layer.down < 0) { continue; }
+            const up = m.device[layer.up]; const down = m.device[layer.down];
+            if (up.tier === undefined || down.tier === undefined) { continue; }
+            let touched: Vec<bool> = new Array(experts).fill(false);
+            let layerSwaps: i64 = 0;
+            while (layerSwaps < perLayer && totalSwaps < maxSwaps) {
+                let bestCold: i64 = -1; let bestColdScore = 0.0;
+                for (const x of range(0, experts)) {
+                    if (!touched[x] && th.slotOf[l][x] < 0 && th.scores[l][x] > bestColdScore) {
+                        bestColdScore = th.scores[l][x]; bestCold = x;
+                    }
+                }
+                if (bestCold < 0) { break; }
+                let worstSlot: i64 = -1; let worstScore = 1.0e30;
+                for (const s of range(th.fixed, th.vramOwner[l].length)) {
+                    const owner = th.vramOwner[l][s];
+                    if (!touched[owner] && th.scores[l][owner] < worstScore) { worstScore = th.scores[l][owner]; worstSlot = s; }
+                }
+                if (worstSlot < 0 || bestColdScore <= worstScore * ratio) { break; }
+                const evict = th.vramOwner[l][worstSlot];
+                const pinSlot = oneWay ? bestCold : -1 - th.slotOf[l][bestCold];
+                pushTierSwap(ops, up, worstSlot, pinSlot);
+                pushTierSwap(ops, down, worstSlot, pinSlot);
+                th.slotOf[l][bestCold] = worstSlot;
+                th.slotOf[l][evict] = oneWay ? -1 - evict : -1 - pinSlot;
+                th.vramOwner[l][worstSlot] = bestCold;
+                touched[bestCold] = true; touched[evict] = true;
+                layerSwaps += 1; totalSwaps += 1;
+            }
+            if (layerSwaps > 0) { dirty.push(l); }
+        }
+        if (ops.length > 0) {
+            const swapSpan = Profile.begin("llm moe tier swap");
+            try {
+                if (oneWay) { g.copyPinnedBatch(ops); } else { g.swapPinnedBatch(ops, th.swapHost!); }
+                // Normal 1-way H2D batches (<=64 swaps) stream asynchronously into the next step; settle only on 2-way
+                // swaps or large post-prefill bursts so HTTP /health stays responsive.
+                if (!oneWay || totalSwaps > 64) { g.settle()!; }
+                for (const l of dirty) {
+                    const up = m.device[m.layers[l].up];
+                    let f32s: Vec<f32> = new Array(experts).fill(0.0);
+                    for (const x of range(0, experts)) { f32s[x] = f64(th.slotOf[l][x]); }
+                    g.write(up.tier!.slotOf, f32s);
+                }
+                e.flash.swaps += totalSwaps;
+                if (Profile.recording()) { Profile.counter("llm moe tier swaps", totalSwaps); }
+            } finally { swapSpan.end(); }
+        }
+    } finally {
+        Memory.store(thCell!, th);
+    }
+    if (clearDraftPace) { e.draft.steps.fill(0.0); }
+}

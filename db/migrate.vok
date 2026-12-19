@@ -1,0 +1,564 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Bounded migration commands use the public DAL actor and its transaction owner.
+import {I64_MAX} from "vok/math";
+import * as Json from "vok/json";
+import * as Typed from "@vok/model/typed";
+import * as Tree from "@vok/model/sql/tree";
+import {Connection, Token} from "./access.vok";
+import {Value, compareValues, valueWireSize} from "@vok/model/value";
+import {DbError, dbError, contextual} from "@vok/model/error";
+import {Statement} from "@vok/model/sql/ast";
+import {parse} from "@vok/model/sql/parse";
+import {chargedBatch} from "./sql/exec/execenv.vok";
+
+const MIGRATION_COLUMNS = ["id", "step", "last_key", "rows", "state", "digest"];
+
+/** Inputs and outputs start with the complete primary key, in storage order.
+ * The transform is pure. It can run again after an uncommitted batch fails.
+ * insert moves rows to a new table; update fills non-key columns in place. */
+export type Backfill = {
+    source: string;
+    keys: Vec<Typed.Slot>;
+    inputs: Vec<Typed.Slot>;
+    target: string;
+    outputs: Vec<Typed.Slot>;
+    mode: string;
+    transform: (row: Vec<Value>) => Vec<Value> throws DbError effects {fail, alloc};
+};
+/** The schema planner's caller supplies lowered statements. This executor does
+ * not derive a second schema. Only an explicit final contract can remove a column. */
+export type Step = | {
+    kind: "schema";
+    statements: Vec<Statement>;
+} | {
+    kind: "data";
+    backfill: Backfill;
+} | {
+    kind: "contract";
+    statements: Vec<Statement>;
+};
+/** The caller supplies a stable 32-byte digest of the complete plan and transform.
+ * Function values have no stable serialization. Reusing a digest after editing
+ * a transform violates this declaration. */
+export type Migration = {id: string; digest: bytes; steps: Vec<Step>;};
+/** bytes bounds retained source pages and the encoded input, output and progress
+ * values of each batch. The DAL owns SQL/WAL allocation admission separately.
+ * batches=0 runs until completion; a positive value pauses after that many data commits. */
+export type Limits = {rows: i64; bytes: i64; batches: i64;};
+/** Where a migration stands: its step, the last key it moved, the rows so far, its state and its plan's digest. */
+export type Progress = {id: string; step: i64; lastKey: string; rows: i64; state: string; digest: bytes;};
+/** What a run did: the progress it reached, its batches, and whether it paused at Limits.batches. */
+export type Report = {progress: Progress; batches: i64; paused: bool;};
+
+function migrationSlots(): Vec<Typed.Slot> {
+    return [
+        { name: "id", ty: { kind: "text" }, nullable: false },
+        { name: "step", ty: { kind: "int" }, nullable: false },
+        { name: "last_key", ty: { kind: "text" }, nullable: false },
+        { name: "rows", ty: { kind: "int" }, nullable: false },
+        { name: "state", ty: { kind: "text" }, nullable: false },
+        { name: "digest", ty: { kind: "blob" }, nullable: false }
+    ];
+}
+function migrationValues(progress: Progress): Vec<Value> {
+    return [
+        { kind: "text", v: progress.id },
+        { kind: "int", v: progress.step },
+        { kind: "text", v: progress.lastKey },
+        { kind: "int", v: progress.rows },
+        { kind: "text", v: progress.state },
+        { kind: "blob", v: progress.digest }
+    ];
+}
+function migrationQuery(
+    tree: Tree.Select, parameters: Vec<Typed.Slot>, outputs: Vec<Typed.Slot>
+): Tree.Prepared<Vec<Value>, Vec<Value>> {
+    return { tree, parameters, outputs, encode: (values): Vec<Value> throws DbError => {
+        return values;
+    }, decode: (row): Vec<Value> throws DbError => {
+        return row;
+    }, sql: "" };
+}
+/** SELECT COLUMNS FROM TABLE. */
+function columnsOf(table: string, columns: Vec<string>): Tree.Select {
+    let tree = Tree.table(table);
+    for (const name of columns) {
+        tree.items.push({ expr: Tree.columnRef("", name), alias: "", text: "", quoted: false });
+    }
+    return tree;
+}
+function migrationPage(
+    connection: Connection, reader: Token, query: Tree.Prepared<Vec<Value>, Vec<Value>>, limits: Limits
+): Vec<Vec<Value>> throws DbError {
+    let rows: Vec<Vec<Value>> = []; let used: i64 = 0; let done = false;
+    while (!done && rows.length < limits.rows && used < limits.bytes) {
+        const reply = connection.page(reader, limits.rows - rows.length, limits.bytes - used);
+        if (reply.kind === "batch") {
+            const batch = reply.batch;
+            const cost = chargedBatch(batch);
+            if (batch.n < 1 || batch.n > limits.rows - rows.length || cost > limits.bytes - used) {
+                throw dbError({ kind: "protocol" }, "migration page exceeds its credit");
+            }
+            used += cost;
+            const decoded = query.records(batch);
+            for (const row of decoded) { rows.push(row); }
+        } else if (reply.kind === "done") {
+            done = true;
+        } else if (reply.kind === "blocked") {
+            if (rows.length === 0) {
+                throw
+                    dbError({ kind: "limit" }, `migration row needs ${reply.rows} rows and ${reply.bytes} bytes`)
+                ;
+            }
+            done = true;
+        } else if (reply.kind !== "yield") {
+            throw dbError({ kind: "protocol" }, "unexpected migration page reply");
+        }
+    }
+    return rows;
+}
+function migrationRead(
+    connection: Connection, query: Tree.Prepared<Vec<Value>, Vec<Value>>, values: Vec<Value>, limits: Limits
+): Vec<Vec<Value>> throws DbError {
+    const reply = connection.read(query, values);
+    if (reply.kind === "opened") {
+        const reader = reply.reader;
+        // The reader is retired on a failed page too.
+        let rows: Vec<Vec<Value>> = [];
+        try { rows = migrationPage(connection, reader, query, limits); } finally { connection.retire(reader); }
+        return rows;
+    }
+    throw dbError({ kind: "protocol" }, "migration read returned no reader");
+}
+
+/** Missing metadata or an unknown id returns none. Other failures remain errors. */
+export function status(connection: Connection, id: string): Option<Progress> throws DbError {
+    let read = columnsOf("_migrations", MIGRATION_COLUMNS);
+    read.where = [Tree.exprOf("=", [Tree.columnRef("", "id"), Tree.paramRef(1)])];
+    read.limit = [Tree.lit({ kind: "int", v: 1 })];
+    const query = migrationQuery(read, [{ name: "id", ty: { kind: "text" }, nullable: false }], migrationSlots());
+    let records: Vec<Vec<Value>> = [];
+    try {
+        records = migrationRead(connection, query, [{ kind: "text", v: id }], { rows: 1, bytes: 262144, batches: 0 });
+    } catch (error) {
+        if (error.code.kind === "missing") { return undefined; }
+        throw error;
+    }
+    if (records.length === 0) { return undefined; } const row = records[0];
+    const progress: Progress = {
+        id: Typed.textCodec().decode(row[0]),
+        step: Typed.integerCodec().decode(row[1]),
+        lastKey: Typed.textCodec().decode(row[2]),
+        rows: Typed.integerCodec().decode(row[3]),
+        state: Typed.textCodec().decode(row[4]),
+        digest: Typed.bytesCodec().decode(row[5])
+    };
+    if (
+        progress.id !== id
+            || progress.step < 0
+            || progress.rows < 0
+            || progress.digest.length !== 32
+            || (progress.state !== "running" && progress.state !== "done")
+    ) {
+        throw dbError({ kind: "corrupt" }, "invalid migration progress");
+    }
+    return progress;
+}
+function migrationProgress(progress: Progress): Statement throws DbError {
+    const predicate = Tree.equalTo(
+        Tree.field("_migrations", "id", Typed.textCodec()), Tree.constant(Typed.textCodec(), progress.id)
+    );
+    return Tree.update(
+        "_migrations",
+        { names: ["step", "last_key", "rows", "state", "digest"], values: [
+            { kind: "int", v: progress.step },
+            { kind: "text", v: progress.lastKey },
+            { kind: "int", v: progress.rows },
+            { kind: "text", v: progress.state },
+            { kind: "blob", v: progress.digest }
+        ] },
+        predicate
+    );
+}
+function migrationKey(slots: Vec<Typed.Slot>, values: Vec<Value>): string throws DbError {
+    Typed.checkValues(slots, values); let out = b"{";
+    for (const at of range(0, slots.length)) {
+        if (at > 0) { out += b","; }
+        Json.writeString(out, slots[at].name);
+        out += b":";
+        Typed.writeJsonValue(out, values[at]);
+    }
+    out += b"}";
+    return string(out);
+}
+function migrationLastKey(slots: Vec<Typed.Slot>, text: string): Vec<Value> throws DbError {
+    if (text === "") { return []; }
+    const patch = Typed.jsonPatch(slots, text, true);
+    let values: Vec<Value> = [];
+    for (const slot of slots) {
+        for (const at of range(0, patch.names.length)) {
+            if (patch.names[at] === slot.name) { values.push(patch.values[at]); }
+        }
+    }
+    Typed.checkValues(slots, values);
+    return values;
+}
+function migrationKeyOrder(a: Vec<Value>, b: Vec<Value>): i64 {
+    for (const at of range(0, a.length)) {
+        const order = compareValues(a[at], b[at]);
+        if (order !== 0) { return order; }
+    }
+    return 0;
+}
+function migrationSize(values: Vec<Value>, limit: i64): i64 throws DbError {
+    let size: i64 = 0;
+    for (const value of values) {
+        const cost = valueWireSize(value, limit - size);
+        if (cost === undefined) {
+            throw dbError({ kind: "limit" }, "migration values exceed byte credit");
+        }
+        size += cost;
+    }
+    return size;
+}
+function migrationBackfill(backfill: Backfill): bool throws DbError {
+    if (
+        backfill.source === ""
+            || backfill.target === ""
+            || backfill.source === "_migrations"
+            || backfill.target === "_migrations"
+            || backfill.keys.length === 0
+            || backfill.keys.length > 64
+            || backfill.inputs.length < backfill.keys.length
+            || backfill.outputs.length <= backfill.keys.length
+    ) {
+        throw dbError({ kind: "invalid" }, "migration needs a source, target, key and output fields");
+    }
+    if (
+        backfill.mode !== "insert"
+            && backfill.mode !== "update"
+            || backfill.mode === "update"
+            && backfill.source !== backfill.target
+    ) {
+        throw dbError({ kind: "unsupported" }, "backfill supports insert to a new table or update in place");
+    }
+    for (const slots of [backfill.inputs, backfill.outputs]) {
+        for (const at of range(0, slots.length)) {
+            if (slots[at].name === "") { throw dbError({ kind: "invalid" }, "empty migration field"); }
+            for (const before of range(0, at)) {
+                if (slots[at].name === slots[before].name) {
+                    throw dbError({ kind: "invalid" }, "duplicate migration field");
+                }
+            }
+        }
+    }
+    for (const at of range(0, backfill.keys.length)) {
+        const key = backfill.keys[at];
+        if (key.nullable || key.ty.kind === "float" || key.ty.kind === "vector") {
+            throw dbError({ kind: "unsupported" }, "migration keys must be exact non-null scalars");
+        }
+        if (backfill.inputs[at] !== key || backfill.outputs[at] !== key) {
+            throw dbError({ kind: "schema" }, "migration inputs and outputs must start with the complete key");
+        }
+    }
+    return true;
+}
+function migrationValidate(migration: Migration, limits: Limits): bool throws DbError {
+    if (
+        migration.id === ""
+            || migration.id.byteLength > 1024
+            || migration.digest.length !== 32
+            || migration.steps.length > 1024
+            || limits.rows < 1
+            || limits.rows > 1024
+            || limits.bytes < 1
+            || limits.bytes > 262144
+            || limits.batches < 0
+    ) {
+        throw dbError({ kind: "limit" }, "invalid migration identity, digest or limits");
+    }
+    for (const at of range(0, migration.steps.length)) {
+        const matched = migration.steps[at];
+        switch (matched.kind) {
+            case "data": { const backfill = matched.backfill; migrationBackfill(backfill); break; }
+            case "schema": {
+                const statements = matched.statements;
+                for (const command of statements) {
+                    if (
+                        command.op !== "create_table"
+                            && command.op !== "create_index"
+                            && (
+                                command.op !== "alter"
+                                    || (command.action !== "add" && command.action !== "rename_column")
+                            )
+                    ) {
+                        throw dbError(
+                            { kind: "unsupported" }, "schema step must be additive; use an explicit final contract"
+                        );
+                    }
+                    if (command.table === "_migrations") {
+                        throw dbError({ kind: "invalid" }, "migration metadata is reserved");
+                    }
+                } break;
+            }
+            case "contract": {
+                const statements = matched.statements;
+                if (at !== migration.steps.length - 1) {
+                    throw dbError({ kind: "invalid" }, "contract must be the final step");
+                }
+                for (const command of statements) {
+                    if (
+                        command.op !== "alter"
+                            || (command.action !== "drop_column" && command.action !== "rename_column")
+                    ) {
+                        throw dbError(
+                            { kind: "unsupported" }, "final contract supports explicit column drop or rename"
+                        );
+                    }
+                    if (command.table === "_migrations") {
+                        throw dbError({ kind: "invalid" }, "migration metadata is reserved");
+                    }
+                } break;
+            }
+        }
+    } return true;
+}
+function migrationSelect(
+    backfill: Backfill, last: Vec<Value>, rows: i64
+): Tree.Prepared<Vec<Value>, Vec<Value>> throws DbError {
+    let names: Vec<string> = [];
+    for (const slot of backfill.inputs) { names.push(slot.name); }
+    let tree = columnsOf(backfill.source, names);
+    let parameters: Vec<Typed.Slot> = [];
+    if (last.length > 0) {
+        // The keys after LAST: (k1 > $1) OR (k1 = $1 AND k2 > $2) OR ...
+        let after: Option<Tree.Expr> = undefined;
+        for (const at of range(0, backfill.keys.length)) {
+            let term = Tree.exprOf(">", [Tree.columnRef("", backfill.keys[at].name), Tree.paramRef(at + 1)]);
+            for (const before of range(0, at)) {
+                const equal = Tree.exprOf(
+                    "=", [Tree.columnRef("", backfill.keys[before].name), Tree.paramRef(before + 1)]
+                );
+                term = Tree.exprOf("and", [equal, term]);
+            }
+            const was = after;
+            after = was === undefined ? term : Tree.exprOf("or", [was, term]);
+        }
+        tree.where = [after!];
+        parameters = backfill.keys;
+    }
+    for (const slot of backfill.keys) {
+        tree.orderBy.push({ expr: Tree.columnRef("", slot.name), desc: false, nulls: -1 });
+    }
+    tree.limit = [Tree.lit({ kind: "int", v: rows })];
+    return migrationQuery(tree, parameters, backfill.inputs);
+}
+function migrationCommands(backfill: Backfill, rows: Vec<Vec<Value>>): Vec<Statement> throws DbError {
+    if (backfill.mode === "insert") {
+        let names: Vec<string> = [];
+        for (const slot of backfill.outputs) { names.push(slot.name); }
+        return [Tree.insert(backfill.target, names, rows)];
+    }
+    let patches: Vec<Typed.RowPatch> = [];
+    for (const row of rows) {
+        let key: Typed.Patch = { names: [], values: [] };
+        let patch: Typed.Patch = { names: [], values: [] };
+        for (const at of range(0, backfill.outputs.length)) {
+            if (at < backfill.keys.length) {
+                key.names.push(backfill.outputs[at].name);
+                key.values.push(row[at]);
+            } else {
+                patch.names.push(backfill.outputs[at].name);
+                patch.values.push(row[at]);
+            }
+        }
+        patches.push({ key, patch });
+    }
+    return Tree.rowPatchCommands(backfill.target, patches);
+}
+function migrationAtKey(error: DbError, migration: Migration, backfill: Backfill, key: string): DbError {
+    let failure = contextual(
+        error,
+        {
+            stage: "migration",
+            declaration: migration.id,
+            field: backfill.source,
+            expected: "current row",
+            actual: key,
+            capability: "",
+            permission: ""
+        }
+    );
+    failure.message += `; migration ${migration.id} key ${key}`;
+    return failure;
+}
+
+/** Each committed batch and its cursor are one actor write transaction. A fresh
+ * frontier is taken BEFORE progress and source reads. apply fences that frontier
+ * in the actor before it writes. Therefore every accepted transform used the
+ * row's current state at commit. A concurrent commit returns conflict; resume
+ * rereads progress and the failed batch. No stale value or progress is published.
+ *
+ * Guarantee: per-row commit-time conversion, not a continuously maintained
+ * projection. Edits/inserts/deletes behind lastKey are not replayed. Same-table
+ * updates preserve fields outside outputs. Applications must maintain converted
+ * fields on subsequent writes before an explicit contract is safe. General
+ * online catch-up needs durable change delivery acknowledged in the SAME write
+ * as migration progress. Connection.changes currently publishes its checkpoint
+ * separately; it cannot provide that crash guarantee through this boundary.
+ * Transform evaluation can repeat; committed data batches cannot repeat. */
+export function apply(connection: Connection, migration: Migration, limits: Limits): Report throws DbError {
+    migrationValidate(migration, limits);
+    let setup: Vec<Statement> = [];
+    try {
+        setup = parse(
+            "CREATE TABLE IF NOT EXISTS _migrations (id TEXT PRIMARY KEY, step BIGINT NOT NULL, last_key TEXT NOT NULL, rows BIGINT NOT NULL, state TEXT NOT NULL, digest BYTEA NOT NULL)"
+        );
+    } catch (message) {
+        throw dbError({ kind: "syntax" }, message);
+    }
+    connection.write(setup, []);
+    let batches: i64 = 0;
+    while (true) {
+        const basis = connection.frontier();
+        const stored = status(connection, migration.id);
+        let progress: Progress = {
+            id: migration.id, step: 0, lastKey: "", rows: 0, state: "running", digest: migration.digest
+        };
+        if (stored === undefined) {
+            const insert = Tree.insert(
+                "_migrations", MIGRATION_COLUMNS, [migrationValues(progress)]
+            );
+            connection.apply([insert], [], basis, true);
+            continue;
+        }
+        progress = stored;
+        if (progress.digest !== migration.digest) {
+            throw dbError({ kind: "conflict" }, `migration digest differs for ${migration.id}`);
+        }
+        if (
+            progress.step > migration.steps.length
+                || progress.state === "done"
+                && progress.step !== migration.steps.length
+        ) {
+            throw dbError({ kind: "corrupt" }, "migration step differs from plan");
+        }
+        if (progress.state === "done") { return { progress, batches, paused: false }; }
+        if (limits.batches > 0 && batches >= limits.batches) { return { progress, batches, paused: true }; }
+        let commands: Vec<Statement> = [];
+        if (progress.step === migration.steps.length) { progress.state = "done"; }
+        else {
+            const matched2 = migration.steps[progress.step];
+            switch (matched2.kind) {
+                case "schema": {
+                    const statements = matched2.statements;
+                    commands = statements;
+                    progress.step += 1;
+                    progress.lastKey = "";
+                    break;
+                }
+                case "contract": {
+                    const statements = matched2.statements;
+                    commands = statements;
+                    progress.step += 1;
+                    progress.lastKey = "";
+                    break;
+                }
+                case "data": {
+                    const backfill = matched2.backfill;
+                    let editable: Vec<Typed.Slot> = [];
+                    for (const at of range(backfill.keys.length, backfill.inputs.length)) {
+                        editable.push(backfill.inputs[at]);
+                    }
+                    if (editable.length === 0) {
+                        throw dbError({ kind: "invalid" }, "backfill needs at least one source value");
+                    }
+                    connection.proveKey(backfill.source, backfill.keys, editable);
+                    let outputs: Vec<Typed.Slot> = [];
+                    for (const at of range(backfill.keys.length, backfill.outputs.length)) {
+                        outputs.push(backfill.outputs[at]);
+                    }
+                    connection.proveKey(backfill.target, backfill.keys, outputs);
+                    let last = migrationLastKey(backfill.keys, progress.lastKey);
+                    const query = migrationSelect(backfill, last, limits.rows);
+                    const input = migrationRead(connection, query, last, limits);
+                    let used = migrationSize(migrationValues(progress), limits.bytes);
+                    let transformed: Vec<Vec<Value>> = [];
+                    for (const row of input) {
+                        let key: Vec<Value> = [];
+                        for (const at of range(0, backfill.keys.length)) { key.push(row[at]); }
+                        const text = migrationKey(backfill.keys, key);
+                        if (last.length > 0 && migrationKeyOrder(last, key) >= 0) {
+                            throw migrationAtKey(
+                                dbError({ kind: "schema" }, "source key order differs"), migration, backfill, text
+                            );
+                        }
+                        let output: Vec<Value> = [];
+                        try {
+                            output = backfill.transform(row);
+                        } catch (error) {
+                            throw migrationAtKey(error, migration, backfill, text);
+                        }
+                        try {
+                            Typed.checkValues(backfill.outputs, output);
+                        } catch (error) {
+                            throw migrationAtKey(error, migration, backfill, text);
+                        }
+                        for (const at of range(0, key.length)) {
+                            if (key[at] !== output[at]) {
+                                throw migrationAtKey(
+                                    dbError({ kind: "invalid" }, "transform changes the primary key"),
+                                    migration,
+                                    backfill,
+                                    text
+                                );
+                            }
+                        }
+                        let sourceBytes: i64 = 0; let outputBytes: i64 = 0;
+                        try {
+                            sourceBytes = migrationSize(row, limits.bytes);
+                            outputBytes = migrationSize(output, limits.bytes);
+                        } catch (error) {
+                            throw migrationAtKey(error, migration, backfill, text);
+                        }
+                        let candidate = progress;
+                        candidate.lastKey = text;
+                        const metadataBytes = migrationSize(migrationValues(candidate), limits.bytes);
+                        if (
+                            sourceBytes > limits.bytes - used
+                                || outputBytes > limits.bytes - used - sourceBytes
+                                || metadataBytes > limits.bytes - used - sourceBytes - outputBytes
+                        ) {
+                            if (transformed.length === 0) {
+                                throw migrationAtKey(
+                                    dbError({ kind: "limit" }, "transformed row exceeds batch byte credit"),
+                                    migration,
+                                    backfill,
+                                    text
+                                );
+                            }
+                            break;
+                        }
+                        used += sourceBytes + outputBytes;
+                        transformed.push(output);
+                        last = key;
+                        progress.lastKey = text;
+                    }
+                    if (input.length === 0) { progress.step += 1; progress.lastKey = ""; }
+                    else {
+                        if (transformed.length > I64_MAX - progress.rows) {
+                            throw dbError({ kind: "limit" }, "migration row count overflow");
+                        }
+                        commands = migrationCommands(backfill, transformed);
+                        progress.rows += transformed.length;
+                    } break;
+                }
+            }
+        }
+        if (progress.step === migration.steps.length) { progress.state = "done"; }
+        commands.push(migrationProgress(progress)); connection.apply(commands, [], basis, true);
+        if (commands.length > 1 && progress.lastKey !== "") { batches += 1; }
+    }
+}

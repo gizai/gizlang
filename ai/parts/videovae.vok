@@ -1,0 +1,1058 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/videovae: the LTX video VAEs, which LTX-2.5 and FlashHead share: LTX-2's causal decoder (tiled, and
+// its fidelity variant) and encoder, and LTX-Video 0.9's VAE.
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import {Tensor} from "../tensor/core.vok";
+import * as Attention from "../netops/attention.vok";
+import * as Conv from "../netops/conv.vok";
+import * as Resize from "../netops/resize.vok";
+import * as Linears from "../netops/linear.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Memory from "vok/memory";
+import {mt19937} from "vok/random";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Image from "vok/image";
+import * as Weights from "../weights.vok";
+import {storedOn} from "../weights.vok";
+import {normalized, unnormalized} from "./vae.vok";
+import {frequencies, sinusoid} from "../netops/positions.vok";
+
+/** The channels of a video latent. */
+export const LATENT: i64 = 128;
+/** The video frames of one latent frame of the video VAE. */
+export const FRAMES_A_LATENT: i64 = 8;
+/** The pixels of one latent pixel of the video VAE, in height and in width. */
+export const PIXELS_A_LATENT: i64 = 32;
+
+/** The BF16 linear `name` of the checkpoint on `gpu`. */
+export function denseAt(named: Map<string, Stored>, name: string, gpu: Gpu): Linears.Linear throws string {
+    const some: Option<Gpu> = gpu;
+    const w = storedOn(Safetensors.found(named, `${name}.weight`), some, true);
+    let b = TensorCore.zeros([0]);
+    const s = named.get(`${name}.bias`);
+    if (s !== undefined) { b = TensorCore.fromData([1, s.count()], s.read(0, s.count())).on(gpu); }
+    return Linears.linearOf(w, b);
+}
+/** y = W x + b of a row-major W ([outs, x.length]) on the host. */
+export function affine(w: Vec<f32>, b: Vec<f32>, x: Vec<f64>): Vec<f64> {
+    let y: Vec<f64> = [];
+    for (const o of range(0, b.length)) {
+        let sum = f64(b[o]); for (const i of range(0, x.length)) { sum += f64(w[o * x.length + i]) * x[i]; }
+        y.push(sum);
+    }
+    return y;
+}
+
+// ---- The video VAE decoder ---------------------------------------------------------------
+// LTX-2.5's convolutional decoder (ltx-2.5-video-vae-conv-bf16, CausalVideoAutoencoder, decoder not causal): a latent
+// [128, F, H, W], its channels un-normalized, through conv_in, blocks of residual pairs (PixelNorm, SiLU, conv twice,
+// plus the input) and depth-to-space upsamples (a conv to the channels of 2 x 2 x 2, 1 x 2 x 2 or 2 x 1 x 1 cells,
+// spread; one doubling time drops its first frame), PixelNorm, SiLU and conv_out, to patches of 4 x 4 pixels:
+// 8 F - 7 frames of 32 H x 32 W pixels in [-1, 1]. Every conv is 3 x 3 x 3; time repeats the edge frames, space pads
+// zeros. Activations stay BF16, frame first ([frames + 2, c, h, w], one repeated edge frame each side), so frames
+// t - 1 .. t + 1 are one [3 c, h, w] image and a frame's 3D conv is one implicit GEMM (Conv.lazyConv) of the weight in
+// (time, channel, height, width) order.
+
+/** A 3 x 3 x 3 conv: its weight [out, 27 in] BF16 in that order, its bias [out, 1] F32, on the GPU. */
+export type Conv3 = { w: Tensor; b: Tensor; };
+/** A decoder block: residual pairs (convs in pairs) or an upsample (one conv, its cell's time, height and width). A
+ * pair that changes the channels has a shortcut (LTX-Video 0.9's res_x_y): its input's LayerNorm over channels
+ * through a 1 x 1 conv, folded as Shortcut.of says; else none. */
+export type VaeBlock = { convs: Vec<Conv3>; cell: Vec<i64>; shortcut: Vec<Shortcut>; };
+/** A 1 x 1 conv of a LayerNorm (weight g, bias b) over channels, folded: W' = W diag(g) ([o, c] BF16), b' = W b + its
+ * bias, and u, W''s row sums ([o, 1] F32 each), so the output is (W' x - u mean) / deviation + b'. */
+export type Shortcut = { w: Tensor; b: Tensor; u: Tensor; };
+/** The decoder where it runs: conv_in, the blocks, conv_out, and each latent channel's mean and deviation. */
+export type VideoVae = { gpu: Gpu; input: Conv3; blocks: Vec<VaeBlock>; output: Conv3; mean: Vec<f32>; std: Vec<f32>; };
+/** The output's pixels a latent pixel, and the frames a latent frame (but the first). */
+const VAE_PATCH: i64 = 4;
+
+function conv3At(named: Map<string, Stored>, name: string, gpu: Gpu): Conv3 throws string {
+    return conv3Of(named, `${name}.conv`, gpu);
+}
+/** The conv whose weight and bias are `name`.weight and `name`.bias. */
+export function conv3Of(named: Map<string, Stored>, name: string, gpu: Gpu): Conv3 throws string {
+    const some: Option<Gpu> = gpu;
+    const s = Safetensors.found(named, `${name}.weight`);
+    const o = s.shape[0]; const c = s.shape[1];
+    const w = storedOn(s, some, true).reshape(
+        [o, c, 3, 9]
+    ).permute(
+        [0, 2, 1, 3]
+    ).reshape(
+        [o, 27 * c]
+    );
+    const b = Safetensors.found(named, `${name}.bias`);
+    return { w: w, b: TensorCore.fromData([o, 1], b.read(0, o)).on(gpu) };
+}
+/** The video decoder in ComfyUI's file `path` on `gpu`. */
+export function loadVideoVae(path: string, gpu: Gpu): VideoVae throws string {
+    return halfAt(path, gpu, "decoder");
+}
+/** One half of LTX-2.5's video VAE, SIDE "decoder" or "encoder": its config's blocks (the decoder's last first): res_x,
+ * or compress_all, _time or _space (the decoder's upsample, the encoder's downsample, the cell its size). */
+function halfAt(path: string, gpu: Gpu, side: string): VideoVae throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    let kinds: Vec<string> = [];
+    const raw = Safetensors.metadataIn(path).field("config").text();
+    let config: Option<JsonValue> = undefined;
+    try { const got = Json.parse(raw); config = got; } catch (e) { throw `${path}: its config does not read: ${e.message}`; }
+    for (const b of config!.field("vae").field(`${side}_blocks`).list()) { kinds.push(b.list()[0].text()); }
+    if (kinds.length === 0) { throw `${path}: not LTX-2.5's video VAE (no ${side}_blocks)`; }
+    if (side === "decoder") { kinds.reverse(); }
+    let blocks: Vec<VaeBlock> = [];
+    for (const i of range(0, kinds.length)) {
+        const p = side === "decoder" ? `decoder.up_blocks.${i}.` : `encoder.down_blocks.${i}.`;
+        const k = kinds[i];
+        if (k !== "res_x") {
+            const cell = k.startsWith("compress_all") ? [2, 2, 2] : k.startsWith(
+                "compress_time"
+            ) ? [2, 1, 1] : [1, 2, 2];
+            blocks.push({ convs: [conv3At(named, `${p}conv`, gpu)], cell: cell, shortcut: [] });
+            continue;
+        }
+        let convs: Vec<Conv3> = [];
+        for (let r: i64 = 0; named.has(`${p}res_blocks.${r}.conv1.conv.weight`); r += 1) {
+            convs.push(conv3At(named, `${p}res_blocks.${r}.conv1`, gpu));
+            convs.push(conv3At(named, `${p}res_blocks.${r}.conv2`, gpu));
+        }
+        blocks.push({ convs: convs, cell: [], shortcut: [] });
+    }
+    const mean = Safetensors.found(named, "per_channel_statistics.mean-of-means");
+    const std = Safetensors.found(named, "per_channel_statistics.std-of-means");
+    return { gpu: gpu, input: conv3At(named, `${side}.conv_in`, gpu), blocks: blocks,
+        output: conv3At(named, `${side}.conv_out`, gpu),
+        mean: mean.read(0, LATENT),
+        std: std.read(0, LATENT) };
+}
+/** Frames 1 .. n of x ([n + 2, c, h, w]) copied to its edge frames 0 and n + 1. */
+function edges(x: Tensor): void {
+    const n = x.shape[0] - 2;
+    TensorLazy.lazy(x.rows(1, 2)).evalInto(x.rows(0, 1));
+    TensorLazy.lazy(x.rows(n, n + 1)).evalInto(x.rows(n + 1, n + 2));
+}
+/** Frame 2 of x ([n + 2, c, h, w]) copied to its lead frames 0 and 1: a causal conv's layout. */
+function leads(x: Tensor): void {
+    TensorLazy.lazy(x.rows(2, 3)).evalInto(x.rows(0, 1));
+    TensorLazy.lazy(x.rows(2, 3)).evalInto(x.rows(1, 2));
+}
+/** conv of x ([n + 2, c, h, w] with edge frames) into frames 1 .. n of out ([n + 2, o, h, w]; `residual` added,
+ * x's shape, or none), then out's edges. With `causal`, x and out have their n frames from 2 on after two lead
+ * frames (each output frame then reads its frame and the two before). */
+function conv3Into(g: Gpu, x: Tensor, conv: Conv3, out: Tensor, residual: Option<Tensor>, causal: bool = false): void {
+    const n = x.shape[0] - 2; const hw = x.shape[2] * x.shape[3]; const o = conv.w.shape[0]; const at = causal ? 2 : 1;
+    let y = Conv.lazyConv3(conv.w, x).add(TensorLazy.lazy(conv.b.reshape([1, o, 1])).expand([n, o, hw]));
+    const r = residual;
+    if (r !== undefined) { y = y.add(TensorLazy.lazy(r.rows(at, at + n).reshape([n, o, hw]))); }
+    y.evalInto(out.rows(at, at + n).reshape([n, o, hw]));
+    if (causal) { leads(out); } else { edges(out); }
+}
+export function framesOn(g: Gpu, n: i64, c: i64, h: i64, w: i64): Tensor {
+    return TensorCore.onDevice([n + 2, c, h, w], g, g.bytes(2 * (n + 2) * c * h * w), TensorCore.BF16);
+}
+/** PixelNorm and SiLU of every frame of x into y. */
+function normed(x: Tensor, y: Tensor): void {
+    Conv.pixelNormInto(
+        x.reshape([x.shape[0], x.shape[1], x.shape[2] * x.shape[3]]),
+        1.0e-8,
+        true,
+        y.reshape([x.shape[0], x.shape[1], x.shape[2] * x.shape[3]])
+    );
+}
+
+/** x ([n + 2, c, h, w] with edge frames, or with two lead frames when `causal`) through block b's residual pairs: each PixelNorm,
+ * SiLU and conv twice, plus x (or its shortcut where the channels change), in the same layout. */
+function pairs(g: Gpu, b: VaeBlock, x0: Tensor, causal: bool = false): Tensor {
+    let x = x0; const n = x.shape[0] - 2; const h = x.shape[2]; const w = x.shape[3];
+    for (let i: i64 = 0; i < b.convs.length; i += 2) {
+        const c = x.shape[1]; const o = b.convs[i].w.shape[0];
+        let a = framesOn(g, n, c, h, w); const t = framesOn(g, n, o, h, w);
+        normed(x, a);
+        conv3Into(g, a, b.convs[i], t, undefined, causal);
+        if (o !== c) { a = framesOn(g, n, o, h, w); }
+        normed(t, a);
+        const skip = b.shortcut.length > 0 ? b.shortcut[0].of(g, x) : x;
+        // The pair's output over a buffer the pair no longer reads: a (its second input is read whole first).
+        const out = framesOn(g, n, o, h, w);
+        conv3Into(g, a, b.convs[i + 1], out, skip, causal);
+        x = out;
+    }
+    return x;
+}
+/** The shortcut of x ([n + 2, c, h, w] BF16): [n + 2, o, h, w] BF16, each pixel's LayerNorm over its c channels
+ * (eps 1e-6) through the 1 x 1 conv. */
+export function Shortcut.of(self: Shortcut, g: Gpu, x: Tensor): Tensor {
+    const m = x.shape[0]; const c = x.shape[1]; const hw = x.shape[2] * x.shape[3]; const o = self.w.shape[0];
+    const v = x.reshape([m, c, hw]).cast(TensorCore.F32);
+    const inv = TensorLazy.lazy(TensorCore.fromData([1], [1 / f64(c)]).on(g));
+    const mean = TensorLazy.lazy(v.sumTo([m, 1, hw])).mul(inv.expand([m, 1, hw])).evalIn(TensorCore.F32);
+    const square = TensorLazy.lazy(
+        TensorLazy.lazy(v).square().evalIn(TensorCore.F32).sumTo([m, 1, hw])
+    ).mul(
+        inv.expand([m, 1, hw])
+    );
+    const deviation = square.sub(
+        TensorLazy.lazy(mean).square()
+    ).add(
+        TensorLazy.lazy(TensorCore.fromData([1], [1.0e-6]).on(g)).expand([m, 1, hw])
+    )
+        .sqrt().evalIn(TensorCore.F32);
+    const out = TensorCore.onDevice([m, o, x.shape[2], x.shape[3]], g, g.bytes(2 * m * o * hw), TensorCore.BF16);
+    for (const f of range(0, m)) {
+        TensorCore.lazyMatmulIn(self.w, false, x.rows(f, f + 1).reshape([c, hw]), false, -1)
+            .sub(TensorLazy.lazy(self.u).mul(TensorLazy.lazy(mean.rows(f, f + 1).reshape([1, hw]))))
+            .div(TensorLazy.lazy(deviation.rows(f, f + 1).reshape([1, hw])))
+            .add(TensorLazy.lazy(self.b))
+            .evalInto(out.rows(f, f + 1).reshape([o, hw]));
+    }
+    return out;
+}
+
+/** The frames of `latent` ([128, F, H, W] F32): [8 F - 7, 3, 32 H, 32 W] F32 on the GPU, in [-1, 1] (not clamped). */
+export function VideoVae.decode(self: VideoVae, latent: Tensor): Tensor {
+    const g = self.gpu; const f = latent.shape[1]; let h = latent.shape[2]; let w = latent.shape[3];
+    // Un-normalized, frame first.
+    const v = unnormalized(latent.on(g).permute([1, 0, 2, 3]), 1, self.mean, self.std);
+    let n = f;
+    let x = framesOn(g, n, LATENT, h, w);
+    TensorLazy.lazy(v).roundedBf16().evalInto(x.rows(1, n + 1));
+    edges(x);
+    let c = self.input.w.shape[0];
+    let y = framesOn(g, n, c, h, w);
+    conv3Into(g, x, self.input, y, undefined);
+    x = y;
+    for (const b of self.blocks) {
+        if (b.cell.length === 0) {
+            x = pairs(g, b, x);
+            c = x.shape[1];
+            continue;
+        }
+        // Upsample: the conv to cells of channels, then each cell spread over time, height and width.
+        const conv = b.convs[0]; const o = conv.w.shape[0];
+        const pt = b.cell[0]; const ph = b.cell[1]; const pw = b.cell[2]; const next = o / (pt * ph * pw);
+        let wide = framesOn(g, n, o, h, w);
+        conv3Into(g, x, conv, wide, undefined);
+        const spread = wide.rows(
+            1, n + 1
+        ).reshape(
+            [n, next, pt, ph, pw, h, w]
+        ).permute(
+            [0, 2, 1, 5, 3, 6, 4]
+        ).reshape(
+            [n * pt, next, h * ph, w * pw]
+        );
+        const drop = pt === 2 ? 1 : 0;
+        n = n * pt - drop; h = h * ph; w = w * pw; c = next;
+        x = framesOn(g, n, c, h, w);
+        TensorLazy.lazy(spread.rows(drop, drop + n)).evalInto(x.rows(1, n + 1));
+        edges(x);
+    }
+    let a = framesOn(g, n, c, h, w);
+    normed(x, a);
+    const out = framesOn(g, n, self.output.w.shape[0], h, w);
+    conv3Into(g, a, self.output, out, undefined);
+    // Patches to pixels: channel k 16 + r 4 + q is color k at row 4 y + q, column 4 x + r.
+    return out.rows(
+        1, n + 1
+    ).reshape(
+        [n, 3, VAE_PATCH, VAE_PATCH, h, w]
+    ).permute(
+        [0, 1, 4, 3, 5, 2]
+    ).reshape(
+        [n, 3, h * VAE_PATCH, w * VAE_PATCH]
+    ).cast(
+        TensorCore.F32
+    );
+}
+
+// ---- Tiled decoding ----------------------------------------------------------------------
+// giz's workflow decodes in tiles (ComfyUI's VAEDecodeTiled, tiled_scale_multidim): tiles of 16 latents a side
+// sharing 4 latent frames and 2 latent pixels, each decoded alone, its frames placed from 8 times its first latent frame
+// and its pixels from 32 times its first latent pixel, weighted by a linear feather over each side's shared output
+// (25 frames, 64 pixels; none where a tile is not longer), the weights summed to 1 at each output. A tile set is the
+// product of each side's starts, so the sums are each side's sums multiplied, and each tile's weights are divided by
+// them first. The memory is one tile's decoding and one temporal tile's output.
+
+/** The tile size and the latents that neighbor tiles share, in time and in space. */
+const TILE: i64 = 16; const TILE_SHARED_FRAMES: i64 = 4; const TILE_SHARED: i64 = 2;
+/** The tile starts along a side of n latents: every tile - shared up to n - shared, or 0 alone when one tile holds it. */
+function tileStarts(n: i64, shared: i64): Vec<i64> {
+    if (n <= TILE) { return [0]; }
+    let s: Vec<i64> = [];
+    for (let p: i64 = 0; p < n - shared; p += TILE - shared) { s.push(p); }
+    return s;
+}
+/** Each tile's weights along one side, over the sums of all tiles' at each output: for tile k, its outputs'
+ * weights. `place(p)` and `size(l)` give a tile's first output and outputs from its first latent and latents. */
+function tileWeights(
+    n: i64, shared: i64, total: i64, place: (p: i64) => i64, size: (l: i64) => i64
+): Vec<Vec<f32>> {
+    const starts = tileStarts(n, shared); const feather = size(shared);
+    let weights: Vec<Vec<f32>> = []; let sums: Vec<f64> = new Array(total).fill(0.0);
+    for (const p of starts) {
+        const l = size(Math.minI64(TILE, n - p));
+        let m: Vec<f32> = new Array(l).fill(1.0);
+        if (feather < l) {
+            for (const t of range(0, feather)) {
+                const a = f64(t + 1) / f64(feather);
+                m[t] = f64(m[t]) * a; m[l - 1 - t] = f64(m[l - 1 - t]) * a;
+            }
+        }
+        for (const i of range(0, l)) { if (place(p) + i < total) { sums[place(p) + i] += f64(m[i]); } }
+        weights.push(m);
+    }
+    for (const k of range(0, starts.length)) {
+        for (const i of range(0, weights[k].length)) {
+            const at = place(starts[k]) + i;
+            weights[k][i] = at < total ? f64(weights[k][i]) / sums[at] : 0;
+        }
+    }
+    return weights;
+}
+/** A decoding in tiles (VideoVae.tiles): the latent, each side's tile starts and weights, the next temporal tile, and
+ * the output of the last one from its first frame (`base`), and the frames given so far (`given`). */
+export type Tiles = {
+    gpu: Gpu; vae: Vec<VideoVae>; fidelity: Vec<DiffusionDecoder>; z: Tensor; ts: Vec<i64>; ys: Vec<i64>; xs: Vec<i64>;
+    wt: Vec<Vec<f32>>; wy: Vec<Vec<f32>>; wx: Vec<Vec<f32>>;
+    next: Ref<i64>; window: Ref<Tensor>; base: Ref<i64>; given: Ref<i64>;
+};
+/** The decoding of `latent` ([128, F, H, W] F32 on the host) in tiles: Tiles.next gives its frames in order. */
+export function VideoVae.tiles(self: VideoVae, latent: Tensor): Tiles { return tilesOf(self.gpu, [self], [], latent); }
+/** The fidelity decoder's tiles of `latent`, as VideoVae.tiles. */
+export function DiffusionDecoder.tiles(self: DiffusionDecoder, latent: Tensor): Tiles {
+    return tilesOf(self.gpu, [], [self], latent);
+}
+/** Tiles of `latent` decoded by `vae` or `fidelity` (one of them). */
+function tilesOf(gpu: Gpu, vae: Vec<VideoVae>, fidelity: Vec<DiffusionDecoder>, latent: Tensor): Tiles {
+    const z = latent.host(); const f = z.shape[1]; const h = z.shape[2]; const w = z.shape[3];
+    const time = (p: i64): i64 => FRAMES_A_LATENT * p;
+    const span = (l: i64): i64 => FRAMES_A_LATENT * l - FRAMES_A_LATENT + 1;
+    const pixel = (p: i64): i64 => PIXELS_A_LATENT * p; const side = (l: i64): i64 => PIXELS_A_LATENT * l;
+    return { gpu: gpu, vae: vae, fidelity: fidelity, z: z, ts: tileStarts(
+        f, TILE_SHARED_FRAMES
+    ), ys: tileStarts(
+        h, TILE_SHARED
+    ),
+        xs: tileStarts(w, TILE_SHARED), wt: tileWeights(f, TILE_SHARED_FRAMES, span(f), time, span),
+        wy: tileWeights(h, TILE_SHARED, side(h), pixel, side), wx: tileWeights(w, TILE_SHARED, side(w), pixel, side),
+        next: Memory.create(0), window: Memory.create(TensorCore.zeros([0])), base: Memory.create(0),
+        given: Memory.create(0) };
+}
+/** The bytes a call of Tiles.next gives at most (a frame at least): the encoder takes the frames a run at a time, so
+ * no second copy of a temporal tile's output (2 GB at 1920 x 1088) is on the card, whatever the frames' size. */
+const RUN_BYTES: i64 = 268_435_456;
+/** The frames from `first` on that the last temporal tile's output shares with the next one's `n` frames, as a tensor
+ * of their own (none: no frames), and that output dropped: the card holds one tile's output, not two (3 GB each at
+ * 1920 x 1088, where a 16 GB card then had no room for a tile's decoding). */
+function carried(self: Tiles, first: i64, n: i64): Option<Tensor> {
+    const old = Memory.load(self.window); const base = Memory.load(self.base);
+    Memory.store(self.window, TensorCore.zeros([0]));
+    const kept = old.shape[0] === 0 ? 0 : Math.minI64(base + old.shape[0], first + n) - first;
+    if (kept <= 0) { return undefined; }
+    const g = self.gpu; const plane = old.shape[2] * old.shape[3];
+    const tail = TensorCore.onDevice([kept, 3, old.shape[2], old.shape[3]], g, g.bytes(4 * kept * 3 * plane), TensorCore.F32);
+    TensorLazy.lazy(old.rows(first - base, first - base + kept)).evalInto(tail);
+    return tail;
+}
+/** The next frames that are final, [k, 3, 32 H, 32 W] F32 on the GPU in [0, 1], at most RUN_BYTES of them: those of a
+ * temporal tile before the one after it starts, in order; none when all are given. */
+export function Tiles.next(self: Tiles): Option<Tensor> {
+    const g = self.gpu; const f = self.z.shape[1];
+    const frames = FRAMES_A_LATENT * f - FRAMES_A_LATENT + 1;
+    // The frames of the decoded tiles that are final: those before the next tile's first.
+    const final = (): i64 => {
+        const k = Memory.load(self.next);
+        return k === 0 ? 0 : k < self.ts.length ? FRAMES_A_LATENT * self.ts[k] : frames;
+    };
+    if (Memory.load(self.given) >= final()) {
+        if (Memory.load(self.next) >= self.ts.length) { return undefined; }
+        self.decode();
+    }
+    const given = Memory.load(self.given); const base = Memory.load(self.base);
+    const run = Math.maxI64(1, RUN_BYTES / (12 * PIXELS_A_LATENT * self.z.shape[2] * PIXELS_A_LATENT * self.z.shape[3]));
+    const to = Math.minI64(final(), given + run);
+    Memory.store(self.given, to);
+    const out = Memory.load(self.window).rows(given - base, to - base);
+    const half = TensorLazy.lazy(TensorCore.fromData([1], [0.5]).on(g)).expand(out.shape);
+    return TensorLazy.lazy(
+        out
+    ).mul(
+        half
+    ).add(
+        half
+    ).maximum(
+        TensorLazy.lazy(TensorCore.fromData([1], [0]).on(g)).expand(out.shape)
+    )
+        .minimum(TensorLazy.lazy(TensorCore.fromData([1], [1]).on(g)).expand(out.shape)).evalIn(TensorCore.F32);
+}
+/** Decodes the next temporal tile into its output (`window`), the frames it shares with the tile before carried. */
+function Tiles.decode(self: Tiles): void {
+    const k = Memory.load(self.next);
+    const g = self.gpu; const z = self.z; const f = z.shape[1]; const h = z.shape[2]; const w = z.shape[3];
+    const ph = PIXELS_A_LATENT * h;
+    const pw = PIXELS_A_LATENT * w;
+    const ts = self.ts; const ys = self.ys; const xs = self.xs;
+    const first = FRAMES_A_LATENT * ts[k]; const lt = Math.minI64(TILE, f - ts[k]);
+    const n = FRAMES_A_LATENT * lt - FRAMES_A_LATENT + 1;
+    const tail = carried(self, first, n);
+    const window = TensorCore.onDevice([n, 3, ph, pw], g, g.bytes(4 * n * 3 * ph * pw), TensorCore.F32);
+    TensorLazy.lazy(TensorCore.fromData([1], [0]).on(g)).expand(window.shape).evalInto(window);
+    if (tail !== undefined) { TensorLazy.lazy(tail).evalInto(window.rows(0, tail.shape[0])); }
+    for (const iy of range(0, ys.length)) {
+        for (const ix of range(0, xs.length)) {
+            const lh = Math.minI64(TILE, h - ys[iy]); const lw = Math.minI64(TILE, w - xs[ix]);
+            const sub = z.slice(1, ts[k], ts[k] + lt).slice(2, ys[iy], ys[iy] + lh).slice(3, xs[ix], xs[ix] + lw);
+            const tile = self.vae.length > 0 ? self.vae[0].decode(sub) : self.fidelity[0].decode(sub);
+            const th = PIXELS_A_LATENT * lh; const tw = PIXELS_A_LATENT * lw;
+            const weight = TensorLazy.lazy(TensorCore.fromData([n, 1, 1, 1], self.wt[k]).on(g)).expand(tile.shape)
+                .mul(TensorLazy.lazy(TensorCore.fromData([1, 1, th, 1], self.wy[iy]).on(g)).expand(tile.shape))
+                .mul(TensorLazy.lazy(TensorCore.fromData([1, 1, 1, tw], self.wx[ix]).on(g)).expand(tile.shape));
+            // The tile's region of the output, plane by plane: read, add the weighted tile, write back.
+            const region = TensorCore.onDevice(tile.shape, g, g.bytes(4 * n * 3 * th * tw), TensorCore.F32);
+            const at = PIXELS_A_LATENT * (ys[iy] * pw + xs[ix]);
+            for (const p of range(0, n * 3)) {
+                g.copyRows(
+                    TensorCore.F32, region.buffer(), window.buffer(), th, tw, pw, p * ph * pw + at, tw, p * th * tw
+                );
+            }
+            TensorLazy.lazy(region).add(TensorLazy.lazy(tile).mul(weight)).evalInto(region);
+            for (const p of range(0, n * 3)) {
+                g.copyRows(
+                    TensorCore.F32, window.buffer(), region.buffer(), th, tw, tw, p * th * tw, pw, p * ph * pw + at
+                );
+            }
+        }
+    }
+    Memory.store(self.window, window); Memory.store(self.base, first); Memory.store(self.next, k + 1);
+}
+
+// ---- The fidelity decoder ----------------------------------------------------------------
+// giz's decoder "fidelity" is LTX-2.5's diffusion VAE decoder (ltx-2.5-video-vae-bf16, NADiffusionDecoder), run as
+// ComfyUI runs it under VAEDecodeTiled: a tile's latent (its last frame repeated twice more) goes through four stages
+// of neighborhood attention blocks (RMSNorm, attention with a per-head QK RMSNorm and a rotary per axis, a SwiGLU MLP)
+// each ending in a linear pixel shuffle (a time doubling drops its first frame); then one diffusion step at t = 1:
+// noise in 4 x 4 patches, 8 blocks that add the context and modulate their norms by the step's AdaLN, and the x0 they
+// predict. Activations are rows in (t, h, w) order, F32 between blocks and BF16 into each linear.
+
+/** A neighborhood attention: its window, qkv (q and k rows within each head in split-half order: the file's pairs
+ * 2 i, 2 i + 1 become i, i + 32, so @vok/ai/netops' split-half rotary turns them), its bias, the output linear, and
+ * the q and k RMSNorm weights (`[head]` F32, the same order; q's times head^-1/2). */
+export type NaAttention = {
+    kernel: Vec<i64>;
+    qkv: Tensor;
+    bias: Tensor;
+    proj: Linears.Linear;
+    qw: Tensor;
+    kw: Tensor;
+};
+/** A block: its norms (`[c]` F32), attention, SwiGLU (up, gate, down), and in the diffusion stage its context linear and
+ * the step's shift and scale of each norm ([1, c] F32: the AdaLN plus its table). */
+export type NaBlock = {
+    norm1: Tensor; attention: NaAttention; norm2: Tensor; up: Tensor; gate: Tensor; down: Tensor;
+    context: Vec<Linears.Linear>; mods: Vec<Tensor>;
+};
+/** A linear pixel shuffle: its linear and stride (time, height, width). */
+export type NaUpsample = { proj: Linears.Linear; stride: Vec<i64>; };
+/** The diffusion decoder of the video VAE: its stages, upsamplers, blocks and normalization. */
+export type DiffusionDecoder = {
+    gpu: Gpu;
+    input: Linears.Linear;
+    stages: Vec<Vec<NaBlock>>;
+    ups: Vec<NaUpsample>;
+    noisy: Linears.Linear;
+    blocks: Vec<NaBlock>;
+    norm: Tensor; output: Linears.Linear; mean: Vec<f32>; std: Vec<f32>; head: i64; patch: i64; noise: Ref<Tensor>;
+};
+const NA_EPS = 1.0e-6;
+/** The rows of the q and k parts of qkv ([3 c, in]) in split-half order a head. */
+function splitHalves(t: Tensor, c: i64, head: i64): Tensor {
+    const cin = t.shape[1];
+    const half = (x: Tensor): Tensor => x.reshape([c / head, head / 2, 2, cin]).permute([0, 2, 1, 3]).reshape([c, cin]);
+    return TensorCore.concat([half(t.rows(0, c)), half(t.rows(c, 2 * c)), t.rows(2 * c, 3 * c)], 0);
+}
+/** The values v ([n]) of each head of `head` in split-half order. */
+function splitHalvesOf(v: Vec<f32>, head: i64): Vec<f32> {
+    let out: Vec<f32> = new Array(v.length).fill(0.0);
+    for (const i of range(0, v.length)) {
+        const e = i % head; const at = i - e + (e % 2) * (head / 2) + e / 2;
+        out[at] = v[i];
+    }
+    return out;
+}
+function naBlockAt(
+    named: Map<string, Stored>, p: string, c: i64, head: i64, kernel: Vec<i64>, mods: Vec<Vec<f32>>,
+    gpu: Gpu
+): NaBlock throws string {
+    const some: Option<Gpu> = gpu;
+    const weight = (name: string): Tensor throws string => {
+        return storedOn(Safetensors.found(named, name), some, true);
+    };
+    const qkv = storedOn(Safetensors.found(named, `${p}attn.qkv.weight`), some, true);
+    const bias = Weights.valuesAt(named, `${p}attn.qkv.bias`);
+    let ordered = splitHalvesOf(bias.slice(0, c), head);
+    for (const v of splitHalvesOf(bias.slice(c, 2 * c), head)) { ordered.push(v); }
+    for (const v of bias.slice(2 * c, 3 * c)) { ordered.push(v); }
+    let qw = splitHalvesOf(Weights.valuesAt(named, `${p}attn.q_norm.weight`), head);
+    for (const i of range(0, qw.length)) { qw[i] = f64(qw[i]) / Math.sqrt(f64(head)); }
+    const kw = splitHalvesOf(Weights.valuesAt(named, `${p}attn.k_norm.weight`), head);
+    const row = (v: Vec<f32>): Tensor => TensorCore.fromData([1, v.length], v).on(gpu);
+    let context: Vec<Linears.Linear> = []; let shifts: Vec<Tensor> = [];
+    if (mods.length > 0) {
+        context.push(denseAt(named, `${p}context_proj`, gpu));
+        const table = Weights.valuesAt(named, `${p}scale_shift_table`);
+        // AdaLN chunks: scale, shift, gate of the attention, then of the MLP (gates folded into the weights).
+        for (const k of [0, 1, 3, 4]) {
+            let v: Vec<f32> = [];
+            for (const j of range(0, c)) { v.push(f64(mods[k][j]) + f64(table[k * c + j])); }
+            shifts.push(row(v));
+        }
+    }
+    return { norm1: TensorCore.fromData([c], Weights.valuesAt(named, `${p}norm1.weight`)).on(gpu),
+        attention: { kernel: kernel, qkv: splitHalves(qkv.cast(TensorCore.BF16), c, head), bias: row(ordered),
+            proj: denseAt(named, `${p}attn.proj`, gpu), qw: TensorCore.fromData([head], qw).on(gpu),
+            kw: TensorCore.fromData([head], kw).on(gpu) },
+        norm2: TensorCore.fromData([c], Weights.valuesAt(named, `${p}norm2.weight`)).on(gpu),
+        up: weight(`${p}mlp.w_up.weight`),
+        gate: weight(`${p}mlp.w_gate.weight`), down: weight(`${p}mlp.w_down.weight`), context: context,
+        mods: shifts };
+}
+/** The fidelity decoder in ComfyUI's file `path` on `gpu`. */
+export function loadDiffusionDecoder(path: string, gpu: Gpu): DiffusionDecoder throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    let d: JsonValue = { kind: "null" };
+    const raw = Safetensors.metadataIn(path).field("config").text();
+    let config: Option<JsonValue> = undefined;
+    try { const got = Json.parse(raw); config = got; } catch (e) { throw `${path}: its config does not read: ${e.message}`; }
+    d = config!.field("vae").field("decoder");
+    let channels: Vec<i64> = []; for (const v of d.field("stage_channels").list()) { channels.push(v.integerOr(0)); }
+    if (channels.length !== 5) { throw `${path}: not LTX-2.5's diffusion decoder`; }
+    const head = d.field("head_dim").integerOr(64);
+    let kernels: Vec<Vec<i64>> = [];
+    for (const k of d.field("stage_kernels").list()) {
+        let v: Vec<i64> = [];
+        for (const x of k.list()) { v.push(x.integerOr(1)); }
+        kernels.push(v);
+    }
+    // The step's embedding at t = 1 (1000 as the decoder scales it): sinusoids, cos first, through its MLP; then
+    // the shared AdaLN's 7 chunks.
+    let e: Vec<f64> = []; for (const v of sinusoid(1000, 256)) { e.push(Math.roundF32(v)); }
+    const silu = (v: Vec<f64>): Vec<f64> => {
+        let o: Vec<f64> = [];
+        for (const x of v) { o.push(x / (1 + Math.exp(-x))); }
+        return o;
+    };
+    const p = "decoder.";
+    const hidden = affine(
+        Weights.valuesAt(named, `${p}t_embedder.mlp.0.weight`),
+        Weights.valuesAt(named, `${p}t_embedder.mlp.0.bias`),
+        e
+    );
+    const temb = affine(
+        Weights.valuesAt(named, `${p}t_embedder.mlp.2.weight`),
+        Weights.valuesAt(named, `${p}t_embedder.mlp.2.bias`),
+        silu(hidden)
+    );
+    const ada = affine(
+        Weights.valuesAt(named, `${p}shared_adaln.proj.weight`),
+        Weights.valuesAt(named, `${p}shared_adaln.proj.bias`),
+        silu(temb)
+    );
+    const c5 = channels[4]; let mods: Vec<Vec<f32>> = [];
+    for (const k of range(0, 7)) {
+        let v: Vec<f32> = [];
+        for (const j of range(0, c5)) { v.push(ada[k * c5 + j]); }
+        mods.push(v);
+    }
+    let stages: Vec<Vec<NaBlock>> = []; let ups: Vec<NaUpsample> = [];
+    const ul = d.field("upsamples").list();
+    for (const s of range(0, 4)) {
+        let blocks: Vec<NaBlock> = [];
+        for (let b: i64 = 0; named.has(`${p}det_stages.${s}.${b}.norm1.weight`); b += 1) {
+            blocks.push(naBlockAt(named, `${p}det_stages.${s}.${b}.`, channels[s], head, kernels[s], [], gpu));
+        }
+        stages.push(blocks);
+        let stride: Vec<i64> = []; for (const x of ul[s].list()[0].list()) { stride.push(x.integerOr(1)); }
+        ups.push({ proj: denseAt(named, `${p}upsamples.${s}.proj`, gpu), stride: stride });
+    }
+    let blocks: Vec<NaBlock> = [];
+    for (let b: i64 = 0; named.has(`${p}diff_blocks.${b}.norm1.weight`); b += 1) {
+        blocks.push(naBlockAt(named, `${p}diff_blocks.${b}.`, c5, head, kernels[4], mods, gpu));
+    }
+    return { gpu: gpu, input: denseAt(named, `${p}conv_in`, gpu), stages: stages, ups: ups,
+        noisy: denseAt(named, `${p}conv_in_x_t`, gpu), blocks: blocks,
+        norm: TensorCore.fromData([c5], Weights.valuesAt(named, `${p}norm_out.weight`)).on(gpu),
+        output: denseAt(named, `${p}conv_out`, gpu),
+        mean: Weights.valuesAt(named, "per_channel_statistics.mean-of-means"),
+        std: Weights.valuesAt(named, "per_channel_statistics.std-of-means"), head: head,
+        patch: d.field("patch_size").integerOr(4), noise: Memory.create(TensorCore.zeros([0])) };
+}
+/** Each row of x ([n, c] F32) over its RMS times w, times 1 + scale and plus shift ([1, c]; none: zeros): BF16. */
+function naNormed(x: Tensor, w: Tensor, mods: Vec<Tensor>): Tensor {
+    const g = x.gpu()!; const n = x.shape[0]; const c = x.shape[1];
+    const zero = TensorLazy.lazy(TensorCore.fromData([1], [0]).on(g));
+    const shift = mods.length > 0 ? mods[1] : zero.expand([1, c]).evalIn(TensorCore.F32);
+    const scale = mods.length > 0 ? mods[0] : shift;
+    const y = TensorCore.onDevice([n, c], g, g.bytes(2 * n * c), TensorCore.BF16);
+    Linears.modulatedNormInto(x, w, shift, scale, zero.expand([n]).evalIn(TensorCore.F32), NA_EPS, y);
+    return y;
+}
+/** The rotary of a grid (frames, height, width; positions from 0): each row's cos and sin ([n, head / 2] F32), its
+ * pairs time's first, then height's and width's (head / 4 rounded to pairs for time, the rest halved). */
+function naRotary(g: Gpu, grid: Vec<i64>, head: i64): Vec<Tensor> {
+    let dt = head / 4 / 2 * 2; let dhw = (head - dt) / 2;
+    if (dhw % 2 !== 0) { dt -= 2; dhw = (head - dt) / 2; }
+    const dims = [dt, dhw, dhw]; const n = grid[0] * grid[1] * grid[2];
+    let out: Vec<Tensor> = [];
+    for (const sine of [false, true]) {
+        let parts: Vec<Tensor> = [];
+        for (const axis of range(0, 3)) {
+            const pairs = dims[axis] / 2; let v: Vec<f32> = []; const turns = frequencies(10000, dims[axis]);
+            for (const pos of range(0, grid[axis])) {
+                for (const i of range(0, pairs)) {
+                    const inv = Math.roundF32(turns[i]);
+                    const angle = Math.roundF32(f64(pos) * inv);
+                    v.push(sine ? Math.sin(angle) : Math.cos(angle));
+                }
+            }
+            let shape = [1, 1, 1, pairs]; shape[axis] = grid[axis];
+            parts.push(
+                TensorLazy.lazy(
+                    TensorCore.fromData(shape, v).on(g)
+                ).expand(
+                    [grid[0], grid[1], grid[2], pairs]
+                ).evalIn(
+                    TensorCore.F32
+                )
+            );
+        }
+        out.push(TensorCore.concat(parts, 3).reshape([n, head / 2]));
+    }
+    return out;
+}
+/** x += the block's attention and MLP of x ([n, c] F32 rows of `grid`), with the diffusion stage's `context`. */
+function DiffusionDecoder.block(
+    self: DiffusionDecoder, b: NaBlock, x: Tensor, grid: Vec<i64>, rope: Vec<Tensor>, context: Option<Tensor>
+): void {
+    const g = self.gpu; const n = x.shape[0]; const c = x.shape[1]; const head = self.head; const heads = c / head;
+    const a = b.attention;
+    const ctx = context;
+    if (ctx !== undefined) { TensorLazy.lazy(x).add(b.context[0].of(ctx)).evalInto(x); }
+    const mods1: Vec<Tensor> = b.mods.length > 0 ? [b.mods[0], b.mods[1]] : [];
+    const y = naNormed(x, b.norm1, mods1);
+    const qkv = Linears.linearOf(a.qkv, a.bias).of(y).evalIn(TensorCore.BF16);
+    Attention.headPrepInPlace(qkv, n, heads, head, { qw: a.qw, kw: a.kw, cos: rope[0], sin: rope[1], eps: NA_EPS }, 0);
+    const o = Attention.neighborhood3d(qkv, grid, a.kernel, heads, 1);
+    TensorLazy.lazy(x).add(a.proj.of(o)).evalInto(x);
+    // The SwiGLU, 65536 rows at a time: silu(gate) times up, then down.
+    const mods2: Vec<Tensor> = b.mods.length > 0 ? [b.mods[2], b.mods[3]] : [];
+    for (let r0: i64 = 0; r0 < n; r0 += 65536) {
+        const r1 = Math.minI64(n, r0 + 65536); const xs = x.rows(r0, r1);
+        const z = naNormed(xs, b.norm2, mods2);
+        const gate = TensorCore.lazyMatmulIn(z, false, b.gate, true, -1).evalIn(TensorCore.BF16);
+        const mid = TensorLazy.lazy(
+            gate
+        ).mul(
+            TensorLazy.lazy(gate).sigmoid()
+        ).mul(
+            TensorCore.lazyMatmulIn(z, false, b.up, true, -1)
+        ).evalIn(
+            TensorCore.BF16
+        );
+        TensorLazy.lazy(xs).add(TensorCore.lazyMatmulIn(mid, false, b.down, true, -1)).evalInto(xs);
+    }
+}
+/** x ([T H W, c] F32 rows of grid) through a linear pixel shuffle: [T' H' W', c'] and the new grid, a doubled time's
+ * first frame dropped. */
+function naUpsampled(u: NaUpsample, x: Tensor, grid: Vec<i64>): Vec<Tensor> {
+    const s = u.stride; const cells = s[0] * s[1] * s[2]; const out = u.proj.weight.shape[0] / cells;
+    const y = u.proj.of(x.cast(TensorCore.BF16)).evalIn(TensorCore.F32)
+        .reshape([grid[0], grid[1], grid[2], out, s[0], s[1], s[2]]).permute([0, 4, 1, 5, 2, 6, 3]);
+    const t = grid[0] * s[0]; const h = grid[1] * s[1]; const w = grid[2] * s[2];
+    const rows = y.reshape([t * h * w, out]);
+    return s[
+        0
+    ] === 2 ? [
+        rows.rows(h * w, t * h * w), TensorCore.fromData([3], [f64(t - 1), f64(h), f64(w)])
+    ]: [
+        rows, TensorCore.fromData([3], [f64(t), f64(h), f64(w)])
+    ];
+}
+/** The frames of `latent` ([128, F, H, W] normalized, on the host): [8 F - 7, 3, 32 H, 32 W] F32 on the GPU in
+ * [-1, 1]. */
+export function DiffusionDecoder.decode(self: DiffusionDecoder, latent: Tensor): Tensor {
+    const g = self.gpu; const f = latent.shape[1]; const h = latent.shape[2]; const w = latent.shape[3];
+    // Un-normalized, rows (t, h, w) of 128, the last frame twice more (the windows' border at the end).
+    const pad: i64 = 2; const plane = h * w;
+    const rows = unnormalized(latent.on(g).permute([1, 2, 3, 0]), 3, self.mean, self.std);
+    const last = rows.slice(0, f - 1, f);
+    const v = TensorCore.concat([rows, last, last], 0).reshape([(f + pad) * plane, LATENT]);
+    let grid = [f + pad, h, w];
+    let x = self.input.of(
+        v.cast(TensorCore.BF16)
+    ).evalIn(
+        TensorCore.F32
+    );
+    for (const s of range(0, 4)) {
+        const rope = naRotary(g, grid, self.head);
+        for (const b of self.stages[s]) { self.block(b, x, grid, rope, undefined); }
+        const up = naUpsampled(self.ups[s], x, grid);
+        x = up[0]; grid = [i64(up[1].flat()[0]), i64(up[1].flat()[1]), i64(up[1].flat()[2])];
+    }
+    // The context without the padding's frames.
+    const t5 = FRAMES_A_LATENT * f - FRAMES_A_LATENT + 1; grid = [t5, grid[1], grid[2]];
+    const n = t5 * grid[1] * grid[2];
+    const context = x.rows(0, n).cast(TensorCore.BF16);
+    // One step from noise at t = 1 in 4 x 4 patches (channel c 16 + 4 x + y of a patch), the x0 it predicts.
+    const cells = 3 * self.patch * self.patch;
+    // Each tile's noise is drawn from seed 0 (as ComfyUI's decode reseeds), so tiles of one size share it.
+    if (Memory.load(self.noise).size() !== n * cells) {
+        let m = mt19937(0u);
+        Memory.store(
+            self.noise, TensorCore.fromData([n, cells], m.torchNormals(n * cells)).on(g).cast(TensorCore.BF16)
+        );
+    }
+    x = self.noisy.of(Memory.load(self.noise)).evalIn(TensorCore.F32);
+    const rope = naRotary(g, grid, self.head);
+    for (const b of self.blocks) { self.block(b, x, grid, rope, context); }
+    const y = self.output.of(naNormed(x, self.norm, [])).evalIn(TensorCore.F32);
+    const ps = self.patch;
+    return y.reshape(
+        [t5, grid[1], grid[2], 3, ps, ps]
+    ).permute(
+        [0, 3, 1, 5, 2, 4]
+    ).reshape(
+        [t5, 3, ps * grid[1], ps * grid[2]]
+    );
+}
+
+// ---- The video VAE encoder ---------------------------------------------------------------
+// The same file's encoder, causal in time: frames [8 k + 1, 3, 32 H, 32 W] in [-1, 1], as patches of 4 x 4 pixels
+// (48 channels), through conv_in, blocks of residual pairs and space-to-depth downsamples (a conv to the channels over
+// the cell's size, its output's cells to channels, plus the input's cells to channels averaged in groups; one halving
+// time first repeats the first frame), PixelNorm, SiLU and conv_out, whose first 128 channels are the latent's means,
+// normalized: [128, k + 1, H, W]. Every conv repeats the first frame twice before the frames (causal). The frames go
+// through in chunks (the first frame alone, then a multiple of 8), each conv keeping its last two input frames for
+// the next chunk, so a long video needs only a chunk's memory.
+
+/** The encoder where it runs: conv_in, the blocks (a downsample's cell its stride), conv_out, the latent's statistics. */
+export type VideoEncoder = {
+    gpu: Gpu; input: Conv3; blocks: Vec<VaeBlock>; output: Conv3; mean: Vec<f32>; std: Vec<f32>;
+};
+/** The encoder in ComfyUI's file `path` on `gpu`. */
+export function loadVideoEncoder(path: string, gpu: Gpu): VideoEncoder throws string {
+    const half = halfAt(path, gpu, "encoder");
+    return {
+        gpu: half.gpu, input: half.input, blocks: half.blocks, output: half.output, mean: half.mean, std: half.std
+    };
+}
+/** `images` as an encoder's frames of width x height pixels ([n, 3, height, width] F32 in [-1, 1]), each cut to the
+ * output's aspect about its center and resized by bilinear, as ComfyUI's LTXVAddGuide makes a guide's pixels. */
+export function guideFrames(images: Vec<Image.Image>, width: i64, height: i64): Tensor {
+    let v: Vec<f32> = [];
+    for (const image of images) {
+        // common_upscale's center crop: the longer side's margins, rounded half to even.
+        const margins = Resize.centerCrop(image.width, image.height, width, height);
+        // At the output's size the resize is the identity: the planes as they are.
+        const same = image.width === width && image.height === height && image.channels === 3;
+        const p = same ? Image.planes(image) : Image.bilinear(
+            image, margins.x, margins.y, image.width - 2 * margins.x, image.height - 2 * margins.y, width, height
+        );
+        for (const e of p) { v.push(Math.roundF32(2 * f64(e) - 1)); }
+    }
+    return TensorCore.fromData([images.length, 3, height, width], v);
+}
+/** The latent ([128, k + 1, H / 32, W / 32] F32 on the host) of `frames` ([8 k + 1, 3, H, W] F32 in [-1, 1]). */
+export function VideoEncoder.encode(self: VideoEncoder, frames: Tensor): Tensor {
+    const pixels = frames.host();
+    return self.encodeFrom(frames.shape[0], frames.shape[2], frames.shape[3], (at, m) => {
+        return pixels.slice(0, at, at + m);
+    });
+}
+/** encode() of n frames of H x W that `frames` gives a run at a time: frames at .. at + m ([m, 3, H, W] F32 in
+ * [-1, 1]), so the whole clip is never in memory. */
+export function VideoEncoder.encodeFrom(
+    self: VideoEncoder, n: i64, height: i64, width: i64, frames: (at: i64, m: i64) => Tensor
+): Tensor {
+    const g = self.gpu; const h = height / VAE_PATCH; const w = width / VAE_PATCH;
+    assert((n - 1) % FRAMES_A_LATENT === 0);
+    const step = chunkFrames(h, w);
+    let leads: Vec<Option<Tensor>> = [];
+    let means: Vec<Tensor> = [];
+    let at: i64 = 0;
+    while (at < n) {
+        const m = at === 0 ? 1 : Math.minI64(step, n - at);
+        // Patches: channel k 16 + r 4 + q is color k at row 4 y + q, column 4 x + r.
+        const x = frames(
+            at, m
+        ).on(
+            g
+        ).reshape(
+            [m, 3, h, VAE_PATCH, w, VAE_PATCH]
+        ).permute(
+            [0, 1, 5, 3, 2, 4]
+        ).reshape(
+            [m, 3 * VAE_PATCH * VAE_PATCH, h, w]
+        ).cast(
+            TensorCore.BF16
+        );
+        const y = self.chunk(x, leads);
+        means.push(y.slice(1, 0, LATENT).cast(TensorCore.F32).host());
+        at += m;
+    }
+    const z = TensorCore.concat(means, 0);
+    return normalized(z.permute([1, 0, 2, 3]), 0, self.mean, self.std);
+}
+/** The frames of each chunk after the first of encodeFrom at h x w patches: about 64 MB of conv_in's output (128
+ * channels BF16), in frames of 8 (never fewer). */
+function chunkFrames(h: i64, w: i64): i64 {
+    return FRAMES_A_LATENT * Math.maxI64(1, 64_000_000 / (FRAMES_A_LATENT * 2 * 128 * h * w));
+}
+/** The GPU bytes that encodeFrom takes for n frames of HEIGHT x WIDTH: 16 times conv_in's output of its largest chunk
+ * (a chunk of 64 MB stays within 1 GB). At 1080p a chunk of 8 frames is 267 MB, so 4.3 GB: a room of 2.5 GB ran out
+ * there, and the encoder's tensors cannot throw, so the worker ended. */
+export function encodeBytes(n: i64, height: i64, width: i64): i64 {
+    const h = height / VAE_PATCH; const w = width / VAE_PATCH;
+    const m = n > 1 ? Math.minI64(chunkFrames(h, w), n - 1) : 1;
+    return 16 * m * 2 * 128 * h * w;
+}
+/** Conv `k` (in the order the chunk runs them) of the frames that `fill` writes into rows 2 .. m + 2 of a buffer
+ * [m + 2, c, h, w], after the conv's two lead frames (the last two of the chunk before, or the first frame twice),
+ * plus `residual` ([m, o, h, w]) or none: [m, o, h, w] BF16. */
+function VideoEncoder.causal(
+    self: VideoEncoder, leads: mut Vec<Option<Tensor>>, k: i64, shape: Vec<i64>, conv: Conv3,
+    residual: Option<Tensor>, fill: (into: Tensor) => void
+): Tensor {
+    const g = self.gpu; const m = shape[0]; const c = shape[1]; const h = shape[2]; const w = shape[3];
+    const o = conv.w.shape[0];
+    const buf = framesOn(g, m, c, h, w);
+    fill(buf.rows(2, m + 2));
+    if (k === leads.length) { leads.push(undefined); }
+    const l = leads[k];
+    if (l !== undefined) { TensorLazy.lazy(l).evalInto(buf.rows(0, 2)); } else {
+        TensorLazy.lazy(buf.rows(2, 3)).evalInto(buf.rows(0, 1));
+        TensorLazy.lazy(buf.rows(2, 3)).evalInto(buf.rows(1, 2));
+    }
+    leads[k] = TensorLazy.lazy(buf.rows(m, m + 2)).evalIn(TensorCore.BF16);
+    let y = Conv.lazyConv3(conv.w, buf).add(TensorLazy.lazy(conv.b.reshape([1, o, 1])).expand([m, o, h * w]));
+    const r = residual;
+    if (r !== undefined) { y = y.add(TensorLazy.lazy(r.reshape([m, o, h * w]))); }
+    return y.evalIn(TensorCore.BF16).reshape([m, o, h, w]);
+}
+/** One chunk of patches x ([m, 48, h, w] BF16) through the encoder: [m', 129, h', w'] BF16. */
+function VideoEncoder.chunk(self: VideoEncoder, x0: Tensor, leads: mut Vec<Option<Tensor>>): Tensor {
+    const first = leads.length === 0;
+    let k: i64 = 0;
+    const copied = (x: Tensor): (into: Tensor) => void => into => {
+        TensorLazy.lazy(x).evalInto(into);
+    };
+    const normedOf = (x: Tensor): (into: Tensor) => void => into => { normed(x, into); };
+    let x = self.causal(leads, k, x0.shape, self.input, undefined, copied(x0));
+    k += 1;
+    for (const b of self.blocks) {
+        if (b.cell.length === 0) {
+            for (let i: i64 = 0; i < b.convs.length; i += 2) {
+                const t = self.causal(leads, k, x.shape, b.convs[i], undefined, normedOf(x));
+                x = self.causal(leads, k + 1, t.shape, b.convs[i + 1], x, normedOf(t));
+                k += 2;
+            }
+            continue;
+        }
+        // Downsample: the stream's first frame twice when time halves, then the conv's and the input's cells as
+        // channels, the input's averaged in groups to the output's channels.
+        const conv = b.convs[0]; const st = b.cell[0]; const sh = b.cell[1]; const sw = b.cell[2];
+        const cells = st * sh * sw; const o = conv.w.shape[0] * cells; const c = x.shape[1];
+        const xp = st === 2 && first ? TensorCore.concat([x.rows(0, 1), x], 0) : x;
+        const m = xp.shape[0]; const h = xp.shape[2]; const w = xp.shape[3];
+        const y = self.causal(leads, k, xp.shape, conv, undefined, copied(xp));
+        k += 1;
+        const d = m / st; const hh = h / sh; const ww = w / sw; const group = c * cells / o;
+        const toCells = (t: Tensor, ch: i64): Tensor => t.reshape(
+            [d, st, ch, hh, sh, ww, sw]
+        ).permute(
+            [0, 2, 1, 4, 6, 3, 5]
+        ).reshape(
+            [d, ch * cells, hh, ww]
+        );
+        const skip = toCells(xp, c).cast(TensorCore.F32).reshape([d, o, group, hh * ww]).sumTo([d, o, 1, hh * ww]);
+        x = TensorLazy.lazy(
+            toCells(y, conv.w.shape[0])
+        ).add(
+            TensorLazy.lazy(
+                skip.reshape([d, o, hh, ww])
+            ).mul(
+                TensorLazy.lazy(TensorCore.fromData([1], [1 / f64(group)]).on(self.gpu)).expand([d, o, hh, ww])
+            ).roundedBf16()
+        ).evalIn(
+            TensorCore.BF16
+        );
+    }
+    return self.causal(leads, k, x.shape, self.output, undefined, normedOf(x));
+}
+
+// ---- LTX-Video 0.9's VAE -------------------------------------------------------------------
+// The VAE of LTX-Video 0.9 in diffusers' file (AutoencoderKLLTXVideo's names, as SoulX FlashHead lite uses it). Its
+// decoder is the one above with an upsample of 2 x 2 x 2 at each of three levels and, where the channels halve, a
+// residual pair with a shortcut (res_x_y); its blocks run mid_block, then each up block's conv_in, upsampler and
+// resnets. Its encoder is causal: conv_in, then per down block its resnets, a plain conv of stride 2 in time, height
+// and width (the first frame repeated twice before, zeros around in space), and its conv_out pair that doubles the
+// channels; then mid_block, PixelNorm, SiLU and conv_out, whose first 128 channels are the latent's means (its last
+// one log variance). Every weight is BF16, as the reference runs it.
+
+/** The encoder: conv_in, the blocks (a strided conv's cell is [2, 2, 2]), conv_out, the latent statistics. */
+export type VideoEncoder09 = {
+    gpu: Gpu; input: Conv3; blocks: Vec<VaeBlock>; output: Conv3; mean: Vec<f32>; std: Vec<f32>;
+};
+/** The shortcut `name` (its norm3 and conv_shortcut), folded as Shortcut says. */
+function shortcutAt(named: Map<string, Stored>, name: string, gpu: Gpu): Shortcut throws string {
+    const read = (n: string): Vec<f32> throws string => Weights.valuesAt(named, n);
+    const ws = Safetensors.found(named, `${name}.conv_shortcut.conv.weight`);
+    const o = ws.shape[0]; const c = ws.shape[1];
+    const w = read(`${name}.conv_shortcut.conv.weight`); const bias = read(`${name}.conv_shortcut.conv.bias`);
+    const g = read(`${name}.norm3.weight`); const nb = read(`${name}.norm3.bias`);
+    let folded: Vec<f32> = new Array(o * c).fill(0.0);
+    let b: Vec<f32> = new Array(o).fill(0.0);
+    let u: Vec<f32> = new Array(o).fill(0.0);
+    for (const r of range(0, o)) {
+        let sb = f64(bias[r]); let su = 0.0;
+        for (const k of range(0, c)) {
+            const v = Math.roundBf16(f64(w[r * c + k]) * f64(g[k]));
+            folded[r * c + k] = v; su += v; sb += f64(w[r * c + k]) * f64(nb[k]);
+        }
+        b[r] = sb; u[r] = su;
+    }
+    return {
+        w: TensorCore.fromData([o, c], folded).on(gpu).cast(TensorCore.BF16),
+        b: TensorCore.fromData([o, 1], b).on(gpu),
+        u: TensorCore.fromData([o, 1], u).on(gpu)
+    };
+}
+/** The resnets of `p` (`p`resnets.R) as one block of pairs. */
+function resnetsAt(named: Map<string, Stored>, p: string, gpu: Gpu): VaeBlock throws string {
+    let convs: Vec<Conv3> = [];
+    for (let r: i64 = 0; named.has(`${p}resnets.${r}.conv1.conv.weight`); r += 1) {
+        convs.push(conv3At(named, `${p}resnets.${r}.conv1`, gpu));
+        convs.push(conv3At(named, `${p}resnets.${r}.conv2`, gpu));
+    }
+    return { convs: convs, cell: [], shortcut: [] };
+}
+/** The pair `p` with its shortcut (a conv_in or conv_out that changes the channels). */
+function shortcutPairAt(named: Map<string, Stored>, p: string, gpu: Gpu): VaeBlock throws string {
+    return {
+        convs: [conv3At(named, `${p}.conv1`, gpu), conv3At(named, `${p}.conv2`, gpu)], cell: [],
+        shortcut: [shortcutAt(named, p, gpu)]
+    };
+}
+/** The decoder of LTX-Video 0.9's VAE in diffusers' file `path`, on `gpu`. */
+export function loadVideoVae09(path: string, gpu: Gpu): VideoVae throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    if (!named.has("decoder.mid_block.resnets.0.conv1.conv.weight")) {
+        throw `${path}: not LTX-Video 0.9's VAE in diffusers' names`;
+    }
+    let blocks = [resnetsAt(named, "decoder.mid_block.", gpu)];
+    for (let i: i64 = 0; named.has(`decoder.up_blocks.${i}.resnets.0.conv1.conv.weight`); i += 1) {
+        const p = `decoder.up_blocks.${i}.`;
+        if (named.has(`${p}conv_in.conv1.conv.weight`)) {
+            blocks.push(shortcutPairAt(named, `${p}conv_in`, gpu));
+        }
+        if (named.has(`${p}upsamplers.0.conv.conv.weight`)) {
+            blocks.push(
+                { convs: [conv3At(named, `${p}upsamplers.0.conv`, gpu)], cell: [2, 2, 2], shortcut: [] }
+            );
+        }
+        blocks.push(resnetsAt(named, p, gpu));
+    }
+    const mean = Safetensors.found(named, "latents_mean"); const std = Safetensors.found(named, "latents_std");
+    return {
+        gpu: gpu, input: conv3At(named, "decoder.conv_in", gpu), blocks: blocks,
+        output: conv3At(named, "decoder.conv_out", gpu), mean: mean.read(0, LATENT),
+        std: std.read(0, LATENT)
+    };
+}
+/** The encoder of LTX-Video 0.9's VAE in diffusers' file `path`, on `gpu`. */
+export function loadVideoEncoder09(path: string, gpu: Gpu): VideoEncoder09 throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    let blocks: Vec<VaeBlock> = [];
+    for (let i: i64 = 0; named.has(`encoder.down_blocks.${i}.resnets.0.conv1.conv.weight`); i += 1) {
+        const p = `encoder.down_blocks.${i}.`;
+        blocks.push(resnetsAt(named, p, gpu));
+        if (named.has(`${p}downsamplers.0.conv.weight`)) {
+            blocks.push(
+                { convs: [conv3Of(named, `${p}downsamplers.0.conv`, gpu)], cell: [2, 2, 2], shortcut: [] }
+            );
+        }
+        if (named.has(`${p}conv_out.conv1.conv.weight`)) {
+            blocks.push(shortcutPairAt(named, `${p}conv_out`, gpu));
+        }
+    }
+    blocks.push(resnetsAt(named, "encoder.mid_block.", gpu));
+    const mean = Safetensors.found(named, "latents_mean"); const std = Safetensors.found(named, "latents_std");
+    return {
+        gpu: gpu, input: conv3At(named, "encoder.conv_in", gpu), blocks: blocks,
+        output: conv3At(named, "encoder.conv_out", gpu), mean: mean.read(0, LATENT),
+        std: std.read(0, LATENT)
+    };
+}
+/** The latent's means ([128, (n - 1) / 8 + 1, H / 32, W / 32] F32 on the GPU, normalized) of `frames` ([n, 3, H, W]
+ * F32 in [-1, 1] on the GPU, n odd), and the log variance ([1, F, H / 32, W / 32] F32) the encoder gives with them. */
+export function VideoEncoder09.encode(self: VideoEncoder09, frames: Tensor): Vec<Tensor> {
+    const g = self.gpu;
+    let n = frames.shape[0];
+    let h = frames.shape[2] / VAE_PATCH;
+    let w = frames.shape[3] / VAE_PATCH;
+    // Patches: channel k 16 + r 4 + q is color k at row 4 y + q, column 4 x + r; after two lead frames.
+    let x = framesOn(g, n, 3 * VAE_PATCH * VAE_PATCH, h, w);
+    TensorLazy.lazy(
+        frames.reshape(
+            [n, 3, h, VAE_PATCH, w, VAE_PATCH]
+        ).permute(
+            [0, 1, 5, 3, 2, 4]
+        ).reshape(
+            [n, 3 * VAE_PATCH * VAE_PATCH, h, w]
+        )
+    ).evalInto(x.rows(2, n + 2));
+    leads(x);
+    let y = framesOn(g, n, self.input.w.shape[0], h, w);
+    conv3Into(g, x, self.input, y, undefined, true);
+    x = y;
+    for (const b of self.blocks) {
+        if (b.cell.length === 0) { x = pairs(g, b, x, true); continue; }
+        // Stride 2: the conv at every frame and pixel (one frame more, so the count is even), then frames 0, 2, ..
+        // (each reads frames 2 t - 2 .. 2 t) and even pixels (each reads pixels 2 y - 1 .. 2 y + 1).
+        const c = x.shape[1]; const o = b.convs[0].w.shape[0];
+        const wide = framesOn(g, n + 1, c, h, w);
+        TensorLazy.lazy(x).evalInto(wide.rows(0, n + 2));
+        TensorLazy.lazy(x.rows(n + 1, n + 2)).evalInto(wide.rows(n + 2, n + 3));
+        const full = Conv.lazyConv3(
+            b.convs[0].w, wide
+        ).add(
+            TensorLazy.lazy(b.convs[0].b.reshape([1, o, 1])).expand([n + 1, o, h * w])
+        )
+            .evalIn(TensorCore.BF16);
+        const m = (n + 1) / 2;
+        const kept = full.reshape([m, 2, o, h / 2, 2, w / 2, 2]).permute([1, 4, 6, 0, 2, 3, 5])
+            .reshape([8, m * o * (h / 2) * (w / 2)]).rows(0, 1);
+        n = m; h = h / 2; w = w / 2;
+        x = framesOn(g, n, o, h, w);
+        TensorLazy.lazy(kept.reshape([n, o, h, w])).evalInto(x.rows(2, n + 2));
+        leads(x);
+    }
+    let a = framesOn(g, n, x.shape[1], h, w);
+    normed(x, a);
+    const out = framesOn(g, n, self.output.w.shape[0], h, w);
+    conv3Into(g, a, self.output, out, undefined, true);
+    const z = out.rows(2, n + 2).cast(TensorCore.F32);
+    let shift: Vec<f32> = []; let scale: Vec<f32> = [];
+    for (const c of range(0, LATENT)) { shift.push(self.mean[c]); scale.push(1 / f64(self.std[c])); }
+    const means = TensorLazy.lazy(z.slice(1, 0, LATENT).permute([1, 0, 2, 3]))
+        .sub(TensorLazy.lazy(TensorCore.fromData([LATENT, 1, 1, 1], shift).on(g)))
+        .mul(TensorLazy.lazy(TensorCore.fromData([LATENT, 1, 1, 1], scale).on(g)))
+        .evalIn(TensorCore.F32);
+    return [means, z.slice(1, LATENT, LATENT + 1).permute([1, 0, 2, 3])];
+}

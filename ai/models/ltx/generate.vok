@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/ltx/generate: LTX-2.5 from a request to its latents: the request's sizes, the duration head and
+// the sampling loop.
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Memory from "vok/memory";
+import {mt19937} from "vok/random";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Http from "vok/http";
+import * as Compress from "vok/compress";
+import {AUDIO_BINS, AUDIO_CHANNELS} from "./model.vok";
+import {MELS_A_LATENT, MEL_HOP, MEL_RATE} from "./request.vok";
+import {loadTextEncoder} from "./text.vok";
+import {FRAMES_A_LATENT, LATENT, affine, denseAt} from "../../parts/videovae.vok";
+
+// ---- Requests ----------------------------------------------------------------------------
+import {Request, Guide, InPlace, spans, videoPositions, audioPositions} from "./request.vok";
+import * as Weights from "../../weights.vok";
+export {Request, Guide, InPlace, spans, videoPositions, audioPositions} from "./request.vok";
+
+/** The audio latents of a video of `frames` frames at `rate` frames a second, as LTXVEmptyLatentAudio counts them:
+ * its seconds times 25 latents a second (16 kHz, hop 160, 4 mel frames a latent), rounded half to even. */
+export function audioLatents(frames: i64, rate: f64): i64 {
+    return i64(Math.rint(f64(frames) / rate * MEL_RATE / f64(MEL_HOP) / f64(MELS_A_LATENT)));
+}
+
+// ---- The duration head -------------------------------------------------------------------
+/** giz's autoDuration: LTX's duration head (ComfyUI's DurationHead) over a request's connector rows. Each stream's
+ * rows go to 256 values (plus their stream's embedding); one learned query pools them in 4 heads of 64; an MLP (GELU,
+ * tanh form) gives the log of the seconds. */
+export type DurationHead = {
+    video: Linears.Linear;
+    audio: Linears.Linear;
+    videoEmb: Vec<f32>;
+    audioEmb: Vec<f32>;
+    query: Vec<f32>;
+    kv: Tensor;
+    kvBias: Tensor;
+    inW: Vec<f32>; inB: Vec<f32>; outW: Vec<f32>; outB: Vec<f32>; hiddenW: Vec<f32>; hiddenB: Vec<f32>;
+    lastW: Vec<f32>; lastB: Vec<f32>;
+};
+const POOLED: i64 = 256;
+/** The duration head of the checkpoint at PATH on GPU. */
+export function loadDurationHead(path: string, gpu: Gpu): DurationHead throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    const p = "duration_head."; const a = `${p}attention_pooler.cross_attn.`;
+    const inW = Weights.valuesAt(named, `${a}in_proj_weight`);
+    const inB = Weights.valuesAt(named, `${a}in_proj_bias`);
+    return { video: denseAt(named, `${p}video_input_proj`, gpu),
+        audio: denseAt(named, `${p}audio_input_proj`, gpu),
+        videoEmb: Weights.valuesAt(named, `${p}video_modality_emb`),
+        audioEmb: Weights.valuesAt(named, `${p}audio_modality_emb`),
+        query: Weights.valuesAt(named, `${p}attention_pooler.query_tokens`),
+        kv: TensorCore.fromData([2 * POOLED, POOLED], inW.slice(POOLED * POOLED, 3 * POOLED * POOLED)).on(gpu),
+        kvBias: TensorCore.fromData([1, 2 * POOLED], inB.slice(POOLED, 3 * POOLED)).on(gpu),
+        inW: inW, inB: inB, outW: Weights.valuesAt(named, `${a}out_proj.weight`),
+        outB: Weights.valuesAt(named, `${a}out_proj.bias`), hiddenW: Weights.valuesAt(named, `${p}mlp_hidden.weight`),
+        hiddenB: Weights.valuesAt(named, `${p}mlp_hidden.bias`), lastW: Weights.valuesAt(named, `${p}mlp_out.weight`),
+        lastB: Weights.valuesAt(named, `${p}mlp_out.bias`) };
+}
+/** The seconds the head predicts for connector rows `texts` (Ltx.connect). */
+export function DurationHead.seconds(self: DurationHead, texts: Vec<Tensor>): f64 {
+    const g = texts[0].gpu()!;
+    // Each stream's rows at 256 values, then their keys and values (in_proj's last two thirds), on the GPU.
+    let keys: Vec<f32> = []; let rows: i64 = 0;
+    for (const stream of range(0, 2)) {
+        const d = stream === 0 ? self.video : self.audio; const emb = stream === 0 ? self.videoEmb : self.audioEmb;
+        const n = texts[stream].shape[0];
+        const tokens = d.of(texts[stream])
+            .add(
+                TensorLazy.lazy(TensorCore.fromData([1, POOLED], emb).on(g)).expand([n, POOLED])
+            ).evalIn(
+                TensorCore.F32
+            );
+        for (
+            const v of TensorCore.lazyMatmulIn(
+                tokens, false, self.kv, true, -1
+            ).add(
+                TensorLazy.lazy(self.kvBias)
+            ).evalIn(
+                TensorCore.F32
+            ).host().flat()
+        ) {
+            keys.push(v);
+        }
+        rows += n;
+    }
+    // One query over all rows, 4 heads of 64.
+    let query: Vec<f64> = []; for (const v of self.query) { query.push(f64(v)); }
+    const q = affine(self.inW.slice(0, POOLED * POOLED), self.inB.slice(0, POOLED), query);
+    let pooled: Vec<f64> = [];
+    const head = POOLED / 4;
+    for (const h of range(0, 4)) {
+        let scores: Vec<f64> = []; let top = -1.0e300;
+        for (const r of range(0, rows)) {
+            let dot = 0.0;
+            for (const e of range(0, head)) { dot += q[h * head + e] * f64(keys[r * 2 * POOLED + h * head + e]); }
+            scores.push(dot / Math.sqrt(f64(head))); top = Math.max(top, scores[r]);
+        }
+        let total = 0.0; for (const r of range(0, rows)) { scores[r] = Math.exp(scores[r] - top); total += scores[r]; }
+        for (const e of range(0, head)) {
+            let sum = 0.0;
+            for (const r of range(0, rows)) { sum += scores[r] * f64(keys[r * 2 * POOLED + POOLED + h * head + e]); }
+            pooled.push(sum / total);
+        }
+    }
+    let hidden = affine(self.hiddenW, self.hiddenB, affine(self.outW, self.outB, pooled));
+    for (const i of range(0, hidden.length)) {
+        const x = hidden[i];
+        hidden[i] = 0.5 * x * (1.0 + Math.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+    }
+    return Math.exp(affine(self.lastW, self.lastB, hidden)[0]);
+}
+/** `seconds` at `rate` frames a second as frames 1 + 8 k: clamped to `least` .. `most` seconds, then rounded down
+ * to the grid (up, when that falls short of the least). */
+export function durationFrames(seconds: f64, rate: f64, least: f64, most: f64): i64 {
+    const low = Math.maxI64(1, i64(Math.round(least * rate))); const high = i64(Math.round(most * rate));
+    const raw = Math.maxI64(low, Math.minI64(i64(Math.round(seconds * rate)), high));
+    const frames = (raw - 1) / FRAMES_A_LATENT * FRAMES_A_LATENT + 1;
+    if (frames >= low) { return frames; }
+    return Math.minI64((low - 1 + FRAMES_A_LATENT - 1) / FRAMES_A_LATENT * FRAMES_A_LATENT + 1, high);
+}
+
+// ---- Sampling ----------------------------------------------------------------------------
+/** The conditioning of `prompt` ([rows, 6144] F32 on the host, as Ltx.request takes it) from the text encoder file at `path` on `gpu`; the encoder
+ * leaves the GPU before this returns. Its 14.2 GB of layers stay on the card as far as it has room and copy a layer
+ * ahead from the host past that (TextEncoder). */
+export function localText(gpu: Gpu, path: string, prompt: string): Tensor throws string {
+    try {
+        return encodedOnce(path, gpu, prompt);
+    } finally {
+        // The encoder's buffers go back to the GPU for the transformer.
+        Memory.collect(); gpu.trim();
+    }
+}
+/** `prompt` through a text encoder that no caller keeps. */
+function encodedOnce(path: string, gpu: Gpu, prompt: string): Tensor throws string {
+    return (loadTextEncoder(path, gpu)).encode(prompt);
+}
+/** The noise levels of the distilled model's steps, from 1 to 0. */
+export function distilledSigmas(): Vec<f64> {
+    return [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0];
+}
+
+/** Seed `seed`'s noise as ComfyUI's RandomNoise draws it for an audio and video latent (torch.randn of the video
+ * latent [1, 128, frames, height, width], then of the audio latent [1, 8, audio, 16], on one CPU generator), as rows:
+ * [video rows, audio rows]. */
+export function noise(seed: u64, frames: i64, height: i64, width: i64, audio: i64): Vec<Tensor> {
+    let m = mt19937(seed);
+    const pixels = frames * height * width;
+    const v = m.torchNormals(LATENT * pixels);
+    const a = m.torchNormals(AUDIO_CHANNELS * audio * AUDIO_BINS);
+    return [
+        TensorCore.fromData([LATENT, pixels], v).permute([1, 0]),
+        TensorCore.fromData(
+            [AUDIO_CHANNELS, audio, AUDIO_BINS], a
+        ).permute(
+            [1, 0, 2]
+        ).reshape(
+            [audio, AUDIO_CHANNELS * AUDIO_BINS]
+        )
+    ];
+}
+/** noise() for a request with `guides`: drawn over the video's frames and the guides' at the full grid (as ComfyUI
+ * draws it over the latent with the guides appended), the video's rows kept and the guides' rows zero (each step sets
+ * them). */
+export function guidedNoise(
+    seed: u64, frames: i64, height: i64, width: i64, audio: i64, guides: Vec<Guide>
+): Vec<Tensor> {
+    let extra: i64 = 0; let rows: i64 = 0;
+    for (const g of guides) {
+        extra += g.latent.shape[1];
+        rows += g.latent.shape[1] * g.latent.shape[2] * g.latent.shape[3];
+    }
+    const n = noise(seed, frames + extra, height, width, audio);
+    if (rows === extra * height * width) { return n; }
+    let v = n[0].flat().slice(0, LATENT * frames * height * width);
+    for (const _ of range(0, LATENT * rows)) { v.push(0.0); }
+    return [TensorCore.fromData([frames * height * width + rows, LATENT], v), n[1]];
+}
+/** A video latent's rows ([pixels, 128]) as the latent [128, frames, height, width] F32 on the host. */
+export function videoLatent(rows: Tensor, frames: i64, height: i64, width: i64): Tensor {
+    return rows.host().permute([1, 0]).reshape([LATENT, frames, height, width]);
+}

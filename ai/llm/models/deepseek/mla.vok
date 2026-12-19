@@ -1,0 +1,285 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/deepseek/mla: Multi-Head Latent Attention (DeepSeek-V2 / V3) GPU kernels and launcher.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+import * as RowOps from "../../../netops/rows.vok";
+import {linear} from "../../gemm.vok";
+import {loadI64} from "../../kv.vok";
+import {LOCAL, NOPE} from "../../shape.vok";
+import {csa2RopeTailKernel} from "./csa2.vok";
+import {
+    Engine, Layer, W_DESC, W_MAP, W_MLA_KV, W_P, W_PARTS, W_Q, W_Y,
+    addressAt, attentionLayers, descLocal, descRope, descRows
+} from "../../state.vok";
+
+/** Stores compressed MLA `(c_KV || k_R)` per row into `W_MLA_KV`: RMS-norms `c_KV` and applies RoPE to `k_R`. */
+function mlaStoreKvKernel(
+    kvRank: i64, ropeDim: i64, kvaStride: i64, eps: f64, turned: bool, interleaved: bool, maxCtx: i64, layers: i64
+): Kernel {
+    const mlaW = kvRank + ropeDim;
+    let k = K.kernel("mla_store_kv", 256);
+    const kv = k.buffer("kv", K.E_F32); const kva = k.buffer("kva", K.E_F32);
+    const normW = k.buffer("normW", K.E_F32); const rows = k.buffer("rows", K.E_F32);
+    const rope = k.buffer("rope", K.E_F32);
+    const layerAt = k.scalar("layerAt"); const ropeStride = k.scalar("ropeStride");
+    const r = k.gid(); const t = k.tid();
+    const slot = loadI64(k, rows, k.mul(r, k.long(2)));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const src = k.mul(r, k.long(kvaStride));
+    const dst = k.mul(k.add(k.mul(k.add(k.mul(slot, k.long(layers)), layerAt), k.long(maxCtx)), pos), k.long(mlaW));
+    const ss = k.variable(k.float(0.0));
+    const i = k.repeat(t, k.long(kvRank), k.long(256));
+    const v = k.load(kva, k.add(src, i));
+    k.set(ss, k.fma(v, v, k.get(ss)));
+    k.next();
+    const scale = k.rmsScale(k.groupSum(k.get(ss)), kvRank, eps);
+    const j = k.repeat(t, k.long(kvRank), k.long(256));
+    k.store(kv, k.add(dst, j), k.mul(k.mul(k.load(kva, k.add(src, j)), scale), k.load(normW, j)));
+    k.next();
+    const half = ropeDim / 2;
+    k.when(k.lt(t, k.long(half)));
+    const i0 = interleaved ? k.mul(t, k.long(2)) : t;
+    const i1 = interleaved ? k.add(k.mul(t, k.long(2)), k.long(1)) : k.add(t, k.long(half));
+    const a0 = k.load(kva, k.add(src, k.add(k.long(kvRank), i0)));
+    const a1 = k.load(kva, k.add(src, k.add(k.long(kvRank), i1)));
+    if (turned) {
+        const ra = k.add(k.mul(r, ropeStride), k.mul(t, k.long(2)));
+        const c = k.load(rope, ra); const s = k.load(rope, k.add(ra, k.long(1)));
+        k.store(kv, k.add(dst, k.add(k.long(kvRank), i0)), k.sub(k.mul(a0, c), k.mul(a1, s)));
+        k.store(kv, k.add(dst, k.add(k.long(kvRank), i1)), k.add(k.mul(a1, c), k.mul(a0, s)));
+    } else {
+        k.store(kv, k.add(dst, k.add(k.long(kvRank), i0)), a0);
+        k.store(kv, k.add(dst, k.add(k.long(kvRank), i1)), a1);
+    }
+    k.end();
+    return k;
+}
+
+/** Copies cached `c_KV` latents for slot `slot`, positions `[t0..t0+cnt)` into `W_Y` (with optional Hadamard rotation). */
+function mlaGatherLatentKernel(kvRank: i64, ropeDim: i64, maxCtx: i64, layers: i64, rotated: bool): Kernel {
+    const mlaW = kvRank + ropeDim;
+    let k = K.kernel("mla_gather_c", 32);
+    const y = k.buffer("y", K.E_F32); const kv = k.buffer("kv", K.E_F32);
+    const signs = k.buffer("signs", K.E_F32);
+    const slot = k.scalar("slot"); const layerAt = k.scalar("layerAt"); const t0 = k.scalar("t0");
+    const row = k.gid(); const lane = k.tid();
+    const pos = k.add(t0, row);
+    const src = k.mul(k.add(k.mul(k.add(k.mul(slot, k.long(layers)), layerAt), k.long(maxCtx)), pos), k.long(mlaW));
+    const dst = k.mul(row, k.long(kvRank));
+    if (rotated) {
+        const blk = k.repeat(k.long(0), k.long(kvRank), k.long(128));
+        let vals: Vec<i64> = [];
+        for (const q of range(0, 4)) {
+            const idx = k.add(k.mul(lane, k.long(4)), k.long(q));
+            const v = k.load(kv, k.add(src, k.add(blk, idx)));
+            vals.push(k.mul(v, k.load(signs, idx)));
+        }
+        const rot = k.hadamard(vals, lane, 128);
+        for (const q of range(0, 4)) {
+            const idx = k.add(k.mul(lane, k.long(4)), k.long(q));
+            k.store(y, k.add(dst, k.add(blk, idx)), rot[q]);
+        }
+        k.next();
+    } else {
+        const j = k.repeat(lane, k.long(kvRank), k.long(32));
+        k.store(y, k.add(dst, j), k.load(kv, k.add(src, j)));
+        k.next();
+    }
+    return k;
+}
+
+/** Online-softmax MLA attention over one expanded chunk `[t0..t0+cnt)` for all rows belonging to `slot`. */
+function mlaAttendChunkKernel(
+    heads: i64, nope: i64, ropeDim: i64, vd: i64, kvRank: i64, qStride: i64, kvbStride: i64,
+    scale: f64, maxCtx: i64, layers: i64, window: i64
+): Kernel {
+    const hd = nope + ropeDim; const mlaW = kvRank + ropeDim; const headStride = nope + vd;
+    const partW = vd + 2;
+    let k = K.kernel("mla_attend_chunk", 128);
+    const parts = k.buffer("parts", K.E_F32); const q = k.buffer("q", K.E_F32);
+    const kvExp = k.buffer("kvExp", K.E_F32); const kvLat = k.buffer("kvLat", K.E_F32);
+    const rows = k.buffer("rows", K.E_F32);
+    const targetSlot = k.scalar("slot"); const layerAt = k.scalar("layerAt");
+    const t0 = k.scalar("t0"); const cnt = k.scalar("cnt"); const own = k.scalar("own");
+    const g = k.gid(); const lane = k.tid();
+    const r = k.udiv(g, k.long(heads)); const h = k.urem(g, k.long(heads));
+    const s = loadI64(k, rows, k.mul(r, k.long(2)));
+    k.when(k.eq(s, targetSlot));
+    const pos = loadI64(k, rows, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const visible = k.select(k.gt(own, k.long(1)), own, k.add(pos, own));
+    const low = window > 0 ? k.max(k.long(0), k.sub(visible, k.long(window))) : k.long(0);
+    const pBase = k.mul(g, k.long(partW));
+    const firstChunk = k.eq(t0, k.long(0));
+    const mVar = k.variable(k.select(firstChunk, k.float(-1.0e30), k.load(parts, k.add(pBase, k.long(vd)))));
+    const lVar = k.variable(k.select(firstChunk, k.float(0.0), k.load(parts, k.add(pBase, k.long(vd + 1)))));
+    const acc = k.workgroup(K.E_F32, vd);
+    const zi = k.repeat(lane, k.long(vd), k.long(128));
+    k.sstore(acc, zi, k.select(firstChunk, k.float(0.0), k.load(parts, k.add(pBase, zi))));
+    k.next();
+    k.barrier();
+    const qBase = k.add(k.mul(r, k.long(qStride)), k.mul(h, k.long(hd)));
+    const latSlotBase = k.mul(k.add(k.mul(s, k.long(layers)), layerAt), k.long(maxCtx));
+    const ti = k.repeat(k.long(0), cnt, k.long(1));
+    const t = k.add(t0, ti);
+    k.when(k.and(k.ge(t, low), k.lt(t, visible)));
+    const kBase = k.add(k.mul(ti, k.long(kvbStride)), k.mul(h, k.long(headStride)));
+    const krBase = k.add(k.mul(k.add(latSlotBase, t), k.long(mlaW)), k.long(kvRank));
+    const dot = k.variable(k.float(0.0));
+    const d1 = k.repeat(lane, k.long(nope), k.long(128));
+    k.set(dot, k.fma(k.load(q, k.add(qBase, d1)), k.load(kvExp, k.add(kBase, d1)), k.get(dot)));
+    k.next();
+    const d2 = k.repeat(lane, k.long(ropeDim), k.long(128));
+    k.set(dot, k.fma(k.load(q, k.add(qBase, k.add(k.long(nope), d2))), k.load(kvLat, k.add(krBase, d2)), k.get(dot)));
+    k.next();
+    const sc = k.mul(k.groupSum(k.get(dot)), k.float(scale));
+    const oldM = k.get(mVar);
+    const newM = k.max(oldM, sc);
+    const alpha = k.exp(k.sub(oldM, newM));
+    const beta = k.exp(k.sub(sc, newM));
+    k.set(mVar, newM);
+    k.set(lVar, k.fma(k.get(lVar), alpha, beta));
+    const vBase = k.add(kBase, k.long(nope));
+    const vi = k.repeat(lane, k.long(vd), k.long(128));
+    k.sstore(acc, vi, k.fma(k.sload(acc, vi), alpha, k.mul(beta, k.load(kvExp, k.add(vBase, vi)))));
+    k.next();
+    k.barrier();
+    k.end();
+    k.next();
+    const wi = k.repeat(lane, k.long(vd), k.long(128));
+    k.store(parts, k.add(pBase, wi), k.sload(acc, wi));
+    k.next();
+    k.when(k.eq(lane, k.long(0)));
+    k.store(parts, k.add(pBase, k.long(vd)), k.get(mVar));
+    k.store(parts, k.add(pBase, k.long(vd + 1)), k.get(lVar));
+    k.end();
+    k.end();
+    return k;
+}
+
+/** Finalizes MLA attention outputs (`acc / l`) into `W_Y` with optional block-128 Hadamard rotation for `o_proj`. */
+function mlaFinalizeKernel(heads: i64, vd: i64, rotated: bool): Kernel {
+    const outW = heads * vd; const partW = vd + 2;
+    let k = K.kernel("mla_finalize", 32);
+    const y = k.buffer("y", K.E_F32); const parts = k.buffer("parts", K.E_F32);
+    const signs = k.buffer("signs", K.E_F32);
+    const r = k.gid(); const lane = k.tid();
+    const dst = k.mul(r, k.long(outW));
+    if (rotated) {
+        const blk = k.repeat(k.long(0), k.long(outW), k.long(128));
+        let vals: Vec<i64> = [];
+        for (const q of range(0, 4)) {
+            const idx = k.add(k.mul(lane, k.long(4)), k.long(q));
+            const c = k.add(blk, idx);
+            const h = k.udiv(c, k.long(vd)); const d = k.urem(c, k.long(vd));
+            const pBase = k.mul(k.add(k.mul(r, k.long(heads)), h), k.long(partW));
+            const inv = k.div(k.float(1.0), k.max(k.load(parts, k.add(pBase, k.long(vd + 1))), k.float(1.0e-20)));
+            const val = k.mul(k.load(parts, k.add(pBase, d)), inv);
+            vals.push(k.mul(val, k.load(signs, idx)));
+        }
+        const rot = k.hadamard(vals, lane, 128);
+        for (const q of range(0, 4)) {
+            const idx = k.add(k.mul(lane, k.long(4)), k.long(q));
+            k.store(y, k.add(dst, k.add(blk, idx)), rot[q]);
+        }
+        k.next();
+    } else {
+        const c = k.repeat(lane, k.long(outW), k.long(32));
+        const h = k.udiv(c, k.long(vd)); const d = k.urem(c, k.long(vd));
+        const pBase = k.mul(k.add(k.mul(r, k.long(heads)), h), k.long(partW));
+        const inv = k.div(k.float(1.0), k.max(k.load(parts, k.add(pBase, k.long(vd + 1))), k.float(1.0e-20)));
+        k.store(y, k.add(dst, c), k.mul(k.load(parts, k.add(pBase, d)), inv));
+        k.next();
+    }
+    return k;
+}
+
+/** Multi-Head Latent Attention (DeepSeek-V2/V3) on GPU: caches compressed `(c_KV || k_R)` in `W_MLA_KV` and attends
+ * across cached chunks using `kv_b_proj` and online softmax. */
+export function launchMlaAttention(
+    e: Engine, g: Gpu, layer: Layer, n: i64, own: i64, out: u64, add: bool
+): void {
+    const m = e.model; const a = m.arch; const big = e.rows;
+    const Y = e.device.work[W_Y].address(); const P = e.device.work[W_P].address();
+    const Q = e.device.work[W_Q].address(); const KV = e.device.work[W_MLA_KV].address();
+    const PARTS = e.device.work[W_PARTS].address();
+    const d = m.signs[0].address();
+    const rowsAt = addressAt(e.device.work[W_DESC], descRows(big));
+    const local = layer.rope === LOCAL && a.local.length > 0;
+    const ropeAt = addressAt(e.device.work[W_DESC], local ? descLocal(a, big) : descRope(big));
+    const turned = layer.rope !== NOPE;
+    const attnLayers = attentionLayers(a);
+    const ropeStride = local ? 2 * a.local.length : 2 * a.rope.length;
+    // 1. kva projection + RMSNorm(c_KV) + RoPE(k_R) -> compressed W_MLA_KV.
+    const kvaW = m.linearWidth(layer.kva);
+    linear(e, g, m.device[layer.kva], Y, P, n, false);
+    const storeK = g.compile(
+        `llm mla_store_kv ${a.kvLoraRank} ${a.qkRopeDim} ${kvaW} ${a.eps} ${turned} ${a.interleaved} ${e.context} ${attnLayers}`,
+        (): Kernel => mlaStoreKvKernel(a.kvLoraRank, a.qkRopeDim, kvaW, a.eps, turned, a.interleaved, e.context, attnLayers)
+    );
+    g.launch(storeK, n, 256, [KV, P, m.deviceSmall[layer.kvan].address(), rowsAt, ropeAt, u64(layer.at), u64(ropeStride)])!;
+    // 2. Query projection (qa -> qan -> qb or direct q_proj) + RoPE on q_rope.
+    let qStride: i64 = 0;
+    if (layer.qa >= 0) {
+        linear(e, g, m.device[layer.qa], Y, P, n, false);
+        RowOps.normRotateInto(
+            g, n, a.qLoraRank, a.eps, !a.plain, a.qLoraRank, 0, Y, P,
+            m.deviceSmall[layer.qan].address(), d, e.device.work[W_MAP].address(), true
+        );
+        qStride = m.linearWidth(layer.qb);
+        linear(e, g, m.device[layer.qb], Y, Q, n, false);
+    } else {
+        qStride = m.linearWidth(layer.qkv);
+        linear(e, g, m.device[layer.qkv], Y, Q, n, false);
+    }
+    if (turned) {
+        const total = n * a.heads * (a.qkRopeDim / 2);
+        const ropeQ = g.compile(
+            `llm mla_rope_q ${a.heads} ${a.qkNopeDim} ${a.qkRopeDim} ${qStride} ${a.interleaved}`,
+            (): Kernel => csa2RopeTailKernel(a.heads, a.qkNopeDim + a.qkRopeDim, a.qkRopeDim, qStride, a.interleaved, false)
+        );
+        g.launch(ropeQ, (total + 255) / 256, 256, [Q, ropeAt, u64(total), u64(ropeStride)])!;
+    }
+    // 3. Per-slot chunked kv_b_proj expansion + online-softmax attention.
+    const desc = g.download(e.device.work[W_DESC], 2 * n);
+    let maxVis = new Map<i64, i64>();
+    for (const r of range(0, n)) {
+        const s = i64(desc[2 * r]); const pos = i64(desc[2 * r + 1]);
+        const vis = own > 1 ? own : pos + own;
+        const prev = maxVis.get(s) ?? 0;
+        if (vis > prev) { maxVis.set(s, vis); }
+    }
+    const kvbW = m.linearWidth(layer.kvb);
+    const gatherK = g.compile(
+        `llm mla_gather_c ${a.kvLoraRank} ${a.qkRopeDim} ${e.context} ${attnLayers} ${!a.plain}`,
+        (): Kernel => mlaGatherLatentKernel(a.kvLoraRank, a.qkRopeDim, e.context, attnLayers, !a.plain)
+    );
+    const attendK = g.compile(
+        `llm mla_attend ${a.heads} ${a.qkNopeDim} ${a.qkRopeDim} ${a.vHeadDim} ${a.kvLoraRank} ${qStride} ${kvbW} ${a.scale} ${e.context} ${attnLayers} ${layer.window}`,
+        (): Kernel => mlaAttendChunkKernel(
+            a.heads, a.qkNopeDim, a.qkRopeDim, a.vHeadDim, a.kvLoraRank, qStride, kvbW,
+            a.scale, e.context, attnLayers, layer.window
+        )
+    );
+    for (const s of maxVis.keys()) {
+        const vis = maxVis.get(s)!;
+        for (let t0: i64 = 0; t0 < vis; t0 += big) {
+            const cnt = Math.minI64(big, vis - t0);
+            g.launch(gatherK, cnt, 32, [Y, KV, d, u64(s), u64(layer.at), u64(t0)])!;
+            linear(e, g, m.device[layer.kvb], Y, P, cnt, false);
+            g.launch(attendK, n * a.heads, 128,
+                [PARTS, Q, P, KV, rowsAt, u64(s), u64(layer.at), u64(t0), u64(cnt), u64(own)])!;
+        }
+    }
+    // 4. Finalize acc / l into W_Y and project via o_proj.
+    const finK = g.compile(
+        `llm mla_finalize ${a.heads} ${a.vHeadDim} ${!a.plain}`,
+        (): Kernel => mlaFinalizeKernel(a.heads, a.vHeadDim, !a.plain)
+    );
+    g.launch(finK, n, 32, [Y, PARTS, d])!;
+    linear(e, g, m.device[layer.o], Y, out, n, add);
+}

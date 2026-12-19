@@ -1,0 +1,1233 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/netops/attention: attention on Tensors: plain, over packed rows of many sequences, and over a neighborhood.
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import * as Math from "vok/math";
+import {BF16, F32, Tensor, fromData} from "../tensor/core.vok";
+import {keyOf} from "../tensor/gpu.vok";
+import {Key, key} from "../tensor/random.vok";
+import {onDevice, placedOn} from "../tensor/core.vok";
+import {attention8, headPrep, prepAt} from "./attention8.vok";
+import {Boost, HeadPrep, KEYS, QUERIES, QUERIES8, RowLanes, rowLanes, copyHeadRows, copyRows, RowAt} from "./attentioncommon.vok";
+export {Boost, HeadPrep, KEYS, QUERIES, QUERIES8, rowLanes, copyHeadRows} from "./attentioncommon.vok";
+import {seedWord, uniform} from "./rows.vok";
+import * as Tile from "../tile/ir.vok";
+import {ELEMENTS, each, eachRun, kernel, room} from "../tile/launch.vok";
+
+// ---- Attention -----------------------------------------------------------------------
+/** Scaled dot-product attention, softmax(q kᵀ scale) v, without the (tq, tk) matrix of scores, of `heads` heads side
+ * by side: q (b, tq, heads d), k (b, tk, kv d) and v (b, tk, kv e) give (b, tq, heads e), query head h over key and
+ * value head h / (heads / kv) (grouped-query attention: no copy of a key head for each query head). With `causal`,
+ * query i sees the keys up to i + tk - tq (a decoder's mask; with a KV cache tq < tk), and with `window` > 0 only the
+ * last `window` of those (itself and the window - 1 keys before it: a sliding-window layer's mask). With `rate` > 0
+ * each weight is dropped at that rate (the mask of `key`'s word ((b heads + h) tq + i) tk + j, as Tensor.dropout draws
+ * it for the weights of (b heads, tq, tk)) and the rest scaled by 1 / (1 - rate). With `lengths` ((b, 1) F32 whole
+ * numbers where q is), a sequence's queries see only its first that many keys (a batch of sequences padded to tk).
+ *
+ * One Tile program on the CPU and a GPU, so they give the same bits: the keys go in blocks of 16; the block's maximum
+ * m' gives c = e^(m - m') and the weights e^(s - m'); the sum l becomes l c plus the weights' sum, and the output
+ * a c plus the weights times the values; the result is a / l. attentionRows is the fast path on matrix cores for
+ * a transformer's packed BF16 rows.
+ *
+ * Gives the output and each query's m + log l of each head ((b, tq, heads)): a weight is then e^(score - it), so a
+ * backward pass makes the weights again with no softmax over (tq, tk). With `half` the products' operands are BF16
+ * (P rounded as it enters its product) and the weights the GPU's exp2 (Tile.exp2), in blocks of 64 queries and keys
+ * on the matrix cores, as a training step's under autocast. */
+export function attended(
+    q: Tensor, k: Tensor, v: Tensor, scale: f64, causal: bool, rate: f64, key: Key, window: i64 = 0, half: bool = false,
+    heads: i64 = 1, radius: i64 = 0, lengths: Option<Tensor> = undefined
+): Vec<Tensor> {
+    const h = headsOf(q, k, v, heads); const b = h.b; const tq = h.tq; const tk = h.tk; const d = h.d; const e = h.e;
+    assert(!causal || tq <= tk);
+    assert(window === 0 || causal);
+    assert(radius >= 0 && (radius === 0 || (!causal && tq === tk)));
+    assert(rate >= 0 && rate < 1);
+    // F32 products on FMA units take blocks of 16; BF16 ones fill a matrix-core tile of 64 by 64.
+    const block: i64 = half && d + e <= 256 ? 64 : 16;
+    const rows = Tile.cdiv(tq, block) * block; const x = q.reshape([b * tq, heads * d]);
+    if (b * tq * e === 0) { return [room(x, [b, tq, heads * e]), room(x, [b, tq, heads])]; }
+    let ts = [room(x, [b * rows, heads * e]), operand(x, half), operand(k.reshape([b * tk, h.kv * d]), half),
+        operand(v.reshape([b * tk, h.kv * e]), half)];
+    // The key words in 16-bit halves: a host scalar is F32, exact below 2^24.
+    for (const w of [key.k0 >> 16u, key.k0 & 65535u, key.k1 >> 16u, key.k1 & 65535u]) { ts.push(fromData([1], [f64(w)])); }
+    ts.push(room(x, [b * rows, heads]));
+    if (lengths !== undefined) { assert(lengths!.shape.length === 2 && lengths!.shape[0] === b && lengths!.shape[1] === 1); ts.push(lengths!); }
+    const args = [f64(tq), f64(tk), f64(d), f64(e), Math.roundF32(scale), causal ? 1 : 0, Math.roundF32(rate),
+        Math.roundF32(1 / (1 - rate)), f64(window), f64(block), half ? 1 : 0, f64(heads), f64(heads / h.kv), f64(radius), lengths !== undefined ? 1 : 0];
+    const made = ATTENTION.run([rows / block, b * heads], ts, args);
+    const out = made[0].reshape([b, rows, heads * e]); const sums = made[1].reshape([b, rows, heads]);
+    return rows === tq ? [out, sums] : [out.slice(1, 0, tq), sums.slice(1, 0, tq)];
+}
+/** The sizes of an attention of `heads` heads side by side: b, tq, tk, a query and key head's d, a value head's e,
+ * and the key and value heads kv (heads a multiple of them). */
+type Heads = { b: i64; tq: i64; tk: i64; d: i64; e: i64; kv: i64; };
+function headsOf(q: Tensor, k: Tensor, v: Tensor, heads: i64): Heads {
+    assert(q.shape.length === 3 && k.shape.length === 3 && v.shape.length === 3 && heads > 0 && q.shape[2] % heads === 0);
+    const d = q.shape[2] / heads; const kv = k.shape[2] / Math.maxI64(d, 1);
+    assert(k.shape[0] === q.shape[0] && v.shape[0] === q.shape[0] && v.shape[1] === k.shape[1]);
+    assert(kv > 0 && kv * d === k.shape[2] && heads % kv === 0 && v.shape[2] % kv === 0);
+    return { b: q.shape[0], tq: q.shape[1], tk: k.shape[1], d: d, e: v.shape[2] / kv, kv: kv };
+}
+/** t as a product's operand on the matrix cores with `half`: BF16 once here, not again in each turn of a kernel. */
+function operand(t: Tensor, half: bool): Tensor { return half && t.gpu() !== undefined ? t.cast(BF16) : t; }
+/** Rows x (the last axis `width`; row r at position (r / heads) % t of cos and sin, [t, width]: `heads` rows a
+ * position, as a token's heads side by side) turned by their positions: x cos + (-x2, x1) sin for the halves x1 and
+ * x2 of a row's first 2 half dimensions (the others times cos, which is 1 there). With `back` the opposite turn (sin
+ * negated): the gradient's. One elementwise pass, not a product with a matrix that swaps the halves. */
+export function rotated(x: Tensor, cos: Tensor, sin: Tensor, half: i64, back: bool, heads: i64 = 1, roundProducts: bool = false): Tensor {
+    const width = x.shape[x.shape.length - 1];
+    assert(cos.shape.length === 2 && cos.shape[1] === width && 2 * half <= width);
+    return eachRun(ROTATED, room(x, x.shape, roundProducts ? BF16 : F32), [x, cos, sin],
+        [f64(width), f64(cos.shape[0]), f64(half), back ? -1 : 1, f64(heads), roundProducts ? 1 : 0]);
+}
+/** Element e of rotated: its row's partner element times sin, with the sign of its half. */
+const ROTATED = kernel((p, a): void => {
+    const width = i64(a[0]); const t = i64(a[1]); const half = i64(a[2]); const sign = a[3]; const heads = i64(a[4]);
+    const x = p.read(1, [ELEMENTS]); const cos = p.read(2, [ELEMENTS]); const sin = p.read(3, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const w = p.integer(width); const j = e.rem(w); const h = p.integer(half);
+        const at = e.div(w).div(p.integer(heads)).rem(p.integer(t)).mul(w).add(j);
+        const low = j.lt(h); const high = j.ge(h).and(j.lt(p.integer(2 * half)));
+        const partner = low.select(e.add(h), high.select(e.sub(h), e));
+        const turn = x.gather(partner).mul(sin.gather(at)).mul(low.select(p.k(-sign), p.k(sign)));
+        const keep = x.gather(e).mul(cos.gather(at));
+        return a[5] === 0 ? keep.add(turn) : keep.to(Tile.BF16).add(turn.to(Tile.BF16));
+    });
+});
+/** The heads of rows x (`heads` heads of `head` from column `from`) into `out` (from column `to`; BF16 or F32), each
+ * through its layer norm when `norm` holds its weight and bias ([head] each, eps `eps`), then, when `at` holds the
+ * rows' 2D positions ([rows, 2]: y, x; F32), turned as CroCo's RoPE2D (DUSt3R, VGGT, Pi3): a head's first half by y,
+ * its second by x, each half as its two quarters (x cos + (-x2, x1) sin) at frequencies base^(-2k / (head / 2)),
+ * k < head / 4. Neither: a copy. One pass. */
+export function turned2d(
+    out: Tensor, x: Tensor, heads: i64, head: i64, from: i64, to: i64, norm: Vec<Tensor>, eps: f64, at: Option<Tensor>,
+    base: f64
+): void {
+    // What stands for the positions or the norm that a call does not give (never read): made only for such a call.
+    const rows = x.shape[0];
+    const none = at === undefined || norm.length === 0 ? placedOn(fromData([1, 2], [0, 0]), x.gpu()) : x;
+    const w = norm.length > 0 ? norm[0].reshape([1, head]) : none; const b = norm.length > 0 ? norm[1].reshape([1, head]) : none;
+    TURNED2D.run([heads, Tile.cdiv(rows, TURNED_ROWS)], [out, x, at ?? none, w, b],
+        [f64(head), f64(from), f64(to), norm.length > 0 ? 1 : 0, at !== undefined ? Math.log(base) : 0, eps,
+            at !== undefined ? 1 : 0]);
+}
+/** The rows a program of turned2d takes. */
+const TURNED_ROWS: i64 = 64;
+/** Program (head, block of rows) of turned2d: the head's four quarters as [rows, head / 4] tiles. */
+const TURNED2D = kernel((p, a): void => {
+    const head = i64(a[0]); const quarter = head / 4; const R = TURNED_ROWS;
+    const normed = a[3] > 0; const turned = a[6] > 0;
+    const h = p.id(0); const r = p.id(1).mul(p.int(R));
+    const X = p.read(1, [R, quarter]); const O = p.write(0, [R, quarter]);
+    const start = h.mul(p.int(head));
+    let q: Vec<Tile.Tile> = [];
+    for (const i of range(0, 4)) { q.push(X.window([r, start.add(p.int(i64(a[1]) + i * quarter))])); }
+    if (normed) {
+        const W = p.read(3, [1, quarter]); const B = p.read(4, [1, quarter]);
+        const mean = q[0].add(q[1]).add(q[2]).add(q[3]).sum(1).mul(p.k(1 / f64(head)));
+        let d: Vec<Tile.Tile> = []; for (const t of q) { d.push(t.sub(mean)); }
+        const by = d[0].mul(d[0]).add(d[1].mul(d[1])).add(d[2].mul(d[2])).add(d[3].mul(d[3])).sum(1)
+            .mul(p.k(1 / f64(head))).add(p.k(a[5])).rsqrt();
+        q = [];
+        for (const i of range(0, 4)) {
+            const at = [p.int(0), p.int(i * quarter)];
+            q.push(d[i].mul(by).mul(W.window(at)).add(B.window(at)));
+        }
+    }
+    if (turned) {
+        const P = p.read(2, [R, 1]);
+        const k = p.iota([1, quarter], 1, Tile.F32).mul(p.k(-2 * a[4] / f64(2 * quarter))).exp();
+        for (const half of range(0, 2)) {
+            const angle = P.window([r, p.int(half)]).mul(k);
+            const sin = angle.sin(); const cos = angle.add(p.k(1.5707963267948966)).sin();
+            const lo = q[2 * half]; const hi = q[2 * half + 1];
+            q[2 * half] = lo.mul(cos).sub(hi.mul(sin)); q[2 * half + 1] = hi.mul(cos).add(lo.mul(sin));
+        }
+    }
+    for (const i of range(0, 4)) { O.putWindow(q[i], [r, start.add(p.int(i64(a[2]) + i * quarter))]); }
+});
+/** attended's output alone. */
+export function attention(
+    q: Tensor, k: Tensor, v: Tensor, scale: f64, causal: bool, rate: f64, key: Key, window: i64 = 0
+): Tensor {
+    return attended(q, k, v, scale, causal, rate, key, window)[0];
+}
+/** The columns of a head's block t ([rows, D], D the head's width n rounded up to a power of two) past n zero: the
+ * next head's there. Nothing when D is n. */
+function headColumns(p: Tile.Program, t: Tile.Tile, n: i64): Tile.Tile {
+    if (t.shape[1] === n) { return t; }
+    return p.iota([1, t.shape[1]], 1, Tile.I32).lt(p.integer(n, [1, 1], Tile.I32)).select(t, p.k(0).to(t.dtype));
+}
+/** Where a head's block of width n may be written: its columns before n (none past them when D is n). */
+function headMask(p: Tile.Program, wide: i64, n: i64): Option<Tile.Tile> {
+    if (wide === n) { return undefined; }
+    return p.iota([1, wide], 1, Tile.I32).lt(p.integer(n, [1, 1], Tile.I32));
+}
+/** Program (g, batch heads + head): queries B g.. of the batch's head over its keys in blocks of B, with a running
+ * maximum, sum and output per query (Tile's dot and sums, so the CPU and a GPU give the same bits); with `half` its
+ * products' operands are BF16 (matrix cores) and its weights the GPU's exp2, as attendedGrad's. */
+export const ATTENTION = kernel((p, a): void => {
+    const tq = i64(a[0]); const tk = i64(a[1]); const causal = a[5] > 0; const window = i64(a[8]); const radius = i64(a[13]);
+    const d = i64(a[2]); const e = i64(a[3]); const D = Tile.block(d); const E = Tile.block(e); const ninf = p.k(-1.0 / 0.0);
+    const B = i64(a[9]); const half = a[10] > 0; const bf = (t: Tile.Tile): Tile.Tile => half ? t.to(Tile.BF16) : t;
+    // With `half` scores are in units of log2 (times log2(e)) and weights 2^(s - m) by the GPU's exp2.
+    const unit = half ? a[4] * Math.LOG2E : a[4]; const ex = (t: Tile.Tile): Tile.Tile => half ? t.exp2() : t.exp();
+    const g = p.id(0); const bb = p.id(1); const z = p.int(0); const step = p.int(B); const shift = tk - tq + 1;
+    // Program bb is head `head` of batch `batch`; it reads key and value head kh.
+    const batch = bb.div(p.int(i64(a[11]))); const head = bb.rem(p.int(i64(a[11]))); const kh = head.div(p.int(i64(a[12])));
+    const i32 = (v: i64): Tile.Tile => p.integer(v, [1, 1], Tile.I32);
+    // The body stands alone (its CPU unit holds it alone): headColumns and headMask, here.
+    const cut = (t: Tile.Tile, n: i64): Tile.Tile => t.shape[1] === n ? t : p.iota([1, t.shape[1]], 1, Tile.I32).lt(i32(n)).select(t, p.k(0).to(t.dtype));
+    const Q = bf(cut(p.read(1, [B, D]).window([batch.mul(p.int(tq)).add(g.mul(step)), head.mul(p.int(d))]), d));
+    const K = p.read(2, [B, D]); const V = p.read(3, [B, E]); const base = batch.mul(p.int(tk));
+    const kc = kh.mul(p.int(d)); const vc = kh.mul(p.int(e));
+    // Query i sees keys lower <= key < limit; the group's blocks span its first row's lower to its last row's limit.
+    const i = p.iota([B, 1], 0, Tile.I32).add(g.mul(step).value(Tile.I32));
+    const whole = causal ? i.add(i32(shift)) : radius > 0 ? i.add(i32(radius + 1)).minimum(i32(tk)) : i32(tk);
+    // A sequence padded to tk: its own length (input 9) caps every query's keys.
+    const limit = a.length > 14 && a[14] > 0 ? whole.minimum(p.read(9, [1, 1]).window([batch, z]).to(Tile.I32)) : whole;
+    const lower = radius > 0 ? i.sub(i32(radius)).maximum(i32(0)) : window > 0 ? limit.sub(i32(window)).maximum(i32(0)) : i32(0);
+    const first = g.mul(step); const last = first.add(p.int(B - 1)).minimum(p.int(tq - 1));
+    const end = causal ? last.add(p.int(shift)) : radius > 0 ? last.add(p.int(radius + 1)).minimum(p.int(tk)) : p.int(tk);
+    const start = radius > 0 ? first.sub(p.int(radius)).maximum(z).div(step)
+        : window > 0 ? first.add(p.int(shift)).sub(p.int(window)).maximum(z).div(step) : z;
+    const row = i.to(Tile.I64).add(bb.mul(p.int(tq)).value(Tile.I64)).mul(p.integer(tk));
+    const c = p.loop(start, end.add(p.int(B - 1)).div(step), [p.full([B, 1], -1.0 / 0.0), p.zeros([B, 1]), p.zeros([B, E])],
+        (j, s): Vec<Tile.Tile> => {
+            const at = base.add(j.mul(step)); const keys = p.iota([1, B], 1, Tile.I32).add(j.mul(step).value(Tile.I32));
+            const seen = keys.lt(limit).and(keys.ge(lower));
+            const sc = seen.select(Q.dot(bf(K.window([at, kc])).transpose()).mul(p.k(unit)), ninf);
+            const m = s[0].maximum(sc.max(1));
+            // A row with no key yet keeps -inf: its weights and its old sum's factor are then 0, not NaN.
+            const top = m.eq(ninf).select(p.k(0), m);
+            const w = ex(sc.sub(top)); const alpha = ex(s[0].sub(top));
+            let dropped = w;
+            if (a[6] > 0) {
+                const u = uniform(p, row.add(keys.to(Tile.I64)), seedWord(p, 4), seedWord(p, 6));
+                dropped = u.ge(p.k(a[6])).select(w.mul(p.k(a[7])), p.k(0));
+            }
+            const live = p.iota([B, 1], 0, Tile.I32).add(j.mul(step).value(Tile.I32)).lt(i32(tk));
+            // A zero of V's type keeps the select BF16: an F32 zero made it F32, rounded again each turn.
+            const vs = bf(live.select(V.window([at, vc]), bf(p.k(0))));
+            return [m, s[1].mul(alpha).add(w.sum(1)), s[2].mul(alpha).add(bf(dropped).dot(vs))];
+    });
+    const at = batch.mul(p.int(Tile.cdiv(tq, B) * B)).add(g.mul(step));
+    const mask: Option<Tile.Tile> = E === e ? undefined : p.iota([1, E], 1, Tile.I32).lt(i32(e));
+    p.write(0, [B, E]).putWindow(c[2].div(c[1]), [at, head.mul(p.int(e))], mask);
+    p.write(8, [B, 1]).putWindow((half ? c[0].mul(p.k(0.6931471805599453)) : c[0]).add(c[1].log()), [at, head]);
+});
+/** The gradients of attended's q, k and v from the output's dy, without the (tq, tk) weights: its output `out` and
+ * each query's log sum `sums` ((b, tq, heads)) make each block of weights P again. With D = rowsum(dy out), dP = dy vᵀ
+ * (times the dropout mask over 1 - rate) and dS = P (dP - D) scale: dq = dS k (one program a block of queries of a
+ * head over its keys), dk = dSᵀ q and dv = Pdᵀ dy (one a block of keys of a key head over the queries of its query
+ * heads), so no sum crosses programs. Tile on the CPU and a GPU, as attended (FlashAttention-2's backward pass). With
+ * `half` every product's operands are BF16 (matrix cores; P and dS rounded as they enter theirs) and P the GPU's
+ * exp2, as a training step's under autocast. */
+export function attendedGrad(
+    q: Tensor, k: Tensor, v: Tensor, out: Tensor, sums: Tensor, dy: Tensor, scale: f64, causal: bool, rate: f64, key: Key,
+    half: bool = false, heads: i64 = 1
+): Vec<Tensor> {
+    const h = headsOf(q, k, v, heads); const b = h.b; const tq = h.tq; const tk = h.tk; const d = h.d; const e = h.e;
+    assert(dy.shape[0] === b && dy.shape[1] === tq && dy.shape[2] === heads * e && (!causal || tq <= tk));
+    const x = q.reshape([b * tq, heads * d]);
+    if (b * tq * tk === 0) { return [room(x, q.shape), room(x, k.shape), room(x, v.shape)]; }
+    // The queries (and keys) a program takes at once, and its loops' step: 32 where its blocks fit a GPU's 64 KB of
+    // workgroup memory (heads to 128 in BF16, to 64 in F32) and the rows need more than one block of 16, else 16 (a
+    // block of 32 for 12 rows computes seven cells for each one that counts).
+    // Small training batches must not pay for a full 16-row tile. The CPU Tile path executes every cell in the
+    // block, so a four-row sequence otherwise evaluates 16x16 work for four live rows.
+    const widest = Math.maxI64(tq, tk);
+    const block: i64 = d + e <= (half ? 256 : 128) && widest > 16 ? 32 : widest <= 4 ? 4 : widest <= 8 ? 8 : 16;
+    const rowsQ = Tile.cdiv(tq, block) * block; const rowsK = Tile.cdiv(tk, block) * block;
+    const dsum = dy.mul(out).reshape([b * tq, heads, e]).sumTo([b * tq, heads, 1]);
+    let ts = [operand(x, half), operand(k.reshape([b * tk, h.kv * d]), half), operand(v.reshape([b * tk, h.kv * e]), half),
+        operand(dy.reshape([b * tq, heads * e]), half), sums.reshape([b * tq, heads]), dsum.reshape([b * tq, heads])];
+    for (const w of [key.k0 >> 16u, key.k0 & 65535u, key.k1 >> 16u, key.k1 & 65535u]) { ts.push(fromData([1], [f64(w)])); }
+    const args = [f64(tq), f64(tk), f64(d), f64(e), Math.roundF32(scale), causal ? 1 : 0, Math.roundF32(rate),
+        Math.roundF32(1 / (1 - rate)), half ? 1 : 0, f64(block), f64(heads), f64(heads / h.kv)];
+    const dq = ATTENTION_DQ.run([rowsQ / block, b * heads], [room(x, [b * rowsQ, heads * d])].concat(ts), args)[0]
+        .reshape([b, rowsQ, heads * d]);
+    const kv = ATTENTION_DKV.run([rowsK / block, b * h.kv], [room(x, [b * rowsK, h.kv * d]), room(x, [b * rowsK, h.kv * e])].concat(ts), args);
+    const dk = kv[0].reshape([b, rowsK, h.kv * d]); const dv = kv[1].reshape([b, rowsK, h.kv * e]);
+    return [rowsQ === tq ? dq : dq.slice(1, 0, tq), rowsK === tk ? dk : dk.slice(1, 0, tk), rowsK === tk ? dv : dv.slice(1, 0, tk)];
+}
+/** The parts both backward programs share, of the bindings after the written ones (`at`): q, k, v, dy, sums, D, then
+ * the key's four words; a head's d and e, D and E rounded up to powers of two, and the heads H in groups of G. */
+type Grads = {
+    p: Tile.Program; a: Vec<f64>; at: i64; d: i64; e: i64; D: i64; E: i64; tq: i64; tk: i64; B: i64; H: i64; G: i64;
+    ins: Vec<Tile.In>;
+};
+/** Block i0.. of queries against block j0.. of keys: P (B x B, 0 where a query does not see a key or is past tq),
+ * its dropped form Pd, and dS, from the blocks Q, dY, L (log sums) and Dd of the queries, and K, V of the keys; `bb`
+ * is batch H + head, as the dropout mask counts. */
+function weightGrads(
+    g: Grads, bb: Tile.Index, rows: Tile.Tile, keys: Tile.Tile, Q: Tile.Tile, dY: Tile.Tile, L: Tile.Tile, Dd: Tile.Tile,
+    K: Tile.Tile, V: Tile.Tile
+): Vec<Tile.Tile> {
+    const p = g.p; const a = g.a; const i32 = (v: i64): Tile.Tile => p.integer(v, [1, 1], Tile.I32);
+    const limit = a[5] > 0 ? rows.add(i32(g.tk - g.tq + 1)) : i32(g.tk);
+    const seen = keys.lt(limit).and(rows.lt(i32(g.tq)));
+    // With `half` the score is in units of log2 (times log2(e)) for the GPU's exp2.
+    const half = a[8] > 0; const unit = half ? Math.LOG2E : 1;
+    const s = Q.dot(K.transpose()).mul(p.k(a[4] * unit)).sub(half ? L.mul(p.k(unit)) : L);
+    const P = seen.select(half ? s.exp2() : s.exp(), p.k(0));
+    let Pd = P; let dP = dY.dot(V.transpose());
+    if (a[6] > 0) {
+        const row = rows.to(Tile.I64).add(bb.mul(p.int(g.tq)).value(Tile.I64)).mul(p.integer(g.tk));
+        const u = uniform(p, row.add(keys.to(Tile.I64)), seedWord(p, g.at + 6), seedWord(p, g.at + 8));
+        const kept = u.ge(p.k(a[6]));
+        Pd = kept.select(P.mul(p.k(a[7])), p.k(0)); dP = kept.select(dP.mul(p.k(a[7])), p.k(0));
+    }
+    return [halved(g, Pd), halved(g, P.mul(dP.sub(Dd)).mul(p.k(a[4])))];
+}
+/** t as a product's operand: BF16 with attendedGrad's `half`. */
+function halved(g: Grads, t: Tile.Tile): Tile.Tile { return g.a[8] > 0 ? t.to(Tile.BF16) : t; }
+function gradsOf(p: Tile.Program, a: Vec<f64>, at: i64): Grads {
+    const d = i64(a[2]); const e = i64(a[3]); const D = Tile.block(d); const E = Tile.block(e); const B = i64(a[9]);
+    const ins = [p.read(at, [B, D]), p.read(at + 1, [B, D]), p.read(at + 2, [B, E]), p.read(at + 3, [B, E]),
+        p.read(at + 4, [B, 1]), p.read(at + 5, [B, 1])];
+    return { p: p, a: a, at: at, d: d, e: e, D: D, E: E, tq: i64(a[0]), tk: i64(a[1]), B: B, H: i64(a[10]), G: i64(a[11]),
+        ins: ins };
+}
+/** A query block's rows (B, 1) from `first` of head `head` of batch `batch`, and its Q, dY, L and Dd, the rows past
+ * tq zero. */
+function queryBlock(g: Grads, batch: Tile.Index, head: Tile.Index, first: Tile.Index): Vec<Tile.Tile> {
+    const p = g.p; const row = batch.mul(p.int(g.tq)).add(first);
+    const rows = p.iota([g.B, 1], 0, Tile.I32).add(first.value(Tile.I32));
+    const live = rows.lt(p.integer(g.tq, [1, 1], Tile.I32)); const zero = p.k(0); const none = halved(g, zero);
+    const Q = headColumns(p, g.ins[0].window([row, head.mul(p.int(g.d))]), g.d);
+    const dY = headColumns(p, g.ins[3].window([row, head.mul(p.int(g.e))]), g.e);
+    return [rows, halved(g, live.select(Q, none)), halved(g, live.select(dY, none)), live.select(g.ins[4].window([row, head]), zero),
+        live.select(g.ins[5].window([row, head]), zero)];
+}
+/** A key block's indices (1, B) from `first` of key head `kh` of batch `batch`, and its K and V, the rows past tk
+ * zero. */
+function keyBlock(g: Grads, batch: Tile.Index, kh: Tile.Index, first: Tile.Index): Vec<Tile.Tile> {
+    const p = g.p; const row = batch.mul(p.int(g.tk)).add(first); const zero = halved(g, p.k(0));
+    const live = p.iota([g.B, 1], 0, Tile.I32).add(first.value(Tile.I32)).lt(p.integer(g.tk, [1, 1], Tile.I32));
+    const K = headColumns(p, g.ins[1].window([row, kh.mul(p.int(g.d))]), g.d);
+    const V = headColumns(p, g.ins[2].window([row, kh.mul(p.int(g.e))]), g.e);
+    return [p.iota([1, g.B], 1, Tile.I32).add(first.value(Tile.I32)), halved(g, live.select(K, zero)), halved(g, live.select(V, zero))];
+}
+/** Program (g, batch H + head) of attendedGrad: dq of queries B g.. of the head over the keys they see. */
+const ATTENTION_DQ = kernel((p, a): void => {
+    const g = gradsOf(p, a, 1); const grp = p.id(0); const bb = p.id(1); const step = p.int(g.B);
+    const batch = bb.div(p.int(g.H)); const head = bb.rem(p.int(g.H)); const kh = head.div(p.int(g.G));
+    const first = grp.mul(step); const qb = queryBlock(g, batch, head, first);
+    const last = first.add(p.int(g.B - 1)).minimum(p.int(g.tq - 1));
+    const end = a[5] > 0 ? last.add(p.int(g.tk - g.tq + 1)) : p.int(g.tk);
+    const dq = p.fold(p.int(0), end.add(p.int(g.B - 1)).div(step), p.zeros([g.B, g.D]), (j, acc): Tile.Tile => {
+        const kb = keyBlock(g, batch, kh, j.mul(step));
+        const w = weightGrads(g, bb, qb[0], kb[0], qb[1], qb[2], qb[3], qb[4], kb[1], kb[2]);
+        return acc.add(w[1].dot(kb[1]));
+    });
+    const at = [batch.mul(p.int(Tile.cdiv(g.tq, g.B) * g.B)).add(first), head.mul(p.int(g.d))];
+    p.write(0, [g.B, g.D]).putWindow(dq, at, headMask(p, g.D, g.d));
+});
+/** Program (g, batch kv + key head) of attendedGrad: dk and dv of keys B g.. of the key head over the queries of
+ * its G query heads that see them, the heads one after another. */
+const ATTENTION_DKV = kernel((p, a): void => {
+    const g = gradsOf(p, a, 2); const grp = p.id(0); const bk = p.id(1); const step = p.int(g.B);
+    const kv = g.H / g.G; const batch = bk.div(p.int(kv)); const kh = bk.rem(p.int(kv));
+    const first = grp.mul(step); const kb = keyBlock(g, batch, kh, first);
+    const start = a[5] > 0 ? first.sub(p.int(g.tk - g.tq)).maximum(p.int(0)).div(step) : p.int(0);
+    // Turn n is query block start + n % blocks of query head kh G + n / blocks.
+    const blocks = p.int(Tile.cdiv(g.tq, g.B)).sub(start);
+    const c = p.loop(p.int(0), blocks.mul(p.int(g.G)), [p.zeros([g.B, g.D]), p.zeros([g.B, g.E])],
+        (n, s): Vec<Tile.Tile> => {
+            const head = kh.mul(p.int(g.G)).add(n.div(blocks));
+            const qb = queryBlock(g, batch, head, start.add(n.rem(blocks)).mul(step));
+            const w = weightGrads(g, batch.mul(p.int(g.H)).add(head), qb[0], kb[0], qb[1], qb[2], qb[3], qb[4], kb[1], kb[2]);
+            return [s[0].add(w[1].transpose().dot(qb[1])), s[1].add(w[0].transpose().dot(qb[2]))];
+        });
+    const at = batch.mul(p.int(Tile.cdiv(g.tk, g.B) * g.B)).add(first);
+    p.write(0, [g.B, g.D]).putWindow(c[0], [at, kh.mul(p.int(g.d))], headMask(p, g.D, g.d));
+    p.write(1, [g.B, g.E]).putWindow(c[1], [at, kh.mul(p.int(g.e))], headMask(p, g.E, g.e));
+});
+/** The additive mask of causal attention, (tq, tk): 0 where query i sees key j (j <= i + tk - tq), else -inf. */
+export function causalMask(tq: i64, tk: i64): Tensor {
+    let data: Vec<f32> = new Array(tq * tk).fill(0.0);
+    for (const i of range(0, tq)) { for (const j of range(i + tk - tq + 1, tk)) { data[i * tk + j] = -1.0 / 0.0; } }
+    return fromData([tq, tk], data);
+}
+
+// ---- Attention over packed rows ----------------------------------------------------------
+// Apart from attention: its tensors are (b, t, d) F32 with the CPU's bits, these BF16 rows of every head on the
+// matrix cores (a transformer's fused QKV projection), which no CPU path matches bit for bit.
+
+/** The keys a turn of rowsAttentionKernel (a multiple of 16), and whether one workgroup array holds the queries, then the
+ * keys and values (`shared`). */
+type AttentionShape = { keys: i64; shared: bool; };
+/** The bf16 values of the weights' workgroup array: none past 8 on CUDA (the weights stay in registers). */
+function weightsRoom(kind: string, queries: i64, keys: i64): i64 { return kind === "cuda" ? 8 : queries * (keys + 8); }
+/** The most keys a turn whose arrays fit `limit` bytes of workgroup memory (K.sharedLimit): KEYS where the GPU has room,
+ * fewer on a small one (Apple's 32 KB). With one stage the queries may share the keys' array, as they are in registers
+ * before the first keys are copied; that is tried before fewer keys. */
+function attentionShape(kind: string, limit: i64, head: i64, stages: i64, queries: i64 = QUERIES): AttentionShape {
+    const stride = head + 8;
+    let keys = KEYS;
+    while (keys >= 16) {
+        const weights = weightsRoom(kind, queries, keys);
+        if (2 * (queries * stride + 2 * stages * keys * stride + weights) <= limit) {
+            return { keys: keys, shared: false };
+        }
+        if (stages === 1 && 2 * (Math.maxI64(queries, 2 * keys) * stride + weights) <= limit) {
+            return { keys: keys, shared: true };
+        }
+        keys = keys / 2;
+    }
+    assert(false);
+}
+/** Full attention of every head of qkv ([n, 3 heads head] BF16 on a GPU: each row's q, k and v of `heads` heads of
+ * `head`, rotated as the model needs) into out ([n, heads head] BF16): softmax(q kᵀ / sqrt(head)) v a head, the
+ * keys of each group of `group` rows alone (0: all rows). With `quantized`, where the GPU has 8-bit matrix cores
+ * (K.hasFp8Mma) and heads are 64 or 128, Q Kᵀ runs on INT8 and P V on E4M3 (attention8, SageAttention's split; groups
+ * always run on BF16, in one launch);
+ * else on BF16. `prep` (a HeadPrep or none) normalizes and turns each head of q and k as attention reads them: the
+ * 8-bit path in its quantizing pass, the BF16 path in place in qkv first. */
+export function attentionRows(
+    qkv: Tensor,
+    heads: i64,
+    head: i64,
+    quantized: bool,
+    group: i64,
+    out: Tensor,
+    prep: Vec<HeadPrep> = [],
+    queries: i64 = 0,
+    boost: Vec<Boost> = []
+): void {
+    const n = qkv.shape[0];
+    // The kernels read a head 16 values at a time: a head of another size (SigLIP's and C-RADIO's 72) runs widened.
+    if (head % 16 !== 0) { widenedAttention(qkv, heads, head, quantized, group, out, prep, queries, boost); return; }
+    if (group === 0) { packedAttention(qkv, n, heads, head, quantized, out, prep, 0, queries, boost); return; }
+    assert(queries === 0 && boost.length === 0);
+    // Groups (a VAE's tiles: a few hundred rows each) take one launch of the BF16 kernel for all of them: the 8-bit
+    // path's five kernels a group made a 2048x2048 picture's decode 17,000 launches, the GPU 35% busy.
+    const gpu = qkv.gpu()!;
+    for (const p of prep) { headPrepInPlace(qkv, n, heads, head, p, 0); }
+    const width = heads * head; const at = qkv.address();
+    rowsAttention(gpu, heads, head, out, at, at + u64(2 * width), at + u64(4 * width), 3 * width, 3 * width, n, n, [], group);
+}
+/** attentionRows of heads whose size is no multiple of 16: q, k and v get zeros up to the next multiple (`wide`), q is
+ * sqrt(wide / head) times larger (the kernel's scale is 1 / sqrt(wide)), and the output's heads are cut back. Without
+ * this the kernels read the first 16 (head / 16) values of each head alone: C-RADIO's pages (head 72) read as noise. */
+function widenedAttention(
+    qkv: Tensor, heads: i64, head: i64, quantized: bool, group: i64, out: Tensor, prep: Vec<HeadPrep>, queries: i64,
+    boost: Vec<Boost>
+): void {
+    const gpu = qkv.gpu()!; const n = qkv.shape[0]; const rows = queries > 0 ? queries : n;
+    const wide = (head + 15) / 16 * 16;
+    for (const p of prep) { headPrepInPlace(qkv, n, heads, head, p, 0); }
+    const packed = onDevice([n, 3 * heads * wide], gpu, gpu.bytes(2 * n * 3 * heads * wide), BF16);
+    const total = n * 3 * heads * wide;
+    gpu.launch(
+        gpu.compile(`attention widen ${heads} ${head} ${wide}`, (): Kernel => widenKernel(heads, head, wide)),
+        (total + 255) / 256, 256, [packed.address(), qkv.address(), u64(total), u64(f32Bits(sqrt(f64(wide) / f64(head))))]
+    );
+    const o = onDevice([rows, heads * wide], gpu, gpu.bytes(2 * rows * heads * wide), BF16);
+    attentionRows(packed, heads, wide, quantized, group, o, [], queries, boost);
+    const count = rows * heads * head;
+    gpu.launch(
+        gpu.compile(`attention narrow ${heads} ${head} ${wide}`, (): Kernel => narrowKernel(heads, head, wide)),
+        (count + 255) / 256, 256, [out.address(), o.address(), u64(count)]
+    );
+}
+/** Thread i: value i of the widened rows ([n, 3 heads wide] BF16) from qkv ([n, 3 heads head] BF16): zero past a
+ * head's values, q's times `lift`. */
+function widenKernel(heads: i64, head: i64, wide: i64): Kernel {
+    let k = K.kernel("attention_widen", 256);
+    const out = k.buffer("out", K.E_BF16); const qkv = k.buffer("qkv", K.E_BF16);
+    const total = k.scalar("total"); const lift = k.bits(K.F32, k.to(K.I32, k.scalar("lift")));
+    const i = k.global();
+    k.when(k.lt(i, total));
+    const row = k.udiv(i, k.long(3 * heads * wide)); const rest = k.urem(i, k.long(3 * heads * wide));
+    const part = k.udiv(rest, k.long(heads * wide)); const at = k.urem(rest, k.long(heads * wide));
+    const h = k.udiv(at, k.long(wide)); const d0 = k.urem(at, k.long(wide));
+    const inside = k.lt(d0, k.long(head)); const d = k.select(inside, d0, k.long(0));
+    const x = k.load(qkv, k.add(
+        k.mul(row, k.long(3 * heads * head)), k.add(k.mul(part, k.long(heads * head)), k.add(k.mul(h, k.long(head)), d))
+    ));
+    const y = k.select(k.eq(part, k.long(0)), k.mul(x, lift), x);
+    k.store(out, i, k.select(inside, y, k.float(0.0)));
+    k.end();
+    return k;
+}
+/** Thread i: value i of the output ([rows, heads head] BF16) from the widened output ([rows, heads wide] BF16). */
+function narrowKernel(heads: i64, head: i64, wide: i64): Kernel {
+    let k = K.kernel("attention_narrow", 256);
+    const out = k.buffer("out", K.E_BF16); const o = k.buffer("o", K.E_BF16);
+    const count = k.scalar("count");
+    const i = k.global();
+    k.when(k.lt(i, count));
+    const row = k.udiv(i, k.long(heads * head)); const at = k.urem(i, k.long(heads * head));
+    const h = k.udiv(at, k.long(head)); const d = k.urem(at, k.long(head));
+    k.store(out, i, k.load(o, k.add(k.mul(row, k.long(heads * wide)), k.add(k.mul(h, k.long(wide)), d))));
+    k.end();
+    return k;
+}
+/* Weights of attention multiplied by `factor` before the softmax sums them to 1 (a score plus log factor): those of
+ * keys `from` to `to` for queries from `queries` on (Krea 2's edit, its reference's keys for the image's queries). The
+ * 8-bit path takes it (attention8). */
+
+/** attentionRows' output as a new tensor where qkv is: [rows (queries when given), heads × head], BF16 on a GPU. On
+ * the host in F32 and exact (`quantized` has no effect): prep, then attention among the rows of each group. */
+export function attendedRows(
+    qkv: Tensor,
+    heads: i64,
+    head: i64,
+    quantized: bool,
+    group: i64,
+    prep: Vec<HeadPrep> = [],
+    queries: i64 = 0,
+    boost: Vec<Boost> = []
+): Tensor {
+    const n = qkv.shape[0]; const width = heads * head; const rows = queries > 0 ? queries : n;
+    const gpu2 = qkv.gpu();
+    if (gpu2 !== undefined) {
+        const o = onDevice([rows, width], gpu2, gpu2.bytes(2 * rows * width), BF16);
+        attentionRows(qkv, heads, head, quantized, group, o, prep, queries, boost);
+        return o;
+    }
+    assert((group === 0 || queries === 0) && boost.length === 0);
+    let v = qkv.flat();
+    if (prep.length > 0) { hostPrep(v, n, heads, head, prep[0]); }
+    const size = group > 0 ? group : n; const asked = group > 0 ? size : rows;
+    let out: Vec<f32> = new Array(rows * width).fill(0.0);
+    for (const g of range(0, n / size)) {
+        const part = v.slice(g * size * 3 * width, (g + 1) * size * 3 * width);
+        const att = attention(
+            headsOf(part, asked, heads, head, 0),
+            headsOf(part, size, heads, head, 1),
+            headsOf(part, size, heads, head, 2),
+            1 / sqrt(f64(head)),
+            false,
+            0,
+            key(0u)
+        ).flat();
+        for (const h of range(0, heads)) {
+            for (const r of range(0, asked)) {
+                for (const e of range(0, head)) {
+                    out[(g * size + r) * width + h * head + e] = att[(h * asked + r) * head + e];
+                }
+            }
+        }
+    }
+    return fromData([rows, width], out);
+}
+/** HeadPrep of q and k of n rows of qkv (rows of 3 heads × head) on the host, in F64 rounded to F32 (prepKernel's). */
+function hostPrep(qkv: mut Vec<f32>, n: i64, heads: i64, head: i64, p: HeadPrep): void {
+    assert(!(p.own ?? false));
+    const width = heads * head;
+    const half = p.cos.shape[1];
+    const qw = p.qw.flat();
+    const kw = p.kw.flat();
+    const cos = p.cos.flat();
+    const sin = p.sin.flat();
+    let v: Vec<f64> = new Array(head).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const which of range(0, 2)) {
+            for (const h of range(0, heads)) {
+                const base = r * 3 * width + which * width + h * head;
+                let sum = 0.0;
+                for (const e of range(0, head)) { sum += f64(qkv[base + e]) * f64(qkv[base + e]); }
+                const inv = 1 / sqrt(sum / f64(head) + p.eps);
+                for (const e of range(0, head)) { v[e] = f64(qkv[base + e]) * inv * f64(which === 0 ? qw[e] : kw[e]); }
+                for (const e of range(0, head)) {
+                    let out = v[e];
+                    if (e < half) { out = v[e] * f64(cos[r * half + e]) - v[e + half] * f64(sin[r * half + e]); }
+                    else if (e < 2 * half) {
+                        out = v[e] * f64(cos[r * half + e - half]) + v[e - half] * f64(sin[r * half + e - half]);
+                    }
+                    qkv[base + e] = Math.roundF32(out);
+                }
+            }
+        }
+    }
+}
+/** Part `which` (0 queries, 1 keys, 2 values) of the first `take` rows of qkv as [heads, take, head]. */
+function headsOf(qkv: Vec<f32>, take: i64, heads: i64, head: i64, which: i64): Tensor {
+    const width = heads * head;
+    let out: Vec<f32> = new Array(heads * take * head).fill(0.0);
+    for (const h of range(0, heads)) {
+        for (const r of range(0, take)) {
+            for (const e of range(0, head)) {
+                out[(h * take + r) * head + e] = qkv[r * 3 * width + which * width + h * head + e];
+            }
+        }
+    }
+    return fromData([heads, take, head], out);
+}
+/* Each head of q and k over its RMS (eps) times its norm weight (qw, kw: `[head]` F32), then its values e < 2 half
+ * turned with e ± half by its row's cos and sin ([rows, half] F32, half = 0: none): a transformer's QK norm and rotary
+ * (H3's split halves; FLUX.3's pairs, loaded even values first). The quantized path applies it as its passes read q
+ * and k; the BF16 path first in place (prepKernel), so qkv's q and k may change. */
+
+/** p of q and k of the first n rows of qkv ([rows, 3 heads head] BF16 on a GPU, each row its q, k and v) in place
+ * (prepKernel), `row0` the sequence row of the first. */
+export function headPrepInPlace(qkv: Tensor, n: i64, heads: i64, head: i64, p: HeadPrep, row0: i64): void {
+    const gpu = qkv.gpu()!; const half = p.cos.shape[1]; const items = n * heads * 2; const own = p.own ?? false;
+    const late = p.late ?? false; const shared = p.sharedTurns ?? false;
+    const kernel = gpu.compile(
+        `attention rows prep ${heads} ${head} ${half} ${p.eps}${own ? " own" : ""}${late ? " late" : ""}${shared ? " shared" : ""}`,
+        (): Kernel => prepKernel(heads, head, half, p.eps, own, late, shared)
+    );
+    gpu.launch(
+        kernel,
+        (items + 7) / 8,
+        256,
+        [qkv.address(), p.qw.address(), p.kw.address(), p.cos.address(), p.sin.address(), u64(items), u64(row0)]
+    );
+}
+/** Warp w: row w / (2 heads), the query (then key) head w % (2 heads), prepared (headPrep) in place. */
+function prepKernel(heads: i64, head: i64, half: i64, eps: f64, own: bool, late: bool, shared: bool): Kernel {
+    let k = K.kernel("attprep", 256);
+    const qkv = k.buffer("qkv", K.E_BF16); const qw = k.buffer("qw", K.E_F32); const kw = k.buffer("kw", K.E_F32);
+    const cos = k.buffer("cos", K.E_F32); const sin = k.buffer("sin", K.E_F32);
+    const items = k.scalar("items"); const row0 = k.scalar("row0");
+    const width = heads * head;
+    const t = k.tid(); const lane = k.and(t, k.long(31));
+    const item0 = k.add(k.mul(k.gid(), k.long(8)), k.ushr(t, k.long(5)));
+    const ok = k.lt(item0, items); const item = k.select(ok, item0, k.long(0));
+    const r = k.udiv(item, k.long(2 * heads)); const rest = k.urem(item, k.long(2 * heads));
+    const base = k.add(k.mul(r, k.long(3 * width)), k.add(k.mul(rest, k.long(head)), lane));
+    let v: Vec<i64> = [];
+    for (const j of range(0, head / 32)) { v.push(k.load(qkv, k.add(base, k.long(32 * j)))); }
+    // The query's weights or the key's: one prepared set each, chosen per value (the warp is one or the other).
+    const query = k.lt(rest, k.long(heads));
+    const at = prepAt(k, own, k.add(row0, r), k.urem(rest, k.long(heads)), heads, head, shared);
+    const asQuery = headPrep(k, v, qw, cos, sin, at[0], half, head, eps, at[1], late);
+    const asKey = headPrep(k, v, kw, cos, sin, at[0], half, head, eps, at[1], late);
+    k.when(ok);
+    for (const j of range(0, head / 32)) {
+        k.store(qkv, k.add(base, k.long(32 * j)), k.select(query, asQuery[j], asKey[j]));
+    }
+    k.end();
+    return k;
+}
+/** Attention of n rows of qkv into o; `row0` is the sequence row of qkv's first (for prep's rotary). */
+function packedAttention(
+    qkv: Tensor,
+    n: i64,
+    heads: i64,
+    head: i64,
+    quantized: bool,
+    o: Tensor,
+    prep: Vec<HeadPrep>,
+    row0: i64,
+    queries: i64 = 0,
+    boost: Vec<Boost> = []
+): void {
+    const gpu = qkv.gpu()!;
+    if (eightBit(gpu, quantized, head)) {
+        attention8(gpu, qkv, n, heads, head, o, prep, row0, queries > 0 ? queries : n, boost);
+        return;
+    }
+    // The first `queries` rows attend over all n (a set's few queries: a windowed ViT's global rows).
+    for (const p of prep) { headPrepInPlace(qkv, n, heads, head, p, row0); }
+    const width = heads * head; const at = qkv.address();
+    rowsAttention(
+        gpu, heads, head, o, at, at + u64(2 * width), at + u64(4 * width), 3 * width, 3 * width, queries > 0 ? queries : n, n, boost
+    );
+}
+/** Whether attention of heads of `head` runs on the 8-bit matrix cores (attention8) when `quantized` asks for it. */
+export function eightBit(gpu: Gpu, quantized: bool, head: i64): bool {
+    return quantized && (head === 64 || head === 128) && K.hasFp8Mma(gpu.kind, gpu.arch);
+}
+/** Attention of nq query rows (q: a head's values from column h head of each row, rows `qStride` apart) over nk key
+ * rows (k and v alike, `kvStride` apart) into o ([nq, heads head] BF16), on the BF16 matrix cores. */
+function rowsAttention(
+    gpu: Gpu,
+    heads: i64,
+    head: i64,
+    o: Tensor,
+    q: u64,
+    k: u64,
+    v: u64,
+    qStride: i64,
+    kvStride: i64,
+    nq: i64,
+    nk: i64,
+    boost: Vec<Boost> = [],
+    group: i64 = 0
+): void {
+    // Two stages of keys and values where the copies run in the background and memory holds them.
+    const stages = gpu.kind === "cuda" && K.hasMma(gpu.kind, gpu.arch) ? 2 : 1;
+    const kind = gpu.kind;
+    // AMD's matrix cores wait on memory with 64 queries a workgroup (each block of keys read once for them, from a
+    // shared memory system on an APU): 128 queries, 8 warps, read the keys and values half as often.
+    const queries = kind === "hip" ? 2 * QUERIES : QUERIES;
+    const shape = attentionShape(kind, K.sharedLimit(gpu.kind, gpu.arch), head, stages, queries);
+    // A boost is its own kernel: without one the kernel and its bits stay as they are.
+    assert(boost.length <= 1 && (boost.length === 0 || boost[0].queries === 0));
+    assert(group === 0 || (boost.length === 0 && nq === nk && nq % group === 0));
+    const boosted = boost.length > 0; const grouped = group > 0;
+    const kernel = gpu.compile(
+        `attention rows ${heads} ${head} ${stages} ${shape.keys} ${shape.shared} ${qStride} ${kvStride} ${queries}${boosted ? " boost" : ""}${grouped ? " grouped" : ""}`,
+        (): Kernel => rowsAttentionKernel(kind, heads, head, stages, shape, qStride, kvStride, boosted, grouped, queries)
+    );
+    // Grouped: each group's query blocks, every group in the one launch.
+    const blocks = ((grouped ? group : nq) + queries - 1) / queries;
+    let args = [
+        o.address(), q, k, v, u64(nq), u64(nk), u64(blocks), u64(f32Bits(Math.LOG2E / sqrt(f64(head))))
+    ];
+    for (const b of boost) {
+        args.push(u64(b.from));
+        args.push(u64(b.to));
+        args.push(u64(f32Bits(Math.log2(b.factor))));
+    }
+    if (grouped) { args.push(u64(group)); }
+    gpu.launch(kernel, (grouped ? nq / group : 1) * blocks * heads, 2 * queries, args);
+}
+/** Attention of the rows of q ([nq, heads head] BF16 on a GPU) over the keys and values of kv ([nk, 2 heads head]:
+ * each row's k, then its v), as attentionRows: a cross attention (a text's, another modality's). Into out ([nq, heads
+ * head] BF16), on the BF16 matrix cores. */
+export function crossAttentionRows(
+    q: Tensor, kv: Tensor, heads: i64, head: i64, out: Tensor, boost: Vec<Boost> = []
+): void {
+    const gpu = q.gpu()!; const width = heads * head;
+    assert(q.shape[1] === width && kv.shape[1] === 2 * width && out.shape[0] === q.shape[0]);
+    // The kernel reads and writes BF16 bytes: an F32 q read as BF16 gave Pi3X's metric NaN.
+    assert(q.dtype() === BF16 && kv.dtype() === BF16 && out.dtype() === BF16);
+    rowsAttention(
+        gpu,
+        heads,
+        head,
+        out,
+        q.address(),
+        kv.address(),
+        kv.address() + u64(2 * width),
+        width,
+        2 * width,
+        q.shape[0],
+        kv.shape[0],
+        boost
+    );
+}
+
+// ---- Neighborhood attention ------------------------------------------------------------------
+/** 3D neighborhood attention (NATTEN's na3d: dilation 1, not causal) of qkv ([T H W, 3 heads head] BF16 on a GPU, F32
+ * on the host; rows in (t, h, w) order, each row its q, k and v, each its heads, as a fused QKV linear gives them; as
+ * `attention` reads it): each query attends
+ * the keys of a window of `kernel` [kt, kh, kw] positions (each odd) around it, shifted inward at the grid's edges and
+ * as long as the axis at most, with scores q · k times `scale`. The output has q's layout, BF16 on a GPU (flash attention
+ * over the box of keys each tile of 64 queries can see), F32 on the host (exact). */
+export function neighborhood3d(qkv: Tensor, grid: Vec<i64>, kernel: Vec<i64>, heads: i64, scale: f64): Tensor {
+    const n = grid[0] * grid[1] * grid[2]; const width = qkv.shape[1] / 3; const head = width / heads;
+    assert(qkv.shape[0] === n && head * heads * 3 === qkv.shape[1]);
+    assert(kernel.length === 3 && kernel.every(x => x % 2 === 1));
+    const gpu2 = qkv.gpu();
+    if (gpu2 !== undefined) {
+        assert(head % 16 === 0);
+        const o = onDevice([n, width], gpu2, gpu2.bytes(2 * n * width), BF16);
+        const tile = neighborhoodTile(grid, kernel); const kind = gpu2.kind;
+        // One stage of keys: two (copies in the background) ran 13% slower on an RTX 4080 SUPER, fewer workgroups an SM.
+        const shape = attentionShape(kind, K.sharedLimit(gpu2.kind, gpu2.arch), head, 1);
+        const program = gpu2.compile(
+            `neighborhood ${heads} ${head} ${keyOf(grid)} ${keyOf(kernel)} ${keyOf(tile)} ${shape.keys} ${shape.shared}`,
+            (): Kernel => neighborhoodKernel(kind, heads, head, grid, kernel, tile, shape)
+        );
+        let tiles = heads;
+        for (const a of range(0, 3)) { tiles *= (grid[a] + tile[a] - 1) / tile[a]; }
+        gpu2.launch(program, tiles, 128, [o.address(), qkv.address(), u64(f32Bits(Math.LOG2E * scale))]);
+        return o;
+    }
+    const d = qkv.flat(); const stride = 3 * width;
+    let out: Vec<f32> = new Array(n * width).fill(0.0);
+    let scores: Vec<f64> = []; let rows: Vec<i64> = [];
+    for (const p of range(0, n)) {
+        const at = [p / (grid[1] * grid[2]), (p / grid[2]) % grid[1], p % grid[2]];
+        let from: Vec<i64> = []; let to: Vec<i64> = [];
+        for (const a of range(0, 3)) {
+            const s = windowStart(at[a], grid[a], kernel[a]);
+            from.push(s); to.push(s + Math.minI64(kernel[a], grid[a]));
+        }
+        rows = [];
+        for (const t of range(from[0], to[0])) {
+            for (const y of range(from[1], to[1])) {
+                for (const x of range(from[2], to[2])) { rows.push((t * grid[1] + y) * grid[2] + x); }
+            }
+        }
+        for (const h of range(0, heads)) {
+            scores = []; let top = -1.0e300;
+            for (const r of rows) {
+                let dot = 0.0;
+                for (const e of range(0, head)) {
+                    dot += f64(d[p * stride + h * head + e]) * f64(d[r * stride + width + h * head + e]);
+                }
+                scores.push(dot * scale); top = Math.max(top, dot * scale);
+            }
+            let sum = 0.0;
+            for (const i of range(0, scores.length)) { scores[i] = Math.exp(scores[i] - top); sum += scores[i]; }
+            for (const e of range(0, head)) {
+                let acc = 0.0;
+                for (const i of range(0, rows.length)) {
+                    acc += scores[i] * f64(d[rows[i] * stride + 2 * width + h * head + e]);
+                }
+                out[p * width + h * head + e] = acc / sum;
+            }
+        }
+    }
+    return fromData([n, width], out);
+}
+/** The first position of the window of `kernel` positions around position i of an axis of `length` (NATTEN's: shifted
+ * inward at the ends; the whole axis where it is shorter). */
+function windowStart(i: i64, length: i64, kernel: i64): i64 {
+    const size = Math.minI64(kernel, length);
+    return Math.maxI64(0, Math.minI64(i - size / 2, length - size));
+}
+/** The keys a tile of `tile` queries reads on an axis (neighborhoodKernel): every window of its queries. */
+function boxOf(tile: i64, length: i64, kernel: i64): i64 {
+    return Math.minI64(tile + Math.minI64(kernel, length) - 1, length);
+}
+/** The tile of 64 queries (a box [t, h, w] of powers of 2) whose boxes of keys cost the fewest key reads in all. */
+function neighborhoodTile(grid: Vec<i64>, kernel: Vec<i64>): Vec<i64> {
+    let best: Vec<i64> = []; let cost = 0.0;
+    for (const a of [1, 2, 4, 8, 16, 32, 64]) {
+        for (const b of [1, 2, 4, 8, 16, 32, 64]) {
+            if (a * b > 64) { continue; }
+            const tile = [a, b, 64 / (a * b)];
+            let reads = 1.0;
+            for (const x of range(0, 3)) {
+                reads *= f64((grid[x] + tile[x] - 1) / tile[x]) * f64(boxOf(tile[x], grid[x], kernel[x]));
+            }
+            if (best.length === 0 || reads < cost) { best = tile; cost = reads; }
+        }
+    }
+    return best;
+}
+// Grid coordinates are I32: a division by a constant is then a 32-bit multiply, where an I64 one costs a call per
+// score (neighborhood3d ran 11 times slower than dense attention a key with I64 coordinates).
+/** Position i (an I32 of the kernel) of a box of `dims` (constants) as its coordinates from `from` (3 I32s). */
+function boxAt(k: mut Kernel, i: i64, dims: Vec<i64>, from: Vec<i64>): Vec<i64> {
+    return [
+        k.add(from[0], k.udiv(i, k.int(dims[1] * dims[2]))),
+        k.add(from[1], k.urem(k.udiv(i, k.int(dims[2])), k.int(dims[1]))),
+        k.add(from[2], k.urem(i, k.int(dims[2])))
+    ];
+}
+/** The first position of the window (windowStart) of each of the 3 I32 coordinates `at`. */
+function windowStarts(k: mut Kernel, at: Vec<i64>, grid: Vec<i64>, kernel: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const a of range(0, 3)) {
+        const size = Math.minI64(kernel[a], grid[a]); const half = size / 2;
+        const shifted = k.select(k.lt(at[a], k.int(half)), k.int(0), k.sub(at[a], k.int(half)));
+        out.push(k.min(shifted, k.int(grid[a] - size)));
+    }
+    return out;
+}
+/** The row of the grid's position at (3 I32s), as an I64. */
+function gridRow(k: mut Kernel, at: Vec<i64>, grid: Vec<i64>): i64 {
+    return k.to(K.I64, k.add(k.mul(at[0], k.int(grid[1] * grid[2])), k.add(k.mul(at[1], k.int(grid[2])), at[2])));
+}
+/** copyHeadRows of positions `first` to `first` + rows of a box of `dims` from `from` (the queries' tile, or the box of
+ * keys), from rows of `width` at `column`: positions at or past `count`, or outside the grid, are zeros. */
+function copyBoxRows(
+    k: mut Kernel, s: i64, slot: i64, src: i64, first: i64, count: i64, dims: Vec<i64>, from: Vec<i64>, grid: Vec<i64>,
+    column: i64, width: i64, head: i64, rows: i64
+): void {
+    copyRows(k, s, slot, src, column, width, head, rows, 128, (kk: mut Kernel, row): RowAt => {
+        const i = kk.to(K.I32, kk.add(first, row)); const at = boxAt(kk, i, dims, from);
+        let ok = kk.lt(i, kk.int(count));
+        for (const a of range(0, 3)) { ok = kk.both(ok, kk.lt(at[a], kk.int(grid[a]))); }
+        return { at: gridRow(kk, at, grid), ok };
+    });
+}
+/** The workgroup arrays of an attention kernel: queries sq, `stages` turns of keys sk and values sv (the values from
+ * `values` in sv), and the weights sp where they pass through memory. */
+type AttentionMemory = { sq: i64; sk: i64; sv: i64; values: i64; sp: i64; };
+function attentionMemory(
+    k: mut Kernel, kind: string, shape: AttentionShape, stride: i64, stages: i64, queries: i64 = QUERIES
+): AttentionMemory {
+    const keys = shape.keys;
+    let sq: i64 = 0; let sk: i64 = 0; let sv: i64 = 0; let values: i64 = 0;
+    if (shape.shared) {
+        sq = k.workgroup(K.E_BF16, Math.maxI64(queries, 2 * keys) * stride); sk = sq; sv = sq; values = keys * stride;
+    } else {
+        sq = k.workgroup(K.E_BF16, queries * stride); sk = k.workgroup(K.E_BF16, stages * keys * stride);
+        sv = k.workgroup(K.E_BF16, stages * keys * stride);
+    }
+    const sp = k.workgroup(K.E_BF16, weightsRoom(kind, queries, keys));
+    return { sq: sq, sk: sk, sv: sv, values: values, sp: sp };
+}
+/** The warp's queries from sq into registers: head / 16 A tiles. */
+function queryTiles(k: mut Kernel, sq: i64, rowBase: i64, head: i64, stride: i64): Vec<i64> {
+    let qa: Vec<i64> = [];
+    for (const p of range(0, head / 16)) { qa.push(k.mmaLoadA(sq, k.add(rowBase, k.long(16 * p)), k.long(stride))); }
+    return qa;
+}
+/** A warp's online softmax: each row's running maximum m and sum l (one of each a lane slot), and its outputs. */
+type RowSums = { m: Vec<i64>; l: Vec<i64>; out: Vec<i64>; };
+function rowSums(k: mut Kernel, lanes: RowLanes, head: i64): RowSums {
+    let m: Vec<i64> = []; let l: Vec<i64> = [];
+    for (const _ of range(0, lanes.slots)) { m.push(k.variable(k.float(-1.0e30))); l.push(k.variable(k.float(0))); }
+    let out: Vec<i64> = [];
+    for (const _ of range(0, 8 * head / 16)) { out.push(k.variable(k.float(0))); }
+    return { m: m, l: l, out: out };
+}
+/** A turn's scores (keys / 16 accumulators, in units of log2) into weights 2^(s - m') as P tiles, and O = O 2^(m - m')
+ * + P V with V from sv at `at` + 16 q stride + 16 c. P is in registers on NVIDIA, elsewhere through the warp's rows of
+ * sp. `at` is the turn's values: a constant, or the stage plus it (`stage` > 0 adds `staged`). */
+function weighValues(
+    k: mut Kernel,
+    kind: string,
+    lanes: RowLanes,
+    s: RowSums,
+    score: Vec<i64>,
+    keys: i64,
+    head: i64,
+    mem: AttentionMemory,
+    warp: i64, stage: i64, staged: bool
+): void {
+    const stride = head + 8; const pStride = keys + 8;
+    let alpha: Vec<i64> = []; let top: Vec<i64> = [];
+    for (const sl of range(0, lanes.slots)) {
+        let x = k.float(-1.0e30);
+        for (const f of range(0, keys / 16)) {
+            for (const r of range(0, 8)) { if (lanes.slot[r] === sl) { x = k.max(x, score[f * 8 + r]); } }
+        }
+        for (const mask of lanes.masks) { x = k.max(x, k.shuffleXor(x, mask)); }
+        const step = k.softmaxTop(k.get(s.m[sl]), x);
+        top.push(step[0]); alpha.push(step[1]);
+        k.set(s.m[sl], step[0]);
+    }
+    // A masked score weighs 0 once a row has seen a key; before that its weights are dropped by the first alpha after
+    // (2^(least - m) = 0).
+    let weight: Vec<i64> = [];
+    for (const f of range(0, keys / 16)) {
+        for (const r of range(0, 8)) { weight.push(k.exp2(k.sub(score[f * 8 + r], top[lanes.slot[r]]))); }
+    }
+    for (const sl of range(0, lanes.slots)) {
+        let x = k.float(0);
+        for (const f of range(0, keys / 16)) {
+            for (const r of range(0, 8)) { if (lanes.slot[r] === sl) { x = k.add(x, weight[f * 8 + r]); } }
+        }
+        for (const mask of lanes.masks) { x = k.add(x, k.shuffleXor(x, mask)); }
+        k.set(s.l[sl], k.fma(k.get(s.l[sl]), alpha[sl], x));
+    }
+    let pa: Vec<i64> = [];
+    if (kind === "cuda") {
+        for (const q of range(0, keys / 16)) { pa.push(k.mmaPackA(weight.slice(q * 8, q * 8 + 8), K.E_BF16)); }
+    } else {
+        const pBase = k.mul(warp, k.long(16 * pStride));
+        for (const f of range(0, keys / 16)) {
+            for (const r of range(0, 8)) {
+                k.sstore(
+                    mem.sp,
+                    k.add(pBase, k.add(k.mul(k.mmaRow(r), k.long(pStride)), k.add(k.long(16 * f), k.mmaCol(r)))),
+                    weight[f * 8 + r]
+                );
+            }
+        }
+        k.barrier();
+        for (const q of range(0, keys / 16)) {
+            pa.push(k.mmaLoadA(mem.sp, k.add(pBase, k.long(16 * q)), k.long(pStride)));
+        }
+    }
+    for (const c of range(0, head / 16)) {
+        let acc = k.mmaZero();
+        for (const q of range(0, keys / 16)) {
+            const at = k.long(mem.values + 16 * q * stride + 16 * c);
+            acc = k.mma(pa[q], k.mmaLoadBT(mem.sv, staged ? k.add(stage, at) : at, k.long(stride)), acc);
+        }
+        for (const r of range(0, 8)) {
+            k.set(s.out[c * 8 + r], k.fma(k.get(s.out[c * 8 + r]), alpha[lanes.slot[r]], k.mmaGet(acc, r)));
+        }
+    }
+}
+/** 1 / l of each lane slot. */
+function inverses(k: mut Kernel, lanes: RowLanes, s: RowSums): Vec<i64> {
+    let inverse: Vec<i64> = [];
+    for (const sl of range(0, lanes.slots)) { inverse.push(k.div(k.float(1), k.get(s.l[sl]))); }
+    return inverse;
+}
+/** Workgroup (head, tile of 64 queries: a box `tile` of the grid), 4 warps of 16 queries, as rowsAttentionKernel with
+ * one stage: its keys are the box of every window of the tile's queries (boxOf on each axis, kept inside the grid), a
+ * turn of `shape.keys` of them at a time, each score outside its query's window (or past the box) masked. */
+function neighborhoodKernel(
+    kind: string, heads: i64, head: i64, grid: Vec<i64>, kernel: Vec<i64>, tile: Vec<i64>, shape: AttentionShape
+): Kernel {
+    const stride = head + 8; const keys = shape.keys; const width = heads * head;
+    let k = K.kernel("neighborhood", 128);
+    const o = k.buffer("o", K.E_BF16); const qkv = k.buffer("qkv", K.E_BF16);
+    const scale = k.bits(K.F32, k.to(K.I32, k.scalar("scale")));
+    let box: Vec<i64> = []; let tiles: Vec<i64> = []; let sizes: Vec<i64> = [];
+    for (const a of range(0, 3)) {
+        box.push(boxOf(tile[a], grid[a], kernel[a]));
+        tiles.push((grid[a] + tile[a] - 1) / tile[a]);
+        sizes.push(Math.minI64(kernel[a], grid[a]));
+    }
+    const count = box[0] * box[1] * box[2]; const keyBlocks = (count + keys - 1) / keys;
+    const mem = attentionMemory(k, kind, shape, stride, 1);
+    const sq = mem.sq; const sk = mem.sk; const sv = mem.sv; const values = mem.values;
+    const lanes = rowLanes(kind);
+    const t = k.tid(); const warp = k.ushr(t, k.long(5));
+    const perHead = tiles[0] * tiles[1] * tiles[2];
+    const h = k.udiv(k.gid(), k.long(perHead)); const ti = k.urem(k.gid(), k.long(perHead));
+    const ti32 = k.to(K.I32, ti);
+    const origin = [
+        k.mul(k.udiv(ti32, k.int(tiles[1] * tiles[2])), k.int(tile[0])),
+        k.mul(k.urem(k.udiv(ti32, k.int(tiles[2])), k.int(tiles[1])), k.int(tile[1])),
+        k.mul(k.urem(ti32, k.int(tiles[2])), k.int(tile[2]))
+    ];
+    // The box starts at the window of the tile's first query, moved back to end inside the grid: it holds every window.
+    const first = windowStarts(k, origin, grid, kernel);
+    let from: Vec<i64> = [];
+    for (const a of range(0, 3)) { from.push(k.min(first[a], k.int(grid[a] - box[a]))); }
+    const column = k.mul(h, k.long(head));
+    copyBoxRows(k, sq, k.long(0), qkv, k.long(0), QUERIES, tile, origin, grid, column, 3 * width, head, QUERIES);
+    k.commit();
+    const rowBase = k.mul(warp, k.long(16 * stride));
+    let qa: Vec<i64> = [];
+    if (shape.shared) {
+        k.wait(0);
+        k.barrier();
+        qa = queryTiles(k, sq, rowBase, head, stride);
+        k.barrier();
+    }
+    copyBoxRows(
+        k, sk, k.long(0), qkv, k.long(0), count, box, from, grid, k.add(column, k.long(width)), 3 * width, head, keys
+    );
+    copyBoxRows(
+        k,
+        sv,
+        k.long(values),
+        qkv,
+        k.long(0),
+        count,
+        box,
+        from,
+        grid,
+        k.add(column, k.long(2 * width)),
+        3 * width,
+        head,
+        keys
+    );
+    k.commit();
+    if (!shape.shared) {
+        k.wait(1);
+        k.barrier();
+        qa = queryTiles(k, sq, rowBase, head, stride);
+    }
+    // Each accumulator row's query: its window's first position on each axis.
+    let starts: Vec<Vec<i64>> = [];
+    for (const r of range(0, 8)) {
+        const at = boxAt(k, k.to(K.I32, k.add(k.mul(warp, k.long(16)), k.mmaRow(r))), tile, origin);
+        starts.push(windowStarts(k, at, grid, kernel));
+    }
+    const least = -1.0e30;
+    const sums = rowSums(k, lanes, head);
+    const jv = k.variable(k.long(0));
+    k.loop();
+    const j = k.get(jv);
+    k.breakIf(k.ge(j, k.long(keyBlocks)));
+    k.wait(0);
+    k.barrier();
+    let score: Vec<i64> = [];
+    for (const f of range(0, keys / 16)) {
+        let acc = k.mmaZero();
+        for (const p of range(0, head / 16)) {
+            acc = k.mma(qa[p], k.mmaLoadB(sk, k.long(16 * f * stride + 16 * p), k.long(stride)), acc);
+        }
+        for (const r of range(0, 8)) {
+            const i = k.to(K.I32, k.add(k.add(k.mul(j, k.long(keys)), k.long(16 * f)), k.mmaCol(r)));
+            const at = boxAt(k, i, box, from);
+            let inside = k.lt(i, k.int(count));
+            for (const a of range(0, 3)) {
+                inside = k.both(
+                    inside, k.both(k.ge(at[a], starts[r][a]), k.lt(at[a], k.add(starts[r][a], k.int(sizes[a]))))
+                );
+            }
+            score.push(k.select(inside, k.mul(k.mmaGet(acc, r), scale), k.float(least)));
+        }
+    }
+    weighValues(k, kind, lanes, sums, score, keys, head, mem, warp, 0, false);
+    k.barrier();
+    const next = k.add(j, k.long(1));
+    k.when(k.lt(next, k.long(keyBlocks)));
+    copyBoxRows(
+        k,
+        sk,
+        k.long(0),
+        qkv,
+        k.mul(next, k.long(keys)),
+        count,
+        box,
+        from,
+        grid,
+        k.add(column, k.long(width)),
+        3 * width,
+        head,
+        keys
+    );
+    copyBoxRows(
+        k,
+        sv,
+        k.long(values),
+        qkv,
+        k.mul(next, k.long(keys)),
+        count,
+        box,
+        from,
+        grid,
+        k.add(column, k.long(2 * width)),
+        3 * width,
+        head,
+        keys
+    );
+    k.end();
+    k.commit();
+    k.set(jv, next);
+    k.endLoop();
+    const inverse = inverses(k, lanes, sums); const out = sums.out;
+    for (const r of range(0, 8)) {
+        const at = boxAt(k, k.to(K.I32, k.add(k.mul(warp, k.long(16)), k.mmaRow(r))), tile, origin);
+        let ok = k.lt(at[0], k.int(grid[0]));
+        for (const a of range(1, 3)) { ok = k.both(ok, k.lt(at[a], k.int(grid[a]))); }
+        const row = gridRow(k, at, grid);
+        for (const c of range(0, head / 16)) {
+            const place = k.add(k.mul(row, k.long(width)), k.add(column, k.add(k.long(16 * c), k.mmaCol(r))));
+            const value = k.mul(k.get(out[c * 8 + r]), inverse[lanes.slot[r]]);
+            k.when(ok);
+            if (kind === "cuda") {
+                if (r % 2 === 0) {
+                    k.store2(o, place, value, k.mul(k.get(out[c * 8 + r + 1]), inverse[lanes.slot[r + 1]]));
+                }
+            }
+            else { k.store(o, place, value); }
+            k.end();
+        }
+    }
+    return k;
+}
+/** Workgroup (head, block of 64 queries), 4 warps of 16 queries. Per block of 64 keys: the scores S = Q Kᵀ on the
+ * matrix cores, the online softmax of each row (FlashAttention: the running maximum m and sum l, the output scaled
+ * by 2^(m - m') when m grows, scores scaled by log2(e) / sqrt(head)), the weights P as BF16 A tiles, and O += P V.
+ * The queries stay in registers; keys and values copy in the background a block ahead where there are two stages.
+ * Where the GPU's workgroup memory is small (Apple: 32 KB), `shape` has fewer keys a turn and one array that holds the
+ * queries until they are in registers, then the keys and values (attentionShape). */
+function rowsAttentionKernel(
+    kind: string,
+    heads: i64,
+    head: i64,
+    stages: i64,
+    shape: AttentionShape,
+    qStride: i64,
+    kvStride: i64,
+    boosted: bool = false,
+    grouped: bool = false,
+    queries: i64 = QUERIES
+): Kernel {
+    const stride = head + 8; const keys = shape.keys; const threads = 2 * queries;
+    let k = K.kernel("attention", threads);
+    const o = k.buffer("o", K.E_BF16);
+    const qb = k.buffer("q", K.E_BF16);
+    const kb = k.buffer("k", K.E_BF16);
+    const vb = k.buffer("v", K.E_BF16);
+    const n = k.scalar("nq"); const nk = k.scalar("nk"); const blocks = k.scalar("blocks");
+    const scale = k.bits(K.F32, k.to(K.I32, k.scalar("scale")));
+    // A boost: keys bk0 to bk1 score log2 of its factor more (their weights times the factor).
+    let bk0: i64 = 0; let bk1: i64 = 0; let lift: i64 = 0;
+    if (boosted) { bk0 = k.scalar("bk0"); bk1 = k.scalar("bk1"); lift = k.bits(K.F32, k.to(K.I32, k.scalar("lift"))); }
+    const width = heads * head;
+    const mem = attentionMemory(k, kind, shape, stride, stages, queries);
+    const sq = mem.sq; const sk = mem.sk; const sv = mem.sv; const values = mem.values;
+    const lanes = rowLanes(kind);
+    const t = k.tid(); const warp = k.ushr(t, k.long(5));
+    // Grouped: workgroup gid is (group, head, query block), and a group's rows attend among themselves alone (the
+    // tiles of a VAE: one launch for all of them, not one each).
+    const size = grouped ? k.scalar("group") : nk;
+    const local = grouped ? k.urem(k.gid(), k.mul(blocks, k.long(heads))) : k.gid();
+    const base = grouped ? k.mul(k.udiv(k.gid(), k.mul(blocks, k.long(heads))), size) : k.long(0);
+    const from = (row: i64): i64 => grouped ? k.add(base, row) : row;
+    const qEnd = grouped ? k.add(base, size) : n; const kEnd = grouped ? k.add(base, size) : nk;
+    const h = k.udiv(local, blocks); const q0 = from(k.mul(k.urem(local, blocks), k.long(queries)));
+    const column = k.mul(h, k.long(head));
+    const keyBlocks = k.udiv(k.add(size, k.long(keys - 1)), k.long(keys));
+    const stageSize = k.long(keys * stride);
+    copyHeadRows(k, sq, k.long(0), qb, q0, column, qEnd, qStride, head, queries, threads);
+    k.commit();
+    // The warp's queries stay in registers: 8 A tiles of 16 values of a head. In one shared array they are read before
+    // the keys and values take their place.
+    const rowBase = k.mul(warp, k.long(16 * stride));
+    let qa: Vec<i64> = [];
+    if (shape.shared) {
+        k.wait(0);
+        k.barrier();
+        qa = queryTiles(k, sq, rowBase, head, stride);
+        k.barrier();
+    }
+    copyHeadRows(k, sk, k.long(0), kb, from(k.long(0)), column, kEnd, kvStride, head, keys, threads);
+    copyHeadRows(k, sv, k.long(values), vb, from(k.long(0)), column, kEnd, kvStride, head, keys, threads);
+    k.commit();
+    if (!shape.shared) {
+        k.wait(1);
+        k.barrier();
+        qa = queryTiles(k, sq, rowBase, head, stride);
+    }
+    const least = -1.0e30;
+    const sums = rowSums(k, lanes, head);
+    const jv = k.variable(k.long(0));
+    k.loop();
+    const j = k.get(jv);
+    k.breakIf(k.ge(j, keyBlocks));
+    let stage = k.long(0);
+    if (stages === 2) {
+        stage = k.mul(k.and(j, k.long(1)), stageSize);
+        const next = k.add(j, k.long(1));
+        k.when(k.lt(next, keyBlocks));
+        const other = k.mul(k.and(next, k.long(1)), stageSize);
+        copyHeadRows(k, sk, other, kb, from(k.mul(next, k.long(keys))), column, kEnd, kvStride, head, keys, threads);
+        copyHeadRows(k, sv, other, vb, from(k.mul(next, k.long(keys))), column, kEnd, kvStride, head, keys, threads);
+        k.end();
+        k.commit();
+        k.wait(1);
+    } else { k.wait(0); }
+    k.barrier();
+    // S: keys / 16 tiles of 16 keys, each over the 8 steps of 16 values of a head; scores in units of log2.
+    let score: Vec<i64> = [];
+    for (const f of range(0, keys / 16)) {
+        let acc = k.mmaZero();
+        for (const p of range(0, head / 16)) {
+            acc = k.mma(qa[p], k.mmaLoadB(sk, k.add(stage, k.long(16 * f * stride + 16 * p)), k.long(stride)), acc);
+        }
+        for (const r of range(0, 8)) {
+            const key = k.add(k.add(k.mul(j, k.long(keys)), k.long(16 * f)), k.mmaCol(r));
+            let sc = k.mul(k.mmaGet(acc, r), scale);
+            if (boosted) { sc = k.add(sc, k.select(k.and(k.ge(key, bk0), k.lt(key, bk1)), lift, k.float(0))); }
+            score.push(k.select(k.lt(key, size), sc, k.float(least)));
+        }
+    }
+    weighValues(k, kind, lanes, sums, score, keys, head, mem, warp, stage, true);
+    k.barrier();
+    if (stages === 1) {
+        const next = k.add(j, k.long(1));
+        k.when(k.lt(next, keyBlocks));
+        copyHeadRows(k, sk, k.long(0), kb, from(k.mul(next, k.long(keys))), column, kEnd, kvStride, head, keys, threads);
+        copyHeadRows(k, sv, k.long(values), vb, from(k.mul(next, k.long(keys))), column, kEnd, kvStride, head, keys, threads);
+        k.end();
+        k.commit();
+    }
+    k.set(jv, k.add(j, k.long(1)));
+    k.endLoop();
+    const inverse = inverses(k, lanes, sums); const out = sums.out;
+    for (const c of range(0, head / 16)) {
+        for (const r of range(0, 8)) {
+            const row = k.add(k.add(q0, k.mul(warp, k.long(16))), k.mmaRow(r));
+            const at = k.add(k.mul(row, k.long(width)), k.add(column, k.add(k.long(16 * c), k.mmaCol(r))));
+            const value = k.mul(k.get(out[c * 8 + r]), inverse[lanes.slot[r]]);
+            k.when(k.lt(row, qEnd));
+            if (kind === "cuda") {
+                if (r % 2 === 0) {
+                    k.store2(o, at, value, k.mul(k.get(out[c * 8 + r + 1]), inverse[lanes.slot[r + 1]]));
+                }
+            }
+            else { k.store(o, at, value); }
+            k.end();
+        }
+    }
+    return k;
+}

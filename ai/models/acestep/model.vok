@@ -1,0 +1,541 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/acestep/model: the native ACE-Step XL Turbo boundary. This module owns request
+// normalization and the VRAM tier policy. The tensor blocks and audio codec are deliberately
+// loaded through the shared Vok AI parts when the checkpoint is present.
+import {Json} from "vok/json";
+import * as Math from "vok/math";
+import {newRandom} from "vok/random";
+import * as Safe from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as W from "@vok/ai/netops/worker";
+import * as Hosting from "../../host.vok";
+import * as Audio from "../../tasks/audio.vok";
+import {Place, Service} from "../../host.vok";
+import * as Cache from "../../parts/cache.vok";
+import * as Flow from "../../parts/flow.vok";
+import * as Llm from "../../llm/model.vok";
+import * as Convert from "../../llm/convert.vok";
+import {Bits} from "../../llm/plan.vok";
+import * as Words from "../../llm/conditioning.vok";
+import {Model as TextModel} from "../../llm/state.vok";
+import * as Tok from "../../tokenizer.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Stack from "../../parts/stack.vok";
+import * as T from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as L from "../../tensor/lazy.vok";
+import * as Random from "../../tensor/random.vok";
+import * as Weight from "../../weights.vok";
+import * as Codec from "./codec.vok";
+import * as Transformer from "./transformer.vok";
+import * as Planner from "./planner.vok";
+
+export const MODEL = "acestep";
+export const RATE: i64 = 48000;
+export const MIN_VRAM_GIB: i64 = 12;
+export const TASKS: Vec<string> = ["text2music", "cover", "cover-nofsq", "repaint", "lego", "extract", "complete"];
+export const LANGUAGES: Vec<string> = ["en", "zh", "ja", "ko", "es", "fr", "de", "pt", "it", "ru"];
+export const METERS: Vec<string> = ["2", "3", "4", "6"];
+export const INFERENCE_METHODS: Vec<string> = ["ode", "sde"];
+export const KEYS: Vec<string> = ["C Major", "C Minor", "D Major", "D Minor", "E Major", "E Minor", "F Major", "F Minor", "G Major", "G Minor", "A Major", "A Minor", "B Major", "B Minor"];
+const MAX_VRAM_GIB: i64 = 16;
+const MAX_DURATION: f64 = 600.0;
+
+/** The single memory decision used by model loading and request admission. */
+export type Tier = { vram: i64; offload: bool; quantized: bool; maxDuration: f64; maxBatch: i64; lm: string; };
+export function tier(vram: i64): Tier {
+    if (vram < 4) { return { vram: vram, offload: true, quantized: true, maxDuration: 180.0, maxBatch: 1, lm: "" }; }
+    if (vram < 8) { return { vram: vram, offload: true, quantized: true, maxDuration: 360.0, maxBatch: 1, lm: "" }; }
+    if (vram < 12) { return { vram: vram, offload: true, quantized: true, maxDuration: 360.0, maxBatch: 2, lm: "acestep-5Hz-lm-0.6B" }; }
+    if (vram <= MAX_VRAM_GIB) { return { vram: vram, offload: true, quantized: true, maxDuration: 360.0, maxBatch: 4, lm: "acestep-5Hz-lm-0.6B" }; }
+    return { vram: vram, offload: false, quantized: false, maxDuration: MAX_DURATION, maxBatch: 8, lm: "acestep-5Hz-lm-1.7B" };
+}
+
+export type Request = {
+    input: Json;
+    /** The song's caption, lyrics, language and file format; its seconds, bpm, key and meter (below 0, 0 or "": the
+     * planner's choice, or none). */
+    prompt: string; lyrics: string; language: string; format: string; duration: f64; bpm: i64;
+    key: string; meter: string; steps: i64; seed: i64; batch: i64; thinking: bool;
+    task: string; infer: string; timesteps: string; shift: f64; codes: string;
+    /** The task's instruction to the transformer (instruction, else the task's own). */
+    instruction: string;
+    /** Where a repaint or lego task works (seconds of the source; an end below 0: the source's end). */
+    repaintStart: f64; repaintEnd: f64;
+    /** cover: the share of the steps under the source's codes; the share of the noise the source replaces at the start. */
+    coverStrength: f64; coverNoise: f64;
+    /** repaint: the share of the steps the kept part is held to the source, its latent and waveform crossfades (below
+     * 0: the waveform is the model's alone). */
+    inject: f64; crossfade: i64; spliced: f64;
+    /** chunk_mask_mode: auto (1 everywhere: the model finds the part to make; ACE-Step's 2 lands in a bool mask as
+     * 1) or explicit (1 in the part, 0 elsewhere). */
+    automatic: bool;
+    sampling: Sampling;
+    /** How the 5 Hz LM samples (lm_*), and what it fills in when it thinks: the metadata not given, a caption and
+     * a language (use_cot_metas, use_cot_caption, use_cot_language). */
+    plan: Planner.Sampling; metas: bool; captioned: bool; languaged: bool;
+};
+/** How the transformer's steps move the sample: Heun's second step, a clamp of the velocity's norm to `norm` times the
+ * sample's (0: none), the velocity's moving mean (`ema` of the last), DCW's bands (low and high; 0: none), and a
+ * retake: the noise turned by `variance` (0 to 1: a quarter turn) toward the noise of `retake`. */
+export type Sampling = { heun: bool; norm: f64; ema: f64; dcw: string; low: f64; high: f64; retake: i64; variance: f64; };
+
+export const REPAINT_MODES: Vec<string> = ["conservative", "balanced", "aggressive"];
+export const DCW_MODES: Vec<string> = ["low", "high", "double", "pix"];
+export const TRACKS: Vec<string> = ["woodwinds", "brass", "fx", "synth", "strings", "percussion", "keyboard", "guitar", "bass", "drums",
+    "backing_vocals", "vocals"];
+
+/** The instruction of each task (ACE-Step's TASK_INSTRUCTIONS), with its track or tracks. */
+function instructionOf(task: string, track: string, classes: Vec<string>): string {
+    if (task === "repaint") { return "Repaint the mask area based on the given conditions:"; }
+    if (task === "cover" || task === "cover-nofsq") { return FROM_CODES; }
+    if (task === "extract") { return track === "" ? "Extract the track from the audio:" : `Extract the ${track.toUpperCase()} track from the audio:`; }
+    if (task === "lego") { return track === "" ? "Generate the track based on the audio context:" : `Generate the ${track.toUpperCase()} track based on the audio context:`; }
+    if (task === "complete") {
+        return classes.length === 0 ? "Complete the input track:" : `Complete the input track with ${classes.map(c => c.toUpperCase()).join(" | ")}:`;
+    }
+    return TEXT_TO_MUSIC;
+}
+function names(input: Json, keys: Vec<string>): Vec<string> {
+    const v = Hosting.field(input, keys);
+    if (v.kind === "array") { return v.list().map(x => x.kind === "string" ? x.text().trim() : "").filter(x => x !== ""); }
+    return v.kind === "string" ? v.text().split(",").map(x => x.trim()).filter(x => x !== "") : [];
+}
+
+export function request(input: Json, t: Tier): Request throws W.Failure {
+    const prompt = Hosting.text(input, ["prompt", "caption"]);
+    const lyrics = Hosting.text(input, ["lyrics"]);
+    const task = Hosting.text(input, ["task_type", "taskType"], "text2music");
+    if (!TASKS.includes(task)) { throw W.invalid("task_type is unsupported"); }
+    if (prompt === "" && lyrics === "" && task === "text2music") { throw W.invalid("prompt or lyrics is required"); }
+    const duration = Hosting.number(input, ["audio_duration", "duration", "target_duration", "audioDuration"], -1.0, -1.0, t.maxDuration);
+    if (duration >= 0 && duration < 10) { throw W.invalid("audio_duration must be at least 10 seconds"); }
+    const batch = i64(Hosting.number(input, ["batch_size", "batchSize"], 1.0, 1.0, f64(t.maxBatch)));
+    const steps = i64(Hosting.number(input, ["inference_steps", "inferenceSteps"], 8.0, 1.0, 20.0));
+    const bpm = i64(Hosting.number(input, ["bpm"], 0.0, 0.0, 300.0));
+    if (bpm > 0 && bpm < Planner.LEAST_BPM) { throw W.invalid("bpm must be between 30 and 300"); }
+    const infer = Hosting.text(input, ["infer_method", "inferMethod"], "ode");
+    if (!INFERENCE_METHODS.includes(infer)) { throw W.invalid("infer_method must be ode or sde"); }
+    const format = Audio.format(input);
+    let seed = i64(Hosting.number(input, ["seed"], -1.0, -1.0, 9223372036854774784.0));
+    if (Hosting.flag(input, ["use_random_seed"], false)) { seed = -1; }
+    const track = Hosting.text(input, ["track_name", "trackName"]).trim();
+    const classes = names(input, ["track_classes", "complete_track_classes", "trackClasses"]);
+    for (const n of classes.concat(track === "" ? [] : [track])) {
+        if (!TRACKS.includes(n.toLowerCase())) { throw W.invalid(`unknown track ${n}: one of ${TRACKS.join(", ")}`); }
+    }
+    const given = Hosting.text(input, ["instruction"]).trim();
+    const instruction = given !== "" && given !== TEXT_TO_MUSIC ? given : instructionOf(task, track, classes);
+    // repaint_mode: the share of the steps the kept part is held, and the crossfades (ACE-Step's
+    // _resolve_repaint_config); repaint_latent_crossfade_frames and repaint_wav_crossfade_sec set them alone.
+    const mode = Hosting.text(input, ["repaint_mode"], "balanced");
+    if (!REPAINT_MODES.includes(mode)) { throw W.invalid("repaint_mode must be conservative, balanced, or aggressive"); }
+    const strength = Hosting.number(input, ["repaint_strength"], 0.5, 0.0, 1.0);
+    const kept = mode === "aggressive" ? 0.0 : (mode === "conservative" ? 1.0 : 1.0 - strength);
+    const dcwOn = Hosting.flag(input, ["dcw_enabled"], true);
+    const dcw = Hosting.text(input, ["dcw_mode"], "double");
+    if (!DCW_MODES.includes(dcw)) { throw W.invalid("dcw_mode must be low, high, double, or pix"); }
+    if (Hosting.text(input, ["dcw_wavelet"], "haar") !== "haar") { throw W.invalid("dcw_wavelet must be haar"); }
+    const chunks = Hosting.text(input, ["chunk_mask_mode"], "auto");
+    if (chunks !== "auto" && chunks !== "explicit") { throw W.invalid("chunk_mask_mode must be auto or explicit"); }
+    const sampler = Hosting.text(input, ["sampler_mode"], "euler");
+    if (sampler !== "euler" && sampler !== "heun") { throw W.invalid("sampler_mode must be euler or heun"); }
+    return {
+        input: input,
+        prompt: prompt, lyrics: lyrics, language: Hosting.text(input, ["vocal_language", "language"], "en"), format: format,
+        duration: duration, bpm: bpm, key: Hosting.text(input, ["key_scale", "keyscale", "keyScale"]), meter: Hosting.text(input, ["time_signature", "timesignature", "timeSignature"]),
+        steps: steps, seed: seed, batch: batch, thinking: Hosting.flag(input, ["thinking"], true), task: task, infer: infer,
+        timesteps: Hosting.text(input, ["timesteps"]), shift: Hosting.number(input, ["shift"], 3.0, 1.0, 5.0),
+        codes: Hosting.text(input, ["audio_code_string", "audioCodeString"]), instruction: instruction,
+        repaintStart: Hosting.number(input, ["repainting_start"], 0.0, -MAX_DURATION, MAX_DURATION),
+        repaintEnd: Hosting.number(input, ["repainting_end"], -1.0, -1.0, MAX_DURATION),
+        coverStrength: Hosting.number(input, ["audio_cover_strength"], 1.0, 0.0, 1.0),
+        coverNoise: Hosting.number(input, ["cover_noise_strength"], 0.0, 0.0, 1.0),
+        inject: kept, crossfade: i64(Hosting.number(input, ["repaint_latent_crossfade_frames"], Math.rint(25.0 * kept), 0.0, 250.0)),
+        spliced: mode === "aggressive" ? -1.0 : Hosting.number(input, ["repaint_wav_crossfade_sec"], 0.05 * kept, 0.0, 10.0),
+        automatic: chunks === "auto",
+        sampling: {
+            heun: sampler === "heun" && infer === "ode",
+            norm: Hosting.number(input, ["velocity_norm_threshold"], 0.0, 0.0, 100.0), ema: Hosting.number(input, ["velocity_ema_factor"], 0.0, 0.0, 1.0),
+            dcw: dcw, low: dcwOn ? Hosting.number(input, ["dcw_scaler"], 0.05, 0.0, 1.0) : 0.0,
+            high: dcwOn ? Hosting.number(input, ["dcw_high_scaler"], 0.02, 0.0, 1.0) : 0.0,
+            retake: i64(Hosting.number(input, ["retake_seed"], -1.0, -1.0, 9223372036854774784.0)),
+            variance: Hosting.number(input, ["retake_variance"], 0.0, 0.0, 1.0)
+        },
+        plan: {
+            temperature: Hosting.number(input, ["lm_temperature", "temperature"], 0.85, 0.0, 2.0),
+            guidance: Hosting.number(input, ["lm_cfg_scale"], 2.0, 1.0, 10.0),
+            topK: i64(Hosting.number(input, ["lm_top_k", "top_k", "topK"], 0.0, 0.0, 65535.0)),
+            topP: Hosting.number(input, ["lm_top_p", "top_p", "topP"], 0.9, 0.0, 1.0),
+            penalty: Hosting.number(input, ["lm_repetition_penalty"], 1.0, 0.1, 10.0),
+            negative: Hosting.text(input, ["lm_negative_prompt"], Planner.NO_INPUT), seed: 0u
+        },
+        metas: Hosting.flag(input, ["use_cot_metas"], true), captioned: Hosting.flag(input, ["use_cot_caption"], true),
+        languaged: Hosting.flag(input, ["use_cot_language"], true)
+    };
+}
+
+export type Engine = {
+    gpu: Gpu; text: TextModel; dit: Transformer.Transformer; condition: Transformer.Encoder;
+    silence: Tensor; vae: Codec.Codec; encoder: Codec.Codec; planner: Option<Planner.Planner>; codes: i64;
+};
+
+/** The model in `folder`, its text encoder, codec and 5 Hz LM ("": none: no thinking) in theirs, on `gpu`; the 16-bit
+ * conversions of the encoder and the LM go in `conversions` (LlmModel.cacheRoot, where every model's conversion is). */
+export function load(
+    folder: string, textFolder: string, codecFolder: string, lmFolder: string, conversions: string, gpu: Gpu
+): Engine throws string {
+    const bits: Bits = { layers: 16, head: 16 };
+    const root = `${conversions}/text`;
+    sys.makeDirectories(root);
+    const source = ["model.safetensors", "config.json", "tokenizer.json"].map(n => Cache.sourceOf(`${textFolder}/${n}`)).join("\n");
+    const key = Llm.conversionKey(source, bits, 0);
+    const converted = Llm.convertOnce("Qwen3-Embedding-0.6B", `${root}/${key}`, key, (into, work): void => {
+        Convert.convert(textFolder, into, bits, 0, work);
+    });
+    Cache.only(root, key);
+    const text = Words.encoderModel(converted, gpu, 28, "ACE-Step", "Qwen3-Embedding-0.6B");
+    const stored = Safe.storedIn(`${folder}/silence_latent.pt`);
+    if (stored.length !== 1) { throw "ACE-Step expects one silence latent"; }
+    const silence = Weight.storedHost(stored[0]);
+    if (silence.shape.length !== 3 || silence.shape[0] !== 1 || silence.shape[1] !== 64) { throw "invalid ACE-Step silence latent"; }
+    const file = Transformer.checkpoint(folder, gpu);
+    const vae = Codec.load(codecFolder, gpu, true);
+    const encoder = Codec.load(codecFolder, gpu, false);
+    const dit = Transformer.decoder(file, 700000000);
+    const condition = Transformer.encoder(file, dit.weights);
+    let codes: i64 = 1; for (const l of condition.levels) { codes *= l; }
+    let planner: Option<Planner.Planner> = undefined;
+    if (lmFolder !== "") { planner = Planner.load(lmFolder, `${conversions}/lm`, gpu, tier(gpu.memory()!.total / 1073741824).maxDuration); }
+    return { gpu, text, dit, condition, silence: silence.reshape([64, silence.shape[2]]).permute([1, 0]).contiguous(), vae, encoder,
+        planner, codes };
+}
+
+/** The DiT's instructions: text to music, and a song from its codes (ACE-Step turns text2music with codes into cover). */
+const TEXT_TO_MUSIC = "Fill the audio semantic mask based on the given conditions:";
+const FROM_CODES = "Generate audio semantic tokens based on the given conditions:";
+/** The transformer's condition of r's caption, metadata and lyrics under `instruction`, with the timbre of `reference`. */
+function prompted(m: Engine, r: Request, reference: Tensor, order: string): Tensor throws string {
+    const instruction = order.endsWith(":") ? order : `${order}:`;
+    const meter = r.meter === "" ? "N/A" : r.meter;
+    const key = r.key === "" ? "N/A" : r.key;
+    const bpm = r.bpm > 0 ? `${r.bpm}` : "N/A";
+    const meta = `- bpm: ${bpm}\n- timesignature: ${meter}\n- keyscale: ${key}\n- duration: ${i64(r.duration)} seconds\n`;
+    const caption = `# Instruction\n${instruction}\n\n# Caption\n${r.prompt}\n\n# Metas\n${meta}<|endoftext|>\n`;
+    const lyric = `# Languages\n${r.language}\n\n# Lyric\n${r.lyrics}<|endoftext|>`;
+    const tok = m.text.tokenizer;
+    const ids = tok.tokens(caption).slice(0, 256);
+    const syllables = tok.tokens(lyric).slice(0, 2048);
+    const dim = m.text.arch.dim;
+    let e = Words.encoderEngine(m.text, ids.length, Words.noKept());
+    let rows: Vec<f32> = new Array(ids.length * dim).fill(0.0);
+    Words.hiddenInto(e, ids, [m.text.arch.layers], rows);
+    const norms = T.fromData([dim], m.text.small[m.text.norm]).on(m.gpu);
+    const captions = Rows.rmsNorm(T.fromData([ids.length, dim], rows).on(m.gpu).cast(T.BF16), norms, m.text.arch.eps, true)[0];
+    const lyrics = m.text.embed.readRows(syllables);
+    m.condition.weights.fit(180000000 + Math.maxI64(reference.shape[0], syllables.length) * 90000, "ACE-Step conditioning");
+    return m.condition.condition(captions, T.fromData([syllables.length, dim], lyrics).on(m.gpu).cast(T.BF16), reference);
+}
+
+function addAt(x: Tensor, v: Tensor, amount: f64): Tensor {
+    return Flow.euler(x, v, 0, amount).cast(T.BF16);
+}
+
+function schedule(r: Request): Vec<f64> throws W.Failure {
+    if (r.timesteps === "") { return Flow.sigmas(r.steps, r.shift).map(Math.roundBf16); }
+    const valid = [1.0, 0.9545454545454546, 0.9333333333333333, 0.9, 0.875, 0.8571428571428571, 0.8333333333333334, 0.7692307692307693,
+        0.75, 0.6666666666666666, 0.6428571428571429, 0.625, 0.5454545454545454, 0.5, 0.4, 0.375, 0.3, 0.25, 0.2222222222222222, 0.125];
+    let out: Vec<f64> = [];
+    for (const word of r.timesteps.trim().split(",")) {
+        const n = Hosting.real(Json.string(word.trim()), -1);
+        if (n === 0) { break; }
+        if (!(n > 0 && n <= 1) || out.length >= 20) { throw W.invalid("timesteps must contain 1 to 20 levels in (0, 1]"); }
+        let closest = valid[0];
+        for (const v of valid) { if (Math.abs(v - n) < Math.abs(closest - n)) { closest = v; } }
+        out.push(Math.roundBf16(closest));
+    }
+    if (out.length === 0) { throw W.invalid("timesteps is empty"); }
+    out.push(0);
+    return out;
+}
+
+/** What a song's steps read: `context` and `condition` for the share `cover` of its steps, then `later` (its context and
+ * condition: a cover turns to text to music there, audio_cover_strength). With a `source` latent, a cover may start
+ * from it (cover_noise_strength), and a repaint holds the rows `keep` leaves (0 there, 1 where it makes) to it, noised
+ * to each step's level, for its first `inject` steps, then blends it in by `blend` (a soft `keep`). */
+type Course = {
+    context: Tensor; condition: Tensor; cover: f64; later: Vec<Tensor>;
+    source: Vec<Tensor>; keep: Vec<Tensor>; blend: Vec<Tensor>; inject: f64; start: f64;
+};
+function scaled(x: Tensor, k: f64): L.Lazy { return L.lazy(x).mul(L.lazy(T.placedOn(T.scalar(k), x.gpu()))); }
+/** x where `mask` is 1, y where it is 0, between them in between. */
+function mixed(x: Tensor, y: Tensor, mask: Tensor): Tensor {
+    return L.lazy(y).add(L.lazy(mask).mul(L.lazy(x).sub(L.lazy(y)))).evalIn(T.BF16);
+}
+/** The norm of x's values. */
+function norm(x: Tensor): f64 { let sum = 0.0; for (const v of x.host().flat()) { sum += f64(v) * f64(v); } return Math.sqrt(sum); }
+
+/** The latent of `shape` from noise of `seed` over `levels`, by `c` and r's sampling (ACE-Step's generate_audio). */
+function denoise(
+    m: Engine, r: Request, c: Course, shape: Vec<i64>, seed: u64, schedule: Vec<f64>, progress: (stage: string, step: i64, total: i64) => bool
+): Tensor throws W.Failure {
+    try {
+    const g = m.gpu; const s = r.sampling;
+    m.dit.weights.fit(350000000 + shape[0] * 240000, "ACE-Step diffusion");
+    let levels = schedule;
+    const keys = Random.key(seed).split(levels.length);
+    let noise = Random.normal(keys[0], shape).on(g);
+    if (s.variance > 0) {
+        const other = Audio.seed(s.retake);
+        const turn = s.variance * Math.PI / 2;
+        noise = scaled(noise, Math.cos(turn)).add(scaled(Random.normal(Random.key(other).split(1)[0], shape).on(g), Math.sin(turn))).eval();
+    }
+    let latent = noise.cast(T.BF16);
+    if (c.start > 0 && c.source.length > 0) {
+        // A cover from its source: the level nearest 1 - cover_noise_strength, the source noised to it.
+        let at: i64 = 0;
+        for (const i of range(0, levels.length - 1)) { if (Math.abs(levels[i] - (1 - c.start)) < Math.abs(levels[at] - (1 - c.start))) { at = i; } }
+        latent = scaled(noise, levels[at]).add(scaled(c.source[0], 1 - levels[at])).evalIn(T.BF16);
+        levels = levels.slice(at, levels.length);
+    }
+    const steps = levels.length - 1;
+    const covered = i64(f64(steps) * c.cover);
+    const injected = i64(Math.rint(c.inject * f64(steps)));
+    let before: Vec<Tensor> = [];
+    for (const i of range(0, steps)) {
+        if (!progress("denoise", i, steps)) { return latent; }
+        const context = i < covered || c.later.length === 0 ? c.context : c.later[0];
+        const condition = i < covered || c.later.length === 0 ? c.condition : c.later[1];
+        const now = levels[i]; const next = levels[i + 1];
+        const velocity = (x: Tensor, t: f64, last: Vec<Tensor>): Tensor => {
+            let v = m.dit.velocity(x, context, condition, t, t);
+            if (s.norm > 0) { const k = Math.min(1.0, s.norm * norm(x) / (norm(v) + 1.0e-10)); if (k < 1) { v = scaled(v, k).evalIn(T.BF16); } }
+            if (s.ema > 0 && last.length > 0) { v = scaled(v, 1 - s.ema).add(scaled(last[0], s.ema)).evalIn(T.BF16); }
+            return v;
+        };
+        const v = velocity(latent, now, before);
+        const clean = addAt(latent, v, -now);
+        if (next === 0) { latent = clean; break; }
+        if (r.infer === "sde") {
+            latent = scaled(clean, 1 - next).add(scaled(Random.normal(keys[i + 1], shape).on(g), next)).evalIn(T.BF16);
+            before = [v];
+        } else if (s.heun) {
+            const moved = velocity(addAt(latent, v, next - now), next, [v]);
+            const mean = L.lazy(v).add(L.lazy(moved)).mul(L.lazy(T.scalar(0.5).on(g))).evalIn(T.BF16);
+            latent = addAt(latent, mean, next - now);
+            before = [mean];
+        } else { latent = addAt(latent, v, next - now); before = [v]; }
+        // DCW: the step pushed off its denoised sample, the low band most at the start, the high band at the end.
+        if (s.dcw === "pix") { if (s.low > 0) { latent = scaled(latent, 1 + s.low).sub(scaled(clean, s.low)).evalIn(T.BF16); } }
+        else {
+            const low = s.dcw === "high" ? 0.0 : now * s.low;
+            const high = s.dcw === "low" ? 0.0 : (1 - now) * (s.dcw === "high" ? s.low : s.high);
+            latent = Flow.waveletCorrected(latent, clean, low, high);
+        }
+        if (c.keep.length > 0 && i < injected) {
+            latent = mixed(latent, scaled(noise, next).add(scaled(c.source[0], 1 - next)).evalIn(T.BF16), c.keep[0]);
+        }
+    }
+    if (c.blend.length > 0) { latent = mixed(latent, c.source[0], c.blend[0]); }
+    return latent.host();
+    } catch (why: Error) { throw Hosting.failure(why.message, "ACE-Step denoise"); }
+}
+
+/** The waveform of a latent ([samples, 2] at the codec's rate), scaled down when a sample passes 1 (as ACE-Step). */
+function waveOf(m: Engine, latent: Tensor): Vec<f32> {
+    let out = m.vae.decode(latent);
+    let peak = 0.0;
+    for (const x of out) { peak = Math.max(peak, Math.abs(f64(x))); }
+    if (peak > 1) { for (const i of range(0, out.length)) { out[i] = f64(out[i]) / peak; } }
+    return out;
+}
+/** The audio codes of `text` ("<|audio_code_N|>" a code, or the numbers alone), each below `codes`. */
+export function codesOf(text: string, codes: i64): Vec<i64> throws W.Failure {
+    let out: Vec<i64> = []; let digits = "";
+    for (const ch of `${text} `) {
+        if (ch >= "0" && ch <= "9") { digits += ch; continue; }
+        if (digits !== "") {
+            const n = i64(Hosting.real(Json.string(digits), -1.0));
+            if (n < 0 || n >= codes) { throw W.invalid(`audio_code_string: code ${digits} is not below ${codes}`); }
+            out.push(n); digits = "";
+        }
+    }
+    return out;
+}
+/** `frames` rows of the silence latent, repeated when it is shorter. */
+function silenceOf(m: Engine, frames: i64): Tensor {
+    const have = m.silence.shape[0];
+    if (frames <= have) { return m.silence.slice(0, 0, frames).on(m.gpu); }
+    let parts: Vec<Tensor> = [];
+    for (let at: i64 = 0; at < frames; at += have) { parts.push(m.silence.slice(0, 0, Math.minI64(have, frames - at)).on(m.gpu)); }
+    return T.concat(parts, 0, T.BF16);
+}
+/* The samples of the audio file `path` at the codec's rate in [-1, 1], two channels interleaved. */
+/** Interleaved stereo samples with `before` and `after` samples of silence around them. */
+function padded(wave: Vec<f32>, before: i64, after: i64): Vec<f32> {
+    if (before === 0 && after === 0) { return wave; }
+    let out: Vec<f32> = new Array(2 * (before + after) + wave.length).fill(0.0);
+    for (const i of range(0, wave.length)) { out[2 * before + i] = wave[i]; }
+    return out;
+}
+function silent(wave: Vec<f32>): bool { for (const x of wave) { if (Math.abs(f64(x)) >= 1.0e-6) { return false; } } return true; }
+/** The latent ([frames, 64] BF16) of interleaved stereo samples. */
+function latentOf(m: Engine, wave: Vec<f32>): Tensor {
+    return m.encoder.encode(T.fromData([wave.length / 2, 2], wave).on(m.gpu)).cast(T.BF16);
+}
+/** The timbre a song takes from the audio file `path` (reference_audio), as ACE-Step samples it: 10 s from each third of
+ * it (a file under 30 s repeated), at random by `seed`; silence's when the file is silent. */
+function timbreOf(m: Engine, ffmpeg: string, path: string, seed: u64): Tensor throws string {
+    const wave = Audio.stereo(ffmpeg, path, m.vae.rate, MAX_DURATION, true);
+    if (silent(wave)) { return silenceOf(m, TIMBRE); }
+    const n = wave.length / 2; const rate = m.vae.rate;
+    const segment = 10 * rate; const total = n < 3 * segment ? n * ((3 * segment + n - 1) / n) : n; const third = total / 3;
+    let random = newRandom(seed);
+    const pick = (span: i64): i64 => i64(random.float() * f64(Math.maxI64(0, span - segment) + 1));
+    const starts = [pick(third), third + pick(third), 2 * third + pick(total - 2 * third)];
+    let out: Vec<f32> = [];
+    for (const start of starts) { for (const i of range(start, start + segment)) { const at = i % n; out.push(wave[2 * at]); out.push(wave[2 * at + 1]); } }
+    return latentOf(m, out);
+}
+/** The timbre encoder's rows (30 s of latent). */
+const TIMBRE: i64 = 750;
+/** A soft mask over `n` places: 1 in [start, end), 0 elsewhere but for a ramp to 0 over at most `fade` places on each
+ * side (k places from the part: 1 - k / (the ramp's length + 1)). */
+function faded(n: i64, start: i64, end: i64, fade: i64): Vec<f32> {
+    let mask: Vec<f32> = new Array(n).fill(0.0);
+    for (const i of range(start, end)) { mask[i] = 1.0; }
+    const left = Math.minI64(fade, start); const right = Math.minI64(fade, n - end);
+    for (const k of range(1, left + 1)) { mask[start - k] = 1.0 - f64(k) / f64(left + 1); }
+    for (const k of range(1, right + 1)) { mask[end - 1 + k] = 1.0 - f64(k) / f64(right + 1); }
+    return mask;
+}
+
+/** The public worker uses the same model pipeline as direct inference. */
+export function service(folder: string, textFolder: string, codecFolder: string, lmFolder: string, conversions: string): Service {
+    return Hosting.service("ACE-Step 1.5 XL Turbo", [{ id: MODEL, operation: "audio.generate" }], 1, [],
+        h => load(folder, textFolder, codecFolder, lmFolder, conversions, h.gpu),
+        h => W.executor((m: mut Engine, worker, work): Vec<string> throws W.Failure => {
+            const t = tier(m.gpu.memory()!.total / 1073741824);
+            let r = request(work.input, t);
+            const caption = r.prompt;
+            const ffmpeg = h.place.ffmpeg; const rate = m.vae.rate; const hop = m.vae.hop;
+            const levels = schedule(r);
+            const progress = Hosting.reporting(worker, work);
+            const sourcePath = W.inputPath(Hosting.field(work.input, ["src_audio", "src_audio_path", "ctx_audio"]));
+            const referencePath = W.inputPath(Hosting.field(work.input, ["reference_audio", "reference_audio_path", "ref_audio"]));
+            if (r.task !== "text2music" && sourcePath === undefined) { throw W.invalid(`${r.task} needs src_audio`); }
+            const repainting = r.task === "repaint" || r.task === "lego";
+            const cover = r.task === "cover" || r.task === "cover-nofsq";
+            let names: Vec<string> = [];
+            try {
+                if (!progress("condition", 0, 1)) { return []; }
+                // The source: its samples (silence added before or after for a repaint outside it) and latent.
+                let wave: Vec<f32> = []; let source: Vec<Tensor> = []; let start: i64 = 0; let end: i64 = 0; let left = 0.0;
+                if (sourcePath !== undefined) {
+                    wave = Audio.stereo(ffmpeg, sourcePath!, m.vae.rate, MAX_DURATION, false);
+                    if (repainting) {
+                        const seconds = f64(wave.length / 2) / f64(rate);
+                        const last = r.repaintEnd < 0 ? seconds : r.repaintEnd;
+                        left = Math.max(0.0, -r.repaintStart);
+                        wave = padded(wave, i64(left * f64(rate)), i64(Math.max(0.0, last - seconds) * f64(rate)));
+                    }
+                    const latent = silent(wave) ? silenceOf(m, wave.length / 2 / hop) : latentOf(m, wave);
+                    source = [latent];
+                    r.duration = f64(latent.shape[0] * hop) / f64(rate);
+                }
+                // The planner's first phase (text to music): the metadata a person left out, in its own words.
+                const first = Audio.seed(r.seed);
+                const planning = m.planner !== undefined && r.task === "text2music" && source.length === 0;
+                let think: Planner.Metas = { bpm: r.bpm, caption: "", seconds: r.duration > 0 ? i64(r.duration) : 0, key: r.key, language: "", meter: r.meter };
+                if (planning && r.metas && !(r.bpm > 0 && r.key !== "" && r.meter !== "" && r.duration > 0)) {
+                    if (!progress("think", 0, 1)) { return []; }
+                    let planner = m.planner!;
+                    planner.ready(m.dit.weights);
+                    think = planner.metas(r.prompt, r.lyrics, think, r.captioned, r.languaged, i64(t.maxDuration), { ...r.plan, seed: first });
+                    m.planner = planner;
+                    if (r.bpm === 0) { r.bpm = think.bpm; }
+                    if (r.key === "") { r.key = think.key; }
+                    if (r.meter === "") { r.meter = think.meter; }
+                    if (r.duration < 0) { r.duration = f64(think.seconds); }
+                    if (r.prompt.trim() === "") { r.prompt = think.caption; }
+                    if ((r.language === "" || r.language === "unknown") && think.language !== "") { r.language = think.language; }
+                }
+                if (r.duration < 0) { r.duration = 120.0; }
+                const frames = source.length > 0 ? source[0].shape[0] : i64(r.duration * f64(rate)) / hop;
+                if (repainting) {
+                    const last = r.repaintEnd < 0 ? r.duration - left : r.repaintEnd;
+                    start = Math.maxI64(0, Math.minI64(i64((r.repaintStart + left) * f64(rate)) / hop, frames - 1));
+                    end = Math.maxI64(start + 1, Math.minI64(i64((last + left) * f64(rate)) / hop, frames));
+                }
+                const silence = silenceOf(m, frames);
+                // The chunk mask: 1 where the model makes (auto: everywhere).
+                let chunk: Vec<f32> = new Array(frames * 64).fill(1.0);
+                if (!r.automatic && repainting) { const part = faded(frames, start, end, 0); for (const i of range(0, frames * 64)) { chunk[i] = part[i / 64]; } }
+                const mask = T.fromData([frames, 64], chunk).on(m.gpu);
+                const given = codesOf(r.codes, m.codes);
+                const plan = given.length === 0 && r.thinking && planning;
+                // What the steps read: the source as it is, or a repaint's with its part silent, or the hints of its codes.
+                let held = source.length > 0 ? source[0] : silence;
+                if (r.task === "repaint") {
+                    let parts: Vec<Tensor> = [];
+                    if (start > 0) { parts.push(source[0].rows(0, start)); }
+                    parts.push(silence.rows(start, end));
+                    if (end < frames) { parts.push(source[0].rows(end, frames)); }
+                    held = T.concat(parts, 0, T.BF16);
+                }
+                let hinted: Vec<Tensor> = [];
+                if (given.length > 0) { hinted = [m.condition.hints(given).rows(0, frames)]; }
+                else if (r.task === "cover") { hinted = [m.condition.hints(m.condition.codesOf(source[0], silence)).rows(0, frames)]; }
+                let keep: Vec<Tensor> = []; let blend: Vec<Tensor> = [];
+                if (repainting && (start > 0 || end < frames)) {
+                    keep = [T.fromData([frames, 1], faded(frames, start, end, 0)).on(m.gpu).cast(T.BF16)];
+                    if (r.crossfade > 0) { blend = [T.fromData([frames, 1], faded(frames, start, end, r.crossfade)).on(m.gpu).cast(T.BF16)]; }
+                }
+                // The timbre (one draw of the reference's parts for the batch), and the conditions: the task's own,
+                // and after audio_cover_strength of the steps text to music over silence.
+                const timbre = referencePath === undefined ? silenceOf(m, TIMBRE) : timbreOf(m, ffmpeg, referencePath!, first);
+                const own = prompted(m, r, timbre, r.instruction);
+                const fromCodes = given.length > 0 || plan ? prompted(m, r, timbre, FROM_CODES) : own;
+                const later = r.coverStrength < 1 ? [T.concat([silence, mask], 1, T.BF16), prompted(m, r, timbre, TEXT_TO_MUSIC)] : [];
+                for (const i of range(0, r.batch)) {
+                    const seed = i === 0 ? first : (r.seed < 0 ? Audio.seed(-1) : u64(r.seed) + u64(i));
+                    let hints = hinted;
+                    if (plan) {
+                        // The song's plan: its codes from the 5 Hz LM, five a second, with the song's seed.
+                        r.plan.seed = seed;
+                        const count = (frames + m.condition.window - 1) / m.condition.window;
+                        let planner = m.planner!;
+                        planner.ready(m.dit.weights);
+                        const codes = planner.codes(caption, r.lyrics, Planner.thinking(think), count, m.codes, r.plan,
+                            (done: i64, total: i64): bool => progress("plan", done, total));
+                        m.planner = planner;
+                        // A cancelled plan has fewer codes than the song's frames read: the job ends here.
+                        if (codes.length < count) { return names; }
+                        hints = [m.condition.hints(codes).rows(0, frames)];
+                    }
+                    // Codes make a cover: their hints in place of the source, under the instruction to make a song of them.
+                    const course: Course = {
+                        context: T.concat([hints.length > 0 ? hints[0] : held, mask], 1, T.BF16),
+                        condition: hints.length > 0 && !cover ? fromCodes : own, cover: r.coverStrength, later: later,
+                        source: source, keep: keep, blend: blend, inject: r.inject, start: source.length > 0 ? r.coverNoise : 0.0
+                    };
+                    const latent = denoise(m, r, course, silence.shape, seed, levels, progress);
+                    if (!progress("decode", i, r.batch)) { return names; }
+                    let out = waveOf(m, latent);
+                    if (repainting && r.spliced >= 0 && wave.length > 0 && (start > 0 || end < frames)) {
+                        // The source's own samples outside the part, crossfaded into the model's.
+                        const n = Math.minI64(out.length, wave.length) / 2;
+                        const from = Math.maxI64(0, Math.minI64(n, i64((r.repaintStart + left) * f64(rate))));
+                        const to = r.repaintEnd < 0 ? n : Math.minI64(n, i64((r.repaintEnd + left) * f64(rate)));
+                        const share = faded(n, from, Math.maxI64(from, to), i64(r.spliced * f64(rate)));
+                        for (const k of range(0, 2 * n)) { out[k] = f64(wave[k]) + f64(share[k / 2]) * (f64(out[k]) - f64(wave[k])); }
+                    }
+                    names.push(Hosting.kept(work, `music-${i + 1}.${r.format}`, Audio.file(out, rate, r.format, ffmpeg)));
+                }
+            } catch (why: Error) { throw Hosting.failure(why.message, "ACE-Step"); }
+            return names;
+        })
+    );
+}

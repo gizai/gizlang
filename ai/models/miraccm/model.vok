@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/miraccm/model: Mira-CCM (Mira-Scene, Sun et al., 2026), which gives a thing of a photo, seen through
+// its mask, its whole shape (64^3 voxels in its own frame, [-0.5, 0.5] a side) and the place of each of its pixels in
+// that frame (its canonical coordinate map). One flow transformer makes both: 4096 tokens of a 16^3 shape latent and
+// 37^2 tokens of the map, patches of 8 of its 296^2 noise, the crop of the thing and its mask, in 24 blocks. A block's
+// attention runs over both kinds of tokens at once, each kind with its own projections; each kind then attends to its
+// own pictures (the shape: the photo, its mask, the crop and the crop's mask; the map: the crop and its mask) and has
+// its own MLP and modulation. After 12 blocks each map token becomes 4 (a fusion with the crop's features), so the map
+// is 74^2 tokens of 4^2 pixels. The shape latent goes through TRELLIS' structure decoder (parts/structure).
+//
+// The pictures' features are DINOv2's (with registers, its last block layer-normed: Vit.tokens plain), which the
+// caller makes: SAM 3D's image encoder is the same network.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {BF16, Tensor, placedOn} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Resize from "../../netops/resize.vok";
+import {room} from "../../tile/launch.vok";
+import {silu} from "../../parts/dit.vok";
+import {Weights, weights, Norm, plain, added, Mlp, Gammas, Cross, headsInto, embedded} from "../../parts/blocks.vok";
+import {Structure, loadStructure} from "../../parts/structure.vok";
+
+/** The repository of the files (its pipeline folder: transformer and vae). */
+export const REPO = "Yang-Tian/Mira-Scene";
+export const TRANSFORMER = "pipeline/transformer/diffusion_pytorch_model.safetensors";
+export const VAE = "pipeline/vae/diffusion_pytorch_model.safetensors";
+/** Mira-Scene's sampling: 30 Euler steps, guidance 3 for the shape (none for the map). */
+export const STEPS: i64 = 30;
+export const GUIDANCE: f64 = 3.0;
+/** The side of the map, its patches' and of the shape's latent and voxels. */
+export const MAP: i64 = 296;
+const PATCH: i64 = 8;
+const COARSE: i64 = 37;
+const FINE: i64 = 74;
+const SHAPE: i64 = 16;
+export const VOXELS: i64 = 64;
+const WIDTH: i64 = 1024;
+const HEADS: i64 = 16;
+const HEAD: i64 = 64;
+/** The tokens of a picture's DINOv2 features: the class token, 4 registers and 37^2 patches. */
+export const TOKENS: i64 = 1374;
+
+/** One kind of token's part of a block: its q, k and v, their heads' norms, its attention's output, its norm before
+ * the cross attention, the cross attention, the MLP and the modulation of the time. */
+type Branch = { qkv: Linear; g: Gammas; out: Linear; norm2: Norm; cross: Cross; mlp: Mlp; mod: Linear; };
+type Block = { shape: Branch; layout: Branch; };
+/** The model on a GPU. */
+export type Ccm = {
+    gpu: Gpu; blocks: Vec<Block>; time: Vec<Tensor>; projIn: Linear; pos: Tensor; layoutPos: Tensor; finePos: Tensor;
+    patchify: Linear; fusion: Vec<Linear>; projOut: Linear; finalAda: Linear; finalLinear: Linear; classes: Tensor;
+    norm6: Norm; norm5: Norm; structure: Structure;
+};
+/** The model of its transformer's and its VAE's files on `gpu`. */
+export function load(transformer: string, vae: string, gpu: Gpu): Ccm throws string {
+    const w = weights(transformer, gpu);
+    if (!w.has("proj_fusion_layout.0.weight")) { throw `${transformer}: not Mira-CCM's transformer`; }
+    const joined = (names: Vec<string>): Linear => Linears.linearOf(
+        TensorCore.concat(names.map((n): Tensor => w.at(`${n}.weight`, true)), 0, BF16),
+        TensorCore.concat(names.map((n): Tensor => w.at(`${n}.bias`, false)), 0).reshape([1, names.length * WIDTH]));
+    const branch = (b: string, q: string, k: string, v: string, out: string, layout: string): Branch => ({
+        qkv: joined([`${b}.attn1.${q}`, `${b}.attn1.${k}`, `${b}.attn1.${v}`]),
+        g: { q: w.gamma(`${b}.attn1.norm_q${layout}.gamma`, HEADS, HEAD, false), k: w.gamma(`${b}.attn1.norm_k${layout}.gamma`, HEADS, HEAD, false) },
+        out: w.linear(`${b}.attn1.${out}`), norm2: w.norm(`${b}.norm2${layout}`, 1.0e-6),
+        cross: w.plainCross(`${b}.attn2${layout}`, HEADS, HEAD), mlp: w.mlpOf(`${b}.ff${layout}.net.0.proj`, `${b}.ff${layout}.net.2`),
+        mod: w.linear(`${b}.modulation${layout}.1`)
+    });
+    let blocks: Vec<Block> = []; let i: i64 = 0;
+    while (w.has(`blocks.${i}.modulation.1.weight`)) {
+        const b = `blocks.${i}`;
+        blocks.push({
+            shape: branch(b, "to_q", "to_k", "to_v", "to_out.0", ""),
+            layout: branch(b, "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out", "_layout")
+        });
+        i += 1;
+    }
+    const patch = w.at("conv_patchify_layout.weight", true);
+    return {
+        gpu: gpu, blocks: blocks, time: w.hostLinear("time_embedder.mlp.0").concat(w.hostLinear("time_embedder.mlp.2")),
+        projIn: w.linear("proj_in"), pos: w.at("pos_embed", false), layoutPos: w.at("layout_pos_embed", false),
+        finePos: w.at("layout_pos_embed_fine", false),
+        patchify: Linears.linearOf(patch.reshape([WIDTH, patch.size() / WIDTH]), w.row("conv_patchify_layout.bias")),
+        fusion: [w.linear("proj_fusion_layout.0"), w.linear("proj_fusion_layout.2"), w.linear("proj_fusion_layout.4")],
+        projOut: w.linear("proj_out"), finalAda: w.linear("final_layer_layout.adaLN_modulation.1"),
+        finalLinear: w.linear("final_layer_layout.linear"), classes: w.host("class_embedding"),
+        norm6: plain(gpu, 1.0e-6, WIDTH), norm5: plain(gpu, 1.0e-5, WIDTH), structure: loadStructure(vae, gpu, "decoder.")
+    };
+}
+
+/** What a thing gives the model: the DINOv2 features (TOKENS rows each, Vit.tokens plain, on the GPU) of the photo
+ * (518^2, normalized), of its mask (0 or 1 in each channel), of the crop around it (Crop) and of the crop's mask; and
+ * the crop and its mask at the map's side ([3, MAP, MAP] normalized, bilinear; [1, MAP, MAP] 0 or 1, nearest). */
+export type Seen = { photo: Tensor; mask: Tensor; crop: Tensor; cropMask: Tensor; cropMap: Tensor; maskMap: Tensor; };
+/** What the model sees of a thing whose pictures' tokens are `photo`, `mask`, `crop` (the thing alone) and
+ * `cropMask` (@vok/ai/models/sam3d Tokens: photo, bareMask, masked, bareCropMask), the crop alone being `masked`
+ * ([3, 518, 518] normalized) and its mask `cropMask` ([3, 518, 518], 0 or 1). */
+export function seenOf(photo: Tensor, mask: Tensor, crop: Tensor, cropMask: Tensor, masked: Tensor, shape: Tensor): Seen {
+    return {
+        photo: photo, mask: mask, crop: crop, cropMask: cropMask, cropMap: Resize.bilinear(masked, MAP, MAP),
+        maskMap: Resize.nearest(shape.slice(0, 0, 1), MAP, MAP)
+    };
+}
+/** What sampling keeps for all its steps: each block's keys of the shape's pictures (with them, and with zeros for
+ * the guidance) and of the map's, the map's crop and mask, and the features of the fusion. */
+export type Stage = { seen: Vec<Tensor>; blank: Vec<Tensor>; layout: Vec<Tensor>; around: Tensor; semantics: Tensor; };
+export function Ccm.stage(self: Ccm, s: Seen): Stage {
+    const some: Option<Gpu> = self.gpu;
+    const classed = (t: Tensor, k: i64): Tensor => TensorLazy.lazy(t).add(TensorLazy.lazy(placedOn(self.classes.slice(0, k, k + 1), some))).eval();
+    const shape = TensorCore.concat([classed(s.photo, 0), classed(s.mask, 0), classed(s.crop, 1), classed(s.cropMask, 1)], 0, BF16);
+    const layout = TensorCore.concat([classed(s.crop, 1), classed(s.cropMask, 1)], 0, BF16);
+    // Unguided, every picture's tokens are zeros: all keys of a class alike, so one key a class gives the same
+    // attention (each class has as many tokens) at a 1374th of the cost.
+    const zero = placedOn(TensorCore.zeros([1, WIDTH]), some);
+    const blank = TensorCore.concat([classed(zero, 0), classed(zero, 0), classed(zero, 1), classed(zero, 1)], 0, BF16);
+    let seen: Vec<Tensor> = []; let blanks: Vec<Tensor> = []; let layouts: Vec<Tensor> = [];
+    for (const b of self.blocks) {
+        seen.push(b.shape.cross.keys(shape)); blanks.push(b.shape.cross.keys(blank)); layouts.push(b.layout.cross.keys(layout));
+    }
+    // The fusion's features: each crop patch's token over its length, and its mask's 8 x 8 pixels (row py 8 + px).
+    const tokens = s.crop.rows(TOKENS - COARSE * COARSE, TOKENS);
+    const length = TensorLazy.lazy(tokens.mul(tokens).sumTo([COARSE * COARSE, 1])).sqrt().maximum(TensorLazy.lazy(placedOn(TensorCore.scalar(1.0e-12), some)));
+    const patches = s.maskMap.reshape([COARSE, PATCH, COARSE, PATCH]).permute([0, 2, 1, 3]).reshape([COARSE * COARSE, PATCH * PATCH]);
+    return {
+        seen: seen, blank: blanks, layout: layouts, around: TensorCore.concat([s.cropMap, s.maskMap], 0),
+        semantics: TensorCore.concat([TensorLazy.lazy(tokens).div(length).eval(), patches], 1, BF16)
+    };
+}
+/** Each block's modulations at time t (its shape's six [1, WIDTH] rows, then its map's), and the last layer's shift
+ * and scale of the map. */
+export type Times = { blocks: Vec<Vec<Vec<Tensor>>>; last: Vec<Tensor>; };
+export function Ccm.times(self: Ccm, t: f64): Times {
+    const some: Option<Gpu> = self.gpu;
+    const e = placedOn(silu(embedded(t, 10000, false, self.time)), some).cast(BF16);
+    const six = (l: Linear, parts: i64): Vec<Tensor> => {
+        const m = l.of(e).eval().reshape([parts, WIDTH]); let out: Vec<Tensor> = [];
+        for (const k of range(0, parts)) { out.push(m.rows(k, k + 1)); }
+        return out;
+    };
+    return { blocks: self.blocks.map((b): Vec<Vec<Tensor>> => [six(b.shape.mod, 6), six(b.layout.mod, 6)]), last: six(self.finalAda, 2) };
+}
+/** Self attention over the shape's rows hs and the map's rows hl at once (each normed and modulated), each kind's q,
+ * k and v its own: the two outputs. */
+function joint(b: Block, hs: Tensor, hl: Tensor): Vec<Tensor> {
+    const qs = b.shape.qkv.of(hs).evalIn(BF16); const ql = b.layout.qkv.of(hl).evalIn(BF16);
+    const n = qs.shape[0]; const m = ql.shape[0];
+    const ready = room(qs, [n + m, 3 * WIDTH], BF16);
+    for (const [x, rows, g] of [[qs, ready.rows(0, n), b.shape.g], [ql, ready.rows(n, n + m), b.layout.g]]) {
+        headsInto(rows, x, HEADS, HEAD, 1, 0, 0, g.q, g.q);
+        headsInto(rows, x, HEADS, HEAD, 1, WIDTH, WIDTH, g.k, g.k);
+        headsInto(rows, x, HEADS, HEAD, 0, 2 * WIDTH, 2 * WIDTH, g.k, g.k);
+    }
+    const out = room(qs, [n + m, WIDTH], BF16);
+    Attention.attentionRows(ready, HEADS, HEAD, false, 0, out);
+    return [out.rows(0, n), out.rows(n, n + m)];
+}
+/** One kind's rest of a block after the attention: its gate, its cross attention, its MLP. */
+function Branch.rest(self: Branch, x: Tensor, attended: Tensor, m: Vec<Tensor>, keys: Tensor, norm: Norm): Tensor {
+    let h = added(x, self.out.of(attended), m[2]);
+    h = TensorLazy.lazy(h).add(self.cross.of(self.norm2.plainOf(h), keys)).eval();
+    return added(h, self.mlp.of(norm.of(h, m[3], m[4])), m[5]);
+}
+/** The velocities of the shape latent ([4096, 8] F32, rows x, y, z) and of the map ([3, MAP, MAP] F32) at the times'
+ * modulations, the shape seeing its pictures (`guided`) or zeros: the shape's, then the map's ([3, MAP, MAP]; none
+ * unguided, which only the shape's guidance reads). */
+export function Ccm.velocity(self: Ccm, s: Stage, shape: Tensor, layout: Tensor, times: Times, guided: bool): Vec<Tensor> {
+    let xs = self.projIn.of(shape.cast(BF16)).add(TensorLazy.lazy(self.pos)).eval();
+    const input = TensorCore.concat([layout, s.around], 0).reshape([7, COARSE, PATCH, COARSE, PATCH]).permute([1, 3, 0, 2, 4])
+        .reshape([COARSE * COARSE, 7 * PATCH * PATCH]);
+    let xl = self.patchify.of(input.cast(BF16)).add(TensorLazy.lazy(self.layoutPos)).eval();
+    const half = self.blocks.length / 2;
+    for (const i of range(0, self.blocks.length)) {
+        if (i === half) {
+            // Each map token with its crop features through the fusion, to 2 x 2 tokens.
+            let f = self.fusion[0].of(TensorCore.concat([xl, s.semantics], 1, BF16)).silu().evalIn(BF16);
+            f = self.fusion[1].of(f).silu().evalIn(BF16);
+            const four = self.fusion[2].of(f).eval().reshape([COARSE, COARSE, 2, 2, WIDTH]).permute([0, 2, 1, 3, 4])
+                .reshape([FINE * FINE, WIDTH]);
+            xl = TensorLazy.lazy(four).add(TensorLazy.lazy(self.finePos)).eval();
+        }
+        const b = self.blocks[i]; const ms = times.blocks[i][0]; const ml = times.blocks[i][1];
+        const a = joint(b, self.norm6.of(xs, ms[0], ms[1]), self.norm6.of(xl, ml[0], ml[1]));
+        xs = b.shape.rest(xs, a[0], ms, guided ? s.seen[i] : s.blank[i], self.norm6);
+        xl = b.layout.rest(xl, a[1], ml, s.layout[i], self.norm6);
+    }
+    const vs = self.projOut.of(self.norm5.plainOf(xs)).eval();
+    if (!guided) { return [vs]; }
+    const vl = self.finalLinear.of(self.norm6.of(xl, times.last[0], times.last[1])).eval()
+        .reshape([FINE, FINE, 3, 4, 4]).permute([2, 0, 3, 1, 4]).reshape([3, MAP, MAP]);
+    return [vs, vl];
+}
+/** What the model gives a thing: its occupied voxels (x, y, z triples, below VOXELS) and its map ([3, MAP, MAP]
+ * values in [-0.5, 0.5], 0 outside the crop's mask). */
+export type Made = { voxels: Vec<i64>; map: Vec<f32>; };
+/** The thing `s` shows, from noise of `seed`. `progress` hears the steps; false from it stops (undefined). */
+export function Ccm.make(self: Ccm, s: Seen, seed: i64, progress: (done: i64, total: i64) => bool): Option<Made> {
+    const some: Option<Gpu> = self.gpu;
+    const shape = placedOn(TensorRandom.normal(TensorRandom.key(u64(seed)), [SHAPE * SHAPE * SHAPE, 8]), some);
+    const layout = placedOn(TensorRandom.normal(TensorRandom.key(u64(seed) + 1u), [3, MAP, MAP]), some);
+    const done = self.sampled(s, shape, layout, progress);
+    if (done === undefined) { return undefined; }
+    const on = TensorLazy.lazy(s.maskMap).greater(TensorLazy.lazy(placedOn(TensorCore.scalar(0.5), some)));
+    return { voxels: self.structure.occupied(done![0], SHAPE, VOXELS), map: TensorLazy.lazy(done![1]).mul(on).eval().host().flat() };
+}
+/** The shape latent ([4096, 8], rows x, y, z) and the map ([3, MAP, MAP]) sampled from the noises `shape` and
+ * `layout` for the thing `s` shows. `progress` hears the steps; false from it stops (undefined). */
+export function Ccm.sampled(
+    self: Ccm, s: Seen, start: Tensor, startLayout: Tensor, progress: (done: i64, total: i64) => bool
+): Option<Vec<Tensor>> {
+    const some: Option<Gpu> = self.gpu;
+    const stage = self.stage(s);
+    let shape = start; let layout = startLayout;
+    // diffusers' FlowMatchEulerDiscreteScheduler at shift 1: times 1000 down to 1, sigma = time / 1000, then 0.
+    const sigma = (i: i64): f64 => i >= STEPS ? 0.0 : Math.roundF32((1000.0 - f64(i) * 999.0 / f64(STEPS - 1)) / 1000.0);
+    for (const i of range(0, STEPS)) {
+        const times = self.times(sigma(i) * 1000.0);
+        const cond = self.velocity(stage, shape, layout, times, true);
+        const blank = self.velocity(stage, shape, layout, times, false)[0];
+        const k = TensorLazy.lazy(placedOn(TensorCore.scalar(GUIDANCE), some));
+        const vs = TensorLazy.lazy(blank).add(TensorLazy.lazy(cond[0]).sub(TensorLazy.lazy(blank)).mul(k)).eval();
+        const dt = TensorLazy.lazy(placedOn(TensorCore.scalar(sigma(i + 1) - sigma(i)), some));
+        shape = TensorLazy.lazy(shape).add(TensorLazy.lazy(vs).mul(dt)).eval();
+        layout = TensorLazy.lazy(layout).add(TensorLazy.lazy(cond[1]).mul(dt)).eval();
+        if (!progress(i + 1, STEPS)) { return undefined; }
+    }
+    return [shape, layout];
+}

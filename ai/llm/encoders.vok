@@ -1,0 +1,511 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/encoders: BERT-family encoders (BERT, RoBERTa, XLM-RoBERTa) for embeddings and ranking.
+import * as Json from "vok/json";
+import * as Math from "vok/math";
+import {Json as JsonValue} from "vok/json";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorRandom from "../tensor/random.vok";
+import {Tensor, Named} from "../tensor/core.vok";
+import * as Attention from "../netops/attention.vok";
+import * as Rows from "../netops/rows.vok";
+import {argsort} from "vok/stats";
+import * as Tok from "../tokenizer.vok";
+import {Tokenizer} from "../tokenizer.vok";
+import {Gpu} from "@vok/hw/gpu";
+
+// ---- Encoders -------------------------------------------------------------------------
+/** A BERT-family encoder as a Hugging Face config.json gives it: BERT, RoBERTa and XLM-RoBERTa have one layout and
+ * differ in where positions start (`offset`: 0 for BERT, pad_token_id + 1 for RoBERTa). act is hidden_act: "gelu"
+ * (the erf form), "relu" or a tanh form ("gelu_new", "gelu_pytorch_tanh"). */
+export type BertConfig = {
+    kind: string;
+    layers: i64;
+    heads: i64;
+    dim: i64;
+    eps: f64;
+    act: string;
+    positions: i64;
+    offset: i64;
+};
+/** The tensors of a BertModel or RobertaModel checkpoint by their names, without the "bert." or "roberta." prefix of a
+ * task model, and with LayerNorm.gamma and beta (older checkpoints) as weight and bias. */
+export function bertWeights(tensors: Vec<Named>): Map<string, Tensor> {
+    let out = new Map<string, Tensor>();
+    for (const n of tensors) {
+        let name = n.name;
+        for (const prefix of ["bert.", "roberta."]) {
+            if (name.startsWith(prefix)) { name = name.byteSlice(prefix.byteLength, name.byteLength); }
+        }
+        if (name.endsWith("LayerNorm.gamma")) { name = `${name.byteSlice(0, name.byteLength - 5)}weight`; }
+        if (name.endsWith("LayerNorm.beta")) { name = `${name.byteSlice(0, name.byteLength - 4)}bias`; }
+        out.set(name, n.tensor);
+    }
+    return out;
+}
+/** The tensor `name` of the weights `w`, or an error naming it. */
+export function weight(w: Map<string, Tensor>, name: string): Tensor throws string {
+    const t = w.get(name);
+    if (t !== undefined) { return t; }
+    throw `the model has no tensor ${name}`;
+}
+/** A Hugging Face Linear: x (rows, in) times the transpose of weight (out, in), plus bias. */
+function hfDense(w: Map<string, Tensor>, name: string, x: Tensor): Tensor throws string {
+    const m = weight(w, `${name}.weight`); const b = weight(w, `${name}.bias`);
+    return TensorCore.matmulT(x, false, m, true).add(b);
+}
+function hfNorm(c: BertConfig, w: Map<string, Tensor>, name: string, x: Tensor): Tensor throws string {
+    const g = weight(w, `${name}.weight`); const b = weight(w, `${name}.bias`);
+    return Rows.layerNorm(x, g, b, c.eps)[0];
+}
+/** The last hidden states (sequences tokens, dim) of the encoder for `sequences` sequences of one length: their token
+ * ids and token types one sequence after another. With `lengths` (one a sequence), a sequence's tokens from its
+ * length on are padding: no token attends to them, and their states mean nothing. Without it every token is
+ * attended. The weights may be on a GPU (Encoder.on); the states are where the weights are. */
+export function bert(
+    c: BertConfig, w: Map<string, Tensor>, ids: Vec<i64>, types: Vec<i64>, sequences: i64, lengths: Vec<i64> = []
+): Tensor throws string {
+    const n = sequences; const d = c.dim; const h = c.heads; const hd = d / h;
+    if (n <= 0 || ids.length % n !== 0) {
+        throw `${ids.length} token ids are not ${n} sequences of one length`;
+    }
+    const t = ids.length / n;
+    if (t === 0 || c.offset + t > c.positions) {
+        throw `a sequence of ${t} tokens does not fit ${c.positions - c.offset} positions`;
+    }
+    const words = weight(w, "embeddings.word_embeddings.weight");
+    for (const id of ids) {
+        if (id < 0 || id >= words.shape[0]) { throw `token id ${id} is out of the vocabulary`; }
+    }
+    let positions: Vec<i64> = [];
+    for (const _ of range(0, n)) { for (const i of range(0, t)) { positions.push(c.offset + i); } }
+    let x = words.take(ids).add((weight(w, "embeddings.position_embeddings.weight")).take(positions));
+    const e = w.get("embeddings.token_type_embeddings.weight");
+    if (e !== undefined) {
+        for (const ty of types) {
+            if (ty < 0 || ty >= e.shape[0]) {
+                throw `token type ${ty} is out of the model's ${e.shape[0]} types`;
+            }
+        }
+        x = x.add(e.take(types));
+    }
+    x = hfNorm(c, w, "embeddings.LayerNorm", x);
+    const scale = 1.0 / sqrt(f64(hd));
+    // Each head of a padded sequence sees its first tokens only (Attention.attended's lengths, one a head).
+    let seen: Option<Tensor> = undefined;
+    if (lengths.some(length => length < t)) {
+        let each: Vec<f32> = [];
+        for (const length of lengths) { for (const _ of range(0, h)) { each.push(f64(length)); } }
+        seen = TensorCore.placedOn(TensorCore.fromData([n * h, 1], each), words.gpu());
+    }
+    for (const l of range(0, c.layers)) {
+        const p = `encoder.layer.${l}.`;
+        const q = heads(hfDense(w, `${p}attention.self.query`, x), n, t, h);
+        const k = heads(hfDense(w, `${p}attention.self.key`, x), n, t, h);
+        const v = heads(hfDense(w, `${p}attention.self.value`, x), n, t, h);
+        const context = Attention.attended(
+            q, k, v, scale, false, 0.0, TensorRandom.key(0u), 0, false, 1, 0, seen
+        )[0].reshape(
+            [n, h, t, hd]
+        ).permute(
+            [0, 2, 1, 3]
+        ).reshape(
+            [n * t, d]
+        );
+        x = hfNorm(
+            c, w, `${p}attention.output.LayerNorm`, (hfDense(w, `${p}attention.output.dense`, context)).add(x)
+        );
+        let inner = hfDense(w, `${p}intermediate.dense`, x);
+        if (c.act === "gelu") {
+            inner = inner.geluErf();
+        } else if (c.act === "relu") {
+            inner = inner.relu();
+        } else {
+            inner = inner.gelu();
+        }
+        x = hfNorm(c, w, `${p}output.LayerNorm`, (hfDense(w, `${p}output.dense`, inner)).add(x));
+    }
+    return x;
+}
+
+/** The rows (n t, h hd) of n sequences as (n h, t, hd): each head of each sequence attends on its own. */
+export function heads(x: Tensor, n: i64, t: i64, h: i64): Tensor {
+    const hd = x.shape[1] / h;
+    return x.reshape([n, t, h, hd]).permute([0, 2, 1, 3]).reshape([n * h, t, hd]);
+}
+
+/** Reads the file at a path of a model's repository: none when the model has no such file. */
+export type ModelFiles = (path: string) => Option<bytes> throws string;
+function jsonFile(files: ModelFiles, name: string): Option<JsonValue> throws string {
+    const b = files(name);
+    if (b === undefined) { return undefined; } else {
+        try { const j = Json.parse(string(b)); return j; } catch (e) { throw `${name}: ${e.message}`; }
+    }
+}
+/** The model types an encoder reads. */
+const TYPES = ["bert", "roberta", "xlm-roberta"];
+/** What a repository of config.json `config` makes as an encoder: "rank" (a sequence classification model), "embed"
+ * (another model of TYPES) or "" (no encoder). */
+export function kindOf(config: JsonValue): string {
+    if (!TYPES.includes(config.field("model_type").text())) { return ""; }
+    const classes = config.field("architectures").list().map(a => a.text());
+    return classes.some(c => c.endsWith("ForSequenceClassification")) ? "rank" : "embed";
+}
+/** What every encoder reads from a repository: config.json, tokenizer.json and model.safetensors. */
+type Loaded = { config: BertConfig; json: JsonValue; weights: Map<string, Tensor>; tokenizer: Tokenizer; };
+function loaded(files: ModelFiles): Loaded throws string {
+    const configFile = jsonFile(files, "config.json");
+    if (configFile === undefined) { throw "the model has no config.json"; }
+    const config = configFile;
+    const kind = config.field("model_type").text();
+    if (!TYPES.includes(kind)) {
+        throw `the model type ${kind} is not supported yet (bert, roberta and xlm-roberta are)`;
+    }
+    let act = "gelu"; const a = config.get("hidden_act");
+    if (a !== undefined) { act = a.text(); }
+    let offset: i64 = 0; if (kind !== "bert") { offset = config.field("pad_token_id").integerOr(1) + 1; }
+    const c: BertConfig = { kind: kind, layers: config.field(
+        "num_hidden_layers"
+    ).integerOr(
+        12
+    ), heads: config.field(
+        "num_attention_heads"
+    ).integerOr(
+        12
+    ), dim: config.field(
+        "hidden_size"
+    ).integerOr(
+        768
+    ),
+        eps: config.field("layer_norm_eps").numberOr(1.0e-12),
+        act: act,
+        positions: config.field("max_position_embeddings").integerOr(512),
+        offset: offset };
+    if (c.heads <= 0 || c.dim % c.heads !== 0) {
+        throw "config.json: hidden_size is not a multiple of num_attention_heads";
+    }
+    const tokenizerFile = files("tokenizer.json");
+    if (tokenizerFile === undefined) { throw "the model has no tokenizer.json"; }
+    const tokenizer = Tok.parse(string(tokenizerFile));
+    const weightsFile = files("model.safetensors");
+    if (weightsFile === undefined) { throw "the model has no model.safetensors"; }
+    return {
+        config: c,
+        json: config,
+        weights: bertWeights(TensorCore.fromSafetensors(weightsFile)),
+        tokenizer: tokenizer
+    };
+}
+function onDevice(w: Map<string, Tensor>, gpu: Gpu): Map<string, Tensor> {
+    let out = new Map<string, Tensor>();
+    for (const name of w.keys()) { out.set(name, w.get(name)!.on(gpu)); }
+    return out;
+}
+/** Groups of the encodings that go through the encoder together, at most `batch` in a group: each group is the
+ * indexes of its encodings, the shortest first. The encodings go by token count, and a group ends before one that is
+ * over a quarter (and 8 tokens) longer than its first: the shorter ones are padded to the longest (statesOf), so
+ * little of a group is padding. Groups of one token count alone were groups of one for texts of many lengths. */
+export function groups(encs: Vec<Tok.Encoding>, batch: i64): Vec<Vec<i64>> {
+    let keys: Vec<f64> = []; for (const e of encs) { keys.push(f64(e.ids.length)); }
+    let out: Vec<Vec<i64>> = []; let group: Vec<i64> = [];
+    for (const i of argsort(keys)) {
+        const first = group.length > 0 ? encs[group[0]].ids.length : 0;
+        if (group.length >= batch || (group.length > 0 && encs[i].ids.length > first + Math.maxI64(8, first / 4))) {
+            out.push(group); group = [];
+        }
+        group.push(i);
+    }
+    if (group.length > 0) { out.push(group); }
+    return out;
+}
+/** The rows a group's sequences are padded to: its longest encoding's tokens, up to a whole STEP within the
+ * model's positions. A server then meets a few lengths, not every one: each new shape compiles its kernels. */
+const STEP = 16;
+function longest(c: BertConfig, encs: Vec<Tok.Encoding>, group: Vec<i64>): i64 {
+    let t: i64 = 0; for (const g of group) { t = Math.maxI64(t, encs[g].ids.length); }
+    return Math.maxI64(t, Math.minI64((t + STEP - 1) / STEP * STEP, c.positions - c.offset));
+}
+/** The encoder's states of a group of encodings, where the weights are: rows of dim, sequence after sequence, each
+ * of the group's longest token count (a shorter one's rows past its own are padding). */
+function statesOf(
+    c: BertConfig, w: Map<string, Tensor>, encs: Vec<Tok.Encoding>, group: Vec<i64>
+): Tensor throws string {
+    let ids: Vec<i64> = []; let types: Vec<i64> = []; let lengths: Vec<i64> = []; const t = longest(c, encs, group);
+    for (const g of group) {
+        for (const id of encs[g].ids) { ids.push(id); }
+        for (const ty of encs[g].types) { types.push(ty); }
+        // Padding is the sequence's first token again: any token of the vocabulary, which nothing attends to.
+        for (const _ of range(encs[g].ids.length, t)) { ids.push(encs[g].ids[0]); types.push(encs[g].types[0]); }
+        lengths.push(encs[g].ids.length);
+    }
+    return bert(c, w, ids, types, group.length, lengths);
+}
+
+/** A sentence encoder as sentence-transformers 3 builds it from a model's files: an encoder, then the pooling of its
+ * token states ("mean", "cls", "max", "mean_sqrt_len" or "last"), then L2 normalization when the model has that
+ * module. */
+export type Encoder = {
+    config: BertConfig;
+    weights: Map<string, Tensor>;
+    tokenizer: Tokenizer;
+    pooling: string;
+    normalize: bool;
+    limit: i64;
+};
+/** The encoder of a model by the files it reads from its repository: config.json, tokenizer.json, model.safetensors
+ * and, for a sentence-transformers model, modules.json, sentence_bert_config.json and the pooling module's
+ * config.json. Without modules.json the tokens are mean-pooled and not normalized, as sentence-transformers does. */
+export function encoderOf(files: ModelFiles): Encoder throws string {
+    const m = loaded(files);
+    const c = m.config;
+    let e: Encoder = {
+        config: c,
+        weights: m.weights,
+        tokenizer: m.tokenizer,
+        pooling: "mean",
+        normalize: false,
+        limit: c.positions - c.offset
+    };
+    const modules = jsonFile(files, "modules.json");
+    if (modules !== undefined) {
+        for (const module of modules.list()) {
+            const what = module.field("type").text();
+            if (what.endsWith(".Normalize")) { e.normalize = true; }
+            else if (what.endsWith(".Pooling")) {
+                const p = jsonFile(files, `${module.field("path").text()}/config.json`);
+                if (p !== undefined) {
+                    if (p.field("pooling_mode_cls_token").boolean()) { e.pooling = "cls"; }
+                    else if (p.field("pooling_mode_max_tokens").boolean()) { e.pooling = "max"; }
+                    else if (p.field("pooling_mode_mean_sqrt_len_tokens").boolean()) {
+                        e.pooling = "mean_sqrt_len";
+                    }
+                    else if (p.field("pooling_mode_lasttoken").boolean()) { e.pooling = "last"; }
+                }
+            } else if (!what.endsWith(".Transformer")) {
+                throw `modules.json: the module ${what} is not supported yet`;
+            }
+        }
+    }
+    const s = jsonFile(files, "sentence_bert_config.json");
+    if (s !== undefined) { e.limit = s.field("max_seq_length").integerOr(e.limit); }
+    if (e.limit > c.positions - c.offset) { e.limit = c.positions - c.offset; }
+    return e;
+}
+/** The encoder with its weights on `gpu`: it encodes there and gives the same embeddings to f32 precision. */
+export function Encoder.on(self: Encoder, gpu: Gpu): Encoder {
+    return {
+        config: self.config,
+        weights: onDevice(self.weights, gpu),
+        tokenizer: self.tokenizer,
+        pooling: self.pooling,
+        normalize: self.normalize,
+        limit: self.limit
+    };
+}
+/** The embedding of a text (Encoder.embedBatch of one). */
+export function Encoder.embed(self: Encoder, text: string, normalize: bool): Vec<f64> throws string {
+    return (self.embedBatch([text], normalize, 1))[0];
+}
+/** The embeddings of texts: their token states pooled and, when the model says so or `normalize`, of length 1. The
+ * texts go through the encoder in groups of near token counts (groups), at most `batch` of them at a time. */
+export function Encoder.embedBatch(
+    self: Encoder, texts: Vec<string>, normalize: bool, batch: i64
+): Vec<Vec<f64>> throws string {
+    return self.embedEncoded(self.encodings(texts), normalize, batch);
+}
+/** The tokens of each text as the encoder reads it (Encoder.embedEncoded): a server counts them and embeds them, with
+ * one tokenizer pass. */
+export function Encoder.encodings(self: Encoder, texts: Vec<string>): Vec<Tok.Encoding> {
+    let encs: Vec<Tok.Encoding> = []; for (const text of texts) { encs.push(self.tokenizer.encode(text, self.limit)); }
+    return encs;
+}
+/** Enters the GPU of the weights `w` again, after other work ran on the thread between two groups. */
+function entered(w: Map<string, Tensor>): void throws string {
+    const g = weight(w, "embeddings.word_embeddings.weight").gpu();
+    if (g !== undefined) { g.enter(); }
+}
+/** Encoder.embedBatch of texts already read (Encoder.encodings). `between` runs after each group but the last: a
+ * server steps its other requests there, so a request of many texts holds them for one group at a time. */
+export function Encoder.embedEncoded(
+    self: Encoder, encs: Vec<Tok.Encoding>, normalize: bool, batch: i64, between: Option<() => void> = undefined
+): Vec<Vec<f64>> throws string {
+    let out: Vec<Vec<f64>> = []; for (const _ of encs) { out.push([]); }
+    let first = true;
+    for (const group of groups(encs, batch)) {
+        if (!first && between !== undefined) { between(); entered(self.weights); }
+        first = false;
+        const t = longest(self.config, encs, group);
+        const states = statesOf(self.config, self.weights, encs, group).host().flat();
+        for (const g of range(0, group.length)) {
+            out[group[g]] = self.pooled(states, g * t, encs[group[g]].ids.length, normalize);
+        }
+    }
+    return out;
+}
+/** The pooling of the t token states of one sequence, from row `first` of `states` (rows of dim). */
+function Encoder.pooled(self: Encoder, states: Vec<f32>, first: i64, t: i64, normalize: bool): Vec<f64> {
+    const d = self.config.dim; const at = first * d;
+    let out: Vec<f64> = new Array(d).fill(0.0);
+    if (self.pooling === "cls") { for (const j of range(0, d)) { out[j] = f64(states[at + j]); } }
+    else if (self.pooling === "last") { for (const j of range(0, d)) { out[j] = f64(states[at + (t - 1) * d + j]); } }
+    else if (self.pooling === "max") {
+        for (const j of range(0, d)) {
+            let m = f64(states[at + j]);
+            for (const i of range(1, t)) { const v = f64(states[at + i * d + j]); if (v > m) { m = v; } }
+            out[j] = m;
+        }
+    }
+    else {
+        for (const i of range(0, t)) { for (const j of range(0, d)) { out[j] += f64(states[at + i * d + j]); } }
+        let by = f64(t); if (self.pooling === "mean_sqrt_len") { by = sqrt(f64(t)); }
+        for (const j of range(0, d)) { out[j] = out[j] / by; }
+    }
+    if (self.normalize || normalize) {
+        let sum = 0.0; for (const v of out) { sum += v * v; }
+        let norm = sqrt(sum); if (norm < 1.0e-12) { norm = 1.0e-12; }
+        for (const j of range(0, d)) { out[j] = out[j] / norm; }
+    }
+    return out;
+}
+
+/** A cross-encoder as sentence-transformers' CrossEncoder builds it: a sequence classification model that reads a
+ * pair of texts (a query and a document) and gives the scores of its labels. `head` is "bert" (BertForSequence-
+ * Classification: the pooler's tanh on the first token, then the classifier) or "roberta" (RobertaFor- and
+ * XLMRobertaForSequenceClassification: classifier.dense, tanh, classifier.out_proj). `activation` is the function on
+ * the scores: "sigmoid" (the default with one label), "identity" (the default with more) or "tanh". */
+export type CrossEncoder = {
+    config: BertConfig;
+    weights: Map<string, Tensor>;
+    tokenizer: Tokenizer;
+    head: string;
+    labels: i64;
+    activation: string;
+    limit: i64;
+};
+/** The cross-encoder of a model by its repository's files: config.json (its sentence_transformers.activation_fn, when
+ * present, names the activation), tokenizer.json and model.safetensors. */
+export function crossEncoderOf(files: ModelFiles): CrossEncoder throws string {
+    const m = loaded(files);
+    let head = "bert"; let out = "classifier.weight";
+    if (m.weights.get("classifier.out_proj.weight") !== undefined) {
+        head = "roberta";
+        out = "classifier.out_proj.weight";
+    }
+    else if (m.weights.get("classifier.weight") === undefined) {
+        throw "the model has no classifier: it is not a sequence classification model";
+    }
+    const labels = (weight(m.weights, out)).shape[0];
+    let activation = "identity"; if (labels === 1) { activation = "sigmoid"; }
+    const named = m.json.field("sentence_transformers").field("activation_fn").text();
+    if (named.endsWith(".Sigmoid")) {
+        activation = "sigmoid";
+    } else if (named.endsWith(".Identity")) {
+        activation = "identity";
+    } else if (named.endsWith(".Tanh")) {
+        activation = "tanh";
+    }
+    else if (named !== "") {
+        throw `config.json: the activation ${named} is not supported yet (Sigmoid, Identity and Tanh are)`;
+    }
+    return {
+        config: m.config,
+        weights: m.weights,
+        tokenizer: m.tokenizer,
+        head: head,
+        labels: labels,
+        activation: activation,
+        limit: m.config.positions - m.config.offset
+    };
+}
+/** The cross-encoder with its weights on `gpu`. */
+export function CrossEncoder.on(self: CrossEncoder, gpu: Gpu): CrossEncoder {
+    return {
+        config: self.config,
+        weights: onDevice(self.weights, gpu),
+        tokenizer: self.tokenizer,
+        head: self.head,
+        labels: self.labels,
+        activation: self.activation,
+        limit: self.limit
+    };
+}
+/** The scores of the labels of each pair (query, documents[i]), after the activation: CrossEncoder.predict. The pairs
+ * go through the encoder in groups of near token counts (groups), at most `batch` at a time. */
+export function CrossEncoder.scores(
+    self: CrossEncoder, query: string, documents: Vec<string>, batch: i64
+): Vec<Vec<f64>> throws string {
+    return self.scoresEncoded(self.encodings(query, documents), batch);
+}
+/** The tokens of each pair (query, documents[i]) as the model reads it (CrossEncoder.scoresEncoded, rankEncoded). */
+export function CrossEncoder.encodings(self: CrossEncoder, query: string, documents: Vec<string>): Vec<Tok.Encoding> {
+    let encs: Vec<Tok.Encoding> = [];
+    for (const d of documents) { encs.push(self.tokenizer.encodePair(query, d, self.limit)); }
+    return encs;
+}
+/** CrossEncoder.scores of pairs already read (CrossEncoder.encodings). The states stay where the weights are until
+ * the scores: one download a group. `between` runs after each group but the last (Encoder.embedEncoded). */
+export function CrossEncoder.scoresEncoded(
+    self: CrossEncoder, encs: Vec<Tok.Encoding>, batch: i64, between: Option<() => void> = undefined
+): Vec<Vec<f64>> throws string {
+    let out: Vec<Vec<f64>> = []; for (const _ of encs) { out.push([]); }
+    let first = true;
+    for (const group of groups(encs, batch)) {
+        if (!first && between !== undefined) { between(); entered(self.weights); }
+        first = false;
+        const t = longest(self.config, encs, group);
+        const states = statesOf(self.config, self.weights, encs, group);
+        let firsts: Vec<i64> = []; for (const g of range(0, group.length)) { firsts.push(g * t); }
+        const cls = states.take(firsts);
+        let logits = cls;
+        if (self.head === "bert") {
+            logits = hfDense(self.weights, "classifier", (hfDense(self.weights, "pooler.dense", cls)).tanh());
+        }
+        else {
+            logits = hfDense(
+                self.weights, "classifier.out_proj", (hfDense(self.weights, "classifier.dense", cls)).tanh()
+            );
+        }
+        if (self.activation === "sigmoid") {
+            logits = logits.sigmoid();
+        } else if (self.activation === "tanh") {
+            logits = logits.tanh();
+        }
+        const values = logits.host().flat();
+        for (const g of range(0, group.length)) {
+            let row: Vec<f64> = [];
+            for (const l of range(0, self.labels)) { row.push(f64(values[g * self.labels + l])); }
+            out[group[g]] = row;
+        }
+    }
+    return out;
+}
+
+/** A document of a ranking: its index in the documents and its score. */
+export type Ranked = { corpus: i64; score: f64; };
+/** The documents by the score of (query, document), the highest first, at most `top` of them (0: all): CrossEncoder.
+ * rank. Equal scores keep the documents' order. The model must have one label. */
+export function CrossEncoder.rank(
+    self: CrossEncoder, query: string, documents: Vec<string>, top: i64, batch: i64
+): Vec<Ranked> throws string {
+    return self.rankEncoded(self.encodings(query, documents), top, batch);
+}
+/** CrossEncoder.rank of pairs already read (CrossEncoder.encodings). */
+export function CrossEncoder.rankEncoded(
+    self: CrossEncoder, encs: Vec<Tok.Encoding>, top: i64, batch: i64, between: Option<() => void> = undefined
+): Vec<Ranked> throws string {
+    if (self.labels !== 1) {
+        throw `CrossEncoder.rank needs a model with one label; this one has ${self.labels}`;
+    }
+    const scores = self.scoresEncoded(encs, batch, between);
+    let keys: Vec<f64> = []; for (const s of scores) { keys.push(-s[0]); }
+    let out: Vec<Ranked> = [];
+    for (const i of argsort(keys)) {
+        if (top > 0 && out.length >= top) { break; }
+        out.push({ corpus: i, score: scores[i][0] });
+    }
+    return out;
+}
+
+/** A text encoder a server serves: the name requests give it, and its sentence encoder or cross-encoder. */
+export type Encoding = { name: string; encoder: Option<Encoder>; ranker: Option<CrossEncoder>; };

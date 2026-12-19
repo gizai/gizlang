@@ -1,0 +1,759 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Tables: flush, compaction and the rebuild of indexes.
+import {sort} from "vok/collections";
+import {Value, Type, Schema, hasKey, IndexDef, encodeTuple, keyValue, keyOfRow} from "@vok/model/value";
+import {Column, builder, sortedConcat, orderParallel} from "@vok/model/core/column";
+import {Segment, ColdHome, buildIndexed, linksAtOf} from "./segment.vok";
+import {TextIndex, emptyIndex} from "@vok/model/core/inverted";
+import * as Task from "vok/task";
+import {Ordered, orderedSorted} from "@vok/storage/ordered";
+import {orderI64} from "@vok/storage/codec";
+import {specOf} from "./vector.vok";
+import {
+    INF,
+    SHIFT,
+    DELTA_PAGE,
+    PAGE,
+    Delta,
+    Table,
+    IndexLoad,
+    emptyDelta,
+    paged,
+    segmentOf,
+    rowOf,
+    position,
+    builderValue,
+    sortedKeys,
+    keySort,
+    keyOfColumns,
+    prefixKeys,
+    storedSecondaryEntry,
+    DeltaImage,
+    BuiltRun,
+    columnRun,
+    Merged,
+    compaction,
+    mergedTexts
+} from "./table.vok";
+
+function deltaImage(delta: Delta, schema: Schema, id: i64, settled: bool): DeltaImage {
+    let columns: Vec<Column> = [];
+    for (const i of range(0, schema.columns.length)) {
+        let pieces: Vec<Column> = [];
+        for (const k of range(0, delta.pages.length)) { pieces.push(delta.pages[k].builders[i].finish(false)); }
+        columns.push(sortedConcat(pieces, schema.columns[i].ty));
+    }
+    let begin: Vec<i64> = []; let ends: Vec<i64> = [];
+    for (const page of delta.pages) {
+        for (const b of page.begin) { begin.push(b); }
+        for (const e of page.end) { ends.push(e); }
+    }
+    // Each page's postings, merged: the delta's rows were tokenized as they came.
+    let sources: Vec<Vec<TextIndex>> = []; let maps: Vec<Vec<i64>> = []; let first: i64 = 0;
+    for (const page of delta.pages) {
+        const count = page.begin.length; let map: Vec<i64> = [];
+        for (const r of range(0, count)) { map.push(first + r); }
+        maps.push(map); first += count;
+    }
+    for (const c of range(0, schema.columns.length)) {
+        let own: Vec<TextIndex> = [];
+        for (const page of delta.pages) {
+            const count = page.begin.length;
+            if (c < page.text.length && page.text[c].rows === count) { own.push(page.text[c]); }
+            else if (c < page.postings.length && page.postings[c].lengths.length === count) {
+                own.push(page.postings[c].finish(count));
+            } else { own.push(emptyIndex()); }
+        }
+        sources.push(own);
+    }
+    const text = mergedTexts(sources, maps, columns, schema);
+    return { segment: buildIndexed(id, columns, begin, schema, settled, text), ends: ends };
+}
+/** The delta becomes segment `id`; its versions keep their timestamps and the indexes follow
+ * the moved rows. `settled` drops per-row begins (no older snapshot). */
+export function Table.flush(self: mut Table, id: i64, settled: bool): void {
+    if (self.delta.rows === 0) { return; }
+    const n = self.delta.rows;
+    let rows: Vec<Vec<Value>> = [];
+    if (self.secondary.length > 0) { for (const r of range(0, n)) { rows.push(self.rowAt(r)); } }
+    // A delta row keeps its place as segment ID's row, so a prev that names a delta row moves by ID alone.
+    let prevs: Vec<i64> = []; let chained = false;
+    for (const page of self.delta.pages) {
+        for (const p of page.prev) {
+            if (p >= 0) { chained = true; if (segmentOf(p) === 0) { prevs.push(id * SHIFT + p); continue; } }
+            prevs.push(p);
+        }
+    }
+    const image = deltaImage(self.delta, self.schema, id, settled);
+    self.delta = emptyDelta();
+    self.attach(image.segment, image.ends);
+    if (chained) { self.prevs[self.prevs.length - 1] = paged(prevs); }
+    // The tree's entries that name a delta row move to the segment: a delta of at least a quarter of the tree by one
+    // rebuild from its entries (orderedSorted), a smaller one by a lookup and a write a row.
+    if (n * 4 >= self.primary.count()) {
+        let all = self.primary.entries();
+        for (const i of range(0, all.vals.length)) {
+            if (segmentOf(all.vals[i]) === 0) { all.vals[i] = id * SHIFT + all.vals[i]; }
+        }
+        self.primary = new Ordered(); self.primary = orderedSorted(all.keys, all.vals);
+    } else {
+        for (const r of range(0, n)) {
+            const k = self.treeKey(self.keyAt(id * SHIFT + r));
+            const loc2 = self.primary.get(k);
+            if (loc2 !== undefined) { if (loc2 === r) { self.primary.put(k, id * SHIFT + r); } }
+        }
+    }
+    for (const r of range(0, rows.length)) {
+        const loc = id * SHIFT + r;
+        for (const i of range(0, self.secondary.length)) {
+            const def = self.secondary[i].def;
+            self.secondary[i].tree.remove(storedSecondaryEntry(def, rows[r], r));
+            self.secondary[i].tree.put(storedSecondaryEntry(def, rows[r], loc), loc);
+        }
+    }
+    self.advancePrimaryRevision();
+}
+function runSegment(
+    schema: Schema, rows: Vec<Vec<Value>>, given: Vec<Value>, ts: i64, id: i64, settled: bool
+): BuiltRun {
+    const n = rows.length; assert(n > 0);
+    let keys = given;
+    if (keys.length !== n) { keys = []; for (const row of rows) { keys.push(keyOfRow(schema, row)); } }
+    const order = keySort(schema, keys).order; const held = rows;
+    const columns = Task.parallel(schema.columns.length, (c: i64): Column => {
+        let b = builder(schema.columns[c].ty);
+        for (const r of order) {
+            if (c < held[r].length) { b.add(held[r][c]); } else { b.add(schema.columns[c].fill); }
+        }
+        return b.finish(false);
+    });
+    return columnRun(schema, columns, ts, id, settled);
+}
+/** Run segment S from LOW to HIGH, whose rows hold no key twice and none of the table's live keys but those it
+ * supersedes (Table.supersede after it; Conn.stageBulk), joins the table at TS, a key run: no entry per row in the key
+ * maps or the version tree, as PostgreSQL appends a COPY to heap pages. Each row went through the delta, the version
+ * tree and a key map, then a flush and rebuilds of both moved it: most of a load's time and 1.6 KB of memory a row.
+ * Recovery attaches a WAL segment chunk the same way. */
+export function Table.attachRun(self: mut Table, s: Segment, low: Value, high: Value, ts: i64, defer: bool): void {
+    const ends: Vec<i64> = []; self.attach(s, ends);
+    self.addRun(s.id, low, high);
+    // An ended version the tree still names (a deleted key loaded again) yields to the run, so a key the tree
+    // holds stays newer; the run's row names it as its prev.
+    if (self.primary.count() > 0) {
+        for (const r of range(0, s.rows)) {
+            const loc = s.id * SHIFT + r;
+            const k = self.treeKey(self.keyAt(loc));
+            const old = self.primary.get(k);
+            if (old !== undefined) { self.primary.remove(k); self.setPrev(loc, old); }
+        }
+    }
+    // The run's secondary entries are made and sorted on the pool, then go into each tree at once; a chunked load
+    // (DEFER) keeps those of a non-unique index for its commit, whose unique checks read only unique indexes.
+    for (const i of range(0, self.secondary.length)) {
+        const load = runIndexLoad(self.schema, self.secondary[i].def, i, s, ts);
+        if (defer && !self.secondary[i].def.unique) {
+            self.indexLoads.push(load);
+        } else {
+            self.settleIndex([load]);
+        }
+    }
+    if (high.kind === "int") { if (high.v >= self.nextKey) { self.nextKey = high.v + 1; } }
+    self.advancePrimaryRevision(); self.lastWrite = ts; self.changed += s.rows;
+}
+/** Ends at TS each version OLDS names (-1 for none) that row r of run S, attached, replaces; row r names it as its prev.
+ * Table.put of each row without its key lookup and its tree entry: the load found the versions (Conn.stageConflicted), and
+ * an upsert of 4M held keys put each one into the primary tree on the engine's thread. */
+export function Table.supersede(self: mut Table, s: Segment, olds: Vec<i64>, ts: i64): void {
+    for (const r of range(0, olds.length)) {
+        const old = olds[r]; if (old < 0) { continue; }
+        const loc = s.id * SHIFT + r;
+        if (self.endAt(old) === INF) {
+            if (self.secondary.length > 0) { self.touchLeft(self.rowAt(old), self.rowAt(loc), ts); }
+            self.setEnd(old, ts);
+        }
+        self.setPrev(loc, old);
+    }
+}
+/** The entries of run S in secondary index DEF (the I-th) in key order, and their prefix keys when TS > 0, made on the
+ * pool a stretch of rows a task. */
+function runIndexLoad(schema: Schema, def: IndexDef, i: i64, s: Segment, ts: i64): IndexLoad {
+    const n = s.rows; const width = schema.columns.length; const base = s.id * SHIFT;
+    let cols: Vec<Column> = []; let types: Vec<Type> = [];
+    for (const c of def.columns) { cols.push(s.column(c)); types.push(schema.columns[c].ty); }
+    const read = cols; const ty = types; const index = def; const prefixed = ts > 0;
+    let tasks = n / 16384; if (tasks < 1) { tasks = 1; }
+    const parts = tasks;
+    const made = Task.parallel(parts, (p: i64): IndexLoad => {
+        let keys: Vec<bytes> = []; let vals: Vec<i64> = []; let prefixes: Vec<bytes> = [];
+        for (const r of range(n * p / parts, n * (p + 1) / parts)) {
+            let row: Vec<Value> = []; for (const c of range(0, width)) { row.push({ kind: "null" }); }
+            for (const j of range(0, index.columns.length)) { row[index.columns[j]] = read[j].value(r, ty[j]); }
+            keys.push(storedSecondaryEntry(index, row, base + r)); vals.push(base + r);
+            if (prefixed) { for (const k of prefixKeys(index, row)) { prefixes.push(k); } }
+        }
+        return {index: 0, keys, vals, prefixes, ts: 0};
+    });
+    return sortedLoad(made, i, ts);
+}
+/** LOADS joined, in key order, their prefix keys sorted with no repeats: a load for index I at TS. */
+function sortedLoad(loads: Vec<IndexLoad>, i: i64, ts: i64): IndexLoad {
+    let keys: Vec<bytes> = []; let vals: Vec<i64> = []; let prefixes: Vec<bytes> = [];
+    for (const l of loads) {
+        for (const j of range(0, l.keys.length)) { keys.push(l.keys[j]); vals.push(l.vals[j]); }
+        for (const x of l.prefixes) { prefixes.push(x); }
+    }
+    const k = keys; const n = keys.length;
+    let parts = n / 65536; if (parts < 1) { parts = 1; } if (parts > 64) { parts = 64; }
+    const order = orderParallel(n, parts, (a: i64, b: i64): bool => { return k[a] < k[b]; });
+    let sortedKeys: Vec<bytes> = []; let sortedVals: Vec<i64> = [];
+    for (const at of order) { sortedKeys.push(keys[at]); sortedVals.push(vals[at]); }
+    const p = prefixes; const m = prefixes.length;
+    const byPrefix = orderParallel(m, parts, (a: i64, b: i64): bool => { return p[a] < p[b]; });
+    let distinct: Vec<bytes> = [];
+    for (const at of byPrefix) {
+        if (distinct.length === 0 || distinct[distinct.length - 1] !== prefixes[at]) { distinct.push(prefixes[at]); }
+    }
+    return {index: i, keys: sortedKeys, vals: sortedVals, prefixes: distinct, ts};
+}
+/** Puts LOADS, entries of one index in key order each, into that index's tree and stamps their prefix keys. An empty
+ * tree, or one with fewer than four times the new entries, is built again bottom up from both (orderedSorted); a larger
+ * one takes the new entries one by one. */
+function Table.settleIndex(self: mut Table, loads: Vec<IndexLoad>): void {
+    if (loads.length === 0) { return; }
+    const at = loads[0].index;
+    let load = loads[0]; if (loads.length > 1) { load = sortedLoad(loads, at, loads[0].ts); }
+    let tree = self.secondary[at].tree; const none = new Ordered(); self.secondary[at].tree = none;
+    if (tree.nativeRoot() === undefined && tree.count() <= load.keys.length * 4) {
+        let keys = load.keys; let vals = load.vals;
+        if (tree.count() > 0) {
+            const old = tree.entries(); keys = []; vals = []; let a: i64 = 0; let b: i64 = 0;
+            while (a < old.keys.length || b < load.keys.length) {
+                if (b === load.keys.length || (a < old.keys.length && old.keys[a] < load.keys[b])) {
+                    keys.push(old.keys[a]); vals.push(old.vals[a]); a += 1;
+                } else { keys.push(load.keys[b]); vals.push(load.vals[b]); b += 1; }
+            }
+        }
+        tree = orderedSorted(keys, vals);
+    } else {
+        for (const j of range(0, load.keys.length)) { tree.put(load.keys[j], load.vals[j]); }
+    }
+    self.secondary[at].tree = tree;
+    if (load.ts > 0) { for (const k of load.prefixes) { self.secondary[at].changed.set(k, load.ts); } }
+}
+/** The entries a chunked load kept back (Table.indexLoads) put into their trees, an index at a time. */
+export function Table.settleIndexLoads(self: mut Table): void {
+    if (self.indexLoads.length === 0) { return; }
+    const loads = self.indexLoads; self.indexLoads = [];
+    for (const i of range(0, self.secondary.length)) {
+        let mine: Vec<IndexLoad> = []; for (const l of loads) { if (l.index === i) { mine.push(l); } }
+        self.settleIndex(mine);
+    }
+}
+/** runSegment of ROWS attached (Table.attachRun). */
+export function Table.loadRun(
+    self: mut Table, rows: Vec<Vec<Value>>, given: Vec<Value>, ts: i64, id: i64, settled: bool
+): void {
+    if (rows.length === 0) { return; }
+    const built = runSegment(self.schema, rows, given, ts, id, settled);
+    self.attachRun(built.segment, built.low, built.high, ts, false);
+}
+/** Gives run ID's rows their tree entries, at once (Table.addEntries), and ends it as a run: a load through a commit
+ * (Engine.loadRun). */
+export function Table.settleRun(self: mut Table, id: i64): void {
+    const at = self.runOf(id); if (at < 0) { return; }
+    assert(self.delta.rows === 0);
+    const p = position(self, id * SHIFT); const rows = self.segments[p].rows;
+    let keys: Vec<bytes> = []; let locs: Vec<i64> = [];
+    for (const r of range(0, rows)) {
+        const loc = id * SHIFT + r;
+        keys.push(self.treeKey(self.keyAt(loc)));
+        locs.push(loc);
+    }
+    self.addEntries(keys, locs);
+    let keep: Vec<bool> = []; for (const run of self.runs) { keep.push(run.id !== id); } self.keepRuns(keep);
+    self.advancePrimaryRevision();
+}
+/** KEYS (primaryKey, none in the tree) and their LOCS put in the tree: when they are at least a quarter of it, by one
+ * rebuild that merges them in order (orderedSorted), else one by one. */
+function Table.addEntries(self: mut Table, keys: Vec<bytes>, locs: Vec<i64>): void {
+    const n = keys.length; if (n === 0) { return; }
+    if (n * 4 < self.primary.count()) { for (const i of range(0, n)) { self.primary.put(keys[i], locs[i]); } return; }
+    let order: Vec<i64> = []; for (const i of range(0, n)) { order.push(i); }
+    const held = keys; order.sort((a, b) => { return held[a] < held[b]; });
+    const all = self.primary.entries(); self.primary = new Ordered();
+    let keysOut: Vec<bytes> = []; let valsOut: Vec<i64> = []; let m: i64 = 0;
+    for (const i of range(0, all.keys.length)) {
+        while (m < n && keys[order[m]] < all.keys[i]) {
+            keysOut.push(keys[order[m]]);
+            valsOut.push(locs[order[m]]);
+            m += 1;
+        }
+        keysOut.push(all.keys[i]); valsOut.push(all.vals[i]);
+    }
+    while (m < n) { keysOut.push(keys[order[m]]); valsOut.push(locs[order[m]]); m += 1; }
+    self.primary = orderedSorted(keysOut, valsOut);
+}
+/** The values of COLUMNS of the version of KEY that SNAPSHOT sees, when its versions are in memory (the delta or a
+ * segment not evicted): some(none) for no row, none when they are in a cold segment or a key run, which a stored read
+ * must reach. */
+export function Table.residentValues(
+    self: Table, key: Value, snapshot: i64, columns: Vec<i64>
+): Option<Option<Vec<Value>>> {
+    const loc2 = self.primary.get(self.treeKey(key));
+    if (loc2 === undefined) { if (self.runs.length > 0) { return undefined; } return Option.some(undefined); } else {
+        // The version SNAPSHOT sees, along the versions in memory only: a cold segment's cached columns are.
+        let at = loc2;
+        while (at >= 0) {
+            if (segmentOf(at) !== 0 && !self.segments[position(self, at)].holds(columns)) { return undefined; }
+            if (self.beginAt(at) <= snapshot) {
+                if (snapshot < self.endAt(at)) { return self.valuesAt(at, columns); }
+                return Option.some(undefined);
+            }
+            at = self.prevAt(at);
+        }
+        return Option.some(undefined);
+    }
+}
+/** The rows at LOCS, each segment's columns read once. A cold segment whose cells keep no column (past the budget,
+ * ColdMeter.refuses) decodes a column at each Table.rowAt: read a row at a time, the rows that an upsert of 47,000 keys
+ * replaces decoded every column of their segment for each of them, and the statement did not end. */
+export function Table.rowsAt(self: Table, locs: Vec<i64>): Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = []; let by = new Map<i64, Vec<i64>>();
+    for (const i of range(0, locs.length)) {
+        const id = segmentOf(locs[i]);
+        if (id === 0) { out.push(self.rowAt(locs[i])); continue; }
+        out.push([]);
+        by.push(id, i);
+    }
+    let all: Vec<i64> = []; for (const i of range(0, self.schema.columns.length)) { all.push(i); }
+    for (const id of by.keys()) {
+        const s = self.segments[self.positions.get(id)!];
+        const held = s.columnsOf(all); const width = s.width();
+        for (const i of by.get(id)!) { out[i] = self.heldValues(held, width, rowOf(locs[i]), all); }
+    }
+    return out;
+}
+/** The values of `columns` in the version at `loc`. */
+export function Table.valuesAt(self: Table, loc: i64, columns: Vec<i64>): Vec<Value> {
+    let out: Vec<Value> = [];
+    const row = rowOf(loc);
+    if (segmentOf(loc) === 0) {
+        // The page is found once for the row, not again for each column.
+        const page = self.delta.pages[row / DELTA_PAGE]; const at = row % DELTA_PAGE;
+        for (const c of columns) { out.push(builderValue(page.builders[c], at)); }
+        return out;
+    }
+    // A cold segment reads back only these columns, and only this row of one its cells do not keep (Segment.pointOf).
+    const s = self.segments[position(self, loc)]; const width = s.width();
+    for (const c of columns) {
+        if (c >= width) { out.push(self.schema.columns[c].fill); continue; }
+        const p = s.pointOf(c, row);
+        out.push(p.column.value(p.row, self.schema.columns[c].ty));
+    }
+    return out;
+}
+/** Row ROW's COLUMNS of a segment of WIDTH columns, from HELD, its columnsOf(COLUMNS); a column past WIDTH (added later)
+ * holds its fill. */
+export function Table.heldValues(self: Table, held: Vec<Column>, width: i64, row: i64, columns: Vec<i64>): Vec<Value> {
+    let out: Vec<Value> = []; let j: i64 = 0;
+    for (const c of columns) {
+        if (c < width) {
+            out.push(held[j].value(row, self.schema.columns[c].ty)); j += 1;
+        } else {
+            out.push(self.schema.columns[c].fill);
+        }
+    }
+    return out;
+}
+export function Table.keyAt(self: Table, loc: i64): Value { return keyValue(self.valuesAt(loc, self.schema.keys)); }
+/** Evicts segment `p`'s columns to `home` (its file). The tree still names its rows: a lookup reads their key columns
+ * back from the file. Its graphs keep their level 0 links in the file (Graph.onDisk). */
+export function Table.makeCold(self: mut Table, p: i64, home: ColdHome): void {
+    const s = self.segments[p]; if (s.cold.length > 0) { return; }
+    for (const i of range(0, s.graphs.length)) {
+        if (s.graphs[i].rows > 0 && s.graphs[i].linksAt < 0 && i < s.columns.length) {
+            const matched = s.columns[i];
+            switch (matched.kind) {
+                case "vector": {
+                    const values = matched.values; const nulls = matched.nulls;
+                    self.segments[
+                        p
+                    ].graphs[
+                        i
+                    ] = s.graphs[
+                        i
+                    ].onDisk(
+                        values,
+                        nulls,
+                        linksAtOf(s.columns[i], s.rows),
+                        specOf(self.schema.indexOptions(i, "vector")).linksInMemory(s.rows, home.meter.budget.load())
+                    ); break;
+                }
+                case "int": { break; }
+                case "float": { break; }
+                case "text": { break; }
+                case "decimal": { break; }
+                case "blob": { break; }
+                case "mixed": { break; }
+            }
+        }
+    }
+    // Its text indexes the file holds give their pages to HOME too: an eviction then releases them as it does columns.
+    self.segments[p].text = home.adopt(s.text, s.slots);
+    self.segments[p].columns = []; self.segments[p].cold = [home];
+}
+/** Adds a built segment with its rows' ends. The caller reindexes. */
+export function Table.attach(self: mut Table, s: Segment, ends: Vec<i64>): void {
+    let minEnd = INF;
+    for (const e of ends) { if (e < minEnd) { minEnd = e; } }
+    let kept = ends;
+    if (minEnd === INF) { kept = []; }
+    self.positions.set(s.id, self.segments.length);
+    self.segments.push(s);
+    self.ends.push(paged(kept));
+    self.prevs.push([]);
+    self.minEnd.push(minEnd);
+    if (s.maxBegin > self.lastWrite) { self.lastWrite = s.maxBegin; }
+}
+/** Attaches segment S as attach does, with its columns left in HOME (its file) from the start: an open past the memory
+ * budget keeps only the segments that fit decoded. reindex reads its keys from one load and releases it. */
+export function Table.attachCold(self: mut Table, s: Segment, ends: Vec<i64>, home: ColdHome): void {
+    self.attach(s, ends);
+    const p = self.segments.length - 1;
+    self.segments[p].columns = [];
+    self.segments[p].cold = [home];
+}
+/** A key has one live row. Two (the versions at PRIOR and LOC) are refused; MENDED given (vokdb repair), the older one
+ * ends when the newer began, as the write of the newer one ends it, and its key is added to MENDED. The older one is the
+ * one that began first, else the one stored first. */
+function Table.oneLive(self: mut Table, prior: i64, loc: i64, mended: mut Option<Vec<Value>>): bool throws string {
+    if (prior < 0 || self.endAt(prior) !== INF || self.endAt(loc) !== INF) { return true; }
+    const keys = mended;
+    if (keys === undefined) {
+        throw `multiple live rows of table ${self.schema.name} have one canonical primary equality key; vok db repair ends the older ones`;
+    }
+    let older = prior; let newer = loc;
+    if (self.beginAt(prior) > self.beginAt(loc) || (self.beginAt(prior) === self.beginAt(loc) && prior > loc)) {
+        older = loc; newer = prior;
+    }
+    self.setEnd(older, self.beginAt(newer));
+    let list = keys; list.push(self.keyAt(newer)); mended = list;
+    return true;
+}
+/** Whether no two live rows hold one value of the columns KEYS: what reindex refuses under a new primary key
+ * (Table.oneLive), checked with one hash set, so ADD PRIMARY KEY's check builds no index it then drops. */
+export function Table.liveKeysUnique(self: Table, keys: Vec<i64>): bool {
+    let ints = new Map<i64, bool>(); let encoded = new Map<bytes, bool>();
+    let locs: Vec<i64> = [];
+    for (const p of range(0, self.segments.length)) {
+        const id = self.segments[p].id;
+        for (const r of range(0, self.segments[p].rows)) { locs.push(id * SHIFT + r); }
+    }
+    for (const r of range(0, self.delta.rows)) { locs.push(r); }
+    for (const loc of locs) {
+        if (self.endAt(loc) !== INF) { continue; }
+        const key = keyValue(self.valuesAt(loc, keys));
+        if (key.kind === "int") {
+            if (!ints.set(key.v, true)) { return false; }
+        } else if (key.kind === "temporal") {
+            if (!ints.set(key.v, true)) { return false; }
+        } else if (!encoded.set(encodeTuple([key]), true)) {
+            return false;
+        }
+    }
+    return true;
+}
+/** Rebuild from physical rows, including old files whose run order was invalidated by a key change. */
+export function Table.rebuildIndexes(self: mut Table): bool throws string {
+    if (hasKey(self.schema)) { self.runs = []; self.runOrder = []; self.runReach = []; }
+    return self.reindex();
+}
+/** Rebuilds the key and secondary indexes from the segments and the delta. The newest version of a key is the one its
+ * times say (Table.versionAfter), wherever its segment is: read as the last one seen, a key whose live version was in a
+ * merged segment before an older segment the merge left pointed at its ended version, an upsert then found no row, and
+ * the key had two live rows. The per-value commit times of secondary indexes are kept: they only grow. */
+export function Table.reindex(self: mut Table): bool throws string {
+    let refused: Option<Vec<Value>> = undefined;
+    return self.reindexMending(refused);
+}
+/** reindex; MENDED given, a key with two live rows keeps the newer one, and MENDED gets the key (Table.oneLive). */
+export function Table.reindexMending(self: mut Table, mended: mut Option<Vec<Value>>): bool throws string {
+    // The tree is built once from each key's newest version, sorted (orderedSorted), not by an insert per row. NEWEST
+    // finds the version a key had before, which the newer one names as its prev when nothing named one yet.
+    let newest = new Map<i64, i64>(); let newestNamed = new Map<bytes, i64>();
+    self.primary = new Ordered(); self.advancePrimaryRevision();
+    for (const i of range(0, self.secondary.length)) { self.secondary[i].tree = new Ordered(); }
+    for (const p of range(0, self.segments.length)) {
+        const id = self.segments[p].id;
+        // A cold segment is read back once here and released after its rows (Table.attachCold).
+        const cold = self.segments[p].cold.length > 0;
+        if (self.runOf(id) >= 0) {
+            if (self.secondary.length > 0) {
+                for (const r of range(0, self.segments[p].rows)) {
+                    const loc = id * SHIFT + r;
+                    self.indexRow(self.rowAt(loc), loc, 0);
+                }
+            }
+            const matched = self.runs[self.runOf(id)].high;
+            switch (matched.kind) {
+                case "int": { const k = matched.v; if (k >= self.nextKey) { self.nextKey = k + 1; } break; }
+                case "null": { break; }
+                case "float": { break; }
+                case "boolean": { break; }
+                case "vector": { break; }
+                case "decimal": { break; }
+                case "text": { break; }
+                case "blob": { break; }
+                case "temporal": { break; }
+            }
+            if (cold) { self.segments[p].cold[0].release(); }
+            continue;
+        }
+        // The key columns are taken once a segment: a lookup of the segment and its column a row was a fifth of a restart.
+        let keyColumns: Vec<Column> = [];
+        for (const k of self.schema.keys) {
+            if (k < self.segments[p].width()) { keyColumns.push(self.segments[p].column(k)); }
+        }
+        let keys: Vec<Value> = [];
+        for (const r of range(0, self.segments[p].rows)) {
+            keys.push(keyColumns.length === self.schema.keys.length ? keyOfColumns(
+                self.schema, keyColumns, r
+            ): self.keyAt(id * SHIFT + r));
+        }
+        // The segment's keys are found in the runs at once, sorted, on every core (Table.locateSorted): a search of each
+        // run for each row, a text key decoded at each step, was 94% of a 156 s start of a table of 1,142 segments.
+        // Only a run with a version that began after this segment's oldest can hold a newer version of its keys: the runs of
+        // older loads and joins, behind minute-by-minute ingest, are not read at all.
+        let oldest = self.segments[p].maxBegin;
+        for (const b of self.segments[p].begin) { if (b < oldest) { oldest = b; } }
+        const inRuns = self.runLocations(keys, oldest);
+        for (const r of range(0, self.segments[p].rows)) {
+            const loc = id * SHIFT + r;
+            const key = keys[r];
+            if (self.secondary.length > 0) { const row = self.rowAt(loc); self.indexRow(row, loc, 0); }
+            // A run's newer version of the key stays the newest: this one is its prev.
+            if (self.runs.length > 0) {
+                const run = inRuns[r];
+                if (run >= 0) { self.oneLive(run, loc, mended); }
+                if (run >= 0 && self.versionAfter(run, loc)) {
+                    if (self.prevAt(run) < 0) { self.setPrev(run, loc); }
+                    continue;
+                }
+            }
+            const prior = self.newer(newest, newestNamed, key, loc);
+            self.oneLive(prior, loc, mended);
+            if (prior < 0) { continue; }
+            if (self.versionAfter(prior, loc)) {
+                self.newer(newest, newestNamed, key, prior); self.chainUnder(prior, loc);
+            } else if (self.prevAt(loc) < 0) {
+                self.setPrev(loc, prior);
+            }
+        }
+        if (cold) { self.segments[p].cold[0].release(); }
+    }
+    for (const r of range(0, self.delta.rows)) {
+        const key = self.keyAt(r);
+        const prior = self.newer(newest, newestNamed, key, r);
+        self.oneLive(prior, r, mended);
+        if (prior >= 0 && self.prevAt(r) < 0) { self.setPrev(r, prior); }
+        if (self.secondary.length > 0) { const row = self.rowAt(r); self.indexRow(row, r, 0); }
+    }
+    let locs: Vec<i64> = [];
+    for (const k of newest.keys()) { locs.push(newest.get(k)!); }
+    for (const k of newestNamed.keys()) { locs.push(newestNamed.get(k)!); }
+    let keys: Vec<bytes> = []; for (const loc of locs) { keys.push(self.treeKey(self.keyAt(loc))); }
+    let order: Vec<i64> = []; for (const i of range(0, keys.length)) { order.push(i); }
+    const held = keys; order.sort((a, b) => { return held[a] < held[b]; });
+    let sortedKeys: Vec<bytes> = [];
+    let sortedLocs: Vec<i64> = [];
+    for (const i of order) { sortedKeys.push(keys[i]); sortedLocs.push(locs[i]); }
+    self.primary = orderedSorted(sortedKeys, sortedLocs);
+    return true;
+}
+/** The location NEWEST held for KEY (-1 for none), as the key maps would (Table.index), which hold LOC for it from now on. */
+function Table.newer(
+    self: mut Table, newest: mut Map<i64, i64>, named: mut Map<bytes, i64>, key: Value, loc: i64
+): i64 {
+    switch (key.kind) {
+        case "int": {
+            const k = key.v;
+            const prior = newest.get(k) ?? -1;
+            newest.set(k, loc);
+            if (k >= self.nextKey) { self.nextKey = k + 1; }
+            return prior;
+        }
+        case "temporal": { const k = key.v; const prior = newest.get(k) ?? -1; newest.set(k, loc); return prior; }
+        case "text": {
+            const b = encodeTuple([key]);
+            const prior = named.get(b) ?? -1;
+            named.set(b, loc);
+            return prior;
+        }
+        case "blob": {
+            const b = encodeTuple([key]);
+            const prior = named.get(b) ?? -1;
+            named.set(b, loc);
+            return prior;
+        }
+        case "null": { break; }
+        case "float": { break; }
+        case "boolean": { break; }
+        case "vector": { break; }
+        case "decimal": { break; }
+    }
+    return -1;
+}
+/** Merges every segment into one, `id` (see `compaction`). */
+export function Table.compact(self: mut Table, id: i64, oldest: i64, settled: bool): void {
+    if (self.segments.length === 0) { return; }
+    const m = compaction(self.parts(), self.schema, id, oldest, settled);
+    self.install(m);
+}
+/** Puts a compaction in place of the segments it merged and moves their versions' index
+ * entries; ends written since it was made carry over. The merged segment takes the place of the first one it
+ * replaced, so the segments stay oldest first: put first, it stood before an older segment the merge left (one past
+ * the merge's bytes), and a reopen read that segment's ended versions as the newest. False, changing nothing, when
+ * one of those segments is gone or the table's indexes changed (DDL meanwhile). */
+export function Table.install(self: mut Table, m: Merged): bool { return self.installAs(m, false, []); }
+/** Puts the join of key runs M (joinRuns) in place of them, its pieces key runs too: their rows take no key map entry,
+ * and their columns are in their files, read through HOMES (one a piece). */
+export function Table.installRun(self: mut Table, m: Merged, homes: Vec<ColdHome>): bool {
+    for (const id of m.replaced) { if (self.runOf(id) < 0) { return false; } }
+    if (!self.installAs(m, true, homes)) { return false; }
+    let keep: Vec<bool> = [];
+    for (const run of self.runs) { keep.push(!m.replaced.includes(run.id)); }
+    self.keepRuns(keep);
+    for (const piece of m.pieces) { self.addRun(piece.segment.id, piece.low, piece.high); }
+    return true;
+}
+function Table.installAs(self: mut Table, m: Merged, run: bool, homes: Vec<ColdHome>): bool {
+    if (self.secondary.length !== m.prefixes.length) { return false; }
+    // The merged segments by id: the runs between them were not merged (Engine plan).
+    let at: Vec<i64> = [];
+    for (const id of m.replaced) {
+        const p2 = self.positions.get(id);
+        if (p2 !== undefined) { at.push(p2); } else { return false; }
+    }
+    // Where each merged row went (-1: dropped, as no snapshot sees it; nor any version older than it), for the prevs,
+    // by its old location: a join moved its rows into key order. The install runs on the server's loop: a map entry
+    // per row stopped every client for 200 ms at each checkpoint.
+    let moved: Moves = { at: new Map<i64, i64>(), rows: [] };
+    for (const p of at) {
+        moved.at.set(self.segments[p].id, moved.rows.length);
+        moved.rows.push(new Array(self.segments[p].rows).fill(-1));
+    }
+    // Each piece's ends as they are now and its versions' prevs.
+    let ends: Vec<Vec<i64>> = []; let kept: Vec<Vec<i64>> = []; let chained: Vec<bool> = [];
+    for (const piece of m.pieces) {
+        let e: Vec<i64> = []; let k: Vec<i64> = []; let chain = false; let seg: i64 = -1; let i: i64 = -1; let p: i64 = -1;
+        for (const j of range(0, piece.from.length)) {
+            const loc = piece.from[j];
+            if (segmentOf(loc) !== seg) { seg = segmentOf(loc); i = moved.at.get(seg)!; p = at[i]; }
+            // A segment none of whose rows ended or has an older version has no page of them to read.
+            const r = rowOf(loc);
+            e.push(self.segmentEnd(p, r));
+            const prev = self.prevs[p].length === 0 ? -1 : self.prevs[p][r / PAGE][r % PAGE];
+            k.push(prev); if (prev >= 0) { chain = true; }
+            moved.rows[i][rowOf(loc)] = piece.segment.id * SHIFT + j;
+        }
+        ends.push(e); kept.push(k); chained.push(chain);
+    }
+    // The key map points at a key's newest version, so it moves only where it points into a merged segment. When the
+    // map is not much larger than the merge, one walk of it costs less than a descent for each latest row: TE /updates
+    // looked up 10k keys at each checkpoint, most of them already past to a newer version, and stopped the loop 100 ms.
+    // A key run's rows have no map entry: a merge of one indexes them by the descents (locate finds them in the run).
+    let latest: i64 = 0;
+    if (!run) { for (const x of m.latest) { if (x) { latest += 1; } } }
+    let walk = latest > 0 && self.primary.count() <= 4 * latest;
+    for (const id of m.replaced) { if (self.runOf(id) >= 0) { walk = false; } }
+    if ((!run && !walk) || self.secondary.length > 0) {
+        let ord: i64 = 0;
+        for (const n of range(0, at.length)) {
+            const s = self.segments[at[n]];
+            for (const r of range(0, s.rows)) {
+                const loc = s.id * SHIFT + r;
+                const to = moved.rows[n][r];
+                if (!run && !walk && m.latest[ord] && self.locate(m.keys[ord]) === loc) {
+                    if (to >= 0) { self.index(m.keys[ord], to); } else { self.unindex(m.keys[ord]); }
+                }
+                for (const i of range(0, self.secondary.length)) {
+                    let old = m.prefixes[i][ord]; orderI64(old, loc);
+                    self.secondary[i].tree.remove(old);
+                    if (to >= 0) {
+                        let entry = m.prefixes[i][ord];
+                        orderI64(entry, to);
+                        self.secondary[i].tree.put(entry, to);
+                    }
+                }
+                ord += 1;
+            }
+        }
+    }
+    if (walk) {
+        let keys: Vec<bytes> = []; let tos: Vec<i64> = [];
+        let p = self.primary.first();
+        while (p.node >= 0) {
+            const leaf = self.primary.run(p, false, 4096);
+            for (const i of range(0, leaf.vals.length)) {
+                const to = movedTo(moved, leaf.vals[i]);
+                if (to !== leaf.vals[i]) { keys.push(leaf.keys[i]); tos.push(to); }
+            }
+            if (leaf.vals.length === 0) { break; }
+            p = leaf.past;
+        }
+        for (const i of range(0, keys.length)) {
+            if (tos[i] >= 0) { self.primary.put(keys[i], tos[i]); } else { self.primary.remove(keys[i]); }
+        }
+    }
+    const segments = self.segments; const oldEnds = self.ends; const minEnd = self.minEnd; const oldPrevs = self.prevs;
+    self.segments = []; self.ends = []; self.minEnd = []; self.prevs = []; self.positions = new Map<i64, i64>();
+    let placed = false;
+    for (const p of range(0, segments.length)) {
+        if (m.replaced.includes(segments[p].id)) {
+            if (placed) { continue; }
+            placed = true;
+            for (const k of range(0, m.pieces.length)) {
+                if (k < homes.length) {
+                    self.attachCold(m.pieces[k].segment, ends[k], homes[k]);
+                    const last = self.segments.length - 1;
+                    self.segments[last].text = homes[k].adopt(self.segments[last].text, []);
+                } else { self.attach(m.pieces[k].segment, ends[k]); }
+                if (chained[k]) {
+                    let prevs = kept[k];
+                    for (const i of range(0, prevs.length)) { prevs[i] = movedTo(moved, prevs[i]); }
+                    self.prevs[self.segments.length - 1] = paged(prevs);
+                }
+            }
+            continue;
+        }
+        self.positions.set(segments[p].id, self.segments.length);
+        self.segments.push(segments[p]); self.ends.push(oldEnds[p]); self.minEnd.push(minEnd[p]);
+        let prevs = oldPrevs[p];
+        for (const k of range(0, prevs.length)) {
+            for (const r of range(0, prevs[k].length)) {
+                const to = movedTo(moved, prevs[k][r]);
+                if (to !== prevs[k][r]) { prevs[k][r] = to; }
+            }
+        }
+        self.prevs.push(prevs);
+    }
+    for (const k of range(0, self.delta.pages.length)) {
+        for (const r of range(0, self.delta.pages[k].prev.length)) {
+            const to = movedTo(moved, self.delta.pages[k].prev[r]);
+            if (to !== self.delta.pages[k].prev[r]) { self.delta.pages[k].prev[r] = to; }
+        }
+    }
+    self.advancePrimaryRevision();
+    return true;
+}
+/** Where a compaction moved each row of the segments it merged: row R of segment ID went to `rows[at.get(ID)][R]`. */
+type Moves = { at: Map<i64, i64>; rows: Vec<Vec<i64>>; };
+/** Where a compaction moved the version at LOC (MOVED), or LOC when it did not move it. */
+function movedTo(moved: Moves, loc: i64): i64 {
+    if (loc < 0) { return loc; }
+    const i = moved.at.get(segmentOf(loc));
+    if (i === undefined) { return loc; }
+    return moved.rows[i][rowOf(loc)];
+}

@@ -1,0 +1,363 @@
+// COPY into a keyless or PRIMARY KEY table, and a large INSERT, go through one chunked transaction
+// (docs/internals/database.md, COPY).
+import * as Memory from "vok/memory";
+import {expect} from "vok/test";
+import {
+    openWithContext, storageContext, detached, runCheckpoint, segmentName, Engine, StorageContext
+} from "../../../db/core/engine.vok";
+import {Resources, ResourceContext, ResourcePolicy, diskOf, resources, resourcePolicy} from "../../../storage/disk.vok";
+import {engineOn, HELD_MEMORY} from "../stored.vok";
+import {Schema, Type, Value} from "@vok/model/value";
+import {connection} from "../../../db/sql/session.vok";
+import {Conn} from "../../../db/sql/conn.vok";
+import {DbError} from "@vok/model/error";
+import {parse} from "@vok/model/sql/parse";
+import {ExecutionBudget} from "../../../db/sql/exec/execenv.vok";
+import {beginCopyInput, textCopy} from "../../../db/sql/copy.vok";
+/** SQL's first row (empty when it has none), its statement closed. */
+function first(
+    c: mut Conn,
+    e: mut Engine,
+    sql: string,
+    actor: mut StorageContext,
+    policy: ResourcePolicy,
+    credit: ExecutionBudget
+): Vec<Value> throws DbError {
+    c.sql = sql;
+    let done = c.statementStored(e, parse(sql)![0], [], actor, policy, credit);
+    let row: Vec<Value> = [];
+    if (done.rows.rows.length > 0) { row = done.rows.rows[0]; }
+    done.close(actor);
+    return row;
+}
+/** COPY TABLE FROM STDIN of keys FROM to TO; its row count. */
+function copied(
+    c: mut Conn,
+    e: mut Engine,
+    table: string,
+    from: i64,
+    to: i64,
+    scope: Ref<Resources>,
+    actor: mut StorageContext,
+    policy: ResourcePolicy,
+    credit: ExecutionBudget
+): i64 throws DbError {
+    let text = b"";
+    for (const i of range(from, to)) { text += utf8(`${i}\ts${i}\n`); }
+    const sql = `COPY ${table} FROM STDIN`;
+    const statement = parse(sql)![0];
+    let input = beginCopyInput(scope, textCopy(), c.copyKinds(e, statement), 4096, policy.queryBytes);
+    input.append(text);
+    input.seal();
+    c.copied = Memory.create(input);
+    c.sql = sql;
+    let done = c.statementStored(e, statement, [], actor, policy, credit);
+    const n = done.rows.affected; done.close(actor); return n;
+}
+export function main(): void {
+    const args = sys.arguments();
+    expect(args.length).toBe(1);
+    const dir = sys.directory(args[0]);
+    const disk = diskOf(dir);
+    let e = engineOn(disk, HELD_MEMORY);
+    const seed = Schema(
+        "seed",
+        [{name: "id", ty: Type.int(), nullable: false, declared: "INTEGER", default: "", fill: Value.int(0)}],
+        [0],
+        []
+    );
+    let tx = e.e.begin();
+    e.e.define(tx, seed);
+    e.e.put(tx, "seed", [Value.int(1)]);
+    e.commit(tx);
+    e.sync();
+    let serial = resources(268435456, 67108864, 256);
+    e.checkpoint();
+    e.dispose();
+    const scope = Memory.create<Resources>(serial);
+    let actor = storageContext(disk, scope, 4, 1024);
+    let active = openWithContext(actor, true);
+    let current = active.engine;
+    active.engine = detached();
+    const policy = resourcePolicy(268435456, 67108864);
+    const credit: ExecutionBudget = {
+        stateRows: 8, stateBytes: 1048576, outputRows: 8, outputBytes: 1048576, workRows: 128
+    };
+    let autocommit = connection("postgres");
+    // A keyless COPY loads through one chunked transaction (two chunks here): one commit, the
+    // same rows as seven smaller loads into a table whose CHECK each row passes, and a bad row in
+    // the last chunk leaves no row of the statement visible.
+    for (const text of ["CREATE TABLE bulk(a BIGINT, b TEXT)", "CREATE TABLE slow(a BIGINT, b TEXT, CHECK (a > 0))"]) {
+        autocommit.sql = text;
+        let created = autocommit.statementStored(
+            current, parse(text)[0], [], actor, policy, credit
+        );
+        created.close(actor);
+    }
+    let badText = b"";
+    for (const i of range(1, 70001)) {
+        if (i === 69000) { badText += b"x\tbad\n"; } else { badText += utf8(`${i}\tr${i}\n`); }
+    }
+    for (const relation of ["bulk", "slow"]) {
+        let parts = [[1, 70001]];
+        if (relation === "slow") {
+            parts = [];
+            for (const at of range(0, 7)) { parts.push([1 + at * 10000, 10001 + at * 10000]); }
+        }
+        for (const part of parts) {
+            let text = b"";
+            for (const i of range(part[0], part[1])) { text += utf8(`${i}\tr${i}\n`); }
+            const copyStatement = parse(`COPY ${relation} FROM STDIN`)[0];
+            let input = beginCopyInput(
+                scope, textCopy(), autocommit.copyKinds(current, copyStatement), 4096, policy.queryBytes
+            );
+            input.append(text);
+            input.seal();
+            autocommit.copied = Memory.create(input);
+            const clock = current.clock;
+            let loaded = autocommit.statementStored(current, copyStatement, [], actor, policy, credit);
+            expect(loaded.rows.affected).toEqual(part[1] - part[0]);
+            loaded.close(actor);
+            expect(current.clock).toEqual(clock + 1);
+            expect(current.open.size()).toBe(0);
+        }
+    }
+    const bulkClock = current.clock;
+    const failing = parse("COPY bulk FROM STDIN")[0];
+    let badInput = beginCopyInput(
+        scope, textCopy(), autocommit.copyKinds(current, failing), 4096, policy.queryBytes
+    );
+    badInput.append(badText);
+    badInput.seal();
+    autocommit.copied = Memory.create(badInput);
+    let threw = false;
+    try { autocommit.statementStored(current, failing, [], actor, policy, credit); } catch { threw = true; }
+    expect(threw).toBe(true);
+    expect(autocommit.copied).toBeUndefined();
+    expect(current.clock).toEqual(bulkClock);
+    expect(current.open.size()).toBe(0);
+    // A PRIMARY KEY table loads through the same chunked path: each chunk probes its keys at once,
+    // and a key that a row holds, in the table or earlier in the input, refuses the whole COPY as
+    // the row path does. An INSERT of 10,000 rows or more takes that path too.
+    for (
+        const text of [
+            "CREATE TABLE keyed(a BIGINT PRIMARY KEY, b TEXT)", "CREATE TABLE again(a BIGINT PRIMARY KEY, b TEXT)"
+        ]
+    ) {
+        autocommit.sql = text;
+        let created = autocommit.statementStored(
+            current, parse(text)[0], [], actor, policy, credit
+        );
+        created.close(actor);
+    }
+    for (const step of range(0, 3)) {
+        let keyText = b"";
+        if (step === 0) {
+            for (const i of range(1, 70001)) { keyText += utf8(`${i}\tk${i}\n`); }
+        } else if (step === 1) {
+            for (const i of range(69990, 70011)) { keyText += utf8(`${i}\tk${i}\n`); }
+        } else {
+            for (const i of range(70001, 80001)) { keyText += utf8(`${i}\tk${i}\n`); }
+            keyText += b"70500\tagain\n";
+        }
+        const keyCopy = parse("COPY keyed FROM STDIN")[0];
+        let keyInput = beginCopyInput(
+            scope, textCopy(), autocommit.copyKinds(current, keyCopy), 4096, policy.queryBytes
+        );
+        keyInput.append(keyText);
+        keyInput.seal();
+        autocommit.copied = Memory.create(keyInput);
+        const keyClock = current.clock;
+        try {
+            let loaded = autocommit.statementStored(current, keyCopy, [], actor, policy, credit);
+            expect(step).toBe(0);
+            expect(loaded.rows.affected).toBe(70000);
+            loaded.close(actor);
+            expect(current.clock).toEqual(keyClock + 1);
+        } catch (error) {
+            expect(step > 0).toBe(true);
+            expect(error.message).toBe("duplicate key value violates unique constraint \"keyed_pkey\"");
+            expect(current.clock).toEqual(keyClock);
+        }
+        expect(current.open.size()).toBe(0);
+    }
+    let insertText = "INSERT INTO again VALUES ";
+    for (const i of range(1, 12001)) { if (i > 1) { insertText += ","; } insertText += `(${i},'k${i}')`; }
+    autocommit.sql = insertText;
+    const insertClock = current.clock;
+    let inserted = autocommit.statementStored(
+        current, parse(insertText)[0], [], actor, policy, credit
+    );
+    expect(inserted.rows.affected).toBe(12000);
+    inserted.close(actor);
+    expect(current.clock).toEqual(insertClock + 1);
+    // In an explicit transaction a COPY stages its load for the COMMIT (Conn.staged), which writes it as one group: no row
+    // shows before the COMMIT, and a ROLLBACK leaves none. A statement of the transaction after it reads its rows (they
+    // become the transaction's own writes); two COPYs stage one load; a key in both fails the COMMIT, which then frees the
+    // log for the next commit.
+    let txn = connection("postgres");
+    for (const name of ["staged", "later", "both", "twice"]) {
+        first(txn, current, `CREATE TABLE ${name}(a BIGINT PRIMARY KEY, b TEXT)`, actor, policy, credit);
+    }
+    const count = (table: string): string => { return `SELECT count(*) FROM ${table}`; };
+    first(txn, current, "BEGIN", actor, policy, credit);
+    first(txn, current, "TRUNCATE staged", actor, policy, credit);
+    expect(copied(txn, current, "staged", 1, 70001, scope, actor, policy, credit)).toBe(70000);
+    expect(txn.staged.length > 0).toBe(true);
+    expect(first(autocommit, current, count("staged"), actor, policy, credit)[0].show()).toBe("0");
+    first(txn, current, "COMMIT", actor, policy, credit); expect(txn.staged.length).toBe(0);
+    expect(first(autocommit, current, count("staged"), actor, policy, credit)[0].show()).toBe("70000");
+    // The last run is a range of the input's columns: its file keeps only the text entries its rows use (encodeBlock).
+    expect(first(autocommit, current, "SELECT max(b) FROM staged", actor, policy, credit)[0].show()).toBe("s9999");
+    first(txn, current, "BEGIN", actor, policy, credit);
+    expect(copied(txn, current, "later", 1, 70001, scope, actor, policy, credit)).toBe(70000);
+    expect(txn.staged.length > 0).toBe(true);
+    first(txn, current, "ROLLBACK", actor, policy, credit);
+    expect(txn.staged.length).toBe(0);
+    expect(first(autocommit, current, count("later"), actor, policy, credit)[0].show()).toBe("0");
+    first(txn, current, "BEGIN", actor, policy, credit);
+    expect(copied(txn, current, "both", 1, 20001, scope, actor, policy, credit)).toBe(20000);
+    expect(copied(txn, current, "both", 20001, 70001, scope, actor, policy, credit)).toBe(50000);
+    expect(first(txn, current, count("both"), actor, policy, credit)[0].show()).toBe("70000");
+    expect(txn.staged.length).toBe(0);
+    first(txn, current, "COMMIT", actor, policy, credit);
+    expect(first(autocommit, current, count("both"), actor, policy, credit)[0].show()).toBe("70000");
+    first(txn, current, "BEGIN", actor, policy, credit);
+    copied(txn, current, "twice", 1, 40001, scope, actor, policy, credit);
+    copied(txn, current, "twice", 39000, 70001, scope, actor, policy, credit);
+    try {
+        first(txn, current, "COMMIT", actor, policy, credit);
+        expect(false).toBe(true);
+    } catch (error) { expect(error.message.startsWith("duplicate key value")).toBe(true); }
+    expect(first(autocommit, current, count("twice"), actor, policy, credit)[0].show()).toBe("0");
+    expect(current.open.size()).toBe(0);
+    first(autocommit, current, "INSERT INTO twice VALUES (1, 'one')", actor, policy, credit);
+    expect(first(autocommit, current, count("twice"), actor, policy, credit)[0].show()).toBe("1");
+    // Key runs out of key order, as SSB's lineorder files load (.1, .10, .11, .12, .2, ...): a key inside the earlier runs'
+    // range finds its run by halving them (Table.runLocate), a key held refuses the COPY, and every key reads back.
+    first(
+        autocommit, current, "CREATE TABLE ordered(a BIGINT PRIMARY KEY, b TEXT)", actor, policy, credit
+    );
+    for (const part of [[50001, 70001], [1, 20001], [20001, 50001]]) {
+        expect(
+            copied(autocommit, current, "ordered", part[0], part[1], scope, actor, policy, credit)
+        ).toEqual(part[1] - part[0]);
+    }
+    for (const part of [[30000, 30001], [49990, 50010], [69999, 70003]]) {
+        try {
+            copied(autocommit, current, "ordered", part[0], part[1], scope, actor, policy, credit);
+            expect(false).toBe(true);
+        } catch (error) { expect(error.message.startsWith("duplicate key value")).toBe(true); }
+    }
+    expect(first(autocommit, current, count("ordered"), actor, policy, credit)[0].show()).toBe("70000");
+    // A key of two columns: a run's rows are compared part by part (Table.partOrder), integers by value.
+    first(
+        autocommit,
+        current,
+        "CREATE TABLE pairs(a BIGINT, b BIGINT, c TEXT, PRIMARY KEY (a, b))",
+        actor,
+        policy,
+        credit
+    );
+    for (const part of [[20000, 40000], [0, 20000], [40000, 60000]]) {
+        first(
+            autocommit,
+            current,
+            `INSERT INTO pairs SELECT x / 4 + 5000, x % 4, 'p' || x FROM generate_series(${part[0]}, ${part[1]-1}) x`,
+            actor,
+            policy,
+            credit
+        );
+    }
+    for (
+        const sql of [
+            "INSERT INTO pairs SELECT x / 4 + 5000, x % 4, 'q' FROM generate_series(30000, 39999) x",
+            "INSERT INTO pairs VALUES (12000, 3, 'r')",
+            "INSERT INTO pairs VALUES (5000, 0, 'r')",
+            "INSERT INTO pairs VALUES (19999, 3, 'r')"
+        ]
+    ) {
+        try {
+            first(autocommit, current, sql, actor, policy, credit);
+            expect(false).toBe(true);
+        } catch (error) { expect(error.message.startsWith("duplicate key value")).toBe(true); }
+    }
+    first(
+        autocommit,
+        current,
+        "INSERT INTO pairs VALUES (12000, 4, 'r'), (4999, 3, 'r'), (20000, 0, 'r')",
+        actor,
+        policy,
+        credit
+    );
+    expect(first(autocommit, current, count("pairs"), actor, policy, credit)[0].show()).toBe("60003");
+    for (const x of [0, 1, 19999, 20000, 28003, 39999, 40000, 59999]) {
+        expect(first(
+            autocommit,
+            current,
+            `SELECT c FROM pairs WHERE a = ${x/4+5000} AND b = ${x%4}`,
+            actor,
+            policy,
+            credit
+        )[
+            0
+        ].show()).toEqual(`p${x}`);
+    }
+    expect(first(
+        autocommit, current, "SELECT c FROM pairs WHERE a = 12000 AND b = 4", actor, policy, credit
+    )[
+        0
+    ].show()).toBe("r");
+    // A COPY that commits while a checkpoint is computed: its runs are stored after the plan, so that manifest lacks them; the
+    // checkpoints after it keep their files (a production loss, 2026-10-16).
+    first(autocommit, current, "CREATE TABLE during(a BIGINT, b TEXT)", actor, policy, credit);
+    const plan = current.planCheckpoint();
+    expect(copied(autocommit, current, "during", 1, 70001, scope, actor, policy, credit)).toBe(70000);
+    current.finishCheckpoint(runCheckpoint(plan));
+    current.checkpointWithContext(actor);
+    current.checkpointWithContext(actor);
+    for (const t of current.tables) {
+        for (const s of t.segments) { current.dir.readFile(segmentName(s.id)); }
+    }
+    let context = ResourceContext.scoped(scope); let pin = current.begin();
+    for (const k of range(1, 70002)) {
+        const one = current.getWithContext(pin, "bulk", Value.int(k), actor, 65536);
+        const two = current.getWithContext(
+            pin, "slow", Value.int(k), actor, 65536
+        ); // The keyed tables are sampled: every 97th key and both edges of each load.
+        if (k % 97 === 0 || k <= 10 || (k >= 11990 && k <= 12010) || k >= 69980) {
+            const three = current.getWithContext(pin, "keyed", Value.int(k), actor, 65536);
+            const ordered = current.getWithContext(pin, "ordered", Value.int(k), actor, 65536);
+            expect(ordered !== undefined).toEqual(k <= 70000);
+            if (ordered !== undefined) {
+                let x = ordered;
+                expect(x.values[1].show()).toEqual(`s${k}`);
+                x.closeContext(context);
+            }
+            const four = current.getWithContext(pin, "again", Value.int(k), actor, 65536);
+            expect(three !== undefined).toEqual(k <= 70000);
+            expect(four !== undefined).toEqual(k <= 12000);
+            if (three !== undefined) {
+                let p = three;
+                expect(p.values).toEqual([Value.int(k), Value.text(`k${k}`)]);
+                if (four !== undefined) {
+                    let q = four;
+                    expect(q.values).toEqual(p.values);
+                    q.closeContext(context);
+                }
+                p.closeContext(context);
+            }
+        }
+        expect(one !== undefined).toEqual(k <= 70000);
+        expect(two !== undefined).toEqual(k <= 70000);
+        if (one !== undefined) {
+            let x = one;
+            let y = two!;
+            expect(x.values).toEqual(y.values);
+            x.closeContext(context);
+            y.closeContext(context);
+        }
+    }
+    current.abandon(pin);
+    current.closeWithStorage(actor.pending); current = detached(); actor.close(current); dir.dispose();
+}

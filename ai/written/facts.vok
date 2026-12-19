@@ -1,0 +1,351 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/written/facts: a GPT whose weights are written, never trained. It holds facts (subject, relation -> object) in the
+// output weights of its MLPs, where one write stores one fact, and it follows a chain of relations hop by hop.
+// The network is @vok/ai/nn's GPT: `World.config` and `Facts.params` run in nn.gpt unchanged.
+//
+// The residual stream holds named fields: the position (one-hot), the relation code and the entity code of the token,
+// and the subject, the copy and the answer of the hop at the position. A field's values lie on rows of a Hadamard
+// matrix that are orthogonal to the constant row, so a vector's mean is 0 and a layer norm only divides it by its
+// length. Hop h works at position h + 2, the token of its relation, and nowhere else.
+// Hop 0 is one layer: the attention copies the subject token's code into the subject field. A later hop is two
+// layers. In the first the attention copies the answer of the hop before into the copy field, and the MLP writes
+// each bit of the copy at its full value into the subject field, so the error of one hop does not reach the next.
+// The second is the memory, as hop 0's MLP: a cell is on when two bits of the subject and two bits of the relation
+// have its signs, so each (subject, relation) turns on its own set of cells, and the MLP's output weights map the
+// set to the object's code. All hops hold one copy of the memory.
+import * as TensorCore from "../tensor/core.vok";
+import * as Rows from "../netops/rows.vok";
+import {Tensor} from "../tensor/core.vok";
+import {Key} from "../tensor/random.vok";
+import * as Memory from "./memory.vok";
+import {graph} from "../grad.vok";
+import * as nn from "../nn.vok";
+import {GptConfig} from "../nn.vok";
+
+/** A network of `entities` and `relations` that follows chains of up to `hops` relations. An entity's code has
+ * `code` bits and a relation's `relationCode` bits. */
+export type World = { entities: i64; relations: i64; hops: i64; code: i64; relationCode: i64; };
+/** A question: the object at the end of `relations` from `subject`. */
+export type Query = { subject: i64; relations: Vec<i64>; };
+/** The entity the network names and how sure it is: near 1 for a fact it holds. For a fact it does not hold the
+ * score grows with the share of the cells in use, near its square root. */
+export type Answer = { object: i64; score: f64; };
+/** The network: its GPT parameters (the memory's place empty), the codes, the cells, the memory (cells to the bits
+ * of an object's code) and the object each (subject, relation) holds, -1 for none: what was written, which the
+ * memory's weights do not tell for sure once most cells are in use. */
+export type Facts = {
+    world: World;
+    memory: Memory.Memory;
+    _fixed: Vec<Tensor>;
+    _basis: Tensor;
+    _entities: Vec<f64>;
+    _relations: Vec<f64>;
+    _bits: Vec<i64>;
+    _signs: Vec<f64>;
+    _held: Vec<i64>;
+};
+
+// A cell that is on has the value GAIN: its four bits and its position give +-GAIN each against a bias of -4 GAIN.
+// At -GAIN, the nearest cell that is off, the GELU is 1e-8.
+const GAIN: f64 = 6.0;
+// The length of the copy of an answer against 1 for the other fields: the stream's length, which the layer norm
+// divides by, then hardly moves with the answer's error.
+const COPY: f64 = 0.25;
+// A bit of the copy is written at its full value from 1 / SNAP of it on. EDGE is the scale of the four cells that
+// clamp a bit: a GELU is linear from EDGE on.
+const SNAP: f64 = 4.0;
+const EDGE: f64 = 3.0;
+// The attention's score for the position it reads, over 0 for the others, at the longest vector of the stream.
+const ATTEND: f64 = 30.0;
+const LONGEST: f64 = 5.0;
+// The memory starts from the inverse covariance 1 / RIDGE: a first write leaves RIDGE / |key|^2 of its error.
+const RIDGE: f64 = 1.0;
+
+type Layout = { positions: i64; relation: i64; entity: i64; subject: i64; copy: i64; answer: i64; fields: i64; dim: i64; };
+function layout(s: World): Layout {
+    assert(s.entities > 0 && s.relations > 0 && s.hops > 0 && s.code >= 2 && s.relationCode >= 2);
+    const positions = s.hops + 2;
+    const entity = positions + s.relationCode;
+    const fields = entity + 4 * s.code;
+    let dim: i64 = 2;
+    while (dim <= fields) { dim *= 2; }
+    return {
+        positions: positions, relation: positions, entity: entity, subject: entity + s.code, copy: entity + 2 * s.code,
+        answer: entity + 3 * s.code, fields: fields, dim: dim
+    };
+}
+/** The layer of hop `hop`'s memory. The layer before it, for a hop after the first, copies the answer. */
+function memoryLayer(hop: i64): i64 { return 2 * hop; }
+/** The tokens: 0 starts a question, then the entities, then the relations. */
+export function World.vocab(self: World): i64 { return 1 + self.entities + self.relations; }
+/** The GPT of the world: one head, a layer for the first hop and two for each later one, and the smallest power of
+ * two that holds the fields. */
+export function World.config(self: World): GptConfig {
+    const l = layout(self);
+    return { vocab: self.vocab(), context: l.positions, dim: l.dim, heads: 1, layers: 2 * self.hops - 1, dropout: 0.0 };
+}
+/** The cells of the memory: the MLP's width. */
+export function World.cells(self: World): i64 { return 4 * layout(self).dim; }
+/** The tokens of a question: the start, the subject and its relations. The token after them is the object. */
+export function World.tokens(self: World, q: Query): Vec<i64> {
+    assert(q.subject >= 0 && q.subject < self.entities && q.relations.length >= 1 && q.relations.length <= self.hops);
+    let out: Vec<i64> = [0, 1 + q.subject];
+    for (const r of q.relations) { assert(r >= 0 && r < self.relations); out.push(1 + self.entities + r); }
+    return out;
+}
+/** The token of an entity. */
+export function World.entityToken(self: World, entity: i64): i64 { return 1 + entity; }
+
+type Draw = { words: Vec<u64>; at: i64; };
+function Draw.below(self: mut Draw, n: i64): i64 {
+    const w = self.words[self.at]; self.at += 1;
+    return i64(w % u64(n));
+}
+/** `count` different codes of `bits` values +-1 / sqrt(bits). */
+function codes(k: Key, count: i64, bits: i64): Vec<f64> {
+    assert(bits >= 62 || count <= (1 << bits));
+    let draw: Draw = { words: k.words(4 * count * bits + 64), at: 0 };
+    const unit = 1.0 / sqrt(f64(bits));
+    let out: Vec<f64> = [];
+    let made: i64 = 0;
+    while (made < count) {
+        let code: Vec<f64> = [];
+        for (const b of range(0, bits)) { code.push(draw.below(2) === 0 ? unit : -unit); }
+        let fresh = true;
+        for (const e of range(0, made)) {
+            let same = true;
+            for (const b of range(0, bits)) { if (out[e * bits + b] !== code[b]) { same = false; break; } }
+            if (same) { fresh = false; break; }
+        }
+        if (fresh) { for (const v of code) { out.push(v); } made += 1; }
+        if (draw.at + bits > draw.words.length) { draw = { words: k.split(1)[0].words(4 * count * bits + 64), at: 0 }; }
+    }
+    return out;
+}
+/** Row t is row t + 1 of the Hadamard matrix of `dim` over sqrt(dim): orthonormal rows of mean 0. */
+function basis(fields: i64, dim: i64): Tensor {
+    const unit = 1.0 / sqrt(f64(dim));
+    let v: Vec<f64> = new Array(fields * dim).fill(0.0);
+    for (const t of range(0, fields)) {
+        for (const c of range(0, dim)) { v[t * dim + c] = u64((t + 1) & c).countOnes() % 2 === 0 ? unit : -unit; }
+    }
+    return TensorCore.tensor([fields, dim], v);
+}
+/** A matrix given in fields (rows) as the GPT reads it from the stream: [dim, cols]. */
+function fromStream(basis: Tensor, fields: i64, cols: i64, v: Vec<f64>): Tensor {
+    return TensorCore.matmulT(basis, true, TensorCore.tensor([fields, cols], v), false);
+}
+/** A matrix given in fields (columns) as the GPT adds it to the stream: [rows, dim]. */
+function toStream(basis: Tensor, rows: i64, fields: i64, v: Vec<f64>): Tensor {
+    return TensorCore.tensor([rows, fields], v).matmul(basis);
+}
+
+/** A network of `world` that holds no fact, its codes and cells drawn from `k`. */
+export function facts(k: Key, world: World): Facts {
+    const l = layout(world);
+    const d = l.dim; const f = l.fields; const cells = 4 * d;
+    const m = world.code; const mr = world.relationCode;
+    const keys = k.split(3);
+    const entities = codes(keys[0], world.entities, m);
+    const relations = codes(keys[1], world.relations, mr);
+    const q = basis(f, d);
+    // A cell reads two different bits of the subject and two of the relation, each with a sign.
+    let draw: Draw = { words: keys[2].words(8 * cells), at: 0 };
+    let bits: Vec<i64> = []; let signs: Vec<f64> = [];
+    for (const c of range(0, cells)) {
+        const s1 = draw.below(m); const s2 = (s1 + 1 + draw.below(m - 1)) % m;
+        const r1 = draw.below(mr); const r2 = (r1 + 1 + draw.below(mr - 1)) % mr;
+        bits.push(s1); bits.push(s2); bits.push(r1); bits.push(r2);
+        for (const i of range(0, 4)) { signs.push(draw.below(2) === 0 ? 1.0 : -1.0); }
+    }
+    const vocab = world.vocab();
+    let token: Vec<f64> = new Array(vocab * f).fill(0.0);
+    for (const e of range(0, world.entities)) {
+        for (const b of range(0, m)) { token[(1 + e) * f + l.entity + b] = entities[e * m + b]; }
+    }
+    for (const r of range(0, world.relations)) {
+        for (const b of range(0, mr)) { token[(1 + world.entities + r) * f + l.relation + b] = relations[r * mr + b]; }
+    }
+    let position: Vec<f64> = new Array(l.positions * f).fill(0.0);
+    for (const i of range(0, l.positions)) { position[i * f + i] = 1.0; }
+    let params: Vec<Tensor> = [toStream(q, vocab, f, token), toStream(q, l.positions, f, position)];
+    const look = sqrt(ATTEND * LONGEST / sqrt(f64(d)));
+    for (const layer of range(0, 2 * world.hops - 1)) {
+        const hop = (layer + 1) / 2;
+        const at = hop + 2;
+        const copies = layer % 2 === 1;
+        params.push(TensorCore.ones([d])); params.push(TensorCore.zeros([d]));
+        let qkv: Vec<f64> = new Array(f * 3 * d).fill(0.0);
+        let proj: Vec<f64> = new Array(d * f).fill(0.0);
+        if (layer === 0 || copies) {
+            // Query: the position before at the hop's position, the start (which holds no code) at the others.
+            // Key: the position. Value: the subject token's code, or the answer of the hop before.
+            for (const i of range(0, l.positions)) {
+                qkv[i * 3 * d + (i === at ? i - 1 : 0)] = look;
+                qkv[i * 3 * d + d + i] = look;
+            }
+            const source = copies ? l.answer : l.entity;
+            for (const b of range(0, m)) { qkv[(source + b) * 3 * d + 2 * d + b] = 1.0; }
+            // The norm before the attention divided the source by the length of its vector: the code and the
+            // position of the subject token, or the relation, the position, the subject and the answer of a hop,
+            // and its copy after the first.
+            const length = !copies ? sqrt(2.0) : (hop === 1 ? 2.0 : sqrt(4.0 + COPY * COPY));
+            const target = copies ? l.copy : l.subject;
+            for (const b of range(0, m)) { proj[b * f + target + b] = (copies ? COPY : 1.0) * length / sqrt(f64(d)); }
+        }
+        params.push(fromStream(q, f, 3 * d, qkv)); params.push(TensorCore.zeros([3 * d]));
+        params.push(toStream(q, d, f, proj)); params.push(TensorCore.zeros([d]));
+        params.push(TensorCore.ones([d])); params.push(TensorCore.zeros([d]));
+        let cell: Vec<f64> = new Array(f * cells).fill(0.0);
+        let bias: Vec<f64> = new Array(cells).fill(0.0);
+        let out: Vec<f64> = [];
+        if (copies) {
+            // At the hop's position the stream is the relation, the position and the copy. Bit b's four cells give
+            // clamp(y, -1, 1) = gelu(y) - gelu(y - 1) - gelu(-y) + gelu(-y - 1) at the scale EDGE, where y is SNAP
+            // at the bit's full value. Away from the hop's position all four are off.
+            const unit = sqrt((2.0 + COPY * COPY) / f64(d));
+            out = new Array(cells * f).fill(0.0);
+            for (const b of range(0, m)) {
+                for (const i of range(0, 4)) {
+                    const c = 4 * b + i;
+                    cell[(l.copy + b) * cells + c] = (i < 2 ? 1.0 : -1.0) * EDGE * SNAP * sqrt(f64(m)) * unit / COPY;
+                    cell[at * cells + c] = 2.0 * GAIN * unit;
+                    bias[c] = -2.0 * GAIN - (i % 2 === 1 ? EDGE : 0.0);
+                    out[c * f + l.subject + b] = (i === 0 || i === 3 ? 1.0 : -1.0) / (EDGE * sqrt(f64(m)));
+                }
+            }
+        } else {
+            // At the hop's position the stream is the relation, the position and the subject, and the copy after
+            // the first hop.
+            const unit = sqrt((hop === 0 ? 3.0 : 3.0 + COPY * COPY) / f64(d));
+            for (const c of range(0, cells)) {
+                cell[(l.subject + bits[4 * c]) * cells + c] = signs[4 * c] * GAIN * sqrt(f64(m)) * unit;
+                cell[(l.subject + bits[4 * c + 1]) * cells + c] = signs[4 * c + 1] * GAIN * sqrt(f64(m)) * unit;
+                cell[(l.relation + bits[4 * c + 2]) * cells + c] = signs[4 * c + 2] * GAIN * sqrt(f64(mr)) * unit;
+                cell[(l.relation + bits[4 * c + 3]) * cells + c] = signs[4 * c + 3] * GAIN * sqrt(f64(mr)) * unit;
+                cell[at * cells + c] = GAIN * unit;
+                bias[c] = -4.0 * GAIN;
+            }
+        }
+        params.push(fromStream(q, f, cells, cell)); params.push(TensorCore.tensor([cells], bias));
+        params.push(copies ? toStream(q, cells, f, out) : TensorCore.zeros([cells, d])); params.push(TensorCore.zeros([d]));
+    }
+    params.push(TensorCore.ones([d])); params.push(TensorCore.zeros([d]));
+    let head: Vec<f64> = new Array(f * vocab).fill(0.0);
+    for (const e of range(0, world.entities)) {
+        for (const b of range(0, m)) { head[(l.answer + b) * vocab + 1 + e] = entities[e * m + b]; }
+    }
+    params.push(fromStream(q, f, vocab, head));
+    return {
+        world: world, memory: Memory.memory(TensorCore.zeros([cells, m]), RIDGE), _fixed: params, _basis: q,
+        _entities: entities, _relations: relations, _bits: bits, _signs: signs,
+        _held: new Array(world.entities * world.relations).fill(-1)
+    };
+}
+
+/** The cells that are on for the subject and the relation: the fact's key. */
+export function Facts.key(self: Facts, subject: i64, relation: i64): Vec<i64> {
+    const m = self.world.code; const mr = self.world.relationCode;
+    let out: Vec<i64> = [];
+    for (const c of range(0, self._bits.length / 4)) {
+        const on = self._entities[subject * m + self._bits[4 * c]] * self._signs[4 * c] > 0.0
+            && self._entities[subject * m + self._bits[4 * c + 1]] * self._signs[4 * c + 1] > 0.0
+            && self._relations[relation * mr + self._bits[4 * c + 2]] * self._signs[4 * c + 2] > 0.0
+            && self._relations[relation * mr + self._bits[4 * c + 3]] * self._signs[4 * c + 3] > 0.0;
+        if (on) { out.push(c); }
+    }
+    return out;
+}
+/** The facts written and not replaced. */
+export function Facts.writes(self: Facts): i64 { return self.memory.writes; }
+/** The memory's key of the pair: each cell that is on gives GAIN. */
+function Facts.keyOf(self: Facts, subject: i64, relation: i64): Vec<f64> {
+    let key: Vec<f64> = new Array(self.memory.keys).fill(0.0);
+    for (const c of self.key(subject, relation)) { key[c] = GAIN; }
+    return key;
+}
+/** Whether a fact of (subject, relation) was written. */
+export function Facts.holds(self: Facts, subject: i64, relation: i64): bool { return self._held[subject * self.world.relations + relation] >= 0; }
+/** Writes the fact (subject, relation -> object) into the memory. A fact the pair holds is forgotten first, so the
+ * new one replaces it. */
+export function Facts.learn(self: mut Facts, subject: i64, relation: i64, object: i64): void {
+    const s = self.world; const m = s.code;
+    assert(subject >= 0 && subject < s.entities && relation >= 0 && relation < s.relations && object >= 0 && object < s.entities);
+    const pair = subject * s.relations + relation;
+    const old = self._held[pair];
+    if (old === object) { return; }
+    const key = self.keyOf(subject, relation);
+    if (old >= 0) { self.memory.forget(key, self._entities.slice(old * m, (old + 1) * m)); }
+    self.memory.write(key, self._entities.slice(object * m, (object + 1) * m));
+    self._held[pair] = object;
+}
+/** The GPT's parameters with the memory in every hop's MLP, in nn.gpt's order. */
+export function Facts.params(self: Facts): Vec<Tensor> {
+    const l = layout(self.world);
+    const m = self.world.code;
+    const memory = self.memory.tensor().matmul(self._basis.slice(0, l.answer, l.answer + m));
+    let out = self._fixed;
+    for (const h of range(0, self.world.hops)) { out[2 + 12 * memoryLayer(h) + 10] = memory; }
+    return out;
+}
+/** The logits [rows, vocab] after the last token of each row of `ids` (`rows` rows of `t` tokens). */
+export function lastLogits(c: GptConfig, params: Vec<Tensor>, ids: Vec<i64>, rows: i64, t: i64): Tensor {
+    let g = graph();
+    const p = nn.inputs(g, params);
+    const logits = nn.gpt(g, c, p, ids, rows, t, undefined);
+    return g.value(logits).host().reshape([rows, t, c.vocab]).slice(1, t - 1, t).reshape([rows, c.vocab]);
+}
+/** The answers of the network to `queries`, which all have as many relations. */
+export function Facts.ask(self: Facts, queries: Vec<Query>): Vec<Answer> {
+    if (queries.length === 0) { return []; }
+    const c = self.world.config();
+    const t = 1 + 1 + queries[0].relations.length;
+    let ids: Vec<i64> = [];
+    for (const q of queries) { assert(q.relations.length + 2 === t); for (const id of self.world.tokens(q)) { ids.push(id); } }
+    const logits = lastLogits(c, self.params(), ids, queries.length, t).values();
+    // A held fact's logit is sqrt(dim) over the stream's length after the last norm: the relation, the position,
+    // the subject and an answer of length 1, and the copy after the first hop.
+    const unit = (t === 3 ? 2.0 : sqrt(4.0 + COPY * COPY)) / sqrt(f64(c.dim));
+    let out: Vec<Answer> = [];
+    for (const r of range(0, queries.length)) {
+        let best: i64 = 0;
+        for (const e of range(1, self.world.entities)) {
+            if (logits[r * c.vocab + 1 + e] > logits[r * c.vocab + 1 + best]) { best = e; }
+        }
+        out.push({ object: best, score: f64(logits[r * c.vocab + 1 + best]) * unit });
+    }
+    return out;
+}
+/** Learns what `queries` need: follows each one hop by hop, asks `teacher` for the object of every fact it does not
+ * hold, and writes it; a teacher that has no object gives -1, and the question ends there. The count of facts
+ * asked for. */
+export function Facts.study(self: mut Facts, queries: Vec<Query>, teacher: (subject: i64, relation: i64) => i64): i64 {
+    const relations = self.world.relations;
+    let at: Vec<i64> = [];
+    let depth: i64 = 0;
+    for (const q of queries) { at.push(q.subject); depth = Math.max(depth, q.relations.length); }
+    // The facts written in this call: a fact that two questions share is asked for once.
+    let told: Vec<i64> = new Array(self.world.entities * relations).fill(-1);
+    let asked: i64 = 0;
+    for (const hop of range(0, depth)) {
+        let rows: Vec<i64> = []; let one: Vec<Query> = [];
+        for (const i of range(0, queries.length)) {
+            if (at[i] >= 0 && hop < queries[i].relations.length) { rows.push(i); one.push({ subject: at[i], relations: [queries[i].relations[hop]] }); }
+        }
+        const answers = self.ask(one);
+        for (const j of range(0, rows.length)) {
+            const pair = one[j].subject * relations + one[j].relations[0];
+            if (!self.holds(one[j].subject, one[j].relations[0])) {
+                const object = teacher(one[j].subject, one[j].relations[0]);
+                asked += 1;
+                if (object < 0) { at[rows[j]] = -1; continue; }
+                self.learn(one[j].subject, one[j].relations[0], object);
+                told[pair] = object;
+            }
+            at[rows[j]] = told[pair] >= 0 ? told[pair] : answers[j].object;
+        }
+    }
+    return asked;
+}

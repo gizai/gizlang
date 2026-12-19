@@ -1,0 +1,1180 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Tables: a list of immutable segments and one delta of recent row versions, with each version's
+// [begin, end) commit timestamps; one primary B+tree (`primary`) from key to its newest version; and the
+// secondary indexes. A version is visible to snapshot s when begin <= s < end. Writing a key ends its
+// current version and appends the new one to the delta, with the location of the version it replaced
+// (its `prev`): an older snapshot walks that chain back from the newest version, as an undo chain. Deleting
+// only ends the current version.
+//
+// The primary tree holds every key whose newest version is in the delta or in a segment that is not a
+// key run. A key run (KeyRun: a load's segment, its keys in order) is a leaf of its own key range: its
+// keys are in no tree entry, and a lookup that the tree misses halves the runs (Table.runLocate).
+// Segment files never change: their `end` timestamps live here (and in the manifest). Flush
+// turns the delta into a segment; compaction merges segments and drops versions no snapshot can
+// see.
+//
+// Every table has a primary key (the SQL layer gives a table declared without one a hidden
+// rowid), so a row is always named by its key. The tree orders keys by treeKeyFor, which is equal exactly when the
+// values are.
+//
+// A location is (segment id << 32) | row, segment id 0 being the delta. Rows of a segment
+// written before a column was added read that column's `fill`.
+//
+// The delta and each segment's ends are kept in pages of PAGE rows: when an engine is shared
+// with other threads' readers (db/server/server.vok), a write copies the page it changes, not every
+// row before it.
+import {sort} from "vok/collections";
+import {
+    Value,
+    Type,
+    Schema,
+    IndexDef,
+    compareValues,
+    orderValues,
+    encodeTuple,
+    encodeTupleBounded,
+    keyValue,
+    keyOfRow
+} from "@vok/model/value";
+import {
+    Column,
+    Builder,
+    builder,
+    sortedConcat,
+    sortedText,
+    decimalAt,
+    scaleAt,
+    orderParallel
+} from "@vok/model/core/column";
+import {Segment, build, buildIndexed, textOf, roomFor} from "./segment.vok";
+import {TextIndex, PostingsBuilder, emptyIndex, merged, sortedBuilder} from "@vok/model/core/inverted";
+import {tokens} from "@vok/model/core/analyzer";
+import {ResourceLease, RESOURCE_MEMORY, Disk} from "@vok/storage/disk";
+import {IoError, osError} from "vok/system";
+import * as Task from "vok/task";
+import {Shards} from "./shards.vok";
+import {Ordered, OrderedImage, orderedOfImage, Pos} from "@vok/storage/ordered";
+import {orderI64, orderBytes} from "@vok/storage/codec";
+import {TableStats} from "./stats.vok";
+import {} from "./tableread.vok";
+import {} from "./tableruns.vok";
+import {} from "./tablewrite.vok";
+import {} from "./tableparts.vok";
+import {} from "./tablecompact.vok";
+import {} from "./tablephysical.vok";
+
+export const INF: i64 = 9223372036854775807;
+export const SHIFT: i64 = 4294967296;
+export const PAGE: i64 = 4096;
+/** The delta's rows a page: a write to a page that a published read view shares copies it, and the last page of 4096 rows
+ * (its columns and its begin, end and prev words) was copied at the first SET of each pass of a shard (2026-10-17). */
+export const DELTA_PAGE: i64 = 512;
+
+/** The versions not yet in a segment, PAGE to a page. */
+export type Delta = { pages: Vec<Page>; rows: i64; };
+/** Delta rows `k * PAGE` up to PAGE more: their columns, each version's begin and end, and the location of the version
+ * it replaced (-1 for none). */
+export type Page = {
+    builders: Vec<Builder>;
+    begin: Vec<i64>;
+    end: Vec<i64>;
+    prev: Vec<i64>;
+    /** In a table with a text index, once the page is full: each column and the inverted index of each text-indexed
+     * column, as a segment keeps them, so a search reads them and does not finish the page again at each query. Empty
+     * before, and in other tables. */
+    columns: Vec<Column>;
+    text: Vec<TextIndex>;
+    /** In a table with a text index, before the page is full: the postings of its rows so far, by column (empty for a
+     * column without one). Each row adds its tokens once; a search only finishes them (Part.postings). */
+    postings: Vec<PostingsBuilder>;
+};
+/** A btree index: a B+tree (ordered.vok) with one entry per version holding the indexed values
+ * (stale ones included, so readers filter by visibility), keyed by the values' order-preserving
+ * encoding (`orderValues`) followed by the version's location, so equality on any prefix of the
+ * columns and ranges on the next column are walks of one key range, in the columns' order. `changed`
+ * holds, per prefix of values, the last commit that wrote it, which a transaction that read the
+ * value conflicts with. */
+export type Secondary = { def: IndexDef; tree: Ordered; changed: Shards<bytes, i64>; };
+export function newSecondary(def: IndexDef): Secondary {
+    return { def: def, tree: new Ordered(), changed: new Shards<bytes, i64>() };
+}
+export type Table = {
+    schema: Schema;
+    segments: Vec<Segment>;
+    /** Per segment: empty while no row has ended, else each row's end, in pages. */
+    ends: Vec<Vec<Vec<i64>>>;
+    /** Per segment: its smallest end (INF when none), so most scans skip the end check. */
+    minEnd: Vec<i64>;
+    positions: Map<i64, i64>;
+    delta: Delta;
+    /** Each key's newest version by its canonical encoding (primaryKey), but the keys only a run holds. Its leaf pages
+     * may go to disk past the memory budget (Ordered.evictLeaves). */
+    primary: Ordered;
+    /** Per segment: empty while no row of it replaced an older version, else each row's prev, in pages. */
+    prevs: Vec<Vec<Vec<i64>>>;
+    primaryRevision: i64;
+    secondary: Vec<Secondary>;
+    /** The next integer key an insert without one receives. */
+    nextKey: i64;
+    /** The latest commit that wrote this table: a transaction that scanned it conflicts with it. */
+    lastWrite: i64;
+    /** The optimizer's statistics (db/core/stats.vok), and the rows written or deleted since. */
+    stats: Option<TableStats>;
+    changed: i64;
+    /** Statistics taken off the engine's thread (Table.analyzeAside): set by that thread when they are ready. */
+    analyzing: Option<Task.Cell<Option<Analyzed>>>;
+    /** When the last statistics were taken aside (Task.now, ms): a table rewritten without pause (redis-benchmark SET over
+     * 100k keys) went stale every 10k writes, and its samples took a quarter of the server's CPU (ANALYZE_ASIDE_MS). */
+    analyzedAt: i64;
+    /** The segments a load wrote as key runs (Table.loadRun), oldest first; their positions in `runs` by low key
+     * (runOrder), and the highest key of runOrder's first j + 1 runs (runReach[j]). A lookup halves runOrder and walks back
+     * while a run may reach the key (Table.runLocate): each COPY of SSB's lineorder, a file of keys inside the earlier
+     * files' range, searched every run before, and its time grew by 18 s a file. */
+    runs: Vec<KeyRun>;
+    runOrder: Vec<i64>;
+    runReach: Vec<Value>;
+    /** Whether a column has a text index (searched), kept with the schema: each write asked it (2026-11-01). */
+    textIndexed: bool;
+    /** Entries of a chunked load's runs for its non-unique secondary indexes, not yet in their trees: the group's
+     * commit puts them in at once (Table.settleIndexLoads). A put a row was most of a load into a table with an
+     * index: 4M rows took 22 s on one core, 2.8 s without the index. */
+    indexLoads: Vec<IndexLoad>;
+};
+/** Run entries for secondary index INDEX, in key order, and their prefix keys (Table.indexRow's `changed`) at TS. */
+export type IndexLoad = {index: i64; keys: Vec<bytes>; vals: Vec<i64>; prefixes: Vec<bytes>; ts: i64;};
+/** A segment whose rows' keys ascend strictly (keyOrderOf) from LOW to HIGH, the segment its own key index: its rows
+ * have no tree entry (one each was most of a load and most of its memory), and a lookup that the tree misses searches
+ * it (Table.runLocate). A key the tree holds is newer than any run version of it. */
+export type KeyRun = { id: i64; low: Value; high: Value; };
+
+/** A table as a value with no Ref, for a read view that crosses threads (Engine.readView): the same fields, its
+ * ordered trees as images. It shares the table's pages and builders; making it copies nothing. */
+export type TableImage = {
+    schema: Schema;
+    segments: Vec<Segment>;
+    ends: Vec<Vec<Vec<i64>>>;
+    minEnd: Vec<i64>;
+    positions: Map<i64, i64>;
+    delta: Delta;
+    primary: OrderedImage;
+    prevs: Vec<Vec<Vec<i64>>>;
+    primaryRevision: i64;
+    runs: Vec<KeyRun>;
+    runOrder: Vec<i64>;
+    runReach: Vec<Value>;
+    secondary: Vec<SecondaryImage>;
+    nextKey: i64;
+    lastWrite: i64;
+    stats: Option<TableStats>;
+    changed: i64;
+};
+type SecondaryImage = {def: IndexDef; tree: OrderedImage; changed: Shards<bytes, i64>;};
+/** The table's image, or none when a tree of it is managed or native (never for a database table). */
+export function Table.image(self: Table): Option<TableImage> {
+    if (self.indexLoads.length > 0) { return undefined; }
+    if (self.primary.image() === undefined) { return undefined; } let secondary: Vec<SecondaryImage> = [];
+    for (const index of self.secondary) {
+        const tree2 = index.tree.image();
+        if (tree2 === undefined) {
+            return undefined;
+        } else {
+            secondary.push({def: index.def, tree: tree2, changed: index.changed});
+        }
+    }
+    return {
+        schema: self.schema,
+        segments: self.segments,
+        ends: self.ends,
+        minEnd: self.minEnd,
+        positions: self.positions,
+        delta: self.delta,
+        primary: self.primary.image()!,
+        prevs: self.prevs,
+        primaryRevision: self.primaryRevision,
+        runs: self.runs,
+        runOrder: self.runOrder,
+        runReach: self.runReach,
+        secondary: secondary,
+        nextKey: self.nextKey,
+        lastWrite: self.lastWrite,
+        stats: self.stats,
+        changed: self.changed
+    };
+}
+/** Whether A and B are one segment file in one state: the same id, both cold or both resident, and the same indexes. */
+function sameSegment(a: Segment, b: Segment): bool {
+    if (
+        a.id !== b.id
+            || a.cold.length !== b.cold.length
+            || a.graphs.length !== b.graphs.length
+            || a.text.length !== b.text.length
+            || a.slots !== b.slots
+    ) {
+        return false;
+    }
+    for (const i of range(0, a.graphs.length)) { if (a.graphs[i].rows !== b.graphs[i].rows) { return false; } }
+    for (const i of range(0, a.text.length)) {
+        if (a.text[i].rows !== b.text[i].rows) { return false; }
+    }
+    return true;
+}
+/** SEGMENTS with each cold home on DISK. A cold segment of BEFORE (the last view's, already on DISK) at the same place
+ * is kept, so a view of unchanged segments costs no copy (a forwarding loop adopts one after each commit). Segment ids
+ * are never used again, so the same id is the same file; its indexes are not: a checkpoint gives a segment the graph a
+ * CREATE INDEX asks for under the same id (runCheckpoint rewrites), and a loop that kept the old one scanned every row. */
+function homedOn(before: Vec<Segment>, segments: Vec<Segment>, disk: Disk): Vec<Segment> {
+    let same = before.length === segments.length;
+    for (const i of range(0, segments.length)) {
+        if (!same) { break; }
+        if (!sameSegment(before[i], segments[i])) { same = false; }
+    }
+    if (same) { return before; }
+    let out: Vec<Segment>= [];
+    for (const i of range(0, segments.length)) {
+        const s = segments[i];
+        if (s.cold.length === 0) { out.push(s); continue; }
+        if (i < before.length && before[i].cold.length > 0 && sameSegment(before[i], s)) {
+            out.push(before[i]);
+            continue;
+        }
+        out.push(s.on(disk));
+    }
+    return out;
+}
+/** Whether a part of the table is in a file that a read opens: a cold segment, or a tree's evicted pages. */
+export function Table.onDisk(self: Table): bool {
+    for (const s of self.segments) { if (s.cold.length > 0) { return true; } }
+    if (self.primary.cold.length > 0) { return true; }
+    for (const index of self.secondary) { if (index.tree.cold.length > 0) { return true; } }
+    return false;
+}
+/** The table of IMAGE for the thread that reads it, every file it names read through DISK, that thread's own handle of
+ * the database folder: its cold segments and the evicted pages of its trees. A handle stays in its thread (fault 14 in
+ * another), and an image crosses threads, so this is the one place an image becomes a table. BEFORE: the segments of
+ * the last image this thread read, kept where unchanged (homedOn); [] for none. */
+export function tableOfImage(image: TableImage, disk: Disk, before: Vec<Segment>): Table {
+    let secondary: Vec<Secondary> = [];
+    for (const index of image.secondary) {
+        secondary.push({def: index.def, tree: orderedOfImage(index.tree, disk), changed: index.changed});
+    }
+    return {
+        schema: image.schema,
+        segments: homedOn(before, image.segments, disk),
+        ends: image.ends,
+        minEnd: image.minEnd,
+        positions: image.positions,
+        delta: image.delta,
+        primary: orderedOfImage(image.primary, disk),
+        prevs: image.prevs,
+        primaryRevision: image.primaryRevision,
+        secondary: secondary,
+        nextKey: image.nextKey,
+        lastWrite: image.lastWrite,
+        stats: image.stats,
+        changed: image.changed,
+        analyzing: undefined,
+        analyzedAt: 0,
+        runs: image.runs,
+        runOrder: image.runOrder,
+        runReach: image.runReach,
+        textIndexed: searched(image.schema),
+        indexLoads: []
+    };
+}
+/** A delta with no versions: a builder a column for each page. */
+export function emptyDelta(): Delta { return { pages: [], rows: 0 }; }
+function emptyPage(schema: Schema): Page {
+    let builders: Vec<Builder> = [];
+    for (const c of schema.columns) { builders.push(builder(c.ty)); }
+    return { builders: builders, begin: [], end: [], prev: [], columns: [], text: [], postings: [] };
+}
+/** Actual retained builders and MVCC words in the unpublished delta. */
+export function Delta.retainedBytes(self: Delta): i64 {
+    let size: i64 = 0;
+    for (const page of self.pages) {
+        size += (page.begin.length + page.end.length) * 8;
+        // A finished column, or a page's postings, holds about what its builder holds.
+        const copies = page.columns.length > 0 || page.postings.length > 0 ? 2 : 1;
+        for (const column of page.builders) { size += copies * column.retainedBytes(); }
+    }
+    return size;
+}
+/** Append through the same builder owner used by Table.put, without index or disk mutations. Engine uses this delta to
+ * admit every table before writes. */
+export function Delta.appendRow(
+    self: mut Delta, schema: Schema, row: Vec<Value>, begin: i64, end: i64, prev: i64
+): void {
+    if (self.rows % DELTA_PAGE === 0) { self.pages.push(emptyPage(schema)); }
+    const last = self.pages.length - 1;
+    for (const c of range(0, row.length)) { self.pages[last].builders[c].add(row[c]); }
+    self.pages[last].begin.push(begin);
+    self.pages[last].end.push(end);
+    self.pages[last].prev.push(prev);
+    self.rows += 1;
+    if (!searched(schema)) { return; }
+    // A searched table's page adds each row's tokens to its postings once: a search tokenized the page's rows again at
+    // each query (90% of a search of 20,000 delta rows), and now copies only its terms' postings (PostingsBuilder.only).
+    // A column indexed after its page began has postings shorter than the page: a search indexes that page itself.
+    const at = self.pages[last].begin.length - 1;
+    if (at === 0) { for (const c of range(0, row.length)) { self.pages[last].postings.push(sortedBuilder()); } }
+    for (const c of range(0, self.pages[last].postings.length)) {
+        if (!schema.indexedBy(c, "text") || self.pages[last].postings[c].lengths.length !== at) { continue; }
+        let words: Vec<string> = []; let present = false;
+        const matched = row[c];
+        switch (matched.kind) {
+            case "text": { const t = matched.v; words = tokens(t); present = true; break; }
+            case "null": { break; }
+            case "int": { break; }
+            case "float": { break; }
+            case "boolean": { break; }
+            case "temporal": { break; }
+            case "blob": { break; } case "vector": { break; } case "decimal": { break; }
+        }
+        self.pages[last].postings[c].add(at, words, present);
+    }
+    // A full page is finished once: a search reads its columns and postings, where it finished every page again at
+    // each query.
+    if (self.rows % DELTA_PAGE === 0) {
+        let columns: Vec<Column> = []; let text: Vec<TextIndex> = [];
+        for (const c of range(0, row.length)) {
+            const column = self.pages[last].builders[c].finish(false);
+            if (!schema.indexedBy(c, "text")) { text.push(emptyIndex()); }
+            else if (
+                c < self.pages[last].postings.length && self.pages[last].postings[c].lengths.length === DELTA_PAGE
+            ) {
+                text.push(self.pages[last].postings[c].finish(DELTA_PAGE));
+            }
+            else { text.push(textOf(column, schema, c)); }
+            columns.push(column);
+        }
+        self.pages[last].columns = columns; self.pages[last].text = text; self.pages[last].postings = [];
+    }
+}
+/** Whether a column of SCHEMA has a text index (Schema.indexedBy): a walk of the indexes, where asking each column walked
+ * them once a column (half of a KV SET's write in place, 2026-11-01). */
+export function searched(schema: Schema): bool {
+    for (const x of schema.indexes) {
+        if (
+            x.method === "text" && x.columns.length === 1 && x.columns[0] >= 0 && x.columns[0] < schema.columns.length
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+/** `values` in pages. */
+export function paged(values: Vec<i64>): Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = [];
+    let at: i64 = 0;
+    while (at < values.length) {
+        let e = at + PAGE;
+        if (e > values.length) { e = values.length; }
+        out.push(values.slice(at, e));
+        at = e;
+    }
+    return out;
+}
+export function newTable(schema: Schema): Table {
+    let t: Table = { schema: schema, segments: [], ends: [], minEnd: [], positions: new Map<i64, i64>(), delta: emptyDelta(),
+        primary: new Ordered(),
+        prevs: [],
+        primaryRevision: 1,
+        secondary: [],
+        nextKey: 1,
+        lastWrite: 0,
+        stats: undefined,
+        changed: 0,
+        analyzing: undefined,
+        analyzedAt: 0,
+        runs: [],
+        runOrder: [],
+        runReach: [],
+        textIndexed: searched(schema),
+        indexLoads: [] };
+    for (const x of schema.indexes) { if (x.method === "btree") { t.secondary.push(new Secondary(x)); } }
+    return t;
+}
+
+// ---- keys ---------------------------------------------------------------------------------
+
+/** The key of a row as the key index holds it: the integer itself for one integer column. */
+export function Table.keyOf(self: Table, row: Vec<Value>): Value { return keyOfRow(self.schema, row); }
+
+// ---- locations ----------------------------------------------------------------------------
+
+export function segmentOf(loc: i64): i64 { return loc / SHIFT; }
+export function rowOf(loc: i64): i64 { return loc % SHIFT; }
+export function position(self: Table, loc: i64): i64 { return self.positions.get(segmentOf(loc))!; }
+
+export function Table.beginAt(self: Table, loc: i64): i64 {
+    if (segmentOf(loc) === 0) { const r = rowOf(loc); return self.delta.pages[r / DELTA_PAGE].begin[r % DELTA_PAGE]; }
+    return self.segments[position(self, loc)].beginAt(rowOf(loc));
+}
+export function Table.endAt(self: Table, loc: i64): i64 {
+    if (segmentOf(loc) === 0) { const r = rowOf(loc); return self.delta.pages[r / DELTA_PAGE].end[r % DELTA_PAGE]; }
+    return self.segmentEnd(position(self, loc), rowOf(loc));
+}
+/** The end of row `r` of the segment at position `p`. */
+export function Table.segmentEnd(self: Table, p: i64, r: i64): i64 {
+    if (self.ends[p].length === 0) { return INF; }
+    return self.ends[p][r / PAGE][r % PAGE];
+}
+export function Table.setEnd(self: mut Table, loc: i64, ts: i64): void {
+    const r = rowOf(loc);
+    if (segmentOf(loc) === 0) { self.delta.pages[r / DELTA_PAGE].end[r % DELTA_PAGE] = ts; return; }
+    const p = position(self, loc);
+    if (self.ends[p].length === 0) { self.ends[p] = paged(new Array(self.segments[p].rows).fill(INF)); }
+    self.ends[p][r / PAGE][r % PAGE] = ts;
+    if (ts < self.minEnd[p]) { self.minEnd[p] = ts; }
+}
+/** The location of the version that the version at `loc` replaced, or -1. */
+export function Table.prevAt(self: Table, loc: i64): i64 {
+    const r = rowOf(loc);
+    if (segmentOf(loc) === 0) { return self.delta.pages[r / DELTA_PAGE].prev[r % DELTA_PAGE]; }
+    const p = position(self, loc);
+    if (self.prevs[p].length === 0) { return -1; }
+    return self.prevs[p][r / PAGE][r % PAGE];
+}
+export function Table.setPrev(self: mut Table, loc: i64, prev: i64): void {
+    const r = rowOf(loc);
+    if (segmentOf(loc) === 0) { self.delta.pages[r / DELTA_PAGE].prev[r % DELTA_PAGE] = prev; return; }
+    const p = position(self, loc);
+    if (self.prevs[p].length === 0) {
+        if (prev < 0) { return; }
+        self.prevs[p] = paged(new Array(self.segments[p].rows).fill(-1));
+    }
+    self.prevs[p][r / PAGE][r % PAGE] = prev;
+}
+export function Table.visible(self: Table, loc: i64, snapshot: i64): bool {
+    // The row's segment is looked up once for both bounds (each lookup is a hash probe of positions).
+    const r = rowOf(loc);
+    if (segmentOf(loc) === 0) {
+        return self.delta.pages[r / DELTA_PAGE].begin[r % DELTA_PAGE] <= snapshot
+            && snapshot < self.delta.pages[r / DELTA_PAGE].end[r % DELTA_PAGE];
+    }
+    const p = position(self, loc);
+    return self.segments[p].beginAt(r) <= snapshot && snapshot < self.segmentEnd(p, r);
+}
+/** The values of the version at `loc`. */
+export function Table.rowAt(self: Table, loc: i64): Vec<Value> {
+    if (segmentOf(loc) === 0) {
+        let out: Vec<Value> = []; const row = rowOf(loc);
+        for (const i of range(0, self.schema.columns.length)) { out.push(self.deltaValue(row, i)); }
+        return out;
+    }
+    let all: Vec<i64> = []; for (const i of range(0, self.schema.columns.length)) { all.push(i); }
+    return self.valuesAt(loc, all);
+}
+/** Column C of delta row R. */
+export function Table.deltaValue(self: Table, r: i64, c: i64): Value {
+    return builderValue(self.delta.pages[r / DELTA_PAGE].builders[c], r % DELTA_PAGE);
+}
+export function builderValue(b: Builder, row: i64): Value {
+    if (b.hasNull && b.nulls[row] === 1u) { return { kind: "null" }; }
+    const matched = b.ty;
+    switch (matched.kind) {
+        case "int": { return { kind: "int", v: b.ints[row] }; }
+        case "boolean": { return { kind: "boolean", v: b.ints[row] !== 0 }; }
+        case "blob": { return { kind: "blob", v: b.blobValues.slice(b.blobOffsets[row], b.blobOffsets[row + 1]) }; }
+        case "temporal": { const u = matched.unit; return { kind: "temporal", v: b.ints[row], unit: u }; }
+        case "float": { return { kind: "float", v: b.floats[row] }; }
+        case "text": { return { kind: "text", v: b.dict[i64(b.codes[row])] }; }
+        case "vector": {
+            const dim = matched.dim;
+            let v: Vec<f32> = [];
+            for (const i of range(row * dim, row * dim + dim)) { v.push(b.vectors[i]); }
+            return { kind: "vector", v };
+        }
+        case "decimal": {
+            const scale = matched.scale;
+            let s = scale;
+            if (scale < 0) { s = scaleAt(b.scales, b.ints.length, row); }
+            return decimalAt(b.ints, b.highs, row, s);
+        }
+    }
+}
+
+// ---- reads ----------------------------------------------------------------------------------
+
+/** KEY as the primary tree orders it. */
+export function primaryKey(key: Value): bytes { return storedVersionPrefix(key, INF); }
+/** The bytes that order the key values KEY of a table of SCHEMA as its primary tree orders keys (treeKeyFor). */
+export function orderedKeyOf(schema: Schema, key: Vec<Value>): bytes { return treeKeyFor(schema, keyValue(key), INF); }
+/** KEY as the primary tree of a table of SCHEMA orders it: a key of one column by its canonical encoding
+ * (storedVersionPrefix), a key of several by its tuple with each integer part as 8 order bytes (orderedTuple), so the
+ * tree holds an integer column in value order and a prefix walk seeks its bound (Table.prefixKeys). */
+export function treeKeyFor(schema: Schema, key: Value, maxBytes: i64): bytes throws IoError {
+    if (schema.keys.length < 2) { return storedVersionPrefix(key, maxBytes); }
+    const out = orderedTuple(tupleBytes(key));
+    if (out.length > maxBytes) { throw osError(RESOURCE_MEMORY); }
+    return out;
+}
+/** The tuple T (encodeTuple) with each integer part as its tag and 8 order bytes (orderI64), each other part as it is:
+ * integers order as numbers, after the parts of other numbers, and the parts of a prefix start each key's. */
+export function orderedTuple(t: bytes): bytes {
+    let out = b""; let i: i64 = 0;
+    while (i < t.length) {
+        if (t[i] === 105u) {
+            let e = i + 1; let negative = false; if (e < t.length && t[e] === 45u) { negative = true; e += 1; }
+            let n: i64 = 0; while (e < t.length && t[e] !== 1u) { n = n * 10 - (i64(t[e]) - 48); e += 1; }
+            out.push(105u); orderI64(out, negative ? n : -n); i = e + 1;
+            continue;
+        }
+        // A part ends at its first end byte that no escape byte precedes.
+        while (i < t.length) {
+            const b = t[i]; out.push(b); i += 1;
+            if (b === 2u && i < t.length) { out.push(t[i]); i += 1; } else if (b === 1u) { break; }
+        }
+    }
+    return out;
+}
+/** Keys of a prefix walk in key order and, for each, its columns at the walk's snapshot (none: no version it sees). */
+export type KeyedRows = {keys: Vec<Vec<Value>>; rows: Vec<Option<Vec<Value>>>;};
+/** A condition of a walk: its column AT (an index of its columns) equals VALUE, both numbers (compareValues). */
+export type ColumnEq = {at: i64; value: Value;};
+/** KEYS (each its key column values) in key order (keyOrderOf), each once: each key encoded once, and a pass when they
+ * ascend already, as the keys of one tree do. */
+export function sortedKeys(schema: Schema, keys: Vec<Vec<Value>>): Vec<Vec<Value>> {
+    let tuples: Vec<bytes> = []; let values: Vec<Value> = [];
+    for (const k of keys) {
+        const v = keyValue(k);
+        values.push(v);
+        if (schema.keys.length > 1) { tuples.push(tupleBytes(v)); }
+    }
+    const held = values; const bytes = tuples;
+    const order = (a: i64, b: i64): i64 => {
+        if (bytes.length > 0) { return tupleOrder(bytes[a], bytes[b]); }
+        return compareValues(held[a], held[b]);
+    };
+    let at: Vec<i64> = []; for (const i of range(0, keys.length)) { at.push(i); }
+    let ascending = true;
+    for (const i of range(1, keys.length)) { if (order(i - 1, i) >= 0) { ascending = false; break; } }
+    if (!ascending) { at.sort((a, b) => { return order(a, b) < 0; }); }
+    let kept: Vec<Vec<Value>> = []; let last: i64 = -1;
+    for (const i of at) { if (last < 0 || order(last, i) !== 0) { kept.push(keys[i]); last = i; } }
+    return kept;
+}
+/** The bytes a value of a merge holds at its peak: read, kept and gathered into the output. The merge was bounded by
+ * its parts' stored bytes, a fraction of that: a merge of 26 runs of 14 columns stopped a server of 6 GB, and the load
+ * beside it (R011). */
+export const MERGE_VALUE_BYTES: i64 = 32;
+/** A merge holds decoded columns, gathered output, version keys and their map. Compressed file bytes alone do not
+ * bound this working set: a cold part counts four times its bytes in the file (text decodes to some times its size,
+ * and the merge holds it decoded and gathered). Counted once, the merges of tables of JSON values of some KB passed the
+ * memory limit. A join of key runs holds one piece of its output, not its parts (joinBytes). */
+export function compactionBytes(parts: Vec<Part>, width: i64): i64 {
+    let bytes: i64 = 0;
+    for (const p of parts) {
+        bytes += p.rows * (width * MERGE_VALUE_BYTES + 320);
+        const s = p.segment;
+        if (s !== undefined) { bytes += (s.cold.length > 0 ? 4 : 1) * s.storedBytes(width); }
+    }
+    return bytes;
+}
+export function keyOrderOf(schema: Schema, a: Value, b: Value): i64 {
+    if (schema.keys.length === 1) { return compareValues(a, b); }
+    return tupleOrder(tupleBytes(a), tupleBytes(b));
+}
+/** KEYS of a table of SCHEMA in key run order (keyOrderOf), as positions, and whether two are equal: a pass when they
+ * ascend already, as a load in key order does, else one sort (a tuple key read as bytes once, not per comparison). */
+export type KeySort = { order: Vec<i64>; duplicate: bool; };
+export function keySort(schema: Schema, keys: Vec<Value>): KeySort {
+    const n = keys.length; let order: Vec<i64> = []; for (const r of range(0, n)) { order.push(r); }
+    // Whether the keys ascend, a part a core, each tuple read as bytes once: the check of a 4M-row load in key order ran on
+    // the load's one thread, reading each tuple twice. A part tells 1 at a pair that descends, 2 at an equal pair. Keys that
+    // never descend keep their order (sorted already) and report an equal pair; others are sorted, then checked again below.
+    const single = schema.keys.length === 1; const given = keys;
+    let cut: i64 = 1; if (n >= KEY_SORT_PARALLEL) { cut = Task.cores(); }
+    const pieces = cut;
+    const found = Task.parallel(pieces, (p: i64): i64 => {
+        let from = n * p / pieces; if (from < 1) { from = 1; }
+        const to = n * (p + 1) / pieces; if (from >= to) { return 0; }
+        let before = b""; if (!single) { before = tupleBytes(given[from - 1]); }
+        let equal = false;
+        for (const r of range(from, to)) {
+            let c: i64 = 0;
+            if (single) { c = compareValues(given[r - 1], given[r]); } else {
+                const next = tupleBytes(given[r]); c = tupleOrder(before, next); before = next;
+            }
+            if (c > 0) { return 1; }
+            if (c === 0) { equal = true; }
+        }
+        return equal ? 2 : 0;
+    });
+    let ascending = true; let duplicate = false;
+    for (const f of found) { if (f === 1) { ascending = false; } if (f === 2) { duplicate = true; } }
+    if (ascending) { return { order: order, duplicate: duplicate }; }
+    duplicate = false;
+    // A sort a core, then merges (orderParallel): a COPY's 65,536-row chunks of ClickBench's five-column key were sorted on
+    // the load's one thread.
+    let parts: i64 = 1; if (n >= KEY_SORT_PARALLEL) { parts = Task.cores(); }
+    if (schema.keys.length === 1) {
+        const held = keys;
+        order = orderParallel(n, parts, (a: i64, b: i64): bool => { return compareValues(held[a], held[b]) < 0; });
+    }
+    else {
+        // Each tuple once as bytes in tupleOrder's order (orderKey), on every core: tupleOrder walked the fields of both tuples
+        // at each comparison, a fifth of a keyed load.
+        const held = keys; const k = parts;
+        let tuples = Task.parallel(k, (p: i64): Vec<bytes> => {
+            let out: Vec<bytes> = [];
+            for (const r of range(n * p / k, n * (p + 1) / k)) { out.push(orderKey(tupleBytes(held[r]))); }
+            return out;
+        });
+        let flat: Vec<bytes> = []; let plain = true;
+        for (const part of tuples) { for (const t of part) { if (t.length === 0) { plain = false; } flat.push(t); } }
+        tuples = [];
+        if (plain) {
+            const ordered = flat;
+            order = orderParallel(n, parts, (a: i64, b: i64): bool => { return ordered[a] < ordered[b]; });
+        } else {
+            let raw: Vec<bytes> = []; for (const key of keys) { raw.push(tupleBytes(key)); }
+            const bytes = raw;
+            order = orderParallel(n, parts, (a: i64, b: i64): bool => { return tupleOrder(bytes[a], bytes[b]) < 0; });
+        }
+    }
+    for (const r of range(1, n)) {
+        if (keyOrderOf(schema, keys[order[r - 1]], keys[order[r]]) === 0) { duplicate = true; break; }
+    }
+    return { order: order, duplicate: duplicate };
+}
+/** The least keys keySort sorts on every core. */
+const KEY_SORT_PARALLEL: i64 = 8192;
+/** Positions 0 to N-1 in the order CMP gives (negative, zero or positive), ties as PostgreSQL's in-memory sort leaves
+ * them: its quicksort (src/include/lib/sort_template.h) step by step, so rows that tie come out in PostgreSQL's order. */
+export function pgOrder<F>(n: i64, cmp: F): Vec<i64> {
+    let a: Vec<i64> = new Array(n).fill(0); for (const i of range(0, n)) { a[i] = i; }
+    pgSortRange(a, 0, n, cmp);
+    return a;
+}
+function pgSortRange<F>(a: mut Vec<i64>, lo0: i64, n0: i64, cmp: F): void {
+    let lo = lo0; let n = n0;
+    while (true) {
+        if (n < 7) {
+            for (const m of range(lo + 1, lo + n)) {
+                let l = m;
+                while (l > lo && cmp(a[l - 1], a[l]) > 0) { pgSwap(a, l, l - 1); l -= 1; }
+            }
+            return;
+        }
+        let presorted = true;
+        for (const m of range(lo + 1, lo + n)) { if (cmp(a[m - 1], a[m]) > 0) { presorted = false; break; } }
+        if (presorted) { return; }
+        let pm = lo + n / 2;
+        if (n > 7) {
+            let pl = lo; let pn = lo + n - 1;
+            if (n > 40) {
+                const d = n / 8;
+                pl = pgMed3(a, pl, pl + d, pl + 2 * d, cmp);
+                pm = pgMed3(a, pm - d, pm, pm + d, cmp);
+                pn = pgMed3(a, pn - 2 * d, pn - d, pn, cmp);
+            }
+            pm = pgMed3(a, pl, pm, pn, cmp);
+        }
+        pgSwap(a, lo, pm);
+        let pa = lo + 1; let pb = pa; let pc = lo + n - 1; let pd = pc;
+        while (true) {
+            while (pb <= pc) {
+                const r = cmp(a[pb], a[lo]);
+                if (r > 0) { break; }
+                if (r === 0) { pgSwap(a, pa, pb); pa += 1; }
+                pb += 1;
+            }
+            while (pb <= pc) {
+                const r = cmp(a[pc], a[lo]);
+                if (r < 0) { break; }
+                if (r === 0) { pgSwap(a, pc, pd); pd -= 1; }
+                pc -= 1;
+            }
+            if (pb > pc) { break; }
+            pgSwap(a, pb, pc); pb += 1; pc -= 1;
+        }
+        const pn = lo + n;
+        let d1 = pa - lo; if (pb - pa < d1) { d1 = pb - pa; }
+        for (const i of range(0, d1)) { pgSwap(a, lo + i, pb - d1 + i); }
+        d1 = pd - pc; if (pn - pd - 1 < d1) { d1 = pn - pd - 1; }
+        for (const i of range(0, d1)) { pgSwap(a, pb + i, pn - d1 + i); }
+        const left = pb - pa; const right = pd - pc;
+        if (left <= right) {
+            if (left > 1) { pgSortRange(a, lo, left, cmp); }
+            if (right <= 1) { return; }
+            lo = pn - right; n = right;
+        } else {
+            if (right > 1) { pgSortRange(a, pn - right, right, cmp); }
+            if (left <= 1) { return; }
+            n = left;
+        }
+    }
+}
+function pgSwap(a: mut Vec<i64>, i: i64, j: i64): void { const t = a[i]; a[i] = a[j]; a[j] = t; }
+function pgMed3<F>(a: Vec<i64>, x: i64, y: i64, z: i64, cmp: F): i64 {
+    if (cmp(a[x], a[y]) < 0) { if (cmp(a[y], a[z]) < 0) { return y; } if (cmp(a[x], a[z]) < 0) { return z; } return x; }
+    if (cmp(a[y], a[z]) > 0) { return y; } if (cmp(a[x], a[z]) < 0) { return x; } return z;
+}
+export function tupleBytes(v: Value): bytes {
+    switch (v.kind) {
+        case "text": { const x = v.v; return utf8(x); }
+        case "blob": { const x = v.v; return x; }
+        case "null": { break; }
+        case "int": { break; }
+        case "float": { break; }
+        case "boolean": { break; }
+        case "vector": { break; }
+        case "decimal": { break; }
+        case "temporal": { break; }
+    }
+    return b"";
+}
+/** Tuple bytes X as bytes whose bytewise order is tupleOrder's: an integer field (i and its decimal text) becomes i and
+ * its eight order bytes (orderI64), another field stays as it is, each with its end byte (1). Empty when a field other
+ * than an integer holds a byte below the end byte, which bytewise order would put after its shorter prefix. */
+function orderKey(x: bytes): bytes {
+    let out: bytes = b""; let i: i64 = 0;
+    while (i < x.length) {
+        let e = i; while (e < x.length && x[e] !== 1u) { e += 1; }
+        if (x[i] === 105u) {
+            let v: i64 = 0; let k = i + 1; const negative = k < e && x[k] === 45u; if (negative) { k += 1; }
+            // Summed below zero when negative, so the least i64 parses too.
+            while (k < e) {
+                const d = i64(x[k] - 48u);
+                if (negative) { v = v * 10 - d; } else { v = v * 10 + d; }
+                k += 1;
+            }
+            out.push(105u); orderI64(out, v);
+        } else {
+            for (const k of range(i, e)) { if (x[k] === 0u) { return b""; } }
+            out += x.slice(i, e);
+        }
+        if (e < x.length) { out.push(1u); }
+        i = e + 1;
+    }
+    return out;
+}
+/** Canonical tuples X and Y (encodeTupleBounded) compared component by component: each ends at byte 1 (escaped
+ * inside text and blobs), and two integer components ("i" then decimal digits) compare by value. */
+export function tupleOrder(x: bytes, y: bytes): i64 {
+    let i: i64 = 0; let j: i64 = 0;
+    while (i < x.length && j < y.length) {
+        let ie = i;
+        while (ie < x.length && x[ie] !== 1u) { ie += 1; }
+        let je = j;
+        while (je < y.length && y[je] !== 1u) { je += 1; }
+        if (x[i] === 105u && y[j] === 105u) {
+            const c = intTextOrder(x, i + 1, ie, y, j + 1, je);
+            if (c !== 0) { return c; }
+        }
+        else {
+            let a = i;
+            let b = j;
+            while (a < ie && b < je) {
+                if (x[a] !== y[b]) { if (x[a] < y[b]) { return -1; } return 1; }
+                a += 1;
+                b += 1;
+            }
+            if (ie - i !== je - j) { if (ie - i < je - j) { return -1; } return 1; }
+        }
+        i = ie + 1; j = je + 1;
+    }
+    if (x.length - i === y.length - j) { return 0; } if (x.length - i < y.length - j) { return -1; } return 1;
+}
+/** A tuple key's parts (tupleOrder's components, each with its end byte), each integer part's value, each text part's
+ * text when it holds no byte an escape could change (`texts`, isText), and which parts are times of microseconds (isTime). */
+export type KeyParts = {
+    parts: Vec<bytes>;
+    ints: Vec<i64>;
+    isInt: Vec<bool>;
+    texts: Vec<string>;
+    isText: Vec<bool>;
+    isTime: Vec<bool>;
+};
+export function keyParts(x: bytes): KeyParts {
+    let out: KeyParts = { parts: [], ints: [], isInt: [], texts: [], isText: [], isTime: [] }; let i: i64 = 0;
+    while (i < x.length) {
+        let e = i; while (e < x.length && x[e] !== 1u) { e += 1; }
+        out.parts.push(x.slice(i, e + 1));
+        let n: i64 = 0;
+        const minus = e > i + 1 && x[i + 1] === 45u;
+        let at = i + 1;
+        if (minus) { at += 1; }
+        const isInt = x[i] === 105u && at < e;
+        if (isInt) { for (const k of range(at, e)) { n = n * 10 - i64(x[k] - 48u); } if (!minus) { n = -n; } }
+        out.ints.push(n); out.isInt.push(isInt);
+        let plain = x[i] === 115u; for (const k of range(i + 1, e)) { if (x[k] <= 3u) { plain = false; } }
+        out.isText.push(plain); out.texts.push(plain ? string(x.slice(i + 1, e)) : "");
+        out.isTime.push(x[i] === 116u && e > i + 1 && x[i + 1] !== 100u);
+        i = e + 1;
+    }
+    return out;
+}
+/** Decimal integer texts X[XS..XE) and Y[YS..YE), each an optional "-" then digits without leading zeros, by value. */
+function intTextOrder(x: bytes, xs: i64, xe: i64, y: bytes, ys: i64, ye: i64): i64 {
+    const xn = xe > xs && x[xs] === 45u; const yn = ye > ys && y[ys] === 45u;
+    if (xn !== yn) { if (xn) { return -1; } return 1; }
+    let c: i64 = 0; const xl = xe - xs; const yl = ye - ys;
+    if (xl !== yl) { if (xl < yl) { c = -1; } else { c = 1; } }
+    else {
+        for (const k of range(0, xl)) {
+            if (x[xs + k] !== y[ys + k]) { if (x[xs + k] < y[ys + k]) { c = -1; } else { c = 1; } break; }
+        }
+    }
+    if (xn) { return -c; } return c;
+}
+/** The lowest and highest key of run segment S (its first and last rows). */
+export function runBounds(schema: Schema, s: Segment): Vec<Value> {
+    const full = s.loaded();
+    return [runKey(schema, full, 0), runKey(schema, full, full.rows - 1)];
+}
+/** The key of row R of segment S. */
+export function runKey(schema: Schema, s: Segment, r: i64): Value {
+    let values: Vec<Value> = [];
+    for (const k of schema.keys) { values.push(s.column(k).value(r, schema.columns[k].ty)); }
+    return keyValue(values);
+}
+/** The key of row R from the key columns KEYS (one per schema key, in order). */
+export function keyOfColumns(schema: Schema, keys: Vec<Column>, r: i64): Value {
+    let values: Vec<Value> = [];
+    for (const i of range(0, keys.length)) { values.push(keys[i].value(r, schema.columns[schema.keys[i]].ty)); }
+    return keyValue(values);
+}
+/** A key range of an index: entries from `from` (inclusive) up to `to` (exclusive; none for the end). */
+export type Span = { from: bytes; to: Option<bytes>; };
+export function span(from: bytes, to: Option<bytes>): Span { return { from: from, to: to }; }
+/** A walk over spans of an index in order (each span from its end down when `desc`), reading
+ * versions visible to `snapshot`. */
+export type Cursor = { index: i64; spans: Vec<Span>; desc: bool; snapshot: i64; at: i64; pos: Pos; started: bool; };
+/** An index answers equality on each prefix of its columns, so (chat, seq) also finds by chat: its
+ * maps hold an entry per prefix, keyed by the prefix length and values. */
+export function entryKey(values: Vec<Value>): bytes { return utf8(`${values.length}#`) + encodeTuple(values); }
+export function prefixKeys(def: IndexDef, row: Vec<Value>): Vec<bytes> {
+    let out: Vec<bytes> = [];
+    let vs: Vec<Value> = [];
+    for (const c of def.columns) { vs.push(row[c]); out.push(entryKey(vs)); }
+    return out;
+}
+/** Entries of an index in walk order, held until their rows are read; `lease` holds their keys. */
+export type StoredIndexRun = {keys: Vec<bytes>; locations: Vec<i64>; lease: ResourceLease;};
+export function indexValues(def: IndexDef, row: Vec<Value>): Vec<Value> {
+    let v: Vec<Value> = [];
+    for (const c of def.columns) { v.push(row[c]); }
+    return v;
+}
+/** The entry of the version at `loc` holding `row` in index `def`; stored writes (Engine) use it too. */
+export function storedSecondaryEntry(def: IndexDef, row: Vec<Value>, loc: i64): bytes {
+    let k = orderValues(indexValues(def, row));
+    orderI64(k, loc);
+    return k;
+}
+/** A sample of a table's rows (Table.sample): each column's sampled values, the rows they stand for, and which sampled
+ * rows were drawn at random (`heads`, the first of each run of adjacent rows; empty: all). */
+export type StatsSample = { columns: Vec<Vec<Value>>; heads: Vec<bool>; rows: i64; drawn: i64; stored: i64; };
+/** The statistics a table took aside (Table.analyzeAside), none when its sample faulted, and the changes it counted. */
+export type Analyzed = { stats: Option<TableStats>; changed: i64; };
+/** A column removal preserves every version location and every surviving index. Only the bounded delta is reshaped;
+ * immutable segments keep their files and share their caches with snapshots of the old schema. */
+export function columnProjection(before: Schema, schema: Schema): Vec<i64> {
+    let keep: Vec<i64> = [];
+    for (const column of schema.columns) {
+        let found: i64 = -1;
+        for (const at of range(0, before.columns.length)) {
+            const old = before.columns[at]; if (old.name === column.name && old.ty === column.ty) { found = at; break; }
+        }
+        if (found < 0 || (keep.length > 0 && found <= keep[keep.length - 1])) { return []; }
+        keep.push(found);
+    }
+    return keep;
+}
+/** One readable piece of a table: a segment, or the delta seen as columns. `columns` holds what is in
+ * memory (none of a cold segment); Part.column reads any column, a cold one from its file alone and one
+ * the segment predates as its fill, so a scan reads only the columns it names. */
+export type Part = {
+    id: i64;
+    /** The segment row (delta row for a delta page) of this part's row 0. */
+    first: i64;
+    rows: i64;
+    columns: Vec<Column>;
+    /** The schema's type and fill of each column. */
+    types: Vec<Type>;
+    fills: Vec<Value>;
+    begin: Vec<i64>;
+    maxBegin: i64;
+    /** Each row's end in pages, or empty when none has ended. */
+    end: Vec<Vec<i64>>;
+    minEnd: i64;
+    segment: Option<Segment>;
+    /** A full delta page's text indexes (Page.text); a segment's are its own. */
+    text: Vec<TextIndex>;
+    /** A delta page's postings before it is full (Page.postings). */
+    postings: Vec<PostingsBuilder>;
+};
+/** The rows of a part visible to `snapshot`: empty with `all` true when every row is. */
+export type Visible = { all: bool; rows: Vec<u32>; };
+/** The versions of DELTA, a delta of SCHEMA, as segment ID (its rows in the delta's order) and the end of each. */
+export type DeltaImage = { segment: Segment; ends: Vec<i64>; };
+/** The ended rows of ENDS (one end a row), in pairs: the row and its end, as a manifest lists them. */
+export function endedOf(ends: Vec<i64>): Vec<i64> {
+    let e: Vec<i64> = [];
+    for (const r of range(0, ends.length)) { if (ends[r] !== INF) { e.push(r); e.push(ends[r]); } }
+    return e;
+}
+/** ROWS of a table of SCHEMA with their KEYS (none: worked out) as key run segment ID at TS (KeyRun): sorted by
+ * key, each column built on a core of its own straight from the rows (PostgreSQL builds a COPY's tuples on one). */
+export type BuiltRun = { segment: Segment; low: Value; high: Value; };
+/** COLUMNS of a table of SCHEMA, their rows in key order, as key run segment ID at TS (runSegment), each text column's
+ * dictionary sorted on a core of its own. A COPY builds its columns as it parses (Conn.bulkChunks). */
+export function columnRun(schema: Schema, columns: Vec<Column>, ts: i64, id: i64, settled: bool): BuiltRun {
+    const n = columns[0].count(); assert(n > 0);
+    const held = columns;
+    const sorted = Task.parallel(held.length, (c: i64): Column => { return sortedDictionary(held[c]); });
+    return {
+        segment: build(id, sorted, new Array(n).fill(ts), schema, settled),
+        low: keyAt(schema, sorted, 0),
+        high: keyAt(schema, sorted, n - 1)
+    };
+}
+/** The key of row R of COLUMNS of a table of SCHEMA, as keyOfRow gives it. */
+export function keyAt(schema: Schema, columns: Vec<Column>, r: i64): Value {
+    let vs: Vec<Value> = [];
+    for (const k of schema.keys) { vs.push(columns[k].value(r, schema.columns[k].ty)); }
+    return keyValue(vs);
+}
+/** Whether PART holds a row that ended after OLDEST: a version that an open snapshot may still read. */
+export function endedPast(part: Part, oldest: i64): bool {
+    for (const page of part.end) { for (const e of page) { if (e !== INF && e > oldest) { return true; } } }
+    return false;
+}
+/** A compaction (`compaction`) or a join of key runs (joinRuns), made from a table's parts without the table so it runs
+ * off the writer (db/core/engine.vok): the segments `pieces` of the kept versions (one for a merge, none when no
+ * version is kept; a join cuts its rows into runs with keys apart), each with its versions' ends then and the
+ * locations they came from; and for every version of the merged segments `replaced`, in order, its
+ * key and its secondary index prefixes, so `install` moves index entries without reading rows.
+ * `latest`: whether each merged row (in `keys` order) began last among the merged versions of its key. A row that did not
+ * cannot be its key's newest version, so install leaves its index entry alone without a lookup. `meeting`: a join of
+ * runs whose key ranges met. */
+export type Merged = {
+    pieces: Vec<Piece>;
+    replaced: Vec<i64>;
+    keys: Vec<Value>;
+    prefixes: Vec<Vec<bytes>>;
+    latest: Vec<bool>;
+    meeting: bool;
+    /** It replaced nothing for want of room (roomFor): the work is owed, and the engine asks again once the process has
+     * room (Engine.joinDue). */
+    short: bool;
+};
+/** One segment a compaction or a join made. A join's piece holds no column (storedSegment) and is a key run from LOW
+ * to HIGH: its file is written (STORED), or DATA when the join's thread had no disk. */
+export type Piece = {
+    segment: Segment; ends: Vec<i64>; from: Vec<i64>; low: Value; high: Value; stored: bool; data: bytes;
+};
+/** Merges the segment parts into segment `id`, dropping versions that ended at or before `oldest`
+ * (no open snapshot can see them). Kept rows stay in commit order. A merge gives up (nothing replaced) when the
+ * process has no room for its next part or for its output (roomFor, by the bytes it holds then): its estimate counts 32
+ * bytes a value, a JSON value of some KB is far more, and a merge past the limit ended the checkpoint's thread, the
+ * server went read-only, and the reopen ended the process. The segments stay, and a later checkpoint merges them. Key
+ * runs join by joinRuns. */
+export function compaction(all: Vec<Part>, schema: Schema, id: i64, oldest: i64, settled: bool): Merged {
+    let defs: Vec<IndexDef> = [];
+    for (const x of schema.indexes) { if (x.method === "btree") { defs.push(x); } }
+    let parts: Vec<Vec<Column>> = [];
+    for (const i of range(0, schema.columns.length)) { parts.push([]); }
+    let begin: Vec<i64> = []; let ends: Vec<i64> = []; let from: Vec<i64> = []; let replaced: Vec<i64> = [];
+    let keys: Vec<Value> = [];
+    let prefixes: Vec<Vec<bytes>> = [];
+    // Each merged row's begin and the latest begin of its key: TE /updates merged about 75k versions of 10k keys a second, and
+    // install looked up every one in the primary tree on the engine's thread (9% of it).
+    let begins: Vec<i64> = []; let encoded: Vec<bytes> = []; let newest = new Map<bytes, i64>();
+    for (const d of defs) { prefixes.push([]); }
+    // Each part's text indexes and where each of its rows goes (-1: dropped), for the merge of its postings.
+    let sources: Vec<Vec<TextIndex>> = []; let maps: Vec<Vec<i64>> = [];
+    for (const c of range(0, schema.columns.length)) { sources.push([]); }
+    let decoded: i64 = 0; let short = false;
+    for (const part of all) {
+        if (part.id === 0) { continue; }
+        if (!roomFor(decoded + compactionBytes([part], schema.columns.length))) { short = true; break; }
+        replaced.push(part.id);
+        for (const c of range(0, schema.columns.length)) { sources[c].push(partText(part, schema, c)); }
+        let map: Vec<i64> = new Array(part.rows).fill(-1);
+        let keep: Vec<u32> = [];
+        let columns: Vec<Column> = [];
+        for (const c of range(0, schema.columns.length)) { columns.push(part.column(c)); }
+        for (const r of range(0, part.rows)) {
+            let row: Vec<Value> = [];
+            if (defs.length > 0) {
+                for (const c of range(0, schema.columns.length)) {
+                    row.push(columns[c].value(r, schema.columns[c].ty));
+                }
+            }
+            let kv: Vec<Value> = [];
+            for (const c of schema.keys) {
+                if (defs.length > 0) {
+                    kv.push(row[c]);
+                } else {
+                    kv.push(columns[c].value(r, schema.columns[c].ty));
+                }
+            }
+            keys.push(keyValue(kv));
+            const b = part.begin.length > 0 ? part.begin[r] : part.maxBegin;
+            const k = primaryKey(keyValue(kv)); begins.push(b); encoded.push(k);
+            const at = newest.get(k); if (at === undefined || b > at) { newest.set(k, b); }
+            for (const i of range(0, defs.length)) { prefixes[i].push(orderValues(indexValues(defs[i], row))); }
+            let e = INF; if (part.end.length > 0) { e = part.end[r / PAGE][r % PAGE]; }
+            if (e > oldest) {
+                map[r] = from.length;
+                keep.push(u64(r));
+                ends.push(e);
+                from.push(part.loc(r));
+                if (part.begin.length > 0) { begin.push(part.begin[r]); } else { begin.push(part.maxBegin); }
+            }
+        }
+        for (const i of range(0, schema.columns.length)) {
+            const kept = columns[i].gather(keep); decoded += kept.footprint(); parts[i].push(kept);
+        }
+        maps.push(map);
+        // What this part took is known now: without room after it, the merge stops here.
+        if (!roomFor(0)) { short = true; break; }
+    }
+    // The output is the kept columns once more (sortedConcat), then their encoding.
+    if (short || !roomFor(2 * decoded)) { return gaveUp(false, true); }
+    let columns: Vec<Column> = [];
+    for (const i of range(0, schema.columns.length)) {
+        columns.push(sortedConcat(parts[i], schema.columns[i].ty));
+    }
+    let latest: Vec<bool> = [];
+    for (const i of range(0, begins.length)) { latest.push(begins[i] >= newest.get(encoded[i])!); }
+    let pieces: Vec<Piece> = [];
+    if (from.length > 0) {
+        const none: Value = { kind: "null" };
+        pieces.push({
+            segment: buildIndexed(id, columns, begin, schema, settled, mergedTexts(sources, maps, columns, schema)),
+            ends: ends, from: from, low: none, high: none, stored: false, data: b""
+        });
+    }
+    return { pieces: pieces, replaced: replaced, keys: keys, prefixes: prefixes, latest: latest, meeting: false, short: false };
+}
+/** A merge or a join that replaces nothing: its segments stay as they are. SHORT: for want of room. */
+export function gaveUp(meeting: bool, short: bool): Merged {
+    return { pieces: [], replaced: [], keys: [], prefixes: [], latest: [], meeting: meeting, short: short };
+}
+/** Part P's text index of column C with every page held, or an empty one when it has none of all its rows. */
+function partText(p: Part, schema: Schema, c: i64): TextIndex {
+    if (!schema.indexedBy(c, "text")) { return emptyIndex(); }
+    const s = p.segment;
+    if (s !== undefined) {
+        if (c < s.text.length && s.text[c].rows === p.rows) {
+            const index = s.wholeText(c).maybe(); if (index !== undefined) { return index; }
+        }
+    }
+    if (c < p.text.length && p.text[c].rows === p.rows) { return p.text[c]; }
+    return emptyIndex();
+}
+/** The text index of each column of COLUMNS that SCHEMA indexes: the indexes SOURCES[c][i] of the parts merged, row r of
+ * part i at MAPS[i][r] (-1: dropped), so no row is tokenized again (inverted.vok merged). A column that a part has no index
+ * of (a part written before CREATE INDEX) is indexed from its text (textOf). */
+export function mergedTexts(
+    sources: Vec<Vec<TextIndex>>, maps: Vec<Vec<i64>>, columns: Vec<Column>, schema: Schema
+): Vec<TextIndex> {
+    let out: Vec<TextIndex> = [];
+    for (const c of range(0, columns.length)) {
+        if (!schema.indexedBy(c, "text")) { out.push(emptyIndex()); continue; }
+        let whole = true;
+        for (const i of range(0, maps.length)) {
+            if (maps[i].length > 0 && sources[c][i].rows !== maps[i].length) { whole = false; }
+        }
+        if (!whole || columns[c].kind !== "text") { out.push(textOf(columns[c], schema, c)); continue; }
+        const rows = columns[c].count(); const nulls = columns[c].nullsOf();
+        let documents = rows;
+        if (nulls.length > 0) { for (const x of nulls) { if (x !== 0u) { documents -= 1; } } }
+        out.push(merged(sources[c], maps, rows, documents));
+    }
+    return out;
+}
+/** A text column with its dictionary sorted; other columns as they are. */
+function sortedDictionary(c: Column): Column {
+    switch (c.kind) {
+        case "text": {
+            const codes = c.codes;
+            const dict = c.dict;
+            const sorted = c.sorted;
+            const nulls = c.nulls;
+            if (sorted) { return c; }
+            return sortedText(codes, dict, nulls);
+            break;
+        }
+        case "int": { break; }
+        case "float": { break; }
+        case "vector": { break; }
+        case "decimal": { break; }
+        case "blob": { break; }
+        case "mixed": { break; }
+    }
+    return c;
+}
+
+// ---- Actor-owned physical reads -------------------------------------------------------------
+
+export type StoredRow = {values: Vec<Value>; begin: i64; end: i64; location: i64; lease: ResourceLease;};
+/** A row read without a grant: BYTES is the grant it needs. A reader of many rows takes one grant for all of them. */
+export type ResidentRow = {values: Vec<Value>; begin: i64; end: i64; location: i64; bytes: i64;};
+export type StoredBlob = {
+    prefix: bytes;
+    totalBytes: i64;
+    isNull: bool;
+    begin: i64;
+    end: i64;
+    location: i64;
+    lease: ResourceLease;
+};
+// pages: the column-page addresses of the blocks from pagesBlock on in segment pagesId (block-major, every column), read
+// by one index seek. Each column page of a block looked its address up from the index root (most of a Q6 scan).
+/** A scan's place. `held` is the position of the cold segment whose columns read back `columns` holds (-1 for none),
+ * `heldBytes` their bytes: past the cells' budget a column is not kept, and each block of a segment read it again whole. */
+export type StoredScan = {
+    segment: i64;
+    row: i64;
+    snapshot: i64;
+    ordinal: i64;
+    lease: ResourceLease;
+    closed: bool;
+    held: i64;
+    columns: Vec<Option<Column>>;
+    heldBytes: i64;
+};
+export type StoredBlock = {
+    columns: Vec<Column>;
+    types: Vec<Type>;
+    ids: Vec<i64>;
+    n: i64;
+    scanned: i64;
+    leases: Vec<ResourceLease>;
+    closed: bool;
+};
+function storedVersionPrefix(key: Value, maxBytes: i64): bytes throws IoError {
+    if (maxBytes < 18) { throw osError(RESOURCE_MEMORY); }
+    // An integer key is its 8 order bytes: a point read encoded its decimal text for each lookup in the tree.
+    switch (key.kind) {
+        case "int": { const x = key.v; let out = b""; orderI64(out, x); return out; }
+        case "null": { break; }
+        case "float": { break; }
+        case "text": { break; }
+        case "blob": { break; }
+        case "boolean": { break; }
+        case "vector": { break; }
+        case "decimal": { break; }
+        case "temporal": { break; }
+    }
+    let encoded = b"";
+    try {
+        const value = encodeTupleBounded([key], maxBytes - 18);
+        encoded = value;
+    } catch {
+        throw osError(RESOURCE_MEMORY);
+    }
+    let count = encoded.length + 2;
+    if (encoded.indexOf(b"\x00", 0) >= 0) { for (const byte of encoded) { if (byte === 0u) { count += 1; } } }
+    if (count > maxBytes - 16) { throw osError(RESOURCE_MEMORY); }
+    let out = b"";
+    orderBytes(out, encoded);
+    return out;
+}

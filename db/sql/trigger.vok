@@ -1,0 +1,422 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Triggers: their definition (CREATE TRIGGER), the row events, their transition tables and the trigger functions
+// they run. Firing is in plexec.vok, which runs the functions.
+import * as Text from "vok/text";
+import {quotedArrayWord} from "@vok/model/sql/types/dialect";
+import {Value, compareValues, ColumnDef} from "@vok/model/value";
+import {Engine, Tx} from "../core/engine.vok";
+import {DbError, dbError, detailed, noRelation} from "@vok/model/error";
+import {Expr, Statement, exprAny} from "@vok/model/sql/ast";
+import {Rows} from "@vok/model/sql/batch";
+import {nativeTableAccess} from "./catalog/acl.vok";
+import {Conn, PlVar, Transition, recordVar, scalarVar, noRows} from "./conn.vok";
+import {Table} from "../core/table.vok";
+import {Routine, Trigger, triggersText, triggerOf} from "@vok/model/sql/catalog/routine";
+import {relationOid, clonedTriggers} from "./catalog/pgcatalog.vok";
+import {join as joinText} from "vok/text";
+import {syntaxError, shownName} from "@vok/model/sql/parse";
+import {parseExpr, parseBody} from "./catalog/proc.vok";
+import {sqlstate} from "@vok/model/sql/errors";
+import {systemColumn} from "./catalog/keys.vok";
+import {foldQuoted} from "@vok/model/sql/lex";
+import {foreignServer} from "./catalog/foreigndata.vok";
+import {} from "./select.vok";
+import {} from "./plcheck.vok";
+
+export type RowEvent = { event: string; old: Vec<Value>; new: Vec<Value>; };
+/** The fields NEW and OLD of a row of `t` hold: its columns but the hidden row id. */
+export function rowFields(t: Table): Vec<string> {
+    let out: Vec<string> = [];
+    for (const c of t.schema.columns) { if (c.declared !== "ROWID") { out.push(c.name.toLowerCase()); } }
+    return out;
+}
+/** The values of `row` (a row of `t`, or empty) for rowFields(t). */
+export function rowValues(t: Table, row: Vec<Value>): Vec<Value> {
+    let out: Vec<Value> = [];
+    for (const i of range(0, row.length)) {
+        if (i >= t.schema.columns.length || t.schema.columns[i].declared !== "ROWID") { out.push(row[i]); }
+    }
+    return out;
+}
+export function Trigger.fires(self: Trigger, timing: string, event: string, row: bool): bool {
+    if (self.timing !== timing || self.row !== row) { return false; }
+    for (const ev of self.events) { if (ev === event) { return true; } }
+    return false;
+}
+/** The variables a trigger runs with. */
+export function trigVars(
+    relation: string, fields: Vec<string>, trig: Trigger, event: string, old: Vec<Value>, new: Vec<Value>
+): Vec<PlVar> {
+    let out: Vec<PlVar> = [];
+    let nv: Vec<Value> = new; if (nv.length === 0) { for (const f of fields) { nv.push({ kind: "null" }); } }
+    let ov: Vec<Value> = old; if (ov.length === 0) { for (const f of fields) { ov.push({ kind: "null" }); } }
+    out.push(recordVar("new", fields, nv));
+    out.push(recordVar("old", fields, ov));
+    out.push(scalarVar("tg_op", "text", { kind: "text", v: event.toUpperCase() }));
+    out.push(scalarVar("tg_name", "text", { kind: "text", v: trig.name }));
+    out.push(scalarVar("tg_table_name", "text", { kind: "text", v: relation }));
+    out.push(scalarVar("tg_relname", "text", { kind: "text", v: relation }));
+    out.push(scalarVar("tg_relid", "oid", { kind: "int", v: relationOid(relation) }));
+    out.push(scalarVar("tg_table_schema", "text", { kind: "text", v: "public" }));
+    out.push(scalarVar("tg_when", "text", { kind: "text", v: trig.timing.toUpperCase() }));
+    let level = "STATEMENT"; if (trig.row) { level = "ROW"; }
+    out.push(scalarVar("tg_level", "text", { kind: "text", v: level }));
+    // TG_ARGV counts from 0, as in PostgreSQL: [0:n-1]={...}.
+    let argv = "{}";
+    if (trig.args.length > 0) {
+        argv = `[0:${trig.args.length - 1}]={`;
+        for (const i of range(0, trig.args.length)) {
+            if (i > 0) { argv += ","; }
+            argv += quotedArrayWord(trig.args[i]);
+        }
+        argv += "}";
+    }
+    out.push(scalarVar("tg_argv", "text[]", { kind: "text", v: argv }));
+    out.push(scalarVar("tg_nargs", "integer", { kind: "int", v: trig.args.length }));
+    // Oracle's INSERTING, UPDATING and DELETING.
+    out.push(scalarVar("inserting", "boolean", { kind: "boolean", v: event === "insert" }));
+    out.push(scalarVar("updating", "boolean", { kind: "boolean", v: event === "update" }));
+    out.push(scalarVar("deleting", "boolean", { kind: "boolean", v: event === "delete" }));
+    return out;
+}
+/** Whether an UPDATE OF trigger's columns changed. */
+export function changedAny(t: Table, cols: Vec<string>, old: Vec<Value>, new: Vec<Value>): bool {
+    if (cols.length === 0 || old.length === 0 || new.length === 0) { return true; }
+    for (const i of range(0, t.schema.columns.length)) {
+        for (const c of cols) {
+            if ((t.schema.columns[i].name).toLowerCase() === c && compareValues(old[i], new[i]) !== 0) { return true; }
+        }
+    }
+    return false;
+}
+/** The routine trigger `trig` runs: its function, or its inline body. */
+export function Conn.triggerRoutine(self: Conn, e: Engine, trig: Trigger): Routine throws DbError {
+    // PostgreSQL's built-in tsvector_update_trigger(tsvector column, configuration, text columns...): the vector of the
+    // texts joined; the _column form names a column that holds the configuration.
+    const f = trig.func.toLowerCase();
+    let body = "";
+    if ((f === "tsvector_update_trigger" || f === "tsvector_update_trigger_column") && trig.args.length >= 3) {
+        let config = Text.quoteLiteral(trig.args[1]);
+        if (f === "tsvector_update_trigger_column") { config = `NEW.${Text.quoteIdentifier(trig.args[1])}::text`; }
+        let texts: Vec<string> = [];
+        for (const i of range(2, trig.args.length)) {
+            texts.push(`NEW.${Text.quoteIdentifier(trig.args[i])}`);
+        }
+        const into = Text.quoteIdentifier(trig.args[0]);
+        body = `BEGIN NEW.${into} := to_tsvector(${config}, concat_ws(' ', ${joinText(texts, ", ")})); RETURN NEW; END;`;
+    }
+    // suppress_redundant_updates_trigger(): an UPDATE that changes no column writes nothing.
+    if (f === "suppress_redundant_updates_trigger") {
+        body = "BEGIN IF NEW IS NOT DISTINCT FROM OLD THEN RETURN NULL; END IF; RETURN NEW; END;";
+    }
+    if (body !== "") {
+        const r: Routine = {
+            kind: "function",
+            name: f,
+            params: [],
+            returns: "trigger",
+            columns: [],
+            language: "plpgsql",
+            body: body,
+            strict: false,
+            attrs: ""
+        };
+        return r;
+    }
+    if (trig.func !== "") { return self.routine(e, trig.func, -1); }
+    const r: Routine = {
+        kind: "trigger",
+        name: trig.name,
+        params: [],
+        returns: "trigger",
+        columns: [],
+        language: trig.language,
+        body: trig.body,
+        strict: false,
+        attrs: ""
+    };
+    return r;
+}
+/** The transition tables of the AFTER triggers of `event` that name them, after `kept`: the rows of `events`
+ * without a hidden rowid. */
+export function transitionTables(
+    t: Table, trigs: Vec<Trigger>, event: string, events: Vec<RowEvent>, kept: Vec<Transition>
+): Vec<Transition> {
+    let named: Vec<Trigger> = [];
+    for (const trig of trigs) {
+        if (
+            trig.timing === "after"
+                && (trig.oldTable !== "" || trig.newTable !== "")
+                && trig.fires("after", event, trig.row)
+        ) {
+            named.push(trig);
+        }
+    }
+    if (named.length === 0) { return kept; }
+    let columns: Vec<ColumnDef> = []; let at: Vec<i64> = [];
+    for (const i of range(0, t.schema.columns.length)) {
+        if (t.schema.columns[i].declared !== "ROWID") { columns.push(t.schema.columns[i]); at.push(i); }
+    }
+    let olds: Vec<Vec<Value>> = []; let news: Vec<Vec<Value>> = [];
+    for (const ev of events) {
+        if (ev.old.length > 0) { let r: Vec<Value> = []; for (const i of at) { r.push(ev.old[i]); } olds.push(r); }
+        if (ev.new.length > 0) { let r: Vec<Value> = []; for (const i of at) { r.push(ev.new[i]); } news.push(r); }
+    }
+    let out = kept;
+    for (const trig of named) {
+        if (trig.oldTable !== "") { out.push({ name: trig.oldTable, columns: columns, rows: olds }); }
+        if (trig.newTable !== "") { out.push({ name: trig.newTable, columns: columns, rows: news }); }
+    }
+    return out;
+}
+/** Whether expression `x` reads record `which` (old or new): which.col or which.*. */
+function readsRecord(x: Expr, which: string): bool {
+    return exprAny(
+        x,
+        (y: Expr): bool =>
+            y.op === "column"
+            && (
+                y.table.toLowerCase() === which || (y.table === "" && y.ty === "star" && y.name.toLowerCase() === which)
+            )
+    );
+}
+/** Whether `x` reads a system column of record `which` (NEW.tableoid). */
+function readsSystemOf(x: Expr, which: string): bool {
+    return exprAny(
+        x, (y: Expr): bool => y.op === "column" && y.table.toLowerCase() === which && systemColumn(y.name.toLowerCase())
+    );
+}
+/* CALL p(args): the procedure's OUT and INOUT parameters as one row, if it has any. */
+/* DROP TABLE of a parent (`before`): refused while tables inherit from it, unless CASCADE drops
+ * them first. After the drop, its parents forget it. */
+/** The partition key of a table: "strategy\u0001key\u0002key..." ("" when it is not partitioned). */
+export function partitionKey(e: Engine, tx: Tx, table: string): string {
+    return e.objectIn(tx, "partkey", table) ?? "";
+}
+export function partitionBound(e: Engine, tx: Tx, table: string): string {
+    return e.objectIn(tx, "partbound", table) ?? "";
+}
+/** Table NAME as SQL writes it, folded to lower case (Engine.tableNamed). */
+export function tableOf(e: Engine, tx: Tx, name: string): Table throws DbError { return e.tableNamed(tx, name.toLowerCase()); }
+export function Conn.createTrigger(self: mut Conn, e: mut Engine, s: Statement): Rows throws DbError {
+    // The statement's table is a temporary table's own name once the session renamed it (tempSubst).
+    let t = triggerOf(s.text); if (s.table !== "") { t.table = s.table; }
+    t.body = foldQuoted(t.body, self.dialect.name);
+    // A SQLite trigger and an INSTEAD OF trigger with a body are row triggers whether or not they say so.
+    if (!t.row && t.func === "" && (self.dialect.name === "sqlite" || t.timing === "instead")) { t.row = true; }
+    nativeTableAccess(self.roles, t.table);
+    // A view takes INSTEAD OF row triggers and statement triggers; a table takes the others (PostgreSQL's CreateTrigger).
+    const isView = e.schemaIn(self.tx, t.table) === undefined && e.objectIn(self.tx, "view", t.table) !== undefined;
+    if (!isView && e.schemaIn(self.tx, t.table) === undefined) {
+        throw noRelation(t.table);
+    }
+    if (isView && t.timing !== "instead" && t.row) {
+        throw dbError({ kind: "sqlstate", state: "42809" }, `"${t.table}" is a view`);
+    }
+    if (isView) {
+        for (const ev of t.events) {
+            if (ev === "truncate") {
+                throw dbError({ kind: "sqlstate", state: "42809" }, `"${t.table}" is a view`);
+            }
+        }
+    }
+    if (!isView && t.timing === "instead") {
+        throw dbError({ kind: "sqlstate", state: "42809" }, `"${t.table}" is a table`);
+    }
+    // A foreign table takes no constraint trigger and no transition tables (42809).
+    if (!isView && self.dialect.name === "postgres") {
+        const ft = tableOf(e, self.tx, t.table);
+        if (foreignServer(e, self.tx, ft.schema.name) !== "") {
+            if (s.what === "constraint") {
+                throw detailed(
+                    { kind: "sqlstate", state: "42809" },
+                    `"${shownName(ft.schema.name)}" is a foreign table`,
+                    "Foreign tables cannot have constraint triggers."
+                );
+            }
+            if (t.oldTable !== "" || t.newTable !== "") {
+                throw detailed(
+                    { kind: "sqlstate", state: "42809" },
+                    `"${shownName(ft.schema.name)}" is a foreign table`,
+                    "Triggers on foreign tables cannot have transition tables."
+                );
+            }
+        }
+    }
+    if (t.timing === "instead") {
+        if (!t.row) {
+            throw dbError({ kind: "sqlstate", state: "0A000" }, "INSTEAD OF triggers must be FOR EACH ROW");
+        }
+        if (t.when !== "") {
+            throw dbError({ kind: "sqlstate", state: "0A000" }, "INSTEAD OF triggers cannot have WHEN conditions");
+        }
+        if (t.columns.length > 0) {
+            throw dbError({ kind: "sqlstate", state: "0A000" }, "INSTEAD OF triggers cannot have column lists");
+        }
+    }
+    for (const i of range(0, t.events.length)) {
+        for (const j of range(0, i)) {
+            if (t.events[i] === t.events[j]) {
+                throw dbError({ kind: "syntax" }, "duplicate trigger events specified");
+            }
+        }
+    }
+    for (const i of range(0, t.columns.length)) {
+        for (const j of range(0, i)) {
+            if (t.columns[i].toLowerCase() === t.columns[j].toLowerCase()) {
+                throw dbError(
+                    { kind: "sqlstate", state: "42701" }, `column "${t.columns[i]}" specified more than once`
+                );
+            }
+        }
+    }
+    if (t.when !== "") {
+        // WHEN reads OLD and NEW only in a row trigger of an event that has them.
+        let x: Expr;
+        try { x = parseExpr(t.when); } catch (m) { throw syntaxError(m); }
+        const old = readsRecord(x, "old"); const neu = readsRecord(x, "new");
+        if (t.timing === "before" && readsSystemOf(x, "new")) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                "BEFORE trigger's WHEN condition cannot reference NEW system columns"
+            );
+        }
+        if ((old || neu) && !t.row) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_definition" } },
+                "statement trigger's WHEN condition cannot reference column values"
+            );
+        }
+        for (const ev of t.events) {
+            if (old && ev === "insert") {
+                throw dbError(
+                    { kind: "query", cause: { kind: "invalid_definition" } },
+                    "INSERT trigger's WHEN condition cannot reference OLD values"
+                );
+            }
+            if (neu && ev === "delete") {
+                throw dbError(
+                    { kind: "query", cause: { kind: "invalid_definition" } },
+                    "DELETE trigger's WHEN condition cannot reference NEW values"
+                );
+            }
+        }
+    }
+    if (t.oldTable !== "" || t.newTable !== "") {
+        // Transition tables, as PostgreSQL's CreateTrigger allows them.
+        if (isView) { throw dbError({ kind: "sqlstate", state: "42809" }, `"${t.table}" is a view`); }
+        if (t.row && partitionKey(e, self.tx, t.table) !== "") {
+            throw detailed(
+                { kind: "sqlstate", state: "0A000" },
+                `"${t.table}" is a partitioned table`,
+                "ROW triggers with transition tables are not supported on partitioned tables."
+            );
+        }
+        if (t.row && e.objectIn(self.tx, "parents", t.table) !== undefined) {
+            if (partitionBound(e, self.tx, t.table) !== "") {
+                throw dbError(
+                    { kind: "sqlstate", state: "0A000" },
+                    "ROW triggers with transition tables are not supported on partitions"
+                );
+            }
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                "ROW triggers with transition tables are not supported on inheritance children"
+            );
+        }
+
+        let writes: i64 = 0; let truncates = false;
+        for (const ev of t.events) { if (ev === "truncate") { truncates = true; } else { writes += 1; } }
+        if (truncates) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" }, "TRUNCATE triggers with transition tables are not supported"
+            );
+        }
+        if (writes !== 1) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                "transition tables cannot be specified for triggers with more than one event"
+            );
+        }
+        if (t.columns.length > 0) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                "transition tables cannot be specified for triggers with column lists"
+            );
+        }
+        if (t.newTable !== "" && t.events[0] === "delete") {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_definition" } },
+                "NEW TABLE can only be specified for an INSERT or UPDATE trigger"
+            );
+        }
+        if (t.oldTable !== "" && t.events[0] === "insert") {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_definition" } },
+                "OLD TABLE can only be specified for a DELETE or UPDATE trigger"
+            );
+        }
+        if (t.oldTable === t.newTable) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_definition" } },
+                "OLD TABLE name and NEW TABLE name cannot be the same"
+            );
+        }
+    }
+    if (t.func !== "") {
+        const r = self.triggerRoutine(e, t);
+        if (r.returns !== "trigger" && r.kind !== "procedure") {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_definition" } }, `function ${t.func} must return type trigger`
+            );
+        }
+    }
+    else { try { parseBody(t.body); } catch (m) { throw syntaxError(m); } }
+    for (const p of clonedTriggers(e, self.tx, t.table)) {
+        if (p.name === t.name) {
+            throw dbError(
+                { kind: "duplicate_object" },
+                `trigger "${t.name}" for relation "${t.table}" ${(
+                        s.orReplace ? "is an internal or a child trigger" : "already exists"
+                    )}`
+            );
+        }
+    }
+    // A row trigger of a partitioned table is cloned on each partition: none may have a trigger of that name.
+    if (t.row && partitionKey(e, self.tx, t.table) !== "") {
+        let below = (e.objectIn(self.tx, "children", t.table) ?? "").split("\n"); let i: i64 = 0;
+        while (i < below.length && below.length < 100000) {
+            const c = below[i]; i += 1; if (c === "") { continue; }
+            for (const g of self.triggersOf(e, c)) {
+                if (g.name === t.name) {
+                    throw dbError(
+                        { kind: "duplicate_object" },
+                        `trigger "${t.name}" for relation "${c}" already exists`
+                    );
+                }
+            }
+            for (const k of (e.objectIn(self.tx, "children", c) ?? "").split("\n")) { below.push(k); }
+        }
+    }
+    let kept: Vec<Trigger> = [];
+    for (const old of self.triggersOf(e, t.table)) {
+        if (old.name === t.name) {
+            if (!s.orReplace) {
+                if (s.ifNotExists) { return noRows(); }
+                throw dbError(
+                    { kind: "duplicate_object" }, `trigger "${t.name}" for relation "${t.table}" already exists`
+                );
+            }
+            continue;
+        }
+        kept.push(old);
+    }
+    kept.push(t);
+    e.setObject(self.tx, "trigger", t.table, triggersText(kept));
+    if (self.dialect.name === "oracle" && t.func === "" && s.source !== "") {
+        self.plCompile(e, "trigger", t.name, s.source, [], t.table, t.row);
+    }
+    return noRows();
+}

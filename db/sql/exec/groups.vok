@@ -1,0 +1,2030 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Hash aggregation: groups keyed by hash (Groups, TypedGroups), the batch and typed transitions
+// of each accumulator, and the stored graph's columnar hash aggregate. Hash tables are
+// partitioned by key hash, so building and merging are parallel.
+import {exp, I64_MAX} from "vok/math";
+import {stepVariance} from "vok/stats";
+import * as Task from "vok/task";
+import {machine} from "vok/machine";
+import {decOf, decAdd, unitOf, intOf, decFloat} from "@vok/model/decimal";
+import {countNulls, sumInts, wideSums, sumFloats, extremeInts, extremeFloats} from "@vok/model/core/kernels";
+import {Value, Type, encodeTuple, orderValues, micros} from "@vok/model/value";
+import {Column, Texts, compactText} from "@vok/model/core/column";
+import {
+    Acc,
+    step,
+    stepInteger,
+    mergeAcc,
+    aggregate,
+    Aggregate,
+    foldIntegers,
+    collectionFull,
+    aggregateFinalizationChoice
+} from "../functions/aggregate.vok";
+import {mix64} from "@vok/model/sql/types/scalar";
+import {DbError, dbError, reasoned, UNTYPED_KEY} from "@vok/model/error";
+import {span} from "../../core/table.vok";
+import {ownTouched} from "../../core/engine.vok";
+import {sqlCompare, asInt} from "@vok/model/sql/types/types";
+import {
+    sameX,
+    MUL,
+    X,
+    Ctx,
+    Reg,
+    evalBatch,
+    evalRow,
+    regAt,
+    selected,
+    gatherBatch,
+    keyOf,
+    colX,
+    CONST,
+    ADD,
+    SUBTRACT,
+    PARAM,
+    COL,
+    constX,
+    node,
+    EQ,
+    GT,
+    LT,
+    AND
+} from "./vm.vok";
+import {Batch} from "@vok/model/sql/batch";
+import {
+    Rel,
+    Agg,
+    SCAN,
+    JOIN,
+    AGG,
+    WORK,
+    INNER,
+    LEFT,
+    SEMI,
+    ANTI,
+    FILTER,
+    PROJECT,
+    SETOP,
+    WINDOW,
+    UNION,
+    UNION_ALL,
+    INTERSECT,
+    INTERSECT_ALL,
+    EXCEPT_ALL,
+    types,
+    rel,
+    out
+} from "./plan.vok";
+import {unsigned} from "vok/text";
+import {
+    Env,
+    Keys,
+    PARTS,
+    batchOf,
+    keysOfRegs,
+    orderCompare,
+    partOfBytes,
+    partOfInt,
+    storedTypes,
+    typedValues
+} from "./execenv.vok";
+import {AggPlan, alsoRead, emptyNeed} from "./pipeline.vok";
+import {HASH_OVERFLOW} from "./scan.vok";
+import {} from "./groupstyped.vok";
+import {} from "./groupsagg.vok";
+import {} from "./groupsfold.vok";
+
+/** One task's groups: keys, each group's key values and accumulators (per aggregate), and per
+ * group the entries an aggregate with DISTINCT or ORDER BY collects. */
+type Groups = {
+    ints: bool;
+    imap: Map<i64, i64>;
+    smap: Map<bytes, i64>;
+    nullGroup: i64;
+    ikeys: Vec<i64>;
+    skeys: Vec<bytes>;
+    nullKey: Vec<bool>;
+    values: Vec<Vec<Value>>;
+    accs: Vec<Vec<Acc>>;
+    entries: Vec<Vec<Vec<Vec<Value>>>>;
+    collects: Vec<bool>;
+    dlo: i64;
+    dtab: Vec<i64>;
+    seen: i64;
+    /** Per group -1, but for the groups of the batch touchedGroups is numbering. */
+    slot: Vec<i64>;
+    /** Per aggregate, its (group, value) pairs when AggPlan.ints (empty for the others). */
+    sets: Vec<PairSet>;
+};
+/** Distinct (group, value) pairs of integers: open addressing with linear probing over a power of two of slots, at most
+ * half full. A DISTINCT aggregate's values (AggPlan.ints): a row adds its pair, where it collected a vector of values
+ * that the finish deduplicated (COUNT(DISTINCT UserID) held every row). A task's set (PairSet.cache) stays within PAIR_SLOTS
+ * and moves its pairs to SPILLED, flat (group, value, ...), each time it fills: a pair repeated close by is added once, and the
+ * partition's merge, which adds every pair again, deduplicates the rest. Its table of all the task's pairs missed the cache at
+ * each row (ClickBench Q8's 18M (RegionID, UserID) pairs took 150 ns an add at 100M rows). */
+type PairSet = { groups: Vec<i64>; values: Vec<i64>; used: bytes; count: i64; spilled: Vec<i64>; bounded: bool; };
+export function pairSet(): PairSet { return { groups: [], values: [], used: b"", count: 0, spilled: [], bounded: false }; }
+/** The slots of a task's PairSet (PairSet.cache): 1 MiB of pairs, in a core's cache. */
+const PAIR_SLOTS: i64 = 65536;
+/** Adds (g, v); a task's set (`bounded`, TypedGroups.bound) moves its pairs to SPILLED first when it is full. A partition's
+ * set holds all its pairs: settling spilled ones there added each pair twice. */
+export function PairSet.cache(self: mut PairSet, g: i64, v: i64): void {
+    if (self.bounded && 2 * (self.count + 1) > PAIR_SLOTS) {
+        for (const at of range(0, self.used.length)) {
+            if (self.used[at] === 1u) { self.spilled.push(self.groups[at]); self.spilled.push(self.values[at]); }
+        }
+        self.used = new Array(self.used.length).fill(0u); self.count = 0;
+    }
+    self.add(g, v);
+}
+/** The set with its spilled pairs added, each once: what counts and byGroup read. */
+export function PairSet.settled(self: PairSet): PairSet {
+    if (self.spilled.length === 0) { return self; }
+    let out = pairSet(); out.reserve(self.count + self.spilled.length / 2);
+    for (const at of range(0, self.used.length)) {
+        if (self.used[at] === 1u) { out.add(self.groups[at], self.values[at]); }
+    }
+    let at: i64 = 0; while (at < self.spilled.length) { out.add(self.spilled[at], self.spilled[at + 1]); at += 2; }
+    return out;
+}
+function pairSlot(g: i64, v: i64, mask: u64): i64 {
+    return i64(mix64(unsigned(v, 64) ^ unsigned(g, 64).wrappingMul(11400714819323198485u)) & mask);
+}
+/** Adds (g, v); whether it was not there. */
+export function PairSet.add(self: mut PairSet, g: i64, v: i64): bool {
+    if (2 * (self.count + 1) > self.used.length) { self.grow(); }
+    const mask = u64(self.used.length - 1); let at = pairSlot(g, v, mask);
+    while (self.used[at] === 1u) {
+        if (self.values[at] === v && self.groups[at] === g) { return false; }
+        at = i64((u64(at) + 1u) & mask);
+    }
+    self.used[at] = 1u; self.groups[at] = g; self.values[at] = v; self.count += 1; return true;
+}
+export function PairSet.grow(self: mut PairSet): void {
+    let size: i64 = 1024;
+    if (self.used.length > 0) { size = 2 * self.used.length; }
+    self.resize(size);
+}
+/** Room for N pairs in all, at most half full, made at once: a partition's merge knows the pairs it adds, and growing to them
+ * rehashed each pair about twice (a quarter of ClickBench Q8's PairSet.add at 100M rows). */
+export function PairSet.reserve(self: mut PairSet, n: i64): void {
+    let size: i64 = 1024;
+    while (size < 2 * n) { size *= 2; }
+    if (size > self.used.length) { self.resize(size); }
+}
+function PairSet.resize(self: mut PairSet, size: i64): void {
+    const old = self;
+    self.groups = new Array(size).fill(0);
+    self.values = new Array(size).fill(0);
+    self.used = new Array(size).fill(0u);
+    self.count = 0;
+    for (const at of range(0, old.used.length)) {
+        if (old.used[at] === 1u) { self.add(old.groups[at], old.values[at]); }
+    }
+}
+/** The values of each of the `n` groups. */
+export function PairSet.byGroup(self: PairSet, n: i64): Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = []; for (const g of range(0, n)) { out.push([]); }
+    for (const at of range(0, self.used.length)) {
+        if (self.used[at] === 1u) { out[self.groups[at]].push(self.values[at]); }
+    }
+    return out;
+}
+/** The number of values of each of the `n` groups. */
+export function PairSet.counts(self: PairSet, n: i64): Vec<i64> {
+    let out: Vec<i64> = new Array(n).fill(0);
+    for (const at of range(0, self.used.length)) { if (self.used[at] === 1u) { out[self.groups[at]] += 1; } }
+    return out;
+}
+/** Per aggregate with a PairSet and per key partition, its pairs as [index of the group in the partition's order,
+ * value, ...]: what the partition's merge adds under the merged group ids. `part` and `index` are per group. */
+export function bucketPairs(
+    gs: Groups, plans: Vec<AggPlan>, part: Vec<i64>, index: Vec<i64>, nparts: i64
+): Vec<Vec<Vec<i64>>> {
+    let out: Vec<Vec<Vec<i64>>> = [];
+    for (const a of range(0, plans.length)) {
+        let buckets: Vec<Vec<i64>> = [];
+        if (plans[a].ints) {
+            for (const q of range(0, nparts)) { buckets.push([]); }
+            const s = gs.sets[a];
+            for (const at of range(0, s.used.length)) {
+                if (s.used[at] === 1u) {
+                    const g = s.groups[at];
+                    buckets[part[g]].push(index[g]);
+                    buckets[part[g]].push(s.values[at]);
+                }
+            }
+        }
+        out.push(buckets);
+    }
+    return out;
+}
+/** The groups `ids` names, each once, and per row its index among them (stepBatch). */
+type Touched = { local: Vec<i64>; groups: Vec<i64>; };
+function touchedGroups(slot: mut Vec<i64>, ids: Vec<i64>, n: i64): Touched {
+    let local: Vec<i64> = new Array(n).fill(0); let groups: Vec<i64> = [];
+    for (const i of range(0, n)) {
+        const g = ids[i];
+        let s = slot[g];
+        if (s < 0) { s = groups.length; slot[g] = s; groups.push(g); }
+        local[i] = s;
+    }
+    for (const g of groups) { slot[g] = -1; }
+    return { local: local, groups: groups };
+}
+/** A task's groups ordered by key partition: partition q holds `order[starts[q]..starts[q + 1]]`. */
+export type TaskGroups = { gs: Groups; order: Vec<i64>; starts: Vec<i64>; inputRows: i64; pairs: Vec<Vec<Vec<i64>>>; };
+export function newGroups(nkeys: i64, plans: Vec<AggPlan>, ints: bool): Groups {
+    const naggs = plans.length;
+    let collects: Vec<bool> = []; for (const p of plans) { collects.push(p.collects); }
+    let values: Vec<Vec<Value>> = []; for (const i of range(0, nkeys)) { values.push([]); }
+    let accs: Vec<Vec<Acc>> = []; for (const i of range(0, naggs)) { accs.push([]); }
+    let entries: Vec<Vec<Vec<Vec<Value>>>> = []; for (const i of range(0, naggs)) { entries.push([]); }
+    let sets: Vec<PairSet> = []; for (const i of range(0, naggs)) { sets.push(pairSet()); }
+    return {
+        ints: ints,
+        imap: new Map<i64, i64>(),
+        smap: new Map<bytes, i64>(),
+        nullGroup: -1,
+        ikeys: [],
+        skeys: [],
+        nullKey: [],
+        values: values,
+        accs: accs,
+        entries: entries,
+        collects: collects,
+        dlo: 0,
+        dtab: [],
+        seen: 0,
+        slot: [],
+        sets: sets
+    };
+}
+export function Groups.count(self: Groups): i64 { return self.nullKey.length; }
+/** A new group with its key and key values. */
+export function Groups.add(self: mut Groups, ik: i64, sk: bytes, isNull: bool, kv: Vec<Value>): i64 {
+    const g = self.nullKey.length;
+    self.ikeys.push(ik); self.skeys.push(sk); self.nullKey.push(isNull); self.slot.push(-1);
+    if (!self.ints) { for (const i of range(0, kv.length)) { self.values[i].push(kv[i]); } }
+    for (const a of range(0, self.accs.length)) {
+        self.accs[a].push(new Acc());
+        if (self.collects[a]) { self.entries[a].push([]); }
+    }
+    return g;
+}
+/** The group of key `i` of a batch, created when new; NULL keys form one group, as SQL's GROUP
+ * BY treats them as equal. */
+function Groups.of(self: mut Groups, keys: Keys, i: i64, regs: Vec<Reg>): i64 {
+    if (keys.isNull(i) && !(keys.ints && regs.length === 1 && !isNullReg(regs[0], i))) {
+        // A NULL in any key column: the byte encoding already tells groups apart unless every
+        // key is NULL in the integer path.
+        if (keys.ints) {
+            if (self.nullGroup < 0) { self.nullGroup = self.add(0, b"", true, keyValues(self.ints, regs, i)); }
+            return self.nullGroup;
+        }
+    }
+    const next = self.count();
+    let g: i64 = 0;
+    if (self.ints) { g = self.imap.merge(keys.iv[i], next, (old) => { return old; }); }
+    else { g = self.smap.merge(nullSafe(keys, i), next, (old) => { return old; }); }
+    if (g === next) {
+        let ik: i64 = 0;
+        let sk = b"";
+        if (self.ints) { ik = keys.iv[i]; } else { sk = nullSafe(keys, i); }
+        self.add(ik, sk, false, keyValues(self.ints, regs, i));
+    }
+    return g;
+}
+function isNullReg(r: Reg, i: i64): bool { return regAt(r, i).isNull(); }
+/** A byte group key where NULL parts are encoded too (GROUP BY puts NULLs together). */
+function nullSafe(keys: Keys, i: i64): bytes { return keys.sv[i]; }
+export function valuesAt(regs: Vec<Reg>, i: i64): Vec<Value> {
+    let out: Vec<Value> = [];
+    for (const r of regs) { out.push(regAt(r, i)); }
+    return out;
+}
+/** The key values of a new group: none for integer groups, which are read from their keys. */
+function keyValues(ints: bool, regs: Vec<Reg>, i: i64): Vec<Value> {
+    if (ints) { return []; }
+    return valuesAt(regs, i);
+}
+function keysOfGroup(from: Groups, g: i64): Vec<Value> {
+    let kv: Vec<Value> = [];
+    if (from.ints) { return kv; }
+    for (const v of from.values) { kv.push(v[g]); }
+    return kv;
+}
+
+/** Encoded GROUP BY keys: like join keys, but a NULL is a value. */
+function groupKeys(regs: Vec<Reg>, n: i64, ints: bool): Keys {
+    if (ints) { return keysOfRegs(regs, n, true); }
+    let parts: Vec<Vec<bytes>> = [];
+    for (const r of regs) {
+        let enc: Vec<bytes> = [];
+        switch (r.kind) {
+            case "col": { const c = r.c;
+                const value = compactText(c);
+                if (value.kind === "text") {
+                    const codes = value.codes; const dict = value.dict; const nn = value.nulls;
+                    let d: Vec<bytes> = [];
+                    for (const k of range(0, dict.size())) { d.push(keyOf({ kind: "text", v: dict.get(k) })); }
+                    const nullKey = keyOf({ kind: "null" });
+                    for (const i of range(0, n)) {
+                        if (nn.length > 0 && nn[i] === 1u) {
+                            enc.push(nullKey);
+                        } else {
+                            enc.push(d[i64(codes[i])]);
+                        }
+                    }
+                } break;
+            }
+            case "one": { break; } case "vals": { break; }
+        }
+        if (enc.length === 0) { for (const i of range(0, n)) { enc.push(keyOf(regAt(r, i))); } }
+        parts.push(enc);
+    }
+    let k: Keys = { ints: false, iv: [], sv: [], nulls: b"" };
+    if (parts.length === 1) { k.sv = parts[0]; }
+    else { for (const i of range(0, n)) { let s = b""; for (const p of parts) { s += p[i]; } k.sv.push(s); } }
+    return k;
+}
+
+/** The group of encoded key `sk`, created with `kv` as its key values when new. */
+function Groups.ofKey(self: mut Groups, sk: bytes, kv: Vec<Value>): i64 {
+    const next = self.count();
+    const g = self.smap.merge(sk, next, (old) => { return old; });
+    if (g === next) { self.add(0, sk, false, kv); }
+    return g;
+}
+/** The widest product of key cardinalities that groups through an array. */
+const DENSE_SLOTS: i64 = 4096;
+/** How many values key `r` takes over the batch and where each row's lies, as small integers: a
+ * dictionary text column by code, an integer column by offset from its least, a constant as one;
+ * NULL is one value past the rest. None for any other key or a range too wide. */
+type KeyRange = { card: i64; nulls: bool; text: bool; lo: i64; };
+function keyRange(r: Reg, n: i64): Option<KeyRange> {
+    switch (r.kind) {
+        case "one": { return { card: 1, nulls: false, text: false, lo: 0 }; }
+        case "col": { const c = r.c;
+            if (c.kind === "int") {
+                const v = c.values; const nulls = c.nulls;
+                const loAt = extremeInts(v, nulls, n, false);
+                const hiAt = extremeInts(v, nulls, n, true);
+                let lo: i64 = 0; let hi: i64 = -1;
+                if (loAt >= 0 && hiAt >= 0) { lo = v[loAt]; hi = v[hiAt]; }
+                if (hi < lo) { return { card: 1, nulls: nulls.length > 0, text: false, lo: 0 }; }
+                if (lo <= -4611686018427387904 || hi >= 4611686018427387904 || hi - lo >= DENSE_SLOTS) {
+                    return undefined;
+                }
+                let card = hi - lo + 1;
+                if (nulls.length > 0) { card += 1; }
+                return { card: card, nulls: nulls.length > 0, text: false, lo: lo };
+            } else if (c.kind === "text") {
+                const dict = c.dict; const nulls = c.nulls;
+                if (dict.size() >= DENSE_SLOTS) { return undefined; }
+                let card = dict.size();
+                if (nulls.length > 0) { card += 1; }
+                return { card: card, nulls: nulls.length > 0, text: true, lo: 0 };
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+/** The group of each row of a batch grouped by dictionary text, small-range integer and constant
+ * keys: a row's keys combine into one slot number, so the group map is asked once per distinct
+ * combination and the rows only index a table. */
+function denseGroupIds(gs: mut Groups, regs: Vec<Reg>, n: i64): Option<Vec<i64>> {
+    if (gs.ints || n === 0) { return undefined; }
+    let ranges: Vec<KeyRange> = [];
+    let total: i64 = 1;
+    for (const r of regs) {
+        const k2 = keyRange(r, n);
+        if (k2 !== undefined) {
+            ranges.push(k2);
+            total = total * k2.card;
+            if (total > DENSE_SLOTS) { return undefined; }
+        } else {
+            return undefined;
+        }
+    }
+    let slots: Vec<i64> = new Array(n).fill(0);
+    let stride: i64 = 1;
+    for (const j of range(0, regs.length)) {
+        const k = ranges[j];
+        const matched = regs[j];
+        switch (matched.kind) {
+            case "col": { const c = matched.c;
+                if (c.kind === "int") {
+                    const v = c.values; const nulls = c.nulls;
+                    const hasNulls = nulls.length > 0;
+                    const nullAt = k.card - 1;
+                    for (const i of range(0, n)) {
+                        if (hasNulls && nulls[i] === 1u) {
+                            slots[i] += nullAt * stride;
+                        } else {
+                            slots[i] += (v[i] - k.lo) * stride;
+                        }
+                    }
+                } else if (c.kind === "text") {
+                    const codes = c.codes; const nulls = c.nulls;
+                    const hasNulls = nulls.length > 0;
+                    const nullAt = k.card - 1;
+                    for (const i of range(0, n)) {
+                        if (hasNulls && nulls[i] === 1u) {
+                            slots[i] += nullAt * stride;
+                        } else {
+                            slots[i] += i64(codes[i]) * stride;
+                        }
+                    }
+                } break;
+            }
+            case "one": { break; } case "vals": { break; }
+        }
+        stride = stride * k.card;
+    }
+    let table: Vec<i64> = new Array(total).fill(-1);
+    let ids: Vec<i64> = new Array(n).fill(0);
+    for (const i of range(0, n)) {
+        const s = slots[i];
+        let g = table[s];
+        if (g < 0) {
+            let sk = b"";
+            for (const r of regs) { sk += keyOf(regAt(r, i)); }
+            g = gs.ofKey(sk, valuesAt(regs, i));
+            table[s] = g;
+        }
+        ids[i] = g;
+    }
+    return ids;
+}
+/** The group of each of `n` rows. Integer keys within a table's span (a status, a year, an id) find
+ * their group in an array indexed by key that lives as long as the groups, so the hash map is asked
+ * once per distinct key, not per row. */
+function groupIds(gs: mut Groups, keys: Keys, regs: Vec<Reg>, n: i64): Vec<i64> {
+    let gid: Vec<i64> = new Array(n).fill(0);
+    if (gs.ints && n > 0) {
+        const hasNulls = keys.nulls.length > 0;
+        const loAt = extremeInts(keys.iv, keys.nulls, n, false);
+        const hiAt = extremeInts(keys.iv, keys.nulls, n, true);
+        let lo: i64 = 0; let hi: i64 = -1;
+        if (loAt >= 0 && hiAt >= 0) { lo = keys.iv[loAt]; hi = keys.iv[hiAt]; }
+        gs.seen += n;
+        if (hi >= lo && keyTable(gs, lo, hi)) {
+            let nullId: i64 = -1;
+            for (const i of range(0, n)) {
+                if (hasNulls && keys.nulls[i] === 1u) {
+                    if (nullId < 0) { nullId = gs.of(keys, i, regs); }
+                    gid[i] = nullId;
+                    continue;
+                }
+                const s = keys.iv[i] - gs.dlo;
+                let g = gs.dtab[s];
+                if (g < 0) { g = gs.of(keys, i, regs); gs.dtab[s] = g; }
+                gid[i] = g;
+            }
+            return gid;
+        }
+    }
+    for (const i of range(0, n)) { gid[i] = gs.of(keys, i, regs); }
+    return gid;
+}
+/** Makes the groups' key table cover keys lo..hi, when its span stays within a few times the rows
+ * seen (a sparse key keeps to the hash map) and a size that fits the cache of a core's share. */
+function keyTable(gs: mut Groups, lo: i64, hi: i64): bool {
+    if (lo <= -4611686018427387904 || hi >= 4611686018427387904) { return false; }
+    let from = lo; let to = hi;
+    const have = gs.dtab.length;
+    if (have > 0) {
+        if (lo >= gs.dlo && hi < gs.dlo + have) { return true; }
+        if (gs.dlo < from) { from = gs.dlo; }
+        if (gs.dlo + have - 1 > to) { to = gs.dlo + have - 1; }
+    }
+    const span = to - from + 1;
+    let room = DENSE_MAX; if (gs.seen < DENSE_MAX / 4) { room = 4 * gs.seen; }
+    if (room < DENSE_KEYS) { room = DENSE_KEYS; }
+    if (span > room || span > DENSE_MAX) { return false; }
+    let table: Vec<i64> = new Array(span).fill(-1);
+    for (const j of range(0, have)) { table[gs.dlo - from + j] = gs.dtab[j]; }
+    gs.dtab = table; gs.dlo = from;
+    return true;
+}
+/** The key table's least span that is always allowed, and its greatest. */
+const DENSE_KEYS: i64 = 8192;
+const DENSE_MAX: i64 = 1048576;
+/** Folds a batch into the groups: keys, then each aggregate's arguments over its rows. */
+export function accumulate(gs: mut Groups, r: Rel, plans: Vec<AggPlan>, b: Batch, ctx: Ctx): bool throws DbError {
+    let regs: Vec<Reg> = [];
+    for (const x of r.exprs) { regs.push(evalBatch(x, b, ctx)); }
+    let gid: Vec<i64> = [];
+    if (regs.length === 0) {
+        if (gs.count() === 0) { gs.add(0, b"", false, []); }
+        gid = new Array(b.n).fill(0);
+    } else {
+        // A text column with few distinct values groups once per distinct value.
+        const byCode = denseGroupIds(gs, regs, b.n);
+        const ids2 = byCode;
+        if (ids2 !== undefined) { gid = ids2; } else { gid = groupIds(gs, groupKeys(regs, b.n, gs.ints), regs, b.n); }
+    }
+    // The batch's groups, numbered once for the aggregates without a filter (ClickBench Q29's 90 sums numbered them 90
+    // times: 41% of its time).
+    let whole: Touched | undefined = undefined;
+    for (const a of range(0, r.aggs.length)) {
+        const agg = r.aggs[a];
+        const plan = plans[a];
+        let rows: Vec<u32> = [];
+        let sub = b;
+        let ids = gid;
+        if (agg.filter.length > 0) {
+            rows = selected(evalBatch(agg.filter[0], b, ctx), b.n);
+            sub = gatherBatch(b, rows);
+            ids = [];
+            for (const x of rows) { ids.push(gid[i64(x)]); }
+        }
+        if (sub.n === 0) { continue; }
+        let args: Vec<Reg> = [];
+        // sum(x + k) with no GROUP BY sums x's column plus k, with no column made for x + k (offsetSum).
+        if (regs.length === 0 && !plan.collects && !plan.ints && !plan.def.nulls && agg.args.length === 1) {
+            const o = offsetSum(agg.args[0]);
+            if (o !== undefined) {
+                const col = evalBatch(o.base, sub, ctx);
+                if (stepOne(gs.accs[a], plan.def.step, col, sub.n, spreads(agg.name), o.plus, o.width)) {
+                    continue;
+                }
+            }
+        }
+        for (const x of agg.args) { args.push(evalBatch(x, sub, ctx)); }
+        if (plan.ints) {
+            // Each row adds its (group, value) pair; a NULL adds none.
+            const matched = args[0];
+            switch (matched.kind) {
+                case "col": { const c = matched.c;
+                    if (c.kind === "int") {
+                        const v = c.values; const nulls = c.nulls;
+                        const hasNulls = nulls.length > 0;
+                        for (const i of range(0, sub.n)) {
+                            if (hasNulls && nulls[i] === 1u) { continue; }
+                            gs.sets[a].add(ids[i], v[i]);
+                        }
+                        continue;
+                    } break;
+                }
+                case "one": { break; } case "vals": { break; }
+            }
+            for (const i of range(0, sub.n)) {
+                const value = regAt(args[0], i);
+                if (value.kind === "int") { const x = value.v; gs.sets[a].add(ids[i], x); }
+            }
+            continue;
+        }
+        if (plan.collects) {
+            let ord: Vec<Reg> = [];
+            for (const x of agg.order) { ord.push(evalBatch(x, sub, ctx)); }
+            for (const i of range(0, sub.n)) {
+                let e: Vec<Value> = [];
+                for (const x of args) { e.push(regAt(x, i)); }
+                for (const x of ord) { e.push(regAt(x, i)); }
+                gs.entries[a][ids[i]].push(e);
+            }
+            continue;
+        }
+        let touched: Touched = { local: [], groups: [] };
+        // Without GROUP BY each row is in group 0, which is its own number: numbering the rows was 17% of ClickBench Q2.
+        if (regs.length === 0) {
+            touched = { local: ids, groups: [0] };
+        } else if (agg.filter.length > 0) {
+            touched = touchedGroups(gs.slot, ids, sub.n);
+        } else {
+            if (whole === undefined) { whole = touchedGroups(gs.slot, gid, b.n); }
+            touched = whole!;
+        }
+        stepBatch(
+            gs.accs[a],
+            plan.def,
+            spreads(agg.name),
+            agg.star,
+            args,
+            ids,
+            touched.local,
+            touched.groups,
+            sub.n,
+            regs.length === 0
+        );
+        // A collection past its limit ends the statement now, not after the rest of the input.
+        if (plan.def.step === 4) {
+            for (const g of touched.groups) {
+                if (gs.accs[a][g].overflow) { throw collectionFull(agg.name); }
+            }
+        }
+    }
+    return true;
+}
+/** `x` as an integer column expression plus a nonzero integer constant (x + k, k + x, x - k), the width of its result
+ * (arithInts), or none. */
+type Offset = { base: X; plus: i64; width: i64; };
+export function offsetSum(x: X): Option<Offset> {
+    if ((x.op !== ADD && x.op !== SUBTRACT) || x.kids.length !== 2) { return undefined; }
+    let base = x.kids[0]; let k = x.kids[1];
+    if (x.op === ADD && x.kids[0].op === CONST) { base = x.kids[1]; k = x.kids[0]; }
+    if (k.op !== CONST || base.op === CONST) { return undefined; }
+    const value = k.v;
+    if (value.kind === "int") {
+        const c = value.v;
+        if (c === 0 || (x.op === SUBTRACT && c === -I64_MAX - 1)) { return undefined; }
+        let plus = c; if (x.op === SUBTRACT) { plus = -c; }
+        return { base: base, plus: plus, width: x.a };
+    }
+    return undefined;
+}
+// Typed batch transitions (count, sum, min, max, avg and the spreads over int, float and one-scale decimal columns, and
+// count(*)) fold in plain per-group arrays, added to each group once: the row loop builds a Value per cell (Q1's
+// decimal sums went through decFloat's text). They were dropped in c0a9b26f and are restored here; every other
+// argument takes the row loop, the same ordered transition as a disk continuation.
+function spreads(name: string): bool {
+    for (
+        const n of [
+            "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop", "stdev", "stdevp", "var", "varp"
+        ]
+    ) {
+        if (n === name) { return true; }
+    }
+    return false;
+}
+// The spreads (variance, stddev) take the row loop: its running mean and m2 must agree to the bit with a disk
+// continuation, which a batch merge of squares does not (tests/db group-disk diskStatisticalQueries).
+/** Steps one group's state by the column `r` (each value plus `plus`, an integer of `width` bytes: offsetSum); false
+ * leaves the batch to the row loop, unchanged. */
+function stepOne(accs: mut Vec<Acc>, kind: i64, r: Reg, n: i64, spread: bool, plus: i64, width: i64): bool {
+    let b = new Acc();
+    switch (r.kind) {
+        case "col": { const c = r.c; const ty = r.ty;
+            const nulls = c.nullsOf();
+            const live = n - countNulls(nulls, n);
+            if (live === 0) { return true; }
+            if (kind === 0) { b.count = live; }
+            else if (kind !== 1 && kind !== 2 && kind !== 3) { return false; }
+            else if (plus !== 0 && (kind !== 1 || spread)) { return false; }
+            else {
+                if (c.kind === "int") {
+                    if (kind === 1) {
+                        if (ty.name() !== "INT") { return false; }
+                        const s = sumInts(c.values, nulls, n, plus, width);
+                        if (s.wrapped) { return false; }
+                        // A sum that may pass an i64 is taken in 128 bits (wideSums), not a boxed value a row.
+                        if (!s.ok) {
+                            if (spread) { return false; }
+                            let acc = accs[0];
+                            foldIntegers(acc, wideSums(c.values, nulls, n, [], 1, plus)[0]);
+                            accs[0] = acc;
+                            return true;
+                        }
+                        b.count = live; b.isum = s.sum; b.pmin = s.min; b.pmax = s.max; b.fsum = s.fsum;
+                        if (spread) { return false; }
+                    } else { b.count = live; b.best = c.value(extremeInts(c.values, nulls, n, kind === 2), ty); }
+                } else if (c.kind === "float") {
+                    if (plus !== 0) { return false; }
+                    if (kind === 1) {
+                        const s = sumFloats(c.values, nulls, n);
+                        b.count = live; b.ints = false; b.fsum = s.fsum;
+                        if (spread) { return false; }
+                    } else { b.count = live; b.best = c.value(extremeFloats(c.values, nulls, n, kind === 2), ty); }
+                } else if (c.kind === "decimal") {
+                    // One c.scale within 64 bits: the coefficients add and order as the values do.
+                    if (c.scale < 0 || c.highs.length > 0 || plus !== 0) { return false; }
+                    if (kind === 1) {
+                        const s = sumInts(c.values, nulls, n, 0, 0);
+                        if (!s.ok) { return false; }
+                        // The float sum continues the group's own, value by value, as the row loop does (see stepBatch).
+                        if (spread) { return false; }
+                        const unit = unitOf(c.scale); let f = accs[0].fsum; const hasNulls = nulls.length > 0;
+                        for (const i of range(0, n)) {
+                            if (hasNulls && nulls[i] === 1u) { continue; }
+                            f += f64(c.values[i]) / unit;
+                        }
+                        b.count = live; b.decs = true; b.dsum = decOf(s.sum, c.scale); b.fsum = f - accs[0].fsum;
+                        let acc = accs[0]; mergeAcc(acc, b, kind); acc.fsum = f; accs[0] = acc; return true;
+                    } else { b.count = live; b.best = c.value(extremeInts(c.values, nulls, n, kind === 2), ty); }
+                } else if (c.kind === "text" && kind !== 1 && plus === 0 && ty.name() === "TEXT") {
+                    // The least or greatest text by its dictionary's strings, a row's code compared only when it changes: the
+                    // min and max of Data Studio's text column head took a Value a row over 12M phrases.
+                    const codes = c.codes;
+                    const dict = c.dict;
+                    const hasNulls = nulls.length > 0;
+                    const most = kind === 2;
+                    let at: i64 = -1;
+                    if (c.sorted) {
+                        // A sorted dictionary's codes order as its strings: the extreme code is the extreme text, an integer
+                        // compare a row. Two strings compared a row were two thirds of MAX(URL) over 100M rows (1.0 s). An
+                        // interval sorts among the first entries (its first byte is 3): the row loop takes a dictionary with one.
+                        let k: i64 = 0;
+                        while (k < dict.size() && (dict.width(k) === 0 || dict.chars[dict.at[k]] <= 3u)) {
+                            if (intervalAt(dict, k)) { return false; }
+                            k += 1;
+                        }
+                        let best = 0u;
+                        for (const i of range(0, n)) {
+                            if (hasNulls && nulls[i] === 1u) { continue; }
+                            if (at < 0 || (most ? codes[i] > best : codes[i] < best)) { at = i; best = codes[i]; }
+                        }
+                    } else {
+                        for (const i of range(0, n)) {
+                            if (hasNulls && nulls[i] === 1u) { continue; }
+                            if (at < 0) { at = i; continue; }
+                            if (codes[i] === codes[at]) { continue; }
+                            const x = i64(codes[i]); const y = i64(codes[at]);
+                            // An interval is text that compares as an interval (compareValues): the row loop takes it.
+                            if (intervalAt(dict, x) || intervalAt(dict, y)) { return false; }
+                            const order = dict.compare(x, dict, y);
+                            if (most ? order > 0 : order < 0) { at = i; }
+                        }
+                    }
+                    b.count = live; b.best = c.value(at, ty);
+                } else {
+                    return false;
+                }
+            } break;
+        }
+        case "one": { return false; }
+        case "vals": { return false; }
+    }
+    let acc = accs[0];
+    mergeAcc(acc, b, kind);
+    accs[0] = acc;
+    return true;
+}
+/** Folds `n` rows into their groups (`ids`). `groups` are the groups the rows fall in, each once, and `local` each row's
+ * index there (touchedGroups): the typed paths sum in arrays of the batch's own groups, so a batch costs its rows, not
+ * every group so far (sized by all the groups, a GROUP BY of a million groups cost a million a batch). */
+function stepBatch(
+    accs: mut Vec<Acc>,
+    def: Aggregate,
+    spread: bool,
+    star: bool,
+    args: Vec<Reg>,
+    ids: Vec<i64>,
+    local: Vec<i64>,
+    groups: Vec<i64>,
+    n: i64,
+    one: bool
+): void {
+    const kind = def.step;
+    if (args.length === 0 || (kind === 0 && star)) {
+        if (one) { accs[0].count += n; return; }
+        // Counted in a plain array, then added once per group: a row never rewrites a whole Acc.
+        let counts: Vec<i64> = new Array(groups.length).fill(0);
+        for (const i of range(0, n)) { counts[local[i]] += 1; }
+        for (const g of range(0, groups.length)) { accs[groups[g]].count += counts[g]; }
+        return;
+    }
+    if (one && args.length === 1 && !def.nulls && stepOne(accs, kind, args[0], n, spread, 0, 0)) { return; }
+    const matched = args[0];
+    switch (matched.kind) {
+        case "col": { const c = matched.c; const ty = matched.ty;
+            if (c.kind === "int") {
+                const v = c.values; const nulls = c.nulls;
+                if (ty.name() === "INT" && (kind === 2 || kind === 3) && args.length === 1) {
+                    // max (2) or min (3) per group in plain arrays, compared with the group's best once.
+                    const ng = groups.length;
+                    let cnt: Vec<i64> = new Array(ng).fill(0);
+                    let best: Vec<i64> = new Array(ng).fill(0);
+                    const hasNulls = nulls.length > 0;
+                    for (const i of range(0, n)) {
+                        if (hasNulls && nulls[i] === 1u) { continue; }
+                        const g = local[i];
+                        const x = v[i];
+                        if (cnt[g] === 0 || (kind === 2 && x > best[g]) || (kind === 3 && x < best[g])) {
+                            best[g] = x;
+                        }
+                        cnt[g] += 1;
+                    }
+                    let dir: i64 = 1; if (kind === 3) { dir = -1; }
+                    for (const g of range(0, ng)) {
+                        if (cnt[g] === 0) { continue; }
+                        let acc = accs[groups[g]];
+                        acc.count += cnt[g];
+                        const b: Value = { kind: "int", v: best[g] };
+                        if (acc.best.isNull() || sqlCompare(b, acc.best) * dir > 0) { acc.best = b; }
+                        accs[groups[g]] = acc;
+                    }
+                    return;
+                }
+                if (ty.name() === "INT" && (kind === 0 || kind === 1) && args.length === 1 && !spread) {
+                    // Per-group partial count, sum and float sum in plain arrays, added to the groups once.
+                    const ng = groups.length;
+                    let cnt: Vec<i64> = new Array(ng).fill(0);
+                    let isum: Vec<i64> = new Array(ng).fill(0);
+                    let fsum: Vec<f64> = new Array(ng).fill(0.0);
+                    let pmin: Vec<i64> = new Array(ng).fill(0); let pmax: Vec<i64> = new Array(ng).fill(0);
+                    let unsafe = false;
+                    const hasNulls = nulls.length > 0;
+                    for (const i of range(0, n)) {
+                        if (hasNulls && nulls[i] === 1u) { continue; }
+                        const g = local[i];
+                        cnt[g] += 1;
+                        if (kind === 0) { continue; }
+                        const x = v[i];
+                        const s = isum[g];
+                        if ((x > 0 && s > I64_MAX - x) || (x < 0 && s < -I64_MAX - 1 - x)) {
+                            unsafe = true;
+                        } else {
+                            isum[g] = s + x;
+                        }
+                        if (isum[g] < pmin[g]) { pmin[g] = isum[g]; } if (isum[g] > pmax[g]) { pmax[g] = isum[g]; }
+                        fsum[g] += f64(x);
+                    }
+                    if (unsafe) {
+                        // A partial sum passed an i64: the batch again in 128 bits a group (wideSums).
+                        const wide = wideSums(v, nulls, n, local, ng, 0);
+                        for (const g of range(0, ng)) { foldIntegers(accs[groups[g]], wide[g]); }
+                        return;
+                    }
+                    for (const g of range(0, ng)) {
+                        if (cnt[g] === 0) { continue; }
+                        let b = new Acc(); b.count = cnt[g];
+                        if (kind === 1) {
+                            b.isum = isum[g]; b.pmin = pmin[g]; b.pmax = pmax[g]; b.fsum = fsum[g];
+                        }
+                        mergeAcc(accs[groups[g]], b, kind);
+                    }
+                    return;
+                }
+                if (ty.name() === "INT" && (kind === 0 || kind === 1) && args.length === 1) {
+                    for (const i of range(0, n)) {
+                        if (nulls.length > 0 && nulls[i] === 1u) { continue; }
+                        const g = ids[i];
+                        if (kind === 0) { accs[g].count += 1; continue; }
+                        const x = v[i];
+                        accs[g].count += 1;
+                        stepInteger(accs[g], x);
+                        const f = f64(x);
+                        accs[g].fsum += f;
+                        if (spread) {
+                            const moments = stepVariance(accs[g].mean, accs[g].m2, f, accs[g].count);
+                            accs[g].mean = moments.mean; accs[g].m2 = moments.m2;
+                        }
+                    }
+                    return;
+                }
+            } else if (c.kind === "float") {
+                const v = c.values; const nulls = c.nulls;
+                if ((kind === 2 || kind === 3) && args.length === 1) {
+                    // As the integer case; NaN orders above every number, as compareValues has it.
+                    const ng = groups.length;
+                    let cnt: Vec<i64> = new Array(ng).fill(0);
+                    let best: Vec<f64> = new Array(ng).fill(0.0);
+                    const hasNulls = nulls.length > 0;
+                    for (const i of range(0, n)) {
+                        if (hasNulls && nulls[i] === 1u) { continue; }
+                        const g = local[i];
+                        const x = v[i];
+                        const b = best[g];
+                        if (
+                            cnt[g] === 0
+                                || (kind === 2 && (x > b || (x !== x && b === b)))
+                                || (kind === 3 && (x < b || (b !== b && x === x)))
+                        ) {
+                            best[g] = x;
+                        }
+                        cnt[g] += 1;
+                    }
+                    let dir: i64 = 1; if (kind === 3) { dir = -1; }
+                    for (const g of range(0, ng)) {
+                        if (cnt[g] === 0) { continue; }
+                        let acc = accs[groups[g]];
+                        acc.count += cnt[g];
+                        const b: Value = { kind: "float", v: best[g] };
+                        if (acc.best.isNull() || sqlCompare(b, acc.best) * dir > 0) { acc.best = b; }
+                        accs[groups[g]] = acc;
+                    }
+                    return;
+                }
+                if ((kind === 0 || kind === 1) && args.length === 1 && !spread) {
+                    const ng = groups.length;
+                    let cnt: Vec<i64> = new Array(ng).fill(0);
+                    let fsum: Vec<f64> = new Array(ng).fill(0.0);
+                    const hasNulls = nulls.length > 0;
+                    for (const i of range(0, n)) {
+                        if (hasNulls && nulls[i] === 1u) { continue; }
+                        const g = local[i];
+                        cnt[g] += 1;
+                        if (kind === 1) { fsum[g] += v[i]; }
+                    }
+                    for (const g of range(0, ng)) {
+                        if (cnt[g] === 0) { continue; }
+                        let acc = accs[groups[g]];
+                        acc.count += cnt[g];
+                        if (kind === 1) { acc.ints = false; acc.fsum += fsum[g]; }
+                        accs[groups[g]] = acc;
+                    }
+                    return;
+                }
+                if ((kind === 0 || kind === 1) && args.length === 1) {
+                    for (const i of range(0, n)) {
+                        if (nulls.length > 0 && nulls[i] === 1u) { continue; }
+                        const g = ids[i];
+                        accs[g].count += 1;
+                        if (kind === 0) { continue; }
+                        const f = v[i];
+                        accs[g].ints = false;
+                        accs[g].fsum += f;
+                        if (spread) {
+                            const moments = stepVariance(accs[g].mean, accs[g].m2, f, accs[g].count);
+                            accs[g].mean = moments.mean; accs[g].m2 = moments.m2;
+                        }
+                    }
+                    return;
+                }
+            } else if (c.kind === "decimal") {
+                const v = c.values; const highs = c.highs; const scale = c.scale; const nulls = c.nulls;
+                // count and sum of one scale per group on the coefficients, added to each group
+                // once (Q1's sums went through a Value per row); a group past 64 bits leaves
+                // the whole batch to the row loop, which rounds as decAdd does.
+                if (
+                    scale >= 0 && highs.length === 0 && (kind === 0 || kind === 1) && args.length === 1 && !spread
+                ) {
+                    const ng = groups.length;
+                    let cnt: Vec<i64> = new Array(ng).fill(0);
+                    let csum: Vec<i64> = new Array(ng).fill(0);
+                    // The float sum (avg, total) continues each group's own sum value by value, as the row loop does: 0.1 + 0.2
+                    // is not the sum of the coefficients over the unit, and a disk continuation must agree to the bit.
+                    const unit = unitOf(scale);
+                    let fsum: Vec<f64> = new Array(ng).fill(0.0);
+                    for (const g of range(0, ng)) { fsum[g] = accs[groups[g]].fsum; }
+                    let fits = true;
+                    const hasNulls = nulls.length > 0;
+                    for (const i of range(0, n)) {
+                        if (hasNulls && nulls[i] === 1u) { continue; }
+                        const g = local[i];
+                        cnt[g] += 1;
+                        if (kind === 0) { continue; }
+                        const x = v[i];
+                        const s = csum[g];
+                        if ((x > 0 && s > I64_MAX - x) || (x < 0 && s < -I64_MAX - 1 - x)) {
+                            fits = false;
+                            break;
+                        }
+                        csum[g] = s + x;
+                        fsum[g] += f64(x) / unit;
+                    }
+                    if (fits) {
+                        for (const g of range(0, ng)) {
+                            if (cnt[g] === 0) { continue; }
+                            let acc = accs[groups[g]];
+                            acc.count += cnt[g];
+                            if (kind === 1) {
+                                acc.decs = true; acc.fsum = fsum[g];
+                                if (!acc.dover) {
+                                    const t = decAdd(acc.dsum, decOf(csum[g], scale));
+                                    if (t !== undefined) { acc.dsum = t; } else { acc.dover = true; }
+                                }
+                            }
+                            accs[groups[g]] = acc;
+                        }
+                        return;
+                    }
+                }
+            } break;
+        }
+        case "one": { break; }
+        case "vals": { break; }
+    }
+    let a: Vec<Value> = [];
+    for (const x of args) { a.push({ kind: "null" }); }
+    for (const i of range(0, n)) {
+        for (const k of range(0, args.length)) { a[k] = regAt(args[k], i); }
+        if (!def.nulls && a[0].isNull()) { continue; }
+        // The state steps in its cell: a copy taken out shares its list, so a collecting aggregate (PERCENTILE_APPROX) copied
+        // the group's whole list at each row (59.5 s for 33.7M usage rows).
+        step(accs[ids[i]], kind, a);
+    }
+}
+/** Merges group `g` of `from` into `into`, all but its PairSet pairs (the partition's merge adds those); the group's id in `into`. */
+export function mergeGroup(into: mut Groups, from: Groups, g: i64, plans: Vec<AggPlan>): i64 {
+    let target: i64 = -1;
+    if (from.nullKey[g]) {
+        if (into.nullGroup < 0) { into.nullGroup = into.add(0, b"", true, keysOfGroup(from, g)); }
+        target = into.nullGroup;
+    } else {
+        const next = into.count();
+        if (into.ints) { target = into.imap.merge(from.ikeys[g], next, (old) => { return old; }); }
+        else { target = into.smap.merge(from.skeys[g], next, (old) => { return old; }); }
+        if (target === next) { into.add(from.ikeys[g], from.skeys[g], false, keysOfGroup(from, g)); }
+    }
+    for (const a of range(0, plans.length)) {
+        if (plans[a].ints) { continue; }
+        if (plans[a].collects) { for (const e of from.entries[a][g]) { into.entries[a][target].push(e); } continue; }
+        mergeAcc(into.accs[a][target], from.accs[a][g], plans[a].def.step);
+    }
+    return target;
+}
+export function Groups.partOf(self: Groups, g: i64): i64 {
+    if (self.nullKey[g]) { return 0; }
+    if (self.ints) { return partOfInt(self.ikeys[g]); }
+    return partOfBytes(self.skeys[g]);
+}
+
+/** The columns of an aggregation's input that its keys and aggregates read. */
+export function aggregateReads(r: Rel): Vec<bool> {
+    let xs: Vec<X> = [];
+    for (const x of r.exprs) { xs.push(x); }
+    for (const a of r.aggs) {
+        for (const x of a.args) { xs.push(x); }
+        for (const x of a.filter) { xs.push(x); }
+        for (const x of a.order) { xs.push(x); }
+    }
+    return alsoRead(emptyNeed(r.kids[0].out.length), xs);
+}
+/** GROUP BY: each task folds its morsels into its own groups, split by key partition; each
+ * partition then merges every task's share and finishes its groups. */
+// ----- One columnar hash aggregate for the stored graph -----
+// The resident executor's own Groups/accumulate/finishGroups fed the stored input's batches, for every aggregate.
+// Groups past the statement's state fold in passes, each the groups whose keys hash to it: the input goes once to pages by
+// pass, and each pass reads its own (StoredQuery.hashStep, Spill).
+// The stored engine grouped by sorting every input row and folding rows one at a time: TPC-H Q1 at SF1 took minutes.
+/** A stored hash aggregate's groups: typed groups (`typed`, one table) when its keys and aggregates admit them
+ * (typedGroupable), else Groups with an Acc a group and aggregate; `pass` of `passes` is the pass they fold. */
+export type HashGrouped = {
+    plan: Rel;
+    plans: Vec<AggPlan>;
+    gs: Groups;
+    typed: Vec<TypedGroups>;
+    ctx: Ctx;
+    inputRows: i64;
+    pass: i64;
+    passes: i64;
+    /** A key typed groups could not hold (untypedKey): every pass folds generic groups. */
+    generic: bool;
+};
+/** Admitted state bytes per group of a stored hash aggregate (HashGrouped): a typed group's entry and a text key's
+ * string, else its keys, one Acc per aggregate and the key map entry. */
+export function hashGroupBytes(r: Rel): i64 {
+    if (r.op !== AGG || r.kids.length !== 1) { return 256 + 64 * r.exprs.length + 320 * r.aggs.length; }
+    let planned: Option<Vec<AggPlan>> = undefined;
+    try { planned = Option.some(aggPlans(r, types(r.kids[0]))); } catch {}
+    if (planned !== undefined && typedGroupable(r, planned)) {
+        let entry = typedEntryBytes(r, planned);
+        for (const t of types(r)) { if (t.name() === "TEXT") { entry += 32; } }
+        return entry;
+    }
+    return 256 + 64 * r.exprs.length + 320 * r.aggs.length;
+}
+/** The bytes an input row adds to the groups of `r`: a kept value for each aggregate that collects (DISTINCT or ORDER BY). */
+export function hashRowBytes(r: Rel): i64 {
+    let n: i64 = 0;
+    for (const a of r.aggs) { if (a.distinct || a.order.length > 0) { n += 48; } }
+    return n;
+}
+/** The pass of PASSES that each row of B goes to by its KEYS (stored.vok Spill). Equal keys hash alike whatever their
+ * types (partWord), so a hash join's sides and a group's rows meet in the same pass. A key column hashes as a whole
+ * with no Value made where it can: a Value and the order bytes of each row's key took a third of a 30-day count of
+ * distinct users by day (2.5M rows, 64 passes). */
+export function hashParts(b: Batch, keys: Vec<X>, ctx: Ctx, passes: i64): Vec<i64> throws DbError {
+    let parts: Vec<i64> = new Array(b.n).fill(0);
+    if (passes <= 1 || b.n === 0 || keys.length === 0) { return parts; }
+    let hashes: Vec<u64> = new Array(b.n).fill(0u);
+    for (const x of keys) { partWords(evalBatch(x, b, ctx), b.n, hashes); }
+    const count = unsigned(passes, 64);
+    for (const i of range(0, b.n)) { parts[i] = i64((hashes[i] >> 32u) % count); }
+    return parts;
+}
+/** Mixes each of the N values of REG into HASHES by its word (partWord), a column at a time where it has a typed one. */
+function partWords(reg: Reg, n: i64, hashes: mut Vec<u64>): void {
+    switch (reg.kind) {
+        case "col": { const c = reg.c; const ty = reg.ty;
+            switch (c.kind) {
+                case "int": { const values = c.values; const nulls = c.nulls;
+                    if (ty.kind === "int" || ty.kind === "temporal") {
+                        let unit: i64 = -1; if (ty.kind === "temporal") { unit = ty.unit; }
+                        for (const i of range(0, n)) {
+                            let w = TYPED_NULL_WORD;
+                            if (nulls.length === 0 || !c.isNull(i)) {
+                                if (unit < 0) { w = unsigned(values[i], 64); } else { w = unsigned(micros(values[i], unit), 64); }
+                            }
+                            hashes[i] = mix64(hashes[i] ^ w);
+                        }
+                        return;
+                    } break;
+                }
+                case "text": { const codes = c.codes; const dict = c.dict; const nulls = c.nulls;
+                    const chars = dict.chars; const at = dict.at;
+                    for (const i of range(0, n)) {
+                        let w = TYPED_NULL_WORD;
+                        if (nulls.length === 0 || nulls[i] !== 1u) {
+                            const code = i64(codes[i]); w = chars.hashAt(at[code], at[code + 1]);
+                        }
+                        hashes[i] = mix64(hashes[i] ^ w);
+                    }
+                    return;
+                }
+                case "float": { const values = c.values; const nulls = c.nulls;
+                    for (const i of range(0, n)) {
+                        let w = TYPED_NULL_WORD; if (nulls.length === 0 || !c.isNull(i)) { w = floatWord(values[i]); }
+                        hashes[i] = mix64(hashes[i] ^ w);
+                    }
+                    return;
+                }
+                case "decimal": { break; } case "vector": { break; } case "blob": { break; } case "mixed": { break; }
+            } break;
+        }
+        case "one": { const w = partWord(reg.v); for (const i of range(0, n)) { hashes[i] = mix64(hashes[i] ^ w); } return; }
+        case "vals": { break; }
+    }
+    for (const i of range(0, n)) { hashes[i] = mix64(hashes[i] ^ partWord(regAt(reg, i))); }
+}
+/** A key value's word in hashParts: values that are equal have equal words whatever their types, as their orderValues
+ * bytes are equal. A number that is whole is its integer (1, 1.0 and 1.00 are 1), another its f64's bits; a DATE is
+ * its midnight's microseconds; a text is its string's hash, as a dictionary's (bytes.hashAt). */
+function partWord(v: Value): u64 {
+    switch (v.kind) {
+        case "null": { return TYPED_NULL_WORD; }
+        case "boolean": { const x = v.v; if (x) { return 3u; } return 2u; }
+        case "int": { const x = v.v; return unsigned(x, 64); }
+        case "float": { const x = v.v; return floatWord(x); }
+        case "decimal": { const d = v.d;
+            const whole = intOf(d); if (whole !== undefined) { return unsigned(whole, 64); }
+            return floatWord(decFloat(d));
+        }
+        case "temporal": { const x = v.v; const u = v.unit; return unsigned(micros(x, u), 64); }
+        case "text": { const s = v.v; return s.hash(); }
+        case "vector": { return orderValues([v]).hash(); }
+        case "blob": { return orderValues([v]).hash(); }
+    }
+}
+/** A float's word (partWord): a whole one within the i64 range is its integer, NaN one word, -0 is 0. */
+function floatWord(f: f64): u64 {
+    if (f !== f) { return 9221120237041090560u; }
+    if (f >= -9223372036854775808.0 && f < 9223372036854775808.0 && floor(f) === f) { return unsigned(i64(f), 64); }
+    return f64Bits(f);
+}
+/** Set operation R (UNION, INTERSECT, EXCEPT, and the ALL forms but UNION ALL) as groups of whole rows, so it folds by
+ * hash in passes as any GROUP BY does. A right row carries a tag of 1, a left row NULL: a group's count(*) and
+ * count(tag) are the rows of both sides and of the right side. An ALL form numbers each side's equal rows first
+ * (row_number), so the k-th copy of a row is a row of its own. Groups take NULLs as equal, as set operations do. */
+export function setGroups(r: Rel): Rel {
+    const n = r.out.length;
+    const all = r.kind === INTERSECT_ALL || r.kind === EXCEPT_ALL;
+    let sides: Vec<Rel> = [];
+    for (const side of range(0, 2)) {
+        let input = r.kids[side];
+        if (all) {
+            let partition: Vec<X> = [];
+            for (const c of range(0, n)) { partition.push(colX(c, input.out[c].ty)); }
+            let outs = input.out; outs.push(out("k", "", { kind: "int" }));
+            let numbered = rel(WINDOW, [input], outs);
+            numbered.wins = [
+                {
+                    agg: {
+                        name: "row_number",
+                        args: [],
+                        direct: [],
+                        distinct: false,
+                        star: false,
+                        filter: [],
+                        order: [],
+                        desc: []
+                    },
+                    partition: partition,
+                    order: [],
+                    desc: [],
+                    nullsFirst: [],
+                    rows: true,
+                    groups: false,
+                    exclude: 0,
+                    framed: false,
+                    start: undefined,
+                    end: undefined
+                }
+            ];
+            input = numbered;
+        }
+        let exprs: Vec<X> = [];
+        for (const c of range(0, input.out.length)) { exprs.push(colX(c, input.out[c].ty)); }
+        let tag = constX(side === 0 ? { kind: "null" } : { kind: "int", v: 1 });
+        tag.ty = { kind: "int" };
+        exprs.push(tag);
+        let outs = input.out; outs.push(out("tag", "", { kind: "int" }));
+        let tagged = rel(PROJECT, [input], outs); tagged.exprs = exprs;
+        sides.push(tagged);
+    }
+    let union = rel(SETOP, sides, sides[0].out); union.kind = UNION_ALL;
+    const width = union.out.length - 1;
+    let keys: Vec<X> = [];
+    for (const c of range(0, width)) { keys.push(colX(c, union.out[c].ty)); }
+    let outs = union.out.slice(0, width);
+    if (r.kind === UNION) {
+        let grouped = rel(AGG, [union], r.out); grouped.exprs = keys; grouped.profile = r.profile;
+        return grouped;
+    }
+    outs.push(out("rows", "", { kind: "int" })); outs.push(out("right", "", { kind: "int" }));
+    let grouped = rel(AGG, [union], outs); grouped.exprs = keys;
+    grouped.aggs = [
+        {name: "count", args: [], direct: [], distinct: false, star: true, filter: [], order: [], desc: []},
+        {
+            name: "count",
+            args: [colX(width, { kind: "int" })],
+            direct: [],
+            distinct: false,
+            star: false,
+            filter: [],
+            order: [],
+            desc: []
+        }
+    ];
+    const rows = colX(width, { kind: "int" });
+    const right = colX(width + 1, { kind: "int" });
+    const none = constX({ kind: "int", v: 0 });
+    // INTERSECT: rows on both sides; EXCEPT: rows on the left side only.
+    let kept = node(EQ, [right, none]);
+    if (r.kind === INTERSECT || r.kind === INTERSECT_ALL) {
+        kept = node(AND, [node(GT, [right, none]), node(LT, [right, rows])]);
+    }
+    let filtered = rel(FILTER, [grouped], outs); filtered.pred = [kept];
+    let columns: Vec<X> = [];
+    for (const c of range(0, n)) { columns.push(colX(c, outs[c].ty)); }
+    let projected = rel(PROJECT, [filtered], r.out); projected.exprs = columns; projected.profile = r.profile;
+    return projected;
+}
+/** The bytes a row of `columns` columns holds in a resident batch, by the estimates: a value of up to 32 bytes a cell. */
+export function residentRowBytes(columns: i64): i64 { return 64 + 32 * columns; }
+/** The bytes aggregate `r` holds on the resident executor, by the estimates. Typed groups (typedGroupable): a group holds
+ * its key words, its hash, two slots, each aggregate's state (9 bytes a count, 17 a sum, 25 an extreme) and a reference
+ * to a text key's string in its dictionary. The tasks hold the groups their rows made (at most the input rows, at most every group in each task), and the
+ * partitions' merge holds every group once more. Other groups hold an Acc an aggregate (hashGroupBytes). DISTINCT
+ * aggregates hold their pairs too (distinctPairBytes). `capped`: the typed groups check their state, pairs included, as
+ * they grow (Ctx.stateBytes, TypedGroups.bytes), so they count nothing here: charged 64 bytes an input row, ClickBench's
+ * COUNT(DISTINCT UserID) GROUP BY RegionID at 100M rows took the disk strategy, single-threaded, past 75 s; resident, 2.1 s. */
+export function residentGroupState(r: Rel, capped: bool): i64 {
+    let groups = r.est; if (groups < 1.0) { groups = 1.0; }
+    if (r.op !== AGG || r.kids.length !== 1) { return i64(groups * f64(hashGroupBytes(r))); }
+    let input = r.kids[0].est; if (input < 1.0) { input = 1.0; } const pairs = i64(input * f64(distinctPairBytes(r)));
+    let plans: Vec<AggPlan> = [];
+    try { plans = aggPlans(r, types(r.kids[0])); } catch { return pairs + i64(groups * f64(hashGroupBytes(r))); }
+    if (!typedGroupable(r, plans)) { return pairs + i64(groups * f64(hashGroupBytes(r))); }
+    if (capped) { return 0; }
+    let entry = typedEntryBytes(r, plans);
+    let held = groups * f64(Task.cores()); if (input < held) { held = input; } if (held < groups) { held = groups; }
+    return pairs + i64((held + groups) * f64(entry));
+}
+/** Whether the resident executor folds aggregate `r` (aggregateRel): fixed-state aggregates, and DISTINCT ones of one
+ * argument: of an integer column it keeps (group, value) pairs in a PairSet (AggPlan.ints), of another its tasks collect a
+ * value a row (Groups.entries). Refused, a COUNT(DISTINCT userId) of 826k rows folded on one core of the stored path, 3.5 s. */
+export function residentGroupable(r: Rel): bool {
+    if (r.op !== AGG || r.kids.length !== 1) { return false; }
+    for (const a of r.aggs) {
+        if (a.order.length > 0) { return false; }
+        const found = aggregate(a.name, a.star);
+        if (found === undefined || found.step === 11) { return false; }
+        if (a.distinct && (a.args.length !== 1 || found.nulls)) { return false; }
+        const choice = aggregateFinalizationChoice(a.name, a.star, false, a.args.length);
+        if (choice === undefined || choice.shape !== "kernel") { return false; }}
+    return true;
+}
+/** The most bytes a PairSet holds for an input row of `r`: a slot of 17 bytes at half load, its growth, and the task's
+ * bucketed copy; at most a pair a row for each DISTINCT aggregate. */
+function distinctPairBytes(r: Rel): i64 {
+    let n: i64 = 0;
+    for (const a of r.aggs) { if (a.distinct) { n += 64; } }
+    return n;
+}
+export function beginHashGrouped(r: Rel, ctx: Ctx): HashGrouped throws DbError {
+    const plans = aggPlans(r, types(r.kids[0]));
+    let grouped: HashGrouped = {
+        plan: r,
+        plans: plans,
+        gs: new Groups(0, [], false),
+        typed: [],
+        ctx: ctx,
+        inputRows: 0,
+        pass: 0,
+        passes: 1,
+        generic: false
+    };
+    grouped.restart(0, 1);
+    return grouped;
+}
+/** Folds one input batch; the state bytes the groups now hold (TypedGroups.bytes, or hashGroupBytes a group and
+ * hashRowBytes a row). */
+export function HashGrouped.push(self: mut HashGrouped, b: Batch): i64 throws DbError {
+    // The table leaves `typed` while it folds, so it is the only copy and grows in place.
+    if (self.typed.length === 1) {
+        let tg = self.typed[0];
+        self.typed = [];
+        if (b.n > 0) { tg.fold(self.plan, b, self.ctx); self.inputRows += b.n; }
+        try {
+            return tg.bytes();
+        } finally {
+            self.typed = [tg];
+        }
+    }
+    if (b.n > 0) { accumulate(self.gs, self.plan, self.plans, b, self.ctx); self.inputRows += b.n; }
+    return self.gs.count() * hashGroupBytes(self.plan) + self.inputRows * hashRowBytes(self.plan);
+}
+/** Empty groups for pass PASS of PASSES, which folds the rows its input's pages hold (stored.vok Spill): typed groups
+ * (about a tenth of an Acc's group; with Groups, ClickBench Q17 passed the statement's 3.36 GB) when the keys and
+ * aggregates admit them. */
+export function HashGrouped.restart(self: mut HashGrouped, pass: i64, passes: i64): void {
+    self.pass = pass;
+    self.passes = passes;
+    self.inputRows = 0;
+    if (!self.generic && typedGroupable(self.plan, self.plans)) {
+        self.typed = [typedGroups(self.plan, self.plans)];
+        return;
+    }
+    const ints = self.plan.exprs.length === 1 && keyIsInt(self.plan.exprs[0], types(self.plan.kids[0]));
+    self.gs = new Groups(self.plan.exprs.length, self.plans, ints);
+}
+/** The groups as rows; an aggregate without GROUP BY has one row even over no rows. */
+export function HashGrouped.finish(self: mut HashGrouped): Batch throws DbError {
+    if (self.typed.length === 1) {
+        const tg = self.typed[0];
+        self.typed = [];
+        return tg.finish(self.plan, self.plans, self.ctx, undefined);
+    }
+    if (self.plan.exprs.length === 0 && self.gs.count() === 0) { self.gs.add(0, b"", false, []); }
+    try {
+        return finishGroups(self.gs, self.plan, self.plans, self.ctx);
+    } finally {
+        self.gs = new Groups(0, [], false);
+    }
+}
+export function hashJoinable(r: Rel): bool {
+    if (r.op !== JOIN || r.kids.length !== 2 || r.lkeys.length !== r.rkeys.length) { return false; }
+    if (r.kind === SEMI || r.kind === ANTI) { return true; }
+    return r.kind === INNER || r.kind === LEFT;
+}
+/** Bytes a build row of COLUMNS read columns holds once built: its cells (as charged) plus its key slot, row index and
+ * hash entry. */
+export function hashJoinRowBytes(columns: i64): i64 { return 96 + 48 * columns; }
+// A GROUP BY whose keys are integers (INT, BOOL, a date or time) or text folds in typed groups: each key a 64-bit word
+// (a text key the id of its string in the groups' own table, interned once per dictionary entry of a batch), the groups
+// in one open-addressing table of words, and each aggregate's state an array a group. DuckDB's grouped aggregate hash
+// table does the same (aggregate_hashtable.cpp). Groups encoded a byte key a row and kept an Acc a group and
+// aggregate, which a batch made again and merged for each group it touched: ClickBench's Q16 took 6 s on 1M rows.
+
+/** A key's words over a batch's rows; a text key's word is its string's hash, and the string is `dict.get(codes[i])`. */
+export type KeyWords = { words: Vec<i64>; nulls: bytes; dict: Texts; codes: Vec<u32>; };
+/** An aggregate of step KIND with no group yet. */
+export function emptyAgg(kind: i64, star: bool, distinct: bool, floats: bool): TypedAgg {
+    return {
+        kind: kind,
+        star: star,
+        distinct: distinct,
+        real: false,
+        floats: floats,
+        dscale: -1,
+        ty: { kind: "int" },
+        cnt: [],
+        isum: [],
+        pmin: [],
+        pmax: [],
+        fsum: [],
+        ibest: [],
+        fbest: [],
+        tvals: [],
+        big: b"",
+        wide: new Map<i64, Acc>(),
+        textHeld: 0,
+        set: pairSet(),
+        tbest: []
+    };
+}
+/** One aggregate's state a group. `cnt`: its inputs. An integer sum: its running total and the least and greatest of
+ * its running totals (func.vok's shifted-prefix state, so its overflow history is the row loop's) and its float sum. An
+ * extreme: its best integer, float or string (`tvals`, where `cnt` > 0). A group whose integer sum leaves an i64, or whose
+ * argument is of another kind, keeps an Acc in `wide` (`big` marks it). `textHeld`: the bytes of the text bests. A DISTINCT aggregate's (group, value)
+ * pairs are in `set`. */
+export type TypedAgg = {
+    kind: i64;
+    star: bool;
+    distinct: bool;
+    real: bool;
+    floats: bool;
+    dscale: i64;
+    ty: Type;
+    cnt: Vec<i64>;
+    isum: Vec<i64>;
+    pmin: Vec<i64>;
+    pmax: Vec<i64>;
+    fsum: Vec<f64>;
+    ibest: Vec<i64>;
+    fbest: Vec<f64>;
+    tvals: Vec<string>;
+    big: bytes;
+    wide: Map<i64, Acc>;
+    textHeld: i64;
+    set: PairSet;
+    tbest: Vec<i64>;
+};
+/** `words`: `width` words a group, its keys and then a word of their NULL bits; a text key's word is its string's hash.
+ * `trefs`: the text keys' strings, `nt` a group (`tpos`: a key's place among them, -1 for another key), compared when
+ * the words agree: a string's dictionary in `tdicts` (high 32 bits) and its code there, -1 for NULL. `tdictAt`: a key's
+ * dictionary in `tdicts` for the batch its keyWords made, -1 until a group takes one. A string a group made each group's
+ * strings shared: freeing a query's task tables read and decremented millions of string headers on one thread (40% of
+ * ClickBench Q12's CPU). The pieces own the strings of a `computed` text key (not a column), whose batch dictionaries
+ * would stay for them, and of every key when the scan is `windowed`: the windows after it do not keep its columns
+ * (TypedGroups.ownTexts, `textBytes` of them; typedPass). `hashes`: each group's hash, so another task's equal group has
+ * the same hash and partition.
+ * `slots`: a group + 1 a slot, at most half full. `codeHash`: a batch's dictionary strings' hashes, valid where
+ * `codeStamps` holds the batch's `stamp`. `known`: each text key's dictionary hashes of the part its rows come from
+ * (Part.textHashes; empty: none), set before each batch. `probed`: the rows that probed the table, not those that took the previous
+ * row's group. `rows`: the rows folded, this pass's only. `kernels`: the group kernel's runs folded (foldSlots). `touch`: what TypedGroups.ids read ahead, kept so the reads stay. `ordered`: the one integer key's groups were all made in
+ * ascending key order and are not in `slots` (TypedGroups.ids): rows stored in key order make a group by appending it.
+ * TPC-H Q18's GROUP BY l_orderkey probed and placed each of 15M groups in a table far past the cache, then partitioned them
+ * and merged them again; ordered tasks hold key ranges of their own, so only the groups at their ends can meet (orderedJoin). */
+export type TypedGroups = {
+    keys: Vec<i64>;
+    derive: Vec<X>;
+    pass: i64;
+    passes: i64;
+    scales: Vec<i64>;
+    text: Vec<bool>;
+    width: i64;
+    words: Vec<i64>;
+    hashes: Vec<u64>;
+    slots: Vec<i64>;
+    count: i64;
+    trefs: Vec<i64>;
+    tdicts: Vec<Texts>;
+    tdictAt: Vec<i64>;
+    windowed: bool;
+    computed: Vec<bool>;
+    textBytes: i64;
+    nt: i64;
+    tpos: Vec<i64>;
+    aggs: Vec<TypedAgg>;
+    entry: i64;
+    codeHash: Vec<u64>;
+    codeStamps: Vec<i64>;
+    known: Vec<Vec<u64>>;
+    stamp: i64;
+    probed: i64;
+    touch: i64;
+    rows: i64;
+    kernels: i64;
+    ordered: bool;
+    tally: Vec<u32>;
+    heavy: bytes;
+    // The group of each value of a lone integer key whose values stay within NEAR_PLACES of each other: the value less
+    // `nearLo` is its place, -1 a value not seen (TypedGroups.ids). It lives as long as the table, not a batch.
+    near: Vec<i64>;
+    nearLo: i64;
+};
+/** The most places of TypedGroups.near: 512 KB of group numbers, in the second cache level. */
+export const NEAR_PLACES: i64 = 65536;
+/** A task's typed groups ordered by partition (`order`, from `starts`), with each DISTINCT aggregate's pairs by partition
+ * as (index in the partition's order, value) pairs. `spread`: a task's rows by partition (TypedGroups.spread), with no groups. */
+export type TypedPiece = {
+    tg: TypedGroups;
+    order: Vec<i64>;
+    starts: Vec<i64>;
+    inputRows: i64;
+    pairs: Vec<Vec<Vec<i64>>>;
+    need: i64;
+    spread: Vec<Vec<Batch>>;
+};
+export const TYPED_NULL_WORD = 7046029254386353131u;
+
+/** Whether aggregate `r` folds in typed groups: one to 63 keys of an integer kind or text, and aggregates that count, sum,
+ * average or take an extreme (no spread), without FILTER, ORDER BY or direct arguments, DISTINCT only over one integer
+ * column (AggPlan.ints). */
+export function typedGroupable(r: Rel, plans: Vec<AggPlan>): bool {
+    if (r.exprs.length === 0 || r.exprs.length > 63) { return false; }
+    const ts = types(r);
+    for (const j of range(0, r.exprs.length)) {
+        const t = ts[j];
+        if (t.kind === "float") {
+            return false;
+        } else if (t.kind === "vector") {
+            return false;
+        } else if (t.kind === "blob") {
+            return false;
+        }
+    }
+    for (const a of range(0, r.aggs.length)) {
+        const agg = r.aggs[a]; const kind = plans[a].def.step;
+        if (
+            agg.filter.length > 0
+                || agg.order.length > 0
+                || agg.direct.length > 0
+                || plans[a].collects
+                && !plans[a].ints
+        ) {
+            return false;
+        }
+        if (kind < 0 || kind > 3 || spreads(agg.name) || agg.args.length > 1) { return false; }
+        if (kind !== 0 && agg.args.length !== 1) { return false; }
+    }
+    return true;
+}
+/** The keys of R that typed groups hash (`kept`, R's key indexes) and each key's expression over their columns (`derive`):
+ * a key that is another key plus, minus or times integer constants (ClickBench Q35's ClientIP - 1, - 2 and - 3) is not
+ * hashed and compared a row, but computed from that key once a group (TypedGroups.finish). A key equal to an earlier one
+ * is computed from it too. */
+type TypedKeys = { kept: Vec<i64>; derive: Vec<X>; };
+function typedKeys(r: Rel): TypedKeys {
+    const ts = types(r); const n = r.exprs.length;
+    // A root is a key no other key computes; another key is computed from a root it holds.
+    let root: Vec<bool> = [];
+    for (const j of range(0, n)) {
+        let free = true;
+        for (const i of range(0, n)) {
+            if (i !== j && ((i < j && sameX(r.exprs[i], r.exprs[j])) || offsetOf(r.exprs[j], r.exprs[i]))) {
+                free = false;
+            }
+        }
+        root.push(free);
+    }
+    let base: Vec<i64> = new Array(n).fill(-1);
+    for (const j of range(0, n)) {
+        if (root[j] || ts[j].name() !== "INT") { continue; }
+        for (const i of range(0, n)) {
+            if (
+                root[i]
+                    && i !== j
+                    && ts[i].name() === "INT"
+                    && (sameX(r.exprs[i], r.exprs[j]) || offsetOf(r.exprs[j], r.exprs[i]))
+            ) {
+                base[j] = i;
+                break;
+            }
+        }
+    }
+    // A constant key is the same in every group: ClickBench Q34's GROUP BY 1, URL hashed the 1 with each URL.
+    let constant: Vec<bool> = new Array(n).fill(false);
+    let other = false;
+    for (const j of range(0, n)) { if (r.exprs[j].op === CONST) { constant[j] = true; } else { other = true; } }
+    let kept: Vec<i64> = []; let at: Vec<i64> = new Array(n).fill(-1);
+    for (const j of range(0, n)) { if (base[j] < 0 && !(constant[j] && other)) { at[j] = kept.length; kept.push(j); } }
+    let derive: Vec<X> = [];
+    for (const j of range(0, n)) {
+        if (at[j] >= 0) {
+            derive.push(colX(at[j], ts[j]));
+        } else if (base[j] < 0) {
+            derive.push(r.exprs[j]);
+        } else {
+            derive.push(onKey(r.exprs[j], r.exprs[base[j]], colX(at[base[j]], ts[base[j]])));
+        }
+    }
+    return { kept: kept, derive: derive };
+}
+/** Whether X is BASE plus, minus or times integer constants, BASE strictly inside it. */
+function offsetOf(x: X, base: X): bool {
+    if ((x.op !== ADD && x.op !== SUBTRACT && x.op !== MUL) || x.kids.length !== 2) { return false; }
+    for (const k of range(0, 2)) {
+        const c = x.kids[k]; const other = x.kids[1 - k];
+        if (c.op === CONST && c.v.kind === "int" && (sameX(other, base) || offsetOf(other, base))) { return true; }
+    }
+    return false;
+}
+/** X with its subtree BASE replaced by COL. */
+function onKey(x: X, base: X, col: X): X {
+    if (sameX(x, base)) { return col; }
+    let out = x;
+    let kids: Vec<X> = [];
+    for (const k of x.kids) { kids.push(onKey(k, base, col)); }
+    out.kids = kids;
+    return out;
+}
+export function typedGroups(r: Rel, plans: Vec<AggPlan>): TypedGroups {
+    const tk = typedKeys(r);
+    let text: Vec<bool> = []; const ts = types(r); for (const j of tk.kept) { text.push(ts[j].name() === "TEXT"); }
+    let aggs: Vec<TypedAgg> = [];
+    for (const a of range(0, r.aggs.length)) {
+        const agg = r.aggs[a];
+        aggs.push(emptyAgg(plans[a].def.step, agg.star || agg.args.length === 0, plans[a].ints, agg.name === "total"));
+    }
+    // A NUMERIC key's scale (-1: none seen yet, else a scale of NUMERIC; another key is never one).
+    let scales: Vec<i64> = [];
+    for (const j of tk.kept) {
+        switch (ts[j].kind) {
+            case "decimal": { scales.push(-1); break; }
+            case "int": { scales.push(-2); break; }
+            case "boolean": { scales.push(-2); break; }
+            case "temporal": { scales.push(-2); break; }
+            case "text": { scales.push(-2); break; }
+            case "float": { scales.push(-2); break; }
+            case "vector": { scales.push(-2); break; }
+            case "blob": { scales.push(-2); break; }
+        }
+    }
+    let tpos: Vec<i64> = [];
+    let nt: i64 = 0;
+    for (const t of text) { if (t) { tpos.push(nt); nt += 1; } else { tpos.push(-1); } }
+    let computed: Vec<bool> = [];
+    for (const j of range(0, text.length)) { computed.push(text[j] && r.exprs[tk.kept[j]].op !== COL); }
+    return {
+        keys: tk.kept,
+        derive: tk.derive,
+        pass: 0,
+        passes: 1,
+        scales: scales,
+        text: text,
+        width: tk.kept.length + 1,
+        words: [],
+        hashes: [],
+        slots: new Array(1024).fill(0),
+        count: 0,
+        trefs: [],
+        tdicts: [],
+        tdictAt: new Array(tk.kept.length).fill(-1),
+        windowed: false,
+        computed: computed,
+        textBytes: 0,
+        nt: nt,
+        tpos: tpos,
+        aggs: aggs,
+        entry: typedEntryBytes(r, plans),
+        codeHash: [],
+        codeStamps: [],
+        known: [],
+        stamp: 0,
+        probed: 0,
+        touch: 0,
+        rows: 0,
+        kernels: 0,
+        ordered: false,
+        tally: [],
+        heavy: b"",
+        near: [],
+        nearLo: 0
+    };
+}
+/** The bytes a typed group holds: its key words, its hash, two slots, and each aggregate's state (TypedAgg.made: 9 bytes
+ * a count, 17 an integer or NUMERIC sum (33 in SQLite: TypedAgg.fold) and 25 a float sum or extreme); a DISTINCT aggregate's pairs are counted
+ * apart (TypedGroups.bytes). */
+function typedEntryBytes(r: Rel, plans: Vec<AggPlan>): i64 {
+    let entry = 24 + 8 * (r.exprs.length + 1);
+    const ts = types(r);
+    for (const j of range(0, r.exprs.length)) { if (ts[j].name() === "TEXT") { entry += 8; } }
+    for (const a of range(0, plans.length)) {
+        const p = plans[a];
+        if (p.ints) { continue; }
+        const kind = p.def.step;
+        let arg = "";
+        if (r.aggs[a].args.length > 0) { arg = r.aggs[a].args[0].ty.name(); }
+        if (kind === 0) {
+            entry += 9;
+        } else if ((kind === 1 && arg === "INT") || (arg.startsWith("NUMERIC") && r.aggs[a].name !== "total")) {
+            entry += 17;
+        } else {
+            entry += 25;
+        }
+    }
+    return entry;
+}
+/** The bytes of a group's Acc in `wide` and its map entry, besides a text best's string (TypedAgg.textHeld): uncounted,
+ * the wide groups held past the statement's state. */
+export const WIDE_BYTES: i64 = 256;
+/** A group key with a value not of its planned type (NUMERIC values of mixed scales too): the resident executor groups it in generic groups (typedOrNone),
+ * the stored one plans the statement again (storedData). */
+export function untypedKey(): DbError {
+    return reasoned(
+        { kind: "limit" }, UNTYPED_KEY, `${HASH_OVERFLOW}a group key whose values are not of its planned type`
+    );
+}
+/** Each of N rows' NULL keys as bits: bit j for key j (rowHash, TypedGroups.ids). */
+export function keyNullBits(keys: Vec<KeyWords>, n: i64): Vec<i64> {
+    let nullBits: Vec<i64> = new Array(n).fill(0);
+    for (const j of range(0, keys.length)) {
+        const k = keys[j]; const bit = 1 << j;
+        if (k.nulls.length > 0) {
+            for (const i of range(0, n)) { if (k.nulls[i] === 1u) { nullBits[i] = nullBits[i] | bit; } }
+        }
+    }
+    return nullBits;
+}
+/** Row I's hash of its keys. */
+export function rowHash(keys: Vec<KeyWords>, nullBits: Vec<i64>, i: i64): u64 {
+    let hv = 0u;
+    for (const j of range(0, keys.length)) {
+        if (((nullBits[i] >> j) & 1) === 1) {
+            hv = mix64(hv ^ TYPED_NULL_WORD);
+        } else {
+            hv = mix64(hv ^ unsigned(keys[j].words[i], 64));
+        }
+    }
+    return hv;
+}
+/** Whether string K of DICT is an interval's text (it starts with \u0003). */
+export function intervalAt(dict: Texts, k: i64): bool { return dict.width(k) > 0 && dict.chars[dict.at[k]] === 3u; }
+/** The hash buckets of TypedGroups.tally and heavy: a group's rows are all in its bucket. */
+export const HEAVY_BUCKETS: i64 = 1048576;
+/** The arguments of R's aggregates, each once, in order (count(*) has none). */
+export function spreadArgs(r: Rel): Vec<X> {
+    let args: Vec<X> = [];
+    for (const agg of r.aggs) {
+        if (agg.star || agg.args.length === 0) { continue; }
+        let seen = false;
+        for (const x of args) { if (sameX(x, agg.args[0])) { seen = true; } }
+        if (!seen) { args.push(agg.args[0]); }
+    }
+    return args;
+}
+/** R reading a spread batch (TypedGroups.spread): its kept keys KEPT from the first columns, then each argument of
+ * spreadArgs from the columns after them. */
+export function spreadRel(r: Rel, kept: Vec<i64>): Rel {
+    let o = r; const args = spreadArgs(r);
+    for (const j of range(0, kept.length)) { o.exprs[kept[j]] = colX(j, r.exprs[kept[j]].ty); }
+    for (const a of range(0, r.aggs.length)) {
+        const agg = r.aggs[a]; if (agg.star || agg.args.length === 0) { continue; }
+        for (const e of range(0, args.length)) {
+            if (sameX(args[e], agg.args[0])) { o.aggs[a].args[0] = colX(kept.length + e, agg.args[0].ty); break; }
+        }
+    }
+    return o;
+}
+/** What aggregateTop asks of typed groups: each partition's first KEEP groups by aggregate AGG, a count (DESC: the
+ * greatest), and with TIES every group tied with the last of them (more sort keys follow it). AGG -1 (aggregateAny): any
+ * KEEP groups. */
+export type AggTop = { agg: i64; desc: bool; keep: i64; ties: bool; };
+/** A task's groups ordered by partition, and its DISTINCT pairs by partition. */
+export function typedPiece(tg: TypedGroups, inputRows: i64): TypedPiece {
+    const total = tg.count;
+    let part: Vec<i64> = new Array(total).fill(0); let starts: Vec<i64> = new Array(PARTS + 1).fill(0);
+    for (const g of range(0, total)) { const q = tg.partOf(g); part[g] = q; starts[q + 1] += 1; }
+    for (const q of range(0, PARTS)) { starts[q + 1] += starts[q]; }
+    let next: Vec<i64> = new Array(PARTS).fill(0); for (const q of range(0, PARTS)) { next[q] = starts[q]; }
+    let order: Vec<i64> = new Array(total).fill(0); let index: Vec<i64> = new Array(total).fill(0);
+    for (const g of range(0, total)) {
+        index[g] = next[part[g]] - starts[part[g]];
+        order[next[part[g]]] = g;
+        next[part[g]] += 1;
+    }
+    let pairs: Vec<Vec<Vec<i64>>> = [];
+    for (const t of tg.aggs) {
+        let byPart: Vec<Vec<i64>> = []; for (const q of range(0, PARTS)) { byPart.push([]); }
+        if (t.distinct) {
+            for (const s of range(0, t.set.used.length)) {
+                if (t.set.used[s] === 1u) {
+                    const g = t.set.groups[s];
+                    byPart[part[g]].push(index[g]);
+                    byPart[part[g]].push(t.set.values[s]);
+                }
+            }
+            let at: i64 = 0;
+            while (at < t.set.spilled.length) {
+                const g = t.set.spilled[at];
+                byPart[part[g]].push(index[g]);
+                byPart[part[g]].push(t.set.spilled[at + 1]);
+                at += 2;
+        } }
+        pairs.push(byPart);
+    }
+    // The merge reads the groups' words, hashes, strings and states only, each partition's in order (permuted): the
+    // slots and a batch's dictionary hashes go.
+    let kept = tg.permuted(order); kept.slots = []; kept.codeHash = []; kept.codeStamps = []; kept.known = [];
+    kept.ownTexts();
+    let inOrder: Vec<i64> = new Array(total).fill(0); for (const o of range(0, total)) { inOrder[o] = o; }
+    return { tg: kept, order: inOrder, starts: starts, inputRows: inputRows, pairs: pairs, need: 0, spread: [] };
+}
+/** A task's groups kept in key order (TypedGroups.ordered), as a piece the partitions do not take: the merge is orderedJoin's. */
+export function orderedPiece(tg: TypedGroups, inputRows: i64): TypedPiece {
+    return { tg: tg, order: [], starts: [], inputRows: inputRows, pairs: [], need: 0, spread: [] };
+}
+/** PIECES, all of ordered groups in ascending key order, as one run: the tasks read key ranges of their own, so only a
+ * piece's first group can be the last group before it (a key that crosses two tasks' morsels); that group is merged into
+ * the one before and skipped. The first group each piece keeps, or none when a piece is not ordered or the keys do not
+ * ascend from piece to piece (the caller partitions the pieces: typedPiece). */
+export function orderedJoin(pieces: mut Vec<TypedPiece>): Option<Vec<i64>> {
+    let at: Vec<i64> = []; let last: i64 = 0; let any = false;
+    for (const j of range(0, pieces.length)) {
+        const tg = pieces[j].tg;
+        if (tg.count === 0 && pieces[j].spread.length === 0) { continue; }
+        if (!tg.ordered || pieces[j].spread.length > 0) { return undefined; }
+        if (any && tg.words[0] < last) { return undefined; }
+        last = tg.words[(tg.count - 1) * tg.width]; any = true; at.push(j);
+    }
+    let from: Vec<i64> = new Array(pieces.length).fill(0); let tail: i64 = -1;
+    for (const j of at) {
+        pieces[j].tg.reserve();
+        if (tail >= 0) {
+            const w = pieces[j].tg.width; const t = pieces[tail].tg; const g = t.count - 1;
+            if (pieces[j].tg.words[0] === t.words[g * t.width]) {
+                for (const a of range(0, t.aggs.length)) {
+                    const src = pieces[j].tg.aggs[a];
+                    let mine = pieces[tail].tg.take(a);
+                    mine.ty = src.ty;
+                    if (src.real) { mine.real = true; }
+                    if (src.dscale >= 0 && mine.dscale < 0) { mine.dscale = src.dscale; }
+                    mine.mergeRun([g], src, [0], 0);
+                    pieces[tail].tg.aggs[a] = mine;
+                }
+                from[j] = 1;
+            }
+        }
+        if (pieces[j].tg.count > from[j]) { tail = j; }
+    }
+    return from;
+}
+/** The most passes typedAggregate makes over its input before the statement plans again (HASH_OVERFLOW). */
+export const TYPED_PASSES: i64 = 64;
+/** The groups a task's table holds before it is partitioned and started again, unless its groups reduce their rows
+ * (typedPass): with its slots, words and states, about 1.5 MB, a core's share of the cache. */
+export const TYPED_LOCAL_GROUPS: i64 = 16384;
+/** Three quarters of a core's share of the last cache level, the rest left to the input it reads (4 MB on a six-core die of
+ * 32 MB); 4 MB where the machine names no cache. */
+export function typedCacheBytes(): i64 {
+    const m = machine(); const share = m.cacheShare(m.lastLevel());
+    if (share === 0) { return 4194304; }
+    return share / 4 * 3;
+}
+/** The distinct keys G that fill COUNT groups in PROBED rows drawn at random: COUNT = G (1 - e^(-PROBED/G)). Keys in order
+ * (PROBED = COUNT) give no bound: 2^62. */
+export function typedDistinct(count: i64, probed: i64): f64 {
+    if (probed <= count) { return 4611686018427387904.0; }
+    const c = f64(count); const p = f64(probed);
+    // G (1 - e^(-p/G)) rises with G toward p; it passes c below p^2 / (p - c).
+    let lo = c; let hi = p * p / (p - c);
+    for (const i of range(0, 60)) {
+        const g = (lo + hi) / 2.0;
+        if (g * (1.0 - exp(-p / g)) < c) { lo = g; } else { hi = g; }
+    }
+    return hi;
+}
+/** Whether a task's table of COUNT groups, filled by PROBED rows, grows rather than going to its partitions, with about
+ * ROWS rows to fold in all. Rows that met each group twice in the table say so. Otherwise the keys' distinct values G
+ * are taken as drawn at random (COUNT = G (1 - e^(-PROBED/G))), the task's rows then make D = G (1 - e^(-ROWS/G)) groups,
+ * and the table grows when D is at most half of ROWS and D groups of ENTRY bytes fit in SHARE. A table past CACHE bytes, a
+ * core's share of the cache (typedCacheBytes, read once before the tasks), misses on each row, so it grows only when its groups take eight rows each or
+ * more; otherwise its rows go to the partitions (TypedGroups.spread). TPC-H's GROUP BY l_partkey grew 1.8M groups a task,
+ * 105 MB, for 2.7 rows a group. TPC-H's GROUP BY
+ * l_suppkey (100,000 keys in random order) filled 16,384 groups in about 18,000 rows: each table went to its partitions
+ * with almost no reduction, every row became an entry, and the entries took several passes over the input. */
+export function typedGrows(count: i64, probed: i64, rows: i64, entry: i64, share: i64, cache: i64): bool {
+    if (probed >= 2 * count) { return true; }
+    if (probed <= count || rows < 2 * count) { return false; }
+    const g = typedDistinct(count, probed); const d = g * (1.0 - exp(-f64(rows) / g));
+    const bytes = d * f64(entry);
+    return 2.0 * d <= f64(rows) && bytes <= f64(share) && (bytes <= f64(cache) || 8.0 * d <= f64(rows));
+}
+/** One pass's finished groups, or (NEED, all groups' bytes in one pass) more passes.
+ * A typed pass's groups, its input's rows, and the bytes its groups need past the state (0: they fit). `tally`: a counting
+ * read's rows by hash bucket (TypedGroups.tally), else empty. */
+export type TypedRun = { batches: Vec<Batch>; inputRows: i64; need: i64; tally: Vec<i64>; };
+/** What a typed pass reads (typedGranted): with `tally` it only counts the rows by hash bucket; `heavy` marks the buckets
+ * whose rows it folds (empty: all). */
+export type GroupCut = { tally: bool; heavy: bytes; };
+/** The answer of SELECT count(*) over a whole table with no write of this transaction to it: its visible versions,
+ * counted from their begins and ends (Table.visibleCount) with no column read. A scan took 0.118 s for ClickBench Q0
+ * at 1M rows; DuckDB answers from its row counts. None for any other aggregate. */
+export function countedRows(env: Env, r: Rel): Option<i64> {
+    if (r.exprs.length > 0 || r.pred.length > 0 || r.aggs.length === 0) { return undefined; }
+    for (const a of r.aggs) {
+        if (a.name !== "count" || !a.star || a.distinct || a.filter.length > 0) { return undefined; }
+    }
+    const scan = r.kids[0];
+    if (scan.op !== SCAN || scan.pred.length > 0 || scan.limit.length > 0 || ownTouched(env.tx, scan.table)) {
+        return undefined;
+    }
+    const t = env.engine.tableIn(env.tx, scan.table);
+    if (t !== undefined) { return t.visibleCount(env.tx.snapshot); } else { return undefined; }
+}
+/** sum(x) + k * count(x) from x's sum, count, least and greatest value, when every x + k fits WIDTH bytes and the total
+ * fits an i64; none otherwise. */
+export function offsetTotal(total: Value, count: Value, least: Value, most: Value, k: i64, width: i64): Option<i64> {
+    let s: i64 = 0; let c: i64 = 0; let lo: i64 = 0; let hi: i64 = 0;
+    if (total.kind === "int") { s = total.v; } else { return undefined; }
+    c = asInt(count); lo = asInt(least); hi = asInt(most);
+    if (k === 0) { return s; }
+    let top = I64_MAX; if (width === 4) { top = 2147483647; } else if (width === 2) { top = 32767; }
+    const bottom = -top - 1;
+    if ((k > 0 && (hi > top - k || lo > top - k)) || (k < 0 && (lo < bottom - k || hi < bottom - k))) {
+        return undefined;
+    }
+    if (c > 0 && (k > I64_MAX / c || k < (-I64_MAX - 1) / c)) { return undefined; }
+    const add = k * c;
+    if ((add > 0 && s > I64_MAX - add) || (add < 0 && s < -I64_MAX - 1 - add)) {
+        return undefined;
+    }
+    return s + add;
+}
+/** The plan of each aggregate of R over an input of types TS. */
+export function aggPlans(r: Rel, ts: Vec<Type>): Vec<AggPlan> throws DbError {
+    let plans: Vec<AggPlan> = [];
+    for (const a of r.aggs) {
+        const def = aggregate(a.name, a.star);
+        if (def !== undefined) {
+            plans.push(
+                {
+                    def: def,
+                    collects: a.distinct
+                        || a.order.length > 0,
+                    ints: a.distinct
+                        && a.order.length === 0
+                        && a.args.length === 1
+                        && !def.nulls
+                        && keyIsInt(a.args[0], ts)
+                }
+            );
+        } else {
+            throw dbError({ kind: "invalid" }, `no such aggregate function: ${a.name}`);
+        }
+    }
+    return plans;
+}
+/** Chain R (projections over an aggregate) with the aggregate read from env.works[INDEX] instead. */
+export function workOver(r: Rel, index: i64): Rel {
+    if (r.op === AGG) { let w = rel(WORK, [], r.out); w.index = index; w.est = r.est; return w; }
+    let out = r; out.kids = [workOver(r.kids[0], index)]; return out;
+}
+export function keyIsInt(x: X, ts: Vec<Type>): bool {
+    if (x.op === COL && x.a < ts.length) { return ts[x.a].name() === "INT"; }
+    return false;
+}
+/** Each group's key values and aggregate results as a batch. */
+export function aggregateRest(agg: Agg, ctx: Ctx): Vec<Value> throws DbError {
+    let rest: Vec<Value>= []; for (const i of range(1, agg.args.length)) {
+        if (
+            agg.name === "percentile_cont"
+                || agg.name === "percentile_disc"
+                || agg.args[i].op === CONST
+                || agg.args[i].op === PARAM
+        ) {
+            rest.push(evalRow(agg.args[i], [], ctx));
+        }
+    } return rest;
+}
+export function aggregateDirect(agg: Agg, keys: Vec<Value>, ctx: Ctx, rest: Vec<Value>): Vec<Value> throws DbError {
+    let direct = rest;
+    if (agg.direct.length > 0) { direct = []; for (const x of agg.direct) { direct.push(evalRow(x, keys, ctx)); } }
+    if (agg.order.length === 0 && agg.desc.length === 1) { direct.push({ kind: "boolean", v: agg.desc[0] }); }
+    return direct;
+}
+export function finishGroups(gs: Groups, r: Rel, plans: Vec<AggPlan>, ctx: Ctx): Batch throws DbError {
+    const n = gs.count();
+    let cols: Vec<Column> = [];
+    const gts = types(r);
+    if (gs.ints) {
+        let ks: Vec<Value> = [];
+        for (const g of range(0, n)) {
+            if (gs.nullKey[g]) { ks.push({ kind: "null" }); } else { ks.push({ kind: "int", v: gs.ikeys[g] }); }
+        }
+        cols.push(typedValues(ks, gts[0]));
+    }
+    if (!gs.ints) { for (const i of range(0, gs.values.length)) { cols.push(typedValues(gs.values[i], gts[i])); } }
+    for (const a of range(0, plans.length)) {
+        const agg = r.aggs[a];
+        // Arguments after the first are constants (separators, percentiles).
+        const rest = aggregateRest(agg, ctx);
+        // A PairSet's values by group: a count needs only how many.
+        let distinct: Vec<Vec<i64>> = []; let counts: Vec<i64> = [];
+        if (plans[a].ints) {
+            if (plans[a].def.step === 0) { counts = gs.sets[a].counts(n); } else { distinct = gs.sets[a].byGroup(n); }
+        }
+        let vs: Vec<Value> = [];
+        for (const g of range(0, n)) {
+            let keys: Vec<Value>= []; let group = ctx;
+            if (agg.direct.length > 0) {
+                keys = keysOfGroup(gs, g);
+                if (gs.ints) {
+                    if (gs.nullKey[g]) { keys = [{ kind: "null" }]; } else { keys = [{ kind: "int", v: gs.ikeys[g] }]; }
+                }
+                // Volatile direct expressions draw once at each distinct partition/group position.
+                if (r.exprs.length > 0) { group.pos = g * PARTS + gs.partOf(g); }
+            }
+            const direct = aggregateDirect(agg, keys, group, rest);
+            let acc = gs.accs[a][g];
+            if (plans[a].ints) {
+                acc = new Acc();
+                if (plans[a].def.step === 0) {
+                    acc.count = counts[g];
+                } else {
+                    for (const v of distinct[g]) { step(acc, plans[a].def.step, [{ kind: "int", v }]); }
+                }
+            }
+            else if (plans[a].collects) { acc = collected(gs.entries[a][g], agg, plans[a]); }
+            vs.push(plans[a].def.finish(acc, direct, ctx.cx));
+        }
+        cols.push(typedValues(vs, gts[cols.length]));
+    }
+    return batchOf(cols, storedTypes(cols, types(r)), n);
+}
+/** An accumulator from collected entries: ordered by the aggregate's ORDER BY, deduplicated
+ * for DISTINCT, then stepped in order. */
+function collected(entries0: Vec<Vec<Value>>, agg: Agg, plan: AggPlan): Acc throws DbError {
+    let entries = entries0;
+    const na = agg.args.length;
+    if (agg.order.length > 0) {
+        const desc = agg.desc;
+        entries.sort((p, q) => {
+            for (const i of range(0, desc.length)) {
+                const c = orderCompare(p[na + i], q[na + i], desc[i], false);
+                if (c !== 0) { return c < 0; }
+            }
+            return false;
+        });
+    }
+    let acc = new Acc();
+    let seen = new Map<bytes, bool>();
+    for (const e of entries) {
+        let a: Vec<Value> = e.slice(0, na);
+        if (a.length === 0) { a = [{ kind: "null" }]; }
+        if (!plan.def.nulls && a[0].isNull()) { continue; }
+        if (agg.distinct) { const k = encodeTuple(a.slice(0, 1)); if (seen.has(k)) { continue; } seen.set(k, true); }
+        step(acc, plan.def.step, a);
+    }
+    return acc;
+}

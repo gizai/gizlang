@@ -1,0 +1,1467 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Nearest-neighbour search over a vector column: a HNSW graph per segment (Malkov and
+// Yashunin; the layout of hnswlib and USearch: a flat neighbour array for layer 0, the few
+// upper-layer nodes in their own arrays), and an exact scan where it is cheaper or the filter is
+// selective. A filter is a set of allowed rows; the graph is walked through every row but only
+// allowed ones are returned, and when the allowed rows are few the exact scan answers instead,
+// so recall does not collapse under a 1% filter.
+//
+// One walk (walk) serves a graph in memory and a graph whose level 0 links and values stay in its
+// segment file (Graph.onDisk): it estimates distances on the codes of the index's quantizer (Spec:
+// RaBitQ, SQ8 or none), takes the nearest nodes not taken (one at a time in memory, a beam of reads
+// on disk, as DiskANN), and offers each node it takes to the answer at its exact distance. So the
+// answer is exact over the nodes taken, which hold the walk's final pool.
+//
+// Distances: l2 (squared Euclidean), cosine (1 - cosine similarity) and ip (negative inner
+// product), so smaller is always nearer. Ties go to the lower row, as in BM25 top-k.
+import {writeU32LE, writeU64LE, unsigned, packU32s, packF32s, unpackF32s, parseI64} from "vok/text";
+import {Reader} from "@vok/storage/codec";
+import {bitsCount, onesAt} from "@vok/model/core/kernels";
+import {hadamard} from "vok/math";
+import * as Task from "vok/task";
+
+/** The metric of a graph: squared Euclidean distance. */
+export const L2: i64 = 0;
+/** The metric of a graph: cosine distance, 1 minus the cosine of the angle. */
+export const COSINE: i64 = 1;
+/** The metric of a graph: negative inner product. */
+export const IP: i64 = 2;
+/** The codes a walk estimates distances on (Graph.quant; Spec): RaBitQ (Graph.withBits), SQ8 (Graph.encode) or none
+ * (the values). The numbers are the ones a written graph keeps in its metric word (writeGraphWithin). */
+export const BITS: i64 = 1;
+/** The codes of a walk: SQ8, one byte a dimension. */
+export const SQ8: i64 = 2;
+/** The codes of a walk: none, the values themselves. */
+export const RAW: i64 = 3;
+/** Bits a dimension of RaBitQ codes by default, an eighth of the values: with four, the recall@10 of a walk on disk
+ * was the walk's on the values at 8 to 512 dimensions; two lost 0.1 at 128, one bit 0.4 (one centroid for all rows
+ * leaves residuals as long as the rows). */
+const CODE_BITS: i64 = 4;
+/** How an index builds and walks its graph: the metric, the codes (BITS, SQ8 or RAW), RaBitQ's bits a dimension (0:
+ * depthOf) and the build's search breadth. */
+export type Spec = { metric: i64; quant: i64; depth: i64; ef: i64; graph: i64; };
+/** Where a cold segment keeps the level 0 links (Spec.graph): by the memory budget (AUTO), always in memory or always in the file. */
+const GRAPH_AUTO: i64 = 0;
+const GRAPH_MEMORY: i64 = 1;
+const GRAPH_DISK: i64 = 2;
+/** Whether a cold segment of `rows` rows keeps its level 0 links in memory under a budget of `budget` bytes (0: none). AUTO keeps
+ * them while they take at most a quarter of the budget: the walk then reads only the vectors it ranks; past that they stay in
+ * the file and each beam reads them. */
+export function Spec.linksInMemory(self: Spec, rows: i64, budget: i64): bool {
+    if (self.graph === GRAPH_MEMORY) { return true; }
+    if (self.graph === GRAPH_DISK) { return false; }
+    return budget <= 0 || 4 * rows * 2 * M * 4 <= budget;
+}
+/** Strictly parses and validates a vector index's options (Schema.indexOptions), rejecting unknown or out-of-range
+ * parameters instead of silently falling back or converting NaN. */
+export function validateSpec(options: string): Spec throws string {
+    let s: Spec = { metric: L2, quant: BITS, depth: 0, ef: EF_BUILD, graph: GRAPH_AUTO };
+    for (const word of options.split(" ")) {
+        if (word === "") { continue; }
+        if (word === "l2") { s.metric = L2; continue; }
+        if (word === "cosine") { s.metric = COSINE; continue; }
+        if (word === "ip") { s.metric = IP; continue; }
+        if (!word.startsWith("{") || !word.endsWith("}") || word.byteLength < 2) {
+            throw `invalid vector index option "${word}"`;
+        }
+        const inner = word.byteSlice(1, word.byteLength - 1);
+        if (inner === "") { continue; }
+        for (const item of inner.split(",")) {
+            const at = item.byteIndexOf("=");
+            if (at <= 0) { throw `invalid vector index parameter "${item}"`; }
+            const name = item.byteSlice(0, at).trim().toLowerCase();
+            const value = item.byteSlice(at + 1, item.byteLength).trim().toLowerCase();
+            if (name === "quantizer") {
+                if (value === "sq8") { s.quant = SQ8; }
+                else if (value === "none") { s.quant = RAW; }
+                else if (value === "rabitq") { s.quant = BITS; }
+                else { throw `invalid value "${value}" for vector option "quantizer" (expected rabitq, sq8, or none)`; }
+            } else if (name === "bits") {
+                if (value === "8") { s.depth = 8; }
+                else if (value === "4") { s.depth = 4; }
+                else { throw `invalid value "${value}" for vector option "bits" (expected 4 or 8)`; }
+            } else if (name === "graph") {
+                if (value === "memory") { s.graph = GRAPH_MEMORY; }
+                else if (value === "disk") { s.graph = GRAPH_DISK; }
+                else if (value === "auto") { s.graph = GRAPH_AUTO; }
+                else { throw `invalid value "${value}" for vector option "graph" (expected auto, memory, or disk)`; }
+            } else if (name === "ef_construction") {
+                const n = parseI64(value).option();
+                if (n === undefined || n! < 4 || n! > 1000) {
+                    throw `invalid value "${value}" for vector option "ef_construction" (expected integer 4..1000)`;
+                }
+                s.ef = n!;
+            } else if (name === "m") {
+                const n = parseI64(value).option();
+                if (n === undefined || n! < 2 || n! > 100) {
+                    throw `invalid value "${value}" for vector option "m" (expected integer 2..100)`;
+                }
+            } else if (name === "lists") {
+                const n = parseI64(value).option();
+                if (n === undefined || n! < 1 || n! > 65536) {
+                    throw `invalid value "${value}" for vector option "lists" (expected integer 1..65536)`;
+                }
+            } else {
+                throw `unrecognized vector index parameter "${name}"`;
+            }
+        }
+    }
+    return s;
+}
+/** The Spec of a vector index's validated options (Schema.indexOptions). */
+export function specOf(options: string): Spec { return validateSpec(options)!; }
+/** Neighbours per node on the upper layers; layer 0 keeps twice as many. */
+const M: i64 = 16;
+/** Bytes of a row's level 0 links in a written graph: 2M u32. */
+export const LINK_BYTES: i64 = 128;
+/** The build's search breadth by default (Spec.ef; pgvector's ef_construction). */
+const EF_BUILD: i64 = 128;
+/** Row distances a scan may take to give an exact answer where a walk would do (scans). */
+const SCAN_ROWS: i64 = 20000;
+/** A read of a row from a segment file, in row distances in memory (scans). */
+const READ_COST: i64 = 40;
+/** The widest walk: a filter widens the breadth by the share of rows it passes, up to this. */
+const MOST_BREADTH: i64 = 4096;
+/** Nodes a walk on disk reads in one batch (DiskANN's beam width): their reads wait together. */
+const BEAM: i64 = 4;
+/** Nodes a walk with its links in memory reads the vectors of, a multiple of k (the nearest by their codes). */
+const REFINE: i64 = 4;
+
+/** An HNSW graph of vectors: its dimensions, metric, levels, links and codes. */
+export type Graph = {
+    dim: i64;
+    metric: i64;
+    rows: i64;
+    entry: i64;
+    top: i64;
+    levels: Vec<u32>;
+    /** The level 0 links, `stride` a node; empty when they stay in the segment file (linksAt). */
+    base: Vec<u32>;
+    baseCount: Vec<u32>;
+    /** Room for links a node has in `base`: 2M in a finished graph; BUILD_ROOM while a build appends to full lists. */
+    stride: i64;
+    /** (node * 64 + level) to its slot in `upper`, for levels above 0. */
+    slots: Map<i64, i64>;
+    upper: Vec<u32>;
+    upperCount: Vec<u32>;
+    /** Each row's norm (Graph.resident): cosine distances in memory read it. */
+    norms: Vec<f64>;
+    /** The codes walks estimate on: BITS, SQ8 or RAW (Spec.quant). Graph.withCodes makes them from the values. */
+    quant: i64;
+    /** SQ8 codes of the rows, one byte a dimension: a value is lo + step × code (Graph.encode). */
+    lo: Vec<f32>;
+    step: Vec<f32>;
+    codes: bytes;
+    /** Each row's sum of (step × code)² over its dimensions: an L2 walk takes a code distance as a dot product (distancesOf). */
+    coded: Vec<f32>;
+    /** RaBitQ codes of the rows (Gao and Long, SIGMOD 2024, and its extension to more bits; Graph.withBits): after a
+     * rotation (rotateInto) of the values padded to `padded` dimensions, a row's residual r = x - center is coded in
+     * `depth` bits a dimension as x̄ (quantize), its direction to those bits. The estimate of r · y is scale × (x̄ · y),
+     * scale = |r|² / (x̄ · r). `add` is |r|² + 2 scale (x̄ · center) for l2 (the distance is add + |y - center|² -
+     * 2 scale (x̄ · y)), the row's norm for cosine (whose rows and query are coded as directions, norm 1, so the
+     * estimate is the cosine), and 0 for ip. A row of `bits` is its codes (padded × depth / 8 bytes), then its scale and
+     * add as f32: one fetch brings what its estimate reads (Graph.rowBytes). */
+    padded: i64;
+    depth: i64;
+    center: Vec<f32>;
+    bits: bytes;
+    /** Where the level 0 links are in the segment file's block, from its start, when they stay there (base empty;
+     * ColdHome.diskGraph); -1 when they are in memory. */
+    linksAt: i64;
+};
+/** A graph with no rows. */
+export function emptyGraph(): Graph {
+    return {
+        dim: 0,
+        metric: L2,
+        rows: 0,
+        entry: -1,
+        top: -1,
+        levels: [],
+        base: [],
+        baseCount: [],
+        stride: 2 * M,
+        slots: new Map<i64, i64>(),
+        upper: [],
+        upperCount: [],
+        norms: [],
+        quant: BITS,
+        lo: [],
+        step: [],
+        codes: b"",
+        coded: [],
+        padded: 0,
+        depth: 0,
+        center: [],
+        bits: b"",
+        linksAt: -1
+    };
+}
+
+// ---- distances ------------------------------------------------------------------------------
+
+function norm(values: Vec<f32>, at: i64, dim: i64): f64 {
+    return sqrt(dot32(values, at, values, at, dim));
+}
+/** Distance between row `a` of `values` and the query `q`, whose norm is `qn`. */
+function distanceTo(metric: i64, values: Vec<f32>, a: i64, an: f64, q: Vec<f32>, qn: f64, dim: i64): f64 {
+    const at = a * dim;
+    if (metric === L2) { return squaredL2(values, at, q, 0, dim); }
+    const dot = dot32(values, at, q, 0, dim);
+    if (metric === IP) { return -dot; }
+    if (an === 0.0 || qn === 0.0) { return 1.0; }
+    return 1.0 - dot / (an * qn);
+}
+function between(g: Graph, values: Vec<f32>, a: i64, b: i64): f64 {
+    const dim = g.dim;
+    const x = a * dim;
+    const y = b * dim;
+    if (g.metric === L2) { return squaredL2(values, x, values, y, dim); }
+    const dot = dot32(values, x, values, y, dim);
+    if (g.metric === IP) { return -dot; }
+    if (g.norms[a] === 0.0 || g.norms[b] === 0.0) { return 1.0; }
+    return 1.0 - dot / (g.norms[a] * g.norms[b]);
+}
+/** The distance of every row of a column (`dim` values each) to `q`; null rows give 0. */
+export function distancesTo(metric: i64, values: Vec<f32>, nulls: bytes, dim: i64, q: Vec<f32>): Vec<f64> {
+    const rows = values.length / dim;
+    let qn = 0.0; if (metric === COSINE) { qn = norm(q, 0, dim); }
+    let out: Vec<f64> = new Array(rows).fill(0.0);
+    for (const r of range(0, rows)) {
+        if (nulls.length > 0 && nulls[r] !== 0u) { continue; }
+        let an = 0.0; if (metric === COSINE) { an = norm(values, r * dim, dim); }
+        out[r] = distanceTo(metric, values, r, an, q, qn, dim);
+    }
+    return out;
+}
+/** The distance between two whole vectors (SQL's distance functions). */
+export function distance(metric: i64, a: Vec<f32>, b: Vec<f32>): f64 {
+    return distanceTo(metric, a, 0, norm(a, 0, a.length), b, norm(b, 0, b.length), a.length);
+}
+/** The Euclidean norm of q. */
+export function vectorNorm(q: Vec<f32>): f64 { return norm(q, 0, q.length); }
+/** distance(metric, row `row` of values, q) with q's norm `qn` given: the same arithmetic, without a copy of the row. */
+export function rowDistance(metric: i64, values: Vec<f32>, row: i64, q: Vec<f32>, qn: f64): f64 {
+    let an = 0.0; if (metric === COSINE) { an = norm(values, row * q.length, q.length); }
+    return distanceTo(metric, values, row, an, q, qn, q.length);
+}
+
+/** Whether distance da at node na is nearer than db at nb: equal distances order by node, the lower node nearer. */
+function nearer(da: f64, na: i64, db: f64, nb: i64): bool { if (da !== db) { return da < db; } return na < nb; }
+
+// ---- building -----------------------------------------------------------------------------------
+
+/** A hash of x to 64 bits (splitmix64's finalizer): node levels and rotation signs, so a build is reproducible. */
+function mix(x0: u64): u64 {
+    let x = (x0 + 0x9e3779b97f4a7c15u).wrappingMul(0xbf58476d1ce4e5b9u);
+    x = (x ^ (x >> 31u)).wrappingMul(0x94d049bb133111ebu);
+    return x ^ (x >> 29u);
+}
+/** The level of a node: geometric with ratio 1/M, from a hash of the row. */
+function levelOf(row: i64): i64 {
+    const r = f64(mix(u64(row)) >> 11u) / 9007199254740992.0;
+    let level: i64 = 0;
+    let p = 1.0 / f64(M);
+    let u = r;
+    while (u < p && level < 16) { level += 1; u = u / p; }
+    return level;
+}
+function Graph.cap(self: Graph, level: i64): i64 { if (level === 0) { return 2 * M; } return M; }
+function Graph.neighbours(self: Graph, node: i64, level: i64): Vec<u32> {
+    let out: Vec<u32> = [];
+    if (level === 0) {
+        const at = node * self.stride;
+        for (const i of range(0, i64(self.baseCount[node]))) { out.push(self.base[at + i]); }
+        return out;
+    }
+    const slot = self.slots.get(node * 64 + level)!;
+    const at = slot * M;
+    for (const i of range(0, i64(self.upperCount[slot]))) { out.push(self.upper[at + i]); }
+    return out;
+}
+function Graph.linkCount(self: Graph, node: i64, level: i64): i64 {
+    if (level === 0) { return i64(self.baseCount[node]); }
+    return i64(self.upperCount[self.slots.get(node * 64 + level)!]);
+}
+/** The links of `node` on `level` after its first `keep` set to list[from..from+count]. */
+function Graph.setNeighbours(
+    self: mut Graph, node: i64, level: i64, keep: i64, list: Vec<i64>, from: i64, count: i64
+): void {
+    if (level === 0) {
+        const at = node * self.stride + keep;
+        for (const i of range(0, count)) { self.base[at + i] = u64(list[from + i]); }
+        self.baseCount[node] = u64(keep + count);
+        return;
+    }
+    const slot = self.slots.get(node * 64 + level)!;
+    const at = slot * M + keep;
+    for (const i of range(0, count)) { self.upper[at + i] = u64(list[from + i]); }
+    self.upperCount[slot] = u64(keep + count);
+}
+
+/** One task's part of Graph.encode: its rows' codes and Graph.coded sums. */
+type Encoded = { codes: bytes; sums: Vec<f32>; };
+/** The SQ8 codes of the rows (Graph.codes): each dimension's range over the non-null rows in 255 steps, a code the
+ * nearest step. One task encodes a part of the rows. */
+function Graph.encode(self: mut Graph, values: Vec<f32>, nulls: bytes): void {
+    const dim = self.dim; const rows = self.rows;
+    if (rows === 0 || dim === 0) { return; }
+    let lo: Vec<f32> = new Array(dim).fill(0.0); let hi: Vec<f32> = new Array(dim).fill(0.0); let any = false;
+    for (const r of range(0, rows)) {
+        if (nulls.length > 0 && nulls[r] === 1u) { continue; }
+        const at = r * dim;
+        if (!any) {
+            for (const i of range(0, dim)) { lo[i] = values[at + i]; hi[i] = values[at + i]; }
+            any = true;
+            continue;
+        }
+        for (const i of range(0, dim)) {
+            const x = values[at + i];
+            if (x < lo[i]) { lo[i] = x; }
+            if (x > hi[i]) { hi[i] = x; }
+        }
+    }
+    let step: Vec<f32> = new Array(dim).fill(1.0);
+    for (const i of range(0, dim)) { if (hi[i] > lo[i]) { step[i] = (hi[i] - lo[i]) / 255.0; } }
+    const each: i64 = 4096; const parts = (rows + each - 1) / each;
+    const low = lo; const steps = step;
+    const done = Task.parallel(parts, (k: i64): Encoded => {
+        let to = (k + 1) * each; if (to > rows) { to = rows; }
+        let out: bytes = new Array((to - k * each) * dim).fill(0u); let o: i64 = 0; let sums: Vec<f32> = [];
+        for (const r of range(k * each, to)) {
+            const at = r * dim; let s = 0.0;
+            for (const i of range(0, dim)) {
+                let c = round((f64(values[at + i]) - f64(low[i])) / f64(steps[i]));
+                if (c < 0.0) { c = 0.0; } if (c > 255.0) { c = 255.0; }
+                out[o] = u64(c); o += 1; const x = c * f64(steps[i]); s += x * x;
+            }
+            sums.push(s);
+        }
+        return { codes: out, sums: sums };
+    });
+    let codes: bytes = new Array(rows * dim).fill(0u); let at: i64 = 0; let sums: Vec<f32> = [];
+    for (const part of done) {
+        codes.copyFrom(at, part.codes, 0, part.codes.length);
+        at += part.codes.length;
+        for (const s of part.sums) { sums.push(s); }
+    }
+    self.lo = lo; self.step = step; self.codes = codes; self.coded = sums;
+}
+/** The dimensions RaBitQ codes have for `dim`: the next power of two, at least 8, so a row's bits are whole bytes and
+ * the rotation is a Walsh-Hadamard transform. */
+function paddedOf(dim: i64): i64 { let p: i64 = 8; while (p < dim) { p *= 2; } return p; }
+/** x[at..at+dim] rotated, into out[0..padded]: zeros past dim, then three rounds of sign flips and a Walsh-Hadamard
+ * transform (the FHT-Kac rotator of RaBitQ-Library), scaled so the norm stays. The signs are a hash of the round and
+ * the dimension, so a file stores no rotation. Orthogonal, so distances and inner products stay. */
+function rotateInto(x: Vec<f32>, at: i64, dim: i64, padded: i64, out: mut Vec<f32>): void {
+    for (const i of range(0, dim)) { out[i] = x[at + i]; }
+    for (const i of range(dim, padded)) { out[i] = 0.0; }
+    for (const round of range(0, 3)) {
+        for (const i of range(0, padded)) { if ((mix(u64(round * padded + i)) & 1u) === 1u) { out[i] = -out[i]; } }
+        hadamard(out, 0, padded);
+    }
+    const s = 1.0 / (f64(padded) * sqrt(f64(padded)));
+    for (const i of range(0, padded)) { out[i] = out[i] * s; }
+}
+/** Bits a dimension of the RaBitQ codes of `padded` dimensions: CODE_BITS, or 8 where a row's code is still at most
+ * 32 bytes (with four, cosine recall@10 at 8 dimensions was 0.93, the walk's in memory 1). */
+function depthOf(padded: i64): i64 { if (padded <= 32) { return 8; } return CODE_BITS; }
+/** Bytes of a row's RaBitQ codes, and of its row in Graph.bits (the codes, then scale and add). */
+function Graph.codeBytes(self: Graph): i64 { return self.padded * self.depth / 8; }
+function Graph.rowBytes(self: Graph): i64 { return self.codeBytes() + 8; }
+/** Sets bytes[at..at+4] to x as a little-endian f32. */
+function putF32(out: mut bytes, at: i64, x: f64): void {
+    const b = f32Bits(x);
+    for (const i of range(0, 4)) { out[at + i] = (b >> u64(8 * i)) & 255u; }
+}
+/** The code of residual r[0..padded] in `depth` bits a dimension, into out[at..] (Extended RaBitQ): x̄_i = u_i - h with
+ * u_i in [0, 2^depth) and h = (2^depth - 1) / 2, the nearest of x̄ = t × r over a few scales t, the one whose direction
+ * is nearest r's. Its x̄ · r and x̄ · center. With one bit, x̄_i is the sign of r_i over 2. */
+function quantize(r: Vec<f64>, c: Vec<f32>, padded: i64, depth: i64, out: mut bytes, at: i64): Vec<f64> {
+    const top = (1 << depth) - 1; const h = f64(top) / 2.0;
+    let most = 0.0;
+    for (const i of range(0, padded)) { const a = r[i] < 0.0 ? -r[i] : r[i]; if (a > most) { most = a; } }
+    let best = 0.0; let bestT = 0.0;
+    if (most > 0.0) {
+        // Scales from where the largest term is at the edge to where a sixth of the levels are past it.
+        for (const step of range(0, 8)) {
+            const t = (h + 0.5) / most * (1.0 + f64(step) * f64(top) / 48.0);
+            let xr = 0.0; let xx = 0.0;
+            for (const i of range(0, padded)) { const x = codeLevel(r[i], t, h, top) - h; xr += x * r[i]; xx += x * x; }
+            if (xx > 0.0 && xr / sqrt(xx) > best) { best = xr / sqrt(xx); bestT = t; }
+            if (depth === 1) { break; }
+        }
+    }
+    let xr = 0.0; let xc = 0.0;
+    for (const i of range(0, padded)) {
+        const u = codeLevel(r[i], bestT, h, top); const x = u - h;
+        xr += x * r[i]; xc += x * f64(c[i]);
+        const bit = i * depth; out[at + bit / 8] = out[at + bit / 8] | (u64(u) << u64(bit % 8));
+    }
+    return [xr, xc];
+}
+/** The level u of r_i at scale t: the nearest of x̄ = u - h to t × r_i. */
+function codeLevel(ri: f64, t: f64, h: f64, top: i64): f64 {
+    let u = floor(ri * t + h + 0.5); if (u < 0.0) { u = 0.0; } if (u > f64(top)) { u = f64(top); }
+    return u;
+}
+/** The graph with RaBitQ codes of the rows (Graph.bits), Graph.depth bits a dimension (0: depthOf). One task codes a part
+ * of the rows. */
+export function Graph.withBits(self: Graph, values: Vec<f32>, nulls: bytes): Graph {
+    let g = self;
+    const dim = g.dim; const rows = g.rows;
+    if (rows === 0 || dim === 0) { return g; }
+    const padded = paddedOf(dim); let wanted = g.depth; if (wanted === 0) { wanted = depthOf(padded); }
+    const depth = wanted; const width = padded * depth / 8; const row = width + 8; const metric = g.metric;
+    // The centroid of the non-null rows, rotated.
+    let sum: Vec<f64> = new Array(dim).fill(0.0); let n: i64 = 0;
+    for (const r of range(0, rows)) {
+        if (nulls.length > 0 && nulls[r] === 1u) { continue; }
+        // A cosine distance reads directions: rows of norm 1.
+        let w = 1.0;
+        if (metric === COSINE) { const an = norm(values, r * dim, dim); if (an === 0.0) { continue; } w = 1.0 / an; }
+        for (const i of range(0, dim)) { sum[i] += f64(values[r * dim + i]) * w; }
+        n += 1;
+    }
+    let mean: Vec<f32> = new Array(dim).fill(0.0); if (n > 0) { for (const i of range(0, dim)) { mean[i] = sum[i] / f64(n); } }
+    let center: Vec<f32> = new Array(padded).fill(0.0); rotateInto(mean, 0, dim, padded, center);
+    const c = center;
+    const each: i64 = 4096; const parts = (rows + each - 1) / each;
+    const done = Task.parallel(parts, (k: i64): bytes => {
+        let to = (k + 1) * each; if (to > rows) { to = rows; }
+        let out: bytes = new Array((to - k * each) * row).fill(0u);
+        let x: Vec<f32> = new Array(padded).fill(0.0); let d: Vec<f64> = new Array(padded).fill(0.0);
+        for (const r of range(k * each, to)) {
+            if (nulls.length > 0 && nulls[r] === 1u) { continue; }
+            const at = (r - k * each) * row;
+            rotateInto(values, r * dim, dim, padded, x);
+            if (metric === COSINE) {
+                const an = norm(values, r * dim, dim);
+                if (an > 0.0) { for (const i of range(0, padded)) { x[i] = x[i] / an; } }
+            }
+            let l2 = 0.0; for (const i of range(0, padded)) { d[i] = f64(x[i]) - f64(c[i]); l2 += d[i] * d[i]; }
+            const dots = quantize(d, c, padded, depth, out, at);
+            let scale = 0.0; if (dots[0] > 0.0) { scale = l2 / dots[0]; }
+            let add = 0.0;
+            if (metric === L2) {
+                add = l2 + 2.0 * scale * dots[1];
+            } else if (metric === COSINE) {
+                add = norm(values, r * dim, dim);
+            }
+            putF32(out, at + width, scale); putF32(out, at + width + 4, add);
+        }
+        return out;
+    });
+    let bits: bytes = new Array(rows * row).fill(0u); let at: i64 = 0;
+    for (const part of done) { bits.copyFrom(at, part, 0, part.length); at += part.length; }
+    g.padded = padded; g.depth = depth; g.center = center; g.bits = bits;
+    return g;
+}
+/** Whether the graph has the codes of its quantizer (none are needed on the values). */
+export function Graph.hasCodes(self: Graph): bool {
+    if (self.rows === 0 || self.quant === RAW) { return true; }
+    if (self.quant === SQ8) { return self.codes.length > 0; }
+    return self.bits.length > 0;
+}
+/** The graph with the codes of its quantizer, made from the rows when it has none (Reader.graph gives SQ8 codes
+ * never, RaBitQ codes when it wrote them). */
+export function Graph.withCodes(self: Graph, values: Vec<f32>, nulls: bytes): Graph {
+    let g = self;
+    if (g.hasCodes()) { return g; }
+    if (g.quant === SQ8) { g.encode(values, nulls); return g; }
+    return g.withBits(values, nulls);
+}
+/** The graph as a walk in memory reads it: the norms and the codes of the rows. */
+export function Graph.resident(self: Graph, values: Vec<f32>, nulls: bytes): Graph {
+    let g = self;
+    if (g.rows === 0) { return g; }
+    g.norms = []; for (const r of range(0, g.rows)) { g.norms.push(norm(values, r * g.dim, g.dim)); }
+    return g.withCodes(values, nulls);
+}
+/** The graph with its level 0 links left in the segment file at `linksAt` of its block unless `links` keeps them, and in memory only what a walk
+ * on disk reads: the upper levels, the link counts and the codes (and the norms an SQ8 cosine estimate reads). */
+export function Graph.onDisk(self: Graph, values: Vec<f32>, nulls: bytes, linksAt: i64, links: bool): Graph {
+    let g = self;
+    if (g.quant === SQ8 && g.metric === COSINE && g.norms.length < g.rows) { g = g.resident(values, nulls); }
+    g = g.withCodes(values, nulls);
+    if (!links) { g.base = []; }
+    g.linksAt = linksAt;
+    if (g.quant !== SQ8 || g.metric !== COSINE) { g.norms = []; }
+    return g;
+}
+
+/** A query as a walk reads it: its values and norm, its kind (the graph's quantizer), and for a walk on codes the terms
+ * that turn a row's code into its distance (distancesOf). On SQ8 codes, `a` holds q's products with the steps and
+ * `base` the sum that turns their dot with a row's codes into the distance: for L2, (q - lo) × step and |q - lo|² (the
+ * distance is base + Graph.coded - 2 × dot); for IP and cosine, q × step and q · lo. On RaBitQ codes, `a` holds the
+ * rotated query y in the order of the codes' levels (bitsProbe), `half` h × Σy (so x̄ · y is their dot less it), and
+ * `base` |y - center|² for L2, y · center otherwise. */
+type Probe = { q: Vec<f32>; qn: f64; kind: i64; a: Vec<f32>; base: f64; half: f64; };
+function probeOf(g: Graph, q: Vec<f32>, qn: f64): Probe {
+    if (g.quant === SQ8) { return codedProbe(g, q, qn); }
+    if (g.quant === BITS) { return bitsProbe(g, q, qn); }
+    return { q: q, qn: qn, kind: RAW, a: [], base: 0.0, half: 0.0 };
+}
+function codedProbe(g: Graph, q: Vec<f32>, qn: f64): Probe {
+    let a: Vec<f32> = []; let base = 0.0;
+    for (const i of range(0, g.dim)) {
+        if (g.metric === L2) { const d = f64(q[i]) - f64(g.lo[i]); a.push(d * f64(g.step[i])); base += d * d; }
+        else { a.push(q[i] * g.step[i]); base += f64(q[i]) * f64(g.lo[i]); }
+    }
+    return { q: q, qn: qn, kind: SQ8, a: a, base: base, half: 0.0 };
+}
+/** With 8 bits a dimension, a code byte is one dimension's level, and `a` is y; with 4, byte j holds dimension 2j in
+ * its low half and 2j + 1 in its high half, and `a` is y's even dimensions, then its odd ones (dotNibbles). */
+function bitsProbe(g: Graph, q: Vec<f32>, qn: f64): Probe {
+    let y: Vec<f32> = new Array(g.padded).fill(0.0); rotateInto(q, 0, g.dim, g.padded, y);
+    if (g.metric === COSINE && qn > 0.0) { for (const i of range(0, g.padded)) { y[i] = y[i] / qn; } }
+    let base = 0.0; let sum = 0.0;
+    for (const i of range(0, g.padded)) {
+        sum += f64(y[i]);
+        if (g.metric === L2) {
+            const d = f64(y[i]) - f64(g.center[i]);
+            base += d * d;
+        } else {
+            base += f64(y[i]) * f64(g.center[i]);
+        }
+    }
+    let a = y;
+    if (g.depth === 4) {
+        const half = g.padded / 2;
+        a = new Array(g.padded).fill(0.0);
+        for (const j of range(0, half)) { a[j] = y[2 * j]; a[half + j] = y[2 * j + 1]; }
+    }
+    return { q: q, qn: qn, kind: BITS, a: a, base: base, half: sum * f64((1 << g.depth) - 1) / 2.0 };
+}
+/** What a walk reuses across searches: the visited rows (a bit a row, so the bits of a walk stay in the core's cache,
+ * and the rows set, so a new walk clears only their words), the pool, the nodes taken in a step, and the links and
+ * distances of the nodes they link to. */
+export type Marks = {
+    bits: Vec<u64>;
+    set: Vec<i64>;
+    count: i64;
+    pool: Vec<u64>;
+    taken: Vec<i64>;
+    fresh: Vec<i64>;
+    dist: Vec<f64>;
+};
+/** An empty set of marks, for a walk to record the nodes that it visited. */
+export function marks(): Marks {
+    return {
+        bits: [],
+        set: [],
+        count: 0,
+        pool: [],
+        taken: new Array(BEAM).fill(0),
+        fresh: new Array(BEAM * BUILD_ROOM).fill(0),
+        dist: new Array(BEAM * BUILD_ROOM).fill(0.0)
+    };
+}
+/** No row visited, of n rows. */
+function Marks.start(self: mut Marks, n: i64): void {
+    const words = (n + 63) / 64;
+    if (self.bits.length < words) { self.bits = new Array(words).fill(0u); self.count = 0; return; }
+    for (const i of range(0, self.count)) { self.bits[self.set[i] >> 6] = 0u; }
+    self.count = 0;
+}
+/** Whether row r was visited; it is now. */
+function Marks.visit(self: mut Marks, r: i64): bool {
+    const w = r >> 6; const bit = 1u << u64(r & 63);
+    if ((self.bits[w] & bit) !== 0u) { return true; }
+    self.bits[w] = self.bits[w] | bit;
+    if (self.count < self.set.length) { self.set[self.count] = r; } else { self.set.push(r); }
+    self.count += 1;
+    return false;
+}
+/** The pool word of node n at distance d (not taken): the f32 order bits of d, then n. */
+function entryOf(d: f64, n: i64): u64 {
+    let b = f32Bits(d);
+    if ((b >> 31u) === 1u) { b = ~b & 4294967295u; } else { b = b | 2147483648u; }
+    return (b << 32u) | (u64(n) << 1u);
+}
+function nodeOf(e: u64): i64 { return i64((e >> 1u) & 2147483647u); }
+/** The distances of rows[0..count] to the probe, into out: on the codes of the graph, else on the values, which a
+ * graph on disk reads through `fetch`: the rows it read. */
+function distancesOf(
+    g: Graph,
+    values: Vec<f32>,
+    fetch: (rows: Vec<i64>, links: bool) => Fetched throws string,
+    disk: bool,
+    rows: Vec<i64>,
+    count: i64,
+    p: Probe,
+    out: mut Vec<f64>
+): i64 throws string effects {
+    fetch, fail, alloc
+} {
+    if (p.kind === BITS) {
+        const width = g.codeBytes(); const row = width + 8;
+        if (g.depth === 8) {
+            dotCodes(g.bits, rows, count, row, width, p.a, out);
+        } else {
+            dotNibbles(g.bits, rows, count, row, width, p.a, out);
+        }
+        for (const t of range(0, count)) {
+            const r = rows[t]; const xy = out[t] - p.half;
+            const at = r * row + width;
+            const scale = f64(g.bits.readF32LE(at));
+            const add = f64(g.bits.readF32LE(at + 4));
+            if (g.metric === L2) { out[t] = add + p.base - 2.0 * scale * xy; continue; }
+            const dot = p.base + scale * xy;
+            if (g.metric === IP) {
+                out[t] = -dot;
+            } else if (add === 0.0 || p.qn === 0.0) {
+                out[t] = 1.0;
+            } else {
+                out[t] = 1.0 - dot;
+            }
+        }
+        return 0;
+    }
+    if (p.kind === SQ8) {
+        dotCodes(g.codes, rows, count, g.dim, g.dim, p.a, out);
+        if (g.metric === L2) {
+            for (const t of range(0, count)) { out[t] = p.base + f64(g.coded[rows[t]]) - 2.0 * out[t]; }
+            return 0;
+        }
+        for (const t of range(0, count)) {
+            const dot = p.base + out[t]; const an = g.norms[rows[t]];
+            if (g.metric === IP) {
+                out[t] = -dot;
+            } else if (an === 0.0 || p.qn === 0.0) {
+                out[t] = 1.0;
+            } else {
+                out[t] = 1.0 - dot / (an * p.qn);
+            }
+        }
+        return 0;
+    }
+    if (disk) {
+        const part = rows.slice(0, count);
+        const got = fetch(part, false);
+        if (got.values.length !== count * g.dim) { throw "vector graph read malformed"; }
+        for (const t of range(0, count)) {
+            let an = 0.0;
+            if (g.metric === COSINE) { an = norm(got.values, t * g.dim, g.dim); }
+            out[t] = distanceTo(g.metric, got.values, t, an, p.q, p.qn, g.dim);
+        }
+        return count;
+    }
+    if (g.metric === L2) { squaredL2Rows(values, rows, count, g.dim, p.q, out); return 0; }
+    for (const t of range(0, count)) {
+        const n = rows[t];
+        out[t] = distanceTo(g.metric, values, n, g.norms[n], p.q, p.qn, g.dim);
+    }
+    return 0;
+}
+/** Where `e` goes in the pool of `size` (nearest first), or -1 when the pool is full of nearer nodes. The halving
+ * steps depend only on the size, so the search does not branch on the data. */
+function slotOf(pool: Vec<u64>, size: i64, ef: i64, e: u64): i64 {
+    if (size >= ef && e >= (pool[size - 1] | 1u)) { return -1; }
+    if (size === 0) { return 0; }
+    let lo: i64 = 0; let len = size;
+    while (len > 1) { const half = len / 2; if ((pool[lo + half - 1] | 1u) < e) { lo += half; } len -= half; }
+    if ((pool[lo] | 1u) < e) { lo += 1; }
+    return lo;
+}
+/** The pool with `e` at slot s, the farthest dropped past ef: its new size. */
+function insertAt(pool: mut Vec<u64>, size: i64, ef: i64, s: i64, e: u64): i64 {
+    let last = size; if (last >= ef) { last = ef - 1; }
+    // Eight words a step from the end, each load before the store that overlaps it.
+    let i = last;
+    while (i - 8 >= s) { const v = u64x8(pool, i - 8); pool[i - 7] = v; i -= 8; }
+    while (i > s) { pool[i] = pool[i - 1]; i -= 1; }
+    pool[s] = e;
+    return last + 1;
+}
+/** The pool with `e` in its place, when it is among the ef nearest: its new size. */
+function offer(pool: mut Vec<u64>, size: i64, ef: i64, e: u64): i64 {
+    const s = slotOf(pool, size, ef, e);
+    if (s < 0) { return size; }
+    return insertAt(pool, size, ef, s, e);
+}
+function rowVector(values: Vec<f32>, row: i64, dim: i64): Vec<f32> {
+    let v: Vec<f32> = [];
+    for (const i of range(row * dim, row * dim + dim)) { v.push(values[i]); }
+    return v;
+}
+/** The heuristic of the HNSW paper: keep a candidate only if it is nearer to the node than to
+ * every neighbour kept so far, so links spread in all directions. */
+function select(g: Graph, values: Vec<f32>, node: i64, sorted: Vec<i64>, dist: Vec<f64>, cap: i64): Vec<i64> {
+    let kept: Vec<i64> = [];
+    const dim = g.dim; const l2 = g.metric === L2;
+    for (const i of range(0, sorted.length)) {
+        if (kept.length >= cap) { break; }
+        const c = sorted[i];
+        if (c === node) { continue; }
+        let dc = 0.0;
+        if (dist.length > 0) {
+            dc = dist[i];
+        } else if (l2) {
+            dc = squaredL2(values, node * dim, values, c * dim, dim);
+        } else {
+            dc = between(g, values, node, c);
+        }
+        let good = true;
+        if (l2) {
+            const at = c * dim;
+            for (const k of kept) { if (squaredL2(values, at, values, k * dim, dim) < dc) { good = false; break; } }
+        }
+        else { for (const k of kept) { if (between(g, values, c, k) < dc) { good = false; break; } } }
+        if (good) { kept.push(c); }
+    }
+    // Fill to the cap with the nearest left out, so sparse regions keep enough links.
+    if (kept.length < cap) {
+        for (const c of sorted) {
+            if (kept.length >= cap) { break; }
+            if (c === node) { continue; }
+            let dup = false;
+            for (const k of kept) { if (k === c) { dup = true; break; } }
+            if (!dup) { kept.push(c); }
+        }
+    }
+    return kept;
+}
+/** The links a new node chooses on each of its levels up to the graph's top, from a search of the graph as it is:
+ * [count, rows...] for level 0, then level 1, and so on. */
+function linksOf(g: Graph, values: Vec<f32>, r: i64, ef: i64, seen: mut Marks): Vec<i64> {
+    const level = i64(g.levels[r]);
+    // The search walks the codes, as a query does; the heuristic picks on the values.
+    const v = rowVector(values, r, g.dim);
+    const p = probeOf(g, v, g.norms[r]);
+    let entries: Vec<i64> = [g.entry];
+    let l = g.top;
+    while (l > level) { entries = layer(g, values, p, entries, 1, l, seen); l -= 1; }
+    let lv = level; if (lv > g.top) { lv = g.top; }
+    let chosen: Vec<Vec<i64>> = [];
+    while (lv >= 0) {
+        const found = layer(g, values, p, entries, ef, lv, seen);
+        chosen.push(select(g, values, r, found, [], g.cap(lv)));
+        entries = found;
+        lv -= 1;
+    }
+    let out: Vec<i64> = [];
+    let i = chosen.length - 1;
+    while (i >= 0) { out.push(chosen[i].length); for (const n of chosen[i]) { out.push(n); } i -= 1; }
+    return out;
+}
+/** The links of node n on level lv once `incoming` link to it: appended while they fit in `room` (level 0; M above),
+ * else the heuristic picks cap(lv) among the old and the new by distance. */
+function relinked(g: Graph, values: Vec<f32>, n: i64, lv: i64, incoming: Vec<i64>, lo: i64, hi: i64): Vec<i64> {
+    let list: Vec<i64> = [];
+    for (const x of g.neighbours(n, lv)) { list.push(i64(x)); }
+    for (const i of range(lo, hi)) { list.push(incoming[i]); }
+    // By distance, then node: an insertion sort, as the lists are short.
+    let d: Vec<f64> = new Array(list.length).fill(0.0);
+    for (const i of range(0, list.length)) {
+        const x = list[i]; const dx = between(g, values, n, x);
+        let j = i;
+        while (j > 0 && nearer(dx, x, d[j - 1], list[j - 1])) { d[j] = d[j - 1]; list[j] = list[j - 1]; j -= 1; }
+        d[j] = dx; list[j] = x;
+    }
+    return select(g, values, n, list, d, g.cap(lv));
+}
+/** Each new node's links (linksOf), on the threads. */
+function plan(g: Graph, values: Vec<f32>, nodes: Vec<i64>, ef: i64): Vec<Vec<i64>> {
+    // A part of the nodes to a task, so that a task makes its visited marks once, not once a node; up to PLAN_PARTS
+    // parts, so the cores end together.
+    const each = (nodes.length + PLAN_PARTS - 1) / PLAN_PARTS;
+    const parts = (nodes.length + each - 1) / each;
+    const done = Task.parallel(parts, (p: i64): Vec<Vec<i64>> => {
+        let own = marks(); let out: Vec<Vec<i64>> = [];
+        let to = (p + 1) * each; if (to > nodes.length) { to = nodes.length; }
+        for (const i of range(p * each, to)) { out.push(linksOf(g, values, nodes[i], ef, own)); }
+        return out;
+    });
+    let out: Vec<Vec<i64>> = []; for (const part of done) { for (const l of part) { out.push(l); } }
+    return out;
+}
+/** The new links of each target (node × 64 + level), on the threads: target i takes incoming[starts[i]..starts[i+1]].
+ * A task takes a run of targets and returns their lists in one buffer, [keep, count, links...] each in target order (Graph.relink writes them):
+ * a list with room for its incoming links keeps its links and adds them, so a batch frees a few buffers, not one a target. */
+function relinkAll(
+    g: Graph, values: Vec<f32>, targets: Vec<i64>, incoming: Vec<i64>, starts: Vec<i64>, room: i64
+): Vec<Vec<i64>> {
+    if (targets.length === 0) { return []; }
+    const each = (targets.length + PLAN_PARTS - 1) / PLAN_PARTS;
+    const parts = (targets.length + each - 1) / each;
+    return Task.parallel(parts, (p: i64): Vec<i64> => {
+        let out: Vec<i64> = [];
+        let to = (p + 1) * each; if (to > targets.length) { to = targets.length; }
+        for (const i of range(p * each, to)) {
+            const n = targets[i] / 64; const lv = targets[i] % 64; const lo = starts[i]; const hi = starts[i + 1];
+            const have = g.linkCount(n, lv); let fits = g.cap(lv); if (lv === 0) { fits = room; }
+            if (have + hi - lo <= fits) {
+                out.push(have);
+                out.push(hi - lo);
+                for (const k of range(lo, hi)) { out.push(incoming[k]); }
+                continue;
+            }
+            const l = relinked(g, values, n, lv, incoming, lo, hi);
+            out.push(0);
+            out.push(l.length);
+            for (const x of l) { out.push(x); }
+        }
+        return out;
+    });
+}
+/** Sets the links of `targets` to the lists relinkAll made for them. */
+function Graph.relink(self: mut Graph, targets: Vec<i64>, lists: Vec<Vec<i64>>): void {
+    let i: i64 = 0;
+    for (const part of lists) {
+        let at: i64 = 0;
+        while (at < part.length) {
+            const t = targets[i];
+            const c = part[at + 1];
+            self.setNeighbours(t / 64, t % 64, part[at], part, at + 2, c);
+            at += 2 + c;
+            i += 1;
+        }
+    }
+}
+/** The largest batch, as a share of the graph: nodes of one batch do not see each other, so a batch stays small
+ * beside the graph it searches. */
+const BATCH_SHARE: i64 = 512;
+const PLAN_PARTS: i64 = 256;
+/** Room for level 0 links while a build runs: a full list takes new links until this many, then the heuristic cuts it
+ * to 2M (the slack DiskANN gives its lists), so a list is re-picked once in sixteen new links rather than at each. */
+const BUILD_ROOM: i64 = 48;
+/** A graph over the non-null rows of a flat vector column. Nodes join in batches (prefix doubling, as ParlayANN
+ * builds): each node of a batch searches the graph as it was before the batch and picks its links on the threads,
+ * then the links are written, and every node a batch links to re-picks its own links on the threads. The graph
+ * depends only on the rows, not on the threads. */
+export function buildGraph(values: Vec<f32>, nulls: bytes, dim: i64, spec: Spec): Graph {
+    let rows: i64 = 0; if (dim > 0) { rows = values.length / dim; }
+    let g = emptyGraph();
+    g.dim = dim;
+    g.metric = spec.metric;
+    g.quant = spec.quant;
+    g.depth = spec.depth;
+    g.rows = rows;
+    g.levels = new Array(rows).fill(0u);
+    g.base = new Array(rows * BUILD_ROOM).fill(0u);
+    g.baseCount = new Array(rows).fill(0u);
+    g.stride = BUILD_ROOM;
+    for (const r of range(0, rows)) { g.norms.push(norm(values, r * dim, dim)); }
+    g = g.withCodes(values, nulls);
+    let order: Vec<i64> = [];
+    for (const r of range(0, rows)) {
+        if (nulls.length > 0 && nulls[r] === 1u) { continue; }
+        const level = levelOf(r);
+        g.levels[r] = u64(level);
+        for (const l of range(1, level + 1)) {
+            g.slots.set(r * 64 + l, g.upperCount.length);
+            g.upperCount.push(0u);
+            for (const i of range(0, M)) { g.upper.push(0u); }
+        }
+        order.push(r);
+    }
+    if (order.length === 0) { g.base = new Array(rows * 2 * M).fill(0u); g.stride = 2 * M; return g; }
+    g.entry = order[0]; g.top = i64(g.levels[order[0]]);
+    // A target's place in a batch's targets: by node on level 0 (-1: none yet), by node × 64 + level above.
+    let place: Vec<i64> = new Array(rows).fill(-1);
+    let done: i64 = 1;
+    while (done < order.length) {
+        let size = done / BATCH_SHARE; if (size < 1) { size = 1; }
+        if (done + size > order.length) { size = order.length - done; }
+        const nodes = order.slice(done, done + size);
+        const links = plan(g, values, nodes, spec.ef);
+        // Write each new node's links, and count the links into each target (node × 64 + level) in node order; then
+        // gather them by target in one pass (a counting sort).
+        let targets: Vec<i64> = []; let starts: Vec<i64> = []; let upper = new Map<i64, i64>();
+        let into: Vec<i64> = []; let from: Vec<i64> = [];
+        for (const i of range(0, nodes.length)) {
+            const r = nodes[i]; const ls = links[i];
+            let at: i64 = 0; let lv: i64 = 0;
+            while (at < ls.length) {
+                const c = ls[at];
+                g.setNeighbours(r, lv, 0, ls, at + 1, c);
+                for (const j of range(at + 1, at + 1 + c)) {
+                    const n = ls[j]; let t: i64 = -1;
+                    if (lv === 0) { t = place[n]; if (t < 0) { t = targets.length; place[n] = t; } }
+                    else {
+                        const got = upper.get(n * 64 + lv);
+                        if (got !== undefined) { t = got; } else { t = targets.length; upper.set(n * 64 + lv, t); }
+                    }
+                    if (t === targets.length) { targets.push(n * 64 + lv); starts.push(0); }
+                    starts[t] += 1; into.push(t); from.push(r);
+                }
+                at += 1 + c; lv += 1;
+            }
+        }
+        let sum: i64 = 0;
+        for (const t of range(0, targets.length)) { const c = starts[t]; starts[t] = sum; sum += c; }
+        starts.push(sum);
+        let fill = starts.slice(0, targets.length); let incoming: Vec<i64> = new Array(sum).fill(0);
+        for (const k of range(0, into.length)) { const t = into[k]; incoming[fill[t]] = from[k]; fill[t] += 1; }
+        g.relink(targets, relinkAll(g, values, targets, incoming, starts, BUILD_ROOM));
+        for (const t of targets) { if (t % 64 === 0) { place[t / 64] = -1; } }
+        for (const r of nodes) { const level = i64(g.levels[r]); if (level > g.top) { g.top = level; g.entry = r; } }
+        done += size;
+    }
+    // Lists past 2M are cut to 2M by the heuristic, then the links are packed 2M a node.
+    let over: Vec<i64> = []; for (const r of order) { if (i64(g.baseCount[r]) > 2 * M) { over.push(r * 64); } }
+    g.relink(over, relinkAll(g, values, over, [], new Array(over.length + 1).fill(0), 2 * M));
+    let base: Vec<u32> = new Array(rows * 2 * M).fill(0u);
+    for (const r of range(0, rows)) {
+        const from = r * g.stride;
+        const to = r * 2 * M;
+        for (const i of range(0, i64(g.baseCount[r]))) { base[to + i] = g.base[from + i]; }
+    }
+    g.base = base; g.stride = 2 * M;
+    return g;
+}
+
+// ---- searching ------------------------------------------------------------------------------------
+
+/** One answer: a row and its distance. */
+export type Near = { row: i64; distance: f64; };
+/** What a walk on disk read for the rows it asked for, in their order: each row's 2M level 0 links (Graph.baseCount of
+ * them used; none when the links were not asked for) and its values. */
+export type Fetched = { links: Vec<u32>; values: Vec<f32>; };
+/** What a search found: the k nearest, nearest first, their values (dim a row, in the same order; none in memory),
+ * and the rows it read from the segment file. */
+export type Found = { near: Vec<Near>; values: Vec<f32>; reads: i64; };
+function found(): Found { return { near: [], values: [], reads: 0 }; }
+/** Offers row r at distance d, with its values at vals[at..at+dim] (dim 0: none kept), to the k nearest. */
+function Found.offer(self: mut Found, k: i64, d: f64, r: i64, vals: Vec<f32>, at: i64, dim: i64): void {
+    let j = self.near.length;
+    if (j === k) { const w = self.near[k - 1]; if (!nearer(d, r, w.distance, w.row)) { return; } j = k - 1; }
+    else { self.near.push({ row: r, distance: d }); for (const i of range(0, dim)) { self.values.push(0.0); } }
+    while (j > 0 && nearer(d, r, self.near[j - 1].distance, self.near[j - 1].row)) {
+        self.near[j] = self.near[j - 1];
+        for (const i of range(0, dim)) { self.values[j * dim + i] = self.values[(j - 1) * dim + i]; }
+        j -= 1;
+    }
+    self.near[j] = { row: r, distance: d };
+    for (const i of range(0, dim)) { self.values[j * dim + i] = vals[at + i]; }
+}
+/** The breadth of a walk for k answers at `ef` when `count` of the graph's rows are allowed: only that share of what
+ * the walk finds may be returned, so the walk is wider by it, up to MOST_BREADTH. */
+function breadthOf(g: Graph, k: i64, ef: i64, count: i64, filtered: bool): i64 {
+    let b = ef; if (b < k) { b = k; }
+    if (filtered) { b = b * g.rows / count; if (b > MOST_BREADTH) { b = MOST_BREADTH; } }
+    return b;
+}
+/** Whether a scan of `count` allowed rows answers for less than a walk of `breadth` nodes, or for SCAN_ROWS row
+ * distances, so exactly. A row scanned costs a distance in memory and a read (READ_COST) on disk; a node taken costs
+ * its 2M code distances in memory (a quarter of a row's each) and the reads of its links and values on disk. */
+function scans(count: i64, breadth: i64, disk: bool): bool {
+    let row: i64 = 1; let node = 2 * M / 4; if (disk) { row = READ_COST; node = 2 * READ_COST; }
+    return count * row <= SCAN_ROWS || count * row <= breadth * node;
+}
+/** The k nearest non-null rows to `q` of a graph in memory, nearest first. `allowed` (empty: every row) is one byte
+ * per row, 1 when the row may be returned. `ef` is the search breadth (at least k). */
+export function nearest(
+    g: Graph, values: Vec<f32>, nulls: bytes, q: Vec<f32>, k: i64, ef: i64, allowed: bytes, seen: mut Marks
+): Vec<Near> {
+    try {
+        const answer = search(g, values, nulls, (): Fetched throws string => {
+            throw "vector graph in memory";
+        }, false, q, k, ef, allowed, seen);
+        return answer.near;
+    } catch { return []; }
+}
+/** The k nearest non-null rows to `q` that `allowed` lets through, of a graph whose level 0 links and values stay in
+ * its segment file (Graph.onDisk), with their values: `fetch` reads rows' links and values. */
+export function searchDisk(
+    g: Graph,
+    fetch: (rows: Vec<i64>, links: bool) => Fetched throws string,
+    q: Vec<f32>,
+    k: i64,
+    ef: i64,
+    allowed: bytes,
+    seen: mut Marks
+): Found throws string {
+    return search(g, [], b"", fetch, true, q, k, ef, allowed, seen);
+}
+/** The k nearest by a walk of the graph (walk), or by a scan of the allowed rows where it costs less (scans). */
+function search(
+    g: Graph,
+    values: Vec<f32>,
+    nulls: bytes,
+    fetch: (rows: Vec<i64>, links: bool) => Fetched throws string,
+    disk: bool,
+    q: Vec<f32>,
+    k: i64,
+    ef: i64,
+    allowed: bytes,
+    seen: mut Marks
+): Found throws string effects {
+    fetch, fail, alloc
+} {
+    let best = found();
+    let count = g.rows; if (allowed.length > 0) { count = bitsCount(allowed); }
+    if (k <= 0 || g.rows === 0 || count === 0) { return best; }
+    const breadth = breadthOf(g, k, ef, count, allowed.length > 0);
+    const dim = g.dim; const qn = norm(q, 0, q.length);
+    if (g.entry < 0 || scans(count, breadth, disk)) {
+        if (!disk) { best.near = exact(values, nulls, dim, g.metric, q, k, allowed); return best; }
+        // A null row is no node: it has no links and is not the entry; every other node has a link.
+        let rows: Vec<i64> = [];
+        if (allowed.length > 0) {
+            for (const r of onesAt(allowed)) { if (g.baseCount[r] > 0u || r === g.entry) { rows.push(r); } }
+        }
+        else { for (const r of range(0, g.rows)) { if (g.baseCount[r] > 0u || r === g.entry) { rows.push(r); } } }
+        let at: i64 = 0;
+        while (at < rows.length) {
+            let to = at + 1024; if (to > rows.length) { to = rows.length; }
+            const part = rows.slice(at, to);
+            const got = fetch(part, false); best.reads += part.length;
+            if (got.values.length !== part.length * dim) { throw "vector graph read malformed"; }
+            for (const t of range(0, part.length)) {
+                let an = 0.0; if (g.metric === COSINE) { an = norm(got.values, t * dim, dim); }
+                best.offer(k, distanceTo(g.metric, got.values, t, an, q, qn, dim), part[t], got.values, t * dim, dim);
+            }
+            at = to;
+        }
+        return best;
+    }
+    const p = probeOf(g, q, qn);
+    let entries: Vec<i64> = [g.entry];
+    let l = g.top;
+    while (l > 0) {
+        const size = walk(g, values, fetch, disk, p, entries, 1, l, 0, allowed, best, seen);
+        entries = nodesOf(seen.pool, size);
+        l -= 1;
+    }
+    if (disk && g.base.length > 0) {
+        // The links are in memory: the walk runs on the codes alone, then the vectors of the nearest REFINE × k allowed nodes
+        // come in one read and are ranked exactly.
+        const size = walk(g, values, fetch, disk, p, entries, breadth, 0, 0, allowed, best, seen);
+        let rows: Vec<i64> = [];
+        for (const i of range(0, size)) {
+            const n = nodeOf(seen.pool[i]);
+            if (rows.length < REFINE * k && (allowed.length === 0 || allowed[n] === 1u)) { rows.push(n); }
+        }
+        if (rows.length === 0) { return best; }
+        const got = fetch(rows, false); best.reads += rows.length;
+        if (got.values.length !== rows.length * dim) { throw "vector graph read malformed"; }
+        for (const t of range(0, rows.length)) {
+            let an = 0.0; if (g.metric === COSINE) { an = norm(got.values, t * dim, dim); }
+            best.offer(k, distanceTo(g.metric, got.values, t, an, q, qn, dim), rows[t], got.values, t * dim, dim);
+        }
+        return best;
+    }
+    walk(g, values, fetch, disk, p, entries, breadth, 0, k, allowed, best, seen);
+    return best;
+}
+/** The `ef` nearest nodes of one layer to the probe (no answer), nearest first: a build's search. */
+function layer(
+    g: Graph, values: Vec<f32>, p: Probe, entries: Vec<i64>, ef: i64, level: i64, seen: mut Marks
+): Vec<i64> {
+    let none = found();
+    try {
+        const size = walk(g, values, (): Fetched throws string => {
+            throw "vector graph in memory";
+        }, false, p, entries, ef, level, 0, b"", none, seen);
+        return nodesOf(seen.pool, size);
+    } catch { return []; }
+}
+function nodesOf(pool: Vec<u64>, size: i64): Vec<i64> {
+    let out: Vec<i64> = new Array(size).fill(0);
+    for (const i of range(0, size)) { out[i] = nodeOf(pool[i]); }
+    return out;
+}
+/** Greedy search of one layer from `entries` (HNSW's, with its two heaps made one sorted array, as NSG and DiskANN
+ * keep it): the pool holds the `breadth` nearest nodes found by their estimated distances, each marked once taken, and
+ * each step takes the nearest not taken, until every one is. In memory a step takes one node and reads its links in
+ * place; at level 0 of a graph on disk it takes a beam of BEAM nodes, whose links and values come in one batched read
+ * (DiskANN's beam search). With k > 0 each node taken that `allowed` passes is offered to `best` at its exact distance,
+ * so `best` is exact over every node taken, the final pool among them. An entry is one word: the distance's order bits
+ * as an f32, the node, and the taken bit, so the order is by distance, then node. The size of the pool in seen.pool. */
+function walk(
+    g: Graph,
+    values: Vec<f32>,
+    fetch: (rows: Vec<i64>, links: bool) => Fetched throws string,
+    disk: bool,
+    p: Probe,
+    entries: Vec<i64>,
+    breadth: i64,
+    level: i64,
+    k: i64,
+    allowed: bytes,
+    best: mut Found,
+    seen: mut Marks
+): i64 throws string effects {
+    fetch, fail, alloc
+} {
+    seen.start(g.rows);
+    if (seen.pool.length < breadth + 1) { seen.pool = new Array(breadth + 1).fill(0u); }
+    const dim = g.dim; const fromFile = disk && level === 0 && g.base.length === 0;
+    let beam: i64 = 1; if (fromFile) { beam = BEAM; }
+    let size: i64 = 0;
+    for (const e of entries) {
+        if (seen.visit(e)) { continue; }
+        seen.fresh[0] = e; best.reads += distancesOf(g, values, fetch, disk, seen.fresh, 1, p, seen.dist);
+        size = offer(seen.pool, size, breadth, entryOf(seen.dist[0], e));
+    }
+    let got: Fetched = { links: [], values: [] };
+    let next: i64 = 0;
+    while (next < size) {
+        // The `beam` nearest not taken: every node before `next` is taken.
+        let taken: i64 = 0; let i = next;
+        while (i < size && taken < beam) {
+            if ((seen.pool[i] & 1u) === 0u) {
+                seen.pool[i] = seen.pool[i] | 1u;
+                seen.taken[taken] = nodeOf(seen.pool[i]);
+                taken += 1;
+            }
+            i += 1;
+        }
+        if (fromFile) {
+            got = fetch(seen.taken.slice(0, taken), true); best.reads += taken;
+            if (got.values.length !== taken * dim || got.links.length !== taken * g.stride) {
+                throw "vector graph read malformed";
+            }
+        }
+        // The unvisited links of the nodes taken, then their distances in one call (distancesOf), so the loads do not
+        // wait on the pool.
+        let m: i64 = 0;
+        for (const t of range(0, taken)) {
+            const c = seen.taken[t];
+            if (k > 0 && (allowed.length === 0 || allowed[c] === 1u)) {
+                if (fromFile) {
+                    let an = 0.0;
+                    if (g.metric === COSINE) { an = norm(got.values, t * dim, dim); }
+                    best.offer(k, distanceTo(g.metric, got.values, t, an, p.q, p.qn, dim), c, got.values, t * dim, dim);
+                }
+                else { best.offer(k, distanceTo(g.metric, values, c, g.norms[c], p.q, p.qn, dim), c, values, 0, 0); }
+            }
+            // The links in place, not a copy of them for each node taken.
+            let links = g.base; let at = c * g.stride; let count = i64(g.baseCount[c]);
+            if (level > 0) {
+                const slot = g.slots.get(c * 64 + level)!;
+                links = g.upper;
+                at = slot * M;
+                count = i64(g.upperCount[slot]);
+            }
+            else if (fromFile) { links = got.links; at = t * g.stride; }
+            for (const li of range(at, at + count)) {
+                const n = i64(links[li]);
+                if (fromFile && n >= g.rows) { throw "vector graph link out of range"; }
+                // Marks.visit, in line.
+                const w = n >> 6; const bit = 1u << u64(n & 63);
+                if ((seen.bits[w] & bit) !== 0u) { continue; }
+                seen.bits[w] = seen.bits[w] | bit;
+                if (seen.count < seen.set.length) { seen.set[seen.count] = n; } else { seen.set.push(n); }
+                seen.count += 1;
+                seen.fresh[m] = n;
+                // The first four codes start on their way to the cache while the others are found; the distance loop
+                // fetches the rest four ahead.
+                if (m < 4) {
+                    if (p.kind === BITS) {
+                        const row = g.rowBytes();
+                        prefetch(g.bits, n * row);
+                        prefetch(g.bits, n * row + row - 1);
+                    }
+                    else if (p.kind === SQ8) {
+                        let pc = n * dim;
+                        const end = pc + dim;
+                        while (pc < end) { prefetch(g.codes, pc); pc += 64; }
+                    }
+                    else if (!disk) {
+                        let pv = n * dim;
+                        const end = pv + dim;
+                        while (pv < end) { prefetch(values, pv); pv += 16; }
+                    }
+                }
+                m += 1;
+            }
+        }
+        best.reads += distancesOf(g, values, fetch, disk, seen.fresh, m, p, seen.dist);
+        let low = size;
+        for (const t of range(0, m)) {
+            const e = entryOf(seen.dist[t], seen.fresh[t]);
+            const s = slotOf(seen.pool, size, breadth, e);
+            if (s < 0) { continue; }
+            size = insertAt(seen.pool, size, breadth, s, e);
+            if (s < low) { low = s; }
+            // Its links (and values, for its exact distance) start on their way to the cache before the walk takes
+            // them (as hnswlib does).
+            if (level === 0 && !fromFile) {
+                prefetch(g.base, seen.fresh[t] * g.stride);
+                if (k > 0 && !disk) { prefetch(values, seen.fresh[t] * dim); }
+            }
+        }
+        // The nearest not taken: from a new node placed before the last taken, else onward.
+        next = i; if (low < next) { next = low; }
+        while (next < size && (seen.pool[next] & 1u) === 1u) { next += 1; }
+    }
+    return size;
+}
+/** Every allowed non-null row's distance, the k nearest kept. */
+export function exact(
+    values: Vec<f32>, nulls: bytes, dim: i64, metric: i64, q: Vec<f32>, k: i64, allowed: bytes
+): Vec<Near> {
+    let rows: i64 = 0; if (dim > 0) { rows = values.length / dim; }
+    const qn = norm(q, 0, q.length);
+    let best = found();
+    // A mask that passes few rows: only those are visited.
+    let visit: Vec<i64> = []; if (allowed.length > 0) { visit = onesAt(allowed); }
+    let at: i64 = 0; let each = rows; if (allowed.length > 0) { each = visit.length; }
+    while (at < each) {
+        let r = at; if (allowed.length > 0) { r = visit[at]; } at += 1;
+        if (nulls.length > 0 && nulls[r] === 1u) { continue; }
+        // Only a cosine distance reads the row's norm.
+        let an = 0.0; if (metric === COSINE) { an = norm(values, r * dim, dim); }
+        best.offer(k, distanceTo(metric, values, r, an, q, qn, dim), r, values, 0, 0);
+    }
+    return best.near;
+}
+
+// ---- file encoding --------------------------------------------------------------------------------
+
+/** The quantizer's place in a written graph's metric word: metric + QUANT × Graph.quant. A graph written before it has
+ * 0 there, and walked on SQ8 codes. */
+const QUANT: i64 = 256;
+/** A graph as writeGraphWithin writes it: the dimension, metric word (QUANT), rows, entry and top; each row's level
+ * and level 0 link count (a byte each); the level 0 links (2M u32 a row); the upper levels (a u32 count, then for each
+ * row and level its count byte and M u32 links); then for RaBitQ the codes: the padded dimension and the bits a
+ * dimension (u32 each), the center (padded f32), the codes (padded × depth / 8 bytes a row) and the scale and add
+ * factors (f32 a row). SQ8 codes are made from the values when the graph is read (Graph.resident). The level 0 links
+ * come first among the large parts, so a cold open reads around them (ColdHome.diskGraph). */
+export function writeGraphWithin(out: mut bytes, g: Graph, maxBytes: i64): bool throws string {
+    if (maxBytes < out.length || maxBytes - out.length < 40) { throw "segment graph exceeds byte budget"; }
+    if (g.rows > 0 && (g.linksAt >= 0 || !g.hasCodes())) { throw "segment graph is not resident"; }
+    writeU64LE(out, unsigned(g.dim, 64));
+    let metric = g.metric; if (g.rows > 0) { metric = metric + QUANT * g.quant; }
+    writeU64LE(out, unsigned(metric, 64));
+    writeU64LE(out, unsigned(g.rows, 64));
+    writeU64LE(out, unsigned(g.entry, 64));
+    writeU64LE(out, unsigned(g.top, 64));
+    if (g.rows === 0) { return true; }
+    if (g.levels.length > maxBytes - out.length) { throw "segment graph exceeds byte budget"; }
+    for (const x of g.levels) { out.push(x); }
+    if (g.baseCount.length > maxBytes - out.length) { throw "segment graph exceeds byte budget"; }
+    for (const x of g.baseCount) { out.push(x); }
+    if (g.base.length > (maxBytes - out.length) / 4) { throw "segment graph exceeds byte budget"; }
+    packU32s(out, g.base);
+    if (maxBytes - out.length < 4) { throw "segment graph exceeds byte budget"; }
+    writeU32LE(out, u64(g.upperCount.length));
+    for (const r of range(0, g.rows)) {
+        for (const l of range(1, i64(g.levels[r]) + 1)) {
+            if (maxBytes - out.length < 1 + 4 * M) { throw "segment graph exceeds byte budget"; }
+            const slot = g.slots.get(r * 64 + l)!;
+            out.push(g.upperCount[slot]);
+            for (const i of range(0, M)) { writeU32LE(out, g.upper[slot * M + i]); }
+        }
+    }
+    if (g.quant !== BITS) { return true; }
+    if (maxBytes - out.length < 8 + 4 * g.padded + g.bits.length + 8 * g.rows) {
+        throw "segment graph exceeds byte budget";
+    }
+    writeU32LE(out, u64(g.padded)); writeU32LE(out, u64(g.depth)); packF32s(out, g.center);
+    const row = g.rowBytes(); const width = g.codeBytes(); let scales = b""; let adds = b"";
+    for (const r of range(0, g.rows)) {
+        out += g.bits.slice(r * row, r * row + width);
+        scales += g.bits.slice(r * row + width, r * row + width + 4);
+        adds += g.bits.slice(r * row + width + 4, r * row + row);
+    }
+    out += scales; out += adds;
+    return true;
+}
+/** The graph writeGraphWithin wrote for a column of `rows` rows of `dim` values, with its level 0 links when `linksAt`
+ * is -1, else read without them (they stay in the file at `linksAt` of the block; ColdHome.diskGraph reads the parts
+ * around them). It has no norms or SQ8 codes (Graph.resident). A malformed one sets `bad`. */
+export function Reader.graph(self: mut Reader, rows: i64, dim: i64, linksAt: i64): Graph {
+    let g = emptyGraph();
+    g.dim = self.int64();
+    const metric = self.int64();
+    g.metric = metric % QUANT; g.quant = metric / QUANT; if (g.quant === 0) { g.quant = SQ8; }
+    g.rows = self.int64();
+    g.entry = self.int64();
+    g.top = self.int64();
+    if (g.rows === 0) { return g; }
+    g.linksAt = linksAt;
+    let links = 2 * M * 4; if (linksAt >= 0) { links = 0; }
+    if (
+        g.rows !== rows
+            || g.dim !== dim
+            || dim <= 0
+            || metric < 0
+            || metric >= 4 * QUANT
+            || g.metric > 2
+            || g.entry < 0
+            || g.entry >= rows
+            || g.top < 0
+            || g.top > 16
+    ) {
+        self.bad = true;
+        return emptyGraph();
+    }
+    if (rows < 0 || rows > (self.length - self.at) / (2 + links)) { self.bad = true; return emptyGraph(); }
+    if (!self.fits(rows * (2 + links))) { return emptyGraph(); }
+    for (const r of range(0, rows)) { const l = self.byte(); if (l > 16u) { self.bad = true; } g.levels.push(l); }
+    for (const r of range(0, rows)) {
+        const c = self.byte();
+        if (c > u64(2 * M)) { self.bad = true; }
+        g.baseCount.push(c);
+    }
+    if (linksAt < 0) {
+        for (const i of range(0, rows * 2 * M)) {
+            const n = self.word32();
+            if (i64(n) >= rows) { self.bad = true; }
+            g.base.push(n);
+        }
+    }
+    const slots = self.count(1 + 4 * M);
+    let expected: i64 = 0;
+    for (const level of g.levels) {
+        if (level > 16u || i64(level) > slots - expected) { self.bad = true; return emptyGraph(); }
+        expected += i64(level);
+    }
+    if (expected !== slots) { self.bad = true; return emptyGraph(); }
+    for (const r of range(0, rows)) {
+        for (const l of range(1, i64(g.levels[r]) + 1)) {
+            g.slots.set(r * 64 + l, g.upperCount.length);
+            const c = self.byte(); if (c > u64(M)) { self.bad = true; }
+            g.upperCount.push(c);
+            for (const i of range(0, M)) {
+                const n = self.word32();
+                if (i64(n) >= rows) { self.bad = true; }
+                g.upper.push(n);
+            }
+        }
+    }
+    if (g.upperCount.length !== slots) { self.bad = true; }
+    if (g.quant === BITS && !self.bad) {
+        const padded = i64(self.word32()); const depth = i64(self.word32()); const width = padded * depth / 8;
+        if (padded !== paddedOf(dim) || depth !== 4 && depth !== 8 || !self.fits(4 * padded + rows * (width + 8))) {
+            self.bad = true;
+            return emptyGraph();
+        }
+        g.padded = padded; g.depth = depth;
+        g.center = unpackF32s(self.take(4 * padded), 0, padded);
+        const codes = self.take(rows * width); const scales = self.take(4 * rows); const adds = self.take(4 * rows);
+        g.bits = b"";
+        for (const r of range(0, rows)) {
+            g.bits += codes.slice(r * width, (r + 1) * width);
+            g.bits += scales.slice(4 * r, 4 * r + 4);
+            g.bits += adds.slice(4 * r, 4 * r + 4);
+        }
+    }
+    if (self.bad) { return emptyGraph(); }
+    return g;
+}
+
+// ---- f32 vector kernels -------------------------------------------------------
+// Slices of f32 buffers (x[xi..xi+n]). The inner product sums in f64 eight lanes at a time: the product of two f32
+// widens exactly, so only the sums round. The squared distance sums in f32. This index and the pgml vector functions
+// (db/sql/types/reals.vok) call these.
+/** The inner product of x[xi..xi+n] and y[yi..yi+n]. */
+export function dot32(x: Vec<f32>, xi: i64, y: Vec<f32>, yi: i64, n: i64): f64 {
+    let acc = f64x8(0.0);
+    let i: i64 = 0;
+    while (i + 8 <= n) { acc = fma(f64x8(f32x8(x, xi + i)), f64x8(f32x8(y, yi + i)), acc); i += 8; }
+    let s = reduceAdd(acc);
+    while (i < n) { s += x[xi + i] * y[yi + i]; i += 1; }
+    return s;
+}
+/** The squared Euclidean distance between x[xi..xi+n] and y[yi..yi+n], summed in f32 as pgvector and FAISS sum it:
+ * chunks of 32 into two sixteen-lane sums, so two chains of fused adds overlap. squaredL2Rows sums in the same order,
+ * so both give the same bits. */
+export function squaredL2(x: Vec<f32>, xi: i64, y: Vec<f32>, yi: i64, n: i64): f64 {
+    let a = f32x16(0.0); let b = f32x16(0.0);
+    let i: i64 = 0;
+    while (i + 32 <= n) {
+        const d = f32x16(x, xi + i) - f32x16(y, yi + i); a = fma(d, d, a);
+        const e = f32x16(x, xi + i + 16) - f32x16(y, yi + i + 16); b = fma(e, e, b);
+        i += 32;
+    }
+    if (i + 16 <= n) { const d = f32x16(x, xi + i) - f32x16(y, yi + i); a = fma(d, d, a); i += 16; }
+    let s = f64(reduceAdd(a + b));
+    while (i < n) { const d = f64(x[xi + i]) - f64(y[yi + i]); s += d * d; i += 1; }
+    return s;
+}
+/** squaredL2 of q[0..n] to rows[0..count] of x (n values a row), into out: two rows at a time share the loads of q
+ * (the faiss fvec_L2sqr_ny shape), and the rows four ahead are fetched to the cache while these are summed. The
+ * nearest-neighbour walks spend most of their time here. */
+export function squaredL2Rows(x: Vec<f32>, rows: Vec<i64>, count: i64, n: i64, q: Vec<f32>, out: mut Vec<f64>): void {
+    let t: i64 = 0;
+    while (t + 2 <= count) {
+        if (t + 5 < count) {
+            let p = rows[t + 4] * n; let r = rows[t + 5] * n; const end = p + n;
+            while (p < end) { prefetch(x, p); prefetch(x, r); p += 16; r += 16; }
+        }
+        const xa = rows[t] * n; const xb = rows[t + 1] * n;
+        let a = f32x16(0.0); let b = f32x16(0.0); let c = f32x16(0.0); let d = f32x16(0.0);
+        let i: i64 = 0;
+        while (i + 32 <= n) {
+            const q0 = f32x16(q, i); const q1 = f32x16(q, i + 16);
+            const da = f32x16(x, xa + i) - q0; a = fma(da, da, a);
+            const db = f32x16(x, xa + i + 16) - q1; b = fma(db, db, b);
+            const dc = f32x16(x, xb + i) - q0; c = fma(dc, dc, c);
+            const dd = f32x16(x, xb + i + 16) - q1; d = fma(dd, dd, d);
+            i += 32;
+        }
+        if (i + 16 <= n) {
+            const q0 = f32x16(q, i);
+            const da = f32x16(x, xa + i) - q0; a = fma(da, da, a);
+            const dc = f32x16(x, xb + i) - q0; c = fma(dc, dc, c);
+            i += 16;
+        }
+        let sa = f64(reduceAdd(a + b)); let sc = f64(reduceAdd(c + d));
+        while (i < n) {
+            const ea = f64(x[xa + i]) - f64(q[i]); sa += ea * ea;
+            const ec = f64(x[xb + i]) - f64(q[i]); sc += ec * ec;
+            i += 1;
+        }
+        out[t] = sa; out[t + 1] = sc;
+        t += 2;
+    }
+    if (t < count) { out[t] = squaredL2(x, rows[t] * n, q, 0, n); }
+}
+/** Fetches the STRIDE bytes of CODES from AT into the cache, a line at a time, for a row read soon. */
+function fetchRow(codes: bytes, at: i64, stride: i64): void {
+    let p = at;
+    const end = at + stride;
+    while (p < end) { prefetch(codes, p); p += 64; }
+    prefetch(codes, end - 1);
+}
+/** For one-byte codes, sum(a[i] × code[i]) of a[0..n] with the n codes of rows[0..count] (row r from r × stride), into out: with
+ * a[i] = q[i] × step[i], the dot product of q with the decoded rows less sum(q[i] × lo[i]). A row is a quarter of its
+ * floats' bytes, so a walk that reads rows at random waits less on memory; the rows four ahead are fetched meanwhile. */
+export function dotCodes(
+    codes: bytes, rows: Vec<i64>, count: i64, stride: i64, n: i64, a: Vec<f32>, out: mut Vec<f64>
+): void {
+    for (const t of range(0, count)) {
+        if (t + 4 < count) { fetchRow(codes, rows[t + 4] * stride, stride); }
+        const at = rows[t] * stride;
+        let s0 = f32x16(0.0); let s1 = f32x16(0.0);
+        let i: i64 = 0;
+        while (i + 32 <= n) {
+            s0 = fma(f32x16(a, i), f32x16(u8x16(codes, at + i)), s0);
+            s1 = fma(f32x16(a, i + 16), f32x16(u8x16(codes, at + i + 16)), s1);
+            i += 32;
+        }
+        if (i + 16 <= n) { s0 = fma(f32x16(a, i), f32x16(u8x16(codes, at + i)), s0); i += 16; }
+        let s = f64(reduceAdd(s0 + s1));
+        while (i < n) { s += f64(a[i]) * f64(codes[at + i]); i += 1; }
+        out[t] = s;
+    }
+}
+/** For two four-bit codes a byte, sum(a[i] × low[i] + a[n + i] × high[i]) of byte i's low and high halves, with the
+ * n code bytes of rows[0..count] (row r from r × stride), into out: the dot product of a query with 4-bit RaBitQ codes,
+ * its even dimensions in a[0..n] and odd ones in a[n..2n] (db/core/vector.vok). The rows four ahead are fetched meanwhile. */
+export function dotNibbles(
+    codes: bytes, rows: Vec<i64>, count: i64, stride: i64, n: i64, a: Vec<f32>, out: mut Vec<f64>
+): void {
+    for (const t of range(0, count)) {
+        if (t + 4 < count) { fetchRow(codes, rows[t + 4] * stride, stride); }
+        const at = rows[t] * stride;
+        let s0 = f32x16(0.0); let s1 = f32x16(0.0);
+        let i: i64 = 0;
+        while (i + 16 <= n) {
+            const v = u8x16(codes, at + i);
+            s0 = fma(f32x16(a, i), f32x16(v & u8x16(15u)), s0);
+            s1 = fma(f32x16(a, n + i), f32x16(v >> 4u), s1);
+            i += 16;
+        }
+        let s = f64(reduceAdd(s0 + s1));
+        while (i < n) { const b = codes[at + i]; s += f64(a[i]) * f64(b & 15u) + f64(a[n + i]) * f64(b >> 4u); i += 1; }
+        out[t] = s;
+    }
+}

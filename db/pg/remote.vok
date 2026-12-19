@@ -1,0 +1,422 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The servers of foreign tables (db/sql/foreign.vok), reached as a PostgreSQL client: a session's RemoteLink. A server
+// is PostgreSQL or VokDB: both take the same protocol, the same SQL and the same PREPARE TRANSACTION. The resolver of
+// two-phase commits is pg/resolver.vok.
+//
+//   link      a session's connections, one for each server it used, kept for the session. In a transaction block a
+//             server's transaction opens at the first statement there (REPEATABLE READ, as postgres_fdw opens it) and
+//             ends with the block. Each request runs in a task of its own, one at a time for a session, and wakes
+//             the session's loop when it is answered: the loop never waits for a server.
+//
+// Values travel as text, written and read by the one formatter and parser of the protocol (wire.vok).
+import {Stream} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Pg from "vok/sql/postgres";
+import {parseI64} from "vok/text";
+import {Value, ColumnDef} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {Rows} from "@vok/model/sql/batch";
+import {dialectOf} from "@vok/model/sql/types/dialect";
+import {RemoteLink, RemoteRows, RemoteStatement} from "../sql/catalog/foreigndata.vok";
+import {columnOid, dataRow, paramValue} from "./wire.vok";
+
+/** How long a request waits for a foreign server's answer, in ms. */
+const REMOTE_WAIT_MS: i64 = 30000;
+/** A session's connection to a server: `key` its options, `open` while a transaction of a block is open there, `wrote`
+ * when that transaction changed rows. */
+type Held = { key: string; connection: Pg.Connection; open: bool; wrote: bool; };
+/** What a request gives back: its answer or its failure, and the session's transactions at the servers after it: the
+ * servers whose transaction changed rows, and whether any is open. */
+type Done = { rows: RemoteRows; failure: Option<DbError>; writers: Vec<string>; open: bool; };
+/** A request for the session's worker, which holds the connections: STATEMENTS on SERVER (`run`), or with no server
+ * the end of the block's transactions (GID, COMMIT). */
+type Job = {
+    server: string; statements: Vec<RemoteStatement>; columns: Vec<ColumnDef>; hold: bool; write: bool;
+    gid: string; commit: bool; reply: Task.Reply<Done, DbError>;
+};
+/** The request in flight, and an answer kept for the statement that asked (a statement runs again from its start). */
+type Asked = { key: string; reply: Task.Reply<Done, DbError>; };
+type Kept = { key: string; rows: RemoteRows; failure: Option<DbError>; };
+/** A session's link: the channel to its worker (made with the first request), its one request in flight, the answers
+ * of the statement that runs, the state of its transactions at the servers as the last answer told it, and `undo`
+ * when they must roll back once the request in flight is over. */
+type Linked = {
+    jobs: Option<Task.Channel<Job>>; asked: Option<Asked>; answers: Vec<Kept>; writers: Vec<string>; open: bool; undo: bool;
+};
+
+function fault(e: Pg.PgError): DbError {
+    if (e.sqlstate === "") { return dbError({ kind: "sqlstate", state: "08006" }, `foreign server: ${e.message}`); }
+    return dbError({ kind: "sqlstate", state: e.sqlstate }, e.message);
+}
+function waiting(): DbError { return dbError({ kind: "blocked" }, "waiting for a foreign server"); }
+/** The servers that OPTIONS name ("name\u0002value": a server's and a user mapping's options, or the pairs of a
+ * connection string), as libpq reads them: `host` and `port` may each be a list (`host=a,b port=5432,5433`; one port
+ * is the port of every host), tried in their order. */
+function clientOptions(options: Vec<string>): Vec<Pg.Options> {
+    let o: Pg.Options = { host: "localhost", port: 5432, user: "", password: "", database: "" };
+    let hosts = ["localhost"]; let ports: Vec<string> = [];
+    for (const text of options) {
+        const f = text.split("\u0002");
+        if (f.length < 2) { continue; }
+        if (f[0] === "host" || f[0] === "hostaddr") { hosts = f[1].split(","); }
+        if (f[0] === "port") { ports = f[1].split(","); }
+        if (f[0] === "dbname") { o.database = f[1]; }
+        if (f[0] === "user") { o.user = f[1]; }
+        if (f[0] === "password") { o.password = f[1]; }
+        if (f[0] === "sslmode" && (f[1] === "require" || f[1] === "verify-ca" || f[1] === "verify-full")) { o.tls = ""; }
+    }
+    if (o.database === "") { o.database = o.user; }
+    let out: Vec<Pg.Options> = [];
+    for (const i of range(0, hosts.length)) {
+        let one = o; one.host = hosts[i];
+        const port = ports.length === 1 ? ports[0] : (i < ports.length ? ports[i] : "");
+        one.port = parseI64(port).valueOr(5432);
+        out.push(one);
+    }
+    return out;
+}
+/** A connection to the first server of OPTIONS that answers, a replication connection with REPLICATION. With
+ * `target_session_attrs` of `read-write` or `primary` a server that is a standby is passed over: the list then names
+ * the voters of a group, and the connection is to their leader. It fails with the last server's failure. */
+export function reach(options: Vec<string>, replication: string = ""): Pg.Connection throws Pg.PgError {
+    let writes = false;
+    for (const text of options) {
+        if (text === "target_session_attrs\u0002read-write" || text === "target_session_attrs\u0002primary") { writes = true; }
+    }
+    let failure: Pg.PgError = { sqlstate: "08006", message: "no server is named", detail: "", position: undefined, code: 0 };
+    for (const one of clientOptions(options)) {
+        let o = one; if (replication !== "") { o.replication = replication; }
+        try {
+            const c = Pg.connect(o);
+            try { c.timeout(REMOTE_WAIT_MS); } catch {}
+            if (!writes) { return c; }
+            let standby = true;
+            try {
+                const answer = c.exec("SELECT pg_is_in_recovery()");
+                standby = answer.length === 0 || answer[0].rows.length === 0 || answer[0].rows[0][0] !== "f";
+            } catch (e) { c.dispose(); throw e; }
+            if (!standby) { return c; }
+            c.dispose();
+            failure = {
+                sqlstate: "08006", message: `${o.host}:${o.port} is a standby (target_session_attrs)`, detail: "",
+                position: undefined, code: 0
+            };
+        } catch (e) { failure = e; }
+    }
+    throw failure;
+}
+/** VALUES as the text parameters of a statement (none for NULL). */
+function textParams(values: Vec<Value>): Vec<Option<string>> {
+    if (values.length === 0) { return []; }
+    let message = b"";
+    dataRow(message, values, [], [], dialectOf("postgres"));
+    let out: Vec<Option<string>> = []; let at: i64 = 7;
+    for (const i of range(0, values.length)) {
+        const n = i64(message.readU32BE(at)); at += 4;
+        if (n === 4294967295) { out.push(undefined); continue; }
+        out.push(string(message.slice(at, at + n))); at += n;
+    }
+    return out;
+}
+/** The connection of KEY in HELD, opened when the session has none. */
+function connectionOf(held: mut Vec<Held>, key: string): i64 throws Pg.PgError {
+    for (const i of range(0, held.length)) { if (held[i].key === key) { return i; } }
+    const c = reach(key.split("\u0003"));
+    try { c.timeout(REMOTE_WAIT_MS); } catch {}
+    held.push({ key: key, connection: c, open: false, wrote: false });
+    return held.length - 1;
+}
+/** The rows of one page of a read, and the most bytes of text one read's answer holds in memory. */
+const READ_PAGE: i64 = 4096;
+const READ_BYTES: i64 = 268435456;
+/** The answer of read S through a cursor, so its size is known before it is held: an answer of one page is one round
+ * trip; a longer one is asked again page by page and fails (54000) once it is over READ_BYTES, with the rest unread.
+ * Outside a block (not HOLD) the cursor has a transaction of its own. */
+function readAt(c: Pg.Connection, s: RemoteStatement, width: i64, hold: bool): Pg.Rows throws Pg.PgError {
+    // The driver keeps a statement's columns by its text: a FETCH names a cursor of its own number of columns.
+    // Keep the cursor open across pages so >READ_PAGE results never execute the remote query twice.
+    const READ_CURSOR = `vokdb_read_${width}`;
+    const params = textParams(s.params);
+    const declare: Pg.Run = { sql: `DECLARE ${READ_CURSOR} NO SCROLL CURSOR FOR ${s.sql}`, params: params };
+    let runs: Vec<Pg.Run> = [];
+    if (!hold) { runs.push({ sql: "BEGIN", params: [] }); }
+    runs.push(declare);
+    runs.push({ sql: `FETCH ${READ_PAGE + 1} FROM ${READ_CURSOR}`, params: [] });
+    const answers = c.pipelined(runs);
+    const fetched = hold ? 1 : 2;
+    let first: Option<Pg.Rows> = undefined;
+    let firstErr: Option<Pg.PgError> = undefined;
+    for (const i of range(0, answers.length)) {
+        const answer = answers[i];
+        if (answer.kind === "failed") { if (firstErr === undefined) { firstErr = answer.error; } }
+        else if (i === fetched) { first = answer.value; }
+    }
+    if (firstErr !== undefined) {
+        if (!hold) { try { c.exec("ROLLBACK"); } catch {} } else { try { c.exec(`CLOSE ${READ_CURSOR}`); } catch {} }
+        throw firstErr!;
+    }
+    let all = first!;
+    try {
+        let size: i64 = 0;
+        for (const row of all.rows) {
+            for (const cell of row) { size += 8; if (cell !== undefined) { size += cell.byteLength; } }
+        }
+        if (size > READ_BYTES) {
+            const err: Pg.PgError = {
+                sqlstate: "54000", detail: "", position: undefined, code: 0,
+                message: `the answer of a foreign server is over ${READ_BYTES / 1048576} MiB: add a condition or a LIMIT`
+            };
+            throw err;
+        }
+        if (all.rows.length > READ_PAGE) {
+            while (true) {
+                const page = c.query(`FETCH ${READ_PAGE} FROM ${READ_CURSOR}`, []);
+                for (const row of page.rows) {
+                    for (const cell of row) { size += 8; if (cell !== undefined) { size += cell.byteLength; } }
+                    all.rows.push(row);
+                }
+                if (size > READ_BYTES) {
+                    const err: Pg.PgError = {
+                        sqlstate: "54000", detail: "", position: undefined, code: 0,
+                        message: `the answer of a foreign server is over ${READ_BYTES / 1048576} MiB: add a condition or a LIMIT`
+                    };
+                    throw err;
+                }
+                if (page.rows.length < READ_PAGE) { break; }
+            }
+        }
+        c.exec(`CLOSE ${READ_CURSOR}`);
+    } catch (e) {
+        if (!hold) { try { c.exec("ROLLBACK"); } catch {} } else { try { c.exec(`CLOSE ${READ_CURSOR}`); } catch {} }
+        throw e;
+    }
+    if (!hold) { c.exec("COMMIT"); }
+    return all;
+}
+/** STATEMENTS on the server of KEY, in a task: the answer of the last read as COLUMNS. */
+type Ran = { rows: RemoteRows; failure: Option<DbError>; };
+function runAt(
+    held: mut Vec<Held>, key: string, statements: Vec<RemoteStatement>, columns: Vec<ColumnDef>, hold: bool, write: bool
+): Ran {
+    let out: RemoteRows = { rows: [], affected: 0 };
+    let at: i64 = -1; let answered: Option<Pg.Rows> = undefined; let began = false;
+    try {
+        at = connectionOf(held, key);
+        const c = held[at].connection;
+        if (hold && !held[at].open) {
+            c.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
+            held[at].open = true;
+        }
+        if (hold && write) { held[at].wrote = true; }
+        // Outside a block the statements are one transaction of their own.
+        const alone = !hold && statements.length > 1;
+        if (alone) { c.exec("BEGIN"); began = true; }
+        let last: Option<Pg.Rows> = undefined;
+        if (columns.length > 0 && statements.length === 1) { last = readAt(c, statements[0], columns.length, hold); } else {
+            for (const s of statements) {
+                const got = c.query(s.sql, textParams(s.params));
+                out.affected += got.affected;
+                last = got;
+            }
+        }
+        if (alone) { c.exec("COMMIT"); }
+        answered = last;
+    } catch (e) {
+        // The transaction this call began ends with its failed statement: left open, the kept connection answered
+        // every later statement with 25P02. A connection that cannot roll back is not kept.
+        let lost = e.sqlstate === "";
+        if (began && !lost && at >= 0) { try { held[at].connection.exec("ROLLBACK"); } catch { lost = true; } }
+        // A connection that failed outside a statement's own error is not kept.
+        if (lost && at >= 0) {
+            held[at].connection.dispose();
+            let kept: Vec<Held> = [];
+            for (const h of held) { if (h.key !== key) { kept.push(h); } }
+            held = kept;
+        }
+        return { rows: out, failure: fault(e) };
+    }
+    try {
+        const answer = answered;
+        if (answer !== undefined && columns.length > 0) {
+            let names: Vec<string> = []; let declared: Vec<string> = []; let types = columns.map(col => col.ty);
+            for (const col of columns) { names.push(col.name); declared.push(col.declared); }
+            const shape: Rows = { columns: names, types: types, rows: [], affected: 0, declared: declared };
+            for (const r of answer.rows) {
+                let row: Vec<Value> = [];
+                for (const j of range(0, columns.length)) {
+                    const cell = j < r.length ? r[j] : undefined;
+                    if (cell === undefined) { row.push({ kind: "null" }); }
+                    else { row.push(paramValue(utf8(cell), 0, columnOid(shape, j))); }
+                }
+                out.rows.push(row);
+            }
+        } else if (answer !== undefined) {
+            for (const r of answer.rows) { out.rows.push([]); }
+        }
+    } catch (e) { return { rows: out, failure: e }; }
+    return { rows: out, failure: undefined };
+}
+/** The end of the block's transactions, in a task: with GID each writer prepares and the others commit; with "" and
+ * COMMIT each commits; else each rolls back. After a failure the transactions still open roll back. */
+function endAt(held: mut Vec<Held>, gid: string, commit: bool): Ran {
+    let failure: Option<DbError> = undefined;
+    let kept: Vec<Held> = [];
+    for (const i of range(0, held.length)) {
+        let h = held[i];
+        if (!h.open) { kept.push(h); continue; }
+        let sql = "ROLLBACK";
+        if (commit && failure === undefined) {
+            sql = "COMMIT";
+            if (gid !== "" && h.wrote) { sql = `PREPARE TRANSACTION '${gid}'`; }
+        }
+        let drop = false;
+        try { h.connection.exec(sql); } catch (e) {
+            if (failure === undefined && commit) { failure = fault(e); }
+            if (e.sqlstate === "") { drop = true; }
+        }
+        h.open = false; h.wrote = false;
+        if (drop) { h.connection.dispose(); } else { kept.push(h); }
+    }
+    held = kept;
+    return { rows: { rows: [], affected: 0 }, failure: failure };
+}
+/** A session's worker: it holds the session's connections and runs its requests, one at a time, until the session
+ * closes JOBS. A byte on POKE wakes the session's loop after each answer. */
+function work(jobs: Task.Channel<Job>, poke: Option<Stream>): void {
+    let held: Vec<Held> = [];
+    while (true) {
+        const next = Task.receive(jobs);
+        if (next === undefined) { break; }
+        const job = next;
+        let ran: Ran;
+        if (job.server !== "") { ran = runAt(held, job.server, job.statements, job.columns, job.hold, job.write); }
+        else { ran = endAt(held, job.gid, job.commit); }
+        let writers: Vec<string> = []; let open = false;
+        for (const h of held) { if (h.open) { open = true; if (h.wrote) { writers.push(h.key); } } }
+        const done: Done = { rows: ran.rows, failure: ran.failure, writers: writers, open: open };
+        job.reply.answer((): Done => done);
+        if (poke !== undefined) { try { poke.write(b"p"); } catch {} }
+    }
+    for (const h of held) { h.connection.dispose(); }
+}
+/** A new session's link, of the process that started at BOOT: it has no worker and no connection until the session
+ * names a foreign table. */
+export function link(boot: i64, poke: Option<Stream>): RemoteLink {
+    const state = Memory.create<Linked>({ jobs: undefined, asked: undefined, answers: [], writers: [], open: false, undo: false });
+    // Hands JOB to the worker as the request in flight.
+    const send = (key: string, job: Job): bool => {
+        // The worker starts before the state is held: nothing waits between the take and the store.
+        let jobs = Memory.load(state).jobs;
+        if (jobs === undefined) {
+            const made = Task.channel<Job>(1);
+            Task.spawn((): i64 => { work(made, poke); return 0; });
+            jobs = made;
+        }
+        const channel = jobs!;
+        let st = Memory.take(state);
+        st.jobs = channel; st.asked = { key: key, reply: job.reply };
+        Memory.store(state, st);
+        Task.send(channel, job);
+        return true;
+    };
+    const ending = (gid: string, commit: bool): Job => {
+        return {
+            server: "", statements: [], columns: [], hold: false, write: false, gid: gid, commit: commit,
+            reply: Task.reply<Done, DbError>()
+        };
+    };
+    // The request in flight, when its answer came: the answer is kept. Whether none is in flight after it.
+    const settle = (): bool => {
+        const seen = Memory.load(state);
+        const asked = seen.asked;
+        if (asked === undefined) { return true; }
+        let done: Option<Done> = undefined;
+        try { done = asked.reply.wait(0); } catch (e) {
+            done = { rows: { rows: [], affected: 0 }, failure: e, writers: seen.writers, open: seen.open };
+        }
+        const came = done;
+        if (came === undefined) { return false; }
+        let st = Memory.take(state);
+        st.asked = undefined; st.writers = came.writers; st.open = came.open;
+        st.answers.push({ key: asked.key, rows: came.rows, failure: came.failure });
+        const undo = st.undo && st.open;
+        st.undo = false;
+        Memory.store(state, st);
+        if (undo) { send("rollback", ending("", false)); return false; }
+        return true;
+    };
+    // The answer kept for KEY; else JOB goes to the worker (when no request is in flight) and the caller is told to wait.
+    const ask = (key: string, job: Job): RemoteRows throws DbError => {
+        settle();
+        let st = Memory.load(state);
+        for (const i of range(0, st.answers.length)) {
+            if (st.answers[i].key !== key) { continue; }
+            const kept = st.answers[i];
+            const failed = kept.failure;
+            if (failed !== undefined) {
+                // A failure is told once: the statement that asked ends with it.
+                st.answers = st.answers.slice(0, i).concat(st.answers.slice(i + 1, st.answers.length));
+                Memory.store(state, st);
+                throw failed;
+            }
+            return kept.rows;
+        }
+        if (st.asked === undefined) { send(key, job); }
+        throw waiting();
+    };
+    return {
+        boot: boot,
+        run: (options, statements, columns, hold, write): RemoteRows => {
+            const server = options.join("\u0003");
+            let key = `run\u0001${server}\u0001${hold}`;
+            for (const s of statements) {
+                key = `${key}\u0001${s.sql}`;
+                for (const text of textParams(s.params)) { key = `${key}\u0002${text ?? "\u0000"}`; }
+            }
+            return ask(key, {
+                server: server, statements: statements, columns: columns, hold: hold, write: write, gid: "", commit: false,
+                reply: Task.reply<Done, DbError>()
+            });
+        },
+        writers: (): Vec<string> => { settle(); return Memory.load(state).writers; },
+        finish: (gid): bool => {
+            const key = `finish\u0001${gid}`;
+            settle();
+            const st = Memory.load(state);
+            // With no transaction open at any server, and no answer of this commit kept, there is nothing to end.
+            let kept = false; for (const k of st.answers) { if (k.key === key) { kept = true; } }
+            if (!kept && st.asked === undefined && !st.open) { return true; }
+            ask(key, ending(gid, true));
+            return true;
+        },
+        rollback: (): bool => {
+            if (!settle()) {
+                let st = Memory.load(state);
+                st.undo = true;
+                Memory.store(state, st);
+                return true;
+            }
+            if (Memory.load(state).open) { send("rollback", ending("", false)); }
+            return true;
+        },
+        poll: (): bool => settle(),
+        forget: (): bool => {
+            let st = Memory.load(state);
+            if (st.answers.length > 0) { st.answers = []; Memory.store(state, st); }
+            return true;
+        },
+        close: (): bool => {
+            const st = Memory.load(state);
+            const asked = st.asked;
+            if (asked !== undefined) { asked.reply.dispose(); }
+            // The worker ends after the request it runs, and closes the connections: their transactions roll back.
+            const jobs = st.jobs;
+            if (jobs !== undefined) { Task.close(jobs); }
+            Memory.store(state, { jobs: undefined, asked: undefined, answers: [], writers: [], open: false, undo: false });
+            return true;
+        }
+    };
+}

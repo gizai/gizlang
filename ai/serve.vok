@@ -1,0 +1,3348 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/serve: the OpenAI API of this computer's models: chat and text completions (streamed), embeddings, reranking
+// and images, each request a job of the engine's loop.
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {base64Encode, hexEncode, parseF64, parseI64, writeF32LE} from "vok/text";
+import * as OpenAi from "@vok/ai/netops/openai";
+import * as Http from "vok/http";
+import {jsonReply} from "vok/http";
+import * as Weights from "@vok/ai/netops/weights";
+import * as Hub from "@vok/ai/netops/hub";
+import * as Progress from "vok/progress";
+import * as TLS from "vok/tls";
+import {equal, sha256} from "vok/crypto";
+import * as Unicode from "vok/unicode";
+import {Tokenizer} from "./tokenizer.vok";
+import * as LlmCatalog from "./llm/catalog.vok";
+import {chat as chatEntry, CHAT_HEAD, CHAT_LAYERS} from "./entry.vok";
+import * as LlmEngine from "./llm/engine.vok";
+import * as LlmModel from "./llm/model.vok";
+import * as LlmPlan from "./llm/plan.vok";
+import * as LlmRecipes from "./llm/recipes.vok";
+import * as Q from "./quant.vok";
+import * as Loras from "./lora.vok";
+import * as Grammar from "./llm/grammar.vok";
+import {Encoder, CrossEncoder, Ranked, Encoding} from "./llm/encoders.vok";
+import {Engine, Model, RUN, headOf, looksUp} from "./llm/state.vok";
+import {Sampling, Logprob, TokenBias, checkedSampling} from "./llm/sample.vok";
+import {Message} from "@vok/ai/netops/openai";
+import * as W from "@vok/ai/netops/worker";
+import {Option} from "vok/core";
+import {TERM} from "vok/system";
+import {Gpu, DeviceMemory} from "@vok/hw/gpu";
+import {GpuBoards, GpuReading, gpuBoards} from "@vok/hw/device";
+import * as Hosting from "./host.vok";
+import {MOST_ASKED, TextServer} from "./llm/conditioning.vok";
+import {Console} from "./llm/Console.vhtml";
+import * as Store from "./parts/store.vok";
+import * as Telemetry from "./llm/telemetry.vok";
+import * as KvSpill from "./llm/kvspill.vok";
+import {
+    Ask, ask, Job, Piece, noPiece, jobOf, Picture, added, seeing, seenWithin, seenLive, Seeing, thinks, effortOf,
+    promptJob, Live, served, failedPiece, ready,
+    failedStatus,
+    messageOf,
+    clipPreview
+} from "./chat.vok";
+
+/** Optional image-generation bridge (supplied by `ai/serve_images.vok` only for multimodal servers). */
+export type ImageBridge = {
+    names: Vec<string>;
+    step: (between: () => void) => bool;
+    hasPending: () => bool;
+    answer: (request: Http.Request, edit: bool, count: Ref<i64>) => Http.ReplyPlan;
+};
+/** A request to encoder `at` of its kind: the texts to embed, the query and the documents to rank (`top` of them,
+ * 0: all), or (`text`) the request to a shared text encoder. */
+type EncodeJob = {
+    at: i64;
+    rank: bool;
+    text: bool;
+    request: Http.Request;
+    texts: Vec<string>;
+    query: string;
+    top: i64;
+    answer: Task.Channel<EncodeDone>;
+};
+/** The embeddings or the ranking of an EncodeJob, the tokens it read, or the error that stopped it. */
+type EncodeDone = { vectors: Vec<Vec<f64>>; ranked: Vec<Ranked>; tokens: i64; error: string; response: Http.Response; };
+/** Hot-swap request parameters for POST /api/models/load. */
+export type SwapSpec = { model: string; bits: i64; slots: i64; context: i64; device: string; };
+/** Live background model swap state streamed inside /monitor/data and /monitor/stream. */
+type SwapStatus = { busy: bool; model: string; stage: string; detail: string; pct: i64; error: string; };
+/** Optional zero-restart model lifecycle hook supplied by `vok serve` and `vok ai serve` for Web UI hot-swap. */
+export type ModelManager = {
+    open: (folder: string, spec: SwapSpec, gpu: Option<Gpu>) => Served throws string;
+};
+/** Canonical ModelManager shared by `vok serve` and `vok ai serve` (single source of truth for hot-swap loading). */
+export function defaultManager(
+    defaultDevice: string, baseOpts: LlmEngine.EngineOptions, defaults: (s: Sampling) => Sampling throws string
+): ModelManager {
+    return {
+        open: (folder: string, spec: SwapSpec, _dev: Option<Gpu>): Served throws string => {
+            const t0 = Task.now();
+            const useSlots = spec.slots > 0 ? spec.slots : (baseOpts.slots ?? 0);
+            const useDevice = spec.device !== "" ? spec.device : defaultDevice;
+            const swapOpts: LlmEngine.EngineOptions = spec.context > 0
+                ? { ...baseOpts, slots: useSlots, context: spec.context }
+                : { ...baseOpts, slots: useSlots };
+            let model = LlmModel.loadOnDevice(folder, useDevice, 0, swapOpts);
+            model.sampling = defaults(model.sampling);
+            const engine = ready(model, swapOpts);
+            console.log(`hot-swapped ${spec.model} [${useDevice}]: warm in ${Task.now() - t0} ms, ${engine.slots} slots, ${engine.context} shared KV positions`);
+            return { name: spec.model, engine };
+        }
+    };
+}
+/** The folder of the chat model that `spec` names, downloaded and converted once (LlmCatalog.chatFolderOf): the same
+ * files as `vok serve NAME` loads. `bits <= 0` uses the catalog's default format; a positive number selects that
+ * quantization explicitly. */
+export function swapFolder(spec: SwapSpec): string throws string {
+    return LlmCatalog.chatFolderOf(
+        LlmCatalog.models(), LlmCatalog.chatModels(), spec.bits > 0 ? spec.model : Weights.target(spec.model), spec.device, spec.bits <= 0 ? 0 : spec.bits
+    );
+}
+/** A control operation run on the engines' thread: live VRAM telemetry, elastic rebalance, VMM sleep, wake, or hot-swap. */
+type ControlJob = {
+    kind: string; action: string; freeBytes: i64;
+    folder: string; spec: SwapSpec;
+    answer: Task.Channel<bytes>;
+};
+const EMPTY_SPEC: SwapSpec = { model: "", bits: 0, slots: 0, context: 0, device: "auto" };
+const IDLE_SWAP: SwapStatus = { busy: false, model: "", stage: "idle", detail: "", pct: -1, error: "" };
+/** Whether only programs of this computer reach `place`. */
+function loopbackPlace(place: Hosting.Place): bool { return ["127.0.0.1", "localhost", "::1"].includes(place.host); }
+/** Whether `origin` is a page that this computer serves, or an app of it (tauri://, vscode-webview://). A web site is
+ * neither, and it can make the origin "null" with a sandboxed frame. */
+export function localPage(origin: string): bool {
+    const low = origin.trim().toLowerCase();
+    const at = low.indexOf("://");
+    if (at < 1) { return false; }
+    const scheme = low.slice(0, at);
+    if (scheme !== "http" && scheme !== "https") { return true; }
+    const spot = low.slice(at + 3, low.length);
+    if (spot === "[::1]" || spot.startsWith("[::1]:")) { return true; }
+    const host = spot.split(":")[0];
+    return host === "127.0.0.1" || host === "localhost" || host.endsWith(".localhost");
+}
+/** The origin that the answer to `request` lets read it: `--cors-origin`, else on loopback the asking page when it is of
+ * this computer, else "" (none). */
+function corsOriginOf(place: Hosting.Place, request: Http.Request): string {
+    const explicit = (place.corsOrigin ?? "").trim();
+    if (explicit !== "") { return explicit; }
+    const origin = Http.header(request.headers, "origin") ?? "";
+    return loopbackPlace(place) && localPage(origin) ? origin : "";
+}
+/** Whether a web site sends `request` to this computer's own server through the person's browser. The browser hides
+ * the answer, but the request itself would still load, stop or remove a model. */
+function fromForeignSite(place: Hosting.Place, request: Http.Request): bool {
+    const origin = Http.header(request.headers, "origin") ?? "";
+    const explicit = (place.corsOrigin ?? "").trim();
+    return origin !== "" && loopbackPlace(place) && explicit !== "*" && origin !== explicit && !localPage(origin);
+}
+function sseHeadersOf(origin: string, span: Option<Telemetry.Span> = undefined): Vec<Http.Header> {
+    let h: Vec<Http.Header> = [{ name: "content-type", value: "text/event-stream" }, { name: "cache-control", value: "no-store" }];
+    if (origin !== "") { h.push({ name: "access-control-allow-origin", value: origin }); }
+    if (span !== undefined) { h.push(Telemetry.traceHeader(span!)); }
+    return h;
+}
+function corsPolicy(origin: string): Http.Cors {
+    return {
+        origin,
+        methods: "GET, POST, DELETE, OPTIONS",
+        headers: "Authorization, Content-Type, X-API-Key, anthropic-version",
+        maxAge: 86400
+    };
+}
+function finalizeResponse(request: Http.Request, response: Http.Response, gzip: bool, origin: string): Http.Response {
+    let res = gzip ? Http.compressed(request, response) : response;
+    if (origin === "") { return res; }
+    if (origin !== "*") { res.headers.push({ name: "vary", value: "Origin" }); }
+    return Http.withCorsHeaders(res, corsPolicy(origin));
+}
+/** A chat model a server serves (serve): the name requests give it, and its engine (ready). */
+export type Served = { name: string; engine: Engine; };
+type ChatOption = { name: string; model: Model; context: i64; slots: i64; loras: Vec<string>; loraSources: Vec<string>; waits: i64; };
+type ActiveChat = { name: string; engine: Engine; live: Vec<Live>; rate: ModelRate; latency: Telemetry.ModelTelemetry; };
+function activeChat(x: Served): ActiveChat {
+    let rate: ModelRate;
+    return { name: x.name, engine: x.engine, live: [], rate, latency: Telemetry.newModelTelemetry() };
+}
+function chatOption(x: Served): ChatOption {
+    const e = x.engine;
+    return { name: x.name, model: e.model, context: e.context, slots: e.slots, loras: e.lora.names, loraSources: e.lora.sources, waits: e.waits };
+}
+/** /slots is the first model's slice of the same snapshot the monitor streams. */
+type Monitor = { data: bytes; start: i64; end: i64; };
+/** Rolling per-model rate counters for the built-in real-time monitor. */
+type ModelRate = {
+    prevNs: i64; prevMade: i64; prevSteps: i64; fromRead: i64; fromReadTime: i64;
+    liveGenTps: f64; peakGenTps: f64; livePromptTps: f64; stepMs: f64;
+};
+/** What the server's answers read of the served models: the chat models' names, models and contexts, and the names of
+ * the image models, the sentence encoders and the cross-encoders, and the API key a request gives (none: any request). */
+type Menu = {
+    chats: Vec<ChatOption>;
+    images: Vec<string>;
+    embeds: Vec<string>;
+    ranks: Vec<string>;
+    texts: Vec<string>;
+    key: string;
+};
+/** The OpenAI API of the chat models, image models and encoders that `load` gives, as a service of giz's inference
+ * worker at `place` (@vok/ai/host serve; `models` names them to the worker): POST /v1/chat/completions,
+ * answered whole or as server-sent events (`stream`), POST /v1/images/generations, POST /v1/images/edits and GET /v1/models. A request names
+ * its model (`model`, with or without a provider as "org/name"; none: the first). The requests of a model run together
+ * (Engine.advance): a request that comes waits for none other, and a chat's next request reads only its new messages
+ * (Model.chatTokens); the models take steps in turn. A chat request gives `messages` (`content` as text or as text
+ * parts), max_completion_tokens or max_tokens (the context's rest when none), temperature, top_p and top_k (the
+ * model's when none), seed, stop, n (choices), the penalties, logprobs, response_format (samplingOf), and the reasoning
+ * effort (`reasoning_effort` or `reasoning.effort`): low, medium or high has a thinking model think first, and the
+ * thinking comes as `reasoning`. With `deadline_ms`, an answer still going after that many milliseconds ends where it is,
+ * its finish_reason "deadline" (a game's turn that must not wait). POST /v1/completions continues a text `prompt` the same way (max_tokens 16 when none). The usage counts the prompt tokens read
+ * from cache in prompt_tokens_details.cached_tokens. An image request is an ImageRequest (imageRequestOf: `prompt`,
+ * `size` "WIDTHxHEIGHT", `n`, `steps`, `seed`, ...; an edit also its pictures as `images` data URLs or as multipart files);
+ * its images come as WebP, PNG or JPEG (imageOutputOf) in `b64_json`, one image request at a time between two steps of
+ * the chats, which take a step of their own after each denoising step of it. The encoders `encoders` answer POST /v1/embeddings (embeddingsAnswer) and POST /v1/rerank or
+ * /v2/rerank (rerankAnswer), one request a step as well. The worker's server runs on the engines' thread (W.Config.inline): a request
+ * is a job of `turn`, which the worker calls before each wait and at each step of another service's job. Make the engines with `ready`, or the first requests compile the
+ * kernels. On one GPU, make the engines of the smaller models first: an engine's KV pool takes the memory its slots
+ * can use, and the last engine all that is left. With `key`, a request to the API gives it as
+ * `Authorization: Bearer KEY` or has a 401. */
+export function service(
+    place: Hosting.Place, name: string, models: Vec<W.Model>, key: string,
+    load: (gpu: Option<Gpu>, place: Hosting.Place) => Models throws string,
+    manager: Option<ModelManager> = undefined
+): Hosting.Service {
+    const jobs = new Task.Queue<Job>();
+    const codes = new Task.Queue<EncodeJob>();
+    const controls = new Task.Queue<ControlJob>();
+    const imgBridge = Memory.create<Option<ImageBridge>>(undefined);
+    const wake = place.wake; const count = Memory.create<i64>(0); const metrics = Memory.create<string>("");
+    const monitorData = Memory.create<Monitor>({ data: b"{\"sleeping\":false,\"gpus\":[],\"models\":[],\"swap\":{\"busy\":false,\"stage\":\"idle\"}}", start: 0, end: 0 });
+    const waiting = Memory.create<Vec<i64>>([]);
+    const sleeping = Task.lasting<i64>(0);
+    const benchmark = Task.atomic(0);
+    const apiKey = Memory.create<string>(key);
+    const swapState = Memory.create<SwapStatus>(IDLE_SWAP);
+    const swapUpdates = new Task.Queue<SwapStatus>();
+    const prepares = preparer(controls, wake, swapUpdates);
+    // SIGTERM or POST /api/engine/stop (a restart) drains the server on a thread of its own: a new request gets 503 (its client
+    // goes elsewhere), the requests taken end (at most DRAIN_MS), then the engines' thread parks the chats and ends the
+    // process (parkChats). `stopping` holds the drain's end (Task.nanos). A process that still loads has no chats and
+    // ends at once; one that does not come to it (stuck) ends here after the wait.
+    const stopping = Task.lasting<i64>(0); const serving = Task.lasting<i64>(0);
+    const leave = Task.crossing<i64>(1);
+    Task.thread((): i64 => {
+        try { const signals = sys.signals([TERM]); signals.next(); Task.trySend(leave, 0); } catch {}
+        return 0;
+    });
+    Task.thread((): i64 => {
+        if (Task.receive(leave) === undefined) { return 0; }
+        if (serving.load() === 0) { sys.exit(0); }
+        const now = Task.nanos();
+        stopping.store(now + DRAIN_MS * 1_000_000); Task.trySend(wake, 0);
+        console.log(`stopping: new requests get 503; the requests taken end first (at most ${DRAIN_MS / 1000} s)`);
+        // Periodically nudge `wake` while draining so the worker checks drain completion/deadline without busy-spinning.
+        const hardEnd = now + (DRAIN_MS + 2 * PARK_MS) * 1_000_000;
+        while (Task.nanos() < hardEnd) {
+            Task.sleep(50);
+            Task.trySend(wake, 0);
+        }
+        sys.exit(1);
+        return 0;
+    });
+    const none: Menu = { chats: [], images: [], embeds: [], ranks: [], texts: [], key: key };
+    const menu = Memory.create<Menu>(none);
+    const router = serveRouter(loopbackPlace(place) || (place.corsOrigin ?? "").trim() !== "");
+    const e: W.Executor<Chat> = {
+        run: (c: mut Chat, w, work): Vec<string> throws W.Failure => {
+            throw W.invalid(`${work.model} answers the OpenAI API of this worker, not jobs`);
+        },
+        after: (c: mut Chat): void => {},
+        live: (c: mut Chat, w, l): void => { W.endLive(l); },
+        poll: (c: mut Chat, w): bool => {
+            const busy = turn(
+                c, jobs, codes, controls, wake, count, metrics, monitorData, waiting, sleeping, menu, manager, swapState, swapUpdates
+            );
+            const end = stopping.load();
+            if (end !== 0 && (drained(c) || Task.nanos() >= end)) { parkChats(c); sys.exit(0); }
+            return busy;
+        },
+        local: (request, accepting) => {
+            if (!ours(router, request)) { return undefined; }
+            if (request.method === "POST" && stopping.load() === 0) {
+                console.log(`taken ${request.path}: ${request.body.length} bytes`);
+            }
+            const ctx: ServeCtx = {
+                menuRef: menu, apiKey, benchmark, swapState, preparer: prepares, place, manager,
+                jobs, images: Memory.load(imgBridge), codes, controls, wake, count, metrics, monitorData,
+                waiting, sleeping, stopping, leave, accepting, corsOrigin: corsOriginOf(place, request)
+            };
+            return Option.some(dispatchServe(router, ctx, request));
+        },
+        mostBody: MOST_REQUEST
+    };
+    return Hosting.hostService(name, models, 1, (gpu: Option<Gpu>, at: Hosting.Place): Chat throws string => {
+        const loaded = load(gpu, at);
+        let c: Chat = {
+            gpu, chats: [], pictured: [], passes: [], images: loaded.images, embedders: [], rankers: [], texts: [],
+            pendingCodes: [], metricsAt: 0, monitorAt: 0, nvmlAt: 0, reclaimAt: 0, hadWork: false,
+            nvml: gpuBoards().maybe(), hw: [], lastWaiting: []
+        };
+        let shown = none;
+        for (const x of loaded.chats) {
+            c.chats.push(activeChat(x));
+            shown.chats.push(chatOption(x));
+        }
+        if (loaded.images !== undefined) {
+            for (const imgName of loaded.images!.names) { shown.images.push(imgName); }
+        }
+        Memory.store(imgBridge, loaded.images);
+        for (const x of loaded.encoders) {
+            if (x.encoder !== undefined) { c.embedders.push(x.encoder!); shown.embeds.push(x.name); }
+            if (x.ranker !== undefined) { c.rankers.push(x.ranker!); shown.ranks.push(x.name); }
+        }
+        for (const x of loaded.texts) { c.texts.push(x); shown.texts.push(x.name); }
+        // The first snapshot is taken before the first request: /monitor/data and /slots show the chats at once.
+        Memory.store(monitorData, monitorSnapshot(c.chats, c.hw, 0, false, Memory.load(swapState), Task.nanos()));
+        Memory.store(menu, shown); serving.store(1);
+        return c;
+    }, e);
+}
+/** The ms a stopping server gives its chats to reach their files (parkChats). */
+const PARK_MS: i64 = 20_000;
+/** The most ms a stopping server waits for the requests it took to end: most end in seconds, a long one is cut. */
+const DRAIN_MS: i64 = 60_000;
+/** Whether C has no request to end: none runs, waits or has its pictures read. */
+function drained(c: Chat): bool {
+    if (c.passes.length > 0 || c.pictured.length > 0) { return false; }
+    for (const x of c.chats) { if (x.live.length > 0 || x.engine.queue.waiting.length > 0) { return false; } }
+    return true;
+}
+/** A server that ends on SIGTERM: its engines' chats go to their files first (Engine.park), where the process that
+ * starts next finds them, and the requests that still run end here. */
+function parkChats(c: mut Chat): void {
+    const until = Task.nanos() + PARK_MS * 1_000_000; let n: i64 = 0;
+    for (const i of range(0, c.chats.length)) { let x = c.chats[i]; n += x.engine.park(until); c.chats[i] = x; }
+    console.log(`stopping: ${n} chats went to their files`);
+}
+/** What a chat service loads: its chat models' engines (make them with `ready`), its image models, its encoders and
+ * the shared text encoders of diffusion models (@vok/ai/llm/conditioning), which answer embeddings by their model's name. */
+export type Models = { chats: Vec<Served>; encoders: Vec<Encoding>; texts: Vec<TextServer>; images?: ImageBridge; };
+/** LLM-only served model set (zero multimodal image/encoder dependencies for lean @vok/llm binaries). */
+export function llmModels(chats: Vec<Served>): Models {
+    const encoders: Vec<Encoding> = [];
+    const texts: Vec<TextServer> = [];
+    return { chats, encoders, texts };
+}
+type Chat = {
+    gpu: Option<Gpu>;
+    chats: Vec<ActiveChat>; pictured: Vec<Job>; passes: Vec<Seeing>;
+    images: Option<ImageBridge>; embedders: Vec<Encoder>; rankers: Vec<CrossEncoder>; texts: Vec<TextServer>;
+    pendingCodes: Vec<EncodeJob>;
+    metricsAt: i64; monitorAt: i64; nvmlAt: i64; reclaimAt: i64; hadWork: bool;
+    nvml: Option<GpuBoards>; hw: Vec<GpuReading>; lastWaiting: Vec<i64>;
+};
+type ChatWork = { chats: Vec<ActiveChat>; pictured: Vec<Job>; };
+function isWorkerPath(path: string): bool {
+    return path === "/v1/jobs" || path.startsWith("/v1/jobs/")
+        || path === "/v1/health" || path === "/v1/queue"
+        || path === "/v1/intake/close" || path === "/v1/intake/open"
+        || path === W.UNLOAD;
+}
+/** Whether `request` is one the API answers; the worker answers the rest. */
+function ours(router: Http.Router<ServeTarget>, request: Http.Request): bool {
+    const path = Http.pathOf(request);
+    // Every API path but the worker protocol's own (@vok/ai/netops/worker: jobs, health, queue, intake, unload) is
+    // the OpenAI API's, which answers an unknown one in its error shape.
+    if ((path.startsWith("/v1/") || path.startsWith("/v2/")) && !isWorkerPath(path)) { return true; }
+    try {
+        const _ = router.resolve(request);
+        return true;
+    } catch (res: Http.Response) {
+        return res.status !== Http.STATUS_NOT_FOUND;
+    }
+}
+/** Admit text immediately and reserve vision requests for the worker's vision pass. */
+function admit(chats: mut Vec<ActiveChat>, pictured: mut Vec<Job>, incoming: Vec<Job>): void {
+    for (const job of incoming) {
+        if (job.at < 0 || job.at >= chats.length) {
+            Task.respond(job.answer, failedPiece("Model unloaded.")); continue;
+        }
+        if (job.shown.length > 0) { pictured.push(job); continue; }
+        try {
+            const l = added(chats[job.at].engine, job);
+            let live = chats[job.at].live; live.push(l); chats[job.at].live = live;
+        } catch (e) {
+            Task.respond(job.answer, failedPiece(e));
+        }
+    }
+}
+
+/** How often Prometheus metrics refresh while engines are stepping (1 s); idle turns refresh immediately. */
+const METRICS_INTERVAL: i64 = 1_000_000_000;
+/** How often the real-time monitor snapshot refreshes while stepping (100 ms) and NVML polls (500 ms). */
+const MONITOR_INTERVAL: i64 = 100_000_000;
+const NVML_INTERVAL: i64 = 500_000_000;
+/** How often idle/active servers collect managed objects and trim freed allocator pages back to the OS. */
+const RECLAIM_IDLE_NS: i64 = 10_000_000_000;
+const RECLAIM_BUSY_NS: i64 = 120_000_000_000;
+/** One turn of the service: handle control requests, admit chats, run one image and one encoding, and step each busy chat engine. */
+function turn(
+    c: mut Chat, jobs: Task.Queue<Job>, codes: Task.Queue<EncodeJob>,
+    controls: Task.Queue<ControlJob>, wake: Task.Channel<i64>, count: Ref<i64>, metrics: Ref<string>,
+    monitorData: Ref<Monitor>, waiting: Ref<Vec<i64>>, sleeping: Task.Cell<i64>,
+    menu: Ref<Menu>, manager: Option<ModelManager>, swapState: Ref<SwapStatus>, swapUpdates: Task.Queue<SwapStatus>
+): bool {
+    // A load says "loading" before it queues its swap. Taking the swaps first means that line is never applied after the
+    // swap has ended, which would leave the server busy for good.
+    const ctls = controls.take();
+    for (const u of swapUpdates.take()) { Memory.store(swapState, u); }
+    let chats = c.chats; c.chats = [];
+    for (const ctl of ctls) {
+        const reply = handleControl(chats, c.gpu, ctl, sleeping, menu, manager, swapState, monitorData);
+        if (ctl.kind === "lora_load" || ctl.kind === "lora_unload" || ctl.kind === "unload" || ctl.kind === "swap") {
+            Memory.store(metrics, metricsOf(chats, Memory.load(count)) + Store.metrics());
+            c.metricsAt = Task.nanos();
+        }
+        Task.respond(ctl.answer, reply);
+    }
+    if (ctls.length > 0) { c.monitorAt = 0; }
+    const incoming = jobs.take();
+    if (incoming.length > 0 && sleeping.load() !== 0) {
+        wakeEngines(chats, sleeping);
+    }
+    admit(chats, c.pictured, incoming);
+    // The passes run together; the tower takes their pictures one at a time, the next from the pass of the fewest left
+    // (Vision.turn), so a chat of few pictures waits for no long pass.
+    let open: Vec<Seeing> = [];
+    for (const pass of c.passes) {
+        try {
+            const seen = seenWithin(chats[pass.job.at].engine, pass, 0);
+            if (seen === undefined) { open.push(pass); continue; }
+            const l = seenLive(chats[pass.job.at].engine, pass, seen);
+            let live = chats[pass.job.at].live; live.push(l); chats[pass.job.at].live = live;
+        } catch (e) {
+            Task.respond(pass.job.answer, failedPiece(e));
+        }
+    }
+    for (const job of c.pictured) {
+        try { open.push(seeing(chats[job.at].engine, job, wake)); } catch (e) { Task.respond(job.answer, failedPiece(e)); }
+    }
+    c.passes = open; c.pictured = [];
+    // One picture and one encoding between two steps: the chats wait for one such job at most, not for all queued,
+    // and step on while the picture is denoised.
+    if (c.images !== undefined) {
+        const beside: ChatWork = { chats, pictured: c.pictured };
+        const held = Memory.create(beside);
+        chats = []; c.pictured = [];
+        c.images!.step((): void => {
+            Task.pause();
+            Memory.update(held, (x: mut ChatWork): bool => {
+                admit(x.chats, x.pictured, jobs.take());
+                return stepChats(x.chats);
+            });
+            Task.pause();
+        });
+        const after = Memory.take(held);
+        chats = after.chats; c.pictured = after.pictured;
+    }
+    const code = nextWork(codes, c.pendingCodes);
+    if (code !== undefined) {
+        // The chats step between two groups of its texts, as between a picture's steps.
+        const beside: ChatWork = { chats, pictured: c.pictured };
+        const held = Memory.create(beside);
+        chats = []; c.pictured = [];
+        const done = encoded(c.embedders, c.rankers, c.texts, code, (): void => {
+            Task.pause();
+            Memory.update(held, (x: mut ChatWork): bool => {
+                admit(x.chats, x.pictured, jobs.take());
+                return stepChats(x.chats);
+            });
+            Task.pause();
+        });
+        const after = Memory.take(held);
+        chats = after.chats; c.pictured = after.pictured;
+        Task.respond(code.answer, done);
+    }
+    const busy = stepChats(chats);
+    if (busy || incoming.length > 0 || c.pictured.length > 0 || c.passes.length > 0) { c.hadWork = true; }
+    let nextWaiting: Vec<i64> = [];
+    for (const chat of chats) { nextWaiting.push(chat.engine.queue.waiting.length); }
+    if (!nextWaiting.sameItems(c.lastWaiting)) {
+        c.lastWaiting = nextWaiting;
+        Memory.store(waiting, nextWaiting);
+    }
+    const now = Task.nanos();
+    let idle = true;
+    for (const chat of chats) { if (chat.engine.busy()) { idle = false; break; } }
+    if (idle || c.metricsAt === 0 || now - c.metricsAt >= METRICS_INTERVAL) {
+        Memory.store(metrics, metricsOf(chats, Memory.load(count)) + Store.metrics());
+        c.metricsAt = now;
+    }
+    if (idle || c.monitorAt === 0 || now - c.monitorAt >= MONITOR_INTERVAL) {
+        if (c.nvml !== undefined && (c.nvmlAt === 0 || now - c.nvmlAt >= NVML_INTERVAL)) {
+            c.hw = readHw(c.nvml!);
+            c.nvmlAt = now;
+        }
+        Memory.store(monitorData, monitorSnapshot(chats, c.hw, Memory.load(count), sleeping.load() !== 0, Memory.load(swapState), now));
+        c.monitorAt = now;
+    }
+    if (
+        c.hadWork && c.passes.length === 0
+            && ((idle && now - c.reclaimAt >= RECLAIM_IDLE_NS) || now - c.reclaimAt >= RECLAIM_BUSY_NS)
+    ) {
+        Memory.collect();
+        Memory.reclaim();
+        c.reclaimAt = now;
+        c.hadWork = false;
+    }
+    c.chats = chats;
+    return busy || c.pictured.length > 0 || c.passes.length > 0
+        || (c.images !== undefined && c.images!.hasPending()) || c.pendingCodes.length > 0;
+}
+/** Each incoming batch crosses to the consumer once. Its oldest item is at the end after reversing. */
+function nextWork<T>(queue: Task.Queue<T>, pending: mut Vec<T>): Option<T> {
+    if (pending.length === 0) {
+        pending = queue.take();
+        pending.reverse();
+    }
+    return pending.pop();
+}
+function stepChats(chats: mut Vec<ActiveChat>): bool {
+    let busy = false;
+    for (const at of range(0, chats.length)) {
+        if (!chats[at].engine.busy()) { continue; }
+        busy = true;
+        // Wait while a vision pass on this engine has borrowed model weight layers off the card.
+        if (
+            Memory.load(chats[at].engine.device.passes) > 0
+                && chats[at].engine.model.weights !== undefined
+                && chats[at].engine.model.weights!.waiting() > 0
+        ) { continue; }
+        let prev: Vec<{ id: i64; begun: i64; first: i64; opened: i64; tokens: i64; adapter: string; }> = [];
+        for (const l of chats[at].live) {
+            prev.push({ id: l.id, begun: l.begun, first: l.first, opened: l.opened, tokens: l.tokens.length, adapter: l.job.adapter });
+        }
+        const live = served(chats[at].engine, chats[at].live);
+        const now = Task.nanos();
+        let lat = chats[at].latency;
+        let aliveIds: Vec<i64> = [];
+        for (const l of live) {
+            aliveIds.push(l.id);
+            let hadPrev = false; let wasFirst = false; let wasOpened = false;
+            for (const p of prev) {
+                if (p.id === l.id) { hadPrev = true; wasFirst = p.first > 0; wasOpened = p.opened > 0; break; }
+            }
+            if (l.opened > 0 && !wasOpened) {
+                Telemetry.observeHistogram(lat.queue, f64(Math.maxI64(0, l.opened - l.begun)) / 1.0e9);
+            }
+            if (l.first > 0 && !wasFirst) {
+                Telemetry.observeHistogram(lat.ttft, f64(Math.maxI64(0, l.first - l.begun)) / 1.0e9);
+            }
+            if (!hadPrev && l.job.adapter !== "") {
+                lat.loraRequests.set(l.job.adapter, (lat.loraRequests.get(l.job.adapter) ?? 0) + 1);
+            }
+        }
+        for (const p of prev) {
+            if (!aliveIds.includes(p.id)) {
+                const dur = f64(Math.maxI64(0, now - p.begun)) / 1.0e9;
+                // Only record TTFT when a first token was actually emitted; aborted/errored requests do not pollute TTFT.
+                Telemetry.observeHistogram(lat.dur, dur);
+                if (p.first > 0 && p.tokens > 1 && now > p.first) {
+                    const tpot = f64(now - p.first) / 1.0e9 / f64(p.tokens - 1);
+                    Telemetry.observeHistogram(lat.tpot, tpot);
+                }
+            }
+        }
+        chats[at].latency = lat;
+        chats[at].live = live;
+        Task.pause();
+    }
+    return busy;
+}
+/** GET /metrics in Prometheus 0.0.4 text format with escaped labels, `# HELP`/`# TYPE` headers, and latency histograms. */
+function metricsOf(chats: Vec<ActiveChat>, requests: i64): string {
+    let out = "# HELP gizai_requests_total Total inference HTTP requests received.\n" +
+        `# TYPE gizai_requests_total counter\ngizai_requests_total ${requests}\n`;
+    const rows: Vec<{ name: string; kind: string; help: string; }> = [
+        { name: "requests_running", kind: "gauge", help: "Currently active chat requests in engine slots." },
+        { name: "requests_waiting", kind: "gauge", help: "Queued chat requests waiting for an engine slot." },
+        { name: "kv_pages_free", kind: "gauge", help: "Free KV cache pages in the device pool." },
+        { name: "kv_pages_used", kind: "gauge", help: "Used KV cache pages in the device pool." },
+        { name: "steps_total", kind: "counter", help: "Total engine forward steps executed." },
+        { name: "generated_tokens_total", kind: "counter", help: "Total output tokens generated." },
+        { name: "prompt_tokens_total", kind: "counter", help: "Total prompt tokens processed." },
+        { name: "draft_tokens_total", kind: "counter", help: "Total speculative draft tokens proposed." },
+        { name: "draft_tokens_kept_total", kind: "counter", help: "Draft tokens accepted before stops and output limits." },
+        { name: "draft_tokens_emitted_total", kind: "counter", help: "Accepted draft tokens returned by the engine after stops and output limits." },
+        { name: "gpu_bytes_held", kind: "gauge", help: "Device bytes allocated and held by this engine." },
+        { name: "gpu_bytes_card", kind: "gauge", help: "Total device bytes currently used on the GPU." },
+        { name: "kv_restores_total", kind: "counter", help: "Total KV prefix restores from disk files." },
+        { name: "kv_restore_ns_total", kind: "counter", help: "Cumulative nanoseconds spent restoring KV prefixes." },
+        { name: "kv_restore_room_ns_total", kind: "counter", help: "Cumulative nanoseconds spent reclaiming pool room during KV restore." },
+        { name: "kv_restore_open_ns_total", kind: "counter", help: "Cumulative nanoseconds spent opening KV prefix files." },
+        { name: "kv_taken_tokens_total", kind: "counter", help: "Total prompt tokens eligible for prefix caching." },
+        { name: "kv_shared_tokens_total", kind: "counter", help: "Total prompt tokens served from prefix cache." },
+        { name: "loras_loaded", kind: "gauge", help: "Number of currently loaded live LoRA adapters." },
+        { name: "step_rows", kind: "gauge", help: "Planned maximum rows per step." },
+        { name: "prefill_steps_total", kind: "counter", help: "Steps that processed prompt rows." },
+        { name: "prefill_full_steps_total", kind: "counter", help: "Steps filled entirely with prompt rows." },
+        { name: "kv_pool_marks_total", kind: "counter", help: "Recurrent snapshots saved in KV pages." },
+        { name: "kv_host_marks_total", kind: "counter", help: "Recurrent snapshots saved on the host." },
+        { name: "graph_hits_total", kind: "counter", help: "Reuses of previously recorded GPU graphs." }
+    ];
+    // Each engine's values once: the card's memory is a driver call; made for each row, metricsOf took a tenth of a
+    // 16-sequence run's host time (11/16).
+    const values = chats.map((chat: ActiveChat): Vec<i64> => {
+        const e = chat.engine;
+        const usage = occupancy(e);
+        let held: i64 = 0; let card: i64 = 0;
+        if (e.model.gpu !== undefined) {
+            const g = e.model.gpu!; held = g.taken();
+            let memory: Option<DeviceMemory> = g.memory().maybe();
+            if (memory !== undefined) { const m = memory; card = m.total - m.free; }
+        }
+        return [
+            usage.running, e.queue.waiting.length, e.device.free.length, usage.usedPages,
+            e.queue.steps, e.queue.made, e.queue.read, e.draft.drafts, e.draft.kept, e.draft.emitted, held, card,
+            e.queue.restores, e.queue.restoreNs, e.queue.restoreRoomNs, e.queue.restoreOpenNs, e.queue.taken, e.queue.shared,
+            e.lora.names.length, e.rows, e.queue.promptSteps, e.queue.fullPrompts,
+            e.queue.poolMarks, e.queue.hostMarks, e.queue.graphHits
+        ];
+    });
+    const escapedNames = chats.map((chat: ActiveChat): string => Telemetry.escapeLabel(chat.name));
+    for (const i of range(0, rows.length)) {
+        const r = rows[i];
+        out += `# HELP gizai_${r.name} ${r.help}\n# TYPE gizai_${r.name} ${r.kind}\n`;
+        for (const at of range(0, chats.length)) { out += `gizai_${r.name}{model="${escapedNames[at]}"} ${values[at][i]}\n`; }
+    }
+    if (chats.length > 0) {
+        for (const metric of ["steps", "kept", "ns"]) {
+            const name = `gizai_copy_${metric}_total`;
+            out += `# HELP ${name} Single-sequence copy verification ${metric} by width and context class.\n# TYPE ${name} counter\n`;
+            for (const at of range(0, chats.length)) {
+                const stats = chats[at].engine.draft.copyStats;
+                const widths = LlmEngine.COPY_WIDTHS;
+                for (const i of range(0, stats.length)) {
+                    const v = stats[i];
+                    if (v.steps === 0) { continue; }
+                    const count = metric === "steps" ? v.steps : metric === "kept" ? v.kept : v.ns;
+                    out += `${name}{model="${escapedNames[at]}",drafts="${widths[i % widths.length]}",context_class="${i / widths.length}"} ${count}\n`;
+                }
+            }
+        }
+        out += "# HELP gizai_kv_cache_utilization_ratio Fraction of total KV pool pages currently in use.\n" +
+            "# TYPE gizai_kv_cache_utilization_ratio gauge\n";
+        for (const at of range(0, chats.length)) {
+            const totalPages = chats[at].engine.device.refs.length;
+            const util = totalPages > 0 ? f64(values[at][3]) / f64(totalPages) : 0.0;
+            out += `gizai_kv_cache_utilization_ratio{model="${escapedNames[at]}"} ${Telemetry.finiteValue(util)}\n`;
+        }
+        out += "# HELP gizai_prefix_cache_hit_ratio Ratio of prompt tokens served from prefix cache.\n" +
+            "# TYPE gizai_prefix_cache_hit_ratio gauge\n";
+        for (const at of range(0, chats.length)) {
+            const q = chats[at].engine.queue;
+            const ratio = q.taken > 0 ? f64(q.shared) / f64(q.taken) : 0.0;
+            out += `gizai_prefix_cache_hit_ratio{model="${escapedNames[at]}"} ${Telemetry.finiteValue(ratio)}\n`;
+        }
+        out += "# HELP gizai_kv_spill_pages Active KV pages currently spilled to host RAM.\n# TYPE gizai_kv_spill_pages gauge\n";
+        for (const at of range(0, chats.length)) {
+            out += `gizai_kv_spill_pages{model="${escapedNames[at]}"} ${KvSpill.spillStats(chats[at].engine.device.spill).pages}\n`;
+        }
+        out += "# HELP gizai_kv_spill_bytes Bytes currently occupied in the host-RAM KV spill tier.\n# TYPE gizai_kv_spill_bytes gauge\n";
+        for (const at of range(0, chats.length)) {
+            out += `gizai_kv_spill_bytes{model="${escapedNames[at]}"} ${KvSpill.spillStats(chats[at].engine.device.spill).bytes}\n`;
+        }
+        out += "# HELP gizai_kv_spills_total Total active KV pages spilled from GPU VRAM to host RAM.\n# TYPE gizai_kv_spills_total counter\n";
+        for (const at of range(0, chats.length)) {
+            out += `gizai_kv_spills_total{model="${escapedNames[at]}"} ${KvSpill.spillStats(chats[at].engine.device.spill).spillsTotal}\n`;
+        }
+        out += "# HELP gizai_kv_spill_restores_total Total spilled KV pages restored from host RAM to GPU VRAM.\n# TYPE gizai_kv_spill_restores_total counter\n";
+        for (const at of range(0, chats.length)) {
+            out += `gizai_kv_spill_restores_total{model="${escapedNames[at]}"} ${KvSpill.spillStats(chats[at].engine.device.spill).restoresTotal}\n`;
+        }
+        out += "# HELP gizai_ttft_seconds Time to first token latency in seconds.\n# TYPE gizai_ttft_seconds histogram\n";
+        for (const chat of chats) { Telemetry.appendHistogram(out, "ttft_seconds", chat.name, chat.latency.ttft); }
+        out += "# HELP gizai_tpot_seconds Mean time per output token (inter-token latency) in seconds.\n# TYPE gizai_tpot_seconds histogram\n";
+        for (const chat of chats) { Telemetry.appendHistogram(out, "tpot_seconds", chat.name, chat.latency.tpot); }
+        out += "# HELP gizai_queue_wait_seconds Request queue wait time before slot admission in seconds.\n# TYPE gizai_queue_wait_seconds histogram\n";
+        for (const chat of chats) { Telemetry.appendHistogram(out, "queue_wait_seconds", chat.name, chat.latency.queue); }
+        out += "# HELP gizai_request_duration_seconds End-to-end request duration in seconds.\n# TYPE gizai_request_duration_seconds histogram\n";
+        for (const chat of chats) { Telemetry.appendHistogram(out, "request_duration_seconds", chat.name, chat.latency.dur); }
+        let anyLora = false;
+        for (const chat of chats) { if (chat.latency.loraRequests.size > 0) { anyLora = true; break; } }
+        if (anyLora) {
+            out += "# HELP gizai_lora_requests_total Total requests routed to each LoRA adapter.\n# TYPE gizai_lora_requests_total counter\n";
+            for (const at of range(0, chats.length)) {
+                for (const [adapter, cnt] of chats[at].latency.loraRequests) {
+                    out += `gizai_lora_requests_total{model="${escapedNames[at]}",adapter="${Telemetry.escapeLabel(adapter)}"} ${cnt}\n`;
+                }
+            }
+        }
+    }
+    out += Telemetry.httpErrorLines();
+    return out;
+}
+/** The answer of encode job `c`: by the sentence encoder `embedders[c.at]`, the cross-encoder `rankers[c.at]`, or the
+ * shared text encoder `texts[c.at]`. */
+function encoded(
+    embedders: Vec<Encoder>, rankers: Vec<CrossEncoder>, texts: Vec<TextServer>, c: EncodeJob, between: () => void
+): EncodeDone {
+    let out: EncodeDone = { vectors: [], ranked: [], tokens: 0, error: "", response: Http.text(Http.STATUS_OK, "") };
+    // In a task of its own: a fault (work the card has no room for is R004) fails this request, not the server.
+    if (c.text) {
+        const ran = (async (): Http.Response throws string => texts[c.at].answer(c.request))();
+        try {
+            out.response = ran.value(fault => {
+                console.log(fault.message); return `the request ended with a fault (${fault.name})`;
+            });
+        } catch (why) { out.response = Http.text(Http.STATUS_SERVICE_UNAVAILABLE, why); }
+        return out;
+    }
+    if (c.rank) {
+        const r = rankers[c.at];
+        const encs = r.encodings(c.query, c.texts);
+        for (const enc of encs) { out.tokens += enc.ids.length; }
+        let ranked: Option<Vec<Ranked>> = undefined;
+        try { ranked = r.rankEncoded(encs, c.top, ENCODE_BATCH, between); } catch (e) { out.error = e; }
+        if (ranked !== undefined) { out.ranked = ranked; }
+        return out;
+    }
+    const m = embedders[c.at];
+    const encs = m.encodings(c.texts);
+    for (const enc of encs) { out.tokens += enc.ids.length; }
+    let vectors: Option<Vec<Vec<f64>>> = undefined;
+    try { vectors = m.embedEncoded(encs, false, ENCODE_BATCH, between); } catch (e) { out.error = e; }
+    if (vectors !== undefined) { out.vectors = vectors; }
+    return out;
+}
+/** No request (an encode job of no shared text encoder). */
+const NO_REQUEST: Http.Request = { method: "", path: "", headers: [], body: b"" };
+/** The most bytes of a request's body: a chat of up to 8 pictures inlined as data URLs, each up to 20 MB as OpenAI
+ * takes, or a shared text encoder's request (MOST_ASKED). */
+const MOST_REQUEST: i64 = Math.maxI64(64 * 1024 * 1024, MOST_ASKED);
+/** The most texts of a request to embed or rank (OpenAI's). */
+const MOST_TEXTS: i64 = 2048;
+/** The most texts an encoder reads together. */
+const ENCODE_BATCH: i64 = 32;
+export function nextCount(count: Ref<i64>): i64 {
+    const n = Memory.take(count) + 1;
+    Memory.store(count, n);
+    return n;
+}
+function jsonFinite(x: f64): string {
+    return !(x == x) || x === 1.0 / 0.0 || x === -1.0 / 0.0 ? "0" : `${x}`;
+}
+function jsonNullable(x: f64): string {
+    return !(x == x) || x === 1.0 / 0.0 || x === -1.0 / 0.0 ? "null" : `${x}`;
+}
+/** Brings every GPU held by `chats` back into VRAM at its preserved virtual addresses. */
+function wakeEngines(chats: mut Vec<ActiveChat>, sleeping: Task.Cell<i64>): void {
+    for (const i of range(0, chats.length)) {
+        const g = chats[i].engine.model.gpu;
+        if (g !== undefined) { g!.enter(); }
+        for (const st of chats[i].engine.stages) {
+            if (st.model.gpu !== undefined) { st.model.gpu!.enter(); }
+        }
+        for (const pr of chats[i].engine.peers) {
+            if (pr.model.gpu !== undefined) { pr.model.gpu!.enter(); }
+        }
+    }
+    sleeping.store(0);
+}
+/** Count the pages a slot or a kept chat holds. A shorter stage can limit the free list. */
+function occupancy(e: Engine): { running: i64; usedPages: i64; } {
+    let running: i64 = 0; let usedPages: i64 = 0;
+    for (const t of e.queue.turns) { if (t.id >= 0) { running += 1; } }
+    for (const r of e.device.refs) { if (r > 0) { usedPages += 1; } }
+    return { running, usedPages };
+}
+/** Identifies the primary live runtime bottleneck of an engine from its counters. */
+function bottleneckOf(e: Engine, running: i64, usedPages: i64, sleeping: bool): string {
+    if (sleeping) { return "sleeping"; }
+    const totalPages = usedPages + e.device.free.length;
+    if (totalPages > 0 && e.device.free.length * 10 < totalPages && e.queue.waiting.length > 0) { return "kv_cache_full"; }
+    if (e.device.stateCap < e.slots && running >= e.device.stateCap && e.queue.waiting.length > 0) { return "state_pool_cap"; }
+    if (e.flash.misses > 0 && e.flash.readNs > 50_000_000) { return "expert_ssd_io"; }
+    if (e.flash.cpuExpertCalls > 0) { return "hybrid_cpu_experts"; }
+    if (e.queue.waiting.length > 0) { return "queue_wait"; }
+    return "compute_ok";
+}
+/** Live multi-GPU VRAM, placement, and bottleneck telemetry JSON for GET/POST /v1/vram, /v1/sleep, and /v1/wake. */
+function vramSnapshot(
+    chats: Vec<ActiveChat>, sleeping: bool, released: i64 = 0, note: string = "", fallbackGpus: Vec<Gpu> = [],
+    cpuReleased: i64 = 0
+): bytes {
+    let total: i64 = 0; let free: i64 = 0; let taken: i64 = 0; let used: i64 = 0;
+    let pooled: i64 = 0; let pageable: i64 = 0;
+    let gpus: Vec<Gpu> = [];
+    let seenKeys: Vec<string> = [];
+    const addGpu = (g: Option<Gpu>): void => {
+        if (g === undefined) { return; }
+        const dev = g!;
+        const key = `${dev.kind}:${dev.ordinal()}`;
+        if (seenKeys.includes(key)) { return; }
+        seenKeys.push(key);
+        gpus.push(dev);
+    };
+    for (const chat of chats) {
+        addGpu(chat.engine.model.gpu);
+        for (const st of chat.engine.stages) { addGpu(st.model.gpu); }
+        for (const pr of chat.engine.peers) { addGpu(pr.model.gpu); }
+    }
+    if (gpus.length === 0) {
+        for (const fg of fallbackGpus) { addGpu(fg); }
+    }
+    let gpuJson: bytes = b"[";
+    for (const i of range(0, gpus.length)) {
+        if (i > 0) { gpuJson.push(44u); }
+        const g = gpus[i];
+        const gTaken = g.taken(); const gUsed = g.used(); const gPooled = g.pooled(); const gPage = g.pageable();
+        const mem = g.memory().maybe();
+        const gTotal = mem !== undefined ? mem!.total : 0;
+        const gFree = mem !== undefined ? mem!.free : 0;
+        total += gTotal; free += gFree; taken += gTaken; used += gUsed; pooled += gPooled; pageable += gPage;
+        let peers: i64 = 0;
+        for (const j of range(0, gpus.length)) {
+            if (j !== i && g.canPeer(gpus[j])) { peers += 1; }
+        }
+        gpuJson += utf8(`{"ordinal":${g.ordinal()},"name":`);
+        Json.writeString(gpuJson, g.name);
+        gpuJson += b",\"kind\":"; Json.writeString(gpuJson, g.kind);
+        gpuJson += b",\"arch\":"; Json.writeString(gpuJson, g.arch);
+        gpuJson += utf8(
+            `,\"total_bytes\":${gTotal},\"free_bytes\":${gFree},\"taken_bytes\":${gTaken},\"used_bytes\":${gUsed},\"pooled_bytes\":${gPooled},\"pageable_bytes\":${gPage},\"p2p_peers\":${peers}}`
+        );
+    }
+    gpuJson.push(93u);
+    const rssBytes = sys.processUsage().residentBytes;
+    const hostTotalBytes = sys.memoryInfo().total;
+    const deviceMode = gpus.length > 0 ? "gpu" : "cpu";
+    let out = utf8(
+        `{"sleeping":${sleeping},"device_mode":"${deviceMode}","released_bytes":${released},"cpu_released_bytes":${cpuReleased},"resident_bytes":${Memory.residentBytes()},"process_rss_bytes":${rssBytes},"host_ram_used_bytes":${rssBytes},"host_ram_total_bytes":${hostTotalBytes},"total_bytes":${total},"free_bytes":${free},"taken_bytes":${taken},"used_bytes":${used},"pooled_bytes":${pooled},"pageable_bytes":${pageable},"gpus":`
+    );
+    out += gpuJson;
+    if (note !== "") { out += b",\"note\":"; Json.writeString(out, note); }
+    out += b",\"models\":[";
+    for (const i of range(0, chats.length)) {
+        if (i > 0) { out.push(44u); }
+        const e = chats[i].engine;
+        const { running, usedPages } = occupancy(e);
+        const bn = bottleneckOf(e, running, usedPages, sleeping);
+        const isCpu = e.model.gpu === undefined;
+        let cpuKvUsed: i64 = 0;
+        if (isCpu) {
+            for (const s of range(0, e.slots)) {
+                if (e.queue.turns[s].id >= 0) { cpuKvUsed += e.lengths[s]; }
+            }
+        }
+        const kvUsedPos = isCpu ? cpuKvUsed : usedPages * LlmEngine.PAGE;
+        const kvCapPos = isCpu ? e.slots * e.context : (usedPages + e.device.free.length) * LlmEngine.PAGE;
+        const lastDecodeTps = e.queue.decodeTime > 0
+            ? f64(e.queue.decoded) * 1.0e9 / f64(e.queue.decodeTime) : 0.0;
+        out += b"{\"id\":";
+        Json.writeString(out, chats[i].name);
+        out += utf8(
+            `,\"device_mode\":\"${isCpu ? "cpu" : "gpu"}\",\"stages\":${1 + e.stages.length + e.peers.length},\"fit_tier\":`
+        );
+        Json.writeString(out, isCpu ? "cpu" : e.fit.tier);
+        out += b",\"bottleneck\":";
+        Json.writeString(out, bn);
+        out += utf8(`,\"decode_tokens\":${e.queue.decoded},\"decode_ns\":${e.queue.decodeTime},\"draft_mode\":`);
+        Json.writeString(out, draftModeOf(e));
+        out += expertTraffic(e);
+        out += utf8(
+            `,\"cpu_expert_ratio\":${e.fit.cpuExpertRatio},\"cpu_expert_calls\":${e.flash.cpuExpertCalls},\"expert_cache_hits\":${e.flash.hits},\"expert_cache_misses\":${e.flash.misses},\"expert_read_ms\":${e.flash.readNs / 1_000_000},\"expert_read_bytes\":${e.flash.readBytes},\"kv_restores\":${e.queue.restores},\"kv_restore_ms\":${e.queue.restoreNs / 1_000_000},\"read_step_ms\":${i64(e.queue.readNs / 1.0e6)},\"gen_step_ms\":${i64(e.queue.madeNs / 1.0e6)},\"last_decode_tps\":${jsonFinite(lastDecodeTps)},\"slots_total\":${e.slots},\"state_cap\":${e.device.stateCap},\"slots_running\":${running},\"requests_waiting\":${e.queue.waiting.length},\"kv_pages_free\":${e.device.free.length},\"kv_pages_used\":${usedPages},\"kv_used_pos\":${kvUsedPos},\"kv_capacity_pos\":${kvCapPos},\"steps\":${e.queue.steps},\"generated_tokens\":${e.queue.made},\"prompt_tokens\":${e.queue.read},\"draft_tokens\":${e.draft.drafts},\"draft_kept\":${e.draft.kept},\"draft_emitted\":${e.draft.emitted}}`
+        );
+    }
+    out += b"]}";
+    return out;
+}
+/** Maps CUDA visible ordinal to physical NVML device index when CUDA_VISIBLE_DEVICES holds numeric indices. */
+function nvmlIndexOf(ordinal: i64): i64 {
+    const raw = (sys.environment("CUDA_VISIBLE_DEVICES") ?? "").trim();
+    if (raw === "") { return ordinal; }
+    const parts = raw.split(",");
+    if (ordinal < 0 || ordinal >= parts.length) { return ordinal; }
+    const p = parts[ordinal].trim();
+    return parseI64(p).valueOr(ordinal);
+}
+/** Reads live NVML hardware telemetry across installed NVIDIA GPUs (best-effort, never throws). */
+function readHw(nvml: GpuBoards): Vec<GpuReading> {
+    let out: Vec<GpuReading> = [];
+    for (const i of range(0, nvml.count)) {
+        const got = nvml.state(i).maybe();
+        if (got !== undefined) { out.push(got!); }
+    }
+    return out;
+}
+/** Traffic of each phase. A batched expert counts once per wave. */
+function expertTraffic(e: Engine): bytes {
+    const f = e.flash;
+    return utf8(`,\"expert_prefill_hits\":${f.promptHits},\"expert_prefill_misses\":${f.promptMisses},\"expert_prefill_bytes\":${f.promptBytes},\"expert_prefill_ms\":${f.promptNs / 1000000},\"expert_decode_hits\":${f.hits - f.promptHits},\"expert_decode_misses\":${f.misses - f.promptMisses},\"expert_decode_bytes\":${f.readBytes - f.promptBytes},\"expert_decode_ms\":${(f.readNs - f.promptNs) / 1000000},\"expert_predicted\":${f.predicted},\"expert_prediction_hits\":${f.useful}`);
+}
+/** Draft label for a loaded engine (model-agnostic). */
+function draftModeOf(e: Engine): string {
+    if (e.draft.depth <= 0) { return "AR"; }
+    if (headOf(e).dspark !== undefined) { return "DSpark"; }
+    if (looksUp(e)) { return "Lookup"; }
+    if (e.draft.selfDraft) { return "Self-Spec"; }
+    if (e.model.drafter !== undefined) { return "DFlash 2"; }
+    if (e.model.mtp !== undefined) { return "MTP"; }
+    return "Draft";
+}
+/** Updates rolling gen throughput and step cadence for model index `at`, and the prefill rate: the prompt rows read
+ * over the time of the steps that read them, from a point 1 to 2 s of such steps back (fromRead, fromReadTime). Over
+ * the wall clock since the last look it counted the idle time between looks (2,914 rows read at 797 a second showed
+ * 295); over one look it showed one step, and the last small part of a prompt, all fixed cost, said 60. With no chat
+ * running or waiting, both live rates are 0: the last look before the server rests stays on the page. */
+function updateRate(r: mut ModelRate, e: Engine, now: i64, running: i64, waiting: i64, prefilling: i64): void {
+    const made = e.queue.made; const read = e.queue.read; const readTime = e.queue.readTime; const steps = e.queue.steps;
+    if (r.prevNs > 0 && now > r.prevNs) {
+        const dt = f64(now - r.prevNs) / 1.0e9;
+        const dMade = made - r.prevMade; const dSteps = steps - r.prevSteps;
+        if (dMade > 0) {
+            const instGen = f64(dMade) / dt;
+            r.liveGenTps = r.liveGenTps > 1.0 ? 0.6 * instGen + 0.4 * r.liveGenTps : instGen;
+            if (r.liveGenTps > r.peakGenTps) { r.peakGenTps = r.liveGenTps; }
+        } else {
+            r.liveGenTps *= 0.7;
+        }
+        if (dSteps > 0) { r.stepMs = dt * 1000.0 / f64(dSteps); }
+    }
+    if (readTime > r.fromReadTime && read > r.fromRead) {
+        r.livePromptTps = f64(read - r.fromRead) * 1.0e9 / f64(readTime - r.fromReadTime);
+    }
+    if (readTime - r.fromReadTime > 2_000_000_000) { r.fromRead = (r.fromRead + read) / 2; r.fromReadTime = (r.fromReadTime + readTime) / 2; }
+    // No chat in prefill and none waiting (chats only decode): no prefill rate. The card held the last prompt's rate,
+    // and the next prompt's rate starts here. A step of over a second (a host engine) is still prefill.
+    if (waiting === 0) {
+        if (prefilling === 0 || running === 0) { r.livePromptTps = 0.0; r.fromRead = read; r.fromReadTime = readTime; }
+        if (running === 0) { r.liveGenTps = 0.0; r.stepMs = 0.0; }
+    }
+    r.prevNs = now; r.prevMade = made; r.prevSteps = steps;
+}
+/** Writes live per-slot JSON entries (up to 64 slots) for `chat`. */
+function writeSlotsJson(out: mut bytes, chat: ActiveChat, now: i64): void {
+    const e = chat.engine;
+    const shown = Math.minI64(e.slots, 64);
+    out.push(91u);
+    for (const s of range(0, shown)) {
+        if (s > 0) { out.push(44u); }
+        const turn = e.queue.turns[s];
+        if (turn.id < 0) {
+            out += utf8(`{"slot":${s},"state":"idle"}`);
+            continue;
+        }
+        let found: Option<Live> = undefined;
+        for (const l of chat.live) { if (l.id === turn.id) { found = l; break; } }
+        if (found === undefined) {
+            out += utf8(`{"slot":${s},"state":"idle"}`);
+            continue;
+        }
+        const l = found!;
+        const state = l.tokens.length > 0 ? "decode" : "prefill";
+        const ttft = l.first > 0 ? (l.first - l.begun) / 1_000_000 : 0;
+        const tps = l.first > 0 && now > l.first && l.tokens.length > 1
+            ? f64(l.tokens.length - 1) * 1.0e9 / f64(now - l.first) : 0.0;
+        // Until the first answer, only rows already held count. A reused prefix is never prompt work.
+        const cached = l.cached < 0 ? turn.cached : l.cached;
+        const read = (l.first > 0 ? l.job.chat.tokens.length : e.queue.held[s].length) - cached;
+        const elapsed = (l.first > 0 ? l.first : now) - l.begun;
+        const prefill = elapsed > 0 && read > 0 ? f64(read) * 1.0e9 / f64(elapsed) : 0.0;
+        out += utf8(`{"slot":${s},"state":"${state}","req":${l.job.n},"prompt":`);
+        Json.writeString(out, clipPreview(l.job.asked ?? "", 96));
+        out += b",\"tail\":";
+        const tailMax = chat.live.length <= 4 ? 4096 : 360;
+        const tailShown = l.tail.length > tailMax ? l.tail.slice(l.tail.length - tailMax, l.tail.length) : l.tail;
+        Json.writeString(out, tailShown);
+        out += utf8(
+            `,\"prompt_tokens\":${l.job.chat.tokens.length},\"cached_tokens\":${cached},\"gen_tokens\":${l.tokens.length},\"limit\":${l.job.limit},\"ttft_ms\":${ttft},\"tps\":${jsonFinite(tps)},\"prefill_tps\":${jsonFinite(prefill)}}`
+        );
+    }
+    out.push(93u);
+}
+/** Real-time telemetry JSON for GET /monitor/data and SSE /monitor/stream (model-agnostic). */
+function monitorSnapshot(
+    chats: mut Vec<ActiveChat>, hw: Vec<GpuReading>, totalReqs: i64, sleeping: bool,
+    swap: SwapStatus, now: i64
+): Monitor {
+    let start: i64 = 0; let end: i64 = 0;
+    let gpus: Vec<Gpu> = []; let seenKeys: Vec<string> = [];
+    const addGpu = (g: Option<Gpu>): void => {
+        if (g === undefined) { return; }
+        const dev = g!; const key = `${dev.kind}:${dev.ordinal()}`;
+        if (seenKeys.includes(key)) { return; }
+        seenKeys.push(key); gpus.push(dev);
+    };
+    for (const chat of chats) {
+        addGpu(chat.engine.model.gpu);
+        for (const st of chat.engine.stages) { addGpu(st.model.gpu); }
+        for (const pr of chat.engine.peers) { addGpu(pr.model.gpu); }
+    }
+    let hostOs = "unknown"; let hostArch = "";
+    try {
+        const info = sys.osInfo();
+        hostOs = info.sysname === "Windows_NT" ? "Windows" : (info.sysname === "Darwin" ? "macOS" : info.sysname);
+        hostArch = info.machine;
+    } catch { /* osInfo unavailable: keep unknown fallback */ }
+    let out = utf8(`{"sleeping":${sleeping},"ts":${now / 1_000_000},"os":`);
+    Json.writeString(out, hostOs);
+    out += b",\"cpu_arch\":"; Json.writeString(out, hostArch);
+    // The machine, as a digest of its host name: a client on another machine (VokBench over a tunnel) tells its own
+    // hardware from the server's without the name.
+    let machine = ""; try { machine = hexEncode(sha256(utf8(sys.hostname()))).byteSlice(0, 16); } catch {}
+    out += b",\"machine\":"; Json.writeString(out, machine);
+    out += b",\"gpus\":[";
+    for (const i of range(0, gpus.length)) {
+        if (i > 0) { out.push(44u); }
+        const g = gpus[i]; const mem = g.memory().maybe();
+        const gTotal = mem !== undefined ? mem!.total : 0;
+        const gFree = mem !== undefined ? mem!.free : 0;
+        let pwr = 0.0; let pLim = 0.0; let temp: i64 = 0; let util: i64 = -1; let smMhz: i64 = 0;
+        const phys = nvmlIndexOf(g.ordinal());
+        if (phys >= 0 && phys < hw.length) {
+            const h = hw[phys];
+            pwr = h.power; pLim = h.powerLimit; temp = h.temperature; util = h.utilization; smMhz = h.smClock;
+        }
+        out += utf8(`{"ordinal":${g.ordinal()},"name":`); Json.writeString(out, g.name);
+        out += b",\"kind\":"; Json.writeString(out, g.kind);
+        out += b",\"arch\":"; Json.writeString(out, g.arch);
+        out += utf8(
+            `,\"total_bytes\":${gTotal},\"free_bytes\":${gFree},\"taken_bytes\":${g.taken()},\"power_w\":${jsonFinite(pwr)},\"power_limit_w\":${jsonFinite(pLim)},\"temp_c\":${temp},\"util_pct\":${util},\"sm_mhz\":${smMhz}}`
+        );
+    }
+    out += b"],\"models\":[";
+    for (const i of range(0, chats.length)) {
+        if (i > 0) { out.push(44u); }
+        const e = chats[i].engine;
+        const { running, usedPages } = occupancy(e);
+        const waiting = e.queue.waiting.length;
+        // A live chat with no answer token yet is in prefill (writeSlotsJson's state).
+        const prefilling = chats[i].live.filter(l => l.tokens.length === 0).length;
+        updateRate(chats[i].rate, e, now, running, waiting, prefilling);
+        const rate = chats[i].rate;
+        const bn = bottleneckOf(e, running, usedPages, sleeping);
+        const done = Math.maxI64(0, totalReqs - running - waiting);
+        out += b"{\"id\":"; Json.writeString(out, chats[i].name);
+        out += utf8(`,\"layers\":${e.model.arch.layers},\"context\":${e.context},\"draft_mode\":`);
+        Json.writeString(out, draftModeOf(e));
+        out += expertTraffic(e);
+        out += b",\"fit_tier\":"; Json.writeString(out, e.fit.tier);
+        out += b",\"bottleneck\":"; Json.writeString(out, bn);
+        out += utf8(
+            `,\"slots_total\":${e.slots},\"slots_running\":${running},\"requests_waiting\":${waiting},\"completed_requests\":${done},\"kv_pages_free\":${e.device.free.length},\"kv_pages_used\":${usedPages},\"kv_shared_tokens\":${e.queue.shared},\"kv_restores\":${e.queue.restores},\"kv_restore_ms\":${e.queue.restoreNs / 1_000_000},\"steps\":${e.queue.steps},\"generated_tokens\":${e.queue.made},\"prompt_tokens\":${e.queue.read},\"draft_tokens\":${e.draft.drafts},\"draft_kept\":${e.draft.kept},\"draft_emitted\":${e.draft.emitted},\"expert_hits\":${e.flash.hits},\"expert_misses\":${e.flash.misses},\"expert_swaps\":${e.flash.swaps},\"expert_read_bytes\":${e.flash.readBytes},\"expert_read_ms\":${e.flash.readNs / 1_000_000},\"live_gen_tps\":${jsonFinite(rate.liveGenTps)},\"peak_gen_tps\":${jsonFinite(rate.peakGenTps)},\"live_prompt_tps\":${jsonFinite(rate.livePromptTps)},\"step_ms\":${jsonFinite(rate.stepMs)},\"slots\":`
+        );
+        if (i === 0) { start = out.length; }
+        writeSlotsJson(out, chats[i], now);
+        if (i === 0) { end = out.length; }
+        out.push(125u);
+    }
+    out += utf8(`],"swap":{"busy":${swap.busy},"pct":${swap.pct},"model":`);
+    Json.writeString(out, swap.model);
+    out += b",\"stage\":"; Json.writeString(out, swap.stage);
+    out += b",\"detail\":"; Json.writeString(out, swap.detail);
+    out += b",\"error\":"; Json.writeString(out, swap.error);
+    out += b"}}";
+    return { data: out, start, end };
+}
+/** Server-Sent Events stream for the built-in real-time monitor UI (GET /monitor/stream). */
+function monitorStream(monitorData: Ref<Monitor>, stopping: Task.Cell<i64>, corsOrigin: string): Http.ReplyPlan {
+    return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+        exchange.respond(Http.STATUS_OK, sseHeadersOf(corsOrigin), Http.UNKNOWN_LENGTH);
+        let last: bytes = b"";
+        let quiet: i64 = 0;
+        while (stopping.load() === 0) {
+            const snap = Memory.load(monitorData).data;
+            if (snap !== last || quiet >= 15) {
+                exchange.write(b"data: " + snap + b"\n\n");
+                last = snap;
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+            Task.sleep(100);
+        }
+        return true;
+    });
+}
+/** Closes every active chat engine and drops all strong references to its models before GPU reclamation. */
+function detachChats(chats: mut Vec<ActiveChat>, gpu: Option<Gpu>, menu: Ref<Menu>): Vec<Gpu> {
+    let gpus: Vec<Gpu> = [];
+    let seen: Vec<string> = [];
+    const addGpu = (opt: Option<Gpu>): void => {
+        if (opt === undefined) { return; }
+        const dev = opt!;
+        const key = `${dev.kind}:${dev.ordinal()}`;
+        if (seen.includes(key)) { return; }
+        seen.push(key);
+        gpus.push(dev);
+    };
+    for (const i of range(0, chats.length)) {
+        let x = chats[i];
+        for (const l of x.live) { Task.respond(l.job.answer, failedPiece("Model unloaded.")); }
+        x.live = [];
+        addGpu(x.engine.model.gpu);
+        for (const st of x.engine.stages) { addGpu(st.model.gpu); }
+        for (const pr of x.engine.peers) { addGpu(pr.model.gpu); }
+        x.engine.forget();
+        x.engine.close();
+        x.engine.model.close();
+    }
+    addGpu(gpu);
+    chats = [];
+    Memory.update(menu, (m: mut Menu): bool => { m.chats = []; return true; });
+    return gpus;
+}
+/** Cleanly unloads every active chat engine, disowns GPU reclaim closures, and returns freed VRAM and CPU RSS to the OS. */
+function unloadChats(
+    chats: mut Vec<ActiveChat>, gpu: Option<Gpu>, menu: Ref<Menu>
+): { released: i64; cpuReleased: i64; gpus: Vec<Gpu>; } {
+    const rssBefore = sys.processUsage().residentBytes;
+    const cpuBefore = rssBefore > 0 ? rssBefore : Memory.residentBytes();
+    let hadLive = false;
+    for (const x of chats) { if (x.live.length > 0) { hadLive = true; break; } }
+    const gpus = detachChats(chats, gpu, menu);
+    // Let woken HTTP request tasks unwind and drop their stack references to Model before measuring reclaimed CPU RSS.
+    if (hadLive) { Task.pause(); Task.pause(); }
+    let before: i64 = 0;
+    for (const g of gpus) { before += g.taken(); }
+    for (const g of gpus) { g.disown(g.owning()); g.trim(); }
+    let after: i64 = 0;
+    for (const g of gpus) { after += g.taken(); }
+    Memory.collect();
+    Memory.reclaim();
+    const rssAfter = sys.processUsage().residentBytes;
+    const cpuAfter = rssBefore > 0 && rssAfter > 0 ? rssAfter : Memory.residentBytes();
+    const cpuFreed = Math.maxI64(0, cpuBefore - cpuAfter);
+    const vramFreed = Math.maxI64(0, before - after);
+    return { released: vramFreed > 0 ? vramFreed : cpuFreed, cpuReleased: cpuFreed, gpus };
+}
+/** Executes a VRAM/sleep/wake/slots/swap/unload control request on the engines' thread. */
+function handleControl(
+    chats: mut Vec<ActiveChat>, gpu: Option<Gpu>,
+    ctl: ControlJob, sleeping: Task.Cell<i64>,
+    menu: Ref<Menu>, manager: Option<ModelManager>, swapState: Ref<SwapStatus>, monitorData: Ref<Monitor>
+): bytes {
+    if (ctl.kind === "unload") {
+        const gone = unloadChats(chats, gpu, menu);
+        sleeping.store(0);
+        return vramSnapshot(chats, false, gone.released, "", gone.gpus, gone.cpuReleased);
+    }
+    if (ctl.kind === "lora_load" || ctl.kind === "lora_unload") {
+        if (chats.length === 0) {
+            return b"{\"ok\":false,\"error\":\"No chat model is loaded.\"}";
+        }
+        const at = ctl.spec.model === "" ? 0 : chosen(chats.map(c => c.name), ctl.spec.model);
+        if (at < 0) {
+            let bad = b"{\"ok\":false,\"error\":";
+            Json.writeString(bad, `no chat model ${ctl.spec.model} is served`);
+            bad.push(125u);
+            return bad;
+        }
+        if (chats[at].live.some(l => l.job.adapter !== "")) {
+            return b"{\"ok\":false,\"error\":\"Cannot hot-swap LoRAs while a LoRA request is in flight; retry when idle.\"}";
+        }
+        const cur = chats[at].engine.lora;
+        let next: Vec<LlmEngine.Adapter> = [];
+        try {
+            for (const i of range(0, cur.names.length)) {
+                if (ctl.kind === "lora_unload" && (ctl.action === "" || ctl.action === "*" || cur.names[i] === ctl.action)) {
+                    continue;
+                }
+                if (ctl.kind === "lora_load" && cur.names[i] === ctl.action) { continue; }
+                const src = i < cur.sources.length ? cur.sources[i] : "";
+                if (src !== "") {
+                    next.push({ name: cur.names[i], specs: Loras.specsOf({ kind: "string", value: src }, true) });
+                }
+            }
+            if (ctl.kind === "lora_load") {
+                next.push({ name: ctl.action, specs: Loras.specsOf({ kind: "string", value: ctl.folder }, true) });
+            }
+            let x = chats[at];
+            x.engine.adapt(next);
+            chats[at] = x;
+            const updated = chats.map(c => chatOption({ name: c.name, engine: c.engine }));
+            Memory.update(menu, (m: mut Menu): bool => {
+                m.chats = updated;
+                return true;
+            });
+            let ok = b"{\"ok\":true,\"model\":";
+            Json.writeString(ok, chats[at].name);
+            ok += b",\"loras\":[";
+            const names = chats[at].engine.lora.names;
+            const sources = chats[at].engine.lora.sources;
+            for (const i of range(0, names.length)) {
+                if (i > 0) { ok.push(44u); }
+                ok += b"{\"name\":"; Json.writeString(ok, names[i]);
+                ok += b",\"source\":"; Json.writeString(ok, i < sources.length ? sources[i] : "");
+                ok.push(125u);
+            }
+            ok += b"]}";
+            return ok;
+        } catch (err) {
+            let bad = b"{\"ok\":false,\"error\":";
+            Json.writeString(bad, err);
+            bad.push(125u);
+            return bad;
+        }
+    }
+    if (ctl.kind === "swap") {
+        if (manager === undefined) {
+            return b"{\"ok\":false,\"error\":\"Hot-swap is not configured for this server.\"}";
+        }
+        unloadChats(chats, gpu, menu);
+        sleeping.store(0);
+        const swapModel = ctl.spec.model;
+        let lastWarmPush: i64 = 0;
+        Progress.to((e: Progress.Event): void => {
+            Progress.terminal(e);
+            const now = Task.now();
+            if (e.kind === "advance" && now - lastWarmPush < 120) { return; }
+            lastWarmPush = now;
+            const pct = e.total > 0 ? Math.minI64(100, Math.maxI64(0, (e.done * 100) / e.total)) : -1;
+            const stage = e.label.toLowerCase().includes("warm") ? "warming" : "loading";
+            const detail = e.kind === "done" && e.text !== "" ? e.text : Progress.format(e);
+            const st: SwapStatus = { busy: true, model: swapModel, stage, detail, pct, error: "" };
+            Memory.store(swapState, st);
+            let snap = utf8(`{"sleeping":false,"ts":${now},"gpus":[],"models":[],"swap":{"busy":true,"pct":${pct},"model":`);
+            Json.writeString(snap, swapModel);
+            snap += b",\"stage\":"; Json.writeString(snap, stage);
+            snap += b",\"detail\":"; Json.writeString(snap, detail);
+            snap += b",\"error\":\"\"}}";
+            Memory.store(monitorData, { data: snap, start: 0, end: 0 });
+            Task.pause();
+        });
+        try {
+            const opened = manager!.open(ctl.folder, ctl.spec, gpu);
+            const e = opened.engine;
+            chats.push(activeChat(opened));
+            Memory.update(menu, (m: mut Menu): bool => {
+                m.chats = [chatOption(opened)];
+                return true;
+            });
+            Memory.store(swapState, { busy: false, model: opened.name, stage: "ready", detail: "", pct: 100, error: "" });
+            let ok = b"{\"ok\":true,\"model\":";
+            Json.writeString(ok, opened.name);
+            ok += utf8(`,\"context\":${e.context},\"slots\":${e.slots}}`);
+            return ok;
+        } catch (err) {
+            Memory.store(swapState, { busy: false, model: ctl.spec.model, stage: "error", detail: "", pct: -1, error: err });
+            let bad = b"{\"ok\":false,\"error\":";
+            Json.writeString(bad, err);
+            bad.push(125u);
+            return bad;
+        } finally {
+            Progress.to((ev: Progress.Event): void => { Progress.terminal(ev); });
+        }
+    }
+    let released: i64 = 0; let note = "";
+    if (ctl.kind === "sleep" || (ctl.kind === "vram_set" && ctl.action === "release")) {
+        const until = Task.nanos() + PARK_MS * 1_000_000;
+        let paged = false; let held = false;
+        for (const i of range(0, chats.length)) {
+            if (chats[i].engine.model.gpu === undefined) { continue; }
+            let x = chats[i]; x.engine.park(until); chats[i] = x;
+            for (const g of [chats[i].engine.model.gpu, ...chats[i].engine.stages.map(st => st.model.gpu), ...chats[i].engine.peers.map(pr => pr.model.gpu)]) {
+                if (g !== undefined) { released += g!.release(); held = true; paged = paged || g!.pages(); }
+            }
+        }
+        // A card that cannot page out (Windows WDDM / UMA APU) keeps the models: use Unload Model to free VRAM.
+        if (paged) { sleeping.store(1); }
+        else if (!held) {
+            note = "Sleep requires a GPU with VMM. Use Unload Model (/api/models/unload) to free CPU memory.";
+        } else {
+            note = "This GPU cannot page memory out without VMM: use Unload Model (/api/models/unload) to free VRAM.";
+        }
+    } else if (ctl.kind === "wake" || (ctl.kind === "vram_set" && ctl.action === "wake")) {
+        wakeEngines(chats, sleeping);
+    } else if (ctl.kind === "vram_set") {
+        if (ctl.action === "evict_kv" || ctl.freeBytes > 0) {
+            for (const i of range(0, chats.length)) {
+                let x = chats[i]; x.engine.forget(); chats[i] = x;
+            }
+        }
+        for (const i of range(0, chats.length)) {
+            const g = chats[i].engine.model.gpu;
+            if (g !== undefined) {
+                const before = g!.taken();
+                g!.trim();
+                released += Math.maxI64(0, before - g!.taken());
+            }
+        }
+        if (ctl.freeBytes > 0 && released < ctl.freeBytes) {
+            for (const i of range(0, chats.length)) {
+                const g = chats[i].engine.model.gpu;
+                if (g !== undefined) { released += g!.release(); sleeping.store(1); }
+            }
+        }
+    }
+    return vramSnapshot(chats, sleeping.load() !== 0, released, note);
+}
+function controlAnswer(
+    controls: Task.Queue<ControlJob>, wake: Task.Channel<i64>, kind: string, action: string, freeBytes: i64,
+    folder: string = "", spec: SwapSpec = EMPTY_SPEC
+): Http.ReplyPlan {
+    const answer = Task.crossing<bytes>(1);
+    controls.push({ kind, action, freeBytes, folder, spec, answer });
+    Task.trySend(wake, 0);
+    const got = Task.receive(answer);
+    if (got === undefined) { return apiError(Http.STATUS_SERVICE_UNAVAILABLE, "The server stopped."); }
+    const status = string(got!).startsWith("{\"ok\":false") ? Http.STATUS_BAD_REQUEST : Http.STATUS_OK;
+    return jsonAnswer(status, got!);
+}
+/** Resolves any Hugging Face repository entries in a comma-separated `PATH[:STRENGTH]` LoRA source on the HTTP thread,
+ * then validates every resolved path through `Loras.specsOf`. */
+function resolveLoraSource(raw: string): string throws string {
+    let hub: Option<Hub.Hub> = undefined;
+    let resolved: Vec<string> = [];
+    for (const part of raw.split(",")) {
+        const t = part.trim();
+        if (t === "") { continue; }
+        const colon = t.byteLastIndexOf(":");
+        const hasStrength = colon > 0 && parseF64(t.byteSlice(colon + 1, t.byteLength)) !== undefined;
+        let p = hasStrength ? t.byteSlice(0, colon) : t;
+        const suffix = hasStrength ? t.byteSlice(colon, t.byteLength) : "";
+        if (!sys.exists(p) && Hub.validRepo(p)) {
+            if (hub === undefined) { hub = Hub.hub(Hub.folder(), true); }
+            p = hub!.snapshot(p, "");
+        }
+        resolved.push(p + suffix);
+    }
+    const joined = resolved.join(",");
+    const _ = Loras.specsOf({ kind: "string", value: joined }, true);
+    return joined;
+}
+function loraLoadAnswer(controls: Task.Queue<ControlJob>, wake: Task.Channel<i64>, request: Http.Request): Http.ReplyPlan {
+    let j: Option<JsonValue> = undefined;
+    try { j = bodyOf(request); } catch (e) { return apiError(400, e); }
+    const name = j!.field("name").text().trim();
+    const rawPath = j!.field("path").text().trim();
+    const model = j!.field("model").text().trim();
+    if (name === "" || rawPath === "") { return apiError(400, "POST /api/loras/load requires \"name\" and \"path\"."); }
+    let source = "";
+    try { source = resolveLoraSource(rawPath); } catch (e) { return apiError(400, e); }
+    return controlAnswer(controls, wake, "lora_load", name, 0, source, { ...EMPTY_SPEC, model });
+}
+function loraUnloadAnswer(controls: Task.Queue<ControlJob>, wake: Task.Channel<i64>, request: Http.Request): Http.ReplyPlan {
+    let j: Option<JsonValue> = undefined;
+    try { j = bodyOf(request); } catch (e) { return apiError(400, e); }
+    const name = j!.field("name").text().trim();
+    const model = j!.field("model").text().trim();
+    return controlAnswer(controls, wake, "lora_unload", name, 0, "", { ...EMPTY_SPEC, model });
+}
+function lorasListAnswer(menu: Menu): Http.ReplyPlan {
+    let out = b"{\"loras\":[";
+    let n: i64 = 0;
+    for (const c of menu.chats) {
+        for (const i of range(0, c.loras.length)) {
+            if (n > 0) { out.push(44u); }
+            n += 1;
+            out += b"{\"name\":"; Json.writeString(out, c.loras[i]);
+            out += b",\"model\":"; Json.writeString(out, c.name);
+            out += b",\"source\":"; Json.writeString(out, i < c.loraSources.length ? c.loraSources[i] : "");
+            out.push(125u);
+        }
+    }
+    out += b"]}";
+    return jsonAnswer(Http.STATUS_OK, out);
+}
+/** Native Model Context Protocol (MCP) JSON-RPC 2.0 endpoint on POST /mcp (initialize, tools/list, tools/call). */
+function mcpAnswer(
+    menu: Menu, controls: Task.Queue<ControlJob>, wake: Task.Channel<i64>, request: Http.Request
+): Http.ReplyPlan {
+    const j = Json.parseBytes(request.body).valueOr(JsonValue.null());
+    const idVal = j.field("id");
+    const idJson = idVal.kind === "string" ? Json.quote(idVal.text())
+        : idVal.kind === "number" ? `${idVal.integerOr(0)}` : "null";
+    const method = j.field("method").text();
+    if (method === "initialize") {
+        const body = `{"jsonrpc":"2.0","id":${idJson},"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"gizai","version":"1.0"}}}`;
+        return jsonAnswer(Http.STATUS_OK, utf8(body));
+    }
+    if (method === "tools/list") {
+        const body = `{"jsonrpc":"2.0","id":${idJson},"result":{"tools":[{"name":"list_models","description":"List models served by this gizai instance","inputSchema":{"type":"object","properties":{}}},{"name":"vram_status","description":"Read live GPU VRAM, KV cache, slot, and throughput telemetry","inputSchema":{"type":"object","properties":{}}}]}}`;
+        return jsonAnswer(Http.STATUS_OK, utf8(body));
+    }
+    if (method === "tools/call") {
+        const params = j.field("params");
+        const name = params.field("name").text();
+        let text = "";
+        if (name === "list_models") {
+            let ids: Vec<string> = [];
+            for (const m of menu.chats) { ids.push(m.name); }
+            for (const img of menu.images) { ids.push(img); }
+            for (const e of menu.embeds) { ids.push(e); }
+            for (const r of menu.ranks) { ids.push(r); }
+            text = ids.join(", ");
+        } else if (name === "vram_status") {
+            const answer = Task.crossing<bytes>(1);
+            controls.push({ kind: "vram", action: "", freeBytes: 0, folder: "", spec: EMPTY_SPEC, answer });
+            Task.trySend(wake, 0);
+            const got = Task.receive(answer);
+            text = got !== undefined ? string(got!) : "{}";
+        } else {
+            return jsonAnswer(
+                Http.STATUS_OK,
+                utf8(`{"jsonrpc":"2.0","id":${idJson},"error":{"code":-32601,"message":${Json.quote(`unknown tool ${name}`)}}}`)
+            );
+        }
+        const body = `{"jsonrpc":"2.0","id":${idJson},"result":{"content":[{"type":"text","text":${Json.quote(text)}}]}}`;
+        return jsonAnswer(Http.STATUS_OK, utf8(body));
+    }
+    return jsonAnswer(
+        Http.STATUS_OK,
+        utf8(`{"jsonrpc":"2.0","id":${idJson},"error":{"code":-32601,"message":${Json.quote(`unknown method ${method}`)}}}`)
+    );
+}
+/** Parses an endpoint like `https://huggingface.co` into an `Http.Url` for `target`. */
+function endpointUrl(endpoint: string, target: string): Http.Url {
+    let rest = endpoint;
+    let secure = true;
+    if (rest.startsWith("https://")) { rest = rest.byteSlice(8, rest.byteLength); }
+    else if (rest.startsWith("http://")) { secure = false; rest = rest.byteSlice(7, rest.byteLength); }
+    const slash = rest.byteIndexOf("/");
+    const hostPort = slash >= 0 ? rest.byteSlice(0, slash) : rest;
+    const colon = hostPort.byteLastIndexOf(":");
+    const host = colon >= 0 ? hostPort.byteSlice(0, colon) : hostPort;
+    const port = colon >= 0 ? parseI64(hostPort.byteSlice(colon + 1, hostPort.byteLength)).valueOr(secure ? 443 : 80) : (secure ? 443 : 80);
+    return { secure, host, port, target };
+}
+/** Single source of truth: checks whether a Hugging Face `config.json` is a Vok-supported LLM/VLM architecture. */
+function llmConfigSupport(cfg: JsonValue): { ok: bool; modelType: string; } {
+    if (cfg.kind !== "object") { return { ok: false, modelType: "" }; }
+    for (const arch of cfg.field("architectures").list()) {
+        const a = arch.text();
+        if (a.includes("Classification") || a.includes("Embedding") || a.includes("Classifier") || a.includes("Reranker")) {
+            return { ok: false, modelType: cfg.field("model_type").text() };
+        }
+    }
+    const textCfg = cfg.field("text_config").kind === "object" ? cfg.field("text_config") : cfg;
+    const modelType = textCfg.field("model_type").text() !== "" ? textCfg.field("model_type").text() : cfg.field("model_type").text();
+    const ok = LlmRecipes.recipeOf(cfg, textCfg) !== undefined;
+    return { ok, modelType };
+}
+/** GET /api/hf/search?q=...&sort=trending|downloads|likes|recent&compat=1&fit=1:
+ * queries Hugging Face Hub dynamically, filtering by Vok's live `ai/llm/recipes.vok` support and this machine's VRAM/RAM. */
+function hfSearchAnswer(request: Http.Request): Http.ReplyPlan {
+    let q = "";
+    let sortParam = "trending";
+    let compatOnly = true;
+    let fitOnly = true;
+    let limit: i64 = 12;
+    const params = Http.query(request).maybe();
+    if (params !== undefined) {
+        for (const i of range(0, params!.names.length)) {
+            const k = params!.names[i]; const v = params!.values[i].trim();
+            if (k === "q") { q = v; }
+            else if (k === "sort" && v !== "") { sortParam = v; }
+            else if (k === "compat") { compatOnly = v !== "0" && v !== "false"; }
+            else if (k === "fit") { fitOnly = v !== "0" && v !== "false"; }
+            else if (k === "limit") { limit = Math.minI64(32, Math.maxI64(1, parseI64(v).valueOr(12))); }
+        }
+    }
+    const hfSort = sortParam === "downloads" ? "downloads"
+        : sortParam === "likes" ? "likes"
+        : sortParam === "recent" ? "lastModified"
+        : "trendingScore";
+    const fetchLimit = compatOnly || fitOnly ? Math.minI64(80, Math.maxI64(48, limit * 4)) : limit;
+    const hub = Hub.hub(Hub.folder(), false);
+    let qNames: Vec<string> = [
+        "filter", "sort", "direction", "limit",
+        "expand[]", "expand[]", "expand[]", "expand[]", "expand[]", "expand[]"
+    ];
+    let qVals: Vec<string> = [
+        "text-generation", hfSort, "-1", `${fetchLimit}`,
+        "config", "safetensors", "downloads", "likes", "gated", "trendingScore"
+    ];
+    if (q !== "") { qNames.push("search"); qVals.push(q); }
+    const qs = string(Http.encodeForm(qNames, qVals));
+    const target = `/api/models?${qs}`;
+    const u = endpointUrl(hub.endpoint, target);
+    let headers: Vec<Http.Header> = [{ name: "accept", value: "application/json" }, { name: "user-agent", value: "gizstack/1.0" }];
+    const token = sys.environment("HF_TOKEN") ?? "";
+    if (token !== "") { headers.push({ name: "authorization", value: `Bearer ${token}` }); }
+    // Compute this machine's hardware capacity from the single canonical device inventory.
+    let vramTotal: i64 = 0; let ramTotal: i64 = 0;
+    for (const d of LlmModel.listDevices()) {
+        if (d.id.startsWith("gpu:")) { vramTotal += d.totalBytes; }
+        else if (d.id === "cpu") { ramTotal = d.totalBytes; }
+    }
+    try {
+        const res = TLS.fetchJson(u, { method: "GET", path: target, headers, body: b"" }, 8 * 1024 * 1024);
+        let out = utf8(`{"vram_bytes":${vramTotal},"ram_bytes":${ramTotal},"models":[`);
+        let count: i64 = 0;
+        for (const item of res.list()) {
+            if (count >= limit) { break; }
+            const id = item.field("id").text();
+            if (id === "") { continue; }
+            const sup = llmConfigSupport(item.field("config"));
+            const modelType = sup.modelType;
+            const compatible = sup.ok;
+            if (compatOnly && !compatible) { continue; }
+            const paramsTotal = item.field("safetensors").field("total").integerOr(0);
+            // Estimated 4-bit quantized weight + working room (~0.65 B/param + 512 MB overhead).
+            const estBytes = paramsTotal > 0 ? (paramsTotal * 65) / 100 + 536_870_912 : 0;
+            let fit = "unknown";
+            if (estBytes > 0) {
+                if (vramTotal > 0 && estBytes <= (vramTotal * 88) / 100) { fit = "gpu"; }
+                else if (ramTotal > 0 && estBytes <= (ramTotal * 85) / 100) { fit = "ram"; }
+                else { fit = "too_large"; }
+            }
+            if (fitOnly && fit === "too_large") { continue; }
+            if (count > 0) { out.push(44u); }
+            count += 1;
+            out += b"{\"id\":"; Json.writeString(out, id);
+            out += b",\"model_type\":"; Json.writeString(out, modelType);
+            out += utf8(`,\"compatible\":${compatible},\"params\":${paramsTotal},\"est_bytes\":${estBytes},\"fit\":`);
+            Json.writeString(out, fit);
+            out += utf8(`,\"downloads\":${item.field("downloads").integerOr(0)},\"likes\":${item.field("likes").integerOr(0)},\"trending\":${item.field("trendingScore").integerOr(0)}`);
+            const gated = item.field("gated");
+            const isGated = gated.kind === "boolean" ? gated.boolean() : gated.kind === "string" && gated.text() !== "";
+            out += utf8(`,\"gated\":${isGated}}`);
+        }
+        out += b"]}";
+        return jsonAnswer(Http.STATUS_OK, out);
+    } catch (e) {
+        let out = b"{\"models\":[],\"error\":";
+        Json.writeString(out, e.message);
+        out.push(125u);
+        return jsonAnswer(Http.STATUS_OK, out);
+    }
+}
+type DeviceInfo = { id: string; kind: string; name: string; ordinal: i64; total_bytes: i64; free_bytes: i64; };
+type DevicesResponse = { devices: Vec<DeviceInfo>; };
+function devicesList(): Vec<DeviceInfo> {
+    let out: Vec<DeviceInfo> = [];
+    for (const d of LlmModel.listDevices()) {
+        out.push({
+            id: d.id, kind: d.kind, name: d.name, ordinal: d.ordinal, total_bytes: d.totalBytes, free_bytes: d.freeBytes
+        });
+    }
+    return out;
+}
+/** GET /api/models/catalog: active models, locally cached Hugging Face repos, curated aliases, devices, and live swap state. */
+function catalogAnswer(menuRef: Ref<Menu>, swapState: Ref<SwapStatus>, canSwap: bool): Http.ReplyPlan {
+    const hub = Hub.hub(Hub.folder(), false);
+    const localRepos = hub.repositories().valueOr([]);
+    // The state first: an answer that says a load ended also lists its model.
+    const swap = Memory.load(swapState);
+    const menu = Memory.load(menuRef);
+    let out = utf8(`{"hot_swap":${canSwap},"models_dir":`);
+    Json.writeString(out, hub.path);
+    const devices = devicesList(); const free = LlmCatalog.freeHere();
+    const standard = LlmCatalog.chatPick(free);
+    out += b",\"standard\":"; Json.writeString(out, standard.model);
+    out += b",\"standard_short\":"; Json.writeString(out, standard.short);
+    out += b",\"standard_size\":"; Json.writeString(out, Weights.sizeOf(standard.model));
+    out += b",\"standard_note\":"; Json.writeString(out, Weights.classNote(free.card !== undefined));
+    out += b",\"devices\":";
+    out += utf8(Json.encode(devices));
+    out += b",\"active\":[";
+    for (const i of range(0, menu.chats.length)) {
+        if (i > 0) { out.push(44u); }
+        const c = menu.chats[i];
+        out += b"{\"id\":"; Json.writeString(out, c.name);
+        out += utf8(`,\"context\":${c.context},\"slots\":${c.slots}}`);
+    }
+    out += b"],\"local\":[";
+    const curated = LlmCatalog.chatModels();
+    let lFirst = true;
+    for (const h of localRepos) {
+        if (h.kind !== "model") { continue; }
+        const rawCfg = sys.readFile(`${hub.path}/${h.repo}/config.json`).maybe();
+        if (rawCfg === undefined) { continue; }
+        const sup = llmConfigSupport(Json.parseBytes(rawCfg!).valueOr(JsonValue.null()));
+        if (!sup.ok) { continue; }
+        // A catalog entry may use a different quantization from an unknown repository.
+        const entry = curated.find(e => e.repo === h.repo) ?? chatEntry(h.repo, h.repo, CHAT_LAYERS, CHAT_HEAD, "");
+        const ready = (LlmModel.ready(`${hub.path}/${h.repo}`) && hub.treeHere(h.repo, ""))
+            || LlmModel.convertedHere(hub, h.repo, "", LlmCatalog.installed(entry).bits, 0, "", entry.adapters ?? []);
+        if (!lFirst) { out.push(44u); }
+        lFirst = false;
+        out += b"{\"id\":"; Json.writeString(out, h.repo);
+        out += b",\"model_type\":"; Json.writeString(out, sup.modelType);
+        // `ready`: a load starts at once. `here`: a load downloads nothing, but it may convert first.
+        out += utf8(`,\"ready\":${ready},\"here\":${ready || hub.topHere(h.repo)}}`);
+    }
+    out += b"],\"curated\":[";
+    for (const i of range(0, curated.length)) {
+        if (i > 0) { out.push(44u); }
+        const a = curated[i];
+        out += b"{\"alias\":"; Json.writeString(out, a.name);
+        out += b",\"repo\":"; Json.writeString(out, Weights.packageOf(a.name)?.repo ?? a.repo);
+        out.push(125u);
+    }
+    out += utf8(`],"swap":{"busy":${swap.busy},"pct":${swap.pct},"model":`);
+    Json.writeString(out, swap.model);
+    out += b",\"stage\":"; Json.writeString(out, swap.stage);
+    out += b",\"detail\":"; Json.writeString(out, swap.detail);
+    out += b",\"error\":"; Json.writeString(out, swap.error);
+    out += b"}}";
+    return jsonAnswer(Http.STATUS_OK, out);
+}
+/** A model preparation the server runs, one at a time. */
+type Prepare = { spec: SwapSpec; activate: bool; };
+/** Who decides the running preparation: a stop takes it only before its files are handed to the engines' thread. */
+const PREPARING = 0;
+const SETTLED = 1;
+const STOPPED = 2;
+/** The one owner of preparations. It lives as long as the server, so a closed page never cuts a download, and a stop
+ * ends the work's thread at its next wait or progress step. Finished ranges and files stay for the next try. */
+type Preparer = { asked: Task.Channel<Prepare>; signal: Task.Channel<bool>; gate: Task.Atomic; };
+function preparer(controls: Task.Queue<ControlJob>, wake: Task.Channel<i64>, swapUpdates: Task.Queue<SwapStatus>): Preparer {
+    const p: Preparer = { asked: Task.channel<Prepare>(1), signal: Task.channel<bool>(2), gate: Task.atomic(SETTLED) };
+    void Task.spawn((): void => {
+        while (true) {
+            const next = Task.receive(p.asked);
+            if (next === undefined) { return; }
+            const job = next!;
+            const tell = (stage: string, error: string): void => {
+                swapUpdates.push({ busy: false, model: job.spec.model, stage, detail: "", pct: -1, error });
+                Task.trySend(wake, 0);
+            };
+            const work = Task.spawn((): void => {
+                const run = Task.thread((): i64 => { prepareFiles(job, p.gate, controls, wake, swapUpdates); return 0; });
+                try { void run.join(); } catch (fault) { p.gate.store(SETTLED); tell("error", fault.summary()); }
+                Task.trySend(p.signal, true);
+            });
+            void Task.receive(p.signal);
+            if (p.gate.load() === STOPPED) {
+                Task.cancel(work);
+                void Task.ended(work);
+                tell("stopped", "");
+            }
+            while (Task.tryReceive(p.signal) !== undefined) {}
+        }
+    });
+    return p;
+}
+/** Downloads and converts the files of JOB, then hands a load to the engines' thread. */
+function prepareFiles(
+    job: Prepare, gate: Task.Atomic, controls: Task.Queue<ControlJob>, wake: Task.Channel<i64>, swapUpdates: Task.Queue<SwapStatus>
+): void {
+    const spec = job.spec; const model = spec.model;
+    const push = (busy: bool, stage: string, detail: string, pct: i64, error: string): void => {
+        swapUpdates.push({ busy, model, stage, detail, pct, error });
+        Task.trySend(wake, 0);
+    };
+    let lastSent: i64 = 0;
+    Progress.to((e: Progress.Event): void => {
+        // A conversion computes for minutes without a wait: each of its steps is where a stop takes effect.
+        if (gate.load() === STOPPED) { Progress.close(); Task.pause(); return; }
+        Progress.terminal(e);
+        const now = Task.now();
+        if (e.kind === "advance" && now - lastSent < 150) { return; }
+        lastSent = now;
+        const pct = e.total > 0 ? Math.minI64(100, Math.maxI64(0, (e.done * 100) / e.total)) : -1;
+        const label = e.label.toLowerCase();
+        const stage = label.includes("download") ? "downloading"
+            : label.includes("convert") ? "converting"
+            : label.includes("warm") ? "warming"
+            : "preparing";
+        const detail = e.kind === "done" && e.text !== "" ? e.text : Progress.format(e);
+        push(true, stage, detail, pct, "");
+    });
+    try {
+        push(true, "preparing", `Checking local cache for ${model}...`, -1, "");
+        const folder = swapFolder(spec);
+        if (job.activate) { LlmModel.validateDevice(folder, spec.device); }
+        if (!gate.compareExchange(PREPARING, SETTLED)) { return; }
+        if (!job.activate) { push(false, "ready", `Cached ${model}`, 100, ""); return; }
+        push(true, "loading", "Loading weights into device & warming kernels...", -1, "");
+        const answer = Task.crossing<bytes>(1);
+        controls.push({ kind: "swap", action: "", freeBytes: 0, folder, spec, answer });
+        Task.trySend(wake, 0);
+        if (Task.receive(answer) === undefined) { push(false, "error", "", -1, "Server stopped during swap."); }
+    } catch (err) {
+        if (gate.load() !== STOPPED) { gate.store(SETTLED); push(false, "error", "", -1, err); }
+    }
+}
+/** POST /api/models/load and /api/models/pull: both reserve the one preparation. Only a load changes the active model. */
+function prepareModelAnswer(
+    activate: bool, manager: Option<ModelManager>, work: Preparer, swapState: Ref<SwapStatus>, request: Http.Request
+): Http.ReplyPlan {
+    if (activate && manager === undefined) {
+        return apiError(Http.STATUS_NOT_IMPLEMENTED, "Hot-swap is not enabled on this server.");
+    }
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { return apiError(400, e); }
+    const j = parsed!;
+    const model = j.field("model").text().trim();
+    if (model === "") { return apiError(400, "model is required."); }
+    const bits = j.field("bits").integerOr(0);
+    const slots = j.field("slots").integerOr(0);
+    const context = j.field("context").integerOr(0);
+    const device = j.field("device").text().trim();
+    const spec: SwapSpec = { model, bits, slots, context, device: device !== "" ? device : "auto" };
+    const accepted = Memory.update(swapState, (sw: mut SwapStatus): bool => {
+        if (sw.busy) { return false; }
+        sw.busy = true; sw.model = model; sw.stage = "preparing"; sw.detail = "Checking local files…"; sw.pct = -1; sw.error = "";
+        return true;
+    });
+    if (!accepted) { return apiError(409, `Preparing ${Memory.load(swapState).model}. Wait for it to finish before loading another model.`); }
+    work.gate.store(PREPARING);
+    Task.trySend(work.asked, { spec, activate });
+    let out = b"{\"ok\":true,\"status\":";
+    Json.writeString(out, activate ? "loading" : "downloading");
+    out += b",\"model\":";
+    Json.writeString(out, model);
+    out.push(125u);
+    return jsonAnswer(202, out);
+}
+/** POST /api/models/stop: ends the running download or conversion. `model`, when given, must be the one being
+ * prepared, so a late click never stops another model's work. */
+function stopPrepareAnswer(work: Preparer, swapState: Ref<SwapStatus>, request: Http.Request): Http.ReplyPlan {
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { return apiError(400, e); }
+    const asked = parsed!.field("model").text().trim();
+    const now = Memory.load(swapState);
+    if (!now.busy) { return apiError(409, "No model is being prepared."); }
+    if (asked !== "" && Weights.target(asked) !== Weights.target(now.model)) { return apiError(409, `${now.model} is being prepared now.`); }
+    if (!work.gate.compareExchange(PREPARING, STOPPED)) {
+        return apiError(409, "The files are ready and the model is loading into memory. Unload it when it is done.");
+    }
+    Task.trySend(work.signal, false);
+    let out = b"{\"ok\":true,\"status\":\"stopping\",\"model\":";
+    Json.writeString(out, now.model);
+    out.push(125u);
+    return jsonAnswer(202, out);
+}
+/** POST /api/engine/stop: ends this process as SIGTERM does, for the app on this computer that restarts it after an
+ * update. A server that other computers reach is ended only by its own host. */
+function leaveAnswer(ctx: ServeCtx): Http.ReplyPlan {
+    if (!loopbackPlace(ctx.place)) {
+        return apiError(403, "Only an engine that serves this computer alone can be stopped here.");
+    }
+    if (Memory.load(ctx.swapState).busy) { return apiError(409, "A model is being prepared. Wait for it to finish or stop it first."); }
+    Task.trySend(ctx.leave, 0);
+    return jsonAnswer(202, b"{\"ok\":true,\"status\":\"stopping\"}");
+}
+/** POST /api/models/remove: removes an inactive model from this computer: its files, its conversions and unfinished parts. */
+function removeModelAnswer(menu: Menu, swapState: Ref<SwapStatus>, request: Http.Request): Http.ReplyPlan {
+    if (Memory.load(swapState).busy) { return apiError(409, "A model operation is already in progress."); }
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { return apiError(400, e); }
+    const raw = parsed!.field("model").text().trim();
+    if (raw === "") { return apiError(400, "model is required."); }
+    const curated = LlmCatalog.chatModels().find(e => e.name === raw || e.repo === raw);
+    const repo = Weights.packageOf(raw)?.repo ?? (curated !== undefined ? curated!.repo : Hub.repoOf(raw));
+    if (!Hub.validRepo(repo)) { return apiError(400, `Invalid model repository: ${raw}`); }
+    for (const active of menu.chats) {
+        if (Weights.target(active.name) === repo || active.name === raw || active.name === repo || active.name.split(",").includes(raw) || active.name.split(",").includes(repo)) {
+            return apiError(409, "Unload the active model before removing it.");
+        }
+    }
+    const hub = Hub.hub(Hub.folder(), false);
+    try {
+        hub.remove(repo);
+        const made = LlmModel.cacheRoot(hub, repo);
+        if (sys.exists(made)) { sys.removeTree(made).mapErr(e => e.message()); }
+    } catch (err) { return apiError(500, err); }
+    let out = b"{\"ok\":true,\"removed\":";
+    Json.writeString(out, repo);
+    out.push(125u);
+    return jsonAnswer(Http.STATUS_OK, out);
+}
+/** POST /api/bench/run: runs C concurrent completions directly inside the server (bypassing browser HTTP/1.1 6-connection caps)
+ * so C=8/16/32/64 benchmarks truly saturate all GPU decode slots while live telemetry streams over /monitor/stream. */
+type BenchItem = { ttftMs: i64; genTokens: i64; promptTokens: i64; cachedTokens: i64; error: string; };
+/** Keep concurrent benchmark clients from measuring each other or starting over a busy model. */
+function measured(ctx: ServeCtx, req: Http.Request): Http.ReplyPlan {
+    if (!ctx.benchmark.compareExchange(0, 1)) { return apiError(409, "A benchmark is already running."); }
+    try {
+        const snap = Json.parseBytes(Memory.load(ctx.monitorData).data).valueOr(JsonValue.null());
+        if (Memory.load(ctx.swapState).busy || snap.field("models").list().some(m =>
+            m.field("slots_running").integerOr(0) > 0 || m.field("requests_waiting").integerOr(0) > 0)) {
+            return apiError(409, "Wait for active requests or model changes to finish.");
+        }
+        return benchAnswer(Memory.load(ctx.menuRef), ctx.jobs, ctx.wake, ctx.count, req);
+    } finally { ctx.benchmark.store(0); }
+}
+function benchAnswer(
+    menu: Menu, jobs: Task.Queue<Job>, wake: Task.Channel<i64>, count: Ref<i64>, request: Http.Request
+): Http.ReplyPlan {
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { return apiError(400, e); }
+    const j = parsed!;
+    const picked = pickChat(menu, j.field("model").text());
+    if (picked.at < 0) { return unserved("chat", j.field("model").text()); }
+    const selected = menu.chats[picked.at];
+    const m = selected.model;
+    const rawC = j.field("concurrency").integerOr(selected.slots);
+    const c = Math.minI64(64, Math.maxI64(1, rawC <= 0 ? selected.slots : rawC));
+    const maxTok = Math.minI64(2048, Math.maxI64(1, j.field("max_tokens").integerOr(160)));
+    let prompts: Vec<string> = [];
+    for (const p of j.field("prompts").list()) {
+        const t = p.text();
+        if (t !== "") { prompts.push(t); }
+    }
+    if (prompts.length === 0) { prompts.push("Explain paged KV cache memory management concisely."); }
+
+    let prepared: Vec<Job> = [];
+    for (const i of range(0, c)) {
+        const prompt = prompts[i % prompts.length];
+        let a = ask();
+        a.limit = maxTok;
+        a.sampling = { ...m.sampling, temperature: 0.0, seed: u64(42 + i), seeded: true };
+        const msgs: Vec<Message> = [{ role: "user", content: prompt }];
+        const n = nextCount(count);
+        try {
+            let jb = jobOf(m, selected.context, msgs, a, n, 1, []);
+            jb.at = picked.at; jb.client = request.client ?? -1;
+            jb.adapter = picked.adapter;
+            prepared.push(jb);
+        } catch (err) {
+            for (const prev of prepared) { closeAnswer(prev.answer); }
+            return apiError(400, err);
+        }
+    }
+    const t0 = Task.nanos();
+    let runners: Vec<Task.Task<BenchItem>> = [];
+    for (const job of prepared) {
+        const ans = job.answer;
+        jobs.push(job);
+        runners.push(Task.spawn((): BenchItem => {
+            let ttftMs: i64 = 0; let genTokens: i64 = 0; let promptTokens: i64 = 0; let cachedTokens: i64 = 0; let err = "";
+            try {
+                while (true) {
+                    const got = Task.receive(ans);
+                    if (got === undefined) { break; }
+                    const p = got.value;
+                    if (p.end === "error") { err = p.text; break; }
+                    if (ttftMs === 0 && (p.text !== "" || p.reasoning !== "" || p.tokens > 0)) {
+                        ttftMs = (Task.nanos() - t0) / 1_000_000;
+                    }
+                    if (p.tokens > genTokens) { genTokens = p.tokens; }
+                    if (p.prompt > promptTokens) { promptTokens = p.prompt; }
+                    if (p.cached > cachedTokens) { cachedTokens = p.cached; }
+                    if (p.end !== "") { break; }
+                }
+            } finally {
+                closeAnswer(ans);
+            }
+            if (ttftMs === 0) { ttftMs = (Task.nanos() - t0) / 1_000_000; }
+            return { ttftMs, genTokens, promptTokens, cachedTokens, error: err };
+        }));
+    }
+    Task.trySend(wake, 0);
+
+    let totGen: i64 = 0; let totPrompt: i64 = 0; let totCached: i64 = 0; let sumTtft: i64 = 0; let okCount: i64 = 0; let firstErr = "";
+    for (const r of runners) {
+        const item = Task.join(r).valueOr({ ttftMs: 0, genTokens: 0, promptTokens: 0, cachedTokens: 0, error: "cancelled" });
+        if (item.error !== "" && firstErr === "") { firstErr = item.error; }
+        totGen += item.genTokens;
+        totPrompt += item.promptTokens;
+        totCached += item.cachedTokens;
+        sumTtft += item.ttftMs;
+        okCount += 1;
+    }
+    const wallS = Math.max(0.01, f64(Task.nanos() - t0) / 1.0e9);
+    const avgTtft = okCount > 0 ? sumTtft / okCount : 0;
+    const aggTps = f64(totGen) / wallS;
+    const perTps = aggTps / f64(c);
+    let out = utf8(
+        `{"ok":${firstErr === ""},"concurrency":${c},"slots_total":${selected.slots},"ttft_ms":${avgTtft},"gen_tokens":${totGen},"prompt_tokens":${totPrompt},"cached_tokens":${totCached},"wall_s":${jsonFinite(wallS)},"agg_tps":${jsonFinite(aggTps)},"per_tps":${jsonFinite(perTps)}`
+    );
+    if (firstErr !== "") { out += b",\"error\":"; Json.writeString(out, firstErr); }
+    out.push(125u);
+    return jsonAnswer(Http.STATUS_OK, out);
+}
+/** Appends model capability and modality fields shared by `/v1/models` and `/props`. */
+function writeModelCapsJson(out: mut bytes, m: Option<Model>): void {
+    const vision = m !== undefined && m!.vision !== undefined;
+    const video = vision && m!.vision!.form.video !== "";
+    const tools = m !== undefined && m!.call !== "";
+    const reasoning = m !== undefined && m!.thought.close !== "";
+    out += utf8(
+        `,\"capabilities\":{\"vision\":${vision},\"video\":${video},\"tool_calling\":${tools},\"reasoning\":${reasoning},\"pointing\":\"${vision ? m!.vision!.form.pointing : ""}\"}`
+        + `,\"modalities\":{\"vision\":${vision},\"video\":${video},\"audio\":false}`
+    );
+}
+/** GET /props: llama.cpp-compatible server properties endpoint. */
+function propsAnswer(menu: Menu): Http.ReplyPlan {
+    const has = menu.chats.length > 0;
+    const modelName = has ? menu.chats[0].name : "";
+    const slots = has ? menu.chats[0].slots : 0;
+    const ctx = has ? menu.chats[0].context : 0;
+    let out = b"{\"model_path\":"; Json.writeString(out, modelName);
+    const s: Option<Sampling> = has ? menu.chats[0].model.sampling : undefined;
+    out += utf8(`,\"total_slots\":${slots},\"default_generation_settings\":{\"n_ctx\":${ctx},\"params\":{\"temperature\":${s?.temperature ?? 0},\"top_p\":${s?.topP ?? 1},\"top_k\":${s?.topK ?? 0},\"min_p\":${s?.minP ?? 0}}}`);
+    writeModelCapsJson(out, has ? Option.some(menu.chats[0].model) : undefined);
+    out += b",\"build_info\":\"Vok\"}";
+    return jsonAnswer(Http.STATUS_OK, out);
+}
+/** POST /tokenize & POST /detokenize: llama.cpp-compatible tokenizer endpoints. */
+function tokenizeAnswer(menu: Menu, request: Http.Request, decode: bool): Http.ReplyPlan {
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { return apiError(400, e); }
+    const j = parsed!;
+    const picked = pickChat(menu, j.field("model").text());
+    if (picked.at < 0) { return unserved("chat", j.field("model").text()); }
+    const tok = menu.chats[picked.at].model.tokenizer;
+    if (!decode) {
+        const content = j.field("content").text();
+        const ids = tok.encode(content, 0).ids;
+        let out = b"{\"tokens\":[";
+        for (const i of range(0, ids.length)) {
+            if (i > 0) { out.push(44u); }
+            out += utf8(`${ids[i]}`);
+        }
+        out += utf8(`],\"count\":${ids.length}}`);
+        return jsonAnswer(Http.STATUS_OK, out);
+    }
+    let ids: Vec<i64> = [];
+    for (const x of j.field("tokens").list()) { ids.push(x.integerOr(0)); }
+    const text = tok.decode(ids, false);
+    let out = b"{\"content\":";
+    Json.writeString(out, text);
+    out.push(125u);
+    return jsonAnswer(Http.STATUS_OK, out);
+}
+type ServeCtx = {
+    benchmark: Task.Atomic;
+    menuRef: Ref<Menu>;
+    apiKey: Ref<string>;
+    swapState: Ref<SwapStatus>;
+    preparer: Preparer;
+    place: Hosting.Place;
+    manager: Option<ModelManager>;
+    jobs: Task.Queue<Job>;
+    images: Option<ImageBridge>;
+    codes: Task.Queue<EncodeJob>;
+    controls: Task.Queue<ControlJob>;
+    wake: Task.Channel<i64>;
+    count: Ref<i64>;
+    metrics: Ref<string>;
+    monitorData: Ref<Monitor>;
+    waiting: Ref<Vec<i64>>;
+    sleeping: Task.Cell<i64>;
+    stopping: Task.Cell<i64>;
+    leave: Task.Channel<i64>;
+    accepting: bool;
+    corsOrigin: string;
+};
+type ServeGate = "public" | "control" | "inference";
+type ServeTarget = {
+    gate: ServeGate;
+    gzip: bool;
+    run: (ctx: ServeCtx, request: Http.Request) => Http.ReplyPlan;
+};
+type HealthResponse = { status: string; ready: bool; sleeping: bool; models: Vec<string>; };
+type ConfigResponse = {
+    host: string; port: i64; auth_enabled: bool; cors: bool; hot_swap: bool; hf_endpoint: string; hf_token_set: bool;
+};
+type KeyRequest = { key?: string; };
+type KeyResponse = { ok: bool; auth_enabled: bool; };
+type VramRequest = { action?: string; free_bytes?: i64; };
+type ModelCaps = { vision: bool; video: bool; tool_calling: bool; reasoning: bool; pointing: string; };
+type ModelModalities = { vision: bool; video: bool; audio: bool; };
+type ModelEntry = {
+    id: string;
+    object: string;
+    owned_by: string;
+    kind: string;
+    max_model_len?: i64;
+    capabilities?: ModelCaps;
+    modalities?: ModelModalities;
+};
+type ModelsListResponse = { object: string; data: Vec<ModelEntry>; };
+function jsonBody<T>(request: Http.Request): T throws Http.Response {
+    let text = "";
+    try { text = Http.contentText(request); }
+    catch (e) { throw apiErrorResponse(e.status > 0 ? e.status : Http.STATUS_BAD_REQUEST, e.message); }
+    try { return Json.decode<T>(text); }
+    catch (e) { throw apiErrorResponse(Http.STATUS_BAD_REQUEST, `Invalid JSON body: ${e.message}`); }
+}
+function apiErrorResponse(status: i64, message: string): Http.Response {
+    Telemetry.recordHttpError(status);
+    return Http.json(status, utf8(OpenAi.errorBody("", status, message)));
+}
+function modelEntryOf(id: string, kind: string, context: i64, m: Option<Model>): ModelEntry {
+    let caps: Option<ModelCaps> = undefined;
+    let mods: Option<ModelModalities> = undefined;
+    if (m !== undefined) {
+        const model = m!;
+        const vision = model.vision !== undefined;
+        const video = vision && model.vision!.form.video !== "";
+        caps = { vision, video, tool_calling: model.call !== "", reasoning: model.thought.close !== "", pointing: vision ? model.vision!.form.pointing : "" };
+        mods = { vision, video, audio: false };
+    }
+    return {
+        id,
+        object: "model",
+        owned_by: "vok",
+        kind,
+        max_model_len: context > 0 ? Option.some(context) : undefined,
+        capabilities: caps,
+        modalities: mods
+    };
+}
+function consoleResponse(request: Http.Request, menu: Menu, tab: string): Http.Response {
+    const modelName = menu.chats.length > 0 ? menu.chats[0].name : "No model loaded";
+    const modelSlots = menu.chats.length > 0 ? menu.chats[0].slots : 4;
+    const page = Console({
+        title: `Vok · ${modelName}`,
+        model: modelName,
+        slots: modelSlots,
+        tab
+    });
+    const body = b"<!doctype html>" + page.markup;
+    const tag = `"${body.hash()}-${body.length}"`;
+    const headers: Vec<Http.Header> = [
+        { name: "content-type", value: "text/html; charset=utf-8" },
+        { name: "etag", value: tag }
+    ];
+    if (Http.notModified(request, tag)) {
+        return { status: Http.STATUS_NOT_MODIFIED, headers, body: b"" };
+    }
+    return { status: Http.STATUS_OK, headers, body };
+}
+function gateCheck(ctx: ServeCtx, request: Http.Request, gate: ServeGate): Option<Http.Response> {
+    if (gate === "public") { return undefined; }
+    if (request.method === "POST" && ctx.stopping.load() !== 0) {
+        let leaving = Http.json(503, utf8(OpenAi.errorBody("", 503, "The server restarts. Retry later.")));
+        leaving.headers.push({ name: "retry-after", value: "30" });
+        return leaving;
+    }
+    const activeKey = Memory.load(ctx.apiKey);
+    const allowQuery = Http.pathOf(request) === "/monitor/stream";
+    if (activeKey !== "" && !keyed(request, activeKey, allowQuery)) {
+        return apiErrorResponse(401, "The request needs the server's API key: Authorization: Bearer KEY.");
+    }
+    if (gate === "inference" && request.method === "POST" && !ctx.accepting) {
+        return apiErrorResponse(Http.STATUS_SERVICE_UNAVAILABLE, "Worker intake is closed.");
+    }
+    return undefined;
+}
+function routeOf(
+    method: string,
+    pattern: string,
+    gate: ServeGate,
+    gzip: bool,
+    run: (ctx: ServeCtx, request: Http.Request) => Http.ReplyPlan
+): Http.Route<ServeTarget> {
+    return Http.Route<ServeTarget>(method, pattern, { gate, gzip, run });
+}
+function serveRouter(cors: bool): Http.Router<ServeTarget> {
+    let routes: Vec<Http.Route<ServeTarget>> = [
+        // Only the Studio shell, /health and /api/config are public.
+        routeOf("GET", "/", "public", true, (ctx, req) => consoleResponse(req, Memory.load(ctx.menuRef), "chat").plan()),
+        routeOf("GET", "/monitor", "public", true, (ctx, req) => consoleResponse(req, Memory.load(ctx.menuRef), "monitor").plan()),
+        routeOf("GET", "/health", "public", true, (ctx, _req) => {
+            const snap = Memory.load(ctx.menuRef);
+            const draining = ctx.stopping.load() !== 0;
+            return jsonReply(
+                { status: draining ? "draining" : "ok", ready: !draining && snap.chats.length > 0, sleeping: ctx.sleeping.load() !== 0, models: snap.chats.map(c => c.name) } satisfies HealthResponse,
+                draining ? 503 : Http.STATUS_OK
+            ).plan();
+        }),
+        routeOf("GET", "/api/config", "public", true, (ctx, _req) => {
+            const hub = Hub.hub(Hub.folder(), false);
+            return jsonReply({
+                host: ctx.place.host, port: ctx.place.port, auth_enabled: Memory.load(ctx.apiKey) !== "",
+                cors, hot_swap: ctx.manager !== undefined, hf_endpoint: hub.endpoint,
+                hf_token_set: (sys.environment("HF_TOKEN") ?? "") !== ""
+            } satisfies ConfigResponse).plan();
+        }),
+        routeOf("GET", "/metrics", "control", false, (ctx, _req) => Telemetry.prometheusResponse(Memory.load(ctx.metrics)).plan()),
+        // Control and inspection routes (run before inference gate so unload/sleep/config work when intake is closed).
+        routeOf("POST", "/api/models/load", "control", true, (ctx, req) => prepareModelAnswer(true, ctx.manager, ctx.preparer, ctx.swapState, req)),
+        routeOf("POST", "/api/models/pull", "control", true, (ctx, req) => prepareModelAnswer(false, ctx.manager, ctx.preparer, ctx.swapState, req)),
+        routeOf("POST", "/api/models/stop", "control", true, (ctx, req) => stopPrepareAnswer(ctx.preparer, ctx.swapState, req)),
+        routeOf("POST", "/api/engine/stop", "control", true, (ctx, _req) => leaveAnswer(ctx)),
+        routeOf("POST", "/api/models/remove", "control", true, (ctx, req) => removeModelAnswer(Memory.load(ctx.menuRef), ctx.swapState, req)),
+        routeOf("POST", "/api/models/unload", "control", true, (ctx, _req) => controlAnswer(ctx.controls, ctx.wake, "unload", "", 0)),
+        routeOf("POST", "/api/loras/load", "control", true, (ctx, req) => loraLoadAnswer(ctx.controls, ctx.wake, req)),
+        routeOf("POST", "/api/loras/unload", "control", true, (ctx, req) => loraUnloadAnswer(ctx.controls, ctx.wake, req)),
+        routeOf("POST", "/api/config/key", "control", true, (ctx, req) => {
+            let parsed: KeyRequest;
+            try { parsed = jsonBody<KeyRequest>(req); } catch (err: Http.Response) { return err.plan(); }
+            const nextKey = (parsed.key ?? "").trim();
+            Memory.store(ctx.apiKey, nextKey);
+            return jsonReply({ ok: true, auth_enabled: nextKey !== "" } satisfies KeyResponse).plan();
+        }),
+        routeOf("GET", "/api/devices", "control", true, (_ctx, _req) => jsonReply({ devices: devicesList() } satisfies DevicesResponse).plan()),
+        routeOf("GET", "/api/models/catalog", "control", true, (ctx, _req) => catalogAnswer(ctx.menuRef, ctx.swapState, ctx.manager !== undefined)),
+        routeOf("GET", "/api/loras", "control", true, (ctx, _req) => lorasListAnswer(Memory.load(ctx.menuRef))),
+        routeOf("GET", "/api/hf/search", "control", true, (_ctx, req) => hfSearchAnswer(req)),
+        routeOf("POST", "/api/bench/run", "inference", true, measured),
+        routeOf("GET", "/slots", "control", true, (ctx, _req) => {
+            const snap = Memory.load(ctx.monitorData);
+            return jsonAnswer(Http.STATUS_OK, snap.end === 0 ? b"[]" : snap.data.slice(snap.start, snap.end));
+        }),
+        routeOf("GET", "/props", "control", true, (ctx, _req) => propsAnswer(Memory.load(ctx.menuRef))),
+        routeOf("POST", "/tokenize", "control", true, (ctx, req) => tokenizeAnswer(Memory.load(ctx.menuRef), req, false)),
+        routeOf("POST", "/detokenize", "control", true, (ctx, req) => tokenizeAnswer(Memory.load(ctx.menuRef), req, true)),
+        routeOf("GET", "/monitor/data", "control", true, (ctx, _req) => jsonAnswer(Http.STATUS_OK, Memory.load(ctx.monitorData).data)),
+        routeOf("GET", "/monitor/stream", "control", false, (ctx, _req) => monitorStream(ctx.monitorData, ctx.stopping, ctx.corsOrigin)),
+        routeOf("POST", "/mcp", "control", true, (ctx, req) => mcpAnswer(Memory.load(ctx.menuRef), ctx.controls, ctx.wake, req)),
+        routeOf("GET", "/v1/vram", "control", true, (ctx, _req) => controlAnswer(ctx.controls, ctx.wake, "vram", "", 0)),
+        routeOf("POST", "/v1/vram", "control", true, (ctx, req) => {
+            let action = "trim"; let freeBytes: i64 = 0;
+            if (req.body.length > 0) {
+                let parsed: VramRequest;
+                try { parsed = jsonBody<VramRequest>(req); } catch (err: Http.Response) { return err.plan(); }
+                if ((parsed.action ?? "") !== "") { action = parsed.action!; }
+                freeBytes = parsed.free_bytes ?? 0;
+            }
+            return controlAnswer(ctx.controls, ctx.wake, "vram_set", action, freeBytes);
+        }),
+        routeOf("POST", "/v1/sleep", "control", true, (ctx, _req) => controlAnswer(ctx.controls, ctx.wake, "sleep", "release", 0)),
+        routeOf("POST", "/v1/wake", "control", true, (ctx, _req) => controlAnswer(ctx.controls, ctx.wake, "wake", "wake", 0)),
+        routeOf("GET", "/v1/models", "control", true, (ctx, _req) => {
+            const menu = Memory.load(ctx.menuRef);
+            let data: Vec<ModelEntry> = [];
+            for (const m of menu.chats) {
+                for (const name of m.name.split(",")) { data.push(modelEntryOf(name, "language", m.context, Option.some(m.model))); }
+            }
+            for (const name of menu.images) { data.push(modelEntryOf(name, "image", 0, undefined)); }
+            for (const name of menu.embeds.concat(menu.texts)) { data.push(modelEntryOf(name, "embed", 0, undefined)); }
+            for (const name of menu.ranks) { data.push(modelEntryOf(name, "rank", 0, undefined)); }
+            for (const m of menu.chats) {
+                for (const name of m.loras) { data.push(modelEntryOf(name, "language", m.context, Option.some(m.model))); }
+            }
+            return jsonReply({ object: "list", data } satisfies ModelsListResponse).plan();
+        }),
+        // Inference routes (gated on intake openness; chat/completions/messages/responses may return progressive SSE).
+        routeOf("POST", "/v1/chat/completions", "inference", true, (ctx, req) => textAnswer(Memory.load(ctx.menuRef), ctx.jobs, ctx.wake, ctx.count, ctx.waiting, req, true, ctx.corsOrigin)),
+        routeOf("POST", "/v1/completions", "inference", true, (ctx, req) => textAnswer(Memory.load(ctx.menuRef), ctx.jobs, ctx.wake, ctx.count, ctx.waiting, req, false, ctx.corsOrigin)),
+        routeOf("POST", "/v1/messages", "inference", true, (ctx, req) => messagesAnswer(Memory.load(ctx.menuRef), ctx.jobs, ctx.wake, ctx.count, ctx.waiting, req, false, ctx.corsOrigin)),
+        routeOf("POST", "/v1/messages/count_tokens", "inference", true, (ctx, req) => messagesAnswer(Memory.load(ctx.menuRef), ctx.jobs, ctx.wake, ctx.count, ctx.waiting, req, true, ctx.corsOrigin)),
+        routeOf("POST", "/v1/responses", "inference", true, (ctx, req) => responsesAnswer(Memory.load(ctx.menuRef), ctx.jobs, ctx.wake, ctx.count, ctx.waiting, req, ctx.corsOrigin)),
+        routeOf("POST", "/v1/images/generations", "inference", true, (ctx, req) => ctx.images === undefined ? apiError(404, "No image model is served by this server.") : ctx.images!.answer(req, false, ctx.count)),
+        routeOf("POST", "/v1/images/edits", "inference", true, (ctx, req) => ctx.images === undefined ? apiError(404, "No image model is served by this server.") : ctx.images!.answer(req, true, ctx.count)),
+        routeOf("POST", "/v1/embeddings", "inference", true, (ctx, req) => embeddingsAnswer(Memory.load(ctx.menuRef), ctx.codes, ctx.wake, req)),
+        routeOf("POST", "/v1/rerank", "inference", true, (ctx, req) => rerankAnswer(Memory.load(ctx.menuRef), ctx.codes, ctx.wake, req)),
+        routeOf("POST", "/v2/rerank", "inference", true, (ctx, req) => rerankAnswer(Memory.load(ctx.menuRef), ctx.codes, ctx.wake, req))
+    ];
+    if (cors) {
+        let seen = new Map<string, bool>();
+        let preflights: Vec<Http.Route<ServeTarget>> = [];
+        for (const r of routes) {
+            if (seen.get(r.pattern) === true) { continue; }
+            seen.set(r.pattern, true);
+            preflights.push(routeOf("OPTIONS", r.pattern, "public", false, (ctx, _req) => ({
+                kind: "buffered", response: ctx.corsOrigin === "" ? { status: Http.STATUS_NO_CONTENT, headers: [], body: b"" }
+                    : Http.corsPreflight(corsPolicy(ctx.corsOrigin))
+            })));
+        }
+        routes = routes.concat(preflights);
+    }
+    return Http.router(routes)!;
+}
+function dispatchServe(router: Http.Router<ServeTarget>, ctx: ServeCtx, request: Http.Request): Http.ReplyPlan {
+    if (fromForeignSite(ctx.place, request)) {
+        return apiErrorResponse(403, "A web site may not use this computer's server. Start it with --cors-origin ORIGIN to allow one.").plan();
+    }
+    try {
+        const found = router.resolve(request);
+        const target = found.target;
+        const denied = gateCheck(ctx, request, target.gate);
+        if (denied !== undefined) {
+            return finalizeResponse(request, denied!, false, ctx.corsOrigin).plan();
+        }
+        const plan = target.run(ctx, request);
+        if (plan.kind === "progressive") { return plan; }
+        return finalizeResponse(request, plan.response, target.gzip, ctx.corsOrigin).plan();
+    } catch (res: Http.Response) {
+        const out = res.status === Http.STATUS_NOT_FOUND
+            ? apiErrorResponse(
+                404,
+                "This server answers POST /v1/chat/completions, POST /v1/completions, POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/images/generations, POST /v1/images/edits, POST /v1/embeddings, POST /v1/rerank (and /v2/rerank), GET /v1/models and GET /metrics."
+            )
+            : res;
+        return finalizeResponse(request, out, false, ctx.corsOrigin).plan();
+    }
+}
+/** The texts of an `input` or `documents` field: one string, or a list of strings (or of objects with a `text`). */
+function textsOf(v: JsonValue, what: string): Vec<string> throws string {
+    if (v.kind === "string") { return [v.text()]; }
+    if (v.kind !== "array" || v.list().length === 0) {
+        throw `${what} must be a string or a list of strings.`;
+    }
+    if (v.list().length > MOST_TEXTS) { throw `${what} holds at most ${MOST_TEXTS} texts.`; }
+    let out: Vec<string> = [];
+    for (const x of v.list()) {
+        if (x.kind === "string") { out.push(x.text()); continue; }
+        if (x.kind === "object" && x.field("text").kind === "string") { out.push(x.field("text").text()); continue; }
+        throw `${what} must be a string or a list of strings (token lists are not read).`;
+    }
+    return out;
+}
+/** Encode job `c` done between two steps of the server's loop. */
+function encodeDone(codes: Task.Queue<EncodeJob>, wake: Task.Channel<i64>, c: EncodeJob): EncodeDone throws string {
+    codes.push(c);
+    Task.trySend(wake, 0);
+    const got = Task.receive(c.answer);
+    if (got === undefined) { throw "The server stopped before the texts were encoded."; }
+    if (got.value.error !== "") { throw got.value.error; }
+    return got.value;
+}
+/** POST /v1/embeddings: `input` (a text or a list of texts), `model`, `encoding_format` ("float", the default, or
+ * "base64": the f32 values little-endian) and `dimensions` (only the model's). The embeddings are normalized when the
+ * model says so (its sentence-transformers Normalize module). */
+function embeddingsAnswer(
+    menu: Menu, codes: Task.Queue<EncodeJob>, wake: Task.Channel<i64>, request: Http.Request
+): Http.ReplyPlan {
+    const span = Telemetry.startSpan(request.headers, "POST /v1/embeddings");
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const j = parsed!;
+    // A diffusion model's shared text encoder (@vok/ai/llm/conditioning) reads the request itself.
+    const shared = menu.texts.indexOf(j.field("model").text());
+    if (shared >= 0) {
+        const job: EncodeJob = {
+            at: shared, rank: false, text: true, request: request, texts: [], query: "", top: 0,
+            answer: Task.channel<EncodeDone>(1)
+        };
+        codes.push(job); Task.trySend(wake, 0);
+        const got = Task.receive(job.answer);
+        if (got === undefined) { Telemetry.finishSpan(span, false, [{ key: "error", value: "stopped" }]); return Telemetry.attachTrace(Http.text(Http.STATUS_SERVICE_UNAVAILABLE, "the server stopped").plan(), span); }
+        Telemetry.finishSpan(span, got.value.response.status < 400, [{ key: "gen_ai.request.model", value: menu.texts[shared] }]);
+        return Telemetry.attachTrace(got.value.response.plan(), span);
+    }
+    const at = chosen(menu.embeds, j.field("model").text());
+    if (at < 0) { Telemetry.finishSpan(span, false, [{ key: "model", value: j.field("model").text() }]); return Telemetry.attachTrace(unserved("embedding", j.field("model").text()), span); }
+    let texts: Option<Vec<string>> = undefined;
+    try { texts = textsOf(j.field("input"), "input"); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const format = j.field("encoding_format").text();
+    if (format !== "" && format !== "float" && format !== "base64") {
+        Telemetry.finishSpan(span, false, [{ key: "error", value: "invalid encoding_format" }]);
+        return Telemetry.attachTrace(apiError(400, "encoding_format must be float or base64."), span);
+    }
+    const job: EncodeJob = {
+        at: at, rank: false, text: false, request: NO_REQUEST, texts: texts!, query: "", top: 0, answer: Task.channel<EncodeDone>(1)
+    };
+    let done: Option<EncodeDone> = undefined;
+    try { done = encodeDone(codes, wake, job); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const vectors = done!.vectors;
+    const asked = j.field("dimensions").integerOr(0);
+    if (asked > 0 && asked !== vectors[0].length) {
+        Telemetry.finishSpan(span, false, [{ key: "error", value: "dimension mismatch" }]);
+        return Telemetry.attachTrace(apiError(400, `This model gives ${vectors[0].length} dimensions, not ${asked}.`), span);
+    }
+    let body = b"{\"object\":\"list\",\"data\":[";
+    for (const i of range(0, vectors.length)) {
+        if (i > 0) { body.push(44u); }
+        body += utf8(`{"object":"embedding","index":${i},"embedding":`);
+        if (format === "base64") {
+            let raw: bytes = b""; for (const x of vectors[i]) { writeF32LE(raw, x); }
+            Json.writeString(body, base64Encode(raw));
+        } else {
+            body.push(91u);
+            for (const k of range(0, vectors[i].length)) {
+                if (k > 0) { body.push(44u); }
+                body += utf8(jsonFinite(f64(vectors[i][k])));
+            }
+            body.push(93u);
+        }
+        body.push(125u);
+    }
+    body += b"],\"model\":";
+    Json.writeString(body, menu.embeds[at]);
+    body += utf8(`,"usage":{"prompt_tokens":${done!.tokens},"total_tokens":${done!.tokens}}}`);
+    Telemetry.finishInferenceSpan(span, true, menu.embeds[at], done!.tokens, 0, "");
+    return Telemetry.attachTrace(jsonAnswer(Http.STATUS_OK, body), span);
+}
+/** POST /v1/rerank and /v2/rerank (the Jina and Cohere rerank APIs): `query`, `documents` (texts, or objects with a
+ * `text`), `model`, `top_n` (all by default) and `return_documents` (true by default). The results come by
+ * relevance_score, the highest first; equal scores keep the documents' order (CrossEncoder.rank). */
+function rerankAnswer(
+    menu: Menu, codes: Task.Queue<EncodeJob>, wake: Task.Channel<i64>, request: Http.Request
+): Http.ReplyPlan {
+    const span = Telemetry.startSpan(request.headers, "POST /v1/rerank");
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const j = parsed!;
+    const at = chosen(menu.ranks, j.field("model").text());
+    if (at < 0) { Telemetry.finishSpan(span, false, [{ key: "model", value: j.field("model").text() }]); return Telemetry.attachTrace(unserved("rerank", j.field("model").text()), span); }
+    if (j.field("query").kind !== "string") { Telemetry.finishSpan(span, false, [{ key: "error", value: "query" }]); return Telemetry.attachTrace(apiError(400, "query must be a string."), span); }
+    let texts: Option<Vec<string>> = undefined;
+    try { texts = textsOf(j.field("documents"), "documents"); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const top = j.field("top_n").integerOr(0);
+    const job: EncodeJob = {
+        at: at,
+        rank: true,
+        text: false,
+        request: NO_REQUEST,
+        texts: texts!,
+        query: j.field("query").text(),
+        top: top,
+        answer: Task.channel<EncodeDone>(1)
+    };
+    let done: Option<EncodeDone> = undefined;
+    try { done = encodeDone(codes, wake, job); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const documents = j.field("return_documents").booleanOr(true);
+    let body = utf8(`{"id":"rerank-${sys.time()}","model":`);
+    Json.writeString(body, menu.ranks[at]);
+    body += utf8(`,"usage":{"total_tokens":${done!.tokens}},"results":[`);
+    const ranked = done!.ranked;
+    for (const i of range(0, ranked.length)) {
+        if (i > 0) { body.push(44u); }
+        body += utf8(`{"index":${ranked[i].corpus},"relevance_score":${jsonFinite(ranked[i].score)}`);
+        if (documents) {
+            body += b",\"document\":{\"text\":";
+            Json.writeString(body, texts![ranked[i].corpus]);
+            body.push(125u);
+        }
+        body.push(125u);
+    }
+    body += b"]}";
+    Telemetry.finishInferenceSpan(span, true, menu.ranks[at], done!.tokens, 0, "");
+    return Telemetry.attachTrace(jsonAnswer(Http.STATUS_OK, body), span);
+}
+/** Bodies of this size or more parse on a thread of their own so large JSON requests never stall the GPU loop. */
+const ASIDE_BODY: i64 = 65_536;
+type ParsedBody = { value: JsonValue; error: string; };
+/** The most tokens of an answer: the first of NAMES that J gives, OTHERWISE when it gives none; 0 and -1 are no limit.
+ * Another value is refused: a limit that is ignored runs to the end of the context. */
+function limitOf(j: JsonValue, names: Vec<string>, otherwise: i64): i64 throws string {
+    for (const name of names) {
+        const given = j.field(name);
+        if (given.kind === "null") { continue; }
+        const n = given.integerOr(-2);
+        if (n < -1 || given.numberOr(0.5) !== f64(n)) { throw `${name} is a whole number of tokens.`; }
+        return Math.maxI64(n, 0);
+    }
+    return otherwise;
+}
+/** The JSON of a request's body. */
+export function bodyOf(request: Http.Request): JsonValue throws string {
+    const raw = request.body;
+    if (raw.length < ASIDE_BODY) {
+        return Json.parseBytes(raw).mapErr(e => `The body is not JSON: ${e.message}`);
+    }
+    let got: Option<ParsedBody> = undefined;
+    try {
+        const done = Task.blocking((): ParsedBody => {
+            try { return { value: Json.parseBytes(raw), error: "" }; } catch (e) {
+                return { value: { kind: "null" }, error: `The body is not JSON: ${e.message}` };
+            }
+        });
+        got = done;
+    } catch (f) { throw `The body could not be read: fault ${f.code}`; }
+    if (got!.error !== "") { throw got!.error; }
+    return got!.value;
+}
+/** The 404 of a request for a `kind` model (chat or image) that this server does not serve. */
+export function unserved(kind: string, asked: string): Http.ReplyPlan {
+    if (asked === "") { return apiError(404, `This server serves no ${kind} model.`); }
+    return apiError(404, `This server does not serve the ${kind} model ${asked}.`);
+}
+/** The sampling of a chat or completion request `j` (the model's where it names none): temperature, top_p, top_k,
+ * min_p, seed, the penalties (presence_penalty, frequency_penalty and vLLM's repetition_penalty), logit_bias, vLLM's
+ * min_tokens, stop_token_ids and ignore_eos, script_guard (@vok/ai/llm/script), the log probabilities (chat: logprobs
+ * true and top_logprobs; completion: logprobs as the count) and response_format (json_object, or json_schema with its
+ * schema), which holds after the thinking. */
+function samplingOf(m: Model, j: JsonValue, chat: bool, n: i64): Sampling throws string {
+    let s = m.sampling;
+    // OpenAI's ranges: a temperature of -5 was taken as it was.
+    s.temperature = j.field("temperature").numberOr(s.temperature);
+    s.topP = j.field("top_p").numberOr(s.topP);
+    s.topK = j.field("top_k").integerOr(s.topK);
+    s.minP = j.field("min_p").numberOr(s.minP ?? 0.0);
+    checkedSampling(s);
+    const seed = j.field("seed").integerOr(sys.time() * 1000 + n);
+    if (seed < 0) { throw "seed is 0 or more."; }
+    s.seed = u64(seed);
+    if (j.field("seed").kind === "number") { s.seeded = true; }
+    const presence = j.field("presence_penalty").numberOr(0.0);
+    const frequency = j.field("frequency_penalty").numberOr(0.0);
+    if (presence < -2.0 || presence > 2.0 || frequency < -2.0 || frequency > 2.0) {
+        throw "presence_penalty and frequency_penalty are between -2 and 2.";
+    }
+    if (presence !== 0.0) { s.presence = presence; }
+    if (frequency !== 0.0) { s.frequency = frequency; }
+    const repetition = j.field("repetition_penalty").numberOr(1.0);
+    if (repetition <= 0.0) { throw "repetition_penalty is above 0."; }
+    if (repetition !== 1.0) { s.repetition = repetition; }
+    const bias = j.field("logit_bias");
+    if (bias.kind === "object") {
+        let out: Vec<TokenBias> = [];
+        for (const k of bias.keys()) {
+            const token = parseI64(k).valueOr(-1); const value = bias.field(k).numberOr(0.0);
+            if (token < 0 || token >= m.arch.vocab) { throw `logit_bias names token ${k}, which the model does not have.`; }
+            if (value < -100.0 || value > 100.0) { throw "logit_bias values are between -100 and 100."; }
+            out.push({ token: token, value: value });
+        }
+        if (out.length > 0) { s.bias = out; }
+    }
+    const fewest = j.field("min_tokens").integerOr(0);
+    if (fewest < 0) { throw "min_tokens is 0 or more."; }
+    if (fewest > 0) { s.minTokens = fewest; }
+    const ids = j.field("stop_token_ids").list().map(x => x.integerOr(-1));
+    if (ids.some(t => t < 0 || t >= m.arch.vocab)) { throw "stop_token_ids names a token the model does not have."; }
+    if (ids.length > 0) { s.stopTokens = ids; }
+    if (j.field("ignore_eos").booleanOr(false)) { s.ignoreEos = true; }
+    // script_guard: the script guard (@vok/ai/llm/script) on or off for this request; by default the server's.
+    const guarded = j.field("script_guard");
+    if (guarded.kind === "boolean") { s.script = guarded.boolean(); }
+    const top =chat ? j.field("top_logprobs").integerOr(0) : j.field("logprobs").integerOr(0);
+    if (top < 0 || top > 20) { throw "A request asks for 0 to 20 top log probabilities."; }
+    if (chat ? j.field("logprobs").boolean() : j.field("logprobs").kind === "number") { s.logprobs = top; }
+    const format = j.field("response_format");
+    const kind = format.field("type").text();
+    if (kind === "json_object") { s.grammar = Grammar.anyObject(); }
+    else if (kind === "json_schema") {
+        const schema = format.field("json_schema").field("schema");
+        try {
+            const grammar = Grammar.fromSchema(schema.kind === "null" ? Json.parse("{}")! : schema);
+            s.grammar = grammar;
+        } catch (e) { throw `response_format: ${e}`; }
+    } else if (kind !== "" && kind !== "text") { throw `response_format ${kind} is not known.`; }
+    return s;
+}
+/** Retain integer versus floating defaults only for tool schemas. The parsed JSON
+ * remains the authority for values, keys and tool choice. */
+export function toolNumberForms(body: bytes): Vec<Vec<bool>> {
+    let r = Json.reader(string(body));
+    let forms: Vec<Vec<bool>> = [];
+    if (r.object()) {
+        while (r.key()) {
+            if (r.keyIs("tools") && r.array()) {
+                forms = [];
+                while (r.item()) { forms.push(r.numberForms()); }
+            }
+        }
+    }
+    return forms;
+}
+/** The tools of TOOLS of which request `j` makes the model call one (Ask.must), in the form of any of the three APIs:
+ * "required" or {"type": "any"}, {"type": "function", "function": {"name"}}, and {"type": "function" or "tool", "name"}. */
+function mustCall(j: JsonValue, tools: Vec<JsonValue>): Vec<string> throws string {
+    const choice = j.field("tool_choice");
+    const kind = choice.kind === "string" ? choice.text() : choice.field("type").text();
+    const names = tools.map(t => t.field("function").field("name").text());
+    if (kind === "required" || kind === "any") {
+        if (names.length === 0) { throw "tool_choice asks for a call, and the request has no tools."; }
+        return names;
+    }
+    if (kind !== "function" && kind !== "tool") { return []; }
+    const inner = choice.field("function").field("name").text();
+    const name = inner !== "" ? inner : choice.field("name").text();
+    if (!names.includes(name)) { throw `tool_choice names "${name}", which is not among the tools.`; }
+    return [name];
+}
+/** The job of chat or completion request `j` (textAnswer) to model m with `context` positions. */
+function requestJob(
+    m: Model, context: i64, j: JsonValue, a0: Ask, chat: bool, n: i64, choices: i64
+): Job throws string {
+    let a = a0;
+    if (!chat) {
+        const prompt = j.field("prompt");
+        if (prompt.kind !== "string") { throw "A completion request gives its prompt as one text."; }
+        a.sampling = samplingOf(m, j, false, n);
+        const tokens = m.tokenizer.encode(prompt.text(), 0).ids;
+        const mark = tokens.length > 1 ? tokens.length - 1 : 0;
+        let job = promptJob({ tokens: tokens, mark: mark, head: 0 }, context, a, false, n, choices);
+        job.asked = prompt.text();
+        return job;
+    }
+    let messages: Vec<Message> = []; let shown: Vec<Picture> = [];
+    for (const x of j.field("messages").list()) { messages.push(messageOf(m, x, shown)); }
+    // tool_choice "none": the model answers without the tools.
+    a.tools = j.field("tool_choice").text() === "none" ? [] : j.field("tools").list();
+    a.must = mustCall(j, a.tools);
+    a.effort = j.field("reasoning_effort").text();
+    if (a.effort === "") { a.effort = j.field("reasoning").field("effort").text(); }
+    a.effort = effortOf(m, a.effort);
+    a.sampling = samplingOf(m, j, true, n);
+    return jobOf(m, context, messages, a, n, choices, shown);
+}
+/** The tokens up to which a prompt is never refused for a full queue
+ * (the engine takes a short prompt before the long ones: QUICK_PROMPT in @vok/ai/llm/generate), and the
+ * seconds a refused caller is told to wait. */
+const QUEUE_QUICK: i64 = 4096; const QUEUE_RETRY: i64 = 5;
+/** Resolves `asked` (and optional explicit `explicitAdapter`) to a chat model index and LoRA adapter name.
+ * Supports `"base:adapter"`, explicit `adapter` field, or bare adapter name (`at = -1` when unserved). */
+function pickChat(menu: Menu, asked: string, explicitAdapter: string = ""): { at: i64; adapter: string; } {
+    let at = chosen(menu.chats.map(m => m.name), asked); let adapter = "";
+    if (at >= 0 && explicitAdapter !== "") {
+        const named = chosen(menu.chats[at].loras, explicitAdapter);
+        if (named >= 0) { adapter = menu.chats[at].loras[named]; }
+        else { return { at: -1, adapter: "" }; }
+        return { at, adapter };
+    }
+    if (at < 0 && asked !== "") {
+        const colon = asked.byteLastIndexOf(":");
+        if (colon > 0 && colon + 1 < asked.byteLength) {
+            const base = asked.byteSlice(0, colon);
+            const sub = asked.byteSlice(colon + 1, asked.byteLength);
+            const baseAt = chosen(menu.chats.map(m => m.name), base);
+            if (baseAt >= 0) {
+                const named = chosen(menu.chats[baseAt].loras, sub);
+                if (named >= 0) { return { at: baseAt, adapter: menu.chats[baseAt].loras[named] }; }
+            }
+        }
+    }
+    for (const i of range(0, menu.chats.length)) {
+        if (at >= 0 || asked === "") { break; }
+        const loras = menu.chats[i].loras;
+        const named = chosen(loras, asked);
+        if (named >= 0) { at = i; adapter = loras[named]; }
+    }
+    return { at, adapter };
+}
+/** Session affinity or request id from standard client headers, truncated to 64 bytes. */
+function callerOf(request: Http.Request): string {
+    for (const name of ["x-claude-code-session-id", "x-opencode-session-id", "x-session-id", "x-request-id"]) {
+        const v = Http.header(request.headers, name);
+        if (v !== undefined && v !== "") { return v.slice(0, 64); }
+    }
+    return "";
+}
+/** Returns a 429 reply when a long prompt would wait behind a full model queue, else undefined. */
+function queueBusy(selected: ChatOption, waiting: Ref<Vec<i64>>, at: i64, tokens: i64, name: string): Option<Http.ReplyPlan> {
+    const queued = Memory.load(waiting);
+    const waitingNow = at < queued.length ? queued[at] : 0;
+    if (selected.waits > 0 && tokens > QUEUE_QUICK && waitingNow >= selected.waits) {
+        Telemetry.recordHttpError(429);
+        let busy = Http.json(429, utf8(OpenAi.errorBody("", 429, `${name} is busy: ${selected.waits} requests wait. Retry later.`)));
+        busy.headers.push({ name: "retry-after", value: `${QUEUE_RETRY}` });
+        return Option.some(busy.plan());
+    }
+    return undefined;
+}
+/** The answer of a chat (POST /v1/chat/completions, `chat`) or completion (POST /v1/completions: a text `prompt`)
+ * request: its `n` choices (each its own job, seeds one apart) whole or as server-sent events. */
+function textAnswer(
+    menu: Menu,
+    jobs: Task.Queue<Job>,
+    wake: Task.Channel<i64>,
+    count: Ref<i64>,
+    waiting: Ref<Vec<i64>>,
+    request: Http.Request,
+    chat: bool,
+    corsOrigin: string
+): Http.ReplyPlan {
+    const span = Telemetry.startSpan(request.headers, chat ? "POST /v1/chat/completions" : "POST /v1/completions");
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const j = parsed!;
+    const asked = j.field("model").text();
+    const explicitAdapter = j.field("adapter").text().trim();
+    const picked = pickChat(menu, asked, explicitAdapter);
+    if (picked.at < 0) { Telemetry.finishSpan(span, false, [{ key: "model", value: asked }]); return Telemetry.attachTrace(unserved("chat", asked), span); }
+    const at = picked.at; const selected = menu.chats[at];
+    const m = selected.model; const name = selected.name.split(",")[0];
+    let a = ask();
+    a.adapter = picked.adapter;
+    if (chat && j.field("tools").list().length > 0 && j.field("tool_choice").text() !== "none"
+        && m.chat?.encoding === "Qwen4Tokenizer") { a.toolNumbers = toolNumberForms(request.body); }
+    try { a.limit = limitOf(j, ["max_completion_tokens", "max_tokens"], chat ? 0 : 16); }
+    catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    a.deadline = j.field("deadline_ms").integerOr(0);
+    const choices = j.field("n").integerOr(1);
+    if (choices < 1 || choices > 16) { Telemetry.finishSpan(span, false, [{ key: "error", value: "invalid n" }]); return Telemetry.attachTrace(apiError(400, "n is 1 to 16."), span); }
+    const n = nextCount(count);
+    const stop = j.field("stop");
+    if (stop.kind === "string") {
+        a.stops.push(stop.text());
+    } else {
+        for (const x of stop.list()) { a.stops.push(x.text()); }
+    }
+    let made: Option<Job> = undefined;
+    try { made = requestJob(m, selected.context, j, a, chat, n, choices); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    let first = made!;
+    const refused = queueBusy(selected, waiting, at, first.chat.tokens.length, name);
+    if (refused !== undefined) { Telemetry.finishSpan(span, false, [{ key: "http.status_code", value: "429" }]); return Telemetry.attachTrace(refused!, span); }
+    first.caller = callerOf(request); first.client = request.client ?? -1;
+    const answer = first.answer;
+    for (const c of range(0, choices)) {
+        let job = first; job.at = at; job.index = c;
+        job.sampling.seed = first.sampling.seed + u64(c);
+        jobs.push(job);
+    }
+    Task.trySend(wake, 0);
+    let head = utf8(chat ? `{"id":"chatcmpl-${RUN}${n}` : `{"id":"cmpl-${RUN}${n}`);
+    head += utf8(`","created":${sys.time() / 1000},"model":`);
+    Json.writeString(head, name);
+    head += b",\"object\":";
+    const events = head;
+    const tok = m.tokenizer;
+    if (j.field("stream").boolean()) {
+        // A request with pictures may be refused for lack of room before it writes anything: its first piece comes
+        // before the status, so the refusal is a 503 that a client can take to another server, not an event of a 200.
+        let early: Vec<Piece> = [];
+        if (first.shown.length > 0) {
+            const got = Task.receive(answer);
+            if (got !== undefined) {
+                if (got.value.end === "error") {
+                    closeAnswer(answer);
+                    Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }, { key: "error", value: got.value.text }]);
+                    return Telemetry.attachTrace(failed(got.value), span);
+                }
+                early.push(got.value);
+            }
+        }
+        const spanAdapter = picked.adapter;
+        return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+            try {
+                exchange.respond(Http.STATUS_OK, sseHeadersOf(corsOrigin, Option.some(span)), Http.UNKNOWN_LENGTH);
+            } catch (e) { closeAnswer(answer); Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }]); throw e; }
+            let fresh: Vec<bool> = []; for (const _ of range(0, choices)) { fresh.push(true); }
+            let ended: i64 = 0; let read: i64 = 0; let inToks: i64 = 0; let outToks: i64 = 0; let ok = true; let fin = "";
+            while (ended < choices) {
+                let p: Piece;
+                if (read < early.length) { p = early[read]; read += 1; } else {
+                    const got = Task.receive(answer);
+                    if (got === undefined) { ok = false; break; }
+                    p = got.value;
+                }
+                const piece = eventOf(tok, events, p, fresh[p.index], chat);
+                try { exchange.write(piece); } catch (e) { closeAnswer(answer); Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }]); throw e; }
+                fresh[p.index] = false;
+                if (p.end === "error") { ok = false; fin = "error"; break; }
+                if (p.end !== "") { ended += 1; inToks = p.prompt; outToks += p.tokens; fin = p.end; }
+            }
+            closeAnswer(answer);
+            Telemetry.finishInferenceSpan(span, ok && ended >= choices, name, inToks, outToks, fin, "", spanAdapter);
+            exchange.write(b"data: [DONE]\n\n");
+            return exchange.finish();
+        });
+    }
+    let whole: Vec<Piece> = [];
+    for (const c of range(0, choices)) { let p = noPiece(); p.index = c; whole.push(p); }
+    let ended: i64 = 0; let prompt: i64 = 0; let cached: i64 = 0; let written: i64 = 0;
+    while (ended < choices) {
+        const got = Task.receive(answer);
+        if (got === undefined) { break; }
+        const p = got.value;
+        if (p.end === "error") {
+            closeAnswer(answer);
+            Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }, { key: "error", value: p.text }]);
+            return Telemetry.attachTrace(failed(p), span);
+        }
+        let w = whole[p.index];
+        w.text += p.text; w.reasoning += p.reasoning; w.calls = w.calls.concat(p.calls);
+        w.logprobs = w.logprobs.concat(p.logprobs); w.end = p.end;
+        whole[p.index] = w;
+        if (p.end === "") { continue; }
+        ended += 1; prompt = p.prompt; cached = Math.maxI64(cached, p.cached); written += p.tokens;
+    }
+    closeAnswer(answer);
+    if (ended < choices) {
+        Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }, { key: "error", value: "ended early" }]);
+        return Telemetry.attachTrace(apiError(500, "The answer ended early."), span);
+    }
+    Telemetry.finishInferenceSpan(
+        span, true, name, prompt, written, whole.length > 0 ? whole[0].end : "", "", picked.adapter
+    );
+    let body = head;
+    body += utf8(chat ? `"chat.completion","choices":[` : `"text_completion","choices":[`);
+    for (const w of whole) {
+        if (w.index > 0) { body.push(44u); }
+        body += utf8(`{"index":${w.index},`);
+        if (chat) {
+            body += b"\"message\":{\"role\":\"assistant\",\"content\":";
+            if (w.calls.length > 0 && w.text.trim() === "") {
+                body += b"null";
+            } else {
+                Json.writeString(body, w.calls.length > 0 ? w.text.trimEnd() : w.text);
+            }
+            if (w.calls.length > 0) { body += b",\"tool_calls\":"; body += callsJson(w.calls, 0, 0); }
+            if (w.reasoning !== "") {
+                body += b",\"reasoning\":"; Json.writeString(body, w.reasoning);
+                body += b",\"reasoning_content\":"; Json.writeString(body, w.reasoning);
+            }
+            body += b"},";
+        } else {
+            body += b"\"text\":"; Json.writeString(body, w.text); body.push(44u);
+        }
+        body += b"\"logprobs\":"; body += logprobsJson(tok, w.logprobs, first.sampling.logprobs !== undefined, chat);
+        body += b",\"finish_reason\":";
+        Json.writeString(body, w.end);
+        body.push(125u);
+    }
+    body += b"],\"usage\":";
+    let usage = noPiece(); usage.prompt = prompt; usage.cached = cached; usage.tokens = written;
+    body += usageOf(usage);
+    body.push(125u);
+    return Telemetry.attachTrace(jsonAnswer(Http.STATUS_OK, body), span);
+}
+/** Extracts plain text from a string or a list of content blocks (`text` field). */
+function blockText(v: JsonValue): string {
+    if (v.kind === "string") { return v.text(); }
+    let out = "";
+    for (const part of v.list()) {
+        if (part.kind === "string") { out += part.text(); }
+        else { out += part.field("text").text(); }
+    }
+    return out;
+}
+/** A tool's result `c` (text, or parts of text and pictures in the form of either API) as a message. */
+function toolMessage(m: Model, c: JsonValue, shown: mut Vec<Picture>): Message throws string {
+    if (c.kind === "string") { return { role: "tool", content: c.text(), reasoning: "", calls: [] }; }
+    const content = OpenAi.toolContent(c);
+    return messageOf(m, { kind: "object", keys: ["role", "content"], values: [{ kind: "string", value: "tool" }, content] }, shown);
+}
+/** Converts an Anthropic Messages request `j` into a chat Job. */
+function anthropicJob(m: Model, context: i64, j: JsonValue, a0: Ask, n: i64): Job throws string {
+    let a = a0; let messages: Vec<Message> = []; let shown: Vec<Picture> = [];
+    const sysText = blockText(j.field("system"));
+    if (sysText !== "") { messages.push({ role: "system", content: sysText, reasoning: "", calls: [] }); }
+    for (const x of j.field("messages").list()) {
+        const role = x.field("role").text(); const c = x.field("content");
+        if (c.kind === "string") { messages.push({ role, content: c.text(), reasoning: "", calls: [] }); continue; }
+        let text = ""; let reasoning = ""; let calls: Vec<OpenAi.Call> = []; let parts: Vec<JsonValue> = [];
+        for (const part of c.list()) {
+            const kind = part.field("type").text();
+            if (kind === "text") { text += part.field("text").text(); }
+            else if (kind === "thinking") { reasoning += part.field("thinking").text(); }
+            else if (kind === "tool_use") {
+                const inp = part.field("input");
+                calls.push({
+                    id: part.field("id").text(), name: part.field("name").text(),
+                    arguments: inp.kind === "string" ? inp.text() : Json.stringify(inp)
+                });
+            } else if (kind === "tool_result") {
+                messages.push(toolMessage(m, part.field("content"), shown));
+            } else if (kind === "image" || (kind === "video" && part.field("source").kind === "object")) {
+                const src = part.field("source");
+                const url = src.field("type").text() === "base64"
+                    ? `data:${src.field("media_type").text()};base64,${src.field("data").text()}`
+                    : src.field("url").text();
+                const mediaKind = kind === "video" ? "video_url" : "image_url";
+                parts.push({
+                    kind: "object", keys: ["type", mediaKind],
+                    values: [{ kind: "string", value: mediaKind }, { kind: "string", value: url }]
+                });
+            } else if (kind === "video" || kind === "video_url" || kind === "image_url") {
+                parts.push(part);
+            }
+        }
+        if (parts.length > 0) {
+            if (text !== "") {
+                parts.push({ kind: "object", keys: ["type", "text"], values: [{ kind: "string", value: "text" }, { kind: "string", value: text }] });
+            }
+            let msg = messageOf(m, { kind: "object", keys: ["role", "content"], values: [{ kind: "string", value: role }, { kind: "array", items: parts }] }, shown);
+            msg.reasoning = reasoning; msg.calls = calls; messages.push(msg);
+        } else if (text !== "" || reasoning !== "" || calls.length > 0) {
+            messages.push({ role, content: text, reasoning, calls });
+        }
+    }
+    const choiceKind = j.field("tool_choice").field("type").text();
+    if (choiceKind !== "none") {
+        for (const t of j.field("tools").list()) {
+            if (t.field("type").text() === "function") { a.tools.push(t); continue; }
+            const fn: JsonValue = {
+                kind: "object", keys: ["name", "description", "parameters"],
+                values: [t.field("name"), t.field("description"), t.field("input_schema")]
+            };
+            a.tools.push({ kind: "object", keys: ["type", "function"], values: [{ kind: "string", value: "function" }, fn] });
+        }
+    }
+    a.must = mustCall(j, a.tools);
+    const th = j.field("thinking");
+    const thKind = th.field("type").text();
+    if (thKind === "disabled") { a.effort = "none"; }
+    else if (thKind === "enabled") {
+        const b = th.field("budget_tokens").integerOr(4096);
+        a.effort = b >= 8192 ? "high" : b >= 2048 ? "medium" : "low";
+    }
+    a.effort = effortOf(m, a.effort);
+    for (const s of j.field("stop_sequences").list()) { a.stops.push(s.text()); }
+    a.sampling = samplingOf(m, j, true, n);
+    return jobOf(m, context, messages, a, n, 1, shown);
+}
+function anthropicStop(end: string): string {
+    if (end === "tool_calls") { return "tool_use"; }
+    if (end === "length") { return "max_tokens"; }
+    return "end_turn";
+}
+function anthropicEvent(event: string, data: bytes): bytes {
+    let out = utf8(`event: ${event}\ndata: `); out += data; out += b"\n\n"; return out;
+}
+function anthropicResponseBody(id: string, name: string, w: Piece): bytes {
+    let body = utf8(`{"id":"${id}","type":"message","role":"assistant","model":`);
+    Json.writeString(body, name);
+    body += b",\"content\":[";
+    let blocks: i64 = 0;
+    if (w.reasoning !== "") {
+        body += b"{\"type\":\"thinking\",\"thinking\":"; Json.writeString(body, w.reasoning); body.push(125u); blocks += 1;
+    }
+    const text = w.calls.length > 0 ? w.text.trimEnd() : w.text;
+    if (text !== "" || (blocks === 0 && w.calls.length === 0)) {
+        if (blocks > 0) { body.push(44u); }
+        body += b"{\"type\":\"text\",\"text\":"; Json.writeString(body, text); body.push(125u); blocks += 1;
+    }
+    for (const c of w.calls) {
+        if (blocks > 0) { body.push(44u); }
+        body += b"{\"type\":\"tool_use\",\"id\":"; Json.writeString(body, c.id);
+        body += b",\"name\":"; Json.writeString(body, c.name);
+        body += b",\"input\":";
+        const parsed = Json.parse(c.arguments).maybe();
+        body += utf8(parsed !== undefined && parsed!.kind === "object" ? Json.stringify(parsed!) : "{}");
+        body.push(125u); blocks += 1;
+    }
+    body += b"],\"stop_reason\":"; Json.writeString(body, anthropicStop(w.end));
+    body += utf8(
+        `,"stop_sequence":null,"usage":{"input_tokens":${w.prompt},"cache_read_input_tokens":${w.cached},"output_tokens":${w.tokens}}}`
+    );
+    return body;
+}
+function anthropicStream(answer: Task.Channel<Piece>, id: string, name: string, corsOrigin: string, span: Telemetry.Span): Http.ReplyPlan {
+    return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+        try {
+            exchange.respond(Http.STATUS_OK, sseHeadersOf(corsOrigin, Option.some(span)), Http.UNKNOWN_LENGTH);
+            let start = utf8(`{"type":"message_start","message":{"id":"${id}","type":"message","role":"assistant","model":`);
+            Json.writeString(start, name);
+            start += b",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}";
+            exchange.write(anthropicEvent("message_start", start));
+        } catch (e) { closeAnswer(answer); Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }]); throw e; }
+        let open = ""; let idx: i64 = 0; let last = noPiece();
+        while (true) {
+            const got = Task.receive(answer);
+            if (got === undefined) { break; }
+            const p = got.value;
+            if (p.end === "error") {
+                let err = b"{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":";
+                Json.writeString(err, p.text); err += b"}}";
+                try { exchange.write(anthropicEvent("error", err)); } catch {}
+                break;
+            }
+            try {
+                if (p.reasoning !== "") {
+                    if (open !== "thinking") {
+                        if (open !== "") {
+                            exchange.write(anthropicEvent("content_block_stop", utf8(`{"type":"content_block_stop","index":${idx}}`)));
+                            idx += 1;
+                        }
+                        open = "thinking";
+                        exchange.write(anthropicEvent("content_block_start", utf8(`{"type":"content_block_start","index":${idx},"content_block":{"type":"thinking","thinking":""}}`)));
+                    }
+                    let d = utf8(`{"type":"content_block_delta","index":${idx},"delta":{"type":"thinking_delta","thinking":`);
+                    Json.writeString(d, p.reasoning); d += b"}}";
+                    exchange.write(anthropicEvent("content_block_delta", d));
+                }
+                if (p.text !== "") {
+                    if (open !== "text") {
+                        if (open !== "") {
+                            exchange.write(anthropicEvent("content_block_stop", utf8(`{"type":"content_block_stop","index":${idx}}`)));
+                            idx += 1;
+                        }
+                        open = "text";
+                        exchange.write(anthropicEvent("content_block_start", utf8(`{"type":"content_block_start","index":${idx},"content_block":{"type":"text","text":""}}`)));
+                    }
+                    let d = utf8(`{"type":"content_block_delta","index":${idx},"delta":{"type":"text_delta","text":`);
+                    Json.writeString(d, p.text); d += b"}}";
+                    exchange.write(anthropicEvent("content_block_delta", d));
+                }
+                if (p.end !== "") {
+                    if (open !== "") {
+                        exchange.write(anthropicEvent("content_block_stop", utf8(`{"type":"content_block_stop","index":${idx}}`)));
+                        idx += 1; open = "";
+                    }
+                    for (const c of p.calls) {
+                        let s = utf8(`{"type":"content_block_start","index":${idx},"content_block":{"type":"tool_use","id":`);
+                        Json.writeString(s, c.id); s += b",\"name\":"; Json.writeString(s, c.name); s += b",\"input\":{}}}";
+                        exchange.write(anthropicEvent("content_block_start", s));
+                        let d = utf8(`{"type":"content_block_delta","index":${idx},"delta":{"type":"input_json_delta","partial_json":`);
+                        Json.writeString(d, c.arguments); d += b"}}";
+                        exchange.write(anthropicEvent("content_block_delta", d));
+                        exchange.write(anthropicEvent("content_block_stop", utf8(`{"type":"content_block_stop","index":${idx}}`)));
+                        idx += 1;
+                    }
+                    last = p; break;
+                }
+            } catch (e) { closeAnswer(answer); throw e; }
+        }
+        closeAnswer(answer);
+        Telemetry.finishInferenceSpan(span, last.end !== "" && last.end !== "error", name, last.prompt, last.tokens, last.end);
+        let md = b"{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":";
+        Json.writeString(md, anthropicStop(last.end));
+        md += utf8(`,"stop_sequence":null},"usage":{"input_tokens":${last.prompt},"cache_read_input_tokens":${last.cached},"output_tokens":${last.tokens}}}`);
+        exchange.write(anthropicEvent("message_delta", md));
+        exchange.write(anthropicEvent("message_stop", b"{\"type\":\"message_stop\"}"));
+        return exchange.finish();
+    });
+}
+/** POST /v1/messages and POST /v1/messages/count_tokens (Anthropic Messages API). */
+function messagesAnswer(
+    menu: Menu, jobs: Task.Queue<Job>, wake: Task.Channel<i64>, count: Ref<i64>, waiting: Ref<Vec<i64>>,
+    request: Http.Request, countOnly: bool, corsOrigin: string
+): Http.ReplyPlan {
+    const span = Telemetry.startSpan(request.headers, countOnly ? "POST /v1/messages/count_tokens" : "POST /v1/messages");
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const j = parsed!; const asked = j.field("model").text();
+    const picked = pickChat(menu, asked, j.field("adapter").text().trim());
+    if (picked.at < 0) { Telemetry.finishSpan(span, false, [{ key: "model", value: asked }]); return Telemetry.attachTrace(unserved("chat", asked), span); }
+    const at = picked.at; const selected = menu.chats[at];
+    const m = selected.model; const name = selected.name.split(",")[0];
+    let a = ask(); a.adapter = picked.adapter;
+    const n = nextCount(count);
+    let made: Option<Job> = undefined;
+    try { a.limit = limitOf(j, ["max_tokens"], 4096); made = anthropicJob(m, selected.context, j, a, n); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    let first = made!;
+    if (countOnly) {
+        Telemetry.finishSpan(span, true, [{ key: "gen_ai.request.model", value: name }, { key: "gen_ai.usage.input_tokens", value: `${first.chat.tokens.length}` }]);
+        return Telemetry.attachTrace(jsonAnswer(Http.STATUS_OK, utf8(`{"input_tokens":${first.chat.tokens.length}}`)), span);
+    }
+    const refused = queueBusy(selected, waiting, at, first.chat.tokens.length, name);
+    if (refused !== undefined) { Telemetry.finishSpan(span, false, [{ key: "http.status_code", value: "429" }]); return Telemetry.attachTrace(refused!, span); }
+    first.caller = callerOf(request); first.client = request.client ?? -1; first.at = at; first.index = 0;
+    const answer = first.answer; jobs.push(first); Task.trySend(wake, 0);
+    const id = `msg_${RUN}${n}`;
+    if (j.field("stream").boolean()) { return anthropicStream(answer, id, name, corsOrigin, span); }
+    let w = noPiece();
+    while (true) {
+        const got = Task.receive(answer);
+        if (got === undefined) { break; }
+        const p = got.value;
+        if (p.end === "error") { closeAnswer(answer); Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }, { key: "error", value: p.text }]); return Telemetry.attachTrace(failed(p), span); }
+        w.text += p.text; w.reasoning += p.reasoning; w.calls = w.calls.concat(p.calls); w.end = p.end;
+        if (p.end !== "") { w.prompt = p.prompt; w.cached = p.cached; w.tokens = p.tokens; break; }
+    }
+    closeAnswer(answer);
+    if (w.end === "") { Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }]); return Telemetry.attachTrace(apiError(500, "The answer ended early."), span); }
+    Telemetry.finishInferenceSpan(span, true, name, w.prompt, w.tokens, w.end);
+    return Telemetry.attachTrace(jsonAnswer(Http.STATUS_OK, anthropicResponseBody(id, name, w)), span);
+}
+/** Converts an OpenAI Responses API request `j` into a chat Job. */
+function responsesJob(m: Model, context: i64, j: JsonValue, a0: Ask, n: i64): Job throws string {
+    let a = a0; let messages: Vec<Message> = []; let shown: Vec<Picture> = [];
+    const inst = j.field("instructions").text();
+    if (inst !== "") { messages.push({ role: "system", content: inst, reasoning: "", calls: [] }); }
+    const inp = j.field("input");
+    if (inp.kind === "string") {
+        messages.push({ role: "user", content: inp.text(), reasoning: "", calls: [] });
+    } else if (inp.kind === "array") {
+        for (const x of inp.list()) {
+            const kind = x.field("type").text();
+            if (kind === "function_call") {
+                messages.push({
+                    role: "assistant", content: "", reasoning: "",
+                    calls: [{ id: x.field("call_id").text(), name: x.field("name").text(), arguments: x.field("arguments").text() }]
+                });
+            } else if (kind === "function_call_output") {
+                messages.push(toolMessage(m, x.field("output"), shown));
+            } else {
+                const role = x.field("role").text();
+                const c = x.field("content");
+                if (c.kind === "array") {
+                    messages.push(messageOf(m, {
+                        kind: "object", keys: ["role", "content"],
+                        values: [{ kind: "string", value: role === "" ? "user" : role }, c]
+                    }, shown));
+                } else {
+                    messages.push({ role: role === "" ? "user" : role, content: blockText(c), reasoning: "", calls: [] });
+                }
+            }
+        }
+    } else {
+        throw "input must be a string or an array of input items.";
+    }
+    for (const t of j.field("tools").list()) {
+        if (t.field("function").kind === "object") { a.tools.push(t); continue; }
+        if (t.field("type").text() === "function") {
+            const fn: JsonValue = {
+                kind: "object", keys: ["name", "description", "parameters"],
+                values: [t.field("name"), t.field("description"), t.field("parameters")]
+            };
+            a.tools.push({ kind: "object", keys: ["type", "function"], values: [{ kind: "string", value: "function" }, fn] });
+        }
+    }
+    a.must = mustCall(j, a.tools);
+    a.effort = effortOf(m, j.field("reasoning").field("effort").text());
+    let s = samplingOf(m, j, true, n);
+    const fmt = j.field("text").field("format");
+    const fk = fmt.field("type").text();
+    if (fk === "json_object") { s.grammar = Grammar.anyObject(); }
+    else if (fk === "json_schema") {
+        const sc = fmt.field("schema");
+        try { s.grammar = Grammar.fromSchema(sc.kind === "null" ? Json.parse("{}")! : sc); }
+        catch (e) { throw `text.format: ${e}`; }
+    }
+    a.sampling = s;
+    return jobOf(m, context, messages, a, n, 1, shown);
+}
+/** The status of a response that ended as END: one that its limit cut is incomplete, one without an end failed. */
+function responseStatus(end: string): string {
+    return end === "length" || end === "deadline" ? "incomplete" : end === "" || end === "error" ? "failed" : "completed";
+}
+/** The whole answer W as a response object; WHY: what failed. */
+function responsesBody(id: string, n: i64, name: string, created: i64, w: Piece, why: string = ""): bytes {
+    const status = responseStatus(w.end);
+    const text = w.calls.length > 0 ? w.text.trimEnd() : w.text;
+    let body = utf8(`{"id":"${id}","object":"response","created_at":${created},"status":"${status}","model":`);
+    Json.writeString(body, name);
+    if (status === "incomplete") { body += b",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}"; }
+    if (status === "failed") {
+        body += b",\"error\":{\"code\":\"server_error\",\"message\":"; Json.writeString(body, why === "" ? "The answer ended early." : why); body.push(125u);
+    }
+    body += b",\"output\":[";
+    let items: i64 = 0;
+    if (w.reasoning !== "") {
+        body += utf8(`{"type":"reasoning","id":"rs_${RUN}${n}","summary":[{"type":"summary_text","text":`);
+        Json.writeString(body, w.reasoning); body += b"}]}"; items += 1;
+    }
+    if (text !== "" || w.calls.length === 0) {
+        if (items > 0) { body.push(44u); }
+        body += utf8(`{"type":"message","id":"msg_${RUN}${n}","status":"${status === "completed" ? "completed" : "incomplete"}","role":"assistant","content":[{"type":"output_text","text":`);
+        Json.writeString(body, text); body += b",\"annotations\":[]}]}"; items += 1;
+    }
+    for (const k of range(0, w.calls.length)) {
+        if (items > 0) { body.push(44u); }
+        const c = w.calls[k];
+        body += utf8(`{"type":"function_call","id":"fc_${RUN}${n}_${k}","call_id":`); Json.writeString(body, c.id);
+        body += b",\"name\":"; Json.writeString(body, c.name);
+        body += b",\"arguments\":"; Json.writeString(body, c.arguments);
+        body += b",\"status\":\"completed\"}"; items += 1;
+    }
+    body += b"],\"output_text\":"; Json.writeString(body, text);
+    body += utf8(
+        `,"usage":{"input_tokens":${w.prompt},"input_tokens_details":{"cached_tokens":${w.cached}},"output_tokens":${w.tokens},"total_tokens":${w.prompt + w.tokens}}}`
+    );
+    return body;
+}
+/** POST /v1/responses (OpenAI Responses API). */
+function responsesAnswer(
+    menu: Menu, jobs: Task.Queue<Job>, wake: Task.Channel<i64>, count: Ref<i64>, waiting: Ref<Vec<i64>>,
+    request: Http.Request, corsOrigin: string
+): Http.ReplyPlan {
+    const span = Telemetry.startSpan(request.headers, "POST /v1/responses");
+    let parsed: Option<JsonValue> = undefined;
+    try { parsed = bodyOf(request); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    const j = parsed!; const asked = j.field("model").text();
+    const picked = pickChat(menu, asked, j.field("adapter").text().trim());
+    if (picked.at < 0) { Telemetry.finishSpan(span, false, [{ key: "model", value: asked }]); return Telemetry.attachTrace(unserved("chat", asked), span); }
+    const at = picked.at; const selected = menu.chats[at];
+    const m = selected.model; const name = selected.name.split(",")[0];
+    let a = ask(); a.adapter = picked.adapter;
+    const n = nextCount(count); const created = sys.time() / 1000; const id = `resp_${RUN}${n}`;
+    let made: Option<Job> = undefined;
+    try { a.limit = limitOf(j, ["max_output_tokens", "max_tokens"], 0); made = responsesJob(m, selected.context, j, a, n); } catch (e) { Telemetry.finishSpan(span, false, [{ key: "error", value: e }]); return Telemetry.attachTrace(apiError(400, e), span); }
+    let first = made!;
+    const refused = queueBusy(selected, waiting, at, first.chat.tokens.length, name);
+    if (refused !== undefined) { Telemetry.finishSpan(span, false, [{ key: "http.status_code", value: "429" }]); return Telemetry.attachTrace(refused!, span); }
+    first.caller = callerOf(request); first.client = request.client ?? -1; first.at = at; first.index = 0;
+    const answer = first.answer; jobs.push(first); Task.trySend(wake, 0);
+    if (j.field("stream").boolean()) {
+        return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+            try {
+                exchange.respond(Http.STATUS_OK, sseHeadersOf(corsOrigin, Option.some(span)), Http.UNKNOWN_LENGTH);
+                let init = utf8(`{"type":"response.created","response":{"id":"${id}","object":"response","created_at":${created},"status":"in_progress","model":`);
+                Json.writeString(init, name); init += b",\"output\":[]}}";
+                exchange.write(anthropicEvent("response.created", init));
+            } catch (e) { closeAnswer(answer); Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }]); throw e; }
+            let w = noPiece(); let why = "";
+            while (true) {
+                const got = Task.receive(answer);
+                if (got === undefined) { break; }
+                const p = got.value;
+                if (p.end === "error") { w.end = "error"; why = p.text; break; }
+                w.text += p.text; w.reasoning += p.reasoning; w.calls = w.calls.concat(p.calls); w.end = p.end;
+                try {
+                    if (p.reasoning !== "") {
+                        let d = b"{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":";
+                        Json.writeString(d, p.reasoning); d.push(125u);
+                        exchange.write(anthropicEvent("response.reasoning_summary_text.delta", d));
+                    }
+                    if (p.text !== "") {
+                        let d = b"{\"type\":\"response.output_text.delta\",\"delta\":";
+                        Json.writeString(d, p.text); d.push(125u);
+                        exchange.write(anthropicEvent("response.output_text.delta", d));
+                    }
+                } catch (e) { closeAnswer(answer); Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }]); throw e; }
+                if (p.end !== "") { w.prompt = p.prompt; w.cached = p.cached; w.tokens = p.tokens; break; }
+            }
+            closeAnswer(answer);
+            Telemetry.finishInferenceSpan(span, w.end !== "" && w.end !== "error", name, w.prompt, w.tokens, w.end);
+            const event = `response.${responseStatus(w.end)}`;
+            let done = utf8(`{"type":"${event}","response":`);
+            done += responsesBody(id, n, name, created, w, why); done.push(125u);
+            exchange.write(anthropicEvent(event, done));
+            return exchange.finish();
+        });
+    }
+    let w = noPiece();
+    while (true) {
+        const got = Task.receive(answer);
+        if (got === undefined) { break; }
+        const p = got.value;
+        if (p.end === "error") { closeAnswer(answer); Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }, { key: "error", value: p.text }]); return Telemetry.attachTrace(failed(p), span); }
+        w.text += p.text; w.reasoning += p.reasoning; w.calls = w.calls.concat(p.calls); w.end = p.end;
+        if (p.end !== "") { w.prompt = p.prompt; w.cached = p.cached; w.tokens = p.tokens; break; }
+    }
+    closeAnswer(answer);
+    if (w.end === "") { Telemetry.finishSpan(span, false, [{ key: "gen_ai.request.model", value: name }]); return Telemetry.attachTrace(apiError(500, "The answer ended early."), span); }
+    Telemetry.finishInferenceSpan(span, true, name, w.prompt, w.tokens, w.end);
+    return Telemetry.attachTrace(jsonAnswer(Http.STATUS_OK, responsesBody(id, n, name, created, w)), span);
+}
+/** The log probabilities of a choice's tokens: null when not asked; for a chat {"content": [{"token", "logprob",
+ * "bytes", "top_logprobs"}]}, for a completion {"tokens", "token_logprobs", "top_logprobs" (token to logprob),
+ * "text_offset"}. */
+function logprobsJson(tok: Tokenizer, ls: Vec<Logprob>, asked: bool, chat: bool): bytes {
+    if (!asked) { return b"null"; }
+    let out = b"";
+    if (chat) {
+        out += b"{\"content\":[";
+        for (const i of range(0, ls.length)) {
+            if (i > 0) { out.push(44u); }
+            out += tokenJson(tok, ls[i].token, ls[i].logprob);
+            out += b",\"top_logprobs\":[";
+            for (const k of range(0, ls[i].top.length)) {
+                if (k > 0) { out.push(44u); }
+                out += tokenJson(tok, ls[i].top[k], ls[i].tops[k]); out.push(125u);
+            }
+            out += b"]}";
+        }
+        out += b"]}";
+        return out;
+    }
+    let tokens = b"["; let values = b"["; let tops = b"["; let offsets = b"["; let offset: i64 = 0;
+    for (const i of range(0, ls.length)) {
+        if (i > 0) { tokens.push(44u); values.push(44u); tops.push(44u); offsets.push(44u); }
+        const text = string(tok.bytesOf(ls[i].token));
+        Json.writeString(tokens, text);
+        values += utf8(jsonNullable(ls[i].logprob));
+        tops.push(123u);
+        for (const k of range(0, ls[i].top.length)) {
+            if (k > 0) { tops.push(44u); }
+            Json.writeString(tops, string(tok.bytesOf(ls[i].top[k])));
+            tops += utf8(`:${jsonNullable(ls[i].tops[k])}`);
+        }
+        tops.push(125u);
+        offsets += utf8(`${offset}`); offset += text.byteLength;
+    }
+    out += b"{\"tokens\":"; out += tokens; out += b"],\"token_logprobs\":"; out += values;
+    out += b"],\"top_logprobs\":"; out += tops; out += b"],\"text_offset\":"; out += offsets; out += b"]}";
+    return out;
+}
+/** {"token", "logprob", "bytes" of a token, without the closing brace. */
+function tokenJson(tok: Tokenizer, id: i64, logprob: f64): bytes {
+    const raw = tok.bytesOf(id);
+    let out = b"{\"token\":";
+    Json.writeString(out, string(raw));
+    out += utf8(`,"logprob":${jsonNullable(logprob)},"bytes":[`);
+    for (const k of range(0, raw.length)) { if (k > 0) { out.push(44u); } out += utf8(`${raw[k]}`); }
+    out.push(93u);
+    return out;
+}
+/** No more pieces: what is queued is dropped, and the serving loop stops the request at its next piece. */
+function closeAnswer(answer: Task.Channel<Piece>): void {
+    Task.close(answer);
+    while (Task.receive(answer) !== undefined) {}
+}
+/** A server-sent event of a streamed answer: its choice's delta (a chat's first names the role; a completion's is its
+ * text) and log probabilities, and in the last why it ended and the usage; an error as {"error": {"message": ...}}. */
+function eventOf(tok: Tokenizer, head: bytes, p: Piece, first: bool, chat: bool): bytes {
+    let out = b"data: ";
+    if (p.end === "error") {
+        out += b"{\"error\":{\"message\":";
+        Json.writeString(out, p.text);
+        out += b"}}\n\n";
+        return out;
+    }
+    out += head;
+    out += utf8(chat ? `"chat.completion.chunk","choices":[{` : `"text_completion","choices":[{`);
+    out += utf8(`"index":${p.index},`);
+    if (chat) {
+        out += b"\"delta\":{";
+        let fields: i64 = 0;
+        if (first) { out += b"\"role\":\"assistant\""; fields += 1; }
+        if (p.reasoning !== "") {
+            if (fields > 0) { out.push(44u); }
+            out += b"\"reasoning\":";
+            Json.writeString(out, p.reasoning);
+            out += b",\"reasoning_content\":";
+            Json.writeString(out, p.reasoning);
+            fields += 1;
+        }
+        if (p.text !== "") {
+            if (fields > 0) { out.push(44u); }
+            out += b"\"content\":";
+            Json.writeString(out, p.text);
+            fields += 1;
+        }
+        if (p.opened.length > 0 || p.calls.length > 0) {
+            if (fields > 0) { out.push(44u); }
+            out += b"\"tool_calls\":";
+            out += p.calls.length > 0 ? callsJson(p.calls, 0, p.named) : callsJson(p.opened, p.openedAt, 0);
+        }
+        out += b"},";
+    } else {
+        out += b"\"text\":"; Json.writeString(out, p.text); out.push(44u);
+    }
+    if (p.logprobs.length > 0) {
+        out += b"\"logprobs\":";
+        out += logprobsJson(tok, p.logprobs, true, chat);
+        out.push(44u);
+    }
+    out += b"\"finish_reason\":";
+    if (p.end === "") { out += b"null}]}\n\n"; return out; }
+    Json.writeString(out, p.end); out += b"}],\"usage\":"; out += usageOf(p); out += b"}\n\n";
+    return out;
+}
+/** Tool calls as the OpenAI API writes them: [{"index", "id", "type": "function", "function": {"name", "arguments"}}],
+ * the first of index FROM. A stream sent the names of those below NAMED already: they give their arguments only. */
+function callsJson(calls: Vec<OpenAi.Call>, from: i64, named: i64): bytes {
+    let out = b"[";
+    for (const k of range(0, calls.length)) {
+        if (k > 0) { out.push(44u); }
+        if (from + k < named) {
+            out += utf8(`{"index":${from + k},"function":{"arguments":`); Json.writeString(out, calls[k].arguments); out += b"}}";
+            continue;
+        }
+        out += utf8(`{"index":${from + k},"id":`);
+        Json.writeString(out, calls[k].id);
+        out += b",\"type\":\"function\",\"function\":{\"name\":";
+        Json.writeString(out, calls[k].name);
+        out += b",\"arguments\":";
+        Json.writeString(out, calls[k].arguments);
+        out += b"}}";
+    }
+    out.push(93u);
+    return out;
+}
+function usageOf(p: Piece): bytes {
+    return utf8(
+        `{"prompt_tokens":${p.prompt},"completion_tokens":${p.tokens},"total_tokens":${p.prompt + p.tokens},"prompt_tokens_details":{"cached_tokens":${p.cached}}}`
+    );
+}
+export function jsonAnswer(status: i64, body: bytes): Http.ReplyPlan {
+    return Http.json(status, body).plan();
+}
+/** The answer to a request that failed with piece `p`: 500, or 503 with Retry-After where the server had no room for
+ * it now (failedStatus). */
+function failed(p: Piece): Http.ReplyPlan {
+    const status = failedStatus(p);
+    Telemetry.recordHttpError(status);
+    let r = Http.json(status, utf8(OpenAi.errorBody("", status, p.text)));
+    if (status === 503) { r.headers.push({ name: "retry-after", value: "30" }); }
+    return r.plan();
+}
+export function apiError(status: i64, message: string): Http.ReplyPlan {
+    Telemetry.recordHttpError(status);
+    return jsonAnswer(status, utf8(OpenAi.errorBody("", status, message)));
+}
+/** Whether `request` gives API key `key` as a bearer token or `x-api-key`, compared in constant time. */
+function keyed(request: Http.Request, key: string, allowQuery: bool = false): bool {
+    const given = Http.header(request.headers, "authorization") ?? "";
+    if (equal(utf8(given), utf8(`Bearer ${key}`))) { return true; }
+    const xkey = Http.header(request.headers, "x-api-key") ?? "";
+    if (equal(utf8(xkey), utf8(key))) { return true; }
+    if (allowQuery) {
+        const params = Http.query(request).maybe();
+        if (params !== undefined) {
+            for (const i of range(0, params!.names.length)) {
+                if (params!.names[i] === "api_key" && equal(utf8(params!.values[i]), utf8(key))) { return true; }
+            }
+        }
+    }
+    return false;
+}
+/** The place in `names` of the model a request asks for: the first when it names none. A model may be served under
+ * several names, parted by commas ("qwen3.8-27b,q38-pinv": a new name beside the one its clients still ask), and a name may carry its
+ * provider ("gizstack/q27-4"); "default" is the first too, the name `vok llm connect` writes for a client that names
+ * none (Claude Code refused every request with a 404 for it, 2026-12-09); -1 when the server serves no such model. */
+export function chosen(names: Vec<string>, asked: string): i64 {
+    if (names.length === 0) { return -1; }
+    if (asked === "" || asked === "default") { return 0; }
+    const parts = asked.split("/"); const last = parts[parts.length - 1];
+    let found = -1;
+    for (const [at, name] of names.entries()) {
+        const each = name.split(",");
+        if (each.includes(asked)) { return at; }
+        if (found < 0 && each.includes(last)) { found = at; }
+    }
+    return found;
+}
+
+// ---- Replicas --------------------------------------------------------------------------------------------------
+/** Servers of the same models, one on each GPU (`vok ai serve --gpus`), behind one address: a request goes to one
+ * replica and its answer passes on as it comes. A conversation goes back to the replica that had it, whose engine
+ * keeps its keys and values and reads only the new messages, while that one holds at most SPREAD requests more than
+ * the least busy; else, and for a request of no conversation, the least busy takes it. `held` counts each replica's
+ * requests in flight, `had` each conversation's replica. */
+export type Replicas = { origins: Vec<Http.Origin>; pool: Http.Pool; held: Ref<Vec<i64>>; had: Ref<Map<string, i64>>; };
+/** The requests a conversation's replica may hold past the least busy before the conversation moves. */
+const SPREAD: i64 = 4;
+/** The conversations a router remembers: past it, it forgets them all and learns them again. */
+const REMEMBERED: i64 = 65536;
+/** The replicas at `origins`. */
+export function replicas(origins: Vec<Http.Origin>): Replicas {
+    return {
+        origins: origins, pool: Http.pool({ perOrigin: Http.POOL_PER_ORIGIN, total: 0, idleMs: 60000, h2: false }),
+        held: Memory.create<Vec<i64>>(new Array(origins.length).fill(0)), had: Memory.create(new Map<string, i64>())
+    };
+}
+/** The conversation of a chat or a completion: what names its model and its first two messages, or its prompt's first
+ * 256 bytes (their SHA-256: kept as they are, 65,536 conversations that start with a picture were as many pictures
+ * in the router's memory); "" for any other request. */
+function conversation(request: Http.Request): string {
+    const path = Http.pathOf(request);
+    if (request.method !== "POST" || (
+        path !== "/v1/chat/completions" && path !== "/v1/completions" && path !== "/v1/messages" && path !== "/v1/responses"
+    )) { return ""; }
+    const session = callerOf(request);
+    if (session !== "" && Http.header(request.headers, "x-request-id") !== session) {
+        return hexEncode(sha256(utf8(`session:${session}`)));
+    }
+    let j: JsonValue = { kind: "null" };
+    try { j = Json.parse(string(request.body)).mapErr(e => e.message); } catch { return ""; }
+    let out = `${j.field("model").text()}\n`;
+    const messages = j.field("messages").list();
+    for (const i of range(0, Math.minI64(2, messages.length))) { out += Json.stringify(messages[i]); }
+    if (messages.length === 0) {
+        const inp = j.field("input");
+        const p = inp.kind === "string" ? inp.text() : inp.kind === "array" ? Json.stringify(inp) : j.field("prompt").text();
+        out += p.byteSlice(0, Math.minI64(256, p.byteLength));
+    }
+    return hexEncode(sha256(utf8(out)));
+}
+/** The replica that takes `request`, counted as holding it. */
+function placed(r: Replicas, request: Http.Request): i64 {
+    const key = conversation(request);
+    let at: i64 = 0;
+    Memory.update(r.held, (held: mut Vec<i64>): bool => {
+        for (const i of range(1, held.length)) { if (held[i] < held[at]) { at = i; } }
+        if (key !== "") {
+            const had = Memory.load(r.had).get(key);
+            if (had !== undefined && held[had] <= held[at] + SPREAD) { at = had; }
+        }
+        held[at] += 1;
+        return true;
+    });
+    if (key !== "") {
+        Memory.update(r.had, (had: mut Map<string, i64>): bool => {
+            if (had.size >= REMEMBERED) { had.clear(); }
+            had.set(key, at); return true;
+        });
+    }
+    return at;
+}
+/** The answer of `request` from a replica, passed on as it comes; 502 when the replica cannot be reached. GET /metrics
+ * gives every replica's lines, each sample with its `replica`. */
+export function relayed(r: Replicas, request: Http.Request): Http.ReplyPlan {
+    if (request.method === "GET" && Http.pathOf(request) === "/metrics") {
+        let scrapes: Vec<{ replica: i64; text: string; }> = [];
+        for (const i of range(0, r.origins.length)) {
+            try {
+                const reply = r.pool.fetch(r.origins[i], Http.proxied(request));
+                if (reply.status === 401 || reply.status === 403) { return reply.plan(); }
+                if (reply.status === 200) { scrapes.push({ replica: i, text: string(reply.body) }); }
+            } catch { continue; }
+        }
+        return { kind: "buffered", response: Telemetry.prometheusResponse(Telemetry.mergeReplicaMetrics(scrapes)) };
+    }
+    const at = placed(r, request);
+    const held = r.held; const pool = r.pool; const origin = r.origins[at];
+    return Http.progressive((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+        let opened: Option<Http.Incoming> = undefined;
+        try { opened = pool.open(origin, Http.proxied(request)); }
+        catch (e) { return exchange.send(Http.text(Http.STATUS_BAD_GATEWAY, `replica ${at}: ${e.message}`)); }
+        const incoming = opened!;
+        return Http.passOn(incoming, Http.returnedHeaders(incoming.headers), exchange);
+    }, Option.some((): void => { Memory.update(held, (h: mut Vec<i64>): bool => { h[at] -= 1; return true; }); }));
+}

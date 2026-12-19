@@ -1,0 +1,670 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The stored executor: the build of a query's nodes and their budgets.
+import {minI64} from "vok/math";
+import {Engine, Tx, indexKeyCredit, StorageContext} from "../../core/engine.vok";
+import {DbError, dbError, ioError} from "@vok/model/error";
+import {ColumnEq} from "../../core/table.vok";
+import {asInt} from "@vok/model/sql/types/types";
+import {evalRow, colX, node, preparedRowContext, foldedAll, sameX} from "./vm.vok";
+import {
+    Rel,
+    rel,
+    out,
+    SCAN,
+    LOOKUP,
+    RANGE,
+    APPLY,
+    CHANGES,
+    PROJECT,
+    FILTER,
+    LIMIT,
+    VALUES,
+    WORK,
+    PRIMARY_PREFIX,
+    types,
+    SORT,
+    AGG,
+    JOIN,
+    ASOF,
+    WINDOW,
+    SERIES,
+    FILES,
+    SETOP,
+    RECURSE,
+    UNION_ALL,
+    INNER,
+    FULL,
+    filter,
+    Win
+} from "./plan.vok";
+import {
+    FiniteInput,
+    finiteInput,
+    finishFiniteInput,
+    attachFiniteInputBudget,
+    diskAsofInputPlan,
+    diskPhysicalAdmission,
+    diskWindowInputPlan,
+    castWindowKeys,
+    runningWindow,
+    lagWindow,
+    rankingValue,
+    emptyDiskIo,
+    finiteInputAbove
+} from "./finite.vok";
+import {lookupKeys, rangeBounds, prefixBounds, columnEqs, TOP_KEYS} from "./scan.vok";
+import {
+    Env,
+    ExecutionBudgetUse,
+    ExecutionAllocation,
+    batchOfValues,
+    chargedBatch,
+    chargedValue,
+    partitionExecutionBudget
+} from "./execenv.vok";
+import * as Memory from "vok/memory";
+import {tableProbe, mirrored, indexOrdered} from "./optimize.vok";
+import {ResourceContext, tempPagesMemoryCredit, pageCacheMetadataCredit, pageCacheReadCredit} from "@vok/storage/disk";
+import * as Physical from "./exec.vok";
+import {hashGroupBytes, hashRowBytes, setGroups, hashJoinRowBytes, hashJoinable, residentRowBytes} from "./groups.vok";
+import {aggregateNeed, joinNeed, markColumns, unaryNeed} from "./pipeline.vok";
+import {
+    STORED_INPUT,
+    STORED_SORT,
+    STORED_WINDOW,
+    STORED_RUNNING,
+    STORED_APPEND,
+    STORED_ASOF,
+    STORED_HASH,
+    STORED_RESIDENT,
+    OPTIMISTIC_HASH,
+    indexCursorBytes,
+    indexRowBytes,
+    STORED_APPLY,
+    STORED_PARTITION,
+    STORED_RECURSE,
+    STORED_HASHJOIN,
+    STORED_GRAPH_DEPTH,
+    STORED_NODE_BYTES,
+    fileWave,
+    STORED_ACQUISITION_PROFILE,
+    StoredQuery,
+    StoredDelivery,
+    requireStoredClose,
+    ownFamily,
+    storedShape,
+    storedLayout,
+    StoredRequests,
+    readsOnlyConstants,
+    neededColumns,
+    probeRowOnly,
+    buildColumns,
+    estimatedBytes,
+    residentBytes,
+    selfBoundedGroups,
+    joinsBounded,
+    constantCount,
+    hashPasses,
+    listedKeys
+} from "./stored.vok";
+
+/** The phases of the families below TOP (StoredQuery.phases). */
+export function StoredQuery.phasesOf(
+    self: StoredQuery, top: i64, planned: StoredRequests
+): Vec<Vec<ExecutionBudgetUse>> throws DbError {
+    let live: Vec<i64> = [];
+    for (const request of planned.requests) { live.push(0); }
+    let phases: Vec<Vec<ExecutionBudgetUse>> = [];
+    self.phases(top, planned.families, planned.admissions, live, phases);
+    return phases;
+}
+/** Gives each node from FROM on its family's budget of ALLOCATION. */
+export function StoredQuery.assign(
+    self: mut StoredQuery, env: Env, from: i64, planned: StoredRequests, allocation: ExecutionAllocation
+): bool throws DbError {
+    const ctx = env.ctx;
+    for (const at of range(from, self.nodes.length)) {
+        const family = planned.families[at];
+        let budget = allocation.budgets[family];
+        if (self.nodes[at].kind === STORED_INPUT) {
+            budget.stateBytes += self.state[at].inputs[0].capturedBytes;
+            let input = self.state[at].inputs[0];
+            attachFiniteInputBudget(input, budget);
+            self.state[at].inputs[0] = input;
+            self.state[at].fresh = [input];
+        }
+        self.nodes[at].budget = budget;
+        if (!ownFamily(self.nodes[at].kind) || self.nodes[at].kind === STORED_SORT) {
+            diskPhysicalAdmission(
+                env, ctx, self.nodes[at].plan, storedShape(self.nodes[at].kind), budget, storedLayout(budget, false)
+            );
+        }
+    }
+    return true;
+}
+export function StoredQuery.allocate(
+    self: mut StoredQuery, env: Env, tx: Tx, storage: mut StorageContext
+): bool throws DbError {
+    let context = self.issuer.context(storage);
+    let total = self.budget;
+    total.stateBytes += total.outputBytes;
+    const fixed: i64 = 128;
+    const planned = self.requests(env, tx, 0, self.budget);
+    const phases = self.phasesOf(self.root, planned);
+    const metadata = 128 + self.nodes.length * STORED_NODE_BYTES + self.planBytes * 8 + planned.captured;
+    let cacheCredit = pageCacheMetadataCredit(1).mapErr(ioError);
+    if (planned.cachePage > 0) {
+        const read = pageCacheReadCredit(planned.cachePage, planned.cachePath).mapErr(ioError);
+        if (read > (total.stateBytes - cacheCredit) / 2) {
+            throw dbError({ kind: "limit" }, "stored cache exceeds total query credit");
+        }
+        cacheCredit += 2 * read;
+    }
+    self.cacheLimit = cacheCredit;
+    if (metadata > total.stateBytes - fixed || cacheCredit > total.stateBytes - fixed - metadata) {
+        throw dbError({ kind: "limit" }, "stored graph/cache metadata exceeds total credit");
+    }
+    let arenas: i64 = 0;
+    for (const phase of phases) {
+        let copies: i64 = 0;
+        for (const use of phase) { copies += use.copies; }
+        if (copies > arenas) { arenas = copies; }
+    }
+    const temporary = tempPagesMemoryCredit(storedLayout(self.budget, false).pageBytes, arenas * 2).mapErr(ioError);
+    const overhead = fixed + metadata + cacheCredit + self.budget.outputBytes + temporary;
+    const usage = ({ kind: "scoped", scope: self.issuer.scope } satisfies ResourceContext).fenceUsage(self.issuer.fence)
+        .mapErr(ioError);
+    if (usage.memory < self.factoryBytes || usage.memory - self.factoryBytes > total.stateBytes - overhead) {
+        throw dbError({ kind: "limit" }, "prepared statement overlap exceeds graph credit");
+    }
+    const allocation = partitionExecutionBudget(
+        total, planned.requests, phases, overhead + usage.memory - self.factoryBytes
+    );
+    self.assign(env, 0, planned, allocation);
+    context.resize(self.lease!, metadata, 0).mapErr(ioError);
+    return true;
+}
+
+function StoredQuery.factoryCredit(self: mut StoredQuery, extra: i64): bool throws DbError {
+    if (extra < 0 || extra > self.budget.stateBytes - self.factoryBytes) {
+        throw dbError({ kind: "limit" }, "stored construction metadata exceeds graph credit");
+    }
+    let context: ResourceContext = { kind: "fenced", scope: self.issuer.scope, fence: self.issuer.fence };
+    requireStoredClose(context.resize(self.lease!, self.factoryBytes + extra, 0).mapErr(ioError));
+    self.factoryBytes += extra;
+    return true;
+}
+export function StoredQuery.node(
+    self: mut StoredQuery, kind: i64, plan: Rel, kids: Vec<i64>, asof: bool, keyPrefix: i64
+): i64 throws DbError {
+    // The graph's memory is its byte credit: a count of nodes besides it refused a report's plan of 70 small nodes.
+    self.factoryCredit(STORED_NODE_BYTES);
+    const at = self.nodes.length;
+    self.state.push(
+        {
+            inputs: [],
+            fresh: [],
+            scans: [],
+            indexed: [],
+            points: [],
+            walks: [],
+            files: [],
+            builders: [],
+            sorts: [],
+            sorted: [],
+            appended: [],
+            probed: [],
+            hashed: [],
+            hashJoins: [],
+            spills: [],
+            needs: [],
+            hashedOut: [],
+            hashedAt: 0,
+            applied: [],
+            held: [],
+            heldKey: [],
+            heldBytes: 0,
+            seen: [],
+            turns: 0,
+            ended: false
+        }
+    );
+    self.nodes.push(
+        {
+            kind: kind,
+            plan: plan,
+            kids: kids,
+            asof: asof,
+            keyPrefix: keyPrefix,
+            closed: false,
+            workRows: 0,
+            budget: self.budget,
+            grant: undefined,
+            io: emptyDiskIo(),
+            hashBytes: 0,
+            passes: 1,
+            peak: 0,
+            spilled: false
+        }
+    );
+    return at;
+}
+/** A sort of plan.kids[0] whose consumer reads the columns `need` of its rows ([] = all): its input decodes only those and
+ * its keys, and its rows carry NULL in the rest (exec.vok appendDiskSortBatch). A row of every column made aggregate
+ * sorts spill about 2.4 KB a row of ClickBench's hits and refused wide ones (prepared sort input overlap). */
+function StoredQuery.addSort(
+    self: mut StoredQuery,
+    env: Env,
+    tx: mut Tx,
+    plan: Rel,
+    storage: mut StorageContext,
+    asof: bool,
+    depth: i64,
+    need: Vec<bool>
+): i64 throws DbError {
+    let read = need;
+    if (read.length === plan.kids[0].out.length) {
+        for (const x of plan.exprs) { markColumns(x, read); }
+    } else {
+        read = [];
+    }
+    const child = self.addNeeding(env, tx, plan.kids[0], storage, depth + 1, read);
+    return self.node(STORED_SORT, plan, [child], asof, -1);
+}
+/** A subtree with no table, journal or work-table leaf (for example a correlated subquery over
+ * pg_catalog rows) reads only the rows in its plan, so the resident executor gives its rows.
+ * Whether R reads a recursion over constants, which only the resident executor runs, under constants. */
+function residentOnly(r: Rel): bool {
+    if (r.op === RECURSE) { return readsOnlyConstants(r); }
+    if (!readsOnlyConstants(r)) { return false; }
+    for (const kid of r.kids) { if (residentOnly(kid)) { return true; } }
+    return false;
+}
+/** Whether a disk strategy covers the window `r`: one running aggregate (ROWS UNBOUNDED PRECEDING through CURRENT ROW)
+ * or one unframed ranking function without arguments. */
+function diskWindowCovered(r: Rel): bool {
+    if (r.wins.length !== 1) { return false; }
+    const w = r.wins[0]; const a = w.agg;
+    if (a.filter.length > 0 || a.direct.length > 0 || a.order.length > 0 || a.distinct || w.groups || w.exclude !== 0) {
+        return false;
+    }
+    if (lagWindow(r)) { return !a.star; }
+    if (runningWindow(r)) {
+        return w.framed && w.rows && w.start === undefined && w.end !== undefined && w.end!.direction === 0;
+    }
+    // An unframed window's bounds are the binder's default (current row), which a ranking does not read.
+    return !w.framed && !a.star && a.args.length === 0 && rankingValue(a.name, 0, 0, 0) !== undefined;
+}
+/** Acquisition sorts are physical phases, not a second observation of their parent. */
+function acquisitionSort(plan: Rel): Rel {
+    let physical = plan;
+    physical.profile = STORED_ACQUISITION_PROFILE;
+    return physical;
+}
+export function StoredQuery.add(
+    self: mut StoredQuery, env: Env, tx: mut Tx, r: Rel, storage: mut StorageContext, depth: i64
+): i64 throws DbError {
+    return self.addNeeding(env, tx, r, storage, depth, []);
+}
+/** A node for `r` whose consumer reads the columns `need` of its rows ([] = all): a stored scan decodes only those. */
+function StoredQuery.addNeeding(
+    self: mut StoredQuery, env: Env, tx: mut Tx, r: Rel, storage: mut StorageContext, depth: i64, need: Vec<bool>
+): i64 throws DbError {
+    if (depth >= STORED_GRAPH_DEPTH) {
+        throw dbError({ kind: "limit" }, "stored execution graph exceeds its depth");
+    }
+    // A read-only plan over scans runs whole on the resident executor (residentBytes): every core folds and sorts the
+    // scans' morsels, with no stored batch between its operators. Its state holds no credit, so only an estimate that fits
+    // half the statement's takes it; a larger plan, and a point or range read, takes the nodes below. In an optimistic build
+    // typed groups count nothing: they stop at the statement's state (HASH_OVERFLOW) and storedData plans again.
+    if (
+        r.op === AGG || r.op === SORT || r.op === FILTER || r.op === PROJECT || r.op === LIMIT || r.op === FILES
+            || r.op === WINDOW
+    ) {
+        // A correlated subquery's nodes run for one outer row (applyInner): its outer row is a value of the statement.
+        let held = residentBytes(env.engine, tx, env.ctx, r, need, self.hashPlanned < -OPTIMISTIC_HASH / 2);
+        if (!joinsBounded(env.engine, tx, env.ctx, r, false)) { held = -1; }
+        // A top-k or a LIMIT gives its LIMIT's rows, not its input's: charged at its input's estimate, ClickBench Q32's ORDER BY
+        // count(*) LIMIT 10 took 2.24 GB and ran single-threaded on the stored path, and Q17's GROUP BY ... LIMIT 10 too. Charged
+        // with its OFFSET's rows too, a grid's sorted window at row 100,000 (105 columns) took the stored path: 19 s at 100M.
+        let output = r.est;
+        const given = constantCount(r.limit);
+        if ((r.op === SORT || r.op === LIMIT) && given >= 0 && f64(given) < output) { output = f64(given); }
+        // In an optimistic build, typed groups bound their own groups (HASH_OVERFLOW), so the rows they give count nothing either.
+        // Charged at the estimate, a weekly rollup of 2.17M rows (its 12 weeks estimated at a group a row) went to the stored
+        // path: 16 s on one core, spilled.
+        if (self.hashPlanned < -OPTIMISTIC_HASH / 2 && selfBoundedGroups(r)) { output = 0.0; }
+        if (held >= 0) {
+            const bytes = held + estimatedBytes(output, residentRowBytes(r.out.length));
+            // A recursion over constants has no stored input to read it in parts: it is read whole, as its rows are.
+            if ((bytes <= self.budget.stateBytes / 2 && self.hashFits(bytes)) || residentOnly(r)) {
+                const at = self.node(STORED_HASH, r, [], false, STORED_RESIDENT);
+                // Its consumer's columns alone: a projection of a whole table under a stored DISTINCT held every column (R011).
+                self.state[at].needs = need;
+                self.nodes[at].hashBytes = bytes;
+                return at;
+            }
+        }
+    }
+    if (
+        r.op === SCAN
+            || r.op === LOOKUP
+            || r.op === RANGE
+            || r.op === VALUES
+            || r.op === SERIES
+            || r.op === FILTER
+            || r.op === PROJECT
+            || r.op === LIMIT
+            || r.op === FILES
+    ) {
+        const at = self.node(STORED_INPUT, r, [], false, -1);
+        let input: FiniteInput | undefined = undefined;
+        let child: Vec<i64> = [];
+        const above = r.op === FILTER || r.op === PROJECT || r.op === LIMIT;
+        if (!above) { input = finiteInput(env, r, self.budget); self.factoryCredit(input!.capturedBytes); }
+        else {
+            let compiled = finiteInputAbove(env, r, self.budget, need);
+            self.factoryCredit(compiled.capturedBytes);
+            const source = compiled.source;
+            child.push(self.addNeeding(env, tx, source, storage, depth + 1, unaryNeed(r, need)));
+            compiled.source = rel(VALUES, [], source.out);
+            input = compiled;
+        }
+        // An index read reads only the columns its consumers and conditions use, as a scan does: a COUNT(*) of a lookup read
+        // every column of every row.
+        if (
+            !above
+                && (r.op === SCAN || r.op === FILES || r.op === LOOKUP || r.op === RANGE)
+                && need.length === r.out.length
+        ) {
+            let read = need;
+            for (const x of r.pred) { markColumns(x, read); }
+            self.state[at].needs = read;
+        }
+        self.nodes[at].kids = child; self.state[at].inputs = [input!]; return at;
+    }
+    if (r.op === SORT) {
+        // An index lookup that gives the order is the sort's rows as they come (indexOrdered).
+        if (indexOrdered(env.engine, tx, r)) { return self.addNeeding(env, tx, r.kids[0], storage, depth, need); }
+        return self.addSort(env, tx, r, storage, false, depth, need);
+    }
+    // A correlated subquery runs its subquery's nodes once for each distinct outer row (StoredQuery.applyStep).
+    if (r.op === APPLY) {
+        const outer = self.addNeeding(env, tx, r.kids[0], storage, depth + 1, []);
+        return self.node(STORED_APPLY, r, [outer], false, -1);
+    }
+    // A recursive query runs the nodes of each turn over the rows of the last (StoredQuery.recurseStep).
+    if (r.op === RECURSE) { return self.node(STORED_RECURSE, r, [], false, -1); }
+    // The rows of a shared WITH query and of a recursion's last turn wait in the statement: the resident executor reads them.
+    if (r.op === WORK) { return self.node(STORED_HASH, r, [], false, STORED_RESIDENT); }
+    // Keep journal rows as a charged batch, not thousands of generated SQL expression nodes.
+    if (r.op === CHANGES) {
+        const at = self.node(STORED_HASH, r, [], false, STORED_RESIDENT);
+        const rows = Physical.changesRows(env, r);
+        let bytes = 256 + 64 * rows.length;
+        for (const row of rows) {
+            const sequence = asInt(row[0]);
+            if (sequence > self.changeSequence) { self.changeSequence = sequence; }
+            for (const value of row) { bytes += chargedValue(value); }
+        }
+        // Admit the raw rows and the column conversion together; allocation keeps only the resulting batch.
+        self.factoryCredit(2 * bytes);
+        const batch = batchOfValues(rows, r.out.length, types(r));
+        self.nodes[at].hashBytes = chargedBatch(batch);
+        self.state[at].hashedOut = [batch];
+        return at;
+    }
+    if (r.op === SETOP) {
+        let kids: Vec<i64> = [];
+        if (r.kind === UNION_ALL) {
+            for (const child of r.kids) { kids.push(self.add(env, tx, child, storage, depth + 1)); }
+            return self.node(STORED_APPEND, r, kids, false, -1);
+        }
+        return self.add(env, tx, setGroups(r), storage, depth);
+    }
+    if (r.op === ASOF) {
+        let kids: Vec<i64> = [];
+        for (const side of range(0, 2)) {
+            kids.push(
+                self.addSort(
+                    env, tx, acquisitionSort(diskAsofInputPlan(r, side)), storage, true, depth, []
+                )
+            );
+        }
+        return self.node(STORED_ASOF, r, kids, false, -1);
+    }
+    if (r.op === JOIN && r.kind === FULL) {
+        return self.addNeeding(env, tx, Physical.fullJoinUnion(r), storage, depth, need);
+    }
+    if (r.op === JOIN) {
+        // A small side probes the other table by a key, with no sort of that table (keyPrefix: the probed side).
+        if (probeRowOnly(r) && tableProbe(env.engine, tx, r, env.ctx) !== undefined) {
+            const child = self.add(env, tx, r.kids[0], storage, depth + 1);
+            return self.probeNode(r, child, 1, need);
+        }
+        if (r.kind === INNER && probeRowOnly(r) && tableProbe(env.engine, tx, mirrored(r), env.ctx) !== undefined) {
+            const child = self.add(env, tx, r.kids[1], storage, depth + 1);
+            return self.probeNode(r, child, 0, need);
+        }
+        // A join joins by hash with no sort of either side. An equality join joins in passes, each the rows of both sides
+        // whose keys hash to it (hashPasses), so a pass's build takes at most a quarter of the state; an INNER join with no
+        // keys builds a share of its rows a pass (a block nested loop). A wrong estimate takes more passes (hashJoinStep).
+        if (!hashJoinable(r)) {
+            throw dbError({ kind: "unsupported" }, "join kind has no stored strategy");
+        }
+        const built = estimatedBytes(r.kids[1].est, hashJoinRowBytes(buildColumns(r, need)));
+        let passes: i64 = 1;
+        if (r.lkeys.length > 0 || r.kind === INNER) { passes = hashPasses(built, self.budget.stateBytes / 4); }
+        self.hashPlanned += built / passes;
+        let kids: Vec<i64> = [];
+        for (const side of range(0, 2)) {
+            kids.push(self.addNeeding(env, tx, r.kids[side], storage, depth + 1, joinNeed(r, need, side)));
+        }
+        const at = self.node(STORED_HASHJOIN, r, kids, false, -1);
+        self.nodes[at].hashBytes = built / passes;
+        self.nodes[at].passes = passes;
+        // Run again past its estimates, a join whose inputs can be read again keeps them out of pages: a build past its
+        // share then reads both again in more passes (hashJoinStep), and one that fits wrote and read them for nothing.
+        const again = self.readAgain(kids[0], false) && self.readAgain(kids[1], false);
+        self.nodes[at].spilled = passes > 1 || (self.spillAll && !again);
+        return at;
+    }
+    // Groups fold in a hash table over the input batches (no sort), every aggregate kind by the resident executor's own
+    // code. They fold in passes, each the groups whose keys hash to it (hashPasses), so a pass takes at most a quarter of
+    // the state. A wrong estimate takes more passes (hashStep).
+    if (r.op === AGG && r.kids.length === 1) {
+        const whole = estimatedBytes(r.est, hashGroupBytes(r)) + estimatedBytes(r.kids[0].est, hashRowBytes(r));
+        // Groups without keys are one group: passes split by key, and each pass would give that group's row again.
+        let passes: i64 = 1; if (r.exprs.length > 0) { passes = hashPasses(whole, self.budget.stateBytes / 4); }
+        self.hashPlanned += whole / passes;
+        const input = self.addNeeding(env, tx, r.kids[0], storage, depth + 1, aggregateNeed(r));
+        const at = self.node(STORED_HASH, r, [input], false, -1);
+        self.nodes[at].hashBytes = whole / passes;
+        self.nodes[at].passes = passes;
+        // Its pages serve only a run again in more passes, which groups without keys never take (hashStep): a COUNT(*)
+        // of 60 rows wrote and read them back, with a parallel sort, 40% of a comments count (2026-11-01). An input that
+        // can be read again stays out of them too: groups past their share read it again in more passes, and 31 days'
+        // distinct users wrote and read 1M rows for 31 groups (2026-11-09).
+        self.nodes[at].spilled = passes > 1 || (self.spillAll && r.exprs.length > 0 && !self.readAgain(input, false));
+        return at;
+    }
+    if (r.op !== WINDOW || r.wins.length === 0) {
+        throw dbError({ kind: "unsupported" }, "logical operator needs its canonical bounded physical strategy");
+    }
+    // A window sorts its input by its first window's partition and order keys. One ranking, LAG or running window streams
+    // over the sorted rows; other windows hold one partition at a time (StoredQuery.partitionStep), so each window's
+    // partition must hold the first one's keys: the others run below them (windowChain).
+    if (diskWindowCovered(r)) {
+        const kind = runningWindow(r) ? STORED_RUNNING : STORED_WINDOW;
+        const keyed = kind === STORED_WINDOW ? castWindowKeys(env, r) : r;
+        const source = self.addSort(
+            env, tx, acquisitionSort(diskWindowInputPlan(keyed)), storage, false, depth, []
+        );
+        return self.node(kind, keyed, [source], false, -1);
+    }
+    for (const w of r.wins) {
+        if (!partitionHolds(w, r.wins[0])) { return self.add(env, tx, windowChain(r), storage, depth); }
+    }
+    const source = self.addSort(env, tx, diskWindowInputPlan(r), storage, false, depth, []);
+    return self.node(STORED_PARTITION, r, [source], false, -1);
+}
+/** Whether every partition key of window B is one of window A's: a partition of B holds whole partitions of A. */
+function partitionHolds(a: Win, b: Win): bool {
+    for (const x of b.partition) {
+        let found = false;
+        for (const y of a.partition) { if (sameX(x, y)) { found = true; } }
+        if (!found) { return false; }
+    }
+    return true;
+}
+/** Window R as a window of its windows whose partitions hold its first one's keys (partitionHolds) over a window of the
+ * others, its columns in R's order: each holds whole partitions of its own. */
+function windowChain(r: Rel): Rel {
+    const width = r.kids[0].out.length;
+    let below = r; below.wins = []; below.out = r.out.slice(0, width);
+    let top = r; top.wins = [];
+    let lower: Vec<i64> = []; let upper: Vec<i64> = [];
+    for (const i of range(0, r.wins.length)) {
+        if (partitionHolds(r.wins[i], r.wins[0])) { top.wins.push(r.wins[i]); upper.push(i); continue; }
+        below.wins.push(r.wins[i]); below.out.push(r.out[width + i]); lower.push(i);
+    }
+    top.kids = [below]; top.out = below.out;
+    for (const i of upper) { top.out.push(r.out[width + i]); }
+    let place: Vec<i64> = [];
+    for (const i of range(0, r.wins.length)) { place.push(0); }
+    for (const at of range(0, lower.length)) { place[lower[at]] = width + at; }
+    for (const at of range(0, upper.length)) { place[upper[at]] = width + lower.length + at; }
+    let projected = rel(PROJECT, [top], r.out); projected.est = r.est;
+    for (const c of range(0, width)) { projected.exprs.push(colX(c, r.out[c].ty)); }
+    for (const i of range(0, r.wins.length)) { projected.exprs.push(colX(place[i], r.out[width + i].ty)); }
+    return projected;
+}
+export function StoredDelivery.close(self: mut StoredDelivery, storage: mut StorageContext): bool throws DbError {
+    let context = self.issuer.context(storage);
+    if (self.closed || !context.valid(self.lease)) {
+        throw
+        dbError({ kind: "invalid" }, "stored delivery is closed or belongs to another storage actor")
+        ;
+    }
+    self.batch.cols = [];
+    self.batch.types = [];
+    self.batch.ids = [];
+    self.batch.n = 0;
+    requireStoredClose(context.release(self.lease).mapErr(ioError));
+    self.closed = true;
+    return true;
+}
+/** Compilation captures volatile LIMIT/context once. Physical acquisition begins in its scheduled phase. */
+export function StoredQuery.activateInput(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext
+): bool throws DbError {
+    if (self.nodes[at].grant !== undefined) { return true; }
+    let context = self.issuer.context(storage);
+    const node = self.nodes[at];
+    const budget = node.budget;
+    const input = self.state[at].inputs[0];
+    // The grant holds the input's rows between polls. Its own cursor charges the same family
+    // budget: a scan's poll at most state/8; an index read its cursor (indexCursorBytes) and one row (indexRowBytes).
+    const r = node.plan;
+    let acquisition: i64 = 0;
+    if (r.op === SCAN || r.op === LOOKUP || r.op === RANGE) {
+        acquisition = budget.stateBytes / 8;
+        if (r.index >= 0) { acquisition = indexCursorBytes(budget) + indexRowBytes(budget); }
+    }
+    // A file holds a wave (fileWave).
+    if (r.op === FILES) { acquisition = fileWave(budget); }
+    // Between polls the input holds one batch: a scan's pushed batch (at most its acquisition window) and the
+    // transformed batch (at most outputBytes, pollFiniteInput). The rest of the state stays with the statement,
+    // for example for the rows an INSERT ... SELECT collects from this query.
+    let held = minI64(budget.stateBytes - input.capturedBytes - acquisition, acquisition + budget.outputBytes);
+    if (held < 0) { held = 0; }
+    self.nodes[at].grant = context.reserve(held, 0).mapErr(ioError);
+    if (r.op === FILES) {
+        const ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+        self.state[at].files = [Physical.openFileWaves(e.files, ctx, r, self.state[at].needs)];
+        return true;
+    }
+    if (r.op !== SCAN && r.op !== LOOKUP && r.op !== RANGE) { return true; }
+    let pin = tx;
+    if (r.op === SCAN) {
+        // Only a scan reads pages: an index read is of the tables in memory, and a page cache a read was 3% of a thread read.
+        let cache = Memory.load(self.pages(storage));
+        try {
+            self.state[at].scans = [e.scanTxColumnsContext(
+                pin, r.table, cache, context, neededColumns(r.cols, self.state[at].needs)
+            )];
+        } finally { Memory.store(self.cache!, cache); }
+        return true;
+    }
+    const schema = e.schemaIn(pin, r.table)!;
+    const keyBytes = indexKeyCredit(budget.stateBytes);
+    const ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+    if (r.op === LOOKUP) {
+        const values = lookupKeys(schema, r, ctx);
+        if (values === undefined) {
+            let empty = self.state[at].inputs[0];
+            finishFiniteInput(empty);
+            self.state[at].inputs[0] = empty;
+            return true;
+        }
+        if (r.index === PRIMARY_PREFIX) {
+            // Each key under the prefix is a point read (select.vok records the read as a scan). An ordered lookup walks
+            // its keys from its end TOP_KEYS at a time, each read as its LIMIT asks (finiteInputPlan stops it there).
+            if (r.limit.length > 0) {
+                const bounds = prefixBounds(schema, r, ctx);
+                // The walk reads the columns its conditions on numbers check, and no other.
+                let cols: Vec<i64> = []; let equal: Vec<ColumnEq> = [];
+                for (const q of columnEqs(schema, r, foldedAll(r.pred, ctx))) {
+                    equal.push({at: cols.length, value: q.value}); cols.push(r.cols[q.at]);
+                }
+                const first = asInt(evalRow(r.limit[0], [], ctx));
+                self.state[at].walks = [
+                    {
+                        prefix: values,
+                        after: undefined,
+                        low: bounds.low,
+                        desc: r.desc[0],
+                        cols: cols,
+                        equal: equal,
+                        n: first < 1 ? 1 : (first > TOP_KEYS ? TOP_KEYS : first)
+                    }
+                ];
+                self.walkPrefix(at, e, pin);
+            } else { self.state[at].points = listedKeys(e, pin, schema, r, values, undefined, ctx); }
+            const points = self.state[at].points;
+            if (points.length === 0 && self.state[at].walks.length === 0) {
+                let empty = self.state[at].inputs[0];
+                finishFiniteInput(empty);
+                self.state[at].inputs[0] = empty;
+            }
+            return true;
+        }
+        if (r.index < 0) { self.state[at].points = [values]; return true; }
+        self.state[at].indexed = [e.lookupTxContext(
+            pin,
+            r.table,
+            schema.indexes[r.index].name,
+            [values],
+            context,
+            neededColumns(r.cols, self.state[at].needs),
+            keyBytes,
+            budget.stateBytes
+        )];
+    } else {
+        const bounds = rangeBounds(schema, r, ctx);
+        self.state[at].indexed = [e.scanTxIndexContext(
+            pin,
+            r.table,
+            schema.indexes[r.index].name,
+            context,
+            neededColumns(r.cols, self.state[at].needs),
+            bounds.spans,
+            bounds.descending,
+            keyBytes,
+            budget.stateBytes
+        )];
+    }
+    return true;
+}

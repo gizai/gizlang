@@ -1,0 +1,798 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/onnx/network: an ONNX graph run as a network on Tensors.
+import {Wire, reader} from "vok/protobuf";
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import * as Conv from "../netops/conv.vok";
+import * as Resize from "../netops/resize.vok";
+import {unpackF32s} from "vok/text";
+import {graphFields, nodeOf} from "./decode.vok";
+import {Node, T_FLOAT, T_INT32, T_INT64, intAttr, intsAttr, node, textOf, tensorProto} from "./model.vok";
+
+/** This F32 executor must reject values it cannot preserve, including integer shape constants. */
+function exactValue(value: f64): f32 throws string {
+    const rounded = Math.roundF32(value);
+    if (rounded !== value && value === value) { throw "the ONNX tensor value is not exactly representable in F32"; }
+    return value;
+}
+/** An integer element as F32. ONNX writes "to the end" as the type's limit (Slice ends of INT64_MAX, INT32_MAX): a
+ * value at 2^62 or past it, or an INT32 limit, stays a limit (2^62, 2^31) as no axis is that long. */
+function exactInteger(value: i64, bits: i64): f32 throws string {
+    if (value >= 4611686018427387904) { return 4611686018427387904.0; }
+    if (value <= -4611686018427387904) { return -4611686018427387904.0; }
+    if (bits === 32 && value === 2147483647) { return 2147483648; }
+    return exactValue(f64(value));
+}
+
+// ---- Networks ----
+
+/** The neural network of an ONNX file (opset 11 to 18, F32): its nodes run in file order on @vok/ai/tensor, on the GPU
+ * of its weights. The operators are those of convolutional detectors, pose models and classifiers (YOLOX, RTMPose,
+ * SwiftFormer): Conv (Conv.conv2d: any groups, stride and zeros around; no dilation), BatchNormalization, MaxPool,
+ * AveragePool (no pad), GlobalAveragePool, Gather, Flatten, Resize (nearest, whole scales), MatMul, Gemm, ReduceSum, ReduceMean, ReduceL2, Softmax,
+ * elementwise arithmetic and activations, and shape operators. A network is planned at load (planned): the exact
+ * GELU that an exporter writes with Erf is one Gelu, and what alone reads a Conv runs inside it. Shapes and integer
+ * constants are host tensors. */
+export type Network = {
+    nodes: Vec<Node>;
+    weights: Map<string, TensorCore.Tensor>;
+    inputs: Vec<string>;
+    outputs: Vec<string>;
+};
+
+/** The TensorProto at w as a host tensor (F32, INT64, INT32 or DOUBLE elements), and its name. */
+function tensorOf(w: Wire): [string, TensorCore.Tensor] throws string {
+    const t = tensorProto(w);
+    if (t.kind === T_FLOAT && t.raw.length > 0) {
+        return [t.name, TensorCore.fromData(t.dims, unpackF32s(t.raw, 0, t.count))];
+    }
+    let values: Vec<f32> = new Array(t.count).fill(0.0);
+    const bits = t.kind === T_INT32 ? 32 : 64;
+    const integer = t.kind === T_INT32 || t.kind === T_INT64;
+    for (const i of range(0, t.count)) {
+        values[i] = integer ? exactInteger(t.integerAt(i), bits) : exactValue(t.floatAt(i));
+    }
+    return [t.name, TensorCore.fromData(t.dims, values)];
+}
+/** The network of an ONNX file, its weights on `gpu` where one is given (Option.none(): on the host). */
+export function network(data: bytes, gpu: Option<Gpu>): Network throws string {
+    let net: Network = { nodes: [], weights: new Map<string, TensorCore.Tensor>(), inputs: [], outputs: [] };
+    let names: Vec<string> = [];
+    try { readNetwork(data, net, names); } catch (e) { throw e.startsWith("the ONNX") ? e : `not an ONNX file: ${e}`; }
+    // A graph input that is not a weight is the network's input (IR 3 files list the weights as inputs too).
+    for (const n of names) { if (!net.weights.has(n)) { net.inputs.push(n); } }
+    return planned(net, gpu);
+}
+/** A network as it runs, from the one a file gave (ONNX here, TFLite in ./tflite.vok): each exact GELU one node
+ * (foldGelu), what follows a Conv inside it (foldConv, chainConv), and the weights of more than 64 values on `gpu`;
+ * with no GPU, the weights of products packed as the host kernel reads them (packWeights). */
+export function planned(read: Network, gpu: Option<Gpu>): Network {
+    let net = read;
+    foldGelu(net); foldConv(net); chainConv(net);
+    if (gpu === undefined) { packWeights(net); }
+    const g = gpu;
+    if (g !== undefined) {
+        let placed = new Map<string, TensorCore.Tensor>();
+        for (const [name, t] of net.weights) { placed.set(name, t.size() > 64 ? t.on(g) : t); }
+        net.weights = placed;
+    }
+    return net;
+}
+/** The nodes that read each value, by index (-1: the network's output). */
+function readersOf(net: Network): Map<string, Vec<i64>> {
+    let readers = new Map<string, Vec<i64>>();
+    for (const i of range(0, net.nodes.length)) {
+        for (const name of net.nodes[i].inputs) { readers.push(name, i); }
+    }
+    for (const name of net.outputs) { readers.push(name, -1); }
+    return readers;
+}
+/** BatchNormalization's stored statistics (weight, bias, mean, variance) as one scale and one shift a channel. */
+function normOf(node: Node, w: Vec<f32>, b: Vec<f32>, mean: Vec<f32>, variance: Vec<f32>): [Vec<f64>, Vec<f64>] {
+    const eps = node.find("epsilon").map(a => a.f) ?? 1.0e-5;
+    let scale: Vec<f64> = []; let shift: Vec<f64> = [];
+    for (const c of range(0, w.length)) {
+        const k = f64(w[c]) / Math.sqrt(f64(variance[c]) + eps);
+        scale.push(k); shift.push(f64(b[c]) - f64(mean[c]) * k);
+    }
+    return [scale, shift];
+}
+/** The scale and shift a channel that `next` gives the `o` channels of the value `from`, when it is a product with
+ * a constant of one value a channel (or one value) or a BatchNormalization of constants; else two empty lists. */
+function affineOf(net: Network, next: Node, from: string, o: i64): [Vec<f64>, Vec<f64>] {
+    const none: [Vec<f64>, Vec<f64>] = [[], []];
+    if (next.op === "Mul" && next.inputs.length === 2) {
+        const t = net.weights.get(next.inputs[0] === from ? next.inputs[1] : next.inputs[0]);
+        if (t === undefined || next.inputs[0] === next.inputs[1]) { return none; }
+        const shape = t.shape; const rank = shape.length; const values = t.flat();
+        // One value a channel: [o, 1, 1] with any 1s before it, or one value for all.
+        const channels = rank >= 3 && shape[rank - 3] === o && t.size() === o;
+        if (!channels && t.size() !== 1) { return none; }
+        let scale: Vec<f64> = []; let shift: Vec<f64> = [];
+        for (const c of range(0, o)) { scale.push(f64(values[channels ? c : 0])); shift.push(0); }
+        return [scale, shift];
+    }
+    if (next.op === "BatchNormalization" && next.inputs.length === 5 && next.inputs[0] === from) {
+        let parts: Vec<Vec<f32>> = [];
+        for (const i of range(1, 5)) {
+            const t = net.weights.get(next.inputs[i]);
+            if (t === undefined || t.size() !== o) { return none; }
+            parts.push(t.flat());
+        }
+        return normOf(next, parts[0], parts[1], parts[2], parts[3]);
+    }
+    return none;
+}
+/** The activation of a node that conv2d applies as it stores (an OP of @vok/ai/tensor/lazy), or 0. */
+function activationOf(n: Node): i64 {
+    if (n.inputs.length !== 1) { return 0; }
+    if (n.op === "Relu") { return TensorLazy.OP_RELU; }
+    if (n.op === "Sigmoid") { return TensorLazy.OP_SIGMOID; }
+    if (n.op === "Gelu") { return n.text("approximate", "none") === "tanh" ? TensorLazy.OP_GELU : TensorLazy.OP_GELU_ERF; }
+    return 0;
+}
+/** Folds into each Conv of constant weights what alone reads it: a scale and shift a channel (a product with a
+ * constant, a BatchNormalization) go into its weights and bias, then one activation into its `activation`
+ * attribute, which conv2d applies in its store. The folded nodes go; the Conv writes their value. */
+function foldConv(net: mut Network): void {
+    const readers = readersOf(net);
+    let dropped: Vec<bool> = new Array(net.nodes.length).fill(false);
+    let replaced: Vec<string> = [];
+    for (const i of range(0, net.nodes.length)) {
+        if (net.nodes[i].op !== "Conv") { continue; }
+        let conv = net.nodes[i]; let act: i64 = 0;
+        while (act === 0) {
+            const r = readers.get(conv.outputs[0]) ?? [];
+            if (r.length !== 1 || r[0] < 0 || dropped[r[0]]) { break; }
+            const next = net.nodes[r[0]];
+            const w = net.weights.get(conv.inputs[1]);
+            const biased = conv.inputs.length > 2 && conv.inputs[2] !== "";
+            const b = biased ? net.weights.get(conv.inputs[2]) : undefined;
+            if (w === undefined || (biased && b === undefined)) { break; }
+            const o = w.shape[0]; const [scale, shift] = affineOf(net, next, conv.outputs[0], o);
+            if (scale.length === o) {
+                const values = w.flat(); const per = values.length / o;
+                const biasValues = b !== undefined ? b.flat() : [];
+                let scaled: Vec<f32> = []; let bias: Vec<f32> = [];
+                for (const row of range(0, o)) {
+                    for (const e of range(0, per)) { scaled.push(f64(values[row * per + e]) * scale[row]); }
+                    bias.push((b !== undefined ? f64(biasValues[row]) : 0) * scale[row] + shift[row]);
+                }
+                replaced.push(conv.inputs[1]);
+                if (biased) { replaced.push(conv.inputs[2]); }
+                for (const inp of next.inputs) { if (net.weights.has(inp)) { replaced.push(inp); } }
+                const name = next.outputs[0];
+                net.weights.set(`${name}:weight`, TensorCore.fromData(w.shape, scaled));
+                net.weights.set(`${name}:bias`, TensorCore.fromData([o], bias));
+                conv = { ...conv, inputs: [conv.inputs[0], `${name}:weight`, `${name}:bias`], outputs: next.outputs };
+            } else {
+                act = activationOf(next);
+                if (act === 0) { break; }
+                let attrs = conv.attrs; attrs.push(intAttr("activation", act));
+                conv = { ...conv, outputs: next.outputs, attrs: attrs };
+            }
+            dropped[r[0]] = true;
+        }
+        net.nodes[i] = conv;
+    }
+    let kept: Vec<Node> = [];
+    for (const i of range(0, net.nodes.length)) { if (!dropped[i]) { kept.push(net.nodes[i]); } }
+    net.nodes = kept;
+    if (replaced.length > 0) {
+        const after = readersOf(net);
+        for (const name of replaced) {
+            if ((after.get(name) ?? []).length === 0) { net.weights.delete(name); }
+        }
+    }
+}
+/** Whether Conv `n` is a 1 x 1 window over whole pictures with weights of the file: one that can read another Conv's
+ * outputs pixel by pixel. */
+function pointwise(net: Network, n: Node): bool {
+    if (n.op !== "Conv" || n.int("group", 1) !== 1 || n.inputs.length < 2 || n.inputs.length > 3) { return false; }
+    const w = net.weights.get(n.inputs[1]);
+    if (w === undefined) { return false; }
+    if (w.shape.length !== 4 || w.shape[2] !== 1 || w.shape[3] !== 1) { return false; }
+    if (n.inputs.length === 3 && n.inputs[2] !== "" && !net.weights.has(n.inputs[2])) { return false; }
+    for (const v of n.ints("strides")) { if (v !== 1) { return false; } }
+    for (const v of n.ints("pads")) { if (v !== 0) { return false; } }
+    for (const v of n.ints("dilations")) { if (v !== 1) { return false; } }
+    return n.text("auto_pad", "NOTSET") === "NOTSET";
+}
+/** A Conv whose one reader is a 1 x 1 Conv of whole pictures takes it in: its weights and bias become two more
+ * inputs and its activation one more of `chain`, and the node gives the last Conv's output (Conv.conv2d's `then`).
+ * So the three convolutions of an inverted bottleneck are one node. */
+function chainConv(net: mut Network): void {
+    const readers = readersOf(net);
+    let dropped: Vec<bool> = new Array(net.nodes.length).fill(false);
+    for (const i of range(0, net.nodes.length)) {
+        if (net.nodes[i].op !== "Conv" || dropped[i]) { continue; }
+        let conv = net.nodes[i]; let inputs = conv.inputs; let chain: Vec<i64> = [];
+        while (inputs.length < 3) { inputs.push(""); }
+        while (true) {
+            const r = readers.get(conv.outputs[0]) ?? [];
+            if (r.length !== 1 || r[0] < 0 || dropped[r[0]]) { break; }
+            const next = net.nodes[r[0]];
+            if (!pointwise(net, next) || next.inputs[0] !== conv.outputs[0]) { break; }
+            inputs.push(next.inputs[1]); inputs.push(next.inputs.length > 2 ? next.inputs[2] : "");
+            chain.push(next.int("activation", 0));
+            conv = { ...conv, outputs: next.outputs };
+            dropped[r[0]] = true;
+        }
+        if (chain.length > 0) {
+            let attrs = conv.attrs; attrs.push(intsAttr("chain", chain));
+            net.nodes[i] = { ...conv, inputs: inputs, attrs: attrs };
+        }
+    }
+    let kept: Vec<Node> = [];
+    for (const i of range(0, net.nodes.length)) { if (!dropped[i]) { kept.push(net.nodes[i]); } }
+    net.nodes = kept;
+}
+/** The weights of products as the host kernel reads them, packed once (under NAME:packed): those of each Conv of
+ * whole pictures and of its chain (Conv.packed), and a matrix that a MatMul multiplies by (Tensor.packed). A run
+ * packs nothing. The weights that nothing else reads go. */
+function packWeights(net: mut Network): void {
+    const readers = readersOf(net);
+    for (const i of range(0, net.nodes.length)) {
+        const node = net.nodes[i]; let inputs = node.inputs; let at: Vec<i64> = [];
+        if (node.op === "Conv") {
+            if (node.int("group", 1) === 1) { at.push(1); }
+            for (let k = 3; k < inputs.length; k += 2) { at.push(k); }
+        } else if (node.op === "MatMul" && inputs.length === 2) {
+            at.push(1);
+        }
+        for (const k of at) {
+            const from = inputs[k]; const w = net.weights.get(from);
+            if (w === undefined) { continue; }
+            if (w.shape.length !== (node.op === "Conv" ? 4 : 2)) { continue; }
+            inputs[k] = `${from}:packed`;
+            if (!net.weights.has(inputs[k])) {
+                net.weights.set(inputs[k], node.op === "Conv" ? Conv.packed(w) : w.packed(false));
+            }
+            if ((readers.get(from) ?? []).length === 1) { net.weights.delete(from); }
+        }
+        net.nodes[i] = { ...node, inputs: inputs };
+    }
+}
+/** The one value of weight `name`, or NaN where it is not a weight of one value. */
+function constantOf(net: Network, name: string): f64 {
+    const t = net.weights.get(name);
+    return t !== undefined && t.size() === 1 ? f64(t.flat()[0]) : 0.0 / 0.0;
+}
+/** Makes one Gelu node of each exact GELU written as x * (0.5 * (Erf(x / sqrt 2) + 1)), the factors in any order,
+ * where no other node reads a value between: @vok/ai/tensor has the erf GELU, not Erf alone. */
+function foldGelu(net: mut Network): void {
+    const readers = readersOf(net);
+    let writer = new Map<string, i64>();
+    for (const i of range(0, net.nodes.length)) { for (const name of net.nodes[i].outputs) { writer.set(name, i); } }
+    // The one reader of node i's output when it is `op` with two inputs, and that reader's other input; else -1.
+    const nodes = net.nodes;
+    const next = (i: i64, op: string): [i64, string] => {
+        const r = readers.get(nodes[i].outputs[0]) ?? [];
+        if (r.length !== 1 || r[0] < 0 || nodes[r[0]].op !== op || nodes[r[0]].inputs.length !== 2) { return [-1, ""]; }
+        const ins = nodes[r[0]].inputs;
+        return [r[0], ins[0] === nodes[i].outputs[0] ? ins[1] : ins[0]];
+    };
+    let dropped: Vec<bool> = new Array(net.nodes.length).fill(false);
+    for (const i of range(0, net.nodes.length)) {
+        if (net.nodes[i].op !== "Erf") { continue; }
+        const d = writer.get(net.nodes[i].inputs[0]) ?? -1;
+        if (d < 0 || net.nodes[d].op !== "Div" || (readers.get(net.nodes[d].outputs[0]) ?? []).length !== 1) { continue; }
+        const x = net.nodes[d].inputs[0];
+        if (Math.abs(constantOf(net, net.nodes[d].inputs[1]) - Math.sqrt(2.0)) > 1.0e-6) { continue; }
+        const [add, one] = next(i, "Add");
+        if (add < 0 || constantOf(net, one) !== 1) { continue; }
+        // The two products: by 0.5 and by x, in either order.
+        const [first, a] = next(add, "Mul");
+        if (first < 0) { continue; }
+        const [second, b] = next(first, "Mul");
+        if (second < 0 || !((constantOf(net, a) === 0.5 && b === x) || (a === x && constantOf(net, b) === 0.5))) { continue; }
+        for (const j of [d, i, add, first]) { dropped[j] = true; }
+        net.nodes[second] = { ...net.nodes[second], op: "Gelu", inputs: [x], attrs: [] };
+    }
+    let kept: Vec<Node> = [];
+    for (const i of range(0, net.nodes.length)) { if (!dropped[i]) { kept.push(net.nodes[i]); } }
+    net.nodes = kept;
+}
+function readNetwork(data: bytes, net: mut Network, names: mut Vec<string>): void throws string {
+    for (const f of graphFields(data)) {
+        let w = f.wire;
+        if (f.number === 0) {
+            let domain = ""; let version: i64 = 0;
+            while (w.at < w.end) {
+                const field = w.next();
+                if (field.number === 1) { domain = textOf(w, field); }
+                else if (field.number === 2) { version = i64(field.value); }
+            }
+            // Another domain's opset may be declared: a node of it is refused where it is read.
+            if ((domain === "" || domain === "ai.onnx") && (version < 11 || version > 18)) {
+                throw `the ONNX opset ${version} is not supported (11..18)`;
+            }
+        } else if (f.number === 1) {
+            const parsed = nodeOf(w, false);
+            if (parsed.domain !== "" && parsed.domain !== "ai.onnx") {
+                throw `the ONNX domain ${parsed.domain} is not supported`;
+            }
+            net.nodes.push(parsed);
+        } else if (f.number === 5) {
+            const [name, t] = tensorOf(w); net.weights.set(name, t);
+        } else {
+            let name = "";
+            while (w.at < w.end) { const vf = w.next(); if (vf.number === 1) { name = textOf(w, vf); } }
+            if (f.number === 11) { names.push(name); } else { net.outputs.push(name); }
+        }
+    }
+}
+/** The network's outputs for its inputs, in the file's orders. */
+export function Network.run(self: Network, inputs: Vec<TensorCore.Tensor>): Vec<TensorCore.Tensor> throws string {
+    if (inputs.length !== self.inputs.length) { throw `the network takes ${self.inputs.length} inputs`; }
+    // Track each value's last reader so intermediate activations are evicted once consumed.
+    let lastUse = new Map<string, i64>();
+    for (const idx of range(0, self.nodes.length)) {
+        for (const name of self.nodes[idx].inputs) { if (name !== "") { lastUse.set(name, idx); } }
+    }
+    for (const name of self.outputs) { lastUse.set(name, self.nodes.length); }
+    let values = self.weights;
+    for (const i of range(0, inputs.length)) { values.set(self.inputs[i], inputs[i]); }
+    for (const idx of range(0, self.nodes.length)) {
+        const node = self.nodes[idx];
+        let ins: Vec<TensorCore.Tensor> = [];
+        for (const name of node.inputs) {
+            if (name === "") { ins.push(TensorCore.fromData([0], [])); continue; }
+            const t = values.get(name);
+            if (t !== undefined) {
+                ins.push(t);
+            } else {
+                throw `the ONNX node ${node.op} reads ${name}, which no node wrote`;
+            }
+        }
+        const outs = runNode(node, ins);
+        for (const name of node.inputs) {
+            if (name !== "" && !self.weights.has(name) && (lastUse.get(name) ?? -1) === idx) {
+                values.delete(name);
+            }
+        }
+        for (const i of range(0, outs.length)) {
+            const outName = node.outputs[i];
+            if (outName !== "" && (lastUse.get(outName) ?? -1) > idx) {
+                values.set(outName, outs[i]);
+            }
+        }
+    }
+    let out: Vec<TensorCore.Tensor> = [];
+    for (const name of self.outputs) { out.push(values.get(name)!); }
+    return out;
+}
+/** The integers of a host shape or index tensor. */
+function longsOf(t: TensorCore.Tensor): Vec<i64> {
+    let out: Vec<i64> = [];
+    // Slice's "to the end" is 2^63 - 1, past i64 as an f32: clamp to 2^62.
+    for (const v of t.host().flat()) { out.push(i64(Math.max(-4.6e18, Math.min(4.6e18, f64(v))))); }
+    return out;
+}
+/** ReduceSum, ReduceMean or ReduceL2 of x over the node's axes (an attribute, or the second input; none: every
+ * axis). */
+function reduced(node: Node, x: Vec<TensorCore.Tensor>): TensorCore.Tensor {
+    let axes = node.ints("axes"); if (x.length > 1 && x[1].size() > 0) { axes = longsOf(x[1]); }
+    let shape = x[0].shape; let over: Vec<bool> = new Array(shape.length).fill(axes.length === 0);
+    let kept: Vec<i64> = []; let count: i64 = 1;
+    for (const a of axes) { over[axisOf(a, shape.length)] = true; }
+    for (const i of range(0, shape.length)) {
+        if (over[i]) { count *= shape[i]; shape[i] = 1; }
+        if (node.int("keepdims", 1) === 1 || !over[i]) { kept.push(shape[i]); }
+    }
+    let y = (node.op === "ReduceL2" ? x[0].mul(x[0]) : x[0]).sumTo(shape);
+    if (node.op === "ReduceL2") { y = y.sqrt(); }
+    if (node.op === "ReduceMean") { y = y.mul(scalarLike(1 / f64(count), y)); }
+    return y.reshape(kept);
+}
+/** a ([..., k]) times b ([k, m], or its transpose [m, k]): [..., m]. */
+function rowsTimes(a: TensorCore.Tensor, b: TensorCore.Tensor, transposed: bool): TensorCore.Tensor {
+    let shape = a.shape; const k = shape[shape.length - 1];
+    shape[shape.length - 1] = transposed ? b.shape[0] : b.shape[1];
+    return TensorCore.matmulT(a.reshape([a.size() / k, k]), false, b, transposed).reshape(shape);
+}
+/** axis of a tensor of `rank` axes (a negative one counts from the end). */
+function axisOf(axis: i64, rank: i64): i64 { return axis < 0 ? axis + rank : axis; }
+/** A scalar tensor (shape []) where x is. */
+function scalarLike(v: f64, x: TensorCore.Tensor): TensorCore.Tensor { return TensorCore.placedOn(TensorCore.fromData([], [v]), x.gpu()); }
+/** Elements start, start + step, ... before end of `axis` for any positive step. */
+function stepSlice(x: TensorCore.Tensor, axis: i64, start: i64, end: i64, step: i64): TensorCore.Tensor {
+    if (start >= end || step === 1) { return x.slice(axis, start, end); }
+    const rows = (end - start + step - 1) / step;
+    if (rows === 1) { return x.slice(axis, start, start + 1); }
+    const d = x.shape[axis];
+    const want = rows * step;
+    const availEnd = Math.minI64(start + want, d);
+    let sub = x.slice(axis, start, availEnd);
+    const pad = want - (availEnd - start);
+    if (pad > 0) {
+        let padShape = sub.shape; padShape[axis] = pad;
+        const tail = TensorCore.placedOn(TensorCore.full(padShape, 0.0), sub.gpu());
+        sub = TensorCore.concat([sub, tail], axis);
+    }
+    let split: Vec<i64> = []; let shape: Vec<i64> = [];
+    for (const a of range(0, x.shape.length)) {
+        if (a === axis) { split.push(rows); split.push(step); } else { split.push(x.shape[a]); }
+        shape.push(a === axis ? rows : x.shape[a]);
+    }
+    return sub.reshape(split).slice(axis + 1, 0, 1).reshape(shape);
+}
+/** The largest of each odd k x k window of x ([n, c, h, w]) at stride 1, `pad` = (k - 1) / 2 lowest values around. */
+function maxPool(x: TensorCore.Tensor, k: i64, pad: i64): TensorCore.Tensor {
+    let y = x;
+    for (const axis of [2, 3]) {
+        const padded = edged(y, axis, pad, -3.4e38);
+        let m = padded.slice(axis, 0, y.shape[axis]);
+        for (const i of range(1, k)) { m = m.maximum(padded.slice(axis, i, i + y.shape[axis])); }
+        y = m;
+    }
+    return y;
+}
+/** x with `before` values before and `after` values after it on `axis`. */
+function edgedSide(x: TensorCore.Tensor, axis: i64, before: i64, after: i64, value: f64 = 0.0): TensorCore.Tensor {
+    if (before === 0 && after === 0) { return x; }
+    let parts: Vec<TensorCore.Tensor> = [];
+    if (before > 0) {
+        let s = x.shape; s[axis] = before;
+        parts.push(TensorCore.placedOn(TensorCore.full(s, value), x.gpu()));
+    }
+    parts.push(x);
+    if (after > 0) {
+        let s = x.shape; s[axis] = after;
+        parts.push(TensorCore.placedOn(TensorCore.full(s, value), x.gpu()));
+    }
+    return TensorCore.concat(parts, axis);
+}
+/** x with `count` values `value` before and after it on `axis`. */
+function edged(x: TensorCore.Tensor, axis: i64, count: i64, value: f64 = 0.0): TensorCore.Tensor {
+    return edgedSide(x, axis, count, count, value);
+}
+/** An ONNX Conv of ins[0] ([n, c, h, w]) by ins[1] and ins[2] (none when empty): Conv.conv2d of each picture, with
+ * the activation that the plan folded into the node (`activation`) and the convolutions it chained (`chain`). */
+function conv(node: Node, ins: Vec<TensorCore.Tensor>): TensorCore.Tensor throws string {
+    const x = ins[0]; const w = ins[1]; const b = ins.length > 2 ? ins[2] : TensorCore.fromData([0], []);
+    // The 1 x 1 convolutions that the plan chained to this one (chainConv): two inputs and an activation each.
+    const chain = node.ints("chain"); let then: Vec<Conv.Then> = [];
+    for (const k of range(0, chain.length)) { then.push({ w: ins[3 + 2 * k], b: ins[4 + 2 * k], act: chain[k] }); }
+    const outs = then.length > 0 ? then[then.length - 1].w.shape[0] : w.shape[0];
+    const pads = node.ints("pads"); const strides = node.ints("strides");
+    if (x.shape.length !== 4 || w.shape.length !== 4) { throw "an ONNX Conv is not of pictures"; }
+    for (const d of node.ints("dilations")) { if (d !== 1) { throw "an ONNX Conv is dilated"; } }
+    const stride = strides.length > 0 ? strides[0] : 1;
+    for (const v of strides) { if (v !== stride) { throw "an ONNX Conv strides its axes unequally"; } }
+    const groups = node.int("group", 1); const n = x.shape[0]; const c = x.shape[1]; const o = w.shape[0];
+    // Packed weights (packConv) are channel last.
+    const last = w.panels().length > 0;
+    const kh = w.shape[last ? 1 : 2]; const kw = w.shape[last ? 2 : 3];
+    if (groups < 1 || c % groups !== 0 || o % groups !== 0 || w.shape[last ? 3 : 1] * groups !== c) {
+        throw `an ONNX Conv has ${groups} groups of ${c} channels`;
+    }
+    // ONNX's pads: the starts of each axis, then the ends.
+    const how: Conv.Conv2d = {
+        kh: kh, kw: kw, stride: stride,
+        top: pads.length === 4 ? pads[0] : 0, left: pads.length === 4 ? pads[1] : 0,
+        bottom: pads.length === 4 ? pads[2] : 0, right: pads.length === 4 ? pads[3] : 0,
+        groups: groups, act: node.int("activation", 0)
+    };
+    const oh = how.rows(x.shape[2]); const ow = how.columns(x.shape[3]);
+    let pictures: Vec<TensorCore.Tensor> = [];
+    for (const i of range(0, n)) {
+        const picture = n === 1 ? x.reshape([c, x.shape[2], x.shape[3]]) : x.slice(0, i, i + 1).reshape([c, x.shape[2], x.shape[3]]);
+        pictures.push(Conv.conv2d(picture, w, b, how, -1, then).evalIn(TensorCore.F32).reshape([1, outs, oh, ow]));
+    }
+    return n === 1 ? pictures[0] : TensorCore.concat(pictures, 0);
+}
+/** The outputs of one node for its inputs (an absent optional input: a tensor of no elements). */
+function runNode(node: Node, x: Vec<TensorCore.Tensor>): Vec<TensorCore.Tensor> throws string {
+    if (node.domain !== "" && node.domain !== "ai.onnx") { throw `the ONNX domain ${node.domain} is not supported`; }
+    const op = node.op;
+    if (op === "Conv") {
+        return [conv(node, x)];
+    }
+    if (op === "Add") { return [x[0].add(x[1])]; }
+    if (op === "Sub") { return [x[0].sub(x[1])]; }
+    if (op === "Mul") { return [x[0].mul(x[1])]; }
+    if (op === "Div") { return [x[0].div(x[1])]; }
+    if (op === "Sigmoid") { return [x[0].sigmoid()]; }
+    if (op === "Tanh") { return [x[0].tanh()]; }
+    if (op === "Relu") { return [x[0].relu()]; }
+    if (op === "PRelu") {
+        const neg = TensorLazy.lazy(
+            x[0]
+        ).minimum(
+            TensorLazy.lazy(scalarLike(0, x[0]))
+        ).mul(
+            TensorLazy.lazy(x[1]).expand(x[0].shape)
+        );
+        return [TensorLazy.lazy(x[0]).relu().add(neg).eval()];
+    }
+    if (op === "DepthToSpace") {
+        // DCR: channel (i b + j) C + c goes to channel c at row h b + i, column w b + j (TensorFlow's order).
+        const b = node.int("blocksize", 1); const s = x[0].shape;
+        if (s.length !== 4 || b < 1 || b > s[1] || s[1] % (b * b) !== 0) { throw "an ONNX DepthToSpace has an invalid block size"; }
+        const c = s[1] / (b * b);
+        const mode = node.text("mode", "DCR");
+        if (mode === "CRD") {
+            return [x[0].reshape([s[0], c, b, b, s[2], s[3]]).permute([0, 1, 4, 2, 5, 3]).reshape([s[0], c, s[2] * b, s[3] * b])];
+        }
+        if (mode !== "DCR") { throw `an ONNX DepthToSpace has unknown mode ${mode}`; }
+        return [
+            x[0].reshape([s[0], b, b, c, s[2], s[3]]).permute([0, 3, 4, 1, 5, 2]).reshape([s[0], c, s[2] * b, s[3] * b])
+        ];
+    }
+    if (op === "Pad") {
+        if (node.text("mode", "constant") !== "constant") { throw "an ONNX Pad supports constant mode only"; }
+        let pads = node.ints("pads"); if (x.length > 1 && x[1].size() > 0) { pads = longsOf(x[1]); }
+        let y = x[0]; const rank = y.shape.length;
+        if (pads.length !== 2 * rank) { throw "an ONNX Pad needs two padding counts per axis"; }
+        const value = x.length > 2 && x[2].size() > 0 ? f64(x[2].host().flat()[0]) : 0;
+        for (const a of range(0, rank)) {
+            let parts: Vec<TensorCore.Tensor> = [];
+            for (const side of range(0, 2)) {
+                const count = pads[side * rank + a];
+                if (count < 0) { throw "an ONNX Pad crops"; }
+                let shape = y.shape; shape[a] = count;
+                if (count > 0) {
+                    const edge = TensorCore.full(shape, value);
+                    parts.push(TensorCore.placedOn(edge, y.gpu()));
+                }
+                if (side === 0) { parts.push(y); }
+            }
+            if (parts.length > 1) { y = TensorCore.concat(parts, a); }
+        }
+        return [y];
+    }
+    if (op === "Sqrt") { return [x[0].sqrt()]; }
+    if (op === "Identity") { return [x[0]]; }
+    if (op === "HardSigmoid") {
+        const alpha = node.find("alpha").map(a => a.f) ?? 0.2; const beta = node.find("beta").map(a => a.f) ?? 0.5;
+        const v = TensorLazy.lazy(
+            x[0]
+        ).mul(
+            TensorLazy.lazy(scalarLike(alpha, x[0]))
+        ).add(
+            TensorLazy.lazy(scalarLike(beta, x[0]))
+        );
+        return [
+            v.maximum(TensorLazy.lazy(scalarLike(0, x[0]))).minimum(TensorLazy.lazy(scalarLike(1, x[0]))).eval()
+        ];
+    }
+    if (op === "Clip") {
+        let y = x[0];
+        if (x.length > 1 && x[1].size() > 0) { y = y.maximum(scalarLike(f64(x[1].host().flat()[0]), y)); }
+        if (x.length > 2 && x[2].size() > 0) { y = y.minimum(scalarLike(f64(x[2].host().flat()[0]), y)); }
+        return [y];
+    }
+    if (op === "MatMul") {
+        const a = x[0]; const b = x[1];
+        if (b.shape.length === 2) { return [rowsTimes(a, b, false)]; }
+        if (a.shape.length === 3 && b.shape.length === 3) {
+            return [TensorCore.batchMatmul(a, false, b, false)];
+        }
+        throw `an ONNX MatMul of ranks ${a.shape.length} and ${b.shape.length}`;
+    }
+    if (op === "Concat") {
+        const axis = axisOf(node.int("axis", 0), x[0].shape.length);
+        return [TensorCore.concat(x, axis)];
+    }
+    if (op === "MaxPool") {
+        // A square window with the same pad on every side: at stride 1 with an odd kernel, the largest of shifted
+        // copies; else the pool kernel over the input padded with the lowest values.
+        const k = node.ints("kernel_shape"); const pads = node.ints("pads"); const strides = node.ints("strides");
+        const stride = strides.length === 2 ? strides[0] : 1; const pad = pads.length > 0 ? pads[0] : 0;
+        const ceilMode = node.int("ceil_mode", 0);
+        for (const v of pads) { if (v !== pad) { throw "an ONNX MaxPool pads its sides unevenly"; } }
+        if (k[0] !== k[1] || (strides.length === 2 && strides[0] !== strides[1])) {
+            throw "an ONNX MaxPool is not a square window at one stride";
+        }
+        const s = x[0].shape;
+        const padH = s[2] + 2 * pad; const padW = s[3] + 2 * pad;
+        const remH = (padH - k[0]) % stride; const remW = (padW - k[0]) % stride;
+        const extraH = ceilMode !== 0 && remH > 0 ? stride - remH : 0;
+        const extraW = ceilMode !== 0 && remW > 0 ? stride - remW : 0;
+        if (stride === 1 && k[0] % 2 === 1 && pad === k[0] / 2 && extraH === 0 && extraW === 0) {
+            return [maxPool(x[0], k[0], pad)];
+        }
+        const padded = edgedSide(edgedSide(x[0], 2, pad, pad + extraH, -3.4e38), 3, pad, pad + extraW, -3.4e38);
+        return [Conv.pool2d(padded, k[0], stride, false)];
+    }
+    if (op === "AveragePool") {
+        // Square windows with no pad (SCRFD's ResNet-D shortcuts: 2 x 2 at stride 2); ceil_mode changes nothing where
+        // the windows tile the input.
+        const k = node.ints("kernel_shape"); const pads = node.ints("pads"); const strides = node.ints("strides");
+        const stride = strides.length === 2 ? strides[0] : 1; const s = x[0].shape;
+        const tiles = (s[2] - k[0]) % stride === 0 && (s[3] - k[0]) % stride === 0;
+        for (const v of pads) { if (v !== 0) { throw "an ONNX AveragePool has a pad"; } }
+        if (k[0] !== k[1] || (strides.length === 2 && strides[0] !== strides[1]) || (node.int("ceil_mode", 0) !== 0 && !tiles)) {
+            throw "an ONNX AveragePool is not a square window at one stride";
+        }
+        return [Conv.pool2d(x[0], k[0], stride, true)];
+    }
+    if (op === "GlobalAveragePool") {
+        const s = x[0].shape;
+        return [x[0].sumTo([s[0], s[1], 1, 1]).mul(scalarLike(1 / f64(s[2] * s[3]), x[0]))];
+    }
+    if (op === "ReduceSum" || op === "ReduceMean" || op === "ReduceL2") { return [reduced(node, x)]; }
+    if (op === "Gelu") { return [node.text("approximate", "none") === "tanh" ? x[0].gelu() : x[0].geluErf()]; }
+    if (op === "Softmax") {
+        if (axisOf(node.int("axis", -1), x[0].shape.length) !== x[0].shape.length - 1) {
+            throw "an ONNX Softmax is not over the last axis";
+        }
+        return [x[0].softmax()];
+    }
+    if (op === "Gemm") {
+        const alpha = node.find("alpha").map(a => a.f) ?? 1; const beta = node.find("beta").map(a => a.f) ?? 1;
+        if (alpha !== 1 || beta !== 1 || node.int("transA", 0) !== 0) { throw "an ONNX Gemm scales or transposes A"; }
+        const y = rowsTimes(x[0], x[1], node.int("transB", 0) === 1);
+        return [x.length > 2 && x[2].size() > 0 ? y.add(TensorCore.placedOn(x[2], y.gpu())) : y];
+    }
+    if (op === "BatchNormalization") {
+        // The stored statistics as one scale and one shift a channel.
+        const w = x[1].host().flat();
+        const [scales, shifts] = normOf(node, w, x[2].host().flat(), x[3].host().flat(), x[4].host().flat());
+        let scale: Vec<f32> = []; let shift: Vec<f32> = [];
+        for (const c of range(0, w.length)) { scale.push(scales[c]); shift.push(shifts[c]); }
+        let shape: Vec<i64> = new Array(x[0].shape.length).fill(1); shape[1] = w.length;
+        return [x[0].mul(TensorCore.placedOn(TensorCore.fromData(shape, scale), x[0].gpu())).add(TensorCore.placedOn(TensorCore.fromData(shape, shift), x[0].gpu()))];
+    }
+    if (op === "Expand") {
+        // Each axis the longer of the two, the shapes aligned at their last axes.
+        const want = longsOf(x[1]); const have = x[0].shape; const rank = Math.maxI64(want.length, have.length);
+        let shape: Vec<i64> = [];
+        for (const i of range(0, rank)) {
+            const a = i - (rank - have.length); const b = i - (rank - want.length);
+            shape.push(Math.maxI64(a >= 0 ? have[a] : 1, b >= 0 ? want[b] : 1));
+        }
+        return [x[0].expand(shape)];
+    }
+    if (op === "Resize") {
+        const mode = node.text("mode", "nearest");
+        let scales = x.length > 2 ? x[2].host().flat() : [];
+        let shape = x[0].shape;
+        if (scales.length === 0 && x.length > 3) {
+            const sizes = longsOf(x[3]); scales = [];
+            for (const i of range(0, shape.length)) { scales.push(f64(sizes[i]) / f64(shape[i])); }
+        }
+        if (mode === "linear" && shape.length === 4 && scales[0] === 1 && scales[1] === 1) {
+            // Each of the last two axes through its interpolation matrix ([out, in]), as TensorFlow's
+            // ResizeBilinear: half_pixel samples at (o + 0.5) in / out - 0.5, align_corners at o (in - 1) / (out - 1),
+            // asymmetric at o in / out; the lower neighbor clamped at 0, the upper at in - 1.
+            const how = node.text("coordinate_transformation_mode", "half_pixel");
+            let y = x[0];
+            for (const axis of [3, 2]) {
+                const n = y.shape[axis]; const m = i64(Math.round(f64(n) * f64(scales[axis])));
+                let a: Vec<f32> = new Array(m * n).fill(0.0);
+                for (const o of range(0, m)) {
+                    let src = f64(o) * f64(n) / f64(m);
+                    if (how === "half_pixel") { src = (f64(o) + 0.5) * f64(n) / f64(m) - 0.5; }
+                    else if (how === "align_corners") { src = m > 1 ? f64(o) * f64(n - 1) / f64(m - 1) : 0; }
+                    const fl = Math.floor(src); const lerp = src - fl;
+                    const lo = Math.maxI64(i64(fl), 0); const hi = Math.minI64(i64(Math.ceil(src)), n - 1);
+                    a[o * n + Math.minI64(lo, n - 1)] += 1 - lerp; a[o * n + Math.maxI64(hi, 0)] += lerp;
+                }
+                const at = TensorCore.placedOn(TensorCore.fromData([m, n], a), y.gpu());
+                const s = y.shape;
+                if (axis === 3) {
+                    y = TensorCore.matmulT(
+                        y.reshape([s[0] * s[1] * s[2], n]), false, at, true
+                    ).reshape(
+                        [s[0], s[1], s[2], m]
+                    );
+                } else {
+                    const moved = y.permute([0, 1, 3, 2]).reshape([s[0] * s[1] * s[3], n]);
+                    y = TensorCore.matmulT(moved, false, at, true).reshape([s[0], s[1], s[3], m]).permute([0, 1, 3, 2]);
+                }
+            }
+            return [y];
+        }
+        // Nearest at a whole scale (asymmetric, floor) repeats each value: an axis of 1 after it, broadcast.
+        let wide: Vec<i64> = []; let big: Vec<i64> = []; let out: Vec<i64> = [];
+        for (const i of range(0, shape.length)) {
+            const s = i64(scales[i]);
+            if (f64(s) !== f64(scales[i]) || mode !== "nearest") {
+                throw "an ONNX Resize that is not nearest at whole scales";
+            }
+            wide.push(shape[i]); wide.push(1); big.push(shape[i]); big.push(s); out.push(shape[i] * s);
+        }
+        return [x[0].reshape(wide).expand(big).reshape(out)];
+    }
+    if (op === "Slice") {
+        const dims = x[0].shape;
+        const starts = longsOf(x[1]); const ends = longsOf(x[2]);
+        let axes: Vec<i64> = []; for (const i of range(0, starts.length)) { axes.push(i); }
+        if (x.length > 3 && x[3].size() > 0) { axes = longsOf(x[3]); }
+        let steps: Vec<i64> = new Array(starts.length).fill(1);
+        if (x.length > 4 && x[4].size() > 0) { steps = longsOf(x[4]); }
+        let y = x[0];
+        for (const i of range(0, axes.length)) {
+            const a = axisOf(axes[i], dims.length); const d = dims[a];
+            if (steps[i] < 1) { throw "an ONNX Slice steps back"; }
+            let s = starts[i] < 0 ? starts[i] + d : starts[i]; let e = ends[i] < 0 ? ends[i] + d : ends[i];
+            s = Math.minI64(Math.maxI64(s, 0), d); e = Math.minI64(Math.maxI64(e, s), d);
+            y = stepSlice(y, a, s, e, steps[i]);
+        }
+        return [y];
+    }
+    if (op === "Reshape") {
+        const want = longsOf(x[1]); let shape: Vec<i64> = [];
+        const allowZero = node.int("allowzero", 0);
+        if (allowZero !== 0 && allowZero !== 1) { throw "an ONNX Reshape allowzero must be 0 or 1"; }
+        if (allowZero === 1 && want.includes(0) && want.includes(-1)) { throw "an ONNX Reshape cannot combine literal zero and an inferred dimension"; }
+        for (const i of range(0, want.length)) {
+            if (want[i] === 0 && allowZero === 0 && i >= x[0].shape.length) { throw "an ONNX Reshape copies a missing axis"; }
+            shape.push(want[i] === 0 && allowZero === 0 ? x[0].shape[i] : want[i]);
+        }
+        return [x[0].reshape(shape)];
+    }
+    if (op === "Transpose") {
+        let perm = node.ints("perm");
+        if (perm.length === 0) {
+            for (const i of range(0, x[0].shape.length)) { perm.push(x[0].shape.length - 1 - i); }
+        }
+        return [x[0].permute(perm)];
+    }
+    if (op === "Flatten") {
+        const dims = x[0].shape; const a = axisOf(node.int("axis", 1), dims.length); let outer: i64 = 1;
+        for (const d of dims.slice(0, a)) { outer *= d; }
+        return [x[0].reshape([outer, x[0].size() / Math.maxI64(outer, 1)])];
+    }
+    if (op === "Gather") {
+        // The entries of x[0] along `axis` at the indices x[1] (a host tensor, negative from the end), in place of
+        // that axis: a shape's entries (Shape, then Gather) or rows.
+        const dims = x[0].shape; const a = axisOf(node.int("axis", 0), dims.length);
+        let parts: Vec<TensorCore.Tensor> = [];
+        for (const i of longsOf(x[1])) { const j = i < 0 ? i + dims[a] : i; parts.push(x[0].slice(a, j, j + 1)); }
+        const joined = parts.length === 1 ? parts[0] : TensorCore.concat(parts, a);
+        let shape = dims.slice(0, a).concat(x[1].shape).concat(dims.slice(a + 1, dims.length));
+        return [joined.contiguous().reshape(shape)];
+    }
+    if (op === "Squeeze" || op === "Unsqueeze") {
+        let axes = node.ints("axes"); if (x.length > 1) { axes = longsOf(x[1]); }
+        let shape = x[0].shape;
+        if (op === "Squeeze") {
+            let squeezed: Vec<bool> = new Array(shape.length).fill(false); let kept: Vec<i64> = [];
+            for (const a of axes) { squeezed[axisOf(a, shape.length)] = true; }
+            for (const i of range(0, shape.length)) {
+                if (!(axes.length === 0 ? shape[i] === 1 : squeezed[i])) { kept.push(shape[i]); }
+            }
+            return [x[0].reshape(kept)];
+        }
+        const rank = shape.length + axes.length;
+        let sorted: Vec<i64> = []; for (const a of axes) { sorted.push(axisOf(a, rank)); }
+        sorted.sort((p, q) => p - q);
+        for (const a of sorted) { shape.splice(a, 0, 1); }
+        return [x[0].reshape(shape)];
+    }
+    if (op === "Split") {
+        const axis = axisOf(node.int("axis", 0), x[0].shape.length);
+        let split = node.ints("split"); if (x.length > 1 && x[1].size() > 0) { split = longsOf(x[1]); }
+        if (split.length === 0) {
+            const count = node.outputs.length;
+            const total = x[0].shape[axis];
+            const chunk = total / count;
+            const rem = total % count;
+            for (const i of range(0, count)) { split.push(chunk + (i < rem ? 1 : 0)); }
+        }
+        let out: Vec<TensorCore.Tensor> = []; let at: i64 = 0;
+        for (const n of split) { out.push(x[0].slice(axis, at, at + n)); at += n; }
+        return out;
+    }
+    if (op === "Shape") {
+        const rank = x[0].shape.length; let dims: Vec<f32> = [];
+        const from = Math.maxI64(0, axisOf(node.int("start", 0), rank));
+        const to = Math.minI64(rank, axisOf(node.int("end", rank), rank));
+        for (const i of range(from, to)) { dims.push(f64(x[0].shape[i])); }
+        return [TensorCore.fromData([dims.length], dims)];
+    }
+    if (op === "Constant") {
+        match (node.find("value")) {
+            Option.some(a) => { const [_, t] = tensorOf(reader(a.proto)); return [t]; }
+            Option.none() => { throw "an ONNX Constant without a tensor value"; }
+        }
+    }
+    throw `the ONNX operator ${op} is not run`;
+}

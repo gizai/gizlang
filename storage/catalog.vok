@@ -1,0 +1,1557 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Metadata rows by value. One paged slot pool holds the rows; a small candidate write copies only touched paths.
+// A catalog that keeps key order (keyOrder: prefix scans, key-ordered traversal) or keeps its rows in native pages
+// finds a key in an Ordered index; any other catalog finds it in a persistent hash trie (a walk of small nodes, where
+// an Ordered put copies and writes back pages) and is traversed in slot order. Container COW is structural; a T
+// containing Ref/Cell keeps that value's own shared-mutation semantics rather than gaining transitive immutability.
+import {newPageDirectory, newHashTrie, HASH_COLLIDED, sort} from "vok/collections";
+
+import * as Memory from "vok/memory";
+import {writeU64BE, writeU32LE} from "vok/text";
+import {I64_MAX} from "vok/math";
+import {IoError, osError, INVALID_ARGUMENT} from "vok/system";
+import {crc32c} from "vok/compress";
+import {
+    Ordered,
+    OrderedUpdate,
+    Pos,
+    newOrdered,
+    nativeOrdered,
+    adoptOrdered,
+    OrderedPosition,
+    orderedPosition,
+    bindOrdered,
+    writeOrderedPosition,
+    prefixEnd,
+    PagedOrdered,
+    OrderedCursor,
+    OrderedEntry,
+    OrderedEdit,
+    buildOrderedPagesContext,
+    OrderedPages,
+    MIN_ORDERED_PAGE_BYTES,
+    MAX_ORDERED_PAGE_BYTES,
+    ORDERED_HEIGHT,
+    ORDERED_HEAD,
+    ORDERED_BRANCH_BYTES
+} from "./ordered.vok";
+import {
+    File,
+    NativePages,
+    withPages,
+    PageCache,
+    ResourceContext,
+    ResourceLease,
+    StoredPage,
+    LeasedPage,
+    STORED_OBJECT_BYTES,
+    STORED_PATH_BYTES,
+    RESOURCE_CORRUPT,
+    RESOURCE_STALE
+} from "./disk.vok";
+import {
+    orderBytes, reader, Reader, writeBlob, writeInt, writeFlag, WORD_BYTES, ORDERED_END_BYTES
+} from "./codec.vok";
+type Row<T> = {key: bytes; serial: i64; value: T;};
+/** KEYS: the key index of a key-ordered or native catalog (prefix scans, key order, a native root). HASHED: the hash of
+ * each key to its slot in every catalog but a key-ordered one in memory, or HASH_COLLIDED for a hash of more than one
+ * key, whose keys are in COLLIDED. A native catalog builds it from its keys when it is adopted. */
+type Pages<T> = {
+    rows: PageDirectory<Option<Row<T>>>;
+    free: PageDirectory<i64>;
+    keys: Ordered;
+    hashed: HashTrie;
+    collided: Vec<Collided>;
+    wide: i64;
+    serial: i64;
+    keyOrder: bool;
+    native: Option<Ref<NativeRows<T>>>;
+};
+type Collided = {hash: u64; key: bytes; slot: i64;};
+
+export type Catalog<T> = {_pages: Vec<Pages<T>>; length: i64; _nodes: i64; _slots: i64;};
+/** A traversal of the key index (TREE, from POSITION, under PREFIX), or of the slots from SLOT (BYSLOT). */
+export type Cursor<T> = {
+    _catalog: Catalog<T>;
+    _tree: Ordered;
+    _position: Pos;
+    _prefix: bytes;
+    _bySlot: bool;
+    _slot: i64;
+    _keys: Vec<bytes>;
+    _vals: Vec<i64>;
+    _taken: i64;
+};
+// A cursor reads the index in runs (Ordered.run), first CURSOR_RUN entries, then twice as many each time up to
+// CURSOR_MOST_RUN: a lookup of one entry reads few, a listing reads a leaf at a time.
+const CURSOR_RUN: i64 = 8; const CURSOR_MOST_RUN: i64 = 512;
+export function newCatalog<T>(keyOrder: bool): Catalog<T> {
+    const none: Vec<Collided> = [];
+    return Catalog(
+        [
+            Pages<T>(
+                newPageDirectory<Option<Row<T>>>(),
+                newPageDirectory<i64>(),
+                newOrdered(),
+                newHashTrie(),
+                none,
+                0,
+                0,
+                keyOrder,
+                Option.none<Ref<NativeRows<T>>>()
+            )
+        ],
+        0,
+        0,
+        0
+    );
+}
+/** The catalog keeps its keys in the Ordered index (KEYS). */
+function Pages.indexed<T>(self: Pages<T>): bool { return self.keyOrder || self.native.isSome(); }
+/** The catalog finds a key by its hash (HASHED). */
+function Pages.hashedLookup<T>(self: Pages<T>): bool { return !self.keyOrder || self.native.isSome(); }
+/** The hash of KEY: of an 8-byte key (an inode or handle id), a bijection of its bits, so two such keys never share it. */
+function keyHash(key: bytes): u64 { if (key.length === 8) { return key.readU64BE(0).hash(); } return key.hash(); }
+/** The slot of KEY by its hash walk. The row it names holds KEY unless another key shares the hash: the row's key is
+ * read to check, but not for an 8-byte key while every key has 8 bytes (WIDE: the keys of another length). */
+function Pages.hashedSlot<T>(self: Pages<T>, key: bytes): Option<i64> {
+    match (self.hashed.get(keyHash(key))) {
+        Option.none() => { return Option.none<i64>(); } Option.some(slot) => {
+            if (slot === HASH_COLLIDED) {
+                for (const c of self.collided) { if (c.key === key) { return Option.some(c.slot); } }
+                return Option.none<i64>();
+            }
+            if (key.length === 8 && self.wide === 0) { return Option.some(slot); }
+            match (rowHeadAt(self, slot)) {
+                Option.some(head) => { if (head.key === key) { return Option.some(slot); } }
+                Option.none() => {}
+            }
+            return Option.none<i64>();
+        }
+    }
+}
+function Pages.slotOf<T>(self: Pages<T>, key: bytes): Option<i64> {
+    if (!self.hashedLookup()) { return self.keys.get(key); }
+    return self.hashedSlot(key);
+}
+/** KEY, absent before (the caller found no slot for it), now at SLOT, whose row holds it. */
+function Pages.addKey<T>(self: mut Pages<T>, key: bytes, slot: i64): void {
+    if (self.indexed()) {
+        self.keys.putFresh(key, slot);
+    } if (self.hashedLookup()) {
+        self.addHash(key, slot);
+    }
+}
+function Pages.addHash<T>(self: mut Pages<T>, key: bytes, slot: i64): void {
+    const hash = keyHash(key); if (key.length !== 8) { self.wide += 1; }
+    match (self.hashed.get(hash)) {
+        Option.none() => { self.hashed.put(hash, slot); }
+        Option.some(other) => {
+            if (other !== HASH_COLLIDED) {
+                self.collided.push(Collided(hash, rowHeadAt(self, other)!.key, other));
+                self.hashed.put(hash, HASH_COLLIDED);
+            }
+            self.collided.push(Collided(hash, key, slot));
+        }
+    }
+}
+/** KEY leaves the index. */
+function Pages.dropKey<T>(self: mut Pages<T>, key: bytes): void {
+    if (self.indexed()) {
+        assert(self.keys.removePresent(key));
+    } if (self.hashedLookup()) {
+        self.dropHash(key);
+    }
+}
+/** KEY leaves the hash. A hash left with one key names its slot again. */
+function Pages.dropHash<T>(self: mut Pages<T>, key: bytes): void {
+    const hash = keyHash(key);
+    if (key.length !== 8) { self.wide -= 1; }
+    if (self.hashed.get(hash)! !== HASH_COLLIDED) { assert(self.hashed.remove(hash)); return; }
+    let kept: Vec<Collided> = [];
+    let left: Vec<Collided> = [];
+    for (const c of self.collided) {
+        if (c.key === key) { continue; }
+        kept.push(c);
+        if (c.hash === hash) { left.push(c); }
+    }
+    if (left.length === 1) {
+        self.hashed.put(hash, left[0].slot);
+        let rest: Vec<Collided> = [];
+        for (const c of kept) { if (c.hash !== hash) { rest.push(c); } }
+        kept = rest;
+    }
+    self.collided = kept;
+}
+/** Explicit recovery/import into an existing owner; no retained row vector. */
+export function copyCatalog<T>(
+    source: Catalog<T>, target: Catalog<T>, project: (row: T) => T throws string
+): Catalog<T> throws string {
+    let candidate = target;
+    let cursor = source.cursor();
+    while (true) {
+        const slot = cursor.nextSlot();
+        if (!slot.isSome()) { break; }
+        const key = source.keyAtSlot(slot!);
+        const row = source.getAtSlot(slot!);
+        if (!key.isSome() || !row.isSome()) { throw "catalog import lost its captured row"; }
+        candidate.put(key!, project(row!));
+    }
+    return candidate;
+}
+function serialKey(serial: i64): bytes { let out = b""; writeU64BE(out, u64(serial)); return out; }
+/** The pages, moved out of the box for a write: unshared, so the write changes them in place; a version that shares
+ * them (a copy of the catalog) keeps its own, and the write copies only what it changes. The caller puts them back. */
+function Catalog.take<T>(self: mut Catalog<T>): Pages<T> {
+    const pages = self._pages[0];
+    self._pages = [];
+    return pages;
+}
+export function Catalog.resetWork<T>(self: mut Catalog<T>): void { self._nodes = 0; self._slots = 0; }
+export function Catalog.pathWork<T>(self: Catalog<T>): Vec<i64> { return [self._nodes, self._slots]; }
+/** Allocated semantic row slots, including reusable holes; excludes cache bytes. */
+export function Catalog.capacity<T>(self: Catalog<T>): i64 {
+    const pages = self._pages[0];
+    if (pages.native.isSome()) { return Memory.load(pages.native!).slots; }
+    return pages.rows.count();
+}
+/** Preserve measured candidate work when the caller rolls logical state back. */
+export function Catalog.copyWorkFrom<T>(self: mut Catalog<T>, source: Catalog<T>): void {
+    self._nodes = source._nodes;
+    self._slots = source._slots;
+}
+function Catalog.charge<T>(self: mut Catalog<T>, work: Vec<i64>): void {
+    self._nodes += work[0];
+    self._slots += work[1];
+}
+function Catalog.chargeIndex<T>(self: mut Catalog<T>, tree: Ordered): void {
+    self._nodes += tree.directoryNodes;
+    self._slots += tree.directorySlots;
+}
+export function Catalog.slot<T>(self: Catalog<T>, key: bytes): Option<i64> { return self._pages[0].slotOf(key); }
+export function Catalog.getAtSlot<T>(self: Catalog<T>, slot: i64): Option<T> {
+    const row = rowAt(self._pages[0], slot);
+    if (!row.isSome()) { return Option.none(); }
+    return Option.some(row!.value);
+}
+/** Recovery reads untrusted durable rows without converting corruption to a fault. */
+export function Catalog.getAtSlotChecked<T>(self: Catalog<T>, slot: i64): Option<T> throws IoError {
+    const row = checkedRowAt(self._pages[0], slot);
+    if (!row.isSome()) { return Option.none(); }
+    return Option.some(row!.value);
+}
+export function Catalog.keyAtSlot<T>(self: Catalog<T>, slot: i64): Option<bytes> {
+    const row = rowHeadAt(self._pages[0], slot);
+    if (!row.isSome()) { return Option.none(); }
+    return Option.some(row!.key);
+}
+export function Catalog.serialAtSlot<T>(self: Catalog<T>, slot: i64): Option<i64> {
+    const row = rowHeadAt(self._pages[0], slot);
+    if (!row.isSome()) { return Option.none(); }
+    return Option.some(row!.serial);
+}
+export function Catalog.get<T>(self: Catalog<T>, key: bytes): Option<T> { match (self.slot(key)) {
+    Option.none() => { return Option.none(); }
+    Option.some(slot) => { return self.getAtSlot(slot); }
+}}
+/** Recovery checks a row against its sole canonical identity in one traversal.
+ * The unique lookup tree proves distinct identities; no pairwise row scan or
+ * second persistent index is needed. Slot-preserving candidate edits cannot
+ * silently change a row's identity without the owner's rekey operation. */
+export function Catalog.keysMatch<T>(self: Catalog<T>, keyOf: (value: T) => bytes): bool {
+    const pages = self._pages[0];
+    if (self.length < 0 || (pages.indexed() && pages.keys.count() !== self.length)) { return false; }
+    let cursor = self.cursor(); let count = 0; while (true) {
+        const slot = cursor.nextSlot();
+        if (!slot.isSome()) { break; }
+        if (count >= self.length) { return false; }
+        const stored = rowAt(pages, slot!);
+        if (!stored.isSome()) { return false; }
+        const row = stored!;
+        const canonical = keyOf(row.value);
+        const indexed = pages.slotOf(canonical);
+        if (
+            row.serial < 0
+                || row.serial >= pages.serial
+                || canonical !== row.key
+                || !indexed.isSome()
+                || indexed! !== slot!
+        ) {
+            return false;
+        }
+        count += 1;
+    } return count === self.length;
+}
+export function Catalog.setAtSlot<T>(self: mut Catalog<T>, slot: i64, value: T): bool {
+    let pages = self.take();
+    const done = setIn(self, pages, slot, value);
+    self._pages = [pages];
+    return done;
+}
+function setIn<T>(self: mut Catalog<T>, pages: mut Pages<T>, slot: i64, value: T): bool {
+    const existing = rowHeadAt(pages, slot);
+    if (!existing.isSome()) { return false; }
+    const head = existing!;
+    setRow(pages, slot, Option.some<Row<T>>(Row(head.key, head.serial, value)), false);
+    self.charge(pages.rows.pathWork());
+    return true;
+}
+/** Existing keys keep their slot. Removed slots are recycled. */
+export function Catalog.put<T>(self: mut Catalog<T>, key: bytes, value: T): bool throws string {
+    let pages = self.take();
+    try {
+        return putIn(self, pages, key, value);
+    } finally {
+        self._pages = [pages];
+    }
+}
+function putIn<T>(self: mut Catalog<T>, pages: mut Pages<T>, key: bytes, value: T): bool throws string {
+    const old = pages.slotOf(key);
+    if (old.isSome()) { assert(setIn(self, pages, old!, value)); return false; }
+    if (pages.serial === 9223372036854775807) { throw "catalog insertion serial exhausted"; }
+    const entry: Row<T> = {key: key, serial: pages.serial, value: value};
+    const row = Option.some<Row<T>>(entry);
+    let slot = pages.rows.count();
+    if (pages.native.isSome()) {
+        let native = Memory.load(pages.native!);
+        slot = native.slots;
+        if (native.free.count() > 0) {
+            const reused = native.free.firstEntry()!;
+            slot = reused.value;
+            native.free.remove(reused.key);
+        } else {
+            if (native.slots === 9223372036854775807) { throw "native catalog slots exhausted"; }
+            native.slots += 1;
+        }
+        pages.native = Option.some(Memory.create(native));
+        setRow(pages, slot, row, true);
+    } else if (pages.free.count() > 0) {
+        slot = pages.free.pop()!;
+        self.charge(pages.free.pathWork());
+        assert(pages.rows.set(slot, row));
+    } else {
+        slot = pages.rows.append(row);
+    }
+    self.charge(pages.rows.pathWork());
+    pages.addKey(key, slot);
+    if (pages.indexed()) { self.chargeIndex(pages.keys); }
+    pages.serial += 1;
+    self.length += 1;
+    return true;
+}
+export function Catalog.remove<T>(self: mut Catalog<T>, key: bytes): bool {
+    let pages = self.take();
+    const done = removeIn(self, pages, key);
+    self._pages = [pages];
+    return done;
+}
+function removeIn<T>(self: mut Catalog<T>, pages: mut Pages<T>, key: bytes): bool {
+    const old = pages.slotOf(key);
+    if (!old.isSome()) { return false; }
+    const slot = old!;
+    pages.dropKey(key);
+    if (pages.indexed()) { self.chargeIndex(pages.keys); }
+    setRow(pages, slot, Option.none<Row<T>>(), false);
+    self.charge(pages.rows.pathWork());
+    if (pages.native.isSome()) {
+        let native = Memory.load(pages.native!);
+        native.free.put(serialKey(slot), slot);
+        pages.native = Option.some(Memory.create(native));
+    } else {
+        pages.free.append(slot)!;
+    }
+    self.charge(pages.free.pathWork());
+    self.length -= 1;
+    return true;
+}
+/** Rename one canonical key without moving its slot. */
+export function Catalog.rekey<T>(self: mut Catalog<T>, oldKey: bytes, newKey: bytes, value: T): bool throws string {
+    let pages = self.take();
+    try {
+        return rekeyIn(self, pages, oldKey, newKey, value);
+    } finally {
+        self._pages = [pages];
+    }
+}
+function rekeyIn<T>(
+    self: mut Catalog<T>, pages: mut Pages<T>, oldKey: bytes, newKey: bytes, value: T
+): bool throws string {
+    const existing = pages.slotOf(oldKey);
+    if (!existing.isSome()) { return false; }
+    if (oldKey !== newKey && pages.slotOf(newKey).isSome()) { throw "catalog key collision"; }
+    const slot = existing!;
+    const head = rowHeadAt(pages, slot)!;
+    if (oldKey !== newKey && pages.indexed()) {
+        assert((pages.keys.rekey(oldKey, newKey, slot)));
+        self.chargeIndex(pages.keys);
+    }
+    // The hash drops the old key while its row still holds it, and adds the new one once the row holds that.
+    if (oldKey !== newKey && pages.hashedLookup()) { pages.dropHash(oldKey); }
+    setRow(pages, slot, Option.some<Row<T>>(Row(newKey, head.serial, value)), false);
+    if (oldKey !== newKey && pages.hashedLookup()) { pages.addHash(newKey, slot); }
+    self.charge(pages.rows.pathWork()); return true;
+}
+/** The slot of the row at RANK in traversal order (Catalog.cursor). A hashed catalog with recycled holes walks its slots. */
+export function Catalog.slotAtRank<T>(self: Catalog<T>, rank: i64): i64 {
+    const pages = self._pages[0];
+    if (pages.indexed()) {
+        const position = pages.keys.atRank(rank);
+        assert(position.node >= 0);
+        return pages.keys.valAt(position);
+    }
+    assert(rank >= 0 && rank < self.length);
+    if (pages.rows.count() === self.length) { return rank; }
+    let seen = 0;
+    let cursor = self.cursor();
+    let slot = cursor.nextSlot();
+    while (slot.isSome()) { if (seen === rank) { return slot!; } seen += 1; slot = cursor.nextSlot(); }
+    assert(false);
+}
+export function Catalog.at<T>(self: Catalog<T>, rank: i64): T { return self.getAtSlot(self.slotAtRank(rank))!; }
+/** Every row: in key order when the catalog finds its keys in the Ordered index, else in slot order. */
+export function Catalog.cursor<T>(self: Catalog<T>): Cursor<T> {
+    const pages = self._pages[0];
+    return Cursor(self, pages.keys, pages.keys.first(), b"", !pages.indexed(), 0, [], [], 0);
+}
+/** Prefix cursors use the key index of a key-ordered or native catalog; traversal owns the captured immutable catalog
+ * and never materializes every row into a Vec. */
+export function Catalog.keyed<T>(self: Catalog<T>, prefix: bytes): Cursor<T> {
+    const tree = self._pages[0].keys;
+    assert(self._pages[0].indexed());
+    if (tree.storedRoot().isSome() && tree.prefixCount(prefix) === 0) {
+        return Cursor(self, tree, Pos(-1, 0), prefix, false, 0, [], [], 0);
+    }
+    return Cursor(self, tree, tree.seek(prefix), prefix, false, 0, [], [], 0);
+}
+export function Catalog.keyedAfter<T>(self: Catalog<T>, prefix: bytes, after: bytes): Cursor<T> {
+    const tree = self._pages[0].keys;
+    assert(self._pages[0].indexed());
+    let key = after;
+    if (key < prefix) { key = prefix; }
+    let position = tree.seek(key);
+    if (position.node >= 0 && tree.keyAt(position) === after) { position = tree.next(position); }
+    return Cursor(self, tree, position, prefix, false, 0, [], [], 0);
+}
+export function Catalog.last<T>(self: Catalog<T>, prefix: bytes): Option<T> {
+    const tree = self._pages[0].keys;
+    assert(self._pages[0].indexed());
+    let position = tree.last();
+    match (prefixEnd(prefix)) { Option.none() => {} Option.some(end) => { position = tree.before(end); } }
+    if (position.node < 0) { return Option.none(); }
+    const key = tree.keyAt(position);
+    if (key.indexOf(prefix, 0) !== 0) { return Option.none(); }
+    return self.getAtSlot(tree.valAt(position));
+}
+export function Cursor.nextSlot<T>(self: mut Cursor<T>): Option<i64> {
+    if (self._bySlot) {
+        const rows = self._catalog._pages[0].rows;
+        while (self._slot < rows.count()) {
+            const slot = self._slot;
+            self._slot += 1;
+            if (rows.get(slot)!.isSome()) { return Option.some(slot); }
+        }
+        return Option.none();
+    }
+    if (self._taken >= self._keys.length) {
+        if (self._position.node < 0) { return Option.none(); }
+        let n = self._keys.length * 2;
+        if (n < CURSOR_RUN) { n = CURSOR_RUN; } else if (n > CURSOR_MOST_RUN) { n = CURSOR_MOST_RUN; }
+        const run = self._tree.run(self._position, false, n);
+        self._keys = run.keys; self._vals = run.vals; self._taken = 0; self._position = run.past;
+        if (self._keys.length === 0) { return Option.none(); }
+    }
+    const at = self._taken;
+    if (self._keys[at].indexOf(self._prefix, 0) !== 0) {
+        self._position = Pos(-1, 0); self._keys = []; self._vals = []; self._taken = 0;
+        return Option.none();
+    }
+    self._taken += 1;
+    return Option.some(self._vals[at]);
+}
+export function Cursor.next<T>(self: mut Cursor<T>): Option<T> {
+    const slot = self.nextSlot();
+    if (!slot.isSome()) { return Option.none(); }
+    return self._catalog.getAtSlot(slot!);
+}
+
+// A catalog's physical form uses the same ordered pages and cache as native DB
+// segments. Semantic codecs stay with their callers. Index separators carry only
+// the canonical key and a bounded value descriptor, never the value bytes.
+const CATALOG_VALUE_HEAD = b"GIZCAT01";
+const CATALOG_DESCRIPTOR_BYTES: i64 = 12; // One i64 length followed by one u32 CRC.
+const CATALOG_RETAINED_COPIES: i64 = 4;
+const CATALOG_BUILD_METADATA_BYTES: i64 = 4096;
+const CATALOG_CURSOR_METADATA_BYTES: i64 = 128;
+const CATALOG_UPDATE_METADATA_BYTES: i64 = 2048;
+export type StoredCatalog = {index: PagedOrdered; dataPath: string; dataEnd: i64; maxValueBytes: i64;};
+export type CatalogPosition = {index: OrderedPosition; dataEnd: i64; maxValueBytes: i64;};
+export function catalogPosition(root: StoredCatalog): CatalogPosition {
+    return { index: orderedPosition(root.index), dataEnd: root.dataEnd, maxValueBytes: root.maxValueBytes };
+}
+export function bindCatalog(position: CatalogPosition, owner: Ref<NativePages>): StoredCatalog {
+    const pages = Memory.load(owner);
+    return {
+        index: bindOrdered(position.index, pages.object, pages.indexPath),
+        dataPath: pages.dataPath,
+        dataEnd: position.dataEnd,
+        maxValueBytes: position.maxValueBytes
+    };
+}
+export function writeCatalogPosition(out: mut bytes, position: CatalogPosition): void {
+    writeOrderedPosition(out, position.index);
+    writeInt(out, position.dataEnd);
+    writeInt(out, position.maxValueBytes);
+}
+export function Reader.catalogPosition(self: mut Reader): CatalogPosition {
+    const index = self.orderedPosition();
+    const end = self.int64();
+    const max = self.int64();
+    if (end < 0 || max < 0 || max > MAX_ORDERED_PAGE_BYTES) { self.bad = true; }
+    return { index, dataEnd: end, maxValueBytes: max };
+}
+export type CatalogInput = {key: bytes; value: bytes;};
+export type CatalogAddress = {key: bytes; page: StoredPage;};
+export type CatalogPages = {catalog: StoredCatalog; indexEnd: i64;};
+export type CatalogUpdate = {catalog: StoredCatalog; indexEnd: i64; changed: bool; fresh: bool;};
+export type StoredCatalogCursor = {
+    catalog: StoredCatalog;
+    cursor: OrderedCursor;
+    prefix: bytes;
+    lease: ResourceLease;
+    ended: bool;
+    fault: Option<IoError>;
+};
+type CatalogBuild = {previous: Option<bytes>; end: i64; pending: bytes;};
+export function StoredCatalog.valid(self: StoredCatalog): bool {
+    return self.dataPath !== ""
+        && self.dataPath.byteLength <= STORED_PATH_BYTES
+        && self.dataPath !== self.index.root.path
+        && self.dataEnd >= 0
+        && self.maxValueBytes >= 0
+        && self.maxValueBytes <= MAX_ORDERED_PAGE_BYTES
+        && self.index.root.object.length === STORED_OBJECT_BYTES
+        && self.index.root.path !== ""
+        && self.index.root.path.byteLength <= STORED_PATH_BYTES
+        && self.index.root.offset >= 0
+        && self.index.root.length >= ORDERED_HEAD
+        && self.index.root.length <= self.index.maxPageBytes
+        && self.index.root.length <= I64_MAX - self.index.root.offset
+        && self.index.count >= 0
+        && self.index.height >= 0
+        && self.index.height<ORDERED_HEIGHT
+        && self.index.maxPageBytes >= MIN_ORDERED_PAGE_BYTES
+        && self.index.maxPageBytes <= MAX_ORDERED_PAGE_BYTES;
+}
+function catalogPrefix(key: bytes, maxPageBytes: i64): bytes throws IoError {
+    const limit = (maxPageBytes - ORDERED_HEAD) / 2 - ORDERED_BRANCH_BYTES - CATALOG_DESCRIPTOR_BYTES;
+    if (key.length > limit - ORDERED_END_BYTES) { throw (osError(INVALID_ARGUMENT)); }
+    let out = b"";
+    orderBytes(out, key);
+    if (out.length > limit) { throw (osError(INVALID_ARGUMENT)); }
+    return out;
+}
+function catalogDescriptor(prefix: bytes, length: i64, crc: u64): bytes {
+    let out = prefix;
+    writeU64BE(out, u64(length));
+    writeU32LE(out, crc);
+    return out;
+}
+function StoredCatalog.decodeAddress(self: StoredCatalog, entry: OrderedEntry): CatalogAddress throws IoError {
+    let r = reader(entry.key);
+    const key = r.orderedBlob();
+    if (r.bad || entry.key.length - r.at !== CATALOG_DESCRIPTOR_BYTES) { throw (osError(RESOURCE_CORRUPT)); }
+    const length = entry.key.readU64BE(r.at); const crc = entry.key.readU32LE(r.at + WORD_BYTES);
+    if (
+        length<u64(CATALOG_VALUE_HEAD.length)
+            || length > u64(self.maxValueBytes + CATALOG_VALUE_HEAD.length)
+            || entry.value < 0
+            || entry.value > self.dataEnd
+            || length > u64(self.dataEnd - entry.value)
+    ) {
+        throw (osError(RESOURCE_CORRUPT));
+    }
+    return
+    {
+        key: key,
+        page: {
+            object: self.index.root.object, path: self.dataPath, offset: entry.value, length: i64(length), crc: crc
+        }
+    }
+    ;
+}
+/** Caller-owned staging files, sorted unique canonical keys and one admitted input
+ * at a time. The result is an unpublished root; Store/Journal still own sync and
+ * atomic visibility. An error truncates both appended tails, never an old root. */
+export function buildCatalogPagesContext(
+    data: File,
+    index: File,
+    dataPath: string,
+    indexPath: string,
+    object: bytes,
+    credits: ResourceContext,
+    maxPageBytes: i64,
+    maxValueBytes: i64,
+    pull: () => Option<CatalogInput> throws IoError
+): CatalogPages throws IoError {
+    if (
+        dataPath === ""
+            || dataPath.byteLength > STORED_PATH_BYTES
+            || dataPath === indexPath
+            || indexPath === ""
+            || indexPath.byteLength > STORED_PATH_BYTES
+            || object.length !== STORED_OBJECT_BYTES
+            || maxPageBytes<MIN_ORDERED_PAGE_BYTES
+            || maxPageBytes > MAX_ORDERED_PAGE_BYTES
+            || maxValueBytes < 0
+            || maxValueBytes > MAX_ORDERED_PAGE_BYTES
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    using grant = credits.hold(
+        maxValueBytes * CATALOG_RETAINED_COPIES + maxPageBytes * (CATALOG_RETAINED_COPIES + 2) + CATALOG_BUILD_METADATA_BYTES,
+        0
+    );
+    const start = data.size();
+    if (start < 0) { throw osError(RESOURCE_CORRUPT); }
+    const state = Memory.create<CatalogBuild>({previous: undefined, end: start, pending: b""});
+    const next = (): Option<OrderedEntry> throws IoError => {
+        const incoming = pull();
+        // Take sole ownership so appending does not copy each staged prefix.
+        let build = Memory.take(state);
+        try {
+            if (incoming === undefined) {
+                if (build.pending.length > 0) {
+                    data.writeExact(build.end - build.pending.length, build.pending); build.pending = b"";
+                }
+                return Option.none<OrderedEntry>();
+            }
+            const row = incoming;
+            if (row.value.length > maxValueBytes || (build.previous !== undefined && row.key <= build.previous!)) {
+                throw osError(INVALID_ARGUMENT);
+            }
+            const prefix = catalogPrefix(row.key, maxPageBytes);
+            const length = row.value.length + CATALOG_VALUE_HEAD.length;
+            if (length > I64_MAX - build.end) { throw osError(INVALID_ARGUMENT); }
+            const wire = CATALOG_VALUE_HEAD + row.value;
+            const at = build.end;
+            // Keep at most one index page of value bytes, charged above. A larger value writes directly.
+            if (build.pending.length > 0 && length > maxPageBytes - build.pending.length) {
+                data.writeExact(build.end - build.pending.length, build.pending); build.pending = b"";
+            }
+            if (length > maxPageBytes) { data.writeExact(at, wire); }
+            else { build.pending += wire; }
+            build.end += length;
+            build.previous = row.key;
+            return Option.some<OrderedEntry>({key: catalogDescriptor(prefix, length, crc32c(wire)), value: at});
+        } finally { Memory.store(state, build); }
+    };
+    let built: Option<OrderedPages> = undefined;
+    let failed: Option<IoError> = undefined;
+    try { built = buildOrderedPagesContext(index, indexPath, object, credits, maxPageBytes, next); } catch (e) {
+        failed = e;
+    }
+    const end = Memory.load(state).end;
+    Memory.store(state, {previous: undefined, end: 0, pending: b""});
+    // A failed rollback is raised before the build's failure.
+    if (built === undefined) { data.truncateExact(start); throw failed!; }
+    const done = built;
+    return {
+        catalog: {index: done.tree, dataPath: dataPath, dataEnd: end, maxValueBytes: maxValueBytes},
+        indexEnd: done.end
+    };
+}
+/** Full-key lookup and prefix traversal share the one physical index. Returned
+ * addresses refer to immutable bytes; they do not make those bytes resident. */
+export function StoredCatalog.keyedContext(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, prefix: bytes
+): StoredCatalogCursor throws IoError {
+    if (!self.valid()) { throw (osError(INVALID_ARGUMENT)); }
+    const encoded = catalogPrefix(prefix, self.index.maxPageBytes);
+    return self.openCursor(cache, credits, prefix, encoded.slice(0, encoded.length - ORDERED_END_BYTES));
+}
+export function StoredCatalog.keyedAfterContext(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, prefix: bytes, after: bytes
+): StoredCatalogCursor throws IoError {
+    if (!self.valid()) { throw (osError(INVALID_ARGUMENT)); }
+    const encoded = catalogPrefix(prefix, self.index.maxPageBytes);
+    const marker = catalogPrefix(after, self.index.maxPageBytes);
+    let lower = encoded.slice(0, encoded.length - ORDERED_END_BYTES);
+    const upper = prefixEnd(marker)!;
+    if (upper > lower) { lower = upper; }
+    return self.openCursor(cache, credits, prefix, lower);
+}
+/** Ascending traversal from a complete canonical key, without a prefix filter. */
+export function StoredCatalog.seekContext(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, key: bytes
+): StoredCatalogCursor throws IoError {
+    if (!self.valid()) { throw (osError(INVALID_ARGUMENT)); }
+    const lower = catalogPrefix(key, self.index.maxPageBytes);
+    return self.openCursor(cache, credits, b"", lower);
+}
+function StoredCatalog.openCursor(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, prefix: bytes, lower: bytes
+): StoredCatalogCursor throws IoError {
+    // The grant covers the retained prefix and one decoded canonical key. A
+    // caller retaining many returned descriptors admits that collection itself.
+    const lease = credits.reserve(
+        self.index.maxPageBytes * CATALOG_RETAINED_COPIES + prefix.length * CATALOG_RETAINED_COPIES + CATALOG_CURSOR_METADATA_BYTES,
+        0
+    );
+    try {
+        const cursor = self.index.seekContext(cache, credits, lower); return
+        {catalog: self, cursor: cursor, prefix: prefix, lease: lease, ended: false, fault: undefined}
+        ;
+    } catch (e) { credits.giveBack(lease); throw e; }
+}
+export function StoredCatalogCursor.nextContext(
+    self: mut StoredCatalogCursor, cache: mut PageCache, credits: ResourceContext
+): Option<CatalogAddress> throws IoError {
+    if (self.cursor.closed || !credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    if (self.ended) { return undefined; }
+    if (self.fault !== undefined) { throw self.fault!; }
+    const next = self.cursor.nextContext(cache, credits);
+    if (next === undefined) { self.ended = true; return undefined; }
+    try {
+        const row = self.catalog.decodeAddress(next);
+        if (row.key.indexOf(self.prefix, 0) !== 0) { self.ended = true; return undefined; }
+        return row;
+    } catch (e) { self.fault = e; throw e; }
+}
+export function StoredCatalogCursor.closeContext(
+    self: mut StoredCatalogCursor, credits: ResourceContext
+): bool throws IoError {
+    if (!credits.valid(self.lease)) { throw (osError(RESOURCE_STALE)); }
+    self.cursor.closeContext(credits);
+    self.prefix = b"";
+    self.ended = true;
+    return credits.release(self.lease);
+}
+export function StoredCatalog.addressContext(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, key: bytes
+): Option<StoredPage> throws IoError {
+    if (!self.valid()) { throw (osError(INVALID_ARGUMENT)); }
+    const prefix = catalogPrefix(key, self.index.maxPageBytes);
+    // Resident decoded index pages answer without a cursor, a grant or a pin (PagedOrdered.residentEntries).
+    const entries = self.index.residentEntries(cache, prefix, 1);
+    if (entries !== undefined) {
+        if (entries.length === 0) { return undefined; }
+        const found = self.decodeAddress(entries[0]);
+        if (found.key !== key) { return undefined; }
+        return found.page;
+    }
+    using grant = credits.hold(
+        self.index.maxPageBytes * CATALOG_RETAINED_COPIES + prefix.length * CATALOG_RETAINED_COPIES + CATALOG_CURSOR_METADATA_BYTES,
+        0
+    );
+    return self.findAddress(cache, credits, key, prefix);
+}
+function StoredCatalog.findAddress(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, key: bytes, prefix: bytes
+): Option<StoredPage> throws IoError {
+    let cursor = self.index.seekContext(cache, credits, prefix);
+    const found = self.firstAddress(cursor, cache, credits);
+    if (found === undefined || found.key !== key) { return undefined; }
+    return found.page;
+}
+function StoredCatalog.firstAddress(
+    self: StoredCatalog, cursor: mut OrderedCursor, cache: mut PageCache, credits: ResourceContext
+): Option<CatalogAddress> throws IoError {
+    let next: Option<OrderedEntry> = undefined;
+    let fault: Option<IoError> = undefined;
+    try { next = cursor.nextContext(cache, credits); } catch (e) { fault = e; }
+    cursor.closeContext(credits);
+    if (fault !== undefined) { throw fault; }
+    if (next !== undefined) { return self.decodeAddress(next); }
+    return undefined;
+}
+/** Greatest canonical key <= key. Immutable byte-range indexes use this to
+ * find an extent that begins before the requested offset, in O(log n) pages. */
+export function StoredCatalog.floorContext(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, key: bytes
+): Option<CatalogAddress> throws IoError {
+    if (!self.valid()) { throw osError(INVALID_ARGUMENT); }
+    const prefix = catalogPrefix(key, self.index.maxPageBytes);
+    using grant = credits.hold(
+        self.index.maxPageBytes * CATALOG_RETAINED_COPIES + prefix.length * CATALOG_RETAINED_COPIES + CATALOG_CURSOR_METADATA_BYTES,
+        0
+    );
+    let descending = self.index.beforeContext(cache, credits, prefixEnd(prefix));
+    const found = self.firstAddress(descending, cache, credits);
+    if (found !== undefined && found.key > key) { throw osError(RESOURCE_CORRUPT); }
+    return found;
+}
+/** The output grant remains charged after the cache pin is released, so eviction
+ * cannot turn a retained value into unaccounted memory. Empty values are legal. */
+export function CatalogAddress.readContext(
+    self: CatalogAddress, cache: mut PageCache, credits: ResourceContext
+): LeasedPage throws IoError {
+    if (
+        self.page.length<CATALOG_VALUE_HEAD.length
+            || self.page.length > MAX_ORDERED_PAGE_BYTES + CATALOG_VALUE_HEAD.length
+    ) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    const lease = credits.reserve(self.page.length * CATALOG_RETAINED_COPIES + CATALOG_CURSOR_METADATA_BYTES, 0);
+    // The grant is released on every failure; a valid read returns it with the data.
+    try {
+        let pin = cache.pinContext(credits, self.page);
+        let data = b"";
+        const valid = pin.data.slice(0, CATALOG_VALUE_HEAD.length) === CATALOG_VALUE_HEAD;
+        if (valid) { data = pin.data.slice(CATALOG_VALUE_HEAD.length, pin.data.length); }
+        pin.closeContext(cache, credits);
+        if (!valid) { throw osError(RESOURCE_CORRUPT); }
+        return {data: data, lease: lease};
+    } catch (e) { credits.giveBack(lease); throw e; }
+}
+/** The row before KEY and the rows from KEY below END, from resident pages alone (PagedOrdered.residentAround); none
+ * when the caller must use a cursor. */
+export function StoredCatalog.residentAround(
+    self: StoredCatalog, cache: mut PageCache, key: bytes, end: bytes
+): Option<Vec<CatalogAddress>> {
+    if (!self.valid()) { return undefined; }
+    let lower: bytes = b"";
+    let upper: bytes = b"";
+    try {
+        lower = catalogPrefix(key, self.index.maxPageBytes);
+        upper = catalogPrefix(end, self.index.maxPageBytes);
+    } catch { return undefined; }
+    const entries = self.index.residentAround(cache, lower, upper);
+    if (entries === undefined) { return undefined; }
+    let out: Vec<CatalogAddress> = [];
+    try {
+        for (const entry of entries) { out.push(self.decodeAddress(entry)); }
+    } catch { return undefined; }
+    return out;
+}
+/** The value of the row from a resident page alone (PageCache.resident), with no grant and no pin; none when the page is
+ * not resident, and the caller reads it (readContext). */
+export function CatalogAddress.resident(self: CatalogAddress, cache: mut PageCache): Option<bytes> {
+    const found = cache.resident(self.page);
+    if (found === undefined) { return undefined; }
+    const data = found.data;
+    if (
+        data.length !== self.page.length
+            || data.length<CATALOG_VALUE_HEAD.length
+            || data.slice(0, CATALOG_VALUE_HEAD.length) !== CATALOG_VALUE_HEAD
+    ) {
+        return undefined;
+    }
+    return slice(data, CATALOG_VALUE_HEAD.length, data.length);
+}
+export function StoredCatalog.getContext(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, key: bytes
+): Option<LeasedPage> throws IoError {
+    const address = self.addressContext(cache, credits, key);
+    if (address === undefined) { return undefined; }
+    const row: CatalogAddress = {key: key, page: address};
+    return row.readContext(cache, credits);
+}
+function catalogRollback(
+    catalog: StoredCatalog,
+    data: File,
+    index: File,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    dataStart: i64,
+    indexStart: i64
+): bool throws IoError {
+    // Invalidate before either truncation can reuse an unpublished address.
+    cache.invalidateTailContext(credits, catalog.index.root.object, catalog.index.root.path, indexStart);
+    cache.invalidateTailContext(credits, catalog.index.root.object, catalog.dataPath, dataStart);
+    index.truncateExact(indexStart); data.truncateExact(dataStart); return true;
+}
+function StoredCatalog.writeCandidate(
+    self: StoredCatalog,
+    data: File,
+    index: File,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    value: bytes,
+    prefix: bytes,
+    old: Option<StoredPage>,
+    dataStart: i64
+): CatalogUpdate throws IoError {
+    const wire = CATALOG_VALUE_HEAD + value;
+    if (wire.length > I64_MAX - dataStart) { throw osError(INVALID_ARGUMENT); }
+    const crc = crc32c(wire);
+    data.writeExact(dataStart, wire);
+    // The new value enters the cache, so its next read reads no file. A rollback invalidates it with the tail.
+    try {
+        let pin = cache.seedContext(
+            credits,
+            {object: self.index.root.object, path: self.dataPath, offset: dataStart, length: wire.length, crc: crc},
+            wire
+        );
+        pin.closeContext(cache, credits);
+    } catch { /* the cache is not seeded with this page */ }
+    let tree = self.index;
+    // A changed row moves its descriptor in one path copy: the old one leaves and the new one enters (PagedOrdered.replaceContext).
+    const descriptor = catalogDescriptor(prefix, wire.length, crc);
+    let added: OrderedUpdate = { tree, end: 0, changed: false, fresh: false };
+    if (old === undefined) {
+        added = tree.putContext(index, cache, credits, descriptor, dataStart);
+        if (!added.fresh) { throw osError(RESOURCE_CORRUPT); }
+    }
+    else {
+        const page = old; const prior = catalogDescriptor(prefix, page.length, page.crc);
+        if (prior === descriptor) {
+            added = tree.putContext(index, cache, credits, descriptor, dataStart);
+            if (added.fresh) { throw osError(RESOURCE_CORRUPT); }
+        }
+        else {
+            added = tree.replaceContext(index, cache, credits, prior, descriptor, dataStart);
+            if (!added.fresh || added.tree.count !== tree.count) { throw osError(RESOURCE_CORRUPT); }
+        }
+    }
+    return
+    {
+        catalog: {
+            index: added.tree,
+            dataPath: self.dataPath,
+            dataEnd: dataStart + wire.length,
+            maxValueBytes: self.maxValueBytes
+        },
+        indexEnd: added.end,
+        changed: true,
+        fresh: old === undefined
+    }
+    ;
+}
+/** Immutable path-copy candidate mutation. Handles belong to an exclusive Store
+ * staging transaction; they must name the descriptor's files. No visibility,
+ * fsync or independent durability acknowledgment is introduced here. */
+export function StoredCatalog.putContext(
+    self: StoredCatalog,
+    data: File,
+    index: File,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    key: bytes,
+    value: bytes
+): CatalogUpdate throws IoError {
+    if (!self.valid() || value.length > self.maxValueBytes) { throw osError(INVALID_ARGUMENT); }
+    const prefix = catalogPrefix(key, self.index.maxPageBytes);
+    const old = self.addressContext(cache, credits, key);
+    using grant = credits.hold(
+        value.length * CATALOG_RETAINED_COPIES + prefix.length * CATALOG_RETAINED_COPIES + CATALOG_UPDATE_METADATA_BYTES,
+        0
+    );
+    const dataStart = data.size();
+    const indexStart = index.size();
+    if (dataStart < self.dataEnd || indexStart < self.index.root.offset + self.index.root.length) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    // A failed rollback is raised before the write's failure.
+    try { return self.writeCandidate(data, index, cache, credits, value, prefix, old, dataStart); } catch (e) {
+        catalogRollback(self, data, index, cache, credits, dataStart, indexStart);
+        throw e;
+    }
+}
+export function StoredCatalog.removeContext(
+    self: StoredCatalog, index: File, cache: mut PageCache, credits: ResourceContext, key: bytes
+): CatalogUpdate throws IoError {
+    const old = self.addressContext(cache, credits, key);
+    if (old === undefined) {
+        return {catalog: self, indexEnd: index.size(), changed: false, fresh: false};
+    }
+    const prefix = catalogPrefix(key, self.index.maxPageBytes);
+    const page = old;
+    const removed = self.index.removeContext(
+        index, cache, credits, catalogDescriptor(prefix, page.length, page.crc)
+    );
+    if (!removed.changed) { throw (osError(RESOURCE_CORRUPT)); }
+    return {
+        catalog: {
+            index: removed.tree, dataPath: self.dataPath, dataEnd: self.dataEnd, maxValueBytes: self.maxValueBytes
+        },
+        indexEnd: removed.end,
+        changed: true,
+        fresh: false
+    };
+}
+/** Rank selection reuses the common tree's checked subtree populations and
+ * returns one canonical row descriptor without walking preceding rows. */
+export function StoredCatalog.atRankContext(
+    self: StoredCatalog, cache: mut PageCache, credits: ResourceContext, rank: i64
+): Option<CatalogAddress> throws IoError {
+    if (!self.valid()) { throw (osError(INVALID_ARGUMENT)); }
+    const entry = self.index.atRankContext(cache, credits, rank);
+    if (entry === undefined) { return undefined; }
+    return self.decodeAddress(entry);
+}
+export function StoredCatalog.removeRangeContext(
+    self: StoredCatalog, index: File, cache: mut PageCache, credits: ResourceContext, start: bytes, end: bytes
+): CatalogUpdate throws IoError {
+    if (!self.valid() || start >= end) { throw (osError(INVALID_ARGUMENT)); }
+    const lower = catalogPrefix(start, self.index.maxPageBytes);
+    const upper = catalogPrefix(end, self.index.maxPageBytes);
+    const removed = self.index.removeRangeContext(index, cache, credits, lower, upper);
+    return {
+        catalog: {
+            index: removed.tree, dataPath: self.dataPath, dataEnd: self.dataEnd, maxValueBytes: self.maxValueBytes
+        },
+        indexEnd: removed.end,
+        changed: removed.changed,
+        fresh: false
+    };
+}
+/** Puts the rows of PUTS and removes the keys of REMOVES (each in strictly ascending keys, no key in both) as one change:
+ * one append of the new values and one merge of the index, so each index page the change meets is copied once. A
+ * write of many small pieces of a file changes its spans this way (Store.Spans.edit). */
+export function StoredCatalog.editContext(
+    self: StoredCatalog,
+    data: File,
+    index: File,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    puts: Vec<CatalogInput>,
+    removes: Vec<bytes>
+): CatalogUpdate throws IoError {
+    const unknown: Vec<bool> = [];
+    return self.editRows(data, index, cache, credits, puts, unknown, removes, true);
+}
+/** editContext for the rows of a native catalog (writtenRows), where FRESH[i] says that the key of PUTS[i] is not in the
+ * catalog: its put reads no index page to find an old value. The new values do not enter the cache: the catalog keeps
+ * them decoded (NativeRows.decoded). */
+export function StoredCatalog.editFreshContext(
+    self: StoredCatalog,
+    data: File,
+    index: File,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    puts: Vec<CatalogInput>,
+    fresh: Vec<bool>,
+    removes: Vec<bytes>
+): CatalogUpdate throws IoError {
+    if (fresh.length !== puts.length) { throw (osError(INVALID_ARGUMENT)); }
+    return self.editRows(data, index, cache, credits, puts, fresh, removes, false);
+}
+function StoredCatalog.editRows(
+    self: StoredCatalog,
+    data: File,
+    index: File,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    puts: Vec<CatalogInput>,
+    fresh: Vec<bool>,
+    removes: Vec<bytes>,
+    seed: bool
+): CatalogUpdate throws IoError {
+    if (!self.valid()) { throw osError(INVALID_ARGUMENT); } let held = CATALOG_UPDATE_METADATA_BYTES;
+    for (const i of range(0, puts.length)) {
+        if (puts[i].value.length > self.maxValueBytes || (i > 0 && puts[i].key <= puts[i - 1].key)) {
+            throw osError(INVALID_ARGUMENT);
+        }
+        held += (puts[i].key.length + puts[i].value.length) * CATALOG_RETAINED_COPIES + CATALOG_CURSOR_METADATA_BYTES;
+    }
+    for (const i of range(0, removes.length)) {
+        if (i > 0 && removes[i] <= removes[i - 1]) { throw osError(INVALID_ARGUMENT); }
+        held += removes[i].length * CATALOG_RETAINED_COPIES + CATALOG_CURSOR_METADATA_BYTES;
+    }
+    using grant = credits.hold(held, 0);
+    const dataStart = data.size();
+    const indexStart = index.size();
+    if (dataStart < self.dataEnd || indexStart < self.index.root.offset + self.index.root.length) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    // A failed rollback is raised before the write's failure.
+    try { return self.writeRows(data, index, cache, credits, puts, fresh, removes, dataStart, seed); } catch (e) {
+        catalogRollback(self, data, index, cache, credits, dataStart, indexStart);
+        throw e;
+    }
+}
+function StoredCatalog.writeRows(
+    self: StoredCatalog,
+    data: File,
+    index: File,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    puts: Vec<CatalogInput>,
+    fresh: Vec<bool>,
+    removes: Vec<bytes>,
+    dataStart: i64,
+    seed: bool
+): CatalogUpdate throws IoError {
+    let edits: Vec<OrderedEdit> = [];
+    let wires = b"";
+    let pages: Vec<StoredPage> = [];
+    let added: i64 = 0;
+    let removed: i64 = 0;
+    let p: i64 = 0;
+    let r: i64 = 0;
+    while (p < puts.length || r < removes.length) {
+        const put = r >= removes.length || (p < puts.length && puts[p].key < removes[r]);
+        let key = b"";
+        if (put) {
+            key = puts[p].key;
+        } else {
+            key = removes[r];
+            if (p < puts.length && puts[p].key === key) { throw osError(INVALID_ARGUMENT); }
+        }
+        const prefix = catalogPrefix(key, self.index.maxPageBytes);
+        let old: StoredPage | undefined = undefined;
+        if (!put || fresh.length === 0 || !fresh[p]) { old = self.addressContext(cache, credits, key); }
+        let prior: bytes | undefined = undefined;
+        if (old !== undefined) { prior = catalogDescriptor(prefix, old.length, old.crc); }
+        if (!put) {
+            r += 1;
+            if (prior !== undefined) { edits.push({key: prior, value: undefined}); removed += 1; }
+            continue;
+        }
+        const wire = CATALOG_VALUE_HEAD + puts[p].value;
+        p += 1;
+        const crc = crc32c(wire);
+        const at = dataStart + wires.length;
+        const descriptor = catalogDescriptor(prefix, wire.length, crc);
+        pages.push({object: self.index.root.object, path: self.dataPath, offset: at, length: wire.length, crc: crc});
+        wires += wire;
+        // The old descriptor of the key leaves and the new one enters, in key order (they differ only in length and CRC).
+        if (prior === undefined) { added += 1; edits.push({key: descriptor, value: at}); }
+        else if (prior === descriptor) { edits.push({key: descriptor, value: at}); }
+        else if (prior < descriptor) {
+            edits.push({key: prior, value: undefined});
+            edits.push({key: descriptor, value: at});
+        }
+        else {
+            edits.push({key: descriptor, value: at});
+            edits.push({key: prior, value: undefined});
+        }
+    }
+    if (edits.length === 0) {
+        return {catalog: self, indexEnd: index.size(), changed: false, fresh: false};
+    }
+    let dataEnd = self.dataEnd;
+    if (wires.length > 0) {
+        if (wires.length > I64_MAX - dataStart) { throw osError(INVALID_ARGUMENT); }
+        data.writeExact(dataStart, wires);
+        dataEnd = dataStart + wires.length;
+    }
+    // The new values enter the cache, so their next read reads no file. A rollback invalidates them with the tail.
+    if (seed) {
+        for (const page of pages) {
+            try {
+                let pin = cache.seedContext(
+                    credits, page, wires.slice(page.offset - dataStart, page.offset - dataStart + page.length)
+                );
+                pin.closeContext(cache, credits);
+            } catch { /* the cache is not seeded with this page */ }
+        }
+    }
+    const updated = self.index.editContext(index, cache, credits, edits);
+    if (updated.tree.count !== self.index.count + added - removed) { throw osError(RESOURCE_CORRUPT); }
+    return
+    {
+        catalog: {
+            index: updated.tree, dataPath: self.dataPath, dataEnd: dataEnd, maxValueBytes: self.maxValueBytes
+        },
+        indexEnd: updated.end,
+        changed: true,
+        fresh: added > 0
+    }
+    ;
+}
+
+/** Native rows: their pages (rows, by slot) and the rows not yet in them (pending: a log of slots and rows, as values,
+ * none removing the row of the slot; HELD: the slot's hash, i64.hash, one to one on slots, to its place in the log). A read sees the pending rows
+ * first, with no decode, and a write changes only the path of its slot. PENDING_ROWS go to the pages in one change
+ * (StoredCatalog.editContext), and all of them before a root is taken (Catalog.nativeRoot): one append and one index
+ * merge for many rows. EMPTY: an empty tree, the insertion order of a root (NativeCatalogRoot.order), which no catalog
+ * keeps now. */
+type NativeRows<T> = {
+    owner: Ref<NativePages>;
+    rows: StoredCatalog;
+    free: Ordered;
+    slots: i64;
+    encode: (value: T) => bytes;
+    decode: (data: bytes) => T throws string;
+    pending: PageDirectory<PendingRow<T>>;
+    held: HashTrie;
+    empty: PagedOrdered;
+    decoded: Ref<Vec<Vec<Option<PendingRow<T>>>>>;
+};
+/** STORED: whether the pages may hold a row of SLOT (a slot that a put took new or from the free rows holds none until
+ * its row is written). */
+type PendingRow<T> = {slot: i64; row: Option<Row<T>>; stored: bool;};
+const PENDING_ROWS: i64 = 4096;
+const EDIT_BYTES: i64 = 65536;
+/** DECODED: the rows read or written last, at slot % DECODED_ROWS. Chunks allocate on use, and a new root copies only
+ * the chunks it changes. Each version keeps its own values, including when a removed slot is reused. */
+const DECODED_ROWS: i64 = 65536;
+const DECODED_CHUNK: i64 = 256;
+function noneDecoded<T>(): Ref<Vec<Vec<Option<PendingRow<T>>>>> {
+    let out: Vec<Vec<Option<PendingRow<T>>>> = [];
+    for (const i of range(0, DECODED_ROWS / DECODED_CHUNK)) { out.push([]); }
+    return Memory.create(out);
+}
+function cacheRow<T>(memo: mut Vec<Vec<Option<PendingRow<T>>>>, row: PendingRow<T>): void {
+    const at = row.slot % DECODED_ROWS;
+    let chunk = memo[at / DECODED_CHUNK];
+    // Move the chunk out before editing: an unshared cache writes without a COW copy on every read.
+    memo[at / DECODED_CHUNK] = [];
+    if (chunk.length === 0) {
+        for (const i of range(0, DECODED_CHUNK)) { chunk.push(Option.none<PendingRow<T>>()); }
+    }
+    chunk[at % DECODED_CHUNK] = Option.some(row);
+    memo[at / DECODED_CHUNK] = chunk;
+}
+function NativeRows.pendingRow<T>(
+    self: NativeRows<T>, slot: i64
+): Option<PendingRow<T>> { match (self.held.get(slot.hash())) {
+    Option.none() => { return Option.none<PendingRow<T>>(); }
+    Option.some(at) => { return self.pending.get(at); }
+}}
+/** NATIVE with its pending rows in its pages, in slot order. A value is encoded outside the page owner's update: it may
+ * read pages. */
+function writtenRows<T>(native: NativeRows<T>): NativeRows<T> {
+    if (native.pending.count() === 0) { return native; }
+    let changed: Vec<PendingRow<T>> = [];
+    for (const at of range(0, native.pending.count())) { changed.push(native.pending.get(at)!); }
+    sort(changed, (a, b) => { return a.slot < b.slot; });
+    let rows = native.rows;
+    let puts: Vec<CatalogInput> = [];
+    let fresh: Vec<bool> = [];
+    let removes: Vec<bytes> = [];
+    let bytes = 0;
+    // One edit pins the pages it writes: an edit of at most EDIT_BYTES keeps them inside a small page budget.
+    for (const at of range(0, changed.length)) {
+        const p = changed[at];
+        match (p.row) {
+            Option.none() => { if (p.stored) { removes.push(serialKey(p.slot)); bytes += 16; } }
+            Option.some(row) => {
+                let body = b"";
+                writeBlob(body, row.key);
+                writeInt(body, row.serial);
+                writeBlob(body, native.encode(row.value));
+                bytes += body.length;
+                puts.push(CatalogInput(serialKey(p.slot), body));
+                fresh.push(!p.stored);
+            }
+        }
+        if (bytes<EDIT_BYTES && at + 1 < changed.length) { continue; }
+        if (puts.length === 0 && removes.length === 0) { continue; }
+        const before = rows;
+        const putting = puts;
+        const known = fresh;
+        const removing = removes;
+        rows = withPages<CatalogUpdate>(native.owner, (owner: mut NativePages): CatalogUpdate throws IoError => {
+            return before.editFreshContext(
+                owner.data, owner.index, owner.cache, owner.credits, putting, known, removing
+            );
+        })!.catalog;
+        puts = [];
+        fresh = [];
+        removes = [];
+        bytes = 0;
+    }
+    // The rows written stay decoded: they are the ones read next.
+    let decoded = Memory.load(native.decoded);
+    for (const p of changed) { cacheRow(decoded, p); }
+    return NativeRows<T>(
+        native.owner,
+        rows,
+        native.free,
+        native.slots,
+        native.encode,
+        native.decode,
+        newPageDirectory<PendingRow<T>>(),
+        newHashTrie(),
+        native.empty,
+        Memory.create(decoded)
+    );
+}
+/** ORDER: the insertion order of a root written before 2026-10-17; a root written since holds an empty tree there, and
+ * an adoption reads neither. */
+export type NativeCatalogRoot = {
+    rows: StoredCatalog;
+    keys: PagedOrdered;
+    order: PagedOrdered;
+    free: PagedOrdered;
+    length: i64;
+    serial: i64;
+    slots: i64;
+    keyOrder: bool;
+};
+function rowAt<T>(pages: Pages<T>, slot: i64): Option<Row<T>> {
+    return checkedRowAt(pages, slot);
+}
+function checkedRowAt<T>(pages: Pages<T>, slot: i64): Option<Row<T>> throws IoError {
+    if (slot < 0) { return Option.none(); }
+    if (!pages.native.isSome()) {
+        const row = pages.rows.get(slot);
+        if (!row.isSome()) { return Option.none(); }
+        return row!;
+    }
+    const native = Memory.load(pages.native!);
+    match (native.pendingRow(slot)) { Option.some(held) => { return held.row; } Option.none() => {} }
+    const at = slot % DECODED_ROWS;
+    const chunk = Memory.load(native.decoded)[at / DECODED_CHUNK];
+    if (chunk.length > 0) {
+        match (chunk[at % DECODED_CHUNK]) {
+            Option.some(seen) => { if (seen.slot === slot) { return seen.row; } }
+            Option.none() => {}
+        }
+    }
+    const stored = storedRowAt(native, slot);
+    if (!stored.isSome()) { return Option.none(); }
+    const row = stored!;
+    let decoded: T;
+    try { decoded = native.decode(row.value); } catch { throw osError(RESOURCE_CORRUPT); }
+    const found = Option.some<Row<T>>(Row(row.key, row.serial, decoded));
+    Memory.update<Vec<Vec<Option<PendingRow<T>>>>, bool>(native.decoded, (memo: mut Vec<Vec<Option<PendingRow<T>>>>): bool => {
+        cacheRow(memo, PendingRow<T>(slot, found, true));
+        return true;
+    });
+    return found;
+}
+/** The stored form of a native row: its value is still encoded. */
+function storedRowAt<T>(native: NativeRows<T>, slot: i64): Option<Row<bytes>> throws IoError {
+    if (slot < 0 || slot >= native.slots) { return Option.none(); }
+    // Encode and decode run outside the page owner's update: a value may read pages of the same owner.
+    return withPages<Option<Row<bytes>>>(native.owner, (
+        owner: mut NativePages
+    ): Option<Row<bytes>> throws IoError => {
+        const result = native.rows.getContext(owner.cache, owner.credits, serialKey(slot));
+        if (!result.isSome()) { return Option.none(); }
+        let retained = result!;
+        let r = reader(retained.data);
+        const key = r.blobWithin(owner.maxPageBytes);
+        const serial = r.int64();
+        const value = r.blobWithin(native.rows.maxValueBytes);
+        if (r.bad || !r.done() || serial < 0) {
+            try { retained.closeContext(owner.credits); } catch {}
+            throw osError(RESOURCE_CORRUPT);
+        }
+        retained.closeContext(owner.credits);
+        return Option.some<Row<bytes>>(Row(key, serial, value));
+    });
+}
+type RowHead = {key: bytes; serial: i64;};
+/** The key and serial of the row at SLOT. A native row is read as for its value (checkedRowAt): the lookup that needs
+ * its key (Pages.hashedSlot) is followed by a read of its value, which then finds it decoded. */
+function rowHeadAt<T>(pages: Pages<T>, slot: i64): Option<RowHead> {
+    const row = rowAt(pages, slot);
+    if (!row.isSome()) { return Option.none(); }
+    return Option.some(RowHead(row!.key, row!.serial));
+}
+/** ROW at SLOT; FRESH: a native slot that a put takes, which its pages hold no row of (PendingRow.stored). */
+function setRow<T>(pages: mut Pages<T>, slot: i64, row: Option<Row<T>>, fresh: bool): void {
+    if (!pages.native.isSome()) { assert(pages.rows.set(slot, row)); return; }
+    let native = Memory.load(pages.native!);
+    const hash = slot.hash();
+    match (native.held.get(hash)) {
+        Option.some(at) => {
+            const kept = native.pending.get(at)!.stored;
+            assert(native.pending.set(at, PendingRow<T>(slot, row, kept)));
+        }
+        Option.none() => {
+            const at = native.pending.append(PendingRow<T>(slot, row, !fresh))!;
+            native.held.put(hash, at);
+        }
+    }
+    if (native.pending.count() >= PENDING_ROWS) { native = writtenRows(native); }
+    pages.native = Option.some(Memory.create(native));
+}
+/** Native rows and all lookup/order/free indexes share the existing physical
+ * page owner. Candidate mutations return roots; no row directory is retained. */
+export function nativeCatalog<T>(
+    owner: Ref<NativePages>,
+    keyOrder: bool,
+    maxValueBytes: i64,
+    encode: (value: T) => bytes,
+    decode: (data: bytes) => T throws string
+): Catalog<T> throws IoError {
+    const rows = withPages<StoredCatalog>(owner, (pages: mut NativePages): StoredCatalog throws IoError => {
+        const built = buildCatalogPagesContext(
+            pages.data, pages.index, pages.dataPath, pages.indexPath, pages.object, pages.credits, pages.maxPageBytes,
+            maxValueBytes, (): Option<CatalogInput> throws IoError => {
+                return Option.none();
+            }
+        );
+        return built.catalog;
+    });
+    const keys = nativeOrdered(owner);
+    const empty = nativeOrdered(owner).storedRoot()!;
+    const free = nativeOrdered(owner);
+    const none: Vec<Collided> = [];
+    const pages = Pages<T>(
+        newPageDirectory<Option<Row<T>>>(),
+        newPageDirectory<i64>(),
+        keys,
+        newHashTrie(),
+        none,
+        0,
+        0,
+        keyOrder,
+        Option.some(
+            Memory.create(
+                NativeRows<T>(
+                    owner,
+                    rows,
+                    free,
+                    0,
+                    encode,
+                    decode,
+                    newPageDirectory<PendingRow<T>>(),
+                    newHashTrie(),
+                    empty,
+                    noneDecoded<T>()
+                )
+            )
+        )
+    );
+    return Catalog<T>([pages], 0, 0, 0);
+}
+/** The roots of the native catalog, with every pending row and edit in its pages. The copies of the catalog share its
+ * rows, and their values do not change: they are written once for all of them. */
+export function Catalog.nativeRoot<T>(self: Catalog<T>): Option<NativeCatalogRoot> {
+    const pages = self._pages[0];
+    if (!pages.native.isSome()) { return Option.none(); }
+    const shared = pages.native!;
+    let native = Memory.load(shared);
+    if (native.pending.count() > 0) {
+        // Only a root writes this Ref (a change makes a new one), so another task's root can only have written the same
+        // pending rows meanwhile: its rows are kept, else these.
+        const written = writtenRows(native);
+        native = Memory.update(shared, (now: mut NativeRows<T>): NativeRows<T> => {
+            if (now.pending.count() > 0) { now = written; }
+            return now;
+        });
+    }
+    return Option.some(
+        NativeCatalogRoot(
+            native.rows,
+            pages.keys.nativeRoot()!,
+            native.empty,
+            native.free.nativeRoot()!,
+            self.length,
+            pages.serial,
+            native.slots,
+            pages.keyOrder
+        )
+    );
+}
+/** The roots of the native CATALOG for a snapshot (WRITTEN: nativeRoot) or for its size (storedRoot). */
+export function catalogRoot<T>(catalog: Catalog<T>, written: bool): NativeCatalogRoot {
+    if (written) { return catalog.nativeRoot()!; }
+    return catalog.storedRoot()!;
+}
+export function Catalog.storedRoot<T>(self: Catalog<T>): Option<NativeCatalogRoot> {
+    const pages = self._pages[0];
+    if (!pages.native.isSome()) { return Option.none(); }
+    const native = Memory.load(pages.native!);
+    return Option.some(
+        NativeCatalogRoot(
+            native.rows,
+            pages.keys.storedRoot()!,
+            native.empty,
+            native.free.storedRoot()!,
+            self.length,
+            pages.serial,
+            native.slots,
+            pages.keyOrder
+        )
+    );
+}
+export function adoptCatalog<T>(
+    owner: Ref<NativePages>,
+    root: NativeCatalogRoot,
+    encode: (value: T) => bytes,
+    decode: (data: bytes) => T throws string
+): Catalog<T> throws IoError {
+    const pages = Memory.load(owner);
+    if (
+        !root.rows.valid()
+            || root.length < 0
+            || root.serial < root.length
+            || root.slots < root.length
+            || root.rows.index.count !== root.length
+            || root.keys.count !== root.length
+            || root.free.count !== root.slots - root.length
+            || root.order.count !== 0
+            || root.rows.dataPath !== pages.dataPath
+    ) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    for (const tree of [root.rows.index, root.keys, root.order, root.free]) {
+        if (
+            tree.root.object !== pages.object
+                || tree.root.path !== pages.indexPath
+                || tree.maxPageBytes !== pages.maxPageBytes
+        ) {
+            throw osError(RESOURCE_CORRUPT);
+        }
+    }
+    const none: Vec<Collided> = [];
+    const native = NativeRows<T>(
+        owner,
+        root.rows,
+        adoptOrdered(owner, root.free),
+        root.slots,
+        encode,
+        decode,
+        newPageDirectory<PendingRow<T>>(),
+        newHashTrie(),
+        root.order,
+        noneDecoded<T>()
+    );
+    let restored = Pages<T>(
+        newPageDirectory<Option<Row<T>>>(),
+        newPageDirectory<i64>(),
+        adoptOrdered(owner, root.keys),
+        newHashTrie(),
+        none,
+        0,
+        root.serial,
+        root.keyOrder,
+        Option.some(Memory.create(native))
+    );
+    // The hash of every key, from the keys in their pages: one pass at adoption, and no page walk for a lookup after it.
+    const keys = root.keys;
+    const entries = withPages<Vec<OrderedEntry>>(owner, (
+        owned: mut NativePages
+    ): Vec<OrderedEntry> throws IoError => {
+        let out: Vec<OrderedEntry> = [];
+        let cursor = keys.seekContext(owned.cache, owned.credits, b"");
+        while (true) {
+            const page = cursor.nextManyContext(owned.cache, owned.credits, 1024);
+            if (page.length === 0) { break; }
+            for (const e of page) { out.push(e); }
+        }
+        cursor.closeContext(owned.credits);
+        return out;
+    });
+    if (entries.length !== root.length) { throw osError(RESOURCE_CORRUPT); }
+    for (const e of entries) {
+        if (e.value < 0 || e.value >= root.slots || restored.hashedSlot(e.key).isSome()) {
+            throw osError(RESOURCE_CORRUPT);
+        }
+        restored.addHash(e.key, e.value);
+    }
+    return Catalog<T>([restored], root.length, 0, 0);
+}
+export function writeNativeCatalog(out: mut bytes, root: NativeCatalogRoot): void {
+    writeCatalogPosition(out, catalogPosition(root.rows));
+    writeOrderedPosition(out, orderedPosition(root.keys));
+    writeOrderedPosition(out, orderedPosition(root.order));
+    writeOrderedPosition(out, orderedPosition(root.free));
+    writeInt(out, root.length);
+    writeInt(out, root.serial);
+    writeInt(out, root.slots);
+    writeFlag(out, root.keyOrder);
+}
+export function Reader.nativeCatalog(self: mut Reader, owner: Ref<NativePages>): NativeCatalogRoot {
+    const pages = Memory.load(owner);
+    const position = self.catalogPosition();
+    const rows = bindCatalog(position, owner);
+    const keys = bindOrdered(self.orderedPosition(), pages.object, pages.indexPath);
+    const order = bindOrdered(self.orderedPosition(), pages.object, pages.indexPath);
+    const free = bindOrdered(self.orderedPosition(), pages.object, pages.indexPath);
+    const length = self.int64();
+    const serial = self.int64();
+    const slots = self.int64();
+    const keyOrder = self.flag();
+    if (length < 0 || serial < length || slots < length) { self.bad = true; }
+    return { rows, keys, order, free, length, serial, slots, keyOrder };
+}

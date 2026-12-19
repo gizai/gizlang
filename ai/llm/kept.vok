@@ -1,0 +1,1467 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/kept: the chats an engine keeps for later prompts. A chat is its tokens, the KV pages of their keys and
+// values, and its marks: the recurrent states after some of its tokens (Saved). A slot holds one while it reads and
+// writes it. A kept chat (Kept) is one that left its slot: in the pool, where the slots and chats that start with the
+// same tokens read its pages in place (each page counts its holders), then in files, a page named by the tokens up to
+// it. A prompt goes on from the last mark before its first token that differs from a chat, so a chat whose earlier
+// text a client wrote again reads only from there.
+import * as Crypto from "vok/crypto";
+import * as Cache from "../parts/cache.vok";
+import * as Store from "../parts/store.vok";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {native} from "vok/native";
+import {IoError, NOT_FOUND} from "vok/system";
+import {hexEncode, packF32s, unpackF32s, writeU64LE} from "vok/text";
+import {Gpu, FileRead, Leaving} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {pleRestored, pleSaved} from "./models/qwen4/ple.vok";
+import {ikRestored, ikSaved} from "./models/qwen4/indexer.vok";
+import {KV2_SINK, PAGE} from "./kvformat.vok";
+import {DELTA_CHUNK, DELTA_COLUMNS} from "./delta.vok";
+import {
+    Engine,
+    Kept,
+    Saved,
+    W_CONV,
+    W_DRAFT_CONV,
+    W_DRAFT_DELTA,
+    W_POOL,
+    W_STATE,
+    W_TABLE,
+    blockOf,
+    headOf,
+    hostWidth,
+    NO_LORA,
+    NO_RING,
+    Ring,
+    ringPositions,
+    setBlockBounds,
+    STALE_LORA,
+    marksLeft,
+    pageBytes,
+    pageHeld,
+    pageLeft,
+    pageNew,
+    poolLayers,
+    replicaCount,
+    replicaGet,
+    replicaSet,
+    stateLayers,
+    stateSlotOf,
+    stateful
+} from "./state.vok";
+
+/** Whether the engine keeps keys and values in a pool of KV pages on a GPU (standard attention; MLA/CSA2 use W_MLA_KV). */
+export function pooled(e: Engine): bool {
+    const a = e.model.arch;
+    return e.model.gpu !== undefined && poolLayers(e) > 0 && a.kvLoraRank === 0 && a.oLoraRank === 0;
+}
+/** Whether a slot that leaves keeps its chat for a later prompt (GPU prefix cache requires paged W_POOL). */
+export function stores(e: Engine): bool {
+    const a = e.model.arch;
+    return e.prefix.reuse && (e.model.gpu === undefined || (a.kvLoraRank === 0 && a.oLoraRank === 0));
+}
+
+// ---- Marks ----------------------------------------------------------------------------------------------------------
+/** The 4-byte words of a slot's recurrent states: the convolutions' f32, then the delta rules' BF16, two to a word. */
+export function savedWords(e: Engine): i64 {
+    const a = e.model.arch; const r = stateLayers(a);
+    return r * (a.conv - 1) * a.convDim() + r * a.vHeads * a.kDim * a.vDim / 2;
+}
+/** The KV pages that hold a slot's recurrent states (Saved.pages). */
+export function savedPages(e: Engine): i64 { const per = pageBytes(e) / 4; return (savedWords(e) + per - 1) / per; }
+/** A chat's marks take one part in STATE_SHARE of what its keys and values take (one each stateEvery tokens), and one
+ * more: where its last prompt ended. With that one inside the part, the mark of a prompt's first tokens went for it,
+ * and a chat whose text changed there read all of it again. There is no mark where an answer ends: a mark is 35 MB of
+ * the pool (Qwen4 35B), an answer a few hundred tokens that its next turn reads again in less time than the mark
+ * takes to make room for (a mark a request more: 20 GB to files in 14 minutes of a server, and slower chats). */
+const STATE_SHARE: i64 = 4;
+/** The marks a chat keeps where its earlier turns ended, beside the one at its end and those of stateEvery (save). */
+const END_MARKS: i64 = 2;
+/** Periodic snapshot spacing. Small pools budget STATE_SHARE times a mark's bytes
+ * in KV between snapshots. A zero spacing disables cuts for prefix reuse. */
+export function stateEvery(e: Engine): i64 {
+    const a = e.model.arch; const r = stateLayers(a);
+    if (!stores(e) || !stateful(a)) { return 0; }
+    if (pooled(e) && e.device.refs.length * PAGE >= 65536) { return e.rows; }
+    let every: i64 = 0;
+    if (r > 0 && pooled(e)) {
+        every = STATE_SHARE * savedPages(e) * PAGE;
+    } else {
+        let per: i64 = 0;
+        for (const l of range(0, poolLayers(e))) { per += 2 * hostWidth(e, l); }
+        if (r === 0 || per === 0) { every = STATE_SHARE * PAGE * 16; }
+        else {
+            const floats = r * ((a.conv - 1) * a.convDim() + a.vHeads * a.kDim * a.vDim);
+            every = (STATE_SHARE * ((floats + per - 1) / per) + PAGE - 1) / PAGE * PAGE;
+        }
+    }
+    // Align mark intervals to e.rows so long prefill chunks never split into unrecorded odd-sized steps.
+    if (e.rows >= 1024 && every > 0) { every = (every + e.rows - 1) / e.rows * e.rows; }
+    return every;
+}
+/** Keep the last question cheap to replace. Split only the last block, at a page boundary
+ * before the last 128 tokens. Earlier blocks use the whole matrix even on long prompts. */
+export function nextStateMark(every: i64, read: i64, total: i64, rows: i64): i64 {
+    if (every <= 0) { return 0; }
+    const next = (read / every + 1) * every;
+    // Sparse checkpoints must also cover edits near the end. Only cut when the
+    // rest fits in this step, so we never skip an earlier periodic checkpoint.
+    if (rows > 1024 && total >= 1024 && total - read <= rows && next >= total) {
+        const tail = (total - 128) / 128 * 128;
+        if (tail > read && tail - read >= 256) { return tail; }
+    }
+    return next;
+}
+/** A single GDN prompt has no speculative rows. Use its draft buffers to
+ * capture a complete chunk without a second pass through the weights. */
+export function promptCheckpoint(e: Engine, read: i64, rows: i64): i64 {
+    const a = e.model.arch;
+    if (!pooled(e) || replicaCount(e) > 0 || e.remoteNext !== undefined || a.loop !== undefined
+        || !(e.plan.mmaPack || e.plan.mmaWords) || a.shortConv() || a.kDim !== 4 * DELTA_COLUMNS || a.vDim % DELTA_COLUMNS !== 0
+        || read % DELTA_CHUNK !== 0 || rows < 384 || e.flash.splitEx > 0) { return 0; }
+    const cut = (rows / DELTA_CHUNK - 2) * DELTA_CHUNK;
+    if (a.ple >= 0 && rows - cut > e.draft.depth + 1) { return 0; }
+    if (a.ixGroup > 0 && (read + cut) % a.ixGroup !== 0) { return 0; }
+    const layers = stateLayers(a); const conv = layers * (a.conv - 1) * a.convDim();
+    if (layers <= 0 || e.device.work[W_DRAFT_CONV].count < conv
+        || e.device.work[W_DRAFT_DELTA].count < savedWords(e) - conv) { return 0; }
+    return cut;
+}
+/** Copies slot s's recurrent states into KV pages `pages` of the pool, or with `back` from them, after the work before. */
+function pageCopy(e: Engine, s: i64, pages: Vec<i64>, back: bool, checkpoint: bool = false): void {
+    const a = e.model.arch; const r = stateLayers(a); const g = e.model.gpu!;
+    const cs = r * (a.conv - 1) * a.convDim();
+    const ss = savedWords(e) - cs;
+    const size = pageBytes(e);
+    const per = size / 4;
+    // Views keep each copy's word indices small: the pool passes 2^31 words.
+    const st = checkpoint ? 0 : stateSlotOf(e, s);
+    const conv = e.device.work[checkpoint ? W_DRAFT_CONV : W_CONV].view(4 * st * cs, 4 * cs);
+    const state = e.device.work[checkpoint ? W_DRAFT_DELTA : W_STATE].view(4 * st * ss, 4 * ss);
+    for (const j of range(0, pages.length)) {
+        const page = e.device.work[W_POOL].view(pages[j] * size, size);
+        let w = j * per; const last = Math.minI64(w + per, cs + ss);
+        while (w < last) {
+            const inConv = w < cs; const end = inConv ? Math.minI64(last, cs) : last;
+            const part = inConv ? conv : state; const at = inConv ? w : w - cs; const into = w - j * per;
+            if (back) { g.copyRows(K.E_I32, part, page, 1, end - w, 0, into, 0, at); }
+            else { g.copyRows(K.E_I32, page, part, 1, end - w, 0, at, 0, into); }
+            w = end;
+        }
+    }
+}
+/** One engine's part of save (the root's or a stage's): a mark of slot s's states after what it holds.
+ * With `hostOnly`, downloads directly to host RAM without taking KV pool pages (used under VRAM / stateCap pressure). */
+function marked(e: mut Engine, s: i64, hostOnly: bool = false, checkpoint: i64 = 0): void {
+    const a = e.model.arch; const r = stateLayers(a);
+    const at = checkpoint > 0 ? checkpoint : e.lengths[s];
+    let m: Saved = { at: at, conv: [], state: [], pages: [], ple: pleSaved(e, s, at), ik: ikSaved(e, s, at), file: "" };
+    const gpu = e.model.gpu;
+    if (r > 0 && gpu === undefined) {
+        for (const l of range(0, r)) {
+            m.conv = m.conv.concat(e.host.convs[s * r + l]);
+            m.state = m.state.concat(e.host.states[s * r + l]);
+        }
+    } else if (r > 0) {
+        const need = !hostOnly && pooled(e) ? savedPages(e) : 0;
+        if (need > 0 && e.device.free.length - e.device.owed >= need) {
+            for (const _ of range(0, need)) { m.pages.push(pageNew(e)); }
+            pageCopy(e, s, m.pages, false, checkpoint > 0);
+        } else {
+            const st = checkpoint > 0 ? 0 : stateSlotOf(e, s);
+            if (st >= 0) {
+                const cs = r * (a.conv - 1) * a.convDim(); const ss = savedWords(e) - cs;
+                m.conv = gpu!.download(e.device.work[checkpoint > 0 ? W_DRAFT_CONV : W_CONV], cs, st * cs);
+                m.state = gpu!.download(e.device.work[checkpoint > 0 ? W_DRAFT_DELTA : W_STATE], ss, st * ss);
+            }
+        }
+    }
+    if (m.pages.length > 0) { e.queue.poolMarks += 1; }
+    else if (m.state.length > 0 || m.conv.length > 0) { e.queue.hostMarks += 1; }
+    let marks = e.queue.marks[s]; marks.push(m); e.queue.marks[s] = marks;
+}
+/** Saves slot `s`'s recurrent states directly to host RAM without consuming KV pool pages (runs even if prefix reuse is off). */
+export function saveHost(e: mut Engine, s: i64): void {
+    if (!stateful(e.model.arch)) { return; }
+    const at = e.lengths[s];
+    const have = e.queue.marks[s];
+    if (have.length > 0 && have[have.length - 1].at >= at) { return; }
+    marked(e, s, true);
+    const reps = replicaCount(e);
+    for (const i of range(0, reps)) {
+        let sub = replicaGet(e, i); sub.model.gpu!.enter(); sub.lengths = e.lengths; marked(sub, s, true); replicaSet(e, i, sub);
+    }
+    if (reps > 0) { e.model.gpu!.enter(); }
+}
+function restoreHostOne(eng: mut Engine, s: i64, at: i64): bool {
+    const a = eng.model.arch; const r = stateLayers(a);
+    const g = eng.model.gpu;
+    if (g === undefined) { return true; }
+    const st = stateSlotOf(eng, s);
+    if (st < 0) { return false; }
+    if (at === 0) {
+        const cs = r * (a.conv - 1) * a.convDim();
+        const ss = r * a.vHeads * a.kDim * a.vDim / 2;
+        g!.zero(eng.device.work[W_CONV], st * cs, cs);
+        g!.zero(eng.device.work[W_STATE], st * ss, ss);
+        return true;
+    }
+    const marks = eng.queue.marks[s];
+    for (let i = marks.length - 1; i >= 0; i -= 1) {
+        if (marks[i].at === at) { return stated(eng, s, marks[i]); }
+    }
+    return false;
+}
+/** Restores slot `s`'s recurrent states into its newly acquired physical state slot from its latest host mark at
+ * `e.lengths[s]`, or zeros the physical slot when `e.lengths[s] === 0`. Mirrors stages and peers. */
+export function restoreHost(e: mut Engine, s: i64): bool {
+    const r = stateLayers(e.model.arch);
+    if (r === 0 || e.model.gpu === undefined) { return true; }
+    const at = e.lengths[s];
+    if (!restoreHostOne(e, s, at)) { return false; }
+    const reps = replicaCount(e);
+    for (const i of range(0, reps)) {
+        let sub = replicaGet(e, i); sub.model.gpu!.enter(); sub.lengths = e.lengths;
+        const ok = restoreHostOne(sub, s, at); replicaSet(e, i, sub);
+        if (!ok) { e.model.gpu!.enter(); return false; }
+    }
+    if (reps > 0) { e.model.gpu!.enter(); }
+    return true;
+}
+/** `marks` without mark `at`, whose pages lose this holder. */
+function without(e: mut Engine, marks: Vec<Saved>, at: i64): Vec<Saved> {
+    for (const p of marks[at].pages) { pageLeft(e, p); }
+    return marks.slice(0, at).concat(marks.slice(at + 1, marks.length));
+}
+/** Mark `at` of slot s goes, in every stage: its pages are free where no kept chat holds them (makeRoom). */
+export function unmark(e: mut Engine, s: i64, at: i64): void {
+    const own = e.queue.marks[s]; e.queue.marks[s] = without(e, own, at);
+    for (const i of range(0, replicaCount(e))) {
+        let sub = replicaGet(e, i); const marks = sub.queue.marks[s]; sub.queue.marks[s] = without(sub, marks, at); replicaSet(e, i, sub);
+    }
+}
+/** The first mark of slot s that holds pages of the pool (of the engine or of a stage) goes (unmark); false with none.
+ * Its last mark stays unless `all`: a request that steps down leaves its chat up to there. */
+export function unmarkFirst(e: mut Engine, s: i64, all: bool): bool {
+    for (const i of range(0, e.queue.marks[s].length - (all ? 0 : 1))) {
+        let held = e.queue.marks[s][i].pages.length > 0;
+        for (const r of range(0, replicaCount(e))) { held = held || replicaGet(e, r).queue.marks[s][i].pages.length > 0; }
+        if (held) { unmark(e, s, i); return true; }
+    }
+    return false;
+}
+/** Whether a GPU-pool recurrent prefix mark (`need` pages) should be saved under `running` active slots.
+ * Under high-concurrency swarm load (`running > 16`) where per-slot marks would consume over half of the KV pool,
+ * skips saving marks so active slots never starve the KV pool into cascading `stepDown()` preemptions. */
+export function allowPoolMark(running: i64, need: i64, totalPages: i64, extra: bool): bool {
+    if (extra || need <= 0 || totalPages <= 0) { return true; }
+    return !(running > 16 && running * need * 2 > totalPages);
+}
+/** Marks the states of slot s after what it holds, its recurrent layers' and its PLE's (a model without them goes on
+ * anywhere): the slot's later prompts, and the chats kept of it, can go on from there. On a GPU the states go to KV
+ * pages of the pool, a copy on the device (to the host they were 81 MB a slot of Qwen3.8 27B, which held a server's
+ * other requests for 100 ms); kept chats leave the pool for them (evict), and only where none is left do they go to
+ * the host. The slot keeps no more marks than its chat may (STATE_SHARE): the last one stays, and of those before
+ * it the one nearest to the mark after it goes (where an earlier turn's prompt ended). With `extra`, one more
+ * stays (a request that leaves its slot in its answer: stepDown). */
+export function save(e: mut Engine, s: i64, extra: bool = false, checkpoint: i64 = 0): void {
+    if (!stateful(e.model.arch) || !stores(e)) { return; }
+    const at = checkpoint > 0 ? checkpoint : e.lengths[s];
+    const have = e.queue.marks[s];
+    if (have.length > 0 && have[have.length - 1].at >= at) { return; }
+    let need = pooled(e) ? savedPages(e) : 0;
+    const reps = replicaCount(e);
+    for (const i of range(0, reps)) { const sub = replicaGet(e, i); need = Math.maxI64(need, pooled(sub) ? savedPages(sub) : 0); }
+    let running: i64 = 0;
+    for (const t of e.queue.turns) { if (t.id >= 0) { running += 1; } }
+    if (pooled(e) && !allowPoolMark(running, need, e.device.refs.length, extra)) { return; }
+    roomAll(e, need);
+    // Avoid blocking 34+ MB D2H state downloads on the main loop during high-concurrency saturation.
+    if (!extra && running > 16 && pooled(e) && need > 0 && e.device.free.length - e.device.owed < need) { return; }
+    marked(e, s, false, checkpoint);
+    for (const i of range(0, reps)) {
+        let sub = replicaGet(e, i); sub.model.gpu!.enter(); sub.lengths = e.lengths; marked(sub, s); replicaSet(e, i, sub);
+    }
+    if (reps > 0) { e.model.gpu!.enter(); }
+    const every = stateEvery(e);
+    // And END_MARKS more where earlier turns ended (one each half of stateEvery the chat holds): the next turn of an
+    // agent often writes its last messages again (a note that moves, tool results packed anew), and with marks
+    // each stateEvery tokens only, a change within 6,000 tokens of the end read 8,000 tokens or more again: 12% of
+    // what a server's long prompts read (2026-12-06).
+    const near = every > 0 ? Math.minI64(END_MARKS, 2 * at / every) : 0;
+    const most = 1 + (every > 0 ? Math.minI64(32, at / every) : 0) + near + (extra ? 1 : 0);
+    while (e.queue.marks[s].length > most) {
+        const marks = e.queue.marks[s]; let gone: i64 = 0;
+        // The last `near` before the end stay: they are the nearest of all, and they are the ones this is for.
+        for (const i of range(1, marks.length - 1 - near)) {
+            if (marks[i + 1].at - marks[i].at < marks[gone + 1].at - marks[gone].at) { gone = i; }
+        }
+        unmark(e, s, gone);
+    }
+}
+/** Slot s's recurrent states become those of mark m (its PLE's inputs too: the slot holds the tokens before the mark).
+ * False where the mark's file is gone. */
+function stated(e: mut Engine, s: i64, m: Saved): bool {
+    const a = e.model.arch; const r = stateLayers(a); const gpu = e.model.gpu;
+    const cs = (a.conv - 1) * a.convDim(); const ss = a.vHeads * a.kDim * a.vDim;
+    if (r > 0 && gpu === undefined) {
+        for (const l of range(0, r)) {
+            e.host.convs[s * r + l] = m.conv.slice(l * cs, (l + 1) * cs);
+            e.host.states[s * r + l] = m.state.slice(l * ss, (l + 1) * ss);
+        }
+    } else if (r > 0 && m.pages.length > 0) {
+        pageCopy(e, s, m.pages, true);
+    } else if (r > 0 && m.conv.length + m.state.length > 0) {
+        const st = stateSlotOf(e, s);
+        gpu!.write(e.device.work[W_CONV], m.conv, st * r * cs);
+        gpu!.write(e.device.work[W_STATE], m.state, st * r * ss / 2);
+    } else if (r > 0) {
+        const fd = stateFile(m.file);
+        if (fd < 0) { return false; }
+        try {
+            if (sys.statFd(fd).size !== 4 * savedWords(e)) { return false; }
+            gpu!.readFiles(stateReads(e, s, fd))!; gpu!.awaitCopies();
+        } catch { return false; } finally { try { sys.closeFd(fd); } catch {} }
+    }
+    if (m.ple.length > 0) { const held = e.queue.held[s]; pleRestored(e, s, m.ple, held); }
+    if (m.ik !== undefined && m.ik!.length > 0) { ikRestored(e, s, m.at, m.ik!); }
+    return true;
+}
+/** The open file of a mark's states (`file`: its path in `pages`; one taken before is in `taken`), taken again now
+ * (Store.again); -1 where it is gone, -2 where it is there and did not open. */
+function stateFile(file: string): i64 {
+    const cut = file.lastIndexOf("/pages/");
+    const folder = file.slice(0, cut); const name = file.slice(cut + 7, file.length);
+    try { const fd = opened(folder, name); Store.again(folder, name); return fd; }
+    catch (why) { return why.code === NOT_FOUND ? -1 : -2; }
+}
+/** Opens the page or mark file `name` of `folder`: in `taken` where it was taken before (Store.again), else `pages`. */
+function opened(folder: string, name: string): i64 throws IoError {
+    try { return sys.openFd(`${folder}/taken/${name}`, 0, 0); } catch (first) {
+        if (first.code !== NOT_FOUND) { throw first; }
+        return sys.openFd(`${folder}/pages/${name}`, 0, 0);
+    }
+}
+/** The reads of a mark's file (the words of its pages: the convolutions', then the delta rules') to slot s's states. */
+function stateReads(e: Engine, s: i64, fd: i64): Vec<FileRead> {
+    const a = e.model.arch; const cs = 4 * stateLayers(a) * (a.conv - 1) * a.convDim(); const ss = 4 * savedWords(e) - cs;
+    const st = stateSlotOf(e, s);
+    let reads: Vec<FileRead> = [];
+    if (cs > 0) { reads.push({ fd: fd, buffer: e.device.work[W_CONV], at: st * cs, offset: 0, size: cs }); }
+    if (ss > 0) { reads.push({ fd: fd, buffer: e.device.work[W_STATE], at: st * ss, offset: cs, size: ss }); }
+    return reads;
+}
+
+/** Page j of slot s is the slot's alone: where other holders read it, the slot takes a copy (made on the GPU), as it
+ * writes there next. False where the pool has no page for the copy (roomAll makes it before). */
+function own(e: mut Engine, s: i64, j: i64): bool {
+    const p = e.device.pages[s][j];
+    if (p < 0 || e.device.refs[p] <= 1) { return true; }
+    if (e.device.free.length === 0) { return false; }
+    const gpu = e.model.gpu!; const size = pageBytes(e); const pool = e.device.work[W_POOL];
+    const q = pageNew(e);
+    gpu.copyRows(K.E_I32, pool.view(q * size, size), pool.view(p * size, size), 1, size / 4, 0, 0, 0, 0);
+    let pages = e.device.pages[s]; pages[j] = q; e.device.pages[s] = pages;
+    e.device.table[s * e.device.maxPages + j] = f64(q);
+    gpu.write(e.device.work[W_TABLE], [f64(q)], s * e.device.maxPages + j);
+    pageLeft(e, p);
+    return true;
+}
+// ---- Kept chats -----------------------------------------------------------------------------------------------------
+/** `marks`, each one's pages with a holder more: a slot and a kept chat hold the same marks. */
+function heldToo(e: mut Engine, marks: Vec<Saved>): Vec<Saved> {
+    for (const m of marks) { for (const p of m.pages) { pageHeld(e, p); } }
+    return marks;
+}
+/** The holders that kept chat part k is of its pages and its marks' leave them (each stage's too). */
+function left(e: mut Engine, k: Kept): void {
+    for (const p of k.pages) { if (p >= 0) { pageLeft(e, p); } }
+    marksLeft(e, k.marks);
+    for (const i of range(0, replicaCount(e))) {
+        if (i >= k.stages.length) { break; }
+        let sub = replicaGet(e, i); left(sub, k.stages[i]); replicaSet(e, i, sub);
+    }
+}
+/** The part of a kept chat that slot s of engine e (the root, or a stage) is now: its first `at` tokens' pages and
+ * marks in the pool with one holder more, or on a host engine copies of its keys and values. */
+function part(e: mut Engine, s: i64, tokens: Vec<i64>): Kept {
+    const at = tokens.length;
+    let k: Kept = {
+        id: -1, tokens: tokens, long: e.long[s], lora: e.lora.made[s], common: false, marks: [], pages: [], keys: [], values: [], means: [],
+        used: e.queue.steps, stages: [], file: ""
+    };
+    k.marks = heldToo(e, e.queue.marks[s].filter(m => m.at <= at));
+    if (pooled(e)) {
+        const slice = e.device.pages[s].slice(0, (at + PAGE - 1) / PAGE);
+        // Only retain resident pages in prefix cache; spilled (-1) slots cannot be shared in-place.
+        if (slice.every(p => p >= 0)) {
+            k.pages = slice;
+            for (const p of k.pages) { pageHeld(e, p); }
+        }
+    } else if (e.model.gpu === undefined) {
+        const layers = poolLayers(e);
+        for (const l of range(0, layers)) {
+            const width = hostWidth(e, l);
+            k.keys.push(e.host.keys[s * layers + l].slice(0, at * width));
+            k.values.push(e.host.values[s * layers + l].slice(0, at * width));
+            k.means.push(e.host.means[s * layers + l].slice(0, (at + PAGE - 1) / PAGE * 2 * width));
+        }
+    }
+    return k;
+}
+/** Kept chat `k` (a part for the root and one for each stage, of slot s: part) joins the kept ones under a new id. */
+function joined(e: mut Engine, s: i64, tokens: Vec<i64>, common: bool): i64 {
+    let k = part(e, s, tokens);
+    for (const i of range(0, replicaCount(e))) {
+        let sub = replicaGet(e, i); k.stages.push(part(sub, s, tokens)); replicaSet(e, i, sub);
+    }
+    k.id = e.prefix.ids; e.prefix.ids += 1; k.common = common;
+    let kept = e.prefix.kept; kept.push(k); e.prefix.kept = kept;
+    return k.id;
+}
+/** Kept chat i leaves the kept ones: its pages and marks lose a holder, and its record's file goes. */
+function gone(e: mut Engine, i: i64): void {
+    const k = e.prefix.kept[i];
+    left(e, k);
+    if (k.file !== "") {
+        // A writer can still be publishing this record. Remove it after publication.
+        written(k.file);
+        try { sys.unlink(k.file + ".start"); } catch { /* gone already */ }
+    }
+    e.prefix.kept = e.prefix.kept.slice(0, i).concat(e.prefix.kept.slice(i + 1, e.prefix.kept.length));
+}
+
+/** The index of the kept chat of `id` (-1: none). */
+function keptOf(e: Engine, id: i64): i64 {
+    for (const i of range(0, e.prefix.kept.length)) { if (e.prefix.kept[i].id === id) { return i; } }
+    return -1;
+}
+/** The index of the kept chat of just `tokens` (long or not, under LoRA `lora`; -1: none). */
+function keptSame(e: Engine, tokens: Vec<i64>, long: bool, lora: i64): i64 {
+    for (const i of range(0, e.prefix.kept.length)) {
+        const x = e.prefix.kept[i];
+        if (x.long === long && x.lora === lora && x.tokens.length === tokens.length && x.tokens.sameItems(tokens)) { return i; }
+    }
+    return -1;
+}
+/** Empties a slot whose request left it (release), first keeping the chat it holds for a later prompt (stores): up
+ * to its last mark (where its prompt ended: its next turn reads the answer again, STATE_SHARE), or on a model
+ * without states all of it. A slot holds a chat only
+ * while a request runs in it: every chat that waits for its next turn is a kept one, and each prompt finds its start
+ * among them in one way (keptStart, take). Nothing is copied on a GPU: the chat's pages stay in the pool with the
+ * kept chat as a holder, and go to files when the pool needs them (evict). The kept chat the slot started from, when
+ * no common one, leaves: this one holds its marks up to where the slot went on, and is the chat's newer form (take:
+ * it went on from that chat's last mark). No chat goes away here: the chat's next turn comes for it (a
+ * chat of 136,000 tokens read 125,000 again a second after its turn, when another request took its slot). Keys and
+ * values made under a LoRA are that LoRA's (Kept.lora); those of a LoRA of before (STALE_LORA) are no one's. */
+export function vacate(e: mut Engine, s: i64): void {
+    const held = e.queue.held[s]; let ring: Ring = NO_RING;
+    if (e.lora.made[s] !== STALE_LORA && stores(e) && held.length > 0 && held.length === e.lengths[s]) {
+        const marks = e.queue.marks[s];
+        const at = !stateful(e.model.arch) ? held.length : marks.length > 0 ? marks[marks.length - 1].at : 0;
+        const tokens = held.slice(0, at);
+        const from = keptOf(e, e.prefix.from[s]);
+        if (from >= 0 && !e.prefix.kept[from].common) { gone(e, from); }
+        const same = keptSame(e, tokens, e.long[s], e.lora.made[s]);
+        if (same >= 0 && e.prefix.kept[same].common) {
+            let x = e.prefix.kept[same]; x.used = e.queue.steps; e.prefix.kept[same] = x;
+        } else if (at > 0) {
+            if (same >= 0) { gone(e, same); }
+            const id = joined(e, s, tokens, false);
+            const blk = blockOf(e);
+            if (blk !== undefined) { ring = { chat: id, from: blk!.from[s], high: blk!.high[s] }; }
+            fitHost(e);
+        }
+    }
+    e.reset(s);
+    e.prefix.rings[s] = ring;
+}
+/** Slot s read a prompt's first `head` tokens (Engine.add; whole pages) or more: they become a common kept chat,
+ * unless one holds the same. */
+export function share(e: mut Engine, s: i64, head: i64): void {
+    if (!stores(e) || e.lora.made[s] !== NO_LORA || e.queue.held[s].length !== e.lengths[s]) { return; }
+    const tokens = e.queue.held[s].slice(0, head);
+    if (keptSame(e, tokens, e.long[s], NO_LORA) >= 0) { return; }
+    if (e.lengths[s] === head) { save(e, s); }
+    const id = joined(e, s, tokens, true);
+    hostFiled(e, keptOf(e, id));
+    fitHost(e);
+    if (e.prefix.from[s] < 0) { e.prefix.from[s] = id; }
+}
+/** The kept chats of an engine without a pool (a host engine's keys and values, and marks on the host) in the memory free, of the host and
+ * of the process's limit: past it the oldest go, a start that chats share after them, and that one only to its file. */
+export function fitHost(
+    e: mut Engine, room: i64 = Math.minI64(Store.hostRoom(), Memory.limitBytes() - Memory.residentBytes())
+): void {
+    if (pooled(e)) { return; }
+    let total: i64 = 0; for (const x of e.prefix.kept) { total += hostBytes(x); }
+    while (total > room && e.prefix.kept.length > 1) {
+        // A start that is only in its file takes no memory.
+        const held = e.prefix.kept.filter(x => hostBytes(x) > 0); if (held.length === 0) { return; }
+        const out = held.find(x => !x.common) ?? held[0]; const i = keptOf(e, out.id);
+        total -= hostBytes(out);
+        const name = out.common ? hostName(out) : "";
+        if (name !== "" && e.prefix.folder !== "?" && e.prefix.folder !== "" && Store.has(e.prefix.folder, name)) {
+            let x = out; x.file = name; x.keys = []; x.values = []; x.means = [];
+            x.marks = x.marks.slice(-1).map(m => ({ ...m, conv: [], state: [] }));
+            e.prefix.kept[i] = x;
+        } else { gone(e, i); }
+    }
+}
+function hostBytes(k: Kept): i64 {
+    let n: i64 = 0;
+    for (const m of k.marks) { n += 4 * (m.conv.length + m.state.length); }
+    for (const l of range(0, k.keys.length)) { n += 4 * (k.keys[l].length + k.values[l].length); }
+    for (const m of k.means) { n += 4 * m.length; }
+    return n;
+}
+/** Whether kept chat k holds KV pages of the pool (of the engine or of a stage). */
+export function inPool(k: Kept): bool { return k.pages.length > 0 || k.stages.some(y => y.pages.length > 0); }
+/** The kept chat in the pool that was used first (a common one only when no other is there; -1: none in the pool). */
+function leastUsed(e: Engine): i64 {
+    let at: i64 = -1;
+    for (const i of range(0, e.prefix.kept.length)) {
+        const x = e.prefix.kept[i];
+        if (!inPool(x)) { continue; }
+        if (at < 0) { at = i; continue; }
+        const y = e.prefix.kept[at];
+        if (x.common !== y.common ? y.common : x.used < y.used) { at = i; }
+    }
+    return at;
+}
+/** One kept chat leaves the pool, the one used first (leastUsed): to files where the engine files chats (the model's
+ * own, under no LoRA; a chat that stepped down for another and went away read its whole prompt again), else away.
+ * A chat whose marks may not take a mark's room (STATE_SHARE: under 1,088 tokens on Qwen4 35B) goes away too: its
+ * files would be its marks (35 MB each), written for each short chat that ended, and its prompt is read again in
+ * about the time they take to come back. Its pages that no slot or other chat holds are free then. False with none in the pool. */
+export function evict(e: mut Engine): bool {
+    if (stores(e) && pooled(e)) {
+        const folder = folderOf(e);
+        if (folder !== "") { pruneTrimmed(e, folder); }
+    }
+    const i = leastUsed(e);
+    if (i < 0) { return false; }
+    const k = e.prefix.kept[i];
+    const files = pooled(e) && stores(e) && k.lora === NO_LORA && STATE_SHARE * k.tokens.length >= savedPages(e) * PAGE;
+    if (!(files && filed(e, i))) { gone(e, i); }
+    return true;
+}
+/** The pool of the engine and of each of its stages has `n` pages free beyond those the running step counted
+ * (DeviceState.owed), after kept chats left the pool for it (evict); false where one has not with none left. */
+function roomAll(e: mut Engine, n: i64): bool {
+    let short = true;
+    while (short) {
+        short = pooled(e) && e.device.free.length - e.device.owed < n;
+        for (const i of range(0, replicaCount(e))) {
+            const sub = replicaGet(e, i); short = short || (pooled(sub) && sub.device.free.length - sub.device.owed < n);
+        }
+        if (short && !evict(e)) { return false; }
+    }
+    return true;
+}
+/** The kept chats leave the pool for their files, the one used first first, until Task.nanos() passes `until`, and
+ * the files are written whole: the process that serves next takes the chats back (Engine.park). The count that left. */
+export function parked(e: mut Engine, until: i64): i64 {
+    let n: i64 = 0;
+    while (Task.nanos() < until && evict(e)) { n += 1; }
+    written("", true);
+    return n;
+}
+/** Every kept chat goes (Engine.forget), or with `loras` each that a LoRA made (Engine.adapt), and no slot started
+ * from one. */
+export function forgotten(e: mut Engine, loras: bool = false): void {
+    const kept = e.prefix.kept; e.prefix.kept = kept.filter(k => loras && k.lora === NO_LORA);
+    // New weights in memory are not those that name the host's files.
+    if (!loras && e.model.gpu === undefined) { e.prefix.folder = ""; }
+    for (const k of kept) { if (!loras || k.lora !== NO_LORA) { left(e, k); } }
+    for (const s of range(0, e.slots)) { e.prefix.from[s] = -1; }
+}
+
+// ---- Files ----------------------------------------------------------------------------------------------------------
+/** Fingerprints weight and config files in a checkpoint folder (name, size, mtime, first 4 KiB hash) so disk KV cache
+ * is automatically invalidated when checkpoint weights are replaced in place. */
+function weightsFingerprint(folder: string): string {
+    if (folder === "") { return ""; }
+    let entries = sys.readDir(folder).valueOr([]);
+    entries.sort((a, b) => a.name < b.name);
+    let parts: Vec<string> = [];
+    for (const entry of entries) {
+        const name = entry.name;
+        const relevant = name.endsWith(".safetensors") || name.endsWith(".gguf") || name.endsWith(".bin")
+            || name.endsWith(".q4nx") || name === "config.json";
+        if (!relevant) { continue; }
+        const path = `${folder}/${name}`;
+        try {
+            const info = sys.info(path);
+            let headHash = "";
+            let fd: i64 = -1;
+            try {
+                fd = sys.openFd(path, 0, 0);
+                const head = sys.readFd(fd, 4096, 0);
+                headHash = hexEncode(Crypto.sha256(head)).slice(0, 16);
+            } catch { /* unreadable header: omit headHash */ } finally { if (fd >= 0) { try { sys.closeFd(fd); } catch { /* ignore close error */ } } }
+            parts.push(`${name}:${info.size}:${info.modified}:${headHash}`);
+        } catch { /* skip unreadable weight file */ }
+    }
+    return parts.join(";");
+}
+/** The folder of this engine's filed chats: VOK_CACHE/kv/KEY, KEY of the model's folder, weight fingerprint and
+ * the KV pages' layout of each of its stages (so a file holds pages of this layout only), made on first use, when the
+ * chats that an earlier run filed there join the kept ones (oldest first; a record of an older form goes). "" where
+ * it cannot be made, or where a stage's keys and values are not KV pages on a GPU. */
+function folderOf(e: mut Engine): string {
+    if (e.prefix.folder !== "?") { return e.prefix.folder; }
+    e.prefix.folder = "";
+    let key = `${e.model.folder}|${PAGE}`;
+    for (const x of [e].concat(e.stages).concat(e.peers)) {
+        if (!pooled(x)) { return ""; }
+        key += `|${weightsFingerprint(x.model.folder)}|${pageBytes(x)}`;
+        for (const f of x.kv.formats) { key += `,${f.keys},${f.values}`; }
+    }
+    const folder = Cache.folder(`${Store.KV.folder}/${hexEncode(Crypto.sha256(utf8(key))).slice(0, 16)}/pages`);
+    if (folder === "") { return ""; }
+    e.prefix.folder = folder.slice(0, folder.length - 6);
+    // The names of its page files, read here once: a server reads them before it serves.
+    filedNames(e.prefix.folder);
+    let found: Vec<Kept> = []; let times: Vec<i64> = [];
+    try {
+        let scanned: i64 = 0;
+        for (const entry of sys.readDir(e.prefix.folder)) {
+            if (!entry.name.endsWith(".start")) { continue; }
+            scanned += 1;
+            if (scanned % 64 === 0) { Task.pause(); }
+            const path = `${e.prefix.folder}/${entry.name}`;
+            const k = recordOf(recordBytes(path), path.slice(0, path.length - 6));
+            if (k === undefined) { try { sys.unlink(path); } catch {} continue; }
+            try { times.push(sys.info(path).modified); found.push(k!); } catch { /* skip vanishing cache file */ }
+        }
+    } catch { /* no such folder: no chats */ }
+    let order: Vec<i64> = []; for (const i of range(0, found.length)) { order.push(i); }
+    order.sort((a, b) => times[a] < times[b]);
+    let kept: Vec<Kept> = [];
+    for (const i of order) {
+        let k = found[i]; k.id = e.prefix.ids; e.prefix.ids += 1; k.used = -1;
+        kept.push(k);
+    }
+    for (const x of e.prefix.kept) { kept.push(x); }
+    e.prefix.kept = kept;
+    return e.prefix.folder;
+}
+/** The word of a token in a record: a picture's row key (rowKey, negative) has the top bit, the rest -1 - key. */
+function word(t: i64): u64 { return t >= 0 ? u64(t) : u64(-1 - t) | 0x8000000000000000u; }
+/** The token of a word (word). */
+function token(w: u64): i64 { return w < 0x8000000000000000u ? i64(w) : -1 - i64(w & 0x7FFFFFFFFFFFFFFFu); }
+/** The names of the first `count` pages of a chat of `tokens` (long or not): page j's is the hash of the name before
+ * it and the page's tokens, so chats with the same first tokens name the same first pages (a radix path), and a page
+ * is filed once for all of them. */
+export function pageNames(tokens: Vec<i64>, long: bool, count: i64): Vec<string> { return named(tokens, long, count, []).pages; }
+type Names = { pages: Vec<string>; marks: Vec<string>; };
+/** pageNames, and for each of `ats` (ascending, above 0) the name of a mark there: the name of the tokens before it,
+ * which is the page's name where the mark ends a page. */
+function named(tokens: Vec<i64>, long: bool, count: i64, ats: Vec<i64>): Names {
+    let out: Names = { pages: [], marks: [] }; let last: bytes = long ? b"long" : b"plain"; let next: i64 = 0;
+    const most = ats.length > 0 ? Math.maxI64(count, (ats[ats.length - 1] + PAGE - 1) / PAGE) : count;
+    for (const j of range(0, most)) {
+        const end = Math.minI64(tokens.length, (j + 1) * PAGE);
+        while (next < ats.length && ats[next] < end) {
+            let piece = last;
+            for (let k = j * PAGE; k < ats[next]; k += 1) { writeU64LE(piece, word(tokens[k])); }
+            out.marks.push(hexEncode(Crypto.sha256(piece)).slice(0, 32)); next += 1;
+        }
+        let piece = last;
+        for (let k = j * PAGE; k < end; k += 1) { writeU64LE(piece, word(tokens[k])); }
+        last = Crypto.sha256(piece);
+        const name = hexEncode(last).slice(0, 32);
+        if (j < count) { out.pages.push(name); }
+        while (next < ats.length && ats[next] === end) { out.marks.push(name); next += 1; }
+    }
+    return out;
+}
+/** A chat on its way to files: its file and folder, the thread that writes it (it gives the names of the folder that
+ * it found were not there after all: `known`), `ended`, which the thread sets when it is done, and the copies from
+ * the card that it reads, each with its GPU (Gpu.leave). */
+type Writer = {
+    file: string; folder: string; thread: Task.Thread<Vec<string>>; ended: Task.Atomic; lefts: Vec<Leaving>; gpus: Vec<Gpu>;
+    names: Vec<string>;
+};
+/** The chats on their way to files now (the last WRITERS of them: the stepping thread waits for an older one). A slot
+ * that takes a chat back waits for its thread first (written): a chat that came back while its files were still
+ * written found none and read its whole prompt. */
+const WRITERS: i64 = 64;
+const writers = Memory.create<Vec<Writer>>([]);
+/** The cells of writers that are done, for the next ones (an atomic lives as long as the process). */
+const flags = Memory.create<Vec<Task.Atomic>>([]);
+/** The names of the page and mark files of each folder, as this process knows them: read once (filedNames), then
+ * each name as the process files it (false while its writer still writes it: a chat that leaves meanwhile copies the
+ * page too, as the file may not come to be). A chat that leaves the pool copies only the pages not among them: asked of the
+ * folder a page at a time, two calls a page held the stepping thread (0.9 s of 2 minutes of a full server). Another
+ * process, and the store's trim, remove files unseen: the thread that writes a chat takes each known file of it
+ * again (Store.again), and says those that were gone (Writer). */
+const known = Memory.create<Map<string, Map<string, bool>>>(new Map<string, Map<string, bool>>());
+const trimSeen = Memory.create<Map<string, i64>>(new Map<string, i64>());
+const MAX_FILED_KEPT: i64 = 2048;
+/** Syncs `filedNames(folder)` and `e.prefix.kept` when `Store.trim` unlinks disk KV files and bounds filed RAM entries. */
+function pruneTrimmed(e: mut Engine, folder: string): void {
+    const epoch = Store.kvTrimEpoch();
+    let seenMap = Memory.take(trimSeen);
+    const seen = seenMap.get(folder) ?? 0;
+    if (seen !== epoch) { seenMap.set(folder, epoch); }
+    Memory.store(trimSeen, seenMap);
+    if (seen !== epoch) {
+        const removed = Store.takeKvTrimmed(folder);
+        let names = filedNames(folder);
+        let deadStarts = new Map<string, bool>();
+        if (removed.length === 1 && removed[0] === "*") {
+            let fresh = new Map<string, bool>();
+            for (const sub of ["pages", "taken"]) {
+                try { for (const entry of sys.readDir(`${folder}/${sub}`)) { fresh.set(entry.name, true); } } catch {}
+            }
+            for (const [name, ready] of names) { if (!ready) { fresh.set(name, false); } }
+            Memory.update(known, (all: mut Map<string, Map<string, bool>>): bool => {
+                all.set(folder, fresh);
+                return true;
+            });
+        } else {
+            for (const p of removed) {
+                if (p.endsWith(".start")) {
+                    deadStarts.set(p.slice(0, p.length - 6), true);
+                } else {
+                    const slash = p.lastIndexOf("/");
+                    const name = slash >= 0 ? p.slice(slash + 1, p.length) : p;
+                    if (names.get(name) === true) { names.delete(name); }
+                }
+            }
+        }
+        let kept: Vec<Kept> = [];
+        for (const k of e.prefix.kept) {
+            if (k.file !== "" && !inPool(k) && (deadStarts.has(k.file) || !sys.exists(`${k.file}.start`))) { continue; }
+            kept.push(k);
+        }
+        e.prefix.kept = kept;
+    }
+    if (e.prefix.kept.length <= MAX_FILED_KEPT) { return; }
+    let filedIndices: Vec<i64> = [];
+    let filedUsed: Vec<i64> = [];
+    for (const idx of range(0, e.prefix.kept.length)) {
+        const k = e.prefix.kept[idx];
+        if (k.file !== "" && !inPool(k) && !k.common) {
+            filedIndices.push(idx);
+            filedUsed.push(k.used);
+        }
+    }
+    if (filedIndices.length > MAX_FILED_KEPT) {
+        let order: Vec<i64> = [];
+        for (const j of range(0, filedIndices.length)) { order.push(j); }
+        order.sort((a, b) => filedUsed[a] < filedUsed[b]);
+        let drop = new Map<i64, bool>();
+        for (const j of range(0, order.length - MAX_FILED_KEPT)) { drop.set(filedIndices[order[j]], true); }
+        let kept: Vec<Kept> = [];
+        for (const idx of range(0, e.prefix.kept.length)) { if (!drop.has(idx)) { kept.push(e.prefix.kept[idx]); } }
+        e.prefix.kept = kept;
+    }
+}
+function filedNames(folder: string): Map<string, bool> {
+    let all = Memory.take(known);
+    try {
+        const have = all.get(folder);
+        if (have !== undefined) { return have!; }
+        let names = new Map<string, bool>();
+        for (const sub of ["pages", "taken"]) {
+            try { for (const entry of sys.readDir(`${folder}/${sub}`)) { names.set(entry.name, true); } } catch { /* none yet */ }
+        }
+        all.set(folder, names);
+        return names;
+    } finally { Memory.store(known, all); }
+}
+/** Writer w is done: its copies' memory goes back to their GPUs, and the names it found gone leave the known ones. */
+function reaped(w: Writer): void {
+    let gone: Vec<string> = [];
+    try { gone = w.thread.join(); } catch { /* a write that failed leaves no chat: take finds none */ }
+    for (const j of range(0, w.lefts.length)) {
+        if (w.gpus.length > 1) { w.gpus[j].enter(); }
+        w.gpus[j].left(w.lefts[j]);
+    }
+    if (w.gpus.length > 1) { w.gpus[0].enter(); }
+    // Its files are there now; after a write that failed, those no writer before it made are not known any more.
+    let names = filedNames(w.folder);
+    for (const name of w.names) {
+        if (gone.length === 0) { names.set(name, true); } else if (names.get(name) === false) { names.delete(name); }
+    }
+    for (const name of gone) { names.delete(name); }
+    w.ended.store(0);
+    let idle = Memory.take(flags); idle.push(w.ended); Memory.store(flags, idle);
+}
+/** The writers that are done leave (reaped); with `file`, the one of that chat first ends (the wait of a slot that
+ * takes the chat back), and with `all` every one. */
+function written(file: string = "", all: bool = false): void {
+    let still: Vec<Writer> = []; let done: Vec<Writer> = [];
+    for (const w of Memory.take(writers)) {
+        if (all || w.file === file || w.ended.load() === 1) { done.push(w); } else { still.push(w); }
+    }
+    // The list is back before a join, which can fault: a list that stayed taken failed each later answer.
+    Memory.store(writers, still);
+    for (const w of done) { reaped(w); }
+}
+/** Every chat on its way to files is there. A writer ends with the task that started it, so a task that ends before its
+ * engine does calls this last (chat.vok reply). */
+export function settled(): void { written("", true); }
+/** Thread `w` writes a chat: the oldest wait first where more than WRITERS do. */
+function writes(w: Writer): void {
+    written(w.file);
+    let all = Memory.take(writers); all.push(w);
+    const early = all.slice(0, Math.maxI64(0, all.length - WRITERS));
+    Memory.store(writers, all.slice(early.length, all.length));
+    for (const x of early) { reaped(x); }
+}
+/** The file of stage `stage`'s copy of the page or mark `name` (the first stage's is the name). */
+function staged(name: string, stage: i64): string { return stage === 0 ? name : `${name}-${stage}`; }
+/** What a thread writes of one stage of a chat that goes to files: its pages and marks on their way off the card
+ * (`left`: Gpu.leave), each file's name, place and bytes there, the marks a host holds (`floats`, `data`), and the
+ * files that are there already (`there`), which the thread takes again. */
+type Filing = {
+    left: Leaving; names: Vec<string>; ats: Vec<i64>; sizes: Vec<i64>; floats: Vec<string>; data: Vec<bytes>; there: Vec<string>;
+};
+/** Kept chat i, in the pool, goes to files (Kept.file) and stays kept: each page in `pages/NAME` (pageNames; a later
+ * stage's `NAME-STAGE`), each mark's states in `pages/NAMEs` (the words of its pages), and its record FILE.start (its
+ * tokens and its marks' places and PLE inputs). Only the pages and marks that no chat filed before leave the card
+ * (filedNames): a chat that comes back each turn has all but its newest pages in files already. They leave in the
+ * stream's order, to page-locked memory, while the stepping thread goes on (Gpu.leave: the pages are free for the next
+ * chat at once), in the order of their places in the pool, so pages next to each other go in one copy; a thread waits
+ * for them, writes them and takes the files that were there again, so the store's trim keeps the files of chats in
+ * use (trimmed by the time of their first write, the first pages of a long chat went while it ran, and each time it
+ * left the pool all of it was copied and written again: 100 GB an hour on a full server, 2026-12-05). False, with
+ * nothing done, where the engine files no chats. */
+function filed(e: mut Engine, i: i64): bool {
+    if (!pooled(e) || e.model.gpu === undefined) { return false; }
+    const folder = folderOf(e);
+    if (folder === "") { return false; }
+    written();
+    const k = e.prefix.kept[i]; let present = filedNames(folder);
+    let ats: Vec<i64> = []; for (const m of k.marks) { ats.push(m.at); }
+    const names = named(k.tokens, k.long, k.pages.length, ats);
+    const base = names.pages.length > 0 ? names.pages[names.pages.length - 1] : hexEncode(
+        Crypto.sha256(k.long ? b"long" : b"plain")
+    ).slice(0, 32);
+    const file = `${folder}/${base}`;
+    let work: Vec<Filing> = []; let wrote: i64 = 0; let gpus: Vec<Gpu> = [];
+    let q = k;
+    const reps = replicaCount(e);
+    for (const stage of range(0, 1 + reps)) {
+        const x = stage === 0 ? e : replicaGet(e, stage - 1); const y = stage === 0 ? k : k.stages[stage - 1];
+        const size = pageBytes(x); const states = 4 * savedWords(x); const gpu = x.model.gpu!;
+        let names0: Vec<string> = []; let ats0: Vec<i64> = []; let sizes: Vec<i64> = []; let there: Vec<string> = [];
+        let floats: Vec<string> = []; let data: Vec<bytes> = []; let from: Vec<i64> = [];
+        let fresh: Vec<i64> = [];
+        for (const j of range(0, y.pages.length)) {
+            if (present.get(staged(names.pages[j], stage)) === true) { there.push(staged(names.pages[j], stage)); } else { fresh.push(j); }
+        }
+        const pages = y.pages;
+        fresh.sort((a, b) => pages[a] < pages[b]);
+        for (const j of fresh) {
+            const name = staged(names.pages[j], stage);
+            names0.push(name); ats0.push(from.length * size); sizes.push(size); from.push(pages[j] * size);
+            if (!present.has(name)) { present.set(name, false); }
+        }
+        let marks: Vec<Saved> = [];
+        for (const j of range(0, y.marks.length)) {
+            let m = y.marks[j]; const name = staged(`${names.marks[j]}s`, stage);
+            if (states > 0 && m.file === "" && present.get(name) !== true) {
+                if (m.pages.length > 0) {
+                    names0.push(name); ats0.push(from.length * size); sizes.push(states);
+                    for (const p of m.pages) { from.push(p * size); }
+                } else {
+                    let floated: bytes = b""; packF32s(floated, m.conv); packF32s(floated, m.state);
+                    floats.push(name); data.push(floated);
+                }
+                if (!present.has(name)) { present.set(name, false); }
+            } else if (states > 0) { there.push(name); }
+            if (states > 0) { m.file = `${folder}/pages/${name}`; m.conv = []; m.state = []; }
+            m.pages = []; marks.push(m);
+        }
+        if (reps > 0) { gpu.enter(); }
+        const left = gpu.leave(x.device.work[W_POOL], size, from);
+        for (const n of sizes) { wrote += n; }
+        for (const d of data) { wrote += d.length; }
+        work.push({ left: left, names: names0, ats: ats0, sizes: sizes, floats: floats, data: data, there: there });
+        gpus.push(gpu);
+        if (stage === 0) { q.marks = marks; q.pages = []; }
+        else { let z = q.stages[stage - 1]; z.marks = marks; z.pages = []; q.stages[stage - 1] = z; }
+    }
+    if (reps > 0) { e.model.gpu!.enter(); }
+    q.file = file;
+    const head = record(q); wrote += head.length;
+    const count = Store.filedBy();
+    let idle = Memory.take(flags); const ended = idle.length > 0 ? idle.pop()! : Task.atomic(0); Memory.store(flags, idle);
+    // The pages and marks first, as a record names whole files; a file another chat wrote meanwhile is left.
+    const thread = Task.thread((): Vec<string> => {
+        let fine = true; let made: i64 = 0; let all: Vec<string> = [];
+        // `all`: the files taken for there that were gone ("" for a write that failed).
+        try {
+            for (const f of work) {
+                f.left.wait();
+                for (const j of range(0, f.names.length)) {
+                    if (!fine || Store.has(folder, f.names[j])) { continue; }
+                    const at = f.left.address + u64(f.ats[j]); const size = f.sizes[j];
+                    fine = Cache.publish(`${folder}/pages/${f.names[j]}`, (fd): void throws string => Cache.writeNative(fd, at, size));
+                    if (fine) { made += size; }
+                }
+                for (const j of range(0, f.floats.length)) {
+                    if (!fine || Store.has(folder, f.floats[j])) { continue; }
+                    const floated = f.data[j];
+                    fine = Cache.publish(`${folder}/pages/${f.floats[j]}`, (fd): void throws string => Cache.writeAll(fd, floated));
+                    if (fine) { made += floated.length; }
+                }
+                for (const name of f.there) { if (Store.again(folder, name) === "") { fine = false; all.push(name); } }
+            }
+            const ok = fine && Cache.publish(`${file}.start`, (fd): void throws string => Cache.writeAll(fd, head));
+            count.store(count.load() + made + (ok ? head.length : 0));
+            // A chat that lacks a file has no record: the files it took for there are not known any more, so its
+            // next time out of the pool writes what is not there.
+            if (!ok && all.length === 0) { all.push(""); }
+            return all;
+        } finally { ended.store(1); }
+    });
+    let lefts: Vec<Leaving> = []; let own: Vec<string> = [];
+    for (const f of work) { lefts.push(f.left); for (const name of f.names.concat(f.floats)) { own.push(name); } }
+    writes({ file: file, folder: folder, thread: thread, ended: ended, lefts: lefts, gpus: gpus, names: own });
+    Store.wrote(wrote);
+    // The pool's pages and marks lose this holder; the kept chat is the filed one now.
+    left(e, k);
+    e.prefix.kept[i] = q;
+    return true;
+}
+/** The first bytes of a record of this form (GIZKV5 adds optional compact-indexer raw keys; GIZKV4 still loads). */
+const RECORD_V4: bytes = b"GIZKV4";
+const RECORD: bytes = b"GIZKV5";
+/** The bytes of a filed chat's record (recordOf reads them): its tokens (word), and for the root and each stage its
+ * marks' places, PLE inputs, and compact-indexer raw keys. */
+export function record(k: Kept): bytes {
+    let head: bytes = RECORD;
+    writeU64LE(head, k.long ? 1u : 0u);
+    writeU64LE(head, u64(k.tokens.length)); for (const t of k.tokens) { writeU64LE(head, word(t)); }
+    writeU64LE(head, u64(1 + k.stages.length));
+    for (const x of [k].concat(k.stages)) {
+        writeU64LE(head, u64(x.marks.length));
+        for (const m of x.marks) {
+            writeU64LE(head, u64(m.at));
+            writeU64LE(head, u64(m.ple.length)); packF32s(head, m.ple);
+            const ik = m.ik ?? [];
+            writeU64LE(head, u64(ik.length)); packF32s(head, ik);
+        }
+    }
+    return head;
+}
+/** The bytes of the record at `path`; empty where it is none of this form, which its first bytes say: a record of
+ * the form before held its chat's states too (35 MB), and a server's folder has thousands of them. */
+function recordBytes(path: string): bytes {
+    let fd: i64 = -1;
+    try { fd = sys.openFd(path, 0, 0); } catch { return b""; }
+    try {
+        const magic = sys.readFd(fd, RECORD.length, 0);
+        if (magic !== RECORD && magic !== RECORD_V4) { return b""; }
+        return sys.readFd(fd, sys.statFd(fd).size, 0);
+    } catch { return b""; } finally { try { sys.closeFd(fd); } catch {} }
+}
+/** The filed chat of a record's bytes (record) at `file` (its pages and marks left in their files), or none where they
+ * are not one. */
+export function recordOf(head: bytes, file: string): Option<Kept> {
+    if (head.length < RECORD.length + 16) { return undefined; }
+    const magic = head.slice(0, RECORD.length);
+    const hasIk = magic === RECORD;
+    if (!hasIk && magic !== RECORD_V4) { return undefined; }
+    let at: i64 = RECORD.length;
+    const next = (): i64 => { const v = i64(head.readU64LE(at)); at += 8; return v; };
+    const long = next() === 1; const n = next();
+    if (n <= 0 || n > (head.length - at - 8) / 8) { return undefined; }
+    let tokens: Vec<i64> = [];
+    for (const _ of range(0, n)) { tokens.push(token(head.readU64LE(at))); at += 8; }
+    if (head.length - at < 8) { return undefined; }
+    const folder = file.slice(0, file.lastIndexOf("/"));
+    let parts: Vec<Kept> = [];
+    const count = next();
+    if (count <= 0 || count > (head.length - at) / 8) { return undefined; }
+    for (const stage of range(0, count)) {
+        if (head.length - at < 8) { return undefined; }
+        let marks: Vec<Saved> = []; let ats: Vec<i64> = [];
+        const c = next();
+        if (c < 0 || c > (head.length - at) / 16) { return undefined; }
+        let previous: i64 = 0;
+        for (const _ of range(0, c)) {
+            if (head.length - at < 16) { return undefined; }
+            const where = next(); const p = next();
+            if (where <= previous || where > n || p < 0 || p > (head.length - at) / 4) { return undefined; }
+            previous = where;
+            const ple = unpackF32s(head, at, p); at += 4 * p;
+            let ik: Vec<f32> = [];
+            if (hasIk) {
+                if (head.length - at < 8) { return undefined; }
+                const ikLen = next();
+                if (ikLen < 0 || ikLen > (head.length - at) / 4) { return undefined; }
+                ik = unpackF32s(head, at, ikLen); at += 4 * ikLen;
+            }
+            marks.push({ at: where, conv: [], state: [], pages: [], ple: ple, ik: ik, file: "" }); ats.push(where);
+        }
+        const names = named(tokens, long, 0, ats);
+        for (const j of range(0, marks.length)) {
+            let m = marks[j]; m.file = `${folder}/pages/${staged(`${names.marks[j]}s`, stage)}`; marks[j] = m;
+        }
+        parts.push({
+            id: -1, tokens: tokens, long: long, lora: NO_LORA, common: false, marks: marks, pages: [], keys: [], values: [], means: [], used: 0,
+            stages: [], file: file
+        });
+    }
+    if (parts.length === 0 || at !== head.length) { return undefined; }
+    let k = parts[0]; k.stages = parts.slice(1, parts.length);
+    return k;
+}
+// A host engine files only the common starts (share): the system turn and tools that each chat of an agent begins with.
+// A CPU reads 3,000 such tokens for a minute, and read them again after each start of the server.
+/** The fewest tokens of a start that a host engine files: it reads fewer again in seconds. */
+const HOST_FILED: i64 = 256;
+const HOST_RECORD: bytes = b"GIZKVH1";
+/** The folder of a host engine's filed starts (as folderOf's); the starts an earlier run filed join the kept ones, their
+ * values left in the files until a prompt takes one (hostRead). "" where the engine files none. */
+function hostFolder(e: mut Engine): string {
+    if (e.prefix.folder !== "?") { return e.prefix.folder; }
+    e.prefix.folder = "";
+    if (e.model.gpu !== undefined || e.model.folder === "" || replicaCount(e) > 0) { return ""; }
+    let key = `host|${e.model.folder}|${PAGE}|${savedWords(e)}|${weightsFingerprint(e.model.folder)}`;
+    for (const l of range(0, poolLayers(e))) { key += `,${hostWidth(e, l)}`; }
+    for (const f of e.kv.formats) { key += `,${f.keys},${f.values}`; }
+    const pages = Cache.folder(`${Store.KV.folder}/${hexEncode(Crypto.sha256(utf8(key))).slice(0, 16)}/pages`);
+    if (pages === "") { return ""; }
+    e.prefix.folder = pages.slice(0, pages.length - 6);
+    for (const sub of ["pages", "taken"]) {
+        let names: Vec<string> = [];
+        try { for (const entry of sys.readDir(`${e.prefix.folder}/${sub}`)) { names.push(entry.name); } } catch { /* none yet */ }
+        for (const name of names) {
+            if (!name.endsWith(".host")) { continue; }
+            let k = hostRecord(`${e.prefix.folder}/${sub}/${name}`);
+            if (k === undefined) { continue; }
+            let x = k!; x.id = e.prefix.ids; e.prefix.ids += 1; x.used = -1; x.common = true; x.file = name;
+            let kept = e.prefix.kept; kept.push(x); e.prefix.kept = kept;
+        }
+    }
+    return e.prefix.folder;
+}
+/** The tokens and marks of the filed start at `path`, without its values; none where it is not of this form. */
+function hostRecord(path: string): Option<Kept> {
+    let fd: i64 = -1;
+    try {
+        fd = sys.openFd(path, 0, 0);
+        const start = HOST_RECORD.length + 8; const head = sys.readFd(fd, start, 0);
+        if (head.length !== start || head.slice(0, HOST_RECORD.length) !== HOST_RECORD) { return undefined; }
+        const size = i64(head.readU64LE(HOST_RECORD.length));
+        if (size <= 0 || size > sys.statFd(fd).size - start) { return undefined; }
+        return recordOf(sys.readFd(fd, size, start), path);
+    } catch { return undefined; } finally { if (fd >= 0) { try { sys.closeFd(fd); } catch {} } }
+}
+/** The name of the file of start K. */
+function hostName(k: Kept): string { return `${named(k.tokens, k.long, 0, [k.tokens.length]).marks[0]}.host`; }
+/** Writes kept start i of a host engine to its file, once: its record (its last mark only), then the mark's states and each
+ * layer's keys, values and means, each after its length. */
+function hostFiled(e: mut Engine, i: i64): void {
+    if (pooled(e) || i < 0 || e.prefix.kept[i].tokens.length < HOST_FILED) { return; }
+    const folder = hostFolder(e);
+    if (folder === "") { return; }
+    let k = e.prefix.kept[i];
+    if (stateful(e.model.arch)) {
+        if (k.marks.length === 0) { return; }
+        k.marks = [k.marks[k.marks.length - 1]];
+    }
+    let parts: Vec<Vec<f32>> = [];
+    for (const m of k.marks) { parts.push(m.conv); parts.push(m.state); }
+    for (const l of range(0, k.keys.length)) { parts.push(k.keys[l]); parts.push(k.values[l]); parts.push(k.means[l]); }
+    const name = hostName(k);
+    let head: bytes = HOST_RECORD; const said = record(k);
+    writeU64LE(head, u64(said.length)); head += said;
+    let wrote = head.length;
+    for (const p of parts) { wrote += 8 + 4 * p.length; }
+    const made = Cache.publish(`${folder}/pages/${name}`, (fd): void throws string => {
+        Cache.writeAll(fd, head); let at = head.length;
+        for (const p of parts) {
+            let data: bytes = b""; writeU64LE(data, u64(p.length)); packF32s(data, p);
+            Cache.writeAll(fd, data, at); at += data.length;
+        }
+    });
+    if (made) { Store.wrote(wrote); }
+}
+/** The values of kept start i of a host engine come from its file to memory. False, and the start leaves the kept ones,
+ * where the file is gone or not whole: the prompt is read then, and filed again. */
+function hostRead(e: mut Engine, i: i64): bool {
+    let k = e.prefix.kept[i]; const name = k.file; const folder = e.prefix.folder;
+    const path = Store.again(folder, name); let fd: i64 = -1; let whole = false;
+    try {
+        if (path !== "") {
+            fd = sys.openFd(path, 0, 0); const size = sys.statFd(fd).size;
+            const start = HOST_RECORD.length + 8;
+            let at = start + i64(sys.readFd(fd, start, 0).readU64LE(HOST_RECORD.length));
+            const next = (want: i64): Vec<f32> throws string => {
+                if (at + 8 > size) { throw "short"; }
+                const n = i64(sys.readFd(fd, 8, at).readU64LE(0)); at += 8;
+                if (n < 0 || n > (size - at) / 4 || (want >= 0 && n !== want)) { throw "short"; }
+                const data = sys.readFd(fd, 4 * n, at);
+                if (data.length !== 4 * n) { throw "short"; }
+                at += 4 * n; return unpackF32s(data, 0, n);
+            };
+            const a = e.model.arch; const r = stateLayers(a); const n = k.tokens.length;
+            for (const j of range(0, k.marks.length)) {
+                let m = k.marks[j]; m.file = ""; m.conv = next(r * (a.conv - 1) * a.convDim()); m.state = next(r * a.vHeads * a.kDim * a.vDim);
+                k.marks[j] = m;
+            }
+            for (const l of range(0, poolLayers(e))) {
+                k.keys.push(next(n * hostWidth(e, l))); k.values.push(next(n * hostWidth(e, l))); k.means.push(next(-1));
+            }
+            whole = at === size;
+            Store.moved(Store.FROM_FILES, size);
+        }
+    } catch { whole = false; } finally { if (fd >= 0) { try { sys.closeFd(fd); } catch {} } }
+    if (!whole) {
+        if (path !== "") { try { sys.unlink(path); } catch { /* gone already */ } }
+        k.file = ""; e.prefix.kept[i] = k; gone(e, i); return false;
+    }
+    k.file = ""; e.prefix.kept[i] = k;
+    return true;
+}
+/** The page files a thread opens (pageFiles), and the most threads of one chat. */
+const OPEN_SHARE: i64 = 128; const OPEN_THREADS: i64 = 8;
+/** The page files of a filed chat (pageFiles): open, or none with `gone` where a file is not there or not of the
+ * engine's pages (the chat leaves the kept ones), and without it where a file did not open for another reason (no
+ * descriptor left, a disk error): the chat stays, and this request reads its prompt. An open that failed counted as
+ * gone dropped chats whose files were whole. */
+type PageFiles = { fds: Vec<i64>; open: bool; gone: bool; };
+/** Opens the files `names` of `folder`, each of `size` bytes (PageFiles; those opened are closed where not all open),
+ * and takes each again (Store.again: one written once moves to `taken`). */
+function openPages(folder: string, names: Vec<string>, size: i64): PageFiles {
+    let fds: Vec<i64> = []; let gone = false;
+    for (const name of names) {
+        try {
+            const fd = opened(folder, name); fds.push(fd);
+            if (sys.statFd(fd).size !== size) { gone = true; }
+        } catch (why) { closeAll(fds); return { fds: [], open: false, gone: why.code === NOT_FOUND }; }
+        if (gone) { closeAll(fds); return { fds: [], open: false, gone: true }; }
+    }
+    return { fds: fds, open: true, gone: false };
+}
+/** The open files `names` of `folder`, each of `size` bytes (those opened are closed where not all open). Threads
+ * open a share each: on the thread that steps the requests, the 1,621 files of a chat of 26K tokens took 100 to
+ * 400 ms. */
+function pageFiles(folder: string, names: Vec<string>, size: i64): PageFiles {
+    const shares = Math.maxI64(1, Math.minI64(OPEN_THREADS, names.length / OPEN_SHARE));
+    const each = (names.length + shares - 1) / shares;
+    let threads: Vec<Task.Thread<PageFiles>> = [];
+    for (const i of range(1, shares)) {
+        const part = names.slice(i * each, Math.minI64(names.length, (i + 1) * each));
+        threads.push(Task.thread((): PageFiles => openPages(folder, part, size)));
+    }
+    let all = openPages(folder, names.slice(0, Math.minI64(names.length, each)), size);
+    let fds = all.fds;
+    for (const t of threads) {
+        let part: PageFiles = { fds: [], open: false, gone: false };
+        try { part = t.join(); } catch {}
+        for (const fd of part.fds) { fds.push(fd); }
+        all = { fds: [], open: all.open && part.open, gone: all.gone || part.gone };
+    }
+    if (!all.open) { closeAll(fds); return { fds: [], open: false, gone: all.gone }; }
+    // The pages are taken again (Store.again: a rename and a time each) on a thread of their own: on the thread that
+    // steps the requests they were 80 ms of each chat of 1000 pages.
+    Task.thread((): bool => { for (const name of names) { Store.again(folder, name); } return true; });
+    return { fds: fds, open: true, gone: false };
+}
+function closeAll(fds: Vec<i64>): void { for (const fd of fds) { try { sys.closeFd(fd); } catch {} } }
+
+// ---- A prompt takes a kept chat -------------------------------------------------------------------------------------
+/** The kept chat (index; -1: none) a prompt can go on from the most tokens of, the mark of it (index; -1 on a model
+ * without states), and how many tokens (0: none). */
+export type Found = { at: i64; mark: i64; keep: i64; };
+/** The kept chat a prompt can take the most tokens of (Found): those before the chat's last mark that the prompt
+ * starts with, or on a model without states as many as match; at most all but the prompt's last token. Of two that
+ * give as many, the one in the pool. A chat made under a LoRA is that LoRA's requests' only (`lora`). */
+export function keptStart(e: mut Engine, prompt: Vec<i64>, long: bool, lora: i64): Found {
+    let best: Found = { at: -1, mark: -1, keep: 0 };
+    if (!stores(e)) { return best; }
+    if (pooled(e)) { folderOf(e); } else { hostFolder(e); }
+    const recurrent = stateful(e.model.arch); const most = prompt.length - 1;
+    for (const i of range(0, e.prefix.kept.length)) {
+        const x = e.prefix.kept[i];
+        if (x.long !== long || x.lora !== lora) { continue; }
+        const better = x.file === "" && best.at >= 0 && e.prefix.kept[best.at].file !== "";
+        const tokens = x.tokens; let n: i64 = -1;
+        if (!recurrent) {
+            const end = Math.minI64(tokens.length, most);
+            if (end < best.keep || (best.keep > 0 && tokens[best.keep - 1] !== prompt[best.keep - 1])) { continue; }
+            n = 0; while (n < end && tokens[n] === prompt[n]) { n += 1; }
+            if (n > best.keep || (n === best.keep && n > 0 && better)) { best = { at: i, mark: -1, keep: n }; }
+            continue;
+        }
+        for (let j = x.marks.length - 1; j >= 0; j -= 1) {
+            const at = x.marks[j].at;
+            if (at > most || (n >= 0 && at > n)) { continue; }
+            if (at < best.keep || (at === best.keep && !better)) { break; }
+            if (n < 0) {
+                // A mark whose last token or middle one differs is not the prompt's: no scan for it.
+                if (tokens[at - 1] !== prompt[at - 1] || tokens[at / 2] !== prompt[at / 2]) { continue; }
+                n = 0; while (n < at && tokens[n] === prompt[n]) { n += 1; }
+                if (n < at) { continue; }
+            }
+            best = { at: i, mark: j, keep: at };
+            break;
+        }
+    }
+    return best;
+}
+/** The most tokens a kept chat has of a prompt's start (at most all but the prompt's last): what a prompt could go on
+ * from with a mark there. keptStart gives what it does go on from; the engine counts both (Queue.taken, Queue.shared),
+ * so a server says how much its prompts read again for lack of a mark (a client that writes a chat's earlier text
+ * again shares little; a chat that only grew shares all). */
+export function shared(e: Engine, prompt: Vec<i64>, long: bool, lora: i64, least: i64): i64 {
+    let best = least; const most = prompt.length - 1;
+    for (const x of e.prefix.kept) {
+        const tokens = x.tokens; const end = Math.minI64(tokens.length, most);
+        // One that has more matches the prompt where the best so far ends.
+        if (x.long !== long || x.lora !== lora || end <= best || tokens[best] !== prompt[best]) { continue; }
+        if (best > 1 && tokens[best / 2] !== prompt[best / 2]) { continue; }
+        let n: i64 = 0; while (n < end && tokens[n] === prompt[n]) { n += 1; }
+        if (n > best) { best = n; }
+    }
+    return best;
+}
+/** What the kept chat that has the most of a prompt's start holds of it, for a server's log (admit): the tokens it
+ * shares, the chat's length, where it is and its marks' places; "" with no chat that shares a token. */
+export function sharedFrom(e: Engine, prompt: Vec<i64>, long: bool, lora: i64): string {
+    let best: i64 = 0; let at: i64 = -1; const most = prompt.length - 1;
+    for (const i of range(0, e.prefix.kept.length)) {
+        const x = e.prefix.kept[i]; const tokens = x.tokens; const end = Math.minI64(tokens.length, most);
+        if (x.long !== long || x.lora !== lora || end <= best || tokens[best] !== prompt[best]) { continue; }
+        let n: i64 = 0; while (n < end && tokens[n] === prompt[n]) { n += 1; }
+        if (n > best) { best = n; at = i; }
+    }
+    if (at < 0) { return ""; }
+    const x = e.prefix.kept[at]; let marks: Vec<string> = [];
+    for (const m of x.marks) { marks.push(`${m.at}`); }
+    return `${best} of a kept chat of ${x.tokens.length} (${x.file !== "" ? "in files" : "in the pool"}, marks at ${marks.join(" ")})`;
+}
+/** Slot s (empty) goes on from kept chat `found`: its first `keep` tokens, its pages of them and its marks up to
+ * there. A chat in the pool is read in place (adopt); one in files comes back to the pool and leaves the kept ones
+ * (restore). False where it cannot (the pool without room, a file gone: the chat or the mark that lacks its file
+ * leaves, and the next best can be looked for). */
+export function take(e: mut Engine, s: i64, found: Found): bool {
+    if (!pooled(e) && e.prefix.kept[found.at].file !== "" && !hostRead(e, found.at)) { e.reset(s); return false; }
+    const x = e.prefix.kept[found.at]; const ring = e.prefix.rings[s];
+    const ok = x.file !== "" ? restore(e, s, found) : adopt(e, s, found);
+    if (!ok) { e.reset(s); return false; }
+    // The slot's drafter holds the context of this chat's last positions (Ring): those kept stay.
+    if (blockOf(e) !== undefined && ring.chat === x.id) {
+        const high = Math.minI64(ring.high, found.keep);
+        const first = Math.maxI64(ring.from, ring.high - ringPositions(headOf(e).model.drafter!.shape, e.draft.depth));
+        setBlockBounds(e, s, Math.minI64(first, high), high);
+    }
+    e.prefix.rings[s] = NO_RING;
+    return true;
+}
+/** Slot s reads `pages` of the pool: in the engine's table and the card's. */
+function tabled(e: mut Engine, s: i64, pages: Vec<i64>): void {
+    let row: Vec<f32> = [];
+    for (const j of range(0, pages.length)) { e.device.table[s * e.device.maxPages + j] = f64(pages[j]); row.push(f64(pages[j])); }
+    e.device.pages[s] = pages;
+    if (row.length > 0) { e.model.gpu!.write(e.device.work[W_TABLE], row, s * e.device.maxPages); }
+}
+/** One stage of adopt: slot s of engine e (the root or a stage) reads part `k`'s pages of the first `keep` tokens in
+ * place, with its own copy of a last page they end inside, and holds its marks up to `mark`. */
+function adoptPart(e: mut Engine, s: i64, k: Kept, mark: i64, keep: i64): bool {
+    const gpu = e.model.gpu;
+    // A kept chat's pages hold 2-bit codes only: the lossless window starts again after it (hiWindow).
+    if (s < e.device.hiSink.length) { e.device.hiSink[s] = keep === 0 ? KV2_SINK : 0; e.device.hiBase[s] = keep; }
+    if (pooled(e)) {
+        const pages = k.pages.slice(0, (keep + PAGE - 1) / PAGE);
+        for (const p of pages) { pageHeld(e, p); }
+        tabled(e, s, pages);
+        if (keep % PAGE !== 0 && !own(e, s, pages.length - 1)) { return false; }
+    } else if (gpu === undefined) {
+        const layers = poolLayers(e);
+        for (const l of range(0, layers)) {
+            const width = hostWidth(e, l);
+            e.host.keys[s * layers + l] = k.keys[l].slice(0, keep * width);
+            e.host.values[s * layers + l] = k.values[l].slice(0, keep * width);
+            e.host.means[s * layers + l] = k.means[l].slice(0, (keep + PAGE - 1) / PAGE * 2 * width);
+        }
+    }
+    e.queue.held[s] = k.tokens.slice(0, keep); e.lengths[s] = keep;
+    if (mark < 0) { return true; }
+    e.queue.marks[s] = heldToo(e, k.marks.slice(0, mark + 1));
+    return stated(e, s, k.marks[mark]);
+}
+/** Slot s (empty) goes on from kept chat `found` in the pool (or a host engine's): nothing is copied but a last page
+ * part. */
+function adopt(e: mut Engine, s: i64, found: Found): bool {
+    // Used after every other, so that the room made below is not this chat's.
+    let x = e.prefix.kept[found.at]; x.used = e.queue.steps + 1; e.prefix.kept[found.at] = x;
+    const id = x.id; const gpu = e.model.gpu;
+    if (found.keep % PAGE !== 0 && !roomAll(e, 1)) { return false; }
+    if (keptOf(e, id) < 0) { return false; }
+    x = e.prefix.kept[keptOf(e, id)];
+    // The room took the chat itself to files: it is found again there.
+    if (x.file !== "") { return false; }
+    let fine = adoptPart(e, s, x, found.mark, found.keep);
+    const reps = replicaCount(e);
+    for (const j of range(0, reps)) {
+        let sub = replicaGet(e, j); sub.model.gpu!.enter();
+        fine = adoptPart(sub, s, x.stages[j], found.mark, found.keep) && fine;
+        replicaSet(e, j, sub);
+    }
+    if (reps > 0) { gpu!.enter(); }
+    if (!fine) {
+        // A mark that gave no states (its file gone) leaves its chat: the prompt takes the mark before it.
+        const i = keptOf(e, id);
+        if (i >= 0 && found.mark >= 0 && e.prefix.kept[i].marks[found.mark].file !== "") { unmarked(e, i, found.mark); }
+        return false;
+    }
+    // The drafter's context of the chat's positions was not computed here: read as if it were, the drafts of the
+    // first positions after a kept chat came from another chat's context.
+    setBlockBounds(e, s, found.keep, found.keep);
+    // The slot's chat is this one's newer form where it goes on from its last mark (where its last prompt ended): an
+    // earlier mark is a branch, and the chat stays for its own next turn.
+    const last = found.mark >= 0 ? found.mark === x.marks.length - 1 : found.keep === x.tokens.length;
+    e.prefix.from[s] = last ? id : -1;
+    return true;
+}
+/** Mark `mark` of kept chat i goes (its file is gone), in every stage; a chat with no mark left goes too. */
+function unmarked(e: mut Engine, i: i64, mark: i64): void {
+    let x = e.prefix.kept[i];
+    x.marks = without(e, x.marks, mark);
+    for (const j of range(0, x.stages.length)) {
+        let y = x.stages[j]; let sub = replicaGet(e, j); y.marks = without(sub, y.marks, mark); replicaSet(e, j, sub); x.stages[j] = y;
+    }
+    e.prefix.kept[i] = x;
+    if (x.marks.length === 0) { gone(e, i); }
+}
+/** One stage of restore: slot s of engine e (the root or a stage) takes its first `keep` tokens' pages from the open
+ * files `fds` (closed here) into pages of the pool, and its states from the mark's open file `state` (-1: none), read
+ * to the card together (Gpu.readFiles). The marks before the one taken stay in their files. */
+function restorePart(e: mut Engine, s: i64, k: Kept, mark: i64, keep: i64, fds: Vec<i64>, state: i64): void {
+    const gpu = e.model.gpu!; const size = pageBytes(e); const pool = e.device.work[W_POOL];
+    let pages: Vec<i64> = []; let reads: Vec<FileRead> = [];
+    for (const fd of fds) {
+        const page = pageNew(e); pages.push(page);
+        reads.push({ fd: fd, buffer: pool, at: page * size, offset: 0, size: size });
+    }
+    if (state >= 0) { for (const r of stateReads(e, s, state)) { reads.push(r); } }
+    // A page that cannot be read now (its disk gone) faults the run, as a failed copy does.
+    try {
+        if (reads.length > 0) { gpu.readFiles(reads)!; gpu.awaitCopies(); }
+    } finally {
+        closeAll(fds);
+        if (state >= 0) { try { sys.closeFd(state); } catch {} }
+    }
+    Store.moved(Store.FROM_FILES, fds.length * size);
+    tabled(e, s, pages);
+    if (s < e.device.hiSink.length) {
+        e.device.hiSink[s] = keep === 0 ? KV2_SINK : 0;
+        e.device.hiBase[s] = keep;
+    }
+    e.queue.held[s] = k.tokens.slice(0, keep); e.lengths[s] = keep;
+    if (mark >= 0) {
+        e.queue.marks[s] = k.marks.slice(0, mark);
+        const ple = k.marks[mark].ple;
+        if (ple.length > 0) { const held = e.queue.held[s]; pleRestored(e, s, ple, held); }
+        const ik = k.marks[mark].ik;
+        if (ik !== undefined && ik!.length > 0) { ikRestored(e, s, keep, ik!); }
+    }
+}
+/** Slot s (empty) takes back the first `keep` tokens of the filed chat `found`, which leaves the kept ones (the slot's
+ * chat is its newer form): its pages come from their files to pages of the pool, and its states from the mark's file.
+ * The mark taken is the slot's states then, and goes to pages of the pool (save), where the chats kept of the slot
+ * hold it without a file's read. False when the pool has too few pages for them even after the kept chats left it,
+ * or a file is gone. */
+function restore(e: mut Engine, s: i64, found: Found): bool {
+    const entered = Task.nanos();
+    const x = e.prefix.kept[found.at]; const keep = found.keep; const id = x.id;
+    const folder = x.file.slice(0, x.file.lastIndexOf("/"));
+    written(x.file);
+    const count = (keep + PAGE - 1) / PAGE;
+    // Room in every stage before the slot changes: a kept chat in the pool leaves it for the one that comes back.
+    if (!roomAll(e, count)) { return false; }
+    const roomed = Task.nanos();
+    const names = pageNames(x.tokens, x.long, count);
+    let files: Vec<Vec<i64>> = []; let states: Vec<i64> = [];
+    let lost = false; let fine = true; let unstated = false;
+    const reps = replicaCount(e);
+    for (const j of range(0, 1 + reps)) {
+        const st = j === 0 ? e : replicaGet(e, j - 1); const y = j === 0 ? x : x.stages[j - 1];
+        const f = pageFiles(folder, names.map(name => staged(name, j)), pageBytes(st));
+        fine = fine && f.open; lost = lost || f.gone; files.push(f.fds);
+        let fd: i64 = -1;
+        if (fine && found.mark >= 0 && savedWords(st) > 0) {
+            fd = stateFile(y.marks[found.mark].file);
+            if (fd === -1) { unstated = true; }
+            if (fd >= 0 && sys.statFd(fd).size !== 4 * savedWords(st)) { unstated = true; }
+            fine = fine && fd >= 0 && !unstated;
+        }
+        states.push(fd);
+    }
+    if (!fine) {
+        for (const fds of files) { closeAll(fds); }
+        closeAll(states.filter(fd => fd >= 0));
+        const i = keptOf(e, id);
+        // A file that is gone (the store's trim, another process): the chat's names are not known any more, so its next
+        // time out of the pool writes what is not there.
+        if (lost) {
+            let present = filedNames(folder);
+            for (const j of range(0, 1 + reps)) { for (const name of names) { present.delete(staged(name, j)); } }
+        }
+        if (unstated) {
+            let present = filedNames(folder);
+            for (const y of [x].concat(x.stages)) {
+                const f = y.marks[found.mark].file; present.delete(f.slice(f.lastIndexOf("/") + 1, f.length));
+            }
+        }
+        if (i >= 0 && lost) { gone(e, i); } else if (i >= 0 && unstated) { unmarked(e, i, found.mark); }
+        return false;
+    }
+    const began = Task.nanos();
+    restorePart(e, s, x, found.mark, keep, files[0], states[0]);
+    for (const j of range(0, reps)) {
+        let sub = replicaGet(e, j); sub.model.gpu!.enter();
+        restorePart(sub, s, x.stages[j], found.mark, keep, files[j + 1], states[j + 1]);
+        replicaSet(e, j, sub);
+    }
+    if (reps > 0) { e.model.gpu!.enter(); }
+    if (found.mark >= 0) { save(e, s); }
+    const finished = Task.nanos();
+    e.queue.restores += 1;
+    e.queue.restoreNs += finished - entered;
+    e.queue.restoreRoomNs += roomed - entered;
+    e.queue.restoreOpenNs += began - roomed;
+    // The drafter's context of the restored positions was not computed here.
+    setBlockBounds(e, s, keep, keep);
+    const i = keptOf(e, id); if (i >= 0) { gone(e, i); }
+    return true;
+}
+
+// ---- An encoder's rows ----------------------------------------------------------------------------------------------
+/** The bytes of the KV pages of slot s's first `count` tokens (a GPU's pool). Engine.resume gives them to an empty
+ * slot. */
+export function Engine.start(self: Engine, s: i64, count: i64): Vec<bytes> {
+    const size = pageBytes(self);
+    const pages = self.device.pages[s].slice(0, (count + PAGE - 1) / PAGE);
+    assert(pages.every(page => page >= 0));
+    return self.model.gpu!.downloadPieces(self.device.work[W_POOL], size, pages.map(page => page * size));
+}
+/** Slot s (empty, the pool with free pages for them) takes the rows of `tokens` from the bytes of their KV pages
+ * (`pages`: Engine.start's, of a GPU's pool): the next step reads on after them. An encoder keeps its pictures' rows
+ * so (@vok/ai/models/h3/text). */
+export function Engine.resume(self: mut Engine, s: i64, tokens: Vec<i64>, pages: Vec<bytes>): void {
+    const gpu = self.model.gpu!; const size = pageBytes(self); const pool = self.device.work[W_POOL];
+    let held: Vec<i64> = [];
+    for (const j of range(0, (tokens.length + PAGE - 1) / PAGE)) {
+        const page = pageNew(self); held.push(page);
+        gpu.writeBytes(pool, pages[j], page * size);
+    }
+    tabled(self, s, held);
+    self.lengths[s] = tokens.length; self.queue.held[s] = tokens;
+}

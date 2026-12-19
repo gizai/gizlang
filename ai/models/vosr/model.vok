@@ -1,0 +1,284 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/vosr/model: VOSR 2.0 (cswry/VOSR), a vision-only generative super-resolution model in one step. The
+// picture is first made larger by bicubic, then restored: Qwen-Image's VAE encodes it, a LightningDiT (36 blocks of
+// 1536, RMSNorm, rotary self attention, cross attention to DINOv2-L's features of the picture, SwiGLU) predicts the
+// velocity from noise at t = 1 to the clean latent at t = 0, and the VAE decodes it. The DiT runs in tiles of 512
+// pixels (its training size) blended in latents by a Gaussian, each tile with its own DINOv2 features. Last the
+// result keeps the bicubic picture's low frequencies (a Gaussian of sigma 5) and its own high ones (the reference's
+// wavelet color fix), so its colors stay the input's.
+import * as Math from "vok/math";
+import * as Img from "vok/image";
+import {parseInt} from "vok/text";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {BF16, Tensor, placedOn} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import {antialiasedCubicWeights, bicubic, gaussianWeights, imagenet, resampled} from "../../netops/resize.vok";
+import * as Weights from "../../weights.vok";
+import {silu} from "../../parts/dit.vok";
+import {Pass, Stack, stack} from "../../parts/stack.vok";
+import {sourceOf} from "../../parts/cache.vok";
+import * as Dinov2 from "../../parts/dinov2.vok";
+import * as Wan from "../../parts/wanvae.vok";
+import {patched} from "../../parts/vae.vok";
+import * as Blocks from "../../parts/blocks.vok";
+import {Cross, Gammas, Mlp, Modulation, Turns} from "../../parts/blocks.vok";
+
+const WIDTH: i64 = 1536;
+const HEADS: i64 = 24;
+const HEAD: i64 = 64;
+/** The SwiGLU's hidden width (2/3 of 4 x WIDTH). */
+const HIDDEN: i64 = 4096;
+/** A tile's side in latents (512 pixels), and the least overlap of two tiles (32 pixels; at least an eighth of a tile). */
+const TILE: i64 = 64;
+const OVERLAP: i64 = 4;
+/** The rotary positions span this many tokens a side, whatever a tile's size (its training grid). */
+const GRID: i64 = 32;
+/** DINOv2's input side, and the block whose tokens (not normed) the DiT reads. */
+const DINO_SIDE: i64 = 448;
+const DINO_BLOCK: i64 = 17;
+/** The bytes a tile's pass and a VAE tile need on the card beside the blocks. */
+const SPARE: i64 = 2 << 30;
+/** The sigma of the color fix's Gaussian, in output pixels. */
+const COLOR_SIGMA: f64 = 5;
+
+/** A block: its self attention (q and k with their rotary pairs first) and their heads' norms, its cross attention to
+ * the picture's features, its two RMSNorms' weights and its SwiGLU (up gives the gates, then the values). */
+type Block = { qkv: Linear; out: Linear; g: Gammas; norm1: Tensor; norm2: Tensor; cross: Cross; up: Linear; down: Linear; };
+/** Its tensors in a fixed order (blockFrom reads them back). */
+function Block.tensors(self: Block): Vec<Tensor> {
+    let ts: Vec<Tensor> = [];
+    for (const l of [self.qkv, self.out, self.cross.q, self.cross.kv, self.cross.out, self.up, self.down]) { ts = ts.concat(l.tensors()); }
+    return ts.concat([self.g.q, self.g.k, self.norm1, self.norm2, self.cross.g!.q, self.cross.g!.k]);
+}
+function blockFrom(ts: Vec<Tensor>): Block {
+    const l = (k: i64): Linear => Linears.linearFrom(ts, k * Linears.LINEAR_TENSORS); const at = 7 * Linears.LINEAR_TENSORS;
+    return {
+        qkv: l(0), out: l(1), g: { q: ts[at], k: ts[at + 1] }, norm1: ts[at + 2], norm2: ts[at + 3],
+        cross: { q: l(2), kv: l(3), out: l(4), g: { q: ts[at + 4], k: ts[at + 5] }, heads: HEADS, head: HEAD },
+        up: l(5), down: l(6)
+    };
+}
+
+/** VOSR 2.0 on a GPU: the DiT's blocks in a Stack, each block's modulation (the time is always 1), the final norm's
+ * shift and scale, the patch embedding and the output linear; the feature path (DINOv2-L's first 18 blocks, a layer
+ * norm and an MLP); the VAE's halves. */
+export type Model = {
+    gpu: Gpu; blocks: Stack; count: i64; mods: Vec<Modulation>; shift: Tensor; scale: Tensor; last: Tensor;
+    input: Linear; output: Linear; vit: Dinov2.Vit; ln: Vec<Tensor>; features: Mlp; encoder: Wan.Still; decoder: Wan.Still;
+};
+/** The model of the DiT file `dit` (VOSR2's ema_model.safetensors), DINOv2-L's `dino` (dinov2_vitl14_pretrain.pth)
+ * and Qwen-Image's VAE `vae`, on `gpu`. */
+export function load(dit: string, dino: string, vae: string, gpu: Gpu): Model throws string {
+    const some: Option<Gpu> = gpu;
+    const w = Blocks.weights(dit, gpu);
+    if (!w.has("x_embedder.proj.weight") || !w.has("blocks.0.cross_attn.q_linear.weight")) { throw `${dit}: not a VOSR checkpoint`; }
+    // The q and k rows of each head with their rotary pairs first (pair j: values j and j + HEAD / 2).
+    const paired = (t: Tensor, columns: i64): Tensor => TensorCore.concat([
+            Linears.pairsFirst(t.slice(0, 0, 2 * WIDTH), 2 * HEADS, HEAD), t.slice(0, 2 * WIDTH, 3 * WIDTH)
+        ], 0).reshape([3 * WIDTH, columns]);
+    // A head norm's weight ([HEAD], one for every head) as each head's gamma, its values in the order of the rows.
+    const gamma = (name: string, pairs: bool): Tensor throws string => {
+        const v = w.host(name).flat(); let out: Vec<f32> = new Array(WIDTH).fill(0.0);
+        for (const h of range(0, HEADS)) {
+            for (const j of range(0, HEAD)) {
+                out[h * HEAD + j] = !pairs ? v[j] : j < HEAD / 2 ? v[2 * j] : v[2 * (j - HEAD / 2) + 1];
+            }
+        }
+        return placedOn(TensorCore.fromData([HEADS, HEAD], out), some);
+    };
+    let count: i64 = 0; while (w.has(`blocks.${count}.scale_shift_table`)) { count += 1; }
+    let blocks = stack(some, "VOSR", count, SPARE); const source = sourceOf(dit);
+    // The time of the one step is 1: each block's modulation is made once.
+    const c = Blocks.embedded(1, 10000, false, w.hostLinear("t_embedder.mlp.0").concat(w.hostLinear("t_embedder.mlp.2")));
+    const tb = w.hostLinear("t_block.1"); const c0 = Rows.affine(silu(c), tb[0], tb[1], -1).flat();
+    let mods: Vec<Modulation> = [];
+    for (const i of range(0, count)) {
+        const b = `blocks.${i}`;
+        mods.push(Blocks.modulation(gpu, WIDTH, c0, w.host(`${b}.scale_shift_table`).flat()));
+        blocks.make(source, (): Vec<Tensor> throws string => {
+            const kv = Linears.linearOf(
+                TensorCore.concat([w.at(`${b}.cross_attn.k_linear.weight`, true), w.at(`${b}.cross_attn.v_linear.weight`, true)], 0, BF16),
+                TensorCore.concat([w.at(`${b}.cross_attn.k_linear.bias`, false), w.at(`${b}.cross_attn.v_linear.bias`, false)], 0)
+                    .reshape([1, 2 * WIDTH])
+            );
+            const block: Block = {
+                qkv: Linears.linearOf(
+                    paired(w.at(`${b}.attn.qkv.weight`, true), WIDTH).cast(BF16),
+                    paired(w.at(`${b}.attn.qkv.bias`, false).reshape([3 * WIDTH, 1]), 1).reshape([1, 3 * WIDTH])
+                ),
+                out: w.linear(`${b}.attn.proj`),
+                g: { q: gamma(`${b}.attn.q_norm.weight`, true), k: gamma(`${b}.attn.k_norm.weight`, true) },
+                norm1: w.at(`${b}.norm1.weight`, false), norm2: w.at(`${b}.norm2.weight`, false),
+                cross: {
+                    q: w.linear(`${b}.cross_attn.q_linear`), kv: kv, out: w.linear(`${b}.cross_attn.proj`),
+                    g: { q: gamma(`${b}.cross_attn.q_norm.weight`, false), k: gamma(`${b}.cross_attn.k_norm.weight`, false) },
+                    heads: HEADS, head: HEAD
+                },
+                up: w.linear(`${b}.mlp.w12`), down: w.linear(`${b}.mlp.w3`)
+            };
+            return block.tensors();
+        });
+    }
+    const ada = w.hostLinear("final_layer.adaLN_modulation.1"); const shiftScale = Rows.affine(silu(c), ada[0], ada[1], -1);
+    const embed = w.at("x_embedder.proj.weight", true);
+    // DINOv2-L's blocks after DINO_BLOCK, its last norm and its mask token are never read.
+    const kept = (n: string): string => {
+        if (n === "mask_token" || n.startsWith("norm.") || n.startsWith("head")) { return ""; }
+        if (!n.startsWith("blocks.")) { return n; }
+        const at = parseInt(n.split(".")[1]) ?? 0;
+        return at > DINO_BLOCK ? "" : n;
+    };
+    const linears = [".attn.qkv.weight", ".attn.proj.weight", ".mlp.fc1.weight", ".mlp.fc2.weight"];
+    const named = Weights.load(dino, gpu, kept, (n, t): Tensor => linears.some((e: string): bool => n.endsWith(e)) ? t.cast(BF16) : t);
+    if (!named.has("cls_token") || !named.has(`blocks.${DINO_BLOCK}.norm1.weight`)) {
+        throw `${dino}: not DINOv2-L (it holds ${[...named.keys()].slice(0, 4).join(", ")}, ...)`;
+    }
+    return {
+        gpu: gpu, blocks: blocks, count: count, mods: mods,
+        shift: placedOn(shiftScale.slice(1, 0, WIDTH), some), scale: placedOn(shiftScale.slice(1, WIDTH, 2 * WIDTH), some),
+        last: w.at("final_layer.norm_final.weight", false),
+        input: Linears.linearOf(embed.reshape([WIDTH, embed.size() / WIDTH]), w.at("x_embedder.proj.bias", false).reshape([1, WIDTH])),
+        output: w.linear("final_layer.linear"),
+        vit: Dinov2.vit(Linears.scopeOf(named), ""), ln: [w.at("layer_norm.weight", false), w.at("layer_norm.bias", false)],
+        features: { up: w.linear("mlp_ca.fc1"), down: w.linear("mlp_ca.fc2"), erf: false },
+        encoder: Wan.stillEncoder(vae, some), decoder: Wan.stillDecoder(vae, some)
+    };
+}
+
+/** The DiT's context of a tile's pixels ([3, h, w] in [-1, 1]): DINOv2-L's tokens of them at 448 x 448 after block 17
+ * (not normed, the class token dropped), through the layer norm and the MLP: [1024, WIDTH] BF16. */
+function Model.context(self: Model, pixels: Tensor): Tensor {
+    const unit = TensorLazy.lazy(pixels).add(TensorLazy.lazy(TensorCore.scalar(1))).mul(TensorLazy.lazy(TensorCore.scalar(0.5))).eval();
+    const sized = TensorLazy.lazy(bicubic(unit, DINO_SIDE, DINO_SIDE))
+        .maximum(TensorLazy.lazy(TensorCore.scalar(0))).minimum(TensorLazy.lazy(TensorCore.scalar(1))).eval();
+    let t = self.vit.embedded([imagenet(sized)]); const rows = t.shape[0];
+    for (const i of range(0, DINO_BLOCK + 1)) { t = Dinov2.block(self.vit.w, t, `blocks.${i}.`, self.vit.width / 64, rows, 1.0e-6); }
+    const normed = Rows.layerNorm(t.rows(1, rows), self.ln[0], self.ln[1], 1.0e-5)[0];
+    return self.features.of(normed.cast(BF16)).evalIn(BF16);
+}
+/** The rotary turns of a tile of side x side tokens: a token's first 16 pairs turn by its row, the next 16 by its
+ * column, each position scaled to the GRID the model learned (pair j of an axis: 1 / 10000^(2 j / 32)). */
+function Model.turns(self: Model, side: i64): Turns {
+    const half = HEAD / 2; const axis = half / 2; const n = side * side;
+    let angles: Vec<f32> = new Array(n * half).fill(0.0);
+    for (const y of range(0, side)) {
+        for (const x of range(0, side)) {
+            const py = Math.roundF32(f64(y) / f64(side) * f64(GRID)); const px = Math.roundF32(f64(x) / f64(side) * f64(GRID));
+            for (const j of range(0, axis)) {
+                const f = Math.roundF32(1 / Math.pow(10000, Math.roundF32(f64(2 * j) / f64(half))));
+                angles[(y * side + x) * half + j] = Math.roundF32(py * f);
+                angles[(y * side + x) * half + axis + j] = Math.roundF32(px * f);
+            }
+        }
+    }
+    const some: Option<Gpu> = self.gpu;
+    return Blocks.turnsOf(placedOn(TensorCore.fromData([n, half], angles), some), true);
+}
+/** The velocity of a tile x ([32, s, s]: the picture's latent, then the noise) seeing `context`: [16, s, s]. */
+function Model.velocity(self: Model, pass: mut Pass, x: Tensor, context: Tensor, turns: Turns): Tensor {
+    const some: Option<Gpu> = self.gpu; const s = x.shape[1]; const side = s / 2; const n = side * side;
+    const map = placedOn(TensorCore.zeros([n]), some);
+    let h = self.input.of(placedOn(patched(x, 2), some).cast(BF16)).eval();
+    for (const i of range(0, self.count)) {
+        const b = blockFrom(pass.at(i)); const m = self.mods[i];
+        const qkv = b.qkv.of(Linears.modulatedNorm(h, b.norm1, m[0], m[1], map, 1.0e-6)).evalIn(BF16);
+        h = Blocks.added(h, b.out.of(Blocks.turnedAttention(qkv, HEADS, HEAD, b.g, turns, false, false)), m[2]);
+        // The cross attention reads the rows as they are, with no norm and no gate.
+        h = TensorLazy.lazy(h).add(b.cross.of(h.cast(BF16), b.cross.keys(context))).eval();
+        const both = b.up.of(Linears.modulatedNorm(h, b.norm2, m[3], m[4], map, 1.0e-6)).evalIn(BF16);
+        const mixed = TensorLazy.lazy(both.slice(1, 0, HIDDEN)).silu().mul(TensorLazy.lazy(both.slice(1, HIDDEN, 2 * HIDDEN))).evalIn(BF16);
+        h = Blocks.added(h, b.down.of(mixed), m[5]);
+    }
+    const out = self.output.of(Linears.modulatedNorm(h, self.last, self.shift, self.scale, map, 1.0e-6)).eval();
+    // A token's 64 values are its 2 x 2 patch's (row, column, channel).
+    return out.reshape([side, side, 2, 2, 16]).permute([4, 0, 2, 1, 3]).reshape([16, s, s]);
+}
+/** `picture` at `scale` times its size, restored, from the noise of `seed`. */
+export function Model.upscaled(self: Model, picture: Img.Image, scale: i64, seed: u64): Img.Image throws string {
+    const some: Option<Gpu> = self.gpu;
+    const p = Img.rgba(picture); const w = p.width; const h = p.height; const W = w * scale; const H = h * scale;
+    // The VAE and the DiT's patches read sides of a multiple of 16: the bicubic picture mirrored past its edges.
+    const PW = (W + 15) / 16 * 16; const PH = (H + 15) / 16 * 16;
+    let planes: Vec<f32> = new Array(3 * w * h).fill(0.0);
+    for (const i of range(0, w * h)) { for (const c of range(0, 3)) { planes[c * w * h + i] = f64(p.pixels[4 * i + c]) / 255; } }
+    const up = TensorLazy.lazy(resampled(placedOn(TensorCore.fromData([3, h, w], planes), some),
+            placedOn(TensorCore.fromData([h, PH], mirrored(antialiasedCubicWeights(h, H), h, H, PH)), some),
+            placedOn(TensorCore.fromData([w, PW], mirrored(antialiasedCubicWeights(w, W), w, W, PW)), some)))
+        .maximum(TensorLazy.lazy(TensorCore.scalar(0))).minimum(TensorLazy.lazy(TensorCore.scalar(1))).eval();
+    const lq = TensorLazy.lazy(up).mul(TensorLazy.lazy(TensorCore.scalar(2))).sub(TensorLazy.lazy(TensorCore.scalar(1))).eval();
+    void(self.blocks.fit(SPARE, "a VOSR picture"));
+    const lh = PH / 8; const lw = PW / 8;
+    const latent = self.encoder.latent(lq).host().flat();
+    const noise = TensorRandom.normal(TensorRandom.key(seed), [16, lh, lw]).flat();
+    const t = Math.minI64(TILE, Math.minI64(lh, lw)); const overlap = Math.minI64(Math.maxI64(OVERLAP, t / 8), t - 1);
+    const turns = self.turns(t / 2); const g = blend(t);
+    let sum: Vec<f64> = new Array(16 * lh * lw).fill(0.0); let weight: Vec<f64> = new Array(lh * lw).fill(0.0);
+    let pass = self.blocks.pass();
+    // The pass ends whatever a tile throws: an open pass kept its slots and its copies in flight.
+    try {
+        for (const y of grid(lh, t, overlap)) {
+            for (const x of grid(lw, t, overlap)) {
+                const context = self.context(lq.slice(1, 8 * y, 8 * (y + t)).slice(2, 8 * x, 8 * (x + t)));
+                let tile: Vec<f32> = new Array(32 * t * t).fill(0.0);
+                for (const c of range(0, 16)) {
+                    for (const i of range(0, t)) {
+                        for (const j of range(0, t)) {
+                            const at = (c * lh + y + i) * lw + x + j;
+                            tile[(c * t + i) * t + j] = latent[at]; tile[((16 + c) * t + i) * t + j] = noise[at];
+                        }
+                    }
+                }
+                const u = self.velocity(pass, TensorCore.fromData([32, t, t], tile), context, turns).host().flat();
+                for (const i of range(0, t)) {
+                    for (const j of range(0, t)) {
+                        const k = g[i * t + j]; weight[(y + i) * lw + x + j] += k;
+                        for (const c of range(0, 16)) { sum[(c * lh + y + i) * lw + x + j] += k * f64(u[(c * t + i) * t + j]); }
+                    }
+                }
+            }
+        }
+    } finally { pass.end(); }
+    // One Euler step from t = 1 to 0: the latent is the noise less the velocity.
+    let z: Vec<f32> = new Array(16 * lh * lw).fill(0.0);
+    for (const i of range(0, z.length)) { z[i] = Math.roundF32(f64(noise[i]) - sum[i] / weight[i % (lh * lw)]); }
+    const made = placedOn(self.decoder.decode(patched(TensorCore.fromData([16, lh, lw], z), 2), lh / 2, lw / 2), some);
+    const sr = TensorLazy.lazy(made.slice(1, 0, H).slice(2, 0, W)).add(TensorLazy.lazy(TensorCore.scalar(1)))
+        .mul(TensorLazy.lazy(TensorCore.scalar(0.5))).eval();
+    const source = up.slice(1, 0, H).slice(2, 0, W);
+    // The color fix: the bicubic picture's low frequencies plus the result's high ones.
+    const gy = placedOn(TensorCore.fromData([H, H], gaussianWeights(H, COLOR_SIGMA)), some);
+    const gx = placedOn(TensorCore.fromData([W, W], gaussianWeights(W, COLOR_SIGMA)), some);
+    const fixed = TensorLazy.lazy(sr).sub(TensorLazy.lazy(resampled(sr, gy, gx))).add(TensorLazy.lazy(resampled(source, gy, gx)))
+        .maximum(TensorLazy.lazy(TensorCore.scalar(0))).minimum(TensorLazy.lazy(TensorCore.scalar(1))).eval().host().flat();
+    let rgb: bytes = new Array(3 * W * H).fill(0u);
+    for (const i of range(0, W * H)) { for (const c of range(0, 3)) { rgb[3 * i + c] = u64(f64(fixed[c * W * H + i]) * 255 + 0.5); } }
+    return { width: W, height: H, channels: 3, pixels: rgb };
+}
+/** Resample weights [n, m] widened to [n, total]: output o past m reads output 2 (m - 1) - o (torch's reflect pad). */
+function mirrored(weights: Vec<f32>, n: i64, m: i64, total: i64): Vec<f32> {
+    let out: Vec<f32> = new Array(n * total).fill(0.0);
+    for (const i of range(0, n)) { for (const o of range(0, total)) { out[i * total + o] = weights[i * m + (o < m ? o : 2 * (m - 1) - o)]; } }
+    return out;
+}
+/** The starts of tiles of `tile` that cover `length` with at least `overlap` in common, the last at the end. */
+function grid(length: i64, tile: i64, overlap: i64): Vec<i64> {
+    if (length <= tile) { return [0]; }
+    const stride = Math.maxI64(tile - overlap, 1); let out: Vec<i64> = [];
+    for (let at: i64 = 0; at <= length - tile; at += stride) { out.push(at); }
+    if (out[out.length - 1] + tile < length) { out.push(length - tile); }
+    return out;
+}
+/** A tile's blend weights (t x t): a Gaussian peaked at its middle, of variance 0.01 in tile sides. */
+function blend(t: i64): Vec<f64> {
+    const mid = f64(t - 1) / 2; let out: Vec<f64> = new Array(t * t).fill(0.0);
+    const at = (v: i64): f64 => Math.exp(-Math.pow((f64(v) - mid) / f64(t), 2) / 0.02);
+    for (const i of range(0, t)) { for (const j of range(0, t)) { out[i * t + j] = at(i) * at(j); } }
+    return out;
+}

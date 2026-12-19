@@ -1,0 +1,1100 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/dit: the diffusion transformer's block that every generation model shares (MiniMax H3, LTX-2.5, FLUX.3,
+// Z-Image, Krea 2, OmniVoice). A block is an AdaLN transformer layer: modulated norms, attention over a packed sequence
+// with rotary coordinates, and a gated MLP. This module owns its weights as stored (BF16, ComfyUI's INT8 ConvRot or
+// FP8, H3's W4, with LoRA adapters), the packed sequence, the time embedding, the host reference and the GPU kernels,
+// and the staging of a block's weights in pinned memory for streamed models.
+import * as Math from "vok/math";
+import {indices} from "vok/collections";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import * as Attention from "../netops/attention.vok";
+import * as Attention8 from "../netops/attention8.vok";
+import * as Linears from "../netops/linear.vok";
+import * as Q from "../quant.vok";
+import {W4} from "../quant.vok";
+import {Linear} from "../netops/linear.vok";
+import {Tensor, placedOn} from "../tensor/core.vok";
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {convRotLinear, rawAt, storedOn, weightAt} from "../weights.vok";
+import {Lora} from "../lora.vok";
+import {Pass, Stack} from "./stack.vok";
+import {Graph, Var} from "../grad.vok";
+import * as TensorRandom from "../tensor/random.vok";
+import {frequencies, sinusoid} from "../netops/positions.vok";
+
+// ---- Architectures ------------------------------------------------------------------
+/** Values of an attention head of H3, and the rotary frequencies of each of its (t, h, w) axes. A head of any
+ * multiple of 32 values (`Arch.head`) rotates its first 3/4: the t, h and w angles of head / 8 frequencies each,
+ * twice (split halves). */
+export const HEAD: i64 = 128;
+/** The rotary frequencies of each of a head's (t, h, w) axes: HEAD / 8. */
+export const AXIS_FREQUENCIES: i64 = 16;
+
+/** What a model computes, as its family's recipe reads config.json. */
+export type Arch = {
+    family: string;
+    hidden: i64;
+    layers: i64;
+    refiner: i64;
+    heads: i64;
+    head: i64;
+    ffn: i64;
+    latents: i64;
+    audio: i64;
+    patch: Vec<i64>;
+    textDim: i64; freqDim: i64; timeHidden: i64; timeDim: i64; eps: f64; qkEps: f64; finalEps: f64;
+};
+/** Values of the attention's queries (and of its keys, and of its values) per row. */
+export function Arch.width(self: Arch): i64 { return self.heads * self.head; }
+
+// ---- Weights ------------------------------------------------------------------------
+/** One block's weights: its 4 linears (Linears.Linear: BF16, INT8 or INT4 through ConvRot, or W4; each with its bias and
+ * LoRA), and its norms (f32): before the attention, before the MLP, and the queries' and keys' head norms. A sandwich
+ * block (Z-Image) has two more in `post`, after the attention and after the MLP: its outputs are normed before their
+ * gates. A block without them adds its gated outputs as they are. `up`'s rows are the gate's and the up projection's
+ * in pairs (gluRows; SwiGLU: silu(gate) times up). `gate`: the linear of VSA's coarse branch (Attention8.Tiles), one
+ * where the checkpoint was trained with it. */
+export type Block = {
+    qkv: Linear; out: Linear; up: Linear; down: Linear; norm1: Tensor; norm2: Tensor; qNorm: Tensor; kNorm: Tensor;
+    post: Vec<Tensor>; gate: Vec<Linear>;
+};
+/** The indexes of a block's tensors in blockTensors and blockOf: its linears, then its norms. */
+export const QKV: i64 = 0;
+export const OUT: i64 = 1;
+export const UP: i64 = 2;
+export const DOWN: i64 = 3;
+export const NORM1: i64 = 4;
+export const NORM2: i64 = 5;
+export const Q_NORM: i64 = 6;
+export const K_NORM: i64 = 7;
+/** A block of linears `ls` (qkv, out, up, down, then VSA's gate where it has one) and `norms` (norm1, norm2, qNorm,
+ * kNorm, then the post norms). */
+export function blockWith(ls: Vec<Linear>, norms: Vec<Tensor>): Block {
+    return {
+        qkv: ls[0], out: ls[1], up: ls[2], down: ls[3], norm1: norms[0], norm2: norms[1], qNorm: norms[2],
+        kNorm: norms[3], post: norms.slice(4, norms.length), gate: ls.slice(4, ls.length)
+    };
+}
+/** The BF16 block of weights `w` by the indexes above (no biases or LoRA), its post norms after them. */
+export function blockOf(w: Vec<Tensor>): Block {
+    const none = TensorCore.zeros([0]); let ls: Vec<Linear> = [];
+    for (const i of range(0, 4)) { ls.push(Linears.linearOf(w[i], none)); }
+    return blockWith(ls, w.slice(4, w.length));
+}
+/** Its linears: qkv, out, up, down, then its gate where it has one. */
+export function Block.linears(self: Block): Vec<Linear> {
+    return [self.qkv, self.out, self.up, self.down].concat(self.gate);
+}
+/** Its norms as blockWith takes them. */
+export function Block.norms(self: Block): Vec<Tensor> {
+    return [self.norm1, self.norm2, self.qNorm, self.kNorm].concat(self.post);
+}
+/** The block with linears `ls` in place of its own. */
+export function Block.withLinears(self: Block, ls: Vec<Linear>): Block { return blockWith(ls, self.norms()); }
+/** Its tensors (blockFrom reads them back): each linear's (Linears.Linear.tensors), then its norms. */
+export function Block.tensors(self: Block): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const l of self.linears()) { out = out.concat(l.tensors()); }
+    return out.concat(self.norms());
+}
+/** The block of tensors `ts` (Block.tensors). */
+export function blockFrom(ts: Vec<Tensor>): Block {
+    // The norms are 4, or a sandwich block's 6: fewer than a linear's tensors.
+    const count = (ts.length - 4) / Linears.LINEAR_TENSORS;
+    let ls: Vec<Linear> = [];
+    for (const i of range(0, count)) { ls.push(Linears.linearFrom(ts, i * Linears.LINEAR_TENSORS)); }
+    return blockWith(ls, ts.slice(count * Linears.LINEAR_TENSORS, ts.length));
+}
+/** The names of the tensors of a block, in the order of the indexes, and whether each is a linear. */
+export function blockTensors(): Vec<string> {
+    return [
+        "attn.qkv_proj.weight",
+        "attn.out_proj.weight",
+        "mlp.fc1.weight",
+        "mlp.fc2.weight",
+        "norm1.weight",
+        "norm2.weight",
+        "attn.q_norm.weight",
+        "attn.k_norm.weight"
+    ];
+}
+/** The rows of t ([gate; up] along its first axis, 2 ffn of them) interleaved as UP holds them: gate j at 2 j, up j at
+ * 2 j + 1, the pairs of the products' SwiGLU (Lazy.gluInto). Its type unchanged. */
+export function gluRows(t: Tensor): Tensor {
+    const rows = t.shape[0]; let rest: i64 = 1; for (const d of t.shape.slice(1, t.shape.length)) { rest *= d; }
+    return t.reshape([2, rows / 2, rest]).permute([1, 0, 2]).reshape(t.shape);
+}
+/** The rows of gluRows' order back in the file's (all gates, then all ups). */
+export function gluUnrows(t: Tensor): Tensor {
+    const rows = t.shape[0]; let rest: i64 = 1; for (const d of t.shape.slice(1, t.shape.length)) { rest *= d; }
+    return t.reshape([rows / 2, 2, rest]).permute([1, 0, 2]).reshape(t.shape);
+}
+/** The rows of Linears.pairsFirst's order (each of `heads` heads' even rows first) back in the file's (adjacent pairs). */
+export function pairsUnfirst(t: Tensor, heads: i64, head: i64): Tensor {
+    const cols = t.shape.length === 2 ? t.shape[1] : 1;
+    return t.reshape([heads, 2, head / 2, cols]).permute([0, 2, 1, 3]).reshape(t.shape);
+}
+
+/** Block `prefix` (as "blocks.3.") of the checkpoint's tensors on `gpu` when there is one, with the LoRAs `lora` (none:
+ * the none() of @vok/ai/lora): W4 or ComfyUI's INT8 ConvRot as stored when the checkpoint holds it so (storedBlock), else
+ * BF16 with the LoRA merged, its QKV rows a head at a time when `interleaved` (see weightAt; production's files hold
+ * them grouped). ComfyUI's scaled FP8 is quantized to INT8 (Block.quantized) after the merge: as BF16 it would take
+ * twice the GPU memory. */
+export function loadBlock(
+    named: Map<string, Stored>,
+    lora: Lora,
+    prefix: string,
+    gpu: Option<Gpu>,
+    interleaved: bool
+): Block throws string {
+    const names = blockTensors();
+    const qkv = Safetensors.found(named, prefix + names[QKV]);
+    if (qkv.dtype === "I8") { return storedBlock(named, lora, prefix, gpu); }
+    let w: Vec<Tensor> = [];
+    const head = interleaved ? (Safetensors.found(named, prefix + names[Q_NORM])).shape[0] : 0;
+    for (const i of range(0, names.length)) {
+        const t = weightAt(named, prefix + names[i], gpu, i <= DOWN, i === QKV ? head : 0);
+        // A linear (.weight) takes its update merged.
+        const merged = i <= DOWN ? lora.merged(t, [prefix + names[i].slice(0, names[i].length - 7)]) : t;
+        w.push(i === UP ? gluRows(merged) : merged);
+    }
+    const b = blockOf(w);
+    return qkv.dtype === "F8_E4M3" ? b.quantized(8) : b;
+}
+/** Linear l with the LoRAs' update of linear `base` beside its stored INT8 or W4 codes (l itself when they have
+ * none), B's rows `paired` as the linear's (besideOf). */
+function adapted(
+    lora: Lora, base: string, gpu: Option<Gpu>, int8: bool, paired: (t: Tensor) => Tensor,
+    l: Linear
+): Linear throws string {
+    const pair = lora.pair([base], gpu);
+    if (pair.length === 0) { return l; }
+    const ab = besideOf(pair[0], paired(pair[1]), int8);
+    return { ...l, a: ab[0], b: ab[1] };
+}
+/** A LoRA's A and B as a linear holds them beside its weight: as they are (BF16), or with INT8 matrix cores (`int8`)
+ * A as an INT8 weight (Linears.int8Rows), so the down product takes the INT8 rows the linear's own product has, and B's
+ * columns times A's row scales. */
+function besideOf(a: Tensor, b: Tensor, int8: bool): Vec<Tensor> {
+    if (!int8) { return [a, b]; }
+    const q = Linears.int8Rows(a);
+    return [q[0], TensorLazy.lazy(b).mul(TensorLazy.lazy(q[1].reshape([1, q[1].shape[0]]))).evalIn(TensorCore.BF16)];
+}
+/** LoRAs beside a model's blocks, set when a request names others (Adapters.adapt): a Stack beside the blocks' (on the
+ * GPU where it has room, else staged a block ahead as the blocks are), block i's group each linear's A and B
+ * (Block.linears' order; a linear's own where no file adapts it). `key` names what it holds (Loras.key). */
+export type Adapters = { rows: Stack; key: string; };
+/** No LoRAs beside `blocks`. */
+export function adapters(blocks: Stack): Adapters { return { rows: blocks.beside("LoRA rows", 0), key: "" }; }
+/** Whether it holds LoRAs: a pass then takes its rows beside the blocks' (Block.adapted). */
+export function Adapters.on(self: Adapters): bool { return self.rows.length() > 0; }
+/** The names of the linears of `n` blocks (`names` as Adapters.adapt takes it): what Lora.fits checks a file against. */
+export function blockLinears(n: i64, names: (i: i64, j: i64) => Vec<Vec<string>>): Vec<string> {
+    let all: Vec<string> = [];
+    for (const i of range(0, n)) { for (const j of range(0, 4)) { for (const parts of names(i, j)) { all = all.concat(parts); } } }
+    return all;
+}
+/** The LoRAs `lora` (@vok/ai/lora, named `key`: Loras.key) beside `blocks`: block i's linear j is made of the file's
+ * linears of the first of `names(i, j)` that a file has (a model's names and their alternatives: a fused QKV or its q,
+ * k and v), B's rows then `paired(j, B)` as the linear's own. False when it holds them already. The model checks the
+ * files against all its linears first (Lora.fits, blockLinears). */
+export function Adapters.adapt(
+    self: mut Adapters, blocks: Stack, lora: Lora, key: string, names: (i: i64, j: i64) => Vec<Vec<string>>,
+    paired: (j: i64, b: Tensor) => Tensor, gpu: Option<Gpu>
+): bool throws string {
+    if (key === self.key) { return false; }
+    self.rows.clear(); self.key = "";
+    if (key === "") { return true; }
+    const n = blocks.length();
+    self.rows = blocks.beside("LoRA rows", n);
+    let pass = blocks.pass();
+    try {
+        for (const i of range(0, n)) {
+            const b = blockFrom(pass.at(i)).withLoras(lora, (j): Vec<Vec<string>> => names(i, j), paired, gpu);
+            let rows: Vec<Tensor> = []; for (const l of b.linears()) { rows.push(l.a); rows.push(l.b); }
+            self.rows.add(rows);
+        }
+    } finally { pass.end(); }
+    self.key = key;
+    return true;
+}
+/** The block with the LoRAs `lora` beside its linears: linear j is made of the file's linears of the first of
+ * `names(j)` that a file has, B's rows `paired(j, B)` as the linear's own (Adapters.adapt). A linear's own LoRA (H3's
+ * distillation beside its W4 codes) stays: the files' rows go after its own. */
+export function Block.withLoras(
+    self: Block, lora: Lora, names: (j: i64) => Vec<Vec<string>>, paired: (j: i64, b: Tensor) => Tensor, gpu: Option<Gpu>
+): Block throws string {
+    const int8 = int8Cores(gpu); let ls: Vec<Linear> = []; const own = self.linears();
+    for (const j of range(0, own.length)) {
+        let ab: Vec<Tensor> = [];
+        // No file adapts VSA's gate (linear 4).
+        const named: Vec<Vec<string>> = j <= DOWN ? names(j) : [];
+        for (const parts of named) { if (ab.length === 0) { ab = lora.pair(parts, gpu); } }
+        if (ab.length === 0) { ls.push(own[j]); continue; }
+        const added = besideOf(ab[0], paired(j, ab[1]), int8);
+        if (!own[j].hasLora()) { ls.push({ ...own[j], a: added[0], b: added[1] }); continue; }
+        ls.push({ ...own[j], a: TensorCore.concat([own[j].a, added[0]], 0, own[j].a.dtype()),
+            b: TensorCore.concat([own[j].b, added[1]], 1, own[j].b.dtype()) });
+    }
+    return self.withLinears(ls);
+}
+/** The block with the LoRA rows `rows` (one group of Adapters: its own and the files') beside its linears. */
+export function Block.adapted(self: Block, rows: Vec<Tensor>): Block {
+    let ls: Vec<Linear> = []; const own = self.linears();
+    for (const j of range(0, own.length)) { ls.push({ ...own[j], a: rows[2 * j], b: rows[2 * j + 1] }); }
+    return self.withLinears(ls);
+}
+/** A pass over a model's blocks and, beside it, over its LoRA rows (Adapters): block i comes with its LoRAs. */
+export type AdaptedPass = { blocks: Pass; rows: Pass; on: bool; };
+/** A pass over `blocks` with the LoRAs of `lora` (Stack.pass). */
+export function adaptedPass(blocks: Stack, lora: Adapters): AdaptedPass {
+    return { blocks: blocks.pass(), rows: lora.rows.pass(), on: lora.on() };
+}
+/** Block i with its LoRAs (Pass.at). */
+export function AdaptedPass.at(self: mut AdaptedPass, i: i64): Block {
+    const b = blockFrom(self.blocks.at(i));
+    return self.on ? b.adapted(self.rows.at(i)) : b;
+}
+/** Ends both passes (Pass.end). */
+export function AdaptedPass.end(self: mut AdaptedPass): void { self.blocks.end(); self.rows.end(); }
+/** Block `prefix` of a quantized checkpoint as stored, each linear as its own tensors hold it (production's W4, or
+ * ComfyUI's INT8 ConvRot; a distillation that replaces some linears of a W4 checkpoint by INT8 ones gives a block of
+ * both), with the A and B of its LoRA's linears beside them (a LoRA may adapt some of a block's linears: pi-H3 leaves
+ * QKV as it is). QKV rows are grouped, UP's in gluRows' pairs. BF16 (Block.dequantized) without INT8 matrix cores. */
+function storedBlock(named: Map<string, Stored>, lora: Lora, prefix: string, gpu: Option<Gpu>): Block throws string {
+    const names = blockTensors(); const int8 = int8Cores(gpu);
+    let ls: Vec<Linear> = []; let host = false;
+    for (const i of range(0, 4)) {
+        const base = prefix + names[i].slice(0, names[i].length - 7);
+        const paired = (t: Tensor): Tensor => i === UP ? gluRows(t) : t;
+        const l = named.has(`${base}.weight_s_rel`) ? w4Linear(named, base, gpu, paired) : convRotStored(named, base, gpu, i === UP);
+        host = host || l.weight.isHost();
+        ls.push(adapted(lora, base, gpu, int8, paired, l));
+    }
+    // VSA's gate of the attention's coarse branch (Attention8.Tiles), where the checkpoint was trained with it.
+    const gate = `${prefix}attn.to_gate_compress`;
+    if (named.has(`${gate}.weight`)) { ls.push(convRotStored(named, gate, gpu, false)); }
+    let norms: Vec<Tensor> = [];
+    for (const i of range(NORM1, K_NORM + 1)) {
+        norms.push(storedOn(Safetensors.found(named, prefix + names[i]), gpu, false));
+    }
+    const b = blockWith(ls, norms);
+    // Without INT8 matrix cores (Apple GPUs) the linears run as BF16; the host reference reads W4 as stored.
+    return int8 || host ? b : b.dequantized();
+}
+/** W4 linear `base` (production's: codes, group scales, a codebook and a scale an output), its rows `paired`. */
+function w4Linear(
+    named: Map<string, Stored>, base: string, gpu: Option<Gpu>, paired: (t: Tensor) => Tensor
+): Linear throws string {
+    const codes = paired(rawAt(Safetensors.found(named, `${base}.weight`), gpu, TensorCore.I8));
+    const s = Safetensors.found(named, `${base}.weight_s_channel`);
+    const w: W4 = { groups: paired(rawAt(Safetensors.found(named, `${base}.weight_s_rel`), gpu, TensorCore.FP8)),
+        codebook: storedOn(Safetensors.found(named, `${base}.weight_codebook`), gpu, false),
+        scale: paired(storedOn(s, gpu, false)).reshape([1, s.shape[0]]) };
+    return Linears.w4Of(codes, w);
+}
+/** INT8 ConvRot linear `base` of ComfyUI's files (int8_tensorwise, convrot: INT8 rows rotated by the regular Hadamard
+ * of 256, a scale a row) as stored, its inputs in Linears.int8Rows' order (convRotLinear); `glu`: its rows in gluRows'
+ * pairs (gate j at 2 j, up j at 2 j + 1). */
+function convRotStored(named: Map<string, Stored>, base: string, gpu: Option<Gpu>, glu: bool): Linear throws string {
+    const g = gpu;
+    if (g === undefined) { throw `${base}: an INT8 linear runs on a GPU`; }
+    const n = (Safetensors.found(named, `${base}.weight`)).shape[0];
+    let from: Vec<i64> = [];
+    for (const r of range(0, n)) { from.push(glu ? (r % 2) * (n / 2) + r / 2 : r); }
+    return convRotLinear(named, base, from, g);
+}
+
+// ---- Packed sequences ----------------------------------------------------------------
+/** The rows of one packed sequence: per row its modulation row (`map`, as f32 values), and the cosines and sines of
+ * its rotary angles (per axis its frequencies: H3's t, h and w; FLUX.3's four). Tensors where the block runs. `exact`: its
+ * attention in BF16 where 8-bit matrix cores would take it (the reference of Attention.attentionRows quantized). `boost`: keys
+ * whose attention weights some queries multiply (Attention.Boost; Krea 2's edit). `chunk`: the rows a chunk of its linears and
+ * MLP takes on a GPU (CHUNK; a test takes fewer). `sets`: the rows that attend together where neither all rows nor
+ * groups of one size do (a windowed ViT's windows and global rows), on a GPU. `sparse`: block-sparse attention
+ * (Attention8.Sparse) where the rows attend on the 8-bit matrix cores; elsewhere every row attends every row. */
+export type Sequence = {
+    rows: i64;
+    map: Tensor;
+    cos: Tensor;
+    sin: Tensor;
+    exact: bool;
+    group: i64;
+    runs: Vec<i64>;
+    queries: i64;
+    boost: Vec<Attention.Boost>;
+    chunk: i64;
+    sets?: Vec<RowSet>;
+    sparse?: Attention8.Sparse;
+};
+/** Sets of `size` rows that attend among themselves: `ids` the rows of every set, one set after another. A set's
+ * first `queries` rows take its attention; its other rows are keys and values only (they are queries of another set).
+ * Every row of the sequence is a query of one set. */
+export type RowSet = { ids: Vec<i64>; size: i64; queries: i64; };
+/** The runs of rows of one modulation row of `map`: (first, end, row) each, for products that gate in their epilogue
+ * (gatedInto). */
+export function runsOf(map: Vec<i64>): Vec<i64> {
+    let runs: Vec<i64> = []; let start: i64 = 0;
+    for (const r of range(1, map.length + 1)) {
+        if (r === map.length || map[r] !== map[start]) {
+            runs.push(start);
+            runs.push(r);
+            runs.push(map[start]);
+            start = r;
+        }
+    }
+    return runs;
+}
+/** Sequence `s` where only its first `queries` rows are updated, the others (cached keys and values: RefSlot) being
+ * read only: the same positions and modulation rows, the runs cut to the first rows. */
+export function Sequence.active(self: Sequence, queries: i64): Sequence {
+    let runs: Vec<i64> = [];
+    for (const i of range(0, self.runs.length / 3)) {
+        if (self.runs[3 * i] >= queries) { continue; }
+        runs.push(self.runs[3 * i]);
+        runs.push(Math.minI64(self.runs[3 * i + 1], queries));
+        runs.push(self.runs[3 * i + 2]);
+    }
+    return {
+        rows: self.rows,
+        map: self.map,
+        cos: self.cos,
+        sin: self.sin,
+        exact: self.exact,
+        group: self.group,
+        runs: runs,
+        queries: queries,
+        boost: self.boost,
+        chunk: self.chunk
+    };
+}
+/** The sequence of `positions` (rows of a position per axis: H3's t, h, w) whose rows use modulation rows `map`, with
+ * the rotary inverse frequencies `inverse` of each axis (H3's rope.inv_freq: head / 8 of them), on `gpu` when there is one. Rows attend
+ * within groups of `group` rows (0: all of them), as tiles of a VAE. */
+export function sequence(
+    positions: Vec<f64>, map: Vec<i64>, inverse: Vec<f32>, gpu: Option<Gpu>, exact: bool = false, group: i64 = 0
+): Sequence {
+    let inverses: Vec<Vec<f32>> = [];
+    for (const _ of range(0, positions.length / Math.maxI64(map.length, 1))) { inverses.push(inverse); }
+    return sequenceOf(positions, map, inverses, gpu, exact, group);
+}
+/** `sequence` with each axis its own inverse frequencies (Z-Image's 16, 24 and 24). */
+export function sequenceOf(
+    positions: Vec<f64>, map: Vec<i64>, inverses: Vec<Vec<f32>>, gpu: Option<Gpu>, exact: bool = false, group: i64 = 0
+): Sequence {
+    const n = map.length; const axes = inverses.length;
+    let half: i64 = 0; for (const v of inverses) { half += v.length; }
+    assert(positions.length === axes * n);
+    let cos: Vec<f32> = new Array(n * half).fill(0.0); let sin: Vec<f32> = new Array(n * half).fill(0.0); let rows: Vec<f32> = [];
+    for (const r of range(0, n)) {
+        let at = r * half;
+        for (const axis of range(0, axes)) {
+            // In f32, as the reference: the position rounded to f32, times the f32 frequency.
+            const p = Math.roundF32(positions[axes * r + axis]);
+            for (const f of inverses[axis]) {
+                const angle = Math.roundF32(p * f64(f));
+                cos[at] = Math.cos(angle); sin[at] = Math.sin(angle); at += 1;
+            }
+        }
+        rows.push(f64(map[r]));
+    }
+    let s: Sequence = {
+        rows: n,
+        map: TensorCore.fromData([n], rows),
+        cos: TensorCore.fromData([n, half], cos),
+        sin: TensorCore.fromData([n, half], sin),
+        exact: exact,
+        group: group,
+        runs: runsOf(map),
+        queries: 0,
+        boost: [],
+        chunk: CHUNK
+    };
+    const g = gpu;
+    if (g !== undefined) { s.map = s.map.on(g); s.cos = s.cos.on(g); s.sin = s.sin.on(g); }
+    return s;
+}
+
+/** A block's modulation: shift, scale and gate of the attention, then of the MLP, each [modulation rows, hidden] f32. */
+export type Modulation = { attn: Vec<Tensor>; mlp: Vec<Tensor>; };
+
+// ---- Blocks ---------------------------------------------------------------------------
+/** The block over x ([rows, hidden], f32): x + gate (attention of the modulated norm), then the same with the MLP.
+ * On a GPU x is updated in place and returned; on the host a new tensor. */
+export function Block.forward(self: Block, a: Arch, x: Tensor, m: Modulation, s: Sequence): Tensor {
+    assert(x.shape.length === 2 && x.shape[0] === s.rows && x.shape[1] === a.hidden);
+    if (x.isHost()) { return hostForward(self, a, x, m, s); }
+    return gpuForward(self, a, x, m, s);
+}
+
+/** x * sigmoid(x), fused. */
+export function silu(x: Tensor, dtype: i64 = -1): Tensor {
+    const y = TensorLazy.lazy(x).silu();
+    return dtype < 0 ? y.eval() : y.evalIn(dtype);
+}
+
+/** The rotary inverse frequencies of each axis of `dims` values (dims[k] / 2 pairs): 1 / theta^(2 i / d), each in
+ * f32 as the references compute them. */
+export function inverseFrequencies(theta: f64, dims: Vec<i64>): Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = [];
+    for (const d of dims) {
+        let v: Vec<f32> = []; for (const f of frequencies(theta, d)) { v.push(Math.roundF32(f)); }
+        out.push(v);
+    }
+    return out;
+}
+/** Rows [cos | sin] of each time times the dim / 2 frequencies 10000^(-i / (dim / 2)), in f32 as diffusers'
+ * Timesteps (flip_sin_to_cos) computes them: the timestep embedding of H3 and FLUX.3. */
+export function sinusoids(times: Vec<f64>, dim: i64): Tensor {
+    let e: Vec<f32> = [];
+    for (const t of times) { for (const v of sinusoid(t, dim)) { e.push(v); } }
+    return TensorCore.fromData([times.length, dim], e);
+}
+// ---- Host operations (the reference) -----------------------------------------------------
+/** x Wᵀ of linear l on the host, plus its LoRA's and its bias when it has them. A W4 linear takes x as BF16 and
+ * rounds as the GPU does (linearInto). */
+function hostLinear(x0: Vec<f32>, n: i64, l: Linear): Vec<f32> {
+    const w = l.weight; let x = x0; let y: Vec<f32> = []; const w4 = l.isW4();
+    if (w4) {
+        for (const e of range(0, x.length)) { x[e] = Math.roundBf16(x[e]); }
+        const out = w.shape[0]; const inputs = 2 * w.shape[1];
+        const q = Linears.int8Rows(TensorCore.fromData([n, inputs], x));
+        y = TensorCore.matmulT(q[0], false, l.w4().hostWeights(w), true).flat();
+        const rowScales = q[1].flat(); const scales = l.scale.flat();
+        for (const r of range(0, n)) {
+            for (const j of range(0, out)) {
+                const v = Math.roundF32(f64(y[r * out + j]) * f64(rowScales[r]));
+                y[r * out + j] = Math.roundF32(v * f64(scales[j]));
+            }
+        }
+    } else { y = TensorCore.matmulT(TensorCore.fromData([n, w.shape[1]], x), false, w, true).flat(); }
+    const c = w.shape[0];
+    if (l.hasBias()) {
+        const bias = l.bias.flat();
+        for (const r of range(0, n)) {
+            for (const j of range(0, c)) { y[r * c + j] = Math.roundF32(f64(y[r * c + j]) + f64(bias[j])); }
+        }
+    }
+    // A W4 linear's output is BF16 before its LoRA's product is added, as on the GPU (a BF16 one stays f32 here).
+    if (w4) { for (const e of range(0, y.length)) { y[e] = Math.roundBf16(y[e]); } }
+    if (l.hasLora()) {
+        let down = TensorCore.matmulT(TensorCore.fromData([n, w.shape[1] * (w4 ? 2 : 1)], x), false, l.a, true).flat();
+        for (const e of range(0, down.length)) { down[e] = Math.roundBf16(down[e]); }
+        const up = TensorCore.matmulT(TensorCore.fromData([n, l.a.shape[0]], down), false, l.b, true).flat();
+        for (const e of range(0, y.length)) {
+            const v = f64(y[e]) + f64(up[e]);
+            y[e] = w4 ? Math.roundBf16(v) : Math.roundF32(v);
+        }
+    }
+    return y;
+}
+function hostGateAdd(x: mut Vec<f32>, y: Vec<f32>, gate: Vec<f32>, map: Vec<f32>, width: i64): void {
+    for (const r of range(0, x.length / width)) {
+        const row = i64(map[r]) * width;
+        for (const c of range(0, width)) {
+            x[r * width + c] = Math.roundF32(f64(x[r * width + c]) + f64(gate[row + c]) * f64(y[r * width + c]));
+        }
+    }
+}
+function hostForward(b: Block, a: Arch, x0: Tensor, m: Modulation, s: Sequence): Tensor {
+    const n = s.rows; const h = a.hidden; const width = a.width();
+    // A sandwich block (Block.post) norms each output by its post norm before its gate.
+    const zeros = TensorCore.zeros([1, h]); const first = TensorCore.zeros([n]);
+    const post = (y: Vec<f32>, k: i64): Vec<f32> => b.post.length === 0 ? y
+        : Linears.modulatedNorm(TensorCore.fromData([n, h], y), b.post[k], zeros, zeros, first, a.eps).flat();
+    let x = x0.flat();
+    const y1 = Linears.modulatedNorm(TensorCore.fromData([n, h], x), b.norm1, m.attn[0], m.attn[1], s.map, a.eps).flat();
+    const joined = Attention.attendedRows(
+        TensorCore.fromData([n, 3 * width], hostLinear(y1, n, b.qkv)), a.heads, a.head, !s.exact, s.group,
+        [prepOf(b.qNorm, b.kNorm, s, a)]
+    ).flat();
+    hostGateAdd(x, post(hostLinear(joined, n, b.out), 0), m.attn[2].flat(), s.map.flat(), h);
+    const y2 = Linears.modulatedNorm(TensorCore.fromData([n, h], x), b.norm2, m.mlp[0], m.mlp[1], s.map, a.eps).flat();
+    const g = TensorCore.fromData([n, 2 * a.ffn], hostLinear(y2, n, b.up)).glu().flat();
+    hostGateAdd(x, post(hostLinear(g, n, b.down), 1), m.mlp[2].flat(), s.map.flat(), h);
+    return TensorCore.fromData([n, h], x);
+}
+
+// ---- Training: the block as a Graph ----------------------------------------------------
+/** A block as values of a Graph: its 4 linears (as weights and biases that train, Block.trained; or as the block's own
+ * linears that stay, `frozen`, Block.tuned), each linear's LoRA [A, B] that trains (none: `low` empty), and its norms
+ * (4, then a sandwich block's 2 post norms). A trainer takes `params` as its parameters; their gradients come back in
+ * that order. */
+export type Trained = { weights: Vec<Var>; biases: Vec<Option<Var>>; norms: Vec<Var>; low: Vec<Vec<Var>>; frozen: Vec<Linear>; };
+/** The block's weights in F32 as inputs of g (its LoRA joined to each weight). */
+export function Block.trained(self: Block, g: mut Graph): Trained {
+    let weights: Vec<Var> = []; let biases: Vec<Option<Var>> = [];
+    for (const l of self.linears()) {
+        const d = l.dequantized(); let w = d.weight.host().cast(TensorCore.F32);
+        if (d.hasLora()) { w = w.add(TensorCore.matmulT(d.b.host().cast(TensorCore.F32), false, d.a.host().cast(TensorCore.F32), false)); }
+        weights.push(g.input(w));
+        biases.push(d.hasBias() ? Option.some(g.input(d.bias.host().cast(TensorCore.F32))) : undefined);
+    }
+    let norms: Vec<Var> = []; for (const t of self.norms()) { norms.push(g.input(t.host())); }
+    return { weights: weights, biases: biases, norms: norms, low: [], frozen: [] };
+}
+/** The block as a Graph of its own linears, which stay (frozen), and a LoRA that trains: linear j's A and B are
+ * `low[2 j]` and `low[2 j + 1]` (B's rows as the linear's own), their product added as it is (alpha the rank). */
+export function Block.tuned(self: Block, g: mut Graph, low: Vec<Var>): Trained {
+    let pairs: Vec<Vec<Var>> = [];
+    for (const j of range(0, 4)) { pairs.push([low[2 * j], low[2 * j + 1]]); }
+    let norms: Vec<Var> = []; for (const t of self.norms()) { norms.push(g.constant(t)); }
+    return { weights: [], biases: [], norms: norms, low: pairs, frozen: self.linears() };
+}
+/** Its values in one list: weights, the biases it has, norms. */
+export function Trained.params(self: Trained): Vec<Var> {
+    let out = self.weights; for (const b of self.biases) { if (b !== undefined) { out.push(b); } }
+    return out.concat(self.norms);
+}
+/** Block.forward as an expression of g over x (Var [rows, hidden]) and the modulation `m` (Vars: the attention's
+ * shift, scale and gate, then the MLP's, each [modulation rows, hidden]), the same arithmetic as the host reference
+ * with BF16 attention (Sequence.exact): its gradient trains the weights, the modulation and x. Attention is
+ * Graph.attention over the heads (no (rows, rows) matrix in either pass); the rotary turn is a product with a fixed
+ * matrix that swaps a head's halves. One sequence attends as a whole (no groups, boost or cached rows). A sandwich
+ * block norms each output (its post norms) before its gate. */
+export function Trained.forward(self: Trained, g: mut Graph, a: Arch, x: Var, m: Vec<Var>, s: Sequence): Var {
+    assert(m.length === 6);
+    const ids = mapIds(s);
+    const y1 = modulatedRows(g, x, self.norms[0], m[0], m[1], ids, a.eps, false);
+    const qkv = trainedLinear(g, self, y1, 0);
+    const joined = attendedRows(g, self, a, qkv, s);
+    const out = postNormed(g, self, trainedLinear(g, self, joined, 1), 4, a.eps);
+    const x1 = gatedRows(g, out, x, m[2], ids);
+    const y2 = modulatedRows(g, x1, self.norms[1], m[3], m[4], ids, a.eps, false);
+    const up = trainedLinear(g, self, y2, 2);
+    const glu = swiGlu(g, a, up, s.rows);
+    const down = postNormed(g, self, trainedLinear(g, self, glu, 3), 5, a.eps);
+    return gatedRows(g, down, x1, m[5], ids);
+}
+/** y normed by norm k where the block is a sandwich (its post norms), else y. */
+function postNormed(g: mut Graph, t: Trained, y: Var, k: i64, eps: f64): Var {
+    return t.norms.length > k ? g.rmsNorm(y, t.norms[k], eps) : y;
+}
+/** Block.parallel as an expression of g over x and the modulation `m` (Vars: shift, scale and gate): one modulated
+ * LayerNorm feeds qkv and the MLP, and one gate adds both outputs. */
+export function Trained.parallel(self: Trained, g: mut Graph, a: Arch, x: Var, m: Vec<Var>, s: Sequence): Var {
+    assert(m.length === 3);
+    const ids = mapIds(s);
+    const y = modulatedRows(g, x, self.norms[0], m[0], m[1], ids, a.eps, true);
+    const qkv = trainedLinear(g, self, y, 0);
+    const joined = attendedRows(g, self, a, qkv, s);
+    const out = trainedLinear(g, self, joined, 1);
+    const up = trainedLinear(g, self, y, 2);
+    const glu = swiGlu(g, a, up, s.rows);
+    const down = trainedLinear(g, self, glu, 3);
+    const both = g.add(out, down);
+    return gatedRows(g, both, x, m[2], ids);
+}
+/** The block over x as a value of g, its own linears frozen and its LoRA `low` (A and B of each linear, Block.tuned)
+ * training, at modulation `m` (Block.forward's, or Block.parallel's where `parallel`). Its values are made again in the
+ * backward pass (Graph.checkpoint), so a run holds each block's input, not its activations; the block's tensors are
+ * read again then, so they stay where they are for the step. */
+export function Block.tunedOn(
+    self: Block, g: mut Graph, a: Arch, x: Var, low: Vec<Var>, m: Modulation, s: Sequence, parallel: bool = false
+): Var {
+    const b = self; const mods = m.attn.concat(m.mlp);
+    return g.checkpoint([x].concat(low), (h, xs): Graph => {
+        let k = h;
+        const t = b.tuned(k, xs.slice(1, xs.length));
+        const mv = mods.map((v: Tensor): Var => k.constant(v));
+        if (parallel) { t.parallel(k, a, xs[0], mv, s); } else { t.forward(k, a, xs[0], mv, s); }
+        return k;
+    });
+}
+/** Each row's modulation row (Sequence.map). */
+function mapIds(s: Sequence): Vec<i64> {
+    assert(s.group === 0 && s.queries === 0 && s.boost.length === 0);
+    let ids: Vec<i64> = []; for (const r of s.map.host().flat()) { ids.push(i64(r)); }
+    return ids;
+}
+/** The attention of qkv's rows ([rows, 3 width]): q and k each head normed and turned, over v; [rows, width]. */
+function attendedRows(g: mut Graph, t: Trained, a: Arch, qkv: Var, s: Sequence): Var {
+    const n = s.rows; const width = a.width(); const heads = a.heads; const head = a.head;
+    const turn = turnTables(s, heads, head);
+    const at = g.value(qkv).gpu();
+    const tables = [g.constant(placedOn(turn[0], at)), g.constant(placedOn(turn[1], at)), g.constant(placedOn(turn[2], at))];
+    const values = g.permute(g.reshape(g.slice(qkv, 1, 2 * width, 3 * width), [n, heads, head]), [1, 0, 2]);
+    const attended = g.attention(turnedHeads(g, qkv, 0, t.norms[2], tables, a, n),
+        turnedHeads(g, qkv, 1, t.norms[3], tables, a, n), values, 1 / Math.sqrt(f64(head)), false, 0,
+        TensorRandom.key(0u));
+    return g.reshape(g.permute(attended, [1, 0, 2]), [n, width]);
+}
+/** SwiGLU of up's (gate, up) row pairs (gluRows): silu(gate) times up, [rows, ffn]. */
+function swiGlu(g: mut Graph, a: Arch, up: Var, n: i64): Var {
+    const pairs = g.reshape(up, [n, a.ffn, 2]);
+    const gate = g.reshape(g.slice(pairs, 2, 0, 1), [n, a.ffn]); const u = g.reshape(g.slice(pairs, 2, 1, 2), [n, a.ffn]);
+    return g.mul(g.mul(gate, g.sigmoid(gate)), u);
+}
+/** y's norm by `norm` (RMS; LayerNorm without its own bias when `centered`), times 1 + each row's scale, plus its shift
+ * (modulation rows `ids`). */
+function modulatedRows(g: mut Graph, y: Var, norm: Var, shift: Var, scale: Var, ids: Vec<i64>, eps: f64, centered: bool): Var {
+    const at = g.value(y).gpu(); const one = g.constant(placedOn(TensorCore.scalar(1), at));
+    const normed = centered ? g.layerNorm(y, norm, g.constant(placedOn(TensorCore.zeros(g.value(norm).shape), at)), eps) : g.rmsNorm(y, norm, eps);
+    return g.add(g.mul(normed, g.add(g.embedding(scale, ids), one)), g.embedding(shift, ids));
+}
+/** base plus y times each row's gate. */
+function gatedRows(g: mut Graph, y: Var, base: Var, gate: Var, ids: Vec<i64>): Var {
+    return g.add(base, g.mul(g.embedding(gate, ids), y));
+}
+/** y through linear i (its weights that train, or its frozen linear), plus its LoRA's (y Aᵀ) Bᵀ where it has one. */
+function trainedLinear(g: mut Graph, t: Trained, y: Var, i: i64): Var {
+    let z = y;
+    if (t.frozen.length > 0) { z = frozen(g, y, t.frozen[i]); }
+    else {
+        const p = g.matmul(y, g.transpose(t.weights[i]));
+        z = t.biases[i] === undefined ? p : g.add(p, t.biases[i]!);
+    }
+    if (t.low.length === 0) { return z; }
+    return g.add(z, g.matmul(g.matmul(y, g.transpose(t.low[i][0])), g.transpose(t.low[i][1])));
+}
+/** y through linear l (its weight, bias and own LoRA, which take no gradient) as a value of g: its weight is made
+ * BF16 again in each pass (Linear.dequantized) and never kept, so a model of billions of weights trains a LoRA in the
+ * memory of its quantized weights. */
+export function frozen(g: mut Graph, y: Var, l: Linear): Var {
+    const x = g.value(y); const host = x.isHost(); const type = host ? -1 : TensorCore.BF16;
+    const weight = (): Tensor => l.dequantized().weight;
+    // Its own LoRA's A beside INT8 matrix cores is INT8 rows as the linear's input takes them, its row scales in B
+    // (besideOf): BF16 again as an INT8 linear of scales 1.
+    const own = (): Tensor => {
+        if (l.a.dtype() !== TensorCore.I8) { return l.a; }
+        const rows = Linears.linearOf(l.a, TensorCore.zeros([0]));
+        const scaled: Linear = { ...rows, scale: placedOn(TensorCore.ones([1, l.a.shape[0]]), l.a.gpu()) };
+        return scaled.dequantized().weight;
+    };
+    const product = (v: Tensor, w: Tensor, back: bool): TensorLazy.Lazy => TensorCore.lazyMatmulIn(v, false, w, !back, type);
+    let out = product(x, weight(), false);
+    if (l.hasBias()) { out = out.add(TensorLazy.lazy(l.bias)); }
+    if (l.hasLora()) { out = out.add(TensorLazy.lazy(product(product(x, own(), false).eval(), l.b, false).eval())); }
+    const made = host ? out.eval() : out.evalIn(TensorCore.F32);
+    return g.custom([y], made, (dy, wanted) => {
+        if (!wanted[0]) { return [dy]; }
+        let dx = product(dy, weight(), true);
+        if (l.hasLora()) { dx = dx.add(TensorLazy.lazy(product(product(dy, l.b, true).eval(), own(), true).eval())); }
+        return [host ? dx.eval() : dx.evalIn(TensorCore.F32)];
+    });
+}
+/** Part `part` (0 queries, 1 keys) of qkv: each head RMS-normed by `norm`, then turned (turnTables); (heads, rows, head). */
+function turnedHeads(g: mut Graph, qkv: Var, part: i64, norm: Var, tables: Vec<Var>, a: Arch, n: i64): Var {
+    const width = a.width(); const heads = a.heads; const head = a.head;
+    const rows = g.rmsNorm(g.reshape(g.slice(qkv, 1, part * width, (part + 1) * width), [n * heads, head]), norm, a.qkEps);
+    const turned = g.add(g.mul(g.reshape(rows, [n, heads, head]), tables[0]),
+        g.mul(g.reshape(g.matmul(rows, tables[2]), [n, heads, head]), tables[1]));
+    return g.permute(turned, [1, 0, 2]);
+}
+/** The rotary turn of sequence s's rows for heads of `head` values: cosines and sines (rows, 1, head) (1 and 0 past
+ * the turned dimensions), and the matrix (head, head) that makes of each pair's halves (x1, x2) the halves (-x2, x1). */
+function turnTables(s: Sequence, heads: i64, head: i64): Vec<Tensor> {
+    const n = s.rows; const half = s.cos.shape[1]; const cos = s.cos.host().flat(); const sin = s.sin.host().flat();
+    assert(2 * half <= head);
+    let c: Vec<f32> = new Array(n * head).fill(1.0); let t: Vec<f32> = new Array(n * head).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const e of range(0, 2 * half)) { c[r * head + e] = cos[r * half + e % half]; t[r * head + e] = sin[r * half + e % half]; }
+    }
+    let crossed: Vec<f32> = new Array(head * head).fill(0.0);
+    for (const j of range(0, half)) { crossed[(j + half) * head + j] = -1; crossed[j * head + j + half] = 1; }
+    return [TensorCore.fromData([n, 1, head], c), TensorCore.fromData([n, 1, head], t), TensorCore.fromData([head, head], crossed)];
+}
+
+/** Device memory a block's forward reuses for each chunk of rows (gpuForward): the input rows of a linear (BF16), their
+ * INT8 values and scales, its LoRA's down product, SwiGLU, and the INT8 weights of its W4 linears (the largest two). */
+export type Work = { gpu: Gpu; x: Buffer; rows: Linears.Rows8; down: Buffer; mid: Buffer; w: Buffer; };
+/** Work for `rows` rows of linears `ls` (a block's) of arch a. */
+export function workOf(gpu: Gpu, ls: Vec<Linear>, rows: i64, a: Arch): Work {
+    const wide = Math.maxI64(Math.maxI64(a.hidden, a.width()), a.ffn);
+    let sizes: Vec<i64> = [0, 0]; let rank: i64 = 1;
+    for (const l of ls) {
+        if (l.isW4()) { sizes.push(2 * l.weight.size()); }
+        if (l.hasLora()) { rank = Math.maxI64(rank, l.a.shape[0]); }
+    }
+    sizes.sort((p, q) => p > q);
+    return {
+        gpu: gpu, x: gpu.bytes(2 * rows * a.hidden), rows: Linears.rows8Of(gpu, rows, wide),
+        down: gpu.bytes(2 * rows * rank), mid: gpu.bytes(2 * rows * a.ffn),
+        w: gpu.bytes(Math.maxI64(sizes[0] + sizes[1], 1))
+    };
+}
+/** The weights linear l multiplies, as the matrix cores take them: a W4 linear's decoded into `w` from byte `at`. */
+export function weightsOf(work: Work, l: Linear, at: i64): Tensor {
+    if (!l.isW4()) { return l.weight; }
+    const t = l.weight; const size = 2 * t.size();
+    const out = TensorCore.onDevice([t.shape[0], 2 * t.shape[1]], work.gpu, work.w.view(at, size), TensorCore.I8);
+    l.w4().decodeInto(t, out);
+    return out;
+}
+/** The product x Wᵀ of linear l (`w` its weights as weightsOf gives them, [out, in]) on the matrix cores, plus its
+ * bias and its LoRA's product (withLora), as BF16 into `out` (x BF16). A quantized linear takes x through ConvRot to
+ * INT8 (Linears.int8Rows) against its INT8 weights, the product times x's scale and W's: WanGP's asym_w4a8_int8 product. */
+export function linearInto(work: Work, x: Tensor, l: Linear, w: Tensor, out: Tensor, ready: bool = false): void {
+    const qs = quantizedOf(work, x, l, ready);
+    withLora(l, loraOf(work, x, l, qs), productOf(l, w, x, qs[0], qs[1])).evalInto(out);
+}
+/** SwiGLU of linear l's output (its rows gate j, up j: gluRows) into g (BF16 [rows, out / 2]), in the product's
+ * epilogue (Lazy.gluInto), its LoRA's product too. */
+function gluLinearInto(work: Work, x: Tensor, l: Linear, w: Tensor, g: Tensor, ready: bool): void {
+    const qs = quantizedOf(work, x, l, ready);
+    // The linear's output rounds to BF16 before SwiGLU, as production stores it.
+    withLora(l, loraOf(work, x, l, qs), productOf(l, w, x, qs[0], qs[1])).roundedBf16().gluInto(g);
+}
+/** Linear l's output y plus its LoRA's B product of `down` (loraOf's rows), each rounded to BF16 as production stores
+ * them; in y's product's epilogue (Product.low), so neither is stored. y alone without a LoRA. */
+export function withLora(l: Linear, down: Tensor, y: TensorLazy.Lazy): TensorLazy.Lazy {
+    if (!l.hasLora()) { return y; }
+    return y.roundedBf16().add(TensorCore.lazyMatmulIn(down, false, l.b, true, -1).roundedBf16());
+}
+/** A quantized linear's rows of x as INT8 and their scales (work.rows; Linears.int8RowsInto unless `ready`), which the
+ * linear and a LoRA's INT8 A take; x and x for a BF16 linear. */
+export function quantizedOf(work: Work, x: Tensor, l: Linear, ready: bool): Vec<Tensor> {
+    if (!l.isInt8()) { return [x, x]; }
+    const n = x.shape[0];
+    const q = work.rows.q(n, x.shape[1], rowsType(l));
+    const s = work.rows.s(n);
+    if (!ready) { Linears.int8RowsInto(x, q, s); }
+    return [q, s];
+}
+/** The type of a quantized linear's rows of x: its weights' (I8, or I4 with 4 bits); I8 for W4 codes. */
+function rowsType(l: Linear): i64 { return l.weight.dtype() === TensorCore.I4 ? TensorCore.I4 : TensorCore.I8; }
+/** Linear l's product of x's rows (q and s: quantizedOf's) with its bias, `w` its weights (weightsOf), for a chain to
+ * go on in its epilogue. */
+export function productOf(l: Linear, w: Tensor, x: Tensor, q: Tensor, s: Tensor): TensorLazy.Lazy {
+    const on: Linear = { ...l, weight: w };
+    return l.isInt8() ? on.ofRows(q, s) : on.of(x);
+}
+/** Linear l's LoRA A product of x (its INT8 rows when A is INT8) into work.down; x itself without a LoRA. */
+export function loraOf(work: Work, x: Tensor, l: Linear, qs: Vec<Tensor>): Tensor {
+    if (!l.hasLora()) { return x; }
+    const down = TensorCore.within(work.down, work.gpu, [x.shape[0], l.a.shape[0]], TensorCore.BF16);
+    if (l.a.dtype() === TensorCore.I8) {
+        TensorCore.lazyMatmulIn(qs[0], false, l.a, true, -1).mul(TensorLazy.lazy(qs[1])).evalInto(down);
+    }
+    else { TensorCore.lazyMatmulIn(x, false, l.a, true, -1).evalInto(down); }
+    return down;
+}
+/** x += gate times linear l of y, in a product's epilogue: a product for each run of rows of one modulation row
+ * (Sequence.runs), whose gate row the chain takes, so the linear's output is never stored; its LoRA's product too
+ * (withLora). */
+export function gatedInto(
+    work: Work, x: Tensor, y: Tensor, l: Linear, w: Tensor, gate: Tensor, runs: Vec<i64>, ready: bool
+): void {
+    const qs = quantizedOf(work, y, l, ready); const down = loraOf(work, y, l, qs);
+    for (const run of range(0, runs.length / 3)) {
+        const r0 = runs[3 * run]; const r1 = runs[3 * run + 1]; const mode = runs[3 * run + 2];
+        const xs = x.rows(r0, r1); const g = TensorLazy.lazy(gate.rows(mode, mode + 1));
+        const z = withLora(
+            l, down.rows(r0, r1), productOf(l, w, y.rows(r0, r1), qs[0].rows(r0, r1), qs[1].rows(r0, r1))
+        );
+        // The linear's output rounds to BF16 before the gate, as production stores it.
+        TensorLazy.lazy(xs).add(z.roundedBf16().mul(g)).evalInto(xs);
+    }
+}
+/** The block with each linear quantized once (Linears.Linear.quantized: INT8, or INT4 with 4 `bits`); BF16 where the GPU
+ * has no INT8 matrix cores and on the host. */
+export function Block.quantized(self: Block, bits: i64 = 8): Block {
+    return self.withLinears(self.linears().map((l): Linear => l.quantized(bits)));
+}
+/** The block's quantized linears as BF16 (Linears.Linear.dequantized). */
+export function Block.dequantized(self: Block): Block {
+    return self.withLinears(self.linears().map((l): Linear => l.dequantized()));
+}
+/** Whether `gpu` is a GPU with INT8 matrix cores (K.hasI8Mma): there W4 and INT8 blocks run as stored. */
+export function int8Cores(gpu: Option<Gpu>): bool {
+    const g = gpu;
+    if (g !== undefined) { return K.hasI8Mma(g.kind, g.arch); } else { return false; }
+}
+
+/** Rows a chunk of a block's linears and MLP takes: their temporaries (Work) stay within a few hundred MB while a
+ * 1024 x 1024 image with its caption (about 4,400 to 4,600 rows) runs in one pass without reading every weight twice. */
+export const CHUNK: i64 = 5120;
+/** The block on x in place: the projections to qkv and the attention's output, and the MLP, a chunk of rows at a
+ * time; attention over all the rows. */
+function gpuForward(b: Block, a: Arch, x: Tensor, m: Modulation, s: Sequence): Tensor {
+    const gpu = x.gpu()!; const n = s.rows; const h = a.hidden; const width = a.width();
+    // Chunks of even size, in whole tiles of 128 rows: a short last chunk would leave most of the GPU idle.
+    const chunks = (n + s.chunk - 1) / s.chunk; const span = ((n + chunks - 1) / chunks + 127) / 128 * 128;
+    const rows = Math.minI64(n, span); const work = workOf(gpu, b.linears(), rows, a);
+    const prep = prepOf(b.qNorm, b.kNorm, s, a);
+    // On the 8-bit matrix cores no buffer holds every row's q, k and v (BF16) beside the attention's 8-bit copies and
+    // output: the rows' 8-bit queries and keys are made a chunk at a time, then each chunk's queries attend, so that
+    // a pass holds about 70 KB a row of H3, not 100 (a longer video fits the card). The BF16 path keeps qkv whole.
+    const eight = s.group === 0 && s.sets === undefined && Attention.eightBit(gpu, !s.exact, a.head);
+    // Consts only: a `let` the closure below names is a traced Ref, so these buffers (about 28 KB a row) outlived the
+    // block until a collection; a pass of 50 blocks held 1.4 MB a row, and the load's measure counted it.
+    // Tiles (VSA) take the block's gate: the attention's output holds every row's gate first, and one launch attends.
+    const tiles = eight && b.gate.length > 0 ? tilesIn(s) : [];
+    const tiled = tiles.length > 0;
+    const q8: Vec<Attention8.Queries8> = eight ? [Attention8.queries8(gpu, tiled ? tiles[0].rows : n, a.heads, a.head)] : [];
+    const gated: Vec<Tensor> = tiled ? [TensorCore.onDevice([n, width], gpu, gpu.bytes(2 * n * width), TensorCore.BF16)] : [];
+    const keys: Vec<Attention8.Keys8> = eight ? [keysOf(b, a, x, m, s, work, span, prep, q8[0], gated)] : [];
+    if (tiled) { Attention8.attend8(gpu, q8[0], keys[0], 0, keys[0].n, a.heads, a.head, gated[0]); }
+    const o = tiled ? gated[0] : eight
+        ? TensorCore.onDevice([rows, width], gpu, gpu.bytes(2 * rows * width), TensorCore.BF16)
+        : wholeAttention(b, a, x, m, s, work, span, prep);
+    // The attention's output of rows r0 to r1: the 8-bit path's made now into o's first rows.
+    const attended = (r0: i64, r1: i64): Tensor => {
+        if (!eight || tiled) { return o.rows(r0, r1); }
+        const part = o.rows(0, r1 - r0);
+        Attention8.attend8(gpu, q8[0], keys[0], r0, r1 - r0, a.heads, a.head, part);
+        return part;
+    };
+    const fused = b.qkv.isInt8();
+    const wo = weightsOf(work, b.out, 0); const sandwich = b.post.length > 0;
+    // A sandwich block's output goes to BF16 rows, then its norm and gate add it to x (Linears.gatedNormAddInto).
+    const added = (xs: Tensor, y: Tensor, post: i64, gate: Tensor, map: Tensor): void => {
+        Linears.gatedNormAddInto(xs, y, b.post[post], gate, map, a.eps);
+    };
+    for (const c of range(0, chunks)) {
+        const r0 = c * span; const r1 = Math.minI64(n, r0 + span);
+        if (sandwich) {
+            const y = TensorCore.within(work.x, gpu, [r1 - r0, h], TensorCore.BF16);
+            linearInto(work, attended(r0, r1), b.out, wo, y);
+            added(x.rows(r0, r1), y, 0, m.attn[2], s.map.rows(r0, r1));
+        } else {
+            gatedInto(work, x.rows(r0, r1), attended(r0, r1), b.out, wo, m.attn[2], runsIn(s.runs, r0, r1), false);
+        }
+    }
+    // The MLP: SwiGLU in the up product's epilogue (gluLinearInto), the gate in the down product's.
+    const wu = weightsOf(work, b.up, 0); const wd = weightsOf(work, b.down, 2 * b.up.weight.size());
+    for (const c of range(0, chunks)) {
+        const r0 = c * span; const r1 = Math.minI64(n, r0 + span);
+        const xs = x.rows(r0, r1);
+        const y = TensorCore.within(work.x, gpu, [r1 - r0, h], TensorCore.BF16);
+        normedInto(work, b.up, a, xs, b.norm2, m.mlp[0], m.mlp[1], s.map.rows(r0, r1), y);
+        const g = TensorCore.within(work.mid, gpu, [r1 - r0, a.ffn], TensorCore.BF16);
+        gluLinearInto(work, y, b.up, wu, g, fused);
+        if (sandwich) {
+            // y's rows are read: the down product takes their place.
+            linearInto(work, g, b.down, wd, y);
+            added(xs, y, 1, m.mlp[2], s.map.rows(r0, r1));
+        } else { gatedInto(work, xs, g, b.down, wd, m.mlp[2], runsIn(s.runs, r0, r1), false); }
+    }
+    return x;
+}
+/** The BF16 path's attention of every row: q, k and v of all rows (qkv whole), a chunk of `span` rows at a time, then
+ * their attention ([rows, width] BF16). */
+function wholeAttention(
+    b: Block, a: Arch, x: Tensor, m: Modulation, s: Sequence, work: Work, span: i64, prep: Attention.HeadPrep
+): Tensor {
+    const gpu = x.gpu()!; const n = s.rows; const h = a.hidden; const width = a.width();
+    const qkv = TensorCore.onDevice([n, 3 * width], gpu, gpu.bytes(2 * n * 3 * width), TensorCore.BF16);
+    const wq = weightsOf(work, b.qkv, 0);
+    for (const c of range(0, (n + span - 1) / span)) {
+        const r0 = c * span; const r1 = Math.minI64(n, r0 + span);
+        const y = TensorCore.within(work.x, gpu, [r1 - r0, h], TensorCore.BF16);
+        normedInto(work, b.qkv, a, x.rows(r0, r1), b.norm1, m.attn[0], m.attn[1], s.map.rows(r0, r1), y);
+        linearInto(work, y, b.qkv, wq, qkv.rows(r0, r1), b.qkv.isInt8());
+    }
+    const sets = s.sets;
+    if (sets !== undefined) { return setsAttention(qkv, a, sets, prep); }
+    return Attention.attendedRows(qkv, a.heads, a.head, !s.exact, s.group, [prep]);
+}
+/** The rows of sets gathered for one launch of setsAttention at most. */
+const SET_ROWS: i64 = 32768;
+/** The attention of every row of qkv within its set (RowSet), in BF16: q and k prepared in place once, then each
+ * RowSet's rows gathered (a run of rows is read where it is) and attended, sets of several rows in one launch; the
+ * queries' outputs go back to their rows ([rows, width] BF16). */
+function setsAttention(qkv: Tensor, a: Arch, sets: Vec<RowSet>, prep: Attention.HeadPrep): Tensor {
+    const n = qkv.shape[0];
+    Attention.headPrepInPlace(qkv, n, a.heads, a.head, prep, 0);
+    let outs: Vec<Tensor> = []; let from: Vec<i64> = new Array(n).fill(-1); let at: i64 = 0;
+    for (const set of sets) {
+        const ids = set.ids; const count = ids.length / set.size;
+        let run = true; for (const i of range(1, ids.length)) { run = run && ids[i] === ids[i - 1] + 1; }
+        // One set whose queries are few: they alone attend. Else every row of each set does, the queries' kept.
+        const few = count === 1 && 2 * set.queries <= set.size;
+        // Gathered sets go SET_ROWS rows a launch at most: one copy of every row of a long video (3 width a row) did not
+        // fit the card beside qkv.
+        const most = run ? count : Math.maxI64(1, SET_ROWS / set.size);
+        for (let c0: i64 = 0; c0 < count; c0 += most) {
+            const c1 = Math.minI64(count, c0 + most);
+            const rows = run
+                ? qkv.rows(ids[0], ids[0] + ids.length)
+                : qkv.take(ids.slice(c0 * set.size, c1 * set.size), TensorCore.BF16);
+            outs.push(
+                Attention.attendedRows(rows, a.heads, a.head, false, few ? 0 : set.size, [], few ? set.queries : 0)
+            );
+        }
+        const step = few ? set.queries : set.size;
+        for (const c of range(0, count)) {
+            for (const q of range(0, set.queries)) { from[ids[c * set.size + q]] = at + c * step + q; }
+        }
+        at += count * step;
+    }
+    for (const f of from) { assert(f >= 0); }
+    return (outs.length === 1 ? outs[0] : TensorCore.concat(outs, 0, TensorCore.BF16)).take(from, TensorCore.BF16);
+}
+/** The tiles of sequence s' block-sparse attention (Attention8.Tiles): one, or none. */
+function tilesIn(s: Sequence): Vec<Attention8.Tiles> {
+    const sparse = s.sparse;
+    if (sparse === undefined) { return []; }
+    const t = sparse.tiles;
+    if (t !== undefined) { return [t]; } else { return []; }
+}
+/** The block's q, k and v a chunk of `span` rows at a time: each chunk's q into `q` (attention8's 8-bit queries), its
+ * k and v straight into their rows of one buffer of every row ([n, 2 width] BF16, freed on return), then the keys of
+ * that buffer. The fused linear runs as two of its outputs (Linear.rows), so no copy moves k and v. */
+function keysOf(
+    b: Block, a: Arch, x: Tensor, m: Modulation, s: Sequence, work: Work, span: i64, prep: Attention.HeadPrep,
+    q: Attention8.Queries8, gated: Vec<Tensor>
+): Attention8.Keys8 {
+    const gpu = x.gpu()!; const n = s.rows; const h = a.hidden; const width = a.width();
+    const rows = Math.minI64(n, span); const tiles = gated.length > 0 ? tilesIn(s) : [];
+    const qs = TensorCore.onDevice([rows, width], gpu, gpu.bytes(2 * rows * width), TensorCore.BF16);
+    const kv = TensorCore.onDevice([n, 2 * width], gpu, gpu.bytes(2 * n * 2 * width), TensorCore.BF16);
+    const none = TensorCore.fromData([0], []);
+    const whole: Linear = { ...b.qkv, weight: weightsOf(work, b.qkv, 0), groups: none, codebook: none };
+    const lq = whole.rows(0, width); const lkv = whole.rows(width, 3 * width);
+    for (const c of range(0, (n + span - 1) / span)) {
+        const r0 = c * span; const r1 = Math.minI64(n, r0 + span); const part = qs.rows(0, r1 - r0);
+        const y = TensorCore.within(work.x, gpu, [r1 - r0, h], TensorCore.BF16);
+        normedInto(work, b.qkv, a, x.rows(r0, r1), b.norm1, m.attn[0], m.attn[1], s.map.rows(r0, r1), y);
+        const rs = quantizedOf(work, y, b.qkv, b.qkv.isInt8()); const down = loraOf(work, y, b.qkv, rs);
+        withLora(lq, down, productOf(lq, lq.weight, y, rs[0], rs[1])).evalInto(part);
+        withLora(lkv, down, productOf(lkv, lkv.weight, y, rs[0], rs[1])).evalInto(kv.rows(r0, r1));
+        Attention8.quantizeQueries(gpu, part.address(), r1 - r0, width, 0, a.heads, a.head, [prep], r0, q, r0, tiles);
+        for (const g of gated) {
+            const lg = b.gate[0]; assert(!lg.isW4());
+            linearInto(work, y, lg, lg.weight, g.rows(r0, r1), b.qkv.isInt8());
+        }
+    }
+    const sparse = s.sparse; const routed = sparse !== undefined && (sparse.tiles === undefined || tiles.length > 0);
+    return Attention8.keys8(
+        gpu, kv.address(), n, 2 * width, 0, a.heads, a.head, [prep], 0, routed ? [sparse!] : [], [q]
+    );
+}
+/** The modulated norm of rows xs into y (BF16), as linear l (and the others of its input) takes it: a quantized one's
+ * to its rows and scales (work.rows) in the same pass (Linears.modulatedInt8RowsInto), y then written for a LoRA of BF16
+ * A alone. */
+export function normedInto(
+    work: Work, l: Linear, a: Arch, xs: Tensor, w: Tensor, shift: Tensor, scale: Tensor, map: Tensor, y: Tensor
+): void {
+    const rows = xs.shape[0];
+    if (!l.isInt8()) { Linears.modulatedNormInto(xs, w, shift, scale, map, a.eps, y); return; }
+    const keep: Option<Tensor> = l.hasLora() && l.a.dtype() !== TensorCore.I8 ? y : undefined;
+    Linears.modulatedInt8RowsInto(
+        xs,
+        w,
+        shift,
+        scale,
+        map,
+        a.eps,
+        keep,
+        work.rows.q(rows, xs.shape[1], rowsType(l)),
+        work.rows.s(rows)
+    );
+}
+/** The runs (Sequence.runs) of rows [r0, r1), from r0. */
+export function runsIn(runs: Vec<i64>, r0: i64, r1: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const j of range(0, runs.length / 3)) {
+        const first = Math.maxI64(runs[3 * j], r0); const end = Math.minI64(runs[3 * j + 1], r1);
+        if (first < end) { out.push(first - r0); out.push(end - r0); out.push(runs[3 * j + 2]); }
+    }
+    return out;
+}
+
+/** The head norm and H3's split rotary of a block's packed qkv rows (Attention.HeadPrep): each head of q and k over its RMS
+ * times its norm weight (qw, kw), then its first 2 half values turned by the sequence's cos and sin rows, as attention
+ * reads them. */
+export function prepOf(qw: Tensor, kw: Tensor, s: Sequence, a: Arch): Attention.HeadPrep {
+    return {qw: qw, kw: kw, cos: s.cos, sin: s.sin, eps: a.qkEps};
+}
+
+/** A joint block's reference rows kept across steps (Flux.sample's `refresh`): their keys and values, [count, 2 width]
+ * BF16 in `rows`. A step that records copies them from rows `first` to `first` + `count` of the block's qkv; the
+ * others, which update only the rows before `first`, put them back there. */
+export type RefSlot = { first: i64; count: i64; rows: Tensor; record: bool; };
+/** Copies the keys and values of qkv's rows of `k` to or from its kept rows (RefSlot.record). */
+function kvRows(gpu: Gpu, qkv: Tensor, k: RefSlot, width: i64): void {
+    const record = k.record;
+    const kernel = gpu.compile(`diffusion kv rows ${width} ${record}`, (): Kernel => kvRowsKernel(width, record));
+    gpu.launch(kernel, k.count, 256, [qkv.address(), k.rows.address(), u64(k.first)]);
+}
+/** Workgroup r: row `first` + r of qkv, its keys and values (columns width to 3 width) a thread a turn. */
+function kvRowsKernel(width: i64, record: bool): Kernel {
+    let kern = K.kernel("kvrows", 256);
+    const qkv = kern.buffer("qkv", K.E_BF16);
+    const kept = kern.buffer("kept", K.E_BF16);
+    const first = kern.scalar("first");
+    const r = kern.gid(); const t = kern.tid();
+    const o = kern.repeat(t, kern.long(2 * width), kern.long(256));
+    const from = kern.add(kern.mul(kern.add(first, r), kern.long(3 * width)), kern.add(kern.long(width), o));
+    const at = kern.add(kern.mul(r, kern.long(2 * width)), o);
+    if (record) { kern.store(kept, at, kern.load(qkv, from)); } else { kern.store(qkv, from, kern.load(kept, at)); }
+    kern.next();
+    return kern;
+}
+/** The parallel block over x ([rows, hidden], f32): x + gate (attention + SwiGLU MLP), both of one modulated
+ * LayerNorm. Its MLP's input linear has the gate and up rows interleaved (fluxBlock): row 2j is gate j, 2j + 1 up j.
+ * On a GPU x is updated in place and returned; on the host a new tensor. */
+export function Block.parallel(
+    self: Block, a: Arch, x: Tensor, m: Modulation, s: Sequence, slot: Option<RefSlot> = undefined
+): Tensor {
+    const n = s.rows; const rows = s.queries > 0 ? s.queries : n;
+    assert(x.shape.length === 2 && x.shape[0] === rows && x.shape[1] === a.hidden);
+    const gpu2 = x.gpu();
+    if (gpu2 !== undefined) {
+        // An INT8 block quantizes the norm once for both qkv and the MLP's input (normQuantInto); the MLP's
+        // product stores SwiGLU's values (Lazy.gluInto), and the output linears gate and add in their epilogue.
+        const work = workOf(gpu2, self.linears(), rows, a);
+        const fused = self.qkv.isInt8();
+        const y = TensorCore.within(work.x, gpu2, [rows, a.hidden], TensorCore.BF16);
+        // A LoRA of BF16 A beside qkv or the MLP's input reads the norm's BF16 rows too (normedInto).
+        const bf16 = (l: Linear): bool => l.hasLora() && l.a.dtype() !== TensorCore.I8;
+        const keep: Option<Tensor> = bf16(self.qkv) || bf16(self.up) ? y : undefined;
+        if (fused) {
+            Linears.modulatedInt8RowsInto(
+                x,
+                self.norm1,
+                m.attn[0],
+                m.attn[1],
+                s.map,
+                a.eps,
+                keep,
+                work.rows.q(rows, a.hidden, rowsType(self.qkv)),
+                work.rows.s(rows),
+                true
+            );
+        }
+        else { Linears.modulatedNormInto(x, self.norm1, m.attn[0], m.attn[1], s.map, a.eps, y, true); }
+        const qkv = TensorCore.onDevice([n, 3 * a.width()], gpu2, gpu2.bytes(6 * n * a.width()), TensorCore.BF16);
+        linearInto(work, y, self.qkv, weightsOf(work, self.qkv, 0), rows < n ? qkv.rows(0, rows) : qkv, fused);
+        const k = slot;
+        if (k !== undefined) { kvRows(gpu2, qkv, k, a.width()); }
+        const g = TensorCore.within(work.mid, gpu2, [rows, a.ffn], TensorCore.BF16);
+        gluLinearInto(work, y, self.up, weightsOf(work, self.up, 0), g, fused);
+        const prep = prepOf(self.qNorm, self.kNorm, s, a);
+        const o = Attention.attendedRows(qkv, a.heads, a.head, !s.exact, 0, [prep], s.queries);
+        gatedInto(work, x, o, self.out, weightsOf(work, self.out, 0), m.attn[2], s.runs, false);
+        gatedInto(work, x, g, self.down, weightsOf(work, self.down, 0), m.attn[2], s.runs, false);
+        return x;
+    } else {
+        let v = x.flat();
+        const y = Linears.modulatedNorm(
+            TensorCore.fromData([v.length / a.hidden, a.hidden], v),
+            self.norm1,
+            m.attn[0],
+            m.attn[1],
+            s.map,
+            a.eps,
+            true
+        ).flat();
+        const joined = Attention.attendedRows(
+            TensorCore.fromData([n, 3 * a.width()], hostLinear(y, n, self.qkv)),
+            a.heads,
+            a.head,
+            !s.exact,
+            0,
+            [prepOf(self.qNorm, self.kNorm, s, a)]
+        ).flat();
+        const g = TensorCore.fromData([n, 2 * a.ffn], hostLinear(y, n, self.up)).glu().flat();
+        hostGateAdd(v, hostLinear(joined, n, self.out), m.attn[2].flat(), s.map.flat(), a.hidden);
+        hostGateAdd(v, hostLinear(g, n, self.down), m.attn[2].flat(), s.map.flat(), a.hidden);
+        return TensorCore.fromData([n, a.hidden], v);
+    }
+}

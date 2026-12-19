@@ -1,0 +1,420 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Typed control records use Engine's existing MVCC rows and journal. Object
+// text is not a snapshot-isolated mutable ledger; do not use it for progress.
+import {I64_MAX} from "vok/math";
+import {writeU32LE} from "vok/text";
+import {Engine, Tx, StorageContext} from "./engine.vok";
+import {ResourceContext, ResourceLease, Resources} from "@vok/storage/disk";
+import * as Memory from "vok/memory";
+import {DbError, dbError, ErrorKind} from "@vok/model/error";
+import {Value, Schema, orderValues} from "@vok/model/value";
+import {span, StoredRow} from "./table.vok";
+import {prefixEnd} from "@vok/storage/ordered";
+import {writeText, writeBlob} from "@vok/storage/codec";
+import {
+    CATALOG_TABLE, CATALOG_PAYLOAD_LIMIT, Record, schema, recordKey, validIdentity, decodeRow, KIND_INDEX
+} from "./catalogrecord.vok";
+export {CATALOG_TABLE, CATALOG_PAYLOAD_LIMIT, Record, schema, recordKey} from "./catalogrecord.vok";
+
+export type Dependency = { identity: string; digest: bytes; };
+/** A value that may be undefined (an Option result), boxed so that undefined is a value, not no value. */
+type Boxed<T> = {value: T;};
+/** The decoded value and staged writes remain admitted until the caller drops all
+ * copies and commits/abandons its Tx. Closing clears this value before releasing. */
+type LeaseValue<T> = {boxed: Option<Boxed<T>>; failure: Option<DbError>; retired: bool;};
+export type Leased<T> = {
+    _value: Ref<LeaseValue<T>>;
+    _scope: Ref<Resources>;
+    lease: ResourceLease;
+    tx: i64;
+    mutation: bool;
+    closed: bool;
+};
+/** Result payloads are managed by their original envelope. A copied handle sees
+ * retirement too; large checked operator states never expand this carrier inline. */
+export function Leased.read<T>(self: Leased<T>): T throws DbError {
+    const owner = ResourceContext.scoped(self._scope);
+    if (self.closed || !owner.valid(self.lease)) {
+        throw dbError(ErrorKind.stopped(), "native control result ownership ended");
+    }
+    const value = Memory.load(self._value);
+    if (value.retired) { throw dbError(ErrorKind.stopped(), "native control result was retired"); }
+    const failed = value.failure;
+    if (failed !== undefined) { throw failed; }
+    return value.boxed!.value;
+}
+/** Where an operation keeps the control rows it reads: the native backing that the actor's StorageContext accounts
+ * (nativeBacking, controlBacking). Each control operation XIn takes one. */
+export type Backing = | {
+    kind: "native";
+    storage: StorageContext;
+    rowBytes: i64;
+    lease: ResourceLease;
+};
+export function nativeBacking(storage: StorageContext, memoryBytes: i64, rowBytes: i64): Backing throws DbError {
+    if (storage.closed || storage.cache.isClosed()) {
+        throw dbError({ kind: "stopped" }, "physical storage context is closed");
+    }
+    if (rowBytes < 4096 || memoryBytes < rowBytes) {
+        throw dbError({ kind: "memory" }, "native control operation requires bounded row and retained-value credit");
+    }
+    let context: ResourceContext = { kind: "scoped", scope: storage.scope };
+    let lease: ResourceLease;
+    try { lease = context.reserve(memoryBytes, 0); }
+    catch (error) { throw dbError({ kind: "memory" }, error.message()); }
+    return { kind: "native", storage, rowBytes, lease };
+}
+export function Backing.require(self: Backing): bool throws DbError {
+    switch (self.kind) {
+        case "native": {
+            const storage = self.storage; const lease = self.lease;
+            let context: ResourceContext = { kind: "scoped", scope: storage.scope };
+            if (storage.closed || storage.cache.isClosed() || !context.valid(lease)) {
+                throw dbError({ kind: "stopped" }, "native control operation lost its original context grant");
+            }
+            return true;
+        }
+    }
+}
+/** Stores the outcome of one control operation for its caller to read: the value OUTCOME returns, or the
+ * failure it raises. The caller runs the operation and captures only computed values, never a mut value. */
+export function complete<T>(
+    outcome: () => T throws DbError, backing: Backing, storage: mut StorageContext, tx: Tx, mutation: bool
+): Leased<T> throws DbError {
+    let boxed: Option<Boxed<T>> = undefined; let failure: Option<DbError> = undefined;
+    try { boxed = {value: outcome()}; } catch (error) { failure = error; }
+    match (backing) {
+        Backing.native(owner, rowBytes, lease) => {
+            // An error may follow earlier staged writes. Its grant must survive until
+            // the caller abandons the Tx too, rather than releasing underneath Ops.
+            storage = owner;
+            return
+                {
+                    _value: Memory.create<LeaseValue<T>>({boxed: boxed, failure: failure, retired: false}),
+                    _scope: storage.scope,
+                    lease: lease,
+                    tx: tx.id,
+                    mutation: mutation,
+                    closed: false
+                }
+            ;
+        }
+    }
+}
+export function Leased.close<T>(self: mut Leased<T>, engine: Engine, storage: StorageContext): bool throws DbError {
+    let context = ResourceContext.scoped(storage.scope);
+    if (self.closed || !context.valid(self.lease)) {
+        throw
+        dbError(ErrorKind.conflict(), "native control result close requires its live original issuer")
+        ;
+    }
+    if (self.mutation && engine.open.has(self.tx)) {
+        throw
+        dbError(
+            ErrorKind.conflict(), "native control mutation grant requires caller commit or rollback before close"
+        )
+        ;
+    }
+    Memory.store(
+        self._value,
+        {
+            boxed: undefined,
+            failure: dbError(ErrorKind.stopped(), "native control result was retired"),
+            retired: true
+        }
+    );
+    let released = false;
+    try { released = context.release(self.lease); } catch (error) { throw dbError(ErrorKind.io(), error.message()); }
+    self.closed = true;
+    return released;
+}
+/** Dispatch alone is shared here; all catalog/state validation and codecs remain
+ * in their existing owners. A copied row is protected by the outer operation grant. */
+export function Backing.row(
+    self: mut Backing, engine: Engine, tx: mut Tx, table: string, key: Value
+): Option<Vec<Value>> throws DbError {
+    self.require();
+    match (self) {
+        Backing.native(owner, rowBytes, lease) => {
+            let storage = owner;
+            let found: Option<StoredRow>;
+            // Restores self on every exit: a failed read must not leave the backing moved.
+            try { found = engine.getWithContext(tx, table, key, storage, rowBytes); }
+            finally { self = { kind: "native", storage, rowBytes, lease }; }
+            if (found === undefined) { return undefined; }
+            let held = found;
+            const values = held.values;
+            let context: ResourceContext = { kind: "scoped", scope: storage.scope };
+            try { held.closeContext(context); } catch (error) { throw dbError({ kind: "io" }, error.message()); }
+            return values;
+        }
+    }
+}
+export function Backing.define(self: Backing, engine: Engine, tx: mut Tx, definition: Schema): bool throws DbError {
+    self.require();
+    return engine.define(tx, definition);
+}
+export function Backing.put(
+    self: Backing, engine: Engine, tx: mut Tx, table: string, row: Vec<Value>
+): bool throws DbError {
+    self.require();
+    return engine.put(tx, table, row);
+}
+export function Backing.delete(
+    self: Backing, engine: Engine, tx: mut Tx, table: string, key: Value
+): bool throws DbError {
+    self.require();
+    return engine.delete(tx, table, key);
+}
+export function Backing.drop(self: Backing, engine: Engine, tx: mut Tx, table: string): bool throws DbError {
+    self.require();
+    return engine.drop(tx, table);
+}
+const CATALOG_ROW_BYTES: i64 = 524288;
+const CATALOG_OPERATION_BYTES: i64 = 2097152;
+/** One original operation lease protects every nested control record and staged Op. */
+export function controlBacking(storage: StorageContext, records: i64): Backing throws DbError {
+    if (records < 1 || records > 256) {
+        throw
+        dbError({ kind: "memory" }, "native control operation requires 1..256 retained record credits")
+        ;
+    }
+    return nativeBacking(storage, records * CATALOG_OPERATION_BYTES, CATALOG_ROW_BYTES);
+}
+export function initializeWithContext(
+    engine: Engine, tx: mut Tx, storage: mut StorageContext
+): Leased<bool> throws DbError {
+    let backing = nativeBacking(storage, CATALOG_OPERATION_BYTES, CATALOG_ROW_BYTES);
+    let value: Option<bool> = undefined; let failure: Option<DbError> = undefined;
+    try { value = initializeIn(engine, tx, backing); } catch (error) { failure = error; }
+    const settled = value; const failed = failure;
+    return complete(
+        (): bool throws DbError => { if (failed !== undefined) { throw failed; } return settled!; },
+        backing, storage, tx, true
+    );
+}
+/** Stage initialization in the caller's transaction, never an implicit commit. */
+export function initializeIn(engine: Engine, tx: mut Tx, backing: mut Backing): bool throws DbError {
+    // Never adopt a SQL-created or granted control table: its owner could forge progress.
+    if (
+        engine.objectIn(tx, "acl", CATALOG_TABLE) !== undefined
+            || engine.objectIn(tx, "policy", CATALOG_TABLE) !== undefined
+    ) {
+        throw dbError({ kind: "permission" }, "native catalog must have no SQL owner, grants or policies");
+    }
+    const expected = schema();
+    const found = engine.schemaIn(tx, CATALOG_TABLE);
+    if (found === undefined) { return backing.define(engine, tx, expected); } else {
+        if (
+            found.columns.length !== expected.columns.length
+                || found.keys.length !== 1
+                || found.keys[0] !== 0
+                || found.indexes.length !== 1
+        ) {
+            throw dbError({ kind: "corrupt" }, "incompatible native catalog schema");
+        }
+        for (const i of range(0, expected.columns.length)) {
+            if (
+                found.columns[i].name !== expected.columns[i].name
+                    || !found.columns[i].ty.same(expected.columns[i].ty)
+                    || found.columns[i].nullable
+            ) {
+                throw dbError({ kind: "corrupt" }, "incompatible native catalog column");
+            }
+        }
+        const index = found.indexes[0];
+        if (
+            index.name !== KIND_INDEX
+                || index.method !== "btree"
+                || index.unique
+                || index.columns.length !== 3
+                || index.columns[0] !== 2
+                || index.columns[1] !== 1
+                || index.columns[2] !== 3
+        ) {
+            throw dbError({ kind: "corrupt" }, "incompatible native catalog index");
+        }
+        return false;
+    }
+}
+export function loadWithContext(
+    engine: Engine, tx: mut Tx, tenant: string, kind: string, identity: string, storage: mut StorageContext
+): Leased<Option<Record>> throws DbError {
+    let backing = nativeBacking(storage, CATALOG_OPERATION_BYTES, CATALOG_ROW_BYTES);
+    let value: Option<Boxed<Option<Record>>> = undefined; let failure: Option<DbError> = undefined;
+    try { value = {value: loadIn(engine, tx, tenant, kind, identity, backing)}; } catch (error) { failure = error; }
+    const settled = value; const failed = failure;
+    return complete(
+        (): Option<Record> throws DbError => { if (failed !== undefined) { throw failed; } return settled!.value; },
+        backing, storage, tx, false
+    );
+}
+export function loadIn(
+    engine: Engine, tx: mut Tx, tenant: string, kind: string, identity: string, backing: mut Backing
+): Option<Record> throws DbError {
+    if (!validIdentity(tenant, kind, identity)) {
+        throw dbError({ kind: "invalid" }, "invalid native catalog identity");
+    }
+    const key = recordKey(tenant, kind, identity);
+    // Fences remain mandatory at READ COMMITTED too, like Engine's FK checks.
+    tx.checks.push({ kind: "key", table: CATALOG_TABLE, key: { kind: "text", v: key } });
+    const row2 = backing.row(engine, tx, CATALOG_TABLE, { kind: "text", v: key });
+    if (row2 === undefined) { return undefined; }
+    let record: Record;
+    try { record = decodeRow(row2); } catch (message) { throw dbError({ kind: "corrupt" }, message); }
+    if (record.tenant !== tenant || record.kind !== kind || record.identity !== identity) {
+        throw dbError({ kind: "corrupt" }, "native catalog lookup identity mismatch");
+    }
+    return record;
+}
+/** The records of KIND of TENANT, in identity order: at most LIMIT, else a limit error (the kind index, one scan). */
+export function listIn(
+    engine: Engine, tx: mut Tx, tenant: string, kind: string, limit: i64, backing: mut Backing
+): Vec<Record> throws DbError {
+    if (!validIdentity(tenant, kind, "-")) { throw dbError({ kind: "invalid" }, "invalid native catalog kind"); }
+    backing.require();
+    const from = orderValues([{ kind: "text", v: kind }, { kind: "text", v: tenant }]);
+    let out: Vec<Record> = [];
+    match (backing) {
+        Backing.native(storage, rowBytes, lease) => {
+            let owner = storage;
+            let failure: DbError | undefined = undefined;
+            try {
+                let scan = engine.scanTxIndexWithContext(
+                    tx, CATALOG_TABLE, KIND_INDEX, owner, [0, 1, 2, 3, 4, 5], [span(from, prefixEnd(from))], false,
+                    4096, 262144 + 8 * rowBytes
+                );
+                while (failure === undefined) {
+                    try {
+                        let page = engine.nextTxIndexWithContext(tx, scan, owner, 256, rowBytes, 256);
+                        for (const row of page.rows) {
+                            if (failure !== undefined) { break; }
+                            try {
+                                const record = decodeRow(row.values); if (out.length >= limit) {
+                                    failure = dbError({ kind: "limit" }, `more than ${limit} ${kind} records`);
+                                } else {
+                                    out.push(record);
+                                }
+                            } catch (message) { failure = dbError({ kind: "corrupt" }, message); }
+                        }
+                        // The page is closed after a failure too.
+                        try {
+                            page.closeContext({ kind: "scoped", scope: owner.scope });
+                        } catch (error) {
+                            if (failure === undefined) { failure = error; }
+                        }
+                        if (page.done) { break; }
+                    } catch (error) { failure = error; }
+                }
+                try {
+                    scan.closeContext({ kind: "scoped", scope: owner.scope });
+                } catch (error) {
+                    if (failure === undefined) { failure = error; }
+                }
+                if (failure !== undefined) { throw failure; }
+            } finally { backing = { kind: "native", storage: owner, rowBytes, lease }; }
+        }
+    }
+    return out;
+}
+export function storeWithContext(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    kind: string,
+    identity: string,
+    expected: i64,
+    payload: string,
+    storage: mut StorageContext
+): Leased<Record> throws DbError {
+    let backing = nativeBacking(storage, CATALOG_OPERATION_BYTES, CATALOG_ROW_BYTES);
+    let value: Option<Record> = undefined; let failure: Option<DbError> = undefined;
+    try { value = storeIn(engine, tx, tenant, kind, identity, expected, payload, backing); } catch (error) { failure = error; }
+    const settled = value; const failed = failure;
+    return complete(
+        (): Record throws DbError => { if (failed !== undefined) { throw failed; } return settled!; },
+        backing, storage, tx, true
+    );
+}
+/** Compare and stage one revision; Engine commit validates the key read. */
+export function storeIn(
+    engine: Engine,
+    tx: mut Tx,
+    tenant: string,
+    kind: string,
+    identity: string,
+    expected: i64,
+    payload: string,
+    backing: mut Backing
+): Record throws DbError {
+    if (expected < 0 || expected === I64_MAX) {
+        throw dbError({ kind: "invalid" }, "invalid native catalog expected revision");
+    }
+    if (payload.byteLength > CATALOG_PAYLOAD_LIMIT) {
+        throw
+        dbError({ kind: "memory" }, "native catalog payload exceeds 64KiB; store large state in bounded data pages")
+        ;
+    }
+    const before = loadIn(engine, tx, tenant, kind, identity, backing); let revision: i64 = 0;
+    const record2 = before;
+    if (record2 !== undefined) { revision = record2.revision; }
+    if (revision !== expected) { throw dbError({ kind: "conflict" }, "native catalog revision changed"); }
+    const record: Record = { tenant, kind, identity, revision: revision + 1, payload };
+    backing.put(
+        engine,
+        tx,
+        CATALOG_TABLE,
+        [
+            { kind: "text", v: recordKey(tenant, kind, identity) },
+            { kind: "text", v: tenant },
+            { kind: "text", v: kind },
+            { kind: "text", v: identity },
+            { kind: "int", v: record.revision },
+            { kind: "text", v: payload }
+        ]
+    );
+    return record;
+}
+
+/** Canonical definition bytes must come from the checked compiler/plan owner.
+ * This digest never promotes a local u64 fingerprint into persisted trust. */
+export function definitionDigest(
+    normalized: bytes, dependencies: Vec<Dependency>, semantics: string
+): bytes throws DbError {
+    if (
+        semantics.byteLength === 0
+            || semantics.byteLength > 256
+            || normalized.length === 0
+            || normalized.length > 16777216
+            || dependencies.length > 4096
+    ) {
+        throw dbError({ kind: "invalid" }, "definition digest requires bounded canonical bytes and a semantic version");
+    }
+    let ordered = dependencies; ordered.sort((a, b) => { return a.identity < b.identity; });
+    let hash = new Sha256();
+    let head = b"GIZLANG-DEFINITION-1\u0000";
+    writeText(head, semantics);
+    writeU32LE(head, u64(normalized.length));
+    hash.update(head);
+    hash.update(normalized);
+    let count = b""; writeU32LE(count, u64(ordered.length)); hash.update(count);
+    let previous = "";
+    for (const dependency of ordered) {
+        if (
+            dependency.identity.byteLength === 0
+                || dependency.identity.byteLength > 4096
+                || dependency.digest.length !== 32
+                || dependency.identity === previous
+        ) {
+            throw dbError({ kind: "invalid" }, "definition dependency requires a unique identity and SHA-256 digest");
+        }
+        let frame = b"";
+        writeText(frame, dependency.identity);
+        writeBlob(frame, dependency.digest);
+        hash.update(frame);
+        previous = dependency.identity;
+    }
+    return hash.digest();
+}

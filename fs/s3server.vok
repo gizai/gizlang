@@ -1,0 +1,795 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// HTTP(S) gateway over the committed native Volume. No gateway byte store or
+// catalog: every operation uses authenticated remote volume/immutable calls.
+// `vok storage gateway HOST PORT TENANT NODES REGION COPIES DOMAINS` (fs/cli.vok); PORT may be "handed".
+// Required: VOK_S3_NATIVE_CREDENTIAL (an issued storage credential of the same tenant),
+// VOK_S3_ACCESS and VOK_S3_SECRET. The gateway never receives the master key.
+// Optional TLS: absolute VOK_S3_TLS_CHAIN and VOK_S3_TLS_KEY PEM paths.
+// Optional VOK_S3_ENDPOINT_HOST: exact lowercase Host authority for path-style
+// and bucket-prefixed virtual-host addressing, including a port when present.
+// Optional VOK_S3_CAPABILITY_KEY: the hex key (32 bytes or more) that Policy
+// signs capabilities with; without it the gateway refuses capability reads.
+import {System, Listener, IoError, osError, IO_FAILURE, serveThreads} from "vok/system";
+import * as Http from "vok/http";
+import * as Tls from "vok/tls";
+import * as Protocol from "./protocol.vok";
+import * as Volume from "./volume.vok";
+import * as Store from "@vok/storage/store";
+import * as S3 from "@vok/storage/s3";
+import * as Access from "@vok/storage/access";
+import * as Object from "@vok/storage/object";
+import * as Crypto from "vok/crypto";
+import * as Text from "vok/text";
+import * as Task from "vok/task";
+
+export type Gateway = {
+    endpoints: Vec<Protocol.Endpoint>;
+    tenant: string;
+    credentials: Vec<S3.Credential>;
+    region: string;
+    copies: i64;
+    domains: i64;
+    secure: bool;
+    endpointHost: string;
+    clients: Vec<Volume.Client>;
+    capabilityKey: bytes;
+};
+function Gateway.clientFor(self: Gateway, credential: S3.Credential): Volume.Client throws string {
+    if (
+        credential.tenant !== self.tenant
+            || credential.uid < 0
+            || credential.gid < 0
+            || Protocol.keyGeneration(credential.nativeKey) < 0
+    ) {
+        throw "AccessDenied";
+    }
+    for (const client of self.clients) {
+        if (
+            client.tenant === credential.tenant
+                && client.uid === credential.uid
+                && client.gid === credential.gid
+                && Crypto.equal(client.key, credential.nativeKey)
+        ) {
+            return client;
+        }
+    }
+    throw "AccessDenied";
+}
+export function Gateway.handle(self: Gateway, incoming: Http.Request): Http.Response {
+    const now = sys.time();
+    let authenticated: Option<S3.Auth> = undefined;
+    try {
+        authenticated = S3.authorizeTrusted(incoming, self.credentials, self.region, now, self.secure);
+    } catch (error) { return S3.protocolError(error); }
+    const auth = authenticated!;
+    let addressed: Option<Http.Request> = undefined;
+    try {
+        addressed = S3.addressRequest(
+            Http.Request(incoming.method, incoming.path, incoming.headers, auth.body), self.endpointHost
+        );
+    } catch (error) { return S3.protocolError(error); }
+    const request = addressed!;
+    let issued: Option<Volume.Client> = undefined;
+    try { issued = self.clientFor(auth.credential); } catch (error) { return S3.protocolError(error); }
+    const client = issued!;
+    let query: Option<Object.Query> = undefined;
+    try { query = S3.query(request, client.key); } catch (error) { return S3.protocolError(error); }
+    if (query !== undefined) { return self.page(client, request, query); }
+    let existing: Option<Object.Outcome> = undefined;
+    try { existing = client.objectResult(auth.requestId); } catch (error) { return S3.protocolError(error); }
+    if (existing !== undefined) { return S3.commandResponse(request, existing); }
+    let source: Option<S3.Target> = undefined;
+    try { source = S3.partCopyTarget(request); } catch (error) { return S3.protocolError(error); }
+    if (source !== undefined) { return self.copyPart(client, request, auth); }
+    let route: Option<S3.Target> = undefined;
+    try { route = S3.target(request); } catch (error) { return S3.protocolError(error); }
+    const selected = route!;
+    let actions: i64 = 0;
+    try { actions = S3.viewActions(request); } catch (error) { return S3.protocolError(error); }
+    let state: Option<Object.State> = undefined; let capability = b"";
+    if (selected.read) {
+        const readName = `s3-read:${Text.hexEncode(sys.randomBytes(32))}`;
+        let pinned: Option<Volume.PinnedVersion> = undefined;
+        try { pinned = client.pinObject(selected.bucket, selected.key, selected.version, readName); } catch (error) {
+            return S3.protocolError(error);
+        }
+        const value = pinned!;
+        capability = value.capability;
+        try {
+            state = client.objectView(selected.bucket, selected.key, value.version.entry.version, "", actions);
+        } catch (error) {
+            try { client.releaseObject(capability); } catch {}
+            return S3.protocolError(error);
+        }
+    }
+    else if (S3.completes(request)) {
+        let upload: Option<Volume.PinnedUpload> = undefined;
+        try {
+            upload = client.pinUpload(
+                selected.bucket, selected.key, selected.uploadId, `s3-complete:${auth.requestId}`
+            );
+        } catch (error) { return S3.protocolError(error); }
+        const value = upload!;
+        capability = value.capability; state = value.state;
+    }
+    else {
+        try {
+            state = client.objectView(selected.bucket, selected.key, selected.version, selected.uploadId, actions);
+        } catch (error) { return S3.protocolError(error); }
+    }
+    let response = S3.errorResponse(503, "ServiceUnavailable");
+    const gateway = self;
+    const captured = state!;
+    const retained = capability;
+    let finished: Option<Http.Response> = undefined;
+    try {
+        finished = Task.join(Task.spawn(() => {
+            return gateway.prepareControl(client, request, auth, captured, retained, now);
+        }));
+    } catch (fault) { console.log(`S3 control fault=${fault.code}`); }
+    if (finished !== undefined) { response = finished; }
+    if (capability.length > 0) {
+        try { client.releaseObject(capability); } catch (error) {
+            console.log(`S3 retained control release pending reason=${error}`);
+        }
+    }
+    return response;
+}
+function Gateway.prepareControl(
+    self: Gateway,
+    client: Volume.Client,
+    request: Http.Request,
+    auth: S3.Auth,
+    state: Object.State,
+    capability: bytes,
+    now: i64
+): Http.Response {
+    if (state.policy.copies !== self.copies || state.policy.domains !== self.domains) {
+        return S3.errorResponse(503, "StoragePolicyMismatch");
+    }
+    let projected = state;
+    let source: Option<S3.Target>;
+    try { source = S3.copyTarget(request); } catch (error) { return S3.protocolError(error); }
+    if (source !== undefined) {
+        const location = source;
+        let view: Object.State;
+        try {
+            view = client.objectView(location.bucket, location.key, location.version, "", Access.READ);
+        } catch (error) {
+            return S3.protocolError(error);
+        }
+        try { Object.include(projected, view); } catch (error) { return S3.protocolError(error); }
+    }
+    const route = S3.target(request);
+    const upload = (tenant: string, data: bytes, generation: i64): Vec<Store.Receipt> throws string => {
+        if (tenant !== client.tenant) { throw "immutable tenant mismatch"; }
+        return client.uploadObject(route.bucket, route.key, data);
+    };
+    const fetch = (blob: Store.Identity): bytes throws string => {
+        if (capability.length === 0) { throw "AccessDenied"; }
+        return client.fetchPinned(capability, blob);
+    };
+    try {
+        const prepared = S3.prepareAuthorized(projected, request, auth, now, upload, fetch, false, undefined);
+        if (prepared.command.length === 0) { return prepared.response; }
+        return self.publish(client, request, prepared);
+    } catch (error) { return S3.protocolError(error); }
+}
+function Gateway.page(
+    self: Gateway, client: Volume.Client, request: Http.Request, q: Object.Query
+): Http.Response {
+    try {
+        const page = client.objectPage(q);
+        if (page.copies !== self.copies || page.domains !== self.domains) {
+            return S3.errorResponse(503, "StoragePolicyMismatch");
+        }
+        return S3.pageResponse(request, page, client.key);
+    } catch (error) {
+        if (error === "AccessDenied" || error === "NoSuchUpload" || error === "InvalidArgument") {
+            return S3.protocolError(error);
+        }
+        return S3.errorResponse(503, "ServiceUnavailable");
+    }
+}
+function Gateway.publish(
+    self: Gateway, client: Volume.Client, request: Http.Request, prepared: S3.Prepared
+): Http.Response {
+    try {
+        const outcome = client.mutateObject(prepared.requestId, prepared.command);
+        return S3.commandResponse(request, outcome);
+    } catch (error) {
+        if (error === "AccessDenied" || error === "RequestExpired") { return S3.protocolError(error); }
+        // A concurrent identical signed request or a lost
+        // commit response resolves through the same durable
+        // ledger, with a fresh quorum read; never rerun it.
+        try {
+            const existing = client.objectResult(prepared.requestId);
+            if (existing !== undefined) { return S3.commandResponse(request, existing); }
+        } catch { /* the outcome is not read: unknown, below */ }
+        return S3.errorResponse(503, "CommitOutcomeUnknown");
+    }
+}
+function answer(exchange: mut Http.Exchange, response: Http.Response): bool throws Http.HttpError {
+    let size = response.body.length;
+    if (exchange.request.method === "HEAD") {
+        const value = Http.header(response.headers, "content-length");
+        if (value !== undefined) {
+            size = value.parseI64().valueOr(size);
+        }
+    }
+    exchange.respond(response.status, response.headers, size);
+    if (exchange.request.method !== "HEAD" && response.status !== 204 && response.status !== 304) {
+        let at: i64 = 0;
+        while (at < response.body.length) {
+            let end = at + Http.MOST_PIECE;
+            if (end > response.body.length) { end = response.body.length; }
+            exchange.write(response.body.slice(at, end));
+            at = end;
+        }
+    }
+    return exchange.finish();
+}
+function streamRead(
+    exchange: mut Http.Exchange, client: Volume.Client, capability: bytes, version: Object.Version, plan: S3.ReadPlan
+): bool throws Http.HttpError {
+    if (plan.response.status !== 200 && plan.response.status !== 206) { return answer(exchange, plan.response); }
+    exchange.respond(plan.response.status, plan.response.headers, plan.end - plan.start);
+    if (exchange.request.method === "HEAD") { return exchange.finish(); }
+    let cursor: Option<Store.Cursor> = undefined;
+    try {
+        const value = Store.dense(client.tenant, version.entry.chunks, version.entry.size, plan.start, plan.end);
+        cursor = value;
+    } catch (error) {
+        throw { status: 0, code: 0, message: error };
+    }
+    let reader = cursor!;
+    const fetch = (blob: Store.Identity): bytes throws string => { return client.fetchPinned(capability, blob); };
+    let digest = new Crypto.Sha256();
+    let pending = b"";
+    while (true) {
+        let part: Option<bytes> = undefined;
+        try {
+            const value = reader.next(fetch);
+            part = value;
+        } catch (error) {
+            throw { status: 0, code: 0, message: error };
+        }
+        if (part === undefined) { break; }
+        digest.update(part);
+        if (pending.length > 0) { exchange.write(pending); }
+        pending = part;
+    }
+    // A multipart object's ETag (HEX-PARTS) is not the digest of its bytes; each chunk is checked as it is read.
+    const whole = plan.response.status === 200 && !version.entry.etag.includes("-");
+    if (whole && Text.hexEncode(digest.digest()) !== version.entry.etag) {
+        throw { status: 0, code: 0, message: "object manifest digest mismatch" };
+    }
+    exchange.write(pending);
+    return exchange.finish();
+}
+function staged(
+    batch: mut Store.UploadBatch, client: Volume.Client, bucket: string, key: string, data: bytes
+): Store.Chunk throws string {
+    const upload = (piece: bytes): Vec<Store.Receipt> throws string => {
+        return client.uploadObject(bucket, key, piece);
+    };
+    try { return batch.put(data, upload); } catch (error) {
+        // Keep the HTTP refusal bounded while retaining its actual cause
+        // on the service's diagnostic stream. No credentials are logged.
+        try {
+            const output = sys.stderr();
+            try { output.write(utf8(`S3 immutable staging refused: ${error}\n`)); } catch {}
+            output.dispose();
+        } catch { /* no stderr: the line is not shown */ }
+        throw error;
+    }
+}
+/** Authenticated control/read bodies use the same incremental S3 verifier;
+ * framing errors stay HTTP errors and semantic errors become S3 responses. */
+function validated(
+    exchange: mut Http.Exchange, auth: S3.HeadAuth, maximum: i64
+): Option<Http.Response> throws Http.HttpError {
+    let payload: Option<S3.Payload> = undefined;
+    try {
+        const value = S3.payload(auth, exchange.request, maximum);
+        payload = value;
+    } catch (error) {
+        return S3.protocolError(error);
+    }
+    let validation = payload!;
+    while (true) {
+        const part = exchange.next(); if (part === undefined) { break; }
+        try { validation.feed(part); } catch (error) { return S3.protocolError(error); }
+    }
+    try { validation.finish(); } catch (error) { return S3.protocolError(error); }
+    return undefined;
+}
+function observed(
+    bytes: i64, operation: string
+): void {
+    if ((sys.environment("VOK_S3_MEASURE") ?? "") === "1") {
+        try {
+            const usage = sys.usage();
+            console.log(
+                `S3IO bytes=${bytes} peak=${usage.process.peakBytes} rss=${usage.process.residentBytes} ` +
+                `operation=${operation}`
+            );
+        } catch { /* no usage read: no line */ }
+    }
+}
+/** One pinned object read, streamed: the read of a SigV4 request and of a capability. */
+function Gateway.readObject(
+    self: Gateway,
+    exchange: mut Http.Exchange,
+    client: Volume.Client,
+    request: Http.Request,
+    selected: S3.Target,
+    now: i64
+): bool throws Http.HttpError {
+    const id = `s3-read:${Text.hexEncode(sys.randomBytes(32)!)}`;
+    let retained: Option<Volume.PinnedVersion> = undefined;
+    try {
+        const value = client.pinObject(selected.bucket, selected.key, selected.version, id);
+        retained = value;
+    } catch (error) {
+        if (selected.version === 0 && error === "NoSuchVersion") {
+            return answer(exchange, S3.protocolError("NoSuchKey"));
+        }
+        return answer(exchange, S3.protocolError(error));
+    }
+    const pinned = retained!;
+    const version = pinned.version;
+    let plan: Option<S3.ReadPlan> = undefined;
+    let planFault: Option<string> = undefined;
+    try { plan = S3.readPlan(request, version, now); } catch (error) { planFault = error; }
+    let result = false;
+    let streamFault: Option<Http.HttpError> = undefined;
+    if (planFault !== undefined) {
+        result = answer(exchange, S3.protocolError(planFault));
+    } else {
+        try {
+            result = streamRead(exchange, client, pinned.capability, version, plan!);
+        } catch (error) { streamFault = error; }
+    }
+    try {
+        client.releaseObject(pinned.capability);
+    } catch (error) {
+        console.log(`S3 retained pin release pending id=${id} reason=${error}`);
+    }
+    observed(version.entry.size, "read");
+    // A failed stream is raised once the pin is released and the read observed, as before.
+    if (streamFault !== undefined) { throw streamFault; }
+    return result;
+}
+/** A capability read: Policy decided once and minted the
+ * token; the gateway checks it with no lookup and reads as its own native
+ * principal, whose storage rules still apply. */
+function Gateway.capabilityRead(
+    self: Gateway, exchange: mut Http.Exchange, read: S3.CapabilityRead, now: i64
+): bool throws Http.HttpError {
+    let addressed: Option<Http.Request> = undefined;
+    try {
+        const value = S3.addressRequest(read.request, self.endpointHost);
+        addressed = value;
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    const request = addressed!;
+    let route: Option<S3.Target> = undefined;
+    try {
+        const value = S3.target(request);
+        route = value;
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    const selected = route!;
+    if (!selected.read || self.capabilityKey.length === 0 || self.clients.length === 0) {
+        return answer(exchange, S3.protocolError("AccessDenied"));
+    }
+    try {
+        S3.admitRead(self.capabilityKey, self.tenant, read.token, selected.bucket, selected.key, now);
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    return self.readObject(exchange, self.clients[0], request, selected, now);
+}
+export function Gateway.streaming(self: Gateway, exchange: mut Http.Exchange): bool throws Http.HttpError {
+    const now = sys.time();
+    let found: Option<S3.CapabilityRead>;
+    try {
+        found = S3.capabilityRead(exchange.request);
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    if (found !== undefined) { return self.capabilityRead(exchange, found, now); }
+    let admission: Option<S3.HeadAuth> = undefined;
+    try {
+        const value = S3.authorizeHead(exchange.request, self.credentials, self.region, now, self.secure);
+        admission = value;
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    const auth = admission!;
+    let addressed: Option<Http.Request> = undefined;
+    try {
+        const value = S3.addressRequest(exchange.request, self.endpointHost);
+        addressed = value;
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    const request = addressed!;
+    let issued: Option<Volume.Client> = undefined;
+    try {
+        const value = self.clientFor(auth.credential);
+        issued = value;
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    const client = issued!;
+    let route: Option<S3.Target> = undefined;
+    try {
+        const value = S3.target(request);
+        route = value;
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    const selected = route!;
+    let paged: Option<Object.Query> = undefined;
+    try {
+        const q = S3.query(request, client.key);
+        paged = q;
+    } catch (error) {
+        return answer(exchange, S3.protocolError(error));
+    }
+    if (paged !== undefined) {
+        exchange.acceptBody();
+        const rejected = validated(exchange, auth, Http.MOST_BODY);
+        if (rejected !== undefined) { return answer(exchange, rejected); }
+        return answer(exchange, self.page(client, request, paged));
+    }
+    let source: Option<S3.Target>;
+    try { source = S3.partCopyTarget(request); } catch (error) { return answer(exchange, S3.protocolError(error)); }
+    if (source !== undefined) {
+        exchange.acceptBody(); const rejected = validated(exchange, auth, 0);
+        if (rejected !== undefined) { return answer(exchange, rejected); }
+        const authenticated: S3.Auth = {
+            credential: auth.credential, requestId: auth.requestId(Crypto.sha256(b"")), body: b""
+        };
+        let existing: Option<Object.Outcome> = undefined;
+        try { existing = client.objectResult(authenticated.requestId); } catch (error) {
+            if (error === "RequestExpired") { return answer(exchange, S3.protocolError(error)); }
+            return answer(exchange, S3.errorResponse(503, "ServiceUnavailable"));
+        }
+        if (existing !== undefined) { return answer(exchange, S3.commandResponse(request, existing)); }
+        return answer(exchange, self.copyPart(client, request, authenticated));
+    }
+    if (selected.read) {
+        const rejected = validated(exchange, auth, 0);
+        if (rejected !== undefined) { return answer(exchange, rejected); }
+        return self.readObject(exchange, client, request, selected, now);
+    }
+    if (selected.upload) {
+        let view: Option<Object.State> = undefined;
+        try {
+            const value = client.objectView(selected.bucket, selected.key, 0, selected.uploadId, Access.WRITE);
+            view = value;
+        } catch (error) {
+            return answer(exchange, S3.protocolError(error));
+        }
+        const state = view!;
+        if (state.policy.copies !== self.copies || state.policy.domains !== self.domains) {
+            return answer(exchange, S3.errorResponse(503, "StoragePolicyMismatch"));
+        }
+        const upload = (tenant: string, data: bytes, generation: i64): Vec<Store.Receipt> throws string => {
+            if (tenant !== client.tenant) { throw "immutable tenant mismatch"; }
+            return client.uploadObject(selected.bucket, selected.key, data);
+        };
+        const fetch = (blob: Store.Identity): bytes throws string => { throw "AccessDenied"; };
+        let admitted: Option<S3.Prepared> = undefined;
+        try {
+            const value = S3.prepareVerified(state, request, auth, Crypto.sha256(b""), now, upload, fetch, false);
+            admitted = value;
+        } catch (error) {
+            return answer(exchange, S3.protocolError(error));
+        }
+        const plan = admitted!;
+        let payload: Option<S3.Payload> = undefined;
+        try {
+            const value = S3.payload(auth, request, state.maxChunks * Store.MAX_CHUNK);
+            payload = value;
+        } catch (error) {
+            return answer(exchange, S3.protocolError(error));
+        }
+        let validation = payload!;
+        let batch = Store.uploadBatch(client.tenant, state.maxChunks)!;
+        exchange.acceptBody();
+        let pending = b"";
+        let chunks: Vec<Store.Chunk> = [];
+        let size: i64 = 0;
+        while (true) {
+            const part = exchange.next();
+            if (part === undefined) { break; }
+            let decoded = b"";
+            try {
+                const value = validation.feed(part);
+                decoded = value;
+            } catch (error) {
+                return answer(exchange, S3.protocolError(error));
+            }
+            size += decoded.length;
+            if (plan.command.length > 0) {
+                let at: i64 = 0;
+                while (at < decoded.length) {
+                    let count = Store.MAX_CHUNK - pending.length;
+                    if (count > decoded.length - at) { count = decoded.length - at; }
+                    pending += decoded.slice(at, at + count);
+                    at += count;
+                    if (pending.length === Store.MAX_CHUNK) {
+                        try {
+                            const chunk = staged(batch, client, selected.bucket, selected.key, pending);
+                            chunks.push(chunk);
+                        } catch {
+                            return answer(exchange, S3.errorResponse(503, "ServiceUnavailable"));
+                        }
+                        pending = b"";
+                    }
+                }
+            }
+        }
+        let digest = b"";
+        try {
+            const value = validation.finish();
+            digest = value;
+        } catch (error) {
+            return answer(exchange, S3.protocolError(error));
+        }
+        const id = auth.requestId(digest);
+        let existing: Option<Object.Outcome> = undefined;
+        try { existing = client.objectResult(id); } catch (error) {
+            if (error === "RequestExpired") { return answer(exchange, S3.protocolError(error)); }
+            return answer(exchange, S3.errorResponse(503, "ServiceUnavailable"));
+        }
+        if (existing !== undefined) { return answer(exchange, S3.commandResponse(request, existing)); }
+        if (plan.command.length === 0) { return answer(exchange, plan.response); }
+        if (pending.length > 0) {
+            try {
+                const chunk = staged(batch, client, selected.bucket, selected.key, pending);
+                chunks.push(chunk);
+            } catch {
+                return answer(exchange, S3.errorResponse(503, "ServiceUnavailable"));
+            }
+        }
+        let final: Option<S3.Prepared> = undefined;
+        try {
+            const value = S3.finishUpload(plan, id, chunks, size, digest, state.maxChunks);
+            final = value;
+        } catch (error) {
+            return answer(exchange, S3.protocolError(error));
+        }
+        try {
+            return answer(exchange, self.publish(client, request, final!));
+        } finally {
+            observed(size, "upload");
+        }
+    }
+    exchange.acceptBody(); const whole = exchange.whole(); return answer(exchange, self.handle(whole));
+}
+/** The result of a copy task of PIN; a fault of the task is logged and reads as ServiceUnavailable. */
+function copyTransfer(
+    gateway: Gateway, client: Volume.Client, request: Http.Request, auth: S3.Auth, version: Object.Version,
+    capability: bytes, pin: string
+): CopyResult throws string {
+    const work = async (): CopyResult throws string => {
+        return gateway.copyPinned(client, request, auth, version, capability);
+    };
+    return work().value((fault) => {
+        console.log(`S3 copy transfer fault=${fault.code} pin=${pin}`);
+        return "ServiceUnavailable";
+    });
+}
+function Gateway.copyPart(self: Gateway, client: Volume.Client, request: Http.Request, auth: S3.Auth): Http.Response {
+    let selected: Option<S3.Target> = undefined;
+    try {
+        const source = S3.partCopyTarget(request);
+        selected = source;
+    } catch (error) {
+        return S3.protocolError(error);
+    }
+    if (selected === undefined) { return S3.protocolError("InvalidRequest"); }
+    const source = selected; const id = `s3-copy:${Text.hexEncode(sys.randomBytes(32))}`;
+    let retained: Option<Volume.PinnedVersion> = undefined;
+    try {
+        const version = client.pinObject(source.bucket, source.key, source.version, id);
+        retained = version;
+    } catch (error) {
+        if (source.version === 0 && error === "NoSuchVersion") { return S3.protocolError("NoSuchKey"); }
+        return S3.protocolError(error);
+    }
+    const pinned = retained!; const version = pinned.version; const gateway = self;
+    let copied: i64 = 0;
+    let prepared: Option<S3.Prepared> = undefined;
+    let response = S3.errorResponse(503, "ServiceUnavailable");
+    try {
+        const value = copyTransfer(gateway, client, request, auth, version, pinned.capability, id);
+        prepared = value.prepared; copied = value.size;
+    } catch (error) {
+        if (
+            error === "PreconditionFailed"
+                || error === "NoSuchKey"
+                || error === "NoSuchUpload"
+                || error === "InvalidRequest"
+                || error === "InvalidArgument"
+                || error === "InvalidRange"
+                || error === "NotImplemented"
+                || error === "EntityTooLarge"
+        ) {
+            response = S3.protocolError(error);
+        }
+    }
+    if (prepared !== undefined) {
+        const plan = prepared;
+        if (plan.command.length === 0) {
+            response = plan.response;
+        } else {
+            response = self.publish(client, request, plan);
+        }
+    }
+    // Keep source roots through the commit/unknown-outcome ledger resolution.
+    try {
+        client.releaseObject(pinned.capability);
+    } catch (error) {
+        console.log(`S3 retained copy pin release pending id=${id} reason=${error}`);
+    }
+    if (response.status === 200 && copied > 0) { observed(copied, "copy"); }
+    return response;
+}
+type CopyResult = {prepared: S3.Prepared; size: i64;};
+/** Source pin acquisition and release remain the sole Volume lifecycle.
+ * A child task contains transfer faults so ordinary fault cancellation joins
+ * before pin release. Coordinator cancellation/SIGKILL leaves a durable pin
+ * for explicit recovery; it never publishes an incomplete part. */
+function Gateway.copyPinned(
+    self: Gateway,
+    client: Volume.Client,
+    request: Http.Request,
+    auth: S3.Auth,
+    source: Object.Version,
+    capability: bytes
+): CopyResult throws string {
+    const route = S3.target(request);
+    const state = client.objectView(route.bucket, route.key, 0, route.uploadId, Access.WRITE);
+    if (state.policy.copies !== self.copies || state.policy.domains !== self.domains) {
+        throw "StoragePolicyMismatch";
+    }
+    const plan = S3.preparePartCopy(state, request, auth, source, sys.time());
+    const upload = (tenant: string, data: bytes, generation: i64): Vec<Store.Receipt> throws string => {
+        if (tenant !== client.tenant) { throw "immutable tenant mismatch"; }
+        return client.uploadObject(route.bucket, route.key, data);
+    };
+    const fetch = (blob: Store.Identity): bytes throws string => { return client.fetchPinned(capability, blob); };
+    return { prepared: S3.transferPart(plan, state.policy.generation, upload, fetch, () => {
+        return true;
+    }), size: plan.end - plan.start };
+}
+/** Serves the S3 gateway of `vok storage gateway` until it stops. ARGS: HOST PORT TENANT NODES REGION COPIES DOMAINS. */
+export function gateway(args: Vec<string>): i64 throws string {
+    const native = Protocol.decodeCredential(sys.environment("VOK_S3_NATIVE_CREDENTIAL") ?? "");
+    const access = sys.environment("VOK_S3_ACCESS") ?? "";
+    const secret = utf8(sys.environment("VOK_S3_SECRET") ?? "");
+    if (
+        native.tenant !== args[2]
+            || access.byteLength < 1
+            || access.byteLength > 128
+            || secret.length < 16
+            || secret.length > 256
+    ) {
+        throw "issued native principal/key and separate S3 access/secret credentials are required";
+    }
+    const endpoints = Protocol.endpoints(args[3]);
+    const copies = Protocol.integer(args[5]);
+    const domains = Protocol.integer(args[6]);
+    if (
+        copies < 1
+            || copies > endpoints.length
+            || domains < 1
+            || domains > copies
+            || args[4].byteLength < 1
+            || args[4].byteLength > 128
+    ) {
+        throw "invalid S3 gateway policy admission";
+    }
+    const chainPath = sys.environment("VOK_S3_TLS_CHAIN") ?? "";
+    const keyPath = sys.environment("VOK_S3_TLS_KEY") ?? "";
+    if ((chainPath.byteLength === 0) !== (keyPath.byteLength === 0)) {
+        throw "both TLS chain and key are required";
+    }
+    const endpointHost = sys.environment("VOK_S3_ENDPOINT_HOST") ?? "";
+    try { S3.addressRequest(Http.Request("GET", "/", [Http.Header("host", endpointHost)], b""), endpointHost); } catch {
+        throw "invalid VOK_S3_ENDPOINT_HOST authority";
+    }
+    let capabilityKey = b"";
+    const capabilityHex = sys.environment("VOK_S3_CAPABILITY_KEY") ?? "";
+    if (capabilityHex.byteLength > 0) {
+        capabilityKey = Text.hexDecode(capabilityHex) ?? capabilityKey;
+        if (capabilityKey.length < 32) {
+            throw "VOK_S3_CAPABILITY_KEY is not a hex key of 32 bytes or more";
+        }
+    }
+    if (chainPath.byteLength > 0) {
+        try { Tls.credentials(chainPath, keyPath); } catch { throw "TLS chain or key unavailable or invalid"; }
+    }
+    // A reactor on each core (serveThreads): every thread has its own volume client and gateway, and listens on the port
+    // with listenShared. A handed listener (a test or a launcher binds it) is the first one; it must be shared too.
+    let first: Option<Listener> = undefined; let port = 0;
+    if (args[1] === "handed") {
+        try { first = sys.handed(0); } catch { throw "handed S3 listener unavailable"; }
+        port = first!.port();
+    }
+    else {
+        const number = Protocol.integer(args[1]);
+        try { first = sys.listenShared(args[0], number); } catch (error) { throw `S3 listener unavailable: ${error.message()}`; }
+        port = first!.port();
+    }
+    const host = args[0];
+    const tenant = args[2];
+    const region = args[4];
+    const opened = first!;
+    const shared = port;
+    const capability = capabilityKey;
+    let served: i64 = 0;
+    try {
+        served = serveThreads(Task.cores(), (i: i64): i64 throws IoError => {
+            let listener = opened; if (i > 0) { listener = sys.listenShared(host, shared); }
+            const client = volumeClient(endpoints, native.key, tenant, native.uid, native.gid);
+            const gateway = Gateway(
+                endpoints,
+                tenant,
+                [S3.Credential(access, secret, tenant, native.uid, native.gid, native.key)],
+                region,
+                copies,
+                domains,
+                chainPath.byteLength > 0,
+                endpointHost,
+                [client],
+                capability
+            );
+            const onHead: Http.RequestHead = (request): Option<Http.ExchangeHandler> => {
+                return Option.some((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+                    return gateway.streaming(exchange);
+                });
+            };
+            const handler = (request: Http.Request): Http.Response => { return gateway.handle(request); };
+            // A failed credential or serve leaves no code: the thread ends with an I/O error, after its disposals.
+            let code: Option<i64> = undefined;
+            try {
+                if (chainPath.byteLength > 0) {
+                    let credentials: Option<Tls.Credentials> = Tls.credentials(chainPath, keyPath).maybe();
+                    if (credentials !== undefined) {
+                        if (i === 0) { console.log(`S3 HTTPS gateway ready port=${shared}`); }
+                        code = Tls.serveStreamed(listener, credentials, handler, onHead).maybe() ?? code;
+                    }
+                } else {
+                    if (i === 0) { console.log(`S3 HTTP gateway ready port=${shared}`); }
+                    code = Http.serveStreamed(listener, handler, onHead).maybe() ?? code;
+                }
+            } finally { listener.dispose(); client.dispose(); }
+            if (code === undefined) { throw osError(IO_FAILURE); }
+            return code;
+        });
+    } catch { throw "S3 HTTP serve failed"; }
+    return served;
+}
+/** A volume client of OWN, the System of one serving thread; an error is the I/O error that ends the thread. */
+function volumeClient(
+    endpoints: Vec<Protocol.Endpoint>, key: bytes, tenant: string, uid: i64, gid: i64
+): Volume.Client throws IoError {
+    try {
+        const client = new Volume.Client(endpoints, key, tenant, uid, gid);
+        return client;
+    } catch (message) {
+        console.log(`S3 gateway: ${message}`);
+        throw osError(IO_FAILURE);
+    }
+}

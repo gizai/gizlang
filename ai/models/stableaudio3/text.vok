@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/stableaudio3/text: Stable Audio 3's conditions: the prompt through T5Gemma's encoder (12 Gemma 2 blocks
+// of 768: norms before and after the attention and the feed-forward, weights 1 + w, GELU-tanh, bidirectional), its
+// 256 tokens padded by a learned row, and the seconds as ExpoFourierFeatures through a linear. The encoder sees only
+// the prompt's tokens: the reference masks its padding from the keys, so the prompt's rows are the same.
+import * as Math from "vok/math";
+import * as Safe from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import {Weights} from "../../parts/blocks.vok";
+import * as Dit from "../../parts/dit.vok";
+import * as Stack from "../../parts/stack.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as T from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as L from "../../tensor/lazy.vok";
+import * as Tok from "../../tokenizer.vok";
+import * as Block from "./transformer.vok";
+import {fourier} from "./dit.vok";
+
+/** The prompt's tokens, and the most seconds the model takes. */
+export const TOKENS: i64 = 256;
+export const MOST_SECONDS: f64 = 384.0;
+const WIDTH: i64 = 768;
+const HEADS: i64 = 12;
+const HEAD: i64 = 64;
+const DEPTH: i64 = 12;
+const EPS: f64 = 1.0e-6;
+
+export type Text = {
+    gpu: Gpu; weights: Stack.Stack; embed: Stored; tokenizer: Tok.Tokenizer; inverse: Vec<f32>;
+    /** The learned padding row, and the seconds' linear ([768, 256] and [768]), on the host. */
+    padding: Vec<f32>; secondsWeight: Vec<f32>; secondsBias: Vec<f32>;
+};
+
+/** A norm's weight as the encoder multiplies by it: 1 + w. */
+function gemmaNorm(w: Weights, name: string): Tensor throws string {
+    let v = w.host(name).flat();
+    for (const i of range(0, v.length)) { v[i] = 1 + f64(v[i]); }
+    return T.placedOn(T.fromData([WIDTH], v), w.gpu);
+}
+/** T5Gemma's encoder in `folder` (model.safetensors, tokenizer.json) and the conditioner rows of the model's file
+ * `model`, its stack after `peer`. */
+export function load(folder: string, model: Weights, peer: Stack.Stack): Text throws string {
+    const stored = Safe.storedIn(`${folder}/model.safetensors`);
+    const w: Weights = { named: Safe.byName(stored), gpu: model.gpu };
+    const source = `${folder}/model.safetensors`;
+    const weights = peer.after("T5Gemma encoder", DEPTH + 1);
+    for (const i of range(0, DEPTH)) {
+        const p = `model.encoder.layers.${i}`;
+        weights.make(source, (): Vec<Tensor> throws string => {
+            let ts: Vec<Tensor> = [];
+            for (const n of ["q", "k", "v", "o"]) { ts.push(w.at(`${p}.self_attn.${n}_proj.weight`, true)); }
+            for (const n of ["gate", "up", "down"]) { ts.push(w.at(`${p}.mlp.${n}_proj.weight`, true)); }
+            for (const n of ["pre_self_attn", "post_self_attn", "pre_feedforward", "post_feedforward"]) {
+                ts.push(gemmaNorm(w, `${p}.${n}_layernorm.weight`));
+            }
+            return ts;
+        });
+    }
+    weights.add([gemmaNorm(w, "model.encoder.norm.weight")]);
+    const text = string(sys.readFile(`${folder}/tokenizer.json`));
+    const c = "conditioner.conditioners.";
+    return {
+        gpu: model.gpu, weights, embed: Safe.found(w.named, "model.encoder.embed_tokens.weight"), tokenizer: Tok.parse(text),
+        inverse: Dit.inverseFrequencies(10000.0, [HEAD])[0], padding: model.host(`${c}prompt.padding_embedding`).flat(),
+        secondsWeight: model.host(`${c}seconds_total.embedder.embedding.1.weight`).flat(),
+        secondsBias: model.host(`${c}seconds_total.embedder.embedding.1.bias`).flat()
+    };
+}
+
+function norm(x: Tensor, w: Tensor): Tensor { return Rows.rmsNorm(x, w, EPS)[0]; }
+
+/** The encoder's rows of the prompt's tokens ([n, 768] F32, on the host). */
+export function Text.encoded(self: Text, ids: Vec<i64>): Vec<f32> throws string {
+    const n = ids.length; const g = self.gpu;
+    // The embedding times sqrt(768) as the BF16 encoder rounds it.
+    const scale = Math.roundBf16(Math.sqrt(f64(WIDTH)));
+    let rows = self.embed.readRows(ids);
+    for (const i of range(0, rows.length)) { rows[i] = f64(rows[i]) * scale; }
+    let x = T.fromData([n, WIDTH], rows).on(g);
+    const some: Option<Gpu> = g;
+    const rope = Block.rotary(n, self.inverse, x, true);
+    let pass = self.weights.pass();
+    try {
+        for (const i of range(0, DEPTH)) {
+            const l = pass.at(i);
+            const h = norm(x, l[7]).cast(T.BF16);
+            const turn = (y: Tensor): Tensor =>
+                Attention.rotated(y.reshape([n * HEADS, HEAD]), rope[0], rope[1], HEAD / 2, false, HEADS).reshape([n, WIDTH]);
+            // One kernel for any prompt's length: q, k and v packed in rows (attendedRows).
+            const qkv = T.concat([turn(T.lazyLinear(h, l[0]).eval()), turn(T.lazyLinear(h, l[1]).eval()), T.lazyLinear(h, l[2]).eval()], 1, T.BF16);
+            const z = Attention.attendedRows(qkv, HEADS, HEAD, false, 0);
+            x = L.lazy(norm(T.lazyLinear(z, l[3]).eval(), l[8])).add(L.lazy(x)).eval();
+            const f = norm(x, l[9]).cast(T.BF16);
+            const m = T.lazyLinear(f, l[4]).gelu().mul(T.lazyLinear(f, l[5])).evalIn(T.BF16);
+            x = L.lazy(norm(T.lazyLinear(m, l[6]).eval(), l[10])).add(L.lazy(x)).eval();
+        }
+        return norm(x, pass.at(DEPTH)[0]).flat();
+    } finally { pass.end(); }
+}
+
+/** The cross-attention tokens of `prompt` and `seconds` ([257, 768]: the prompt's 256 rows, then the seconds') and
+ * the seconds' row ([1, 768]), on the host. `negative`: a negative prompt's, its padding rows zero (CFG's mask). */
+export function Text.condition(self: Text, prompt: string, seconds: f64, negative: bool): Vec<Tensor> throws string {
+    let ids = self.tokenizer.encode(prompt, TOKENS).ids;
+    if (ids.length > TOKENS) { ids = ids.slice(0, TOKENS); }
+    let rows: Vec<f32> = new Array((TOKENS + 1) * WIDTH).fill(0.0);
+    if (ids.length > 0) { const e = self.encoded(ids); for (const i of range(0, e.length)) { rows[i] = e[i]; } }
+    if (!negative) {
+        for (const r of range(ids.length, TOKENS)) { for (const j of range(0, WIDTH)) { rows[r * WIDTH + j] = self.padding[j]; } }
+    }
+    const s = self.secondsRow(seconds);
+    for (const j of range(0, WIDTH)) { rows[TOKENS * WIDTH + j] = s[j]; }
+    return [T.fromData([TOKENS + 1, WIDTH], rows), T.fromData([1, WIDTH], s)];
+}
+/** The seconds' row: ExpoFourierFeatures of seconds / 384 through the number embedder's linear. */
+function Text.secondsRow(self: Text, seconds: f64): Vec<f32> {
+    const f = fourier(Math.max(0.0, Math.min(MOST_SECONDS, seconds)) / MOST_SECONDS);
+    let out: Vec<f32> = new Array(WIDTH).fill(0.0);
+    for (const o of range(0, WIDTH)) {
+        let sum = f64(self.secondsBias[o]);
+        for (const i of range(0, 256)) { sum += f64(self.secondsWeight[o * 256 + i]) * f64(f[i]); }
+        out[o] = sum;
+    }
+    return out;
+}

@@ -1,0 +1,828 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A raw block device as a Disk: the store, its catalog pages and its Raft log keep their files on the device itself,
+// with no file system of the host under them (VokOS keeps /data so). The device file is any file that reads and writes
+// at offsets and syncs: a block device, or an image file in a test.
+//
+// The device: blocks of BLOCK bytes. Blocks 0 and 1 are two root slots; then the journal, JOURNAL blocks; then the
+// data blocks. A root names its generation, the first chunk of a snapshot of every name and file, and the sequence
+// number the journal starts with. A change appends records to the journal in batches (a sequence number and a CRC32C
+// each); replay applies the snapshot, then the batches in order, and stops at the first batch that is torn or stale.
+// A full journal is folded into a new snapshot, written to free blocks and published by a root of the next generation
+// in the slot of its parity; the other slot keeps the root before it. Boot takes the valid root of the highest
+// generation, so a torn root write boots the one before.
+//
+// A file's bytes stay in place: a write changes its blocks in memory, and a sync writes them where they are, or to new
+// blocks it maps by a record. A block that a change frees is used again only after the record of that change is on the
+// device, so a crash never shows a file another file's bytes. The bytes of one sync are not one atomic unit, as on any
+// disk: the layers above check theirs (Raft frames, page CRCs, SHA-256 chunks).
+//
+// Only a blank device (its first MiB zero) is formatted. Any other device without a valid root is refused.
+// One thread owns the device and its state: a Device holds only its channel, so it crosses threads.
+import { Stream, IoError, osError, READ, WRITE, CREATE, TRUNCATE, NOT_FOUND, IO_FAILURE, INVALID_ARGUMENT, NO_SPACE
+} from "vok/system";
+import {crc32c} from "vok/compress";
+import {writeU32LE, writeU64LE} from "vok/text";
+import * as Task from "vok/task";
+import {Disk, File, Entries, readParts} from "@vok/storage/disk";
+
+export const BLOCK: i64 = 4096;
+const ROOT_MAGIC = 0x3156444653465a47u; // "GZFSDV1" root
+const BATCH_MAGIC = 0x314e524a56445a47u; // "GZDVJRN1"
+const CHUNK_MAGIC = 0x31504e5356445a47u; // "GZDVSNP1"
+const ROOT_BYTES: i64 = 56; // magic, generation, journal sequence, snapshot head, journal blocks, device blocks, reserved
+const BATCH_HEADER: i64 = 32; // magic, sequence, payload bytes, CRC32C of the payload
+const CHUNK_HEADER: i64 = 32; // magic, next chunk block, payload bytes, CRC32C of the payload
+const CHUNK_BLOCKS: i64 = 16;
+const BLANK_BYTES: i64 = 1048576;
+// Dirty bytes held in memory before a write puts them on the device (still unpublished until a sync).
+const DIRTY_LIMIT: i64 = 67108864;
+const CALLS: i64 = 64;
+// Records.
+const BIND: i64 = 1; // path names the file id (a new file when the id is new); what it named loses that name
+const REMOVE: i64 = 2; // path names nothing
+const SIZE: i64 = 3; // the file id is this long; blocks past its end are no longer its
+const MAP: i64 = 4; // blocks of the file id from a file block are device blocks from a device block
+
+/** The disk on the device file at PATH, or the folder PREFIX of it. Its thread owns the device. */
+export type Device = { prefix: string; calls: Task.Channel<Call>; };
+type DeviceFile = { calls: Task.Channel<Call>; id: i64; };
+type DeviceCursor = { names: Task.Cell<Vec<string>>; };
+// One request to the device thread. KIND: the operation; the answer is CODE (< 0 an error) and VALUE, DATA or NAMES.
+type Call = {
+    kind: i64; path: string; to: string; id: i64; offset: i64; count: i64; data: bytes; reply: Task.Channel<Answer>;
+};
+type Answer = { code: i64; value: i64; data: bytes; names: Vec<string>; };
+const LIST: i64 = 1;
+const OPEN: i64 = 2;
+const READ_AT: i64 = 3;
+const WRITE_AT: i64 = 4;
+const TRUNCATE_TO: i64 = 5;
+const SYNC_FILE: i64 = 6;
+const SIZE_OF: i64 = 7;
+const CLOSE: i64 = 8;
+const BEGIN: i64 = 9;
+const PUBLISH: i64 = 10;
+const REMOVE_NAME: i64 = 11;
+const LINK_NAME: i64 = 12;
+const SYNC_ALL: i64 = 13; const STOP: i64 = 14;
+
+/** Opens (or formats, when it is blank) the device file at PATH. Throws when it holds anything else. */
+export function deviceDisk(path: string): Device throws string {
+    const calls = Task.crossing<Call>(CALLS); const ready = Task.crossing<string>(1);
+    const worker = Task.thread((): i64 => { return serveDevice(path, calls, ready); });
+    Task.spawn((): i64 => {
+        try { worker.join(); }
+        catch (fault) { console.error(`STORAGE_DEVICE_FAULT ${fault.code}: ${fault.message}`); }
+        Task.close(ready); Task.close(calls); return 0;
+    });
+    const result = Task.receive(ready);
+    if (result === undefined) { throw `device ${path}: its thread ended`; }
+    if (result !== "") { throw `device ${path}: ${result}`; }
+    return { prefix: "", calls };
+}
+/** The folder NAME of DEVICE as a disk of its own. */
+export function Device.folder(self: Device, name: string): Device {
+    return { prefix: `${self.prefix}${name}/`, calls: self.calls };
+}
+/** Ends the device thread once the calls before this one are answered. */
+export function Device.dispose(self: Device): void { ask(self.calls, STOP, "", "", 0, 0, 0, b""); }
+
+function ask(
+    calls: Task.Channel<Call>, kind: i64, path: string, to: string, id: i64, offset: i64, count: i64, data: bytes
+): Answer {
+    const reply = Task.crossing<Answer>(1);
+    if (!Task.send(calls, { kind, path, to, id, offset, count, data, reply })) {
+        return { code: IO_FAILURE, value: 0, data: b"", names: [] };
+    }
+    return Task.receive(reply) ?? { code: IO_FAILURE, value: 0, data: b"", names: [] };
+}
+function answered(answer: Answer): i64 throws IoError {
+    if (answer.code < 0) { throw osError(answer.code); }
+    return answer.value;
+}
+function named(path: string): bool {
+    if (path.byteLength < 1 || path.byteLength > 4096 || path.startsWith("/") || path.endsWith("/")) { return false; }
+    for (const part of path.split("/")) { if (part === "" || part === "." || part === "..") { return false; } }
+    return true;
+}
+function Device.path(self: Device, path: string): string throws IoError {
+    if (!named(path)) { throw osError(INVALID_ARGUMENT); }
+    return self.prefix + path;
+}
+
+export function Device.list(self: Device, path: string): Vec<string> throws IoError {
+    const folder = path === "" || path === "." ? self.prefix : `${self.path(path)}/`;
+    const answer = ask(self.calls, LIST, folder, "", 0, 0, 0, b""); answered(answer);
+    return answer.names;
+}
+export function Device.entries(self: Device, path: string): Entries throws IoError {
+    const cursor: DeviceCursor = { names: Task.cell<Vec<string>>(self.list(path)) };
+    return cursor;
+}
+export function DeviceCursor.read(self: DeviceCursor, limit: i64): Vec<string> throws IoError {
+    const names = self.names.load(); const n = limit < names.length ? limit : names.length;
+    self.names.store(names.slice(n, names.length)); return names.slice(0, n);
+}
+export function DeviceCursor.dispose(self: DeviceCursor): bool { return true; }
+export function Device.open(self: Device, path: string, mode: i64): File throws IoError {
+    const id = answered(ask(self.calls, OPEN, self.path(path), "", 0, mode, 0, b""));
+    const file: DeviceFile = { calls: self.calls, id: id };
+    return file;
+}
+export function Device.readFile(self: Device, path: string): bytes throws IoError {
+    const id = answered(ask(self.calls, OPEN, self.path(path), "", 0, READ, 0, b""));
+    const answer = ask(self.calls, READ_AT, "", "", id, 0, 9223372036854775807, b"");
+    ask(self.calls, CLOSE, "", "", id, 0, 0, b"");
+    answered(answer); return answer.data;
+}
+export function Device.replaceFile(self: Device, path: string, data: bytes): i64 throws IoError {
+    const target = self.path(path);
+    const id = answered(ask(self.calls, BEGIN, "", "", 0, 0, 0, b""));
+    let published = false;
+    try {
+        answered(ask(self.calls, WRITE_AT, "", "", id, 0, 0, data));
+        answered(ask(self.calls, PUBLISH, target, "", id, 0, 0, b""));
+        published = true;
+        return data.length;
+    } finally {
+        if (!published) { ask(self.calls, CLOSE, "", "", id, 0, 0, b""); }
+    }
+}
+export function Device.replaceRange(
+    self: Device, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    if (start < 0 || length < 0 || windowBytes < 1 || windowBytes > 1048576) { throw osError(INVALID_ARGUMENT); }
+    const target = self.path(path);
+    // The source may be a file of this device: its reads are calls of their own, never made from the device thread.
+    const id = answered(ask(self.calls, BEGIN, "", "", 0, 0, 0, b""));
+    let published = false;
+    try {
+        let done: i64 = 0;
+        while (done < length) {
+            const n = length - done < windowBytes ? length - done : windowBytes;
+            const data = source.readExact(start + done, n);
+            answered(ask(self.calls, WRITE_AT, "", "", id, done, 0, data));
+            done += n;
+        }
+        answered(ask(self.calls, PUBLISH, target, "", id, 0, 0, b""));
+        published = true;
+        return length;
+    } finally {
+        if (!published) { ask(self.calls, CLOSE, "", "", id, 0, 0, b""); }
+    }
+}
+export function Device.remove(self: Device, path: string): bool throws IoError {
+    return (answered(ask(self.calls, REMOVE_NAME, self.path(path), "", 0, 0, 0, b""))) === 1;
+}
+export function Device.link(self: Device, from: string, to: string): bool throws IoError {
+    answered(ask(self.calls, LINK_NAME, self.path(from), self.path(to), 0, 0, 0, b""));
+    return true;
+}
+export function Device.sync(self: Device): bool throws IoError {
+    answered(ask(self.calls, SYNC_ALL, "", "", 0, 0, 0, b"")); return true;
+}
+
+export function DeviceFile.readAt(self: DeviceFile, offset: i64, count: i64): bytes throws IoError {
+    if (offset < 0 || count < 0) { throw osError(INVALID_ARGUMENT); }
+    const answer = ask(self.calls, READ_AT, "", "", self.id, offset, count, b""); answered(answer);
+    return answer.data;
+}
+export function DeviceFile.readMany(self: DeviceFile, parts: Vec<i64>): bytes throws IoError {
+    return readParts(self, parts);
+}
+export function DeviceFile.writeAt(self: DeviceFile, offset: i64, data: bytes): i64 throws IoError {
+    if (offset < 0) { throw osError(INVALID_ARGUMENT); }
+    answered(ask(self.calls, WRITE_AT, "", "", self.id, offset, 0, data)); return data.length;
+}
+export function DeviceFile.truncate(self: DeviceFile, length: i64): i64 throws IoError {
+    if (length < 0) { throw osError(INVALID_ARGUMENT); }
+    answered(ask(self.calls, TRUNCATE_TO, "", "", self.id, length, 0, b"")); return length;
+}
+export function DeviceFile.sync(self: DeviceFile): bool throws IoError {
+    answered(ask(self.calls, SYNC_FILE, "", "", self.id, 0, 0, b"")); return true;
+}
+export function DeviceFile.size(self: DeviceFile): i64 throws IoError {
+    return answered(ask(self.calls, SIZE_OF, "", "", self.id, 0, 0, b""));
+}
+export function DeviceFile.dispose(self: DeviceFile): bool {
+    return ask(self.calls, CLOSE, "", "", self.id, 0, 0, b"").code >= 0;
+}
+export function DeviceFile.last(self: DeviceFile): bool { return true; }
+
+// The device thread.
+
+/** RUNS: triples of a first file block, its device block and a count, in file order. DIRTY: changed blocks not yet
+ * on the device, by file block. SYNCED: the size the journal holds. */
+type Node = {
+    size: i64; synced: i64; links: i64; opens: i64; runs: Vec<i64>; dirty: Map<i64, bytes>; changed: bool;
+};
+type State = {
+    device: Stream;
+    blocks: i64;
+    journalBlocks: i64;
+    generation: i64;
+    names: Map<string, i64>;
+    nodes: Map<i64, Node>;
+    next: i64;
+    // One bit a block: set while it is in use, reserved, or freed by a change not yet on the device.
+    used: Vec<u64>;
+    freed: Vec<i64>;
+    cursor: i64;
+    dirtyBytes: i64;
+    staged: bytes;
+    journalAt: i64;
+    sequence: i64;
+    snapshot: Vec<i64>;
+    error: i64;
+};
+
+function serveDevice(path: string, calls: Task.Channel<Call>, ready: Task.Channel<string>): i64 {
+    let mounted: Option<State> = undefined;
+    try { mounted = mount(path); } catch (reason) { Task.send(ready, reason); return 1; }
+    let state = mounted!;
+    Task.send(ready, "");
+    while (true) {
+        const received = Task.receive(calls); if (received === undefined) { break; }
+        const call = received;
+        if (call.kind === STOP) {
+            Task.send(call.reply, { code: 0, value: 0, data: b"", names: [] });
+            break;
+        }
+        Task.send(call.reply, handle(state, call));
+    }
+    state.device.dispose(); return 0;
+}
+function handle(state: mut State, call: Call): Answer {
+    if (state.error < 0 && call.kind !== CLOSE && call.kind !== SIZE_OF) {
+        return { code: state.error, value: 0, data: b"", names: [] };
+    }
+    try {
+        const answer = operate(state, call);
+        return answer;
+    } catch (error) {
+        if (error.code === IO_FAILURE) { state.error = IO_FAILURE; }
+        return { code: error.code, value: 0, data: b"", names: [] };
+    }
+}
+function value(n: i64): Answer { return { code: 0, value: n, data: b"", names: [] }; }
+function operate(state: mut State, call: Call): Answer throws IoError {
+    if (call.kind === LIST) { return { code: 0, value: 0, data: b"", names: listed(state, call.path) }; }
+    if (call.kind === OPEN) { return value(opened(state, call.path, call.offset)); }
+    if (call.kind === READ_AT) {
+        const node = known(state, call.id);
+        return { code: 0, value: 0, data: readNode(state, node, call.offset, call.count), names: [] };
+    }
+    if (call.kind === WRITE_AT) {
+        writeNode(state, call.id, call.offset, call.data);
+        return value(call.data.length);
+    }
+    if (call.kind === TRUNCATE_TO) { truncateNode(state, call.id, call.offset); return value(0); }
+    if (call.kind === SYNC_FILE) { flushNode(state, call.id); commit(state); return value(0); }
+    if (call.kind === SIZE_OF) { return value((known(state, call.id)).size); }
+    if (call.kind === CLOSE) {
+        let node = known(state, call.id); node.opens -= 1; state.nodes.set(call.id, node); release(state, call.id);
+        return value(0);
+    }
+    if (call.kind === BEGIN) { return value(made(state, 1)); }
+    if (call.kind === PUBLISH) {
+        // Write all data blocks to the device first so a write failure leaves the existing path untouched.
+        writeBack(state, call.id);
+        const hadPrev = state.names.get(call.path) ?? 0;
+        const prevNode = hadPrev !== 0 ? state.nodes.get(hadPrev) : undefined;
+        const stagedBefore = state.staged.length;
+        const freedBefore = state.freed.length;
+        const dirtyBefore = state.dirtyBytes;
+        const syncedBefore = known(state, call.id).synced;
+        try {
+            bind(state, call.path, call.id);
+            flushNode(state, call.id);
+            commit(state);
+        } catch (error) {
+            state.staged = state.staged.slice(0, stagedBefore);
+            state.freed = state.freed.slice(0, freedBefore);
+            state.dirtyBytes = dirtyBefore;
+            let cur = state.nodes.get(call.id);
+            if (cur !== undefined) {
+                let updated = cur;
+                if (hadPrev !== call.id && updated.links > 0) { updated.links -= 1; }
+                updated.synced = syncedBefore;
+                state.nodes.set(call.id, updated);
+            }
+            if (hadPrev !== 0 && prevNode !== undefined) {
+                state.names.set(call.path, hadPrev);
+                state.nodes.set(hadPrev, prevNode);
+            } else {
+                state.names.delete(call.path);
+            }
+            throw error;
+        }
+        let node = known(state, call.id); node.opens -= 1; state.nodes.set(call.id, node);
+        return value(0);
+    }
+    if (call.kind === REMOVE_NAME) {
+        if (state.names.get(call.path) === undefined) { throw osError(NOT_FOUND); }
+        unbind(state, call.path); stage(state, record(REMOVE, call.path, [])); return value(1);
+    }
+    if (call.kind === LINK_NAME) {
+        const id = state.names.get(call.path); if (id === undefined) { throw osError(NOT_FOUND); }
+        if (state.names.get(call.to) !== undefined) { throw osError(-17); }
+        bind(state, call.to, id); return value(0);
+    }
+    if (call.kind === SYNC_ALL) { commit(state); return value(0); }
+    throw osError(INVALID_ARGUMENT);
+}
+function known(state: State, id: i64): Node throws IoError {
+    const node = state.nodes.get(id); if (node === undefined) { throw osError(INVALID_ARGUMENT); }
+    return node;
+}
+/** A new file with OPENS holders and no name. */
+function made(state: mut State, opens: i64): i64 {
+    const id = state.next; state.next += 1;
+    state.nodes.set(id, Node(0, 0, 0, opens, [], new Map<i64, bytes>(), false)); return id;
+}
+function listed(state: State, folder: string): Vec<string> {
+    let out: Vec<string> = []; let seen = new Map<string, bool>();
+    for (const name of state.names.keys()) {
+        if (!name.startsWith(folder)) { continue; }
+        const rest = name.byteSlice(folder.byteLength, name.byteLength); const slash = rest.byteIndexOf("/");
+        const first = slash < 0 ? rest : rest.byteSlice(0, slash);
+        if (seen.get(first) === undefined) { seen.set(first, true); out.push(first); }
+    }
+    out.sort((a, b) => { return a < b; }); return out;
+}
+function opened(state: mut State, path: string, mode: i64): i64 throws IoError {
+    let id = state.names.get(path) ?? 0;
+    if (id === 0) {
+        if ((mode & CREATE) === 0) { throw osError(NOT_FOUND); }
+        id = made(state, 0); bind(state, path, id);
+    }
+    let node = known(state, id); node.opens += 1; state.nodes.set(id, node);
+    if ((mode & TRUNCATE) !== 0 && (mode & WRITE) !== 0) { truncateNode(state, id, 0); }
+    return id;
+}
+/** PATH names ID from now on; what it named loses the name. */
+function bind(state: mut State, path: string, id: i64): void throws IoError {
+    const old = state.names.get(path) ?? 0; if (old === id) { return; }
+    if (old !== 0) { unbind(state, path); }
+    state.names.set(path, id);
+    let node = known(state, id); node.links += 1; state.nodes.set(id, node);
+    stage(state, record(BIND, path, [id]));
+}
+function unbind(state: mut State, path: string): void {
+    const id = state.names.get(path) ?? 0; if (id === 0) { return; }
+    state.names.delete(path);
+    let node = state.nodes.get(id)!; node.links -= 1; state.nodes.set(id, node); release(state, id);
+}
+/** A file with no name and no holder goes: its blocks are free once the record that unnamed it is on the device. */
+function release(state: mut State, id: i64): void {
+    const node = state.nodes.get(id) ?? Node(0, 0, 1, 1, [], new Map<i64, bytes>(), false);
+    if (node.links > 0 || node.opens > 0) { return; }
+    let i: i64 = 0;
+    while (i < node.runs.length) { state.freed.push(node.runs[i + 1]); state.freed.push(node.runs[i + 2]); i += 3; }
+    state.dirtyBytes -= node.dirty.size() * BLOCK; state.nodes.delete(id);
+}
+
+// Bytes.
+
+/** The device block of file block FILE of NODE, or 0. */
+function mapped(node: Node, file: i64): i64 {
+    let i: i64 = 0;
+    while (i < node.runs.length) {
+        const first = node.runs[i];
+        if (file >= first && file < first + node.runs[i + 2]) { return node.runs[i + 1] + file - first; }
+        i += 3;
+    }
+    return 0;
+}
+function block(state: mut State, node: Node, file: i64): bytes throws IoError {
+    const held = node.dirty.get(file); if (held !== undefined) { return held; }
+    const at = mapped(node, file); if (at === 0) { return new Array(BLOCK).fill(0u); }
+    return deviceRead(state, at * BLOCK, BLOCK);
+}
+function deviceRead(state: mut State, offset: i64, count: i64): bytes throws IoError {
+    let data: bytes;
+    try { data = state.device.readAt(offset, count); }
+    catch (error) {
+        console.error(`storage device read failed offset=${offset} bytes=${count} errno=${error.reason()}`);
+        throw error;
+    }
+    if (data.length !== count) {
+        console.error(`storage device short read offset=${offset} expected=${count} received=${data.length}`);
+        throw osError(IO_FAILURE);
+    }
+    return data;
+}
+function readNode(state: mut State, node: Node, offset: i64, count: i64): bytes throws IoError {
+    if (offset >= node.size) { return b""; }
+    const end = count > node.size - offset ? node.size : offset + count;
+    let out = b""; let at = offset;
+    while (at < end) {
+        const file = at / BLOCK; const within = at % BLOCK;
+        // A run of mapped clean blocks is one device read.
+        let n = BLOCK - within; if (n > end - at) { n = end - at; }
+        if (node.dirty.get(file) === undefined && mapped(node, file) !== 0) {
+            const device = mapped(node, file); let blocks: i64 = 1;
+            while ((file + blocks) * BLOCK < end && node.dirty.get(file + blocks) === undefined
+                && mapped(node, file + blocks) === device + blocks && blocks < 256) { blocks += 1; }
+            let last = (file + blocks) * BLOCK; if (last > end) { last = end; }
+            out += deviceRead(state, device * BLOCK + within, last - at); at = last; continue;
+        }
+        const data = block(state, node, file); out += data.slice(within, within + n); at += n;
+    }
+    return out;
+}
+function writeNode(state: mut State, id: i64, offset: i64, data: bytes): void throws IoError {
+    let node = known(state, id); let done: i64 = 0;
+    while (done < data.length) {
+        const at = offset + done; const file = at / BLOCK; const within = at % BLOCK;
+        let n = BLOCK - within; if (n > data.length - done) { n = data.length - done; }
+        // A whole block needs no read of what it replaces.
+        let current = n === BLOCK ? data.slice(done, done + BLOCK) : block(state, node, file);
+        if (n !== BLOCK) {
+            current = current.slice(0, within) + data.slice(done, done + n) + current.slice(within + n, BLOCK);
+        }
+        if (node.dirty.get(file) === undefined) { state.dirtyBytes += BLOCK; }
+        node.dirty.set(file, current); done += n;
+    }
+    if (offset + data.length > node.size) { node.size = offset + data.length; }
+    node.changed = true; state.nodes.set(id, node);
+    if (state.dirtyBytes > DIRTY_LIMIT) { writeBack(state, id); }
+}
+function truncateNode(state: mut State, id: i64, length: i64): void throws IoError {
+    let node = known(state, id);
+    if (length < node.size) {
+        const keep = (length + BLOCK - 1) / BLOCK;
+        for (const file of node.dirty.keys()) {
+            if (file >= keep) { node.dirty.delete(file); state.dirtyBytes -= BLOCK; }
+        }
+        node.runs = cutRuns(state, node.runs, keep);
+        if (length % BLOCK !== 0) {
+            const file = length / BLOCK; let data = block(state, node, file);
+            data = data.slice(0, length % BLOCK) + new Array(BLOCK - length % BLOCK).fill(0u);
+            if (node.dirty.get(file) === undefined) { state.dirtyBytes += BLOCK; }
+            node.dirty.set(file, data);
+            // Flush the zeroed partial tail block to the device before staging SIZE so a commit/crash never exposes stale tail bytes.
+            state.nodes.set(id, node);
+            writeBack(state, id);
+            node = known(state, id);
+        }
+        // The freed blocks may serve another file only after this record is on the device.
+        node.synced = length; stage(state, record(SIZE, "", [id, length]));
+    }
+    node.size = length; node.changed = true; state.nodes.set(id, node);
+}
+/** RUNS without the blocks from file block KEEP on; the blocks cut off are freed. */
+function cutRuns(state: mut State, runs: Vec<i64>, keep: i64): Vec<i64> {
+    let out: Vec<i64> = []; let i: i64 = 0;
+    while (i < runs.length) {
+        const first = runs[i]; const device = runs[i + 1]; const count = runs[i + 2]; i += 3;
+        if (first + count <= keep) { out.push(first); out.push(device); out.push(count); continue; }
+        const kept = first >= keep ? 0 : keep - first;
+        if (kept > 0) { out.push(first); out.push(device); out.push(kept); }
+        state.freed.push(device + kept); state.freed.push(count - kept);
+    }
+    return out;
+}
+/** Put the changed blocks of ID on the device: in place where they have blocks, else in new blocks mapped by records. */
+function writeBack(state: mut State, id: i64): void throws IoError {
+    let node = known(state, id); let files = node.dirty.keys(); files.sort((a, b) => { return a < b; });
+    let i: i64 = 0;
+    while (i < files.length) {
+        const file = files[i]; let at = mapped(node, file);
+        if (at === 0) {
+            // Consecutive unmapped dirty blocks take one run of new blocks.
+            let count: i64 = 1;
+            while (i + count < files.length && files[i + count] === file + count && mapped(node, file + count) === 0) {
+                count += 1;
+            }
+            at = allocate(state, count);
+            node.runs.push(file); node.runs.push(at); node.runs.push(count);
+            stage(state, record(MAP, "", [id, file, at, count]));
+        }
+        // One device write for each run of blocks that are consecutive on the device as well.
+        let data = node.dirty.get(file)!; let n: i64 = 1;
+        while (i + n < files.length && files[i + n] === file + n && mapped(node, file + n) === at + n && n < 256) {
+            data += node.dirty.get(file + n)!; n += 1;
+        }
+        deviceWrite(state, at * BLOCK, data);
+        for (const k of range(0, n)) { node.dirty.delete(file + k); }
+        state.dirtyBytes -= n * BLOCK; i += n;
+    }
+    state.nodes.set(id, node);
+}
+function deviceWrite(state: mut State, offset: i64, data: bytes): void throws IoError {
+    let n: i64 = 0;
+    try { n = state.device.writeAt(offset, data); } catch (error) {
+        console.error(`storage device write failed offset=${offset} bytes=${data.length} errno=${error.reason()}`);
+        throw osError(IO_FAILURE);
+    }
+    if (n !== data.length) {
+        console.error(`storage device short write offset=${offset} expected=${data.length} received=${n}`);
+        throw osError(IO_FAILURE);
+    }
+}
+/** The blocks and the size of ID, staged for the next commit. A file with no name stages nothing: replay would make it
+ * again. */
+function flushNode(state: mut State, id: i64): void throws IoError {
+    writeBack(state, id);
+    let node = known(state, id);
+    if (node.links > 0 && node.size !== node.synced) {
+        stage(state, record(SIZE, "", [id, node.size])); node.synced = node.size;
+    }
+    node.changed = false; state.nodes.set(id, node);
+}
+
+// Space.
+
+function isUsed(state: State, at: i64): bool { return (state.used[at / 64] & (1u << u64(at % 64))) !== 0u; }
+function mark(state: mut State, at: i64, count: i64, used: bool): void {
+    for (const b of range(at, at + count)) {
+        const bit = 1u << u64(b % 64);
+        if (used) {
+            state.used[b / 64] = state.used[b / 64] | bit;
+        } else {
+            state.used[b / 64] = state.used[b / 64] & ~bit;
+        }
+    }
+}
+/** COUNT free blocks in a row, from the cursor on. */
+function allocate(state: mut State, count: i64): i64 throws IoError {
+    const first = 2 + state.journalBlocks; let start = state.cursor < first ? first : state.cursor; let length: i64 = 0;
+    let at = start; let wrapped = false;
+    while (true) {
+        if (at >= state.blocks) {
+            if (wrapped) { throw osError(NO_SPACE); }
+            wrapped = true; at = first; length = 0; continue;
+        }
+        if (wrapped && at >= start && length === 0) { throw osError(NO_SPACE); }
+        if (isUsed(state, at)) { length = 0; at += 1; continue; }
+        length += 1; at += 1;
+        if (length === count) { mark(state, at - count, count, true); state.cursor = at; return at - count; }
+    }
+}
+
+// The journal.
+
+function record(kind: i64, path: string, words: Vec<i64>): bytes {
+    let out = b""; out.push(u64(kind)); writeU32LE(out, u64(words.length));
+    for (const word of words) { writeU64LE(out, u64(word)); }
+    const name = utf8(path); writeU32LE(out, u64(name.length)); return out + name;
+}
+function stage(state: mut State, data: bytes): void { state.staged += data; }
+/** Apply the records of DATA to the names and files. False when DATA is malformed. */
+function applyRecords(state: mut State, data: bytes): bool {
+    let at: i64 = 0;
+    while (at < data.length) {
+        if (at + 5 > data.length) { return false; }
+        const kind = i64(data[at]); const count = i64(data.readU32LE(at + 1)); at += 5;
+        if (count < 0 || count > 4 || at + count * 8 + 4 > data.length) { return false; }
+        let words: Vec<i64> = []; for (const k of range(0, count)) { words.push(i64(data.readU64LE(at + k * 8))); }
+        at += count * 8; const length = i64(data.readU32LE(at)); at += 4;
+        if (length < 0 || at + length > data.length) { return false; }
+        const path = string(data.slice(at, at + length)); at += length;
+        if (!replayed(state, kind, path, words)) { return false; }
+    }
+    return true;
+}
+function replayed(state: mut State, kind: i64, path: string, words: Vec<i64>): bool {
+    for (const word of words) { if (word < 0) { return false; } }
+    if (kind === BIND && words.length === 1) {
+        const id = words[0]; if (id >= state.next) { state.next = id + 1; }
+        if (state.nodes.get(id) === undefined) {
+            state.nodes.set(id, Node(0, 0, 0, 0, [], new Map<i64, bytes>(), false));
+        }
+        const old = state.names.get(path) ?? 0;
+        if (old !== id) {
+            if (old !== 0) { forget(state, path); }
+            state.names.set(path, id); let node = state.nodes.get(id)!; node.links += 1; state.nodes.set(id, node);
+        }
+        return true;
+    }
+    if (kind === REMOVE && words.length === 0) { forget(state, path); return true; }
+    if (words.length === 0) { return false; }
+    // A file's blocks may be on the device before its name is (a write under pressure, a publish): the file is made
+    // here, and replay drops it at its end when no name followed.
+    const id = words[0]; if (id >= state.next) { state.next = id + 1; }
+    let changed = state.nodes.get(id) ?? Node(0, 0, 0, 0, [], new Map<i64, bytes>(), false);
+    if (kind === SIZE && words.length === 2) {
+        changed.runs = trimmed(changed.runs, (words[1] + BLOCK - 1) / BLOCK); changed.size = words[1];
+        changed.synced = words[1];
+    } else if (kind === MAP && words.length === 4) {
+        if (words[2] < 2 + state.journalBlocks || words[3] < 1 || words[2] + words[3] > state.blocks) { return false; }
+        changed.runs = trimmedRange(changed.runs, words[1], words[1] + words[3]);
+        changed.runs.push(words[1]); changed.runs.push(words[2]); changed.runs.push(words[3]);
+    } else { return false; }
+    state.nodes.set(words[0], changed); return true;
+}
+/** During replay: PATH names nothing; a file left with no name goes at once (no one holds it). */
+function forget(state: mut State, path: string): void {
+    const id = state.names.get(path) ?? 0; if (id === 0) { return; }
+    state.names.delete(path); let node = state.nodes.get(id)!; node.links -= 1;
+    if (node.links <= 0) { state.nodes.delete(id); } else { state.nodes.set(id, node); }
+}
+function trimmed(runs: Vec<i64>, keep: i64): Vec<i64> { return trimmedRange(runs, keep, 9223372036854775807); }
+/** RUNS without file blocks FROM..TO. */
+function trimmedRange(runs: Vec<i64>, from: i64, to: i64): Vec<i64> {
+    let out: Vec<i64> = []; let i: i64 = 0;
+    while (i < runs.length) {
+        const first = runs[i]; const device = runs[i + 1]; const end = first + runs[i + 2]; i += 3;
+        if (end <= from || first >= to) { out.push(first); out.push(device); out.push(end - first); continue; }
+        if (first < from) { out.push(first); out.push(device); out.push(from - first); }
+        if (end > to) { out.push(to); out.push(device + to - first); out.push(end - to); }
+    }
+    return out;
+}
+function header(magic: u64, a: i64, b: i64, payload: bytes): bytes {
+    let out = b""; writeU64LE(out, magic); writeU64LE(out, u64(a)); writeU64LE(out, u64(b));
+    writeU64LE(out, crc32c(payload)); return out;
+}
+function padded(data: bytes): bytes {
+    const rest = (BLOCK - data.length % BLOCK) % BLOCK; return rest === 0 ? data : data + new Array(rest).fill(0u);
+}
+/** The staged records in the journal, then a device sync; a full journal folds into a new snapshot. Blocks freed
+ * before the commit are free once it returns. */
+function commit(state: mut State): void throws IoError {
+    const freed = state.freed; state.freed = [];
+    try {
+        if (state.staged.length > 0) {
+            const batch = padded(header(BATCH_MAGIC, state.sequence, state.staged.length, state.staged) + state.staged);
+            if (state.journalAt + batch.length > state.journalBlocks * BLOCK) { checkpoint(state); }
+            else {
+                deviceWrite(state, 2 * BLOCK + state.journalAt, batch);
+                state.journalAt += batch.length; state.sequence += 1; state.staged = b"";
+            }
+        }
+        deviceSync(state);
+    } catch (error) {
+        for (const item of freed) { state.freed.push(item); }
+        throw error;
+    }
+    let i: i64 = 0; while (i < freed.length) { mark(state, freed[i], freed[i + 1], false); i += 2; }
+}
+function deviceSync(state: mut State): void throws IoError {
+    let done = false;
+    try { done = state.device.sync(); } catch (error) {
+        console.error(`storage device sync failed errno=${error.reason()}`);
+        throw osError(IO_FAILURE);
+    }
+    if (!done) { throw osError(IO_FAILURE); }
+}
+/** Every name and file as records in new chunks, synced; then the root of the next generation, synced. The journal
+ * starts again after it, and the old chunks are free. */
+function checkpoint(state: mut State): void throws IoError {
+    let all = b"";
+    for (const path of state.names.keys()) { all += record(BIND, path, [state.names.get(path)!]); }
+    for (const id of state.nodes.keys()) {
+        const node = state.nodes.get(id)!; if (node.links === 0) { continue; }
+        all += record(SIZE, "", [id, node.synced]);
+        let i: i64 = 0;
+        while (i < node.runs.length) {
+            // Preserve all allocated runs (including runs >= node.synced from writeBack) so checkpoint never drops staged MAP records.
+            all += record(MAP, "", [id, node.runs[i], node.runs[i + 1], node.runs[i + 2]]);
+            i += 3;
+        }
+    }
+    const room = CHUNK_BLOCKS * BLOCK - CHUNK_HEADER; let chunks: Vec<i64> = []; let at: i64 = 0;
+    try {
+        while (at < all.length || chunks.length === 0) { chunks.push(allocate(state, CHUNK_BLOCKS)); at += room; }
+        at = 0;
+        for (const k of range(0, chunks.length)) {
+            const end = at + room < all.length ? at + room : all.length; const part = all.slice(at, end);
+            const next = k + 1 < chunks.length ? chunks[k + 1] : 0;
+            deviceWrite(state, chunks[k] * BLOCK, padded(header(CHUNK_MAGIC, next, part.length, part) + part));
+            at = end;
+        }
+        deviceSync(state);
+    } catch (error) {
+        for (const chunk of chunks) { mark(state, chunk, CHUNK_BLOCKS, false); }
+        throw error;
+    }
+    state.generation += 1;
+    deviceWrite(state, (state.generation % 2) * BLOCK, root(state, chunks[0]));
+    deviceSync(state);
+    for (const chunk of state.snapshot) { state.freed.push(chunk); state.freed.push(CHUNK_BLOCKS); }
+    state.snapshot = chunks; state.journalAt = 0; state.staged = b"";
+}
+function root(state: State, head: i64): bytes {
+    let out = b"";
+    for (const word of [ROOT_MAGIC, u64(state.generation), u64(state.sequence), u64(head), u64(state.journalBlocks),
+        u64(state.blocks), 0u]) { writeU64LE(out, word); }
+    writeU64LE(out, crc32c(out)); return padded(out);
+}
+
+// Mount.
+
+function mount(path: string): State throws string {
+    // The device thread opens the file itself: a Dir belongs to the thread that opened it.
+    const slash = path.lastIndexOf("/"); if (slash < 0) { throw "the device path is not absolute"; }
+    // A directory that cannot be read reports NOT_FOUND, as a file that cannot be opened reports its own error.
+    let opened: Option<Stream> = undefined;
+    let missing: IoError = osError(NOT_FOUND);
+    try {
+        const folder = sys.directory(slash === 0 ? "/" : path.substring(0, slash));
+        try {
+            opened = folder.open(path.substring(slash + 1, path.length), READ | WRITE);
+        } catch (error) { missing = error; } finally { folder.dispose(); }
+    } catch { /* the folder does not open: thrown below */ }
+    if (opened === undefined) { throw missing.message(); }
+    const device: Stream = opened;
+    let bytes: i64 = 0;
+    try { bytes = device.info().size; } catch {}
+    const blocks = bytes / BLOCK;
+    if (blocks < 2 + 256 + CHUNK_BLOCKS * 4) { device.dispose(); throw "too small"; }
+    let state = State(
+        device, blocks, 0, 0, new Map<string, i64>(), new Map<i64, Node>(), 1, filled64((blocks + 63) / 64), [], 0, 0,
+        b"", 0, 1, [], 0
+    );
+    let head = b"";
+    try {
+        const data = device.readAt(0, bytes < BLANK_BYTES ? bytes : BLANK_BYTES);
+        head = data;
+    } catch {
+        device.dispose();
+        throw "unreadable";
+    }
+    let newest: i64 = -1; let newestGeneration = 0u;
+    for (const slot of [0, 1]) {
+        const at = slot * BLOCK;
+        if (head.length < at + ROOT_BYTES + 8 || head.readU64LE(at) !== ROOT_MAGIC) { continue; }
+        if (crc32c(head.slice(at, at + ROOT_BYTES)) !== head.readU64LE(at + ROOT_BYTES)) { continue; }
+        const journal = i64(head.readU64LE(at + 32));
+        if (i64(head.readU64LE(at + 40)) !== blocks || journal < 1 || 2 + journal >= blocks) { continue; }
+        if (newest < 0 || head.readU64LE(at + 8) > newestGeneration) {
+            newest = slot;
+            newestGeneration = head.readU64LE(at + 8);
+        }
+    }
+    if (newest < 0) {
+        for (const value of head) {
+            if (value !== 0u) { device.dispose(); throw "unknown or damaged device: not formatted"; }
+        }
+        let journal = blocks / 64; if (journal < 256) { journal = 256; } if (journal > 65536) { journal = 65536; }
+        state.journalBlocks = journal; mark(state, 0, 2 + journal, true);
+        try { checkpoint(state); } catch { device.dispose(); throw "format failed"; }
+        return state;
+    }
+    const at = newest * BLOCK;
+    state.generation = i64(newestGeneration); state.sequence = i64(head.readU64LE(at + 16));
+    state.journalBlocks = i64(head.readU64LE(at + 32)); mark(state, 0, 2 + state.journalBlocks, true);
+    try { replay(state, i64(head.readU64LE(at + 24))); } catch (reason) { device.dispose(); throw reason; }
+    return state;
+}
+function filled64(count: i64): Vec<u64> {
+    let out: Vec<u64> = [];
+    for (const i of range(0, count)) { out.push(0u); }
+    return out;
+}
+/** COUNT bytes of the device at OFFSET, or a throw of REASON. */
+function readDevice(state: State, offset: i64, count: i64, reason: string): bytes throws string {
+    let read: bytes;
+    try { read = state.device.readAt(offset, count); } catch { throw reason; }
+    if (read.length === count) { return read; }
+    throw reason;
+}
+function replay(state: mut State, head: i64): void throws string {
+    let chunk = head; let chunks: i64 = 0;
+    while (chunk !== 0) {
+        if (chunk < 2 + state.journalBlocks || chunk + CHUNK_BLOCKS > state.blocks || chunks > state.blocks) {
+            throw "snapshot chain leaves the device";
+        }
+        const data = readDevice(state, chunk * BLOCK, CHUNK_BLOCKS * BLOCK, "snapshot unreadable");
+        const bytes = i64(data.readU64LE(16));
+        if (data.readU64LE(0) !== CHUNK_MAGIC || bytes < 0 || bytes > CHUNK_BLOCKS * BLOCK - CHUNK_HEADER
+            || crc32c(data.slice(CHUNK_HEADER, CHUNK_HEADER + bytes)) !== data.readU64LE(24)) {
+                throw "snapshot chunk damaged";
+            }
+        if (!applyRecords(state, data.slice(CHUNK_HEADER, CHUNK_HEADER + bytes))) { throw "snapshot records damaged"; }
+        state.snapshot.push(chunk); mark(state, chunk, CHUNK_BLOCKS, true);
+        chunk = i64(data.readU64LE(8)); chunks += 1;
+    }
+    // The journal: batches in order from its start, until one is torn or stale.
+    while (state.journalAt + BLOCK <= state.journalBlocks * BLOCK) {
+        const first = readDevice(state, 2 * BLOCK + state.journalAt, BLOCK, "journal unreadable");
+        if (first.readU64LE(0) !== BATCH_MAGIC || i64(first.readU64LE(8)) !== state.sequence) { break; }
+        const bytes = i64(first.readU64LE(16)); const total = (BATCH_HEADER + bytes + BLOCK - 1) / BLOCK * BLOCK;
+        if (bytes < 0 || state.journalAt + total > state.journalBlocks * BLOCK) { break; }
+        const batch = total === BLOCK ? first : readDevice(
+            state, 2 * BLOCK + state.journalAt, total, "journal unreadable"
+        );
+        const payload = batch.slice(BATCH_HEADER, BATCH_HEADER + bytes);
+        if (crc32c(payload) !== batch.readU64LE(24)) { break; }
+        if (!applyRecords(state, payload)) { throw "journal records damaged"; }
+        state.journalAt += total; state.sequence += 1;
+    }
+    // A file the replay left with no name had records of a file that was open when its name went: it is gone.
+    for (const id of state.nodes.keys()) {
+        const node = state.nodes.get(id)!;
+        if (node.links <= 0) { state.nodes.delete(id); continue; }
+        let i: i64 = 0;
+        while (i < node.runs.length) {
+            for (const b of range(node.runs[i + 1], node.runs[i + 1] + node.runs[i + 2])) {
+                if (isUsed(state, b)) { throw "two files map one block"; }
+            }
+            mark(state, node.runs[i + 1], node.runs[i + 2], true); i += 3;
+        }
+    }
+}

@@ -1,0 +1,1065 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/h3/transformer: MiniMax H3's diffusion transformer: one single-stream transformer over a packed sequence
+// of text, conditioning, audio and video rows. Each row has rotary (t, h, w) coordinates and a modulation row: the
+// (timestep, modality) pair whose shift, scale and gate its block applies (@vok/ai/parts/dit). Attention is full and
+// unmasked over the whole sequence. A GPU runs it; the host runs the same block in f32, the reference of the tests.
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Flow from "../../parts/flow.vok";
+import {affine} from "../../netops/rows.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {Lazy} from "../../tensor/lazy.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Http from "vok/http";
+import {
+    AXIS_FREQUENCIES,
+    Arch,
+    Block,
+    Adapters,
+    adapters,
+    adaptedPass,
+    blockLinears,
+    gluRows,
+    HEAD,
+    Modulation,
+    Sequence,
+    blockTensors,
+    loadBlock,
+    runsOf,
+    sequence,
+    silu,
+    sinusoids
+} from "../../parts/dit.vok";
+import * as Attention8 from "../../netops/attention8.vok";
+import {Stack, stack, LATER} from "../../parts/stack.vok";
+
+import {StepCache, cacheEnd, cacheSkip, cacheStart, moved, stepCache} from "../../parts/steps.vok";
+import {storedOn, weightAt} from "../../weights.vok";
+import {Lora} from "../../lora.vok";
+import {Shown} from "../../llm/conditioning.vok";
+import {patched} from "../../parts/vae.vok";
+import * as Loras from "../../lora.vok";
+import {PixelHead, hasPixelHead, loadPixelHead} from "./vae.vok";
+
+/** The Arch of a model by its transformer's config.json; an error names what this module does not run yet. */
+export function archOf(config: JsonValue): Arch throws string {
+    const name = config.field("_class_name").text();
+    if (name !== "MiniMaxH3DiTModel" && name !== "MiniMaxH3Transformer3DModel") {
+        throw `_class_name ${name} is not supported yet (MiniMaxH3DiTModel is)`;
+    }
+    let patch: Vec<i64> = [];
+    for (const p of config.field("patch_size").list()) { patch.push(p.integer()); }
+    const hidden = config.field("hidden_size").integerOr(5376);
+    let a: Arch = { family: "minimax_h3", hidden: hidden, layers: config.field("num_layers").integerOr(50),
+        refiner: config.field("token_refiner_num_layers").integerOr(config.field("num_refiner_layers").integerOr(2)),
+        heads: config.field("num_attention_heads").integerOr(56),
+        head: HEAD,
+        ffn: config.field("ffn_hidden_size").integerOr(config.field("ffn_dim").integerOr(14336)),
+        latents: config.field("latents_dim").integerOr(config.field("in_channels").integerOr(24)),
+        audio: config.field("audio_latents_dim").integerOr(config.field("audio_in_channels").integerOr(32)),
+        patch: patch,
+        textDim: config.field("text_dim").integerOr(5120),
+        freqDim: config.field("timestep_input_dim").integerOr(config.field("freq_dim").integerOr(256)),
+        timeHidden: config.field("time_embed_hidden_size").integerOr(hidden),
+        timeDim: config.field("time_embed_dim").integerOr(2688),
+        eps: config.field("norm_eps").numberOr(1.0e-5),
+        qkEps: config.field("qk_norm_eps").numberOr(1.0e-5),
+        finalEps: config.field("final_norm_eps").numberOr(1.0e-5) };
+    if (config.field("attention_head_dim").integerOr(HEAD) !== HEAD) {
+        throw "config.json: attention_head_dim must be 128";
+    }
+    if (
+        config.field(
+            "rope_inv_freq_len"
+        ).integerOr(
+            config.field("rope_freq_dim").integerOr(AXIS_FREQUENCIES)
+        ) !== AXIS_FREQUENCIES
+    ) {
+        throw "config.json: rope_inv_freq_len must be 16";
+    }
+    if (a.hidden % 8 !== 0 || a.ffn % 8 !== 0) {
+        throw "config.json: hidden_size and ffn_hidden_size must be multiples of 8";
+    }
+    return a;
+}
+
+// ---- Models -----------------------------------------------------------------------------
+/** The tensors of a model outside its blocks, by the indexes below (a linear's bias at its index + 1): the time
+ * embedder's (on the host: a schedule embeds a few timesteps), the input projections of text, video patches and audio
+ * frames, the token refiner's last norm, and the final layer's norm and output projections. */
+const TIME_IN: i64 = 0;
+const TIME_OUT: i64 = 2;
+const TEXT_IN: i64 = 4;
+const VIDEO_IN: i64 = 6;
+const AUDIO_IN: i64 = 8;
+const REFINER_NORM: i64 = 10; const FINAL_NORM: i64 = 11; const VIDEO_OUT: i64 = 12; const AUDIO_OUT: i64 = 14;
+function headTensors(): Vec<string> {
+    return ["time_embedder.proj_in.weight", "time_embedder.proj_in.bias", "time_embedder.proj_out.weight", "time_embedder.proj_out.bias",
+        "condition_proj.weight", "condition_proj.bias", "video_patch_proj.weight", "video_patch_proj.bias",
+        "audio_patch_proj.weight",
+        "audio_patch_proj.bias",
+        "token_refiner.final_norm.weight",
+        "final_layer.norm.weight",
+        "final_layer.video_out.weight",
+        "final_layer.video_out.bias",
+        "final_layer.audio_out.weight",
+        "final_layer.audio_out.bias"];
+}
+/** The modalities of the rows of a sequence: each (timestep, modality) pair is a modulation row. */
+export const VIDEO: i64 = 0;
+/** The modality of text rows. */
+export const TEXT: i64 = 1;
+/** The modality of audio rows. */
+export const AUDIO: i64 = 2;
+/** The timestep of keyframe rows at least (their noise augmentation). */
+export const KEYFRAME_TIME = 0.999;
+/** The patch rows of condition latents z ([latents, frames, h, w], or [latents, h, w]: a picture) held at
+ * KEYFRAME_TIME: KEYFRAME_TIME z plus the rest of the normal draws `noise` (z's count, in z's order), in f32 as the
+ * reference's scale_noise (WanGP's keyframes, H3-Image's references). */
+export function heldRows(z: Tensor, noise: Vec<f32>): Vec<f32> {
+    const rows = patched(z.host(), 2).flat();
+    const drawn = patched(TensorCore.fromData(z.shape, noise), 2).flat();
+    const alpha = Math.roundF32(1.0 - KEYFRAME_TIME);
+    let out: Vec<f32> = new Array(rows.length).fill(0.0);
+    for (const i of range(0, rows.length)) {
+        out[i] = Math.roundF32(Math.roundF32(f64(rows[i]) * KEYFRAME_TIME) + Math.roundF32(f64(drawn[i]) * alpha));
+    }
+    return out;
+}
+/** The timestep of audio condition rows and of a soundtrack's frames (clean audio; WanGP's AUDIO_COND_TIMESTEP). */
+const AUDIO_CONDITION_TIME = 1.0;
+/** The video rows from which a request's block-sparse attention runs, and the share of a schedule's first passes
+ * that stay dense (one in SPARSE_WARMUP, rounded up: Spark-H3's warmup ratio 0.2; H3.generate gives their sigma):
+ * a pass nearer pure noise decides what the video shows, and a pi-H3 video whose first pass (sigma 0.994) ran sparse
+ * was another video (11 dB to the dense one; 24 dB with that pass dense). */
+const SPARSE_LEAST: i64 = 4096;
+export const SPARSE_WARMUP: i64 = 5;
+/** The video rows from which the stock distillation runs block-sparse attention by itself: a 5 s 1280 x 736 video has
+ * 34 thousand and a 10 s one
+ * 67 thousand, where at a fifth of the blocks its passes took 108 s for 157 on an RTX 4090 (four scenes: a garden, a
+ * face that speaks, a skater, signs with text), each as sharp as the dense video. A 5 s 832 x 480 video has 13
+ * thousand and stays dense. */
+const SPARSE_LONG: i64 = 32000;
+/** The rows of a latent frame from which it does so: a 1280 x 736 frame has 920, an 832 x 480 one 390, and no long
+ * video of
+ * that size was looked at. */
+const SPARSE_FRAME: i64 = 900;
+/** The passes of a video checkpoint with a bank of output heads (FastH3 Omni: its 8 forwards over a bank of 32),
+ * whatever a request asks. */
+const BANK_PASSES: i64 = 8;
+/** The shifts of the video's schedule (where a request names none) and of the audio's. */
+export const VIDEO_SHIFT = 12.0;
+export const AUDIO_SHIFT = 3.0;
+
+/** A model ready to run: its Arch, where it runs, whether its blocks' linears are W4 (production's checkpoint) or
+ * BF16, the checkpoint's tensors and its LoRA's, the AdaLN curves of a pruned checkpoint (its table of time embeddings,
+ * [grid, rank] f32 on the host; none: the time embedder) and the LoRA's map to them (Model.adaln), the rotary inverse
+ * frequencies, the tensors outside the blocks, the token refiner, and the blocks: a Stack (@vok/ai/parts/stack), placed
+ * by the card's memory (all on the GPU when they fit; the others in page-locked host memory, copied ahead of their use).
+ * `exact`: attention in BF16 (Sequence). `pdd`: the sigmas a PDD checkpoint (H3-Image) was distilled on, a video
+ * output head for each pass of them (none: one head). `kept`: the tables of the schedules it prepared (Model.prepare). */
+export type Model = {
+    arch: Arch;
+    gpu: Option<Gpu>;
+    grouped: bool;
+    named: Map<string, Stored>;
+    lora: Lora;
+    curves: Tensor;
+    map: Tensor;
+    exact: bool;
+    pdd: Vec<f64>;
+    /** The blocks of its output heads' bank (1: one head; Model.spanned). */
+    bank: i64;
+    inverse: Vec<f32>;
+    head: Vec<Tensor>;
+    refiner: Vec<Block>;
+    /** A request's LoRAs (Model.adapt): beside the blocks, and on the token refiner as it loads. */
+    extra: Adapters;
+    added: Lora;
+    refinerBytes: i64;
+    blocks: Stack;
+    kept: Vec<Tables>;
+    /** How many of `kept` are the service's own (Model.prepare); one more is a request's (Model.scheduled). */
+    own: i64;
+    /** How its passes run (distillationOf its LoRA files). */
+    distilled: Distillation;
+    /** The pixel head of a distillation that has one (pi-H3's DWD), which makes the last pass's pixels. */
+    pixels: Vec<PixelHead>;
+};
+/** How a distillation's passes run. The stock one (a LoRA alone, or none) runs any count a request asks on H3's flow
+ * schedule, every row attending every row. A pi-Flow student (pi-H3: its file's metadata holds a policy_config) runs
+ * the `passes` its adapter was distilled for, by Euler, on Flow.piSigmas, whatever a request asks, as its schedule and
+ * its pixel head are theirs; where a request names none its passes after the warmup (SPARSE_WARMUP) attend `sparse` of the key
+ * blocks (a 10 s 1280 x 736 video at 2 passes took 45 s for 62 on an RTX 4090 and kept its pictures: 20.5 dB to the
+ * dense video). `sparse` is the share for a request that names none, where its video has `sparseRows` rows or more:
+ * the stock distillation's from SPARSE_LONG rows. */
+export type Distillation = { path: string; passes: i64; student: bool; sparse: f64; sparseRows: i64; };
+/** The share of the key blocks a request that names none attends for layout `l` (0: every block): its distillation's,
+ * where the video has its rows; the stock one's only for frames of SPARSE_FRAME rows or more. */
+export function Model.sparseOwn(self: Model, l: Layout): f64 {
+    const d = self.distilled;
+    if (l.video < d.sparseRows || (!d.student && l.grid[1] * l.grid[2] < SPARSE_FRAME)) { return 0.0; }
+    return d.sparse;
+}
+/** The released name of a pi-H3 adapter of `passes` passes, before its kind (pi_h3_4step_dwd_adapter...). */
+export function studentName(passes: i64): string { return `pi_h3_${passes}step`; }
+/** The distillation of a model's LoRA files `paths`: its first pi-Flow student's (4 passes where its released name
+ * says so, else 2), or the stock one. */
+export function distillationOf(paths: Vec<string>): Distillation throws string {
+    for (const p of paths) {
+        if (!p.endsWith(".safetensors") || Safetensors.metadataIn(p).field("policy_config").kind !== "string") { continue; }
+        return { path: p, passes: p.includes(studentName(4)) ? 4 : 2, student: true, sparse: 0.2, sparseRows: 0 };
+    }
+    return { path: paths.length > 0 ? paths[0] : "", passes: 0, student: false, sparse: 0.2, sparseRows: SPARSE_LONG };
+}
+/** The model at `path`: a transformer folder (config.json and its safetensors), or one .safetensors file of H3 (as
+ * production's W4 checkpoint), with the LoRAs `lora` (@vok/ai/lora; merged into BF16 weights, beside W4 ones), on
+ * `gpu` when there is one. Blocks stay on the GPU while its free memory keeps `spare` bytes for a pass (Model.fill
+ * stages the rest). A pruned checkpoint (AdaLN curves) takes a LoRA of the full AdaLN through `map` (WanGP's
+ * lora_affine_maps file of the model's table). */
+export function load(
+    path: string, lora: Lora, gpu: Option<Gpu>, spare: i64, map: string = ""
+): Model throws string {
+    let config: JsonValue = { kind: "null" };
+    let named = new Map<string, Stored>();
+    if (path.endsWith(".safetensors")) {
+        config = Json.parse("{\"_class_name\":\"MiniMaxH3DiTModel\",\"patch_size\":[1,2,2]}")!;
+        named = Safetensors.byName(Safetensors.storedIn(path));
+    } else {
+        let b: bytes;
+        b = sys.readFile(`${path}/config.json`);
+        try {
+            const j = Json.parse(string(b));
+            config = j;
+        } catch (e) {
+            throw `${path}/config.json: ${e.message}`;
+        }
+        named = Safetensors.byName(Safetensors.storedTensors(path));
+    }
+    const a = archOf(config);
+    // What the distillation's file holds beside its LoRA pairs replaces the checkpoint's (a W4 linear's INT8 one takes
+    // its place whole) or is new (a pixel head).
+    for (const [name, s] of lora.others()) {
+        if (name.endsWith(".weight")) { for (const part of ["_s_rel", "_s_channel", "_codebook"]) { named.delete(`${name}${part}`); } }
+        named.set(name, s);
+    }
+    // A LoRA of any block's AdaLN takes the map of a pruned model's curves.
+    let adalns: Vec<string> = []; for (const i of range(0, a.layers)) { adalns.push(`blocks.${i}.adaln_proj.linear`); }
+    const adaln = lora.adapts(adalns);
+    let curves = TensorCore.zeros([0]); let affine = TensorCore.zeros([0]);
+    const s2 = named.get("adaln_t_table");
+    if (s2 !== undefined) {
+        curves = TensorCore.fromData(s2.shape, s2.read(0, s2.count()));
+        if (adaln) { affine = mapOf(map, curves); }
+    }
+    const none: Option<Gpu> = undefined;
+    let head: Vec<Tensor> = [];
+    const names = headTensors();
+    // H3-Image has no audio stream: its audio tensors are empty, as a pruned model's time embedder is.
+    const audio = named.has("audio_patch_proj.weight");
+    for (const i of range(0, names.length)) {
+        const unused = (i < TEXT_IN && curves.shape[0] > 0) || (!audio && names[i].includes("audio"));
+        if (unused) { head.push(TensorCore.zeros([0])); continue; }
+        const t = weightAt(named, names[i], i < TEXT_IN ? none : gpu, i === TEXT_IN);
+        head.push(names[i].endsWith(".weight") ? lora.merged(t, [names[i].byteSlice(0, names[i].byteLength - 7)]) : t);
+    }
+    const distilled = pddConfig(path); const pdd = pddSigmas(distilled);
+    // H3-Image names its passes' sigmas, a block of the bank each; another PDD checkpoint its blocks alone.
+    const bank = pdd.length > 2 ? pdd.length - 1 : Math.maxI64(1, i64(distilled.field("pdd_steps").numberOr(1.0)));
+    // Production's W4 file and ComfyUI's quantized files (INT8 ConvRot, scaled FP8: a comfy_quant tensor a linear) hold
+    // QKV rows grouped, the official files a head at a time.
+    const grouped = named.has("blocks.0.attn.qkv_proj.weight_s_rel") || named.has("blocks.0.attn.qkv_proj.comfy_quant");
+    const inv = Safetensors.found(named, "rope.inv_freq");
+    const blocks = stack(gpu, "H3 blocks", a.layers, spare);
+    const ways = distillationOf(lora.paths);
+    let m: Model = { arch: a, gpu: gpu, grouped: grouped, named: named, lora: lora, curves: curves, map: affine,
+        exact: false, pdd: pdd, bank: bank,
+        inverse: inv.read(0, inv.count()),
+        head: head,
+        refiner: [],
+        extra: adapters(blocks),
+        added: Loras.none(),
+        refinerBytes: 0,
+        blocks: blocks,
+        kept: [],
+        own: 0,
+        distilled: bank > 1 && pdd.length < 3 ? { ...ways, passes: BANK_PASSES } : ways,
+        pixels: hasPixelHead(named) ? [loadPixelHead(named, gpu)] : [] };
+    m.refining(0);
+    // A caller that makes its tables first asks for no blocks yet (a spare no card has) and fills later.
+    if (gpu === undefined || spare < LATER) { m.fill(spare); }
+    return m;
+}
+/** The blocks placed with `spare` bytes kept free beside them: loaded at the first call (each on the GPU while it
+ * fits, the others staged), and from then on the ones that left for a larger request come back in the next passes.
+ * Returns the blocks on the GPU. */
+export function Model.fill(self: mut Model, spare: i64): i64 throws string {
+    self.blocks.room(spare);
+    if (self.blocks.length() === 0) {
+        for (const i of range(0, self.arch.layers)) { self.blocks.add(self.block(`blocks.${i}.`).tensors()); }
+    }
+    return self.blocks.onGpu();
+}
+/** Linear j of block `prefix` as a LoRA names it: H3's own names (dit blockTensors). */
+function h3Linears(prefix: string, j: i64): Vec<Vec<string>> {
+    return [[`${prefix}${["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"][j]}`]];
+}
+/** A LoRA's B rows as loadBlock orders the weight's: the MLP's input in SwiGLU pairs. */
+function h3Paired(j: i64, b: Tensor): Tensor { return j === 2 ? gluRows(b) : b; }
+/** The model with a request's LoRAs `specs` (@vok/ai/lora; none: its own alone) beside its blocks and on its token
+ * refiner (loaded again with them). False when it has them. */
+export function Model.adapt(self: mut Model, specs: Vec<Loras.Spec>): bool throws string {
+    const key = Loras.key(specs);
+    if (key === self.extra.key) { return false; }
+    const lora = Loras.lora(specs);
+    const blocks = (i: i64, j: i64): Vec<Vec<string>> => h3Linears(`blocks.${i}.`, j);
+    const refiner = (i: i64, j: i64): Vec<Vec<string>> => h3Linears(`token_refiner.blocks.${i}.`, j);
+    lora.fits(blockLinears(self.blocks.length(), blocks).concat(blockLinears(self.arch.refiner, refiner)));
+    self.added = lora; self.refiner = [];
+    return self.extra.adapt(self.blocks, lora, key, blocks, h3Paired, self.gpu);
+}
+/** The token refiner on the card. It runs once a request, so a card that needs its bytes for the decode takes it
+ * off (Model.rest) and the next request loads it again here, from the file the page cache keeps, into room the
+ * blocks give it beside the `need` bytes of the request. */
+export function Model.refining(self: mut Model, need: i64): void throws string {
+    if (self.refiner.length > 0) { return; }
+    const g = self.gpu;
+    let before: i64 = 0;
+    if (g !== undefined) {
+        if (self.refinerBytes > 0) { self.blocks.give(need + self.refinerBytes); }
+        try { before = g.memory().free; } catch { before = 0; }
+    }
+    for (const i of range(0, self.arch.refiner)) {
+        const prefix = `token_refiner.blocks.${i}.`;
+        self.refiner.push(self.block(prefix).withLoras(self.added, (j): Vec<Vec<string>> => h3Linears(prefix, j), h3Paired, self.gpu));
+    }
+    if (g !== undefined && self.refinerBytes === 0) {
+        try { g.sync(); self.refinerBytes = Math.maxI64(1, before - g.memory().free); } catch { /* not measured: refinerBytes stays */ }
+    }
+}
+/** Takes the token refiner off the card (Model.refining loads it again). */
+export function Model.rest(self: mut Model): void {
+    const g = self.gpu;
+    if (g === undefined || self.refiner.length === 0) { return; }
+    self.refiner = [];
+    Memory.collect();
+    g.trim();
+}
+/** The transformer part of the config in the metadata of the file at `path` (a folder's model.safetensors), as ComfyUI
+ * writes it; null for a file without it. */
+function pddConfig(path: string): JsonValue throws string {
+    const none: JsonValue = { kind: "null" };
+    const file = path.endsWith(".safetensors") ? path : `${path}/model.safetensors`;
+    if (!sys.exists(file)) { return none; }
+    const config = Safetensors.metadataIn(file).field("config");
+    if (config.kind !== "string") { return none; }
+    let j: JsonValue = none;
+    try { const parsed = Json.parse(config.text()); j = parsed; } catch (e) { throw `${path}: its config metadata: ${e.message}`; }
+    return j.field("transformer");
+}
+/** The PDD sigmas a config names (pdd_sigmas: H3-Image's passes); none without them. */
+function pddSigmas(config: JsonValue): Vec<f64> {
+    let out: Vec<f64> = [];
+    for (const s of config.field("pdd_sigmas").list()) { out.push(s.numberOr(0.0)); }
+    return out;
+}
+/** The blocks of a PDD head bank of `n` blocks that a pass from `sigma` to `next` spans ([start, stop), as ComfyUI's
+ * final layer): block k is the interval k of n of the schedule's grid before its `shift`. */
+export function bankSpan(n: i64, sigma: f64, next: f64, shift: f64): Vec<i64> {
+    const at = (s: f64): i64 => i64(Math.round((1.0 - s / (shift + s * (1.0 - shift))) * f64(n)));
+    const start = Math.minI64(at(sigma), n - 1);
+    return [start, Math.maxI64(at(next), start + 1)];
+}
+/** Output head tensor `at` of the model (a weight [n out, in] or its bias, n the bank's blocks) for a pass that spans
+ * the blocks `span` (bankSpan) of a stream whose schedule is shifted by `shift`. The file holds the first block whole
+ * and each later one as its offset from the first; a pass takes the first plus the mean of the offsets of its blocks,
+ * each weighted by its interval of the shifted schedule (ComfyUI's _pdd_head). The whole tensor without a bank. */
+function Model.spanned(self: Model, at: i64, span: Vec<i64>, shift: f64): Tensor {
+    const t = self.head[at]; const n = self.bank;
+    if (n < 2) { return t; }
+    const rows = t.shape[0] / n; const start = span[0]; const stop = span[1];
+    const time = (k: i64): f64 => { const g = 1.0 - f64(k) / f64(n); return 1.0 - shift * g / (1.0 + (shift - 1.0) * g); };
+    const whole = time(stop) - time(start);
+    let head = TensorLazy.lazy(t.slice(0, 0, rows));
+    for (const k of range(Math.maxI64(start, 1), stop)) {
+        head = head.add(scaled(t.slice(0, k * rows, (k + 1) * rows), (time(k + 1) - time(k)) / whole));
+    }
+    return head.eval();
+}
+/** The affine map ([rank + 1, timeDim] f32 on the host) of the model's curves to the full time embedding: row j < rank
+ * takes curve j, the last row is the constant. WanGP's file `path` holds the map of its own table; a model whose table
+ * differs takes X M, X the least-squares fit of [table, 1] by [curves, 1] (within 1e-5, as WanGP checks). */
+function mapOf(path: string, curves: Tensor): Tensor throws string {
+    if (path === "") {
+        throw "the LoRA adapts the full AdaLN of a pruned model: give the map of its table";
+    }
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    const table = Safetensors.found(named, "adaln_t_table");
+    const stored = Safetensors.found(named, "adaln_affine_map");
+    const affine = TensorCore.fromData(stored.shape, stored.read(0, stored.count()));
+    const values = table.read(0, table.count());
+    if (table.shape[0] !== curves.shape[0] || table.shape[1] !== curves.shape[1]) {
+        throw `${path}: its table is not of the model's shape`;
+    }
+    let same = true;
+    const curvesFlat = curves.flat();
+    for (const i of range(0, values.length)) { if (values[i] !== curvesFlat[i]) { same = false; } }
+    if (same) { return affine; }
+    const m = curves.shape[0]; const k = curves.shape[1] + 1;
+    let a: Vec<f64> = []; let b: Vec<f64> = [];
+    for (const r of range(0, m)) {
+        for (const j of range(0, k)) {
+            a.push(j < k - 1 ? f64(curvesFlat[r * (k - 1) + j]) : 1.0);
+            b.push(j < k - 1 ? f64(values[r * (k - 1) + j]) : 1.0);
+        }
+    }
+    const x = leastSquares(a, m, k, b);
+    let error = 0.0; let total = 0.0;
+    for (const r of range(0, m)) {
+        for (const c of range(0, k)) {
+            let y = 0.0; for (const j of range(0, k)) { y += a[r * k + j] * x[j * k + c]; }
+            error += (y - b[r * k + c]) * (y - b[r * k + c]); total += b[r * k + c] * b[r * k + c];
+        }
+    }
+    if (!(sqrt(error / total) <= 1.0e-5)) {
+        throw `${path}: the model's table is not an affine image of the map's (relative error ${sqrt(error / total)})`;
+    }
+    const d = affine.shape[1];
+    let out: Vec<f32> = new Array(k * d).fill(0.0);
+    const affineFlat = affine.flat();
+    for (const r of range(0, k)) {
+        for (const c of range(0, d)) {
+            let s = 0.0;
+            for (const j of range(0, k)) { s += x[r * k + j] * f64(affineFlat[j * d + c]); }
+            out[r * d + c] = s;
+        }
+    }
+    return TensorCore.fromData([k, d], out);
+}
+/** The X ([k, k]) of least |A X - B| for A and B [m, k] (rows of f64), by Householder QR. */
+function leastSquares(a0: Vec<f64>, m: i64, k: i64, b0: Vec<f64>): Vec<f64> {
+    let a = a0; let b = b0;
+    for (const j of range(0, k)) {
+        let norm = 0.0; for (const r of range(j, m)) { norm += a[r * k + j] * a[r * k + j]; }
+        norm = sqrt(norm);
+        const alpha = a[j * k + j] > 0.0 ? -norm : norm;
+        let v: Vec<f64> = new Array(m).fill(0.0);
+        for (const r of range(j, m)) { v[r] = a[r * k + j]; }
+        v[j] = v[j] - alpha;
+        let vv = 0.0; for (const r of range(j, m)) { vv += v[r] * v[r]; }
+        if (vv === 0.0) { continue; }
+        for (const c of range(0, k)) {
+            let da = 0.0; let db = 0.0;
+            for (const r of range(j, m)) { da += v[r] * a[r * k + c]; db += v[r] * b[r * k + c]; }
+            for (const r of range(j, m)) {
+                a[r * k + c] = a[r * k + c] - 2.0 * da / vv * v[r];
+                b[r * k + c] = b[r * k + c] - 2.0 * db / vv * v[r];
+            }
+        }
+    }
+    let x: Vec<f64> = new Array(k * k).fill(0.0);
+    for (const c of range(0, k)) {
+        for (let j = k - 1; j >= 0; j--) {
+            let s = b[j * k + c];
+            for (const i of range(j + 1, k)) { s -= a[j * k + i] * x[i * k + c]; }
+            x[j * k + c] = s / a[j * k + j];
+        }
+    }
+    return x;
+}
+/** Block `prefix` where the model runs. A W4 or INT8 file's refiner is BF16, its QKV rows grouped as its blocks' are. */
+function Model.block(self: Model, prefix: string): Block throws string {
+    return loadBlock(self.named, self.lora, prefix, self.gpu, !self.grouped);
+}
+/** `t` on the model's GPU (as it is when it has none). */
+export function Model.placed(self: Model, t: Tensor): Tensor { return placedOn(t, self.gpu); }
+/** The time embedding of each of `times` (t = 1 - sigma, in [0, 1]) on the host, [times, timeDim] f32: the cosines,
+ * then the sines, of t times freqDim / 2 frequencies, through the time embedder's linears with SiLU between. */
+function Model.timeEmbedding(self: Model, times: Vec<f64>): Tensor {
+    const h = silu(affine(sinusoids(times, self.arch.freqDim), self.head[TIME_IN], self.head[TIME_IN + 1], -1));
+    return affine(h, self.head[TIME_OUT], self.head[TIME_OUT + 1], -1);
+}
+/** A schedule's modulation, where the model runs: for each block, the shift, scale and gate of its attention and MLP
+ * for each row 3 i + modality of the timesteps `times`; and the final layer's shift and scale for each timestep. */
+export type Tables = { times: Vec<f64>; blocks: Vec<Modulation>; final: Vec<Tensor>; };
+/** The modulation of the timesteps `times`: each AdaLN projection (Model.adaln) of their embeddings, once a schedule.
+ * A full model's AdaLN weights are about 40% of the checkpoint, so they load for this and leave. */
+export function Model.tables(self: Model, times: Vec<f64>): Tables throws string {
+    const a = self.arch; const n = times.length;
+    const e = self.placed(self.curves.shape[0] > 0 ? self.curve(times) : silu(self.timeEmbedding(times)));
+    let blocks: Vec<Modulation> = [];
+    for (const i of range(0, a.layers)) {
+        const y = (self.adaln(e, `blocks.${i}.adaln_proj.linear.`)).reshape([3 * n, 6 * a.hidden]);
+        let p: Vec<Tensor> = [];
+        for (const j of range(0, 6)) { p.push(y.slice(1, j * a.hidden, (j + 1) * a.hidden)); }
+        blocks.push({ attn: [p[0], p[1], p[2]], mlp: [p[3], p[4], p[5]] });
+    }
+    const f = self.adaln(e, "final_layer.adaln_proj.linear.");
+    return { times: times, blocks: blocks, final: [f.slice(1, 0, a.hidden), f.slice(1, a.hidden, 2 * a.hidden)] };
+}
+/** A service's own schedule of `steps` at `shift` (scheduleTimes): its tables, made once and kept by the model, so no
+ * request makes them (0.65 s a pass on the host). Kept tables hold memory where the model runs between requests (56 MB
+ * a pass; H3 at 6 steps: 339 MB on the GPU), so a long-running service prepares the schedules it offers at its start
+ * and a single request does not. */
+export function Model.prepare(self: mut Model, steps: i64, shift: f64): Tables throws string {
+    return self.prepareTimes(scheduleTimes(self.sigmas(steps, shift), self.sigmas(steps, AUDIO_SHIFT)));
+}
+/** Model.prepare of the timesteps `times` themselves. */
+export function Model.prepareTimes(self: mut Model, times: Vec<f64>): Tables throws string {
+    const at = self.keptAt(times);
+    if (at >= 0 && at < self.own) { return self.kept[at]; }
+    self.kept = self.kept.slice(0, self.own);
+    self.kept.push(self.tables(times)); self.own += 1;
+    return self.kept[self.own - 1];
+}
+/** Keeps the tables of a request's schedule of `steps` at `shift` where the model has none, for the requests after it
+ * with the same steps and shift: one such schedule at a time beside the service's own (Model.prepare). */
+export function Model.scheduled(self: mut Model, steps: i64, shift: f64): void throws string {
+    const times = scheduleTimes(self.sigmas(steps, shift), self.sigmas(steps, AUDIO_SHIFT));
+    if (self.keptAt(times) >= 0) { return; }
+    self.kept = self.kept.slice(0, self.own);
+    self.kept.push(self.tables(times));
+}
+/** The tables of the schedule of `steps` at `shift`: the kept ones (Model.prepare, Model.scheduled), else made for
+ * this call. */
+export function Model.schedule(self: Model, steps: i64, shift: f64): Tables throws string {
+    const times = scheduleTimes(self.sigmas(steps, shift), self.sigmas(steps, AUDIO_SHIFT));
+    const at = self.keptAt(times);
+    return at >= 0 ? self.kept[at] : self.tables(times);
+}
+/** The index of the kept tables of exactly `times`, or -1. */
+function Model.keptAt(self: Model, times: Vec<f64>): i64 {
+    for (const i of range(0, self.kept.length)) {
+        const t = self.kept[i].times;
+        if (t.length !== times.length) { continue; }
+        let same = true;
+        for (const j of range(0, t.length)) { same = same && t[j] === times[j]; }
+        if (same) { return i; }
+    }
+    return -1;
+}
+/** The AdaLN curves at `times` ([times, rank] f32): the table's rows interpolated at t (within [0, 1]) times its last
+ * row, in f32 as torch.lerp. */
+function Model.curve(self: Model, times: Vec<f64>): Tensor {
+    const grid = self.curves.shape[0]; const rank = self.curves.shape[1]; const c = self.curves.flat();
+    let out: Vec<f32> = [];
+    for (const t of times) {
+        const at = Math.roundF32(Math.min(Math.max(Math.roundF32(t), 0.0), 1.0) * f64(grid - 1));
+        const lower = Math.minI64(i64(Math.floor(at)), grid - 2); const w = Math.roundF32(at - f64(lower));
+        for (const j of range(0, rank)) {
+            const x = f64(c[lower * rank + j]);
+            const y = f64(c[(lower + 1) * rank + j]);
+            const d = Math.roundF32(y - x);
+            out.push(
+                w < 0.5 ? Math.roundF32(
+                    x + Math.roundF32(w * d)
+                ): Math.roundF32(
+                    y - Math.roundF32(d * Math.roundF32(1.0 - w))
+                )
+            );
+        }
+    }
+    return TensorCore.fromData([times.length, rank], out);
+}
+/** AdaLN projection `name` of the embeddings e ([times, inputs] where the model runs). The full model's is BF16 with
+ * its LoRA merged. A pruned model's is f32 with its LoRA beside it as WanGP converts it: A's inputs through the map
+ * (A Mᵀ: the curves' columns, and B times the constant's column as a bias). */
+function Model.adaln(self: Model, e: Tensor, name: string): Tensor throws string {
+    const base = name.byteSlice(0, name.byteLength - 1);
+    const bias = storedOn(Safetensors.found(self.named, `${name}bias`), self.gpu, false);
+    if (self.curves.shape[0] === 0) {
+        return affine(
+            e, self.lora.merged(weightAt(self.named, `${name}weight`, self.gpu, true), [base]), bias, TensorCore.BF16
+        );
+    }
+    let y = TensorCore.lazyMatmulIn(
+        e, false, storedOn(Safetensors.found(self.named, `${name}weight`), self.gpu, false), true, -1
+    ).add(
+        TensorLazy.lazy(bias.reshape([1, bias.shape[0]]))
+    );
+    const host: Option<Gpu> = undefined;
+    const pair = self.lora.pair([base], host);
+    if (pair.length > 0) {
+        const rank = self.curves.shape[1];
+        const mapped = TensorCore.matmulT(pair[0], false, self.map, true);
+        const b = pair[1];
+        const inner = mapped.slice(1, rank, rank + 1);
+        const shift = TensorCore.matmulT(b, false, inner, false).reshape([1, b.shape[0]]);
+        const low = TensorCore.lazyMatmulIn(e, false, self.placed(mapped.slice(1, 0, rank)), true, -1).eval();
+        y = y.add(
+            TensorCore.lazyMatmulIn(low, false, self.placed(b), true, -1)
+        ).add(
+            TensorLazy.lazy(self.placed(shift))
+        );
+    }
+    return y.eval();
+}
+
+/** The rows of one request in packed order: text, keyframe video (conditioning), audio (the 2 channels of the audio
+ * frames, one channel after the other), then video (latent frames of a grid of patches); and the rotary (t, h, w) of
+ * each row. */
+export type Layout = {
+    text: i64; cond: i64; condAudio: i64; audio: i64; kept: i64; video: i64; positions: Vec<f64>;
+    /** The target video's tokens: latent frames, rows and columns of patches. */
+    grid: Vec<i64>;
+    /** The reference videos among the condition rows: each one's first row of the sequence and its grid (latent
+     * frames, rows and columns of patches), 4 values a video. */
+    regions: Vec<i64>;
+};
+/** A keyframe: `frames` latent frames of the target's grid at pixel frame `at` of the target video. */
+export type Keyframe = { at: f64; frames: i64; };
+/** What a request holds beside its keyframes (WanGP's continuation of a video and soundtrack): `history` latent
+ * frames of video before the target (the first condition rows), `audioHistory` latent audio frames before it and
+ * `audioFirst` at its start (the audio condition rows), and the target's first `kept` latent audio frames given (a
+ * soundtrack), which sampling keeps. */
+export type Conditions = { history: i64; audioHistory: i64; audioFirst: i64; kept: i64; };
+/** Conditions with no history and no kept audio. */
+export function noConditions(): Conditions { return { history: 0, audioHistory: 0, audioFirst: 0, kept: 0 }; }
+/** A reference of ref2va, in the order WanGP lists them (images, videos, audio): its `kind` ("image", "video" or "audio"),
+ * `frames` latent frames of `lh` x `lw` latents (patches of 2 x 2), and `audio` latent audio frames (a video's soundtrack
+ * or an audio reference). Its rows come after the keyframes' (video) and the audio conditions (audio). */
+export type RefRows = { kind: string; frames: i64; lh: i64; lw: i64; audio: i64; };
+/** The rows of a request: `text` rows of text, the video's `frames` latent frames of `height` x `width` latents
+ * (patches of 2 x 2), `audioFrames` latent audio frames, and the keyframes and conditions. Time advances 1 a text row
+ * and a latent audio frame, and 5/3 a pixel frame; patches are on a grid of 32 around 16, scaled by the frame's
+ * aspect. The history comes first in time (from the text's end); the target, its keyframes and its audio after it. */
+export function layout(
+    text: i64,
+    frames: i64,
+    height: i64,
+    width: i64,
+    audioFrames: i64,
+    keyframes: Vec<Keyframe>,
+    more: Conditions,
+    refs: Vec<RefRows> = []
+): Layout {
+    const area = sqrt(f64(height * width));
+    const hs = gridAxis(height, area); const ws = gridAxis(width, area);
+    let p: Vec<f64> = [];
+    for (const r of range(0, text)) { p.push(f64(r)); p.push(0.0); p.push(0.0); }
+    // The references' rows (WanGP's build_ref2va_packed_sequence): in time, each after the one before from the text'"'"'s end, on
+    // its own grid (an image 1, a video the longer of its frames' span and its audio's frames, an audio its frames), the
+    // history and the target after them all.
+    let refVideo: Vec<f64> = []; let refAudio: Vec<f64> = []; let clock = f64(text); let regions: Vec<i64> = [];
+    for (const r of refs) {
+        const own = sqrt(f64(r.lh * r.lw)); const rh = gridAxis(r.lh, own); const rw = gridAxis(r.lw, own);
+        if (r.kind === "audio") { audioGrid(refAudio, r.audio, clock, ws); clock += f64(r.audio); continue; }
+        if (r.kind === "video") { regions = regions.concat([refVideo.length / 3, r.frames, rh.length, rw.length]); }
+        videoGrid(refVideo, r.frames, clock, rh, rw);
+        let span = 0.0; for (const k of range(0, r.frames)) { span += (k % 5 === 0 ? 1.0 : 4.0) * 5.0 / 3.0; }
+        if (r.kind === "video") { audioGrid(refAudio, r.audio, clock, rw); clock += Math.max(f64(r.audio), span); }
+        else { clock += 1.0; }
+    }
+    const start = clock;
+    let span = 0.0; for (const k of range(0, more.history)) { span += (k % 5 === 0 ? 1.0 : 4.0) * 5.0 / 3.0; }
+    const origin = start + span;
+    videoGrid(p, more.history, start, hs, ws);
+    let cond = more.history * hs.length * ws.length;
+    for (const kf of keyframes) {
+        videoGrid(p, kf.frames, origin + 5.0 / 3.0 * kf.at, hs, ws);
+        cond += kf.frames * hs.length * ws.length;
+    }
+    // The references' rows follow the history's and the keyframes'.
+    for (let i: i64 = 0; i < regions.length; i += 4) { regions[i] = regions[i] + text + cond; }
+    for (const v of refVideo) { p.push(v); }
+    cond += refVideo.length / 3;
+    audioGrid(p, more.audioHistory, start, ws); audioGrid(p, more.audioFirst, origin, ws);
+    for (const v of refAudio) { p.push(v); }
+    audioGrid(p, audioFrames, origin, ws);
+    videoGrid(p, frames, origin, hs, ws);
+    return {
+        text: text,
+        cond: cond,
+        condAudio: 2 * (more.audioHistory + more.audioFirst) + refAudio.length / 3,
+        audio: 2 * audioFrames,
+        kept: more.kept,
+        video: frames * hs.length * ws.length,
+        grid: [frames, hs.length, ws.length],
+        regions: regions,
+        positions: p
+    };
+}
+/** The rows of `frames` latent audio frames from time `origin`: one stereo channel's, then the other's (at the grid's
+ * first and last column). */
+function audioGrid(p: mut Vec<f64>, frames: i64, origin: f64, ws: Vec<f64>): void {
+    for (const c of range(0, 2)) {
+        for (const i of range(0, frames)) {
+            p.push(origin + f64(i));
+            p.push(0.0);
+            p.push(c === 0 ? ws[0] : ws[ws.length - 1]);
+        }
+    }
+}
+function gridAxis(size: i64, area: f64): Vec<f64> {
+    const ratio = f64(size) / area; const n = size / 2;
+    let v: Vec<f64> = [];
+    for (const i of range(0, n)) { v.push((f64(i) * (ratio / f64(n)) + (1.0 - ratio) / 2.0) * 32.0); }
+    return v;
+}
+/** Latent frame k spans 1 pixel frame (the first of each 5) or 4, times 5/3. */
+function videoGrid(p: mut Vec<f64>, frames: i64, origin: f64, hs: Vec<f64>, ws: Vec<f64>): void {
+    let t = origin;
+    for (const k of range(0, frames)) {
+        for (const h of hs) { for (const w of ws) { p.push(t); p.push(h); p.push(w); } }
+        t += (k % 5 === 0 ? 1.0 : 4.0) * 5.0 / 3.0;
+    }
+}
+
+/** The share of the video's tiles a query tile of a checkpoint trained with VSA attends (FastH3's: its gates are
+ * trained at a tenth), and the rows from which its attention runs so (ComfyUI's min_tokens; with fewer, every row
+ * attends every row). */
+const VSA_KEEP = 0.1;
+const VSA_LEAST: i64 = 12288;
+/** VSA's tiles of layout `l` (Attention8.Tiles), as the checkpoint was trained (FastVideo's VSA-H3) and ComfyUI's
+ * BlockSparseAttention lays them: the text, the condition rows that are no reference video's, the audio conditions
+ * and the audio each in tiles of their own (the prefix), then each reference video and at last the target video, a
+ * region each, in cubes of 4 x 4 x 4 of its grid; a cube that the grid ends within holds fewer rows. */
+function tilesOf(l: Layout, gpu: Gpu): Attention8.Tiles {
+    const tile = Attention8.TILE; let src: Vec<i64> = [];
+    const dense = (rows: Vec<i64>): void => {
+        for (const i of range(0, (rows.length + tile - 1) / tile * tile)) { src.push(i < rows.length ? rows[i] : -1); }
+    };
+    const cubes = (first: i64, frames: i64, high: i64, wide: i64): void => {
+        for (const ct of range(0, (frames + 3) / 4)) {
+            for (const ch of range(0, (high + 3) / 4)) {
+                for (const cw of range(0, (wide + 3) / 4)) {
+                    let live: Vec<i64> = [];
+                    for (const t of range(4 * ct, Math.minI64(frames, 4 * ct + 4))) {
+                        for (const h of range(4 * ch, Math.minI64(high, 4 * ch + 4))) {
+                            for (const w of range(4 * cw, Math.minI64(wide, 4 * cw + 4))) {
+                                live.push(first + (t * high + h) * wide + w);
+                            }
+                        }
+                    }
+                    for (const i of range(0, tile)) { src.push(i < live.length ? live[i] : -1); }
+                }
+            }
+        }
+    };
+    const rg = l.regions; const count = rg.length / 4;
+    let cond: Vec<i64> = [];
+    for (const r of range(l.text, l.text + l.cond)) {
+        let inside = false;
+        for (const i of range(0, count)) { inside = inside || (r >= rg[4 * i] && r < rg[4 * i] + rg[4 * i + 1] * rg[4 * i + 2] * rg[4 * i + 3]); }
+        if (!inside) { cond.push(r); }
+    }
+    const run = (first: i64, n: i64): Vec<i64> => { let rows: Vec<i64> = []; for (const i of range(0, n)) { rows.push(first + i); } return rows; };
+    dense(run(0, l.text)); dense(cond);
+    const audio = l.text + l.cond;
+    dense(run(audio, l.condAudio)); dense(run(audio + l.condAudio, l.audio));
+    const prefix = src.length / tile; let starts: Vec<i64> = [];
+    for (const i of range(0, count)) {
+        if (i > 0) { starts.push(src.length / tile); }
+        cubes(rg[4 * i], rg[4 * i + 1], rg[4 * i + 2], rg[4 * i + 3]);
+    }
+    if (count > 0) { starts.push(src.length / tile); }
+    assert(l.grid[0] * l.grid[1] * l.grid[2] === l.video);
+    const first = audio + l.condAudio + l.audio;
+    cubes(first, l.grid[0], l.grid[1], l.grid[2]);
+    return Attention8.tilesOf(gpu, src, prefix, first + l.video, starts);
+}
+/** A request ready to sample, where the model runs: its layout and sequence, its text rows after the token refiner,
+ * and its condition rows after the patch projections ([rows, hidden] f32): video, then audio; its block-sparse
+ * attention, if any, and the sigma from which down a pass runs it. */
+export type Request = {
+    layout: Layout;
+    sequence: Sequence;
+    text: Tensor;
+    cond: Tensor;
+    condAudio: Tensor;
+    tags: Vec<i64>;
+    sparse?: Attention8.Sparse;
+    sparseBelow: f64;
+};
+/** The request of layout `l` with the text encoder's rows `text` ([l.text, textDim]) and their tags (TEXT, or VIDEO
+ * for the rows of a picture and its markers; none: all TEXT), the history's and keyframes' patch rows `cond`
+ * ([l.cond, latents x 4], noise-augmented as the caller wants) and the audio condition rows (`condAudio`: one
+ * [l.condAudio, 32], or none). `sparse`: the share of the video's blocks of keys each group of queries attends
+ * (block-sparse attention, Attention8.Sparse; 0: every key) in the passes whose sigma is `below` or less, where the
+ * video has SPARSE_LEAST rows or more: with fewer, attention is a small part of a pass. */
+export function Model.request(
+    self: Model, l: Layout, text: Tensor, cond: Tensor, tags: Vec<i64> = [], condAudio: Vec<Tensor> = [], sparse: f64 = 0.0,
+    below: f64 = 0.0
+): Request {
+    const a = self.arch;
+    let x = affine(self.placed(text), self.head[TEXT_IN], self.head[TEXT_IN + 1], TensorCore.BF16);
+    // The token refiner: plain blocks (no modulation: shift and scale 0, gate 1; no rotation: every angle 0).
+    const zero = self.placed(TensorCore.zeros([1, a.hidden])); const one = self.placed(TensorCore.ones([1, a.hidden]));
+    const plain: Modulation = { attn: [zero, zero, one], mlp: [zero, zero, one] };
+    const still = sequence(new Array(3 * l.text).fill(0.0), new Array(l.text).fill(0), self.inverse, self.gpu, true);
+    for (const b of self.refiner) { x = b.forward(a, x, plain, still); }
+    x = Linears.modulatedNorm(x, self.head[REFINER_NORM], zero, zero, still.map, a.finalEps).cast(TensorCore.F32);
+    let c = TensorCore.zeros([0, a.hidden]);
+    if (l.cond > 0) { c = affine(self.placed(cond), self.head[VIDEO_IN], self.head[VIDEO_IN + 1], -1); }
+    let ca = TensorCore.zeros([0, a.hidden]);
+    if (l.condAudio > 0) { ca = affine(self.placed(condAudio[0]), self.head[AUDIO_IN], self.head[AUDIO_IN + 1], -1); }
+    const rows = l.text + l.cond + l.condAudio + l.audio + l.video;
+    let r: Request = {
+        layout: l,
+        sequence: sequence(l.positions, new Array(rows).fill(0), self.inverse, self.gpu, self.exact),
+        text: x,
+        cond: c,
+        condAudio: ca,
+        tags: tags.length > 0 ? tags : new Array(l.text).fill(TEXT),
+        sparseBelow: below
+    };
+    // A checkpoint trained with VSA (a gate a block) runs it in every pass of a long sequence, whatever is asked.
+    const g = self.gpu;
+    if (g !== undefined && l.video > 0 && rows >= VSA_LEAST && self.named.has("blocks.0.attn.to_gate_compress.weight")) {
+        r.sparse = { from: rows - l.video, ratio: VSA_KEEP, tiles: tilesOf(l, g) }; r.sparseBelow = 2.0;
+    }
+    else if (sparse > 0 && l.video >= SPARSE_LEAST) { r.sparse = { from: rows - l.video, ratio: sparse }; }
+    return r;
+}
+/** The pixels ([3, frames, height, width] RGB in [0, 1]) of the pixel head from the video rows' final states of the pass
+ * at `sigma` (Model.sample's third tensor), for the layout `l`. The blocks are not needed for it: its caller makes its
+ * room of theirs (Stack.work). */
+export function Model.headPixels(self: Model, states: Tensor, sigma: f64, l: Layout): Tensor {
+    const time = self.curves.shape[0] > 0 ? self.curve([1.0 - sigma]) : self.timeEmbedding([1.0 - sigma]);
+    return self.pixels[0].pixels(states, time, l.grid[0], l.grid[1], l.grid[2], self.arch.finalEps);
+}
+/** The text encoder's rows of a prompt: [rows, textDim] f32 on the host, and each row's tag (see Model.request). */
+export type Conditioning = { text: Tensor; tags: Vec<i64>; };
+/** The passes a request of `asked` steps runs: its distillation's own where they are fixed. */
+export function Model.passes(self: Model, asked: i64): i64 {
+    return self.distilled.passes > 0 ? self.distilled.passes : asked;
+}
+/** The sigmas of `steps` passes at `shift`: H3's schedule, or a pi-Flow student's (pi-H3's recommended: from raw time
+ * 0.93 at 2 passes or fewer, 0.96 above, the last pass 0.6 of the others' size). */
+export function Model.sigmas(self: Model, steps: i64, shift: f64): Vec<f64> {
+    if (!self.distilled.student) { return Flow.sigmas(steps, shift); }
+    return Flow.piSigmas(steps, shift, steps <= 2 ? 0.93 : 0.96, 0.6);
+}
+/** The timesteps of the passes of the schedules `sv` (video) and `sa` (audio) (Model.sample's): each pass's video, audio and
+ * keyframe timesteps, each once, then AUDIO_CONDITION_TIME. */
+function scheduleTimes(sv: Vec<f64>, sa: Vec<f64>): Vec<f64> {
+    let times: Vec<f64> = [];
+    for (const i of range(0, Math.minI64(sv.length, sa.length) - 1)) {
+        for (const t of [1.0 - sv[i], 1.0 - sa[i], Math.max(1.0 - sv[i], KEYFRAME_TIME)]) {
+            if (!times.includes(t)) { times.push(t); }
+        }
+    }
+    if (!times.includes(AUDIO_CONDITION_TIME)) { times.push(AUDIO_CONDITION_TIME); }
+    return times;
+}
+/** The index of the timestep of `times` within 1e-6 of t (they may be stored as f32), or -1. */
+function nearest(times: Vec<f64>, t: f64): i64 {
+    for (const i of range(0, times.length)) { if (Math.fabs(times[i] - t) < 1.0e-6) { return i; } }
+    return -1;
+}
+function indexOf(times: Vec<f64>, t: f64): i64 { const i = nearest(times, t); assert(i >= 0); return i; }
+/** One pass with the video at `sigma` and the audio at `audioSigma`: the data-ward velocity (x0 = x + sigma v) of the
+ * video rows `video` ([l.video, latents x 4]) and audio rows `audio` ([l.audio, audio]), f32 where the model runs.
+ * Blocks not on the GPU copy from their staging to a slot while the block before runs. */
+export function Model.velocity(
+    self: Model, r: Request, tables: Tables, sigma: f64, audioSigma: f64, video: Tensor, audio: Tensor
+): Vec<Tensor> throws string {
+    let off = stepCache(0.0);
+    return self.cachedVelocity(r, tables, sigma, audioSigma, video, audio, off);
+}
+/** Model.velocity with the step cache over the blocks; a PDD checkpoint's pass takes the heads of the bank's blocks
+ * `span` (bankSpan; none: all of them), its video's schedule shifted by `shift`. With
+ * `shown` and a pixel head, the video rows' final states come third (Model.headPixels makes the pixels of them). */
+export function Model.cachedVelocity(
+    self: Model,
+    r: Request,
+    tables: Tables,
+    sigma: f64,
+    audioSigma: f64,
+    video: Tensor,
+    audio: Tensor,
+    cache: mut StepCache,
+    frozen: bool = false,
+    span: Vec<i64> = [],
+    shown: bool = false,
+    shift: f64 = VIDEO_SHIFT
+): Vec<Tensor> throws string {
+    const a = self.arch; const l = r.layout;
+    const iv = indexOf(tables.times, 1.0 - sigma); const ia = l.audio > 0 ? indexOf(tables.times, 1.0 - audioSigma) : 0;
+    // A frozen target video (WanGP's audio from a control video) is clean: its rows are at the time of a clean condition.
+    const ifz = frozen ? indexOf(tables.times, AUDIO_CONDITION_TIME) : iv;
+    const ic = l.cond > 0 ? indexOf(tables.times, Math.max(1.0 - sigma, KEYFRAME_TIME)) : 0;
+    let map: Vec<i64> = [];
+    for (const tag of r.tags) { map.push(3 * iv + tag); }
+    for (const _ of range(0, l.cond)) { map.push(3 * ic + VIDEO); }
+    // Audio conditions, and the soundtrack's first frames of each channel, are clean (AUDIO_CONDITION_TIME).
+    const iac = l.condAudio > 0 || l.kept > 0 ? indexOf(tables.times, AUDIO_CONDITION_TIME) : 0;
+    for (const _ of range(0, l.condAudio)) { map.push(3 * iac + AUDIO); }
+    for (const i of range(0, l.audio)) { map.push(3 * (i % (l.audio / 2) < l.kept ? iac : ia) + AUDIO); }
+    for (const _ of range(0, l.video)) { map.push(3 * ifz + VIDEO); }
+    let values: Vec<f32> = []; for (const v of map) { values.push(f64(v)); }
+    let s = r.sequence; s.map = self.placed(TensorCore.fromData([map.length], values)); s.runs = runsOf(map);
+    // Block-sparse attention only below the request's noise level: nearer pure noise it makes another video.
+    const sparse = r.sparse;
+    if (sparse !== undefined && sigma <= r.sparseBelow) { s.sparse = sparse; }
+    let parts = [r.text];
+    if (l.cond > 0) { parts.push(r.cond); }
+    if (l.condAudio > 0) { parts.push(r.condAudio); }
+    if (l.audio > 0) { parts.push(affine(audio, self.head[AUDIO_IN], self.head[AUDIO_IN + 1], -1)); }
+    parts.push(affine(video, self.head[VIDEO_IN], self.head[VIDEO_IN + 1], -1));
+    let x = TensorCore.concat(parts, 0);
+    // The parts are a second copy of every row (F32 hidden): dropped before the blocks, or each pass holds both.
+    parts = [];
+    let pass = adaptedPass(self.blocks, self.extra);
+    const start = cacheStart(cache, x);
+    for (const i of range(0, a.layers)) {
+        x = pass.at(i).forward(a, x, tables.blocks[i], s);
+        if (i === 0) { const skip = cacheSkip(cache, start, x); if (skip.length > 0) { x = skip[0]; break; } }
+    }
+    pass.end();
+    cacheEnd(cache, start, x);
+    const first = l.text + l.cond + l.condAudio;
+    let seen: Vec<Tensor> = [];
+    if (shown && self.pixels.length > 0) { seen.push(x.slice(0, first + l.audio, first + l.audio + l.video)); }
+    // The final layer on the audio and video rows: the modulated norm (by timestep alone), then each output projection.
+    let rows: Vec<f32> = [];
+    for (const _ of range(0, l.audio)) { rows.push(f64(ia)); }
+    for (const _ of range(0, l.video)) { rows.push(f64(ifz)); }
+    const y = Linears.modulatedNorm(
+        x.slice(0, first, first + l.audio + l.video),
+        self.head[FINAL_NORM],
+        tables.final[0],
+        tables.final[1],
+        self.placed(TensorCore.fromData([rows.length], rows)),
+        a.finalEps
+    );
+    // A PDD checkpoint's pass takes the heads of the blocks it spans, each stream's by its own schedule.
+    const whole = span.length > 0 ? span : [0, self.bank];
+    const v = affine(
+        y.slice(0, l.audio, l.audio + l.video), self.spanned(VIDEO_OUT, whole, shift), self.spanned(VIDEO_OUT + 1, whole, shift), -1
+    );
+    if (l.audio === 0) { return [v, TensorCore.zeros([0, a.audio])].concat(seen); }
+    return [
+        v,
+        affine(y.slice(0, 0, l.audio), self.spanned(AUDIO_OUT, whole, AUDIO_SHIFT), self.spanned(AUDIO_OUT + 1, whole, AUDIO_SHIFT), -1)
+    ].concat(seen);
+}
+/** One pass of a PDD checkpoint (H3-Image) over request `r` of a picture: its rows `x` ([l.video, latents x 4], at
+ * the pass's sigma of Model.pdd) moved to the next sigma by Euler, with the pass's own output head. The tables are
+ * those of Model.prepareTimes(Model.pddTimes()). */
+export function Model.pddPass(self: Model, r: Request, tables: Tables, x: Tensor, pass: i64): Tensor throws string {
+    let off = stepCache(0.0);
+    const s = self.pdd[pass]; const next = self.pdd[pass + 1];
+    const out = self.cachedVelocity(r, tables, s, s, x, TensorCore.zeros([0, self.arch.audio]), off, false, [pass, pass + 1]);
+    return Flow.euler(x, out[0], next, s);
+}
+/** The timesteps of a PDD checkpoint's passes (t = 1 - sigma). */
+export function Model.pddTimes(self: Model): Vec<f64> {
+    let times: Vec<f64> = [];
+    for (const i of range(0, self.pdd.length - 1)) { times.push(1.0 - self.pdd[i]); }
+    return times;
+}
+
+/** x times the scalar c, where x is. */
+export function scaled(x: Tensor, c: f64): Lazy {
+    const t = TensorCore.full([1], c);
+    const g = x.gpu();
+    if (g !== undefined) {
+        return TensorLazy.lazy(x).mul(TensorLazy.lazy(t.on(g)));
+    } else {
+        return TensorLazy.lazy(x).mul(TensorLazy.lazy(t));
+    }
+}
+/** The audio rows `au` (two channels of `half` rows) with `f` applied but to the first `kept` rows of each channel. */
+function afterKept(au: Tensor, kept: i64, half: i64, f: (t: Tensor) => Tensor): Tensor {
+    if (kept === 0) { return f(au); }
+    return TensorCore.concat(
+        [
+            au.slice(0, 0, kept),
+            f(au.slice(0, kept, half)),
+            au.slice(0, half, half + kept),
+            f(au.slice(0, half + kept, 2 * half))
+        ],
+        0
+    );
+}
+/** The clean rows of request `r` from the noise rows `video` and `audio`, in `steps` Euler passes over H3's two
+ * schedules (the video's shifted by `shift`, the audio's by AUDIO_SHIFT): [video, audio], f32 where the model runs. The
+ * schedule's tables are those Model.prepare keeps, else made for this request. `cache` is the caller's step cache
+ * (stepCache(0.0) runs every block, as production does: at 0.2, 2 of 6 passes skip and the video moves 15.7 dB from
+ * the full one). Passes `from` to `to` - 1 run (all by default), from rows at pass `from`, so a caller that runs
+ * them one at a time keeps one cache across them. `solver` is "euler" or "res_multistep" (WanGP's second order RES: the
+ * audio then moves on the video's schedule, which the last pass undoes; the result holds the denoised samples of the
+ * last pass after the two rows, and `old` is what a call before gave back of them). A `frozen` video stays as given, at
+ * the time of a clean condition (WanGP's target video condition). */
+export function Model.sample(
+    self: Model,
+    r: Request,
+    steps: i64,
+    shift: f64,
+    video: Tensor,
+    audio: Tensor,
+    cache: mut StepCache,
+    from: i64 = 0,
+    to: i64 = -1,
+    solver: string = "euler",
+    old: Vec<Tensor> = [],
+    frozen: bool = false
+): Vec<Tensor> throws string {
+    const sv = self.sigmas(steps, shift); const sa = self.sigmas(steps, AUDIO_SHIFT);
+    if (sv.length !== sa.length) {
+        throw `shift ${shift} repeats a sigma of the video's schedule but not of the audio's`;
+    }
+    const tables = self.schedule(steps, shift);
+    let v = self.placed(video); let au = self.placed(audio);
+    const kept = r.layout.kept; const half = r.layout.audio / 2;
+    const end = to < 0 ? sv.length - 1 : Math.minI64(to, sv.length - 1);
+    let res: Vec<Vec<f64>> = []; if (solver === "res_multistep") { res = Flow.resCoefficients(sv); }
+    let shown: Vec<Tensor> = [];
+    let last = old;
+    for (const i of range(from, end)) {
+        const none: Vec<i64> = []; const span = self.bank > 1 ? bankSpan(self.bank, sv[i], sv[i + 1], shift) : none;
+        if (res.length > 0) {
+            const native = afterKept(au, kept, half, t => {
+                return scaled(t, sa[i] / sv[i]).eval();
+            });
+            const velocity = self.cachedVelocity(r, tables, sv[i], sa[i], v, native, cache, frozen, span, false, shift);
+            const denoised = scaled(velocity[0], sv[i]).add(TensorLazy.lazy(v)).eval();
+            const sound = scaled(scaled(velocity[1], sa[i]).add(TensorLazy.lazy(native)).eval(), shift / 3.0).eval();
+            const next = Flow.resStep(au, sound, last.length > 0 ? [last[1]] : [], res[i]);
+            if (!frozen) { v = Flow.resStep(v, denoised, last.length > 0 ? [last[0]] : [], res[i]); }
+            au = kept === 0 ? next : TensorCore.concat(
+                [
+                    au.slice(0, 0, kept),
+                    next.slice(0, kept, half),
+                    au.slice(0, half, half + kept),
+                    next.slice(0, half + kept, 2 * half)
+                ],
+                0
+            );
+            last = [denoised, sound];
+            continue;
+        }
+        // The last pass of a model with a pixel head gives the video's pixels (third).
+        const out = self.cachedVelocity(r, tables, sv[i], sa[i], v, au, cache, frozen, span, i === sv.length - 2 && !frozen, shift);
+        if (out.length > 2) { shown = [out[2]]; }
+        const moved = Flow.euler(au, out[1], sa[i + 1], sa[i]);
+        if (!frozen) { v = Flow.euler(v, out[0], sv[i + 1], sv[i]); }
+        // A soundtrack's first frames of each channel stay as given.
+        au = kept === 0 ? moved : TensorCore.concat(
+            [
+                au.slice(0, 0, kept),
+                moved.slice(0, kept, half),
+                au.slice(0, half, half + kept),
+                moved.slice(0, half + kept, 2 * half)
+            ],
+            0
+        );
+    }
+    if (res.length > 0) {
+        if (end === sv.length - 1) {
+            au = afterKept(au, kept, half, t => { return scaled(t, 3.0 / shift).eval(); });
+        }
+        return [v, au, last[0], last[1]];
+    }
+    return [v, au].concat(shown);
+}

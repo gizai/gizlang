@@ -1,0 +1,597 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A standby: a server that applies its primary's log (vokdb --primary host:port). It speaks to
+// the primary as an ordinary client (vok/sql/postgres, the same password) with REPLICATION
+// statements, which the primary's server answers as a superuser's (db/server/server.vok):
+//
+//   REPLICATION BASE            an online backup: its LSN, completion label, file names and
+//                               a slot, which keeps the primary's log from that LSN on
+//   REPLICATION FILE index off  up to CHUNK bytes of a backup file (base64; empty at its end)
+//   REPLICATION DONE            release the connection's private backup directory
+//   REPLICATION LOG from done slot  whole log frames from `from` (base64), waiting up to WAIT
+//                               ms for a commit when there are none; `done`, the standby's
+//                               durable end, moves its slot
+//   REPLICATION SLOTS | DROP slot   the slots and their LSNs; drop one of a standby gone for good
+//
+// An empty directory is filled by the restore owner (files, then MANIFEST last, so a copy cut
+// short leaves no MANIFEST and starts again). The log then streams into the engine's loop over
+// a stream pair (follow) and is applied there (Engine.receive), so the standby's log is the
+// primary's byte for byte from the base's LSN: a restart replays it and asks for what follows.
+// The slot (file PRIMARY_SLOT here, SLOTS on the primary) keeps the primary's log while the
+// standby is away, restarted or behind, as PostgreSQL's replication slots do: a standby that
+// will not come back must have its slot dropped, or the primary's log grows without end.
+import {Stream, Dir, READ, WRITE, CREATE, TRUNCATE} from "vok/system";
+import * as Task from "vok/task";
+import * as Pg from "vok/sql/postgres";
+import {parseI64, writeU32BE, writeU64BE, unsigned, asciiAlpha, asciiDigit} from "vok/text";
+import {Engine, StorageContext, rewind} from "../core/engine.vok";
+import {installReplicationBase} from "../core/backup.vok";
+import {DbError, dbError, ioError} from "@vok/model/error";
+import {diskOf, ResourcePolicy} from "@vok/storage/disk";
+import {
+    History, Term, Vote, Ballot, validId, newHistory, readHistory, writeHistory, readVote, writeVote, termsOf, forkOf
+} from "../core/history.vok";
+export {History, newHistory, readHistory, writeHistory} from "../core/history.vok";
+
+/** The bytes one REPLICATION FILE or LOG answer carries at most. */
+export const CHUNK: i64 = 4194304;
+/** How long a REPLICATION LOG with nothing to send waits for a commit. */
+export const WAIT: i64 = 10000;
+/** The startup code of the stream that carries the log into the engine's loop. */
+export const FEED: i64 = 1195984198;
+
+/** A materialized online backup has no live primary-root retention owner. The connection
+ * closes its private directory on DONE, error or disconnect. WAL retention is durable. */
+export type ReplicationBackup = {dir: Dir; files: Vec<string>; lsn: i64; label: bytes; slot: i64;};
+/** The base of a standby named NODE ("" none): a backup of this primary, and a new slot that keeps the log from its cut. */
+export function replicationBackup(
+    engine: mut Engine, storage: mut StorageContext, policy: ResourcePolicy, node: string
+): ReplicationBackup throws DbError {
+    const dir = sys.temporaryDir().mapErr(ioError);
+    try { return prepareBackup(engine, storage, policy, dir, node); } catch (error) {
+        dir.dispose();
+        throw error;
+    }
+}
+function prepareBackup(
+    engine: mut Engine, storage: mut StorageContext, policy: ResourcePolicy, dir: Dir, node: string
+): ReplicationBackup throws DbError {
+    const disk = diskOf(dir);
+    const lsn = engine.backupWithContext(disk, sys.time(), storage, policy);
+    const files = disk.list("").mapErr(ioError); const label = disk.readFile("BACKUP_LABEL").mapErr(ioError);
+    // The slot is a record of the log (Engine.createSlot): every node that replays the log holds it. A crash before
+    // its commit is synced loses it, and the standby is told to base again.
+    let tx = engine.begin(); tx.admitted = true;
+    let slot: i64 = 0;
+    try { slot = engine.createSlot(tx, lsn, node); } catch (error) { engine.abandon(tx); throw error; }
+    engine.commitWithContext(tx, storage, policy);
+    engine.refreshSlots();
+    return {dir: dir, files: files, lsn: lsn, label: label, slot: slot};
+}
+export function ReplicationBackup.dispose(self: ReplicationBackup): bool { return self.dir.dispose(); }
+export function ReplicationBackup.chunk(self: ReplicationBackup, index: i64, offset: i64): bytes throws DbError {
+    if (index < 0 || index >= self.files.length || offset < 0) {
+        throw dbError({ kind: "invalid" }, "invalid backup file ordinal or offset");
+    }
+    const file = diskOf(self.dir).open(self.files[index], READ).mapErr(ioError);
+    let data = b"";
+    let failure: Option<DbError> = undefined;
+    try { data = file.readAt(offset, CHUNK).mapErr(ioError); } catch (error) { failure = error; }
+    const closed = file.dispose();
+    if (!closed) { throw dbError({ kind: "io" }, "close backup file failed"); }
+    if (failure !== undefined) { throw failure; }
+    return data;
+}
+
+/** The primary a standby follows: its address, the login, the standby's slot on it and the branch it serves; NODE is the
+ * standby's own name (Options.node), which its slot carries. */
+export type Primary = {
+    /** host:port, the user the standby logs in as (a superuser: the server's password) and its slot
+     * there (fetchBase). */
+    host: string;
+    port: i64;
+    user: string;
+    password: string;
+    slot: i64;
+    history: string;
+    node: string;
+};
+/* One durable branch identity and role. Promotion forks it: equal LSNs on two branches are
+ * never evidence that their commits agree. An old branch rejoins only through a fresh base. */
+/* A failed role sync is uncertain disk state: keep recovery and stop writes until reopened. */
+/** The history of this standby promoted to lead TERM (0: the term past every term it saw, as pg_promote asks): a new branch
+ * from the end of its log, and its vote in TERM for itself (NODE). */
+export function promoteHistory(engine: mut Engine, term: i64, node: string): History throws DbError {
+    if (!engine.standby) { throw dbError({ kind: "not_ready" }, "recovery is not in progress"); }
+    if (engine.failed !== "") { throw dbError({ kind: "stopped" }, engine.failed); }
+    try { engine.log.requirePublished(); } catch (error) {
+        throw dbError(
+            { kind: "conflict" }, `promotion requires a fully published replication frame: ${error.message()}`
+        );
+    }
+    // The new branch begins its term at the end of its log: by default past every term this node saw, its log's and its vote's.
+    let terms: Vec<Term> = []; let vote: Vote = { term: 0, votedFor: "" };
+    try {
+        const saved = readHistory(engine.dir);
+        if (saved !== undefined) { terms = saved.terms; }
+    } catch (m) {
+        throw dbError({ kind: "corrupt" }, m);
+    }
+    try { vote = readVote(engine.dir); } catch (m) { throw dbError({ kind: "corrupt" }, m); }
+    let seen = vote.term;
+    if (terms.length > 0 && terms[terms.length - 1].term > seen) { seen = terms[terms.length - 1].term; }
+    let next = term; if (next === 0) { next = seen + 1; }
+    if (next <= seen && !(next === vote.term && vote.votedFor === node && node !== "")) {
+        throw dbError({ kind: "conflict" }, `term ${next} is not past this node's term ${seen}`);
+    }
+    let h: History = { id: "", upstream: "", slot: 0, promoted: true, terms: terms };
+    try { const fresh = new History(); h.id = fresh.id; } catch (m) { throw dbError({ kind: "io" }, m); }
+    h.terms.push({ term: next, branch: h.id, lsn: engine.log.end });
+    // The vote first: a node's term is never below its log's. An uncertain sync stops the engine, as the history's does.
+    let voted = false; let why = "";
+    try {
+        const synced = writeVote(engine.dir, { term: next, votedFor: node });
+        voted = synced;
+    } catch (e) {
+        why = `: ${e.message()}`;
+    }
+    if (!voted) {
+        engine.stop(`promotion vote was not durably synced${why}`);
+        throw dbError({ kind: "io" }, engine.failed);
+    }
+    try { writeHistory(engine.dir, h); } catch (e) {
+        engine.stop(`promotion history was not durably synced: ${e.message()}`);
+        throw dbError({ kind: "io" }, engine.failed);
+    }
+    engine.standby = false; engine.history = h.id;
+    return h;
+}
+export function primaryOf(spec: string, password: string, node: string): Option<Primary> {
+    const at = spec.byteLastIndexOf(":");
+    if (at <= 0) { return undefined; }
+    const matched = parseI64(spec.byteSlice(at + 1, spec.byteLength)).option();
+    if (matched !== undefined) {
+        const port = matched;
+        if (port < 1 || port > 65535) { return undefined; }
+        return {
+        host: spec.byteSlice(0, at),
+        port: port,
+        user: "postgres",
+        password: password,
+        slot: 0,
+        history: "",
+        node: node
+        };
+    } else { return undefined; }
+}
+/** Whether NAME is a node's host:port: a host of letters, digits, dots and dashes, and a port 1 to 65535. A REPLICATION
+ * statement carries it as text. */
+export function nodeName(name: string): bool {
+    if (primaryOf(name, "", "") === undefined) { return false; }
+    for (const c of utf8(name)) {
+        const word = asciiAlpha(c) || asciiDigit(c);
+        if (!word && c !== 46u && c !== 45u && c !== 58u) { return false; }
+    }
+    return true;
+}
+function writeAll(stream: Stream, data: bytes): void throws string {
+    let at: i64 = 0;
+    while (at < data.length) {
+        const chunk = at === 0 ? data : data.slice(at, data.length);
+        const n = stream.write(chunk).mapErr(e => e.message());
+        if (n <= 0) { throw "short write"; }
+        at += n;
+    }
+}
+function connectTo(p: Primary): Pg.Connection throws string {
+    let c: Pg.Connection;
+    try {
+        c = Pg.connect(
+            { host: p.host, port: p.port, user: p.user, password: p.password, database: "postgres" }
+        );
+    } catch (e) {
+        throw `connect to the primary ${p.host}:${p.port}: ${e.message}`;
+    }
+    try {
+        c.timeout(WAIT + 2000);
+    } catch (e) {
+        c.dispose();
+        throw `connect to the primary ${p.host}:${p.port}: ${e.message}`;
+    }
+    return c;
+}
+function ask(c: Pg.Connection, sql: string): Vec<Vec<Option<string>>> throws string {
+    try {
+        const rs = c.exec(sql); if (rs.length === 0) { return []; }
+        return rs[0].rows;
+    } catch (e) { throw `${sql}: ${e.message}`; }
+}
+function decoded(v: Option<string>): bytes throws string {
+    const t = v;
+    if (t !== undefined) {
+        const b = t.base64Decode();
+        if (b !== undefined) { return b; }
+    }
+    throw "the primary sent malformed data";
+}
+function number(v: Option<string>): i64 throws string {
+    const t = v;
+    if (t !== undefined) {
+        const matched = t.parseI64().option();
+        if (matched !== undefined) { return matched; }
+    }
+    throw "the primary sent a malformed number";
+}
+
+/** How long a voter waits for an answer of a peer in an election: a peer silent for longer counts as down. */
+const ASK_MS: i64 = 500;
+/** How long a node that rejoins waits for its slot: the leader writes the slot durably first, which on a busy disk
+ * passed the election's wait, and the node, its log already cut, did not start. */
+const JOIN_MS: i64 = 10000;
+/** SQL's answer from PEER within WAIT ms, as NODE with the cluster's PASSWORD. */
+type PeerReply = { rows: Vec<Vec<Option<string>>>; err: string; };
+function askPeer(
+    peer: string, password: string, node: string, sql: string, wait: i64 = ASK_MS
+): Vec<Vec<Option<string>>> throws string {
+    const p = primaryOf(peer, password, node);
+    if (p === undefined) { throw `not a node: ${peer}`; }
+    let reply: PeerReply = { rows: [], err: "" };
+    try {
+        // Connection is opened and disposed strictly inside Task.within so no Stream escapes a completed child task.
+        reply = Task.within(wait, (): PeerReply => {
+            let out: PeerReply = { rows: [], err: "" };
+            let conn: Option<Pg.Connection> = undefined;
+            try {
+                conn = Pg.connect(
+                    { host: p.host, port: p.port, user: p.user, password: p.password, database: "postgres" }
+                );
+            } catch (e) { out.err = e.message; }
+            if (conn !== undefined) {
+                const c = conn!;
+                try {
+                    try { c.timeout(wait); } catch (te) { out.err = te.message; }
+                    if (out.err === "") {
+                        try { out.rows = ask(c, sql); } catch (ae) { out.err = ae; }
+                    }
+                } finally {
+                    c.dispose();
+                }
+            }
+            return out;
+        });
+    } catch (e) { throw e.message; }
+    if (reply.err !== "") { throw reply.err; }
+    return reply.rows;
+}
+/** What a peer says of itself (REPLICATION IDENTITY): its branch and terms, whether it is a primary, its term (its vote's)
+ * and whether it heard from a leader within its election timeout (a primary has). */
+export type Seen = { peer: string; branch: string; terms: Vec<Term>; primary: bool; term: i64; led: bool; };
+/** The identities of the PEERS that answered, one line each (seenOf reads them), and a last line ".": a task's answer
+ * crosses to the server's loop as text, and "" is a round still running. */
+export function seek(peers: Vec<string>, password: string, node: string): string {
+    let tasks: Vec<Task.Task<string>> = [];
+    for (const peer of peers) {
+        const target = peer;
+        tasks.push(Task.spawn((): string => {
+            let rows: Vec<Vec<Option<string>>> = [];
+            try { rows = askPeer(target, password, node, "REPLICATION IDENTITY"); } catch { return ""; }
+            if (rows.length === 1 && rows[0].length === 5) {
+                let line = target; for (const v of rows[0]) { line += `\t${v ?? ""}`; }
+                return `${line}\n`;
+            }
+            return "";
+        }));
+    }
+    let out = "";
+    for (const t of tasks) {
+        try { out += Task.join(t); } catch {}
+    }
+    return `${out}.`;
+}
+/** The peers' identities of a seek's TEXT; a malformed line is a peer that did not answer. */
+export function seenOf(text: string): Vec<Seen> {
+    let out: Vec<Seen> = [];
+    for (const line of text.split("\n")) {
+        const f = line.split("\t");
+        if (f.length !== 6) { continue; }
+        const terms = termsOf(f[2]); const term = parseI64(f[4]).valueOr(-1);
+        if (terms === undefined || term < 0 || !validId(f[1])) { continue; }
+        out.push({ peer: f[0], branch: f[1], terms: terms, primary: f[3] === "t", term: term, led: f[5] === "t" });
+    }
+    return out;
+}
+/** Asks each of PEERS for its vote on B in parallel: "GRANTED HIGHEST", how many granted it and the highest term one answered. */
+export function canvass(peers: Vec<string>, password: string, b: Ballot): string {
+    const sql = `REPLICATION VOTE ${b.term} ${b.lastTerm} ${b.lastLsn} '${b.candidate}'`;
+    let tasks: Vec<Task.Task<[i64, i64]>> = [];
+    for (const peer of peers) {
+        const target = peer;
+        tasks.push(Task.spawn((): [i64, i64] => {
+            let rows: Vec<Vec<Option<string>>> = [];
+            try { rows = askPeer(target, password, b.candidate, sql); } catch { return [0, b.term]; }
+            if (rows.length === 1 && rows[0].length === 2) {
+                const term = parseI64(rows[0][0] ?? "").valueOr(-1);
+                const yes = term === b.term && rows[0][1] === "t" ? 1 : 0;
+                return [yes, term > b.term ? term : b.term];
+            }
+            return [0, b.term];
+        }));
+    }
+    let granted: i64 = 0; let highest = b.term;
+    for (const t of tasks) {
+        try {
+            const [yes, term] = Task.join(t);
+            granted += yes;
+            if (term > highest) { highest = term; }
+        } catch {}
+    }
+    return `${granted} ${highest}`;
+}
+
+/** A voter at its start whose peers name a primary of a later term that its history is not on: its log is cut where the
+ * two part (engine.vok rewind), the leader keeps a new slot of this node from there (REPLICATION JOIN), and the node
+ * follows it as a standby. None: no such leader answered, and the node starts as it was. */
+export function rejoin(
+    peers: Vec<string>, password: string, node: string, folder: Dir, h: History
+): Option<Primary> throws string {
+    if (node === "") { return undefined; }
+    const seen = seenOf(seek(peers, password, node));
+    let at: i64 = -1;
+    for (const i of range(0, seen.length)) {
+        if (seen[i].primary && (at < 0 || seen[i].term > seen[at].term)) { at = i; }
+    }
+    if (at < 0) { return undefined; }
+    const leader = seen[at];
+    if (leader.branch === h.upstream || leader.terms[leader.terms.length - 1].term < h.lastTerm()) { return undefined; }
+    const fork = forkOf(h.terms, leader.terms);
+    if (fork < 0) {
+        throw `the leader ${leader.peer} shares no term with this node: base it again from an empty directory`;
+    }
+    // Validate REPLICATION JOIN on the leader before destructively rewinding the local WAL.
+    const chosen = leader!;
+    let slot: i64 = 0;
+    let rows: Vec<Vec<Option<string>>> = [];
+    try {
+        rows = askPeer(chosen.peer, password, node, `REPLICATION JOIN ${fork} '${node}'`, JOIN_MS);
+    } catch (m) { throw `join ${chosen.peer}: ${m}`; }
+    if (rows.length === 1 && rows[0].length === 1) { slot = parseI64(rows[0][0] ?? "").valueOr(0); }
+    if (slot <= 0) { throw `join ${chosen.peer}: no slot`; }
+    const disk = diskOf(folder);
+    let end: i64 = 0;
+    try {
+        const n = rewind(disk, fork); end = n;
+    } catch (m) {
+        try { askPeer(chosen.peer, password, node, `REPLICATION DROP ${slot}`, ASK_MS); } catch {}
+        throw m.message;
+    }
+    if (end !== fork) {
+        try {
+            const r2 = askPeer(chosen.peer, password, node, `REPLICATION JOIN ${end} '${node}'`, JOIN_MS);
+            if (r2.length === 1 && r2[0].length === 1) {
+                const s2 = parseI64(r2[0][0] ?? "").valueOr(0);
+                if (s2 > 0) {
+                    try { askPeer(chosen.peer, password, node, `REPLICATION DROP ${slot}`, ASK_MS); } catch {}
+                    slot = s2;
+                }
+            }
+        } catch {}
+    }
+    const next: History = {
+        id: chosen.branch, upstream: chosen.branch, slot: slot, promoted: false, terms: chosen.terms
+    };
+    writeHistory(disk, next).mapErr(e => `persist the rejoined history: ${e.message()}`);
+    console.log(`vokdb pg: rejoined ${chosen.peer}, the leader of term ${chosen.term}, from LSN ${end} (slot ${slot})`);
+    let p = primaryOf(chosen.peer, password, node)!; p.slot = slot; p.history = chosen.branch;
+    return p;
+}
+
+/** The standby's slot on its primary; an empty `dir` is filled from the primary's base first. */
+export function fetchBase(p: Primary, dir: Dir): Primary throws string {
+    let manifest = true;
+    try { dir.info("MANIFEST"); } catch { manifest = false; }
+    if (manifest) {
+        const h = readHistory(diskOf(dir));
+        if (h !== undefined) {
+            if (h.upstream !== "") { let q = p; q.slot = h.slot; q.history = h.upstream; return q; }
+        }
+        throw "--dir holds no verifiable standby history: preserve it and rebase into an empty directory";
+    }
+    const staged = sys.temporaryDir().mapErr(e => `stage the primary's backup: ${e.message()}`);
+    let connection: Pg.Connection | undefined = undefined;
+    try { const c = connectTo(p); connection = c; } catch (message) { staged.dispose(); throw message; }
+    const c = connection!;
+    try {
+        return copyBase(c, p, dir, staged);
+    } finally {
+        staged.dispose();
+        c.dispose();
+    }
+}
+function copyBase(c: Pg.Connection, p: Primary, dir: Dir, staged: Dir): Primary throws string {
+    const identity = ask(c, "REPLICATION IDENTITY");
+    if (identity.length !== 1 || identity[0].length !== 5) { throw "the primary sent no branch identity"; }
+    let branch = identity[0][0] ?? "";
+    if (!validId(branch)) { throw "the primary sent a malformed branch identity"; }
+    const terms = termsOf(identity[0][1] ?? "");
+    if (terms === undefined || terms[terms.length - 1].branch !== branch) { throw "the primary sent malformed terms"; }
+    const previous2 = readHistory(diskOf(dir));
+    if (previous2 !== undefined) {
+        if (previous2.upstream !== branch) {
+            throw "interrupted base has a different history: preserve it and rebase into an empty directory";
+        }
+        // The previous incomplete copy recorded its own slot. Release only on the same
+        // branch; an unrecorded orphan remains visible for explicit operator cleanup.
+        try {
+            c.exec(`REPLICATION DROP ${previous2.slot}`);
+        } catch (e) {
+            if (e.sqlstate !== "42704") { throw `release interrupted base slot: ${e.message}`; }
+        }
+    }
+    const rows = ask(c, p.node === "" ? "REPLICATION BASE" : `REPLICATION BASE '${p.node}'`);
+    if (rows.length !== 1 || rows[0].length !== 4) {
+        throw "the primary answered REPLICATION BASE with no base";
+    }
+    const lsn = number(rows[0][0]);
+    const label = decoded(rows[0][1]);
+    const slot = number(rows[0][3]);
+    if (lsn < 0 || slot < 1) { throw "the primary sent an invalid backup coordinate"; }
+    const h: History = { id: branch, upstream: branch, slot: slot, promoted: false, terms: terms };
+    // Record the allocated slot before copying. A retry can release it on this branch.
+    writeHistory(diskOf(dir), h).mapErr(e => `write standby history: ${e.message()}`);
+    let names: Vec<string> = [];
+    const text = rows[0][2];
+    if (text !== undefined) { names = text.split(","); }
+    for (const index of range(0, names.length)) {
+        const name = names[index];
+        if (
+            name === ""
+                || name === "."
+                || name === ".."
+                || name.includes("/")
+                || name.includes("\\")
+                || name === "LOCK"
+                || name === "REPLICATION_HISTORY"
+                || name === "REPLICATION_VOTE"
+                || name === "PRIMARY_SLOT"
+        ) {
+            throw "the primary sent an invalid backup file name";
+        }
+        for (const previous of range(0, index)) {
+            if (names[previous] === name) { throw "the primary sent a duplicate backup file"; }
+        }
+        const file = staged.open(name, WRITE | CREATE | TRUNCATE).mapErr(e => `a backup file: ${e.message()}`);
+        let closed = false;
+        try { copyFile(c, index, file); } finally { closed = file.dispose(); }
+        if (!closed) { throw "close a backup file failed"; }
+    }
+    if (staged.readFile("BACKUP_LABEL").mapErr(e => `backup completion label: ${e.message()}`) !== label) {
+        throw "the primary sent a different backup completion label";
+    }
+    const finalIdentity = ask(c, "REPLICATION IDENTITY");
+    if (finalIdentity.length !== 1 || finalIdentity[0].length !== 5 || (finalIdentity[0][0] ?? "") !== branch) {
+        throw "primary history changed during base copy: restart the copy from an empty directory";
+    }
+    // Immutable provenance also makes a missing role/history file fail closed on reopen.
+    dir.replaceFile("PRIMARY_SLOT", utf8(`${slot}`)).mapErr(e => `write standby provenance: ${e.message()}`);
+    const restored = installReplicationBase(diskOf(staged), diskOf(dir));
+    if (restored.end !== lsn) {
+        throw "the restored backup differs from the primary's WAL start position";
+    }
+    dir.sync().mapErr(e => `sync: ${e.message()}`);
+    ask(c, "REPLICATION DONE");
+    console.log(`vokdb pg: standby based on the primary's checkpoint at LSN ${lsn} (slot ${slot})`);
+    let q = p; q.slot = slot; q.history = branch; return q;
+}
+function copyFile(c: Pg.Connection, index: i64, file: Stream): bool throws string {
+    let offset: i64 = 0;
+    while (true) {
+        const part = ask(c, `REPLICATION FILE ${index} ${offset}`);
+        if (part.length !== 1 || part[0].length !== 1) {
+            throw "the primary answered REPLICATION FILE with no data";
+        }
+        const chunk = decoded(part[0][0]);
+        if (chunk.length > CHUNK) { throw "the primary sent an oversized backup chunk"; }
+        if (chunk.length === 0) { break; }
+        const written = file.write(chunk).mapErr(e => `write a backup file: ${e.message()}`);
+        if (written !== chunk.length) { throw "short backup file write"; }
+        offset += chunk.length;
+    }
+    if (!file.sync().mapErr(e => `sync a backup file: ${e.message()}`)) { throw "sync a backup file: refused"; }
+    return true;
+}
+
+/** Streams the primary's log from `from` into `feed` (the engine's loop applies it and stores
+ * its durable end in `applied`) until `stop` is set (pg_promote). A lost connection is
+ * reconnected after a second; an answer the primary refuses (the log was removed) is printed
+ * and retried as well, so the operator sees it and can base the standby again. Each request
+ * carries this node's term (`term`), and each answer stores its time in `contact` (the
+ * election's clock). A new `upstream` ("host:port BRANCH", set by an election) is followed
+ * from the next request on. */
+export function follow(
+    p: Primary,
+    feed: Stream,
+    token: bytes,
+    from: i64,
+    applied: Task.Cell<i64>,
+    stop: Task.Cell<bool>,
+    error: Task.Cell<string>,
+    hand: Hand
+): void {
+    let hello = b"";
+    writeU32BE(hello, unsigned(8 + token.length, 32));
+    writeU32BE(hello, unsigned(FEED, 32));
+    hello += token;
+    try { writeAll(feed, hello); } catch { feed.dispose(); return; }
+    let next = from;
+    let said = "";
+    let leader = p;
+    while (!stop.load()) {
+        const moved = hand.upstream.version();
+        const to = hand.upstream.load().split(" ");
+        if (to.length === 2) {
+            const q = primaryOf(to[0], p.password, p.node);
+            if (q !== undefined) { leader.host = q.host; leader.port = q.port; leader.history = to[1]; }
+        }
+        let linked: Option<Pg.Connection> = undefined;
+        try { linked = Option.some(connectTo(leader)); } catch (m) {
+            if (!stop.load()) { error.store(m); }
+            if (m !== said) { console.log(`vokdb pg: replication: ${m}`); said = m; }
+        }
+        if (linked === undefined) {
+            if (!stop.load()) { hand.upstream.wait(moved, 1000); }
+            continue;
+        }
+        const c = linked;
+        // Asked again from the durable end: what was fed but not applied comes again.
+        next = applied.load();
+        while (!stop.load() && hand.upstream.version() === moved) {
+            const sql = `REPLICATION LOG ${next} ${applied.load()} ${leader.slot} ${hand.term.load()} ` +
+                `'${leader.history}'`;
+            let rows: Vec<Vec<Option<string>>> = [];
+            try { rows = ask(c, sql); } catch (m) {
+                // Never overwrite a promoted/stepped-down node's replicationError after follow has been stopped.
+                if (!stop.load()) { error.store(m); }
+                if (m !== said) { console.log(`vokdb pg: replication: ${m}`); said = m; }
+                break;
+            }
+            if (stop.load()) { break; }
+            said = ""; error.store(""); hand.contact.store(Task.now());
+            if (rows.length === 0) { continue; }
+            if (rows.length !== 1 || rows[0].length !== 3) {
+                error.store("malformed log response");
+                console.log("vokdb pg: replication: malformed log response");
+                break;
+            }
+            // A malformed commit point leaves the last one stored.
+            try { hand.committed.store(number(rows[0][2])); } catch {}
+            // Nothing new: the answer carries the commit point alone.
+            if ((rows[0][1] ?? "") === "") { continue; }
+            let got: i64 = 0;
+            try { got = number(rows[0][0]); } catch (m) { error.store(m); break; }
+            if (got !== next) {
+                error.store("primary answered with a different LSN");
+                console.log("vokdb pg: replication: primary answered with a different LSN");
+                break;
+            }
+            let data = b"";
+            try { data = decoded(rows[0][1]); } catch (m) { error.store(m); break; }
+            let rec = b"";
+            writeU64BE(rec, u64(next));
+            writeU32BE(rec, unsigned(data.length, 32));
+            rec += data;
+            try { writeAll(feed, rec); } catch { c.dispose(); feed.dispose(); return; }
+            next += data.length;
+        }
+        c.dispose();
+        // A lost leader is asked again after a second; a new one (or a stop, server.vok wakeFollow) at once.
+        if (!stop.load()) { hand.upstream.wait(moved, 1000); }
+    }
+    feed.dispose();
+}
+/** What the server's loop and its follow loop share for elections (Options.peers): when the follow loop last had an answer
+ * (CONTACT, Task.now()), this node's term (TERM, its vote's), the leader to follow (UPSTREAM, "host:port BRANCH"; "" the
+ * primary of --primary), and the LSN a majority of the voters holds by the leader's last answer (COMMITTED). */
+export type Hand = {
+    contact: Task.Cell<i64>; term: Task.Cell<i64>; upstream: Task.Cell<string>; committed: Task.Cell<i64>;
+};

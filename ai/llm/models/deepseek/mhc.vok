@@ -1,0 +1,838 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/deepseek/mhc: DeepSeek-V4.1 Sinkhorn Manifold-Constrained Hyper-Connections (mHC) GPU kernels,
+// layer execution, and multi-GPU TP+EP Sinkhorn main loop.
+import * as Math from "vok/math";
+import {Buffer, Gpu, GpuMesh, MESH_MAX_CTAS, emitMeshBarrier} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+import * as RowOps from "../../../netops/rows.vok";
+import {launchExperts} from "../../flash.vok";
+import {linear} from "../../gemm.vok";
+import {launchStreams} from "../../streams.vok";
+import {Engine, F_H, F_O, F_U, Layer, W_MAP, W_P, W_SCRATCH, W_X, W_Y, addressAt} from "../../state.vok";
+import {launchCsa2Attention, launchEngramLayer} from "./csa2.vok";
+import {launchMlaAttention} from "./mla.vok";
+
+// ---- Sinkhorn Manifold-Constrained Hyper-Connections (mHC) Kernels -------------------------------------------------
+
+/** K-split parallel mHC projection for small `rows` (`rows <= 3`, e.g. B=1 decode): launches `rows * outCols * kSplits`
+ * CTAs (192 CTAs for B=1, saturating all 170+ SMs on Blackwell/Hopper) and writes partial dot products + `ss` into
+ * `partials[(sp * rows + r) * (outCols + 1) + {0..outCols}]` for zero-launch reduction inside `sinkhornPreKernel` warp 0. */
+function sinkhornProjSplitKernel(dim: i64, hc: i64, kSplits: i64): Kernel {
+    const outCols = hc * (hc + 2);
+    const flatDim = hc * dim;
+    const stride = outCols + 1;
+    assert(flatDim % (4 * kSplits) === 0);
+    const chunk = flatDim / kSplits;
+    let k = K.kernel("mhc_proj_sp", 256);
+    const partials = k.buffer("partials", K.E_F32);
+    const h = k.buffer("h", K.E_F32);
+    const fn = k.buffer("fn", K.E_F32);
+    const rows = k.scalar("rows");
+    const b = k.gid(); const t = k.tid();
+    const ro = k.mul(rows, k.long(outCols));
+    const sp = k.udiv(b, ro); const rem = k.urem(b, ro);
+    const r = k.udiv(rem, k.long(outCols)); const o = k.urem(rem, k.long(outCols));
+    const hBase = k.mul(r, k.long(flatDim));
+    const fBase = k.mul(o, k.long(flatDim));
+    const k0 = k.mul(sp, k.long(chunk));
+    const k1 = k.add(k0, k.long(chunk));
+    const ss = k.variable(k.float(0.0));
+    const dot = k.variable(k.float(0.0));
+    const isZero = k.eq(o, k.long(0));
+    const j = k.repeat(k.add(k0, k.mul(t, k.long(4))), k1, k.long(1024));
+    const hv = k.load4(h, k.add(hBase, j), k.truth(true));
+    const fv = k.load4(fn, k.add(fBase, j), k.truth(true));
+    let lsq = k.float(0.0); let ldot = k.float(0.0);
+    for (const q of range(0, 4)) {
+        const xv = k.lane(hv, q);
+        lsq = k.fma(xv, xv, lsq);
+        ldot = k.fma(xv, k.lane(fv, q), ldot);
+    }
+    k.set(dot, k.add(k.get(dot), ldot));
+    k.when(isZero); k.set(ss, k.add(k.get(ss), lsq)); k.end();
+    k.next();
+    const dotTot = k.groupSum(k.get(dot));
+    const ssTot = k.groupSum(k.get(ss));
+    k.when(k.eq(t, k.long(0)));
+    const pBase = k.mul(k.add(k.mul(sp, rows), r), k.long(stride));
+    k.store(partials, k.add(pBase, o), dotTot);
+    k.when(isZero); k.store(partials, k.add(pBase, k.long(outCols)), ssTot); k.end();
+    k.end();
+    return k;
+}
+
+/** Register-blocked multi-row/multi-output mHC projection (`bm` rows x `bn` outputs per CTA, single-barrier warp
+ * reduction): reuses each loaded `h[r]` across `bn` outputs and each `fn[o]` across `bm` rows, cutting L2 traffic by
+ * 4x-7x on batch decode and prefill. */
+function sinkhornProjTiledKernel(dim: i64, hc: i64, normEps: f64, bm: i64, bn: i64): Kernel {
+    const outCols = hc * (hc + 2);
+    const flatDim = hc * dim;
+    assert(flatDim % 4 === 0 && outCols % bn === 0);
+    const nTiles = outCols / bn;
+    const vals = bm * (bn + 1);
+    let k = K.kernel("mhc_proj_t", 256);
+    const out = k.buffer("out", K.E_F32);
+    const h = k.buffer("h", K.E_F32);
+    const fn = k.buffer("fn", K.E_F32);
+    const base = k.buffer("base", K.E_F32);
+    const scale = k.buffer("scale", K.E_F32);
+    const rows = k.scalar("rows");
+    const red = k.workgroup(K.E_F32, 8 * vals);
+    const g = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const r0 = k.mul(k.udiv(g, k.long(nTiles)), k.long(bm));
+    const o0 = k.mul(k.urem(g, k.long(nTiles)), k.long(bn));
+    let ss: Vec<i64> = []; let dots: Vec<i64> = [];
+    for (const _m of range(0, bm)) { ss.push(k.variable(k.float(0.0))); }
+    for (const _mb of range(0, bm * bn)) { dots.push(k.variable(k.float(0.0))); }
+    let rOk: Vec<i64> = []; let hBases: Vec<i64> = [];
+    for (const m of range(0, bm)) {
+        const rm = k.add(r0, k.long(m));
+        rOk.push(k.lt(rm, rows));
+        hBases.push(k.mul(k.min(rm, k.sub(rows, k.long(1))), k.long(flatDim)));
+    }
+    const j = k.repeat(k.mul(t, k.long(4)), k.long(flatDim), k.long(1024));
+    let hvs: Vec<i64> = [];
+    for (const m of range(0, bm)) {
+        const hv = k.load4(h, k.add(hBases[m], j), rOk[m]);
+        hvs.push(hv);
+        let lsq = k.float(0.0);
+        for (const q of range(0, 4)) { const xv = k.lane(hv, q); lsq = k.fma(xv, xv, lsq); }
+        k.set(ss[m], k.add(k.get(ss[m]), lsq));
+    }
+    for (const b of range(0, bn)) {
+        const fBase = k.mul(k.add(o0, k.long(b)), k.long(flatDim));
+        const fv = k.load4(fn, k.add(fBase, j), k.truth(true));
+        const f0 = k.lane(fv, 0); const f1 = k.lane(fv, 1); const f2 = k.lane(fv, 2); const f3 = k.lane(fv, 3);
+        for (const m of range(0, bm)) {
+            const hv = hvs[m];
+            const p = k.fma(k.lane(hv, 0), f0, k.fma(k.lane(hv, 1), f1, k.fma(k.lane(hv, 2), f2, k.mul(k.lane(hv, 3), f3))));
+            k.set(dots[m * bn + b], k.add(k.get(dots[m * bn + b]), p));
+        }
+    }
+    k.next();
+    for (const m of range(0, bm)) {
+        const ws = k.warpSum(k.get(ss[m]));
+        k.when(k.eq(lane, k.long(0))); k.sstore(red, k.add(k.mul(warp, k.long(vals)), k.long(m)), ws); k.end();
+    }
+    for (const mb of range(0, bm * bn)) {
+        const wd = k.warpSum(k.get(dots[mb]));
+        k.when(k.eq(lane, k.long(0))); k.sstore(red, k.add(k.mul(warp, k.long(vals)), k.long(bm + mb)), wd); k.end();
+    }
+    k.barrier();
+    k.when(k.lt(t, k.long(bm * bn)));
+    const mIdx = k.udiv(t, k.long(bn)); const bIdx = k.urem(t, k.long(bn));
+    const rm = k.add(r0, mIdx);
+    k.when(k.lt(rm, rows));
+    let ssTot = k.sload(red, mIdx);
+    let dotTot = k.sload(red, k.add(k.long(bm), t));
+    for (const w of range(1, 8)) {
+        ssTot = k.add(ssTot, k.sload(red, k.add(k.long(w * vals), mIdx)));
+        dotTot = k.add(dotTot, k.sload(red, k.add(k.long(w * vals + bm), t)));
+    }
+    const rmsInv = k.rmsScale(ssTot, flatDim, normEps);
+    const o = k.add(o0, bIdx);
+    const scIdx = k.select(k.lt(o, k.long(hc)), k.long(0), k.select(k.lt(o, k.long(2 * hc)), k.long(1), k.long(2)));
+    k.store(out, k.add(k.mul(rm, k.long(outCols)), o), k.fma(k.mul(dotTot, rmsInv), k.load(scale, scIdx), k.load(base, o)));
+    k.end();
+    k.end();
+    return k;
+}
+
+/** Emits the register-resident 4x4 warp-shuffle Sinkhorn-Knopp normalization loop for `iters` iterations. */
+function emitSinkhorn4Warp(k: mut Kernel, v0: i64, iters: i64, hcEps: f64): i64 {
+    let rMax = k.max(v0, k.shuffleXor(v0, 1));
+    rMax = k.max(rMax, k.shuffleXor(rMax, 2));
+    let v = k.exp(k.sub(v0, rMax));
+    let rSum = k.add(v, k.shuffleXor(v, 1));
+    rSum = k.add(rSum, k.shuffleXor(rSum, 2));
+    v = k.add(k.div(v, rSum), k.float(hcEps));
+    let cSum = k.add(v, k.shuffleXor(v, 4));
+    cSum = k.add(cSum, k.shuffleXor(cSum, 8));
+    v = k.div(v, k.add(cSum, k.float(hcEps)));
+    const vVar = k.variable(v);
+    k.repeat(k.long(0), k.long(Math.maxI64(0, iters - 1)), k.long(1));
+    let rv = k.get(vVar);
+    let rs = k.add(rv, k.shuffleXor(rv, 1));
+    rs = k.add(rs, k.shuffleXor(rs, 2));
+    rv = k.div(rv, k.add(rs, k.float(hcEps)));
+    let cs = k.add(rv, k.shuffleXor(rv, 4));
+    cs = k.add(cs, k.shuffleXor(cs, 8));
+    k.set(vVar, k.div(rv, k.add(cs, k.float(hcEps))));
+    k.next();
+    return k.get(vVar);
+}
+
+/** Stores 4-stream Sinkhorn pre/post weights and warp-solved 4x4 doubly-stochastic matrix into `out[oBase..+24]`. */
+function emitSinkhorn4Store(
+    k: mut Kernel, out: i64, oBase: i64, lane: i64, preIn: i64, postIn: i64, v0: i64, iters: i64, hcEps: f64
+): void {
+    k.when(k.lt(lane, k.long(4)));
+    k.store(out, k.add(oBase, lane), k.add(k.sigmoid(preIn), k.float(hcEps)));
+    k.store(out, k.add(oBase, k.add(lane, k.long(4))), k.mul(k.float(2.0), k.sigmoid(postIn)));
+    k.end();
+    const solved = emitSinkhorn4Warp(k, v0, iters, hcEps);
+    k.when(k.lt(lane, k.long(16)));
+    k.store(out, k.add(oBase, k.add(k.long(8), lane)), solved);
+    k.end();
+}
+
+/** Single-CTA-per-row Sinkhorn-Knopp mHC coefficient kernel (fallback for small `dim` or `hc != 4`). */
+export function sinkhornCoeffsKernel(dim: i64, hc: i64, iters: i64, normEps: f64, hcEps: f64): Kernel {
+    const outCols = hc * (hc + 2);
+    const flatDim = hc * dim;
+    assert(flatDim % 4 === 0);
+    let k = K.kernel("mhc_sinkhorn", 256);
+    const out = k.buffer("out", K.E_F32);
+    const h = k.buffer("h", K.E_F32);
+    const fn = k.buffer("fn", K.E_F32);
+    const base = k.buffer("base", K.E_F32);
+    const scale = k.buffer("scale", K.E_F32);
+    const mat = k.workgroup(K.E_F32, Math.maxI64(32, outCols));
+    const r = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const hBase = k.mul(r, k.long(flatDim));
+    const ss = k.variable(k.float(0.0));
+    const idx = k.repeat(k.mul(t, k.long(4)), k.long(flatDim), k.long(1024));
+    const hv0 = k.load4(h, k.add(hBase, idx), k.truth(true));
+    let sq = k.float(0.0);
+    for (const q of range(0, 4)) { const xv = k.lane(hv0, q); sq = k.fma(xv, xv, sq); }
+    k.set(ss, k.add(k.get(ss), sq));
+    k.next();
+    const rmsInv = k.rmsScale(k.groupSum(k.get(ss)), flatDim, normEps);
+    const perWarp = (outCols + 7) / 8;
+    let dots: Vec<i64> = [];
+    for (const m of range(0, perWarp)) { dots.push(k.variable(k.float(0.0))); }
+    const j = k.repeat(k.mul(lane, k.long(4)), k.long(flatDim), k.long(128));
+    const hv = k.load4(h, k.add(hBase, j), k.truth(true));
+    for (const m of range(0, perWarp)) {
+        const o = k.add(warp, k.long(8 * m));
+        const liveO = k.lt(o, k.long(outCols));
+        const oSafe = k.min(o, k.long(outCols - 1));
+        const fv = k.load4(fn, k.add(k.mul(oSafe, k.long(flatDim)), j), liveO);
+        let p = k.float(0.0);
+        for (const q of range(0, 4)) { p = k.fma(k.lane(hv, q), k.lane(fv, q), p); }
+        k.set(dots[m], k.add(k.get(dots[m]), p));
+    }
+    k.next();
+    for (const m of range(0, perWarp)) {
+        const o = k.add(warp, k.long(8 * m));
+        const tot = k.mul(k.warpSum(k.get(dots[m])), rmsInv);
+        k.when(k.both(k.eq(lane, k.long(0)), k.lt(o, k.long(outCols))));
+        const scIdx = k.select(k.lt(o, k.long(hc)), k.long(0), k.select(k.lt(o, k.long(2 * hc)), k.long(1), k.long(2)));
+        const val = k.fma(tot, k.load(scale, scIdx), k.load(base, o));
+        k.sstore(mat, o, val);
+        k.end();
+    }
+    k.barrier();
+    const oBase = k.mul(r, k.long(outCols));
+    if (hc === 4) {
+        k.when(k.eq(warp, k.long(0)));
+        const idx4 = k.and(lane, k.long(3));
+        const idx16 = k.and(lane, k.long(15));
+        emitSinkhorn4Store(
+            k, out, oBase, lane,
+            k.sload(mat, idx4), k.sload(mat, k.add(idx4, k.long(4))), k.sload(mat, k.add(k.long(8), idx16)),
+            iters, hcEps
+        );
+        k.end();
+        return k;
+    }
+    k.when(k.eq(t, k.long(0)));
+    for (const s of range(0, hc)) {
+        k.store(out, k.add(oBase, k.long(s)), k.add(k.sigmoid(k.sload(mat, k.long(s))), k.float(hcEps)));
+        k.store(out, k.add(oBase, k.long(hc + s)), k.mul(k.float(2.0), k.sigmoid(k.sload(mat, k.long(hc + s)))));
+    }
+    for (const i of range(0, hc)) {
+        let rMax = k.float(-1.0e30);
+        for (const j2 of range(0, hc)) { rMax = k.max(rMax, k.sload(mat, k.long(2 * hc + i * hc + j2))); }
+        let rSum = k.float(0.0);
+        for (const j2 of range(0, hc)) {
+            const at = k.long(2 * hc + i * hc + j2);
+            const ev = k.exp(k.sub(k.sload(mat, at), rMax));
+            k.sstore(mat, at, ev); rSum = k.add(rSum, ev);
+        }
+        const invR = k.div(k.float(1.0), rSum);
+        for (const j2 of range(0, hc)) {
+            const at = k.long(2 * hc + i * hc + j2);
+            k.sstore(mat, at, k.add(k.mul(k.sload(mat, at), invR), k.float(hcEps)));
+        }
+    }
+    for (const j2 of range(0, hc)) {
+        let cs = k.float(hcEps);
+        for (const i of range(0, hc)) { cs = k.add(cs, k.sload(mat, k.long(2 * hc + i * hc + j2))); }
+        const invC = k.div(k.float(1.0), cs);
+        for (const i of range(0, hc)) {
+            const at = k.long(2 * hc + i * hc + j2);
+            k.sstore(mat, at, k.mul(k.sload(mat, at), invC));
+        }
+    }
+    for (const _it of range(0, Math.maxI64(0, iters - 1))) {
+        for (const i of range(0, hc)) {
+            let rs = k.float(hcEps);
+            for (const j2 of range(0, hc)) { rs = k.add(rs, k.sload(mat, k.long(2 * hc + i * hc + j2))); }
+            const invR = k.div(k.float(1.0), rs);
+            for (const j2 of range(0, hc)) {
+                const at = k.long(2 * hc + i * hc + j2);
+                k.sstore(mat, at, k.mul(k.sload(mat, at), invR));
+            }
+        }
+        for (const j2 of range(0, hc)) {
+            let cs = k.float(hcEps);
+            for (const i of range(0, hc)) { cs = k.add(cs, k.sload(mat, k.long(2 * hc + i * hc + j2))); }
+            const invC = k.div(k.float(1.0), cs);
+            for (const i of range(0, hc)) {
+                const at = k.long(2 * hc + i * hc + j2);
+                k.sstore(mat, at, k.mul(k.sload(mat, at), invC));
+            }
+        }
+    }
+    for (const ij of range(0, hc * hc)) {
+        k.store(out, k.add(oBase, k.long(2 * hc + ij)), k.sload(mat, k.long(2 * hc + ij)));
+    }
+    k.end();
+    return k;
+}
+
+/** Emits warp-0 fused Sinkhorn-Knopp 4x4 solve inside `sinkhornPreKernel`, optionally reducing `splitK` projection
+ * partials directly from `partials` before solving (eliminates both `mhc_solve4` and separate K-split reduce). */
+function emitFusedSinkhorn4(
+    k: mut Kernel, r: i64, t: i64, dim: i64, eps: f64, solveIters: i64, hcEps: f64,
+    curCoeffs: i64, splitK: i64, partials: i64, hcBase: i64, hcScale: i64, rows: i64
+): void {
+    k.when(k.lt(t, k.long(32)));
+    const oBase = k.mul(r, k.long(24));
+    let preIn: i64 = -1; let postIn: i64 = -1; let v0: i64 = -1;
+    if (splitK > 0) {
+        const lane24 = k.min(t, k.long(23));
+        let dSum = k.float(0.0); let sSum = k.float(0.0);
+        for (const sp of range(0, splitK)) {
+            const pBase = k.mul(k.add(k.mul(k.long(sp), rows), r), k.long(25));
+            dSum = k.add(dSum, k.load(partials, k.add(pBase, lane24)));
+            sSum = k.add(sSum, k.load(partials, k.add(pBase, k.long(24))));
+        }
+        const rmsInv = k.shuffle(k.rmsScale(sSum, 4 * dim, eps), k.long(0));
+        const scIdx = k.select(k.lt(lane24, k.long(4)), k.long(0), k.select(k.lt(lane24, k.long(8)), k.long(1), k.long(2)));
+        const raw = k.fma(k.mul(dSum, rmsInv), k.load(hcScale, scIdx), k.load(hcBase, lane24));
+        preIn = raw;
+        postIn = k.shuffle(raw, k.add(k.long(4), k.and(t, k.long(3))));
+        v0 = k.shuffle(raw, k.add(k.long(8), k.and(t, k.long(15))));
+    } else {
+        const idx16 = k.and(t, k.long(15));
+        preIn = k.load(curCoeffs, k.add(oBase, k.and(t, k.long(3))));
+        postIn = k.load(curCoeffs, k.add(oBase, k.add(k.long(4), k.and(t, k.long(3)))));
+        v0 = k.load(curCoeffs, k.add(oBase, k.add(k.long(8), idx16)));
+    }
+    emitSinkhorn4Store(k, curCoeffs, oBase, t, preIn, postIn, v0, solveIters, hcEps);
+    k.end();
+}
+
+/** Vectorized, division-free Sinkhorn mHC pre-mix (1 CTA/row, 128-bit load4) with optional fused RMSNorm (`mhc_prenorm`)
+ * and optional fused in-place Sinkhorn-Knopp 4x4 solver (`solveIters > 0` on `curCoeffs` in warp 0, plus optional
+ * `splitK` partial reduction — eliminates 80 `mhc_solve4` launches per step!). */
+export function sinkhornPreKernel(
+    dim: i64, hc: i64, first: bool = false, fusedNorm: bool = false, eps: f64 = 1.0e-6,
+    solveIters: i64 = 0, hcEps: f64 = 1.0e-6, splitK: i64 = 0, threads: i64 = 256
+): Kernel {
+    assert(dim % 4 === 0 && threads % 32 === 0);
+    const outCols = hc * (hc + 2);
+    const fuseSolve = solveIters > 0 && hc === 4;
+    const step = 4 * threads;
+    let k = K.kernel(fusedNorm ? "mhc_prenorm" : "mhc_pre", threads);
+    const y = k.buffer("y", K.E_F32); const h = k.buffer("h", K.E_F32); const coeffs = k.buffer("coeffs", K.E_F32);
+    const normW = fusedNorm ? k.buffer("normW", K.E_F32) : -1;
+    const curCoeffs = fuseSolve ? k.buffer("curCoeffs", K.E_F32) : -1;
+    const partials = fuseSolve && splitK > 0 ? k.buffer("partials", K.E_F32) : -1;
+    const hcBase = fuseSolve && splitK > 0 ? k.buffer("hcBase", K.E_F32) : -1;
+    const hcScale = fuseSolve && splitK > 0 ? k.buffer("hcScale", K.E_F32) : -1;
+    const rows = fuseSolve && splitK > 0 ? k.scalar("rows") : -1;
+    const cache = fusedNorm && dim <= 8192 ? k.workgroup(K.E_F32, dim) : -1;
+    const r = k.gid(); const t = k.tid();
+    if (fuseSolve) {
+        emitFusedSinkhorn4(k, r, t, dim, eps, solveIters, hcEps, curCoeffs, splitK, partials, hcBase, hcScale, rows);
+    }
+    const hRow = k.mul(r, k.long(hc * dim));
+    const yRow = k.mul(r, k.long(dim));
+    let ws: Vec<i64> = [];
+    if (!first) {
+        const cRow = k.mul(r, k.long(outCols));
+        for (const s of range(0, hc)) { ws.push(k.load(coeffs, k.add(cRow, k.long(s)))); }
+    }
+    const ss = fusedNorm ? k.variable(k.float(0.0)) : -1;
+    const c = k.repeat(k.mul(t, k.long(4)), k.long(dim), k.long(step));
+    let v0 = k.float(0.0); let v1 = k.float(0.0); let v2 = k.float(0.0); let v3 = k.float(0.0);
+    if (first) {
+        const hv = k.load4(h, k.add(hRow, c), k.truth(true));
+        v0 = k.lane(hv, 0); v1 = k.lane(hv, 1); v2 = k.lane(hv, 2); v3 = k.lane(hv, 3);
+    } else {
+        for (const s of range(0, hc)) {
+            const hv = k.load4(h, k.add(hRow, k.add(k.long(s * dim), c)), k.truth(true));
+            v0 = k.fma(ws[s], k.lane(hv, 0), v0); v1 = k.fma(ws[s], k.lane(hv, 1), v1);
+            v2 = k.fma(ws[s], k.lane(hv, 2), v2); v3 = k.fma(ws[s], k.lane(hv, 3), v3);
+        }
+    }
+    if (!fusedNorm) {
+        const yAt = k.add(yRow, c);
+        k.store2(y, yAt, v0, v1); k.store2(y, k.add(yAt, k.long(2)), v2, v3);
+        k.next();
+        return k;
+    }
+    if (cache >= 0) {
+        k.sstore(cache, c, v0); k.sstore(cache, k.add(c, k.long(1)), v1);
+        k.sstore(cache, k.add(c, k.long(2)), v2); k.sstore(cache, k.add(c, k.long(3)), v3);
+    }
+    k.set(ss, k.fma(v0, v0, k.fma(v1, v1, k.fma(v2, v2, k.fma(v3, v3, k.get(ss))))));
+    k.next();
+    const scale = k.rmsScale(k.groupSum(k.get(ss)), dim, eps);
+    const c2 = k.repeat(k.mul(t, k.long(4)), k.long(dim), k.long(step));
+    let u0 = k.float(0.0); let u1 = k.float(0.0); let u2 = k.float(0.0); let u3 = k.float(0.0);
+    if (cache >= 0) {
+        u0 = k.sload(cache, c2); u1 = k.sload(cache, k.add(c2, k.long(1)));
+        u2 = k.sload(cache, k.add(c2, k.long(2))); u3 = k.sload(cache, k.add(c2, k.long(3)));
+    } else if (first) {
+        const hv = k.load4(h, k.add(hRow, c2), k.truth(true));
+        u0 = k.lane(hv, 0); u1 = k.lane(hv, 1); u2 = k.lane(hv, 2); u3 = k.lane(hv, 3);
+    } else {
+        for (const s of range(0, hc)) {
+            const hv = k.load4(h, k.add(hRow, k.add(k.long(s * dim), c2)), k.truth(true));
+            u0 = k.fma(ws[s], k.lane(hv, 0), u0); u1 = k.fma(ws[s], k.lane(hv, 1), u1);
+            u2 = k.fma(ws[s], k.lane(hv, 2), u2); u3 = k.fma(ws[s], k.lane(hv, 3), u3);
+        }
+    }
+    const nw = k.load4(normW, c2, k.truth(true));
+    const yAt = k.add(yRow, c2);
+    k.store2(y, yAt, k.mul(k.mul(u0, scale), k.lane(nw, 0)), k.mul(k.mul(u1, scale), k.lane(nw, 1)));
+    k.store2(y, k.add(yAt, k.long(2)), k.mul(k.mul(u2, scale), k.lane(nw, 2)), k.mul(k.mul(u3, scale), k.lane(nw, 3)));
+    k.next();
+    return k;
+}
+
+/** Vectorized, division-free Sinkhorn mHC post-update (128-bit load4, 1 CTA per (row, 1024-elem tile)). */
+export function sinkhornPostKernel(dim: i64, hc: i64): Kernel {
+    assert(dim % 4 === 0);
+    const outCols = hc * (hc + 2);
+    const colBlocks = (dim / 4 + 255) / 256;
+    let k = K.kernel("mhc_post", 256);
+    const h = k.buffer("h", K.E_F32); const o = k.buffer("o", K.E_F32); const coeffs = k.buffer("coeffs", K.E_F32);
+    const b = k.gid(); const t = k.tid();
+    const r = colBlocks === 1 ? b : k.udiv(b, k.long(colBlocks));
+    const cb = colBlocks === 1 ? k.long(0) : k.urem(b, k.long(colBlocks));
+    const c = k.mul(k.add(k.mul(cb, k.long(256)), t), k.long(4));
+    k.when(k.lt(c, k.long(dim)));
+    const cRow = k.mul(r, k.long(outCols));
+    const hRow = k.mul(r, k.long(hc * dim));
+    const ov = k.load4(o, k.add(k.mul(r, k.long(dim)), c), k.truth(true));
+    let old: Vec<i64> = [];
+    for (const s of range(0, hc)) {
+        old.push(k.load4(h, k.add(hRow, k.add(k.long(s * dim), c)), k.truth(true)));
+    }
+    for (const s of range(0, hc)) {
+        const ps = k.load(coeffs, k.add(cRow, k.long(hc + s)));
+        let v0 = k.mul(ps, k.lane(ov, 0)); let v1 = k.mul(ps, k.lane(ov, 1));
+        let v2 = k.mul(ps, k.lane(ov, 2)); let v3 = k.mul(ps, k.lane(ov, 3));
+        for (const st of range(0, hc)) {
+            const w = k.load(coeffs, k.add(cRow, k.long(2 * hc + st * hc + s)));
+            v0 = k.fma(w, k.lane(old[st], 0), v0); v1 = k.fma(w, k.lane(old[st], 1), v1);
+            v2 = k.fma(w, k.lane(old[st], 2), v2); v3 = k.fma(w, k.lane(old[st], 3), v3);
+        }
+        const dst = k.add(hRow, k.add(k.long(s * dim), c));
+        k.store2(h, dst, v0, v1); k.store2(h, k.add(dst, k.long(2)), v2, v3);
+    }
+    k.end();
+    return k;
+}
+
+/** Launches Sinkhorn mHC pre-mix for sublayer `hcSpec = [fn, base, scale]` with optional fused RMSNorm (`normW`). */
+export function launchSinkhornPre(
+    e: Engine, g: Gpu, hcSpec: Vec<i64>, rows: i64, yOut: u64, curSlot: i64, first: bool, normW: u64 = 0u, start: i64 = 0
+): void {
+    const a = e.model.arch; const f = e.flash; const outCols = a.hc * (a.hc + 2); const stride = (start + rows) * outCols;
+    const h = addressAt(f.bufs[F_H], start * a.hc * a.dim);
+    const curAddr = addressAt(f.bufs[F_U], curSlot * stride + start * outCols);
+    const prevAddr = addressAt(f.bufs[F_U], (1 - curSlot) * stride + start * outCols);
+    const flatDim = a.hc * a.dim;
+    const fuseSolve = a.hc === 4 && a.dim >= 1024;
+    let splitK: i64 = 0;
+    const scratchAddr = e.device.work[W_SCRATCH].address();
+    if (fuseSolve) {
+        const wantSplit = rows === 1 ? 8 : rows <= 3 ? 4 : rows <= 8 ? 2 : 0;
+        if (wantSplit > 0 && flatDim % (4 * wantSplit) === 0 && e.device.work[W_SCRATCH].count >= wantSplit * rows * (outCols + 1)) {
+            splitK = wantSplit;
+            const prj = g.compile(`llm k_mh_ps ${a.dim} ${a.hc} ${splitK}`, (): Kernel => sinkhornProjSplitKernel(a.dim, a.hc, splitK));
+            g.work(2 * rows * outCols * flatDim, 4 * (outCols * flatDim + rows * flatDim + splitK * rows * (outCols + 1)));
+            g.launch(prj, rows * outCols * splitK, 256, [
+                scratchAddr, h, e.model.deviceSmall[hcSpec[0]].address(), u64(rows)
+            ]);
+        } else {
+            const bm = rows >= 256 ? 8 : rows >= 64 ? 4 : rows >= 16 ? 2 : 1;
+            const bn = rows >= 256 && outCols % 6 === 0 ? 6 : rows >= 16 && outCols % 2 === 0 ? 2 : 1;
+            const prj = g.compile(
+                `llm k_mh_pt ${a.dim} ${a.hc} ${a.eps} ${bm}x${bn}`,
+                (): Kernel => sinkhornProjTiledKernel(a.dim, a.hc, a.eps, bm, bn)
+            );
+            g.work(2 * rows * outCols * flatDim, 4 * (outCols * flatDim + rows * flatDim + rows * outCols));
+            g.launch(prj, ((rows + bm - 1) / bm) * (outCols / bn), 256, [
+                curAddr, h,
+                e.model.deviceSmall[hcSpec[0]].address(),
+                e.model.deviceSmall[hcSpec[1]].address(),
+                e.model.deviceSmall[hcSpec[2]].address(),
+                u64(rows)
+            ]);
+        }
+    } else {
+        const ck = g.compile(`llm k_mh_c2 ${a.dim} ${a.hc} ${a.hcSinkhornIters} ${a.eps} ${a.hcEps}`, (): Kernel => {
+            return sinkhornCoeffsKernel(a.dim, a.hc, a.hcSinkhornIters, a.eps, a.hcEps);
+        });
+        g.work(2 * rows * outCols * flatDim, 4 * (outCols * flatDim + rows * flatDim + rows * outCols));
+        g.launch(ck, rows, 256, [
+            curAddr, h,
+            e.model.deviceSmall[hcSpec[0]].address(),
+            e.model.deviceSmall[hcSpec[1]].address(),
+            e.model.deviceSmall[hcSpec[2]].address()
+        ]);
+    }
+    const fused = normW !== 0u;
+    const sIters = fuseSolve ? a.hcSinkhornIters : 0;
+    const preThreads: i64 = rows <= 4 && a.dim >= 2048 ? 512 : 256;
+    const pk = g.compile(
+        `llm k_mh_pr3 ${a.dim} ${a.hc} ${first} ${fused}${fused ? ` ${a.eps}` : ""}${fuseSolve ? ` s${sIters}_${a.hcEps}${splitK > 0 ? `_k${splitK}` : ""}` : ""}${preThreads !== 256 ? ` t${preThreads}` : ""}`,
+        (): Kernel => sinkhornPreKernel(a.dim, a.hc, first, fused, a.eps, sIters, a.hcEps, splitK, preThreads)
+    );
+    let args = [yOut, h, prevAddr];
+    if (fused) { args.push(normW); }
+    if (fuseSolve) {
+        args.push(curAddr);
+        if (splitK > 0) {
+            args.push(scratchAddr);
+            args.push(e.model.deviceSmall[hcSpec[1]].address());
+            args.push(e.model.deviceSmall[hcSpec[2]].address());
+            args.push(u64(rows));
+        }
+    }
+    g.work(rows * a.dim * (2 * a.hc + (fused ? 4 : 0)), 4 * rows * a.dim * ((first ? 1 : a.hc) + 1) + (fused ? 4 * a.dim : 0));
+    g.launch(pk, rows, preThreads, args);
+}
+
+/** Launches Sinkhorn mHC post-update applying `post` and `comb` from `F_U` slot `curSlot` with sublayer output `oAddr`. */
+export function launchSinkhornPost(e: Engine, g: Gpu, rows: i64, oAddr: u64, curSlot: i64, start: i64 = 0): void {
+    const a = e.model.arch; const f = e.flash; const outCols = a.hc * (a.hc + 2);
+    const stride = (start + rows) * outCols;
+    const h = addressAt(f.bufs[F_H], start * a.hc * a.dim);
+    const curAddr = addressAt(f.bufs[F_U], curSlot * stride + start * outCols);
+    const pk = g.compile(`llm k_mh_po2 ${a.dim} ${a.hc}`, (): Kernel => sinkhornPostKernel(a.dim, a.hc));
+    const colBlocks = (a.dim / 4 + 255) / 256;
+    g.work(rows * a.dim * a.hc * (2 * a.hc + 1), 4 * rows * a.dim * (2 * a.hc + 1));
+    g.launch(pk, rows * colBlocks, 256, [h, oAddr, curAddr]);
+}
+
+/** Fused Direct-Load P2P AllReduce + Sinkhorn mHC Post-Update across `world` GPUs:
+ * reads `float4` sublayer partials directly from all ranks `srcs[0..world-1]` over NVLink/P2P, reduces in fixed
+ * rank order `0..world-1` (bit-identical across all ranks), and updates `h` (`F_H`) in-place.
+ * When `twoPhase` is false (alternating disjoint `W_P`/`F_O` sublayer buffers), needs only ONE cross-GPU barrier
+ * (Phase 0), eliminating Phase-1 barrier, write-back HBM traffic, and the `sinkhornPostKernel` launch.
+ * 100% CUDA/HIP Graph replay-safe via device-monotonic CTA barrier counters (`emitMeshBarrier`). */
+function p2pAllReduceSinkhornPostKernel(world: i64, rank: i64, dim: i64, hc: i64, twoPhase: bool): Kernel {
+    assert(dim % 4 === 0);
+    const outCols = hc * (hc + 2);
+    const colBlocks = (dim / 4 + 255) / 256;
+    let k = K.kernel(`p2p_ar_mhc_post_${world}_${rank}_${dim}_${hc}_${twoPhase ? 2 : 1}`, 256);
+    const h = k.buffer("h", K.E_F32);
+    const coeffs = k.buffer("coeffs", K.E_F32);
+    let srcs: Vec<i64> = []; for (const p of range(0, world)) { srcs.push(k.buffer(`src${p}`, K.E_F32)); }
+    let sigs: Vec<i64> = []; for (const p of range(0, world)) { sigs.push(k.buffer(`sig${p}`, K.E_I32)); }
+    const totalTiles = k.scalar("totalTiles");
+    const ctas = k.scalar("ctas");
+    const cta = k.gid(); const t = k.tid();
+    emitMeshBarrier(k, sigs, rank, cta, 0);
+    const tile = k.repeat(cta, totalTiles, ctas);
+    const r = colBlocks === 1 ? tile : k.udiv(tile, k.long(colBlocks));
+    const cb = colBlocks === 1 ? k.long(0) : k.urem(tile, k.long(colBlocks));
+    const c = k.mul(k.add(k.mul(cb, k.long(256)), t), k.long(4));
+    k.when(k.lt(c, k.long(dim)));
+    const oAt = k.add(k.mul(r, k.long(dim)), c);
+    const v0 = k.load4(srcs[0], oAt, k.truth(true));
+    let o0 = k.lane(v0, 0); let o1 = k.lane(v0, 1); let o2 = k.lane(v0, 2); let o3 = k.lane(v0, 3);
+    for (const p of range(1, world)) {
+        const vp = k.load4(srcs[p], oAt, k.truth(true));
+        o0 = k.add(o0, k.lane(vp, 0)); o1 = k.add(o1, k.lane(vp, 1));
+        o2 = k.add(o2, k.lane(vp, 2)); o3 = k.add(o3, k.lane(vp, 3));
+    }
+    const cRow = k.mul(r, k.long(outCols));
+    const hRow = k.mul(r, k.long(hc * dim));
+    let old: Vec<i64> = [];
+    for (const s of range(0, hc)) {
+        old.push(k.load4(h, k.add(hRow, k.add(k.long(s * dim), c)), k.truth(true)));
+    }
+    for (const s of range(0, hc)) {
+        const ps = k.load(coeffs, k.add(cRow, k.long(hc + s)));
+        let s0 = k.mul(ps, o0); let s1 = k.mul(ps, o1);
+        let s2 = k.mul(ps, o2); let s3 = k.mul(ps, o3);
+        for (const st of range(0, hc)) {
+            const w = k.load(coeffs, k.add(cRow, k.long(2 * hc + st * hc + s)));
+            s0 = k.fma(w, k.lane(old[st], 0), s0); s1 = k.fma(w, k.lane(old[st], 1), s1);
+            s2 = k.fma(w, k.lane(old[st], 2), s2); s3 = k.fma(w, k.lane(old[st], 3), s3);
+        }
+        const dst = k.add(hRow, k.add(k.long(s * dim), c));
+        k.store2(h, dst, s0, s1); k.store2(h, k.add(dst, k.long(2)), s2, s3);
+    }
+    k.end();
+    k.next();
+    if (twoPhase) { emitMeshBarrier(k, sigs, rank, cta, 1); }
+    return k;
+}
+
+/** Enqueues the fused P2P AllReduce + Sinkhorn mHC post-update onto rank `r`'s stream (caller ensures `mesh.fullPeer`). */
+function launchP2pAllReduceSinkhornPost(
+    mesh: GpuMesh, e: Engine, g: Gpu, r: i64, srcs: Vec<Buffer>, rows: i64, curSlot: i64, twoPhase: bool
+): void {
+    const world = mesh.gpus.length;
+    const a = e.model.arch; const f = e.flash; const stride = rows * a.hc * (a.hc + 2);
+    const curAddr = addressAt(f.bufs[F_U], curSlot * stride);
+    const colBlocks = (a.dim / 4 + 255) / 256;
+    const totalTiles = rows * colBlocks;
+    const ctas = Math.minI64(MESH_MAX_CTAS, Math.maxI64(1, totalTiles));
+    const pk = g.compile(
+        `llm k_ar_mh_po ${world} ${r} ${a.dim} ${a.hc} ${twoPhase ? 2 : 1}`,
+        (): Kernel => p2pAllReduceSinkhornPostKernel(world, r, a.dim, a.hc, twoPhase)
+    );
+    let args: Vec<u64> = [f.bufs[F_H].address(), curAddr];
+    for (const p of range(0, world)) { args.push(srcs[p].address()); }
+    for (const p of range(0, world)) { args.push(mesh.signals[p].address()); }
+    args.push(u64(totalTiles));
+    args.push(u64(ctas));
+    g.work(rows * a.dim * (world + a.hc * (2 * a.hc + 1)), 4 * rows * a.dim * (world + 2 * a.hc));
+    g.launch(pk, ctas, 256, args);
+}
+
+/** Collapses the final Sinkhorn mHC streams via the last sublayer's `pre_mix` (in `F_U` slot `lastSlot`) into `xOut`. */
+export function launchSinkhornCollapse(e: Engine, g: Gpu, rows: i64, xOut: u64, lastSlot: i64): void {
+    const a = e.model.arch; const f = e.flash; const stride = rows * a.hc * (a.hc + 2);
+    const lastAddr = addressAt(f.bufs[F_U], lastSlot * stride);
+    const pk = g.compile(`llm k_mh_pr3 ${a.dim} ${a.hc} false false`, (): Kernel => sinkhornPreKernel(a.dim, a.hc, false, false));
+    g.work(2 * rows * a.dim * a.hc, 4 * rows * a.dim * (a.hc + 1));
+    g.launch(pk, rows, 256, [xOut, f.bufs[F_H].address(), lastAddr]);
+}
+
+// ---- DeepSeek-V4.1 Sinkhorn Layer & Multi-GPU TP+EP Runners --------------------------------------------------------
+
+/** Runs Sinkhorn pre-mix into `W_Y`, fusing RMSNorm on plain models when `normIdx >= 0`, else applying normRotate. */
+export function sinkhornPreNorm(e: Engine, g: Gpu, hcSpec: Vec<i64>, n: i64, slot: i64, first: bool, normIdx: i64, start: i64 = 0): void {
+    const m = e.model; const a = m.arch;
+    const X = e.device.work[W_X].address(); const Y = e.device.work[W_Y].address();
+    const fuseNorm = a.plain && normIdx >= 0;
+    launchSinkhornPre(e, g, hcSpec, n, fuseNorm ? Y : X, slot, first, fuseNorm ? m.deviceSmall[normIdx].address() : 0u, start);
+    if (!fuseNorm) {
+        const d = m.signs[0].address();
+        RowOps.normRotateInto(
+            g, n, a.dim, a.eps, !a.plain, a.dim, 0, Y, X,
+            normIdx >= 0 ? m.deviceSmall[normIdx].address() : d, d,
+            e.device.work[W_MAP].address(), normIdx >= 0, false, 0, 0, e.device.work[W_SCRATCH].address(), 0u
+        );
+    }
+}
+
+/** Attention half of Sinkhorn mHC layer `i`: pre-mix (with fused RMSNorm) -> CSA2/MLA/fallback attention into `W_P`. */
+export function launchSinkhornAttn(
+    e: mut Engine, g: Gpu, i: i64, n: i64, own: i64, slot: i64,
+    fallbackMix?: (e: mut Engine, g: Gpu, layer: Layer, n: i64, own: i64, out: u64) => void throws string,
+    start: i64 = 0
+): void throws string {
+    const m = e.model; const a = m.arch; const layer = m.layers[i];
+    const P = e.device.work[W_P].address();
+    launchEngramLayer(e, g, layer, n);
+    sinkhornPreNorm(e, g, layer.hcAttn, n, slot, i === 0, layer.n1, start);
+    if (a.oLoraRank > 0) {
+        launchCsa2Attention(e, g, layer, n, own, P, false, start);
+    } else if (a.kvLoraRank > 0) {
+        launchMlaAttention(e, g, layer, n, own, P, false);
+    } else {
+        assert(fallbackMix !== undefined);
+        fallbackMix!(e, g, layer, n, own, P);
+    }
+}
+
+/** FFN/MoE half of Sinkhorn mHC layer `i`: pre-mix (with fused RMSNorm) -> EP-aware MoE (`F_O`) or dense MLP (`W_P`). */
+export function launchSinkhornFfn(
+    e: mut Engine, g: Gpu, i: i64, n: i64, slot: i64, epStart: i64 = -1, epEnd: i64 = -1, epKeepShared: bool = true,
+    epTotalEx: i64 = 0, start: i64 = 0
+): u64 throws string {
+    const m = e.model; const a = m.arch; const layer = m.layers[i];
+    const Y = e.device.work[W_Y].address(); const P = e.device.work[W_P].address();
+    sinkhornPreNorm(e, g, layer.hcFfn, n, slot, false, layer.n2, start);
+    if (a.isMoeLayer(i) && layer.router >= 0) {
+        launchExperts(e, g, layer, i, n, 0, false, 0u, epStart, epEnd, epKeepShared, epTotalEx);
+        return e.flash.bufs[F_O].address();
+    }
+    const up = m.device[layer.up]; const nUp = m.linearWidth(layer.up);
+    const ffnW = a.layerFfn(i);
+    linear(e, g, up, Y, P, n, false);
+    RowOps.siluMulRotatedInto(g, n, ffnW, nUp, Y, P, m.signs[0].address(), a.act, 0, K.E_F32, 0, !a.plain);
+    linear(e, g, m.device[layer.down], Y, P, n, false);
+    return P;
+}
+
+/** First required row at each layer boundary. Each local attention adds window - 1
+ * predecessors. A global key source needs every input even when its FFN does not.
+ * Keep original row coordinates for hidden streams, coefficients and cached indices. */
+export function csa2Starts(
+    layers: Vec<Layer>, first: i64, minTapStart: i64 = -1, tapLayers: Vec<i64> = []
+): Vec<i64> {
+    let starts: Vec<i64> = new Array(layers.length + 1).fill(0);
+    let at = first;
+    for (let i: i64 = layers.length - 1; i >= 0 && at > 0; i -= 1) {
+        const layer = layers[i];
+        starts[i + 1] = at;
+        if (layer.window <= 0 || layer.csa2 === undefined || layer.csa2!.isKvSource || layer.csa2!.engIdx >= 0) { break; }
+        at -= layer.window - 1;
+        if (minTapStart >= 0 && tapLayers.includes(i)) { at = Math.minI64(at, minTapStart); }
+    }
+    return starts;
+}
+
+/** Layer `i` of a DeepSeek-V4.1 Sinkhorn mHC model over the `hc` streams of `F_H`. */
+export function launchSinkhornLayer(
+    e: mut Engine, g: Gpu, i: i64, n: i64, own: i64, starts: Vec<i64>,
+    fallbackMix?: (e: mut Engine, g: Gpu, layer: Layer, n: i64, own: i64, out: u64) => void throws string
+): void throws string {
+    const attn = starts.length > 0 ? starts[i] : 0;
+    const ffn = starts.length > 0 ? starts[i + 1] : 0;
+    launchSinkhornAttn(e, g, i, n - attn, own, 0, fallbackMix, attn);
+    launchSinkhornPost(e, g, n - attn, e.device.work[W_P].address(), 0, attn);
+    const ffnOut = launchSinkhornFfn(e, g, i, n - ffn, 1, -1, -1, true, 0, ffn);
+    launchSinkhornPost(e, g, n - ffn, ffnOut, 1, ffn);
+}
+
+/** Enqueues rank `r`'s complete 40-layer TP+EP Sinkhorn mHC + CSA2 forward pass onto `mesh.gpus[r]` alone
+ * (100% CUDA/HIP Graph capture-safe via `GpuMesh.allReduceRank` with device-monotonic P2P barriers). */
+export function launchParallelSinkhornRank(
+    mesh: GpuMesh, engines: mut Vec<Engine>, r: i64, n: i64, wanted: i64, own: i64,
+    epTotalExperts: i64, epWorld: i64,
+    finishHead?: (e: Engine, g: Gpu, wanted: i64) => void
+): void throws string {
+    const world = engines.length;
+    assert(world >= 2 && world === mesh.gpus.length && r >= 0 && r < world);
+    const dim = engines[0].model.arch.dim;
+    const layers = engines[0].model.layers.length;
+    let pBufs: Vec<Buffer> = [];
+    let oBufs: Vec<Buffer> = [];
+    for (const p of range(0, world)) {
+        pBufs.push(engines[p].device.work[W_P]);
+        oBufs.push(engines[p].flash.bufs[F_O]);
+    }
+    const g = mesh.gpus[r];
+    g.enter();
+    launchStreams(engines[r], g, n);
+    const perEx = epWorld > 1 ? epTotalExperts / epWorld : 0;
+    const epS = epWorld > 1 ? r * perEx : -1;
+    const epE = epWorld > 1 ? (r + 1) * perEx : -1;
+    let slot: i64 = 0;
+    for (const i of range(0, layers)) {
+        const layer = engines[r].model.layers[i];
+        const isMoe = engines[r].model.arch.isMoeLayer(i) && layer.router >= 0;
+        const disjointNext = isMoe && layer.moePre < 0;
+        launchSinkhornAttn(engines[r], g, i, n, own, slot);
+        if (mesh.fullPeer && dim % 4 === 0) {
+            launchP2pAllReduceSinkhornPost(mesh, engines[r], g, r, pBufs, n, slot, !disjointNext);
+        } else {
+            let okA = false;
+            try { okA = mesh.allReduceRank(r, pBufs, n * dim); } catch (err) { throw `mesh allReduceRank attn layer ${i} rank ${r}: ${err.message}`; }
+            if (!okA) { throw `mesh allReduceRank attn layer ${i} rank ${r}: requires full P2P mesh`; }
+            launchSinkhornPost(engines[r], g, n, engines[r].device.work[W_P].address(), slot);
+        }
+        slot = 1 - slot;
+        launchSinkhornFfn(engines[r], g, i, n, slot, epS, epE, r === 0, epWorld > 1 ? epTotalExperts : 0);
+        if (mesh.fullPeer && dim % 4 === 0) {
+            launchP2pAllReduceSinkhornPost(mesh, engines[r], g, r, isMoe ? oBufs : pBufs, n, slot, !isMoe);
+        } else {
+            let okF = false;
+            try { okF = mesh.allReduceRank(r, isMoe ? oBufs : pBufs, n * dim); } catch (err) { throw `mesh allReduceRank ffn layer ${i} rank ${r}: ${err.message}`; }
+            if (!okF) { throw `mesh allReduceRank ffn layer ${i} rank ${r}: requires full P2P mesh`; }
+            const outAddr = isMoe ? engines[r].flash.bufs[F_O].address() : engines[r].device.work[W_P].address();
+            launchSinkhornPost(engines[r], g, n, outAddr, slot);
+        }
+        slot = 1 - slot;
+    }
+    if (r === 0) {
+        launchSinkhornCollapse(engines[0], g, n, engines[0].device.work[W_X].address(), 1 - slot);
+        if (wanted > 0 && finishHead !== undefined) { finishHead!(engines[0], g, wanted); }
+    }
+}
+
+/** Multi-GPU TP+EP forward pass for a Sinkhorn mHC + CSA2 MoE model (DeepSeek-V4.1-Flash) across `mesh`:
+ * Interleaves ranks layer-by-layer so eager launches never fill a single GPU's queue before peers start. */
+export function launchParallelSinkhornMain(
+    mesh: GpuMesh, engines: mut Vec<Engine>, n: i64, wanted: i64, own: i64,
+    epTotalExperts: i64, epWorld: i64,
+    finishHead?: (e: Engine, g: Gpu, wanted: i64) => void
+): void throws string {
+    const world = engines.length;
+    assert(world >= 2 && world === mesh.gpus.length);
+    const dim = engines[0].model.arch.dim;
+    const layers = engines[0].model.layers.length;
+    let pBufs: Vec<Buffer> = [];
+    let oBufs: Vec<Buffer> = [];
+    for (const r of range(0, world)) {
+        const g = mesh.gpus[r];
+        g.enter();
+        launchStreams(engines[r], g, n);
+        pBufs.push(engines[r].device.work[W_P]);
+        oBufs.push(engines[r].flash.bufs[F_O]);
+    }
+    const perEx = epWorld > 1 ? epTotalExperts / epWorld : 0;
+    let slot: i64 = 0;
+    for (const i of range(0, layers)) {
+        const layer0 = engines[0].model.layers[i];
+        const isMoe = engines[0].model.arch.isMoeLayer(i) && layer0.router >= 0;
+        const disjointNext = isMoe && layer0.moePre < 0;
+        for (const r of range(0, world)) {
+            const g = mesh.gpus[r];
+            g.enter();
+            launchSinkhornAttn(engines[r], g, i, n, own, slot);
+        }
+        if (mesh.fullPeer && dim % 4 === 0) {
+            for (const r of range(0, world)) {
+                const g = mesh.gpus[r];
+                g.enter();
+                launchP2pAllReduceSinkhornPost(mesh, engines[r], g, r, pBufs, n, slot, !disjointNext);
+            }
+        } else {
+            try { mesh.allReduce(pBufs, n * dim); } catch (err) { throw `mesh allReduce attn layer ${i}: ${err.message}`; }
+            for (const r of range(0, world)) {
+                const g = mesh.gpus[r];
+                g.enter();
+                launchSinkhornPost(engines[r], g, n, engines[r].device.work[W_P].address(), slot);
+            }
+        }
+        slot = 1 - slot;
+        for (const r of range(0, world)) {
+            const g = mesh.gpus[r];
+            g.enter();
+            const epS = epWorld > 1 ? r * perEx : -1;
+            const epE = epWorld > 1 ? (r + 1) * perEx : -1;
+            launchSinkhornFfn(engines[r], g, i, n, slot, epS, epE, r === 0, epWorld > 1 ? epTotalExperts : 0);
+        }
+        if (mesh.fullPeer && dim % 4 === 0) {
+            for (const r of range(0, world)) {
+                const g = mesh.gpus[r];
+                g.enter();
+                launchP2pAllReduceSinkhornPost(mesh, engines[r], g, r, isMoe ? oBufs : pBufs, n, slot, !isMoe);
+            }
+        } else {
+            try { mesh.allReduce(isMoe ? oBufs : pBufs, n * dim); } catch (err) { throw `mesh allReduce ffn layer ${i}: ${err.message}`; }
+            for (const r of range(0, world)) {
+                const g = mesh.gpus[r];
+                g.enter();
+                const outAddr = isMoe ? engines[r].flash.bufs[F_O].address() : engines[r].device.work[W_P].address();
+                launchSinkhornPost(engines[r], g, n, outAddr, slot);
+            }
+        }
+        slot = 1 - slot;
+    }
+    mesh.gpus[0].enter();
+    launchSinkhornCollapse(engines[0], mesh.gpus[0], n, engines[0].device.work[W_X].address(), 1 - slot);
+    if (wanted > 0 && finishHead !== undefined) { finishHead!(engines[0], mesh.gpus[0], wanted); }
+}

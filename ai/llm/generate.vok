@@ -1,0 +1,1160 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/generate: the Engine's generation: sequences in progress, their turns for the slots, warm start, and the
+// measured choice of the step size.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {padToken} from "./sample.vok";
+import {PAGE} from "./kvformat.vok";
+import {restoreActiveSlotPage, spillActiveSlotPage} from "./gpu.vok";
+export {restoreActiveSlotPage, spillActiveSlotPage};
+import {tieredDraftCap} from "./plan.vok";
+import {isDiskTier} from "./flash.vok";
+import {
+    Ahead,
+    Engine,
+    LEVELS,
+    Model,
+    PACE_CLASSES,
+    Progress,
+    SamState,
+    clearSamState,
+    W_POOL,
+    W_TABLE,
+    blockOf,
+    drafting,
+    headOf,
+    mtpOn,
+    noTurn,
+    selfDrafting,
+    Turn,
+    pageBytes,
+    pageLeft,
+    pageNew,
+    acquireStateSlot,
+    releaseStateSlot,
+    stateful,
+    STREAM_PIECE,
+    STREAM_SHORT
+} from "./state.vok";
+import {evict, keptStart, nextStateMark, pooled, promptCheckpoint, restoreHost, save, saveHost, shared, sharedFrom, stateEvery, stores, take, unmark, unmarkFirst, vacate} from "./kept.vok";
+
+/** Thread i moves word i % `words` of a page of the pool to another page: pair i / words of `pairs` (the source
+ * page, then the target page, whole numbers in F32). The pages of the two sides are not the same ones. */
+function pagesKernel(): K.Kernel {
+    let k = K.kernel("pages", 256);
+    const pool = k.buffer("pool", K.E_I32); const pairs = k.buffer("pairs", K.E_F32);
+    const words = k.scalar("words"); const total = k.scalar("total");
+    const i = k.global();
+    k.when(k.lt(i, total));
+    const p = k.mul(k.udiv(i, words), k.long(2)); const j = k.urem(i, words);
+    const from = k.to(K.I64, k.load(pairs, p)); const to = k.to(K.I64, k.load(pairs, k.add(p, k.long(1))));
+    k.store(pool, k.add(k.mul(to, words), j), k.load(pool, k.add(k.mul(from, words), j)));
+    k.end();
+    return k;
+}
+/** Slot to[i] takes what slot from[i] holds (a beam search's reorder): its length, tokens, and keys and values, copied
+ * on the device into pages of its own. One slot may go to many. Each slot named holds its rows in its own pages (no
+ * shared start); the engine is pooled, of one stage, with no recurrent layers. */
+export function Engine.reorder(self: mut Engine, from: Vec<i64>, to: Vec<i64>): void throws string {
+    if (!pooled(self) || self.stages.length > 0 || stateful(self.model.arch)) {
+        throw "Engine.reorder needs a pooled engine of one stage with no recurrent layers";
+    }
+    const gpu = self.model.gpu!; const size = pageBytes(self); const pool = self.device.work[W_POOL];
+    // Pre-check total available pages (current free + early-freeable destinations) before mutating any slot.
+    let canFree: Vec<bool> = new Array(to.length).fill(false);
+    let reclaimable: i64 = 0;
+    let needed: i64 = 0;
+    for (const i of range(0, to.length)) {
+        if (from[i] === to[i]) { continue; }
+        for (const p of self.device.pages[from[i]]) { if (p >= 0) { needed += 1; } }
+        if (!from.some((f: i64, j: i64): bool => f === to[i] && from[j] !== to[j])) {
+            canFree[i] = true;
+            for (const p of self.device.pages[to[i]]) { if (p >= 0) { reclaimable += 1; } }
+        }
+    }
+    if (self.device.free.length + reclaimable < needed) {
+        throw "Engine.reorder: the KV pool has too few free pages";
+    }
+    // A slot that takes another's rows and is no copy's source gives its pages back first: with all given back after
+    // the copies, one beam that went to nine others needed its pages nineteen times over, past a whole pool of ten
+    // contexts once a beam held half of one.
+    let freed: Vec<bool> = new Array(to.length).fill(false);
+    let savedEarly: Vec<Vec<i64>> = [];
+    for (const i of range(0, to.length)) {
+        if (!canFree[i]) { savedEarly.push([]); continue; }
+        const old = self.device.pages[to[i]];
+        savedEarly.push(old);
+        for (const p of old) { if (p >= 0) { pageLeft(self, p); } }
+        self.device.pages[to[i]] = []; freed[i] = true;
+    }
+    // Then the copies, into new pages: a slot may be another's source. Every page of the reorder goes in one launch
+    // (PAGES): a launch a page was 250 a step of a search of 10 beams, 5.6 s of the GPU's time and as much of the
+    // CPU's in the 650 steps of a SkinTokens rig.
+    let copies: Vec<Vec<i64>> = []; let pairs: Vec<f32> = [];
+    for (const i of range(0, to.length)) {
+        const source = self.device.pages[from[i]]; let own: Vec<i64> = [];
+        if (from[i] !== to[i]) {
+            for (const page of source) {
+                if (page < 0) { own.push(-1); continue; }
+                // pop, not a slice: a slice copied the whole free list for each page (6 s of SkinTokens' 13 s search).
+                const fresh = pageNew(self);
+                pairs.push(f64(page)); pairs.push(f64(fresh));
+                own.push(fresh);
+            }
+        }
+        copies.push(own);
+    }
+    if (pairs.length > 0) {
+        const words = size / 4; const total = pairs.length / 2 * words;
+        try {
+            const list = gpu.buffer(pairs.length); gpu.write(list, pairs);
+            gpu.run(
+                gpu.compile("copy pages", (): K.Kernel => pagesKernel()),
+                (total + 255) / 256,
+                256,
+                [pool, list],
+                [u64(words), u64(total)]
+            );
+        } catch {
+            // Rollback popped pages and restore early-freed destination slots so the KV pool stays consistent.
+            for (const own of copies) {
+                for (const p of own) { if (p >= 0) { pageLeft(self, p); } }
+            }
+            let restored = new Map<i64, bool>();
+            for (const i of range(0, to.length)) {
+                if (!freed[i]) { continue; }
+                self.device.pages[to[i]] = savedEarly[i];
+                for (const p of savedEarly[i]) { if (p >= 0) { restored.set(p, true); self.device.refs[p] = 1; } }
+            }
+            if (restored.size > 0) {
+                self.device.free = self.device.free.filter(p => !restored.has(p));
+            }
+            throw "Engine.reorder: the card has no room for the list of its pages";
+        }
+    }
+    let lengths: Vec<i64> = []; let held: Vec<Vec<i64>> = [];
+    for (const f of from) { lengths.push(self.lengths[f]); held.push(self.queue.held[f]); }
+    for (const i of range(0, to.length)) {
+        if (from[i] === to[i]) { continue; }
+        const s = to[i];
+        if (!freed[i]) { for (const p of self.device.pages[s]) { if (p >= 0) { pageLeft(self, p); } } }
+        self.device.pages[s] = copies[i];
+        self.lengths[s] = lengths[i]; self.queue.held[s] = held[i];
+        for (const j of range(0, copies[i].length)) {
+            self.device.table[s * self.device.maxPages + j] = f64(copies[i][j]);
+        }
+    }
+    gpu.write(self.device.work[W_TABLE], self.device.table);
+}
+/** A prompt of `n` tokens: `head`, then `words` repeated. */
+export function warmText(m: Model, words: Vec<i64>, head: string, n: i64): Vec<i64> {
+    let out = m.tokenizer.tokens(head);
+    while (out.length < n) { out.push(words[out.length % words.length]); }
+    return out.slice(0, n);
+}
+export function fits(e: Engine, prompt: Vec<i64>): bool throws string {
+    if (prompt.length === 0) { throw "a prompt needs a token"; }
+    if (prompt.length >= e.context) {
+        throw `a prompt of ${prompt.length} tokens does not fit a context of ${e.context}`;
+    }
+    return true;
+}
+/** The shortest start a GPU pool shares: shorter ones gain less than a GPU pool mark costs. */
+const SHARED_MIN: i64 = 256;
+/** The head of a prompt of n tokens that it shares (Engine.add, admit): on a GPU pool, whole KV pages at least
+ * `minGpu` before its last token; on CPU host memory (flat per-token KV), any positive shared prefix before its last token. */
+export function shareable(e: Engine, head: i64, n: i64, minGpu: i64 = SHARED_MIN): i64 {
+    const capped = Math.minI64(head, n - 1);
+    if (capped <= 0) { return 0; }
+    const at = capped / PAGE * PAGE;
+    if (at >= minGpu) { return at; }
+    return !pooled(e) ? capped : 0;
+}
+/** The draft counts a step of e may take (draftLevel): each from none to its depth, at most LEVELS, and with a block
+ * drafter at most its block's later rows (longer drafts come by recall alone: each MTP draft costs a step of its layer
+ * and head, and a block holds no more). Each makes its own step shapes (warm). */
+export function draftLevels(e: Engine): Vec<i64> {
+    const hm = headOf(e).model;
+    const r = hm.drafter;
+    const dsm = hm.dspark;
+    const most = r !== undefined ? r.shape.block - 1 : dsm !== undefined ? dsm.block : LEVELS;
+    let out: Vec<i64> = [];
+    for (const l of range(0, Math.minI64(e.draft.depth, Math.minI64(most, LEVELS)) + 1)) { out.push(l); }
+    return out;
+}
+/** Whether engine `e` runs tiered MoE (experts split between VRAM and pinned host RAM). */
+export function isTiered(e: Engine): bool {
+    const b = e.model.budget;
+    return e.model.pinnedExperts > 0 || (b !== undefined && b!.vramExperts > 0);
+}
+/** Compact canonical draft candidates for `n` active sequences: bounds multi-stream tiered MoE verify rows via
+ * `tieredDraftCap` and restricts block drafters to canonical CUDA/HIP graph shapes (`[0, (1,) 2, 4, (8,) cap]`). */
+export function canonicalDraftLevels(e: Engine, n: i64): Vec<i64> {
+    const levels = draftLevels(e);
+    if (levels.length <= 1) { return levels; }
+    const top = levels[levels.length - 1];
+    const b = e.model.budget;
+    const tiered = isTiered(e);
+    const rawCap = b !== undefined && b!.vramExperts > 0
+        ? tieredDraftCap(e.model.arch.experts, e.model.arch.topK, b!.residency, Math.maxI64(1, n), top)
+        : top;
+    const cap = n > 4 ? Math.minI64(rawCap, 8) : rawCap;
+    if (blockOf(e) === undefined && headOf(e).model.dspark === undefined && !selfDrafting(e)) {
+        if (tiered && mtpOn(e)) {
+            let out: Vec<i64> = [0];
+            // L=7 (n=8 total verify rows) stays inside the fast rows<=8 Blackwell path (q4.d, k_mx_au8, ur=8 zero-overflow
+            // MoE) while accepting up to 8 tokens/step — avoiding the +14 ms non-MoE cliff at n=9!
+            const ladder: Vec<i64> = n <= 1 ? [1, 2, 4, 7] : n <= 3 ? [2, 4] : [];
+            for (const k of ladder) {
+                if (k > 0 && k <= cap && !out.includes(k)) { out.push(k); }
+            }
+            return out;
+        }
+        let out: Vec<i64> = [];
+        for (const l of levels) { if (l <= cap) { out.push(l); } }
+        return out;
+    }
+    if (selfDrafting(e)) {
+        let out: Vec<i64> = [0];
+        const ladder: Vec<i64> = n <= 1 ? [1, 2, 3, cap] : [];
+        for (const k of ladder) {
+            if (k > 0 && k <= cap && !out.includes(k)) { out.push(k); }
+        }
+        return out;
+    }
+    let out: Vec<i64> = [0];
+    // On PCIe-tiered MoE with DSpark, multi-stream batches (n >= 4) saturate PCIe via pure AR without speculative fan-out.
+    if (tiered && headOf(e).model.dspark !== undefined) {
+        // Probe a single draft before reading the union for a wider verify.
+        // Keep forced lengths and periodic probes independent of the adaptive cap.
+        const ladder: Vec<i64> = n <= 1 ? [1, 2, 4, cap] : n <= 3 ? [2] : [];
+        for (const k of ladder) {
+            if (k > 0 && k <= cap && !out.includes(k)) { out.push(k); }
+        }
+        return out;
+    }
+    const compact = e.plan.fp4TensorCore && !e.plan.unified && e.model.arch.experts > 0
+        ? e.plan.moeGemvMaxRows : 0;
+    return blockLevels(n, cap, tiered, compact);
+}
+/** Count the anchor of each sequence when testing the last compact expert
+ * shape before matrix tiles. Keep candidate order stable for warm-up and probes. */
+export function blockLevels(n: i64, cap: i64, tiered: bool, compact: i64): Vec<i64> {
+    let out: Vec<i64> = [0];
+    const edge = !tiered && n > 1 ? compact / n - 1 : 0;
+    const ladder: Vec<i64> = tiered
+        ? (n <= 1 ? [1, 2, 4, cap] : [2, 4, cap])
+        : (n <= 1 ? [1, 2, 4, 8, cap] : [edge, 2, 4, 8, cap]);
+    for (const k of ladder) {
+        if (k > 0 && k <= cap && !out.includes(k)) { out.push(k); }
+    }
+    if (edge > 2 && edge <= cap) { out.sort((a, b) => a < b); }
+    return out;
+}
+/** Resets cached step timings after tiered LFU warmup settles so cold-cache latencies never poison draft choices. */
+export function resetDraftPace(e: mut Engine): void {
+    e.draft.steps.fill(0.0);
+}
+/** The class of contexts a step's time counts in (Drafting.steps), by the longest sequence: below 32K positions, below
+ * 128K, below 512K, and longer. A draft row reads all its sequence's keys, so the best count falls as contexts grow. */
+export function paceClass(longest: i64): i64 {
+    let c: i64 = 0; let l = longest / 32768;
+    while (l > 0 && c < PACE_CLASSES - 1) { c += 1; l /= 4; }
+    return c;
+}
+/** The steps between two steps of each count of drafts in turn (draftLevel): their cost is 2 of RETRY steps at worst. */
+const RETRY: i64 = 512;
+/** Where the step times of n generating sequences in context class c start in Drafting.steps: one a count of
+ * draftLevels. */
+function stepsAt(e: Engine, n: i64, c: i64): i64 { return (c * (e.slots + 1) + n) * draftLevels(e).length; }
+/** The share right through draft i (from 1) before any is judged. */
+function unjudged(i: i64): f64 { return Math.pow(0.8, f64(i)); }
+/** The share of drafts right through draft i (from 1): Drafting.reach where judged; past the deepest judged, its rate
+ * a draft goes on (a source that drafted fewer was not judged deeper); with none judged, 0.8 a draft. */
+function reached(e: Engine, i: i64): f64 {
+    const r = e.draft.reach;
+    if (r[i - 1] >= 0.0) { return r[i - 1]; }
+    let k = i - 1;
+    while (k > 0 && r[k - 1] < 0.0) { k -= 1; }
+    if (k === 0) { return unjudged(i); }
+    const rate = k > 1 && r[k - 2] > 0.0 ? Math.min(1.0, r[k - 1] / r[k - 2]) : r[k - 1];
+    return r[k - 1] * Math.pow(rate, f64(i - k));
+}
+/** Per-slot acceptance probability through draft depth `i` (1-based): uses slot `s`'s own measured acceptance curve
+ * (`Drafting.own`), extrapolating geometrically from its deepest judged depth before falling back to global `reached`. */
+function slotReached(e: Engine, s: i64, i: i64): f64 {
+    const base = s * LEVELS;
+    const direct = e.draft.own[base + i - 1];
+    if (direct >= 0.0) { return direct; }
+    let k = i - 1;
+    while (k > 0 && e.draft.own[base + k - 1] < 0.0) { k -= 1; }
+    if (k === 0) { return reached(e, i); }
+    const last = e.draft.own[base + k - 1];
+    const rate = k > 1 && e.draft.own[base + k - 2] > 0.0
+        ? Math.min(0.95, last / e.draft.own[base + k - 2])
+        : Math.min(0.95, last);
+    return last * Math.pow(rate, f64(i - k));
+}
+/** The drafts a sequence reads in a step of n generating sequences in context class c: the count of draftLevels with
+ * the most tokens a ns, the tokens a step (1 and the share right through each draft, reached) over the ns a step of it
+ * took (Drafting.steps). A count not measured yet takes the time of the largest smaller count measured (no step of
+ * more rows is faster), so it runs once and is measured. Tokens a step come from every draft a source made, also
+ * those the step did not read, so a short count does not hide what a longer one would keep (a block drafter's 7
+ * drafts kept 5.8 tokens a step on code where its measured count read 1.5: Qwen3.8-27B, RTX 5090). */
+export function draftLevel(e: Engine, n: i64, c: i64): i64 {
+    if (e.draft.forced >= 0) { return e.draft.forced; }
+    const levels = draftLevels(e); const cands = canonicalDraftLevels(e, n); const at = stepsAt(e, n, c);
+    // Only the count a step runs is measured, so a count once measured slow (a busy host) would lose for good: every
+    // RETRY steps two steps run the next canonical count in turn (the second is measured, see Engine.step).
+    if (cands.length > 1 && e.queue.steps % RETRY < 2) { return cands[(e.queue.steps / RETRY) % cands.length]; }
+    let best = cands[0]; let most = -1.0; let floor = 0.0;
+    for (const k of cands) {
+        const li = levels.indexOf(k);
+        let tokens = 1.0;
+        for (const j of range(1, k + 1)) { tokens += reached(e, j); }
+        const t = li >= 0 ? e.draft.steps[at + li] : 0.0;
+        if (t > 0.0) { floor = t; }
+        const time = t > 0.0 ? t : floor;
+        const rate = time > 0.0 ? tokens / time : 1.0 / 0.0;
+        if (rate > most) { most = rate; best = k; }
+        if (rate === 1.0 / 0.0) { break; }
+    }
+    return best;
+}
+/** The drafts the sequences read in the next step: per slot its count, and the most of them (`level`). What the rule
+ * went by, for the recalled drafts (copyMost): a row's ns and the step's ns (0: not measured, one count for all) and
+ * the count of generating sequences. */
+export type Reads = { level: i64; counts: Vec<i64>; row: f64; time: f64; among: i64; probing?: bool; confidence?: bool; };
+/** The share of a slot's recalled drafts that are right, one after another (copyMost): its kept ones over those and
+ * the runs that ended, with COPY_PRIOR drafts at the share of all slots (COPY_FIRST while none is judged). */
+export function copyShare(e: Engine, s: i64): f64 {
+    const all = e.draft.copies[2 * e.slots] + e.draft.copies[2 * e.slots + 1];
+    const prior = all > 0.0 ? e.draft.copies[2 * e.slots] / all : COPY_FIRST;
+    const kept = e.draft.copies[2 * s];
+    return (kept + COPY_PRIOR * prior) / (kept + e.draft.copies[2 * s + 1] + COPY_PRIOR);
+}
+const COPY_FIRST: f64 = 0.95; const COPY_PRIOR: f64 = 8.0; const COPY_FADE: f64 = 0.9;
+/** The recalled drafts slot s reads at most in the next step (Engine.recallOne), by the rule of draftReads: the next
+ * one while its share right through it (copyShare, one draft after another) over the tokens a step before it is more
+ * than the rows' share of the step for all sequences. Alone, a sequence that copies reads its whole depth; beside 13
+ * others a row costs each of them its time, and of 31 recalled drafts a step 12 were kept (Qwen4-35B-A3B, RTX 5090:
+ * the steps took 25 ms where the sequences' own drafts make 17 ms). The depth where no step is measured. */
+export function copyMost(e: Engine, s: i64, reads: Reads): i64 {
+    if (reads.row <= 0.0 || reads.time <= 0.0) { return e.draft.depth; }
+    const each = copyShare(e, s);
+    let k: i64 = 0; let tokens = 1.0; let share = 1.0;
+    while (k < e.draft.depth) {
+        share *= each;
+        if (share * reads.time <= tokens * f64(reads.among) * reads.row) { break; }
+        tokens += share; k += 1;
+    }
+    return k;
+}
+/** Slot s read `read` recalled drafts and kept `kept` of them: they join its sums and those of all (Drafting.copies). */
+export function copyJudged(e: mut Engine, s: i64, read: i64, kept: i64): void {
+    for (const at of [s, e.slots]) {
+        e.draft.copies[2 * at] = COPY_FADE * e.draft.copies[2 * at] + f64(kept);
+        e.draft.copies[2 * at + 1] = COPY_FADE * e.draft.copies[2 * at + 1] + (kept < read ? 1.0 : 0.0);
+    }
+    e.draft.copied[s] = 0;
+}
+/** How much more a draft that a sequence reads now counts (draftReads): the sequence keeps its count until the draft
+ * is clearly not worth its row, so the step shapes change less often (a new one is launched and recorded first). */
+const STAYS: f64 = 1.15;
+/** First canonical draft candidate whose step time has not been measured yet (-1 when all are measured). */
+function unmeasuredCandidate(e: Engine, cands: Vec<i64>, levels: Vec<i64>, at: i64): i64 {
+    for (const k of cands) {
+        const li = levels.indexOf(k);
+        if (li >= 0 && e.draft.steps[at + li] <= 0.0) { return k; }
+    }
+    return -1;
+}
+/** The drafts each of the generating sequences `among` (slots; context class c) reads in the next step (Reads): a
+ * sequence reads its next draft while the draft adds more to its own tokens a step, as a share of them, than its row
+ * adds to the step's time for all n sequences: its share right through the draft (Drafting.own; that of all until
+ * its drafts are judged) over the tokens a step it has before it, against n rows' ns (from the step of the deepest
+ * measured count over the step of none) over the step's ns. That is the most of the sum of the logarithms of the
+ * sequences' rates: code reads most of its drafts, prose its first ones, and neither pays much for the other. With one
+ * count for all, the drafts that prose did not keep made every step longer, and a step of none gave code one token
+ * where it keeps five: of 8 prose and 8 code chats, prose made 54 tokens a second and code 119 (Qwen4-35B-A3B,
+ * RTX 5090). `pending` holds per slot the drafts it reads now. In the steps that try each count in turn
+ * (draftLevel), with a forced count, and until a step of none and one of a count are measured, all read one count.
+ * `seeds` holds the greedy slots that draft now, also those that just finished their prompt. A unified-memory GPU goes
+ * by them and by fixed costs alone (fixedReads). */
+export function draftReads(e: Engine, among: Vec<i64>, c: i64, pending: Vec<i64>, seeds: Vec<i64> = []): Reads {
+    const selected = seeds.length;
+    if (selected > 0 && e.draft.forced < 0 && e.plan.unified) { return fixedReads(e, seeds, pending); }
+    const n = among.length; const levels = draftLevels(e); const at = stepsAt(e, n, c);
+    let deep: i64 = 0;
+    for (const i of range(1, levels.length)) { if (e.draft.steps[at + i] > 0.0) { deep = i; } }
+    const trying = levels.length > 1 && e.queue.steps % RETRY < 2;
+    const confidence = selected > n && e.draft.forced < 0;
+    if (confidence || e.draft.forced >= 0 || trying || n === 0 || deep === 0 || e.draft.steps[at] <= 0.0) {
+        // Each selected sequence needs an anchor in the same verification block.
+        // Include new prompt completions even when no slot was decoding yet.
+        const level = confidence
+            ? Math.minI64(levels[levels.length - 1], Math.maxI64(0, (LEVELS + 1) / selected - 1))
+            : draftLevel(e, n, c);
+        return { level: level, counts: new Array(e.slots).fill(level), row: 0.0, time: 0.0, among: n, confidence };
+    }
+    const plain = e.draft.steps[at]; const top = levels[levels.length - 1];
+    const row = Math.max(0.0, e.draft.steps[at + deep] - plain) / f64(n * levels[deep]);
+    // Measure a block drafter at canonical widths. A per-slot mixture is not a
+    // sample of any one width and cannot update the graph cost curve.
+    const tier = isTiered(e);
+    const probeDepth = blockOf(e) !== undefined || headOf(e).model.dspark !== undefined || ((n === 1 || tier) && mtpOn(e));
+    if (n === 1 || selected > 0 || (probeDepth && (n >= 4 || tier))) {
+        const cands = canonicalDraftLevels(e, n);
+        const probe = probeDepth ? unmeasuredCandidate(e, cands, levels, at) : -1;
+        const current = n === 1 ? pending[among[0]] : e.draft.level;
+        let best = probe; let bestRate = -1.0;
+        const cost = (k: i64): f64 => {
+            const li = levels.indexOf(k);
+            const t = li >= 0 ? e.draft.steps[at + li] : 0.0;
+            return t > 0.0 ? t : plain + row * f64(n * k);
+        };
+        if (probe < 0) {
+            for (const k of cands) {
+                // Maximize the geometric mean of per-stream rates. Reward a
+                // proportional improvement equally in a slow or a fast slot.
+                let gain = 0.0;
+                for (const s of among) {
+                    let progress = 1.0;
+                    for (const j of range(1, k + 1)) { progress += slotReached(e, s, j); }
+                    gain += Math.log(progress);
+                }
+                const rate = Math.exp(gain / f64(n)) * (current === k ? 1.02 : 1.0) / cost(k);
+                if (rate > bestRate) { bestRate = rate; best = k; }
+            }
+            // Recheck a cold start in pairs. A disk miss makes even one extra row costly.
+            if (n === 1 && probeDepth && e.queue.steps % 24 < 2) {
+                if (best === 0) {
+                    best = cands[Math.minI64(cands.length - 1, isDiskTier(e.model) ? 1 : 3)];
+                } else if (tier && mtpOn(e) && best < cands[cands.length - 1]) {
+                    best = cands[cands.indexOf(best) + 1];
+                }
+            }
+        }
+        let counts: Vec<i64> = new Array(e.slots).fill(0);
+        for (const s of among) { counts[s] = best; }
+        return { level: best, counts, row, time: probe >= 0 ? plain : cost(best), among: n, probing: probe >= 0 };
+    }
+    return worthReading(e, among, pending, plain, row);
+}
+/** Each sequence's count by the rule of draftReads, of a step that takes `plain` with no drafts and `row` more a draft. */
+function worthReading(e: Engine, among: Vec<i64>, pending: Vec<i64>, plain: f64, row: f64): Reads {
+    const n = among.length; const levels = draftLevels(e); const top = levels[levels.length - 1];
+    let counts: Vec<i64> = new Array(e.slots).fill(0); let time = plain;
+    // The rows make the step longer, which makes each row a smaller share of it: three rounds settle.
+    for (const _ of range(0, 3)) {
+        let rows: i64 = 0;
+        for (const s of among) {
+            let k: i64 = 0; let tokens = 1.0;
+            while (k < top) {
+                const share = slotReached(e, s, k + 1);
+                if (share * (pending[s] > k ? STAYS : 1.0) * time <= tokens * f64(n) * row) { break; }
+                tokens += share; k += 1;
+            }
+            // Coarse-bucket multi-slot block draft counts (0, 2, 4, 8, top) to prevent CUDA Graph shape thrashing (30/31/32).
+            if (top >= 5 && k > 0 && k < top) { k = k <= 2 ? 2 : k <= 4 ? 4 : (top > 8 && k <= 8) ? 8 : top; }
+            counts[s] = k; rows += k;
+        }
+        time = plain + row * f64(rows);
+    }
+    let level: i64 = 0; for (const s of among) { level = Math.maxI64(level, counts[s]); }
+    return { level: level, counts: counts, row: row, time: time, among: n };
+}
+/** A draft row's share of a step of none for one sequence, where the warm-up measured none, and how it falls with the
+ * sequences, whose rows share the experts they read (Strix Halo, Qwen4-35B-A3B: steps of 1, 8 and 64 rows take 13, 28 and 90 ms). */
+const ROW_SHARE: f64 = 0.14; const ROW_SHARED: f64 = 0.57;
+/** From this count of sequences a recalled draft must be worth its row (copyMost); fewer read their whole match. */
+const CROWD: i64 = 4;
+/** The drafts of `seeds` on a unified-memory GPU, whose step time follows its rows: by what each sequence kept of its own
+ * drafts and the row costs that the warm-up fixed (Drafting.rowShare), never by the clock. Two products of one row in
+ * steps of other widths differ in their last bits, so counts that followed the clock wrote other tokens at a tie each
+ * time the same requests ran, and a step read four drafts where the text kept none of them. */
+function fixedReads(e: Engine, seeds: Vec<i64>, pending: Vec<i64>): Reads {
+    const n = seeds.length;
+    const row = e.draft.rowShare[n] > 0.0 ? e.draft.rowShare[n] : ROW_SHARE * Math.pow(f64(n), -ROW_SHARED);
+    const reads = worthReading(e, seeds, pending, 1.0, row);
+    return { ...reads, row: n < CROWD ? 0.0 : row, time: n < CROWD ? 0.0 : reads.time, confidence: true };
+}
+/** Fixes each count's row share from the step times that the warm-up measured (fixedReads). */
+export function fixRowShares(e: mut Engine): void {
+    const levels = draftLevels(e);
+    for (const n of range(1, e.slots + 1)) {
+        const at = stepsAt(e, n, 0); const plain = e.draft.steps[at];
+        for (const i of range(1, levels.length)) {
+            const t = e.draft.steps[at + i];
+            if (plain > 0.0 && t > 0.0) { e.draft.rowShare[n] = Math.max(0.01, (t / plain - 1.0) / f64(n * levels[i])); }
+        }
+    }
+}
+/** The tokens before a place that must equal a sequence's last ones for drafts after it (recalled): with an MTP layer
+ * RECALL_MATCH, as copied text matches at length while prose often repeats a short phrase and then goes on otherwise
+ * (drafts the step would reject); without one LOOKUP (a wrong draft costs only its row; a match of one token is mostly
+ * wrong: on a summary of 3510 tokens 8 of 162 such drafts were kept, and the step was slower). */
+export const LOOKUP: i64 = 2;
+export const RECALL_MATCH: i64 = 8;
+/** A recalled match this long gives drafts without the MTP layer's agreement: copied text that the MTP layer would draft
+ * otherwise at one place (a name, a number) goes on as before after it. */
+export const RECALL_SURE: i64 = 32;
+/** The places of a pair that recalled compares at most, the latest first: a long text holds a common pair often. */
+const CHAIN: i64 = 64;
+/** Overflow-free 63-bit hash of a 6-token window for long-file verbatim recall (immune to 2-gram code collisions). */
+function sixKey(t0: i64, t1: i64, t2: i64, t3: i64, t4: i64, t5: i64): i64 {
+    let h: u64 = 0u;
+    for (const x of [t0, t1, t2, t3, t4, t5]) {
+        const v = u64(x < 0 ? -1 - x : x) & 0x7fffffffu;
+        h = ((h << 11u) | (h >> 53u)) ^ v ^ (v << 19u);
+    }
+    return i64(h & 0x7fffffffffffffffu);
+}
+/** Drafts by recall, and how many tokens before their place equal the sequence's last ones. */
+export type Recall = { drafts: Vec<i64>; length: i64; };
+/** Maximum states per slot's online Suffix Automaton (~4K tokens, <1 ms build; grams6 covers >4K prompts). */
+const SAM_MAX_STATES: i64 = 8192;
+/** Maximum window length fed into SAM suffix matching per decode step. */
+const SAM_QUERY_WINDOW: i64 = 64;
+/** Recent lookback window for Template SAM (1-token variable/number substitution in repetitive code/JSON). */
+const TEMPLATE_WINDOW: i64 = 512;
+
+/** Extends online Suffix Automaton `sam` by one token `tok` ending at 1-based position `pos` (`endPos = pos`).
+ * Amortized O(1) time per token; automatically caps growth at `SAM_MAX_STATES`. */
+export function samExtend(sam: mut SamState, tok: i64, pos: i64): void {
+    if (sam.len.length + 2 >= SAM_MAX_STATES) { return; }
+    const cur = sam.len.length;
+    sam.len.push(sam.len[sam.last] + 1);
+    sam.link.push(0);
+    sam.endPos.push(pos);
+    sam.next.push(new Map<i64, i64>());
+    let p = sam.last;
+    while (p >= 0 && !sam.next[p].has(tok)) {
+        sam.next[p].set(tok, cur);
+        p = sam.link[p];
+    }
+    if (p < 0) {
+        sam.link[cur] = 0;
+    } else {
+        const q = sam.next[p].get(tok)!;
+        if (sam.len[p] + 1 === sam.len[q]) {
+            sam.link[cur] = q;
+        } else {
+            const clone = sam.len.length;
+            sam.len.push(sam.len[p] + 1);
+            sam.link.push(sam.link[q]);
+            sam.endPos.push(sam.endPos[q]);
+            let clonedNext = new Map<i64, i64>();
+            for (const entry of sam.next[q].entries()) { clonedNext.set(entry[0], entry[1]); }
+            sam.next.push(clonedNext);
+            while (p >= 0 && sam.next[p].get(tok) === q) {
+                sam.next[p].set(tok, clone);
+                p = sam.link[p];
+            }
+            sam.link[q] = clone;
+            sam.link[cur] = clone;
+        }
+    }
+    // Propagate latest occurrence `pos` up a bounded suffix-link chain so queries prefer the most recent match.
+    let up = sam.link[cur];
+    for (let hop: i64 = 0; hop < 8 && up > 0; hop += 1) {
+        if (pos > sam.endPos[up]) { sam.endPos[up] = pos; }
+        up = sam.link[up];
+    }
+    sam.last = cur;
+    sam.built = pos;
+}
+
+/** Queries online SAM `sam` for the longest suffix of `held + [last]` (up to `SAM_QUERY_WINDOW`) that occurred
+ * strictly before `end`. Returns `{ pos, length }` where `pos` is the 1-based continuation index in `held`. */
+export function samQuery(sam: SamState, held: Vec<i64>, last: i64, end: i64): { pos: i64; length: i64; } {
+    if (sam.len.length <= 1 || end < 2) { return { pos: -1, length: 0 }; }
+    const start = Math.maxI64(0, end - SAM_QUERY_WINDOW);
+    let state: i64 = 0;
+    let curLen: i64 = 0;
+    for (let idx = start; idx < end; idx += 1) {
+        const tok = idx < held.length ? held[idx] : last;
+        while (state > 0 && !sam.next[state].has(tok)) {
+            state = sam.link[state];
+            curLen = sam.len[state];
+        }
+        const nxt = sam.next[state].get(tok);
+        if (nxt !== undefined) {
+            state = nxt!;
+            curLen += 1;
+        } else {
+            state = 0;
+            curLen = 0;
+        }
+    }
+    // Walk suffix links if the best state's endPos is at or beyond `end` (cannot draft past current end).
+    while (state > 0 && (sam.endPos[state] <= 0 || sam.endPos[state] >= end)) {
+        state = sam.link[state];
+        curLen = state >= 0 ? Math.minI64(curLen, sam.len[state]) : 0;
+    }
+    if (state <= 0 || curLen <= 0) { return { pos: -1, length: 0 }; }
+    return { pos: sam.endPos[state], length: curLen };
+}
+
+/** Template SAM fallback: matches a 4-token structural pattern `[t3, t2, t1, last]` with at most 1 substituted token
+ * (identifier/index/literal) in the recent `TEMPLATE_WINDOW` tokens, and drafts the continuation with `subFrom -> subTo`. */
+export function templateRecall(held: Vec<i64>, last: i64, n: i64): Recall {
+    const end = held.length + 1;
+    if (end < 8 || n <= 0) { return { drafts: [], length: 0 }; }
+    const t3 = held[end - 4]; const t2 = held[end - 3]; const t1 = held[end - 2]; const t0 = last;
+    if (t3 < 0 || t2 < 0 || t1 < 0 || t0 < 0) { return { drafts: [], length: 0 }; }
+    const lo = Math.maxI64(4, end - TEMPLATE_WINDOW);
+    let bestPos: i64 = -1;
+    let subFrom: i64 = -1;
+    let subTo: i64 = -1;
+    for (let j = end - 4; j >= lo; j -= 1) {
+        const p3 = held[j - 4]; const p2 = held[j - 3]; const p1 = held[j - 2]; const p0 = held[j - 1];
+        if (p3 === t3 && p0 === t0) {
+            if (p2 === t2 && p1 !== t1) { bestPos = j; subFrom = p1; subTo = t1; break; }
+            if (p1 === t1 && p2 !== t2) { bestPos = j; subFrom = p2; subTo = t2; break; }
+        }
+    }
+    if (bestPos < 0) { return { drafts: [], length: 0 }; }
+    let out: Vec<i64> = [];
+    for (const i of range(bestPos, Math.minI64(held.length, bestPos + n))) {
+        const tok = held[i];
+        if (tok < 0) { break; }
+        out.push(tok === subFrom ? subTo : tok);
+    }
+    if (out.length === 0) { return { drafts: [], length: 0 }; }
+    return { drafts: out, length: 3 };
+}
+
+/** n drafts of slot s after its held tokens and `last` (Engine.advance): checks an O(1) sequential cursor hint,
+ * online Suffix Automaton (SAM) for arbitrary-length exact suffix recall, 6-gram fallback for >32K prompts,
+ * and Template SAM for 1-token code/JSON substitution; pads to `n` only when `pad`. */
+export function recalled(e: mut Engine, s: i64, last: i64, n: i64, match: i64, pad: bool = true): Recall {
+    const held = e.queue.held[s]; const end = held.length + 1;
+    if (end <= match) { return { drafts: [], length: 0 }; }
+    if (e.queue.chains6[s].length > end) {
+        e.queue.grams6[s].clear(); e.queue.chains6[s] = []; e.queue.cursor[s] = 0;
+        clearSamState(e.queue.sam[s]);
+    }
+    // The six-token index covers the entire prompt. Spend the bounded automaton on
+    // the newest text. After saturation keep enough overlap for a full suffix query.
+    let sam = e.queue.sam[s];
+    const recent = SAM_MAX_STATES / 2 - 2;
+    if (held.length - sam.built > recent) { clearSamState(sam); }
+    for (let i = Math.maxI64(sam.built, held.length - recent); i < held.length; i += 1) {
+        if (sam.len.length + 2 >= SAM_MAX_STATES) {
+            clearSamState(sam);
+            for (let j = Math.maxI64(0, i - SAM_QUERY_WINDOW); j < i; j += 1) { samExtend(sam, held[j], j + 1); }
+        }
+        samExtend(sam, held[i], i + 1);
+    }
+    e.queue.sam[s] = sam;
+    for (let i = e.queue.chains6[s].length; i < end; i += 1) {
+        if (i < 6) { e.queue.chains6[s].push(-1); continue; }
+        const key6 = sixKey(held[i - 6], held[i - 5], held[i - 4], held[i - 3], held[i - 2], held[i - 1]);
+        e.queue.chains6[s].push(e.queue.grams6[s].get(key6) ?? -1);
+        e.queue.grams6[s].set(key6, i);
+    }
+    const at = (i: i64): i64 => i < held.length ? held[i] : last;
+    const cap = Math.maxI64(match + n, RECALL_SURE);
+    let best: i64 = -1; let longest: i64 = 0;
+    const check = (j: i64): void => {
+        if (j <= 0 || j >= end) { return; }
+        let m: i64 = 0;
+        while (m < cap && j - 1 - m >= 0 && at(j - 1 - m) === at(end - 1 - m)) { m += 1; }
+        if (m > longest) { longest = m; best = j; }
+    };
+    // 1. O(1) sequential cursor hint from the previous hit (zero hash/SAM walk during verbatim block copies/edits).
+    const lag = e.queue.cursor[s];
+    if (lag > 0 && end - lag > 0) { check(end - lag); }
+    // 2. Recent suffix matches, including those shorter than six tokens.
+    if (longest < cap) {
+        const hit = samQuery(e.queue.sam[s], held, last, end);
+        if (hit.pos > 0 && hit.pos < end) { check(hit.pos); }
+    }
+    // 3. Full-history 6-gram hash table.
+    if (end >= 6 && longest < cap) {
+        const k6 = sixKey(held[end - 6], held[end - 5], held[end - 4], held[end - 3], held[end - 2], last);
+        let j6 = e.queue.grams6[s].get(k6) ?? -1;
+        for (let c: i64 = 0; c < CHAIN && j6 >= 0; c += 1) {
+            check(j6);
+            if (longest >= cap) { break; }
+            j6 = e.queue.chains6[s][j6];
+        }
+    }
+    // 4. Template SAM fallback (1-token identifier/literal substitution in repetitive code/JSON) when exact recall misses.
+    if (longest < match && match <= 3) {
+        const tmpl = templateRecall(held, last, n);
+        if (tmpl.drafts.length > 0 && tmpl.length >= match) {
+            let out = tmpl.drafts;
+            if (pad) { while (out.length < n) { out.push(out[out.length - 1]); } }
+            return { drafts: out, length: tmpl.length };
+        }
+    }
+    if (longest < match) { e.queue.cursor[s] = 0; return { drafts: [], length: longest }; }
+    const period = end - best;
+    e.queue.cursor[s] = period;
+    let out: Vec<i64> = [];
+    for (const i of range(best, Math.minI64(end, best + n))) {
+        // A picture's row (rowKey, negative) is no token: the drafts end before it, or the step that read it failed
+        // with every request in it (11/7).
+        if (at(i) < 0) { break; }
+        out.push(at(i));
+    }
+    if (out.length === 0) { return { drafts: [], length: longest }; }
+    // An overlapping match covers two complete periods. Continue the same
+    // sequence through the verify window. Never repeat across a picture boundary.
+    if (longest >= period && out.length === period) {
+        while (out.length < n) { out.push(out[out.length - period]); }
+    }
+    if (pad) { while (out.length < n) { out.push(out[out.length - 1]); } }
+    return { drafts: out, length: longest };
+}
+/** Adds a step of n generating sequences in context class c with `level` drafts each that took `ns` ns to
+ * Drafting.steps (a moving average). */
+export function measured(e: mut Engine, n: i64, c: i64, level: i64, ns: f64): void {
+    const at = stepsAt(e, n, c) + draftLevels(e).indexOf(level);
+    const was = e.draft.steps[at];
+    // A disk step can exceed the cold-start threshold on every turn. Without a first
+    // sample the drafter keeps probing the same depth and never compares throughput.
+    if (was === 0.0 && !isDiskTier(e.model)
+        && ((ns > 200_000_000.0 && e.model.arch.engramLayers.length > 0) || (ns > 120_000_000.0 && isTiered(e)))) { return; }
+    // A step the host held (a collection, another task) counts as at most STALL times the level's time: one of 100 ms
+    // left a step of one row at 31 ms for the rest of an answer, and the drafts it judged slower stayed on.
+    // Conversely, if a cold spike landed on the first sample (`was`), converge downward quickly on clean replays.
+    const x = was === 0.0 ? ns : Math.min(ns, STALL * was);
+    e.draft.steps[at] = was === 0.0 ? x : ns < 0.85 * was ? 0.25 * was + 0.75 * x : 0.75 * was + 0.25 * x;
+}
+/** The most a step's time counts above its level's time (measured). */
+const STALL: f64 = 1.5;
+/** Keeps the drafts a source made after slot s's next token, to judge them (judged): the first LEVELS, the most a
+ * step takes (a drafter of 16-token blocks makes 15). */
+export function ahead(e: mut Engine, s: i64, tokens: Vec<i64>): void {
+    if (tokens.length === 0) { return; }
+    let a = e.draft.ahead[s]; a.push({ at: e.queue.held[s].length + 1, tokens: tokens.slice(0, LEVELS) });
+    e.draft.ahead[s] = a;
+}
+/** The weight of a judged draft in Drafting.reach (global) and Drafting.own (per-slot, faster regime adaptation). */
+const REACH_RATE: f64 = 0.1;
+const OWN_RATE: f64 = 0.25;
+/** Judges slot s's drafts against the tokens it holds now: each whose first wrong draft or last draft is held adds,
+ * for each of its depths, whether it was right through there to Drafting.reach. */
+export function judged(e: mut Engine, s: i64): void {
+    const held = e.queue.held[s]; let left: Vec<Ahead> = [];
+    for (const a of e.draft.ahead[s]) {
+        let m: i64 = 0;
+        while (m < a.tokens.length && a.at + m < held.length && held[a.at + m] === a.tokens[m]) { m += 1; }
+        if (m < a.tokens.length && a.at + m >= held.length) { left.push(a); continue; }
+        for (const i of range(0, a.tokens.length)) {
+            const x = m > i ? 1.0 : 0.0;
+            const prevOwn = e.draft.own[s * LEVELS + i];
+            if (prevOwn >= 0.0) {
+                e.draft.own[s * LEVELS + i] = (1.0 - OWN_RATE) * prevOwn + OWN_RATE * x;
+            } else {
+                const glob = e.draft.reach[i];
+                e.draft.own[s * LEVELS + i] = 0.25 * (glob < 0.0 ? unjudged(i + 1) : glob) + 0.75 * x;
+            }
+            e.draft.reach[i] = e.draft.reach[i] < 0.0 ? x : (1.0 - REACH_RATE) * e.draft.reach[i] + REACH_RATE * x;
+        }
+        // If every sent draft was accepted at a capped level (< LEVELS), extrapolate unjudged tail depths geometrically
+        // so recovering acceptance is never trapped at a low draft level.
+        const len = a.tokens.length;
+        if (m === len && len > 0 && len < LEVELS) {
+            const pLast = Math.max(0.0, e.draft.own[s * LEVELS + len - 1]);
+            const pPrev = len >= 2 ? Math.max(0.1, e.draft.own[s * LEVELS + len - 2]) : 1.0;
+            const ratio = Math.min(0.85, Math.max(0.4, pLast / pPrev));
+            let est = pLast;
+            for (const j of range(len, LEVELS)) {
+                est *= ratio;
+                const prev = e.draft.own[s * LEVELS + j];
+                if (prev >= 0.0 && est > prev) {
+                    e.draft.own[s * LEVELS + j] = (1.0 - OWN_RATE) * prev + OWN_RATE * est;
+                }
+            }
+        }
+    }
+    e.draft.ahead[s] = left;
+}
+/** A step's rows: per row its token and slot, and the wanted rows; per slot its first row, rows, length before and
+ * first wanted row (-1: none). */
+type Plan = {
+    tokens: Vec<i64>;
+    slots: Vec<i64>;
+    wanted: Vec<i64>;
+    first: Vec<i64>;
+    count: Vec<i64>;
+    before: Vec<i64>;
+    wantAt: Vec<i64>;
+    checkpoint: i64;
+};
+function noRows(e: Engine): Plan {
+    return {
+        tokens: [],
+        slots: [],
+        wanted: [],
+        checkpoint: 0,
+        first: new Array(e.slots).fill(-1),
+        count: new Array(e.slots).fill(0),
+        before: new Array(e.slots).fill(0),
+        wantAt: new Array(e.slots).fill(-1)
+    };
+}
+export function plan(e: Engine): Plan {
+    let p = noRows(e);
+    for (const s of range(0, e.slots)) {
+        if (e.queue.turns[s].id < 0 || e.queue.next[s] < 0) { continue; }
+        p.first[s] = p.tokens.length; p.before[s] = e.lengths[s]; p.wantAt[s] = p.wanted.length;
+        p.tokens.push(e.queue.next[s]); p.slots.push(s); p.wanted.push(p.tokens.length - 1);
+        for (const g of e.queue.guesses[s]) {
+            p.tokens.push(g.token);
+            p.slots.push(s);
+            p.wanted.push(p.tokens.length - 1);
+        }
+        p.count[s] = p.tokens.length - p.first[s];
+    }
+    // The MTP layer reads at most LEVELS additional rows. A longer copy is already in the plan. The
+    // prompts take the rows left after those. A prompt is read at once (the GPU waits on the weights for the generating
+    // rows alone, and a prompt read sooner starts its answer sooner and joins the others' steps).
+    let used = p.tokens.length;
+    if (drafting(e)) {
+        for (const s of range(0, e.slots)) {
+            if (p.count[s] > 0) { used += Math.maxI64(0, 1 + Math.minI64(LEVELS, e.draft.depth) - p.count[s]); }
+        }
+    }
+    // The prompts with the fewest tokens left read first (then the older): a short request waits for no long one, and
+    // the mean wait is the least.
+    let order: Vec<i64> = []; let left: Vec<i64> = []; let ids: Vec<i64> = [];
+    for (const s of range(0, e.slots)) {
+        left.push(e.queue.turns[s].request.prompt.length - e.queue.held[s].length); ids.push(e.queue.turns[s].id);
+        if (e.queue.turns[s].id >= 0 && e.queue.next[s] < 0) { order.push(s); }
+    }
+    const l = left; const d = ids;
+    order.sort((x, y) => l[x] < l[y] || (l[x] === l[y] && d[x] < d[y]));
+    const every = stateEvery(e);
+    // While other work waits (sequences that generate, other prompts, pictures in the tower), a long prompt's step
+    // reads rows whose keys read (rows x positions) stay under PIECE_KEYS: each step stays short at any depth, so the
+    // others' tokens and the tower's parts go on between them. Alone it reads the whole step. A 128K prompt's full
+    // steps held small requests and pictures 4-30 s; a cap of rows alone still made 1.5 s steps deep in it (11/25).
+    const busy = p.tokens.length > 0 || order.length > 1 || (pooled(e) && Memory.load(e.device.passes) > 0);
+    // A stream model's step launches thousands of kernels: a step of a shape not recorded costs the host about 50 ms
+    // (Qwen4-35B-A3B, RTX 5090), and a step that holds generating rows and a prompt's piece never repeats its shape. So
+    // such a model's step holds the one or the other: the prompts read in steps of their own (streamTurn), in pieces of
+    // STREAM_PIECE rows that are recorded. Mixed, 12 chats made 12 steps a second and read 3,000 prompt tokens a second.
+    const stream = e.model.arch.hc > 1;
+    let generating: i64 = 0; for (const s of range(0, e.slots)) { generating += p.count[s] > 0 ? 1 : 0; }
+    if (stream && p.tokens.length > 0 && order.length > 0) {
+        // What the prompts read in all (Turn.fresh), not what is left of them: by what is left, the prompts' share
+        // fell as they were read, and a prompt of 6,500 tokens took 1.8 s where 0.9 s read it.
+        let unread: i64 = 0; for (const s of order) { unread += Math.maxI64(left[s], e.queue.turns[s].fresh); }
+        // A persistent backlog still owes the live streams a decode step.
+        if (e.queue.steps - e.queue.turned < streamTurn(e, unread, generating)) { return p; }
+        p = noRows(e); used = 0;
+    }
+    // All prompt arrivals share one step budget while another sequence generates.
+    const limit = generating > 0 ? Math.minI64(e.rows, used + streamPiece(e)) : e.rows;
+    for (const s of order) {
+        const t = e.queue.turns[s];
+        if (used >= limit) { break; }
+        const read = e.queue.held[s].length; const prompt = t.request.prompt;
+        // Deliver the short replies already ready in this step before starting
+        // a prompt that cannot finish in it. Never defer the first prompt.
+        if (used > 0 && generating === 0 && p.wanted.length > 0 && left[s] > limit - used) { break; }
+        // A prompt is read in pieces of the rows left. On a model with recurrent layers a piece also ends at its mark and
+        // its head, where the slot saves its states; on another a cut there only makes the first token wait a step more.
+        let take = Math.minI64(limit - used, prompt.length - read);
+        if (busy && !stream && !quick(e, t)) {
+            take = Math.minI64(take, Math.maxI64(PIECE_LEAST, PIECE_KEYS / Math.maxI64(1, e.lengths[s])));
+        }
+        if (every > 0) {
+            if (t.mark > read) { take = Math.minI64(take, t.mark - read); }
+            if (t.head > read) { take = Math.minI64(take, t.head - read); }
+            if (t.base > read) { take = Math.minI64(take, t.base - read); }
+            const next = nextStateMark(every, read, prompt.length, e.rows) - read;
+            if (next < take && used === 0 && order.length === 1 && (read + next) % every !== 0
+                && (read + take === prompt.length || read + take === t.mark)) {
+                p.checkpoint = promptCheckpoint(e, read, take);
+            }
+            if (p.checkpoint === 0) { take = Math.minI64(take, next); }
+        }
+        p.first[s] = p.tokens.length; p.before[s] = e.lengths[s]; p.count[s] = take;
+        // A picture's row (its key, Engine.add) reads its embedding, not a token's: its token here is the pad token it
+        // replaced where the model reads tokens beside the embeddings (Arch.pads: a Qwen4 model's PLE), else 0.
+        const pads = e.model.arch.pads;
+        for (const i of range(0, take)) { p.tokens.push(Math.maxI64(padToken(pads, prompt[read + i]), 0)); p.slots.push(s); }
+        used += take;
+        if (read + take === prompt.length) { p.wantAt[s] = p.wanted.length; p.wanted.push(p.tokens.length - 1); }
+    }
+    return p;
+}
+/** Count only pages written by this step. A block or lookup proposal writes
+ * target KV on the next step, where its actual length is already in p.count.
+ * MTP and self-drafting can write extra positions before the next plan. */
+export function needed(e: Engine, p: Plan): i64 {
+    if (!pooled(e)) { return 0; }
+    const extra = drafting(e) || selfDrafting(e) ? Math.minI64(e.draft.depth, LEVELS) : 0;
+    let n: i64 = 0;
+    for (const s of range(0, e.slots)) {
+        if (p.count[s] === 0) { continue; }
+        const end = Math.minI64(e.context, p.before[s] + p.count[s] + extra);
+        n += Math.maxI64(0, (end + PAGE - 1) / PAGE - e.device.pages[s].length);
+    }
+    return n;
+}
+/** Whether the pool of the engine or of one of its stages has fewer free pages than plan p needs (needed). */
+export function lacks(e: Engine, p: Plan): bool {
+    if (needed(e, p) > e.device.free.length) { return true; }
+    for (const st of e.stages) { if (needed(st, p) > st.device.free.length) { return true; } }
+    return false;
+}
+/** Frees KV pages for a step: the kept chat used first leaves the pool for its files (evict), then a running request's first mark in the pool goes (the one saved
+ * earliest in its prompt saves the least prefill: Marconi, arXiv 2411.19379; not its last one while others run), else the request that took its slot
+ * last waits again from where it is (stepDown), or spills oldest out-of-window pages to host RAM (or ends "length" if spill pool is full/disabled/unspillable) when it is the only one. */
+export function makeRoom(e: mut Engine, out: mut Vec<Progress>): void {
+    if (evict(e)) { return; }
+    let last: i64 = -1; let running: i64 = 0;
+    for (const s of range(0, e.slots)) {
+        if (e.queue.turns[s].id < 0) { continue; }
+        running += 1; if (last < 0 || e.queue.turns[s].since > e.queue.turns[last].since) { last = s; }
+    }
+    for (const s of range(0, e.slots)) { if (unmarkFirst(e, s, false)) { return; } }
+    // Reclaim running slots' final GPU-pool prefix marks before preempting any active lane (active slots already hold
+    // live recurrent states in W_CONV/W_STATE, and stepDown saves to host RAM if preemption is still required).
+    for (const s of range(0, e.slots)) { if (unmarkFirst(e, s, true)) { return; } }
+    let t = e.queue.turns[last];
+    if (running === 1) {
+        if (spillActiveSlotPage(e, last)) { return; }
+        out.push({ id: t.id, tokens: [], cached: t.cached, end: "length", logprobs: [] });
+        release(e, last);
+    }
+    else { stepDown(e, last, true); }
+}
+/** The ns the first waiting request waits at most while others run: then the one that ran longest steps down for it.
+ * An agent's client gives up after a minute with no event; a longer bound starves it behind long chats. */
+const WAIT_MOST: i64 = 10_000_000_000;
+/** Slot `s`'s request leaves its slot and waits again, first (`front`) or last. Its chat stays in the pool as a kept
+ * one (vacate) up to its last mark, so it reads only its answer so far when it comes back, and nothing is copied: sent to the host whole, each step-down held the stepping thread for the copy of all
+ * its KV pages (0.5 s of a 30k-token chat of Qwen3.8 27B), and with more long chats than slots one stepped down each
+ * step (2026-11-28). Only what the pool then needs goes to files, the chat used first (evict). */
+function stepDown(e: mut Engine, s: i64, front: bool): void {
+    let t = e.queue.turns[s];
+    if (e.queue.next[s] >= 0) {
+        let prompt = e.queue.held[s];
+        prompt.push(e.queue.next[s]);
+        t.answered += prompt.length - t.request.prompt.length;
+        t.request.prompt = prompt;
+    }
+    t.since = Task.nanos(); t.stepped += 1;
+    // One that leaves for a request that waited (not for room in the pool) marks where it is: its chat is kept
+    // whole, and it reads nothing again when it comes back. Kept to its last mark only, each such request read its
+    // answer so far again, and a long prompt up to stateEvery tokens: a server with more requests than slots read
+    // 11 M prompt tokens an hour for 4.8 M of prompts (2026-12-05).
+    // The mark is one more than a prompt's (an earlier one in the answer goes for it): in a prompt mark's place, a next
+    // turn that holds another answer than the one written read the whole chat again.
+    if (!front) {
+        const own = t.request.prompt.length - t.answered;
+        for (let j = e.queue.marks[s].length - 1; j >= 0 && e.queue.marks[s][j].at > own; j -= 1) { unmark(e, s, j); }
+        save(e, s, true);
+    } else if (stateful(e.model.arch)) {
+        saveHost(e, s);
+    }
+    if (front) {
+        let waiting = [t];
+        for (const w of e.queue.waiting) { waiting.push(w); }
+        e.queue.waiting = waiting;
+    } else { e.queue.waiting.push(t); }
+    release(e, s);
+}
+/** The slot whose request ran longest and over WAIT_MOST, when the first waiting request waited over WAIT_MOST; else
+ * -1. */
+function overdue(e: Engine): i64 {
+    const now = Task.nanos();
+    // A quick request waits for no long one: the long one that ran longest steps down for it at once.
+    const first = e.queue.waiting[0]; const fast = quickWaiting(e, first); const late = now - first.since > WAIT_MOST;
+    if (!fast && !late) { return -1; }
+    let s: i64 = -1;
+    for (const i of range(0, e.slots)) {
+        const t = e.queue.turns[i];
+        // A long one leaves for a quick one once: with a quick request every few seconds and no free slot, the
+        // long ones left again and again, each time back from files, and none ended (a prompt of 78,000 tokens took
+        // 340 s, 2026-12-05).
+        const may = (fast && !quick(e, t) && t.stepped === 0) || (late && now - t.since > WAIT_MOST);
+        if (t.id >= 0 && may && (s < 0 || t.since < e.queue.turns[s].since)) { s = i; }
+    }
+    return s;
+}
+/** A quick request: one with little to read (Turn.fresh: 4096 tokens at most, and an eighth of the context), whatever
+ * its answer: a short prompt, or a chat that comes back to a start the engine holds, which read by its prompt's length
+ * waited as a long one behind new long prompts (a chat with 7 of 15,419 tokens to read: 60 s for a slot). It goes
+ * before the long ones that wait, and a long one steps down for it when no slot is free: under 8 agent streams a plan
+ * of 600 prompt tokens waited 11 s for a slot, and an agent turn of 3119 tokens 15.7 s (11/24). */
+const QUICK_PROMPT: i64 = 4096;
+/** The most keys (rows x positions) a step of a long prompt reads while other work waits (plan): 512 rows at 8K, and
+ * at least PIECE_LEAST rows. */
+export const PIECE_KEYS: i64 = 512 * 8192;
+const PIECE_LEAST: i64 = 16;
+/** The steps of the `generating` sequences between two steps of a stream model's prompts (plan), by the tokens
+ * `unread` of the prompts that slots read now: as many as leave the prompts read within STREAM_WAIT at what the two
+ * kinds of step take (Queue.readNs, Queue.madeNs; a step of 1,024 prompt rows 84 ms and one of the sequences 12 to
+ * 56 ms, RTX 5090). Scale the minimum by piece size. Cap the wait at STREAM_MOST steps or STREAM_HOLD beside 8 sequences or more
+ * (beside fewer, less: a prompt waits for as many as gain by it). A prompt's work is small beside its wait, and a
+ * step of the sequences gives every chat a token: with 12 steps between always, a server that 2,816 prompt tokens a
+ * second reached read no more, and a request waited 10 s for its first token; with 2 always, a chat made 18 tokens a
+ * second whenever a prompt was read. So a short prompt waits a few steps, which also fills the prompts' step (a step
+ * of few rows costs half of a full one). A long prompt still yields to active decoders. */
+export function streamTurn(e: Engine, unread: i64, generating: i64): i64 {
+    const read = e.queue.readNs > 0.0 ? e.queue.readNs : 84.0e6;
+    const made = e.queue.madeNs > 0.0 ? e.queue.madeNs : 14.0e6;
+    const piece = streamPiece(e);
+    const pieces = Math.max(1.0, f64(unread) / f64(piece));
+    // A prompt that came just after the prompts' step waits all the steps between: STREAM_HOLD at most.
+    const hold = STREAM_HOLD * Math.min(1.0, f64(generating) / 8.0);
+    const between = Math.min((STREAM_WAIT / pieces - read) / made, hold / made);
+    if (between >= f64(STREAM_MOST)) { return STREAM_MOST; }
+    // Shortening the piece must not increase the minimum decode turns per input token.
+    // Always yield at least one decode step, even under sustained arrivals.
+    return Math.maxI64(Math.maxI64(1, STREAM_LEAST * piece / STREAM_PIECE), i64(between));
+}
+const STREAM_WAIT: f64 = 0.75e9; const STREAM_HOLD: f64 = 0.1e9; const STREAM_LEAST: i64 = 2; const STREAM_MOST: i64 = 12;
+/** Limit long pauses on slower devices without introducing arbitrary graph shapes. */
+function streamPiece(e: Engine): i64 {
+    return e.queue.readNs > 2.0 * STREAM_HOLD ? STREAM_SHORT : STREAM_PIECE;
+}
+/** A step's time `ns` added to the moving average `was` of its kind (Queue.readNs, Queue.madeNs). */
+export function paced(was: f64, ns: f64): f64 { return was === 0.0 ? ns : 0.875 * was + 0.125 * ns; }
+function quick(e: Engine, t: Turn): bool { return t.fresh <= Math.minI64(QUICK_PROMPT, e.context / 8); }
+/** The tokens of `prompt` that no kept chat covers now: what a request of it
+ * reads (Turn.fresh) if it is admitted now. */
+export function unread(e: mut Engine, prompt: Vec<i64>, long: bool, adapter: string): i64 {
+    return prompt.length - keptStart(e, prompt, long, e.lora.names.indexOf(adapter)).keep;
+}
+/** Whether waiting request t goes before the long ones (quickFirst, overdue). One that stepped down while it wrote its
+ * answer does not: it has little to read (its chat is kept), and took its slot back from the request it stepped down
+ * for. */
+function quickWaiting(e: Engine, t: Turn): bool { return t.made === 0 && quick(e, t); }
+/** The waiting requests with the first quick one first. */
+function quickFirst(e: Engine, waiting: Vec<Turn>): Vec<Turn> {
+    let at: i64 = -1;
+    for (const i of range(0, waiting.length)) { if (quickWaiting(e, waiting[i])) { at = i; break; } }
+    if (at <= 0) { return waiting; }
+    let out = [waiting[at]];
+    for (const i of range(0, waiting.length)) { if (i !== at) { out.push(waiting[i]); } }
+    return out;
+}
+/** Output tokens the KV pool keeps room for, for each running request and the one admitted: requests that would
+ * outgrow the pool together wait in line instead of pushing each other out (makeRoom) step after step. */
+const OUTPUT_ROOM: i64 = 4096;
+/** The KV pages a sequence of `n` tokens takes once it wrote OUTPUT_ROOM more (at most `left`), with its drafts. */
+function reach(e: Engine, n: i64, left: i64): i64 {
+    return (Math.minI64(e.context, n + Math.minI64(left, OUTPUT_ROOM) + 1 + e.draft.depth) + PAGE - 1) / PAGE;
+}
+/** The fewest tokens of a shared start that get a mark of their own (Turn.base): a mark is 35 MB of a pool (Qwen4
+ * 35B), and fewer tokens are read again in less than 0.2 s. */
+const BASE_LEAST: i64 = 2048;
+/** The prompt tokens from which admit says in the log what a request that reads half as many or more shares. */
+const READ_SAID: i64 = 8192;
+/** Free slots take the waiting requests in turn, each going on from the kept chat that holds the most of its prompt
+ * (keptStart, take). While others run, a request waits until the KV pool has room for it and for OUTPUT_ROOM more
+ * tokens of each, or until it waited WAIT_MOST: then the requests that ran longest step down for it in turn (overdue). */
+export function admit(e: mut Engine): void {
+    while (e.queue.waiting.length > 0) {
+        e.queue.waiting = quickFirst(e, e.queue.waiting);
+        const t = e.queue.waiting[0]; const prompt = t.request.prompt;
+        // Its LoRA (Engine.adapt; -1: none): keys and values are reused under the LoRA that made them only.
+        const want = e.lora.names.indexOf(t.request.adapter ?? "");
+        let found = keptStart(e, prompt, t.long, want);
+        // A free slot; the one the chat left, when it is free: its drafter still holds the chat's context (Ring).
+        let slot = e.queue.turns.findIndex(x => x.id < 0);
+        for (const s of range(0, e.slots)) {
+            if (found.keep > 0 && e.queue.turns[s].id < 0 && e.prefix.rings[s].chat === e.prefix.kept[found.at].id) { slot = s; }
+        }
+        let waits = slot < 0 || (e.device.stateCap < e.slots && e.device.freeStates.length === 0);
+        if (!waits && pooled(e) && e.queue.turns.some(x => x.id >= 0)) {
+            // The pages that running requests hold stay theirs. Every other page of the pool can be this request's:
+            // the free ones and those of kept chats, which leave the pool for it.
+            let busy: Vec<bool> = new Array(e.device.refs.length).fill(false);
+            let pool = e.device.free.length; for (const n of e.device.refs) { if (n > 0) { pool += 1; } }
+            let owed: i64 = 0;
+            for (const s of range(0, e.slots)) {
+                const r = e.queue.turns[s];
+                if (r.id < 0) { continue; }
+                for (const p of e.device.pages[s]) { if (p >= 0 && !busy[p]) { busy[p] = true; pool -= 1; } }
+                const n = Math.maxI64(e.lengths[s], r.request.prompt.length);
+                owed += Math.maxI64(0, reach(e, n, r.request.limit - r.made) - e.device.pages[s].length);
+            }
+            // The pages of the kept chat it goes on from that a running request reads too are there for it already.
+            let there: i64 = 0;
+            if (found.keep > 0) {
+                for (const p of e.prefix.kept[found.at].pages.slice(0, found.keep / PAGE)) { if (busy[p]) { there += 1; } }
+            }
+            waits = reach(e, prompt.length, t.request.limit) - there + owed > pool;
+        }
+        if (waits) {
+            const late = overdue(e);
+            if (late < 0) { return; }
+            stepDown(e, late, false); continue;
+        }
+        e.queue.waiting = e.queue.waiting.slice(1, e.queue.waiting.length);
+        const most = stores(e) ? shared(e, prompt, t.long, want, found.keep) : 0;
+        // Before the chat is taken: one that comes back from files leaves the kept ones.
+        const from = stores(e) && prompt.length >= READ_SAID ? sharedFrom(e, prompt, t.long, want) : "";
+        if (e.device.stateCap < e.slots) {
+            const wasUnbound = e.device.stateOf.length > slot && e.device.stateOf[slot] < 0;
+            acquireStateSlot(e, slot);
+            // A recycled physical state slot evicted during forward() may hold non-zero recurrent state:
+            // zero it cleanly across root/stages/peers when starting a fresh sequence at length 0.
+            if (wasUnbound && e.lengths[slot] === 0) { restoreHost(e, slot); }
+        }
+        // A slot that Engine.step filled holds rows of no chat.
+        if (e.lengths[slot] > 0) { e.reset(slot); }
+        // A chat whose file is gone leaves the kept ones (take): the next best is found, a few times at most.
+        let keep: i64 = 0;
+        for (const _ of range(0, 4)) {
+            if (found.keep === 0) { break; }
+            if (take(e, slot, found)) { keep = found.keep; break; }
+            found = keptStart(e, prompt, t.long, want);
+        }
+        e.queue.taken += keep; e.queue.shared += Math.maxI64(most, keep);
+        // A long prompt that reads much says what it could have gone on from: a kept chat's start (and its marks),
+        // or a request that runs now (its chat is no kept one until it ends).
+        if (stores(e) && prompt.length >= READ_SAID && prompt.length - keep >= READ_SAID / 2) {
+            let beside: i64 = 0;
+            for (const s of range(0, e.slots)) {
+                const r = e.queue.turns[s];
+                if (r.id < 0 || s === slot) { continue; }
+                const other = r.request.prompt; const end = Math.minI64(other.length, prompt.length);
+                let n: i64 = 0; while (n < end && other[n] === prompt[n]) { n += 1; }
+                beside = Math.maxI64(beside, n);
+            }
+            const kept = from === "" ? "nothing with a kept chat" : from;
+            console.log(
+                `llm: request ${t.id} reads ${prompt.length - keep} of ${prompt.length} prompt tokens: it shares `
+                    + `${kept}, and ${beside} with a request that runs`
+            );
+        }
+        let started = t; started.cached = keep; started.fresh = prompt.length - keep; started.since = Task.nanos();
+        // A start shared with a kept chat before that chat's first mark: nothing to go on from. This prompt leaves a
+        // mark there (share): a session's first request read the 10,000 tokens of its agent's tools again, and a
+        // session whose system text changed all of its chat (2026-12-06).
+        const minBase = pooled(e) ? BASE_LEAST : 1;
+        const base = keep === 0 && most >= minBase && (stateEvery(e) === 0 || most < stateEvery(e))
+            ? shareable(e, most, prompt.length, BASE_LEAST) : 0;
+        started.base = base !== t.head ? base : 0;
+        e.long[slot] = t.long;
+        e.lora.slot[slot] = want; e.lora.made[slot] = want;
+        e.queue.turns[slot] = started; e.queue.next[slot] = -1; e.queue.guesses[slot] = [];
+    }
+}
+/** Frees a slot of its request: the chat it read joins the kept ones for its next turn (vacate). */
+export function release(e: mut Engine, s: i64): void {
+    e.queue.turns[s] = noTurn();
+    e.queue.next[s] = -1;
+    e.queue.guesses[s] = []; e.draft.ahead[s] = [];
+    for (const i of range(0, LEVELS)) { e.draft.own[s * LEVELS + i] = -1.0; }
+    e.draft.copied[s] = 0; e.draft.copies[2 * s] = 0.0; e.draft.copies[2 * s + 1] = 0.0;
+    vacate(e, s);
+    releaseStateSlot(e, s);
+}

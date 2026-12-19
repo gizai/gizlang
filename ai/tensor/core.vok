@@ -1,0 +1,1433 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/tensor/core: the Tensor and its storage, f32 vector math in lanes (Cephes polynomials), reductions with an
+// order policy, layout, matmul on the CPU's FMA tiles, sums to a shape, views and files.
+import * as Task from "vok/task";
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "./kops.vok";
+import {writeU64LE, packF32s} from "vok/text";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {IoError, Stream} from "vok/system";
+import * as Math from "vok/math";
+import {blocks256, chainArgs, evalGpu, gpuOf, keyOf} from "./gpu.vok";
+import {hostEval, product as hostProduct, softmaxRow} from "./host.vok";
+import {
+    Lazy,
+    OP_ABS,
+    OP_ADD,
+    OP_BF16,
+    OP_DIV,
+    OP_EXP,
+    OP_GELU,
+    OP_GELU_ERF,
+    OP_GELU_ERF_GRAD,
+    OP_GELU_GRAD,
+    OP_GREATER,
+    OP_INPUT,
+    OP_LOG,
+    OP_MAX,
+    OP_MIN,
+    OP_MUL,
+    OP_NEG,
+    OP_RELU,
+    OP_SIGMOID,
+    OP_SQRT,
+    OP_SQUARE,
+    OP_SUB,
+    OP_TANH,
+    Product,
+    fresh,
+    lazy,
+    lazyProduct,
+    readsAt
+} from "./lazy.vok";
+import {matmulGpu, plainChain, productGpu, transposeGpu, withProduct} from "./mma.vok";
+import {SUM_PART, STRICT_BLOCK, SMALL_TOTAL, smallTotalKernel, softmaxGpu, sumGpu, sumRowsGpu, totalGpu} from "./reduce.vok";
+
+import {vexp} from "vok/math";
+import * as Tile from "../tile/ir.vok";
+import {ELEMENTS, each, eachRun, kernel, room} from "../tile/launch.vok";
+export {withProduct} from "./mma.vok";
+
+import {
+    tensor,
+    full,
+    ones,
+    scalar,
+    productType,
+    broadcastShape,
+    Tensor,
+    OnGpu,
+    F32,
+    F16,
+    BF16,
+    FP8,
+    FP4,
+    fp4Lines,
+    bytesOf,
+    fromData,
+    placed,
+    Reduction,
+    elements,
+    gathered,
+    restrided
+} from "./storage.vok";
+export {SUM_PART, STRICT_BLOCK} from "./reduce.vok";
+export * from "./storage.vok";
+
+/** The values nested by shape, as numpy prints them: `[[1, 2], [3, 4]]`. A GPU tensor is copied to the host first. */
+export function Tensor.text(self: Tensor): string {
+    const t = self.host().contiguous();
+    if (t.shape.length === 0) { return `${f64(t.flat()[0])}`; }
+    return textOf(t, 0, 0);
+}
+/** Writes x's values into this GPU tensor's memory (x of the same shape, on the same GPU or the host), so that the
+ * kernels of a recording (Gpu.record) that read this tensor read them. */
+export function Tensor.assign(self: Tensor, x: Tensor): void {
+    const p = self.onGpu();
+    assert(self.shape.length === x.shape.length);
+    for (const i of range(0, x.shape.length)) { assert(self.shape[i] === x.shape[i]); }
+    const total = elements(self.shape);
+    // Host f32 values go straight into the buffer: one copy, no new block.
+    if (x._gpu === undefined && x._pending === undefined && p.dtype === F32) { p.gpu.write(p.buffer, x.flat()); return; }
+    const v = x.on(p.gpu).cast(p.dtype);
+    p.gpu.copyRows(p.dtype, p.buffer, v.buffer(), 1, total, 0, 0, 0, 0);
+}
+/** The element at a full index (R001 outside). */
+export function Tensor.get(self: Tensor, index: Vec<i64>): f64 {
+    assert(index.length === self.shape.length);
+    let at: i64 = 0;
+    for (const i of range(0, index.length)) {
+        assert(index[i] >= 0 && index[i] < self.shape[i]);
+        at = at * self.shape[i] + index[i];
+    }
+    return self.host().flat()[at];
+}
+/** The values in row-major order, as f64, copied to the host when the tensor is on a GPU. */
+export function Tensor.values(self: Tensor): Vec<f64> {
+    const h = self.host();
+    const d = h.flat(); let out: Vec<f64> = new Array(d.length).fill(0.0);
+    for (const i of range(0, d.length)) { out[i] = d[i]; }
+    return out;
+}
+/** The same elements in another shape of the same size; one -1 is inferred. */
+export function Tensor.reshape(self: Tensor, shape: Vec<i64>): Tensor {
+    let known: i64 = 1; let unknown: i64 = -1;
+    for (const i of range(0, shape.length)) {
+        if (shape[i] === -1) {
+            assert(unknown === -1);
+            unknown = i;
+        } else {
+            assert(shape[i] >= 0);
+            known = known * shape[i];
+        }
+    }
+    let out = shape;
+    const size = elements(self.shape);
+    if (unknown >= 0) { assert(known > 0 && size % known === 0); out[unknown] = size / known; }
+    assert(elements(out) === size);
+    // A GPU tensor keeps its device buffer. A host view stays a view where its buffer's order allows (restrided);
+    // another becomes its elements in order.
+    if (!self.isHost()) { return { shape: out, _data: self._data, _gpu: self._gpu }; }
+    const t = self.host(); const view = t._view;
+    if (view !== undefined && size > 0) {
+        const strides = restrided(t.shape, view.strides, out);
+        if (strides !== undefined) { return t.viewed(out, strides, view.offset); }
+    }
+    return { shape: out, _data: t.flat(), _gpu: undefined };
+}
+/** SwiGLU of the rows [m, n] of a host tensor as pairs, [m, n / 2]: column c is silu(v[2c]) times v[2c + 1], rounded
+ * to f32 (Lazy.gluIn on the host). */
+export function Tensor.glu(self: Tensor): Tensor {
+    const m = self.shape[0]; const n = self.shape[1]; const v = self.flat();
+    assert(self.isHost() && self.shape.length === 2 && n % 2 === 0);
+    let out: Vec<f32> = new Array(m * n / 2).fill(0.0);
+    for (const r of range(0, m)) {
+        for (const c of range(0, n / 2)) {
+            out[r * n / 2 + c] = Math.roundF32(Math.silu(f64(v[r * n + 2 * c])) * f64(v[r * n + 2 * c + 1]));
+        }
+    }
+    return fromData([m, n / 2], out);
+}
+/** The tensor that chain X is: pending (Tensor._pending) while every input is in host memory and the chain is short, so
+ * the next elementwise operation joins it and `(a * 0.5).relu()` is one pass; else evaluated now. A GPU chain runs at
+ * once (eval fuses it there), and a product's chain too (its epilogue). */
+function deferred(x: Lazy): Tensor {
+    if (x._product !== undefined || x.steps.length > PENDING_STEPS) { return x.eval(); }
+    for (const t of x.inputs) { if (t._gpu !== undefined) { return x.eval(); } }
+    return { shape: x.shape, _data: [], _gpu: undefined, _pending: [x] };
+}
+/** The longest chain a tensor holds unevaluated: a loop that extends one (`x = x * 0.9`) evaluates every so many steps. */
+const PENDING_STEPS: i64 = 64;
+/** SELF + Y, element by element, with broadcasting. */
+export function Tensor.add(self: Tensor, y: Tensor): Tensor { return deferred(lazy(self).add(lazy(y))); }
+/** SELF - Y, element by element, with broadcasting. */
+export function Tensor.sub(self: Tensor, y: Tensor): Tensor { return deferred(lazy(self).sub(lazy(y))); }
+/** SELF * Y, element by element, with broadcasting. */
+export function Tensor.mul(self: Tensor, y: Tensor): Tensor { return deferred(lazy(self).mul(lazy(y))); }
+/** SELF / Y, element by element, with broadcasting. */
+export function Tensor.div(self: Tensor, y: Tensor): Tensor { return deferred(lazy(self).div(lazy(y))); }
+/** The larger of SELF and Y, element by element, with broadcasting. */
+export function Tensor.maximum(self: Tensor, y: Tensor): Tensor { return deferred(lazy(self).maximum(lazy(y))); }
+/** The smaller of SELF and Y, element by element, with broadcasting. */
+export function Tensor.minimum(self: Tensor, y: Tensor): Tensor { return deferred(lazy(self).minimum(lazy(y))); }
+/** 1 where SELF > Y, else 0, element by element, with broadcasting. */
+export function Tensor.greater(self: Tensor, y: Tensor): Tensor { return deferred(lazy(self).greater(lazy(y))); }
+/** SELF + B, B added to every element: `t + 1.0`. A number beside a tensor broadcasts, as a 0-d tensor does. */
+export function Tensor.add(self: Tensor, b: f64): Tensor { return self.add(scalar(b)); }
+/** SELF - B, element by element: `t - 1.0`. */
+export function Tensor.sub(self: Tensor, b: f64): Tensor { return self.sub(scalar(b)); }
+/** SELF * B, element by element: `t * 0.5`. */
+export function Tensor.mul(self: Tensor, b: f64): Tensor { return self.mul(scalar(b)); }
+/** SELF / B, element by element: `t / 2.0`. */
+export function Tensor.div(self: Tensor, b: f64): Tensor { return self.div(scalar(b)); }
+/** The larger of each element and B: `t.maximum(0.0)`. */
+export function Tensor.maximum(self: Tensor, b: f64): Tensor { return self.maximum(scalar(b)); }
+/** The smaller of each element and B. */
+export function Tensor.minimum(self: Tensor, b: f64): Tensor { return self.minimum(scalar(b)); }
+/** SELF + T, element by element: `1.0 + t`. */
+export function f64.add(self: f64, t: Tensor): Tensor { return scalar(self).add(t); }
+/** SELF - T, element by element: `1.0 - t`. */
+export function f64.sub(self: f64, t: Tensor): Tensor { return scalar(self).sub(t); }
+/** SELF * T, element by element: `0.5 * t`. */
+export function f64.mul(self: f64, t: Tensor): Tensor { return scalar(self).mul(t); }
+/** SELF / T, element by element: `1.0 / t`. */
+export function f64.div(self: f64, t: Tensor): Tensor { return scalar(self).div(t); }
+/** -SELF, element by element. */
+export function Tensor.neg(self: Tensor): Tensor { return deferred(lazy(self).neg()); }
+/** The absolute value of SELF, element by element. */
+export function Tensor.abs(self: Tensor): Tensor { return deferred(lazy(self).abs()); }
+/** The square root of SELF, element by element. */
+export function Tensor.sqrt(self: Tensor): Tensor { return deferred(lazy(self).sqrt()); }
+/** e to the power SELF, element by element. */
+export function Tensor.exp(self: Tensor): Tensor { return deferred(lazy(self).exp()); }
+/** The natural logarithm of SELF, element by element. */
+export function Tensor.log(self: Tensor): Tensor { return deferred(lazy(self).log()); }
+/** The hyperbolic tangent of SELF, element by element. */
+export function Tensor.tanh(self: Tensor): Tensor { return deferred(lazy(self).tanh()); }
+/** The sigmoid 1 / (1 + e^-x) of SELF, element by element. */
+export function Tensor.sigmoid(self: Tensor): Tensor { return deferred(lazy(self).sigmoid()); }
+/** max(SELF, 0), element by element. */
+export function Tensor.relu(self: Tensor): Tensor { return deferred(lazy(self).relu()); }
+/** SELF squared, element by element. */
+export function Tensor.square(self: Tensor): Tensor { return deferred(lazy(self).square()); }
+/** GELU of SELF (the tanh approximation), element by element. */
+export function Tensor.gelu(self: Tensor): Tensor { return deferred(lazy(self).gelu()); }
+/** GELU of SELF (the exact erf form), element by element. */
+export function Tensor.geluErf(self: Tensor): Tensor { return deferred(lazy(self).geluErf()); }
+/** The tensor broadcast to `shape`, where it is. */
+export function Tensor.expand(self: Tensor, shape: Vec<i64>): Tensor {
+    const out = broadcastShape(self.shape, shape);
+    assert(out.sameItems(shape));
+    const x: Lazy = { shape: shape, inputs: [self], steps: [{ op: OP_INPUT, a: 0, b: 0 }], _product: undefined };
+    return x.eval();
+}
+/** `value` in every element of `shape`, where this tensor is (host memory or its GPU). */
+export function Tensor.filled(self: Tensor, shape: Vec<i64>, value: f64): Tensor {
+    const p = self._gpu;
+    if (p !== undefined) {
+        const x: Lazy = {
+            shape: shape, inputs: [scalar(value)], steps: [{ op: OP_INPUT, a: 0, b: 0 }], _product: undefined
+        };
+        return evalGpu(x, p.gpu, -1, fresh());
+    }
+    return full(shape, value);
+}
+/** The value of a one-element tensor. */
+export function Tensor.item(self: Tensor): f64 { assert(elements(self.shape) === 1); return self.host().flat()[0]; }
+
+// ---- Reductions ------------------------------------------------------------
+/** Sum of data[start..end): `strict` in f64 lanes in index order (one answer on
+ * every machine), otherwise 4 f32x16 accumulators. */
+function sumRange(data: Vec<f32>, start: i64, end: i64, strict: bool): f64 {
+    if (strict) {
+        let acc = f64x8(0);
+        let i = start;
+        while (i + 8 <= end) { acc = acc + f64x8(f32x8(data, i)); i += 8; }
+        let s = 0.0;
+        for (const l of range(0, 8)) { s += acc[l]; }
+        while (i < end) { s += data[i]; i += 1; }
+        return s;
+    }
+    let a0 = f32x16(0); let a1 = f32x16(0); let a2 = f32x16(0); let a3 = f32x16(0);
+    let i = start;
+    while (i + 64 <= end) {
+        a0 = a0 + f32x16(data, i); a1 = a1 + f32x16(data, i + 16);
+        a2 = a2 + f32x16(data, i + 32); a3 = a3 + f32x16(data, i + 48);
+        i += 64;
+    }
+    const acc = (a0 + a1) + (a2 + a3);
+    let s = 0.0;
+    for (const l of range(0, 16)) { s += acc[l]; }
+    while (i < end) { s += data[i]; i += 1; }
+    return s;
+}
+/** Sum of every element under a policy: `strict` and `deterministic` split at fixed
+ * offsets so the order never depends on the core count; `fast` too, plus f32 lanes. A strict part of 2^18 elements
+ * joins the sums of its blocks of STRICT_BLOCK (pairwise), so a GPU sums every block at once and no chain of
+ * additions is longer than about 75. */
+
+/** The sum of all values, in the order POLICY sets (strict: the same on any core count and device). */
+export function Tensor.sum(self: Tensor, policy: Reduction): f64 {
+    const strict = policy.kind === "strict";
+    if (!self.isHost()) { return sumGpu(self, strict); }
+    const data = self.flat();
+    const total = data.length;
+    const part = (t: i64): f64 => {
+        const start = t * SUM_PART; const end = Math.minI64(total, start + SUM_PART);
+        if (!strict) { return sumRange(data, start, end, false); }
+        let sums: Vec<f64> = [];
+        let b = start;
+        while (b < end) { sums.push(sumRange(data, b, Math.minI64(end, b + STRICT_BLOCK), true)); b += STRICT_BLOCK; }
+        return pairwise(sums);
+    };
+    if (total <= SUM_PART) { return part(0); }
+    const parts = Task.parallel((total + SUM_PART - 1) / SUM_PART, part);
+    let s = 0.0;
+    for (const p of parts) { s += p; }
+    return s;
+}
+/** Level by level, element i of the next is v[2i] + v[2i + 1], and an odd last one goes up as it is; 0 for none. */
+function pairwise(v0: Vec<f64>): f64 {
+    if (v0.length === 0) { return 0; }
+    let v = v0;
+    while (v.length > 1) {
+        let next: Vec<f64> = [];
+        for (const i of range(0, v.length / 2)) { next.push(v[2 * i] + v[2 * i + 1]); }
+        if (v.length % 2 === 1) { next.push(v[v.length - 1]); }
+        v = next;
+    }
+    return v[0];
+}
+/** The mean of all values, summed in the order POLICY sets. */
+export function Tensor.mean(self: Tensor, policy: Reduction): f64 {
+    return self.sum(policy) / f64(elements(self.shape));
+}
+/** The largest value. */
+export function Tensor.max(self: Tensor): f64 {
+    // On a card the card reduces it (maxTo): one value comes over the bus, not the tensor.
+    if (!self.isHost()) {
+        assert(elements(self.shape) > 0);
+        const one: Vec<i64> = new Array(self.shape.length).fill(1);
+        return self.shape.sameItems(one) ? f64(self.host().flat()[0]) : f64(self.maxTo(one).host().flat()[0]);
+    }
+    const d = self.flat();
+    assert(d.length > 0);
+    let acc = f32x16(d[0]);
+    let i: i64 = 0;
+    while (i + 16 <= d.length) { acc = max(acc, f32x16(d, i)); i += 16; }
+    let m = d[0];
+    for (const l of range(0, 16)) { if (acc[l] > m) { m = acc[l]; } }
+    while (i < d.length) { if (d[i] > m) { m = d[i]; } i += 1; }
+    return m;
+}
+
+// ---- Layout ----------------------------------------------------------------
+/** Output rows j0..j0+32 of the transpose (input columns j0..j0+32, 128
+ * bytes of each input row): 8x8 blocks transposed in registers (unpack
+ * lanes, then pairs, then halves), the rows past the last whole block one by one. */
+function transposeBand(src: Vec<f32>, m: i64, n: i64, j0: i64): Vec<f32> {
+    let band: Vec<f32> = new Array(32 * m).fill(0.0);
+    const m8 = m - m % 8;
+    let i0: i64 = 0;
+    while (i0 < m8) {
+        let jj: i64 = 0;
+        while (jj < 32) {
+            const r0 = f32x8(src, i0 * n + j0 + jj); const r1 = f32x8(src, (i0 + 1) * n + j0 + jj);
+            const r2 = f32x8(src, (i0 + 2) * n + j0 + jj); const r3 = f32x8(src, (i0 + 3) * n + j0 + jj);
+            const r4 = f32x8(src, (i0 + 4) * n + j0 + jj); const r5 = f32x8(src, (i0 + 5) * n + j0 + jj);
+            const r6 = f32x8(src, (i0 + 6) * n + j0 + jj); const r7 = f32x8(src, (i0 + 7) * n + j0 + jj);
+            const t0 = shuffle(r0, r1, [0, 8, 1, 9, 4, 12, 5, 13]);
+            const t1 = shuffle(r0, r1, [2, 10, 3, 11, 6, 14, 7, 15]);
+            const t2 = shuffle(r2, r3, [0, 8, 1, 9, 4, 12, 5, 13]);
+            const t3 = shuffle(r2, r3, [2, 10, 3, 11, 6, 14, 7, 15]);
+            const t4 = shuffle(r4, r5, [0, 8, 1, 9, 4, 12, 5, 13]);
+            const t5 = shuffle(r4, r5, [2, 10, 3, 11, 6, 14, 7, 15]);
+            const t6 = shuffle(r6, r7, [0, 8, 1, 9, 4, 12, 5, 13]);
+            const t7 = shuffle(r6, r7, [2, 10, 3, 11, 6, 14, 7, 15]);
+            const u0 = shuffle(t0, t2, [0, 1, 8, 9, 4, 5, 12, 13]);
+            const u1 = shuffle(t0, t2, [2, 3, 10, 11, 6, 7, 14, 15]);
+            const u2 = shuffle(t1, t3, [0, 1, 8, 9, 4, 5, 12, 13]);
+            const u3 = shuffle(t1, t3, [2, 3, 10, 11, 6, 7, 14, 15]);
+            const u4 = shuffle(t4, t6, [0, 1, 8, 9, 4, 5, 12, 13]);
+            const u5 = shuffle(t4, t6, [2, 3, 10, 11, 6, 7, 14, 15]);
+            const u6 = shuffle(t5, t7, [0, 1, 8, 9, 4, 5, 12, 13]);
+            const u7 = shuffle(t5, t7, [2, 3, 10, 11, 6, 7, 14, 15]);
+            band[jj * m + i0] = shuffle(u0, u4, [0, 1, 2, 3, 8, 9, 10, 11]);
+            band[(jj + 1) * m + i0] = shuffle(u1, u5, [0, 1, 2, 3, 8, 9, 10, 11]);
+            band[(jj + 2) * m + i0] = shuffle(u2, u6, [0, 1, 2, 3, 8, 9, 10, 11]);
+            band[(jj + 3) * m + i0] = shuffle(u3, u7, [0, 1, 2, 3, 8, 9, 10, 11]);
+            band[(jj + 4) * m + i0] = shuffle(u0, u4, [4, 5, 6, 7, 12, 13, 14, 15]);
+            band[(jj + 5) * m + i0] = shuffle(u1, u5, [4, 5, 6, 7, 12, 13, 14, 15]);
+            band[(jj + 6) * m + i0] = shuffle(u2, u6, [4, 5, 6, 7, 12, 13, 14, 15]);
+            band[(jj + 7) * m + i0] = shuffle(u3, u7, [4, 5, 6, 7, 12, 13, 14, 15]);
+            jj += 8;
+        }
+        i0 += 8;
+    }
+    for (const i of range(m8, m)) { for (const j of range(0, 32)) { band[j * m + i] = src[i * n + j0 + j]; } }
+    return band;
+}
+/** The 2-d transpose: a view on the host (no element moves), a copy on a GPU. */
+export function Tensor.transpose(self: Tensor): Tensor {
+    assert(self.shape.length === 2);
+    if (!self.isHost()) { return transposeGpu(self); }
+    return self.permute([1, 0]);
+}
+/** The [n, m] transpose of the row-major [m, n] matrix SRC, in bands of 32 output rows on every core (Task.fill);
+ * columns past the last whole band one by one. */
+function transposed(src: Vec<f32>, m: i64, n: i64): Vec<f32> {
+    const n32 = n - n % 32;
+    return Task.fill(m * n, 32 * m, (start: i64): Vec<f32> => {
+        const j0 = start / m;
+        if (j0 < n32) { return transposeBand(src, m, n, j0); }
+        let rest: Vec<f32> = new Array((n - j0) * m).fill(0.0);
+        for (const i of range(0, m)) { for (const j of range(j0, n)) { rest[(j - j0) * m + i] = src[i * n + j]; } }
+        return rest;
+    });
+}
+/** Tensor<f32>'s elements in a buffer of their own: itself when dense. A transposed matrix is copied in bands on every
+ * core (transposed); another view by one walk (gathered). */
+export function Tensor.contiguous(self: Tensor): Tensor {
+    if (self._pending !== undefined) { return self.host(); }
+    const view = self._view;
+    if (view === undefined) { return self; }
+    // The whole buffer read as a matrix's transpose: the first axes run along its rows (step 1) and the others along
+    // its columns, as a picture kept pixel first read channel first, or one kept channel first read pixel first.
+    const total = self.size();
+    if (view.offset === 0 && self._data.length === total && total > 0) {
+        let m: i64 = 1;
+        for (const k of range(0, self.shape.length - 1)) {
+            m = m * self.shape[k];
+            const two = restrided(self.shape, view.strides, [m, total / m]);
+            if (two !== undefined && m > 1 && total / m > 1) {
+                if (two[0] === 1 && two[1] === m) { return fromData(self.shape, transposed(self._data, total / m, m)); }
+            }
+        }
+    }
+    return fromData(self.shape, gathered(self));
+}
+/** Tensor<f32>'s elements in row-major order (Tensor.flat), from a GPU too: the buffer itself when dense. */
+export function Tensor.flat(self: Tensor): Vec<f32> {
+    if (self._view === undefined && self._gpu === undefined && self._pending === undefined) { return self._data; }
+    const dense = self.host().contiguous(); return dense._data;
+}
+/** softmax over the last axis: max-subtracted so no exp overflows. */
+export function Tensor.softmax(self: Tensor): Tensor {
+    assert(self.shape.length > 0);
+    if (!self.isHost()) { return softmaxGpu(self); }
+    const xs = self.flat();
+    const n = self.shape[self.shape.length - 1];
+    const rows = xs.length / Math.maxI64(n, 1);
+    let data = xs;
+    for (const r of range(0, rows)) { softmaxRow(data, r * n, n, 1.0); }
+    return fromData(self.shape, data);
+}
+
+/** self (..., m, k) times y (k, n): leading axes are rows too. */
+export function Tensor.matmul(self: Tensor, y: Tensor): Tensor { return matmulT(self, false, y, false); }
+/** A times B with either read transposed in place, no copy made: A is (..., m, k)
+ * or, with transposeA, a 2-d (k, m); B is (k, n) or, with transposeB, (n, k).
+ * Each sum adds a[i][p] b[p][j] by fma for p in order from 0, so the result is
+ * the same bits however the work is split. B is packed once in panels of 32
+ * columns; rows go in blocks across the cores once there are 2^21 or more
+ * multiply-adds, as many blocks as cores (in multiples of 6 rows, at most 96),
+ * and within a block 6x32 FMA tiles stay in registers. The result is of
+ * productType. */
+export function matmulT(x: Tensor, transposeA: bool, y: Tensor, transposeB: bool): Tensor {
+    return lazyMatmul(x, transposeA, y, transposeB).eval();
+}
+/** A product chain's tensor: on the GPU of any operand or input in one kernel, else the product in host memory and
+ * then the chain over it. */
+function productEval(x: Lazy, p: Product, dtype: i64, into: Option<Buffer>): Tensor {
+    let all = [p.a, p.b]; for (const j of range(1, x.inputs.length)) { all.push(x.inputs[j]); }
+    for (const t of all) { if (!t.isHost()) { return productGpu(x, p, gpuOf(all), dtype, into); } }
+    const c = hostProduct(p, x.shape);
+    if (x.steps.length === 1) { return c; }
+    return withProduct(x, c).eval();
+}
+/** The sum (Tensor.sum) as a tensor of shape [] where this one is: on a GPU it stays there, with no wait. */
+export function Tensor.total(self: Tensor, policy: Reduction): Tensor {
+    if (self.isHost()) { return scalar(self.sum(policy)); }
+    if (policy.kind === "strict" && elements(self.shape) > 0 && elements(self.shape) <= SMALL_TOTAL) {
+        return lazy(self).total(policy);
+    }
+    const p = self.cast(F32).onGpu();
+    return placed([], p.gpu, totalGpu(p, elements(self.shape), policy.kind === "strict", 1), F32);
+}
+/** The mean (Tensor.mean) as a tensor of shape [] where this one is, as Tensor.total. */
+export function Tensor.average(self: Tensor, policy: Reduction): Tensor {
+    if (self.isHost()) { return scalar(self.mean(policy)); }
+    const p = self.cast(F32).onGpu();
+    if (elements(self.shape) === 0) { return scalar(0.0 / 0.0).on(p.gpu); }
+    if (policy.kind === "strict" && elements(self.shape) <= SMALL_TOTAL) { return lazy(self).average(policy); }
+    return placed([], p.gpu, totalGpu(p, elements(self.shape), policy.kind === "strict", elements(self.shape)), F32);
+}
+
+// ---- Sums to a shape, row gathers ------------------------------------------------
+// Each one runs where its operand is, on the CPU or a GPU, adding in one order
+// on both, so the two give the same bits.
+/** The axes of `g` that broadcasting to it stretched from `shape`: summed. */
+function summed(g: Vec<i64>, shape: Vec<i64>): Vec<bool> {
+    const rank = g.length;
+    assert(shape.length <= rank);
+    let out: Vec<bool> = new Array(rank).fill(true);
+    for (const j of range(0, shape.length)) {
+        const axis = rank - 1 - j; const d = shape[shape.length - 1 - j];
+        if (d === g[axis]) { out[axis] = false; } else { assert(d === 1); }
+    }
+    return out;
+}
+/** Whether the reduced axes are only the last one (and axes of extent 1). */
+function onlyLast(gshape: Vec<i64>, sum: Vec<bool>): bool {
+    const rank = gshape.length;
+    if (rank === 0 || !sum[rank - 1]) { return false; }
+    for (const axis of range(0, rank - 1)) { if (sum[axis] && gshape[axis] !== 1) { return false; } }
+    return true;
+}
+/** Summed down to `shape` over the axes broadcasting stretched (the adjoint of broadcasting; a reduction over
+ * any axes that keeps them as 1). Over the last axis only, each row adds as `sum(Reduction.strict())` adds
+ * a part (f64 lanes); otherwise each element adds its sources in index order from 0 in f32. */
+export function Tensor.sumTo(self: Tensor, shape: Vec<i64>): Tensor { return reduceTo(self, shape, false); }
+/** The largest element over the axes that `shape` keeps as 1 (NaN is ignored, as by `max`; -Infinity
+ * where every element is NaN or none is left). */
+export function Tensor.maxTo(self: Tensor, shape: Vec<i64>): Tensor { return reduceTo(self, shape, true); }
+function reduceTo(g: Tensor, shape: Vec<i64>, most: bool): Tensor {
+    if (g.shape.sameItems(shape)) { return g; }
+    const rank = g.shape.length;
+    const sum = summed(g.shape, shape);
+    if (!g.isHost()) { return reduceToGpu(g, shape, sum, most); }
+    const gd = g.flat();
+    if (!most && onlyLast(g.shape, sum)) {
+        const n = g.shape[rank - 1];
+        let rows: Vec<f32> = new Array(elements(shape)).fill(0.0);
+        for (const r of range(0, rows.length)) { rows[r] = sumRange(gd, r * n, r * n + n, true); }
+        return fromData(shape, rows);
+    }
+    let start = 0.0; if (most) { start = -1.0 / 0.0; }
+    // The target's stride on each of G's axes, 0 where it was stretched.
+    let strides: Vec<i64> = new Array(rank).fill(0);
+    let s: i64 = 1;
+    for (const j of range(0, rank)) {
+        const axis = rank - 1 - j;
+        if (!sum[axis]) { strides[axis] = s; s = s * g.shape[axis]; }
+    }
+    let out: Vec<f32> = new Array(s).fill(start);
+    // Only leading axes summed (a bias's gradient): whole rows added 16 lanes at a
+    // time, in the order the general walk below adds them, so the same bits. A max
+    // takes an element only when it is greater (the first of equals; never a NaN).
+    let leading = true;
+    let seenKept = false;
+    // An axis of one element is neither: [1, n, c] summed to [1, 1, c] adds whole rows too.
+    for (const axis of range(0, rank)) {
+        if (g.shape[axis] === 1) { continue; }
+        if (!sum[axis]) { seenKept = true; } else if (seenKept) { leading = false; }
+    }
+    if (leading) {
+        let row: i64 = 0;
+        while (row < gd.length) {
+            let j: i64 = 0;
+            if (most) { for (const i of range(0, s)) { if (gd[row + i] > out[i]) { out[i] = gd[row + i]; } } }
+            else {
+                while (j + 16 <= s) { out[j] = f32x16(out, j) + f32x16(gd, row + j); j += 16; }
+                while (j < s) { out[j] = out[j] + gd[row + j]; j += 1; }
+            }
+            row += s;
+        }
+        return fromData(shape, out);
+    }
+    let index: Vec<i64> = new Array(rank).fill(0);
+    let at: i64 = 0;
+    for (const e of range(0, gd.length)) {
+        if (!most) { out[at] = out[at] + gd[e]; } else if (gd[e] > out[at]) { out[at] = gd[e]; }
+        let axis = rank - 1;
+        while (axis >= 0) {
+            index[axis] += 1; at += strides[axis];
+            if (index[axis] < g.shape[axis]) { break; }
+            at -= strides[axis] * index[axis]; index[axis] = 0; axis -= 1;
+        }
+    }
+    return fromData(shape, out);
+}
+/** Thread i reduces output element i's sources: its kept coordinates fix a base,
+ * the reduced ones run in row-major order (increasing source index). With `parts` above 1 thread i takes
+ * part i % parts of output element i / parts's sources, a run of consecutive ones. */
+function reduceToKernel(gshape: Vec<i64>, shape: Vec<i64>, most: bool, parts: i64): Kernel {
+    let k = K.kernel("reduceto", 256);
+    const out = k.buffer("out", K.E_F32); const g = k.buffer("g", K.E_F32);
+    const rank = gshape.length;
+    const sum = summed(gshape, shape);
+    let gstride: Vec<i64> = new Array(rank).fill(1);
+    for (const j of range(1, rank)) { const axis = rank - 1 - j; gstride[axis] = gstride[axis + 1] * gshape[axis + 1]; }
+    let total: i64 = 1; let reps: i64 = 1;
+    for (const axis of range(0, rank)) {
+        if (sum[axis]) { reps = reps * gshape[axis]; } else { total = total * gshape[axis]; }
+    }
+    const i = k.global();
+    k.when(k.lt(i, k.long(total * parts)));
+    const o = k.udiv(i, k.long(parts)); const chunk = (reps + parts - 1) / parts;
+    const from = k.mul(k.urem(i, k.long(parts)), k.long(chunk));
+    let base = k.long(0);
+    let inner: i64 = 1;
+    for (const j of range(0, rank)) {
+        const axis = rank - 1 - j;
+        if (!sum[axis]) {
+            base = k.add(base, k.mul(k.urem(k.udiv(o, k.long(inner)), k.long(gshape[axis])), k.long(gstride[axis])));
+            inner = inner * gshape[axis];
+        }
+    }
+    let start = 0.0; if (most) { start = -1.0 / 0.0; }
+    const acc = k.variable(k.float(start));
+    const r = k.repeat(from, k.min(k.add(from, k.long(chunk)), k.long(reps)), k.long(1));
+    let off = k.long(0);
+    // Summed axes side by side (a bias's gradient, a mean of rows): source r is r strides of the last of them on.
+    // No division in the loop: a 64-bit one is a call on the GPU (11 ms for 49,152 sources of each of 64 outputs).
+    let first: i64 = -1; let last: i64 = -1; let count: i64 = 0;
+    for (const axis of range(0, rank)) { if (sum[axis]) { if (first < 0) { first = axis; } last = axis; count += 1; } }
+    if (count > 0 && last - first + 1 === count) { off = k.mul(r, k.long(gstride[last])); }
+    else {
+        let sin: i64 = 1;
+        for (const j of range(0, rank)) {
+            const axis = rank - 1 - j;
+            if (sum[axis]) {
+                off = k.add(off, k.mul(k.urem(k.udiv(r, k.long(sin)), k.long(gshape[axis])), k.long(gstride[axis])));
+                sin = sin * gshape[axis];
+            }
+        }
+    }
+    const v = k.load(g, k.add(base, off));
+    if (most) { k.set(acc, k.select(k.gt(v, k.get(acc)), v, k.get(acc))); } else { k.set(acc, k.add(k.get(acc), v)); }
+    k.next();
+    k.store(out, i, k.get(acc));
+    k.end();
+    return k;
+}
+function reduceToGpu(x: Tensor, shape: Vec<i64>, sum: Vec<bool>, most: bool): Tensor {
+    const p = x.cast(F32).onGpu();
+    const gshape = x.shape;
+    if (!most && onlyLast(gshape, sum)) {
+        const n = gshape[gshape.length - 1]; const rows = elements(shape);
+        return placed(shape, p.gpu, sumRowsGpu(p.gpu, p.buffer, n, rows * n, rows, true, false), F32);
+    }
+    let name = "sumto "; if (most) { name = "maxto "; }
+    const total = elements(shape); const reps = elements(gshape) / Math.maxI64(total, 1);
+    // Many sources and few outputs: each output's sources are split among `parts` threads, then the parts are reduced
+    // (one thread for all of 16M sources took 180 ms for a max, and 14 ms for the sum of a 384 x 2048 matrix).
+    let parts: i64 = 1;
+    if (total > 0 && reps >= 1024) { parts = Math.maxI64(1, Math.minI64(65536 / total, reps / 256)); }
+    const kernel = p.gpu.compile(`${name}${keyOf(gshape)}${keyOf(shape)} ${parts}`, (): Kernel => {
+        return reduceToKernel(gshape, shape, most, parts);
+    });
+    const out = p.gpu.buffer(total * parts);
+    if (total > 0) { p.gpu.run(kernel, blocks256(total * parts), 256, [out, p.buffer], []); }
+    if (parts > 1) {
+        return reduceToGpu(placed([total, parts], p.gpu, out, F32), [total, 1], [false, true], most).reshape(shape);
+    }
+    return placed(shape, p.gpu, out, F32);
+}
+/** Rows `ids` of the tensor (its first axis): an embedding lookup (TAKE), stored as `dtype` on a GPU. */
+export function Tensor.take(self: Tensor, ids: Vec<i64>, dtype: i64 = F32): Tensor {
+    assert(self.shape.length >= 1);
+    let shape = [ids.length];
+    for (const d of self.shape.slice(1, self.shape.length)) { shape.push(d); }
+    const width = elements(self.shape) / Math.maxI64(self.shape[0], 1);
+    // Each id is exact as an F32 below 2^24.
+    for (const id of ids) { assert(id >= 0 && id < self.shape[0] && id < 16777216); }
+    let v: Vec<f32> = new Array(ids.length).fill(0.0);
+    for (const j of range(0, ids.length)) { v[j] = f64(ids[j]); }
+    let at = fromData([ids.length], v);
+    if (!self.isHost()) { at = at.on(self.gpu()!); }
+    return self.takeAt(at, dtype);
+}
+/** Rows `ids` of the tensor (its first axis), the ids a tensor of whole numbers where the table is (F32; each below
+ * the rows and 2^24): an embedding lookup or an expert's weights picked on the GPU, with no wait for the host. */
+export function Tensor.takeAt(self: Tensor, ids: Tensor, dtype: i64 = F32): Tensor {
+    const count = elements(ids.shape); let shape = [count];
+    for (const d of self.shape.slice(1, self.shape.length)) { shape.push(d); }
+    const width = elements(self.shape) / Math.maxI64(self.shape[0], 1);
+    const table = self.reshape([elements(self.shape)]);
+    return eachRun(TAKE, room(table, [count * width], dtype), [table, ids.reshape([count])], [f64(width)]).reshape(shape);
+}
+/** Element e of take: table[ids[e / width] width + e % width]. */
+const TAKE = kernel((p, a): void => {
+    const width = i64(a[0]); const table = p.read(1, [ELEMENTS]); const ids = p.read(2, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const w = p.integer(width, [1, 1], Tile.I32);
+        return table.gather(ids.gather(e.div(w).to(Tile.I64)).to(Tile.I64).mul(p.integer(width)).add(e.rem(w).to(Tile.I64)));
+    }, Tile.I32);
+});
+/** XS as 64-bit little-endian words, for kernel arguments. */
+export function longs(xs: Vec<i64>): bytes {
+    let out: bytes = b"";
+    for (const x of xs) { writeU64LE(out, u64(x)); }
+    return out;
+}
+/** The adjoint of take: a (rows, ...) tensor whose row r adds the rows i of this
+ * one with ids[i] = r, in increasing i (on a GPU each output element adds its
+ * own list, so no two threads write one place and the order holds). */
+export function Tensor.addRows(self: Tensor, ids: Vec<i64>, rows: i64): Tensor {
+    assert(self.shape.length >= 1 && self.shape[0] === ids.length);
+    let shape = [rows];
+    for (const d of self.shape.slice(1, self.shape.length)) { shape.push(d); }
+    const width = elements(self.shape) / Math.maxI64(ids.length, 1);
+    if (self._gpu !== undefined) {
+        const p = self.cast(F32).onGpu();
+        // The ids' positions grouped by id, in increasing position: offsets[r]..offsets[r+1].
+        let offsets: Vec<i64> = new Array(rows + 1).fill(0);
+        for (const id of ids) { assert(id >= 0 && id < rows); offsets[id + 1] += 1; }
+        for (const r of range(0, rows)) { offsets[r + 1] += offsets[r]; }
+        let fill = offsets.slice(0, rows);
+        let order: Vec<i64> = new Array(ids.length).fill(0);
+        for (const i of range(0, ids.length)) { order[fill[ids[i]]] = i; fill[ids[i]] += 1; }
+        const kernel = p.gpu.compile("addrows", (): Kernel => { return addRowsKernel(); });
+        const out = p.gpu.buffer(rows * width);
+        if (rows * width > 0) {
+            p.gpu.run(
+                kernel,
+                blocks256(rows * width),
+                256,
+                [out, p.buffer, p.gpu.uploadBytes(longs(order)), p.gpu.uploadBytes(longs(offsets))],
+                [u64(rows * width), u64(width)]
+            );
+        }
+        return placed(shape, p.gpu, out, F32);
+    }
+    let data: Vec<f32> = new Array(rows * width).fill(0.0);
+    const src = self.flat();
+    for (const i of range(0, ids.length)) {
+        const at = ids[i] * width;
+        for (const j of range(0, width)) { data[at + j] = data[at + j] + src[i * width + j]; }
+    }
+    return fromData(shape, data);
+}
+function addRowsKernel(): Kernel {
+    let k = K.kernel("addrows", 256);
+    const out = k.buffer("out", K.E_F32);
+    const g = k.buffer("g", K.E_F32);
+    const order = k.buffer("order", K.E_I64);
+    const offsets = k.buffer("offsets", K.E_I64);
+    const n = k.scalar("n"); const width = k.scalar("width");
+    const i = k.global();
+    k.when(k.lt(i, n));
+    const r = k.udiv(i, width); const col = k.urem(i, width);
+    const acc = k.variable(k.float(0));
+    const e = k.repeat(k.load(offsets, r), k.load(offsets, k.add(r, k.long(1))), k.long(1));
+    k.set(acc, k.add(k.get(acc), k.load(g, k.add(k.mul(k.load(order, e), width), col))));
+    k.next();
+    k.store(out, i, k.get(acc));
+    k.end();
+    return k;
+}
+
+// ---- Layout: slices, concatenation, permutation -----------------------------------
+/** Elements start..end of `axis`: a view on the host, a copy on a GPU. */
+export function Tensor.slice(self: Tensor, axis: i64, start: i64, end: i64): Tensor {
+    assert(axis >= 0 && axis < self.shape.length && 0 <= start && start <= end && end <= self.shape[axis]);
+    let shape = self.shape;
+    shape[axis] = end - start;
+    let outer: i64 = 1; for (const d of self.shape.slice(0, axis)) { outer = outer * d; }
+    let inner: i64 = 1; for (const d of self.shape.slice(axis + 1, self.shape.length)) { inner = inner * d; }
+    const row = self.shape[axis] * inner; const len = (end - start) * inner;
+    const p = self._gpu;
+    if (p !== undefined) {
+        const out = p.gpu.bytes(outer * len * K.sizeOf(p.dtype));
+        p.gpu.copyRows(p.dtype, out, p.buffer, outer, len, row, start * inner, len, 0);
+        return placed(shape, p.gpu, out, p.dtype);
+    }
+    // On the host, a view of the same buffer (Tensor.stepped).
+    return self.stepped(axis, start, end, 1);
+}
+/** The tensors joined along `axis` (equal elsewhere), in order, stored as `dtype` on a GPU. */
+export function concat(xs: Vec<Tensor>, axis: i64, dtype: i64 = F32): Tensor {
+    assert(xs.length > 0);
+    let shape = xs[0].shape;
+    let total: i64 = 0;
+    for (const t of xs) {
+        assert(t.shape.length === shape.length);
+        for (const a of range(0, shape.length)) { if (a !== axis) { assert(t.shape[a] === shape[a]); } }
+        total += t.shape[axis];
+    }
+    shape[axis] = total;
+    let outer: i64 = 1; for (const d of shape.slice(0, axis)) { outer = outer * d; }
+    let inner: i64 = 1; for (const d of shape.slice(axis + 1, shape.length)) { inner = inner * d; }
+    const row = total * inner;
+    let onGpu = false;
+    for (const t of xs) { if (!t.isHost()) { onGpu = true; } }
+    if (onGpu) {
+        const gpu = gpuOf(xs);
+        const out = gpu.bytes(outer * row * K.sizeOf(dtype));
+        let at: i64 = 0;
+        for (const t of xs) {
+            const len = t.shape[axis] * inner;
+            gpu.copyRows(dtype, out, t.cast(dtype).on(gpu).buffer(), outer, len, len, 0, row, at);
+            at += len;
+        }
+        return placed(shape, gpu, out, dtype);
+    }
+    let data: Vec<f32> = new Array(outer * row).fill(0.0);
+    let at: i64 = 0;
+    for (const t of xs) {
+        const len = t.shape[axis] * inner;
+        const td = t.flat();
+        for (const o of range(0, outer)) {
+            for (const j of range(0, len)) { data[o * row + at + j] = td[o * len + j]; }
+        }
+        at += len;
+    }
+    return fromData(shape, data);
+}
+/** The axes reordered: output axis i is input axis axes[i]; a view on the host, a copy on a GPU. */
+export function Tensor.permute(self: Tensor, axes: Vec<i64>): Tensor {
+    const rank = self.shape.length;
+    assert(axes.length === rank);
+    let shape: Vec<i64> = [];
+    for (const a of axes) { shape.push(self.shape[a]); }
+    let strides: Vec<i64> = new Array(rank).fill(1);
+    for (const j of range(1, rank)) {
+        const axis = rank - 1 - j;
+        strides[axis] = strides[axis + 1] * self.shape[axis + 1];
+    }
+    // The input stride of each output axis.
+    let from: Vec<i64> = [];
+    for (const a of axes) { from.push(strides[a]); }
+    const total = elements(shape);
+    const p = self._gpu;
+    if (p !== undefined) {
+        const dtype = p.dtype;
+        const dims = shape; const strides2 = from;
+        const kernel = p.gpu.compile(`permute ${dtype}${keyOf(shape)}${keyOf(from)}`, (): Kernel => {
+            return permuteKernel(dtype, dims, strides2);
+        });
+        const out = p.gpu.bytes(total * K.sizeOf(dtype));
+        if (total > 0) { p.gpu.run(kernel, blocks256(total), 256, [out, p.buffer], []); }
+        return placed(shape, p.gpu, out, dtype);
+    }
+    // On the host, a view: each output axis takes the stride of its input axis, from this tensor's own (a view's too).
+    if (self._pending !== undefined) { return self.host().permute(axes); }
+    const old = self.strides(); let taken: Vec<i64> = [];
+    for (const a of axes) { taken.push(old[a]); }
+    return self.viewed(shape, taken, self.offset());
+}
+function permuteKernel(dtype: i64, shape: Vec<i64>, from: Vec<i64>): Kernel {
+    let k = K.kernel("permute", 256);
+    const out = k.buffer("out", dtype); const x = k.buffer("x", dtype);
+    const i = k.global();
+    k.when(k.lt(i, k.long(elements(shape))));
+    let at = k.long(0);
+    let inner: i64 = 1;
+    for (const j of range(0, shape.length)) {
+        const axis = shape.length - 1 - j;
+        at = k.add(at, k.mul(k.urem(k.udiv(i, k.long(inner)), k.long(shape[axis])), k.long(from[axis])));
+        inner = inner * shape[axis];
+    }
+    k.store(out, i, k.load(x, at));
+    k.end();
+    return k;
+}
+/** Batched matmul: x (b, m, k) (or (b, k, m) with transposeA) times y (b, k, n)
+ * (or (b, n, k) with transposeB), or one y (k, n) for every batch. */
+export function batchMatmul(x: Tensor, transposeA: bool, y: Tensor, transposeB: bool): Tensor {
+    assert(x.shape.length === 3 && (y.shape.length === 3 || y.shape.length === 2));
+    const batches = x.shape[0];
+    let m = x.shape[1]; let k = x.shape[2];
+    if (transposeA) { m = x.shape[2]; k = x.shape[1]; }
+    const yr = y.shape.length - 2;
+    let n = y.shape[yr + 1];
+    if (transposeB) { n = y.shape[yr]; assert(y.shape[yr + 1] === k); } else { assert(y.shape[yr] === k); }
+    if (y.shape.length === 3) { assert(y.shape[0] === batches); }
+    const shape = [batches, m, n];
+    if (!x.isHost() || !y.isHost()) {
+        return matmulGpu(x, transposeA, y, transposeB, shape, batches, m, k, n, plainChain(), -1, -1, fresh());
+    }
+    let data: Vec<f32> = new Array(batches * m * n).fill(0.0);
+    for (const q of range(0, batches)) {
+        const a = x.slice(0, q, q + 1).reshape([x.shape[1], x.shape[2]]);
+        let b = y;
+        if (y.shape.length === 3) { b = y.slice(0, q, q + 1).reshape([y.shape[1], y.shape[2]]); }
+        const c = matmulT(a, transposeA, b, transposeB);
+        const cd = c.flat();
+        for (const e of range(0, m * n)) { data[q * m * n + e] = cd[e]; }
+    }
+    return fromData(shape, data);
+}
+
+// ---- Views ------------------------------------------------------------------------------
+/** Rows [r0, r1) of the tensor ([rows, ...] on a GPU) on the same memory, with no copy (Tensor.slice copies). */
+export function Tensor.rows(self: Tensor, r0: i64, r1: i64): Tensor {
+    const p = self._gpu!;
+    let shape = self.shape; shape[0] = r1 - r0;
+    let items: i64 = 1; for (const d of self.shape.slice(1, self.shape.length)) { items *= d; }
+    const row = bytesOf(p.dtype, items);
+    return placed(shape, p.gpu, p.buffer.view(r0 * row, (r1 - r0) * row), p.dtype);
+}
+/** A tensor of `shape` and `dtype` on the first bytes of `buffer` (work memory a caller reuses). */
+export function within(buffer: Buffer, gpu: Gpu, shape: Vec<i64>, dtype: i64): Tensor {
+    let items: i64 = 1; for (const d of shape) { items *= d; }
+    return placed(shape, gpu, buffer.view(0, bytesOf(dtype, items)), dtype);
+}
+/** The device address of the tensor's first element (a kernel's buffer argument). */
+export function Tensor.address(self: Tensor): u64 { return self._gpu!.buffer.address(); }
+
+// ---- Files ----------------------------------------------------------------------------
+/** A named tensor, as a safetensors file holds them. */
+export type Named = { name: string; tensor: Tensor; };
+/** The header of a safetensors file of TENSORS as F32 data, in their order, with METADATA (a JSON object of strings)
+ * when given. */
+function safetensorsHead(tensors: Vec<Named>, metadata: string): bytes {
+    let entries: Vec<Safetensors.Entry> = []; let offset: i64 = 0;
+    for (const n of tensors) {
+        const size = 4 * n.tensor.size();
+        entries.push({ name: n.name, dtype: "F32", shape: n.tensor.shape, offset: offset, size: size });
+        offset += size;
+    }
+    return Safetensors.header(entries, metadata);
+}
+/** TENSORS as a safetensors file of F32 data, in their order, with METADATA (a JSON object of strings) when given. */
+export function toSafetensors(tensors: Vec<Named>, metadata: string = ""): bytes {
+    let out = safetensorsHead(tensors, metadata);
+    for (const n of tensors) { packF32s(out, n.tensor.host().flat()); }
+    return out;
+}
+/** Writes the file of toSafetensors to `stream` a tensor at a time, so no copy of the whole file is made (a model's
+ * weights and optimizer state are GBs); the bytes written. */
+export function writeSafetensors(stream: Stream, tensors: Vec<Named>, metadata: string = ""): i64 throws IoError {
+    let written = stream.write(safetensorsHead(tensors, metadata));
+    for (const n of tensors) { let part: bytes = b""; packF32s(part, n.tensor.host().flat()); written += stream.write(part); }
+    return written;
+}
+/** The values as the bytes that hold them, and their type: little-endian f32 on the host, the GPU's type there
+ * (Tensor.cast first moves a narrow copy). `fromStored` gives the tensor back. */
+export function Tensor.stored(self: Tensor): bytes {
+    const p = self._gpu;
+    if (p === undefined) { let out = b""; packF32s(out, self.host().flat()); return out; }
+    return p.gpu.downloadBytes(p.buffer, bytesOf(p.dtype, elements(self.shape)), 0);
+}
+/** A tensor of `shape` from the bytes of Tensor.stored in `dtype` (F32, F16 or BF16), as f32 on `gpu` when there is
+ * one, else on the host. */
+export function fromStored(shape: Vec<i64>, dtype: i64, data: bytes, gpu: Option<Gpu>): Tensor {
+    assert(dtype === F32 || dtype === F16 || dtype === BF16);
+    const g = gpu;
+    if (g !== undefined) { return placed(shape, g, g.uploadBytes(data), dtype).cast(F32); }
+    return fromData(shape, Safetensors.decoded(dtype === F32 ? "F32" : dtype === F16 ? "F16" : "BF16", data, elements(shape)));
+}
+/** The tensors of a safetensors file, in the header's order, as f32 (@vok/ai/netops/safetensors decoded). */
+export function fromSafetensors(data: bytes): Vec<Named> throws string {
+    let out: Vec<Named> = [];
+    for (const s of Safetensors.tensorsIn(data)) {
+        out.push(
+            {
+                name: s.name,
+                tensor: fromData(
+                    s.shape, Safetensors.decoded(s.dtype, data.slice(s.offset, s.offset + s.size), s.count())
+                )
+            }
+        );
+    }
+    return out;
+}
+/** Tensor t on `gpu` when there is one, else as it is: where a model runs. */
+export function placedOn(t: Tensor, gpu: Option<Gpu>): Tensor {
+    const g = gpu;
+    if (g !== undefined) { return t.on(g); } else { return t; }
+}
+/** The values of tensor `t` along `axis` from flat offset `at`, nested as bracketed lists. */
+export function textOf(t: Tensor, axis: i64, at: i64): string {
+    let stride: i64 = 1;
+    for (const i of range(axis + 1, t.shape.length)) { stride = stride * t.shape[i]; }
+    let out = "[";
+    for (const i of range(0, t.shape[axis])) {
+        if (i > 0) { out += ", "; }
+        if (axis + 1 === t.shape.length) {
+            out += `${f64(t.flat()[at + i])}`;
+        } else {
+            out += textOf(t, axis + 1, at + i * stride);
+        }
+    }
+    return `${out}]`;
+}
+/** The tensor of `shape` whose `dtype` elements (row-major) are device memory `buffer` of `gpu`: a kernel's result,
+ * or weights uploaded as their bytes. */
+export function onDevice(shape: Vec<i64>, gpu: Gpu, buffer: Buffer, dtype: i64): Tensor {
+    return placed(shape, gpu, buffer, dtype);
+}
+
+// ---- Lazy chains: their operations and evaluation ------------------------------
+/** x times y as matmulT, not yet computed: the steps on it run as the product is stored. */
+export function lazyMatmul(x: Tensor, transposeA: bool, y: Tensor, transposeB: bool): Lazy {
+    return lazyMatmulIn(x, transposeA, y, transposeB, -1);
+}
+/** x times the transpose of a layer's weight `w` (a row an output), not yet computed. */
+export function lazyLinear(x: Tensor, w: Tensor): Lazy { return lazyMatmulIn(x, false, w, true, -1); }
+/** lazyLinear plus the bias `b`. */
+export function lazyAffine(x: Tensor, w: Tensor, b: Tensor): Lazy { return lazyLinear(x, w).add(lazy(b)); }
+/** As lazyMatmul, with operands on a GPU rounded to `compute` (F16, BF16 or FP8) as Tensor.cast rounds them; in host
+ * memory they stay f32, except explicit I8 products: signed-byte integers accumulated in I32, then converted to F32.
+ * The matrix cores' kernel rounds an F32 operand of an F16 or BF16 product as it copies it, so
+ * the cast takes no pass of its own (the bits are those of the cast and then the product). FP8 operands are scaled
+ * to its range first (fp8Scaled), and the product's store multiplies by both scales. */
+export function lazyMatmulIn(x: Tensor, transposeA: bool, y: Tensor, transposeB: bool, compute: i64): Lazy {
+    if (compute === FP8) {
+        let at = x.gpu(); if (y.gpu() !== undefined) { at = y.gpu(); }
+        const gpu2 = at;
+        if (gpu2 !== undefined) {
+            const a = fp8Scaled(x.on(gpu2)); const b = fp8Scaled(y.on(gpu2));
+            return lazyMatmulIn(a[0], transposeA, b[0], transposeB, -1).mul(lazy(a[1]).mul(lazy(b[1])));
+        }
+    }
+    if (compute === FP4) {
+        let at = x.gpu(); if (y.gpu() !== undefined) { at = y.gpu(); }
+        const gpu3 = at;
+        if (gpu3 !== undefined) {
+            const a = fp4Blocks(x.on(gpu3), transposeA); const b = fp4Blocks(y.on(gpu3), !transposeB);
+            const both = lazy(a[1]).mul(lazy(b[1]));
+            // The matrix cores take the blocks as they are (k a multiple of 64); elsewhere their values in F32.
+            if (K.hasFp4Mma(gpu3.kind, gpu3.arch) && a[0].shape[a[0].shape.length - 1] % 64 === 0) {
+                return lazyMatmulIn(a[0], false, b[0], true, -1).mul(both);
+            }
+            return lazyMatmulIn(fp4Values(a[0]), false, fp4Values(b[0]), true, -1).mul(both);
+        }
+    }
+    assert(x.shape.length >= 1 && y.shape.length === 2);
+    assert(!transposeA || x.shape.length === 2);
+    // m from the leading axes, not from the data: with k = 0 there is none, and C is still m x n zeros.
+    let shape = x.shape.slice(0, x.shape.length - 1);
+    let k = x.shape[x.shape.length - 1]; let m = elements(shape);
+    if (transposeA) { k = x.shape[0]; m = x.shape[1]; shape = [m]; }
+    let n = y.shape[1];
+    if (transposeB) { assert(y.shape[1] === k); n = y.shape[0]; } else { assert(y.shape[0] === k); }
+    shape.push(n);
+    return lazyProduct(
+        shape,
+        {
+            a: x,
+            ta: transposeA,
+            b: y,
+            tb: transposeB,
+            m: m,
+            k: k,
+            n: n,
+            compute: compute,
+            low: [],
+            lowAt: -1,
+            patch: []
+        }
+    );
+}
+/** The expression broadcast to SHAPE. */
+export function Lazy.expand(self: Lazy, shape: Vec<i64>): Lazy {
+    assert(broadcastShape(self.shape, shape).sameItems(shape));
+    let x = self; if (self._product !== undefined) { x = lazy(self.eval()); }
+    return { shape: shape, inputs: x.inputs, steps: x.steps, _product: undefined };
+}
+function unary(x: Lazy, op: i64): Lazy {
+    let steps = x.steps;
+    steps.push({ op: op, a: steps.length - 1, b: 0 });
+    return { shape: x.shape, inputs: x.inputs, steps: steps, _product: x._product };
+}
+/** x op y. A product goes first where op is commutative, so the epilogue takes the other; a second product, or one
+ * the result broadcasts, is computed first. */
+function binary(x0: Lazy, y0: Lazy, op: i64): Lazy {
+    if (y0._product !== undefined && x0._product === undefined && (op === OP_ADD || op === OP_MUL)) {
+        return binary(y0, x0, op);
+    }
+    // A small second product added to a product (its chain over it, as a rounding) stays: Product.low, its input standing
+    // for it.
+    const low = op === OP_ADD && lowRank(x0, y0);
+    let y = y0; if (y0._product !== undefined && !low) { y = lazy(y0.eval()); }
+    const shape = broadcastShape(x0.shape, y.shape);
+    let x = x0; if (x0._product !== undefined && !shape.sameItems(x0.shape)) { x = lazy(x0.eval()); }
+    let inputs = x.inputs;
+    for (const t of y.inputs) { inputs.push(t); }
+    let steps = x.steps;
+    const left = steps.length - 1;
+    const base = steps.length;
+    for (const s of y.steps) {
+        if (s.op === OP_INPUT) { steps.push({ op: OP_INPUT, a: s.a + x.inputs.length, b: 0 }); }
+        else { steps.push({ op: s.op, a: s.a + base, b: s.b + base }); }
+    }
+    steps.push({ op: op, a: left, b: steps.length - 1 });
+    let product = x._product;
+    if (low) {
+        const p = x0._product!; const q = y0._product!;
+        product = {
+            a: p.a,
+            ta: p.ta,
+            b: p.b,
+            tb: p.tb,
+            m: p.m,
+            k: p.k,
+            n: p.n,
+            compute: p.compute,
+            low: [q.a, q.b],
+            lowAt: x.inputs.length,
+            patch: p.patch
+        };
+    }
+    return { shape: shape, inputs: inputs, steps: steps, _product: product };
+}
+/** Whether y (a product with a chain of its own over it alone: D Uᵀ of rank at most LOW_RANK on a GPU, F16 or BF16)
+ * can be x's Product.low. */
+function lowRank(x: Lazy, y: Lazy): bool {
+    if (
+        x._product === undefined
+            || y._product === undefined
+            || y.inputs.length !== 1
+            || !x.shape.sameItems(y.shape)
+            || x.shape.length !== 2
+    ) {
+        return false;
+    }
+    const p = x._product!; const q = y._product!;
+    if (
+        p.low.length > 0
+            || q.ta
+            || !q.tb
+            || q.compute >= 0
+            || q.k % 16 !== 0
+            || q.k > LOW_RANK
+            || q.a.isHost()
+            || q.b.isHost()
+    ) {
+        return false;
+    }
+    const t = q.a.dtype(); return (t === F16 || t === BF16) && q.b.dtype() === t;
+}
+/** The largest rank of a Product.low: 3 stages of 32. */
+const LOW_RANK: i64 = 96;
+/** SELF + Y, element by element, with broadcasting. */
+export function Lazy.add(self: Lazy, y: Lazy): Lazy { return binary(self, y, OP_ADD); }
+/** SELF - Y, element by element, with broadcasting. */
+export function Lazy.sub(self: Lazy, y: Lazy): Lazy { return binary(self, y, OP_SUB); }
+/** SELF * Y, element by element, with broadcasting. */
+export function Lazy.mul(self: Lazy, y: Lazy): Lazy { return binary(self, y, OP_MUL); }
+/** SELF / Y, element by element, with broadcasting. */
+export function Lazy.div(self: Lazy, y: Lazy): Lazy { return binary(self, y, OP_DIV); }
+/** The larger of SELF and Y, element by element, with broadcasting. */
+export function Lazy.maximum(self: Lazy, y: Lazy): Lazy { return binary(self, y, OP_MAX); }
+/** The smaller of SELF and Y, element by element, with broadcasting. */
+export function Lazy.minimum(self: Lazy, y: Lazy): Lazy { return binary(self, y, OP_MIN); }
+/** 1 where self > y, else 0. */
+export function Lazy.greater(self: Lazy, y: Lazy): Lazy { return binary(self, y, OP_GREATER); }
+/** -SELF, element by element. */
+export function Lazy.neg(self: Lazy): Lazy { return unary(self, OP_NEG); }
+/** The absolute value of SELF, element by element. */
+export function Lazy.abs(self: Lazy): Lazy { return unary(self, OP_ABS); }
+/** The square root of SELF, element by element. */
+export function Lazy.sqrt(self: Lazy): Lazy { return unary(self, OP_SQRT); }
+/** e to the power SELF, element by element. */
+export function Lazy.exp(self: Lazy): Lazy { return unary(self, OP_EXP); }
+/** The natural logarithm of SELF, element by element. */
+export function Lazy.log(self: Lazy): Lazy { return unary(self, OP_LOG); }
+/** The hyperbolic tangent of SELF, element by element. */
+export function Lazy.tanh(self: Lazy): Lazy { return unary(self, OP_TANH); }
+/** The sigmoid 1 / (1 + e^-x) of SELF, element by element. */
+export function Lazy.sigmoid(self: Lazy): Lazy { return unary(self, OP_SIGMOID); }
+/** x times its sigmoid (SiLU, swish): the one silu of every model. */
+export function Lazy.silu(self: Lazy): Lazy { return self.mul(self.sigmoid()); }
+/** max(SELF, 0), element by element. */
+export function Lazy.relu(self: Lazy): Lazy { return unary(self, OP_RELU); }
+/** SELF squared, element by element. */
+export function Lazy.square(self: Lazy): Lazy { return unary(self, OP_SQUARE); }
+/** Each value rounded to BF16 (nearest even) and kept as F32: where a pipeline stores BF16 between two steps that a
+ * product's epilogue now runs together. */
+export function Lazy.roundedBf16(self: Lazy): Lazy { return unary(self, OP_BF16); }
+/** GELU, tanh form (as GPT-2 and torch's approximate="tanh"). */
+export function Lazy.gelu(self: Lazy): Lazy { return unary(self, OP_GELU); }
+/** The gradient through gelu: self is x, `dy` the output's gradient. */
+export function Lazy.geluGrad(self: Lazy, dy: Lazy): Lazy { return binary(self, dy, OP_GELU_GRAD); }
+/** GELU, erf form (torch's default and BERT's "gelu"). */
+export function Lazy.geluErf(self: Lazy): Lazy { return unary(self, OP_GELU_ERF); }
+/** The gradient through geluErf: self is x, `dy` the output's gradient. */
+export function Lazy.geluErfGrad(self: Lazy, dy: Lazy): Lazy { return binary(self, dy, OP_GELU_ERF_GRAD); }
+/** The expression with its inputs moved to `gpu`, so `eval` runs it there. */
+export function Lazy.on(self: Lazy, gpu: Gpu): Lazy {
+    let inputs: Vec<Tensor> = [];
+    // One-element host inputs stay, as kernel parameters, while another input places the work.
+    let placed = false;
+    let product = self._product;
+    let lowAt: i64 = -1; const p2 = self._product;
+    if (p2 !== undefined) { lowAt = p2.lowAt; }
+    const p3 = self._product;
+    if (p3 !== undefined) { let low: Vec<Tensor> = []; for (const t of p3.low) { low.push(t.on(gpu)); }
+        product = {
+            a: p3.a.on(gpu),
+            ta: p3.ta,
+            b: p3.b.on(gpu),
+            tb: p3.tb,
+            m: p3.m,
+            k: p3.k,
+            n: p3.n,
+            compute: p3.compute,
+            low: low,
+            lowAt: p3.lowAt,
+            patch: p3.patch
+        };
+        placed = true;
+    }
+    for (const j of range(0, self.inputs.length)) {
+        const t = self.inputs[j];
+        if ((j === 0 && product !== undefined) || j === lowAt || (t.isHost() && elements(t.shape) === 1)) {
+            inputs.push(t);
+        } else {
+            inputs.push(t.on(gpu));
+            placed = true;
+        }
+    }
+    if (!placed && inputs.length > 0) { inputs[0] = inputs[0].on(gpu); }
+    return { shape: self.shape, inputs: inputs, steps: self.steps, _product: product };
+}
+/** A tensor of the expression's shape where it is evaluated (a GPU or host memory), with no values: for its shape and
+ * place (Tensor.filled, Tensor.gpu), never to read. */
+export function Lazy.like(self: Lazy): Tensor {
+    let all: Vec<Tensor> = [];
+    const p2 = self._product;
+    if (p2 !== undefined) { all.push(p2.a); all.push(p2.b); } else { all.push(self.inputs[0]); }
+    for (const j of range(1, self.inputs.length)) { all.push(self.inputs[j]); }
+    for (const t of all) {
+        const p3 = t._gpu;
+        if (p3 !== undefined) { return { shape: self.shape, _data: [], _gpu: p3 }; }
+    }
+    return { shape: self.shape, _data: [], _gpu: undefined };
+}
+/** The expression's tensor: one pass, on every core when it is large, or one kernel on the GPU of an input. It is f32
+ * but over a product, where it is of the product's type (productType) when every other input is of that type or has
+ * one element, as torch's type promotion; else f32. */
+export function Lazy.eval(self: Lazy): Tensor { return evalAs(self, -1, fresh()); }
+/** The smallest scale of fp8Scaled, so a tensor of zeros stays zeros. */
+const FP8_LEAST_SCALE = 1.0e-30;
+/** `t` scaled to the range of FP8 as tensorwise scaling (Transformer Engine) does it: [t / s as FP8, s], with
+ * s = max |t| / 448 a tensor of shape [] where t is. */
+export function fp8Scaled(t: Tensor): Vec<Tensor> {
+    let ones: Vec<i64> = []; for (const _ of t.shape) { ones.push(1); }
+    const top = t.abs().maxTo(ones).reshape([]);
+    const s = lazy(top).mul(lazy(scalar(1.0 / 448.0))).maximum(lazy(scalar(FP8_LEAST_SCALE))).eval();
+    return [lazy(t).div(lazy(s)).evalIn(FP8), s];
+}
+/** Values along k that share one scale in FP4. */
+const FP4_BLOCK: i64 = 16;
+/** `t` (on a GPU) in NVFP4 blocks with its rows along k, as NVIDIA's Transformer Engine makes them: [q, s]. q is of
+ * type FP4 and shape [rows, k]: rows x k / 2 bytes of E2M1 pairs (row-major, the first in the low half), then
+ * k / 16 E4M3 block scales for each of `lines` (rows rounded up to 4; zeros past rows), in words of 4 (64 of k) by
+ * columns: word w of row r at w lines + r, so the words of a warp's mma lie together and copy in 16 bytes. s (F32, shape []) is max |t| / (6 x 448). The value at row r, p is its E2M1
+ * times the scale of its block times s. `across`: t is [k, rows], else its last axis is k. */
+export function fp4Blocks(t: Tensor, across: bool): Vec<Tensor> {
+    const gpu = t.gpu()!;
+    let k = t.shape[t.shape.length - 1]; let shape = t.shape;
+    if (across) { assert(t.shape.length === 2); k = t.shape[0]; shape = [t.shape[1], k]; }
+    assert(k > 0 && k % FP4_BLOCK === 0);
+    const rows = elements(shape) / k;
+    let ones: Vec<i64> = []; for (const _ of t.shape) { ones.push(1); }
+    const top = t.abs().maxTo(ones).reshape([]);
+    const s = lazy(top).div(lazy(scalar(2688))).maximum(lazy(scalar(FP8_LEAST_SCALE))).evalIn(F32);
+    const lines = fp4Lines(rows); const q = gpu.bytes(rows * k / 2 + lines * k / FP4_BLOCK);
+    let rs = k; let ps: i64 = 1; if (across) { rs = 1; ps = rows; }
+    const dtype = t.dtype(); const blocks = lines * k / FP4_BLOCK;
+    const kernel = gpu.compile(`fp4 blocks ${dtype}`, (): Kernel => { return fp4Kernel(dtype); });
+    gpu.launch(
+        kernel,
+        (blocks + 255) / 256,
+        256,
+        [
+            t.buffer().address(),
+            s.buffer().address(),
+            q.address(),
+            q.address() + u64(rows * k / 2),
+            u64(blocks),
+            u64(k / FP4_BLOCK),
+            u64(rs),
+            u64(ps),
+            u64(rows),
+            u64(lines)
+        ]
+    );
+    return [placed(shape, gpu, q, FP4), s];
+}
+/** One thread a block of 16: its scale (the block's max / 6 relative to s, at least 2^-6, rounded to E4M3) and its
+ * values rounded to E2M1 (to nearest even, at most 6). */
+function fp4Kernel(dtype: i64): Kernel {
+    let k = K.kernel("fp4", 256);
+    const x = k.buffer("x", dtype);
+    const whole = k.buffer("s", K.E_F32);
+    const q = k.buffer("q", K.E_I32);
+    const sc = k.buffer("scales", K.E_E4M3);
+    const total = k.scalar("blocks");
+    const per = k.scalar("per");
+    const rs = k.scalar("rs");
+    const ps = k.scalar("ps");
+    const rows = k.scalar("rows");
+    const lines = k.scalar("lines");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const row = k.udiv(i, per); const first = k.mul(k.urem(i, per), k.long(FP4_BLOCK));
+    // A row past the last has a scale of zero only.
+    k.when(k.ge(row, rows)); k.store(sc, scaleAt(k, row, k.urem(i, per), lines), k.float(0));
+    k.otherwise();
+    let values: Vec<i64> = []; let top = k.float(0);
+    for (const j of range(0, FP4_BLOCK)) {
+        const v = k.to(K.F32, k.load(x, k.add(k.mul(row, rs), k.mul(k.add(first, k.long(j)), ps))));
+        values.push(v); top = k.max(top, k.abs(v));
+    }
+    const s = k.load(whole, k.long(0));
+    const wanted = k.max(k.div(k.div(top, k.float(6)), s), k.float(0.015625));
+    // 3 mantissa bits, to nearest even: the 20 low bits go.
+    const bits = k.bits(K.I32, wanted);
+    const rounded = k.bits(
+        K.F32, k.and(k.add(bits, k.add(k.int(524287), k.and(k.ushr(bits, k.int(20)), k.int(1)))), k.int(-1048576))
+    );
+    k.store(sc, scaleAt(k, row, k.urem(i, per), lines), rounded);
+    const unit = k.mul(rounded, s);
+    assert(FP4_BLOCK === 16);
+    const low = k.e2m1Word(values, 0, unit); const high = k.e2m1Word(values, 8, unit);
+    k.store(q, k.mul(i, k.long(2)), low); k.store(q, k.add(k.mul(i, k.long(2)), k.long(1)), high);
+    k.end();
+    k.end();
+    return k;
+}
+/** The byte of the scale of block `block` (of 16) of row `row` (fp4Blocks), `lines` rows to a word's column. */
+function scaleAt(k: mut Kernel, row: i64, block: i64, lines: i64): i64 {
+    return k.add(k.mul(k.add(k.mul(k.ushr(block, k.long(2)), lines), row), k.long(4)), k.and(block, k.long(3)));
+}
+/** The F32 values of FP4 blocks q (fp4Blocks) without s: each E2M1 times its block's scale. */
+function fp4Values(q: Tensor): Tensor {
+    const gpu = q.gpu()!; const total = elements(q.shape);
+    const out = gpu.bytes(total * 4);
+    const kernel = gpu.compile("fp4 values", (): Kernel => { return fp4ValuesKernel(); });
+    const k = q.shape[q.shape.length - 1];
+    gpu.launch(
+        kernel,
+        (total + 255) / 256,
+        256,
+        [
+            out.address(),
+            q.buffer().address(),
+            q.buffer().address() + u64(total / 2),
+            u64(total),
+            u64(k),
+            u64(fp4Lines(total / k))
+        ]
+    );
+    return placed(q.shape, gpu, out, F32);
+}
+function fp4ValuesKernel(): Kernel {
+    let k = K.kernel("fp4values", 256);
+    const out = k.buffer("out", K.E_F32); const q = k.buffer("q", K.E_U8); const sc = k.buffer("scales", K.E_E4M3);
+    const total = k.scalar("total"); const along = k.scalar("k"); const rows = k.scalar("rows");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const byte = k.load(q, k.ushr(i, k.long(1)));
+    const shift = k.select(k.eq(k.and(i, k.long(1)), k.long(1)), k.int(4), k.int(0));
+    const code = k.and(k.ushr(byte, shift), k.int(15));
+    const index = k.and(code, k.int(7));
+    const f = k.to(K.F32, index);
+    const magnitude = k.select(
+        k.lt(index, k.int(4)),
+        k.mul(f, k.float(0.5)),
+        k.select(k.lt(index, k.int(6)), k.sub(f, k.float(2)), k.sub(k.mul(f, k.float(2)), k.float(8)))
+    );
+    const value = k.select(k.ge(code, k.int(8)), k.neg(magnitude), magnitude);
+    k.store(out, i, k.mul(value, k.load(sc, scaleAt(k, k.udiv(i, along), k.ushr(k.urem(i, along), k.long(4)), rows))));
+    k.end();
+    return k;
+}
+/** The expression's tensor stored as `dtype` (F32, F16, BF16 or FP8) on a GPU, so a cast takes no pass of its own; in host
+ * memory it is f32. */
+export function Lazy.evalIn(self: Lazy, dtype: i64): Tensor { return evalAs(self, dtype, fresh()); }
+/** Stores the expression's values into GPU tensor `target` (of its shape) as `target`'s type: an update in place, so
+ * the kernels of a recording (Gpu.record) that read `target` read them. Its kernel writes there where nothing it reads
+ * can see the write (it reads `target` only at the element it writes); else it computes a new tensor and copies it. */
+export function Lazy.evalInto(self: Lazy, target: Tensor): void {
+    const t = target.onGpu();
+    assert(self.shape.sameItems(target.shape));
+    let into = fresh(); if (!readsAt(self, target, false)) { into = t.buffer; }
+    const r = evalAs(self.on(t.gpu), t.dtype, into);
+    // A path that cannot store there (a tensor alone, a product with k = 0) gave a new tensor.
+    if (r.buffer().address() !== t.buffer.address()) { target.assign(r); }
+}
+/** A product chain's rows [m, n] as SwiGLU pairs, `dtype` elements [m, n / 2]: column c is silu(v[2c]) times
+ * v[2c + 1], each after the chain (a gate and an up projection with their rows interleaved). On a GPU the product's
+ * store makes them, so C's n columns are never stored. */
+export function Lazy.gluIn(self: Lazy, dtype: i64): Tensor {
+    const p = self._product!; const n = self.shape[1];
+    assert(self.shape.length === 2 && n % 2 === 0 && p.k > 0);
+    if (p.a.isHost() && p.b.isHost()) { return self.eval().glu(); }
+    const gpu = gpuOf([p.a, p.b]);
+    return gluGpu(self.on(gpu), gpu, dtype, fresh());
+}
+/** Lazy.gluIn into GPU tensor target ([m, n / 2]). */
+export function Lazy.gluInto(self: Lazy, target: Tensor): void {
+    const t = target.onGpu();
+    assert(
+        self.shape.length === 2
+            && target.shape.length === 2
+            && target.shape[0] === self.shape[0]
+            && 2 * target.shape[1] === self.shape[1]
+    );
+    gluGpu(self.on(t.gpu), t.gpu, t.dtype, t.buffer);
+}
+function gluGpu(x: Lazy, gpu: Gpu, dtype: i64, into: Option<Buffer>): Tensor {
+    const p = x._product!;
+    // Only NVIDIA's matrix cores store the pairs (mmaPlans `paired`, with background copies): elsewhere (Apple) the
+    // product is made whole, and the pairs are taken from it in one more pass.
+    if (gpu.kind !== "cuda") {
+        const pairs = x.eval().cast(F32).reshape([p.m, p.n / 2, 2]);
+        const gate = lazy(pairs.slice(2, 0, 1).reshape([p.m, p.n / 2]));
+        const up = lazy(pairs.slice(2, 1, 2).reshape([p.m, p.n / 2]));
+        return evalAs(gate.silu().mul(up), dtype, into);
+    }
+    let chain = plainChain(); if (x.steps.length > 1) { chain = chainArgs(x, gpu); }
+    return matmulGpu(
+        p.a, p.ta, p.b, p.tb, [p.m, p.n / 2], 1, p.m, p.k, p.n, chain, dtype, p.compute, into, true, p.patch
+    );
+}
+/** The expression's tensor as `dtype`, or (-1) as eval gives it. */
+function evalAs(self: Lazy, dtype: i64, into: Option<Buffer>): Tensor {
+    const p2 = self._product;
+    if (p2 !== undefined) { return productEval(self, p2, dtype, into); }
+    // A tensor alone is itself (or its cast): no pass copies it.
+    if (self.steps.length === 1 && self.inputs[0].shape.sameItems(self.shape)) {
+        const t = self.inputs[0];
+        if (t.isHost()) { return t; }
+        let want = F32; if (dtype >= 0) { want = dtype; }
+        return t.cast(want);
+    }
+    for (const t of self.inputs) {
+        const p3 = t._gpu;
+        if (p3 !== undefined) { return evalGpu(self, p3.gpu, dtype, into); }
+    }
+    return hostEval(self);
+}
+/** The sum of the expression's elements (Tensor.total) without its tensor: on a GPU, a strict sum of a small one is
+ * one kernel that computes each element as it adds it. */
+export function Lazy.total(self: Lazy, policy: Reduction): Tensor { return lazyTotal(self, policy, 1); }
+/** The mean of the expression's elements (Tensor.average), as Lazy.total. */
+export function Lazy.average(self: Lazy, policy: Reduction): Tensor {
+    return lazyTotal(self, policy, elements(self.shape));
+}
+/** The f32 of the sum / divisor, as a tensor of shape [] where the expression is evaluated. */
+function lazyTotal(self: Lazy, policy: Reduction, divisor: i64): Tensor {
+    const n = elements(self.shape);
+    let x = self; if (self._product !== undefined) { x = lazy(self.eval()); }
+    let gpu: Option<Gpu> = undefined;
+    for (const t of x.inputs) { const p = t._gpu;
+        if (p !== undefined) { gpu = p.gpu; } }
+    const g = gpu;
+    if (g !== undefined) {
+        if (policy.kind === "strict" && n > 0 && n <= SMALL_TOTAL) {
+            const args = chainArgs(x, g); const types = args.dtypes; const chain = x;
+            const kernel = g.compile(`small total${args.key}`, (): Kernel => {
+                return smallTotalKernel(chain, types);
+            });
+            const out = g.bytes(4);
+            let all = [out]; for (const b of args.buffers) { all.push(b); }
+            let scalars = args.scalars; scalars.push(u64(n)); scalars.push(u64(divisor));
+            g.run(kernel, 1, 256, all, scalars);
+            return placed([], g, out, F32);
+        }
+    }
+    const t = x.eval();
+    if (divisor === 1) { return t.total(policy); }
+    return t.average(policy);
+}

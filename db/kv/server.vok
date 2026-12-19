@@ -1,0 +1,3133 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The VokDB KV server. It runs one shard per thread (one per CPU unless told), each a loop over a Ready set as Redis
+// runs one thread over epoll, with a key space of its own (space.vok). Every shard listens on the port (SO_REUSEPORT),
+// so the kernel spreads connections over them. A shard owns the keys whose hash slot falls to it (hop.vok threadOf);
+// a client's command on another shard's keys runs there, and the answer comes back in the client's order.
+//
+// A pass is what the loop finds ready until none is: each connection's pipelined commands run to the end, and their
+// replies, and the commands for other shards, wait. When the shard persists, the pass's records go to its log in one
+// write (Store.write) before any reply or message leaves, as Redis writes its AOF before a turn's replies. Under
+// appendfsync always the replies also wait for a sync, which runs beside the loop and covers every pass since the
+// last one (endPass). A thread ticks every shard each 100 ms: the expiry cycle, compaction, blocking timeouts and the
+// once-a-second sync run there, inside the loop, so the key space has one owner.
+import {Dir, Stream, Ready, ready, Listener, TERM, INT} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {globMatch, lowerAsciiBytes as lowerBytes} from "vok/text";
+import {Keyspace, dbKey, textOf, isWord, kindName} from "./space.vok";
+import {SEGMENT_BYTES} from "./store.vok";
+import {Call, BLOCKED, keySlot, CLUSTER_SLOTS, version} from "./common.vok";
+import {
+    parse, ok, simple, error, integer, bulk, bulkText, nil, nilArray, array, map, set, pushHeader, verbatim, intOf, uintOf
+} from "./resp.vok";
+import {
+    Spec, commandTable, specOf, keysOf, waitKeys, waitTimeout, execute, PING, ECHO, SELECT,
+    AUTH, HELLO, QUIT, RESET, CLIENT, INFO, CONFIG, COMMAND, MULTI, EXEC, DISCARD, WATCH, UNWATCH, SUBSCRIBE,
+    UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, SSUBSCRIBE, SUNSUBSCRIBE, PUBLISH, SPUBLISH, PUBSUB, TIME, SAVE, BGSAVE,
+    BGREWRITEAOF, LASTSAVE, SHUTDOWN, DEBUG, MEMORY, SLOWLOG, LATENCY, WAIT, WAITAOF, READONLY, READWRITE, CLUSTER,
+    ROLE,
+    LOLWUT,
+    FUNCTION,
+    FCALL,
+    FCALL_RO,
+    ASKING,
+    EVAL,
+    EVALSHA,
+    EVAL_RO,
+    EVALSHA_RO,
+    SCRIPT,
+    FT_CREATE,
+    FT_SEARCH,
+    FT_INFO,
+    FT_DROPINDEX, FT_LIST, FT_ALTER, FT_TAGVALS, FT_CONFIG, FT_AGGREGATE, FT_CURSOR, FT_EXPLAIN, FT_EXPLAINCLI,
+    FT_SPELLCHECK,
+    FT_PROFILE,
+    FT_ALIASADD,
+    FT_ALIASUPDATE,
+    FT_ALIASDEL,
+    FT_DICTADD,
+    FT_DICTDEL,
+    FT_DICTDUMP,
+    FT_SYNUPDATE,
+    FT_SYNDUMP,
+    MONITOR
+} from "./commands.vok";
+import {
+    Search, shardPart, mergeSearch, mergeSpellcheck, profiled, writeProfile, searchCursorShard, SHARD_PART
+} from "./search.vok";
+import * as Lua from "@vok/vm/lua";
+import {Scripts, Eval, FunctionCall, runScript, runFunction, redisNative} from "./scripts.vok";
+import {MGET, DEL, EXISTS, TOUCH, KEYS, SCAN, RANDOMKEY, DBSIZE, FLUSHDB, FLUSHALL, SWAPDB} from "./strings.vok";
+import {XREAD, resolveLast} from "./streams.vok";
+import {
+    Hop, Item, Held, hop, item, threadOf, RUN, ANSWER, FAN, FANNED, PAUSE, PAUSED, FETCH, FETCHED, WRITEBACK, APPLIED,
+    RESUME,
+    WATCHED,
+    UNWATCHED,
+    CANCEL,
+    TICK,
+    STOP,
+    ROWS,
+    ROWED,
+    SYNCED,
+    SYNC_DUE,
+    TRACKED,
+    BROADCAST,
+    INVALIDATE,
+    MONITOR_ON,
+    MONITORED,
+    cursorShard,
+    innerCursor,
+    outerCursor,
+    elements,
+    integerOf,
+    textPayload, isError, sumOf, concatOf, firstOf, encodeHeld, decodeHeld, dbOfKey, keyOfKey, publishShards, stopServer
+} from "./hop.vok";
+import {encodeRows} from "./table.vok";
+import {Tracking, Tracked, trackingOff, readTracking, writeTrackingInfo, writeInvalidation} from "./tracking.vok";
+import {passwordLogin, superuserOf, relationGranted} from "../sql/catalog/acl.vok";
+import {KV_RELATION} from "../core/catalogrecord.vok";
+
+export {stopServer} from "./hop.vok";
+const TICK_MS: i64 = 100;
+const EXPIRE_WORK: i64 = 2000;
+const COMPACT_WORK: i64 = 4194304;
+/** The longest wait of a sync under appendfsync always for the clients the last one answered (releaseSynced). */
+const SYNC_WAIT_MS: i64 = 1;
+/** The most a read takes: all the bytes ahead (the runtime holds 32 MiB at most), so a read takes their buffer itself
+ * (no copy). */
+const READ_BYTES: i64 = 33554432;
+const MAX_ARGS: i64 = 1048576;
+const MAX_REQUEST: i64 = 1073741824;
+/** A SCAN cursor keeps the shard in 6 bits (hop.vok). */
+const MAX_THREADS: i64 = 64;
+/** Messages a shard's inbox holds; a fuller one makes the sender keep its batch for the next pass. */
+const INBOX: i64 = 4096;
+/** The file of a store's directory that keeps how many shards wrote it: keys stay with the shard that logged them. */
+const SHARDS_FILE = "shards";
+
+/** How the server runs. `dir` "" keeps everything in memory. `threads` 0 takes one shard per CPU. `roles` and `access`
+ * are the SQL roles and the ACL of KV_RELATION when the server runs in a VokDB SQL server (empty maps otherwise): AUTH
+ * checks the roles' passwords. `maxmemory` 0 means automatic: on disk, the memory the machine can give; in memory, no
+ * limit. */
+export type Options = {
+    host: string;
+    port: i64;
+    databases: i64;
+    password: string;
+    dir: string;
+    appendfsync: string;
+    threads: i64;
+    maxmemory: i64;
+    policy: string;
+    roles: Task.Cell<Map<string, string>>;
+    access: Task.Cell<Map<string, string>>;
+    /** Whether TERM and INT stop the server (a server of its own; one in a SQL server leaves them to it). */
+    signals: bool;
+    bound: Task.Cell<i64>;
+};
+export function standalone(port: i64): Options {
+    return {
+        host: "127.0.0.1", port: port, databases: 16, password: "", dir: "", appendfsync: "everysec", threads: 0,
+        maxmemory: 0, policy: "noeviction", roles: Task.cell(new Map<string, string>()),
+        access: Task.cell(new Map<string, string>()), signals: true, bound: Task.cell<i64>(0)
+    };
+}
+
+/** A connection, or a proxy: a command another shard's client waits on here (`remote` is that shard). */
+type Client = {
+    stream: Option<Stream>;
+    id: i64;
+    live: bool;
+    buf: bytes;
+    out: bytes;
+    due: bool;
+    /** Under appendfsync always, the write generation its output waits for (Server.unsynced). */
+    syncGen: i64;
+    db: i64;
+    resp: i64;
+    name: bytes;
+    authed: bool;
+    role: string;
+    multi: bool;
+    multiError: bool;
+    dirty: bool;
+    queued: Vec<Vec<bytes>>;
+    watched: Vec<bytes>;
+    watchShards: Vec<i64>;
+    channels: Map<bytes, bool>;
+    patterns: Map<bytes, bool>;
+    shardChannels: Map<bytes, bool>;
+    blocked: bool;
+    blockArgs: Vec<bytes>;
+    blockDb: i64;
+    blockKeys: Vec<bytes>;
+    deadline: i64;
+    created: i64;
+    last: i64;
+    command: string;
+    quit: bool;
+    lib: string;
+    // Answers in the client's order: `seqNext` numbers its commands, `seqOut` is the next to reply; an answer that
+    // came early waits in `parts`. `pending` answers are due from other shards; `hold` stops the client's next
+    // commands until they came (after a blocking command, or one that needs them all).
+    seqNext: i64;
+    seqOut: i64;
+    parts: Map<i64, bytes>;
+    pending: i64;
+    hold: bool;
+    // A command on several shards' keys that waits for data runs again each tick (`polling`) until its deadline.
+    polling: bool;
+    /** CLIENT TRACKING. */
+    tracking: Tracking;
+    remote: i64;
+    remoteId: i64;
+    remoteSeq: i64;
+};
+
+/** A command that runs on several shards: the parts that came, and the client's place for the merged answer. */
+type Fan = {
+    id: i64;
+    seq: i64;
+    code: i64;
+    args: Vec<bytes>;
+    remaining: i64;
+    parts: Vec<bytes>;
+    /** MGET: the places in the reply of each shard's keys. */
+    places: Vec<Vec<i64>>;
+    shard: i64;
+};
+
+type Outgoing = {to: i64; hop: Hop;};
+
+export type Server = {
+    options: Options;
+    me: i64;
+    threads: i64;
+    inboxes: Vec<Task.Channel<Hop>>;
+    lock: Task.Atomic;
+    ks: Keyspace;
+    table: Map<bytes, Spec>;
+    set: Ready;
+    inbox: Stream;
+    clients: Vec<Client>;
+    free: Vec<i64>;
+    byStream: Map<i64, i64>;
+    byId: Map<i64, i64>;
+    nextId: i64;
+    cur: i64;
+    resume: Vec<i64>;
+    due: Vec<i64>;
+    /** Under appendfsync always, the clients whose output waits for the sync of their writes (Client.syncGen). */
+    unsynced: Vec<i64>;
+    blockedOn: Map<bytes, Vec<i64>>;
+    watchers: Map<bytes, Vec<i64>>;
+    channels: Map<bytes, Vec<i64>>;
+    patterns: Map<bytes, Vec<i64>>;
+    shardChannels: Map<bytes, Vec<i64>>;
+    params: Map<string, string>;
+    args: Vec<bytes>;
+    // other shards
+    outbox: Vec<Outgoing>;
+    fans: Vec<Fan>;
+    deferred: Vec<Hop>;
+    waiting: Vec<i64>;
+    /** Clients of other shards watching keys here (by client id), and those whose watched keys changed. */
+    remoteWatchers: Map<bytes, Vec<i64>>;
+    remoteWatched: Map<i64, Vec<bytes>>;
+    remoteDirty: Map<i64, bool>;
+    /** Inside an item of another shard or a cross command: a command runs here only, never on other shards. */
+    local: bool;
+    /** The shards paused for the cross command or script in progress (the lock's holder only). */
+    paused: Vec<i64>;
+    /** Lua scripts: the compiled ones, and the client and mode of the one that runs. */
+    scripts: Scripts;
+    scriptSlot: i64;
+    scriptReadOnly: bool;
+    /** The secondary indexes (RediSearch) of database 0 here. */
+    search: Search;
+    /** The keys tracking clients read here (CLIENT TRACKING), and the client whose command runs (NOLOOP). */
+    tracked: Tracked;
+    writer: i64;
+    // persistence
+    persist: bool;
+    always: bool;
+    syncing: bool;
+    /** Active background sync task (syncAlways / syncLater); joined before syncNow or shutdown closes segment FDs. */
+    syncTask: Option<Task.Task<i64>>;
+    /** Under appendfsync always: the waiting clients that start the next sync (those the last one answered and those it
+     * left waiting), and the round of the 1 ms wait that starts it anyway (SYNC_DUE). */
+    comeback: i64;
+    syncRound: i64;
+    synced: Task.Cell<i64>;
+    lastSync: i64;
+    lastSave: i64;
+    budget: i64;
+    /** The slots of this shard's own MONITOR clients, and the server-wide count of active MONITOR clients across shards. */
+    monitors: Vec<i64>;
+    monitorCount: Task.Atomic;
+    // stats
+    started: i64;
+    commands: i64;
+    /** Calls of each command code so far (INFO commandstats), reset by CONFIG RESETSTAT. */
+    commandCalls: Map<i64, i64>;
+    connections: i64;
+    published: i64;
+    evicted: i64;
+    running: bool;
+};
+
+// ---- start --------------------------------------------------------------------------------------
+
+/** Runs the server until SHUTDOWN, TERM (when it owns the signals) or stopServer; an error names what failed at startup.
+ * `bound` gets the port once the server listens, and -2 once it stopped. */
+export function serve(options: Options): i64 throws string {
+    let o = options;
+    if (o.appendfsync !== "always" && o.appendfsync !== "everysec" && o.appendfsync !== "no") {
+        throw "appendfsync must be always, everysec or no";
+    }
+    if (o.databases < 1 || o.databases > 256) { throw "databases must be 1 to 256"; }
+    if (o.threads < 0 || o.threads > MAX_THREADS) { throw `threads must be 0 (one per CPU) to ${MAX_THREADS}`; }
+    if (o.threads === 0) { o.threads = Task.cores(); if (o.threads > MAX_THREADS) { o.threads = MAX_THREADS; } }
+    if (o.dir !== "") { o.threads = shardsOf(o.dir, o.threads); }
+    // The first shard's listener: a port 0 becomes the one port every shard listens on.
+    let first: Listener | undefined = undefined;
+    if (o.threads > 1) { first = sys.listenShared(o.host, o.port); } else { first = sys.listen(o.host, o.port); }
+    o.port = first!.port();
+    let made: Vec<Task.Channel<Hop>> = [];
+    for (const i of range(0, o.threads)) { made.push(Task.crossing<Hop>(INBOX)); }
+    // Constants: a thread body may not capture a let (it would share it).
+    const inboxes = made;
+    const opts = o;
+    const lock = Task.atomic(0);
+    const monitorCount = Task.atomic(0);
+    const readyCh = Task.crossing<string>(o.threads);
+    publishShards(inboxes);
+    // The shards past the first run on threads of their own; each listens itself (a handle does not cross threads).
+    let others: Vec<Task.Thread<i64>> = [];
+    for (const i of range(1, o.threads)) {
+        const shard = i;
+        others.push(Task.thread((): i64 => {
+            try {
+                const code = shardLoop(opts, shard, inboxes, lock, monitorCount, undefined, readyCh);
+                return code;
+            } catch (message) {
+                Task.trySend(readyCh, `shard ${shard}: ${message}`);
+                sys.fail(`vokdb kv: shard ${shard}: ${message}`);
+                return 1;
+            }
+        }));
+    }
+    const stopTicker = Task.cell<bool>(false);
+    const ticker = Task.thread((): i64 => {
+        while (!stopTicker.load()) {
+            const v = stopTicker.version();
+            if (stopTicker.load()) { break; }
+            stopTicker.wait(v, TICK_MS);
+            if (stopTicker.load()) { break; }
+            for (const box of inboxes) { Task.trySend(box, hop(TICK, -1, [])); }
+        }
+        return 0;
+    });
+    let signalTask: Option<Task.Task<i64>> = undefined;
+    if (o.signals) {
+        signalTask = Task.spawn((): i64 => {
+            try {
+                using signals = sys.signals([TERM, INT]);
+                try { signals.next(); } catch {}
+                stopServer();
+            } catch { /* no signal wait on this host: this task ends, the server runs on */ }
+            return 0;
+        });
+    }
+    let code: i64 = 0;
+    let failed: Option<string> = undefined;
+    try {
+        const c = shardLoop(o, 0, inboxes, lock, monitorCount, first, readyCh);
+        code = c;
+    } catch (message) {
+        failed = message;
+        for (const box of inboxes) { Task.trySend(box, hop(STOP, -1, [])); }
+    } finally {
+        stopTicker.store(true);
+        try { ticker.join(); } catch {}
+        if (signalTask !== undefined) {
+            Task.cancel(signalTask!);
+            Task.ended(signalTask!);
+        }
+        for (const t of others) { try { t.join(); } catch {} }
+    }
+    if (failed !== undefined) {
+        o.bound.store(-1);
+        throw failed!;
+    }
+    o.bound.store(-2);
+    return code;
+}
+/** The shard count of a store: the one its directory was made with, else THREADS (written down). */
+function shardsOf(dir: string, threads: i64): i64 {
+    try { sys.makeDirectories(dir); } catch { return threads; }
+    try {
+        const text = sys.readFile(`${dir}/${SHARDS_FILE}`);
+        let end = text.length; while (end > 0 && text[end - 1] === 10u) { end -= 1; }
+        const n = intOf(text.slice(0, end)) ?? 0;
+        if (n > 0 && n <= MAX_THREADS) { return n; }
+    } catch { /* no count kept yet: this start's count is kept, below */ }
+    try { sys.replaceFile(`${dir}/${SHARDS_FILE}`, utf8(`${threads}\n`)); } catch {}
+    return threads;
+}
+/** A memory size as Redis reads one: a count of bytes, or one with kb, mb, gb (powers of 1024) or k, m, g (of 1000).
+ * None for a text that is no such size or whose bytes pass an i64. One reader for the command line and CONFIG SET. */
+export function memorySize(v: string): Option<i64> {
+    const t = v.toLowerCase();
+    let unit: i64 = 1; let digits = t;
+    for (
+        const [suffix, size] of [
+            ["kb", 1024], ["mb", 1048576], ["gb", 1073741824], ["k", 1000], ["m", 1000000], ["g", 1000000000]
+        ]
+    ) {
+        if (t.endsWith(suffix)) { unit = size; digits = t.slice(0, t.length - suffix.length); break; }
+    }
+    const n = intOf(utf8(digits)) ?? -1;
+    if (n < 0 || n > 9223372036854775807 / unit) { return undefined; }
+    return n * unit;
+}
+/** The memory a shard's log may keep resident: its share of maxmemory, or (on disk, automatic) of three quarters of
+ * what the machine can give; no limit in memory. */
+function memoryBudget(o: Options): i64 {
+    if (o.maxmemory > 0) { return o.maxmemory / o.threads; }
+    if (o.dir === "") { return 0; }
+    let limit = sys.memoryInfo().total;
+    const cap = Memory.limitBytes();
+    if (cap > 0 && cap < limit) { limit = cap; }
+    return limit / 4 * 3 / o.threads;
+}
+/** The log bytes the shard keeps resident: its budget on disk (-1: no limit). Recovery keeps to it, and read-hot
+ * segments come back within it (Store.heat). */
+function logBudget(s: Server): i64 { return s.persist && s.budget > 0 ? s.budget : -1; }
+
+function shardLoop(
+    o: Options,
+    me: i64,
+    inboxes: Vec<Task.Channel<Hop>>,
+    lock: Task.Atomic,
+    monitorCount: Task.Atomic,
+    given: Option<Listener>,
+    readyCh: Task.Channel<string>
+): i64 throws string {
+    let listener = given;
+    if (listener === undefined) {
+        listener = sys.listenShared(o.host, o.port);
+    }
+    let rs: Ready | undefined = undefined;
+    try { rs = ready(0); } catch (e) { listener!.dispose(); throw `ready: ${e.message()}`; }
+    const set = rs!;
+    let inboxOpt: Option<Stream> = undefined;
+    try {
+        // A listener or an inbox that the set does not take is a shard that never answers: it ends, as its wait does.
+        try { set.accept(listener!); } catch (e) { throw `accept: ${e.message()}`; }
+        const inbox = set.channel(inboxes[me]);
+        inboxOpt = inbox;
+        try { set.watch(inbox); } catch (e) { throw `watch: ${e.message()}`; }
+        const now = sys.time();
+        let s: Server = {
+            options: o, me: me, threads: o.threads, inboxes: inboxes, lock: lock,
+            ks: new Keyspace(o.databases, sys.entropy(), SEGMENT_BYTES), table: commandTable(), set: set, inbox: inbox,
+            clients: [], free: [], byStream: new Map<i64, i64>(), byId: new Map<i64, i64>(), nextId: 1, cur: -1, resume: [],
+            due: [], unsynced: [], blockedOn: new Map<bytes, Vec<i64>>(), watchers: new Map<bytes, Vec<i64>>(),
+            channels: new Map<bytes, Vec<i64>>(), patterns: new Map<bytes, Vec<i64>>(),
+            shardChannels: new Map<bytes, Vec<i64>>(), params: new Map<string, string>(), args: [], outbox: [], fans: [],
+            deferred: [],
+            waiting: [],
+            remoteWatchers: new Map<bytes, Vec<i64>>(),
+            remoteWatched: new Map<i64, Vec<bytes>>(),
+            remoteDirty: new Map<i64, bool>(),
+            local: false,
+            paused: [],
+            scripts: new Scripts(),
+            scriptSlot: -1,
+            scriptReadOnly: false,
+            search: new Search(),
+            tracked: new Tracked(),
+            writer: -1,
+            persist: o.dir !== "",
+            always: o.appendfsync === "always",
+            syncing: false,
+            syncTask: undefined,
+            comeback: 0,
+            syncRound: 0,
+            synced: Task.cell<i64>(0),
+            lastSync: now,
+            lastSave: now / 1000,
+            budget: memoryBudget(o),
+            monitors: [], monitorCount: monitorCount,
+            started: now, commands: 0, commandCalls: new Map(), connections: 0, published: 0, evicted: 0, running: true
+        };
+        try {
+            defaults(s);
+            s.ks.shards = s.threads;
+            s.ks.now = now;
+            if (s.persist) {
+                const path = `${o.dir}/shard-${me}`;
+                try { sys.makeDirectories(path); } catch (e) { throw `dir: ${e.message()}`; }
+                let dir: Dir | undefined = undefined;
+                try { dir = sys.directory(path); } catch (e) { throw `dir: ${e.message()}`; }
+                s.ks.store.budget = logBudget(s);
+                try { s.ks.recover(dir!); } catch (e) { dir!.dispose(); throw `recovery of ${path}: ${e.message()}`; }
+            }
+            restoreIndexes(s);
+            restoreFunctions(s);
+            if (me > 0) {
+                Task.send(readyCh, "");
+            } else {
+                // Publish bound only after every shard has bound its listener and finished recovery.
+                let bootErr = "";
+                for (const i of range(1, o.threads)) {
+                    const status = Task.receive(readyCh) ?? "sibling shard exited before ready";
+                    if (status !== "" && bootErr === "") { bootErr = status; }
+                }
+                if (bootErr !== "") { throw bootErr; }
+                o.bound.store(o.port);
+            }
+            while (s.running) {
+                let st: Stream | undefined = undefined;
+                try { st = s.set.wait(); } catch (e) { throw `wait: ${e.message()}`; }
+                s.ks.now = sys.time();
+                if (st!.handle() === s.inbox.handle()) {
+                    drainInbox(s);
+                    try { s.set.watch(s.inbox); } catch (e) { throw `watch: ${e.message()}`; }
+                }
+                else { serveStream(s, st!); }
+                runResumed(s);
+                if (!s.set.queued()) { endPass(s); }
+            }
+            endPass(s);
+            if (s.persist) { syncNow(s); }
+            return 0;
+        } finally {
+            awaitSync(s);
+            for (const slot of range(0, s.clients.length)) {
+                if (s.clients[slot].live) { disconnect(s, slot); }
+            }
+            s.ks.store.closeFiles();
+        }
+    } finally {
+        if (inboxOpt !== undefined) { inboxOpt!.dispose(); }
+        listener!.dispose();
+        set.dispose();
+    }
+}
+
+function defaults(s: mut Server): void {
+    const o = s.options;
+    let p = new Map<string, string>();
+    p.set("port", `${o.port}`);
+    p.set("bind", o.host);
+    p.set("databases", `${o.databases}`);
+    p.set("requirepass", o.password);
+    p.set("dir", o.dir); p.set("appendonly", s.persist ? "yes" : "no"); p.set("appendfsync", o.appendfsync);
+    p.set("save", ""); p.set("dbfilename", ""); p.set("appendfilename", ""); p.set("io-threads", `${o.threads}`);
+    p.set("maxmemory", `${o.maxmemory}`); p.set("maxmemory-policy", o.policy); p.set("timeout", "0"); p.set("hz", "10");
+    p.set("maxclients", "10000"); p.set("proto-max-bulk-len", "536870912"); p.set("tcp-keepalive", "300");
+    p.set("cluster-enabled", "no"); p.set("notify-keyspace-events", ""); p.set("slowlog-log-slower-than", "10000");
+    p.set("slowlog-max-len", "128"); p.set("lua-time-limit", "5000"); p.set("busy-reply-threshold", "5000");
+    p.set("list-max-listpack-size", "-2");
+    p.set("hash-max-listpack-entries", "128");
+    p.set("set-max-intset-entries", "512");
+    p.set("zset-max-listpack-entries", "128"); p.set("stream-node-max-entries", "100");
+    p.set("auto-aof-rewrite-percentage", "100"); p.set("auto-aof-rewrite-min-size", "67108864");
+    p.set("protected-mode", "no"); p.set("daemonize", "no");
+    s.params = p;
+}
+
+// ---- passes -------------------------------------------------------------------------------------
+
+/** The log write of what ran so far (nothing without a log). A failed one stops the server: it could not keep what it
+ * would answer, and a SAVE or a WAITAOF would say that it did. */
+function logged(s: mut Server): void {
+    if (!s.ks.store.write()) { sys.fail("vokdb kv: the log write failed; stopping"); }
+}
+/** Ends a pass: the log write, then the replies the pass held and the batches for the other shards, then the
+ * connections go back to the set. Under appendfsync always a reply waits for a sync that covers the writes before it
+ * (unsynced, releaseSynced); the sync runs on a task (syncAlways), so the loop goes on taking commands meanwhile. */
+function endPass(s: mut Server): void {
+    logged(s);
+    const waiting = s.always && s.ks.store.dirty();
+    for (const slot of s.due) {
+        if (!s.clients[slot].due) { continue; }
+        s.clients[slot].due = false;
+        if (waiting) {
+            s.clients[slot].syncGen = s.ks.store.writeGen;
+            if (!s.unsynced.includes(slot)) { s.unsynced.push(slot); }
+            continue;
+        }
+        release(s, slot);
+    }
+    s.due.length = 0;
+    if (waiting) { startSync(s); }
+    sendOutbox(s);
+}
+/** Sends the client's output and gives its connection back to the set. */
+function release(s: mut Server, slot: i64): void { flushClient(s, slot); rewatch(s, slot); }
+/** Gives the client's connection back to the set. One that the set does not take is closed: it waited forever. */
+function rewatch(s: mut Server, slot: i64): void {
+    if (!s.clients[slot].live || s.clients[slot].stream === undefined) { return; }
+    try { s.set.watch(s.clients[slot].stream!); } catch { disconnect(s, slot); }
+}
+/** The log write of what ran so far, synced now under appendfsync always: a paused shard's answer to the cross command
+ * that holds it (paused) is in its log before the holder answers its client. */
+function durable(s: mut Server): void {
+    logged(s);
+    if (s.always && s.ks.store.dirty()) { syncNow(s); }
+}
+/** Syncs the files written so far on a task of its own; SYNCED comes back to this shard with the generation it covered. */
+function syncAlways(s: mut Server): void {
+    s.syncing = true;
+    const gen = s.ks.store.writeGen;
+    const files = s.ks.store.toSync();
+    const inbox = s.inboxes[s.me]; const me = s.me;
+    s.syncTask = Task.spawn((): i64 => {
+        const covered = files.run() ? gen : -1;
+        let it = item(0, covered, 0, 0, []);
+        Task.send(inbox, hop(SYNCED, me, [it]));
+        return 0;
+    });
+}
+/** The sync of syncAlways covered GEN (-1: it failed, and the server stops). */
+function syncedAlways(s: mut Server, gen: i64): void {
+    if (gen < 0) { sys.exit(1); }
+    s.syncing = false;
+    s.syncTask = undefined;
+    s.ks.store.synced(gen);
+    s.lastSync = s.ks.now;
+    releaseSynced(s);
+}
+/** Joins any in-flight background sync task before closing or flushing segment FDs synchronously. */
+function awaitSync(s: mut Server): void {
+    const task = s.syncTask;
+    if (task !== undefined) {
+        Task.ended(task);
+        s.syncTask = undefined;
+    }
+    s.syncing = false;
+    const gen = s.synced.load();
+    if (gen > 0) {
+        s.ks.store.synced(gen);
+        s.synced.store(0);
+    } else if (gen < 0) {
+        s.synced.store(0);
+    }
+}
+/** The clients whose writes a finished sync covers (any sync: syncAlways, the everysec one, SAVE's) get their output.
+ * Those clients mostly write again within a round trip, so the next sync waits for them, or 1 ms: one that started at
+ * once left them to the sync after it, and the clients took turns in two groups, each reply two syncs late (2,850 SET/s
+ * at 50 clients against Redis's 4,600, backup, 2026-11-02). */
+function releaseSynced(s: mut Server): void {
+    if (s.unsynced.length === 0) { return; }
+    let still: Vec<i64> = []; let released: i64 = 0;
+    for (const slot of s.unsynced) {
+        if (s.clients[slot].syncGen > s.ks.store.syncedGen) { still.push(slot); continue; }
+        release(s, slot); released += 1;
+    }
+    s.unsynced = still;
+    if (released > 0 && !s.syncing) {
+        s.comeback = still.length + released;
+        s.syncRound += 1;
+        const inbox = s.inboxes[s.me]; const me = s.me; const round = s.syncRound;
+        Task.spawn((): i64 => {
+            Task.sleep(SYNC_WAIT_MS);
+            Task.send(inbox, hop(SYNC_DUE, me, [item(0, round, 0, 0, [])]));
+            return 0;
+        });
+    }
+    startSync(s);
+    sendOutbox(s);
+}
+/** Starts the sync of the waiting clients' writes once those it waits for (comeback) wait, unless one runs. */
+function startSync(s: mut Server): void {
+    if (s.syncing || s.unsynced.length === 0 || s.unsynced.length < s.comeback) { return; }
+    s.comeback = 0; s.syncRound += 1;
+    syncAlways(s);
+}
+/** Sends the pass's batches; one an inbox cannot take now waits for the next pass. */
+function sendOutbox(s: mut Server): void {
+    if (s.outbox.length === 0) { return; }
+    let kept: Vec<Outgoing> = [];
+    for (const o of s.outbox) { if (!Task.trySend(s.inboxes[o.to], o.hop)) { kept.push(o); } }
+    s.outbox = kept;
+}
+/** Adds an item to this pass's batch of KIND for shard TO. */
+function post(s: mut Server, to: i64, kind: i64, it: Item): void {
+    for (const i of range(0, s.outbox.length)) {
+        if (s.outbox[i].to === to && s.outbox[i].hop.kind === kind) { s.outbox[i].hop.items.push(it); return; }
+    }
+    s.outbox.push({to: to, hop: hop(kind, s.me, [it])});
+}
+/** Writes the client's held output; a proxy's goes back to its shard as the answer. */
+function flushClient(s: mut Server, slot: i64): void {
+    if (s.clients[slot].remote >= 0) {
+        if (s.clients[slot].live && !s.clients[slot].blocked) {
+            let it = item(s.clients[slot].remoteId, s.clients[slot].remoteSeq, 0, 0, []);
+            it.answer = s.clients[slot].out;
+            post(s, s.clients[slot].remote, ANSWER, it);
+            dropClient(s, slot);
+        }
+        return;
+    }
+    if (s.clients[slot].out.length > 0 && s.clients[slot].live) {
+        // Queued, not waited for: a wait for one slow reader stopped every client of the shard.
+        try { s.clients[slot].stream!.writeQueued(s.clients[slot].out); } catch { disconnect(s, slot); return; }
+    }
+    s.clients[slot].out.length = 0;
+    if (s.clients[slot].quit && s.clients[slot].pending === 0) { disconnect(s, slot); }
+}
+/** Syncs every file written since the last sync, now (appendfsync always, SAVE, SHUTDOWN). */
+function syncNow(s: mut Server): void {
+    awaitSync(s);
+    try { s.ks.store.flush(); } catch (e) {
+        sys.fail(`vokdb kv: a log sync failed: ${e.message()}`);
+    }
+    s.lastSync = s.ks.now;
+    releaseSynced(s);
+}
+/** Starts a sync of the written files on a task of its own (appendfsync everysec): the loop goes on, and a later tick
+ * takes the generation it covered. */
+function syncLater(s: mut Server): void {
+    s.syncing = true;
+    const gen = s.ks.store.writeGen;
+    const files = s.ks.store.toSync();
+    const done = s.synced;
+    s.syncTask = Task.spawn((): i64 => {
+        // A failed sync says so (-1): the tick tries again, where a silent end left `syncing` set and no sync ever ran again.
+        if (!files.run()) { done.store(-1); return 1; }
+        done.store(gen);
+        return 0;
+    });
+}
+/** The tick: expiry, compaction, blocking timeouts, the everysec sync, memory, and the clients that wait for the cross
+ * lock or poll. */
+function cron(s: mut Server): void {
+    if (s.syncing) {
+        const gen = s.synced.load();
+        if (gen < 0) {
+            // The sync failed (Syncs.run reported it): the next one starts a second from now and covers these writes too.
+            s.syncing = false;
+            s.syncTask = undefined;
+            s.synced.store(0);
+            s.lastSync = s.ks.now;
+        } else if (gen > 0) {
+            s.ks.store.synced(gen);
+            s.syncing = false;
+            s.syncTask = undefined;
+            s.synced.store(0);
+            s.lastSync = s.ks.now;
+            releaseSynced(s);
+        }
+    }
+    track(s);
+    s.ks.expireSome(EXPIRE_WORK);
+    noteTouched(s);
+    let rounds: i64 = 0;
+    while (rounds < 4 && s.ks.compactable()) { s.ks.compact(COMPACT_WORK); rounds += 1; }
+    s.ks.entries.length = 0;
+    if (s.persist) {
+        if (s.budget > 0 && s.ks.store.residentBytes > s.budget) {
+            s.ks.store.evict(s.budget);
+        }
+        if (
+            !s.always
+                && !s.syncing
+                && s.options.appendfsync === "everysec"
+                && s.ks.store.dirty()
+                && s.ks.now - s.lastSync >= 1000
+        ) {
+            logged(s);
+            syncLater(s);
+        }
+    } else if (s.budget > 0 && s.options.policy !== "noeviction") {
+        evictKeys(s);
+    }
+    timeouts(s);
+    retryWaiting(s);
+}
+/** Deletes keys until the shard is within its budget: a random key (allkeys-*), or one with an expiry (volatile-*). */
+function evictKeys(s: mut Server): void {
+    const volatileOnly = s.options.policy.startsWith("volatile");
+    let guard: i64 = 0;
+    while (usedMemory(s) > s.budget && guard < 10000) {
+        guard += 1;
+        let victim: Option<bytes> = undefined; let victimDb: i64 = 0;
+        for (const db of range(0, s.options.databases)) {
+            if (s.ks.size(db) === 0) { continue; }
+            const k = s.ks.randomKey(db);
+            if (k !== undefined) {
+                const slot = s.ks.find(db, k);
+                if (slot >= 0 && (!volatileOnly || s.ks.entries[slot].expires !== 0)) { victim = k; victimDb = db; }
+                s.ks.entries.length = 0;
+                if (victim !== undefined) { break; }
+            }
+        }
+        if (victim === undefined) { return; }
+        s.ks.delete(victimDb, victim);
+        s.ks.next();
+        s.evicted += 1;
+    }
+    noteTouched(s);
+}
+function usedMemory(s: Server): i64 { return s.ks.store.residentBytes + s.ks.store.indexBytes(); }
+/** Whether writes must note their keys: a client watches keys or waits on them here. */
+function track(s: mut Server): void {
+    s.ks.tracking = s.watchers.size() > 0 || s.blockedOn.size() > 0 || s.remoteWatchers.size() > 0
+        || s.search.size() > 0 || s.tracked.active();
+}
+
+// ---- connections --------------------------------------------------------------------------------
+
+function newClient(s: mut Server, st: Option<Stream>): i64 {
+    const c: Client = {
+        stream: st, id: s.nextId * MAX_THREADS + s.me, live: true, buf: b"", out: b"", due: false, db: 0, resp: 2,
+        name: b"", authed: s.options.password === "", role: "", multi: false, syncGen: 0,
+        multiError: false, dirty: false, queued: [], watched: [], watchShards: [], channels: new Map<bytes, bool>(),
+        patterns: new Map<bytes, bool>(), shardChannels: new Map<bytes, bool>(), blocked: false, blockArgs: [],
+        blockDb: 0, blockKeys: [], deadline: 0, created: s.ks.now, last: s.ks.now, command: "NULL", quit: false,
+        lib: "", seqNext: 0, seqOut: 0, parts: new Map<i64, bytes>(), pending: 0, hold: false, polling: false,
+        remote: -1, remoteId: 0, remoteSeq: 0, tracking: trackingOff()
+    };
+    s.nextId += 1;
+    let slot: i64 = 0;
+    if (s.free.length > 0) {
+        slot = s.free.pop()!;
+        s.clients[slot] = c;
+    } else {
+        slot = s.clients.length;
+        s.clients.push(c);
+    }
+    if (st !== undefined) { s.byStream.set(st.handle(), slot); s.connections += 1; }
+    s.byId.set(c.id, slot);
+    return slot;
+}
+function serveStream(s: mut Server, st: Stream): void {
+    let slot = s.byStream.get(st.handle()) ?? -1;
+    if (slot < 0) {
+        const limit = parseI64(s.params.get("maxclients") ?? "10000").valueOr(10000);
+        if (limit > 0 && s.byStream.size() >= limit) {
+            try { st.write(b"-ERR max number of clients reached\r\n"); } catch {}
+            st.dispose();
+            return;
+        }
+        slot = newClient(s, st);
+    }
+    let d = b"";
+    try { d = st.read(READ_BYTES); } catch { disconnect(s, slot); return; }
+    if (d.length === 0) { disconnect(s, slot); return; }
+    if (s.clients[slot].buf.length === 0) { s.clients[slot].buf = d; } else { s.clients[slot].buf += d; }
+    if (waits(s, slot)) {
+        // A waiting client's next commands stay in its buffer; a huge backlog is cut off as Redis does.
+        if (s.clients[slot].buf.length > MAX_REQUEST) { disconnect(s, slot); return; }
+        rewatch(s, slot);
+        return;
+    }
+    run(s, slot);
+    held(s, slot);
+}
+function waits(s: Server, slot: i64): bool {
+    return s.clients[slot].blocked || s.clients[slot].hold || s.clients[slot].polling;
+}
+/** After a client's commands ran: its output waits for the pass's log write when the shard persists (and a proxy's
+ * answer for the pass's batch), else it goes now. */
+function held(s: mut Server, slot: i64): void {
+    if (!s.clients[slot].live) { return; }
+    if (s.persist || s.clients[slot].remote >= 0) {
+        if (!s.clients[slot].due) { s.clients[slot].due = true; s.due.push(slot); }
+        return;
+    }
+    release(s, slot);
+}
+/** Status of one of a client's commands (command): its reply is written; it went to other shards; it waits for data;
+ * it waits in the buffer. */
+const REPLIED: i64 = 0;
+const SENT: i64 = 1;
+const PARKED: i64 = 2;
+const LATER: i64 = 3;
+/** Runs the client's buffered commands until one waits or the buffer ends. */
+function run(s: mut Server, slot: i64): void {
+    let buf = s.clients[slot].buf;
+    s.clients[slot].buf = b"";
+    let at: i64 = 0;
+    const outer = s.cur;
+    s.cur = slot;
+    let out = s.clients[slot].out; s.clients[slot].out = b"";
+    let unfinished = false;
+    while (at < buf.length && s.clients[slot].live && !s.clients[slot].quit && !waits(s, slot)) {
+        const p = parse(buf, at, MAX_ARGS, MAX_REQUEST, s.args);
+        if (p.end === -1) { unfinished = true; break; }
+        if (p.end === -2) {
+            if (s.clients[slot].pending > 0) { break; }
+            error(out, `ERR ${p.error}`); s.clients[slot].quit = true; at = buf.length; break;
+        }
+        if (s.args.length === 0) { at = p.end; continue; }
+        const args = s.args;
+        const seq = s.clients[slot].seqNext;
+        let status = REPLIED;
+        if (s.clients[slot].seqOut === seq) {
+            status = command(s, slot, args, out, seq);
+            if (status === REPLIED) { s.clients[slot].seqOut += 1; }
+        } else {
+            let part = b"";
+            status = command(s, slot, args, part, seq);
+            if (status === REPLIED) { s.clients[slot].parts.set(seq, part); }
+        }
+        if (status === LATER) { break; }
+        at = p.end;
+        s.clients[slot].seqNext += 1;
+    }
+    s.cur = outer;
+    if (at < buf.length) {
+        const rest = buf.slice(at, buf.length);
+        // An unfinished command goes back to the connection: the next read returns it and the bytes after it as one
+        // buffer, the runtime's own (no copy); kept here, every later read was copied after it. The read buffer is let
+        // go first, so the connection puts the bytes back into it (its spare), not into fresh pages.
+        buf = b"";
+        let back = unfinished && s.clients[slot].buf.length === 0 && s.clients[slot].stream !== undefined;
+        if (back) { try { s.clients[slot].stream!.unread(rest); } catch { back = false; } }
+        if (!back) { s.clients[slot].buf = s.clients[slot].buf.length === 0 ? rest : rest + s.clients[slot].buf; }
+    }
+    if (s.clients[slot].out.length > 0) { out += s.clients[slot].out; }
+    s.clients[slot].out = out;
+}
+/** The answer of the client's command SEQ: in order, or kept until the earlier ones came. */
+function answer(s: mut Server, slot: i64, seq: i64, reply: bytes): void {
+    if (seq !== s.clients[slot].seqOut) { s.clients[slot].parts.set(seq, reply); return; }
+    s.clients[slot].out += reply;
+    s.clients[slot].seqOut += 1;
+    while (s.clients[slot].parts.size() > 0) {
+        const next = s.clients[slot].parts.get(s.clients[slot].seqOut);
+        if (next === undefined) { break; }
+        s.clients[slot].out += next;
+        s.clients[slot].parts.delete(s.clients[slot].seqOut);
+        s.clients[slot].seqOut += 1;
+    }
+}
+/** An answer from another shard for the client with ID: in its place, then its waiting commands go on. */
+function answered(s: mut Server, id: i64, seq: i64, reply: bytes): void {
+    const slot = s.byId.get(id) ?? -1;
+    if (slot < 0 || !s.clients[slot].live || s.clients[slot].remote >= 0) { return; }
+    s.clients[slot].pending -= 1;
+    answer(s, slot, seq, reply);
+    goOn(s, slot);
+}
+/** A client whose answers all came runs the commands it buffered meanwhile. */
+function goOn(s: mut Server, slot: i64): void {
+    if (s.clients[slot].pending === 0) { s.clients[slot].hold = false; }
+    if (!waits(s, slot) && s.clients[slot].buf.length > 0) { run(s, slot); }
+    held(s, slot);
+}
+function dropClient(s: mut Server, slot: i64): void {
+    s.byId.delete(s.clients[slot].id);
+    s.clients[slot].live = false;
+    s.clients[slot].due = false;
+    s.clients[slot].buf = b""; s.clients[slot].out = b""; s.clients[slot].queued = [];
+    s.clients[slot].parts = new Map<i64, bytes>();
+    s.clients[slot].channels = new Map<bytes, bool>(); s.clients[slot].patterns = new Map<bytes, bool>();
+    s.clients[slot].shardChannels = new Map<bytes, bool>();
+    s.free.push(slot);
+}
+function disconnect(s: mut Server, slot: i64): void {
+    if (!s.clients[slot].live) { return; }
+    unblock(s, slot);
+    unwatchAll(s, slot);
+    for (const ch of s.clients[slot].channels.keys()) { unsubscribeFrom(s.channels, ch, slot); }
+    for (const ch of s.clients[slot].patterns.keys()) { unsubscribeFrom(s.patterns, ch, slot); }
+    for (const ch of s.clients[slot].shardChannels.keys()) { unsubscribeFrom(s.shardChannels, ch, slot); }
+    if (s.monitors.includes(slot)) {
+        let kept: Vec<i64> = []; for (const m of s.monitors) { if (m !== slot) { kept.push(m); } } s.monitors = kept;
+        s.monitorCount.fetchAdd(-1);
+    }
+    if (s.clients[slot].tracking.on) {
+        if (s.clients[slot].tracking.bcast) { broadcastAll(s, s.clients[slot].id, [], false); }
+        s.tracked.forget(s.clients[slot].id);
+        s.clients[slot].tracking = trackingOff();
+        track(s);
+    }
+    if (s.unsynced.includes(slot)) {
+        let kept: Vec<i64> = []; for (const u of s.unsynced) { if (u !== slot) { kept.push(u); } } s.unsynced = kept;
+    }
+    if (s.waiting.includes(slot)) {
+        let kept: Vec<i64> = []; for (const w of s.waiting) { if (w !== slot) { kept.push(w); } } s.waiting = kept;
+    }
+    // Commands of this client that other shards hold blocked would take data for no one.
+    if (s.clients[slot].pending > 0) {
+        for (const t of range(0, s.threads)) {
+            if (t !== s.me) { post(s, t, CANCEL, item(s.clients[slot].id, 0, 0, 0, [])); }
+        }
+    }
+    if (s.clients[slot].stream !== undefined) {
+        s.byStream.delete(s.clients[slot].stream!.handle());
+        s.clients[slot].stream!.dispose();
+        s.clients[slot].stream = undefined;
+    }
+    dropClient(s, slot);
+}
+/** Bytes for another client: appended to the current reply when it is the client being served (so they keep their order
+ * with its replies), else to its output, which the pass writes. */
+function deliver(s: mut Server, slot: i64, msg: bytes, out: mut bytes): void {
+    if (slot === s.cur) { out += msg; return; }
+    if (!s.clients[slot].live) { return; }
+    s.clients[slot].out += msg;
+    if (!s.clients[slot].due) { s.clients[slot].due = true; s.due.push(slot); }
+}
+
+// ---- dispatch -----------------------------------------------------------------------------------
+
+function argsPreview(a: Vec<bytes>): string {
+    let t = "";
+    for (const i of range(1, a.length)) { if (i > 4) { break; } t = `${t}'${textOf(a[i])}' `; }
+    return t;
+}
+function hasFlag(spec: Spec, f: string): bool { return spec.flags.includes(f); }
+function subscriptions(s: Server, slot: i64): i64 {
+    return s.clients[slot].channels.size() + s.clients[slot].patterns.size() + s.clients[slot].shardChannels.size();
+}
+/** Whether every shard has a part in the command: keyless data commands, and the server commands that read or change
+ * the whole server. */
+function everywhere(code: i64, a: Vec<bytes>): bool {
+    if (
+        code === KEYS
+            || code === RANDOMKEY
+            || code === DBSIZE
+            || code === FLUSHDB
+            || code === FLUSHALL
+            || code === SWAPDB
+    ) {
+        return true;
+    }
+    if (code === PUBLISH || code === SPUBLISH || code === PUBSUB || code === INFO || code === SAVE || code === BGSAVE) {
+        return true;
+    }
+    if (code === BGREWRITEAOF || code === WAITAOF || code === SHUTDOWN) { return true; }
+    if (code === CLIENT) { return isWord(a[1], "list") || isWord(a[1], "kill") || isWord(a[1], "unblock"); }
+    if (code === SCRIPT) { return isWord(a[1], "load") || isWord(a[1], "flush"); }
+    if (code === FUNCTION) {
+        return isWord(a[1], "load") || isWord(a[1], "delete") || isWord(a[1], "flush") || isWord(a[1], "restore");
+    }
+    if (code >= FT_CREATE && code <= FT_SYNDUMP) { return searchEverywhere(code, a); }
+    if (code === CONFIG) { return isWord(a[1], "set") || isWord(a[1], "resetstat"); }
+    if (code === DEBUG) { return isWord(a[1], "reload"); }
+    return false;
+}
+/** A command of the client: checks, then a transaction's queue, a server command, a data command here, or one for
+ * other shards. */
+function command(s: mut Server, slot: i64, a: Vec<bytes>, out: mut bytes, seq: i64): i64 {
+    const found = specOf(s.table, a[0]);
+    if (found === undefined) {
+        if (s.clients[slot].multi) { s.clients[slot].multiError = true; }
+        error(out, `ERR unknown command '${textOf(a[0])}', with args beginning with: ${argsPreview(a)}`);
+        return REPLIED;
+    }
+    const spec = found;
+    const code = spec.code;
+    if ((spec.arity > 0 && a.length !== spec.arity) || (spec.arity < 0 && a.length < -spec.arity)) {
+        if (s.clients[slot].multi) { s.clients[slot].multiError = true; }
+        error(out, `ERR wrong number of arguments for '${spec.name}' command`);
+        return REPLIED;
+    }
+    if (!s.clients[slot].authed && !hasFlag(spec, "no_auth")) {
+        if (s.clients[slot].multi) { s.clients[slot].multiError = true; }
+        error(out, "NOAUTH Authentication required.");
+        return REPLIED;
+    }
+    if (s.clients[slot].role !== "") {
+        const refused = refusal(s.options.roles, s.options.access, s.clients[slot].role, spec.name, needs(spec));
+        if (refused !== "") {
+            if (s.clients[slot].multi) { s.clients[slot].multiError = true; }
+            error(out, refused);
+            return REPLIED;
+        }
+    }
+    if (s.clients[slot].resp === 2 && subscriptions(s, slot) > 0) {
+        if (
+            !(
+                code === SUBSCRIBE
+                    || code === UNSUBSCRIBE
+                    || code === PSUBSCRIBE
+                    || code === PUNSUBSCRIBE
+                    || code === SSUBSCRIBE
+                    || code === SUNSUBSCRIBE
+                    || code === PING
+                    || code === QUIT
+                    || code === RESET
+            )
+        ) {
+            error(
+                out,
+                `ERR Can't execute '${spec.name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context`
+            );
+            return REPLIED;
+        }
+    }
+    if (
+        s.clients[slot].multi
+            && !(
+                code === EXEC || code === DISCARD || code === MULTI || code === WATCH || code === QUIT || code === RESET
+            )
+    ) {
+        s.clients[slot].queued.push(a);
+        simple(out, "QUEUED");
+        return REPLIED;
+    }
+    s.commands += 1;
+    s.commandCalls.set(code, (s.commandCalls.get(code) ?? 0) + 1);
+    if (code !== MONITOR) { broadcastMonitor(s, slot, code, a); }
+    s.clients[slot].last = s.ks.now;
+    s.clients[slot].command = spec.name;
+    if (
+        code === EVAL
+            || code === EVALSHA
+            || code === EVAL_RO
+            || code === EVALSHA_RO
+            || code === FCALL
+            || code === FCALL_RO
+    ) {
+        if (s.threads > 1 && s.clients[slot].pending > 0) { return LATER; }
+        return evalCommand(s, slot, spec, a, out);
+    }
+    if (s.clients[slot].tracking.on && code !== CLIENT) { trackRead(s, slot, spec, a); }
+    if (s.threads === 1) {
+        if (code >= PING) { serverCommand(s, slot, spec, a, out); return REPLIED; }
+        return data(s, slot, spec, a, out, true) === BLOCKED ? PARKED : REPLIED;
+    }
+    // Several shards: the command's keys say where it runs.
+    if (code >= PING) {
+        if (code === PING || code === ECHO || code === SELECT) { serverCommand(s, slot, spec, a, out); return REPLIED; }
+        if (s.clients[slot].pending > 0) { return LATER; }
+        if (code === EXEC) { return exec(s, slot, out, seq); }
+        if (everywhere(code, a)) {
+            return fanOut(
+                s, slot, spec, code >= FT_CREATE && code <= FT_SYNDUMP ? searchPart(code, a) : a, seq, -1, out
+            );
+        }
+        if (code === FT_CURSOR) {
+            const t = searchCursorShard(a, s.threads);
+            if (t >= 0 && t !== s.me) { send(s, slot, t, a, seq, false); return SENT; }
+        }
+        if ((code === DEBUG || code === MEMORY) && a.length >= 3 && (isWord(a[1], "object") || isWord(a[1], "usage"))) {
+            const t = threadOf(a[2], s.threads);
+            if (t !== s.me) { send(s, slot, t, a, seq, false); return SENT; }
+        }
+        if (code === CLUSTER && a.length >= 3 && (isWord(a[1], "countkeysinslot") || isWord(a[1], "getkeysinslot"))) {
+            const n = intOf(a[2]) ?? -1;
+            if (n >= 0 && n < CLUSTER_SLOTS) {
+                const t = n * s.threads / CLUSTER_SLOTS;
+                if (t !== s.me) { send(s, slot, t, a, seq, false); return SENT; }
+            }
+        }
+        serverCommand(s, slot, spec, a, out);
+        return REPLIED;
+    }
+    const keys = keysOf(spec, a);
+    if (keys.length === 0) {
+        if (s.clients[slot].pending > 0) { return LATER; }
+        if (code === SCAN) {
+            const parsed = uintOf(a[1]);
+            if (parsed === undefined) { error(out, "ERR invalid cursor"); return REPLIED; }
+            const cursor = parsed;
+            const t = cursorShard(cursor);
+            if (t >= s.threads) { error(out, "ERR invalid cursor"); return REPLIED; }
+            let inner = a; inner[1] = utf8(`${innerCursor(cursor)}`);
+            return fanOut(s, slot, spec, inner, seq, t, out);
+        }
+        return fanOut(s, slot, spec, a, seq, -1, out);
+    }
+    const t = threadOf(keys[0], s.threads);
+    let one = true;
+    for (const i of range(1, keys.length)) { if (threadOf(keys[i], s.threads) !== t) { one = false; break; } }
+    if (one) {
+        if (spec.blocking && s.clients[slot].pending > 0) { return LATER; }
+        if (t === s.me) { return data(s, slot, spec, a, out, true) === BLOCKED ? PARKED : REPLIED; }
+        send(s, slot, t, a, seq, spec.blocking);
+        return SENT;
+    }
+    if (code === MGET || code === DEL || code === EXISTS || code === TOUCH) {
+        return split(s, slot, spec, a, keys, seq, out);
+    }
+    if (s.clients[slot].pending > 0) { return LATER; }
+    return crossCommand(s, slot, [a], false, true, out);
+}
+/** Sends the client's command to shard T in this pass's batch; HOLD stops its next commands until the answer. */
+function send(s: mut Server, slot: i64, t: i64, a: Vec<bytes>, seq: i64, hold: bool): void {
+    post(s, t, RUN, item(s.clients[slot].id, seq, s.clients[slot].db, s.clients[slot].resp, [a]));
+    s.clients[slot].pending += 1;
+    if (hold) { s.clients[slot].hold = true; }
+}
+/** Runs a data command for the client: it blocks, or it replies; then the keys it wrote wake waiters and dirty watches. */
+function data(s: mut Server, slot: i64, spec: Spec, a: Vec<bytes>, out: mut bytes, mayBlock: bool): i64 {
+    s.writer = s.clients[slot].id;
+    const r = apply(s, s.clients[slot].db, s.clients[slot].resp, spec, a, out, mayBlock);
+    s.writer = -1;
+    if (r === BLOCKED) { block(s, slot, spec, a); }
+    return r;
+}
+/** Runs a data command on this shard's key space. */
+function apply(s: mut Server, db: i64, resp: i64, spec: Spec, a: Vec<bytes>, out: mut bytes, mayBlock: bool): i64 {
+    if (spec.denyoom && s.budget > 0 && !s.persist && s.options.policy === "noeviction" && usedMemory(s) > s.budget) {
+        error(out, "OOM command not allowed when used memory > 'maxmemory'.");
+        return 0;
+    }
+    const call: Call = { db: db, resp: resp, mayBlock: mayBlock };
+    const r = execute(s.ks, spec.code, a, call, out);
+    if (r === BLOCKED) { return r; }
+    // As in RediSearch, a flush of database 0 drops its indexes.
+    if (s.search.size() > 0 && (spec.code === FLUSHALL || (spec.code === FLUSHDB && db === 0))) {
+        s.search = new Search();
+        const failed = saveIndexes(s);
+        if (failed !== "") { console.log(`vokdb kv: the flush left the saved index definitions: ${failed}`); }
+    }
+    // A flush invalidates every tracked key at once; a BCAST client, whose prefixes every shard holds, hears it from its
+    // own shard only.
+    if ((spec.code === FLUSHALL || spec.code === FLUSHDB) && s.tracked.active()) {
+        for (const id of s.tracked.flushed()) {
+            if (!s.tracked.broadcasting(id) || id % MAX_THREADS === s.me) { invalidate(s, id, [], true); }
+        }
+    }
+    s.ks.next();
+    noteTouched(s);
+    return r;
+}
+/** The keys the last commands wrote: their watchers' transactions abort, and the clients waiting on them try again. */
+function noteTouched(s: mut Server): void {
+    if (s.ks.touched.length === 0) { return; }
+    let indexed: Vec<bytes> = [];
+    let invalid = new Map<i64, Vec<bytes>>();
+    for (const k of s.ks.touched) {
+        if (s.search.size() > 0 && dbOfKey(k) === 0) { indexed.push(keyOfKey(k)); }
+        const w = s.watchers.get(k);
+        if (w !== undefined) { for (const c of w) { s.clients[c].dirty = true; } }
+        const r = s.remoteWatchers.get(k);
+        if (r !== undefined) { for (const id of r) { s.remoteDirty.set(id, true); } }
+        const b = s.blockedOn.get(k);
+        if (b !== undefined) { for (const c of b) { if (!s.resume.includes(c)) { s.resume.push(c); } } }
+        if (s.tracked.active()) {
+            const key = keyOfKey(k);
+            for (const id of s.tracked.touched(k, key, s.writer)) {
+                invalid.push(id, key);
+            }
+        }
+    }
+    s.ks.touched.length = 0;
+    for (const [id, keys] of invalid) { invalidate(s, id, keys, false); }
+    if (indexed.length > 0) {
+        // Moved out: the update reads the key space. A key it finds expired is noted for the next pass.
+        let search = s.search;
+        s.search = new Search();
+        for (const k of indexed) { search.update(s.ks, k); }
+        s.search = search;
+        s.ks.entries.length = 0;
+    }
+}
+/** Runs the blocked clients a write woke, in the order they blocked, then the commands they buffered meanwhile. */
+function runResumed(s: mut Server): void {
+    while (s.resume.length > 0) {
+        const again = s.resume;
+        s.resume = [];
+        for (const slot of again) {
+            if (!s.clients[slot].live || !s.clients[slot].blocked) { continue; }
+            retry(s, slot, true);
+        }
+    }
+}
+/** Runs a blocked client's command again: it is served or (timing out) answered empty, or it stays blocked. */
+function retry(s: mut Server, slot: i64, mayBlock: bool): void {
+    const a = s.clients[slot].blockArgs;
+    const spec = specOf(s.table, a[0])!;
+    unblock(s, slot);
+    let out = b"";
+    const db = s.clients[slot].db;
+    s.clients[slot].db = s.clients[slot].blockDb;
+    const r = data(s, slot, spec, a, out, mayBlock);
+    s.clients[slot].db = db;
+    if (r === BLOCKED) { return; }
+    s.clients[slot].deadline = 0;
+    answer(s, slot, s.clients[slot].seqOut, out);
+    goOn(s, slot);
+}
+function block(s: mut Server, slot: i64, spec: Spec, given: Vec<bytes>): void {
+    let a = given;
+    const db = s.clients[slot].db;
+    // XREAD's `$` means the last entry when it first blocked, not when it runs again.
+    if (spec.code === XREAD) { a = resolveLast(s.ks, db, a); }
+    s.ks.entries.length = 0;
+    const keys = waitKeys(spec.code, a);
+    let refused = b"";
+    const timeout = waitTimeout(spec.code, a, refused) ?? 0;
+    s.clients[slot].blocked = true;
+    s.clients[slot].blockArgs = a;
+    s.clients[slot].blockDb = db;
+    if (s.clients[slot].deadline === 0 && timeout > 0) { s.clients[slot].deadline = s.ks.now + timeout; }
+    s.clients[slot].blockKeys = [];
+    for (const k of keys) {
+        const q = dbKey(db, k);
+        s.clients[slot].blockKeys.push(q);
+        subscribeTo(s.blockedOn, q, slot);
+    }
+    s.ks.tracking = true;
+}
+function unblock(s: mut Server, slot: i64): void {
+    for (const k of s.clients[slot].blockKeys) { unsubscribeFrom(s.blockedOn, k, slot); }
+    s.clients[slot].blocked = false;
+    s.clients[slot].blockKeys = [];
+}
+/** Blocked clients past their deadline get their command's empty answer. */
+function timeouts(s: mut Server): void {
+    for (const slot of range(0, s.clients.length)) {
+        if (!s.clients[slot].live || !s.clients[slot].blocked || s.clients[slot].deadline === 0) { continue; }
+        if (s.ks.now >= s.clients[slot].deadline) { retry(s, slot, false); }
+    }
+}
+
+// ---- client-side caching (tracking.vok) ---------------------------------------------------------
+
+/** Notes the keys a tracking client's read command names on their shards; CLIENT CACHING's answer is used up. */
+function trackRead(s: mut Server, slot: i64, spec: Spec, a: Vec<bytes>): void {
+    const t = s.clients[slot].tracking;
+    s.clients[slot].tracking.caching = -1;
+    if (!t.notes() || spec.code >= PING || spec.write) { return; }
+    const id = s.clients[slot].id;
+    for (const k of keysOf(spec, a)) {
+        const q = dbKey(s.clients[slot].db, k);
+        const owner = threadOf(k, s.threads);
+        if (owner === s.me) { s.tracked.note(q, id, t.noloop); s.ks.tracking = true; }
+        else { post(s, owner, TRACKED, item(id, t.noloop ? 1 : 0, 0, 0, [[q]])); }
+    }
+}
+/** Sets client ID's BCAST PREFIXES on every shard (none: it stops). */
+function broadcastAll(s: mut Server, id: i64, prefixes: Vec<bytes>, noloop: bool): void {
+    for (const t of range(0, s.threads)) {
+        if (t === s.me) { s.tracked.broadcast(id, prefixes, noloop); track(s); continue; }
+        post(s, t, BROADCAST, item(id, noloop ? 1 : 0, 0, 0, [prefixes]));
+    }
+}
+// ---- MONITOR --------------------------------------------------------------------------------------
+
+/** Two hex digits of one byte, for a MONITOR line's \xHH of a byte outside print range. */
+function hex2(b: u64): string {
+    let one: bytes = b""; one.push(b); return hexEncode(one);
+}
+/** A client's address as CLIENT LIST and MONITOR print it: the peer's host (this host for a unix socket) and, where
+ * Redis prints the peer's port, the connection's handle, which is as unique. */
+function peerOf(stream: Stream): string {
+    const host = stream.peer();
+    return `${host === "" ? "127.0.0.1" : host}:${stream.handle()}`;
+}
+/** The MONITOR line of client SLOT's command A: `+seconds.usec [db addr] "arg" ...\r\n`, as Redis writes it. */
+function monitorLine(s: Server, slot: i64, a: Vec<bytes>): bytes {
+    let out: bytes = b"";
+    out.push(43u);
+    const seconds = s.ks.now / 1000; const usec = `${(s.ks.now % 1000) * 1000}`.padStart(6, "0");
+    out += utf8(`${seconds}.${usec} [${s.clients[slot].db} ${peerOf(s.clients[slot].stream!)}]`);
+    for (const arg of a) {
+        out.push(32u); out.push(34u);
+        for (const b of arg) {
+            if (b === 34u || b === 92u) { out.push(92u); out.push(b); }
+            else if (b < 32u || b === 127u) { out += utf8(`\\x${hex2(b)}`); }
+            else { out.push(b); }
+        }
+        out.push(34u);
+    }
+    out.push(13u); out.push(10u);
+    return out;
+}
+/** LINE (a MONITOR line) to every client monitoring this shard, queued as `invalidated` queues a push. */
+function deliverMonitor(s: mut Server, line: bytes): void {
+    for (const slot of s.monitors) {
+        if (!s.clients[slot].live) { continue; }
+        s.clients[slot].out += line;
+        if (!s.clients[slot].due) { s.clients[slot].due = true; s.due.push(slot); }
+    }
+}
+/** Client SLOT ran A (code CODE): its MONITOR line goes to this shard's own monitors, and (once any shard has one)
+ * to every other shard's. A password (AUTH's, or HELLO's after AUTH NAME) is never shown. */
+function broadcastMonitor(s: mut Server, slot: i64, code: i64, a: Vec<bytes>): void {
+    if (s.monitorCount.load() <= 0) { return; }
+    let shown = code === AUTH ? [a[0], utf8("(omitted)")] : a;
+    if (code === HELLO) {
+        for (const i of range(1, shown.length - 2)) { if (isWord(shown[i], "auth")) { shown[i + 2] = utf8("(omitted)"); } }
+    }
+    const line = monitorLine(s, slot, shown);
+    deliverMonitor(s, line);
+    for (const t of range(0, s.threads)) {
+        if (t !== s.me) { let it = item(0, 0, 0, 0, []); it.answer = line; post(s, t, MONITORED, it); }
+    }
+}
+/** Sends client ID an invalidation of KEYS (every key when FLUSHED), through its shard. */
+function invalidate(s: mut Server, id: i64, keys: Vec<bytes>, flushed: bool): void {
+    const home = id % MAX_THREADS;
+    if (home !== s.me) { post(s, home, INVALIDATE, item(id, flushed ? 1 : 0, 0, 0, [keys])); return; }
+    invalidated(s, id, keys, flushed, false);
+}
+/** Client ID of this shard gets an invalidation: as a RESP3 push, or as a __redis__:invalidate message to its REDIRECT
+ * client (REDIRECTED: ID is that client). A RESP2 client without REDIRECT gets none, as in Redis. */
+function invalidated(s: mut Server, id: i64, keys: Vec<bytes>, flushed: bool, redirected: bool): void {
+    const slot = s.byId.get(id) ?? -1;
+    if (slot < 0 || !s.clients[slot].live || s.clients[slot].remote >= 0) { return; }
+    const resp = s.clients[slot].resp;
+    if (!redirected) {
+        const t = s.clients[slot].tracking;
+        if (!t.on) { return; }
+        if (t.redirect > 0) {
+            const home = t.redirect % MAX_THREADS;
+            if (home !== s.me) {
+                post(s, home, INVALIDATE, item(t.redirect, (flushed ? 1 : 0) + 2, 0, 0, [keys]));
+                return;
+            }
+            invalidated(s, t.redirect, keys, flushed, true);
+            return;
+        }
+        if (resp < 3) { return; }
+    } else if (resp < 3 && subscriptions(s, slot) === 0) {
+        return;
+    }
+    let m = b"";
+    writeInvalidation(keys, flushed, resp, redirected, m);
+    // Before the reply of the command that wrote the keys, as Redis sends it.
+    s.clients[slot].out += m;
+    if (!s.clients[slot].due) { s.clients[slot].due = true; s.due.push(slot); }
+}
+/** CLIENT TRACKING, CACHING, GETREDIR and TRACKINGINFO. */
+function trackingCommand(s: mut Server, slot: i64, a: Vec<bytes>, out: mut bytes): void {
+    const sub = a[1];
+    if (isWord(sub, "tracking") && a.length >= 3) {
+        let t = trackingOff();
+        try { t = readTracking(a); } catch (e) { error(out, e); return; }
+        if (t.redirect > 0 && t.redirect % MAX_THREADS === s.me && s.byId.get(t.redirect) === undefined) {
+            error(out, "ERR The client ID you want redirect to does not exist");
+            return;
+        }
+        const old = s.clients[slot].tracking;
+        if (old.on && old.bcast) { broadcastAll(s, s.clients[slot].id, [], false); }
+        if (t.on && t.bcast) { broadcastAll(s, s.clients[slot].id, t.prefixes, t.noloop); }
+        s.clients[slot].tracking = t;
+        ok(out);
+        return;
+    }
+    if (isWord(sub, "caching") && a.length === 3) {
+        const t = s.clients[slot].tracking;
+        const yes = isWord(a[2], "yes");
+        if (!yes && !isWord(a[2], "no")) { error(out, "ERR syntax error"); return; }
+        if (!t.on || (yes && !t.optin) || (!yes && !t.optout)) {
+            error(
+                out,
+                "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled"
+            );
+            return;
+        }
+        s.clients[slot].tracking.caching = yes ? 1 : 0;
+        ok(out);
+        return;
+    }
+    if (isWord(sub, "getredir")) {
+        const t = s.clients[slot].tracking;
+        integer(out, t.on ? t.redirect : -1);
+        return;
+    }
+    writeTrackingInfo(s.clients[slot].tracking, s.clients[slot].resp, out);
+}
+
+// ---- transactions -------------------------------------------------------------------------------
+
+function watchKey(s: mut Server, slot: i64, key: bytes): void {
+    const q = dbKey(s.clients[slot].db, key);
+    if (s.clients[slot].watched.includes(q)) { return; }
+    s.clients[slot].watched.push(q);
+    const t = threadOf(key, s.threads);
+    if (t === s.me) { subscribeTo(s.watchers, q, slot); s.ks.tracking = true; return; }
+    post(s, t, WATCHED, item(s.clients[slot].id, 0, 0, 0, [[q]]));
+    if (!s.clients[slot].watchShards.includes(t)) { s.clients[slot].watchShards.push(t); }
+}
+function unwatchAll(s: mut Server, slot: i64): void {
+    for (const q of s.clients[slot].watched) { unsubscribeFrom(s.watchers, q, slot); }
+    for (const t of s.clients[slot].watchShards) { post(s, t, UNWATCHED, item(s.clients[slot].id, 0, 0, 0, [])); }
+    s.clients[slot].watched = [];
+    s.clients[slot].watchShards = [];
+    s.clients[slot].dirty = false;
+}
+/** A client of another shard watches Q here. */
+function remoteWatch(s: mut Server, id: i64, q: bytes): void {
+    let ids = s.remoteWatchers.get(q) ?? [];
+    if (!ids.includes(id)) { ids.push(id); }
+    s.remoteWatchers.set(q, ids);
+    let mine = s.remoteWatched.get(id) ?? [];
+    mine.push(q);
+    s.remoteWatched.set(id, mine);
+    s.ks.tracking = true;
+}
+/** A client of another shard stops watching what it watched here. */
+function remoteUnwatch(s: mut Server, id: i64): void {
+    const mine = s.remoteWatched.get(id);
+    if (mine !== undefined) {
+        for (const q of mine) {
+            const r = s.remoteWatchers.get(q);
+            if (r === undefined) { continue; }
+            let kept: Vec<i64> = [];
+            for (const x of r) { if (x !== id) { kept.push(x); } }
+            if (kept.length === 0) {
+                s.remoteWatchers.delete(q);
+            } else {
+                s.remoteWatchers.set(q, kept);
+            }
+        }
+    }
+    s.remoteWatched.delete(id);
+    s.remoteDirty.delete(id);
+}
+/** Whether the client's watched keys here changed. A watched key that expired counts as changed, as Redis 7 sees it. */
+function watchDirty(s: mut Server, slot: i64): bool {
+    for (const q of s.clients[slot].watched) {
+        if (threadOf(keyOfKey(q), s.threads) === s.me) { s.ks.find(dbOfKey(q), keyOfKey(q)); }
+    }
+    s.ks.next();
+    noteTouched(s);
+    return s.clients[slot].dirty;
+}
+/** EXEC: the queued commands, one after another with nothing between them, or nothing when a watched key changed. They
+ * run here when their keys are here, on the one shard that has them all, or else under the cross lock. */
+function exec(s: mut Server, slot: i64, out: mut bytes, seq: i64): i64 {
+    if (!s.clients[slot].multi) { error(out, "ERR EXEC without MULTI"); return REPLIED; }
+    if (s.clients[slot].multiError) {
+        s.clients[slot].multi = false; s.clients[slot].queued = []; s.clients[slot].multiError = false;
+        unwatchAll(s, slot);
+        error(out, "EXECABORT Transaction discarded because of previous errors.");
+        return REPLIED;
+    }
+    const queued = s.clients[slot].queued;
+    let shards: Vec<i64> = [];
+    let keyed = true;
+    for (const q of s.clients[slot].watched) {
+        const t = threadOf(keyOfKey(q), s.threads);
+        if (!shards.includes(t)) { shards.push(t); }
+    }
+    for (const a of queued) {
+        const spec = specOf(s.table, a[0])!;
+        if (spec.code >= PING) {
+            if (!(spec.code === PING || spec.code === ECHO || spec.code === SELECT)) { keyed = false; }
+            continue;
+        }
+        const keys = keysOf(spec, a);
+        if (keys.length === 0) { keyed = false; continue; }
+        for (const k of keys) { const t = threadOf(k, s.threads); if (!shards.includes(t)) { shards.push(t); } }
+    }
+    if (keyed && shards.length === 1 && shards[0] !== s.me && s.threads > 1) {
+        // Everything on one other shard: it runs the transaction and checks the watches itself.
+        let it = item(s.clients[slot].id, seq, s.clients[slot].db, s.clients[slot].resp, queued);
+        it.check = true;
+        post(s, shards[0], RUN, it);
+        s.clients[slot].pending += 1;
+        s.clients[slot].multi = false; s.clients[slot].queued = [];
+        s.clients[slot].watched = []; s.clients[slot].watchShards = []; s.clients[slot].dirty = false;
+        return SENT;
+    }
+    if (s.threads === 1 || (keyed && (shards.length === 0 || (shards.length === 1 && shards[0] === s.me)))) {
+        s.clients[slot].multi = false; s.clients[slot].queued = [];
+        if (watchDirty(s, slot)) { unwatchAll(s, slot); nilArray(out, s.clients[slot].resp); return REPLIED; }
+        unwatchAll(s, slot);
+        runQueued(s, slot, queued, out);
+        return REPLIED;
+    }
+    const status = crossCommand(s, slot, queued, true, false, out);
+    if (status !== LATER) { s.clients[slot].multi = false; s.clients[slot].queued = []; unwatchAll(s, slot); }
+    return status;
+}
+/** The queued commands of a transaction on this shard, as one reply; SELECT changes the database of the next ones. */
+function runQueued(s: mut Server, slot: i64, queued: Vec<Vec<bytes>>, out: mut bytes): void {
+    array(out, queued.length);
+    for (const a of queued) {
+        const spec = specOf(s.table, a[0])!;
+        if (spec.code >= PING) {
+            serverCommand(s, slot, spec, a, out);
+        } else {
+            data(s, slot, spec, a, out, false);
+        }
+    }
+}
+
+// ---- other shards -------------------------------------------------------------------------------
+
+function drainInbox(s: mut Server): void {
+    while (true) {
+        const m = Task.tryReceive(s.inboxes[s.me]);
+        if (m === undefined) { break; }
+        handle(s, m);
+        while (s.deferred.length > 0) {
+            const later = s.deferred;
+            s.deferred = [];
+            for (const h of later) { handle(s, h); }
+        }
+    }
+}
+/** A message from another shard (or the tick, or the signal to stop). */
+function handle(s: mut Server, h: Hop): void {
+    const k = h.kind;
+    if (k === RUN || k === FAN) {
+        for (const it of h.items) {
+            const reply = serveItem(s, h.from, it, k === RUN && !it.check);
+            if (reply !== undefined) {
+                let back = item(it.client, it.seq, 0, 0, []); back.answer = reply;
+                post(s, h.from, k === RUN ? ANSWER : FANNED, back);
+            }
+        }
+        return;
+    }
+    if (k === ANSWER) { for (const it of h.items) { answered(s, it.client, it.seq, it.answer); } return; }
+    if (k === FANNED) { for (const it of h.items) { fanned(s, h.from, it); } return; }
+    if (k === WATCHED) { for (const it of h.items) { remoteWatch(s, it.client, it.commands[0][0]); } return; }
+    if (k === UNWATCHED) { for (const it of h.items) { remoteUnwatch(s, it.client); } return; }
+    if (k === TRACKED) {
+        for (const it of h.items) { s.tracked.note(it.commands[0][0], it.client, it.seq === 1); }
+        s.ks.tracking = true;
+        return;
+    }
+    if (k === BROADCAST) {
+        for (const it of h.items) { s.tracked.broadcast(it.client, it.commands[0], it.seq === 1); }
+        track(s);
+        return;
+    }
+    if (k === INVALIDATE) {
+        for (const it of h.items) { invalidated(s, it.client, it.commands[0], (it.seq & 1) === 1, (it.seq & 2) === 2); }
+        return;
+    }
+    if (k === MONITOR_ON) { return; }
+    if (k === MONITORED) { for (const it of h.items) { deliverMonitor(s, it.answer); } return; }
+    if (k === CANCEL) {
+        for (const it of h.items) {
+            for (const slot of range(0, s.clients.length)) {
+                if (
+                    s.clients[slot].live && s.clients[slot].remote === h.from && s.clients[slot].remoteId === it.client
+                ) {
+                    unblock(s, slot); dropClient(s, slot);
+                }
+            }
+        }
+        return;
+    }
+    if (k === PAUSE) { paused(s, h); return; }
+    if (k === TICK) { cron(s); return; }
+    if (k === SYNCED) { syncedAlways(s, h.items[0].seq); return; }
+    if (k === SYNC_DUE) { if (h.items[0].seq === s.syncRound) { s.comeback = 0; startSync(s); } return; }
+    if (k === ROWS) {
+        let it = item(0, 0, 0, 0, []); it.answer = encodeRows(s.ks, h.items.length > 0 ? h.items[0] : it);
+        if (h.reply !== undefined) { Task.send(h.reply!, hop(ROWED, s.me, [it])); }
+        return;
+    }
+    if (k === STOP) { s.running = false; return; }
+}
+/** Runs another shard's command or transaction here: its answer, or none while it waits for data (a proxy client
+ * holds it, and the answer goes back when it comes). */
+function serveItem(s: mut Server, from: i64, it: Item, mayBlock: bool): Option<bytes> {
+    let out = b"";
+    const wasLocal = s.local;
+    s.local = true;
+    if (it.check) {
+        // A transaction of another shard's client.
+        const dirty = s.remoteDirty.get(it.client) ?? false;
+        remoteUnwatch(s, it.client);
+        if (dirty) { nilArray(out, it.resp); }
+        else { const slot = proxy(s, from, it); runQueued(s, slot, it.commands, out); dropClient(s, slot); }
+        s.local = wasLocal;
+        return out;
+    }
+    const a = it.commands[0];
+    const spec = specOf(s.table, a[0])!;
+    if (spec.code >= PING) {
+        const slot = proxy(s, from, it);
+        if (spec.code === INFO) { stats(s, out); } else { serverCommand(s, slot, spec, a, out); }
+        dropClient(s, slot);
+        s.local = wasLocal;
+        return out;
+    }
+    s.writer = it.client;
+    const r = apply(s, it.db, it.resp, spec, a, out, mayBlock);
+    s.writer = -1;
+    s.local = wasLocal;
+    if (r === BLOCKED) {
+        const slot = proxy(s, from, it);
+        block(s, slot, spec, a);
+        return undefined;
+    }
+    return out;
+}
+/** A client standing for another shard's client here. */
+function proxy(s: mut Server, from: i64, it: Item): i64 {
+    const slot = newClient(s, undefined);
+    s.clients[slot].authed = true;
+    s.clients[slot].db = it.db; s.clients[slot].resp = it.resp;
+    s.clients[slot].remote = from; s.clients[slot].remoteId = it.client; s.clients[slot].remoteSeq = it.seq;
+    return slot;
+}
+
+// Commands on every shard: each answers its part, and the client's shard merges them.
+
+/** Starts the command on every shard (or on shard ONLY): this shard's part now, the others' in their answers. The
+ * merged answer goes in OUT at once when no other shard has a part. */
+function fanOut(s: mut Server, slot: i64, spec: Spec, a: Vec<bytes>, seq: i64, only: i64, out: mut bytes): i64 {
+    let parts: Vec<bytes> = []; for (const t of range(0, s.threads)) { parts.push(b""); }
+    let f: Fan = {
+        id: s.clients[slot].id, seq: seq, code: spec.code, args: a, remaining: 0, parts: parts, places: [], shard: only
+    };
+    for (const t of range(0, s.threads)) {
+        if ((only >= 0 && t !== only) || t === s.me) { continue; }
+        post(s, t, FAN, item(f.id, seq, s.clients[slot].db, s.clients[slot].resp, [a]));
+        f.remaining += 1;
+    }
+    if (only < 0 || only === s.me) {
+        f.parts[s.me] = serveItem(s, s.me, item(f.id, seq, s.clients[slot].db, s.clients[slot].resp, [a]), false)
+            ?? b"";
+    }
+    if (f.remaining === 0) { finish(s, f, out); return REPLIED; }
+    s.fans.push(f);
+    s.clients[slot].pending += 1;
+    s.clients[slot].hold = true;
+    return SENT;
+}
+/** MGET, DEL, UNLINK, EXISTS and TOUCH on several shards: each shard runs the command on its keys. */
+function split(s: mut Server, slot: i64, spec: Spec, a: Vec<bytes>, keys: Vec<bytes>, seq: i64, out: mut bytes): i64 {
+    let parts: Vec<bytes> = []; let places: Vec<Vec<i64>> = []; let groups: Vec<Vec<bytes>> = [];
+    for (const t of range(0, s.threads)) { parts.push(b""); places.push([]); groups.push([a[0]]); }
+    for (const i of range(0, keys.length)) {
+        const t = threadOf(keys[i], s.threads);
+        groups[t].push(keys[i]);
+        places[t].push(i);
+    }
+    let f: Fan = {
+        id: s.clients[slot].id,
+        seq: seq,
+        code: spec.code,
+        args: a,
+        remaining: 0,
+        parts: parts,
+        places: places,
+        shard: -1
+    };
+    for (const t of range(0, s.threads)) {
+        if (groups[t].length === 1) { continue; }
+        const it = item(f.id, seq, s.clients[slot].db, s.clients[slot].resp, [groups[t]]);
+        if (t === s.me) { f.parts[t] = serveItem(s, s.me, it, false) ?? b""; continue; }
+        post(s, t, FAN, it);
+        f.remaining += 1;
+    }
+    if (f.remaining === 0) { finish(s, f, out); return REPLIED; }
+    s.fans.push(f);
+    s.clients[slot].pending += 1;
+    return SENT;
+}
+/** A shard's part of a fanned command; the last one merges the answer. */
+function fanned(s: mut Server, from: i64, it: Item): void {
+    let at: i64 = -1;
+    for (const i of range(0, s.fans.length)) {
+        if (s.fans[i].id === it.client && s.fans[i].seq === it.seq) { at = i; break; }
+    }
+    if (at < 0) { return; }
+    s.fans[at].parts[from] = it.answer;
+    s.fans[at].remaining -= 1;
+    if (s.fans[at].remaining > 0) { return; }
+    const f = s.fans[at];
+    s.fans.splice(at, 1);
+    let out = b"";
+    finish(s, f, out);
+    answered(s, f.id, f.seq, out);
+}
+/** The merged answer of a fanned command; SHUTDOWN ends the process once every shard's log is safe. */
+function finish(s: mut Server, f: Fan, out: mut bytes): void {
+    merge(s, f, out);
+    if (f.code === SHUTDOWN && !isError(out)) {
+        if (s.persist) { logged(s); syncNow(s); }
+        sys.exit(0);
+    }
+}
+/** The elements of the arrays PARTS, each once. */
+function uniqueOf(parts: Vec<bytes>, out: mut bytes): void {
+    let seen = new Map<bytes, bool>(); let names: Vec<bytes> = [];
+    for (const p of parts) { for (const e of elements(p)) { if (seen.set(e, true)) { names.push(e); } } }
+    array(out, names.length);
+    for (const n of names) { out += n; }
+}
+function merge(s: mut Server, f: Fan, out: mut bytes): void {
+    let parts: Vec<bytes> = [];
+    for (const p of f.parts) { if (p.length > 0) { parts.push(p); } }
+    const c = f.code;
+    if (c === MGET) {
+        let values: Vec<bytes> = []; for (const i of range(1, f.args.length)) { values.push(b""); }
+        for (const t of range(0, f.parts.length)) {
+            const e = elements(f.parts[t]);
+            for (const i of range(0, e.length)) { values[f.places[t][i]] = e[i]; }
+        }
+        array(out, values.length);
+        for (const v of values) { out += v; }
+        return;
+    }
+    if (c === SCAN) {
+        const e = elements(f.parts[f.shard]);
+        if (e.length !== 2) { firstOf(parts, out); return; }
+        const next = uintOf(textPayload(e[0]) ?? b"0") ?? 0u;
+        array(out, 2);
+        bulkText(out, `${outerCursor(f.shard, next, s.threads)}`);
+        out += e[1];
+        return;
+    }
+    if (c === DEL || c === EXISTS || c === TOUCH || c === DBSIZE || c === PUBLISH || c === SPUBLISH) {
+        sumOf(parts, out);
+        return;
+    }
+    if (c === KEYS) { concatOf(parts, out); return; }
+    if (c >= FT_CREATE && c <= FT_SYNDUMP && mergeSearchParts(s, c, f.args, parts, out)) { return; }
+    if (c === RANDOMKEY) {
+        // One of the shards that hold a key, at random: the first of them answered always, so the keys of the other
+        // shards never came.
+        let have: Vec<i64> = [];
+        for (const i of range(0, parts.length)) {
+            if (parts[i].length > 1 && parts[i][0] === 36u && parts[i][1] !== 45u) { have.push(i); }
+        }
+        if (have.length > 0) { out += parts[have[i64(s.ks.random() % u64(have.length))]]; return; }
+        firstOf(parts, out);
+        return;
+    }
+    if (c === INFO) { info(s, f.args, parts, out); return; }
+    if (c === PUBSUB) {
+        if (isWord(f.args[1], "numpat")) { sumOf(parts, out); return; }
+        if (isWord(f.args[1], "numsub") || isWord(f.args[1], "shardnumsub")) {
+            let counts: Vec<i64> = new Array(f.args.length - 2).fill(0);
+            for (const p of parts) {
+                const e = elements(p);
+                for (const i of range(0, counts.length)) {
+                    if (2 * i + 1 < e.length) { counts[i] += integerOf(e[2 * i + 1]) ?? 0; }
+                }
+            }
+            array(out, 2 * counts.length);
+            for (const i of range(0, counts.length)) { bulk(out, f.args[i + 2]); integer(out, counts[i]); }
+            return;
+        }
+        // CHANNELS and SHARDCHANNELS.
+        uniqueOf(parts, out);
+        return;
+    }
+    if (c === CLIENT) {
+        if (isWord(f.args[1], "list")) {
+            let text = b"";
+            for (const p of parts) { text += textPayload(p) ?? b""; }
+            bulk(out, text);
+            return;
+        }
+        if (f.args.length === 3 && isWord(f.args[1], "kill")) {
+            for (const p of parts) { if (!isError(p)) { ok(out); return; } }
+            error(out, "ERR No such client");
+            return;
+        }
+        sumOf(parts, out);
+        return;
+    }
+    firstOf(parts, out);
+}
+
+// Commands on the keys of several shards. The client's shard takes the server's one cross lock and pauses the shards
+// the commands touch (each answers whether the client's watched keys there changed, then serves only the lock's
+// holder). A command whose keys are on one shard runs there; one on keys of several runs here on copies of them, and
+// their owners take the changed values back. Then the paused shards go on.
+
+/** Runs COMMANDS (a transaction when TXN) under the cross lock: REPLIED, PARKED when a command waits for data (it
+ * polls), or LATER while another shard holds the lock. */
+function crossCommand(
+    s: mut Server, slot: i64, commands: Vec<Vec<bytes>>, txn: bool, mayBlock: bool, out: mut bytes
+): i64 {
+    if (!s.lock.compareExchange(0, s.me + 1)) {
+        if (!s.waiting.includes(slot)) { s.waiting.push(slot); }
+        return LATER;
+    }
+    let shards: Vec<i64> = [];
+    for (const t of s.clients[slot].watchShards) { if (!shards.includes(t)) { shards.push(t); } }
+    let all = false;
+    for (const a of commands) {
+        const spec = specOf(s.table, a[0])!;
+        if (spec.code >= PING) { if (everywhere(spec.code, a)) { all = true; } continue; }
+        const keys = keysOf(spec, a);
+        if (keys.length === 0) { all = true; }
+        for (const k of keys) { const t = threadOf(k, s.threads); if (!shards.includes(t)) { shards.push(t); } }
+    }
+    if (all) { shards = []; for (const t of range(0, s.threads)) { shards.push(t); } }
+    let dirty = txn && watchDirty(s, slot);
+    for (const t of shards) {
+        if (t === s.me) { continue; }
+        let it = item(s.clients[slot].id, 0, 0, 0, []); it.check = txn;
+        const back = request(s, t, hop(PAUSE, s.me, [it]), PAUSED);
+        if (back.items.length > 0 && back.items[0].check) { dirty = true; }
+    }
+    s.paused = [];
+    for (const t of shards) { if (t !== s.me) { s.paused.push(t); } }
+    s.local = true;
+    if (dirty) { nilArray(out, s.clients[slot].resp); }
+    else {
+        if (txn) { array(out, commands.length); }
+        for (const a of commands) {
+            const spec = specOf(s.table, a[0])!;
+            if (spec.code >= PING && !everywhere(spec.code, a)) { serverCommand(s, slot, spec, a, out); continue; }
+            crossOne(s, slot, spec, a, out, mayBlock);
+        }
+    }
+    s.local = false;
+    for (const t of shards) { if (t !== s.me) { sendControl(s, t, hop(RESUME, s.me, [])); } }
+    s.paused = [];
+    s.lock.store(0);
+    return s.clients[slot].polling ? PARKED : REPLIED;
+}
+/** One command of a cross run, in the client's database. */
+function crossOne(s: mut Server, slot: i64, spec: Spec, a: Vec<bytes>, out: mut bytes, mayBlock: bool): void {
+    const db = s.clients[slot].db;
+    const resp = s.clients[slot].resp;
+    const id = s.clients[slot].id;
+    const keys = keysOf(spec, a);
+    if (spec.code >= PING || keys.length === 0) {
+        // On every shard, now: they serve only this one.
+        let f: Fan = { id: id, seq: 0, code: spec.code, args: a, remaining: 0, parts: [], places: [], shard: -1 };
+        for (const t of range(0, s.threads)) {
+            const it = item(id, 0, db, resp, [a]);
+            if (t === s.me) { f.parts.push(serveItem(s, s.me, it, false) ?? b""); continue; }
+            f.parts.push(request(s, t, hop(FAN, s.me, [it]), FANNED).items[0].answer);
+        }
+        merge(s, f, out);
+        return;
+    }
+    const t0 = threadOf(keys[0], s.threads);
+    let one = true;
+    for (const k of keys) { if (threadOf(k, s.threads) !== t0) { one = false; break; } }
+    if (one) {
+        if (t0 === s.me) { apply(s, db, resp, spec, a, out, false); return; }
+        out += request(s, t0, hop(FAN, s.me, [item(id, 0, db, resp, [a])]), FANNED).items[0].answer;
+        return;
+    }
+    // Keys of several shards: the command runs here on copies of them.
+    let byShard: Vec<Vec<bytes>> = [];
+    for (const t of range(0, s.threads)) { byShard.push([]); }
+    for (const k of keys) {
+        const q = dbKey(db, k);
+        const t = threadOf(k, s.threads);
+        if (!byShard[t].includes(q)) { byShard[t].push(q); }
+    }
+    let before: Vec<Held> = [];
+    for (const t of range(0, s.threads)) {
+        if (byShard[t].length === 0) { continue; }
+        if (t === s.me) { for (const h of holdKeys(s, byShard[t])) { before.push(h); } continue; }
+        const back = request(s, t, hop(FETCH, s.me, [item(0, 0, 0, 0, [byShard[t]])]), FETCHED);
+        for (const h of decodeHeld(back.items[0].answer)) { before.push(h); }
+    }
+    let copy = new Keyspace(s.options.databases, sys.entropy(), 1048576);
+    copy.now = s.ks.now; copy.shards = -1;
+    for (const h of before) { if (h.present) { copy.restore(h.db, h.key, h.body, 0, h.expires); } }
+    copy.next();
+    copy.touched.length = 0;
+    let args = a;
+    if (spec.code === XREAD && mayBlock) { args = resolveLast(copy, db, a); copy.entries.length = 0; }
+    const call: Call = { db: db, resp: resp, mayBlock: mayBlock && spec.blocking };
+    let reply = b"";
+    const r = execute(copy, spec.code, args, call, reply);
+    copy.next();
+    if (r === BLOCKED) { poll(s, slot, spec, args); return; }
+    out += reply;
+    let changes: Vec<Vec<Held>> = [];
+    for (const t of range(0, s.threads)) { changes.push([]); }
+    for (const h of before) {
+        const after = holdOne(copy, h.db, h.key);
+        if (after.present === h.present && after.expires === h.expires && after.body === h.body) { continue; }
+        changes[threadOf(h.key, s.threads)].push(after);
+    }
+    // A key the command created is not among those it had: its owner takes it too.
+    for (const k of keys) {
+        let had = false;
+        for (const h of before) { if (h.key === k) { had = true; break; } }
+        if (!had) {
+            const after = holdOne(copy, db, k);
+            if (after.present) { changes[threadOf(k, s.threads)].push(after); }
+        }
+    }
+    for (const t of range(0, s.threads)) {
+        if (changes[t].length === 0) { continue; }
+        if (t === s.me) { applyHeld(s, changes[t]); continue; }
+        let it = item(0, 0, 0, 0, []); it.answer = encodeHeld(changes[t]);
+        request(s, t, hop(WRITEBACK, s.me, [it]), APPLIED);
+    }
+}
+/** A cross command that waits for data: the client polls at each tick until it is served or its deadline passes. */
+function poll(s: mut Server, slot: i64, spec: Spec, a: Vec<bytes>): void {
+    s.clients[slot].polling = true;
+    s.clients[slot].blockArgs = a;
+    let refused = b"";
+    const timeout = waitTimeout(spec.code, a, refused) ?? 0;
+    if (s.clients[slot].deadline === 0 && timeout > 0) { s.clients[slot].deadline = s.ks.now + timeout; }
+    if (!s.waiting.includes(slot)) { s.waiting.push(slot); }
+}
+/** The clients that wait for the cross lock run their buffers again; those that poll run their command again (past the
+ * deadline without waiting, for its empty answer). */
+function retryWaiting(s: mut Server): void {
+    if (s.waiting.length === 0) { return; }
+    const again = s.waiting;
+    s.waiting = [];
+    for (const slot of again) {
+        if (!s.clients[slot].live) { continue; }
+        if (!s.clients[slot].polling) { goOn(s, slot); continue; }
+        const late = s.clients[slot].deadline > 0 && s.ks.now >= s.clients[slot].deadline;
+        s.clients[slot].polling = false;
+        let out = b"";
+        const a = s.clients[slot].blockArgs;
+        const st = crossCommand(s, slot, [a], false, !late, out);
+        if (st === LATER) { s.clients[slot].polling = true; continue; }
+        if (st === PARKED) { continue; }
+        s.clients[slot].deadline = 0;
+        answer(s, slot, s.clients[slot].seqOut, out);
+        goOn(s, slot);
+    }
+}
+/** Sends a control hop to shard TO without deadlocking if TO's inbox is temporarily full: drains this shard's inbox
+ * into s.deferred while waiting for space. */
+function sendControl(s: mut Server, to: i64, h: Hop): void {
+    while (!Task.trySend(s.inboxes[to], h)) {
+        const m = Task.tryReceive(s.inboxes[s.me]);
+        if (m !== undefined) { s.deferred.push(m); } else { Task.sleep(1); }
+    }
+}
+/** Sends a request to shard TO with a dedicated one-shot reply channel so replies never block on a full peer inbox. */
+function request(s: mut Server, to: i64, h: Hop, back: i64): Hop {
+    const ch = Task.crossing<Hop>(1);
+    let req = h;
+    req.reply = ch;
+    sendControl(s, to, req);
+    const ans = Task.receive(ch);
+    if (ans !== undefined) { return ans; }
+    return hop(back, to, [item(0, 0, 0, 0, [])]);
+}
+/** Paused by the cross lock's holder: answers whether its client's watched keys here changed, then serves only the
+ * holder until it resumes this shard. */
+function paused(s: mut Server, h: Hop): void {
+    const by = h.from;
+    let back = item(0, 0, 0, 0, []);
+    if (h.items.length > 0 && h.items[0].check) {
+        back.check = s.remoteDirty.get(h.items[0].client) ?? false;
+        remoteUnwatch(s, h.items[0].client);
+    }
+    const ack = hop(PAUSED, s.me, [back]);
+    const pauseReply = h.reply;
+    if (pauseReply !== undefined) { Task.send(pauseReply, ack); } else { sendControl(s, by, ack); }
+    while (true) {
+        const m = Task.receive(s.inboxes[s.me]);
+        if (m === undefined) { return; }
+        if (m.from !== by) { s.deferred.push(m); continue; }
+        const k = m.kind;
+        if (k === RESUME) { return; }
+        let reply = item(0, 0, 0, 0, []);
+        let kind = FANNED;
+        if (k === FAN) { reply.answer = serveItem(s, by, m.items[0], false) ?? b""; }
+        else if (k === FETCH) { kind = FETCHED; reply.answer = encodeHeld(holdKeys(s, m.items[0].commands[0])); }
+        else if (k === WRITEBACK) { kind = APPLIED; applyHeld(s, decodeHeld(m.items[0].answer)); }
+        else { s.deferred.push(m); continue; }
+        // What the holder answers its client is in this shard's log first.
+        if (s.persist) { durable(s); }
+        const out = hop(kind, s.me, [reply]);
+        const replyCh = m.reply;
+        if (replyCh !== undefined) { Task.send(replyCh, out); } else { sendControl(s, by, out); }
+    }
+}
+/** The keys (database-qualified) as they are here. */
+function holdKeys(s: mut Server, qs: Vec<bytes>): Vec<Held> {
+    let out: Vec<Held> = [];
+    for (const q of qs) { out.push(holdOne(s.ks, dbOfKey(q), keyOfKey(q))); }
+    s.ks.next();
+    noteTouched(s);
+    return out;
+}
+function holdOne(ks: mut Keyspace, db: i64, key: bytes): Held {
+    const slot = ks.find(db, key);
+    if (slot < 0) { return {db: db, key: key, present: false, expires: 0, body: b""}; }
+    return {db: db, key: key, present: true, expires: ks.entries[slot].expires, body: ks.dump(slot)};
+}
+/** Takes the values a cross command left: each key replaced, or deleted. */
+function applyHeld(s: mut Server, changes: Vec<Held>): void {
+    for (const h of changes) {
+        if (h.present) { s.ks.restore(h.db, h.key, h.body, 0, h.expires); }
+        else { s.ks.delete(h.db, h.key); }
+        s.ks.next();
+    }
+    noteTouched(s);
+}
+
+// ---- server commands ----------------------------------------------------------------------------
+
+/** What a RESP command needs of a SQL role: SELECT on KV_RELATION to read, SELECT, INSERT, UPDATE and DELETE to write;
+ * a superuser to administer; nothing past the login else. */
+const READ_NEEDS = "r";
+const WRITE_NEEDS = "rawd";
+const ADMIN_NEEDS = "admin";
+function needs(spec: Spec): string {
+    if (spec.write) { return WRITE_NEEDS; }
+    if (hasFlag(spec, "readonly")) { return READ_NEEDS; }
+    if (hasFlag(spec, "admin")) { return ADMIN_NEEDS; }
+    return "";
+}
+/** The error for a session of ROLE that runs the command NAME, which needs NEED, or "" when the SQL roles and grants
+ * let it (acl.vok relationGranted), as they let SQL. */
+export function refusal(
+    roles: Task.Cell<Map<string, string>>,
+    access: Task.Cell<Map<string, string>>,
+    role: string,
+    name: string,
+    need: string
+): string {
+    if (role === "" || need === "") { return ""; }
+    const texts = roles.load();
+    if (need === ADMIN_NEEDS) { if (superuserOf(texts, role)) { return ""; } }
+    else if (relationGranted(texts, role, KV_RELATION, access.load().get(KV_RELATION), need)) { return ""; }
+    return `NOPERM User ${role} has no permissions to run the '${name}' command`;
+}
+/** AUTH [user] password by the SQL roles and the server password (acl.vok passwordLogin): the session's role ("" for
+ * the default user), or the error to answer. */
+function authenticate(roles: Map<string, string>, password: string, args: Vec<bytes>): string throws string {
+    if (password === "" && roles.size() === 0) {
+        throw "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?";
+    }
+    let user = "";
+    if (args.length === 3) {
+        user = textOf(args[1]);
+        if (user.toLowerCase() === "default" && roles.get("default") === undefined) {
+            if (password === "") { throw "WRONGPASS invalid username-password pair or user is disabled."; }
+            user = "";
+        }
+    } else if (roles.get("default") !== undefined) {
+        user = "default";
+    } else if (password === "") {
+        throw "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?";
+    }
+    const role = passwordLogin(roles, password, user, args[args.length - 1]);
+    if (role !== undefined) { return role; }
+    throw "WRONGPASS invalid username-password pair or user is disabled.";
+}
+
+function serverCommand(s: mut Server, slot: i64, spec: Spec, a: Vec<bytes>, out: mut bytes): void {
+    const code = spec.code;
+    const resp = s.clients[slot].resp;
+    if (code === PING) {
+        if (a.length > 2) { error(out, "ERR wrong number of arguments for 'ping' command"); return; }
+        if (resp === 2 && subscriptions(s, slot) > 0) {
+            array(out, 2); bulkText(out, "pong");
+            if (a.length === 2) { bulk(out, a[1]); } else { bulk(out, b""); }
+            return;
+        }
+        if (a.length === 2) { bulk(out, a[1]); } else { simple(out, "PONG"); }
+        return;
+    }
+    if (code === ECHO) { bulk(out, a[1]); return; }
+    if (code === SELECT) {
+        const n = intOf(a[1]);
+        if (n === undefined) { error(out, "ERR value is not an integer or out of range"); return; }
+        if (n < 0 || n >= s.options.databases) { error(out, "ERR DB index is out of range"); return; }
+        s.clients[slot].db = n;
+        ok(out);
+        return;
+    }
+    if (code === AUTH) {
+        if (a.length > 3) { error(out, "ERR syntax error"); return; }
+        let role = "";
+        try { role = authenticate(s.options.roles.load(), s.options.password, a); } catch (message) {
+            error(out, message); return;
+        }
+        s.clients[slot].authed = true;
+        s.clients[slot].role = role;
+        ok(out);
+        return;
+    }
+    if (code === HELLO) { hello(s, slot, a, out); return; }
+    if (code === QUIT) { ok(out); s.clients[slot].quit = true; return; }
+    if (code === RESET) {
+        s.clients[slot].multi = false; s.clients[slot].queued = []; s.clients[slot].multiError = false;
+        unwatchAll(s, slot);
+        for (const ch of s.clients[slot].channels.keys()) { unsubscribeFrom(s.channels, ch, slot); }
+        for (const ch of s.clients[slot].patterns.keys()) { unsubscribeFrom(s.patterns, ch, slot); }
+        for (const ch of s.clients[slot].shardChannels.keys()) { unsubscribeFrom(s.shardChannels, ch, slot); }
+        s.clients[slot].channels = new Map<bytes, bool>(); s.clients[slot].patterns = new Map<bytes, bool>();
+        s.clients[slot].shardChannels = new Map<bytes, bool>();
+        s.clients[slot].db = 0; s.clients[slot].resp = 2; s.clients[slot].name = b"";
+        s.clients[slot].authed = s.options.password === "";
+        s.clients[slot].role = "";
+        simple(out, "RESET");
+        return;
+    }
+    if (code === MONITOR) {
+        if (!s.monitors.includes(slot)) {
+            s.monitors.push(slot);
+            s.monitorCount.fetchAdd(1);
+        }
+        ok(out);
+        return;
+    }
+    if (code === MULTI) {
+        if (s.clients[slot].multi) { error(out, "ERR MULTI calls can not be nested"); return; }
+        s.clients[slot].multi = true; s.clients[slot].queued = []; s.clients[slot].multiError = false;
+        ok(out);
+        return;
+    }
+    if (code === EXEC) { exec(s, slot, out, s.clients[slot].seqOut); return; }
+    if (code === DISCARD) {
+        if (!s.clients[slot].multi) { error(out, "ERR DISCARD without MULTI"); return; }
+        s.clients[slot].multi = false; s.clients[slot].queued = []; s.clients[slot].multiError = false;
+        unwatchAll(s, slot);
+        ok(out);
+        return;
+    }
+    if (code === WATCH) {
+        if (s.clients[slot].multi) { error(out, "ERR WATCH inside MULTI is not allowed"); return; }
+        for (const i of range(1, a.length)) { watchKey(s, slot, a[i]); }
+        ok(out);
+        return;
+    }
+    if (code === UNWATCH) { unwatchAll(s, slot); ok(out); return; }
+    if (code === SUBSCRIBE || code === PSUBSCRIBE || code === SSUBSCRIBE) {
+        if (s.clients[slot].multi) { error(out, "ERR Command not allowed inside a transaction"); return; }
+        for (const i of range(1, a.length)) {
+            const ch = a[i];
+            if (code === SUBSCRIBE) {
+                if (s.clients[slot].channels.set(ch, true)) { subscribeTo(s.channels, ch, slot); }
+                subReply(out, resp, "subscribe", ch, subscriptions(s, slot), false);
+            } else if (code === PSUBSCRIBE) {
+                if (s.clients[slot].patterns.set(ch, true)) { subscribeTo(s.patterns, ch, slot); }
+                subReply(out, resp, "psubscribe", ch, subscriptions(s, slot), false);
+            } else {
+                if (s.clients[slot].shardChannels.set(ch, true)) { subscribeTo(s.shardChannels, ch, slot); }
+                subReply(out, resp, "ssubscribe", ch, s.clients[slot].shardChannels.size(), false);
+            }
+        }
+        return;
+    }
+    if (code === UNSUBSCRIBE || code === PUNSUBSCRIBE || code === SUNSUBSCRIBE) {
+        let names: Vec<bytes> = [];
+        if (a.length > 1) { names = a.slice(1, a.length); }
+        else if (code === UNSUBSCRIBE) { names = s.clients[slot].channels.keys(); }
+        else if (code === PUNSUBSCRIBE) { names = s.clients[slot].patterns.keys(); }
+        else { names = s.clients[slot].shardChannels.keys(); }
+        let kind = "unsubscribe";
+        if (code === PUNSUBSCRIBE) { kind = "punsubscribe"; } else if (code === SUNSUBSCRIBE) { kind = "sunsubscribe"; }
+        if (names.length === 0) {
+            let n = subscriptions(s, slot); if (code === SUNSUBSCRIBE) { n = 0; }
+            subReply(out, resp, kind, b"", n, true);
+            return;
+        }
+        for (const ch of names) {
+            if (code === UNSUBSCRIBE) {
+                if (s.clients[slot].channels.delete(ch)) { unsubscribeFrom(s.channels, ch, slot); }
+                subReply(out, resp, kind, ch, subscriptions(s, slot), false);
+            } else if (code === PUNSUBSCRIBE) {
+                if (s.clients[slot].patterns.delete(ch)) { unsubscribeFrom(s.patterns, ch, slot); }
+                subReply(out, resp, kind, ch, subscriptions(s, slot), false);
+            } else {
+                if (s.clients[slot].shardChannels.delete(ch)) { unsubscribeFrom(s.shardChannels, ch, slot); }
+                subReply(out, resp, kind, ch, s.clients[slot].shardChannels.size(), false);
+            }
+        }
+        return;
+    }
+    if (code === PUBLISH || code === SPUBLISH) { integer(out, publish(s, a[1], a[2], code === SPUBLISH, out)); return; }
+    if (code === PUBSUB) { pubsub(s, a, out); return; }
+    if (code === CLIENT) { client(s, slot, a, out); return; }
+    if (code === INFO) { let mine = b""; stats(s, mine); info(s, a, [mine], out); return; }
+    if (code === CONFIG) { config(s, slot, a, out); return; }
+    if (code === COMMAND) { commandInfo(s, a, out); return; }
+    if (code === TIME) {
+        const t = sys.time();
+        array(out, 2); bulkText(out, `${t / 1000}`); bulkText(out, `${(t % 1000) * 1000}`);
+        return;
+    }
+    if (code === SAVE || code === BGSAVE || code === BGREWRITEAOF) {
+        // The log is the store: a save makes what is written durable now.
+        if (s.persist) { logged(s); syncNow(s); }
+        s.lastSave = s.ks.now / 1000;
+        if (code === SAVE) { ok(out); }
+        else if (code === BGSAVE) { simple(out, "Background saving started"); }
+        else { simple(out, "Background append only file rewriting started"); }
+        return;
+    }
+    if (code === LASTSAVE) { integer(out, s.lastSave); return; }
+    if (code === WAITAOF) {
+        if (!s.persist) {
+            error(out, "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
+            return;
+        }
+        logged(s); syncNow(s);
+        array(out, 2); integer(out, 1); integer(out, 0);
+        return;
+    }
+    if (code === SHUTDOWN) {
+        let save = s.persist;
+        for (const arg of a) { if (isWord(arg, "nosave")) { save = false; } }
+        if (s.persist) { logged(s); if (save) { syncNow(s); } }
+        // One shard's part: its log is safe, and the client's shard ends the process (finish).
+        if (s.threads > 1) { ok(out); return; }
+        sys.exit(0);
+        return;
+    }
+    if (code === DEBUG) {
+        if (isWord(a[1], "sleep") && a.length === 3) {
+            const n = intOf(a[2]);
+            // The shard waits with it: at most an hour, which no product of a client's number passes.
+            if (n !== undefined && (n < 0 || n > 3600)) { error(out, "ERR value is out of range"); return; }
+            if (n !== undefined) { Task.sleep(n * 1000); }
+            ok(out);
+            return;
+        }
+        if (isWord(a[1], "reload")) {
+            if (s.persist) { logged(s); syncNow(s); reload(s); }
+            ok(out);
+            return;
+        }
+        if (
+            isWord(a[1], "set-active-expire")
+                || isWord(a[1], "quicklist-packed-threshold")
+                || isWord(a[1], "stringmatch-len")
+                || isWord(a[1], "change-repl-id")
+        ) {
+            ok(out);
+            return;
+        }
+        if (isWord(a[1], "object") && a.length === 3) {
+            const found = s.ks.find(s.clients[slot].db, a[2]);
+            if (found < 0) { error(out, "ERR no such key"); s.ks.entries.length = 0; return; }
+            const kind = kindName(s.ks.entries[found].kind);
+            const size = s.ks.dump(found).length;
+            s.ks.entries.length = 0;
+            simple(out, `Value at:0 refcount:1 encoding:${kind} serializedlength:${size} lru:0 lru_seconds_idle:0`);
+            return;
+        }
+        error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try DEBUG HELP.`);
+        return;
+    }
+    if (code === MEMORY) {
+        if (isWord(a[1], "usage") && a.length >= 3) {
+            const found = s.ks.find(s.clients[slot].db, a[2]);
+            if (found < 0) { nil(out, resp); } else { integer(out, a[2].length + s.ks.dump(found).length + 32); }
+            s.ks.entries.length = 0;
+            return;
+        }
+        if (isWord(a[1], "doctor")) { bulkText(out, "Sam, I have no memory problems"); return; }
+        if (isWord(a[1], "purge")) { ok(out); return; }
+        if (isWord(a[1], "stats")) {
+            map(out, 3, resp);
+            bulkText(out, "keys.count"); integer(out, s.ks.store.count());
+            bulkText(out, "log.bytes"); integer(out, s.ks.store.logBytes);
+            bulkText(out, "index.bytes"); integer(out, s.ks.store.indexBytes());
+            return;
+        }
+        error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try MEMORY HELP.`);
+        return;
+    }
+    if (code === SLOWLOG) {
+        if (isWord(a[1], "get")) { array(out, 0); }
+        else if (isWord(a[1], "len")) { integer(out, 0); }
+        else if (isWord(a[1], "reset")) { ok(out); }
+        else { error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try SLOWLOG HELP.`); }
+        return;
+    }
+    if (code === LATENCY) {
+        if (isWord(a[1], "reset")) {
+            integer(out, 0);
+        } else if (isWord(a[1], "doctor")) {
+            bulkText(out, "No latency spikes.");
+        } else {
+            array(out, 0);
+        }
+        return;
+    }
+    if (code === WAIT) { integer(out, 0); return; }
+    if (code === READONLY || code === READWRITE || code === ASKING) {
+        error(out, "ERR This instance has cluster support disabled");
+        return;
+    }
+    if (code === CLUSTER) { cluster(s, slot, a, out); return; }
+    if (code === ROLE) { array(out, 3); bulkText(out, "master"); integer(out, 0); array(out, 0); return; }
+    if (code === LOLWUT) { verbatimOrBulk(out, `VokDB ver. ${version()}\n`, resp); return; }
+    if (
+        code === EVAL
+            || code === EVALSHA
+            || code === EVAL_RO
+            || code === EVALSHA_RO
+            || code === FCALL
+            || code === FCALL_RO
+    ) {
+        const r = evalCommand(s, slot, spec, a, out);
+        return;
+    }
+    if (code === SCRIPT) { script(s, a, out); return; }
+    if (code === FUNCTION) { functionCommand(s, a, out); return; }
+    if (code >= FT_CREATE && code <= FT_SYNDUMP) { searchCommand(s, code, a, out); return; }
+    error(out, "ERR unknown command");
+}
+/** DEBUG RELOAD: the key space again from the log. */
+function reload(s: mut Server): void {
+    let dir: Dir | undefined = undefined;
+    try { dir = sys.directory(`${s.options.dir}/shard-${s.me}`); } catch { return; }
+    s.ks = new Keyspace(s.options.databases, sys.entropy(), SEGMENT_BYTES);
+    s.ks.now = sys.time(); s.ks.shards = s.threads;
+    s.ks.store.budget = logBudget(s);
+    try { s.ks.recover(dir!); } catch (e) {
+        sys.fail(`vokdb kv: reload: ${e.message()}`);
+    }
+    restoreIndexes(s);
+}
+function verbatimOrBulk(out: mut bytes, text: string, resp: i64): void {
+    if (resp >= 3) { verbatim(out, text, resp); } else { bulkText(out, text); }
+}
+function hello(s: mut Server, slot: i64, a: Vec<bytes>, out: mut bytes): void {
+    let proto = s.clients[slot].resp;
+    let i: i64 = 1;
+    if (a.length > 1) {
+        const n = intOf(a[1]);
+        if (n === undefined) { error(out, "ERR Protocol version is not an integer or out of range"); return; }
+        if (n < 2 || n > 3) { error(out, "NOPROTO unsupported protocol version"); return; }
+        proto = n;
+        i = 2;
+    }
+    let name = s.clients[slot].name; let setName = false;
+    while (i < a.length) {
+        if (isWord(a[i], "auth") && i + 2 < a.length) {
+            const roles = s.options.roles.load();
+            if (s.options.password === "" && roles.size() === 0 && isWord(a[i + 1], "default")) { i += 3; continue; }
+            let role = "";
+            try { role = authenticate(roles, s.options.password, [a[i], a[i + 1], a[i + 2]]); } catch {
+                error(out, "WRONGPASS invalid username-password pair or user is disabled.");
+                return;
+            }
+            s.clients[slot].authed = true;
+            s.clients[slot].role = role;
+            i += 3;
+            continue;
+        }
+        if (isWord(a[i], "setname") && i + 1 < a.length) { name = a[i + 1]; setName = true; i += 2; continue; }
+        error(out, `ERR Syntax error in HELLO option '${textOf(a[i])}'`);
+        return;
+    }
+    if (!s.clients[slot].authed) {
+        error(
+            out,
+            "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time"
+        );
+        return;
+    }
+    if (setName) { s.clients[slot].name = name; }
+    s.clients[slot].resp = proto;
+    map(out, 7, proto);
+    bulkText(out, "server"); bulkText(out, "redis");
+    bulkText(out, "version"); bulkText(out, version());
+    bulkText(out, "proto"); integer(out, proto);
+    bulkText(out, "id"); integer(out, s.clients[slot].id);
+    bulkText(out, "mode"); bulkText(out, "standalone");
+    bulkText(out, "role"); bulkText(out, "master");
+    bulkText(out, "modules"); array(out, 0);
+}
+
+// ---- pub/sub ------------------------------------------------------------------------------------
+
+function unsubscribeFrom(m: mut Map<bytes, Vec<i64>>, ch: bytes, slot: i64): void {
+    const v = m.get(ch);
+    if (v === undefined) { return; }
+    let kept: Vec<i64> = [];
+    for (const x of v) { if (x !== slot) { kept.push(x); } }
+    if (kept.length === 0) { m.delete(ch); } else { m.set(ch, kept); }
+}
+function subscribeTo(m: mut Map<bytes, Vec<i64>>, ch: bytes, slot: i64): void {
+    let v = m.get(ch) ?? [];
+    v.push(slot);
+    m.set(ch, v);
+}
+function subReply(out: mut bytes, resp: i64, kind: string, ch: bytes, count: i64, isNil: bool): void {
+    pushHeader(out, 3, resp);
+    bulkText(out, kind);
+    if (isNil) { nil(out, resp); } else { bulk(out, ch); }
+    integer(out, count);
+}
+/** Delivers the message to this shard's subscribers: how many got it. */
+function publish(s: mut Server, ch: bytes, msg: bytes, shard: bool, out: mut bytes): i64 {
+    let n: i64 = 0;
+    s.published += 1;
+    let subs: Vec<i64> = [];
+    if (shard) { subs = s.shardChannels.get(ch) ?? subs; } else { subs = s.channels.get(ch) ?? subs; }
+    for (const slot of subs) {
+        let m = b"";
+        pushHeader(m, 3, s.clients[slot].resp);
+        bulkText(m, shard ? "smessage" : "message");
+        bulk(m, ch); bulk(m, msg);
+        deliver(s, slot, m, out);
+        n += 1;
+    }
+    if (shard) { return n; }
+    for (const p of s.patterns.keys()) {
+        if (!globMatch(p, ch)) { continue; }
+        for (const slot of s.patterns.get(p)!) {
+            let m = b"";
+            pushHeader(m, 4, s.clients[slot].resp);
+            bulkText(m, "pmessage"); bulk(m, p); bulk(m, ch); bulk(m, msg);
+            deliver(s, slot, m, out);
+            n += 1;
+        }
+    }
+    return n;
+}
+function pubsub(s: mut Server, a: Vec<bytes>, out: mut bytes): void {
+    const sub = lowerBytes(a[1]);
+    if (sub === utf8("channels") || sub === utf8("shardchannels")) {
+        let names: Vec<bytes> = [];
+        let src = s.channels.keys();
+        if (sub === utf8("shardchannels")) { src = s.shardChannels.keys(); }
+        for (const ch of src) { if (a.length < 3 || globMatch(a[2], ch)) { names.push(ch); } }
+        array(out, names.length);
+        for (const n of names) { bulk(out, n); }
+        return;
+    }
+    if (sub === utf8("numsub") || sub === utf8("shardnumsub")) {
+        array(out, 2 * (a.length - 2));
+        for (const i of range(2, a.length)) {
+            bulk(out, a[i]);
+            let n: i64 = 0;
+            const v = sub === utf8("numsub") ? s.channels.get(a[i]) : s.shardChannels.get(a[i]);
+            if (v !== undefined) { n = v.length; }
+            integer(out, n);
+        }
+        return;
+    }
+    if (sub === utf8("numpat")) { integer(out, s.patterns.size()); return; }
+    error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try PUBSUB HELP.`);
+}
+
+// ---- administration -----------------------------------------------------------------------------
+
+function clientLine(s: Server, slot: i64): string {
+    const c = s.clients[slot];
+    let flags = "N";
+    if (c.multi) {
+        flags = "x";
+    } else if (c.blocked || c.polling) {
+        flags = "b";
+    } else if (c.channels.size() + c.patterns.size() + c.shardChannels.size() > 0) {
+        flags = "P";
+    }
+    let multi: i64 = -1; if (c.multi) { multi = c.queued.length; }
+    const fd = c.stream!.handle();
+    return `id=${c.id} addr=${peerOf(c.stream!)} laddr=${s.options.host}:${s.options.port} fd=${fd} name=${textOf(c.name)} age=${(s.ks.now - c.created) / 1000} idle=${(s.ks.now - c.last) / 1000} flags=${flags} db=${c.db} sub=${c.channels.size()} psub=${c.patterns.size()} ssub=${c.shardChannels.size()} multi=${multi} watch=${c.watched.length} qbuf=${c.buf.length} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd=${c.command} user=default redir=-1 resp=${c.resp} lib-name=${c.lib} lib-ver=`;
+}
+function client(s: mut Server, slot: i64, a: Vec<bytes>, out: mut bytes): void {
+    const sub = lowerBytes(a[1]);
+    const resp = s.clients[slot].resp;
+    if (sub === utf8("id")) { integer(out, s.clients[slot].id); return; }
+    if (sub === utf8("getname")) {
+        if (s.clients[slot].name.length === 0) { nil(out, resp); } else { bulk(out, s.clients[slot].name); }
+        return;
+    }
+    if (sub === utf8("setname") && a.length === 3) {
+        for (const b of a[2]) {
+            if (b <= 32u || b > 126u) {
+                error(out, "ERR Client names cannot contain spaces, newlines or special characters.");
+                return;
+            }
+        }
+        s.clients[slot].name = a[2];
+        ok(out);
+        return;
+    }
+    if (sub === utf8("setinfo") && a.length === 4) {
+        if (isWord(a[2], "lib-name")) { s.clients[slot].lib = textOf(a[3]); }
+        ok(out);
+        return;
+    }
+    if (sub === utf8("info")) { verbatimOrBulk(out, `${clientLine(s, slot)}\n`, resp); return; }
+    if (sub === utf8("list")) {
+        let text = "";
+        for (const i of range(0, s.clients.length)) {
+            if (s.clients[i].live && s.clients[i].stream !== undefined) { text = `${text}${clientLine(s, i)}\n`; }
+        }
+        verbatimOrBulk(out, text, resp);
+        return;
+    }
+    if (sub === utf8("kill")) {
+        let target: i64 = -1;
+        if (a.length === 4 && isWord(a[2], "id")) {
+            const n = intOf(a[3]);
+            if (n === undefined) { error(out, "ERR client-id should be greater than 0"); return; }
+            target = n;
+        }
+        let killed: i64 = 0;
+        for (const i of range(0, s.clients.length)) {
+            if (s.clients[i].live && s.clients[i].stream !== undefined && s.clients[i].id === target) {
+                killed += 1;
+                if (i === s.cur) { s.clients[i].quit = true; } else { disconnect(s, i); }
+            }
+        }
+        if (a.length === 3) { if (killed === 0) { error(out, "ERR No such client"); } else { ok(out); } return; }
+        integer(out, killed);
+        return;
+    }
+    if (sub === utf8("unblock") && a.length >= 3) {
+        const n = intOf(a[2]);
+        if (n === undefined) { error(out, "ERR value is not an integer or out of range"); return; }
+        const withError = a.length === 4 && isWord(a[3], "error");
+        for (const i of range(0, s.clients.length)) {
+            // The client itself, or a command another shard's client waits on here.
+            const mine = s.clients[i].remote < 0 ? s.clients[i].id === n : s.clients[i].remoteId === n;
+            if (s.clients[i].live && s.clients[i].blocked && mine) {
+                if (withError) {
+                    let m = b""; error(m, "UNBLOCKED client unblocked via CLIENT UNBLOCK");
+                    unblock(s, i);
+                    s.clients[i].deadline = 0;
+                    answer(s, i, s.clients[i].seqOut, m);
+                    goOn(s, i);
+                } else { retry(s, i, false); }
+                integer(out, 1);
+                return;
+            }
+        }
+        integer(out, 0);
+        return;
+    }
+    if (
+        sub === utf8("reply")
+            || sub === utf8("no-evict")
+            || sub === utf8("no-touch")
+            || sub === utf8("pause")
+            || sub === utf8("unpause")
+    ) {
+        ok(out);
+        return;
+    }
+    if (isWord(sub, "tracking") || isWord(sub, "caching") || isWord(sub, "getredir") || isWord(sub, "trackinginfo")) {
+        trackingCommand(s, slot, a, out);
+        return;
+    }
+    if (sub === utf8("help")) {
+        array(out, 1);
+        simple(
+            out,
+            "CLIENT <subcommand>: ID, GETNAME, SETNAME, SETINFO, INFO, LIST, KILL, UNBLOCK, REPLY, NO-EVICT, NO-TOUCH,"
+                + " TRACKING, CACHING, GETREDIR, TRACKINGINFO"
+        );
+        return;
+    }
+    error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try CLIENT HELP.`);
+}
+/** The counters of this shard INFO adds up over the shards, as a RESP array of integers: STATS_FIXED counters, then the
+ * keys and the keys with an expiry of each database. */
+const STATS_FIXED: i64 = 17;
+function stats(s: mut Server, out: mut bytes): void {
+    let live: i64 = 0; let blocked: i64 = 0; let pubsubClients: i64 = 0;
+    for (const c of s.clients) {
+        if (c.live && c.stream !== undefined) {
+            live += 1;
+            if (c.blocked || c.polling) { blocked += 1; }
+            if (c.channels.size() + c.patterns.size() + c.shardChannels.size() > 0) { pubsubClients += 1; }
+        }
+    }
+    const st = s.ks.store;
+    const fixed = [
+        live,
+        blocked,
+        pubsubClients,
+        usedMemory(s),
+        st.logBytes,
+        st.indexBytes(),
+        st.liveBytes,
+        s.ks.changed,
+        s.commands,
+        s.connections, s.ks.expiredKeys, s.evicted, s.ks.hits, s.ks.misses, s.channels.size(), s.patterns.size(),
+        s.shardChannels.size()
+    ];
+    array(out, STATS_FIXED + 2 * s.options.databases + 1);
+    for (const n of fixed) { integer(out, n); }
+    for (const db of range(0, s.options.databases)) {
+        integer(out, s.ks.size(db));
+        integer(out, s.ks.store.expiring(db));
+    }
+    // One extra element (INFO commandstats): this shard's calls of each command code, "code=calls" joined by ",".
+    let calls = "";
+    for (const [code, n] of s.commandCalls) { calls = calls === "" ? `${code}=${n}` : `${calls},${code}=${n}`; }
+    bulkText(out, calls);
+}
+/** The name COMMANDSTATS reports for CODE, from the command table (its first name of CODE). */
+function commandName(s: Server, code: i64): string {
+    for (const [key, sp] of s.table) {
+        if (utf8(sp.name) === key && sp.code === code) { return sp.name; }
+    }
+    return `${code}`;
+}
+/** INFO: the sections asked, with the shards' counters (stats) added up. */
+function info(s: mut Server, a: Vec<bytes>, parts: Vec<bytes>, out: mut bytes): void {
+    let want = new Map<string, bool>();
+    for (const i of range(1, a.length)) { want.set(string(lowerBytes(a[i])), true); }
+    const all = want.size() === 0 || want.has("all") || want.has("everything") || want.has("default");
+    let n: Vec<i64> = new Array(STATS_FIXED + 2 * s.options.databases).fill(0);
+    let calls = new Map<i64, i64>();
+    for (const p of parts) {
+        const e = elements(p);
+        for (const i of range(0, e.length)) { if (i < n.length) { n[i] += integerOf(e[i]) ?? 0; } }
+        if (e.length > n.length) {
+            const blob = textPayload(e[n.length]) ?? b"";
+            if (blob.length > 0) {
+                for (const pair of string(blob).split(",")) {
+                    const at = pair.indexOf("=");
+                    if (at < 0) { continue; }
+                    const code = intOf(utf8(pair.slice(0, at))) ?? 0;
+                    const had = calls.get(code) ?? 0;
+                    calls.set(code, had + (intOf(utf8(pair.slice(at + 1))) ?? 0));
+                }
+            }
+        }
+    }
+    const wantCommandstats = want.has("commandstats") || want.has("all") || want.has("everything");
+    let text = "";
+    if (all || want.has("server")) {
+        text = `${text}# Server\r\nredis_version:${version()}\r\nvokdb_version:1.0.0\r\nredis_mode:standalone\r\nos:Linux\r\narch_bits:64\r\nmultiplexing_api:epoll\r\nio_threads_active:${s.threads > 1 ? 1 : 0}\r\nshards:${s.threads}\r\nprocess_id:0\r\ntcp_port:${s.options.port}\r\nuptime_in_seconds:${(s.ks.now - s.started) / 1000}\r\nuptime_in_days:${(s.ks.now - s.started) / 86400000}\r\nhz:10\r\n\r\n`;
+    }
+    if (all || want.has("clients")) {
+        text = `${text}# Clients\r\nconnected_clients:${n[0]}\r\nblocked_clients:${n[1]}\r\npubsub_clients:${n[2]}\r\nmaxclients:10000\r\n\r\n`;
+    }
+    if (all || want.has("memory")) {
+        text = `${text}# Memory\r\nused_memory:${n[3]}\r\nused_memory_rss:${Memory.residentBytes()}\r\nused_memory_log:${n[4]}\r\nused_memory_index:${n[5]}\r\nmaxmemory:${s.options.maxmemory}\r\nmaxmemory_policy:${s.options.policy}\r\n\r\n`;
+    }
+    if (all || want.has("persistence")) {
+        text = `${text}# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:${n[7]}\r\nrdb_last_save_time:${s.lastSave}\r\naof_enabled:${s.persist ? 1 : 0}\r\naof_current_size:${n[4]}\r\naof_base_size:${n[6]}\r\n\r\n`;
+    }
+    if (all || want.has("stats")) {
+        text = `${text}# Stats\r\ntotal_connections_received:${n[9]}\r\ntotal_commands_processed:${n[8]}\r\nexpired_keys:${n[10]}\r\nevicted_keys:${n[11]}\r\nkeyspace_hits:${n[12]}\r\nkeyspace_misses:${n[13]}\r\npubsub_channels:${n[14]}\r\npubsub_patterns:${n[15]}\r\npubsubshard_channels:${n[16]}\r\n\r\n`;
+    }
+    if (all || want.has("replication")) {
+        text = `${text}# Replication\r\nrole:master\r\nconnected_slaves:0\r\nmaster_repl_offset:0\r\n\r\n`;
+    }
+    if (wantCommandstats) {
+        text = `${text}# Commandstats\r\n`;
+        for (const [code, calledTimes] of calls) {
+            if (calledTimes > 0) {
+                const name = commandName(s, code).toLowerCase();
+                text =
+                    `${text}cmdstat_${name}:calls=${calledTimes},usec=0,usec_per_call=0.00,rejected_calls=0,failed_calls=0\r\n`
+                ;
+            }
+        }
+        text = `${text}\r\n`;
+    }
+    if (all || want.has("cpu")) { text = `${text}# CPU\r\nused_cpu_sys:0.0\r\nused_cpu_user:0.0\r\n\r\n`; }
+    if (all || want.has("cluster")) { text = `${text}# Cluster\r\ncluster_enabled:0\r\n\r\n`; }
+    if (all || want.has("keyspace")) {
+        text = `${text}# Keyspace\r\n`;
+        for (const db of range(0, s.options.databases)) {
+            const keys = n[STATS_FIXED + 2 * db];
+            if (keys > 0) {
+                text = `${text}db${db}:keys=${keys},expires=${n[STATS_FIXED + 2 * db + 1]},avg_ttl=0,subexpiry=0\r\n`;
+            }
+        }
+        text = `${text}\r\n`;
+    }
+    bulkText(out, text);
+}
+function config(s: mut Server, slot: i64, a: Vec<bytes>, out: mut bytes): void {
+    const sub = lowerBytes(a[1]);
+    const resp = s.clients[slot].resp;
+    if (sub === utf8("get")) {
+        if (a.length < 3) { error(out, "ERR wrong number of arguments for 'config|get' command"); return; }
+        let names: Vec<string> = [];
+        for (const name of s.params.keys()) {
+            for (const i of range(2, a.length)) {
+                if (globMatch(lowerBytes(a[i]), utf8(name))) { names.push(name); break; }
+            }
+        }
+        map(out, names.length, resp);
+        for (const n of names) { bulkText(out, n); bulkText(out, s.params.get(n)!); }
+        return;
+    }
+    if (sub === utf8("set")) {
+        if (a.length < 4 || a.length % 2 !== 0) {
+            error(out, "ERR wrong number of arguments for 'config|set' command");
+            return;
+        }
+        let i: i64 = 2;
+        while (i < a.length) {
+            const name = string(lowerBytes(a[i])); const value = textOf(a[i + 1]);
+            if (!s.params.has(name)) {
+                error(out, `ERR Unknown option or number of args for CONFIG SET - '${name}'`);
+                return;
+            }
+            if (name === "appendfsync" && !(value === "always" || value === "everysec" || value === "no")) {
+                error(
+                    out,
+                    "ERR CONFIG SET failed (possibly related to argument 'appendfsync') - argument(s) must be one of the following: always, everysec, no"
+                );
+                return;
+            }
+            if (name === "maxmemory" && memorySize(value) === undefined) {
+                error(
+                    out,
+                    "ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument couldn't be parsed into an integer"
+                );
+                return;
+            }
+            if (
+                name === "port"
+                    || name === "bind"
+                    || name === "databases"
+                    || name === "dir"
+                    || name === "appendonly"
+                    || name === "cluster-enabled"
+                    || name === "requirepass"
+                    || name === "io-threads"
+            ) {
+                if (value !== s.params.get(name)!) {
+                    error(
+                        out,
+                        `ERR CONFIG SET failed (possibly related to argument '${name}') - can't set immutable config`
+                    );
+                    return;
+                }
+            }
+            i += 2;
+        }
+        i = 2;
+        while (i < a.length) {
+            const name = string(lowerBytes(a[i])); const value = textOf(a[i + 1]);
+            s.params.set(name, value);
+            if (name === "appendfsync") { s.options.appendfsync = value; s.always = value === "always"; }
+            if (name === "maxmemory") {
+                s.options.maxmemory = memorySize(value)!;
+                s.budget = memoryBudget(s.options); s.ks.store.budget = logBudget(s);
+            }
+            if (name === "maxmemory-policy") { s.options.policy = value; }
+            i += 2;
+        }
+        ok(out);
+        return;
+    }
+    if (sub === utf8("resetstat")) {
+        s.commands = 0;
+        s.commandCalls = new Map();
+        s.connections = 0;
+        s.ks.hits = 0;
+        s.ks.misses = 0;
+        s.ks.expiredKeys = 0;
+        ok(out);
+        return;
+    }
+    if (sub === utf8("rewrite")) { ok(out); return; }
+    error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try CONFIG HELP.`);
+}
+function commandEntry(spec: Spec, out: mut bytes, resp: i64): void {
+    array(out, 10);
+    bulkText(out, spec.name);
+    integer(out, spec.arity);
+    set(out, spec.flags.length, resp);
+    for (const f of spec.flags) { simple(out, f); }
+    integer(out, spec.first); integer(out, spec.last); integer(out, spec.step);
+    set(out, 0, resp); array(out, 0); array(out, 0); array(out, 0);
+}
+/** Each command once (the table names each in two cases). */
+function specs(s: Server): Vec<Spec> {
+    let out: Vec<Spec> = [];
+    for (const [name, sp] of s.table) { if (utf8(sp.name) === name) { out.push(sp); } }
+    return out;
+}
+function commandInfo(s: mut Server, a: Vec<bytes>, out: mut bytes): void {
+    const resp: i64 = 2;
+    if (a.length === 1) {
+        const all = specs(s);
+        array(out, all.length);
+        for (const sp of all) { commandEntry(sp, out, resp); }
+        return;
+    }
+    const sub = lowerBytes(a[1]);
+    if (sub === utf8("count")) { integer(out, specs(s).length); return; }
+    if (sub === utf8("list")) {
+        const all = specs(s);
+        array(out, all.length);
+        for (const sp of all) { bulkText(out, sp.name); }
+        return;
+    }
+    if (sub === utf8("docs")) { map(out, 0, resp); return; }
+    if (sub === utf8("info")) {
+        array(out, a.length - 2);
+        for (const i of range(2, a.length)) {
+            const sp = specOf(s.table, a[i]);
+            if (sp !== undefined) { commandEntry(sp, out, resp); } else { nilArray(out, resp); }
+        }
+        return;
+    }
+    if (sub === utf8("getkeys") || sub === utf8("getkeysandflags")) {
+        if (a.length < 3) { error(out, "ERR wrong number of arguments for 'command|getkeys' command"); return; }
+        const sp = specOf(s.table, a[2]);
+        if (sp === undefined) { error(out, "ERR Invalid command specified"); return; }
+        const rest = a.slice(2, a.length);
+        if ((sp.arity > 0 && rest.length !== sp.arity) || (sp.arity < 0 && rest.length < -sp.arity)) {
+            error(out, "ERR Invalid number of arguments specified for command");
+            return;
+        }
+        const keys = keysOf(sp, rest);
+        if (keys.length === 0) { error(out, "ERR The command has no key arguments"); return; }
+        array(out, keys.length);
+        for (const k of keys) {
+            if (sub === utf8("getkeys")) { bulk(out, k); } else { array(out, 2); bulk(out, k); array(out, 0); }
+        }
+        return;
+    }
+    error(out, `ERR unknown subcommand '${textOf(a[1])}'. Try COMMAND HELP.`);
+}
+/** CLUSTER KEYSLOT, COUNTKEYSINSLOT and GETKEYSINSLOT work as in a standalone Redis; the rest needs cluster mode. */
+function cluster(s: mut Server, slot: i64, a: Vec<bytes>, out: mut bytes): void {
+    const sub = lowerBytes(a[1]);
+    if (sub === utf8("keyslot") && a.length === 3) { integer(out, keySlot(a[2])); return; }
+    if ((sub === utf8("countkeysinslot") && a.length === 3) || (sub === utf8("getkeysinslot") && a.length === 4)) {
+        const n = intOf(a[2]);
+        let count: Option<i64> = -1;
+        if (a.length === 4) { count = intOf(a[3]); }
+        if (n === undefined || count === undefined || n < 0 || n >= CLUSTER_SLOTS || (a.length === 4 && count < 0)) {
+            error(out, "ERR Invalid slot or number of keys");
+            return;
+        }
+        let keys: Vec<bytes> = [];
+        for (const k of s.ks.keys(s.clients[slot].db)) { if (keySlot(k) === n) { keys.push(k); } }
+        if (a.length === 3) { integer(out, keys.length); return; }
+        let m = keys.length; if (count < m) { m = count; }
+        array(out, m);
+        for (const i of range(0, m)) { bulk(out, keys[i]); }
+        return;
+    }
+    error(out, "ERR This instance has cluster support disabled");
+}
+
+// ---- search -------------------------------------------------------------------------------------
+
+const INDEXES_FILE = "indexes";
+/** Whether every shard has a part in search command CODE: those on the indexes, and those that change what every
+ * shard keeps. Reads of the aliases, dictionaries, synonyms and settings, which every shard holds alike, run here. */
+function searchEverywhere(code: i64, a: Vec<bytes>): bool {
+    if (code === FT_LIST || code === FT_EXPLAIN || code === FT_EXPLAINCLI || code === FT_DICTDUMP || code === FT_SYNDUMP
+        || code === FT_CURSOR) {
+            return false;
+        }
+    if (code === FT_CONFIG) { return isWord(a[1], "set"); }
+    return code >= FT_CREATE && code <= FT_SYNDUMP;
+}
+/** The arguments each shard runs for a fanned search command: a part to merge, or the command itself. */
+function searchPart(code: i64, a: Vec<bytes>): Vec<bytes> {
+    if (code === FT_SEARCH || code === FT_AGGREGATE || code === FT_INFO || code === FT_PROFILE) { return shardPart(a); }
+    return a;
+}
+/** The merged answer of a fanned search command, or false when the shards' first answer is it. */
+function mergeSearchParts(s: mut Server, code: i64, a: Vec<bytes>, parts: Vec<bytes>, out: mut bytes): bool {
+    if (code === FT_SEARCH) { mergeSearch(a, parts, out); return true; }
+    if (code === FT_AGGREGATE) { s.search.mergeAggregate(a, parts, s.me, s.threads, out); return true; }
+    if (code === FT_INFO) { s.search.mergeInfo(a, parts, out); return true; }
+    if (code === FT_SPELLCHECK) { mergeSpellcheck(parts, out); return true; }
+    if (code === FT_TAGVALS) { uniqueOf(parts, out); return true; }
+    if (code === FT_PROFILE) {
+        const inner = profiled(a);
+        if (inner === undefined) { return false; }
+        let r = b"";
+        mergeSearchParts(s, isWord(inner[0], "ft.search") ? FT_SEARCH : FT_AGGREGATE, inner, parts, r);
+        writeProfile(r, out);
+        return true;
+    }
+    return false;
+}
+/** The RediSearch commands on this shard; A ends with SHARD_PART for a shard's part of a fanned one. */
+function searchCommand(s: mut Server, code: i64, a: Vec<bytes>, out: mut bytes): void {
+    const part = a[a.length - 1] === SHARD_PART;
+    if (code === FT_LIST) { s.search.list(out); return; }
+    if (code === FT_INFO) { if (part) { s.search.infoPart(a, out); } else { s.search.info(a, [], out); } return; }
+    if (code === FT_TAGVALS) { s.search.tagvals(a, out); return; }
+    if (code === FT_EXPLAIN || code === FT_EXPLAINCLI) { s.search.explain(a, code === FT_EXPLAINCLI, out); return; }
+    if (code === FT_SPELLCHECK) { s.search.spellcheck(a, out); return; }
+    if (code === FT_DICTDUMP) { s.search.dict("dump", a, out); return; }
+    if (code === FT_SYNDUMP) { s.search.synonyms("dump", a, out); return; }
+    if (code === FT_CURSOR) { s.search.cursor(a, out); return; }
+    if (code === FT_PROFILE) {
+        const inner = profiled(a);
+        if (inner === undefined) { error(out, "ERR syntax error"); return; }
+        let r = b"";
+        searchCommand(s, isWord(inner[0], "ft.search") ? FT_SEARCH : FT_AGGREGATE, inner, r);
+        if (part) { out += r; } else { writeProfile(r, out); }
+        return;
+    }
+    // Moved out: each reads and writes the key space.
+    let search = s.search;
+    s.search = new Search();
+    let r = b"";
+    if (code === FT_CREATE) { search.create(s.ks, a, r); }
+    else if (code === FT_DROPINDEX) { search.drop(s.ks, a, r); }
+    else if (code === FT_ALTER) { search.alter(s.ks, a, r); }
+    else if (code === FT_AGGREGATE) { search.aggregate(s.ks, a, r); }
+    else if (code === FT_CONFIG) { search.configure(a, r); }
+    else if (code === FT_ALIASADD) { search.alias("add", a, r); }
+    else if (code === FT_ALIASUPDATE) { search.alias("update", a, r); }
+    else if (code === FT_ALIASDEL) { search.alias("del", a, r); }
+    else if (code === FT_DICTADD) { search.dict("add", a, r); }
+    else if (code === FT_DICTDEL) { search.dict("del", a, r); }
+    else if (code === FT_SYNUPDATE) { search.synonyms("update", a, r); }
+    else { search.search(s.ks, a, r); }
+    s.search = search;
+    s.ks.next();
+    noteTouched(s);
+    const reads = code === FT_SEARCH || code === FT_AGGREGATE || (code === FT_CONFIG && !isWord(a[1], "set"));
+    // A definition that was not saved is not answered OK: it would be gone after a restart.
+    if (!reads && !isError(r)) {
+        const failed = saveIndexes(s);
+        if (failed !== "") { r = b""; error(r, `ERR the index definitions were not saved: ${failed}`); }
+    }
+    out += r;
+}
+/** The indexes of the saved definitions, over the key space recovered. */
+function restoreIndexes(s: mut Server): void {
+    s.search = new Search();
+    if (s.persist) {
+        let saved: bytes | undefined = undefined;
+        saved = sys.readFile(`${s.options.dir}/shard-${s.me}/${INDEXES_FILE}`).maybe() ?? saved;
+        if (saved !== undefined) {
+            let search = new Search();
+            search.restore(s.ks, saved);
+            s.search = search;
+            s.ks.entries.length = 0;
+        }
+    }
+    track(s);
+}
+/** Saves the index definitions; why it failed, or "". */
+function saveIndexes(s: mut Server): string {
+    track(s);
+    if (!s.persist) { return ""; }
+    const path = `${s.options.dir}/shard-${s.me}/${INDEXES_FILE}`;
+    try { sys.replaceFile(path, s.search.saved()); } catch (e) { console.log(`vokdb kv: ${e.message()}`); return e.message(); }
+    return "";
+}
+
+// ---- scripts ------------------------------------------------------------------------------------
+
+// A script runs on its client's shard. With several shards it holds the cross lock, and the first command it runs on
+// another shard's keys pauses that shard until the script ends, so the script is atomic for every key it reads.
+
+/** A Lua that stands in the server while the shard's own runs (it is taken out for the run). */
+const IDLE: Lua.Lua = new Lua.Lua();
+
+/** EVAL, EVALSHA and their read-only forms: REPLIED, or LATER while another shard holds the cross lock. */
+function evalCommand(s: mut Server, slot: i64, spec: Spec, a: Vec<bytes>, out: mut bytes): i64 {
+    const code = spec.code;
+    const fcall = code === FCALL || code === FCALL_RO;
+    let e: Eval = {sha: b"", keys: [], argv: []};
+    let c: FunctionCall = {library: -1, name: b"", noWrites: false, keys: [], argv: []};
+    try {
+        if (fcall) {
+            c = s.scripts.parseCall(a);
+        } else {
+            e = s.scripts.parse(a, code === EVALSHA || code === EVALSHA_RO);
+        }
+    } catch (m) {
+        error(out, m);
+        return REPLIED;
+    }
+    if (code === FCALL_RO && !c.noWrites) {
+        error(out, "ERR Can not execute a script with write flag using *_ro command.");
+        return REPLIED;
+    }
+    let took = false;
+    if (s.threads > 1 && s.lock.load() !== s.me + 1) {
+        if (!s.lock.compareExchange(0, s.me + 1)) {
+            if (!s.waiting.includes(slot)) { s.waiting.push(slot); }
+            return LATER;
+        }
+        took = true;
+    }
+    const chunk = fcall ? s.scripts.libraries[c.library].chunk : s.scripts.chunks.get(e.sha)!;
+    const wasLocal = s.local;
+    const pausedBefore = s.paused.length;
+    s.local = true;
+    s.scriptSlot = slot;
+    s.scriptReadOnly = fcall ? c.noWrites : code === EVAL_RO || code === EVALSHA_RO || s.scripts.readOnly(e.sha);
+    let lua = s.scripts.lua;
+    s.scripts.lua = IDLE;
+    if (fcall) { runFunction(s, lua, chunk, c, s.clients[slot].resp, out); }
+    else { runScript(s, lua, chunk, e, s.clients[slot].resp, out); }
+    s.scripts.lua = lua;
+    s.local = wasLocal;
+    s.scriptSlot = -1;
+    while (s.paused.length > pausedBefore) {
+        const t = s.paused.pop()!;
+        Task.send(s.inboxes[t], hop(RESUME, s.me, []));
+    }
+    if (took) { s.lock.store(0); }
+    return REPLIED;
+}
+const FUNCTIONS_FILE = "functions";
+/** FUNCTION on this shard; a change of the libraries is saved beside the log (as FUNCTION DUMP's payload). */
+function functionCommand(s: mut Server, a: Vec<bytes>, out: mut bytes): void {
+    if (!s.scripts.functions(a, out) || !s.persist) { return; }
+    const path = `${s.options.dir}/shard-${s.me}/${FUNCTIONS_FILE}`;
+    try { sys.replaceFile(path, s.scripts.dumped()); } catch (e) { console.log(`vokdb kv: ${e.message()}`); }
+}
+/** The libraries saved beside the log. */
+function restoreFunctions(s: mut Server): void {
+    if (!s.persist) { return; }
+    let saved: bytes | undefined = undefined;
+    saved = sys.readFile(`${s.options.dir}/shard-${s.me}/${FUNCTIONS_FILE}`).maybe() ?? saved;
+    if (saved !== undefined) {
+        try { s.scripts.restoreLibraries(saved, "flush"); }
+        catch (e) { console.log(`vokdb kv: ${FUNCTIONS_FILE}: ${e}`); }
+    }
+}
+/** SCRIPT LOAD (every shard compiles it), EXISTS, FLUSH, KILL and HELP. */
+function script(s: mut Server, a: Vec<bytes>, out: mut bytes): void {
+    const sub = a[1];
+    if (isWord(sub, "load") && a.length === 3) {
+        try { const sha = s.scripts.load(a[2]); bulk(out, sha); } catch (m) { error(out, m); }
+        return;
+    }
+    if (isWord(sub, "exists") && a.length >= 3) {
+        array(out, a.length - 2);
+        for (const i of range(2, a.length)) { integer(out, s.scripts.has(a[i]) ? 1 : 0); }
+        return;
+    }
+    if (isWord(sub, "flush") && a.length <= 3) { s.scripts.flush(); ok(out); return; }
+    if (isWord(sub, "kill") && a.length === 2) { error(out, "NOTBUSY No scripts in execution right now."); return; }
+    if (isWord(sub, "help")) {
+        const lines = [
+            "SCRIPT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "EXISTS <sha1> [<sha1> ...]",
+            "    Return information about the existence of the scripts in the script cache.", "FLUSH [ASYNC|SYNC]",
+            "    Flush the Lua scripts cache.", "KILL", "    Kill the currently executing Lua script.", "LOAD <script>",
+            "    Load a script into the scripts cache without executing it.", "HELP", "    Print this help."
+        ];
+        array(out, lines.length);
+        for (const l of lines) { simple(out, l); }
+        return;
+    }
+    error(out, `ERR unknown subcommand or wrong number of arguments for '${textOf(sub)}'. Try SCRIPT HELP.`);
+}
+/** Pauses shard T for the running script, once. */
+function pauseFor(s: mut Server, t: i64): void {
+    if (t === s.me || s.paused.includes(t)) { return; }
+    const back = request(s, t, hop(PAUSE, s.me, [item(0, 0, 0, 0, [])]), PAUSED);
+    s.paused.push(t);
+}
+
+// The server as the Runner of its scripts (scripts.vok).
+
+export function Server.native(
+    self: mut Server, lua: mut Lua.Lua, id: i64, args: Vec<Lua.Lv>
+): Vec<Lua.Lv> throws Lua.LuaError {
+    return redisNative(self, lua, id, args);
+}
+export function Server.spec(self: Server, name: bytes): Option<Spec> { return specOf(self.table, name); }
+export function Server.readOnly(self: Server): bool { return self.scriptReadOnly; }
+export function Server.time(self: Server): i64 { return self.ks.now; }
+/** A command of the running script, in its client's database, answered in RESP2. */
+export function Server.run(self: mut Server, spec: Spec, a: Vec<bytes>, out: mut bytes): void {
+    const slot = self.scriptSlot;
+    if (self.threads === 1) { const r = apply(self, self.clients[slot].db, 2, spec, a, out, false); return; }
+    const keys = keysOf(spec, a);
+    if (keys.length === 0) { for (const t of range(0, self.threads)) { pauseFor(self, t); } }
+    for (const k of keys) { pauseFor(self, threadOf(k, self.threads)); }
+    const resp = self.clients[slot].resp;
+    self.clients[slot].resp = 2;
+    crossOne(self, slot, spec, a, out, false);
+    self.clients[slot].resp = resp;
+}

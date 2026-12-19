@@ -1,0 +1,1101 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Authenticated, bounded connection frames. Distinct derived keys bind Raft peer
+// identities and tenant clients. A fresh two-party nonce prevents packet replay.
+import {Stream} from "vok/system";
+import * as Crypto from "vok/crypto";
+import * as Tls from "vok/tls";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Codec from "@vok/storage/codec";
+import {ResourceContext, ResourceLease} from "@vok/storage/disk";
+import {Backend} from "@vok/storage/store";
+import {parseI64, base64Encode, base64Decode, writeU32LE} from "vok/text";
+export const MAX_FRAME: i64 = 67108864;
+/** The default transport memory budget of a client and of a node: one maximal
+ * backup reply reserves 4x its 32 MiB frame (128 MiB), beside ordinary calls. */
+export const TRANSPORT_MEMORY_BYTES: i64 = 268435456;
+export const MAX_ENDPOINTS: i64 = 32;
+export const MAX_NODES_TEXT: i64 = 65536;
+const MAX_AUTHORITY: i64 = 8192;
+/** The limit of one storage call from a client to a node, and of the authority's wait for one. */
+export const CLIENT_TIMEOUT_MS: i64 = 5000;
+/** The limit of a vote or an append: the answer shows that the peer lives, and a short limit finds a dead one. */
+export const PEER_TIMEOUT_MS: i64 = 400;
+/** The limit of a peer's other work (a put, a repair, a read of a copy): it syncs a file, which a busy disk holds for
+ * longer than the limit of an append. Under that limit, owners that lived gave no receipt and an upload failed with too
+ * few copies. Two such calls fit in CLIENT_TIMEOUT_MS, so the next owner can still take the copy of a dead one. */
+export const PEER_WORK_TIMEOUT_MS: i64 = 2000;
+export type Transport = | {kind: "tcp";} | {kind: "tls"; name: string; authority: bytes;};
+export type Endpoint = { id: i64; host: string; port: i64; backend: Backend; transport: Transport; };
+export function transportText(transport: Transport): string {
+    switch (transport.kind) {
+        case "tcp": { return ""; }
+        case "tls": {
+            const name = transport.name;
+            const authority = transport.authority;
+            return `,tls,${name},${base64Encode(authority)}`;
+        }
+    }
+}
+export function sameTransport(a: Transport, b: Transport): bool { return transportText(a) === transportText(b); }
+function validName(name: string): bool {
+    return name.byteLength > 0
+        && name.byteLength <= 253
+        && !name.includes(",")
+        && !name.includes(";")
+        && !name.includes("\u0000")
+        && !name.includes(" ")
+        && !name.includes("\n")
+        && !name.includes("\r");
+}
+function validTransport(transport: Transport): bool {
+    switch (transport.kind) {
+        case "tcp": { return true; }
+        case "tls": {
+            const name = transport.name; const authority = transport.authority;
+            return validName(name) && authority.length > 0 && authority.length <= MAX_AUTHORITY;
+        }
+    }
+}
+export type Request = { peer: i64; tenant: string; uid: i64; gid: i64; method: string; data: bytes; };
+export type Response = { ok: bool; error: string; data: bytes; };
+type FrameAdmission = {
+    context: ResourceContext;
+    lease: Option<ResourceLease>;
+    networkDone: bool;
+    actorPending: bool;
+    actorDone: bool;
+    bytes: i64;
+    released: Task.Atomic;
+};
+type ReplyState = {
+    channel: Task.Channel<Response>;
+    active: bool;
+    delivered: bool;
+    admission: Option<Ref<FrameAdmission>>;
+};
+/** A connection owns its single reply outside its deadline child. Closing
+ * revokes delivery before the owning task releases the channel. The actor can
+ * still finish a committed operation after its caller's deadline has elapsed. */
+export type MailboxReply = {_state: Ref<ReplyState>;};
+export function mailboxReply(): MailboxReply {
+    return {
+        _state: Memory.create(
+            (
+                { channel: Task.channel<Response>(1), active: true, delivered: false, admission: undefined }
+                satisfies ReplyState
+            )
+        )
+    };
+}
+export function mailboxReplyContext(context: ResourceContext): MailboxReply {
+    return { _state: Memory.create(
+        (
+            {
+                channel: Task.channel<Response>(1),
+                active: true,
+                delivered: false,
+                admission: Memory.create(
+                    (
+                        {
+                            context,
+                            lease: undefined,
+                            networkDone: false,
+                            actorPending: false,
+                            actorDone: false,
+                            bytes: 0,
+                            released: Task.atomic(0)
+                        }
+                        satisfies FrameAdmission
+                    )
+                )
+            }
+            satisfies ReplyState
+        )
+    ) };
+}
+type TakenLease = { context: ResourceContext; lease: ResourceLease; };
+function releaseFrame(admission: Ref<FrameAdmission>): void {
+    // Atomically transfer ownership of the lease out of FrameAdmission via Memory.update + CAS so it is released once.
+    const taken = Memory.update(admission, (frame: mut FrameAdmission): Option<TakenLease> => {
+        if (frame.networkDone && (!frame.actorPending || frame.actorDone) && frame.lease !== undefined) {
+            if (!frame.released.compareExchange(0, 1)) { return undefined; }
+            const lease = frame.lease!;
+            frame.lease = undefined;
+            return { context: frame.context, lease };
+        }
+        return undefined;
+    });
+    if (taken !== undefined) { taken.context.giveBack(taken.lease); }
+}
+export function MailboxReply.pending(self: MailboxReply): void {
+    const admission = Memory.load(self._state).admission;
+    if (admission !== undefined) {
+        Memory.update(admission, (frame: mut FrameAdmission): bool => {
+            frame.actorPending = true;
+            return true;
+        });
+    }
+}
+export function MailboxReply.deliver(self: MailboxReply, response: Response): bool {
+    const admission = Memory.load(self._state).admission;
+    if (admission !== undefined) {
+        Memory.update(admission, (frame: mut FrameAdmission): bool => {
+            frame.actorDone = true;
+            return true;
+        });
+        releaseFrame(admission);
+    }
+    // Read after the release, which can wait: the reply's state is decided and stored with no wait between.
+    return Memory.update(self._state, (state: mut ReplyState): bool => {
+        if (!state.active || state.delivered || !Task.trySend(state.channel, response)) { return false; }
+        state.delivered = true;
+        return true;
+    });
+}
+export function MailboxReply.receive(self: MailboxReply): Option<Response> {
+    const state = Memory.load(self._state);
+    if (!state.active) { return undefined; }
+    return Task.receive(state.channel);
+}
+export function MailboxReply.dispose(self: MailboxReply): bool {
+    const deactivated = Memory.update(self._state, (state: mut ReplyState): Option<ReplyState> => {
+        if (!state.active) { return undefined; }
+        state.active = false;
+        return state;
+    });
+    if (deactivated === undefined) { return false; }
+    if (deactivated.admission !== undefined) {
+        Memory.update(deactivated.admission!, (frame: mut FrameAdmission): bool => {
+            frame.networkDone = true;
+            return true;
+        });
+        releaseFrame(deactivated.admission!);
+    }
+    return Task.close(deactivated.channel);
+}
+export type Accepted = { request: Request; key: bytes; nonce: bytes; };
+/** An issued principal key: its generation (8 bytes), then the MAC of the cluster
+ * master key. A later generation of the same principal revokes it (Access.admits). */
+const ISSUED_KEY_BYTES: i64 = 40;
+export function issuedKey(master: bytes, tenant: string, uid: i64, gid: i64, generation: i64): bytes {
+    let body = b"GIZ-STORAGE-CLIENT-2\u0000";
+    Codec.writeText(body, tenant);
+    Codec.writeInt(body, uid);
+    Codec.writeInt(body, gid);
+    Codec.writeInt(body, generation);
+    let out = b"";
+    Codec.writeInt(out, generation);
+    return out + Crypto.hmacSha256(master, body);
+}
+/** The first generation of a principal key, which the node hosts derive without a registry entry. */
+export function clientKey(master: bytes, tenant: string, uid: i64, gid: i64): bytes {
+    return issuedKey(master, tenant, uid, gid, 0);
+}
+/** The generation of an issued key, or -1 when it is not one. */
+export function keyGeneration(key: bytes): i64 {
+    if (key.length !== ISSUED_KEY_BYTES) { return -1; }
+    let r = Codec.reader(key.slice(0, 8));
+    const generation = r.int64();
+    if (generation < 0) { return -1; }
+    return generation;
+}
+/** The one text form of an issued principal (VOK_STORAGE_CREDENTIAL): tenant, numeric identity and key. */
+export type Credential = {tenant: string; uid: i64; gid: i64; key: bytes;};
+const CREDENTIAL_MAGIC = b"GIZ-STORAGE-CREDENTIAL-1\u0000";
+export function encodeCredential(c: Credential): string {
+    let out = CREDENTIAL_MAGIC;
+    Codec.writeText(out, c.tenant);
+    Codec.writeInt(out, c.uid);
+    Codec.writeInt(out, c.gid);
+    Codec.writeBlob(out, c.key);
+    return base64Encode(out);
+}
+export function decodeCredential(text: string): Credential throws string {
+    const raw = base64Decode(text.trim());
+    if (
+        raw === undefined
+            || raw.length<CREDENTIAL_MAGIC.length
+            || raw.slice(0, CREDENTIAL_MAGIC.length) !== CREDENTIAL_MAGIC
+    ) {
+        throw "invalid storage credential";
+    }
+    let r = Codec.reader(raw);
+    r.at = CREDENTIAL_MAGIC.length;
+    const tenant = r.textWithin(256);
+    const uid = r.int64();
+    const gid = r.int64();
+    const key = r.blobWithin(ISSUED_KEY_BYTES);
+    if (r.bad || !r.done() || tenant.byteLength < 1 || uid < 0 || gid < 0 || keyGeneration(key) < 0) {
+        throw "invalid storage credential";
+    }
+    return { tenant, uid, gid, key };
+}
+export function peerKey(master: bytes, peer: i64): bytes {
+    let body = b"GIZ-STORAGE-PEER-1\u0000";
+    Codec.writeInt(body, peer);
+    return Crypto.hmacSha256(master, body);
+}
+/** The refusal of a call whose limit passed: its request may have run. */
+const TRANSPORT_DEADLINE = "storage transport deadline exceeded; outcome unknown";
+/** ETIMEDOUT: the stream's own limit (Stream.timeout) ended a read. */
+const TIMED_OUT: i64 = -110;
+function readExact(stream: Stream, count: i64): bytes throws string {
+    try { return stream.readExact(count); } catch (error) {
+        // The stream's limit and the call's limit are one deadline: whichever ends the read, the refusal is the same.
+        if (error.code === TIMED_OUT) { throw TRANSPORT_DEADLINE; }
+        throw `storage connection read failed or ended: ${error.code}`;
+    }
+}
+function writeExact(stream: Stream, data: bytes): bool throws string {
+    let n: i64 = 0;
+    try { n = stream.write(data); } catch { throw "storage connection write failed"; }
+    if (n !== data.length) { throw "storage short network write"; }
+    return true;
+}
+/** Reserve before allocation. The owning connection's reply retains the grant
+ * through authentication, queued actor work and response delivery, including a
+ * caller timeout. A retired caller cannot release a still-queued payload. */
+function readFrameAdmitted(stream: Stream, admission: Option<Ref<FrameAdmission>>): bytes throws string {
+    const head = readExact(stream, 8);
+    let r = Codec.reader(head);
+    const size = r.int64();
+    if (size < 0 || size > MAX_FRAME) { throw "storage frame exceeds admission"; }
+    if (admission !== undefined) {
+        // The reserve can wait: install the lease atomically after it and release immediately if closed or already live.
+        const context = Memory.load(admission).context;
+        if (Memory.load(admission).lease !== undefined) { throw "storage frame reservation is already live"; }
+        let lease: Option<ResourceLease> = undefined;
+        try { lease = context.reserve(size * 8 + 8192, 0); } catch (error) {
+            throw `storage network memory admission refused: ${error.code}`;
+        }
+        const installed = Memory.update(admission, (frame: mut FrameAdmission): bool => {
+            if (frame.lease !== undefined || frame.networkDone) { return false; }
+            frame.lease = lease;
+            frame.bytes = size;
+            frame.released.store(0);
+            return true;
+        });
+        if (!installed) {
+            context.giveBack(lease!);
+            throw "storage frame reservation is already live";
+        }
+    }
+    return readExact(stream, size);
+}
+function writeFrame(stream: Stream, data: bytes): bool throws string {
+    if (data.length > MAX_FRAME) { throw "storage frame exceeds admission"; }
+    let head = b"";
+    Codec.writeInt(head, data.length);
+    if (data.length <= 65536) {
+        head += data;
+        return writeExact(stream, head);
+    }
+    writeExact(stream, head);
+    return writeExact(stream, data);
+}
+function signature(key: bytes, nonce: bytes, body: bytes, response: bool): bytes {
+    return signatureOf(key, nonce, [body], response);
+}
+/** The signature of the body that PARTS make in order, with no copy of them into one buffer. */
+function signatureOf(key: bytes, nonce: bytes, parts: Vec<bytes>, response: bool): bytes {
+    let hash = new Sha256();
+    hash.update(nonce);
+    for (const part of parts) { hash.update(part); }
+    let domain = b"GIZ-STORAGE-REQUEST-1\u0000";
+    if (response) { domain = b"GIZ-STORAGE-RESPONSE-1\u0000"; }
+    domain += hash.digest();
+    return Crypto.hmacSha256(key, domain);
+}
+/** The limit of a connection's handshake (TLS, hello, principal, receipt) for the client. A node gives a connection
+ * CLIENT_TIMEOUT_MS for its handshake and first request together (tests/fs/deadline inboundDeadline). */
+export const HANDSHAKE_TIMEOUT_MS: i64 = 2000;
+export const SERVER_IDLE_MS: i64 = 60000;
+export type ClientSession = {
+    stream: Stream;
+    key: bytes;
+    nonce: bytes;
+    peer: i64;
+    tenant: string;
+    uid: i64;
+    gid: i64;
+    serial: i64;
+};
+/** `generation` is the key generation that authenticated a principal session (0 for a peer). */
+export type ServerSession = {
+    key: bytes;
+    nonce: bytes;
+    peer: i64;
+    tenant: string;
+    uid: i64;
+    gid: i64;
+    serial: i64;
+    generation: i64;
+};
+function entropy(): bytes throws string {
+    try { return sys.randomBytes(32); } catch { throw "storage nonce generation failed"; }
+}
+function sequenceNonce(nonce: bytes, serial: i64): bytes { let out = nonce; Codec.writeInt(out, serial); return out; }
+function principalBytes(request: Request, generation: i64): bytes {
+    let out = b"";
+    Codec.writeInt(out, request.peer);
+    Codec.writeText(out, request.tenant);
+    Codec.writeInt(out, request.uid);
+    Codec.writeInt(out, request.gid);
+    Codec.writeInt(out, generation);
+    return out;
+}
+function readSmallFrame(stream: Stream): bytes throws string {
+    const head = readExact(stream, 8);
+    let r = Codec.reader(head);
+    const n = r.int64();
+    if (n < 0 || n > 4096) { throw "storage authentication frame exceeds admission"; }
+    return readExact(stream, n);
+}
+/** The stream belongs to the parent task, so deadline children cannot retire a
+ * successfully authenticated persistent connection. No reconnection is hidden
+ * inside a request; uncertainty preserves the original semantic identity. */
+export function connectSession(
+    stream: Stream, endpoint: Endpoint, key: bytes, request: Request
+): ClientSession throws string {
+    let generation: i64 = 0; if (request.peer === 0) { generation = keyGeneration(key); }
+    if (
+        (request.peer > 0 && key.length !== 32)
+            || generation < 0
+            || endpoint.port < 1
+            || endpoint.port > 65535
+            || !validTransport(endpoint.transport)
+    ) {
+        throw "invalid storage connection admission";
+    }
+    const issued = generation;
+    const result: Option<ClientSession> = (async (): ClientSession throws string => {
+        try { stream.connect(endpoint.host, endpoint.port); } catch { throw "storage endpoint unavailable"; }
+        try { stream.timeout(HANDSHAKE_TIMEOUT_MS); } catch {}
+        const matched2 = endpoint.transport;
+        switch (matched2.kind) {
+            case "tcp": { break; }
+            case "tls": {
+                const name = matched2.name; const authority = matched2.authority;
+                try { Tls.clientTrusting(stream, name, authority); } catch (error) {
+                    throw `storage TLS certificate or handshake rejected: ${error.message()}`;
+                } break;
+            }
+        }
+        const hello = entropy();
+        writeExact(stream, b"GZF2" + hello);
+        const challenge = readExact(stream, 32);
+        const nonce = hello + challenge;
+        let auth = principalBytes(request, issued);
+        auth += signature(key, nonce, auth, false);
+        writeFrame(stream, auth);
+        const receipt = readExact(stream, 32);
+        if (!Crypto.equal(receipt, signature(key, nonce, b"authenticated", true))) {
+            throw "storage session authentication receipt failed";
+        }
+        return {
+            stream,
+            key,
+            nonce,
+            peer: request.peer,
+            tenant: request.tenant,
+            uid: request.uid,
+            gid: request.gid,
+            serial: 0
+        };
+    })().within(HANDSHAKE_TIMEOUT_MS, fault => "storage session handshake deadline exceeded; outcome unknown");
+    if (result === undefined) { throw "storage session handshake deadline exceeded; outcome unknown"; }
+    return result;
+}
+function requestTimeout(request: Request, bytesSecond: i64): i64 {
+    if (request.peer === 0) { return CLIENT_TIMEOUT_MS; }
+    let speed = bytesSecond;
+    if (speed < 65536) { speed = 65536; }
+    let timeout = request.method === "append" || request.method === "vote" ? PEER_TIMEOUT_MS : PEER_WORK_TIMEOUT_MS;
+    if (request.data.length > 4096) { timeout += (request.data.length * 1000 + speed - 1) / speed; }
+    if (timeout > SERVER_IDLE_MS) { timeout = SERVER_IDLE_MS; }
+    return timeout;
+}
+function sessionExchange(self: ClientSession, request: Request, serial: i64): Response throws string {
+    // The frame is the serial, the request (its data last) and their signature: the data goes as it is, not copied into one
+    // buffer (a 1 MiB write was copied three times, a third of a mount's CPU in a remote write).
+    const nonce = sequenceNonce(self.nonce, serial);
+    let head = b"";
+    Codec.writeInt(head, serial);
+    Codec.writeInt(head, request.peer);
+    Codec.writeText(head, request.tenant);
+    Codec.writeInt(head, request.uid);
+    Codec.writeInt(head, request.gid);
+    Codec.writeText(head, request.method);
+    writeU32LE(head, u64(request.data.length));
+    const sealed = signatureOf(self.key, nonce, [head, request.data], false);
+    const total = head.length + request.data.length + sealed.length;
+    if (total > MAX_FRAME) { throw "storage frame exceeds admission"; }
+    let framed = b"";
+    Codec.writeInt(framed, total);
+    framed += head;
+    writeExact(self.stream, framed);
+    writeExact(self.stream, request.data);
+    writeExact(self.stream, sealed);
+    const packet = readResponseFrame(self.stream, request);
+    if (packet.length < 32) { throw "storage response lacks authentication"; }
+    const payload = packet.slice(0, packet.length - 32);
+    if (!Crypto.equal(packet.slice(packet.length - 32, packet.length), signature(self.key, nonce, payload, true))) {
+        throw "storage response authentication failed";
+    }
+    let r = Codec.reader(payload);
+    const ok = r.byte();
+    const error = r.text();
+    const data = r.blobWithin(MAX_FRAME);
+    if (r.bad || !r.done() || ok > 1u || error.byteLength > 4096) { throw "invalid storage response"; }
+    return { ok: ok === 1u, error, data };
+}
+export function ClientSession.request(
+    self: mut ClientSession, request: Request, timeout: i64
+): Response throws string {
+    if (
+        request.peer !== self.peer
+            || request.tenant !== self.tenant
+            || request.uid !== self.uid
+            || request.gid !== self.gid
+            || request.data.length > MAX_FRAME - 4096
+            || self.serial >= 4611686018427387903
+            || timeout < 1
+            || timeout > SERVER_IDLE_MS
+    ) {
+        throw "storage session request admission refused";
+    }
+    self.serial += 1; const snapshot = self; const serial = self.serial; try { self.stream.timeout(timeout); } catch {}
+    const result: Option<Response> = (async (): Response throws string => sessionExchange(snapshot, request, serial))()
+        .within(timeout, fault => TRANSPORT_DEADLINE);
+    if (result === undefined) { throw TRANSPORT_DEADLINE; }
+    return result;
+}
+export function acceptSession(
+    stream: Stream, master: bytes, tenant: string, peers: Vec<Endpoint>
+): ServerSession throws string {
+    try { stream.timeout(CLIENT_TIMEOUT_MS); } catch {}
+    const hello = readExact(stream, 36);
+    if (hello.slice(0, 4) !== b"GZF2") { throw "invalid storage connection protocol"; }
+    const challenge = entropy();
+    writeExact(stream, challenge);
+    const nonce = hello.slice(4, 36) + challenge;
+    const packet = readSmallFrame(stream);
+    if (packet.length < 32) { throw "storage principal lacks authentication"; }
+    const body = packet.slice(0, packet.length - 32);
+    let r = Codec.reader(body);
+    const peer = r.int64();
+    const owner = r.textWithin(256);
+    const uid = r.int64();
+    const gid = r.int64();
+    const generation = r.int64();
+    if (
+        r.bad
+            || !r.done()
+            || owner !== tenant
+            || uid < 0
+            || gid < 0
+            || peer < 0
+            || generation < 0
+            || (peer > 0 && generation !== 0)
+    ) {
+        throw "invalid storage authenticated principal";
+    }
+    let key = issuedKey(master, owner, uid, gid, generation);
+    if (peer > 0) {
+        let known = false;
+        for (const endpoint of peers) { if (endpoint.id === peer) { known = true; } }
+        if (!known || uid !== 0 || gid !== 0) { throw "unknown storage peer identity"; }
+        key = peerKey(master, peer);
+    }
+    if (!Crypto.equal(packet.slice(packet.length - 32, packet.length), signature(key, nonce, body, false))) {
+        throw "storage principal authentication failed";
+    }
+    writeExact(stream, signature(key, nonce, b"authenticated", true));
+    try { stream.timeout(SERVER_IDLE_MS); } catch {}
+    return { key, nonce, peer, tenant: owner, uid, gid, serial: 0, generation };
+}
+export function ServerSession.next(
+    self: mut ServerSession, stream: Stream, peers: Vec<Endpoint>, replyOwner: MailboxReply
+): Accepted throws string {
+    const admission = Memory.load(replyOwner._state).admission;
+    if (admission === undefined) { throw "storage session requires an issued network memory context"; }
+    return self.nextAdmitted(stream, peers, admission);
+}
+function ServerSession.nextAdmitted(
+    self: mut ServerSession, stream: Stream, peers: Vec<Endpoint>, admission: Option<Ref<FrameAdmission>>
+): Accepted throws string {
+    if (self.serial >= 4611686018427387903) { throw "storage session sequence exhausted"; }
+    if (self.peer > 0) {
+        let known = false;
+        for (const endpoint of peers) { if (endpoint.id === self.peer) { known = true; } }
+        if (!known) { throw "storage session peer retired"; }
+    }
+    const packet = readFrameAdmitted(stream, admission);
+    if (packet.length < 40) { throw "storage request lacks authentication"; }
+    const body = packet.slice(0, packet.length - 32);
+    let r = Codec.reader(body);
+    const serial = r.int64();
+    if (serial !== self.serial + 1) { throw "storage session sequence mismatch"; }
+    const nonce = sequenceNonce(self.nonce, serial);
+    if (!Crypto.equal(packet.slice(packet.length - 32, packet.length), signature(self.key, nonce, body, false))) {
+        throw "storage request authentication failed";
+    }
+    const peer = r.int64();
+    const tenant = r.textWithin(256);
+    const uid = r.int64();
+    const gid = r.int64();
+    const method = r.textWithin(64);
+    const data = r.blobWithin(MAX_FRAME);
+    if (
+        r.bad
+            || !r.done()
+            || peer !== self.peer
+            || tenant !== self.tenant
+            || uid !== self.uid
+            || gid !== self.gid
+            || method.byteLength === 0
+    ) {
+        throw "invalid storage session request identity";
+    }
+    const request: Request = { peer, tenant, uid, gid, method, data };
+    admitResponse(admission, request);
+    self.serial = serial;
+    return Accepted(request, self.key, nonce);
+}
+function exchange(endpoint: Endpoint, key: bytes, request: Request): Response throws string {
+    let stream: Stream | undefined = undefined;
+    try { stream = sys.socket(); } catch { throw "storage socket unavailable"; }
+    const owned = stream!;
+    let connected: ClientSession | undefined = undefined;
+    try { connected = connectSession(owned, endpoint, key, request); } catch (error) {
+        owned.dispose();
+        throw error;
+    }
+    let session = connected!;
+    try {
+        return session.request(request, requestTimeout(request, 1048576));
+    } finally {
+        owned.dispose();
+    }
+}
+/** Whole-call deadline includes connection, TLS and authenticated delivery. */
+export function call(endpoint: Endpoint, key: bytes, request: Request): Response throws string {
+    const timeout = requestTimeout(request, 1048576);
+    const result: Option<Response> = (async (): Response throws string => exchange(endpoint, key, request))()
+        .within(timeout, fault => `storage transport task fault ${fault.code}; outcome unknown`);
+    if (result === undefined) { throw TRANSPORT_DEADLINE; }
+    return result;
+}
+export function acceptContext(
+    stream: Stream, master: bytes, tenant: string, peers: Vec<Endpoint>, replyOwner: MailboxReply
+): Accepted throws string {
+    let session = acceptSession(stream, master, tenant, peers);
+    return session.next(stream, peers, replyOwner);
+}
+export function reply(stream: Stream, accepted: Accepted, response: Response): bool throws string {
+    if (response.data.length + response.error.byteLength + 49 > responseLimit(accepted.request)) {
+        throw "storage response exceeds admitted method bound";
+    }
+    let head = b"";
+    Codec.writeFlag(head, response.ok);
+    Codec.writeText(head, response.error);
+    writeU32LE(head, u64(response.data.length));
+    const sealed = signatureOf(accepted.key, accepted.nonce, [head, response.data], true);
+    let framed = b"";
+    Codec.writeInt(framed, head.length + response.data.length + sealed.length);
+    framed += head;
+    writeExact(stream, framed);
+    writeExact(stream, response.data);
+    return writeExact(stream, sealed);
+}
+
+type ConnectionRequest = {
+    request: Request;
+    expires: i64;
+    lease: ResourceLease;
+    released: Task.Atomic;
+    /** result: the caller's Reply. A caller that gave up drops the answer. */
+    result: Task.Reply<Response, string>;
+};
+function releaseLease(credits: ResourceContext, work: ConnectionRequest): void {
+    if (work.released.compareExchange(0, 1)) { credits.giveBack(work.lease); }
+}
+type ConnectionLane = {
+    queue: Option<Task.Channel<ConnectionRequest>>;
+    stopped: bool;
+    active: Option<ConnectionRequest>;
+};
+/** A client endpoint has ENDPOINT_LANES connections, each with its own worker, so parallel callers (a mount's readahead
+ * and flushes) are not in one queue, and the volume can join their mutations in one commit. A lane opens its connection
+ * at its first request. A peer endpoint has one: a node's calls to a peer arrive in the order it made them, so a call
+ * after a barrier finds the barrier's commit applied there (a follower refused a collection whose cut came before the
+ * append that told it the commit, 2026-10-15). Sixteen: a mount flushes the extents of a sequential write at once
+ * (FLUSH_PARALLEL lets 32, a lane takes one), and with 4 a 64 MiB write took 760-850 ms on one node instead of 265-320 ms (2026-10-17). */
+const ENDPOINT_LANES: i64 = 16;
+/** local: the lanes go to a LocalRoute in this process (attachLocal). */
+type PooledConnection = {
+    endpoint: Endpoint;
+    lanes: Vec<Ref<ConnectionLane>>;
+    speed: Ref<i64>;
+    workers: Vec<Task.Task<i64>>;
+    local: bool;
+};
+/** A node in this process that answers a request itself (Node.localRoute): no socket, frame, signature or copy of
+ * the request. The process that owns the node owns its master key, so the request needs no authentication. */
+export type LocalRoute = {id: i64; answer: (request: Request) => Response throws string;};
+/** connections: one map for the pool and its copies, so an endpoint a copy prepares (a topology a client learned:
+ * Client.exchange) serves them all. */
+export type ConnectionPool = {
+    key: bytes;
+    peer: i64;
+    tenant: string;
+    uid: i64;
+    gid: i64;
+    credits: ResourceContext;
+    connections: Ref<Map<i64, PooledConnection>>;
+    locals: Vec<LocalRoute>;
+};
+export function connectionPool(
+    key: bytes, peer: i64, tenant: string, uid: i64, gid: i64, credits: ResourceContext
+): ConnectionPool {
+    return {
+        key,
+        peer,
+        tenant,
+        uid,
+        gid,
+        credits,
+        connections: Memory.create(new Map<i64, PooledConnection>()),
+        locals: []
+    };
+}
+/** Requests to the endpoint ROUTE.id go to ROUTE from now on, each in its own task on the thread of the node (a
+ * caller task may run on another thread, which cannot reach the node: fault 14); the connections to it close. A
+ * caller sees no difference: the same lanes and replies. An in-process request has no frame to buffer, so its
+ * credit is the fixed 16 KiB of a request, not 8 times its data: a mount that wrote 1 MiB pieces held 8 MiB of
+ * credit for each, was refused past 30 in flight, and retried until its 30 s deadline: EIO (2026-10-15). */
+export function ConnectionPool.attachLocal(self: mut ConnectionPool, route: LocalRoute): bool throws string {
+    const existing = Memory.load(self.connections).get(route.id);
+    if (existing === undefined) { throw "in-process route lacks a prepared endpoint"; }
+    const connection = existing;
+    self.retire(connection);
+    const credits = self.credits;
+    let lanes: Vec<Ref<ConnectionLane>> = [];
+    let workers: Vec<Task.Task<i64>> = [];
+    for (const i of range(0, ENDPOINT_LANES)) {
+        const queue = Task.channel<ConnectionRequest>(1);
+        const lane = Memory.create(({ queue, stopped: false, active: undefined } satisfies ConnectionLane));
+        lanes.push(lane);
+        workers.push(Task.spawn(() => { return localWorker(lane, route, credits); }));
+    }
+    const attached: PooledConnection = {
+        endpoint: connection.endpoint, lanes, speed: connection.speed, workers, local: true
+    };
+    Memory.update(self.connections, (held: mut Map<i64, PooledConnection>): bool => {
+        held.set(route.id, attached);
+        return true;
+    });
+    self.locals.push(route);
+    return true;
+}
+function localWorker(lane: Ref<ConnectionLane>, route: LocalRoute, credits: ResourceContext): i64 {
+    const queue = Memory.load(lane).queue!;
+    let tasks = new Map<i64, Task.Task<i64>>();
+    const done = Task.channel<i64>(64);
+    let nextId: i64 = 1;
+    try {
+        while (true) {
+            while (true) {
+                const fin = Task.tryReceive(done);
+                if (fin === undefined) { break; }
+                const t = tasks.get(fin);
+                if (t !== undefined) { Task.ended(t); tasks.delete(fin); }
+            }
+            const received = Task.receive(queue); if (received === undefined) { break; } const work = received;
+            const id = nextId; nextId += 1;
+            tasks.set(id, Task.spawn((): i64 => {
+                try {
+                    work.result.answer((): Response throws string => { return route.answer(work.request); });
+                } finally {
+                    releaseLease(credits, work);
+                    Task.trySend(done, id);
+                }
+                return 0;
+            }));
+        }
+    } finally {
+        for (const id of tasks.keys()) {
+            const t = tasks.get(id);
+            if (t !== undefined) { Task.ended(t); }
+        }
+        let stopped = Memory.load(lane); stopped.stopped = true; Memory.store(lane, stopped);
+    }
+    return 0;
+}
+function connectionWorker(
+    endpoint: Endpoint, key: bytes, lane: Ref<ConnectionLane>, credits: ResourceContext, speed: Ref<i64>
+): i64 {
+    const queue = Memory.load(lane).queue!;
+    let session: ClientSession | undefined = undefined;
+    let activeSocket: Option<Stream> = undefined;
+    let last = Task.now();
+    try {
+        while (true) {
+            const received = Task.receive(queue);
+            if (received === undefined) { break; }
+            const work = received;
+            const now = Task.now();
+            if (session !== undefined && (now < last || now - last >= SERVER_IDLE_MS)) {
+                session.stream.dispose();
+                session = undefined;
+            }
+            if (now >= work.expires) {
+                releaseLease(credits, work);
+                work.result.fail("storage queued transport deadline exceeded; outcome unknown");
+                continue;
+            }
+            let charged = Memory.load(lane);
+            charged.active = work;
+            Memory.store(lane, charged);
+            const began = Task.now();
+            let answer: Option<Response> = undefined;
+            let refusal = "storage endpoint unavailable";
+            if (session === undefined) {
+                let socket: Stream | undefined = sys.socket().maybe();
+                if (socket !== undefined) {
+                    const stream = socket;
+                    activeSocket = stream;
+                    try {
+                        session = connectSession(stream, endpoint, key, work.request);
+                        activeSocket = undefined;
+                    } catch (error) {
+                        activeSocket = undefined;
+                        stream.dispose();
+                        refusal = error;
+                    }
+                }
+            }
+            if (session !== undefined) {
+                let current = session;
+                let remaining = work.expires - Task.now();
+                const budget = requestTimeout(work.request, Memory.load(speed));
+                if (remaining > budget) { remaining = budget; }
+                if (remaining > 0) {
+                    try { answer = current.request(work.request, remaining); } catch (error) { refusal = error; }
+                } else { refusal = TRANSPORT_DEADLINE; }
+                session = current;
+            }
+            if (answer === undefined && session !== undefined) { session.stream.dispose(); session = undefined; }
+            const elapsed = Task.now() - began;
+            if (answer !== undefined && work.request.data.length > 4096 && elapsed > 0) {
+                let observed = work.request.data.length * 1000 / elapsed;
+                if (observed < 65536) { observed = 65536; }
+                if (observed > 1073741824) { observed = 1073741824; }
+                Memory.store(speed, (Memory.load(speed) * 3 + observed) / 4);
+            }
+            last = began;
+            if (answer === undefined) { work.result.fail(refusal); } else {
+                const response = answer;
+                work.result.answer((): Response => { return response; });
+            }
+            releaseLease(credits, work);
+            let settled = Memory.load(lane);
+            settled.active = undefined;
+            Memory.store(lane, settled);
+        }
+    } finally {
+        let stopped = Memory.load(lane); stopped.stopped = true; Memory.store(lane, stopped);
+        if (activeSocket !== undefined) { activeSocket!.dispose(); }
+        if (session !== undefined) { session.stream.dispose(); }
+    }
+    return 0;
+}
+/** Called by the authority owner before spawning transport jobs. Queue handles
+ * survive every deadline child; a response Ref survives caller cancellation. */
+export function ConnectionPool.ensure(self: mut ConnectionPool, endpoint: Endpoint): bool throws string {
+    const existing = Memory.load(self.connections).get(endpoint.id);
+    if (existing !== undefined) {
+        const old = existing.endpoint;
+        if (
+            old.host !== endpoint.host
+                || old.port !== endpoint.port
+                || old.backend.incarnation !== endpoint.backend.incarnation
+                || !sameTransport(old.transport, endpoint.transport)
+        ) {
+            throw "persistent connection identity changed in place";
+        }
+        return false;
+    }
+    if (Memory.load(self.connections).size() >= MAX_ENDPOINTS) {
+        throw "persistent connection pool admission exhausted";
+    }
+    const speed = Memory.create<i64>(1048576);
+    const key = self.key;
+    const credits = self.credits;
+    let lanes: Vec<Ref<ConnectionLane>> = [];
+    let workers: Vec<Task.Task<i64>> = [];
+    let count = ENDPOINT_LANES;
+    if (self.peer > 0) { count = 1; }
+    for (const i of range(0, count)) {
+        const queue = Task.channel<ConnectionRequest>(1);
+        const lane = Memory.create(({ queue, stopped: false, active: undefined } satisfies ConnectionLane));
+        lanes.push(lane);
+        workers.push(Task.spawn(() => { return connectionWorker(endpoint, key, lane, credits, speed); }));
+    }
+    const prepared: PooledConnection = { endpoint, lanes, speed, workers, local: false };
+    Memory.update(self.connections, (held: mut Map<i64, PooledConnection>): bool => {
+        held.set(endpoint.id, prepared);
+        return true;
+    });
+    return true;
+}
+/** A caller takes an idle lane (the first, so a serial caller keeps one connection), else any lane with room, else
+ * waits on one lane until its own deadline. Then it waits for its answer on its reply channel (the
+ * worker answers an expired request at once, and retire answers the rest). The answer wait ends at the deadline too.
+ * It does not poll: a 1 ms sleep loop added up to 1 ms to every RPC, a Raft append included. Its credit reservation
+ * bounds how many callers wait. */
+export function ConnectionPool.call(
+    self: ConnectionPool, endpoint: Endpoint, request: Request
+): Response throws string {
+    const existing = Memory.load(self.connections).get(endpoint.id);
+    if (
+        existing === undefined
+            || request.peer !== self.peer
+            || request.tenant !== self.tenant
+            || request.uid !== self.uid
+            || request.gid !== self.gid
+            || request.method.byteLength < 1
+            || request.method.byteLength > 64
+            || request.data.length > MAX_FRAME - 4096
+    ) {
+        throw "persistent connection request lacks prepared authority";
+    }
+    const connection = existing;
+    const pinned = connection.endpoint;
+    if (
+        endpoint.host !== pinned.host
+            || endpoint.port !== pinned.port
+            || endpoint.backend.incarnation !== pinned.backend.incarnation
+            || !sameTransport(endpoint.transport, pinned.transport)
+    ) {
+        throw "persistent connection destination identity changed";
+    }
+    let open: Vec<Task.Channel<ConnectionRequest>> = [];
+    let idle: Vec<Task.Channel<ConnectionRequest>> = [];
+    for (const held of connection.lanes) {
+        const lane = Memory.load(held);
+        if (!lane.stopped && lane.queue !== undefined) {
+            open.push(lane.queue!);
+            if (lane.active === undefined) { idle.push(lane.queue!); }
+        }
+    }
+    if (open.length === 0) { throw "persistent connection lane retired"; }
+    let credits = self.credits;
+    let charge = request.data.length * 8 + responseLimit(request) * 4 + 16384;
+    if (connection.local) { charge = 16384; }
+    let issued: Option<ResourceLease> = undefined;
+    try { issued = credits.reserve(charge, 0); } catch { throw "storage transport memory admission refused"; }
+    const lease = issued!;
+    const timeout = requestTimeout(request, Memory.load(connection.speed)) + HANDSHAKE_TIMEOUT_MS;
+    const expires = Task.now() + timeout;
+    using reply = Task.reply<Response, string>();
+    const workItem: ConnectionRequest = { request, expires, lease, released: Task.atomic(0), result: reply };
+    let sent = false;
+    for (const queue of idle) {
+        if (Task.trySend(queue, workItem)) { sent = true; break; }
+    }
+    if (!sent) {
+        for (const queue of open) {
+            if (Task.trySend(queue, workItem)) { sent = true; break; }
+        }
+    }
+    // Every lane busy: wait on one of them, not in a 1 ms sleep loop (32 callers of a mount's flush that each woke every
+    // 1 ms took a fifth of its thread, 2026-10-15).
+    if (!sent) {
+        const queue = open[Task.now() % open.length];
+        sent = Task.within(expires - Task.now(), (): bool => {
+                return Task.send(queue, workItem);
+            }).valueOr(sent);
+    }
+    if (!sent) {
+        releaseLease(credits, workItem);
+        throw "persistent connection queue admission exceeded";
+    }
+    const waited = reply.wait(Math.maxI64(0, expires - Task.now()));
+    if (waited !== undefined) { return waited; }
+    throw TRANSPORT_DEADLINE;
+}
+function ConnectionPool.retire(self: mut ConnectionPool, connection: PooledConnection): void {
+    const retired = "storage transport retired; outcome unknown";
+    for (const i of range(0, connection.lanes.length)) {
+        const held = connection.lanes[i];
+        let lane = Memory.load(held);
+        lane.stopped = true;
+        Memory.store(held, lane);
+        if (lane.queue !== undefined) { Task.close(lane.queue!); }
+        Task.cancel(connection.workers[i]);
+        Task.ended(connection.workers[i]);
+        lane = Memory.load(held);
+        if (lane.active !== undefined) {
+            const active = lane.active!;
+            lane.active = undefined;
+            Memory.store(held, lane);
+            releaseLease(self.credits, active);
+            active.result.fail(retired);
+        }
+        if (lane.queue !== undefined) {
+            while (true) {
+                const queued = Task.receive(lane.queue!);
+                if (queued === undefined) { break; }
+                releaseLease(self.credits, queued);
+                queued.result.fail(retired);
+            }
+        }
+    }
+    Memory.update(self.connections, (held: mut Map<i64, PooledConnection>): bool => {
+        held.delete(connection.endpoint.id);
+        return true;
+    });
+}
+export function ConnectionPool.reconcile(
+    self: mut ConnectionPool, endpoints: Vec<Endpoint>
+): void {
+    for (const connection of Memory.load(self.connections).values()) {
+        let found = false;
+        for (const endpoint of endpoints) { if (endpoint.id === connection.endpoint.id) { found = true; } }
+        if (!found) { self.retire(connection); }
+    }
+}
+export function ConnectionPool.dispose(
+    self: mut ConnectionPool
+): void {
+    for (const connection of Memory.load(self.connections).values()) {
+        self.retire(connection);
+    }
+}
+/** Node descriptions are configuration, not placement authority: callers agree on
+ * one bootstrap list, and subsequent membership changes must use the journal. */
+export function endpoints(text: string): Vec<Endpoint> throws string {
+    if (utf8(text).length > MAX_NODES_TEXT) { throw "node descriptor exceeds recoverable text admission"; }
+    let result: Vec<Endpoint> = [];
+    for (const row of text.split(";")) {
+        const fields = row.split(",");
+        if (fields.length !== 6 && fields.length !== 9) {
+            throw "nodes require six TCP fields or nine TLS fields";
+        }
+        const id = integer(fields[0]);
+        const port = integer(fields[2]);
+        const incarnation = integer(fields[5]);
+        if (
+            id < 1
+                || port < 1
+                || port > 65535
+                || incarnation < 1
+                || !validName(fields[1])
+                || fields[3].byteLength === 0
+                || fields[3].byteLength > 128
+                || fields[4].byteLength === 0
+                || fields[4].byteLength > 128
+                || result.length >= MAX_ENDPOINTS
+        ) {
+            throw "invalid node endpoint admission";
+        }
+        let transport: Transport = { kind: "tcp" };
+        if (fields.length === 9) {
+            if (fields[6] !== "tls" || !validName(fields[7]) || fields[8].byteLength > 10924) {
+                throw "invalid TLS endpoint admission";
+            }
+            let authority = b"";
+            const decoded = base64Decode(fields[8]);
+            if (decoded === undefined) { throw "invalid TLS authority encoding"; } else { authority = decoded; }
+            transport = { kind: "tls", name: fields[7], authority };
+            if (!validTransport(transport)) { throw "invalid TLS authority admission"; }
+        }
+        for (const p of result) {
+            if (p.id === id || (p.host === fields[1] && p.port === port)) {
+                throw "duplicate node endpoint identity";
+            }
+        }
+        result.push(
+            {
+                id,
+                host: fields[1],
+                port,
+                backend: { node: `${id}`, incarnation, provider: fields[3], site: fields[4], durable: true },
+                transport
+            }
+        );
+    }
+    if (result.length === 0) { throw "nodes cannot be empty"; }
+    return result;
+}
+export function integer(text: string): i64 throws string {
+    const matched = parseI64(text);
+    switch (matched.kind) {
+        case "ok": { const n = matched.value; return n; }
+        case "invalid": { throw "invalid integer configuration"; }
+        case "overflow": { throw "integer configuration overflow"; }
+    }
+}
+
+/** One wire owner bounds both allocation and the authenticated response. Invalid
+ * semantic input receives only bounded error/control credit. Read's final count
+ * is already the canonical FS wire field; no second session-token codec exists. */
+export function responseLimit(request: Request): i64 {
+    if (request.method === "blob" || request.method === "fetchPinned") { return 1048576 + 4096; }
+    if (request.peer > 0) { return 65536; }
+    if (request.method === "read" || request.method === "readInode") {
+        if (request.data.length < 8) { return 4096; }
+        let r = Codec.reader(request.data.slice(request.data.length - 8, request.data.length));
+        const n = r.int64();
+        if (n < 0 || n > 1048576) { return 4096; }
+        return n + 4096;
+    }
+    if (
+        request.method === "objectState"
+            || request.method === "objectView"
+            || request.method === "pinObject"
+            || request.method === "pinUpload"
+    ) {
+        return 16777216 + 8192;
+    }
+    if (request.method === "backup") {
+        if (request.data.length < 8) { return 4096; }
+        let r = Codec.reader(request.data.slice(request.data.length - 8, request.data.length));
+        const n = r.int64();
+        if (n < 1 || n > 33554432) { return 4096; }
+        return n + 4096;
+    }
+    if (
+        request.method === "lookup"
+            || request.method === "stat"
+            || request.method === "fstat"
+            || request.method === "objectPage"
+            || request.method === "list"
+            || request.method === "sessionPage"
+            || request.method === "authorization"
+    ) {
+        return 2097152;
+    }
+    return 65536;
+}
+function readResponseFrame(stream: Stream, request: Request): bytes throws string {
+    const head = readExact(stream, 8);
+    let r = Codec.reader(head);
+    const n = r.int64();
+    if (n < 0 || n > responseLimit(request)) { throw "storage response exceeds admitted method bound"; }
+    return readExact(stream, n);
+}
+function admitResponse(admission: Option<Ref<FrameAdmission>>, request: Request): bool throws string {
+    if (admission === undefined) { return true; }
+    let frame = Memory.load(admission);
+    if (frame.lease === undefined) { throw "storage response lacks issued request credit"; }
+    let resized = false;
+    try {
+        resized = frame.context.resize(frame.lease!, frame.bytes * 8 + responseLimit(request) * 4 + 8192, 0);
+    } catch (error) { throw `storage response memory admission refused: ${error.code}`; }
+    return resized;
+}

@@ -1,0 +1,173 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/wav2vec: the speech encoder of wav2vec 2.0 base and HuBERT base (one architecture, with transformers' names).
+//
+// 16 kHz samples go through seven convolutions (no bias; the first's GroupNorm has a group a channel; GELU after
+// each) to 512 values every 320 samples (50 a second): the features. A LayerNorm and a linear take each to 768, a
+// grouped positional convolution (16 groups, 128 taps, its weight norm applied when it loads; the extra last row of
+// an even kernel dropped) through GELU is added, then a LayerNorm and 12 post-norm transformer layers (12 heads,
+// GELU). The hidden states are the rows after that LayerNorm and after each layer: 13 of [frames, 768].
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import * as Attention from "../netops/attention.vok";
+import * as Conv from "../netops/conv.vok";
+import * as Linears from "../netops/linear.vok";
+import {Tensor, placedOn} from "../tensor/core.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Weights from "../weights.vok";
+
+/** The rate of the samples the encoder takes. */
+export const RATE: i64 = 16000;
+/** The values of a feature. */
+export const FEATURES: i64 = 512;
+/** The values of a hidden state. */
+export const WIDTH: i64 = 768;
+/** The transformer's layers: the hidden states are one more. */
+export const LAYERS: i64 = 12;
+const HEADS: i64 = 12;
+/** The feature convolutions: kernel and stride of each. */
+function kernels(): Vec<i64> { return [10, 3, 3, 3, 3, 2, 2]; }
+function strides(): Vec<i64> { return [5, 2, 2, 2, 2, 2, 2]; }
+/** The groups of the positional convolution, and its taps. */
+const POS_GROUPS: i64 = 16;
+const POS_TAPS: i64 = 128;
+const EPS = 1.0e-5;
+
+/** The encoder where it runs: its tensors by name without the prefix (F32), and the positional convolution's weight
+ * with its norm applied, one part a group. */
+export type Encoder = { gpu: Option<Gpu>; weights: Linears.Scope; pos: Vec<Tensor>; };
+
+/** The encoder whose tensors are `prefix` and a transformers name in `named` ("wav2vec2.", "semantic_model."), on
+ * `gpu` when there is one. The positional weight is its g and v (weight_g, weight_v, or their parametrizations), or
+ * their product (an ONNX export's). A name in `turned` is a linear's weight kept [in, out] (@vok/ai/onnx torchWeights). */
+export function load(
+    named: Map<string, Stored>, prefix: string, gpu: Option<Gpu>, turned: Map<string, bool> = new Map<string, bool>()
+): Encoder throws string {
+    let e: Encoder = { gpu: gpu, weights: Linears.scopeOf(new Map<string, Tensor>()), pos: [] };
+    const read = (s: Stored): Tensor throws string => {
+        const t = Weights.storedHost(s); return turned.has(s.name) ? t.transpose().contiguous() : t;
+    };
+    const conv = "encoder.pos_conv_embed.conv.";
+    for (const [name, s] of named) {
+        if (!name.startsWith(prefix)) { continue; }
+        const own = name.byteSlice(prefix.byteLength, name.byteLength);
+        if (own.startsWith(conv) && own !== `${conv}bias`) { continue; }
+        if (own.startsWith("masked_spec_embed") || own.startsWith("quantizer") || own.startsWith("project_")) {
+            continue;
+        }
+        e.weights.named.set(own, placedOn(read(s), gpu));
+    }
+    const param = `${prefix}${conv}parametrizations.weight.`;
+    const old = named.has(`${prefix}${conv}weight_g`);
+    let weight = TensorCore.zeros([0]);
+    if (named.has(`${prefix}${conv}weight`)) { weight = read(named.get(`${prefix}${conv}weight`)!); }
+    else {
+        const g = read(Safetensors.found(named, old ? `${prefix}${conv}weight_g` : `${param}original0`));
+        const v = read(Safetensors.found(named, old ? `${prefix}${conv}weight_v` : `${param}original1`));
+        // weight = g v / |v|, the norm of each tap over all outputs and inputs (torch's weight_norm with dim 2).
+        const outs = v.shape[0]; const ins = v.shape[1]; const taps = v.shape[2];
+        let w = v.flat();
+        const gFlat = g.flat();
+        const vFlat = v.flat();
+        for (const k of range(0, taps)) {
+            let sum = 0.0;
+            for (const i of range(0, outs * ins)) { sum += f64(vFlat[i * taps + k]) * f64(vFlat[i * taps + k]); }
+            const scale = f64(gFlat[k]) / Math.sqrt(sum);
+            for (const i of range(0, outs * ins)) { w[i * taps + k] = Math.roundF32(f64(vFlat[i * taps + k]) * scale); }
+        }
+        weight = TensorCore.fromData(v.shape, w);
+    }
+    const per = weight.shape[0] / POS_GROUPS;
+    for (const gr of range(0, POS_GROUPS)) { e.pos.push(placedOn(weight.slice(0, gr * per, (gr + 1) * per), gpu)); }
+    return e;
+}
+
+/** The [count, t] matrix whose product with t rows of states gives frames first to first + count of them resampled
+ * to `frames` rows, as torch's linear interpolate with align_corners: frame i reads position i (t - 1) / (frames - 1).
+ * Speech-to-face models take the encoder's 50 rows a second at their own frame rate so. */
+export function lerpRows(t: i64, frames: i64, first: i64, count: i64): Tensor {
+    let lerp: Vec<f32> = new Array(count * t).fill(0.0);
+    for (const i of range(first, first + count)) {
+        const at = frames > 1 ? f64(i) * f64(t - 1) / f64(frames - 1) : 0.0; const lo = i64(Math.floor(at)); const frac = at - f64(lo);
+        lerp[(i - first) * t + lo] = 1.0 - frac; if (lo + 1 < t) { lerp[(i - first) * t + lo + 1] = frac; }
+    }
+    return TensorCore.fromData([count, t], lerp);
+}
+/** Layer norm `name` of rows x, at the encoder's epsilon. */
+function Encoder.norm(self: Encoder, x: Tensor, name: string): Tensor { return self.weights.layerNorm(x, name, EPS); }
+
+/** The features of the samples (16 kHz): [frames, 512] F32, where the encoder runs. */
+export function Encoder.features(self: Encoder, samples: Tensor): Tensor {
+    let x = placedOn(samples, self.gpu);
+    const ks = kernels(); const ss = strides();
+    for (const i of range(0, ks.length)) {
+        const p = `feature_extractor.conv_layers.${i}`;
+        x = Conv.conv1d(x, self.weights.w(`${p}.conv.weight`), [], ss[i], 0, 1);
+        // The first layer's GroupNorm has a group a channel: each channel over its own time.
+        if (i === 0) {
+            x = Conv.groupNorm(
+                x.transpose(),
+                x.shape[1],
+                self.weights.w(`${p}.layer_norm.weight`),
+                self.weights.w(`${p}.layer_norm.bias`),
+                EPS,
+                false,
+                TensorCore.F32
+            ).transpose();
+        }
+        x = TensorLazy.lazy(x).geluErf().eval();
+    }
+    return x;
+}
+
+/** The 13 hidden states ([frames, 768] F32 each, where the encoder runs) of `features` ([frames, 512]). */
+export function Encoder.states(self: Encoder, features: Tensor): Vec<Tensor> {
+    let x = self.weights.linear(
+        self.norm(placedOn(features, self.gpu), "feature_projection.layer_norm"), "feature_projection.projection"
+    );
+    const n = x.shape[0]; const per = WIDTH / POS_GROUPS;
+    const bias = self.weights.w("encoder.pos_conv_embed.conv.bias");
+    let parts: Vec<Tensor> = [];
+    for (const g of range(0, POS_GROUPS)) {
+        // An even kernel's output has a row more than x: its last is dropped.
+        const y = Conv.conv1d(
+            x.slice(1, g * per, (g + 1) * per), self.pos[g], [bias.slice(0, g * per, (g + 1) * per)], 1, POS_TAPS / 2, 1
+        );
+        parts.push(y.slice(0, 0, n));
+    }
+    x = TensorLazy.lazy(x).add(TensorLazy.lazy(TensorCore.concat(parts, 1)).geluErf()).eval();
+    x = self.norm(x, "encoder.layer_norm");
+    let states = [x];
+    const head = WIDTH / HEADS;
+    for (const l of range(0, LAYERS)) {
+        const p = `encoder.layers.${l}`;
+        const qkv = TensorCore.concat(
+            [
+                self.weights.linear(x, `${p}.attention.q_proj`),
+                self.weights.linear(x, `${p}.attention.k_proj`),
+                self.weights.linear(x, `${p}.attention.v_proj`)
+            ],
+            1
+        );
+        const o = Attention.attendedRows(
+            qkv.cast(TensorCore.BF16), HEADS, head, false, 0
+        ).cast(
+            TensorCore.F32
+        );
+        x = self.norm(
+            TensorLazy.lazy(x).add(TensorLazy.lazy(self.weights.linear(o, `${p}.attention.out_proj`))).eval(),
+            `${p}.layer_norm`
+        );
+        const f = self.weights.linear(
+            TensorLazy.lazy(self.weights.linear(x, `${p}.feed_forward.intermediate_dense`)).geluErf().eval(),
+            `${p}.feed_forward.output_dense`
+        );
+        x = self.norm(TensorLazy.lazy(x).add(TensorLazy.lazy(f)).eval(), `${p}.final_layer_norm`);
+        states.push(x);
+    }
+    return states;
+}

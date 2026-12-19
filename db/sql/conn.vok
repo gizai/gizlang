@@ -1,0 +1,1990 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The session's state (Conn) and what its statement modules share: savepoints, cursors, the
+// pgml state, row security guards, and the helpers that finish a statement's backing.
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Value, Type, Schema, ColumnDef, IndexDef, schemaWireSize, hasKey} from "@vok/model/value";
+import {RemoteLink} from "./catalog/foreigndata.vok";
+import {Dialect, dialectOf, knownDialect, sameDialect} from "@vok/model/sql/types/dialect";
+import {Engine, Tx, Op, StorageContext, StagedLoad, releaseGrants} from "../core/engine.vok";
+import {DbError, dbError, hinted, statementFault, ioError} from "@vok/model/error";
+import {sameColumnName} from "@vok/model/core/names";
+import {Table} from "../core/table.vok";
+import {Fk, fksOf, fkText, referencing, wordIn} from "./catalog/keys.vok";
+import {parseNumber} from "@vok/model/sql/catalog/gucs";
+import {Expr, Statement, expr, statement} from "@vok/model/sql/ast";
+import {parse, syntaxError} from "@vok/model/sql/parse";
+import {foldQuoted} from "@vok/model/sql/lex";
+import {
+    Routine,
+    Trigger,
+    shownTypes,
+    triggersOf,
+    triggersText,
+    routinesOf,
+    routinesText,
+    overload,
+    signature,
+    modeFires
+} from "@vok/model/sql/catalog/routine";
+import {largeObjectRoutine} from "./catalog/largeobject.vok";
+import {Pl, Subst, noSubst, Elem} from "./catalog/proc.vok";
+import {Assignment, kept, sessionZone, oracleZone} from "@vok/model/sql/types/types";
+import {X, Ctx, evalRow, Deadline} from "./exec/vm.vok";
+import {Rows, unnamed, Batch} from "@vok/model/sql/batch";
+import {Scalar} from "@vok/model/sql/types/scalar";
+import {Rel, Out, rel, out, VALUES, SubPlan, types, RoutineCall} from "./exec/plan.vok";
+import {Binder, searchPathOf, viewReads, HELD_LOCKS, heldLocks} from "./bind.vok";
+import {SeqRef, Draw} from "@vok/model/sql/catalog/sequence";
+import {
+    aclOf,
+    mustOwnRoutine,
+    policiesOf,
+    policyCondition,
+    mustOwn,
+    ownerKey,
+    nativeTableAccess,
+    bypassesRls,
+    rowSecurityOff,
+    optionBool
+} from "./catalog/acl.vok";
+import {parseF64, parseI64, join as joinText} from "vok/text";
+import {unitBase} from "@vok/model/sql/catalog/gucs";
+import {ResourcePolicy, ResourceLease, ResourceContext} from "@vok/storage/disk";
+import {CopyInput} from "./copy.vok";
+import {
+    Planned,
+    StatementBacking,
+    StoredConstruction,
+    removeStoredConstruction,
+    StoredDelivery,
+    StoredQuery,
+    StoredQueryPoll,
+    closeCollectedDelivery,
+    requireStoredClose,
+    storedRowWork,
+    creditExceeded
+} from "./exec/stored.vok";
+import {ExecutionBudget} from "./exec/execenv.vok";
+import {primaryKeyName, clonedTriggers} from "./catalog/pgcatalog.vok";
+import {} from "./write.vok"; import {} from "./foreignkey.vok"; import {} from "./session.vok"; import {} from "./plexec.vok";
+import {statisticsRecord} from "@vok/model/sql/catalog/records";
+
+type Savepoint = { name: string; ops: i64; reads: i64; locks: i64; };
+/** A session's task for its stored work (ownerRun): the files that work opens, such as a hash node's spill
+ * pages, are the task's and live while the session's reads do. A fault in it ends it with them and fails one statement. */
+export type SessionOwner = {task: Task.Task<i64>; work: Task.Channel<() => bool>; done: Task.Channel<bool>;};
+type OwnerChannels = {work: Task.Channel<() => bool>; done: Task.Channel<bool>;};
+/** A new session task (SessionOwner): it makes its own channels, so its end closes them and a waiting caller sees it. */
+function startOwner(): SessionOwner {
+    const made = Task.cell<Option<OwnerChannels>>(undefined);
+    const task = Task.spawn((): i64 => {
+        const work = Task.channel<() => bool>(1); const done = Task.channel<bool>(1);
+        made.store({work: work, done: done});
+        while (true) {
+            const next = Task.receive(work);
+            if (next === undefined) { return 0; }
+            const body = next;
+            body();
+            Task.send(done, true);
+        }
+    });
+    let seen = made.version();
+    while (made.load() === undefined) { seen = made.wait(seen, -1); }
+    const channels = made.load()!;
+    made.dispose();
+    return {task: task, work: channels.work, done: channels.done};
+}
+/** BODY on the session's task (SessionOwner), started when it has none or the last one ended: undefined when BODY
+ * returned, else the fault that ended the task. The task is the session's for its life, not one statement's: a read's
+ * spill pages that one poll opens are written by the next. */
+export function ownerRun(owner: Ref<Option<SessionOwner>>, body: () => bool): Option<Task.Fault> {
+    // Only this and stopOwner end a task, and both clear OWNER, which every copy of the Conn shares: a task here lives.
+    // A new task is stored as it is made: nothing loaded before its start (which waits) is stored after it.
+    const found = Memory.load(owner);
+    let started: Option<SessionOwner> = undefined;
+    if (found === undefined) { started = startOwner(); Memory.store(owner, started); }
+    const task = found !== undefined ? found : started!;
+    Task.send(task.work, body);
+    if (Task.receive(task.done) !== undefined) { return undefined; }
+    Memory.store(owner, undefined);
+    try {
+        Task.join(task.task);
+        return {code: 0, name: "", message: "the session task ended"};
+    } catch (fault) { return fault; }
+}
+/** Ends the session's task at the session's end: the files its reads opened close with it. */
+export function stopOwner(owner: Ref<Option<SessionOwner>>): void {
+    const current = Memory.load(owner);
+    if (current === undefined) { return; }
+    Memory.store(owner, undefined);
+    Task.close(current.work);
+    Task.ended(current.task);
+}
+/** A statement text longer than this is kept by no cache (the parsed texts of a loop, a session's plans): a cache bounds
+ * its entries by count, so each entry must be small. A driver repeats short texts; a text of 500 KB of literal rows comes
+ * once, and 18 of them held 390 MB of syntax trees in the cache (a 1 GiB server stopped at its limit). */
+export const CACHED_TEXT_BYTES: i64 = 16384;
+export type Conn = {
+    dialect: Dialect;
+    tx: Tx;
+    /** Transient actor credit for staged operations, held through an explicit transaction. */
+    opLease: Option<ResourceLease>;
+    /** The bytes that opLease holds now: it grows by doubling, not once for each row. */
+    opReserved: i64;
+    /** The standing owner of this connection's short statements (Conn.standingOwner), made once. */
+    standing: Option<Ref<StoredConstruction>>;
+    /** Inside BEGIN ... COMMIT. */
+    explicit: bool;
+    /** The running statement is its transaction's last: COMMIT follows at once (the last of an Access write's statements).
+     * An INSERT then stages for the COMMIT as a COPY does (Conn.stages); before another statement it would be made rows again. */
+    closing: bool;
+    /** Inside BEGIN READ ONLY: a statement that writes fails (25006) and aborts the transaction. */
+    readOnly: bool;
+    /** A statement failed inside BEGIN in PostgreSQL: only ROLLBACK is accepted. */
+    aborted: bool;
+    savepoints: Vec<Savepoint>;
+    changes: i64;
+    lastId: i64;
+    /** statement_timeout in ms (0: none), the value RESET returns to, and the monotonic
+     * millisecond (vok/task now) the running statement must end by (0: none). */
+    timeout: i64;
+    timeoutDefault: i64;
+    deadline: Deadline;
+    /** The statement's clock (microseconds since 1970), random seed, and the session's secret key (Cx.key). */
+    now: i64;
+    seed: u64;
+    key: u64;
+    sql: string;
+    /** The statement reads changes() of `waitTable` with a wait: an empty answer may wait up to
+     * `wait` ms for a commit to it (outside BEGIN only, where a new snapshot can see one). */
+    wait: i64;
+    waitTable: string;
+    /** The statement waits for this lock, held by another transaction: it has done nothing and
+     * runs again once the lock is free (the server parks it). */
+    blocked: string;
+    /** The statement called pg_promote() (the server acts on it). */
+    promote: bool;
+    /** The server syncs commits in groups and answers after (group commit). */
+    deferSync: bool;
+    /** On a forwarding loop (db/server/server.vok shipWrites): an autocommit write is not committed here but kept in `shipped`,
+     * for the engine's loop to validate and commit. */
+    ship: bool;
+    shipped: Vec<Tx>;
+    /** On a forwarding loop: the columns an UPDATE in `shipped` sets from its key and constants only, so the engine may
+     * set them on a row's newest version instead of running the statement again (Engine.adoptShipped); [] when not. */
+    patch: Vec<i64>;
+    /** On a forwarding loop: the writes so far of the session's transaction, which the engine's loop holds; a statement
+     * of that transaction run here starts from them (db/server/server.vok txRun). */
+    prior: Vec<Op>;
+    /** On a forwarding loop, with `ship`: a statement that wrote nothing is kept in `shipped` too, so the engine checks what it
+     * read (db/server/server.vok txRun: a read of a transaction the engine holds). */
+    shipReads: bool;
+    /** The statement's text when it is the only one in it (a prepared statement), or "": its
+     * plan is cached under it until the catalog changes, as PostgreSQL keeps a generic plan. */
+    cacheKey: string;
+    /** The current protocol or SQL PREPARE parameter types, scoped to the statement that binds them. */
+    declaredParams: Vec<string>;
+    plans: Map<string, Cached>;
+    /** RAISE NOTICE and DBMS_OUTPUT lines of the statement ("LEVEL\u0001text"), for the server to send. */
+    notices: Vec<string>;
+    /** Functions whose per-row arguments Conn.rowCalls is computing now: a call of one inside that query is a cycle. */
+    computing: Vec<string>;
+    /** The transition tables (REFERENCING OLD/NEW TABLE) of the AFTER triggers running now: their statements read them by name. */
+    transitions: Vec<Transition>;
+    /** Routines and triggers running now, one inside another. */
+    depth: i64;
+    /** The triggers among them (pg_trigger_depth). */
+    triggers: i64;
+    /** What the session's procedural code keeps (PlState). */
+    pl: Ref<PlState>;
+    /** The isolation of the transactions this session begins (Tx.isolation): READ COMMITTED, as
+     * PostgreSQL, Oracle and SQL Server begin them, or serializable for SQLite. */
+    isolation: string;
+    /** The session's user ("" for the bootstrap superuser), its current role (SET ROLE), and
+     * rolesOf that role, empty for a superuser, as of the engine's catalog count `rolesAt`. */
+    user: string;
+    role: string;
+    roles: Vec<string>;
+    rolesAt: i64;
+    /** The table an UPDATE or DELETE is finding rows of, and that command: its scan needs no
+     * SELECT privilege and reads through the command's row-level security policies. */
+    target: string;
+    command: string;
+    /** The rows of the COPY FROM STDIN being run, as text. */
+    copied: Option<Ref<CopyInput>>;
+    /** The loads of this explicit transaction's COPYs, all into one table, staged for its COMMIT (Engine.StagedLoad). */
+    staged: Vec<StagedLoad>;
+    failedStored: Vec<Ref<StoredConstruction>>;
+    /** The task that runs the session's stored work (session.vok ownerRun), none until its first; shared by copies. */
+    owner: Ref<Option<SessionOwner>>;
+    /** Why a resource of the connection could not be given back ("" none, Conn.leak): the server closes the connection
+     * after its answer, and the slot keeps what the connection holds. */
+    broken: string;
+    /** The sequences the statement draws from, and the last value the session drew from each
+     * (CURRVAL). */
+    draws: Vec<Draw>;
+    /** What the statement did, as bits. DREW_KEY: it drew a key from a table's counter (ROWID, AUTO, Engine.allocate); a
+     * forwarding loop's view has a copy of that counter, which other loops and the engine draw from too, so such a write
+     * is not shipped. INDEX_SCAN: it read through an index (Metrics: rows fetched, not returned). */
+    marks: i64;
+    /** The stand-ins for the hidden ROWIDs a shipped statement drew (-1, -2, …): the engine draws the keys (Engine.ownKey). */
+    rowids: i64;
+    currvals: Map<string, i64>;
+    /** The open SQL cursors (DECLARE CURSOR): their rows, read when declared, and position. */
+    cursors: Map<string, Cursor>;
+    /** The session's temporary tables: each name and the table that holds it (pg_temp_...). */
+    temps: Map<string, string>;
+    /** Settings SET gave that the session does not act on, by lower-case name: SHOW answers with them. */
+    gucs: Map<string, string>;
+    /** PostgresML (db/ml/pgml.vok), none when the program does not link it. */
+    pgml: Option<Pgml>;
+    /** The session's way to the servers of its foreign tables (pg/remote.vok), which a server gives its sessions; none
+     * in an embedded database, whose foreign tables answer 55000 as before. */
+    remote: Option<RemoteLink>;
+    /** The end of the log that holds a two-phase commit's intent, while the session waits for it to be held as a
+     * commit's reply needs it (synced and, on a primary with peers, confirmed by their quorum): the server makes it 0
+     * when it is, and -1 when the quorum did not confirm it by `intentUntil` (set by the server, --sync-timeout). */
+    intent: i64;
+    intentUntil: i64;
+    /** The operations of the modules above this one, which the modules below them call (session.vok). */
+    ports: SessionPorts;
+};
+/** The session's operations as function values. The statement modules and db/ml call them through the Conn methods
+ * below, so none of them imports a module that imports it (session.vok connection fills them). */
+export type SessionPorts = {
+    /** Runs one bound statement (session.vok Conn.dispatch). */
+    work: (
+        c: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+    ) => Rows throws DbError;
+    /** Calls a routine with its arguments and the variables of an enclosing block (plexec.vok Conn.runRoutine). */
+    invoke: (
+        c: mut Conn, e: mut Engine, r: Routine, args: Vec<Value>, extra: Vec<PlVar>, backing: mut StatementBacking
+    ) => PlOut throws DbError;
+    /** Runs SQL text from inside the engine, as a routine body does (plexec.vok Conn.spiRun). */
+    spi: (
+        c: mut Conn, e: mut Engine, sql: string, args: Vec<Value>, backing: mut StatementBacking
+    ) => Rows throws DbError;
+    /** Opens one SELECT as batches, streamed when it is stored (select.vok Conn.spiOpen). */
+    spiBatches: (
+        c: mut Conn, e: mut Engine, sql: string, args: Vec<Value>, backing: mut StatementBacking
+    ) => SpiBatches throws DbError;
+};
+/** Runs statement S with PARAMS in this connection. */
+export function Conn.work(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const run = self.ports.work;
+    return run(self, e, s, params, backing);
+}
+/** Calls routine R with ARGS (and the variables EXTRA of an enclosing block). */
+export function Conn.invoke(
+    self: mut Conn, e: mut Engine, r: Routine, args: Vec<Value>, extra: Vec<PlVar>, backing: mut StatementBacking
+): PlOut throws DbError {
+    const call = self.ports.invoke;
+    return call(self, e, r, args, extra, backing);
+}
+/** Runs SQL text with ARGS ($1, ...) and gives the rows of its last statement. */
+export function Conn.spi(
+    self: mut Conn, e: mut Engine, sql: string, args: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const run = self.ports.spi;
+    return run(self, e, sql, args, backing);
+}
+/** Opens the SELECT SQL with ARGS as batches (Conn.nextBatch, Conn.closeBatches). */
+export function Conn.spiBatches(
+    self: mut Conn, e: mut Engine, sql: string, args: Vec<Value>, backing: mut StatementBacking
+): SpiBatches throws DbError {
+    const open = self.ports.spiBatches;
+    return open(self, e, sql, args, backing);
+}
+/** PostgresML's operations, as function values over the models and caches it keeps (db/ml/pgml.vok pgml()). The
+ * statement modules call them, so they do not import db/ml and a program without PostgresML does not link it. */
+export type Pgml = {
+    /** CREATE EXTENSION pgml. */
+    install: (c: mut Conn, e: mut Engine, ifNotExists: bool, backing: mut StatementBacking) => bool throws DbError;
+    /** A routine of schema pgml (language native) with its arguments. */
+    call: (
+        c: mut Conn, e: mut Engine, name: string, a: Vec<Value>, backing: mut StatementBacking
+    ) => Rows throws DbError;
+    /** pgml.embed of each row of a query, batched. */
+    embedRows: (c: mut Conn, rows: Vec<Vec<Value>>) => Vec<Value> throws DbError;
+    /** The native routine a call of NAME runs once per row with a loaded model, "" for none. */
+    nativeRow: (c: Conn, e: Engine, name: string) => string;
+    /** That routine as a scalar over the first row's arguments. */
+    row: (
+        c: mut Conn, e: mut Engine, native: string, firsts: Vec<Value>, backing: mut StatementBacking
+    ) => Scalar throws DbError;
+};
+/** The session's PostgresML; an error when the program does not link it. */
+export function Conn.linkedPgml(self: Conn): Pgml throws DbError {
+    const p = self.pgml;
+    if (p !== undefined) { return p; }
+    throw dbError({ kind: "sqlstate", state: "0A000" }, "PostgresML (pgml) is not linked into this program");
+}
+/** An INSERT ... SELECT source on persisted roots that is still open: the load pulls its rows one
+ * batch at a time (Conn.bulkChunks), so no statement credit bounds the rows that a load copies. */
+/* A fault in a poll sets `lost` and leaves `query` busy (Conn.pullBatch): nothing polls or closes it again. */
+/* OWN is the construction the query borrowed from the statement's, STATEMENT: a lost source gives OWN up and marks
+ * STATEMENT, whose fence then closes with what the query left (StoredConstruction.lost). */
+export type SourceStream = {
+    query: Ref<StoredQuery>; lost: bool; tx: Tx; budget: ExecutionBudget; columns: i64;
+    own: Ref<StoredConstruction>; statement: Ref<StoredConstruction>;
+};
+/** The column batches of one SELECT for a native routine (db/ml), pulled in order by Conn.nextBatch: Conn.spi's
+ * snapshot, permissions and row security, and no rows of values. On persisted roots the executor streams them, and
+ * a batch's memory is its delivery's lease until the next pull or Conn.closeBatches; the resident executor gives
+ * its batches at once. `names` and `types` are the output columns. */
+export type SpiBatches = {
+    names: Vec<string>;
+    types: Vec<Type>;
+    ready: Vec<Batch>;
+    at: i64;
+    stream: Option<SourceStream>;
+    held: Option<StoredDelivery>;
+};
+export const INDEX_SCAN: i64 = 2;
+/** On the engine's loop, settings of a transaction (Conn.endGucs drops them at its end). DOOMED: why a statement a
+ * forwarding loop answered early (db/server/forward.vok shipAhead) got another answer here; the transaction cannot commit, and
+ * its next statement or its COMMIT fails with it (40001). RERUN: such statements run here again from the first one the
+ * engine could not take as shipped. */
+export const DOOMED = "\u0001doomed";
+export const RERUN = "\u0001rerun";
+
+/** A SQL cursor: `at` is 0 before the first row and rows.length + 1 after the last, as in
+ * PostgreSQL. A cursor WITH HOLD stays open after its transaction ends. */
+export type Cursor = {
+    rows: Rows;
+    at: i64;
+    hold: bool;
+    /** `table`, `keys` and `keyRows`: for a cursor over one table, the key of each row (WHERE CURRENT OF). */
+    table: string;
+    keys: Vec<string>;
+    keyRows: Vec<Vec<Value>>;
+    failed: Vec<DbError>;
+    /** `forward`: the cursor cannot move back (NO SCROLL, or FOR UPDATE without SCROLL). */
+    forward: bool;
+    /** `text`: the query string that declared it; `flags`: 1 binary, 2 scrollable (pg_cursors). */
+    text: string;
+    flags: i64;
+    created: i64;
+};
+/** A cursor at the start of ROWS, of no table, scrolling, made at time 0. */
+export function newCursor(rows: Rows): Cursor {
+    return {
+        rows: rows,
+        at: 0,
+        hold: false,
+        table: "",
+        keys: [],
+        keyRows: [],
+        failed: [],
+        forward: false,
+        text: "",
+        flags: 0,
+        created: 0
+    };
+}
+export function noRows(): Rows { return unnamed([]); }
+
+/** The statements of `sql` as this session's dialect reads its quoted names. */
+export function Conn.parse(self: Conn, sql: string): Vec<Statement> throws string {
+    return parse(foldQuoted(sql, self.dialect.name));
+}
+export function Conn.admitStoredOps(
+    self: mut Conn, storage: StorageContext, policy: ResourcePolicy, extra: i64
+): bool throws DbError {
+    const current = self.tx.ops.byteLength();
+    if (extra < 0 || current > policy.queryBytes / 2 || extra > policy.queryBytes - current * 2) {
+        throw dbError({ kind: "limit" }, "staged transaction exceeds its admitted operation credit");
+    }
+    const bytes = current * 2 + extra;
+    if (self.opLease !== undefined && bytes <= self.opReserved) { return true; }
+    let grown = self.opReserved * 2;
+    if (grown<bytes) { grown = bytes; }
+    if (grown < 65536) { grown = 65536; }
+    if (grown > policy.queryBytes) { grown = policy.queryBytes; }
+    if (grown<bytes) { grown = bytes; }
+    const lease = self.opLease;
+    if (lease === undefined) {
+        self.opLease = ({ kind: "scoped", scope: storage.scope } satisfies ResourceContext).reserve(grown, 0)
+            .mapErr(ioError);
+    } else {
+        ({ kind: "scoped", scope: storage.scope } satisfies ResourceContext).resize(lease, grown, 0).mapErr(ioError);
+    }
+    self.opReserved = grown;
+    return true;
+}
+export function Conn.putRow(
+    self: mut Conn, e: Engine, name: string, row: Vec<Value>, backing: mut StatementBacking
+): bool throws DbError {
+    switch (backing.kind) {
+        case "stored": {
+            const actor = backing.actor; const policy = backing.policy;
+            const bytes = storedRowWork(row, policy.queryBytes);
+            self.admitStoredOps(actor, policy, bytes);
+            return e.put(self.tx, name, row);
+        }
+    }
+}
+export function Conn.deleteRow(
+    self: mut Conn, e: Engine, name: string, key: Value, backing: mut StatementBacking
+): bool throws DbError {
+    switch (backing.kind) {
+        case "stored": {
+            const actor = backing.actor; const policy = backing.policy;
+            const bytes = storedRowWork([key], policy.queryBytes);
+            self.admitStoredOps(actor, policy, bytes);
+            return e.delete(self.tx, name, key);
+        }
+    }
+}
+export function Conn.defineSchema(
+    self: mut Conn, e: Engine, schema: Schema, backing: mut StatementBacking
+): bool throws DbError {
+    switch (backing.kind) {
+        case "stored": {
+            const actor = backing.actor; const policy = backing.policy;
+            const size = schemaWireSize(schema, policy.queryBytes);
+            if (size === undefined || size > policy.queryBytes / 4) {
+                throw dbError({ kind: "limit" }, "schema operation exceeds its admitted transaction credit");
+            }
+            self.admitStoredOps(actor, policy, size * 4);
+            return e.define(self.tx, schema);
+        }
+    }
+}
+export function Conn.dropSchema(
+    self: mut Conn, e: Engine, name: string, backing: mut StatementBacking
+): bool throws DbError {
+    switch (backing.kind) {
+        case "stored": {
+            const actor = backing.actor; const policy = backing.policy;
+            if (name.byteLength > policy.queryBytes / 4) {
+                throw dbError({ kind: "limit" }, "drop name exceeds its admitted transaction credit");
+            }
+            self.admitStoredOps(actor, policy, 256 + name.byteLength * 4);
+            return e.drop(self.tx, name);
+        }
+    }
+}
+/** A resource of the connection (a grant, a portal, staged rows) could not be given back: it stays with the connection,
+ * which the server closes after its answer, and its slot stays out of use with what it holds (db/server/server.vok
+ * disconnect). The engine goes on, as nothing durable failed: a cleanup failure once stopped it, and one connection's
+ * leak made every session read-only. */
+export function Conn.leak(self: mut Conn, why: string): void {
+    console.log(`vokdb: ${why}; the connection closes`);
+    if (self.broken === "") { self.broken = why; }
+}
+/** The table OLD named NAME (KIND RENAME_KIND), or the names of OLD and NAME exchanged (SWAP_KIND), when the statement commits
+ * (Engine.moveTables): the rows stay where they are. */
+export function Conn.moveSchema(
+    self: mut Conn, e: Engine, kind: string, old: string, name: string, backing: mut StatementBacking
+): bool throws DbError {
+    switch (backing.kind) {
+        case "stored": {
+            const actor = backing.actor; const policy = backing.policy;
+            if (old.byteLength + name.byteLength > policy.queryBytes / 4) {
+                throw dbError({ kind: "limit" }, "rename names exceed their admitted transaction credit");
+            }
+            self.admitStoredOps(actor, policy, 256 + (old.byteLength + name.byteLength) * 4);
+            return e.moveTables(self.tx, kind, old, name);
+        }
+    }
+}
+/** The WITH CHECK conditions of row-level security `command` puts on new rows of `t`, bound over
+ * its columns; none when `t` has none or the role bypasses them. */
+export function Conn.guards(
+    self: mut Conn, e: Engine, t: Table, command: string, b: mut Binder
+): Vec<Guard> throws DbError {
+    return self.policyGuards(e, t, command, true, b);
+}
+/** The conditions of `command`'s policies on `t`: WITH CHECK on new rows (`check`), else USING on the rows it reads. */
+export function Conn.policyGuards(
+    self: mut Conn, e: Engine, t: Table, command: string, check: bool, b: mut Binder
+): Vec<Guard> throws DbError {
+    if (self.roles.length === 0) { return []; }
+    const a = aclOf(e, self.tx, t.schema.name);
+    if (!a.rls || (a.owns(self.roles) && !a.force)) { return []; }
+    if (bypassesRls(e, self.tx, self.roles)) { return []; }
+    rowSecurityOff(b.setting("row_security") ?? "on", t.schema.name);
+    const cond = policyCondition(policiesOf(e, self.tx, t.schema.name), self.roles, command, check);
+    let stmts: Vec<Statement>;
+    try { stmts = parse(`SELECT ${cond}`); } catch (m) { throw syntaxError(m); }
+    const g = guardOf(b, t, t.schema.name, stmts[0].query[0].items[0].expr);
+    if (b.error !== "") { throw b.failure(); }
+    return [g];
+}
+/** The USING condition of the row policies of table NAME that the session's roles meet for COMMAND, as SQL text over
+ * its columns; "" when none applies (no row-level security, the owner, a role that bypasses it). An UPDATE or DELETE
+ * of a parent runs on each child without the session's roles, as in PostgreSQL: the parent's condition goes with it. */
+export function Conn.policyText(self: Conn, e: Engine, name: string, command: string): string throws DbError {
+    if (self.roles.length === 0) { return ""; }
+    const a = aclOf(e, self.tx, name);
+    if (!a.rls || (a.owns(self.roles) && !a.force)) { return ""; }
+    if (bypassesRls(e, self.tx, self.roles)) { return ""; }
+    return policyCondition(policiesOf(e, self.tx, name), self.roles, command, false);
+}
+/** A condition on a new row (a WITH CHECK of row-level security, a view's CHECK OPTION): `x` over the row and the values of
+ * its correlated subqueries, which `apply` (APPLY over a VALUES of the row) computes for each row. */
+export type Guard = { x: X; apply: Option<Rel>; };
+/** `expr` bound over the columns of `t` as `alias`, a guard. */
+function guardOf(b: mut Binder, t: Table, alias: string, expr: Expr): Guard {
+    const scope = scopeOf(t, alias);
+    const x = b.expr(expr, scope);
+    if (b.pending.length === 0) { return { x: x, apply: undefined }; }
+    return { x: x, apply: b.applyPending(rel(VALUES, [], scope)) };
+}
+/** The conditions of the views WITH CHECK OPTION that `s` writes through (Conn.throughView), bound over `t`. */
+export function Conn.viewChecks(self: Conn, t: Table, s: Statement, b: mut Binder): Vec<Guard> throws DbError {
+    let out: Vec<Guard> = [];
+    let alias = s.alias; if (alias === "") { alias = t.schema.name; }
+    for (const c of s.viewChecks) { out.push(guardOf(b, t, alias, c.expr)); }
+    if (b.error !== "") { throw b.failure(); }
+    return out;
+}
+/** The schemas of search_path in order, lower case, without "$user". */
+export function Conn.searchPath(self: Conn): Vec<string> { return searchPathOf(self.gucs); }
+export function systemSchema(n: string): bool {
+    return n === "public" || n === "pg_catalog" || n === "pg_temp" || n === "information_schema";
+}
+/** The tables and views unqualified names reach through search_path: NAME is SCHEMA.NAME of the first schema in
+ * search_path that holds it (public holds the bare names). The session's temporary tables come first. */
+export function Conn.nameSubst(self: Conn, e: Engine): Subst {
+    let s = self.tempSubst(e);
+    const path = self.searchPath();
+    let other = false; for (const n of path) { if (!systemSchema(n)) { other = true; } }
+    if (!other) { return s; }
+    let bare = new Map<string, bool>(); let qualified: Vec<string> = [];
+    for (const t of e.schemasIn(self.tx)) {
+        if (t.name.includes(".")) { qualified.push(t.name); } else { bare.set(t.name, true); }
+    }
+    for (const v of e.objectNamesIn(self.tx, "view")) {
+        if (v.includes(".")) { qualified.push(v); } else { bare.set(v, true); }
+    }
+    let taken = new Map<string, bool>(); for (const n of s.tables) { taken.set(n, true); }
+    for (const schema of path) {
+        if (schema === "public") { for (const n of bare.keys()) { taken.set(n, true); } continue; }
+        const prefix = `${schema}.`;
+        for (const q of qualified) {
+            if (!q.startsWith(prefix)) { continue; }
+            const short = q.byteSlice(prefix.byteLength, q.byteLength);
+            if (!taken.has(short)) { taken.set(short, true); s.tables.push(short); s.physical.push(q); }
+        }
+    }
+    return s;
+}
+/** A statement's plan at a catalog count, under a role and a dialect, and the session settings its binding read
+ * (SETTINGS, Binder.settings): the bound plan before optimizing (a watch reads its shape: access.vok
+ * selectionTable), and for an UPDATE its bound parts (UpdateBound, at most one). */
+export type Cached = {
+    catalog: i64; role: string; dialect: Dialect; settings: Vec<string>;
+    plan: Planned; logical: Rel; update: Vec<UpdateBound>; retained: i64;
+};
+/** Whether plan C still holds: the catalog, the role and the dialect (zone, DateStyle, sql_dialect) have not changed,
+ * and each setting its binding read has the value it read then. This is the one check: a SET, SET LOCAL, RESET or
+ * rollback of any of them plans the same text again, and no SET clears plans. Before it, a plan bound under another
+ * search_path answered with another schema's rows, and one under another row_security or text search config kept
+ * its old filter or config. */
+export function Conn.planCurrent(self: Conn, c: Cached, e: Engine): bool {
+    if (c.catalog !== e.catalog || c.role !== self.role || !sameDialect(c.dialect, self.dialect)) { return false; }
+    for (let i: i64 = 0; i < c.settings.length; i += 2) {
+        if ((self.gucs.get(c.settings[i]) ?? "\u0000") !== c.settings[i + 1]) { return false; }
+    }
+    return true;
+}
+/** The schema of a table as the transaction sees it: cheaper than its Table, which a copy dups
+ * field by field. */
+export function schemaOf(e: Engine, tx: Tx, name: string): Schema throws DbError {
+    const s = e.schemaIn(tx, name.toLowerCase());
+    if (s !== undefined) {
+        return s;
+    } else {
+        throw dbError({ kind: "missing" }, `no such table: ${name}`);
+    }
+}
+/** The columns of a table as a FROM scope under `alias`. */
+export function scopeOf(t: Table, alias: string): Vec<Out> {
+    let o: Vec<Out> = [];
+    for (const c of t.schema.columns) {
+        let x = out(c.name, alias, c.ty);
+        x.hidden = c.declared === "ROWID";
+        x.declared = c.declared;
+        o.push(x);
+    }
+    return o;
+}
+/* UPDATE: computes the new rows from the old ones, then writes them (a changed key deletes the
+ * old row). With FROM, a row matched more than once takes its first match. */
+/** An UPDATE's bound parts: its target columns and SET expressions, checks, row security, foreign keys, RETURNING, and
+ * the binder's functions and parameters they use. A prepared UPDATE keeps them with its plan (Cached), so a later
+ * execution binds its parameters only. */
+export type UpdateBound = {
+    cols: Vec<i64>;
+    keep: Vec<i64>;
+    assigning: Vec<Assignment>;
+    values: Vec<Expr>;
+    fromItems: Vec<Expr>;
+    fromAt: Vec<i64>;
+    checks: Vec<X>;
+    guards: Vec<Guard>;
+    views: Vec<Guard>;
+    fks: Vec<Fk>;
+    parents: bool;
+    returning: Vec<X>;
+    names: Vec<string>;
+    declared: Vec<string>;
+    fns: Vec<Scalar>;
+    seqs: Vec<SeqRef>;
+    params: i64;
+    subs: Vec<SubPlan>;
+    calls: Vec<RoutineCall>;
+};
+export function colIndex(s: Schema, name: string): i64 {
+    for (const i of range(0, s.columns.length)) {
+        if (sameColumnName(s.columns[i].name, name)) { return i; }
+    }
+    return -1;
+}
+/** The schema (as `tx` sees it) of the table holding index `name`. */
+export function indexOwner(e: Engine, tx: Tx, name: string): Option<Schema> {
+    let names: Vec<string> = [];
+    for (const t of e.tables) { names.push(t.schema.name); }
+    for (const oi of range(0, tx.ops.length)) {
+        const op = tx.ops.at(oi);
+        if (op.kind === "schema") { const s = op.schema; names.push(s.name); }
+    }
+    for (const n of names) {
+        const s2 = e.schemaIn(tx, n);
+        if (s2 !== undefined) { for (const x of s2.indexes) { if (x.name === name) { return s2; } } }
+    }
+    return undefined;
+}
+/** PostgreSQL's name for a new relation of `table`: table_word_word_suffix, cut to 63 bytes, with a number before the
+ * suffix when another relation has the name. */
+export function relationName(e: Engine, tx: Tx, table: string, words: Vec<string>, suffix: string): string {
+    let base = table; for (const w of words) { base += `_${w}`; }
+    let n: i64 = 0;
+    while (true) {
+        const tail = `_${suffix}${(n === 0 ? "" : `${n}`)}`;
+        let head = base;
+        let cut = 63 - tail.byteLength; const whole = utf8(head);
+        if (whole.length > cut) {
+            // The cut is at a character, as PostgreSQL clips a name.
+            while (cut > 0 && (whole[cut] & 192u) === 128u) { cut -= 1; }
+            head = head.byteSlice(0, cut);
+        }
+        const name = head + tail;
+        if (
+            indexOwner(e, tx, name) === undefined
+                && e.schemaIn(tx, name) === undefined
+                && e.objectIn(tx, "view", name) === undefined
+                && e.objectIn(tx, "sequence", name) === undefined
+        ) {
+            return name;
+        }
+        n += 1;
+    }
+}
+/** PostgreSQL: the views that read relation `n`, and the views that read those, go with it under CASCADE; without
+ * CASCADE they keep it (2BP01). A relation that the statement drops too (`names`) does not count. */
+function Conn.dropViewsOn(
+    self: mut Conn, e: mut Engine, n: string, what: string, s: Statement, names: Vec<string>
+): bool throws DbError {
+    if (self.dialect.name !== "postgres") { return true; }
+    let gone: Vec<string> = [n]; let at: i64 = 0;
+    while (at < gone.length) {
+        const of = gone[at]; at += 1;
+        for (const v of e.objectNamesIn(self.tx, "view")) {
+            let dropped = false;
+            for (const g of gone) { if (g === v) { dropped = true; } }
+            for (const o of names) { if (o.toLowerCase() === v) { dropped = true; } }
+            if (dropped) { continue; }
+            let text = "";
+            const t = e.objectIn(self.tx, "view", v);
+            if (t !== undefined) { text = t; }
+            if (text === "" || !viewReads(text, of)) { continue; }
+            if (s.options !== "cascade") {
+                throw dbError({ kind: "dependent" }, `cannot drop ${what} ${n} because other objects depend on it`);
+            }
+            gone.push(v);
+        }
+    }
+    for (const i of range(1, gone.length)) {
+        e.setObject(self.tx, "view", gone[i], "");
+        if (e.objectIn(self.tx, "viewcheck", gone[i]) !== undefined) { e.setObject(self.tx, "viewcheck", gone[i], ""); }
+        if (e.objectIn(self.tx, "trigger", gone[i]) !== undefined) { e.setObject(self.tx, "trigger", gone[i], ""); }
+        if (e.objectIn(self.tx, "acl", gone[i]) !== undefined) { e.setObject(self.tx, "acl", gone[i], ""); }
+        self.dropRules(e, gone[i]);
+    }
+    return true;
+}
+export function Conn.dropStatement(
+    self: mut Conn, e: mut Engine, s: Statement, backing: mut StatementBacking
+): Rows throws DbError {
+    let names: Vec<string> = [s.name];
+    for (const n of s.columns) { names.push(n); }
+    for (const n0 of names) {
+        const n = n0.toLowerCase();
+        nativeTableAccess(self.roles, n);
+        // A LIVE materialized view goes by DROP MATERIALIZED VIEW; its table goes with the views it keeps (CASCADE).
+        const live = e.objectIn(self.tx, "live", n) ?? "";
+        if (live.startsWith("\u0001") && !self.maintaining()) {
+            if (s.what !== "view") { throw dbError({ kind: "sqlstate", state: "42809" }, `"${n}" is not a table`); }
+            mustOwn(e, self.tx, self.roles, n); self.dropLive(e, n, backing); continue;
+        }
+        // A materialized view is a table and its kept query (Conn.createMatview).
+        if (s.what === "view" && e.objectIn(self.tx, "view", n) === undefined) {
+            let found: Option<Schema> = undefined;
+            try { found = Option.some(schemaOf(e, self.tx, n)); } catch {}
+            if (found !== undefined) {
+                const t = found;
+                if (e.objectIn(self.tx, "matview", t.name) !== undefined) {
+                    let d = s;
+                    d.what = "table";
+                    d.name = n0;
+                    d.columns = [];
+                    self.dropStatement(e, d, backing);
+                    e.setObject(self.tx, "matview", t.name, "");
+                    continue;
+                }
+            }
+        }
+        if (live !== "" && !live.startsWith("\u0001") && s.what === "table") {
+            if (s.options !== "cascade") {
+                throw
+                dbError(
+                    { kind: "dependent" },
+                    `cannot drop table ${n} because materialized view ${live.split("\n")[0]} depends on it`
+                )
+                ;
+            }
+            for (const mv of live.split("\n")) { self.dropLive(e, mv, backing); }
+            e.setObject(self.tx, "live", n, "");
+        }
+        if (s.what === "table") {
+            if ((e.schemaIn(self.tx, n) !== undefined) === false) {
+                if (s.ifExists) { continue; }
+                throw dbError({ kind: "missing" }, `no such table: ${n0}`);
+            }
+            // CASCADE drops the foreign keys of other tables; a key of a table dropped with it goes with that table.
+            for (const k of referencing(e, self.tx, n)) {
+                let dropped = k.child === n;
+                for (const other of names) { if (other.toLowerCase() === k.child) { dropped = true; } }
+                if (dropped) { continue; }
+                // A partition of a referenced table holds keys the parent's foreign keys read.
+                if (k.parent !== n) {
+                    if (s.options !== "cascade") {
+                        throw
+                        dbError({ kind: "dependent" }, `cannot drop table ${n} because other objects depend on it`)
+                        ;
+                    }
+                    continue;
+                }
+                if (s.options !== "cascade") {
+                    throw
+                    dbError(
+                        { kind: "dependent" },
+                        `cannot drop table ${n} because constraint ${k.name} on table ${k.child} depends on it`
+                    )
+                    ;
+                }
+                let kept: Vec<Fk> = [];
+                for (const other of fksOf(k.child, e.objectIn(self.tx, "fk", k.child) ?? "")) {
+                    if (other.name !== k.name || other.parent !== n) { kept.push(other); }
+                }
+                e.setObject(self.tx, "fk", k.child, fkText(kept));
+            }
+            mustOwn(e, self.tx, self.roles, n);
+            self.dropViewsOn(e, n, "table", s, names);
+            const owned = ownedSequences(e, self.tx, n);
+            // Its indexes leave the partitioned indexes they are attached to.
+            const sc = e.schemaIn(self.tx, n);
+            if (sc !== undefined) {
+                let held: Vec<string> = [];
+                for (const ix of sc.indexes) { held.push(ix.name); }
+                if (hasKey(sc)) { held.push(primaryKeyName(e, self.tx, sc)); }
+                for (const ix of held) {
+                    if ((e.objectIn(self.tx, "index parent", ix) ?? "") !== "") {
+                        e.setObject(self.tx, "index parent", ix, "");
+                    }
+                }
+            }
+            // A dropped table's statistics go with it; TRUNCATE and a rewrite (dropSchema too) keep them, as PostgreSQL's do.
+            self.dropSchema(e, n, backing); e.metrics.forget(n);
+            for (const q of owned) {
+                e.setObject(self.tx, "sequence", q, "");
+                if (e.objectIn(self.tx, "sequence owner", q) !== undefined) {
+                    e.setObject(self.tx, "sequence owner", q, "");
+                }
+            }
+            if (e.object("acl", n) !== undefined) { e.setObject(self.tx, "acl", n, ""); }
+            if (e.object("policy", n) !== undefined) { e.setObject(self.tx, "policy", n, ""); }
+            for (const c of e.objectNames("comment")) {
+                if (c === n || c.startsWith(`${n}.`)) { e.setObject(self.tx, "comment", c, ""); }
+            }
+            if (e.object("check", n) !== undefined) { e.setObject(self.tx, "check", n, ""); }
+            if (e.objectIn(self.tx, "exclude", n) !== undefined) { e.setObject(self.tx, "exclude", n, ""); }
+            if (e.objectIn(self.tx, "fk", n) !== undefined) { e.setObject(self.tx, "fk", n, ""); }
+            if (e.objectIn(self.tx, "constraint", n) !== undefined) { e.setObject(self.tx, "constraint", n, ""); }
+            self.dropRules(e, n);
+            self.forgetStatistics(e, n, "");
+            if (e.objectIn(self.tx, "trigger", n) !== undefined) { e.setObject(self.tx, "trigger", n, ""); }
+            if (e.objectIn(self.tx, "trigger mode", n) !== undefined) { e.setObject(self.tx, "trigger mode", n, ""); }
+            if (e.objectIn(self.tx, "typed table", n) !== undefined) { e.setObject(self.tx, "typed table", n, ""); }
+            if (riOff(e, self.tx, n)) { e.setObject(self.tx, "ri off", n, ""); }
+            if (e.objectIn(self.tx, "read only", n) !== undefined) { e.setObject(self.tx, "read only", n, ""); }
+        } else if (s.what === "synonym") {
+            if (e.objectIn(self.tx, "synonym", n) === undefined) {
+                if (s.ifExists) { continue; }
+                throw dbError({ kind: "sqlstate", state: "GZ434" }, "private synonym to be dropped does not exist");
+            }
+            e.setObject(self.tx, "synonym", n, "");
+        } else if (s.what === "view") {
+            if ((e.object("view", n) !== undefined) === false) {
+                if (s.ifExists) { continue; }
+                throw dbError({ kind: "missing" }, `no such view: ${n0}`);
+            }
+            self.dropViewsOn(e, n, "view", s, names);
+            e.setObject(self.tx, "view", n, "");
+            self.dropRules(e, n);
+            if (e.objectIn(self.tx, "view default", n) !== undefined) { e.setObject(self.tx, "view default", n, ""); }
+            if (e.objectIn(self.tx, "viewcheck", n) !== undefined) { e.setObject(self.tx, "viewcheck", n, ""); }
+            if (e.objectIn(self.tx, "trigger", n) !== undefined) { e.setObject(self.tx, "trigger", n, ""); }
+            if (e.objectIn(self.tx, "acl", n) !== undefined) { e.setObject(self.tx, "acl", n, ""); }
+        } else if (s.what === "function" || s.what === "procedure" || s.what === "routine" || s.what === "trigger") {
+            self.dropRoutine(e, s, n0);
+        } else if (s.what === "package") {
+            self.dropPackage(e, s, n);
+        } else if (s.what === "sequence") {
+            if ((e.object("sequence", n) !== undefined) === false) {
+                if (s.ifExists) { continue; }
+                throw dbError({ kind: "sequence_missing" }, `no such sequence: ${n0}`);
+            }
+            e.setObject(self.tx, "sequence", n, "");
+            if (e.objectIn(self.tx, "sequence owner", n) !== undefined) {
+                e.setObject(self.tx, "sequence owner", n, "");
+            }
+        } else {
+            const owner = indexOwner(e, self.tx, n);
+            if (owner === undefined) {
+                if (s.ifExists) { continue; }
+                if (self.dialect.oraErrors) {
+                    throw dbError({ kind: "sqlstate", state: "GZ418" }, "specified index does not exist");
+                } throw dbError({ kind: "missing" }, `no such index: ${n0}`);
+            }
+            let schema = owner;
+            nativeTableAccess(self.roles, schema.name);
+            let kept: Vec<IndexDef> = [];
+            for (const x of schema.indexes) { if (x.name !== n) { kept.push(x); } }
+            schema.indexes = kept;
+            self.defineSchema(e, schema, backing);
+        }
+    }
+    return noRows();
+}
+/** What a session's procedural code keeps: routine bodies parsed and their statements with variables bound, and the
+ * Oracle package variables, each a scalar named p.v (a marker p. for a package with none). */
+export type PlState = {
+    trees: Map<string, Pl>;
+    plStmts: Map<string, PlEntry>;
+    packages: Vec<PlVar>;
+    running: string;
+    mutating: Vec<string>;
+    output: Vec<string>;
+    outputLimit: i64;
+};
+/** The session's package variables, and replaced. */
+export function Conn.shared(self: Conn): Vec<PlVar> { return Memory.load(self.pl).packages; }
+export function Conn.share(self: Conn, all: Vec<PlVar>): void {
+    let st = Memory.load(self.pl);
+    st.packages = all;
+    Memory.store(self.pl, st);
+}
+/** The package whose routine runs now ("" outside one): a call or a name in its body means its own routines first. */
+export function Conn.running(self: Conn): string { return Memory.load(self.pl).running; }
+export function Conn.enterPackage(self: Conn, name: string): void {
+    let st = Memory.load(self.pl);
+    st.running = name;
+    Memory.store(self.pl, st);
+}
+/** DBMS_OUTPUT: the lines not yet read (enabled when outputLimit >= 0; 0: unlimited), put and got. */
+export function Conn.outputEnable(self: Conn, limit: i64): void {
+    let st = Memory.load(self.pl);
+    st.outputLimit = limit;
+    Memory.store(self.pl, st);
+}
+export function Conn.outputDisable(self: Conn): void {
+    let st = Memory.load(self.pl);
+    st.outputLimit = -1;
+    st.output = [];
+    Memory.store(self.pl, st);
+}
+export function Conn.outputPut(self: Conn, line: string): bool {
+    let st = Memory.load(self.pl);
+    if (st.outputLimit < 0) { return true; }
+    let size: i64 = 0; for (const l of st.output) { size += l.byteLength + 1; }
+    if (st.outputLimit > 0 && size + line.byteLength + 1 > st.outputLimit) { return false; }
+    st.output.push(line); Memory.store(self.pl, st); return true;
+}
+export function Conn.outputGet(self: Conn): Option<string> {
+    let st = Memory.load(self.pl);
+    if (st.output.length === 0) { return undefined; }
+    const line = st.output[0]; st.output = st.output.slice(1, st.output.length); Memory.store(self.pl, st);
+    return line;
+}
+/** Oracle: the tables whose row triggers run now; a statement in them that reads or changes such a table fails (ORA-04091). */
+export function Conn.mutating(self: Conn): Vec<string> { return Memory.load(self.pl).mutating; }
+export function Conn.mutate(self: Conn, tables: Vec<string>): void {
+    let st = Memory.load(self.pl);
+    st.mutating = tables;
+    Memory.store(self.pl, st);
+}
+export function Conn.shareAdd(self: Conn, v: PlVar): void { let all = self.shared(); all.push(v); self.share(all); }
+export function plState(): PlState {
+    return {
+        trees: new Map<string, Pl>(),
+        plStmts: new Map<string, PlEntry>(),
+        packages: [],
+        running: "",
+        mutating: [],
+        output: [],
+        outputLimit: -1
+    };
+}
+/** A procedural variable: a scalar of its declared type, a record (`fields`, `values`), or a
+ * cursor (its query, and once open its rows and position). */
+export type PlVar = {
+    name: string;
+    ty: string;
+    value: Value;
+    record: bool;
+    fields: Vec<string>;
+    values: Vec<Value>;
+    cursor: string;
+    constant: bool;
+    /** A PL/SQL type ("type", its definition in `value`) or collection ("table", "varray", "assoc": plcoll.vok): the keys in
+     * ascending order, numeric in `keys`, text in `fields`; the elements in `values`, `shape.length` of them each when they
+     * are records; `ty` is the element type. */
+    kind: string; limit: i64; numeric: bool; shape: Vec<string>; keys: Vec<i64>;
+    /** For a copy of a package variable that a run holds (Conn.pkgHold): the name of the package variable it is written back to. */
+    held: string;
+};
+/** What a call returns: a value, a record, rows (set-returning), and OUT parameters. */
+export type PlOut = {
+    value: Value;
+    record: bool;
+    fields: Vec<string>;
+    values: Vec<Value>;
+    rows: Vec<Vec<Value>>;
+    outs: Vec<Value>;
+};
+/** A running PL block: its variables, parameters and result, and its control state. */
+export type PlRun = {
+    key: string;
+    language: string;
+    vars: Vec<PlVar>;
+    params: Vec<i64>;
+    outs: Vec<i64>;
+    value: Value;
+    record: bool;
+    fields: Vec<string>;
+    values: Vec<Value>;
+    rows: Vec<Vec<Value>>;
+    label: string;
+    errors: Vec<DbError>;
+    rowCount: i64;
+    pkg: string;
+    holds: i64;
+    /** PL/pgSQL's variable_conflict: "error" (a name both a variable and a column fails), "use_column", or "" (the variable). */
+    conflict: string;
+    /** A PL/pgSQL function's composite result type, which RETURN (a, b) must match field by field; else "". */
+    returns: string;
+};
+/** A PL block KEY in LANGUAGE before it runs: no variables, parameters or result yet. */
+export function newPlRun(key: string, language: string): PlRun {
+    return {
+        key: key,
+        language: language,
+        vars: [],
+        params: [],
+        outs: [],
+        value: { kind: "null" },
+        record: false,
+        fields: [],
+        values: [],
+        rows: [],
+        label: "",
+        errors: [],
+        rowCount: 0,
+        pkg: "",
+        holds: 0,
+        conflict: "",
+        returns: ""
+    };
+}
+/** The package variables without those of package `name` (it is replaced or dropped). */
+export function packageGone(all: Vec<PlVar>, name: string): Vec<PlVar> {
+    let kept: Vec<PlVar> = [];
+    for (const v of all) { if (!v.name.startsWith(`${name}.`)) { kept.push(v); } }
+    return kept;
+}
+export function scalarVar(name: string, ty: string, v: Value): PlVar {
+    return {
+        name: name,
+        ty: ty,
+        value: v,
+        record: false,
+        fields: [],
+        values: [],
+        cursor: "",
+        constant: false,
+        kind: "",
+        limit: 0,
+        numeric: true,
+        shape: [],
+        keys: [],
+        held: ""
+    };
+}
+export function recordVar(name: string, fields: Vec<string>, values: Vec<Value>): PlVar {
+    let v = scalarVar(name, "record", { kind: "null" });
+    v.record = true;
+    v.fields = fields;
+    v.values = values;
+    return v;
+}
+/** The routine `name` as `tx` sees it: the overload for `n` arguments (n < 0: the first). */
+export function Conn.routine(self: Conn, e: Engine, name: string, n: i64): Routine throws DbError {
+    const text = e.objectIn(self.tx, "routine", name.toLowerCase());
+    if (text !== undefined) {
+        if (text === "") {
+            throw dbError({ kind: "missing_routine" }, `function ${name} does not exist`);
+        }
+        return overload(text, n);
+    } else {
+        if (self.dialect.name === "postgres") {
+            const r = largeObjectRoutine(name.toLowerCase(), n);
+            if (r !== undefined) { return r; }
+        }
+        throw dbError({ kind: "missing_routine" }, `function ${name} does not exist`);
+    }
+}
+/** The sequences table `name` owns: an identity column's TABLE_COLUMN_seq and those ALTER SEQUENCE ... OWNED BY gave
+ * it (object "sequence owner"). DROP TABLE drops them; TRUNCATE ... RESTART IDENTITY restarts them. */
+export function ownedSequences(e: Engine, tx: Tx, name: string): Vec<string> {
+    let out: Vec<string> = [];
+    const s = e.schemaIn(tx, name);
+    if (s !== undefined) {
+        for (const c of s.columns) {
+            const seq = `${name}_${c.name.toLowerCase()}_seq`;
+            if (c.default === `nextval('${seq}')` && e.objectIn(tx, "sequence", seq) !== undefined) {
+                out.push(seq);
+            }
+        }
+    }
+    for (const q of e.objectNamesIn(tx, "sequence owner")) {
+        if ((e.objectIn(tx, "sequence owner", q) ?? "") === name && !out.includes(q)) { out.push(q); }
+    }
+    return out;
+}
+/** The enabled triggers of a table, in firing order. A partitioned table keeps no rows, so its row triggers fire
+ * on its partitions instead, as the clones PostgreSQL makes of them. */
+export function Conn.firing(self: Conn, e: Engine, table: string): Vec<Trigger> {
+    let out: Vec<Trigger> = [];
+    const partitioned = (e.objectIn(self.tx, "partkey", table) ?? "") !== "";
+    const replica = (self.gucs.get("session_replication_role") ?? "").toLowerCase() === "replica";
+    for (const t of self.triggersOf(e, table)) {
+        if (modeFires(t.mode, replica) && !(partitioned && t.row)) { out.push(t); }
+    }
+    let cloned = false;
+    for (const t of clonedTriggers(e, self.tx, table)) {
+        if (modeFires(t.mode, replica) && !out.some(o => o.name === t.name)) {
+            let x = t;
+            x.table = table;
+            out.push(x);
+            cloned = true;
+        }
+    }
+    if (cloned) {
+        let i: i64 = 1;
+        while (i < out.length) {
+            let j = i;
+            while (j > 0 && out[j - 1].name > out[j].name) {
+                const x = out[j];
+                out[j] = out[j - 1];
+                out[j - 1] = x;
+                j -= 1;
+            }
+            i += 1;
+        }
+    }
+    return out;
+}
+/** The triggers of a table in firing order (by name, as PostgreSQL fires them). */
+export function Conn.triggersOf(self: Conn, e: Engine, table: string): Vec<Trigger> {
+    const text = e.objectIn(self.tx, "trigger", table);
+    if (text !== undefined) {
+        let ts = triggersOf(text);
+        // Oracle runs the triggers of one timing point newest first; PostgreSQL by name.
+        if (self.dialect.name === "oracle") {
+            let newest: Vec<Trigger> = [];
+            for (const k of range(0, ts.length)) { newest.push(ts[ts.length - 1 - k]); }
+            return newest;
+        }
+        let i: i64 = 1;
+        while (i < ts.length) {
+            let j = i;
+            while (j > 0 && ts[j - 1].name > ts[j].name) {
+                const x = ts[j];
+                ts[j] = ts[j - 1];
+                ts[j - 1] = x;
+                j -= 1;
+            }
+            i += 1;
+        }
+        return ts;
+    } else { let none: Vec<Trigger> = []; return none; }
+}
+/** DROP PACKAGE [BODY] name: the body's routines and objects, the specification too unless only the body. */
+function Conn.dropPackage(self: mut Conn, e: mut Engine, s: Statement, name: string): bool throws DbError {
+    let found = e.objectIn(self.tx, "package", name) !== undefined
+        || e.objectIn(self.tx, "packagebody", name) !== undefined;
+    for (const r of e.objectNamesIn(self.tx, "routine")) {
+        if (r.startsWith(`${name}.`)) { found = true; e.setObject(self.tx, "routine", r, ""); }
+    }
+    if (!found) {
+        if (s.ifExists) { return true; }
+        throw dbError({ kind: "missing_routine" }, `package ${name} does not exist`);
+    }
+    e.setObject(self.tx, "packagebody", name, "");
+    e.setObject(self.tx, "plsource", `package body ${name}`, "");
+    if (s.options !== "body") {
+        e.setObject(self.tx, "package", name, "");
+        e.setObject(self.tx, "plsource", `package ${name}`, "");
+    }
+    self.share(packageGone(self.shared(), name));
+    return true;
+}
+/** Forgets the source and the compile errors of a dropped PL/SQL unit (plcheck.vok keeps them). */
+export function Conn.plForget(self: mut Conn, e: mut Engine, kind: string, name: string): void {
+    const key = `${kind} ${name.toLowerCase()}`;
+    e.setObject(self.tx, "plsource", key, "");
+    e.setObject(self.tx, "plerrors", key, "");
+}
+export function Conn.dropRoutine(self: mut Conn, e: mut Engine, s: Statement, name0: string): bool throws DbError {
+    const name = name0.toLowerCase();
+    if (s.what === "trigger") {
+        let tables: Vec<string> = [];
+        if (s.table !== "") {
+            tables.push(s.table.toLowerCase());
+        } else {
+            tables = e.objectNamesIn(self.tx, "trigger");
+        }
+        for (const table of tables) {
+            const ts = self.triggersOf(e, table);
+            let kept: Vec<Trigger> = [];
+            // A compound trigger is the triggers named name.bs, name.ar, ... and the package body of its state.
+            let compound = false;
+            for (const t of ts) {
+                if (t.name === name) { continue; }
+                if (t.name.startsWith(`${name}.`)) { compound = true; continue; } kept.push(t);
+            }
+            if (kept.length < ts.length) {
+                nativeTableAccess(self.roles, table);
+                e.setObject(self.tx, "trigger", table, triggersText(kept));
+                self.plForget(e, "trigger", name);
+                if (compound) {
+                    e.setObject(self.tx, "packagebody", name, "");
+                    self.share(packageGone(self.shared(), name));
+                } return true;
+            }
+        }
+        // A partition's clone of its ancestor's row trigger goes with that trigger only.
+        if (s.table !== "") {
+            for (const t of clonedTriggers(e, self.tx, s.table.toLowerCase())) {
+                if (t.name === name) {
+                    throw dbError(
+                        { kind: "dependent" },
+                        `cannot drop trigger ${name} on table ${s.table.toLowerCase()} because trigger ${name} on table ${t.table} requires it`
+                    );
+                }
+            }
+        }
+        if (s.ifExists) { return true; }
+        let on = ""; if (s.table !== "") { on = ` for table "${s.table}"`; }
+        throw dbError({ kind: "missing_object" }, `trigger "${name0}"${on} does not exist`);
+    }
+    // f(types) drops that overload; f alone the only one.
+    let base = name; let sig = ""; let typed = false;
+    const paren = name.byteIndexOf("(");
+    if (paren > 0) {
+        base = name.byteSlice(0, paren);
+        sig = name.byteSlice(paren + 1, name.byteLength - 1);
+        typed = true;
+    }
+    let rs: Vec<Routine> = [];
+    const text = e.objectIn(self.tx, "routine", base);
+    if (text !== undefined) { rs = routinesOf(text); }
+    let kept: Vec<Routine> = [];
+    for (const r of rs) { if (typed && signature(r.params) !== sig) { kept.push(r); } }
+    if (rs.length === 0 || kept.length === rs.length) {
+        if (s.ifExists) { return true; }
+        let shown = base;
+        if (typed) { shown = `${base}(${sig})`; }
+        throw dbError({ kind: "missing_routine" }, `${s.what} ${shown} does not exist`);
+    }
+    if (!typed && rs.length > 1) {
+        throw dbError({ kind: "sqlstate", state: "42725" }, `${s.what} name "${base}" is not unique`);
+    }
+    for (const r of rs) {
+        if (typed && signature(r.params) !== sig) { continue; }
+        let types: Vec<string> = []; if (signature(r.params) !== "") { types = signature(r.params).split(","); }
+        if ((s.what === "function") !== (r.kind !== "procedure") && s.what !== "routine") {
+            throw dbError({ kind: "sqlstate", state: "42809" }, `${base}(${shownTypes(types)}) is not a ${s.what}`);
+        }
+        const key = `${base}(${signature(r.params)})`;
+        mustOwnRoutine(e, self.tx, self.roles, key, s.what);
+        e.setObject(self.tx, "owner", ownerKey("function", key), "");
+        e.setObject(self.tx, "oacl", ownerKey("function", key), "");
+    }
+    e.setObject(self.tx, "routine", base, routinesText(kept));
+    if (kept.length === 0) {
+        self.plForget(e, "function", base);
+        self.plForget(e, "procedure", base);
+    }
+    return true;
+}
+
+/** The storage parameters of a relation of `kind` (table, partitioned, index with `method`) after `text`
+ * ("name=value" lines) is set on, or reset from (`reset`), the stored `old` ("{name=value,...}"; "" for none).
+ * The values are checked as PostgreSQL checks them (reloptions.c) and kept as they are written; options of the
+ * toast namespace are checked and not kept, as VokDB has no toast tables. */
+export function relOptions(
+    text: string, kind: string, method: string, old: string, reset: bool
+): string throws DbError {
+    let names: Vec<string> = []; let values: Vec<string> = [];
+    if (old.byteLength > 2) {
+        for (const item of old.byteSlice(1, old.byteLength - 1).split(",")) {
+            const at = item.byteIndexOf("=");
+            if (at < 0) { continue; }
+            names.push(item.byteSlice(0, at));
+            values.push(item.byteSlice(at + 1, item.byteLength));
+        }
+    }
+    let seen: Vec<string> = [];
+    for (const line of text.split("\n")) {
+        if (line === "") { continue; }
+        const at = line.byteIndexOf("=");
+        let name = at < 0 ? line : line.byteSlice(0, at);
+        const value = at < 0 ? "true" : line.byteSlice(at + 1, line.byteLength);
+        let space = ""; const dot = name.byteIndexOf(".");
+        if (dot >= 0) { space = name.byteSlice(0, dot); name = name.byteSlice(dot + 1, name.byteLength); }
+        if (space !== "" && (space !== "toast" || kind === "index")) {
+            throw
+            dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } }, `unrecognized parameter namespace "${space}"`
+            )
+            ;
+        }
+        if (kind !== "index" && space === "" && name === "oids") {
+            if (reset) { continue; }
+            const yes = optionBool(value);
+            if (yes === 1) {
+                throw dbError({ kind: "sqlstate", state: "0A000" }, "tables declared WITH OIDS are not supported");
+            }
+            if (yes < 0) {
+                throw
+                dbError(
+                    { kind: "query", cause: { kind: "invalid_parameter" } },
+                    `invalid value for boolean option "oids": ${value}`
+                )
+                ;
+            }
+            continue;
+        }
+        // A partitioned table keeps no storage parameters (partitioned_table_reloptions).
+        if (kind === "partitioned" && space === "") {
+            if (reset) { continue; }
+            throw
+            hinted(
+                dbError(
+                    { kind: "sqlstate", state: "42809" }, "cannot specify storage parameters for a partitioned table"
+                ),
+                "Specify storage parameters for its leaf partitions instead."
+            )
+            ;
+        }
+        const spec = optionSpec(
+            kind === "partitioned" ? "partitioned" : (space === "toast" ? "toast" : kind), method, name
+        );
+        // RESET drops a name without checking it (transformRelOptions).
+        if (spec === "") {
+            if (reset) { continue; }
+            throw
+            dbError({ kind: "query", cause: { kind: "invalid_parameter" } }, `unrecognized parameter "${name}"`)
+            ;
+        }
+        const key = `${space}.${name}`;
+        for (const x of seen) {
+            if (x === key) {
+                throw
+                dbError(
+                    { kind: "query", cause: { kind: "invalid_parameter" } },
+                    `parameter "${name}" specified more than once`
+                )
+                ;
+            }
+        }
+        seen.push(key);
+        if (!reset) { optionValue(spec, name, value); }
+        if (space !== "") { continue; }
+        let keptNames: Vec<string> = []; let keptValues: Vec<string> = [];
+        for (const i of range(0, names.length)) {
+            if (names[i] !== name) { keptNames.push(names[i]); keptValues.push(values[i]); }
+        }
+        names = keptNames; values = keptValues;
+        if (!reset) { names.push(name); values.push(value); }
+    }
+    if (names.length === 0) { return ""; }
+    let out = "{";
+    for (const i of range(0, names.length)) { if (i > 0) { out += ","; } out += `${names[i]}=${values[i]}`; }
+    return `${out}}`;
+}
+/** The type and range of storage parameter `name`: "int:min:max", "real:min:max", "bool" or "enum:a,b,..."; ""
+ * when relations of `kind` (table, toast, partitioned, index, view) have no such parameter. */
+function optionSpec(kind: string, method: string, name: string): string {
+    if (kind === "partitioned") { return ""; }
+    if (kind === "view") {
+        if (name === "security_barrier" || name === "security_invoker") { return "bool"; }
+        if (name === "check_option") { return "enum:local,cascaded"; }
+        return "";
+    }
+    if (kind === "index") {
+        if (
+            name === "fillfactor"
+                && (method === "btree" || method === "hash" || method === "gist" || method === "spgist")
+        ) {
+            return "int:10:100";
+        }
+        if (name === "deduplicate_items" && method === "btree") { return "bool"; }
+        if (name === "buffering" && method === "gist") { return "enum:auto,on,off"; }
+        if (name === "fastupdate" && method === "gin") { return "bool"; }
+        if (name === "gin_pending_list_limit" && method === "gin") { return "int:64:2147483647"; }
+        if (name === "pages_per_range" && method === "brin") { return "int:1:131072"; }
+        if (name === "autosummarize" && method === "brin") { return "bool"; }
+        // A vector index's quantizer: RaBitQ codes (bits 4 or 8), SQ8 codes or none, and where a cold graph keeps its links (db/core/vector.vok specOf).
+        if (method === "hnsw" || method === "ivfflat" || method === "diskann" || method === "vector") {
+            if (name === "quantizer") { return "enum:rabitq,sq8,none"; }
+            if (name === "graph") { return "enum:auto,memory,disk"; }
+            if (name === "bits") { return "enum:4,8"; }
+            if (name === "ef_construction") { return "int:4:1000"; }
+            if (name === "m") { return "int:2:100"; }
+            if (name === "lists") { return "int:1:65536"; }
+            return "";
+        }
+        if (method === "bm25" && name === "weight") { return "real:0:1000"; }
+        return (
+            method === "btree"
+                || method === "hash"
+                || method === "gist"
+                || method === "spgist"
+                || method === "gin"
+                || method === "brin"
+        ) ? "" : "any";
+    }
+    if (kind === "table") {
+        if (name === "fillfactor") { return "int:10:100"; }
+        if (name === "toast_tuple_target") { return "int:128:8160"; }
+        if (name === "parallel_workers") { return "int:0:1024"; }
+        if (name === "autovacuum_analyze_threshold") { return "int:0:2147483647"; }
+        if (name === "autovacuum_analyze_scale_factor") { return "real:0:100"; }
+        if (name === "user_catalog_table") { return "bool"; }
+    }
+    if (name === "autovacuum_enabled" || name === "vacuum_truncate") { return "bool"; }
+    if (name === "vacuum_index_cleanup") { return "enum:auto,on,off,true,false,yes,no,1,0"; }
+    if (name === "autovacuum_vacuum_threshold") { return "int:0:2147483647"; }
+    if (name === "autovacuum_vacuum_insert_threshold" || name === "log_autovacuum_min_duration") {
+        return "int:-1:2147483647";
+    }
+    if (name === "autovacuum_vacuum_cost_limit") { return "int:1:10000"; }
+    if (name === "autovacuum_freeze_min_age" || name === "autovacuum_multixact_freeze_min_age") {
+        return "int:0:1000000000";
+    }
+    if (name === "autovacuum_freeze_max_age") { return "int:100000:2000000000"; }
+    if (name === "autovacuum_multixact_freeze_max_age") { return "int:10000:2000000000"; }
+    if (name === "autovacuum_freeze_table_age" || name === "autovacuum_multixact_freeze_table_age") {
+        return "int:0:2000000000";
+    }
+    if (
+        name === "autovacuum_vacuum_cost_delay"
+            || name === "autovacuum_vacuum_scale_factor"
+            || name === "autovacuum_vacuum_insert_scale_factor"
+    ) {
+        return "real:0:100";
+    }
+    return "";
+}
+/** Refuses `value` when it is not of option `name`'s type (spec) or out of its range. */
+function optionValue(spec: string, name: string, value: string): bool throws DbError {
+    const p = spec.split(":");
+    if (p[0] === "any") { return true; }
+    if (p[0] === "bool") {
+        if (optionBool(value) < 0) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } },
+                `invalid value for boolean option "${name}": ${value}`
+            );
+        }
+        return true;
+    }
+    if (p[0] === "enum") {
+        for (const x of p[1].split(",")) {
+            if (x === value.trim().toLowerCase().replaceAll("'", "")) { return true; }
+        }
+        throw dbError(
+            { kind: "query", cause: { kind: "invalid_parameter" } }, `invalid value for enum option "${name}": ${value}`
+        );
+    }
+    let n = 0.0;
+    const x2 = parseF64(value.trim());
+    if (x2 !== undefined) { n = x2; } else {
+        throw dbError(
+            { kind: "query", cause: { kind: "invalid_parameter" } },
+            `invalid value for ${(p[0] === "int" ? "integer" : "floating point")} option "${name}": ${value}`
+        );
+    }
+    const lo = parseNumber(p[1]); const hi = parseNumber(p[2]);
+    if (n < f64(lo) || n > f64(hi)) {
+        throw dbError(
+            { kind: "query", cause: { kind: "invalid_parameter" } }, `value ${value} out of bounds for option "${name}"`
+        );
+    }
+    return true;
+}
+/** The renames of the session's temporary tables that exist as the transaction sees them: a DROP or CREATE
+ * that a rollback undoes leaves the name as it was. */
+function Conn.tempSubst(self: Conn, e: Engine): Subst {
+    let s: Subst = noSubst();
+    for (const name of self.temps.keys()) {
+        const p = self.temps.get(name)!;
+        if (e.schemaIn(self.tx, p) !== undefined || e.objectIn(self.tx, "view", p) !== undefined) {
+            s.tables.push(name);
+            s.physical.push(p);
+        }
+    }
+    return s;
+}
+/** A routine statement parsed once, and an expression's bound form when it reads no table: no subquery, aggregate,
+ * window, sequence, routine call or lock. That form runs without a plan, so a loop's condition and assignments cost
+ * an evaluation, not a statement. */
+export type PlEntry = {
+    statement: Statement;
+    scalar: Option<PlScalar>;
+    elems: Vec<Elem>;
+    reads: Vec<Option<PlScalar>>;
+};
+export type PlScalar = { x: X; fns: Vec<Scalar>; params: i64; };
+/** A trigger's transition table: the rows a statement changed, before (OLD TABLE) or after (NEW TABLE). */
+export type Transition = { name: string; columns: Vec<ColumnDef>; rows: Vec<Vec<Value>>; };
+/** Where the query starts in object "live" of a view ("\u0001" + table + "\u0001" + query), or -1 for a table's list. */
+export function liveAt(def: string): i64 {
+    if (!def.startsWith("\u0001")) { return -1; }
+    const i = def.byteSlice(1, def.byteLength).byteIndexOf("\u0001");
+    return i < 0 ? -1 : i + 1;
+}
+/** A LIVE materialized view is being maintained now (Conn.liveApply holds table "\u0001live_rows"): only then its table takes writes. */
+export function Conn.maintaining(self: Conn): bool {
+    for (const t of self.transitions) { if (t.name === "\u0001live_rows") { return true; } }
+    return false;
+}
+/** DROP of LIVE materialized view `mv`: its table goes, and its table's list forgets it. */
+function Conn.dropLive(
+    self: mut Conn, e: mut Engine, mv: string, backing: mut StatementBacking
+): bool throws DbError {
+    const def = e.objectIn(self.tx, "live", mv) ?? ""; const at = liveAt(def);
+    if (at > 0) {
+        const base = def.byteSlice(1, at); let kept: Vec<string> = [];
+        for (const n of (e.objectIn(self.tx, "live", base) ?? "").split("\n")) {
+            if (n !== "" && n !== mv) { kept.push(n); }
+        }
+        e.setObject(self.tx, "live", base, joinText(kept, "\n"));
+    }
+    e.setObject(self.tx, "live", mv, "");
+    self.transitions.push({ name: "\u0001live_rows", columns: [], rows: [] });
+    let d = statement("drop"); d.what = "table"; d.name = mv; d.ifExists = true;
+    try { self.dropStatement(e, d, backing); } finally {
+        self.transitions = self.transitions.slice(0, self.transitions.length - 1);
+    }
+    return true;
+}
+/** Drops the rules of relation `table`. */
+function Conn.dropRules(self: mut Conn, e: mut Engine, table: string): void {
+    const text = e.objectIn(self.tx, "rules", table);
+    if (text !== undefined) {
+        for (const r of text.split("\n")) {
+            if (r !== "") { e.setObject(self.tx, "pg rule", `${r} on ${table}`, ""); }
+        }
+        e.setObject(self.tx, "rules", table, "");
+    }
+}
+/** A point read's output from the table row: its plain columns, or its computed outputs on the lookup's columns. */
+export function pointOutput(p: Planned, row: Vec<Value>, ctx: Ctx): Vec<Value> throws DbError {
+    let vs: Vec<Value>= [];
+    for (const c of p.point) { vs.push(row[c]); }
+    if (p.pointExprs.length === 0) { return vs; }
+    let out: Vec<Value>= []; for (const x of p.pointExprs) { out.push(evalRow(x, vs, ctx)); } return out;
+}
+export function partialSet(v: Expr): bool {
+    return v.op === "call" && (v.name === "\u0001array_set" || v.name === "\u0001field_set");
+}
+/** Whether `a` and `b` hold the same columns, in any order. */
+export function sameColumns(a: Vec<i64>, b: Vec<i64>): bool {
+    if (a.length !== b.length) { return false; }
+    for (const x of a) {
+        let found = false;
+        for (const y of b) { if (x === y) { found = true; } }
+        if (!found) { return false; }
+    }
+    return true;
+}
+/** A setting of milliseconds (vacuum_cost_delay) in microseconds: a number with an optional unit (us, ms, s, min, h, d;
+ * ms when none), or none. */
+export function msSetting(v: string): Option<f64> {
+    const t = v.trim().toLowerCase();
+    let i: i64 = 0;
+    while (i < t.byteLength && "0123456789.+-".includes(t.byteSlice(i, i + 1))) { i += 1; }
+    const unit = t.byteSlice(i, t.byteLength).trim();
+    const names = ["us", "ms", "", "s", "min", "h", "d"];
+    const scales = [1.0, 1000.0, 1000.0, 1000000.0, 60000000.0, 3600000000.0, 86400000000.0];
+    for (const k of range(0, names.length)) {
+        if (names[k] === unit) {
+            const n = parseF64(t.byteSlice(0, i));
+            if (n !== undefined) { return n * scales[k]; } else { return undefined; }
+        }
+    }
+    return undefined;
+}
+/** Microseconds as PostgreSQL shows a setting of milliseconds: in the largest unit that holds it whole (40ms, 80100us). */
+function msSettingText(us: f64): string {
+    const r = f64(i64(us + 0.5)); if (r === 0.0) { return "0"; }
+    const names = ["d", "h", "min", "s", "ms"];
+    const scales = [86400000000.0, 3600000000.0, 60000000.0, 1000000.0, 1000.0];
+    for (const k of range(0, names.length)) {
+        const n = r / scales[k];
+        if (n === f64(i64(n))) { return `${i64(n)}${names[k]}`; }
+    }
+    return `${i64(r)}us`;
+}
+/** Drops the statistics objects (Conn.statistics) on `table`, or only those that name `column` when it is not "". */
+export function Conn.forgetStatistics(self: mut Conn, e: mut Engine, table: string, column: string): void {
+    for (const name of e.objectNamesIn(self.tx, "pg statistics")) {
+        const st = statisticsRecord(e.objectIn(self.tx, "pg statistics", name) ?? "");
+        if (st === undefined || st.table !== table) { continue; }
+        let named = column === "";
+        for (const item of st.items) {
+            if (column !== "" && (item === column || wordIn(item.toLowerCase(), column))) { named = true; }
+        }
+        if (!named) { continue; }
+        e.setObject(self.tx, "pg statistics", name, "");
+        e.setObject(self.tx, "owner", ownerKey("pg statistics", name), "");
+    }
+}
+/** Whether ALTER TABLE name DISABLE TRIGGER ALL turned off its foreign key triggers: its keys check nothing and the
+ * keys to it take no action. */
+export function riOff(e: Engine, tx: Tx, name: string): bool { return (e.objectIn(tx, "ri off", name) ?? "") !== ""; }
+/** Records lock `mode` of `kind` (relation, advisory) on `key`, held by the session or to the transaction's end. */
+export function Conn.holdLock(self: mut Conn, session: bool, kind: string, mode: string, key: string): void {
+    if (self.dialect.name !== "postgres") { return; }
+    let text = ""; for (const l of heldLocks(self.gucs, self.tx.id)) { text += `${l}\n`; }
+    self.gucs.set(
+        HELD_LOCKS, `${text}${(session ? "s" : `${self.tx.id}`)}\t${kind}\t${mode}\t${key}\n`
+    );
+}
+export function Conn.closeSource(
+    self: mut Conn, stream: mut SourceStream, storage: mut StorageContext
+): bool throws DbError {
+    if (stream.lost) {
+        removeStoredConstruction(self.failedStored, stream.own);
+        Memory.update<StoredConstruction, bool>(stream.statement, (c: mut StoredConstruction): bool => { c.lost = true; return true; });
+        return true;
+    }
+    let query = Memory.take(stream.query);
+    try { return closeStoredQuery(query, storage, self.failedStored); } finally { Memory.store(stream.query, query); }
+}
+/** Closes DELIVERY of STREAM's query (closeCollectedDelivery). */
+export function closeSourceDelivery(
+    stream: SourceStream, delivery: mut StoredDelivery, storage: mut StorageContext
+): bool throws DbError {
+    if (stream.lost) { return true; }
+    let query = Memory.take(stream.query);
+    try { return closeCollectedDelivery(query, delivery, storage); } finally { Memory.store(stream.query, query); }
+}
+/** One poll of a stored query (Conn.pollSource): the poll, or the error it failed with. */
+type Polled = {kind: "polled"; poll: StoredQueryPoll} | {kind: "failed"; error: DbError};
+/** One poll of STREAM's query on the session's task (ownerRun), as a delivered read polls (pg/session.vok pollRead): a
+ * fault in it fails the statement alone, and STORAGE keeps its value from before. Inline, an INSERT ... SELECT whose
+ * source ran past the memory ended the server. */
+function Conn.pollSource(
+    self: Conn, e: Engine, stream: mut SourceStream, storage: mut StorageContext
+): StoredQueryPoll throws DbError {
+    if (stream.lost) { throw dbError({ kind: "internal" }, "the source query ended with a fault"); }
+    const query = stream.query; const tx = stream.tx; const rows = stream.budget.outputRows;
+    const bytes = stream.budget.outputBytes; const held = Memory.create(storage); const grants = e.grantHold();
+    const out = Memory.create<Option<Polled>>(undefined);
+    const fault = ownerRun(self.owner, (): bool => {
+        const polled = Memory.update<StoredQuery, Polled>(query, (q: mut StoredQuery): Polled => {
+            // The poll's failure is a value here, so `held` gets its storage back on both paths.
+            let s = Memory.take(held);
+            let poll: StoredQueryPoll = { kind: "yield" };
+            let failure: Option<DbError> = undefined;
+            try { poll = q.poll(e, tx, s, rows, bytes); } catch (error) { failure = error; }
+            finally { Memory.store(held, s); }
+            if (failure !== undefined) { return { kind: "failed", error: failure }; }
+            return { kind: "polled", poll: poll };
+        });
+        Memory.store(out, Option.some(polled));
+        return true;
+    });
+    if (fault !== undefined) {
+        stream.lost = true; releaseGrants(grants); console.log(fault.message); throw statementFault(fault.code, fault.message);
+    }
+    storage = Memory.take(held);
+    const got = Memory.load(out)!;
+    switch (got.kind) {
+        case "failed": { throw got.error; }
+        case "polled": { return got.poll; }
+    }
+}
+/** The next leased batch of an open source, none when it has no more. Its memory stays charged to the query until
+ * the caller closes the delivery (Conn.nextBatch does on the next pull). */
+export function Conn.pullBatch(
+    self: Conn, e: Engine, stream: mut SourceStream, storage: mut StorageContext
+): Option<StoredDelivery> throws DbError {
+    while (true) {
+        let status: StoredQueryPoll = { kind: "yield" };
+        status = self.pollSource(e, stream, storage);
+        switch (status.kind) {
+            case "done": { return undefined; } case "yield": { break; }
+            case "blocked": {
+                throw creditExceeded(status.rows, status.bytes, stream.budget.outputRows, stream.budget.outputBytes);
+            }
+            case "batch": {
+                const value = status.delivery;
+                let delivery = value;
+                if (delivery.batch.n > 0) { return delivery; }
+                closeSourceDelivery(stream, delivery, storage); break;
+            }
+        }
+    }
+}
+/** The next batch of `b` (none at the end); the one before is released first. */
+export function Conn.nextBatch(
+    self: mut Conn, e: Engine, b: mut SpiBatches, backing: mut StatementBacking
+): Option<Batch> throws DbError {
+    if (b.at < b.ready.length) {
+        const batch = b.ready[b.at];
+        b.ready[b.at].cols = [];
+        b.at += 1;
+        return batch;
+    }
+    if (b.stream === undefined) { return undefined; }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor; let stream = b.stream!; let failure: Option<DbError> = undefined;
+            let result: Option<Batch> = undefined;
+            const old = b.held;
+            if (old !== undefined) {
+                let d = old;
+                b.held = undefined;
+                try { closeSourceDelivery(stream, d, storage); } catch (error) { failure = error; }
+            }
+            // A failed close of the held delivery skips the next pull; the stream is still stored below.
+            if (failure === undefined) {
+                let next: Option<StoredDelivery> = undefined;
+                try { next = self.pullBatch(e, stream, storage); } catch (error) { failure = error; }
+                const d2 = next;
+                if (d2 !== undefined) { b.held = d2; result = Option.some(d2.batch); }
+            }
+            b.stream = stream;
+            backing = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
+            if (failure !== undefined) { throw failure; }
+            return result;
+        }
+    }
+}
+/** Releases the batch held and closes the query of `b`. */
+export function Conn.closeBatches(
+    self: mut Conn, b: mut SpiBatches, backing: mut StatementBacking
+): bool throws DbError {
+    b.ready = []; if (b.stream === undefined) { return true; }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor; let stream = b.stream!; let failure: Option<DbError> = undefined;
+            const old = b.held;
+            if (old !== undefined) {
+                let d = old;
+                b.held = undefined;
+                try { closeSourceDelivery(stream, d, storage); } catch (error) { failure = error; }
+            }
+            // A failed close still clears the stream below, or the next close closes it twice.
+            let closed = false;
+            try { closed = self.closeSource(stream, storage); } catch (error) {
+                if (failure === undefined) { failure = error; }
+            }
+            b.stream = undefined;
+            backing = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+            if (failure !== undefined) { throw failure; }
+            return closed;
+        }
+    }
+}
+export function closeStoredQuery(
+    query: mut StoredQuery, storage: mut StorageContext, owners: mut Vec<Ref<StoredConstruction>>
+): bool throws DbError {
+    const reference = query.cleanupOwner;
+    let failure: Option<DbError> = undefined;
+    try { requireStoredClose(query.close(storage)); } catch (error) { failure = error; }
+    // The owner is held after the close, which waits: both ends below store it at once.
+    let owner = Memory.take(reference);
+    if (failure === undefined) {
+        owner.query = undefined;
+        owner.fence = undefined;
+        Memory.store(reference, owner);
+        return true;
+    }
+    // A failed close leaves the query with its owner, whose cleanup closes what is left (StoredConstruction.closePhysical).
+    owner.failed = true;
+    owner.query = Memory.create(Option.some<StoredQuery>(query));
+    Memory.store(reference, owner);
+    owners.push(reference);
+    throw failure;
+}
+export function Conn.setting(self: mut Conn, text0: string): void {
+    // SET LOCAL lasts until the transaction ends (Conn.endLocals); outside one it changes nothing, as PostgreSQL's (which
+    // warns). SET SESSION is SET.
+    let text = text0.trim(); let local = false;
+    if (text.toLowerCase().startsWith("local ")) {
+        if (!self.explicit) { return; }
+        local = true;
+        text = text.byteSlice(6, text.byteLength).trim();
+    }
+    else if (
+        text.toLowerCase().startsWith("session ")
+            && !text.toLowerCase().startsWith("session characteristics")
+            && !text.toLowerCase().startsWith("session authorization")
+    ) {
+        text = text.byteSlice(8, text.byteLength).trim();
+    }
+    // SET XML OPTION x is SET xmloption TO x.
+    if (text.toLowerCase().startsWith("xml option ")) {
+        text = `xmloption to ${text.byteSlice(11, text.byteLength).trim()}`;
+    }
+    const t = text.toLowerCase();
+    // name = value, name TO value: kept for SHOW.
+    const eq = t.byteIndexOf("="); let to = t.byteIndexOf(" to "); if (eq > 0 && (to < 0 || eq < to)) { to = eq; }
+    if (to > 0) {
+        let n = t.byteSlice(0, to).trim().replaceAll(" . ", ".");
+        if (local) { self.keepLocal(n); }
+        let v = text.byteSlice(to + 1, text.byteLength).trim();
+        if (v.toLowerCase().startsWith("to ")) { v = v.byteSlice(3, v.byteLength).trim(); }
+        if (v.startsWith("'") && v.endsWith("'") && v.byteLength >= 2) {
+            v = v.byteSlice(1, v.byteLength - 1);
+        } else if (v.startsWith("- ") || v.startsWith("+ ")) {
+            v = v.byteSlice(0, 1) + v.byteSlice(2, v.byteLength);
+        }
+        if (n === "search_path") { v = v.replaceAll(" , ", ", "); }
+        if (n === "vacuum_cost_delay") {
+            const us = msSetting(v);
+            if (us !== undefined) { v = msSettingText(us); }
+        }
+        if (n === "timezone") {
+            const z2 = sessionZone(v);
+            if (z2 !== undefined) { if (z2.startsWith("<")) { v = z2; } }
+        }
+        if (n.byteIndexOf(" ") < 0 && !n.startsWith("\u0001")) {
+            if (v.toLowerCase() === "default") { self.gucs.delete(n); } else { self.gucs.set(n, v); }
+        }
+    }
+    // Oracle: TIME_ZONE sets the session's zone.
+    if (t.startsWith("time_zone") && self.dialect.name === "oracle") {
+        const z = oracleZone(self.gucs.get("time_zone") ?? "", self.dialect) ?? "";
+        if (z !== self.dialect.zone) { self.dialect.zone = z; }
+        return;
+    }
+    // TimeZone sets the session's zone (Dialect.zone), which plans hold (Conn.planCurrent).
+    if (t.startsWith("timezone")) {
+        const z = sessionZone(self.gucs.get("timezone") ?? "") ?? "";
+        if (z !== self.dialect.zone) { self.dialect.zone = z; }
+        return;
+    }
+    // SET sql_dialect = oracle: the session's rules and default isolation.
+    if (t.startsWith("sql_dialect")) {
+        const words = t.replaceAll("=", " ").replaceAll("'", " ").trim().split(" ");
+        const name = words[words.length - 1];
+        if (knownDialect(name)) {
+            self.dialect = dialectOf(name);
+            self.isolation = self.dialect.isolation;
+        }
+        return;
+    }
+    // SET DateStyle: the output style (ISO, Postgres, SQL, German) and the order of a date's numbers (German means DMY
+    // unless an order is named); a part not named stays (Dialect.dateOrder: order + 4 * style).
+    // SET extra_float_digits: how float values print (types.vok pgFloatText); RESET gives 1, the shortest exact form.
+    if (t.startsWith("extra_float_digits")) {
+        const v = t.byteSlice(
+            18, t.byteLength
+        ).replaceAll(
+            "=", " "
+        ).replaceAll(
+            "'", " "
+        ).replaceAll(
+            "to ", " "
+        ).replaceAll(
+            " ", ""
+        );
+        let n: i64 = 1;
+        const matched = parseI64(v).option();
+        if (matched !== undefined) { const x = matched; n = x; }
+        if (n < -15) { n = -15; }
+        let code: i64 = 0; if (n <= 0) { code = 1 - n; }
+        const next = self.dialect.dateOrder % 16 + 16 * code + self.dialect.dateOrder / 1024 * 1024;
+        if (next !== self.dialect.dateOrder) { self.dialect.dateOrder = next; }
+        return;
+    }
+    // SET bytea_output: hex or escape (types.vok byteaEscape), kept in Dialect.dateOrder / 4096.
+    if (t.startsWith("bytea_output")) {
+        const v = t.byteSlice(12, t.byteLength).replaceAll("=", " ").replaceAll("'", " ").replaceAll("to ", " ").trim();
+        let escape: i64 = 0;
+        if (v === "escape") { escape = 1; } else if (v !== "hex" && v !== "default" && v !== "") { return; }
+        self.gucs.set("bytea_output", ["hex", "escape"][escape]);
+        const next = self.dialect.dateOrder % 4096 + 4096 * escape;
+        if (next !== self.dialect.dateOrder) { self.dialect.dateOrder = next; }
+        return;
+    }
+    // SET IntervalStyle: how intervals print (types.vok styledInterval), kept in Dialect.dateOrder / 1024.
+    if (t.startsWith("intervalstyle")) {
+        const v = t.byteSlice(13, t.byteLength).replaceAll("=", " ").replaceAll("'", " ").replaceAll("to ", " ").trim();
+        let style: i64 = 0;
+        if (v === "postgres_verbose") {
+            style = 1;
+        } else if (v === "sql_standard") {
+            style = 2;
+        } else if (v === "iso_8601") {
+            style = 3;
+        }
+        const names = ["postgres", "postgres_verbose", "sql_standard", "iso_8601"];
+        self.gucs.set("intervalstyle", names[style]);
+        const next = self.dialect.dateOrder % 1024 + 1024 * style + self.dialect.dateOrder / 4096 * 4096;
+        if (next !== self.dialect.dateOrder) { self.dialect.dateOrder = next; }
+        return;
+    }
+    if (t.startsWith("datestyle")) {
+        let order: i64 = -1; let style: i64 = -1; let german = false;
+        for (
+            const w of t.byteSlice(
+                9, t.byteLength
+            ).replaceAll("=", " ").replaceAll("'", " ").replaceAll(",", " ").split(" ")
+        ) {
+            if (w === "mdy" || w === "us" || w === "noneuropean" || w === "default") { order = 0; }
+            else if (w === "dmy" || w === "euro" || w === "european") { order = 1; }
+            else if (w === "ymd") { order = 2; }
+            else if (w === "german") { german = true; style = 3; }
+            else if (w === "iso") { style = 0; }
+            else if (w === "postgres") { style = 1; }
+            else if (w === "sql") { style = 2; }
+            if (w === "default") { style = 0; }
+        }
+        if (order < 0 && german) { order = 1; }
+        if (order < 0) { order = self.dialect.dateOrder % 4; }
+        if (style < 0) { style = (self.dialect.dateOrder / 4) % 4; }
+        const next = self.dialect.dateOrder - self.dialect.dateOrder % 16 + order + 4 * style;
+        if (next !== self.dialect.dateOrder) { self.dialect.dateOrder = next; }
+        // SHOW DateStyle names both parts, as PostgreSQL's does.
+        const styles = ["ISO", "Postgres", "SQL", "German"]; const orders = ["MDY", "DMY", "YMD"];
+        self.gucs.set("datestyle", `${styles[style]}, ${orders[order]}`);
+        return;
+    }
+    if (t.startsWith("statement_timeout")) {
+        const v = t.byteSlice(
+            "statement_timeout".byteLength, t.byteLength
+        ).replaceAll(
+            "=", " "
+        ).replaceAll(
+            "'", " "
+        ).replaceAll(
+            "to ", " "
+        ).trim();
+        if (v === "default") { self.timeout = self.timeoutDefault; }
+        else { self.timeout = durationMs(v) ?? self.timeout; }
+        return;
+    }
+    if (t.startsWith("session characteristics")) {
+        if (t.includes("read only")) {
+            self.gucs.set("default_transaction_read_only", "on");
+        } else if (t.includes("read write")) {
+            self.gucs.set("default_transaction_read_only", "off");
+        }
+    }
+    if (t.startsWith("default_transaction_isolation") || t.startsWith("session characteristics")) {
+        self.isolation = isolationOf(t, self.isolation);
+        return;
+    }
+    // SET TRANSACTION READ ONLY, READ WRITE, [NOT] DEFERRABLE: this transaction only.
+    if (
+        self.explicit
+            && (
+                t.startsWith("transaction ")
+                    || t.startsWith("transaction_read_only")
+                    || t.startsWith("transaction_deferrable")
+            )
+    ) {
+        if (
+            t.includes("read only") || t.startsWith("transaction_read_only") && (t.endsWith("on") || t.endsWith("true"))
+        ) {
+            self.readOnly = true;
+        }
+        if (
+            t.includes("read write")
+                || t.startsWith("transaction_read_only")
+                && (t.endsWith("off") || t.endsWith("false"))
+        ) {
+            self.readOnly = false;
+        }
+        if (t.includes("deferrable")) {
+            self.gucs.set("\u0001deferrable", t.includes("not deferrable") ? "off" : "on");
+        }
+        if (t.startsWith("transaction_deferrable")) {
+            self.gucs.set("\u0001deferrable", t.endsWith("on") || t.endsWith("true") ? "on" : "off");
+        }
+    }
+    if (t.startsWith("transaction_isolation") || t.startsWith("transaction isolation")) {
+        if (self.dialect.name === "mssql") { self.isolation = isolationOf(t, self.isolation); }
+        // PostgreSQL takes it before the transaction's first query; it is not kept after.
+        if (self.explicit && self.tx.ops.length === 0) { self.tx.isolation = isolationOf(t, self.tx.isolation); }
+    }
+}
+/** Keeps what SET LOCAL `name` replaces, once per transaction. */
+export function Conn.keepLocal(self: mut Conn, name: string): void {
+    const undo = self.gucs.get("\u0001local") ?? "";
+    if (`\u0003${undo}`.includes(`\u0003${name}\u0002`)) { return; }
+    const before = self.gucs.get(name) ?? "\u0004";
+    self.gucs.set("\u0001local", `${undo}${name}\u0002${before}\u0003`);
+}
+/** The isolation a SET or BEGIN names, or `fallback`. SQL Server's SNAPSHOT is REPEATABLE READ's
+ * snapshot isolation; READ UNCOMMITTED reads committed rows, as in PostgreSQL. */
+export function isolationOf(text: string, fallback: string): string {
+    const t = text.toLowerCase();
+    if (t.includes("serializable")) { return "serializable"; }
+    if (t.includes("repeatable") || t.includes("snapshot")) { return "repeatable"; }
+    if (t.includes("committed")) { return "committed"; }
+    return fallback;
+}
+/** A duration as PostgreSQL's settings take it: milliseconds, or a number with ms, s, min, h
+ * or d (unitBase); none for what does not parse or is below zero. */
+export function durationMs(v: string): Option<i64> {
+    const n = parseI64(unitBase(v.trim(), "ms")).option();
+    return n !== undefined && n >= 0 ? n : undefined;
+}

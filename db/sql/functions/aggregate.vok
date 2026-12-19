@@ -1,0 +1,2500 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The SQL aggregate functions as step, merge and finish over one accumulator record, with their
+// compact wire forms, the co-moments (covariance, correlation, regression) and the typed
+// telemetry metrics.
+import {sqlstate} from "@vok/model/sql/errors";
+import {DbError, dbError, memoryError} from "@vok/model/error";
+import {fixed, hexEncode, parseI64, signed, unsigned} from "vok/text";
+import {sha256, equal} from "vok/crypto";
+import {Json} from "vok/json";
+import * as JsonText from "vok/json";
+import {floor, ceil, isFinite, abs, F64_MAX_EXACT_INTEGER, CompensatedSum, addCompensated, I64_MAX} from "vok/math";
+import {
+    histogramBucket,
+    interpolate,
+    stepVariance,
+    mergeVariance,
+    stepMomentMatrix,
+    mergeMomentMatrix,
+    boundedCorrelation,
+    stepOlsFactor,
+    mergeOlsFactor,
+    OlsFit,
+    OlsInference,
+    fitOls,
+    olsInference
+} from "vok/stats";
+import {
+    Value,
+    encodeTuple,
+    compareValues,
+    valueWireSize
+} from "@vok/model/value";
+import {blobSize} from "@vok/storage/codec";
+import {tsMatch} from "@vok/model/sql/types/tsearch";
+import {
+    decArith,
+    render,
+    arrayElements,
+    arrayLiteral,
+    numeric,
+    asFloat,
+    asInt,
+    truth,
+    floatToInt,
+    floatText,
+    interval,
+    sqlCompare,
+    windowSumNumber,
+    jsonInput,
+    intervalValue,
+    intervalAdd,
+    intervalAverage,
+    pgFloatText,
+    floatDigits,
+    numericFormatOverflow
+} from "@vok/model/sql/types/types";
+import {
+    Dec,
+    DEC_MAX_SCALE,
+    decOf,
+    decOfWords,
+    decFloat,
+    decOfInt,
+    rescale,
+    decAdd,
+    decSum,
+    decWithin,
+    decCompare,
+    narrow,
+    decScale,
+    decCoef,
+    decDivTrunc
+} from "@vok/model/decimal";
+import {WideSums} from "@vok/model/core/kernels";
+import {pgmlAggregate} from "../types/reals.vok";
+import {
+    EXACT_SUM,
+    isPgmlAggregate,
+    rankAggregate,
+    stringCollection,
+    aggregatePairSupported,
+    comoment,
+    varianceAggregate,
+    linearModel,
+    isAggregate
+} from "@vok/model/sql/aggnames";
+import {intervalResult} from "./fndate.vok";
+import {compactJson, parsedJson, toJson} from "./fnjson.vok";
+import {like} from "./fntext.vok";
+import {Cx, Fn, Scalar, anyNull, float, hasBlob, int, nul, ok, str, text} from "@vok/model/sql/types/scalar";
+
+const KERNEL_1_FORMAT = "GIZDB-KERNEL-1";
+
+/** Nanoseconds since Unix epoch, bounded to signed i64. Series includes resource/scope/name/
+ * attributes; unit is identifying. Missing starts are 0; converters never invent a baseline. */
+export type MetricCounter = {
+    series: string;
+    unit: string;
+    start: i64;
+    time: i64;
+    cumulative: bool;
+    monotonic: bool;
+    value: Value;
+};
+/** Exact bucket populations, not samples. Sources are declared disjoint population identities;
+ * keeping their union prevents a pooled result being merged with one of its inputs twice. */
+export type MetricHistogram = {
+    series: string;
+    unit: string;
+    start: i64;
+    time: i64;
+    cumulative: bool;
+    bounds: Vec<f64>;
+    counts: Vec<i64>;
+    count: i64;
+    sum: Option<f64>;
+    sources: Vec<string>;
+};
+export type MetricQuantile = {
+    lower: Option<f64>;
+    upper: Option<f64>;
+    lowerInclusive: bool;
+    upperInclusive: bool;
+    exact: bool;
+};
+const METRIC_MAX_BUCKETS: i64 = 4096;
+const METRIC_MAX_SOURCES: i64 = 4096;
+const METRIC_MAX_ID_BYTES: i64 = 65536;
+const METRIC_MAX_JSON: i64 = 1048576;
+const METRIC_MAX_SERIES_BYTES: i64 = 4096;
+const METRIC_MAX_UNIT_BYTES: i64 = 256;
+function metricInterval(series: string, unit: string, start: i64, time: i64, cumulative: bool): bool throws DbError {
+    if (
+        series.byteLength === 0
+            || series.byteLength > METRIC_MAX_SERIES_BYTES
+            || unit.byteLength > METRIC_MAX_UNIT_BYTES
+    ) {
+        throw dbError({ kind: "invalid" }, "metric requires bounded series identity and unit");
+    }
+    if (start < 0 || time <= 0 || start > time || (!cumulative && start === time)) {
+        throw dbError(
+            { kind: "invalid" }, "metric requires a valid nanosecond interval; delta duration must be positive"
+        );
+    }
+    return true;
+}
+function validateMetricCounter(p: MetricCounter): bool throws DbError {
+    metricInterval(p.series, p.unit, p.start, p.time, p.cumulative);
+    const value = p.value;
+    if (value.kind === "int") {
+        const n = value.v;
+        if (p.monotonic && n < 0) {
+            throw dbError({ kind: "invalid" }, "monotonic counter must be nonnegative");
+        }
+        return true;
+    } else if (value.kind === "float") {
+        const n = value.v;
+        if (!isFinite(n) || (p.monotonic && n < 0.0)) {
+            throw dbError({ kind: "invalid" }, "counter must be finite and monotonic counters nonnegative");
+        }
+        return true;
+    }
+    throw dbError({ kind: "invalid" }, "metric counter requires an i64 or f64 value");
+}
+function metricNumber(a: Value, b: Value, subtract: bool): Value throws DbError {
+    if (a.kind === "int") {
+        const x = a.v;
+        if (b.kind === "int") {
+            const y = b.v;
+            const lo = -I64_MAX - 1; const hi = I64_MAX;
+            if (subtract) {
+                if ((y > 0 && x < lo + y) || (y < 0 && x > hi + y)) {
+                    throw dbError({ kind: "invalid" }, "metric integer difference overflows i64");
+                }
+                return { kind: "int", v: x - y };
+            }
+            if ((y > 0 && x > hi - y) || (y < 0 && x < lo - y)) {
+                throw dbError({ kind: "invalid" }, "metric integer sum overflows i64");
+            }
+            return { kind: "int", v: x + y };
+        }
+    } else if (a.kind === "float") {
+        const x = a.v;
+        if (b.kind === "float") {
+            const y = b.v;
+            let n = x + y;
+            if (subtract) { n = x - y; }
+            if (!isFinite(n)) {
+                throw dbError({ kind: "invalid" }, "metric arithmetic exceeds finite f64 range");
+            }
+            return { kind: "float", v: n };
+        }
+    }
+    throw dbError({ kind: "invalid" }, "counter numeric representation changed; conversion must be explicit");
+}
+function counterCompatible(a: MetricCounter, b: MetricCounter): bool throws DbError {
+    if (a.series !== b.series || a.unit !== b.unit || a.monotonic !== b.monotonic) {
+        throw dbError({ kind: "invalid" }, "counter identity, unit or monotonicity changed");
+    }
+    // Validate the representation even across a reset, without performing arithmetic.
+    if ((a.value.kind === "float") !== (b.value.kind === "float")) {
+        throw dbError({ kind: "invalid" }, "counter numeric representation changed; conversion must be explicit");
+    }
+    return true;
+}
+/** A new zero-duration reset marker may share the preceding epoch's endpoint.
+ * It contributes no interval; same-epoch duplicate markers and earlier samples still reject. */
+function metricResetBoundary(start: i64, time: i64, oldStart: i64, oldTime: i64): bool {
+    return start === time && time === oldTime && start !== oldStart;
+}
+/** None is an unknown-start baseline, not an invented zero-duration rate or lost epoch total. */
+function counterDelta(
+    current: MetricCounter, previous: Option<MetricCounter>
+): Option<MetricCounter> throws DbError {
+    validateMetricCounter(current);
+    if (!current.cumulative) {
+        if (current.start === 0) {
+            throw dbError({ kind: "invalid" }, "delta counter start time is unknown");
+        }
+        if (previous !== undefined) {
+            throw dbError(
+                { kind: "invalid" }, "delta counter already describes its interval; previous point is not accepted"
+            );
+        }
+        return current;
+    }
+    let out = current; out.cumulative = false;
+    if (previous !== undefined) {
+        const old = previous; validateMetricCounter(old); counterCompatible(current, old);
+        if (
+            !old.cumulative
+                || (current.time <= old.time && !metricResetBoundary(current.start, current.time, old.start, old.time))
+        ) {
+            throw dbError({ kind: "invalid" }, "cumulative counter requires an earlier cumulative point");
+        }
+        if (current.start === 0 || current.start === current.time) { return undefined; }
+        if (current.start === old.start) {
+            out.start = old.time;
+            out.value = metricNumber(current.value, old.value, true);
+            validateMetricCounter(out);
+            return out;
+        }
+        if (current.start < old.time) {
+            throw dbError({ kind: "invalid" }, "counter reset overlaps the previous epoch");
+        }
+    }
+    if (current.start === 0 || current.start === current.time) { return undefined; }
+    return out;
+}
+/** Strict contiguous conversion: gaps and overlaps are visible errors, never silent resets. */
+function counterCumulative(
+    delta: MetricCounter, previous: Option<MetricCounter>
+): MetricCounter throws DbError {
+    validateMetricCounter(delta);
+    if (delta.cumulative || delta.start === 0) {
+        throw dbError({ kind: "invalid" }, "counter accumulation requires a delta with known start");
+    }
+    let out = delta; out.cumulative = true;
+    if (previous !== undefined) {
+        const old = previous;
+        validateMetricCounter(old);
+        counterCompatible(delta, old);
+        if (!old.cumulative || old.start === 0 || old.time !== delta.start) {
+            throw dbError({ kind: "invalid" }, "delta counter must follow the cumulative point without gap or overlap");
+        }
+        out.start = old.start;
+        out.value = metricNumber(old.value, delta.value, false);
+        validateMetricCounter(out);
+    }
+    return out;
+}
+/** Rate per second in the counter's unit. Integer deltas are exact before the final f64 rate. */
+function counterRate(current: MetricCounter, previous: Option<MetricCounter>): Option<f64> throws DbError {
+    const delta = counterDelta(current, previous);
+    if (delta === undefined) { return undefined; }
+    const p = delta;
+    const seconds = f64(p.time - p.start) / 1000000000.0; const rate = asFloat(p.value) / seconds;
+    if (!isFinite(rate)) { throw dbError({ kind: "invalid" }, "counter rate exceeds finite f64 range"); }
+    return rate;
+}
+function validateMetricHistogram(p: MetricHistogram): bool throws DbError {
+    metricInterval(p.series, p.unit, p.start, p.time, p.cumulative);
+    if (p.bounds.length > METRIC_MAX_BUCKETS || p.counts.length !== p.bounds.length + 1 || p.count < 0) {
+        throw dbError({ kind: "invalid" }, "histogram requires bounds+1 bucket counts within the bucket budget");
+    }
+    let total: i64 = 0;
+    for (const i of range(0, p.bounds.length)) {
+        if (!isFinite(p.bounds[i]) || (i > 0 && p.bounds[i] <= p.bounds[i - 1])) {
+            throw dbError({ kind: "invalid" }, "histogram bounds must be finite and strictly increasing");
+        }
+    }
+    for (const n of p.counts) {
+        if (n < 0 || n > I64_MAX - total) {
+            throw dbError({ kind: "invalid" }, "histogram bucket counts must be nonnegative with an i64 total");
+        }
+        total += n;
+    }
+    if (total !== p.count) {
+        throw dbError({ kind: "invalid" }, "histogram count must equal the exact sum of bucket counts");
+    }
+    const s = p.sum;
+    if (s !== undefined) {
+        if (!isFinite(s) || s < 0.0 || (p.count === 0 && s !== 0.0)) {
+            throw dbError(
+                { kind: "invalid" },
+                "histogram sum must be finite/nonnegative and zero for empty populations; omit sum for signed observations"
+            );
+        }
+    }
+    if (p.sources.length === 0 || p.sources.length > METRIC_MAX_SOURCES) {
+        throw dbError({ kind: "invalid" }, "histogram requires bounded population provenance");
+    }
+    let identityBytes = p.series.byteLength + p.unit.byteLength;
+    let seen = new Map<string, bool>();
+    for (const source of p.sources) {
+        if (source.byteLength === 0 || source.byteLength > 4096 || seen.has(source)) {
+            throw dbError({ kind: "invalid" }, "histogram source identities must be nonempty, bounded and unique");
+        }
+        if (source.byteLength > METRIC_MAX_ID_BYTES - identityBytes) {
+            throw dbError({ kind: "invalid" }, "histogram population identity byte budget exceeded");
+        }
+        identityBytes += source.byteLength;
+        seen.set(source, true);
+    }
+    if (p.series !== histogramSeries(p.sources)) {
+        throw dbError({ kind: "invalid" }, "histogram series identity must match its canonical population provenance");
+    }
+    return true;
+}
+function histogramCompatible(a: MetricHistogram, b: MetricHistogram, sameSeries: bool): bool throws DbError {
+    if (a.unit !== b.unit || (sameSeries && a.series !== b.series) || a.bounds.length !== b.bounds.length) {
+        throw dbError({ kind: "invalid" }, "histogram identity, unit or geometry changed");
+    }
+    for (const i of range(0, a.bounds.length)) {
+        if (a.bounds[i] !== b.bounds[i]) {
+            throw dbError({ kind: "invalid" }, "histogram boundary changes require explicit reaggregation");
+        }
+    }
+    if (sameSeries) {
+        const aa = a.sources;
+        const bb = b.sources;
+        let ids = new Map<string, bool>();
+        for (const s of aa) { ids.set(s, true); }
+        if (aa.length !== bb.length) {
+            throw dbError({ kind: "invalid" }, "histogram population provenance changed");
+        }
+        for (const s of bb) {
+            if (!ids.has(s)) {
+                throw dbError({ kind: "invalid" }, "histogram population provenance changed");
+            }
+        }
+    }
+    return true;
+}
+function histogramNumbers(a: MetricHistogram, b: MetricHistogram, subtract: bool): MetricHistogram throws DbError {
+    let out = a; let counts: Vec<i64>= []; let total: i64 = 0;
+    for (const i of range(0, a.counts.length)) {
+        let n: i64 = 0;
+        if (subtract) {
+            if (a.counts[i] < b.counts[i]) {
+                throw dbError({ kind: "invalid" }, "cumulative histogram bucket decreased without reset");
+            }
+            n = a.counts[i] - b.counts[i];
+        } else {
+            if (b.counts[i] > I64_MAX - a.counts[i]) {
+                throw dbError({ kind: "invalid" }, "histogram bucket count overflows i64");
+            }
+            n = a.counts[i] + b.counts[i];
+        }
+        if (n > I64_MAX - total) { throw dbError({ kind: "invalid" }, "histogram total overflows i64"); }
+        total += n;
+        counts.push(n);
+    }
+    out.counts = counts; out.count = total; out.sum = undefined;
+    if (a.sum !== undefined && b.sum !== undefined) {
+        const x = a.sum!;
+        const y = b.sum!;
+        let sum = x + y;
+        if (subtract) { sum = x - y; }
+        if (!isFinite(sum) || sum < 0.0) {
+            throw dbError({ kind: "invalid" }, "histogram sum decreased or exceeded finite range");
+        }
+        out.sum = sum;
+    }
+    return out;
+}
+function histogramDelta(
+    current: MetricHistogram, previous: Option<MetricHistogram>
+): Option<MetricHistogram> throws DbError {
+    validateMetricHistogram(current);
+    if (!current.cumulative) {
+        if (current.start === 0) {
+            throw dbError({ kind: "invalid" }, "delta histogram start time is unknown");
+        }
+        if (previous !== undefined) {
+            throw dbError({ kind: "invalid" }, "delta histogram already describes its interval");
+        }
+        return current;
+    }
+    let out = current; out.cumulative = false;
+    if (previous !== undefined) {
+        const old = previous;
+        validateMetricHistogram(old);
+        histogramCompatible(current, old, true);
+        if (
+            !old.cumulative
+                || (current.time <= old.time && !metricResetBoundary(current.start, current.time, old.start, old.time))
+        ) {
+            throw dbError({ kind: "invalid" }, "histogram requires an earlier cumulative point");
+        }
+        if (current.start === 0 || current.start === current.time) { return undefined; }
+        if (current.start === old.start) {
+            out = histogramNumbers(current, old, true);
+            out.start = old.time;
+            out.cumulative = false;
+            validateMetricHistogram(out);
+            return out;
+        }
+        if (current.start < old.time) {
+            throw dbError({ kind: "invalid" }, "histogram reset overlaps the previous epoch");
+        }
+    }
+    if (current.start === 0 || current.start === current.time) { return undefined; } return out;
+}
+function histogramCumulative(
+    delta: MetricHistogram, previous: Option<MetricHistogram>
+): MetricHistogram throws DbError {
+    validateMetricHistogram(delta);
+    if (delta.cumulative || delta.start === 0) {
+        throw dbError({ kind: "invalid" }, "histogram accumulation requires a delta with known start");
+    }
+    let out = delta;
+    out.cumulative = true;
+    if (previous !== undefined) {
+        const old = previous;
+        validateMetricHistogram(old);
+        histogramCompatible(delta, old, true);
+        if (!old.cumulative || old.start === 0 || old.time !== delta.start) {
+            throw dbError({ kind: "invalid" }, "delta histogram must be contiguous with cumulative history");
+        }
+        out = histogramNumbers(old, delta, false);
+        out.time = delta.time;
+        out.cumulative = true;
+        validateMetricHistogram(out);
+    }
+    return out;
+}
+/** Spatial addition needs disjoint populations and identical intervals/geometry/temporality.
+ * Declared source identities are retained; this does not establish trust in producer metadata. */
+function mergeMetricHistograms(points: Vec<MetricHistogram>): Option<MetricHistogram> throws DbError {
+    if (points.length === 0) { return undefined; }
+    if (points.length > METRIC_MAX_SOURCES) {
+        throw dbError({ kind: "invalid" }, "histogram merge exceeds its source budget");
+    }
+    let ordered = points; ordered.sort((a, b) => { return a.series < b.series; });
+    let out = ordered[0];
+    validateMetricHistogram(out);
+    let sourceBytes: i64 = 0;
+    let sources = new Map<string, bool>();
+    for (const s of out.sources) { sources.set(s, true); sourceBytes += s.byteLength; }
+    // Reserve the pooled identity before growing the source union (pool: plus SHA-256 hex).
+    const sourceLimit = METRIC_MAX_ID_BYTES - out.unit.byteLength - 69;
+    for (const i of range(1, ordered.length)) {
+        const p = ordered[i];
+        validateMetricHistogram(p);
+        histogramCompatible(out, p, false);
+        if (out.start !== p.start || out.time !== p.time || out.cumulative !== p.cumulative) {
+            throw dbError({ kind: "invalid" }, "spatial histogram merge requires identical intervals and temporality");
+        }
+        for (const s of p.sources) {
+            if (sources.has(s)) {
+                throw dbError({ kind: "invalid" }, "histogram populations overlap; duplicate source identity");
+            }
+            if (sources.size() >= METRIC_MAX_SOURCES || s.byteLength > sourceLimit - sourceBytes) {
+                throw dbError({ kind: "invalid" }, "histogram provenance budget exceeded");
+            }
+            sourceBytes += s.byteLength;
+            sources.set(s, true);
+        }
+        out = histogramNumbers(out, p, false);
+    }
+    let ids = sources.keys(); ids.sort((a, b) => { return a < b; }); out.sources = ids;
+    out.series = histogramSeries(ids);
+    validateMetricHistogram(out); return out;
+}
+function histogramSeries(sources: Vec<string>): string {
+    if (sources.length === 1) { return sources[0]; }
+    let ids = sources;
+    ids.sort((a, b) => { return a < b; });
+    let values: Vec<Value>= [];
+    for (const id of ids) { values.push({ kind: "text", v: id }); }
+    return `pool:${hexEncode(sha256(encodeTuple(values)))}`;
+}
+/** Quantile containment for nearest-rank ceil(p*N), p=0 selecting the minimum bucket. */
+function histogramQuantile(p: MetricHistogram, probability: f64): Option<MetricQuantile> throws DbError {
+    if (!isFinite(probability) || probability < 0.0 || probability > 1.0) {
+        throw dbError({ kind: "invalid" }, "histogram probability must be finite and between 0 and 1");
+    }
+    validateMetricHistogram(p);
+    if (p.count === 0) { return undefined; }
+    const selected = histogramBucket(p.counts, probability, p.count);
+    if (selected !== undefined) {
+        const i = selected;
+        let lower: Option<f64>= undefined;
+        let upper: Option<f64>= undefined;
+        if (i > 0) { lower = p.bounds[i - 1]; }
+        if (i < p.bounds.length) { upper = p.bounds[i]; }
+        return {lower: lower, upper: upper, lowerInclusive: false, upperInclusive: upper !== undefined, exact: false};
+    }
+    throw dbError({ kind: "invalid" }, "histogram rank is inconsistent with bucket population");
+}
+
+/** Shared-resource preflight: input/scanner/field slices and bounded decoded vectors/strings.
+ * This is conservative logical credit, not allocator/RSS measurement; native validation/merge
+ * and resident point/wire/output overlap need their separate canonical grants. */
+export function metricDecodeScratchBytes(value: Value, leaseAllowance: i64): i64 throws DbError {
+    if (leaseAllowance < 0) {
+        throw dbError({ kind: "invalid" }, "metric decode lease allowance must be nonnegative");
+    }
+    if (value.kind === "text") { const s = value.v; return metricDecodeCredit(s.byteLength, leaseAllowance); }
+    throw dbError({ kind: "invalid" }, "metric requires a versioned JSON text value");
+}
+/** Versioned SQL/native JSON carrier. i64 fields are decimal strings, never rounded JSON doubles. */
+function metricDecodeCredit(carrierBytes: i64, leaseAllowance: i64): i64 throws DbError {
+    if (carrierBytes < 0 || carrierBytes > METRIC_MAX_JSON) {
+        throw dbError({ kind: "invalid" }, "metric JSON exceeds the input byte budget");
+    }
+    const credit = 65536 + 64 * carrierBytes;
+    if (leaseAllowance < 0 || credit > leaseAllowance) {
+        throw memoryError("metric decode scratch exceeds the shared lease allowance");
+    }
+    return credit;
+}
+type MetricFields = {source: string; spans: Vec<JsonText.JsonSpan>;};
+const METRIC_NUMBER_FIELDS = ["schema", "series", "unit", "start", "time", "temporality", "monotonic", "number_type", "value"];
+const METRIC_HISTOGRAM_FIELDS = ["schema", "series", "unit", "start", "time", "temporality", "bounds", "counts", "count", "sum", "sources"];
+function metricReadError(r: JsonText.JsonReader): bool throws DbError {
+    if (r.error() !== undefined) {
+        throw dbError({ kind: "invalid" }, `invalid metric JSON: ${r.error()!.message}`);
+    }
+    return true;
+}
+function metricDocument(value: Value, schema: string): MetricFields throws DbError {
+    if (value.kind === "text") {
+        const s = value.v;
+        if (s.byteLength > METRIC_MAX_JSON) {
+            throw dbError({ kind: "invalid" }, "metric JSON exceeds the input byte budget");
+        }
+        let allowed = METRIC_NUMBER_FIELDS;
+        if (schema === "giz.metric.histogram.v1") {
+            allowed = METRIC_HISTOGRAM_FIELDS;
+        }
+        let fields: MetricFields = {source: s, spans: []};
+        for (const name of allowed) { fields.spans.push({start: -1, end: -1}); }
+        let r = JsonText.reader(s);
+        if (!r.object()) { throw dbError({ kind: "invalid" }, "metric requires a JSON object"); }
+        let unsupported = false;
+        // Preserve the DOM's last-field meaning without materializing overwritten or unknown trees.
+        while (r.key()) {
+            let index: i64 = -1; for (const i of range(0, allowed.length)) { if (r.keyIs(allowed[i])) { index = i; } }
+            const span = r.span();
+            if (span !== undefined) { if (index >= 0) { fields.spans[index] = span; } else { unsupported = true; } }
+        }
+        metricReadError(r);
+        if (unsupported) { throw dbError({ kind: "invalid" }, "unsupported metric field"); }
+        const version = metricString(metricField(fields, 0), 64);
+        if (version !== schema) { throw dbError({ kind: "invalid" }, "unsupported metric schema"); }
+        return fields;
+    }
+    throw dbError({ kind: "invalid" }, "metric requires a versioned JSON text value");
+}
+function metricField(fields: MetricFields, index: i64): string throws DbError {
+    const span = fields.spans[index];
+    if (span.start < 0) { throw dbError({ kind: "invalid" }, "required metric field is missing"); }
+    return fields.source.byteSlice(span.start, span.end);
+}
+function metricString(source: string, limit: i64): string throws DbError {
+    // A valid escaped UTF-8 string needs at most six carrier bytes per decoded byte.
+    if (limit < 0 || source.byteLength > 2 + 6 * limit) {
+        throw dbError({ kind: "invalid" }, "metric string exceeds its byte budget");
+    }
+    let r = JsonText.reader(source); const value = r.string(); metricReadError(r);
+    if (value.byteLength > limit) {
+        throw dbError({ kind: "invalid" }, "metric string exceeds its byte budget");
+    }
+    return value;
+}
+function metricInteger(source: string): i64 throws DbError {
+    const s = metricString(source, 20);
+    const matched = parseI64(s).option();
+    if (matched !== undefined) { const n = matched; if (`${n}` === s) { return n; } }
+    throw dbError({ kind: "invalid" }, "metric i64 field requires a canonical decimal string in range");
+}
+function metricFloat(source: string): f64 throws DbError {
+    let r = JsonText.reader(source); const n = r.number(); metricReadError(r);
+    if (!isFinite(n)) { throw dbError({ kind: "invalid" }, "metric field requires a finite JSON number"); }
+    return n;
+}
+function metricBoolean(source: string): bool throws DbError {
+    let r = JsonText.reader(source); const flag = r.boolean(); metricReadError(r); return flag;
+}
+function metricCumulative(source: string): bool throws DbError {
+    const s = metricString(source, 10);
+    if (s === "cumulative") { return true; }
+    if (s === "delta") { return false; }
+    throw dbError({ kind: "invalid" }, "metric temporality must be cumulative or delta");
+}
+function decodeMetricCounter(value: Value): MetricCounter throws DbError {
+    const fields = metricDocument(value, "giz.metric.counter.v1");
+    const kind = metricString(metricField(fields, 7), 3);
+    let number: Value = { kind: "null" };
+    if (kind === "i64") {
+        number = { kind: "int", v: metricInteger(metricField(fields, 8)) };
+    } else if (kind === "f64") {
+        number = { kind: "float", v: metricFloat(metricField(fields, 8)) };
+    } else {
+        throw dbError({ kind: "invalid" }, "counter number_type must be i64 or f64");
+    }
+    const p: MetricCounter = {
+        series: metricString(metricField(fields, 1), METRIC_MAX_SERIES_BYTES),
+        unit: metricString(metricField(fields, 2), METRIC_MAX_UNIT_BYTES),
+        start: metricInteger(metricField(fields, 3)),
+        time: metricInteger(metricField(fields, 4)),
+        cumulative: metricCumulative(metricField(fields, 5)),
+        monotonic: metricBoolean(metricField(fields, 6)),
+        value: number
+    };
+    validateMetricCounter(p);
+    return p;
+}
+export function encodeMetricCounter(p: MetricCounter): Value throws DbError {
+    validateMetricCounter(p);
+    let kind = "i64";
+    let value: Json = { kind: "null" };
+    const cell = p.value;
+    if (cell.kind === "float") {
+        const n = cell.v;
+        kind = "f64";
+        value = { kind: "number", value: n };
+    } else if (cell.kind === "int") {
+        const n = cell.v;
+        value = { kind: "string", value: `${n}` };
+    }
+    let temporality = "delta"; if (p.cumulative) { temporality = "cumulative"; }
+    return { kind: "text", v: JsonText.stringify(
+        { kind: "object", keys: METRIC_NUMBER_FIELDS, values: [
+            { kind: "string", value: "giz.metric.counter.v1" },
+            { kind: "string", value: p.series },
+            { kind: "string", value: p.unit },
+            { kind: "string", value: `${p.start}` },
+            { kind: "string", value: `${p.time}` },
+            { kind: "string", value: temporality },
+            { kind: "boolean", value: p.monotonic },
+            { kind: "string", value: kind },
+            value
+        ] }
+    ) };
+}
+export function decodeMetricHistogram(value: Value): MetricHistogram throws DbError {
+    const fields = metricDocument(value, "giz.metric.histogram.v1");
+    const series = metricString(metricField(fields, 1), 4096);
+    const unit = metricString(metricField(fields, 2), 256);
+    let bounds: Vec<f64>= []; let counts: Vec<i64>= []; let sources: Vec<string>= [];
+    let boundsReader = JsonText.reader(metricField(fields, 6));
+    if (!boundsReader.array()) { throw dbError({ kind: "invalid" }, "metric array is missing"); }
+    while (boundsReader.item()) {
+        if (bounds.length >= METRIC_MAX_BUCKETS) {
+            throw dbError({ kind: "invalid" }, "metric array exceeds its budget");
+        }
+        const n = boundsReader.number();
+        metricReadError(boundsReader);
+        if (!isFinite(n)) {
+            throw dbError({ kind: "invalid" }, "metric field requires a finite JSON number");
+        }
+        bounds.push(n);
+    } metricReadError(boundsReader);
+    const rawCounts = metricField(fields, 7);
+    let countReader = JsonText.reader(rawCounts);
+    if (!countReader.array()) { throw dbError({ kind: "invalid" }, "metric array is missing"); }
+    while (countReader.item()) {
+        if (counts.length >= METRIC_MAX_BUCKETS + 1) {
+            throw dbError({ kind: "invalid" }, "metric array exceeds its budget");
+        }
+        const span = countReader.span(); metricReadError(countReader);
+        const region = span!; counts.push(metricInteger(rawCounts.byteSlice(region.start, region.end)));
+    } metricReadError(countReader);
+    const rawSources = metricField(fields, 10); let sourceReader = JsonText.reader(rawSources);
+    if (!sourceReader.array()) { throw dbError({ kind: "invalid" }, "metric array is missing"); }
+    let identityBytes = series.byteLength + unit.byteLength;
+    while (sourceReader.item()) {
+        if (sources.length >= METRIC_MAX_SOURCES) {
+            throw dbError({ kind: "invalid" }, "metric array exceeds its budget");
+        }
+        const span = sourceReader.span(); metricReadError(sourceReader); const region = span!;
+        let limit = METRIC_MAX_ID_BYTES - identityBytes; if (limit > 4096) { limit = 4096; }
+        const id = metricString(rawSources.byteSlice(region.start, region.end), limit);
+        identityBytes += id.byteLength;
+        sources.push(id);
+    } metricReadError(sourceReader);
+    let sum: Option<f64>= undefined; if (fields.spans[9].start >= 0) {
+        const raw = metricField(fields, 9); let sumReader = JsonText.reader(raw);
+        if (!sumReader.isNull()) { sum = metricFloat(raw); } metricReadError(sumReader);
+    }
+    const p: MetricHistogram = {
+        series: series,
+        unit: unit,
+        start: metricInteger(metricField(fields, 3)),
+        time: metricInteger(metricField(fields, 4)),
+        cumulative: metricCumulative(metricField(fields, 5)),
+        bounds: bounds,
+        counts: counts,
+        count: metricInteger(metricField(fields, 8)),
+        sum: sum,
+        sources: sources
+    };
+    validateMetricHistogram(p);
+    return p;
+}
+export function encodeMetricHistogram(p: MetricHistogram): Value throws DbError {
+    validateMetricHistogram(p);
+    let bounds: Vec<Json>= [];
+    let counts: Vec<Json>= [];
+    let sources: Vec<Json>= [];
+    for (const b of p.bounds) { bounds.push({ kind: "number", value: b }); }
+    for (const n of p.counts) { counts.push({ kind: "string", value: `${n}` }); }
+    for (const s of p.sources) { sources.push({ kind: "string", value: s }); }
+    let sum: Json = { kind: "null" };
+    if (p.sum !== undefined) { sum = { kind: "number", value: p.sum! }; }
+    let temporality = "delta";
+    if (p.cumulative) { temporality = "cumulative"; }
+    const out = JsonText.stringify(
+        { kind: "object", keys: METRIC_HISTOGRAM_FIELDS, values: [
+            { kind: "string", value: "giz.metric.histogram.v1" },
+            { kind: "string", value: p.series },
+            { kind: "string", value: p.unit },
+            { kind: "string", value: `${p.start}` },
+            { kind: "string", value: `${p.time}` },
+            { kind: "string", value: temporality },
+            { kind: "array", items: bounds },
+            { kind: "array", items: counts },
+            { kind: "string", value: `${p.count}` },
+            sum,
+            { kind: "array", items: sources }
+        ] }
+    );
+    if (out.byteLength > METRIC_MAX_JSON) {
+        throw dbError({ kind: "invalid" }, "metric JSON exceeds the carrier byte budget");
+    }
+    return { kind: "text", v: out };
+}
+function quantileValue(q: Option<MetricQuantile>): Value throws DbError {
+    if (q === undefined) { return nul(); }
+    const interval = q;
+    let lower: Json = { kind: "null" };
+    let upper: Json = { kind: "null" };
+    if (interval.lower !== undefined) { lower = { kind: "number", value: interval.lower! }; }
+    if (interval.upper !== undefined) { upper = { kind: "number", value: interval.upper! }; }
+    return text(
+        JsonText.stringify(
+            { kind: "object", keys: [
+                "schema", "lower", "upper", "lower_inclusive", "upper_inclusive", "exact", "method"
+            ], values: [
+                { kind: "string", value: "giz.metric.quantile.v1" },
+                lower,
+                upper,
+                { kind: "boolean", value: interval.lowerInclusive },
+                { kind: "boolean", value: interval.upperInclusive },
+                { kind: "boolean", value: interval.exact },
+                { kind: "string", value: "nearest_rank_bucket_interval" }
+            ] }
+        )
+    );
+}
+export function metricScalar(name: string, a: Vec<Value>, cx: Cx): Value throws DbError {
+    if (a[0].isNull()) { return nul(); }
+    if (
+        name === "metric_counter"
+            || name === "metric_counter_delta"
+            || name === "metric_counter_cumulative"
+            || name === "metric_counter_rate"
+    ) {
+        const p = decodeMetricCounter(a[0]);
+        if (name === "metric_counter") { return encodeMetricCounter(p); }
+        let old: Option<MetricCounter>= undefined;
+        if (!a[1].isNull()) { old = decodeMetricCounter(a[1]); }
+        if (name === "metric_counter_cumulative") {
+            return encodeMetricCounter(counterCumulative(p, old));
+        }
+        if (name === "metric_counter_rate") {
+            const rate = counterRate(p, old);
+            if (rate !== undefined) { return float(rate); }
+            return nul();
+        }
+        const delta = counterDelta(p, old);
+        if (delta !== undefined) { return encodeMetricCounter(delta); }
+        return nul();
+    }
+    const p = decodeMetricHistogram(a[0]);
+    if (name === "metric_histogram") { return encodeMetricHistogram(p); }
+    if (name === "metric_histogram_quantile") {
+        if (a[1].isNull()) { return nul(); }
+        const probability = numeric(a[1]);
+        if (probability === undefined) {
+            throw dbError({ kind: "invalid" }, "histogram probability must be numeric");
+        }
+        return quantileValue(histogramQuantile(p, asFloat(probability)));
+    }
+    let old: Option<MetricHistogram>= undefined;
+    if (!a[1].isNull()) { old = decodeMetricHistogram(a[1]); }
+    if (name === "metric_histogram_cumulative") {
+        return encodeMetricHistogram(histogramCumulative(p, old));
+    }
+    const delta = histogramDelta(p, old);
+    if (delta !== undefined) { return encodeMetricHistogram(delta); }
+    return nul();
+}
+function finishMetricHistograms(acc: Acc, args: Vec<Value>, cx: Cx): Value throws DbError {
+    if (acc.metricError !== undefined) { throw acc.metricError!; }
+    if (acc.metric === undefined) { return nul(); }
+    return encodeMetricHistogram(acc.metric!);
+}
+function stepMetricHistogram(acc: mut Acc, args: Vec<Value>): void {
+    acc.count += 1;
+    if (acc.metricError !== undefined) { return; }
+    if (args.length !== 1) {
+        acc.metricError = dbError({ kind: "invalid" }, "metric_histogram_merge takes one histogram argument");
+        return;
+    }
+    let p: MetricHistogram;
+    try { p = decodeMetricHistogram(args[0]); } catch (error) { acc.metricError = error; return; }
+    if (acc.metric === undefined) { acc.metric = p; return; }
+    let merged: Option<MetricHistogram>;
+    try { merged = mergeMetricHistograms([acc.metric!, p]); } catch (error) { acc.metricError = error; return; }
+    acc.metric = merged;
+}
+
+/** Ordinary batch/window state; retained strategies use their own minimal records below. */
+export type Acc = {
+    count: i64;
+    isum: i64;
+    pmin: i64;
+    pmax: i64;
+    wide: Vec<Dec>;
+    fsum: f64;
+    ints: bool;
+    overflow: bool;
+    dsum: Dec;
+    decs: bool;
+    dover: bool;
+    best: Value;
+    items: Vec<Value>;
+    keys: Vec<Value>;
+    mean: f64;
+    m2: f64;
+    sumError: f64;
+    co: Vec<f64>;
+    distinctKeys: Option<Map<bytes, bool>>;
+    metric: Option<MetricHistogram>;
+    metricError: Option<DbError>;
+    inputError: string;
+};
+export function newAcc(): Acc {
+    return {
+        count: 0,
+        isum: 0,
+        pmin: 0,
+        pmax: 0,
+        wide: [],
+        fsum: 0.0,
+        ints: true,
+        overflow: false,
+        dsum: decOf(0, 0),
+        decs: false,
+        dover: false,
+        best: { kind: "null" },
+        items: [],
+        keys: [],
+        mean: 0.0,
+        m2: 0.0,
+        sumError: 0.0,
+        co: [],
+        distinctKeys: undefined,
+        metric: undefined,
+        metricError: undefined,
+        inputError: ""
+    };
+}
+
+/** Both batch masks and deletion-aware bit populations share the same NULL/result contract. */
+function finishBitMask(count: i64, value: i64): Value throws DbError {
+    if (count === 0) { return nul(); }
+    return int(value);
+}
+
+function finishBooleanCounts(nonNull: i64, trueCount: i64, all: bool): Value throws DbError {
+    if (nonNull === 0) { return nul(); }
+    if (all) { return ok({ kind: "boolean", v: trueCount === nonNull }); }
+    return ok({ kind: "boolean", v: trueCount > 0 });
+}
+
+/** A percentile (or median) of `items` for the direct arguments `a`. */
+function percentileOf(name: string, items: Vec<Value>, a: Vec<Value>): Value throws DbError {
+    const position = quantilePosition(name, items.length, a);
+    if (position === undefined) { return nul(); }
+    const span = position;
+    let xs = items;
+    xs.sort((left, right) => {
+        const c = compareValues(left, right);
+        if (span.descending) { return c > 0; }
+        return c < 0;
+    });
+    if (name === "percentile_disc") { return ok(xs[span.lo]); }
+    return interpolateQuantile(span, xs[span.lo], xs[span.hi]);
+}
+type QuantilePosition = {lo: i64; hi: i64; t: f64; descending: bool;};
+/** One probability/NULL/empty/descending rule for ordinary and weighted exact percentiles. */
+function quantilePosition(name: string, n: i64, a: Vec<Value>): Option<QuantilePosition> throws DbError {
+    let p = 0.5; const percentile = name === "percentile_cont" || name === "percentile_disc";
+    if (a.length > 0 && percentile) { if (a[0].isNull()) { return undefined; } p = asFloat(a[0]); }
+    if (p !== p || p < 0.0 || p > 1.0) {
+        throw dbError({ kind: "invalid" }, "percentile must be between 0 and 1");
+    }
+    if (n === 0) { return undefined; }
+    let direction: i64 = 0;
+    if (percentile) { direction = 1; }
+    const descending = a.length > direction && truth(a[direction]) === 1;
+    if (name === "percentile_disc") {
+        let k = floatToInt(ceil(p * f64(n))) - 1;
+        if (k < 0) { k = 0; }
+        return {lo: k, hi: k, t: 0.0, descending: descending};
+    }
+    const pos = p * f64(n - 1);
+    const lo = floatToInt(floor(pos));
+    return {lo: lo, hi: floatToInt(ceil(pos)), t: pos - f64(lo), descending: descending};
+}
+function interpolateQuantile(position: QuantilePosition, low: Value, high: Value): Value throws DbError {
+    const fl = asFloat(low);
+    const fh = asFloat(high);
+    if (position.lo === position.hi || fl === fh) { return float(fl); }
+    return float(interpolate(fl, fh, position.t));
+}
+export type AggregatePair = {key: Value; value: Value;};
+function aggregateDistinctKeysSupported(name: string): bool {
+    const def = aggregate(name, false); return (def !== undefined) && (def.step === 0 || def.step === 10);
+}
+function boundedAggregateValue(value: Value, limit: i64): Value throws DbError {
+    if (valueWireSize(value, limit) === undefined) { throw memoryError(WIRE_ALLOWANCE); } return ok(value);
+}
+function aggregatePullSupported(name: string): bool {
+    return name === "mode"
+        || name === "group_concat"
+        || name === "string_agg"
+        || name === "listagg"
+        || name === "array_agg"
+        || name === "json_group_array"
+        || name === "json_agg"
+        || name === "jsonb_agg";
+}
+/** Conservative rendering scratch credit is separate from the exact result wire limit.
+ * This preflights one scalar before canonical SQL/JSON rendering, including escaped text
+ * and vector JSON shells. It is a lease credit, not a measurement of allocator capacity. */
+function aggregateRenderCredit(value: Value, json: bool, limit: i64): i64 throws DbError {
+    const wire = valueWireSize(value, limit);
+    if (wire === undefined) { throw memoryError("aggregate scalar exceeds rendering allowance"); }
+    let render: i64 = 128; let shells: i64 = 128;
+    switch (value.kind) {
+        case "text": {
+            const v = value.v;
+            render = v.byteLength;
+            if (json) {
+                if (v.byteLength > (limit - 2) / 6) {
+                    throw memoryError("aggregate escaped scalar exceeds rendering allowance");
+                }
+                render = 2 + 6 * v.byteLength;
+            } break;
+        }
+        case "vector": {
+            const v = value.v;
+            if (v.length > (limit - 2) / 64 || v.length > (limit - 128) / 128) {
+                throw memoryError("aggregate vector exceeds rendering allowance");
+            }
+            render = 2 + 64 * v.length;
+            shells = 128 + 128 * v.length; break;
+        }
+        case "decimal": {
+            const v = value.d;
+            if (decScale(v) < 0 || decScale(v) > DEC_MAX_SCALE) {
+                throw dbError({ kind: "invalid" }, "aggregate decimal has unsupported scale");
+            } break;
+        }
+        case "blob": {
+            throw dbError({ kind: "invalid" }, "aggregate text collection does not support binary arguments");
+        }
+        case "null": { break; }
+        case "int": { break; }
+        case "float": { break; }
+        case "boolean": { break; }
+        case "temporal": { break; }
+    }
+    // The canonical renderer may overlap its byte buffer, string and appended UTF-8 view.
+    if (shells > limit - wire || render > (limit - wire - shells) / 4) {
+        throw memoryError("aggregate scalar exceeds rendering allowance");
+    }
+    return wire + 4 * render + shells;
+}
+const WIRE_ALLOWANCE = "aggregate result exceeds output wire allowance";
+function appendAggregateText(out: mut bytes, part: string, limit: i64): bool throws DbError {
+    if (part.byteLength > limit - out.length) { throw memoryError(WIRE_ALLOWANCE); }
+    out += utf8(part);
+    return true;
+}
+export type CollectionWriter = {
+    out: bytes;
+    sep: string;
+    strings: bool;
+    postgresArray: bool;
+    json: bool;
+    cx: Cx;
+    payload: i64;
+    inputAllowance: i64;
+    outputAllowance: i64;
+    seen: i64;
+    name: string;
+    chunkBytes: i64;
+    pendingLimit: i64;
+    parts: Vec<bytes>;
+    partAt: i64;
+    partOffset: i64;
+    queued: i64;
+    emitted: i64;
+    finished: bool;
+};
+function collectionWriter(
+    name: string, separator: Value, cx: Cx, inputAllowance: i64, outputAllowance: i64
+): CollectionWriter throws DbError {
+    const strings = stringCollection(name);
+    const postgresArray = name === "array_agg" && cx.dialect.name === "postgres";
+    const json = !strings && !postgresArray;
+    // jsonb text is state until its form is taken at the end (equal keys merge), which the output allowance then bounds.
+    let bound = outputAllowance; if (name === "jsonb_agg" || name === "jsonb_object_agg") { bound = inputAllowance; }
+    let sep = "";
+    if (name === "group_concat") { sep = ","; }
+    if (strings && !separator.isNull()) {
+        aggregateRenderCredit(separator, false, inputAllowance);
+        sep = str(separator, cx);
+    }
+    return {
+        out: b"",
+        sep: sep,
+        strings: strings,
+        postgresArray: postgresArray,
+        json: json,
+        cx: cx,
+        payload: collectionPayload(bound),
+        inputAllowance: inputAllowance,
+        outputAllowance: outputAllowance,
+        seen: 0,
+        name: name,
+        chunkBytes: 0,
+        pendingLimit: 4294967295,
+        parts: [],
+        partAt: 0,
+        partOffset: 0,
+        queued: 0,
+        emitted: 0,
+        finished: false
+    };
+}
+/** The text bytes a collection may hold under `allowance`: its value framing aside, at most COLLECTION_BYTES. */
+function collectionPayload(allowance: i64): i64 {
+    let payload = allowance - 5;
+    if (payload > COLLECTION_BYTES) { payload = COLLECTION_BYTES; }
+    return payload;
+}
+function collectionReady(writer: CollectionWriter): bool throws DbError {
+    if (writer.seen < 0 || writer.seen === I64_MAX || writer.finished) {
+        throw dbError({ kind: "invalid" }, "invalid or exhausted collection population");
+    }
+    if (writer.chunkBytes > 0 && writer.parts.length > 0) {
+        throw dbError({ kind: "invalid" }, "collection entry must drain before the next input");
+    }
+    return true;
+}
+function collectionAppendParts(writer: mut CollectionWriter, parts: Vec<string>, closing: i64): bool throws DbError {
+    let count: i64 = 0;
+    for (const part of parts) {
+        if (part.byteLength > writer.payload - closing - writer.queued - count) {
+            throw memoryError(WIRE_ALLOWANCE);
+        }
+        count += part.byteLength;
+    }
+    if (writer.chunkBytes > 0) {
+        if (count > writer.pendingLimit) {
+            throw memoryError("collection entry exceeds pending byte allowance");
+        }
+        let pending: Vec<bytes>= [];
+        for (const part of parts) { pending.push(utf8(part)); }
+        writer.parts = pending;
+        writer.partAt = 0;
+        writer.partOffset = 0;
+    }
+    else { for (const part of parts) { appendAggregateText(writer.out, part, writer.payload); } }
+    writer.queued += count; return true;
+}
+function collectionPush(writer: mut CollectionWriter, value: Value): bool throws DbError {
+    collectionReady(writer);
+    aggregateRenderCredit(value, writer.json, writer.inputAllowance);
+    const oracle = writer.cx.dialect.name === "oracle";
+    let prefix = "";
+    if (writer.seen === 0) {
+        if (writer.json) { prefix = "["; } else if (writer.postgresArray) { prefix = "{"; }
+    } else if (writer.strings) {
+        prefix = writer.sep;
+    } else {
+        prefix = ",";
+        if ((writer.name === "json_agg" || writer.name === "jsonb_agg") && !oracle) { prefix = ", "; }
+    }
+    let part = "";
+    if (writer.json) {
+        part = JsonText.stringify(toJson(value, writer.cx));
+        if (oracle) { part = compactJson(part); }
+        if (writer.name === "jsonb_agg" && writer.chunkBytes > 0) {
+            const formed = jsonInput(part, "JSONB"); part = formed.show();
+        }
+    } else if (writer.postgresArray && value.isNull()) {
+        part = "NULL";
+    } else {
+        part = str(value, writer.cx);
+    }
+    // PostgreSQL's json_agg starts each array or row element after the first on a new line.
+    if (writer.name === "json_agg" && !oracle && writer.seen > 0 && (part.startsWith("[") || part.startsWith("{"))) {
+        prefix = ", \n ";
+    }
+    let closing: i64 = 0; if (writer.json || writer.postgresArray) { closing = 1; }
+    collectionAppendParts(writer, [prefix, part], closing); writer.seen += 1; return true;
+}
+function collectionNull(writer: CollectionWriter): bool {
+    if (writer.cx.dialect.name === "oracle") { return writer.seen === 0; }
+    return writer.seen === 0 && writer.name !== "json_group_array" && !aggregatePairSupported(writer.name);
+}
+function collectionTail(writer: CollectionWriter): string {
+    if (writer.seen === 0) {
+        if (writer.name === "json_group_array") { return "[]"; }
+        if (aggregatePairSupported(writer.name)) { return "{}"; }
+        return "";
+    }
+    if (aggregatePairSupported(writer.name) || writer.postgresArray) {
+        if (writer.name === "json_object_agg" && writer.cx.dialect.name !== "oracle") { return " }"; }
+        return "}";
+    }
+    if (writer.json) { return "]"; }
+    return "";
+}
+function collectionFinish(writer: mut CollectionWriter, outputAllowance: i64): Value throws DbError {
+    if (collectionNull(writer)) { return boundedAggregateValue({ kind: "null" }, outputAllowance); }
+    const tail = collectionTail(writer); collectionAppendParts(writer, [tail], 0);
+    // jsonb_agg and jsonb_object_agg give jsonb, in its form ("a": 1, spaces after colons and commas).
+    if (writer.chunkBytes === 0 && (writer.name === "jsonb_agg" || writer.name === "jsonb_object_agg")) {
+        const formed = jsonInput(string(writer.out), "JSONB");
+        return boundedAggregateValue(formed, outputAllowance);
+    }
+    return boundedAggregateValue({ kind: "text", v: string(writer.out) }, outputAllowance);
+}
+/** float8_accum and float8_regr_accum add a value (regression: y, then x) to the moments; float8_combine and
+ * float8_regr_combine merge two states. */
+export function floatMoments(name: string, a: Vec<Value>, cx: Cx): Value throws DbError {
+    let width: i64 = 3; if (name.includes("regr")) { width = 6; }
+    let s: Vec<f64> = []; for (const v of arrayElements(a[0])) { s.push(asFloat(v)); }
+    if (s.length !== width) {
+        throw dbError({ kind: "internal" }, `${name}: expected ${width}-element float8 array`);
+    }
+    let out = s;
+    if (name.endsWith("_accum")) {
+        let x = asFloat(a[1]); if (width === 6 && a.length > 2) { x = asFloat(a[2]); }
+        const n = s[0] + 1.0; out[0] = n; out[1] = s[1] + x;
+        let tx = 0.0; if (n > 1.0) { tx = x * n - out[1]; out[2] = s[2] + tx * tx / (n * (n - 1.0)); }
+        if (width === 6) {
+            const y = asFloat(a[1]); out[3] = s[3] + y;
+            if (n > 1.0) {
+                const ty = y * n - out[3];
+                out[4] = s[4] + ty * ty / (n * (n - 1.0));
+                out[5] = s[5] + tx * ty / (n * (n - 1.0));
+            }
+        }
+    } else {
+        let t: Vec<f64> = []; for (const v of arrayElements(a[1])) { t.push(asFloat(v)); }
+        if (t.length !== width) {
+            throw dbError({ kind: "internal" }, `${name}: expected ${width}-element float8 array`);
+        }
+        if (s[0] === 0.0) { out = t; }
+        else if (t[0] !== 0.0) {
+            const n = s[0] + t[0]; const dx = s[1] / s[0] - t[1] / t[0];
+            out[0] = n; out[1] = s[1] + t[1]; out[2] = s[2] + t[2] + s[0] * t[0] * dx * dx / n;
+            if (width === 6) {
+                const dy = s[3] / s[0] - t[3] / t[0];
+                out[3] = s[3] + t[3];
+                out[4] = s[4] + t[4] + s[0] * t[0] * dy * dy / n;
+                out[5] = s[5] + t[5] + s[0] * t[0] * dx * dy / n;
+            }
+        }
+    }
+    let text = "{";
+    for (const i of range(0, out.length)) {
+        if (i > 0) { text += ","; }
+        text += pgFloatText(out[i], false, floatDigits(cx.dialect));
+    }
+    return { kind: "text", v: `${text}}` };
+}
+/** string_agg of bytea: the values with each one's delimiter before it, after the first. */
+function blobCollection(acc: Acc): Value {
+    if (acc.count === 0) { return { kind: "null" }; }
+    let out = utf8("");
+    for (const i of range(0, acc.items.length)) {
+        if (i > 0 && i < acc.keys.length) {
+            const key = acc.keys[i];
+            if (key.kind === "blob") {
+                const d = key.v;
+                out = out + d;
+            } else if (key.kind === "text") {
+                const t = key.v;
+                out = out + utf8(t);
+            }
+        }
+        const item = acc.items[i];
+        if (item.kind === "blob") { const d = item.v; out = out + d; }
+    }
+    return { kind: "blob", v: out };
+}
+function residentCollection(name: string, acc: Acc, cx: Cx): Value throws DbError {
+    let separator: Value = { kind: "null" }; if (acc.keys.length > 0) { separator = acc.keys[0]; }
+    let writer = collectionWriter(name, separator, cx, I64_MAX, 4294967300);
+    for (const i of range(0, acc.items.length)) {
+        // string_agg puts each row's own delimiter before its value (the first row's goes unused), as its bytea form
+        // does (blobCollection); the first row's delimiter went before every value.
+        if (name === "string_agg" && i > 0 && i < acc.keys.length) {
+            const own = acc.keys[i]; writer.sep = own.isNull() ? "" : str(own, cx);
+        }
+        collectionPush(writer, acc.items[i]);
+    }
+    return collectionFinish(writer, 4294967300);
+}
+/** Keys retain the existing SQL string conversion; JSON quoting remains in the SDK owner.
+ * All intermediate credits precede their allocation, while the exact output cap is separate. */
+function collectionPairPush(writer: mut CollectionWriter, pair: AggregatePair): bool throws DbError {
+    collectionReady(writer);
+    const keyCredit = aggregateRenderCredit(pair.key, false, writer.inputAllowance);
+    const valueCredit = aggregateRenderCredit(pair.value, true, writer.inputAllowance - keyCredit);
+    const key = str(pair.key, writer.cx);
+    aggregateRenderCredit({ kind: "text", v: key }, true, writer.inputAllowance - keyCredit - valueCredit);
+    const renderedKey = JsonText.quote(key);
+    let renderedValue = JsonText.stringify(toJson(pair.value, writer.cx));
+    if (writer.cx.dialect.name === "oracle") { renderedValue = compactJson(renderedValue); }
+    // PostgreSQL's json_object_agg spells { "k" : v, ... }.
+    const spaced = writer.name === "json_object_agg" && writer.cx.dialect.name !== "oracle";
+    let prefix = "{";
+    let colon = ":";
+    if (spaced) { prefix = "{ "; colon = " : "; }
+    if (writer.seen > 0) { prefix = ","; if (spaced) { prefix = ", "; } }
+    collectionAppendParts(writer, [prefix, renderedKey, colon, renderedValue], spaced ? 2 : 1);
+    writer.seen += 1;
+    return true;
+}
+function residentObjectCollection(name: string, acc: Acc, cx: Cx): Value throws DbError {
+    let writer = collectionWriter(name, { kind: "null" }, cx, I64_MAX, 4294967300);
+    for (const at of range(0, acc.items.length)) {
+        if (acc.items[at].isNull() && name === "json_object_agg") {
+            if (cx.dialect.name === "oracle") {
+                throw dbError(
+                    { kind: "sqlstate", state: "GZ40595" }, "Name input to JSON generation function cannot be null."
+                );
+            }
+            throw dbError({ kind: "null_value" }, "null value not allowed for object key");
+        }
+        if (acc.items[at].isNull() && name !== "json_group_object") {
+            throw dbError({ kind: "query", cause: { kind: "invalid_parameter" } }, "field name must not be null");
+        }
+        let value: Value = { kind: "null" };
+        if (at < acc.keys.length) { value = acc.keys[at]; }
+        collectionPairPush(writer, {key: acc.items[at], value: value});
+    }
+    return collectionFinish(writer, 4294967300);
+}
+export type ModeFold = {
+    best: Value;
+    previous: Value;
+    bestRun: i64;
+    run: i64;
+    seen: i64;
+    descending: bool;
+    inputAllowance: i64;
+    outputAllowance: i64;
+};
+function beginAggregateMode(
+    direction: Value, inputAllowance: i64, outputAllowance: i64
+): ModeFold throws DbError {
+    if (direction.kind === "blob" || inputAllowance <= 0 || outputAllowance <= 0) {
+        throw dbError({ kind: "invalid" }, "invalid MODE direction or allowance");
+    }
+    return {
+        best: { kind: "null" },
+        previous: { kind: "null" },
+        bestRun: 0,
+        run: 0,
+        seen: 0,
+        descending: truth(direction) === 1,
+        inputAllowance: inputAllowance,
+        outputAllowance: outputAllowance
+    };
+}
+function validModeFold(state: ModeFold): bool {
+    return state.seen >= 0
+        && state.run >= 0
+        && state.bestRun >= state.run
+        && state.bestRun <= state.seen
+        && state.inputAllowance > 0
+        && state.outputAllowance > 0
+        && (
+            state.seen === 0
+                && state.run === 0
+                && state.bestRun === 0
+                && state.best.isNull()
+                && state.previous.isNull()
+                || state.seen > 0
+                && state.run > 0
+                && !state.best.isNull()
+                && !state.previous.isNull()
+        );
+}
+function stepAggregateMode(state: mut ModeFold, value: Value): bool throws DbError {
+    if (!validModeFold(state) || state.seen === I64_MAX) {
+        throw dbError({ kind: "invalid" }, "invalid or exhausted MODE fold");
+    }
+    if (value.isNull()) {
+        throw dbError({ kind: "invalid" }, "MODE input must contain only retained non-NULL values");
+    }
+    if (valueWireSize(value, state.inputAllowance) === undefined) {
+        throw memoryError("aggregate pull input exceeds wire allowance");
+    }
+    let comparison: i64 = 1;
+    if (state.seen > 0) {
+        comparison = compareValues(value, state.previous);
+        if ((!state.descending && comparison < 0) || (state.descending && comparison > 0)) {
+            throw dbError({ kind: "invalid" }, "MODE input is outside declared sorted order");
+        }
+    }
+    if (state.seen > 0 && comparison === 0) { state.run += 1; } else { state.run = 1; }
+    if (state.run > state.bestRun) { state.bestRun = state.run; state.best = value; }
+    state.previous = value;
+    state.seen += 1;
+    return true;
+}
+function finishAggregateMode(state: ModeFold): Value throws DbError {
+    if (!validModeFold(state)) { throw dbError({ kind: "invalid" }, "invalid MODE fold"); }
+    return boundedAggregateValue(state.best, state.outputAllowance);
+}
+
+/** The shifted-prefix envelope of an integer sum: its total and its lowest and highest running totals, so that a
+ * merge keeps the overflow history. */
+type CompactPrefix = {total: Dec; lo: Dec; hi: Dec; exact: bool;};
+function emptyCompactPrefix(): CompactPrefix {
+    return {total: decOfInt(0), lo: decOfInt(0), hi: decOfInt(0), exact: true};
+}
+function compactPrefixMerge(a: CompactPrefix, b: CompactPrefix): CompactPrefix {
+    if (!a.exact || !b.exact) { let out = emptyCompactPrefix(); out.exact = false; return out; }
+    let scale = decScale(a.total);
+    if (decScale(b.total) > scale) { scale = decScale(b.total); }
+    if (decScale(a.lo) > scale) { scale = decScale(a.lo); }
+    if (decScale(a.hi) > scale) { scale = decScale(a.hi); }
+    if (decScale(b.lo) > scale) { scale = decScale(b.lo); }
+    if (decScale(b.hi) > scale) { scale = decScale(b.hi); }
+    const at = rescale(a.total, scale);
+    const bt = rescale(b.total, scale);
+    const bl = rescale(b.lo, scale);
+    const bh = rescale(b.hi, scale);
+    const al = rescale(a.lo, scale);
+    const ah = rescale(a.hi, scale);
+    if (
+        at === undefined
+            || bt === undefined
+            || bl === undefined
+            || bh === undefined
+            || al === undefined
+            || ah === undefined
+    ) {
+        let out = emptyCompactPrefix();
+        out.exact = false;
+        return out;
+    }
+    const total = decAdd(at, bt); const lo = decAdd(at, bl); const hi = decAdd(at, bh);
+    if (total === undefined || lo === undefined || hi === undefined) {
+        let out = emptyCompactPrefix();
+        out.exact = false;
+        return out;
+    }
+    // Any lost scale requires canonical replay; cancellation must not hide prior rounding.
+    if (decScale(total) < scale || decScale(lo) < scale || decScale(hi) < scale) {
+        let out = emptyCompactPrefix();
+        out.exact = false;
+        return out;
+    }
+    let low = al; let high = ah; if (decCompare(lo, low) < 0) { low = lo; } if (decCompare(hi, high) > 0) { high = hi; }
+    return {total: total, lo: low, hi: high, exact: true};
+}
+
+// SQLite windows retain approximate/overflow state after inverse steps; rebuilding a frame
+// loses both its result type and the overflow history. Ordinary aggregates keep their envelope.
+function compensatedSum(acc: mut Acc, x: f64): void {
+    const s = acc.fsum; const t = s + x;
+    if (abs(s) > abs(x)) { acc.sumError += (s - t) + x; }
+    else { acc.sumError += (x - t) + s; }
+    acc.fsum = t;
+}
+function compensatedInteger(acc: mut Acc, x: i64): void {
+    if (x <= -4503599627370496 || x >= 4503599627370496) {
+        const small = x % 16384;
+        compensatedSum(acc, f64(x - small)); compensatedSum(acc, f64(small));
+    } else { compensatedSum(acc, f64(x)); }
+}
+function approximateSum(acc: mut Acc): void {
+    if (acc.isum <= -4503599627370496 || acc.isum >= 4503599627370496) {
+        const small = acc.isum % 16384;
+        acc.fsum = f64(acc.isum - small); acc.sumError = f64(small);
+    } else { acc.fsum = f64(acc.isum); acc.sumError = 0.0; }
+    acc.ints = false;
+}
+/** One SQLite window addition; its numeric storage type controls sticky approximation. */
+export function stepWindowSum(acc: mut Acc, v: Value): void {
+    if (v.kind === "blob") { acc.inputError = "numeric aggregates do not support binary arguments"; return; }
+    const x = windowSumNumber(v); if (x.isNull()) { return; }
+    acc.count += 1;
+    if (x.kind === "int") {
+        const i = x.v;
+        if (!acc.ints) { compensatedInteger(acc, i); return; }
+        if ((i > 0 && acc.isum > I64_MAX - i) || (i < 0 && acc.isum < -I64_MAX - 1 - i)) {
+            acc.overflow = true; approximateSum(acc); compensatedInteger(acc, i);
+        } else { acc.isum += i; }
+    } else if (x.kind === "float") {
+        const f = x.v;
+        if (acc.ints) { approximateSum(acc); } else { acc.overflow = false; }
+        compensatedSum(acc, f);
+    }
+}
+/** Removal keeps SQLite's approximate and overflow flags, including when the count reaches zero. */
+export function inverseWindowSum(acc: mut Acc, v: Value): void {
+    if (v.kind === "blob") { acc.inputError = "numeric aggregates do not support binary arguments"; return; }
+    const x = windowSumNumber(v); if (x.isNull()) { return; }
+    acc.count -= 1;
+    if (x.kind === "int") {
+        const i = x.v;
+        // The removal wraps, as SQLite's does: tests/db/inverse.test.vok holds each answer to SQLite's own.
+        if (acc.ints) { acc.isum = signed(unsigned(acc.isum, 64).wrappingSub(unsigned(i, 64)), 64); }
+        else if (i === -I64_MAX - 1) {
+            compensatedInteger(acc, I64_MAX);
+            compensatedInteger(acc, 1);
+        }
+        else { compensatedInteger(acc, -i); }
+    } else if (x.kind === "float") { const f = x.v; compensatedSum(acc, -f); }
+}
+export function finishWindowSum(acc: Acc, name: string): Value throws DbError {
+    if (acc.inputError !== "") { throw dbError({ kind: "invalid" }, acc.inputError); }
+    if (acc.count === 0 && name !== "total") { return nul(); }
+    if (name === "sum" && acc.overflow) { throw dbError({ kind: "invalid" }, "integer overflow"); }
+    if (name === "sum" && acc.ints) { return int(acc.isum); }
+    let x = f64(acc.isum);
+    if (!acc.ints) { x = acc.fsum; if (acc.sumError === acc.sumError) { x += acc.sumError; } }
+    if (name === "avg") { x = x / f64(acc.count); }
+    if (x !== x) { return nul(); } return float(x);
+}
+/** Integer states retain their exact total and relative prefix envelope. A later piece's own
+ * overflow may disappear after an earlier negative prefix, so an overflow flag cannot merge. */
+function integerState(acc: Acc, at: i64): Dec {
+    if (acc.wide.length > 0) { return acc.wide[at]; }
+    if (at === 0) { return decOfInt(acc.isum); }
+    if (at === 1) { return decOfInt(acc.pmin); }
+    return decOfInt(acc.pmax);
+}
+function setIntegerState(acc: mut Acc, total: Dec, lo: Dec, hi: Dec): void {
+    acc.isum = decCoef(total);
+    acc.overflow = !narrow(lo) || !narrow(hi);
+    if (narrow(total) && narrow(lo) && narrow(hi)) { acc.pmin = decCoef(lo); acc.pmax = decCoef(hi); acc.wide = []; }
+    else { acc.wide = [total, lo, hi]; }
+}
+/** Folds a run of integers into sum or avg state `acc` from its WideSums: the state stepSum leaves after the run, one
+ * value at a time, but for the float sum, added as one. */
+export function foldIntegers(acc: mut Acc, w: WideSums): void {
+    if (w.count === 0) { return; }
+    let b = new Acc(); b.count = w.count; b.fsum = w.fsum;
+    setIntegerState(b, wideDec(w.th, w.tl), wideDec(w.lh, w.ll), wideDec(w.hh, w.hl));
+    mergeAcc(acc, b, 1);
+}
+function wideDec(h: i64, l: u64): Dec { return decOfWords([signed(l, 64), h], 0); }
+/** Append one integer. Scale-zero sums of at most i64-count i64 values fit DECIMAL(38). */
+export function stepInteger(acc: mut Acc, x: i64): void {
+    if (acc.wide.length === 0) {
+        const s = acc.isum;
+        if (!((x > 0 && s > I64_MAX - x) || (x < 0 && s < -I64_MAX - 1 - x))) {
+            acc.isum = s + x;
+            if (acc.isum < acc.pmin) { acc.pmin = acc.isum; }
+            if (acc.isum > acc.pmax) { acc.pmax = acc.isum; }
+            return;
+        }
+    }
+    const total = decAdd(integerState(acc, 0), decOfInt(x))!;
+    let lo = integerState(acc, 1); let hi = integerState(acc, 2);
+    if (decCompare(total, lo) < 0) { lo = total; }
+    if (decCompare(total, hi) > 0) { hi = total; }
+    setIntegerState(acc, total, lo, hi);
+}
+function mergeIntegers(a: mut Acc, b: Acc): void {
+    const left: CompactPrefix = {
+        total: integerState(a, 0), lo: integerState(a, 1), hi: integerState(a, 2), exact: true
+    };
+    const right: CompactPrefix = {
+        total: integerState(b, 0), lo: integerState(b, 1), hi: integerState(b, 2), exact: true
+    };
+    const merged = compactPrefixMerge(left, right);
+    assert(merged.exact);
+    setIntegerState(a, merged.total, merged.lo, merged.hi);
+}
+export type Aggregate = {
+    step: i64;
+    finish: (acc: Acc, args: Vec<Value>, cx: Cx) => Value throws DbError effects {fail, alloc};
+    nulls: bool;
+};
+
+/** One capability owner for bounded ordinary-kernel continuation. External DISTINCT/collect
+ * strategies own their variable state; validated histogram geometry has a bounded codec. */
+export type AggregateKernelChoice = {
+    kind: i64;
+    shape: string;
+    inputOrdered: bool;
+    retractable: bool;
+    checkpoint: bool;
+    variableCredit: bool;
+    scalarState: bool;
+    statisticalState: bool;
+};
+function aggregateKernelChoice(
+    name: string, star: bool, distinct: bool, arity: i64
+): Option<AggregateKernelChoice> {
+    if (distinct || arity < 0) { return undefined; }
+    const found = aggregate(name, star);
+    if (found === undefined) { return undefined; }
+    const kind = found.step;
+    if (star) {
+        if (kind !== 0 || arity !== 0) { return undefined; }
+    } else if (kind === 8) {
+        if (arity !== 2) { return undefined; }
+    } else if (kind === 9) {
+        if (arity < 2) { return undefined; }
+    } else if (arity !== 1) {
+        return undefined;
+    }
+    let shape = "";
+    if (kind === 0) {
+        shape = "counter";
+    } else if (kind === 1) {
+        shape = "numeric-fold";
+    } else if (kind === 2 || kind === 3 || kind === 6) {
+        shape = "representative";
+    } else if (kind === 5) {
+        shape = "boolean-counts";
+    } else if (kind === 7) {
+        shape = "bit-masks";
+    } else if (kind === 8) {
+        shape = "comoment";
+    } else if (kind === 9) {
+        shape = "qr-factor";
+    } else if (kind === 11) {
+        shape = "histogram";
+    } else {
+        return undefined;
+    }
+    // Even MIN/MAX ties can retain a typed first representative. Only these scalar kernels
+    // are order-independent; a lossless continuation does not authorize reordering/retraction.
+    return Option.some(
+        {
+            kind: kind,
+            shape: shape,
+            inputOrdered: kind !== 0
+                && kind !== 5
+                && kind !== 7,
+            retractable: false,
+            checkpoint: true,
+            variableCredit: kind === 11,
+            scalarState: kind === 0
+                || (kind === 1 && !varianceAggregate(name)),
+            statisticalState: kind === 8
+                || (kind === 1 && varianceAggregate(name))
+        }
+    );
+}
+export function aggregateKernelSupported(name: string, star: bool, distinct: bool, arity: i64): bool {
+    return aggregateKernelChoice(name, star, distinct, arity) !== undefined;
+}
+export type AggregateFinalizationChoice = {shape: string; inputOrdered: bool; populationBound: i64;};
+/** Registered external finalization semantics; upstream order/type/NULL/DISTINCT
+ * certification and finite-poll IO remain the executor's responsibility. */
+export function aggregateFinalizationChoice(
+    name: string, star: bool, distinct: bool, arity: i64
+): Option<AggregateFinalizationChoice> {
+    const found = aggregate(name, star); if (found === undefined || arity < 0) { return undefined; }
+    if (!star && arity === 1 && aggregateDistinctKeysSupported(name) && (distinct || found.step === 10)) {
+        return {shape: "distinct-keys", inputOrdered: true, populationBound: I64_MAX};
+    }
+    const kernel = aggregateKernelChoice(name, star, distinct, arity);
+    if (kernel !== undefined) {
+        return {shape: "kernel", inputOrdered: kernel.inputOrdered, populationBound: I64_MAX};
+    }
+    if (star || found.step !== 4) { return undefined; }
+    const collects = aggregatePullSupported(name)
+        && name !== "mode"
+        && ((stringCollection(name) && (arity === 1 || arity === 2)) || (!stringCollection(name) && arity === 1));
+    // A DISTINCT collection keeps each value once.
+    if (distinct) {
+        if (collects) {
+            return {shape: "collection", inputOrdered: true, populationBound: I64_MAX};
+        }
+        return undefined;
+    }
+    if (arity === 1 && rankAggregate(name)) {
+        return {shape: "rank-selection", inputOrdered: true, populationBound: F64_MAX_EXACT_INTEGER};
+    }
+    if (arity === 1 && name === "mode") {
+        return {shape: "mode", inputOrdered: true, populationBound: I64_MAX};
+    }
+    if (arity === 2 && aggregatePairSupported(name)) {
+        return {shape: "pair-collection", inputOrdered: true, populationBound: I64_MAX};
+    }
+    if (collects) {
+        return {shape: "collection", inputOrdered: true, populationBound: I64_MAX};
+    }
+    return undefined;
+}
+/** Conservative histogram decode/validation scratch credit, independent of wire buffers.
+ * The caller holds this shared-resource lease while the bounded point remains resident,
+ * including decode, canonical validation and encoding. Growing folds need the configured
+ * maximum state-wire allowance, not merely the last frame's length.
+ * This capability currently covers the native histogram kernel only, not other strategies. */
+export function aggregateKernelScratchBytes(
+    name: string, star: bool, arity: i64, wireAllowance: i64, leaseAllowance: i64
+): i64 throws DbError {
+    const choice = aggregateKernelChoice(name, star, false, arity);
+    if (choice === undefined || !choice.variableCredit) {
+        throw dbError({ kind: "invalid" }, "aggregate kernel scratch strategy is unsupported");
+    }
+    if (wireAllowance < 0 || leaseAllowance < 0) {
+        throw dbError({ kind: "invalid" }, "aggregate kernel scratch allowance must be nonnegative");
+    }
+    let sources = wireAllowance / 4; if (sources > METRIC_MAX_SOURCES) { sources = METRIC_MAX_SOURCES; }
+    let identities = wireAllowance; if (identities > METRIC_MAX_ID_BYTES) { identities = METRIC_MAX_ID_BYTES; }
+    let geometry = wireAllowance / 8;
+    if (geometry > METRIC_MAX_BUCKETS + METRIC_MAX_BUCKETS + 1) {
+        geometry = METRIC_MAX_BUCKETS + METRIC_MAX_BUCKETS + 1;
+    }
+    // Per-source credit covers decoded/sorted string slots, validation Map growth overlap
+    // and the canonical Value provenance vector. Identity credit covers text buffers,
+    // doubled tuple framing and hash input overlap; geometry includes spare vector capacity.
+    // All multiplicands are capped before arithmetic. This is logical admission credit,
+    // not an allocator/RSS measurement or a second budget manager.
+    const credit = metricNativeCredit({sources: sources, identities: identities, geometry: geometry});
+    if (credit > leaseAllowance) {
+        throw memoryError("aggregate kernel histogram scratch exceeds caller lease allowance");
+    }
+    return credit;
+}
+type MetricShape = {sources: i64; identities: i64; geometry: i64;};
+function metricNativeCredit(shape: MetricShape): i64 {
+    return 8192 + 1024 * shape.sources + 32 * shape.identities + 32 * shape.geometry;
+}
+function metricRenderCredit(sources: i64, geometry: i64, carrier: i64): i64 {
+    return 16384 + 256 * geometry + 512 * sources + 8 * carrier;
+}
+/** No validation maps/hash/string allocation precedes acquisition of a transition grant. */
+function metricRetainedShape(point: MetricHistogram): MetricShape throws DbError {
+    if (
+        point.bounds.length > METRIC_MAX_BUCKETS
+            || point.counts.length !== point.bounds.length + 1
+            || point.sources.length === 0
+            || point.sources.length > METRIC_MAX_SOURCES
+            || point.series.byteLength === 0
+            || point.series.byteLength > 4096
+            || point.unit.byteLength > 256
+    ) {
+        throw dbError({ kind: "invalid" }, "aggregate retained histogram shape exceeds native limits");
+    }
+    let identities = point.series.byteLength + point.unit.byteLength;
+    for (const source of point.sources) {
+        if (
+            source.byteLength === 0 || source.byteLength > 4096 || source.byteLength > METRIC_MAX_ID_BYTES - identities
+        ) {
+            throw dbError({ kind: "invalid" }, "aggregate retained histogram identities exceed native limits");
+        }
+        identities += source.byteLength;
+    }
+    return {sources: point.sources.length, identities: identities, geometry: point.bounds.length + point.counts.length};
+}
+/** Complete histogram overlap admission for the caller's sole shared query lease. It includes
+ * pooled/incoming/merged native points, validation/merge scratch, typed JSON decode, renderer
+ * shells and byte/text buffers, and simultaneous sealed-state/result wire buffers. Native
+ * growth is charged at full caps because a merged point can exceed the configured wire cap
+ * before canonical size rejection. It never changes fold order or owns a resource ledger. */
+export function aggregateKernelOverlapBytes(
+    name: string,
+    star: bool,
+    arity: i64,
+    stateWireAllowance: i64,
+    inputCarrierBytes: i64,
+    outputWireAllowance: i64,
+    leaseAllowance: i64
+): i64 throws DbError {
+    const choice = aggregateKernelChoice(name, star, false, arity);
+    if (choice === undefined || !choice.variableCredit) {
+        throw dbError({ kind: "invalid" }, "aggregate kernel overlap strategy is unsupported");
+    }
+    if (stateWireAllowance <= 0 || inputCarrierBytes < 0 || outputWireAllowance <= 0 || leaseAllowance < 0) {
+        throw dbError({ kind: "invalid" }, "aggregate kernel overlap allowance is invalid");
+    }
+    // Larger configured carriers/frames cannot increase admitted native geometry: decode
+    // rejects >1MiB before parsing, and native limits bound valid point/output geometry.
+    let carrier = inputCarrierBytes; if (carrier > METRIC_MAX_JSON) { carrier = METRIC_MAX_JSON; }
+    let stateWire = stateWireAllowance; if (stateWire > METRIC_MAX_JSON) { stateWire = METRIC_MAX_JSON; }
+    let outputWire = outputWireAllowance; if (outputWire > METRIC_MAX_JSON + 5) { outputWire = METRIC_MAX_JSON + 5; }
+    const decode = metricDecodeCredit(carrier, I64_MAX);
+    const point = aggregateKernelScratchBytes(name, star, arity, I64_MAX, I64_MAX);
+    // Even a tiny result allowance must credit the renderer's rejected output. Existing
+    // native limits bound a valid carrier below1MiB: <=6*65536 identity bytes, <=32*8193
+    // numeric entries, <=6*4096 source punctuation, plus2048 fixed-field bytes.
+    const geometry = METRIC_MAX_BUCKETS + METRIC_MAX_BUCKETS + 1;
+    const render = metricRenderCredit(METRIC_MAX_SOURCES, geometry, METRIC_MAX_JSON);
+    const credit = 3 * point + decode + render + 4 * stateWire + 4 * outputWire;
+    if (credit > leaseAllowance) {
+        throw memoryError("aggregate kernel overlap exceeds the shared lease allowance");
+    }
+    return credit;
+}
+function metricPointWire(shape: MetricShape, hasSum: bool): i64 {
+    let size = 46 + shape.identities + 4 * shape.sources + 8 * shape.geometry;
+    if (hasSum) { size += 8; }
+    return size;
+}
+function kernelHeaderSize(name: string, limit: i64): i64 throws DbError {
+    const format = blobSize(KERNEL_1_FORMAT.byteLength, limit);
+    if (format === undefined) { throw memoryError("aggregate kernel header exceeds caller allowance"); }
+    const label = blobSize(name.byteLength, limit - format);
+    if (label === undefined || limit - format - label < 22) {
+        throw memoryError("aggregate kernel header exceeds caller allowance");
+    }
+    return format + label + 22;
+}
+function kernelHistogramSize(point: MetricHistogram, limit: i64): i64 throws DbError {
+    const shape = metricRetainedShape(point); const size = metricPointWire(shape, point.sum !== undefined);
+    if (size > limit) { throw memoryError("aggregate kernel histogram exceeds caller allowance"); }
+    // Geometry and scalar sizes are checked before the canonical validator's maps/hash scratch.
+    validateMetricHistogram(point); return size;
+}
+function kernelMatrixWidth(kind: i64, arity: i64, limit: i64): i64 throws DbError {
+    if (kind !== 8 && kind !== 9) { return 0; }
+    if (arity <= 0 || limit <= 3 || arity > (limit - 4) / 8 / arity || arity + arity * arity > (limit - 4) / 8) {
+        throw memoryError("aggregate kernel matrix exceeds caller allowance");
+    }
+    const width = arity + arity * arity;
+    if (width > 4294967295) {
+        throw dbError({ kind: "invalid" }, "aggregate kernel matrix exceeds canonical count width");
+    }
+    return width;
+}
+/** Preflight a co/QR factor before calling its allocating ordinary step; caller owns the lease. */
+export function aggregateKernelMatrixBytes(name: string, star: bool, arity: i64, limit: i64): i64 throws DbError {
+    if (!aggregateKernelSupported(name, star, false, arity)) {
+        throw dbError({ kind: "invalid" }, "aggregate kernel definition is unsupported");
+    }
+    const width = kernelMatrixWidth(aggregate(name, star)!.step, arity, I64_MAX);
+    const bytes = 8 * width;
+    if (bytes > limit) { throw memoryError("aggregate kernel matrix exceeds caller allowance"); }
+    return bytes;
+}
+/** Exact canonical wire credit; it is not an allocator/RSS bound or a separate resource manager. */
+export function aggregateKernelSize(name: string, star: bool, arity: i64, acc: Acc, limit: i64): i64 throws DbError {
+    if (!aggregateKernelSupported(name, star, false, arity)) {
+        throw dbError({ kind: "invalid" }, "aggregate requires an external variable-state strategy");
+    }
+    if (acc.inputError !== "") { throw dbError({ kind: "invalid" }, acc.inputError); }
+    if (acc.metricError !== undefined) { throw acc.metricError!; }
+    const kind = aggregate(name, star)!.step;
+    if (
+        acc.count < 0
+            || acc.items.length !== 0
+            || acc.keys.length !== 0
+            || acc.distinctKeys !== undefined
+            || (acc.metric !== undefined && kind !== 11)
+            || acc.sumError !== 0.0
+    ) {
+        throw dbError({ kind: "invalid" }, "aggregate kernel has incompatible retained/window state");
+    }
+    let size = kernelHeaderSize(name, limit);
+    let fixed: i64 = 0;
+    if (kind === 1) {
+        fixed = 53;
+    } else if (kind === 5) {
+        fixed = 8;
+    } else if (kind === 7) {
+        fixed = 16;
+    } else if (kind === 11) {
+        fixed = 1;
+    } else if (kind === 8 || kind === 9) {
+        fixed = 4;
+        if (kind === 9) { fixed += 1; }
+    }
+    if (fixed > limit - size) {
+        throw dbError({ kind: "invalid" }, "aggregate kernel fields exceed caller allowance");
+    }
+    size += fixed;
+    if (kind === 1) {
+        if (acc.wide.length !== 0 && acc.wide.length !== 3) {
+            throw dbError({ kind: "invalid" }, "aggregate kernel integer prefix shape is invalid");
+        }
+        const decimal = valueWireSize({ kind: "decimal", d: acc.dsum }, limit - size);
+        if (decimal === undefined) {
+            throw memoryError("aggregate kernel decimal exceeds caller allowance");
+        }
+        size += decimal;
+        for (const value of acc.wide) {
+            if (decScale(value) !== 0) {
+                throw dbError({ kind: "invalid" }, "aggregate kernel prefix is not an integer");
+            }
+            const bytes = valueWireSize({ kind: "decimal", d: value }, limit - size);
+            if (bytes === undefined) {
+                throw memoryError("aggregate kernel wide prefix exceeds caller allowance");
+            }
+            size += bytes;
+        }
+    } else if (kind === 2 || kind === 3 || kind === 6) {
+        const bytes = valueWireSize(acc.best, limit - size);
+        if (bytes === undefined) {
+            throw memoryError("aggregate kernel representative exceeds caller allowance");
+        }
+        size += bytes;
+    }
+    else if (kind === 5) {
+        if (acc.isum < 0 || acc.isum > acc.count) {
+            throw dbError({ kind: "invalid" }, "aggregate kernel boolean population is invalid");
+        }
+    }
+    else if (kind === 8 || kind === 9) {
+        const width = kernelMatrixWidth(kind, arity, I64_MAX);
+        if (acc.co.length !== width && (acc.count !== 0 || acc.co.length !== 0)) {
+            throw dbError({ kind: "invalid" }, "aggregate kernel matrix shape does not match its definition");
+        }
+        if (acc.co.length > (limit - size) / 8) {
+            throw memoryError("aggregate kernel matrix exceeds caller allowance");
+        }
+        size += 8 * acc.co.length;
+    } else if (kind === 11) {
+        if ((acc.metric !== undefined) !== (acc.count > 0)) {
+            throw dbError({ kind: "invalid" }, "aggregate kernel histogram population/state mismatch");
+        }
+        if (acc.metric !== undefined) { size += kernelHistogramSize(acc.metric!, limit - size); }
+    }
+    return size;
+}
+
+/** Why V cannot join the running vector total BEST (its dimensions differ, as pgvector says it), or "". */
+function differentDimensions(best: Value, v: Vec<f32>): string {
+    if (best.kind === "vector") {
+        const s = best.v;
+        if (s.length !== v.length) { return `different vector dimensions ${s.length} and ${v.length}`; }
+    }
+    return "";
+}
+/** The running vector total `best` (NULL before the first) plus v, of the same dimensions (differentDimensions). */
+function vectorAdd(best: Value, v: Vec<f32>): Value {
+    if (best.kind === "vector") {
+        const s = best.v;
+        if (s.length !== v.length) { return best; }
+        let out = s;
+        for (const i of range(0, v.length)) { out[i] = s[i] + v[i]; }
+        return { kind: "vector", v: out };
+    }
+    return { kind: "vector", v };
+}
+function stepSum(acc: mut Acc, a: Vec<Value>): void {
+    if (hasBlob(a)) { acc.inputError = "numeric aggregates do not support binary arguments"; return; }
+    // sum and avg of intervals keep their running total in acc.best (types.vok intervalAdd).
+    if (intervalValue(a[0])) { acc.count += 1; acc.best = intervalAdd(acc.best, a[0]); return; }
+    // and of vectors, element by element (pgvector).
+    const arg = a[0];
+    if (arg.kind === "vector") {
+        const v = arg.v;
+        // A sum of vectors of two dimensions is an error, as pgvector has it: the row was dropped in silence.
+        const differs = differentDimensions(acc.best, v);
+        if (differs !== "") { acc.inputError = differs; return; }
+        acc.count += 1; acc.best = vectorAdd(acc.best, v); return;
+    }
+    acc.count += 1;
+    const n = numeric(a[0]);
+    if (n !== undefined) {
+        match (n) {
+            Value.int(x) => {
+                stepInteger(acc, x);
+                acc.fsum += f64(x);
+            }
+            Value.decimal(d) => {
+                acc.decs = true; acc.fsum += decFloat(d);
+                if (!acc.dover) { acc.dsum = decSum(acc.dsum, d); }
+            }
+            Value.float(x) => { acc.ints = false; acc.fsum += x; }
+            Value.null() => {}
+            Value.text(x) => {}
+            Value.boolean(x) => {}
+            Value.vector(x) => {}
+            Value.blob(x) => {}
+            Value.temporal(tmv, tmu) => {}
+        }
+    }
+    // Welford's running variance, for stddev and variance.
+    const moments = stepVariance(acc.mean, acc.m2, asFloat(a[0]), acc.count);
+    acc.mean = moments.mean; acc.m2 = moments.m2;
+}
+function stepBest(acc: mut Acc, a: Vec<Value>, dir: i64): void {
+    acc.count += 1;
+    if (acc.best.isNull() || sqlCompare(a[0], acc.best) * dir > 0) { acc.best = a[0]; }
+}
+/** The most bytes a collection holds: PostgreSQL's limit of one value (MaxAllocSize). */
+const COLLECTION_BYTES: i64 = 1073741823;
+/** The error of a collection past COLLECTION_BYTES. */
+export function collectionFull(name: string): DbError {
+    return memoryError(`out of memory: ${name} holds more than 1 GB`);
+}
+function collectedBytes(v: Value): i64 {
+    if (v.kind === "text") {
+        const t = v.v;
+        return 16 + t.byteLength;
+    } else if (v.kind === "blob") {
+        const d = v.v;
+        return 16 + d.length;
+    } else if (v.kind === "vector") {
+        const x = v.v;
+        return 16 + 4 * x.length;
+    }
+    return 16;
+}
+/** A collection's step: `isum` counts the bytes it holds; past COLLECTION_BYTES it lets them go and keeps `overflow`,
+ * which its finish reports as out of memory (53200), at once, not when the process runs out. */
+function stepCollect(acc: mut Acc, a: Vec<Value>): void {
+    acc.count += 1;
+    if (acc.overflow) { return; }
+    acc.isum += collectedBytes(a[0]); if (a.length > 1) { acc.isum += collectedBytes(a[1]); }
+    if (acc.isum > COLLECTION_BYTES) { acc.overflow = true; acc.items = []; acc.keys = []; return; }
+    acc.items.push(a[0]);
+    if (a.length > 1) { acc.keys.push(a[1]); }
+}
+function stepBool(acc: mut Acc, a: Vec<Value>): void { acc.count += 1; if (truth(a[0]) === 1) { acc.isum += 1; } }
+function stepAny(acc: mut Acc, a: Vec<Value>): void { if (acc.count === 0) { acc.best = a[0]; } acc.count += 1; }
+// Step7 serves both operations: pmin holds AND, isum OR; no argument vector is retained.
+function stepBits(acc: mut Acc, a: Vec<Value>): void {
+    const value = unsigned(asInt(a[0]), 64);
+    if (acc.count === 0) { acc.pmin = signed(value, 64); acc.isum = acc.pmin; }
+    else {
+        acc.pmin = signed(unsigned(acc.pmin, 64) & value, 64);
+        acc.isum = signed(unsigned(acc.isum, 64) | value, 64);
+    }
+    acc.count += 1;
+}
+function stepDistinct(acc: mut Acc, a: Vec<Value>): void {
+    let keys = new Map<bytes, bool>();
+    const old = acc.distinctKeys;
+    if (old !== undefined) { keys = old; }
+    const key = encodeTuple([a[0]]); if (!keys.has(key)) { keys.set(key, true); acc.count += 1; }
+    acc.distinctKeys = keys;
+}
+/** The exact sum of decimal and integer arguments, past the decimal limits too; none when a float or an overflow made
+ * it inexact. */
+function exactSum(acc: Acc): Option<Dec> {
+    if (!acc.decs || !acc.ints || acc.dover || acc.overflow) { return undefined; }
+    return decSum(acc.dsum, decOfInt(acc.isum));
+}
+function countOne(count: i64): i64 { return count + 1; }
+/** Folds one row into `acc` by the aggregate's step kind. */
+export function step(acc: mut Acc, kind: i64, a: Vec<Value>): void {
+    // Typed retained states go through the budgeted identity-aware owner, never this batch kernel.
+    if ((kind === 1 || kind === 5 || kind === 7 || kind === 8 || kind === 9) && hasBlob(a)) {
+        acc.inputError = "numeric aggregates do not support binary arguments";
+        return;
+    }
+    if (kind === 0) {
+        acc.count = countOne(acc.count);
+    } else if (kind === 1) {
+        stepSum(acc, a);
+    } else if (kind === 2) {
+        stepBest(acc, a, 1);
+    } else if (kind === 3) {
+        stepBest(acc, a, -1);
+    }
+    else if (kind === 4) {
+        stepCollect(acc, a);
+    } else if (kind === 5) {
+        stepBool(acc, a);
+    } else if (kind === 6) {
+        stepAny(acc, a);
+    } else if (kind === 8) {
+        stepCo(acc, a);
+    } else if (kind === 9) {
+        stepOls(acc, a);
+    } else if (kind === 10) {
+        stepDistinct(acc, a);
+    } else if (kind === 11) {
+        stepMetricHistogram(acc, a);
+    } else {
+        stepBits(acc, a);
+    }
+}
+
+/** Folds `b` (a later part of the same group's rows) into `a`, both stepped by `kind`, so a
+ * group aggregated in parallel pieces equals one aggregated in order. */
+export function mergeAcc(a: mut Acc, b: Acc, kind: i64): void {
+    // Failed inputs can have zero count: propagate their error before empty-part shortcuts.
+    if (b.inputError !== "") { a.inputError = b.inputError; } if (a.inputError !== "") { return; }
+    if (b.count === 0) { return; }
+    if (a.count === 0) { a = b; return; }
+    if (kind === 11) {
+        a.count += b.count;
+        if (a.metricError !== undefined) { return; }
+        if (b.metricError !== undefined) { a.metricError = b.metricError; return; }
+        let merged: Option<MetricHistogram>;
+        try { merged = mergeMetricHistograms([a.metric!, b.metric!]); } catch (error) { a.metricError = error; return; }
+        a.metric = merged;
+        return;
+    }
+    if (kind === 10) {
+        let keys = a.distinctKeys!;
+        for (const key of b.distinctKeys!.keys()) { if (!keys.has(key)) { keys.set(key, true); a.count += 1; } }
+        a.distinctKeys = keys; return;
+    }
+    const n = a.count + b.count;
+    if (kind === 1 || kind === 5) {
+        const best = b.best;
+        if (best.kind === "vector") {
+            const differs = differentDimensions(a.best, best.v);
+            if (differs !== "") { a.inputError = differs; return; }
+            a.best = vectorAdd(a.best, best.v);
+        } else if (best.kind !== "null") { a.best = intervalAdd(a.best, b.best); }
+        const s = a.isum; const x = b.isum;
+        if (kind === 5) { a.isum = s + x; }
+        else { mergeIntegers(a, b); }
+        a.fsum += b.fsum;
+        a.ints = a.ints && b.ints;
+        a.decs = a.decs || b.decs; a.dover = a.dover || b.dover;
+        if (!a.dover) { a.dsum = decSum(a.dsum, b.dsum); }
+        // Chan et al.'s combination of two Welford states.
+        const moments = mergeVariance(a.mean, a.m2, a.count, b.mean, b.m2, b.count);
+        a.mean = moments.mean; a.m2 = moments.m2;
+    } else if (kind === 2 || kind === 3) {
+        let dir: i64 = 1; if (kind === 3) { dir = -1; }
+        if (a.best.isNull() || (!b.best.isNull() && sqlCompare(b.best, a.best) * dir > 0)) { a.best = b.best; }
+    } else if (kind === 7) {
+        a.pmin = signed(unsigned(a.pmin, 64) & unsigned(b.pmin, 64), 64);
+        a.isum = signed(unsigned(a.isum, 64) | unsigned(b.isum, 64), 64);
+    } else if (kind === 4) {
+        a.isum += b.isum; a.overflow = a.overflow || b.overflow || a.isum > COLLECTION_BYTES;
+        if (a.overflow) { a.items = []; a.keys = []; }
+        else { for (const v of b.items) { a.items.push(v); } for (const v of b.keys) { a.keys.push(v); } }
+    } else if (kind === 8) { mergeCo(a, b); } else if (kind === 9) { mergeOls(a, b); }
+    a.count = n;
+}
+
+/** The aggregate `name` (lowercase) given its argument count; none when unknown. */
+export function aggregate(name: string, star: bool): Option<Aggregate> {
+    const found = lookupAggregate(name, star);
+    if (found === undefined) { return found; }
+    let out = found;
+    const finish = out.finish;
+    const collects = out.step === 4;
+    out.finish = (acc, a, cx) => {
+        if (acc.inputError !== "") { throw dbError({ kind: "invalid" }, acc.inputError); }
+        if (collects && acc.overflow) { throw collectionFull(name); }
+        if (name === "string_agg" && hasBlob(acc.items)) { return blobCollection(acc); }
+        if (hasBlob(a)) {
+            throw dbError({ kind: "invalid" }, `${name} does not support binary direct arguments`);
+        }
+        if ((hasBlob(acc.items) || hasBlob(acc.keys)) && name !== "mode" && name !== "percentile_disc") {
+            throw dbError({ kind: "invalid" }, `${name} does not support binary collected arguments`);
+        }
+        return finish(acc, a, cx);
+    }; return out;
+}
+function lookupAggregate(name: string, star: bool): Option<Aggregate> {
+    // aggnames.vok owns which names are aggregates: a state here for a name it lacks is never reached.
+    if (!isAggregate(name)) { return undefined; }
+    if (name.startsWith("pgml.")) {
+        if (!isPgmlAggregate(name)) { return undefined; }
+        const f = name.byteSlice(5, name.byteLength);
+        return { step: 4, finish: (acc): Value throws DbError => {
+            return pgmlAggregate(f, acc.items);
+        }, nulls: false };
+    }
+    if (name === "metric_histogram_merge") {
+        return {step: 11, finish: finishMetricHistograms, nulls: false};
+    }
+    if (name === "count" || name === "count_big") {
+        return { step: 0, finish: (acc) => {
+            return int(acc.count);
+        }, nulls: star };
+    }
+    if (name === "approx_count_distinct") {
+        return { step: 10, finish: (acc) => {
+            return int(acc.count);
+        }, nulls: false };
+    }
+    if (name === "sum" || name === "total" || name === EXACT_SUM) {
+        const total = name === "total";
+        return Option.some({ step: 1, finish: (acc, a, cx) => {
+            if (acc.count === 0) { if (total) { return float(0.0); } return nul(); }
+            if (acc.best.kind === "vector") { return ok(acc.best); }
+            if (!acc.best.isNull()) { return intervalResult(acc.best); }
+            if (total) { return float(acc.fsum); }
+            const d = exactSum(acc);
+            if (d !== undefined) {
+                // PostgreSQL checks the total once, at the end.
+                if (name === "sum" && !decWithin(d)) { throw numericFormatOverflow(); }
+                return ok({ kind: "decimal", d });
+            }
+            if (acc.decs) { return float(acc.fsum); }
+            // Past an i64, PostgreSQL's and MySQL's sum of integers is the exact NUMERIC: the 128-bit total (integerState).
+            if (acc.ints) {
+                if (acc.overflow) {
+                    if (cx.dialect.name === "sqlite") {
+                        throw dbError({ kind: "invalid" }, "integer overflow");
+                    }
+                    if (cx.dialect.name === "postgres" || cx.dialect.name === "mysql") {
+                        return ok({ kind: "decimal", d: integerState(acc, 0) });
+                    }
+                    return float(acc.fsum);
+                }
+                return int(acc.isum);
+            }
+            return float(acc.fsum);
+        }, nulls: false });
+    }
+    if (name === "avg") {
+        return { step: 1, finish: (acc, a, cx) => {
+            if (acc.count === 0) { return nul(); }
+            const best = acc.best;
+            if (best.kind === "vector") {
+                const v = best.v;
+                let out: Vec<f32> = [];
+                for (const x of v) { out.push(f64(x) / f64(acc.count)); }
+                return ok({ kind: "vector", v: out });
+            }
+            if (!acc.best.isNull()) { return intervalResult(intervalAverage(acc.best, acc.count)); }
+            // SQL Server averages integers as integers.
+            if (acc.decs) {
+                const d = exactSum(acc);
+                if (d !== undefined) {
+                    // A quotient that fails leaves the float average below.
+                    const exact = decArith("/", d, decOfInt(acc.count), cx.dialect).maybe();
+                    if (exact !== undefined) { return ok(exact!); }
+                }
+                return float(acc.fsum / f64(acc.count));
+            }
+            if (cx.dialect.name === "mssql" && acc.ints) {
+                if (!acc.overflow) { return int(acc.isum / acc.count); }
+                // Past an i64 the total is the exact one (integerState): its truncated quotient fits, as every average does.
+                const q = decDivTrunc(integerState(acc, 0), decOfInt(acc.count));
+                if (q !== undefined && q.kind === "narrow") { return int(q.c); }
+            }
+            if (acc.ints && !acc.overflow) { return float(f64(acc.isum) / f64(acc.count)); }
+            // Past an i64 the exact total divides, not the float sum, whose rounding depends on the order of the rows.
+            if (acc.ints) { return float(decFloat(integerState(acc, 0)) / f64(acc.count)); }
+            return float(acc.fsum / f64(acc.count));
+        }, nulls: false };
+    }
+    if (name === "min" || name === "max") {
+        let dir: i64 = 1; if (name === "min") { dir = -1; }
+        return { step: 2 + (
+            1 - dir
+        ) / 2, finish: (acc) => {
+            return ok(acc.best);
+        }, nulls: false };
+    }
+    if (name === "any_value" || name === "arbitrary" || name === "\u0001first_value") {
+        return { step: 6, finish: (acc) => {
+            return ok(acc.best);
+        }, nulls: false };
+    }
+    if (varianceAggregate(name)) {
+        const pop = name.endsWith("_pop") || name === "stdevp" || name === "varp";
+        const root = name.startsWith("std");
+        return { step: 1, finish: (acc) => {
+            let n = acc.count;
+            if (!pop) { n -= 1; }
+            if (n <= 0) { return nul(); }
+            const v = acc.m2 / f64(n);
+            if (root) { return float(sqrt(v)); }
+            return float(v);
+        }, nulls: false };
+    }
+    if (stringCollection(name)) {
+        return { step: 4, finish: (acc, a, cx) => {
+            if (acc.count === 0) { return nul(); } return residentCollection(name, acc, cx);
+        }, nulls: false };
+    }
+    if (name === "array_agg" || name === "json_group_array" || name === "json_agg" || name === "jsonb_agg") {
+        return { step: 4, finish: (acc, a, cx) => {
+            if (acc.count === 0 && name !== "json_group_array") { return nul(); }
+            return residentCollection(name, acc, cx);
+        }, nulls: true };
+    }
+    if (aggregatePairSupported(name)) {
+        return { step: 4, finish: (acc, a, cx) => {
+            return residentObjectCollection(name, acc, cx);
+        }, nulls: true };
+    }
+    if (name === "bool_and" || name === "every" || name === "bool_or") {
+        const all = name !== "bool_or";
+        return { step: 5, finish: (acc) => {
+            return finishBooleanCounts(acc.count, acc.isum, all);
+        }, nulls: false };
+    }
+    if (name === "bit_and" || name === "bit_or") {
+        return { step: 7, finish: (acc) => {
+            let value = acc.pmin; if (name === "bit_or") { value = acc.isum; } return finishBitMask(acc.count, value);
+        }, nulls: false };
+    }
+    if (name === "bit_xor") {
+        return { step: 4, finish: (acc) => {
+            if (acc.items.length === 0) { return nul(); }
+            let value: i64 = 0; for (const v of acc.items) { value = value ^ asInt(v); } return int(value);
+        }, nulls: false };
+    }
+    if (rankAggregate(name) || name === "mode") {
+        return Option.some({ step: 4, finish: (acc, a, cx) => {
+            if (name === "mode") {
+                if (acc.items.length === 0) { return nul(); }
+                let xs = acc.items;
+                const descending = a.length > 0 && truth(a[0]) === 1;
+                xs.sort((left, right) => {
+                    const c = compareValues(left, right);
+                    if (descending) { return c > 0; }
+                    return c < 0;
+                });
+                let state = beginAggregateMode({ kind: "boolean", v: descending }, I64_MAX, I64_MAX);
+                for (const value of xs) { stepAggregateMode(state, value); }
+                return finishAggregateMode(state);
+            }
+            // An array of fractions gives the array of their percentiles.
+            if (name !== "median" && a.length > 0 && a[0].kind === "text" && a[0].show().trim().startsWith("{")) {
+                let got: Vec<Value> = [];
+                for (const p of arrayElements(a[0])) {
+                    let b = a;
+                    b[0] = p;
+                    got.push(percentileOf(name, acc.items, b));
+                }
+                return ok({ kind: "text", v: arrayLiteral(got, cx.dialect) });
+            }
+            return percentileOf(name, acc.items, a);
+        }, nulls: false });
+    }
+    if (linearModel(name)) {
+        return { step: 9, finish: (acc) => {
+            return finishOls(name, acc);
+        }, nulls: false };
+    }
+    if (comoment(name)) {
+        return { step: 8, finish: (acc) => {
+            return finishCo(name, acc);
+        }, nulls: false };
+    }
+    return undefined;
+}
+
+/** x op ANY (array) / x op ALL (array): args are x, the array, the operator and the quantifier. */
+export function fnQuantified(a: Vec<Value>, cx: Cx): Value throws DbError {
+    if (a[1].isNull()) { return nul(); }
+    const op = str(a[2], cx); const all = str(a[3], cx) === "all";
+    let unknown = false;
+    for (const e of arrayElements(a[1])) {
+        if (op === "@@") {
+            // tsvector @@ ANY (tsquery[]).
+            if (a[0].isNull() || e.isNull()) { unknown = true; continue; }
+            const m = tsMatch(str(a[0], cx), str(e, cx));
+            if (m && !all) { return ok({ kind: "boolean", v: true }); }
+            if (!m && all) { return ok({ kind: "boolean", v: false }); }
+            continue;
+        }
+        if (op === "~~" || op === "~~*" || op === "!~~" || op === "!~~*") {
+            if (a[0].isNull() || e.isNull()) { unknown = true; continue; }
+            const m = like(str(e, cx), str(a[0], cx), "\\", op.endsWith("*")) !== op.startsWith("!");
+            if (m && !all) { return ok({ kind: "boolean", v: true }); }
+            if (!m && all) { return ok({ kind: "boolean", v: false }); }
+            continue;
+        }
+        const c = sqlCompare(a[0], e);
+        if (c === -2) { unknown = true; continue; }
+        let hit = false;
+        if (op === "=") {
+            hit = c === 0;
+        } else if (op === "<>" || op === "!=") {
+            hit = c !== 0;
+        } else if (op === "<") {
+            hit = c < 0;
+        } else if (op === "<=") {
+            hit = c <= 0;
+        } else if (op === ">") {
+            hit = c > 0;
+        } else if (op === ">=") {
+            hit = c >= 0;
+        }
+        if (hit && !all) { return ok({ kind: "boolean", v: true }); }
+        if (!hit && all) { return ok({ kind: "boolean", v: false }); }
+    }
+    if (unknown) { return nul(); }
+    return ok({ kind: "boolean", v: all });
+}
+
+/** The aggregates of one co-moment state over their arguments z = (y, x1, ..., xk): their means
+ * and the matrix C of summed products of deviations, updated one row at a time (Welford's) and
+ * two states combined by Chan et al.'s formula, so a parallel or grouped pass equals one in order.
+ * Every SQL:2003 two-argument statistic (PostgreSQL's covar_*, corr, regr_*) reads it at k = 1.
+ * OLS uses the same accumulator owner with a square-root factor instead of cross-products. */
+function numericRow(values: Vec<Value>): Vec<f64> {
+    let row: Vec<f64>= [];
+    for (const value of values) { row.push(asFloat(value)); }
+    return row;
+}
+/** acc.co: d means, then the d x d matrix C, row-major. A row with any NULL argument is skipped. */
+function stepCo(acc: mut Acc, a: Vec<Value>): void {
+    const d = a.length;
+    for (const v of a) { if (v.isNull()) { return; } }
+    if (acc.co.length === 0) { acc.co = new Array(d + d * d).fill(0.0); }
+    acc.count += 1;
+    stepMomentMatrix(acc.co, numericRow(a), acc.count);
+}
+
+function mergeCo(a: mut Acc, b: Acc): void {
+    if (b.co.length === 0) { return; }
+    if (a.co.length === 0) { a.co = b.co; return; }
+    mergeMomentMatrix(a.co, a.count, b.co, b.count, false);
+}
+
+function finishCo(name: string, acc: Acc): Value throws DbError {
+    const n = acc.count;
+    if (name === "regr_count") { return int(n); }
+    if (n === 0) { return nul(); }
+    let d: i64 = 0; while (d + d * d < acc.co.length) { d += 1; }
+    if (d !== 2) { throw dbError({ kind: "invalid" }, `${name} takes two arguments`); }
+    // Arguments (Y, X), as PostgreSQL's.
+    const my = acc.co[0]; const mx = acc.co[1];
+    const syy = acc.co[2]; const syx = acc.co[3]; const sxx = acc.co[5];
+    if (name === "regr_avgx") { return float(mx); }
+    if (name === "regr_avgy") { return float(my); }
+    if (name === "regr_sxx") { return float(sxx); }
+    if (name === "regr_syy") { return float(syy); }
+    if (name === "regr_sxy") { return float(syx); }
+    if (name === "covar_pop") { return float(syx / f64(n)); }
+    if (name === "covar_samp") { if (n < 2) { return nul(); } return float(syx / f64(n - 1)); }
+    if (name === "corr") {
+        if (sxx === 0.0 || syy === 0.0) { return nul(); }
+        return float(boundedCorrelation(syx, sxx, syy));
+    }
+    if (sxx === 0.0) { return nul(); }
+    if (name === "regr_slope") { return float(syx / sxx); }
+    if (name === "regr_intercept") { return float(my - mx * (syx / sxx)); }
+    // regr_r2: 1 for a constant Y, as PostgreSQL's float8_regr_r2.
+    if (syy === 0.0) { return float(1.0); }
+    // Normalize before multiplying: finite moments may have an overflowing product.
+    const r = boundedCorrelation(syx, sxx, syy);
+    return float(r * r);
+}
+/** The co owner holds d means followed by a d-by-d augmented triangular design/RHS factor.
+ * Complete rows only; centering includes the intercept without storing observations. */
+function stepOls(acc: mut Acc, a: Vec<Value>): void {
+    for (const value of a) { if (value.isNull()) { return; } }
+    acc.count += 1;
+    const overflow = stepOlsFactor(acc.co, numericRow(a), acc.count);
+    acc.overflow = acc.overflow || overflow;
+}
+/** Stack two square-root factors and their centered-mean correction; no raw row replay. */
+function mergeOls(a: mut Acc, b: Acc): void {
+    mergeOlsFactor(a.co, a.count, b.co, b.count);
+    a.overflow = a.overflow || b.overflow;
+}
+/** An intercept-first JSON result. Inference is undefined at zero residual degrees of freedom. */
+function olsSummary(acc: Acc, fit: OlsFit): Value throws DbError {
+    let inference: OlsInference;
+    try { inference = olsInference(acc.co, acc.count, fit); } catch (m) { throw dbError({ kind: "invalid" }, m); }
+    const d = fit.coefficients.length;
+    const df = inference.degreesOfFreedom;
+    let beta: Vec<Json>= [];
+    for (const coefficient of fit.coefficients) { beta.push({ kind: "number", value: coefficient }); }
+    let values: Vec<Json>= [
+        { kind: "array", items: beta },
+        { kind: "number", value: inference.rss },
+        { kind: "null" },
+        { kind: "null" },
+        { kind: "null" }
+    ];
+    if (inference.sigma !== undefined) {
+        let covariance: Vec<Json>= []; let errors: Vec<Json>= [];
+        for (const source of inference.covariance) {
+            let row: Vec<Json>= [];
+            for (const value of source) { row.push({ kind: "number", value }); }
+            covariance.push({ kind: "array", items: row });
+        }
+        for (const value of inference.standardErrors) { errors.push({ kind: "number", value }); }
+        values[2] = { kind: "number", value: inference.sigma! };
+        values[3] = { kind: "array", items: covariance };
+        values[4] = { kind: "array", items: errors };
+    }
+    // Integer counters stay exact in JSON text even beyond f64's consecutive-integer range.
+    let out = utf8("{\"n\":"); JsonText.writeInteger(out, acc.count);
+    for (const byte of utf8(",\"rank\":")) { out.push(byte); } JsonText.writeInteger(out, d);
+    for (const byte of utf8(",\"df_residual\":")) { out.push(byte); } JsonText.writeInteger(out, df);
+    out.push(44u);
+    const rest = JsonText.stringify(
+        { kind: "object", keys: ["coefficients", "rss", "sigma", "covariance", "std_errors"], values }
+    );
+    for (const byte of utf8(rest.byteSlice(1, rest.byteLength))) { out.push(byte); }
+    return text(string(out));
+}
+function finishOls(name: string, acc: Acc): Value throws DbError {
+    let fitted: Option<OlsFit>;
+    try { fitted = fitOls(acc.co, acc.count, acc.overflow); } catch (m) { throw dbError({ kind: "invalid" }, m); }
+    if (fitted === undefined) { return nul(); }
+    const fit = fitted;
+    if (name === "ols_summary") { return olsSummary(acc, fit); }
+    let parts: Vec<string> = [];
+    for (const value of fit.coefficients) { parts.push(floatText(value, false)); }
+    return text(`{${parts.join(",")}}`);
+}
+/** Apply a summary's intercept-first coefficients to one new complete predictor row. */
+export function fnOlsPredict(a: Vec<Value>, cx: Cx): Value throws DbError {
+    if (anyNull(a)) { return nul(); }
+    const evaluate = olsPredictor(a[0], cx, a.length);
+    return evaluate.fn(a, cx);
+}
+/** Decode once for a scalar call or a broadcast model in one existing batch. */
+export function olsPredictor(modelValue: Value, cx: Cx, count: i64): Scalar throws DbError {
+    const model = parsedJson(modelValue, cx);
+    const encoded = model.field("coefficients").list(); const rank = model.field("rank");
+    if (encoded.length !== count || count < 2) {
+        throw dbError({ kind: "invalid" }, "ols_predict predictor count must match the model coefficients");
+    }
+    let declared = -1.0;
+    if (rank.kind === "number") { declared = rank.value; }
+    if (declared !== f64(encoded.length)) {
+        throw dbError({ kind: "invalid" }, "ols_predict requires a full-rank model matching its coefficient count");
+    }
+    let beta: Vec<f64> = [];
+    for (const item of encoded) {
+        let value = 0.0; let numericValue = false;
+        if (item.kind === "number") { const n = item.value; value = n; numericValue = true; }
+        if (!numericValue || !isFinite(value)) {
+            throw dbError({ kind: "invalid" }, "ols_predict model coefficients must be finite numbers");
+        }
+        beta.push(value);
+    }
+    const coefficientsCopy = beta;
+    const evaluate: Fn = (a) => {
+        if (anyNull(a)) { return nul(); }
+        if (a.length !== count) {
+            throw
+                dbError({ kind: "invalid" }, "ols_predict predictor count must match the model coefficients")
+            ;
+        }
+        let prediction: CompensatedSum = {total: coefficientsCopy[0], correction: 0.0};
+        for (const i of range(1, a.length)) {
+            let numericValue = false;
+            const arg = a[i];
+            if (arg.kind === "int") {
+                numericValue = true;
+            } else if (arg.kind === "float") {
+                numericValue = true;
+            } else if (arg.kind === "decimal") {
+                numericValue = true;
+            }
+            if (!numericValue) {
+                throw dbError({ kind: "invalid" }, "ols_predict predictors must be numeric values");
+            }
+            const x = asFloat(a[i]);
+            if (!isFinite(x)) {
+                throw dbError({ kind: "invalid" }, "ols_predict requires finite predictors");
+            }
+            const term = coefficientsCopy[i] * x;
+            if (!addCompensated(prediction, term)) {
+                throw
+                    dbError({ kind: "invalid" }, "ols_predict arithmetic exceeds finite floating-point range")
+                ;
+            }
+        }
+        const result = prediction.total + prediction.correction;
+        if (!isFinite(result)) {
+            throw dbError({ kind: "invalid" }, "ols_predict result exceeds finite floating-point range");
+        }
+        return float(result);
+    };
+    return {fn: evaluate, min: count, max: count, volatile: false, vector: -1};
+}

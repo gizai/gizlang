@@ -1,0 +1,669 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The volume: captures, collection, membership and backups.
+import {Dir} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Crypto from "vok/crypto";
+import {hexEncode} from "vok/text";
+import * as Codec from "@vok/storage/codec";
+import {Disk, closePages} from "@vok/storage/disk";
+import * as FS from "./fs.vok";
+import * as Raft from "./raft.vok";
+import * as Store from "@vok/storage/store";
+import * as Protocol from "./protocol.vok";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Snapshot from "./snapshot.vok";
+import * as Journal from "vok/journal";
+import {
+    Volume,
+    Client,
+    Maintenance,
+    Membership,
+    Preparation,
+    COLLECT,
+    MAX_VOLUME_SNAPSHOT_BYTES,
+    BACKUP_MIN_BYTES,
+    BACKUP_ID_BYTES,
+    BACKUP_RECORD_RESERVE,
+    SHA256_BYTES,
+    COLLECTION_IDLE_MS,
+    MAX_COLLECTION_SERIAL,
+    withinCut,
+    filesystemImage,
+    snapshot,
+    selectedBackends,
+    safeVoters,
+    gcAdmission,
+    ObservedPage,
+    CollectionRequest,
+    CollectionSession,
+    MIGRATION_PAGE,
+    decodeMaintenance,
+    backupBlobs
+} from "./volume.vok";
+
+function preparation(self: Volume): Preparation {
+    const capture = Lifecycle.captured(self.lifecycle);
+    let done = capture.phase > Lifecycle.CAPTURE_BUILDING;
+    if (capture.profile === Lifecycle.CAPTURE_GC) { done = capture.phase === Lifecycle.CAPTURE_SEALED; }
+    return { cut: self.applied, examined: capture.examined, total: capture.total, roots: capture.roots.length, done };
+}
+/** One common-cut capture step: at most count indexed roots examined, or count
+ * staged pins purged. The durable catalog/cursor survives leader replacement. */
+function Volume.prepareRoots(self: mut Volume, profile: i64, id: string, count: i64): Preparation throws string {
+    self.barrier();
+    if (count < 1 || count > Lifecycle.MAX_CAPTURE_PAGE) { throw "root capture page admission"; }
+    let matching = false;
+    if (self.lifecycle.capture !== undefined) {
+        const capture = Lifecycle.captured(self.lifecycle);
+        matching = capture.profile === profile && capture.id === id;
+        if (matching && capture.phase === Lifecycle.CAPTURE_SEALED && capture.finished !== self.applied) {
+            throw "completed capture cut changed; choose a new operation id";
+        }
+        if (!matching && Lifecycle.capturing(self.lifecycle)) {
+            throw "another common root capture is committed";
+        }
+    }
+    if (!matching) {
+        self.mutateLifecycle(
+            {
+                kind: "captureBegin",
+                profile,
+                id,
+                generation: self.lifecycle.generation,
+                base: self.applied,
+                term: self.raft.term,
+                total: Memory.load(self.rootIndex).count()
+            }
+        );
+    }
+    const capture = Lifecycle.captured(self.lifecycle);
+    if (capture.phase === Lifecycle.CAPTURE_BUILDING) {
+        const page = Lifecycle.frozenPage(self.lifecycle, Memory.load(self.rootIndex), capture.after, count);
+        self.mutateLifecycle(
+            {
+                kind: "capturePage",
+                after: capture.after,
+                examined: page.examined,
+                next: page.next,
+                done: page.done,
+                roots: page.roots
+            }
+        );
+        return preparation(self);
+    }
+    if (profile === Lifecycle.CAPTURE_GC && capture.phase === Lifecycle.CAPTURE_READY) {
+        if (Lifecycle.stagingCount(self.lifecycle) > 0) {
+            self.mutateLifecycle({ kind: "capturePurge", count });
+        } else {
+            self.mutateLifecycle({ kind: "captureFinish" });
+            self.replicate();
+        }
+    }
+    return preparation(self);
+}
+/** Captures one page of COUNT roots for the reclamation ID. */
+export function Volume.prepareGC(self: mut Volume, id: string, count: i64): Preparation throws string {
+    if (self.lifecycle.target.length > 0) { throw "topology transition pins reclamation"; }
+    return self.prepareRoots(Lifecycle.CAPTURE_GC, id, count);
+}
+/** Captures one page of COUNT roots for the backup ID. */
+export function Volume.prepareBackup(self: mut Volume, id: string, count: i64): Preparation throws string {
+    if (self.lifecycle.target.length > 0 || id.byteLength === 0 || id.byteLength > BACKUP_ID_BYTES) {
+        throw "backup preparation admission";
+    }
+    self.untiered();
+    return self.prepareRoots(Lifecycle.CAPTURE_BACKUP, id, count);
+}
+/** An error while files are in tier files (FS Inode.tier): a backup or a second node takes the extents, which are not
+ * their bytes then. Their holders are asked to write them to the extents (a recall), and the caller asks again. */
+function Volume.untiered(self: Volume): bool throws string {
+    const files = FS.tiered(self.fs, 64);
+    if (files.length === 0) { return true; }
+    for (const id of files) { self.noteRecall(id, ""); }
+    throw
+    `${FS.EAGAIN}: ${files.length} or more files are in tier files; their mounts write them to the extents now`
+    ;
+}
+/** Whole-operation convenience. Bounded maintenance calls prepareGC repeatedly
+ * instead, then collect with its opaque per-node native cursor. */
+export function Volume.beginGC(self: mut Volume): i64 throws string {
+    const id = `gc:${self.lifecycle.generation}`;
+    const first = self.prepareGC(id, Lifecycle.MAX_CAPTURE_PAGE);
+    if (!first.done) { self.completeCapture(Lifecycle.CAPTURE_GC, id); }
+    return self.lifecycle.cut;
+}
+/** Drives an admitted capture to done. The step bound comes from the committed
+ * capture, not from the managed MAX_ROOTS: a native range admits more roots. */
+function Volume.completeCapture(self: mut Volume, profile: i64, id: string): bool throws string {
+    const first = self.prepareRoots(profile, id, Lifecycle.MAX_CAPTURE_PAGE);
+    if (first.done) { return true; }
+    const capture = Lifecycle.captured(self.lifecycle);
+    let steps = (capture.total - capture.examined + Lifecycle.MAX_CAPTURE_PAGE - 1) / Lifecycle.MAX_CAPTURE_PAGE + 3;
+    if (profile === Lifecycle.CAPTURE_GC) {
+        steps += (Lifecycle.stagingCount(self.lifecycle) + Lifecycle.MAX_CAPTURE_PAGE - 1) / Lifecycle.MAX_CAPTURE_PAGE;
+    }
+    for (const step of range(0, steps)) {
+        const page = self.prepareRoots(profile, id, Lifecycle.MAX_CAPTURE_PAGE);
+        if (page.done) { return true; }
+    }
+    throw "capture preparation did not reach its captured bound";
+}
+function Volume.closeCollection(self: mut Volume): void {
+    if (self.collector !== undefined) {
+        const session = Memory.load(self.collector!);
+        Task.close(session.requests);
+        Task.cancel(session.worker);
+        Task.ended(session.worker);
+        self.collector = undefined;
+    }
+}
+export function Volume.expireCollection(self: mut Volume): void {
+    if (self.collector !== undefined) {
+        const session = Memory.load(self.collector!);
+        if (
+            Task.now() - session.last >= COLLECTION_IDLE_MS
+                || session.term !== self.raft.term
+                || session.cut !== self.lifecycle.cut
+                || session.generation !== self.lifecycle.generation
+        ) {
+            self.closeCollection();
+        }
+    }
+}
+function collectionToken(
+    key: bytes, tenant: string, node: i64, term: i64, cut: i64, generation: i64, nonce: string, serial: i64
+): string {
+    let bytesOut = b"GIZ-COLLECTION-CURSOR-1\u0000";
+    Codec.writeText(bytesOut, tenant);
+    Codec.writeInt(bytesOut, node);
+    Codec.writeInt(bytesOut, term);
+    Codec.writeInt(bytesOut, cut);
+    Codec.writeInt(bytesOut, generation);
+    Codec.writeText(bytesOut, nonce);
+    Codec.writeInt(bytesOut, serial);
+    return hexEncode(Crypto.hmacSha256(key, bytesOut));
+}
+/** This task owns only traversal. Observed filenames never grant deletion
+ * authority; it returns pages to the existing Volume authority for checking. */
+function collectWorker(
+    local: Store.Local,
+    key: bytes,
+    tenant: string,
+    node: i64,
+    term: i64,
+    cut: i64,
+    generation: i64,
+    requests: Task.Channel<CollectionRequest>
+): i64 {
+    let opened: Store.InventoryCursor | undefined = undefined;
+    let openFault: Option<string> = undefined;
+    try { opened = local.beginInventory(tenant); } catch (e) { openFault = e; }
+    if (openFault !== undefined) {
+        const request2 = Task.receive(requests);
+        if (request2 !== undefined) { request2.reply.fail(openFault); }
+        Task.close(requests);
+        return 1;
+    }
+    let cursor = opened!;
+    cursor.fresh = generation;
+    let token = "";
+    let ended = false;
+    const nonce = `${sys.entropy()}.${sys.entropy()}`;
+    let serial: i64 = 0;
+    while (true) {
+        const incoming = Task.within(COLLECTION_IDLE_MS, () => { return Task.receive(requests); }).valueOr(undefined);
+        if (incoming === undefined) { break; }
+        const request = incoming;
+        if (ended || request.after !== token) {
+            request.reply.fail("collection cursor out of order; restart after expiry");
+            continue;
+        }
+        if (serial === MAX_COLLECTION_SERIAL) {
+            request.reply.fail("collection cursor serial exhausted");
+            break;
+        }
+        serial += 1;
+        let page: Option<Store.InventoryPage> = undefined;
+        let readFault: Option<string> = undefined;
+        try { page = cursor.read(request.count); } catch (e) { readFault = e; }
+        if (readFault !== undefined) { request.reply.fail(readFault); break; }
+        const got = page!;
+        token = "";
+        ended = got.done;
+        if (!ended) { token = collectionToken(key, tenant, node, term, cut, generation, nonce, serial); }
+        const next = token;
+        request.reply.answer((): ObservedPage => { return { blobs: got.blobs, examined: got.examined, next }; });
+    } cursor.dispose(); Task.close(requests); return 0;
+}
+/** One bounded physical read per new page. Current Volume fencing and roots
+ * authorize each removal, and only the last exact response may be replayed. */
+export function Volume.collectLocal(
+    self: mut Volume, term: i64, cut: i64, generation: i64, after: string, count: i64
+): Maintenance throws string {
+    self.expireCollection();
+    if (!gcAdmission()) {
+        self.closeCollection();
+        throw "GC requires explicit exclusive catalog or registered external-root admission";
+    }
+    if (
+        term !== self.raft.term
+            || self.lifecycle.cut < 1
+            || self.lifecycle.cut !== cut
+            || generation !== self.lifecycle.generation
+            || count < 1
+            || count > Store.MAX_INVENTORY_PAGE
+            || after.byteLength > 64
+    ) {
+        self.closeCollection();
+        throw "stale immutable collection fence";
+    }
+    if (self.collector === undefined) {
+        if (after.byteLength > 0) { throw "collection cursor expired; restart at empty token"; }
+        const requests = Task.channel<CollectionRequest>(1);
+        const local = self.transport().local;
+        const key = self.transport().local.key;
+        const tenant = self.fs.policy.tenant;
+        const node = self.raft.id;
+        const reclamation = self.lifecycle.cut;
+        const worker = Task.spawn(() => {
+            return collectWorker(local, key, tenant, node, term, reclamation, generation, requests);
+        });
+        self.collector = Memory.create(
+            (
+                {
+                    requests,
+                    worker,
+                    term,
+                    cut: self.lifecycle.cut,
+                    generation,
+                    last: Task.now(),
+                    request: "",
+                    count: 0,
+                    reply: { cut, checked: 0, changed: 0, next: "", workBytes: 0, unconfirmed: 0 },
+                    replied: false
+                }
+                satisfies CollectionSession
+            )
+        );
+    }
+    let session = Memory.load(self.collector!);
+    if (session.replied && session.request === after && session.count === count) {
+        session.last = Task.now();
+        self.collector = Memory.create(session);
+        return session.reply;
+    }
+    using reply = Task.reply<ObservedPage, string>();
+    if (!Task.send(session.requests, { after, count, reply })) {
+        self.closeCollection();
+        throw "collection cursor ended; restart at empty token";
+    }
+    let observed: Option<ObservedPage> = undefined;
+    try { observed = reply.wait(-1); } catch (error) { self.closeCollection(); throw error; }
+    if (observed === undefined) {
+        self.closeCollection();
+        throw "collection cursor failed; restart at empty token";
+    }
+    const page = observed;
+    if (
+        term !== self.raft.term
+            || self.lifecycle.cut < 1
+            || self.lifecycle.cut !== cut
+            || generation !== self.lifecycle.generation
+    ) {
+        self.closeCollection();
+        throw "collection fence changed before deletion";
+    }
+    if (!self.transport().local.holdPuts()) { self.closeCollection(); throw "collection cancelled"; }
+    let removed: i64 = 0; let removeFault: Option<string> = undefined;
+    try { removed = self.removeUnreferenced(page.blobs, generation); } catch (e) { removeFault = e; }
+    self.transport().local.releasePuts();
+    if (removeFault !== undefined) { self.closeCollection(); throw removeFault; }
+    session.request = after;
+    session.count = count;
+    session.reply = { cut, checked: page.examined, changed: removed, next: page.next, workBytes: 0, unconfirmed: 0 };
+    session.replied = true;
+    session.last = Task.now();
+    self.collector = Memory.create(session);
+    return session.reply;
+}
+/** Reclaims on NODE one page of COUNT roots after AFTER that the reclamation cut no longer retains. Writes go on after
+ * the cut (STORAGE-F06-02): the fence is the term, the cut and its generation, and each removal checks the roots, pins
+ * and fresh writes the node holds then (removeUnreferenced). */
+export function Volume.collect(self: mut Volume, node: i64, after: string, count: i64): Maintenance throws string {
+    self.barrier();
+    if (self.lifecycle.cut < 1) { throw "collection requires a committed reclamation cut"; }
+    const term = self.raft.term;
+    const cut = self.lifecycle.cut;
+    const generation = self.lifecycle.generation;
+    if (node === self.raft.id) { return self.collectLocal(term, cut, generation, after, count); }
+    let out = b"";
+    Codec.writeInt(out, term);
+    Codec.writeInt(out, cut);
+    Codec.writeInt(out, generation);
+    Codec.writeText(out, after);
+    Codec.writeInt(out, count);
+    for (const p of self.lifecycle.endpoints) {
+        if (p.id === node && self.lifecycle.active.includes(node)) {
+            // The barrier needs a majority: a follower outside it may not know the cut yet. A round of appends tells it, and
+            // the call goes again (the cluster suite saw "stale immutable collection fence" on such a follower).
+            let last = "";
+            for (const attempt of range(0, 8)) {
+                try {
+                    const body = self.byteCall(p, COLLECT, out);
+                    return decodeMaintenance(body);
+                } catch (error) {
+                    last = error;
+                }
+                if (last !== "stale immutable collection fence" || self.lifecycle.cut !== cut) { break; }
+                self.replicate();
+            }
+            throw last;
+        }
+    } throw "collection target is not active";
+}
+/** Moves the range one step toward the nodes TARGET at ENDPOINTS, copying up to COUNT roots. */
+export function Volume.membership(
+    self: mut Volume, endpoints: Vec<Protocol.Endpoint>, target: Vec<i64>, count: i64
+): Membership throws string {
+    Protocol.endpoints(Lifecycle.describe(endpoints));
+    self.barrier();
+    if (count < 1 || count > MIGRATION_PAGE) { throw "topology migration page admission"; }
+    if (target.length > 1) { self.untiered(); }
+    if (self.lifecycle.target.length === 0) {
+        if (self.lifecycle.active.sameItems(target) && self.raft.voters.sameItems(target)) {
+            return { cut: self.applied, migrated: 0, total: 0, done: true };
+        }
+        safeVoters(endpoints, target, self.raft.voters, self.fs.policy.domains);
+        if (selectedBackends(endpoints, target).length < self.fs.policy.copies) {
+            throw "topology lacks minimum byte copies";
+        }
+        self.mutateLifecycle({ kind: "plan", endpoints, target, roots: [] });
+    }
+    else if (
+        !self.lifecycle.target.sameItems(target)
+            || Lifecycle.describe(endpoints) !== Lifecycle.describe(self.lifecycle.endpoints)
+    ) {
+        throw "different topology transition is already committed";
+    }
+    if (
+        self.lifecycle.migration.length === 0
+            && (
+                self.lifecycle.capture === undefined
+                    || Lifecycle.captured(self.lifecycle).profile !== Lifecycle.CAPTURE_MIGRATION
+                    || Lifecycle.captured(self.lifecycle).phase === Lifecycle.CAPTURE_BUILDING
+            )
+    ) {
+        const captureId = `migration:${self.lifecycle.maxId}`;
+        const prepared = self.prepareRoots(Lifecycle.CAPTURE_MIGRATION, captureId, Lifecycle.MAX_CAPTURE_PAGE);
+        return { cut: self.applied, migrated: 0, total: prepared.total, done: false };
+    }
+    self.replicate();
+    self.replicate();
+    const start = self.lifecycle.migrated;
+    const total = Lifecycle.migrationCount(self.lifecycle);
+    let transferred: i64 = 0;
+    while (start + transferred < total && transferred < count) {
+        const blob = Lifecycle.migrationRoot(self.lifecycle, start + transferred);
+        self.moveRoot(blob, target);
+        transferred += 1;
+    }
+    if (transferred > 0) {
+        self.mutateLifecycle({ kind: "progress", start, count: transferred });
+        return { cut: self.applied, migrated: self.lifecycle.migrated, total, done: false };
+    }
+    if (!self.raft.voters.sameItems(target) && self.raft.joint.length === 0) {
+        const joint = self.raft.beginJoint(target);
+        self.replicate();
+        if (self.raft.commit < joint) {
+            throw "commit outcome unknown: joint topology requires both majorities";
+        }
+    }
+    if (self.raft.joint.length > 0) {
+        self.replicate();
+        const final = self.raft.finishJoint();
+        self.replicate();
+        if (self.raft.commit < final) {
+            throw "commit outcome unknown: final topology requires joint authority";
+        }
+    }
+    if (self.raft.role !== 2) {
+        throw "commit outcome unknown: removed leader awaits target leader finalization";
+    }
+    self.mutateLifecycle({ kind: "finish", target });
+    self.replicate();
+    return { cut: self.applied, migrated: 0, total: 0, done: true };
+}
+function diskBytes(
+    disk: Disk, path: string, count: i64, limit: i64
+): bytes throws string {
+    try {
+        const body = disk.readRange(path, 0, count, limit);
+        return body;
+    } catch {
+        throw "snapshot physical prefix read unconfirmed";
+    }
+}
+export function Volume.installSnapshot(self: mut Volume, transfer: Raft.Install): bytes throws string {
+    self.syncKept();
+    const previous = self.fs.pages;
+    let candidate = self;
+    try { candidate.restore(transfer.snapshot.data); } catch { throw "snapshot semantic closure validation failed"; }
+    if (!withinCut(candidate, transfer.snapshot.index, transfer.snapshot.term)) {
+        if (candidate.fs.pages !== undefined) { try { closePages(candidate.fs.pages!); } catch {} }
+        throw "semantic snapshot exceeds committed range cut";
+    }
+    let installed: Option<Raft.InstallReply> = undefined;
+    try { installed = self.raft.installed(transfer); } catch (error) {
+        if (candidate.fs.pages !== undefined) { try { closePages(candidate.fs.pages!); } catch {} }
+        throw error;
+    }
+    candidate.raft = self.raft;
+    self = candidate;
+    if (previous !== undefined) { try { closePages(previous); } catch {} }
+    self.compacted = 0;
+    self.retirePages();
+    self.admitted.store(self.lifecycle.endpoints);
+    self.applied = self.raft.base.index;
+    self.applyCommitted();
+    self.contact = Task.now();
+    return Raft.installReply(installed!);
+}
+/** The signed backup bundle of the current cut (version 3): the metadata image and the names of its blobs, which stay
+ * pinned (backup:ID) until Client.unpin. The bytes go apart (Client.backupTo), so a backup has no bound but the
+ * metadata. Kept small writes go to their blob files first, so every named blob is a file of a node. */
+export function Volume.backup(self: mut Volume, id: string, budget: i64): bytes throws string {
+    self.barrier();
+    if (
+        self.lifecycle.target.length > 0
+            || id.byteLength === 0
+            || id.byteLength > BACKUP_ID_BYTES
+            || budget<BACKUP_MIN_BYTES
+            || budget > MAX_VOLUME_SNAPSHOT_BYTES
+    ) {
+        throw "backup admission or topology transition";
+    }
+    self.completeCapture(Lifecycle.CAPTURE_BACKUP, id);
+    if (Lifecycle.captured(self.lifecycle).phase === Lifecycle.CAPTURE_READY) {
+        self.mutateLifecycle({ kind: "captureFinish" });
+    }
+    const capture = Lifecycle.captured(self.lifecycle);
+    const cut = self.applied;
+    const term = self.raft.termAt(cut);
+    self.syncKept();
+    const image = snapshot(self);
+    self.bindSnapshot(image);
+    const files = self.snapshotFiles(image);
+    let out = b"GIZ-BACKUP-3\u0000";
+    Codec.writeText(out, self.fs.policy.tenant);
+    Codec.writeInt(out, cut);
+    Codec.writeInt(out, term);
+    Codec.writeBlob(out, image);
+    Codec.writeInt(out, files.length);
+    for (const file of files) {
+        if (file.size > budget - out.length - BACKUP_RECORD_RESERVE) {
+            throw "backup page closure exceeds bundle budget; pins retained";
+        }
+        const bytesRead = diskBytes(
+            self.raft.disk, file.path, file.size, budget - out.length - BACKUP_RECORD_RESERVE
+        );
+        Codec.writeBlob(out, bytesRead);
+    }
+    Codec.writeInt(out, capture.roots.length);
+    let cursor = capture.roots.cursor();
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        if (budget - out.length<BACKUP_RECORD_RESERVE) {
+            throw "backup bundle admission exceeded; pins retained";
+        }
+        Store.writeIdentity(out, row);
+    }
+    Codec.seal(out);
+    out += Crypto.hmacSha256(self.transport().local.key, out);
+    if (out.length > budget) { throw "backup bundle admission exceeded; pins retained"; }
+    return out;
+}
+/** Restores a backup bundle into this empty range. Version 3 (Volume.backup) names its blobs, and the restore reads
+ * each one from this node's blob folder (copied there from the backup: Client.backupTo), one at a time, and checks
+ * its identity. Version 2 holds the bytes of its blobs. */
+export function Volume.importBackup(self: mut Volume, data: bytes, sourceKey: bytes): bool throws string {
+    if (
+        sourceKey.length<SHA256_BYTES
+            || Crypto.equal(sourceKey, self.transport().local.key)
+            || data.length < 64
+            || data.length > MAX_VOLUME_SNAPSHOT_BYTES
+    ) {
+        throw "restore requires distinct new range credentials and bounded bundle";
+    }
+    const signed = data.slice(0, data.length - SHA256_BYTES);
+    if (!Crypto.equal(Crypto.hmacSha256(sourceKey, signed), data.slice(data.length - SHA256_BYTES, data.length))) {
+        throw "backup manifest authentication mismatch";
+    }
+    let body = b"";
+    const b = Codec.unseal(signed);
+    if (b !== undefined) { body = b; } else { throw "backup manifest checksum mismatch"; }
+    const magic = b"GIZ-BACKUP-3\u0000";
+    if (body.length < magic.length || body.slice(0, magic.length) !== magic) {
+        throw "invalid backup manifest version";
+    }
+    let r = Codec.reader(body);
+    r.at = magic.length;
+    const tenant = r.text();
+    const cut = r.int64();
+    const term = r.int64();
+    const image = r.blobWithin(self.raft.limits.snapshotBytes);
+    if (
+        tenant !== self.fs.policy.tenant
+            || cut < 0
+            || term < 0
+            || self.raft.term !== 0
+            || self.raft.commit !== 0
+            || self.raft.entries.length !== 0
+            || self.raft.base.index !== 0
+            || self.fs.ready
+    ) {
+        throw "restore refuses nonempty or different tenant history";
+    }
+    const files = r.count64(8);
+    if (files !== 0 && files !== 2) { throw "backup physical closure must be one page pair"; }
+    const nativeImage = FS.nativeImage(filesystemImage(image));
+    if ((files === 2) !== nativeImage) { throw "backup page closure differs from semantic root format"; }
+    if (files === 2) {
+        const values = r.blobWithin(MAX_VOLUME_SNAPSHOT_BYTES);
+        const indexes = r.blobWithin(MAX_VOLUME_SNAPSHOT_BYTES);
+        if (r.bad) { throw "backup page closure is truncated"; }
+        Snapshot.importPages(
+            self.raft.disk, Crypto.sha256(image), values, indexes, FS.nativePageBytes(filesystemImage(image))
+        );
+    }
+    const targetHistory = self.fs.history;
+    let candidate = self;
+    candidate.restoreImage(image);
+    if (!withinCut(candidate, cut, term)) { throw "backup semantic snapshot exceeds manifest cut"; }
+    candidate.fs = FS.branchState(candidate.fs, targetHistory, 0);
+    FS.advanceCut(candidate.fs, Journal.boundary(targetHistory, 1)).mapErr(code => string(code));
+    const roots = candidate.roots(true);
+    let provided: Vec<Store.Identity> = [];
+    const count = r.count64(32);
+    if (count !== roots.length) { throw "backup retained-root closure mismatch"; }
+    for (const i of range(0, count)) {
+        const blob = r.identity();
+        if (!Lifecycle.rootsContain(roots, blob) || Lifecycle.rootsContain(provided, blob)) {
+            throw "backup immutable closure or digest mismatch";
+        }
+        provided.push(blob);
+    }
+    if (r.bad || !r.done()) { throw "invalid backup manifest body"; }
+    // New topology and credentials define a separate writable history. Preserve
+    // application state, retained versions and dedup results without old voters.
+    if (candidate.lifecycle.capture !== undefined) {
+        Lifecycle.apply(candidate.lifecycle, { kind: "captureDrop" }, cut, undefined);
+    }
+    candidate.lifecycle.endpoints = self.lifecycle.endpoints;
+    candidate.lifecycle.maxId = self.lifecycle.maxId;
+    candidate.lifecycle.active = self.lifecycle.active;
+    candidate.lifecycle.target = [];
+    candidate.lifecycle.migration = [];
+    candidate.lifecycle.migrated = 0;
+    candidate.lifecycle.mark = [];
+    candidate.lifecycle.cut = 0;
+    candidate.lifecycle.restoreRoots = provided;
+    candidate.lifecycle.restored = 0;
+    candidate.projectPolicy();
+    Lifecycle.refreshSize(candidate.lifecycle);
+    const restored = snapshot(candidate);
+    for (const i of range(0, provided.length)) {
+        self.transport().local.put(
+            tenant,
+            restoredBytes(self.transport().local, provided[i]),
+            candidate.lifecycle.generation
+        );
+    }
+    candidate.bindSnapshot(restored);
+    self.raft.initializeRestore(restored, term);
+    const previous = self.fs.pages;
+    candidate.raft = self.raft;
+    self = candidate;
+    if (previous !== undefined) { try { closePages(previous); } catch {} }
+    self.compacted = 0;
+    self.retirePages();
+    self.admitted.store(self.lifecycle.endpoints);
+    self.applied = self.raft.commit;
+    return true;
+}
+/** The bytes of the restored blob BLOB from the blob folder of LOCAL, checked against BLOB. */
+function restoredBytes(local: Store.Local, blob: Store.Identity): bytes throws string {
+    let data: bytes;
+    try {
+        data = local.disk.readFile(Store.fileName(blob));
+    } catch {
+        throw `backup blob ${Store.fileName(blob)} is not in the node's blob folder`;
+    }
+    if (data.length !== blob.length || !Store.same(Store.identity(blob.tenant, data), blob)) {
+        throw "backup immutable closure or digest mismatch";
+    }
+    return data;
+}
+const BACKUP_MANIFEST = "MANIFEST";
+/** A backup of this range into the folder DIR: each blob that DIR lacks (Store.fileName: named by its identity, so a
+ * later backup into the same folder copies only new blobs), then BACKUP_MANIFEST, the signed bundle of the cut
+ * (Volume.backup), and the pins of the backup ID go. To restore, copy MANIFEST to a new node's RESTORE and the blob
+ * files to its bytes/. Returns the count of blobs it copied. */
+export function Client.backupTo(self: Client, id: string, dir: Dir): i64 throws string {
+    const bundle = self.backup(id, MAX_VOLUME_SNAPSHOT_BYTES); let copied = 0;
+    for (const blob of backupBlobs(bundle)) {
+        const name = Store.fileName(blob); if (dir.exists(name)) { continue; }
+        const blobBytes = self.fetch(blob);
+        try { dir.publishFile(name, blobBytes); copied += 1; } catch (error) {
+            throw `backup blob write failed: ${error.message()}`;
+        }
+    }
+    try { dir.replaceFile(BACKUP_MANIFEST, bundle); } catch (error) {
+        throw `backup manifest write failed: ${error.message()}`;
+    }
+    try { dir.sync(); } catch (error) { throw `backup folder sync failed: ${error.message()}`; }
+    self.unpin(`backup:${id}`); return copied;
+}

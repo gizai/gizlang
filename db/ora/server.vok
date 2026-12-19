@@ -1,0 +1,1565 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// VokDB's TNS server: Oracle Net clients (SQL*Plus, JDBC thin, python-oracledb, OCI) on the database port. The server loop
+// hands a TNS connection to a task (relay); the task speaks Oracle Net and the TTC messages (tns.vok) to the client, does
+// Oracle's password logon against the SQL roles, and runs every statement on a session of its own: a client of the loop that
+// took the connection, over a stream pair, with the Oracle dialect (proxyHello): Parse, Bind, Execute with the PostgreSQL protocol, a cursor being a named statement
+// and portal. Rows come back in binary and leave as Oracle's value forms. The relay holds no data and no SQL rules.
+import {Stream} from "vok/system";
+import {parseF64, parseI64, quoteIdentifier, writeU16BE, writeU32BE, hexEncode, hexDecode} from "vok/text";
+import {writeMessage, writeCString} from "vok/sql/postgres";
+import {maxI64} from "vok/math";
+import {Options, Shared} from "../server/actor.vok";
+import {proxyHello} from "../server/forward.vok";
+import {passwordLogin, oracleChallenge} from "../sql/catalog/acl.vok";
+import {BANNER, BANNER_VERSION} from "../sql/catalog/oracatalog.vok";
+import {positionalBinds} from "@vok/model/sql/lex";
+import * as T from "./tns.vok";
+import * as O5 from "./o5logon.vok";
+
+/** A result column: PostgreSQL's type and Oracle's description of it. */
+type Col = { name: string; oid: i64; kind: i64; precision: i64; scale: i64; size: i64; text: bool; };
+
+/** A cursor of the client: its statement, once run, and whether a portal of rows is open on the PostgreSQL side. */
+type Cursor = {
+    used: bool;
+    sql: string;
+    kind: i64;
+    columns: Vec<Col>;
+    binds: Vec<i64>;
+    statement: string;
+    prepared: bool;
+    held: Vec<Vec<Option<bytes>>>;
+    sent: i64;
+    total: i64;
+    returning: i64;
+    prefetch: i64;
+    fetch: bool;
+    defined: bool;
+    defs: Vec<i64>;
+};
+
+/** A LOB of the session: a CLOB is held as UTF-16BE, as the wire counts its units. A query's LOB values and the temporary LOBs
+ * of the client are alike; a locator names one by its number (T.locator). */
+type Lob = { data: bytes; clob: bool; };
+/** A statement prepared on the PostgreSQL side: its name and the columns its Describe gave. */
+type Named = { name: string; columns: Vec<Col>; };
+
+type Session = {
+    r: T.Reader; pg: T.Wire; status: u64; user: string;
+    cursors: Vec<Cursor>;
+    /** The prepared statements by SQL text and bind types (namedKey), which any cursor of that text runs; `prepares` names them. */
+    named: Map<string, Named>; prepares: i64;
+    userTx: bool;
+    sequence: i64;
+    version: i64;
+    wideScale: bool;
+    wantCounts: bool;
+    counts: Vec<i64>;
+    /** The code of the last answer (errorInfo): 0 for a success. An array execute ends at its first failed row. */
+    code: i64;
+    lobs: Vec<Lob>; lobBytes: i64; lobFloor: i64;
+};
+
+/** One PostgreSQL message. */
+type Frame = { tag: u64; body: bytes; };
+
+/** What one exchange with PostgreSQL gave: the error, the columns and rows, the command tag, and whether the portal has more. */
+type Outcome = { code: i64; message: string; columns: Vec<Col>; rows: Vec<Vec<Option<bytes>>>; tag: string; };
+
+const PREFETCH_MAX: i64 = 100000;
+/** The prepared statements a session keeps; past it they are all closed. */
+const NAMED_MAX: i64 = 256;
+const OPTION_COMMIT: i64 = 256;
+const OPTION_FETCH: i64 = 64;
+const CALL_DONE: i64 = 1;
+const CALL_CHANGED: i64 = 65541;
+const FIELD_12_2_EXT1: i64 = 9;
+const FIELD_20_1: i64 = 14;
+const FIELD_23_1: i64 = 17;
+const FIELD_23_1_EXT_1: i64 = 18;
+const FIELD_23_1_EXT_3: i64 = 20;
+const FIELD_23_4: i64 = 24;
+const ERR_NO_DATA: i64 = 1403;
+const ERR_INVALID_CURSOR: i64 = 1001;
+const ERR_LOGON_DENIED: i64 = 1017;
+const ERR_UNIMPLEMENTED: i64 = 3001;
+const ERR_INTERNAL: i64 = 600;
+const DATABASE_VERSION: i64 = 387592192;
+
+// ---- PostgreSQL side -------------------------------------------------------------------------
+
+function pgWrite(s: mut Session, data: bytes): bool throws string {
+    s.pg.stream.write(data).mapErr(e => `PostgreSQL link: ${e.message()}`);
+    return true;
+}
+function pgFrame(s: mut Session): Frame throws string {
+    s.pg.fill(5, "PostgreSQL link");
+    const n = i64(s.pg.buffer.readU32BE(s.pg.at + 1));
+    if (n < 4) { throw "bad PostgreSQL message"; }
+    s.pg.fill(1 + n, "PostgreSQL link");
+    const f: Frame = { tag: s.pg.buffer[s.pg.at], body: s.pg.buffer.slice(s.pg.at + 5, s.pg.at + 1 + n) };
+    s.pg.at += 1 + n; return f;
+}
+
+function message(out: mut bytes, tag: u64, body: bytes): void { writeMessage(out, tag, body); }
+function simpleQuery(out: mut bytes, sql: string): void { let b = b""; writeCString(b, sql); message(out, 81u, b); }
+function closeMessage(out: mut bytes, target: u64, name: string): void {
+    let b = b"";
+    b.push(target);
+    writeCString(b, name);
+    message(out, 67u, b);
+}
+/** Parse with the parameters' types (0: the engine infers). */
+function parseMessage(out: mut bytes, name: string, sql: string, oids: Vec<i64>): void {
+    let b = b""; writeCString(b, name); writeCString(b, sql); writeU16BE(b, u64(oids.length));
+    for (const oid of oids) { writeU32BE(b, u64(oid)); }
+    message(out, 80u, b);
+}
+/** The PostgreSQL type of a bind of Oracle type `kind`. */
+const KIND_CURSOR: i64 = 102;
+function bindOid(kind: i64): i64 {
+    if (kind === 2) { return 1700; }
+    if (kind === 12 || kind === 180 || kind === 231) { return 1114; }
+    if (kind === 181) { return 1184; }
+    if (kind === 100) { return 700; }
+    if (kind === 101) { return 701; }
+    if (kind === 23 || kind === 113) { return 17; }
+    if (kind === 252) { return 16; }
+    return 0;
+}
+/** The result formats of a Bind: text for a column described as text, whose values the server then renders as
+ * text whatever their kind; binary for the rest. */
+function resultFormats(columns: Vec<Col>): Vec<i64> {
+    return columns.map(c => { if (c.oid === 25 || c.oid === 1042 || c.oid === 1043) { return 0; } return 1; });
+}
+/** Bind with text parameters and the result formats of `columns`. */
+function bindMessage(
+    out: mut bytes, portal: string, statement: string, params: Vec<Option<string>>, columns: Vec<Col>
+): void {
+    let b = b""; writeCString(b, portal); writeCString(b, statement);
+    b.push(0u); b.push(0u); b.push(u64(params.length / 256)); b.push(u64(params.length % 256));
+    for (const p of params) {
+        const t = p;
+        if (t === undefined) {
+            writeU32BE(b, 4294967295u);
+        } else {
+            const d = utf8(t);
+            writeU32BE(b, u64(d.length));
+            b += d;
+        }
+    }
+    const formats = resultFormats(columns);
+    writeU16BE(b, u64(formats.length)); for (const f of formats) { writeU16BE(b, u64(f)); }
+    message(out, 66u, b);
+}
+function describeStatement(out: mut bytes, statement: string): void {
+    let b = b"S";
+    writeCString(b, statement);
+    message(out, 68u, b);
+}
+function describePortal(out: mut bytes, portal: string): void {
+    let b = b"P";
+    writeCString(b, portal);
+    message(out, 68u, b);
+}
+function executeMessage(out: mut bytes, portal: string, rows: i64): void {
+    let b = b"";
+    writeCString(b, portal);
+    writeU32BE(b, u64(rows));
+    message(out, 69u, b);
+}
+function syncMessage(out: mut bytes): void { message(out, 83u, b""); }
+
+function nul(b: bytes, at: i64): i64 { let i = at; while (i < b.length && b[i] !== 0u) { i += 1; } return i; }
+
+/** An ErrorResponse's Oracle error: the ORA-nnnnn of its message, else 600 (internal error). */
+function pgError(body: bytes): string {
+    let message = ""; let at: i64 = 0;
+    while (at < body.length && body[at] !== 0u) {
+        const field = body[at]; const end = nul(body, at + 1);
+        if (field === 77u) { message = string(body.slice(at + 1, end)); }
+        at = end + 1;
+    }
+    return message;
+}
+function oracleCode(message: string): i64 {
+    if (!message.startsWith("ORA-") || message.byteLength < 9) { return ERR_INTERNAL; }
+    let n: i64 = 0;
+    for (const c of utf8(message.byteSlice(4, 9))) {
+        if (c < 48u || c > 57u) { return ERR_INTERNAL; }
+        n = n * 10 + i64(c) - 48;
+    }
+    return n;
+}
+
+/** The typmod that marks a text or bytea column as a CLOB or a BLOB (PostgreSQL has no such type, and its typmods start at 4). */
+const LOB_MOD: i64 = 0;
+const LOB_COLLATION: i64 = 16382;
+/** Oracle's description of a PostgreSQL type. */
+function column(name: string, oid: i64, modifier: i64): Col {
+    let c: Col = { name: name, oid: oid, kind: 1, precision: 0, scale: 0, size: 4000, text: false };
+    if (oid === 20 || oid === 21 || oid === 23) {
+        c.kind = 2;
+        c.size = 22;
+        if (modifier >= 4) { c.precision = ((modifier - 4) / 65536) % 65536; c.scale = (modifier - 4) % 65536; }
+    }
+    else if (oid === 1700) {
+        c.kind = 2;
+        c.size = 22;
+        c.scale = 0 - 127;
+        if (modifier >= 4) { c.precision = ((modifier - 4) / 65536) % 65536; c.scale = (modifier - 4) % 65536; }
+    }
+    else if (oid === 700) { c.kind = 100; c.size = 4; }
+    else if (oid === 701) { c.kind = 101; c.size = 8; }
+    else if (oid === 1114) {
+        if (modifier >= 0) { c.kind = 180; c.size = 11; c.scale = modifier; } else { c.kind = 12; c.size = 7; }
+    }
+    else if (oid === 1082) { c.kind = 12; c.size = 7; }
+    else if (oid === 1186) { c.kind = 183; c.size = 11; c.scale = 6; c.precision = 2; }
+    else if (oid === 1184) { c.kind = 181; c.size = 13; c.scale = 6; if (modifier >= 0) { c.scale = modifier; } }
+    else if (oid === 17 && modifier === LOB_MOD) { c.kind = 113; }
+    else if (oid === 25 && modifier === LOB_MOD) { c.kind = 112; }
+    else if (oid === 17) { c.kind = 23; c.size = 2000; }
+    else if (oid === 16) { c.kind = 252; c.size = 1; }
+    else if (oid === 1042) { c.kind = 96; if (modifier >= 4) { c.size = modifier - 4; } }
+    else if ((oid === 1043 || oid === 25) && modifier >= 4) { c.size = modifier - 4; }
+    return c;
+}
+
+/** A value that came as PostgreSQL text, in Oracle's form. */
+function textValue(c: Col, data: bytes): Option<bytes> {
+    const oid = c.oid; const text = string(data);
+    if (oid === 20 || oid === 21 || oid === 23 || oid === 1700) { return T.numberBytes(text); }
+    if (oid === 701 || oid === 700) {
+        const v = parseF64(text);
+        if (v !== undefined) { return T.floatBytes(T.doubleBytes(f64Bits(v))); } else { return data; }
+    }
+    if (oid === 1114 || oid === 1184 || oid === 1082) {
+        if (c.kind === 181) { const zoned = T.zonedBytes(text); if (zoned !== undefined) { return zoned; } }
+        const day = text.split(" ")[0].split("-");
+        if (day.length < 3) { return data; }
+        let hour: i64 = 0; let minute: i64 = 0; let second: i64 = 0; let nanos: i64 = 0;
+        if (text.includes(" ")) {
+            let clock = text.split(" ")[1].split("+")[0].split("-")[0]; const part = clock.split(":");
+            hour = parseI64(part[0]).valueOr(0); minute = parseI64(part[1]).valueOr(0);
+            const sec = part[2].split("."); second = parseI64(sec[0]).valueOr(0);
+            if (sec.length > 1) {
+                let f = sec[1];
+                f = f.padEnd(9, "0");
+                nanos = parseI64(f.byteSlice(0, 9)).valueOr(0);
+            }
+        }
+        let r = T.dateBytes(
+            parseI64(day[0]).valueOr(0),
+            parseI64(day[1]).valueOr(0),
+            parseI64(day[2]).valueOr(0),
+            hour,
+            minute,
+            second,
+            nanos,
+            c.kind !== 12
+        );
+        if (c.kind === 181) { r.push(20u); r.push(60u); }
+        return r;
+    }
+    if (oid === 16 && c.kind === 2) { return T.integerBytes(text === "t" ? 1 : 0); }
+    if (oid === 16) { let b = b""; if (text === "t") { b.push(1u); } else { b.push(0u); } return b; }
+    if (oid === 17 && text.startsWith("\\x")) { return hexDecode(text.byteSlice(2, text.byteLength)) ?? b""; }
+    return data;
+}
+/** A value in Oracle's form: none for SQL NULL. */
+function valueBytes(c: Col, data: bytes): Option<bytes> {
+    const oid = c.oid;
+    if (c.text) { return textValue(c, data); }
+    if (oid === 23) { return T.integerBytes(T.signed32(data, 0)); }
+    if (oid === 20) { return T.integerBytes(T.signed64(data, 0)); }
+    if (oid === 21) { let v = i64(data.readU16BE(0)); if (v >= 32768) { v -= 65536; } return T.integerBytes(v); }
+    if (oid === 1700) { return T.numericBytes(data); }
+    if (oid === 700 || oid === 701) { return T.floatBytes(data); }
+    if (oid === 1114 || oid === 1184) {
+        let r = T.timestampBytes(T.signed64(data, 0), c.kind !== 12);
+        if (c.kind === 181) { r.push(20u); r.push(60u); }
+        return r;
+    }
+    if (oid === 1082) { return T.timestampBytes(T.signed32(data, 0) * 86400000000, false); }
+    if (oid === 1186) { return T.intervalBytes(data); }
+    if (oid === 16 && c.kind === 2) { return T.integerBytes(data[0] !== 0u ? 1 : 0); }
+    if (oid === 16) { let b = b""; if (data[0] !== 0u) { b.push(1u); } else { b.push(0u); } return b; }
+    if (oid === 3802) { return data.slice(1, data.length); }
+    return data;
+}
+
+/** ORA-00942 names the table with its schema, "SCHEMA"."NAME", the user's own for a bare name. */
+function missingTable(s: Session, message: string): string {
+    const head = "ORA-00942: no such table: ";
+    if (!message.startsWith(head)) { return message; }
+    const name = message.byteSlice(head.byteLength, message.byteLength);
+    const dot = name.byteIndexOf(".");
+    let schema = s.user; let table = name;
+    if (dot > 0) { schema = name.byteSlice(0, dot); table = name.byteSlice(dot + 1, name.byteLength); }
+    return `ORA-00942: table or view "${schema.toUpperCase()}"."${table.toUpperCase()}" does not exist`;
+}
+
+/** Reads frames to the ReadyForQuery that ends `syncs` exchanges; the answer is that of the extended exchange. */
+function collect(s: mut Session, syncs: i64): Outcome throws string {
+    let o: Outcome = { code: 0, message: "", columns: [], rows: [], tag: "" };
+    let left = syncs;
+    while (left > 0) {
+        const f = pgFrame(s);
+        if (f.tag === 90u) { s.status = f.body[0]; left -= 1; }
+        else if (f.tag === 69u) {
+            if (o.code === 0) {
+                o.message = missingTable(s, pgError(f.body));
+                o.code = oracleCode(o.message);
+                if (!o.message.startsWith("ORA-")) { o.message = `ORA-00600: ${o.message}`; }
+            }
+        }
+        else if (f.tag === 84u) {
+            o.columns = [];
+            const n = i64(f.body.readU16BE(0)); let at: i64 = 2;
+            for (const i of range(0, n)) {
+                const end = nul(f.body, at); const name = string(f.body.slice(at, end));
+                const oid = i64(f.body.readU32BE(end + 7));
+                let modifier = i64(f.body.readU32BE(end + 13));
+                if (modifier >= 2147483648) { modifier -= 4294967296; }
+                let col = column(name, oid, modifier); col.text = f.body.readU16BE(end + 17) === 0u;
+                // A client older than 23.1 has no BOOLEAN in a result: a condition arrives as the number 1 or 0.
+                if (oid === 16 && s.version < FIELD_23_1) { col.kind = 2; col.size = 22; col.scale = 0 - 127; }
+                o.columns.push(col); at = end + 19;
+            }
+        }
+        else if (f.tag === 68u) {
+            let row: Vec<Option<bytes>> = []; const n = i64(f.body.readU16BE(0)); let at: i64 = 2;
+            for (const i of range(0, n)) {
+                const size = i64(f.body.readU32BE(at)); at += 4;
+                if (size >= 2147483648) {
+                    row.push(undefined);
+                } else if (i < o.columns.length) {
+                    row.push(valueBytes(o.columns[i], f.body.slice(at, at + size)));
+                    at += size;
+                } else {
+                    row.push(f.body.slice(at, at + size));
+                    at += size;
+                }
+            }
+            o.rows.push(row);
+        }
+        else if (f.tag === 67u) { o.tag = string(f.body.slice(0, nul(f.body, 0))); }
+    }
+    return o;
+}
+
+/** Ends the PostgreSQL transaction: COMMIT or ROLLBACK. */
+function finish(s: mut Session, commit: bool): Outcome throws string {
+    let o: Outcome = { code: 0, message: "", columns: [], rows: [], tag: "" };
+    if (s.status !== 73u) {
+        let out = b""; if (commit) { simpleQuery(out, "COMMIT"); } else { simpleQuery(out, "ROLLBACK"); }
+        pgWrite(s, out); o = collect(s, 1);
+    }
+    s.userTx = false;
+    return o;
+}
+
+// ---- TTC messages to the client -------------------------------------------------------------
+
+function ub(out: mut bytes, n: i64): void { T.writeUbI(out, n); }
+
+/** The end of a response: error info with the Oracle error `code` (0: none; 1403: no more rows) after `rows` rows of the
+ * statement of `cursor`. The numbers a driver reads: the status of the call, the call counter, the rows so far, the
+ * error number (twice, as old and as extended), the cursor, and the statement's command code. */
+function errorInfo(out: mut bytes, s: mut Session, cursor: i64, code: i64, rows: i64, text: string): void {
+    s.code = code;
+    out.push(u64(T.MSG_ERROR));
+    let command: i64 = 0; let status = CALL_DONE;
+    if (cursorAt(s, cursor)) {
+        command = T.commandOf(s.cursors[cursor - 1].sql);
+        // A call that changed data, or locked rows, leaves a transaction open: a driver commits only then.
+        if (code === 0 && s.cursors[cursor - 1].kind !== 1) { status = CALL_CHANGED; }
+        if ((code === 0 || code === ERR_NO_DATA) && T.locksRows(s.cursors[cursor - 1].sql)) { status = CALL_CHANGED; }
+    }
+    ub(out, status); ub(out, s.sequence); ub(out, rows); ub(out, code); ub(out, 0); ub(out, 0);
+    ub(out, cursor); ub(out, 0);
+    out.push(u64(command)); for (const i of range(0, 5)) { out.push(0u); }
+    ub(out, 0); ub(out, 0); out.push(0u); ub(out, 0); ub(out, 0);
+    ub(out, 0); out.push(0u); out.push(u64(s.sequence & 255)); ub(out, 0); ub(out, 0); out.push(0u);
+    ub(out, 0); ub(out, 0); ub(out, 0);
+    ub(out, code); ub(out, rows);
+    if (s.version >= FIELD_20_1) { ub(out, command); ub(out, 0); }
+    if (code !== 0) { T.writeBytesBy(out, utf8(text), s.r.big); }
+}
+/** The return parameters that end an execute: the cursor, and for a statement that changes data the row count of
+ * every iteration when the client asked for them (JDBC always does). */
+function returnParameters(out: mut bytes, s: Session, cursor: i64, changes: bool): void {
+    out.push(u64(T.MSG_PARAMETER)); ub(out, 6);
+    ub(out, 0); ub(out, 0); ub(out, cursor); if (changes) { ub(out, 2); } else { ub(out, 0); } ub(out, 0); ub(out, 0);
+    ub(out, 0); ub(out, 0); ub(out, 0);
+    if (changes && s.wantCounts) { ub(out, s.counts.length); for (const n of s.counts) { ub(out, n); } }
+}
+function failure(s: mut Session, code: i64, text: string): bytes {
+    let out = b"";
+    errorInfo(out, s, 0, code, 0, text);
+    return out;
+}
+
+function hasLob(columns: Vec<Col>): bool {
+    for (const c of columns) { if (c.kind === 112 || c.kind === 113) { return true; } }
+    return false;
+}
+/** The 7-byte Oracle DATE the describe and dictionary messages carry: 2026-01-01 00:00:00 (century and year plus 100,
+ * then month, day and the hour, minute and second plus 1). */
+function pinnedDate(out: mut bytes): void { for (const b of [120u, 126u, 1u, 1u, 1u, 1u, 1u]) { out.push(b); } }
+/** A statement's description: its columns. The buffer the driver is told to expect is the sum of the column sizes. */
+function describeInfo(out: mut bytes, s: Session, columns: Vec<Col>): void {
+    out.push(u64(T.MSG_DESCRIBE_INFO));
+    out.push(23u);
+    for (const i of range(0, 16)) { out.push(0u); }
+    pinnedDate(out);
+    let perBlock: i64 = 10; if (hasLob(columns)) { perBlock = 0; }
+    describeBody(out, s, columns, perBlock);
+}
+/** The columns of a description and what follows them. A query's ends with the rows per block (10); a cursor's with none. */
+function describeBody(out: mut bytes, s: Session, columns: Vec<Col>, perBlock: i64): void {
+    let width: i64 = 0; for (const c of columns) { if (c.kind !== 112 && c.kind !== 113) { width += c.size; } }
+    ub(out, width); ub(out, columns.length); if (columns.length > 0) { out.push(130u); }
+    for (const c of columns) {
+        const text = c.kind === 1 || c.kind === 96;
+        const clob = c.kind === 112;
+        out.push(u64(c.kind)); if (clob) { out.push(128u); } else { out.push(0u); } out.push(u64(c.precision & 255));
+        if (s.wideScale) { T.writeSb(out, c.scale); } else { out.push(u64(c.scale & 255)); }
+        ub(out, c.size); ub(out, 0); ub(out, 0); ub(out, 0); ub(out, 0);
+        if (clob) { ub(out, T.CHARSET_UTF8); out.push(1u); ub(out, 0); ub(out, LOB_COLLATION); }
+        else if (text) { ub(out, T.CHARSET_UTF8); out.push(1u); ub(out, c.size); ub(out, 0); }
+        else { ub(out, 0); out.push(0u); ub(out, 0); ub(out, 0); }
+        out.push(1u);
+        const name = utf8(c.name);
+        out.push(u64(name.length));
+        ub(out, name.length);
+        T.writeBytes(out, name);
+        ub(out, 0);
+        ub(out, 0);
+        ub(out, 0); ub(out, 0);
+        if (s.version >= FIELD_23_1) { ub(out, 0); ub(out, 0); }
+        if (s.version >= FIELD_23_1_EXT_3) { ub(out, 0); }
+        if (s.version >= FIELD_23_4) { ub(out, 0); out.push(0u); out.push(0u); }
+    }
+    // The current date, then the data block size and the rows per block the server assumes.
+    ub(out, 7);
+    out.push(7u);
+    pinnedDate(out);
+    ub(out, 0); ub(out, 8168); ub(out, perBlock); ub(out, perBlock); ub(out, 0);
+}
+/** The header of a batch of rows: `columns` columns, `asked` rows asked for (the fetch size). */
+function rowHeader(out: mut bytes, flags: u64, columns: i64, asked: i64): void {
+    out.push(u64(T.MSG_ROW_HEADER));
+    out.push(flags);
+    ub(out, columns);
+    ub(out, 0);
+    ub(out, asked);
+    ub(out, 0);
+    ub(out, 0);
+    out.push(0u);
+}
+/** LONG (8, long varchar 94) and LONG RAW (24, long varraw 95) cells end with two zero bytes. */
+function isLong(kind: i64): bool { return kind === 8 || kind === 24 || kind === 94 || kind === 95; }
+function rowData(out: mut bytes, s: mut Session, columns: Vec<Col>, prefetch: i64, row: Vec<Option<bytes>>): void {
+    out.push(u64(T.MSG_ROW_DATA));
+    for (const i of range(0, row.length)) {
+        const b = row[i];
+        if (b === undefined) { out.push(0u); } else {
+            if (i < columns.length && (columns[i].kind === 112 || columns[i].kind === 113)) {
+                lobCell(out, s, columns[i].kind === 112, b, prefetch);
+            }
+            else {
+                T.writeBytesBy(out, b, s.r.big);
+                if (i < columns.length && isLong(columns[i].kind)) { out.push(0u); out.push(0u); }
+            }
+        }
+    }
+}
+
+// ---- LOBs ------------------------------------------------------------------------------------
+
+/** The bytes of LOBs a session keeps: the oldest go when more are held, and the client reads them again from the table. */
+const LOB_BYTES: i64 = 67108864;
+const LOB_CHUNK: i64 = 8060;
+/** Keeps a LOB and gives its number. */
+function lobStore(s: mut Session, data: bytes, clob: bool): i64 {
+    s.lobs.push({ data: data, clob: clob }); s.lobBytes += data.length;
+    while (s.lobBytes > LOB_BYTES && s.lobFloor < s.lobs.length - 1) {
+        s.lobBytes -= s.lobs[s.lobFloor].data.length;
+        s.lobs[s.lobFloor].data = b"";
+        s.lobFloor += 1;
+    }
+    return s.lobs.length;
+}
+function lobSet(s: mut Session, id: i64, data: bytes): void {
+    s.lobBytes += data.length - s.lobs[id - 1].data.length;
+    s.lobs[id - 1].data = data;
+}
+/** Whether locator ID names a LOB the session still holds: one dropped for room (lobStore) is an invalid locator, not
+ * an empty LOB. */
+function lobAt(s: Session, id: i64): bool { return id > s.lobFloor && id <= s.lobs.length; }
+/** The units of a LOB: 16-bit units of a CLOB, bytes of a BLOB. */
+function lobUnits(l: Lob): i64 { if (l.clob) { return l.data.length / 2; } return l.data.length; }
+function lobWidth(l: Lob): i64 { if (l.clob) { return 2; } return 1; }
+/** A LOB out of a block: its locator alone. */
+function lobHandle(out: mut bytes, s: mut Session, clob: bool, value: bytes): void {
+    let data = value; if (clob) { data = T.utf16be(string(value)); }
+    const place = T.locator(lobStore(s, data, clob), clob);
+    ub(out, place.length); T.writeBytesBy(out, place, s.r.big);
+}
+/** A LOB value of a row: its length, chunk size and locator, and with a prefetch the start of its content. */
+function lobCell(out: mut bytes, s: mut Session, clob: bool, value: bytes, prefetch: i64): void {
+    let data = value; if (clob) { data = T.utf16be(string(value)); }
+    const id = lobStore(s, data, clob);
+    const place = T.locator(id, clob);
+    const lob = s.lobs[id - 1]; const units = lobUnits(lob);
+    ub(out, place.length); T.writeSb(out, units); ub(out, LOB_CHUNK);
+    if (prefetch > 0) {
+        let n = units; let most = prefetch; if (!clob) { most = prefetch * 2; }
+        if (n > most) { n = most; }
+        // A pair of surrogates is not cut.
+        if (clob && n < units && n > 0 && data[2 * (n - 1)] >= 216u && data[2 * (n - 1)] <= 219u) { n -= 1; }
+        if (clob) { out.push(1u); ub(out, 2000); out.push(1u); }
+        T.writeBytesBy(out, data.slice(0, n * lobWidth(lob)), s.r.big);
+    }
+    T.writeBytesBy(out, place, s.r.big);
+}
+
+// ---- Statements ------------------------------------------------------------------------------
+
+function cursorAt(s: Session, id: i64): bool { return id >= 1 && id <= s.cursors.length && s.cursors[id - 1].used; }
+function newCursor(s: mut Session): i64 {
+    for (const i of range(0, s.cursors.length)) { if (!s.cursors[i].used) { return i + 1; } }
+    s.cursors.push(
+        {
+            used: false,
+            sql: "",
+            kind: 0,
+            columns: [],
+            binds: [],
+            statement: "",
+            prepared: false,
+            held: [],
+            sent: 0,
+            total: 0,
+            returning: 0,
+            prefetch: 0,
+            fetch: true,
+            defined: true,
+            defs: []
+        }
+    );
+    return s.cursors.length;
+}
+/** The key of the cursor's statement in Session.named: its text and bind types. */
+function namedKey(c: Cursor): string { return `${c.binds.map(k => `${bindOid(k)}`).join(",")}\u0001${c.sql}`; }
+
+function words(sql: string): string {
+    let t = sql.trim(); while (t.startsWith("(")) { t = t.byteSlice(1, t.byteLength).trim(); }
+    return t.toLowerCase();
+}
+/** Whether the statement ends the transaction: 1 COMMIT, 2 ROLLBACK, else 0. */
+function ending(sql: string): i64 {
+    const w = words(sql);
+    if (w === "commit" || w.startsWith("commit ")) { return 1; }
+    if ((w === "rollback" || w.startsWith("rollback ")) && !w.includes(" to ")) { return 2; }
+    return 0;
+}
+
+/** Runs the statement of cursor `id` (`parse`: Parse first) with `params`, fetching up to `rows` rows; the answer to the client. */
+function run(
+    s: mut Session, id: i64, parse: bool, params: Vec<Option<string>>, send: i64, commit: bool, describe: bool
+): bytes throws string {
+    let out = b""; const kind = s.cursors[id - 1].kind;
+    const stop = ending(s.cursors[id - 1].sql);
+    if (stop !== 0) {
+        const o = finish(s, stop === 1);
+        if (o.code !== 0) { errorInfo(out, s, id, o.code, 0, o.message); } else { errorInfo(out, s, id, 0, 0, ""); }
+        return out;
+    }
+    let batch = b"";
+    // A DDL statement commits first, as Oracle's does; anything else that is not a query begins a transaction.
+    if (kind === 4 && s.userTx) { finish(s, true); }
+    // A DDL statement can change what a prepared text returns, which the server refuses for a prepared statement (as
+    // PostgreSQL does): the session prepares each text again after it.
+    let prepare = parse;
+    if (kind === 4 && s.named.size() > 0) {
+        for (const n of s.named.values()) { closeMessage(batch, 83u, n.name); }
+        s.named = new Map<string, Named>(); prepare = true;
+    }
+    // The BEGIN goes in the statement's own exchange, before its Sync: one round trip, and the server's forwarding loop
+    // takes the pair as the start of a transaction it mirrors (db/server/forward.vok beginUnit).
+    if (s.status === 73u && kind !== 4 && kind !== 0) {
+        parseMessage(batch, "", "BEGIN", []); bindMessage(batch, "", "", [], []); executeMessage(batch, "", 0);
+    }
+    // A text prepared before runs by its name: one exchange, which the forwarding loop answers by key when it can, as it
+    // does a driver's named statement (pgjdbc's statement cache). A new cursor of TPC-C's text took two before.
+    const key = namedKey(s.cursors[id - 1]);
+    const known = s.named.get(key);
+    if (parse && known !== undefined) {
+        s.cursors[id - 1].statement = known.name; s.cursors[id - 1].columns = known.columns;
+    } else if (prepare) {
+        if (s.named.size() >= NAMED_MAX) {
+            for (const n of s.named.values()) { closeMessage(batch, 83u, n.name); }
+            s.named = new Map<string, Named>();
+        }
+        s.prepares += 1; const name = `q${s.prepares}`;
+        // The statement's columns come first: they decide the result formats of the Bind.
+        parseMessage(batch, name, s.cursors[id - 1].sql, s.cursors[id - 1].binds.map(bindOid));
+        describeStatement(batch, name); syncMessage(batch);
+        pgWrite(s, batch);
+        const d = collect(s, 1);
+        if (d.code !== 0) {
+            s.cursors[id - 1].held = [];
+            s.cursors[id - 1].prepared = false;
+            errorInfo(out, s, id, d.code, 0, d.message);
+            return out;
+        }
+        s.named.set(key, {name: name, columns: d.columns});
+        s.cursors[id - 1].statement = name; s.cursors[id - 1].columns = d.columns; batch = b"";
+    }
+    // The unnamed portal: each exchange fetches all its rows (Execute 0), so no portal outlives it and none is closed.
+    // The result formats follow the columns of the Describe; the answer's RowDescription gives each column's format
+    // (collect), so a statement whose columns changed since reads right.
+    bindMessage(batch, "", s.cursors[id - 1].statement, params, s.cursors[id - 1].columns);
+    describePortal(batch, "");
+    executeMessage(batch, "", 0);
+    syncMessage(batch);
+    pgWrite(s, batch);
+    const o = collect(s, 1);
+    if (o.code === 0 && ((kind !== 1 && kind !== 0) || T.locksRows(s.cursors[id - 1].sql))) { s.userTx = true; }
+    if (o.code !== 0) {
+        s.cursors[id - 1].held = []; s.cursors[id - 1].prepared = false; s.named.delete(key);
+        errorInfo(out, s, id, o.code, 0, o.message); return out;
+    }
+    s.cursors[id - 1].prepared = true;
+    if (o.columns.length > 0) {
+        s.cursors[id - 1].columns = o.columns;
+        defineLobs(s, id);
+        s.cursors[id - 1].held = [];
+        s.cursors[id - 1].sent = 0;
+        if (describe && s.cursors[id - 1].returning === 0) { describeInfo(out, s, o.columns); }
+    }
+    return answer(s, id, o, out, commit, send, params);
+}
+
+/** A client that defines a LOB column as text or bytes (python-oracledb with fetch_lobs off) gets the value in the row, not a locator. */
+function defineLobs(s: mut Session, id: i64): void {
+    const defs = s.cursors[id - 1].defs;
+    for (const i of range(0, defs.length)) {
+        if (i >= s.cursors[id - 1].columns.length) { break; }
+        const at = s.cursors[id - 1].columns[i].kind;
+        // A client that reads a LOB as LONG (8) or LONG RAW (24) gets it as plain bytes.
+        if ((at === 112 && (defs[i] === 8 || defs[i] === 94)) || (at === 113 && (defs[i] === 24 || defs[i] === 95))) {
+            s.cursors[id - 1].columns[i].kind = defs[i];
+        }
+        else if (at === 112 && defs[i] !== 112) { s.cursors[id - 1].columns[i].kind = 1; }
+        else if (at === 113 && defs[i] !== 113) { s.cursors[id - 1].columns[i].kind = 23; }
+    }
+}
+
+/** The rows and end of an exchange's answer. A query's rows are held in full: `send` of them go now, the
+ * client fetches the rest from the hold. */
+function answer(
+    s: mut Session, id: i64, o: Outcome, out0: bytes, commit: bool, send: i64, params: Vec<Option<string>>
+): bytes throws string {
+    let out = out0;
+    if (s.cursors[id - 1].columns.length > 0 && s.cursors[id - 1].kind === 1) {
+        s.cursors[id - 1].held = o.rows; s.cursors[id - 1].sent = 0;
+        // A client that did not ask for rows defines its LOB columns first, and the rows come with that execute.
+        let now = send; if (!s.cursors[id - 1].defined && hasLob(s.cursors[id - 1].columns)) { now = 0; }
+        const out2 = hold(s, id, now, out, 34u);
+        return endOfRows(s, id, out2, commit, true);
+    }
+    if (s.cursors[id - 1].returning > 0) {
+        returned(out, s, s.cursors[id - 1].binds.length, s.cursors[id - 1].returning, o.rows);
+    }
+    else if (s.cursors[id - 1].kind === 2 && o.rows.length === 1 && o.rows[0].length === params.length) {
+        const kinds = s.cursors[id - 1].binds;
+        outBinds(out, s, kinds, params, o.rows[0]);
+    }
+    else if (o.rows.length > 0) {
+        rowHeader(out, 2u, o.rows[0].length, o.rows.length);
+        const cols = s.cursors[id - 1].columns;
+        for (const row of o.rows) { rowData(out, s, cols, 0, row); }
+    }
+    const changed = affected(o.tag); s.cursors[id - 1].total += changed; const count = s.cursors[id - 1].total;
+    s.counts.push(changed);
+    if (commit && s.userTx) { finish(s, true); }
+    returnParameters(out, s, id, true);
+    errorInfo(out, s, id, 0, count, "");
+    return out;
+}
+/** The rows of a DML's RETURNING INTO: the IN binds, then the outputs, each with the values of every row. */
+function returned(out: mut bytes, s: Session, inputs: i64, outputs: i64, rows: Vec<Vec<Option<bytes>>>): void {
+    out.push(u64(T.MSG_IO_VECTOR));
+    out.push(5u);
+    ub(out, inputs + outputs);
+    ub(out, 0);
+    ub(out, 1);
+    ub(out, 0);
+    ub(out, 0);
+    ub(out, 0);
+    for (const i of range(0, inputs)) { out.push(32u); }
+    for (const i of range(0, outputs)) { out.push(16u); }
+    out.push(u64(T.MSG_ROW_DATA));
+    for (const j of range(0, outputs)) {
+        ub(out, rows.length);
+        for (const row of rows) {
+            const b = row[j];
+            if (b === undefined) { out.push(0u); } else { T.writeBytesBy(out, b, s.r.big); }
+            ub(out, 0);
+        }
+    }
+}
+/** The values of a block's binds at its end. A bind the block changed goes back to the client: OUT when it went in NULL,
+ * else IN OUT; the rest are IN, which the client already holds. */
+function outBinds(
+    out: mut bytes, s: mut Session, kinds: Vec<i64>, params: Vec<Option<string>>, row: Vec<Option<bytes>>
+): bool throws string {
+    out.push(u64(T.MSG_IO_VECTOR));
+    out.push(5u);
+    ub(out, params.length);
+    ub(out, 0);
+    ub(out, 1);
+    ub(out, 0);
+    ub(out, 0);
+    ub(out, 0);
+    let back: Vec<bool> = [];
+    for (const i of range(0, params.length)) {
+        let now = "";
+        let has = false;
+        const b2 = row[i];
+        if (b2 !== undefined) { now = string(b2); has = true; }
+        let before = "";
+        let had = false;
+        const t = params[i];
+        if (t !== undefined) { before = t; had = true; }
+        const changed = has !== had || now !== before;
+        back.push(changed);
+        if (!changed) { out.push(32u); } else if (had) { out.push(48u); } else { out.push(16u); }
+    }
+    let any = false; for (const b of back) { if (b) { any = true; } }
+    if (!any) { return true; }
+    out.push(u64(T.MSG_ROW_DATA));
+    for (const i of range(0, params.length)) {
+        if (!back[i]) { continue; }
+        const b3 = row[i];
+        if (b3 === undefined) { out.push(0u); } else {
+            if (kinds[i] === KIND_CURSOR) { cursorValue(out, s, string(b3)); }
+            else if (kinds[i] === 112) { lobHandle(out, s, true, b3); }
+            else if (kinds[i] === 113) {
+                let content = b3;
+                if (string(b3).startsWith("\\x")) { content = hexDecode(string(b3).byteSlice(2, b3.length)) ?? b""; }
+                lobHandle(out, s, false, content);
+            }
+            else { T.writeBytesBy(out, outValue(kinds[i], string(b3)), s.r.big); }
+        }
+        ub(out, 0);
+    }
+    return true;
+}
+/** A REF CURSOR out of a block: the portal `name` of the engine is read in full and held as a cursor of the session; the
+ * client gets its description and its number, and fetches the rows. */
+function cursorValue(out: mut bytes, s: mut Session, name: string): bool throws string {
+    const quoted = quoteIdentifier(name);
+    let batch = b""; simpleQuery(batch, `FETCH ALL FROM ${quoted}`); simpleQuery(batch, `CLOSE ${quoted}`);
+    pgWrite(s, batch);
+    const o = collect(s, 2);
+    const id = newCursor(s);
+    s.cursors[
+        id - 1
+    ] = {
+        used: true,
+        sql: "",
+        kind: 1,
+        columns: o.columns,
+        binds: [],
+        statement: "",
+        prepared: true,
+        held: o.rows,
+        sent: 0,
+        total: 0,
+        returning: 0,
+        prefetch: 0,
+        fetch: true,
+        defined: true,
+        defs: []
+    };
+    out.push(76u); describeBody(out, s, o.columns, 0); ub(out, id);
+    return true;
+}
+/** A block's result text in the Oracle form of a bind of type `kind`. */
+function outValue(kind: i64, text: string): bytes {
+    if (kind === 2) { return T.numberBytes(text); }
+    return utf8(text);
+}
+/** Appends up to `n` of the cursor's held rows to `out`. */
+function hold(s: mut Session, id: i64, n: i64, out0: bytes, flags: u64): bytes {
+    let out = out0; const held = s.cursors[id - 1].held; const from = s.cursors[id - 1].sent;
+    let to = from + n; if (to > held.length) { to = held.length; }
+    if (to > from) {
+        const cols = s.cursors[id - 1].columns; const prefetch = s.cursors[id - 1].prefetch;
+        rowHeader(out, flags, held[from].length, n);
+        for (const i of range(from, to)) { rowData(out, s, cols, prefetch, held[i]); }
+    }
+    s.cursors[id - 1].sent = to;
+    return out;
+}
+/** A query's status after rows were sent: more to fetch, or the end (ORA-01403), which ends a read-only transaction. */
+function endOfRows(s: mut Session, id: i64, out0: bytes, commit: bool, first: bool): bytes throws string {
+    let out = out0; const sent = s.cursors[id - 1].sent;
+    if (first) { returnParameters(out, s, id, false); }
+    if (sent < s.cursors[id - 1].held.length) { errorInfo(out, s, id, 0, sent, ""); return out; }
+    s.cursors[id - 1].held = [];
+    idle(s, commit);
+    errorInfo(out, s, id, ERR_NO_DATA, sent, "ORA-01403: no data found");
+    return out;
+}
+/** Ends the transaction a query began, when nothing else holds it. */
+function idle(s: mut Session, commit: bool): bool throws string {
+    if (s.status !== 73u && (!s.userTx || commit)) { finish(s, true); }
+    return true;
+}
+/** The row count of a command tag ("INSERT 0 3", "UPDATE 2"). */
+function affected(tag: string): i64 {
+    const parts = tag.split(" "); if (parts.length < 2) { return 0; }
+    let n: i64 = 0;
+    for (const c of utf8(parts[parts.length - 1])) { if (c < 48u || c > 57u) { return 0; } n = n * 10 + i64(c) - 48; }
+    return n;
+}
+
+// ---- Requests --------------------------------------------------------------------------------
+
+/** A bind value as PostgreSQL text. */
+function bindText(kind: i64, b: bytes): string throws string {
+    if (kind === 2) { return T.numberText(b); }
+    if (kind === 12 || kind === 180 || kind === 181 || kind === 231) { return T.dateText(b); }
+    if (kind === 101) { return `${f64FromBits(T.doubleBits(b))}`; }
+    if (kind === 23) { return `\\x${hexEncode(b)}`; }
+    if (kind === 252) { if (b.length > 0 && b[b.length - 1] === 1u) { return "t"; } return "f"; }
+    return T.textOf(b);
+}
+
+/** One column description of an execute (a bind's or a define's): its Oracle type, and the LOB prefetch the client asks for. */
+type Oac = { kind: i64; prefetch: i64; };
+const OAC_LOB_PREFETCH: i64 = 33554432;
+function readOacs(r: mut T.Reader, count: i64, wideScale: bool): Vec<Oac> throws string {
+    let list: Vec<Oac> = [];
+    for (const i of range(0, count)) {
+        const kind = r.u8(); r.u8(); r.u8();
+        if (wideScale) { r.ub(); } else { r.u8(); }
+        r.ub(); r.ub();
+        const flags = r.ub();
+        r.skipSized(); r.ub(); r.ub(); r.u8();
+        const chars = r.ub(); r.ub();
+        let prefetch: i64 = 0; if ((flags & OAC_LOB_PREFETCH) !== 0) { prefetch = chars; }
+        list.push({ kind: kind, prefetch: prefetch });
+    }
+    return list;
+}
+/** The bind metadata of an execute (one entry per bind: its Oracle type). */
+function bindKinds(r: mut T.Reader, count: i64, wideScale: bool): Vec<i64> throws string {
+    const list = readOacs(r, count, wideScale);
+    return list.map(o => o.kind);
+}
+/** One row of bind values. A LOB bind is a locator: the content of the session's LOB it names. */
+function bindRow(s: mut Session, kinds: Vec<i64>): Vec<Option<string>> throws string {
+    const m = s.r.u8(); if (m !== T.MSG_ROW_DATA) { throw "expected bind data"; }
+    let values: Vec<Option<string>> = [];
+    for (const kind of kinds) {
+        if (kind === 112 || kind === 113) {
+            const n = s.r.ub();
+            if (n === 0) { values.push(undefined); continue; }
+            const place = s.r.bytes();
+            if (place === undefined) { values.push(undefined); } else {
+                const id = T.locatorId(place);
+                if (!lobAt(s, id)) { throw "unknown LOB"; }
+                if (s.lobs[id - 1].clob) {
+                    values.push(T.fromUtf16be(s.lobs[id - 1].data));
+                } else {
+                    values.push(`\\x${hexEncode(s.lobs[id - 1].data)}`);
+                }
+            }
+            continue;
+        }
+        const b = s.r.bytes();
+        if (b === undefined) { values.push(undefined); } else { values.push(bindText(kind, b)); }
+    }
+    return values;
+}
+
+/** Skips up to `count` null values where a client sends placeholders for outputs. */
+function skipNulls(r: mut T.Reader, count: i64): void {
+    for (const i of range(0, count)) { if (r.at < r.data.length && r.data[r.at] === 0u) { r.at += 1; } }
+}
+
+/** The SQL of an execute whose header is read: the text is sized by `length`, and either follows as is or as a TTC byte string. */
+function statementText(r: mut T.Reader, length: i64): string throws string {
+    r.need(length + 1);
+    // After the text come the 13 integers of the call; the first is a length byte below 9, a prefix is a length byte too, but of
+    // the text, which is longer.
+    const first = r.data[r.at];
+    if (r.data.length - r.at > length && r.data[r.at + length] <= 8u && !(first === 254u)) {
+        return T.textOf(r.raw(length));
+    }
+    const b = r.bytes();
+    if (b !== undefined) { return T.textOf(b); } else { return ""; }
+}
+
+/** An execute (EXECUTE, 94). */
+function execute(s: mut Session): bytes throws string {
+    const options = s.r.ub(); let id = s.r.ub();
+    s.r.u8(); const length = s.r.ub(); s.r.u8(); s.r.ub(); s.r.u8(); s.r.u8();
+    s.r.ub(); const prefetch = s.r.ub(); s.r.ub();
+    s.r.u8(); const binds = s.r.ub();
+    for (const i of range(0, 5)) { s.r.u8(); }
+    s.r.u8(); const defines = s.r.ub(); s.r.ub();
+    s.r.u8(); s.r.u8(); s.r.u8(); s.r.ub(); s.r.u8(); s.r.ub(); s.r.ub();
+    const asked = s.r.u8(); s.r.ub(); s.r.u8();
+    s.wantCounts = asked !== 0;
+    s.r.u8(); s.r.ub(); s.r.u8(); s.r.ub(); s.r.u8();
+    // The last two fields are of field version 12.2 EXT1 (18c) and later.
+    if (s.version >= FIELD_12_2_EXT1) { s.r.u8(); s.r.ub(); }
+    let sql = ""; let fresh = false;
+    if (length > 0) { sql = statementText(s.r, length); fresh = true; }
+    let al8i4: Vec<i64> = []; for (const i of range(0, 13)) { al8i4.push(s.r.ub()); }
+    if (!fresh && !cursorAt(s, id)) { return failure(s, ERR_INVALID_CURSOR, "ORA-01001: invalid cursor"); }
+    if (id === 0 || !cursorAt(s, id)) { id = newCursor(s); }
+    if (fresh) {
+        s.cursors[id - 1].used = true;
+        s.cursors[id - 1].sql = sql;
+        s.cursors[id - 1].kind = T.kindOf(sql);
+        s.cursors[id - 1].columns = [];
+        s.cursors[id - 1].prepared = false;
+        s.cursors[id - 1].held = []; s.cursors[id - 1].prefetch = 0;
+    }
+    // A cursor a block returned has no statement: its rows are held.
+    if (!fresh && s.cursors[id - 1].sql === "" && s.cursors[id - 1].prepared) {
+        s.r.skipRest();
+        let wanted = prefetch; if (wanted <= 0) { wanted = 10; }
+        const held = hold(s, id, wanted, b"", 34u);
+        return endOfRows(s, id, held, false, true);
+    }
+    s.cursors[id - 1].defs = [];
+    if (defines > 0) {
+        const defs = readOacs(s.r, defines, s.wideScale);
+        s.cursors[id - 1].prefetch = 0;
+        for (const d of defs) { if (d.prefetch > 0) { s.cursors[id - 1].prefetch = d.prefetch; } }
+        for (const d of defs) { s.cursors[id - 1].defs.push(d.kind); }
+    }
+    let kinds: Vec<i64> = [];
+    if (defines === 0 && binds > 0) { kinds = bindKinds(s.r, binds, s.wideScale); s.cursors[id - 1].binds = kinds; }
+    // A repeated execute may send values only: the bind types of the first execute stand.
+    else if (defines === 0 && fresh) { s.cursors[id - 1].binds = []; }
+    else if (defines === 0) { kinds = s.cursors[id - 1].binds; }
+    let rowsOfBinds: Vec<Vec<Option<string>>> = [];
+    // The INTO binds of a RETURNING clause are outputs: a client sends no value for them, or a null for each.
+    let outs = s.cursors[id - 1].returning;
+    if (fresh) {
+        outs = 0;
+        if (s.cursors[id - 1].kind === 3) {
+            const parts = T.returningInto(sql);
+            if (parts.length === 2) { outs = parts[1].split(",").length; }
+        }
+        if (outs > 0 && binds === 0) {
+            s.r.skipRest();
+            return failure(s, 1008, "ORA-01008: not all variables bound");
+        }
+    }
+    // A client that has only INTO binds may send no bind row at all.
+    let valued = kinds.length - outs; if (binds === 0) { valued = kinds.length; }
+    const more = s.r.at < s.r.data.length;
+    if ((binds > 0 && (binds > outs || more)) || (binds === 0 && valued > 0 && more)) {
+        let n: i64 = 1; if (s.cursors[id - 1].kind !== 1 && al8i4[1] > 1) { n = al8i4[1]; }
+        for (const i of range(0, n)) {
+            rowsOfBinds.push(bindRow(s, kinds.slice(0, valued)));
+            skipNulls(s.r, outs);
+        }
+    }
+    s.cursors[id - 1].fetch = (options & OPTION_FETCH) !== 0;
+    s.cursors[id - 1].defined = defines > 0;
+    // The rows to send now: the header's prefetch, or for an execute that defines its columns, the iteration count.
+    let rows = prefetch; if (rows <= 0 && s.cursors[id - 1].fetch) { rows = al8i4[1]; }
+    if (rows <= 0 || s.cursors[id - 1].kind !== 1) { rows = 0; }
+    if (rows > PREFETCH_MAX) { rows = PREFETCH_MAX; }
+    const commit = (options & OPTION_COMMIT) !== 0;
+    let params: Vec<Option<string>> = []; if (rowsOfBinds.length > 0) { params = rowsOfBinds[0]; }
+    // INSERT ... RETURNING x INTO :n: the INTO binds are outputs the client reads from the rows RETURNING gives.
+    if (fresh && s.cursors[id - 1].kind === 3) {
+        const parts = T.returningInto(s.cursors[id - 1].sql);
+        if (parts.length === 2) {
+            s.cursors[id - 1].returning = outs; s.cursors[id - 1].sql = parts[0];
+            kinds = kinds.slice(0, kinds.length - outs); s.cursors[id - 1].binds = kinds;
+        }
+    }
+    if (fresh && outs === 0) { s.cursors[id - 1].returning = 0; }
+    let text = s.cursors[id - 1].sql;
+    if (binds > 0) { text = positionalBinds(text, binds - s.cursors[id - 1].returning); }
+    s.cursors[id - 1].sql = text;
+    s.cursors[id - 1].total = 0; s.counts = []; s.code = 0;
+    let result = b"";
+    for (const k of range(0, maxI64(1, rowsOfBinds.length))) {
+        if (rowsOfBinds.length > 0) { params = rowsOfBinds[k]; }
+        result = run(s, id, fresh && k === 0, params, rows, commit, defines === 0);
+        // The first row that fails ends the array: its error is the answer, and no later row runs.
+        if (s.code !== 0 && s.code !== ERR_NO_DATA) { break; }
+    }
+    return result;
+}
+
+/** A re-execute (REEXECUTE, 4; REEXECUTE_AND_FETCH, 78): the cursor's statement with new binds. */
+function reexecute(s: mut Session, fetch: bool): bytes throws string {
+    const id = s.r.ub(); const iterations = s.r.ub(); const first = s.r.ub(); const second = s.r.ub();
+    if (!cursorAt(s, id)) { return failure(s, ERR_INVALID_CURSOR, "ORA-01001: invalid cursor"); }
+    s.cursors[id - 1].fetch = true;
+    const kinds = s.cursors[id - 1].binds;
+    let rowsOfBinds: Vec<Vec<Option<string>>> = [];
+    if (kinds.length > 0) {
+        let n = iterations;
+        if (fetch || n < 1) { n = 1; }
+        for (const i of range(0, n)) { rowsOfBinds.push(bindRow(s, kinds)); }
+    }
+    let rows: i64 = 0; if (fetch) { rows = iterations; }
+    let result = b""; let params: Vec<Option<string>> = [];
+    s.cursors[id - 1].total = 0; s.counts = []; s.code = 0;
+    for (const k of range(0, maxI64(1, rowsOfBinds.length))) {
+        if (rowsOfBinds.length > 0) { params = rowsOfBinds[k]; }
+        result = run(s, id, !s.cursors[id - 1].prepared, params, rows, (second & 1) !== 0, false);
+        if (s.code !== 0 && s.code !== ERR_NO_DATA) { break; }
+    }
+    return result;
+}
+
+/** A fetch (FETCH, 5). */
+function fetch(s: mut Session): bytes throws string {
+    const id = s.r.ub(); const rows = s.r.ub();
+    if (!cursorAt(s, id)) { return failure(s, ERR_INVALID_CURSOR, "ORA-01001: invalid cursor"); }
+    if (s.cursors[id - 1].sent >= s.cursors[id - 1].held.length) {
+        let out = b"";
+        errorInfo(out, s, id, ERR_NO_DATA, s.cursors[id - 1].sent, "ORA-01403: no data found");
+        return out;
+    }
+    return endOfRows(s, id, hold(s, id, rows, b"", 2u), false, false);
+}
+
+/** The piggybacks before a request: the cursors the client closed, and session settings. */
+function piggyback(s: mut Session, code: i64): bool throws string {
+    s.r.u8(); tokenNumber(s);
+    // 105 closes cursors; 120 (the client's statement cache) does the same, with the same list.
+    if (code === T.FUNC_CLOSE_CURSORS || code === T.FUNC_CLOSE_CACHED) {
+        s.r.u8(); const n = s.r.ub();
+        for (const i of range(0, n)) {
+            const id = s.r.ub();
+            if (cursorAt(s, id)) { s.cursors[id - 1].used = false; s.cursors[id - 1].held = []; }
+        }
+        return true;
+    }
+    // A LOB operation sent ahead of a call (the client frees the temporary LOBs of a closed result): its answer is not sent.
+    if (code === T.FUNC_LOB_OP) { lobOp(s); return true; }
+    if (code === 152) { s.r.u8(); s.r.ub(); s.r.bytes(); return true; }
+    // JDBC's client settings, sent before a request: three flags, a length byte and that many bytes.
+    if (code === 191) {
+        s.r.u8();
+        s.r.u8();
+        s.r.u8();
+        const n = s.r.u8();
+        s.r.u8();
+        s.r.raw(n);
+        return true;
+    }
+    if (code === 135) {
+        s.r.u8(); s.r.u8(); s.r.ub();
+        let present: Vec<bool> = [];
+        for (const i of range(0, 3)) { const p = s.r.u8(); s.r.ub(); present.push(p !== 0); }
+        s.r.u8(); s.r.ub(); s.r.u8(); s.r.ub();
+        for (const p of present) { if (p) { s.r.bytes(); } }
+        return true;
+    }
+    throw `unsupported piggyback ${code}`;
+}
+
+// ---- Logon -----------------------------------------------------------------------------------
+
+type Auth = { user: string; mode: i64; pairs: Vec<T.KeyValue>; };
+
+function authRequest(r: mut T.Reader): Auth throws string {
+    const flag = r.u8();
+    const length = r.ub(); const mode = r.ub(); r.u8(); const count = r.ub(); r.u8(); r.u8();
+    // The user is sent with a length byte (Oracle's own clients) or as exactly `length` bytes (JDBC).
+    let user = "";
+    if (length > 0) {
+        r.need(1);
+        if (i64(r.data[r.at]) === length) { user = r.text(); } else { user = T.textOf(r.raw(length)); }
+    }
+    let pairs: Vec<T.KeyValue> = []; for (const i of range(0, count)) { pairs.push(r.keyValue()); }
+    return { user: user, mode: mode, pairs: pairs };
+}
+function pairOf(a: Auth, key: string): string {
+    for (const p of a.pairs) { if (p.key === key) { return p.value; } }
+    return "";
+}
+function parameters(out: mut bytes, pairs: Vec<T.KeyValue>): void {
+    out.push(u64(T.MSG_PARAMETER)); ub(out, pairs.length);
+    for (const p of pairs) { T.writeKeyValue(out, p.key, utf8(p.value), p.flags); }
+}
+
+/** The password logon (O5LOGON) against the SQL roles; the role of the session ("" for the bootstrap superuser), or none. */
+function logon(s: mut Session, shared: Shared, options: Options): Option<string> throws string {
+    // Phase one: the verifier's salt and the server's half of the session key.
+    const m = s.r.u8(); if (m !== T.MSG_FUNCTION) { throw "expected a logon request"; }
+    const f = s.r.u8();
+    s.r.u8();
+    tokenNumber(s);
+    if (f !== T.FUNC_AUTH_PHASE_ONE) { throw "expected the first logon request"; }
+    const one = authRequest(s.r);
+    const texts = shared.roles.load();
+    const fresh = (random(s, 16));
+    const challenge = oracleChallenge(texts, options.password, one.user, fresh);
+    if (challenge === undefined) {
+        const denied = failure(
+            s, ERR_LOGON_DENIED, "ORA-01017: invalid credential or not authorized; logon denied"
+        );
+        s.r.send(denied);
+        return undefined;
+    } else {
+        const half = random(s, 32); const salt = random(s, 16);
+        const hash = challenge[1];
+        const sessionKey = hexEncode(O5.aesCbc(true, hash, half)).toUpperCase();
+        let out = b"";
+        parameters(
+            out,
+            [
+                { key: "AUTH_SESSKEY", value: sessionKey, flags: 0 },
+                { key: "AUTH_VFR_DATA", value: hexEncode(challenge[0]).toUpperCase(), flags: O5.VERIFIER_12C },
+                { key: "AUTH_PBKDF2_CSK_SALT", value: hexEncode(salt).toUpperCase(), flags: 0 },
+                { key: "AUTH_PBKDF2_VGEN_COUNT", value: "4096", flags: 0 },
+                { key: "AUTH_PBKDF2_SDER_COUNT", value: "3", flags: 0 }
+            ]
+        );
+        errorInfo(out, s, 0, 0, 0, ""); s.r.send(out);
+        // Phase two: the client's half and the password under the combined key.
+        const m2 = s.r.u8();
+        if (m2 !== T.MSG_FUNCTION) { throw "expected the second logon request"; }
+        const f2 = s.r.u8();
+        s.r.u8();
+        tokenNumber(s);
+        if (f2 !== T.FUNC_AUTH_PHASE_TWO) { throw "expected the second logon request"; }
+        const two = authRequest(s.r);
+        // Whole blocks only, as the password below: aesCbc asserts it, and a client before its logon ended the process.
+        const sealed = hexDecode(pairOf(two, "AUTH_SESSKEY")) ?? b"";
+        if (sealed.length < 32 || sealed.length % 16 !== 0) { return undefined; }
+        const theirs = O5.aesCbc(false, hash, sealed);
+        const combo = O5.comboKey(theirs, half, salt, 3);
+        const secret = hexDecode(pairOf(two, "AUTH_PASSWORD")) ?? b"";
+        if (secret.length < 32 || secret.length % 16 !== 0) { return undefined; }
+        const plain = O5.aesCbc(false, combo, secret);
+        const pad = i64(plain[plain.length - 1]);
+        if (pad < 1 || pad > 16 || plain.length - pad < 16) { return undefined; }
+        for (const k of range(plain.length - pad, plain.length)) { if (i64(plain[k]) !== pad) { return undefined; } }
+        const password = plain.slice(16, plain.length - pad);
+        const role = passwordLogin(shared.roles.load(), options.password, one.user, password);
+        if (role === undefined) {
+            const denied = failure(
+                s, ERR_LOGON_DENIED, "ORA-01017: invalid credential or not authorized; logon denied"
+            );
+            s.r.send(denied);
+            return undefined;
+        } else {
+            const proof = hexEncode(
+                O5.aesCbc(true, combo, O5.padded((random(s, 16)) + utf8("SERVER_TO_CLIENT")))
+            ).toUpperCase();
+            let done = b"";
+            parameters(
+                done,
+                [
+                    { key: "AUTH_SVR_RESPONSE", value: proof, flags: 0 },
+                    { key: "AUTH_VERSION_NO", value: `${DATABASE_VERSION}`, flags: 0 },
+                    { key: "AUTH_SESSION_ID", value: "1", flags: 0 },
+                    { key: "AUTH_SERIAL_NUM", value: "1", flags: 0 },
+                    { key: "AUTH_DB_ID", value: "1", flags: 0 },
+                    { key: "AUTH_SC_DBUNIQUE_NAME", value: "vokdb", flags: 0 },
+                    { key: "AUTH_SC_INSTANCE_NAME", value: "vokdb", flags: 0 },
+                    { key: "AUTH_SC_SERVICE_NAME", value: "vokdb", flags: 0 },
+                    { key: "AUTH_SC_SERVER_HOST", value: "vokdb", flags: 0 },
+                    { key: "AUTH_SC_INSTANCE_ID", value: "1", flags: 0 },
+                    { key: "AUTH_INSTANCENAME", value: "vokdb", flags: 0 },
+                    { key: "AUTH_MAX_OPEN_CURSORS", value: "300", flags: 0 },
+                    { key: "AUTH_MAX_IDEN_LENGTH", value: "128", flags: 0 }
+                ]
+            );
+            errorInfo(done, s, 0, 0, 0, ""); s.r.send(done);
+            s.user = one.user;
+            // The session settings the client sends with the logon (ALTER SESSION ...).
+            return role;
+        }
+    }
+}
+function random(s: mut Session, n: i64): bytes throws string {
+    return sys.randomBytes(n).mapErr(e => `no random bytes: ${e.reason()}`);
+}
+
+// ---- Connection ------------------------------------------------------------------------------
+
+/** The client's CONNECT, answered with ACCEPT; the connect data is not used (every service is this database). */
+function accept(w: mut T.Wire): bool throws string {
+    const p = w.receive();
+    if (p.kind !== T.PACKET_CONNECT || p.body.length < 20) { throw "not a TNS connect"; }
+    const version = i64(p.body.readU16BE(0));
+    if (version < 315) { throw "TNS version too old"; }
+    const length = i64(p.body.readU16BE(16)); const offset = i64(p.body.readU16BE(18));
+    // Connect data too long for the packet follows in a DATA packet.
+    if (offset + length > p.body.length + 8) { let more = w.receive(); }
+    let v = T.TNS_VERSION; if (version < v) { v = version; }
+    // Bytes 12-19 are the SDU, the TDU, the history and the length of the accept data (none); the data offset is the packet's end.
+    let body = b""; writeU16BE(body, u64(v)); writeU16BE(body, 0u);
+    for (const i of range(0, 8)) { body.push(0u); }
+    writeU16BE(body, 61u);
+    body.push(0u); for (const i of range(0, 9)) { body.push(0u); }
+    writeU32BE(body, u64(T.SDU));
+    // The TDU, the compression flag (off) and the flags (no fast logon, no end-of-response), then 16 bytes that the ojdbc driver reads.
+    writeU32BE(body, u64(T.SDU)); body.push(0u); writeU32BE(body, 0u);
+    for (const i of range(0, 16)) { body.push(0u); }
+    w.send(T.PACKET_ACCEPT, 0, body);
+    w.large = true; return true;
+}
+
+/** The Oracle Net services answer (ANO): drivers that offer encryption and checksums first send their request, which starts with the bytes DE AD BE EF.
+ * The server offers none of them (authentication, encryption and integrity "not available"), as a listener without those services does. */
+const NET_SERVICES = "deadbeef007500000000000400000400030000000000040005171a300000020006001f000e0001deadbeef00030000000200040001000100020000000000040005171a300000020006fbff000200020000000000040005171a30000001000200000300020000000000040005171a30000001000200";
+
+/** The protocol and data types exchange that precedes the logon. */
+function negotiate(s: mut Session): bool throws string {
+    let m = s.r.u8();
+    if (m === 222) {
+        s.r.raw(3); const size = s.r.be(2); s.r.raw(size - 6);
+        s.r.send(hexDecode(NET_SERVICES) ?? b"");
+        m = s.r.u8();
+    }
+    if (m !== T.MSG_PROTOCOL) { throw "expected the protocol message"; }
+    let out = b""; out.push(u64(T.MSG_PROTOCOL)); out.push(6u); out.push(0u); out += utf8("VokDB"); out.push(0u);
+    out.push(105u); out.push(3u); out.push(1u); out.push(0u); out.push(0u);
+    out.push(0u); out.push(11u); for (const i of range(0, 9)) { out.push(0u); } out.push(7u); out.push(208u);
+    T.writeBytes(out, T.compileCaps(T.FIELD_VERSION)); T.writeBytes(out, T.runtimeCaps());
+    s.r.send(out);
+    const d = s.r.u8(); if (d !== T.MSG_DATA_TYPES) { throw "expected the data types message"; }
+    s.r.raw(2); s.r.raw(2); const encodings = s.r.u8();
+    // A client that does not convert lengths (bit 2: JDBC) takes the scale of a column as a TTC integer, not a byte.
+    s.wideScale = (encodings & 2) === 0;
+    const caps = (s.r.bytes()) ?? b""; s.r.bytes();
+    s.version = T.FIELD_VERSION; if (caps.length > 7 && i64(caps[7]) < s.version) { s.version = i64(caps[7]); }
+    let reply = b""; reply.push(u64(T.MSG_DATA_TYPES));
+    while (true) {
+        const t = s.r.be(2); if (t === 0) { break; }
+        const conv = s.r.be(2); writeU16BE(reply, u64(t)); writeU16BE(reply, u64(conv));
+        if (conv !== 0) { const rest = s.r.raw(4); reply += rest; }
+    }
+    writeU16BE(reply, 0u);
+    s.r.send(reply);
+    return true;
+}
+
+/** A TNS connection of the server, with the bytes already read from it.
+ * Serves the TNS client CLIENT, whose first bytes are FIRST; its statements run on PEER, a stream to the server's loop. */
+export function serveTns(
+    client: Stream, first: bytes, peer: Stream, options: Options, shared: Shared, token: bytes
+): void {
+    let wire = T.wireOf(client); wire.buffer = first;
+    try { serve(wire, peer, options, shared, token); } catch {}
+    peer.dispose();
+    client.dispose();
+}
+
+function serve(
+    wire: T.Wire, peer: Stream, options: Options, shared: Shared, token: bytes
+): bool throws string {
+    let w = wire;
+    accept(w);
+    let s: Session = {
+        r: T.readerOf(w),
+        pg: T.wireOf(wire.stream),
+        status: 73u,
+        user: "",
+        cursors: [],
+        named: new Map<string, Named>(),
+        prepares: 0,
+        userTx: false,
+        sequence: 0,
+        version: 13,
+        wideScale: false,
+        wantCounts: false,
+        counts: [],
+        code: 0,
+        lobs: [],
+        lobBytes: 0,
+        lobFloor: 0
+    };
+    negotiate(s);
+    const login = logon(s, shared, options);
+    if (login === undefined) { return false; }
+    const role = login;
+    s.pg = T.wireOf(peer);
+    const dialect = `oracle\u0000${role}\u0000${s.user}`;
+    s.pg.stream.write(proxyHello(token, dialect, undefined)).mapErr(e => `no session: ${e.reason()}`);
+    return loop(s);
+}
+
+/** The answer to the version request (JDBC's getDatabaseProductVersion): the banner, the version number and the status. */
+function versionReply(s: Session): bytes {
+    const banner = utf8(`${BANNER}\n${BANNER_VERSION}`); let out = b"";
+    out.push(u64(T.MSG_PARAMETER)); ub(out, banner.length);
+    // A client that converts lengths and does not send the token number (go-ora, field version below 18) reads the banner as
+    // a CLR; JDBC (every version) and the later clients read its bytes.
+    if (s.wideScale || s.version >= FIELD_23_1_EXT_1) { out += banner; } else { T.writeBytesBy(out, banner, s.r.big); }
+    ub(out, DATABASE_VERSION);
+    out.push(u64(T.MSG_STATUS)); ub(out, CALL_DONE); ub(out, s.sequence);
+    return out;
+}
+
+// ---- Table descriptions ----------------------------------------------------------------------
+
+/** A table column as the description of a table tells it (JDBC asks for it to find the columns of generated keys). */
+type Described = { name: string; kind: i64; size: i64; precision: i64; scale: i64; nullable: bool; text: bool; };
+
+function zeros(out: mut bytes, n: i64): void { for (const i of range(0, n)) { out.push(0u); } }
+/** A length and the bytes: nothing when empty. */
+function sized(out: mut bytes, data: bytes): void {
+    ub(out, data.length);
+    if (data.length > 0) { T.writeBytes(out, data); }
+}
+/** The head of one entry of a description: its kind, a count, the owner and name it names, its object id, and two flags. */
+function entryHead(out: mut bytes, kind: i64, count: i64, owner: string, name: string, id: i64): void {
+    ub(out, 1); out.push(39u); out.push(u64(kind));
+    ub(out, 7);
+    out.push(7u);
+    pinnedDate(out);
+    ub(out, count); sized(out, utf8(owner)); sized(out, utf8(name)); ub(out, id); zeros(out, 2);
+}
+function cellText(row: Vec<Option<bytes>>, i: i64): string {
+    const b = row[i];
+    if (b !== undefined) { return string(b); } else { return ""; }
+}
+/** Oracle's description of a column from its dictionary row: name, type, length, precision, scale, nullable, characters. */
+function describedColumn(row: Vec<Option<bytes>>): Described {
+    const text = (i: i64): string => cellText(row, i);
+    const declared = text(1).toUpperCase();
+    const length = parseI64(text(2)).valueOr(0);
+    const scale = parseI64(text(4)).valueOr(0);
+    let c: Described = {
+        name: text(0),
+        kind: 1,
+        size: length,
+        precision: 0,
+        scale: parseI64(text(6)).valueOr(0),
+        nullable: text(5) !== "N",
+        text: true
+    };
+    if (declared.startsWith("NUMBER") || declared === "FLOAT") {
+        c.kind = 2;
+        c.size = 22;
+        c.text = false;
+        c.precision = parseI64(text(3)).valueOr(0);
+        c.scale = scale;
+        if (text(3) === "" && text(4) === "") { c.scale = 0 - 127; }
+    }
+    else if (declared === "CHAR" || declared === "NCHAR") { c.kind = 96; }
+    else if (declared === "DATE") { c.kind = 12; c.size = 7; c.text = false; c.scale = 0; }
+    else if (declared.startsWith("TIMESTAMP")) {
+        c.kind = 180;
+        c.size = 11;
+        c.text = false;
+        c.precision = scale;
+        c.scale = scale;
+        if (declared.includes("LOCAL TIME ZONE")) {
+            c.kind = 231;
+        } else if (declared.includes("TIME ZONE")) {
+            c.kind = 181;
+            c.size = 13;
+        }
+    }
+    else if (declared === "CLOB" || declared === "NCLOB") { c.kind = 112; c.size = 114; c.scale = 0; }
+    else if (declared === "BLOB") { c.kind = 113; c.size = 114; c.text = false; c.scale = 0; }
+    else if (declared === "BINARY_FLOAT") { c.kind = 100; c.size = 4; c.text = false; c.scale = 0; }
+    else if (declared === "BINARY_DOUBLE") { c.kind = 101; c.size = 8; c.text = false; c.scale = 0; }
+    else if (declared === "RAW") { c.kind = 23; c.text = false; c.scale = 0; }
+    return c;
+}
+/** The message that describes a table: one nested structure, as Oracle writes it, with an entry for each column. */
+function tableDescription(out: mut bytes, owner: string, table: string, columns: Vec<Described>, version: i64): void {
+    // The zero bytes after each column and at the end grow with the field version of the client: 19c, 23.1 and 23.4.
+    let columnTail: i64 = 17; let tail: i64 = 30;
+    if (version >= FIELD_23_4) {
+        columnTail = 24;
+        tail = 32;
+    } else if (version >= FIELD_23_1) {
+        columnTail = 20;
+        tail = 31;
+    }
+    const id: i64 = 70000;
+    out.push(u64(T.MSG_PARAMETER)); ub(out, 1);
+    entryHead(out, 1, 0, owner, table, id); zeros(out, 1);
+    ub(out, 1); out.push(126u); ub(out, id); ub(out, 0);
+    ub(out, 1); out.push(208u);
+    entryHead(out, 11, 0, "", "", 0);
+    ub(out, 1);
+    out.push(11u);
+    out.push(1u);
+    ub(out, columns.length + 1);
+    out.push(208u);
+    entryHead(out, 0, 2, "", "", 0); zeros(out, 21);
+    for (const c of columns) {
+        entryHead(out, 9, 2, "", "", 0); zeros(out, 7); ub(out, 1);
+        out.push(160u);
+        ub(out, c.size);
+        ub(out, c.kind);
+        sized(out, utf8(c.name));
+        out.push(u64(c.precision));
+        T.writeSb(out, c.scale);
+        if (c.nullable) { out.push(1u); } else { out.push(0u); }
+        zeros(out, 3); if (c.text) { ub(out, T.CHARSET_UTF8); out.push(1u); } else { zeros(out, 2); }
+        zeros(out, 4); ub(out, 4); zeros(out, columnTail);
+    }
+    zeros(out, 20); ub(out, columns.length); ub(out, 6); zeros(out, 5); ub(out, 9); zeros(out, tail);
+}
+/** Function 119: the description of the table the client names, from the dictionary of the session. */
+function describeTable(s: mut Session): bytes throws string {
+    s.r.u8(); const length = s.r.ub(); s.r.u8(); s.r.ub(); s.r.u8(); s.r.ub();
+    const name = T.textOf(s.r.raw(length)).toUpperCase();
+    let out = b"";
+    if (name.includes("'")) {
+        errorInfo(out, s, 0, 942, 0, "ORA-00942: table or view does not exist");
+        return out;
+    }
+    let q = b"";
+    simpleQuery(
+        q,
+        `select column_name, data_type, to_char(data_length), to_char(data_precision), to_char(data_scale), nullable, to_char(char_length), user from user_tab_columns where table_name = '${name}' order by column_id`
+    );
+    pgWrite(s, q); const o = collect(s, 1);
+    if (o.code !== 0 || o.rows.length === 0) {
+        errorInfo(out, s, 0, 942, 0, "ORA-00942: table or view does not exist");
+        return out;
+    }
+    tableDescription(out, cellText(o.rows[0], 7).toUpperCase(), name, o.rows.map(r => describedColumn(r)), s.version);
+    errorInfo(out, s, 0, 0, 0, "");
+    return out;
+}
+
+// ---- LOB operations (LOB_OP, 96) -------------------------------------------------------------
+
+const ERR_BAD_LOCATOR: i64 = 22275;
+
+/** One operation on a LOB. The request names the LOB by its locator; the answer is the locator, the amount the operation
+ * covered, and for a read the data before them. Offsets and amounts count units (16-bit units of a CLOB, bytes of a BLOB). */
+function lobOp(s: mut Session): bytes throws string {
+    s.r.u8(); const length = s.r.ub();
+    s.r.u8(); s.r.ub(); s.r.ub(); s.r.ub();
+    const hasCharset = (s.r.u8()) !== 0; s.r.u8(); s.r.u8();
+    // The high bits of the operation are flags (0x80000: of a batch of locators).
+    const op = (s.r.ub()) & 524287;
+    s.r.u8(); const scns = s.r.ub();
+    const from = s.r.ub(); const to = s.r.ub();
+    const wantAmount = (s.r.u8()) !== 0;
+    s.r.raw(6);
+    const place = s.r.raw(length);
+    // The tail: the amount of a read, trim or write, and the data of a write (a message of its own).
+    let amount: i64 = 0; let data = b"";
+    if (op === T.LOB_CREATE_TEMP) { s.r.skipRest(); }
+    // A client may send the character set and the SCN after the locator.
+    else if (hasCharset) { s.r.ub(); }
+    if (op !== T.LOB_CREATE_TEMP) { for (const i of range(0, scns)) { s.r.ub(); } }
+    if (wantAmount && (op === T.LOB_READ || op === T.LOB_TRIM || op === T.LOB_WRITE)) { amount = s.r.ub(); }
+    if (op === T.LOB_WRITE) {
+        const m = s.r.u8(); if (m !== 14) { throw "expected LOB data"; }
+        const b = s.r.bytes();
+        if (b !== undefined) { data = b; }
+    }
+    let out = b"";
+    if (op === T.LOB_CREATE_TEMP) {
+        const clob = to !== 113;
+        let made = T.locator(lobStore(s, b"", clob), clob);
+        while (made.length < length) { made.push(0u); }
+        out.push(u64(T.MSG_PARAMETER)); out += made;
+        if (clob) { ub(out, T.CHARSET_UTF8); } else { ub(out, 1); }
+        out.push(1u); out.push(12u); out.push(1u); out.push(1u);
+        errorInfo(out, s, 0, 0, 0, "");
+        return out;
+    }
+    const id = T.locatorId(place);
+    if (!lobAt(s, id)) {
+        errorInfo(out, s, 0, ERR_BAD_LOCATOR, 0, "ORA-22275: invalid LOB locator specified");
+        return out;
+    }
+    const lob = s.lobs[id - 1]; const w = lobWidth(lob); const units = lobUnits(lob);
+    let start = from - 1; if (start < 0) { start = 0; }
+    if (op === T.LOB_GET_LENGTH) { amount = units; }
+    else if (op === T.LOB_GET_CHUNK_SIZE) { amount = LOB_CHUNK; }
+    else if (op === T.LOB_READ) {
+        let n = amount; if (start >= units) { n = 0; } else if (start + n > units) { n = units - start; }
+        if (n === 0) { errorInfo(out, s, 0, ERR_NO_DATA, 0, "ORA-01403: no data found"); return out; }
+        out.push(14u); T.writeChunks(out, lob.data.slice(start * w, (start + n) * w), s.r.big);
+        amount = n;
+    }
+    else if (op === T.LOB_WRITE) {
+        let content = lob.data;
+        while (content.length < start * w) {
+            if (lob.clob) { content.push(0u); content.push(32u); } else { content.push(0u); }
+        }
+        const head = content.slice(0, start * w); const end = start * w + data.length;
+        let rest = b""; if (end < content.length) { rest = content.slice(end, content.length); }
+        lobSet(s, id, head + data + rest);
+        amount = data.length / w;
+    }
+    else if (op === T.LOB_TRIM) {
+        if (amount < units) { lobSet(s, id, lob.data.slice(0, amount * w)); } else { amount = units; }
+    }
+    else if (op === T.LOB_FREE_TEMP) { lobSet(s, id, b""); }
+    out.push(u64(T.MSG_PARAMETER)); out += place;
+    if (hasCharset) { ub(out, T.CHARSET_UTF8); }
+    if (wantAmount) { T.writeSb(out, amount); }
+    if (op === T.LOB_IS_OPEN) { out.push(1u); }
+    errorInfo(out, s, 0, 0, 0, "");
+    return out;
+}
+
+/** The token number that function and piggyback headers carry from field version 18 on. */
+function tokenNumber(s: mut Session): bool throws string {
+    if (s.version >= FIELD_23_1_EXT_1) { s.r.ub(); }
+    return true;
+}
+
+/** The requests of one session, until it logs off or the link ends. */
+function loop(s: mut Session): bool throws string {
+    while (true) {
+        let m = s.r.u8();
+        while (m === T.MSG_PIGGYBACK) { const code = s.r.u8(); piggyback(s, code); m = s.r.u8(); }
+        if (m !== T.MSG_FUNCTION) { throw `unexpected TTC message ${m}`; }
+        const code = s.r.u8(); s.sequence = i64(s.r.u8()); tokenNumber(s);
+        let reply = b"";
+        if (code === T.FUNC_EXECUTE) { reply = execute(s); }
+        else if (code === 4) { reply = reexecute(s, false); }
+        else if (code === 78) { reply = reexecute(s, true); }
+        else if (code === T.FUNC_FETCH) { reply = fetch(s); }
+        else if (code === T.FUNC_COMMIT || code === T.FUNC_ROLLBACK) {
+            const o = finish(s, code === T.FUNC_COMMIT);
+            errorInfo(reply, s, 0, o.code, 0, o.message);
+        }
+        else if (code === T.FUNC_LOGOFF) {
+            errorInfo(reply, s, 0, 0, 0, "");
+            s.r.send(reply);
+            return true;
+        }
+        else if (code === T.FUNC_LOB_OP) { reply = lobOp(s); }
+        else if (code === 119) { reply = describeTable(s); }
+        else if (code === 59) { s.r.skipRest(); reply = versionReply(s); }
+        else if (code === 147) { reply.push(u64(T.MSG_STATUS)); ub(reply, CALL_DONE); ub(reply, s.sequence); }
+        else {
+            s.r.skipRest();
+            reply = failure(s, ERR_UNIMPLEMENTED, `ORA-03001: unimplemented feature (function ${code})`);
+        }
+        s.r.send(reply);
+    }
+}

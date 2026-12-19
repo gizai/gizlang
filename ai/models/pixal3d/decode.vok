@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/pixal3d/decode: Pixal3D's (TRELLIS.2's) latent decoders on one sparse convolution engine (parts/sparse):
+// the shape and texture decoders (a sparse latent up four levels of 2x with ConvNeXt blocks); its sparse structure
+// decoder is TRELLIS' (parts/structure). The texture decoder takes the shape
+// decoder's levels as they are: the same voxels and the same neighbours, made once. Its values become a surface in
+// ./surface.vok.
+import {Gpu} from "@vok/hw/gpu";
+import * as Math from "vok/math";
+import * as Profile from "vok/profile";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {Linear} from "../../netops/linear.vok";
+import {Weights, weights, Norm, plain} from "../../parts/blocks.vok";
+import {silu} from "../../parts/dit.vok";
+import {Grid, Split, Conv, byBounds, byRows, convolution, CHILDREN} from "../../parts/sparse.vok";
+
+// ---- Pieces -------------------------------------------------------------------------------------------------------
+/** The bytes of narrow rows (a norm of a level's features) made at once. */
+const WIDE: i64 = 1 << 28;
+/** The convolution `name` of a sparse checkpoint ([out, 3, 3, 3, in]: offset-major already). */
+function Weights.sparseConv(self: Weights, name: string): Conv throws string {
+    return convolution(self.at(`${name}.weight`, true), self.at(`${name}.bias`, false));
+}
+// ---- The latent decoders ------------------------------------------------------------------------------------------
+/** A ConvNeXt block: conv, norm, linear, SiLU, linear, plus its input. */
+type Next = { conv: Conv; norm: Norm; up: Linear; down: Linear; };
+/** An up block: the children to keep (`subdiv`; the texture decoder takes the shape's), norm, SiLU, conv to 8
+ * children's channels, channel to space, norm, SiLU, conv, plus its input spread and repeated to the new width. */
+type Up = { subdiv: Option<Linear>; norm1: Norm; conv1: Conv; norm2: Norm; conv2: Conv; };
+/** A latent decoder: its latent's linear, its levels' blocks and up blocks, its last linear. */
+export type Decoder = { gpu: Gpu; from: Linear; levels: Vec<Vec<Next>>; ups: Vec<Up>; out: Linear; flat: Vec<Norm>; };
+export function loadDecoder(path: string, gpu: Gpu): Decoder throws string {
+    const w = weights(path, gpu);
+    let levels: Vec<Vec<Next>> = []; let ups: Vec<Up> = []; let flat: Vec<Norm> = [];
+    let i: i64 = 0;
+    while (w.has(`blocks.${i}.0.conv.weight`) || w.has(`blocks.${i}.0.conv1.weight`)) {
+        let blocks: Vec<Next> = []; let j: i64 = 0;
+        while (w.has(`blocks.${i}.${j}.conv.weight`)) {
+            const b = `blocks.${i}.${j}`;
+            blocks.push({ conv: w.sparseConv(`${b}.conv`), norm: w.norm(`${b}.norm`, 1.0e-6), up: w.linear(`${b}.mlp.0`), down: w.linear(`${b}.mlp.2`) });
+            j += 1;
+        }
+        levels.push(blocks);
+        const b = `blocks.${i}.${j}`;
+        if (w.has(`${b}.conv1.weight`)) {
+            const conv2 = w.sparseConv(`${b}.conv2`);
+            ups.push({
+                subdiv: w.has(`${b}.to_subdiv.weight`) ? w.linear(`${b}.to_subdiv`) : undefined,
+                norm1: w.norm(`${b}.norm1`, 1.0e-6), conv1: w.sparseConv(`${b}.conv1`),
+                norm2: plain(gpu, 1.0e-6, conv2.l.weight.shape[0]), conv2: conv2
+            });
+        }
+        i += 1;
+    }
+    const out = w.linear("output_layer");
+    flat.push(plain(gpu, 1.0e-5, out.weight.shape[1]));
+    return { gpu: gpu, from: w.linear("from_latent"), levels: levels, ups: ups, out: out, flat: flat };
+}
+/** What a decoder's levels are: each level's grid and the split to the next. */
+export type Levels = { grids: Vec<Grid>; splits: Vec<Split>; };
+/** The decoded values of latent `x` ([count, channels] F32) on grid `g`: [voxels, outputs] F32 of the last level,
+ * and the levels, taken from `guide` (the shape decoder's) when given, else made by this decoder's subdivisions.
+ * `upTo` stops after that many up blocks: the levels alone (Pixal3D's upsample), no values.
+ *
+ * A level's rows are made a chunk at a time (byRows), so the card holds a level's features and one chunk's wide
+ * rows, never a wide tensor of every voxel: a large object has 4M voxels at 512 and 17M at 1024. The last up block
+ * has no blocks after it, so its rows go straight to the output layer and the last level's features are never held. */
+export type Decoded = { levels: Levels; values: Option<Tensor>; };
+export function Decoder.of(self: Decoder, g: Grid, x: Tensor, guide: Option<Levels>, upTo: i64 = -1): Decoded {
+    let grid = g; let levels: Levels = { grids: [g], splits: [] };
+    let h = self.from.of(x.cast(TensorCore.BF16)).eval();
+    for (const i of range(0, self.levels.length)) {
+        if (upTo >= 0 && i === upTo) { return { levels: levels, values: undefined }; }
+        // The profile's span of a level: its voxels, its blocks and its channels.
+        const span = Profile.begin("pixal3d level"); const voxels = grid.count; const width0 = h.shape[1];
+        for (const b of self.levels[i]) {
+            // The MLP's wide rows are in BF16 with their SiLU; the residual joins the down projection as it is made.
+            const flat = b.conv.flat(grid, h); const was = h; const at = grid;
+            h = byRows(at.count, b.conv.chunk(), (r0: i64, r1: i64): Tensor => {
+                const c = b.up.of(b.norm.plainOf(b.conv.rows(at, flat, r0, r1).eval())).silu().evalIn(TensorCore.BF16);
+                return b.down.of(c).add(TensorLazy.lazy(was.rows(r0, r1))).eval();
+            });
+        }
+        if (i >= self.ups.length) { span.finish(voxels, self.levels[i].length, width0); continue; }
+        const u = self.ups[i]; const from = h; const parent = grid;
+        const split = guide !== undefined ? guide.splits[i] : parent.split(u.subdiv!.of(from.cast(TensorCore.BF16)).eval());
+        const next = split.grid;
+        levels.grids.push(next); levels.splits.push(split); grid = next;
+        if (upTo >= 0 && i + 1 === upTo) { span.finish(voxels, self.levels[i].length, width0); return { levels: levels, values: undefined }; }
+        // The parents go `per` at a time, their children with them: both convolutions' gathered rows stay a chunk.
+        const per = Math.maxI64(1, Math.minI64(u.conv1.chunk(), u.conv2.chunk() / CHILDREN));
+        const bounds = split.bounds(per);
+        const chunks = (make: (p0: i64, p1: i64, r0: i64, r1: i64) => Tensor): Tensor =>
+            byBounds(bounds, (k: i64): Tensor => make(k * per, Math.minI64((k + 1) * per, parent.count), bounds[k], bounds[k + 1]));
+        // norm1, SiLU, conv1 to 8 children's channels, channel to space, norm2, SiLU: [children, c'] BF16.
+        const flat1 = u.conv1.flat(parent, byRows(parent.count, WIDE / (2 * from.shape[1]), (r0: i64, r1: i64): Tensor =>
+            silu(u.norm1.plainOf(from.rows(r0, r1)), TensorCore.BF16)));
+        const a = chunks((p0: i64, p1: i64, r0: i64, r1: i64): Tensor =>
+            silu(u.norm2.plainOf(split.rows(u.conv1.rows(parent, flat1, p0, p1).eval(), p0, r0, r1)), TensorCore.BF16));
+        // conv2, plus the input spread to the children, each channel repeated to the new width; after the last up
+        // block, the output layer.
+        const flat2 = u.conv2.flat(next, a);
+        const last = i + 2 === self.levels.length && self.levels[i + 1].length === 0;
+        h = chunks((p0: i64, p1: i64, r0: i64, r1: i64): Tensor => {
+            const b = u.conv2.rows(next, flat2, r0, r1).eval();
+            const x8 = split.rows(from.rows(p0, p1), p0, r0, r1); const c = x8.shape[1]; const width = b.shape[1];
+            const sum = TensorLazy.lazy(b.reshape([r1 - r0, c, width / c]))
+                .add(TensorLazy.lazy(x8.reshape([r1 - r0, c, 1]))).eval().reshape([r1 - r0, width]);
+            return last ? self.out.of(self.flat[0].plainOf(sum)).eval() : sum;
+        });
+        span.finish(voxels, self.levels[i].length, width0);
+        if (last) { return { levels: levels, values: h }; }
+    }
+    return { levels: levels, values: self.out.of(self.flat[0].plainOf(h)).eval() };
+}

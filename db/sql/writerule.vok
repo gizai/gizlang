@@ -1,0 +1,472 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Writes: INSTEAD OF triggers, rules, RETURNING and generated columns.
+import {} from "../core/metrics.vok";
+import {Value, ColumnDef} from "@vok/model/value";
+import {Engine} from "../core/engine.vok";
+import {DbError, dbError, hinted, detailed, noColumn} from "@vok/model/error";
+import {From, Expr, Statement, exprOf, lit, expr, select} from "@vok/model/sql/ast";
+import {truth, kept, assign} from "@vok/model/sql/types/types";
+import {X, Ctx, evalRow, CALL} from "./exec/vm.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {domainRecord} from "@vok/model/sql/catalog/records";
+import {out, RoutineCall} from "./exec/plan.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {Conn, colIndex, noRows} from "./conn.vok";
+import {Table} from "../core/table.vok";
+import {Trigger} from "@vok/model/sql/catalog/routine";
+import {compositeColumns} from "./catalog/pgcatalog.vok";
+import {quoteIdentifierPath} from "vok/text";
+import {parse, syntaxError} from "@vok/model/sql/parse";
+import {Subst, parseExpr, noSubst, substExpr, substStatement} from "./catalog/proc.vok";
+import {join} from "vok/task";
+import {} from "./copy.vok";
+import {routineIn} from "./select.vok";
+import {trigVars} from "./trigger.vok";
+import {DmlRows, Rule, returnedRow, ruleSubst, typedLiteral} from "./liveview.vok";
+import {generatedRow} from "./write.vok";
+
+/** INSERT, UPDATE or DELETE on a view with INSTEAD OF row triggers for it (PostgreSQL's
+ * ExecIR*Triggers): each row the statement would write goes to the triggers instead, between the
+ * view's statement triggers. A row counts when every trigger returns a row; RETURNING reads the row
+ * the last one returned (OLD for DELETE). */
+export function Conn.insteadOf(
+    self: mut Conn, e: mut Engine, s: Statement, trigs: Vec<Trigger>, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const view = s.table.toLowerCase(); const event = s.op;
+    const d = self.dmlRows(e, s, params, backing);
+    const fields = d.fields; const defs = d.defs; const olds = d.olds; const news = d.news; const qual = d.qual;
+    self.fireStatement(e, view, fields, trigs, "before", event, backing);
+    let total = news.length; if (event === "delete") { total = olds.length; }
+    let returned: Vec<Vec<Value>> = [];
+    for (const i of range(0, total)) {
+        let old: Vec<Value> = []; if (event !== "insert") { old = olds[i]; }
+        let row: Vec<Value> = []; if (event !== "delete") { row = news[i]; }
+        let done = true;
+        for (const trig of trigs) {
+            if (!trig.fires("instead", event, true)) { continue; }
+            const r = self.triggerRoutine(e, trig);
+            const out = self.invoke(e, r, [], trigVars(view, fields, trig, event, old, row), backing);
+            if (!out.record) { done = false; break; }
+            if (event !== "delete") { row = returnedRow(out, row, defs, self.dialect); }
+        }
+        if (!done) { continue; }
+        // A view above WITH CHECK OPTION checks the row the trigger gives (Conn.throughView stops at this view).
+        if (event !== "delete" && s.viewChecks.length > 0) {
+            let sub: Subst = noSubst();
+            for (const k of range(0, fields.length)) {
+                const v = typedLiteral(row[k], defs[k].declared);
+                const f = fields[k].toLowerCase();
+                sub.names.push(f);
+                sub.values.push(v);
+                sub.names.push(`${view}.${f}`);
+                sub.values.push(v);
+            }
+            for (const c of s.viewChecks) {
+                let q = select(); q.items = [{ expr: substExpr(c.expr, sub), alias: "", text: "", quoted: false }];
+                const held = self.innerQuery(e, q, params, backing);
+                if (held.rows.length > 0 && truth(held.rows[0][0]) === 0) {
+                    throw
+                    dbError({ kind: "sqlstate", state: "44000" }, `new row violates check option for view "${c.alias}"`)
+                    ;
+                }
+            }
+        }
+        if (event === "delete") { returned.push(old); } else { returned.push(row); }
+    }
+    self.fireStatement(e, view, fields, trigs, "after", event, backing);
+    return self.returningOver(e, s, d, returned, params, backing);
+}
+/** INSERT, UPDATE or DELETE `s` on a relation with rules for it (PostgreSQL's rewriter, applied row by row):
+ * each rule whose condition holds for a row runs its commands with NEW and OLD that row's values. The
+ * statement itself runs, for the rows no INSTEAD rule took, unless an INSTEAD rule has no condition: an
+ * INSERT before the rules' commands, an UPDATE or DELETE after them. The count and RETURNING are the
+ * statement's, or, when INSTEAD rules took it, those of their commands of the same kind. */
+export function Conn.ruled(
+    self: mut Conn, e: mut Engine, s: Statement, rules: Vec<Rule>, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    // The rules' commands and the rewritten statement are not the statement the cache key names.
+    const key = self.cacheKey;
+    self.cacheKey = "";
+    try {
+        return self.rewritten(e, s, rules, params, backing);
+    } finally {
+        self.cacheKey = key;
+    }
+}
+function Conn.rewritten(
+    self: mut Conn, e: mut Engine, s: Statement, rules: Vec<Rule>, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const table = s.table.toLowerCase(); const event = s.op;
+    const d = self.dmlRows(e, s, params, backing);
+    let unconditional = false; let conditional = false;
+    for (const r of rules) {
+        if (r.instead && r.where.length === 0) { unconditional = true; }
+        if (r.instead && r.where.length > 0) { conditional = true; }
+    }
+    // A view whose INSTEAD rules all have conditions is not written automatically, and rows no rule takes have nowhere to go.
+    if (
+        !unconditional
+            && conditional
+            && e.objectIn(self.tx, "view", table) !== undefined
+            && !self.firing(e, table).some(t => t.fires("instead", event, true))
+    ) {
+        const verb = event === "insert" ? "insert into" : event === "update" ? "update" : "delete from";
+        const doing = event === "insert" ? "inserting into" : event === "update" ? "updating" : "deleting from";
+        const upper = event.toUpperCase();
+        throw hinted(
+            detailed(
+                { kind: "sqlstate", state: "55000" },
+                `cannot ${verb} view "${table}"`,
+                "Views with conditional DO INSTEAD rules are not automatically updatable."
+            ),
+            `To enable ${doing} the view, provide an INSTEAD OF ${upper} trigger or an unconditional ON ${upper} DO INSTEAD rule.`
+        );
+    }
+    if (unconditional && s.returning.length > 0) {
+        let gives = false;
+        for (const r of rules) {
+            if (r.instead) {
+                for (const a of r.actions) { if (a.op === event && a.returning.length > 0) { gives = true; } }
+            }
+        }
+        if (!gives) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                `cannot perform ${event.toUpperCase()} RETURNING on relation "${table}"`
+            );
+        }
+    }
+    const total = event === "insert" ? d.news.length : d.olds.length;
+    // Which rules take each row.
+    let takes: Vec<Vec<bool>> = []; let kept: Vec<i64> = [];
+    for (const i of range(0, total)) {
+        // A rule's condition reads a bare column as NEW's on INSERT and as OLD's on DELETE (PostgreSQL's transformRuleStmt).
+        let sub = ruleSubst(d, event, i);
+        if (event !== "update") {
+            for (const k of range(0, d.fields.length)) {
+                sub.names.push(d.fields[k]);
+                sub.values.push(typedLiteral(event === "insert" ? d.news[i][k] : d.olds[i][k], d.defs[k].declared));
+            }
+        }
+        let row: Vec<bool> = []; let taken = false;
+        for (const r of rules) {
+            let holds = true;
+            if (r.where.length > 0) {
+                let q = select();
+                q.items = [{ expr: substExpr(r.where[0], sub), alias: "", text: "", quoted: false }];
+                const v = self.innerQuery(e, q, params, backing);
+                holds = v.rows.length > 0 && truth(v.rows[0][0]) === 1;
+            }
+            row.push(holds); if (holds && r.instead) { taken = true; }
+        }
+        takes.push(row); if (!taken) { kept.push(i); }
+    }
+    let marked = s; marked.method = "\u0001rules";
+    let result = noRows(); let ran = false;
+    let original = !unconditional && kept.length > 0;
+    if (!unconditional && !conditional && total === 0) { original = true; }
+    if (original && event === "insert") {
+        if (kept.length < total) {
+            marked.query = []; marked.rows = []; marked.columns = d.fields; marked.defaults = false;
+            for (const i of kept) {
+                let xs: Vec<Expr> = [];
+                for (const k of range(0, d.fields.length)) { xs.push(typedLiteral(d.news[i][k], d.defs[k].declared)); }
+                marked.rows.push(xs);
+            }
+        }
+        result = self.work(e, marked, params, backing); ran = true;
+    }
+    let returned: Vec<Vec<Value>> = []; let count: i64 = 0;
+    for (const i of range(0, total)) {
+        const sub = ruleSubst(d, event, i);
+        for (const k of range(0, rules.length)) {
+            if (!takes[i][k]) { continue; }
+            for (const a of rules[k].actions) {
+                // A rule's commands see the session's temporary tables, as its own statements do.
+                let one = substStatement(a, sub);
+                const names = self.nameSubst(e);
+                if (names.tables.length > 0) { one = substStatement(one, names); }
+                const r = self.work(e, one, params, backing);
+                if (rules[k].instead && a.op === event) {
+                    count += r.affected;
+                    for (const row of r.rows) { returned.push(row); }
+                }
+            }
+        }
+    }
+    if (original && event !== "insert") {
+        // The rows a conditional INSTEAD rule took are not the statement's: its condition, over the relation's
+        // own columns, is false for the rest.
+        for (const r of rules) {
+            if (!r.instead || r.where.length === 0) { continue; }
+            let names: Vec<string> = []; let values: Vec<Expr> = [];
+            for (const f of d.fields) {
+                let c = expr("column");
+                c.name = f;
+                c.table = d.qual;
+                names.push(`old.${f}`);
+                values.push(c);
+                names.push(`new.${f}`);
+                values.push(c);
+            }
+            try {
+                const x = parseExpr(`NOT COALESCE((${r.cond}), FALSE)`); const rest = substExpr(
+                    x,
+                    {
+                        names: names,
+                        values: values,
+                        positional: [],
+                        tables: [],
+                        physical: [],
+                        colls: [],
+                        base: 0,
+                        reads: undefined,
+                        conflict: ""
+                    }
+                );
+                if (marked.where.length === 0) {
+                    marked.where = [rest];
+                } else {
+                    marked.where = [exprOf("and", [marked.where[0], rest])];
+                }
+            } catch (m) { throw syntaxError(m); }
+        }
+        result = self.work(e, marked, params, backing); ran = true;
+    }
+    if (ran) { return result; }
+    if (s.returning.length === 0) { result.affected = count; return result; }
+    return self.returningOver(e, s, d, returned, params, backing);
+}
+function Conn.dmlRows(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): DmlRows throws DbError {
+    const view = s.table.toLowerCase(); const event = s.op;
+    const names = view.split(".");
+    let qual = s.alias.toLowerCase(); if (qual === "") { qual = names[names.length - 1]; }
+    let shape = select();
+    try {
+        const st = parse(`SELECT * FROM ${quoteIdentifierPath(s.table)}`);
+        shape = st[0].query[0];
+    } catch (m) {
+        throw syntaxError(m);
+    }
+    shape.from[0].alias = s.alias; shape.items[0].expr.table = qual;
+    // The view's columns name the fields of NEW and OLD.
+    let none = shape; none.where = [lit({ kind: "boolean", v: false })];
+    const cols = self.innerQuery(e, none, params, backing);
+    let fields: Vec<string> = []; let defs: Vec<ColumnDef> = [];
+    for (const i of range(0, cols.columns.length)) {
+        let declared = ""; if (i < cols.declared.length) { declared = cols.declared[i]; }
+        fields.push(cols.columns[i].toLowerCase());
+        defs.push(
+            {
+                name: cols.columns[i],
+                ty: cols.types[i],
+                nullable: true,
+                declared: declared,
+                default: "",
+                fill: { kind: "null" }
+            }
+        );
+    }
+    let olds: Vec<Vec<Value>> = []; let news: Vec<Vec<Value>> = [];
+    if (event === "insert") {
+        let targets: Vec<i64> = [];
+        for (const c of s.columns) {
+            let at: i64 = -1;
+            for (const i of range(0, fields.length)) { if (fields[i] === c.toLowerCase()) { at = i; } }
+            if (at < 0) {
+                throw noColumn(c, view);
+            }
+            targets.push(at);
+        }
+        let given: Vec<Vec<Value>> = [];
+        if (s.rows.length > 0 || s.query.length > 0) {
+            let source = select();
+            if (s.query.length > 0) { source = s.query[0]; }
+            else {
+                // DEFAULT in VALUES: a view column has no default here, so NULL.
+                for (const row of s.rows) {
+                    let xs: Vec<Expr> = [];
+                    for (const x of row) {
+                        if (x.op === "default") { xs.push(lit({ kind: "null" })); } else { xs.push(x); }
+                    }
+                    source.values.push(xs);
+                }
+            }
+            const supplied = self.innerQuery(e, source, params, backing); given = supplied.rows;
+        } else { let empty: Vec<Value> = []; given.push(empty); }
+        if (s.columns.length === 0 && given.length > 0) {
+            for (const i of range(0, given[0].length)) { targets.push(i); }
+        }
+        if (targets.length > fields.length) {
+            throw self.valueCountError("INSERT has more expressions than target columns", 913);
+        }
+        for (const r of given) {
+            if (r.length > 0 && r.length !== targets.length) {
+                throw self.valueCountError("INSERT has more target columns than expressions", 947);
+            }
+            let row: Vec<Value> = []; for (const f of fields) { row.push({ kind: "null" }); }
+            for (const j of range(0, r.length)) { row[targets[j]] = assign(r[j], defs[targets[j]], self.dialect); }
+            news.push(row);
+        }
+        // A table's columns that INSERT does not give take their defaults.
+        const ts = e.schemaIn(self.tx, view);
+        if (ts !== undefined) {
+            for (const i of range(0, fields.length)) {
+                let supplied = false; for (const t of targets) { if (t === i) { supplied = true; } }
+                const at = colIndex(ts, fields[i]);
+                if (
+                    supplied
+                        || at < 0
+                        || ts.columns[at].default === ""
+                        || ts.columns[at].default.startsWith("\u0001")
+                ) {
+                    continue;
+                }
+                let st: Vec<Statement> = [];
+                // One value a row: a volatile default (nextval, random) gives each row its own.
+                const each = `SELECT ${ts.columns[at].default} FROM generate_series(1, ${news.length})`;
+                try { st = parse(each); } catch (parseError) { continue; }
+                const v = self.innerQuery(e, st[0].query[0], params, backing);
+                if (v.rows.length === news.length) {
+                    for (const k of range(0, news.length)) { news[k][i] = assign(v.rows[k][0], defs[i], self.dialect); }
+                }
+            }
+        }
+    } else {
+        // The view's rows the statement reaches, then (UPDATE) each SET value over them.
+        let q = shape; q.where = s.where;
+        // FROM (UPDATE) and USING (DELETE) join the relation as a cross join (Parser.fromList).
+        for (const f of s.from) {
+            let j = new From("join");
+            j.join = "cross";
+            j.left = [q.from[0]];
+            j.right = [f];
+            q.from = [j];
+        }
+        let setAt: Vec<i64> = [];
+        for (const a of s.sets) {
+            let values: Vec<Expr> = [a.value];
+            if (a.columns.length > 1) { values = a.value.args; }
+            if (values.length !== a.columns.length) {
+                throw dbError({ kind: "syntax" }, "number of columns does not match number of values");
+            }
+            for (const k of range(0, a.columns.length)) {
+                let at: i64 = -1;
+                for (const i of range(0, fields.length)) { if (fields[i] === a.columns[k].toLowerCase()) { at = i; } }
+                if (at < 0) {
+                    throw dbError(
+                        { kind: "missing_column" }, `column "${a.columns[k]}" of relation "${view}" does not exist`
+                    );
+                }
+                setAt.push(at);
+                if (values[k].op === "default") {
+                    q.items.push({ expr: lit({ kind: "null" }), alias: "", text: "", quoted: false });
+                } else {
+                    q.items.push({ expr: values[k], alias: "", text: "", quoted: false });
+                }
+            }
+        }
+        const reached = self.innerQuery(e, q, params, backing);
+        for (const r of reached.rows) {
+            const old = r.slice(0, fields.length);
+            olds.push(old);
+            if (event === "update") {
+                let row = old;
+                for (const k of range(0, setAt.length)) {
+                    row[setAt[k]] = assign(r[fields.length + k], defs[setAt[k]], self.dialect);
+                }
+                news.push(row);
+            }
+        }
+    }
+    return { fields: fields, defs: defs, olds: olds, news: news, qual: qual };
+}
+/** The result of `s` whose relation took the rows `returned` (the relation's columns, d.fields): their
+ * count, and RETURNING read over them under the relation's name. */
+function Conn.returningOver(
+    self: mut Conn,
+    e: mut Engine,
+    s: Statement,
+    d: DmlRows,
+    returned: Vec<Vec<Value>>,
+    params: Vec<Value>,
+    backing: mut StatementBacking
+): Rows throws DbError {
+    const fields = d.fields; const defs = d.defs; const qual = d.qual;
+    let result: Rows = { columns: [], types: [], rows: [], affected: returned.length, declared: [] };
+    if (s.returning.length === 0) { return result; }
+    // RETURNING reads the rows under the view's name, as typed VALUES.
+    let rows = select();
+    for (const r of returned) {
+        let xs: Vec<Expr> = [];
+        for (const k of range(0, r.length)) { xs.push(typedLiteral(r[k], defs[k].declared)); }
+        rows.values.push(xs);
+    }
+    let q = select(); q.items = s.returning;
+    if (rows.values.length === 0) {
+        let xs: Vec<Expr> = [];
+        for (const def of defs) { xs.push(typedLiteral({ kind: "null" }, def.declared)); }
+        rows.values.push(xs);
+        q.where = [lit({ kind: "boolean", v: false })];
+    }
+    let f = new From("query"); f.query = [rows]; f.alias = qual; f.columns = fields;
+    q.from = [f];
+    const got = self.innerQuery(e, q, params, backing);
+    result.columns = got.columns; result.types = got.types; result.declared = got.declared; result.rows = got.rows;
+    return result;
+}
+/** The row with its generated columns (generatedRow). A routine that a generation expression calls with the row's
+ * values (one of `calls`, as pgml.embed(model, body)) runs first on this row's arguments, and its slot gives the result. */
+export function Conn.generatedOf(
+    self: mut Conn,
+    e: mut Engine,
+    calls: Vec<RoutineCall>,
+    checks: Vec<X>,
+    row: Vec<Value>,
+    t: Table,
+    ctx0: Ctx,
+    backing: mut StatementBacking
+): Vec<Value> throws DbError {
+    let ctx = ctx0;
+    for (const c of calls) {
+        if (c.fn < 0) { continue; }
+        for (const x of checks) {
+            if (!(x.op === CALL && x.s === "\u0001generated")) { continue; }
+            const call = routineIn(x.kids[0], c.fn, c.name);
+            if (call !== undefined) {
+                let args: Vec<Value> = []; for (const k of call.kids) { args.push(evalRow(k, row, ctx)); }
+                const v = self.callFunction(e, c.name, args, backing);
+                ctx.fns[c.fn] = {
+                    fn: () => {
+                        return v;
+                    }, min: 0, max: -1, volatile: false, vector: -1 };
+            }
+        }
+    }
+    return generatedRow(checks, row, t, ctx, self.dialect);
+}
+export function Conn.statsDepth(self: Conn): i64 { return 1 + self.savepoints.length; }
+/** Whether declared type TY holds the row type of table PHYSICAL: the row type itself, an array of it, a domain over it,
+ * or a composite type or table with a field that holds it. */
+export function Conn.holdsRow(self: Conn, e: Engine, ty0: string, physical: string, depth: i64): bool {
+    if (depth > 16) { return false; }
+    let ty = ty0.trim().toLowerCase(); while (ty.endsWith("[]")) { ty = ty.byteSlice(0, ty.byteLength - 2).trim(); }
+    if (ty.startsWith("\"") && ty.endsWith("\"") && ty.byteLength > 1) { ty = ty.byteSlice(1, ty.byteLength - 1); }
+    const table = self.temps.get(ty) ?? ty;
+    if (table === physical.toLowerCase()) { return true; }
+    const domain = e.objectIn(self.tx, "domain", ty) ?? "";
+    if (domain !== "") { return self.holdsRow(e, domainRecord(ty, domain).base, physical, depth + 1); }
+    const fields = compositeColumns(e.objectIn(self.tx, "pg type", ty) ?? "");
+    if (fields.length === 2) {
+        for (const f of fields[1]) { if (self.holdsRow(e, f, physical, depth + 1)) { return true; } }
+    }
+    const sc = e.schemaIn(self.tx, table);
+    if (sc !== undefined) {
+        for (const col of sc.columns) { if (self.holdsRow(e, col.declared, physical, depth + 1)) { return true; } }
+    }
+    return false;
+}

@@ -1,0 +1,348 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/dist_infer: Multi-node distributed inference topology planning and cross-node Pipeline-Parallel
+// activation transport over TCP (with RDMA capability discovery via @vok/hw/rdma).
+import * as Math from "vok/math";
+import {Stream} from "vok/system";
+import {parseI64, writeU32LE, writeU64LE, packF32s, unpackF32s} from "vok/text";
+import * as Rdma from "@vok/hw/rdma";
+import {Arch} from "./shape.vok";
+import {RemoteEndpoint} from "./state.vok";
+import {planParallel, ParallelPlan} from "./parallel.vok";
+export {RemoteEndpoint};
+
+/** Wire magic header for multi-node Pipeline-Parallel activation frames. */
+const FRAME_MAGIC: bytes = b"GIZPP1";
+const FRAME_HEADER_BYTES: i64 = 48;
+
+export const DTYPE_F32: i64 = 0;
+export const DTYPE_BF16: i64 = 1;
+/** Extended F32 activation frame carrying per-row `(slots, positions)` metadata for multi-slot remote PP stages. */
+export const DTYPE_F32_STEP: i64 = 10;
+
+/** One physical serving node in a multi-node inference cluster. */
+export type NodeEndpoint = {
+    rank: i64;
+    host: string;
+    port: i64;
+    gpus: i64;
+    vramBytes: i64;
+    hasP2p: bool;
+    rdmaActive: bool;
+};
+
+/** Multi-node execution topology: inter-node Pipeline Parallelism x intra-node TP/EP + per-node layer ranges. */
+export type ClusterPlan = {
+    nodes: i64;
+    worldGpus: i64;
+    ppStages: i64;
+    tpPerNode: i64;
+    epPerNode: i64;
+    useRdma: bool;
+    layerRanges: Vec<Vec<i64>>;
+    nodePlan: ParallelPlan;
+    summary: string;
+};
+
+/** Probes local host RDMA / RoCE active link availability via @vok/hw/rdma (`IBV_PORT_ACTIVE === 4`). */
+export function localRdmaAvailable(): bool {
+    let devs: Vec<Rdma.RdmaDevice> = [];
+    try { devs = Rdma.devices(); } catch { return false; }
+    for (const d of devs) {
+        for (const p of d.ports) {
+            if (p.state === 4) { return true; }
+        }
+    }
+    return false;
+}
+
+/** Plans multi-node inference topology across `endpoints`:
+ * - Intra-node GPUs use TP/EP via NVLink/xGMI (`planParallel`).
+ * - Inter-node links partition layers proportionally by per-node VRAM (Pipeline Parallelism) to minimize cross-node bytes. */
+export function planCluster(a: Arch, endpoints: Vec<NodeEndpoint>): ClusterPlan throws string {
+    if (endpoints.length === 0) { throw "cluster plan requires at least one node"; }
+    const nodes = endpoints.length;
+    let worldGpus: i64 = 0;
+    let minGpus: i64 = endpoints[0].gpus;
+    let allP2p = true;
+    let allRdma = nodes > 1;
+    let totalVram: f64 = 0.0;
+    for (const ep of endpoints) {
+        if (ep.gpus <= 0) { throw `node ${ep.rank} (${ep.host}) must have at least 1 GPU`; }
+        worldGpus += ep.gpus;
+        minGpus = Math.minI64(minGpus, ep.gpus);
+        allP2p = allP2p && ep.hasP2p;
+        allRdma = allRdma && ep.rdmaActive;
+        totalVram += Math.max(1.0, f64(ep.vramBytes));
+    }
+    const localPlan = planParallel(a, minGpus, allP2p);
+    let counts: Vec<i64> = new Array(nodes).fill(0);
+    let used: i64 = 0;
+    for (const i of range(0, nodes)) {
+        const share = Math.max(1.0, f64(endpoints[i].vramBytes)) / totalVram;
+        const c = a.layers >= nodes ? Math.maxI64(1, i64(Math.floor(f64(a.layers) * share + 0.5))) : i64(Math.floor(f64(a.layers) * share));
+        counts[i] = c; used += c;
+    }
+    while (used > a.layers) {
+        let best: i64 = 0;
+        for (const i of range(1, nodes)) { if (counts[i] > counts[best]) { best = i; } }
+        counts[best] -= 1; used -= 1;
+    }
+    while (used < a.layers) {
+        let best: i64 = 0; let bestDef = -1.0e30;
+        for (const i of range(0, nodes)) {
+            const share = Math.max(1.0, f64(endpoints[i].vramBytes)) / totalVram;
+            const def = f64(a.layers) * share - f64(counts[i]);
+            if (def > bestDef) { bestDef = def; best = i; }
+        }
+        counts[best] += 1; used += 1;
+    }
+    let layerRanges: Vec<Vec<i64>> = [];
+    let at: i64 = 0;
+    for (const i of range(0, nodes)) {
+        layerRanges.push([at, at + counts[i]]);
+        at += counts[i];
+    }
+    const transport = nodes <= 1 ? "local" : allRdma ? "rdma" : "tcp";
+    const summary = `nodes=${nodes} world=${worldGpus} pp=${nodes} intra=(${localPlan.summary}) fabric=${transport}`;
+    return {
+        nodes: nodes,
+        worldGpus: worldGpus,
+        ppStages: nodes,
+        tpPerNode: localPlan.tp,
+        epPerNode: localPlan.ep,
+        useRdma: allRdma,
+        layerRanges: layerRanges,
+        nodePlan: localPlan,
+        summary: summary
+    };
+}
+
+/** Cross-node Pipeline-Parallel activation payload transferred between adjacent stage nodes. */
+export type ActivationFrame = {
+    stepId: i64;
+    stage: i64;
+    rows: i64;
+    dim: i64;
+    dtype: i64;
+    payload: bytes;
+};
+
+/** Encodes an `ActivationFrame` into a self-delimited wire packet (`GIZPP1` header + raw payload). */
+export function encodeActivationFrame(f: ActivationFrame): bytes {
+    let out: bytes = FRAME_MAGIC;
+    out.push(0u); out.push(0u); // 8-byte align
+    writeU64LE(out, u64(f.stepId));
+    writeU32LE(out, u64(f.stage));
+    writeU32LE(out, u64(f.dtype));
+    writeU64LE(out, u64(f.rows));
+    writeU64LE(out, u64(f.dim));
+    writeU64LE(out, u64(f.payload.length));
+    out += f.payload;
+    return out;
+}
+
+/** Decodes an `ActivationFrame` from a complete wire buffer, validating magic and payload byte length. */
+export function decodeActivationFrame(buf: bytes): ActivationFrame throws string {
+    if (buf.length < FRAME_HEADER_BYTES || buf.slice(0, FRAME_MAGIC.length) !== FRAME_MAGIC) {
+        throw "invalid GIZPP1 activation frame header";
+    }
+    const stepId = i64(buf.readU64LE(8));
+    const stage = i64(buf.readU32LE(16));
+    const dtype = i64(buf.readU32LE(20));
+    const rows = i64(buf.readU64LE(24));
+    const dim = i64(buf.readU64LE(32));
+    const payloadLen = i64(buf.readU64LE(40));
+    if (payloadLen < 0 || FRAME_HEADER_BYTES + payloadLen !== buf.length) {
+        throw `truncated GIZPP1 activation frame (expected ${payloadLen} payload bytes, got ${buf.length - FRAME_HEADER_BYTES})`;
+    }
+    return {
+        stepId: stepId,
+        stage: stage,
+        rows: rows,
+        dim: dim,
+        dtype: dtype,
+        payload: buf.slice(FRAME_HEADER_BYTES, buf.length)
+    };
+}
+
+/** Helper to wrap F32 hidden activations `[rows, dim]` into an `ActivationFrame`. */
+export function f32Frame(stepId: i64, stage: i64, rows: i64, dim: i64, hidden: Vec<f32>): ActivationFrame {
+    let payload: bytes = b"";
+    packF32s(payload, hidden);
+    return { stepId, stage, rows, dim, dtype: DTYPE_F32, payload };
+}
+
+/** Extracts F32 hidden activations `[rows, dim]` from an `ActivationFrame` (`DTYPE_F32` or `DTYPE_F32_STEP`). */
+export function frameToF32(f: ActivationFrame): Vec<f32> throws string {
+    if (f.dtype === DTYPE_F32_STEP) { return decodeStepFrame(f).hidden; }
+    if (f.dtype !== DTYPE_F32) { throw `expected F32 activation frame, got dtype=${f.dtype}`; }
+    const want = f.rows * f.dim;
+    if (f.payload.length !== 4 * want) { throw `activation payload size mismatch (${f.payload.length} != ${4 * want})`; }
+    return unpackF32s(f.payload, 0, want);
+}
+
+/** Wraps multi-slot `(slots, positions, hidden)` step activations into a `DTYPE_F32_STEP` frame. */
+export function f32StepFrame(
+    stepId: i64, stage: i64, slots: Vec<i64>, positions: Vec<i64>, dim: i64, hidden: Vec<f32>
+): ActivationFrame {
+    const rows = slots.length;
+    let payload: bytes = b"";
+    for (const s of slots) { writeU64LE(payload, u64(s)); }
+    for (const p of positions) { writeU64LE(payload, u64(p)); }
+    packF32s(payload, hidden);
+    return { stepId, stage, rows, dim, dtype: DTYPE_F32_STEP, payload };
+}
+
+/** Decodes a `DTYPE_F32_STEP` (or plain `DTYPE_F32`) frame into `(slots, positions, hidden)`. */
+export function decodeStepFrame(
+    f: ActivationFrame, defaultPos: i64 = 0
+): { slots: Vec<i64>; positions: Vec<i64>; hidden: Vec<f32>; } throws string {
+    const n = f.rows;
+    if (f.dtype === DTYPE_F32) {
+        let slots: Vec<i64> = new Array(n).fill(0);
+        let positions: Vec<i64> = [];
+        for (const i of range(0, n)) { positions.push(defaultPos + i); }
+        return { slots, positions, hidden: frameToF32(f) };
+    }
+    if (f.dtype !== DTYPE_F32_STEP) { throw `expected F32 or F32_STEP frame, got dtype=${f.dtype}`; }
+    const metaBytes = 16 * n;
+    const wantFloats = n * f.dim;
+    if (f.payload.length !== metaBytes + 4 * wantFloats) {
+        throw `step activation payload size mismatch (${f.payload.length} != ${metaBytes + 4 * wantFloats})`;
+    }
+    let slots: Vec<i64> = []; let positions: Vec<i64> = [];
+    for (const i of range(0, n)) {
+        slots.push(i64(f.payload.readU64LE(8 * i)));
+        positions.push(i64(f.payload.readU64LE(8 * n + 8 * i)));
+    }
+    return { slots, positions, hidden: unpackF32s(f.payload, metaBytes, wantFloats) };
+}
+
+function writeAll(stream: Stream, data: bytes): void throws string {
+    let at: i64 = 0;
+    while (at < data.length) {
+        let n: i64 = 0;
+        try { n = stream.write(data.slice(at, data.length)); } catch (e) { throw e.message(); }
+        if (n <= 0) { throw "peer closed during activation write"; }
+        at += n;
+    }
+}
+
+function readExact(stream: Stream, need: i64): bytes throws string {
+    let out: bytes = b"";
+    while (out.length < need) {
+        let chunk: bytes = b"";
+        try { chunk = stream.read(need - out.length); } catch (e) { throw e.message(); }
+        if (chunk.length === 0) { throw "peer closed during activation read"; }
+        out += chunk;
+    }
+    return out;
+}
+
+/** Parses `"HOST:PORT"` into a `RemoteEndpoint`. */
+export function parseEndpoint(spec: string): RemoteEndpoint throws string {
+    const s = spec.trim();
+    const colon = s.lastIndexOf(":");
+    if (colon <= 0 || colon >= s.length - 1) { throw `invalid cluster endpoint "${spec}" (expected HOST:PORT)`; }
+    const host = s.slice(0, colon);
+    const parsed = parseI64(s.slice(colon + 1, s.length));
+    if (parsed.kind !== "ok" || parsed.value() <= 0 || parsed.value() > 65535) {
+        throw `invalid port in cluster endpoint "${spec}"`;
+    }
+    return { host: host, port: parsed.value() };
+}
+
+/** Sends one `ActivationFrame` over a connected TCP stream to the next pipeline node. */
+export function sendActivation(stream: Stream, frame: ActivationFrame): void throws string {
+    writeAll(stream, encodeActivationFrame(frame));
+}
+
+/** Receives one `ActivationFrame` from the previous pipeline node over a connected TCP stream. */
+export function recvActivation(stream: Stream): ActivationFrame throws string {
+    const hdr = readExact(stream, FRAME_HEADER_BYTES);
+    if (hdr.slice(0, FRAME_MAGIC.length) !== FRAME_MAGIC) {
+        throw "invalid GIZPP1 frame header from peer";
+    }
+    const payloadLen = i64(hdr.readU64LE(40));
+    if (payloadLen < 0 || payloadLen > 1_073_741_824) {
+        throw `invalid GIZPP1 payload length: ${payloadLen}`;
+    }
+    const body = payloadLen > 0 ? readExact(stream, payloadLen) : b"";
+    return decodeActivationFrame(hdr + body);
+}
+
+/** Persistent keep-alive TCP connection cache keyed by `"host:port"` to avoid per-token TCP handshakes. */
+let connKeys: Vec<string> = [];
+let connStreams: Vec<Stream> = [];
+
+function takePooledConn(key: string): Option<Stream> {
+    for (const i of range(0, connKeys.length)) {
+        if (connKeys[i] === key) {
+            const s = connStreams[i];
+            const last = connKeys.length - 1;
+            connKeys[i] = connKeys[last]; connStreams[i] = connStreams[last];
+            connKeys.pop(); connStreams.pop();
+            return Option.some(s);
+        }
+    }
+    return undefined;
+}
+function putPooledConn(key: string, s: Stream): void {
+    if (connKeys.length >= 16) {
+        connKeys = connKeys.slice(1, connKeys.length);
+        connStreams = connStreams.slice(1, connStreams.length);
+    }
+    connKeys.push(key);
+    connStreams.push(s);
+}
+
+/** Sends `frame` to a remote pipeline stage at `host:port` over a pooled keep-alive TCP connection (reconnecting
+ * automatically once on peer reset) and returns the stage's response frame. */
+export function exchangeActivation(host: string, port: i64, frame: ActivationFrame): ActivationFrame throws string {
+    const key = `${host}:${port}`;
+    const cached = takePooledConn(key);
+    if (cached !== undefined) {
+        try {
+            const s = cached!;
+            sendActivation(s, frame);
+            const resp = recvActivation(s);
+            putPooledConn(key, s);
+            return resp;
+        } catch { /* reconnect below */ }
+    }
+    let stream: Option<Stream> = undefined;
+    try { stream = sys.connect(host, port); } catch (e) { throw `cluster connect ${key}: ${e.message()}`; }
+    const s = stream!;
+    sendActivation(s, frame);
+    const resp = recvActivation(s);
+    putPooledConn(key, s);
+    return resp;
+}
+
+/** Serves a remote Pipeline-Parallel stage on `host:port` (port 0 binds an ephemeral port), handling persistent
+ * keep-alive connections and invoking `handler` for each incoming `GIZPP1` frame. Stops after `maxSteps` (> 0) frames. */
+export function serveActivationStage(
+    host: string,
+    port: i64,
+    handler: (frame: ActivationFrame) => ActivationFrame throws string,
+    maxSteps: i64 = 0,
+    onListen?: (boundPort: i64) => void
+): void throws string {
+    using listener = sys.listen(host === "" ? "0.0.0.0" : host, port);
+    if (onListen !== undefined) { onListen!(listener.port()); }
+    let handled: i64 = 0;
+    while (maxSteps <= 0 || handled < maxSteps) {
+        let conn: Option<Stream> = undefined;
+        try { conn = listener.accept(); } catch (e) { throw `cluster accept: ${e.message()}`; }
+        const s = conn!;
+        while (maxSteps <= 0 || handled < maxSteps) {
+            let req: Option<ActivationFrame> = undefined;
+            try { req = Option.some(recvActivation(s)); } catch { break; }
+            const resp = handler(req!);
+            sendActivation(s, resp);
+            handled += 1;
+        }
+    }
+}

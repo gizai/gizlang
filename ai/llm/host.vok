@@ -1,0 +1,3599 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/host: the host path of every operation, in f64 with f32 storage: the reference of the GPU path and the
+// path of a machine without a GPU.
+import * as Math from "vok/math";
+import * as Machine from "vok/machine";
+import * as Task from "vok/task";
+import * as Profile from "vok/profile";
+import {indices} from "vok/collections";
+import {
+    F8,
+    F16,
+    GROUP,
+    K4,
+    K6,
+    K8,
+    isFloat,
+    isPanel,
+    MX4,
+    NV4,
+    VQ15,
+    isFp4,
+    ue8m0Value,
+    signs,
+    rotate,
+    rotateBlocks,
+    codeBits,
+    scaled,
+    hostValue,
+    tileRow,
+    tileCol,
+    isK,
+    kValue,
+    e2m1,
+    nvRow,
+    nvInput,
+    nvBlock,
+    e2m1Code
+} from "../quant.vok";
+import {PAGE, Q2_C_INNER, Q2_C_OUTER, Q2_THRESH, kv2PerHalf, kvBlock, kvHiKinds, kvHiSlot, kvLayout, kvRhtBit, kvShrinks} from "./kvformat.vok";
+import {csa2RecordEngramStep, cpuEngramGate, selectCandidateBlocksCpu} from "./models/deepseek/csa2.vok";
+import * as Engram from "./models/deepseek/engram.vok";
+import {
+    ATTENTION, Arch, GELU, GELU_ERF, GLOBAL, HC_SINKHORN, LOCAL, NOPE,
+    ROUTER_SIGMOID, ROUTER_SOFTMAX, ROUTER_SQRTSOFTPLUS, ROUTER_TOPK_SOFTMAX
+} from "./shape.vok";
+import {
+    Engine,
+    EngineLora,
+    Layer,
+    Linear,
+    Model,
+    Rows,
+    PLE_DILATION,
+    PLE_TAPS,
+    deltaTerms,
+    embedded,
+    hiWindow,
+    indexPool,
+    pleKept,
+    poolLayers,
+    stateLayers,
+    ropeTable,
+    startsTable
+} from "./state.vok";
+
+// ---- Host operations -------------------------------------------------------------------------------
+// The GPU's operations in f64 with f32 storage; keys and values are rounded to f16 as the GPU stores them.
+/** Uniform output blocks share one worker policy for every stored format. A decode row is contiguous, so workers
+ * copy it into its final place; multiple rows need the bands interleaved into row order. On 1-core hosts (`band === count`)
+ * large linears chunk by 32 blocks with `Task.pause()` so HTTP handlers never starve. */
+function linearRows(count: i64, rows: i64, body: (first: i64, last: i64) => Vec<f32> effects {fail, alloc}): Vec<f32> {
+    if (count === 0 || rows === 0) { return []; }
+    const band = Task.share(count);
+    if (band === count) {
+        if (count <= 32) { return body(0, count); }
+        const n = count * 16;
+        let out: Vec<f32> = new Array(rows * n).fill(0.0);
+        let at: i64 = 0;
+        while (at < count) {
+            const end = Math.minI64(count, at + 32);
+            const part = body(at, end);
+            const width = (end - at) * 16;
+            for (const m of range(0, rows)) {
+                for (const r of range(0, width)) { out[m * n + at * 16 + r] = part[m * width + r]; }
+            }
+            at = end;
+            if (at < count) { Task.pause(); }
+        }
+        return out;
+    }
+    const n = count * 16;
+    if (rows === 1) {
+        return Task.fill(
+            n, band * 16, (first: i64): Vec<f32> => body(first / 16, Math.minI64(count, first / 16 + band))
+        );
+    }
+    const parts = Task.parallel((count + band - 1) / band, (part: i64): Vec<f32> => {
+        const first = part * band; return body(first, Math.minI64(count, first + band));
+    });
+    let out: Vec<f32> = new Array(rows * n).fill(0.0);
+    let first: i64 = 0;
+    for (const b of range(0, parts.length)) {
+        const width = parts[b].length / rows;
+        for (const m of range(0, rows)) {
+            for (const r of range(0, width)) { out[m * n + first + r] = parts[b][m * width + r]; }
+        }
+        first += width;
+    }
+    return out;
+}
+/** The rows `from` of x (rows of `width`) over their RMS, times w (w empty: as they are), each block of 128 rotated
+ * when `rotated`. */
+export function cpuNorm(x: Vec<f32>, from: Vec<i64>, width: i64, w: Vec<f32>, eps: f64, rotated: bool): Vec<f32> {
+    const d = rotated ? signs() : [];
+    let out: Vec<f32> = new Array(from.length * width).fill(0.0);
+    for (const row of range(0, from.length)) {
+        const source = from[row] * width; const target = row * width;
+        let scale = 1.0;
+        if (w.length > 0) {
+            let sum = 0.0;
+            for (const i of range(0, width)) { const v = f64(x[source + i]); sum += v * v; }
+            scale = 1.0 / sqrt(sum / f64(width) + eps);
+        }
+        for (const i of range(0, width)) {
+            out[target + i] = w.length > 0 ? f64(x[source + i]) * scale * f64(w[i]) : f64(x[source + i]);
+        }
+        if (rotated) { rotateBlocks(out, target, width, d); }
+    }
+    return out;
+}
+/** v as a linear of the model reads it: each block of 128 rotated, or as it is in a plain model (Arch.plain). */
+export function cpuTurned(a: Arch, v: Vec<f64>): Vec<f32> {
+    let out = v.map<f32>((value): f32 => value);
+    if (!a.plain) { rotateBlocks(out, 0, out.length, signs()); }
+    return out;
+}
+/** Code v (0..31) of a lane whose codes start at byte `at`. */
+function codeAt(codes: bytes, at: i64, v: i64, bits: i64): i64 {
+    const bit = v * bits; const byte = at + bit / 8;
+    let word = u64(codes[byte]);
+    if (byte + 1 < codes.length) { word = word | (u64(codes[byte + 1]) << 8u); }
+    return i64((word >> u64(bit % 8)) & ((1u << u64(bits)) - 1u));
+}
+/** Applies active host-side LoRA deltas `y += (x @ A^T) @ B^T` in place when `lora.live` has an adapter for `at`. */
+function applyCpuLora(
+    m: Model, at: i64, x: Vec<f32>, y0: Vec<f32>, rows: i64, blocks: Vec<i64>,
+    lora: Option<EngineLora>, loraOff: i64, loraRowMap: Vec<i64> = []
+): Vec<f32> {
+    if (lora === undefined) { return y0; }
+    const lr = lora!;
+    if (!lr.live || at < 0 || at >= lr.at.length) { return y0; }
+    const li = lr.at[at];
+    if (li < 0 || lr.hostA === undefined || lr.hostB === undefined || lr.hostRows === undefined) { return y0; }
+    const r = lr.ranks[li];
+    const aBuf = lr.hostA![li]; const bBuf = lr.hostB![li]; const hr = lr.hostRows!;
+    const wN = m.linearWidth(at); const wK = m.linears[at].k;
+    const width = y0.length / rows;
+    let out = y0;
+    for (const row of range(0, rows)) {
+        const srcRow = loraRowMap.length > 0 ? loraRowMap[row] : loraOff + row;
+        if (srcRow < 0 || srcRow >= hr.length) { continue; }
+        const c = hr[srcRow];
+        if (c < 0) { continue; }
+        let low: Vec<f64> = new Array(r).fill(0.0);
+        for (const j of range(0, r)) {
+            let dot = 0.0;
+            const aBase = (c * r + j) * wK;
+            for (const t of range(0, wK)) { dot += f64(aBuf[aBase + t]) * f64(x[row * wK + t]); }
+            low[j] = dot;
+        }
+        for (const col of range(0, width)) {
+            const o = blocks.length > 0 ? 16 * blocks[col / 16] + col % 16 : col;
+            if (o >= wN) { continue; }
+            const bBase = (c * wN + o) * r;
+            let delta = 0.0;
+            for (const j of range(0, r)) { delta += f64(bBuf[bBase + j]) * low[j]; }
+            out[row * width + col] = f64(out[row * width + col]) + delta;
+        }
+    }
+    return out;
+}
+/** y = W x for each of the `rows` rows of x (rows of w.k): rows of w.n, or only of its blocks of 16 rows `blocks` (16
+ * a block, in their order). Codebook Q4/Q6, native Q8_0 and dense F16/BF16 take vectorBand. x is
+ * turned back from its rotation first when the linear reads unrotated inputs (Linear.turned). */
+function cpuLinear(
+    m: Model, at: i64, given: Vec<f32>, rows: i64, blocks: Vec<i64> = [],
+    lora: Option<EngineLora> = undefined, loraOff: i64 = 0, loraRowMap: Vec<i64> = [], expert?: Linear
+): Vec<f32> {
+    const indices = m.partitions.get(at);
+    // Every partition reads the same inputs. Undo the rotation once, never once per physical piece.
+    const plain = (indices === undefined ? m.linears[at].turned : indices.some(i => m.linears[i].turned))
+    ? unrotated(given): given;
+    if (indices === undefined) {
+        // A streamed projection starts at row zero. Bias and LoRA retain global block IDs.
+        const w = expert ?? m.linears[at];
+        const values = cpuLinearPiece(w, w.turned ? plain : given, rows, expert === undefined ? blocks : []);
+        const y = biased(m, at, values, rows, blocks);
+        return applyCpuLora(m, at, given, y, rows, blocks, lora, loraOff, loraRowMap);
+    }
+    assert(blocks.length === 0);
+    const width = m.linearWidth(at); let out: Vec<f32> = new Array(rows * width).fill(0.0);
+    let offset: i64 = 0;
+    for (const index of indices) {
+        const w = m.linears[index]; const values = cpuLinearPiece(w, w.turned ? plain : given, rows, []);
+        for (const r of range(0, rows)) {
+            for (const c of range(0, w.n)) { out[r * width + offset + c] = values[r * w.n + c]; }
+        }
+        offset += w.n;
+    }
+    const y = biased(m, at, out, rows, []);
+    return applyCpuLora(m, at, given, y, rows, [], lora, loraOff, loraRowMap);
+}
+/** y (rows of linear `at`'s outputs, or of its blocks `blocks`) plus the linear's bias where it has one. */
+function biased(m: Model, at: i64, y: Vec<f32>, rows: i64, blocks: Vec<i64>): Vec<f32> {
+    const bias = m.biases.get(at);
+    if (bias === undefined) { return y; }
+    const b = m.small[bias!]; const n = y.length / rows; let out = y;
+    for (const r of range(0, rows)) {
+        for (const c of range(0, n)) {
+            const o = blocks.length > 0 ? 16 * blocks[c / 16] + c % 16 : c;
+            if (o < b.length) { out[r * n + c] = f64(out[r * n + c]) + f64(b[o]); }
+        }
+    }
+    return out;
+}
+function cpuLinearPiece(w: Linear, x: Vec<f32>, rows: i64, blocks: Vec<i64>): Vec<f32> {
+    const span = Profile.begin(
+        Profile.recording() ? `llm cpu linear format=${w.format} n=${w.n} k=${w.k} rows=${rows}` : ""
+    );
+    try {
+        const stored = w.format === K8 || w.format === 8 || w.format === F8 || isFloat(w.format);
+        const xs = stored ? storedInputs(x, rows, w.k) : x;
+        const avx512 = Machine.machine().level >= 4;
+        const count = blocks.length > 0 ? blocks.length : w.n / 16;
+        return linearRows(count, rows, (first, last): Vec<f32> => {
+            if (isFp4(w.format)) { return nvBand(w, xs, rows, blocks, first, last); }
+            if (w.format === VQ15) { return vq15Band(w, xs, rows, blocks, first, last); }
+            if (w.format === K4 || w.format === K6) { return k46Band(w, x, rows, blocks, first, last); }
+            if (isPanel(w.format) || stored) { return vectorBand(w, xs, rows, blocks, first, last, avx512); }
+            return scalarBand(w, xs, rows, blocks, first, last);
+        });
+    } finally { span.end(); }
+}
+/** Exact CPU reference dot product for `VQ15` (1.625 bpw 2D lattice VQ: 3 U32 words/lane/128-K group + F16 scales). */
+function vq15Band(w: Linear, x: Vec<f32>, rows: i64, blocks: Vec<i64>, first: i64, last: i64): Vec<f32> {
+    const groups = w.k / GROUP;
+    const width = (last - first) * 16;
+    let acc: Vec<f64> = new Array(width * rows).fill(0.0);
+    let rowScale: Vec<f64> = new Array(16).fill(1.0);
+    for (const block of range(first, last)) {
+        const rb = blocks.length > 0 ? blocks[block] : block; const column = (block - first) * 16;
+        for (const grp of range(0, groups)) {
+            for (const row of range(0, 16)) {
+                rowScale[row] = Math.halfValue(w.scales.readU16LE(((rb * groups + grp) * 16 + row) * 2));
+            }
+            for (const lane of range(0, 32)) {
+                const at = (rb * groups + grp) * 384 + lane * 12;
+                const w0 = w.codes.readU32LE(at); const w1 = w.codes.readU32LE(at + 4); const w2 = w.codes.readU32LE(at + 8);
+                let idx: i64 = 0;
+                for (const half of range(0, 2)) {
+                    const cBase = grp * 128 + half * 64;
+                    for (const t of range(0, 4)) {
+                        for (const p of range(0, 4)) {
+                            const bit = idx * 3; const wi = bit / 32; const sh = u64(bit % 32);
+                            let code = wi === 0 ? (w0 >> sh) : wi === 1 ? (w1 >> sh) : (w2 >> sh);
+                            if (bit % 32 > 29) {
+                                const nxt = wi === 0 ? w1 : w2;
+                                code = code | (nxt << (32u - sh));
+                            }
+                            const ci = i64(code & 7u);
+                            const row = tileRow(lane / 4, 2 * p);
+                            const col0 = cBase + 16 * t + tileCol(lane % 4, 2 * p);
+                            const col1 = col0 + 1;
+                            const v0 = f64(w.book[2 * ci]) * rowScale[row];
+                            const v1 = f64(w.book[2 * ci + 1]) * rowScale[row];
+                            for (const m of range(0, rows)) {
+                                acc[m * width + column + row] += v0 * f64(x[m * w.k + col0]) + v1 * f64(x[m * w.k + col1]);
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return acc.map<f32>((v): f32 => v);
+}
+/** SIMD-accelerated CPU linear band for GGUF Q4_K (`K4`) and Q6_K (`K6`): precomputes per-subblock `(scale, bias)`
+ * once per 16 rows instead of calling `Math.halfValue` per weight, and accumulates via `f32x16` FMAs across rows. */
+function k46Band(w: Linear, x: Vec<f32>, rows: i64, blocks: Vec<i64>, first: i64, last: i64): Vec<f32> {
+    const isK4 = w.format === K4;
+    const bits = isK4 ? 4 : 6;
+    const laneBytes = 4 * bits;
+    const chunks = w.k / 64;
+    const subSpan = isK4 ? 32 : 16;
+    const subsPerK = w.k / subSpan;
+    const sbPerK = w.k / 256;
+    const width = (last - first) * 16;
+    let out: Vec<f32> = new Array(width * rows).fill(0.0);
+    let scD: Vec<f32> = new Array(16).fill(0.0);
+    let scM: Vec<f32> = new Array(16).fill(0.0);
+    let qTile: Vec<f32> = new Array(16 * 16).fill(0.0);
+    for (const block of range(first, last)) {
+        const rb = blocks.length > 0 ? blocks[block] : block;
+        const column = (block - first) * 16;
+        let acc: Vec<f32> = new Array(rows * 16).fill(0.0);
+        for (const c of range(0, chunks)) {
+            if (c % 4 === 0) {
+                const sb = rb * sbPerK + c / 4;
+                for (const row of range(0, 16)) {
+                    scD[row] = Math.halfValue(w.scales.readU16LE(((sb * 2) * 16 + row) * 2));
+                    scM[row] = Math.halfValue(w.scales.readU16LE(((sb * 2 + 1) * 16 + row) * 2));
+                }
+            }
+            const subBase = rb * subsPerK + c * (64 / subSpan);
+            const dV = f32x16(scD, 0);
+            const mV = f32x16(scM, 0);
+            // Each tile t in 0..3 covers 16 columns `[c*64 + 16*t .. +16)`.
+            for (const t of range(0, 4)) {
+                const subIdx = subBase + (isK4 ? t / 2 : t);
+                const sScale = isK4 ? dV * f32x16(w.book, (subIdx * 2) * 16) : dV * f32x16(w.book, subIdx * 16);
+                const sBias = isK4 ? mV * f32x16(w.book, (subIdx * 2 + 1) * 16) : mV * f32x16(w.book, subIdx * 16);
+                for (const lane of range(0, 32)) {
+                    const at = (rb * chunks + c) * 32 * laneBytes + lane * laneBytes;
+                    const g = lane / 4; const lq = lane % 4;
+                    for (const j of range(0, 8)) {
+                        const row = tileRow(g, j);
+                        const lc = tileCol(lq, j);
+                        qTile[lc * 16 + row] = f64(codeAt(w.codes, at, 8 * t + j, bits));
+                    }
+                }
+                const colBase = c * 64 + 16 * t;
+                for (const m of range(0, rows)) {
+                    let rowAcc = f32x16(acc, m * 16);
+                    let xSum = 0.0;
+                    for (const lc of range(0, 16)) {
+                        const xv = f64(x[m * w.k + colBase + lc]);
+                        xSum += xv;
+                        rowAcc = fma(f32x16(qTile, lc * 16) * sScale, f32x16(xv), rowAcc);
+                    }
+                    acc[m * 16] = rowAcc - sBias * f32x16(xSum);
+                }
+            }
+        }
+        for (const m of range(0, rows)) {
+            for (const row of range(0, 16)) { out[m * width + column + row] = acc[m * 16 + row]; }
+        }
+    }
+    return out;
+}
+function scalarBand(w: Linear, x: Vec<f32>, rows: i64, blocks: Vec<i64>, first: i64, last: i64): Vec<f32> {
+    // The plain and K formats share the lanes' tiles: only how a code becomes a weight differs.
+    const bits = codeBits(w.format); const chunks = w.k / 64; const laneBytes = 4 * bits; const groups = (w.k + GROUP - 1) / GROUP;
+    const k = isK(w.format); const withScales = scaled(w.format);
+    const width = (last - first) * 16;
+    let acc: Vec<f64> = new Array(width * rows).fill(0.0);
+    let rowScale: Vec<f64> = new Array(16).fill(1.0);
+    for (const block of range(first, last)) {
+        const rb = blocks.length > 0 ? blocks[block] : block; const column = (block - first) * 16;
+        for (const c of range(0, chunks)) {
+            // A plain scaled format's 16 row scales of this chunk, read once and not for each of its 1,024 weights.
+            if (withScales && !k) {
+                for (const row of range(0, 16)) {
+                    rowScale[row] = Math.halfValue(w.scales.readU16LE(((rb * groups + c / 2) * 16 + row) * 2));
+                }
+            }
+            for (const lane of range(0, 32)) {
+                const at = (rb * chunks + c) * 32 * laneBytes + lane * laneBytes;
+                for (const t of range(0, 4)) {
+                    for (const j of range(0, 8)) {
+                        const row = tileRow(lane / 4, j); const col = c * 64 + 16 * t + tileCol(lane % 4, j);
+                        const code = codeAt(w.codes, at, 8 * t + j, bits);
+                        const weight = k ? kValue(w.format, w.k, w.scales, w.book, rb, row, col, code)
+                        : hostValue(w.format, w.book, code) * rowScale[row];
+                        for (const m of range(0, rows)) {
+                            acc[m * width + column + row] += weight * f64(x[m * w.k + col]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return acc.map<f32>((v): f32 => v);
+}
+function e4m3Lut(): Vec<f32> {
+    let t: Vec<f32> = new Array(256).fill(0.0);
+    for (const i of range(0, 256)) { t[i] = Math.e4m3Value(u64(i)); }
+    return t;
+}
+function ue8m0Lut(): Vec<f32> {
+    let t: Vec<f32> = new Array(256).fill(0.0);
+    for (const i of range(0, 256)) { t[i] = ue8m0Value(u64(i)); }
+    return t;
+}
+/** Packs each 16-float group of `x` (`rows * k`) into `[evens..., odds...]` so `nvSimdBlock` decodes
+ * 64 E2M1 weights per 32-byte lane pair directly from `raw & 15u` and `raw >> 4u` without `vpsrlvd` or interleaving. */
+function packXForNv(x: Vec<f32>, rows: i64, k: i64): Vec<f32> {
+    let out: Vec<f32> = new Array(rows * k).fill(0.0);
+    for (let i: i64 = 0; i < rows * k; i += 16) {
+        out[i] = shuffle(f32x16(x, i), [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]);
+    }
+    return out;
+}
+/** 8-row AVX-512 register-tiled FP4 (NV4/MX4) block microkernel (16 ZMM accumulators, `x` pre-packed by `packXForNv`). */
+function nvSimd8(
+    codes: bytes, cOff: i64, scales: bytes, sOff: i64, book: Vec<f32>, bOff: i64,
+    x: Vec<f32>, m: i64, k: i64, out: mut Vec<f32>, width: i64, colOff: i64, lut: Vec<f32>, mx: bool
+): void {
+    const e2m1 = f32x16([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]);
+    const chunks = k / 64; const sChunk = mx ? 32 : 64; const sRow = mx ? 2 : 4;
+    const r0 = m * k; const r1 = (m + 1) * k; const r2 = (m + 2) * k; const r3 = (m + 3) * k;
+    const r4 = (m + 4) * k; const r5 = (m + 5) * k; const r6 = (m + 6) * k; const r7 = (m + 7) * k;
+    for (const g of range(0, 8)) {
+        let lo0 = f32x16(0.0); let lo1 = f32x16(0.0); let lo2 = f32x16(0.0); let lo3 = f32x16(0.0);
+        let lo4 = f32x16(0.0); let lo5 = f32x16(0.0); let lo6 = f32x16(0.0); let lo7 = f32x16(0.0);
+        let hi0 = f32x16(0.0); let hi1 = f32x16(0.0); let hi2 = f32x16(0.0); let hi3 = f32x16(0.0);
+        let hi4 = f32x16(0.0); let hi5 = f32x16(0.0); let hi6 = f32x16(0.0); let hi7 = f32x16(0.0);
+        for (const c of range(0, chunks)) {
+            const cb = cOff + c * 512 + 64 * g; const sb = sOff + c * sChunk; const xk = c * 64;
+            for (const pair of range(0, 2)) {
+                const raw = u8x32(codes, cb + 32 * pair);
+                const rLo = raw & 15u; const rHi = raw >> 4u;
+                const pA = mx ? 0 : pair; const pB = mx ? 1 : 2 + pair;
+                const wA0 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48, 49, 50, 51]))) * f32x16(f64(lut[i64(scales[sb + sRow * g + pA])]));
+                const wA1 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [4, 5, 6, 7, 20, 21, 22, 23, 36, 37, 38, 39, 52, 53, 54, 55]))) * f32x16(f64(lut[i64(scales[sb + sRow * (g + 8) + pA])]));
+                const wB0 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [8, 9, 10, 11, 24, 25, 26, 27, 40, 41, 42, 43, 56, 57, 58, 59]))) * f32x16(f64(lut[i64(scales[sb + sRow * g + pB])]));
+                const wB1 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [12, 13, 14, 15, 28, 29, 30, 31, 44, 45, 46, 47, 60, 61, 62, 63]))) * f32x16(f64(lut[i64(scales[sb + sRow * (g + 8) + pB])]));
+                const cA = xk + 16 * pair; const cB = xk + 32 + 16 * pair;
+                const x0A = f32x16(x, r0 + cA); const x0B = f32x16(x, r0 + cB);
+                lo0 = fma(wA0, x0A, fma(wB0, x0B, lo0)); hi0 = fma(wA1, x0A, fma(wB1, x0B, hi0));
+                const x1A = f32x16(x, r1 + cA); const x1B = f32x16(x, r1 + cB);
+                lo1 = fma(wA0, x1A, fma(wB0, x1B, lo1)); hi1 = fma(wA1, x1A, fma(wB1, x1B, hi1));
+                const x2A = f32x16(x, r2 + cA); const x2B = f32x16(x, r2 + cB);
+                lo2 = fma(wA0, x2A, fma(wB0, x2B, lo2)); hi2 = fma(wA1, x2A, fma(wB1, x2B, hi2));
+                const x3A = f32x16(x, r3 + cA); const x3B = f32x16(x, r3 + cB);
+                lo3 = fma(wA0, x3A, fma(wB0, x3B, lo3)); hi3 = fma(wA1, x3A, fma(wB1, x3B, hi3));
+                const x4A = f32x16(x, r4 + cA); const x4B = f32x16(x, r4 + cB);
+                lo4 = fma(wA0, x4A, fma(wB0, x4B, lo4)); hi4 = fma(wA1, x4A, fma(wB1, x4B, hi4));
+                const x5A = f32x16(x, r5 + cA); const x5B = f32x16(x, r5 + cB);
+                lo5 = fma(wA0, x5A, fma(wB0, x5B, lo5)); hi5 = fma(wA1, x5A, fma(wB1, x5B, hi5));
+                const x6A = f32x16(x, r6 + cA); const x6B = f32x16(x, r6 + cB);
+                lo6 = fma(wA0, x6A, fma(wB0, x6B, lo6)); hi6 = fma(wA1, x6A, fma(wB1, x6B, hi6));
+                const x7A = f32x16(x, r7 + cA); const x7B = f32x16(x, r7 + cB);
+                lo7 = fma(wA0, x7A, fma(wB0, x7B, lo7)); hi7 = fma(wA1, x7A, fma(wB1, x7B, hi7));
+            }
+        }
+        const bk0 = mx ? 1.0 : f64(book[bOff + g]); const bk1 = mx ? 1.0 : f64(book[bOff + g + 8]);
+        out[m * width + colOff + g] = f64(lo0.reduceAdd()) * bk0;
+        out[m * width + colOff + g + 8] = f64(hi0.reduceAdd()) * bk1;
+        out[(m + 1) * width + colOff + g] = f64(lo1.reduceAdd()) * bk0;
+        out[(m + 1) * width + colOff + g + 8] = f64(hi1.reduceAdd()) * bk1;
+        out[(m + 2) * width + colOff + g] = f64(lo2.reduceAdd()) * bk0;
+        out[(m + 2) * width + colOff + g + 8] = f64(hi2.reduceAdd()) * bk1;
+        out[(m + 3) * width + colOff + g] = f64(lo3.reduceAdd()) * bk0;
+        out[(m + 3) * width + colOff + g + 8] = f64(hi3.reduceAdd()) * bk1;
+        out[(m + 4) * width + colOff + g] = f64(lo4.reduceAdd()) * bk0;
+        out[(m + 4) * width + colOff + g + 8] = f64(hi4.reduceAdd()) * bk1;
+        out[(m + 5) * width + colOff + g] = f64(lo5.reduceAdd()) * bk0;
+        out[(m + 5) * width + colOff + g + 8] = f64(hi5.reduceAdd()) * bk1;
+        out[(m + 6) * width + colOff + g] = f64(lo6.reduceAdd()) * bk0;
+        out[(m + 6) * width + colOff + g + 8] = f64(hi6.reduceAdd()) * bk1;
+        out[(m + 7) * width + colOff + g] = f64(lo7.reduceAdd()) * bk0;
+        out[(m + 7) * width + colOff + g + 8] = f64(hi7.reduceAdd()) * bk1;
+    }
+}
+/** 4-row SIMD FP4 (NV4/MX4) block microkernel (`x` pre-packed by `packXForNv`). */
+function nvSimd4(
+    codes: bytes, cOff: i64, scales: bytes, sOff: i64, book: Vec<f32>, bOff: i64,
+    x: Vec<f32>, m: i64, k: i64, out: mut Vec<f32>, width: i64, colOff: i64, lut: Vec<f32>, mx: bool
+): void {
+    const e2m1 = f32x16([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]);
+    const chunks = k / 64; const sChunk = mx ? 32 : 64; const sRow = mx ? 2 : 4;
+    const r0 = m * k; const r1 = (m + 1) * k; const r2 = (m + 2) * k; const r3 = (m + 3) * k;
+    for (const g of range(0, 8)) {
+        let lo0 = f32x16(0.0); let lo1 = f32x16(0.0); let lo2 = f32x16(0.0); let lo3 = f32x16(0.0);
+        let hi0 = f32x16(0.0); let hi1 = f32x16(0.0); let hi2 = f32x16(0.0); let hi3 = f32x16(0.0);
+        for (const c of range(0, chunks)) {
+            const cb = cOff + c * 512 + 64 * g; const sb = sOff + c * sChunk; const xk = c * 64;
+            for (const pair of range(0, 2)) {
+                const raw = u8x32(codes, cb + 32 * pair);
+                const rLo = raw & 15u; const rHi = raw >> 4u;
+                const pA = mx ? 0 : pair; const pB = mx ? 1 : 2 + pair;
+                const wA0 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48, 49, 50, 51]))) * f32x16(f64(lut[i64(scales[sb + sRow * g + pA])]));
+                const wA1 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [4, 5, 6, 7, 20, 21, 22, 23, 36, 37, 38, 39, 52, 53, 54, 55]))) * f32x16(f64(lut[i64(scales[sb + sRow * (g + 8) + pA])]));
+                const wB0 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [8, 9, 10, 11, 24, 25, 26, 27, 40, 41, 42, 43, 56, 57, 58, 59]))) * f32x16(f64(lut[i64(scales[sb + sRow * g + pB])]));
+                const wB1 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [12, 13, 14, 15, 28, 29, 30, 31, 44, 45, 46, 47, 60, 61, 62, 63]))) * f32x16(f64(lut[i64(scales[sb + sRow * (g + 8) + pB])]));
+                const cA = xk + 16 * pair; const cB = xk + 32 + 16 * pair;
+                const x0A = f32x16(x, r0 + cA); const x0B = f32x16(x, r0 + cB);
+                lo0 = fma(wA0, x0A, fma(wB0, x0B, lo0)); hi0 = fma(wA1, x0A, fma(wB1, x0B, hi0));
+                const x1A = f32x16(x, r1 + cA); const x1B = f32x16(x, r1 + cB);
+                lo1 = fma(wA0, x1A, fma(wB0, x1B, lo1)); hi1 = fma(wA1, x1A, fma(wB1, x1B, hi1));
+                const x2A = f32x16(x, r2 + cA); const x2B = f32x16(x, r2 + cB);
+                lo2 = fma(wA0, x2A, fma(wB0, x2B, lo2)); hi2 = fma(wA1, x2A, fma(wB1, x2B, hi2));
+                const x3A = f32x16(x, r3 + cA); const x3B = f32x16(x, r3 + cB);
+                lo3 = fma(wA0, x3A, fma(wB0, x3B, lo3)); hi3 = fma(wA1, x3A, fma(wB1, x3B, hi3));
+            }
+        }
+        const bk0 = mx ? 1.0 : f64(book[bOff + g]); const bk1 = mx ? 1.0 : f64(book[bOff + g + 8]);
+        out[m * width + colOff + g] = f64(lo0.reduceAdd()) * bk0;
+        out[m * width + colOff + g + 8] = f64(hi0.reduceAdd()) * bk1;
+        out[(m + 1) * width + colOff + g] = f64(lo1.reduceAdd()) * bk0;
+        out[(m + 1) * width + colOff + g + 8] = f64(hi1.reduceAdd()) * bk1;
+        out[(m + 2) * width + colOff + g] = f64(lo2.reduceAdd()) * bk0;
+        out[(m + 2) * width + colOff + g + 8] = f64(hi2.reduceAdd()) * bk1;
+        out[(m + 3) * width + colOff + g] = f64(lo3.reduceAdd()) * bk0;
+        out[(m + 3) * width + colOff + g + 8] = f64(hi3.reduceAdd()) * bk1;
+    }
+}
+/** 1-row SIMD FP4 (NV4/MX4) block microkernel (`x` pre-packed by `packXForNv`). */
+function nvSimd1(
+    codes: bytes, cOff: i64, scales: bytes, sOff: i64, book: Vec<f32>, bOff: i64,
+    x: Vec<f32>, m: i64, k: i64, out: mut Vec<f32>, width: i64, colOff: i64, lut: Vec<f32>, mx: bool
+): void {
+    const e2m1 = f32x16([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]);
+    const chunks = k / 64; const sChunk = mx ? 32 : 64; const sRow = mx ? 2 : 4; const r0 = m * k;
+    for (const g of range(0, 8)) {
+        let lo0 = f32x16(0.0); let hi0 = f32x16(0.0);
+        for (const c of range(0, chunks)) {
+            const cb = cOff + c * 512 + 64 * g; const sb = sOff + c * sChunk; const xk = c * 64;
+            for (const pair of range(0, 2)) {
+                const raw = u8x32(codes, cb + 32 * pair);
+                const rLo = raw & 15u; const rHi = raw >> 4u;
+                const pA = mx ? 0 : pair; const pB = mx ? 1 : 2 + pair;
+                const wA0 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48, 49, 50, 51]))) * f32x16(f64(lut[i64(scales[sb + sRow * g + pA])]));
+                const wA1 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [4, 5, 6, 7, 20, 21, 22, 23, 36, 37, 38, 39, 52, 53, 54, 55]))) * f32x16(f64(lut[i64(scales[sb + sRow * (g + 8) + pA])]));
+                const wB0 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [8, 9, 10, 11, 24, 25, 26, 27, 40, 41, 42, 43, 56, 57, 58, 59]))) * f32x16(f64(lut[i64(scales[sb + sRow * g + pB])]));
+                const wB1 = lookup(e2m1, u32x16(shuffle(rLo, rHi, [12, 13, 14, 15, 28, 29, 30, 31, 44, 45, 46, 47, 60, 61, 62, 63]))) * f32x16(f64(lut[i64(scales[sb + sRow * (g + 8) + pB])]));
+                const xA = f32x16(x, r0 + xk + 16 * pair); const xB = f32x16(x, r0 + xk + 32 + 16 * pair);
+                lo0 = fma(wA0, xA, fma(wB0, xB, lo0));
+                hi0 = fma(wA1, xA, fma(wB1, xB, hi0));
+            }
+        }
+        const bk0 = mx ? 1.0 : f64(book[bOff + g]); const bk1 = mx ? 1.0 : f64(book[bOff + g + 8]);
+        out[m * width + colOff + g] = f64(lo0.reduceAdd()) * bk0;
+        out[m * width + colOff + g + 8] = f64(hi0.reduceAdd()) * bk1;
+    }
+}
+/** SIMD FP4 (NV4/MX4) matrix-vector / 8- and 4-row-tiled matrix-matrix product for one 16-row block (`x` pre-packed). */
+function nvSimdBlock(
+    codes: bytes, cOff: i64, scales: bytes, sOff: i64, book: Vec<f32>, bOff: i64,
+    x: Vec<f32>, rows: i64, k: i64, out: mut Vec<f32>, width: i64, colOff: i64, lut: Vec<f32>, mx: bool
+): void {
+    let m: i64 = 0;
+    while (m + 8 <= rows) { nvSimd8(codes, cOff, scales, sOff, book, bOff, x, m, k, out, width, colOff, lut, mx); m += 8; }
+    while (m + 4 <= rows) { nvSimd4(codes, cOff, scales, sOff, book, bOff, x, m, k, out, width, colOff, lut, mx); m += 4; }
+    while (m < rows) { nvSimd1(codes, cOff, scales, sOff, book, bOff, x, m, k, out, width, colOff, lut, mx); m += 1; }
+}
+/** cpuLinear for NV4 & MX4: SIMD E2M1(code) * block_scale (* row_scale for NV4) across output blocks [first, last). */
+function nvBand(w: Linear, x: Vec<f32>, rows: i64, blocks: Vec<i64>, first: i64, last: i64): Vec<f32> {
+    const chunks = w.k / 64; const width = (last - first) * 16;
+    const mx = w.format === MX4;
+    const lut = mx ? ue8m0Lut() : e4m3Lut();
+    const xPack = packXForNv(x, rows, w.k);
+    const sChunk = mx ? 32 : 64;
+    let out: Vec<f32> = new Array(width * rows).fill(0.0);
+    for (const block of range(first, last)) {
+        const rb = blocks.length > 0 ? blocks[block] : block;
+        nvSimdBlock(
+            w.codes, rb * chunks * 512, w.scales, rb * chunks * sChunk, w.book, rb * 16,
+            xPack, rows, w.k, out, width, (block - first) * 16, lut, mx
+        );
+    }
+    return out;
+}
+/** x (blocks of GROUP) turned back from its rotation: H / sqrt(GROUP) is its own inverse, then the signs. */
+function unrotated(x: Vec<f32>): Vec<f32> {
+    const d = signs(); const ones: Vec<f32> = new Array(GROUP).fill(1.0); let out = x;
+    for (const b of range(0, out.length / GROUP)) {
+        rotate(out, b * GROUP, ones);
+        for (const i of range(0, GROUP)) { out[b * GROUP + i] = out[b * GROUP + i] * d[i]; }
+    }
+    return out;
+}
+/** Codebooks use output panels; Q8_0, 8-bit codebook/F8, and dense half formats use stored row pairs. */
+function vectorBand(w: Linear, xs: Vec<f32>, rows: i64, blocks: Vec<i64>, start: i64, end: i64, avx512: bool): Vec<f32> {
+    const width = (end - start) * 16;
+    let out: Vec<f32> = new Array(width * rows).fill(0.0);
+    const isByteBook = w.format === 8 || w.format === F8;
+    const hasScales = w.format === K8 || isByteBook;
+    const groups = w.format === K8 ? w.k / 32 : (w.k + GROUP - 1) / GROUP;
+    let scales: Vec<f32> = hasScales ? new Array(16 * groups).fill(0.0) : [];
+    const lutSrc = w.format === F8 ? e4m3Lut() : w.book;
+    const useRegLut = isByteBook && avx512;
+    const bt0 = useRegLut ? u16x64(u32x32(f16x64(f32x64(lutSrc, 0)))) : u16x64(0u);
+    const bt1 = useRegLut ? u16x64(u32x32(f16x64(f32x64(lutSrc, 64)))) : u16x64(0u);
+    const bt2 = useRegLut ? u16x64(u32x32(f16x64(f32x64(lutSrc, 128)))) : u16x64(0u);
+    const bt3 = useRegLut ? u16x64(u32x32(f16x64(f32x64(lutSrc, 192)))) : u16x64(0u);
+    for (const block of range(start, end)) {
+        const rb = blocks.length > 0 ? blocks[block] : block; const column = (block - start) * 16;
+        if (hasScales) {
+            for (const i of range(0, groups)) { scales[16 * i] = f32x16(f16x16(w.scales, (rb * groups + i) * 32)); }
+        }
+        let m: i64 = 0;
+        while (m < rows) {
+            if (isPanel(w.format) && rows - m >= 2) {
+                const count: i64 = rows - m >= 4 ? 4 : 2;
+                const s = panelRows(w, xs, m, rb, f32x16(w.book, 0), count);
+                out[m * width + column] = quarter0(s);
+                out[(m + 1) * width + column] = quarter1(s);
+                if (count === 4) {
+                    out[(m + 2) * width + column] = quarter2(s);
+                    out[(m + 3) * width + column] = quarter3(s);
+                }
+                m += count;
+            } else if (isPanel(w.format)) {
+                out[m * width + column] = panel1(w, xs, m, rb, f32x16(w.book, 0));
+                m += 1;
+            } else if (isByteBook && rows - m >= 4) {
+                for (const g of range(0, 8)) {
+                    const s4 = useRegLut
+                        ? byteBookPair4(w, xs, scales, m, rb, g, bt0, bt1, bt2, bt3)
+                        : byteBookPairLut4(w, xs, scales, m, rb, g, lutSrc);
+                    for (const r of range(0, 4)) {
+                        out[(m + r) * width + column + g] = s4[2 * r];
+                        out[(m + r) * width + column + g + 8] = s4[2 * r + 1];
+                    }
+                }
+                m += 4;
+            } else if (isByteBook) {
+                for (const g of range(0, 8)) {
+                    const s = useRegLut
+                        ? byteBookPair(w, xs, scales, m, rb, g, bt0, bt1, bt2, bt3)
+                        : byteBookPairLut(w, xs, scales, m, rb, g, lutSrc);
+                    out[m * width + column + g] = s[0]; out[m * width + column + g + 8] = s[1];
+                }
+                m += 1;
+            } else if (w.format !== K8) {
+                // Eight sums at a time: four rows of one pair of outputs, or one row of four pairs.
+                const four = rows - m >= 4;
+                for (const i of range(0, four ? 8 : 2)) {
+                    const s = four ? halfRows(w, xs, m, rb, i) : halfPairs(w, xs, m, rb, 4 * i);
+                    for (const j of range(0, 4)) {
+                        const row = four ? m + j : m; const g = four ? i : 4 * i + j;
+                        out[row * width + column + g] = s[2 * j]; out[row * width + column + g + 8] = s[2 * j + 1];
+                    }
+                }
+                m += four ? 4 : 1;
+            } else {
+                for (const g of range(0, 8)) {
+                    const s = storedPair(w, xs, scales, m, rb, g);
+                    out[m * width + column + g] = s[0]; out[m * width + column + g + 8] = s[1];
+                }
+                m += 1;
+            }
+        }
+    }
+    return out;
+}
+/** x in stored row-pair order: for each row and chunk of 64 inputs, lane L of half h is the input of code
+ * (L % 4) of a row's four in field 8h + L / 4 (field d: lane d / 4, tile d % 4; codes 0, 1, 4, 5 of row g and 2, 3, 6,
+ * 7 of row g + 8 have the same columns). */
+function storedInputs(x: Vec<f32>, rows: i64, k: i64): Vec<f32> {
+    const chunks = k / 64;
+    let out: Vec<f32> = new Array(rows * chunks * 64).fill(0.0);
+    for (const m of range(0, rows)) {
+        for (const c of range(0, chunks)) {
+            for (const lane of range(0, 64)) {
+                const d = lane / 4; const s = lane % 4;
+                out[
+                    (m * chunks + c) * 64 + lane
+                ] = x[
+                    m * k + c * 64 + 16 * (d % 4) + 4 * (d / 4) + (s & 1) + 2 * (s >> 1)
+                ];
+            }
+        }
+    }
+    return out;
+}
+function first16(v: f16x32): f32x16 {
+    return f32x16(shuffle(v, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+}
+function last16(v: f16x32): f32x16 {
+    return f32x16(shuffle(v, [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]));
+}
+/** Decodes one 32-byte 8-bit codebook/F8 tile into a packed `f16x32` (low 16 = even row, high 16 = odd row) via AVX-512 LUTs. */
+function decodeByteBookAvx512(
+    codesBytes: bytes, at: i64, bt0: u16x64, bt1: u16x64, bt2: u16x64, bt3: u16x64
+): f16x32 {
+    const codes = u16x32(u8x32(codesBytes, at));
+    const v0 = lookup(bt0, codes); const v1 = lookup(bt1, codes);
+    const v2 = lookup(bt2, codes); const v3 = lookup(bt3, codes);
+    const b6 = (codes & u16x32(64u)) !== u16x32(0u);
+    const b7 = (codes & u16x32(128u)) !== u16x32(0u);
+    const vals = f16x32(u32x16(select(b7, select(b6, v3, v2), select(b6, v1, v0))));
+    return shuffle(vals, [
+        0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29,
+        2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31
+    ]);
+}
+/** Decodes the low (even-row) 16 floats of one 32-byte 8-bit codebook/F8 tile via L1 f32 LUT. */
+function decodeByteBookLutLo(raw: u8x32, lut: Vec<f32>): f32x16 {
+    return f32x16([
+        f64(lut[i64(raw[0])]), f64(lut[i64(raw[1])]), f64(lut[i64(raw[4])]), f64(lut[i64(raw[5])]),
+        f64(lut[i64(raw[8])]), f64(lut[i64(raw[9])]), f64(lut[i64(raw[12])]), f64(lut[i64(raw[13])]),
+        f64(lut[i64(raw[16])]), f64(lut[i64(raw[17])]), f64(lut[i64(raw[20])]), f64(lut[i64(raw[21])]),
+        f64(lut[i64(raw[24])]), f64(lut[i64(raw[25])]), f64(lut[i64(raw[28])]), f64(lut[i64(raw[29])])
+    ]);
+}
+/** Decodes the high (odd-row) 16 floats of one 32-byte 8-bit codebook/F8 tile via L1 f32 LUT. */
+function decodeByteBookLutHi(raw: u8x32, lut: Vec<f32>): f32x16 {
+    return f32x16([
+        f64(lut[i64(raw[2])]), f64(lut[i64(raw[3])]), f64(lut[i64(raw[6])]), f64(lut[i64(raw[7])]),
+        f64(lut[i64(raw[10])]), f64(lut[i64(raw[11])]), f64(lut[i64(raw[14])]), f64(lut[i64(raw[15])]),
+        f64(lut[i64(raw[18])]), f64(lut[i64(raw[19])]), f64(lut[i64(raw[22])]), f64(lut[i64(raw[23])]),
+        f64(lut[i64(raw[26])]), f64(lut[i64(raw[27])]), f64(lut[i64(raw[30])]), f64(lut[i64(raw[31])])
+    ]);
+}
+/** 1-row 8-bit codebook (`format === 8`) and FP8 (`F8`) row-pair SIMD dot product (AVX-512 LUT or L1 f32 LUT). */
+function byteBookPair(
+    w: Linear, xs: Vec<f32>, scales: Vec<f32>, m: i64, rb: i64, g: i64,
+    bt0: u16x64, bt1: u16x64, bt2: u16x64, bt3: u16x64
+): f64x2 {
+    const chunks = w.k / 64;
+    let low = f32x16(0.0); let high = f32x16(0.0);
+    for (const c of range(0, chunks)) {
+        const s = (c / 2) * 16 + g;
+        const scLo = f32x16(f64(scales[s])); const scHi = f32x16(f64(scales[s + 8]));
+        let cLow = f32x16(0.0); let cHigh = f32x16(0.0);
+        for (const q of range(0, 4)) {
+            const p = decodeByteBookAvx512(w.codes, ((rb * chunks + c) * 128 + g * 16 + q * 4) * 8, bt0, bt1, bt2, bt3);
+            const x = f32x16(xs, (m * chunks + c) * 64 + q * 16);
+            cLow = fma(first16(p), x, cLow); cHigh = fma(last16(p), x, cHigh);
+        }
+        low = fma(cLow, scLo, low); high = fma(cHigh, scHi, high);
+    }
+    return f64x2([low.reduceAdd(), high.reduceAdd()]);
+}
+/** Non-AVX-512 (AVX2/SSSE3/NEON) 1-row 8-bit codebook/F8 row-pair SIMD dot product. */
+function byteBookPairLut(
+    w: Linear, xs: Vec<f32>, scales: Vec<f32>, m: i64, rb: i64, g: i64, lut: Vec<f32>
+): f64x2 {
+    const chunks = w.k / 64;
+    let low = f32x16(0.0); let high = f32x16(0.0);
+    for (const c of range(0, chunks)) {
+        const s = (c / 2) * 16 + g;
+        const scLo = f32x16(f64(scales[s])); const scHi = f32x16(f64(scales[s + 8]));
+        let cLow = f32x16(0.0); let cHigh = f32x16(0.0);
+        for (const q of range(0, 4)) {
+            const raw = u8x32(w.codes, ((rb * chunks + c) * 128 + g * 16 + q * 4) * 8);
+            const x = f32x16(xs, (m * chunks + c) * 64 + q * 16);
+            cLow = fma(decodeByteBookLutLo(raw, lut), x, cLow);
+            cHigh = fma(decodeByteBookLutHi(raw, lut), x, cHigh);
+        }
+        low = fma(cLow, scLo, low); high = fma(cHigh, scHi, high);
+    }
+    return f64x2([low.reduceAdd(), high.reduceAdd()]);
+}
+/** 4-row prefill-tiled AVX-512 8-bit codebook/F8 row-pair SIMD dot product (loads weights once per 4 prompt rows). */
+function byteBookPair4(
+    w: Linear, xs: Vec<f32>, scales: Vec<f32>, m: i64, rb: i64, g: i64,
+    bt0: u16x64, bt1: u16x64, bt2: u16x64, bt3: u16x64
+): Vec<f32> {
+    const chunks = w.k / 64;
+    let l0 = f32x16(0.0); let h0 = f32x16(0.0); let l1 = f32x16(0.0); let h1 = f32x16(0.0);
+    let l2 = f32x16(0.0); let h2 = f32x16(0.0); let l3 = f32x16(0.0); let h3 = f32x16(0.0);
+    for (const c of range(0, chunks)) {
+        const s = (c / 2) * 16 + g;
+        const scLo = f32x16(f64(scales[s])); const scHi = f32x16(f64(scales[s + 8]));
+        let c0l = f32x16(0.0); let c0h = f32x16(0.0); let c1l = f32x16(0.0); let c1h = f32x16(0.0);
+        let c2l = f32x16(0.0); let c2h = f32x16(0.0); let c3l = f32x16(0.0); let c3h = f32x16(0.0);
+        for (const q of range(0, 4)) {
+            const p = decodeByteBookAvx512(w.codes, ((rb * chunks + c) * 128 + g * 16 + q * 4) * 8, bt0, bt1, bt2, bt3);
+            const pa = first16(p); const pb = last16(p);
+            const x0 = f32x16(xs, (m * chunks + c) * 64 + q * 16);
+            const x1 = f32x16(xs, ((m + 1) * chunks + c) * 64 + q * 16);
+            const x2 = f32x16(xs, ((m + 2) * chunks + c) * 64 + q * 16);
+            const x3 = f32x16(xs, ((m + 3) * chunks + c) * 64 + q * 16);
+            c0l = fma(pa, x0, c0l); c0h = fma(pb, x0, c0h);
+            c1l = fma(pa, x1, c1l); c1h = fma(pb, x1, c1h);
+            c2l = fma(pa, x2, c2l); c2h = fma(pb, x2, c2h);
+            c3l = fma(pa, x3, c3l); c3h = fma(pb, x3, c3h);
+        }
+        l0 = fma(c0l, scLo, l0); h0 = fma(c0h, scHi, h0);
+        l1 = fma(c1l, scLo, l1); h1 = fma(c1h, scHi, h1);
+        l2 = fma(c2l, scLo, l2); h2 = fma(c2h, scHi, h2);
+        l3 = fma(c3l, scLo, l3); h3 = fma(c3h, scHi, h3);
+    }
+    return [l0.reduceAdd(), h0.reduceAdd(), l1.reduceAdd(), h1.reduceAdd(), l2.reduceAdd(), h2.reduceAdd(), l3.reduceAdd(), h3.reduceAdd()];
+}
+/** 4-row prefill-tiled AVX2/SSSE3/NEON 8-bit codebook/F8 row-pair SIMD dot product (loads weights once per 4 prompt rows). */
+function byteBookPairLut4(
+    w: Linear, xs: Vec<f32>, scales: Vec<f32>, m: i64, rb: i64, g: i64, lut: Vec<f32>
+): Vec<f32> {
+    const chunks = w.k / 64;
+    let l0 = f32x16(0.0); let h0 = f32x16(0.0); let l1 = f32x16(0.0); let h1 = f32x16(0.0);
+    let l2 = f32x16(0.0); let h2 = f32x16(0.0); let l3 = f32x16(0.0); let h3 = f32x16(0.0);
+    for (const c of range(0, chunks)) {
+        const s = (c / 2) * 16 + g;
+        const scLo = f32x16(f64(scales[s])); const scHi = f32x16(f64(scales[s + 8]));
+        let c0l = f32x16(0.0); let c0h = f32x16(0.0); let c1l = f32x16(0.0); let c1h = f32x16(0.0);
+        let c2l = f32x16(0.0); let c2h = f32x16(0.0); let c3l = f32x16(0.0); let c3h = f32x16(0.0);
+        for (const q of range(0, 4)) {
+            const raw = u8x32(w.codes, ((rb * chunks + c) * 128 + g * 16 + q * 4) * 8);
+            const pa = decodeByteBookLutLo(raw, lut); const pb = decodeByteBookLutHi(raw, lut);
+            const x0 = f32x16(xs, (m * chunks + c) * 64 + q * 16);
+            const x1 = f32x16(xs, ((m + 1) * chunks + c) * 64 + q * 16);
+            const x2 = f32x16(xs, ((m + 2) * chunks + c) * 64 + q * 16);
+            const x3 = f32x16(xs, ((m + 3) * chunks + c) * 64 + q * 16);
+            c0l = fma(pa, x0, c0l); c0h = fma(pb, x0, c0h);
+            c1l = fma(pa, x1, c1l); c1h = fma(pb, x1, c1h);
+            c2l = fma(pa, x2, c2l); c2h = fma(pb, x2, c2h);
+            c3l = fma(pa, x3, c3l); c3h = fma(pb, x3, c3h);
+        }
+        l0 = fma(c0l, scLo, l0); h0 = fma(c0h, scHi, h0);
+        l1 = fma(c1l, scLo, l1); h1 = fma(c1h, scHi, h1);
+        l2 = fma(c2l, scLo, l2); h2 = fma(c2h, scHi, h2);
+        l3 = fma(c3l, scLo, l3); h3 = fma(c3h, scHi, h3);
+    }
+    return [l0.reduceAdd(), h0.reduceAdd(), l1.reduceAdd(), h1.reduceAdd(), l2.reduceAdd(), h2.reduceAdd(), l3.reduceAdd(), h3.reduceAdd()];
+}
+/** The codes of the half format W at AT (block, chunk, pair and field), split into output g and output g + 8. */
+function halfCodes(w: Linear, at: i64): f32x32 {
+    const codes = u16x32(w.codes, at * 16);
+    const a = storedValues(shuffle(codes, [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]), w.format);
+    const b = storedValues(shuffle(codes, [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]), w.format);
+    return shuffle(a, b, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+}
+function low16(v: f32x32): f32x16 { return shuffle(v, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]); }
+function high16(v: f32x32): f32x16 { return shuffle(v, [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]); }
+/** Outputs g and g + 8 of block RB for the four rows from M, in pairs: the rows share each decoded weight. Each output is
+ * one running sum, as in halfPairs, so a row has the same bits alone and with others. */
+function halfRows(w: Linear, xs: Vec<f32>, m: i64, rb: i64, g: i64): f32x8 {
+    const chunks = w.k / 64; const stride = chunks * 64;
+    let l0 = f32x16(0.0); let h0 = l0; let l1 = l0; let h1 = l0; let l2 = l0; let h2 = l0; let l3 = l0; let h3 = l0;
+    for (const c of range(0, chunks)) {
+        for (const q of range(0, 4)) {
+            const v = halfCodes(w, (rb * chunks + c) * 128 + g * 16 + q * 4);
+            const a = low16(v); const b = high16(v); const at = m * stride + c * 64 + q * 16;
+            const x0 = f32x16(xs, at); const x1 = f32x16(xs, at + stride);
+            const x2 = f32x16(xs, at + 2 * stride); const x3 = f32x16(xs, at + 3 * stride);
+            l0 = fma(a, x0, l0); h0 = fma(b, x0, h0); l1 = fma(a, x1, l1); h1 = fma(b, x1, h1);
+            l2 = fma(a, x2, l2); h2 = fma(b, x2, h2); l3 = fma(a, x3, l3); h3 = fma(b, x3, h3);
+        }
+    }
+    return f32x8([l0.reduceAdd(), h0.reduceAdd(), l1.reduceAdd(), h1.reduceAdd(), l2.reduceAdd(), h2.reduceAdd(), l3.reduceAdd(), h3.reduceAdd()]);
+}
+/** The output pairs g to g + 3 of block RB for the row M. */
+function halfPairs(w: Linear, xs: Vec<f32>, m: i64, rb: i64, g: i64): f32x8 {
+    const chunks = w.k / 64;
+    let l0 = f32x16(0.0); let h0 = l0; let l1 = l0; let h1 = l0; let l2 = l0; let h2 = l0; let l3 = l0; let h3 = l0;
+    for (const c of range(0, chunks)) {
+        for (const q of range(0, 4)) {
+            const x = f32x16(xs, (m * chunks + c) * 64 + q * 16); const at = (rb * chunks + c) * 128 + g * 16 + q * 4;
+            const v0 = halfCodes(w, at); const v1 = halfCodes(w, at + 16); const v2 = halfCodes(w, at + 32); const v3 = halfCodes(w, at + 48);
+            l0 = fma(low16(v0), x, l0); h0 = fma(high16(v0), x, h0); l1 = fma(low16(v1), x, l1); h1 = fma(high16(v1), x, h1);
+            l2 = fma(low16(v2), x, l2); h2 = fma(high16(v2), x, h2); l3 = fma(low16(v3), x, l3); h3 = fma(high16(v3), x, h3);
+        }
+    }
+    return f32x8([l0.reduceAdd(), h0.reduceAdd(), l1.reduceAdd(), h1.reduceAdd(), l2.reduceAdd(), h2.reduceAdd(), l3.reduceAdd(), h3.reduceAdd()]);
+}
+/** Native Q8_0 in the row pairs of the half formats. Decode the actual stored values in registers; no dense copy. */
+function storedPair(w: Linear, xs: Vec<f32>, scales: Vec<f32>, m: i64, rb: i64, g: i64): f64x2 {
+    const chunks = w.k / 64;
+    let low = f32x16(0.0); let high = f32x16(0.0);
+    for (const c of range(0, chunks)) {
+        const s = 32 * c + g;
+        const lo = shuffle(f32x2([scales[s], scales[s + 16]]), [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
+        const hi = shuffle(f32x2([scales[s + 8], scales[s + 24]]), [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
+        for (const q of range(0, 4)) {
+            const codes = u16x32(u8x32(w.codes, ((rb * chunks + c) * 128 + g * 16 + q * 4) * 8));
+            const a = storedValues(
+                shuffle(codes, [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]), w.format
+            );
+            const b = storedValues(
+                shuffle(codes, [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31]), w.format
+            );
+            const x = f32x16(xs, (m * chunks + c) * 64 + q * 16);
+            low = fma(a * lo, x, low); high = fma(b * hi, x, high);
+        }
+    }
+    return f64x2([low.reduceAdd(), high.reduceAdd()]);
+}
+function storedValues(codes: u16x16, format: i64): f32x16 {
+    if (format === K8) { return f32x16(i16x16(codes) - 128); }
+    if (format === F16) { return f32x16(f16x16(u8x32(codes))); }
+    return f32x16(u8x64(u32x16(codes) << 16u));
+}
+function quarter0(v: f32x64): f32x16 { return shuffle(v, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]); }
+function quarter1(v: f32x64): f32x16 {
+    return shuffle(v, [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+}
+function quarter2(v: f32x64): f32x16 {
+    return shuffle(v, [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]);
+}
+function quarter3(v: f32x64): f32x16 {
+    return shuffle(v, [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]);
+}
+/** A tile's four codes in each output lane. Q6's two bounded loads cover exactly 48 bytes. */
+function panelCodes(w: Linear, at: i64): u32x16 {
+    if (w.format === 4) { return u32x16(u16x16(w.codes, at)); }
+    const a = u8x32(w.codes, at); const b = u8x32(w.codes, at + 16);
+    return u32x16(
+        shuffle(
+            a,
+            b,
+            [
+                0,
+                1,
+                2,
+                2,
+                3,
+                4,
+                5,
+                5,
+                6,
+                7,
+                8,
+                8,
+                9,
+                10,
+                11,
+                11,
+                12,
+                13,
+                14,
+                14,
+                15,
+                16,
+                17,
+                17,
+                18,
+                19,
+                20,
+                20,
+                21,
+                22,
+                23,
+                23,
+                24,
+                25,
+                26,
+                26,
+                27,
+                28,
+                29,
+                29,
+                30,
+                31,
+                48,
+                48,
+                49,
+                50,
+                51,
+                51,
+                52,
+                53,
+                54,
+                54,
+                55,
+                56,
+                57,
+                57,
+                58,
+                59,
+                60,
+                60,
+                61,
+                62,
+                63,
+                63
+            ]
+        )
+    ) & 16777215u;
+}
+/** Four consecutive columns across 16 outputs, with the same codebook precision as the stored kernels. */
+function panelValues(word: u32x16, bits: i64, book: f32x16, table: u16x64): f32x64 {
+    if (bits === 4) {
+        return shuffle(shuffle(
+            lookup(book, word & 15u),
+            lookup(book, (word >> 4u) & 15u),
+            [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31
+            ]
+        ),
+            shuffle(
+                lookup(book, (word >> 8u) & 15u),
+                lookup(book, word >> 12u),
+                [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    11,
+                    12,
+                    13,
+                    14,
+                    15,
+                    16,
+                    17,
+                    18,
+                    19,
+                    20,
+                    21,
+                    22,
+                    23,
+                    24,
+                    25,
+                    26,
+                    27,
+                    28,
+                    29,
+                    30,
+                    31
+                ]
+            ),
+            [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63
+        ]);
+    }
+    const near = shuffle(
+        u16x16(word & 63u),
+        u16x16((word >> 6u) & 63u),
+        [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+        ]
+    );
+    const far = shuffle(
+        u16x16((word >> 12u) & 63u),
+        u16x16(word >> 18u),
+        [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+        ]
+    );
+    const a = f16x32(u32x16(lookup(table, near))); const b = f16x32(u32x16(lookup(table, far)));
+    return shuffle(shuffle(
+        first16(a),
+        last16(a),
+        [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+        ]
+    ),
+        shuffle(
+            first16(b),
+            last16(b),
+            [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31
+            ]
+        ),
+        [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            48,
+            49,
+            50,
+            51,
+            52,
+            53,
+            54,
+            55,
+            56,
+            57,
+            58,
+            59,
+            60,
+            61,
+            62,
+            63
+    ]);
+}
+/** Validate each row tile once; SIMD loads still check their exact byte spans. */
+function panelFits(w: Linear, x: Vec<f32>, m: i64, rows: i64, rb: i64): bool {
+    return w.k > 0 && w.k % GROUP === 0 && rb >= 0 && rb < w.n / 16 && m >= 0 && rows > 0
+        && rows <= x.length / w.k && m <= x.length / w.k - rows;
+}
+/** Four-input Q4/Q6 fields across 16 output rows. Accumulate four independent input chains and scale once per group. */
+function panel1(w: Linear, x: Vec<f32>, m: i64, rb: i64, book: f32x16): f32x16 {
+    assert(panelFits(w, x, m, 1, rb));
+    const table = w.format === 6 ? u16x64(u32x32(f16x64(f32x64(w.book, 0)))) : u16x64(0u);
+    let sum = f32x16(0.0);
+    const step = 8 * w.format; let at = rb * w.k * 2 * w.format; let input = m * w.k;
+    let scaleAt = rb * (w.k / GROUP) * 32;
+    for (const group of range(0, w.k / GROUP)) {
+        let a = f32x16(0.0); let b = a; let c = a; let d = a;
+        for (const tile of range(0, GROUP / 4)) {
+            const word = panelCodes(w, at);
+            const weights = panelValues(word, w.format, book, table);
+            const inputs = f32x4(x, input);
+            a = fma(quarter0(weights), f32x16(inputs[0]), a);
+            b = fma(quarter1(weights), f32x16(inputs[1]), b);
+            c = fma(quarter2(weights), f32x16(inputs[2]), c);
+            d = fma(quarter3(weights), f32x16(inputs[3]), d);
+            at = at.wrappingAdd(step); input = input.wrappingAdd(4);
+        }
+        const scale = f32x16(f16x16(w.scales, scaleAt)); scaleAt = scaleAt.wrappingAdd(32);
+        sum = fma((a + b) + (c + d), scale, sum);
+    }
+    return sum;
+}
+/** Two or four rows share each decoded panel. A two-row draft verification must not read every weight twice. */
+function panelRows(w: Linear, x: Vec<f32>, m: i64, rb: i64, book: f32x16, rows: i64): f32x64 {
+    assert((rows === 2 || rows === 4) && panelFits(w, x, m, rows, rb));
+    const four = rows === 4;
+    const table = w.format === 6 ? u16x64(u32x32(f16x64(f32x64(w.book, 0)))) : u16x64(0u);
+    const step = 8 * w.format; let at = rb * w.k * 2 * w.format;
+    let p0 = m * w.k; let p1 = (m + 1) * w.k;
+    let p2 = four ? (m + 2) * w.k : 0; let p3 = four ? (m + 3) * w.k : 0;
+    let scaleAt = rb * (w.k / GROUP) * 32;
+    let s0 = f32x16(0.0);
+    let s1 = f32x16(0.0);
+    let s2 = f32x16(0.0);
+    let s3 = f32x16(0.0);
+    for (const group of range(0, w.k / GROUP)) {
+        let a0 = f32x16(0.0); let b0 = a0; let c0 = a0; let d0 = a0;
+        let a1 = f32x16(0.0); let b1 = a1; let c1 = a1; let d1 = a1;
+        let a2 = f32x16(0.0); let b2 = a2; let c2 = a2; let d2 = a2;
+        let a3 = f32x16(0.0); let b3 = a3; let c3 = a3; let d3 = a3;
+        for (const tile of range(0, GROUP / 4)) {
+            const word = panelCodes(w, at);
+            const weights = panelValues(word, w.format, book, table);
+            const x0 = f32x4(x, p0); const x1 = f32x4(x, p1);
+            const v0 = quarter0(weights);
+            a0 = fma(v0, f32x16(x0[0]), a0);
+            a1 = fma(v0, f32x16(x1[0]), a1);
+            const v1 = quarter1(weights);
+            b0 = fma(v1, f32x16(x0[1]), b0);
+            b1 = fma(v1, f32x16(x1[1]), b1);
+            const v2 = quarter2(weights);
+            c0 = fma(v2, f32x16(x0[2]), c0);
+            c1 = fma(v2, f32x16(x1[2]), c1);
+            const v3 = quarter3(weights);
+            d0 = fma(v3, f32x16(x0[3]), d0);
+            d1 = fma(v3, f32x16(x1[3]), d1);
+            if (four) {
+                const x2 = f32x4(x, p2); const x3 = f32x4(x, p3);
+                a2 = fma(v0, f32x16(x2[0]), a2); a3 = fma(v0, f32x16(x3[0]), a3);
+                b2 = fma(v1, f32x16(x2[1]), b2); b3 = fma(v1, f32x16(x3[1]), b3);
+                c2 = fma(v2, f32x16(x2[2]), c2); c3 = fma(v2, f32x16(x3[2]), c3);
+                d2 = fma(v3, f32x16(x2[3]), d2); d3 = fma(v3, f32x16(x3[3]), d3);
+            }
+            at = at.wrappingAdd(step);
+            p0 = p0.wrappingAdd(4); p1 = p1.wrappingAdd(4); p2 = p2.wrappingAdd(4); p3 = p3.wrappingAdd(4);
+        }
+        const scale = f32x16(f16x16(w.scales, scaleAt)); scaleAt = scaleAt.wrappingAdd(32);
+        s0 = fma((a0 + b0) + (c0 + d0), scale, s0);
+        s1 = fma((a1 + b1) + (c1 + d1), scale, s1);
+        if (four) {
+            s2 = fma((a2 + b2) + (c2 + d2), scale, s2);
+            s3 = fma((a3 + b3) + (c3 + d3), scale, s3);
+        }
+    }
+    return shuffle(shuffle(
+        s0,
+        s1,
+        [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+        ]
+    ),
+        shuffle(
+            s2,
+            s3,
+            [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31
+            ]
+        ),
+        [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            48,
+            49,
+            50,
+            51,
+            52,
+            53,
+            54,
+            55,
+            56,
+            57,
+            58,
+            59,
+            60,
+            61,
+            62,
+            63
+    ]);
+}
+/** The first `width` of each row (rows of `stride`). */
+export function narrowed(x: Vec<f32>, rows: i64, stride: i64, width: i64): Vec<f32> {
+    if (stride === width) { return x; }
+    let out: Vec<f32> = [];
+    for (const r of range(0, rows)) { out = out.concat(x.slice(r * stride, r * stride + width)); }
+    return out;
+}
+/** v[at, at + n) over its RMS, times w. */
+function headNorm(v: mut Vec<f64>, at: i64, n: i64, w: Vec<f32>, eps: f64): void {
+    let sum = 0.0;
+    for (const i of range(0, n)) { sum += v[at + i] * v[at + i]; }
+    const scale = 1.0 / sqrt(sum / f64(n) + eps);
+    // No weights (empty w): Gemma 4's value norm.
+    for (const i of range(0, n)) { v[at + i] = v[at + i] * scale * (w.length > 0 ? f64(w[i]) : 1.0); }
+}
+/** The rotary positions of row `row` on v[at, at + rotary): pairs i and i + rotary/2, or 2i and 2i + 1 when
+ * `interleaved`. */
+export function rotary(v: mut Vec<f64>, at: i64, rope: Vec<f32>, row: i64, half: i64, interleaved: bool = false): void {
+    for (const i of range(0, half)) {
+        const c = f64(rope[(row * half + i) * 2]); const s = f64(rope[(row * half + i) * 2 + 1]);
+        const i1 = interleaved ? at + 2 * i : at + i; const i2 = interleaved ? i1 + 1 : i1 + half;
+        const x1 = v[i1]; const x2 = v[i2];
+        v[i1] = x1 * c - x2 * s; v[i2] = x2 * c + x1 * s;
+    }
+}
+/** Block v[at, at + d.length) turned back (rotate's inverse): the rotation, then the signs d. */
+function kvUnrotate(v: mut Vec<f32>, at: i64, d: Vec<f32>): void {
+    const n = d.length;
+    Math.hadamard(v, at, n);
+    const scale = 1 / Math.sqrt(f64(n));
+    for (const i of range(0, n)) { v[at + i] = v[at + i] * scale * d[i]; }
+}
+/** The signs kvStore gives a head of code `bits` before it rotates its blocks: kvRhtBit's for 2-bit codes, else none. */
+function kvSigns(block: i64, bits: i64): Vec<f32> {
+    let signs: Vec<f32> = new Array(block).fill(1.0);
+    if (bits === 2) { for (const i of range(0, block)) { signs[i] = kvRhtBit(i) === 1 ? -1.0 : 1.0; } }
+    return signs;
+}
+/** Head v[at, at + hd) turned by blocks as kvStore turns it before its codes. */
+function kvTurned(v: Vec<f64>, at: i64, hd: i64, block: i64, bits: i64): Vec<f32> {
+    let head: Vec<f32> = [];
+    for (const i of range(at, at + hd)) { head.push(v[i]); }
+    const signs = kvSigns(block, bits);
+    for (let b: i64 = 0; b < hd; b += block) { rotate(head, b, signs); }
+    return head;
+}
+/** Head v[at, at + hd) as kvStore keeps it in code `bits`: F16, or rotated by blocks, at 2^bits even steps over the
+ * range (of kvShrinks) that gives it back with the least squared error, or NV4 (kvStoreNv), rotated back; NV4
+ * `values` as kvStoreColumns keeps them (a unit of the greatest over 6, no block scales). 2-bit codes keep what is
+ * left after `page`, their page's rotated mean (pageMean), when one is given. */
+function kvRounded(v: mut Vec<f64>, at: i64, hd: i64, block: i64, bits: i64, values: bool, page: Vec<f32> = []): void {
+    if (bits === 16) {
+        for (const i of range(at, at + hd)) { v[i] = Math.halfValue(Math.halfBits(v[i])); }
+        return;
+    }
+    let head = kvTurned(v, at, hd, block, bits); const rht = kvSigns(block, bits);
+    if (bits === NV4 && values) {
+        let most = 0.0;
+        for (const i of range(0, hd)) { most = Math.max(most, Math.abs(head[i])); }
+        const unit = Math.max(most / 6.0, 1.0e-30);
+        for (const i of range(0, hd)) { head[i] = unit * e2m1(i64(e2m1Code(head[i] / unit))); }
+        for (let b: i64 = 0; b < hd; b += block) { kvUnrotate(head, b, rht); }
+        for (const i of range(0, hd)) { v[at + i] = head[i]; }
+        return;
+    }
+    if (bits === NV4) {
+        // The head's unit puts its greatest at 6 times 448, a block of 16 an E4M3 scale that puts its greatest at 6.
+        let most = 0.0;
+        for (const i of range(0, hd)) { most = Math.max(most, Math.abs(head[i])); }
+        const unit = Math.max(most / (6.0 * 448.0), 1.0e-30);
+        for (let b: i64 = 0; b < hd; b += 16) {
+            let top = 0.0;
+            for (const i of range(b, b + 16)) { top = Math.max(top, Math.abs(head[i])); }
+            const step = Math.e4m3Value(Math.e4m3Bits(top / 6.0 / unit)) * unit;
+            for (const i of range(b, b + 16)) {
+                head[i] = step > 0.0 ? step * e2m1(i64(e2m1Code(head[i] / step))) : 0.0;
+            }
+        }
+        for (let b: i64 = 0; b < hd; b += block) { kvUnrotate(head, b, rht); }
+        for (const i of range(0, hd)) { v[at + i] = head[i]; }
+        return;
+    }
+    if (bits === 2) {
+        for (const i of range(0, page.length)) { head[i] = head[i] - page[i]; }
+        const perHalf = hd === 256 && block === 128;
+        const stepSz = perHalf ? 128 : hd;
+        for (let b0: i64 = 0; b0 < hd; b0 += stepSz) {
+            let sumV = 0.0;
+            for (const i of range(b0, b0 + stepSz)) { sumV += f64(head[i]); }
+            const mean = sumV / f64(stepSz);
+            let sumDv2 = 0.0;
+            for (const i of range(b0, b0 + stepSz)) { const dv = f64(head[i]) - mean; sumDv2 += dv * dv; }
+            let alpha = Math.sqrt(sumDv2 / f64(stepSz)); let beta = mean;
+            let cVals: Vec<f64> = new Array(stepSz).fill(0.0);
+            for (const _pass of range(0, 2)) {
+                const invA = alpha > 1.0e-12 ? 1.0 / alpha : 0.0;
+                let sumC = 0.0; let sumC2 = 0.0; let sumVC = 0.0;
+                for (const j of range(0, stepSz)) {
+                    const xv = f64(head[b0 + j]);
+                    const z = (xv - beta) * invA;
+                    const c = (z >= -Q2_THRESH ? 1 : 0) + (z >= 0.0 ? 1 : 0) + (z >= Q2_THRESH ? 1 : 0);
+                    const mag = (c === 0 || c === 3) ? Q2_C_OUTER : Q2_C_INNER;
+                    const cv = c < 2 ? -mag : mag;
+                    cVals[j] = cv; sumC += cv; sumC2 += cv * cv; sumVC += (xv - mean) * cv;
+                }
+                const mC = sumC / f64(stepSz);
+                const vC = sumC2 / f64(stepSz) - mC * mC;
+                alpha = vC > 1.0e-12 ? (sumVC / f64(stepSz)) / vC : 0.0;
+                beta = mean - alpha * mC;
+            }
+            const aOut = perHalf ? Math.bf16Value(Math.bf16Bits(alpha)) : alpha;
+            const bOut = perHalf ? Math.bf16Value(Math.bf16Bits(beta)) : beta;
+            for (const j of range(0, stepSz)) { head[b0 + j] = aOut * cVals[j] + bOut; }
+        }
+        for (const i of range(0, page.length)) { head[i] = head[i] + page[i]; }
+        for (let b: i64 = 0; b < hd; b += block) { kvUnrotate(head, b, rht); }
+        for (const i of range(0, hd)) { v[at + i] = head[i]; }
+        return;
+    }
+    const levels = f64((1 << bits) - 1);
+    let lo = f64(head[0]); let hi = f64(head[0]);
+    for (const i of range(0, hd)) { lo = Math.min(lo, head[i]); hi = Math.max(hi, head[i]); }
+    const span = hi - lo; const middle = (lo + hi) * 0.5;
+    let bestLow = lo; let bestStep = span * (1.0 / levels); let bestErr = 0.0;
+    const shrinks = kvShrinks(bits);
+    for (const s of range(0, shrinks.length)) {
+        const low = s === 0 ? lo : middle - span * (shrinks[s] / 2.0); const step = span * (shrinks[s] / levels);
+        const inv = step > 0.0 ? 1.0 / step : 0.0;
+        let err = 0.0;
+        for (const i of range(0, hd)) {
+            const d = head[i] - (low + step * Math.max(0.0, Math.min(levels, Math.floor((head[i] - low) * inv + 0.5))));
+            err += d * d;
+        }
+        if (s === 0 || err < bestErr) { bestErr = err; bestLow = low; bestStep = step; }
+    }
+    const inv = bestStep > 0.0 ? 1.0 / bestStep : 0.0;
+    for (const i of range(0, hd)) {
+        head[i] = bestLow + bestStep * Math.max(0.0, Math.min(levels, Math.floor((head[i] - bestLow) * inv + 0.5)));
+    }
+    for (let b: i64 = 0; b < hd; b += block) { kvUnrotate(head, b, rht); }
+    for (const i of range(0, hd)) { v[at + i] = head[i]; }
+}
+function cpuAttention(
+    e: mut Engine, rows: Rows, layer: Layer, y: Vec<f32>, ropes: Vec<Vec<f32>>, starts: Vec<f32> = []
+): Vec<f32> {
+    const m = e.model; const a = layer.wide ? m.arch.wideView() : m.arch; const n = rows.tokens.length;
+    const hd = a.headDim;
+    // p stays const: a parallel body below reads it, and a captured let is shared state there.
+    const p = cpuLinear(m, layer.qkv, y, n, [], e.lora); const qkvWidth = m.linearWidth(layer.qkv);
+    const qStride = a.gateSplit ? hd : a.qRows() / a.heads; const half = a.rotary / 2; const layers = poolLayers(e);
+    const turned = layer.rope !== NOPE; const rope = turned ? ropes[layer.rope] : []; const pairs = a.interleaved;
+    const kvBase = a.qRows();
+    let queries: Vec<f32> = new Array(n * a.heads * hd).fill(0.0);
+    let kept: Vec<Vec<f64>> = [];
+    for (const r of range(0, n)) {
+        let v: Vec<f64> = new Array(a.qkvRows()).fill(0.0);
+        for (const i of range(0, layer.source === layer.at ? a.qkvRows() : a.qRows())) {
+            v[i] = f64(p[r * qkvWidth + i]) + (layer.bias >= 0 ? f64(m.small[layer.bias][i]) : 0.0);
+        }
+        const tempMult = !turned && a.attnTempScale > 0.0
+            ? 1.0 + a.attnTempScale * Math.log(Math.floor(f64(rows.positions[r] + 1) / a.attnTempFloor) + 1.0)
+            : 1.0;
+        for (const h of range(0, a.heads)) {
+            if (layer.qn >= 0) { headNorm(v, h * qStride, hd, m.small[layer.qn], a.eps); }
+            else if (a.qkNormNoWeight) { headNorm(v, h * qStride, hd, [], a.eps); }
+            if (turned) { rotary(v, h * qStride, rope, r, half, pairs); }
+            for (const i of range(0, hd)) { queries[(r * a.heads + h) * hd + i] = v[h * qStride + i] * tempMult; }
+        }
+        if (layer.source !== layer.at) { continue; }
+        for (const h of range(0, a.kv)) {
+            if (layer.kn >= 0) { headNorm(v, kvBase + h * hd, hd, m.small[layer.kn], a.eps); }
+            else if (a.qkNormNoWeight) { headNorm(v, kvBase + h * hd, hd, [], a.eps); }
+            if (turned) { rotary(v, kvBase + h * hd, rope, r, half, pairs); }
+        }
+        if (a.vNorm) { for (const h of range(0, a.kv)) { headNorm(v, kvBase + (a.kv + h) * hd, hd, [], a.eps); } }
+        kept.push(v);
+    }
+    // A step of more than one row seals its pages (kv2PackKernel); one row stores itself (kvStore2Direct).
+    if (layer.source === layer.at) { keepKv(e, rows, layer, a, kept, kvBase, n >= 2); }
+    const attended = layer.ix.length > 0 ? cpuIndexed(e, rows, layer, y, ropes, starts) : [];
+    let o = cpuAttend(e, rows, layer, a, queries, noBias(), attended);
+    if (a.oNorm) {
+        for (const r of range(0, n)) {
+            for (const h of range(0, a.heads)) {
+                let vh: Vec<f64> = new Array(hd).fill(0.0);
+                for (const i of range(0, hd)) { vh[i] = f64(o[(r * a.heads + h) * hd + i]); }
+                headNorm(vh, 0, hd, [], a.eps);
+                for (const i of range(0, hd)) { o[(r * a.heads + h) * hd + i] = vh[i]; }
+            }
+        }
+    }
+    if (a.gated) {
+        for (const r of range(0, n)) {
+            for (const h of range(0, a.heads)) {
+                for (const i of range(0, hd)) {
+                    const at = (r * a.heads + h) * hd + i;
+                    const gAt = a.gateSplit ? r * qkvWidth + a.heads * hd + h * hd + i : r * qkvWidth + h * qStride + hd + i;
+                    o[at] = f64(o[at]) * Math.sigmoid(f64(p[gAt]));
+                }
+            }
+        }
+    }
+    if (!a.plain) { rotateBlocks(o, 0, o.length, signs()); }
+    return cpuLinear(m, layer.o, o, n, [], e.lora);
+}
+/** CPU reference for CSA2 Compressor + Indexer K & weights (exact mirror of `launchCsa2PreAttn`). */
+function cpuCsa2PreAttn(
+    e: mut Engine, rows: Rows, layer: Layer, y: Vec<f32>, rope: Vec<f32>, turned: bool
+): Vec<f32> {
+    if (layer.csa2 === undefined || e.csa2 === undefined) { return []; }
+    const m = e.model; const a = m.arch; const c = layer.csa2!;
+    const n = rows.tokens.length; const hd = a.headDim; const rd = a.rotary; const nope = hd - rd; const half = rd / 2;
+    let st = { ...e.csa2! };
+    let ixWeights: Vec<f32> = [];
+    if (c.kvSourceIdx >= 0 && c.kvSourceIdx < st.hostCompressKv.length) {
+        const srcLid = a.kvSources[c.kvSourceIdx];
+        const ratio = srcLid >= 0 && srcLid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[srcLid]) : 1;
+        const maxComp = Math.maxI64(1, e.context / ratio + 1);
+        const ixDim = Math.maxI64(32, a.ixDim);
+        if (c.isKvSource && c.cmpWkv >= 0 && c.cmpNorm >= 0) {
+            const cmpRaw = cpuLinear(m, c.cmpWkv, y, n);
+            const cmpGate = ratio > 1 && c.cmpWgate >= 0 ? cpuLinear(m, c.cmpWgate, y, n) : [];
+            const cmpN = smallOr(m, c.cmpNorm);
+            const ixKn = c.ixKn >= 0 ? smallOr(m, c.ixKn) : [];
+            let normLat: Vec<f32> = new Array(n * hd).fill(0.0);
+            let gPosOf: Vec<i64> = new Array(n).fill(-1);
+            for (const r of range(0, n)) {
+                const slot = rows.slots[r]; const pos = rows.positions[r];
+                let lat: Vec<f64> = new Array(hd).fill(0.0);
+                let gPos = pos;
+                if (ratio > 1 && cmpGate.length > 0) {
+                    const sub = pos % ratio; const stBase = slot * ratio * hd;
+                    for (const j of range(0, hd)) {
+                        st.hostCmpKv[c.kvSourceIdx][stBase + sub * hd + j] = cmpRaw[r * hd + j];
+                        st.hostCmpScore[c.kvSourceIdx][stBase + sub * hd + j] = cmpGate[r * hd + j];
+                    }
+                    if (sub + 1 < ratio) { gPos = -1; }
+                    else {
+                        gPos = pos / ratio;
+                        for (const j of range(0, hd)) {
+                            let mx = -1.0e30;
+                            for (const s of range(0, ratio)) { mx = Math.max(mx, f64(st.hostCmpScore[c.kvSourceIdx][stBase + s * hd + j])); }
+                            let sw = 0.0; let acc = 0.0;
+                            for (const s of range(0, ratio)) {
+                                const w = Math.exp(f64(st.hostCmpScore[c.kvSourceIdx][stBase + s * hd + j]) - mx);
+                                sw += w; acc += w * f64(st.hostCmpKv[c.kvSourceIdx][stBase + s * hd + j]);
+                            }
+                            lat[j] = acc / sw;
+                        }
+                    }
+                } else {
+                    for (const j of range(0, hd)) { lat[j] = f64(cmpRaw[r * hd + j]); }
+                }
+                gPosOf[r] = gPos;
+                if (gPos >= 0 && gPos < maxComp) {
+                    headNorm(lat, 0, hd, cmpN, a.eps);
+                    for (const j of range(0, hd)) { normLat[r * hd + j] = lat[j]; }
+                    if (turned) { rotary(lat, nope, rope, r, half, a.interleaved); }
+                    const dst = (slot * maxComp + gPos) * hd;
+                    for (const j of range(0, hd)) { st.hostCompressKv[c.kvSourceIdx][dst + j] = lat[j]; }
+                }
+            }
+            if (c.ixK >= 0 && c.ixKn >= 0) {
+                const ixKR = cpuLinear(m, c.ixK, normLat, n);
+                for (const r of range(0, n)) {
+                    const gPos = gPosOf[r];
+                    if (gPos < 0 || gPos >= maxComp) { continue; }
+                    let kv: Vec<f64> = new Array(ixDim).fill(0.0);
+                    for (const j of range(0, ixDim)) { kv[j] = f64(ixKR[r * ixDim + j]); }
+                    headNorm(kv, 0, ixDim, ixKn, a.eps);
+                    if (turned && rd > 0) { rotary(kv, ixDim - rd, rope, r, half, a.interleaved); }
+                    const dst = (rows.slots[r] * maxComp + gPos) * ixDim;
+                    for (const j of range(0, ixDim)) { st.hostIndexK[c.kvSourceIdx][dst + j] = kv[j]; }
+                }
+            }
+        }
+        if (c.compressRatio > 0 && c.isIndexSource && c.ixW >= 0 && a.ixHeads > 0) {
+            ixWeights = cpuLinear(m, c.ixW, y, n);
+        }
+    }
+    e.csa2 = st;
+    return ixWeights;
+}
+/** CPU reference for 2-level Hierarchical Indexer scoring + Top-K selection (exact mirror of `launchCsa2PostQ`). */
+function cpuCsa2IndexTopk(
+    e: mut Engine, rows: Rows, layer: Layer, qan: Vec<f32>, ixWeights: Vec<f32>, rope: Vec<f32>, turned: bool
+): { active: bool; compKv: Vec<f32>; maxComp: i64; topk: i64; } {
+    if (layer.csa2 === undefined || e.csa2 === undefined) { return { active: false, compKv: [], maxComp: 1, topk: 0 }; }
+    const m = e.model; const a = m.arch; const c = layer.csa2!;
+    const n = rows.tokens.length; const rd = a.rotary; const half = rd / 2;
+    let st = { ...e.csa2! };
+    if (c.compressRatio <= 0 || c.kvSourceIdx < 0 || c.kvSourceIdx >= st.hostCompressKv.length) {
+        return { active: false, compKv: [], maxComp: 1, topk: 0 };
+    }
+    const srcLid = a.kvSources[c.kvSourceIdx];
+    const ratio = srcLid >= 0 && srcLid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[srcLid]) : 1;
+    const maxComp = Math.maxI64(1, e.context / ratio + 1);
+    const topk = Math.maxI64(1, a.ixBudget);
+    const compKv = st.hostCompressKv[c.kvSourceIdx];
+    if (c.isIndexSource && c.ixQb >= 0 && ixWeights.length > 0 && a.ixHeads > 0) {
+        const ixDim = Math.maxI64(32, a.ixDim);
+        const iwStride = m.linearWidth(c.ixW);
+        const iqRaw = cpuLinear(m, c.ixQb, qan, n);
+        const ixScale = 1.0 / (Math.sqrt(f64(a.ixHeads)) * Math.sqrt(f64(ixDim)));
+        const idxK = st.hostIndexK[c.kvSourceIdx];
+        let newTopk: Vec<i64> = new Array(n * topk).fill(-1);
+        let newCands: Vec<bool> = [];
+        for (const r of range(0, n)) {
+            const slot = rows.slots[r]; const pos = rows.positions[r];
+            const compLen = Math.minI64(maxComp, (pos + 1) / ratio);
+            let sc: Vec<f64> = new Array(compLen).fill(-1.0e30);
+            let iqRot: Vec<f64> = new Array(a.ixHeads * ixDim).fill(0.0);
+            for (const h of range(0, a.ixHeads)) {
+                let qv: Vec<f64> = new Array(ixDim).fill(0.0);
+                for (const j of range(0, ixDim)) { qv[j] = f64(iqRaw[(r * a.ixHeads + h) * ixDim + j]); }
+                if (turned && rd > 0) { rotary(qv, ixDim - rd, rope, r, half, a.interleaved); }
+                for (const j of range(0, ixDim)) { iqRot[h * ixDim + j] = qv[j]; }
+            }
+            for (const t of range(0, compLen)) {
+                if (c.usesCandidates && r * maxComp + t < st.hostCandidates.length && !st.hostCandidates[r * maxComp + t]) { continue; }
+                let tot = 0.0;
+                const kBase = (slot * maxComp + t) * ixDim;
+                for (const h of range(0, a.ixHeads)) {
+                    let dot = 0.0;
+                    for (const j of range(0, ixDim)) { dot += iqRot[h * ixDim + j] * f64(idxK[kBase + j]); }
+                    tot += Math.max(dot, 0.0) * f64(ixWeights[r * iwStride + h]) * ixScale;
+                }
+                sc[t] = tot;
+            }
+            if (c.isCandidateSource && a.candidateBlockSize > 0 && a.candidateTopKBlocks > 0) {
+                const keep = selectCandidateBlocksCpu(sc, compLen, a.candidateTopKBlocks, a.candidateBlockSize);
+                while (newCands.length < (r + 1) * maxComp) { newCands.push(false); }
+                for (const t of range(0, compLen)) { newCands[r * maxComp + t] = keep[t]; }
+            }
+            let order: Vec<i64> = [];
+            for (const t of range(0, compLen)) { if (sc[t] > -1.0e29) { order.push(t); } }
+            order.sort((aa, bb) => sc[aa] > sc[bb] || (sc[aa] === sc[bb] && aa < bb));
+            const take = Math.minI64(topk, order.length);
+            for (const k of range(0, take)) { newTopk[r * topk + k] = order[k]; }
+        }
+        if (newCands.length > 0) { st.hostCandidates = newCands; }
+        st.hostTopk = newTopk;
+        e.csa2 = st;
+    }
+    return { active: true, compKv, maxComp, topk };
+}
+/** DeepSeek-V4.1 Compressed Sparse Attention v2 (CSA2) on CPU: exact reference matching `launchCsa2Attention`. */
+function cpuCsa2Attention(
+    e: mut Engine, rows: Rows, layer: Layer, y: Vec<f32>, ropes: Vec<Vec<f32>>
+): Vec<f32> {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length;
+    const hd = a.headDim; const rd = a.rotary; const nope = hd - rd; const half = rd / 2;
+    const layers = poolLayers(e);
+    const turned = layer.rope !== NOPE && rd > 0; const rope = turned ? ropes[layer.rope] : [];
+    const pairs = a.interleaved;
+    // 1. Shared KV latent: kva -> kvan -> tail RoPE -> host.keys.
+    const kva = cpuLinear(m, layer.kva, y, n, [], e.lora); const kvaW = m.linearWidth(layer.kva);
+    const kvan = smallOr(m, layer.kvan);
+    for (const r of range(0, n)) {
+        let kv: Vec<f64> = new Array(hd).fill(0.0);
+        for (const i of range(0, hd)) { kv[i] = f64(kva[r * kvaW + i]); }
+        headNorm(kv, 0, hd, kvan, a.eps);
+        if (turned) { rotary(kv, nope, rope, r, half, pairs); }
+        const cache = rows.slots[r] * layers + layer.at;
+        const at = rows.positions[r] * hd;
+        while (e.host.keys[cache].length < at + hd) { e.host.keys[cache].push(0.0); }
+        for (const i of range(0, hd)) { e.host.keys[cache][at + i] = kv[i]; }
+    }
+    const ixWeights = cpuCsa2PreAttn(e, rows, layer, y, rope, turned);
+    // 2. Queries: qa -> qan -> qb -> tail RoPE.
+    const qa = cpuLinear(m, layer.qa, y, n, [], e.lora); const qaW = m.linearWidth(layer.qa);
+    let qaPacked: Vec<f32> = new Array(n * a.qLoraRank).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const i of range(0, a.qLoraRank)) { qaPacked[r * a.qLoraRank + i] = qa[r * qaW + i]; }
+    }
+    const qan = cpuNorm(qaPacked, indices(n), a.qLoraRank, smallOr(m, layer.qan), a.eps, !a.plain);
+    const qRaw = cpuLinear(m, layer.qb, qan, n, [], e.lora); const qW = m.linearWidth(layer.qb);
+    let queries: Vec<f32> = new Array(n * a.heads * hd).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const h of range(0, a.heads)) {
+            let qv: Vec<f64> = new Array(hd).fill(0.0);
+            for (const i of range(0, hd)) { qv[i] = f64(qRaw[r * qW + h * hd + i]); }
+            if (turned) { rotary(qv, nope, rope, r, half, pairs); }
+            for (const i of range(0, hd)) { queries[(r * a.heads + h) * hd + i] = qv[i]; }
+        }
+    }
+    const sp = cpuCsa2IndexTopk(e, rows, layer, qan, ixWeights, rope, turned);
+    // 3. Unified Causal SWA + optional Sparse Compressed Top-K + sink attention over shared MQA K=V + inverse tail RoPE.
+    const sinks = layer.sink >= 0 ? m.small[layer.sink] : [];
+    let o: Vec<f32> = new Array(n * a.heads * hd).fill(0.0);
+    for (const r of range(0, n)) {
+        const cache = rows.slots[r] * layers + layer.at;
+        const lat = e.host.keys[cache];
+        const visible = rows.own > 1 ? rows.own : rows.positions[r] + rows.own;
+        const low = layer.window > 0 && visible > layer.window ? visible - layer.window : 0;
+        const count = visible - low;
+        let spIds: Vec<i64> = [];
+        if (sp.active && e.csa2 !== undefined && e.csa2!.hostTopk.length >= (r + 1) * sp.topk) {
+            for (const k of range(0, sp.topk)) {
+                const cid = e.csa2!.hostTopk[r * sp.topk + k];
+                if (cid >= 0) { spIds.push(cid); }
+            }
+        }
+        const spBase = rows.slots[r] * sp.maxComp;
+        for (const h of range(0, a.heads)) {
+            const qaAt = (r * a.heads + h) * hd;
+            let scores: Vec<f64> = new Array(count + spIds.length).fill(0.0);
+            let top = sinks.length > 0 ? f64(sinks[h]) : -1.0e300;
+            for (const ti of range(0, count)) {
+                const t = low + ti; let dot = 0.0;
+                for (const i of range(0, hd)) { dot += f64(queries[qaAt + i]) * f64(lat[t * hd + i]); }
+                const sc = dot * a.scale; scores[ti] = sc; top = Math.max(top, sc);
+            }
+            for (const si of range(0, spIds.length)) {
+                const cBase = (spBase + spIds[si]) * hd; let dot = 0.0;
+                for (const i of range(0, hd)) { dot += f64(queries[qaAt + i]) * f64(sp.compKv[cBase + i]); }
+                const sc = dot * a.scale; scores[count + si] = sc; top = Math.max(top, sc);
+            }
+            let total = sinks.length > 0 ? Math.exp(f64(sinks[h]) - top) : 0.0;
+            for (const ti of range(0, scores.length)) { scores[ti] = Math.exp(scores[ti] - top); total += scores[ti]; }
+            let oh: Vec<f64> = new Array(hd).fill(0.0);
+            for (const ti of range(0, count)) {
+                const t = low + ti; const w = scores[ti] / Math.max(total, 1.0e-20);
+                for (const i of range(0, hd)) { oh[i] += w * f64(lat[t * hd + i]); }
+            }
+            for (const si of range(0, spIds.length)) {
+                const cBase = (spBase + spIds[si]) * hd; const w = scores[count + si] / Math.max(total, 1.0e-20);
+                for (const i of range(0, hd)) { oh[i] += w * f64(sp.compKv[cBase + i]); }
+            }
+            if (turned && a.invRopeOut) {
+                for (const i of range(0, half)) {
+                    const c = f64(rope[(r * half + i) * 2]); const s = -f64(rope[(r * half + i) * 2 + 1]);
+                    const i1 = pairs ? nope + 2 * i : nope + i; const i2 = pairs ? i1 + 1 : i1 + half;
+                    const x1 = oh[i1]; const x2 = oh[i2];
+                    oh[i1] = x1 * c - x2 * s; oh[i2] = x2 * c + x1 * s;
+                }
+            }
+            for (const i of range(0, hd)) { o[(r * a.heads + h) * hd + i] = oh[i]; }
+        }
+    }
+    // 4. Block-diagonal grouped wo_a -> wo_b.
+    const oGroups = a.oGroups; const gIn = a.heads * hd / oGroups; const gOut = a.oLoraRank;
+    const gBlocks = gOut / 16;
+    let mid: Vec<f32> = new Array(n * oGroups * gOut).fill(0.0);
+    for (const grp of range(0, oGroups)) {
+        let gx: Vec<f32> = new Array(n * gIn).fill(0.0);
+        for (const r of range(0, n)) {
+            for (const i of range(0, gIn)) { gx[r * gIn + i] = o[r * a.heads * hd + grp * gIn + i]; }
+        }
+        if (!a.plain) { rotateBlocks(gx, 0, gx.length, signs()); }
+        const gy = cpuLinear(m, layer.oa, gx, n, indices(gBlocks).map(b => grp * gBlocks + b));
+        for (const r of range(0, n)) {
+            for (const i of range(0, gOut)) { mid[r * oGroups * gOut + grp * gOut + i] = gy[r * gOut + i]; }
+        }
+    }
+    if (!a.plain) { rotateBlocks(mid, 0, mid.length, signs()); }
+    return cpuLinear(m, layer.o, mid, n, [], e.lora);
+}
+/** Multi-Head Latent Attention (DeepSeek-V2/V3) on the host: stores compressed `(c_KV || k_R)` in `e.host.keys` and
+ * expands cached latents through `kv_b_proj` for exact NoPE + RoPE causal attention. */
+function cpuMlaAttention(
+    e: mut Engine, rows: Rows, layer: Layer, y: Vec<f32>, ropes: Vec<Vec<f32>>
+): Vec<f32> {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length;
+    const kvRank = a.kvLoraRank; const nope = a.qkNopeDim; const ropeDim = a.qkRopeDim;
+    const vd = a.vHeadDim; const hd = nope + ropeDim; const mlaW = kvRank + ropeDim;
+    const layers = poolLayers(e);
+    const turned = layer.rope !== NOPE; const rope = turned ? ropes[layer.rope] : [];
+    const pairs = a.interleaved; const half = ropeDim / 2;
+    // 1. Project & cache compressed KV latents (c_KV normed + k_R rotated) per row.
+    const kva = cpuLinear(m, layer.kva, y, n, [], e.lora); const kvaW = m.linearWidth(layer.kva);
+    const kvan = smallOr(m, layer.kvan);
+    for (const r of range(0, n)) {
+        let ckv: Vec<f64> = new Array(kvRank).fill(0.0);
+        for (const i of range(0, kvRank)) { ckv[i] = f64(kva[r * kvaW + i]); }
+        headNorm(ckv, 0, kvRank, kvan, a.eps);
+        let kr: Vec<f64> = new Array(ropeDim).fill(0.0);
+        for (const i of range(0, ropeDim)) { kr[i] = f64(kva[r * kvaW + kvRank + i]); }
+        if (turned) { rotary(kr, 0, rope, r, half, pairs); }
+        const cache = rows.slots[r] * layers + layer.at;
+        const at = rows.positions[r] * mlaW;
+        while (e.host.keys[cache].length < at + mlaW) { e.host.keys[cache].push(0.0); }
+        for (const i of range(0, kvRank)) { e.host.keys[cache][at + i] = ckv[i]; }
+        for (const i of range(0, ropeDim)) { e.host.keys[cache][at + kvRank + i] = kr[i]; }
+    }
+    // 2. Project queries (compressed qa->qan->qb or direct q_proj) and apply RoPE only to q_rope.
+    let qRaw: Vec<f32> = []; let qW: i64 = 0;
+    if (layer.qa >= 0) {
+        const qa = cpuLinear(m, layer.qa, y, n, [], e.lora); const qaW = m.linearWidth(layer.qa);
+        let qaPacked: Vec<f32> = new Array(n * a.qLoraRank).fill(0.0);
+        for (const r of range(0, n)) {
+            for (const i of range(0, a.qLoraRank)) { qaPacked[r * a.qLoraRank + i] = qa[r * qaW + i]; }
+        }
+        const qan = cpuNorm(qaPacked, indices(n), a.qLoraRank, smallOr(m, layer.qan), a.eps, !a.plain);
+        qRaw = cpuLinear(m, layer.qb, qan, n, [], e.lora); qW = m.linearWidth(layer.qb);
+    } else {
+        qRaw = cpuLinear(m, layer.qkv, y, n, [], e.lora); qW = m.linearWidth(layer.qkv);
+    }
+    let queries: Vec<f32> = new Array(n * a.heads * hd).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const h of range(0, a.heads)) {
+            const src = r * qW + h * hd; const dst = (r * a.heads + h) * hd;
+            for (const i of range(0, nope)) { queries[dst + i] = qRaw[src + i]; }
+            let qr: Vec<f64> = new Array(ropeDim).fill(0.0);
+            for (const i of range(0, ropeDim)) { qr[i] = f64(qRaw[src + nope + i]); }
+            if (turned) { rotary(qr, 0, rope, r, half, pairs); }
+            for (const i of range(0, ropeDim)) { queries[dst + nope + i] = qr[i]; }
+        }
+    }
+    // 3. Expand cached c_KV per active slot via kv_b_proj and attend.
+    const kvbW = m.linearWidth(layer.kvb); const headStride = nope + vd;
+    let maxVis = new Map<i64, i64>();
+    for (const r of range(0, n)) {
+        const s = rows.slots[r];
+        const vis = rows.own > 1 ? rows.own : rows.positions[r] + rows.own;
+        const prev = maxVis.get(s) ?? 0;
+        if (vis > prev) { maxVis.set(s, vis); }
+    }
+    let o: Vec<f32> = new Array(n * a.heads * vd).fill(0.0);
+    for (const s of maxVis.keys()) {
+        const vis = maxVis.get(s)!;
+        if (vis <= 0) { continue; }
+        const cache = s * layers + layer.at;
+        const lat = e.host.keys[cache];
+        let ckvAll: Vec<f32> = new Array(vis * kvRank).fill(0.0);
+        for (const t of range(0, vis)) {
+            for (const i of range(0, kvRank)) { ckvAll[t * kvRank + i] = lat[t * mlaW + i]; }
+        }
+        if (!a.plain) { rotateBlocks(ckvAll, 0, ckvAll.length, signs()); }
+        const kvExp = cpuLinear(m, layer.kvb, ckvAll, vis);
+        for (const r of range(0, n)) {
+            if (rows.slots[r] !== s) { continue; }
+            const visible = rows.own > 1 ? rows.own : rows.positions[r] + rows.own;
+            const low = layer.window > 0 && visible > layer.window ? visible - layer.window : 0;
+            const count = visible - low;
+            for (const h of range(0, a.heads)) {
+                const qa = (r * a.heads + h) * hd;
+                let scores: Vec<f64> = new Array(count).fill(0.0); let top = -1.0e300;
+                for (const ti of range(0, count)) {
+                    const t = low + ti;
+                    const kBase = t * kvbW + h * headStride;
+                    let dot = 0.0;
+                    for (const i of range(0, nope)) { dot += f64(queries[qa + i]) * f64(kvExp[kBase + i]); }
+                    const krBase = t * mlaW + kvRank;
+                    for (const i of range(0, ropeDim)) { dot += f64(queries[qa + nope + i]) * f64(lat[krBase + i]); }
+                    const sc = dot * a.scale;
+                    scores[ti] = sc; top = Math.max(top, sc);
+                }
+                let total = 0.0;
+                for (const ti of range(0, count)) { scores[ti] = Math.exp(scores[ti] - top); total += scores[ti]; }
+                const oa = (r * a.heads + h) * vd;
+                for (const ti of range(0, count)) {
+                    const t = low + ti; const w = scores[ti] / total;
+                    const vBase = t * kvbW + h * headStride + nope;
+                    for (const i of range(0, vd)) { o[oa + i] = f64(o[oa + i]) + w * f64(kvExp[vBase + i]); }
+                }
+            }
+        }
+    }
+    if (!a.plain) { rotateBlocks(o, 0, o.length, signs()); }
+    return cpuLinear(m, layer.o, o, n, [], e.lora);
+}
+/** The step's rows' keys and values (vs[r][from..], the keys' heads then the values') rounded to their pool layer's
+ * format, at their positions: a sequence's positions come in order, and a position written again (drafts not kept,
+ * the MTP layer's rows read again) is overwritten. 2-bit codes keep their page's mean apart (pageMean). */
+function keepKv(e: mut Engine, rows: Rows, layer: Layer, a: Arch, vs: Vec<Vec<f64>>, from: i64, sealed: bool): void {
+    const hd = a.headDim; const f = e.kv.formats[layer.source]; const kl = kvLayout(a, 1, f);
+    const full = e.device.hiSink.length > 0 && kvHiKinds(kl) > 0;
+    for (const r of range(0, vs.length)) {
+        let v = vs[r];
+        const cache = rows.slots[r] * poolLayers(e) + layer.at;
+        // The lossless window's F16 keys and values (hiWindow), before the codes take them.
+        if (full) {
+            const fat = kvHiSlot(rows.positions[r]) * a.kv * hd;
+            let fk = e.host.fullKeys[cache]; let fv = e.host.fullValues[cache];
+            while (fk.length < fat + a.kv * hd) { fk.push(0.0); fv.push(0.0); }
+            for (const i of range(0, a.kv * hd)) {
+                fk[fat + i] = Math.halfValue(Math.halfBits(v[from + i]));
+                fv[fat + i] = Math.halfValue(Math.halfBits(v[from + a.kv * hd + i]));
+            }
+            e.host.fullKeys[cache] = fk; e.host.fullValues[cache] = fv;
+        }
+        for (const h of range(0, 2 * a.kv)) {
+            const part = h < a.kv ? kl.keys : kl.values;
+            const mean = part.meanStride > 0 ? pageMean(e, rows, vs, r, cache, a, from, h, sealed) : [];
+            kvRounded(v, from + h * hd, hd, kvBlock(a), h < a.kv ? f.keys : f.values, h >= a.kv, mean);
+        }
+        // Pad to at + width before writing so a layer whose earlier positions were skipped (e.g. MTP after a prefix
+        // without MTP KV) writes at its true position instead of pushing short and causing R001 in cpuAttend.
+        const at = rows.positions[r] * a.kv * hd;
+        let ks = e.host.keys[cache]; let vsBuf = e.host.values[cache];
+        while (ks.length < at + a.kv * hd) { ks.push(0.0); vsBuf.push(0.0); }
+        for (const i of range(0, a.kv * hd)) {
+            ks[at + i] = v[from + i]; vsBuf[at + i] = v[from + a.kv * hd + i];
+        }
+        e.host.keys[cache] = ks; e.host.values[cache] = vsBuf;
+    }
+}
+/** Head h's rotated page mean for row r, as kvStoreMean keeps it (4-bit even steps over its range, by halves of a
+ * 256-dim head). A row at its page's start sets it: the mean of its sequence's rows in that page when the step has
+ * more than one row (`sealed`, kv2PackKernel), else zero (one row's mean is the row itself, kvStore2Direct). A later
+ * row keeps its page's. */
+function pageMean(
+    e: mut Engine, rows: Rows, vs: Vec<Vec<f64>>, r: i64, cache: i64, a: Arch, from: i64, h: i64, sealed: bool
+): Vec<f32> {
+    const hd = a.headDim; const pos = rows.positions[r]; const at = (pos / PAGE * 2 * a.kv + h) * hd;
+    let means = e.host.means[cache];
+    while (means.length < at + hd) { means.push(0.0); }
+    if (pos % PAGE === 0) {
+        let sum: Vec<f64> = new Array(hd).fill(0.0); let count: i64 = 0;
+        for (const o of range(r, vs.length)) {
+            if (rows.slots[o] !== rows.slots[r] || rows.positions[o] / PAGE !== pos / PAGE || (!sealed && o !== r)) { continue; }
+            const head = kvTurned(vs[o], from + h * hd, hd, kvBlock(a), 2);
+            for (const i of range(0, hd)) { sum[i] += f64(head[i]); }
+            count += 1;
+        }
+        const scale = count > 1 ? 1.0 / f64(count) : 0.0;
+        const per = kv2PerHalf(a) ? hd / 2 : hd;
+        for (let b: i64 = 0; b < hd; b += per) {
+            let lo = sum[b] * scale; let hi = lo;
+            for (const i of range(b, b + per)) { lo = Math.min(lo, sum[i] * scale); hi = Math.max(hi, sum[i] * scale); }
+            const step = (hi - lo) / 15.0; const inv = step > 0.0 ? 1.0 / step : 0.0;
+            for (const i of range(b, b + per)) {
+                means[at + i] = step * Math.max(0.0, Math.min(15.0, Math.floor((sum[i] * scale - lo) * inv + 0.5))) + lo;
+            }
+        }
+        e.host.means[cache] = means;
+    }
+    return means.slice(at, at + hd);
+}
+/** What a looped model's attention adds to the scores (Arch.loop): per row and head the `rel` values of its relative
+ * state and its sink logit (`states`: rows of heads x (rel + 1)), and the layer's relative profiles (`profiles`: [rel,
+ * extent]); empty for the other models. */
+type Bias = { states: Vec<f32>; profiles: Vec<f32>; rel: i64; extent: i64; };
+function noBias(): Bias { return { states: [], profiles: [], rel: 0, extent: 0 }; }
+/** The attention of the n rows' `queries` (rows of heads x headDim) over the keys and values of layer's pool layer
+ * (Layer.source) on the host: per row and head the softmax of q.k times the scale (plus the relative bias of the
+ * distance below its extent, and a sink logit, Bias) over its visible keys, times the values. Each row and head on
+ * the cores, its dot products and weighted sums in f32 lanes (a decode step's attention took tens of ms on one core in
+ * f64, more with the context). A row with positions in `attended` (cpuIndexed) sees those keys alone. */
+function cpuAttend(
+    e: Engine, rows: Rows, layer: Layer, a: Arch, queries: Vec<f32>, bias: Bias, attended: Vec<Vec<i64>> = []
+): Vec<f32> {
+    const n = rows.tokens.length; const hd = a.headDim; const layers = poolLayers(e);
+    const qs = queries;
+    const keys = e.host.keys;
+    const values = e.host.values;
+    const slots = rows.slots;
+    const positions = rows.positions;
+    const own = rows.own;
+    const group = a.heads / a.kv;
+    const scale = a.scale; const window = layer.window;
+    const chunked = a.chunkedWindow > 0 && layer.rope !== NOPE ? a.chunkedWindow : 0;
+    const heads = a.heads;
+    const kv = a.kv;
+    const at = layer.source;
+    const b = bias;
+    const picked = attended;
+    const layerSinks: Vec<f32> = layer.sink >= 0 ? e.model.small[layer.sink] : [];
+    // 2-bit pages with a lossless window read its positions in F16 (hiWindow), as the GPU's.
+    const win = e.device.hiSink.length > 0 ? e.host.window : [];
+    const kl = kvLayout(a, 1, e.kv.formats[at]);
+    const fullK = win.length > 0 && kl.keys.meanStride > 0; const fullV = win.length > 0 && kl.values.meanStride > 0;
+    const fullKeys = e.host.fullKeys; const fullValues = e.host.fullValues;
+    return Task.fill(n * heads * hd, hd, (first: i64): Vec<f32> => {
+        const task = first / hd;
+        const r = task / heads;
+        const h = task % heads;
+        const cache = slots[r] * layers + at;
+        const hiSink = win.length > 0 ? win[3 * slots[r]] : 0;
+        const hiLo = win.length > 0 ? win[3 * slots[r] + 1] : 1 << 62;
+        const visible = own > 1 ? own : positions[r] + own;
+        // A window layer sees the last `window` keys; a Llama 4 chunked RoPE layer sees keys within its chunk.
+        const low = chunked > 0 ? (positions[r] / chunked) * chunked
+            : (window > 0 && visible > window ? visible - window : 0);
+        const kvh = h / group; const qa = (r * heads + h) * hd; const lanes = hd / 16 * 16;
+        const ks = keys[cache]; const vs = values[cache];
+        // The keys the row sees: those from `low` on, or its indexer's picks.
+        const mine: Vec<i64> = picked.length > 0 ? picked[r] : [];
+        const count = mine.length > 0 ? mine.length : visible - low;
+        let scores: Vec<f64> = new Array(count).fill(0.0); let top = -1.0e300;
+        for (const ti of range(0, count)) {
+            const t = mine.length > 0 ? mine[ti] : low + ti;
+            const high = fullK && (t < hiSink || t >= hiLo);
+            const kAt = ((high ? kvHiSlot(t) : t) * kv + kvh) * hd;
+            const kRow = high ? fullKeys[cache] : ks;
+            let sum = f32x16(0.0);
+            for (let i: i64 = 0; i < lanes; i += 16) { sum = fma(f32x16(qs, qa + i), f32x16(kRow, kAt + i), sum); }
+            let s = f64(sum.reduceAdd());
+            for (const i of range(lanes, hd)) { s += f64(qs[qa + i]) * f64(kRow[kAt + i]); }
+            let x = s * scale;
+            // The relative bias: the row's state (rel values) times the profile column of the distance.
+            const d = positions[r] - t;
+            if (b.rel > 0 && d >= 0 && d < b.extent) {
+                const sa = (r * heads + h) * (b.rel + 1);
+                for (const j of range(0, b.rel)) { x += f64(b.states[sa + j]) * f64(b.profiles[j * b.extent + d]); }
+            }
+            scores[ti] = x; top = Math.max(top, x);
+        }
+        // A sink logit takes a share of the softmax and adds no value.
+        const hasS = b.rel > 0 || layerSinks.length > 0;
+        const sink = b.rel > 0 ? f64(b.states[(r * heads + h) * (b.rel + 1) + b.rel])
+            : (layerSinks.length > 0 ? f64(layerSinks[h]) : -1.0e300);
+        top = Math.max(top, sink);
+        let total = hasS ? Math.exp(sink - top) : 0.0;
+        for (const ti of range(0, count)) { scores[ti] = Math.exp(scores[ti] - top); total += scores[ti]; }
+        let o: Vec<f32> = new Array(hd).fill(0.0);
+        for (const ti of range(0, count)) {
+            const t = mine.length > 0 ? mine[ti] : low + ti;
+            const high = fullV && (t < hiSink || t >= hiLo);
+            const vAt = ((high ? kvHiSlot(t) : t) * kv + kvh) * hd;
+            const weight = f32x16(scores[ti] / total);
+            const vRow = high ? fullValues[cache] : vs;
+            for (let i: i64 = 0; i < lanes; i += 16) { o[i] = fma(weight, f32x16(vRow, vAt + i), f32x16(o, i)); }
+            for (const i of range(lanes, hd)) { o[i] = f64(o[i]) + scores[ti] / total * f64(vRow[vAt + i]); }
+        }
+        return o;
+    });
+}
+type HeadDeltaResult = { st: Vec<f32>; out: Vec<f64>; rep: Vec<f32>; };
+function cpuRecurrent(e: mut Engine, rows: Rows, layer: Layer, y: Vec<f32>): Vec<f32> {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length;
+    const p = cpuLinear(m, layer.input, y, n, [], e.lora); const nIn = m.linearWidth(layer.input);
+    if (a.shortConv()) { return cpuShortConv(e, rows, layer, p, nIn); }
+    const cd = a.convDim(); const taps = a.conv; const kd = a.kDim; const vd = a.vDim;
+    const zAt = cd; const bAt = cd + a.vHeads * vd; const aAt = bAt + a.vHeads; const layers = stateLayers(a);
+    const terms = deltaTerms(a); const rowTerms = cd + a.vHeads * terms;
+    const cw = m.small[layer.conv];
+    let o: Vec<f64> = new Array(n * a.vHeads * vd).fill(0.0);
+    for (const sg of range(0, rows.segments.length / 3)) {
+        const slot = rows.segments[3 * sg];
+        const first = rows.segments[3 * sg + 1];
+        const count = rows.segments[3 * sg + 2];
+        const drafts = rows.drafts[sg]; const real = count - drafts;
+        const index = slot * layers + layer.at;
+        // The slot's states go on through its rows before its drafts; the drafts' rows write copies, and their
+        // convolution inputs and delta rule terms wait for Engine.accept (cpuReplay). A state is taken out of the
+        // engine while it changes, so that it is not copied.
+        let replay: Vec<f32> = new Array(drafts * rowTerms).fill(0.0);
+        const c = cpuConv(e, index, p, nIn, cw, cd, taps, first, count, real, true, replay, rowTerms);
+        // Parallelize the GDN delta rule over value heads via Task.parallel so long CPU prefills park the
+        // calling server task on listening schedulers instead of holding the main event loop.
+        let state = e.host.states[index]; e.host.states[index] = [];
+        const stateIn = state;
+        const decayW = m.small[layer.decay];
+        const dtW = m.small[layer.dt];
+        const gnW = m.small[layer.gn];
+        const eps = a.eps;
+        const sigGate = a.sigmoidGate;
+        const kHeads = a.kHeads;
+        const vHeads = a.vHeads;
+        const headSize = kd * vd;
+        const headResults = Task.parallel(vHeads, (h: i64): HeadDeltaResult => {
+            const kh = a.keyHead(h);
+            let hState = stateIn.slice(h * headSize, (h + 1) * headSize);
+            let copy: Vec<f32> = new Array(drafts > 0 ? headSize : 0).fill(0.0);
+            let hOut: Vec<f64> = new Array(count * vd).fill(0.0);
+            let hRep: Vec<f32> = new Array(drafts * terms).fill(0.0);
+            let q: Vec<f64> = new Array(kd).fill(0.0);
+            let k: Vec<f64> = new Array(kd).fill(0.0);
+            let out: Vec<f64> = new Array(vd).fill(0.0);
+            for (const t of range(0, count)) {
+                const row = first + t;
+                let qSq = 0.0; let kSq = 0.0;
+                for (const i of range(0, kd)) {
+                    const qv = c[t * cd + kh * kd + i];
+                    const kv = c[t * cd + kHeads * kd + kh * kd + i];
+                    q[i] = qv; k[i] = kv; qSq += qv * qv; kSq += kv * kv;
+                }
+                const qn = 1.0 / sqrt(qSq + 1.0e-6) / sqrt(f64(kd));
+                const kn = 1.0 / sqrt(kSq + 1.0e-6);
+                for (const i of range(0, kd)) { q[i] = q[i] * qn; k[i] = k[i] * kn; }
+                const beta = Math.sigmoid(f64(p[row * nIn + bAt + h]));
+                const decay = Math.exp(
+                    f64(decayW[h]) * Math.softplus(f64(p[row * nIn + aAt + h]) + f64(dtW[h]))
+                );
+                const vAt = t * cd + 2 * kHeads * kd + h * vd;
+                for (const j of range(0, vd)) { out[j] = 0.0; }
+                if (t === real) { for (let i: i64 = 0; i < headSize; i += 16) { copy[i] = f32x16(hState, i); } }
+                if (t < real) {
+                    cpuDeltaRow(hState, 0, kd, vd, k, c, vAt, decay, beta, q, out);
+                } else {
+                    cpuDeltaRow(copy, 0, kd, vd, k, c, vAt, decay, beta, q, out);
+                }
+                if (t >= real) {
+                    const at = (t - real) * terms;
+                    for (const i of range(0, kd)) { hRep[at + i] = k[i]; }
+                    for (const j of range(0, vd)) { hRep[at + kd + j] = c[vAt + j]; }
+                    hRep[at + kd + vd] = decay; hRep[at + kd + vd + 1] = beta;
+                }
+                let oSq = 0.0;
+                for (const j of range(0, vd)) { oSq += out[j] * out[j]; }
+                const scale = 1.0 / sqrt(oSq / f64(vd) + eps);
+                for (const j of range(0, vd)) {
+                    const z = f64(p[row * nIn + zAt + h * vd + j]);
+                    hOut[t * vd + j] = out[j] * scale * f64(gnW[j]) * (sigGate ? Math.sigmoid(z) : Math.silu(z));
+                }
+            }
+            return { st: hState, out: hOut, rep: hRep };
+        });
+        for (const h of range(0, vHeads)) {
+            const hr = headResults[h];
+            const base = h * headSize;
+            for (const i of range(0, headSize)) { state[base + i] = hr.st[i]; }
+            for (const t of range(0, count)) {
+                const row = first + t;
+                for (const j of range(0, vd)) { o[(row * vHeads + h) * vd + j] = hr.out[t * vd + j]; }
+            }
+            for (const d of range(0, drafts)) {
+                const dstAt = d * rowTerms + cd + h * terms;
+                const srcAt = d * terms;
+                for (const i of range(0, terms)) { replay[dstAt + i] = hr.rep[srcAt + i]; }
+            }
+        }
+        e.host.states[index] = state;
+        e.host.replay[index] = replay;
+        if (n > 1) { Task.pause(); }
+    }
+    return cpuLinear(m, layer.out, cpuTurned(a, o), n, [], e.lora);
+}
+/** A short convolution layer (LFM2): its input linear's rows `p` (`wn` a row) hold B, C and x; the causal convolution
+ * runs over B x, and C times it goes to the output linear. */
+function cpuShortConv(e: mut Engine, rows: Rows, layer: Layer, p: Vec<f32>, wn: i64): Vec<f32> {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length; const d = a.dim; const layers = stateLayers(a);
+    let u: Vec<f32> = new Array(n * d).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const ch of range(0, d)) { u[r * d + ch] = f64(p[r * wn + ch]) * f64(p[r * wn + 2 * d + ch]); }
+    }
+    let o: Vec<f64> = new Array(n * d).fill(0.0);
+    for (const sg of range(0, rows.segments.length / 3)) {
+        const slot = rows.segments[3 * sg];
+        const first = rows.segments[3 * sg + 1];
+        const count = rows.segments[3 * sg + 2];
+        const drafts = rows.drafts[sg]; const index = slot * layers + layer.at;
+        let replay: Vec<f32> = new Array(drafts * d).fill(0.0);
+        const c = cpuConv(
+            e, index, u, d, m.small[layer.conv], d, a.conv, first, count, count - drafts, false, replay, d
+        );
+        for (const t of range(0, count)) {
+            const row = first + t;
+            for (const ch of range(0, d)) { o[row * d + ch] = f64(p[row * wn + d + ch]) * c[t * d + ch]; }
+        }
+        e.host.replay[index] = replay;
+        if (n > 1) { Task.pause(); }
+    }
+    return cpuLinear(m, layer.out, cpuTurned(a, o), n, [], e.lora);
+}
+/** The causal convolution of a slot's rows (`count` from `first`, the last `count - real` drafts) over the inputs `u`
+ * (`stride` a row, `cd` channels from its start), after the slot's last inputs (its state `index`); then silu when
+ * `silu`. Rows before the drafts move the state on; the drafts' inputs go to `replay` (`rowTerms` a row) and wait for
+ * Engine.accept (cpuReplay). The delta layers and the short convolution layers both run it. */
+function cpuConv(
+    e: mut Engine,
+    index: i64,
+    u: Vec<f32>,
+    stride: i64,
+    cw: Vec<f32>,
+    cd: i64,
+    taps: i64,
+    first: i64,
+    count: i64,
+    real: i64,
+    silu: bool,
+    replay: mut Vec<f32>,
+    rowTerms: i64
+): Vec<f64> {
+    // The state is taken out of the engine while it changes, so that it is not copied.
+    let conv = e.host.convs[index]; e.host.convs[index] = [];
+    let c: Vec<f64> = new Array(count * cd).fill(0.0);
+    for (const t of range(0, count)) {
+        const row = first + t;
+        if (t === real) { e.host.convs[index] = conv; }
+        for (const ch of range(0, cd)) {
+            let sum = f64(cw[ch * taps + taps - 1]) * f64(u[row * stride + ch]);
+            for (const j of range(0, taps - 1)) { sum += f64(cw[ch * taps + j]) * f64(conv[j * cd + ch]); }
+            c[t * cd + ch] = silu ? Math.silu(sum) : sum;
+        }
+        convShift(conv, u, row * stride, cd, taps);
+        if (t >= real) {
+            for (const ch of range(0, cd)) { replay[(t - real) * rowTerms + ch] = u[row * stride + ch]; }
+        }
+    }
+    if (real === count) { e.host.convs[index] = conv; }
+    return c;
+}
+/** The convolution's last inputs on by one: the oldest out, the cd inputs of x from `at` in. */
+function convShift(conv: mut Vec<f32>, x: Vec<f32>, at: i64, cd: i64, taps: i64): void {
+    for (const j of range(0, taps - 2)) {
+        for (const ch of range(0, cd)) { conv[j * cd + ch] = conv[(j + 1) * cd + ch]; }
+    }
+    for (const ch of range(0, cd)) { conv[(taps - 2) * cd + ch] = x[at + ch]; }
+}
+/** One row of the delta rule on a value head's state (kd x vd from base), 16 values at a time: kv = S'k,
+ * d = (v - decay kv) beta, S = decay S + k d', and out = S'q when q is given. Engine.accept replays kept drafts with
+ * it (cpuReplay), so a replayed state is the one a step without drafts would have. */
+function cpuDeltaRow(
+    state: mut Vec<f32>,
+    base: i64,
+    kd: i64,
+    vd: i64,
+    k: Vec<f64>,
+    values: Vec<f64>,
+    vAt: i64,
+    decay: f64,
+    beta: f64,
+    q: Vec<f64>,
+    out: mut Vec<f64>
+): void {
+    for (let j: i64 = 0; j < vd; j += 16) {
+        let kv = f32x16(0.0);
+        for (const i of range(0, kd)) { kv = fma(f32x16(state, base + i * vd + j), f32x16(k[i]), kv); }
+        let value = f32x16(0.0);
+        for (const l of range(0, 16)) { value[l] = values[vAt + j + l]; }
+        const delta = (value - kv * decay) * beta;
+        let sum = f32x16(0.0);
+        for (const i of range(0, kd)) {
+            const next = fma(f32x16(state, base + i * vd + j), f32x16(decay), delta * k[i]);
+            state[base + i * vd + j] = next;
+            if (q.length > 0) { sum = fma(next, f32x16(q[i]), sum); }
+        }
+        if (q.length > 0) { for (const l of range(0, 16)) { out[j + l] = sum[l]; } }
+    }
+}
+/** A slot's recurrent states on through its first `kept` drafts of the last step, from the terms its step kept. */
+export function cpuReplay(e: mut Engine, slot: i64, kept: i64): void {
+    const a = e.model.arch; const r = stateLayers(a); const cd = a.convDim(); const kd = a.kDim; const vd = a.vDim;
+    const terms = deltaTerms(a); const rowTerms = cd + a.vHeads * terms;
+    for (const l of range(0, r)) {
+        const index = slot * r + l; const replay = e.host.replay[index];
+        let conv = e.host.convs[index]; e.host.convs[index] = [];
+        let state = e.host.states[index]; e.host.states[index] = [];
+        let none: Vec<f64> = [];
+        for (const t of range(0, kept)) {
+            convShift(conv, replay, t * rowTerms, cd, a.conv);
+            for (const h of range(0, a.vHeads)) {
+                const at = t * rowTerms + cd + h * terms;
+                let k: Vec<f64> = []; let values: Vec<f64> = [];
+                for (const i of range(0, kd)) { k.push(f64(replay[at + i])); }
+                for (const j of range(0, vd)) { values.push(f64(replay[at + kd + j])); }
+                cpuDeltaRow(
+                    state,
+                    h * kd * vd,
+                    kd,
+                    vd,
+                    k,
+                    values,
+                    0,
+                    f64(replay[at + kd + vd]),
+                    f64(replay[at + kd + vd + 1]),
+                    [],
+                    none
+                );
+            }
+        }
+        e.host.convs[index] = conv; e.host.states[index] = state;
+    }
+}
+/** The rows of x through the model's layers; the residual stream after each of `taps` (layers counted from 1) into
+ * states, in turn; deep[i] added after layer i (Visual.deep). */
+export function cpuLayers(
+    e: mut Engine, rows: Rows, x0: Vec<f32>, taps: Vec<i64>, states: mut Vec<Vec<f32>>, deep: Vec<Vec<f32>> = []
+): Vec<f32> throws string {
+    if (e.device.hiSink.length > 0) { e.host.window = hiWindow(e, rows.slots, rows.positions); }
+    if (e.model.arch.loop !== undefined) { return cpuLoopLayers(e, rows, x0); }
+    if (e.model.arch.hc > 1) {
+        if (e.model.arch.hcMode === HC_SINKHORN) { return cpuSinkhornLayers(e, rows, x0); }
+        if (taps.length > 0 || deep.length > 0) { throw "a Qwen4 model gives logits only yet"; }
+        return cpuStreamLayers(e, rows, x0);
+    }
+    const m = e.model; const a = m.arch;
+    let x = x0;
+    if (a.embedNormNoWeight) {
+        const n = rows.tokens.length;
+        for (const r of range(0, n)) {
+            let sum = 0.0;
+            for (const i of range(0, a.dim)) { const v = f64(x[r * a.dim + i]); sum += v * v; }
+            const sc = 1.0 / sqrt(sum / f64(a.dim) + a.eps);
+            for (const i of range(0, a.dim)) { x[r * a.dim + i] = f64(x[r * a.dim + i]) * sc; }
+        }
+    }
+    let after: Vec<Vec<f32>> = [];
+    const every = indices(rows.tokens.length);
+    const flags = e.long;
+    const ropes = ropeTables(a, rows.ropes, rows.grid, rows.slots.map(s => flags[s]));
+    let inputs: Vec<f32> = [];
+    const aux = m.layerInput;
+    if (aux !== undefined) {
+        const projected = cpuLinear(m, aux.projection, cpuTurned(a, x0.map(v => f64(v))), rows.tokens.length);
+        const normed = cpuNorm(
+            projected, indices(rows.tokens.length * a.layers), a.layerInput, m.small[aux.norm], a.eps, false
+        );
+        const embedded = rows.layerInputs ?? [];
+        for (const i of range(0, normed.length)) {
+            inputs.push((f64(normed[i]) + f64(embedded[i]) * sqrt(f64(a.layerInput))) / sqrt(2.0));
+        }
+    }
+    for (const layer of m.layers) {
+        // The server shares this thread (W.Config.inline): a CPU step of a second kept /v1/models waiting that long.
+        Task.pause();
+        x = cpuLayer(e, rows, layer, x, ropes, every, inputs, after.length);
+        if (after.length < deep.length) {
+            const d = deep[after.length];
+            for (const i of range(0, x.length)) { x[i] = Math.roundF32(f64(x[i]) + f64(d[i])); }
+        }
+        after.push(taps.includes(after.length + 1) ? x : []);
+    }
+    for (const l of taps) { states.push(after[l - 1]); }
+    return x;
+}
+// ---- Qwen4: streams, PLE, experts, indexed attention ------------------------------------------------------------
+// A Qwen4 layer keeps hc streams of the residual (rows of hc dim, H). Before its attention (or delta rule) and before
+// its experts a hyper-connection norms each stream (Hn), takes m = silu(down(Hn) / hc), the mix u = sigmoid(up(m)) and
+// the injection weights inj = 2 sigmoid(inject(Hn) / hc); the block reads mean_s(u_s Hn_s), and its output o goes into
+// every stream: H_s += inj_s o. The head reads the last mixer's mix (no final norm).
+
+/** x mod m (m > 0) of the signed 64-bit integer whose bits are x, at least 0 (Python's %). */
+function signedMod(x: u64, m: i64): i64 {
+    const um = u64(m);
+    if ((x >> 63u) === 0u) { return i64(x % um); }
+    const magnitude = (~x).wrappingAdd(1u) % um;
+    return magnitude === 0u ? 0 : m - i64(magnitude);
+}
+/** The values [at, at + total) of x in groups of `width`, each over its RMS, times w. */
+function groupNormed(x: Vec<f32>, at: i64, total: i64, width: i64, w: Vec<f32>, eps: f64): Vec<f32> {
+    let out: Vec<f32> = new Array(total).fill(0.0);
+    for (const s of range(0, total / width)) {
+        let sum = 0.0;
+        for (const c of range(0, width)) { const v = f64(x[at + s * width + c]); sum += v * v; }
+        const scale = 1.0 / sqrt(sum / f64(width) + eps);
+        for (const c of range(0, width)) {
+            out[s * width + c] = f64(x[at + s * width + c]) * scale * f64(w[s * width + c]);
+        }
+    }
+    return out;
+}
+/** The PLE's state of an engine of `slots` slots, each empty: its last two tokens an eos, its convolution's inputs
+ * zero (Flash.history, convs, drafts). */
+export function pleSetup(e: mut Engine): void {
+    const a = e.model.arch;
+    e.flash.history = new Array(2 * e.slots).fill(a.eos); e.flash.convs = []; e.flash.drafts = [];
+    for (const _ of range(0, e.slots)) {
+        e.flash.convs.push(new Array(pleKept() * a.hc * a.dim).fill(0.0)); e.flash.drafts.push([]);
+    }
+}
+/** What a step's PLE reads of its rows: their hashed n-gram embeddings, rotated (rows of dim), and per row whether
+ * its state is kept for its drafts' judging (pleAccepted), its token and the one before. */
+export type PleRows = { emb: Vec<f32>; ids: Vec<i64>; keeps: Vec<bool>; lasts: Vec<i64>; befores: Vec<i64>; };
+/** The n-gram embeddings of the step's rows (the last one and two tokens with each, an eos before the first and after
+ * an eos), read from the model's n-gram rows; each slot's last two tokens move on. */
+export function pleRows(e: mut Engine, rows: Rows): PleRows throws string {
+    const m = e.model; const a = m.arch; const files = m.files; const n = rows.tokens.length; const dim = a.dim;
+    const heads = files.sizes.length; const width = dim / heads;
+    // The rows after which a slot's state is kept for its drafts' judging (pleAccepted): the last row before its
+    // drafts (-1: the state the step found, where every row is a draft), and each draft.
+    let keeps: Vec<bool> = new Array(n).fill(false); let lasts: Vec<i64> = new Array(n).fill(0);
+    let befores: Vec<i64> = new Array(n).fill(0); let first: i64 = 0;
+    for (const i of range(0, rows.drafts.length)) {
+        const s = rows.segments[3 * i]; const count = rows.segments[3 * i + 2]; const drafts = rows.drafts[i];
+        e.flash.drafts[s] = [];
+        if (drafts > 0) {
+            if (drafts >= count) {
+                e.flash.drafts[s] = [
+                    { last: e.flash.history[2 * s], before: e.flash.history[2 * s + 1], convs: e.flash.convs[s] }
+                ];
+            }
+            for (const r of range(Math.maxI64(first, first + count - drafts - 1), first + count)) { keeps[r] = true; }
+        }
+        first += count;
+    }
+    // The n-gram rows of every row's heads in one read (the file opened once): a read for each row and head took 105
+    // of the 290 ms of a step of 2,048 rows (12/04).
+    let ids: Vec<i64> = [];
+    for (const r of range(0, n)) {
+        const s = rows.slots[r]; const t = rows.tokens[r];
+        const p1 = e.flash.history[2 * s]; const p2 = p1 === a.eos ? a.eos : e.flash.history[2 * s + 1];
+        const two = u64(t).wrappingMul(files.mult[0]) ^ u64(p1).wrappingMul(files.mult[1]);
+        const three = two ^ u64(p2).wrappingMul(files.mult[2]);
+        for (const h of range(0, heads)) {
+            ids.push(signedMod(h < heads / 2 ? two : three, files.sizes[h]) + files.offsets[h]);
+        }
+        e.flash.history[2 * s + 1] = e.flash.history[2 * s]; e.flash.history[2 * s] = t;
+        lasts[r] = t; befores[r] = e.flash.history[2 * s + 1];
+    }
+    if (files.mapped !== undefined && a.plain) {
+        return { emb: [], ids: ids, keeps: keeps, lasts: lasts, befores: befores };
+    }
+    let emb = files.tableRows(ids);
+    if (!a.plain) { rotateBlocks(emb, 0, emb.length, signs()); }
+    return { emb: emb, ids: ids, keeps: keeps, lasts: lasts, befores: befores };
+}
+/** The streams h (rows of hc dim) with the PLE of `layer` added: each row's projected n-gram embedding (`kvs`: rows of
+ * `kvn`, a key a stream then a value) gates its value by each stream's normed state against the normed key, and a
+ * dilated convolution of the normed gated values adds their recent context; each slot's convolution inputs move on. */
+export function pleAdded(
+    e: mut Engine, rows: Rows, layer: Layer, p: PleRows, kvs: Vec<f32>, kvn: i64, h0: Vec<f32>
+): Vec<f32> {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length; const dim = a.dim; const hd = a.hc * dim;
+    let h = h0;
+    const nk = m.small[layer.ple[1]]; const nq = m.small[layer.ple[2]]; const nc = m.small[layer.ple[3]];
+    const w = m.small[layer.ple[4]]; const kept = pleKept();
+    const root = sqrt(f64(dim));
+    for (const r of range(0, n)) {
+        const s = rows.slots[r];
+        const keys = groupNormed(kvs, r * kvn, hd, dim, nk, a.eps);
+        const queries = groupNormed(h, r * hd, hd, dim, nq, a.eps);
+        let gated: Vec<f32> = new Array(hd).fill(0.0);
+        for (const st of range(0, a.hc)) {
+            let dot = 0.0;
+            for (const c of range(0, dim)) { dot += f64(keys[st * dim + c]) * f64(queries[st * dim + c]); }
+            dot = dot / root;
+            const mag = sqrt(Math.max(Math.abs(dot), 1e-6));
+            const gate = dot > 0.0 ? mag : (dot < 0.0 ? -mag : 0.0);
+            const sg = 1.0 / (1.0 + Math.exp(-gate));
+            for (const c of range(0, dim)) { gated[st * dim + c] = sg * f64(kvs[r * kvn + hd + c]); }
+        }
+        const normed = groupNormed(gated, 0, hd, dim, nc, a.eps);
+        let past = e.flash.convs[s];
+        for (const c of range(0, hd)) {
+            let y = f64(w[c * PLE_TAPS + PLE_TAPS - 1]) * f64(normed[c]);
+            for (const j of range(0, PLE_TAPS - 1)) {
+                y += f64(w[c * PLE_TAPS + j]) * f64(past[(PLE_DILATION * j) * hd + c]);
+            }
+            h[r * hd + c] = f64(h[r * hd + c]) + f64(gated[c]) + Math.silu(y);
+        }
+        // The convolution's inputs move one position on.
+        let moved = past.slice(hd, kept * hd);
+        for (const v of normed) { moved.push(v); }
+        e.flash.convs[s] = moved;
+        if (p.keeps[r]) { e.flash.drafts[s].push({ last: p.lasts[r], before: p.befores[r], convs: moved }); }
+    }
+    return h;
+}
+/** The token states pleAccepted goes back to, of a step whose PLE the card computes (stagePle): after each row of
+ * `p` that is kept, its slot's last two tokens; the card keeps the convolution inputs by position. */
+export function pleKeeps(e: mut Engine, rows: Rows, p: PleRows): void {
+    for (const r of range(0, rows.tokens.length)) {
+        if (p.keeps[r]) { e.flash.drafts[rows.slots[r]].push({ last: p.lasts[r], before: p.befores[r], convs: [] }); }
+    }
+}
+/** Slot s keeps the first `kept` of the drafts its last step read (Engine.accept): its PLE state is the one after
+ * them. A step read the drafts as rows, each moving the state on: with the state of a draft that was not kept, the
+ * slot's next tokens were those of another text. */
+export function pleAccepted(e: mut Engine, s: i64, kept: i64): void {
+    if (e.flash.drafts.length === 0) { return; }
+    const states = e.flash.drafts[s];
+    if (kept < states.length - 1) {
+        e.flash.history[2 * s] = states[kept].last; e.flash.history[2 * s + 1] = states[kept].before;
+        e.flash.convs[s] = states[kept].convs;
+    }
+    e.flash.drafts[s] = [];
+}
+/** A hyper-connection's mix of the streams, rotated (rows of dim), and with `inject` its injection weights (rows of
+ * hc). */
+type Mixed = { y: Vec<f32>; inj: Vec<f32>; };
+/** Hyper-connection hc (its norm, down and up linears) over the streams h of n rows (rows of hc dim). */
+function cpuHc(m: Model, hc: Vec<i64>, h: Vec<f32>, n: i64, inject: bool): Mixed {
+    const a = m.arch; const d = a.dim; const hd = a.hc * d; const rank = a.hcRank; const w = m.small[hc[0]];
+    let hn: Vec<f64> = [];
+    for (const r of range(0, n)) { for (const v of groupNormed(h, r * hd, hd, d, w, a.eps)) { hn.push(f64(v)); } }
+    const dn = m.linearWidth(hc[1]); const down = cpuLinear(m, hc[1], cpuTurned(a, hn), n);
+    const mk = m.linears[hc[2]].k; const un = m.linearWidth(hc[2]);
+    let low: Vec<f64> = new Array(n * mk).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const c of range(0, rank)) { low[r * mk + c] = Math.silu(f64(down[r * dn + c]) / f64(a.hc)); }
+    }
+    const up = cpuLinear(m, hc[2], cpuTurned(a, low), n);
+    let y: Vec<f64> = new Array(n * d).fill(0.0); let inj: Vec<f32> = [];
+    for (const r of range(0, n)) {
+        for (const s of range(0, a.hc)) {
+            for (const c of range(0, d)) {
+                y[r * d + c] += Math.sigmoid(f64(up[r * un + s * d + c])) * hn[r * hd + s * d + c] / f64(a.hc);
+            }
+            if (inject) { inj.push(2.0 * Math.sigmoid(f64(down[r * dn + rank + s]) / f64(a.hc))); }
+        }
+    }
+    return { y: cpuTurned(a, y), inj: inj };
+}
+/** DeepSeek-V4.1 Sinkhorn-Knopp mHC coefficient computation on CPU (exact match to `sinkhornCoeffsKernel`). */
+function cpuSinkhornMixes(
+    m: Model, hcSpec: Vec<i64>, h: Vec<f32>, n: i64
+): { pre: Vec<f64>; post: Vec<f64>; comb: Vec<f64>; } {
+    const a = m.arch; const hc = a.hc; const flat = hc * a.dim; const outCols = hc * (hc + 2);
+    const fn = m.small[hcSpec[0]]; const base = m.small[hcSpec[1]]; const scale = m.small[hcSpec[2]];
+    let pre: Vec<f64> = new Array(n * hc).fill(0.0);
+    let post: Vec<f64> = new Array(n * hc).fill(0.0);
+    let comb: Vec<f64> = new Array(n * hc * hc).fill(0.0);
+    for (const r of range(0, n)) {
+        let ss = 0.0;
+        for (const j of range(0, flat)) { const v = f64(h[r * flat + j]); ss += v * v; }
+        const rmsInv = 1.0 / sqrt(ss / f64(flat) + a.eps);
+        let raw: Vec<f64> = new Array(outCols).fill(0.0);
+        for (const o of range(0, outCols)) {
+            let dot = 0.0;
+            for (const j of range(0, flat)) { dot += f64(h[r * flat + j]) * rmsInv * f64(fn[o * flat + j]); }
+            const scIdx = o < hc ? 0 : o < 2 * hc ? 1 : 2;
+            raw[o] = dot * f64(scale[scIdx]) + f64(base[o]);
+        }
+        for (const s of range(0, hc)) {
+            pre[r * hc + s] = Math.sigmoid(raw[s]) + a.hcEps;
+            post[r * hc + s] = 2.0 * Math.sigmoid(raw[hc + s]);
+        }
+        let mat: Vec<f64> = new Array(hc * hc).fill(0.0);
+        for (const i of range(0, hc)) {
+            let rMax = -1.0e300;
+            for (const j of range(0, hc)) { rMax = Math.max(rMax, raw[2 * hc + i * hc + j]); }
+            let rSum = 0.0;
+            for (const j of range(0, hc)) { mat[i * hc + j] = Math.exp(raw[2 * hc + i * hc + j] - rMax); rSum += mat[i * hc + j]; }
+            for (const j of range(0, hc)) { mat[i * hc + j] = mat[i * hc + j] / rSum + a.hcEps; }
+        }
+        for (const j of range(0, hc)) {
+            let cs = a.hcEps;
+            for (const i of range(0, hc)) { cs += mat[i * hc + j]; }
+            for (const i of range(0, hc)) { mat[i * hc + j] /= cs; }
+        }
+        for (const _it of range(0, Math.maxI64(0, a.hcSinkhornIters - 1))) {
+            for (const i of range(0, hc)) {
+                let rs = a.hcEps;
+                for (const j of range(0, hc)) { rs += mat[i * hc + j]; }
+                for (const j of range(0, hc)) { mat[i * hc + j] /= rs; }
+            }
+            for (const j of range(0, hc)) {
+                let cs = a.hcEps;
+                for (const i of range(0, hc)) { cs += mat[i * hc + j]; }
+                for (const i of range(0, hc)) { mat[i * hc + j] /= cs; }
+            }
+        }
+        for (const ij of range(0, hc * hc)) { comb[r * hc * hc + ij] = mat[ij]; }
+    }
+    return { pre, post, comb };
+}
+function cpuSinkhornLayers(e: mut Engine, rows: Rows, x0: Vec<f32>): Vec<f32> throws string {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length; const d = a.dim; const hc = a.hc; const hd = hc * d;
+    const every = indices(n);
+    const flags = e.long; const ropes = ropeTables(a, rows.ropes, rows.grid, rows.slots.map(s => flags[s]));
+    let h: Vec<f32> = new Array(n * hd).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const s of range(0, hc)) { for (const c of range(0, d)) { h[r * hd + s * d + c] = x0[r * d + c]; } }
+    }
+    // Exact DeepSeek-V4.1 `make_identity_pre_mix`: stream 0 = 1.0, others = 0.0.
+    let preMix: Vec<f64> = new Array(n * hc).fill(0.0);
+    for (const r of range(0, n)) { preMix[r * hc] = 1.0; }
+    const collapse = (hs: Vec<f32>, pm: Vec<f64>): Vec<f32> => {
+        let out: Vec<f32> = new Array(n * d).fill(0.0);
+        for (const r of range(0, n)) {
+            for (const c of range(0, d)) {
+                let s = 0.0;
+                for (const st of range(0, hc)) { s += pm[r * hc + st] * f64(hs[r * hd + st * d + c]); }
+                out[r * d + c] = s;
+            }
+        }
+        return out;
+    };
+    const update = (hs: mut Vec<f32>, o: Vec<f32>, post: Vec<f64>, comb: Vec<f64>): void => {
+        for (const r of range(0, n)) {
+            for (const c of range(0, d)) {
+                let old: Vec<f64> = [];
+                for (const st of range(0, hc)) { old.push(f64(hs[r * hd + st * d + c])); }
+                for (const st of range(0, hc)) {
+                    let v = post[r * hc + st] * f64(o[r * d + c]);
+                    for (const t of range(0, hc)) { v += comb[r * hc * hc + t * hc + st] * old[t]; }
+                    hs[r * hd + st * d + c] = v;
+                }
+            }
+        }
+    };
+    const ids = csa2RecordEngramStep(e, rows);
+    for (const idx of range(0, m.layers.length)) {
+        const layer = m.layers[idx];
+        const c = layer.csa2;
+        if (ids.length > 0 && c !== undefined && c.engIdx >= 0) {
+            if (c.engWkv < 0 || c.engQw < 0 || c.engKw < 0) { throw `missing Engram weights at layer ${idx}`; }
+            const flat = Engram.input(e.csa2!.engram, c.engIdx, ids, rows.slots, rows.positions);
+            const kv = cpuLinear(m, c.engWkv, flat, n);
+            cpuEngramGate(h, kv, m.small[c.engQw], m.small[c.engKw], n, d, hc, a.eps);
+        }
+        const aMix = cpuSinkhornMixes(m, layer.hcAttn, h, n);
+        const aIn = cpuNorm(collapse(h, preMix), every, d, smallOr(m, layer.n1), a.eps, !a.plain);
+        const aOut = a.oLoraRank > 0 ? cpuCsa2Attention(e, rows, layer, aIn, ropes)
+            : a.kvLoraRank > 0 ? cpuMlaAttention(e, rows, layer, aIn, ropes)
+            : cpuAttention(e, rows, layer, aIn, ropes);
+        update(h, aOut, aMix.post, aMix.comb);
+        const fMix = cpuSinkhornMixes(m, layer.hcFfn, h, n);
+        const fIn = cpuNorm(collapse(h, aMix.pre), every, d, smallOr(m, layer.n2), a.eps, !a.plain);
+        let fOut: Vec<f32> = [];
+        if (a.isMoeLayer(idx) && layer.router >= 0) {
+            fOut = cpuExperts(e, layer, fIn);
+        } else {
+            const up = cpuLinear(m, layer.up, fIn, n, [], e.lora);
+            fOut = cpuLinear(m, layer.down, cpuGated(up, n, a.layerFfn(idx), m.linearWidth(layer.up), a.act, !a.plain), n, [], e.lora);
+        }
+        update(h, fOut, fMix.post, fMix.comb);
+        preMix = fMix.pre;
+        Task.pause();
+    }
+    return collapse(h, preMix);
+}
+/** The rows of x0 through a Qwen4 model's layers (the streams of its residual): the last mixer's mix, which the head
+ * reads as it is. */
+function cpuStreamLayers(e: mut Engine, rows: Rows, x0: Vec<f32>): Vec<f32> throws string {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length; const d = a.dim; const hd = a.hc * d;
+    const flags = e.long; const long = rows.slots.map(s => flags[s]);
+    const ropes = ropeTables(a, rows.ropes, rows.grid, long);
+    // The rotary table of each row's group start (Rows.starts), for the keys of its indexers.
+    const starts = startsTable(a, rows.positions, rows.starts, rows.grid.length > 0, long);
+    let h: Vec<f32> = new Array(n * hd).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const s of range(0, a.hc)) { for (const c of range(0, d)) { h[r * hd + s * d + c] = x0[r * d + c]; } }
+    }
+    for (const layer of m.layers) {
+        // The server shares this thread (W.Config.inline): a CPU step of a second kept /v1/models waiting that long.
+        Task.pause();
+        if (layer.ple.length > 0) {
+            const p = pleRows(e, rows); const kvn = m.linearWidth(layer.ple[0]);
+            h = pleAdded(e, rows, layer, p, cpuLinear(m, layer.ple[0], p.emb, n), kvn, h);
+        }
+        for (const part of range(0, 2)) {
+            const mixed = cpuHc(m, part === 0 ? layer.ah : layer.mh, h, n, true);
+            const o = part === 1 ? cpuExperts(e, layer, mixed.y)
+                : layer.kind === ATTENTION ? cpuAttention(e, rows, layer, mixed.y, ropes, starts)
+                : cpuRecurrent(e, rows, layer, mixed.y);
+            for (const r of range(0, n)) {
+                for (const s of range(0, a.hc)) {
+                    const w = f64(mixed.inj[r * a.hc + s]);
+                    for (const c of range(0, d)) {
+                        h[r * hd + s * d + c] = f64(h[r * hd + s * d + c]) + w * f64(o[r * d + c]);
+                    }
+                }
+            }
+        }
+    }
+    // The mix as the layers gave it: cpuLogits rotates what the head reads.
+    const out = cpuHc(m, m.mixer, h, n, false).y;
+    return a.plain ? out : unrotated(out);
+}
+/** The positions each row of an indexed attention layer attends (Arch.ixHeads), in their order; empty for a row that
+ * attends every key before it. The layer's indexer takes the rows' inputs y (rotated): each row's key is kept at its
+ * position in the indexer's pool layer (indexPool) as it is, and at the last position of a group as the group's key: the
+ * mean of its positions' keys, normed and turned at the group's first position (`starts`: that position's rotary
+ * table, a row each). A row whose whole groups are more than the budget's scores each by its query heads (normed,
+ * turned at its own position): the sum over the heads of the positive part of q.k, over sqrt(ixDim). It attends the
+ * positions of the best groups and those after the last whole group. */
+function cpuIndexed(
+    e: mut Engine, rows: Rows, layer: Layer, y: Vec<f32>, ropes: Vec<Vec<f32>>, starts: Vec<f32>
+): Vec<Vec<i64>> {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length; const xd = a.ixDim; const group = a.ixGroup;
+    const width = m.linearWidth(layer.ix[0]); const p = cpuLinear(m, layer.ix[0], y, n);
+    const half = a.rotary / 2; const rope = ropes[layer.rope]; const pool = indexPool(e, layer.at);
+    const bits = e.kv.formats[pool].keys; const most = a.ixBudget / group; const root = sqrt(f64(xd));
+    let out: Vec<Vec<i64>> = [];
+    for (const r of range(0, n)) {
+        const cache = rows.slots[r] * poolLayers(e) + pool; const pos = rows.positions[r];
+        let key: Vec<f64> = [];
+        for (const i of range(0, xd)) { key.push(f64(p[r * width + a.ixHeads * xd + i])); }
+        if (pos % group === group - 1) {
+            for (const j of range(1, group)) {
+                for (const i of range(0, xd)) { key[i] += f64(e.host.keys[cache][(pos - j) * xd + i]); }
+            }
+            for (const i of range(0, xd)) { key[i] = key[i] / f64(group); }
+            headNorm(key, 0, xd, m.small[layer.ix[2]], a.eps);
+            rotary(key, 0, starts, r, half, a.interleaved);
+        }
+        kvRounded(key, 0, xd, Math.minI64(GROUP, xd), bits, false);
+        for (const i of range(0, xd)) {
+            if (pos * xd + i < e.host.keys[cache].length) { e.host.keys[cache][pos * xd + i] = key[i]; }
+            else { e.host.keys[cache].push(key[i]); }
+        }
+        const seen = pos + 1; const whole = seen / group;
+        if (rows.own !== 1 || whole <= most) { out.push([]); continue; }
+        let q: Vec<f64> = [];
+        for (const i of range(0, a.ixHeads * xd)) { q.push(f64(p[r * width + i])); }
+        for (const h of range(0, a.ixHeads)) {
+            headNorm(q, h * xd, xd, m.small[layer.ix[1]], a.eps);
+            rotary(q, h * xd, rope, r, half, a.interleaved);
+        }
+        let scores: Vec<f64> = [];
+        for (const g of range(0, whole)) {
+            const at = (g * group + group - 1) * xd; let score = 0.0;
+            for (const h of range(0, a.ixHeads)) {
+                let dot = 0.0;
+                for (const i of range(0, xd)) { dot += q[h * xd + i] * f64(e.host.keys[cache][at + i]); }
+                score += Math.max(dot, 0.0);
+            }
+            scores.push(score / root);
+        }
+        let order = indices(whole);
+        order.sort((i, j) => scores[i] > scores[j] || (scores[i] === scores[j] && i < j));
+        let best = order.slice(0, most); best.sort((i, j) => i < j);
+        let attended: Vec<i64> = [];
+        for (const g of best) { for (const j of range(0, group)) { attended.push(g * group + j); } }
+        for (const t of range(whole * group, seen)) { attended.push(t); }
+        out.push(attended);
+    }
+    return out;
+}
+// ---- Looped models (Inkling 2) ------------------------------------------------------------------------------------
+// shape.vok Loop says what such a model computes. Its residual stream h goes with its block states (the stream at each
+// block's start): a layer's attention and MLP inputs are softmax mixes of them. A later pass of the loop starts again
+// from the stream and blocks before the loop, and mixes in messages from the pass before it.
+
+/** The rows of x0 (normed embeddings and a picture's rows) through a looped model's layers, then its final input (a mix of its blocks): what the
+ * norm and the head read. */
+function cpuLoopLayers(e: mut Engine, rows: Rows, x0: Vec<f32>): Vec<f32> throws string {
+    const m = e.model; const a = m.arch; const l = a.loop!; const g = m.looped!; const n = rows.tokens.length;
+    let h = x0;
+    let blocks: Vec<Vec<f32>> = [];
+    let before = h; let beforeBlocks: Vec<Vec<f32>> = []; let last = h; let lastBlocks: Vec<Vec<f32>> = [];
+    for (const layer of m.layers) {
+        // The server shares this thread (W.Config.inline): a CPU step of a second kept /v1/models waiting that long.
+        Task.pause();
+        const p = layer.loop!;
+        if (p.index === 0 && p.pass === 0) { before = h; beforeBlocks = blocks; }
+        if (p.index === 0 && p.pass > 0) {
+            // The blocks the last pass added after its first (the stream it started from), and its output.
+            last = h; lastBlocks = blocks.slice(beforeBlocks.length + 1, blocks.length);
+            h = before; blocks = beforeBlocks;
+        }
+        let messages: Vec<Vec<f32>> = [];
+        if (p.pass > 0) {
+            for (const j of range(0, 4)) {
+                const table = j === 0 || j === 3 ? g.queries : g.kvQueries;
+                const row = 2 * p.index + (j === 0 || j === 1 ? 0 : 1);
+                messages.push(mixed(lastBlocks, last, n, a.dim, m.small[table], row * a.dim));
+            }
+        }
+        const out = cpuLoopLayer(e, rows, layer, h, blocks, messages);
+        if (p.boundary) { blocks.push(h); }
+        h = out;
+    }
+    return mixed(blocks, h, n, a.dim, m.small[g.out], 0);
+}
+/** Each row's softmax mix of the blocks and the stream `now` (each over its RMS, as the mix's values too), by the
+ * query at `query[at..at + width)`: a block attention residual, a message, or the final input. */
+function mixed(blocks: Vec<Vec<f32>>, now: Vec<f32>, n: i64, width: i64, query: Vec<f32>, at: i64): Vec<f32> {
+    const one: Vec<f32> = new Array(width).fill(1.0);
+    let all = blocks.map(b => cpuNorm(b, indices(n), width, one, 1.0e-6, false));
+    all.push(cpuNorm(now, indices(n), width, one, 1.0e-6, false));
+    let out: Vec<f32> = new Array(n * width).fill(0.0);
+    for (const r of range(0, n)) {
+        let scores: Vec<f64> = []; let top = -1.0e300;
+        for (const s of all) {
+            let dot = 0.0; for (const i of range(0, width)) { dot += f64(query[at + i]) * f64(s[r * width + i]); }
+            const x = dot / sqrt(f64(width)); scores.push(x); top = Math.max(top, x);
+        }
+        let total = 0.0;
+        for (const j of range(0, scores.length)) { scores[j] = Math.exp(scores[j] - top); total += scores[j]; }
+        for (const j of range(0, all.length)) {
+            const w = scores[j] / total;
+            for (const i of range(0, width)) {
+                out[r * width + i] = f64(out[r * width + i]) + w * f64(all[j][r * width + i]);
+            }
+        }
+    }
+    return out;
+}
+/** The message gate of layer input x and message msg (gates[3 j..3 j + 3): down, forget, gain): (1 - tanh f) x +
+ * tanh(g) msg, f and g of rank-r down of both over their RMS. */
+function gated(m: Model, gates: Vec<i64>, j: i64, x: Vec<f32>, msg: Vec<f32>, n: i64): Vec<f32> {
+    const a = m.arch; const d = a.dim; const r = a.loop!.rank;
+    const down = m.small[gates[3 * j]];
+    const forget = m.small[gates[3 * j + 1]];
+    const gain = m.small[gates[3 * j + 2]];
+    const one: Vec<f32> = new Array(d).fill(1.0);
+    const xn = cpuNorm(x, indices(n), d, one, a.eps, false); const mn = cpuNorm(msg, indices(n), d, one, a.eps, false);
+    let out: Vec<f32> = new Array(n * d).fill(0.0);
+    for (const row of range(0, n)) {
+        let low: Vec<f64> = new Array(r).fill(0.0);
+        for (const k of range(0, r)) {
+            let s = 0.0;
+            for (const i of range(0, d)) {
+                s += f64(down[k * 2 * d + i]) * f64(xn[row * d + i]) + f64(
+                    down[k * 2 * d + d + i]
+                ) * f64(mn[row * d + i]);
+            }
+            low[k] = s;
+        }
+        for (const i of range(0, d)) {
+            let f = 0.0; let gn = 0.0;
+            for (const k of range(0, r)) { f += f64(forget[i * r + k]) * low[k]; gn += f64(gain[i * r + k]) * low[k]; }
+            out[row * d + i] = (1.0 - Math.tanh(f)) * f64(x[row * d + i]) + Math.tanh(gn) * f64(msg[row * d + i]);
+        }
+    }
+    return out;
+}
+/** One layer of a looped model over the stream h with its blocks (and, in a later pass, its four messages): its
+ * attention on its input (a mix of the blocks and h), then its experts on a mix of the blocks and the stream after the
+ * attention; each output through its convolution. At a block start the attention's output starts the stream again
+ * (h is a block then). */
+function cpuLoopLayer(
+    e: mut Engine, rows: Rows, layer: Layer, h: Vec<f32>, blocks: Vec<Vec<f32>>, messages: Vec<Vec<f32>>
+): Vec<f32> throws string {
+    const m = e.model; const a = m.arch; const p = layer.loop!; const n = rows.tokens.length; const d = a.dim;
+    const ins = (j: i64): Vec<f32> => {
+        const base = p.aq < 0 ? h : mixed(blocks, h, n, d, m.small[p.aq], p.global ? j * d : 0);
+        return messages.length > 0 ? gated(m, p.gates, j, base, messages[j], n) : base;
+    };
+    const norms = p.global ? [layer.n1, p.nk, p.nv] : [layer.n1, layer.n1, layer.n1];
+    let inputs: Vec<Vec<f32>> = [];
+    for (const j of range(0, 3)) {
+        inputs.push(
+            cpuNorm(ins(p.global || messages.length > 0 ? j : 0), indices(n), d, m.small[norms[j]], a.eps, false)
+        );
+    }
+    const attended = loopConv(
+        e, rows, layer, 2 * a.kv * a.headDim, d, cpuLoopAttention(e, rows, layer, inputs), p.ac, []
+    );
+    let residual = attended; const inner = p.boundary ? blocks.concat([h]) : blocks;
+    if (!p.boundary) { for (const i of range(0, n * d)) { residual[i] = f64(h[i]) + f64(attended[i]); } }
+    let x = mixed(inner, residual, n, d, m.small[p.mq], 0);
+    if (messages.length > 0) { x = gated(m, p.gates, 3, x, messages[3], n); }
+    const norm = cpuNorm(x, indices(n), d, m.small[layer.n2], a.eps, false);
+    const picked = cpuExperts(e, layer, cpuTurned(a, norm.map(v => f64(v))));
+    const moe = loopConv(e, rows, layer, 2 * a.kv * a.headDim + d, d, picked, p.mc, []);
+    for (const i of range(0, n * d)) { residual[i] = f64(residual[i]) + f64(moe[i]); }
+    return residual;
+}
+/** A looped layer's attention of its q, k and v inputs (each normed): queries clipped after their scale (and on a full
+ * attention layer times the log scale of the position), keys and values through their convolutions (with taps made
+ * from their inputs on a full attention layer), keys clipped, values normed, into the pool; the scores with the
+ * relative bias and the sink; the output times the sigmoid of its gate, through o. */
+function cpuLoopAttention(e: mut Engine, rows: Rows, layer: Layer, inputs: Vec<Vec<f32>>): Vec<f32> {
+    const m = e.model; const a = m.arch; const l = a.loop!; const p = layer.loop!; const n = rows.tokens.length;
+    const hd = a.headDim; const heads = a.heads; const kvw = a.kv * hd;
+    const q = cpuLinear(m, p.q, cpuTurned(a, inputs[0].map(v => f64(v))), n, [], e.lora); const qw = m.linearWidth(p.q);
+    let kv: Vec<Vec<f64>> = [];
+    for (const j of range(0, 2)) {
+        const at = j === 0 ? p.k : p.v; const w = m.linearWidth(at);
+        const out = cpuLinear(m, at, cpuTurned(a, inputs[1 + j].map(v => f64(v))), n, [], e.lora);
+        let x: Vec<f64> = []; let dyn: Vec<f64> = [];
+        for (const r of range(0, n)) {
+            for (const i of range(0, kvw)) { x.push(out[r * w + i]); }
+            if (p.global) { for (const i of range(0, a.kv * l.taps)) { dyn.push(out[r * w + kvw + i]); } }
+        }
+        kv.push(loopConvOf(e, rows, layer, j * kvw, kvw, x, j === 0 ? p.kc : p.vc, dyn));
+    }
+    const tau = (r: i64): f64 => {
+        return p.global ? 1.0 + l.logAlpha * Math.log(Math.max(f64(rows.positions[r] + 1) / l.logFloor, 1.0)) : 1.0;
+    };
+    const clip = (v: mut Vec<f64>, at: i64, width: i64, limit: f64): void => {
+        let s = 0.0; for (const i of range(0, width)) { s += v[at + i] * v[at + i]; }
+        const f = Math.min(1.0, limit / (sqrt(s) + 1.0e-6));
+        for (const i of range(0, width)) { v[at + i] = v[at + i] * f; }
+    };
+    let queries: Vec<f32> = new Array(n * heads * hd).fill(0.0);
+    let kvRows: Vec<Vec<f64>> = [];
+    let bias: Bias = {
+        states: new Array(n * heads * (l.rel + 1)).fill(0.0), profiles: m.small[p.rp], rel: l.rel, extent: l.extent
+    };
+    for (const r of range(0, n)) {
+        let v: Vec<f64> = new Array(heads * hd).fill(0.0); let rel: Vec<f64> = new Array(heads * l.rel).fill(0.0);
+        for (const i of range(0, heads * hd)) { v[i] = f64(q[r * qw + i]) * f64(m.small[p.qs][i]); }
+        for (const i of range(0, heads * l.rel)) {
+            rel[i] = f64(q[r * qw + 2 * heads * hd + i]) * f64(m.small[p.rs][i]);
+        }
+        for (const hh of range(0, heads)) {
+            clip(v, hh * hd, hd, l.qClip); clip(rel, hh * l.rel, l.rel, l.relClip);
+            for (const i of range(0, hd)) { queries[(r * heads + hh) * hd + i] = v[hh * hd + i] * tau(r); }
+            const sa = (r * heads + hh) * (l.rel + 1);
+            for (const i of range(0, l.rel)) { bias.states[sa + i] = rel[hh * l.rel + i] * tau(r); }
+            bias.states[sa + l.rel] = q[r * qw + 2 * heads * hd + heads * l.rel + hh];
+        }
+        // Keys clipped, values over their RMS, each head rounded to the pool's format, at the row's position.
+        let kvRow: Vec<f64> = new Array(2 * kvw).fill(0.0);
+        for (const i of range(0, kvw)) { kvRow[i] = kv[0][r * kvw + i]; kvRow[kvw + i] = kv[1][r * kvw + i]; }
+        for (const hh of range(0, a.kv)) {
+            clip(kvRow, hh * hd, hd, l.qClip); headNorm(kvRow, kvw + hh * hd, hd, [], a.eps);
+        }
+        kvRows.push(kvRow);
+    }
+    // A looped layer's rows store themselves (prepareKernel's loop: kvStore2Direct).
+    keepKv(e, rows, layer, a, kvRows, 0, false);
+    let o = cpuAttend(e, rows, layer, a, queries, bias);
+    for (const r of range(0, n)) {
+        for (const i of range(0, heads * hd)) {
+            o[r * heads * hd + i] = f64(o[r * heads * hd + i]) * Math.sigmoid(f64(q[r * qw + heads * hd + i]));
+        }
+    }
+    return cpuLinear(m, layer.o, cpuTurned(a, o.map(v => f64(v))), n, [], e.lora);
+}
+/** loopConvOf over rows of f32 (the attention's and the MLP's outputs: static taps). */
+function loopConv(
+    e: mut Engine, rows: Rows, layer: Layer, c0: i64, width: i64, x: Vec<f32>, w: i64, dyn: Vec<f64>
+): Vec<f32> {
+    const out = loopConvOf(e, rows, layer, c0, width, x.map(v => f64(v)), w, dyn);
+    return out.map<f32>((v): f32 => v);
+}
+/** A looped layer's causal convolution of channels [c0, c0 + width) of its state (Arch.convDim: keys, values, the
+ * attention's output, the MLP's output) over the rows of x (rows of width): each output (x + the taps' sum) over
+ * sqrt(taps + 1), the taps the layer's small part w ([width, taps], the oldest first); with `dyn` (a full attention
+ * layer's keys and values: per row a head's taps by lag, the newest first) the taps are w plus those, over
+ * sqrt(2 taps + 1). A slot's real rows move its state on; its drafts' inputs wait in its replay (cpuReplay). */
+function loopConvOf(
+    e: mut Engine, rows: Rows, layer: Layer, c0: i64, width: i64, x: Vec<f64>, w: i64, dyn: Vec<f64>
+): Vec<f64> {
+    const a = e.model.arch; const taps = a.conv; const cd = a.convDim(); const layers = stateLayers(a);
+    const cw = e.model.small[w]; const heads = a.kv; const per = width / heads;
+    const scale = 1.0 / sqrt(f64(dyn.length > 0 ? 2 * taps + 1 : taps + 1));
+    let out: Vec<f64> = new Array(x.length).fill(0.0);
+    for (const sg of range(0, rows.segments.length / 3)) {
+        const slot = rows.segments[3 * sg];
+        const first = rows.segments[3 * sg + 1];
+        const count = rows.segments[3 * sg + 2];
+        const drafts = rows.drafts[sg]; const real = count - drafts; const index = slot * layers + layer.at;
+        if (c0 === 0) { e.host.replay[index] = new Array(drafts * cd).fill(0.0); }
+        let conv = e.host.convs[index]; e.host.convs[index] = [];
+        for (const t of range(0, count)) {
+            const row = first + t;
+            if (t === real) { e.host.convs[index] = conv; }
+            for (const ch of range(0, width)) {
+                const c = c0 + ch; let sum = 0.0;
+                for (const j of range(0, taps)) {
+                    let tap = f64(cw[ch * taps + j]);
+                    if (dyn.length > 0) { tap += dyn[row * heads * taps + (ch / per) * taps + (taps - 1 - j)]; }
+                    sum += tap * (j === taps - 1 ? x[row * width + ch] : f64(conv[j * cd + c]));
+                }
+                out[row * width + ch] = (sum + x[row * width + ch]) * scale;
+            }
+            for (const ch of range(0, width)) {
+                const c = c0 + ch;
+                for (const j of range(0, taps - 2)) { conv[j * cd + c] = conv[(j + 1) * cd + c]; }
+                conv[(taps - 2) * cd + c] = x[row * width + ch];
+                if (t >= real) { e.host.replay[index][(t - real) * cd + c] = x[row * width + ch]; }
+            }
+        }
+        if (real === count) { e.host.convs[index] = conv; }
+    }
+    return out;
+}
+/** Runs one offloaded CPU expert (`ex`) on `cnt` input rows `subX`, supporting standard, looped, and clamped SwiGLU. */
+function runOneCpuHybridExpert(a: Arch, up: Linear, down: Linear, ex: i64, subX: Vec<f32>, cnt: i64): Vec<f32> {
+    const d = a.dim; const gBlocks = 2 * a.ffn / 16; const dBlocks = d / 16;
+    const customSwiglu = a.swigluLimit > 0.0 || a.swigluInterleaved || a.swigluAlpha !== 1.0 || a.swigluUpBias !== 0.0;
+    const gu = cpuLinearPiece(up, subX, cnt, indices(gBlocks).map(b => ex * gBlocks + b));
+    let act: Vec<f64> = new Array(cnt * a.ffn).fill(0.0);
+    for (const k of range(0, cnt)) {
+        for (const i of range(0, a.ffn)) {
+            const l = a.loop; const row = k * 2 * a.ffn;
+            if (l !== undefined) {
+                const g = f64(gu[row + 2 * i]); const u = f64(gu[row + 2 * i + 1]);
+                act[k * a.ffn + i] = l.gateCap * Math.tanh(g / l.gateCap) * Math.sigmoid(g) * l.upCap
+                    * Math.tanh(u / l.upCap);
+                continue;
+            }
+            if (customSwiglu) {
+                let g = f64(gu[a.swigluInterleaved ? row + 2 * i : row + i]);
+                let u = f64(gu[a.swigluInterleaved ? row + 2 * i + 1 : row + a.ffn + i]);
+                if (a.swigluLimit > 0.0) {
+                    g = Math.min(g, a.swigluLimit);
+                    u = Math.max(-a.swigluLimit, Math.min(u, a.swigluLimit));
+                }
+                act[k * a.ffn + i] = g * Math.sigmoid(a.swigluAlpha * g) * (u + a.swigluUpBias);
+                continue;
+            }
+            const g = f64(gu[row + i]);
+            const actv = a.act === GELU_ERF ? 0.5 * g * (1.0 + Math.erf(g / sqrt(2.0)))
+                : a.act === GELU ? Math.gelu(g) : Math.silu(g);
+            act[k * a.ffn + i] = actv * f64(gu[row + a.ffn + i]);
+        }
+    }
+    return cpuLinearPiece(down, cpuTurned(a, act), cnt, indices(dBlocks).map(b => ex * dBlocks + b));
+}
+/** Executes a subset of MoE experts on host CPU threads (parallel across experts) for hybrid GPU+CPU execution:
+ * `xs` holds `[total * dim]` gathered normed inputs ordered by `order` (`starts[i]`, `counts[i]`). */
+export function cpuHybridExperts(
+    a: Arch, up: Linear, down: Linear, xs: Vec<f32>, order: Vec<i64>, starts: Vec<i64>, counts: Vec<i64>
+): Vec<f32> {
+    const d = a.dim;
+    let total: i64 = 0;
+    for (const c of counts) { total += c; }
+    let out: Vec<f32> = new Array(total * d).fill(0.0);
+    if (order.length <= 1) {
+        if (order.length === 1 && counts[0] > 0) {
+            const dn = runOneCpuHybridExpert(a, up, down, order[0], xs.slice(starts[0] * d, (starts[0] + counts[0]) * d), counts[0]);
+            for (const k of range(0, counts[0] * d)) { out[starts[0] * d + k] = dn[k]; }
+        }
+        return out;
+    }
+    let workers: Vec<{ st: i64; cnt: i64; th: Task.Thread<Vec<f32>>; }> = [];
+    for (const idx of range(0, order.length)) {
+        const ex = order[idx]; const st = starts[idx]; const cnt = counts[idx];
+        if (cnt <= 0) { continue; }
+        const subX = xs.slice(st * d, (st + cnt) * d);
+        workers.push({ st, cnt, th: Task.thread((): Vec<f32> => runOneCpuHybridExpert(a, up, down, ex, subX, cnt)) });
+    }
+    for (const w of workers) {
+        const dn = w.th.join();
+        for (const k of range(0, w.cnt * d)) { out[w.st * d + k] = dn[k]; }
+    }
+    return out;
+}
+function cpuExpertLinear(e: Engine, at: i64, ex: i64, blocks: i64, x: Vec<f32>, who: Vec<i64>): Vec<f32> throws string {
+    const w = e.model.linears[at];
+    const piece = w.records === undefined ? undefined : w.materialize(ex);
+    return cpuLinear(e.model, at, x, who.length, indices(blocks).map(b => ex * blocks + b), e.lora, 0, who, piece);
+}
+
+/** A layer's experts on the rows `turned` (normed or mixed, as its linears read them): each row's picks (routed) of
+ * the experts stacked in Layer.up and Layer.down, each pick's gate and up rows through the activation, then its down
+ * rows, weighted. A looped model's gate and up rows are interleaved, through softcap(g, gateCap) sigmoid(g)
+ * softcap(u, upCap); Qwen4's are the gate rows then the up rows, through silu(g) u, and its shared expert is the last of
+ * the stack. The rows of each expert run together (cpuLinear of its blocks). */
+function cpuExperts(e: Engine, layer: Layer, turned: Vec<f32>): Vec<f32> throws string {
+    const m = e.model; const a = m.arch; const d = a.dim; const n = turned.length / d; const each = expertEntries(a);
+    const picked = routed(m, layer, cpuLinear(m, layer.router, turned, n), n, m.linearWidth(layer.router));
+    const bottleneck = a.moeHidden > 0 && layer.moePre >= 0;
+    const eDim = bottleneck ? a.moeHidden : d;
+    let exIn = turned;
+    if (bottleneck) {
+        const pre = cpuLinear(m, layer.moePre, turned, n);
+        exIn = cpuNorm(pre, indices(n), eDim, m.small[layer.moePreN], a.eps, !a.plain);
+    }
+    let out: Vec<f32> = new Array(n * eDim).fill(0.0);
+    const gBlocks = 2 * a.ffn / 16; const dBlocks = eDim / 16;
+    const customSwiglu = a.swigluLimit > 0.0 || a.swigluInterleaved || a.swigluAlpha !== 1.0 || a.swigluUpBias !== 0.0;
+    const pEps = a.postNormEps > 0.0 ? a.postNormEps : a.eps;
+    for (const ex of range(0, a.experts + each - a.topK)) {
+        let who: Vec<i64> = []; let share: Vec<f64> = [];
+        for (const i of range(0, picked.picks.length)) {
+            if (picked.picks[i] === ex) { who.push(i / each); share.push(picked.weights[i]); }
+        }
+        if (who.length === 0) { continue; }
+        let xs: Vec<f32> = []; for (const r of who) { for (const i of range(0, eDim)) { xs.push(exIn[r * eDim + i]); } }
+        let gu = cpuExpertLinear(e, layer.up, ex, gBlocks, xs, who);
+        if (layer.guBias >= 0) {
+            const gb = m.small[layer.guBias];
+            for (const k of range(0, who.length)) {
+                for (const i of range(0, 2 * a.ffn)) { gu[k * 2 * a.ffn + i] = f64(gu[k * 2 * a.ffn + i]) + f64(gb[ex * 2 * a.ffn + i]); }
+            }
+        }
+        let act: Vec<f64> = new Array(who.length * a.ffn).fill(0.0);
+        for (const k of range(0, who.length)) {
+            for (const i of range(0, a.ffn)) {
+                const l = a.loop; const row = k * 2 * a.ffn;
+                if (l !== undefined) {
+                    const g = f64(gu[row + 2 * i]); const u = f64(gu[row + 2 * i + 1]);
+                    act[k * a.ffn + i] = l.gateCap * Math.tanh(g / l.gateCap) * Math.sigmoid(g) * l.upCap
+                        * Math.tanh(u / l.upCap);
+                    continue;
+                }
+                if (customSwiglu) {
+                    let g = f64(gu[a.swigluInterleaved ? row + 2 * i : row + i]);
+                    let u = f64(gu[a.swigluInterleaved ? row + 2 * i + 1 : row + a.ffn + i]);
+                    if (a.swigluLimit > 0.0) {
+                        g = Math.min(g, a.swigluLimit);
+                        u = Math.max(-a.swigluLimit, Math.min(u, a.swigluLimit));
+                    }
+                    act[k * a.ffn + i] = g * Math.sigmoid(a.swigluAlpha * g) * (u + a.swigluUpBias);
+                    continue;
+                }
+                const g = f64(gu[row + i]);
+                const actv = a.act === GELU_ERF ? 0.5 * g * (1.0 + Math.erf(g / sqrt(2.0)))
+                    : a.act === GELU ? Math.gelu(g) : Math.silu(g);
+                act[k * a.ffn + i] = actv * f64(gu[row + a.ffn + i]);
+            }
+        }
+        let down = cpuExpertLinear(e, layer.down, ex, dBlocks, cpuTurned(a, act), who);
+        if (layer.downBias >= 0) {
+            const db = m.small[layer.downBias];
+            for (const k of range(0, who.length)) {
+                for (const i of range(0, eDim)) { down[k * eDim + i] = f64(down[k * eDim + i]) + f64(db[ex * eDim + i]); }
+            }
+        }
+        if (layer.moePostN >= 0) {
+            const nw = m.small[layer.moePostN];
+            for (const k of range(0, who.length)) {
+                let ss = 0.0;
+                for (const i of range(0, eDim)) {
+                    const v = f64(down[k * eDim + i]) * f64(nw[i]);
+                    down[k * eDim + i] = v; ss += v * v;
+                }
+                const sc = 1.0 / sqrt(ss / f64(eDim) + pEps);
+                for (const i of range(0, eDim)) { down[k * eDim + i] = f64(down[k * eDim + i]) * sc; }
+            }
+        }
+        for (const k of range(0, who.length)) {
+            for (const i of range(0, eDim)) {
+                out[who[k] * eDim + i] = f64(out[who[k] * eDim + i]) + share[k] * f64(down[k * eDim + i]);
+            }
+        }
+    }
+    if (bottleneck && layer.moePost >= 0) {
+        if (!a.plain) { rotateBlocks(out, 0, out.length, signs()); }
+        return cpuLinear(m, layer.moePost, out, n);
+    }
+    return out;
+}
+/** Expert picks of n rows (expertEntries a row, flattened), each with its weight. */
+export type Picks = { picks: Vec<i64>; weights: Vec<f64>; };
+/** The entries a row takes among a model's experts: its topK, plus its shared expert when present. */
+export function expertEntries(a: Arch): i64 { return a.topK + (a.sharedExperts > 0 ? 1 : 0); }
+/** The picks of n rows of router logits (rows of rn): a looped model's (Arch.loop) topK by sigmoid score plus the
+ * router's bias (Layer.loop rb), each weight its score over the picks' sum times the route scale; general MoE's topK
+ * by logit with softmax weights (renormalized when Arch.normTopK), plus its shared expert (index experts) when
+ * Arch.sharedExperts > 0 (sigmoid-gated when rn > experts, else weight 1.0). */
+export function routed(m: Model, layer: Layer, logits: Vec<f32>, n: i64, rn: i64): Picks {
+    const a = m.arch; const ex = a.experts; let out: Picks = { picks: [], weights: [] };
+    const loopBias = a.loop !== undefined;
+    const rFunc = loopBias ? ROUTER_SIGMOID : a.routerFunc;
+    const hasBias = loopBias || (a.routerCorrectionBias && layer.rb >= 0);
+    const bias = loopBias ? m.small[layer.loop!.rb] : (hasBias ? m.small[layer.rb] : []);
+    const scale = loopBias ? a.loop!.routeScale : a.routeScale;
+    const outMult = a.routerOutMult;
+    for (const r of range(0, n)) {
+        const base = r * rn;
+        if (rFunc === ROUTER_SIGMOID || rFunc === ROUTER_SQRTSOFTPLUS) {
+            let scores: Vec<f64> = [];
+            for (const j of range(0, ex)) {
+                const z = f64(logits[base + j]) * outMult;
+                scores.push(rFunc === ROUTER_SQRTSOFTPLUS ? sqrt(Math.softplus(z)) : Math.sigmoid(z));
+            }
+            let order = indices(ex);
+            order.sort((i, j) => {
+                const si = scores[i] + (hasBias ? f64(bias[i]) : 0.0);
+                const sj = scores[j] + (hasBias ? f64(bias[j]) : 0.0);
+                return si > sj || (si === sj && i < j);
+            });
+            const top = order.slice(0, a.topK);
+            let total = 0.0;
+            if (a.normTopK && a.topK > 1) { for (const j of top) { total += scores[j]; } }
+            for (const j of top) {
+                out.picks.push(j);
+                const w = a.normTopK && a.topK > 1 ? scores[j] / (total + 1.0e-20) : scores[j];
+                out.weights.push(w * scale);
+            }
+            if (a.sharedExperts > 0) {
+                out.picks.push(ex);
+                out.weights.push(a.sharedGated() ? Math.sigmoid(f64(logits[base + ex])) : 1.0);
+            }
+            continue;
+        }
+        let order = indices(ex);
+        order.sort((i, j) => {
+            const si = f64(logits[base + i]) * outMult + (hasBias ? f64(bias[i]) : 0.0);
+            const sj = f64(logits[base + j]) * outMult + (hasBias ? f64(bias[j]) : 0.0);
+            return si > sj || (si === sj && i < j);
+        });
+        const chosen = order.slice(0, a.topK);
+        const top = f64(logits[base + chosen[0]]) * outMult; let sum = 0.0;
+        if (a.normTopK || rFunc === ROUTER_TOPK_SOFTMAX) {
+            for (const x of chosen) { sum += Math.exp(f64(logits[base + x]) * outMult - top); }
+        } else {
+            for (const x of range(0, ex)) { sum += Math.exp(f64(logits[base + x]) * outMult - top); }
+        }
+        for (const x of chosen) {
+            out.picks.push(x);
+            out.weights.push(Math.exp(f64(logits[base + x]) * outMult - top) / sum * scale);
+        }
+        if (a.sharedExperts > 0) {
+            out.picks.push(ex);
+            out.weights.push(a.sharedGated() ? Math.sigmoid(f64(logits[base + ex])) : 1.0);
+        }
+    }
+    return out;
+}
+/** The rotary tables of the rows, GLOBAL then LOCAL (ropeTable). */
+function ropeTables(a: Arch, positions: Vec<i64>, grid: Vec<i64>, long: Vec<bool>): Vec<Vec<f32>> {
+    return [ropeTable(a, positions, grid, GLOBAL, long), ropeTable(a, positions, grid, LOCAL)];
+}
+/** Small part i of the model, empty where i is -1 (cpuNorm: no norm). */
+function smallOr(m: Model, i: i64): Vec<f32> { return i >= 0 ? m.small[i] : []; }
+/** Applies Muse-Spark ResidualGate (`x = alpha * x + beta * delta`) or plain residual addition in place on CPU. */
+function applyResidual(a: Arch, x: mut Vec<f32>, delta: Vec<f32>, gate: Option<Vec<f32>>, n: i64): void {
+    if (gate === undefined) {
+        for (const i of range(0, n * a.dim)) { x[i] = f64(x[i]) + f64(delta[i]); }
+        return;
+    }
+    const g = gate!;
+    for (const r of range(0, n)) {
+        for (const c of range(0, a.dim)) {
+            const w = f64(g[c]) / a.residualGateTemp;
+            const beta = Math.sigmoid(w);
+            const alpha = sqrt(Math.max(Math.sigmoid(-w) * (1.0 + beta), a.residualGateEps));
+            x[r * a.dim + c] = alpha * f64(x[r * a.dim + c]) + beta * f64(delta[r * a.dim + c]);
+        }
+    }
+}
+/** One layer over the rows of x, the residual stream: dispatched by `e.plan.layers[index]` (MLA / attention / recurrent
+ * mixing, then MoE / double-wide / dense MLP), adding each block's output (normed when n3/n4 are present). */
+function cpuLayer(
+    e: mut Engine, rows: Rows, layer: Layer, x0: Vec<f32>, ropes: Vec<Vec<f32>>, every: Vec<i64>,
+    inputs: Vec<f32> = [], index: i64 = 0
+): Vec<f32> throws string {
+    const m = e.model; const a = m.arch; const n = rows.tokens.length;
+    const lp = index < e.plan.layers.length ? e.plan.layers[index] : undefined;
+    const pEps = a.postNormEps > 0.0 ? a.postNormEps : a.eps;
+    let x = x0;
+    const y = cpuNorm(x, every, a.dim, smallOr(m, layer.n1), a.eps, !a.plain);
+    const isCsa2 = lp !== undefined ? lp.attn === "csa2" : a.oLoraRank > 0;
+    const isMla = lp !== undefined ? lp.attn === "mla" : (!isCsa2 && a.kvLoraRank > 0);
+    let delta = isCsa2
+        ? cpuCsa2Attention(e, rows, layer, y, ropes)
+        : isMla ? cpuMlaAttention(e, rows, layer, y, ropes)
+        : layer.kind === ATTENTION ? cpuAttention(e, rows, layer, y, ropes) : cpuRecurrent(e, rows, layer, y);
+    if (a.postAttnNoWeight) {
+        const ones: Vec<f32> = new Array(a.dim).fill(1.0);
+        delta = cpuNorm(delta, every, a.dim, ones, pEps, false);
+    } else if (layer.n3 >= 0) {
+        delta = cpuNorm(delta, every, a.dim, m.small[layer.n3], pEps, false);
+    }
+    applyResidual(a, x, delta, a.residualGate && layer.rgA >= 0 ? m.small[layer.rgA] : undefined, n);
+    const ffnIn = cpuNorm(x, every, a.dim, smallOr(m, layer.n2), a.eps, !a.plain);
+    const isMoe = lp !== undefined ? lp.ffn === "moe" : (a.isMoeLayer(index) && layer.router >= 0);
+    let down: Vec<f32> = [];
+    if (isMoe && layer.router >= 0) {
+        down = cpuExperts(e, layer, ffnIn);
+    } else {
+        const up = cpuLinear(m, layer.up, ffnIn, n, [], e.lora);
+        const nUp = m.linearWidth(layer.up);
+        const ffnW = lp !== undefined ? lp.ffnWidth : a.layerFfn(index);
+        down = cpuLinear(m, layer.down, cpuGated(up, n, ffnW, nUp, a.act, !a.plain), n, [], e.lora);
+    }
+    if (layer.n4 >= 0) {
+        if (a.inputScaledPostFfnNorm) {
+            const w4 = m.small[layer.n4];
+            for (const r of range(0, n)) {
+                let ss = 0.0;
+                for (const c of range(0, a.dim)) {
+                    const v = f64(down[r * a.dim + c]) * f64(w4[c]);
+                    down[r * a.dim + c] = v; ss += v * v;
+                }
+                const sc = 1.0 / sqrt(ss / f64(a.dim) + pEps);
+                for (const c of range(0, a.dim)) { down[r * a.dim + c] = f64(down[r * a.dim + c]) * sc; }
+            }
+        } else {
+            down = cpuNorm(down, every, a.dim, m.small[layer.n4], pEps, false);
+        }
+    }
+    applyResidual(a, x, down, a.residualGate && layer.rgF >= 0 ? m.small[layer.rgF] : undefined, n);
+    if (layer.layerInput.length > 0) {
+        const gate = cpuLinear(m, layer.layerInput[0], cpuTurned(a, x.map(v => f64(v))), n);
+        let joined: Vec<f32> = [];
+        for (const r of range(0, n)) {
+            for (const i of range(0, a.layerInput)) { joined.push(gate[r * a.layerInput + i]); }
+            for (const i of range(0, a.layerInput)) { joined.push(inputs[(r * a.layers + index) * a.layerInput + i]); }
+        }
+        const signal = cpuLinear(
+            m, layer.layerInput[1], cpuGated(joined, n, a.layerInput, 2 * a.layerInput, a.act, !a.plain), n
+        );
+        const injected = cpuNorm(signal, every, a.dim, m.small[layer.layerInput[2]], a.eps, false);
+        for (const i of range(0, x.length)) { x[i] = f64(x[i]) + f64(injected[i]); }
+    }
+    // Gemma 4: the whole residual stream is times the layer's scalar.
+    if (layer.scalar >= 0) {
+        const s = f64(m.small[layer.scalar][0]);
+        for (const i of range(0, n * a.dim)) { x[i] = f64(x[i]) * s; }
+    }
+    return x;
+}
+/** act(a) b of the two halves of each row of up (rows of `width`, halves of ffn; act as ai/llm/shape names it), or
+ * act(a) alone where width is ffn, each block of 128 rotated when `rotated`: blocks on the cores (a decode step's 2 x 17408 of them took 20 ms on one). */
+function cpuGated(up: Vec<f32>, n: i64, ffn: i64, width: i64, act: i64, rotated: bool): Vec<f32> {
+    const total = n * ffn;
+    const chunk = GROUP * Task.share(total / GROUP);
+    return Task.fill(total, chunk, (start: i64): Vec<f32> => {
+        const d = rotated ? signs() : []; const size = Math.minI64(chunk, total - start);
+        let out: Vec<f32> = new Array(size).fill(0.0);
+        for (let b: i64 = 0; b < size; b += GROUP) {
+            const r = (start + b) / ffn; const at = (start + b) % ffn;
+            for (const i of range(0, GROUP)) {
+                const g = f64(up[r * width + at + i]);
+                const a = act === GELU_ERF ? 0.5 * g * (1.0 + Math.erf(g / sqrt(2.0))) : act === GELU ? Math.gelu(g) : Math.silu(g);
+                out[b + i] = width === ffn ? a : a * f64(up[r * width + ffn + at + i]);
+            }
+            if (rotated) { rotate(out, b, d); }
+        }
+        return out;
+    });
+}
+/** Logits capped at `cap` by cap tanh(l / cap) (0: as they are). */
+export function capped(logits: Vec<f32>, cap: f64): Vec<f32> {
+    if (cap <= 0.0) { return logits; }
+    let out = logits;
+    for (const i of range(0, out.length)) { out[i] = cap * Math.tanh(f64(out[i]) / cap); }
+    return out;
+}
+/** The logits of the rows `wanted` of x, normed with small[norm] (-1: as they are, a Qwen4 mixer's mix). */
+export function cpuLogits(e: Engine, x: Vec<f32>, wanted: Vec<i64>, norm: i64): Vec<f32> {
+    const m = e.model; const w = m.linears[m.head];
+    const hrLen = e.lora.hostRows !== undefined ? e.lora.hostRows!.length : 0;
+    const loraOff = hrLen >= wanted.length ? hrLen - wanted.length : 0;
+    return capped(
+        narrowed(
+            cpuLinear(
+                m, m.head, cpuNorm(x, wanted, m.arch.dim, smallOr(m, norm), m.arch.eps, !m.arch.plain), wanted.length,
+                [], e.lora, loraOff
+            ),
+            wanted.length,
+            w.n,
+            m.arch.vocab
+        ),
+        m.arch.logitCap
+    );
+}
+/** drafted on the host: the MTP layer over its rows (the main step's last hidden states in Engine.hidden), and for
+ * the next draft the normed hidden states of the wanted rows. */
+export function cpuDrafted(
+    e: mut Engine, src: Vec<i64>, tokens: Vec<i64>, slots: Vec<i64>, positions: Vec<i64>, wanted: Vec<i64>
+): Vec<i64> throws string {
+    const m = e.model; const t = m.mtp!; const a = m.arch; const n = tokens.length; const every = indices(n);
+    const embeddings = cpuNorm(embedded(e, tokens), every, a.dim, m.small[t.ne], a.eps, !a.plain);
+    const hidden = cpuNorm(e.host.hidden, src, a.dim, m.small[t.nh], a.eps, !a.plain);
+    let y: Vec<f32> = [];
+    for (const r of range(0, n)) {
+        for (const i of range(0, a.dim)) { y.push(embeddings[r * a.dim + i]); }
+        for (const i of range(0, a.dim)) { y.push(hidden[r * a.dim + i]); }
+    }
+    const rows: Rows = {
+        tokens: tokens,
+        slots: slots,
+        positions: positions,
+        ropes: positions,
+        grid: [],
+        own: 1,
+        wanted: wanted,
+        segments: [],
+        drafts: [],
+        starts: []
+    };
+    const flags = e.long; const turns = ropeTables(a, positions, [], slots.map(s => flags[s]));
+    const x = cpuLayer(e, rows, t.layer, cpuLinear(m, t.fc, y, n), turns, every);
+    if (wanted.length === 0) { return []; }
+    if (e.draft.depth > 1) { e.host.hidden = cpuNorm(x, wanted, a.dim, m.small[t.norm], a.eps, false); }
+    // The head over the blocks of the draft table only (Engine.draftBlocks), as on a GPU: token blocks[i / 16] * 16 + i % 16.
+    const blocks = e.draft.draftBlocks;
+    const hrLen = e.lora.hostRows !== undefined ? e.lora.hostRows!.length : 0;
+    const loraOff = hrLen >= wanted.length ? hrLen - wanted.length : 0;
+    const logits = cpuLinear(
+        m, m.head, cpuNorm(x, wanted, a.dim, m.small[t.norm], a.eps, !a.plain), wanted.length, blocks, e.lora, loraOff
+    );
+    const width = logits.length / wanted.length;
+    let out: Vec<i64> = [];
+    for (const r of range(0, wanted.length)) {
+        let top: i64 = -1; let id: i64 = -1;
+        for (const i of range(0, width)) {
+            const token = blocks.length > 0 ? blocks[i / 16] * 16 + i % 16 : i;
+            if (token < a.vocab && (top < 0 || logits[r * width + i] > logits[r * width + top])) {
+                top = i;
+                id = token;
+            }
+        }
+        out.push(id);
+    }
+    return out;
+}

@@ -1,0 +1,1545 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A statement run under the actor's resource accounting: its stored query graph (StoredQuery), its result leases
+// (StoredStatement, StoredRead) and the backing that charges its work (StatementBacking). session.vok runs it.
+import {Value, Type, Schema, valueWireSize, compareValues} from "@vok/model/value";
+import {Column, emptyColumn} from "@vok/model/core/column";
+import {minI64, I64_MAX} from "vok/math";
+import {
+    Engine,
+    Tx,
+    emptyTx,
+    indexKeyCredit,
+    StorageContext,
+    StoredTxScan,
+    StoredTxIndexScan,
+    GrantHold,
+    releaseGrants,
+    ownTouched
+} from "../../core/engine.vok";
+import {DbError, dbError, ErrorKind, withCleanup, ioError} from "@vok/model/error";
+import {Table, ColumnEq} from "../../core/table.vok";
+import {kept, asInt} from "@vok/model/sql/types/types";
+import {
+    X,
+    OUTER,
+    INSUB,
+    EXISTS,
+    QUANTIFIED,
+    AGGREF,
+    WINREF,
+    Ctx,
+    node,
+    CONST,
+    residentRowExpression,
+    statementValue,
+    StatementContext,
+    issueStatementContext,
+    preparedRowContext
+} from "./vm.vok";
+import {Batch, cell, FinitePoll, Rows} from "@vok/model/sql/batch";
+import {Scalar} from "@vok/model/sql/types/scalar";
+import {
+    Rel,
+    Out,
+    rel,
+    out,
+    labelOf,
+    SCAN,
+    LOOKUP,
+    RANGE,
+    CHANGES,
+    PROJECT,
+    FILTER,
+    LIMIT,
+    VALUES,
+    WORK,
+    WORK_SUB,
+    PRIMARY_INDEX,
+    PRIMARY_PREFIX,
+    SubPlan,
+    types,
+    physicalShapeSize,
+    PLAN_BYTE_LIMIT,
+    PLAN_NODE_LIMIT,
+    SORT,
+    AGG,
+    JOIN,
+    WINDOW,
+    SERIES,
+    FILES,
+    RECURSE,
+    INNER,
+    FULL,
+    filter,
+    RoutineCall
+} from "./plan.vok";
+import {SeqRef} from "@vok/model/sql/catalog/sequence";
+import {sortWindow} from "./exec.vok";
+import {
+    FiniteInput,
+    DiskAsofFinite,
+    DiskFinite,
+    DiskPhysicalAdmission,
+    DiskPhysicalLayout,
+    DiskSortInput,
+    DiskWindowFinite,
+    UnionAllInput,
+    closeDiskAsofFiniteContext,
+    closeDiskWindowFiniteContext,
+    diskAsofFromSortContext,
+    diskPhysicalAdmission,
+    diskWindowFromSortContext,
+    minimumDiskPhysicalPageBytes,
+    pollDiskAsofFiniteContext,
+    pollDiskWindowFiniteContext
+} from "./finite.vok";
+import {lookupKeys, coldFits, prefixBounds, keptKeys} from "./scan.vok";
+import {Env, Data, ExecutionTrace, ExecutionBudget, ExecutionBudgetRequest, ExecutionBudgetUse} from "./execenv.vok";
+import * as Memory from "vok/memory";
+import {tableProbe, mirrored} from "./optimize.vok";
+import {
+    ResourcePolicy,
+    ResourceLease,
+    ResourceContext,
+    Resources,
+    PageCache,
+    pageCacheContext,
+    resourceSerial,
+    TempPages,
+    IoReceipts
+} from "@vok/storage/disk";
+import * as Physical from "./exec.vok";
+import {lateWindow, lateSort} from "./sorting.vok";
+import {
+    HashGrouped,
+    TYPED_PASSES,
+    hashJoinRowBytes,
+    hashJoinable,
+    residentGroupState,
+    residentGroupable,
+    residentRowBytes
+} from "./groups.vok";
+import {aggregateNeed, joinNeed, markColumns} from "./pipeline.vok";
+import {} from "./storedbuild.vok";
+import {} from "./storedprobe.vok";
+import {} from "./storedjoin.vok";
+import {} from "./storedstep.vok";
+import {} from "./storedbacking.vok";
+export const STORED_INPUT: i64 = 0;
+export const STORED_SORT: i64 = 1;
+export const STORED_WINDOW: i64 = 6;
+export const STORED_RUNNING: i64 = 7;
+export const STORED_APPEND: i64 = 10;
+export const STORED_ASOF: i64 = 11;
+export const STORED_PROBE: i64 = 13; // An equality JOIN that probes a table by its primary key or an index once per row of the other side.
+export const STORED_HASH: i64 = 14; // A GROUP BY whose estimated groups fit the state: the resident hash aggregate over the input batches (exec.vok HashGrouped).
+/** keyPrefix of a STORED_HASH that runs its plan whole on the resident executor in parallel (residentBytes): it has no child. */
+export const STORED_RESIDENT: i64 = -4;
+/** hashPlanned of a HASHED build: no estimate refuses a resident plan (StoredQuery.hashFits). */
+export const OPTIMISTIC_HASH: i64 = 1152921504606846976;
+/** How a stored query plans (storedData): every plan on the resident executor whatever its estimate, or only those whose
+ * estimates fit, with every hash node's input in pages by pass (Spill). */
+export const PLAN_HASHED: i64 = 0;
+export const PLAN_ESTIMATED: i64 = 1;
+/** The least bytes a stored scan's block takes when memory is short (StoredQuery.stepPhysical). */
+export const SCAN_BLOCK_FLOOR: i64 = 1048576;
+/** The least bytes a stored index read takes when memory is short: it reads one row, not a block, so only the row bounds
+ * it. At the scan floor a lookup under three hash grants failed for memory the statement still had (pgml.predict). */
+export const INDEX_ROW_FLOOR: i64 = 4096;
+/** What an index cursor holds: its metadata and the entries a poll holds (Table.indexRunContext). */
+export function indexCursorBytes(budget: ExecutionBudget): i64 {
+    return budget.stateBytes / 4 + 256 + 4 * indexKeyCredit(budget.stateBytes);
+}
+/** The bytes an index read takes for its one row: half of the family beside the cursor, the other half holds the row's
+ * batch (activateInput). At a scan's eighth a model row of 1 MB never fit in an 8 MB family (pgml.predict). */
+export function indexRowBytes(budget: ExecutionBudget): i64 { return (budget.stateBytes - indexCursorBytes(budget)) / 2; }
+/** What the statement and the actor hold, for a memory error (a block of BLOCK bytes did not fit). */
+export function StoredQuery.heldText(self: StoredQuery, block: i64): string {
+    const scope = Memory.load(self.issuer.scope);
+    const actor = scope.usage();
+    let text = ` (a block of ${block} bytes; the actor holds ${actor.memory} of ${actor.memoryLimit} bytes`;
+    try {
+        const fence = scope.fenceUsage(self.issuer.fence);
+        text += `, the statement ${fence.memory} of ${fence.memoryLimit}`;
+    } catch { /* no fence usage: the text goes without it */ }
+    let grants: i64 = 0;
+    for (const node of self.nodes) { if (node.grant !== undefined) { grants += 1; } }
+    return `${text}, ${grants} hash grants)`;
+}
+export const STORED_APPLY: i64 = 16; // A correlated subquery: its subquery's nodes run for each distinct outer row (StoredQuery.applyStep).
+export const STORED_PARTITION: i64 = 17; // A window over its sorted input, one partition at a time (StoredQuery.partitionStep).
+export const STORED_RECURSE: i64 = 18; // A recursive query: each turn's nodes run over the last turn's rows (StoredQuery.recurseStep).
+export const STORED_HASHJOIN: i64 = 15; // An equality JOIN whose build side (kids[1]) fits the state: the resident hash join over both sides' batches (exec.vok HashJoined).
+// The deepest graph a plan builds (StoredQuery.addNeeding recurses once a level), and the depth of a plan it encodes.
+export const STORED_GRAPH_DEPTH: i64 = 64;
+export const STORED_SORT_PAGE_ROWS: i64 = 1024;
+export const STORED_SORT_PAGE_BYTES: i64 = 65536;
+export const STORED_NODE_BYTES: i64 = 4096;
+const STORED_INPUT_BYTES: i64 = 32768; // Eight minimum 4 KiB projected acquisition windows.
+const STORED_INPUT_SHARE: i64 = 67108864; // The most state a stored input asks for: blocks of up to 8 MiB.
+const STORED_SCAN_BLOCK_ROWS: i64 = 1024; // Rows a stored scan takes per poll, within an eighth of its state bytes at 256 bytes a row.
+/** The bytes of rows a file input decodes a wave (FileWaves): a quarter of its state, at most 16 MiB, as a scan reads blocks
+ * of at most 8 MiB. */
+export function fileWave(budget: ExecutionBudget): i64 { return minI64(budget.stateBytes / 4, STORED_INPUT_SHARE / 4); }
+export const STORED_CALL_ENTRY_BYTES: i64 = 512;
+export const STORED_ACQUISITION_PROFILE: i64 = -2;
+/** What a node of a StoredQuery holds while it runs: each list holds at most one of its kind. */
+type NodeState = {
+    inputs: Vec<FiniteInput>;
+    fresh: Vec<FiniteInput>;
+    scans: Vec<StoredTxScan>;
+    indexed: Vec<StoredTxIndexScan>;
+    points: Vec<Vec<Value>>;
+    walks: Vec<PrefixWalk>;
+    files: Vec<Physical.FileWaves>;
+    builders: Vec<DiskSortInput>;
+    sorts: Vec<DiskFinite>;
+    sorted: Vec<SortedCursor>;
+    appended: Vec<UnionAllInput>;
+    probed: Vec<Vec<Value>>;
+    hashed: Vec<HashGrouped>;
+    hashJoins: Vec<Physical.HashJoined>;
+    spills: Vec<Spill>;
+    needs: Vec<bool>;
+    hashedOut: Vec<Batch>;
+    hashedAt: i64;
+    /** An APPLY's subquery values by outer row (StoredQuery.applied). */
+    applied: Vec<Map<bytes, Value>>;
+    /** A window's rows of its current partition (StoredQuery.partitionStep), their partition key and charged bytes. */
+    held: Vec<Batch>;
+    heldKey: Vec<Value>;
+    heldBytes: i64;
+    /** A UNION recursion's rows so far (StoredQuery.recurseStep), and the turns it ran. */
+    seen: Vec<Map<bytes, bool>>;
+    turns: i64;
+    /** The node's input gave all its rows, or its recursion ended. */
+    ended: bool;
+};
+/** `hashBytes`: a hash node's planned table bytes a pass, which its phase admits; `passes`: the passes it plans
+ * (hashPasses), each holding the groups or build rows whose keys hash to it; `spilled`: its inputs go to pages by pass
+ * (Spill), as they do in passes and in a statement run again past its estimates. */
+type StoredNode = {
+    kind: i64;
+    plan: Rel;
+    kids: Vec<i64>;
+    asof: bool;
+    keyPrefix: i64;
+    closed: bool;
+    workRows: i64;
+    budget: ExecutionBudget;
+    grant: Option<ResourceLease>;
+    io: IoReceipts;
+    hashBytes: i64;
+    /** A hash node's passes, planned and then as it runs, and the most state bytes it asked for (hashGrant). */
+    passes: i64;
+    peak: i64;
+    spilled: bool;
+};
+/** A hash node's input in temporary pages by pass (Grace partitioning): the input is read once, each row is written once,
+ * and each pass reads only its own pages, where passes over the input read all of it each time (64 passes of a small
+ * state took seconds). A page holds the rows of `part` of TYPED_PASSES parts, which pass `part % passes` reads whole, for
+ * any count of passes (a power of two). Pages cut by the passes planned were read again by each pass the run added: 8
+ * reads of each page at 64 passes. With no keys a page is of 1 part, which every pass reads. `next` is the page a pass
+ * reads next, from `offset` in it (-1: its start); `done`: the input gave all its rows. */
+export type Spill = {
+    arena: TempPages;
+    width: i64;
+    rows: i64;
+    pages: Vec<SpillPage>;
+    // The input batches not yet in pages, their charged bytes, and the batch and row of each pass's rows in them.
+    staged: Vec<Batch>;
+    stagedBytes: i64;
+    batches: Vec<Vec<i64>>;
+    rowsOf: Vec<Vec<i64>>;
+    next: i64;
+    offset: i64;
+    done: bool;
+};
+type SpillPage = {start: i64; end: i64; parts: i64; part: i64;};
+type StoredIssuer = {scope: Ref<Resources>; fence: ResourceLease;};
+/** standing: the owner of a connection's short statements, kept across them; its work is checked, not reserved. */
+export type StoredConstruction = {
+    scope: Ref<Resources>;
+    query: Option<Ref<Option<StoredQuery>>>;
+    fence: Option<StoredIssuer>;
+    fenceOwned: bool;
+    pin: Option<Ref<Tx>>;
+    leases: Vec<ResourceLease>;
+    read: Option<Ref<StoredRead>>;
+    workBytes: i64;
+    failed: bool;
+    standing: bool;
+    /** A part of the statement ended with a runtime fault and ran no cleanup (Conn.closeSource of a lost source): the
+     * close of the statement's fence releases what that part left under it. */
+    lost: bool;
+};
+const STORED_CONSTRUCTION_BYTES: i64 = 512; // Owner/ref headers and four lease slots with vector growth; Tx image has its separate grant.
+export type StoredQuery = {
+    cleanupOwner: Ref<StoredConstruction>;
+    issuer: StoredIssuer;
+    fenceOwned: bool;
+    factoryBytes: i64;
+    /** The encoded size of the plan (physicalPlanSize), charged 8 times in the graph's metadata. */
+    planBytes: i64;
+    cache: Option<Ref<PageCache>>;
+    cacheLimit: i64;
+    ctx: Option<StatementContext>;
+    trace: Option<Ref<ExecutionTrace>>;
+    measuredMilliseconds: i64;
+    nodes: Vec<StoredNode>;
+    /** The cursors, inputs and states of each node, by its place in NODES. */
+    state: Vec<NodeState>;
+    /** Last raw change commit, before RLS or projection can remove its rows. */
+    changeSequence: i64;
+    /** The rows a scan takes per poll (STORED_SCAN_BLOCK_ROWS), more for a consumer that takes large batches: a load's 4M rows
+     * in blocks of 1024 made 4,000 trips through the finite pipeline on its one thread, half of its time (Conn.bulkChunks). */
+    scanRows: i64;
+    /** Every hash node's input goes to pages by pass (Spill): a statement run again past its estimates. */
+    spillAll: bool;
+    /** The last turn of each recursion running now, by its WORK slot (StoredQuery.recurseStep). */
+    works: Vec<Data>;
+    hashPlanned: i64;
+    retiredDeliveries: Vec<Ref<StoredDelivery>>;
+    /** Dynamic scan expressions outlive a hash node; their credits end when their graph is removed. */
+    filterGrants: Vec<ResourceLease>;
+    root: i64;
+    txid: i64;
+    snapshot: i64;
+    catalog: i64;
+    lease: Option<ResourceLease>;
+    cleanupLease: Option<ResourceLease>;
+    fenceClosed: bool;
+    budget: ExecutionBudget;
+    columns: Vec<string>;
+    types: Vec<Type>;
+    closed: bool;
+    failed: bool;
+};
+export type StoredDelivery = {issuer: StoredIssuer; batch: Batch; lease: ResourceLease; closed: bool;};
+export type StoredQueryPoll = | {
+    kind: "batch";
+    delivery: StoredDelivery;
+} | {
+    kind: "blocked";
+    rows: i64;
+    bytes: i64;
+} | {
+    kind: "yield";
+} | {
+    kind: "done";
+};
+/** The error of a poll that stayed blocked: a batch of ROWS and BYTES that the credit of ROWCREDIT and BYTECREDIT does not
+ * admit. The numbers name the case: a 41-column INSERT ... SELECT of the giz.ai warehouse failed with no sign of either. */
+export function creditExceeded(rows: i64, bytes: i64, rowCredit: i64, byteCredit: i64): DbError {
+    return dbError(
+        { kind: "limit" },
+        `stored statement output batch exceeds its admitted credit: ${rows} rows, ${bytes} bytes; credit ${rowCredit} rows, ${byteCredit} bytes`
+    );
+}
+export type StatementBacking = | {
+    kind: "stored";
+    actor: StorageContext;
+    policy: ResourcePolicy;
+    budget: ExecutionBudget;
+    grant: Option<ResourceLease>;
+    finite: bool;
+    delivery: Option<Ref<StoredRead>>;
+    construction: Ref<StoredConstruction>;
+};
+export type StoredStatement = {
+    rows: Rows;
+    lease: ResourceLease;
+    retainedWorkBytes: i64;
+    released: bool;
+    closed: bool;
+    read: Option<Ref<StoredRead>>;
+    issuer: Option<StoredIssuer>;
+    cleanupLease: Option<ResourceLease>;
+};
+export function requireStoredClose(acknowledged: bool): bool throws DbError {
+    if (!acknowledged) { throw dbError({ kind: "io" }, "stored owner refused closure"); }
+    return true;
+}
+/** The operator of a node fed by its children's sorts (finite.vok), made at the node's first poll. */
+type SortedCursor =
+    | { kind: "window"; c: DiskWindowFinite; }
+    | { kind: "asof"; c: DiskAsofFinite; }
+export function sortedNode(kind: i64): bool {
+    return kind === STORED_WINDOW || kind === STORED_RUNNING || kind === STORED_ASOF;
+}
+/** The operator of sorted node kind `kind` over the sorts `sources`. */
+export function openSorted(
+    kind: i64, env: Env, r: Rel, sources: mut Vec<DiskFinite>, context: ResourceContext, budget: ExecutionBudget
+): SortedCursor throws DbError {
+    if (kind === STORED_WINDOW || kind === STORED_RUNNING) {
+        return { kind: "window", c: diskWindowFromSortContext(env, r, sources, context, budget) };
+    }
+    if (kind === STORED_ASOF) {
+        return { kind: "asof", c: diskAsofFromSortContext(r, sources, context, budget) };
+    }
+    throw dbError({ kind: "internal" }, "stored graph has an unknown physical strategy");
+}
+export function SortedCursor.ioReceipts(self: SortedCursor): IoReceipts {
+    switch (self.kind) {
+        case "window": { const c = self.c; return c.ioReceipts(); }
+        case "asof": { const c = self.c; return c.ioReceipts(); }
+    }
+}
+export function pollSorted(
+    cursor: mut SortedCursor, context: ResourceContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    match (cursor) {
+        SortedCursor.window(c) => {
+            let m = c;
+            const r = pollDiskWindowFiniteContext(m, context, rowCredit, byteCredit);
+            cursor = SortedCursor.window(m);
+            return r;
+        }
+        SortedCursor.asof(c) => {
+            let m = c;
+            const r = pollDiskAsofFiniteContext(m, context, rowCredit, byteCredit);
+            cursor = SortedCursor.asof(m);
+            return r;
+        }
+    }
+}
+export function closeSorted(cursor: mut SortedCursor, context: ResourceContext): bool throws DbError {
+    match (cursor) {
+        SortedCursor.window(c) => {
+            let m = c;
+            const r = closeDiskWindowFiniteContext(m, context);
+            cursor = SortedCursor.window(m);
+            return r;
+        }
+        SortedCursor.asof(c) => {
+            let m = c;
+            const r = closeDiskAsofFiniteContext(m, context);
+            cursor = SortedCursor.asof(m);
+            return r;
+        }
+    }
+}
+export function finishStoredOwner<T>(owners: mut Vec<T>, closed: bool, failure: mut Option<DbError>): void {
+    if (closed) {
+        owners = [];
+    } else if (failure === undefined) {
+        failure = dbError(ErrorKind.io(), "stored owner refused closure");
+    }
+}
+/** A suspended reader retains the parent's original cut and staged image. Its read scope
+ * cannot publish writes or advance the snapshot; ordinary Engine.abandon owns pin release. */
+export type StoredRead = {
+    query: StoredQuery;
+    tx: Tx;
+    lease: ResourceLease;
+    leaseReleased: bool;
+    fenceOwned: bool;
+    closed: bool;
+};
+export function retainPreparedRead(
+    ready: PreparedExecution,
+    e: mut Engine,
+    parent: Tx,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    owners: mut Vec<Ref<StoredConstruction>>,
+    pending: Option<Ref<StoredConstruction>>
+): StoredRead throws DbError {
+    if (parent.ops.byteLength() > budget.stateBytes / 4) {
+        throw dbError({ kind: "limit" }, "suspended read image exceeds its admitted state credit");
+    }
+    const image = parent.ops.byteLength();
+    if (image > (I64_MAX - 1024) / 2) {
+        throw dbError({ kind: "limit" }, "suspended read image credit overflows");
+    }
+    let chosen = pending;
+    if (chosen === undefined) { chosen = beginStoredPreparation(owners, storage, budget); }
+    const reference = chosen!;
+    let owner = Memory.load(reference);
+    let admitted: Option<ResourceLease> = undefined;
+    try {
+        const imageContext = owner.fence!.context(storage);
+        try { admitted = Option.some(imageContext.reserve(1024 + 2 * image, 0).mapErr(ioError)); } catch (error) {
+            return failedConstruction<StoredRead>(owners, reference, owner, error, storage);
+        }
+        owner.leases.push(admitted!);
+    } finally { Memory.store(reference, owner); }
+    const lease = admitted!;
+    let retained: Option<Tx> = undefined;
+    try { retained = Option.some(e.retainReadWithContext(parent, storage)); } catch (error) {
+        return failedConstruction<StoredRead>(owners, reference, owner, error, storage);
+    }
+    const original = retained!;
+    try { owner.pin = Memory.create(original); } finally { Memory.store(reference, owner); }
+    let pin = original;
+    try {
+        const query = buildStoredQuery(
+            ready, e, pin, storage, budget, undefined, owners, reference, PLAN_ESTIMATED
+        ); let ownedQuery = query;
+        const ownFence = ownedQuery.fenceOwned;
+        ownedQuery.fenceOwned = false;
+        let transferred = Memory.load(reference);
+        transferred.pin = undefined;
+        transferred.leases = transferred.leases.slice(0, transferred.leases.length - 1);
+        Memory.store(reference, transferred);
+        return {
+            query: ownedQuery,
+            tx: pin,
+            lease: lease,
+            leaseReleased: false,
+            fenceOwned: ownFence,
+            closed: false
+        };
+    } catch (error) { throw error; }
+}
+export function StoredRead.poll(
+    self: mut StoredRead, e: Engine, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): StoredQueryPoll throws DbError {
+    let context = self.query.issuer.context(storage);
+    if (self.closed || self.leaseReleased || !context.valid(self.lease)) {
+        throw dbError({ kind: "invalid" }, "suspended read requires its original live storage issuer");
+    }
+    return self.query.poll(e, self.tx, storage, rowCredit, byteCredit);
+}
+/** What a read owns besides its query state: what releases it after a fault took that state (pg/session.vok pollRead). */
+export type ReadHold = {issuer: StoredIssuer; lease: ResourceLease; leaseReleased: bool; fenceOwned: bool; tx: i64;};
+export function readHold(read: Ref<StoredRead>): ReadHold {
+    const r = Memory.load(read);
+    return {
+        issuer: r.query.issuer, lease: r.lease, leaseReleased: r.leaseReleased, fenceOwned: r.fenceOwned, tx: r.tx.id
+    };
+}
+/** Releases what HOLD's read held, its query state lost to a fault: its snapshot, its lease and the fence it owns. */
+export function abandonRead(hold: ReadHold, e: mut Engine): void {
+    // A retained read takes no locks (one with FOR UPDATE is collected): its id is all abandon reads.
+    if (hold.tx !== 0) { e.abandon(emptyTx(hold.tx, 0)); }
+    if (!hold.leaseReleased) {
+        try { ResourceContext.fenced(hold.issuer.scope, hold.issuer.fence).release(hold.lease); } catch {}
+    }
+    if (hold.fenceOwned) {
+        try { ({ kind: "scoped", scope: hold.issuer.scope } satisfies ResourceContext).closeFence(hold.issuer.fence); }
+        catch {}
+    }
+}
+/** Retain an unsuccessful transport delivery drain under the original query owner. */
+export function StoredRead.closeDelivery(
+    self: mut StoredRead, delivery: mut StoredDelivery, storage: mut StorageContext
+): bool throws DbError {
+    try { return closeCollectedDelivery(self.query, delivery, storage); } catch (error) {
+        self.query.failed = true; throw error;
+    }
+}
+export function StoredRead.close(
+    self: mut StoredRead, e: mut Engine, storage: mut StorageContext
+): bool throws DbError {
+    let context = self.query.issuer.context(storage);
+    if (self.closed || (!self.leaseReleased && !context.valid(self.lease))) {
+        throw dbError({ kind: "invalid" }, "suspended read requires its original live storage issuer");
+    }
+    if (!self.query.closed) { requireStoredClose(self.query.close(storage)); }
+    if (self.tx.id !== 0) { e.abandon(self.tx); self.tx = emptyTx(0, 0); }
+    if (!self.leaseReleased) {
+        requireStoredClose(context.release(self.lease).mapErr(ioError));
+        self.leaseReleased = true;
+    }
+    if (self.fenceOwned) {
+        requireStoredClose(
+            (
+                { kind: "scoped", scope: self.query.issuer.scope } satisfies ResourceContext
+            ).closeFence(self.query.issuer.fence).mapErr(ioError)
+        );
+    }
+    self.closed = true;
+    return true;
+}
+/** Physical reads and output retain the original execution fence; an actor cache is never relabeled. */
+export function StoredIssuer.context(self: StoredIssuer, storage: StorageContext): ResourceContext throws DbError {
+    if (!Memory.sameIdentity(self.scope, storage.scope)) {
+        throw dbError({ kind: "conflict" }, "stored execution requires its original storage issuer");
+    }
+    return ResourceContext.fenced(self.scope, self.fence);
+}
+function StoredConstruction.closePhysical(
+    self: mut StoredConstruction, storage: mut StorageContext
+): bool throws DbError {
+    if (!Memory.sameIdentity(self.scope, storage.scope)) {
+        throw dbError({ kind: "conflict" }, "stored construction requires its original issuer");
+    }
+    if (self.query !== undefined && self.leases.length > 0) {
+        let retained: Vec<ResourceLease> = [];
+        let failure: DbError | undefined = undefined;
+        for (const at of range(0, self.leases.length)) {
+            const lease = self.leases[at];
+            if (self.pin !== undefined && at === self.leases.length - 1) {
+                retained.push(lease);
+            } else {
+                try {
+                    requireStoredClose(({ kind: "scoped", scope: self.scope } satisfies ResourceContext).release(lease)
+                        .mapErr(ioError));
+                } catch (error) {
+                    retained.push(lease);
+                    if (failure === undefined) { failure = error; }
+                }
+            }
+        }
+        self.leases = retained;
+        if (failure !== undefined) { throw failure; }
+    }
+    if (self.query !== undefined) {
+        const reference = self.query!;
+        const pending = Memory.load(reference);
+        let closedFence = false;
+        if (pending !== undefined) {
+            let query = pending;
+            if (self.pin !== undefined) { query.fenceOwned = false; }
+            closedFence = query.fenceOwned;
+            try { requireStoredClose(query.close(storage)); } finally {
+                Memory.store(reference, Option.some<StoredQuery>(query));
+            }
+        }
+        self.query = undefined;
+        if (closedFence) { self.fence = undefined; }
+    }
+    if (self.fence !== undefined && self.pin === undefined) {
+        if (self.leases.length > 0) { self.releaseGrants(storage); }
+        if (self.fenceOwned) {
+            const issuer = self.fence!;
+            if (self.lost) { ({ kind: "scoped", scope: issuer.scope } satisfies ResourceContext).releaseUnder(issuer.fence); }
+            requireStoredClose(
+                ({ kind: "scoped", scope: issuer.scope } satisfies ResourceContext).closeFence(issuer.fence)
+                    .mapErr(ioError)
+            );
+        }
+        self.fence = undefined;
+    }
+    return true;
+}
+export function StoredConstruction.release(self: mut StoredConstruction, storage: StorageContext): bool throws DbError {
+    if (self.query !== undefined || self.fence !== undefined || self.pin !== undefined || self.read !== undefined) {
+        throw dbError({ kind: "conflict" }, "stored construction still owns physical work or its pin");
+    }
+    return self.releaseGrants(storage);
+}
+export function StoredConstruction.releaseGrants(
+    self: mut StoredConstruction, storage: StorageContext
+): bool throws DbError {
+    if (!Memory.sameIdentity(self.scope, storage.scope)) {
+        throw dbError({ kind: "conflict" }, "stored construction requires its original issuer");
+    }
+    let retained: Vec<ResourceLease> = [];
+    let failure: DbError | undefined = undefined;
+    for (const lease of self.leases) {
+        try {
+            requireStoredClose(({ kind: "scoped", scope: self.scope } satisfies ResourceContext).release(lease)
+                .mapErr(ioError));
+        } catch (error) {
+            retained.push(lease);
+            if (failure === undefined) { failure = error; }
+        }
+    }
+    self.leases = retained;
+    if (failure !== undefined) { throw failure; }
+    return true;
+}
+export function StoredConstruction.close(
+    self: mut StoredConstruction, e: mut Engine, storage: mut StorageContext
+): bool throws DbError {
+    if (self.read !== undefined) {
+        const reference = self.read!;
+        let read = Memory.take(reference);
+        try { requireStoredClose(read.close(e, storage)); } finally { Memory.store(reference, read); }
+        self.read = undefined;
+        self.query = undefined;
+        self.fence = undefined;
+    }
+    requireStoredClose(self.closePhysical(storage));
+    if (self.pin !== undefined) {
+        e.abandon(Memory.load(self.pin!));
+        self.pin = undefined;
+        self.releaseGrants(storage);
+        self.closePhysical(storage);
+    }
+    return requireStoredClose(self.release(storage));
+}
+export function failedConstruction<T>(
+    owners: mut Vec<Ref<StoredConstruction>>,
+    reference: Ref<StoredConstruction>,
+    owner: mut StoredConstruction,
+    error: DbError,
+    storage: mut StorageContext
+): T throws DbError {
+    owner.failed = true;
+    let cleanup: Option<DbError> = undefined;
+    try {
+        requireStoredClose(owner.closePhysical(storage));
+        if (owner.pin === undefined) { requireStoredClose(owner.release(storage)); }
+    } catch (failure) { cleanup = failure; }
+    Memory.store(reference, owner);
+    if (cleanup !== undefined) { throw withCleanup(error, cleanup.message); }
+    if (owner.pin === undefined) { removeStoredConstruction(owners, reference); }
+    throw error;
+}
+function beginStoredConstruction(
+    owners: mut Vec<Ref<StoredConstruction>>, scope: Ref<Resources>
+): Ref<StoredConstruction> throws DbError {
+    for (const pending of owners) {
+        if (Memory.load(pending).failed) {
+            throw dbError({ kind: "stopped" }, "stored construction cleanup must finish before another query");
+        }
+    }
+    const slot = ({ kind: "scoped", scope } satisfies ResourceContext).reserve(STORED_CONSTRUCTION_BYTES, 0)
+        .mapErr(ioError);
+    const reference = Memory.create(
+        (
+            {
+                scope,
+                query: undefined,
+                fence: undefined,
+                fenceOwned: false,
+                pin: undefined,
+                leases: [slot],
+                read: undefined,
+                workBytes: 0,
+                failed: false,
+                standing: false,
+                lost: false
+            }
+            satisfies StoredConstruction
+        )
+    );
+    owners.push(reference);
+    return reference;
+}
+export function removeStoredConstruction(
+    owners: mut Vec<Ref<StoredConstruction>>, reference: Ref<StoredConstruction>
+): void {
+    let retained: Vec<Ref<StoredConstruction>> = [];
+    for (const pending of owners) { if (!Memory.sameIdentity(pending, reference)) { retained.push(pending); } }
+    owners = retained;
+}
+/** What abandonStored puts back: a statement's construction as it was before the statement ran, and the mark of the ledger
+ * its claims come from. */
+export type StoredMark = {
+    construction: Ref<StoredConstruction>;
+    before: StoredConstruction;
+    scope: Ref<Resources>;
+    serial: i64;
+    grants: GrantHold;
+};
+export function storedMark(
+    storage: StorageContext, construction: Ref<StoredConstruction>, grants: GrantHold
+): StoredMark {
+    return {
+        construction: construction,
+        before: Memory.load(construction),
+        scope: storage.scope,
+        serial: resourceSerial(storage.scope),
+        grants: grants
+    };
+}
+/** Puts back what a statement that ended with a runtime fault left (select.vok StoredRun): its construction as before it
+ * ran, the ledger without the claims it made, and the engine's grants without its. The fault ran no cleanup of its own. */
+export function abandonStored(mark: StoredMark): void {
+    Memory.store(mark.construction, mark.before);
+    ({ kind: "scoped", scope: mark.scope } satisfies ResourceContext).releaseSince(mark.serial);
+    releaseGrants(mark.grants);
+}
+/** Nested execution borrows the statement fence; only the original statement closes it. */
+export function borrowStoredConstruction(
+    owners: mut Vec<Ref<StoredConstruction>>, parent: Ref<StoredConstruction>, storage: StorageContext
+): Ref<StoredConstruction> throws DbError {
+    const original = Memory.load(parent);
+    if (original.failed || original.fence === undefined) {
+        throw dbError({ kind: "conflict" }, "nested preparation requires its original live statement");
+    }
+    const issuer = original.fence!;
+    let context = issuer.context(storage);
+    const slot = context.reserve(STORED_CONSTRUCTION_BYTES, 0).mapErr(ioError);
+    const reference = Memory.create(
+        (
+            {
+                scope: storage.scope,
+                query: undefined,
+                fence: issuer,
+                fenceOwned: false,
+                pin: undefined,
+                leases: [slot],
+                read: undefined,
+                workBytes: 0,
+                failed: false,
+                standing: false,
+                lost: false
+            }
+            satisfies StoredConstruction
+        )
+    );
+    owners.push(reference);
+    return reference;
+}
+/** Publish the admitted cleanup slot before creating any physical owner. A failed drain
+ * remains on Conn, with the original issuer, for disconnect or an explicit retry. */
+export function beginStoredPreparation(
+    owners: mut Vec<Ref<StoredConstruction>>, storage: mut StorageContext, budget: ExecutionBudget
+): Ref<StoredConstruction> throws DbError {
+    if (
+        budget.stateBytes <= 0
+            || budget.outputBytes <= 0
+            || budget.stateBytes > I64_MAX - budget.outputBytes
+    ) {
+        throw dbError({ kind: "limit" }, "stored preparation allowance overflows");
+    }
+    const reference = beginStoredConstruction(owners, storage.scope);
+    let owner = Memory.load(reference);
+    const temporary = Memory.load(storage.scope).temporaryLimit;
+    try {
+        const fence = (
+            { kind: "scoped", scope: storage.scope } satisfies ResourceContext
+        ).beginFence(budget.stateBytes + budget.outputBytes, temporary).mapErr(ioError);
+        owner.fence = StoredIssuer(storage.scope, fence);
+        owner.fenceOwned = true;
+    } catch (error) {
+        return failedConstruction<Ref<StoredConstruction>>(owners, reference, owner, error, storage);
+    }
+    Memory.store(reference, owner);
+    // The output grant holds the work the statement charges (StoredConstruction.charge), none yet: a grant of the whole
+    // state left no room under the fence for a subquery's graph (INSERT ... ON CONFLICT DO UPDATE SET v = (SELECT ...)).
+    try {
+        let context = owner.fence!.context(storage);
+        let lease: Option<ResourceLease> = undefined;
+        try { lease = Option.some(context.reserve(0, 0).mapErr(ioError)); } catch (error) {
+            return failedConstruction<Ref<StoredConstruction>>(owners, reference, owner, error, storage);
+        }
+        owner.leases.push(lease!);
+    } finally { Memory.store(reference, owner); }
+    return reference;
+}
+/** OPTIMISTIC: plan every hash aggregate and hash join the operator admits, whatever the estimate (storedData). */
+export function buildStoredQuery(
+    ready: PreparedExecution,
+    e: Engine,
+    tx: mut Tx,
+    storage: mut StorageContext,
+    budget: ExecutionBudget,
+    trace: Option<Ref<ExecutionTrace>>,
+    owners: mut Vec<Ref<StoredConstruction>>,
+    pending: Option<Ref<StoredConstruction>>,
+    plan: i64
+): StoredQuery throws DbError {
+    if (
+        budget.stateBytes <= 0
+            || budget.outputBytes <= 0
+            || budget.stateBytes > I64_MAX - budget.outputBytes
+    ) {
+        throw dbError({ kind: "limit" }, "stored query total allowance overflows");
+    }
+    const scope = storage.scope;
+    let reference: Ref<StoredConstruction> | undefined = undefined;
+    const value = pending;
+    if (value === undefined) { reference = beginStoredConstruction(owners, scope); } else {
+        let found = false;
+        for (const original of owners) { if (Memory.sameIdentity(value, original)) { found = true; } }
+        if (!found || Memory.load(value).failed) {
+            throw
+            dbError({ kind: "conflict" }, "stored construction requires its original pending owner")
+            ;
+        }
+        reference = value;
+    }
+    let owner = Memory.load(reference!);
+    const slot = owner.leases[0];
+    if (owner.fence === undefined) {
+        const temporary = Memory.load(scope).temporaryLimit;
+        try {
+            const fence = ({ kind: "scoped", scope } satisfies ResourceContext).beginFence(
+                budget.stateBytes + budget.outputBytes, temporary
+            ).mapErr(ioError);
+            owner.fence = StoredIssuer(scope, fence);
+            owner.fenceOwned = true;
+        } catch (error) {
+            return failedConstruction<StoredQuery>(owners, reference!, owner, error, storage);
+        }
+        Memory.store(reference!, owner);
+    }
+    try {
+        const issuer = owner.fence!;
+        let context = issuer.context(storage);
+        const planBytes = ready.plan.bytes;
+        if (planBytes < 0 || planBytes > budget.stateBytes / 32) {
+            return failedConstruction<StoredQuery>(
+                owners, reference!, owner,
+                dbError({ kind: "limit" }, "stored graph plan exceeds its state credit"), storage
+            );
+        }
+        const factoryBytes = 128 + 8 * planBytes;
+        let reserved: Option<ResourceLease> = undefined;
+        try { reserved = Option.some(context.reserve(factoryBytes, 0).mapErr(ioError)); } catch (error) {
+            return failedConstruction<StoredQuery>(owners, reference!, owner, error, storage);
+        }
+        const lease = reserved!;
+        const statement = issueStatementContext(ready.ctx);
+        const env: Env = {
+            engine: e,
+            tx: tx,
+            ctx: preparedRowContext({ kind: "statement", statement }),
+            works: [],
+            trace: trace
+        };
+        let graph: StoredQuery = {
+            cleanupOwner: reference!,
+            issuer: issuer,
+            fenceOwned: owner.fenceOwned,
+            factoryBytes: factoryBytes,
+            planBytes: planBytes,
+            cache: undefined,
+            cacheLimit: 0,
+            ctx: statement,
+            trace: trace,
+            measuredMilliseconds: 0,
+            nodes: [],
+            state: [],
+            changeSequence: 0,
+            scanRows: STORED_SCAN_BLOCK_ROWS,
+            spillAll: plan === PLAN_ESTIMATED,
+            works: [],
+            hashPlanned: plan === PLAN_HASHED ? -OPTIMISTIC_HASH : 0,
+            retiredDeliveries: [],
+            filterGrants: [],
+            root: -1,
+            txid: tx.id,
+            snapshot: tx.snapshot,
+            catalog: e.catalog,
+            lease: lease,
+            cleanupLease: slot,
+            fenceClosed: false,
+            budget: budget,
+            columns: [],
+            types: types(ready.plan.rel),
+            closed: false,
+            failed: false
+        };
+        // The owner holds the graph only for a failed build to close (failedConstruction): a fault is put back from the
+        // statement's mark (abandonStored), and a built graph is the caller's.
+        owner.leases = owner.leases.slice(1, owner.leases.length);
+        try {
+            const root = graph.add(env, tx, ready.plan.rel, storage, 0);
+            graph.root = root;
+        } catch (error) {
+            owner.query = Memory.create(Option.some<StoredQuery>(graph));
+            return failedConstruction<StoredQuery>(owners, reference!, owner, error, storage);
+        }
+        for (const column of ready.plan.rel.out) { graph.columns.push(labelOf(column)); }
+        try { graph.allocate(env, tx, storage); } catch (error) {
+            owner.query = Memory.create(Option.some<StoredQuery>(graph));
+            return failedConstruction<StoredQuery>(owners, reference!, owner, error, storage);
+        }
+        removeStoredConstruction(owners, reference!);
+        return graph;
+    } finally { Memory.store(reference!, owner); }
+}
+
+/** The graph's page cache, made at its first read of a stored page within the credit allocate gave it: a plan that
+ * reads none (the rows of a resident node, constants) makes none. Made at each build, it and its close were 3% of a
+ * 12-row read (2026-10-30). */
+export function StoredQuery.pages(self: mut StoredQuery, storage: mut StorageContext): Ref<PageCache> throws DbError {
+    if (self.cache === undefined) {
+        let context = self.issuer.context(storage);
+        const cache = pageCacheContext(storage.cache.disk, context, 1, self.cacheLimit).mapErr(ioError);
+        self.cache = Memory.create(cache);
+    }
+    return self.cache!;
+}
+/** Whether a node of KIND takes its own share of the budget, not its consumer's (StoredQuery.allocate). */
+export function ownFamily(kind: i64): bool {
+    return kind === STORED_INPUT
+        || kind === STORED_SORT
+        || kind === STORED_APPEND
+        || kind === STORED_PROBE
+        || kind === STORED_HASH
+        || kind === STORED_HASHJOIN
+        || kind === STORED_APPLY
+        || kind === STORED_PARTITION
+        || kind === STORED_RECURSE;
+}
+export function storedShape(kind: i64): string {
+    if (kind === STORED_SORT) { return "sort"; }
+    if (kind === STORED_WINDOW) { return "window"; }
+    if (kind === STORED_RUNNING) { return "running-window"; }
+    return "asof";
+}
+/** The largest page and path of a table's stored trees and segments, folded into (page, path): the
+ * page cache of a graph that reads the table must hold one of its pages. */
+function storedCacheGeometry(table: Table, page: i64, path: i64): Vec<i64> {
+    let cachePage = page; let cachePath = path; return [cachePage, cachePath];
+}
+export function storedLayout(budget: ExecutionBudget, minimum: bool): DiskPhysicalLayout {
+    let rows = STORED_SORT_PAGE_ROWS;
+    for (const cap of [budget.stateRows, budget.outputRows, budget.workRows]) { if (rows > cap) { rows = cap; } }
+    let bytes = STORED_SORT_PAGE_BYTES;
+    if (bytes > budget.stateBytes / 64) { bytes = budget.stateBytes / 64; }
+    if (minimum) { bytes = 256; }
+    // A collection stages its chunks in pending bytes; its whole result stays bounded by the output allowance.
+    // Pending takes 1/64 of the state: a collection holds 8x its pending, and four such minima fit beside the output allowance.
+    let pending = budget.stateBytes / 64; if (pending > budget.outputBytes) { pending = budget.outputBytes; }
+    return {pageRows: rows, pageBytes: bytes, pendingBytes: pending, maxTurns: 0, maxRows: budget.stateRows};
+}
+function storedPhase(live: Vec<i64>, phases: mut Vec<Vec<ExecutionBudgetUse>>): void {
+    let phase: Vec<ExecutionBudgetUse> = [];
+    for (const at of range(0, live.length)) { if (live[at] > 0) { phase.push({request: at, copies: live[at]}); } }
+    if (phase.length > 0) { phases.push(phase); }
+}
+/** This schedule follows the same depth-first acquisition and EOF disposal as step().
+ * Sealed prepared inputs remain live with their receiver; serial branches close first. */
+export function StoredQuery.phases(
+    self: StoredQuery,
+    at: i64,
+    families: Vec<i64>,
+    admissions: Vec<DiskPhysicalAdmission>,
+    live: mut Vec<i64>,
+    phases: mut Vec<Vec<ExecutionBudgetUse>>
+): i64 throws DbError {
+    const node = self.nodes[at]; const family = families[at]; let own: i64 = 0;
+    if (ownFamily(node.kind)) {
+        own = 1;
+        live[family] += own;
+        storedPhase(live, phases);
+    }
+    for (const child of node.kids) {
+        const retained = self.phases(child, families, admissions, live, phases);
+        if (ownFamily(node.kind)) {
+            live[families[child]] -= retained;
+        } else {
+            own += retained;
+        }
+        storedPhase(live, phases);
+    }
+    if (!ownFamily(node.kind)) {
+        const receivers = admissions[family].receiverCopies;
+        own += receivers;
+        live[family] += receivers;
+        storedPhase(live, phases);
+    }
+    return own;
+}
+/** The budget requests of the nodes from FROM on, each family's within BUDGET: of a graph (StoredQuery.allocate), or of a
+ * correlated subquery's nodes within their APPLY's (applyRun). */
+export type StoredRequests = {
+    families: Vec<i64>;
+    requests: Vec<ExecutionBudgetRequest>;
+    admissions: Vec<DiskPhysicalAdmission>;
+    captured: i64;
+    cachePage: i64;
+    cachePath: i64;
+};
+export function StoredQuery.requests(
+    self: StoredQuery, env: Env, tx: Tx, from: i64, budget: ExecutionBudget
+): StoredRequests throws DbError {
+    const ctx = env.ctx;
+    let out: StoredRequests = {families: [], requests: [], admissions: [], captured: 0, cachePage: 0, cachePath: 0};
+    for (const at of range(0, self.nodes.length)) { out.families.push(-1); }
+    for (const at of range(from, self.nodes.length)) {
+        const node = self.nodes[at];
+        if (node.kind === STORED_SORT && node.plan.profile === STORED_ACQUISITION_PROFILE) { continue; }
+        const family = out.requests.length;
+        out.families[at] = family;
+        let admission: DiskPhysicalAdmission = {minimumStateBytes: STORED_INPUT_BYTES, receiverCopies: 0};
+        let capture: i64 = 0;
+        if (node.plan.op === CHANGES) {
+            capture = node.hashBytes;
+            if (capture > budget.stateBytes - out.captured) {
+                throw dbError({ kind: "limit" }, "stored change batch exceeds graph credit");
+            }
+            out.captured += capture;
+        }
+        if (node.kind === STORED_INPUT) {
+            capture = self.state[at].inputs[0].capturedBytes;
+            if (capture > budget.stateBytes - out.captured) {
+                throw dbError({ kind: "limit" }, "stored out.captured inputs exceed graph credit");
+            }
+            out.captured += capture;
+            const source = self.state[at].inputs[0].source;
+            if (source.op === SCAN || source.op === LOOKUP || source.op === RANGE) {
+                const geometry = storedCacheGeometry(
+                    env.engine.contextTable(tx, source.table), out.cachePage, out.cachePath
+                );
+                out.cachePage = geometry[0];
+                out.cachePath = geometry[1];
+            }
+        } else if (node.kind === STORED_APPEND) { admission.minimumStateBytes = 256 + 256 * node.plan.out.length; }
+        // A hash node's table is its estimate a pass: the partition holds it for the node, so the scans keep theirs. It takes
+        // at most a quarter of the state: its grant grows as it runs, up to the state, and past that it takes more passes.
+        // Spilled, its pages (Spill) hold a batch and a page of it, encoded and decoded.
+        else if (node.kind === STORED_HASH || node.kind === STORED_HASHJOIN) {
+            let estimate = node.hashBytes;
+            if (estimate > budget.stateBytes / 4) { estimate = budget.stateBytes / 4; }
+            admission.minimumStateBytes = STORED_INPUT_BYTES + estimate;
+            if (node.spilled) { admission.minimumStateBytes += 2 * STORED_SORT_PAGE_BYTES; }
+        }
+        else if (node.kind === STORED_APPLY || node.kind === STORED_PARTITION || node.kind === STORED_RECURSE) {
+            admission.minimumStateBytes = STORED_INPUT_BYTES;
+        }
+        else if (node.kind === STORED_PROBE) {
+            admission.minimumStateBytes = STORED_INPUT_BYTES;
+            const geometry = storedCacheGeometry(
+                env.engine.contextTable(tx, node.plan.kids[node.keyPrefix].table), out.cachePage, out.cachePath
+            );
+            out.cachePage = geometry[0];
+            out.cachePath = geometry[1];
+        }
+        else {
+            let layout = storedLayout(budget, true);
+            layout.pageBytes = minimumDiskPhysicalPageBytes(node.plan, storedShape(node.kind));
+            admission = diskPhysicalAdmission(env, ctx, node.plan, storedShape(node.kind), budget, layout);
+        }
+        // A scan input reads blocks of an eighth of its share: 64 MB is enough, and the rest of the headroom goes to the hashes
+        // and sorts. An equal share gave each scan below Q32's GROUP BY 315 MB of 1.68 GB.
+        let desired = budget.stateBytes - capture;
+        if (
+            node.kind === STORED_INPUT
+                && desired > STORED_INPUT_SHARE
+                && admission.minimumStateBytes <= STORED_INPUT_SHARE
+        ) {
+            desired = STORED_INPUT_SHARE;
+        }
+        out.requests.push({owner: at, minimumStateBytes: admission.minimumStateBytes, desiredStateBytes: desired});
+        out.admissions.push(admission);
+        if (!ownFamily(node.kind)) {
+            for (const child of node.kids) { out.families[child] = family; }
+        }
+    }
+    return out;
+}
+/** Whether R reads no table: its leaves are constants, or under a RECURSE the rows of its last turn (WORK). */
+export function readsOnlyConstants(r: Rel, turns: bool = false): bool {
+    if (r.op === SCAN || r.op === LOOKUP || r.op === RANGE || r.op === CHANGES || r.op === FILES) { return false; }
+    if (r.op === WORK && (!turns || r.kind === WORK_SUB)) { return false; }
+    for (const kid of r.kids) { if (!readsOnlyConstants(kid, turns || r.op === RECURSE)) { return false; } }
+    return true;
+}
+/** The table columns a scan decodes: those its consumer reads (all when `need` is empty). */
+export function neededColumns(cols: Vec<i64>, need: Vec<bool>): Vec<i64> {
+    if (need.length !== cols.length) { return cols; }
+    let out: Vec<i64> = [];
+    for (const i of range(0, cols.length)) { if (need[i]) { out.push(cols[i]); } }
+    return out;
+}
+/** A block of the needed columns widened to the scan's layout: a column no one reads is empty (count 0). */
+export function widenedColumns(
+    columns: Vec<Column>, types: Vec<Type>, hint: Vec<Type>, need: Vec<bool>
+): Batch throws DbError {
+    if (need.length !== hint.length) { throw dbError({ kind: "internal" }, "stored scan need layout"); }
+    let cols: Vec<Column> = [];
+    let ts: Vec<Type> = [];
+    let next: i64 = 0;
+    for (const i of range(0, hint.length)) {
+        if (need[i]) {
+            if (next >= columns.length) { throw dbError({ kind: "internal" }, "stored scan need layout"); }
+            cols.push(columns[next]);
+            ts.push(types[next]);
+            next += 1;
+        } else {
+            cols.push(emptyColumn(hint[i]));
+            ts.push(hint[i]);
+        }
+    }
+    return {cols: cols, types: ts, n: 0, base: 0, ids: []};
+}
+/** A probe evaluates its keys and conditions over one row at a time with the statement's context: its parameters and
+ * uncorrelated subqueries' values (TPC-C stock-level's `ol_o_id >= (SELECT d_next_o_id - 20 ...)`), no outer reference,
+ * per-row subquery or aggregate. */
+export function probeRowOnly(r: Rel): bool {
+    for (const xs of [r.lkeys, r.rkeys, r.pred, r.kids[0].pred, r.kids[1].pred]) {
+        for (const x of xs) { if (!probeExpression(x)) { return false; } }
+    }
+    return true;
+}
+function probeExpression(x: X): bool {
+    if (
+        x.op === OUTER || x.op === INSUB || x.op === EXISTS || x.op === QUANTIFIED || x.op === AGGREF || x.op === WINREF
+    ) {
+        return false;
+    }
+    for (const k of x.kids) { if (!probeExpression(k)) { return false; } }
+    return true;
+}
+export function hashName(kind: i64): string { if (kind === STORED_HASHJOIN) { return "join build"; } return "aggregate"; }
+/** The build side's columns a hash join keeps: those its consumer, keys and conditions read (joinNeed). An
+ * estimate on every column of the build table took Q21's lineitem build for 518 MB, and it sorted on disk instead. */
+export function buildColumns(r: Rel, need: Vec<bool>): i64 {
+    const side = joinNeed(r, need, 1);
+    if (side.length === 0) { return r.kids[1].out.length; }
+    let n: i64 = 0;
+    for (const read of side) { if (read) { n += 1; } }
+    if (n < 1) { n = 1; }
+    return n;
+}
+export function estimatedBytes(rows: f64, rowBytes: i64): i64 {
+    let n = rows;
+    if (n < 1.0) { n = 1.0; }
+    return i64(n * f64(rowBytes));
+}
+/** A MATCH scan or key lookup: its last column is the virtual score (Binder.searchSource). searchPipe adds a lookup's
+ * consumed key equalities back; it does not add a RANGE's bounds. */
+export function matchSource(r: Rel): bool {
+    return (r.op === SCAN || r.op === LOOKUP)
+        && r.kids.length === 0
+        && r.cols.length > 0
+        && r.cols[r.cols.length - 1] < 0;
+}
+/** The rows that the lookup R by a secondary index finds at the statement's snapshot, counted up to
+ * RESIDENT_LOOKUP_ROWS, or -1 past it: a lookup of so few rows runs whole on the resident executor. Its estimate cannot
+ * say so, for without statistics it is 10 rows whatever the table holds. A 60-row comments thread built a stored index
+ * input for each read: a fifth of the read (2026-11-01). */
+const RESIDENT_LOOKUP_ROWS: i64 = 4096;
+function residentLookupRows(e: Engine, tx: Tx, ctx: Ctx, r: Rel): i64 {
+    const t = e.tableIn(tx, r.table);
+    if (t === undefined) { return -1; }
+    let values: Option<Vec<Value>> = undefined;
+    try { values = lookupKeys(t.schema, r, ctx); } catch { return -1; }
+    if (values === undefined) { return 0; } else {
+        const found = t.lookup(t.secondaryOf(r.index), values, tx.snapshot, RESIDENT_LOOKUP_ROWS + 1).length;
+        return found > RESIDENT_LOOKUP_ROWS ? -1 : found;
+    }
+}
+/** The bytes plan R holds on the resident executor by the estimates, or -1 when it cannot run there. Its leaves are scans
+ * whose cold segments each fit a window of the cells' room (coldFits; scan.vok windowFrom); its other operators filter, project,
+ * aggregate (residentGroupable), sort or limit, with expressions of the row alone, in a transaction that wrote
+ * nothing. Groups and a full sort's rows count; a filter, a projection, a limit and a top-k sort stream. A limit over
+ * scans alone stays on the stored path, whose scan stops at the limit. `need`: R's columns its consumer reads ([] = all). */
+export function residentBytes(e: Engine, tx: Tx, ctx: Ctx, r: Rel, need: Vec<bool>, capped: bool): i64 {
+    const fns = ctx.fns; const outer = ctx.outer.length > 0;
+    // A vector index top-k (exec.vok nearTop) walks the column's index for its LIMIT rows and reads the transaction's own
+    // rows too: the stored graph sorted every row of the table (SIFT 100k, 140 queries a second).
+    if (Physical.vectorTopShape(r, fns)) { return 0; }
+    // The resident executor holds a file's rows of the columns it reads (filesPipe); a larger file is a stored input, read a
+    // wave at a time (FileWaves). Held whole, the 100M-row ClickBench Parquet file passed a 10 GiB limit (R011).
+    if (r.op === FILES) {
+        let columns = r.out.length;
+        if (need.length === r.out.length) {
+            let read = need;
+            for (const x of r.pred) { markColumns(x, read); }
+            columns = 0;
+            for (const x of read) { if (x) { columns += 1; } }
+        }
+        return estimatedBytes(f64(asInt(r.keys[3].v)), residentRowBytes(columns));
+    }
+    // A MATCH source reads its text index, which the stored input has not; searchPipe reads the transaction's own rows
+    // too, so a search runs here in a transaction that wrote as well.
+    if (matchSource(r)) { return 0; }
+    for (const x of r.pred) { if (!residentRowExpression(x, fns, outer)) { return -1; } }
+    for (const x of r.exprs) { if (!residentRowExpression(x, fns, outer)) { return -1; } }
+    // The rows of a shared WITH query (Sub.batches) and of a recursion's last turn (StoredQuery.works) wait in the statement.
+    if (r.op === WORK) { return 0; }
+    // A recursion over constants runs on the resident executor, which ends it at the LIMIT above it: a recursion that only
+    // its LIMIT ends ran on the stored graph until the memory ran out (53200).
+    if (r.op === RECURSE && readsOnlyConstants(r)) { return estimatedBytes(r.est, residentRowBytes(r.out.length)); }
+    // Constant rows are the statement's: SELECT 1 took a stored input, its pipeline and its budget, 0.05 ms.
+    if (r.op === VALUES || r.op === SERIES) { return estimatedBytes(r.est, residentRowBytes(r.out.length)); }
+    // A window over them too: a VALUES row's expression need not have its column's type, which a stored running window
+    // proves from stored columns (finite.vok).
+    if (r.op === WINDOW && r.kids.length === 1 && readsOnlyConstants(r)) {
+        const below = residentBytes(e, tx, ctx, r.kids[0], [], capped); if (below < 0) { return -1; }
+        return below + estimatedBytes(r.est, residentRowBytes(r.out.length));
+    }
+    // A lookup by the primary key, or by a part of it, with keys of the statement reads its rows by key (lookupPipe), the
+    // transaction's own writes too: order status's newest order of a customer, a point read under a join or a sort. A
+    // lookup by a secondary index does too when it finds few rows (residentLookupRows).
+    if (r.op === LOOKUP) {
+        if (
+            (r.index !== PRIMARY_INDEX && r.index !== PRIMARY_PREFIX && r.index < 0)
+                || r.kids.length > 0
+                || r.offset.length > 0
+        ) {
+            return -1;
+        }
+        for (const x of r.keys) { if (!statementValue(x, outer)) { return -1; } }
+        for (const x of r.exprs) { if (!statementValue(x, outer)) { return -1; } }
+        for (const x of r.limit) { if (!statementValue(x, outer)) { return -1; } }
+        let rows = r.est;
+        if (r.index >= 0) {
+            const found = residentLookupRows(e, tx, ctx, r);
+            if (found < 0) { return -1; }
+            rows = f64(found);
+        }
+        const given = constantCount(r.limit);
+        if (given >= 0 && f64(given) < rows) { rows = f64(given); }
+        return estimatedBytes(rows, residentRowBytes(r.out.length));
+    }
+    // A scan reads the stored columns, which do not hold the transaction's own writes.
+    if (r.op === SCAN) {
+        if (r.kids.length > 0 || ownTouched(tx, r.table)) { return -1; }
+        const t = e.table(r.table);
+        if (t === undefined) {
+            return -1;
+        } else {
+            if (coldFits(e.tables[t], r, need, e.dataBudget())) { return 0; }
+            return -1;
+        }
+    }
+    // A hash join builds its right side (exec.vok build) and probes it with the left side's morsels on every core. The
+    // stored path joined row by row: SSB at SF10 took 60 to 70 times DuckDB's time, and 10 of its 13 queries passed 11 s.
+    if (r.op === JOIN) {
+        // With no equality, a build side of at most a thousand rows pairs with each probe row (exec.vok hashJoinable): TPC-H
+        // Q7's two nations ran its whole plan on the stored path, 3 s at SF1.
+        if (r.kids.length !== 2 || r.kind === FULL || !hashJoinable(r)) { return -1; }
+        for (const x of r.lkeys) { if (!residentRowExpression(x, fns, outer)) { return -1; } }
+        for (const x of r.rkeys) { if (!residentRowExpression(x, fns, outer)) { return -1; } }
+        const left = residentBytes(e, tx, ctx, r.kids[0], joinNeed(r, need, 0), capped);
+        if (left < 0) { return -1; }
+        const right = residentBytes(e, tx, ctx, r.kids[1], joinNeed(r, need, 1), capped);
+        if (right < 0) { return -1; }
+        // In an optimistic build a join counts nothing either: a build past half the statement's state stops it (exec.vok
+        // build, HASH_OVERFLOW) and storedData plans again. By the estimates (96 + 48 bytes a column a row), TPC-H SF10's
+        // 3.6M-row builds of Q9 and Q18 went to single-threaded stored joins.
+        if (capped) { return left + right; }
+        return left + right + estimatedBytes(r.kids[1].est, hashJoinRowBytes(buildColumns(r, need)));
+    }
+    if (
+        r.kids.length !== 1 || (r.op !== AGG && r.op !== SORT && r.op !== FILTER && r.op !== PROJECT && r.op !== LIMIT)
+    ) {
+        return -1;
+    }
+    if (r.op === LIMIT && scansAlone(r.kids[0])) { return -1; }
+    if (r.op === AGG) {
+        if (!residentGroupable(r)) { return -1; }
+        for (const a of r.aggs) {
+            for (const x of a.args) { if (!residentRowExpression(x, fns, outer)) { return -1; } }
+            for (const x of a.filter) { if (!residentRowExpression(x, fns, outer)) { return -1; } }
+        }
+    }
+    // A top-k sort over a scan reads the columns its keys need first and the rows it keeps whole after (Physical.lateTop).
+    const kept = sortKept(r);
+    const skipped = r.offset.length === 0 ? 0 : constantCount(r.offset);
+    if (r.op === SORT && lateWindow(kept, skipped) && lateSort(r, fns, skipped, tx)) {
+        let keys: Vec<bool> = [];
+        for (const c of r.kids[0].out) { keys.push(false); }
+        for (const x of r.exprs) { markColumns(x, keys); }
+        const first = residentBytes(e, tx, ctx, r.kids[0], keys, capped);
+        if (first < 0) { return -1; }
+        let read: i64 = 1; for (const k of keys) { if (k) { read += 1; } }
+        return first + estimatedBytes(
+            f64(kept), residentRowBytes(read)
+        ) + estimatedBytes(
+            f64(kept - skipped), residentRowBytes(r.out.length)
+        );
+    }
+    const below = residentBytes(e, tx, ctx, r.kids[0], childNeed(r, need), capped); if (below < 0) { return -1; }
+    if (r.op === AGG) { return below + residentGroupState(r, capped); }
+    if (r.op === SORT) {
+        let rows = r.kids[0].est; if (kept >= 0 && f64(kept) < rows) { rows = f64(kept); }
+        return below + estimatedBytes(rows, residentRowBytes(r.out.length));
+    }
+    return below;
+}
+/** Whether R's rows are the groups of an aggregate whose typed groups check their own state as they grow (residentGroupState
+ * counts them nothing when capped), under projections and filters alone. */
+export function selfBoundedGroups(r: Rel): bool {
+    let x = r; while ((x.op === PROJECT || x.op === FILTER) && x.kids.length === 1) { x = x.kids[0]; }
+    return x.op === AGG && x.exprs.length > 0 && residentGroupState(x, true) === 0;
+}
+/** Whether each join of R is below an aggregate, a top-k sort or a join estimated to give at most BOUNDED_OUTPUT_ROWS rows,
+ * which the resident executor holds within the statement's state (typed groups stop at it): the join's rows stream into
+ * it, and only its build side is held (exec.vok build). */
+export function joinsBounded(e: Engine, tx: Tx, ctx: Ctx, r: Rel, bounded: bool): bool {
+    // A join estimated to give few rows bounds what it reads as an aggregate does: TPC-H Q20's ORDER BY over its joins (1,049
+    // rows) streamed on the stored path, 18 times DuckDB's time. A side that a primary-key probe reads in a sixteenth of its
+    // rows stays a stored probe (STORED_PROBE), under an aggregate too: the resident join scans it whole (TPC-C's stock
+    // level, 159 order lines joined to stock under count(DISTINCT), read every version of stock).
+    if (r.op === JOIN && probeCheaper(e, tx, ctx, r)) { return false; }
+    const few = r.op === JOIN && r.est <= f64(BOUNDED_OUTPUT_ROWS);
+    if (r.op === JOIN && !bounded && !few) { return false; }
+    const kept = sortKept(r);
+    const below = bounded || few || r.op === AGG || (r.op === SORT && kept >= 0 && kept <= BOUNDED_OUTPUT_ROWS);
+    for (const k of r.kids) { if (!joinsBounded(e, tx, ctx, k, below)) { return false; } }
+    return true;
+}
+/** Whether join R probes a table by a key, as add takes STORED_PROBE (tableProbe decides the size). */
+function probeCheaper(e: Engine, tx: Tx, ctx: Ctx, r: Rel): bool {
+    if (r.kids.length !== 2 || !probeRowOnly(r)) { return false; }
+    if (tableProbe(e, tx, r, ctx) !== undefined) { return true; }
+    return r.kind === INNER && tableProbe(e, tx, mirrored(r), ctx) !== undefined;
+}
+/** The rows sort R keeps: its constant LIMIT and OFFSET (the sort keeps both, sortRel), else -1. Without its OFFSET a
+ * grid's sorted window further down (ORDER BY ... LIMIT 200 OFFSET 100000) was planned for every row of its table. */
+function sortKept(r: Rel): i64 {
+    const limit = constantCount(r.limit);
+    if (limit < 0 || r.offset.length === 0) { return limit; }
+    const offset = constantCount(r.offset);
+    return offset < 0 ? -1 : sortWindow(limit, offset);
+}
+/** The count a LIMIT or OFFSET of one constant gives, else -1. */
+export function constantCount(xs: Vec<X>): i64 {
+    if (xs.length === 0 || xs[0].op !== CONST) { return -1; }
+    const value = xs[0].v;
+    if (value.kind === "int") { const k = value.v; if (k >= 0) { return k; } }
+    return -1;
+}
+/** Whether R returns few rows: at most BOUNDED_OUTPUT_ROWS whatever its input (an aggregate without keys, or a constant
+ * LIMIT, under projections), or rows estimated within a quarter of OUTPUTBYTES. A pinned session streamed TPC-H SF10
+ * Q9's 175 groups through a retained read, planned only on the estimates, and passed 90 s (a fresh one: 6 s). */
+export function boundedOutput(r: Rel, outputBytes: i64): bool {
+    if (estimatedBytes(r.est, residentRowBytes(r.out.length)) <= outputBytes / 4) { return true; }
+    if (r.op === PROJECT && r.kids.length === 1) { return boundedOutput(r.kids[0], outputBytes); }
+    if (r.op === AGG) { return r.exprs.length === 0; }
+    if ((r.op === SORT || r.op === LIMIT) && r.limit.length > 0 && r.limit[0].op === CONST) {
+        const value = r.limit[0].v;
+        if (value.kind === "int") { const k = value.v; return k >= 0 && k <= BOUNDED_OUTPUT_ROWS; }
+    }
+    return false;
+}
+const BOUNDED_OUTPUT_ROWS: i64 = 10000;
+/** Whether R reads scans through filters and projections alone. */
+function scansAlone(r: Rel): bool {
+    // A MATCH scan reads its text index, which a stored scan has not: a LIMIT over one failed on the stored path ("actor
+    // finite source requires explicit stored columns").
+    if (r.op === SCAN) { return !matchSource(r); }
+    if ((r.op === FILTER || r.op === PROJECT) && r.kids.length === 1) { return scansAlone(r.kids[0]); }
+    return false;
+}
+/** The columns of R's input that R and its consumer (`need` over R's columns, [] = all) read. */
+function childNeed(r: Rel, need: Vec<bool>): Vec<bool> {
+    if (r.op === AGG) { return aggregateNeed(r); }
+    if (r.op === PROJECT) {
+        let next: Vec<bool> = [];
+        for (const c of r.kids[0].out) { next.push(false); }
+        for (const i of range(0, r.exprs.length)) {
+            if (need.length === 0 || (i < need.length && need[i])) { markColumns(r.exprs[i], next); }
+        }
+        return next;
+    }
+    if (need.length === 0) { return []; }
+    let next = need;
+    for (const x of r.pred) { markColumns(x, next); }
+    if (r.op === SORT) { for (const x of r.exprs) { markColumns(x, next); } }
+    return next;
+}
+/** The passes typed groups of WHOLE estimated bytes fold in so that a pass's groups take at most LIMIT: a power of two,
+ * at most TYPED_PASSES. */
+export function hashPasses(whole: i64, limit: i64): i64 {
+    let passes: i64 = 1;
+    while (passes < TYPED_PASSES && limit > 0 && whole / passes > limit) { passes = passes * 2; }
+    return passes;
+}
+export function storedRowWork(row: Vec<Value>, max: i64): i64 throws DbError {
+    let bytes: i64 = 64;
+    for (const value of row) {
+        const size = valueWireSize(value, max);
+        if (size === undefined || bytes > max - 64 || size > (max - bytes - 64) / 4) {
+            throw dbError({ kind: "limit" }, "statement row exceeds its admitted state credit");
+        }
+        bytes += 64 + 4 * size;
+    }
+    return bytes;
+}
+export function closeCollectedDelivery(
+    query: mut StoredQuery, delivery: mut StoredDelivery, storage: mut StorageContext
+): bool throws DbError {
+    const reference = Memory.create(delivery);
+    query.retiredDeliveries.push(reference);
+    let closed = false;
+    try { closed = delivery.close(storage); } finally { Memory.store(reference, delivery); }
+    if (!closed) { throw dbError({ kind: "io" }, "stored delivery refused closure"); }
+    query.retiredDeliveries = query.retiredDeliveries.slice(0, query.retiredDeliveries.length - 1);
+    return true;
+}
+/** A bound, optimized query with what running it needs (not the binder, which holds a copy of
+ * the engine: kept in the plan cache, it would make every commit copy the engine's tables).
+ * `point`: the table columns a point read returns, one per output column, when the plan is
+ * plain columns of one row found by primary key (`pointRead`); empty otherwise. */
+export type Planned = {
+    rel: Rel;
+    subs: Vec<SubPlan>;
+    fns: Vec<Scalar>;
+    params: i64;
+    locks: Vec<Vec<X>>;
+    point: Vec<i64>;
+    pointExprs: Vec<X>;
+    calls: Vec<RoutineCall>;
+    seqs: Vec<SeqRef>;
+    promotes: bool;
+    /** The encoded size of REL without its constant rows (physicalShapeSize), which a stored graph charges; -1 past the plan
+     * limits. */
+    bytes: i64;
+};
+/** The encoded size of the plan R (physicalShapeSize) a stored graph charges, measured once when it is planned; -1 past
+ * the byte, node or depth limits, which fails a stored graph of it. */
+export function plannedBytes(r: Rel): i64 {
+    try {
+        const bytes = physicalShapeSize(r, PLAN_BYTE_LIMIT, PLAN_NODE_LIMIT, STORED_GRAPH_DEPTH);
+        return bytes;
+    } catch {
+        return -1;
+    }
+}
+/** Runs a planned query: its locks and reads recorded, its subqueries, then the plan. */
+export type PreparedExecution = { plan: Planned; ctx: Ctx; };
+/** Whether a plan and its subqueries read a few rows by key or hold a few constant rows: a fault in it cannot come from
+ * its size, so it runs without a task of its own (Conn.runPlanned). The task and the moves into it were a fifth of SELECT
+ * 1 (0.101 against 0.082 ms a statement, pgbench). */
+export function boundedRun(p: Planned): bool {
+    if (!boundedRel(p.rel)) { return false; }
+    for (const s of p.subs) { if (!boundedRel(s.rel)) { return false; } }
+    return true;
+}
+function boundedRel(r: Rel): bool {
+    if (r.op === VALUES) { return r.rows.length <= 64; }
+    if (r.op !== LOOKUP && r.op !== PROJECT && r.op !== FILTER && r.op !== LIMIT) { return false; }
+    // A secondary index or a part of the key may hold millions of rows under one key.
+    if (r.op === LOOKUP && (r.index >= 0 || r.index === PRIMARY_PREFIX)) { return false; }
+    for (const k of r.kids) { if (!boundedRel(k)) { return false; } }
+    return true;
+}
+/** The declared type of each output column (Out.declared). */
+export function declaredOf(outs: Vec<Out>): Vec<string> {
+    let d: Vec<string> = [];
+    for (const o of outs) { d.push(o.declared); }
+    return d;
+}
+export function rowsOf(d: Data, outs: Vec<Out>): Rows {
+    let names: Vec<string> = []; let ts: Vec<Type> = [];
+    for (const o of outs) { names.push(labelOf(o)); ts.push(o.ty); }
+    let rows: Vec<Vec<Value>> = [];
+    for (const b of d.batches) {
+        for (const i of range(0, b.n)) {
+            let row: Vec<Value> = [];
+            for (const c of range(0, outs.length)) { row.push(cell(b, c, i)); }
+            rows.push(row);
+        }
+    }
+    return { columns: names, types: ts, rows: rows, affected: 0, declared: declaredOf(outs) };
+}
+/** Where an ordered lookup by a part of the primary key goes on walking its keys (StoredQuery.walkPrefix).
+ * COLS: the table columns EQUAL reads. N: the keys its next step walks, from its LIMIT doubled up to TOP_KEYS (order
+ * status reads one key). */
+type PrefixWalk = {
+    prefix: Vec<Value>; after: Option<Vec<Value>>; low: Option<Value>; desc: bool; cols: Vec<i64>; equal: Vec<ColumnEq>;
+    n: i64;
+};
+/** The keys under the key prefix VALUES of the lookup R that its conditions on key columns keep (keptKeys), listed
+ * (Engine.prefixKeys): in value order for an ordered lookup, from its end when DESC, past AFTER when some. The tree
+ * puts a decimal's NaN before the integers, value order after them. */
+export function listedKeys(
+    e: Engine, tx: Tx, schema: Schema, r: Rel, values: Vec<Value>, after: Option<Vec<Value>>, ctx: Ctx
+): Vec<Vec<Value>> throws DbError {
+    const bounds = prefixBounds(schema, r, ctx);
+    const keys = keptKeys(schema.keys, r, e.prefixKeys(tx, r.table, values, bounds.low, bounds.high), ctx);
+    if (r.limit.length === 0) { return keys; }
+    const desc = r.desc[0]; let out: Vec<Vec<Value>> = [];
+    const ordered = keys.toSorted((a, b) => { return keyOrder(a, b) < 0; });
+    for (const i of range(0, ordered.length)) {
+        const k = ordered[desc ? ordered.length - 1 - i : i];
+        const past = after;
+        if (past !== undefined) {
+            const order = keyOrder(k, past);
+            if (desc ? order >= 0 : order <= 0) { continue; }
+        }
+        out.push(k);
+    }
+    return out;
+}
+/** The order of keys A and B by their values, column by column (compareValues). */
+function keyOrder(a: Vec<Value>, b: Vec<Value>): i64 {
+    for (const j of range(0, a.length)) { const o = compareValues(a[j], b[j]); if (o !== 0) { return o; } }
+    return 0;
+}

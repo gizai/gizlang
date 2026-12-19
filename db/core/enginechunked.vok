@@ -1,0 +1,1422 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: chunked and staged loads over persisted tables.
+import {IoError, osError, WRITE, CREATE, TRUNCATE, IO_FAILURE} from "vok/system";
+import {sort} from "vok/collections";
+import * as Memory from "vok/memory";
+import {writeU32LE, writeU64LE} from "vok/text";
+import {Value, Schema, schemaWireSize, encodeTuple} from "@vok/model/value";
+import {Reader, reader, checksumAppend, ReadResources} from "@vok/storage/codec";
+import {RecoveryCursor, CommitRange, GROUP_HEADER_BYTES, GROUP_CHUNK_BYTES, stagedHead, ChunkFile} from "./log.vok";
+import {Sha256} from "vok/crypto";
+import {ResourcePolicy, resourcePolicy, resources, ResourceContext, ResourceLease} from "@vok/storage/disk";
+import {Table, StoredRow, INF, columnRun, runBounds, keyAt, runKey} from "./table.vok";
+import {encode} from "./segment.vok";
+import {Column} from "@vok/model/core/column";
+import * as JournalPosition from "vok/journal";
+import {DbError, dbError, reasoned, withCleanup, CHUNKED_KEY_TWICE} from "@vok/model/error";
+import {INDEX_LOADS} from "./metrics.vok";
+import * as Task from "vok/task";
+import {
+    ioFault,
+    Tx,
+    Ops,
+    operationWireSize,
+    operationBatch,
+    Engine,
+    READ_SCOPE,
+    WALL_FLAG,
+    JOURNAL_FLAG,
+    RecordHead,
+    recordHead,
+    readOp,
+    JournalEncoding,
+    segmentChunkRecord,
+    segmentChunkPrefix,
+    readSegmentChunk,
+    segmentChunkVersion,
+    readJournalAppendix,
+    validateJournal,
+    segmentName,
+    RUN_SYNCS,
+    writeRun,
+    waitRuns,
+    joinSyncs,
+    recoveryError,
+    spillName,
+    ChunkedTx,
+    StagedRun,
+    ChunkBudget,
+    HeldRow,
+    Building,
+    Built,
+    joinedColumns,
+    KeyHashes,
+    KEY_HASH_PARTS,
+    keyHashes,
+    StagedLoad,
+    StorageContext,
+    grows
+} from "./engine.vok";
+import {} from "./enginesizes.vok";
+
+/** The actor may refresh a transaction only through Engine's existing pin owner. A caller
+ * changing its copied cut must not acquire physical rows outside that registered snapshot. */
+export function Engine.requireStoredReadPin(self: Engine, tx: Tx): bool throws DbError {
+    if (tx.ops.length !== 0) {
+        throw
+        dbError(
+            { kind: "unsupported" },
+            "persisted read requires a read-only transaction; staged writes require contextful replay"
+        )
+        ;
+    }
+    return self.requireStoredSnapshotPin(tx);
+}
+export function Engine.requireStoredSnapshotPin(self: Engine, tx: Tx): bool throws DbError {
+    // A read view (Engine.view) reads at the newest snapshot, whose versions nothing releases: it needs no pin.
+    if (tx.id < 0 && tx.snapshot >= self.clock) { return true; }
+    const pin = self.open.get(tx.id);
+    if (pin === undefined || pin !== tx.snapshot) {
+        throw dbError({ kind: "conflict" }, "persisted access requires its original live snapshot pin");
+    }
+    return true;
+}
+export function Engine.storedSchema(self: Engine, tx: Tx, name: string): Schema throws DbError {
+    self.requireStoredSnapshotPin(tx);
+    const schema = self.schemaIn(tx, name);
+    if (schema === undefined) { throw dbError({ kind: "missing" }, `no such table: ${name}`); }
+    return schema;
+}
+export function Engine.contextTable(self: Engine, tx: Tx, name: string): Table throws DbError {
+    self.storedSchema(tx, name);
+    const table = self.tableIn(tx, name);
+    if (table === undefined) { throw dbError({ kind: "missing" }, `no such table: ${name}`); }
+    return table;
+}
+/** The actor retains the returned physical row grant; the own-write path admits decoding
+ * before materialization and uses the existing operation/value codec. */
+export function Engine.seesWithContext(
+    self: Engine, tx: Tx, name: string, key: Value, storage: mut StorageContext, maxBytes: i64
+): Option<StoredRow> throws DbError {
+    let borrowed = tx;
+    return self.getWithContext(borrowed, name, key, storage, maxBytes);
+}
+/** The operations GROUP holds, its runs not named in the WAL yet and those that build among them. */
+function ChunkedTx.operations(self: ChunkedTx): i64 {
+    let n = self.writer.operations;
+    for (const run of self.adopting) { n += run.rows; }
+    for (const b of self.building) { n += b.rows; }
+    return n;
+}
+/** The commit error of a load whose own chunks hold one key twice (Engine.chunkedDistinct); the caller names the constraint. */
+const CHUNKED_DUPLICATE = "chunked load holds a key twice";
+export function Engine.beginChunkedWithContext(
+    self: mut Engine, tx: Tx, name: string, storage: mut StorageContext, policy: ResourcePolicy
+): ChunkedTx throws DbError {
+    self.sealHot(storage.pending);
+    storage.require();
+    const log = self.log; log.requirePublished().mapErr(ioFault);
+    self.requireStoredSnapshotPin(tx);
+    const canonical =
+        resourcePolicy(policy.memory, policy.temporary).mapErr(ioFault);
+    if (policy !== canonical) {
+        throw dbError({ kind: "limit" }, "chunked transaction requires canonical actor policy");
+    }
+    if (self.failed !== "" || self.standby) {
+        throw dbError({ kind: "stopped" }, "chunked transaction requires a healthy local primary");
+    }
+    // Reads at the current cut (an INSERT ... SELECT source) hold: nothing committed after them, and the load runs on this actor.
+    if (
+        tx.snapshot !== self.clock
+            || tx.ops.length !== 0
+            || tx.checks.length !== 0
+            || tx.locks.length !== 0
+            || tx.isolation === READ_SCOPE
+            || self.unsynced()
+            || self.committed !== self.clock
+    ) {
+        throw
+        dbError(
+            { kind: "conflict" }, "chunked transaction requires a new untouched registered cut and drained writer"
+        )
+        ;
+    }
+    if (self.clock >= 4611686018427387903 || self.wall < 0) {
+        throw dbError({ kind: "unsupported" }, "chunked transaction requires an available sequence");
+    }
+    if (self.names.get(name) === undefined) {
+        throw dbError({ kind: "missing" }, `no such table: ${name}`);
+    }
+    const groupIdentity = sys.randomBytes(32).mapErr(ioFault);
+    let writer = self.log.beginGroup(groupIdentity, self.nextTs(), self.wall).mapErr(ioFault);
+    let grant: ResourceLease | undefined = undefined;
+    try {
+        const lease = (
+            { kind: "scoped", scope: storage.scope } satisfies ResourceContext
+        ).reserve(policy.queryBytes * 4, 0); grant = lease;
+    } catch (error) {
+        try { self.log.abortGroup(writer); } catch (abortError) {
+            throw withCleanup(ioFault(error), `abort group failed: ${abortError.message()}`);
+        }
+        throw ioFault(error);
+    }
+    let original = tx;
+    original.checks.push({ kind: "catalog", revision: self.catalog });
+    original.checks.push({ kind: "scan", table: name });
+    return
+    {
+        tx: original,
+        table: name,
+        clock: self.clock,
+        catalog: self.catalog,
+        tables: self.tables,
+        next: self.nextSegment,
+        changed: 0,
+        writer: writer,
+        identity: storage.pending.identity,
+        grant: grant!,
+        policy: policy,
+        life: Memory.create<i64>(1),
+        revision: 1,
+        failed: "",
+        closed: false,
+        files: [],
+        firstRun: self.nextSegment,
+        hashes: keyHashes(),
+        deferred: false,
+        syncing: [],
+        adopting: [],
+        building: []
+    }
+    ;
+}
+function ChunkedTx.enter(self: mut ChunkedTx, storage: StorageContext): bool throws DbError {
+    let credits = storage.resources();
+    if (
+        self.closed
+            || self.revision !== Memory.load(self.life)
+            || self.revision <= 0
+            || self.revision === INF
+            || self.identity !== storage.pending.identity
+            || !credits.valid(self.grant)
+    ) {
+        throw dbError({ kind: "conflict" }, "chunked transaction capability is stale or belongs to another actor");
+    }
+    self.revision += 1;
+    Memory.store(self.life, self.revision);
+    return true;
+}
+export function ChunkedTx.at(self: ChunkedTx): i64 throws DbError {
+    for (const i of range(0, self.tables.length)) {
+        if (self.tables[i].schema.name === self.table) { return i; }
+    }
+    throw dbError({ kind: "missing" }, `no such table: ${self.table}`);
+}
+/** No commit passes a chunked group until it ends: its cut is the engine's. */
+function Engine.requireChunkedSource(self: Engine, group: ChunkedTx): bool throws DbError {
+    const pin = self.open.get(group.tx.id);
+    if (
+        pin === undefined
+            || pin !== group.tx.snapshot
+            || self.clock !== group.clock
+            || self.catalog !== group.catalog
+            || self.log.end !== group.writer.start
+            || self.log.received !== group.writer.received
+    ) {
+        throw dbError({ kind: "conflict" }, "chunked transaction source cut changed");
+    }
+    return true;
+}
+export function Engine.chunkBudget(self: Engine, schema: Schema, policy: ResourcePolicy): ChunkBudget {
+    let payload = policy.queryBytes - GROUP_HEADER_BYTES;
+    if (payload > GROUP_CHUNK_BYTES) { payload = GROUP_CHUNK_BYTES; }
+    payload -= 64;
+    if (self.history === "") { return {payload: payload, perPut: 0}; }
+    // The appendix holds the schema once (journalOpsAt); each entry then its kind, table, key and rows.
+    let schemaBytes = payload;
+    const n = schemaWireSize(schema, payload);
+    if (n !== undefined) { schemaBytes = n; }
+    return {payload: payload - schemaBytes - 32, perPut: 40 + schema.name.byteLength};
+}
+/** Whether a live row of the load's table, an earlier load's included, holds one of `keys` (in key order, Table.holdsAny). */
+export function Engine.chunkedHoldsAnyWithContext(
+    self: Engine, group: ChunkedTx, keys: Vec<Value>, storage: mut StorageContext
+): bool throws DbError {
+    // The load's own runs are left out: a chunk out of key order overlaps each earlier run, and each probe read them back from their
+    // files (a 100M-row COPY: 1,500 runs read per chunk). Its keys are checked against each other once, at the commit (chunkedDistinct).
+    storage.require();
+    const table = group.tables[group.at()].withoutRunsFrom(group.firstRun);
+    return table.holdsAny(keys, group.writer.sequence);
+}
+/** Which of `keys` table `name` holds live at the group's cut, keyed by encodeTuple([key]). */
+export function Engine.chunkedLiveKeysWithContext(
+    self: Engine, group: ChunkedTx, name: string, keys: Vec<Value>, storage: mut StorageContext
+): Map<bytes, bool> throws DbError {
+    storage.require();
+    for (const table of group.tables) {
+        if (table.schema.name === name) {
+            let out = new Map<bytes, bool>();
+            for (const key of keys) { out.set(encodeTuple([key]), table.find(key, group.tx.snapshot) >= 0); }
+            return out;
+        }
+    }
+    throw dbError({ kind: "missing" }, `no such table: ${name}`);
+}
+/** For each of `values`, whether a live row of the load's table, its earlier chunks included, holds it in unique
+ * index `index`; a value with a NULL holds nothing unless the index takes NULLs as equal. */
+export function Engine.chunkedUniqueHeldWithContext(
+    self: Engine, group: ChunkedTx, index: string, values: Vec<Vec<Value>>, storage: mut StorageContext
+): Vec<bool> throws DbError {
+    storage.require();
+    const table = group.tables[group.at()];
+    const at = table.secondaryNamed(index);
+    if (at < 0) { throw dbError({ kind: "corrupt" }, `table lacks its declared unique index ${index}`); }
+    let equal = false; for (const d of table.schema.indexes) { if (d.name === index) { equal = d.nullsEqual(); } }
+    let out: Vec<bool>= [];
+    for (const v of values) {
+        let anyNull = false;
+        for (const x of v) { if (x.isNull()) { anyNull = true; } }
+        out.push((equal || !anyNull) && table.lookup(at, v, group.writer.sequence).length > 0);
+    }
+    return out;
+}
+/** For each of `keys` (in key order: keySort), the live row of the load's table that holds it, or none: the runs are
+ * searched on every core (Table.locateSorted). The load's own runs are searched only for the keys marked in `suspect` (a
+ * hash a run of the load holds, ChunkedTx.hashes): each key searched every run of an unsorted load, 43 us a key. The table's delta is flushed first, as a run's staging does, so the locations stay until
+ * the chunk's superseding run attaches (Engine.stageChunkedFreshWithContext). */
+export function Engine.chunkedHeldRowsWithContext(
+    self: Engine, group: mut ChunkedTx, keys: Vec<Value>, suspect: Vec<bool>, storage: mut StorageContext
+): Vec<Option<HeldRow>> throws DbError {
+    storage.require();
+    const at = group.at();
+    if (group.tables[at].delta.rows > 0) {
+        let tables = group.tables; const none: Vec<Table>= []; group.tables = none;
+        const flushed = group.next; group.next += 1; tables[at].flush(flushed, false);
+        group.tables = tables;
+    }
+    const whole = group.tables[at]; const now = group.writer.sequence;
+    const table = whole.withoutRunsFrom(group.firstRun);
+    let out: Vec<Option<HeldRow>>= [];
+    const newest = table.locateSorted(keys);
+    // The rows are read a segment at a time (Table.rowsAt), not a row at a time.
+    let locs: Vec<i64> = []; let places: Vec<i64> = [];
+    for (const i of range(0, keys.length)) {
+        let loc = newest[i]; if (loc >= 0) { loc = table.seenAt(loc, now); }
+        out.push(undefined);
+        if (loc >= 0) { locs.push(loc); places.push(i); }
+    }
+    const rows = table.rowsAt(locs);
+    for (const k of range(0, locs.length)) {
+        out[places[k]] = {row: rows[k], loc: locs[k], own: table.beginAt(locs[k]) === now};
+    }
+    locs = []; places = [];
+    for (const i of range(0, keys.length)) {
+        if (!suspect[i] || out[i] !== undefined) { continue; }
+        const loc = whole.find(keys[i], now);
+        if (loc >= 0) { locs.push(loc); places.push(i); }
+    }
+    const own = whole.rowsAt(locs);
+    for (const k of range(0, locs.length)) {
+        out[places[k]] = {row: own[k], loc: locs[k], own: whole.beginAt(locs[k]) === now};
+    }
+    return out;
+}
+export function Engine.stageChunkedWithContext(
+    self: mut Engine, group: mut ChunkedTx, ops: Ops, storage: mut StorageContext
+): i64 throws DbError {
+    group.enter(storage);
+    if (group.failed !== "") {
+        throw
+        dbError({ kind: "conflict" }, `chunked transaction failed; rollback is required: ${group.failed}`)
+        ;
+    }
+    self.requireChunkedSource(group);
+    if (
+        ops.length < 1
+            || ops.length > group.policy.queryRows
+            || ops.byteLength() > group.policy.queryBytes
+            || ops.revision <= 0
+            || ops.length > JournalPosition.COMMIT_END - group.operations()
+    ) {
+        throw
+        dbError({ kind: "limit" }, "chunk operations exceed the selected row/byte/coordinate credit")
+        ;
+    }
+    // Each op's tag and table name are read, not the whole op: decoding every row to check its table was an eighth of a COPY.
+    for (const i of range(0, ops.length)) {
+        let r = ops.reader(i);
+        const tag = r.byte();
+        if (tag !== 1u && tag !== 2u) {
+            throw
+            dbError({ kind: "unsupported" }, "chunked transaction does not accept DDL or catalog objects")
+            ;
+        }
+        if (r.text() !== group.table) {
+            throw dbError({ kind: "unsupported" }, "chunked transaction is bound to one table");
+        }
+    }
+    let count: i64 = 0;
+    try { count = self.stageChunkedAdmitted(group, ops, storage); } catch (error) {
+        group.failed = error.message; throw error;
+    }
+    return count;
+}
+function Engine.stageChunkedAdmitted(
+    self: mut Engine, group: mut ChunkedTx, ops: Ops, storage: mut StorageContext
+): i64 throws DbError {
+    // Its operations number after the runs staged before it.
+    self.adoptRuns(group);
+    let projected = self;
+    projected.tables = group.tables;
+    projected.nextSegment = group.next;
+    projected.clock = group.writer.sequence;
+    projected.changed = 0;
+    projected.check(ops);
+    // A chunk is one WAL range: past it the append fails and stops the engine, so refuse it here.
+    let bound = group.policy.queryBytes - GROUP_HEADER_BYTES;
+    if (bound > GROUP_CHUNK_BYTES) { bound = GROUP_CHUNK_BYTES; }
+    const payload = projected.chunkRecord(
+        ops, group.writer.sequence, group.writer.wall, group.writer.operations, bound
+    );
+    self.requireChunkedSource(group);
+    self.admitGrowth(grows(ops), payload.length);
+    try {
+        self.log.appendGroupChunk(group.writer, ops.length, [payload]);
+    } catch (error) {
+        self.stop(`chunked WAL append failed: ${error.message()}`);
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    // The group lets its tables go while the chunk applies: shared with it, every page, directory and hash node the
+    // chunk wrote was copied first.
+    const none: Vec<Table>= []; group.tables = none;
+    for (const oi of range(0, ops.length)) { projected.applyOp(ops.at(oi), group.writer.sequence); }
+    group.tables = projected.tables; group.next = projected.nextSegment; group.changed += projected.changed;
+    self.evictChunked(group);
+    return group.writer.operations;
+}
+/** A load past the memory budget lets the oldest columns of the group's table go to their files as they fill, counted as
+ * Engine.evictCold counts (Table.heldBytes); a file a chunk wrote already is not written again. An abort or a crash
+ * before the commit leaves only files that a later checkpoint or open removes (Engine.retired). */
+function Engine.evictChunked(self: mut Engine, group: mut ChunkedTx): bool throws DbError {
+    if (self.cold[0].budget <= 0) { return true; }
+    const at = group.at();
+    // The group's runs and the cells share one budget: the group keeps what the cells leave, and nothing while the
+    // process's room is short. Each held the whole budget, and a keyed INSERT ... SELECT of 26M rows under 2.6 GB ended
+    // the server (R011) while the cells kept its source.
+    const meter = self.cold[0].meter;
+    let budget = self.cold[0].budget - meter.held.load();
+    if (meter.roomShort() || budget < 0) { budget = 0; }
+    let used: i64 = 0;
+    for (const t of group.tables) { used += t.heldBytes(); }
+    used += 8 * group.hashes.held;
+    // A chunk's key probe reads earlier runs back from their files (Table.runLocate): those columns count too and go first, least
+    // recently read first. Kept until the commit, they grew until the 100M ClickBench COPY stopped at the memory limit (R011).
+    let back: Vec<Vec<i64>>= [];
+    for (const si of range(0, group.tables[at].segments.length)) {
+        const part = group.tables[at].segments[si];
+        if (part.cold.length === 0) { continue; }
+        const bytes = part.cold[0].heldBytes();
+        if (bytes > 0) { used += bytes; back.push([part.cold[0].touched.load(), si, bytes]); }
+    }
+    back.sort((a, b) => { return a[0] < b[0]; });
+    for (const c of back) {
+        if (used <= budget) { break; }
+        group.tables[at].segments[c[1]].cold[0].release();
+        used -= c[2];
+    }
+    for (const si of range(0, group.tables[at].segments.length)) {
+        if (used <= budget) { break; }
+        const part = group.tables[at].segments[si];
+        if (part.cold.length > 0 || part.rows === 0) { continue; }
+        if (!self.cold[0].stored.includes(part.id) && !group.files.includes(part.id)) {
+            let syncing = group.syncing;
+            try {
+                writeRun(self.dir, syncing, part.id, [encode(part)]);
+            } catch (error) { group.syncing = syncing; throw ioFault(error); }
+            group.syncing = syncing;
+            group.files.push(part.id);
+        }
+        for (const c of part.columns) { used -= c.footprint(); }
+        // The segment is read back from its file next: the file's write ends first (writeRun).
+        let syncing = group.syncing;
+        try { waitRuns(syncing, 0); } catch (error) { group.syncing = syncing; throw ioFault(error); }
+        group.syncing = syncing;
+        const width = part.zones.length;
+        group.tables[at].makeCold(si, self.homeOf(part.id, width));
+    }
+    return true;
+}
+/** A fresh chunk: COLUMNS of the group's table, their rows in key order, with their KEYS (none for a hidden ROWID), which
+ * Conn.stageBulk proved no row holds and none twice, staged as one key run (columnRun). Its segment is built and encoded once: the WAL chunk
+ * carries those bytes (segmentChunkRecord) and the segment's file is the same bytes, named stored at the commit, so
+ * neither replay nor a checkpoint builds or encodes it again. Each row was an operation encoded for the WAL, decoded
+ * back and applied one by one, and the segment encoded again at the checkpoint. OLDS, when given, are the locations of the
+ * versions row r replaces (Conn.stageConflicted found them; the delta was flushed before, so they stay), and IMAGES their
+ * rows as columns: the run ends them as it attaches (Table.supersede), and the WAL chunk carries the images. An upsert of
+ * held keys put each changed row through the WAL, the primary tree and the delta, one by one on the engine's thread. */
+export function Engine.stageChunkedFreshWithContext(
+    self: mut Engine,
+    group: mut ChunkedTx,
+    parts: Vec<Vec<Column>>,
+    order: Vec<u32>,
+    keys: Vec<Value>,
+    olds: Vec<i64>,
+    images: Vec<Column>,
+    storage: mut StorageContext
+): i64 throws DbError {
+    group.enter(storage);
+    if (group.failed !== "") {
+        throw dbError({ kind: "conflict" }, `chunked transaction failed; rollback is required: ${group.failed}`);
+    }
+    self.requireChunkedSource(group);
+    let rows: i64 = 0; for (const p of parts) { if (p.length > 0) { rows += p[0].count(); } }
+    if (
+        rows < 1
+            || rows > group.policy.queryRows
+            || (keys.length > 0 && keys.length !== rows)
+            || (order.length > 0 && order.length !== rows)
+            || (olds.length > 0 && (olds.length !== rows || parts.length !== 1 || images.length !== parts[0].length))
+            || rows > JournalPosition.COMMIT_END - group.operations()
+    ) {
+        throw dbError({ kind: "limit" }, "chunk rows exceed the selected row/coordinate credit");
+    }
+    let count: i64 = 0;
+    try { count = self.stageFreshAdmitted(group, parts, order, rows, keys, olds, images); } catch (error) {
+        group.failed = error.message; throw error;
+    }
+    return count;
+}
+/** The most runs of a group or of a transaction's staged loads that build at once (Engine.stageFreshAdmitted): each holds
+ * its chunk's columns and encoded bytes until it attaches. */
+const BUILDS: i64 = 2;
+/** The build of chunk PARTS in ORDER (ROWS rows, their KEYS, OLDS and IMAGES) of TABLE as run ID at SEQUENCE, started on
+ * its thread. */
+function startBuild(
+    table: string,
+    schema: Schema,
+    parts: Vec<Vec<Column>>,
+    order: Vec<u32>,
+    rows: i64,
+    keys: Vec<Value>,
+    olds: Vec<i64>,
+    images: Vec<Column>,
+    sequence: i64,
+    wall: i64,
+    bound: i64,
+    id: i64
+): Building {
+    const ps = parts; const at = order; const ks = keys; const is = images;
+    const thread = Task.thread((): Built => {
+        return buildRun(table, schema, ps, at, ks, is, sequence, wall, bound, id);
+    });
+    return {
+        table: table,
+        schema: schema,
+        parts: parts,
+        order: order,
+        keys: keys,
+        olds: olds,
+        images: images,
+        sequence: sequence,
+        wall: wall,
+        bound: bound,
+        id: id,
+        rows: rows,
+        thread: thread
+    };
+}
+/** Run ID of chunk PARTS in ORDER: its pages joined, its segment built and encoded once, the WAL chunk record of those bytes
+ * (segmentChunkRecord) as its file holds it, summed, and its keys' hashes (each encoded on its core). */
+function buildRun(
+    table: string,
+    schema: Schema,
+    parts: Vec<Vec<Column>>,
+    order: Vec<u32>,
+    keys: Vec<Value>,
+    images: Vec<Column>,
+    sequence: i64,
+    wall: i64,
+    bound: i64,
+    id: i64
+): Built {
+    let columns = joinedColumns(parts, schema);
+    if (order.length > 0) {
+        const rows = order; const before = columns;
+        columns = Task.parallel(before.length, (c: i64): Column => { return before[c].gather(rows); });
+    }
+    const built = columnRun(schema, columns, sequence, id, false);
+    const data = encode(built.segment);
+    let imageData = b"";
+    if (images.length > 0) { imageData = encode(columnRun(schema, images, sequence, id, false).segment); }
+    let out: Built = {
+        run: built,
+        file: [],
+        rest: 0,
+        crc: 0u,
+        digest: b"",
+        hashes: [],
+        data: data.length,
+        images: imageData.length,
+        fits: false
+    };
+    let payload: Vec<bytes> = [];
+    try {
+        const record = segmentChunkRecord(table, schema, data, imageData, built.segment.rows, sequence, wall, bound);
+        payload = record;
+    } catch {
+        return out;
+    }
+    const held = keys;
+    let k: i64 = 1;
+    if (keys.length >= 8192) { k = Task.cores(); }
+    const pieces = k;
+    const hashed = Task.parallel(pieces, (p: i64): Vec<u64> => {
+        let hashes: Vec<u64>= [];
+        for (const i of range(held.length * p / pieces, held.length * (p + 1) / pieces)) {
+            hashes.push(encodeTuple([held[i]]).hash());
+        }
+        return hashes;
+    });
+    for (const part of hashed) { for (const h of part) { out.hashes.push(h); } }
+    // The run's file is its WAL chunk too, written once: its group names it at its next chunk or seal (adoptRuns), a
+    // deferred one at its transaction's COMMIT (appendStaged). Its rest is summed here, as it is in memory.
+    const rest = payload.slice(1, payload.length);
+    for (const part of rest) { out.rest += part.length; }
+    const sums = Task.parallel(2, (p: i64): bytes => {
+        if (p === 1) { let h = new Sha256(); for (const part of rest) { h.update(part); } return h.digest(); }
+        let crc = 0u; for (const part of rest) { crc = checksumAppend(crc, part); }
+        let sum = b""; writeU64LE(sum, crc); return sum;
+    });
+    out.file.push(stagedHead(payload[0])); for (const part of rest) { out.file.push(part); }
+    out.crc = sums[0].readU64LE(0); out.digest = sums[1]; out.fits = true;
+    return out;
+}
+/** What build B made; a fault of its thread is the load's error. */
+function Building.built(self: Building): Built throws DbError {
+    try {
+        const built = self.thread.join();
+        return built;
+    } catch {
+        throw dbError({ kind: "internal" }, "a load's run build failed");
+    }
+}
+/** The builds of the two halves of B's rows, COLUMNS in key order, as runs NEXT and NEXT + 1 (a wide COPY page past one
+ * WAL range); NEXT moves past them. */
+function Building.halves(self: Building, columns: Vec<Column>, next: mut i64): Vec<Building> throws DbError {
+    const rows = self.rows;
+    if (rows < 2) { throw dbError({ kind: "program_limit" }, "one load chunk's segment exceeds a WAL range"); }
+    const half = rows / 2;
+    let low: Vec<Column>= []; let high: Vec<Column>= [];
+    for (const c of columns) { low.push(c.range(0, half)); high.push(c.range(half, rows)); }
+    let lowKeys: Vec<Value>= []; let highKeys: Vec<Value>= [];
+    if (self.keys.length > 0) {
+        lowKeys = self.keys.slice(0, half);
+        highKeys = self.keys.slice(half, self.keys.length);
+    }
+    let lowOlds: Vec<i64>= []; let highOlds: Vec<i64>= [];
+    if (self.olds.length > 0) { lowOlds = self.olds.slice(0, half); highOlds = self.olds.slice(half, rows); }
+    let lowImages: Vec<Column>= []; let highImages: Vec<Column>= [];
+    for (const c of self.images) { lowImages.push(c.range(0, half)); highImages.push(c.range(half, rows)); }
+    const first = next; next += 2;
+    return [
+        startBuild(
+            self.table,
+            self.schema,
+            [low],
+            [],
+            half,
+            lowKeys,
+            lowOlds,
+            lowImages,
+            self.sequence,
+            self.wall,
+            self.bound,
+            first
+        ),
+        startBuild(
+            self.table,
+            self.schema,
+            [high],
+            [],
+            rows - half,
+            highKeys,
+            highOlds,
+            highImages,
+            self.sequence,
+            self.wall,
+            self.bound,
+            first + 1
+        )
+    ];
+}
+/** The file of built run B (BUILT): admitted, written and its sync started in SYNCING (writeRun); what its WAL chunk is to
+ * be (StagedRun). */
+function Engine.runFile(
+    self: mut Engine, b: Building, built: Built, syncing: mut Vec<Task.Promise<bool, IoError>>
+): StagedRun throws DbError {
+    let bytes: i64 = 0; for (const part of built.file) { bytes += part.length; }
+    self.admitGrowth(true, bytes);
+    try { writeRun(self.dir, syncing, b.id, built.file); } catch (error) { throw ioFault(error); }
+    return {
+        table: b.table,
+        id: b.id,
+        rows: b.rows,
+        data: built.data,
+        images: built.images,
+        rest: built.rest,
+        crc: built.crc,
+        digest: built.digest
+    };
+}
+function Engine.stageFreshAdmitted(
+    self: mut Engine,
+    group: mut ChunkedTx,
+    parts: Vec<Vec<Column>>,
+    order: Vec<u32>,
+    rows: i64,
+    keys: Vec<Value>,
+    olds: Vec<i64>,
+    images: Vec<Column>
+): i64 throws DbError {
+    const at = group.at(); const schema = group.tables[at].schema;
+    self.requireChunkedSource(group);
+    while (group.building.length >= BUILDS) { self.attachBuilt(group); }
+    let bound = group.policy.queryBytes - GROUP_HEADER_BYTES;
+    if (bound > GROUP_CHUNK_BYTES) { bound = GROUP_CHUNK_BYTES; }
+    const id = group.next; group.next += 1;
+    group.building.push(
+        startBuild(
+            group.table,
+            schema,
+            parts,
+            order,
+            rows,
+            keys,
+            olds,
+            images,
+            group.writer.sequence,
+            group.writer.wall,
+            bound,
+            id
+        )
+    );
+    return group.operations();
+}
+/** Attaches GROUP's oldest build to its table (Engine.stageFreshAdmitted): its file written, its WAL chunk to be. A run
+ * past one WAL range builds again as two, in its place. */
+function Engine.attachBuilt(self: mut Engine, group: mut ChunkedTx): bool throws DbError {
+    const b = group.building[0]; group.building = group.building.slice(1, group.building.length);
+    const built = b.built();
+    if (!built.fits) {
+        let next = group.next; let halves = b.halves(built.run.segment.columns, next); group.next = next;
+        for (const later of group.building) { halves.push(later); }
+        group.building = halves; return true;
+    }
+    let syncing = group.syncing; const run = self.runFile(b, built, syncing); group.syncing = syncing;
+    group.adopting.push(run);
+    group.files.push(b.id);
+    self.addHashes(group.hashes, built.hashes);
+    const at = group.at();
+    // The group lets its tables go while the run attaches, so what it changes is not copied first.
+    let tables = group.tables; const none: Vec<Table>= []; group.tables = none;
+    if (tables[at].delta.rows > 0) { const flushed = group.next; group.next += 1; tables[at].flush(flushed, false); }
+    tables[at].attachRun(built.run.segment, built.run.low, built.run.high, group.writer.sequence, true);
+    if (b.olds.length > 0) { tables[at].supersede(built.run.segment, b.olds, group.writer.sequence); }
+    group.tables = tables;
+    group.changed += b.rows;
+    return self.evictChunked(group);
+}
+/** Attaches every build of GROUP: before what reads its runs (a probe of its unique indexes or foreign keys, an upsert,
+ * its next chunk of operations, its commit). */
+export function Engine.attachBuilds(self: mut Engine, group: mut ChunkedTx): bool throws DbError {
+    while (group.building.length > 0) { self.attachBuilt(group); }
+    return true;
+}
+/** Ends the oldest build of staged LOAD as a cold run of the load: its file written, its WAL chunk to be. */
+function Engine.finishStaged(self: mut Engine, load: mut StagedLoad): bool throws DbError {
+    const b = load.building[0]; load.building = load.building.slice(1, load.building.length);
+    const built = b.built();
+    if (!built.fits) {
+        let next = self.nextSegment;
+        let halves = b.halves(built.run.segment.columns, next);
+        self.nextSegment = next;
+        for (const later of load.building) { halves.push(later); }
+        load.building = halves; return true;
+    }
+    let syncing = load.syncing; const run = self.runFile(b, built, syncing); load.syncing = syncing;
+    load.adopting.push(run);
+    self.addHashes(load.hashes, built.hashes);
+    let s = built.run.segment;
+    s.columns = [];
+    s.cold = [self.homeOf(s.id, s.zones.length)];
+    s.text = s.cold[0].adopt(s.text);
+    load.runs.push(s); load.low.push(built.run.low); load.high.push(built.run.high);
+    return true;
+}
+function Engine.chunkRecord(
+    self: Engine, ops: Ops, sequence: i64, wall: i64, operationStart: i64, maxBytes: i64
+): bytes throws DbError {
+    // A chunk carries reversible images whenever the engine has a durable history, as a commit does.
+    const journaling = self.history !== "";
+    let head = b"";
+    let flags = u64(sequence);
+    if (journaling) { flags |= JOURNAL_FLAG; }
+    if (wall > 0) { flags |= WALL_FLAG; }
+    writeU64LE(head, flags);
+    if (wall > 0) { writeU64LE(head, u64(wall)); }
+    if (journaling) { writeU64LE(head, u64(head.length + 8 + 4 + ops.byteLength())); }
+    writeU32LE(head, u64(ops.length));
+    let journal: JournalEncoding = {sections: [], length: 0, decoded: []};
+    const none: Vec<string>= [];
+    if (journaling) {
+        journal = self.journalOpsAt(
+            ops, sequence, operationStart, head.length, maxBytes - head.length - ops.byteLength(), none, []);
+    }
+    if (head.length + ops.byteLength() + journal.length > maxBytes) {
+        throw dbError({ kind: "limit" }, "one operation chunk and reversible images exceed query credit");
+    }
+    let payload = head;
+    for (const part of ops.encoded.data) { payload += part; }
+    for (const section of journal.sections) { for (const part of section) { payload += part; } }
+    return payload;
+}
+/** Whether the load's chunks hold distinct keys: each chunk was distinct in itself (Conn.stageBulk), so a key twice is two equal
+ * hashes after one sort; only then are the runs read back to compare the keys themselves. */
+function Engine.chunkedDistinct(self: Engine, group: mut ChunkedTx): bool throws DbError {
+    const hashes = group.hashes;
+    group.hashes = keyHashes();
+    try { self.twiceOf(group, hashes); } finally { self.dropHashes(hashes); }
+    return true;
+}
+/** chunkedDistinct of GROUP's HASHES. */
+function Engine.twiceOf(self: Engine, group: ChunkedTx, hashes: KeyHashes): bool throws DbError {
+    if (hashes.count < 2) { return true; }
+    const t = group.tables[group.at()];
+    // Runs whose key ranges meet none of the others hold no key twice: keySort refused a chunk that did (a load in key order).
+    if (t.runsApartFrom(group.firstRun)) { return true; }
+    const twice = self.twice(hashes);
+    if (twice.size() === 0) { return true; } let seen = new Map<bytes, bool>();
+    for (const run of t.runs) {
+        if (run.id < group.firstRun) { continue; }
+        const s = t.segments[t.positions.get(run.id)!];
+        // runKey reads the key columns alone back from a cold run (Segment.column).
+        for (const r of range(0, s.rows)) {
+            const named = encodeTuple([runKey(t.schema, s, r)]);
+            if (!twice.has(named.hash())) { continue; }
+            if (seen.has(named)) {
+                throw reasoned({ kind: "unique" }, CHUNKED_KEY_TWICE, CHUNKED_DUPLICATE);
+            }
+            seen.set(named, true);
+        }
+    }
+    return true;
+}
+export function KeyHashes.add(self: mut KeyHashes, hashes: Vec<u64>): void {
+    for (const h of hashes) { self.parts[i64(h >> 58u)].push(h); }
+    self.count += hashes.length; self.held += hashes.length;
+}
+export function KeyHashes.addAll(self: mut KeyHashes, other: KeyHashes): void {
+    for (const p of range(0, KEY_HASH_PARTS)) {
+        self.add(other.parts[p]);
+        for (const r of other.spilled[p]) { self.spilled[p].push(r); }
+    }
+    self.count += other.count - other.held;
+}
+/** The hashes in memory past an eighth of the cells' budget go to a spill file, a range a part: a load keeps memory by
+ * the budget, not by its rows. */
+const HASH_SPILL_SHARE: i64 = 8;
+/** Adds HASHES to TARGET, and spills its parts when they hold more than their share (HASH_SPILL_SHARE). */
+export function Engine.addHashes(self: Engine, target: mut KeyHashes, hashes: Vec<u64>): bool throws DbError {
+    target.add(hashes);
+    const budget = self.cold[0].budget;
+    if (budget <= 0 || 8 * target.held <= budget / HASH_SPILL_SHARE) { return true; }
+    const name = spillName(self.cold[0].meter.clock.fetchAdd(1) + 1);
+    const file = self.dir.open(name, WRITE | CREATE | TRUNCATE).mapErr(ioFault);
+    let at: i64 = 0; let failure: IoError | undefined = undefined;
+    for (const p of range(0, KEY_HASH_PARTS)) {
+        if (target.parts[p].length === 0) { continue; }
+        let data = b"";
+        for (const h of target.parts[p]) { writeU64LE(data, h); }
+        try { file.writeExact(at, data); } catch (error) { failure = error; break; }
+        target.spilled[p].push({name: name, offset: at, length: data.length}); at += data.length;
+        const none: Vec<u64>= []; target.parts[p] = none; target.sorted[p] = 0;
+    }
+    const closed = file.dispose();
+    if (failure !== undefined) { throw ioFault(failure); }
+    if (!closed) { throw ioFault(osError(IO_FAILURE)); }
+    target.held = 0;
+    return true;
+}
+/** Removes the spill files of HASHES (Engine.addHashes); a crash leaves them to the next open. */
+export function Engine.dropHashes(self: Engine, hashes: KeyHashes): void {
+    let names: Vec<string>= [];
+    for (const part of hashes.spilled) {
+        for (const r of part) { if (!names.includes(r.name)) { names.push(r.name); } }
+    }
+    for (const name of names) {
+        try { self.dir.remove(name); } catch (error) {
+            if (error.code !== -2) { console.log(`vokdb: failed to remove spill file ${name}: ${error.message()}`); }
+        }
+    }
+}
+/** PART, sorted up to FROM, sorted whole: its tail sorted and merged into its head. */
+function sortedPart(part: Vec<u64>, from: i64): Vec<u64> {
+    if (from === part.length) { return part; }
+    let tail = part.slice(from, part.length);
+    tail.sort((a, b) => { return a < b; });
+    if (from === 0) { return tail; }
+    let out: Vec<u64>= Vec.withCapacity<u64>(part.length); let a: i64 = 0; let b: i64 = 0;
+    while (a < from || b < tail.length) {
+        if (b === tail.length || (a < from && part[a] <= tail[b])) { out.push(part[a]); a += 1; }
+        else { out.push(tail[b]); b += 1; }
+    }
+    return out;
+}
+/** Each part sorted whole (sortedPart), a wave of parts a core at a time: the copies one wave makes are all the
+ * memory it adds. */
+export function KeyHashes.settle(self: mut KeyHashes): void {
+    const wave = Task.cores();
+    for (let first: i64 = 0; first < KEY_HASH_PARTS; first += wave) {
+        let n = KEY_HASH_PARTS - first; if (n > wave) { n = wave; }
+        const parts = self.parts; const sorted = self.sorted; const base = first;
+        const done = Task.parallel(n, (i: i64): Vec<u64> => { return sortedPart(parts[base + i], sorted[base + i]); });
+        for (const i of range(0, n)) { self.parts[first + i] = done[i]; self.sorted[first + i] = done[i].length; }
+    }
+}
+/** Whether H may be among the hashes, which KeyHashes.settle sorted: a part with spilled hashes may hold any. */
+export function KeyHashes.holds(self: KeyHashes, h: u64): bool {
+    if (self.spilled[i64(h >> 58u)].length > 0) { return true; }
+    const part = self.parts[i64(h >> 58u)]; let lo: i64 = 0; let hi = part.length;
+    while (lo < hi) { const mid = (lo + hi) / 2; if (part[mid] < h) { lo = mid + 1; } else { hi = mid; } }
+    return lo < part.length && part[lo] === h;
+}
+/** The hashes of HASHES that occur twice, a wave of parts a core at a time (KeyHashes.settle), their spilled ranges read
+ * back a wave at a time and their sorted copies not kept. */
+export function Engine.twice(self: Engine, hashes: KeyHashes): Map<u64, bool> throws DbError {
+    const wave = Task.cores(); let twice = new Map<u64, bool>();
+    for (let first: i64 = 0; first < KEY_HASH_PARTS; first += wave) {
+        let n = KEY_HASH_PARTS - first; if (n > wave) { n = wave; }
+        let read: Vec<Vec<bytes>>= [];
+        for (const i of range(0, n)) {
+            let each: Vec<bytes>= [];
+            for (const r of hashes.spilled[first + i]) {
+                each.push(self.dir.readRange(r.name, r.offset, r.length, r.length).mapErr(ioFault));
+            }
+            read.push(each);
+        }
+        const parts = hashes.parts; const sorted = hashes.sorted; const base = first; const back = read;
+        const found = Task.parallel(n, (i: i64): Vec<u64> => {
+            let held = parts[base + i]; let from = sorted[base + i];
+            if (back[i].length > 0) {
+                let all: Vec<u64>= [];
+                for (const data of back[i]) {
+                    for (let at = 0; at < data.length; at += 8) { all.push(data.readU64LE(at)); }
+                }
+                for (const h of held) { all.push(h); }
+                held = all; from = 0;
+            }
+            const part = sortedPart(held, from);
+            let out: Vec<u64>= [];
+            for (const k of range(1, part.length)) { if (part[k] === part[k - 1]) { out.push(part[k]); } }
+            return out;
+        });
+        for (const part of found) { for (const h of part) { twice.set(h, true); } }
+    }
+    return twice;
+}
+export function Engine.commitChunkedWithContext(
+    self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext
+): i64 throws DbError {
+    group.enter(storage);
+    if (group.failed !== "" || group.operations() < 1) {
+        throw
+        dbError({ kind: "conflict" }, "chunked transaction has no successful outcome; rollback is required")
+        ;
+    }
+    self.requireChunkedSource(group);
+    if (self.failed !== "" || self.standby) {
+        throw dbError({ kind: "stopped" }, "chunked publication requires a healthy local primary");
+    }
+    self.validate(group.tx);
+    self.attachBuilds(group);
+    self.chunkedDistinct(group);
+    let syncing = group.syncing;
+    try { waitRuns(syncing, 0); } catch (error) {
+        group.syncing = syncing;
+        throw dbError({ kind: "io" }, `chunked run sync failed: ${error.message()}`);
+    }
+    group.syncing = syncing;
+    self.adoptRuns(group);
+    try {
+        self.log.sealGroup(group.writer);
+    } catch (error) {
+        self.stop(`chunked commit durability is uncertain; reopen required: ${error.message()}`);
+        group.failed = self.failed;
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    const sequence = group.writer.sequence;
+    // The index entries the group's runs kept back go into their trees before its tables are the engine's.
+    for (const i of range(0, group.tables.length)) {
+        if (group.tables[i].indexLoads.length > 0) {
+            self.metrics.add(INDEX_LOADS, 1);
+            group.tables[i].settleIndexLoads();
+        }
+    }
+    self.tables = group.tables;
+    self.nextSegment = group.next;
+    self.changed += group.changed;
+    self.clock = sequence;
+    self.finishApply(sequence, true, true);
+    for (const id of group.files) { self.cold[0].stored.push(id); } group.files = [];
+    try {
+        const end = self.log.publishGroup(group.writer);
+        self.syncedEnd = end;
+        self.durable = sequence;
+    } catch (error) {
+        self.stop(`durable chunked commit could not publish its cut: ${error.message()}`);
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    self.committed = sequence;
+    self.open.delete(group.tx.id);
+    self.release(group.tx);
+    self.closeChunked(group, storage);
+    return sequence;
+}
+/** Names GROUP's staged runs its next WAL chunks, in order, once their files are synced (Log.adoptGroupChunks): each
+ * run's record prefix gets the group's sequence and wall. A failure stops the engine, as a failed WAL append does. */
+function Engine.adoptRuns(self: mut Engine, group: mut ChunkedTx): bool throws DbError {
+    self.attachBuilds(group);
+    if (group.adopting.length === 0) { return true; }
+    let syncing = group.syncing;
+    try { waitRuns(syncing, 0); } catch (error) {
+        group.syncing = syncing;
+        throw dbError({ kind: "io" }, `chunked run sync failed: ${error.message()}`);
+    }
+    group.syncing = syncing;
+    let files: Vec<ChunkFile> = [];
+    for (const run of group.adopting) {
+        files.push(
+            {
+                name: segmentName(run.id),
+                operations: run.rows,
+                prefix: segmentChunkPrefix(
+                    run.table, run.data, run.images, run.rows, group.writer.sequence, group.writer.wall
+                ),
+                rest: run.rest,
+                crc: run.crc,
+                digest: run.digest
+            }
+        );
+    }
+    try {
+        self.log.adoptGroupChunks(group.writer, files);
+    } catch (error) {
+        self.stop(`chunked WAL append failed: ${error.message()}`);
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    group.adopting = [];
+    return true;
+}
+/** Ends GROUP after a failure: rolled back while the engine runs, released when it stopped (its WAL is then uncertain).
+ * A commit that failed before its seal leaves the group open: its writer held the log, and every later commit failed.
+ * Its own failure goes with the first one (withCleanup); it was dropped. */
+export function Engine.failChunkedWithContext(
+    self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext
+): bool throws DbError {
+    if (group.closed) { return true; }
+    if (self.failed === "") { return self.abortChunkedWithContext(group, storage); }
+    return self.releaseStoppedChunkedWithContext(group, storage);
+}
+/** Ends staging group GROUP (deferred: it wrote no WAL) and gives its runs as a load. Their segment ids stay taken and
+ * their files stay; the group's other files (an evicted flush of the table's delta) go. */
+export function Engine.stagedOfChunked(
+    self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext
+): StagedLoad throws DbError {
+    // A run that supersedes rows (an upsert) attaches to the group, which ends them; the others build on with the load.
+    for (const b of group.building) { if (b.olds.length > 0) { self.attachBuilds(group); break; } }
+    const at = group.at(); const t = group.tables[at];
+    let load: StagedLoad = {
+        table: group.table,
+        runs: [],
+        low: [],
+        high: [],
+        hashes: group.hashes,
+        rows: 0,
+        lastWrite: 0,
+        catalog: self.catalog,
+        syncing: [],
+        adopting: group.adopting,
+        building: group.building
+    };
+    group.adopting = []; group.building = [];
+    for (const b of load.building) { load.rows += b.rows; }
+    const i = self.names.get(group.table);
+    if (i !== undefined) { load.lastWrite = self.tables[i].lastWrite; }
+    let kept: Vec<i64>= [];
+    for (const run of t.runs) {
+        if (run.id < group.firstRun) { continue; } let s = t.segments[t.positions.get(run.id)!];
+        if (s.cold.length === 0) {
+            s.columns = [];
+            s.cold = [self.homeOf(s.id, s.zones.length)];
+            s.text = s.cold[0].adopt(s.text);
+        }
+        load.runs.push(s); load.low.push(run.low); load.high.push(run.high); load.rows += s.rows; kept.push(s.id);
+    }
+    let others: Vec<i64>= [];
+    for (const id of group.files) { if (!kept.includes(id)) { others.push(id); } }
+    group.files = others;
+    // The runs' files sync while the statements after this one run, and the COMMIT waits for them (settleStaged): waited
+    // here, each batch of a streamed COPY held the server's thread for its files' fsync (2M ClickBench rows). A group that
+    // retires a file (an evicted flush) waits here, before the file can go.
+    if (others.length === 0) { load.syncing = group.syncing; group.syncing = []; }
+    group.hashes = keyHashes();
+    if (group.next > self.nextSegment) { self.nextSegment = group.next; }
+    self.abortChunkedWithContext(group, storage);
+    return load;
+}
+/** Each run of LOAD into GROUP: its file becomes its WAL chunk at the seal (Engine.adoptRuns), not read or written
+ * again, and it joins the table at the group's sequence. */
+function Engine.appendStaged(self: mut Engine, group: mut ChunkedTx, load: StagedLoad): bool throws DbError {
+    const at = group.at(); const sequence = group.writer.sequence;
+    for (const run of load.runs) { if (run.id < group.firstRun) { group.firstRun = run.id; } }
+    self.requireChunkedSource(group);
+    for (const run of load.adopting) { group.adopting.push(run); }
+    for (const k of range(0, load.runs.length)) {
+        let s = load.runs[k];
+        group.files.push(s.id); s.begin = []; s.maxBegin = sequence;
+        let tables = group.tables; const none: Vec<Table>= []; group.tables = none;
+        if (tables[at].delta.rows > 0) {
+            const flushed = group.next;
+            group.next += 1;
+            tables[at].flush(flushed, false);
+        }
+        tables[at].attachRun(s, load.low[k], load.high[k], sequence, true);
+        group.tables = tables;
+        group.changed += s.rows;
+    }
+    group.hashes.addAll(load.hashes);
+    return true;
+}
+/** Commits LOADS, one for each table, and WRITES, the rows the transaction put into other tables (one Ops for each), as
+ * one chunked group, as an autocommit COPY commits. None when the engine cannot begin a group now (a commit awaits its
+ * sync); a serialization failure when a table or the catalog changed since it was staged, since staging probed the keys
+ * the table held then. A table whose load holds a key twice is DUPLICATE. On an error the loads' files are let go. */
+export function Engine.commitStagedWithContext(
+    self: mut Engine,
+    loads: Vec<StagedLoad>,
+    writes: Vec<Ops>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    duplicate: mut string
+): Option<i64> throws DbError {
+    for (const load of loads) {
+        let failure: DbError | undefined = undefined;
+        const i = self.names.get(load.table);
+        if (i === undefined) { failure = dbError({ kind: "missing" }, `no such table: ${load.table}`); } else {
+            if (self.catalog !== load.catalog || self.tables[i].lastWrite !== load.lastWrite) {
+                failure = dbError(
+                    { kind: "conflict" },
+                    `could not serialize access: ${load.table} changed while this transaction loaded it`
+                );
+            }
+        }
+        const error2 = failure;
+        if (error2 !== undefined) { for (const l of loads) { self.dropStaged(l); } throw error2; }
+    }
+    const fresh = self.beginWrite();
+    let begun: ChunkedTx | undefined = undefined;
+    try { begun = self.beginChunkedWithContext(fresh, loads[0].table, storage, policy); } catch {
+        self.abandon(fresh); return undefined;
+    }
+    let group = begun!;
+    for (const w of writes) {
+        const matched = w.at(0);
+        switch (matched.kind) {
+            case "put": {
+                const table = matched.table;
+                group.table = table;
+                group.tx.checks.push({ kind: "scan", table });
+                break;
+            }
+            case "delete": { break; } case "drop": { break; } case "schema": { break; } case "object": { break; }
+        }
+        try {
+            self.stageWrites(group, w, storage);
+        } catch (error) {
+            try { self.failStaged(group, loads, 0, storage); } catch (e) { throw withCleanup(error, e.message); }
+            throw error;
+        }
+    }
+    group.table = loads[0].table;
+    for (const j of range(0, loads.length)) {
+        // Each table's keys are told apart alone (chunkedDistinct): the next table starts its own hashes and first run.
+        if (j > 0) {
+            try { self.chunkedDistinct(group); } catch (error) {
+                duplicate = group.table;
+                try { self.failStaged(group, loads, j, storage); } catch (e) { throw withCleanup(error, e.message); }
+                throw error;
+            }
+            group.table = loads[j].table;
+            group.hashes = keyHashes();
+            group.firstRun = group.next;
+            group.tx.checks.push({ kind: "scan", table: loads[j].table });
+        }
+        try {
+            self.appendStaged(group, loads[j]);
+        } catch (error) {
+            try { self.failStaged(group, loads, j, storage); } catch (e) { throw withCleanup(error, e.message); }
+            throw error;
+        }
+    }
+    duplicate = group.table;
+    try {
+        const sequence = self.commitChunkedWithContext(group, storage);
+        return sequence;
+    } catch (error) {
+        try { self.failChunkedWithContext(group, storage); } catch (e) { throw withCleanup(error, e.message); }
+        throw error;
+    }
+}
+/** Stages OPS, rows of one table, into GROUP in chunks well within its credit: its WAL range holds each chunk with its
+ * journal (Engine.stageChunkedWithContext). */
+function Engine.stageWrites(
+    self: mut Engine, group: mut ChunkedTx, ops: Ops, storage: mut StorageContext
+): bool throws DbError {
+    let bound = group.policy.queryBytes - GROUP_HEADER_BYTES;
+    if (bound > GROUP_CHUNK_BYTES) { bound = GROUP_CHUNK_BYTES; }
+    let chunk = operationBatch();
+    for (const i of range(0, ops.length)) {
+        const op = ops.at(i); const size = operationWireSize(op, bound) ?? bound;
+        if (chunk.length > 0 && (chunk.length >= group.policy.queryRows || chunk.byteLength() + size > bound / 4)) {
+            self.stageChunkedWithContext(group, chunk, storage);
+            chunk = operationBatch();
+        }
+        chunk.push(op);
+    }
+    if (chunk.length > 0) { self.stageChunkedWithContext(group, chunk, storage); }
+    return true;
+}
+/** Ends GROUP after a failure at LOADS[FROM]: the runs of that load and the ones after it that it did not take go too. */
+function Engine.failStaged(
+    self: mut Engine, group: mut ChunkedTx, loads: Vec<StagedLoad>, from: i64, storage: mut StorageContext
+): bool throws DbError {
+    for (const k of range(from, loads.length)) {
+        for (const s of loads[k].runs) {
+            if (!group.files.includes(s.id)) { self.retire(s.id); }
+        }
+    }
+    return self.failChunkedWithContext(group, storage);
+}
+/** Lets LOAD go: its files are retired with the next checkpoint's, after their syncs end. */
+export function Engine.dropStaged(self: mut Engine, load: StagedLoad): void {
+    for (const b of load.building) {
+        try { b.thread.join(); } catch (error) {
+            console.log(`vokdb: staged build join failed during drop: ${error.summary()}`);
+        }
+    }
+    try { joinSyncs(load.syncing); } catch (error) {
+        console.log(`vokdb: staged run sync failed during drop: ${error.message()}`);
+    }
+    for (const s of load.runs) { self.retire(s.id); }
+    self.dropHashes(load.hashes);
+}
+/** Ends the builds of LOADS (Engine.finishStaged) and waits for the syncs of their run files (StagedLoad.syncing), the
+ * oldest first: ALL of them, as a COMMIT names the files only once they are durable, else until BUILDS builds and
+ * RUN_SYNCS syncs run on. Waited for each statement, every earlier load's sync was 2.6 s of a 10M-row COPY's thread. The
+ * first failure of a sync, after the waited ones ended. */
+export function Engine.settleStaged(self: mut Engine, loads: mut Vec<StagedLoad>, all: bool): bool throws DbError {
+    let builds: i64 = 0; for (const load of loads) { builds += load.building.length; }
+    for (const k of range(0, loads.length)) {
+        while (loads[k].building.length > 0 && builds > (all ? 0 : BUILDS - 1)) {
+            let load = loads[k]; const before = load.building.length;
+            self.finishStaged(load);
+            builds += load.building.length - before; loads[k] = load;
+        }
+    }
+    const left = all ? 0 : RUN_SYNCS;
+    let failure: IoError | undefined = undefined;
+    let running: i64 = 0; for (const load of loads) { running += load.syncing.length; }
+    for (const k of range(0, loads.length)) {
+        if (running <= left) { break; }
+        const syncs = loads[k].syncing;
+        const n = running - left < syncs.length ? running - left : syncs.length;
+        try { joinSyncs(syncs.slice(0, n)); } catch (error) { if (failure === undefined) { failure = error; } }
+        loads[k].syncing = syncs.slice(n, syncs.length); running -= n;
+    }
+    const error2 = failure;
+    if (error2 !== undefined) { throw ioFault(error2); } else { return true; }
+}
+export function Engine.abortChunkedWithContext(
+    self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext
+): bool throws DbError {
+    group.enter(storage);
+    if (group.writer.sealed || group.writer.poisoned) {
+        throw
+        dbError({ kind: "stopped" }, "chunked durability is uncertain; rollback cannot erase its WAL")
+        ;
+    }
+    try {
+        self.log.abortGroup(group.writer);
+    } catch (error) {
+        self.stop(`chunked rollback storage failed: ${error.message()}`);
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    self.open.delete(group.tx.id); self.release(group.tx); return self.closeChunked(group, storage);
+}
+/** Stop cleanup releases actor handles without truncating uncertain WAL: only a reopen decides the durable outcome. */
+export function Engine.releaseStoppedChunkedWithContext(
+    self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext
+): bool throws DbError {
+    group.enter(storage);
+    if (self.failed === "") {
+        throw dbError({ kind: "conflict" }, "uncertain chunk cleanup requires the stopped Engine");
+    }
+    self.open.delete(group.tx.id);
+    self.release(group.tx);
+    return self.closeChunked(group, storage);
+}
+function Engine.closeChunked(
+    self: mut Engine, group: mut ChunkedTx, storage: mut StorageContext
+): bool throws DbError {
+    // A build or a sync still running ends before its file can be retired.
+    for (const b of group.building) {
+        try { b.thread.join(); } catch (error) {
+            console.log(`vokdb: chunked build join failed during close: ${error.summary()}`);
+        }
+    }
+    group.building = [];
+    let syncing = group.syncing;
+    try { waitRuns(syncing, 0); } catch (error) {
+        console.log(`vokdb: chunked run sync wait failed during close: ${error.message()}`);
+    }
+    group.syncing = syncing;
+    for (const id of group.files) { self.retire(id); }
+    group.files = [];
+    self.dropHashes(group.hashes); group.hashes = keyHashes();
+    group.tables = [];
+    group.closed = true;
+    Memory.store(group.life, 0);
+    const context: ResourceContext = { kind: "scoped", scope: storage.scope };
+    const grant = group.grant; return context.release(grant).mapErr(ioFault);
+}
+/** Applies a sealed grouped commit: every chunk's operations at the group's sequence, then its end. */
+export function Engine.replayGroup(self: mut Engine, commit: CommitRange, context: ReadResources): i64 throws DbError {
+    switch (commit.kind) {
+        case "single": { const frame = commit.frame; return self.replayRange(frame, context); }
+        case "group": {
+            const start = commit.start;
+            const sequence = commit.sequence;
+            const operations = commit.operations;
+            if (sequence <= self.clock) {
+                throw dbError(
+                    { kind: "corrupt" },
+                    `grouped commit ${sequence} is not after ${self.clock}`
+                );
+            }
+            let physical: RecoveryCursor = {at: start, from: start}; let operationStart: i64 = 0;
+            while (true) {
+                const chunk = self.log.groupChunk(commit, physical, context).mapErr(ioFault);
+                if (chunk === undefined) { break; }
+                const frame = chunk;
+                const log = self.log;
+                let read = log.commitChunk(commit, frame, context).mapErr(ioFault);
+                let r = read.reader;
+                let closeError: IoError | undefined = undefined;
+                try { operationStart += self.replayChunk(r, frame.lsn, sequence, operationStart); } finally {
+                    try { r.dispose(); } catch (e) { closeError = e; }
+                }
+                if (closeError !== undefined) { throw ioFault(closeError); }
+            }
+            if (operationStart !== operations) {
+                throw dbError({ kind: "corrupt" }, "grouped commit operation total mismatch");
+            }
+            self.finishApply(sequence, false, true); self.clock = sequence; return sequence;
+        }
+    }
+}
+/** A segment chunk of grouped commit SEQUENCE, validated whole, attached as the key run it was (Table.attachRun): no
+ * row is applied one by one. Its row count. */
+function Engine.replaySegmentChunk(
+    self: mut Engine, r: mut Reader, head: RecordHead, lsn: i64, sequence: i64, version: i64
+): i64 throws DbError {
+    const count = i64(r.word32()); if (r.bad || count <= 0) { throw recoveryError(r, lsn); }
+    const chunk = readSegmentChunk(r, count, version);
+    if (r.at !== head.journal) { throw recoveryError(r, lsn); }
+    const appendix = readJournalAppendix(r);
+    if (appendix.version !== version || appendix.count !== count || r.bad || !r.done()) {
+        throw recoveryError(r, lsn);
+    }
+    let state = new Map<string, bool>();
+    try {
+        self.checkCatalogOp(1u, chunk.name, state);
+    } catch (e) {
+        throw dbError({ kind: "corrupt" }, `log record at ${lsn}: ${e.message}`);
+    }
+    const i = self.names.get(chunk.name)!;
+    let s = chunk.segment;
+    s.id = self.takeSegment();
+    // Its rows begin at the group's sequence: a load its transaction staged before others committed holds an earlier one.
+    s.begin = []; s.maxBegin = sequence;
+    if (self.tables[i].delta.rows > 0) {
+        self.tables[i].flush(self.takeSegment(), false);
+    }
+    // A superseding chunk's rows replace the newest versions of their keys, found before the run attaches.
+    let olds: Vec<i64>= [];
+    if (chunk.images !== undefined) {
+        const schema = self.tables[i].schema;
+        for (const k of range(0, count)) { olds.push(self.tables[i].locate(keyAt(schema, s.columns, k))); }
+    }
+    const bounds = runBounds(self.tables[i].schema, s);
+    self.tables[i].attachRun(s, bounds[0], bounds[1], sequence, false);
+    if (olds.length > 0) { self.tables[i].supersede(s, olds, sequence); }
+    self.changed += count;
+    return count;
+}
+/** One chunk of grouped commit `sequence`, validated whole before its operations apply; its operation count. */
+function Engine.replayChunk(
+    self: mut Engine, r: mut Reader, lsn: i64, sequence: i64, operationStart: i64
+): i64 throws DbError {
+    const head = recordHead(r);
+    const version = r.bad || head.ts !== sequence ? 0 : segmentChunkVersion(r, head);
+    if (version > 0) { return self.replaySegmentChunk(r, head, lsn, sequence, version); }
+    const count = r.count(2); const start = r.at;
+    if (r.bad || head.journal < 0 || head.journal > r.length || head.ts !== sequence) {
+        throw recoveryError(r, lsn);
+    }
+    let state = new Map<string, bool>();
+    for (const i of range(0, count)) {
+        const op = readOp(r); if (r.bad) { throw recoveryError(r, lsn); }
+        if (op.kind !== "put" && op.kind !== "delete") {
+            throw
+                dbError(
+                    { kind: "corrupt" }, `log record at ${lsn}: a grouped commit holds only row changes`
+                )
+            ;
+        }
+        try {
+            self.checkDecodedOp(op, state);
+        } catch (e) {
+            throw dbError({ kind: "corrupt" }, `log record at ${lsn}: ${e.message}`);
+        }
+    }
+    const opsEnd = r.at;
+    if (head.journal !== 0) {
+        if (head.journal !== r.at) { throw recoveryError(r, lsn); }
+        try {
+            validateJournal(r, count, sequence, operationStart, 9223372036854775807, 9223372036854775807);
+        } catch (e) {
+            if (r.error !== undefined) { throw recoveryError(r, lsn); }
+            throw e;
+        }
+    }
+    if (r.bad || !r.done()) { throw recoveryError(r, lsn); }
+    r.at = start;
+    for (const i of range(0, count)) {
+        const op = readOp(r);
+        if (r.bad) { throw recoveryError(r, lsn); }
+        self.applyOp(op, sequence);
+    }
+    if (r.at !== opsEnd) { throw recoveryError(r, lsn); } return count;
+}

@@ -1,0 +1,321 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The stored executor: spill pages and the hash join.
+import {TEMP_BYTES, JOIN_PASSES} from "../../core/metrics.vok";
+import {join} from "vok/task";
+import {Engine, Tx, detached, StorageContext} from "../../core/engine.vok";
+import {DbError, ioError, reasoned, hashSpilled, HASH_SPILL} from "@vok/model/error";
+import {X, node, preparedRowContext} from "./vm.vok";
+import {FinitePoll} from "@vok/model/sql/batch";
+import {Rel, out, SCAN, PROJECT, FILTER, FILES, INNER} from "./plan.vok";
+import {
+    finiteInput,
+    attachFiniteInputBudget,
+    diskArenaBytes,
+    readDiskSortPage,
+    writeDiskSortPage,
+    DiskSortPage
+} from "./finite.vok";
+import {HASH_OVERFLOW} from "./scan.vok";
+import {Env, chargedBatch} from "./execenv.vok";
+import {tempPagesContext} from "@vok/storage/disk";
+import {IoError} from "vok/system";
+import * as Physical from "./exec.vok";
+import {gatherRows} from "./sorting.vok";
+import {TYPED_PASSES, hashParts} from "./groups.vok";
+import {STORED_INPUT, STORED_SORT_PAGE_BYTES, Spill, StoredQuery, hashName, matchSource, rowsOf} from "./stored.vok";
+
+/** The pages of input SIDE (its index in the node's kids) of hash node AT (Spill), made at
+ * its first batch. */
+function StoredQuery.spillOf(
+    self: mut StoredQuery, at: i64, side: i64, storage: mut StorageContext
+): Spill throws DbError {
+    while (self.state[at].spills.length <= side) {
+        let context = self.issuer.context(storage);
+        const pageBytes = diskArenaBytes(self.nodes[at].budget, STORED_SORT_PAGE_BYTES);
+        const arena = tempPagesContext(context, pageBytes).mapErr(ioError);
+        self.state[at].spills.push(
+            {
+                arena: arena, width: 0, rows: 0, pages: [], staged: [], stagedBytes: 0, batches: [],
+                rowsOf: [], next: 0, offset: -1, done: false
+            }
+        );
+    }
+    let spill = self.state[at].spills[side];
+    // The caller stores it back (spillInput). Pages left shared here were copied whole by each push of a page: a 65M-row
+    // join input spent most of its time copying its page list.
+    self.state[at].spills[side].pages = []; self.state[at].spills[side].staged = [];
+    self.state[at].spills[side].batches = []; self.state[at].spills[side].rowsOf = [];
+    return spill;
+}
+/** Reads input SIDE of hash node AT once into its pages (Spill); done when the input gave all its rows. The batches wait
+ * in `staged` until they hold half the node's state (its table is empty while its inputs spill), then each pass's rows of
+ * them go to one page (spillFlush): a page is as large as the state allows, not a batch's share of it. A page a pass of
+ * each batch made pages of one or two rows at 64 passes and 82-row scan batches, each read back by a poll of its own: a
+ * join of 305,000 rows took 17 s at a 256 MiB limit. */
+export function StoredQuery.spillInput(
+    self: mut StoredQuery,
+    at: i64,
+    side: i64,
+    keys: Vec<X>,
+    e: Engine,
+    tx: Tx,
+    storage: mut StorageContext
+): FinitePoll throws DbError {
+    const node = self.nodes[at];
+    const polled = self.step(node.kids[side], e, tx, storage, node.budget.outputRows, node.budget.outputBytes);
+    let spill = self.spillOf(at, side, storage);
+    // A page holds one of TYPED_PASSES parts, which serve any count of passes; with no keys every pass reads every row.
+    let under = TYPED_PASSES; if (keys.length === 0) { under = 1; }
+    let out = polled;
+    switch (polled.kind) {
+        case "batch": {
+            const b = polled.batch;
+            out = { kind: "yield" };
+            if (b.n > 0) {
+                while (spill.batches.length < under) { spill.batches.push([]); spill.rowsOf.push([]); }
+                const parts = under === 1
+                    ? new Array(b.n).fill(0)
+                    : hashParts(b, keys, preparedRowContext({ kind: "statement", statement: self.ctx! }), under);
+                const k = spill.staged.length;
+                for (const i of range(0, b.n)) { spill.batches[parts[i]].push(k); spill.rowsOf[parts[i]].push(i); }
+                spill.staged.push(b); spill.stagedBytes += chargedBatch(b); spill.width = b.cols.length;
+                if (spill.stagedBytes >= node.budget.stateBytes / 2) { self.spillFlush(spill, under, e, storage); }
+            } break;
+        }
+        // The node's passes start now: its own output is still to come.
+        case "done": { self.spillFlush(spill, under, e, storage); spill.done = true; out = { kind: "yield" }; break; }
+        case "blocked": { break; }
+        case "yield": { break; }
+    }
+    self.state[at].spills[side] = spill;
+    return out;
+}
+/** The staged batches of SPILL as one page for each of UNDER passes that holds rows (spillInput). */
+function StoredQuery.spillFlush(
+    self: StoredQuery, spill: mut Spill, under: i64, e: Engine, storage: mut StorageContext
+): void throws DbError {
+    if (spill.staged.length === 0) { return; }
+    let context = self.issuer.context(storage);
+    const before = spill.arena.end;
+    for (const p of range(0, under)) {
+        if (spill.rowsOf[p].length === 0) { continue; }
+        const page = gatherRows(spill.staged, spill.batches[p], spill.rowsOf[p]);
+        const start = spill.arena.end;
+        const written: DiskSortPage = { total: 0, batch: page, keys: [], order: [], ordinals: new Array(page.n).fill(0) };
+        writeDiskSortPage(spill.arena, context, written, 0);
+        spill.pages.push({start: start, end: spill.arena.end, parts: under, part: p});
+        if (page.n > spill.rows) { spill.rows = page.n; }
+        spill.batches[p] = []; spill.rowsOf[p] = [];
+    }
+    spill.staged = []; spill.stagedBytes = 0;
+    e.metrics.add(TEMP_BYTES, spill.arena.end - before);
+}
+/** Whether input SIDE of hash node AT is in its pages whole. */
+export function StoredQuery.spillDone(self: StoredQuery, at: i64, side: i64): bool {
+    return self.state[at].spills.length > side && self.state[at].spills[side].done;
+}
+/** The next rows of input SIDE's pages that pass PASS of PASSES reads (Spill), done after its last page. */
+export function StoredQuery.spillRead(
+    self: mut StoredQuery, at: i64, side: i64, pass: i64, passes: i64, storage: mut StorageContext
+): FinitePoll throws DbError {
+    let spill = self.state[at].spills[side];
+    let context = self.issuer.context(storage);
+    while (spill.next < spill.pages.length) {
+        const page = spill.pages[spill.next];
+        if (spill.offset < 0) { spill.offset = page.start; }
+        if ((page.parts > 1 && page.part % passes !== pass) || spill.offset >= page.end) {
+            spill.next += 1; spill.offset = -1; continue;
+        }
+        const read = readDiskSortPage(spill.arena, context, spill.offset, spill.width, 0, spill.rows);
+        const next = spill.arena.nextContext(context, spill.offset).mapErr(ioError);
+        spill.offset = next!.after();
+        self.state[at].spills[side] = spill;
+        return FinitePoll.batch(read.batch);
+    }
+    self.state[at].spills[side] = spill;
+    return FinitePoll.done();
+}
+/** Input SIDE's pages read again from the first, for the next pass. */
+export function StoredQuery.spillRewind(self: mut StoredQuery, at: i64, side: i64): void {
+    self.state[at].spills[side].next = 0; self.state[at].spills[side].offset = -1;
+}
+/** Build: every batch of kids[1] into the node's table, under its grant. Probe: each kids[0] batch through the
+ * resident probe; output beyond the caller's credit waits in hashedOut and leaves in slices. */
+export function StoredQuery.hashJoinStep(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    const node = self.nodes[at];
+    if (self.state[at].hashJoins.length === 0) {
+        let begun = Physical.beginHashJoin(node.plan, preparedRowContext({ kind: "statement", statement: self.ctx! }));
+        // Planned in passes (addNeeding), the join starts with them.
+        if (node.passes > 1) { begun.restart(0, node.passes); }
+        self.state[at].hashJoins = [begun];
+    }
+    if (self.state[at].hashedOut.length === 1) {
+        const out = self.state[at].hashedOut[0]; const from = self.state[at].hashedAt;
+        if (from < out.n) {
+            if (from === 0 && out.n <= rowCredit && chargedBatch(out) <= byteCredit) {
+                self.state[at].hashedOut = [];
+                return FinitePoll.batch(out);
+            }
+            return self.hashedSlice(at, out, from, rowCredit, byteCredit);
+        }
+        self.state[at].hashedOut = [];
+    }
+    let join = self.state[at].hashJoins[0];
+    // Spilled, both inputs go to their pages first, the build side's and then the probe side's (Spill).
+    if (node.spilled && !self.spillDone(at, 1)) {
+        return self.spillInput(at, 1, node.plan.rkeys, e, tx, storage);
+    }
+    if (node.spilled && !self.spillDone(at, 0)) {
+        return self.spillInput(at, 0, node.plan.lkeys, e, tx, storage);
+    }
+    if (!join.sealed()) {
+        let child: FinitePoll = { kind: "yield" };
+        if (node.spilled) { child = self.spillRead(at, 1, join.pass, join.passes, storage); }
+        else {
+            child = self.step(node.kids[1], e, tx, storage, node.budget.outputRows, node.budget.outputBytes);
+        }
+        switch (child.kind) {
+            case "batch": {
+                const batch = child.batch;
+                self.state[at].hashJoins = [];
+                let held: i64 = 0;
+                try { held = join.add(batch); } finally { self.state[at].hashJoins = [join]; }
+                // A first pass's build past its share builds again in twice the passes: no row has left yet. Spilled, it reads its
+                // pages again; else both inputs go to pages from their start, when they can be read again.
+                try { self.hashGrant(at, storage, held); } catch (error) {
+                    if (
+                        !hashSpilled(error)
+                            || join.pass > 0
+                            || join.passes * 2 > TYPED_PASSES
+                            || (node.plan.lkeys.length === 0 && node.plan.kind !== INNER)
+                            || (!node.spilled && (!self.restartable(node.kids[0]) || !self.restartable(node.kids[1])))
+                    ) {
+                        throw error;
+                    }
+                    join.restart(0, join.passes * 2); self.nodes[at].passes = join.passes;
+                    self.state[at].hashJoins = [join];
+                    if (node.spilled) { self.spillRewind(at, 1); }
+                    else {
+                        self.nodes[at].spilled = true;
+                        self.restartInput(node.kids[1], storage);
+                        self.restartInput(node.kids[0], storage);
+                    }
+                }
+                return FinitePoll.yield();
+            }
+            case "done": {
+                let filterCredit: i64 = 0;
+                if (!node.spilled) {
+                    let rows: i64 = 0; for (const batch of join.data) { rows += batch.n; }
+                    const credit = Physical.scanKeyCredit(node.plan, rows, node.budget.stateBytes - join.bytes);
+                    if (credit > 0) {
+                        const context = self.issuer.context(storage);
+                        // A refused filter reservation is no error: the join runs without its filter.
+                        try { self.filterGrants.push(context.reserve(credit, 0)); filterCredit = credit; } catch { /* no credit granted: filterCredit stays */ }
+                    }
+                }
+                const env: Env = {
+                    engine: detached(),
+                    tx: tx,
+                    ctx: preparedRowContext({ kind: "statement", statement: self.ctx! }),
+                    works: [],
+                    trace: undefined
+                };
+                self.state[at].hashJoins = [];
+                try { join.seal(env, filterCredit); } finally { self.state[at].hashJoins = [join]; }
+                if (!node.spilled && join.built.length === 1) {
+                    const probe = Physical.joinFiltered(node.plan, join.built[0], env.ctx);
+                    self.filterInput(node.kids[0], probe, e, tx);
+                }
+                return FinitePoll.yield();
+            }
+            case "blocked": { return child; }
+            case "yield": { return child; }
+        }
+    }
+    let child: FinitePoll = { kind: "yield" };
+    if (node.spilled) { child = self.spillRead(at, 0, join.pass, join.passes, storage); }
+    else { child = self.step(node.kids[0], e, tx, storage, node.budget.outputRows, node.budget.outputBytes); }
+    switch (child.kind) {
+        case "batch": {
+            const batch = child.batch;
+            const out = join.probe(batch);
+            if (out.n > 0) { self.state[at].hashedOut = [out]; self.state[at].hashedAt = 0; }
+            return FinitePoll.yield();
+        }
+        case "done": {
+            if (join.lastPass()) { return FinitePoll.done(); }
+            // The next pass builds and probes with the rows of its pages (only a spilled join has passes).
+            join.restart(join.pass + 1, join.passes);
+            e.metrics.add(JOIN_PASSES, 1);
+            self.state[at].hashJoins = [join];
+            self.spillRewind(at, 1);
+            self.spillRewind(at, 0);
+            return FinitePoll.yield();
+        }
+        case "blocked": { return child; }
+        case "yield": { return child; }
+    }
+}
+/** Install a complete build's scan filter before the probe opens. An input already opened, a LIMIT or another blocking
+ * node keeps its plan: filtering its delivered rows could change which rows its own limit selects. */
+function StoredQuery.filterInput(self: mut StoredQuery, at: i64, plan: Rel, e: Engine, tx: Tx): bool throws DbError {
+    const node = self.nodes[at];
+    if (node.kind !== STORED_INPUT || node.plan.op !== plan.op || self.state[at].inputs.length !== 1
+        || self.state[at].inputs[0].started) { return false; }
+    if ((plan.op === FILTER || plan.op === PROJECT) && node.kids.length === 1 && plan.kids.length === 1) {
+        return self.filterInput(node.kids[0], plan.kids[0], e, tx);
+    }
+    if ((plan.op !== SCAN && plan.op !== FILES) || plan.pred.length <= node.plan.pred.length) { return false; }
+    let ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+    ctx.stateBytes = node.budget.stateBytes;
+    const env: Env = {engine: e, tx, ctx, works: self.works, trace: self.trace};
+    let input = finiteInput(env, plan, node.budget);
+    attachFiniteInputBudget(input, node.budget);
+    self.nodes[at].plan = plan;
+    self.state[at].inputs = [input]; self.state[at].fresh = [input];
+    return true;
+}
+/** The groups' state bytes under the node's own grant, grown as groups arrive. */
+export function StoredQuery.hashGrant(
+    self: mut StoredQuery, at: i64, storage: mut StorageContext, bytes: i64
+): bool throws DbError {
+    let context = self.issuer.context(storage);
+    const held = self.nodes[at].grant;
+    if (bytes > self.nodes[at].peak) { self.nodes[at].peak = bytes; }
+    let failure: IoError | undefined = undefined;
+    // A hash stops at its node's share of the state: it folds in more passes (hashStep, hashJoinStep), or the statement
+    // runs again. Past its share it took the other nodes' memory, and a scan's next block failed (ClickBench Q32 at 10M
+    // rows, and a NOT IN at a 1 MiB state).
+    if (bytes > self.nodes[at].budget.stateBytes) {
+        throw reasoned({ kind: "limit" }, HASH_SPILL, `${HASH_OVERFLOW}${bytes} bytes`);
+    }
+    if (held === undefined) {
+        try {
+            const lease = context.reserve(bytes, 0);
+            self.nodes[at].grant = lease;
+        } catch (error) { failure = error; }
+    }
+    else {
+        try { context.resize(held, bytes, 0); } catch (error) { failure = error; }
+    }
+    // Past its grant the statement runs again planned on its estimates (storedData, PLAN_ESTIMATED).
+    if (failure !== undefined) {
+        throw reasoned(
+            { kind: "limit" }, HASH_SPILL,
+            `${HASH_OVERFLOW}hash ${hashName(self.nodes[at].kind)} state (${bytes} bytes, estimated `
+                + `${i64(self.nodes[at].plan.est)} rows) exceeds its grant: ${failure.message()}`
+        );
+    }
+    return true;
+}
+/** Whether R reads a MATCH source. */
+function searches(r: Rel): bool {
+    if (matchSource(r)) { return true; }
+    for (const kid of r.kids) { if (searches(kid)) { return true; } }
+    return false;
+}

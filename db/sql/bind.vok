@@ -1,0 +1,2688 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The binder: a parsed query (ast.vok) becomes a relational plan (plan.vok) whose expressions
+// are vm.vok trees. It resolves names against the catalog and the FROM scope, expands `*`,
+// binds aggregates and window functions as placeholders that the query's AGG and WINDOW nodes
+// fill, and gives every subquery a place: an uncorrelated one is planned once and run before the
+// statement (its value read by SUB, EXISTS, INSUB, QUANTIFIED), a correlated one becomes an APPLY
+// node under the expression, which the optimizer turns into a join when it can.
+import * as Text from "vok/text";
+import {Dialect} from "@vok/model/sql/types/dialect";
+import {some} from "vok/collections";
+import {decText} from "@vok/model/decimal";
+import {
+    Value,
+    Type,
+    ColumnDef,
+    DATE,
+    TIMESTAMP,
+    TIMESTAMPTZ,
+    ZONED,
+    TIME,
+    temporalText,
+    storageType,
+    pgIntBytes,
+    fitsInt
+} from "@vok/model/value";
+import {Engine, Tx} from "../core/engine.vok";
+import {DbError, dbError, ErrorKind, hinted, positioned} from "@vok/model/error";
+import {sameColumnName} from "@vok/model/core/names";
+import {KvAsk, everyKey} from "../kv/table.vok";
+import {
+    Expr,
+    Select,
+    From,
+    Item,
+    Order,
+    Window,
+    Statement,
+    exprAny,
+    expr,
+    columnRef,
+    exprOf,
+    lit,
+    select as newSelect,
+    window as newWindow
+} from "@vok/model/sql/ast";
+import {parse, normalType, hasAggregate} from "@vok/model/sql/parse";
+import {ruleRecord} from "@vok/model/sql/catalog/records";
+import {RemoteLink} from "./catalog/foreigndata.vok";
+import {Routine, overloadFor, triggersOf, shownTypes, takesCall} from "@vok/model/sql/catalog/routine";
+import {SeqRef} from "@vok/model/sql/catalog/sequence";
+import {outNames, outTypes, castExpr} from "./catalog/proc.vok";
+import {scalar, regexScalar, textSearchScalarIn} from "./functions/func.vok";
+import {
+    hasTextSearchObjects,
+    textSearchEnv,
+    TsObject,
+    TsObjects,
+    DICTIONARY,
+    CONFIGURATION,
+    TEMPLATE,
+    PARSER
+} from "@vok/model/sql/types/tsdict";
+import {mysqlFormat, mysqlTimed} from "./functions/fndate.vok";
+import {isAggregateCall, comoment, linearModel, EXACT_SUM} from "@vok/model/sql/aggnames";
+import {Scalar} from "@vok/model/sql/types/scalar";
+import {PgTable, shownCell, rangeTypeSubtype, declaredOid, builtinReturns} from "./catalog/pgcatalog.vok";
+import {
+    X,
+    constX,
+    node,
+    colX,
+    CONST,
+    COL,
+    PARAM,
+    OUTER,
+    SUB,
+    NEG,
+    NOT,
+    BITNOT,
+    ADD,
+    SUBTRACT,
+    MUL,
+    DIV,
+    MOD,
+    CONCAT,
+    BAND,
+    BOR,
+    SHL,
+    SHR,
+    EQ,
+    NE,
+    LT,
+    LE,
+    GT,
+    GE,
+    ROWCMP,
+    AND,
+    OR,
+    ISNULL,
+    ISTRUE,
+    ISFALSE,
+    DISTINCT,
+    IN,
+    INSUB,
+    LIKE,
+    GLOB,
+    REGEXP,
+    CASE,
+    COALESCE,
+    CAST,
+    CALL,
+    DATEPART,
+    ABS,
+    LENGTH,
+    VECTOR,
+    EXISTS,
+    QUANTIFIED,
+    AGGREF,
+    WINREF
+} from "./exec/vm.vok";
+import {
+    Rel,
+    Out,
+    Agg,
+    Win,
+    SubPlan,
+    rel,
+    out,
+    columnsOf,
+    filter,
+    project,
+    VALUES,
+    AGG,
+    RoutineCall
+} from "./exec/plan.vok";
+import {openFiles, FileTable, TextOptions} from "./source.vok";
+import {Dir} from "vok/system";
+import {unitOfType} from "./exec/vm.vok";
+import {bitDeclared, rangeSubtype, isMoney, timetzResultOf} from "@vok/model/sql/types/types";
+import {geoKindOf, geoResultOf} from "@vok/model/sql/types/geo";
+import {inetResultOf, macResultOf} from "@vok/model/sql/types/inet";
+import {lsnResultOf} from "@vok/model/sql/types/lsn";
+import {COLLATION} from "./types/collation.vok";
+import {} from "./bindcall.vok";
+import {} from "./bindexpr.vok";
+import {} from "./bindcollation.vok";
+import {} from "./bindaggregate.vok";
+import {} from "./bindquery.vok";
+import {} from "./bindselect.vok";
+import {} from "./bindtypes.vok";
+import {} from "./bindfrom.vok";
+import {} from "./bindcomposite.vok";
+import {} from "./bindcatalog.vok";
+import {} from "./bindpartition.vok";
+
+/** A named query in scope (WITH). */
+type CteDef = { name: string; columns: Vec<string>; rel: Rel; uses: i64; slot: i64; };
+/** A FROM scope being bound against by an inner query: the columns it offers, which of them the inner query used
+ * (their order is the OUTER slots), and whether the subquery sits inside one of that
+ * query's aggregate arguments (an aggregate of only its columns is then nested: 42803).
+ * `bare`: the first column of `cols` read without a table name (PostgreSQL names it in 42703 for a subquery without LATERAL). */
+type Frame = { cols: Vec<Out>; used: Vec<i64>; nested: bool; bare: string; lateral: bool; };
+/** A correlated subquery met while binding an expression over `input`: it becomes APPLY. */
+type Pending = { sub: Rel; kind: i64; subject: Vec<X>; outer: Vec<i64>; };
+
+/** The setting that holds the backend's process ID as clients see it (BackendKeyData; Conn.setPid). It is not a
+ * PostgreSQL parameter, and a transaction's end keeps it. */
+export const BACKEND_PID = "\u0005pid";
+/** The setting that holds the database name the client connected with (Conn.setDatabase): one VokDB database answers to
+ * any name, and current_database() and pg_database give the one the session asked for. */
+export const CONNECTED_DATABASE = "\u0005database";
+/** The name a session with the settings GUCS calls its database: the one it connected with, else the engine's. */
+export function databaseName(gucs: Map<string, string>, e: Engine): string {
+    return gucs.get(CONNECTED_DATABASE) ?? e.database;
+}
+/** Whether NAME names the database of a session with the settings GUCS: the engine's name or the one it connected with. */
+export function namesDatabase(gucs: Map<string, string>, e: Engine, name: string): bool {
+    return name === e.database || name === (gucs.get(CONNECTED_DATABASE) ?? "");
+}
+/** The settings that hold the ids of the session's rolled-back transactions (space-separated, the last 64) and of its
+ * first transaction, for txid_status: a transaction's end keeps them. */
+export const ABORTED_XIDS = "\u0005aborted";
+export const FIRST_XID = "\u0005firstxid";
+/** What a statement binds against besides the catalog: the connection's state and its transaction
+ * (whose own DDL it sees). `volatile`: binding read changes or lastId, so the plan holds this moment's value.
+ * `roles`: the current role's (acl.vok rolesOf), empty for a superuser; `target` and `command`:
+ * the table an UPDATE or DELETE reads its rows from, and which. */
+export type Session = {
+    dialect: Dialect;
+    gucs: Map<string, string>;
+    changes: i64;
+    lastId: i64;
+    tx: Tx;
+    volatile: bool;
+    roles: Vec<string>;
+    target: string;
+    command: string;
+    role: string;
+    depth: i64;
+    triggers: i64;
+    computing: Vec<string>;
+    /** The tables a routine body names, as the session reads them (temporary tables, search_path): the bound routine text. */
+    tables: Vec<string>; physical: Vec<string>;
+    /** In a read-only transaction: nextval draws only from `tempSeqs`, the session's temporary sequences (25006). */
+    readOnly: bool; tempSeqs: Vec<string>;
+    /** The Oracle package whose routine runs now ("" outside one): its own routines are called first by their bare names. */
+    running: string;
+    /** Oracle: the tables a row trigger is changing now (Conn.mutating). */
+    mutating: Vec<string>;
+    /** The session's link to the servers of foreign tables (none: an embedded database), and whether a transaction
+     * block is open, whose reads there share one transaction. */
+    remote: Option<RemoteLink>; explicit: bool;
+    /** The sources of foreign tables this statement's binders made: the next one's number (plan.vok FILES keys[6]). */
+    sources: i64;
+};
+
+export type Binder = {
+    /** The base-table MATCH of this SELECT. Restored across subqueries. */
+    searchTable: string;
+    engine: Engine;
+    session: Session;
+    subs: Vec<SubPlan>;
+    fns: Vec<Scalar>;
+    fnNames: Vec<string>;
+    ctes: Vec<CteDef>;
+    frames: Vec<Frame>;
+    pending: Vec<Pending>;
+    /** While a grouped query lifts its items, the applied columns of its subqueries that have one value a group. */
+    dependent: Vec<i64>;
+    /** Aggregates and windows of the query being bound, while its items are. */
+    aggregating: bool;
+    /** Inside an aggregate's arguments; and the innermost enclosing frame a column reads (frames.length: the query's own). */
+    inAggregate: bool;
+    nearest: i64;
+    aggs: Vec<Agg>;
+    wins: Vec<Win>;
+    /** Named definitions belong only to the SELECT currently being bound. */
+    windows: Vec<Window>;
+    /** Named parameters (:name, @name) in order of first use. */
+    names: Vec<string>;
+    params: i64;
+    /** Declared types of the current statement's parameters, empty entries for inferred types. */
+    declaredParams: Vec<string>;
+    /** The first error, and its DbError code. */
+    error: string;
+    code: ErrorKind;
+    /** The position (Expr.at) of the innermost expression being bound, and the one the first error took. */
+    at: i64;
+    errorAt: i64;
+    /** Advisory locks the statement takes: each lock's key expressions (constants and parameters). */
+    locks: Vec<Vec<X>>;
+    /** Views being expanded, against a view that names itself. */
+    expanding: Vec<string>;
+    /** Tables whose row-level security policies are being bound, against policies that read each other. */
+    guarding: Vec<string>;
+    /** The parent an inheritance read goes through: its children are read under its privileges and policies. */
+    inheritRoot: string;
+    /** Tables read on column privileges only: the session checks the columns the plan reads (Conn.columnGrants). */
+    columnGrants: Vec<string>;
+    calls: Vec<RoutineCall>;
+    /** NEXTVAL and CURRVAL slots the session fills when the statement runs. */
+    seqs: Vec<SeqRef>;
+    /** The session settings the binding read, each NAME then its value ("\u0000" for none) in the next entry: a cached
+     * plan holds while each still has its value (Conn.planCurrent), so a SET of any of them, SET LOCAL, RESET or a
+     * rollback plans the text again. A list of SET names to clear plans on missed search_path, row_security and
+     * default_text_search_config. */
+    settings: Vec<string>;
+    /** The keys a SELECT over vokdb_kv asks for (kvAskOf), taken by the read of vokdb_kv() below it. */
+    kvAsk: KvAsk;
+    /** pg_promote() was called: the server makes this standby its primary once the statement ran. */
+    promotes: bool;
+    /** WORK slots the statement's recursive queries took. */
+    works: i64;
+    /** Same statement issuer owns bounded schema planning until the caller transfers it. */
+};
+
+/** Whether a call of `r` takes ARRAY[...] as one f32 buffer: the pgml predict functions, decompose and sklearn_*. */
+export function f32Arguments(r: Routine): bool {
+    return r.language === "native"
+        && (r.body.startsWith("predict") || r.body === "decompose" || r.body.startsWith("sklearn_"));
+}
+export function binder(engine: Engine, session: Session): Binder {
+    return {
+        searchTable: "",
+        inheritRoot: "",
+        engine: engine,
+        session: session,
+        promotes: false,
+        works: 0,
+        subs: [],
+        fns: [],
+        fnNames: [],
+        ctes: [],
+        frames: [],
+        pending: [],
+        dependent: [],
+        aggregating: false,
+        inAggregate: false,
+        nearest: -1,
+        aggs: [],
+        wins: [],
+        windows: [],
+        names: [],
+        params: 0,
+        declaredParams: [],
+        error: "",
+        code: { kind: "invalid" },
+        at: -1,
+        errorAt: -1,
+        locks: [],
+        expanding: [],
+        guarding: [],
+        columnGrants: [],
+        calls: [],
+        seqs: [],
+        settings: [],
+        kvAsk: everyKey()
+    };
+}
+/** Rows a statement reads by `name` as it reads a CTE: a trigger's transition table. The plan is not
+ * cached, since the rows are this statement's own. */
+export function Binder.fixed(self: mut Binder, name: string, columns: Vec<ColumnDef>, rows: Vec<Vec<Value>>): void {
+    let r = rel(VALUES, [], []);
+    let names: Vec<string> = [];
+    for (const c of columns) {
+        let o = out(c.name.toLowerCase(), name, c.ty);
+        o.declared = c.declared;
+        r.out.push(o);
+        names.push(c.name.toLowerCase());
+    }
+    for (const row of rows) { let xs: Vec<X> = []; for (const v of row) { xs.push(constX(v)); } r.rows.push(xs); }
+    self.ctes.push({ name: name, columns: names, rel: r, uses: 0, slot: -1 });
+    self.session.volatile = true;
+}
+export function Binder.openFileSource(
+    self: mut Binder, files: Dir, pattern: string, format: i64, options: TextOptions
+): FileTable throws DbError {
+    return openFiles(files, pattern, format, options);
+}
+/** The session's setting NAME, read for this binding: the plan records it (settings). */
+export function Binder.setting(self: mut Binder, name: string): Option<string> {
+    const v = self.session.gucs.get(name);
+    for (let i: i64 = 0; i < self.settings.length; i += 2) { if (self.settings[i] === name) { return v; } }
+    self.settings.push(name); self.settings.push(v ?? "\u0000");
+    return v;
+}
+/** The schemas of search_path in order (searchPathOf), read for this binding. */
+export function Binder.searchPath(self: mut Binder): Vec<string> {
+    self.setting("search_path");
+    return searchPathOf(self.session.gucs);
+}
+export function Binder.fail(self: mut Binder, why: string): void { self.failWith({ kind: "invalid" }, why); }
+export function Binder.failWith(self: mut Binder, code: ErrorKind, why: string): void {
+    if (self.error === "") {
+        self.error = why;
+        self.code = code;
+        self.errorAt = self.at;
+    }
+}
+/** A column name that more than one source gives: PostgreSQL names it 42702. */
+export function Binder.ambiguous(self: mut Binder, name: string): void {
+    if (self.session.dialect.name === "postgres") {
+        self.failWith({ kind: "sqlstate", state: "42702" }, `column reference "${name}" is ambiguous`);
+        return;
+    }
+    if (self.session.dialect.oraErrors) {
+        self.failWith({ kind: "sqlstate", state: "42702" }, "column ambiguously defined"); return;
+    }
+    self.fail(`ambiguous column name: ${name}`);
+}
+/** The error as the statement reports it; a hint follows U+0003 in the message. Its position counts only in the
+ * client's own statement text, not in a routine body or a view. */
+export function Binder.failure(self: Binder): DbError {
+    const cut = self.error.byteIndexOf("\u0003");
+    let error = cut < 0 ? dbError(
+        self.code, self.error
+    ): hinted(
+        dbError(self.code, self.error.byteSlice(0, cut)), self.error.byteSlice(cut + 1, self.error.byteLength)
+    );
+    if (self.session.depth === 0 && self.expanding.length === 0) { error = positioned(error, self.errorAt); }
+    return error;
+}
+export function bad(): X { return constX({ kind: "null" }); }
+/** The fields of a ROW(...) expression, with a whole record that PL/pgSQL gave as its row (old.*) spread. */
+export function rowFields(e: Expr): Vec<Expr> {
+    let out: Vec<Expr> = [];
+    for (const a of e.args) {
+        if (a.op === "row" && a.ty === "star") { for (const f of a.args) { out.push(f); } } else { out.push(a); }
+    }
+    return out;
+}
+
+// ---- names ----------------------------------------------------------------------------------
+
+/** The column `table.name` (table "" for any) in `cols`: its index, -1 when absent, -2 when
+ * ambiguous. Hidden columns answer only to a qualified name or their own (rowid). */
+export function find(cols: Vec<Out>, table: string, name: string): i64 {
+    const n = name.toLowerCase(); const t = table.toLowerCase();
+    let at: i64 = -1;
+    for (const i of range(0, cols.length)) {
+        const c = cols[i];
+        if (!sameColumnName(c.name, name)) { continue; }
+        // A column of FROM s.t is t.c too, as PostgreSQL refers to it.
+        if (t !== "" && c.table.toLowerCase() !== t && !c.table.toLowerCase().endsWith(`.${t}`)) { continue; }
+        if (c.hidden && t === "" && n !== "rowid") { continue; }
+        if (at >= 0) { return -2; }
+        at = i;
+    }
+    return at;
+}
+
+// ---- expressions ----------------------------------------------------------------------------
+
+/** The schemas of SET search_path, in order, without $user. */
+export function searchPathOf(gucs: Map<string, string>): Vec<string> {
+    let out: Vec<string> = [];
+    const v = gucs.get("search_path");
+    if (v !== undefined) {
+        for (const part of v.split(",")) {
+            const n = (part.trim().replaceAll("\"", "")).toLowerCase();
+            if (n !== "$user" && n !== "") { out.push(n); }
+        }
+    }
+    return out;
+}
+export function tableoidRef(e: Expr, scope: Vec<Out>): bool {
+    return e.op === "column" && e.name.toLowerCase() === "tableoid" && find(scope, e.table, e.name) < 0;
+}
+export function binary(op: string): i64 {
+    if (op === "+") { return ADD; }
+    if (op === "-") { return SUBTRACT; }
+    if (op === "*") { return MUL; }
+    if (op === "/") { return DIV; }
+    if (op === "%") { return MOD; }
+    if (op === "||") { return CONCAT; }
+    if (op === "&") { return BAND; }
+    if (op === "|") { return BOR; }
+    if (op === "<<") { return SHL; }
+    if (op === ">>") { return SHR; }
+    if (op === "=") { return EQ; }
+    if (op === "<>") { return NE; }
+    if (op === "<") { return LT; }
+    if (op === "<=") { return LE; }
+    if (op === ">") { return GT; }
+    if (op === ">=") { return GE; }
+    if (op === "and") { return AND; } if (op === "or") { return OR; }
+    return -1;
+}
+/** Binds regexp call x (function `name`) to its pattern compiled once when the pattern and flags are constants
+ * (`consts`, none for an argument that varies by row): equal calls share one entry. */
+export function Binder.regexBound(self: mut Binder, x: mut X, name: string, consts: Vec<Option<Value>>): void {
+    const f = regexScalar(name, consts, self.session.dialect);
+    if (f !== undefined) {
+        let key = `\u0002${name}`;
+        for (const c of consts) { if (c !== undefined) { key += `\u0002${c.show()}`; } else { key += "\u0003"; } }
+        x.fn = self.fnIndex(key, f);
+    }
+}
+/** The function table index of library function `name` (added once). A volatile function gets an entry per call, so
+ * two calls in one row draw different bits (random() <> random()). */
+export function Binder.fnIndex(self: mut Binder, name: string, f: Scalar): i64 {
+    if (!f.volatile) { for (const i of range(0, self.fnNames.length)) { if (self.fnNames[i] === name) { return i; } } }
+    self.fns.push(f); self.fnNames.push(name);
+    return self.fns.length - 1;
+}
+/** Whether binding `args` twice is safe: no subquery, aggregate or window call in them. */
+export function plainArgs(args: Vec<Expr>): bool {
+    for (const a of args) {
+        if (a.query.length > 0 || a.window.length > 0 || a.ty === "over") { return false; }
+        if (a.op === "call" && isAggregateCall(a.name, a.args.length)) { return false; }
+        if (!plainArgs(a.args)) { return false; }
+    }
+    return true;
+}
+/** `x` with each bare column that names one column of `scope` qualified by that column's table. */
+export function scopeQualified(x: Expr, scope: Vec<Out>): Expr {
+    let y = x;
+    if (x.op === "column" && x.table === "") {
+        const name = x.name.toLowerCase(); let table = ""; let hits: i64 = 0;
+        for (const o of scope) {
+            if (!o.hidden && o.table !== "" && o.name.toLowerCase() === name) { table = o.table; hits += 1; }
+        }
+        if (hits === 1) { y.table = table; }
+        return y;
+    }
+    let args: Vec<Expr> = []; for (const a of x.args) { args.push(scopeQualified(a, scope)); } y.args = args;
+    return y;
+}
+/** A nested routine or trigger call fails, as PostgreSQL's max_stack_depth does, when less than this is left of the
+ * task stack (Task.stackLeft); so does a SQL function the binder expands into itself. A level of a SQL function holds
+ * about 250 KiB in an -O0 test build (Binder and Conn frames, 2026-10-14), so the reserve keeps the next level and its
+ * error path above the guard page. The depth that fits follows the task's stack, not a fixed count: a count that was
+ * safe at -O0 refused depths an -O2 build holds. */
+export const STACK_RESERVE: i64 = 1048576;
+/** Whether `have`, a type resolved so far ("" for none), admits declared type `d`. */
+export function same(have: string, d: string): bool { return have === "" || sameType(have, d); }
+/** Whether declared types `a` and `b` name one type; range types (whose OIDs declaredOid does not know) by name. */
+export function sameType(a: string, b: string): bool {
+    return a.includes("RANGE") || b.includes("RANGE") ? a === b : sameDeclared(a, b);
+}
+/** Whether X is text: a text expression, or a text constant (constX leaves its type to the value). */
+export function textX(x: X): bool { return x.ty.kind === "text" || (x.op === CONST && x.v.kind === "text"); }
+/** Whether an expression is known before any row is read: constants, parameters and functions of them, and with
+ * `subs` the statement's subqueries and calls. */
+export function rowFree(x: X, subs: bool): bool {
+    if (x.op === COL || x.op === OUTER || x.op === AGGREF || x.op === WINREF || (x.op === SUB && !subs)) {
+        return false;
+    }
+    for (const k of x.kids) { if (!rowFree(k, subs)) { return false; } }
+    return true;
+}
+export function asTextValue(v: Value): string {
+    switch (v.kind) {
+        case "text": { const t = v.v; return t; }
+        case "int": { const i = v.v; return `${i}`; }
+        case "float": { const f = v.v; return `${f}`; }
+        case "boolean": { const b = v.v; if (b) { return "true"; } return "false"; }
+        case "null": { return ""; }
+        case "vector": { return ""; }
+        case "decimal": { const dc = v.d; return decText(dc); }
+        case "blob": { return v.show(); }
+        case "temporal": { const tv = v.v; const tu = v.unit; return temporalText(tv, tu); }
+    }
+}
+/* `x` cast to numeric. */
+/** A PostgreSQL function whose first parameter is text alone (no numeric form). */
+export function textOnly(name: string): bool {
+    return [
+        "length", "char_length", "character_length", "upper", "lower", "initcap", "btrim", "ltrim", "rtrim", "lpad",
+        "rpad", "strpos", "replace", "split_part", "reverse", "left", "right", "translate", "ascii", "starts_with",
+        "repeat", "quote_ident", "to_ascii", "regexp_replace", "regexp_match", "regexp_matches", "regexp_like",
+        "regexp_count", "regexp_split_to_array"
+    ].includes(name);
+}
+/** Whether a bound expression is of a numeric type: a number constant, or a column or computation typed as one. */
+export function numberTyped(x: X): bool {
+    if (x.op === CONST) {
+        const value = x.v;
+        if (value.kind === "int") {
+            return true;
+        } else if (value.kind === "float") {
+            return true;
+        } else if (value.kind === "decimal") {
+            return true;
+        }
+        return false;
+    }
+    if (x.op !== COL) { return false; }
+    const n = x.ty.name(); return n === "INT" || n === "FLOAT" || n.startsWith("NUMERIC");
+}
+export function numberLabel(x: X): string {
+    if (!numberTyped(x)) { return "text"; }
+    if (x.op === CONST) {
+        const value = x.v;
+        if (value.kind === "int") {
+            const i = value.v;
+            if (i >= -2147483648 && i <= 2147483647) { return "integer"; }
+            return "bigint";
+        }
+    }
+    const n = x.ty.name();
+    if (n === "INT") { return "integer"; }
+    if (n === "FLOAT") { return "double precision"; }
+    return "numeric";
+}
+export function moneyX(x: X): X { let z = node(CAST, [x]); z.s = "MONEY"; z.ty = { kind: "decimal", scale: 2 }; return z; }
+/** NULLS FIRST when asked, else each dialect's default: PostgreSQL and Oracle sort NULL as
+ * largest, SQLite, MySQL and SQL Server as smallest. */
+export function nullsFirstOf(o: Order, dialect: Dialect): bool {
+    if (o.nulls >= 0) { return o.nulls === 1; }
+    const largest = dialect.nullsLargest;
+    if (largest) { return o.desc; }
+    return !o.desc;
+}
+
+/** The first `n` columns of `r` (dropping columns APPLY appended). */
+export function narrow(r: Rel, n: i64): Rel {
+    if (r.out.length === n) { return r; }
+    let exprs: Vec<X> = []; let o: Vec<Out> = [];
+    for (const i of range(0, n)) { exprs.push(colX(i, r.out[i].ty)); o.push(r.out[i]); }
+    return project(r, exprs, o);
+}
+/** Whether a subquery of `x` reads table `name`. */
+export function subqueryNames(x: Expr, name: string): bool {
+    for (const q of x.query) { if (selectNames(q, name)) { return true; } }
+    for (const a of x.args) { if (subqueryNames(a, name)) { return true; } }
+    return false;
+}
+/** Whether statement `s` reads table `name` (lower case): in its queries, FROM, WHERE, values or SET. */
+export function statementNames(s: Statement, name: string): bool {
+    for (const q of s.query) { if (selectNames(q, name)) { return true; } }
+    for (const f of s.from) { if (fromNames(f, name)) { return true; } }
+    for (const w of s.where) { if (subqueryNames(w, name)) { return true; } }
+    for (const r of s.rows) { for (const x of r) { if (subqueryNames(x, name)) { return true; } } }
+    for (const a of s.sets) { if (subqueryNames(a.value, name)) { return true; } }
+    for (const t of s.inner) { if (statementNames(t, name)) { return true; } }
+    return false;
+}
+/** The names FROM item `f` exposes at its level: an alias, or an unaliased table's schema-qualified name. */
+export function fromExposed(f: From, out: mut Vec<string>): void {
+    // A join's alias (USING (..) AS j) names it beside its items, which stay visible.
+    if (f.kind === "join") {
+        for (const l of f.left) { fromExposed(l, out); }
+        for (const r of f.right) { fromExposed(r, out); }
+        if (f.alias !== "") { out.push(f.alias.toLowerCase()); }
+        return;
+    }
+    let n = f.alias.toLowerCase();
+    if (n === "" && f.kind === "table") {
+        n = `${(f.schema === "" ? "public" : f.schema.toLowerCase())}.${f.name.toLowerCase()}`;
+    }
+    if (n !== "" && !n.startsWith("\u0001") && !n.includes("\u0001")) { out.push(n); }
+}
+export function selectNames(q: Select, name: string): bool {
+    // A WITH query of that name hides the table in the query (but not in its own body unless it is recursive).
+    let hidden = false;
+    for (const c of q.with) {
+        const same = c.name.toLowerCase() === name; if (same) { hidden = true; }
+        if (!(same && c.recursive) && selectNames(c.query, name)) { return true; }
+    }
+    if (hidden) { return false; }
+    for (const f of q.from) { if (fromNames(f, name)) { return true; } }
+    for (const r of q.right) { if (selectNames(r, name)) { return true; } }
+    for (const it of q.items) { if (subqueryNames(it.expr, name)) { return true; } }
+    for (const w of q.where) { if (subqueryNames(w, name)) { return true; } }
+    return false;
+}
+function fromNames(f: From, name: string): bool {
+    if (f.kind === "table") { return f.schema === "" && f.name.toLowerCase() === name; }
+    for (const q of f.query) { if (selectNames(q, name)) { return true; } }
+    for (const l of f.left) { if (fromNames(l, name)) { return true; } }
+    for (const r of f.right) { if (fromNames(r, name)) { return true; } }
+    return false;
+}
+/** JSON's set-returning functions (Binder.tableFunction). */
+function jsonSetFunction(name: string): bool {
+    return name === "\u0001json_rows"
+        || name === "jsonb_path_query"
+        || name === "jsonb_path_query_tz"
+        || name === "jsonb_array_elements"
+        || name === "jsonb_array_elements_text"
+        || name === "json_array_elements"
+        || name === "json_array_elements_text"
+        || name === "jsonb_object_keys"
+        || name === "json_object_keys"
+        || name === "jsonb_each"
+        || name === "jsonb_each_text"
+        || name === "json_each"
+        || name === "json_each_text";
+}
+/** Whether `name` is a set-returning function (Binder.setForm). */
+export function setNamed(name: string): bool {
+    return name === "generate_series"
+        || name === "unnest"
+        || name === "pg_options_to_table"
+        || name === "table"
+        || name === "txid_snapshot_xip"
+        || name === "pg_snapshot_xip"
+        || name === "regexp_matches"
+        || name === "regexp_split_to_table"
+        || name === "string_to_table"
+        || name === "ts_parse"
+        || name === "ts_token_type"
+        || name === "ts_debug"
+        || name === "ts_stat"
+        || jsonSetFunction(name);
+}
+/** The fewest and most arguments of set-returning function `name`, or [-1, -1] for a JSON one, which checks its own. */
+export function setArity(name: string): Vec<i64> {
+    if (name === "unnest" || name === "table" || name === "pg_options_to_table" || name.endsWith("_snapshot_xip")) {
+        return [1, 1];
+    }
+    if (name === "ts_token_type") { return [1, 1]; }
+    if (name === "ts_debug" || name === "ts_stat") { return [1, 2]; }
+    if (name === "ts_parse") { return [2, 2]; }
+    const ranged = name === "generate_series" || name === "regexp_matches" || name === "regexp_split_to_table";
+    if (ranged || name === "string_to_table") { return [2, 3]; }
+    return [-1, -1];
+}
+/** Whether FROM function `name` with n arguments returns its rows through Binder.setForm. */
+export function setFunction(name: string, n: i64): bool {
+    if (name === "regexp_matches") { return n === 2 || n === 3; }
+    if (name === "unnest") { return n === 1; }
+    return setNamed(name);
+}
+/** Whether `x` calls a window function outside subqueries. */
+export function windowed(x: Expr): bool {
+    return exprAny(x, (y: Expr): bool => y.op === "call" && (y.window.length > 0 || y.ty === "over"));
+}
+/** information_schema._pg_expandarray(a), which PostgreSQL defines in SQL: the elements of an array (or of an
+ * int2vector or oidvector) as rows (x, n), n from 1. A select list that calls it, or reads a field of it (the JDBC
+ * driver's query of a table's primary key), reads the set-returning calls it is made of, which run side by side; the
+ * call as a value is the row of both, of the row type of that name (Binder.rowType). */
+export const EXPANDED = "_pg_expandarray";
+/** jsonb_path_*'s arguments in place: (target, path, vars, silent), a named one at its parameter
+ * and one skipped before a named one at its default ('{}', false). */
+export function pathArguments(args: Vec<Expr>): Vec<Expr> {
+    return namedArguments(
+        args,
+        ["target", "path", "vars", "silent"],
+        [{ kind: "null" }, { kind: "null" }, { kind: "text", v: "{}" }, { kind: "boolean", v: false }]
+    );
+}
+/** Positional arguments, then named ones in their parameter's place; one skipped before a named one takes its default. */
+export function namedArguments(args: Vec<Expr>, names: Vec<string>, defaults: Vec<Value>): Vec<Expr> {
+    let out: Vec<Expr> = []; let last: i64 = -1;
+    for (const a of args) {
+        if (a.op !== "named") { out.push(a); continue; }
+        for (const k of range(0, names.length)) { if (a.name === names[k] && k > last) { last = k; } }
+    }
+    for (const k of range(out.length, last + 1)) {
+        let x = lit(defaults[k]);
+        for (const a of args) { if (a.op === "named" && a.name === names[k]) { x = a.args[0]; } }
+        out.push(x);
+    }
+    return out;
+}
+/** The output name of an item, as PostgreSQL's FigureColname gives it: a cast takes its operand's name, or its type's
+ * when the operand has none (CASE's "case" yields to it). */
+export function nameOf(it: Item): string {
+    if (it.alias !== "") { return it.alias; }
+    return exprName(it.expr);
+}
+function exprName(e: Expr): string {
+    if (e.op === "column" || (e.op === "lit" && e.name !== "")) { return e.name; }
+    if (e.op === "cast" && e.star) { return "xmlagg"; }
+    if (e.op === "call" && e.name.startsWith("\u0001xml") && e.name !== "\u0001xml_is_document") {
+        return e.name.byteSlice(1, e.name.byteLength);
+    }
+    if (e.op === "call") {
+        if (e.name === "\u0001extract") { return "extract"; }
+        if (
+            e.name === "\u0001is_json"
+                || e.name === "\u0001contains"
+                || e.name === "\u0001contained"
+                || e.name === "\u0001overlaps"
+                || e.name === "\u0001like"
+                || e.name.startsWith("\u0001op:")
+                || e.name.endsWith("_opr")
+        ) {
+            return "?column?";
+        }
+        if (e.name === "\u0001similar_substring") { return "substring"; }
+        if (e.name === "\u0001formatv") { return "format"; }
+        if (e.name === "\u0001num_nulls_v" || e.name === "\u0001num_nonnulls_v") {
+            return e.name.byteSlice(1, e.name.byteLength - 2);
+        }
+        if (e.name === "\u0001hash_partitionv") { return "satisfies_hash_partition"; }
+        if (e.name === "\u0001range_agg") { return "range_agg"; }
+        return e.name;
+    }
+    if (e.op === "nextval" || e.op === "currval") { return e.op; }
+    if (e.op === "cast") {
+        const n = exprName(e.args[0]);
+        if (n !== "?column?" && n !== "case") { return n; }
+        return typeLabelOf(e.ty);
+    }
+    if (e.op === "collate" || e.op === "subscript" || e.op === "slice" || e.op === "subscripts") {
+        return exprName(e.args[0]);
+    }
+    if (e.op === "field") { return e.name; }
+    // CASE takes the name of its ELSE result when that is a strong one (a column, a function).
+    if (e.op === "case" && e.distinct && e.args.length > 0) {
+        const d = e.args[e.args.length - 1];
+        const n = exprName(d);
+        if (n !== "?column?" && (d.op === "column" || d.op === "call" || d.op === "field" || d.op === "collate")) {
+            return n;
+        }
+    }
+    if (e.op === "case" || e.op === "array" || e.op === "row" || e.op === "exists") { return e.op; }
+    // A scalar subquery takes the name of its first column (ARRAY(subquery) is named array by arrayOf).
+    if (
+        e.op === "subquery"
+            && e.query.length === 1
+            && e.query[0].values.length === 0
+            && e.query[0].items.length > 0
+            && e.query[0].items[0].expr.op !== "star"
+    ) {
+        return nameOf(e.query[0].items[0]);
+    }
+    return "?column?";
+}
+/** A cast's type as its column name: the internal name without modifiers or array marks (int4, varchar, timestamptz). */
+function typeLabelOf(ty: string): string {
+    let t = ty; while (t.endsWith("[]")) { t = t.byteSlice(0, t.byteLength - 2); }
+    if (t.toUpperCase().startsWith("INTERVAL")) { return "interval"; }
+    const open = t.byteIndexOf("(");
+    if (open >= 0) {
+        const close = t.byteIndexOf(")");
+        let rest = "";
+        if (close > open) { rest = t.byteSlice(close + 1, t.byteLength); }
+        t = t.byteSlice(0, open) + rest;
+    }
+    return normalType(t);
+}
+/** The text of a constant (bound literal), or "". */
+export function constText(x: X): string {
+    if (x.op !== CONST) { return ""; }
+    const value = x.v;
+    if (value.kind === "text") { return value.v; }
+    return "";
+}
+export function pgDeclared(x: X, scope: Vec<Out>): string {
+    if (x.op === CALL && x.s === "\u0001ts_diff") { return "INTERVAL"; }
+    if (x.op === COL) { if (x.a >= 0 && x.a < scope.length) { return scope[x.a].declared; } return x.s; }
+    // A column of an outer query keeps its declared type (Binder.column).
+    if (x.op === OUTER || x.op === SUB) { return x.s; }
+    if (x.op === CONST) {
+        if (x.s !== "") { return x.s; }
+        const value = x.v;
+        if (value.kind === "int") {
+            const n = value.v;
+            if (fitsInt(n, 4)) { return "INTEGER"; }
+        } else if (value.kind === "decimal") {
+            return "NUMERIC";
+        }
+        return "";
+    }
+    if (x.op === CAST) {
+        if (x.s.toLowerCase() === "oid" || x.s.toLowerCase() === "pg_catalog.oid") { return "OID"; }
+        if (pgIntBytes(x.s) === 4 && x.ty.same({ kind: "int" })) { return "INTEGER"; }
+        return x.s;
+    }
+    if (
+        x.op === CASE
+            || x.op === COALESCE
+            || (x.op === CALL && (x.s === "greatest" || x.s === "least" || x.s === "nullif"))
+    ) {
+        let t = ""; let i: i64 = 0;
+        for (const k of x.kids) {
+            if (x.op === CASE) {
+                let pos = i;
+                if (x.b === 1) { pos = i - 1; }
+                const result = (pos >= 0 && pos % 2 === 1) || (x.a === 1 && i === x.kids.length - 1);
+                i += 1;
+                if (!result) { continue; }
+            }
+            // A quoted literal is of unknown type: it takes the other arms' (coalesce(array_agg(v), '{}') is an array).
+            if (k.op === CONST && k.s === "" && typeOf(k, scope).same({ kind: "text" })) { continue; }
+            if (k.op === CONST && k.v.isNull()) { continue; }
+            const d = pgDeclared(k, scope);
+            if (d === "") { return ""; }
+            if (t === "") { t = d; } else if (!sameDeclared(t, d)) {
+                // Numbers of several types take the widest (PostgreSQL's numeric category order).
+                if (numericRank(t) === 0 || numericRank(d) === 0) { return ""; }
+                if (numericRank(d) > numericRank(t)) { t = d; }
+            }
+            if (x.s === "nullif") { break; }
+        }
+        return t;
+    }
+    if (x.op === LENGTH) { return "INTEGER"; }
+    if (x.op === CALL) { return callDeclared(x, scope); }
+    // date - date counts days: integer.
+    if (
+        x.op === SUBTRACT
+            && x.kids.length === 2
+            && pgDeclared(x.kids[0], scope).toUpperCase() === "DATE"
+            && pgDeclared(x.kids[1], scope).toUpperCase() === "DATE"
+    ) {
+        return "INTEGER";
+    }
+    // timestamp - timestamp is an interval.
+    if (x.op === SUBTRACT && x.kids.length === 2) {
+        const ua = typeOf(x.kids[0], scope);
+        const ub = typeOf(x.kids[1], scope);
+        if (stampType(ua) && stampType(ub)) { return "INTERVAL"; }
+    }
+    // Money plus or minus money, and money times or divided by a number, is money; money divided by money is a number.
+    if ((x.op === NEG || x.op === ADD || x.op === SUBTRACT || x.op === MUL || x.op === DIV) && x.kids.length > 0) {
+        const l = isMoney(pgDeclared(x.kids[0], scope));
+        let r = false;
+        if (x.kids.length > 1) { r = isMoney(pgDeclared(x.kids[1], scope)); }
+        if (x.op === DIV && l && r) { return "DOUBLE PRECISION"; }
+        if (l || r) { return "MONEY"; }
+    }
+    // Oracle's BINARY_FLOAT and BINARY_DOUBLE: the named constants and a negation keep the type.
+    if (x.op === CALL && (x.s === "binary_double_nan" || x.s === "binary_double_infinity")) { return "BINARY_DOUBLE"; }
+    if (x.op === CALL && (x.s === "binary_float_nan" || x.s === "binary_float_infinity")) { return "BINARY_FLOAT"; }
+    if (x.op === NEG && x.kids.length === 1) {
+        const d = pgDeclared(x.kids[0], scope).toUpperCase();
+        if (d === "BINARY_FLOAT" || d === "BINARY_DOUBLE") { return d; }
+    }
+    const arithmetic = x.op === NEG
+        || x.op === ABS
+        || x.op === ADD
+        || x.op === SUBTRACT
+        || x.op === MUL
+        || x.op === DIV
+        || x.op === MOD;
+    // Interval arithmetic: interval ± interval, interval × or ÷ a number, and -interval are intervals.
+    if ((x.op === NEG || x.op === ADD || x.op === SUBTRACT || x.op === MUL || x.op === DIV) && x.kids.length > 0) {
+        const l = pgDeclared(x.kids[0], scope).toUpperCase().startsWith("INTERVAL");
+        let r = false;
+        if (x.kids.length > 1) { r = pgDeclared(x.kids[1], scope).toUpperCase().startsWith("INTERVAL"); }
+        if ((l && (x.kids.length === 1 || x.op !== ADD && x.op !== SUBTRACT || r)) || (r && x.op === MUL)) {
+            return "INTERVAL";
+        }
+    }
+    // Arithmetic with a numeric operand and no float one is numeric (an untyped literal takes the other operand's type).
+    if (arithmetic && x.kids.length > 0) {
+        let numeric = false; let float = false; let reals: i64 = 0; let others: i64 = 0;
+        for (const k of x.kids) {
+            const d = pgDeclared(k, scope).toUpperCase();
+            if (d === "REAL" || d === "FLOAT4") { reals += 1; } else if (!untyped(k)) { others += 1; }
+            if (d.startsWith("NUMERIC") || d.startsWith("DECIMAL")) { numeric = true; }
+            else if (
+                d === "DOUBLE PRECISION"
+                    || d === "FLOAT8"
+                    || d === "REAL"
+                    || d === "FLOAT4"
+                    || (d === "" && !untyped(k) && typeOf(k, scope).same({ kind: "float" }))
+            ) {
+                float = true;
+            }
+        }
+        if (numeric && !float) { return "NUMERIC"; }
+        // real with real or an untyped literal is real.
+        if (reals > 0 && others === 0 && x.op !== MOD) { return "REAL"; }
+    }
+    if (!arithmetic || x.kids.length === 0 || !typeOf(x, scope).same({ kind: "int" })) { return ""; }
+    const w = narrowWidth(x.kids, scope);
+    if (w === 2) { return "SMALLINT"; } if (w === 4) { return "INTEGER"; }
+    return "";
+}
+/** pgDeclared of a function call: the type PostgreSQL declares for its result, or "". */
+function callDeclared(x: X, scope: Vec<Out>): string {
+    const name = x.s;
+    if (rangeSubtype(name) !== "") { return name.toUpperCase(); }
+    if (name === "multirange" && x.kids.length === 1) {
+        const d = pgDeclared(x.kids[0], scope);
+        if (d.toLowerCase().endsWith("range") && !d.toLowerCase().endsWith("multirange")) {
+            return `${d.byteSlice(0, d.byteLength - 5).toUpperCase()}MULTIRANGE`;
+        }
+        return "";
+    }
+    // Arrays: ARRAY[...] is its elements' type with [], a subscript the element type, a slice and the array
+    // functions the array's type.
+    if (name === "\u0001record") { return "RECORD"; }
+    if (name === "\u0001numeric_int" && x.kids.length > 0) { return pgDeclared(x.kids[0], scope); }
+    if (name === "\u0001declared" && x.kids.length === 2) { return constText(x.kids[1]); }
+    if (name === "ts_rewrite" || name === "\u0001ts_rewrite_rows") { return "TSQUERY"; }
+    if (
+        name === "\u0001bit_op"
+            || name === "\u0001bit_not"
+            || (
+                (name === "set_bit" || name === "substring" || name === "substr" || name === "overlay")
+                    && x.kids.length > 0
+                    && bitDeclared(pgDeclared(x.kids[0], scope)) > 0
+            )
+    ) {
+        return "BIT(*)";
+    }
+    if (
+        (
+            name === "substring"
+                || name === "substr"
+                || name === "overlay"
+                || name === "ltrim"
+                || name === "rtrim"
+                || name === "btrim"
+        )
+            && x.kids.length > 0
+            && typeOf(x.kids[0], scope).kind === "blob"
+    ) {
+        return "BYTEA";
+    }
+    if (name === "bit_count" || name === "\u0001bit_int") { return "BIGINT"; }
+    if (name === "\u0001int_xor") { return "BIGINT"; }
+    if ((name === "\u0001enum_in" || name === "\u0001enum_label") && x.kids.length > 0) {
+        return constText(x.kids[0]);
+    }
+    if (name === "\u0001inet" && x.kids.length > 0) {
+        const r = inetResultOf(constText(x.kids[0]));
+        if (r === "BOOLEAN") { return ""; }
+        return r;
+    }
+    if (name === "\u0001timetz" && x.kids.length > 0) {
+        const r = timetzResultOf(constText(x.kids[0]));
+        if (r === "BOOLEAN") { return ""; }
+        if (r === "NUMERIC" && x.kids.length > 2 && x.kids[2].op === CONST && x.kids[2].v.show() === "2") {
+            return "DOUBLE PRECISION";
+        }
+        return r;
+    }
+    if (name === "\u0001lsn" && x.kids.length > 0) {
+        const r = lsnResultOf(constText(x.kids[0]));
+        if (r === "BOOLEAN") { return ""; }
+        return r;
+    }
+    if (name === "\u0001mac" && x.kids.length > 1) {
+        const r = macResultOf(constText(x.kids[0]), constText(x.kids[1]));
+        if (r === "BOOLEAN") { return ""; }
+        return r;
+    }
+    if (name === "\u0001geo" && x.kids.length > 0) {
+        const r = geoResultOf(constText(x.kids[0]));
+        if (r === "float8") { return "DOUBLE PRECISION"; }
+        if (r === "int4") { return "INTEGER"; }
+        if (geoKindOf(r) !== "") { return r.toUpperCase(); }
+        return "";
+    }
+    if (name === "\u0001array" || name === "\u0001subarrays") {
+        // The elements' common type: the widest numeric type of numeric elements (ARRAY[1, 2.5] is numeric[]).
+        let best = "";
+        for (const k of x.kids) {
+            if (k.op === CONST && k.v.isNull()) { continue; }
+            let d = pgDeclared(k, scope);
+            if (d === "" && typeOf(k, scope).same({ kind: "text" })) { d = "TEXT"; }
+            if (d === "") { if (best === "") { return ""; } continue; }
+            if (best === "") {
+                best = d;
+            } else if (d !== best && numericRank(best) > 0 && numericRank(d) > numericRank(best)) {
+                best = d.toUpperCase().startsWith("NUMERIC") ? "NUMERIC" : d;
+            }
+        }
+        if (best === "") { return ""; }
+        return best.endsWith("[]") ? best : `${best}[]`;
+    }
+    if (
+        (
+            name === "\u0001slice"
+                || name === "array_append"
+                || name === "array_cat"
+                || name === "array_larger"
+                || name === "array_smaller"
+                || name === "array_remove"
+                || name === "array_replace"
+                || name === "trim_array"
+                || name === "array_shuffle"
+                || name === "array_sample"
+        )
+            && x.kids.length > 0
+    ) {
+        const d = pgDeclared(x.kids[0], scope);
+        if (d.endsWith("[]")) { return d; }
+        return "";
+    }
+    if (name === "array_prepend" && x.kids.length > 1) {
+        const d = pgDeclared(x.kids[1], scope);
+        if (d.endsWith("[]")) { return d; }
+        return "";
+    }
+    // An element assignment keeps its array's type.
+    if (name === "\u0001array_set" && x.kids.length > 0) { return pgDeclared(x.kids[0], scope); }
+    if (name === "\u0001subscripts" && x.kids.length > 1) {
+        const d = pgDeclared(x.kids[0], scope);
+        if (!d.endsWith("[]")) { return ""; }
+        if (constText(x.kids[1]).includes("s")) { return d; }
+        return d.byteSlice(0, d.byteLength - 2);
+    }
+    if (name === "\u0001subscript" && x.kids.length > 0) {
+        const d = pgDeclared(x.kids[0], scope);
+        if (d.endsWith("[]")) { return d.byteSlice(0, d.byteLength - 2); }
+        return "";
+    }
+    // json and jsonb: the constructors, and -> and #> keep the type they read.
+    for (const f of ["\u0001json_ctor", "\u0001json_pretty_top"]) { if (name === f) { return "JSON"; } }
+    if (name.startsWith("\u0001json_variadic_")) {
+        if (name.byteIndexOf("jsonb") >= 0) { return "JSONB"; }
+        return "JSON";
+    }
+    if (name === "jsonb_delete_array") { return "JSONB"; }
+    if (name === "#>" && x.kids.length > 0) {
+        const d = pgDeclared(x.kids[0], scope).toUpperCase();
+        if (d === "JSON" || d === "JSONB") { return d; }
+        return "";
+    }
+    if (name === "\u0001range" && x.kids.length === 5) {
+        const op = constText(x.kids[0]); const sub = constText(x.kids[3]);
+        if (op === "+" || op === "-" || op === "*" || op === "mr_agg" || op === "mr_iagg") {
+            return constText(x.kids[4]);
+        }
+        // range_merge and a multirange's k-th range: the range type of a multirange type.
+        if (op === "range_merge" || op === "mr_at") {
+            const d = constText(x.kids[4]);
+            if (d.toLowerCase().endsWith("multirange")) { return `${d.byteSlice(0, d.byteLength - 10)}range`; }
+            return d;
+        }
+        if (op === "mr_count") { return "INTEGER"; }
+        if (op === "lower" || op === "upper") {
+            if (sub === "int4") { return "INTEGER"; }
+            if (sub === "int8") { return "BIGINT"; }
+            if (sub === "numeric") { return "NUMERIC"; }
+            return sub.toUpperCase();
+        }
+        return "";
+    }
+    for (
+        const f of [
+            "length",
+            "vsize",
+            "instrb",
+            "lengthc",
+            "uid",
+            "dbms_utility.get_time",
+            "dbms_random.random",
+            "utl_raw.length",
+            "ora_hash",
+            "\u0001num_nulls_v",
+            "\u0001num_nonnulls_v"
+        ]
+    ) {
+        if (name === f) { return "INTEGER"; }
+    }
+    for (
+        const f of [
+            "xmlconcat",
+            "\u0001xmlelement",
+            "\u0001xmlforest",
+            "\u0001xmlpi",
+            "\u0001xmlroot",
+            "\u0001xmlparse",
+            "\u0001xml_in"
+        ]
+    ) {
+        if (name === f) { return "XML"; }
+    }
+    if (
+        name === "\u0001domain_check"
+            || name === "\u0001domain_notnull"
+            || name === "\u0001collate"
+            || name === "\u0001domcoll"
+    ) {
+        return pgDeclared(x.kids[0], scope);
+    }
+    if (name === "cashlarger" || name === "cashsmaller" || name === "\u0001money_range") { return "MONEY"; }
+    if (name === "\u0001ts_concat") { return "TSVECTOR"; }
+    for (const f of ["\u0001tsq_and", "\u0001tsq_or", "\u0001tsq_not", "\u0001tsq_phrase"]) {
+        if (name === f) { return "TSQUERY"; }
+    }
+    if (name === "\u0001ts_headline_json") { return "JSON"; }
+    if (name === "\u0001ts_headline_jsonb") { return "JSONB"; }
+    if (name === "numnode" || name === "\u0001ts_length") { return "INTEGER"; }
+    if (name === "current_catalog") { return "NAME"; }
+    for (const f of ["dbms_random.value", "nanvl", "remainder", "bitand"]) { if (name === f) { return "NUMERIC"; } }
+    if (name === "numtodsinterval") { return "INTERVAL DAY TO SECOND"; }
+    if (name === "numtoyminterval") { return "INTERVAL YEAR TO MONTH"; }
+    if (name === "decode" && x.kids.length === 2) { return "BYTEA"; }
+    if (name === "convert_to") { return "BYTEA"; }
+    if ((name === "gcd" || name === "lcm") && x.kids.length === 2) {
+        let ints = true;
+        for (const k of x.kids) { if (!typeOf(k, scope).same({ kind: "int" })) { ints = false; } }
+        if (ints) { return "BIGINT"; }
+        return "NUMERIC";
+    }
+    if (name === "regtype") { return "REGTYPE"; }
+    if (
+        name === "regproc"
+            || name === "regprocedure"
+            || name === "regoper"
+            || name === "regoperator"
+            || name === "regcollation"
+    ) {
+        return name.toUpperCase();
+    }
+    if (
+        name === "to_regproc"
+            || name === "to_regprocedure"
+            || name === "to_regoper"
+            || name === "to_regoperator"
+            || name === "to_regcollation"
+    ) {
+        return name.byteSlice(3, name.byteLength).toUpperCase();
+    }
+    if (name === "regnamespace") { return "REGNAMESPACE"; }
+    if (name === "regrole") { return "REGROLE"; }
+    if (
+        name === "pg_sleep"
+            || name === "pg_notify"
+            || name === "pg_stat_force_next_flush"
+            || name === "pg_stat_clear_snapshot"
+            || advisoryVoid(name)
+            || name.startsWith("pg_stat_reset")
+            || name === "brin_desummarize_range"
+    ) {
+        return "VOID";
+    }
+    if (name === "array_fill" && x.kids.length > 0) {
+        let d = pgDeclared(x.kids[0], scope);
+        if (d === "" && typeOf(x.kids[0], scope).same({ kind: "text" })) { d = "TEXT"; }
+        if (d === "") { return ""; }
+        return `${d}[]`;
+    }
+    if ((name === "abs" || name === "mod") && x.kids.length > 0) {
+        const wd = narrowWidth(x.kids, scope);
+        if (wd === 2) { return "SMALLINT"; }
+        if (wd === 4) { return "INTEGER"; }
+    }
+    if (name === "abs" && x.kids.length === 1) {
+        const d = pgDeclared(x.kids[0], scope).toUpperCase();
+        if (d === "REAL" || d === "FLOAT4") { return "REAL"; }
+    }
+    // An integer argument resolves to the double precision form, PostgreSQL's preferred numeric type.
+    for (
+        const f of [
+            "round",
+            "trunc",
+            "floor",
+            "ceil",
+            "ceiling",
+            "sign",
+            "sqrt",
+            "exp",
+            "ln",
+            "log",
+            "log10",
+            "power",
+            "pow",
+            "abs",
+            "mod"
+        ]
+    ) {
+        if (name !== f || x.kids.length === 0) { continue; }
+        let decimal = false; let numbers = true;
+        for (const k of x.kids) {
+            const t = typeOf(k, scope);
+            if (t.name().startsWith("NUMERIC")) {
+                decimal = true;
+            } else if (k.op === CONST
+                    && k.v.kind === "text") {} else if (t.name() !== "INT"
+                            && t.name() !== "FLOAT") {
+                                numbers = false;
+                            }
+        }
+        if (!numbers) { return ""; }
+        if (decimal) { return "NUMERIC"; }
+        if ((name === "abs" || name === "mod") && !typeOf(x.kids[0], scope).same({ kind: "float" })) {
+            return "BIGINT";
+        }
+        return "DOUBLE PRECISION";
+    }
+    const foreign = foreignReturns(x, scope); if (foreign !== "") { return foreign; }
+    // A built-in function declares the type PostgreSQL gives it, when its values are of that type.
+    const returns = builtinReturns(name);
+    if (returns !== "") {
+        const want = storageType(returns, false, false); const has = x.ty;
+        const wantNumber = want.kind === "int" || want.kind === "float" || want.kind === "decimal";
+        const hasNumber = has.kind === "int" || has.kind === "float" || has.kind === "decimal";
+        if (want.kind === "text" || has.kind === "text" || want.same(has) || wantNumber && hasNumber) {
+            return returns;
+        }
+    }
+    return "";
+}
+/** The type of a MySQL or StarRocks function PostgreSQL lacks, as a client reads it: an integer function declares
+ * INTEGER, so a driver gives a number and not its text. "" for any other call. */
+function foreignReturns(x: X, scope: Vec<Out>): string {
+    const name = x.s;
+    if (
+        name === "weekday"
+            || name === "dayofweek"
+            || name === "dayofyear"
+            || name === "quarter"
+            || name === "field"
+    ) {
+        return "INTEGER";
+    }
+    if (
+        name === "unix_timestamp"
+            || name === "crc32"
+            || name === "get_json_int"
+            || name === "timestampdiff"
+            || name === "json_length"
+    ) {
+        return "BIGINT";
+    }
+    if (name === "get_json_double") { return "DOUBLE PRECISION"; }
+    if (
+        name === "get_json_string"
+            || name === "substring_index"
+            || name === "date_format"
+            || name === "from_unixtime" && x.kids.length === 2
+    ) {
+        return "TEXT";
+    }
+    if (name === "parse_json") { return "JSON"; }
+    if (
+        name === "utc_timestamp"
+            || name === "adddate"
+            || name === "date_sub"
+            || name === "subdate"
+            || name === "convert_tz"
+            || name === "from_unixtime" && x.kids.length === 1
+    ) {
+        return "TIMESTAMP";
+    }
+    if (name === "date_add" && x.kids.length === 2 && plainTemporal(typeOf(x.kids[0], scope))) { return "TIMESTAMP"; }
+    if (name === "timestampadd" && x.kids.length === 3 && plainTemporal(typeOf(x.kids[2], scope))) { return "TIMESTAMP"; }
+    if (name === "str_to_date" && x.kids.length === 2 && x.kids[1].op === CONST && x.kids[1].v.kind === "text") {
+        const format = x.kids[1].v.show();
+        if (mysqlFormat(format)) { return mysqlTimed(format) ? "TIMESTAMP" : "DATE"; }
+    }
+    if (name === "pmod" && x.kids.length === 2) {
+        const a = typeOf(x.kids[0], scope); const b = typeOf(x.kids[1], scope);
+        return a.kind === "int" && b.kind === "int" ? "BIGINT" : "DOUBLE PRECISION";
+    }
+    return "";
+}
+/** Whether T is a date or a timestamp without a time zone. */
+function plainTemporal(t: Type): bool {
+    return t.same({ kind: "temporal", unit: DATE }) || t.same({ kind: "temporal", unit: TIMESTAMP });
+}
+/** Whether `x` is an untyped literal: text or NULL, which takes the type of the other operand. */
+export function untyped(x: X): bool { return x.op === CONST && (x.v.isNull() || x.v.kind === "text"); }
+/** Whether a value of type T is a number or a date and time. */
+export function plainNumber(t: Type): bool { return t.kind === "int" || t.kind === "float" || t.kind === "decimal"; }
+/** Parameter P cast to the number type TY, named DECLARED, or the widest name of its kind when DECLARED is empty. */
+export function paramAs(p: X, declared: string, ty: Type): X {
+    let c = node(CAST, [p]);
+    c.s = declared;
+    if (c.s === "") { if (ty.kind === "int") { c.s = "BIGINT"; } else if (ty.kind === "float") { c.s = "DOUBLE PRECISION"; } else { c.s = "NUMERIC"; } }
+    c.ty = ty;
+    return c;
+}
+export function numberLike(t: Type): bool {
+    return t.kind === "int" || t.kind === "float" || t.kind === "decimal" || t.kind === "temporal";
+}
+/** The function PostgreSQL's || (CONCAT) or - (SUBTRACT) of `l` and `r` calls by their types: jsonb_concat,
+ * jsonb_delete and jsonb_delete_array for jsonb; array_cat, array_append and array_prepend for arrays
+ * (an untyped literal next to an array is an array literal). "" for text concatenation and arithmetic. */
+export function pgOperator(b: i64, l: X, r: X, scope: Vec<Out>): string {
+    const dl = pgDeclared(l, scope).toUpperCase(); const dr = pgDeclared(r, scope).toUpperCase();
+    if (b === SUBTRACT) {
+        if (dl !== "JSONB") { return ""; }
+        if (dr.endsWith("[]")) { return "jsonb_delete_array"; }
+        return "jsonb_delete";
+    }
+    if ((dl === "JSONB" && (dr === "JSONB" || untyped(r))) || (dr === "JSONB" && untyped(l))) { return "jsonb_concat"; }
+    if ((dl === "TSVECTOR" && (dr === "TSVECTOR" || untyped(r))) || (dr === "TSVECTOR" && untyped(l))) {
+        return "\u0001ts_concat";
+    }
+    if ((dl === "TSQUERY" && (dr === "TSQUERY" || untyped(r))) || (dr === "TSQUERY" && untyped(l))) {
+        return "\u0001tsq_or";
+    }
+    const al = dl.endsWith("[]"); const ar = dr.endsWith("[]");
+    if ((al && (ar || untyped(r))) || (ar && untyped(l))) { return "array_cat"; }
+    if (al) { return "array_append"; }
+    if (ar) { return "array_prepend"; }
+    return "";
+}
+/** The width of PostgreSQL's integer type of an operation on `xs`: 2 when each is a smallint, 4 when each is an
+ * integer of at most 4 bytes (pgDeclared), else 0. */
+export function narrowWidth(xs: Vec<X>, scope: Vec<Out>): i64 {
+    let w: i64 = 2;
+    for (const k of xs) {
+        // A NULL operand takes the other's type.
+        if (k.op === CONST && k.v.isNull()) { continue; }
+        if (!typeOf(k, scope).same({ kind: "int" })) { return 0; }
+        const d = pgDeclared(k, scope);
+        if (d === "") { return 0; }
+        const b = pgIntBytes(d);
+        if (b > 4) { return 0; }
+        if (b > 2) { w = 4; }
+    }
+    return w;
+}
+export function tableOf(e: Expr): string { if (e.op === "column") { return e.table; } return ""; }
+/** Whether values of `t` add without rounding: integers and decimals. */
+export function exact(t: Type): bool { return t.name() === "INT" || t.name().startsWith("NUMERIC"); }
+/** A numeric common type must also govern stored values, otherwise mixed numbers become text. */
+export function numericArm(k: X, t: Type, scope: Vec<Out>): X {
+    if (k.op === CONST && k.v.isNull()) { return k; }
+    if (t.name() !== "FLOAT" && !t.name().startsWith("NUMERIC")) { return k; }
+    const kt = typeOf(k, scope);
+    if (kt.same(t) || (t.name().startsWith("NUMERIC") && kt.name().startsWith("NUMERIC"))) { return k; }
+    let c = node(CAST, [k]);
+    if (t.name() === "FLOAT") { c.s = "double precision"; } else { c.s = "numeric"; }
+    c.ty = t; return c;
+}
+/** The type two different arms of CASE or COALESCE give, as PostgreSQL resolves numbers: a float
+ * when either is one, else a decimal; text for anything else. */
+export function common(a: Type, b: Type): Type {
+    const an = exact(a) || a.name() === "FLOAT"; const bn = exact(b) || b.name() === "FLOAT";
+    if (!an || !bn) { return { kind: "text" }; }
+    if (a.name() === "FLOAT" || b.name() === "FLOAT") { return { kind: "float" }; }
+    return { kind: "decimal", scale: -1 };
+}
+/** The storage type an expression gives, as far as the binder knows (text otherwise). */
+export function typeOf(x: X, scope: Vec<Out>): Type {
+    if (x.op === CALL && x.s.startsWith("\u0001match:")) { return { kind: "boolean" }; }
+    if (x.op === COL) { if (x.a < scope.length) { return scope[x.a].ty; } return x.ty; }
+    if (x.op === OUTER || x.op === SUB || x.op === CAST) { return x.ty; }
+    if (x.op === CONST) {
+        const matched = x.v;
+        switch (matched.kind) {
+            case "int": { return { kind: "int" }; }
+            case "float": { return { kind: "float" }; }
+            case "boolean": { return { kind: "boolean" }; }
+            case "vector": { const v = matched.v; return { kind: "vector", dim: v.length }; }
+            case "text": { break; }
+            case "null": { break; }
+            case "decimal": { return { kind: "decimal", scale: -1 }; }
+            case "blob": { return { kind: "blob" }; }
+            case "temporal": { const tu = matched.unit; return { kind: "temporal", unit: tu }; }
+        }
+        return { kind: "text" };
+    }
+    const logical = [
+        EQ,
+        NE,
+        LT,
+        LE,
+        GT,
+        GE,
+        ROWCMP,
+        AND,
+        OR,
+        NOT,
+        ISNULL,
+        ISTRUE,
+        ISFALSE,
+        DISTINCT,
+        IN,
+        INSUB,
+        LIKE,
+        GLOB,
+        REGEXP,
+        EXISTS,
+        QUANTIFIED
+    ];
+    for (const l of logical) { if (x.op === l) { return { kind: "boolean" }; } }
+    if (x.op === ADD || x.op === SUBTRACT || x.op === MUL || x.op === NEG || x.op === ABS || x.op === MOD) {
+        // A NULL operand takes the other's type: q.v * NULL is an integer, as SQLite and PostgreSQL type it.
+        let a = typeOf(x.kids[0], scope);
+        if (x.kids.length > 1 && x.kids[0].op === CONST && x.kids[0].v.isNull()) { a = typeOf(x.kids[1], scope); }
+        // A parameter of unknown type takes the other operand's, as PostgreSQL infers it.
+        if (x.kids.length > 1 && x.kids[0].op === PARAM) { a = typeOf(x.kids[1], scope); }
+        if (x.kids.length > 1 && (x.op === ADD || x.op === SUBTRACT)) {
+            const t2 = dateArithType(x.op, a, typeOf(x.kids[1], scope));
+            if (t2 !== undefined) { return t2; }
+        }
+        if (x.kids.length > 1) {
+            let b = typeOf(x.kids[1], scope);
+            if ((x.kids[1].op === CONST && x.kids[1].v.isNull()) || x.kids[1].op === PARAM) { b = a; }
+            if (a.name() === "FLOAT" || b.name() === "FLOAT") { return { kind: "float" }; }
+            if (a.name() === "INT" && b.name() === "INT") { return { kind: "int" }; }
+            if (exact(a) && exact(b)) { return { kind: "decimal", scale: -1 }; }
+            return { kind: "text" };
+        }
+        return a;
+    }
+    if (x.op === DIV && pgDeclared(x.kids[0], scope).toUpperCase().startsWith("INTERVAL")) { return { kind: "text" }; }
+    if (x.op === DIV) {
+        let a = typeOf(x.kids[0], scope);
+        let b = typeOf(x.kids[1], scope);
+        if (x.kids[0].op === PARAM) { a = b; }
+        if (x.kids[1].op === PARAM) { b = a; }
+        if (a.name() === "INT" && b.name() === "INT") { return { kind: "int" }; }
+        if (exact(a) && exact(b)) { return { kind: "decimal", scale: -1 }; }
+        return { kind: "float" };
+    }
+    if (x.op === CASE || x.op === COALESCE) {
+        let t: Type = { kind: "text" }; let seen = false;
+        let i: i64 = 0;
+        for (const k of x.kids) {
+            // CASE: only result arms count.
+            if (x.op === CASE) {
+                const operand = x.b === 1;
+                let pos = i;
+                if (operand) { pos = i - 1; }
+                const isResult = (pos >= 0 && pos % 2 === 1) || (x.a === 1 && i === x.kids.length - 1);
+                i += 1;
+                if (!isResult) { continue; }
+            }
+            if (k.op === CONST && k.v.isNull()) { continue; }
+            const kt = typeOf(k, scope);
+            if (!seen) { t = kt; seen = true; } else if (!t.same(kt)) { t = common(t, kt); }
+        }
+        return t;
+    }
+    // Predicates written as calls: x = ANY (array) and the catalog's visibility and privilege checks.
+    if (
+        x.op === CALL
+            && (
+                x.s.startsWith("pg_try_advisory_")
+                    || (x.s.startsWith("pg_advisory_unlock") && x.s !== "pg_advisory_unlock_all")
+            )
+    ) {
+        return { kind: "boolean" };
+    }
+    if (x.op === CALL && (x.s === "\u0001xml_is_document" || x.s === "\u0001xmlexists" || x.s === "\u0001ts_match" || x.s === "\u0001ts_cmp" || x.s === "\u0001tsq_contains" || x.s === "\u0001tsq_contained" || x.s === "\u0001is_json" || x.s === "\u0001json_exists"
+        || x.s === "\u0001quantified"
+            || x.s === "\u0001contains"
+            || x.s === "\u0001contained"
+            || x.s === "\u0001overlaps"
+            || x.s === "lnnvl"
+            || x.s === "\u0001hash_fits"
+            || x.s === "\u0001is_nan"
+            || x.s === "\u0001is_infinite"
+            || x.s === "\u0001jsonb_path_exists_opr"
+            || x.s === "\u0001jsonb_path_match_opr"
+            || x.s.startsWith("has_"))) {
+                return { kind: "boolean" };
+            }
+    if (x.op === CALL && x.s.startsWith("\u0001reg_input ") && x.kids.length === 2) {
+        return constText(x.kids[1]) === "pg_input_is_valid" ? { kind: "boolean" } : { kind: "text" };
+    }
+    if (x.op === CALL && x.s === "\u0001enum_pos") { return { kind: "int" }; }
+    if (x.op === CALL && x.s === "\u0001inet" && x.kids.length > 0) {
+        const r = inetResultOf(constText(x.kids[0]));
+        if (r === "BOOLEAN") { return { kind: "boolean" }; }
+        if (r === "INTEGER" || r === "BIGINT") { return { kind: "int" }; }
+        return { kind: "text" };
+    }
+    if (x.op === CALL && x.s === "\u0001timetz" && x.kids.length > 0) {
+        const r = timetzResultOf(constText(x.kids[0]));
+        if (r === "BOOLEAN") { return { kind: "boolean" }; }
+        if (r === "TEXT" || r === "TIMETZ") { return { kind: "text" }; }
+        if (r === "TIMESTAMPTZ") { return { kind: "temporal", unit: TIMESTAMPTZ }; }
+        if (x.kids.length > 2 && x.kids[2].op === CONST && x.kids[2].v.show() === "2") { return { kind: "float" }; }
+        return { kind: "decimal", scale: -1 };
+    }
+    if (x.op === CALL && x.s === "\u0001lsn" && x.kids.length > 0) {
+        const r = lsnResultOf(constText(x.kids[0]));
+        if (r === "BOOLEAN") { return { kind: "boolean" }; }
+        if (r === "NUMERIC") { return { kind: "decimal", scale: -1 }; }
+        return { kind: "text" };
+    }
+    if (x.op === CALL && x.s === "\u0001mac" && x.kids.length > 1) {
+        if (macResultOf(constText(x.kids[0]), constText(x.kids[1])) === "BOOLEAN") { return { kind: "boolean" }; }
+        return { kind: "text" };
+    }
+    if (x.op === CALL && x.s === "\u0001geo" && x.kids.length > 0) {
+        const r = geoResultOf(constText(x.kids[0]));
+        if (r === "float8") { return { kind: "float" }; }
+        if (r === "int4") { return { kind: "int" }; }
+        if (r === "bool") { return { kind: "boolean" }; }
+        return { kind: "text" };
+    }
+    if (x.op === CALL && x.s === "\u0001range" && x.kids.length === 5) {
+        const op = constText(x.kids[0]);
+        if (op === "lower" || op === "upper") { return storageType(constText(x.kids[3]), false, false); }
+        if (
+            op === "+"
+                || op === "-"
+                || op === "*"
+                || op === "range_merge"
+                || op === "mr_at"
+                || op === "mr_agg"
+                || op === "mr_iagg"
+                || op === "key"
+        ) {
+            return { kind: "text" };
+        }
+        if (op === "mr_count") { return { kind: "int" }; }
+        return { kind: "boolean" };
+    }
+    if (x.op === CALL && x.s === "\u0001date_diff") { return { kind: "decimal", scale: -1 }; }
+    if (x.op === CALL && x.s === "months_between") { return { kind: "decimal", scale: -1 }; }
+    if (
+        x.op === CALL
+            && (x.s === "trunc" || x.s === "round")
+            && x.kids.length > 0
+            && isTemporalType(typeOf(x.kids[0], scope))
+    ) {
+        return typeOf(x.kids[0], scope);
+    }
+    if (x.op === DATEPART && x.a === 1) { return { kind: "decimal", scale: -1 }; }
+    if (x.op === DATEPART && x.a === 2) { return { kind: "float" }; }
+    if (
+        x.op === DATEPART
+            || x.op === LENGTH
+            || x.op === BAND
+            || x.op === BOR
+            || x.op === SHL
+            || x.op === SHR
+            || x.op === BITNOT
+    ) {
+        return { kind: "int" };
+    }
+    if (x.op === CALL) { const u = dateFunctionUnit(x.s); if (u >= 0) { return { kind: "temporal", unit: u }; } }
+    // x AT TIME ZONE z: a timestamp becomes a timestamp with time zone, anything else a timestamp.
+    if (x.op === CALL && x.s === "timezone" && x.kids.length === 2) {
+        if (typeOf(x.kids[1], scope).same({ kind: "temporal", unit: TIMESTAMP })) {
+            return { kind: "temporal", unit: TIMESTAMPTZ };
+        }
+        return { kind: "temporal", unit: TIMESTAMP };
+    }
+    if (x.op === CALL && x.s === "\u0001moment") { return { kind: "decimal", scale: -1 }; }
+    if (x.op === CALL && (x.s === "nextval" || x.s === "currval") && x.ty.kind === "int") { return { kind: "int" }; }
+    if (x.op === CALL && x.s === "\u0001declared" && x.kids.length === 2) { return typeOf(x.kids[0], scope); }
+    if (x.op === CALL && x.s === "\u0001by_unpack") { return x.ty; }
+    if (x.op === CALL && (x.s === "float4send" || x.s === "float8send")) { return { kind: "blob" }; }
+    if (
+        x.op === CALL
+            && (x.s === "\u0001numeric_int" || x.s === "\u0001series_step" || x.s === "\u0001square")
+            && x.kids.length > 0
+    ) {
+        return typeOf(x.kids[x.kids.length === 3 ? 2 : 0], scope);
+    }
+    if (x.op === CALL && (x.s === "ts_rank" || x.s === "ts_rank_cd")) { return { kind: "float" }; }
+    // abs keeps its argument's numeric type, as PostgreSQL's abs(int8), abs(float8) and abs(numeric) do (pgDeclared).
+    if (x.op === CALL && x.s === "abs" && x.kids.length === 1) {
+        const a = typeOf(x.kids[0], scope);
+        if (a.kind === "int" || a.kind === "float" || a.kind === "decimal") { return a; }
+    }
+    if (
+        x.op === CALL
+            && (x.s === "set_bit" || x.s === "set_byte")
+            && x.kids.length > 0
+            && typeOf(x.kids[0], scope).kind === "blob"
+    ) {
+        return { kind: "blob" };
+    }
+    // The statistics counters (pgcatalog.vok statsScalar) are bigint.
+    if (
+        x.op === CALL
+            && (
+                (
+                    x.s.startsWith("pg_stat_get_")
+                        && !x.s.endsWith("_time")
+                        && !x.s.includes("last")
+                        && !x.s.endsWith("timestamp")
+                )
+            )
+    ) {
+        return { kind: "int" };
+    }
+    if (x.op === CALL && (x.s === "ols_predict" || x.s === "\u0001float4")) { return { kind: "float" }; }
+    if (x.op === CALL && x.s === "metric_counter_rate") { return { kind: "float" }; }
+    if (
+        x.op === CALL
+            && (
+                x.s === "rrf"
+                    || x.s === "recall_at_k"
+                    || x.s === "precision_at_k"
+                    || x.s === "ndcg_at_k"
+                    || x.s === "reciprocal_rank"
+                    || x.s === "average_precision"
+            )
+    ) {
+        return { kind: "float" };
+    }
+    if (x.op === CALL && x.s === "convert_to") { return { kind: "blob" }; }
+    if (x.op === CALL && x.s === "\u0001int_xor") { return { kind: "int" }; }
+    if (x.op === CALL && x.s === "sha256" && x.kids.length === 1 && typeOf(x.kids[0], scope).kind === "blob") {
+        return { kind: "blob" };
+    }
+    // Oracle's RAW results.
+    if (x.op === CALL && (x.s === "hextoraw" || x.s === "utl_raw.cast_to_raw"
+        || x.s === "standard_hash"
+            || x.s === "utl_encode.base64_encode"
+            || x.s === "utl_encode.base64_decode")) { return { kind: "blob" }; }
+    if (x.op === CALL && (x.s === "dbms_random.value" || x.s === "nanvl" || x.s === "remainder" || x.s === "bitand")) {
+        return { kind: "decimal", scale: -1 };
+    }
+    if (
+        x.op === CONCAT
+            && x.kids.length === 2
+            && typeOf(x.kids[0], scope).kind === "blob"
+            && typeOf(x.kids[1], scope).kind === "blob") {
+                return { kind: "blob" };
+            }
+    if (x.op === VECTOR) { return { kind: "vector", dim: x.kids.length }; }
+    // pgvector's functions: distances and norms are double precision, and these give vectors.
+    if (
+        x.op === CALL
+            && (
+                x.s === "l2_distance"
+                    || x.s === "cosine_distance"
+                    || x.s === "inner_product"
+                    || x.s === "negative_inner_product"
+                    || x.s === "l1_distance"
+                    || x.s === "vector_norm"
+                    || x.s === "l2_norm"
+                    || x.s === "hamming_distance"
+                    || x.s === "jaccard_distance"
+                    || x.s === "distance"
+                    || x.s === "vector_distance"
+            )
+    ) {
+        return { kind: "float" };
+    }
+    if (x.op === CALL && (x.s === "vector_dims")) { return { kind: "int" }; }
+    if (x.op === CALL && x.s === "l2_normalize" && x.kids.length === 1) { return typeOf(x.kids[0], scope); }
+    // greatest and least of arguments of one type are of that type; a NULL or a quoted literal takes it (PostgreSQL).
+    if (x.op === CALL && (x.s === "greatest" || x.s === "least")) {
+        let common: Option<Type> = undefined; let one = true;
+        for (const k of x.kids) {
+            if (k.op === CONST && (k.v.isNull() || (k.s === "" && typeOf(k, scope).same({ kind: "text" })))) {
+                continue;
+            }
+            const t = typeOf(k, scope);
+            const c = common;
+            if (c !== undefined) { if (!c.same(t)) { one = false; } } else { common = t; }
+        }
+        if (one && common !== undefined) { return common; }
+    }
+    // nullif(a, b) is of a's type; a quoted literal takes b's (PostgreSQL).
+    if (x.op === CALL && x.s === "nullif" && x.kids.length === 2) {
+        const a = x.kids[0];
+        if (a.op === CONST && a.s === "" && typeOf(a, scope).same({ kind: "text" })) {
+            return typeOf(x.kids[1], scope);
+        }
+        return typeOf(a, scope);
+    }
+    if (x.op === CALL && (x.s === "subvector" || x.s === "\u0001vector_concat")) { return { kind: "vector", dim: 0 }; }
+    // Any other call has the storage type of its PostgreSQL result type (pgDeclared), so length(s) * a is an integer and
+    // pg_table_is_visible(oid) a boolean.
+    if (x.op === CALL) {
+        const f = foreignReturns(x, scope);
+        if (f === "TIMESTAMP") { return { kind: "temporal", unit: TIMESTAMP }; }
+        if (f === "DATE") { return { kind: "temporal", unit: DATE }; }
+    }
+    if (x.op === CALL) {
+        const d = pgDeclared(x, scope).toUpperCase();
+        if (d === "INTEGER" || d === "BIGINT" || d === "SMALLINT") { return { kind: "int" }; }
+        if (d === "DOUBLE PRECISION") { return { kind: "float" }; }
+        if (d === "BOOLEAN") { return { kind: "boolean" }; }
+    }
+    return { kind: "text" };
+}
+/** The type of date arithmetic (types.vok temporalArith): date ± integer is a date, date - date an
+ * integer, a timestamp or time ± an interval keeps its type, a date ± an interval and an interval +
+ * a date are timestamps, and other differences of two are intervals (text). */
+function isTemporalType(t: Type): bool {
+    if (t.kind === "temporal") { return true; }
+    return false;
+}
+/** Whether `t` is a timestamp, with or without a time zone (Oracle's DATE is one too). */
+export function stampType(t: Type): bool {
+    return t.same({ kind: "temporal", unit: TIMESTAMP })
+        || t.same({ kind: "temporal", unit: TIMESTAMPTZ })
+        || t.same({ kind: "temporal", unit: ZONED });
+}
+function dateArithType(op: i64, a: Type, b: Type): Option<Type> {
+    const ua = unitOfType(a); const ub = unitOfType(b);
+    if (ua < 0 && ub < 0) { return undefined; }
+    if (ua >= 0 && ub >= 0) {
+        if (op === SUBTRACT && ua === DATE && ub === DATE) { return Type.int(); }
+        if ((ua === DATE && ub === TIME) || (op === ADD && ua === TIME && ub === DATE)) {
+            return Type.temporal(TIMESTAMP);
+        }
+        return Type.text();
+    }
+    if (ua >= 0) {
+        if (ua === DATE) {
+            if (b.kind === "int") { return Type.temporal(DATE); }
+            return Type.temporal(TIMESTAMP);
+        }
+        return a;
+    }
+    if (ub === DATE) { return Type.temporal(TIMESTAMP); }
+    return b;
+}
+
+/** `x` cast to jsonb: its text in PostgreSQL's jsonb form. */
+export function jsonbForm(x: X): X { let z = node(CAST, [x]); z.s = "JSONB"; z.ty = { kind: "text" }; return z; }
+/** Oracle's TIMESTAMP types carry a precision (6 by default); a bare DATE has none. */
+export function oracleStamp(declared: string): string {
+    const u = declared.toUpperCase();
+    if (u === "TIMESTAMP") { return "TIMESTAMP(6)"; }
+    if (u === "TIMESTAMP WITH TIME ZONE") { return "TIMESTAMP(6) WITH TIME ZONE"; }
+    if (u === "TIMESTAMP WITH LOCAL TIME ZONE") { return "TIMESTAMP(6) WITH LOCAL TIME ZONE"; }
+    return declared;
+}
+/** A PostgreSQL call whose result is timestamptz, where the plan types it as timestamp. */
+export function zoned(name: string, kids: Vec<X>, scope: Vec<Out>): bool {
+    // date_add of a date or a timestamp without a zone is MySQL's (func.vok): a timestamp.
+    if (name === "date_add") { return !(kids.length === 2 && plainTemporal(typeOf(kids[0], scope))); }
+    if (name === "date_subtract") { return true; }
+    if (
+        name === "now"
+            || name === "current_timestamp"
+            || name === "statement_timestamp"
+            || name === "transaction_timestamp"
+            || name === "clock_timestamp"
+            || name === "to_timestamp"
+    ) {
+        return true;
+    }
+    if (name === "timestamptz" && kids.length === 2) { return true; }
+    if ((name !== "date_trunc" && name !== "date_bin") || kids.length < 2) { return false; }
+    const value = typeOf(kids[1], scope);
+    if (value.kind === "temporal") {
+        const u = value.unit;
+        return u === TIMESTAMPTZ || (name === "date_trunc" && u === DATE);
+    }
+    return false;
+}
+/** The unit of the date or time a date function returns, or -1. */
+function dateFunctionUnit(name: string): i64 {
+    if (
+        name === "current_date"
+            || name === "\u0001pg_to_date"
+            || name === "curdate"
+            || name === "today"
+            || name === "make_date"
+            || name === "datefromparts"
+    ) {
+        return DATE;
+    }
+    if (name === "add_months" || name === "last_day" || name === "next_day") { return TIMESTAMP; }
+    if (name === "make_timestamp") { return TIMESTAMP; }
+    if (name === "make_timestamptz") { return TIMESTAMPTZ; }
+    if (name === "make_time") { return TIME; }
+    if (name === "current_time" || name === "localtime" || name === "curtime") { return TIME; }
+    if (name === "sysdate"
+        || name === "systimestamp"
+            || name === "\u0001current_date"
+            || name === "\u0001ora_to_date"
+            || name === "sys_extract_utc"
+    ) {
+        return TIMESTAMP;
+    }
+    if (name === "to_timestamp_tz" || name === "from_tz") { return ZONED; }
+    if (
+        name === "now"
+            || name === "current_timestamp"
+            || name === "localtimestamp"
+            || name === "statement_timestamp"
+            || name === "transaction_timestamp"
+            || name === "clock_timestamp"
+            || name === "date_trunc"
+            || name === "to_timestamp"
+            || name === "date_bin"
+            || name === "time_bucket") {
+                return TIMESTAMP;
+            }
+    return -1;
+}
+
+/** Every column as a group key, no aggregates. */
+export function distinct(r: Rel): Rel {
+    let a = rel(AGG, [r], r.out);
+    a.exprs = columnsOf(r);
+    return a;
+}
+/** A percentile of an array of fractions. */
+function fractionArray(a: Agg, scope: Vec<Out>): bool {
+    return (a.name === "percentile_cont" || a.name === "percentile_disc")
+        && a.args.length > 0
+        && a.direct.length > 0
+        && pgDeclared(a.direct[0], scope).endsWith("]");
+}
+/** The declared type of an aggregate's result as PostgreSQL types it (pgDeclared): min and max keep their argument's,
+ * avg of numerics is numeric. */
+export function aggDeclared(a: Agg, scope: Vec<Out>): string {
+    const n = a.name;
+    if (a.args.length === 0) { return ""; }
+    // percentile_cont(ARRAY[...]): an array of percentiles.
+    if (fractionArray(a, scope)) {
+        return n === "percentile_cont" ? "DOUBLE PRECISION[]" : `${pgDeclared(a.args[0], scope)}[]`;
+    }
+    if ((n === "sum" || n === "avg") && pgDeclared(a.args[0], scope).toUpperCase().startsWith("INTERVAL")) {
+        return "INTERVAL";
+    }
+    if (
+        n === "json_agg"
+            || n === "json_object_agg"
+            || n === "json_agg_strict"
+            || n === "json_object_agg_strict"
+            || n === "json_object_agg_unique"
+            || n === "json_object_agg_unique_strict"
+    ) {
+        return "JSON";
+    }
+    if (
+        n === "jsonb_agg"
+            || n === "jsonb_object_agg"
+            || n === "jsonb_agg_strict"
+            || n === "jsonb_object_agg_strict"
+            || n === "jsonb_object_agg_unique"
+            || n === "jsonb_object_agg_unique_strict"
+    ) {
+        return "JSONB";
+    }
+    if (
+        n === "min"
+            || n === "max"
+            || n === "\u0001first_value"
+            || n === "any_value"
+            || n === "mode"
+            || n === "percentile_disc"
+            || n === "bit_and"
+            || n === "bit_or"
+            || n === "bit_xor"
+    ) {
+        return pgDeclared(a.args[0], scope);
+    }
+    if (n === "sum") {
+        const r = pgDeclared(a.args[0], scope).toUpperCase();
+        if (r === "REAL" || r === "FLOAT4") { return "REAL"; }
+    }
+    if (n === "sum" || n === "avg") {
+        const r = pgDeclared(a.args[0], scope).toUpperCase();
+        if (r === "BINARY_FLOAT" || r === "BINARY_DOUBLE") { return r; }
+    }
+    if (n === "sum" && isMoney(pgDeclared(a.args[0], scope))) { return "MONEY"; }
+    // array_agg gives an array of its argument's type; an array argument gives the same array type.
+    if (n === "array_agg") {
+        let item = a.args[0];
+        if (item.op === CALL && (item.s === "\u0001array_item" || item.s === "\u0001array_accum")) {
+            item = item.kids[0];
+        }
+        let d = pgDeclared(item, scope).toUpperCase();
+        if (d === "") {
+            const t = typeOf(a.args[0], scope);
+            if (t.kind === "int") {
+                d = "INTEGER";
+            } else if (t.kind === "float") {
+                d = "DOUBLE PRECISION";
+            } else if (t.kind === "decimal") {
+                d = "NUMERIC";
+            } else if (t.kind === "boolean") {
+                d = "BOOLEAN";
+            } else if (t.kind === "text") {
+                d = "TEXT";
+            }
+        }
+        if (d === "" || d.endsWith("[]")) { return d; }
+        return `${d}[]`;
+    }
+    if (n === "avg") { const t = typeOf(a.args[0], scope); if (t.kind === "decimal") { return "NUMERIC"; } }
+    if (n === "sum") {
+        const t = typeOf(a.args[0], scope);
+        if (t.kind === "int") {
+            const d = pgDeclared(a.args[0], scope);
+            if (d !== "" && pgIntBytes(d) <= 4) { return "BIGINT"; }
+            const u = d.toUpperCase();
+            if (u === "BIGINT" || u === "INT8" || u === "BIGSERIAL") { return "NUMERIC"; }
+        }
+    }
+    return "";
+}
+export function aggType(a: Agg, scope: Vec<Out>): Type {
+    const n = a.name;
+    if (fractionArray(a, scope)) { return { kind: "text" }; }
+    if (
+        n === "count"
+            || n === "count_big"
+            || n === "approx_count_distinct"
+            || n === "bit_and"
+            || n === "bit_or"
+            || n === "bit_xor"
+    ) {
+        return { kind: "int" };
+    }
+    if (n === "avg" && a.args.length > 0 && pgDeclared(a.args[0], scope).toUpperCase().startsWith("INTERVAL")) {
+        return { kind: "text" };
+    }
+    // pgvector: sum and avg of vectors are vectors.
+    if ((n === "sum" || n === "avg") && a.args.length > 0 && typeOf(a.args[0], scope).kind === "vector") {
+        return typeOf(a.args[0], scope);
+    }
+    if (
+        n === "avg"
+            || n === "total"
+            || n.startsWith("std")
+            || n.startsWith("var")
+            || n === "percentile_cont"
+            || n === "median"
+            || (comoment(n) && !linearModel(n) && n !== "regr_count")
+    ) {
+        return { kind: "float" };
+    }
+    if (n === "regr_count") { return { kind: "int" }; }
+    if (n === "string_agg" && a.args.length > 0 && typeOf(a.args[0], scope).kind === "blob") {
+        return { kind: "blob" };
+    }
+    if (n === "bool_and" || n === "bool_or" || n === "every") { return { kind: "boolean" }; }
+    if (
+        (
+            n === "sum"
+                || n === EXACT_SUM
+                || n === "min"
+                || n === "max"
+                || n === "any_value"
+                || n === "arbitrary"
+                || n === "mode"
+                || n === "percentile_disc"
+        )
+            && a.args.length > 0
+    ) {
+        return typeOf(a.args[0], scope);
+    }
+    return { kind: "text" };
+}
+/** The declared type of a window function's result as PostgreSQL types it: ntile is integer, and the
+ * value functions keep their argument's type. */
+export function winDeclared(w: Win, scope: Vec<Out>): string {
+    const n = w.agg.name;
+    if (n === "ntile") { return "INTEGER"; }
+    if (widerDefault(w, scope)) { return pgDeclared(w.agg.args[2], scope); }
+    if (valueWindow(n) && w.agg.args.length > 0) {
+        return pgDeclared(w.agg.args[0], scope);
+    }
+    return aggDeclared(w.agg, scope);
+}
+/** Whether window function N returns a value of its first argument. */
+function valueWindow(n: string): bool {
+    return n === "lag" || n === "lead" || n === "first_value" || n === "last_value" || n === "nth_value";
+}
+/** lag and lead of an integer with a numeric or float default: the result takes the default's type, as PostgreSQL
+ * resolves the common type of the two. */
+function widerDefault(w: Win, scope: Vec<Out>): bool {
+    if ((w.agg.name !== "lag" && w.agg.name !== "lead") || w.agg.args.length < 3) { return false; }
+    const value = pgDeclared(w.agg.args[0], scope).toUpperCase();
+    const given = pgDeclared(w.agg.args[2], scope).toUpperCase();
+    return (value === "INTEGER" || value === "BIGINT" || value === "SMALLINT")
+        && (given === "NUMERIC" || given === "DOUBLE PRECISION" || given === "REAL");
+}
+export function winType(w: Win, scope: Vec<Out>, number: bool): Type {
+    const n = w.agg.name;
+    // Oracle: PERCENT_RANK and CUME_DIST are NUMBER.
+    if (number && (n === "percent_rank" || n === "cume_dist")) { return { kind: "decimal", scale: -1 }; }
+    if (n === "row_number" || n === "rank" || n === "dense_rank" || n === "ntile" || n === "count") {
+        return { kind: "int" };
+    }
+    if (n === "percent_rank" || n === "cume_dist") { return { kind: "float" }; }
+    if (widerDefault(w, scope)) { return typeOf(w.agg.args[2], scope); }
+    if (valueWindow(n) && w.agg.args.length > 0) {
+        return typeOf(w.agg.args[0], scope);
+    }
+    return aggType(w.agg, scope);
+}
+export function hasNextvalQuery(q: Select): bool {
+    for (const it of q.items) { if (hasNextval(it.expr)) { return true; } }
+    for (const r of q.right) { if (hasNextvalQuery(r)) { return true; } }
+    return false;
+}
+/** All supported sequence spellings enter the same numbering and binding owner. */
+export function sequenceExpression(e: Expr): Expr {
+    if (
+        e.op !== "call"
+            || e.window.length > 0
+            || e.ty === "over"
+            || (e.name !== "nextval" && e.name !== "currval")
+            || e.args.length !== 1
+    ) {
+        return e;
+    }
+    // nextval('s'::regclass) and nextval('s'::text) name the sequence as nextval('s') does.
+    let arg = e.args[0];
+    if (
+        arg.op === "cast"
+            && arg.args.length === 1
+            && arg.args[0].op === "lit"
+            && (arg.ty.toLowerCase() === "regclass" || arg.ty.toLowerCase() === "text")
+    ) {
+        arg = arg.args[0];
+    }
+    if (arg.op !== "lit") { return e; }
+    let x = e; x.op = e.name; x.name = asTextValue(arg.value); x.args = []; return x;
+}
+export function hasNextval(e0: Expr): bool {
+    const e = sequenceExpression(e0);
+    if (e.op === "nextval" && e.args.length === 0) { return true; }
+    for (const a of e.args) { if (hasNextval(a)) { return true; } }
+    return false;
+}
+export function hasWindow(e: Expr): bool {
+    if (e.op === "call" && e.ty === "over") { return true; }
+    if (e.op === "subquery" || e.op === "exists" || e.op === "insub") { return false; }
+    for (const a of e.args) { if (hasWindow(a)) { return true; } }
+    return false;
+}
+
+export function bad0(): Rel { return rel(VALUES, [], []); }
+/** X declared bigint: PostgreSQL's type of a constant the session gives (lastval, txid_current). */
+export function bigint(x: X): X { let c = node(CAST, [x]); c.s = "BIGINT"; c.ty = { kind: "int" }; return c; }
+/** X with each parameter $n in it, outside a subquery, replaced by ARGS[n - 1] (a catalog function's text). */
+export function withArguments(x: Expr, args: Vec<Expr>): Expr {
+    if (x.op === "param") {
+        const n = Text.wholeOf(x.name, args.length) ?? 0;
+        if (n >= 1) { return args[n - 1]; }
+        return x;
+    }
+    let out = x; let kids: Vec<Expr> = [];
+    for (const a of x.args) { kids.push(withArguments(a, args)); }
+    out.args = kids;
+    return out;
+}
+/** Whether one of `xs` calls function `name` (lower case). */
+export function mentionsCall(xs: Vec<Expr>, name: string): bool {
+    for (const x of xs) {
+        if (x.op === "call" && x.name.toLowerCase() === name) { return true; }
+        if (mentionsCall(x.args, name)) { return true; }
+    }
+    return false;
+}
+/** (SELECT name FROM call): column `name` of the row function call `call` returns. */
+export function routineField(call: Expr, name: string): Expr {
+    let q = newSelect();
+    let f = new From("function"); f.name = call.name; f.args = call.args; f.alias = "\u0001f";
+    q.from = [f];
+    let c = expr("column"); c.name = name;
+    q.items = [{ expr: c, alias: name, text: "", quoted: false }];
+    let s = expr("subquery"); s.query = [q];
+    return s;
+}
+/** Whether a catalog column holds an object's oid (PostgreSQL type oid, 26), by PostgreSQL's naming of them. */
+function oidColumn(name: string): bool {
+    const ends = "oid relid typid namespace owner collation tablespace indid parentid objid classid roleid relam reltype reloftype relfilenode typelem typarray typbasetype prorettype provariadic prolang method family intype keytype lefttype righttype oprleft oprright oprresult castsource casttarget datdba member grantor inhparent rngsubtype rngcollation rngsubopc tgconstraint conffeqop umuser umserver handler validator mapcfg mapdict loid dbid trftype trflang evtfoid setdatabase setrole partdefid stxoid";
+    for (const e of ends.split(" ")) { if (name === e || name.endsWith(e)) { return true; } }
+    return false;
+}
+/** The integer columns of PostgreSQL's catalogs that are int2 or int4, by name. */
+function catalogInt(name: string): string {
+    const int2 = " relnatts relchecks attnum attlen attndims attinhcount coninhcount typlen indnatts indnkeyatts pronargs pronargdefaults amstrategies amsupport amopstrategy amprocnum ";
+    const int4 = " rolconnlimit relpages relallvisible atttypmod typtypmod typndims datconnlimit seqcache inhseqno pid encoding objsubid refobjsubid maptokentype mapseqno pageno conforencoding contoencoding ";
+    if (int2.includes(` ${name} `)) { return "INT2"; }
+    if (int4.includes(` ${name} `)) { return "INT4"; }
+    return "";
+}
+/** A catalog table as constant rows; its oid columns are typed oid, and its other integer columns int2 or int4
+ * where those of PostgreSQL are (catalogInt). */
+export function fixedRel(t: PgTable, alias: string): Rel {
+    let r = rel(VALUES, [], []);
+    for (const i of range(0, t.columns.length)) {
+        let o = out(t.columns[i], alias, t.types[i]);
+        if (oidColumn(t.columns[i])) { if (t.types[i].kind === "int") { o.declared = "OID"; } }
+        else if (t.types[i].kind === "int") { o.declared = catalogInt(t.columns[i]); }
+        // relname, typname, nspname, ...: PostgreSQL's name type.
+        const c = t.columns[i];
+        if (
+            t.types[i].kind === "text"
+                && ((c.endsWith("name") && c !== "name" && c.byteIndexOf("_") < 0) || c === "enumlabel")
+        ) {
+            o.declared = "NAME";
+        }
+        // relkind, contype, typtype, ...: PostgreSQL's one-byte "char" type.
+        if (
+            t.types[i].kind === "text"
+                && " relkind relpersistence relreplident contype confupdtype confdeltype confmatchtype typtype typcategory typalign typstorage typdelim attalign attstorage attidentity attgenerated attcompression provolatile proparallel prokind polcmd amtype castcontext castmethod deptype aggkind tgenabled ".includes(
+                    ` ${c} `
+                )
+        ) {
+            o.declared = "\"char\"";
+        }
+        // Option lists are text[]; pg_enum's sort order is float4.
+        if (t.types[i].kind === "text" && c.endsWith("options")) { o.declared = "TEXT[]"; }
+        if (c === "attnames") { o.declared = "NAME[]"; }
+        if (c === "enumsortorder") { o.declared = "REAL"; }
+        if (c === "data" && t.columns.length === 3 && t.columns[0] === "loid") { o.declared = "BYTEA"; }
+        // A built-in catalog declares its own types (builtinTable).
+        if (i < t.declared.length && t.declared[i] !== "") { o.declared = t.declared[i]; }
+        // The system column tableoid (PgCatalog.table) is read by name only: SELECT * leaves it out.
+        if (c === "tableoid" && i === t.columns.length - 1) { o.name = "\u0001tableoid"; o.hidden = true; }
+        r.out.push(o);
+    }
+    for (const row of t.rows) {
+        let xs: Vec<X> = [];
+        for (const v of row) { xs.push(constX(shownCell(v))); }
+        r.rows.push(xs);
+    }
+    return r;
+}
+/** Whether function NAME reads a text search configuration or dictionary. */
+export function configUsing(name: string): bool {
+    return [
+        "to_tsvector", "json_to_tsvector", "jsonb_to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery",
+        "websearch_to_tsquery", "ts_headline", "\u0001ts_headline_json", "\u0001ts_headline_jsonb", "ts_lexize",
+        "\u0001ts_srf"
+    ].includes(name);
+}
+/** Whether aggregate `name` over values of type `t` gives the same result in any input order: count, min, max and the
+ * boolean and bit folds always; sum and avg of exact numbers (a float sum rounds by its order). */
+export function orderFree(name: string, t: Type): bool {
+    for (const n of ["count", "min", "max", "bool_and", "bool_or", "every", "bit_and", "bit_or"]) {
+        if (name === n) { return true; }
+    }
+    return (name === "sum" || name === "avg") && (t.kind === "int" || t.kind === "decimal");
+}
+/** The types PostgreSQL also calls as functions of one argument (a cast). */
+export function callableType(name: string): bool {
+    return name === "float4"
+        || name === "float8"
+        || name === "int2"
+        || name === "int4"
+        || name === "int8"
+        || name === "bool"
+        || name === "timestamptz"
+        || name === "timestamp"
+        || name === "tsquery"
+        || name === "tsvector"
+        || name === "regrole"
+        || name === "regtype"
+        || name === "regnamespace"
+        || name === "pg_lsn"
+        || name === "inet"
+        || name === "cidr"
+        || name === "uuid"
+        || name === "interval"
+        || name === "bytea"
+        || name === "jsonb"
+        || name === "json"
+        || name === "text"
+        || name === "varchar"
+        || name === "bpchar"
+        || name === "name"
+        || name === "oid"
+        || name === "numeric"
+        || name === "money"
+        || name === "macaddr"
+        || name === "macaddr8"
+        || name === "date"
+        || name === "box"
+        || name === "circle"
+        || name === "polygon"
+        || name === "path"
+        || name === "lseg"
+        || name === "line"
+        || name === "point";
+}
+/** A view that a write goes through (PostgreSQL's automatically updatable view): `table` is its one
+ * table or view, `columns` the view's column names and `exprs` what each reads there. A plain column
+ * is writable, any other expression is only readable. `where` is the view's condition. */
+export type Updatable = { table: string; alias: string; columns: Vec<string>; exprs: Vec<Expr>; where: Vec<Expr>; };
+/** The updatable form of view `name` (its SELECT `text`), or why it is not updatable. */
+export function updatableView(e: Engine, tx: Tx, name: string, text: string, depth: i64): Updatable throws string {
+    const single = "Views that do not select from a single table or view are not automatically updatable.";
+    let q = newSelect();
+    let st: Vec<Statement>;
+    try { st = parse(text); } catch { throw single; }
+    if (st.length !== 1 || st[0].op !== "select" || st[0].query.length === 0) { throw single; }
+    q = st[0].query[0];
+    // CREATE VIEW v (a, b) AS q is kept as SELECT * FROM (q) AS v(a, b).
+    let names: Vec<string> = [];
+    if (
+        q.items.length === 1
+            && q.items[0].expr.op === "star"
+            && q.from.length === 1
+            && q.from[0].kind === "query"
+            && q.from[0].columns.length > 0
+            && q.where.length === 0
+            && q.from[0].query.length > 0
+    ) {
+        names = q.from[0].columns; q = q.from[0].query[0];
+    }
+    // A view below the one written takes writes by its rules or INSTEAD OF triggers too: only its columns count here.
+    const ruled = depth > 0
+        && (
+            (e.objectIn(tx, "rules", name) ?? "") !== ""
+                || triggersOf(e.objectIn(tx, "trigger", name) ?? "").some(g => g.timing === "instead")
+        );
+    if (!ruled) {
+        if (q.distinct || q.distinctOn.length > 0) {
+            throw "Views containing DISTINCT are not automatically updatable.";
+        }
+        if (q.groupBy.length > 0) { throw "Views containing GROUP BY are not automatically updatable."; }
+        if (q.having.length > 0) { throw "Views containing HAVING are not automatically updatable."; }
+        if (q.setOp !== "") {
+            throw "Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable.";
+        }
+        if (q.with.length > 0) { throw "Views containing WITH are not automatically updatable."; }
+        if (q.limit.length > 0 || q.offset.length > 0) {
+            throw "Views containing LIMIT or OFFSET are not automatically updatable.";
+        }
+    }
+    if (q.values.length > 0 || q.from.length !== 1 || q.from[0].kind !== "table") { throw single; }
+    for (const it of q.items) {
+        if (hasAggregate(it.expr, false)) {
+            throw "Views that return aggregate functions are not automatically updatable.";
+        }
+        if (hasAggregate(it.expr, true) || exprAny(it.expr, (x: Expr): bool => x.op === "call" && x.ty === "over")) {
+            throw "Views that return window functions are not automatically updatable.";
+        }
+        if (exprAny(it.expr, (x: Expr): bool => x.op === "call" && setNamed(x.name.toLowerCase()))) {
+            throw "Views that return set-returning functions are not automatically updatable.";
+        }
+    }
+    let u: Updatable = {
+        table: (q.from[0].name).toLowerCase(),
+        alias: (q.from[0].alias).toLowerCase(),
+        columns: [],
+        exprs: [],
+        where: q.where
+    };
+    for (const it of q.items) {
+        if (it.expr.op !== "star") {
+            let n = it.alias; if (n === "") { n = exprName(it.expr); }
+            u.columns.push(n); u.exprs.push(it.expr);
+            continue;
+        }
+        // * reads every column of the table, or of the view below.
+        const t = e.schemaIn(tx, u.table);
+        if (t !== undefined) {
+            for (const c of t.columns) {
+                if (c.declared === "ROWID") { continue; }
+                u.columns.push(c.name);
+                u.exprs.push(columnRef("", c.name));
+            }
+        } else {
+            const below = e.objectIn(tx, "view", u.table);
+            if (below !== undefined) {
+                if (below === "" || depth > 16) { throw single; }
+                const inner = updatableView(e, tx, u.table, below, depth + 1);
+                for (const c of inner.columns) { u.columns.push(c); u.exprs.push(columnRef("", c)); }
+            } else { throw single; }
+        }
+    }
+    for (const i of range(0, names.length)) { if (i < u.columns.length) { u.columns[i] = names[i]; } }
+    return u;
+}
+/** The writes view `name` takes, as PostgreSQL's pg_relation_is_updatable: i, u and d for INSERT, UPDATE and DELETE, by
+ * itself (an automatically updatable view over a relation that takes them) or by an unconditional DO INSTEAD rule (r too
+ * for UPDATE); I, U and D for its INSTEAD OF triggers, or i, u and d when `triggers` (a view below another). */
+export function viewWrites(e: Engine, tx: Tx, name: string, triggers: bool, depth: i64): string {
+    let out = "";
+    try {
+        const u = updatableView(e, tx, name, e.objectIn(tx, "view", name) ?? "", 0);
+        if (u.exprs.some(x => x.op === "column")) {
+            if (e.schemaIn(tx, u.table) !== undefined) { out = "iud"; }
+            else if (depth < 16 && e.objectIn(tx, "view", u.table) !== undefined) {
+                for (const l of ["i", "u", "d"]) {
+                    if (viewWrites(e, tx, u.table, true, depth + 1).includes(l)) { out += l; }
+                }
+            }
+        }
+    } catch { /* not an updatable view: out stays */ }
+    for (const r of (e.objectIn(tx, "rules", name) ?? "").split("\n")) {
+        const found = ruleRecord(e.objectIn(tx, "pg rule", `${r} on ${name}`) ?? "");
+        if (r === "" || found === undefined) { continue; }
+        const rec = found;
+        if (!rec.instead || rec.condition !== "" || rec.disabled) { continue; }
+        if (rec.event === "insert") {
+            out += "i";
+        } else if (rec.event === "update") {
+            out += "ur";
+        } else if (rec.event === "delete") {
+            out += "d";
+        }
+    }
+    for (const g of triggersOf(e.objectIn(tx, "trigger", name) ?? "")) {
+        if (g.timing !== "instead") { continue; }
+        for (const ev of g.events) {
+            const l = ev === "insert" ? "i" : ev === "update" ? "u" : "d";
+            out += triggers ? l : l.toUpperCase();
+        }
+    }
+    return out;
+}
+/** Whether advisory lock function `name` returns void (func.vok): the locks, and unlock_all. */
+function advisoryVoid(name: string): bool {
+    return (name.startsWith("pg_advisory_") && !name.includes("unlock")) || name === "pg_advisory_unlock_all";
+}
+/** Whether view text `text` reads relation `name`, in a FROM or a subquery (PostgreSQL's view dependencies). */
+export function viewReads(text: string, name: string): bool {
+    try {
+        const st = parse(text);
+        for (const s of st) { for (const q of s.query) { if (selectNames(q, name)) { return true; } } }
+    } catch { /* a text that does not parse names nothing */ }
+    return false;
+}
+/** A hypothetical-set aggregate (rank(v) WITHIN GROUP (ORDER BY x)) as counts of the rows before the hypothetical row:
+ * rank is 1 + those rows, dense_rank 1 + their distinct values, percent_rank them over all rows, cume_dist the rows
+ * before or level with it, plus itself, over all rows plus itself. */
+export function hypothetical(name: string, e: Expr): Expr {
+    const keys = e.window[0].order;
+    // Built from the last key: before = x0 before v0 OR (x0 = v0 AND (x1 before v1 OR ...)).
+    let before = lit({ kind: "boolean", v: false }); let level = lit({ kind: "boolean", v: true });
+    let i = keys.length - 1;
+    while (i >= 0) {
+        let op = "<"; if (keys[i].desc) { op = ">"; }
+        const x = keys[i].expr; const v = e.args[i];
+        before = exprOf("or", [exprOf(op, [x, v]), exprOf("and", [exprOf("=", [x, v]), before])]);
+        level = exprOf("and", [exprOf("=", [x, v]), level]);
+        i -= 1;
+    }
+    let ahead = before; if (name === "cume_dist") { ahead = exprOf("or", [before, level]); }
+    let counted = expr("call");
+    counted.name = "count";
+    counted.filter = [ahead];
+    counted.args = [lit({ kind: "int", v: 1 })];
+    if (name === "dense_rank") {
+        counted.distinct = true;
+        if (keys.length === 1) {
+            counted.args = [keys[0].expr];
+        } else {
+            let row = expr("row");
+            for (const k of keys) { row.args.push(k.expr); }
+            counted.args = [row];
+        }
+    }
+    let all = expr("call"); all.name = "count"; all.args = [lit({ kind: "int", v: 1 })]; all.filter = e.filter;
+    if (e.filter.length > 0) { counted.filter = [exprOf("and", [e.filter[0], ahead])]; }
+    if (name === "rank" || name === "dense_rank") { return exprOf("+", [counted, lit({ kind: "int", v: 1 })]); }
+    let top = exprOf("cast", [counted]); top.ty = "float8";
+    if (name === "percent_rank") {
+        let below = expr("call");
+        below.name = "greatest";
+        below.args = [all, lit({ kind: "int", v: 1 })];
+        return exprOf("/", [top, below]);
+    }
+    return exprOf(
+        "/", [exprOf("+", [top, lit({ kind: "float", v: 1.0 })]), exprOf("+", [all, lit({ kind: "int", v: 1 })])]
+    );
+}
+/** The width rank of a declared integer type (1 smallint, 2 integer, 3 bigint), or 0 for another type. */
+export function intRank(declared: string): i64 {
+    const d = declared.toUpperCase();
+    if (d === "SMALLINT" || d === "INT2") { return 1; }
+    if (d === "INTEGER" || d === "INT" || d === "INT4") { return 2; }
+    if (d === "BIGINT" || d === "INT8") { return 3; }
+    return 0;
+}
+/** The range type of a multirange type NAME as PostgreSQL names it: textmultirange of textrange, t_multirange of t. */
+export function multirangeBase(name: string): string {
+    if (name.endsWith("_multirange")) { return name.byteSlice(0, name.byteLength - 11); }
+    return `${name.byteSlice(0, name.byteLength - 10)}range`;
+}
+/** Whether two declared types name one PostgreSQL type (INT, INT4 and INTEGER are one). */
+function sameDeclared(a: string, b: string): bool {
+    if (a === b) { return true; }
+    if (pgIntBytes(a) > 0) { return pgIntBytes(a) === pgIntBytes(b); }
+    return declaredOid(a) > 0 && declaredOid(a) === declaredOid(b);
+}
+/** FROM item `f` that calls a stored routine the binder cannot inline (alone, or in ROWS FROM), as it is before the
+ * session runs the routine (Conn.routinesOf): its columns, typed, with no rows. CREATE VIEW checks its body so. */
+export function Binder.routineShape(self: Binder, f: From): From {
+    let calls: Vec<Expr> = []; let defs: Vec<From> = [];
+    if (f.name === "\u0001zip") {
+        calls = f.args;
+        defs = f.right;
+    } else {
+        let c = expr("call");
+        c.name = f.name;
+        c.args = f.args;
+        calls = [c];
+        defs = [f];
+    }
+    let names: Vec<string> = []; let types: Vec<string> = [];
+    for (const i of range(0, calls.length)) {
+        const c = calls[i];
+        let ns: Vec<string> = [c.name]; let ts: Vec<string> = [""];
+        const text2 = self.engine.objectIn(self.session.tx, "routine", c.name.toLowerCase());
+        if (text2 !== undefined) {
+            const r = overloadFor(text2, c.args); ns = outNames(r); ts = outTypes(r);
+            if (ns.length === 0) {
+                const row = self.rowType(ts[0].toLowerCase());
+                if (row.length === 2) { ns = row[0]; ts = row[1]; } else { ns = [r.name]; }
+            }
+        }
+        if (i < defs.length && defs[i].types.length > 0) { ns = defs[i].columns; ts = defs[i].types; }
+        for (const j of range(0, ns.length)) {
+            names.push(ns[j]);
+            if (j < ts.length) { types.push(ts[j]); } else { types.push(""); }
+        }
+    }
+    if (f.ordinality) { names.push("ordinality"); types.push("BIGINT"); }
+    for (const i of range(0, names.length)) { if (i < f.columns.length) { names[i] = f.columns[i]; } }
+    let q = newSelect();
+    for (const i of range(0, names.length)) {
+        q.items.push({ expr: castExpr(lit({ kind: "null" }), types[i]), alias: names[i], text: "", quoted: false });
+    }
+    q.where = [lit({ kind: "boolean", v: false })];
+    let d = new From("query"); d.query = [q]; d.alias = f.alias; if (d.alias === "") { d.alias = f.name; }
+    if (f.name === "\u0001zip" && f.alias === "") { d.alias = "rows_from"; }
+    return d;
+}
+/** An inlined body that selects * from one FROM item, for a result of a composite type: the row of that item. */
+export function starRow(x: Expr): Expr {
+    if (x.op === "cast" && x.args.length === 1) { let y = x; y.args = [starRow(x.args[0])]; return y; }
+    if (
+        x.op !== "subquery"
+            || x.query.length !== 1
+            || x.query[0].setOp !== ""
+            || x.query[0].items.length !== 1
+            || x.query[0].from.length !== 1
+    ) {
+        return x;
+    }
+    const it = x.query[0].items[0].expr; const f = x.query[0].from[0];
+    if (it.op !== "star" || f.kind !== "table") { return x; }
+    let whole = expr("column"); whole.name = f.alias !== "" ? f.alias : f.name; whole.ty = "star";
+    let row = expr("row"); row.args = [whole];
+    let y = x; y.query[0].items[0].expr = row;
+    return y;
+}
+/** A numeric type's place in PostgreSQL's implicit casts (smallint < integer < bigint < numeric < real < double), 0 for
+ * any other type. */
+export function numericRank(declared: string): i64 {
+    const d = declared.toUpperCase().trim();
+    if (["SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2"].includes(d)) { return 1; }
+    if (["INTEGER", "INT", "INT4", "SERIAL", "SERIAL4"].includes(d)) { return 2; }
+    if (["BIGINT", "INT8", "BIGSERIAL", "SERIAL8"].includes(d)) { return 3; }
+    if (d.startsWith("NUMERIC") || d.startsWith("DECIMAL")) { return 4; }
+    if (d === "REAL" || d === "FLOAT4") { return 5; }
+    if (d === "DOUBLE PRECISION" || d === "FLOAT8" || d === "FLOAT") { return 6; }
+    return 0;
+}
+/** "" when `text` is a record literal of `n` fields as record_in reads it, else what is wrong with it. */
+export function recordShape(text: string, n: i64): string {
+    let i: i64 = 0; const m = text.byteLength;
+    while (
+        i < m
+            && (
+                text.byteSlice(i, i + 1) === " "
+                    || text.byteSlice(i, i + 1) === "\t"
+                    || text.byteSlice(i, i + 1) === "\n"
+            )
+    ) {
+        i += 1;
+    }
+    if (i >= m || text.byteSlice(i, i + 1) !== "(") { return "Missing left parenthesis."; }
+    i += 1;
+    for (const k of range(0, n)) {
+        let quoted = false;
+        while (i < m) {
+            const ch = text.byteSlice(i, i + 1);
+            if (ch === "\\") { i += 2; continue; }
+            if (ch === "\"") {
+                if (quoted && i + 1 < m && text.byteSlice(i + 1, i + 2) === "\"") { i += 2; continue; }
+                quoted = !quoted;
+                i += 1;
+                continue;
+            }
+            if (!quoted && (ch === "," || ch === ")")) { break; }
+            i += 1;
+        }
+        if (i >= m) { return "Unexpected end of input."; }
+        const ch = text.byteSlice(i, i + 1); i += 1;
+        if (ch === ",") { if (k === n - 1) { return "Too many columns."; } continue; }
+        if (k < n - 1) { return "Too few columns."; }
+    }
+    while (i < m) {
+        const ch = text.byteSlice(i, i + 1);
+        if (ch !== " " && ch !== "\t" && ch !== "\n") { return "Junk after right parenthesis."; }
+        i += 1;
+    }
+    return "";
+}
+/** Whether two values of different composite types compare: as many fields, of one type each (record_cmp, 42804). */
+export function Binder.recordsComparable(self: mut Binder, l: X, r: X, scope: Vec<Out>): bool {
+    const ld = pgDeclared(l, scope).toLowerCase(); const rd = pgDeclared(r, scope).toLowerCase();
+    if (ld === rd || ld === "" || rd === "") { return true; }
+    const lf = self.rowType(ld); const rf = self.rowType(rd);
+    if (lf.length !== 2 || rf.length !== 2) { return true; }
+    for (const i of range(0, lf[1].length < rf[1].length ? lf[1].length : rf[1].length)) {
+        const a = shownTypes([lf[1][i]]); const b = shownTypes([rf[1][i]]);
+        if (a !== b) {
+            self.failWith(
+                { kind: "type_mismatch" },
+                `cannot compare dissimilar column types ${a} and ${b} at record column ${i + 1}`
+            );
+            return false;
+        }
+    }
+    if (lf[1].length !== rf[1].length) {
+        self.failWith({ kind: "type_mismatch" }, "cannot compare record types with different numbers of columns");
+        return false;
+    }
+    return true;
+}
+/** The subtype of range or multirange type DECLARED: a built-in one (rangeSubtype) or one of CREATE TYPE t AS RANGE and
+ * its multirange; "" for another type. */
+export function Binder.rangeSub(self: Binder, declared: string): string {
+    const builtin = rangeSubtype(declared); if (builtin !== "") { return builtin; }
+    let d = declared.trim().toLowerCase(); if (d === "" || d.endsWith("[]")) { return ""; }
+    if (d.endsWith("multirange")) { d = multirangeBase(d); }
+    const text = self.engine.objectIn(self.session.tx, "pg type", d);
+    if (text !== undefined) { return rangeTypeSubtype(text); } else { return ""; }
+}
+/** Whether DECLARED is a range or multirange type of CREATE TYPE ... AS RANGE: its values are read by a cast to it
+ * (range_in, canonical), as storage reads the built-in range types. */
+export function Binder.userRange(self: Binder, declared: string): bool {
+    return self.session.dialect.name === "postgres" && rangeSubtype(declared) === "" && self.rangeSub(declared) !== "";
+}
+/** Whether DECLARED is a multirange type (Binder.rangeSub). */
+export function Binder.multirange(self: Binder, declared: string): bool {
+    return declared.trim().toLowerCase().endsWith("multirange") && self.rangeSub(declared) !== "";
+}
+/** The query with each call of a user-defined aggregate (CREATE AGGREGATE) as \u0001ufold over array_agg of each of
+ * its arguments: the query groups as with a built-in aggregate, and the session folds each group's arrays
+ * (Binder.userFold, Conn.rowCalls, Conn.userFold). A window call stays as it is. */
+export function userAggregates(e: Engine, tx: Tx, q0: Select): Select {
+    let q = q0;
+    for (const i of range(0, q.items.length)) {
+        const x = userAggregate(e, tx, q.items[i].expr);
+        // The column keeps the aggregate's name, not the fold's.
+        if (
+            q.items[i].alias === ""
+                && x.op === "call"
+                && x.name === "\u0001ufold"
+                && q.items[i].expr.name !== "\u0001ufold"
+        ) {
+            q.items[i].alias = q.items[i].expr.name.toLowerCase();
+        }
+        q.items[i].expr = x;
+    }
+    for (const i of range(0, q.having.length)) { q.having[i] = userAggregate(e, tx, q.having[i]); }
+    for (const i of range(0, q.orderBy.length)) { q.orderBy[i].expr = userAggregate(e, tx, q.orderBy[i].expr); }
+    return q;
+}
+function userAggregate(e: Engine, tx: Tx, x0: Expr): Expr {
+    if (x0.op !== "call" && x0.args.length === 0) { return x0; }
+    let x = x0;
+    for (const i of range(0, x.args.length)) { x.args[i] = userAggregate(e, tx, x.args[i]); }
+    if (x.op !== "call" || x.ty === "over") { return x; }
+    const name = x.name.toLowerCase();
+    // A function of the same name with another arity leaves the call to the aggregate (pairs1(text, int, text)).
+    if (
+        e.objectIn(tx, "pg aggregate", name) === undefined
+            || isAggregateCall(name, x.args.length)
+            || takesCall(e.objectIn(tx, "routine", name) ?? "", x.args.length)
+            || scalar(name) !== undefined
+    ) {
+        return x;
+    }
+    let out = expr("call"); out.name = "\u0001ufold";
+    let label = name; let inputs = x.args;
+    if (x.star || x.args.length === 0) { label = `*${name}`; inputs = [lit({ kind: "boolean", v: true })]; }
+    out.args = [lit({ kind: "text", v: label })];
+    // DISTINCT over several arguments takes distinct rows of them: one array of ROW(...) values, sorted by the
+    // ORDER BY keys and then by each argument, which the session splits again (Conn.userFold). The ROW is marked
+    // "fold" so that its fields count as the arguments for the ORDER BY check (Binder.aggregate).
+    if (x.distinct && inputs.length > 1) {
+        let r = expr("row"); r.ty = "fold"; r.args = inputs;
+        let g = x; g.name = "array_agg"; g.args = [r]; g.star = false;
+        if (g.ty !== "ordered" || g.window.length === 0) { g.window = [newWindow()]; g.ty = "ordered"; }
+        for (const a of inputs) { g.window[0].order.push({ expr: a, desc: false, nulls: 0 }); }
+        out.args = [lit({ kind: "text", v: `\u0003${inputs.length}\u0003${label}` }), g];
+        return out;
+    }
+    for (const a of inputs) { let g = x; g.name = "array_agg"; g.args = [a]; g.star = false; out.args.push(g); }
+    return out;
+}
+/** Session.gucs key of the locks pg_locks shows: lines "owner\tkind\tmode\tkey", the owner a transaction id, or "s" for
+ * a session advisory lock. Lines of an ended transaction are dropped at the next record (Conn.holdLock). */
+export const HELD_LOCKS = "\u0001held";
+/** The locks a session holds in transaction `tx` (HELD_LOCKS lines): its session locks and those of the transaction. */
+export function heldLocks(gucs: Map<string, string>, tx: i64): Vec<string> {
+    let out: Vec<string> = []; const own = `${tx}`;
+    for (const l of (gucs.get(HELD_LOCKS) ?? "").split("\n")) {
+        if (l === "") { continue; }
+        const o = l.split("\t")[0];
+        if (o === "s" || o === own) { out.push(l); }
+    }
+    return out;
+}
+/** PostgreSQL's name of cast target `t` that a jsonb scalar casts to (boolean, numeric, smallint...), or "". */
+export function jsonbScalarType(t: string): string {
+    if (t === "bool" || t === "boolean") { return "boolean"; }
+    if (t === "numeric" || t === "decimal") { return "numeric"; }
+    if (t === "int2" || t === "smallint") { return "smallint"; }
+    if (t === "int4" || t === "int" || t === "integer") { return "integer"; }
+    if (t === "int8" || t === "bigint") { return "bigint"; }
+    if (t === "float4" || t === "real") { return "real"; }
+    if (t === "float8" || t === "float" || t === "double precision") { return "double precision"; }
+    return "";
+}
+/** Scalar NAME over the text search objects TX sees; none when CREATE TEXT SEARCH made none (a function of its own:
+ * Binder.call recurses, so its frame stays small). */
+export function createdTextSearch(e: Engine, tx: Tx, name: string): Option<Option<Scalar>> {
+    const objects = textSearchObjects(e, tx);
+    if (!hasTextSearchObjects(objects)) { return undefined; }
+    return Option.some(textSearchScalarIn(name, textSearchEnv(objects)));
+}
+/** The text search objects transaction TX sees (tsdict.vok reads them as data). */
+export function textSearchObjects(e: Engine, tx: Tx): TsObjects {
+    return {
+        dictionaries: catalogObjects(e, tx, DICTIONARY),
+        configurations: catalogObjects(e, tx, CONFIGURATION),
+        templates: catalogObjects(e, tx, TEMPLATE),
+        parsers: catalogObjects(e, tx, PARSER),
+    };
+}
+function catalogObjects(e: Engine, tx: Tx, kind: string): Vec<TsObject> {
+    let out: Vec<TsObject> = [];
+    for (const name of e.objectNamesIn(tx, kind)) {
+        const text = e.objectIn(tx, kind, name) ?? "";
+        if (text !== "") { out.push({ name: name, text: text }); }
+    }
+    return out;
+}
+/** The collations CREATE COLLATION made that transaction TX sees, by name (collation.vok reads them as data). */
+export function createdCollations(e: Engine, tx: Tx): Map<string, string> {
+    let out = new Map<string, string>();
+    for (const name of e.objectNamesIn(tx, COLLATION)) { out.set(name, e.objectIn(tx, COLLATION, name) ?? ""); }
+    return out;
+}
+/** A HAVING term whose bare names that name no input column but an item's alias read that item, as MySQL and StarRocks
+ * do (HAVING total_calls >= 100), and as GROUP BY reads an alias. Subqueries keep their own names. */
+export function havingAliased(h: Expr, items: Vec<Item>, input: Vec<Out>): Expr {
+    if (h.op === "column") {
+        if (h.table !== "" || find(input, "", h.name) >= 0) { return h; }
+        for (const it of items) { if (it.alias !== "" && it.alias.toLowerCase() === h.name.toLowerCase()) { return it.expr; } }
+        return h;
+    }
+    let out = h; let args: Vec<Expr> = [];
+    for (const a of h.args) { args.push(havingAliased(a, items, input)); }
+    out.args = args;
+    return out;
+}

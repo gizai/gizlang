@@ -1,0 +1,724 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// What every executor module shares: the run environment (Env), a result (Data), the statement's
+// budget and charges, the operator trace, key columns and their hash parts, and value order.
+import {I64_MAX} from "vok/math";
+import * as Memory from "vok/memory";
+import {narrow, trimmed, decScale, decCoef} from "@vok/model/decimal";
+import {boundsInts, orNulls} from "@vok/model/core/kernels";
+import {Value, Type, compareValues} from "@vok/model/value";
+import {Column, builder, compactText} from "@vok/model/core/column";
+import {Engine, Tx} from "../../core/engine.vok";
+import {DbError, dbError, memoryError} from "@vok/model/error";
+import {span} from "../../core/table.vok";
+import {sqlCompare} from "@vok/model/sql/types/types";
+import {X, Ctx, Reg, evalBatch, regAt, regOf, regColumn, regType, valuesColumn, keyOf} from "./vm.vok";
+import {Batch} from "@vok/model/sql/batch";
+import {Rel, SCAN, LOOKUP, RANGE, VALUES, SERIES, FILTER, PROJECT, out} from "./plan.vok";
+import {ResourcePolicy} from "@vok/storage/disk";
+
+/** Rows per morsel: the unit a core takes at a time. */
+export const MORSEL: i64 = 16384;
+/** The most changes one changes() call returns; the caller reads on from the last lsn. */
+export const CHANGES_LIMIT: i64 = 10000;
+/** Hash partitions of joins and aggregation (a power of two). */
+export const PARTS: i64 = 64;
+export const PART_SHIFT = 58u;
+
+/** What a statement runs against: the engine (read only while it runs), the transaction (its
+ * snapshot and its own writes) and the expression context. The runtime decides how many cores a step uses. */
+export type Env = {
+    engine: Engine;
+    tx: Tx;
+    ctx: Ctx;
+    /** `works`: each running recursive query's rows of its last turn (RECURSE, WORK). */
+    works: Vec<Data>;
+    trace: Option<Ref<ExecutionTrace>>;
+};
+/** Optional counters describe only measured samples, never a budget or an estimate. */
+export type OperatorMeasurement = {value: i64; samples: i64;};
+export type OperatorReceipt = {
+    rows: i64;
+    calls: i64;
+    milliseconds: Option<i64>;
+    workRows: Option<i64>;
+    kernelCalls: Option<i64>;
+    polls: Option<i64>;
+    spillReadBytes: Option<i64>;
+    spillWrittenBytes: Option<i64>;
+    /** A hash node's passes and the most state bytes it held (0: no hash node). */
+    passes: i64;
+    stateBytes: i64;
+    cancelled: bool;
+};
+export type OperatorObservation = {
+    rows: i64;
+    milliseconds: i64;
+    calls: i64;
+    timed: bool;
+    receipts: i64;
+    timedSamples: i64;
+    workRows: Option<OperatorMeasurement>;
+    kernelCalls: Option<OperatorMeasurement>;
+    polls: Option<OperatorMeasurement>;
+    spillReadBytes: Option<OperatorMeasurement>;
+    spillWrittenBytes: Option<OperatorMeasurement>;
+    passes: i64;
+    stateBytes: i64;
+    cancellations: i64;
+};
+export type ExecutionTrace = {observations: ManagedPageDirectory<OperatorObservation>;};
+/** Number the finalized invocation once; the semantic plan remains unchanged. */
+export function profilePlan(r: Rel, trace: mut ExecutionTrace): Rel {
+    let numbered = r;
+    numbered.profile = trace.observations.append(
+        {
+            rows: 0,
+            milliseconds: 0,
+            calls: 0,
+            timed: false,
+            receipts: 0,
+            timedSamples: 0,
+            workRows: undefined,
+            kernelCalls: undefined,
+            polls: undefined,
+            spillReadBytes: undefined,
+            spillWrittenBytes: undefined,
+            passes: 0,
+            stateBytes: 0,
+            cancellations: 0
+        }
+    );
+    let kids: Vec<Rel> = [];
+    for (const child of r.kids) { kids.push(profilePlan(child, trace)); }
+    numbered.kids = kids;
+    return numbered;
+}
+export function executionTrace(): ExecutionTrace {
+    return {observations: new ManagedPageDirectory<OperatorObservation>()};
+}
+function addObservationCounter(prior: i64, delta: i64): i64 throws DbError {
+    if (delta < 0 || delta > I64_MAX - prior) {
+        throw dbError({ kind: "invalid" }, "invalid or overflowing operator trace receipt");
+    }
+    return prior + delta;
+}
+function addObservationMeasurement(
+    prior: Option<OperatorMeasurement>, delta: Option<i64>
+): Option<OperatorMeasurement> throws DbError {
+    if (delta === undefined) { return prior; }
+    let value: i64 = 0;
+    let samples: i64 = 0;
+    if (prior !== undefined) { value = prior.value; samples = prior.samples; }
+    return {value: addObservationCounter(value, delta), samples: addObservationCounter(samples, 1)};
+}
+/** Publish one measured event to its original finalized-plan slot. The caller owns once-only
+ * delivery and serializes writes to this trace; an elapsed interval must exclude prior events. */
+export function recordOperator(trace: Ref<ExecutionTrace>, slot: i64, receipt: OperatorReceipt): bool throws DbError {
+    const found = Memory.load(trace).observations.get(slot);
+    if (found === undefined) { throw dbError({ kind: "invalid" }, "unknown operator trace slot"); }
+    let observation = found;
+    observation.rows = addObservationCounter(observation.rows, receipt.rows);
+    observation.calls = addObservationCounter(observation.calls, receipt.calls);
+    observation.receipts = addObservationCounter(observation.receipts, 1);
+    if (receipt.milliseconds !== undefined) {
+        observation.milliseconds = addObservationCounter(observation.milliseconds, receipt.milliseconds!);
+        observation.timedSamples = addObservationCounter(observation.timedSamples, 1);
+        observation.timed = true;
+    }
+    observation.workRows = addObservationMeasurement(observation.workRows, receipt.workRows);
+    observation.kernelCalls = addObservationMeasurement(observation.kernelCalls, receipt.kernelCalls);
+    observation.polls = addObservationMeasurement(observation.polls, receipt.polls);
+    observation.spillReadBytes = addObservationMeasurement(observation.spillReadBytes, receipt.spillReadBytes);
+    observation.spillWrittenBytes = addObservationMeasurement(
+        observation.spillWrittenBytes, receipt.spillWrittenBytes
+    );
+    if (receipt.passes > observation.passes) { observation.passes = receipt.passes; }
+    if (receipt.stateBytes > observation.stateBytes) { observation.stateBytes = receipt.stateBytes; }
+    if (receipt.cancelled) { observation.cancellations = addObservationCounter(observation.cancellations, 1); }
+    // The observation is computed before the trace is held: a throw above leaves the trace as it was.
+    let current = Memory.take(trace);
+    current.observations.set(slot, observation);
+    Memory.store(trace, current);
+    return true;
+}
+export function observe(env: Env, slot: i64, rows: i64, milliseconds: i64, timed: bool): bool throws DbError {
+    if (env.trace === undefined || slot < 0) { return true; }
+    let elapsed: Option<i64> = undefined;
+    if (timed) { elapsed = milliseconds; }
+    return recordOperator(
+        env.trace!,
+        slot,
+        {
+            rows: rows,
+            calls: 1,
+            milliseconds: elapsed,
+            workRows: undefined,
+            kernelCalls: undefined,
+            polls: undefined,
+            spillReadBytes: undefined,
+            spillWrittenBytes: undefined,
+            passes: 0,
+            stateBytes: 0,
+            cancelled: false
+        }
+    );
+}
+/** A result: batches with their column types. */
+export type Data = { batches: Vec<Batch>; types: Vec<Type>; };
+
+export function emptyData(ts: Vec<Type>): Data { return { batches: [], types: ts }; }
+export function Data.rows(self: Data): i64 { let n: i64 = 0; for (const b of self.batches) { n += b.n; } return n; }
+export function batchOf(cols: Vec<Column>, ts: Vec<Type>, n: i64): Batch {
+    return { cols: cols, types: ts, n: n, base: 0, ids: [] };
+}
+
+/** Types for columns as they are stored: an integer column holds integers, booleans or dates and
+ * times by its hint (`actual` puts a computed column's own type there); others follow the data. */
+export function storedTypes(cols: Vec<Column>, hint: Vec<Type>): Vec<Type> {
+    let out: Vec<Type> = [];
+    for (const i of range(0, cols.length)) {
+        let h: Type = { kind: "text" }; if (i < hint.length) { h = hint[i]; }
+        const matched = cols[i];
+        switch (matched.kind) {
+            case "int": {
+                if (h.kind === "boolean" || h.kind === "temporal") {
+                    out.push(h);
+                } else {
+                    out.push({ kind: "int" });
+                } break;
+            }
+            case "float": { out.push({ kind: "float" }); break; }
+            case "text": { out.push({ kind: "text" }); break; }
+            case "vector": { const d = matched.dim; out.push({ kind: "vector", dim: d }); break; }
+            case "decimal": { const sc = matched.scale; out.push({ kind: "decimal", scale: sc }); break; }
+            case "blob": { out.push({ kind: "blob" }); break; }
+            case "mixed": { out.push(h); break; }
+        }
+    }
+    return out;
+}
+/** Values as one column per position. KEEPTEXT keeps a text column's strings as they are (Column.mixed) for rows read one
+ * at a time (an index or key lookup), whose reader takes them back a row at a time: a dictionary of them was built and
+ * copied out again, a tenth of a 60-row thread read (2026-11-01). */
+export function batchOfValues(rows: Vec<Vec<Value>>, width: i64, hint: Vec<Type>, keepText: bool = false): Batch {
+    let cols: Vec<Column> = [];
+    let ts: Vec<Type> = [];
+    for (const c of range(0, width)) {
+        let vs: Vec<Value> = [];
+        for (const r of rows) { vs.push(r[c]); }
+        let h: Type = { kind: "text" }; if (c < hint.length) { h = hint[c]; }
+        if (allNull(vs)) { cols.push(nullColumn(h, rows.length)); ts.push(h); continue; }
+        if (keepText && h.kind === "text" && allText(vs)) {
+            cols.push({ kind: "mixed", values: vs });
+            ts.push(h);
+            continue;
+        }
+        const reg = regOf(vs);
+        // An unscaled NUMERIC column stays unscaled: rows of one scale do not narrow its declared type.
+        if (h.name() === "NUMERIC" && regType(reg).name().startsWith("NUMERIC(")) {
+            let b = builder(h);
+            for (const v of vs) { b.add(v); }
+            cols.push(b.finish(false));
+            ts.push(h);
+            continue;
+        }
+        cols.push(regColumn(reg, rows.length));
+        // Raw values own their type; a declared hint must not turn a paged Boolean into INT.
+        ts.push(regType(reg));
+    }
+    return batchOf(cols, storedTypes(cols, ts), rows.length);
+}
+/** A computed column's type: its values' own when they are dates or times (an expression's
+ * planned type may not know a function returns one), else the planned `hint`. */
+export function actual(own: Type, hint: Type): Type {
+    if (own.kind === "blob") { return own; } else if (own.kind === "temporal") { return own; }
+    return hint;
+}
+/** Values as a column of type `ty`: NULLs alone carry no type and take it, so every batch of a
+ * result has the same column kinds (a NULL group of an int key made a text column that a hash
+ * join's concat of the build batches refused). */
+export function typedValues(vs: Vec<Value>, ty: Type): Column {
+    if (allNull(vs)) { return nullColumn(ty, vs.length); }
+    return valuesColumn(vs);
+}
+function allNull(vs: Vec<Value>): bool { for (const v of vs) { if (!v.isNull()) { return false; } } return true; }
+function allText(vs: Vec<Value>): bool {
+    for (const v of vs) { if (!v.isNull() && v.kind !== "text") { return false; } }
+    return true;
+}
+/** A column of `n` NULLs of type `ty`. */
+export function nullColumn(ty: Type, n: i64): Column {
+    let b = builder(ty);
+    for (const i of range(0, n)) { b.add({ kind: "null" }); }
+    return b.finish(false);
+}
+
+/** Accounted payload/row credits are separate from the host process memory limit. */
+export type ExecutionBudget = { stateRows: i64; stateBytes: i64; outputRows: i64; outputBytes: i64; workRows: i64; };
+/** One statement's credit from its actor's policy: its rows and bytes for state, output and work. State
+ * holds at least three of the largest stored page reads (4x 64 KiB each), which the page cache admits. */
+export function executionBudget(policy: ResourcePolicy): ExecutionBudget {
+    let state = policy.queryBytes; if (state < 786432) { state = 786432; }
+    return {
+        stateRows: policy.queryRows,
+        stateBytes: state,
+        outputRows: policy.queryRows,
+        outputBytes: policy.queryBytes,
+        workRows: policy.queryRows
+    };
+}
+/** One issued graph owner and its connected prepared sources use one identical budget. */
+export type ExecutionBudgetRequest = {owner: i64; minimumStateBytes: i64; desiredStateBytes: i64;};
+/** Exact live grant multiplicity, not estimated rows or a prediction of allocator/RSS use. */
+export type ExecutionBudgetUse = {request: i64; copies: i64;};
+export type ExecutionAllocation = {
+    budgets: Vec<ExecutionBudget>;
+    planningBytes: i64;
+    fixedBytes: i64;
+    peakBytes: i64;
+    unusedBytes: i64;
+};
+/** Preflight before granting the planner its fixed output/scratch allowance. Input graph
+ * descriptors remain charged by their existing owner, not duplicated in this result. */
+export function executionAllocationFixedBytes(
+    total: ExecutionBudget,
+    requests: Vec<ExecutionBudgetRequest>,
+    phases: Vec<Vec<ExecutionBudgetUse>>,
+    overheadBytes: i64
+): i64 throws DbError {
+    if (
+        !validBudget(total)
+            || overheadBytes < 0
+            || overheadBytes >= total.stateBytes
+            || requests.length === 0
+            || phases.length === 0
+            || requests.length > total.workRows
+            || phases.length > total.workRows
+    ) {
+        throw executionLimit("execution allocation layout");
+    }
+    // Bound temporary planning vectors before allocating them. This is a conservative
+    // structural grant, not an assertion about physical process memory.
+    let layout: WireCredit = {used: overheadBytes, limit: total.stateBytes};
+    if (requests.length > (layout.limit - layout.used) / 256) {
+        throw executionLimit("execution allocation owners");
+    }
+    wireCharge(layout, 256 * requests.length);
+    if (phases.length > (layout.limit - layout.used) / 128) {
+        throw executionLimit("execution allocation phases");
+    }
+    wireCharge(layout, 128 * phases.length);
+    let uses: i64 = 0;
+    for (const phase of phases) {
+        if (
+            phase.length === 0
+                || phase.length > requests.length
+                || phase.length > total.workRows - uses
+                || phase.length > (layout.limit - layout.used) / 64
+        ) {
+            throw executionLimit("execution allocation phase members");
+        }
+        uses += phase.length;
+        wireCharge(layout, 64 * phase.length);
+    }
+    return layout.used;
+}
+/** Partition one execution allowance over an explicit graph phase schedule. Runtime admission
+ * and phase-close fencing remain the original ResourceContext owner's responsibility. */
+export function partitionExecutionBudget(
+    total: ExecutionBudget,
+    requests: Vec<ExecutionBudgetRequest>,
+    phases: Vec<Vec<ExecutionBudgetUse>>,
+    overheadBytes: i64
+): ExecutionAllocation throws DbError {
+    const fixed = executionAllocationFixedBytes(total, requests, phases, overheadBytes);
+    let headroom: Vec<i64> = [];
+    let weights: Vec<i64> = [];
+    let admitted: Vec<bool> = [];
+    let extra: Vec<i64> = [];
+    for (const at of range(0, requests.length)) {
+        const request = requests[at];
+        if (
+            request.owner < 0
+                || request.minimumStateBytes <= 0
+                || request.desiredStateBytes < request.minimumStateBytes
+                || request.desiredStateBytes > total.stateBytes
+        ) {
+            throw executionLimit("execution allocation owner bounds");
+        }
+        admitted.push(false);
+        extra.push(request.desiredStateBytes - request.minimumStateBytes);
+    }
+    for (const phase of phases) { let bytes = fixed; let weight: i64 = 0;
+        for (const at of range(0, phase.length)) {
+            const use = phase[at];
+            if (
+                use.request < 0
+                    || use.request >= requests.length
+                    || use.copies <= 0
+                    || use.copies > total.workRows - weight
+            ) {
+                throw executionLimit("execution allocation live grants");
+            }
+            const minimum = requests[use.request].minimumStateBytes;
+            if (minimum > (total.stateBytes - bytes) / use.copies) {
+                throw executionLimit("execution allocation simultaneous minima");
+            }
+            bytes += minimum * use.copies;
+            weight += use.copies;
+            admitted[use.request] = true;
+        } headroom.push(total.stateBytes - bytes); weights.push(weight);
+    }
+    // Each phase's headroom fills its uses' extras from the smallest up: a use that wants less than an equal share keeps
+    // its want, and what it leaves goes to the others. An equal share capped Q32's GROUP BY hash at a quarter of the
+    // headroom while the scans beside it wanted a few MB.
+    const wanted = extra;
+    for (const phaseAt of range(0, phases.length)) {
+        let uses = phases[phaseAt]; uses.sort((a, b) => { return wanted[a.request] < wanted[b.request]; });
+        let left = headroom[phaseAt]; let weight = weights[phaseAt];
+        for (const use of uses) {
+            const share = left / weight;
+            let take = wanted[use.request];
+            if (take > share) { take = share; }
+            if (extra[use.request] > take) { extra[use.request] = take; }
+            left -= take * use.copies;
+            weight -= use.copies;
+        }
+    }
+    let budgets: Vec<ExecutionBudget> = [];
+    for (const at of range(0, requests.length)) {
+        if (!admitted[at]) { throw codecError("execution allocation owner has no live phase"); }
+        let budget = total;
+        budget.stateBytes = requests[at].minimumStateBytes + extra[at];
+        budgets.push(budget);
+    }
+    let peak = fixed;
+    for (const phase of phases) {
+        let bytes = fixed;
+        for (const use of phase) {
+            const size = budgets[use.request].stateBytes;
+            if (size > (total.stateBytes - bytes) / use.copies) {
+                throw executionLimit("execution allocation peak");
+            }
+            bytes += size * use.copies;
+        }
+        if (bytes > peak) { peak = bytes; }
+    }
+    return {
+        budgets: budgets,
+        planningBytes: fixed - overheadBytes,
+        fixedBytes: fixed,
+        peakBytes: peak,
+        unusedBytes: total.stateBytes - peak
+    };
+}
+/** Input ahead of a complete commit remains unpublished and can be replayed from acknowledged. */
+
+export function validBudget(b: ExecutionBudget): bool {
+    return b.stateRows > 0 && b.stateBytes > 0 && b.outputRows > 0 && b.outputBytes > 0 && b.workRows > 0;
+}
+export function executionLimit(message: string): DbError {
+    return dbError({ kind: "limit" }, `execution budget exceeded: ${message}`);
+}
+/** A continuous aggregate's failure: the error with its message prefixed, so its kind and native code (53200) stay. */
+export function aggregateFailure(error: DbError): DbError {
+    let out = error;
+    out.message = `continuous aggregate: ${error.message}`;
+    return out;
+}
+/** A statement whose working memory cannot fit its grant fails as out of memory (SQLSTATE 53200). */
+export function memoryLimit(message: string): DbError { return memoryError(`execution memory exceeded: ${message}`); }
+export function chargedValue(v: Value): i64 {
+    // A fixed cell reservation covers the tagged scalar; variable payload is charged separately.
+    if (v.kind === "text") {
+        const t = v.v;
+        return 64 + t.byteLength;
+    } else if (v.kind === "vector") {
+        const x = v.v;
+        return 64 + 4 * x.length;
+    } else if (v.kind === "blob") {
+        const blobValue = v.v;
+        return 64 + blobValue.length;
+    }
+    return 64;
+}
+/** Canonical retained batch credit, shared by kernels and their delivery owner. This is
+ * conservative allocation admission, not encoded wire size or measured physical RSS. */
+export function chargedBatch(b: Batch): i64 {
+    let n = 64 + 32 * b.cols.length + 8 * b.ids.length;
+    for (const c of b.cols) { switch (c.kind) {
+        case "int": { const v = c.values; const nl = c.nulls; n += 8 * v.length + nl.length; break; }
+        case "float": { const v = c.values; const nl = c.nulls; n += 8 * v.length + nl.length; break; }
+        // A batch shares its segment's dictionary: it is charged for the strings its rows hold, or for the whole dictionary
+        // when that is less. Charged whole, one segment's URL dictionary refused every sort batch of ClickBench Q33 (prepared
+        // sort input overlap) and cut SearchPhrase batches to one row under a byte credit.
+        // The rows' strings are summed when the rows are fewer than the strings (8 bytes a string where it starts, and its
+        // bytes: Column.footprint).
+        case "text": { const codes = c.codes; const dict = c.dict; const nl = c.nulls;
+            n += 4 * codes.length + nl.length;
+            let whole = 8 * dict.at.length + dict.chars.length;
+            if (codes.length < dict.size()) {
+                let held: i64 = 0;
+                for (const i of range(0, codes.length)) {
+                    if (nl.length === 0 || nl[i] === 0u) {
+                        const code = i64(codes[i]);
+                        if (code < dict.size()) { held += 8 + dict.width(code); }
+                    }
+                }
+                if (held < whole) { whole = held; }
+            }
+            n += whole; break;
+        }
+        case "vector": { const v = c.values; const nl = c.nulls; n += 4 * v.length + nl.length; break; }
+        case "decimal": {
+            const v = c.values;
+            const h = c.highs;
+            const ss = c.scales;
+            const nl = c.nulls;
+            n += 8 * (v.length + h.length) + ss.length + nl.length;
+            break;
+        }
+        case "blob": { const blobOffsets = c.offsets; const blobValues = c.values; const blobNulls = c.nulls;
+            n += 8 * blobOffsets.length + blobValues.length + blobNulls.length; break;
+        }
+        case "mixed": { const v = c.values; for (const x of v) { n += chargedValue(x); } break; }
+    } }
+    return n;
+}
+export function finitePipeline(r: Rel, budget: ExecutionBudget): bool {
+    if (
+        r.op !== SCAN
+            && r.op !== LOOKUP
+            && r.op !== RANGE
+            && r.op !== VALUES
+            && r.op !== SERIES
+            && r.op !== FILTER
+            && r.op !== PROJECT
+    ) {
+        return false;
+    }
+    for (const k of r.kids) { if (!finitePipeline(k, budget)) { return false; } }
+    return true;
+}
+// Typed execution pages use the same Value/Type/Position codec as storage and Journal.
+// Functions/plans are restored only from the coordinator's checked Catalog artifact.
+export function codecError(message: string): DbError {
+    return dbError({ kind: "corrupt" }, `execution state: ${message}`);
+}
+export type WireCredit = { used: i64; limit: i64; };
+export function wireCharge(c: mut WireCredit, n: i64): bool throws DbError {
+    if (n < 0 || n > c.limit - c.used) { throw executionLimit("typed wire page bytes"); }
+    c.used += n;
+    return true;
+}
+/** Join or group keys of a batch: integers when there is one integer key, else text encodings
+ * (equal exactly when the values are, numbers by value); `nulls` marks rows with a NULL key. */
+export type Keys = { ints: bool; iv: Vec<i64>; sv: Vec<bytes>; nulls: bytes; };
+function keysOf(exprs: Vec<X>, b: Batch, ctx: Ctx, wantInts: bool): Keys throws DbError {
+    let regs: Vec<Reg> = [];
+    for (const x of exprs) { regs.push(evalBatch(x, b, ctx)); }
+    return keysOfRegs(regs, b.n, wantInts);
+}
+/** Whether the registers are one integer column (the fast key path). */
+export function intKey(regs: Vec<Reg>): bool {
+    if (regs.length !== 1) { return false; }
+    const matched = regs[0];
+    switch (matched.kind) {
+        case "col": { const c = matched.c; const ty = matched.ty;
+            if (c.kind === "int") { return ty.name() === "INT"; } break;
+        }
+        case "one": { const v = matched.v;
+            if (v.kind === "int") { return true; } break;
+        }
+        case "vals": { break; }
+    }
+    return false;
+}
+export function keysOfRegs(regs: Vec<Reg>, n: i64, wantInts: bool): Keys {
+    let k: Keys = { ints: wantInts, iv: [], sv: [], nulls: b"" };
+    let anyNull = false;
+    if (wantInts) {
+        const matched = regs[0];
+        switch (matched.kind) {
+            case "col": { const c = matched.c;
+                if (c.kind === "int") {
+                    const v = c.values;
+                    const nulls = c.nulls;
+                    return { ints: true, iv: v, sv: [], nulls: nulls };
+                } break;
+            }
+            case "one": { break; } case "vals": { break; }
+        }
+        // Not an integer column: integral values match, others never do.
+        for (const i of range(0, n)) {
+            const v = regAt(regs[0], i);
+            let x: i64 = 0; let ok = false;
+            if (v.kind === "int") { x = v.v; ok = true; } else if (v.kind === "float") {
+                const f = v.v;
+                if (f === f && f >= -9223372036854775808.0 && f < 9223372036854775808.0 && f64(i64(f)) === f) {
+                    x = i64(f);
+                    ok = true;
+                }
+            } else if (v.kind === "decimal") {
+                const dc = v.d;
+                const t = trimmed(dc);
+                if (decScale(t) === 0 && narrow(t)) { x = decCoef(t); ok = true; }
+            }
+            k.iv.push(x);
+            if (!ok) { anyNull = true; }
+        }
+        if (anyNull) {
+            for (const i of range(0, n)) {
+                const v = regAt(regs[0], i);
+                let ok = false;
+                if (v.kind === "int") {
+                    ok = true;
+                } else if (v.kind === "float") {
+                    const f = v.v;
+                    ok = f === f && f >= -9223372036854775808.0 && f < 9223372036854775808.0 && f64(i64(f)) === f;
+                } else if (v.kind === "decimal") {
+                    const dc = v.d;
+                    const t = trimmed(dc);
+                    ok = decScale(t) === 0 && narrow(t);
+                }
+                if (ok) { k.nulls.push(0u); } else { k.nulls.push(1u); }
+            }
+        }
+        return k;
+    }
+    // Opaque byte keys: each column's encoding (once per distinct dictionary value), concatenated.
+    let parts: Vec<Vec<bytes>> = [];
+    let nulls = b"";
+    for (const i of range(0, n)) { nulls.push(0u); }
+    for (const r of regs) {
+        let enc: Vec<bytes> = [];
+        switch (r.kind) {
+            case "col": { const c = r.c;
+                const value = compactText(c);
+                if (value.kind === "text") {
+                    const codes = value.codes; const dict = value.dict; const nn = value.nulls;
+                    let d: Vec<bytes> = [];
+                    for (const e of range(0, dict.size())) { d.push(keyOf({ kind: "text", v: dict.get(e) })); }
+                    for (const i of range(0, n)) {
+                        if (nn.length > 0 && nn[i] === 1u) {
+                            enc.push(b"");
+                            nulls[i] = 1u;
+                            anyNull = true;
+                        } else {
+                            enc.push(d[i64(codes[i])]);
+                        }
+                    }
+                } break;
+            }
+            case "one": { break; }
+            case "vals": { break; }
+        }
+        if (enc.length === 0) {
+            for (const i of range(0, n)) {
+                const v = regAt(r, i);
+                if (v.isNull()) { enc.push(b""); nulls[i] = 1u; anyNull = true; } else { enc.push(keyOf(v)); }
+            }
+        }
+        parts.push(enc);
+    }
+    if (parts.length === 1) { k.sv = parts[0]; }
+    else { for (const i of range(0, n)) { let s = b""; for (const p of parts) { s += p[i]; } k.sv.push(s); } }
+    k.ints = false;
+    if (anyNull) { k.nulls = nulls; }
+    return k;
+}
+export function partOfInt(x: i64): i64 { return i64(x.hash() >> PART_SHIFT); }
+export function partOfBytes(s: bytes): i64 { return i64(s.hash() >> PART_SHIFT); }
+/** One column of a packed key: its build values span [lo, lo + span), at `mult` in the number. */
+export type Pack = { lo: i64; span: i64; mult: i64; };
+/** Several integer build keys as one exact number, Σ (key - lo) · mult (partsupp's part and
+ * supplier hashed as text took 557 ms of 6M probes); none when they are not all integer
+ * columns or their spans' product passes 2^62. */
+export function packsOf(rkeys: Vec<X>, batches: Vec<Batch>, ctx: Ctx): Vec<Pack> throws DbError {
+    let none: Vec<Pack> = [];
+    if (rkeys.length < 2) { return none; }
+    let lo: Vec<i64> = new Array(rkeys.length).fill(I64_MAX);
+    let hi: Vec<i64> = new Array(rkeys.length).fill(-I64_MAX);
+    for (const b of batches) {
+        if (b.n === 0) { continue; }
+        for (const k of range(0, rkeys.length)) {
+            const r = evalBatch(rkeys[k], b, ctx);
+            if (!intKey([r])) { return none; }
+            switch (r.kind) {
+                case "col": { const c = r.c;
+                    switch (c.kind) {
+                        case "int": { const v = c.values;
+                            const bd = boundsInts(v, 0, b.n);
+                            if (bd.lo < lo[k]) { lo[k] = bd.lo; }
+                            if (bd.hi > hi[k]) { hi[k] = bd.hi; } break;
+                        }
+                        case "float": { return none; }
+                        case "text": { return none; }
+                        case "vector": { return none; }
+                        case "decimal": { return none; }
+                        case "blob": { return none; }
+                        case "mixed": { return none; } } break;
+                }
+                case "one": { return none; } case "vals": { return none; }
+            }
+        }
+    }
+    let packs: Vec<Pack> = [];
+    let mult: i64 = 1;
+    for (const k of range(0, rkeys.length)) {
+        if (lo[k] > hi[k]) { lo[k] = 0; hi[k] = 0; }
+        // Bounds keep hi - lo from overflowing.
+        if (lo[k] < -1152921504606846976 || hi[k] > 1152921504606846976) { return none; }
+        const span = hi[k] - lo[k] + 1;
+        if (mult > 4611686018427387904 / span) { return none; }
+        packs.push({ lo: lo[k], span: span, mult: mult });
+        mult = mult * span;
+    }
+    return packs;
+}
+/** A join's keys of batch `b`: packed into one number by `packs` (a value outside the build's
+ * span meets no build row: -1), else as keysOf. */
+export function joinKeys(exprs: Vec<X>, b: Batch, ctx: Ctx, ints: bool, packs: Vec<Pack>): Keys throws DbError {
+    if (packs.length === 0) { return keysOf(exprs, b, ctx, ints); }
+    let out: Vec<i64> = new Array(b.n).fill(0); let nulls = b"";
+    for (const k of range(0, exprs.length)) {
+        const one = keysOfRegs([evalBatch(exprs[k], b, ctx)], b.n, true);
+        nulls = orNulls(nulls, one.nulls, b.n);
+        const p = packs[k]; const hi = p.lo + p.span - 1;
+        for (const i of range(0, b.n)) {
+            if (out[i] < 0) { continue; }
+            const x = one.iv[i];
+            if (x < p.lo || x > hi) { out[i] = -1; } else { out[i] += (x - p.lo) * p.mult; }
+        }
+    }
+    return { ints: true, iv: out, sv: [], nulls: nulls };
+}
+export function Keys.isNull(self: Keys, i: i64): bool { return self.nulls.length > 0 && self.nulls[i] === 1u; }
+export function Keys.part(self: Keys, i: i64): i64 {
+    if (self.ints) { return partOfInt(self.iv[i]); }
+    return partOfBytes(self.sv[i]);
+}
+
+/** a before b (-1), after (1) or equal, for ORDER BY: NULLs first or last as asked. */
+export function orderCompare(a: Value, b: Value, desc: bool, nullsFirst: bool): i64 {
+    const an = a.isNull(); const bn = b.isNull();
+    if (an || bn) {
+        if (an && bn) { return 0; }
+        if (an) { if (nullsFirst) { return -1; } return 1; }
+        if (nullsFirst) { return 1; }
+        return -1;
+    }
+    // Text sorts after every number, as SQLite sorts storage classes: '1' is not the number 1 here, as it is in a
+    // comparison (sqlCompare).
+    let c: i64 = 0;
+    if ((a.kind === "text") !== (b.kind === "text")) {
+        c = compareValues(a, b);
+    } else {
+        c = sqlCompare(a, b);
+        if (c === -2) { c = compareValues(a, b); }
+    }
+    if (desc) { return -c; }
+    return c;
+}

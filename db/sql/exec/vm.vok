@@ -1,0 +1,3127 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Expressions as data, evaluated two ways over one semantics: on a columnar batch (OLAP: whole
+// columns at a time, with typed fast paths for integers, floats and dictionary text) and on one
+// row (OLTP: a point lookup's few values). Every kernel falls back to `apply`, the one scalar
+// meaning of each operator, so the two paths cannot disagree.
+//
+// An expression is a tree (`X`) rather than closures: plans are plain data, so the executor can
+// run them on every core with `parallel`, whose body may not call function values. The one
+// library functions are called by value (`CALL`), and are pure but for volatile ones (random),
+// which draw their bits from the row's position, so evaluation is the same on any number of cores. Lazy operators (AND, OR, CASE, COALESCE) evaluate a branch only on the rows
+// that reach it, so `x <> 0 AND 1 / x > 1` never divides by zero.
+import * as Task from "vok/task";
+import {peerClosed} from "vok/system";
+import {toUpper, toLower} from "vok/unicode";
+import {appendCodePoint} from "vok/text";
+import * as Memory from "vok/memory";
+import {Dialect} from "@vok/model/sql/types/dialect";
+import {
+    Value,
+    Type,
+    compareValues,
+    temporalText,
+    micros,
+    DATE,
+    TIME,
+    TIMESTAMP,
+    DAY_US,
+    HOUR_US,
+    MINUTE_US,
+    TS_INFINITY,
+    DATE_INFINITY,
+    temporalUnit,
+    encodeTuple,
+    fitsInt,
+    ColumnDef
+} from "@vok/model/value";
+import {floorDiv, floor, ceil, isFinite, I64_MAX} from "vok/math";
+import {Batch, cell} from "@vok/model/sql/batch";
+import {Column, Texts, compactText, builder, textsOf, textsOfRefs, lowerBound} from "@vok/model/core/column";
+import {arrayElements} from "@vok/model/sql/types/types";
+import {DbError, dbError} from "@vok/model/error";
+import {sqlDistance} from "../functions/func.vok";
+import {olsPredictor} from "../functions/aggregate.vok";
+import {recordMayHoldNull, recordsCompare} from "../functions/fnjson.vok";
+import {subscript} from "../functions/fnarray.vok";
+import {truncMicros, datePart, datePartAs, unitOf} from "../functions/fndate.vok";
+import {dateOfDay, weekdayOfDay} from "vok/time";
+import {like, likePieces, likePiecesMatchAt, glob, compiled} from "../functions/fntext.vok";
+import {charCount, charsIn, Scalar, Cx, mix64, vectorOf, PRODUCT} from "@vok/model/sql/types/scalar";
+import {distancesTo, IP} from "../../core/vector.vok";
+import {
+    compareInts,
+    compareFloats,
+    arithInts,
+    arithFloats,
+    intsAsFloats,
+    orNulls,
+    nullFlags,
+    selectedRows,
+    countSelectedRows,
+    logic3,
+    Truth
+} from "@vok/model/core/kernels";
+import {
+    decOf, decCompare, narrow, decNegative, decNeg, decFloat, rescale, cut, pow10, DEC_MAX_SCALE,
+    decScale,
+    decCoef
+} from "@vok/model/decimal";
+import {
+    temporalOfText,
+    isInterval,
+    intervalNegated,
+    arith,
+    sqlCompare,
+    truth,
+    castTo,
+    asText,
+    asInt,
+    asFloat,
+    numeric,
+    floatText,
+    bareFraction,
+    vectorText,
+    logical,
+    decimalText, integerOverflow, floatInteger
+} from "@vok/model/sql/types/types";
+
+// Operators. Leaves: CONST (v), COL (a: column of the input), PARAM (a), OUTER (a: slot of the
+// outer row values), SUB (a: an uncorrelated subquery's value, computed once per statement).
+export const CONST: i64 = 1;
+export const COL: i64 = 2;
+export const PARAM: i64 = 3;
+export const OUTER: i64 = 4;
+export const SUB: i64 = 5;
+export const NEG: i64 = 10;
+export const NOT: i64 = 11;
+export const BITNOT: i64 = 12;
+export const ADD: i64 = 20;
+export const SUBTRACT: i64 = 21;
+export const MUL: i64 = 22;
+export const DIV: i64 = 23;
+export const MOD: i64 = 24;
+export const CONCAT: i64 = 25;
+export const BAND: i64 = 26;
+export const BOR: i64 = 27;
+export const SHL: i64 = 28;
+export const SHR: i64 = 29;
+export const EQ: i64 = 30;
+export const NE: i64 = 31;
+export const LT: i64 = 32;
+export const LE: i64 = 33;
+export const GT: i64 = 34;
+export const GE: i64 = 35;
+export const AND: i64 = 40;
+export const OR: i64 = 41;
+/** ISNULL, ISTRUE, ISFALSE, DISTINCT (IS DISTINCT FROM): `b` 1 negates. */
+export const ISNULL: i64 = 42;
+export const ISTRUE: i64 = 43;
+export const ISFALSE: i64 = 44;
+export const DISTINCT: i64 = 45;
+/** kids[0] IN kids[1..]; `b` 1 negates. INSUB: kids[0] IN subquery `a`'s set. */
+export const IN: i64 = 46;
+export const INSUB: i64 = 47;
+/** LIKE (kids: s, pattern, [escape]); `b` bit 1 negates, bit 2 folds case. */
+export const LIKE: i64 = 48;
+export const GLOB: i64 = 49;
+export const REGEXP: i64 = 50;
+/** CASE: `b` 1 when kids[0] is the operand; then when/then pairs; `a` 1 when the last kid is ELSE. */
+export const CASE: i64 = 51;
+export const COALESCE: i64 = 52;
+/** CAST to `s`; `b` 1 for TRY_CAST (NULL instead of an error). */
+export const CAST: i64 = 53;
+/** A library function: `fn` indexes the plan's functions. */
+export const CALL: i64 = 60;
+/** date_part(`s`, kids[0]); substr(kids...); upper/lower(kids[0]); abs; round; length. */
+export const DATEPART: i64 = 61;
+export const SUBSTR: i64 = 62;
+export const UPPER: i64 = 63;
+export const LOWER: i64 = 64;
+export const ABS: i64 = 65;
+export const LENGTH: i64 = 66;
+export const VECTOR: i64 = 70;
+/** EXISTS of subquery `a` (uncorrelated), `b` 1 negates. */
+export const EXISTS: i64 = 71;
+/** x op ANY/ALL (subquery `a`): `s` the comparison op, `b` 1 for ALL. */
+export const QUANTIFIED: i64 = 72;
+/** Lexicographic row comparison: alternating left/right operands; a is LT, LE, GT or GE. */
+export const ROWCMP: i64 = 73;
+/** A composite range boundary; only rangeBounds evaluates its scalar operands. */
+export const ROWBOUND: i64 = 74;
+/** Binder placeholders, never evaluated: aggregate `a` and window function `a` of the query, which
+ * its AGG and WINDOW nodes compute and the binder replaces by their columns. */
+export const AGGREF: i64 = 90;
+export const WINREF: i64 = 91;
+
+/** One expression node. `ty` is the result's storage type when known (columns, casts), used to
+ * read boolean columns as booleans. */
+export type X = { op: i64; kids: Vec<X>; v: Value; a: i64; b: i64; s: string; fn: i64; ty: Type; };
+
+export function leaf(op: i64, a: i64): X {
+    return { op: op, kids: [], v: { kind: "null" }, a: a, b: 0, s: "", fn: -1, ty: { kind: "text" } };
+}
+export function constX(v: Value): X { let x = leaf(CONST, 0); x.v = v; return x; }
+export function node(op: i64, kids: Vec<X>): X { let x = leaf(op, 0); x.kids = kids; return x; }
+export function colX(i: i64, ty: Type): X { let x = leaf(COL, i); x.ty = ty; return x; }
+/** Compact expression records are built incrementally; validate their completed shape at
+ * interpretation and definition boundaries, before any positional access. One node: its operand
+ * arity, its flags (`b`), its binding (`a`, `fn`) and its operator text (`s`). Binder placeholders
+ * (AGGREF, WINREF) never reach evaluation. */
+export function validateExpression(x: X): bool throws string {
+    const op = x.op; const n = x.kids.length;
+    if (op === ROWCMP) {
+        if (n < 2 || n % 2 !== 0 || x.a<LT || x.a>GE) { throw "row comparison shape"; }
+        return true;
+    }
+    if (op === ROWBOUND) { if (n === 0) { throw "empty row boundary"; } return true; }
+    if (op === AGGREF || op === WINREF) { throw "unbound aggregate or window placeholder"; }
+    if (op === CONST || op === COL || op === PARAM || op === OUTER || op === SUB || op === EXISTS) {
+        if (n !== 0) { throw "leaf expression has operands"; }
+        if (op !== CONST && x.a < 0) { throw "negative expression binding"; }
+        if (op === EXISTS && !negation(x)) { throw "EXISTS negation flag"; } return true;
+    }
+    if (
+        op === NEG
+            || op === NOT
+            || op === BITNOT
+            || op === ISNULL
+            || op === ISTRUE
+            || op === ISFALSE
+            || op === CAST
+            || op === DATEPART
+            || op === UPPER
+            || op === LOWER
+            || op === ABS
+            || op === LENGTH
+            || op === INSUB
+            || op === QUANTIFIED
+    ) {
+        if (n !== 1) { throw "unary expression operand arity"; }
+        if (
+            (op === ISNULL || op === ISTRUE || op === ISFALSE || op === CAST || op === INSUB || op === QUANTIFIED)
+                && !negation(x)
+        ) {
+            throw "unary expression flag";
+        }
+        if ((op === INSUB || op === QUANTIFIED) && x.a < 0) { throw "negative expression binding"; }
+        if (op === QUANTIFIED && !comparisonText(x.s)) { throw "quantified comparison operator"; }
+        if (op === LENGTH && x.fn < 0) { throw "function is not bound"; }
+        return true;
+    }
+    if (
+        (op >= ADD && op <= SHR)
+            || (op >= EQ && op <= GE)
+            || op === AND
+            || op === OR
+            || op === DISTINCT
+            || op === GLOB
+            || op === REGEXP
+    ) {
+        if (n !== 2) { throw "binary expression operand arity"; }
+        if ((op === DISTINCT || op === GLOB || op === REGEXP) && !negation(x)) {
+            throw "binary expression flag";
+        }
+        return true;
+    }
+    if (op === LIKE) {
+        if (n < 2 || n > 3) { throw "LIKE operand arity"; }
+        if (x.b < 0 || x.b > 7) { throw "LIKE flags"; }
+        return true;
+    }
+    if (op === SUBSTR) {
+        if (n < 2 || n > 3) { throw "substring operand arity"; }
+        if (x.fn < 0) { throw "function is not bound"; }
+        return true;
+    }
+    if (op === IN) {
+        if (n < 1) { throw "IN requires a subject"; }
+        if (!negation(x)) { throw "IN negation flag"; }
+        return true;
+    }
+    if (op === CASE) {
+        if ((x.a !== 0 && x.a !== 1) || (x.b !== 0 && x.b !== 1)) { throw "CASE branch flags"; }
+        const branches = n - x.a - x.b;
+        if (branches < 2 || branches % 2 !== 0) { throw "CASE when/then arity"; }
+        return true;
+    }
+    if (op === COALESCE) { if (n < 1) { throw "COALESCE requires an operand"; } return true; }
+    if (op === CALL) { if (x.fn < 0) { throw "function is not bound"; } return true; }
+    if (op === VECTOR) { return true; }
+    throw "unknown expression operator";
+}
+/** `b` is a negation flag: 0 or 1. */
+function negation(x: X): bool { return x.b === 0 || x.b === 1; }
+/** The comparison texts compareText knows. */
+function comparisonText(s: string): bool {
+    return s === "=" || s === "<>" || s === "<" || s === "<=" || s === ">" || s === ">=";
+}
+/** Every node of the tree has a valid shape (validateExpression checks one node). */
+export function validateTree(x: X): bool throws string {
+    validateExpression(x); for (const child of x.kids) { validateTree(child); } return true;
+}
+export function expressionContext(x: X, ctx: Ctx): bool throws DbError {
+    try { validateExpression(x); } catch (message) { throw err(message); }
+    if (x.op === OUTER && (x.a < 0 || x.a >= ctx.outer.length)) {
+        throw err("outer expression binding is absent");
+    }
+    if (
+        (x.op === SUB || x.op === EXISTS || x.op === INSUB || x.op === QUANTIFIED)
+            && (x.a < 0 || x.a >= ctx.subs.length)
+    ) {
+        throw err("subquery expression binding is absent");
+    }
+    return true;
+}
+/** Whether two trees are the same expression (GROUP BY matching, duplicate aggregates). */
+export function sameX(a: X, b: X): bool {
+    if (
+        a.op !== b.op || a.a !== b.a || a.b !== b.b || a.s !== b.s || a.fn !== b.fn || a.kids.length !== b.kids.length
+    ) {
+        return false;
+    }
+    if (a.op === CONST && !(compareValues(a.v, b.v) === 0 && a.v.isNull() === b.v.isNull() && sameKind(a.v, b.v))) {
+        return false;
+    }
+    for (const i of range(0, a.kids.length)) { if (!sameX(a.kids[i], b.kids[i])) { return false; } }
+    return true;
+}
+function sameKind(a: Value, b: Value): bool { return valueType(a).name() === valueType(b).name(); }
+
+/** Whether the tree reads a column of the input (else it is constant per statement). */
+export function readsInput(x: X): bool {
+    if (x.op === COL) { return true; }
+    for (const k of x.kids) { if (readsInput(k)) { return true; } }
+    return false;
+}
+/** Whether X is a value of the statement: of its constants, parameters and uncorrelated subqueries, not of a row. With
+ * OUTER, the outer row is one too: a stored graph runs a correlated subquery for one outer row (stored.vok applyInner). */
+export function statementValue(x: X, outer: bool = false): bool {
+    if (x.op === COL || (x.op === OUTER && !outer)) { return false; }
+    if (x.kids.length === 0) { return x.op === CONST || x.op === PARAM || x.op === SUB || x.op === OUTER; }
+    for (const k of x.kids) { if (!statementValue(k, outer)) { return false; } }
+    return true;
+}
+/** A row-only tree has no callable, outer row or subquery dependency. */
+export function rowExpressionIn(x: X, parameters: i64): bool {
+    if (x.op === CONST || x.op === COL) { return true; }
+    if (x.op === PARAM) { return parameters >= 0 && x.a >= 0 && x.a < parameters; }
+    if (x.fn >= 0 || x.op === CALL || x.kids.length === 0) { return false; }
+    if (x.op === SUB || x.op === INSUB || x.op === EXISTS || x.op === QUANTIFIED || x.op === OUTER) { return false; }
+    for (const child of x.kids) { if (!rowExpressionIn(child, parameters)) { return false; } } return true;
+}
+/** Whether x reads the row alone as rowExpressionIn does, or also calls functions of it that are not volatile: the
+ * resident executor's tasks evaluate it on any core (session.vok residentBytes). A call kept ClickBench's length(URL),
+ * DATE_TRUNC and REGEXP_REPLACE on the stored path, which evaluates a value a row. */
+export function residentRowExpression(x: X, fns: Vec<Scalar>, outer: bool = false): bool {
+    if (x.op === CALL || x.fn >= 0) { if (x.fn < 0 || x.fn >= fns.length || fns[x.fn].volatile) { return false; } }
+    // A parameter is the statement's value (ctx.params), read the same on any core: a read by `symbol = $1` went to the
+    // stored path, every row of its table on one core (14 s on production, its literal 18 ms).
+    else if (x.op === CONST || x.op === COL || x.op === PARAM) { return true; }
+    else if (x.op === SUB || x.op === EXISTS) { return true; }
+    // An uncorrelated subquery's value or set is the statement's (ctx.subs), read the same on any core: TPC-H Q16's NOT IN
+    // kept its plan on the stored path, 2.4 s at SF1. A correlated one is an APPLY: its outer row (OUTER) is one value only
+    // while a stored graph runs it for that row (OUTER), and a lateral join's right side reads its left row.
+    else if (x.op === OUTER) { return outer; }
+    else if (x.kids.length === 0) { return false; }
+    for (const child of x.kids) { if (!residentRowExpression(child, fns, outer)) { return false; } } return true;
+}
+
+/** The lowest and highest input column `x` reads ([n, -1] when none). */
+function span(x: X, lo: mut i64, hi: mut i64): void {
+    if (x.op === COL) { if (x.a < lo) { lo = x.a; } if (x.a > hi) { hi = x.a; } return; }
+    for (const k of x.kids) { span(k, lo, hi); }
+}
+/** Whether `x` reads only columns in [from, to). */
+export function within(x: X, from: i64, to: i64): bool {
+    let lo = I64_MAX; let hi: i64 = -1;
+    span(x, lo, hi);
+    if (hi < 0) { return true; }
+    return lo >= from && hi < to;
+}
+/** What evaluation reads besides the input: parameters, outer values, subquery results. */
+export type Sub = {
+    value: Value;
+    rows: i64;
+    set: Map<bytes, bool>;
+    hasNull: bool;
+    values: Vec<Value>;
+    ints: Vec<i64>;
+    batches: Vec<Batch>;
+};
+/** A condition the server of a foreign table applies: column COL of the source's output, the comparison OP (EQ, NE, LT,
+ * LE, GT, GE) and its constant. */
+export type RemoteTerm = { col: i64; op: i64; v: Value; };
+/** What the source of a foreign table (plan.vok FILES of kind REMOTE) asks of its session: the rows of table NAME at the
+ * server of OPTIONS (its connection options, joined by U+0003), each with the COLUMNS that READ marks ([]: all; the
+ * others null), and only rows that hold every one of TERMS. */
+export type RemoteSource = {
+    options: string; name: string; columns: Vec<ColumnDef>; read: Vec<bool>; terms: Vec<RemoteTerm>;
+    /** A whole query the server runs (sql/foreign.vok wholeForeign), with its parameters: its rows are COLUMNS. "" for
+     * the rows of table NAME. */
+    sql: string; params: Vec<Value>;
+};
+/** The session's answer (sql/foreign.vok): the rows when it holds them; else the error `blocked`, and the statement
+ * runs again when the server answered. */
+export type RemoteRead = (source: RemoteSource) => Vec<Vec<Value>> throws DbError;
+/** The rows of source number ID of the statement, with the columns READ marks ([]: all), which the session took
+ * before the plan runs (Conn.foreignRows): the plan's tasks read them as data. */
+export type RemoteAnswer = { id: i64; read: Vec<bool>; rows: Vec<Vec<Value>>; };
+export type Ctx = {
+    dialect: Dialect;
+    now: i64;
+    params: Vec<Value>;
+    outer: Vec<Value>;
+    subs: Vec<Sub>;
+    fns: Vec<Scalar>;
+    cx: Cx;
+    /** `seed` and `pos` give volatile functions their bits: mix64(mix64(seed ^ the call's fn) ^ the row's position), where
+     * `pos` is the position of the row evalRow evaluates. */
+    seed: u64;
+    pos: i64;
+    /** `deadline`: when the statement must stop (Deadline); the executor checks it per morsel, PL/pgSQL per loop turn.
+     * `stateBytes`: the state the resident executor's typed groups may hold, 0 for no bound (past it, HASH_OVERFLOW).
+     * `likes`: the LIKE words of the part whose rows a scan's first step reads (pipeline.vok partCtx), else none. */
+    deadline: Deadline;
+    stateBytes: i64;
+    likes: Vec<PartLike>;
+    groupLeast: i64;
+    /** The rows of the statement's foreign tables. */
+    remote: Vec<RemoteAnswer>;
+};
+/** A LIKE's bit words over the dictionary of a part's text column (pipeline.vok dictsOf): bit k is set when entry k of
+ * its `size` entries matches `text`. `col` is the scan column the LIKE reads. A row of that column then costs one bit, not
+ * a read of its string at a random place (likeKernel). `groupLeast`: the rows a group of the aggregate being built needs to
+ * be kept, from a HAVING count(*) above it (0: none; exec.vok havingLeast). */
+export type PartLike = { col: i64; text: string; words: Vec<u64>; size: i64; };
+/** A context with no parameters, outer row, subqueries or functions: the time and seed are 0. */
+export function emptyCtx(dialect: Dialect): Ctx {
+    return {
+        dialect: dialect,
+        now: 0,
+        params: [],
+        outer: [],
+        subs: [],
+        fns: [],
+        cx: { dialect: dialect, now: 0, bits: 0u, key: 0u },
+        seed: 0u,
+        pos: 0,
+        deadline: noDeadline(),
+        stateBytes: 0,
+        likes: [],
+        groupLeast: 0,
+        remote: []
+    };
+}
+/** The statement issuer owns this immutable snapshot, including callable bindings.
+ * Its opaque identity is the proof; comparing function values is never required. */
+export type StatementContext = {binding: Ref<Ctx>;};
+export function issueStatementContext(ctx: Ctx): StatementContext { return {binding: Memory.create(ctx)}; }
+/** Prepared sources carry either their ordinary context or the single statement
+ * snapshot, never an independently mutable context beside a proof for another one. */
+export type PreparedRowContext = | {kind: "plain"; ctx: Ctx;} | {kind: "statement"; statement: StatementContext;};
+export function preparedRowContext(self: PreparedRowContext): Ctx {
+    switch (self.kind) {
+        case "plain": { const ctx = self.ctx; return ctx; }
+        case "statement": { const statement = self.statement; return Memory.load(statement.binding); }
+    }
+}
+/** When a statement must stop. `at`: the monotonic millisecond (vok/task now) of its statement_timeout, 0 for none.
+ * `client`: the socket descriptor of the session it answers (Stream.descriptor), -1 for none: a client that closed
+ * its connection stops it too, on any thread (psql's timeout left ClickBench statements running for minutes, and
+ * SIGINT waited for them). `checked`: when the client was last asked, shared by the statement's copies of this
+ * record, so it is asked once every CLIENT_CHECK_MS. `stop`: its server's stop cell (TERM or INT), set for every statement at once. */
+export type Deadline = {at: i64; client: i64; checked: Task.Atomic; stop: Option<Task.Cell<i64>>;};
+const CLIENT_CHECK_MS: i64 = 250;
+// An unbounded connection owns no stop cell: a cached lane connection can outlive the request that made it.
+export function noDeadline(): Deadline { return {at: 0, client: -1, checked: Task.atomic(0), stop: undefined}; }
+/** 57014 once `deadline` has passed, its client has gone or its server stops: a 65M-row INSERT ... SELECT ran until
+ * systemd killed vokdb, as the server's loop sees a stop only between statements. */
+export function overdue(deadline: Deadline): bool throws DbError {
+    if (deadline.at > 0 && Task.now() > deadline.at) {
+        throw dbError({ kind: "cancelled" }, "canceling statement due to statement timeout");
+    }
+    const stop = deadline.stop;
+    if (stop !== undefined && stop.load() !== 0) {
+        throw dbError({ kind: "cancelled" }, "terminating connection due to administrator command");
+    }
+    if (deadline.client >= 0) {
+        const now = Task.now();
+        if (now - deadline.checked.load() >= CLIENT_CHECK_MS) {
+            deadline.checked.store(now);
+            if (peerClosed(deadline.client)) {
+                throw dbError({ kind: "cancelled" }, "canceling statement: its client closed the connection");
+            }
+        }
+    }
+    return true;
+}
+
+// ---- the one scalar semantics ---------------------------------------------------------------
+
+function err(m: string): DbError { return dbError({ kind: "invalid" }, m); }
+
+function cmpOp(op: i64, c: i64): bool {
+    if (op === EQ) { return c === 0; } if (op === NE) { return c !== 0; } if (op === LT) { return c < 0; }
+    if (op === LE) { return c <= 0; } if (op === GT) { return c > 0; } return c >= 0;
+}
+/** Which strings of DICT hold OP against V, a byte each. A text constant is compared in place, as text orders by its bytes:
+ * a copy of each string, checked as UTF-8 again, took three quarters of ClickBench Q25 (SearchPhrase <> ''). */
+export function dictHolds(op: i64, dict: Texts, v: Value): bytes {
+    let table: bytes = new Array(dict.size()).fill(0u);
+    let s = ""; let inPlace = false;
+    if (v.kind === "text") { s = v.v; inPlace = !s.startsWith("\u0003"); }
+    for (const k of range(0, dict.size())) {
+        const c = inPlace ? dict.compareText(k, s) : sqlCompare({ kind: "text", v: dict.get(k) }, v);
+        if (cmpOp(op, c)) { table[k] = 1u; }
+    }
+    return table;
+}
+export function compareText(op: string): i64 {
+    if (op === "=") { return EQ; }
+    if (op === "<>") { return NE; }
+    if (op === "<") { return LT; }
+    if (op === "<=") { return LE; }
+    if (op === ">") { return GT; }
+    return GE;
+}
+
+/** Bytes as text of one character per byte (code points 0 to 255). */
+function byteChars(raw: bytes): string {
+    let out = b"";
+    for (const b of raw) { appendCodePoint(out, i64(b)); }
+    return string(out);
+}
+/** The value of an eager operator over its operands' values. */
+export function apply(x: X, a: Vec<Value>, ctx: Ctx, pos: i64): Value throws DbError {
+    // apply is also public and used by dictionary kernels; it accepts exactly the completed
+    // node's eager operands, never an unchecked positional vector.
+    if (a.length !== x.kids.length) { throw err("evaluated expression operand arity"); }
+    expressionContext(x, ctx);
+    const op = x.op;
+    if (op === ROWCMP) {
+        for (const i of range(0, a.length / 2)) {
+            const c = sqlCompare(a[i * 2], a[i * 2 + 1]);
+            if (c === -2) { return { kind: "null" }; }
+            if (c !== 0) { return { kind: "boolean", v: cmpOp(x.a, c) }; }
+        }
+        return { kind: "boolean", v: cmpOp(x.a, 0) };
+    }
+    if (
+        op === BITNOT
+            || op === BAND
+            || op === BOR
+            || op === SHL
+            || op === SHR
+            || op === ABS
+            || op === VECTOR
+            || op === UPPER
+            || op === LOWER
+            || op === LIKE
+            || op === GLOB
+            || op === REGEXP
+    ) {
+        // PostgreSQL's bytea LIKE matches byte by byte: each byte reads as one character.
+        if (op === LIKE && ctx.dialect.name === "postgres") {
+            let t = a;
+            let changed = false;
+            for (const i of range(0, t.length)) {
+                const raw = t[i].binary();
+                if (raw !== undefined) { t[i] = { kind: "text", v: byteChars(raw) }; changed = true; }
+            }
+            if (changed) { return apply(x, t, ctx, pos); }
+        }
+        for (const value of a) {
+            if (value.kind === "blob") {
+                throw err("binary data has no implicit numeric or text operator conversion");
+            }
+        }
+    }
+    if (op >= ADD && op <= MOD) {
+        let o = "+";
+        if (op === SUBTRACT) {
+            o = "-";
+        } else if (op === MUL) {
+            o = "*";
+        } else if (op === DIV) {
+            o = "/";
+        } else if (op === MOD) {
+            o = "%";
+        }
+        const r = arith(o, a[0], a[1], ctx.dialect);
+        // PostgreSQL's integer and smallint arithmetic stays within its type (bind.vok narrowed sets the width).
+        if (x.a === 2 || x.a === 4) {
+            if (r.kind === "int") {
+                const v = r.v;
+                if (!fitsInt(v, x.a)) {
+                    let name = "integer";
+                    if (x.a === 2) { name = "smallint"; }
+                    throw dbError({ kind: "numeric_range" }, `${name} out of range`);
+                }
+            }
+        }
+        return r;
+    }
+    if (op >= EQ && op <= GE) {
+        const c = sqlCompare(a[0], a[1]);
+        if (c === -2) { return { kind: "null" }; }
+        return { kind: "boolean", v: cmpOp(op, c) };
+    }
+    if (op === NEG) {
+        const matched = a[0];
+        switch (matched.kind) {
+            case "int": {
+                const v = matched.v;
+                if (v === -I64_MAX - 1) { return arith("-", { kind: "int", v: 0 }, a[0], ctx.dialect); }
+                return { kind: "int", v: -v };
+            }
+            case "float": { const v = matched.v; return { kind: "float", v: -v }; }
+            case "null": { return a[0]; }
+            case "text": { const v = matched.v; if (isInterval(v)) { return intervalNegated(v); } break; }
+            case "boolean": { break; }
+            case "vector": { break; }
+            case "decimal": { break; }
+            case "blob": { break; }
+            case "temporal": { break; }
+        }
+        return arith("-", { kind: "int", v: 0 }, a[0], ctx.dialect);
+    }
+    if (op === NOT) {
+        const t = truth(a[0]);
+        if (t < 0) { return { kind: "null" }; }
+        return { kind: "boolean", v: t === 0 };
+    }
+    if (op === BITNOT) { if (a[0].isNull()) { return a[0]; } return { kind: "int", v: -1 - asInt(a[0]) }; }
+    if (op === CONCAT) {
+        const arg = a[0];
+        if (arg.kind === "blob") {
+            const left = arg.v;
+            const cell = a[1];
+            if (cell.kind === "blob") {
+                const right = cell.v;
+                return { kind: "blob", v: left + right };
+            } else if (cell.kind === "null") {
+                return { kind: "null" };
+            }
+            throw err("binary concatenation requires binary operands");
+        }
+        if (a[1].kind === "blob") {
+            if (a[0].isNull()) { return { kind: "null" }; }
+            throw err("binary concatenation requires binary operands");
+        }
+        if (ctx.dialect.emptyIsNull) {
+            const s = textOf(a[0], ctx) + textOf(a[1], ctx);
+            if (s === "") { return { kind: "null" }; }
+            return { kind: "text", v: s };
+        }
+        if (a[0].isNull() || a[1].isNull()) { return { kind: "null" }; }
+        return { kind: "text", v: textOf(a[0], ctx) + textOf(a[1], ctx) };
+    }
+    if (op >= BAND && op <= SHR) {
+        if (a[0].isNull() || a[1].isNull()) { return { kind: "null" }; }
+        const q = asInt(a[1]);
+        if (op === BAND) { return { kind: "int", v: asInt(a[0]) & asInt(a[1]) }; }
+        if (op === BOR) { return { kind: "int", v: asInt(a[0]) | asInt(a[1]) }; }
+        if (q >= 64 || q <= -64) { return { kind: "int", v: 0 }; }
+        if ((op === SHL && q >= 0) || (op === SHR && q < 0)) {
+            let s = q;
+            if (s < 0) { s = -s; }
+            return { kind: "int", v: asInt(a[0]) << s };
+        }
+        let s = q; if (s < 0) { s = -s; }
+        return { kind: "int", v: asInt(a[0]) >> s };
+    }
+    if (op === ISNULL) { return { kind: "boolean", v: a[0].isNull() !== (x.b === 1) }; }
+    if (op === ISTRUE) { return { kind: "boolean", v: (truth(a[0]) === 1) !== (x.b === 1) }; }
+    if (op === ISFALSE) { return { kind: "boolean", v: (truth(a[0]) === 0) !== (x.b === 1) }; }
+    if (op === DISTINCT) {
+        let same = false;
+        if (a[0].isNull() || a[1].isNull()) {
+            same = a[0].isNull() && a[1].isNull();
+        } else {
+            same = sqlCompare(a[0], a[1]) === 0;
+        }
+        // b 1: IS NOT DISTINCT FROM.
+        return { kind: "boolean", v: same === (x.b === 1) };
+    }
+    if (op === IN) {
+        if (a[0].isNull()) { return { kind: "null" }; }
+        let sawNull = false;
+        for (const i of range(1, a.length)) {
+            const c = sqlCompare(a[0], a[i]);
+            if (c === -2) { sawNull = true; } else if (c === 0) { return { kind: "boolean", v: x.b !== 1 }; }
+        }
+        if (sawNull) { return { kind: "null" }; }
+        return { kind: "boolean", v: x.b === 1 };
+    }
+    if (op === INSUB) {
+        const s = ctx.subs[x.a];
+        if (s.rows === 0) { return { kind: "boolean", v: x.b === 1 }; }
+        if (a[0].isNull()) { return { kind: "null" }; }
+        // A row (a, b) with a NULL field equals none and may equal any: SQL compares it field by field.
+        if (x.kids.length > 0 && x.kids[0].op === CALL && x.kids[0].s === "\u0001record") {
+            const probe = a[0].show(); const open = recordMayHoldNull(probe);
+            if (!open && s.set.has(keyOf(a[0]))) { return { kind: "boolean", v: x.b !== 1 }; }
+            let unknown = false;
+            for (const v of s.values) {
+                const t = v.show();
+                if (!open && !recordMayHoldNull(t)) { continue; }
+                const c = recordsCompare(probe, t);
+                if (c === 0) { return { kind: "boolean", v: x.b !== 1 }; }
+                if (c === -2) { unknown = true; }
+            }
+            if (unknown || s.hasNull) { return { kind: "null" }; }
+            return { kind: "boolean", v: x.b === 1 };
+        }
+        if (s.set.has(keyOf(a[0]))) { return { kind: "boolean", v: x.b !== 1 }; }
+        // A text equal to a number in the set (SQLite's affinity) is checked by comparison.
+        if (!isPlainKey(a[0])) {
+            for (const v of s.values) { if (sqlCompare(a[0], v) === 0) { return { kind: "boolean", v: x.b !== 1 }; } }
+        }
+        if (s.hasNull) { return { kind: "null" }; }
+        return { kind: "boolean", v: x.b === 1 };
+    }
+    if (op === EXISTS) { return { kind: "boolean", v: (ctx.subs[x.a].rows > 0) !== (x.b === 1) }; }
+    if (op === QUANTIFIED) {
+        const s = ctx.subs[x.a];
+        const all = x.b === 1;
+        if (s.values.length === 0) { return { kind: "boolean", v: all }; }
+        if (a[0].isNull()) { return { kind: "null" }; }
+        const cop = compareText(x.s);
+        let sawNull = false;
+        for (const v of s.values) {
+            const c = sqlCompare(a[0], v);
+            if (c === -2) { sawNull = true; continue; }
+            const hit = cmpOp(cop, c);
+            if (all && !hit) { return { kind: "boolean", v: false }; }
+            if (!all && hit) { return { kind: "boolean", v: true }; }
+        }
+        if (sawNull) { return { kind: "null" }; }
+        return { kind: "boolean", v: all };
+    }
+    if (op === LIKE || op === GLOB || op === REGEXP) {
+        if (a[0].isNull() || a[1].isNull()) { return { kind: "null" }; }
+        // A constant pattern was compiled once (bind.vok): its function tests.
+        if (op === REGEXP && x.fn >= 0) {
+            const tested = callFn(x, a, ctx, pos);
+            return { kind: "boolean", v: (truth(tested) === 1) !== ((x.b & 1) === 1) };
+        }
+        const hit = matchOne(x, textOf(a[1], ctx), a, ctx);
+        return { kind: "boolean", v: hit !== ((x.b & 1) === 1) };
+    }
+    if (op === CAST) {
+        try {
+            const v = castTo(a[0], x.s, ctx.dialect);
+            return v;
+        } catch (e) {
+            if (x.b === 1) { return { kind: "null" }; }
+            throw e;
+        }
+    }
+    if (op === DATEPART) { return datePartAs(x.s, a[0], x.a); }
+    if (op === UPPER || op === LOWER) {
+        if (a[0].isNull()) { return a[0]; }
+        const t = textOf(a[0], ctx);
+        // Text with letters beyond ASCII takes the full Unicode case mapping.
+        if (charCount(t) !== t.byteLength) { return { kind: "text", v: op === UPPER ? toUpper(t) : toLower(t) }; }
+        return { kind: "text", v: op === UPPER ? t.toUpperCase() : t.toLowerCase() };
+    }
+    if (op === ABS) {
+        const matched3 = a[0];
+        switch (matched3.kind) {
+            case "int": {
+                const v = matched3.v;
+                if (v < 0) {
+                    if (v === -I64_MAX - 1) {
+                        if (ctx.dialect.name === "postgres") {
+                            throw integerOverflow("bigint");
+                        }
+                        throw err("integer overflow");
+                    }
+                    return { kind: "int", v: -v };
+                }
+                return a[0];
+            }
+            case "float": { const v = matched3.v; if (v < 0.0) { return { kind: "float", v: -v }; } return a[0]; }
+            case "null": { return a[0]; }
+            case "text": { break; }
+            case "boolean": { break; }
+            case "vector": { break; }
+            case "blob": { break; }
+            case "temporal": { throw err("abs of a date or time"); }
+            case "decimal": {
+                const dc = matched3.d;
+                if (decNegative(dc)) { return { kind: "decimal", d: decNeg(dc)! }; }
+                return a[0];
+            }
+        }
+        const n = numeric(a[0]);
+        if (n !== undefined) {
+            const z: Vec<Value> = [n];
+            return apply(x, z, ctx, pos);
+        } else {
+            return { kind: "float", v: 0.0 };
+        }
+    }
+    if (op === SUBSTR || op === LENGTH || op === CALL) {
+        return callFn(x, a, ctx, pos);
+    }
+    if (op === VECTOR) {
+        let v: Vec<f32> = [];
+        for (const e of a) { if (e.isNull()) { return { kind: "null" }; } v.push(asFloat(e)); }
+        return { kind: "vector", v };
+    }
+    throw err(`operator ${op} has no scalar form`);
+}
+/** SUBSTR, LENGTH and library calls go through the function library: `fn` indexes ctx.fns. */
+function callFn(x: X, a: Vec<Value>, ctx: Ctx, pos: i64): Value throws DbError {
+    if (x.fn < 0 || x.fn >= ctx.fns.length) { throw err("function is not bound"); }
+    const f = ctx.fns[x.fn];
+    if (f.volatile) {
+        const cx: Cx = {
+            dialect: ctx.cx.dialect,
+            now: ctx.cx.now,
+            bits: mix64(mix64(ctx.seed ^ u64(x.fn)) ^ u64(pos)),
+            key: ctx.cx.key
+        };
+        return f.fn(a, cx);
+    }
+    return f.fn(a, ctx.cx);
+}
+function textOf(v: Value, ctx: Ctx): string {
+    switch (v.kind) {
+        case "text": { const t = v.v; return t; }
+        case "float": {
+            const f = v.v;
+            if (ctx.dialect.bareFraction) { return bareFraction(floatText(f, false)); }
+            return floatText(f, ctx.dialect.affinity);
+        }
+        case "boolean": {
+            const b = v.v;
+            if (ctx.dialect.boolWords) { if (b) { return "true"; } return "false"; }
+            if (b) { return "1"; }
+            return "0";
+        }
+        case "null": { return ""; }
+        case "int": { const i = v.v; return `${i}`; }
+        case "vector": { const e = v.v; return vectorText(e); }
+        case "decimal": { const dc = v.d; return decimalText(dc, ctx.dialect); }
+        case "blob": { return asText(v); }
+        case "temporal": { const x = v.v; const u = v.unit; return temporalText(x, u); }
+    }
+}
+function matchOne(x: X, pattern: string, a: Vec<Value>, ctx: Ctx): bool throws DbError {
+    const s = textOf(a[0], ctx);
+    if (x.op === GLOB) { return glob(s, pattern); }
+    if (x.op === REGEXP) {
+        const r = compiled(pattern, x.s, ctx.dialect.name === "postgres"); return r.test(s);
+    }
+    let escape = ""; if ((x.b & 4) === 4) { escape = "\\"; }
+    if (a.length > 2 && !a[2].isNull()) { escape = textOf(a[2], ctx); }
+    // SQLite and MySQL fold ASCII case in LIKE; ILIKE folds everywhere.
+    return like(pattern, s, escape, (x.b & 2) === 2);
+}
+/** Set membership keys: numbers by value (1 and 1.0 alike), text as itself. */
+// Equality keys can contain arbitrary BLOB bytes; a text carrier would reject valid values.
+export function keyOf(v: Value): bytes { const vs: Vec<Value> = [v]; return encodeTuple(vs); }
+function isPlainKey(v: Value): bool {
+    if (v.kind === "text") {
+        return false;
+    } else if (v.kind === "blob") {
+        return false;
+    } else if (v.kind === "temporal") {
+        return false;
+    } else {
+        return true;
+    }
+}
+
+// ---- one row --------------------------------------------------------------------------------
+
+/** The value of `x` on one row of values (the OLTP path, and correlated evaluation). */
+export function evalRow(x: X, row: Vec<Value>, ctx: Ctx): Value throws DbError {
+    expressionContext(x, ctx);
+    const op = x.op;
+    if (op === ROWCMP) {
+        for (const i of range(0, x.kids.length / 2)) {
+            const left = evalRow(x.kids[i * 2], row, ctx);
+            const right = evalRow(x.kids[i * 2 + 1], row, ctx);
+            const c = sqlCompare(left, right);
+            if (c === -2) { return { kind: "null" }; }
+            if (c !== 0) { return { kind: "boolean", v: cmpOp(x.a, c) }; }
+        }
+        return { kind: "boolean", v: cmpOp(x.a, 0) };
+    }
+    if (op === CONST) { return x.v; }
+    if (op === COL) {
+        if (x.a >= row.length) { throw err("row expression column is absent"); }
+        return row[x.a];
+    }
+    if (op === PARAM) { return param(ctx, x.a); }
+    if (op === OUTER) { return ctx.outer[x.a]; }
+    if (op === SUB) { return ctx.subs[x.a].value; }
+    if (op === AND || op === OR) {
+        const l = truth(evalRow(x.kids[0], row, ctx));
+        if (op === AND && l === 0) { return { kind: "boolean", v: false }; }
+        if (op === OR && l === 1) { return { kind: "boolean", v: true }; }
+        const r = truth(evalRow(x.kids[1], row, ctx));
+        return logic(op, l, r);
+    }
+    if (op === CASE) {
+        let at: i64 = 0;
+        let operand: Value = { kind: "null" };
+        if (x.b === 1) { operand = evalRow(x.kids[0], row, ctx); at = 1; }
+        let end = x.kids.length;
+        if (x.a === 1) { end -= 1; }
+        while (at + 1 < end) {
+            const w = evalRow(x.kids[at], row, ctx);
+            let hit = false;
+            if (x.b === 1) { hit = sqlCompare(operand, w) === 0; } else { hit = truth(w) === 1; }
+            if (hit) { return evalRow(x.kids[at + 1], row, ctx); }
+            at += 2;
+        }
+        if (x.a === 1) { return evalRow(x.kids[x.kids.length - 1], row, ctx); }
+        return { kind: "null" };
+    }
+    if (op === COALESCE) {
+        for (const k of x.kids) { const v = evalRow(k, row, ctx); if (!v.isNull()) { return v; } }
+        return { kind: "null" };
+    }
+    let a: Vec<Value> = [];
+    for (const k of x.kids) { a.push(evalRow(k, row, ctx)); }
+    return apply(x, a, ctx, ctx.pos);
+}
+function param(ctx: Ctx, i: i64): Value throws DbError {
+    if (i < 0 || i >= ctx.params.length) {
+        throw dbError({ kind: "invalid" }, "no value for parameter $" + `${i + 1}`);
+    }
+    return ctx.params[i];
+}
+function logic(op: i64, l: i64, r: i64): Value {
+    if (op === AND) {
+        if (l === 0 || r === 0) { return { kind: "boolean", v: false }; }
+        if (l < 0 || r < 0) { return { kind: "null" }; }
+        return { kind: "boolean", v: true };
+    }
+    if (l === 1 || r === 1) { return { kind: "boolean", v: true }; }
+    if (l < 0 || r < 0) { return { kind: "null" }; }
+    return { kind: "boolean", v: false };
+}
+
+/** An evaluated operand: one value for every row, a typed column, or values of mixed types. */
+export type Reg = | {
+    kind: "one";
+    v: Value;
+} | {
+    kind: "col";
+    c: Column;
+    ty: Type;
+} | {
+    kind: "vals";
+    vs: Vec<Value>;
+};
+
+export function regAt(r: Reg, i: i64): Value {
+    switch (r.kind) {
+        case "one": { const v = r.v; return v; }
+        case "col": { const c = r.c; const ty = r.ty; return c.value(i, ty); }
+        case "vals": { const vs = r.vs; return vs[i]; }
+    }
+}
+/** Values as a typed column when they share one type, else as values. */
+export function regOf(vs: Vec<Value>): Reg {
+    let kind: i64 = 0;
+    for (const v of vs) {
+        let k: i64 = 0;
+        switch (v.kind) {
+            case "null": { break; }
+            case "int": { k = 1; break; }
+            case "float": { k = 2; break; }
+            case "text": { k = 3; break; }
+            case "boolean": { k = 4; break; }
+            case "vector": { k = 5; break; }
+            case "decimal": { k = 6; break; }
+            case "blob": { k = 20; break; }
+            case "temporal": { const u = v.unit; k = 7 + u; break; }
+        }
+        if (k === 0) { continue; }
+        if (kind === 0) { kind = k; } else if (kind !== k) { return { kind: "vals", vs }; }
+    }
+    // Booleans and temporal values (k 7 + unit) are integer columns of their type.
+    if (kind === 20) {
+        let binary = builder({ kind: "blob" });
+        for (const value of vs) { binary.add(value); }
+        return { kind: "col", c: binary.finish(false), ty: { kind: "blob" } };
+    }
+    if (kind === 1 || kind === 4 || kind >= 7) {
+        let out: Vec<i64> = []; let nulls = b""; let anyNull = false;
+        for (const v of vs) { if (v.isNull()) { anyNull = true; } }
+        for (const v of vs) {
+            if (v.kind === "int") {
+                out.push(v.v);
+            } else if (v.kind === "temporal") {
+                out.push(v.v);
+            } else if (v.kind === "boolean") {
+                if (v.v) { out.push(1); } else { out.push(0); }
+            } else if (v.kind !== "blob") { out.push(0); }
+            if (anyNull) { if (v.isNull()) { nulls.push(1u); } else { nulls.push(0u); } }
+        }
+        if (kind === 4) { return { kind: "col", c: { kind: "int", values: out, nulls }, ty: { kind: "boolean" } }; }
+        if (kind >= 7) {
+            return { kind: "col", c: { kind: "int", values: out, nulls }, ty: { kind: "temporal", unit: kind - 7 } };
+        }
+        return { kind: "col", c: { kind: "int", values: out, nulls }, ty: { kind: "int" } };
+    }
+    if (kind === 2) {
+        let out: Vec<f64> = []; let nulls = b""; let anyNull = false;
+        for (const v of vs) { if (v.isNull()) { anyNull = true; } }
+        for (const v of vs) {
+            if (v.kind === "float") { out.push(v.v); } else { out.push(0.0); }
+            if (anyNull) { if (v.isNull()) { nulls.push(1u); } else { nulls.push(0u); } }
+        }
+        return { kind: "col", c: { kind: "float", values: out, nulls }, ty: { kind: "float" } };
+    }
+    if (kind === 6) {
+        // Decimals at one scale share it; otherwise each row keeps its own.
+        let scale: i64 = -2;
+        for (const v of vs) {
+            if (v.kind === "decimal") {
+                const d = v.d;
+                if (scale === -2) { scale = decScale(d); } else if (scale !== decScale(d)) { scale = -1; }
+            }
+        }
+        let b = builder({ kind: "decimal", scale });
+        for (const v of vs) { b.add(v); }
+        return { kind: "col", c: b.finish(false), ty: { kind: "decimal", scale } };
+    }
+    // Vectors of one dimension count are a vector column (a point read's row, a row of VALUES).
+    if (kind === 5) {
+        let dim: i64 = -1; let anyNull = false;
+        for (const v of vs) {
+            if (v.kind === "vector") {
+                const e = v.v;
+                if (dim < 0) { dim = e.length; } else if (dim !== e.length) { return { kind: "vals", vs }; }
+            } else if (v.kind === "null") { anyNull = true; }
+        }
+        let out: Vec<f32> = []; let nulls = b"";
+        for (const v of vs) {
+            if (v.kind === "vector") {
+                const e = v.v;
+                for (const x of e) { out.push(x); }
+            } else if (v.kind === "null") {
+                for (const i of range(0, dim)) { out.push(0.0); }
+            }
+            if (anyNull) { if (v.isNull()) { nulls.push(1u); } else { nulls.push(0u); } }
+        }
+        return { kind: "col", c: { kind: "vector", dim, values: out, nulls }, ty: { kind: "vector", dim } };
+    }
+    return { kind: "vals", vs };
+}
+
+/** Evaluates `x` on every row of the batch. */
+function broadcastable(x: X, ctx: Ctx): bool {
+    if (x.op === COL) { return false; }
+    if (x.op === CALL || x.op === SUBSTR || x.op === LENGTH) {
+        if (x.fn < 0 || x.fn >= ctx.fns.length || ctx.fns[x.fn].volatile) { return false; }
+    }
+    for (const child of x.kids) { if (!broadcastable(child, ctx)) { return false; } } return true;
+}
+/** The one column X reads, when X is pure (no volatile call) and reads one; else -1. */
+function onlyColumn(x: X, ctx: Ctx): i64 {
+    if (x.op === COL) { return x.a; }
+    if (x.op === CALL || x.op === SUBSTR || x.op === LENGTH) {
+        if (x.fn < 0 || x.fn >= ctx.fns.length || ctx.fns[x.fn].volatile) { return -2; }
+    }
+    let found: i64 = -1;
+    for (const k of x.kids) {
+        const a = onlyColumn(k, ctx);
+        if (a === -2 || (a >= 0 && found >= 0 && a !== found)) { return -2; }
+        if (a >= 0) { found = a; }
+    }
+    return found;
+}
+/** Whether X calls a function a row at a time (CALL). */
+function callsRow(x: X): bool {
+    if (x.op === CALL) { return true; }
+    for (const k of x.kids) { if (callsRow(k)) { return true; } }
+    return false;
+}
+/** Whether X reads column A only as the sole argument of a function of its date alone: DATE, WEEKDAY, YEAR and the other
+ * date parts, a cast to DATE, DATE_FORMAT with no time in its format. Two values of one day then give X one answer. */
+function dateOnly(x: X, a: i64): bool {
+    if (x.op === COL) { return x.a !== a; }
+    if (x.kids.length > 0 && x.kids[0].op === COL && x.kids[0].a === a && ofDate(x)) {
+        for (const k of range(1, x.kids.length)) { if (!dateOnly(x.kids[k], a)) { return false; } }
+        return true;
+    }
+    for (const k of x.kids) { if (!dateOnly(k, a)) { return false; } }
+    return true;
+}
+/** Whether X, over a TIMESTAMP as its first argument, depends on the date alone (dateOnly). */
+function ofDate(x: X): bool {
+    if (x.op === DATEPART) {
+        const u = unitOf(x.s);
+        return u === "year" || u === "month" || u === "day" || u === "dow" || u === "isodow" || u === "doy" || u === "quarter"
+            || u === "week" || u === "isoyear" || u === "decade" || u === "century" || u === "millennium";
+    }
+    if (x.op === CAST) { const t = x.ty; return t.kind === "temporal" && t.unit === DATE; }
+    if (x.op !== CALL) { return false; }
+    const n = x.s;
+    if (x.kids.length === 1) {
+        return n === "date" || n === "weekday" || n === "dayofweek" || n === "dayofmonth" || n === "dayofyear" || n === "year"
+            || n === "month" || n === "day" || n === "quarter" || n === "week" || n === "weekofyear" || n === "yearweek"
+            || n === "to_days" || n === "last_day" || n === "dayname" || n === "monthname";
+    }
+    if (n !== "date_format" || x.kids.length !== 2 || x.kids[1].op !== CONST) { return false; }
+    const format = x.kids[1].v;
+    if (format.kind !== "text") { return false; }
+    // MySQL's specifiers of the time of day (and %r, %T of it): a format of none prints the date alone.
+    const f = utf8(format.v);
+    for (const i of range(0, f.length - 1)) {
+        if (f[i] === 37u && "HhIiklpSsrTf".byteIndexOf(string(f.slice(i + 1, i + 2))) >= 0) { return false; }
+    }
+    return true;
+}
+/** X over a batch whose one column holds few distinct values, each many times: X of each value once, then each row takes
+ * its value's answer. Data Studio's histogram bucket of 100M rows (CASE, CAST and FLOOR of one integer column) ran six
+ * kernels on every row. Only values the batch holds are evaluated, so a value it lacks raises no error. */
+function fewValues(x: X, b: Batch, ctx: Ctx): Option<Reg> throws DbError {
+    const a = onlyColumn(x, ctx);
+    if (a < 0 || a >= b.cols.length) { return undefined; }
+    const c = b.cols[a]; const nulls = c.nullsOf();
+    let rows: Vec<u32> = new Array(b.n).fill(0u);
+    let small: Column; let m: i64 = 0;
+    switch (c.kind) {
+        case "int": {
+            const vs = c.values;
+            // A TIMESTAMP that X reads only through its date (dateOnly) gives one answer a day: its rows go by day, each day
+            // evaluated at one of its values. pnl's weekly rollup ran DATE_FORMAT, DATE_SUB and WEEKDAY on each of 2.17M rows.
+            const ty = b.types[a]; let unit: i64 = -1; if (ty.kind === "temporal") { unit = ty.unit; }
+            const daily = unit === TIMESTAMP && dateOnly(x, a);
+            let lo: i64 = 0; let hi: i64 = -1;
+            for (const i of range(0, b.n)) {
+                if (isNullAt(nulls, i)) { continue; }
+                const v = daily ? floorDiv(vs[i], DAY_US) : vs[i];
+                if (hi < lo) { lo = v; hi = v; } else if (v < lo) { lo = v; } else if (v > hi) { hi = v; }
+                // Values at both ends of i64 (a hash column) make hi - lo overflow: below 0, lo + 65536 cannot.
+                if ((lo < 0 ? hi >= lo + 65536 : hi - lo >= 65536) || (hi - lo + 1) * 4 > b.n) { return undefined; }
+            }
+            let slot: Vec<i64> = new Array(hi - lo + 1).fill(-1); let seen: Vec<i64> = [];
+            for (const i of range(0, b.n)) {
+                if (isNullAt(nulls, i)) { continue; }
+                const k = (daily ? floorDiv(vs[i], DAY_US) : vs[i]) - lo;
+                if (slot[k] < 0) { slot[k] = seen.length; seen.push(vs[i]); }
+                rows[i] = u64(slot[k]);
+            }
+            let held = b"";
+            if (nulls.length > 0) {
+                for (const i of range(0, b.n)) { if (isNullAt(nulls, i)) { rows[i] = u64(seen.length); } }
+                held = new Array(seen.length + 1).fill(0u); held[seen.length] = 1u; seen.push(0);
+            }
+            small = { kind: "int", values: seen, nulls: held }; m = seen.length;
+            break;
+        }
+        case "text": {
+            const codes = c.codes; let seen: Vec<u32> = [];
+            if ((c.dict.at.length - 1) * 4 <= b.n) {
+                let slot: Vec<i64> = new Array(c.dict.at.length).fill(-1);
+                for (const i of range(0, b.n)) {
+                    if (isNullAt(nulls, i)) { continue; }
+                    const k = i64(codes[i]);
+                    if (slot[k] < 0) { slot[k] = seen.length; seen.push(codes[i]); }
+                    rows[i] = u64(slot[k]);
+                }
+            } else {
+                // A dictionary larger than the batch (a cold part's, of all its rows): the codes the batch holds, in a
+                // table of twice the most it may hold. A function call costs more than the table, so it takes up to three
+                // fourths of the batch distinct: ClickBench Q28 ran its regex on each of 100M Referers, a third distinct a morsel.
+                let most = b.n / 4; if (callsRow(x)) { most = b.n / 4 * 3; }
+                let cap: i64 = 2; while (cap < 2 * most) { cap *= 2; }
+                const mask = u64(cap - 1);
+                let keys: Vec<i64> = new Array(cap).fill(-1);
+                let ids: Vec<i64> = new Array(cap).fill(0);
+                for (const i of range(0, b.n)) {
+                    if (isNullAt(nulls, i)) { continue; }
+                    const k = i64(codes[i]);
+                    let s = i64(u64(k).wrappingMul(11400714819323198485u) >> 32u & mask);
+                    while (keys[s] >= 0 && keys[s] !== k) { s = (s + 1) & (cap - 1); }
+                    if (keys[s] < 0) {
+                        if (seen.length >= most) { return undefined; }
+                        keys[s] = k; ids[s] = seen.length; seen.push(codes[i]);
+                    }
+                    rows[i] = u64(ids[s]);
+                }
+            }
+            let held = b"";
+            if (nulls.length > 0) {
+                for (const i of range(0, b.n)) { if (isNullAt(nulls, i)) { rows[i] = u64(seen.length); } }
+                held = new Array(seen.length + 1).fill(0u); held[seen.length] = 1u; seen.push(0u);
+            }
+            small = { kind: "text", codes: seen, dict: c.dict, sorted: false, nulls: held }; m = seen.length;
+            break;
+        }
+        default: { return undefined; }
+    }
+    let cols = b.cols; cols[a] = small;
+    const r = evalBatch(x, { cols: cols, types: b.types, n: m, base: 0, ids: [] }, ctx);
+    switch (r.kind) {
+        case "one": { return r; }
+        case "col": { return Reg.col(r.c.gather(rows), r.ty); }
+        case "vals": {
+            let vs: Vec<Value> = [];
+            for (const k of rows) { vs.push(r.vs[i64(k)]); }
+            return { kind: "vals", vs };
+        }
+    }
+}
+export function evalBatch(x: X, b: Batch, ctx: Ctx): Reg throws DbError {
+    expressionContext(x, ctx);
+    const op = x.op;
+    if (op === CONST) { return { kind: "one", v: x.v }; }
+    if (op === COL) {
+        if (x.a >= b.cols.length || x.a >= b.types.length) {
+            throw err("batch expression column is absent");
+        }
+        return { kind: "col", c: b.cols[x.a], ty: b.types[x.a] };
+    }
+    if (op === PARAM) { return { kind: "one", v: param(ctx, x.a) }; }
+    if (op === OUTER) { return { kind: "one", v: ctx.outer[x.a] }; }
+    if (op === SUB) { return { kind: "one", v: ctx.subs[x.a].value }; }
+    if (b.n === 0) { return { kind: "vals", vs: [] }; }
+    // Few values many times: once each (fewValues). Under 1,024 rows the counting costs more than it saves.
+    if (b.n >= 1024 && x.kids.length > 0) { const few = fewValues(x, b, ctx); if (few !== undefined) { return few; } }
+    if (op === ROWCMP || op === AND || op === OR || op === CASE || op === COALESCE) { return lazy(x, b, ctx); }
+    // A zero-column volatile call still varies by source position, including inside scalar trees.
+    if (broadcastable(x, ctx)) { const none: Vec<Value> = []; return { kind: "one", v: evalRow(x, none, ctx) }; }
+    let regs: Vec<Reg> = [];
+    for (const k of x.kids) { regs.push(evalBatch(k, b, ctx)); }
+    if (op === CALL && x.s === "\u0001subscript" && regs.length === 2) {
+        const array = regs[0];
+        if (array.kind === "one") {
+            // At most one 64-byte cell per source byte, plus captured text and temporary buffers.
+            const value = array.v;
+            let units: i64 = 1;
+            if (value.kind === "text") { units = value.v.byteLength; }
+            else if (value.kind === "vector") { units = value.v.length; }
+            if (ctx.stateBytes > 0 && units > ctx.stateBytes / 80) {
+                throw dbError({kind: "limit"}, "array subscripting exceeds its admitted state credit");
+            }
+            const decoded = subscript(array.v, ctx.cx);
+            let values: Vec<Value> = [];
+            for (const i of range(0, b.n)) { values.push(decoded.at(regAt(regs[1], i))); }
+            return regOf(values);
+        }
+    }
+    // Typed kernels; each returns none when it does not apply.
+    if (op >= ADD && op <= MUL) {
+        const r2 = arithKernel(op, regs[0], regs[1], b.n, x.a);
+        if (r2 !== undefined) { return r2; }
+    }
+    if (op >= ADD && op <= MUL) {
+        const r3 = decimalArith(op, regs[0], regs[1], b.n, ctx.dialect);
+        if (r3 !== undefined) { return r3; }
+    }
+    if (op === DIV || op === MOD) {
+        const r4 = divKernel(op, regs[0], regs[1], b.n, ctx.dialect, x.a);
+        if (r4 !== undefined) { return r4; }
+    }
+    if (op >= EQ && op <= GE) {
+        const r5 = compareKernel(op, regs[0], regs[1], b.n);
+        if (r5 !== undefined) { return r5; }
+    }
+    if (op === DATEPART && regs.length === 1) {
+        const r6 = datePartKernel(x, regs[0], b.n);
+        if (r6 !== undefined) { return r6; }
+    }
+    if (op === LIKE) {
+        const r7 = likeKernel(x, regs, b.n, ctx.likes);
+        if (r7 !== undefined) { return r7; }
+    }
+    if (op === IN || op === INSUB) {
+        const r8 = memberKernel(x, regs, b.n, ctx);
+        if (r8 !== undefined) { return r8; }
+    }
+    if (op === CALL && regs.length === 2 && (x.s === "date_trunc" || x.s === "datetrunc")) {
+        const r9 = truncKernel(regs, ctx);
+        if (r9 !== undefined) { return r9; }
+    }
+    if (op === CALL && regs.length === 1) {
+        const r10 = lengthKernel(x, regs[0], b.n, ctx);
+        if (r10 !== undefined) { return r10; }
+        const r11 = roundKernel(x, regs[0]);
+        if (r11 !== undefined) { return r11; }
+    }
+    if (op === SUBSTR || (op === CALL && (x.s === "substr" || x.s === "substring"))) {
+        const r12 = substrKernel(regs, b.n, ctx);
+        if (r12 !== undefined) { return r12; }
+    }
+    if (op === CONCAT) {
+        const r13 = concatKernel(regs, ctx);
+        if (r13 !== undefined) { return r13; }
+    }
+    if (
+        op === LIKE
+            || op === GLOB
+            || op === REGEXP
+            || op === IN
+            || op === UPPER
+            || op === LOWER
+            || op === DATEPART
+            || op === SUBSTR
+            || op === LENGTH
+            || op === CAST
+            || op === CONCAT
+            || (
+                op === CALL
+                    && x.fn >= 0
+                    && x.fn < ctx.fns.length
+                    && !ctx.fns[x.fn].volatile
+                    && ctx.fns[x.fn].vector < 0
+                    && regs.length > 0
+            )
+    ) {
+        const r14 = dictKernel(x, regs, b.n, ctx);
+        if (r14 !== undefined) { return r14; }
+    }
+    if (op === CALL && regs.length === 2 && x.fn >= 0 && x.fn < ctx.fns.length && ctx.fns[x.fn].vector >= 0) {
+        const r15 = vectorKernel(ctx.fns[x.fn].vector, regs[0], regs[1], b.n);
+        if (r15 !== undefined) { return r15; }
+    }
+    if (op === CALL && x.s === "ols_predict" && regs.length >= 2) {
+        const matched = regs[0];
+        switch (matched.kind) {
+            case "one": { return predictBatch(regs, b, ctx); }
+            case "col": {
+                const c = matched.c;
+                if (c.kind === "text") { return predictBatch(regs, b, ctx); } break;
+            }
+            case "vals": { break; }
+        }
+    }
+    if (op === ISNULL) { return isNullKernel(regs[0], b.n, x.b === 1); }
+    if (op === CAST) {
+        const r16 = castKernel(x, regs[0], ctx);
+        if (r16 !== undefined) { return r16; }
+    }
+    // Every row through the scalar meaning.
+    let out: Vec<Value> = [];
+    let a: Vec<Value> = [];
+    for (const k of regs) { a.push({ kind: "null" }); }
+    for (const i of range(0, b.n)) {
+        for (const k of range(0, regs.length)) { a[k] = regAt(regs[k], i); }
+        out.push(apply(x, a, ctx, b.posOf(i)));
+    }
+    return regOf(out);
+}
+
+/** Models are decoded once per distinct dictionary entry in this batch, after a complete row. */
+function predictBatch(regs: Vec<Reg>, b: Batch, ctx: Ctx): Reg throws DbError {
+    let codes: Vec<u32> = []; let slots: i64 = 1;
+    const matched = regs[0];
+    switch (matched.kind) {
+        case "col": {
+            const c = matched.c;
+            const value = compactText(c);
+            if (value.kind === "text") {
+                const cc = value.codes;
+                const dict = value.dict;
+                codes = cc;
+                slots = dict.size();
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    let evaluate: Vec<Option<Scalar>> = [];
+    for (const i of range(0, slots)) { evaluate.push(undefined); }
+    let out: Vec<Value> = [];
+    let a: Vec<Value> = [];
+    for (const r of regs) { a.push({ kind: "null" }); }
+    for (const i of range(0, b.n)) {
+        let missing = false;
+        for (const k of range(0, regs.length)) { a[k] = regAt(regs[k], i); if (a[k].isNull()) { missing = true; } }
+        if (missing) { out.push({ kind: "null" }); continue; }
+        let key: i64 = 0; if (codes.length > 0) { key = i64(codes[i]); }
+        const f2 = evaluate[key];
+        if (f2 !== undefined) { out.push(f2.fn(a, ctx.cx)); } else {
+            const f = olsPredictor(a[0], ctx.cx, a.length);
+            evaluate[key] = f; out.push(f.fn(a, ctx.cx));
+        }
+    }
+    return regOf(out);
+}
+
+/** `x` with each part that reads no row (a parameter, a cast of a constant, date and interval arithmetic, + - * of
+ * constants, a call that is not volatile of them, as DATE_SUB(NOW(), INTERVAL 2 MINUTE), an uncorrelated subquery's
+ * value once it ran) evaluated once, as evalBatch would on each batch: a scan's zones then prune by it. A part that fails
+ * stays, so the statement fails as it did. */
+export function folded(x: X, ctx: Ctx): X {
+    if (x.op === SUB && x.a < ctx.subs.length) { let c = constX(ctx.subs[x.a].value); c.ty = x.ty; return c; }
+    if (x.op !== CONST && fixed(x, ctx)) {
+        try { const v = evalRow(x, [], ctx); let c = constX(v); c.ty = x.ty; return c; } catch { return x; }
+    }
+    let o = x; for (const i of range(0, x.kids.length)) { o.kids[i] = folded(x.kids[i], ctx); }
+    return memberOf(o);
+}
+/** `x = ANY (array)` and `x <> ALL (array)` of a constant array (a bound parameter folded) as `x IN (...)` and `x NOT IN
+ * (...)`: the same answer, NULLs included, and IN's set lookup, zone tests and kernels. On fnQuantified a loader's
+ * `session_id = ANY($1)` of 5,000 ids compared each of 2.3M rows with each id: 212 s. */
+function memberOf(x: X): X {
+    if (x.op !== CALL || x.s !== "\u0001quantified" || x.kids.length < 4) { return x; }
+    const arr = x.kids[1]; const op = x.kids[2]; const quantifier = x.kids[3];
+    if (arr.op !== CONST || arr.v.isNull() || op.op !== CONST || quantifier.op !== CONST) { return x; }
+    const all = quantifier.v.show() === "all"; const cmp = op.v.show();
+    if (!(cmp === "=" && !all) && !((cmp === "<>" || cmp === "!=") && all)) { return x; }
+    const elements = arrayElements(arr.v);
+    if (elements.length === 0) { return x; }
+    let kids = [x.kids[0]];
+    for (const e of elements) { let c = constX(e); c.ty = x.kids[0].ty; kids.push(c); }
+    let member = node(IN, kids); member.b = all ? 1 : 0; member.ty = x.ty;
+    return member;
+}
+export function foldedAll(xs: Vec<X>, ctx: Ctx): Vec<X> {
+    let out: Vec<X> = [];
+    for (const x of xs) { out.push(folded(x, ctx)); }
+    return out;
+}
+function fixed(x: X, ctx: Ctx): bool {
+    if (x.op === CALL) { if (x.fn < 0 || x.fn >= ctx.fns.length || ctx.fns[x.fn].volatile) { return false; } }
+    else if (
+        x.op !== CONST
+            && x.op !== PARAM
+            && x.op !== CAST
+            && x.op !== NEG
+            && x.op !== ADD
+            && x.op !== SUBTRACT
+            && x.op !== MUL
+    ) {
+        return false;
+    }
+    for (const k of x.kids) { if (!fixed(k, ctx)) { return false; } }
+    return true;
+}
+/** Whether evaluating `x` on rows that would not reach it changes nothing: it cannot fail and
+ * reads only the row (comparisons, IS NULL and logic over columns and constants), so AND and OR
+ * may evaluate it on every row and combine by the truth kernel. */
+export function harmless(x: X): bool {
+    const op = x.op;
+    if (op === COL || op === CONST || op === PARAM || op === OUTER || op === SUB) { return true; }
+    if (!((op >= EQ && op <= GE) || op === ISNULL || op === NOT || op === AND || op === OR)) { return false; }
+    for (const k of x.kids) { if (!harmless(k)) { return false; } }
+    return true;
+}
+/** A register as a truth column, when it is an integer or boolean column. */
+function truthOf(r: Reg): Option<Truth> {
+    switch (r.kind) {
+        case "col": {
+            const c = r.c;
+            if (c.kind === "int") {
+                const v = c.values;
+                const nulls = c.nulls;
+                return { v: v, nulls: nulls };
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** One branch of a CASE as typed values: `kind` 0 integer, 1 double, 2 NUMERIC of `scale`; `one` when it is a constant (its
+ * single value at 0). */
+type Side = { kind: i64; scale: i64; ints: Vec<i64>; floats: Vec<f64>; nulls: bytes; one: bool; };
+function sideOf(r: Reg): Option<Side> {
+    switch (r.kind) {
+        case "col": {
+            const c = r.c; const ty = r.ty;
+            if (c.kind === "int") {
+                const v = c.values; const nn = c.nulls;
+                if (ty.name() === "INT") {
+                    return Option.some({ kind: 0, scale: 0, ints: v, floats: [], nulls: nn, one: false });
+                }
+            } else if (c.kind === "float") {
+                const v = c.values; const nn = c.nulls;
+                return Option.some({ kind: 1, scale: 0, ints: [], floats: v, nulls: nn, one: false });
+            } else if (c.kind === "decimal") {
+                const v = c.values; const hs = c.highs; const sc = c.scale; const nn = c.nulls;
+                if (hs.length === 0 && sc >= 0) {
+                    return Option.some({ kind: 2, scale: sc, ints: v, floats: [], nulls: nn, one: false });
+                }
+            } break;
+        }
+        case "one": {
+            const v = r.v;
+            switch (v.kind) {
+                case "int": {
+                    const k = v.v;
+                    return Option.some({ kind: 0, scale: 0, ints: [k], floats: [], nulls: b"", one: true });
+                }
+                case "float": {
+                    const f = v.v;
+                    return Option.some({ kind: 1, scale: 0, ints: [], floats: [f], nulls: b"", one: true });
+                }
+                case "decimal": {
+                    const d = v.d;
+                    if (narrow(d) && decScale(d) >= 0 && decScale(d) <= 18) {
+                        return Option.some(
+                            { kind: 2, scale: decScale(d), ints: [decCoef(d)], floats: [], nulls: b"", one: true }
+                        );
+                    } break;
+                }
+                case "null": { break; }
+                case "text": { break; }
+                case "boolean": { break; }
+                case "vector": { break; }
+                case "blob": { break; }
+                case "temporal": { break; }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+/** A text side of CASE: a text column, its dictionary only its rows' strings (compactText), or a text constant. */
+type TextSide = { codes: Vec<u32>; dict: Texts; nulls: bytes; one: bool; };
+function textSideOf(r: Reg): Option<TextSide> {
+    switch (r.kind) {
+        case "col": {
+            const c = r.c; const ty = r.ty;
+            if (ty.name() !== "TEXT") { return undefined; }
+            const value = compactText(c);
+            if (value.kind === "text") {
+                return { codes: value.codes, dict: value.dict, nulls: value.nulls, one: false };
+            } break;
+        }
+        case "one": {
+            const v = r.v;
+            if (v.kind === "text") {
+                const s = v.v;
+                if (!s.startsWith("\u0003")) {
+                    return { codes: [0u], dict: textsOf([s]), nulls: b"", one: true };
+                }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+/** The CASE rows `hit` take THEN's text (`t`) and the others ELSE's (`e`), as one text column when each is a text column or
+ * constant and not both columns: the column's dictionary, with the constant's string added when it lacks it. A row read
+ * as a value made its string (ClickBench Q40's CASE ... THEN Referer ELSE '' END). */
+function caseText(isHit: Vec<bool>, hits: i64, t: Reg, e: Reg, n: i64): Option<Reg> {
+    if (hits === n || hits === 0) {
+        const s2 = textSideOf(hits === n ? t : e);
+        if (s2 !== undefined) {
+            return Reg.col(
+                {
+                    kind: "text",
+                    codes: s2.one ? new Array(n).fill(0u) : s2.codes,
+                    dict: s2.dict,
+                    sorted: false,
+                    nulls: s2.nulls
+                },
+                { kind: "text" }
+            );
+        } else { return undefined; }
+    }
+    const a2 = textSideOf(t);
+    if (a2 !== undefined) {
+        const c2 = textSideOf(e);
+        if (c2 !== undefined) {
+            if (!a2.one && !c2.one) { return undefined; }
+            // The column side (ELSE when both are constants) keeps its codes; the other side's string takes its
+            // code there, or one past its end.
+            const thenBase = !a2.one; const base = thenBase ? a2 : c2; const other = thenBase ? c2 : a2;
+            let dict = base.dict; let code: i64 = -1;
+            for (const k of range(0, dict.size())) {
+                if (dict.compare(k, other.dict, 0) === 0) { code = k; break; }
+            }
+            if (code < 0) {
+                code = dict.size();
+                let refs: Vec<i64> = new Array(code + 1).fill(0);
+                for (const k of range(0, code)) { refs[k] = k; }
+                refs[code] = 1 << 32;
+                dict = textsOfRefs([base.dict, other.dict], refs);
+            }
+            let codes: Vec<u32> = new Array(n).fill(0u); let nulls: bytes = b""; let j: i64 = 0; let m: i64 = 0;
+            for (const i of range(0, n)) {
+                let at = m; if (isHit[i]) { at = j; j += 1; } else { m += 1; }
+                if (isHit[i] !== thenBase) { codes[i] = u64(code); continue; }
+                if (base.one) { continue; }
+                if (base.nulls.length > 0 && base.nulls[at] === 1u) {
+                    if (nulls.length === 0) { nulls = new Array(n).fill(0u); }
+                    nulls[i] = 1u;
+                    continue;
+                }
+                codes[i] = base.codes[at];
+            }
+            return Reg.col({ kind: "text", codes, dict, sorted: false, nulls }, { kind: "text" });
+        }
+    }
+    return undefined;
+}
+/** The CASE rows `hit` take THEN's values (`t`, one for each) and the others ELSE's (`e`), as one typed column when both are
+ * integers, doubles or NUMERICs of the type their sum has (an integer beside a NUMERIC takes its scale); else none. */
+function caseJoin(isHit: Vec<bool>, hits: i64, t: Reg, e: Reg, n: i64): Option<Reg> {
+    let a: Side = { kind: 0, scale: 0, ints: [], floats: [], nulls: b"", one: false };
+    let c: Side = a;
+    let haveA = false;
+    let haveC = false;
+    if (hits > 0) {
+        const s2 = sideOf(t);
+        if (s2 !== undefined) { a = s2; haveA = true; } else { return undefined; }
+    }
+    if (hits < n) {
+        const s3 = sideOf(e);
+        if (s3 !== undefined) { c = s3; haveC = true; } else { return undefined; }
+    }
+    if (!haveA) { a = c; } if (!haveC) { c = a; }
+    // A double beside an integer or NUMERIC stays two native kinds, as the row-wise CASE gives them: a typed column would
+    // retag the other branch's cells (MODE over CASE ... THEN -2.0 ELSE x gave 2.0 for 2).
+    if ((a.kind === 1) !== (c.kind === 1)) { return undefined; }
+    let kind = a.kind; if (c.kind > kind) { kind = c.kind; }
+    if (kind === 1) {
+        let out: Vec<f64> = new Array(n).fill(0.0); let nulls: bytes = b""; let j: i64 = 0; let m: i64 = 0;
+        for (const i of range(0, n)) {
+            let side = c; let at = m; if (isHit[i]) { side = a; at = j; j += 1; } else { m += 1; }
+            if (side.one) { at = 0; }
+            if (side.nulls.length > 0 && side.nulls[at] === 1u) {
+                if (nulls.length === 0) { nulls = new Array(n).fill(0u); }
+                nulls[i] = 1u;
+                continue;
+            }
+            out[i] = side.floats[at];
+        }
+        return Reg.col({ kind: "float", values: out, nulls }, { kind: "float" });
+    }
+    let scale = a.scale; if (c.scale > scale) { scale = c.scale; }
+    if (kind === 0) { scale = 0; }
+    let out: Vec<i64> = new Array(n).fill(0); let nulls: bytes = b""; let j: i64 = 0; let m: i64 = 0;
+    const pa = pow10(scale - a.scale); const pc = pow10(scale - c.scale);
+    for (const i of range(0, n)) {
+        let side = c; let at = m; let p = pc; if (isHit[i]) { side = a; at = j; p = pa; j += 1; } else { m += 1; }
+        if (side.one) { at = 0; }
+        if (side.nulls.length > 0 && side.nulls[at] === 1u) {
+            if (nulls.length === 0) { nulls = new Array(n).fill(0u); }
+            nulls[i] = 1u;
+            continue;
+        }
+        const v = side.ints[at];
+        if (p !== 1) {
+            if (v > I64_MAX / p || v < -I64_MAX / p) { return undefined; }
+            out[i] = v * p;
+        } else {
+            out[i] = v;
+        }
+    }
+    if (kind === 0) { return Reg.col({ kind: "int", values: out, nulls }, { kind: "int" }); }
+    return Reg.col({ kind: "decimal", values: out, highs: [], scale, scales: b"", nulls }, { kind: "decimal", scale });
+}
+/** CASE WHEN c THEN a ELSE b END: c over the batch, a over the rows c is true for, b over the others (as the generic CASE
+ * evaluates them), joined as one typed column. A NULL c takes ELSE. None for other shapes (an operand, several WHENs, no ELSE). */
+function caseKernel(x: X, b: Batch, ctx: Ctx): Option<Reg> throws DbError {
+    const n = b.n;
+    if (x.b === 1 || x.a !== 1 || x.kids.length !== 3 || n === 0) { return undefined; }
+    const w = evalBatch(x.kids[0], b, ctx);
+    const tv = truthOf(w);
+    if (tv === undefined) { return undefined; } else {
+        let isHit: Vec<bool> = new Array(n).fill(false); let hit: Vec<u32> = []; let miss: Vec<u32> = [];
+        const hasNulls = tv.nulls.length > 0;
+        for (const i of range(0, n)) {
+            if (tv.v[i] === 1 && !(hasNulls && tv.nulls[i] === 1u)) {
+                isHit[i] = true;
+                hit.push(u64(i));
+            } else {
+                miss.push(u64(i));
+            }
+        }
+        let t: Reg = { kind: "one", v: { kind: "null" } }; let e: Reg = { kind: "one", v: { kind: "null" } };
+        if (hit.length === n) { t = evalBatch(x.kids[1], b, ctx); }
+        else if (hit.length > 0) { t = evalBatch(x.kids[1], gatherBatch(b, hit), ctx); }
+        if (miss.length === n) { e = evalBatch(x.kids[2], b, ctx); }
+        else if (miss.length > 0) { e = evalBatch(x.kids[2], gatherBatch(b, miss), ctx); }
+        const r = caseJoin(isHit, hit.length, t, e, n);
+        if (r !== undefined) { return r; }
+        const joined = caseText(isHit, hit.length, t, e, n);
+        if (joined !== undefined) { return joined; }
+        // Not typed: the values of the two branches, as the generic CASE would collect them.
+        let out: Vec<Value> = []; let j: i64 = 0; let m: i64 = 0;
+        for (const i of range(0, n)) {
+            if (isHit[i]) { out.push(regAt(t, j)); j += 1; } else { out.push(regAt(e, m)); m += 1; }
+        }
+        return regOf(out);
+    }
+}
+/** Row comparison/AND/OR/CASE/COALESCE: each branch runs on the rows still undecided. */
+function lazy(x: X, b: Batch, ctx: Ctx): Reg throws DbError {
+    const n = b.n;
+    if (x.op === CASE) {
+        const typed = caseKernel(x, b, ctx);
+        const r2 = typed;
+        if (r2 !== undefined) { return r2; }
+    }
+    if ((x.op === AND || x.op === OR) && harmless(x.kids[1])) {
+        const l = evalBatch(x.kids[0], b, ctx);
+        const r = evalBatch(x.kids[1], b, ctx);
+        const lt2 = truthOf(l);
+        if (lt2 !== undefined) {
+            const rt = truthOf(r);
+            if (rt !== undefined) {
+                const t = logic3(x.op === AND, lt2.v, lt2.nulls, rt.v, rt.nulls, n);
+                return boolColumn(t.v, t.nulls);
+            }
+        }
+        let both: Vec<Value> = [];
+        for (const i of range(0, n)) { both.push(logic(x.op, truth(regAt(l, i)), truth(regAt(r, i)))); }
+        return regOf(both);
+    }
+    let out: Vec<Value> = [];
+    for (const i of range(0, n)) { out.push({ kind: "null" }); }
+    if (x.op === ROWCMP) {
+        let open: Vec<u32> = []; for (const i of range(0, n)) { open.push(u64(i)); }
+        for (const component of range(0, x.kids.length / 2)) {
+            if (open.length === 0) { break; }
+            const sub = gatherBatch(b, open);
+            const left = evalBatch(x.kids[component * 2], sub, ctx);
+            const right = evalBatch(x.kids[component * 2 + 1], sub, ctx);
+            let still: Vec<u32> = [];
+            for (const i of range(0, open.length)) {
+                const comparison = sqlCompare(regAt(left, i), regAt(right, i));
+                if (comparison === 0) { still.push(open[i]); }
+                else if (comparison !== -2) { out[i64(open[i])] = { kind: "boolean", v: cmpOp(x.a, comparison) }; }
+            }
+            open = still;
+        }
+        for (const row of open) { out[i64(row)] = { kind: "boolean", v: cmpOp(x.a, 0) }; }
+        return regOf(out);
+    }
+    if (x.op === AND || x.op === OR) {
+        const left = evalBatch(x.kids[0], b, ctx);
+        let open: Vec<u32> = [];
+        let lt: Vec<i64> = [];
+        for (const i of range(0, n)) {
+            const t = truth(regAt(left, i));
+            lt.push(t);
+            if ((x.op === AND && t !== 0) || (x.op === OR && t !== 1)) { open.push(u64(i)); }
+        }
+        for (const i of range(0, n)) {
+            if (x.op === AND && lt[i] === 0) {
+                out[i] = { kind: "boolean", v: false };
+            } else if (x.op === OR && lt[i] === 1) {
+                out[i] = { kind: "boolean", v: true };
+            }
+        }
+        if (open.length > 0) {
+            const sub = gatherBatch(b, open);
+            const right = evalBatch(x.kids[1], sub, ctx);
+            for (const j of range(0, open.length)) {
+                const i = i64(open[j]);
+                out[i] = logic(x.op, lt[i], truth(regAt(right, j)));
+            }
+        }
+        return regOf(out);
+    }
+    if (x.op === COALESCE) {
+        let open: Vec<u32> = [];
+        for (const i of range(0, n)) { open.push(u64(i)); }
+        for (const k of x.kids) {
+            if (open.length === 0) { break; }
+            let sub = b;
+            if (open.length < n) { sub = gatherBatch(b, open); }
+            const r = evalBatch(k, sub, ctx);
+            let still: Vec<u32> = [];
+            for (const j of range(0, open.length)) {
+                const v = regAt(r, j);
+                if (v.isNull()) { still.push(open[j]); } else { out[i64(open[j])] = v; }
+            }
+            open = still;
+        }
+        return regOf(out);
+    }
+    // CASE
+    let at: i64 = 0;
+    let operand: Reg = { kind: "one", v: { kind: "null" } };
+    if (x.b === 1) { operand = evalBatch(x.kids[0], b, ctx); at = 1; }
+    let end = x.kids.length;
+    if (x.a === 1) { end -= 1; }
+    let open: Vec<u32> = [];
+    for (const i of range(0, n)) { open.push(u64(i)); }
+    while (at + 1 < end && open.length > 0) {
+        const sub = gatherBatch(b, open);
+        const w = evalBatch(x.kids[at], sub, ctx);
+        let hit: Vec<u32> = []; let miss: Vec<u32> = []; let hitLocal: Vec<u32> = [];
+        for (const j of range(0, open.length)) {
+            const i = i64(open[j]);
+            let ok = false;
+            if (x.b === 1) {
+                ok = sqlCompare(regAt(operand, i), regAt(w, j)) === 0;
+            } else {
+                ok = truth(regAt(w, j)) === 1;
+            }
+            if (ok) { hit.push(open[j]); hitLocal.push(u64(j)); } else { miss.push(open[j]); }
+        }
+        if (hit.length > 0) {
+            const hb = gatherBatch(sub, hitLocal);
+            const t = evalBatch(x.kids[at + 1], hb, ctx);
+            for (const j of range(0, hit.length)) { out[i64(hit[j])] = regAt(t, j); }
+        }
+        open = miss;
+        at += 2;
+    }
+    if (x.a === 1 && open.length > 0) {
+        const sub = gatherBatch(b, open);
+        const e = evalBatch(x.kids[x.kids.length - 1], sub, ctx);
+        for (const j of range(0, open.length)) { out[i64(open[j])] = regAt(e, j); }
+    }
+    return regOf(out);
+}
+
+export function gatherBatch(b: Batch, rows: Vec<u32>): Batch {
+    let cols: Vec<Column> = [];
+    // A column the scan was told nobody reads (exec.vok readCols) has no rows to gather and stays empty.
+    for (const c of b.cols) { if (c.count() === 0 && b.n > 0) { cols.push(c); } else { cols.push(c.gather(rows)); } }
+    const base = b.base; const from = b.ids; let ids: Vec<i64> = [];
+    if (from.length === 0) { ids = rows.map((r) => base + i64(r)); } else { ids = rows.map((r) => from[i64(r)]); }
+    return { cols: cols, types: b.types, n: rows.length, base: 0, ids: ids };
+}
+
+// ---- typed kernels --------------------------------------------------------------------------
+
+/** Integer values V (NULL where NULLS marks) as text, castTo's digits of each value: rows of one value share a dictionary entry. */
+function intTexts(v: Vec<i64>, nulls: bytes): Column {
+    const hasNulls = nulls.length > 0;
+    let codes: Vec<u32> = new Array(v.length).fill(0u); let dict: Vec<string> = []; let seen = new Map<i64, u32>();
+    for (const i of range(0, v.length)) {
+        if (hasNulls && nulls[i] !== 0u) { continue; }
+        const at = seen.get(v[i]);
+        if (at !== undefined) { codes[i] = at; continue; }
+        const code = u64(dict.length); seen.set(v[i], code); dict.push(`${v[i]}`); codes[i] = code;
+    }
+    return { kind: "text", codes, dict: textsOf(dict), sorted: false, nulls };
+}
+/** Whether each value of the integer column c fits `width` bytes; false for any other column. */
+function intsFit(c: Column, width: i64): bool {
+    if (c.kind === "int") {
+        const v = c.values; const nn = c.nulls;
+        for (const i of range(0, v.length)) {
+            if (!fitsInt(v[i], width) && !(nn.length > 0 && nn[i] === 1u)) { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+/** A cast that keeps every value of its input's type as it is (castTo): the input column itself.
+ * An inlined function casts its arguments and result to their declared types (proc.vok); this
+ * keeps those casts from sending each row through the scalar path (80x slower on 1M rows). An integer
+ * column also goes to unbounded text (its decimal digits, an entry each distinct value) and to a
+ * float wider than float4: castTo tested the type's name against each type it knows for every value. */
+function castKernel(x: X, r: Reg, ctx: Ctx): Option<Reg> {
+    const kind = logical(x.s, ctx.dialect);
+    const t = x.s.toUpperCase();
+    const unbounded = t === "TEXT" || t === "VARCHAR" || t === "CHARACTER VARYING";
+    switch (r.kind) {
+        case "col": {
+            const c = r.c; const ty = r.ty;
+            switch (ty.kind) {
+                // A narrowing cast (bind.vok sets x.a) keeps the column when each value fits; else the scalar path fails.
+                // An oid checks its range and wraps on the scalar path.
+                case "int": {
+                    if (kind === "int" && t !== "OID" && (x.a === 0 || intsFit(c, x.a))) { return r; }
+                    if (c.kind === "int" && kind === "text" && unbounded) {
+                        return Reg.col(intTexts(c.values, c.nulls), { kind: "text" });
+                    }
+                    if (
+                        c.kind === "int" && kind === "float" && t !== "REAL" && t !== "FLOAT4" && t !== "BINARY_FLOAT"
+                    ) {
+                        let out: Vec<f64> = new Array(c.values.length).fill(0.0);
+                        for (const i of range(0, out.length)) { out[i] = f64(c.values[i]); }
+                        return Reg.col({ kind: "float", values: out, nulls: c.nulls }, { kind: "float" });
+                    } break;
+                }
+                case "float": {
+                    if (kind === "float") { return r; }
+                    // Each value as the scalar cast gives it (floatInteger); a value it refuses leaves the column to the scalar
+                    // path, which fails. Data Studio's histogram buckets (CAST(FLOOR(...) AS BIGINT)) cast each of 100M rows.
+                    if (kind === "int" && t !== "OID" && c.kind === "float") {
+                        const vs = c.values; const nulls = c.nulls;
+                        let out: Vec<i64> = new Array(vs.length).fill(0);
+                        for (const i of range(0, vs.length)) {
+                            if (isNullAt(nulls, i)) { continue; }
+                            const v2 = floatInteger(vs[i], ctx.dialect);
+                            if (v2 !== undefined) {
+                                if (x.a !== 0 && !fitsInt(v2, x.a)) { return undefined; }
+                                out[i] = v2;
+                            } else { return undefined; }
+                        }
+                        return Reg.col({ kind: "int", values: out, nulls }, { kind: "int" });
+                    } break;
+                }
+                // Only unbounded text: CHAR(n) and VARCHAR(n) cut.
+                case "text": { if (kind === "text" && unbounded) { return r; } break; }
+                // A boolean column holds 0 and 1, which castTo gives for each of its values to each integer type.
+                case "boolean": {
+                    if (kind === "boolean") { return r; }
+                    if (kind === "int") { return Reg.col(c, { kind: "int" }); } break;
+                }
+                // A cast to its own unit keeps the column; a TIMESTAMP to a DATE (date(ts), ts::date) is each value's day, as
+                // the scalar cast gives it (convertUnit). On the scalar path it took a quarter of a daily count's CPU.
+                case "temporal": {
+                    const unit = temporalUnit(t, ctx.dialect.affinity, ctx.dialect.dateIsTimestamp); const from = ty.unit;
+                    if (unit === from && t.byteIndexOf("(") < 0) { return r; }
+                    if (c.kind === "int" && unit === DATE && from === TIMESTAMP) {
+                        const vs = c.values; let out: Vec<i64> = new Array(vs.length).fill(0);
+                        for (const i of range(0, vs.length)) {
+                            const v = vs[i];
+                            if (v >= TS_INFINITY) { out[i] = DATE_INFINITY; }
+                            else if (v <= 0 - TS_INFINITY) { out[i] = 0 - DATE_INFINITY; }
+                            else { out[i] = floorDiv(v, DAY_US); }
+                        }
+                        return Reg.col({ kind: "int", values: out, nulls: c.nulls }, { kind: "temporal", unit: DATE });
+                    } break;
+                }
+                case "vector": { break; } case "decimal": { break; } case "blob": { break; }
+            } break;
+        }
+        case "one": { break; }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+
+type Ints = { v: Vec<i64>; nulls: bytes; scalar: bool; s: i64; ok: bool; };
+/** `float`: the operand is a float (not an integer or a decimal constant read as one), which the
+ * float kernels need on one side: an integer and a decimal stay exact on the scalar path. */
+type Floats = { v: Vec<f64>; nulls: bytes; scalar: bool; s: f64; ok: bool; float: bool; };
+function intsOf(r: Reg): Ints {
+    switch (r.kind) {
+        case "one": {
+            const v = r.v;
+            if (v.kind === "int") { return { v: [], nulls: b"", scalar: true, s: v.v, ok: true }; } break;
+        }
+        case "col": {
+            const c = r.c; const ty = r.ty;
+            if (ty.kind === "int") {
+                if (c.kind === "int") {
+                    const v = c.values;
+                    const nulls = c.nulls;
+                    return { v: v, nulls: nulls, scalar: false, s: 0, ok: true };
+                }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return { v: [], nulls: b"", scalar: false, s: 0, ok: false };
+}
+function floatsOf(r: Reg): Floats {
+    switch (r.kind) {
+        case "one": {
+            const v = r.v;
+            switch (v.kind) {
+                case "float": {
+                    const f = v.v;
+                    return { v: [], nulls: b"", scalar: true, s: f, ok: true, float: true };
+                }
+                case "int": {
+                    const i = v.v;
+                    return { v: [], nulls: b"", scalar: true, s: f64(i), ok: true, float: false };
+                }
+                // A decimal against a float is compared and computed as a float, as PostgreSQL casts numeric to float8.
+                case "decimal": {
+                    const dc = v.d;
+                    return { v: [], nulls: b"", scalar: true, s: decFloat(dc), ok: true, float: false };
+                }
+                case "null": { break; }
+                case "text": { break; }
+                case "boolean": { break; }
+                case "vector": { break; }
+                case "blob": { break; }
+                case "temporal": { break; }
+            } break;
+        }
+        case "col": {
+            const c = r.c; const ty = r.ty;
+            if (c.kind === "float") {
+                const v = c.values; const nulls = c.nulls;
+                return { v: v, nulls: nulls, scalar: false, s: 0.0, ok: true, float: true };
+            } else if (c.kind === "int") {
+                const v = c.values; const nulls = c.nulls;
+                if (ty.kind === "int") {
+                    return {
+                        v: intsAsFloats(v, v.length),
+                        nulls: nulls,
+                        scalar: false,
+                        s: 0.0,
+                        ok: true,
+                        float: false
+                    };
+                }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return { v: [], nulls: b"", scalar: false, s: 0.0, ok: false, float: false };
+}
+function isNullAt(nulls: bytes, i: i64): bool { return nulls.length > 0 && nulls[i] === 1u; }
+
+function arithKernel(op: i64, l: Reg, r: Reg, n: i64, width: i64): Option<Reg> {
+    let k: i64 = 2; if (op === ADD) { k = 0; } else if (op === SUBTRACT) { k = 1; }
+    const li = intsOf(l); const ri = intsOf(r);
+    if (li.ok && ri.ok && !(li.scalar && ri.scalar)) {
+        const nulls = orNulls(li.nulls, ri.nulls, n);
+        // Overflow leaves the integer kernel for the scalar path, which answers as the dialect does.
+        const out = arithInts(k, li.v, li.scalar, li.s, ri.v, ri.scalar, ri.s, nulls, n, width);
+        if (out !== undefined) {
+            return Reg.col({ kind: "int", values: out, nulls }, { kind: "int" });
+        } else {
+            return undefined;
+        }
+    }
+    const lf = floatsOf(l); const rf = floatsOf(r);
+    if (lf.ok && rf.ok && (lf.float || rf.float) && !(lf.scalar && rf.scalar)) {
+        const nulls = orNulls(lf.nulls, rf.nulls, n);
+        return Reg.col(
+            { kind: "float", values: arithFloats(k, lf.v, lf.scalar, lf.s, rf.v, rf.scalar, rf.s, n), nulls },
+            { kind: "float" }
+        );
+    }
+    return undefined;
+}
+/** An operand of decimal arithmetic: coefficients at one scale (an integer is scale 0). */
+type Decs = { v: Vec<i64>; nulls: bytes; scalar: bool; s: i64; scale: i64; ok: bool; decimal: bool; };
+function decsOf(r: Reg): Decs {
+    switch (r.kind) {
+        case "one": {
+            const v = r.v;
+            switch (v.kind) {
+                case "int": {
+                    const i = v.v;
+                    return { v: [], nulls: b"", scalar: true, s: i, scale: 0, ok: true, decimal: false };
+                }
+                case "decimal": {
+                    const dc = v.d;
+                    if (narrow(dc)) {
+                        return {
+                            v: [],
+                            nulls: b"",
+                            scalar: true,
+                            s: decCoef(dc),
+                            scale: decScale(dc),
+                            ok: true,
+                            decimal: true
+                        };
+                    } break;
+                }
+                case "null": { break; }
+                case "float": { break; }
+                case "text": { break; }
+                case "boolean": { break; }
+                case "vector": { break; }
+                case "blob": { break; }
+                case "temporal": { break; }
+            } break;
+        }
+        case "col": {
+            const c = r.c; const ty = r.ty;
+            if (c.kind === "decimal") {
+                const v = c.values; const highs = c.highs; const scale = c.scale; const nulls = c.nulls;
+                if (scale >= 0 && highs.length === 0) {
+                    return { v: v, nulls: nulls, scalar: false, s: 0, scale: scale, ok: true, decimal: true };
+                }
+            } else if (c.kind === "int") {
+                const v = c.values; const nulls = c.nulls;
+                if (ty.kind === "int") {
+                    return { v: v, nulls: nulls, scalar: false, s: 0, scale: 0, ok: true, decimal: false };
+                }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return { v: [], nulls: b"", scalar: false, s: 0, scale: 0, ok: false, decimal: false };
+}
+/** `d` at `scale` digits (scale >= d.scale), or none past 64 bits. */
+function decsAt(d: Decs, scale: i64, n: i64): Option<Decs> {
+    if (scale === d.scale) { return d; }
+    if (scale - d.scale > 18) { return undefined; }
+    const p = pow10(scale - d.scale);
+    let out = d;
+    out.scale = scale;
+    if (d.scalar) {
+        if (d.s > I64_MAX / p || d.s < -I64_MAX / p) { return undefined; }
+        out.s = d.s * p;
+        return out;
+    }
+    const v2 = arithInts(2, d.v, false, 0, [], true, p, d.nulls, n, 0);
+    if (v2 !== undefined) { out.v = v2; return out; } else { return undefined; }
+}
+/** + - * of decimal columns at one scale, integers and constants, on their coefficients by the
+ * integer kernel: what decArith gives whenever the exact result fits 64 bits at 18 digits after
+ * the point at most; none otherwise (and for Oracle, whose NUMBER trims each value's scale), for
+ * the scalar path to round or report. */
+function decimalArith(op: i64, l: Reg, r: Reg, n: i64, dialect: Dialect): Option<Reg> {
+    if (dialect.trimsDecimals) { return undefined; }
+    let a = decsOf(l); let b = decsOf(r);
+    if (!a.ok || !b.ok || (a.scalar && b.scalar) || (!a.decimal && !b.decimal)) { return undefined; }
+    let k: i64 = 2; if (op === ADD) { k = 0; } else if (op === SUBTRACT) { k = 1; }
+    let scale = a.scale + b.scale;
+    if (k < 2) {
+        scale = a.scale; if (b.scale > scale) { scale = b.scale; }
+        const x2 = decsAt(a, scale, n);
+        if (x2 !== undefined) { a = x2; } else { return undefined; }
+        const x3 = decsAt(b, scale, n);
+        if (x3 !== undefined) { b = x3; } else { return undefined; }
+    } else if (scale > DEC_MAX_SCALE) { return undefined; }
+    const nulls = orNulls(a.nulls, b.nulls, n);
+    const out = arithInts(k, a.v, a.scalar, a.s, b.v, b.scalar, b.s, nulls, n, 0);
+    if (out !== undefined) {
+        return Reg.col(
+            { kind: "decimal", values: out, highs: [], scale, scales: b"", nulls }, { kind: "decimal", scale }
+        );
+    } else {
+        return undefined;
+    }
+}
+/** Integer / and % (intArith's meaning) over a batch; none for a zero divisor, MIN / -1 or an
+ * Oracle quotient that is not whole, which the scalar path reports or widens. */
+function divKernel(op: i64, l: Reg, r: Reg, n: i64, dialect: Dialect, width: i64): Option<Reg> {
+    const li = intsOf(l); const ri = intsOf(r);
+    if (!li.ok || !ri.ok) { return op === DIV ? floatQuotients(l, r, n) : undefined; }
+    if (li.scalar && ri.scalar) { return undefined; }
+    const nulls = orNulls(li.nulls, ri.nulls, n);
+    const oracle = dialect.exactDivision;
+    let out: Vec<i64> = [];
+    for (const i of range(0, n)) {
+        let x = li.s; if (!li.scalar) { x = li.v[i]; }
+        let y = ri.s; if (!ri.scalar) { y = ri.v[i]; }
+        if (isNullAt(nulls, i)) { out.push(0); continue; }
+        if (y === 0) { return undefined; }
+        if (y === -1) {
+            if (op === MOD) { out.push(0); continue; }
+            if (x === -I64_MAX - 1 || (width > 0 && !fitsInt(-x, width))) { return undefined; }
+            out.push(-x);
+            continue;
+        }
+        if (op === MOD) { out.push(x % y); continue; }
+        if (oracle && x % y !== 0) { return undefined; }
+        out.push(x / y);
+    }
+    return Reg.col({ kind: "int", values: out, nulls }, { kind: "int" });
+}
+/** The quotient a row when one side is a float, as the scalar path gives it. A zero divisor, or a quotient past the float range
+ * or under it, leaves the batch to that path, which answers as its dialect does. Data Studio's histogram buckets divide each of
+ * 100M floats: the scalar path took 10 s. */
+function floatQuotients(l: Reg, r: Reg, n: i64): Option<Reg> {
+    const lf = floatsOf(l); const rf = floatsOf(r);
+    if (!lf.ok || !rf.ok || !(lf.float || rf.float) || (lf.scalar && rf.scalar)) { return undefined; }
+    const nulls = orNulls(lf.nulls, rf.nulls, n);
+    let out: Vec<f64> = new Array(n).fill(0.0);
+    for (const i of range(0, n)) {
+        if (isNullAt(nulls, i)) { continue; }
+        const x = lf.scalar ? lf.s : lf.v[i];
+        const y = rf.scalar ? rf.s : rf.v[i];
+        if (y === 0.0) { return undefined; }
+        const q = x / y;
+        if (!isFinite(q) || (q === 0.0 && x !== 0.0)) { return undefined; }
+        out[i] = q;
+    }
+    return Reg.col({ kind: "float", values: out, nulls }, { kind: "float" });
+}
+function boolColumn(bits: Vec<i64>, nulls: bytes): Reg {
+    return { kind: "col", c: { kind: "int", values: bits, nulls }, ty: { kind: "boolean" } };
+}
+/** Whether the sorted integers SET hold K. */
+function sortedHas(set: Vec<i64>, k: i64): bool {
+    const at = set.lowerBound(k);
+    return at < set.length && set[at] === k;
+}
+/** IN a list of integer or text constants, or in a subquery's set of integers (Sub.ints), over a column of that kind, as
+ * `apply` answers (a NULL subject is NULL; a miss is NULL when the set holds a NULL; `b` 1 negates): a binary search an
+ * integer row; for text, a hash set tested once a dictionary entry when the dictionary is smaller than the batch, else
+ * once a row. None when a part is neither (the scalar path takes it, one comparison an element a row: a text IN of
+ * 5,000 ids over 2.3M rows took 23 s). */
+function memberKernel(x: X, regs: Vec<Reg>, n: i64, ctx: Ctx): Option<Reg> {
+    if (regs.length === 0) { return undefined; }
+    let set: Vec<i64> = []; let texts = new Set<string>(); let unknown = false;
+    if (x.op === INSUB) {
+        const s = ctx.subs[x.a];
+        if (s.rows === 0 || s.values.length === 0 || s.ints.length !== s.values.length) { return undefined; }
+        set = s.ints; unknown = s.hasNull;
+    } else {
+        for (const i of range(1, regs.length)) {
+            const matched = regs[i];
+            switch (matched.kind) {
+                case "one": {
+                    const v = matched.v;
+                    if (v.kind === "int") {
+                        set.push(v.v);
+                    } else if (v.kind === "text") {
+                        texts.add(v.v);
+                    } else if (v.kind === "null") {
+                        unknown = true;
+                    } else {
+                        return undefined;
+                    } break;
+                }
+                case "col": { return undefined; } case "vals": { return undefined; }
+            }
+        }
+        if ((set.length === 0) === (texts.size === 0)) { return undefined; }
+        set.sort((a, b) => { return a < b; });
+    }
+    const hit = x.b !== 1;
+    const matched2 = regs[0];
+    switch (matched2.kind) {
+        case "col": {
+            const c = matched2.c; const ty = matched2.ty;
+            let out: Vec<i64> = new Array(n).fill(0); let outNulls: bytes = b""; let any = false;
+            if (c.kind === "int" && texts.size === 0 && ty.name() === "INT") {
+                const v = c.values; const nulls = c.nulls; const hasNulls = nulls.length > 0;
+                for (const i of range(0, n)) {
+                    if (hasNulls && nulls[i] === 1u) {
+                        if (!any) { outNulls = new Array(n).fill(0u); any = true; }
+                        outNulls[i] = 1u;
+                        continue;
+                    }
+                    if (sortedHas(set, v[i])) { if (hit) { out[i] = 1; } }
+                    else if (unknown) { if (!any) { outNulls = new Array(n).fill(0u); any = true; } outNulls[i] = 1u; }
+                    else if (!hit) { out[i] = 1; }
+                }
+                return boolColumn(out, outNulls);
+            }
+            if (c.kind === "text" && set.length === 0 && ty.kind === "text") {
+                const codes = c.codes; const dict = c.dict; const nulls = c.nulls; const hasNulls = nulls.length > 0;
+                const entries = dict.size(); const perEntry = entries <= n;
+                // A few constants search a sorted dictionary once, instead of copying a string for every probe row.
+                const byCode = c.sorted && texts.size * 32 < (perEntry ? entries : n);
+                let matchedCodes = new Set<i64>();
+                if (byCode) {
+                    for (const text of texts.values()) {
+                        const code = lowerBound(dict, text);
+                        if (code < entries && dict.equals(code, text)) { matchedCodes.add(code); }
+                    }
+                }
+                let found: bytes = b"";
+                if (perEntry && !byCode) {
+                    found = new Array(entries).fill(0u);
+                    for (const k of range(0, entries)) { if (texts.hasBytes(dict.chars, dict.at[k], dict.at[k + 1])) { found[k] = 1u; } }
+                }
+                for (const i of range(0, n)) {
+                    if (hasNulls && nulls[i] === 1u) {
+                        if (!any) { outNulls = new Array(n).fill(0u); any = true; }
+                        outNulls[i] = 1u;
+                        continue;
+                    }
+                    const k = i64(codes[i]);
+                    if (byCode ? matchedCodes.has(k) : perEntry ? found[k] === 1u : texts.hasBytes(dict.chars, dict.at[k], dict.at[k + 1])) { if (hit) { out[i] = 1; } }
+                    else if (unknown) { if (!any) { outNulls = new Array(n).fill(0u); any = true; } outNulls[i] = 1u; }
+                    else if (!hit) { out[i] = 1; }
+                }
+                return boolColumn(out, outNulls);
+            }
+            break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** The comparison with its sides swapped: a < b is b > a. */
+export function flipped(op: i64): i64 {
+    if (op === LT) { return GT; }
+    if (op === LE) { return GE; }
+    if (op === GT) { return LT; }
+    if (op === GE) { return LE; }
+    return op;
+}
+function compareKernel(op: i64, l: Reg, r: Reg, n: i64): Option<Reg> {
+    const li = intsOf(l); const ri = intsOf(r);
+    // The kernels take the column on the left.
+    if (li.ok && ri.ok && li.scalar && !ri.scalar) { return compareKernel(flipped(op), r, l, n); }
+    if (li.ok && ri.ok && !li.scalar) {
+        return boolColumn(compareInts(op - EQ, li.v, ri.v, ri.scalar, ri.s, n), orNulls(li.nulls, ri.nulls, n));
+    }
+    const lf = floatsOf(l); const rf = floatsOf(r);
+    if (lf.ok && rf.ok && (lf.float || rf.float)) {
+        if (lf.scalar && !rf.scalar) { return compareKernel(flipped(op), r, l, n); }
+        if (!lf.scalar) {
+            return boolColumn(compareFloats(op - EQ, lf.v, rf.v, rf.scalar, rf.s, n), orNulls(lf.nulls, rf.nulls, n));
+        }
+    }
+    const x2 = temporalCompare(op, l, r, n);
+    if (x2 !== undefined) { return x2; }
+    const x3 = decimalCompare(op, l, r, n);
+    if (x3 !== undefined) { return x3; }
+    // A dictionary text column equal or not to a text constant, when its dictionary (its segment's) outnumbers the rows:
+    // each row's string against it. Each distinct string compared once took a pass over the dictionary a morsel, one of
+    // 100k strings for 16,384 rows of ClickBench's SearchPhrase <> ''. An interval compares by its value: not here.
+    if ((op === EQ || op === NE)) {
+        const x4 = textEquals(op === EQ, l, r, n);
+        if (x4 !== undefined) { return x4; }
+    }
+    // A dictionary text column against a constant: compare each distinct string once.
+    switch (l.kind) {
+        case "col": {
+            const c = l.c;
+            const value = compactText(c);
+            if (value.kind === "text") {
+                const codes = value.codes; const dict = value.dict; const nulls = value.nulls;
+                switch (r.kind) {
+                    case "one": {
+                        const v = r.v;
+                        if (v.isNull()) { return undefined; }
+                        const per = dictHolds(op, dict, v);
+                        let out: Vec<i64> = new Array(n).fill(0);
+                        for (const i of range(0, n)) {
+                            if (!isNullAt(nulls, i) && per.length > 0) { out[i] = i64(per[i64(codes[i])]); }
+                        }
+                        return boolColumn(out, nulls);
+                    }
+                    case "col": { break; } case "vals": { break; }
+                }
+            } break;
+        }
+        case "one": {
+            // const op column: flip.
+            switch (r.kind) {
+                case "col": { return compareKernel(flipped(op), r, l, n); }
+                case "one": { break; } case "vals": { break; }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+/** Whether each row of text column L (a dictionary larger than its N rows) equals (EQUAL) or differs from text constant
+ * R; none for other operands. */
+function textEquals(equal: bool, l: Reg, r: Reg, n: i64): Option<Reg> {
+    let s = "";
+    switch (r.kind) {
+        case "one": {
+            const v = r.v;
+            if (v.kind === "text") { s = v.v; } else { return undefined; } break;
+        }
+        case "col": { return undefined; }
+        case "vals": { return undefined; }
+    }
+    if (s.startsWith("\u0003")) { return undefined; }
+    switch (l.kind) {
+        case "col": {
+            const c = l.c;
+            if (c.kind === "text") {
+                const codes = c.codes; const dict = c.dict; const nulls = c.nulls;
+                if (dict.size() <= n) { return undefined; }
+                let out: Vec<i64> = new Array(n).fill(0);
+                for (const i of range(0, n)) {
+                    if (!isNullAt(nulls, i) && dict.equals(i64(codes[i]), s) === equal) { out[i] = 1; }
+                }
+                return boolColumn(out, nulls);
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** A date or time column against a constant or a column of its unit, on the stored integers: a
+ * constant of another unit (or text, read as a timestamp) when it is exactly one of the column's
+ * (a midnight timestamp against dates); none otherwise, for the scalar path. */
+function temporalCompare(op: i64, l: Reg, r: Reg, n: i64): Option<Reg> {
+    switch (l.kind) {
+        case "col": {
+            const c = l.c; const ty = l.ty;
+            const u = unitOfType(ty);
+            if (u < 0) { return undefined; }
+            if (c.kind === "int") {
+                const v = c.values; const nulls = c.nulls;
+                switch (r.kind) {
+                    case "one": {
+                        const w = r.v;
+                        const s = temporalAs(w, u);
+                        if (s !== undefined) {
+                            const e: Vec<i64> = [];
+                            return boolColumn(compareInts(op - EQ, v, e, true, s, n), nulls);
+                        } break;
+                    }
+                    case "col": {
+                        const c2 = r.c; const t2 = r.ty;
+                        if (unitOfType(t2) !== u) { return undefined; }
+                        if (c2.kind === "int") {
+                            const v2 = c2.values; const n2 = c2.nulls;
+                            return boolColumn(compareInts(op - EQ, v, v2, false, 0, n), orNulls(nulls, n2, n));
+                        } break;
+                    }
+                    case "vals": { break; }
+                }
+            } break;
+        }
+        case "one": {
+            switch (r.kind) {
+                case "col": {
+                    const ty = r.ty;
+                    if (unitOfType(ty) >= 0) { return temporalCompare(flipped(op), r, l, n); }
+                    break;
+                }
+                case "one": { break; }
+                case "vals": { break; }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+export function unitOfType(t: Type): i64 {
+    if (t.kind === "temporal") { return t.unit; }
+    return -1;
+}
+/** A non-null constant as a stored value of `unit`, when it is exactly one. */
+export function temporalAs(w: Value, unit: i64): Option<i64> {
+    if (w.kind === "temporal") {
+        const x = w.v; const u = w.unit;
+        if (u === unit) { return x; }
+        if ((u === TIME) !== (unit === TIME)) { return undefined; }
+        return exactIn(micros(x, u), unit);
+    } else if (w.kind === "text") {
+        const t = w.v;
+        if (unit === TIME) { return temporalOfText(t, TIME); }
+        const us = temporalOfText(t, TIMESTAMP);
+        if (us !== undefined) { return exactIn(us, unit); }
+    }
+    return undefined;
+}
+function exactIn(us: i64, unit: i64): Option<i64> {
+    if (unit !== DATE) { return us; }
+    if (us % DAY_US !== 0) { return undefined; }
+    return us / DAY_US;
+}
+/** A decimal column of one scale against an integer or decimal constant, exactly, on the
+ * coefficients: the constant at the column's scale, or between two of its steps when it has more
+ * digits (x < 50.005 at scale 2 is x <= 50.00). */
+function decimalCompare(op: i64, l: Reg, r: Reg, n: i64): Option<Reg> {
+    switch (l.kind) {
+        case "col": {
+            const c = l.c;
+            if (c.kind === "decimal") {
+                const v = c.values; const highs = c.highs; const scale = c.scale; const nulls = c.nulls;
+                if (scale < 0 || highs.length > 0) { return undefined; }
+                let d = decOf(0, 0);
+                switch (r.kind) {
+                    case "one": {
+                        const k = r.v;
+                        if (k.kind === "int") {
+                            const x = k.v;
+                            d = decOf(x, 0);
+                        } else if (k.kind === "decimal") {
+                            d = k.d;
+                        } else {
+                            return undefined;
+                        } break;
+                    }
+                    case "col": { return undefined; } case "vals": { return undefined; }
+                }
+                if (decScale(d) <= scale) {
+                    const k2 = rescale(d, scale);
+                    if (k2 !== undefined) {
+                        if (!narrow(k2)) { return undefined; }
+                        return boolColumn(compareInts(op - EQ, v, [], true, decCoef(k2), n), nulls);
+                    } else { return undefined; }
+                }
+                const f = cut(d, scale, "floor");
+                if (!narrow(f)) { return undefined; }
+                // 50.000 at scale 2 is a step itself.
+                const back = rescale(f, decScale(d));
+                if (back !== undefined) {
+                    if (decCompare(back, d) === 0) {
+                        return boolColumn(compareInts(op - EQ, v, [], true, decCoef(f), n), nulls);
+                    }
+                }
+                if (op === EQ || op === NE) {
+                    let one: i64 = 0;
+                    if (op === NE) { one = 1; }
+                    return boolColumn(new Array(n).fill(one), nulls);
+                }
+                if (op === LT || op === LE) {
+                    return boolColumn(compareInts(LE - EQ, v, [], true, decCoef(f), n), nulls);
+                }
+                if (decCoef(f) === I64_MAX) { return undefined; }
+                return boolColumn(compareInts(GE - EQ, v, [], true, decCoef(f) + 1, n), nulls);
+            } break;
+        }
+        case "one": {
+            switch (r.kind) {
+                case "col": { return decimalCompare(flipped(op), r, l, n); }
+                case "one": { break; }
+                case "vals": { break; }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+function isNullKernel(r: Reg, n: i64, negate: bool): Reg {
+    switch (r.kind) {
+        case "col": {
+            const c = r.c;
+            return boolColumn(nullFlags(c.nullsOf(), n, negate), b"");
+        }
+        case "one": { const v = r.v; return { kind: "one", v: { kind: "boolean", v: v.isNull() !== negate } }; }
+        case "vals": {
+            const vs = r.vs;
+            let out: Vec<i64> = [];
+            for (const v of vs) { if (v.isNull() !== negate) { out.push(1); } else { out.push(0); } }
+            return boolColumn(out, b"");
+        }
+    }
+}
+/** EXTRACT over a date or timestamp column: datePart once per distinct value (a batch of order
+ * dates holds a few thousand; per row it took 300 ms of 6M), as integers; none when a part is
+ * not one (seconds, epoch) or fails, for the scalar path. */
+function datePartKernel(x: X, r: Reg, n: i64): Option<Reg> {
+    // EXTRACT of seconds or epochs keeps microseconds: those go value by value.
+    const unit = unitOf(x.s);
+    if (x.a === 1 && (unit === "second" || unit === "millisecond" || unit === "epoch" || unit === "julian")) {
+        return undefined;
+    }
+    switch (r.kind) {
+        case "col": {
+            const c = r.c; const ty = r.ty;
+            if (ty.kind === "temporal") {
+                const u = ty.unit;
+                // EXTRACT of a time unit from a date is refused (0A000), value by value.
+                if (x.a === 1 && u === DATE && (unit === "hour" || unit === "minute")) { return undefined; }
+                if (c.kind === "int") {
+                    const v = c.values; const nulls = c.nulls;
+                    // The time of day and the weekday are arithmetic on the microseconds (datePart's own): a map of each
+                    // value's part cost a lookup a row (ClickBench Q18's extract(minute FROM EventTime)).
+                    let out: Vec<i64> = new Array(n).fill(0); let done = false;
+                    if (unit === "hour" || unit === "minute" || unit === "dow" || unit === "isodow") {
+                        done = true;
+                        for (const i of range(0, n)) {
+                            if (isNullAt(nulls, i)) { continue; }
+                            const us = micros(v[i], u);
+                            if (us === TS_INFINITY || us === 0 - TS_INFINITY) { done = false; break; }
+                            const day = floorDiv(us, DAY_US); const t = us - day * DAY_US;
+                            if (unit === "hour") {
+                                out[i] = t / HOUR_US;
+                            } else if (unit === "minute") {
+                                out[i] = (t / MINUTE_US) % 60;
+                            }
+                            else {
+                                let w = weekdayOfDay(day);
+                                if (w === 0 && unit === "isodow") { w = 7; }
+                                out[i] = w;
+                            }
+                        }
+                    }
+                    // A calendar part of a day is computed from the day (a day repeats in a row of rows stored by date): datePart
+                    // read its unit's name again for every value (10% of TPC-H Q9's grouping).
+                    if (unit === "year" || unit === "quarter" || unit === "month" || unit === "day") {
+                        done = true; let lastDay: i64 = 0; let have = false; let part: i64 = 0;
+                        for (const i of range(0, n)) {
+                            if (isNullAt(nulls, i)) { continue; }
+                            const us = micros(v[i], u);
+                            if (us === TS_INFINITY || us === 0 - TS_INFINITY) { done = false; break; }
+                            const day = floorDiv(us, DAY_US);
+                            if (!have || day !== lastDay) {
+                                const ymd = dateOfDay(day); lastDay = day; have = true;
+                                if (unit === "year") {
+                                    part = ymd.year;
+                                    if (part <= 0) { part = ymd.year - 1; }
+                                } else if (unit === "quarter") {
+                                    part = (ymd.month - 1) / 3 + 1;
+                                } else if (unit === "month") {
+                                    part = ymd.month;
+                                } else {
+                                    part = ymd.day;
+                                }
+                            }
+                            out[i] = part;
+                        }
+                    }
+                    let memo = new Map<i64, i64>();
+                    for (const i of range(0, n)) {
+                        if (done) { break; }
+                        if (isNullAt(nulls, i)) { continue; }
+                        const t = v[i];
+                        const y2 = memo.get(t);
+                        if (y2 !== undefined) { out[i] = y2; } else {
+                            try {
+                                const p = datePart(x.s, { kind: "temporal", v: t, unit: u }); if (p.kind === "int") {
+                                    const y = p.v;
+                                    memo.set(t, y);
+                                    out[i] = y;
+                                } else {
+                                    return undefined;
+                                }
+                            } catch { return undefined; }
+                        }
+                    }
+                    if (x.a === 1) {
+                        return Reg.col(
+                            { kind: "decimal", values: out, highs: [], scale: 0, scales: b"", nulls },
+                            { kind: "decimal", scale: 0 }
+                        );
+                    }
+                    if (x.a === 2) {
+                        let fs: Vec<f64> = new Array(n).fill(0.0);
+                        for (const i of range(0, n)) { fs[i] = f64(out[i]); }
+                        return Reg.col({ kind: "float", values: fs, nulls }, { kind: "float" });
+                    }
+                    return Reg.col({ kind: "int", values: out, nulls }, { kind: "int" });
+                }
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** floor and ceil of a float column, a value a row as the scalar function gives it (func.vok rounding). */
+function roundKernel(x: X, r: Reg): Option<Reg> {
+    const up = x.s === "ceil" || x.s === "ceiling";
+    if (!up && x.s !== "floor") { return undefined; }
+    switch (r.kind) {
+        case "col": {
+            const c = r.c;
+            if (c.kind === "float") {
+                const vs = c.values;
+                let out: Vec<f64> = new Array(vs.length).fill(0.0);
+                for (const i of range(0, vs.length)) { out[i] = up ? ceil(vs[i]) : floor(vs[i]); }
+                return Reg.col({ kind: "float", values: out, nulls: c.nulls }, { kind: "float" });
+            } break;
+        }
+        case "one": { break; }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+/** length (char_length, character_length, len) or octet_length of a text column, counted as the scalar counts each string
+ * (func.vok charCount), with no value a row: once a dictionary entry when the dictionary is no larger than the batch, else
+ * once a row. The boxed scalar of each entry was most of ClickBench Q27's AVG(length(URL)), whose dictionary is about a
+ * row. */
+function lengthKernel(x: X, r: Reg, n: i64, ctx: Ctx): Option<Reg> {
+    const bytesOnly = x.s === "octet_length" || x.s === "lengthb";
+    if (
+        x.fn < 0
+            || ctx.cx.dialect.name === "mssql"
+            || !(bytesOnly || x.s === "length" || x.s === "char_length" || x.s === "character_length" || x.s === "len")
+    ) {
+        return undefined;
+    }
+    switch (r.kind) {
+        case "col": {
+            const c = r.c;
+            if (c.kind === "text") {
+                const codes = c.codes; const dict = c.dict; const nulls = c.nulls;
+                let out: Vec<i64> = new Array(n).fill(0); const hasNulls = nulls.length > 0;
+                const chars = dict.chars; const at = dict.at;
+                if (dict.size() <= n) {
+                    let per: Vec<i64> = new Array(dict.size()).fill(0);
+                    for (const e of range(0, dict.size())) {
+                        if (bytesOnly) {
+                            per[e] = at[e + 1] - at[e];
+                        } else {
+                            per[e] = charsIn(chars, at[e], at[e + 1]);
+                        }
+                    }
+                    for (const i of range(0, n)) {
+                        if (!hasNulls || nulls[i] === 0u) { out[i] = per[i64(codes[i])]; }
+                    }
+                } else {
+                    // A row's string is a random read: its start 64 rows on and the string 32 rows on start to load first.
+                    for (const i of range(0, n)) {
+                        if (i + 64 < n) { prefetch(at, i64(codes[i + 64])); }
+                        // A URL is about two cache lines: both start to load.
+                        if (!bytesOnly && i + 32 < n) {
+                            const p = at[i64(codes[i + 32])]; prefetch(chars, p); prefetch(chars, p + 64);
+                        }
+                        if (!hasNulls || nulls[i] === 0u) {
+                            const k = i64(codes[i]);
+                            if (bytesOnly) {
+                                out[i] = at[k + 1] - at[k];
+                            } else {
+                                out[i] = charsIn(chars, at[k], at[k + 1]);
+                            }
+                        }
+                    }
+                }
+                return Reg.col({ kind: "int", values: out, nulls }, { kind: "int" });
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** An integer constant register, or none. */
+function oneInt(r: Reg): Option<i64> {
+    switch (r.kind) {
+        case "one": {
+            const v = r.v;
+            if (v.kind === "int") { return v.v; } break;
+        }
+        case "col": { break; }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+/** substr of a text column from a constant start of 1 or more, for a constant count of 0 or more or to its end, as fnSubstr
+ * cuts it (by characters): each distinct string once (compactText), into a dictionary of the results, with no value a row.
+ * The scalar listed each string's characters: TPC-H Q22's substring(c_phone from 1 for 2) took 170 ms of 1.5M rows. */
+function substrKernel(regs: Vec<Reg>, n: i64, ctx: Ctx): Option<Reg> {
+    if (ctx.cx.dialect.emptyIsNull || regs.length < 2 || regs.length > 3) { return undefined; }
+    let start: i64 = 0;
+    const i2 = oneInt(regs[1]);
+    if (i2 !== undefined) { start = i2; } else { return undefined; }
+    let count: i64 = -1;
+    if (regs.length === 3) {
+        const i3 = oneInt(regs[2]);
+        if (i3 !== undefined) { count = i3; } else { return undefined; }
+        if (count < 0) { return undefined; }
+    }
+    if (start < 1) { return undefined; }
+    const matched = regs[0];
+    switch (matched.kind) {
+        case "col": {
+            const c0 = matched.c;
+            const value = compactText(c0);
+            if (value.kind === "text") {
+                const codes = value.codes; const dict = value.dict; const nulls = value.nulls;
+                let index = new Map<string, i64>();
+                let out: Vec<string> = [];
+                let code: Vec<u32> = new Array(dict.size()).fill(0u);
+                for (const e of range(0, dict.size())) {
+                    const s = cutChars(dict.get(e), start - 1, count);
+                    const k = index.get(s);
+                    if (k !== undefined) {
+                        code[e] = u64(k);
+                    } else {
+                        index.set(s, out.length);
+                        code[e] = u64(out.length);
+                        out.push(s);
+                    }
+                }
+                let rows: Vec<u32> = new Array(n).fill(0u); const hasNulls = nulls.length > 0;
+                for (const i of range(0, n)) {
+                    if (!hasNulls || nulls[i] === 0u) { rows[i] = code[i64(codes[i])]; }
+                }
+                return Reg.col(
+                    { kind: "text", codes: rows, dict: textsOf(out), sorted: false, nulls }, { kind: "text" }
+                );
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** A text column || a text constant (either side): each distinct string's bytes joined to the constant's once, into the
+ * column's codes, which stay (the join keeps distinct strings distinct). A batch of the 4M-row load ordered by
+ * `symbol || ''` held a string a row, so a value, a call and a map probe each distinct string took 0.6 s of its one thread. */
+function concatKernel(regs: Vec<Reg>, ctx: Ctx): Option<Reg> {
+    if (ctx.cx.dialect.emptyIsNull || regs.length !== 2) { return undefined; }
+    // The constant's side: 1 joins it after each string, 0 before.
+    let side: i64 = -1; let fixed = b"";
+    for (const i of range(0, 2)) {
+        const matched = regs[i];
+        switch (matched.kind) {
+            case "one": {
+                const v = matched.v;
+                if (v.kind !== "text" || side >= 0) { return undefined; }
+                side = i;
+                fixed = utf8(v.v);
+                break;
+            }
+            case "col": { break; }
+            case "vals": { return undefined; }
+        }
+    }
+    if (side < 0) { return undefined; }
+    const matched2 = regs[1 - side];
+    switch (matched2.kind) {
+        case "col": {
+            const c0 = matched2.c;
+            const value = compactText(c0);
+            if (value.kind !== "text") { return undefined; }
+            const dict = value.dict; const words = dict.size();
+            let chars: bytes = new Array(dict.chars.length + words * fixed.length).fill(0u);
+            let ends: Vec<i64> = new Array(words + 1).fill(0); let w: i64 = 0;
+            for (const k of range(0, words)) {
+                const from = dict.at[k]; const size = dict.at[k + 1] - from;
+                if (side === 0) { chars.copyFrom(w, fixed, 0, fixed.length); w += fixed.length; }
+                chars.copyFrom(w, dict.chars, from, size); w += size;
+                if (side === 1) { chars.copyFrom(w, fixed, 0, fixed.length); w += fixed.length; }
+                ends[k + 1] = w;
+            }
+            // A common prefix keeps the dictionary's order; a suffix may not ("a" < "ab", "az" > "abz").
+            const sorted = value.sorted && (side === 0 || fixed.length === 0);
+            return Reg.col(
+                { kind: "text", codes: value.codes, dict: { chars: chars, at: ends }, sorted, nulls: value.nulls },
+                { kind: "text" }
+            );
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** The characters of S from character FROM, COUNT of them (-1: to its end): by bytes, one pass over the lead bytes. */
+function cutChars(s: string, from: i64, count: i64): string {
+    const d = utf8(s); let at: i64 = 0; let k: i64 = 0;
+    while (at < d.length && k < from) { at += 1; while (at < d.length && (d[at] & 192u) === 128u) { at += 1; } k += 1; }
+    if (count < 0) { return string(d.slice(at, d.length)); }
+    let end = at; k = 0;
+    while (end < d.length && k < count) {
+        end += 1;
+        while (end < d.length && (d[end] & 192u) === 128u) { end += 1; }
+        k += 1;
+    }
+    return string(d.slice(at, end));
+}
+/** LIKE of a dictionary text column against a constant pattern without _, an escape or case folding: the pattern is
+ * cut once (likePieces), each distinct string is matched once, and each row takes its code's answer as a boolean
+ * column. dictKernel cut the pattern again for each string and boxed a value a row (ClickBench's URL LIKE). */
+function likeKernel(x: X, regs: Vec<Reg>, n: i64, likes: Vec<PartLike>): Option<Reg> {
+    if (regs.length !== 2 || (x.b & 2) === 2) { return undefined; }
+    let pattern = b"";
+    const matched2 = regs[1];
+    switch (matched2.kind) {
+        case "one": {
+            const v = matched2.v;
+            if (v.kind === "text") { pattern = utf8(v.v); } else { return undefined; } break;
+        }
+        case "col": { return undefined; } case "vals": { return undefined; }
+    }
+    let esc = 256u; if ((x.b & 4) === 4) { esc = 92u; }
+    const pieces = likePieces(pattern, esc);
+    if (pieces === undefined) { return undefined; } else {
+        const matched3 = regs[0];
+        switch (matched3.kind) {
+            case "col": {
+                const c0 = matched3.c;
+                if (c0.kind === "text") {
+                    const codes = c0.codes; const dict = c0.dict; const nulls = c0.nulls;
+                    const negate = (x.b & 1) === 1;
+                    // The part's words for this column and pattern (dictsOf matched its dictionary in order, with no escape).
+                    const text = string(pattern);
+                    if (x.kids[0].op === COL && (esc === 256u || !text.includes("\\"))) {
+                        for (const l of likes) {
+                            if (l.col !== x.kids[0].a || l.text !== text || l.size !== dict.size()) { continue; }
+                            const words = l.words; let hits: Vec<i64> = new Array(n).fill(0);
+                            for (const i of range(0, n)) {
+                                if (isNullAt(nulls, i)) { continue; }
+                                const k = i64(codes[i]);
+                                if ((((words[k >> 6] >> unsigned(k & 63, 64)) & 1u) === 1u) !== negate) { hits[i] = 1; }
+                            }
+                            return boolColumn(hits, nulls);
+                        }
+                    }
+                    // A dictionary bigger than the batch (a segment's 4M comments under a morsel's 64K rows) is matched a row, not
+                    // compacted: a compacted copy took a reference on each string and let it go again.
+                    const chars = dict.chars; const at = dict.at;
+                    if (dict.size() > codes.length) {
+                        let hits: Vec<i64> = new Array(n).fill(0);
+                        // A row's string is a random read: its start 64 rows on and the string 32 rows on start to load first
+                        // (groups.vok codeHash). The match waited on each string's first line: ClickBench Q20.
+                        for (const i of range(0, n)) {
+                            if (i + 64 < n) { prefetch(at, i64(codes[i + 64])); }
+                            if (i + 32 < n) { prefetch(chars, at[i64(codes[i + 32])]); }
+                            const k = i64(codes[i]);
+                            if (!isNullAt(nulls, i) && likePiecesMatchAt(pieces, chars, at[k], at[k + 1]) !== negate) {
+                                hits[i] = 1;
+                            }
+                        }
+                        return boolColumn(hits, nulls);
+                    }
+                    let per: Vec<i64> = new Array(dict.size()).fill(0);
+                    for (const k of range(0, dict.size())) {
+                        if (likePiecesMatchAt(pieces, chars, at[k], at[k + 1]) !== negate) { per[k] = 1; }
+                    }
+                    let out: Vec<i64> = new Array(n).fill(0);
+                    for (const i of range(0, n)) { if (!isNullAt(nulls, i)) { out[i] = per[i64(codes[i])]; } }
+                    return boolColumn(out, nulls);
+                } break;
+            }
+            case "one": { break; } case "vals": { break; }
+        }
+    }
+    return undefined;
+}
+/** date_trunc of a constant unit over a TIMESTAMP column (func.vok truncMicros), its NULLs kept. */
+function truncKernel(regs: Vec<Reg>, ctx: Ctx): Option<Reg> {
+    const matched = regs[0];
+    switch (matched.kind) {
+        case "one": {
+            const unit = matched.v; switch (unit.kind) {
+                case "text": {
+                    const name = unit.v; const matched3 = regs[1];
+                    switch (matched3.kind) {
+                        case "col": {
+                            const c = matched3.c;
+                            const ty = matched3.ty;
+                            switch (ty.kind) {
+                                case "temporal": {
+                                    const u = ty.unit;
+                                    if (u === TIMESTAMP) {
+                                        switch (c.kind) {
+                                            case "int": {
+                                                const us = c.values; const nulls = c.nulls;
+                                                const out = truncMicros(name, us, ctx.cx);
+                                                if (out !== undefined) {
+                                                    return Reg.col({ kind: "int", values: out, nulls }, ty);
+                                                }
+                                                break;
+                                            }
+                                            case "float": { break; }
+                                            case "text": { break; }
+                                            case "vector": { break; }
+                                            case "decimal": { break; }
+                                            case "blob": { break; }
+                                            case "mixed": { break; }
+                                        }
+                                    } break;
+                                }
+                                case "int": { break; }
+                                case "float": { break; }
+                                case "text": { break; }
+                                case "boolean": { break; }
+                                case "vector": { break; }
+                                case "decimal": { break; }
+                                case "blob": { break; }
+                            } break;
+                        }
+                        case "one": { break; } case "vals": { break; }
+                    } break;
+                }
+                case "null": { break; }
+                case "int": { break; }
+                case "float": { break; }
+                case "boolean": { break; }
+                case "vector": { break; }
+                case "decimal": { break; }
+                case "blob": { break; }
+                case "temporal": { break; }
+            } break;
+        }
+        case "col": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** Functions of one dictionary text column and constants (LIKE/IN against constants, a || between a column and
+ * constants): computed once per distinct string, then mapped by code. */
+function dictKernel(x: X, regs: Vec<Reg>, n: i64, ctx: Ctx): Option<Reg> throws DbError {
+    let at: i64 = -1;
+    for (const i of range(0, regs.length)) {
+        const matched = regs[i];
+        switch (matched.kind) {
+            case "one": { break; }
+            case "col": { if (at >= 0) { return undefined; } at = i; break; }
+            case "vals": { return undefined; }
+        }
+    }
+    if (at < 0) { return undefined; }
+    const matched2 = regs[at];
+    switch (matched2.kind) {
+        case "col": {
+            const c0 = matched2.c;
+            const value = compactText(c0);
+            if (value.kind === "text" && value.dict.size() <= n) {
+                const codes = value.codes; const dict = value.dict; const nulls = value.nulls;
+                let a: Vec<Value> = [];
+                for (const r of regs) { a.push(regAt(r, 0)); }
+                let per: Vec<Value> = [];
+                for (const k of range(0, dict.size())) {
+                    a[at] = { kind: "text", v: dict.get(k) };
+                    per.push(apply(x, a, ctx, 0));
+                }
+                let nullValue: Value = { kind: "null" };
+                if (x.op === ISNULL) { nullValue = { kind: "boolean", v: x.b !== 1 }; }
+                // f(NULL) only when a row is NULL: a function may refuse a NULL no row holds.
+                else {
+                    let anyNull = false;
+                    for (const i of range(0, n)) { if (isNullAt(nulls, i)) { anyNull = true; break; } }
+                    if (anyNull) { a[at] = { kind: "null" }; nullValue = apply(x, a, ctx, 0); }
+                }
+                // One typed column of the results (each entry's, then NULL's), gathered by each row's code: no value a row.
+                const nullAt = per.length; per.push(nullValue);
+                // Text results are a dictionary of the entries' results: a value a row cost the 4M-row load of `symbol || ''`
+                // a map probe a row.
+                let typed = regOf(per);
+                switch (typed.kind) {
+                    case "vals": {
+                        let texts: i64 = 0; let others: i64 = 0;
+                        for (const p of per) {
+                            if (p.kind === "text") { texts += 1; } else if (!p.isNull()) { others += 1; }
+                        }
+                        if (texts > 0 && others === 0) {
+                            typed = { kind: "col", c: valuesColumn(per), ty: { kind: "text" } };
+                        }
+                        break;
+                    }
+                    case "one": { break; } case "col": { break; }
+                }
+                switch (typed.kind) {
+                    case "col": {
+                        const results = typed.c; const resultType = typed.ty;
+                        let rows: Vec<u32> = new Array(n).fill(0u);
+                        for (const i of range(0, n)) {
+                            if (isNullAt(nulls, i) || nullAt === 0) {
+                                rows[i] = u64(nullAt);
+                            } else {
+                                rows[i] = codes[i];
+                            }
+                        }
+                        return Reg.col(results.gather(rows), resultType);
+                    }
+                    case "one": { break; } case "vals": { break; }
+                }
+                let out: Vec<Value> = [];
+                for (const i of range(0, n)) {
+                    if (isNullAt(nulls, i) || nullAt === 0) {
+                        out.push(nullValue);
+                    } else {
+                        out.push(per[i64(codes[i])]);
+                    }
+                }
+                return regOf(out);
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+
+/** A distance function between a vector column and one vector, for the whole batch at once
+ * (Scalar.vector is its metric); none when the operands are anything else, which the scalar
+ * meaning then handles or reports. */
+function vectorKernel(kernel: i64, l: Reg, r: Reg, n: i64): Option<Reg> {
+    switch (l.kind) {
+        case "one": {
+            switch (r.kind) {
+                case "col": { return vectorKernel(kernel, r, l, n); }
+                case "one": { break; }
+                case "vals": { break; }
+            } break;
+        }
+        case "col": {
+            const c = l.c;
+            if (c.kind === "vector") {
+                const dim = c.dim; const values = c.values; const nulls = c.nulls;
+                switch (r.kind) {
+                    case "one": {
+                        const v = r.v;
+                        if (dim === 0 || v.isNull()) { return undefined; }
+                        const q = vectorOf(v);
+                        if (q !== undefined) {
+                            if (q.length !== dim) { return undefined; }
+                            let metric = kernel; if (kernel === PRODUCT) { metric = IP; }
+                            let d = distancesTo(metric, values, nulls, dim, q);
+                            for (const i of range(0, d.length)) { d[i] = sqlDistance(kernel, d[i]); }
+                            return Reg.col({ kind: "float", values: d, nulls }, { kind: "float" });
+                        } break;
+                    }
+                    case "col": { break; } case "vals": { break; }
+                }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+
+/** The rows of a batch where the boolean register is true. */
+export function selected(r: Reg, n: i64): Vec<u32> {
+    let out: Vec<u32> = [];
+    switch (r.kind) {
+        case "col": {
+            const c = r.c;
+            if (c.kind === "int") { const v = c.values; const nulls = c.nulls; return selectedRows(v, nulls, n); }
+            break;
+        }
+        case "one": {
+            const v = r.v;
+            if (truth(v) === 1) { for (const i of range(0, n)) { out.push(u64(i)); } }
+            return out;
+        }
+        case "vals": { break; }
+    }
+    for (const i of range(0, n)) { if (truth(regAt(r, i)) === 1) { out.push(u64(i)); } }
+    return out;
+}
+
+/** How many rows of a batch the boolean register keeps: `selected(r, n).length` without the rows. */
+export function selectedCount(r: Reg, n: i64): i64 {
+    switch (r.kind) {
+        case "col": {
+            const c = r.c;
+            if (c.kind === "int") { const v = c.values; const nulls = c.nulls; return countSelectedRows(v, nulls, n); }
+            break;
+        }
+        case "one": { const v = r.v; if (truth(v) === 1) { return n; } return 0; }
+        case "vals": { break; }
+    }
+    return selected(r, n).length;
+}
+
+/** A register as a column of `n` rows of its own type, for batches built from expressions. */
+export function regColumn(r: Reg, n: i64): Column {
+    switch (r.kind) {
+        case "col": { const c = r.c; return c; }
+        case "one": { const v = r.v; return valuesColumn(filledValues(v, n)); }
+        case "vals": { const vs = r.vs; return valuesColumn(vs); }
+    }
+}
+export function regType(r: Reg): Type {
+    switch (r.kind) {
+        case "col": { const ty = r.ty; return ty; }
+        case "one": { const v = r.v; return valueType(v); }
+        case "vals": {
+            const vs = r.vs;
+            const matched = regOf(vs);
+            switch (matched.kind) {
+                case "col": { const ty = matched.ty; return ty; }
+                case "one": { break; }
+                case "vals": { break; }
+            }
+            return { kind: "text" };
+        }
+    }
+}
+function filledValues(v: Value, n: i64): Vec<Value> {
+    let out: Vec<Value> = [];
+    for (const i of range(0, n)) { out.push(v); }
+    return out;
+}
+export function valueType(v: Value): Type {
+    switch (v.kind) {
+        case "int": { return { kind: "int" }; }
+        case "float": { return { kind: "float" }; }
+        case "boolean": { return { kind: "boolean" }; }
+        case "vector": { const e = v.v; return { kind: "vector", dim: e.length }; }
+        case "text": { return { kind: "text" }; }
+        case "null": { return { kind: "text" }; }
+        case "decimal": { const dc = v.d; return { kind: "decimal", scale: decScale(dc) }; }
+        case "blob": { return { kind: "blob" }; }
+        case "temporal": { const u = v.unit; return { kind: "temporal", unit: u }; }
+    }
+}
+/** Values as one column. Heterogeneous expression results retain their value kinds. */
+export function valuesColumn(vs: Vec<Value>): Column {
+    const matched = regOf(vs);
+    switch (matched.kind) {
+        case "col": { const c = matched.c; return c; }
+        case "one": { break; }
+        case "vals": {
+            const xs = matched.vs;
+            for (const v of xs) { if (!v.isNull() && v.kind !== "text") { return { kind: "mixed", values: xs }; } }
+            break;
+        }
+    }
+    // Text (or all NULL) columns are dictionaries.
+    let codes: Vec<u32> = [];
+    let dict: Vec<string> = [];
+    let lookup = new Map<string, i64>();
+    let nulls = b"";
+    let anyNull = false;
+    for (const v of vs) { if (v.isNull()) { anyNull = true; } }
+    for (const v of vs) {
+        if (v.isNull()) { codes.push(0u); if (anyNull) { nulls.push(1u); } continue; }
+        const t = asText(v);
+        const next = dict.length;
+        const code = lookup.merge(t, next, (old) => { return old; });
+        if (code === next) { dict.push(t); }
+        codes.push(u64(code));
+        if (anyNull) { nulls.push(0u); }
+    }
+    return { kind: "text", codes, dict: textsOf(dict), sorted: false, nulls };
+}

@@ -1,0 +1,1133 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/gemm_dc: datacenter GPU tensor-core GEMM kernels and OCP MXFP4 online activation quantization.
+// Covers:
+//   - mxKernel:            barrier-free, division-free OCP MXFP4 (E2M1 + UE8M0) activation quantizer
+//   - gemmWgmmaFp8Kernel:  NVIDIA Hopper H100 (sm_90a) WGMMA m64n64k32 FP8 GEMM
+//   - gemmTcgen05Kernel:   NVIDIA Blackwell Datacenter B200 (sm_100a) & B300/GB300 (sm_103a) tcgen05 TMEM GEMM
+//   - gemmCdnaMx4Kernel:   AMD Instinct MI355X (gfx950) wave64 native MXFP4 mfma.scale.16x16x128 GEMM
+//   - gemmCdnaFp8Kernel:   AMD Instinct MI300X/MI355X (gfx942/gfx950) wave64 native FP8 mfma.16x16x32 GEMM
+import * as Math from "vok/math";
+import {F8, GROUP, MX4, NV4, isFp4, roundUp, ue8m0F32} from "../quant.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {GEMM_WARPS} from "./schedule.vok";
+import {DeviceLinear} from "./state.vok";
+import {MoeActSpec} from "./plan.vok";
+
+/** Stage width (K elements) for MXFP4 / datacenter block-scaled tensor core pipelines. */
+export const DC_STAGE: i64 = 128;
+
+/** Layout of OCP MXFP4 quantized activations in W_X8 (`lines` padded row stride, `codes` E2M1 nibbles, `scales` UE8M0). */
+export type MxLayout = { codes: u64; scales: u64; lines: i64; };
+
+/** Computes aligned addresses for OCP MXFP4 quantized activations of `rows` rows × `kk` inputs starting at `at`. */
+export function mxLayout(at: u64, maxRows: i64, rows: i64, kk: i64): MxLayout {
+    const lines = Math.maxI64(roundUp(rows, 64), roundUp(maxRows, 16));
+    const staged = roundUp(kk, DC_STAGE);
+    const codes = at;
+    const scales = codes + u64(roundUp(lines * staged / 2, 16));
+    return { codes: codes, scales: scales, lines: lines };
+}
+
+/** Barrier-free, division-free OCP MXFP4 activation quantizer:
+ * 1 workgroup (256 threads = 8 warps) per row `r` of `x` (`kk` F32 inputs, multiple of 64).
+ * Each warp quantizes 1 block of 32 consecutive floats:
+ *   - 5-step warp butterfly amax (zero SMEM, zero CTA barriers)
+ *   - Exact ceiling power-of-2 UE8M0 exponent `e = clamp(ceil(log2(amax / 6)) + 127, 0, 254)`
+ *   - Division-free inverse scale `2^(127 - e) = bits(F32, (254 - e) << 23)`
+ *   - Packs 32 E2M1 nibbles into 4 × I32 words (`codes`) and 1 UE8M0 byte (`scales`).
+ * When `swizzle` is true, writes 16-byte runs in the `sm_120a`/`sm_121a` `mmaLoadB` XOR swizzle order (staged by `DC_STAGE`);
+ * when false, writes contiguous `[row, kk/8]` words and `[row, kk/32]` UE8M0 bytes for `tcgen05` and `gfx950`. */
+export function mxKernel(kk: i64, swizzle: bool = true): Kernel {
+    assert(kk % 64 === 0);
+    let k = K.kernel(swizzle ? "mx_quant_swz" : "mx_quant_lin", 256);
+    const q = k.buffer("q", K.E_I32);
+    const sc = k.buffer("scales", K.E_U8);
+    const x = k.buffer("x", K.E_F32);
+    const lines = k.scalar("lines");
+    const r = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const blocks = kk / 32;
+    const staged = roundUp(kk, DC_STAGE) / 32;
+    const rowBase = k.mul(r, k.long(kk));
+    const b = k.repeat(warp, k.long(staged), k.long(8));
+    const inside = k.lt(b, k.long(blocks));
+    const col = k.add(k.mul(b, k.long(32)), lane);
+    const xv = k.select(inside, k.load(x, k.add(rowBase, k.min(col, k.long(kk - 1)))), k.float(0.0));
+    const amax = k.warpMax(k.abs(xv));
+    // Ceiling power-of-2 UE8M0 exponent: for amax/6, add 0x007FFFFF before shifting right by 23.
+    const raw = k.bits(K.I32, k.div(amax, k.float(6.0)));
+    const expRaw = k.ushr(k.add(raw, k.int(0x007FFFFF)), k.int(23));
+    const expClamp = k.min(k.max(expRaw, k.int(0)), k.int(254));
+    const exp = k.select(k.gt(amax, k.float(0.0)), expClamp, k.int(0));
+    // Division-free reciprocal scale: 2^(127 - exp) = bits(F32, (254 - exp) << 23).
+    const inv = k.select(k.gt(amax, k.float(0.0)), k.bits(K.F32, k.shl(k.sub(k.int(254), exp), k.int(23))), k.float(0.0));
+    const scaled = k.mul(xv, inv);
+    // Branchless round-to-nearest E2M1 code (0..15) per lane.
+    const av = k.abs(scaled);
+    const m1 = k.select(k.le(av, k.float(0.25)), k.int(0), k.int(1));
+    const m2 = k.select(k.lt(av, k.float(0.75)), m1, k.int(2));
+    const m3 = k.select(k.le(av, k.float(1.25)), m2, k.int(3));
+    const m4 = k.select(k.lt(av, k.float(1.75)), m3, k.int(4));
+    const m5 = k.select(k.le(av, k.float(2.5)), m4, k.int(5));
+    const m6 = k.select(k.lt(av, k.float(3.5)), m5, k.int(6));
+    const mag = k.select(k.le(av, k.float(5.0)), m6, k.int(7));
+    const sign = k.select(k.lt(scaled, k.float(0.0)), k.int(8), k.int(0));
+    const nib = k.or(mag, sign);
+    // Pack 8 consecutive lanes into 1 I32 word via warp shuffles (lanes 0, 8, 16, 24 own words 0..3).
+    const n1 = k.shuffleXor(nib, 1);
+    const pair = k.or(nib, k.shl(n1, k.int(4)));
+    const p2 = k.shuffleXor(pair, 2);
+    const quad = k.or(pair, k.shl(p2, k.int(8)));
+    const q4 = k.shuffleXor(quad, 4);
+    const word = k.or(quad, k.shl(q4, k.int(16)));
+    const isWriter = k.eq(k.and(lane, k.long(7)), k.long(0));
+    const wIdx = k.ushr(lane, k.long(3)); // 0..3 within the 32-element block
+    if (swizzle) {
+        const st = k.ushr(b, k.long(2)); // 4 blocks of 32 per 128-K stage
+        const j = k.and(b, k.long(3));   // 0..3 within stage
+        const line = k.add(k.mul(st, lines), r);
+        const run = k.xor(j, k.and(k.ushr(r, k.long(1)), k.long(3)));
+        k.when(isWriter);
+        k.store(q, k.add(k.mul(line, k.long(16)), k.add(k.mul(run, k.long(4)), wIdx)), word);
+        k.end();
+        k.when(k.eq(lane, k.long(0)));
+        k.store(sc, k.add(k.mul(line, k.long(4)), j), exp);
+        k.end();
+    } else {
+        k.when(k.both(inside, isWriter));
+        k.store(q, k.add(k.mul(r, k.long(kk / 8)), k.add(k.mul(b, k.long(4)), wIdx)), word);
+        k.end();
+        k.when(k.both(inside, k.eq(lane, k.long(0))));
+        k.store(sc, k.add(k.mul(r, k.long(blocks)), b), exp);
+        k.end();
+    }
+    k.next();
+    return k;
+}
+
+/** Stores a complete product or one split-K partial. Only the complete product may accumulate into y. */
+function dcStore(
+    k: mut Kernel, y: i64, tok: i64, col: i64, stride: i64, n: i64, count: i64, split: i64, splits: i64, add: bool, v: i64
+): void {
+    let at = k.add(k.mul(tok, k.long(stride)), col);
+    if (splits > 1) { at = k.add(at, k.mul(split, k.mul(count, k.long(n)))); }
+    k.store(y, at, add && splits === 1 ? k.add(k.load(y, at), v) : v);
+}
+
+/** Word offset in a K-major, unswizzled 64 x 32-byte WGMMA operand.
+ * Each 128-byte core holds eight rows of 16 bytes. The two K slices are 1024 bytes apart. */
+function wgmmaFp8Word(k: mut Kernel, row: i64, word: i64): i64 {
+    const slice = k.ushr(word, k.long(2));
+    return k.add(k.mul(slice, k.long(256)), k.add(k.mul(row, k.long(4)), k.and(word, k.long(3))));
+}
+
+/** Hopper H100 (sm_90a) Warpgroup-MMA FP8 GEMM kernel:
+ * 128 threads (1 warpgroup = 4 warps) per CTA, computing 64 output rows (4 blocks of 16) × 64 token rows per CTA
+ * using asynchronous `wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3` fed by four shared memory stages.
+ * Accumulates exact per-GROUP (128-K) weight scales in F32 and applies per-row activation `xscale` in epilogue. */
+export function gemmWgmmaFp8Kernel(
+    n: i64, kk: i64, splits: i64, add: bool, stride: i64 = 0, halfOut: bool = false
+): Kernel {
+    assert(n % 64 === 0 && kk % GROUP === 0 && (stride === 0 || splits === 1));
+    const ys = stride > 0 ? stride : n;
+    const stages: i64 = 4;
+    const groups = kk / GROUP;
+    const chunks = kk / 64;
+    let k = K.kernel("gemm_wgmma_fp8", 128);
+    const y = k.buffer("y", halfOut ? K.E_BF16 : K.E_F32);
+    const x = k.buffer("x", K.E_I32);       // E4M3 packed 4/word [count, kk/4]
+    const codes = k.buffer("codes", K.E_I32); // E4M3 in lane order [n/16, kk/64, 32*8 words]
+    const scales = k.buffer("scales", K.E_F16);
+    const book = k.buffer("book", K.E_F32);
+    const xscale = k.buffer("xscale", K.E_F32);
+    const count = k.scalar("count");
+    // SMEM staging: 4 stages × (64×32 A bytes + 64×32 B bytes) = 16 KiB/CTA (zero accumulator spillback!).
+    const smA = k.workgroup(K.E_I32, stages * 64 * 8); // 64 rows × 32 bytes = 512 I32/stage
+    const smB = k.workgroup(K.E_I32, stages * 64 * 8); // 64 tokens × 32 bytes = 512 I32/stage
+    const b = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const nTiles = n / 64;
+    const mTiles = k.udiv(k.add(count, k.long(63)), k.long(64));
+    const ks = splits > 1 ? k.urem(b, k.long(splits)) : k.long(0);
+    const tile = splits > 1 ? k.udiv(b, k.long(splits)) : b;
+    // 2D L2 swizzle (strips of 8 N-tiles) for optimal L2 weight/activation reuse on H100's 50 MB L2.
+    const strip = k.udiv(tile, k.mul(k.long(8), mTiles));
+    const inStrip = k.urem(tile, k.mul(k.long(8), mTiles));
+    const nb0 = k.mul(strip, k.long(8));
+    const sw = k.min(k.long(8), k.sub(k.long(nTiles), nb0));
+    const mb = k.udiv(inStrip, sw);
+    const nb = k.add(nb0, k.urem(inStrip, sw));
+    const per = (groups + splits - 1) / splits;
+    const g0 = k.mul(ks, k.long(per));
+    const g1 = k.min(k.add(g0, k.long(per)), k.long(groups));
+    const firstTok = k.mul(mb, k.long(64));
+    const firstRow = k.mul(nb, k.long(64));
+    // 32 F32 accumulators (4 × mmaZero) for zero-spill m64n64k32 WGMMA across 128 threads.
+    let tot: Vec<i64> = [];
+    for (const _ of range(0, 32)) { tot.push(k.variable(k.float(0.0))); }
+    const descABase = k.smemMatrixDesc(smA, k.long(0), 1024, 128, 0);
+    const descBBase = k.smemMatrixDesc(smB, k.long(0), 1024, 128, 0);
+    let fp8RegList = "";
+    for (const ti of range(0, 4)) {
+        for (const r of range(0, 8)) {
+            if (fp8RegList.length > 0) { fp8RegList = `${fp8RegList},`; }
+            fp8RegList = `${fp8RegList}$${ti + 1}.${r}`;
+        }
+    }
+    const gi = k.repeat(g0, g1, k.long(1));
+    // Group accumulators cleared per 128-K scale group (4 × 32-K pipelined WGMMA steps, zero SMEM spill!).
+    let gAcc: Vec<i64> = [];
+    for (const _ of range(0, 4)) { gAcc.push(k.variable(k.mmaZero())); }
+    for (const s of range(0, 4)) {
+        const stOff = s * 512;
+        const kStep = k.add(k.mul(gi, k.long(4)), k.long(s));
+        // Load 64 tokens × 32 E4M3 bytes = 512 I32 words (4 words/thread across 128 threads).
+        for (const j of range(0, 4)) {
+            const idx = k.add(t, k.long(128 * j));
+            const rTok = k.ushr(idx, k.long(3)); // 0..63
+            const wCol = k.and(idx, k.long(7));  // 0..7 (32 bytes)
+            const tok = k.add(firstTok, rTok);
+            const ok = k.lt(tok, count);
+            const xAt = k.add(k.mul(k.select(ok, tok, k.long(0)), k.long(kk / 4)), k.add(k.mul(kStep, k.long(8)), wCol));
+            k.sstore(smB, k.add(k.long(stOff), wgmmaFp8Word(k, rTok, wCol)), k.select(ok, k.load(x, xAt), k.int(0)));
+        }
+        // Unpack four blocks of 16 rows from the lane-ordered weights into the descriptor's core matrices.
+        const rb = k.add(k.mul(nb, k.long(4)), warp);
+        const chunk = k.ushr(kStep, k.long(1));
+        const halfC = k.and(kStep, k.long(1));
+        const cBase = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), chunk), k.long(32)), lane), k.long(8));
+        const wOff = k.mul(halfC, k.long(4));
+        const v4 = k.load4(codes, k.add(cBase, wOff), k.truth(true));
+        const w0 = k.lane(v4, 0); const w1 = k.lane(v4, 1); const w2 = k.lane(v4, 2); const w3 = k.lane(v4, 3);
+        const r0 = k.add(k.mul(warp, k.long(16)), g);
+        const r1 = k.add(r0, k.long(8));
+        const lo0 = k.or(k.and(w0, k.int(0xFFFF)), k.shl(k.and(w1, k.int(0xFFFF)), k.int(16)));
+        const hi0 = k.or(k.ushr(w0, k.int(16)), k.and(w1, k.int(-65536)));
+        const lo1 = k.or(k.and(w2, k.int(0xFFFF)), k.shl(k.and(w3, k.int(0xFFFF)), k.int(16)));
+        const hi1 = k.or(k.ushr(w2, k.int(16)), k.and(w3, k.int(-65536)));
+        k.sstore(smA, k.add(k.long(stOff), wgmmaFp8Word(k, r0, q)), lo0);
+        k.sstore(smA, k.add(k.long(stOff), wgmmaFp8Word(k, r1, q)), hi0);
+        k.sstore(smA, k.add(k.long(stOff + 256), wgmmaFp8Word(k, r0, q)), lo1);
+        k.sstore(smA, k.add(k.long(stOff + 256), wgmmaFp8Word(k, r1, q)), hi1);
+        // Each writer orders its generic stores before the async proxy (wgmma) first, then the barrier publishes them.
+        k.asyncProxyFence();
+        k.barrier();
+        const dA = k.add(descABase, k.long((stOff * 4) >> 4));
+        const dB = k.add(descBBase, k.long((stOff * 4) >> 4));
+        const clearFlag = s === 0 ? 0 : 1;
+        k.wgmmaFp8MmaAsync(gAcc, fp8RegList, dA, dB, clearFlag);
+    }
+    k.wgmmaWait(0);
+    k.barrier();
+    // Apply per-128-K group F16 weight scale to each thread's rows (row0 = warp*16 + g, row1 = warp*16 + g + 8).
+    const rbSelf = k.add(k.mul(nb, k.long(4)), warp);
+    const sAt = k.mul(k.add(k.mul(rbSelf, k.long(groups)), gi), k.long(16));
+    const sc0 = k.to(K.F32, k.load(scales, k.add(sAt, g)));
+    const sc1 = k.to(K.F32, k.load(scales, k.add(sAt, k.add(g, k.long(8)))));
+    for (const ti of range(0, 4)) {
+        const part = k.get(gAcc[ti]);
+        for (const r of range(0, 8)) {
+            const sc = ((r >> 1) & 1) === 0 ? sc0 : sc1;
+            const rIdx = 8 * ti + r;
+            k.set(tot[rIdx], k.fma(k.mmaGet(part, r), sc, k.get(tot[rIdx])));
+        }
+    }
+    k.next();
+    // Epilogue: multiply by token `xscale` and store to `y` (or split-K partial buffer).
+    for (const ti of range(0, 4)) {
+        for (const r of range(0, 8)) {
+            const rIdx = 8 * ti + r;
+            const tok = k.add(firstTok, k.add(k.long(16 * ti), k.mmaCol(r)));
+            const outCol = k.add(firstRow, k.add(k.mul(warp, k.long(16)), k.mmaRow(r)));
+            k.when(k.lt(tok, count));
+            let v = k.mul(k.get(tot[rIdx]), k.load(xscale, tok));
+            dcStore(k, y, tok, outCol, ys, n, count, ks, splits, add, v);
+            k.end();
+        }
+    }
+    return k;
+}
+
+/** Blackwell Datacenter B200 (sm_100a) & B300/GB300 (sm_103a) 5th-Gen Tensor Core (`tcgen05` + TMEM) GEMM:
+ * Uses TMEM accumulator allocation (`tcgen05.alloc`), SMEM-backed `tcgen05.mma` (`block16` for NV4, `block32` for MX4),
+ * asynchronous mbarrier completion (`tcgen05.commit`), and vectorized TMEM drain (`tcgen05.ld.sync.aligned.32x32b.x4`).
+ * Fixes the PTX sm_120a/sm_121a-only incompatibility on B200/B300/GB300 while unlocking native 5th-gen Tensor Core throughput. */
+export function gemmTcgen05Kernel(
+    n: i64, kk: i64, format: i64, splits: i64, add: bool, stride: i64 = 0, halfOut: bool = false
+): Kernel {
+    assert((format === NV4 || format === MX4) && kk % 64 === 0 && (stride === 0 || splits === 1));
+    const mx = format === MX4;
+    const ys = stride > 0 ? stride : n;
+    const chunks = kk / 64;
+    let k = K.kernel(mx ? "gemm_tcgen05_mx4" : "gemm_tcgen05_nv4", 128);
+    const y = k.buffer("y", halfOut ? K.E_BF16 : K.E_F32);
+    const x = k.buffer("x", K.E_I32);         // E2M1 packed [count, kk/8]
+    const xSc = k.buffer("xSc", mx ? K.E_U8 : K.E_I32);
+    const xRowSc = k.buffer("xRowSc", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", mx ? K.E_U16 : K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const count = k.scalar("count");
+    // SMEM descriptors for 64×64 FP4 tiles + 64×64 B tiles + scale factor tables + mbarrier + TMEM addr slot.
+    const smA = k.workgroup(K.E_I32, 64 * 8);   // 64 rows × 32 bytes = 2 KiB
+    const smB = k.workgroup(K.E_I32, 64 * 8);   // 64 tokens × 32 bytes = 2 KiB
+    const smSfA = k.workgroup(K.E_I32, 64);     // 64 rows × 1 scale word
+    const smSfB = k.workgroup(K.E_I32, 64);     // 64 tokens × 1 scale word
+    const tmemSlot = k.workgroup(K.E_I32, 4);
+    const mbar = k.workgroup(K.E_I64, 2);
+    const b = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const nTiles = (n + 63) / 64;
+    const mTiles = k.udiv(k.add(count, k.long(63)), k.long(64));
+    const ks = splits > 1 ? k.urem(b, k.long(splits)) : k.long(0);
+    const tile = splits > 1 ? k.udiv(b, k.long(splits)) : b;
+    const mb = k.urem(tile, mTiles);
+    const nb = k.udiv(tile, mTiles);
+    const per = (chunks + splits - 1) / splits;
+    const c0 = k.mul(ks, k.long(per));
+    const c1 = k.min(k.add(c0, k.long(per)), k.long(chunks));
+    const firstTok = k.mul(mb, k.long(64));
+    const firstRow = k.mul(nb, k.long(64));
+    // Allocate 128 columns of Blackwell Tensor Memory (TMEM): cols 0..63 = 64×64 F32 D, cols 64..67 = SFA, cols 68..71 = SFB.
+    k.when(k.eq(warp, k.long(0)));
+    k.tcgen05Alloc(tmemSlot, k.long(0), 128);
+    k.when(k.eq(lane, k.long(0)));
+    k.mbarrierInit(mbar, k.long(0), 1);
+    k.end();
+    k.end();
+    k.fenceBarriers();
+    k.barrier();
+    const tmemAddr = k.sload(tmemSlot, k.long(0));
+    const tmemSfA = k.add(tmemAddr, k.int(64));
+    const tmemSfB = k.add(tmemAddr, k.int(68));
+    const descA = k.smemMatrixDesc(smA, k.long(0), 256, 256, 0);
+    const descB = k.smemMatrixDesc(smB, k.long(0), 256, 256, 0);
+    // Instruction descriptor for tcgen05.mma m64n64k64 E2M1×E2M1 -> F32 (bitfields per PTX 8.8 ISA).
+    const idesc = mx ? 0x00404010 : 0x00404014;
+    const scaleVec = mx ? "scale_vec::2X" : "scale_vec::4X";
+    const phaseVar = k.variable(k.long(0));
+    const firstVar = k.variable(k.int(0));
+    const ci = k.repeat(c0, c1, k.long(1));
+    // Load 64 rows × 32B weights (4 blocks of 16, warp w = block nb*4 + w) and their scales into SMEM.
+    const rbRaw = k.add(k.mul(nb, k.long(4)), warp);
+    const rbSafe = k.min(rbRaw, k.long(n / 16 - 1));
+    const wBase = k.mul(k.add(k.mul(k.add(k.mul(rbSafe, k.long(chunks)), ci), k.long(32)), lane), k.long(4));
+    const wv = k.load4(codes, wBase, k.truth(true));
+    for (const j of range(0, 4)) {
+        k.sstore(smA, k.add(k.mul(warp, k.long(128)), k.add(k.mul(lane, k.long(4)), k.long(j))), k.lane(wv, j));
+    }
+    k.when(k.lt(lane, k.long(16)));
+    const sAt = k.add(k.mul(k.add(k.mul(rbSafe, k.long(chunks)), ci), k.long(16)), lane);
+    const sw = mx ? k.to(K.I32, k.load(scales, sAt)) : k.load(scales, sAt);
+    k.sstore(smSfA, k.add(k.mul(warp, k.long(16)), lane), sw);
+    k.end();
+    // Load 64 tokens × 32B quantized activations and scales into SMEM.
+    for (const j of range(0, 4)) {
+        const idx = k.add(t, k.long(128 * j));
+        const rTok = k.ushr(idx, k.long(3));
+        const wCol = k.and(idx, k.long(7));
+        const tok = k.add(firstTok, rTok);
+        const ok = k.lt(tok, count);
+        const xAt = k.add(k.mul(k.select(ok, tok, k.long(0)), k.long(kk / 8)), k.add(k.mul(ci, k.long(8)), wCol));
+        k.sstore(smB, idx, k.select(ok, k.load(x, xAt), k.int(0)));
+    }
+    k.when(k.lt(t, k.long(64)));
+    const tokS = k.add(firstTok, t);
+    const okS = k.lt(tokS, count);
+    if (mx) {
+        const s0 = k.select(okS, k.to(K.I32, k.load(xSc, k.add(k.mul(k.select(okS, tokS, k.long(0)), k.long(kk / 32)), k.mul(ci, k.long(2))))), k.int(0));
+        const s1 = k.select(okS, k.to(K.I32, k.load(xSc, k.add(k.mul(k.select(okS, tokS, k.long(0)), k.long(kk / 32)), k.add(k.mul(ci, k.long(2)), k.long(1))))), k.int(0));
+        k.sstore(smSfB, t, k.or(s0, k.shl(s1, k.int(8))));
+    } else {
+        k.sstore(smSfB, t, k.select(okS, k.load(xSc, k.add(k.mul(k.select(okS, tokS, k.long(0)), k.long(chunks)), ci)), k.int(0)));
+    }
+    k.end();
+    k.barrier();
+    // Single-thread issue of tcgen05.mma + mbarrier commit on warp 0 lane 0.
+    k.when(k.eq(t, k.long(0)));
+    k.tcgen05Mma(tmemAddr, descA, descB, k.int(idesc), k.ne(k.get(firstVar), k.int(0)), "mxf4nvf4", tmemSfA, tmemSfB, scaleVec);
+    k.tcgen05Commit(mbar, k.long(0));
+    k.end();
+    const phase = k.get(phaseVar);
+    k.mbarrierWait(mbar, k.long(0), phase);
+    k.set(phaseVar, k.xor(phase, k.long(1)));
+    k.set(firstVar, k.int(1));
+    k.barrier();
+    k.next();
+    // Drain 64×64 accumulators from TMEM via 16 vectorized tcgen05.ld.sync.aligned.32x32b.x4 calls.
+    k.tcgen05FenceAfter();
+    const rowIn64 = k.and(t, k.long(63));
+    const outCol = k.add(firstRow, rowIn64);
+    const liveRow = k.lt(outCol, k.long(n));
+    const rowScale = mx ? k.float(1.0) : k.select(liveRow, k.load(book, k.min(outCol, k.long(n - 1))), k.float(0.0));
+    for (const c4 of range(0, 16)) {
+        const colAddr = k.add(tmemAddr, k.int(c4 * 4));
+        const vals = k.tcgen05Ld4(colAddr);
+        for (const j of range(0, 4)) {
+            const tok = k.add(firstTok, k.long(c4 * 4 + j));
+            k.when(k.both(liveRow, k.lt(tok, count)));
+            let v = vals[j];
+            if (!mx) { v = k.mul(k.mul(v, rowScale), k.load(xRowSc, tok)); }
+            dcStore(k, y, tok, outCol, ys, n, count, ks, splits, add, v);
+            k.end();
+        }
+    }
+    k.barrier();
+    k.when(k.eq(warp, k.long(0)));
+    k.tcgen05Dealloc(tmemAddr, 128);
+    k.tcgen05Relinquish();
+    k.end();
+    return k;
+}
+
+/** AMD Instinct MI355X (gfx950, CDNA4) Wave64 Native MXFP4 MFMA GEMM kernel:
+ * 256 threads (4 waves of 64 lanes) per CTA, 2-stage double-buffered LDS (fits cleanly inside MI355X 160 KiB LDS),
+ * executing native `llvm.amdgcn.mfma.scale.f32.16x16x128.f8f6f4` (128 K elements per instruction!). */
+export function gemmCdnaMx4Kernel(
+    n: i64, kk: i64, tiles: i64, splits: i64, add: bool, stride: i64 = 0, halfOut: bool = false
+): Kernel {
+    assert(kk % 128 === 0 && (stride === 0 || splits === 1));
+    const ys = stride > 0 ? stride : n;
+    const waves: i64 = 4; // 4 × wave64 = 256 threads
+    const bn = 16 * tiles;
+    const stages = kk / 128;
+    const chunks = kk / 64;
+    let k = K.kernel("gemm_cdna_mx4", 64 * waves);
+    const y = k.buffer("y", halfOut ? K.E_BF16 : K.E_F32);
+    const x = k.buffer("x", K.E_I32);       // E2M1 linear [count, kk/8]
+    const xSc = k.buffer("xSc", K.E_U8);    // UE8M0 linear [count, kk/32]
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", K.E_U16);
+    const count = k.scalar("count");
+    // Double-buffered LDS for 128-K X codes (16 I32/row) + UE8M0 scales (1 I32/row holding 4 bytes).
+    const xs = k.workgroup(K.E_I32, 2 * bn * 16);
+    const xsw = k.workgroup(K.E_I32, 2 * bn);
+    const b = k.gid(); const t = k.tid();
+    const wave = k.ushr(t, k.long(6)); const lane = k.and(t, k.long(63));
+    const rowL = k.and(lane, k.long(15)); const kGrp = k.ushr(lane, k.long(4)); // 0..3 (each covers 32 K)
+    const blocks = n / 16;
+    const nGroups = (blocks + waves - 1) / waves;
+    const mTiles = k.udiv(k.add(count, k.long(bn - 1)), k.long(bn));
+    const ks = splits > 1 ? k.urem(b, k.long(splits)) : k.long(0);
+    const tile = splits > 1 ? k.udiv(b, k.long(splits)) : b;
+    const mb = k.urem(tile, mTiles);
+    const nb = k.udiv(tile, mTiles);
+    const per = (stages + splits - 1) / splits;
+    const s0 = k.mul(ks, k.long(per));
+    const s1 = k.min(k.add(s0, k.long(per)), k.long(stages));
+    const rb0 = k.add(k.mul(nb, k.long(waves)), wave);
+    const live = k.lt(rb0, k.long(blocks));
+    const rb = k.min(rb0, k.long(blocks - 1));
+    const firstTok = k.mul(mb, k.long(bn));
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, tiles)) { acc.push(k.variable(k.mmaZero())); }
+    const si = k.repeat(s0, s1, k.long(1));
+    const buf = k.and(k.sub(si, s0), k.long(1));
+    const xsOff = k.mul(buf, k.long(bn * 16));
+    const xswOff = k.mul(buf, k.long(bn));
+    // Stage `bn` tokens × 128 K (16 I32/row) + 4 UE8M0 scale bytes (1 I32/row) into LDS.
+    const totalWords = bn * 16;
+    for (const j of range(0, (totalWords + 255) / 256)) {
+        const idx = k.add(t, k.long(256 * j));
+        if (totalWords % 256 !== 0) { k.when(k.lt(idx, k.long(totalWords))); }
+        const rTok = k.ushr(idx, k.long(4));
+        const wCol = k.and(idx, k.long(15));
+        const tok = k.add(firstTok, rTok);
+        const ok = k.lt(tok, count);
+        const xAt = k.add(k.mul(k.select(ok, tok, k.long(0)), k.long(kk / 8)), k.add(k.mul(si, k.long(16)), wCol));
+        k.sstore(xs, k.add(xsOff, idx), k.select(ok, k.load(x, xAt), k.int(0)));
+        if (totalWords % 256 !== 0) { k.end(); }
+    }
+    for (const j of range(0, (bn + 255) / 256)) {
+        const rTok = k.add(t, k.long(256 * j));
+        k.when(k.lt(rTok, k.long(bn)));
+        const tok = k.add(firstTok, rTok);
+        const ok = k.lt(tok, count);
+        const scBase = k.add(k.mul(k.select(ok, tok, k.long(0)), k.long(kk / 32)), k.mul(si, k.long(4)));
+        let packSc = k.int(0);
+        for (const q4 of range(0, 4)) {
+            const sb = k.select(ok, k.to(K.I32, k.load(xSc, k.add(scBase, k.long(q4)))), k.int(0));
+            packSc = k.or(packSc, k.shl(sb, k.int(8 * q4)));
+        }
+        k.sstore(xsw, k.add(xswOff, rTok), packSc);
+        k.end();
+    }
+    k.barrier();
+    // Load 16 rows × 128 K of MX4 weights (2 consecutive 64-K chunks) + 4 UE8M0 scales per row.
+    const cLo = k.mul(si, k.long(2));
+    const cHi = k.add(cLo, k.long(1));
+    const scLo = k.to(K.I32, k.load(scales, k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), cLo), k.long(16)), rowL)));
+    const scHi = k.to(K.I32, k.load(scales, k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), cHi), k.long(16)), rowL)));
+    const aScaleWord = k.and(k.to(K.I64, k.or(scLo, k.shl(scHi, k.int(16)))), k.long(0xFFFFFFFF));
+    // Lane (rowL, kGrp) loads 32 E2M1 codes (4 I32, q = 0..3) for row `rowL` at K-group `kGrp` (0..3 -> chunks cLo/cHi).
+    const chunkUse = k.add(cLo, k.ushr(kGrp, k.long(1)));
+    const kHalf = k.and(kGrp, k.long(1));
+    const g8 = k.and(rowL, k.long(7));
+    const hiRow = k.ushr(rowL, k.long(3));
+    const wIdx = k.add(k.mul(kHalf, k.long(2)), hiRow);
+    const lane0 = k.mul(g8, k.long(4));
+    const base0 = k.add(k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), chunkUse), k.long(32)), lane0), k.long(4)), wIdx);
+    const vA0 = k.load(codes, base0);
+    const vA1 = k.load(codes, k.add(base0, k.long(4)));
+    const vA2 = k.load(codes, k.add(base0, k.long(8)));
+    const vA3 = k.load(codes, k.add(base0, k.long(12)));
+    const aTile = k.mmaWords([vA0, vA1, vA2, vA3], K.E_E2M1X4);
+    for (const ti of range(0, tiles)) {
+        const bRow = k.add(k.long(16 * ti), rowL);
+        const bOff = k.add(xsOff, k.add(k.mul(bRow, k.long(16)), k.mul(kGrp, k.long(4))));
+        const b0 = k.sload(xs, bOff);
+        const b1 = k.sload(xs, k.add(bOff, k.long(1)));
+        const b2 = k.sload(xs, k.add(bOff, k.long(2)));
+        const b3 = k.sload(xs, k.add(bOff, k.long(3)));
+        const bTile = k.mmaWords([b0, b1, b2, b3], K.E_E2M1X4);
+        const bScaleWord = k.shl(k.and(k.to(K.I64, k.sload(xsw, k.add(xswOff, bRow))), k.long(0xFFFFFFFF)), k.long(32));
+        k.set(acc[ti], k.mmaScaledMx(aTile, bTile, k.get(acc[ti]), k.or(aScaleWord, bScaleWord)));
+    }
+    k.barrier();
+    k.next();
+    k.when(live);
+    for (const ti of range(0, tiles)) {
+        const vAcc = k.get(acc[ti]);
+        for (const rIdx of range(0, 4)) {
+            const tok = k.add(firstTok, k.add(k.long(16 * ti), k.add(k.mul(kGrp, k.long(4)), k.long(rIdx))));
+            const outCol = k.add(k.mul(rb, k.long(16)), rowL);
+            k.when(k.lt(tok, count));
+            let v = k.mmaGet(vAcc, rIdx);
+            dcStore(k, y, tok, outCol, ys, n, count, ks, splits, add, v);
+            k.end();
+        }
+    }
+    k.end();
+    return k;
+}
+
+/** AMD Instinct MI300X/MI355X (gfx942/gfx950, CDNA3/4) Wave64 Native FP8 MFMA GEMM kernel:
+ * 256 threads (4 waves of 64 lanes), executing `llvm.amdgcn.mfma.f32.16x16x32.fp8.fp8` with per-128-K group scales. */
+export function gemmCdnaFp8Kernel(
+    n: i64, kk: i64, tiles: i64, splits: i64, add: bool, stride: i64 = 0, halfOut: bool = false
+): Kernel {
+    assert(kk % GROUP === 0 && (stride === 0 || splits === 1));
+    const ys = stride > 0 ? stride : n;
+    const waves: i64 = 4;
+    const bn = 16 * tiles;
+    const groups = kk / GROUP;
+    const chunks = kk / 64;
+    let k = K.kernel("gemm_cdna_fp8", 64 * waves);
+    const y = k.buffer("y", halfOut ? K.E_BF16 : K.E_F32);
+    const x = k.buffer("x", K.E_I32);         // E4M3 packed 4/word [count, kk/4]
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", K.E_F16);
+    const book = k.buffer("book", K.E_F32);
+    const xscale = k.buffer("xscale", K.E_F32);
+    const count = k.scalar("count");
+    // Double-buffered LDS for 32-K FP8 X tiles (8 I32/row = 32 bytes/row).
+    const xs = k.workgroup(K.E_I32, 2 * bn * 8);
+    const b = k.gid(); const t = k.tid();
+    const wave = k.ushr(t, k.long(6)); const lane = k.and(t, k.long(63));
+    const rowL = k.and(lane, k.long(15)); const kGrp = k.ushr(lane, k.long(4)); // 0..3 (8 bytes each -> 32 K)
+    const blocks = n / 16;
+    const mTiles = k.udiv(k.add(count, k.long(bn - 1)), k.long(bn));
+    const ks = splits > 1 ? k.urem(b, k.long(splits)) : k.long(0);
+    const tile = splits > 1 ? k.udiv(b, k.long(splits)) : b;
+    const mb = k.urem(tile, mTiles);
+    const nb = k.udiv(tile, mTiles);
+    const per = (groups + splits - 1) / splits;
+    const g0 = k.mul(ks, k.long(per));
+    const g1 = k.min(k.add(g0, k.long(per)), k.long(groups));
+    const rb0 = k.add(k.mul(nb, k.long(waves)), wave);
+    const live = k.lt(rb0, k.long(blocks));
+    const rb = k.min(rb0, k.long(blocks - 1));
+    const firstTok = k.mul(mb, k.long(bn));
+    let tot: Vec<i64> = [];
+    for (const _ of range(0, 4 * tiles)) { tot.push(k.variable(k.float(0.0))); }
+    const gi = k.repeat(g0, g1, k.long(1));
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, tiles)) { acc.push(k.variable(k.mmaZero())); }
+    for (const s of range(0, 4)) {
+        const kStep = k.add(k.mul(gi, k.long(4)), k.long(s));
+        const xsOff = k.long((s & 1) * bn * 8);
+        const totalWords = bn * 8;
+        for (const j of range(0, (totalWords + 255) / 256)) {
+            const idx = k.add(t, k.long(256 * j));
+            if (totalWords % 256 !== 0) { k.when(k.lt(idx, k.long(totalWords))); }
+            const rTok = k.ushr(idx, k.long(3));
+            const wCol = k.and(idx, k.long(7));
+            const tok = k.add(firstTok, rTok);
+            const ok = k.lt(tok, count);
+            const xAt = k.add(k.mul(k.select(ok, tok, k.long(0)), k.long(kk / 4)), k.add(k.mul(kStep, k.long(8)), wCol));
+            k.sstore(xs, k.add(xsOff, idx), k.select(ok, k.load(x, xAt), k.int(0)));
+            if (totalWords % 256 !== 0) { k.end(); }
+        }
+        k.barrier();
+        // Load 8 E4M3 weight bytes (2 I32: q0 -> cols 0..3, q0+1 -> cols 4..7) for lane (rowL, kGrp).
+        const chunk = k.ushr(kStep, k.long(1));
+        const halfC = k.and(kStep, k.long(1));
+        const g8 = k.and(rowL, k.long(7));
+        const hiRow = k.ushr(rowL, k.long(3));
+        const kTile = k.add(k.mul(halfC, k.long(2)), k.ushr(kGrp, k.long(1)));
+        const q0 = k.mul(k.and(kGrp, k.long(1)), k.long(2));
+        const lane0 = k.add(k.mul(g8, k.long(4)), q0);
+        const wOff = k.mul(kTile, k.long(2));
+        const cBase0 = k.add(k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), chunk), k.long(32)), lane0), k.long(8)), wOff);
+        const cBase1 = k.add(cBase0, k.long(8));
+        const w0 = k.load(codes, cBase0);
+        const w1 = k.load(codes, k.add(cBase0, k.long(1)));
+        const w2 = k.load(codes, cBase1);
+        const w3 = k.load(codes, k.add(cBase1, k.long(1)));
+        const isLo = k.eq(hiRow, k.long(0));
+        const aLo = k.select(isLo, k.or(k.and(w0, k.int(0xFFFF)), k.shl(k.and(w1, k.int(0xFFFF)), k.int(16))), k.or(k.ushr(w0, k.int(16)), k.and(w1, k.int(-65536))));
+        const aHi = k.select(isLo, k.or(k.and(w2, k.int(0xFFFF)), k.shl(k.and(w3, k.int(0xFFFF)), k.int(16))), k.or(k.ushr(w2, k.int(16)), k.and(w3, k.int(-65536))));
+        const z0 = k.int(0);
+        const aTile = k.mmaWords([aLo, aHi, z0, z0], K.E_E4M3X2);
+        for (const ti of range(0, tiles)) {
+            const bRow = k.add(k.long(16 * ti), rowL);
+            const bOff = k.add(xsOff, k.add(k.mul(bRow, k.long(8)), k.mul(kGrp, k.long(2))));
+            const b0 = k.sload(xs, bOff);
+            const b1 = k.sload(xs, k.add(bOff, k.long(1)));
+            const bTile = k.mmaWords([b0, b1, z0, z0], K.E_E4M3X2);
+            k.set(acc[ti], k.mma(aTile, bTile, k.get(acc[ti])));
+        }
+        k.barrier();
+    }
+    const sc = k.to(K.F32, k.load(scales, k.add(k.mul(k.add(k.mul(rb, k.long(groups)), gi), k.long(16)), rowL)));
+    for (const ti of range(0, tiles)) {
+        const part = k.get(acc[ti]);
+        for (const rIdx of range(0, 4)) {
+            const at = tot[4 * ti + rIdx];
+            k.set(at, k.fma(k.mmaGet(part, rIdx), sc, k.get(at)));
+        }
+    }
+    k.next();
+    k.when(live);
+    for (const ti of range(0, tiles)) {
+        for (const rIdx of range(0, 4)) {
+            const tok = k.add(firstTok, k.add(k.long(16 * ti), k.add(k.mul(kGrp, k.long(4)), k.long(rIdx))));
+            const outCol = k.add(k.mul(rb, k.long(16)), rowL);
+            k.when(k.lt(tok, count));
+            let v = k.mul(k.get(tot[4 * ti + rIdx]), k.load(xscale, tok));
+            dcStore(k, y, tok, outCol, ys, n, count, ks, splits, add, v);
+            k.end();
+        }
+    }
+    k.end();
+    return k;
+}
+
+// ---- Hopper sm_90a Zero-Spill Ping-Pong Pipelined WGMMA-RS FP4 (MX4 / NV4) Dense & MoE Engine -----------------------
+/** Evaluates clamped/alpha/up-biased SwiGLU `gate * sigmoid(alpha * gate) * (up + upBias)` in registers. */
+export function emitClampedSwiglu(k: mut Kernel, gate: i64, up: i64, limit: f64, alpha: f64, upBias: f64): i64 {
+    let gv = gate; let uv = up;
+    if (limit > 0.0) {
+        gv = k.min(gv, k.float(limit));
+        uv = k.max(k.min(uv, k.float(limit)), k.float(-limit));
+    }
+    if (upBias !== 0.0) { uv = k.add(uv, k.float(upBias)); }
+    const act = alpha === 1.0 ? k.silu(gv) : k.mul(gv, k.sigmoid(k.mul(gv, k.float(alpha))));
+    return k.mul(act, uv);
+}
+/** Decodes four broadcast F16x2 micro-scales for a 64-K chunk. */
+function wgmmaRsScales4(k: mut Kernel, sw: i64, mx: bool): Vec<i64> {
+    if (mx) {
+        const sLo = ue8m0F32(k, sw);
+        const sHi = ue8m0F32(k, k.ushr(sw, k.int(8)));
+        const hLo = k.halfPair(sLo, sLo);
+        const hHi = k.halfPair(sHi, sHi);
+        return [hLo, hLo, hHi, hHi];
+    }
+    const hLo = k.fp8PairToHalf(sw);
+    const hHi = k.fp8PairToHalf(sw, true);
+    return [
+        k.prmt(hLo, -1, "0x1010"),
+        k.prmt(hLo, -1, "0x3232"),
+        k.prmt(hHi, -1, "0x1010"),
+        k.prmt(hHi, -1, "0x3232")
+    ];
+}
+
+/** Raw compressed FP4 weight tile (`4 × I32` E2M1 codes + `2 × I32` block scales = only 6 regs). */
+type RawFp4Tile = { w0: i64; w1: i64; w2: i64; w3: i64; sw0: i64; sw1: i64; };
+
+/** Issues asynchronous HBM loads for one 64-row × 64-K FP4 weight tile so memory latency overlaps with `smB` & WGMMA. */
+function wgmmaRsFp4Fetch(
+    k: mut Kernel, codes: i64, scales: i64, rb: i64, chunks: i64, c: i64, lane: i64, g: i64, mx: bool
+): RawFp4Tile {
+    const rc = k.add(k.mul(rb, k.long(chunks)), c);
+    const cBase = k.mul(k.add(k.mul(rc, k.long(32)), lane), k.long(4));
+    const v4 = k.load4(codes, cBase, k.truth(true));
+    const sAt = k.mul(rc, k.long(16));
+    const sw0 = mx ? k.to(K.I32, k.load(scales, k.add(sAt, g))) : k.load(scales, k.add(sAt, g));
+    const sw1 = mx ? k.to(K.I32, k.load(scales, k.add(sAt, k.add(g, k.long(8))))) : k.load(scales, k.add(sAt, k.add(g, k.long(8))));
+    return { w0: k.lane(v4, 0), w1: k.lane(v4, 1), w2: k.lane(v4, 2), w3: k.lane(v4, 3), sw0: sw0, sw1: sw1 };
+}
+
+/** Decodes the compressed tile into 16 WGMMA-RS F16x2 register operands. */
+function wgmmaRsFp4Decode(k: mut Kernel, raw: RawFp4Tile, g: i64, q: i64, mx: bool): Vec<i64> {
+    const sc0 = wgmmaRsScales4(k, raw.sw0, mx);
+    const sc1 = wgmmaRsScales4(k, raw.sw1, mx);
+    let aRegs: Vec<i64> = [];
+    if (mx) {
+        for (const ks of range(0, 4)) {
+            const wLo = ks < 2 ? raw.w0 : raw.w2;
+            const wHi = ks < 2 ? raw.w1 : raw.w3;
+            const p0: i64 = (ks & 1) === 0 ? 0 : 2;
+            const p1: i64 = p0 + 1;
+            for (const p of [p0, p1]) {
+                for (const row of range(0, 2)) {
+                    const w = row === 0 ? wLo : wHi;
+                    const sc = row === 0 ? sc0[ks] : sc1[ks];
+                    const pair = k.e2m1StridedPair(w, p);
+                    aRegs.push(k.mulHalfPair(pair, sc));
+                }
+            }
+        }
+    } else {
+        const g4 = k.mul(g, k.long(4));
+        const qShift = k.to(K.I32, k.mul(q, k.long(8)));
+        for (const ks of range(0, 4)) {
+            const wLo = ks < 2 ? raw.w0 : raw.w2;
+            const wHi = ks < 2 ? raw.w1 : raw.w3;
+            const sub = ks & 1;
+            const src0 = k.add(g4, k.long(2 * sub));
+            const src1 = k.add(g4, k.long(2 * sub + 1));
+            const cw00 = k.shuffle(wLo, src0);
+            const cw10 = k.shuffle(wHi, src0);
+            const cw01 = k.shuffle(wLo, src1);
+            const cw11 = k.shuffle(wHi, src1);
+            aRegs.push(k.e2m1ScaledPair(cw00, qShift, sc0[ks]));
+            aRegs.push(k.e2m1ScaledPair(cw10, qShift, sc1[ks]));
+            aRegs.push(k.e2m1ScaledPair(cw01, qShift, sc0[ks]));
+            aRegs.push(k.e2m1ScaledPair(cw11, qShift, sc1[ks]));
+        }
+    }
+    return aRegs;
+}
+
+/** Issues 4 back-to-back zero-spill RS WGMMA ops (`bn = 8|16|32|64|128`) via `@vok/hw/kernel`. */
+function wgmmaRsIssue4(k: mut Kernel, accs: Vec<i64>, aRegs: Vec<i64>, dBBase: i64, bn: i64, elem: string = "f16"): void {
+    k.wgmmaRsIssue4(accs, aRegs, dBBase, bn, elem);
+}
+
+/** Loads `bn` (`8|16|32|64|128`) tokens × `64 K` from `x` (`F32` or `BF16` as `E_I32`) into `smB` core-matrix layout.
+ * Cooperates across one or two warpgroups. With `mxPerm`, permutes lanes for 32-bank conflict-free stores. */
+function wgmmaLoadActTile(
+    k: mut Kernel, smB: i64, stWords: i64, x: i64, kk: i64, c: i64, firstTok: i64, count: i64,
+    t: i64, bn: i64, halfX: bool, mapped: bool, rowMap: i64, liveMap: i64 = -1, threads: i64 = 128, mxPerm: bool = false
+): void {
+    const nRowBlocks = bn / 8;
+    const kStride = nRowBlocks * 32;
+    const totalVecs = 8 * bn;
+    const iters = (totalVecs + threads - 1) / threads;
+    for (const j of range(0, iters)) {
+        const vecIdx = k.add(t, k.long(threads * j));
+        const guardVec = totalVecs < threads * iters;
+        if (guardVec) { k.when(k.lt(vecIdx, k.long(totalVecs))); }
+        const kBlock = mxPerm
+            ? k.or(k.and(vecIdx, k.long(3)), k.shl(k.and(k.ushr(vecIdx, k.long(5)), k.long(1)), k.long(2)))
+            : k.and(vecIdx, k.long(7));
+        const localRow = mxPerm
+            ? k.or(k.shl(k.ushr(vecIdx, k.long(6)), k.long(3)), k.and(k.ushr(vecIdx, k.long(2)), k.long(7)))
+            : k.ushr(vecIdx, k.long(3));
+        const rowBlock = k.ushr(localRow, k.long(3));
+        const rowIn8 = k.and(localRow, k.long(7));
+        const sub = k.and(kBlock, k.long(3));
+        const half = k.and(kBlock, k.long(4));
+        const smIdx = mxPerm
+            ? k.add(stWords, k.add(k.mul(half, k.long(kStride)), k.add(k.mul(rowBlock, k.long(32)), k.add(k.mul(rowIn8, k.long(4)), sub))))
+            : k.add(stWords, k.add(k.mul(kBlock, k.long(kStride)), k.add(k.mul(rowBlock, k.long(32)), k.mul(rowIn8, k.long(4)))));
+        let tok = k.add(firstTok, localRow);
+        let ok = count >= 0 ? k.lt(tok, count) : k.truth(true);
+        if (mapped) {
+            const raw = k.to(K.I64, k.load(rowMap, tok));
+            ok = k.ge(raw, k.long(0));
+            tok = k.select(ok, raw, k.long(0));
+        } else if (liveMap >= 0) {
+            const raw = k.to(K.I64, k.load(liveMap, tok));
+            ok = k.ge(raw, k.long(0));
+            tok = k.select(ok, tok, k.long(0));
+        } else if (count >= 0) {
+            tok = k.select(ok, tok, k.long(0));
+        }
+        const stPtx = mxPerm
+            ? `mov.u64 %sa, $s${smB}; mad.lo.s64 %sa, $1, 4, %sa; ` +
+              `st.shared.b32 [%sa], %o0; ` +
+              `st.shared.b32 [%sa+${kStride * 4}], %o2; ` +
+              `st.shared.b32 [%sa+${kStride * 8}], %o1; ` +
+              `st.shared.b32 [%sa+${kStride * 12}], %o3; }`
+            : `mov.u64 %sa, $s${smB}; mad.lo.s64 %sa, $1, 4, %sa; st.shared.v4.b32 [%sa], {%o0, %o1, %o2, %o3}; }`;
+        if (halfX) {
+            const xAt = k.add(k.mul(tok, k.long(kk / 2)), k.add(k.mul(c, k.long(32)), k.mul(kBlock, k.long(4))));
+            const v = k.load4(x, xAt, ok);
+            const h0 = k.lane(v, 0); const h1 = k.lane(v, 1); const h2 = k.lane(v, 2); const h3 = k.lane(v, 3);
+            const cvtPtx = mxPerm
+                ? "shl.b32 %a, $2, 16; shl.b32 %b, $4, 16; mov.b32 %fa, %a; mov.b32 %fb, %b; cvt.rn.f16x2.f32 %o0, %fb, %fa; " +
+                  "and.b32 %a, $2, 0xFFFF0000; and.b32 %b, $4, 0xFFFF0000; mov.b32 %fa, %a; mov.b32 %fb, %b; cvt.rn.f16x2.f32 %o2, %fb, %fa; " +
+                  "shl.b32 %a, $3, 16; shl.b32 %b, $5, 16; mov.b32 %fa, %a; mov.b32 %fb, %b; cvt.rn.f16x2.f32 %o1, %fb, %fa; " +
+                  "and.b32 %a, $3, 0xFFFF0000; and.b32 %b, $5, 0xFFFF0000; mov.b32 %fa, %a; mov.b32 %fb, %b; cvt.rn.f16x2.f32 %o3, %fb, %fa; "
+                : "shl.b32 %a, $2, 16; and.b32 %b, $2, 0xFFFF0000; mov.b32 %fa, %a; mov.b32 %fb, %b; cvt.rn.f16x2.f32 %o0, %fb, %fa; " +
+                  "shl.b32 %a, $3, 16; and.b32 %b, $3, 0xFFFF0000; mov.b32 %fa, %a; mov.b32 %fb, %b; cvt.rn.f16x2.f32 %o1, %fb, %fa; " +
+                  "shl.b32 %a, $4, 16; and.b32 %b, $4, 0xFFFF0000; mov.b32 %fa, %a; mov.b32 %fb, %b; cvt.rn.f16x2.f32 %o2, %fb, %fa; " +
+                  "shl.b32 %a, $5, 16; and.b32 %b, $5, 0xFFFF0000; mov.b32 %fa, %a; mov.b32 %fb, %b; cvt.rn.f16x2.f32 %o3, %fb, %fa; ";
+            k.asm(
+                "{ .reg .b32 %a, %b, %o0, %o1, %o2, %o3; .reg .f32 %fa, %fb; .reg .u64 %sa; " + cvtPtx + stPtx,
+                -1, [smIdx, h0, h1, h2, h3]
+            );
+        } else {
+            const xAt = k.add(k.mul(tok, k.long(kk)), k.add(k.mul(c, k.long(64)), k.mul(kBlock, k.long(8))));
+            const v0 = k.load4(x, xAt, ok);
+            const v1 = k.load4(x, k.add(xAt, k.long(4)), ok);
+            const f0 = k.lane(v0, 0); const f1 = k.lane(v0, 1); const f2 = k.lane(v0, 2); const f3 = k.lane(v0, 3);
+            const f4 = k.lane(v1, 0); const f5 = k.lane(v1, 1); const f6 = k.lane(v1, 2); const f7 = k.lane(v1, 3);
+            const cvtPtx = mxPerm
+                ? "cvt.rn.f16x2.f32 %o0, $6, $2; cvt.rn.f16x2.f32 %o2, $7, $3; " +
+                  "cvt.rn.f16x2.f32 %o1, $8, $4; cvt.rn.f16x2.f32 %o3, $9, $5; "
+                : "cvt.rn.f16x2.f32 %o0, $3, $2; cvt.rn.f16x2.f32 %o1, $5, $4; " +
+                  "cvt.rn.f16x2.f32 %o2, $7, $6; cvt.rn.f16x2.f32 %o3, $9, $8; ";
+            k.asm(
+                "{ .reg .b32 %o0, %o1, %o2, %o3; .reg .u64 %sa; " + cvtPtx + stPtx,
+                -1, [smIdx, f0, f1, f2, f3, f4, f5, f6, f7]
+            );
+        }
+        if (guardVec) { k.end(); }
+    }
+}
+
+/** Emits one ping-pong pipeline slot (`slot` = 0|1) of `emitWgmmaFp4Pipeline`:
+ * Compile-time constant `dB` and `slot * slotWords`, bank-permuted `smB`, strided F16x2 MX4 decode,
+ * and zero-stall 4× WGMMA-RS `.f32.f16.f16` issue overlapping HBM3 weight loads with Tensor Core execution. */
+function emitWgmmaFp4Slot(
+    k: mut Kernel, smB: i64, dB: i64, slotWords: i64, x: i64, cBuf: i64, sBuf: i64,
+    accG: Vec<i64>, accU: Vec<i64>, rbG: i64, rbU: i64, chunks: i64, chunkIdx: i64,
+    firstTok: i64, count: i64, kk: i64, bn: i64, t: i64, lane: i64, g: i64, q: i64,
+    threads: i64, mx: bool, dualAcc: bool, halfX: bool, mapped: bool, rowMap: i64, liveMap: i64, slot: i64,
+    waitPrior: bool
+): void {
+    if (waitPrior) {
+        k.wgmmaWait(1);
+        k.barrier();
+    }
+    const rawG = wgmmaRsFp4Fetch(k, cBuf, sBuf, rbG, chunks, chunkIdx, lane, g, mx);
+    const rawU = dualAcc ? wgmmaRsFp4Fetch(k, cBuf, sBuf, rbU, chunks, chunkIdx, lane, g, mx) : rawG;
+    wgmmaLoadActTile(k, smB, k.long(slot * slotWords), x, kk, chunkIdx, firstTok, count, t, bn, halfX, mapped, rowMap, liveMap, threads, mx);
+    const aG = wgmmaRsFp4Decode(k, rawG, g, q, mx);
+    const aU = dualAcc ? wgmmaRsFp4Decode(k, rawU, g, q, mx) : aG;
+    // Each writer of smB fences its generic stores to the async proxy before the barrier (as gemm_dc's FP8 tile).
+    k.asyncProxyFence();
+    k.barrier();
+    wgmmaRsIssue4(k, accG, aG, dB, bn, "f16");
+    if (dualAcc) { wgmmaRsIssue4(k, accU, aU, dB, bn, "f16"); }
+    k.wgmmaCommit();
+}
+
+/** Shared zero-spill 2-slot ping-pong WGMMA-RS FP4 K-loop used by BOTH dense `gemmWgmmaFp4Kernel` and MoE
+ * `gemmWgmmaUnitsFp4Kernel`. Uses compile-time constant `smB[0]`/`smB[1]` + `a0`/`a1` with `wgmmaWait(1)` and
+ * 32-bank conflict-free `smB` loading for maximum Hopper `sm_90a` occupancy and throughput. */
+function emitWgmmaFp4Pipeline(
+    k: mut Kernel, smB: i64, descB0: i64, x: i64, cBuf: i64, sBuf: i64,
+    accG: Vec<i64>, accU: Vec<i64>, rbG: i64, rbU: i64, c0: i64, c1: i64, chunks: i64,
+    firstTok: i64, count: i64, kk: i64, bn: i64, t: i64, lane: i64, g: i64, q: i64, threads: i64,
+    mx: bool, dualAcc: bool, halfX: bool, mapped: bool, rowMap: i64, liveMap: i64
+): void {
+    const slotWords = bn * 32;
+    const dB0 = descB0;
+    const dB1 = k.add(descB0, k.long(bn * 8));
+    k.when(k.lt(c0, c1));
+    const lastC = k.sub(c1, k.long(1));
+    emitWgmmaFp4Slot(
+        k, smB, dB0, slotWords, x, cBuf, sBuf, accG, accU, rbG, rbU, chunks, c0,
+        firstTok, count, kk, bn, t, lane, g, q, threads, mx, dualAcc, halfX, mapped, rowMap, liveMap, 0, false
+    );
+    const c = k.repeat(k.add(c0, k.long(1)), lastC, k.long(2));
+    emitWgmmaFp4Slot(
+        k, smB, dB1, slotWords, x, cBuf, sBuf, accG, accU, rbG, rbU, chunks, c,
+        firstTok, count, kk, bn, t, lane, g, q, threads, mx, dualAcc, halfX, mapped, rowMap, liveMap, 1, true
+    );
+    emitWgmmaFp4Slot(
+        k, smB, dB0, slotWords, x, cBuf, sBuf, accG, accU, rbG, rbU, chunks, k.add(c, k.long(1)),
+        firstTok, count, kk, bn, t, lane, g, q, threads, mx, dualAcc, halfX, mapped, rowMap, liveMap, 0, true
+    );
+    k.next();
+    const total = k.sub(c1, c0);
+    k.when(k.eq(k.and(total, k.long(1)), k.long(0)));
+    emitWgmmaFp4Slot(
+        k, smB, dB1, slotWords, x, cBuf, sBuf, accG, accU, rbG, rbU, chunks, lastC,
+        firstTok, count, kk, bn, t, lane, g, q, threads, mx, dualAcc, halfX, mapped, rowMap, liveMap, 1, true
+    );
+    k.end();
+    k.wgmmaWait(0);
+    k.end();
+}
+
+/** Hopper H100 (`sm_90a`) Zero-Spill Ping-Pong Pipelined WGMMA-RS FP4 (`MX4`/`NV4`) Dense GEMM kernel:
+ * 2 warpgroups (`256` threads = 128 output rows, or 1 WG for `n % 128 != 0`) sharing ONE double-buffered `smB` tile,
+ * 100% overlapping HBM weight fetch + activation staging + FP4 register decode with asynchronous Tensor Core WGMMA. */
+export function gemmWgmmaFp4Kernel(
+    n: i64, kk: i64, format: i64, tiles: i64, splits: i64, add: bool, stride: i64 = 0, halfOut: bool = false,
+    halfX: bool = false
+): Kernel {
+    assert(isFp4(format) && n % 64 === 0 && kk % 64 === 0 && (tiles === 1 || tiles === 2 || tiles === 4 || tiles === 8));
+    assert(stride === 0 || splits === 1);
+    const mx = format === MX4;
+    const bn = 16 * tiles;
+    const ys = stride > 0 ? stride : n;
+    const chunks = kk / 64;
+    const twoWg = n % 128 === 0;
+    const threads: i64 = twoWg ? 256 : 128;
+    const nTiles = twoWg ? n / 128 : n / 64;
+    let k = K.kernel(mx ? "gemm_wgmma_mx4" : "gemm_wgmma_nv4", threads);
+    const y = k.buffer("y", halfOut ? K.E_BF16 : K.E_F32);
+    const x = k.buffer("x", halfX ? K.E_I32 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", mx ? K.E_U16 : K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const count = k.scalar("count");
+    const smB = k.workgroup(K.E_I32, 2 * bn * 32);
+    const b = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const mTiles = k.udiv(k.add(count, k.long(bn - 1)), k.long(bn));
+    const ks = splits > 1 ? k.urem(b, k.long(splits)) : k.long(0);
+    const tile = splits > 1 ? k.udiv(b, k.long(splits)) : b;
+    const strip = k.udiv(tile, k.mul(k.long(8), mTiles));
+    const inStrip = k.urem(tile, k.mul(k.long(8), mTiles));
+    const nb0 = k.mul(strip, k.long(8));
+    const sw = k.min(k.long(8), k.sub(k.long(nTiles), nb0));
+    const mb = k.udiv(inStrip, sw);
+    const nb = k.add(nb0, k.urem(inStrip, sw));
+    const per = (chunks + splits - 1) / splits;
+    const c0 = k.mul(ks, k.long(per));
+    const c1 = k.min(k.add(c0, k.long(per)), k.long(chunks));
+    const firstTok = k.mul(mb, k.long(bn));
+    const rb = k.add(k.mul(nb, k.long(twoWg ? 8 : 4)), warp);
+    const descB0 = k.smemMatrixDesc(smB, k.long(0), 16 * bn, 128, 0);
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, tiles)) { acc.push(k.variable(k.mmaZero())); }
+    emitWgmmaFp4Pipeline(
+        k, smB, descB0, x, codes, scales, acc, acc, rb, rb, c0, c1, chunks, firstTok, count, kk, bn,
+        t, lane, g, q, threads, mx, false, halfX, false, -1, -1
+    );
+    let bk: Vec<i64> = [];
+    if (!mx) { for (const r of range(0, 8)) { bk.push(k.load(book, k.add(k.mul(rb, k.long(16)), k.mmaRow(r)))); } }
+    for (const ti of range(0, tiles)) {
+        const part = k.get(acc[ti]);
+        for (const r of range(0, 8)) {
+            const tok = k.add(firstTok, k.add(k.long(16 * ti), k.mmaCol(r)));
+            const outCol = k.add(k.mul(rb, k.long(16)), k.mmaRow(r));
+            k.when(k.lt(tok, count));
+            let v = mx ? k.mmaGet(part, r) : k.mul(k.mmaGet(part, r), bk[r]);
+            dcStore(k, y, tok, outCol, ys, n, count, ks, splits, add, v);
+            k.end();
+        }
+    }
+    return k;
+}
+
+/** Runs the ping-pong WGMMA-RS FP4 K-loop + epilogue for one MoE unit (VRAM-resident or pinned RAM cold).
+ * Supports `bn = 8|16|32|64|128`, standard split Gate/Up fusion, AND zero-SMEM `shuffleXor(val, 4)` interleaved
+ * clamped SwiGLU + `guBias` fusion (eliminating `F_GP` HBM roundtrip and `clampedSwigluKernel` on gpt-oss-120b!). */
+function emitWgmmaUnitBody(
+    k: mut Kernel, smB: i64, descB0: i64,
+    y: i64, x: i64, cBuf: i64, sBuf: i64, bBuf: i64, biasBuf: i64, rowMap: i64, liveMap: i64,
+    pick: i64, rbG: i64, rbU: i64, local: i64, liveOut: i64, firstTok: i64, unit: i64, outN: i64,
+    kk: i64, chunks: i64, bn: i64, t: i64, lane: i64, g: i64, q: i64, threads: i64,
+    mx: bool, act: MoeActSpec, mapped: bool, halfX: bool
+): void {
+    const accTiles = Math.maxI64(1, bn / 16);
+    const regsPerTile: i64 = bn === 8 ? 4 : 8;
+    const dualAcc = act.fuseSilu && !act.interleaved;
+    const slotBuf = mapped ? rowMap : liveMap;
+    let accG: Vec<i64> = []; let accU: Vec<i64> = [];
+    for (const _ of range(0, accTiles)) {
+        accG.push(k.variable(k.mmaZero()));
+        if (dualAcc) { accU.push(k.variable(k.mmaZero())); }
+    }
+    emitWgmmaFp4Pipeline(
+        k, smB, descB0, x, cBuf, sBuf, accG, accU, rbG, rbU, k.long(0), k.long(chunks), chunks,
+        firstTok, -1, kk, bn, t, lane, g, q, threads, mx, dualAcc, halfX, mapped, rowMap, liveMap
+    );
+    let bkG: Vec<i64> = []; let bkU: Vec<i64> = [];
+    if (!mx) {
+        for (const r of range(0, regsPerTile)) {
+            bkG.push(k.load(bBuf, k.add(k.mul(rbG, k.long(16)), k.mmaRow(r))));
+            if (dualAcc) { bkU.push(k.load(bBuf, k.add(k.mul(rbU, k.long(16)), k.mmaRow(r)))); }
+        }
+    }
+    let bias0 = k.float(0.0); let bias1 = k.float(0.0);
+    if (act.hasBias && biasBuf >= 0) {
+        const bBase = k.add(k.mul(pick, k.long(16 * unit)), k.mul(local, k.long(16)));
+        bias0 = k.load(biasBuf, k.add(bBase, g));
+        bias1 = k.load(biasBuf, k.add(bBase, k.add(g, k.long(8))));
+    }
+    const isEvenG = k.eq(k.and(g, k.long(1)), k.long(0));
+    const ffnCol0 = k.add(k.mul(local, k.long(8)), k.ushr(g, k.long(1)));
+    const ffnCol1 = k.add(ffnCol0, k.long(4));
+    k.when(liveOut);
+    for (const ti of range(0, accTiles)) {
+        const pG = k.get(accG[ti]);
+        const pU = dualAcc ? k.get(accU[ti]) : pG;
+        // Hoist per-column live-slot checks once per 2-token pair (skips padding writes cleanly without diverging shfl).
+        let okCols: Vec<i64> = [];
+        if (slotBuf >= 0) {
+            const subCols = bn === 8 ? 2 : 4;
+            for (const sc of range(0, subCols)) {
+                const cOff = k.add(k.long(16 * ti + 8 * (sc / 2)), k.add(k.mul(q, k.long(2)), k.long(sc & 1)));
+                okCols.push(k.ge(k.to(K.I64, k.load(slotBuf, k.add(firstTok, cOff))), k.long(0)));
+            }
+        }
+        for (const r of range(0, regsPerTile)) {
+            const tok = k.add(firstTok, k.add(k.long(16 * ti), k.mmaCol(r)));
+            const isHi = ((r % 4) / 2) === 1;
+            const okSlot = slotBuf >= 0 ? okCols[2 * (r / 4) + (r & 1)] : k.truth(true);
+            let gv = mx ? k.mmaGet(pG, r) : k.mul(k.mmaGet(pG, r), bkG[r]);
+            if (act.hasBias && biasBuf >= 0) { gv = k.add(gv, isHi ? bias1 : bias0); }
+            if (act.fuseSilu && act.interleaved) {
+                // Warp-convergent butterfly exchange: lane (g even) gets gate, lane^4 (g odd) holds matching up!
+                const peer = k.shuffleXor(gv, 4);
+                k.when(k.both(isEvenG, okSlot));
+                const v = emitClampedSwiglu(k, gv, peer, act.limit, act.alpha, act.upBias);
+                k.store(y, k.add(k.mul(tok, k.long(outN)), isHi ? ffnCol1 : ffnCol0), v);
+                k.end();
+            } else {
+                const uv = dualAcc ? (mx ? k.mmaGet(pU, r) : k.mul(k.mmaGet(pU, r), bkU[r])) : gv;
+                const v = dualAcc ? emitClampedSwiglu(k, gv, uv, act.limit, act.alpha, act.upBias) : gv;
+                const col = k.add(k.mul(local, k.long(16)), k.mmaRow(r));
+                if (slotBuf >= 0) { k.when(okSlot); }
+                k.store(y, k.add(k.mul(tok, k.long(outN)), col), v);
+                if (slotBuf >= 0) { k.end(); }
+            }
+        }
+    }
+    k.end();
+}
+
+/** Hopper H100 (`sm_90a`) Zero-Spill Ping-Pong Pipelined 2-Warpgroup WGMMA-RS FP4 (`MX4`/`NV4`) MoE Unit GEMM kernel:
+ * Supports `bn = 8|16|32|64|128` (`m64n8k16` for low-latency `C=16..32` decode up to `m64n128k16` for prefill!),
+ * 2 warpgroups (`256` threads = 128 rows sharing ONE `smB`), fused split OR interleaved clamped SwiGLU + `guBias`,
+ * zero-padding slot masking (`rowMap`/`liveMap`), BF16 IO, and tiered VRAM + pinned RAM experts. */
+export function gemmWgmmaUnitsFp4Kernel(
+    unit: i64, kk: i64, bn: i64, act: MoeActSpec, mapped: bool, tiered: bool, halfOut: bool = false,
+    halfX: bool = false, hasLiveMap: bool = false, format: i64 = NV4, cols: i64 = 1
+): Kernel {
+    const dualAcc = act.fuseSilu && !act.interleaved;
+    const outBlocks = dualAcc ? unit / 2 : unit;
+    assert(isFp4(format) && outBlocks % 4 === 0 && kk % 64 === 0 && (bn === 8 || bn === 16 || bn === 32 || bn === 64 || bn === 128));
+    const mx = format === MX4;
+    const outN = act.fuseSilu ? 8 * unit : 16 * outBlocks;
+    const chunks = kk / 64;
+    const twoWg = !dualAcc && cols === 2;
+    const colWarps = twoWg ? 8 : 4;
+    const threads: i64 = 32 * colWarps;
+    const nGroups = (outBlocks + colWarps - 1) / colWarps;
+    let k = K.kernel(act.fuseSilu ? "gemm_wgmma_us" : "gemm_wgmma_u", threads);
+    const y = k.buffer("y", halfOut ? K.E_BF16 : K.E_F32);
+    const x = k.buffer("x", halfX ? K.E_I32 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", mx ? K.E_U16 : K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const blocks = k.buffer("blocks", K.E_F32);
+    const rowMap = mapped ? k.buffer("rowMap", K.E_F32) : -1;
+    const liveMap = !mapped && hasLiveMap ? k.buffer("liveMap", K.E_F32) : -1;
+    const biasBuf = act.hasBias ? k.buffer("bias", K.E_F32) : -1;
+    const slotOf = tiered ? k.buffer("slotOf", K.E_F32) : -1;
+    const pinCodes = tiered ? k.buffer("pinCodes", K.E_I32) : -1;
+    const pinScales = tiered ? k.buffer("pinScales", mx ? K.E_U16 : K.E_I32) : -1;
+    const pinBook = tiered ? k.buffer("pinBook", K.E_F32) : -1;
+    const smB = k.workgroup(K.E_I32, 2 * bn * 32);
+    const b = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const u = k.udiv(b, k.long(nGroups));
+    const ng = k.urem(b, k.long(nGroups));
+    const pick = k.to(K.I64, k.load(blocks, u));
+    k.when(k.ge(pick, k.long(0)));
+    const firstTok = k.mul(u, k.long(bn));
+    const local0 = k.add(k.mul(ng, k.long(colWarps)), warp);
+    const liveOut = k.lt(local0, k.long(outBlocks));
+    const local = k.min(local0, k.long(outBlocks - 1));
+    const descB0 = k.smemMatrixDesc(smB, k.long(0), 16 * bn, 128, 0);
+    if (tiered) {
+        const rawSlot = k.to(K.I64, k.load(slotOf, pick));
+        const inVram = k.ge(rawSlot, k.long(0));
+        const slot = k.select(inVram, rawSlot, k.sub(k.long(-1), rawSlot));
+        const rbG = k.add(k.mul(slot, k.long(unit)), local);
+        const rbU = dualAcc ? k.add(rbG, k.long(outBlocks)) : rbG;
+        k.when(inVram);
+        emitWgmmaUnitBody(k, smB, descB0, y, x, codes, scales, book, biasBuf, rowMap, liveMap, pick, rbG, rbU, local, liveOut, firstTok, unit, outN, kk, chunks, bn, t, lane, g, q, threads, mx, act, mapped, halfX);
+        k.otherwise();
+        emitWgmmaUnitBody(k, smB, descB0, y, x, pinCodes, pinScales, pinBook, biasBuf, rowMap, liveMap, pick, rbG, rbU, local, liveOut, firstTok, unit, outN, kk, chunks, bn, t, lane, g, q, threads, mx, act, mapped, halfX);
+        k.end();
+    } else {
+        const rbG = k.add(k.mul(pick, k.long(unit)), local);
+        const rbU = dualAcc ? k.add(rbG, k.long(outBlocks)) : rbG;
+        emitWgmmaUnitBody(k, smB, descB0, y, x, codes, scales, book, biasBuf, rowMap, liveMap, pick, rbG, rbU, local, liveOut, firstTok, unit, outN, kk, chunks, bn, t, lane, g, q, threads, mx, act, mapped, halfX);
+    }
+    k.end();
+    return k;
+}
+
+/** Launches the appropriate datacenter native tensor-core GEMM ("wgmma_fp8" | "tcgen05_nv4" | "tcgen05_mx4" |
+ * "cdna_mx4" | "cdna_fp8"), returning true if handled natively, false to fall through to standard `gemm.vok` paths. */
+export function launchDatacenterGemm(
+    g: Gpu, prod: string, w: DeviceLinear, x: u64, y: u64, rows: i64, tiles: i64, splits: i64, add: bool,
+    parts: u64, x8: u64, x8Rows: i64, stride: i64, halfOut: bool,
+    fp8Quant: (g: Gpu, kk: i64, rows: i64, x8: u64, x: u64) => u64,
+    nvQuant?: (g: Gpu, kk: i64, rows: i64, x8: u64, x: u64) => Vec<u64>
+): bool {
+    const whole = splits === 1;
+    const out = whole ? y : parts;
+    if (prod === "wgmma_fp8" && w.n % 64 === 0 && w.k % GROUP === 0) {
+        const values = fp8Quant(g, w.k, rows, x8, x);
+        const prog = g.compile(`llm wgmma_fp8 ${w.n} ${w.k} ${splits} ${whole && add} ${stride} ${halfOut}`, (): Kernel => {
+            return gemmWgmmaFp8Kernel(w.n, w.k, splits, whole && add, stride, halfOut);
+        });
+        const grid = (w.n / 64) * ((rows + 63) / 64) * splits;
+        g.launch(prog, grid, 128, [out, values, w.codes.address(), w.scales.address(), w.book.address(), x8, u64(rows)]);
+        return true;
+    }
+    if (prod === "tcgen05_mx4" && w.k % 64 === 0) {
+        const at = mxLayout(x8, x8Rows, rows, w.k);
+        const quant = g.compile(`llm mx_lin ${w.k}`, (): Kernel => mxKernel(w.k, false));
+        g.launch(quant, rows, 256, [at.codes, at.scales, x, u64(at.lines)]);
+        const prog = g.compile(`llm tcgen05_mx4 ${w.n} ${w.k} ${splits} ${whole && add} ${stride} ${halfOut}`, (): Kernel => {
+            return gemmTcgen05Kernel(w.n, w.k, MX4, splits, whole && add, stride, halfOut);
+        });
+        const grid = ((w.n + 63) / 64) * ((rows + 63) / 64) * splits;
+        g.launch(prog, grid, 128, [out, at.codes, at.scales, x8, w.codes.address(), w.scales.address(), w.book.address(), u64(rows)]);
+        return true;
+    }
+    if (prod === "tcgen05_nv4" && w.k % GROUP === 0 && nvQuant !== undefined) {
+        const q = nvQuant!(g, w.k, rows, x8, x);
+        const prog = g.compile(`llm tcgen05_nv4 ${w.n} ${w.k} ${splits} ${whole && add} ${stride} ${halfOut}`, (): Kernel => {
+            return gemmTcgen05Kernel(w.n, w.k, NV4, splits, whole && add, stride, halfOut);
+        });
+        const grid = ((w.n + 63) / 64) * ((rows + 63) / 64) * splits;
+        g.launch(prog, grid, 128, [out, q[0], q[1], x8, w.codes.address(), w.scales.address(), w.book.address(), u64(rows)]);
+        return true;
+    }
+    if (prod === "cdna_mx4" && w.k % 128 === 0) {
+        const at = mxLayout(x8, x8Rows, rows, w.k);
+        const quant = g.compile(`llm mx_lin ${w.k}`, (): Kernel => mxKernel(w.k, false));
+        g.launch(quant, rows, 256, [at.codes, at.scales, x, u64(at.lines)]);
+        const prog = g.compile(`llm cdna_mx4 ${w.n} ${w.k} ${tiles} ${splits} ${whole && add} ${stride} ${halfOut}`, (): Kernel => {
+            return gemmCdnaMx4Kernel(w.n, w.k, tiles, splits, whole && add, stride, halfOut);
+        });
+        const grid = ((w.n / 16 + 3) / 4) * ((rows + 16 * tiles - 1) / (16 * tiles)) * splits;
+        g.launch(prog, grid, 256, [out, at.codes, at.scales, w.codes.address(), w.scales.address(), u64(rows)]);
+        return true;
+    }
+    if (prod === "cdna_fp8" && w.k % GROUP === 0) {
+        const values = fp8Quant(g, w.k, rows, x8, x);
+        const prog = g.compile(`llm cdna_fp8 ${w.n} ${w.k} ${tiles} ${splits} ${whole && add} ${stride} ${halfOut}`, (): Kernel => {
+            return gemmCdnaFp8Kernel(w.n, w.k, tiles, splits, whole && add, stride, halfOut);
+        });
+        const grid = ((w.n / 16 + 3) / 4) * ((rows + 16 * tiles - 1) / (16 * tiles)) * splits;
+        g.launch(prog, grid, 256, [out, values, w.codes.address(), w.scales.address(), w.book.address(), x8, u64(rows)]);
+        return true;
+    }
+    return false;
+}

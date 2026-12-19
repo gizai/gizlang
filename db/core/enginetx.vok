@@ -1,0 +1,732 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: transactions: begin, read, commit and abandon.
+import {sort} from "vok/collections";
+import * as Memory from "vok/memory";
+import {writeU32LE, writeU64LE, unsigned} from "vok/text";
+import {Value, Schema, compareValues, encodeTuple, keyValue} from "@vok/model/value";
+import {MAX_BODY} from "./log.vok";
+import {ResourceContext, TemporaryRange} from "@vok/storage/disk";
+import {Table, INF, sortedKeys, KeyedRows, ColumnEq, orderedKeyOf, columnProjection} from "./table.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {DEADLOCKS, PREFIX_KEYS} from "./metrics.vok";
+import {
+    ioFault,
+    Op,
+    Tx,
+    emptyTx,
+    Ops,
+    emptyOps,
+    slotOf,
+    ownDropped,
+    ownWrote,
+    ownAt,
+    noteOp,
+    isPut,
+    Engine,
+    readOnly,
+    READ_SCOPE,
+    BEFORE_KIND,
+    CatalogNote,
+    notesIn,
+    CommitEncoding,
+    framed,
+    PendingStorage,
+    PENDING_STORAGE_BYTES,
+    WALL_FLAG,
+    JOURNAL_FLAG,
+    JournalEncoding,
+    StorageContext,
+    grows
+} from "./engine.vok";
+
+/** A transaction reading the latest commit, synced or not: a caller that syncs commits in groups
+ * holds every answer until the sync (db/server/server.vok), so nothing a client sees can be lost, and
+ * a transaction does not conflict with commits it could not see. */
+export function Engine.begin(self: mut Engine): Tx {
+    const id = self.nextTx;
+    self.nextTx += 1;
+    // A stopped engine holds commits applied but never made durable (after `committed`): its
+    // readers see only what was. Under durableReads a commit after `durable` was refused (settleFailedWrite).
+    let at = self.visible();
+    if (self.failed !== "") { at = self.committed; if (self.durableReads && self.durable < at) { at = self.durable; } }
+    self.open.set(id, at);
+    return emptyTx(id, at);
+}
+/** A transaction for one write statement: it reads the newest commit, durable or not, as PostgreSQL's READ COMMITTED
+ * writer reads the newest committed row version. Its answer waits for the sync that covers the clock it saw (reply), so
+ * no client sees what it read before that is durable. On the durable snapshot of begin, an UPDATE that met a row of a
+ * commit not yet durable waited for the sync and ran again: 59% of the engine loop on TechEmpower /updates. */
+export function Engine.beginWrite(self: mut Engine): Tx {
+    if (self.failed !== "") { return self.begin(); }
+    const at = self.clock;
+    const id = self.nextTx; self.nextTx += 1; self.open.set(id, at); return emptyTx(id, at);
+}
+/** Moves TX, which read nothing yet, to the newest commit, and gives the LSN where the log ends with that commit: a
+ * change feed that begins there holds exactly the commits that TX does not see (a logical slot's snapshot). */
+export function Engine.snapshotNow(self: mut Engine, tx: mut Tx): i64 {
+    tx.snapshot = self.clock;
+    self.open.set(tx.id, self.clock);
+    return self.log.end;
+}
+/** Moves TX, which read nothing yet, to the snapshot SEQUENCE that an open transaction holds (the snapshot a slot
+ * exported, held by the session that made the slot): false when no transaction holds it, so its rows may be gone. */
+export function Engine.snapshotAt(self: mut Engine, tx: mut Tx, sequence: i64): bool {
+    let held = false;
+    for (const s of self.open.values()) { if (s === sequence) { held = true; } }
+    if (!held) { return false; }
+    tx.snapshot = sequence;
+    self.open.set(tx.id, sequence);
+    return true;
+}
+/** The newest commit a new snapshot sees: `durable` under durableReads, else `clock`. */
+export function Engine.visible(self: Engine): i64 {
+    let at = self.clock;
+    if (self.durableReads) { at = self.durable; }
+    return at;
+}
+/** Ends a transaction without committing it. */
+export function Engine.abandon(self: mut Engine, tx: Tx): void { self.open.delete(tx.id); self.release(tx); }
+export function Tx.requireLockAuthority(self: Tx): bool throws DbError {
+    if (self.isolation === READ_SCOPE) {
+        throw dbError({ kind: "unsupported" }, "a query scope cannot acquire write locks");
+    }
+    return true;
+}
+export function Engine.retainReadWithContext(
+    self: mut Engine, parent: Tx, storage: StorageContext
+): Tx throws DbError {
+    storage.require(); self.requireStoredSnapshotPin(parent);
+    if (self.nextTx <= 0 || self.nextTx >= INF) {
+        throw dbError({ kind: "limit" }, "transaction identity exhausted");
+    }
+    let scope = parent;
+    scope.id = self.nextTx;
+    self.nextTx += 1;
+    scope.reads = [];
+    scope.checks = [];
+    scope.locks = [];
+    scope.isolation = READ_SCOPE;
+    self.open.set(scope.id, scope.snapshot);
+    return scope;
+}
+/** Frees the locks `tx` holds and its wait. */
+export function Engine.release(self: mut Engine, tx: Tx): void {
+    self.waits.delete(tx.id);
+    for (const name of tx.locks) {
+        const h = self.holders.get(name);
+        if (h !== undefined) { if (h === tx.id) { self.holders.delete(name); self.released += 1; } }
+    }
+}
+
+/** The oldest snapshot an open transaction holds, or the newest one a new snapshot sees (Engine.visible): `durable`
+ * under durableReads, not the clock. */
+export function Engine.oldest(self: Engine): i64 {
+    let oldest = self.visible(); if (self.clock < oldest) { oldest = self.clock; }
+    for (const s of self.open.values()) { if (s < oldest) { oldest = s; } }
+    return oldest;
+}
+/** The timestamp of the next commit. */
+export function Engine.nextTs(self: Engine): i64 { return self.clock + 1; }
+
+/** Engine.sees of the columns COLS of the row alone, when some: a stored row reads no other column. */
+export function Engine.seesOf(
+    self: Engine, tx: Tx, name: string, key: Value, cols: Option<Vec<i64>>
+): Option<Vec<Value>> throws DbError {
+    // Without its own DDL the transaction reads the stored table in place: tableIn returns a
+    // copy, which dups each of the Table's fields (a third of a point query).
+    if (!tx.catalog) {
+        const i = self.names.get(name);
+        if (i !== undefined) {
+            return ownOr(self.tables[i], tx, name, key, cols);
+        } else {
+            throw dbError({ kind: "missing" }, `no such table: ${name}`);
+        }
+    }
+    const t2 = self.tableIn(tx, name);
+    if (t2 !== undefined) {
+        return ownOr(t2, tx, name, key, cols);
+    } else {
+        throw dbError({ kind: "missing" }, `no such table: ${name}`);
+    }
+}
+/** The row of `key` (its columns COLS, when some): the transaction's own last write of it, else the stored version it
+ * sees. */
+function ownOr(t: Table, tx: Tx, name: string, key: Value, cols: Option<Vec<i64>>): Option<Vec<Value>> {
+    const at = ownAt(tx, name, key);
+    if (at >= 0) {
+        if (isPut(tx.ops.at(at))) {
+            const matched = tx.ops.at(at);
+            switch (matched.kind) {
+                case "put": {
+                    const row = matched.row;
+                    const cs2 = cols;
+                    if (cs2 !== undefined) {
+                        let out: Vec<Value> = [];
+                        for (const c of cs2) { out.push(row[c]); }
+                        return out;
+                    } else { return row; } break;
+                }
+                case "delete": { break; }
+                case "drop": { break; }
+                case "schema": { break; }
+                case "object": { break; }
+            }
+        }
+        return undefined;
+    }
+    // Writes before the table was dropped are gone with it.
+    if (ownDropped(tx, name)) { return undefined; }
+    const loc = t.find(key, tx.snapshot);
+    if (loc < 0) { return undefined; }
+    const cs3 = cols;
+    if (cs3 !== undefined) { return t.valuesAt(loc, cs3); } else { return t.rowAt(loc); }
+}
+/** Records that `tx` read the row of `key` (a lookup the executor answers): a later write to it conflicts. */
+export function Engine.readKey(self: Engine, tx: mut Tx, name: string, key: Value): void {
+    tx.reads.push({ kind: "key", table: name, key });
+}
+/** The keys of `name` whose leading key columns hold PREFIX, stored or written by `tx`, in key order (Table.prefixKeys).
+ * LOW, when some, leaves out the keys whose next key column is below it. The caller records the read as a scan
+ * (Engine.scanned): a later insert under the prefix conflicts. */
+export function Engine.prefixKeys(
+    self: Engine, tx: Tx, name: string, prefix: Vec<Value>, low: Option<Value>, high: Option<Value>
+): Vec<Vec<Value>> throws DbError {
+    const schema = self.storedSchema(tx, name);
+    let keys: Vec<Vec<Value>> = [];
+    if (!ownDropped(tx, name)) {
+        const t = self.tableIn(tx, name);
+        if (t !== undefined) { keys = t.prefixKeys(prefix, low, high); }
+    }
+    if (ownWrote(tx, name)) {
+        const want = encodeTuple(prefix);
+        for (const i of range(0, tx.ops.length)) {
+            const matched = tx.ops.at(i);
+            switch (matched.kind) {
+                case "put": {
+                    const n = matched.table; const row = matched.row;
+                    if (n !== name) { continue; }
+                    let have: Vec<Value> = [];
+                    for (const j of range(0, prefix.length)) { have.push(row[schema.keys[j]]); }
+                    if (encodeTuple(have) !== want) { continue; }
+                    if (low !== undefined && compareValues(row[schema.keys[prefix.length]], low) < 0) { continue; }
+                    if (high !== undefined && compareValues(row[schema.keys[prefix.length]], high) > 0) { continue; }
+                    let key: Vec<Value> = []; for (const k of schema.keys) { key.push(row[k]); }
+                    keys.push(key); break;
+                }
+                case "delete": { break; }
+                case "schema": { break; }
+                case "drop": { break; }
+                case "object": { break; }
+            }
+        }
+        keys = sortedKeys(schema, keys);
+    }
+    self.metrics.add(PREFIX_KEYS, keys.length);
+    return keys;
+}
+/** Up to N keys of PREFIX in key order, from the end when DESC, past the key AFTER when some, (else from LOW
+ * when some), each with its COLUMNS as TX sees them, a row that fails EQUAL none (Table.prefixRowsFrom). The keys TX
+ * wrote join the walk (Engine.withOwned). None when TX dropped NAME or its table holds keys the tree misses: the caller
+ * lists them (Engine.prefixKeys). */
+export function Engine.prefixRowsFrom(
+    self: Engine,
+    tx: Tx,
+    name: string,
+    prefix: Vec<Value>,
+    after: Option<Vec<Value>>,
+    low: Option<Value>,
+    desc: bool,
+    n: i64,
+    columns: Vec<i64>,
+    equal: Vec<ColumnEq>
+): Option<KeyedRows> throws DbError {
+    if (ownDropped(tx, name)) { return undefined; }
+    let walked: KeyedRows = {keys: [], rows: []};
+    const t = self.tableIn(tx, name);
+    if (t !== undefined) {
+        const found = t.prefixRowsFrom(prefix, after, low, desc, n, tx.snapshot, columns, equal);
+        if (found !== undefined) { walked = found; } else { return undefined; }
+    }
+    if (ownWrote(tx, name)) {
+        walked = self.withOwned(tx, name, walked, prefix, after, low, desc, n, columns, equal);
+    }
+    self.metrics.add(PREFIX_KEYS, walked.keys.length);
+    return walked;
+}
+/** A key of a prefix walk, the bytes that order it (orderedKeyOf), and its row as the walk's transaction sees it. */
+type WalkedKey = {order: bytes; key: Vec<Value>; row: Option<Vec<Value>>;};
+/** WALKED, a walk of the stored keys of PREFIX (Engine.prefixRowsFrom), with the keys TX wrote under it in the walk's
+ * order, each read as TX sees it. A full walk (N keys) takes the written keys up to its last key, and the next walk the
+ * rest past it. Order status and delivery walk a district's orders in a transaction that wrote the table: the keys of
+ * the whole district were listed and sorted for each read (Engine.prefixKeys). */
+function Engine.withOwned(
+    self: Engine,
+    tx: Tx,
+    name: string,
+    walked: KeyedRows,
+    prefix: Vec<Value>,
+    after: Option<Vec<Value>>,
+    low: Option<Value>,
+    desc: bool,
+    n: i64,
+    columns: Vec<i64>,
+    equal: Vec<ColumnEq>
+): KeyedRows throws DbError {
+    const schema = self.storedSchema(tx, name);
+    let entries: Vec<WalkedKey> = [];
+    // A walked row the walk did not keep has no key: it stays unkept, before the others.
+    let unkept: i64 = 0;
+    let seen = new Map<bytes, bool>();
+    for (const i of range(0, walked.keys.length)) {
+        const k = walked.keys[i];
+        if (k.length === 0) { unkept += 1; continue; }
+        let row = walked.rows[i];
+        if (ownAt(tx, name, keyValue(k)) >= 0) { row = self.ownedRow(tx, name, k, columns, equal); }
+        const order = orderedKeyOf(schema, k);
+        seen.set(order, true);
+        entries.push({order: order, key: k, row: row});
+    }
+    let last: Option<bytes> = undefined;
+    if (walked.keys.length >= n && entries.length > 0) { last = entries[entries.length - 1].order; }
+    let from: Option<bytes> = undefined;
+    if (after !== undefined) { from = orderedKeyOf(schema, after); }
+    const want = encodeTuple(prefix);
+    for (const i of range(0, tx.ops.length)) {
+        const matched = tx.ops.at(i);
+        switch (matched.kind) {
+            case "put": {
+                const table = matched.table; const row = matched.row;
+                if (table !== name) { continue; }
+                let key: Vec<Value> = [];
+                for (const k of schema.keys) { key.push(row[k]); }
+                if (encodeTuple(key.slice(0, prefix.length)) !== want) { continue; }
+                if (after === undefined && low !== undefined && !desc && compareValues(key[prefix.length], low) < 0) {
+                    continue;
+                }
+                const order = orderedKeyOf(schema, key);
+                if (seen.has(order)) { continue; }
+                if (from !== undefined && (desc ? order >= from : order <= from)) { continue; }
+                if (last !== undefined && (desc ? order < last : order > last)) { continue; }
+                seen.set(order, true);
+                entries.push({order: order, key: key, row: self.ownedRow(tx, name, key, columns, equal)}); break;
+            }
+            case "delete": { break; }
+            case "schema": { break; }
+            case "drop": { break; }
+            case "object": { break; }
+        }
+    }
+    entries.sort((a, b) => { return desc ? a.order > b.order : a.order < b.order; });
+    let out: KeyedRows = {keys: [], rows: []};
+    for (const i of range(0, unkept)) { out.keys.push([]); out.rows.push(undefined); }
+    for (const entry of entries) { out.keys.push(entry.key); out.rows.push(entry.row); }
+    return out;
+}
+/** The COLUMNS of the row of KEY as TX sees it, none when it is gone or fails one of EQUAL. */
+function Engine.ownedRow(
+    self: Engine, tx: Tx, name: string, key: Vec<Value>, columns: Vec<i64>, equal: Vec<ColumnEq>
+): Option<Vec<Value>> throws DbError {
+    const row = self.seesOf(tx, name, keyValue(key), columns);
+    if (row === undefined) { return undefined; }
+    for (const q of equal) { if (compareValues(row[q.at], q.value) !== 0) { return undefined; } }
+    return row;
+}
+/** Records that `tx` read every row of `name` (a scan): any later write to it conflicts. */
+export function Engine.scanned(self: Engine, tx: mut Tx, name: string): void {
+    tx.reads.push({ kind: "scan", table: name });
+}
+/** Records that `tx` read the entries of `values` in a secondary index (to prove uniqueness). */
+export function Engine.readEntry(self: Engine, tx: mut Tx, name: string, index: string, values: Vec<Value>): void {
+    tx.reads.push({ kind: "entry", table: name, index, values });
+}
+/** Takes the lock `name` until `tx` ends, as PostgreSQL's advisory transaction locks: false while
+ * another transaction holds it (the caller waits and tries again), a deadlock error when that
+ * transaction waits, directly or not, for one `tx` holds. Holding it, `tx` moves its snapshot up
+ * to the latest commit when nothing it read has changed since, so what follows sees what the
+ * previous holder committed (PostgreSQL's READ COMMITTED) and does not conflict with it. */
+export function Engine.lock(self: mut Engine, tx: mut Tx, name: string): bool throws DbError {
+    tx.requireLockAuthority();
+    const h = self.holders.get(name);
+    if (h !== undefined) {
+        if (h !== tx.id) {
+            let at = h;
+            let steps: i64 = 0;
+            while (steps < 10000) {
+                steps += 1;
+                let next: i64 = -1;
+                const n = self.waits.get(at);
+                if (n !== undefined) {
+                    const x = self.holders.get(n);
+                    if (x !== undefined) { next = x; }
+                }
+                if (next === tx.id) {
+                    self.waits.delete(tx.id);
+                    self.metrics.add(DEADLOCKS, 1);
+                    throw dbError({ kind: "deadlock" }, `deadlock detected waiting for lock ${name}`);
+                }
+                if (next < 0) { steps = 10000; }
+                at = next;
+            }
+            self.waits.set(tx.id, name);
+            return false;
+        }
+        return true;
+    }
+    self.waits.delete(tx.id);
+    self.holders.set(name, tx.id);
+    tx.locks.push(name);
+    // Only READ COMMITTED advances its snapshot on lock acquisition; REPEATABLE READ and SERIALIZABLE keep theirs.
+    if (tx.isolation === "committed" && tx.snapshot < self.visible()) {
+        self.validate(tx);
+        tx.snapshot = self.visible();
+        self.open.set(tx.id, tx.snapshot);
+    }
+    return true;
+}
+/** Buffers a write of a whole row, its values already of the column types. */
+export function Engine.put(self: Engine, tx: mut Tx, name: string, row: Vec<Value>): bool throws DbError {
+    const schema = self.storedSchema(tx, name);
+    return self.bufferPut(tx, name, row, schema);
+}
+function Engine.bufferPut(
+    self: Engine, tx: mut Tx, name: string, row: Vec<Value>, schema: Schema
+): bool throws DbError {
+    tx.ops.requireMutation();
+    if (row.length !== schema.columns.length) {
+        throw dbError({ kind: "schema" }, `table ${name} has ${schema.columns.length} columns`);
+    }
+    for (const c of range(0, row.length)) {
+        if (!row[c].accepts(schema.columns[c].ty)) {
+            throw dbError(
+                { kind: "type_mismatch" },
+                `column ${schema.columns[c].name} of ${name} cannot hold ${row[c].show()}`
+            );
+        }
+        if (row[c].isNull() && !schema.columns[c].nullable) {
+            throw dbError({ kind: "null" }, `NOT NULL constraint failed: ${name}.${schema.columns[c].name}`);
+        }
+    }
+    for (const k of schema.keys) {
+        if (row[k].isNull()) {
+            throw dbError({ kind: "null" }, `the primary key of ${name} cannot be null`);
+        }
+    }
+    self.fenceCatalog(tx);
+    tx.ops.push({ kind: "put", table: name, row });
+    noteOp(tx, tx.ops.length - 1, { kind: "put", table: name, row }, schema);
+    return true;
+}
+export function Engine.delete(self: Engine, tx: mut Tx, name: string, key: Value): bool throws DbError {
+    self.storedSchema(tx, name);
+    return self.bufferDelete(tx, name, key);
+}
+function Engine.bufferDelete(self: Engine, tx: mut Tx, name: string, key: Value): bool throws DbError {
+    tx.ops.requireMutation();
+    self.fenceCatalog(tx);
+    tx.ops.push({ kind: "delete", table: name, key });
+    noteOp(tx, tx.ops.length - 1, { kind: "delete", table: name, key }, undefined);
+    return true;
+}
+export function Engine.define(self: Engine, tx: mut Tx, schema: Schema): bool throws DbError {
+    self.requireStoredSnapshotPin(tx); return self.bufferDefine(tx, schema);
+}
+function Engine.bufferDefine(self: Engine, tx: mut Tx, schema: Schema): bool throws DbError {
+    return self.bufferDefineAt(tx, schema, -1);
+}
+/** at >= 0 replaces the schema operation there: the table's later shape in the same transaction. */
+function Engine.bufferDefineAt(self: Engine, tx: mut Tx, schema: Schema, at: i64): bool throws DbError {
+    tx.ops.requireMutation();
+    self.fenceCatalog(tx);
+    tx.catalog = true;
+    // The transaction's own rows take the columns it adds, so they match the schema it reads.
+    const before = self.schemaIn(tx, schema.name);
+    if (before !== undefined && before.columns.length > schema.columns.length) {
+        const keep = columnProjection(before, schema);
+        if (keep.length === schema.columns.length) {
+            let projected = emptyOps(); let installed = false;
+            for (const i of range(0, tx.ops.length)) {
+                let op = tx.ops.at(i);
+                if (op.kind === "schema" && op.schema.name === schema.name) {
+                    if (!installed) { projected.push(Op.schema(schema)); installed = true; }
+                    continue;
+                }
+                if (op.kind === "put" && op.table === schema.name) {
+                    if (!installed) { projected.push(Op.schema(schema)); installed = true; }
+                    let row: Vec<Value> = [];
+                    for (const c of keep) { row.push(c < op.row.length ? op.row[c] : before.columns[c].fill); }
+                    op = Op.put(schema.name, row);
+                }
+                projected.push(op);
+            }
+            if (!installed) { projected.push(Op.schema(schema)); }
+            const revision = tx.ops.revision; tx.ops = projected; tx.ops.revision = revision + 1;
+            self.reindex(tx); return true;
+        }
+    }
+    if (before !== undefined && before.columns.length < schema.columns.length) {
+        let fullOps = emptyOps();
+        for (const i of range(0, tx.ops.length)) {
+            let op = tx.ops.at(i);
+            if (i === at) { op = Op.schema(schema); }
+            match (op) {
+                Op.put(n, row) => {
+                    if (n === schema.name) {
+                        let full = row;
+                        while (full.length < schema.columns.length) { full.push(schema.columns[full.length].fill); }
+                        op = Op.put(n, full);
+                    }
+                }
+                Op.delete(n, key) => {} Op.schema(s) => {} Op.drop(n) => {} Op.object(ty, n, text) => {}
+            }
+            fullOps.push(op);
+        }
+        const revision = tx.ops.revision; tx.ops = fullOps; tx.ops.revision = revision;
+    } else if (at >= 0) {
+        let replaced = emptyOps();
+        for (const i of range(0, tx.ops.length)) {
+            if (i === at) { replaced.push(Op.schema(schema)); } else { replaced.push(tx.ops.at(i)); }
+        }
+        const revision = tx.ops.revision; tx.ops = replaced; tx.ops.revision = revision;
+    }
+    if (at < 0) { tx.ops.push(Op.schema(schema)); }
+    // New columns and indexes change how the own rows index.
+    self.reindex(tx);
+    return true;
+}
+/** Logical DROP retains every physical root for already prepared pure snapshots. */
+export function Engine.drop(self: Engine, tx: mut Tx, name: string): bool throws DbError {
+    self.storedSchema(tx, name);
+    tx.ops.requireMutation();
+    if (self.names.has(name)) { tx.checks.push({ kind: "scan", table: name }); }
+    return self.bufferDrop(tx, name);
+}
+function Engine.bufferDrop(self: Engine, tx: mut Tx, name: string): bool throws DbError {
+    tx.ops.requireMutation();
+    self.fenceCatalog(tx);
+    tx.catalog = true;
+    tx.ops.push({ kind: "drop", table: name });
+    noteOp(tx, tx.ops.length - 1, { kind: "drop", table: name }, undefined);
+    return true;
+}
+export function Engine.setObject(self: Engine, tx: mut Tx, of: string, name: string, text: string): void {
+    tx.ops.requireMutation()!;
+    // A reader of the log that is behind this commit reads the commits before it with the object as it was
+    // (catalogAt): the old text goes into the log with the change, as a note that is set and taken away.
+    if (self.slots.size() > 0 && PUBLISHED_KINDS.includes(`|${of}|`)) {
+        const was = self.objectIn(tx, of, name);
+        const note = `${of}\u0001${name}\u0001${was === undefined ? "" : `=${was}`}`;
+        objectOp(tx, BEFORE_KIND, note, "1"); objectOp(tx, BEFORE_KIND, note, "");
+    }
+    objectOp(tx, of, name, text);
+}
+function objectOp(tx: mut Tx, of: string, name: string, text: string): void {
+    tx.ops.push({ kind: "object", of, name, text });
+    tx.catalog = true;
+    noteOp(tx, tx.ops.length - 1, { kind: "object", of, name, text }, undefined);
+}
+/** The kinds of the objects that say which changes a publication sends and how: a publication, the partitions and the
+ * replica identity (sql/catalog/publication.vok). */
+const PUBLISHED_KINDS = "|pg publication|partbound|parents|children|partkey|replident|";
+/** The notes of the log from LSN FROM (a commit boundary) to its synced end, for a reader that is behind: the log is
+ * read ahead once, and the next call reads only what came since. */
+export function Engine.notesFrom(self: Engine, from: i64): Vec<CatalogNote> throws DbError {
+    const kept = Memory.load(self.catalogNotes);
+    let start = kept.from; let through = kept.through; let notes = kept.notes;
+    if (from < start) { start = from; through = from; notes = []; }
+    while (through < self.syncedEnd) {
+        const commits = self.commitsFrom(through, 4096);
+        if (commits.length === 0) { break; }
+        notesIn(commits, notes);
+        through = commits[commits.length - 1].end;
+    }
+    // The reads above wait: the notes another reader kept meanwhile stay when they reach as far.
+    const now = Memory.load(self.catalogNotes);
+    if (!(now.from <= start && now.through >= through)) {
+        Memory.store(self.catalogNotes, { from: start, through: through, notes: notes });
+    }
+    return notes;
+}
+/** TX's view of the catalog with the published objects as they were for a commit that ends at LSN END: of each
+ * object, the oldest note after END. The view is read only: it is never committed. */
+export function Engine.catalogAt(self: Engine, tx: Tx, notes: Vec<CatalogNote>, end: i64): Tx {
+    let view = emptyTx(tx.id, tx.snapshot);
+    let seen = new Map<string, bool>();
+    for (const n of notes) {
+        const key = `${n.of}\u0001${n.name}`;
+        if (n.end <= end || seen.has(key)) { continue; }
+        seen.set(key, true);
+        objectOp(view, n.of, n.name, n.was ?? "");
+    }
+    return view;
+}
+/** A fresh integer key for `name`, like a sequence: never handed out twice among committed
+ * rows, outside any transaction, so an aborted insert leaves a gap. A table `tx` creates has only
+ * its rows: the key follows the largest of them. */
+export function Engine.allocate(self: mut Engine, tx: Tx, name: string): i64 throws DbError {
+    const s = self.storedSchema(tx, name);
+    return self.allocateIn(tx, name, s);
+}
+function Engine.allocateIn(self: mut Engine, tx: Tx, name: string, s: Schema): i64 throws DbError {
+    const dropped = ownDropped(tx, name);
+    const i = self.storedIn(tx, name);
+    if (i !== undefined) {
+        if (!dropped) {
+            const k = self.tables[i].nextKey;
+            if (k === INF) { throw dbError({ kind: "limit" }, "integer key sequence exhausted"); }
+            self.tables[i].nextKey = k + 1;
+            return k;
+        }
+    }
+    if (s.keys.length !== 1) { return 1; }
+    const o = slotOf(tx, name);
+    if (o < 0) { return 1; }
+    return tx.own[o].next;
+}
+/** Stores sequence `name`'s new state at once, outside the transaction, so no other one draws
+ * its values again even when `tx` rolls back; `tx` carries it to the log, so after a crash the
+ * values are not reused once a commit carrying them is durable. A sequence `tx` created itself
+ * is `tx`'s alone. */
+export function Engine.advance(self: mut Engine, tx: mut Tx, name: string, text: string): void throws DbError {
+    tx.ops.requireMutation();
+    const k = `sequence\u0001${name}`;
+    if (self.objects.get(k) === undefined) { self.setObject(tx, "sequence", name, text); return; }
+    self.objects.set(k, text);
+    objectOp(tx, "sequence", name, text);
+}
+
+/** One pending-WAL admission owner for resident and stored physical commits. */
+export function Engine.queueStoredPlan(
+    self: mut Engine, plan: CommitEncoding, storage: mut PendingStorage
+): bool throws DbError {
+    storage.require(self.pendingStored);
+    // A small frame waits in memory for the group write of the loop turn, charged to the context lease: a
+    // scratch page write and read for each small commit kept KV at 1% of Redis (2026-10-14). A large frame,
+    // a frame the memory credit refuses, or any frame after one that is staged (log order) goes to scratch.
+    let size: i64 = 0; for (const section of plan.sections) { for (const part of section) { size += part.length; } }
+    const queued = Memory.load(storage.life); const want = queued.queued + size;
+    let fits = false;
+    if (self.pendingStored === undefined && want <= storage.queueLimit) {
+        const scoped: ResourceContext = { kind: "scoped", scope: storage.scope };
+        try { scoped.resize(storage.lease, PENDING_STORAGE_BYTES + want, 0); fits = true; } catch { /* no room for it: fits stays false */ }
+    }
+    if (fits) {
+        Memory.store(storage.life, {generation: queued.generation, unconfirmed: queued.unconfirmed, queued: want});
+        for (const section of plan.sections) { for (const part of section) { self.queue(part); } }
+        return true;
+    }
+    // Physical scratch admission/staging precedes every logical Engine mutation.
+    let staged: TemporaryRange | undefined = undefined;
+    let issuer: ResourceContext = { kind: "scoped", scope: storage.scope };
+    try {
+        const range = storage.pages.appendPartsContext(issuer, plan.sections);
+        staged = range;
+    } catch (e) {
+        if (storage.pages.poisoned) {
+            self.stop(`pending storage staging failed with uncertain tail: ${e.message()}`);
+        }
+        throw ioFault(e);
+    } const range = staged!;
+    let start = range.start;
+    const prior = self.pendingStored;
+    if (prior !== undefined) { start = prior.start; }
+    const life = Memory.load(storage.life);
+    self.pendingStored = {identity: storage.identity, generation: life.generation, start: start, end: range.end};
+    Memory.store(storage.life, {generation: life.generation, unconfirmed: true, queued: life.queued});
+    return true;
+}
+export function Engine.prepareCommitIn(
+    self: mut Engine, tx: Tx, recordLimit: i64
+): CommitEncoding throws DbError {
+    // A refused query scope keeps its snapshot pin: the retained read it belongs to goes on.
+    if (tx.isolation === READ_SCOPE) {
+        throw dbError({ kind: "unsupported" }, "a query scope cannot commit writes");
+    }
+    self.open.delete(tx.id);
+    self.release(tx);
+    if (tx.ops.revision <= 0) {
+        throw
+            dbError({ kind: "limit" }, "transaction operation revision exhausted; no exhausted transaction may commit")
+        ;
+    }
+    // A transaction that wrote nothing ends even on a stopped engine: what it read stands.
+    if (tx.ops.length === 0) {
+        self.validateReadsIn(tx.checks, tx.snapshot, tx.id);
+        return {sequence: 0, ops: tx.ops, sections: [], decoded: []};
+    }
+    try { self.log.requirePublished(); } catch {
+        throw
+            dbError(
+                { kind: "conflict" }, "local writes require the replication tail to reach an applied frame boundary"
+            )
+        ;
+    }
+    if (self.wall < 0) { throw dbError({ kind: "invalid" }, "commit wall time must be nonnegative"); }
+    if (self.failed !== "") { throw readOnly(self.failed); }
+    if (self.standby) {
+        throw
+            dbError(
+                { kind: "stopped" },
+                "cannot write on a standby, which only applies its primary's log; pg_promote() makes it a primary"
+            )
+        ;
+    }
+    if (self.clock >= 4611686018427387903) {
+        throw
+            dbError({ kind: "limit" }, "journal commit sequence exhausted; explicit history migration is required")
+        ;
+    }
+    self.validate(tx);
+    const ts = self.nextTs();
+    if (tx.ops.length > 0) {
+        self.check(tx.ops);
+        const head = self.commitHead(ts, tx.ops);
+        let journal: JournalEncoding = {sections: [], length: 0, decoded: []};
+        // Every commit of an engine with a durable history carries its reversible images: the
+        // WAL is the one change feed (changes(), Access watches, journal consumers).
+        const journaling = self.history !== "";
+        let recordBytes = MAX_BODY;
+        if (recordLimit < recordBytes) { recordBytes = recordLimit; }
+        if (journaling) {
+            let plain: Vec<string>= [];
+            for (const o of tx.own) { if (!o.rewritten) { plain.push(o.name); } }
+            let shipped: Vec<Option<Vec<Value>>>= [];
+            if (self.journalWork[0].shippedTx === tx.id) {
+                shipped = self.journalWork[0].shippedBefore;
+                self.journalWork[0].shippedBefore = [];
+                self.journalWork[0].shippedTx = -1;
+            }
+            journal = self.journalOpsAt(
+                tx.ops, ts, 0, head.length, recordBytes - head.length - tx.ops.byteLength(), plain, shipped);
+        }
+        if (head.length + tx.ops.byteLength() + journal.length > recordBytes) {
+            throw dbError({ kind: "limit" }, "stored WAL record exceeds actor query credit");
+        }
+        if (head.length + tx.ops.byteLength() + journal.length > MAX_BODY) {
+            throw
+                dbError({ kind: "program_limit" }, "transaction and reversible images exceed the WAL record bound")
+            ;
+        }
+        self.admitGrowth(!tx.admitted && grows(tx.ops), head.length + tx.ops.byteLength() + journal.length);
+        return
+            {sequence: ts, ops: tx.ops, sections: framed(head, tx.ops, journal), decoded: journal.decoded}
+        ;
+    }
+    throw dbError({ kind: "internal" }, "empty write commit encoding");
+}
+export function Engine.finishCommit(self: mut Engine, plan: CommitEncoding): i64 {
+    self.apply(plan.ops, plan.sequence, true, plan.decoded); self.clock = plan.sequence; return plan.sequence;
+}
+/** The head of the WAL record of commit TS with OPS: the timestamp, whose top bit says a wall time follows (a log written
+ * before it has none) and next bit that a journal appendix follows the operations, then the operation count. */
+export function Engine.commitHead(self: Engine, ts: i64, ops: Ops): bytes {
+    let head = b"";
+    let flags = unsigned(ts, 64);
+    const journaling = self.history !== "";
+    if (self.wall > 0) { flags = flags | WALL_FLAG; }
+    if (journaling) { flags = flags | JOURNAL_FLAG; }
+    writeU64LE(head, flags); if (self.wall > 0) { writeU64LE(head, unsigned(self.wall, 64)); }
+    if (journaling) { writeU64LE(head, u64(head.length + 8 + 4 + ops.byteLength())); }
+    writeU32LE(head, u64(ops.length)); return head;
+}

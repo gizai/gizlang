@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Quantized linear products at real model shapes, without loading a model or converting its weights.
+// linear.vok [N K ROWS ITERATIONS]: rotate eight independent weights, larger than L2. A graph times each candidate
+// with two GPU events for the whole batch. --kernels also records individual launches, separately from the rates.
+// --format=q4|k4|k6|k8 compares the shared product kernels for codebook and preserved GGUF formats.
+import * as G from "@vok/hw/gpu";
+import * as Gemm from "@vok/ai/llm/gemm";
+import {DeviceLinear} from "@vok/ai/llm/state";
+import {parseI64} from "vok/text";
+import {relativeError} from "vok/test";
+import * as Profile from "vok/profile";
+import {guarded} from "./guard.vok";
+import * as Q from "@vok/ai/quant";
+import * as Safe from "@vok/ai/netops/safetensors";
+import {rowsOf, sampleRows} from "@vok/ai/llm/convert";
+import {viewOf} from "@vok/ai/llm/plan";
+import {sha256} from "vok/crypto";
+import {hexEncode} from "vok/text";
+
+/** Compare GPU projections with the decoded source on fixed random signs, independent of text generation.
+ * linear.vok source SHARD TENSOR... fits each book on the prefix and tests the final 256 rows. */
+function sourceError(args: Vec<string>): i64 throws string {
+    if (args.length < 3) { throw "source needs a safetensors shard and at least one matrix name"; }
+    const named = Safe.byName(Safe.storedIn(args[1]));
+    const g = G.needed("source projections")!;
+    const n = 256; const rows = 4;
+    for (const name of args.slice(2, args.length)) {
+        const s = Safe.found(named, name);
+        const k = viewOf(named, s).inputs;
+        if (s.shape.length !== 2 || s.shape[0] <= n || k % Q.GROUP !== 0) { throw `${name}: unsupported matrix shape`; }
+        const first = s.shape[0] - n;
+        const fit = { ...s, shape: [first, s.shape[1]], size: s.size / s.shape[0] * first };
+        let sample: Vec<f64> = []; let weights: Vec<f64> = [];
+        sampleRows(named, [fit], 256, [], sample, weights, []);
+        if (sample.length === 0) { throw `${name}: no nonzero samples`; }
+        sample.sort((a, b) => a < b);
+        const matrix = rowsOf(named, [s], first, n);
+        const random = codesOf(rows * k, rows * k);
+        let inputs: Vec<f32> = []; let reference: Vec<f32> = [];
+        for (const v of random) { inputs.push(v < 128u ? -1.0 : 1.0); }
+        for (const r of range(0, rows)) {
+            for (const i of range(0, n)) {
+                let dot = 0.0;
+                for (const j of range(0, k)) { dot += f64(matrix[i * k + j]) * inputs[r * k + j]; }
+                reference.push(dot);
+            }
+        }
+        const x = g.upload(inputs); const y = g.buffer(rows * n); const scratch = g.buffer(8 * rows * n);
+        for (const bits of [2, 3, 4]) {
+            const book = Q.bookOf(sample, bits); const th = Q.thresholdsOf(book);
+            let codes: bytes = b""; let scales: bytes = b"";
+            for (let i: i64 = 0; i < n; i += 16) {
+                const p = Q.packed(matrix, i * k, 16, k, book, th, bits, []);
+                codes += p.codes; scales += p.scales;
+            }
+            let values: Vec<f32> = [];
+            for (const v of book) { values.push(v); }
+            const w: DeviceLinear = { n, k, format: bits, codes: g.uploadBytes(codes), scales: g.uploadBytes(scales),
+                book: g.upload(values), turned: false, maps: [], base: 0, id: 0 };
+            g.force(2);
+            Gemm.gemv(g, w, [w], x.address(), y.address(), rows, false, scratch.address());
+            const got = g.download(y);
+            let err = 0.0; let energy = 0.0;
+            for (const i of range(0, got.length)) {
+                const diff = f64(got[i]) - reference[i];
+                err += diff * diff; energy += f64(reference[i]) * reference[i];
+            }
+            if (energy <= 0.0) { throw `${name}: zero reference energy`; }
+            console.log(`${name} bits=${bits} n=${n} k=${k} projection_nmse=${err / energy}`);
+        }
+    }
+    return 0;
+}
+
+function number(args: Vec<string>, at: i64, fallback: i64): i64 {
+    return at < args.length ? parseI64(args[at]).valueOr(fallback) : fallback;
+}
+/** All codes occur with different neighbors, so the lookup table's bank conflicts are represented. */
+function codesOf(size: i64, period: i64 = 4096): bytes {
+    let b: bytes = b"";
+    let state: u64 = 1729u;
+    for (const i of range(0, period)) {
+        state = state ^ (state << 13u); state = state ^ (state >> 7u); state = state ^ (state << 17u);
+        b.push(state & 255u);
+    }
+    while (b.length < size) { b = b + b; }
+    return b.slice(0, size);
+}
+/** --experts [EXPERTS ROWS_PER_EXPERT ITERATIONS] times both grouped projections
+ * with balanced synthetic picks. The output digest includes every BF16 row. */
+function experts(args: Vec<string>): i64 {
+    const ex = number(args, 0, 64); const rows = number(args, 1, 128); const iters = number(args, 2, 8);
+    assert(ex > 0 && rows > 0 && rows % 64 === 0 && iters > 0);
+    const g = G.needed("expert pair benchmark")!;
+    const weight = (n: i64, kk: i64): DeviceLinear => {
+        const all = n * ex;
+        let w: DeviceLinear = {
+            n: all, k: kk, format: Q.NV4, turned: false, base: 0, id: -1, maps: [],
+            codes: g.uploadBytes(codesOf(all * kk / 2, 65521)),
+            scales: g.uploadBytes(new Array<u8>(all * kk / 16).fill(40u)),
+            book: g.upload(new Array<f32>(all).fill(0.125))
+        };
+        assert(Gemm.fp4Products(g, w));
+        w.maps = Gemm.nvMaps(g, w)!;
+        return w;
+    };
+    const up = weight(1024, 2048); const down = weight(2048, 512);
+    let inputs: Vec<f32> = [];
+    for (const i of range(0, rows * 2048)) { inputs.push(f64(i * 17 % 31 - 15) / 16); }
+    const x = g.upload(inputs); const total = rows * ex;
+    const scratch = g.buffer(Gemm.unitFloats(total, 2048)); const mid = g.buffer(Gemm.unitFloats(total, 512, true));
+    const src = g.buffer(Gemm.unitFloats(rows, 2048)); const y = g.buffer(total * 1024);
+    let digest = "";
+    for (const ur of [32, 64, 128]) {
+        if (rows % ur !== 0) { continue; }
+        const cap = total / ur;
+        let map: Vec<f32> = [];
+        for (const i of range(0, cap)) { map.push(f64(i * ur / rows)); }
+        map.push(f64(cap));
+        for (const i of range(0, total)) { map.push(f64(i % rows)); }
+        const units = g.upload(map); const slots = units.address() + u64(4 * (cap + 1));
+        const work = (): void => {
+            Gemm.gemmUnits(g, up, 1024, x.address(), mid.address(), cap, units.address(), scratch,
+                slots, 0, ur, true, 0, rows, src.address(), 0, Gemm.NV_SILU);
+            Gemm.gemmUnits(g, down, 2048, mid.address(), y.address(), cap, units.address(), scratch,
+                0u, 0, ur, true, 0, 0, 0u, 0, 0, true);
+        };
+        work(); const graph = g.record(work);
+        g.replay(graph); g.sync();
+        const hash = hexEncode(sha256(g.downloadBytes(y)));
+        assert(digest === "" || digest === hash); digest = hash;
+        for (const rep of range(0, 3)) {
+            g.startProfile();
+            for (const i of range(0, iters)) { g.replay(graph); }
+            const ns = g.profile().reduce((s, t) => s + t.ns, 0);
+            console.log(`${g.arch} experts=${ex} rows=${rows} unit=${ur} rep=${rep} us=${f64(ns) / f64(iters * 1000)} sha256=${hash}`);
+        }
+        g.release(graph);
+    }
+    return 0;
+}
+function run(): i64 {
+    Profile.phase("prepare");
+    const args = sys.arguments().filter(a => !a.startsWith("--"));
+    if (sys.arguments().includes("--experts")) { return experts(args); }
+    if (args.length > 0 && args[0] === "source") {
+        try { return sourceError(args); } catch (e) { console.error(e); return 1; }
+    }
+    const n = number(args, 0, 5120); const kk = number(args, 1, 5120);
+    const rows = number(args, 2, 32); const iters = number(args, 3, 2);
+    let format: i64 = 4;
+    for (const arg of sys.arguments()) {
+        if (!arg.startsWith("--format=")) { continue; }
+        let found = false;
+        for (const f of [4, Q.K4, Q.K6, Q.K8]) { if (arg === `--format=${Q.formatName(f)}` || arg === `--format=${Q.formatKey(f)}`) { format = f; found = true; } }
+        assert(found);
+    }
+    assert(n % 16 === 0 && kk % 128 === 0 && rows > 0 && iters > 0);
+    const g = G.needed("quantized linear benchmark")!;
+    console.log(`${g.name} ${g.arch}: ${Q.formatName(format)} n=${n} k=${kk} rows=${rows}, eight independent weights`);
+    const pieces = Q.piecesOf(Q.specOf(format, false), n, kk);
+    const codes = codesOf(pieces[0].size);
+    let scales: bytes = new Array<u8>(pieces[1].size).fill(0u);
+    // Exact F16 scales keep the product comparison independent of weight rounding.
+    for (let i: i64 = 1; i < scales.length; i += 2) { scales[i] = 56u; }
+    const book: Vec<f32> = [-1, -0.625, -0.4375, -0.3125, -0.21875, -0.125, -0.0625, -0.015625,
+        0.015625, 0.0625, 0.125, 0.21875, 0.3125, 0.4375, 0.625, 1];
+    let ws: Vec<DeviceLinear> = [];
+    for (const i of range(0, 8)) {
+        const s = g.uploadBytes(scales);
+        const values = format === 4 ? g.upload(book) : pieces.length > 2 ? g.uploadBytes(new Array<u8>(pieces[2].size).fill(1u)) : s;
+        ws.push({ n, k: kk, format, codes: g.uploadBytes(codes), scales: s,
+            book: values, turned: false, maps: [], base: 0, id: i });
+    }
+    let inputs: Vec<f32> = [];
+    for (const i of range(0, rows * kk)) { inputs.push(f64(i * 17 % 31 - 15) / 16); }
+    const x = g.upload(inputs); const y = g.buffer(rows * n); const scratch = g.buffer(8 * rows * n);
+    // Fixed split 4 for the reference's GEMV: benchmark candidates never invoke the tuner inside a graph.
+    g.force(2);
+    Gemm.gemv(g, ws[0], ws, x.address(), y.address(), rows, false, scratch.address());
+    const reference = g.download(y);
+    const gemvSplits: Vec<i64> = [1, 2, 4, 8, 16, 32];
+    const gemvs: Vec<Vec<i64>> = gemvSplits.map(s => [0, s]);
+    let choices = gemvs;
+    if (rows > 1) {
+        const geometry = Gemm.gemmTiles(g, format, rows);
+        for (const split of [1, 2, 4]) {
+            if (split > kk / Q.GROUP) { break; }
+            for (const tiles of geometry) { choices.push([tiles, split]); }
+        }
+    }
+    let recordings: Vec<G.Recording> = [];
+    for (const choice of choices) {
+        const work = (): void => {
+            if (choice[0] === 0) { g.force(gemvSplits.indexOf(choice[1])); }
+            for (const w of ws) {
+                if (choice[0] === 0) { Gemm.gemv(g, w, ws, x.address(), y.address(), rows, false, scratch.address()); }
+                else { Gemm.gemm(g, w, x.address(), y.address(), rows, choice[0], choice[1], false, scratch.address(), 0u, 0); }
+            }
+        };
+        work();
+        const error = relativeError(g.download(y), reference);
+        console.log(`tiles=${choice[0]} split=${choice[1]} relative_error=${error}`);
+        assert(error < 0.001);
+        recordings.push(g.record(work));
+    }
+    // Warm once, then alternate all candidates in one process. This is a smoke comparison, not a final model rate.
+    for (const r of recordings) { g.replay(r); } g.sync();
+    Profile.phase("measure");
+    for (const rep of range(0, 3)) {
+        for (const i of range(0, recordings.length)) {
+            const span = Profile.begin(`linear tiles=${choices[i][0]} split=${choices[i][1]}`);
+            g.startProfile();
+            for (const j of range(0, iters)) { g.replay(recordings[i]); }
+            const times = g.profile();
+            const ns = times.reduce((s, t) => s + t.ns, 0); const each = f64(ns) / f64(iters * ws.length);
+            const bytes = pieces.reduce((sum, p) => sum + p.size, 0) + 4 * rows * (kk + n);
+            console.log(`rep=${rep} tiles=${choices[i][0]} split=${choices[i][1]} us=${each / 1000} `
+                + `minimum_GBs=${f64(bytes) / each} TOPs=${f64(2 * rows * n * kk) / each / 1000}`);
+            span.end();
+        }
+    }
+    Profile.phase("finish");
+    for (const r of recordings) { g.release(r); }
+    if (sys.arguments().includes("--kernels")) {
+        g.startProfile();
+        Gemm.gemm(g, ws[0], x.address(), y.address(), rows, 2, 1, false, scratch.address(), 0u, 0);
+        for (const t of g.profile()) {
+            console.log(`kernel=${t.key} ns=${t.ns} ops=${t.ops} moved=${t.moved}`);
+        }
+    }
+    return 0;
+}
+export function main(): i64 { return guarded((): i64 => run()); }

@@ -1,0 +1,411 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/sam3d/mesh: SAM 3D Objects' mesh decoder (TRELLIS' SLatMeshDecoder): a thing's structured latent on
+// its 64^3 voxels to a mesh. A transformer of 12 blocks attends within windows of 8^3 voxels (the
+// windows of every other block shifted by 4), then two blocks subdivide each voxel into 8 (to 256^3) under group norms
+// and sparse convolutions, and a linear gives each voxel of 256^3 its cube's FlexiCubes values: the signed distance,
+// offset and color of its 8 corners and the weights of its edges, corners and split. FlexiCubes (Shen et al., 2023)
+// then makes the surface: a dual vertex in each cube the surface crosses, weighted by its edges, and a quad of the 4
+// cubes around each edge it crosses, split by the weights. Vertices are in the thing's frame, [-0.5, 0.5] a side.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {BF16, Tensor, placedOn} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Attention from "../../netops/attention.vok";
+import {groupNorm} from "../../netops/conv.vok";
+import * as Tile from "../../tile/ir.vok";
+import {kernel, room, each, eachRun, ELEMENTS} from "../../tile/launch.vok";
+import {exclusiveSum} from "../../tensor/sort.vok";
+import {Weights, Norm, plain, Mlp} from "../../parts/blocks.vok";
+import {Grid, Conv, convolution, gridOf} from "../../parts/sparse.vok";
+import {positions} from "./model.vok";
+import {DMC, DUALS, CHECK} from "./tables.vok";
+
+const WIDTH: i64 = 768;
+const HEADS: i64 = 12;
+const HEAD: i64 = 64;
+const WINDOW: i64 = 8;
+/** The side of the cubes' grid. */
+export const CUBES: i64 = 256;
+
+/** A subdividing block: group norm and SiLU, each voxel to 8, a convolution, group norm and SiLU, a convolution,
+ * plus the subdivided input through a 1 x 1 x 1 convolution (whose weight spconv reads as [in, out], whatever its
+ * shape says). */
+type Sub = { norm1: Vec<Tensor>; conv1: Conv; norm2: Vec<Tensor>; conv2: Conv; skip: Linear; };
+/** A block: windowed self attention and an MLP, each after a norm without weights. */
+type Block = { qkv: Linear; out: Linear; mlp: Mlp; };
+/** The transformer SAM 3D's decoders share (TRELLIS' SparseTransformerBase, swin): the latent's linear plus the
+ * voxels' positions, then 12 blocks of windowed attention. */
+export type Transformer = { gpu: Gpu; input: Linear; blocks: Vec<Block>; norm: Norm; };
+/** The transformer of a decoder's weights. */
+export function transformerOf(w: Weights): Transformer {
+    let blocks: Vec<Block> = []; let i: i64 = 0;
+    while (w.has(`blocks.${i}.attn.to_qkv.weight`)) {
+        blocks.push({ qkv: w.linear(`blocks.${i}.attn.to_qkv`), out: w.linear(`blocks.${i}.attn.to_out`), mlp: w.mlp(`blocks.${i}.mlp`) });
+        i += 1;
+    }
+    return { gpu: w.gpu, input: w.linear("input_layer"), blocks: blocks, norm: plain(w.gpu, 1.0e-6, WIDTH) };
+}
+/** The mesh decoder on a GPU: the transformer, two subdividing blocks and the cubes' linear. */
+export type Decoder = { swin: Transformer; subs: Vec<Sub>; out: Linear; };
+/** The decoder of its checkpoint on `gpu`. */
+export function load(path: string, gpu: Gpu): Decoder throws string {
+    const w: Weights = { named: Safetensors.byName(Safetensors.storedIn(path)), gpu: gpu };
+    if (!w.has("upsample.1.out_layers.3.conv.weight")) { throw `${path}: not SAM 3D's mesh decoder`; }
+    const conv = (n: string): Conv => convolution(w.at(`${n}.conv.weight`, true), w.at(`${n}.conv.bias`, false));
+    const sub = (k: i64): Sub => {
+        const u = `upsample.${k}`; const skip = w.at(`${u}.skip_connection.conv.weight`, true);
+        return {
+            norm1: [w.at(`${u}.act_layers.0.weight`, false), w.at(`${u}.act_layers.0.bias`, false)], conv1: conv(`${u}.out_layers.0`),
+            norm2: [w.at(`${u}.out_layers.1.weight`, false), w.at(`${u}.out_layers.1.bias`, false)], conv2: conv(`${u}.out_layers.3`),
+            skip: Linears.linearOf(skip.reshape([skip.size() / skip.shape[0], skip.shape[0]]).transpose(), w.row(`${u}.skip_connection.conv.bias`))
+        };
+    };
+    return { swin: transformerOf(w), subs: [sub(0), sub(1)], out: w.linear("out_layer") };
+}
+/** Rows x ([voxels, c]) through group norm (32 groups over all the voxels, weights `wb`) and SiLU. */
+function grouped(x: Tensor, wb: Vec<Tensor>): Tensor {
+    return groupNorm(x.transpose(), 32, wb[0], wb[1], 1.0e-5, true, TensorCore.F32).transpose();
+}
+/** Self attention of rows qkv within the windows of voxels `points` (x, y, z triples), the windows moved by
+ * `shift`: rows in window order, each window's attention alone, back in their order. */
+function windowed(qkv: Tensor, points: Vec<i64>, shift: i64): Tensor {
+    const n = points.length / 3;
+    let keys: Vec<i64> = [];
+    for (const i of range(0, n)) {
+        const w = (k: i64): i64 => (points[3 * i + k] + shift) / WINDOW;
+        keys.push(((w(0) * 64 + w(1)) * 64 + w(2)) * (1 << 24) + i);
+    }
+    keys.sort((a, b) => a < b);
+    let order: Vec<i64> = []; let starts: Vec<i64> = [];
+    for (const j of range(0, n)) {
+        if (j === 0 || keys[j] >> 24 !== keys[j - 1] >> 24) { starts.push(j); }
+        order.push(keys[j] & ((1 << 24) - 1));
+    }
+    starts.push(n);
+    let back: Vec<i64> = new Array(n).fill(0);
+    for (const j of range(0, n)) { back[order[j]] = j; }
+    const sorted = qkv.take(order).cast(BF16);
+    const out = room(sorted, [n, HEADS * HEAD], BF16);
+    for (const k of range(0, starts.length - 1)) {
+        Attention.attentionRows(sorted.rows(starts[k], starts[k + 1]), HEADS, HEAD, false, 0, out.rows(starts[k], starts[k + 1]));
+    }
+    return out.take(back).cast(BF16);
+}
+/** What the decoder gives, on the GPU: each voxel of the cubes' grid ([voxels, 3] F32: x, y, z below CUBES) and its
+ * values ([voxels, VALUES] F32). */
+export type Cubes = { coords: Tensor; values: Tensor; };
+/** The transformer's features of latent `latent` ([voxels, 8] F32 on the GPU) on voxels `voxels` (its rows' x, y,
+ * z, below 64; `coords` the same as [voxels, 3] F32 on the GPU): [voxels, WIDTH] F32. */
+export function Transformer.of(self: Transformer, voxels: Vec<i64>, coords: Tensor, latent: Tensor): Tensor {
+    let h = self.input.of(latent.cast(BF16)).add(TensorLazy.lazy(positions(coords, WIDTH))).eval();
+    for (const i of range(0, self.blocks.length)) {
+        const b = self.blocks[i];
+        const qkv = b.qkv.of(self.norm.plainOf(h)).evalIn(BF16);
+        h = TensorLazy.lazy(h).add(b.out.of(windowed(qkv, voxels, i % 2 === 1 ? WINDOW / 2 : 0))).eval();
+        h = TensorLazy.lazy(h).add(b.mlp.of(self.norm.plainOf(h))).eval();
+    }
+    return h;
+}
+/** The cubes of latent `latent` on voxels `voxels` (Transformer.of), subdivided twice. */
+export function Decoder.cubes(self: Decoder, voxels: Vec<i64>, latent: Tensor): Cubes {
+    let g: Grid = gridOf(voxels, 64, self.swin.gpu);
+    let h = self.swin.of(voxels, g.coords, latent);
+    for (const s of self.subs) {
+        const split = g.split(); const next = split.grid;
+        const a = s.conv1.of(next, grouped(h, s.norm1).takeAt(split.parents));
+        const c = s.conv2.of(next, grouped(a, s.norm2));
+        h = TensorLazy.lazy(c).add(s.skip.of(h.takeAt(split.parents).cast(BF16))).eval();
+        g = next;
+    }
+    return { coords: g.coords, values: self.out.of(h.cast(BF16)).eval() };
+}
+
+// ---- FlexiCubes ---------------------------------------------------------------------------------------------------
+// FlexiCubes runs over the whole grid of CUBES^3 cubes; only the decoder's cubes and those sharing a corner with one
+// may meet the surface. So it runs on the GPU over dense volumes of the box around them: a cell a cube (its row
+// among the decoder's, -1 none), a corner its 8 values (sdf, position, color, the cubes that hold it). Every step is
+// one launch over the cells, corners, surface cubes or their quads; the surface's cubes and its vertices and
+// triangles are packed by exclusive sums, so nothing goes to the host but the mesh.
+/** A mesh: positions (x, y, z) and triangles. Its colors are baked from the Gaussian decoder (@vok/ai/render/bake). */
+export type Mesh = { positions: Vec<f32>; triangles: Vec<i64>; };
+/** A cube's values: sdf (8), offsets (8 x 3), weights (21: 12 edges, 8 corners, 1 split), colors (8 x 6). */
+const VALUES: i64 = 101;
+const WEIGHTS: i64 = 32;
+const SIG: f64 = 0.99;
+/** A corner's values in its volume: sdf, x, y, z, and how many of the decoder's cubes hold it. */
+const CORNER: i64 = 5;
+/** A dual vertex's values: x, y, z and its weight of the quads' split. */
+const DUAL: i64 = 4;
+/** A cube's corner k is at (k & 1, k >> 1 & 1, k >> 2 & 1); its 12 edges as pairs of corners. */
+const EDGES: Vec<i64> = [0, 1, 1, 5, 4, 5, 0, 4, 2, 3, 3, 7, 6, 7, 2, 6, 2, 0, 3, 1, 7, 5, 6, 4];
+/** The cube's edge along axis a at offsets (u, v) on the two other axes in order: EDGE_AT[4 a + 2 u + v]. */
+const EDGE_AT: Vec<i64> = [0, 2, 4, 6, 8, 11, 9, 10, 3, 7, 1, 5];
+
+/** The element of a launch over elements. */
+function element(p: Tile.Program): Tile.Tile {
+    return p.iota([1, ELEMENTS], 1, Tile.I64).add(p.id(0).mul(p.int(ELEMENTS)).value(Tile.I64));
+}
+/** `i` where `ok`, else 0: an index safe to gather at. */
+function safe(p: Tile.Program, ok: Tile.Tile, i: Tile.Tile): Tile.Tile { return ok.select(i, p.integer(0)); }
+/** The sizes every launch reads from binding 1 (not its arguments, so one program serves every box): the box's sides
+ * (x, y, z), its low corner (x, y, z), the decoder's cubes, the surface cubes and the quads' slots. */
+const SX: i64 = 0;
+const LOW: i64 = 3;
+const COUNT: i64 = 6;
+const SURFACES: i64 = 7;
+const SLOTS: i64 = 8;
+function size(p: Tile.Program, k: i64): Tile.Tile { return p.read(1, [ELEMENTS]).gather(p.integer(k)).to(Tile.I64); }
+/** The box's sides and their ends: sides(p)[a] is side a. */
+function sides(p: Tile.Program): Vec<Tile.Tile> { return [size(p, SX), size(p, SX + 1), size(p, SX + 2)]; }
+/** Local cell (x, y, z) of index `c` in a box of sides `s` (or those plus one, for corners), and back. */
+function cellOf(c: Tile.Tile, s: Vec<Tile.Tile>): Vec<Tile.Tile> { return [c.div(s[1].mul(s[2])), c.div(s[2]).rem(s[1]), c.rem(s[2])]; }
+function placeIn(x: Tile.Tile, y: Tile.Tile, z: Tile.Tile, s: Vec<Tile.Tile>): Tile.Tile { return x.mul(s[1]).add(y).mul(s[2]).add(z); }
+function plusOne(p: Tile.Program, s: Vec<Tile.Tile>): Vec<Tile.Tile> { return s.map((t): Tile.Tile => t.add(p.integer(1))); }
+function within(p: Tile.Program, x: Tile.Tile, y: Tile.Tile, z: Tile.Tile, s: Vec<Tile.Tile>): Tile.Tile {
+    return x.ge(p.integer(0)).and(y.ge(p.integer(0))).and(z.ge(p.integer(0))).and(x.lt(s[0])).and(y.lt(s[1])).and(z.lt(s[2]));
+}
+/** Binding 0 ([cells] F32, -1 a cell): each decoder cube's row at its cell (2: coordinates [n, 3]). */
+const PLACE = kernel((p): void => {
+    const e = element(p); const live = e.lt(size(p, COUNT)); const s = sides(p);
+    const C = p.read(2, [ELEMENTS]); const at = safe(p, live, e).mul(p.integer(3));
+    let local: Vec<Tile.Tile> = [];
+    for (const d of range(0, 3)) { local.push(C.gather(at.add(p.integer(d))).to(Tile.I64).sub(size(p, LOW + d))); }
+    p.write(0, [ELEMENTS]).scatter(e.to(Tile.F32), placeIn(local[0], local[1], local[2], s), live);
+});
+/** Element q 8 + ch of the corners' volume (binding 0): channel ch of corner q, the mean of the decoder's cubes'
+ * values at it (2: cells, 3: values) as FlexiCubes reads it. */
+const CORNERS = kernel((p): void => {
+    const s = sides(p); const cells = p.read(2, [ELEMENTS]); const values = p.read(3, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const q = e.div(p.integer(CORNER)); const ch = e.rem(p.integer(CORNER));
+        const c = cellOf(q, plusOne(p, s));
+        // The value's column in a cube's row for its corner k: sdf k, offset 8 + 3 k + axis.
+        const offset = ch.eq(p.integer(0)).select(p.integer(0), p.integer(8).add(ch.minimum(p.integer(3))).sub(p.integer(1)));
+        const stride = ch.eq(p.integer(0)).select(p.integer(1), p.integer(3));
+        let sum = p.k(0.0); let count = p.k(0.0);
+        for (const k of range(0, 8)) {
+            const x = c[0].sub(p.integer(k & 1)); const y = c[1].sub(p.integer(k >> 1 & 1)); const z = c[2].sub(p.integer(k >> 2 & 1));
+            const inside = within(p, x, y, z, s);
+            const row = cells.gather(safe(p, inside, placeIn(x, y, z, s)));
+            const has = inside.and(row.ge(p.k(0.0)));
+            const v = values.gather(safe(p, has, row.to(Tile.I64).mul(p.integer(VALUES)).add(offset).add(stride.mul(p.integer(k)))));
+            sum = sum.add(has.select(v, p.k(0.0))); count = count.add(has.select(p.k(1.0), p.k(0.0)));
+        }
+        const mean = sum.div(count.maximum(p.k(1.0)));
+        // The corner on the grid along the channel's axis (x, y, z for channels 1 to 3).
+        const axis = ch.sub(p.integer(1));
+        const coordinate = axis.eq(p.integer(0)).select(c[0].add(size(p, LOW)), axis.eq(p.integer(1)).select(c[1].add(size(p, LOW + 1)), c[2].add(size(p, LOW + 2))));
+        const moved = coordinate.to(Tile.F32).div(p.k(f64(CUBES))).sub(p.k(0.5)).add(mean.tanh().mul(p.k((1.0 - 1.0e-8) / f64(2 * CUBES))));
+        const sdf = count.gt(p.k(0.0)).select(mean.sub(p.k(1.0 / f64(CUBES))), p.k(1.0));
+        return ch.eq(p.integer(0)).select(sdf, ch.lt(p.integer(4)).select(moved, count));
+    }, Tile.I64);
+});
+/** Each cell's case (binding 0, F32): bit k where its corner k's sdf is below 0 (2: corners). */
+const CASES = kernel((p): void => {
+    const s = sides(p); const corners = p.read(2, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const c = cellOf(e, s); let bits = p.k(0.0);
+        for (const k of range(0, 8)) {
+            const at = placeIn(c[0].add(p.integer(k & 1)), c[1].add(p.integer(k >> 1 & 1)), c[2].add(p.integer(k >> 2 & 1)), plusOne(p, s));
+            bits = bits.add(corners.gather(at.mul(p.integer(CORNER))).lt(p.k(0.0)).select(p.k(f64(1 << k)), p.k(0.0)));
+        }
+        return bits;
+    }, Tile.I64);
+});
+/** Each cell's case as FlexiCubes takes it (binding 0): an ambiguous case (2: cases, 3: CHECK) takes its other form
+ * where the cell beside it that decides is ambiguous too. */
+const FIXED = kernel((p): void => {
+    const s = sides(p); const cases = p.read(2, [ELEMENTS]); const check = p.read(3, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const cs = cases.gather(e).to(Tile.I64); const c = cellOf(e, s); const row = cs.mul(p.integer(5));
+        const x = c[0].add(check.gather(row.add(p.integer(1))).to(Tile.I64)); const y = c[1].add(check.gather(row.add(p.integer(2))).to(Tile.I64));
+        const z = c[2].add(check.gather(row.add(p.integer(3))).to(Tile.I64));
+        const inside = within(p, x, y, z, s);
+        const other = cases.gather(safe(p, inside, placeIn(x, y, z, s))).to(Tile.I64);
+        const flips = check.gather(row).gt(p.k(0.5)).and(inside).and(check.gather(other.mul(p.integer(5))).gt(p.k(0.5)));
+        return flips.select(check.gather(row.add(p.integer(4))), cs.to(Tile.F32));
+    }, Tile.I64);
+});
+/** Element e of binding 0: table 2's entry at binding 1's element e (a whole number), each cell's count of a kind. */
+const LOOKUP = kernel((p): void => {
+    const keys = p.read(1, [ELEMENTS]); const table = p.read(2, [ELEMENTS]);
+    each(p, (e): Tile.Tile => table.gather(keys.gather(e).to(Tile.I64)), Tile.I64);
+});
+/** Binding 0: each surface cell's cell, at its place (2: each cell's count of duals, 3: their exclusive sums of
+ * surface cells). */
+const LISTED = kernel((p): void => {
+    const s = sides(p); const e = element(p); const live = e.lt(s[0].mul(s[1]).mul(s[2]));
+    const counts = p.read(2, [ELEMENTS]); const at = p.read(3, [ELEMENTS]);
+    const i = safe(p, live, e);
+    p.write(0, [ELEMENTS]).scatter(e.to(Tile.F32), at.gather(i).to(Tile.I64), live.and(counts.gather(i).gt(p.k(0.0))));
+});
+/** Binding 0 ([duals, DUAL]): element (s, g, ch) of surface cell s's dual vertex g: its channel ch, at its place
+ * (2: surface cells, 3: fixed cases, 4: duals' exclusive sums, 5: corners, 6: cells, 7: values, 8: DMC, 9: DUALS,
+ * 10: EDGES). */
+const DUALED = kernel((p): void => {
+    const s = sides(p); const one = plusOne(p, s);
+    const list = p.read(2, [ELEMENTS]); const fixed = p.read(3, [ELEMENTS]); const starts = p.read(4, [ELEMENTS]);
+    const corners = p.read(5, [ELEMENTS]); const cells = p.read(6, [ELEMENTS]); const values = p.read(7, [ELEMENTS]);
+    const dmc = p.read(8, [ELEMENTS]); const duals = p.read(9, [ELEMENTS]); const edges = p.read(10, [ELEMENTS]);
+    const e = element(p); const sc = e.div(p.integer(4 * DUAL)); const g = e.div(p.integer(DUAL)).rem(p.integer(4));
+    const ch = e.rem(p.integer(DUAL)); const live = sc.lt(size(p, SURFACES));
+    const cell = list.gather(safe(p, live, sc)).to(Tile.I64); const cs = fixed.gather(cell).to(Tile.I64);
+    const valid = live.and(g.lt(duals.gather(cs).to(Tile.I64)));
+    const c = cellOf(cell, s);
+    const own = cells.gather(cell); const owned = own.ge(p.k(0.0));
+    const weight = (k: Tile.Tile): Tile.Tile => owned.select(values.gather(safe(p, owned, own.to(Tile.I64).mul(p.integer(VALUES)).add(p.integer(WEIGHTS)).add(k))), p.k(0.0));
+    const cornerAt = (k: Tile.Tile): Tile.Tile => placeIn(c[0].add(k.bitAnd(p.integer(1))), c[1].add(k.shr(p.integer(1)).bitAnd(p.integer(1))),
+        c[2].add(k.shr(p.integer(2)).bitAnd(p.integer(1))), one).mul(p.integer(CORNER));
+    // The channel's value at a corner: x, y, z or r, g, b (the corner's values 1 to 6).
+    const lane = ch.minimum(p.integer(2)).add(p.integer(1));
+    let sum = p.k(0.0); let betas = p.k(0.0);
+    for (const t of range(0, 7)) {
+        const edge = dmc.gather(cs.mul(p.integer(4)).add(g).mul(p.integer(7)).add(p.integer(t)));
+        const has = edge.ge(p.k(0.0)); const ed = safe(p, has, edge.to(Tile.I64));
+        const ka = edges.gather(ed.mul(p.integer(2))).to(Tile.I64); const kb = edges.gather(ed.mul(p.integer(2)).add(p.integer(1))).to(Tile.I64);
+        const pa = cornerAt(ka); const pb = cornerAt(kb);
+        const wa = corners.gather(pa).mul(weight(p.integer(12).add(ka)).tanh().mul(p.k(SIG)).add(p.k(1.0)));
+        const wb = corners.gather(pb).mul(weight(p.integer(12).add(kb)).tanh().mul(p.k(SIG)).add(p.k(1.0)));
+        const beta = weight(ed).tanh().mul(p.k(SIG)).add(p.k(1.0));
+        const xa = corners.gather(pa.add(lane)); const xb = corners.gather(pb.add(lane));
+        const crossing = xa.mul(wb).sub(xb.mul(wa)).div(wb.sub(wa)).mul(beta);
+        sum = sum.add(has.select(crossing, p.k(0.0))); betas = betas.add(has.select(beta, p.k(0.0)));
+    }
+    const mean = sum.div(betas.maximum(p.k(1.0e-30)));
+    const gamma = weight(p.integer(20)).sigmoid().mul(p.k(SIG)).add(p.k((1.0 - SIG) / 2.0));
+    const value = ch.lt(p.integer(3)).select(mean, gamma);
+    const at = starts.gather(cell).to(Tile.I64).add(g).mul(p.integer(DUAL)).add(ch);
+    p.write(0, [ELEMENTS]).scatter(value, at, valid);
+});
+/** A surface cell's quad across axis `axis` (the edge it holds at offsets (1, 1) across it), as the 4 duals' rows in
+ * the grid's order of their cells (-1 where it makes none), and 1 where the edge's first corner is outside. */
+function quadOf(
+    p: Tile.Program, cell: Tile.Tile, axis: Tile.Tile, fixed: Tile.In, starts: Tile.In, corners: Tile.In, groups: Tile.In, edges: Tile.In
+): Vec<Tile.Tile> {
+    const s = sides(p); const c = cellOf(cell, s);
+    const pick = (v: Vec<i64>): Tile.Tile => axis.eq(p.integer(0)).select(p.integer(v[0]), axis.eq(p.integer(1)).select(p.integer(v[1]), p.integer(v[2])));
+    const own = pick([EDGE_AT[3], EDGE_AT[7], EDGE_AT[11]]);
+    const ka = edges.gather(own.mul(p.integer(2))).to(Tile.I64); const kb = edges.gather(own.mul(p.integer(2)).add(p.integer(1))).to(Tile.I64);
+    const cornerAt = (k: Tile.Tile): Tile.Tile => placeIn(c[0].add(k.bitAnd(p.integer(1))), c[1].add(k.shr(p.integer(1)).bitAnd(p.integer(1))),
+        c[2].add(k.shr(p.integer(2)).bitAnd(p.integer(1))), plusOne(p, s)).mul(p.integer(CORNER));
+    const sa = corners.gather(cornerAt(ka)); const sb = corners.gather(cornerAt(kb));
+    let ok = sa.lt(p.k(0.0)).select(p.k(1.0), p.k(0.0)).ne(sb.lt(p.k(0.0)).select(p.k(1.0), p.k(0.0)));
+    // The two other axes, b before d; the 4 cells at +0 or +1 along them.
+    const b = pick([1, 0, 0]); const d = pick([2, 2, 1]);
+    let out: Vec<Tile.Tile> = [];
+    for (const k of range(0, 4)) {
+        const db = k / 2; const dd = k % 2;
+        const step = (axisOf: i64): Tile.Tile => b.eq(p.integer(axisOf)).select(p.integer(db), d.eq(p.integer(axisOf)).select(p.integer(dd), p.integer(0)));
+        const x = c[0].add(step(0)); const y = c[1].add(step(1)); const z = c[2].add(step(2));
+        const inside = x.lt(s[0]).and(y.lt(s[1])).and(z.lt(s[2]));
+        const q = safe(p, inside, placeIn(x, y, z, s));
+        const cs = fixed.gather(q).to(Tile.I64);
+        const e2 = pick([EDGE_AT[2 * (1 - db) + 1 - dd], EDGE_AT[4 + 2 * (1 - db) + 1 - dd], EDGE_AT[8 + 2 * (1 - db) + 1 - dd]]);
+        const group = groups.gather(cs.mul(p.integer(12)).add(e2));
+        ok = ok.and(inside).and(group.ge(p.k(0.0)));
+        out.push(starts.gather(q).add(group).to(Tile.I64));
+    }
+    for (const k of range(0, 4)) { out[k] = ok.select(out[k], p.integer(-1)); }
+    out.push(sa.gt(p.k(0.0)).select(p.integer(1), p.integer(0)));
+    return out;
+}
+/** Element s 3 + axis of binding 0: 1 where surface cell s makes a quad across the axis (2: surface cells, 3: fixed
+ * cases, 4: duals' exclusive sums, 5: corners, 6: each case's edges' groups, 7: EDGES). */
+const QUADS = kernel((p): void => {
+    const list = p.read(2, [ELEMENTS]); const fixed = p.read(3, [ELEMENTS]); const starts = p.read(4, [ELEMENTS]);
+    const corners = p.read(5, [ELEMENTS]); const groups = p.read(6, [ELEMENTS]); const edges = p.read(7, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const quad = quadOf(p, list.gather(e.div(p.integer(3))).to(Tile.I64), e.rem(p.integer(3)), fixed, starts, corners, groups, edges);
+        return quad[0].ge(p.integer(0)).select(p.k(1.0), p.k(0.0));
+    }, Tile.I64);
+});
+/** Binding 0 ([triangles, 3]): element (s, axis, k) of surface cell s's quad across the axis, its triangles' vertex k
+ * of 6, at its place (2: surface cells, 3: fixed, 4: duals' sums, 5: corners, 6: groups, 7: EDGES, 8: the quads'
+ * exclusive sums, 9: duals). Turned by the edge's first corner's side, split along the diagonal of the larger
+ * product of the duals' weights. */
+const TRIANGLES = kernel((p): void => {
+    const list = p.read(2, [ELEMENTS]); const fixed = p.read(3, [ELEMENTS]); const starts = p.read(4, [ELEMENTS]);
+    const corners = p.read(5, [ELEMENTS]); const groups = p.read(6, [ELEMENTS]); const edges = p.read(7, [ELEMENTS]);
+    const at = p.read(8, [ELEMENTS]); const duals = p.read(9, [ELEMENTS]);
+    const e = element(p); const slot = e.div(p.integer(6)); const k = e.rem(p.integer(6));
+    const live = slot.lt(size(p, SLOTS)); const sl = safe(p, live, slot);
+    const quad = quadOf(p, list.gather(sl.div(p.integer(3))).to(Tile.I64), sl.rem(p.integer(3)), fixed, starts, corners, groups, edges);
+    const outside = quad[4].eq(p.integer(1));
+    // The quad's cycle: (0, 1, 3, 2) where the first corner is outside, else (2, 3, 1, 0).
+    const v = [outside.select(quad[0], quad[2]), outside.select(quad[1], quad[3]), outside.select(quad[3], quad[1]), outside.select(quad[2], quad[0])];
+    const gammaOf = (t: Tile.Tile): Tile.Tile => duals.gather(safe(p, t.ge(p.integer(0)), t).mul(p.integer(DUAL)).add(p.integer(DUAL - 1)));
+    const first = gammaOf(v[0]).mul(gammaOf(v[2])).gt(gammaOf(v[1]).mul(gammaOf(v[3])));
+    // Triangles (0, 1, 2), (0, 2, 3) when the first diagonal wins, else (0, 1, 3), (3, 1, 2).
+    const pickOf = (order: Vec<i64>): Tile.Tile => {
+        let r = v[order[5]];
+        for (const j of [4, 3, 2, 1, 0]) { r = k.eq(p.integer(j)).select(v[order[j]], r); }
+        return r;
+    };
+    const vertex = first.select(pickOf([0, 1, 2, 0, 2, 3]), pickOf([0, 1, 3, 3, 1, 2]));
+    p.write(0, [ELEMENTS]).scatter(vertex.to(Tile.F32), at.gather(sl).to(Tile.I64).mul(p.integer(6)).add(k), live.and(quad[0].ge(p.integer(0))));
+});
+/** The tables where the cubes are (`gpu`: none on the host), as the kernels read them (F32). */
+type Tables = { dmc: Tensor; duals: Tensor; check: Tensor; edges: Tensor; groups: Tensor; };
+function tablesOn(gpu: Option<Gpu>): Tables {
+    const of = (v: Vec<i64>): Tensor => {
+        let f: Vec<f32> = []; for (const x of v) { f.push(f64(x)); }
+        return placedOn(TensorCore.fromData([v.length], f), gpu);
+    };
+    // Each case's edge's group among its duals (-1: none).
+    let groups: Vec<i64> = new Array(256 * 12).fill(-1);
+    for (const cs of range(0, 256)) {
+        for (const g of range(0, DUALS[cs])) {
+            for (const t of range(0, 7)) { const e = DMC[(cs * 4 + g) * 7 + t]; if (e >= 0) { groups[cs * 12 + e] = g; } }
+        }
+    }
+    return { dmc: of(DMC), duals: of(DUALS), check: of(CHECK), edges: of(EDGES), groups: of(groups) };
+}
+/** The sum of an exclusive sum `sums` and its last count, read on the host. */
+function totalOf(sums: Tensor, counts: Tensor): i64 {
+    const n = sums.shape[0]; const v = TensorCore.concat([sums.rows(n - 1, n), counts.rows(n - 1, n)], 1).host().flat();
+    return i64(f64(v[0]) + f64(v[1]));
+}
+/** The mesh of the cubes (SparseFeatures2Mesh, FlexiCubes at inference) in the box `low`..`high` (cube coordinates,
+ * the decoder's cubes and one around them). */
+export function meshOf(c: Cubes, low: Vec<i64>, high: Vec<i64>): Mesh {
+    const t = tablesOn(c.values.gpu()); const n = c.values.shape[0];
+    const sx = high[0] - low[0] + 1; const sy = high[1] - low[1] + 1; const sz = high[2] - low[2] + 1; const cells = sx * sy * sz;
+    let sizes: Vec<f32> = [f64(sx), f64(sy), f64(sz), f64(low[0]), f64(low[1]), f64(low[2]), f64(n), 0.0, 0.0];
+    const dims = (): Tensor => placedOn(TensorCore.fromData([sizes.length], sizes), c.values.gpu());
+    const d0 = dims();
+    let cell = eachRun(FILL, room(c.values, [cells]), [], []);
+    cell = PLACE.run([Tile.cdiv(n, ELEMENTS)], [cell, d0, c.coords.reshape([3 * n])])[0];
+    const flat = c.values.reshape([n * VALUES]);
+    const corners = eachRun(CORNERS, room(c.values, [(sx + 1) * (sy + 1) * (sz + 1) * CORNER]), [d0, cell, flat], []);
+    const fixed = eachRun(FIXED, room(c.values, [cells]), [d0, eachRun(CASES, room(c.values, [cells]), [d0, corners], []), t.check], []);
+    const counts = eachRun(LOOKUP, room(c.values, [cells, 1]), [fixed, t.duals], []);
+    const starts = exclusiveSum(counts); const vertices = totalOf(starts, counts);
+    if (vertices === 0) { return { positions: [], triangles: [] }; }
+    const marks = TensorLazy.lazy(counts).greater(TensorLazy.lazy(TensorCore.scalar(0))).eval();
+    const places = exclusiveSum(marks); const surfaces = totalOf(places, marks);
+    const list = LISTED.run([Tile.cdiv(cells, ELEMENTS)], [room(c.values, [surfaces]), d0, counts, places])[0];
+    sizes[SURFACES] = f64(surfaces); sizes[SLOTS] = f64(surfaces * 3); const d1 = dims();
+    const duals = DUALED.run([Tile.cdiv(surfaces * 4 * DUAL, ELEMENTS)],
+        [room(c.values, [vertices * DUAL]), d1, list, fixed, starts, corners, cell, flat, t.dmc, t.duals, t.edges])[0];
+    const made = eachRun(QUADS, room(c.values, [surfaces * 3, 1]), [d1, list, fixed, starts, corners, t.groups, t.edges], []);
+    const at = exclusiveSum(made); const quads = totalOf(at, made);
+    let triangles: Vec<i64> = [];
+    if (quads > 0) {
+        const tri = TRIANGLES.run([Tile.cdiv(surfaces * 18, ELEMENTS)],
+            [room(c.values, [quads * 6]), d1, list, fixed, starts, corners, t.groups, t.edges, at, duals])[0];
+        for (const v of tri.host().flat()) { triangles.push(i64(v)); }
+    }
+    const d = duals.host().flat(); let positions: Vec<f32> = [];
+    for (const v of range(0, vertices)) {
+        for (const k of range(0, 3)) { positions.push(d[DUAL * v + k]); }
+    }
+    return { positions: positions, triangles: triangles };
+}
+/** Each element -1. */
+const FILL = kernel((p): void => { each(p, (e): Tile.Tile => e.to(Tile.F32).mul(p.k(0.0)).sub(p.k(1.0)), Tile.I64); });

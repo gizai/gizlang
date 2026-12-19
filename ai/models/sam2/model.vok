@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/sam2/model: Meta's SAM 2.1 (Segment Anything 2, Apache-2.0) for one picture: the mask of the thing in a
+// box, as transformers' Sam2Model computes it from its file. The picture at 1024 x 1024 goes through Hiera (four
+// stages of attention within windows, three blocks of the third over the whole map; a stage's first block halves the
+// map by pooling its queries); a neck brings the stages' maps to 256 channels. The box's two corners are tokens
+// beside the mask tokens; a two-way transformer lets the tokens and the map's cells read each other, and each mask
+// token's product with the map, twice doubled with the finer maps added, is a mask of 256 x 256. The one-mask token
+// answers where its mask is stable, else the best of the three others by the predicted overlap.
+import * as Math from "vok/math";
+import * as Img from "vok/image";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Resize from "../../netops/resize.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Weights from "../../weights.vok";
+import * as Profile from "vok/profile";
+
+/** The side the network reads, the side of the map the masks are read from, and of a mask. */
+const SIDE: i64 = 1024; const MAP: i64 = 64; const MASK: i64 = 256;
+/** The decoder's channels and heads. */
+const EMB: i64 = 256; const HEADS: i64 = 8;
+/** Hiera's stages: their blocks, channels, heads and windows' sides; the blocks that read the whole map. */
+function blocks(): Vec<i64> { return [2, 6, 36, 4]; }
+function channels(): Vec<i64> { return [144, 288, 576, 1152]; }
+function heads(): Vec<i64> { return [2, 4, 8, 16]; }
+function windows(): Vec<i64> { return [8, 4, 16, 8]; }
+function whole(): Vec<i64> { return [23, 33, 43]; }
+/** The one-mask token's mask is taken where this share of its cells past -DELTA are past DELTA. */
+const STABLE: f64 = 0.98; const DELTA: f64 = 0.05;
+const F32 = TensorCore.F32;
+
+/** The network on a GPU: its tensors by their names in the file, and for a map's side and a window's side
+ * ("side/window") the rows of its windows in order, and ("back side/window") each row's place among them. */
+export type Sam2 = { named: Map<string, Tensor>; gpu: Gpu; orders: Map<string, Tensor>; };
+/** A picture as the masks read it: the map's cells ([MAP², EMB]) and their positions, and the two finer maps'
+ * ([(2 MAP)², 64] and [(4 MAP)², 32]); the picture's size. */
+export type Seen = { cells: Tensor; places: Tensor; fine: Tensor; finest: Tensor; width: i64; height: i64; };
+
+/** The network of SAM 2.1's file at `path` (transformers' names) on `gpu`: the parts a picture's masks need. */
+export function sam2(path: string, gpu: Gpu): Sam2 throws string {
+    const named = Weights.load(path, gpu, (name): string =>
+        name.startsWith("vision_encoder.") || name.startsWith("mask_decoder.") || name.startsWith("prompt_encoder.")
+            || name === "no_memory_embedding" || name === "shared_image_embedding.positional_embedding" ? name : "");
+    if (!named.has("vision_encoder.backbone.pos_embed_window") || !named.has("mask_decoder.conv_s0.weight")) { throw `${path}: not SAM 2`; }
+    let s: Sam2 = { named: named, gpu: gpu, orders: new Map<string, Tensor>() };
+    for (const pair of [[256, 8], [128, 4], [64, 2], [64, 16], [32, 8]]) {
+        const side = pair[0]; const w = pair[1]; const per = side / w;
+        let order: Vec<f32> = new Array(side * side).fill(0.0); let back: Vec<f32> = new Array(side * side).fill(0.0);
+        for (const row of range(0, side * side)) {
+            const y = row / side; const x = row % side;
+            const at = ((y / w) * per + x / w) * w * w + (y % w) * w + x % w;
+            order[at] = f64(row); back[row] = f64(at);
+        }
+        s.orders.set(`${side}/${w}`, TensorCore.fromData([side * side], order).on(gpu));
+        s.orders.set(`back ${side}/${w}`, TensorCore.fromData([side * side], back).on(gpu));
+    }
+    return s;
+}
+function Sam2.w(self: Sam2, name: string): Tensor { return self.named.get(name)!; }
+function Sam2.linear(self: Sam2, x: Tensor, name: string): Tensor {
+    return Rows.affine(x, self.w(`${name}.weight`), self.w(`${name}.bias`), F32);
+}
+/** A convolution of one cell `name` as the linear it is, of rows x. */
+function Sam2.cell(self: Sam2, x: Tensor, name: string): Tensor {
+    const w = self.w(`${name}.weight`);
+    return Rows.affine(x, w.reshape([w.shape[0], w.shape[1]]), self.w(`${name}.bias`), F32);
+}
+function Sam2.norm(self: Sam2, x: Tensor, name: string, eps: f64): Tensor {
+    return Rows.layerNorm(x, self.w(`${name}.weight`), self.w(`${name}.bias`), eps)[0];
+}
+/** Sam2FeedForward `name` of rows x: its first linear, then `layers` more, each after `act`. */
+function Sam2.forward(self: Sam2, x: Tensor, name: string, layers: i64, gelu: bool): Tensor {
+    const act = (t: Tensor): Tensor => gelu ? TensorLazy.lazy(t).geluErf().eval() : t.maximum(0.0);
+    let y = act(self.linear(x, `${name}.proj_in`));
+    for (const i of range(0, layers)) { y = act(self.linear(y, `${name}.layers.${i}`)); }
+    return self.linear(y, `${name}.proj_out`);
+}
+
+/** The alpha of the thing in `box` (x0, y0, x1, y1 in the picture's pixels) of `picture`: one byte a pixel at its
+ * size, 255 the thing: where the mask's logit, scaled to the picture, is past 0 (transformers' post_process_masks).
+ * The logits' sigmoid left a haze of the picture's own texture where nothing is cut out. */
+export function Sam2.alpha(self: Sam2, picture: Img.Image, box: Vec<f64>): bytes {
+    const span = Profile.begin("sam2 alpha");
+    try {
+        const seen = self.see(picture);
+        const mask = Resize.bilinear(self.mask(seen, box), picture.height, picture.width);
+        const a = mask.values();
+        let out: bytes = new Array(a.length).fill(0u);
+        for (const i of range(0, a.length)) { if (a[i] > 0.0) { out[i] = 255u; } }
+        return out;
+    } finally { span.end(); }
+}
+/** `picture` (RGBA) as the masks read it: at SIDE x SIDE (bilinear, a larger picture's samples all read, as SAM 2's
+ * own transform), in ImageNet's units, through Hiera and the neck. */
+export function Sam2.see(self: Sam2, picture: Img.Image): Seen {
+    const rgb = Img.rgb(picture);
+    const x = Resize.imagenet(Resize.smooth(TensorCore.fromData([3, rgb.height, rgb.width], Img.planes(rgb)).on(self.gpu), SIDE, SIDE));
+    const maps = self.backbone(x);
+    const neck = (i: i64): Tensor => self.cell(maps[3 - i], `vision_encoder.neck.convs.${i}`);
+    // The coarsest map, doubled (each cell its four), joins the next; the two finer ones stand alone.
+    const half = MAP / 2; let twice: Vec<f32> = [];
+    for (const row of range(0, MAP * MAP)) { twice.push(f64((row / MAP / 2) * half + row % MAP / 2)); }
+    const coarse = neck(0).takeAt(TensorCore.fromData([MAP * MAP], twice).on(self.gpu));
+    const cells = neck(1).add(coarse).add(self.w("no_memory_embedding").reshape([1, EMB])).contiguous();
+    // Each cell's place: its center in 0..1, as the prompt's points are written.
+    let centers: Vec<f64> = [];
+    for (const row of range(0, MAP * MAP)) {
+        centers.push((f64(row % MAP) + 0.5) / f64(MAP)); centers.push((f64(row / MAP) + 0.5) / f64(MAP));
+    }
+    return {
+        cells: cells, places: self.placed(centers, "shared_image_embedding.positional_embedding"),
+        fine: self.cell(neck(2), "mask_decoder.conv_s1"), finest: self.cell(neck(3), "mask_decoder.conv_s0"),
+        width: picture.width, height: picture.height
+    };
+}
+/** The positions of points (x, y pairs in 0..1): the sine and cosine of 2π times their product with table `name`
+ * ([2, EMB / 2]), after 2 p - 1. */
+function Sam2.placed(self: Sam2, points: Vec<f64>, name: string): Tensor {
+    const table = self.w(name).values(); const n = points.length / 2; const half = EMB / 2;
+    let out: Vec<f32> = new Array(n * EMB).fill(0.0);
+    for (const i of range(0, n)) {
+        const x = 2.0 * points[2 * i] - 1.0; const y = 2.0 * points[2 * i + 1] - 1.0;
+        for (const k of range(0, half)) {
+            const v = 2.0 * Math.PI * Math.roundF32(Math.roundF32(x * f64(table[k])) + Math.roundF32(y * f64(table[half + k])));
+            out[i * EMB + k] = Math.sin(Math.roundF32(v)); out[i * EMB + half + k] = Math.cos(Math.roundF32(v));
+        }
+    }
+    return TensorCore.fromData([n, EMB], out).on(self.gpu);
+}
+
+// ---- Hiera -------------------------------------------------------------------------------------------------------
+/** Hiera's four stages' maps of x ([3, SIDE, SIDE]) as rows: [256², 144], [128², 288], [64², 576], [32², 1152]. */
+function Sam2.backbone(self: Sam2, x: Tensor): Vec<Tensor> {
+    const at = "vision_encoder.backbone.";
+    const w = self.w(`${at}patch_embed.projection.weight`); const how = Conv.window(w.shape[2], 4, 3);
+    let side = how.rows(SIDE); const first = channels()[0];
+    const patches = Conv.conv2d(x, w, self.w(`${at}patch_embed.projection.bias`), how, F32).evalIn(F32).reshape([first, side * side]);
+    // The positions: the background's 7 x 7 at the map's size (bicubic) and the window's 8 x 8 over each window.
+    const window = self.w(`${at}pos_embed_window`); const tile = window.shape[2];
+    let tiles: Vec<f32> = [];
+    for (const row of range(0, side * side)) { tiles.push(f64((row / side % tile) * tile + row % side % tile)); }
+    const background = Resize.bicubic(self.w(`${at}pos_embed`).reshape([first, 7, 7]), side, side).reshape([first, side * side]);
+    let rows = patches.add(background).transpose().add(
+        window.reshape([first, tile * tile]).transpose().contiguous().takeAt(TensorCore.fromData([side * side], tiles).on(self.gpu))
+    ).contiguous();
+    let out: Vec<Tensor> = []; let block: i64 = 0;
+    for (const stage of range(0, 4)) {
+        for (const j of range(0, blocks()[stage])) {
+            const b = `${at}blocks.${block}.`; const halves = stage > 0 && j === 0;
+            const reads = whole().includes(block) ? 0 : windows()[halves ? stage - 1 : stage];
+            const normed = self.norm(rows, `${b}layer_norm1`, 1.0e-6);
+            const attended = self.windowed(normed, `${b}attn.`, side, reads, heads()[stage], channels()[stage], halves);
+            if (halves) { rows = pooled(self.linear(normed, `${b}proj`), side); side = side / 2; }
+            rows = rows.add(attended).contiguous();
+            rows = rows.add(self.forward(self.norm(rows, `${b}layer_norm2`, 1.0e-6), `${b}mlp`, 0, true)).contiguous();
+            block += 1;
+        }
+        out.push(rows);
+    }
+    return out;
+}
+/** Attention within the windows of side `window` (0: the whole map) of rows x (a map of side x side): softmax(q kᵀ
+ * / sqrt(head)) v of each window's heads, then the projection, as the map's rows again. With `halves`, the queries
+ * are pooled first (the largest of each 2 x 2), and the rows are of the map of half the side. */
+function Sam2.windowed(self: Sam2, x: Tensor, at: string, side: i64, window: i64, heads: i64, width: i64, halves: bool): Tensor {
+    const qkv = self.linear(x, `${at}qkv`); const head = width / heads;
+    const reads = window === 0 ? side : window; const asks = halves ? reads / 2 : reads; const mine = halves ? side / 2 : side;
+    const count = (side / reads) * (side / reads); const t = reads * reads; const tq = asks * asks;
+    // Each part's rows in its windows' order, its heads apart: [count heads, tokens, head].
+    const part = (k: i64, pool: bool): Tensor => {
+        let p = qkv.slice(1, k * width, (k + 1) * width);
+        if (pool) { p = pooled(p, side); }
+        const own = pool ? mine : side; const size = pool ? asks : reads; const tokens = size * size;
+        if (window !== 0) { p = p.takeAt(self.orders.get(`${own}/${size}`)!); }
+        return p.reshape([count, tokens, heads, head]).permute([0, 2, 1, 3]).contiguous().reshape([count * heads, tokens, head]);
+    };
+    const scores = TensorCore.batchMatmul(part(0, halves), false, part(1, false), true).mul(1.0 / Math.sqrt(f64(head)));
+    const o = TensorCore.batchMatmul(scores.softmax(), false, part(2, false), false)
+        .reshape([count, heads, tq, head]).permute([0, 2, 1, 3]).contiguous().reshape([count * tq, width]);
+    const y = self.linear(o, `${at}proj`);
+    return window === 0 ? y : y.takeAt(self.orders.get(`back ${mine}/${asks}`)!);
+}
+/** The largest of each 2 x 2 cells of rows x (a map of side x side), as the rows of the map of half the side. */
+function pooled(x: Tensor, side: i64): Tensor {
+    const c = x.shape[1]; const half = side / 2;
+    return Conv.pool2d(x.transpose().contiguous().reshape([1, c, side, side]), 2, 2, false).reshape([c, half * half]).transpose().contiguous();
+}
+
+// ---- The masks ---------------------------------------------------------------------------------------------------
+/** The mask of the thing in `box` (x0, y0, x1, y1 in the picture's pixels) of a picture seen: [1, MASK, MASK],
+ * positive in the thing. */
+export function Sam2.mask(self: Sam2, seen: Seen, box: Vec<f64>): Tensor {
+    const d = "mask_decoder."; const some: Gpu = self.gpu;
+    // The box's corners as the network's points: at their pixels' centers of the picture at SIDE x SIDE.
+    const sx = f64(SIDE) / f64(seen.width); const sy = f64(SIDE) / f64(seen.height);
+    let corners = self.placed([
+        (box[0] * sx + 0.5) / f64(SIDE), (box[1] * sy + 0.5) / f64(SIDE), (box[2] * sx + 0.5) / f64(SIDE), (box[3] * sy + 0.5) / f64(SIDE)
+    ], "prompt_encoder.shared_embedding.positional_embedding");
+    const kinds = self.w("prompt_encoder.point_embed.weight");
+    corners = corners.add(kinds.slice(0, 2, 4));
+    const first = TensorCore.concat([
+        self.w(`${d}obj_score_token.weight`), self.w(`${d}iou_token.weight`), self.w(`${d}mask_tokens.weight`), corners,
+        self.w("prompt_encoder.not_a_point_embed.weight")
+    ], 0).contiguous();
+    let tokens = first; let cells = seen.cells.add(self.w("prompt_encoder.no_mask_embed.weight")).contiguous();
+    const t = `${d}transformer.`;
+    for (const i of range(0, 2)) {
+        const l = `${t}layers.${i}.`;
+        if (i === 0) { tokens = self.attend(tokens, tokens, tokens, `${l}self_attn`); } else {
+            const q = tokens.add(first);
+            tokens = tokens.add(self.attend(q, q, tokens, `${l}self_attn`));
+        }
+        tokens = self.norm(tokens, `${l}layer_norm1`, 1.0e-5);
+        tokens = self.norm(tokens.add(self.attend(tokens.add(first), cells.add(seen.places), cells, `${l}cross_attn_token_to_image`)), `${l}layer_norm2`, 1.0e-5);
+        tokens = self.norm(tokens.add(self.forward(tokens, `${l}mlp`, 0, false)), `${l}layer_norm3`, 1.0e-5);
+        cells = self.norm(cells.add(self.attend(cells.add(seen.places), tokens.add(first), tokens, `${l}cross_attn_image_to_token`)), `${l}layer_norm4`, 1.0e-5);
+    }
+    tokens = self.norm(tokens.add(self.attend(tokens.add(first), cells.add(seen.places), cells, `${t}final_attn_token_to_image`)), `${t}layer_norm_final_attn`, 1.0e-5);
+    // The map twice doubled, with the finer maps added.
+    let up = self.doubled(cells, `${d}upscale_conv1`, MAP).add(seen.fine);
+    up = TensorLazy.lazy(self.norm(up, `${d}upscale_layer_norm`, 1.0e-6)).geluErf().eval();
+    up = TensorLazy.lazy(self.doubled(up, `${d}upscale_conv2`, 2 * MAP).add(seen.finest)).geluErf().eval();
+    // Each mask token's product with the map, and the overlaps the network predicts for them.
+    let made: Vec<Tensor> = [];
+    for (const i of range(0, 4)) { made.push(self.forward(tokens.rows(2 + i, 3 + i), `${d}output_hypernetworks_mlps.${i}`, 1, false)); }
+    const masks = Rows.affine(up, TensorCore.concat(made, 0).contiguous(), TensorCore.zeros([4]).on(some), F32).values();
+    const overlap = self.forward(tokens.rows(1, 2), `${d}iou_prediction_head`, 1, false).values();
+    const n = MASK * MASK; let inside: i64 = 0; let around: i64 = 0;
+    for (const k of range(0, n)) { if (masks[4 * k] > DELTA) { inside += 1; } if (masks[4 * k] > -DELTA) { around += 1; } }
+    let pick: i64 = 0;
+    if (around > 0 && f64(inside) < STABLE * f64(around)) {
+        pick = 1; for (const i of range(2, 4)) { if (overlap[i] > overlap[pick]) { pick = i; } }
+    }
+    let out: Vec<f32> = [];
+    for (const k of range(0, n)) { out.push(masks[4 * k + pick]); }
+    return TensorCore.fromData([1, MASK, MASK], out).on(some);
+}
+/** Attention `at` of the decoder: rows q over rows k and their values v, HEADS heads, its projections around it. */
+function Sam2.attend(self: Sam2, q: Tensor, k: Tensor, v: Tensor, at: string): Tensor {
+    const part = (x: Tensor, name: string): Tensor => {
+        const p = self.linear(x.contiguous(), `${at}.${name}`);
+        return p.reshape([p.shape[0], HEADS, p.shape[1] / HEADS]).permute([1, 0, 2]).contiguous();
+    };
+    const asked = part(q, "q_proj"); const head = asked.shape[2];
+    const scores = TensorCore.batchMatmul(asked, false, part(k, "k_proj"), true).mul(1.0 / Math.sqrt(f64(head)));
+    const o = TensorCore.batchMatmul(scores.softmax(), false, part(v, "v_proj"), false).permute([1, 0, 2]).contiguous();
+    return self.linear(o.reshape([o.shape[0], HEADS * head]), `${at}.o_proj`);
+}
+/** The transposed convolution `name` (2 x 2 at stride 2) of rows x (a map of side x side): the rows of the map of
+ * twice the side. Each cell gives its four cells, so it is a linear to four times the channels, then the cells laid
+ * out (pixel shuffle). */
+function Sam2.doubled(self: Sam2, x: Tensor, name: string, side: i64): Tensor {
+    const w = self.w(`${name}.weight`); const out = w.shape[1];
+    const bias = self.w(`${name}.bias`).values(); let each: Vec<f32> = [];
+    for (const c of range(0, out)) { for (const _ of range(0, 4)) { each.push(bias[c]); } }
+    const y = Rows.affine(x.contiguous(), w.reshape([w.shape[0], 4 * out]).transpose().contiguous(), TensorCore.fromData([4 * out], each).on(self.gpu), F32);
+    const laid = Resize.shuffled(y.transpose().contiguous().reshape([4 * out, side, side]), 2).contiguous();
+    return laid.reshape([out, 4 * side * side]).transpose().contiguous();
+}

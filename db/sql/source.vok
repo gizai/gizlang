@@ -1,0 +1,1879 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Files as tables: the one way VokDB reads data it does not store (DATABASE §6, sources). A file
+// source is a glob over the engine's files directory (Engine.files) and a format: Parquet, CSV (and
+// TSV, dbgen's '|' tables) or newline-delimited JSON. Opening it reads only what fixes the schema
+// (Parquet footers, the first rows of a text file); a query then reads it in units (a Parquet row
+// group, a text file) that the executor decodes in parallel, each into the same columns a stored
+// segment holds, only the columns it reads, and skips Parquet row groups whose statistics rule out
+// its conditions. SQL: SELECT * FROM 'sales/*.parquet', read_csv('a.csv', () => true).
+import {exactI64, floor, I64_MAX} from "vok/math";
+import {DbError, dbError, ioError, ioFailure} from "@vok/model/error";
+import * as Json from "vok/json";
+import {reader as csvReader, CsvReader, CsvLayout, layout as csvLayout} from "vok/csv";
+import {globMatch, parseI64, parseF64, newlines, asciiDigit, base64Encode} from "vok/text";
+import {Value, Type, DATE, TIMESTAMP, valueWireSize} from "@vok/model/value";
+import {Column, Builder, builder, emptyColumn, concat} from "@vok/model/core/column";
+import * as Task from "vok/task";
+import {Dir, READ, DirectoryEntries} from "vok/system";
+import {parseTemporal, decimalAt, byteaValue} from "@vok/model/sql/types/types";
+import * as Pq from "@vok/model/core/parquet";
+import {File, Disk, diskOf, ResourceContext, ResourceLease} from "@vok/storage/disk";
+import * as Memory from "vok/memory";
+import * as Typed from "@vok/model/typed";
+import {Statement} from "@vok/model/sql/ast";
+import {FinitePoll} from "@vok/model/sql/batch";
+import {Source, Request, Cursor, projection, nextInstance} from "@vok/model/source";
+
+/** A Parquet decoding failure: the file content is not what the source expects. */
+function parquet(message: string): DbError {
+    return dbError({ kind: "query", cause: { kind: "bad_copy" } }, message);
+}
+/** The format of Parquet files (FileTable.format). */
+export const PARQUET: i64 = 1;
+/** The format of delimited text files: CSV, TSV and the like (FileTable.format). */
+export const CSV: i64 = 2;
+/** The format of newline-delimited JSON files (FileTable.format). */
+export const NDJSON: i64 = 3;
+/** Not a file: the rows of a foreign table, which the session takes from its server (exec.vok remoteWaves). */
+export const REMOTE: i64 = 4;
+
+/** Options of a text format: the delimiter (0: detect), whether the first line names the columns
+ * (-1: detect), the quote. */
+export type TextOptions = { delimiter: u64; header: i64; quote: u64; };
+/** The default text options: the delimiter and the header detected, the quote a double quote. */
+export function textOptions(): TextOptions { return { delimiter: 0u, header: -1, quote: 34u }; }
+
+/** A part of a source read alone: a Parquet row group of a file, or a whole text file (`group` -1), and its rows. */
+export type Unit = { file: i64; group: i64; rows: i64; };
+/** An opened source: its format, files, schema, text options, Parquet footers and units. */
+export type FileTable = {
+    format: i64;
+    paths: Vec<string>;
+    names: Vec<string>;
+    types: Vec<Type>;
+    text: TextOptions;
+    metas: Vec<Pq.Meta>;
+    units: Vec<Unit>;
+    /** Its rows: exact for Parquet, for text estimated from the files' sizes and the sample's lines. */
+    rows: i64;
+};
+
+/** A source of no files (before one is opened). */
+export function emptyFiles(): FileTable {
+    return { format: 0, paths: [], names: [], types: [], text: textOptions(), metas: [], units: [], rows: 0 };
+}
+/** The format a path names by its extension; 0 when it names none. */
+export function formatOf(path: string): i64 {
+    const p = path.toLowerCase();
+    if (p.endsWith(".parquet") || p.endsWith(".parq")) { return PARQUET; }
+    if (p.endsWith(".csv") || p.endsWith(".tsv") || p.endsWith(".tbl") || p.endsWith(".txt")) { return CSV; }
+    if (p.endsWith(".json") || p.endsWith(".ndjson") || p.endsWith(".jsonl")) { return NDJSON; }
+    return 0;
+}
+
+/** The files of `files` the glob `pattern` names ('*', '?', '[...]' within a path part, '**' any
+ * number of directories), in path order. A name without a wildcard is that file. */
+export function globFiles(files: Dir, pattern: string): Vec<string> throws DbError {
+    if (pattern.startsWith("/") || pattern.includes("..")) {
+        throw dbError({ kind: "external_io" }, `a file path must lie inside the files directory: ${pattern}`);
+    }
+    const parts = pattern.split("/");
+    let g = new Glob(files, parts, UNBOUNDED, UNBOUNDED, 4096, UNBOUNDED);
+    walkEntries(g, "", 0, 0, (count: i64, pathBytes: i64, depth: i64): bool throws DbError => {
+        return true;
+    });
+    // Several recursive glob parts may reach one file by several paths; it is still one input file.
+    return sortedFiles(g.found);
+}
+function sortedFiles(found: Vec<string>): Vec<string> {
+    let unique = new Set<string>();
+    for (const path of found) { unique.add(path); }
+    let paths = unique.values();
+    paths.sort((a, b) => { return a < b; });
+    return paths;
+}
+function wild(p: string): bool { return p.includes("*") || p.includes("?") || p.includes("["); }
+/** One glob walk: the directory and pattern parts it reads, its limits, and the paths it found so far (their bytes, and
+ * the directory entries it read). */
+type Glob = {
+    files: Dir;
+    parts: Vec<string>;
+    found: Vec<string>;
+    bytes: i64;
+    scanned: i64;
+    maxFiles: i64;
+    maxBytes: i64;
+    maxDepth: i64;
+    maxEntries: i64;
+};
+const UNBOUNDED: i64 = 9223372036854775807;
+function newGlob(files: Dir, parts: Vec<string>, maxFiles: i64, maxBytes: i64, maxDepth: i64, maxEntries: i64): Glob {
+    return {
+        files: files,
+        parts: parts,
+        found: [],
+        bytes: 0,
+        scanned: 0,
+        maxFiles: maxFiles,
+        maxBytes: maxBytes,
+        maxDepth: maxDepth,
+        maxEntries: maxEntries
+    };
+}
+function globAdd<F>(g: mut Glob, path: string, depth: i64, admit: F): bool throws DbError effects {
+    admit, fail, alloc
+} {
+    if (
+        g.found.length >= g.maxFiles
+            || path.byteLength > 4096
+            || g.bytes > g.maxBytes
+            || path.byteLength > g.maxBytes - g.bytes
+    ) {
+        throw dbError({ kind: "limit" }, "file glob exceeds path/file allowance");
+    }
+    admit(g.found.length + 1, g.bytes + path.byteLength, depth);
+    g.found.push(path);
+    g.bytes += path.byteLength;
+    return true;
+}
+/** Walks part I of the pattern in directory DIR, DEPTH below the start. */
+function walkEntries<F>(g: mut Glob, dir: string, i: i64, depth: i64, admit: F): bool throws DbError effects {
+    admit, io, read, fail
+} {
+    if (g.scanned >= g.maxEntries) {
+        throw dbError({ kind: "limit" }, "file glob exceeds traversal allowance");
+    }
+    g.scanned += 1;
+    if (depth > g.maxDepth || dir.byteLength > 4096) {
+        throw dbError({ kind: "limit" }, "file glob exceeds path/depth allowance");
+    }
+    admit(g.found.length, g.bytes, depth);
+    const last = i === g.parts.length - 1;
+    const p = g.parts[i];
+    let prefix = ""; if (dir !== "") { prefix = `${dir}/`; }
+    if (!wild(p)) {
+        if (last) { return globAdd(g, prefix + p, depth, admit); }
+        return walkEntries(g, prefix + p, i + 1, depth + 1, admit);
+    }
+    // The native cursor reads exactly one <=255-byte name per call, never a
+    // complete listing. All recursive callers close it on both success/error.
+    let entries: DirectoryEntries;
+    // A pattern over a directory that is not there matches nothing; a directory that cannot be read is a failure.
+    try { entries = g.files.entries(dir); } catch (error) {
+        if (error.code === -2 || error.code === -20) { return true; }
+        throw ioFailure(`list ${dir}`, error);
+    }
+    try { return walkEntryChildren(g, entries, prefix, i, depth, admit); } finally { entries.dispose(); }
+}
+function walkEntryChildren<F>(
+    g: mut Glob, entries: DirectoryEntries, prefix: string, i: i64, depth: i64, admit: F
+): bool throws DbError effects {
+    admit, io, read, fail
+} {
+    const p = g.parts[i]; const last = i === g.parts.length - 1;
+    if (p === "**") {
+        // Any number of directories: this one, then each below it.
+        let dir = prefix; if (dir !== "") { dir = dir.byteSlice(0, dir.byteLength - 1); }
+        if (!last) { walkEntries(g, dir, i + 1, depth + 1, admit); }
+    }
+    while (true) {
+        if (g.scanned >= g.maxEntries) {
+            throw dbError({ kind: "limit" }, "file glob exceeds traversal allowance");
+        }
+        g.scanned += 1;
+        let names: Vec<string> = [];
+        try { names = entries.read(1); } catch (error) { throw ioError(error); }
+        if (names.length === 0) { return true; }
+        for (const n of names) {
+            const path = prefix + n;
+            if (path.byteLength > 4096) {
+                throw dbError({ kind: "limit" }, "file glob exceeds path allowance");
+            }
+            if (p === "**") {
+                if (g.files.isDirectory(path)) { walkEntries(g, path, i, depth + 1, admit); }
+                else if (last) { globAdd(g, path, depth, admit); }
+            } else {
+                if (!globMatch(utf8(p), utf8(n))) { continue; }
+                if (last) {
+                    if (!g.files.isDirectory(path)) { globAdd(g, path, depth, admit); }
+                }
+                else if (g.files.isDirectory(path)) { walkEntries(g, path, i + 1, depth + 1, admit); }
+            }
+        }
+    }
+}
+
+/** Bytes [offset, offset + count) of a file. */
+function readRange(files: Dir, path: string, offset: i64, count: i64): bytes throws DbError {
+    let f: File;
+    try { f = diskOf(files).open(path, READ); } catch (e) { throw ioFailure(`open ${path}`, e); }
+    try { return f.readExact(offset, count); } catch (e) {
+        throw ioFailure(`read ${path}`, e);
+    } finally { f.dispose(); }
+}
+function sizeOf(files: Dir, path: string): i64 throws DbError {
+    try { return files.info(path).size; } catch (e) { throw ioFailure(`open ${path}`, e); }
+}
+
+/** Opens the source `pattern` names in format `format` (0: by the files' extension). Every file
+ * must have the first one's columns. */
+export function openFiles(files: Dir, pattern: string, format0: i64, text: TextOptions): FileTable throws DbError {
+    const paths = globFiles(files, pattern);
+    if (paths.length === 0) { throw dbError({ kind: "external_io" }, `no file matches ${pattern}`); }
+    let format = format0;
+    if (format === 0) { format = formatOf(paths[0]); }
+    if (format === 0) {
+        throw dbError(
+            { kind: "external_io" },
+            `cannot tell the format of ${paths[0]} (name it: read_parquet, read_csv, read_json)`
+        );
+    }
+    let t: FileTable = {
+        format: format, paths: paths, names: [], types: [], text: text, metas: [], units: [], rows: 0
+    };
+    if (format === PARQUET) {
+        for (const i of range(0, paths.length)) {
+            const path = paths[i];
+            const size = sizeOf(files, path);
+            const tail = readRange(files, path, size - 8, 8);
+            let flen: i64 = 0;
+            try { flen = Pq.footerLength(tail, size); } catch (error) { throw parquet(error); }
+            const footer = readRange(files, path, size - 8 - flen, flen);
+            let m: Pq.Meta;
+            try { m = Pq.meta(footer); } catch (error) { throw parquet(error); }
+            appendFileMeta(t, m, i);
+        }
+        return t;
+    }
+    // Text: the first file's first 1 MiB fixes the delimiter, header and types.
+    const size = sizeOf(files, paths[0]);
+    let n = size; if (n > 1048576) { n = 1048576; }
+    let sample = readRange(files, paths[0], 0, n);
+    sample = sampleSchema(t, sample, n < size);
+    textUnits(files, t, size, sample);
+    return t;
+}
+function sampleSchema(t: mut FileTable, raw: bytes, partial: bool): bytes throws DbError {
+    let sample = raw;
+    if (t.format === CSV) {
+        const measured = csvSampleLayout(t.paths[0], t.text, raw, partial);
+        t.text.delimiter = measured.delimiter;
+        sample = raw.slice(0, measured.layout.position);
+    }
+    else if (partial) {
+        let k = sample.length - 1;
+        while (k > 0 && sample[k] !== 10u) { k -= 1; }
+        sample = sample.slice(0, k + 1);
+    }
+    const path = t.paths[0];
+    if (t.format === CSV) { sniff(t, path, sample); } else { jsonSchema(t, sample); }
+    return sample;
+}
+function textUnits(files: Dir, t: mut FileTable, size: i64, sample: bytes): bool throws DbError {
+    let total: i64 = 0;
+    for (const i of range(0, t.paths.length)) {
+        let bytes = size;
+        if (i !== 0) { bytes = sizeOf(files, t.paths[i]); }
+        if (bytes < 0 || bytes > I64_MAX - total) {
+            throw dbError({ kind: "limit" }, "text source size overflow");
+        }
+        t.units.push({file: i, group: -1, rows: -1});
+        total += bytes;
+    }
+    const lines = newlines(sample, 0, sample.length);
+    if (sample.length > 0) {
+        const estimate = f64(total) * f64(lines) / f64(sample.length);
+        if (estimate >= 9223372036854775808.0) {
+            throw dbError({ kind: "limit" }, "text source estimate overflow");
+        }
+        t.rows = i64(estimate);
+    }
+    return true;
+}
+function appendFileMeta(t: mut FileTable, m: Pq.Meta, i: i64): bool throws DbError {
+    const path = t.paths[i];
+    if (i === 0) { for (const f of m.fields) { t.names.push(f.name); t.types.push(f.ty); } }
+    else {
+        if (m.fields.length !== t.names.length) {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } },
+                `${path} has ${m.fields.length} columns, ${t.paths[0]} ${t.names.length}`
+            );
+        }
+        for (const k of range(0, m.fields.length)) {
+            if (m.fields[k].name !== t.names[k] || !m.fields[k].ty.same(t.types[k])) {
+                throw dbError(
+                    { kind: "query", cause: { kind: "bad_copy" } },
+                    `${path}: column ${k+1} differs from ${t.paths[0]}'s`
+                );
+            }
+        }
+    }
+    if (m.rows < 0 || m.rows > I64_MAX - t.rows) {
+        throw dbError({ kind: "limit" }, "Parquet source population overflow");
+    }
+    for (const g of range(0, m.groups.length)) { t.units.push({file: i, group: g, rows: m.groups[g].rows}); }
+    t.rows += m.rows; t.metas.push(m); return true;
+}
+
+/** Planning retains bounded path/schema/footer metadata under the same issuer as
+ * subsequent reads. The legacy 1 MiB schema sample is never silently shortened.
+ * These grants are conservative logical admission, not measured allocator/RSS. */
+export type FilePlanningLimits = {
+    maxFiles: i64;
+    maxPathBytes: i64;
+    maxDepth: i64;
+    maxEntries: i64;
+    maxFooterBytes: i64;
+    maxSampleBytes: i64;
+    metadataBytes: i64;
+};
+/** A source opened by openFilesContext, with the lease that holds its metadata's credit until closeContext. */
+export type PlannedFiles = {table: FileTable; lease: ResourceLease; closed: bool;};
+function planningResize(credits: ResourceContext, lease: ResourceLease, memory: i64): bool throws DbError {
+    try { return credits.resize(lease, memory, 0); } catch (error) { throw ioError(error); }
+}
+/** Traversal is charged for its actual retained names and current recursive stack.
+ * Declared work limits are ceilings, never a reservation for every possible match. */
+function fileTraversalCredit(
+    patternBytes: i64, paths: i64, pathBytes: i64, depth: i64, limit: i64
+): i64 throws DbError {
+    if (patternBytes < 0 || patternBytes > 4096 || paths < 0 || pathBytes < 0 || depth < 0 || depth > 4096) {
+        throw dbError({ kind: "invalid" }, "invalid file traversal layout");
+    }
+    let memory = sourceCredit(4096, patternBytes, 8, limit);
+    memory = sourceCredit(memory, paths, 1024, limit);
+    memory = sourceCredit(memory, pathBytes, 16, limit);
+    return sourceCredit(memory, depth + 1, 16384, limit);
+}
+function planningGlob(
+    files: Dir, pattern: string, limits: FilePlanningLimits, lease: ResourceLease, credits: ResourceContext
+): Vec<string> throws DbError {
+    // The already-admitted pattern buffer is scanned before split allocates
+    // its per-component vector; excessive literal depth is not a late refusal.
+    let depth: i64 = 0;
+    for (const c of utf8(pattern)) { if (c === 47u) { depth += 1; } }
+    if (depth > limits.maxDepth) {
+        throw dbError({ kind: "limit" }, "file glob exceeds path/depth allowance");
+    }
+    let g = new Glob(
+        files, pattern.split("/"), limits.maxFiles, limits.maxPathBytes, limits.maxDepth, limits.maxEntries
+    );
+    walkEntries(g, "", 0, 0, (count: i64, pathBytes: i64, walkDepth: i64): bool throws DbError => {
+        return planningResize(
+            credits,
+            lease,
+            fileTraversalCredit(pattern.byteLength, count, pathBytes, walkDepth, limits.metadataBytes)
+        );
+    });
+    return sortedFiles(g.found);
+}
+// Admit raw bytes and the bounded canonical compact scanner first, then its actual
+// tree geometry before decoding. Raw/parser scratch dies before retained resizing.
+function planningFooter(
+    files: Dir,
+    t: mut FileTable,
+    i: i64,
+    flen: i64,
+    size: i64,
+    retained: i64,
+    limits: FilePlanningLimits,
+    lease: ResourceLease,
+    credits: ResourceContext
+): bool throws DbError {
+    let work = sourceCredit(retained, 1, 8192, limits.metadataBytes);
+    work = sourceCredit(work, flen, 8, limits.metadataBytes);
+    const rawCredit = work;
+    work = sourceCredit(work, Pq.COMPACT_MAX_DEPTH + 2, 512, limits.metadataBytes);
+    planningResize(credits, lease, work);
+    const raw = readRange(files, t.paths[i], size - 8 - flen, flen);
+    let layout: Pq.CompactLayout;
+    try { layout = Pq.compactLayout(raw); } catch (error) { throw parquet(error); }
+    work = sourceCredit(rawCredit, layout.values, 512, limits.metadataBytes);
+    work = sourceCredit(work, layout.fields, 32, limits.metadataBytes);
+    work = sourceCredit(work, layout.binaryBytes, 16, limits.metadataBytes);
+    work = sourceCredit(work, layout.depth + 1, 512, limits.metadataBytes);
+    planningResize(credits, lease, work);
+    let meta: Pq.Meta;
+    try { meta = Pq.meta(raw); } catch (error) { throw parquet(error); }
+    return appendFileMeta(t, meta, i);
+}
+function planningJsonSample(
+    files: Dir,
+    t: mut FileTable,
+    size: i64,
+    n: i64,
+    retained: i64,
+    limits: FilePlanningLimits,
+    lease: ResourceLease,
+    credits: ResourceContext
+): bool throws DbError {
+    const raw = readRange(files, t.paths[0], 0, n);
+    let sample = raw;
+    if (n < size) {
+        let end = sample.length - 1;
+        while (end > 0 && sample[end] !== 10u) { end -= 1; }
+        sample = sample.slice(0, end + 1);
+    }
+    let base = sourceCredit(retained, 1, 8192, limits.metadataBytes);
+    base = sourceCredit(base, n, 16, limits.metadataBytes);
+    jsonSchemaIn(t, sample, base, limits.metadataBytes, (memory: i64): bool throws DbError => {
+        return planningResize(credits, lease, memory);
+    });
+    return textUnits(files, t, size, sample);
+}
+/** The SDK measures the same CSV grammar without allocating field ranges. Admit
+ * raw windows first, then the actual maximum range/header/scalar layout before sniff.
+ * A quoted multiline record is cropped only at its complete SDK record boundary. */
+function planningCsvSample(
+    files: Dir,
+    t: mut FileTable,
+    size: i64,
+    n: i64,
+    retained: i64,
+    limits: FilePlanningLimits,
+    lease: ResourceLease,
+    credits: ResourceContext
+): bool throws DbError {
+    const raw = readRange(files, t.paths[0], 0, n);
+    const measured = csvSampleLayout(t.paths[0], t.text, raw, n < size);
+    let work = sourceCredit(retained, 1, 8192, limits.metadataBytes);
+    work = sourceCredit(work, n, 8, limits.metadataBytes);
+    work = sourceCredit(work, measured.layout.maxColumns, 512, limits.metadataBytes);
+    work = sourceCredit(work, measured.layout.firstRecordBytes, 32, limits.metadataBytes);
+    work = sourceCredit(work, measured.layout.maxFieldBytes, 32, limits.metadataBytes);
+    planningResize(credits, lease, work);
+    t.text.delimiter = measured.delimiter;
+    const sample = raw.slice(0, measured.layout.position);
+    const path = t.paths[0];
+    sniff(t, path, sample);
+    return textUnits(files, t, size, sample);
+}
+function planFiles(
+    files: Dir,
+    pattern: string,
+    format0: i64,
+    text: TextOptions,
+    limits: FilePlanningLimits,
+    lease: ResourceLease,
+    credits: ResourceContext
+): FileTable throws DbError {
+    const paths = planningGlob(files, pattern, limits, lease, credits);
+    if (paths.length === 0) { throw dbError({ kind: "external_io" }, `no file matches ${pattern}`); }
+    let format = format0; if (format === 0) { format = formatOf(paths[0]); }
+    if (format === 0) {
+        throw dbError(
+            { kind: "external_io" },
+            `cannot tell the format of ${paths[0]} (name it: read_parquet, read_csv, read_json)`
+        );
+    }
+    let table: FileTable = {format, paths, names: [], types: [], text, metas: [], units: [], rows: 0};
+    let retained = fileMetadataCredit(table, limits.metadataBytes);
+    // Text unit shells coexist with schema/sample parsing, before their allocation.
+    retained = sourceCredit(retained, paths.length, 64, limits.metadataBytes);
+    planningResize(credits, lease, retained);
+    if (format === PARQUET) {
+        for (const i of range(0, paths.length)) {
+            const size = sizeOf(files, paths[i]);
+            const headerCredit = sourceCredit(retained, 8, 512, limits.metadataBytes);
+            planningResize(credits, lease, headerCredit);
+            const tail = readRange(files, paths[i], size - 8, 8);
+            let flen: i64 = 0;
+            try { flen = Pq.footerLength(tail, size); } catch (error) { throw parquet(error); }
+            if (flen > limits.maxFooterBytes) {
+                throw dbError({ kind: "limit" }, "Parquet footer exceeds planning allowance");
+            }
+            planningFooter(files, table, i, flen, size, retained, limits, lease, credits);
+            retained = fileMetadataCredit(table, limits.metadataBytes);
+            planningResize(credits, lease, retained);
+        }
+    } else {
+        const size = sizeOf(files, paths[0]); let n = size; if (n > 1048576) { n = 1048576; }
+        if (n < 0 || n > limits.maxSampleBytes) {
+            throw dbError({ kind: "limit" }, "text schema sample exceeds planning allowance");
+        }
+        if (format === CSV) {
+            let work = sourceCredit(retained, 1, 8192, limits.metadataBytes);
+            work = sourceCredit(work, n, 8, limits.metadataBytes);
+            planningResize(credits, lease, work);
+            planningCsvSample(files, table, size, n, retained, limits, lease, credits);
+        }
+        else {
+            let work = sourceCredit(retained, 1, 8192, limits.metadataBytes);
+            work = sourceCredit(work, n, 16, limits.metadataBytes);
+            planningResize(credits, lease, work);
+            planningJsonSample(files, table, size, n, retained, limits, lease, credits);
+        }
+        retained = fileMetadataCredit(table, limits.metadataBytes); planningResize(credits, lease, retained);
+    }
+    return table;
+}
+/** The files of `files` that PATTERN names, opened as one source of format FORMAT0 (0: by extension) within LIMITS, its
+ * metadata charged to CREDITS. */
+export function openFilesContext(
+    files: Dir,
+    pattern: string,
+    format0: i64,
+    text: TextOptions,
+    limits: FilePlanningLimits,
+    credits: ResourceContext
+): PlannedFiles throws DbError {
+    if (pattern.byteLength > 4096 || pattern.startsWith("/") || pattern.includes("..")) {
+        throw dbError({ kind: "external_io" }, `a file path must lie inside the files directory: ${pattern}`);
+    }
+    if (format0 !== 0 && format0 !== PARQUET && format0 !== CSV && format0 !== NDJSON) {
+        throw dbError({ kind: "invalid" }, "invalid file planning format");
+    }
+    if (
+        limits.maxFiles <= 0
+            || limits.maxPathBytes <= 0
+            || limits.maxDepth <= 0
+            || limits.maxDepth > 4096
+            || limits.maxEntries <= 0
+            || limits.maxFooterBytes <= 0
+            || limits.maxSampleBytes <= 0
+            || limits.metadataBytes <= 0
+    ) {
+        throw dbError({ kind: "invalid" }, "invalid file planning limits");
+    }
+    const memory = fileTraversalCredit(pattern.byteLength, 0, 0, 0, limits.metadataBytes);
+    const lease = fileLease(credits, memory);
+    // planFiles owns all temporary traversal/parser state: it is gone before release on failure.
+    try {
+        const table = planFiles(files, pattern, format0, text, limits, lease, credits);
+        return {table, lease, closed: false};
+    } catch (error) {
+        try { credits.release(lease); } catch (e) { throw ioError(e); }
+        throw error;
+    }
+}
+/** Releases the planned source's credit: true when it was open, false when it was closed already. */
+export function PlannedFiles.closeContext(self: mut PlannedFiles, credits: ResourceContext): bool throws DbError {
+    if (self.closed) { return false; }
+    if (!credits.valid(self.lease)) {
+        throw dbError({ kind: "invalid" }, "foreign/stale file planning resource scope");
+    }
+    self.table = emptyFiles();
+    try { credits.release(self.lease); } catch (e) { throw ioError(e); }
+    self.closed = true;
+    return true;
+}
+
+// ---- reading units ---------------------------------------------------------------------------
+
+/** The inclusive range a kept row's value of column `col` lies in: integers, or floats when `floats`. */
+export type Range = { col: i64; ilo: i64; ihi: i64; flo: f64; fhi: f64; floats: bool; };
+/** Whether unit `u` may hold a row the conditions keep: Parquet statistics outside one of RANGES rule the row group out. */
+export function unitMayMatch(t: FileTable, u: Unit, ranges: Vec<Range>): bool {
+    if (t.format !== PARQUET || u.group < 0) { return true; }
+    const m = t.metas[u.file];
+    const g = m.groups[u.group];
+    for (const r of ranges) {
+        const f = m.fields[r.col]; const ch = g.chunks[r.col];
+        // A chunk of NULLs alone keeps no row a comparison holds for.
+        if (ch.nulls >= 0 && ch.nulls === g.rows && g.rows > 0) { return false; }
+        if (r.floats) {
+            const lo2 = Pq.statFloat(f, ch.min);
+            if (lo2 !== undefined) { if (lo2 > r.fhi) { return false; } }
+            const hi2 = Pq.statFloat(f, ch.max);
+            if (hi2 !== undefined) { if (hi2 < r.flo) { return false; } }
+        } else {
+            const lo3 = Pq.statInt(f, ch.min);
+            if (lo3 !== undefined) { if (lo3 > r.ihi) { return false; } }
+            const hi3 = Pq.statInt(f, ch.max);
+            if (hi3 !== undefined) { if (hi3 < r.ilo) { return false; } }
+        }
+    }
+    return true;
+}
+
+/** A unit's columns as decoded: those `need` marks (empty: all), the others empty, and its rows. */
+export type Decoded = { cols: Vec<Column>; n: i64; };
+/** The bytes of Parquet row group `u` that `readUnit` reads: its chunks of the columns `need` marks (empty: all). */
+export function unitBytes(t: FileTable, u: Unit, need: Vec<bool>): i64 {
+    const g = t.metas[u.file].groups[u.group];
+    let n: i64 = 0;
+    for (const c of range(0, g.chunks.length)) { if (need.length === 0 || need[c]) { n += g.chunks[c].size; } }
+    return n;
+}
+/** Parquet row group `u`'s bytes: the chunks of the columns `need` marks (empty: all), an empty one for each other.
+ * Reading is I/O, decoding (`decodePages`) is not: the executor reads units in turn and decodes them on every core. */
+function readUnit(files: Dir, t: FileTable, u: Unit, need: Vec<bool>): Vec<bytes> throws DbError {
+    const path = t.paths[u.file];
+    const g = t.metas[u.file].groups[u.group];
+    let raw: Vec<bytes> = [];
+    for (const c of range(0, g.chunks.length)) {
+        if (need.length > 0 && !need[c]) { raw.push(b""); continue; }
+        raw.push(readRange(files, path, g.chunks[c].start, g.chunks[c].size));
+    }
+    return raw;
+}
+/** A column chunk of a Parquet row group, read whole and decoded a page at a time (exec.vok FileWaves): its bytes, the
+ * next page's offset, its decoder, and its decoded rows not yet given: its pages, the first from row SKIP. */
+export type PageColumn = { raw: bytes; at: i64; decoder: Pq.PageDecoder; pages: Vec<Column>; skip: i64; rows: i64; };
+/** The chunks of row group `u`, those `need` marks (empty: all) read (readUnit), each to be decoded a page at a time. */
+export function pageColumns(files: Dir, t: FileTable, u: Unit, need: Vec<bool>): Vec<PageColumn> throws DbError {
+    const raw = readUnit(files, t, u, need);
+    const m = t.metas[u.file]; const rows = m.groups[u.group].rows;
+    let out: Vec<PageColumn> = [];
+    for (const c of range(0, m.fields.length)) {
+        let decoder: Pq.PageDecoder;
+        try { decoder = Pq.pageDecoder(m.fields[c], rows); } catch (error) { throw parquet(error); }
+        out.push({ raw: raw[c], at: 0, decoder: decoder, pages: [], skip: 0, rows: 0 });
+    }
+    return out;
+}
+/** P, column C of row group `u`, with its pages decoded until it holds ROWS rows. */
+export function decodePages(t: FileTable, u: Unit, c: i64, p: PageColumn, rows: i64): PageColumn throws DbError {
+    const ch = t.metas[u.file].groups[u.group].chunks[c];
+    let q = p;
+    while (q.rows < rows) {
+        if (q.at >= q.raw.length) {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } },
+                `${t.paths[u.file]}: Parquet column ${t.names[c]} ends before its row group`
+            );
+        }
+        let h: Pq.PageHeader;
+        try { h = Pq.pageHeaderAt(q.raw, q.at); } catch (error) { throw parquet(error); }
+        const end = q.at + h.bytes + h.compressed;
+        let page: Option<Column> = undefined;
+        try {
+            page = q.decoder.decode(ch, h, q.raw.slice(q.at + h.bytes, end));
+        } catch (error) { throw parquet(error); }
+        q.at = end;
+        if (page !== undefined) { q.rows += page.count(); q.pages.push(page); }
+    }
+    if (q.at >= q.raw.length) {
+        try { q.decoder.finish(); } catch (error) { throw parquet(error); }
+    }
+    return q;
+}
+/** The first N rows P holds (N at least one), as one column of type TY; P keeps the rest. Each row is copied once: a page
+ * stays until its last row is given, so a page of a whole row group is not copied again for each wave. */
+export function takeRows(p: mut PageColumn, n: i64, ty: Type): Column {
+    let parts: Vec<Column> = []; let left = n;
+    while (left > 0) {
+        const page = p.pages[0]; const have = page.count() - p.skip;
+        if (have > left) { parts.push(page.range(p.skip, p.skip + left)); p.skip += left; break; }
+        if (p.skip === 0) { parts.push(page); } else { parts.push(page.range(p.skip, page.count())); }
+        left -= have; p.pages = p.pages.slice(1, p.pages.length); p.skip = 0;
+    }
+    p.rows -= n;
+    if (parts.length === 1) { return parts[0]; }
+    return concat(parts, ty);
+}
+/** A window of a text file: its records' bytes, where the next window starts, and whether it ends the file. */
+export type TextPart = { data: bytes; next: i64; last: bool; };
+/** The window of text unit `u` from OFFSET, about WINDOW bytes, cut after its last record end; a record longer than the
+ * window widens it. A file of any size is read a window at a time. */
+export function textPart(files: Dir, t: FileTable, u: Unit, offset: i64, window: i64): TextPart throws DbError {
+    const path = t.paths[u.file];
+    const size = sizeOf(files, path);
+    let span = window < 1 ? 1 : window;
+    while (true) {
+        let end = offset + span; if (end > size || end < offset) { end = size; }
+        const data = readRange(files, path, offset, end - offset);
+        if (end === size) { return { data: data, next: size, last: true }; }
+        const cut = lastRecordEnd(data, t.format === CSV, t.text.quote);
+        if (cut > 0) { return { data: data.slice(0, cut), next: offset + cut, last: false }; }
+        span = span * 2;
+    }
+}
+/** The position after the last record end of DATA, 0 when it holds none. In CSV a line end ends a record only outside
+ * quotes: the parity of the quotes before it (quotedCuts). */
+function lastRecordEnd(data: bytes, csv: bool, quote: u64): i64 {
+    let open = false; let cut: i64 = 0;
+    for (const i of range(0, data.length)) {
+        const c = data[i];
+        if (csv && c === quote) { open = !open; } else if (c === 10u && !open) { cut = i + 1; }
+    }
+    return cut;
+}
+/** The records of a window of text unit `u` (textPart); FIRST: the window starts its file, whose header it holds. A CSV
+ * window is parsed on CORES cores (csvColumns). */
+export function decodeText(
+    t: FileTable, u: Unit, data: bytes, need: Vec<bool>, cores: i64, first: bool
+): Decoded throws DbError {
+    const path = t.paths[u.file];
+    if (t.format === CSV) { return csvColumns(t, path, data, need, cores, first && t.text.header === 1); }
+    return jsonColumns(t, path, data, need);
+}
+
+// ---- CSV -------------------------------------------------------------------------------------
+
+/** Kinds a text value is read as, narrowest first; a column takes the narrowest every sample
+ * value fits. */
+const K_BOOL: i64 = 0;
+const K_INT: i64 = 1;
+const K_FLOAT: i64 = 2;
+const K_DATE: i64 = 3;
+const K_TIMESTAMP: i64 = 4;
+const K_TEXT: i64 = 5;
+function kindOf(s: string): i64 {
+    const l = s.toLowerCase();
+    if (l === "true" || l === "false") { return K_BOOL; }
+    if (integral(s)) { return K_INT; }
+    if (numeric(s)) { return K_FLOAT; }
+    if (dateShape(s)) { if (parseTemporal(s) !== undefined) { return K_DATE; } }
+    if (timestampShape(s)) {
+        if (parseTemporal(s) !== undefined) { return K_TIMESTAMP; }
+    }
+    return K_TEXT;
+}
+/** -?digits within an i64 (a leading zero beside other digits is text: a zip code, an id). */
+function integral(s: string): bool {
+    const b = utf8(s);
+    let i: i64 = 0; if (b.length > 0 && (b[0] === 45u || b[0] === 43u)) { i = 1; }
+    if (i >= b.length || b.length - i > 18) { return false; }
+    if (b[i] === 48u && b.length - i > 1) { return false; }
+    for (const k of range(i, b.length)) { if (b[k] < 48u || b[k] > 57u) { return false; } }
+    return true;
+}
+function numeric(s: string): bool {
+    const b = utf8(s);
+    let i: i64 = 0; if (b.length > 0 && (b[0] === 45u || b[0] === 43u)) { i = 1; }
+    // `power`: the digits after an exponent mark, which a number has at least one of ("1e" is text).
+    let digits: i64 = 0; let dot = false; let exp = false; let power: i64 = 0;
+    while (i < b.length) {
+        const c = b[i];
+        if (asciiDigit(c)) { digits += 1; if (exp) { power += 1; } }
+        else if (c === 46u && !dot && !exp) { dot = true; }
+        else if ((c === 101u || c === 69u) && digits > 0 && !exp) {
+            exp = true;
+            if (i + 1 < b.length && (b[i + 1] === 45u || b[i + 1] === 43u)) { i += 1; }
+        }
+        else { return false; }
+        i += 1;
+    }
+    return digits > 0 && (!exp || power > 0);
+}
+function dateShape(s: string): bool { const b = utf8(s); return b.length === 10 && b[4] === 45u && b[7] === 45u; }
+function timestampShape(s: string): bool {
+    const b = utf8(s);
+    return b.length >= 16 && b[4] === 45u && b[7] === 45u && (b[10] === 32u || b[10] === 84u);
+}
+function typeOfKind(k: i64): Type {
+    if (k === K_BOOL) { return { kind: "boolean" }; }
+    if (k === K_INT) { return { kind: "int" }; }
+    if (k === K_FLOAT) { return { kind: "float" }; }
+    if (k === K_DATE) { return { kind: "temporal", unit: DATE }; }
+    if (k === K_TIMESTAMP) { return { kind: "temporal", unit: TIMESTAMP }; }
+    return { kind: "text" };
+}
+/** The wider of two kinds: numbers widen to float, dates to timestamps, anything else to text. */
+function widen(a: i64, b: i64): i64 {
+    if (a < 0) { return b; } if (b < 0) { return a; }
+    if (a === b) { return a; }
+    if ((a === K_INT && b === K_FLOAT) || (a === K_FLOAT && b === K_INT)) { return K_FLOAT; }
+    if ((a === K_DATE && b === K_TIMESTAMP) || (a === K_TIMESTAMP && b === K_DATE)) { return K_TIMESTAMP; }
+    return K_TEXT;
+}
+function fieldText(r: CsvReader, i: i64): string { return r.text(i).valueOr(""); }
+function csvOf(data: bytes, delimiter: u64, quote: u64): CsvReader {
+    let r = csvReader(data);
+    r.format(delimiter, quote);
+    return r;
+}
+type CsvSampleLayout = {delimiter: u64; layout: CsvLayout;};
+function csvSampleLayout(
+    path: string, text: TextOptions, sample: bytes, partial: bool
+): CsvSampleLayout throws DbError {
+    let delimiter = text.delimiter;
+    if (delimiter === 0u) {
+        const p = path.toLowerCase();
+        if (p.endsWith(".tsv")) {
+            delimiter = 9u;
+        } else if (p.endsWith(".tbl")) {
+            delimiter = 124u;
+        } else {
+            delimiter = 44u;
+            let bestColumns: i64 = 1;
+            for (const candidate of [44u, 124u, 9u, 59u]) {
+                // A candidate that fails to lay out is no delimiter.
+                try {
+                    const measured = csvLayout(sample, candidate, text.quote, !partial, 100);
+                    if (measured.uniformRecords === measured.records && measured.firstColumns > bestColumns) {
+                        delimiter = candidate;
+                        bestColumns = measured.firstColumns;
+                    }
+                } catch { /* this delimiter does not lay the sample out: the next one */ }
+            }
+        }
+    }
+    try {
+        return {delimiter, layout: csvLayout(sample, delimiter, text.quote, !partial, 0)};
+    } catch (error) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path}: ${error.message}`);
+    }
+}
+/** The delimiter (the candidate giving the most columns, more than one, the same on every sample line; else a comma), the
+ * header (a first line of names where later lines are not all text), the names and types. */
+function sniff(t: mut FileTable, path: string, sample: bytes): bool throws DbError {
+    let delim = t.text.delimiter;
+    if (delim === 0u) { delim = (csvSampleLayout(path, t.text, sample, false)).delimiter; }
+    t.text.delimiter = delim;
+    let r = csvOf(sample, delim, t.text.quote);
+    let first: Vec<string> = [];
+    if (r.next()) { for (const i of range(0, r.count())) { first.push(fieldText(r, i)); } }
+    let width = first.length;
+    // dbgen's lines end in the delimiter: an empty last field on every line is no column.
+    let kinds: Vec<i64> = new Array(width).fill(-1);
+    let firstKinds: Vec<i64> = [];
+    for (const s of first) { if (s === "") { firstKinds.push(-1); } else { firstKinds.push(kindOf(s)); } }
+    let lines: i64 = 0;
+    while (lines < 20000 && r.next()) {
+        lines += 1;
+        for (const i of range(0, r.count())) {
+            if (i >= width) { kinds.push(-1); width += 1; }
+            const s = fieldText(r, i);
+            if (s === "") { continue; }
+            kinds[i] = widen(kinds[i], kindOf(s));
+        }
+    }
+    let header = t.text.header === 1;
+    if (t.text.header < 0) {
+        // A header when the first line is all text and some later column is not.
+        let allText = true; for (const k of firstKinds) { if (k !== K_TEXT) { allText = false; } }
+        let typed = false; for (const k of kinds) { if (k >= 0 && k !== K_TEXT) { typed = true; } }
+        header = allText && (typed || lines === 0);
+    }
+    t.text.header = 0; if (header) { t.text.header = 1; }
+    if (!header) { for (const i of range(0, firstKinds.length)) { kinds[i] = widen(kinds[i], firstKinds[i]); } }
+    let trailing = width > 1
+        && kinds[width - 1] < 0
+        && (header && first.length === width - 1 || !header && first[width - 1] === "");
+    let ncols = width; if (trailing) { ncols = width - 1; }
+    for (const i of range(0, ncols)) {
+        let name = `column${i}`;
+        if (header && i < first.length && first[i] !== "") { name = first[i]; }
+        t.names.push(name);
+        let k = kinds[i]; if (k < 0) { k = K_TEXT; }
+        t.types.push(typeOfKind(k));
+    }
+    if (t.names.length === 0) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path} has no columns`);
+    }
+    return true;
+}
+/** A text value as a column of `ty` reads it: an empty field is NULL. */
+function textValue(s: string, ty: Type): Value throws DbError {
+    if (s === "") { return Value.null(); }
+    switch (ty.kind) {
+        case "int": {
+            const matched = parseI64(s).option();
+            if (matched !== undefined) { const x = matched; return Value.int(x); } break;
+        }
+        case "float": {
+            const x2 = parseF64(s);
+            if (x2 !== undefined) { return Value.float(x2); } break;
+        }
+        case "boolean": {
+            const l = s.toLowerCase();
+            if (l === "true") { return Value.boolean(true); }
+            if (l === "false") { return Value.boolean(false); } break;
+        }
+        case "blob": {
+            try { const value = byteaValue(s); return value; } catch (error) { throw error; } break;
+        }
+        case "temporal": {
+            const u = ty.unit;
+            const us = parseTemporal(s);
+            if (us !== undefined) {
+                if (u === DATE) { return Value.temporal(floorDay(us), DATE); }
+                return Value.temporal(us, u);
+            } break;
+        }
+        case "decimal": {
+            const sc = ty.scale;
+            try {
+                const value = decimalAt({ kind: "text", v: s }, sc, 38, "a decimal");
+                return value;
+            } catch (error) {
+                throw error;
+            }
+            break;
+        }
+        case "text": { return Value.text(s); }
+        case "vector": { break; }
+    }
+    throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `cannot read '${s}' as ${ty.name()}`);
+}
+function floorDay(us: i64): i64 {
+    let d = us / 86400000000;
+    if (us % 86400000000 !== 0 && us < 0) { d -= 1; }
+    return d;
+}
+function csvHeader(t: FileTable, path: string, r: CsvReader): bool throws DbError {
+    if (r.count() !== t.names.length) {
+        throw dbError(
+            { kind: "query", cause: { kind: "bad_copy" } }, `${path}: CSV header differs from the source's columns`
+        );
+    }
+    for (const c of range(0, t.names.length)) {
+        let named = "";
+        try { named = r.text(c); } catch (e) {
+            throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path}: ${e.message}`);
+        }
+        if (named === "") { named = `column${c}`; }
+        if (named !== t.names[c]) {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } }, `${path}: CSV header differs at column ${c+1}`
+            );
+        }
+    }
+    return true;
+}
+function csvRow(
+    t: FileTable, path: string, r: CsvReader, need: Vec<bool>, line: i64
+): Option<Vec<Value>> throws DbError {
+    if (r.count() === 1 && fieldText(r, 0) === "" && t.types.length > 1) { return undefined; }
+    if (r.count() !== t.types.length && !(r.count() === t.types.length + 1 && fieldText(r, r.count() - 1) === "")) {
+        throw
+            dbError(
+                { kind: "query", cause: { kind: "bad_copy" } },
+                `${path} line ${line}: CSV field count differs from the source's columns`
+            )
+        ;
+    }
+    let row: Vec<Value> = [];
+    for (const c of range(0, t.types.length)) {
+        if (need.length > 0 && !need[c]) { row.push({ kind: "null" }); continue; }
+        let s = "";
+        try { s = r.text(c); } catch (e) {
+            throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path} line ${line}: ${e.message}`);
+        }
+        try { const v = textValue(s, t.types[c]); row.push(v); } catch (m) {
+            throw
+                dbError(
+                    { kind: "query", cause: { kind: "bad_copy" } },
+                    `${path} line ${line}, column ${t.names[c]}: ${m.message}`
+                )
+            ;
+        }
+    }
+    return row;
+}
+/** The least bytes of a CSV part that csvColumns parses on a core of its own. */
+const CSV_PART_BYTES: i64 = 1048576;
+/** A CSV window's columns (HEADER: its first record is the header line): a large one cut at record ends into a part a core (quotedCuts: the reader refuses a quote in an
+ * unquoted field, so the quotes before a line end say whether it ends a record), the parts parsed at once and their
+ * columns joined. A part that fails parses the whole unit again on one core, which gives the error its record number.
+ * The unit was parsed on one core: read_csv of 4M rows in one file took 24 s, its COPY 6 s. */
+function csvColumns(
+    t: FileTable, path: string, data: bytes, need: Vec<bool>, cores: i64, header: bool
+): Decoded throws DbError {
+    let parts = data.length / CSV_PART_BYTES; if (parts > cores) { parts = cores; }
+    if (parts < 2) { return csvPart(t, path, data, need, header); }
+    let cuts = quotedCuts(data, t.text.quote, parts); cuts.push(data.length);
+    const bounds = cuts; const whole = data; const ft = t; const wanted = need;
+    let pieces: Vec<Decoded> = [];
+    try {
+        pieces = Task.parallel(bounds.length - 1, (p: i64): Decoded throws DbError => {
+            return csvPart(ft, path, slice(whole, bounds[p], bounds[p + 1]), wanted, p === 0 && header);
+        });
+    } catch { return csvPart(t, path, data, need, header); }
+    let cols: Vec<Column> = []; let rows: i64 = 0;
+    for (const x of pieces) { rows += x.n; }
+    for (const c of range(0, t.types.length)) {
+        if (need.length > 0 && !need[c]) { cols.push(emptyColumn(t.types[c])); continue; }
+        let each: Vec<Column> = []; for (const x of pieces) { each.push(x.cols[c]); }
+        cols.push(concat(each, t.types[c]));
+    }
+    return {cols: cols, n: rows};
+}
+/** The columns of CSV DATA, read on one core; HEADER: its first record is the header line. */
+function csvPart(t: FileTable, path: string, data: bytes, need: Vec<bool>, header: bool): Decoded throws DbError {
+    let rows: i64 = 0;
+    let r = csvOf(data, t.text.delimiter, t.text.quote);
+    let bs: Vec<Builder> = [];
+    for (const ty of t.types) { bs.push(builder(ty)); }
+    if (header) {
+        if (!r.next()) {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } }, `${path}: CSV header differs from the source's columns`
+            );
+        }
+        csvHeader(t, path, r);
+    }
+    let line: i64 = 1;
+    while (r.next()) {
+        line += 1;
+        const row = csvRow(t, path, r, need, line);
+        if (row !== undefined) {
+            rows += 1;
+            for (const c of range(0, t.types.length)) { if (need.length === 0 || need[c]) { bs[c].add(row[c]); } }
+        }
+    }
+    const e = r.error();
+    if (e !== undefined) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path}: ${e.message}`);
+    }
+    let cols: Vec<Column> = [];
+    for (const c of range(0, t.types.length)) {
+        if (need.length > 0 && !need[c]) {
+            cols.push(emptyColumn(t.types[c]));
+        } else {
+            cols.push(bs[c].finish(false));
+        }
+    }
+    return { cols: cols, n: rows };
+}
+
+// ---- newline-delimited JSON -----------------------------------------------------------------
+
+function jsonKind(j: Json.Json): i64 {
+    switch (j.kind) {
+        case "null": { return -1; }
+        case "boolean": { return K_BOOL; }
+        case "number": {
+            const x = j.value;
+            if (exactI64(x) !== undefined) { return K_INT; }
+            return K_FLOAT;
+        }
+        case "string": {
+            const s = j.value;
+            const k = kindOf(s);
+            if (k === K_DATE || k === K_TIMESTAMP) { return k; }
+            return K_TEXT;
+        }
+        case "array": { return K_TEXT; }
+        case "object": { return K_TEXT; }
+    }
+}
+/** The keys of the sample's objects in order of appearance, each typed by its values. */
+function jsonSchema(t: mut FileTable, sample: bytes): bool throws DbError {
+    return jsonSchemaIn(t, sample, 0, I64_MAX, (memory: i64): bool throws DbError => { return true; });
+}
+/** Both callers use the SDK's validated spans and decoded keys. Nested values
+ * need no JSON tree; new distinct schema keys are admitted before retention. */
+function jsonSchemaIn<F>(
+    t: mut FileTable, sample: bytes, base: i64, limit: i64, admit: F
+): bool throws DbError effects {
+    admit, fail, alloc
+} {
+    if (!sample.isUtf8(0, sample.length)) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, "JSON source is not UTF-8");
+    }
+    let index = new Map<string, i64>();
+    let kinds: Vec<i64> = []; let keyBytes: i64 = 0; let n: i64 = 0; let start: i64 = 0;
+    while (start < sample.length && n < 20000) {
+        let end = start;
+        while (end < sample.length && sample[end] !== 10u) { end += 1; }
+        const line = string(sample.slice(start, end)).trim();
+        start = end + 1;
+        if (line.byteLength === 0) { continue; }
+        n += 1;
+        let reader = Json.reader(line);
+        if (line.byteAt(0) !== 123u) {
+            reader.span();
+            const error2 = reader.error();
+            if (error2 !== undefined) {
+                throw
+                    dbError({ kind: "query", cause: { kind: "bad_copy" } }, `line ${n}: ${error2.message}`)
+                ;
+            } else {
+                throw
+                    dbError({ kind: "query", cause: { kind: "bad_copy" } }, `line ${n} is not a JSON object`)
+                ;
+            }
+        }
+        reader.object();
+        while (reader.key()) {
+            const key = reader.keyText();
+            if (key === undefined) {
+                throw
+                    dbError({ kind: "query", cause: { kind: "bad_copy" } }, `line ${n}: invalid JSON key`)
+                ;
+            }
+            const span = reader.span();
+            if (span === undefined) { break; }
+            const part = span;
+            let kind = K_TEXT;
+            if (line.byteAt(part.start) !== 123u && line.byteAt(part.start) !== 91u) {
+                try {
+                    const value = Json.parse(line.byteSlice(part.start, part.end));
+                    kind = jsonKind(value);
+                } catch (error) {
+                    throw
+                        dbError({ kind: "query", cause: { kind: "bad_copy" } }, `line ${n}: ${error.message}`)
+                    ;
+                }
+            }
+            let at = t.names.length; const found = index.get(key);
+            if (found !== undefined) { at = found; } else {
+                if (key.byteLength > I64_MAX - keyBytes) {
+                    throw dbError({ kind: "limit" }, "JSON schema key size overflow");
+                }
+                const bytes = keyBytes + key.byteLength;
+                let work = sourceCredit(base, at + 1, 512, limit);
+                work = sourceCredit(work, bytes, 8, limit);
+                admit(work);
+                index.set(key, at); t.names.push(key); kinds.push(-1); keyBytes = bytes;
+            } kinds[at] = widen(kinds[at], kind);
+        }
+        const error3 = reader.error();
+        if (error3 !== undefined) {
+            throw
+                dbError({ kind: "query", cause: { kind: "bad_copy" } }, `line ${n}: ${error3.message}`)
+            ;
+        }
+    }
+    if (t.names.length === 0) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, "no JSON object with keys");
+    }
+    for (const k of kinds) { let x = k; if (x < 0) { x = K_TEXT; } t.types.push(typeOfKind(x)); }
+    return true;
+}
+function jsonValue(j: Json.Json, ty: Type): Value throws DbError {
+    switch (j.kind) {
+        case "null": { return Value.null(); }
+        case "boolean": {
+            const b = j.value;
+            if (ty.kind === "boolean") { return Value.boolean(b); }
+            return textValue(Json.stringify(j), ty);
+        }
+        case "number": {
+            const x = j.value;
+            if (ty.kind === "int") {
+                if (x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x === floor(x)) {
+                    return Value.int(i64(x));
+                }
+            } else if (ty.kind === "float") { return Value.float(x); }
+            return textValue(Json.stringify(j), ty);
+        }
+        case "string": { const s = j.value; if (ty.kind === "text") { return Value.text(s); } return textValue(s, ty); }
+        case "array": { return textValue(Json.stringify(j), ty); }
+        case "object": { return textValue(Json.stringify(j), ty); }
+    }
+}
+function jsonColumns(t: FileTable, path: string, data: bytes, need: Vec<bool>): Decoded throws DbError {
+    if (!data.isUtf8(0, data.length)) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path}: JSON source is not UTF-8`);
+    }
+    let rows: i64 = 0;
+    let bs: Vec<Builder> = [];
+    for (const ty of t.types) { bs.push(builder(ty)); }
+    let index = new Map<string, i64>();
+    for (const i of range(0, t.names.length)) { index.set(t.names[i], i); }
+    let line: i64 = 0;
+    for (const text of string(data).split("\n")) {
+        line += 1;
+        if (text.trim() === "") { continue; }
+        rows += 1;
+        const row = jsonRow(t, path, text, need, line, index);
+        for (const c of range(0, t.names.length)) { if (need.length === 0 || need[c]) { bs[c].add(row[c]); } }
+    }
+    let cols: Vec<Column> = [];
+    for (const c of range(0, t.types.length)) {
+        if (need.length > 0 && !need[c]) {
+            cols.push(emptyColumn(t.types[c]));
+        } else {
+            cols.push(bs[c].finish(false));
+        }
+    }
+    return { cols: cols, n: rows };
+}
+function jsonRow(
+    t: FileTable, path: string, text: string, need: Vec<bool>, line: i64, index: Map<string, i64>
+): Vec<Value> throws DbError {
+    let row: Vec<Value> = []; for (const c of range(0, t.names.length)) { row.push({ kind: "null" }); }
+    let j: Json.Json;
+    try {
+        j = Json.parse(text);
+    } catch (e) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path} line ${line}: ${e.message}`);
+    }
+    switch (j.kind) {
+        case "object": {
+            const keys = j.keys; const values = j.values;
+            for (const i of range(0, keys.length)) {
+                const c2 = index.get(keys[i]);
+                if (c2 !== undefined) {
+                    if (need.length === 0 || need[c2]) {
+                        try { row[c2] = jsonValue(values[i], t.types[c2]); } catch (m) {
+                            throw dbError(
+                                { kind: "query", cause: { kind: "bad_copy" } }, `${path} line ${line}: ${m.message}`
+                            );
+                        }
+                    }
+                } else {
+                    throw dbError(
+                        { kind: "query", cause: { kind: "bad_copy" } },
+                        `${path} line ${line}: JSON key ${keys[i]} differs from the source's columns`
+                    );
+                }
+            } break;
+        }
+        case "null": {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } }, `${path} line ${line} is not a JSON object`
+            );
+        }
+        case "boolean": {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } }, `${path} line ${line} is not a JSON object`
+            );
+        }
+        case "number": {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } }, `${path} line ${line} is not a JSON object`
+            );
+        }
+        case "string": {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } }, `${path} line ${line} is not a JSON object`
+            );
+        }
+        case "array": {
+            throw dbError(
+                { kind: "query", cause: { kind: "bad_copy" } }, `${path} line ${line} is not a JSON object`
+            );
+        }
+    }
+    return row;
+}
+/** External sources retain one incomplete text record or one decoded page per
+ * selected Parquet column, never a whole file/row group. All credits are logical
+ * conservative reservations; the runtime allocator remains the physical cap. */
+export type FileCursorLimits = {
+    readBytes: i64;
+    recordBytes: i64;
+    pageBytes: i64;
+    pageRows: i64;
+    decodeBytes: i64;
+    batchRows: i64;
+    batchBytes: i64;
+};
+type FileColumnCursor = {column: i64; decoder: Pq.PageDecoder; encoded: i64; end: i64; page: Column; at: i64;};
+/** A read of a source's units in order: the open file, the text buffer or the Parquet column pages, and the lease of its
+ * credit (fileCursorContext). */
+export type FileCursor = {
+    disk: Disk; table: FileTable; need: Vec<bool>; limits: FileCursorLimits; lease: ResourceLease;
+    file: Option<File>; unit: i64; offset: i64; size: i64; buffer: bytes; line: i64; header: bool;
+    columns: Vec<FileColumnCursor>; groupRow: i64; rowAt: i64; index: Map<string, i64>;
+    pending: Option<Vec<Value>>; done: bool; failed: bool; closed: bool;
+};
+/** What a poll gave: a batch or none, the work it did (at most its maxWork), whether the source ended, and the unit and
+ * the position of the batch's first row. */
+export type FilePoll = {batch: Option<Decoded>; scanned: i64; done: bool; base: i64; unit: i64;};
+function sourceCredit(total: i64, items: i64, each: i64, limit: i64): i64 throws DbError {
+    if (total < 0 || items < 0 || each < 0 || total > limit || items > 0 && each > (limit - total) / items) {
+        throw dbError({ kind: "limit" }, "file cursor exceeds resource allowance");
+    }
+    return total + items * each;
+}
+function fileMetadataCredit(t: FileTable, available: i64): i64 throws DbError {
+    let memory: i64 = 4096;
+    for (const name of t.names) { memory = sourceCredit(memory, name.byteLength, 4, available); }
+    memory = sourceCredit(memory, t.types.length, 1024, available);
+    memory = sourceCredit(memory, t.paths.length, 512, available);
+    for (const path of t.paths) { memory = sourceCredit(memory, path.byteLength, 4, available); }
+    memory = sourceCredit(memory, t.units.length, 64, available);
+    memory = sourceCredit(memory, t.metas.length, 256, available);
+    for (const meta of t.metas) {
+        memory = sourceCredit(memory, meta.fields.length, 512, available);
+        for (const field of meta.fields) { memory = sourceCredit(memory, field.name.byteLength, 4, available); }
+        memory = sourceCredit(memory, meta.groups.length, 256, available);
+        for (const g of meta.groups) {
+            memory = sourceCredit(memory, g.chunks.length, 512, available);
+            for (const ch of g.chunks) {
+                memory = sourceCredit(memory, ch.min.length, 4, available);
+                memory = sourceCredit(memory, ch.max.length, 4, available);
+            }
+        }
+    }
+    return memory;
+}
+/** Pure admission for the original file cursor; Graph planning and allocation
+ * use this same geometry without creating a second budget or reader. */
+export function admitFileCursor(
+    t: FileTable, need: Vec<bool>, limits: FileCursorLimits, available: i64
+): i64 throws DbError {
+    if (
+        t.format !== CSV
+            && t.format !== NDJSON
+            && t.format !== PARQUET
+            || t.names.length !== t.types.length
+            || t.types.length === 0
+            || need.length > 0
+            && need.length !== t.types.length
+    ) {
+        throw dbError({ kind: "invalid" }, "invalid file cursor schema/selection");
+    }
+    if (
+        limits.readBytes <= 0
+            || limits.recordBytes <= 0
+            || limits.pageBytes <= 0
+            || limits.pageRows <= 0
+            || limits.decodeBytes <= 0
+            || limits.batchRows <= 0
+            || limits.batchBytes <= 0
+    ) {
+        throw dbError({ kind: "invalid" }, "invalid file cursor limits");
+    }
+    let memory = fileMetadataCredit(t, available); let selected: i64 = 0;
+    for (const c of range(0, t.types.length)) { if (need.length === 0 || need[c]) { selected += 1; } }
+    memory = sourceCredit(memory, limits.batchRows, t.types.length, available);
+    memory = sourceCredit(memory, limits.batchRows * t.types.length, 256, available);
+    memory = sourceCredit(memory, limits.batchBytes, 8, available);
+    if (t.format === PARQUET) {
+        memory = sourceCredit(memory, selected, limits.decodeBytes, available);
+        memory = sourceCredit(memory, limits.readBytes, 512, available);
+    }
+    else {
+        memory = sourceCredit(memory, limits.recordBytes, 512, available);
+        memory = sourceCredit(memory, limits.readBytes, 4, available);
+    }
+    return memory;
+}
+/** A cursor over T reading the columns NEED marks (empty: all) within LIMITS, its credit taken from CREDITS (admitFileCursor). */
+export function fileCursorContext(
+    files: Dir, t: FileTable, need: Vec<bool>, limits: FileCursorLimits, credits: ResourceContext
+): FileCursor throws DbError {
+    const memory = admitFileCursor(t, need, limits, credits.available());
+    const lease = fileLease(credits, memory);
+    let index = new Map<string, i64>(); for (const c of range(0, t.names.length)) { index.set(t.names[c], c); }
+    return
+    {
+        disk: diskOf(files),
+        table: t,
+        need,
+        limits,
+        lease,
+        file: undefined,
+        unit: 0,
+        offset: 0,
+        size: 0,
+        buffer: b"",
+        line: 0,
+        header: false,
+        columns: [],
+        groupRow: 0,
+        rowAt: 0,
+        index,
+        pending: undefined,
+        done: false,
+        failed: false,
+        closed: false
+    }
+    ;
+}
+function fileLease(
+    credits: ResourceContext, memory: i64
+): ResourceLease throws DbError {
+    try { return credits.reserve(memory, 0); } catch (e) { throw ioError(e); }
+}
+function sourceOpen(disk: Disk, path: string): File throws DbError {
+    try { return disk.open(path, READ); } catch (e) { throw ioFailure(`open ${path}`, e); }
+}
+function FileCursor.selected(self: FileCursor, c: i64): bool { return self.need.length === 0 || self.need[c]; }
+function FileCursor.valid(self: FileCursor, credits: ResourceContext): bool throws DbError {
+    if (self.closed || self.failed || !credits.valid(self.lease)) {
+        throw dbError({ kind: "invalid" }, "closed/failed or foreign file cursor resource scope");
+    }
+    return true;
+}
+function FileCursor.openUnit(self: mut FileCursor): bool throws DbError {
+    if (self.unit >= self.table.units.length) { self.done = true; return false; }
+    const u = self.table.units[self.unit];
+    if (u.file < 0 || u.file >= self.table.paths.length) {
+        throw dbError({ kind: "invalid" }, "invalid file unit");
+    }
+    const path = self.table.paths[u.file]; const file = sourceOpen(self.disk, path);
+    // Install the handle before any subsequent failure so close always owns it.
+    self.file = file;
+    try { self.size = file.size(); } catch (e) { throw ioError(e); }
+    self.offset = 0;
+    self.buffer = b"";
+    self.line = 0;
+    self.header = self.table.text.header === 1;
+    self.columns = [];
+    self.groupRow = 0;
+    self.rowAt = 0;
+    if (self.table.format === PARQUET) {
+        if (u.file >= self.table.metas.length || u.group < 0 || u.group >= self.table.metas[u.file].groups.length) {
+            throw dbError({ kind: "invalid" }, "invalid Parquet file unit");
+        }
+        const meta = self.table.metas[u.file]; const group = meta.groups[u.group];
+        if (
+            meta.fields.length !== self.table.types.length
+                || group.chunks.length !== meta.fields.length
+                || group.rows < 0
+        ) {
+            throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, "Parquet group schema differs from source");
+        }
+        for (const c of range(0, meta.fields.length)) {
+            if (!self.selected(c)) { continue; } const ch = group.chunks[c];
+            if (ch.start < 0 || ch.size < 0 || ch.start > self.size || ch.size > self.size - ch.start) {
+                throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, "Parquet chunk outside source file");
+            }
+            let decoder: Pq.PageDecoder;
+            try { decoder = Pq.pageDecoder(meta.fields[c], group.rows); } catch (error) { throw parquet(error); }
+            self.columns.push(
+                {
+                    column: c,
+                    decoder,
+                    encoded: ch.start,
+                    end: ch.start + ch.size,
+                    page: emptyColumn(self.table.types[c]),
+                    at: 0
+                }
+            );
+        }
+    }
+    return true;
+}
+function FileCursor.endUnit(self: mut FileCursor): bool throws DbError {
+    const file2 = self.file;
+    if (file2 !== undefined) {
+        if (!file2.dispose()) { throw dbError({ kind: "invalid" }, "file cursor source close failed"); }
+    }
+    self.file = undefined; self.columns = []; self.buffer = b""; self.unit += 1;
+    return true;
+}
+function FileCursor.read(self: FileCursor, at: i64, n: i64): bytes throws DbError {
+    if (at < 0 || n < 0 || at > self.size || n > self.size - at) {
+        throw dbError({ kind: "invalid" }, "file cursor read outside source");
+    }
+    const file2 = self.file;
+    if (file2 === undefined) { throw dbError({ kind: "invalid" }, "file cursor has no open source"); } else {
+        try { return file2.readExact(at, n); } catch (e) { throw ioError(e); }
+    }
+}
+function FileCursor.textRecord(self: mut FileCursor): Option<Vec<Value>> throws DbError {
+    const path = self.table.paths[self.table.units[self.unit].file]; const eof = self.offset === self.size;
+    if (self.table.format === CSV) {
+        let r = csvOf(self.buffer, self.table.text.delimiter, self.table.text.quote);
+        if (!r.nextAvailable(eof)) {
+            const e = r.error();
+            if (e !== undefined) {
+                throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path}: ${e.message}`);
+            }
+            if (eof && self.header) {
+                throw
+                    dbError(
+                        { kind: "query", cause: { kind: "bad_copy" } },
+                        `${path}: CSV header differs from the source's columns`
+                    )
+                ;
+            }
+            return undefined;
+        }
+        const consumed = r.position();
+        if (consumed > self.limits.recordBytes) {
+            throw dbError({ kind: "limit" }, "CSV record exceeds file cursor record allowance");
+        }
+        let row: Option<Vec<Value>> = undefined;
+        if (self.header) { csvHeader(self.table, path, r); self.header = false; self.line = 1; }
+        else {
+            if (self.line === 0) { self.line = 1; }
+            self.line += 1;
+            row = csvRow(self.table, path, r, self.need, self.line);
+        }
+        self.buffer = self.buffer.slice(consumed, self.buffer.length); return row;
+    }
+    let stop = self.buffer.indexOfAny(b"\n", 0);
+    if (stop < 0) { if (!eof) { return undefined; } stop = self.buffer.length; }
+    if (stop === 0 && self.buffer.length === 0) { return undefined; }
+    if (stop > self.limits.recordBytes) {
+        throw dbError({ kind: "limit" }, "JSON record exceeds file cursor record allowance");
+    }
+    const raw = self.buffer.slice(0, stop);
+    if (!raw.isUtf8(0, raw.length)) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, `${path}: JSON source is not UTF-8`);
+    }
+    const text = string(raw); let after = stop; if (after < self.buffer.length) { after += 1; }
+    if (after > self.limits.recordBytes) {
+        throw dbError({ kind: "limit" }, "JSON record exceeds file cursor record allowance");
+    }
+    self.line += 1; let row: Option<Vec<Value>> = undefined;
+    if (text.trim() !== "") { row = jsonRow(self.table, path, text, self.need, self.line, self.index); }
+    self.buffer = self.buffer.slice(after, self.buffer.length); return row;
+}
+function FileCursor.fillText(self: mut FileCursor): bool throws DbError {
+    if (self.offset === self.size) { return false; }
+    if (self.buffer.length >= self.limits.recordBytes) {
+        throw dbError({ kind: "limit" }, "file record exceeds its admitted window");
+    }
+    let n = self.limits.readBytes;
+    if (n > self.limits.recordBytes - self.buffer.length) { n = self.limits.recordBytes - self.buffer.length; }
+    if (n > self.size - self.offset) { n = self.size - self.offset; }
+    const data = self.read(self.offset, n); self.buffer += data; self.offset += n; return true;
+}
+function fileRowWire(row: Vec<Value>, limit: i64): i64 throws DbError {
+    let size: i64 = 0;
+    for (const value of row) {
+        const n = valueWireSize(value, limit - size);
+        if (n !== undefined) {
+            size += n;
+        } else {
+            throw dbError({ kind: "limit" }, "file row exceeds output byte allowance");
+        }
+    }
+    return size;
+}
+function FileCursor.pollText(self: mut FileCursor, maxWork: i64): FilePoll throws DbError {
+    let builders: Vec<Builder> = []; for (const ty of self.table.types) { builders.push(builder(ty)); }
+    let rows: i64 = 0; let wire: i64 = 0; let scanned: i64 = 0; let base: i64 = 0; let unit: i64 = 0;
+    while (scanned < maxWork && rows < self.limits.batchRows && !self.done) {
+        if (self.file === undefined) { self.openUnit(); if (self.done) { break; } }
+        let row = self.pending; self.pending = undefined;
+        if (row === undefined) {
+            const before = self.buffer.length; row = self.textRecord(); scanned += 1;
+            if (row === undefined) {
+                if (self.buffer.length < before) { continue; }
+                if (self.fillText()) { continue; }
+                self.endUnit(); if (rows > 0) { break; } continue;
+            }
+        }
+        const values = row!; const bytes = fileRowWire(values, self.limits.batchBytes);
+        if (rows > 0 && bytes > self.limits.batchBytes - wire) { self.pending = row; break; }
+        if (rows === 0) { base = self.rowAt; unit = self.unit; }
+        if (self.rowAt === I64_MAX) { throw dbError({ kind: "limit" }, "file row ordinal overflow"); }
+        self.rowAt += 1;
+        wire += bytes; rows += 1;
+        for (const c of range(0, builders.length)) { if (self.selected(c)) { builders[c].add(values[c]); } }
+    }
+    if (rows === 0) {
+        return {batch: undefined, scanned, done: self.done, base: self.rowAt, unit: self.unit};
+    }
+    let cols: Vec<Column> = [];
+    for (const c of range(0, builders.length)) {
+        if (self.selected(c)) {
+            cols.push(builders[c].finish(false));
+        } else {
+            cols.push(emptyColumn(self.table.types[c]));
+        }
+    }
+    return {batch: {cols, n: rows}, scanned, done: false, base, unit};
+}
+function FileCursor.parquetPage(self: mut FileCursor, cursor: mut FileColumnCursor): bool throws DbError {
+    if (cursor.encoded === cursor.end) {
+        try { cursor.decoder.finish(); } catch (error) { throw parquet(error); }
+        return false;
+    }
+    const group = self.table.metas[self.table.units[self.unit].file].groups[self.table.units[self.unit].group];
+    const ch = group.chunks[cursor.column];
+    let n = self.limits.readBytes;
+    if (n > self.limits.pageBytes) { n = self.limits.pageBytes; }
+    if (n > cursor.end - cursor.encoded) { n = cursor.end - cursor.encoded; }
+    const raw = self.read(cursor.encoded, n);
+    let header: Pq.PageHeader;
+    try {
+        header = Pq.pageHeader(raw, self.limits.pageBytes, self.limits.pageRows);
+    } catch (error) { throw parquet(error); }
+    if (header.bytes > cursor.end - cursor.encoded || header.compressed > cursor.end - cursor.encoded - header.bytes) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, "Parquet page runs past its chunk");
+    }
+    try { Pq.pageDecodeCredit(cursor.decoder, header, self.limits.decodeBytes); } catch (error) {
+        throw parquet(error);
+    }
+    const body = self.read(cursor.encoded + header.bytes, header.compressed);
+    let result: Option<Column> = undefined;
+    try { result = cursor.decoder.decode(ch, header, body); } catch (error) { throw parquet(error); }
+    cursor.encoded += header.bytes + header.compressed;
+    const page = result;
+    if (page === undefined) {
+        return true;
+    } else {
+        cursor.page = page;
+        cursor.at = 0;
+        return true;
+    }
+}
+function FileCursor.pollParquet(self: mut FileCursor, maxWork: i64): FilePoll throws DbError {
+    let scanned: i64 = 0;
+    while (scanned < maxWork && !self.done) {
+        if (self.file === undefined) {
+            self.openUnit();
+            scanned += 1;
+            if (self.done) { break; }
+            if (scanned === maxWork) { continue; }
+        }
+        const u = self.table.units[self.unit]; const rows = self.table.metas[u.file].groups[u.group].rows;
+        if (self.groupRow === rows) {
+            // Index/dictionary pages carry no rows; drain them within the same
+            // work credit. Data beyond the declared population fails in decode().
+            let complete = true;
+            for (const i of range(0, self.columns.length)) {
+                let cursor = self.columns[i];
+                if (cursor.encoded !== cursor.end) {
+                    if (scanned >= maxWork) { complete = false; break; }
+                    cursor.page = emptyColumn(self.table.types[cursor.column]); cursor.at = 0;
+                    self.parquetPage(cursor); scanned += 1; self.columns[i] = cursor;
+                    if (cursor.page.count() > 0) {
+                        throw dbError({ kind: "limit" }, "Parquet trailing page exceeds group population");
+                    }
+                    if (cursor.encoded !== cursor.end) { complete = false; }
+                }
+                try { cursor.decoder.finish(); } catch (error) { throw parquet(error); }
+            }
+            if (!complete) { continue; }
+            self.endUnit(); continue;
+        }
+        let count = self.limits.batchRows; if (count > rows - self.groupRow) { count = rows - self.groupRow; }
+        let ready = true;
+        for (const i of range(0, self.columns.length)) {
+            let cursor = self.columns[i];
+            if (cursor.at === cursor.page.count()) {
+                cursor.page = emptyColumn(self.table.types[cursor.column]); cursor.at = 0;
+                if (scanned >= maxWork) { ready = false; break; }
+                const more = self.parquetPage(cursor); scanned += 1; self.columns[i] = cursor;
+                if (!more) {
+                    throw dbError(
+                        { kind: "query", cause: { kind: "bad_copy" } }, "Parquet column ended before group population"
+                    );
+                }
+                if (cursor.page.count() === 0) { ready = false; continue; }
+            }
+            const available = cursor.page.count() - cursor.at; if (count > available) { count = available; }
+        }
+        if (!ready) { continue; }
+        // The admitted page remains resident; only slices are returned. Shrink the
+        // output slice before constructing it when variable-width cells exceed credit.
+        let wire: i64 = 0; let accepted: i64 = 0;
+        for (const row of range(0, count)) {
+            let width: i64 = 0;
+            for (const cursor of self.columns) {
+                const n2 = valueWireSize(
+                    cursor.page.value(cursor.at + row, self.table.types[cursor.column]),
+                    self.limits.batchBytes - width
+                );
+                if (n2 !== undefined) { width += n2; } else {
+                    throw dbError({ kind: "limit" }, "Parquet row exceeds output allowance");
+                }
+            }
+            if (accepted > 0 && width > self.limits.batchBytes - wire) { break; } wire += width; accepted += 1;
+        }
+        let cols: Vec<Column> = []; let at: i64 = 0;
+        for (const c of range(0, self.table.types.length)) {
+            if (!self.selected(c)) { cols.push(emptyColumn(self.table.types[c])); continue; }
+            let cursor = self.columns[at];
+            cols.push(cursor.page.range(cursor.at, cursor.at + accepted));
+            cursor.at += accepted;
+            self.columns[at] = cursor;
+            at += 1;
+        }
+        const base = self.groupRow;
+        self.groupRow += accepted;
+        return {batch: {cols, n: accepted}, scanned, done: false, base, unit: self.unit};
+    }
+    return {batch: undefined, scanned, done: self.done, base: self.groupRow, unit: self.unit};
+}
+/** Drop the previous returned batch before the next poll or close. cancelled is
+ * the actor's canonical deadline/cancellation decision, checked before physical IO. */
+export function FileCursor.pollContext(
+    self: mut FileCursor, credits: ResourceContext, maxWork: i64, cancelled: bool
+): FilePoll throws DbError {
+    self.valid(credits);
+    if (maxWork <= 0) { throw dbError({ kind: "invalid" }, "file cursor needs positive work credit"); }
+    if (cancelled) { self.failed = true; throw dbError({ kind: "invalid" }, "file cursor cancelled"); }
+    try {
+        if (self.table.format === PARQUET) { return self.pollParquet(maxWork); }
+        return self.pollText(maxWork);
+    } catch (error) { self.failed = true; throw error; }
+}
+/** Closes the cursor's file and releases its credit: whether the release freed it, false when it was closed already. */
+export function FileCursor.closeContext(self: mut FileCursor, credits: ResourceContext): bool throws DbError {
+    if (self.closed) { return false; }
+    if (!credits.valid(self.lease)) {
+        throw dbError({ kind: "invalid" }, "foreign file cursor resource scope");
+    }
+    self.failed = true;
+    const file2 = self.file;
+    if (file2 !== undefined) {
+        if (!file2.dispose()) { throw dbError({ kind: "invalid" }, "file cursor source close failed"); }
+    }
+    self.file = undefined;
+    self.columns = [];
+    self.buffer = b"";
+    self.pending = undefined;
+    self.table = emptyFiles();
+    self.index = new Map<string, i64>();
+    self.need = [];
+    let released = false;
+    try { released = credits.release(self.lease); } catch (e) { throw ioError(e); }
+    self.closed = true;
+    return released;
+}
+
+/** Record ends that cut CSV D, which holds quotes, into about PARTS parts: [0], then each cut, ascending and below D's
+ * length. A line end ends a record only outside quotes, and when the quote is its own escape (a doubled quote) the quote
+ * state at a byte is the parity of the quotes before it (a quote inside an unquoted field opens quotes too, as
+ * csvRecord reads it): every core counts the quotes of its part, then finds the first record end after its start. */
+export function quotedCuts(d: bytes, q: u64, parts: i64): Vec<i64> {
+    const n = d.length;
+    const counts = Task.parallel(parts, (p: i64): i64 => {
+        let c: i64 = 0;
+        for (const i of range(n * p / parts, n * (p + 1) / parts)) { if (d[i] === q) { c += 1; } }
+        return c;
+    });
+    let inside: Vec<bool> = [];
+    let total: i64 = 0;
+    for (const p of range(0, parts)) { inside.push(total % 2 === 1); total += counts[p]; }
+    const states = inside;
+    const found = Task.parallel(parts, (p: i64): i64 => {
+        if (p === 0) { return 0; }
+        let open = states[p]; let i = n * p / parts;
+        while (i < n) {
+            const c = d[i];
+            if (c === q) { open = !open; } else if (c === 10u && !open) { return i + 1; }
+            i += 1;
+        }
+        return n;
+    });
+    let cuts: Vec<i64> = [0];
+    for (const p of range(1, parts)) {
+        const at = found[p];
+        if (at > cuts[cuts.length - 1] && at < n) { cuts.push(at); }
+    }
+    return cuts;
+}
+
+type FileOwner = {plan: PlannedFiles; cursor: FileCursor; context: ResourceContext; closed: bool;};
+/** A Source over the files PATTERN names: CSV, NDJSON and Parquet all use the bounded physical file reader.
+ * The supplied context is the caller's original resource issuer. Mutable files
+ * are not advertised as transaction snapshots. */
+export function fileSource(
+    directory: Dir,
+    identity: string,
+    pattern: string,
+    format: i64,
+    text: TextOptions,
+    planning: FilePlanningLimits,
+    limits: FileCursorLimits,
+    context: ResourceContext
+): Source {
+    const prepare = (request: Request): Cursor throws DbError => {
+        const tree = request.tree;
+        if (!projection(request, identity)) {
+            throw dbError(
+                { kind: "unsupported" }, "file source only pushes declared projection into its physical reader"
+            );
+        }
+        let credits = context;
+        let plan = openFilesContext(directory, pattern, format, text, planning, credits);
+        let need: Vec<bool> = new Array(plan.table.types.length).fill(false);
+        let indices: Vec<i64> = [];
+        let slots: Vec<Typed.Slot> = [];
+        let problem: DbError | undefined = undefined;
+        for (const item of tree.items) {
+            let found: i64 = -1;
+            if (item.expr.op === "column" && (item.expr.table === "" || item.expr.table === identity)) {
+                for (const at of range(0, plan.table.names.length)) {
+                    if (plan.table.names[at] === item.expr.name) { found = at; }
+                }
+            }
+            if (found < 0) {
+                problem = dbError({ kind: "missing_column" }, "file projection is not a declared field");
+                break;
+            }
+            need[found] = true;
+            indices.push(found);
+            let name = plan.table.names[found];
+            if (item.alias !== "") { name = item.alias; }
+            slots.push({ name, ty: plan.table.types[found], nullable: true });
+        }
+        if (slots.length === 0) {
+            problem = dbError({ kind: "query", cause: { kind: "invalid_definition" } }, "file projection is empty");
+        }
+        if (problem !== undefined) { try { plan.closeContext(credits); } catch {} throw problem; }
+        let cap = limits;
+        if (cap.batchRows > request.rows) { cap.batchRows = request.rows; }
+        if (cap.batchBytes > request.bytes) { cap.batchBytes = request.bytes; }
+        let reader: FileCursor;
+        try {
+            reader = fileCursorContext(directory, plan.table, need, cap, credits);
+        } catch (error) {
+            try { plan.closeContext(credits); } catch {}
+            throw error;
+        }
+        const owner = Memory.create(
+            ({ plan, cursor: reader, context: credits, closed: false } satisfies FileOwner)
+        );
+        let types: Vec<Type> = [];
+        for (const slot of slots) { types.push(slot.ty); }
+        const projection = indices; const outputTypes = types;
+        const poll = (rows: i64, bytes: i64): FinitePoll throws DbError => {
+            const asked = Memory.load(owner);
+            if (asked.closed) { throw dbError({ kind: "stopped" }, "file cursor is closed"); }
+            if (rows < asked.cursor.limits.batchRows || bytes < asked.cursor.limits.batchBytes) {
+                return {
+                    kind: "blocked",
+                    rows: asked.cursor.limits.batchRows,
+                    bytes: asked.cursor.limits.batchBytes
+                };
+            }
+            if (rows > request.rows || bytes > request.bytes) {
+                throw dbError({ kind: "limit" }, "file page exceeds prepared credit");
+            }
+            let page: FilePoll;
+            let current = Memory.take(owner);
+            try {
+                page = current.cursor.pollContext(current.context, request.rows, false);
+            } finally { Memory.store(owner, current); }
+            if (page.batch !== undefined) {
+                const decoded = page.batch!;
+                let columns: Vec<Column> = [];
+                for (const at of projection) { columns.push(decoded.cols[at]); }
+                return {
+                    kind: "batch",
+                    batch: { cols: columns, types: outputTypes, n: decoded.n, base: page.base, ids: [] }
+                };
+            }
+            if (page.done) { return { kind: "done" }; }
+            return { kind: "yield" };
+        };
+        const dispose = (): bool throws DbError => {
+            if (Memory.load(owner).closed) { return true; }
+            // Closed is set only when both closes ended; the cursor is stored either way.
+            let current = Memory.take(owner); let ended = false;
+            try {
+                current.cursor.closeContext(current.context);
+                current.plan.closeContext(current.context);
+                ended = true;
+            } finally { if (ended) { current.closed = true; } Memory.store(owner, current); }
+            return true;
+        };
+        return {
+            slots,
+            versions: [
+                { source: identity, revision: base64Encode(Typed.slotsDigest(slots)), snapshot: false }
+            ],
+            poll,
+            dispose
+        };
+    };
+    const change = (commands: Vec<Statement>): i64 throws DbError => {
+        throw dbError({ kind: "unsupported" }, "file source is read-only");
+    };
+    return {
+        identity,
+        instance: nextInstance(),
+        semantics: { dialect: "file", collation: "binary", timezone: "declared", nulls: "explicit" },
+        capabilities: {
+            schema: true,
+            projection: true,
+            filter: false,
+            group: false,
+            join: false,
+            snapshot: false,
+            changeLog: false,
+            write: false,
+            transaction: false,
+            cancel: true,
+            compute: false,
+            order: false,
+            limit: false,
+            window: false,
+            set: false
+        },
+        prepare,
+        change,
+        read: undefined,
+        version: (): string throws DbError => ""
+    };
+}

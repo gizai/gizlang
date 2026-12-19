@@ -1,0 +1,360 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vokdb/kv/local: the KV engine in this process, with no server. The same key space and log as the Redis-protocol
+// server (space.vok, store.vok), seen as ordered byte keys and values with one global revision.
+//
+// - A commit is a set of writes and deletes with conditions on the keys' revisions. It gets the next revision, and is
+//   all or nothing: its records end in one checksummed pass of the log, so a cut tail drops it whole.
+// - apply runs a commit in memory; flush makes every applied commit durable with one write and one sync of each file.
+//   A caller that has several commits at once applies them all, then flushes once (group commit).
+// - Each key keeps the revision of its last write in the first 8 bytes of its record's value, and database 1 keeps the
+//   store's revision (written once a flush), so both survive a restart without a second structure.
+// - changes gives each key changed after a revision, in the order of its last change, with its current value. The
+//   recent changes are kept as keys only (vok/state Recent); a reader behind them, or one that comes back after a
+//   restart, gets the current keys of its prefix instead (reset).
+// - The keys are also kept packed in byte order (Keys), so a prefix range is a search and a walk.
+//
+// It is single-threaded: one task owns a Kv. vokdb/kv/state serves one to other tasks and processes.
+import {Dir, Stream, IoError, WRITE, CREATE, osError} from "vok/system";
+import {writeU64LE} from "vok/text";
+import {Keyspace, newKeyspace} from "./space.vok";
+import {appendRange, KeyRun} from "./store.vok";
+import * as Memory from "vok/memory";
+import {Entry, Write, Changed, KvError, Recent, recentAt, resetOf, changedOf, Medium} from "vok/state";
+import {partitionPoint} from "vok/collections";
+
+
+/** Log bytes that compaction moves after a flush. */
+const COMPACT_WORK: i64 = 65536;
+/** The database of the store's own record: its revision. */
+const META: i64 = 1;
+const REVISION_KEY: bytes = b"revision";
+
+/** A key-value store: its keyspace, its folder when on disk, and its revisions. */
+export type Kv = {
+    ks: Keyspace;
+    dir: Option<Dir>;
+    /** Exclusive directory LOCK handle when backed by disk, held until dispose(). */
+    lock: Option<Stream>;
+    /** Non-empty once a flush failure poisoned the store; stops serving non-durable state. */
+    failed: string;
+    /** The last applied revision, and the last one on disk (equal in memory). */
+    revision: i64;
+    durable: i64;
+    /** Every key, in byte order. */
+    keys: Keys;
+    /** The recent changes, as keys. */
+    recent: Recent;
+};
+
+/** The largest log segment: a settings store's log is a few of them, so the memory budget can keep some on disk. */
+const SEGMENT: i64 = 262144;
+/** The log bytes a store keeps in memory unless open is given another budget: a settings store of 10,000 objects whole
+ * (2.2 MB of segments). The read-hot segments stay; a read of another goes to its file. */
+export const BUDGET: i64 = 4194304;
+
+/** The store in DIR (its log is read back; a torn last commit is cut), or one in memory when DIR is none. On disk, at
+ * most BUDGET bytes of the log stay in memory from the open on: the newest segment and the most read ones. Reads of the
+ * rest go to the files. The keys and their index stay in memory. */
+export function open(dir: Option<Dir>, budget: i64 = BUDGET): Kv throws IoError {
+    let lock: Option<Stream> = undefined;
+    if (dir !== undefined) {
+        const held = dir.open("LOCK", WRITE | CREATE);
+        let mine = false;
+        try { mine = held.lock(); } catch (error) { held.dispose(); throw error; }
+        if (!mine) { held.dispose(); throw osError(-16); }
+        lock = held;
+    }
+    let ks = newKeyspace(2, 1u, SEGMENT);
+    ks.store.budget = budget;
+    if (dir !== undefined) {
+        try { ks.recover(dir); } catch (error) {
+            if (lock !== undefined) { lock!.dispose(); }
+            throw error;
+        }
+    }
+    let revision: i64 = 0;
+    const meta = ks.find(META, REVISION_KEY);
+    if (meta >= 0) { revision = i64(ks.value(meta).readU64LE(0)); }
+    let keys = sortedKeys(ks.store.stringKeys(0));
+    let kv: Kv = { ks, dir, lock, failed: "", revision, durable: revision, keys, recent: recentAt(revision) };
+    kv.ks.store.evict(budget);
+    return kv;
+}
+/** REVISION, then VALUE: a key's record value. */
+function stamped(revision: i64, value: bytes): bytes {
+    let out: bytes = Vec.withCapacity<u8>(8 + value.length);
+    writeU64LE(out, u64(revision));
+    out += value;
+    return out;
+}
+
+/** The entry of KEY, or none. */
+export function Kv.get(self: mut Kv, key: bytes): Option<Entry> {
+    if (self.failed !== "") { return undefined; }
+    const slot = self.ks.find(0, key);
+    if (slot < 0) { self.ks.entries.length = 0; return undefined; }
+    const raw = self.ks.value(slot);
+    self.ks.entries.length = 0;
+    return Entry(key, raw.slice(8, raw.length), i64(raw.readU64LE(0)));
+}
+/** The revision of KEY's last write, or 0 when it is absent. */
+export function Kv.revisionOf(self: mut Kv, key: bytes): i64 {
+    if (self.failed !== "") { return 0; }
+    const slot = self.ks.find(0, key);
+    let out: i64 = 0;
+    if (slot >= 0) { out = i64(self.ks.value(slot).readU64LE(0)); }
+    self.ks.entries.length = 0;
+    return out;
+}
+/** The entries whose keys start with PREFIX, in byte order. */
+export function Kv.range(self: mut Kv, prefix: bytes): Vec<Entry> {
+    if (self.failed !== "") { return []; }
+    let out: Vec<Entry> = [];
+    for (const key of self.keys.from(prefix)) {
+        const got = self.get(key);
+        if (got !== undefined) { out.push(got); }
+    }
+    return out;
+}
+
+/** Runs WRITES as the next commit, in memory: every condition first, then every write. Its revision; a failed
+ * condition changes nothing. Durable after the next flush. */
+export function Kv.apply(self: mut Kv, writes: Vec<Write>): i64 throws KvError {
+    if (self.failed !== "") { throw { kind: "io", message: self.failed }; }
+    for (const w of writes) {
+        if (w.expect < 0 || self.recent.holds(w.key, self.revisionOf(w.key), w.expect)) { continue; }
+        throw { kind: "conflict", key: w.key, revision: self.revisionOf(w.key) };
+    }
+    const revision = self.revision + 1;
+    for (const w of writes) {
+        const value = w.value;
+        if (value !== undefined) {
+            const count = self.ks.counts[0];
+            self.ks.setString(0, w.key, stamped(revision, value));
+            if (self.ks.counts[0] > count) { self.keys.add(w.key); }
+        } else if (self.ks.delete(0, w.key)) {
+            self.keys.remove(w.key);
+        }
+        self.ks.entries.length = 0;
+        self.recent.keep({ revision, key: w.key, gone: value === undefined });
+    }
+    self.revision = revision;
+    if (self.dir === undefined) { self.durable = revision; }
+    return revision;
+}
+/** Makes every applied commit durable: the store's revision, then the log's new bytes in one write and one sync a file
+ * (Store.flush). On failure, poisons the store and drops uncommitted in-memory state so non-durable data is never served. */
+export function Kv.flush(self: mut Kv): void throws KvError {
+    if (self.failed !== "") { throw { kind: "io", message: self.failed }; }
+    if (self.dir === undefined) { return; }
+    if (self.revision > self.durable) {
+        self.ks.setString(META, REVISION_KEY, stamped(self.revision, b""));
+        self.ks.entries.length = 0;
+    }
+    try { self.ks.store.flush(); } catch (e) {
+        self.failed = `kv flush failed: ${e.message()}`;
+        self.revision = self.durable;
+        self.recent = recentAt(self.durable);
+        self.keys = sortedKeys({ packed: b"", ends: [] });
+        throw { kind: "io", message: e.message() };
+    }
+    self.durable = self.revision;
+    if (self.ks.compactable()) { self.ks.compact(COMPACT_WORK); self.ks.entries.length = 0; }
+    self.ks.store.evict(self.ks.store.budget);
+}
+/** apply, then flush: WRITES are durable when it returns. */
+export function Kv.commit(self: mut Kv, writes: Vec<Write>): i64 throws KvError {
+    const revision = self.apply(writes);
+    self.flush();
+    return revision;
+}
+/** The durable changes after revision AFTER of the keys that start with PREFIX: each key once, at its last change, with
+ * its value now (none: deleted). */
+export function Kv.changes(self: mut Kv, prefix: bytes, after: i64): Changed {
+    if (self.failed !== "") { return resetOf([], self.durable); }
+    const durable = self.durable;
+    const since = self.recent.since(prefix, after, durable);
+    if (since === undefined) { return resetOf(self.range(prefix), durable); }
+    let now: Vec<Option<Entry>> = [];
+    for (const m of since) { now.push(self.get(m.key)); }
+    return changedOf(since, now, durable);
+}
+/** KV, owned by a typed store from now on (vok/state open): its functions over the one copy. */
+export function medium(kv: Kv): Medium {
+    const cell = Memory.create(kv);
+    return {
+        get: (key): Option<Entry> => { return Memory.update(cell, (s: mut Kv): Option<Entry> => { return s.get(key); }); },
+        range: (prefix): Vec<Entry> => { return Memory.update(cell, (s: mut Kv): Vec<Entry> => { return s.range(prefix); }); },
+        apply: (writes): i64 throws KvError => {
+            let failed: Option<KvError> = undefined;
+            const revision = Memory.update(cell, (s: mut Kv): i64 => {
+                try { return s.apply(writes); } catch (e) { failed = e; return 0; }
+            });
+            if (failed !== undefined) { throw failed!; }
+            return revision;
+        },
+        flush: (): void throws KvError => {
+            let failed: Option<KvError> = undefined;
+            Memory.update(cell, (s: mut Kv): i64 => { try { s.flush(); } catch (e) { failed = e; } return 0; });
+            if (failed !== undefined) { throw failed!; }
+        },
+        changes: (prefix, after): Changed => {
+            return Memory.update(cell, (s: mut Kv): Changed => { return s.changes(prefix, after); });
+        },
+        committed: (): i64 => { return Memory.load(cell).durable; },
+        dispose: (): void throws KvError => {
+            let failed: Option<KvError> = undefined;
+            Memory.update(cell, (s: mut Kv): i64 => { try { s.dispose(); } catch (e) { failed = e; } return 0; });
+            if (failed !== undefined) { throw failed!; }
+        }
+    };
+}
+/** The keys, the log and the memory the store holds. */
+export type Size = { keys: i64; logBytes: i64; residentBytes: i64; };
+/** What the store holds now (Size). */
+export function Kv.size(self: Kv): Size {
+    return { keys: self.ks.counts[0], logBytes: self.ks.store.logBytes, residentBytes: self.ks.store.residentBytes };
+}
+/** Flushes and closes the log's files and directory LOCK. */
+export function Kv.dispose(self: mut Kv): void throws KvError {
+    let flushErr: Option<KvError> = undefined;
+    if (self.failed === "") {
+        try { self.flush(); } catch (e) { flushErr = e; }
+    }
+    for (const s of range(0, self.ks.store.files.length)) {
+        if (!self.ks.store.open[s]) { continue; }
+        const f = self.ks.store.files[s];
+        if (f !== undefined) { f.dispose(); }
+        self.ks.store.open[s] = false;
+    }
+    const lock = self.lock;
+    if (lock !== undefined) { lock.dispose(); self.lock = undefined; }
+    if (flushErr !== undefined) { throw flushErr!; }
+}
+
+// ---- the keys in order ------------------------------------------------------------------------------
+
+/** Every key in byte order. Key i is `packed` from `ends[i - 1]` to `ends[i]`: its bytes and 8 more (a SortedMap took
+ * about 85 bytes a key). Keys created since the last pack wait sorted in `fresh`, keys deleted since in `dropped`; a pack
+ * merges both in once they hold PACK_AFTER keys or a sixteenth of the packed ones, so an insert costs a search. */
+type Keys = { packed: bytes; ends: Vec<i64>; fresh: Vec<bytes>; dropped: Vec<bytes>; };
+const PACK_AFTER: i64 = 64;
+const PACK_CAP: i64 = 4096;
+
+/** The sign of packed key I against KEY, by bytes. */
+function Keys.compare(self: Keys, i: i64, key: bytes): i64 {
+    const from = i === 0 ? 0 : self.ends[i - 1]; const n = self.ends[i] - from;
+    const m = n < key.length ? n : key.length;
+    for (const k of range(0, m)) {
+        const a = self.packed[from + k]; const b = key[k];
+        if (a !== b) { return a < b ? -1 : 1; }
+    }
+    return n === key.length ? 0 : n < key.length ? -1 : 1;
+}
+function Keys.keyAt(self: Keys, i: i64): bytes {
+    const from = i === 0 ? 0 : self.ends[i - 1];
+    return self.packed.slice(from, self.ends[i]);
+}
+/** The first packed key at or after KEY. */
+function Keys.seek(self: Keys, key: bytes): i64 {
+    let lo: i64 = 0; let hi = self.ends.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (self.compare(mid, key) < 0) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+/** The first key of sorted KEYS at or after KEY. */
+function lowerBound(keys: Vec<bytes>, key: bytes): i64 { return partitionPoint(keys.length, (i): bool => { return keys[i] < key; }); }
+/** KEY is new in the store. */
+function Keys.add(self: mut Keys, key: bytes): void {
+    // A key deleted since the last pack is still packed.
+    const d = lowerBound(self.dropped, key);
+    if (d < self.dropped.length && self.dropped[d] === key) { self.dropped.splice(d, 1); return; }
+    self.fresh.splice(lowerBound(self.fresh, key), 0, key);
+    self.settle();
+}
+/** KEY left the store. */
+function Keys.remove(self: mut Keys, key: bytes): void {
+    const f = lowerBound(self.fresh, key);
+    if (f < self.fresh.length && self.fresh[f] === key) { self.fresh.splice(f, 1); return; }
+    self.dropped.splice(lowerBound(self.dropped, key), 0, key);
+    self.settle();
+}
+function Keys.settle(self: mut Keys): void {
+    const waiting = self.fresh.length + self.dropped.length;
+    if (waiting < PACK_AFTER || (waiting < PACK_CAP && waiting * 16 < self.ends.length)) { return; }
+    const fresh = self.fresh; const dropped = self.dropped;
+    self.pack(fresh, dropped);
+}
+/** Packs the packed keys but DROPPED, merged with FRESH; both sorted. */
+function Keys.pack(self: mut Keys, fresh: Vec<bytes>, dropped: Vec<bytes>): void {
+    let packed: bytes = Vec.withCapacity<u8>(self.packed.length);
+    let ends: Vec<i64> = Vec.withCapacity<i64>(self.ends.length + fresh.length);
+    let i: i64 = 0; let f: i64 = 0; let d: i64 = 0;
+    while (i < self.ends.length || f < fresh.length) {
+        if (i < self.ends.length && (f >= fresh.length || self.compare(i, fresh[f]) < 0)) {
+            while (d < dropped.length && self.compare(i, dropped[d]) > 0) { d += 1; }
+            if (d < dropped.length && self.compare(i, dropped[d]) === 0) { d += 1; i += 1; continue; }
+            const from = i === 0 ? 0 : self.ends[i - 1];
+            appendRange(packed, self.packed, from, self.ends[i] - from);
+            i += 1;
+        } else {
+            packed += fresh[f];
+            f += 1;
+        }
+        ends.push(packed.length);
+    }
+    self.packed = packed; self.ends = ends; self.fresh = []; self.dropped = [];
+}
+/** The keys that start with PREFIX, in byte order: the packed ones merged with the fresh ones. A dropped key may come;
+ * the caller reads each key anyway. */
+function Keys.from(self: Keys, prefix: bytes): Vec<bytes> {
+    let out: Vec<bytes> = [];
+    let i = self.seek(prefix); let f = lowerBound(self.fresh, prefix);
+    while (true) {
+        const packedOn = i < self.ends.length && self.keyStarts(i, prefix);
+        const freshOn = f < self.fresh.length && self.fresh[f].startsWith(prefix);
+        if (!packedOn && !freshOn) { return out; }
+        if (packedOn && (!freshOn || self.compare(i, self.fresh[f]) < 0)) { out.push(self.keyAt(i)); i += 1; }
+        else { out.push(self.fresh[f]); f += 1; }
+    }
+}
+/** Whether packed key I starts with PREFIX. */
+function Keys.keyStarts(self: Keys, i: i64, prefix: bytes): bool {
+    const from = i === 0 ? 0 : self.ends[i - 1];
+    if (self.ends[i] - from < prefix.length) { return false; }
+    for (const k of range(0, prefix.length)) { if (self.packed[from + k] !== prefix[k]) { return false; } }
+    return true;
+}
+/** RUN's keys in byte order: one sort of their numbers and one copy of their bytes, not an object a key. */
+function sortedKeys(run: KeyRun): Keys {
+    let order: Vec<i64> = Vec.withCapacity<i64>(run.ends.length);
+    for (const i of range(0, run.ends.length)) { order.push(i); }
+    order.sort((a, b) => keyBefore(run, a, b));
+    let packed: bytes = Vec.withCapacity<u8>(run.packed.length);
+    let ends: Vec<i64> = Vec.withCapacity<i64>(run.ends.length);
+    for (const i of order) {
+        const from = i === 0 ? 0 : run.ends[i - 1];
+        appendRange(packed, run.packed, from, run.ends[i] - from);
+        ends.push(packed.length);
+    }
+    return { packed, ends, fresh: [], dropped: [] };
+}
+/** Whether key A of RUN is before key B, by bytes. */
+function keyBefore(run: KeyRun, a: i64, b: i64): bool {
+    const fa = a === 0 ? 0 : run.ends[a - 1]; const na = run.ends[a] - fa;
+    const fb = b === 0 ? 0 : run.ends[b - 1]; const nb = run.ends[b] - fb;
+    const m = na < nb ? na : nb;
+    // Equal words first: keys share long prefixes (display/monitor/), and a byte loop spent most of an open in them.
+    let k: i64 = 0;
+    while (k + 8 <= m && run.packed.readU64LE(fa + k) === run.packed.readU64LE(fb + k)) { k += 8; }
+    while (k < m) {
+        const x = run.packed[fa + k]; const y = run.packed[fb + k];
+        if (x !== y) { return x < y; }
+        k += 1;
+    }
+    return na < nb;
+}

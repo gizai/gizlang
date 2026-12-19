@@ -1,0 +1,1204 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// db/server/elastic.vok: the Elasticsearch document and search API over a VokDB session, so a client of that API
+// (an OpenSearch client, curl, a log shipper) indexes and searches here. An index is the table es."NAME": `_id`, the
+// document as it was sent (`_source`), and a column per field, with the dotted names of nested objects. A string field
+// is a TEXT column with a BM25 index, a number DOUBLE PRECISION, a boolean BOOLEAN; an array of strings is one text.
+// A write is visible to the next search (no refresh), and a bulk is one commit. A query is SQL on the same engine:
+// the full-text clause is the search's one match() (model/core/inverted.vok), every other clause a WHERE predicate.
+import * as Json from "vok/json";
+import {Json as J} from "vok/json";
+import * as Http from "vok/http";
+import * as Text from "vok/text";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Typed from "@vok/model/typed";
+import * as Tree from "@vok/model/sql/tree";
+import * as Access from "../access.vok";
+import {Connection} from "../access.vok";
+import {Value} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {parse} from "@vok/model/sql/parse";
+import {Statement} from "@vok/model/sql/ast";
+import {asText} from "@vok/model/sql/types/geo";
+
+/** The API's session and the fields of each index it read, with the catalog count they hold at (Connection.catalog):
+ * a search reads them with no statement of its own until a catalog change. */
+export type Elastic = { connection: Connection; fields: Ref<Map<string, Fields>>; };
+/** The fields of an index (none: it does not exist), as of catalog count CATALOG. */
+type Fields = { catalog: i64; fields: Option<Vec<Field>>; };
+/** A failed request, as Elasticsearch names it: its HTTP status, its error type and the reason. */
+type Failure = { status: i64; kind: string; reason: string; };
+/** A column of an index: its field's name and kind: "text" (TEXT, with a BM25 index), "keyword" (VARCHAR, whole values
+ * only), "number", "boolean", or "other". */
+type Field = { name: string; kind: string; };
+/** The full-text clause of a search: its columns, its words and its mode ("exact" or "typeahead"). */
+type Words = { fields: Vec<string>; query: string; mode: string; };
+/** A query's full-text clause, if any. */
+type Plan = { words: Option<Words>; };
+/** A key of a search's order: its expression and direction. */
+type Key = { expr: Tree.Expr; descending: bool; };
+/** One action of a bulk: what it does, to which document, and what it gave. */
+type Action = {
+    verb: string; index: string; id: string; doc: J; upsert: Option<J>; status: i64; result: string; kind: string;
+    reason: string;
+};
+/** A document to store: its index, its id, its text and its field values. */
+type Stored = { index: string; id: string; source: string; names: Vec<string>; values: Vec<Value>; };
+
+/** The most hits a search pages through, from + size (Elasticsearch's index.max_result_window). */
+const MOST_WINDOW: i64 = 10000;
+
+function failure(status: i64, kind: string, reason: string): Failure { return { status, kind, reason }; }
+function stored(error: DbError): Failure {
+    const status = error.code.kind === "invalid" || error.code.kind === "check" ? 400 : 500;
+    return failure(status, status === 400 ? "illegal_argument_exception" : "exception", error.message);
+}
+function reply(status: i64, body: J): Http.Response {
+    return Http.json(status, utf8(Json.stringify(body)));
+}
+function refused(f: Failure): Http.Response {
+    const cause: J = {
+        kind: "object",
+        keys: ["type", "reason"],
+        values: [{ kind: "string", value: f.kind }, { kind: "string", value: f.reason }]
+    };
+    return reply(f.status, { kind: "object", keys: [
+        "error", "status"
+    ], values: [{
+        kind: "object",
+        keys: ["root_cause", "type", "reason"],
+        values: [
+            { kind: "array", items: [cause] }, { kind: "string", value: f.kind }, { kind: "string", value: f.reason }
+        ]
+    },
+        { kind: "number", value: f64(f.status) }] });
+}
+function missingIndex(index: string): Failure {
+    return failure(404, "index_not_found_exception", `no such index [${index}]`);
+}
+function shards(): J {
+    return {
+        kind: "object",
+        keys: ["total", "successful", "failed"],
+        values: [{ kind: "number", value: 1.0 }, { kind: "number", value: 1.0 }, { kind: "number", value: 0.0 }]
+    };
+}
+// A name of a request (an index or a field) goes into DDL: its quotes are doubled, so it cannot end the name.
+function table(index: string): string { return `es.${Text.quoteIdentifier(index)}`; }
+
+/** The API on CONNECTION, after it makes the schema of the indexes when it is not yet. */
+export function initialize(connection: Connection): Elastic throws DbError {
+    connection.write(parse("CREATE SCHEMA IF NOT EXISTS es").mapErr(m => dbError({ kind: "invalid" }, m)), []);
+    return {connection: connection, fields: Memory.create(new Map<string, Fields>())};
+}
+
+/** Answer one request of the API. */
+export function handle(es: Elastic, request: Http.Request): Http.Response {
+    try { const response = route(es, request); return response; } catch (f) { return refused(f); }
+}
+function route(c: Elastic, request: Http.Request): Http.Response throws Failure {
+    let parts: Vec<string> = [];
+    for (const part of Http.pathOf(request).split("/")) {
+        if (part !== "") { parts.push(Http.decode(part, false) ?? part); }
+    }
+    const params = Http.query(request).mapErr(e => failure(400, "illegal_argument_exception", e.message));
+    const m = request.method;
+    if (parts.length === 0) { return info(); }
+    if (parts.length === 1 && parts[0] === "_bulk") { return bulk(c, "", body(request)); }
+    const index = parts[0];
+    named(index);
+    if (parts.length === 1) {
+        if (m === "PUT") { return create(c, index, json(request)); }
+        if (m === "DELETE") { return drop(c, index); }
+        if (m === "HEAD" || m === "GET") { return mapping(c, index, m === "HEAD"); }
+    }
+    if (parts.length === 2) {
+        const verb = parts[1];
+        if (verb === "_doc" && m === "POST") { return one(c, "index", index, "", json(request)); }
+        if (verb === "_bulk") { return bulk(c, index, body(request)); }
+        if (verb === "_search") { return search(c, index, json(request), params, false); }
+        if (verb === "_count") { return search(c, index, json(request), params, true); }
+        if (verb === "_refresh" || verb === "_flush") {
+            fieldsOf(c, index);
+            return reply(200, { kind: "object", keys: ["_shards"], values: [shards()] });
+        }
+        if (verb === "_mapping") { return mapping(c, index, false); }
+    }
+    if (parts.length === 3) {
+        const verb = parts[1]; const id = parts[2];
+        if (verb === "_doc" && (m === "GET" || m === "HEAD")) { return fetched(c, index, id, m === "HEAD", false); }
+        if (verb === "_source" && m === "GET") { return fetched(c, index, id, false, true); }
+        if (verb === "_doc" && m === "DELETE") { return one(c, "delete", index, id, { kind: "null" }); }
+        if (verb === "_doc" && (m === "PUT" || m === "POST")) {
+            return one(c, "index", index, id, json(request));
+        }
+        if (verb === "_create" && (m === "PUT" || m === "POST")) {
+            return one(c, "create", index, id, json(request));
+        }
+        if (verb === "_update" && m === "POST") { return one(c, "update", index, id, json(request)); }
+    }
+    throw failure(
+        400, "illegal_argument_exception", `no handler found for uri [${Http.pathOf(request)}] and method [${m}]`
+    );
+}
+function body(request: Http.Request): string throws Failure {
+    return Http.contentText(request).mapErr(e => failure(e.status, "parse_exception", e.message));
+}
+function json(request: Http.Request): J throws Failure {
+    const text = body(request);
+    if (text.trim() === "") { return J.object([], []); }
+    return Json.parse(text).mapErr(e => failure(400, "parse_exception", `the body is not JSON: ${e.message}`));
+}
+function info(): Http.Response {
+    return reply(200, { kind: "object", keys: [
+        "name", "cluster_name", "version", "tagline"
+    ], values: [{ kind: "string", value: "vokdb" }, { kind: "string", value: "vokdb" },
+        {
+            kind: "object",
+            keys: ["number", "build_flavor"],
+            values: [{ kind: "string", value: "8.0.0" }, { kind: "string", value: "vokdb" }]
+        },
+        { kind: "string", value: "VokDB speaks the Elasticsearch document and search API" }] });
+}
+/** NAME as Elasticsearch accepts an index name: lower case, without path or pattern characters. */
+function named(name: string): bool throws Failure {
+    let bad = name === "." || name === ".." || name.length > 255 || name.toLowerCase() !== name;
+    bad = bad || name.startsWith("_") || name.startsWith("-") || name.startsWith("+");
+    for (const c of ["\\", "/", "*", "?", "\"", "<", ">", "|", " ", ",", "#", ":"]) { bad = bad || name.includes(c); }
+    if (bad) { throw failure(400, "invalid_index_name_exception", `Invalid index name [${name}]`); }
+    return true;
+}
+
+// ---- The columns of an index.
+
+/** The rows of TREE, its columns OUTPUTS. */
+function rows(c: Elastic, tree: Tree.Select, outputs: Vec<Typed.Slot>): Vec<Vec<Value>> throws Failure {
+    return Tree.rows(tree, outputs).fetch(Access.native(c.connection, "elastic"), true).mapErr(stored);
+}
+/** The DDL SQL, as one write. */
+function written(c: Elastic, sql: string): bool throws Failure {
+    return wrote(c, parse(sql).mapErr(m => failure(400, "illegal_argument_exception", m)));
+}
+function wrote(c: Elastic, statements: Vec<Statement>): bool throws Failure {
+    c.connection.write(statements, []).mapErr(stored);
+    return true;
+}
+/** The fields of INDEX, in column order, or none when it does not exist. The count is read first: a change after it
+ * moves it, so the next search reads the fields again. */
+function columns(c: Elastic, index: string): Option<Vec<Field>> throws Failure {
+    const catalog = c.connection.catalog();
+    const cached = Memory.load(c.fields).get(index);
+    if (cached !== undefined && cached.catalog === catalog) { return cached.fields; }
+    let listed = Tree.select(); let source = new Tree.From("table");
+    source.schema = "information_schema"; source.name = "columns"; listed.from = [source];
+    listed.items = [
+        output(Tree.columnRef("", "column_name"), "column_name"), output(Tree.columnRef("", "data_type"), "data_type")
+    ];
+    listed.where = [Tree.exprOf("and", [
+        Tree.exprOf("=", [Tree.columnRef("", "table_schema"), Tree.lit({ kind: "text", v: "es" })]),
+        Tree.exprOf("=", [Tree.columnRef("", "table_name"), Tree.lit({ kind: "text", v: index })])
+    ])];
+    listed.orderBy = [{ expr: Tree.columnRef("", "ordinal_position"), desc: false, nulls: 0 }];
+    const found = rows(
+        c,
+        listed,
+        [
+            { name: "column_name", ty: { kind: "text" }, nullable: true },
+            { name: "data_type", ty: { kind: "text" }, nullable: true }
+        ]
+    );
+    let out: Vec<Field> = [];
+    for (const row of found) {
+        const name = asText(row[0]);
+        if (name === "_id" || name === "_source") { continue; }
+        const t = asText(row[1]);
+        out.push(
+            {
+                name,
+                kind: t === "text" ? "text" : t === "character varying" ? "keyword" : t === "double precision" ? "number" : t === "boolean" ? "boolean" : "other"
+            }
+        );
+    }
+    let known: Option<Vec<Field>> = undefined;
+    if (found.length > 0) { known = out; }
+    let all = Memory.take(c.fields); all.set(index, { catalog, fields: known }); Memory.store(c.fields, all);
+    return known;
+}
+function fieldsOf(c: Elastic, index: string): Vec<Field> throws Failure {
+    const found = columns(c, index);
+    if (found === undefined) { throw missingIndex(index); }
+    return found;
+}
+function kindOf(fields: Vec<Field>, name: string): string {
+    for (const f of fields) { if (f.name === name) { return f.kind; } }
+    return "";
+}
+function made(c: Elastic, index: string): bool throws Failure {
+    return written(
+        c, `CREATE TABLE IF NOT EXISTS ${table(index)} ("_id" TEXT PRIMARY KEY, "_source" TEXT NOT NULL)`
+    );
+}
+/** Adds the field NAME of KIND to INDEX; a text field (unless KEYWORD) gets its BM25 index. */
+function added(c: Elastic, index: string, name: string, kind: string, keyword: bool): bool throws Failure {
+    const t = kind === "text" ? (keyword ? "VARCHAR" : "TEXT") : kind === "number" ? "DOUBLE PRECISION" : "BOOLEAN";
+    let sql = `ALTER TABLE ${table(index)} ADD COLUMN IF NOT EXISTS ${Text.quoteIdentifier(name)} ${t}`;
+    if (kind === "text" && !keyword) {
+        sql = `${sql}; CREATE INDEX IF NOT EXISTS ${Text.quoteIdentifier(`es/${index}/${name}`)} ON ${table(index)} USING bm25(${Text.quoteIdentifier(name)})`;
+    }
+    return written(c, sql);
+}
+/** A field name a column can take. */
+function fieldName(name: string): bool throws Failure {
+    if (name === "" || name.includes("\"") || name.startsWith("_") || name.endsWith(".") || name.includes("..")) {
+        throw failure(400, "mapper_parsing_exception", `Field name [${name}] is not allowed`);
+    }
+    return true;
+}
+
+// ---- Indexes.
+
+function create(c: Elastic, index: string, settings: J): Http.Response throws Failure {
+    if ((columns(c, index)) !== undefined) {
+        throw failure(400, "resource_already_exists_exception", `index [${index}] already exists`);
+    }
+    let names: Vec<string> = []; let kinds: Vec<string> = []; let keywords: Vec<bool> = [];
+    declared("", settings.field("mappings").field("properties"), names, kinds, keywords);
+    made(c, index);
+    for (const at of range(0, names.length)) { added(c, index, names[at], kinds[at], keywords[at]); }
+    return reply(
+        200,
+        {
+            kind: "object",
+            keys: ["acknowledged", "shards_acknowledged", "index"],
+            values: [
+                { kind: "boolean", value: true }, { kind: "boolean", value: true }, { kind: "string", value: index }
+            ]
+        }
+    );
+}
+/** The fields that the mapping PROPERTIES declares, with the dotted names of nested objects. */
+function declared(
+    prefix: string, properties: J, names: mut Vec<string>, kinds: mut Vec<string>, keywords: mut Vec<bool>
+): bool throws Failure {
+    const keys = properties.keys(); const values = properties.values();
+    for (const at of range(0, keys.length)) {
+        const name = prefix === "" ? keys[at] : `${prefix}.${keys[at]}`;
+        fieldName(name);
+        const t = values[at].field("type").text();
+        const inner = values[at].field("properties");
+        if ((t === "" || t === "object" || t === "nested") && inner.isObject()) {
+            declared(name, inner, names, kinds, keywords);
+            continue;
+        }
+        let kind = ""; let keyword = false;
+        if (t === "text" || t === "match_only_text" || t === "search_as_you_type") { kind = "text"; }
+        if (t === "keyword" || t === "constant_keyword" || t === "wildcard" || t === "date" || t === "ip") {
+            kind = "text"; keyword = true;
+        }
+        for (
+            const n of [
+                "long", "integer", "short", "byte", "double", "float", "half_float", "scaled_float", "unsigned_long"
+            ]
+        ) {
+            if (t === n) { kind = "number"; }
+        }
+        if (t === "boolean") { kind = "boolean"; }
+        if (kind === "") {
+            throw failure(400, "mapper_parsing_exception", `No handler for type [${t}] declared on field [${name}]`);
+        }
+        names.push(name); kinds.push(kind); keywords.push(keyword);
+    }
+    return true;
+}
+function drop(c: Elastic, index: string): Http.Response throws Failure {
+    fieldsOf(c, index);
+    written(c, `DROP TABLE ${table(index)}`);
+    return reply(200, { kind: "object", keys: ["acknowledged"], values: [{ kind: "boolean", value: true }] });
+}
+/** GET of an index: its mapping, with the fields as nested properties; HEAD only answers whether it exists. */
+function mapping(c: Elastic, index: string, head: bool): Http.Response throws Failure {
+    const found = columns(c, index);
+    if (head) { return Http.Response(found === undefined ? 404 : 200, [], b""); }
+    if (found === undefined) { throw missingIndex(index); }
+    let properties: J = { kind: "object", keys: [], values: [] };
+    for (const f of found) {
+        const t = f.kind === "number" ? "double" : f.kind;
+        properties = nested(
+            properties, f.name.split("."), 0, { kind: "object", keys: ["type"], values: [{ kind: "string", value: t }] }
+        );
+    }
+    const mappings: J = { kind: "object", keys: ["properties"], values: [properties] };
+    return reply(
+        200,
+        {
+            kind: "object",
+            keys: [index],
+            values: [
+                {
+                    kind: "object",
+                    keys: ["aliases", "mappings", "settings"],
+                    values: [
+                        { kind: "object", keys: [], values: [] }, mappings, { kind: "object", keys: [], values: [] }
+                    ]
+                }
+            ]
+        }
+    );
+}
+function nested(node: J, path: Vec<string>, at: i64, leaf: J): J {
+    if (at === path.length - 1) { return node.with(path[at], leaf); }
+    const inner = node.field(path[at]).field("properties");
+    const below = nested(inner.isObject() ? inner : { kind: "object", keys: [], values: [] }, path, at + 1, leaf);
+    return node.with(path[at], { kind: "object", keys: ["properties"], values: [below] });
+}
+
+// ---- Documents.
+
+/** One document request (index, create, update, delete), as a bulk of one action. */
+function one(
+    c: Elastic, verb: string, index: string, id: string, doc: J
+): Http.Response throws Failure {
+    let action = parsedAction(verb, index, id, doc);
+    let actions = [action];
+    applied(c, actions);
+    const done = actions[0];
+    if (done.kind !== "") { throw failure(done.status, done.kind, done.reason); }
+    return reply(done.status, item(done));
+}
+function parsedAction(verb: string, index: string, id: string, doc: J): Action throws Failure {
+    let named_ = id;
+    if (named_ === "" && verb !== "delete" && verb !== "update") {
+        const random = sys.randomBytes(15).mapErr(e => failure(500, "exception", e.message()));
+        named_ = Text.base64UrlEncode(random);
+    }
+    if (named_ === "") {
+        throw failure(400, "action_request_validation_exception", "Validation Failed: 1: id is missing;");
+    }
+    let source = doc; let upsert: J | undefined = undefined;
+    if (verb === "update") {
+        source = doc.field("doc");
+        if (doc.field("doc_as_upsert").booleanOr(false)) { upsert = source; }
+        else if (doc.field("upsert").isObject()) { upsert = doc.field("upsert"); }
+        if (!source.isObject() && upsert === undefined) {
+            throw failure(
+                400, "action_request_validation_exception", "Validation Failed: 1: script or doc is missing;"
+            );
+        }
+    } else if (verb !== "delete" && !doc.isObject()) {
+        throw failure(400, "mapper_parsing_exception", "failed to parse: the document is not an object");
+    }
+    return Action(verb, index, named_, source, upsert, 0, "", "", "");
+}
+/** POST _bulk: newline-delimited actions, each one followed by its document but delete. All of it is one commit. */
+function bulk(c: Elastic, defaultIndex: string, text: string): Http.Response throws Failure {
+    const started = Task.nanos();
+    const lines = text.split("\n");
+    let actions: Vec<Action> = [];
+    let at: i64 = 0;
+    while (at < lines.length) {
+        const line = lines[at].trim(); at += 1;
+        if (line === "") { continue; }
+        const head = Json.parse(line).mapErr(e => failure(400, "parse_exception", `bulk line ${at}: ${e.message}`));
+        const verbs = head.keys();
+        if (verbs.length !== 1) {
+            throw failure(400, "illegal_argument_exception", `bulk line ${at}: expected one action`);
+        }
+        const verb = verbs[0];
+        if (verb !== "index" && verb !== "create" && verb !== "update" && verb !== "delete") {
+            throw failure(400, "illegal_argument_exception", `Malformed action/metadata line [${at}], found [${verb}]`);
+        }
+        const meta = head.field(verb);
+        const index = meta.field("_index").text() !== "" ? meta.field("_index").text() : defaultIndex;
+        let doc: J = { kind: "null" };
+        if (verb !== "delete") {
+            while (at < lines.length && lines[at].trim() === "") { at += 1; }
+            if (at >= lines.length) {
+                throw failure(400, "illegal_argument_exception", `bulk line ${at}: the document is missing`);
+            }
+            doc = Json.parse(lines[at]).mapErr(
+                e => failure(400, "parse_exception", `bulk line ${at + 1}: ${e.message}`)
+            );
+            at += 1;
+        }
+        if (index === "") {
+            throw failure(400, "action_request_validation_exception", "Validation Failed: 1: index is missing;");
+        }
+        try {
+            const a = parsedAction(verb, index, meta.field("_id").text(), doc);
+            actions.push(a);
+        } catch (f) {
+            actions.push(
+                {
+                    verb,
+                    index,
+                    id: meta.field("_id").text(),
+                    doc,
+                    upsert: undefined,
+                    status: f.status,
+                    result: "",
+                    kind: f.kind,
+                    reason: f.reason
+                }
+            );
+        }
+    }
+    applied(c, actions);
+    let items: Vec<J> = []; let errors = false;
+    for (const a of actions) {
+        items.push({ kind: "object", keys: [a.verb], values: [item(a)] });
+        errors = errors || a.kind !== "";
+    }
+    const took = (Task.nanos() - started) / 1000000;
+    return reply(
+        200,
+        {
+            kind: "object",
+            keys: ["took", "errors", "items"],
+            values: [{ kind: "number", value: f64(took) }, { kind: "boolean", value: errors }, { kind: "array", items }]
+        }
+    );
+}
+function item(a: Action): J {
+    if (a.kind !== "") {
+        return { kind: "object", keys: [
+            "_index", "_id", "status", "error"
+        ], values: [{ kind: "string", value: a.index },
+            { kind: "string", value: a.id },
+            { kind: "number", value: f64(a.status) },
+            {
+                kind: "object",
+                keys: ["type", "reason"],
+                values: [{ kind: "string", value: a.kind }, { kind: "string", value: a.reason }]
+        }] };
+    }
+    return { kind: "object", keys: [
+        "_index", "_id", "_version", "result", "_shards", "_seq_no", "_primary_term", "status"
+    ], values: [{ kind: "string", value: a.index },
+        { kind: "string", value: a.id },
+        { kind: "number", value: 1.0 },
+        { kind: "string", value: a.result },
+        shards(),
+        { kind: "number", value: 0.0 },
+        { kind: "number", value: 1.0 },
+        { kind: "number", value: f64(a.status) }] };
+}
+/** Applies ACTIONS in order, as one write: each gets its status and result, or its error. */
+function applied(c: Elastic, actions: mut Vec<Action>): bool throws Failure {
+    // The fields of each index the actions name, made when it is not yet (Elasticsearch creates an index on its first
+    // write), and the documents the actions name that it holds, as each action leaves them.
+    let fields = new Map<string, Vec<Field>>();
+    let sources = new Map<string, Option<string>>();
+    for (const a of actions) {
+        if (a.kind !== "" || fields.has(a.index)) { continue; }
+        try { named(a.index); } catch { continue; }
+        const found = columns(c, a.index);
+        if (found === undefined) {
+            made(c, a.index);
+            fields.set(a.index, []);
+        } else {
+            fields.set(a.index, found);
+        }
+    }
+    for (const index of fields.keys()) {
+        let ids: Vec<string> = [];
+        for (const a of actions) { if (a.index === index && a.kind === "") { ids.push(a.id); } }
+        let at: i64 = 0;
+        while (at < ids.length) {
+            const end = at + 500 < ids.length ? at + 500 : ids.length;
+            let listed = [Tree.columnRef("", "_id")];
+            for (const k of range(at, end)) { listed.push(Tree.lit({ kind: "text", v: ids[k] })); }
+            let read = scanOf(index, Tree.exprOf("in", listed));
+            read.items = [output(Tree.columnRef("", "_id"), "_id"), output(Tree.columnRef("", "_source"), "_source")];
+            const found = rows(
+                c, read,
+                [
+                    { name: "_id", ty: { kind: "text" }, nullable: false },
+                    { name: "_source", ty: { kind: "text" }, nullable: false }
+                ]
+            );
+            for (const row of found) { sources.set(`${index}\u0000${asText(row[0])}`, asText(row[1])); }
+            at = end;
+        }
+    }
+    let writes: Vec<Stored> = []; let gone: Vec<Stored> = [];
+    let order: Vec<i64> = [];
+    for (const n of range(0, actions.length)) {
+        let a = actions[n];
+        if (a.kind !== "") { continue; }
+        if (!fields.has(a.index)) {
+            a.status = 400; a.kind = "invalid_index_name_exception"; a.reason = `Invalid index name [${a.index}]`;
+            actions[n] = a; continue;
+        }
+        const key = `${a.index}\u0000${a.id}`;
+        const before = sources.get(key) ?? Option.none<string>();
+        const exists = before !== undefined;
+        let next = a.doc;
+        if (a.verb === "delete") {
+            a.status = exists ? 200 : 404; a.result = exists ? "deleted" : "not_found";
+            if (exists) {
+                sources.set(key, Option.none<string>());
+                gone.push({ index: a.index, id: a.id, source: "", names: [], values: [] });
+                order.push(-gone.length);
+            }
+            actions[n] = a; continue;
+        }
+        if (a.verb === "create" && exists) {
+            a.status = 409; a.kind = "version_conflict_engine_exception";
+            a.reason = `[${a.id}]: version conflict, document already exists`;
+            actions[n] = a; continue;
+        }
+        if (a.verb === "update") {
+            if (exists) {
+                const old = Json.parse(before!).mapErr(e => failure(500, "exception", e.message));
+                next = merged(old, a.doc);
+            } else if (a.upsert !== undefined) { next = a.upsert!; }
+            else {
+                a.status = 404; a.kind = "document_missing_exception"; a.reason = `[${a.id}]: document missing`;
+                actions[n] = a; continue;
+            }
+        }
+        let known = fields.get(a.index) ?? [];
+        let names: Vec<string> = []; let leaves: Vec<J> = [];
+        try { flattened("", next, names, leaves); } catch (f) {
+            a.status = f.status;
+            a.kind = f.kind;
+            a.reason = f.reason;
+            actions[n] = a;
+            continue;
+        }
+        let values: Vec<Value> = []; let fresh: Vec<Field> = []; let wrong = "";
+        for (const k of range(0, names.length)) {
+            let kind = kindOf(known, names[k]);
+            if (kind === "") { kind = kindOfFresh(fresh, names[k], leaves[k]); }
+            const v = valueOf(leaves[k], kind);
+            if (v === undefined) { wrong = `failed to parse field [${names[k]}] of type [${kind}]`; break; }
+            values.push(v);
+        }
+        if (wrong !== "") {
+            a.status = 400;
+            a.kind = "document_parsing_exception";
+            a.reason = wrong;
+            actions[n] = a;
+            continue;
+        }
+        for (const f of fresh) { added(c, a.index, f.name, f.kind, false); known.push(f); }
+        fields.set(a.index, known);
+        const source = Json.stringify(next);
+        sources.set(key, source);
+        writes.push({ index: a.index, id: a.id, source, names, values }); order.push(writes.length);
+        a.status = exists ? 200 : 201; a.result = exists ? "updated" : "created";
+        actions[n] = a;
+    }
+    if (order.length === 0) { return true; }
+    // One write of built statements: each document an upsert of every column of its index, so a field it no longer has
+    // becomes NULL.
+    let commands: Vec<Statement> = [];
+    for (const o of order) {
+        if (o < 0) {
+            const d = gone[-o - 1]; const name = `es.${d.index}`;
+            const id = Tree.equalTo(
+                Tree.field(name, "_id", Typed.textCodec()),
+                Tree.constant(Typed.textCodec(), d.id).mapErr(stored)
+            );
+            commands.push(Tree.remove(name, id));
+            continue;
+        }
+        const w = writes[o - 1];
+        let names = ["_id", "_source"];
+        let row = [({ kind: "text", v: w.id } satisfies Value), { kind: "text", v: w.source }];
+        let patch: Typed.Patch = { names: ["_source"], values: [{ kind: "text", v: w.source }] };
+        for (const f of fields.get(w.index) ?? []) {
+            let v: Value = { kind: "null" };
+            for (const k of range(0, w.names.length)) { if (w.names[k] === f.name) { v = w.values[k]; } }
+            names.push(f.name); row.push(v); patch.names.push(f.name); patch.values.push(v);
+        }
+        commands.push(Tree.upsert(`es.${w.index}`, names, [row], ["_id"], patch).mapErr(stored));
+    }
+    let failed: Failure | undefined = undefined;
+    try { wrote(c, commands); } catch (error) { failed = error; }
+    if (failed !== undefined) {
+        const f = failed;
+        // The commit failed whole: no action of it took effect.
+        for (const n of range(0, actions.length)) {
+            let a = actions[n];
+            if (a.kind === "" && a.result !== "not_found") {
+                a.status = f.status;
+                a.kind = f.kind;
+                a.reason = f.reason;
+                actions[n] = a;
+            }
+        }
+    }
+    return true;
+}
+/** The kind of a new field NAME by its first value LEAF, added to FRESH once. */
+function kindOfFresh(fresh: mut Vec<Field>, name: string, leaf: J): string {
+    const known = kindOf(fresh, name);
+    if (known !== "") { return known; }
+    const kind = leaf.kind === "number" ? "number" : leaf.kind === "boolean" ? "boolean" : "text";
+    fresh.push({ name, kind });
+    return kind;
+}
+/** LEAF as a value of a column of KIND, or none when it cannot be one. A number or a boolean is text as written. */
+function valueOf(leaf: J, kind: string): Option<Value> {
+    if (kind === "text" || kind === "keyword") {
+        if (leaf.kind === "string") { return Value.text(leaf.text()); }
+        return Value.text(Json.stringify(leaf));
+    }
+    if (kind === "number") {
+        if (leaf.kind === "number") { return Value.float(leaf.numberOr(0.0)); }
+        if (leaf.kind === "string") {
+            const n = Text.parseF64(leaf.text());
+            if (n !== undefined) { return Value.float(n); }
+        }
+        return undefined;
+    }
+    if (kind === "boolean") {
+        if (leaf.kind === "boolean") { return Value.boolean(leaf.booleanOr(false)); }
+        if (leaf.kind === "string" && (leaf.text() === "true" || leaf.text() === "false")) {
+            return Value.boolean(leaf.text() === "true");
+        }
+        return undefined;
+    }
+    return undefined;
+}
+/** The leaves of DOC, by dotted name: a string, number or boolean, or the strings of an array as one text. Null and
+ * other arrays stay only in `_source`. */
+function flattened(prefix: string, doc: J, names: mut Vec<string>, leaves: mut Vec<J>): bool throws Failure {
+    const keys = doc.keys(); const values = doc.values();
+    for (const at of range(0, keys.length)) {
+        const name = prefix === "" ? keys[at] : `${prefix}.${keys[at]}`;
+        fieldName(name);
+        const v = values[at];
+        if (v.kind === "object") { flattened(name, v, names, leaves); continue; }
+        if (v.kind === "array") {
+            let parts: Vec<string> = []; let all = v.list().length > 0;
+            for (const x of v.list()) { if (x.kind === "string") { parts.push(x.text()); } else { all = false; } }
+            if (all) { names.push(name); leaves.push({ kind: "string", value: parts.join("\n") }); }
+            continue;
+        }
+        if (v.kind === "null") { continue; }
+        names.push(name); leaves.push(v);
+    }
+    return true;
+}
+/** OLD with the fields of CHANGE, objects merged field by field (a partial update). */
+function merged(old: J, change: J): J {
+    if (!old.isObject() || !change.isObject()) { return change; }
+    let out = old;
+    const keys = change.keys(); const values = change.values();
+    for (const at of range(0, keys.length)) { out = out.with(keys[at], merged(old.field(keys[at]), values[at])); }
+    return out;
+}
+function fetched(c: Elastic, index: string, id: string, head: bool, bare: bool): Http.Response throws Failure {
+    fieldsOf(c, index);
+    let read = scanOf(index, Tree.exprOf("=", [Tree.columnRef("", "_id"), Tree.lit({ kind: "text", v: id })]));
+    read.items = [output(Tree.columnRef("", "_source"), "_source")];
+    const found = rows(
+        c, read,
+        [{ name: "_source", ty: { kind: "text" }, nullable: false }]
+    );
+    if (head) { return Http.Response(found.length === 0 ? 404 : 200, [], b""); }
+    if (found.length === 0) {
+        if (bare) { throw failure(404, "resource_not_found_exception", `Document not found [${index}]/[${id}]`); }
+        return reply(
+            404,
+            {
+                kind: "object",
+                keys: ["_index", "_id", "found"],
+                values: [
+                    { kind: "string", value: index }, { kind: "string", value: id }, { kind: "boolean", value: false }
+                ]
+            }
+        );
+    }
+    const source = asText(found[0][0]);
+    if (bare) { return Http.json(200, utf8(source)); }
+    let out = b"{\"_index\":"; Json.writeString(out, index);
+    out += b",\"_id\":"; Json.writeString(out, id);
+    out += b",\"_version\":1,\"_seq_no\":0,\"_primary_term\":1,\"found\":true,\"_source\":";
+    out += utf8(source); out += b"}";
+    return Http.json(200, out);
+}
+
+// ---- Search.
+
+/** _search, or _count when COUNTING: the query as one read of the index, and its count, built as trees. */
+function search(
+    c: Elastic, index: string, request: J, params: Http.Params, counting: bool
+): Http.Response throws Failure {
+    const started = Task.nanos();
+    const fields = fieldsOf(c, index);
+    let plan: Plan = { words: undefined };
+    let where: Option<Tree.Expr> = undefined;
+    const q = params.get("q");
+    if (q !== "") { plan.words = Words(texts(fields, []), q, "exact"); }
+    else if (request.get("query") !== undefined) { where = predicate(request.field("query"), plan, fields, true); }
+    // The full-text clause is the search's one match(): the other clauses narrow its rows.
+    let filter = where;
+    if (plan.words !== undefined) {
+        const w = plan.words!;
+        if (w.fields.length === 0) { filter = truth(false); plan.words = undefined; }
+        else {
+            let args: Vec<Tree.Expr> = [];
+            for (const f of w.fields) { args.push(Tree.columnRef("", f)); }
+            args.push(Tree.lit({ kind: "text", v: w.query })); args.push(Tree.lit({ kind: "text", v: w.mode }));
+            const text = called("match", args);
+            filter = where === undefined ? text : Tree.exprOf("and", [text, where]);
+        }
+    }
+    // The total, as Elasticsearch counts it: to 10000 unless track_total_hits says otherwise; past its bound it is "gte".
+    const tracked = request.field("track_total_hits");
+    const counts = counting || !(tracked.kind === "boolean" && !tracked.booleanOr(true));
+    let most = MOST_WINDOW;
+    if (counting || tracked.kind === "boolean") { most = -1; }
+    else if (tracked.kind === "number") { most = tracked.integerOr(0); }
+    const count = countOf(index, filter, most);
+    if (counting) {
+        const n = counted(c, count);
+        return reply(
+            200, { kind: "object", keys: ["count", "_shards"], values: [{ kind: "number", value: f64(n) }, shards()] }
+        );
+    }
+    const size = params.get("size") !== "" ? (
+        Text.parseF64(params.get("size")) ?? 10.0
+    ): request.field("size").numberOr(10.0);
+    const from = params.get("from") !== "" ? (
+        Text.parseF64(params.get("from")) ?? 0.0
+    ): request.field("from").numberOr(0.0);
+    if (size < 0.0 || from < 0.0 || from + size > f64(MOST_WINDOW)) {
+        throw failure(
+            400,
+            "illegal_argument_exception",
+            `Result window is too large, from + size must be less than or equal to: [${MOST_WINDOW}]`
+        );
+    }
+    const scored = plan.words !== undefined;
+    let outputs = [
+        ({ name: "id", ty: { kind: "text" }, nullable: false } satisfies Typed.Slot),
+        { name: "source", ty: { kind: "text" }, nullable: false },
+        { name: "score", ty: { kind: "float" }, nullable: false }
+    ];
+    let page = scanOf(index, filter);
+    page.items = [
+        output(Tree.columnRef("", "_id"), "id"),
+        output(Tree.columnRef("", "_source"), "source"),
+        output(scored ? called("score", []) : Tree.lit({ kind: "float", v: 1.0 }), "score")
+    ];
+    // Highlights: the text around the words in each named text field.
+    let lit: Vec<string> = [];
+    const highlight = request.field("highlight");
+    if (scored && highlight.field("fields").isObject()) {
+        const pre = highlight.field(
+            "pre_tags"
+        ).at(0.0).text() !== "" ? highlight.field("pre_tags").at(0.0).text() : "<em>";
+        const post = highlight.field(
+            "post_tags"
+        ).at(0.0).text() !== "" ? highlight.field("post_tags").at(0.0).text() : "</em>";
+        const fragment = i64(highlight.field("fragment_size").numberOr(100.0));
+        const w = plan.words!;
+        for (const name of highlight.field("fields").keys()) {
+            const column = name.endsWith(".keyword") ? name.byteSlice(0, name.byteLength - 8) : name;
+            if (kindOf(fields, column) !== "text") { continue; }
+            const marked = called("highlight", [
+                Tree.columnRef("", column),
+                Tree.lit({ kind: "text", v: w.query }),
+                Tree.lit({ kind: "text", v: pre }),
+                Tree.lit({ kind: "text", v: post }),
+                Tree.lit({ kind: "int", v: fragment }),
+                Tree.lit({ kind: "text", v: w.mode })
+            ]);
+            page.items.push(output(marked, `h${lit.length}`));
+            outputs.push({ name: `h${lit.length}`, ty: { kind: "text" }, nullable: true });
+            lit.push(name);
+        }
+    }
+    // The page gives the keys of its order, and a query around it orders its rows by them again.
+    const order = sorted(request.field("sort"), fields, scored);
+    let outer: Vec<Tree.Order> = [];
+    for (const at of range(0, order.length)) {
+        page.items.push(output(order[at].expr, `k${at}`));
+        page.orderBy.push({ expr: order[at].expr, desc: order[at].descending, nulls: 0 });
+        outer.push({ expr: Tree.columnRef("h", `k${at}`), desc: order[at].descending, nulls: 0 });
+    }
+    page.limit = [Tree.lit({ kind: "int", v: i64(size) })];
+    page.offset = [Tree.lit({ kind: "int", v: i64(from) })];
+    // The search, its total and its page are one statement on one snapshot: the count joins the page, so a page past
+    // the last hit still has the total. Its row of no hit (no id) is not a hit.
+    let found: Vec<Vec<Value>> = []; let total: i64 = -1;
+    if (counts && size === 0.0) { total = counted(c, count); }
+    else if (counts) {
+        let slots: Vec<Typed.Slot> = [];
+        let joined = Tree.select();
+        for (const o of outputs) {
+            joined.items.push(output(Tree.columnRef("h", o.name), o.name));
+            slots.push({ name: o.name, ty: o.ty, nullable: true });
+        }
+        joined.items.push(output(Tree.columnRef("n", "total"), "total"));
+        slots.push({ name: "total", ty: { kind: "int" }, nullable: false });
+        let pair = new Tree.From("join"); pair.join = "left"; pair.on = [truth(true)];
+        pair.left = [derived(count, "n")]; pair.right = [derived(page, "h")];
+        joined.from = [pair]; joined.orderBy = outer;
+        for (const row of rows(c, joined, slots)) {
+            const n = row[outputs.length];
+            if (n.kind === "int") { total = n.v; }
+            if (row[0].kind === "text") { found.push(row); }
+        }
+    } else if (size > 0.0) { found = rows(c, page, outputs); }
+    let relation = "eq";
+    if (most >= 0 && total > most) { total = most; relation = "gte"; }
+    const shown = request.field("_source");
+    let out = b"{\"took\":";
+    Json.writeInteger(out, (Task.nanos() - started) / 1000000);
+    out += b",\"timed_out\":false,\"_shards\":{\"total\":1,\"successful\":1,\"skipped\":0,\"failed\":0},\"hits\":{";
+    if (total >= 0) {
+        out += b"\"total\":{\"value\":";
+        Json.writeInteger(out, total);
+        out += b",\"relation\":";
+        Json.writeString(out, relation);
+        out += b"},";
+    }
+    out += b"\"max_score\":";
+    if (found.length === 0) { out += b"null"; } else { Json.writeNumber(out, scoreOf(found[0][2])); }
+    out += b",\"hits\":[";
+    for (const at of range(0, found.length)) {
+        const row = found[at];
+        if (at > 0) { out += b","; }
+        out += b"{\"_index\":"; Json.writeString(out, index);
+        out += b",\"_id\":"; Json.writeString(out, asText(row[0]));
+        out += b",\"_score\":"; Json.writeNumber(out, scoreOf(row[2]));
+        if (!(shown.kind === "boolean" && !shown.booleanOr(true))) {
+            out += b",\"_source\":";
+            if (shown.kind === "array") {
+                const doc = Json.parse(asText(row[1])).mapErr(e => failure(500, "exception", e.message));
+                let keys: Vec<string> = []; let values: Vec<J> = [];
+                for (const want of shown.list()) {
+                    const v = doc.get(want.text());
+                    if (v !== undefined) { keys.push(want.text()); values.push(v); }
+                }
+                out += utf8(Json.stringify({ kind: "object", keys, values }));
+            } else { out += utf8(asText(row[1])); }
+        }
+        if (lit.length > 0) {
+            let keys: Vec<string> = []; let values: Vec<J> = [];
+            for (const k of range(0, lit.length)) {
+                const h = row[3 + k];
+                if (h.kind === "text" && h.v !== "") {
+                    keys.push(lit[k]);
+                    values.push({ kind: "array", items: [{ kind: "string", value: h.v }] });
+                }
+            }
+            if (keys.length > 0) {
+                out += b",\"highlight\":";
+                out += utf8(Json.stringify({ kind: "object", keys, values }));
+            }
+        }
+        out += b"}";
+    }
+    out += b"]}}";
+    return Http.json(200, out);
+}
+/** The rows of INDEX that FILTER keeps (none: every row), with no columns yet. */
+function scanOf(index: string, filter: Option<Tree.Expr>): Tree.Select {
+    let tree = Tree.select();
+    let source = new Tree.From("table"); source.schema = "es"; source.name = `es.${index}`;
+    tree.from = [source];
+    if (filter !== undefined) { tree.where = [filter]; }
+    return tree;
+}
+/** TREE as the FROM item ALIAS. */
+function derived(tree: Tree.Select, alias: string): Tree.From {
+    let source = new Tree.From("query"); source.query = [tree]; source.alias = alias;
+    return source;
+}
+/** VALUE as the output column NAME. */
+function output(value: Tree.Expr, name: string): Tree.Item {
+    return { expr: value, alias: name, text: "", quoted: false };
+}
+/** The call of the function NAME on ARGS. */
+function called(name: string, args: Vec<Tree.Expr>): Tree.Expr {
+    let tree = Tree.expr("call"); tree.name = name; tree.args = args;
+    return tree;
+}
+function truth(b: bool): Tree.Expr { return Tree.lit({ kind: "boolean", v: b }); }
+/** PARTS joined by OP (and, or); none for no part. */
+function joinedBy(op: string, parts: Vec<Tree.Expr>): Option<Tree.Expr> {
+    if (parts.length === 0) { return undefined; }
+    let out = parts[0];
+    for (const at of range(1, parts.length)) { out = Tree.exprOf(op, [out, parts[at]]); }
+    return out;
+}
+/** The count of the rows of INDEX that FILTER finds, to MOST + 1 unless MOST is -1: a total past MOST is a bound. A
+ * count of a match() reads its postings and scores no row (searchPipe). */
+function countOf(index: string, filter: Option<Tree.Expr>, most: i64): Tree.Select {
+    let all = Tree.expr("call"); all.name = "count"; all.star = true;
+    let rows = scanOf(index, filter);
+    if (most < 0) { rows.items = [output(all, "total")]; return rows; }
+    rows.items = [output(Tree.lit({ kind: "int", v: 1 }), "one")];
+    rows.limit = [Tree.lit({ kind: "int", v: most + 1 })];
+    let tree = Tree.select(); tree.from = [derived(rows, "k")]; tree.items = [output(all, "total")];
+    return tree;
+}
+/** The value of COUNT (countOf). */
+function counted(c: Elastic, count: Tree.Select): i64 throws Failure {
+    const n = rows(c, count, [{ name: "total", ty: { kind: "int" }, nullable: false }]);
+    if (n.length > 0) { const v = n[0][0]; if (v.kind === "int") { return v.v; } }
+    return 0;
+}
+function scoreOf(v: Value): f64 {
+    if (v.kind === "float") { return v.v; }
+    if (v.kind === "int") { return f64(v.v); }
+    return 0.0;
+}
+/** The order of SORT: by score when the search has words and SORT names nothing. */
+function sorted(sort: J, fields: Vec<Field>, scored: bool): Vec<Key> throws Failure {
+    let entries: Vec<J> = [];
+    if (sort.kind === "array") { entries = sort.list(); } else if (sort.kind !== "null") { entries = [sort]; }
+    let out: Vec<Key> = [];
+    for (const e of entries) {
+        let name = ""; let order = "";
+        if (e.kind === "string") { name = e.text(); }
+        else if (e.isObject() && e.keys().length === 1) {
+            name = e.keys()[0];
+            const how = e.field(name);
+            order = how.kind === "string" ? how.text() : how.field("order").text();
+        } else { throw failure(400, "parsing_exception", "malformed sort"); }
+        if (name === "_doc") { continue; }
+        if (name === "_score") {
+            if (!scored) { continue; }
+            out.push({ expr: called("score", []), descending: order !== "asc" }); continue;
+        }
+        const column = name.endsWith(".keyword") ? name.byteSlice(0, name.byteLength - 8) : name;
+        if (kindOf(fields, column) === "") {
+            throw failure(400, "query_shard_exception", `No mapping found for [${name}] in order to sort on`);
+        }
+        out.push({ expr: Tree.columnRef("", column), descending: order === "desc" });
+    }
+    if (out.length === 0 && scored) { return [{ expr: called("score", []), descending: true }]; }
+    return out;
+}
+/** The text fields that NAMES picks (every one for none or "*"; a name may end in "*"), without boosts: a column's
+ * weight belongs to its index. */
+function texts(fields: Vec<Field>, names: Vec<string>): Vec<string> {
+    let out: Vec<string> = [];
+    for (const f of fields) {
+        if (f.kind !== "text") { continue; }
+        let wanted = names.length === 0;
+        for (const raw of names) {
+            const caret = raw.byteIndexOf("^");
+            const name = caret < 0 ? raw : raw.byteSlice(0, caret);
+            if (
+                name === f.name
+                    || name === "*"
+                    || (name.endsWith("*") && f.name.startsWith(name.byteSlice(0, name.byteLength - 1)))
+            ) {
+                wanted = true;
+            }
+        }
+        if (wanted) { out.push(f.name); }
+    }
+    return out;
+}
+/** A column of FIELDS by its name, without a `.keyword` suffix (a string field is its own keyword), or "". */
+function column(fields: Vec<Field>, name: string): string {
+    const bare = name.endsWith(".keyword") ? name.byteSlice(0, name.byteLength - 8) : name;
+    return kindOf(fields, bare) !== "" ? bare : "";
+}
+/** The condition of the query Q, none when every document meets it, with its full-text clause set in PLAN. SCORED: Q may
+ * hold the full-text clause. */
+function predicate(q: J, plan: mut Plan, fields: Vec<Field>, scored: bool): Option<Tree.Expr> throws Failure {
+    const kinds = q.keys();
+    if (!q.isObject() || kinds.length !== 1) {
+        throw failure(400, "parsing_exception", "a query is an object of one clause");
+    }
+    const kind = kinds[0]; const body = q.field(kind);
+    if (kind === "match_all") { return undefined; }
+    if (kind === "match_none") { return truth(false); }
+    if (kind === "match" || kind === "match_phrase" || kind === "match_phrase_prefix" || kind === "match_bool_prefix") {
+        const names = body.keys();
+        if (names.length !== 1) {
+            throw failure(400, "parsing_exception", `[${kind}] query doesn't support multiple fields`);
+        }
+        const options = body.field(names[0]);
+        const text = options.kind === "object" ? options.field("query") : options;
+        const words = text.kind === "string" ? text.text() : Json.stringify(text);
+        const loose = kind !== "match"
+            && kind !== "match_phrase"
+            || options.field("operator").text().toLowerCase() === "and"
+            || options.get("fuzziness") !== undefined;
+        if (names[0].endsWith(".keyword") && kind === "match") { return equal(fields, names[0], text); }
+        return worded(
+            plan, texts(fields, [names[0]]), phrased(kind, words), loose && kind !== "match_phrase", scored
+        );
+    }
+    if (kind === "multi_match" || kind === "query_string" || kind === "simple_query_string") {
+        let names: Vec<string> = [];
+        for (const f of body.field("fields").list()) { names.push(f.text()); }
+        if (body.field("default_field").text() !== "") { names.push(body.field("default_field").text()); }
+        const t = body.field("type").text();
+        const words = body.field("query").text();
+        const loose = t === "bool_prefix"
+            || t === "phrase_prefix"
+            || body.field("operator").text().toLowerCase() === "and"
+            || body.field("default_operator").text().toLowerCase() === "and" || body.get("fuzziness") !== undefined;
+        const shaped = t === "phrase" || t === "phrase_prefix" ? phrased("match_phrase", words) : words;
+        return worded(plan, texts(fields, names), shaped, loose && t !== "phrase", scored);
+    }
+    if (kind === "term") {
+        const names = body.keys();
+        if (names.length !== 1) {
+            throw failure(400, "parsing_exception", "[term] query doesn't support multiple fields");
+        }
+        const v = body.field(names[0]);
+        return equal(fields, names[0], v.isObject() ? v.field("value") : v);
+    }
+    if (kind === "terms") {
+        const names = body.keys();
+        if (names.length !== 1) {
+            throw failure(400, "parsing_exception", "[terms] query doesn't support multiple fields");
+        }
+        let parts: Vec<Tree.Expr> = [];
+        for (const v of body.field(names[0]).list()) { parts.push(equal(fields, names[0], v)); }
+        return joinedBy("or", parts) ?? truth(false);
+    }
+    if (kind === "ids") {
+        let args = [Tree.columnRef("", "_id")];
+        for (const v of body.field("values").list()) { args.push(Tree.lit({ kind: "text", v: v.text() })); }
+        return args.length === 1 ? truth(false) : Tree.exprOf("in", args);
+    }
+    if (kind === "exists") {
+        const name = column(fields, body.field("field").text());
+        if (name === "") { return truth(false); }
+        let held = Tree.exprOf("isnull", [Tree.columnRef("", name)]); held.negated = true;
+        return held;
+    }
+    if (kind === "range") {
+        const names = body.keys();
+        if (names.length !== 1) {
+            throw failure(400, "parsing_exception", "[range] query doesn't support multiple fields");
+        }
+        const name = column(fields, names[0]);
+        if (name === "") { return truth(false); }
+        const bounds = body.field(names[0]);
+        let parts: Vec<Tree.Expr> = [];
+        const ops = ["gte", "gt", "lte", "lt"]; const signs = [">=", ">", "<=", "<"];
+        for (const at of range(0, ops.length)) {
+            const v = bounds.get(ops[at]);
+            if (v === undefined) { continue; }
+            const value = valueOf(v, kindOf(fields, name));
+            if (value === undefined) {
+                throw failure(400, "parse_exception", `failed to parse [${Json.stringify(v)}] for [${name}]`);
+            }
+            parts.push(Tree.exprOf(signs[at], [Tree.columnRef("", name), Tree.lit(value)]));
+        }
+        return joinedBy("and", parts);
+    }
+    if (kind === "bool") { return boolean(body, plan, fields, scored); }
+    if (kind === "constant_score") { return predicate(body.field("filter"), plan, fields, scored); }
+    throw failure(400, "parsing_exception", `VokDB does not support the [${kind}] query`);
+}
+function phrased(kind: string, words: string): string {
+    if (kind !== "match_phrase" && kind !== "match_phrase_prefix") { return words; }
+    return `"${words.replaceAll("\"", " ")}"`;
+}
+/** The full-text clause of WORDS over the text columns NAMES: the search's one match(), set in PLAN. Every document meets
+ * the rest of it (none), or none does when NAMES is empty. */
+function worded(
+    plan: mut Plan, names: Vec<string>, words: string, loose: bool, scored: bool
+): Option<Tree.Expr> throws Failure {
+    if (names.length === 0) { return truth(false); }
+    const mode = loose ? "typeahead" : "exact";
+    if (!scored) {
+        throw failure(
+            400, "query_shard_exception", "VokDB takes a full-text clause in must, should or filter, not in must_not"
+        );
+    }
+    if (plan.words !== undefined) {
+        throw failure(
+            400,
+            "query_shard_exception",
+            "VokDB takes one full-text clause per search: name its fields in one multi_match"
+        );
+    }
+    plan.words = Words(names, words, mode);
+    return undefined;
+}
+/** NAME = V, with V as a value of the column's kind; an unknown field holds nothing. */
+function equal(fields: Vec<Field>, name: string, v: J): Tree.Expr throws Failure {
+    if (name === "_id") {
+        return Tree.exprOf("=", [Tree.columnRef("", "_id"), Tree.lit({ kind: "text", v: v.text() })]);
+    }
+    const bare = column(fields, name);
+    if (bare === "") { return truth(false); }
+    const value = valueOf(v, kindOf(fields, bare));
+    if (value === undefined) { return truth(false); }
+    return Tree.exprOf("=", [Tree.columnRef("", bare), Tree.lit(value)]);
+}
+/** A bool query: must and filter hold together, must_not none of its clauses, should at least
+ * minimum_should_match. Several should clauses of the same words are one full-text clause over all their fields. */
+function boolean(body: J, plan: mut Plan, fields: Vec<Field>, scored: bool): Option<Tree.Expr> throws Failure {
+    let parts: Vec<Tree.Expr> = [];
+    for (const key of ["must", "filter"]) {
+        for (const clause of listOf(body.field(key))) {
+            const p = predicate(clause, plan, fields, scored);
+            if (p !== undefined) { parts.push(p); }
+        }
+    }
+    for (const clause of listOf(body.field("must_not"))) {
+        const p = predicate(clause, plan, fields, false);
+        parts.push(p === undefined ? truth(false) : Tree.exprOf("not", [p]));
+    }
+    const should = listOf(body.field("should"));
+    if (should.length > 0) {
+        const at = body.field("minimum_should_match");
+        const least = at.kind === "number" ? at.integerOr(1) : at.kind === "string" ? Text.parseI64(at.text()).valueOr(1)
+            : parts.length === 0 ? 1 : 0;
+        if (least === 0) {
+            throw failure(
+                400,
+                "query_shard_exception",
+                "VokDB does not score optional should clauses: set minimum_should_match to 1"
+            );
+        }
+        if (least > 1 && least < should.length) {
+            throw failure(
+                400, "query_shard_exception", "VokDB takes a minimum_should_match of 1 or of every should clause"
+            );
+        }
+        let alone: Plan = { words: undefined };
+        let merged_: Vec<string> = []; let others: Vec<Tree.Expr> = []; let same = true; let worded_: i64 = 0;
+        for (const clause of should) {
+            let inner: Plan = { words: undefined };
+            const p = predicate(clause, inner, fields, scored);
+            if (inner.words !== undefined) {
+                const w = inner.words!; worded_ += 1;
+                if (alone.words === undefined) { alone.words = w; }
+                same = same && alone.words!.query === w.query && alone.words!.mode === w.mode;
+                for (const f of w.fields) { if (!merged_.includes(f)) { merged_.push(f); } }
+            } else { others.push(p ?? truth(true)); }
+        }
+        if (alone.words !== undefined) {
+            if (!same || (others.length > 0 && least === 1) || (least > 1 && worded_ > 1)) {
+                throw failure(
+                    400,
+                    "query_shard_exception",
+                    "VokDB takes one full-text clause per search: name its fields in one multi_match"
+                );
+            }
+            const w = alone.words!;
+            const held = worded(plan, merged_, w.query, w.mode === "typeahead", scored);
+            if (held !== undefined) { parts.push(held); }
+            if (least > 1 && others.length > 0) { parts.push(joinedBy("and", others)!); }
+        } else if (others.length > 0) {
+            parts.push(joinedBy(least === 1 ? "or" : "and", others)!);
+        }
+    }
+    return joinedBy("and", parts);
+}
+function listOf(v: J): Vec<J> {
+    if (v.kind === "array") { return v.list(); }
+    if (v.kind === "null") { return []; }
+    return [v];
+}

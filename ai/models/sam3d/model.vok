@@ -1,0 +1,325 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/sam3d/model: SAM 3D Objects' second stage (Meta, 2025), as Mira-Scene runs it: the structured latent
+// of a thing's voxels (64^3, from its first stage or Mira-CCM) seeing the photo and the thing's mask, then its mesh
+// (./mesh.vok). Its pictures are four: the crop around the thing, the crop's mask, the photo and its mask, each through
+// DINOv2 with registers (its last block layer-normed; the same network as Mira-CCM's, so this model's copy serves
+// both), a SwiGLU projection of its kind and a learned embedding of crop or whole.
+//
+// The flow is TRELLIS' structured latent flow: the voxels' 8 channels to 128, a residual block of sparse 3D
+// convolutions, a second that pools each 2^3 voxels to one (1024 channels), 24 blocks of self attention over those,
+// cross attention to the pictures and an MLP under the time's modulation, and back up through two residual blocks
+// with the skips. Sampling is Euler over 25 steps from noise at t = 0 to the latent at t = 1, guided (twice the
+// pictures' velocity less that of none) while t is at most 0.5.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {BF16, Tensor, placedOn} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Resize from "../../netops/resize.vok";
+import * as Tile from "../../tile/ir.vok";
+import {kernel, room, each, eachRun, ELEMENTS} from "../../tile/launch.vok";
+import {groupNorm} from "../../netops/conv.vok";
+import {silu} from "../../parts/dit.vok";
+import {Vit, vit} from "../../parts/dinov2.vok";
+import {Weights, Norm, plain, added, Mlp, Gammas, Cross, attended, embedded} from "../../parts/blocks.vok";
+import {Grid, Split, Conv, convolution, gridOf, CHILDREN} from "../../parts/sparse.vok";
+
+/** The files' repository (Meta's facebook/sam-3d-objects asks for an approval to download; this copy's checkpoints
+ * are the same bytes as those of two other copies). */
+export const REPO = "jetjodh/sam-3d-objects";
+export const GENERATOR = "checkpoints/slat_generator.ckpt";
+export const DECODER = "checkpoints/slat_decoder_mesh.ckpt";
+export const GAUSSIAN_DECODER = "checkpoints/slat_decoder_gs.ckpt";
+/** The pipeline's sampling of the latent (pipeline.yaml): 25 steps, guidance 1 up to time 500 of 1000. */
+export const STEPS: i64 = 25;
+const STRENGTH: f64 = 1.0;
+const UNTIL: f64 = 0.5;
+/** The latent's mean and spread a channel (pipeline.yaml). */
+const MEAN: Vec<f64> = [0.12211431, 0.37204156, -1.26521907, -2.05276058, -3.10432536, -0.11294304, -0.85146744, 0.45506954];
+const SPREAD: Vec<f64> = [2.37326008, 2.13174402, 2.2413953, 2.30589401, 2.1191894, 1.8969511, 2.41684989, 2.08374642];
+const WIDTH: i64 = 1024;
+const HEADS: i64 = 16;
+const HEAD: i64 = 64;
+/** The side of a picture the model reads. */
+export const SIDE: i64 = 518;
+
+/** A file's tensors under `from`, named without it. */
+export function within(named: Map<string, Stored>, from: string, gpu: Gpu): Weights {
+    let out = new Map<string, Stored>();
+    for (const [k, v] of named) { if (k.startsWith(from)) { out.set(k.slice(from.length, k.length), v); } }
+    return { named: out, gpu: gpu };
+}
+/** DINOv2 of the weights `w` (its tensors' names Meta's): its linears' weights in BF16, as its products read them. */
+export function dinoOf(w: Weights): Vit throws string {
+    let named = new Map<string, Tensor>();
+    const linears = [".attn.qkv.weight", ".attn.proj.weight", ".mlp.fc1.weight", ".mlp.fc2.weight"];
+    for (const [k, _] of w.named) { named.set(k, w.at(k, linears.some((e: string): bool => k.endsWith(e)))); }
+    return vit(Linears.scopeOf(named), "");
+}
+
+// ---- The pictures -------------------------------------------------------------------------------------------------
+/** A projection of a picture's features: LayerNorm, then w2 (SiLU(w1 x) w3 x). */
+type Projection = { norm: Norm; w1: Linear; w2: Linear; w3: Linear; };
+function Projection.of(self: Projection, x: Tensor): Tensor {
+    const h = self.norm.plainOf(x);
+    const gated = self.w1.of(h).silu().mul(self.w3.of(h)).evalIn(BF16);
+    return self.w2.of(gated).eval();
+}
+/** What the model and Mira-CCM read of a thing, each [3, SIDE, SIDE] F32 on the GPU: the crop around it (Box), its
+ * mask, the photo (padded to a square) and its mask, and the crop with the thing alone (its other pixels black), each
+ * normalized as DINOv2's (SAM 3D's masks too); and the two masks as they are (0 or 1), as Mira-CCM reads them. */
+export type Pictures = {
+    crop: Tensor; cropMask: Tensor; photo: Tensor; mask: Tensor; masked: Tensor; bareCropMask: Tensor; bareMask: Tensor;
+};
+/** Each picture's DINOv2 tokens (TOKENS rows, its last block layer-normed). */
+export type Tokens = Pictures;
+
+/** A square of a picture: its corner (it may lie outside) and its side. */
+export type Box = { x0: i64; y0: i64; side: i64; };
+/** The square SAM 3D crops around a mask (compute_mask_bbox at 1.2): the box of its pixels, its larger side (at least
+ * 2) times 1.2 about its center. Mira-CCM reads the same crop. */
+export function boxOf(mask: bytes, width: i64, height: i64): Box {
+    let x0 = width; let y0 = height; let x1: i64 = -1; let y1: i64 = -1;
+    for (const k of range(0, width * height)) {
+        if (mask[k] === 0u) { continue; }
+        const x = k % width; const y = k / width;
+        x0 = Math.minI64(x0, x); x1 = Math.maxI64(x1, x); y0 = Math.minI64(y0, y); y1 = Math.maxI64(y1, y);
+    }
+    const cx = f64(x0 + x1) / 2.0; const cy = f64(y0 + y1) / 2.0;
+    const size = i64(f64(Math.maxI64(Math.maxI64(x1 - x0, y1 - y0), 2)) * 1.2);
+    const half = f64(size / 2);
+    const left = i64(Math.floor(cx - half)); const top = i64(Math.floor(cy - half));
+    return { x0: left, y0: top, side: i64(Math.floor(cx + half)) - left };
+}
+/** The square of a whole picture `width` x `height`: its larger side about its center (the other padded). */
+export function wholeOf(width: i64, height: i64): Box {
+    const side = Math.maxI64(width, height);
+    return { x0: -((side - width) / 2), y0: -((side - height) / 2), side: side };
+}
+/** The pictures of a thing of `photo` ([3, h, w] values in [0, 1] on the GPU) whose mask is `mask` (above 0 a pixel
+ * of it), its crop `box`: each cut from the photo's own pixels and resized to SIDE in one resample (smoothed; masks
+ * nearest). */
+export function picturesOf(photo: Tensor, mask: bytes, box: Box): Pictures {
+    const h = photo.shape[1]; const w = photo.shape[2];
+    let m: Vec<f32> = new Array(h * w).fill(0.0);
+    for (const k of range(0, h * w)) { if (mask[k] > 0u) { m[k] = 1.0; } }
+    const ones = placedOn(TensorCore.fromData([1, h, w], m), photo.gpu()); const whole = wholeOf(w, h);
+    const three = (x: Tensor): Tensor => TensorCore.concat([x, x, x], 0);
+    const cut = (x: Tensor, b: Box, smoothed: bool): Tensor => Resize.region(x, b.y0, b.x0, b.side, SIDE, SIDE, smoothed);
+    const cropMask = three(cut(ones, box, false)); const mask518 = three(cut(ones, whole, false));
+    const alone = TensorLazy.lazy(photo).mul(TensorLazy.lazy(ones)).eval();
+    return {
+        crop: Resize.imagenet(cut(photo, box, true)), cropMask: Resize.imagenet(cropMask),
+        photo: Resize.imagenet(cut(photo, whole, true)), mask: Resize.imagenet(mask518),
+        masked: Resize.imagenet(cut(alone, box, true)), bareCropMask: cropMask, bareMask: mask518
+    };
+}
+
+// ---- The flow -----------------------------------------------------------------------------------------------------
+/** A residual block of sparse convolutions under the time (SparseResBlock3d): its time's scale and shift, a norm with
+ * weights, a convolution, a norm without, a convolution, and the input (through a linear where the width changes). */
+type Res = { emb: Linear; norm1: Norm; conv1: Conv; norm2: Norm; conv2: Conv; skip: Option<Linear>; };
+function Weights.res(self: Weights, name: string): Res throws string {
+    const conv = (n: string): Conv => convolution(self.at(`${n}.conv.weight`, true), self.at(`${n}.conv.bias`, false));
+    const conv2 = conv(`${name}.conv2`);
+    return {
+        emb: self.linear(`${name}.emb_layers.1`), norm1: self.norm(`${name}.norm1`, 1.0e-6), conv1: conv(`${name}.conv1`),
+        norm2: plain(self.gpu, 1.0e-6, conv2.l.weight.shape[0]), conv2: conv2,
+        skip: self.has(`${name}.skip_connection.weight`) ? self.linear(`${name}.skip_connection`) : undefined
+    };
+}
+/** The block on grid g of features x, under the time's SiLU `e` ([1, WIDTH] BF16). */
+function Res.of(self: Res, g: Grid, x: Tensor, e: Tensor): Tensor {
+    const out = self.conv2.l.weight.shape[0];
+    const st = self.emb.of(e).eval().reshape([2, out]);
+    const h = self.conv1.of(g, TensorLazy.lazy(self.norm1.plainOf(x)).silu().evalIn(BF16));
+    const a = TensorLazy.lazy(self.norm2.of(h, st.rows(1, 2), st.rows(0, 1))).silu().evalIn(BF16);
+    const skip = self.skip === undefined ? TensorLazy.lazy(x) : self.skip!.of(x.cast(BF16));
+    return TensorLazy.lazy(self.conv2.of(g, a)).add(skip).eval();
+}
+/** A block of the transformer: self attention (its heads' q and k normed), cross attention to the pictures, an MLP,
+ * each under its modulation. */
+type Block = { qkv: Linear; g: Gammas; out: Linear; norm2: Norm; cross: Cross; mlp: Mlp; mod: Linear; };
+/** The flow on a GPU. */
+type Flow = {
+    time: Vec<Tensor>; input: Linear; down: Vec<Res>; blocks: Vec<Block>; up: Vec<Res>; out: Linear; norm6: Norm; norm5: Norm;
+    norm128: Norm;
+};
+function Weights.flow(self: Weights): Flow throws string {
+    let blocks: Vec<Block> = []; let i: i64 = 0;
+    while (self.has(`blocks.${i}.adaLN_modulation.1.weight`)) {
+        const b = `blocks.${i}`;
+        blocks.push({
+            qkv: self.linear(`${b}.self_attn.to_qkv`),
+            g: { q: self.gamma(`${b}.self_attn.q_rms_norm.gamma`, HEADS, HEAD, false), k: self.gamma(`${b}.self_attn.k_rms_norm.gamma`, HEADS, HEAD, false) },
+            out: self.linear(`${b}.self_attn.to_out`), norm2: self.norm(`${b}.norm2`, 1.0e-6),
+            cross: { q: self.linear(`${b}.cross_attn.to_q`), kv: self.linear(`${b}.cross_attn.to_kv`), out: self.linear(`${b}.cross_attn.to_out`), g: undefined, heads: HEADS, head: HEAD },
+            mlp: self.mlp(`${b}.mlp`), mod: self.linear(`${b}.adaLN_modulation.1`)
+        });
+        i += 1;
+    }
+    return {
+        time: self.hostLinear("t_embedder.mlp.0").concat(self.hostLinear("t_embedder.mlp.2")), input: self.linear("input_layer"),
+        down: [self.res("input_blocks.0"), self.res("input_blocks.1")], blocks: blocks,
+        up: [self.res("out_blocks.0"), self.res("out_blocks.1")], out: self.linear("out_layer"),
+        norm6: plain(self.gpu, 1.0e-6, WIDTH), norm5: plain(self.gpu, 1.0e-5, WIDTH), norm128: plain(self.gpu, 1.0e-5, 128)
+    };
+}
+
+/** The model on a GPU: DINOv2, the pictures' projections and embeddings, the flow and the mesh decoder's weights. */
+export type Sam3d = { gpu: Gpu; dino: Vit; projections: Vec<Projection>; places: Tensor; flow: Flow; };
+/** The model of its generator's checkpoint on `gpu`. */
+export function load(generator: string, gpu: Gpu): Sam3d throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(generator));
+    if (!named.has("_base_models.condition_embedder.idx_emb")) { throw `${generator}: not SAM 3D's structured latent generator`; }
+    const cond = within(named, "_base_models.condition_embedder.", gpu);
+    const projection = (k: i64): Projection => ({
+        norm: cond.norm(`projection_nets.${k}.0`, 1.0e-5), w1: cond.linear(`projection_nets.${k}.1.w1`),
+        w2: cond.linear(`projection_nets.${k}.1.w2`), w3: cond.linear(`projection_nets.${k}.1.w3`)
+    });
+    return {
+        gpu: gpu, dino: dinoOf(within(named, "_base_models.condition_embedder.module_list.0.backbone.", gpu)),
+        projections: [projection(0), projection(1)], places: cond.host("idx_emb"),
+        flow: within(named, "_base_models.generator.reverse_fn.backbone.", gpu).flow()
+    };
+}
+/** The pictures' DINOv2 tokens, all in one pass. */
+export function Sam3d.tokens(self: Sam3d, p: Pictures): Tokens {
+    const t = self.dino.tokens([p.crop, p.cropMask, p.photo, p.mask, p.masked, p.bareCropMask, p.bareMask], [self.dino.blocks - 1], true)[0];
+    const n = t.shape[0] / 7; const at = (k: i64): Tensor => t.rows(k * n, (k + 1) * n);
+    return { crop: at(0), cropMask: at(1), photo: at(2), mask: at(3), masked: at(4), bareCropMask: at(5), bareMask: at(6) };
+}
+/** The pictures' tokens the flow attends to ([4 TOKENS, WIDTH] BF16): the crop and the photo through the pictures'
+ * projection, the crop's mask and the photo's mask through the masks', each plus its place's embedding (crop or
+ * whole). */
+export function Sam3d.context(self: Sam3d, t: Tokens): Tensor {
+    const some: Option<Gpu> = self.gpu;
+    const tokens = [t.crop, t.photo, t.cropMask, t.mask];
+    let parts: Vec<Tensor> = [];
+    for (const k of range(0, 4)) {
+        const projected = self.projections[k / 2].of(tokens[k]);
+        parts.push(TensorLazy.lazy(projected).add(TensorLazy.lazy(placedOn(self.places.slice(0, k % 2, k % 2 + 1), some))).eval());
+    }
+    return TensorCore.concat(parts, 0, BF16);
+}
+/** The levels of a thing's voxels: their grid pooled 2^3 to one (32 a side), and its split back to the voxels (64 a
+ * side, in their parents' order); each parent's children's rows (-1 none) and count, for the pooling. */
+export type Levels = { coarse: Grid; split: Split; take: Tensor; counts: Tensor; };
+export function levelsOf(voxels: Vec<i64>, gpu: Gpu): Levels {
+    const some: Option<Gpu> = gpu; const n = voxels.length / 3;
+    let at = new Map<i64, i64>(); let parents: Vec<i64> = []; let keep: Vec<f32> = [];
+    for (const i of range(0, n)) {
+        const x = voxels[3 * i]; const y = voxels[3 * i + 1]; const z = voxels[3 * i + 2];
+        const key = ((x >> 1) * 32 + (y >> 1)) * 32 + (z >> 1);
+        let p = at.get(key) ?? -1;
+        if (p < 0) {
+            p = parents.length / 3; at.set(key, p); parents.push(x >> 1); parents.push(y >> 1); parents.push(z >> 1);
+            for (const _ of range(0, CHILDREN)) { keep.push(0.0); }
+        }
+        keep[p * CHILDREN + (x & 1) + 2 * (y & 1) + 4 * (z & 1)] = 1.0;
+    }
+    const coarse = gridOf(parents, 32, gpu); const m = parents.length / 3;
+    const split = coarse.split(placedOn(TensorCore.fromData([m, CHILDREN], keep), some));
+    let take: Vec<f32> = []; let counts: Vec<f32> = [];
+    const children = split.children.host().flat();
+    for (const p of range(0, m)) {
+        let c = 0.0;
+        for (const s of range(0, CHILDREN)) {
+            const r = children[p * CHILDREN + s];
+            take.push(r >= 0.0 ? r : f64(split.grid.count)); if (r >= 0.0) { c += 1.0; }
+        }
+        // torch's scatter_reduce mean as the original calls it (include_self) counts the zeros it starts from.
+        counts.push(1.0 / (c + 1.0));
+    }
+    return {
+        coarse: coarse, split: split, take: placedOn(TensorCore.fromData([m * CHILDREN], take), some),
+        counts: placedOn(TensorCore.fromData([m, 1], counts), some)
+    };
+}
+/** Features x ([voxels, c]) of the split grid pooled to its parents ([parents, c]): each its children's sum over their
+ * count plus one, as SAM 3D's SparseDownsample pools. */
+function Levels.pooled(self: Levels, x: Tensor): Tensor {
+    const c = x.shape[1]; const m = self.coarse.count;
+    const padded = TensorCore.concat([x, placedOn(TensorCore.zeros([1, c]), x.gpu())], 0);
+    const sums = padded.takeAt(self.take).reshape([m, CHILDREN, c]).sumTo([m, 1, c]).reshape([m, c]);
+    return TensorLazy.lazy(sums).mul(TensorLazy.lazy(self.counts)).eval();
+}
+/** TRELLIS' absolute positions of voxels (`coords`: [n, 3] F32 on the GPU) in `width` channels: for each axis the
+ * sines then the cosines of the coordinate at width / 6 frequencies 1 / 10000^(j / (width / 6)), zeros after. */
+export function positions(coords: Tensor, width: i64): Tensor {
+    const n = coords.shape[0]; const f = width / 3 / 2;
+    let frequencies: Vec<f32> = [];
+    for (const j of range(0, f)) { frequencies.push(Math.roundF32(1 / Math.pow(10000, Math.roundF32(f64(j) / f64(f))))); }
+    return eachRun(POSITIONS, room(coords, [n, width]), [coords, placedOn(TensorCore.fromData([f], frequencies), coords.gpu())], [f64(width), f64(f)]);
+}
+/** Element i width + ch of positions: channel ch of voxel i (binding 1: coordinates, 2: frequencies). */
+const POSITIONS = kernel((p, a): void => {
+    const width = i64(a[0]); const f = i64(a[1]); const coords = p.read(1, [ELEMENTS]); const freq = p.read(2, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const i = e.div(p.integer(width)); const ch = e.rem(p.integer(width));
+        const axis = ch.div(p.integer(2 * f)); const j = ch.rem(p.integer(2 * f)); const k = j.rem(p.integer(f));
+        const used = axis.lt(p.integer(3));
+        const angle = coords.gather(i.mul(p.integer(3)).add(axis.minimum(p.integer(2)))).mul(freq.gather(k));
+        // cos a = sin(a + pi / 2).
+        const value = j.lt(p.integer(f)).select(angle.sin(), angle.add(p.k(Math.PI / 2.0)).sin());
+        return used.select(value, p.k(0.0));
+    }, Tile.I64);
+});
+/** The velocity of latent x ([voxels, 8] F32, the split grid's rows) at time t (of 1000) seeing context `context`
+ * (Sam3d.context's keys, a block each). */
+export function Sam3d.velocity(self: Sam3d, l: Levels, pos: Tensor, x: Tensor, t: f64, keys: Vec<Tensor>): Tensor {
+    const some: Option<Gpu> = self.gpu; const f = self.flow;
+    const e = placedOn(silu(embedded(t, 10000, false, f.time)), some).cast(BF16);
+    const fine = l.split.grid;
+    const h0 = f.down[0].of(fine, f.input.of(x.cast(BF16)).eval(), e);
+    const h1 = f.down[1].of(l.coarse, l.pooled(h0), e);
+    let h = TensorLazy.lazy(h1).add(TensorLazy.lazy(pos)).eval();
+    for (const i of range(0, f.blocks.length)) {
+        const b = f.blocks[i];
+        const m6 = b.mod.of(e).eval().reshape([6, WIDTH]); let m: Vec<Tensor> = [];
+        for (const k of range(0, 6)) { m.push(m6.rows(k, k + 1)); }
+        const qkv = b.qkv.of(f.norm6.of(h, m[0], m[1])).evalIn(BF16);
+        h = added(h, b.out.of(attended(qkv, HEADS, HEAD, b.g, 1, qkv)), m[2]);
+        h = TensorLazy.lazy(h).add(b.cross.of(b.norm2.plainOf(h), keys[i])).eval();
+        h = added(h, b.mlp.of(f.norm6.of(h, m[3], m[4])), m[5]);
+    }
+    const u0 = f.up[0].of(fine, TensorCore.concat([h, h1], 1).takeAt(l.split.parents), e);
+    const u1 = f.up[1].of(fine, TensorCore.concat([u0, h0], 1), e);
+    return f.out.of(f.norm128.plainOf(u1)).eval();
+}
+/** The structured latent of voxels `voxels` (x, y, z triples below 64) seeing the pictures of `t`, from noise of `seed`: [voxels, 8]
+ * F32 in the order of `levels.split.grid` (its coordinates), scaled to the decoder's. `progress` hears the steps. */
+export function Sam3d.latent(
+    self: Sam3d, l: Levels, t: Tokens, seed: i64, progress: (done: i64, total: i64) => bool
+): Option<Tensor> {
+    const some: Option<Gpu> = self.gpu; const n = l.split.grid.count;
+    const context = self.context(t);
+    // Unguided, the context is zeros: every key alike, so one gives the same attention.
+    const zero = placedOn(TensorCore.zeros([1, context.shape[1]]), some).cast(BF16);
+    let keys: Vec<Tensor> = []; let blank: Vec<Tensor> = [];
+    for (const b of self.flow.blocks) { keys.push(b.cross.keys(context)); blank.push(b.cross.keys(zero)); }
+    const pos = positions(l.coarse.coords, WIDTH);
+    let x = placedOn(TensorRandom.normal(TensorRandom.key(u64(seed)), [n, 8]), some);
+    for (const i of range(0, STEPS)) {
+        const time = f64(i) / f64(STEPS); const dt = 1.0 / f64(STEPS);
+        let v = self.velocity(l, pos, x, 1000.0 * time, keys);
+        if (time <= UNTIL) {
+            const u = self.velocity(l, pos, x, 1000.0 * time, blank);
+            v = TensorLazy.lazy(v).mul(TensorLazy.lazy(TensorCore.scalar(1.0 + STRENGTH)))
+                .sub(TensorLazy.lazy(u).mul(TensorLazy.lazy(TensorCore.scalar(STRENGTH)))).eval();
+        }
+        x = TensorLazy.lazy(x).add(TensorLazy.lazy(v).mul(TensorLazy.lazy(placedOn(TensorCore.scalar(dt), some)))).eval();
+        if (!progress(i + 1, STEPS)) { return undefined; }
+    }
+    let spread: Vec<f32> = []; let mean: Vec<f32> = [];
+    for (const k of range(0, 8)) { spread.push(SPREAD[k]); mean.push(MEAN[k]); }
+    return TensorLazy.lazy(x).mul(TensorLazy.lazy(placedOn(TensorCore.fromData([1, 8], spread), some)))
+        .add(TensorLazy.lazy(placedOn(TensorCore.fromData([1, 8], mean), some))).eval();
+}

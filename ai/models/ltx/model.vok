@@ -1,0 +1,1217 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/ltx/model: Lightricks' LTX-2.5 (22B), the audio and video flow transformer of ltx2-5-distilled: its
+// sizes, weights, rotary positions, IC-LoRAs, products and one pass.
+//
+// Two streams of rows run side by side through 48 blocks: video (4096 wide, 32 heads of 128; a row a latent pixel of
+// 8 frames and 32 x 32 pixels) and audio (2048 wide, 32 heads of 64; a row a 40 ms latent). In each block each
+// stream attends to itself, then to its text, then the audio to the video and the video to the audio, then runs a GELU
+// MLP; each step is modulated (AdaLN) by the stream's timestep, and the text's keys and values by the largest one.
+// Attention reads q and k over their RMS across all heads, then rotated (RoPE by split halves) by the rows' positions
+// (video: time, height, width; audio: time), and its output is gated a head by the input's linear. A text's
+// conditioning (Gemma4's hidden states projected to [rows, 4096 + 2048], the shared encoder's answer) first runs
+// through each stream's connector: 8 blocks of self attention over the rows padded to 1024 with learned registers.
+//
+// The linears are INT8 rows rotated by ConvRot's Hadamard of 256, a scale a row (ComfyUI's
+// ltx-2.5-22b-distilled-transformer-comfy-int8-convrot file, read as it is: @vok/ai/parts/dit's comfyInt8Rows), run on
+// the INT8 matrix cores against x quantized as Linears.int8Rows quantizes it. The weights are Stacks
+// (@vok/ai/parts/stack), placed by the card's memory: the blocks first (each step reads them), then the connectors and
+// the AdaLN modules (a request reads them once: every step's modulation is made at its start). The blocks that stay
+// are spread over the 48, and the others copy to one of two slots, each as soon as its slot is free, so the copies
+// run all through a pass. Ltx.free gives memory back for the VAEs; a block that copies for its use stays on the GPU
+// again while there is room, so the next request gets it back at no cost.
+// On a 16 GB card the copies bound a step, so every byte left on the card counts. The residual streams are F32;
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Attend from "../../netops/attention.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Dit from "../../parts/dit.vok";
+import {Stack, stack} from "../../parts/stack.vok";
+import {sourceOf} from "../../parts/cache.vok";
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as Memory from "vok/memory";
+import {mt19937} from "vok/random";
+import * as Task from "vok/task";
+import {Guide, InPlace, Request, Lora, audioPositions, spans, videoPositions} from "./request.vok";
+export {Lora, MELS_A_LATENT, MEL_HOP, MEL_RATE, MAX_TIME, MAX_PIXELS} from "./request.vok";
+import {MELS_A_LATENT, MEL_HOP, MEL_RATE, MAX_TIME, MAX_PIXELS} from "./request.vok";
+import {LATENT, denseAt} from "../../parts/videovae.vok";
+import * as Stores from "../../weights.vok";
+import {storedOn} from "../../weights.vok";
+import * as Loras from "../../lora.vok";
+
+// ---- Sizes -------------------------------------------------------------------------------
+/** A pass's bytes a row (video, audio and text rows) beside the weights and its chunk's work (CHUNK_BYTES): the
+ * stream (F32), its rotary tables (F32) and attention's keys and values (BF16). */
+const ROW_BYTES: i64 = 64_000;
+const CHUNK_BYTES: i64 = 1_600_000_000;
+/** The width of a video row. */
+export const VIDEO: i64 = 4096;
+/** The width of an audio row. */
+export const AUDIO: i64 = 2048;
+/** Heads of each stream's attention, and the values of a head. */
+const HEADS: i64 = 32; const VIDEO_HEAD: i64 = 128; const AUDIO_HEAD: i64 = 64;
+const LAYERS: i64 = 48; const CONNECTOR_LAYERS: i64 = 8;
+/** A text's rows are padded with the connector's learned registers to this many at least (a multiple of REGISTERS). */
+const TEXT_ROWS: i64 = 1024; const REGISTERS: i64 = 128;
+/** The channels of an audio latent (a row is its channels times its frequency bins, 128 values). */
+export const AUDIO_CHANNELS: i64 = 8;
+/** The frequency bins of an audio latent. */
+export const AUDIO_BINS: i64 = 16;
+export const EPS = 1.0e-6; export const QK_EPS = 1.0e-5; export const THETA = 10000.0;
+/** The rotary positions' largest values (video time in seconds, height, width in pixels; a text row). */
+const MAX_TEXT = 4096.0;
+
+// ---- Weights -----------------------------------------------------------------------------
+// A block's linears are INT8 through ConvRot (Linears.Linear), each with its bias or none. The blocks' modulation tables
+// are Ltx.tables. The video stream's linears, as an IC-LoRA (Lora) indexes them: self attention's fused QKV and
+// output, the text's queries, keys and values, and output, the MLP's two.
+const V_QKV: i64 = 0;
+const V_OUT: i64 = 1;
+const V_Q: i64 = 2;
+const V_KV: i64 = 3;
+const V_TEXT_OUT: i64 = 4;
+const V_UP: i64 = 5;
+const V_DOWN: i64 = 6;
+/** The attentions, by these indexes: their norms and gates in w from NORMS + 3 a, their gate biases at LINEARS + a. */
+const VIDEO_SELF: i64 = 0;
+const VIDEO_TEXT: i64 = 1;
+const AUDIO_SELF: i64 = 2;
+const AUDIO_TEXT: i64 = 3;
+const TO_VIDEO: i64 = 4;
+const TO_AUDIO: i64 = 5;
+/** The blocks' tables, by these indexes: video's 9 rows, audio's, the prompts' 2 rows (video, audio), the cross
+ * attentions' scales and shifts, 4 rows (audio, video), then their gates, 1 row (audio, video). */
+const T_VIDEO: i64 = 0;
+const T_AUDIO: i64 = 1;
+const T_VIDEO_PROMPT: i64 = 2;
+const T_AUDIO_PROMPT: i64 = 3;
+const T_CROSS_AUDIO: i64 = 4;
+const T_CROSS_VIDEO: i64 = 5;
+const T_AUDIO_GATE: i64 = 6;
+const T_VIDEO_GATE: i64 = 7;
+/** An attention: its queries' linear (a self attention's queries, keys and values fused), its keys' and values' (a
+ * self attention: none, a [0] weight), its output, its head norms, and its gate (a gate a head: 2 sigmoid(y gᵀ +
+ * bias), BF16). */
+type Attention = { q: Linear; kv: Linear; out: Linear; qNorm: Tensor; kNorm: Tensor; gate: Linear; };
+/** A part of the model that streams to the GPU (Weights): a transformer block (its 6 attentions by the indexes above;
+ * its linears the video MLP's up and down, then the audio's), a connector block (1 attention; up, down) or an AdaLN
+ * module (no attention; linear_1, linear_2 and linear). */
+type Part = { attentions: Vec<Attention>; linears: Vec<Linear>; };
+/** The tensors of an Attention (Attention.tensors). */
+const ATTENTION_TENSORS = 3 * Linears.LINEAR_TENSORS + 2 + Linears.LINEAR_TENSORS;
+/** Its tensors (partFrom reads them back): each attention's, then each linear's. */
+function Part.tensors(self: Part): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const a of self.attentions) {
+        out = out.concat(a.q.tensors()).concat(a.kv.tensors()).concat(a.out.tensors());
+        out.push(a.qNorm); out.push(a.kNorm);
+        out = out.concat(a.gate.tensors());
+    }
+    for (const l of self.linears) { out = out.concat(l.tensors()); }
+    return out;
+}
+/** The part of tensors `ts` (Part.tensors) with `attentions` attentions. */
+function partFrom(ts: Vec<Tensor>, attentions: i64): Part {
+    let at: Vec<Attention> = [];
+    for (const j of range(0, attentions)) {
+        const o = j * ATTENTION_TENSORS; const l = Linears.LINEAR_TENSORS;
+        at.push({ q: Linears.linearFrom(
+            ts, o
+        ), kv: Linears.linearFrom(
+            ts, o + l
+        ), out: Linears.linearFrom(
+            ts, o + 2 * l
+        ),
+            qNorm: ts[o + 3 * l], kNorm: ts[o + 3 * l + 1], gate: Linears.linearFrom(ts, o + 3 * l + 2) });
+    }
+    let ls: Vec<Linear> = [];
+    for (let o = attentions * ATTENTION_TENSORS; o < ts.length; o += Linears.LINEAR_TENSORS) {
+        ls.push(Linears.linearFrom(ts, o));
+    }
+    return { attentions: at, linears: ls };
+}
+/** The values of a head of attention a. */
+function headOf(a: i64): i64 { return a === VIDEO_SELF || a === VIDEO_TEXT ? VIDEO_HEAD : AUDIO_HEAD; }
+/** The checkpoint's name of each attention of a block. */
+function attentionNames(): Vec<string> {
+    return ["attn1", "attn2", "audio_attn1", "audio_attn2", "audio_to_video_attn", "video_to_audio_attn"];
+}
+
+/** The AdaLN modules outside the blocks, by these indexes (Ltx.adaln): each a Part of a timestep embedder (linear_1,
+ * linear_2) and a projection of its SiLU (linear) to rows of its width, BF16 with biases. */
+const ADA_VIDEO: i64 = 0;
+const ADA_AUDIO: i64 = 1;
+const ADA_VIDEO_PROMPT: i64 = 2;
+const ADA_AUDIO_PROMPT: i64 = 3;
+const ADA_CROSS_VIDEO: i64 = 4;
+const ADA_CROSS_AUDIO: i64 = 5; const ADA_TO_VIDEO_GATE: i64 = 6; const ADA_TO_AUDIO_GATE: i64 = 7;
+function adaNames(): Vec<string> {
+    return ["adaln_single", "audio_adaln_single", "prompt_adaln_single", "audio_prompt_adaln_single", "av_ca_video_scale_shift_adaln_single",
+        "av_ca_audio_scale_shift_adaln_single", "av_ca_a2v_gate_adaln_single", "av_ca_v2a_gate_adaln_single"];
+}
+/** Weights in the order of their use, placed by the card's memory (a Stack of Part.tensors), and the attentions of
+ * each part. */
+export type Weights = { stack: Stack; attentions: i64; };
+/** LTX-2.5 where it runs: its AdaLN modules (8), the input and output projections (video, audio), the output tables
+ * ([1, 2, width]), the first frame's marker, the two connectors and their registers, the blocks, the bytes a pass
+ * needs besides the weights at the least (the load's; a request's are the stacks' spare), and the blocks' tables (T_VIDEO... order,
+ * [blocks, rows, width]); every table F32 of BF16 values on the GPU. */
+export type Ltx = {
+    gpu: Gpu;
+    adaln: Weights;
+    videoIn: Linears.Linear;
+    audioIn: Linears.Linear;
+    videoOut: Linears.Linear;
+    audioOut: Linears.Linear;
+    outTables: Vec<Tensor>;
+    marker: Tensor;
+    connectors: Vec<Weights>;
+    registers: Vec<Tensor>;
+    blocks: Weights;
+    least: i64;
+    tables: Vec<Tensor>; ones: Vec<Tensor>;
+    ropes: Ref<Vec<Rope>>;
+};
+/** Rotary tables kept from the request before (Ltx.rope): the positions, axes and width they were made for. */
+type Rope = { positions: Vec<f64>; axes: i64; width: i64; tables: Vec<Tensor>; };
+/** The most bytes of rotary tables a model keeps between requests: a 1080p video's (2 GB) are the decode's room. */
+const ROPES_KEPT: i64 = 512_000_000;
+/** The biases of linears `names` stacked ([1, rows] F32 on `gpu`), or [0] when none has one. */
+function biasesAt(named: Map<string, Stored>, names: Vec<string>, gpu: Gpu): Tensor throws string {
+    let v: Vec<f32> = []; let any = false;
+    for (const name of names) {
+        const rows = (Safetensors.found(named, `${name}.weight`)).shape[0];
+        const s = named.get(`${name}.bias`);
+        if (s !== undefined) {
+            any = true;
+            for (const x of s.read(0, s.count())) { v.push(x); }
+        } else {
+            for (const _ of range(0, rows)) { v.push(0.0); }
+        }
+    }
+    return any ? TensorCore.fromData([1, v.length], v).on(gpu) : TensorCore.zeros([0]);
+}
+/** The INT8 linear of linears `names` stacked by rows, and their biases. */
+function int8Linear(named: Map<string, Stored>, names: Vec<string>, gpu: Gpu): Linear throws string {
+    const q = Stores.comfyInt8Rows(named, names, gpu);
+    return { ...Linears.int8Of(q[0], q[1]), bias: biasesAt(named, names, gpu) };
+}
+/** Attention `prefix`: its linears (`q`, and `kv` unless "": none), output, norms and gate. */
+function attentionAt(
+    named: Map<string, Stored>, prefix: string, q: Vec<string>, kv: Vec<string>, gpu: Gpu
+): Attention throws string {
+    const some: Option<Gpu> = gpu;
+    const norm = (n: string): Tensor throws string => {
+        return storedOn(Safetensors.found(named, `${prefix}.${n}.weight`), some, false);
+    };
+    return {
+        q: int8Linear(named, q, gpu),
+        kv: kv.length > 0 ? int8Linear(
+            named, kv, gpu
+        ): Linears.linearOf(
+            TensorCore.zeros([0]), TensorCore.zeros([0])
+        ),
+        out: int8Linear(named, [`${prefix}.to_out.0`], gpu), qNorm: norm("q_norm"),
+        kNorm: norm("k_norm"), gate: denseAt(named, `${prefix}.to_gate_logits`, gpu)
+    };
+}
+/** Block i of the checkpoint (names under `model.diffusion_model.transformer_blocks.i.`) on `gpu`. */
+function blockAt(named: Map<string, Stored>, i: i64, gpu: Gpu): Part throws string {
+    const p = `model.diffusion_model.transformer_blocks.${i}.`;
+    let attentions: Vec<Attention> = [];
+    const names = attentionNames();
+    for (const a of range(0, names.length)) {
+        const at = p + names[a];
+        const self = a === VIDEO_SELF || a === AUDIO_SELF;
+        const q = self ? [`${at}.to_q`, `${at}.to_k`, `${at}.to_v`] : [`${at}.to_q`];
+        const kv: Vec<string> = self ? [] : [`${at}.to_k`, `${at}.to_v`];
+        attentions.push(attentionAt(named, at, q, kv, gpu));
+    }
+    let linears: Vec<Linear> = [];
+    for (const stream of ["", "audio_"]) {
+        linears.push(int8Linear(named, [`${p}${stream}ff.net.0.proj`], gpu));
+        linears.push(int8Linear(named, [`${p}${stream}ff.net.2`], gpu));
+    }
+    return { attentions: attentions, linears: linears };
+}
+/** The host tables of block i, as TABLES orders them ([rows, width] F32). */
+function tablesAt(named: Map<string, Stored>, i: i64): Vec<Tensor> throws string {
+    const p = `model.diffusion_model.transformer_blocks.${i}.`;
+    let out: Vec<Tensor> = [];
+    for (const n of ["scale_shift_table", "audio_scale_shift_table", "prompt_scale_shift_table", "audio_prompt_scale_shift_table",
+        "scale_shift_table_a2v_ca_audio", "scale_shift_table_a2v_ca_video"]) {
+            out.push(Stores.hostAt(named, p + n));
+        }
+    return out;
+}
+/** Connector block i of `stream` ("video_" or "audio_") on `gpu`. */
+function connectorBlockAt(
+    named: Map<string, Stored>, stream: string, i: i64, gpu: Gpu
+): Part throws string {
+    const p = `model.diffusion_model.${stream}embeddings_connector.transformer_1d_blocks.${i}.`;
+    const q = [`${p}attn1.to_q`, `${p}attn1.to_k`, `${p}attn1.to_v`];
+    return {
+        attentions: [attentionAt(named, `${p}attn1`, q, [], gpu)],
+        linears: [
+            int8Linear(named, [`${p}ff.net.0.proj`], gpu), int8Linear(named, [`${p}ff.net.2`], gpu)
+        ]
+    };
+}
+/** LTX-2.5 from ComfyUI's INT8 file `path` on `gpu`: its weights stay on the GPU (the blocks first, then the
+ * connectors and the AdaLN modules) while it keeps `spare` bytes free besides the slots, for a pass's rows (measured:
+ * 0.7 GB at 832 x 480 x 97). */
+export function load(path: string, gpu: Gpu, spare: i64): Ltx throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    const m = "model.diffusion_model.";
+    if (
+        (Safetensors.found(named, `${m}patchify_proj.weight`)).shape[0] !== VIDEO
+            || !named.has(`${m}transformer_blocks.${LAYERS - 1}.audio_to_video_attn.to_q.weight`)
+    ) {
+        throw `${path}: not LTX-2.5 (22B, audio and video)`;
+    }
+    // The weights in order of their use a request; each stays on the GPU while two slots of the largest and `spare`
+    // still fit (Stack.add).
+    const some: Option<Gpu> = gpu;
+    const blocks = stack(some, "LTX blocks", LAYERS, spare); const source = sourceOf(path);
+    let tables: Vec<Vec<f32>> = []; let widths: Vec<i64> = new Array(8).fill(0);
+    for (const _ of range(0, 8)) { const none: Vec<f32> = []; tables.push(none); }
+    for (const i of range(0, LAYERS)) {
+        const t = tablesAt(named, i);
+        for (const k of range(0, 8)) {
+            // The cross attentions' tables: rows 0-3 their scales and shifts, row 4 the gate.
+            const from = k < 6 ? t[k] : t[k - 2].slice(0, 4, 5);
+            const rows = k === T_CROSS_AUDIO || k === T_CROSS_VIDEO ? from.slice(0, 0, 4) : from;
+            for (const v of rows.flat()) { tables[k].push(Math.roundBf16(v)); }
+            widths[k] = rows.shape[1];
+        }
+        blocks.make(source, (): Vec<Tensor> throws string => blockAt(named, i, gpu).tensors());
+    }
+    let connectors: Vec<Weights> = []; let registers: Vec<Tensor> = [];
+    for (const stream of ["video_", "audio_"]) {
+        const c = blocks.after("LTX connector blocks", CONNECTOR_LAYERS);
+        for (const i of range(0, CONNECTOR_LAYERS)) {
+            c.add(connectorBlockAt(named, stream, i, gpu).tensors());
+        }
+        connectors.push({ stack: c, attentions: 1 });
+        const r = Safetensors.found(named, `${m}${stream}embeddings_connector.learnable_registers`);
+        registers.push(TensorCore.fromData(r.shape, r.read(0, r.count())));
+    }
+    const adaln = blocks.after("LTX AdaLN modules", adaNames().length);
+    for (const n of adaNames()) {
+        let ls: Vec<Linear> = [];
+        for (const l of ["emb.timestep_embedder.linear_1", "emb.timestep_embedder.linear_2", "linear"]) {
+            ls.push(denseAt(named, `${m}${n}.${l}`, gpu));
+        }
+        const part: Part = { attentions: [], linears: ls };
+        adaln.add(part.tensors());
+    }
+    let outTables: Vec<Tensor> = [];
+    for (const n of ["scale_shift_table", "audio_scale_shift_table"]) {
+        const s = Safetensors.found(named, m + n);
+        let v: Vec<f32> = []; for (const x of s.read(0, s.count())) { v.push(Math.roundBf16(x)); }
+        outTables.push(TensorCore.fromData([1, s.shape[0], s.shape[1]], v).on(gpu));
+    }
+    let onGpu: Vec<Tensor> = [];
+    for (const k of range(0, 8)) {
+        onGpu.push(
+            TensorCore.fromData([LAYERS, tables[k].length / (LAYERS * widths[k]), widths[k]], tables[k]).on(gpu)
+        );
+    }
+    const marker = Safetensors.found(named, `${m}keyframes_abs_pos_embedding`);
+    const noRopes: Vec<Rope> = [];
+    let x: Ltx = { gpu: gpu, adaln: { stack: adaln, attentions: 0 }, videoIn: denseAt(
+        named, `${m}patchify_proj`, gpu
+    ), audioIn: denseAt(
+        named, `${m}audio_patchify_proj`, gpu
+    ),
+        videoOut: denseAt(named, `${m}proj_out`, gpu),
+        audioOut: denseAt(named, `${m}audio_proj_out`, gpu),
+        outTables: outTables,
+        marker: TensorCore.fromData([1, VIDEO], marker.read(0, VIDEO)).on(gpu),
+        connectors: connectors,
+        registers: registers,
+        blocks: { stack: blocks, attentions: 6 },
+        least: spare,
+        tables: onGpu, ones: [TensorCore.ones([VIDEO]).on(gpu), TensorCore.ones([AUDIO]).on(gpu)],
+        ropes: Memory.create(noRopes) };
+    return x;
+}
+
+// ---- Rotary positions --------------------------------------------------------------------
+/** The cosines and sines ([rows, width / 2] F32, each rounded to BF16 as ComfyUI keeps them) of rows at `positions`
+ * (a row's value on each of `axes` axes, already over its largest: in [0, 1]) for attention `width` wide in heads of
+ * `head`: LTX's frequencies theta^linspace(0, 1, width / (2 axes)) pi / 2 (float64, then f32), each times 2 p - 1, in
+ * order frequency by frequency, axis by axis; the first width / 2 - count pairs unturned (cos 1). */
+function rotary(positions: Vec<f64>, axes: i64, width: i64, gpu: Gpu): Vec<Tensor> {
+    const count = width / (2 * axes); const half = width / 2; const pad = half - count * axes;
+    let freqs: Vec<f64> = [];
+    for (const i of range(0, count)) {
+        const e = count === 1 ? 0.0 : f64(i) / f64(count - 1);
+        freqs.push(Math.roundF32(Math.pow(THETA, e) * 3.141592653589793 / 2.0));
+    }
+    const rows = positions.length / axes; const f = freqs;
+    // Rows r0 .. r1 on the host: 64 rows a piece on the process's threads (a video's 16M values took 0.4 s on one).
+    const part = (
+        sine: bool, r0: i64, r1: i64
+    ): Vec<f32> => Task.fill((r1 - r0) * half, 64 * half, (start: i64): Vec<f32> => {
+        const a0 = r0 + start / half; const a1 = Math.minI64(r1, a0 + 64);
+        let out: Vec<f32> = new Array((a1 - a0) * half).fill(sine ? 0.0 : 1.0);
+        for (const r of range(a0, a1)) {
+            for (const i of range(0, count)) {
+                for (const a of range(0, axes)) {
+                    const p = Math.roundF32(Math.roundF32(positions[r * axes + a]) * 2.0 - 1.0);
+                    const angle = Math.roundF32(f[i] * p);
+                    out[
+                        (r - a0) * half + pad + i * axes + a
+                    ] = Math.roundBf16(
+                        Math.roundF32(sine ? Math.sin(angle) : Math.cos(angle))
+                    );
+                }
+            }
+        }
+        return out;
+    });
+    // On the GPU a band of 8192 rows at a time: a 1080p video's tables (2 GB) never sit whole on the host.
+    const table = (sine: bool): Tensor => {
+        const t = TensorCore.onDevice([rows, half], gpu, gpu.bytes(4 * Math.maxI64(1, rows * half)), TensorCore.F32);
+        for (let r0: i64 = 0; r0 < rows; r0 += 8192) {
+            const r1 = Math.minI64(rows, r0 + 8192);
+            TensorLazy.lazy(TensorCore.fromData([r1 - r0, half], part(sine, r0, r1)).on(gpu)).evalInto(t.rows(r0, r1));
+        }
+        return t;
+    };
+    return [table(false), table(true)];
+}
+/** The rotary tables of `positions` (rotary): the ones a request before made for the same positions, else made now
+ * and kept for the next (two requests of one size, and the two audio tables of one request, make them once). The
+ * newest are kept while they are ROPES_KEPT bytes together at the most. */
+function Ltx.rope(self: Ltx, positions: Vec<f64>, axes: i64, width: i64): Vec<Tensor> {
+    let kept = Memory.load(self.ropes);
+    for (const r of kept) {
+        if (r.axes !== axes || r.width !== width || r.positions.length !== positions.length) { continue; }
+        let same = true;
+        for (const i of range(0, positions.length)) { if (r.positions[i] !== positions[i]) { same = false; break; } }
+        if (same) { return r.tables; }
+    }
+    const tables = rotary(positions, axes, width, self.gpu);
+    let next: Vec<Rope> = [{ positions: positions, axes: axes, width: width, tables: tables }];
+    let bytes = positions.length / axes * width * 4;
+    for (const r of kept) {
+        bytes += r.positions.length / r.axes * r.width * 4;
+        if (bytes > ROPES_KEPT) { break; }
+        next.push(r);
+    }
+    if (positions.length / axes * width * 4 > ROPES_KEPT) { next = []; }
+    Memory.store(self.ropes, next);
+    return tables;
+}
+/** A request for a video latent of `frames` x `height` x `width` (latent pixels) and `audio` audio latents at `rate`
+ * frames a second, conditioned on `texts` (Ltx.connect) and guided by `guides` (their frames' rows follow the
+ * video's). A soundtrack `reference` (its latent rows, AudioEncoder.encode; or none, [0, 128]) is the clip's audio,
+ * kept as it is, and the model also reads it as a voice before the clip (ComfyUI's LTXVSetAudioRefTokens). The first
+ * `weakGuides` guides are at `strength` (0 to 1; LTXVAddGuide's): their rows' denoise mask is 1 - strength (Ltx.sample)
+ * and the attention between them and the video's rows is weighted by strength (Ltx.velocity). */
+export function Ltx.request(
+    self: Ltx, texts: Vec<Tensor>, frames: i64, height: i64, width: i64, audio0: i64, rate: f64, guides: Vec<Guide>,
+    reference: Tensor, lora: Vec<Lora>, strength: f64 = 1.0, weakGuides: i64 = 0
+): Request throws string {
+    if (strength < 0.0 || strength > 1.0) { throw "a guide's strength is 0 to 1"; }
+    let weak: i64 = 0;
+    if (strength < 1.0) {
+        for (const i of range(0, weakGuides)) {
+            const l = guides[i].latent; weak += l.shape[1] * l.shape[2] * l.shape[3];
+        }
+    }
+    const audio = reference.shape[0] > 0 ? reference.shape[0] : audio0;
+    const g = self.gpu;
+    let guided: i64 = 0;
+    for (const guide of guides) { guided += guide.latent.shape[1] * guide.latent.shape[2] * guide.latent.shape[3]; }
+    // A pass's memory by its rows, at least the load's spare.
+    const rows0 = frames * height * width + guided + 2 * audio + texts[0].shape[0];
+    const need = Math.maxI64(self.least, rows0 * ROW_BYTES + CHUNK_BYTES);
+    // The request's rows are the stacks' spare from now on: a block comes back only while they still fit.
+    self.free(need);
+    self.blocks.stack.fit(need, "a pass of this request", "ask for fewer frames or a smaller size");
+    let rows: Vec<Tensor> = [];
+    let scales = new Array(frames).fill(1);
+    for (const guide of guides) {
+        const l = guide.latent; const s = guide.scale;
+        if (l.shape[0] !== LATENT || l.shape[2] * s !== height || l.shape[3] * s !== width) {
+            throw "a guide's latent is not the request's size";
+        }
+        rows.push(l.host().reshape([LATENT, l.shape[1] * l.shape[2] * l.shape[3]]).permute([1, 0]));
+        for (const _ of range(0, l.shape[1])) { scales.push(s); }
+    }
+    const at = spans(frames, guides);
+    return { frames: frames, height: height, width: width, audio: audio, texts: texts,
+        videoRope: self.rope(videoPositions(at, scales, height, width, rate, false), 3, VIDEO),
+        audioRope: self.rope(audioPositions(reference.shape[0], audio), 1, AUDIO),
+        videoCross: self.rope(videoPositions(at, scales, height, width, rate, true), 1, AUDIO),
+        audioCross: self.rope(audioPositions(reference.shape[0], audio), 1, AUDIO), reference: reference, lora: lora,
+        guides: rows.length === 0 ? TensorCore.fromData([0, LATENT], []) : TensorCore.concat(rows, 0).on(g), weak: weak,
+        strength: strength };
+}
+
+// ---- The connectors ----------------------------------------------------------------------
+/** The text `text` ([rows, 6144]: video's 4096 values, then audio's 2048, as the shared encoder answers) through
+ * both connectors: [video rows, audio rows] as Ltx.request and the duration head take them. */
+export function Ltx.connect(self: Ltx, text: Tensor): Vec<Tensor> throws string {
+    const t = text;
+    if (t.shape.length !== 2 || t.shape[1] !== VIDEO + AUDIO) { throw "the text is [rows, 6144]"; }
+    let texts: Vec<Tensor> = [];
+    for (const stream of range(0, 2)) {
+        const width0 = stream === 0 ? VIDEO : AUDIO; const head = stream === 0 ? VIDEO_HEAD : AUDIO_HEAD;
+        const part = stream === 0 ? t.slice(1, 0, VIDEO) : t.slice(1, VIDEO, VIDEO + AUDIO);
+        texts.push(self.connected(part, stream, width0, head));
+    }
+    return texts;
+}
+/** Text rows `x` ([n, width] F32) of `stream` through its connector: padded with its registers to
+ * TEXT_ROWS (rows n.. take register i mod 128), 8 blocks of x += gated attention of rms(x), x += MLP of rms(x), then
+ * rms(x); as BF16 on the GPU. */
+function Ltx.connected(self: Ltx, x0: Tensor, stream: i64, width: i64, head: i64): Tensor throws string {
+    const g = self.gpu; const n = x0.shape[0];
+    const total = Math.maxI64(TEXT_ROWS, (n + REGISTERS - 1) / REGISTERS * REGISTERS);
+    // The registers' rows (BF16 values) after the text's, joined on the GPU.
+    let ids: Vec<i64> = []; for (const i of range(n, total)) { ids.push(i % REGISTERS); }
+    const text = x0.on(g).cast(TensorCore.F32);
+    const x = ids.length === 0 ? text
+        : TensorCore.concat([text, TensorLazy.lazy(self.registers[stream].reshape([REGISTERS, width]).take(ids).on(g)).roundedBf16().eval()], 0);
+    let positions: Vec<f64> = [];
+    for (const i of range(0, total)) { positions.push(Math.roundF32(f64(i) / MAX_TEXT)); }
+    const rope = self.rope(positions, 1, width);
+    const zero = TensorCore.zeros([1, width]).on(g); const map = TensorCore.zeros([total]).on(g);
+    const work = workFor(g, total, width, 0);
+    self.each(self.connectors[stream], true, (i, b) => {
+    const at = b.attentions[0];
+    // Self attention of rms(x), gated a head by rms(x)'s gate linear.
+    const y = TensorCore.within(work.y, g, [total, width], TensorCore.BF16);
+    Linears.modulatedInt8RowsInto(
+        x, self.ones[stream], zero, zero, map, EPS, y, work.rows.q(total, width), work.rows.s(total)
+    );
+    const qkv = TensorCore.within(work.wide, g, [total, 3 * width], TensorCore.BF16);
+    at.q.ofRows(work.rows.q(total, width), work.rows.s(total)).evalInto(qkv);
+    prepRows(qkv, 0, 3 * width, width, head, at.qNorm, rope);
+    prepRows(qkv, width, 3 * width, width, head, at.kNorm, rope);
+    const o = TensorCore.within(work.o, g, [total, width], TensorCore.BF16);
+    Attend.attentionRows(qkv, HEADS, head, false, 0, o);
+    gateHeads(o, y, at.gate, head, self.one());
+    Linears.int8RowsInto(o, work.rows.q(total, width), work.rows.s(total));
+    TensorLazy.lazy(x).add(at.out.ofRows(work.rows.q(total, width), work.rows.s(total)).roundedBf16()).evalInto(x);
+    // The MLP of rms(x).
+    Linears.modulatedInt8RowsInto(
+        x, self.ones[stream], zero, zero, map, EPS, undefined, work.rows.q(total, width), work.rows.s(total)
+    );
+    const mid = TensorCore.within(work.wide, g, [total, 4 * width], TensorCore.BF16);
+    b.linears[0].ofRows(work.rows.q(total, width), work.rows.s(total)).roundedBf16().gelu().evalInto(mid);
+    Linears.int8RowsInto(mid, work.rows.q(total, 4 * width), work.rows.s(total));
+    TensorLazy.lazy(
+        x
+    ).add(
+        b.linears[1].ofRows(work.rows.q(total, 4 * width), work.rows.s(total)).roundedBf16()
+    ).evalInto(
+        x
+    );
+    return true;
+});
+    const out = TensorCore.onDevice([total, width], g, g.bytes(2 * total * width)!, TensorCore.BF16);
+    Linears.modulatedNormInto(x, self.ones[stream], zero, zero, map, EPS, out);
+    return out;
+}
+
+/** A 1 on the GPU ([1, 1] F32): the first of the ones. */
+function Ltx.one(self: Ltx): Tensor { return self.ones[0].reshape([VIDEO, 1]).rows(0, 1); }
+/** body(i, part i) for each part of w in order, and their results. The parts that are not on the GPU copy in turn
+ * (a Stack's pass); for weights `after` the blocks, a part comes back to the card for good only where the blocks that
+ * are not on it still fit too. */
+function Ltx.each<R>(self: Ltx, w: Weights, after: bool, body: (i: i64, b: Part) => R): Vec<R> {
+    let pass = w.stack.pass(after ? self.blocks.stack.waiting() : 0);
+    let out: Vec<R> = [];
+    for (const i of range(0, w.stack.length())) { out.push(body(i, partFrom(pass.at(i), w.attentions))); }
+    pass.end();
+    return out;
+}
+/** Gives the GPU's memory back until `bytes` more fit: the AdaLN modules, the connectors, then the last blocks leave
+ * it, each staged first if it was not (the copy stays; a block's next use puts it back while there is room). */
+function Ltx.free(self: Ltx, bytes: i64): void {
+    for (const w of [self.adaln, self.connectors[1], self.connectors[0], self.blocks]) { w.stack.give(bytes); }
+}
+/** Room for the piece of work `name` beside the weights (a VAE, an encoder: Stack.work over the model's stacks):
+ * what it took at its largest run, or `guess` before its first. Returns the bytes kept free. */
+export function Ltx.work(self: Ltx, name: string, guess: i64): i64 {
+    const need = self.blocks.stack.need(name, guess);
+    self.free(need);
+    self.blocks.stack.begin(name);
+    return need;
+}
+/** The blocks on the GPU now, of 48. */
+export function Ltx.resident(self: Ltx): i64 { return self.blocks.stack.onGpu(); }
+
+// ---- IC-LoRAs ----------------------------------------------------------------------------
+/** An IC-LoRA (giz's ingredients, in/outpainting and control workflows), with any LoRAs stacked on it: low-rank updates B A of
+ * the video stream's linears in each block (self attention's q, k, v and out, the text's, the MLP's two). For each
+ * block and linear (V_QKV .. V_DOWN): A [parts r, in] (its parts' A stacked) and B [out, parts r] (their B
+ * block-diagonal, the scales in it), BF16 on the GPU. `scale` is how much smaller its guide latents are
+ * (reference_downscale_factor). */
+
+/** The LoRAs `specs` (@vok/ai/lora: each at its strength, stacked) on `gpu`. Its `scale` is the first file's
+ * reference_downscale_factor (1 without one). */
+export function loadLora(specs: Vec<Loras.Spec>, gpu: Gpu): Lora throws string {
+    const lora = Loras.lora(specs); const some: Option<Gpu> = gpu;
+    const parts = [["attn1.to_q", "attn1.to_k", "attn1.to_v"], ["attn1.to_out.0"], ["attn2.to_q"],
+        ["attn2.to_k", "attn2.to_v"], ["attn2.to_out.0"], ["ff.net.0.proj"], ["ff.net.2"]];
+    let a: Vec<Vec<Tensor>> = []; let b: Vec<Vec<Tensor>> = []; let linears: Vec<string> = [];
+    for (const i of range(0, LAYERS)) {
+        let ai: Vec<Tensor> = []; let bi: Vec<Tensor> = [];
+        for (const names of parts) {
+            let within: Vec<string> = [];
+            for (const n of names) { within.push(`transformer_blocks.${i}.${n}`); linears.push(`transformer_blocks.${i}.${n}`); }
+            const ab = lora.pair(within, some);
+            // A linear no file adapts has an empty update (Ltx.low adds none).
+            if (ab.length === 0) { ai.push(TensorCore.zeros([0])); bi.push(TensorCore.zeros([0])); continue; }
+            ai.push(ab[0]); bi.push(ab[1]);
+        }
+        a.push(ai); b.push(bi);
+    }
+    lora.fits(linears);
+    let factor = "";
+    for (const s of specs) { if (factor === "") { factor = (Safetensors.metadataIn(s.path)).field("reference_downscale_factor").text(); } }
+    return { a: a, b: b, scale: factor === "" ? 1 : parseI64(factor).valueOr(1) };
+}
+/** `out` (outputs lo .. hi of linear `linear` of block i on the video stream) plus the request's LoRA update of its
+ * input rows `x` (BF16), if it has one. */
+function Ltx.low(
+    self: Ltx, r: Request, i: i64, linear: i64, stream: i64, out: TensorLazy.Lazy, x: Tensor, lo: i64, hi: i64
+): TensorLazy.Lazy {
+    if (r.lora.length === 0 || stream !== 0) { return out; }
+    const l = r.lora[0]; if (l.a[i][linear].shape[0] === 0) { return out; }
+    const d = TensorCore.lazyMatmulIn(x, false, l.a[i][linear], true, -1).evalIn(TensorCore.BF16);
+    return out.add(TensorCore.lazyMatmulIn(d, false, l.b[i][linear].rows(lo, hi), true, -1));
+}
+
+// ---- Products ----------------------------------------------------------------------------
+/** The rows a block runs at a time: only attention's keys and values (and the stream itself) span all rows, so a
+ * 1920 x 1088 x 481 request (124k rows) fits a 16 GB card without context windows. */
+const CHUNK: i64 = 16384;
+/** Device memory a pass reuses, CHUNK rows (or `rows`, when fewer) at a time: the modulated rows (BF16), a quantized
+ * linear's input (up to an MLP's middle), attention's output (BF16; in an MLP the INT8 input of its first linear, with
+ * scales of its own), the widest outputs (QKV, an MLP's middle), and `kv` bytes of keys and values (all rows'). */
+type Work = { gpu: Gpu; y: Buffer; rows: Linears.Rows8; o: Buffer; first: Linears.Rows8; wide: Buffer; kv: Buffer; };
+function workFor(g: Gpu, rows: i64, width: i64, kv: i64): Work {
+    const c = Math.minI64(rows, CHUNK); const scales = g.bytes(8 * c); const o = g.bytes(2 * c * width);
+    return { gpu: g, y: g.bytes(
+        2 * c * width
+    ), rows: {
+        gpu: g, codes: g.bytes(4 * c * width), scales: scales.view(0, 4 * c)
+    },
+        o: o,
+        first: { gpu: g, codes: o, scales: scales.view(4 * c, 4 * c) },
+        wide: g.bytes(8 * c * width),
+        kv: g.bytes(Math.maxI64(kv, 256)) };
+}
+/** The rows a .. e of a rotary table pair, or none. */
+function ropeRows(rope: Vec<Tensor>, a: i64, e: i64): Vec<Tensor> {
+    return rope.length > 0 ? [rope[0].rows(a, e), rope[1].rows(a, e)] : [];
+}
+/** q or k of qkv's rows (from column `column`, rows `stride` apart: BF16) over their RMS across `width`, times
+ * the norm `w`, turned by `rope` ([cos, sin], or none). */
+function prepRows(qkv: Tensor, column: i64, stride: i64, width: i64, head: i64, w: Tensor, rope: Vec<Tensor>): void {
+    const cos: Vec<Tensor> = rope.length > 0 ? [rope[0]] : [];
+    const sin: Vec<Tensor> = rope.length > 0 ? [rope[1]] : [];
+    Linears.rowNormRopeInto(
+        qkv.gpu()!, qkv.address() + u64(2 * column), stride, qkv.shape[0], width, head, w, QK_EPS, cos, sin
+    );
+}
+/** o ([rows, heads head] BF16) times 2 sigmoid(y gᵀ + bias) a head: the attention's gates (linear g), from its input
+ * y. `one` is a 1 on the GPU ([1, 1] F32): an upload here would wait for the GPU each block. */
+function gateHeads(o: Tensor, y: Tensor, g: Linear, head: i64, one: Tensor): void {
+    const rows = o.shape[0];
+    const gates = g.of(y).roundedBf16().sigmoid().mul(
+        TensorLazy.lazy(one).add(TensorLazy.lazy(one)).expand([rows, HEADS])
+    ).evalIn(
+        TensorCore.F32
+    );
+    TensorLazy.lazy(
+        o.reshape([rows, HEADS, head])
+    ).mul(
+        TensorLazy.lazy(gates.reshape([rows, HEADS, 1])).expand([rows, HEADS, head])
+    ).evalInto(
+        o.reshape([rows, HEADS, head])
+    );
+}
+
+// ---- A pass ------------------------------------------------------------------------------
+/** The modulation of one pass where the GPU reads it: for each block, rows of its parameters (Mods' order) at each
+ * time row of its stream, [times, width] F32. */
+export type Pass = {
+    video: Vec<Vec<Tensor>>;
+    audio: Vec<Vec<Tensor>>;
+    videoMap: Tensor;
+    audioMap: Tensor;
+    videoRows: Vec<i64>;
+    audioRows: Vec<i64>;
+    videoOut: Vec<Tensor>;
+    audioOut: Vec<Tensor>;
+};
+/** Parameters of a block's modulation for one stream, by these indexes: self attention's shift, scale, gate; the
+ * MLP's; the text's query shift, scale, gate; the text's keys' shift, scale; the cross attentions' (scale, shift
+ * from the other stream to this one; scale, shift from this one to the other; this stream's gate). */
+const M_SHIFT: i64 = 0;
+const M_SCALE: i64 = 1;
+const M_GATE: i64 = 2;
+const M_MLP_SHIFT: i64 = 3;
+const M_MLP_SCALE: i64 = 4;
+const M_MLP_GATE: i64 = 5;
+const M_Q_SHIFT: i64 = 6;
+const M_Q_SCALE: i64 = 7;
+const M_Q_GATE: i64 = 8;
+const M_KV_SHIFT: i64 = 9;
+const M_KV_SCALE: i64 = 10;
+const M_IN_SCALE: i64 = 11;
+const M_IN_SHIFT: i64 = 12;
+const M_OUT_SCALE: i64 = 13;
+const M_OUT_SHIFT: i64 = 14;
+const M_CROSS_GATE: i64 = 15;
+
+/** An AdaLN module's projection (b: its linears) of times `times` (sigma, times 1000 as LTX scales it):
+ * [embedding, projection], BF16 on the GPU ([n, width], [n, rows width]). */
+function adaOf(b: Part, times: Vec<f64>, g: Gpu): Vec<Tensor> {
+    let scaled: Vec<f64> = []; for (const t of times) { scaled.push(Math.roundF32(t * 1000.0)); }
+    const s = Dit.sinusoids(scaled, 256).on(g).cast(TensorCore.BF16);
+    const linear = (x: Tensor, i: i64): Tensor => b.linears[i].of(x).evalIn(TensorCore.BF16);
+    const silu = (x: Tensor): Tensor => Dit.silu(x, TensorCore.BF16);
+    const emb = linear(silu(linear(s, 0)), 1);
+    return [emb, linear(silu(emb), 2)];
+}
+/** Each block's rows of `table` ([blocks, rows, width]) plus the AdaLN rows `p` ([rows or 1, n, width] BF16: the row
+ * of each time row), each BF16 as ComfyUI adds them: [block][row] as [n, width] F32 on the GPU. */
+function modsOf(table: Tensor, p: Tensor): Vec<Vec<Tensor>> {
+    const layers = table.shape[0]; const rows = table.shape[1]; const width = table.shape[2]; const n = p.shape[1];
+    const shape = [layers, rows, n, width];
+    const all = TensorLazy.lazy(
+        table.reshape([layers, rows, 1, width])
+    ).expand(
+        shape
+    ).add(
+        TensorLazy.lazy(p.reshape([1, p.shape[0], n, width])).expand(shape)
+    ).roundedBf16().evalIn(
+        TensorCore.F32
+    ).reshape(
+        [layers * rows * n, width]
+    );
+    let out: Vec<Vec<Tensor>> = [];
+    for (const i of range(0, layers)) {
+        let m: Vec<Tensor> = [];
+        for (const j of range(0, rows)) { m.push(all.rows((i * rows + j) * n, (i * rows + j + 1) * n)); }
+        out.push(m);
+    }
+    return out;
+}
+/** A pass's times: each stream's time rows (sigma in [0, 1]) and the time row of each of its rows. */
+export type Times = { video: Vec<f64>; videoMap: Vec<i64>; audio: Vec<f64>; audioMap: Vec<i64>; };
+/** Times of a pass with every row of `video` video rows and `audio` audio rows at `sigma`. */
+export function at(sigma: f64, video: i64, audio: i64): Times {
+    return { video: [sigma], videoMap: new Array(video).fill(0), audio: [sigma], audioMap: new Array(audio).fill(0) };
+}
+/** The modulation of passes at `list`, the AdaLN modules run once over all their time rows. */
+export function Ltx.passes(self: Ltx, list: Vec<Times>): Vec<Pass> {
+    const g = self.gpu;
+    const most = (v: Vec<f64>): Vec<f64> => { let m = v[0]; for (const x of v) { m = Math.max(m, x); } return [m]; };
+    // A module's time rows of a pass: its stream's, or the largest (the prompts', and the gates of the other stream).
+    const timesOf = (m: i64, t: Times): Vec<f64> => {
+        if (m === ADA_VIDEO || m === ADA_CROSS_VIDEO) { return t.video; }
+        if (m === ADA_AUDIO || m === ADA_CROSS_AUDIO) { return t.audio; }
+        return m === ADA_VIDEO_PROMPT || m === ADA_TO_AUDIO_GATE ? most(t.video) : most(t.audio);
+    };
+    const projected = self.each(self.adaln, true, (m, b) => {
+        let all: Vec<f64> = [];
+        for (const t of list) { for (const x of timesOf(m, t)) { all.push(x); } }
+        return adaOf(b, all, g);
+    });
+    const mapOf = (m: Vec<i64>): Tensor => {
+        let f: Vec<f32> = [];
+        for (const x of m) { f.push(f64(x)); }
+        return TensorCore.fromData([f.length], f).on(g);
+    };
+    let out: Vec<Pass> = []; let from: Vec<i64> = new Array(8).fill(0);
+    for (const t of list) {
+        // Module m's rows of this pass as [rows, n, width]: its projection's row blocks, a time row each.
+        const blocksOf = (m: i64, j: i64, width: i64): Tensor => {
+            const n = timesOf(m, t).length; const p = projected[m][j].rows(from[m], from[m] + n);
+            return p.reshape([n, p.shape[1] / width, width]).permute([1, 0, 2]);
+        };
+        const tableOf = (k: i64, m: i64, width: i64): Vec<Vec<Tensor>> => {
+            const rows = self.tables[k].shape[1];
+            return modsOf(self.tables[k], blocksOf(m, 1, width).rows(0, rows));
+        };
+        // Each block's video rows: its 9, the prompt's 2, the cross attentions' 4, the gate; the audio rows the same.
+        const v = [tableOf(T_VIDEO, ADA_VIDEO, VIDEO), tableOf(T_VIDEO_PROMPT, ADA_VIDEO_PROMPT, VIDEO),
+            tableOf(T_CROSS_VIDEO, ADA_CROSS_VIDEO, VIDEO), tableOf(T_VIDEO_GATE, ADA_TO_VIDEO_GATE, VIDEO)];
+        const a = [tableOf(T_AUDIO, ADA_AUDIO, AUDIO), tableOf(T_AUDIO_PROMPT, ADA_AUDIO_PROMPT, AUDIO),
+            tableOf(T_CROSS_AUDIO, ADA_CROSS_AUDIO, AUDIO), tableOf(T_AUDIO_GATE, ADA_TO_AUDIO_GATE, AUDIO)];
+        let video: Vec<Vec<Tensor>> = []; let audio: Vec<Vec<Tensor>> = [];
+        for (const i of range(0, LAYERS)) {
+            let vm: Vec<Tensor> = []; let am: Vec<Tensor> = [];
+            for (const part of v) { for (const x of part[i]) { vm.push(x); } }
+            for (const part of a) { for (const x of part[i]) { am.push(x); } }
+            video.push(vm); audio.push(am);
+        }
+        // The output layers' shift and scale: the table's 2 rows plus the time's embedding.
+        const embedding = (m: i64, width: i64): Tensor => {
+            const n = timesOf(m, t).length;
+            return projected[m][0].rows(from[m], from[m] + n).reshape([1, n, width]);
+        };
+        out.push({ video: video, audio: audio, videoMap: mapOf(t.videoMap), audioMap: mapOf(t.audioMap),
+            videoRows: t.videoMap, audioRows: t.audioMap,
+            videoOut: modsOf(self.outTables[0], embedding(ADA_VIDEO, VIDEO))[0],
+            audioOut: modsOf(self.outTables[1], embedding(ADA_AUDIO, AUDIO))[0] });
+        for (const m of range(0, 8)) { from[m] += timesOf(m, t).length; }
+    }
+    return out;
+}
+
+/** Video self attention of query rows a.. of q over kv where its guides start at row `start` and the first `weak` of
+ * them are at `strength` (ComfyUI's guide attention mask): the video's queries weight the weak rows' keys by
+ * strength; the weak rows' queries weight the video's keys by strength, here every guide key by 1 / strength (the same
+ * softmax); the other guides' queries are as they are. */
+function weakAttention(
+    q: Tensor, kv: Tensor, o: Tensor, a: i64, start: i64, weak: i64, strength: f64, head: i64
+): void {
+    // At strength 0 a weight of 1e-6 stands for none (1 / 0 has no score).
+    const s = Math.max(strength, 1.0e-6); const n = kv.shape[0]; const e = a + q.shape[0];
+    const cuts = [a, Math.maxI64(a, Math.minI64(e, start)), Math.maxI64(a, Math.minI64(e, start + weak)), e];
+    for (const part of range(0, 3)) {
+        const from = cuts[part]; const to = cuts[part + 1];
+        if (from >= to) { continue; }
+        const boost: Vec<Attend.Boost> = part === 0 ? [{ queries: 0, from: start, to: start + weak, factor: s }]
+        : part === 1 ? [{ queries: 0, from: start, to: n, factor: 1.0 / s }] : [];
+        Attend.crossAttentionRows(q.rows(from - a, to - a), kv, HEADS, head, o.rows(from - a, to - a), boost);
+    }
+}
+/** The velocity of LTX-2.5 at video rows `video` ([rows, 128] F32 on the GPU: the latent's pixels in (frame, height,
+ * width) order) and audio rows `audio` ([rows, 128]: channel, then bin), modulated by pass p (Ltx.passes) of their
+ * times. [video velocity, audio velocity] as F32 rows. */
+export function Ltx.velocity(self: Ltx, r: Request, video: Tensor, audio: Tensor, p: Pass): Vec<Tensor> {
+    const g = self.gpu; const nv = video.shape[0]; const na = audio.shape[0];
+    // The input projections; the first latent frame's rows (a single pixel frame) take the keyframe marker.
+    const first = r.height * r.width;
+    const xv = self.videoIn.of(video.cast(TensorCore.BF16)).roundedBf16().evalIn(TensorCore.F32);
+    TensorLazy.lazy(
+        xv.rows(0, first)
+    ).add(
+        TensorLazy.lazy(self.marker).expand([first, VIDEO])
+    ).roundedBf16().evalInto(
+        xv.rows(0, first)
+    );
+    const xa = self.audioIn.of(audio.cast(TensorCore.BF16)).roundedBf16().evalIn(TensorCore.F32);
+    // Keys and values: a text's (both widths) or a stream's for the cross attentions (the audio's width).
+    const text = r.texts[0].shape[0];
+    const work = workFor(g, Math.maxI64(Math.maxI64(nv, na), text), VIDEO,
+        2 * Math.maxI64(Math.maxI64(nv, text) * 2 * VIDEO, na * 2 * AUDIO));
+    self.each(self.blocks, false, (i, b) => {
+    self.forward(i, b, r, work, xv, xa, p.video[i], p.audio[i], p.videoMap, p.audioMap, p.videoRows, p.audioRows);
+    return true;
+});
+    // The output layers: LayerNorm modulated by the time's shift and scale, then the projection to the latent's values.
+    const out = (x: Tensor, mods: Vec<Tensor>, map: Tensor, d: Linears.Linear, width: i64): Tensor => {
+        const n = x.shape[0]; const v = TensorCore.onDevice([n, LATENT], g, g.bytes(4 * n * LATENT), TensorCore.F32);
+        for (let a: i64 = 0; a < n; a += CHUNK) {
+            const e = Math.minI64(n, a + CHUNK);
+            const y = TensorCore.within(work.y, g, [e - a, width], TensorCore.BF16);
+            Linears.modulatedNormInto(
+                x.rows(a, e), self.ones[width === VIDEO ? 0 : 1], mods[0], mods[1], map.rows(a, e), EPS, y, true
+            );
+            d.of(y).roundedBf16().evalInto(v.rows(a, e));
+        }
+        return v;
+    };
+    return [
+        out(xv, p.videoOut, p.videoMap, self.videoOut, VIDEO), out(xa, p.audioOut, p.audioMap, self.audioOut, AUDIO)
+    ];
+}
+
+/** x += gate (by each row's time row, rowsOf) times a linear's output `out` (product, Ltx.low): a gated residual
+ * step. */
+function gatedAdd(x: Tensor, out: TensorLazy.Lazy, gate: Tensor, rowsOf: Vec<i64>): void {
+    const rows = x.shape[0]; const width = x.shape[1];
+    if (gate.shape[0] === 1) {
+        TensorLazy.lazy(x).add(out.roundedBf16().mul(TensorLazy.lazy(gate).expand([rows, width]))).evalInto(x);
+        return;
+    }
+    // Several time rows: each row's own gate row.
+    const y = out.evalIn(TensorCore.BF16);
+    let start: i64 = 0;
+    for (const r of range(1, rows + 1)) {
+        if (r < rows && rowsOf[r] === rowsOf[start]) { continue; }
+        const t = rowsOf[start];
+        TensorLazy.lazy(
+            x.rows(start, r)
+        ).add(
+            TensorLazy.lazy(y.rows(start, r)).mul(TensorLazy.lazy(gate.rows(t, t + 1)).expand([r - start, width]))
+        ).evalInto(
+            x.rows(start, r)
+        );
+        start = r;
+    }
+}
+
+/** One block over the video rows xv and audio rows xa (F32, updated in place), with its modulation m (video) and ma. */
+function Ltx.forward(
+    self: Ltx,
+    i: i64,
+    b: Part,
+    r: Request,
+    work: Work,
+    xv: Tensor,
+    xa: Tensor,
+    mv: Vec<Tensor>,
+    ma: Vec<Tensor>,
+    vmap: Tensor,
+    amap: Tensor,
+    vrows: Vec<i64>,
+    arows: Vec<i64>
+): void {
+    const g = self.gpu;
+    // Each stream: self attention (all rows' keys and values first), then its text.
+    for (const stream of range(0, 2)) {
+        const x = stream === 0 ? xv : xa; const m = stream === 0 ? mv : ma; const map = stream === 0 ? vmap : amap;
+        const timeRows = stream === 0 ? vrows : arows;
+        const width = stream === 0 ? VIDEO : AUDIO; const n = x.shape[0];
+        const self0 = b.attentions[stream === 0 ? VIDEO_SELF : AUDIO_SELF];
+        const head0 = headOf(VIDEO_SELF + 2 * stream);
+        const text = b.attentions[stream === 0 ? VIDEO_TEXT : AUDIO_TEXT];
+        const head1 = headOf(VIDEO_TEXT + 2 * stream);
+        const rope = stream === 0 ? r.videoRope : r.audioRope;
+        const kv = TensorCore.within(work.kv, g, [n, 2 * width], TensorCore.BF16);
+        for (let a: i64 = 0; a < n; a += CHUNK) {
+            const e = Math.minI64(n, a + CHUNK); const q8 = work.rows.q(e - a, width); const s = work.rows.s(e - a);
+            const y = TensorCore.within(work.y, g, [e - a, width], TensorCore.BF16);
+            Linears.modulatedInt8RowsInto(x.rows(a, e), self.ones[stream], m[M_SHIFT], m[M_SCALE], map.rows(a, e), EPS,
+                y, q8, s);
+            self.low(r, i, V_QKV, stream, self0.q.rows(width, 3 * width).ofRows(q8, s), y, width, 3 * width)
+                .evalInto(kv.rows(a, e));
+            prepRows(kv.rows(a, e), 0, 2 * width, width, head0, self0.kNorm, ropeRows(rope, a, e));
+        }
+        for (let a: i64 = 0; a < n; a += CHUNK) {
+            const e = Math.minI64(n, a + CHUNK); const c = e - a;
+            const y = TensorCore.within(work.y, g, [c, width], TensorCore.BF16);
+            const q8 = work.rows.q(c, width);
+            const s = work.rows.s(c);
+            Linears.modulatedInt8RowsInto(x.rows(a, e), self.ones[stream], m[M_SHIFT], m[M_SCALE], map.rows(a, e), EPS,
+                y, q8, s);
+            const q = TensorCore.within(work.wide, g, [c, width], TensorCore.BF16);
+            self.low(r, i, V_QKV, stream, self0.q.rows(0, width).ofRows(q8, s), y, 0, width).evalInto(q);
+            prepRows(q, 0, width, width, head0, self0.qNorm, ropeRows(rope, a, e));
+            const o = TensorCore.within(work.o, g, [c, width], TensorCore.BF16);
+            if (stream === 0 && r.weak > 0) {
+                weakAttention(q, kv, o, a, n - r.guides.shape[0], r.weak, r.strength, head0);
+            }
+            else { Attend.crossAttentionRows(q, kv, HEADS, head0, o); }
+            gateHeads(o, y, self0.gate, head0, self.one());
+            Linears.int8RowsInto(o, q8, s);
+            gatedAdd(x.rows(a, e), self.low(r, i, V_OUT, stream, self0.out.ofRows(q8, s), o, 0, width), m[M_GATE],
+                timeRows.slice(a, e));
+        }
+        // The text: its keys and values from the text rows modulated by the prompt's shift and scale.
+        const ctx = r.texts[stream]; const rows = ctx.shape[0];
+        const modulated = TensorLazy.lazy(
+            ctx
+        ).mul(
+            TensorLazy.lazy(
+                m[M_KV_SCALE]
+            ).add(
+                TensorLazy.lazy(self.ones[stream].reshape([1, width]))
+            ).expand(
+                [rows, width]
+            )
+        ).add(
+            TensorLazy.lazy(m[M_KV_SHIFT]).expand([rows, width])
+        ).evalIn(
+            TensorCore.BF16
+        );
+        const tq = work.rows.q(rows, width); const ts = work.rows.s(rows);
+        Linears.int8RowsInto(modulated, tq, ts);
+        const tkv = TensorCore.within(work.kv, g, [rows, 2 * width], TensorCore.BF16);
+        self.low(r, i, V_KV, stream, text.kv.ofRows(tq, ts), modulated, 0, 2 * width).evalInto(tkv);
+        prepRows(tkv, 0, 2 * width, width, head1, text.kNorm, []);
+        for (let a: i64 = 0; a < n; a += CHUNK) {
+            const e = Math.minI64(n, a + CHUNK); const c = e - a;
+            const y = TensorCore.within(work.y, g, [c, width], TensorCore.BF16);
+            const q8 = work.rows.q(c, width);
+            const s = work.rows.s(c);
+            Linears.modulatedInt8RowsInto(x.rows(
+                a, e
+            ), self.ones[
+                stream
+            ], m[
+                M_Q_SHIFT
+            ], m[
+                M_Q_SCALE
+            ], map.rows(
+                a, e
+            ), EPS,
+                y, q8, s);
+            const q = TensorCore.within(work.wide, g, [c, width], TensorCore.BF16);
+            self.low(r, i, V_Q, stream, text.q.ofRows(q8, s), y, 0, width).evalInto(q);
+            prepRows(q, 0, width, width, head1, text.qNorm, []);
+            const o = TensorCore.within(work.o, g, [c, width], TensorCore.BF16);
+            Attend.crossAttentionRows(q, tkv, HEADS, head1, o);
+            gateHeads(o, y, text.gate, head1, self.one());
+            Linears.int8RowsInto(o, q8, s);
+            gatedAdd(x.rows(a, e), self.low(r, i, V_TEXT_OUT, stream, text.out.ofRows(q8, s), o, 0, width),
+                m[M_Q_GATE], timeRows.slice(a, e));
+        }
+    }
+    // Audio to video, then video to audio: queries of one stream's rows modulated by their cross attention's scale and
+    // shift, keys and values of the other's by its; the queries' stream gated by its gate.
+    for (const way of range(0, 2)) {
+        const to = way === 0 ? xv : xa; const from = way === 0 ? xa : xv;
+        const mt = way === 0 ? mv : ma;
+        const mf = way === 0 ? ma : mv;
+        const tmap = way === 0 ? vmap : amap; const trows = way === 0 ? vrows : arows;
+        const fmap = way === 0 ? amap : vmap;
+        const tw = way === 0 ? VIDEO : AUDIO; const fw = way === 0 ? AUDIO : VIDEO; const ts = way === 0 ? 0 : 1;
+        const at = b.attentions[way === 0 ? TO_VIDEO : TO_AUDIO]; const head = headOf(TO_VIDEO);
+        // The scale and shift rows: audio to video uses rows 0-1 of each table, video to audio rows 2-3.
+        const sc = way === 0 ? M_IN_SCALE : M_OUT_SCALE; const sh = way === 0 ? M_IN_SHIFT : M_OUT_SHIFT;
+        const nt = to.shape[0]; const nf = from.shape[0];
+        const fromRope = way === 0 ? r.audioCross : r.videoCross;
+        const toRope = way === 0 ? r.videoCross : r.audioCross;
+        const kv = TensorCore.within(work.kv, g, [nf, 2 * AUDIO], TensorCore.BF16);
+        for (let a: i64 = 0; a < nf; a += CHUNK) {
+            const e = Math.minI64(nf, a + CHUNK); const fq = work.rows.q(e - a, fw); const fs = work.rows.s(e - a);
+            Linears.modulatedInt8RowsInto(from.rows(a, e), self.ones[1 - ts], mf[sh], mf[sc], fmap.rows(a, e), EPS,
+                undefined, fq, fs);
+            at.kv.ofRows(fq, fs).evalInto(kv.rows(a, e));
+            prepRows(kv.rows(a, e), 0, 2 * AUDIO, AUDIO, head, at.kNorm, ropeRows(fromRope, a, e));
+        }
+        for (let a: i64 = 0; a < nt; a += CHUNK) {
+            const e = Math.minI64(nt, a + CHUNK); const c = e - a;
+            const y = TensorCore.within(work.y, g, [c, tw], TensorCore.BF16);
+            const q8 = work.rows.q(c, tw);
+            const s = work.rows.s(c);
+            Linears.modulatedInt8RowsInto(to.rows(
+                a, e
+            ), self.ones[
+                ts
+            ], mt[
+                sh
+            ], mt[
+                sc
+            ], tmap.rows(
+                a, e
+            ), EPS, y,
+                q8, s);
+            const q = TensorCore.within(work.wide, g, [c, AUDIO], TensorCore.BF16);
+            at.q.ofRows(q8, s).evalInto(q);
+            prepRows(q, 0, AUDIO, AUDIO, head, at.qNorm, ropeRows(toRope, a, e));
+            const o = TensorCore.within(work.o, g, [c, AUDIO], TensorCore.BF16);
+            Attend.crossAttentionRows(q, kv, HEADS, head, o);
+            gateHeads(o, y, at.gate, head, self.one());
+            const oq = work.rows.q(c, AUDIO);
+            Linears.int8RowsInto(o, oq, s);
+            gatedAdd(to.rows(a, e), at.out.ofRows(oq, s), mt[M_CROSS_GATE], trows.slice(a, e));
+        }
+    }
+    // Each stream's MLP: a chunk's modulated rows in INT8 (in o), its middle in wide, the middle's INT8 rows in q and
+    // their scales after the chunk's in scale.
+    for (const stream of range(0, 2)) {
+        const x = stream === 0 ? xv : xa; const m = stream === 0 ? mv : ma; const map = stream === 0 ? vmap : amap;
+        const timeRows = stream === 0 ? vrows : arows;
+        const width = stream === 0 ? VIDEO : AUDIO; const n = x.shape[0];
+        const up = b.linears[2 * stream]; const down = b.linears[2 * stream + 1];
+        for (let a: i64 = 0; a < n; a += CHUNK) {
+            const e = Math.minI64(n, a + CHUNK); const c = e - a;
+            const q8 = work.first.q(c, width); const s = work.first.s(c);
+            const y = TensorCore.within(work.y, g, [c, width], TensorCore.BF16);
+            Linears.modulatedInt8RowsInto(x.rows(
+                a, e
+            ), self.ones[
+                stream
+            ], m[
+                M_MLP_SHIFT
+            ], m[
+                M_MLP_SCALE
+            ], map.rows(
+                a, e
+            ), EPS,
+                y, q8, s);
+            const mid = TensorCore.within(work.wide, g, [c, 4 * width], TensorCore.BF16);
+            self.low(r, i, V_UP, stream, up.ofRows(q8, s), y, 0, 4 * width).roundedBf16().gelu().evalInto(mid);
+            const mq = work.rows.q(c, 4 * width); const ms = work.rows.s(c);
+            Linears.int8RowsInto(mid, mq, ms);
+            gatedAdd(x.rows(a, e), self.low(r, i, V_DOWN, stream, down.ofRows(mq, ms), mid, 0, width),
+                m[M_MLP_GATE], timeRows.slice(a, e));
+        }
+    }
+}
+/** Samples a request from noise rows (noise()) over `sigmas` with Euler steps, ancestral (eta 1: each step goes to
+ * sigma_next² / sigma, then renoises to sigma_next, as ComfyUI's euler_ancestral for a flow model) when `ancestral`,
+ * the renoising drawn from `seed` + 1 on the CPU generator, as ComfyUI does on a CPU (on a GPU it draws CUDA's, so its
+ * steps after the first differ from ours in their noise only). Every row is at the step's sigma but the guides' rows
+ * (the noise's last video rows): they stay the guides' clean latent at time 0, as ComfyUI's denoise mask keeps them.
+ * `progress` is told each step before it runs (its index and the steps): false stops there. With `inPlace`, its rows
+ * are at time sigma times its mask, the model sees them mixed with their noisy latent and its denoised rows are mixed
+ * with the latent by the mask (ComfyUI's KSamplerX0Inpaint). [video rows, audio rows] F32 on the GPU, the guides' rows
+ * left out. */
+export function Ltx.sample(
+    self: Ltx, r: Request, start: Vec<Tensor>, sigmas: Vec<f64>, ancestral: bool, seed: u64,
+    progress: (step: i64, total: i64) => bool, inPlace: Vec<InPlace> = []
+): Vec<Tensor> {
+    const g = self.gpu;
+    let v = start[0].on(g); let a = start[1].on(g);
+    // The noise starts at sigma 1 (a flow model's noise scaling: sigma noise + (1 - sigma) latent, an empty latent here).
+    v = TensorLazy.lazy(
+        v
+    ).mul(
+        TensorLazy.lazy(TensorCore.fromData([1], [sigmas[0]]).on(g)).expand(v.shape)
+    ).evalIn(
+        TensorCore.F32
+    );
+    a = TensorLazy.lazy(
+        a
+    ).mul(
+        TensorLazy.lazy(TensorCore.fromData([1], [sigmas[0]]).on(g)).expand(a.shape)
+    ).evalIn(
+        TensorCore.F32
+    );
+    let m = mt19937(seed + 1u);
+    let times: Vec<Times> = [];
+    const guided = r.guides.shape[0]; const nv = v.shape[0] - guided;
+    let rows = new Array(nv).fill(0); for (const _ of range(0, guided)) { rows.push(1); }
+    const held = inPlace.length > 0 ? inPlace[0].latent.shape[0] : 0;
+    for (const i of range(0, held)) { rows[i] = 2; }
+    // Weak guides' rows: at time sigma times their mask 1 - strength, mixed as the held rows are (KSamplerX0Inpaint
+    // with LTXAV's clean latent).
+    const weak = r.weak; const kw = 1.0 - r.strength;
+    for (const i of range(0, weak)) { rows[nv + i] = 3; }
+    // A soundtrack reference: the audio rows are it, at time 0, read after its copy as the voice.
+    const voiced = r.reference.shape[0];
+    for (const i of range(0, sigmas.length - 1)) {
+        const mask = held > 0 ? inPlace[0].mask : 1.0;
+        times.push({ video: weak > 0 ? [
+            sigmas[i], 0.0, sigmas[i] * mask, sigmas[i] * kw
+        ]: [
+            sigmas[i], 0.0, sigmas[i] * mask
+        ], videoMap: rows,
+            audio: [voiced > 0 ? 0.0 : sigmas[i]], audioMap: new Array(voiced + a.shape[0]).fill(0) });
+    }
+    const passes = self.passes(times);
+    for (const i of range(0, sigmas.length - 1)) {
+        const s = sigmas[i]; const next = sigmas[i + 1];
+        if (!progress(i, sigmas.length - 1)) { break; }
+        // The weak rows' own state before the guides go in; the model reads kw x + (1 - kw) latent there.
+        let weakOwn = TensorCore.zeros([0]);
+        if (weak > 0) { weakOwn = TensorLazy.lazy(v.rows(nv, nv + weak)).evalIn(TensorCore.F32); }
+        if (guided > 0) { TensorLazy.lazy(r.guides).evalInto(v.rows(nv, nv + guided)); }
+        if (voiced > 0) { TensorLazy.lazy(r.reference).evalInto(a); }
+        const scalar = (x: f64): TensorLazy.Lazy => TensorLazy.lazy(TensorCore.fromData([1], [x]).on(g));
+        // Held rows: the model reads mask x + (1 - mask) (s noise + (1 - s) latent); the sampler keeps its own x.
+        let own = TensorCore.zeros([0]);
+        if (held > 0) {
+            const p = inPlace[0]; const shape = p.latent.shape; const k = p.mask;
+            own = TensorLazy.lazy(v.rows(0, held)).evalIn(TensorCore.F32);
+            TensorLazy.lazy(own).mul(scalar(k).expand(shape)).add(
+                TensorLazy.lazy(
+                    p.noise
+                ).mul(
+                    scalar(s).expand(shape)
+                ).add(
+                    TensorLazy.lazy(p.latent).mul(scalar(1.0 - s).expand(shape))
+                )
+                    .mul(scalar(1.0 - k).expand(shape))
+            ).evalInto(v.rows(0, held));
+        }
+        const scalar1 = (x: f64): TensorLazy.Lazy => TensorLazy.lazy(TensorCore.fromData([1], [x]).on(g));
+        if (weak > 0) {
+            const shape = [weak, LATENT];
+            TensorLazy.lazy(weakOwn).mul(scalar1(kw).expand(shape)).add(
+                TensorLazy.lazy(r.guides.rows(0, weak)).mul(scalar1(1.0 - kw).expand(shape))
+            ).evalInto(v.rows(nv, nv + weak));
+        }
+        let vel = self.velocity(r, v, voiced > 0 ? TensorCore.concat([r.reference, a], 0) : a, passes[i]);
+        if (voiced > 0) { vel = [vel[0], vel[1].rows(voiced, voiced + a.shape[0])]; }
+        if (weak > 0) {
+            // denoised = kw (x_in - s v) + (1 - kw) latent; the step's velocity (own - denoised) / s from the own state.
+            const shape = [weak, LATENT];
+            const vr = vel[0].rows(nv, nv + weak);
+            const denoised = TensorLazy.lazy(
+                v.rows(nv, nv + weak)
+            ).sub(
+                TensorLazy.lazy(vr).mul(scalar1(s).expand(shape))
+            )
+                .mul(
+                    scalar1(kw).expand(shape)
+                ).add(
+                    TensorLazy.lazy(r.guides.rows(0, weak)).mul(scalar1(1.0 - kw).expand(shape))
+                )
+                .evalIn(TensorCore.F32);
+            TensorLazy.lazy(weakOwn).sub(TensorLazy.lazy(denoised)).mul(scalar1(1.0 / s).expand(shape)).evalInto(vr);
+            TensorLazy.lazy(weakOwn).evalInto(v.rows(nv, nv + weak));
+        }
+        if (held > 0) {
+            // denoised = mask (x_in - s v) + (1 - mask) latent; the velocity the step takes is (own - denoised) / s.
+            const p = inPlace[0]; const shape = p.latent.shape; const k = p.mask;
+            const vr = vel[0].rows(0, held);
+            const denoised = TensorLazy.lazy(
+                v.rows(0, held)
+            ).sub(
+                TensorLazy.lazy(vr).mul(scalar(s).expand(shape))
+            ).mul(
+                scalar(k).expand(shape)
+            )
+                .add(TensorLazy.lazy(p.latent).mul(scalar(1.0 - k).expand(shape))).evalIn(TensorCore.F32);
+            TensorLazy.lazy(own).sub(TensorLazy.lazy(denoised)).mul(scalar(1.0 / s).expand(shape)).evalInto(vr);
+            TensorLazy.lazy(own).evalInto(v.rows(0, held));
+        }
+        if (!ancestral || next === 0.0) {
+            // Euler: x + (next - s) v (the denoised x - s v at next = 0).
+            v = TensorLazy.lazy(
+                v
+            ).add(
+                TensorLazy.lazy(vel[0]).mul(scalar(next - s).expand(v.shape))
+            ).evalIn(
+                TensorCore.F32
+            );
+            a = TensorLazy.lazy(
+                a
+            ).add(
+                TensorLazy.lazy(vel[1]).mul(scalar(next - s).expand(a.shape))
+            ).evalIn(
+                TensorCore.F32
+            );
+            continue;
+        }
+        const down = next * next / s; const alphaNext = 1.0 - next; const alphaDown = 1.0 - down;
+        const renoise = sqrt(next * next - down * down * alphaNext * alphaNext / (alphaDown * alphaDown));
+        const ratio = down / s;
+        // x' = ratio x + (1 - ratio) (x - s v) = x - (1 - ratio) s v; then (alphaNext / alphaDown) x' + renoise z.
+        const step = (x: Tensor, vx: Tensor, z: Vec<f32>): Tensor => {
+            const zt = TensorCore.fromData(x.shape, z).on(g);
+            return TensorLazy.lazy(
+                x
+            ).sub(
+                TensorLazy.lazy(vx).mul(scalar((1.0 - ratio) * s).expand(x.shape))
+            ).mul(
+                scalar(alphaNext / alphaDown).expand(x.shape)
+            )
+                .add(TensorLazy.lazy(zt).mul(scalar(renoise).expand(x.shape))).evalIn(TensorCore.F32);
+        };
+        const zv = TensorCore.fromData([LATENT, v.shape[0]], m.torchNormals(LATENT * v.shape[0])).permute([1, 0]).flat();
+        const za = TensorCore.fromData(
+            [AUDIO_CHANNELS, a.shape[0], AUDIO_BINS], m.torchNormals(a.size())
+        ).permute(
+            [1, 0, 2]
+        ).flat();
+        v = step(v, vel[0], zv); a = step(a, vel[1], za);
+    }
+    if (voiced > 0) { TensorLazy.lazy(r.reference).evalInto(a); }
+    return [v.rows(0, nv), a];
+}

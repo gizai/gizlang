@@ -1,0 +1,1703 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// GROUP BY in typed groups (db/sql/exec/exec.vok typedAggregate): integer, boolean and text keys as words, NULL keys, sums past
+// an i64, DISTINCT pairs, and the merge of every task's groups by partition give the answers of the generic groups. The
+// generic groups answer the same query with FILTER (WHERE true) on each aggregate, which typed groups do not take. A
+// NUMERIC key of one scale is typed too, and so are the sums and extremes of NUMERIC values of one scale, a sum past an
+// i64 among them. The answers stay the same when the table's segments are cold, and a top-k over a scan reads its rows
+// whole after their keys found them.
+import {RESIDENT_PLANS, GROUP_PASSES, JOIN_PASSES, TEMP_BYTES} from "../../db/core/metrics.vok";
+import * as Task from "vok/task";
+import {expect, test} from "vok/test";
+import * as Memory from "vok/memory";
+import {sort} from "vok/collections";
+import {parseI64} from "vok/text";
+import {StorageContext, Engine, storageContext, openRecoveryWithContext} from "../../db/core/engine.vok";
+import {diskOf, resourcePolicy, resourcesForPolicy, ResourcePolicy} from "../../storage/disk.vok";
+import {connection} from "../../db/sql/session.vok";
+import {Conn} from "../../db/sql/conn.vok";
+import {parse} from "@vok/model/sql/parse";
+import {executionBudget, ExecutionBudget} from "../../db/sql/exec/execenv.vok";
+import {typedGrows} from "../../db/sql/exec/groups.vok";
+import {withStored, run} from "./stored.vok";
+
+/** 30,003 rows over many morsels: every eleventh k and thirteenth t NULL, and a group (k = 100) whose sum passes an i64. */
+function setup(): Vec<string> { return [
+    "CREATE TABLE g (id INTEGER PRIMARY KEY, k INTEGER, t TEXT, v BIGINT, f DOUBLE PRECISION, d NUMERIC(20,2))",
+    "INSERT INTO g SELECT x, CASE WHEN x % 11 = 0 THEN NULL ELSE x % 7 END, CASE WHEN x % 13 = 0 THEN NULL ELSE 't' || (x % 5) END, x::bigint * 1000003 - 15000000000, x * 0.5, CASE WHEN x % 17 = 0 THEN NULL ELSE (x * 1.25 - 9000)::numeric(20,2) END FROM generate_series(1, 30000) x",
+    "INSERT INTO g VALUES (40001, 100, 'big', 9223372036854775807, 1.0, 90000000000000000.00), (40002, 100, 'big', 9223372036854775807, 2.0, 90000000000000000.00), (40003, 100, 'big', -5, NULL, -0.01)"]; }
+/** Each query with its aggregates as written; `$` stands for the FILTER clause of the generic form. */
+function queries(): Vec<string> { return [
+    "SELECT concat(k, '|', count(*)$, '|', count(v)$, '|', sum(v)$, '|', min(v)$, '|', max(v)$, '|', avg(v)$, '|', sum(f)$, '|', min(f)$, '|', max(f)$) FROM g GROUP BY k ORDER BY 1",
+    "SELECT concat(t, '|', k, '|', count(*)$, '|', sum(v)$, '|', max(t)$) FROM g GROUP BY t, k ORDER BY 1",
+    "SELECT concat(k, '|', count(d)$, '|', sum(d)$, '|', min(d)$, '|', max(d)$, '|', avg(d)$, '|', sum(d * 1.5)$, '|', max(d * 1.5)$) FROM g GROUP BY k ORDER BY 1",
+    "SELECT concat(k > 3, '|', count(*)$, '|', min(id)$) FROM g GROUP BY k > 3 ORDER BY 1",
+    "SELECT concat(t, '|', count(DISTINCT k)$, '|', sum(DISTINCT k)$) FROM g GROUP BY t ORDER BY 1",
+    "SELECT concat(t, '|', count(*)$, '|', count(DISTINCT k)$, '|', min(v)$, '|', max(DISTINCT k)$, '|', count(f)$) FROM g GROUP BY t ORDER BY 1",
+    "SELECT concat(count(*)$, '|', count(DISTINCT t)$, '|', max(id)$, '|', count(k)$) FROM g",
+    // Counts of DISTINCT k under different conditions group by (t, k) once (optimize.vok distinctBase).
+    "SELECT concat(t, '|', count(*)$, '|', count(DISTINCT CASE WHEN v > 0 THEN k END)$, '|', count(DISTINCT CASE WHEN id % 3 = 0 THEN k ELSE NULL END)$, '|', count(DISTINCT k)$, '|', sum(v)$) FROM g GROUP BY t ORDER BY 1",
+    "SELECT concat(id % 1000, '|', count(*)$, '|', sum(v)$) FROM g WHERE id > 7 AND id < 40000 GROUP BY id % 1000 ORDER BY 1",
+    "SELECT concat(k::numeric(10,2), '|', count(*)$, '|', sum(v)$) FROM g GROUP BY k::numeric(10,2) ORDER BY 1",
+    "SELECT concat(sum(k + 1)$, '|', sum(k - 3)$, '|', sum(2 + k)$, '|', sum(k)$, '|', count(k)$, '|', sum(id)$) FROM g",
+    "SELECT concat(k, '|', k - 1, '|', 2 * k + 3, '|', t, '|', count(*)$, '|', sum(v)$) FROM g GROUP BY k, k - 1, 2 * k + 3, t, k ORDER BY 1",
+    // A computed text key's groups keep their own strings, not each batch's (groups.vok ownTexts).
+    "SELECT concat(upper(t), '|', k, '|', count(*)$, '|', min(id)$) FROM g GROUP BY upper(t), k ORDER BY 1",
+    // A constant key is not hashed (groups.vok typedKeys): over every group and over the top groups only.
+    "SELECT concat(o, '|', t, '|', n) FROM (SELECT 1 AS o, t, count(*)$ AS n FROM g GROUP BY 1, t) q ORDER BY 1",
+    "SELECT concat(o, '|', r, '|', n) FROM (SELECT 'x' AS o, id % 900 AS r, count(*)$ AS n FROM g GROUP BY 1, 2 ORDER BY n DESC, 2 LIMIT 5) q ORDER BY 1"]; }
+
+/** The table of setup() loaded in a fresh engine, then BODY over it. */
+function onGroups(body: (
+    c: mut Conn, e: mut Engine, storage: mut StorageContext, policy: ResourcePolicy, budget: ExecutionBudget
+) => void): void {
+    withStored(268435456, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of setup()) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        body(c, e, storage, policy, budget);
+    });
+}
+function typedGroups(): void {
+    onGroups((
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const q of queries()) {
+            const typed = run(c, e, storage, policy, budget, q.replaceAll("$", ""));
+            if (typed.startsWith("error")) { expect(typed).toEqual(q); }
+            expect(typed).toEqual(run(c, e, storage, policy, budget, q.replaceAll("$", " FILTER (WHERE true)")));
+        }
+        // A top of many groups merges each partition's sorted run (sorting.vok mergeRuns): the rows of the whole sort, past
+        // TOP_K, from its offset.
+        const topk = "SELECT concat(r, '|', n) FROM (SELECT id % 900 AS r, count(*) AS n FROM g GROUP BY id % 900 ORDER BY n DESC, r LIMIT ";
+        const fullSort = run(c, e, storage, policy, budget, `${topk}200000) q`).split("\n");
+        let topRows = ""; for (const line of fullSort.slice(7, 407)) { topRows += `${line}\n`; }
+        expect(run(c, e, storage, policy, budget, `${topk}400 OFFSET 7) q`)).toEqual(topRows);
+    });
+}
+test("typed groups answer as generic groups", () => { typedGroups(); });
+function coldGroups(): void {
+    onGroups((
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        // Cold segments: CHECKPOINT writes the table's files and a small data budget evicts its columns. With that budget a
+        // scan may not read them back (coldFits) and the statements stream on the stored path; with a larger one the resident
+        // executor reads them back (resolveParts). Both give the answers of the resident table.
+        let warm: Vec<string> = [];
+        for (const q of queries()) { warm.push(run(c, e, storage, policy, budget, q.replaceAll("$", ""))); }
+        expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        // Past the budget the primary tree's leaves spill too (Engine.evictCold). The 30,000 rows loaded as a key run have no
+        // entry in it, so it may hold one page, which stays.
+        const t = e.table("g")!; const leaves = e.tables[t].primary.residentBytes();
+        e.evictCold(65536);
+        let cold: i64 = 0; for (const s of e.tables[t].segments) { if (s.cold.length > 0) { cold += 1; } }
+        expect(cold > 0).toBe(true); expect(e.tables[t].primary.residentBytes() <= leaves).toBe(true);
+        for (const i of range(0, warm.length)) {
+            expect(run(c, e, storage, policy, budget, queries()[i].replaceAll("$", ""))).toEqual(warm[i]);
+        }
+        // On the stored path a GROUP BY past its share of a small statement state folds in passes over its input, read once
+        // into pages by pass (stored.vok Spill): the answers of the whole budget, and no disk sort.
+        const tight: ExecutionBudget = {
+            stateRows: 4096, stateBytes: 3145728, outputRows: 1024, outputBytes: 262144, workRows: 1048576
+        };
+        const many = "SELECT concat(count(*), '|', sum(n), '|', sum(s), '|', min(m), '|', max(m), '|', sum(length(m))) FROM (SELECT id % 20000 AS r, count(*) AS n, sum(v) AS s, min(t) AS m FROM g GROUP BY id % 20000) x";
+        const whole = run(c, e, storage, policy, budget, many);
+        expect(whole.startsWith("20000|30003|")).toBe(true);
+        expect(run(c, e, storage, policy, tight, many)).toEqual(whole);
+        const plan = run(
+            c,
+            e,
+            storage,
+            policy,
+            tight,
+            "EXPLAIN ANALYZE SELECT count(*), sum(n) FROM (SELECT id % 20000 AS m, count(*) AS n FROM g GROUP BY id % 20000) s"
+        );
+        expect(plan.byteIndexOf("spill written bytes") > 0).toBe(true); expect(!plan.includes("Sort")).toBe(true);
+        // A stored scan reads its condition's columns first and skips a block where no row passes (session.vok): the rows
+        // of a narrow LIKE and of a condition no row meets are the resident scan's.
+        const narrow = [
+            "SELECT concat(id, '|', k, '|', t, '|', v, '|', f) FROM g WHERE t LIKE '%3' AND id % 1000 = 8 ORDER BY 1",
+            "SELECT count(*) FROM g WHERE t = 'none'"
+        ];
+        let stored: Vec<string> = [];
+        for (const q of narrow) { stored.push(run(c, e, storage, policy, budget, q)); }
+        expect(stored[1]).toBe("0\n"); expect(stored[0].split("\n").length > 10).toBe(true);
+        e.cold[0].budget = 67108864; e.cold[0].meter.budget.store(67108864);
+        // A join with no equality to a few rows, NOT IN and a scalar subquery run on the resident executor (stored.vok
+        // residentBytes): their scans run in one shared pipeline, not as stored nodes (TPC-H Q7, Q16 and Q22).
+        run(c, e, storage, policy, budget, "CREATE TABLE gn (a INTEGER PRIMARY KEY)");
+        run(c, e, storage, policy, budget, "INSERT INTO gn VALUES (1), (2), (3)");
+        const resident = [
+            "SELECT count(*) FROM g, gn WHERE g.k = gn.a OR g.k > gn.a + 3",
+            "SELECT count(*) FROM g WHERE k NOT IN (SELECT a FROM gn)",
+            "SELECT count(*) FROM g WHERE v > (SELECT avg(v) FROM g WHERE k = 2)"
+        ];
+        const same = [
+            "SELECT sum(CASE WHEN k = 1 OR k > 4 THEN 1 ELSE 0 END + CASE WHEN k = 2 OR k > 5 THEN 1 ELSE 0 END + CASE WHEN k = 3 OR k > 6 THEN 1 ELSE 0 END) FROM g",
+            "SELECT count(*) FROM g WHERE k <> 1 AND k <> 2 AND k <> 3",
+            "SELECT count(*) FROM g WHERE v > (SELECT avg(v) FROM g WHERE k = 2 AND id > 0)"
+        ];
+        for (const i of range(0, resident.length)) {
+            expect(
+                run(c, e, storage, policy, budget, resident[i])
+            ).toEqual(run(c, e, storage, policy, budget, same[i]));
+            const shared = run(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${resident[i]}`);
+            expect(`${i} ${shared.includes("shared pipeline")}`).toEqual(`${i} true`);
+        }
+        for (const i of range(0, narrow.length)) {
+            expect(run(c, e, storage, policy, budget, narrow[i])).toEqual(stored[i]);
+        }
+        // A scan of more cold bytes than its window (half the cells' budget) reads them a window of parts at a time on the
+        // resident executor (scan.vok windowsOf): two segments of 20,000 rows, 320 KB each of the two columns read, evicted,
+        // under a 1 MB budget.
+        // Their checkpoints run under the 1 MB budget: the join of the two runs makes pieces that a window holds (joinPieceRows).
+        e.cold[0].budget = 1048576; e.cold[0].meter.budget.store(1048576);
+        run(c, e, storage, policy, budget, "CREATE TABLE gw (a INTEGER PRIMARY KEY, b INTEGER)");
+        for (const odd of [0, 1]) {
+            run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                `INSERT INTO gw SELECT 2 * i + ${odd}, i % 7 FROM generate_series(1, 20000) i`
+            );
+            run(c, e, storage, policy, budget, "CHECKPOINT");
+        }
+        const windowed = "SELECT b, count(*), sum(a) FROM gw GROUP BY b ORDER BY b";
+        const answer = run(c, e, storage, policy, budget, windowed);
+        e.evictCold(65536);
+        e.cold[0].budget = 1048576; e.cold[0].meter.budget.store(1048576);
+        const w = e.table("gw")!;
+        let segments: i64 = 0;
+        for (const s of e.tables[w].segments) {
+            if (s.cold.length > 0 && s.cold[0].cached(1) === undefined) { segments += 1; }
+        }
+        // The two loads' runs meet, key by key: a checkpoint joins them into two runs with keys apart, each within a window (joinPieceRows).
+        expect(segments > 0).toBe(true);
+        expect(run(c, e, storage, policy, budget, windowed)).toEqual(answer);
+        expect(
+            run(c, e, storage, policy, budget, `EXPLAIN ANALYZE ${windowed}`).includes("shared pipeline")
+        ).toBe(true);
+        e.cold[0].budget = 67108864; e.cold[0].meter.budget.store(67108864);
+        // A streamed read (a pinned session's) of few estimated rows is collected whole by storedData, which plans again
+        // past a hash's state; one of more rows than a quarter of its output streams through a retained read (stored.vok
+        // boundedOutput).
+        let few = c.statementStoredRead(
+            e, parse("SELECT k, count(*) FROM g GROUP BY k")![0], [], storage, policy, tight
+        )!;
+        expect(few.read).toBeUndefined(); expect(few.rows.rows.length > 0).toBe(true); few.close(storage)!;
+        let streamed = c.statementStoredRead(
+            e, parse("SELECT id FROM g")![0], [], storage, policy, tight
+        )!;
+        expect(streamed.read).toBeDefined();
+        const reader = streamed.read!;
+        let owner = Memory.load(reader);
+        owner.close(e, storage)!;
+        Memory.store(reader, owner);
+        streamed.close(storage)!;
+        for (const i of range(0, warm.length)) {
+            expect(run(c, e, storage, policy, budget, queries()[i].replaceAll("$", ""))).toEqual(warm[i]);
+        }
+        // A top-k over a scan (exec.vok lateTop) finds its rows by the key's column, then reads those rows whole from the cold
+        // segments: the rows a top-k past LATE_ROWS gives, in the same order. The parts' blocks are read together, and under a
+        // cells' budget of 64 KiB a part at a time (sorting.vok lateRows).
+        for (const cells of [67108864, 65536]) {
+            e.cold[0].budget = 65536;
+            e.cold[0].meter.budget.store(65536);
+            e.evictCold();
+            e.cold[0].budget = cells;
+            e.cold[0].meter.budget.store(cells);
+            for (
+                const q of [
+                    "SELECT * FROM g WHERE k = 3 ORDER BY v DESC LIMIT ",
+                    "SELECT id * 2, t, k, f, v FROM g WHERE id > 5 ORDER BY v LIMIT ",
+                    "SELECT concat(id, '|', t, '|', k, '|', f, '|', v) FROM g WHERE id % 1000 = 7 ORDER BY v, id LIMIT "
+                ]
+            ) {
+                const late = run(c, e, storage, policy, budget, `${q}7`);
+                const full = run(c, e, storage, policy, budget, `${q}2000`);
+                expect(late.split("\n").length).toBe(8); expect(full.startsWith(late)).toBe(true);
+            }
+        }
+        e.cold[0].budget = 67108864; e.cold[0].meter.budget.store(67108864);
+    });
+}
+test("cold segments answer as resident", () => { coldGroups(); });
+function groupKernels(): void {
+    onGroups((
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        // GROUP BY ... ORDER BY count(*) LIMIT finishes only each partition's first groups by the count (exec.vok
+        // aggregateTop): group s of floor(sqrt(id)) holds 2s + 1 ids, and the ties of the second query stay in place.
+        for (const q of ["SELECT concat(floor(sqrt(id))::integer, '|', count(*), '|', avg(v), '|', sum(f)) FROM g WHERE id <= 30000 GROUP BY floor(sqrt(id))::integer ORDER BY count(*) DESC LIMIT ",
+            "SELECT concat(k, '|', id % 3, '|', count(*), '|', min(t)) FROM g GROUP BY k, id % 3 ORDER BY count(*), 1 LIMIT "]) {
+                const top = run(c, e, storage, policy, budget, `${q}5`);
+                const full = run(c, e, storage, policy, budget, `${q}2000`);
+                expect(top.split("\n").length).toBe(6); expect(full.startsWith(top)).toBe(true);
+            }
+        // A state of 768 KiB holds a few thousand groups: the typed groups of 30,003 read their input again in passes, each
+        // folding the rows whose keys hash to it (exec.vok typedAggregate), and give the answers of one pass, text keys too.
+        const small: ExecutionBudget = {
+            stateRows: 4096, stateBytes: 786432, outputRows: 1024, outputBytes: 262144, workRows: 1048576
+        };
+        expect(
+            run(c, e, storage, policy, small, "SELECT count(*) FROM (SELECT id, count(*) FROM g GROUP BY id) s")
+        ).toBe("30003\n");
+        // Their estimate passes half the state, so the plan folds them in passes from the start (stored.vok hashPasses):
+        // nothing sorts on disk.
+        const passed = run(
+            c,
+            e,
+            storage,
+            policy,
+            small,
+            "EXPLAIN ANALYZE SELECT count(*) FROM (SELECT id, count(*) FROM g GROUP BY id) s"
+        );
+        expect(passed.byteIndexOf("spill written bytes") > 0).toBe(true); expect(!passed.includes("Sort")).toBe(true);
+        // A join whose build side passes the state joins by hash in passes too, both sides in pages by pass (stored.vok
+        // Spill): the answers of the whole budget, LEFT rows without a match included, and no disk sort.
+        for (const q of ["SELECT concat(count(*), '|', sum(a.v), '|', sum(b.id)) FROM g a JOIN g b ON a.id = b.id % 20000",
+            "SELECT concat(count(*), '|', count(b.id)) FROM g a LEFT JOIN g b ON a.id + 25000 = b.id"]) {
+                const joined = run(c, e, storage, policy, small, q);
+                expect(!joined.startsWith("error")).toBe(true);
+                expect(joined).toEqual(run(c, e, storage, policy, budget, q));
+                const shown = run(c, e, storage, policy, small, `EXPLAIN ANALYZE ${q}`);
+                for (
+                    const part of shown.split("spill written bytes ").slice(
+                        1, shown.split("spill written bytes ").length
+                    )
+                ) {
+                    expect(part.startsWith("0")).toBe(true);
+                }
+            }
+        for (const q of ["SELECT concat(id % 20000, '|', count(*), '|', sum(v), '|', min(t)) FROM g GROUP BY id % 20000 ORDER BY count(*) DESC, 1 LIMIT 3",
+            "SELECT concat(t || id, '|', k, '|', count(*)) FROM g GROUP BY t || id, k ORDER BY 1 LIMIT 3",
+            "SELECT concat(sum(c), '|', max(m)) FROM (SELECT t || (id % 9000), count(*) c, max(v) m FROM g GROUP BY 1) s"]) {
+                const passes = run(c, e, storage, policy, small, q);
+                expect(!passes.startsWith("error")).toBe(true);
+                expect(passes).toEqual(run(c, e, storage, policy, budget, q));
+            }
+        // Any KEEP groups answer a LIMIT with no ORDER BY (exec.vok aggregateAny), each with its own aggregates, in passes too.
+        const grouped = "SELECT concat(t, '|', id % 500, '|', count(*), '|', sum(v)) FROM g GROUP BY t, id % 500";
+        const every = run(c, e, storage, policy, budget, grouped);
+        for (const b of [budget, small]) {
+            const some = run(c, e, storage, policy, b, `${grouped} LIMIT 4 OFFSET 2`);
+            const rows = some.split("\n");
+            expect(rows.length).toBe(5);
+            for (const row of rows.slice(0, 4)) { expect(every.includes(`${row}\n`)).toBe(true); }
+        }
+        // A join whose build keys are sparse (a map, not a dense array) tests each probe key against its Bloom filter first
+        // (exec.vok mayHold): 1429 of the 30,003 rows meet a key.
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT count(*) FROM g JOIN (SELECT x * 3 AS y FROM generate_series(1, 30000, 7) x) s ON g.id = s.y"
+        )).toBe("1429\n");
+        // A join on a column of the scan tests that column of every row first, then the scan's filter, then reads the rows
+        // left (exec.vok joinFirst); a key of an expression probes as before. Sparse (a map) and dense builds give the same rows.
+        for (
+            const series of [
+                "SELECT x * 3 AS y FROM generate_series(1, 30000, 7) x",
+                "SELECT x AS y FROM generate_series(1, 30000, 3) x"
+            ]
+        ) {
+            const q = `SELECT concat(count(*), '|', sum(g.v), '|', min(g.t), '|', max(g.f)) FROM g JOIN (${series}) s ON `;
+            const first = run(c, e, storage, policy, budget, `${q}g.id = s.y WHERE g.k = 3`);
+            expect(!first.startsWith("error")).toBe(true);
+            expect(first).toEqual(run(c, e, storage, policy, budget, `${q}g.id + 1 = s.y + 1 WHERE g.k = 3`));
+            expect(run(c, e, storage, policy, budget, `${q}g.id = s.y`)).toEqual(
+                run(c, e, storage, policy, budget, `${q}g.id + 1 = s.y + 1`)
+            );
+        }
+        // sum(x + k) with no GROUP BY sums x's column plus k (exec.vok offsetSum); a value whose x + k passes an i64 fails as
+        // x + k does.
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(sum(v + 1), '|', sum(v - 3), '|', sum(2 + v), '|', count(v + 1)) FROM g WHERE id <= 30000"
+        )).toBe("16350075000|16349955000|16350105000|30000\n");
+        expect(
+            run(c, e, storage, policy, budget, "SELECT sum(v + 1) FROM g WHERE id > 40000").startsWith("error ")
+        ).toBe(true);
+    });
+}
+test("group kernels answer as one pass", () => { groupKernels(); });
+/** At a small state, groups of every aggregate kind fold in passes, over a scan and over a join's rows. */
+function anyAggregatePasses(): void {
+    onGroups((
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        // At 8 MiB of state the groups below take 10 to 30 MB: 8 or 16 passes, past what runs whole on one executor.
+        const small: ExecutionBudget = {
+            stateRows: 65536, stateBytes: 8388608, outputRows: 1024, outputBytes: 262144, workRows: 1048576
+        };
+        // Groups of any aggregate fold in passes (groups.vok HashGrouped): DISTINCT and ordered aggregates keep their values
+        // in each pass's groups. The input, a scan or a join's rows, is read once into temporary pages by pass (stored.vok
+        // Spill), and each pass reads its own: the answers of the whole budget.
+        for (const q of ["SELECT concat(sum(n), '|', sum(d), '|', max(s)) FROM (SELECT id % 9000 AS r, count(*) AS n, count(DISTINCT k) AS d, string_agg(t, ',' ORDER BY id) AS s FROM g GROUP BY 1) q",
+            // sum(1) keeps the DISTINCT in the groups: a count beside it folds from groups by b.t (optimize.vok distinctFirst).
+            "SELECT concat(sum(n), '|', sum(d)) FROM (SELECT a.id, sum(1) AS n, count(DISTINCT b.t) AS d FROM g a JOIN g b ON a.id = b.id GROUP BY 1) q"]) {
+                const passes = e.metrics.value(GROUP_PASSES); const temp = e.metrics.value(TEMP_BYTES);
+                const folded = run(c, e, storage, policy, small, q);
+                expect(!folded.startsWith("error")).toBe(true);
+                expect(e.metrics.value(GROUP_PASSES) > passes).toBe(true);
+                expect(e.metrics.value(TEMP_BYTES) > temp).toBe(true);
+                expect(folded).toEqual(run(c, e, storage, policy, budget, q));
+            }
+    });
+}
+test("any aggregate folds in passes", () => { anyAggregatePasses(); });
+/** At a small state, joins of every kind join by hash in passes. */
+function joinPasses(): void {
+    onGroups((
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        // At 4 MiB a FULL JOIN is the LEFT join and the build rows no row matched (exec.vok fullJoinUnion), both joined
+        // by hash in passes.
+        const tiny: ExecutionBudget = {
+            stateRows: 1048576, stateBytes: 4194304, outputRows: 1024, outputBytes: 262144, workRows: 1048576
+        };
+        const joins = e.metrics.value(JOIN_PASSES);
+        for (const q of ["SELECT concat(count(*), '|', count(a.id), '|', count(b.id), '|', sum(b.id)) FROM g a FULL JOIN g b ON a.id + 20000 = b.id",
+            "SELECT concat(count(*), '|', count(a.k), '|', count(b.t)) FROM g a FULL JOIN g b ON a.id = b.id % 20000 AND a.k <> 3"]) {
+                const joined = run(c, e, storage, policy, tiny, q);
+                expect(!joined.startsWith("error")).toBe(true);
+                expect(joined).toEqual(run(c, e, storage, policy, budget, q));
+            }
+        expect(e.metrics.value(JOIN_PASSES) > joins).toBe(true);
+    });
+}
+test("joins of every kind join in passes", () => { joinPasses(); });
+/** Set operations are groups of whole rows (groups.vok setGroups): NULLs equal, the ALL forms by each row's copies, and
+ * at a small state with the answers of the whole budget. */
+function setPasses(kinds: Vec<string>, rows: i64): void {
+    onGroups((
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        const l = "SELECT x FROM (VALUES (1), (1), (1), (2), (NULL), (NULL)) a(x)";
+        const r = "SELECT x FROM (VALUES (1), (1), (NULL), (3)) b(x)";
+        // The rows that are not NULL, then all of them.
+        for (
+            const k of [
+                ["UNION", "1,2,3|4"],
+                ["INTERSECT", "1|2"],
+                ["EXCEPT", "2|1"],
+                ["INTERSECT ALL", "1,1|3"],
+                ["EXCEPT ALL", "1,2|3"]
+            ]
+        ) {
+            expect(run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                `SELECT concat(string_agg(x::text, ',' ORDER BY x), '|', count(*)) FROM (${l} ${k[0]} ${r}) q`
+            )).toEqual(`${k[1]}\n`);
+        }
+        const small: ExecutionBudget = {
+            stateRows: 1048576, stateBytes: 4194304, outputRows: 1024, outputBytes: 262144, workRows: 1048576
+        };
+        for (const k of kinds) {
+            const q = `SELECT concat(count(*), '|', sum(i), '|', count(t)) FROM (SELECT id % 2000 AS i, t FROM g WHERE id <= ${rows} ${k} SELECT id % 1500, t FROM g WHERE id <= ${rows} AND id % 3 = 0) q`;
+            const folded = run(c, e, storage, policy, small, q);
+            expect(!folded.startsWith("error")).toBe(true);
+            expect(folded).toEqual(run(c, e, storage, policy, budget, q));
+        }
+    });
+}
+test("set operations are groups", () => {
+    setPasses(["UNION", "INTERSECT", "EXCEPT"], 30003);
+});
+test("all set operations number their copies", () => {
+    setPasses(["INTERSECT ALL", "EXCEPT ALL"], 1500);
+});
+function textKeysAndTops(): void {
+    onGroups((
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        // A text column whose dictionary outnumbers a batch's rows compares each row with a constant (vm.vok textEquals,
+        // pred.vok compareBits).
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE w (id INTEGER PRIMARY KEY, s TEXT)")).toBe("");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "INSERT INTO w SELECT x, CASE WHEN x % 1000 = 0 THEN NULL ELSE 's' || x END FROM generate_series(1, 40000) x"
+        )).toBe("");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(count(*) FILTER (WHERE s = 's777'), '|', count(*) FILTER (WHERE s <> 's777'), '|', count(*) FILTER (WHERE s = ''), '|', count(*) FILTER (WHERE s <> '')) FROM w"
+        )).toBe("1|39959|0|39960\n");
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) FROM w WHERE s <> 's777'")).toBe("39959\n");
+        expect(run(c, e, storage, policy, budget, "SELECT id FROM w WHERE s = 's31234'")).toBe("31234\n");
+        // A text first key of a top is tested in place against the heap's root (sorting.vok topBatches), in byte order:
+        // 's10001' before 's1001', NULLs where they are asked for.
+        expect(run(c, e, storage, policy, budget, "SELECT s FROM w WHERE s <> '' ORDER BY s LIMIT 5")).toBe(
+            "s1\ns10\ns100\ns10001\ns10002\n"
+        );
+        expect(run(c, e, storage, policy, budget, "SELECT s FROM w ORDER BY s DESC NULLS LAST LIMIT 3")).toBe(
+            "s9999\ns9998\ns9997\n"
+        );
+        expect(
+            run(c, e, storage, policy, budget, "SELECT s FROM w ORDER BY s NULLS FIRST LIMIT 2 OFFSET 40")
+        ).toBe(
+            "s1\ns10\n"
+        );
+        // length and octet_length of a text column count each row's string (vm.vok lengthKernel): a dictionary about a row
+        // (w.s), and one smaller than the batch with characters of several bytes.
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(sum(length(s)), '|', sum(octet_length(s)), '|', count(length(s))) FROM w"
+        )).toBe("228663|228663|39960\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(length(t), '|', octet_length(t), '|', char_length(t)) FROM (VALUES (1, 'h\u00e9llo'), (2, '\ud55c\uae00'), (3, NULL), (4, '')) v(i, t) ORDER BY i"
+        )).toBe("5|6|5\n2|6|2\n||\n0|0|0\n");
+        // A task's table of more groups than TYPED_LOCAL_GROUPS whose groups hold one row each goes to its partitions and
+        // starts again (exec.vok typedPass): text keys by their strings, integer keys, and a top-k over them.
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(count(*), '|', sum(n), '|', min(s), '|', max(s)) FROM (SELECT s, count(*) AS n FROM w GROUP BY s) x"
+        )).toBe("39961|40000|s1|s9999\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(s, '|', count(*)) FROM w WHERE id IN (5, 6, 1000, 2000) GROUP BY s ORDER BY s"
+        )).toBe("s5|1\ns6|1\n|2\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(count(*), '|', sum(n)) FROM (SELECT id, count(*) AS n FROM w GROUP BY id) x"
+        )).toBe("40000|40000\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(id % 20000, '|', count(*)) FROM w GROUP BY id % 20000 ORDER BY count(*) DESC, id % 20000 LIMIT 3"
+        )).toBe("0|2\n1|2\n2|2\n");
+        // Hash joins under an aggregate run on the resident executor (session.vok residentBytes): an inner join grouped, a LEFT
+        // join and a semi join.
+        let joined: Vec<i64> = new Array(8).fill(0); let summed: Vec<i64> = new Array(8).fill(0);
+        for (const x of range(1, 20001)) {
+            let k: i64 = 7;
+            if (x % 11 !== 0) { k = x % 7; }
+            joined[k] += 1;
+            summed[k] += x;
+        }
+        let want = "";
+        for (const k of range(0, 8)) { if (k < 7) { want += `${k}`; } want += `|${joined[k]}|${summed[k]}\n`; }
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(g.k, '|', count(*), '|', sum(w.id)) FROM g JOIN w ON w.id = g.id WHERE g.id <= 20000 GROUP BY g.k ORDER BY g.k"
+        )).toEqual(want);
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(count(*), '|', count(w.s)) FROM g LEFT JOIN w ON w.id = g.id + 39990"
+        )).toBe("30003|9\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT count(*) FROM g WHERE g.id IN (SELECT id FROM w WHERE s LIKE 's1%')"
+        )).toBe("11100\n");
+        // The Top-N dynamic filter (exec.vok zoneCut): the scan reads only the blocks of the best key values first, and reads
+        // more when they hold too few rows (a selective filter); every answer is the whole sort's.
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "CREATE TABLE tn (id INTEGER PRIMARY KEY, t BIGINT, d TIMESTAMP, s TEXT); INSERT INTO tn SELECT x, (x * 7919) % 50000, timestamp '2013-07-01 00:00:00' + x * interval '1 second', 's' || (x % 13) FROM generate_series(1, 60000) x"
+        )).toBe("");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(id, '|', d) FROM tn WHERE id IN (1, 60000) ORDER BY id"
+        )).toBe("1|2013-07-01 00:00:01\n60000|2013-07-01 16:40:00\n");
+        expect(
+            run(c, e, storage, policy, budget, "SELECT concat(min(d), '|', max(d)) FROM tn")
+        ).toBe("2013-07-01 00:00:01|2013-07-01 16:40:00\n");
+        expect(run(c, e, storage, policy, budget, "SELECT id FROM tn ORDER BY d LIMIT 5")).toBe("1\n2\n3\n4\n5\n");
+        expect(
+            run(c, e, storage, policy, budget, "SELECT id FROM tn ORDER BY d DESC LIMIT 3")
+        ).toBe("60000\n59999\n59998\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(id, '|', s) FROM tn WHERE s = 's7' AND id > 51000 ORDER BY d LIMIT 3 OFFSET 1"
+        )).toBe("51019|s7\n51032|s7\n51045|s7\n");
+        // A text key under a top-k compares its dictionary's strings with the bound (sorting.vok notAfter), NULLs placed as ordered.
+        expect(
+            run(c, e, storage, policy, budget, "SELECT concat(s, '|', id) FROM tn ORDER BY s, id LIMIT 3")
+        ).toBe("s0|13\ns0|26\ns0|39\n");
+        expect(
+            run(c, e, storage, policy, budget, "SELECT concat(s, '|', id) FROM tn ORDER BY s DESC, id LIMIT 2")
+        ).toBe("s9|9\ns9|22\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(s, '|', id) FROM tn ORDER BY nullif(s, 's0'), id LIMIT 2"
+        )).toBe("s1|1\ns1|14\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(s, '|', id) FROM tn ORDER BY nullif(s, 's0') DESC, id LIMIT 2"
+        )).toBe("s0|13\ns0|26\n");
+        let pairs: Vec<Vec<i64>> = []; for (const x of range(1, 60001)) { pairs.push([(x * 7919) % 50000, x]); }
+        pairs.sort((a, b) => { return a[0] < b[0] || (a[0] === b[0] && a[1] > b[1]); });
+        let least = ""; for (const k of range(0, 4)) { least += `${pairs[k][0]}|${pairs[k][1]}\n`; }
+        expect(
+            run(c, e, storage, policy, budget, "SELECT concat(t, '|', id) FROM tn ORDER BY t, id DESC LIMIT 4")
+        ).toEqual(least);
+        let threes: Vec<Vec<i64>> = []; for (const p of pairs) { if (p[1] % 13 === 3) { threes.push(p); } }
+        threes.sort((a, b) => { return a[0] > b[0] || (a[0] === b[0] && a[1] < b[1]); });
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(t, '|', id) FROM tn WHERE s = 's3' ORDER BY t DESC, id LIMIT 2"
+        )).toEqual(`${threes[0][0]}|${threes[0][1]}\n${threes[1][0]}|${threes[1][1]}\n`);
+        // A key that is another key times or plus constants is computed from it once a group (exec.vok typedKeys), every group's,
+        // so one that passes an integer fails as a row of it does, under a top-k too.
+        for (const tail of [" ORDER BY 1", " ORDER BY count(*) DESC LIMIT 1"]) {
+            expect(run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                `SELECT k, k * 4611686018427387904, count(*) FROM g GROUP BY k, k * 4611686018427387904${tail}`
+            ).startsWith(
+                "error "
+            )).toBe(true);
+        }
+        // Sums of k + c share one sum and count of k (exec.vok offsetSums); one whose k + c passes an integer fails as written.
+        expect(run(
+            c, e, storage, policy, budget, "SELECT concat(sum(k + 2147483600), '|', sum(k)) FROM g"
+        ).startsWith(
+            "error "
+        )).toBe(true);
+        // A sum past an i64 is the exact NUMERIC, as in PostgreSQL (func.vok sum), with no GROUP BY and in typed groups.
+        expect(
+            run(c, e, storage, policy, budget, "SELECT sum(v) FROM g WHERE k = 100")
+        ).toBe("18446744073709551609\n");
+        expect(
+            run(c, e, storage, policy, budget, "SELECT concat(k, '|', sum(v)) FROM g WHERE k = 100 GROUP BY k")
+        ).toBe("100|18446744073709551609\n");
+        // count(*) of a whole table counts its versions (exec.vok countedRows): after a DELETE, and with this transaction's
+        // own row, which the count reads through the scan.
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) FROM g")).toBe("30003\n");
+        expect(run(c, e, storage, policy, budget, "DELETE FROM g WHERE id <= 3")).toBe("");
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) FROM g")).toBe("30000\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "BEGIN; INSERT INTO g VALUES (50001, 1, 'x', 1, 1.0); SELECT count(*) FROM g; ROLLBACK"
+        )).toBe("30001\n");
+        // date_trunc of a TIMESTAMP column by units of fixed width (vm.vok truncKernel) and by month (the scalar).
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "CREATE TABLE ts (id INTEGER PRIMARY KEY, t TIMESTAMP); INSERT INTO ts SELECT x, timestamp '2013-07-14 10:00:00' + x * interval '17 second' FROM generate_series(1, 1000) x"
+        )).toBe("");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(date_trunc('minute', t), '|', date_trunc('hour', t), '|', date_trunc('day', t), '|', date_trunc('month', t)) FROM ts WHERE id IN (1, 4, 1000) ORDER BY id"
+        )).toBe(
+            "2013-07-14 10:00:00|2013-07-14 10:00:00|2013-07-14 00:00:00|2013-07-01 00:00:00\n2013-07-14 10:01:00|2013-07-14 10:00:00|2013-07-14 00:00:00|2013-07-01 00:00:00\n2013-07-14 14:43:00|2013-07-14 14:00:00|2013-07-14 00:00:00|2013-07-01 00:00:00\n"
+        );
+    });
+}
+test("text keys and tops answer as written", () => { textKeysAndTops(); });
+/** A task's table grows when its groups will reduce the task's rows (groups.vok typedGrows): keys in random order over
+ * about 83,000 values fill 16,384 groups in 18,000 rows, and 5M rows make about 83,000 groups (4.7 MB). Keys in order,
+ * few rows for the task, groups past the task's share, or groups past the cache that take few rows each go to the partitions. */
+test("typed tables grow when they reduce", () => {
+    expect(typedGrows(16384, 18000, 5000000, 57, 67108864, 4194304)).toBe(true);
+    expect(typedGrows(16384, 40000, 20000, 57, 1, 4194304)).toBe(true);
+    expect(!typedGrows(16384, 16384, 5000000, 57, 67108864, 4194304)).toBe(true);
+    expect(!typedGrows(16384, 18000, 30000, 57, 67108864, 4194304)).toBe(true);
+    expect(!typedGrows(16384, 18000, 5000000, 57, 1048576, 4194304)).toBe(true);
+    // 2M keys: 1.8M groups a task of 5M rows, 105 MB, past the cache for 2.7 rows a group.
+    expect(!typedGrows(16384, 16451, 5000000, 57, 1073741824, 4194304)).toBe(true);
+});
+/** Keys that a task's table does not reduce (90,000 values over 100,000 rows, in no order) go to the partitions as rows
+ * (exec.vok typedPass, TypedGroups.spread), with a text key, NUMERIC sums and extremes: every row in one group, and the
+ * groups' totals the table's. */
+function spreadRows(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "CREATE TABLE h (id INTEGER PRIMARY KEY, v BIGINT, d NUMERIC(12,2)); INSERT INTO h SELECT x, x % 1000 - 300, (x % 777) * 0.25 FROM generate_series(1, 100000) x"
+        )).toBe("");
+        // One task reads every row, so its table fills whatever the host's cores.
+        const before = run(c, e, storage, policy, budget, "SELECT spread_rows FROM pg_stat_vokdb");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(count(*), '|', sum(n), '|', sum(s), '|', sum(sd), '|', max(m)) FROM (SELECT (id::bigint * 7919) % 90000 AS k, 't' || (id % 2) AS t, count(*) AS n, sum(v) AS s, sum(d) AS sd, max(d) AS m FROM h GROUP BY 1, 2) x"
+        )).toEqual(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(count(DISTINCT (id::bigint * 7919) % 90000 * 2 + id % 2), '|', count(*), '|', sum(v), '|', sum(d), '|', max(d)) FROM h"
+        ));
+        expect(run(c, e, storage, policy, budget, "SELECT spread_rows FROM pg_stat_vokdb")).not.toBe(before);
+    });
+}
+test("spread rows answer as tables", () => { spreadRows(); });
+/** Groups made in key order (groups.vok TypedGroups.ordered, orderedJoin): 300,000 rows in key order, three to a key, over
+ * morsels and tasks, so some keys cross two morsels and two tasks, answer as the generic groups do. Rows in no order, and rows
+ * ascending in each stretch but not from one to the next, partition as before. */
+function orderedRuns(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE s (id BIGINT, k BIGINT, v BIGINT, d NUMERIC(12,2))", "CREATE TABLE u (id BIGINT, k BIGINT, v BIGINT, d NUMERIC(12,2))", "CREATE TABLE w (id BIGINT, k BIGINT, v BIGINT, d NUMERIC(12,2))",
+            "INSERT INTO s SELECT x, (x - 1) / 3, x % 100, (x % 977) * 0.25 FROM generate_series(1::bigint, 300000::bigint) x",
+            "INSERT INTO u SELECT x, (x * 7919) % 100003, x % 100, (x % 977) * 0.25 FROM generate_series(1::bigint, 300000::bigint) x",
+            "INSERT INTO w SELECT x, (x % 50000) / 3 + (x / 50000) % 2 * 100000, x % 100, (x % 977) * 0.25 FROM generate_series(1::bigint, 300000::bigint) x",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const q = "SELECT concat(count(*), '|', sum(k * n), '|', sum(k * s), '|', sum(sd), '|', max(m), '|', sum(n)) FROM (SELECT k, count(*)$ AS n, sum(v)$ AS s, sum(d)$ AS sd, max(v)$ AS m FROM @ GROUP BY k) x";
+        for (const t of ["s", "u", "w"]) {
+            const before = run(c, e, storage, policy, budget, "SELECT ordered_groups FROM pg_stat_vokdb");
+            const typed = run(c, e, storage, policy, budget, q.replaceAll("$", "").replaceAll("@", t));
+            const made = run(c, e, storage, policy, budget, "SELECT ordered_groups FROM pg_stat_vokdb") !== before;
+            expect(typed).toEqual(
+                run(c, e, storage, policy, budget, q.replaceAll("$", " FILTER (WHERE true)").replaceAll("@", t))
+            );
+            expect(made).toBe((t === "s"));
+        }
+    });
+}
+test("ordered groups answer as generic groups", () => { orderedRuns(); });
+/** A GROUP BY of text columns over a scan folds in one compiled loop once its unit is loaded (compiled.vok groupKernel,
+ * TypedGroups.foldSlots): TPC-H Q1's shape, NULL keys and NUMERIC arithmetic, with the generic groups' answers. */
+function kernelGroups(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE q (id INTEGER PRIMARY KEY, f TEXT, s TEXT, qty NUMERIC(12,2), price NUMERIC(12,2), disc NUMERIC(12,2))",
+            "INSERT INTO q SELECT x, CASE WHEN x % 13 = 0 THEN NULL ELSE substr('ANR', x % 3 + 1, 1) END, substr('FO', x % 2 + 1, 1), (x % 50 + 1)::numeric(12,2), (x % 9000 + 900.25)::numeric(12,2), (x % 11)::numeric(12,2) / 100 FROM generate_series(1, 60000) x",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const q = "SELECT concat(f, '|', s, '|', sum(qty)$, '|', sum(price * (1 - disc))$, '|', avg(qty)$, '|', count(*)$, '|', min(price)$, '|', max(id)$, '|', count(f)$) FROM q WHERE qty < 45 GROUP BY f, s ORDER BY 1";
+        const generic = run(c, e, storage, policy, budget, q.replaceAll("$", " FILTER (WHERE true)"));
+        expect(generic.split("\n").length).toBe(9);
+        const before = run(c, e, storage, policy, budget, "SELECT group_kernel_runs FROM pg_stat_vokdb");
+        // The unit compiles in the background: the statement runs on typed groups until it is loaded (at most 120 s).
+        let waited: i64 = 0;
+        while (true) {
+            expect(run(c, e, storage, policy, budget, q.replaceAll("$", ""))).toEqual(generic);
+            if (
+                run(c, e, storage, policy, budget, "SELECT group_kernel_runs FROM pg_stat_vokdb") !== before
+                    || waited >= 1200
+            ) {
+                break;
+            }
+            Task.sleep(100); waited += 1;
+        }
+        expect(run(c, e, storage, policy, budget, "SELECT group_kernel_runs FROM pg_stat_vokdb")).not.toBe(before);
+    });
+}
+test("kernel groups answer as generic groups", () => { kernelGroups(); });
+/** A GROUP BY of an integer column stored in 8 bits folds in the group kernel too, a group a slot of its value: ClickBench's
+ * GROUP BY AdvEngineID, with NULL keys and a filter on the key. */
+function smallKernelGroups(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE h (id INTEGER PRIMARY KEY, a INTEGER, w INTEGER)",
+            "INSERT INTO h SELECT x, CASE WHEN x % 13 = 0 THEN NULL ELSE x % 7 - 3 END, x % 1000 FROM generate_series(1, 60000) x",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const q = "SELECT concat(a, '|', count(*)$, '|', sum(w)$) FROM h WHERE a <> 0 OR a IS NULL GROUP BY a ORDER BY 1";
+        const generic = run(c, e, storage, policy, budget, q.replaceAll("$", " FILTER (WHERE true)"));
+        expect(generic.split("\n").length).toBe(8);
+        const before = run(c, e, storage, policy, budget, "SELECT group_kernel_runs FROM pg_stat_vokdb");
+        let waited: i64 = 0;
+        while (true) {
+            expect(run(c, e, storage, policy, budget, q.replaceAll("$", ""))).toEqual(generic);
+            if (
+                run(c, e, storage, policy, budget, "SELECT group_kernel_runs FROM pg_stat_vokdb") !== before
+                    || waited >= 1200
+            ) {
+                break;
+            }
+            Task.sleep(100); waited += 1;
+        }
+        expect(run(c, e, storage, policy, budget, "SELECT group_kernel_runs FROM pg_stat_vokdb")).not.toBe(before);
+    });
+}
+test("small kernel groups answer as generic groups", () => { smallKernelGroups(); });
+/** A top-N whose zone cut finds too few rows reads more, and scans every row once the next cut would hold over a quarter of
+ * them (exec.vok sortRel, sorting.vok zoneCut): here one cut of 16,384 of 200,000 rows, then the full scan. */
+function zoneRounds(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE tz (id INTEGER PRIMARY KEY, d BIGINT, s TEXT)",
+            "INSERT INTO tz SELECT x, x, CASE WHEN x > 199990 THEN 'hit' ELSE 'x' END FROM generate_series(1, 200000) x",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const before = run(c, e, storage, policy, budget, "SELECT zone_rounds FROM pg_stat_vokdb").trim();
+        expect(
+            run(c, e, storage, policy, budget, "SELECT id FROM tz WHERE s = 'hit' ORDER BY d LIMIT 3")
+        ).toBe("199991\n199992\n199993\n");
+        expect(
+            run(c, e, storage, policy, budget, `SELECT zone_rounds - ${before} FROM pg_stat_vokdb`)
+        ).toBe("1\n");
+    });
+}
+test("zone rounds stop at a quarter", () => { zoneRounds(); });
+/** The zone cut of a nullable key whose NULLs sort first (DESC, PostgreSQL's order) when a condition of the scan rejects
+ * them, and of a decimal key: each answer is the uncut sort's (the key as an expression), in one round. With no such
+ * condition the NULLs come first and no cut is made. */
+function zoneCutNullsAndDecimals(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE tq (id INTEGER PRIMARY KEY, d TIMESTAMP, c NUMERIC(12,2))",
+            "INSERT INTO tq SELECT x, CASE WHEN x % 1000 = 0 THEN NULL ELSE timestamp '2026-01-01 00:00:00' + x * interval '1 second' END, CASE WHEN x % 777 = 0 THEN NULL ELSE ((x * 7919) % 100000) / 100.0 END FROM generate_series(1, 200000) x",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const count = "SELECT zone_rounds FROM pg_stat_vokdb";
+        let before = run(c, e, storage, policy, budget, count).trim();
+        const byTime = "SELECT id FROM tq WHERE d < timestamp '2026-01-02 17:40:00' ORDER BY d DESC LIMIT 3";
+        expect(run(c, e, storage, policy, budget, byTime)).toBe("149999\n149998\n149997\n");
+        expect(run(c, e, storage, policy, budget, `SELECT zone_rounds - ${before} FROM pg_stat_vokdb`)).toBe("1\n");
+        before = run(c, e, storage, policy, budget, count).trim();
+        const byCost = "SELECT concat(id, '|', c) FROM tq WHERE c IS NOT NULL ORDER BY c DESC, id LIMIT 5";
+        const cut = run(c, e, storage, policy, budget, byCost);
+        expect(run(c, e, storage, policy, budget, `SELECT zone_rounds - ${before} FROM pg_stat_vokdb`)).toBe("1\n");
+        expect(cut).toBe(run(c, e, storage, policy, budget, byCost.replace("ORDER BY c DESC", "ORDER BY c + 0 DESC")));
+        before = run(c, e, storage, policy, budget, count).trim();
+        expect(run(c, e, storage, policy, budget, "SELECT d IS NULL FROM tq ORDER BY d DESC LIMIT 3")).toBe("true\ntrue\ntrue\n");
+        expect(run(c, e, storage, policy, budget, `SELECT zone_rounds - ${before} FROM pg_stat_vokdb`)).toBe("0\n");
+        // Times scattered over the ids put every block's newest past the bound: no cut, and the top as without one.
+        for (const sql of ["CREATE TABLE ts (id INTEGER PRIMARY KEY, d TIMESTAMP)",
+            "INSERT INTO ts SELECT x, timestamp '2026-01-01 00:00:00' + ((x * 7919) % 200000) * interval '1 second' FROM generate_series(1, 200000) x",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        before = run(c, e, storage, policy, budget, count).trim();
+        const scattered = "SELECT id FROM ts WHERE d < timestamp '2026-01-02 17:40:00' ORDER BY d DESC, id LIMIT 3";
+        const top = run(c, e, storage, policy, budget, scattered);
+        expect(run(c, e, storage, policy, budget, `SELECT zone_rounds - ${before} FROM pg_stat_vokdb`)).toBe("0\n");
+        expect(top).toBe(run(c, e, storage, policy, budget, scattered.replace("ORDER BY d DESC", "ORDER BY d + interval '0 seconds' DESC")));
+        expect(top.split("\n").length).toBe(4);
+    });
+}
+test("zone cuts of nullable and decimal keys", () => { zoneCutNullsAndDecimals(); });
+/** A grid's window further down. An OFFSET over a plain scan passes whole segments unread (Table.skipStored, counted in
+ * pg_stat_vokdb.skipped_rows) and reads the segment with a deleted row and the delta; a sorted window finds its rows by
+ * their keys and reads whole only the rows it gives (sorting.vok lateWindow). Each window equals that place of the whole
+ * read. */
+function offsetWindows(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE tw (id INTEGER PRIMARY KEY, d BIGINT, s TEXT)",
+            "INSERT INTO tw SELECT x, (x * 7919) % 30011, 's' || x FROM generate_series(1, 3000) x", "CHECKPOINT",
+            "INSERT INTO tw SELECT x, (x * 7919) % 30011, 's' || x FROM generate_series(3001, 6000) x", "CHECKPOINT",
+            "DELETE FROM tw WHERE id = 4500",
+            "INSERT INTO tw SELECT x, (x * 7919) % 30011, 's' || x FROM generate_series(6001, 7000) x"]) {
+                expect(run(c, e, storage, policy, budget, sql)).toBe("");
+            }
+        const all = run(c, e, storage, policy, budget, "SELECT id, s FROM tw").split("\n");
+        const before = run(c, e, storage, policy, budget, "SELECT skipped_rows FROM pg_stat_vokdb").trim();
+        for (const from of [0, 1, 2999, 3000, 4000, 5998, 6500, 6996]) {
+            expect(
+                run(c, e, storage, policy, budget, `SELECT id, s FROM tw LIMIT 3 OFFSET ${from}`)
+            ).toEqual(`${all.slice(from, from + 3).join("\n")}\n`);
+        }
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            `SELECT CASE WHEN skipped_rows > ${before} THEN 1 ELSE 0 END FROM pg_stat_vokdb`
+        )).toBe("1\n");
+        const sorted = run(c, e, storage, policy, budget, "SELECT id, s FROM tw ORDER BY d DESC, id").split("\n");
+        for (const from of [0, 5, 2500, 6990]) {
+            expect(run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                `SELECT id, s FROM tw ORDER BY d DESC, id LIMIT 4 OFFSET ${from}`
+            )).toEqual(`${sorted.slice(from, from + 4).join("\n")}\n`);
+        }
+        // One integer key, past LATE_ROWS kept rows: the top rows by the raw keys (sorting.vok rawTop), in both directions.
+        for (const order of ["DESC", "ASC"]) {
+            const whole = run(
+                c, e, storage, policy, budget, `SELECT id, d FROM tw ORDER BY d ${order}`
+            ).split(
+                "\n"
+            );
+            for (const from of [1500, 6990]) {
+                expect(run(
+                    c,
+                    e,
+                    storage,
+                    policy,
+                    budget,
+                    `SELECT id, d FROM tw ORDER BY d ${order} LIMIT 4 OFFSET ${from}`
+                )).toEqual(`${whole.slice(from, from + 4).join("\n")}\n`);
+            }
+        }
+    });
+}
+test("offset windows read only their rows", () => { offsetWindows(); });
+/** COUNT(DISTINCT integer) alone, grouped, is one operator (optimize.vok distinctFirst leaves it): its counts equal the two
+ * operators' (a DISTINCT of the group and the value, then a COUNT of the value), with NULL groups and NULL values. */
+function distinctCounts(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE d (id INTEGER PRIMARY KEY, g INTEGER, t TEXT, v INTEGER)",
+            "INSERT INTO d SELECT x, CASE WHEN x % 17 = 0 THEN NULL ELSE x % 23 END, 'k' || (x % 5), CASE WHEN x % 11 = 0 THEN NULL ELSE (x * 7) % 301 END FROM generate_series(1, 20000) AS s(x)",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        for (const keys of ["g", "t", "g, t"]) {
+            const one = run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                `SELECT concat(${keys.replaceAll(", ", ", '|', ")}, '|', count(DISTINCT v)) FROM d GROUP BY ${keys} ORDER BY 1`
+            );
+            const two = run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                `SELECT concat(${keys.replaceAll(", ", ", '|', ")}, '|', count(*)) FROM (SELECT DISTINCT ${keys}, v FROM d WHERE v IS NOT NULL) AS u GROUP BY ${keys} ORDER BY 1`
+            );
+            expect(one.split("\n").length > 4).toBe(true);
+            expect(one).toEqual(two);
+        }
+    });
+}
+test("distinct counts match two operators", () => { distinctCounts(); });
+/** DISTINCT aggregates of two arguments group by the keys and both arguments over one copy of the input each (optimize.vok
+ * distinctExpand): NULL keys stay one group and NULL values count in no copy, as each argument's own aggregate gives them.
+ * The plan shows the copies' set operation. */
+test("distinct aggregates of two arguments expand", () => {
+    withStored(33554432, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE dx (id INTEGER PRIMARY KEY, g INTEGER, a TEXT, b INTEGER)",
+            "INSERT INTO dx SELECT x, CASE WHEN x % 10 = 0 THEN NULL ELSE x % 7 END, CASE WHEN x % 13 = 0 THEN NULL ELSE 'u' || (x % 9973) END, x % 31 FROM generate_series(1, 60000) x",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const both = "SELECT concat(g, '|', count(DISTINCT a), '|', count(DISTINCT b), '|', sum(DISTINCT b), '|', min(DISTINCT a)) FROM dx GROUP BY g ORDER BY g NULLS FIRST";
+        const apart = "SELECT concat(x.g, '|', x.ca, '|', y.cb, '|', y.sb, '|', x.ma) FROM (SELECT g, count(DISTINCT a) AS ca, min(DISTINCT a) AS ma FROM dx GROUP BY g) x JOIN (SELECT g, count(DISTINCT b) AS cb, sum(DISTINCT b) AS sb FROM dx GROUP BY g) y ON coalesce(x.g, -1) = coalesce(y.g, -1) ORDER BY x.g NULLS FIRST";
+        const got = run(c, e, storage, policy, budget, both);
+        expect(got.split("\n").length).toBe(9);
+        expect(got).toBe(run(c, e, storage, policy, budget, apart));
+        const plan = run(c, e, storage, policy, budget, `EXPLAIN ${both}`);
+        expect(plan.includes("Set operation")).toBe(true);
+        // The copies' groups estimate as the sum of each copy's (optimize.vok groupsOf), near the 54,000 pairs of g and a,
+        // not a tenth of the 120,000 rows the copies hold.
+        const inner = plan.split("Aggregate by 3 keys")[1].split("(rows ")[1].split(")")[0];
+        expect(parseI64(inner).valueOr(0) > 30000).toBe(true);
+    });
+});
+/** A count, min or max beside a DISTINCT aggregate without keys is one row (optimize.vok distinctFirst folds them from the
+ * groups by the DISTINCT argument): it collected every value of the table in one group past the state, and over a LIMIT
+ * whose input was estimated past the state it folded in passes, each giving the row again. */
+test("distinct beside counts is one row", () => {
+    withStored(67108864, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        const cases = [
+            ["CREATE TABLE bd (s TEXT, t BIGINT, PRIMARY KEY (s, t))", ""],
+            ["INSERT INTO bd SELECT 'S' || (g % 50), g FROM generate_series(1, 200000) g", ""],
+            [
+                "SELECT count(*) FROM (SELECT count(*), count(DISTINCT s) FROM (SELECT s FROM bd LIMIT 3) x) y",
+                "1\n"
+            ],
+            [
+                "SELECT count(*) FROM (SELECT count(*), string_agg(DISTINCT s, ',') FROM (SELECT s FROM bd LIMIT 3) x) y",
+                "1\n"
+            ],
+            [
+                "SELECT concat(count(*), ',', count(DISTINCT s), ',', min(t), ',', max(t), ',', count(t)) FROM bd",
+                "200000,50,1,200000,200000\n"
+            ],
+            ["SELECT concat(count(*), ',', count(DISTINCT s), ',', min(t)) FROM bd WHERE t < 0", "0,0,\n"],
+            // Plain aggregates of other columns go apart from the DISTINCT groups (optimize.vok splitDistinct): as partials
+            // they widened each group (ClickBench's 100M check query ran past 60 s); an integer sum took no partial at all.
+            [
+                "SELECT concat(count(*), ',', count(DISTINCT s), ',', sum(t), ',', min(t), ',', max(s)) FROM bd",
+                "200000,50,20000100000,1,S9\n"
+            ],
+            ["SELECT concat(count(*), ',', count(DISTINCT s), ',', sum(t)) FROM bd WHERE t < 0", "0,0,\n"],
+            // Data Studio's column heads: the min and max of the DISTINCT argument are its inner key, a float avg folds a
+            // sum over a count, and an avg of no values is NULL.
+            [
+                "SELECT concat(count(*), ',', count(s), ',', count(DISTINCT s), ',', min(s), ',', max(s)) FROM bd",
+                "200000,200000,50,S0,S9\n"
+            ],
+            [
+                "SELECT concat(count(DISTINCT t % 7), ',', min(t % 7), ',', max(t % 7), ',', CAST(avg(CAST(t AS DOUBLE PRECISION)) * 2 AS BIGINT), ',', CAST(sum(CAST(t AS DOUBLE PRECISION)) AS BIGINT)) FROM bd",
+                "7,0,6,200001,20000100000\n"
+            ],
+            [
+                "SELECT concat(count(DISTINCT s), ',', avg(CAST(NULL AS DOUBLE PRECISION)), ',', count(*)) FROM bd",
+                "50,,200000\n"
+            ],
+            [
+                "SELECT concat(count(DISTINCT s), ',', avg(CAST(t AS DOUBLE PRECISION)), ',', count(*)) FROM bd WHERE t < 0",
+                "0,,0\n"
+            ],
+            // Its histogram's buckets, by the column kernels of floor, ceil and a float's cast to an integer (vm.vok):
+            // a half to the even integer, as PostgreSQL's rint.
+            [
+                "SELECT concat(min(b), ',', max(b), ',', count(DISTINCT b)) FROM (SELECT (CASE WHEN CAST(FLOOR((CAST(t AS DOUBLE PRECISION) - 1) / 8333.3) AS BIGINT) >= 24 THEN 23 ELSE CAST(FLOOR((CAST(t AS DOUBLE PRECISION) - 1) / 8333.3) AS BIGINT) END) AS b FROM bd) x",
+                "0,23,24\n"
+            ],
+            [
+                "SELECT concat(CAST(CAST(t AS DOUBLE PRECISION) / 2 AS BIGINT), ',', floor(CAST(t AS DOUBLE PRECISION) / -2), ',', ceil(CAST(t AS DOUBLE PRECISION) / 2)) FROM bd WHERE t IN (5, 7) ORDER BY t",
+                "2,-3,3\n4,-4,4\n"
+            ],
+            [
+                "SELECT concat(t % 2, ',', count(*), ',', count(DISTINCT s), ',', max(t)) FROM bd GROUP BY t % 2 ORDER BY 1",
+                "0,100000,25,200000\n1,100000,25,199999\n"
+            ]
+        ];
+        for (const x of cases) {
+            expect(`${x[0]}: ${run(c, e, storage, policy, budget, x[0])}`).toEqual(`${x[0]}: ${x[1]}`);
+        }
+        // The groups by the DISTINCT argument come first, then one row: two aggregates, not one collecting every s.
+        const head = "EXPLAIN SELECT count(*), count(s), count(DISTINCT s), min(s), max(s), avg(CAST(t AS DOUBLE PRECISION)) FROM bd";
+        expect(run(c, e, storage, policy, budget, head)).toContain("Aggregate by 1 keys");
+        const wide = "EXPLAIN SELECT count(*), count(DISTINCT s), sum(t), min(t), max(s) FROM bd";
+        expect(run(c, e, storage, policy, budget, wide)).toContain("Aggregate by 1 keys");
+        // Counts of DISTINCT s under two conditions group by s once too (optimize.vok distinctBase).
+        const conditional = "EXPLAIN SELECT count(DISTINCT CASE WHEN t > 0 THEN s END), count(DISTINCT CASE WHEN t < 9 THEN s ELSE NULL END), count(DISTINCT IF(t > 3, s, NULL)) FROM bd";
+        expect(run(c, e, storage, policy, budget, conditional)).toContain("Aggregate by 1 keys");
+        // A key of one column has at most that column's 50 values (optimize.vok keyColumn), not a tenth of the rows.
+        run(c, e, storage, policy, budget, "ANALYZE bd");
+        const plan = run(
+            c, e, storage, policy, budget, "EXPLAIN SELECT upper(s), count(*) FROM bd GROUP BY upper(s)"
+        );
+        const from = plan.indexOf("Aggregate by 1 keys, 1 aggregates  (rows ");
+        expect(from >= 0).toBe(true);
+        const digits = plan.slice(from + 41, plan.length).split(")")[0];
+        expect(digits.length > 0 && digits.length <= 2).toBe(true);
+    });
+});
+/** COUNT of the other side of a LEFT join, grouped by the preserved side's key, is the sum of the other side's counts a key
+ * (optimize.vok eagerCounts): the plan counts the other side first, and each customer's count equals a correlated count,
+ * 0 for the ones with no orders. */
+function eagerCounts(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE cu (k INTEGER PRIMARY KEY, name TEXT)", "CREATE TABLE od (id INTEGER PRIMARY KEY, ck INTEGER, note TEXT)",
+            "INSERT INTO cu SELECT x, 'c' || x FROM generate_series(1, 500) AS s(x)",
+            "INSERT INTO od SELECT x, CASE WHEN x % 7 = 0 THEN NULL ELSE (x * 13) % 400 + 1 END, CASE WHEN x % 5 = 0 THEN 'special requests' ELSE 'plain' END FROM generate_series(1, 30000) AS s(x)",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const join = "SELECT k, count(id) AS n FROM cu LEFT JOIN od ON k = ck AND note NOT LIKE '%special%' GROUP BY k";
+        const plan = run(c, e, storage, policy, budget, `EXPLAIN ${join}`);
+        // The counts of the orders by customer, and no second aggregate: a customer is one row (optimize.vok uniqueGroups).
+        expect(plan.split("Aggregate").length).toBe(2);
+        const got = run(c, e, storage, policy, budget, `SELECT concat(k, '|', n) FROM (${join}) AS t ORDER BY k`);
+        const want = run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(k, '|', (SELECT count(id) FROM od WHERE ck = k AND note NOT LIKE '%special%')) FROM cu ORDER BY k"
+        );
+        expect(got.split("\n").length).toBe(501);
+        expect(got).toEqual(want);
+    });
+}
+test("eager counts answer as joined counts", () => { eagerCounts(); });
+/** A text key that the table's primary key fixes is read after the top k of the groups by the other keys (optimize.vok lateKeys):
+ * the answer is the one of keys no analysis can see through (name || ''). */
+function lateKeys(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE lc (k INTEGER PRIMARY KEY, name TEXT, addr TEXT, bal NUMERIC(12,2))", "CREATE TABLE lo (id INTEGER PRIMARY KEY, ck INTEGER, v INTEGER)",
+            "INSERT INTO lc SELECT x, 'name' || x, CASE WHEN x % 11 = 0 THEN NULL ELSE 'addr ' || (x * 7) END, (x % 1000)::numeric(12,2) FROM generate_series(1, 80000) AS s(x)",
+            "INSERT INTO lo SELECT x, (x * 13) % 80000 + 1, (x * 31) % 1000 FROM generate_series(1, 240000) AS s(x)",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const tail = " FROM lc JOIN lo ON k = ck GROUP BY k, $name, bal, $addr ORDER BY s DESC, k LIMIT 15";
+        const late = `SELECT concat(k, '|', name, '|', coalesce(addr, '-'), '|', bal, '|', s) FROM (SELECT k, name, sum(v) AS s, bal, addr${tail.replaceAll("$", "")}) AS t ORDER BY s DESC, k`;
+        const kept = `SELECT concat(k, '|', name, '|', coalesce(addr, '-'), '|', bal, '|', s) FROM (SELECT k, name || '' AS name, sum(v) AS s, bal, addr || '' AS addr${tail.replaceAll("$name", "name || ''").replaceAll("$addr", "addr || ''")}) AS t ORDER BY s DESC, k`;
+        const plan = run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            `EXPLAIN SELECT k, name, sum(v) AS s, bal, addr${tail.replaceAll("$", "")}`
+        );
+        expect(plan.split("Aggregate by 2 keys").length).toBe(2);
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            `EXPLAIN SELECT k, name || '' AS name, sum(v) AS s, bal, addr || '' AS addr${tail.replaceAll("$name", "name || ''").replaceAll("$addr", "addr || ''")}`
+        ).split(
+            "Aggregate by 2 keys"
+        ).length).toBe(1);
+        const got = run(c, e, storage, policy, budget, late);
+        expect(got.byteLength > 400).toBe(true);
+        expect(got).toEqual(run(c, e, storage, policy, budget, kept));
+    });
+}
+test("late keys answer as grouped keys", () => { lateKeys(); });
+/** A WITH query that two places read runs once (bind.vok Binder.table): the answer is the one of the query written out twice. */
+function sharedWith(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of ["CREATE TABLE sc (k INTEGER PRIMARY KEY, name TEXT)", "CREATE TABLE so (id INTEGER PRIMARY KEY, ck INTEGER, v INTEGER)",
+            "INSERT INTO sc SELECT x, 'n' || x FROM generate_series(1, 3000) AS s(x)",
+            "INSERT INTO so SELECT x, (x * 13) % 3000 + 1, (x * 31) % 1000 FROM generate_series(1, 40000) AS s(x)",
+            "CHECKPOINT", "ANALYZE"]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        const inner = "SELECT ck, sum(v) AS t FROM so WHERE v > 3 GROUP BY ck";
+        const shared = `WITH r AS (${inner}) SELECT concat(k, '|', name, '|', t) FROM sc, r WHERE k = ck AND t >= (SELECT max(t) - 40 FROM r) ORDER BY k`;
+        const twice = `SELECT concat(k, '|', name, '|', t) FROM sc, (${inner}) AS r WHERE k = ck AND t >= (SELECT max(t) - 40 FROM (${inner}) AS q) ORDER BY k`;
+        const got = run(c, e, storage, policy, budget, shared);
+        expect(got.byteLength > 20).toBe(true);
+        expect(
+            run(c, e, storage, policy, budget, `EXPLAIN ${shared}`).split("shared WITH query").length > 1
+        ).toBe(true);
+        expect(got).toEqual(run(c, e, storage, policy, budget, twice));
+        // Read three times, in a join of two and a subquery of the third.
+        const three = `WITH r AS (${inner}) SELECT concat(count(*), '|', sum(a.t), '|', max(b.t)) FROM r a JOIN r b ON a.ck = b.ck WHERE a.t > (SELECT avg(t) FROM r)`;
+        const written = `SELECT concat(count(*), '|', sum(a.t), '|', max(b.t)) FROM (${inner}) a JOIN (${inner}) b ON a.ck = b.ck WHERE a.t > (SELECT avg(t) FROM (${inner}) AS q)`;
+        expect(run(c, e, storage, policy, budget, three)).toEqual(
+            run(c, e, storage, policy, budget, written)
+        );
+    });
+}
+test("shared with answers as written out", () => { sharedWith(); });
+/** A kernel reads a scan's integers and NUMERICs as lanes (pg_stat_vokdb.lane_kernels counts its runs): a, d and q fit 16
+ * bits and b fits 8, so the small query reads 16- and 8-bit lanes; a column past 32 bits is read as it was: both answer as the same query over a generated series. */
+function laneKernels(): void {
+    const directory = sys.temporaryDir()!;
+    const policy = resourcePolicy(1073741824, 1073741824)!;
+    const scope = Memory.create(resourcesForPolicy(policy)!);
+    let storage = storageContext(diskOf(directory), scope, policy.cacheSlots, policy.pageBytes)!;
+    let opened = openRecoveryWithContext(storage, policy, true)!;
+    let e = opened.engine;
+    let c = connection("postgres");
+    const budget = executionBudget(policy);
+    const row = "x, x % 1000 AS a, x % 97 AS b, x % 365 AS d, (x % 50)::numeric(12,2) AS q, x::bigint * 5000000 AS big";
+    for (const sql of ["CREATE TABLE ln (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, d INTEGER, q NUMERIC(12,2), big BIGINT)",
+        `INSERT INTO ln SELECT ${row} FROM generate_series(1, 300000) AS s(x)`, "CHECKPOINT", "ANALYZE"]) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+    // Reopened, the segments are cold: their columns are read back and kept in cells, which keep the lanes.
+    c.closeStored(e, storage)!; e.closeWithStorage(storage.pending)!; storage.close(e)!;
+    storage = storageContext(diskOf(directory), scope, policy.cacheSlots, policy.pageBytes)!;
+    opened = openRecoveryWithContext(storage, policy, true)!;
+    e = opened.engine;
+    c = connection("postgres");
+    const small = "SELECT concat(sum(a * b), '|', count(*), '|', sum(q), '|', min(d), '|', max(a)) FROM $ WHERE d >= 100 AND d < 200 AND q < 24";
+    const wide = "SELECT concat(sum(big), '|', count(*)) FROM $ WHERE d < 50 AND b > 3";
+    const want = run(
+        c,
+        e,
+        storage,
+        policy,
+        budget,
+        small.replaceAll("$", `(SELECT ${row} FROM generate_series(1, 300000) AS s(x)) AS g`)
+    );
+    const wantWide = run(
+        c,
+        e,
+        storage,
+        policy,
+        budget,
+        wide.replaceAll("$", `(SELECT ${row} FROM generate_series(1, 300000) AS s(x)) AS g`)
+    );
+    expect(want.byteLength > 4).toBe(true);
+    const before = run(c, e, storage, policy, budget, "SELECT lane_kernels FROM pg_stat_vokdb");
+    // The unit compiles in the background: the statement runs on the interpreter until it is loaded (at most 120 s).
+    let waited: i64 = 0;
+    while (true) {
+        expect(run(c, e, storage, policy, budget, small.replaceAll("$", "ln"))).toEqual(want);
+        expect(run(c, e, storage, policy, budget, wide.replaceAll("$", "ln"))).toEqual(wantWide);
+        if (
+            run(c, e, storage, policy, budget, "SELECT lane_kernels FROM pg_stat_vokdb") !== before
+                || waited >= 1200
+        ) {
+            break;
+        }
+        Task.sleep(100); waited += 1;
+    }
+    expect(run(c, e, storage, policy, budget, "SELECT lane_kernels FROM pg_stat_vokdb")).not.toBe(before);
+    c.closeStored(e, storage)!;
+    e.closeWithStorage(storage.pending)!;
+    storage.close(e)!;
+    directory.dispose();
+}
+/** A CHECKPOINT turns the segments it wrote cold at once (Engine.evictCold), their columns held in their cells, so a server
+ * that loaded its tables reads them as lanes, as a reopened one does: a release warmed up that way recorded no lane kernel. */
+function checkpointLanes(): void {
+    const directory = sys.temporaryDir()!;
+    const policy = resourcePolicy(1073741824, 1073741824)!;
+    const scope = Memory.create(resourcesForPolicy(policy)!);
+    let storage = storageContext(diskOf(directory), scope, policy.cacheSlots, policy.pageBytes)!;
+    let e = openRecoveryWithContext(storage, policy, true)!.engine;
+    let c = connection("postgres");
+    const budget = executionBudget(policy);
+    for (const sql of ["CREATE TABLE cl (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, big BIGINT)",
+        "INSERT INTO cl SELECT x, x % 1000, x % 97, x::bigint * 5000000 FROM generate_series(1, 300000) AS s(x)",
+        "CHECKPOINT"]) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+    const t = e.tables[e.table("cl")!];
+    expect(t.segments.length > 0).toBe(true);
+    for (const s of t.segments) { expect(s.cold.length).toBe(1); }
+    for (const p of t.parts()) {
+        if (p.rows === 0) { continue; }
+        expect(p.laneBits(1)).toBe(16); expect(p.laneBits(2)).toBe(8); expect(p.laneBits(3)).toBe(0);
+    }
+    expect(run(
+        c,
+        e,
+        storage,
+        policy,
+        budget,
+        "SELECT concat(sum(a), '|', max(b), '|', count(*)) FROM cl WHERE a < 500"
+    )).toBe("37425000|96|150000\n");
+    c.closeStored(e, storage)!;
+    e.closeWithStorage(storage.pending)!;
+    storage.close(e)!;
+    directory.dispose();
+}
+test("checkpoint turns segments cold", () => { checkpointLanes(); });
+test("lane kernels answer as wide kernels", () => { laneKernels(); });
+/** GROUP BY ... LIMIT with no ORDER BY over many estimated groups folds a first pass of a share of them (exec.vok
+ * typedAggregate; pg_stat_vokdb.any_passes counts it): each group it gives holds all of its rows. */
+function anyGroups(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE ak (x BIGINT, k BIGINT)",
+                "INSERT INTO ak SELECT x, x % 300000 FROM generate_series(0::bigint, 599999::bigint) AS s(x)",
+                "CHECKPOINT",
+                "ANALYZE"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        const before = run(c, e, storage, policy, budget, "SELECT any_passes FROM pg_stat_vokdb");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT count(*) FROM (SELECT k, count(*) AS n, sum(x) AS s FROM ak GROUP BY k LIMIT 10) q WHERE n = 2 AND s = 2 * k + 300000"
+        )).toBe("10\n");
+        expect(run(c, e, storage, policy, budget, "SELECT any_passes FROM pg_stat_vokdb")).not.toBe(before);
+    });
+}
+test("any groups hold all their rows", () => { anyGroups(); });
+/** EXPLAIN ANALYZE runs the plans the statement runs (session.vok retriedPlan): 600k groups, estimated past half the
+ * statement's state, fold in typed groups with no spill. On the estimates alone they took the disk strategy, past 10 s. */
+function explainGroups(): void {
+    const directory = sys.temporaryDir()!;
+    const policy = resourcePolicy(268435456, 268435456)!;
+    const scope = Memory.create(resourcesForPolicy(policy)!);
+    let storage = storageContext(diskOf(directory), scope, policy.cacheSlots, policy.pageBytes)!;
+    const opened = openRecoveryWithContext(storage, policy, true)!;
+    let e = opened.engine;
+    let c = connection("postgres");
+    const budget = executionBudget(policy);
+    for (
+        const sql of [
+            "CREATE TABLE eg (x BIGINT, v BIGINT)",
+            "INSERT INTO eg SELECT x, x % 7 FROM generate_series(0::bigint, 599999::bigint) AS s(x)",
+            "CHECKPOINT",
+            "ANALYZE"
+        ]
+    ) {
+        expect(run(c, e, storage, policy, budget, sql)).toBe("");
+    }
+    const plan = run(
+        c,
+        e,
+        storage,
+        policy,
+        budget,
+        "EXPLAIN ANALYZE SELECT x, sum(v) FROM eg GROUP BY x ORDER BY 2 DESC, 1 LIMIT 3"
+    ).split(
+        "\n"
+    );
+    expect(plan[2]).toContain("(rows 600000)"); expect(plan[0]).toContain("spill written bytes 0)");
+    expect(
+        run(c, e, storage, policy, budget, "SELECT x, sum(v) FROM eg GROUP BY x ORDER BY 2 DESC, 1 LIMIT 3")
+    ).toBe("6\n13\n20\n");
+    c.closeStored(e, storage)!;
+    e.closeWithStorage(storage.pending)!;
+    storage.close(e)!;
+    directory.dispose();
+}
+test("explain analyze runs the statement plans", () => { explainGroups(); });
+/** count(*) and count(key) over a GROUP BY with no aggregates count its groups (exec.vok groupCount; pg_stat_vokdb.group_counts
+ * counts it), NULL keys as count does: COUNT(DISTINCT t) leaves NULL out, count(*) over the groups keeps its group. One
+ * integer or text key is counted in a table a partition (exec.vok keyFacts; pg_stat_vokdb.distinct_keys). */
+function groupCounts(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE gc (x BIGINT, t TEXT, k BIGINT, n BIGINT)",
+                "INSERT INTO gc SELECT x, CASE WHEN x % 13 = 0 THEN NULL ELSE 'v' || (x % 5000) END, x % 700, CASE WHEN x % 11 = 0 THEN NULL ELSE x % 3000 END FROM generate_series(1::bigint, 60000::bigint) AS s(x)",
+                "CHECKPOINT",
+                "ANALYZE"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        // Loops started again after a fault (db/server/server.vok supervise) count in the server; an engine alone has none.
+        expect(run(c, e, storage, policy, budget, "SELECT loop_restarts FROM pg_stat_vokdb")).toBe("0\n");
+        const before = run(c, e, storage, policy, budget, "SELECT group_counts FROM pg_stat_vokdb");
+        const sets = run(c, e, storage, policy, budget, "SELECT distinct_keys FROM pg_stat_vokdb");
+        // 5,000 values of x % 5000; those whose every row has x % 13 = 0 are none (13 and 5000 are coprime).
+        expect(run(c, e, storage, policy, budget, "SELECT COUNT(DISTINCT t) FROM gc")).toBe("5000\n");
+        expect(
+            run(c, e, storage, policy, budget, "SELECT count(*) FROM (SELECT t FROM gc GROUP BY t) q")
+        ).toBe("5001\n");
+        expect(run(c, e, storage, policy, budget, "SELECT distinct_keys FROM pg_stat_vokdb")).not.toBe(sets);
+        const texts0 = run(c, e, storage, policy, budget, "SELECT distinct_keys FROM pg_stat_vokdb");
+        expect(run(c, e, storage, policy, budget, "SELECT COUNT(DISTINCT k) FROM gc WHERE x > 100")).toBe("700\n");
+        expect(run(c, e, storage, policy, budget, "SELECT distinct_keys FROM pg_stat_vokdb")).not.toBe(texts0);
+        // Integer keys with NULLs (x % 11 = 0, 11 and 3000 coprime) and keys repeated row after row (x / 7).
+        expect(run(c, e, storage, policy, budget, "SELECT COUNT(DISTINCT n) FROM gc")).toBe("3000\n");
+        expect(
+            run(c, e, storage, policy, budget, "SELECT count(*) FROM (SELECT n FROM gc GROUP BY n) q")
+        ).toBe("3001\n");
+        expect(run(c, e, storage, policy, budget, "SELECT COUNT(DISTINCT x / 7) FROM gc")).toBe("8572\n");
+        expect(run(c, e, storage, policy, budget, "SELECT distinct_keys FROM pg_stat_vokdb")).not.toBe(sets);
+        // A top of count(*) by one integer key: each partition sums its keys' runs in a table (exec.vok topCounts). The NULL
+        // key's 5,454 rows come first, then 99 of the 546 keys of 19 rows; the least are keys of 18.
+        const tops = run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT sum(c) FROM (SELECT n, count(*) AS c FROM gc GROUP BY n ORDER BY c DESC LIMIT 100) q"
+        )).toBe("7335\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(n, '|', count(*)) FROM gc GROUP BY n ORDER BY count(*) DESC LIMIT 1"
+        )).toBe("|5454\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT sum(c) FROM (SELECT n, count(*) AS c FROM gc GROUP BY n ORDER BY c LIMIT 3) q"
+        )).toBe("54\n");
+        expect(run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb")).not.toBe(tops);
+        // One text key: each part's codes counted, then summed by string (exec.vok topCounts). The NULL key's 4,615 rows
+        // first, then 99 of the 385 strings of 12 rows; the least are strings of 11.
+        const texts = run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT sum(c) FROM (SELECT t, count(*) AS c FROM gc GROUP BY t ORDER BY c DESC LIMIT 100) q"
+        )).toBe("5803\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(t, '|', count(*)) FROM gc GROUP BY t ORDER BY count(*) DESC LIMIT 1"
+        )).toBe("|4615\n");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT sum(c) FROM (SELECT t, count(*) AS c FROM gc WHERE t <> 'v7' GROUP BY t ORDER BY c LIMIT 3) q"
+        )).toBe("33\n");
+        // ORDER BY the count, then the key: every group of the edge's count comes, for the sort to order (topCounts ties).
+        // 'v0' and each x % 5000 = 8 (mod 13) keep all 12 rows; of them 'v0' and 'v1009' sort first.
+        const tied = run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(t, '|', count(*)) FROM gc GROUP BY t ORDER BY count(*) DESC, t ASC LIMIT 3"
+        )).toBe("|4615\nv0|12\nv1009|12\n");
+        expect(run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb")).not.toBe(tied);
+        // Data Studio's column head: counts, the distinct count, min and max from the partitions' key tables (keyFacts).
+        const heads = run(c, e, storage, policy, budget, "SELECT distinct_keys FROM pg_stat_vokdb");
+        for (
+            const x of [
+                ["t", "60000,55385,5000,v0,v999\n"],
+                ["n", "60000,54546,3000,0,2999\n"]
+            ]
+        ) {
+            const head = `SELECT concat(count(*), ',', count(${x[0]}), ',', count(DISTINCT ${x[0]}), ',', min(${x[0]}), ',', max(${x[0]})) FROM gc`;
+            expect(run(c, e, storage, policy, budget, head)).toEqual(x[1]);
+            expect(run(c, e, storage, policy, budget, `${head} WHERE x < 0`)).toBe("0,0,0,,\n");
+        }
+        expect(run(c, e, storage, policy, budget, "SELECT distinct_keys FROM pg_stat_vokdb")).not.toBe(heads);
+        // A key the others fix is no key to group by (optimize.vok impliedKeys): a constant beside the text key (ClickBench
+        // Q34's GROUP BY 1, URL), an integer key's sums and differences (Q35's ClientIP - 1), each group's own values.
+        expect(run(
+            c, e, storage, policy, budget, "EXPLAIN SELECT n, n - 1, count(*) FROM gc GROUP BY n, n - 1"
+        ).includes(
+            "Aggregate by 1 keys"
+        )).toBe(true);
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(count(*), '|', sum(m), '|', count(m), '|', sum(c)) FROM (SELECT n, n - 1 AS m, count(*) AS c FROM gc GROUP BY n, n - 1) q"
+        )).toBe("3001|4495500|3000|60000\n");
+        const shifted = run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(sum(c), '|', sum(n - m), '|', sum(p - n)) FROM (SELECT n, n - 1 AS m, n + 2 AS p, count(*) AS c FROM gc GROUP BY n, n - 1, n + 2 ORDER BY c DESC LIMIT 100) q"
+        )).toBe("7335|99|198\n");
+        expect(run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb")).not.toBe(shifted);
+        const consts = run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(sum(c), '|', min(one), '|', max(one)) FROM (SELECT 1 AS one, t, count(*) AS c FROM gc GROUP BY 1, t ORDER BY c DESC LIMIT 100) q"
+        )).toBe("5803|1|1\n");
+        expect(run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb")).not.toBe(consts);
+        const bare = run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb");
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT 1, t, count(*) AS c FROM gc GROUP BY 1, t ORDER BY c DESC LIMIT 10"
+        )).toBe("1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n");
+        expect(run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb")).not.toBe(bare);
+        expect(run(c, e, storage, policy, budget, "SELECT top_counts FROM pg_stat_vokdb")).not.toBe(texts);
+        expect(run(c, e, storage, policy, budget, "SELECT group_counts FROM pg_stat_vokdb")).not.toBe(before);
+    });
+}
+test("group counts count groups", () => { groupCounts(); });
+/** A statement over lookups by a part of the key runs whole on the resident executor (StoredQuery.residentStep,
+ * pg_stat_vokdb.resident_plans): a few keys, a sort by the next key column with a limit, which reads from that end and
+ * stops at the rows it keeps (TPC-C's order status, over a district's growing orders), a bound by a subquery, and the
+ * transaction's own writes. A join that probes a table by its primary key (stock level) is a stored probe. */
+function smallLookups(): void {
+    withStored(268435456, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE so (w INTEGER, d NUMERIC(8), c INTEGER, PRIMARY KEY (w, d))",
+                "CREATE TABLE st (w INTEGER, i INTEGER, q INTEGER, PRIMARY KEY (w, i))",
+                "INSERT INTO st SELECT (g - 1) / 2000 + 1, (g - 1) % 2000 + 1, g % 40 FROM generate_series(1, 4000) g",
+                "INSERT INTO so SELECT (g - 1) / 300 + 1, g, g % 30 FROM generate_series(1, 3000) g",
+                "INSERT INTO so VALUES (3, 'NaN', 7)",
+                "CHECKPOINT",
+                "INSERT INTO so SELECT 1, g, g % 30 FROM generate_series(3001, 3100) g",
+                "CREATE TABLE mk (w INTEGER, v NUMERIC(8, 2), PRIMARY KEY (w, v))",
+                "INSERT INTO mk VALUES (1, 1.5), (1, 2), (1, 10), (1, 3.25), (1, -4), (1, 100), (1, -0.5), (2, 5)"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        // Each statement, its rows, and whether it ran resident.
+        const cases: Vec<Vec<string>> = [
+            ["SELECT d FROM so WHERE w = 1 AND c = 7 ORDER BY d DESC LIMIT 1", "3097\n", "resident"],
+            ["SELECT d FROM so WHERE w = 1 AND c = 7 ORDER BY d LIMIT 2", "7\n37\n", "resident"],
+            // NUMERIC keeps NaN as a float, above every number: the keys are listed, read and sorted.
+            ["SELECT d FROM so WHERE w = 3 AND c = 7 ORDER BY d DESC LIMIT 1", "NaN\n", "resident"],
+            ["SELECT count(*) FROM so WHERE w = 1 AND d > 3090", "10\n", "resident"],
+            [
+                "SELECT min(d) FROM so WHERE w = 1 AND d >= (SELECT max(d) - 5 FROM so WHERE w = 1 AND d > 3090)",
+                "3095\n",
+                "resident"
+            ],
+            // A join by the whole key of the other table (stock level) probes it by key.
+            [
+                "SELECT count(DISTINCT i) FROM so, st WHERE so.w = 1 AND so.d > 3090 AND st.w = so.w AND st.i = so.c AND st.q < 6",
+                "5\n",
+                ""
+            ],
+            // A top reads the keys from its end a batch at a time, past the keys its bounds leave out.
+            ["SELECT d FROM so WHERE w = 1 AND c = 7 AND d < 3000 ORDER BY d DESC LIMIT 2", "277\n247\n", "resident"],
+            // The tree orders the integers of a key column by value, after its other numbers: a bound seeks past the integers
+            // below it and still reads the others.
+            ["SELECT v FROM mk WHERE w = 1 AND v >= 2 ORDER BY v", "2.00\n3.25\n10.00\n100.00\n", "resident"],
+            // A column that is not an integer orders no walk (orderedWalks): the lookup reads its few rows and they are sorted.
+            ["SELECT v FROM mk WHERE w = 1 AND v >= -1 ORDER BY v DESC LIMIT 3", "100.00\n10.00\n3.25\n", "resident"],
+            ["SELECT v FROM mk WHERE w = 1 AND v > 2.5 ORDER BY v LIMIT 2", "3.25\n10.00\n", "resident"],
+            ["SELECT count(*) FROM so WHERE w = 1 AND d >= 3000", "100\n", "resident"],
+            ["BEGIN", "", ""],
+            ["INSERT INTO so VALUES (1, 5000, 7)", "", ""],
+            ["SELECT d FROM so WHERE w = 1 AND c = 7 ORDER BY d DESC LIMIT 1", "5000\n", "resident"],
+            ["ROLLBACK", "", ""],
+            // The walk reads the version each key has now: the row it read before is gone.
+            ["UPDATE so SET c = 8 WHERE w = 1 AND d = 3097", "", ""],
+            ["SELECT d FROM so WHERE w = 1 AND c = 7 ORDER BY d DESC LIMIT 1", "3067\n", "resident"],
+            ["SELECT d FROM so WHERE w = 1 AND c < 0 ORDER BY d DESC LIMIT 1", "", "resident"],
+            ["SELECT count(*) FROM so WHERE w = 1", "400\n", "resident"]
+        ];
+        for (const k of cases) {
+            const before = e.metrics.value(RESIDENT_PLANS);
+            expect(run(c, e, storage, policy, budget, k[0])).toEqual(k[1]);
+            expect(
+                k[0] + (e.metrics.value(RESIDENT_PLANS) > before ? " resident" : "")
+            ).toEqual(k[0] + (k[2] === "" ? "" : " resident"));
+        }
+    });
+}
+test("small lookups run resident", () => { smallLookups(); });
+/** COUNT(DISTINCT) over more input rows than half the statement's state allows at 64 bytes a pair runs on the resident
+ * executor: its typed groups count the pairs they hold (residentGroupState). Charged by the estimate, ClickBench's
+ * COUNT(DISTINCT UserID) at 100M rows took the disk strategy and passed 75 s. */
+function distinctResident(): void {
+    withStored(33554432, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE dr (x BIGINT, k BIGINT, y BIGINT)",
+                "INSERT INTO dr SELECT x, x % 7, x % 900 FROM generate_series(1::bigint, 60000::bigint) AS s(x)",
+                "CHECKPOINT",
+                "ANALYZE"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        const plan = run(
+            c, e, storage, policy, budget, "EXPLAIN ANALYZE SELECT k, COUNT(DISTINCT y) FROM dr GROUP BY k"
+        );
+        expect(plan.includes("shared pipeline")).toBe(true);
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT sum(u) FROM (SELECT k, COUNT(DISTINCT y) AS u FROM dr GROUP BY k) q"
+        )).toBe("6300\n");
+        // A task's pairs past its cached set's slots spill and come back in the merge (groups.vok PairSet.cache): 70,000
+        // pairs, each met three times 70,000 rows apart, are counted and summed once.
+        for (
+            const sql of [
+                "CREATE TABLE dp (x BIGINT, k BIGINT, y BIGINT)",
+                "INSERT INTO dp SELECT x, x % 7, (x * 7919) % 70000 FROM generate_series(1::bigint, 210000::bigint) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        let seen = new Map<i64, bool>(); let sums: Vec<i64> = new Array(7).fill(0); let counts: Vec<i64> = new Array(7).fill(0);
+        for (const x of range(1, 210001)) {
+            const k = x % 7;
+            const y = (x * 7919) % 70000;
+            if (!seen.has(k * 100000 + y)) { seen.set(k * 100000 + y, true); counts[k] += 1; sums[k] += y; }
+        }
+        let want = ""; for (const k of range(0, 7)) { want += `${k}|${counts[k]}|${sums[k]}\n`; }
+        expect(run(
+            c,
+            e,
+            storage,
+            policy,
+            budget,
+            "SELECT concat(k, '|', COUNT(DISTINCT y), '|', SUM(DISTINCT y)) FROM dp GROUP BY k ORDER BY k"
+        )).toEqual(want);
+    });
+}
+/** A recursion that never ends holds its rows whole: they are charged, and past the statement's memory and the engine's
+ * grant the statement fails alone as out of memory (exec.vok Held); the next statement runs. */
+test("a recursion without an end is refused alone", () => {
+    withStored(33554432, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        const grows = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t CROSS JOIN (VALUES (1), (2)) v(x)) SELECT count(*) FROM t";
+        expect(run(c, e, storage, policy, budget, grows).byteSlice(0, 55))
+            .toBe("error execution memory exceeded: a result held whole is");
+        expect(run(c, e, storage, policy, budget, "SELECT 1")).toBe("1\n");
+    });
+});
+test("distinct pairs run resident", () => { distinctResident(); });
+/** Typed groups past the statement's state take the engine's free grant once (exec.vok typedAggregate, Engine.grant) and
+ * give it back, so two such statements each read their input once; with the grant taken they read it in passes
+ * (pg_stat_vokdb.group_passes). The state the groups take differs by the task count and by whether their compiled
+ * kernel is loaded yet, so the test leaves a margin on both sides: in a 96 MB engine, 60,000 groups pass the
+ * statement's state and fit its grant with 2, 4 and 16 CPUs (measured 2026-12-09). A 32 MB engine sized at the edge
+ * of the grant took passes on a loaded host. */
+function grantedGroups(): void {
+    const groups = 60000;
+    // 7919 is prime: each of the groups gets 300000 / groups of the rows.
+    const want = `${groups * 1000000 + 300000 / groups}\n`;
+    withStored(100663296, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE gg (x BIGINT, k BIGINT)",
+                `INSERT INTO gg SELECT x, (x * 7919) % ${groups} FROM generate_series(1::bigint, 300000::bigint) AS s(x)`,
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        const q = "SELECT count(*) * 1000000 + max(n) FROM (SELECT k, count(*) AS n, sum(x) AS s FROM gg GROUP BY k) q";
+        const before = run(c, e, storage, policy, budget, "SELECT group_passes FROM pg_stat_vokdb");
+        expect(run(c, e, storage, policy, budget, q)).toEqual(want);
+        expect(run(c, e, storage, policy, budget, q)).toEqual(want);
+        expect(run(c, e, storage, policy, budget, "SELECT group_passes FROM pg_stat_vokdb")).toEqual(before);
+        expect(e.cold[0].meter.grants.load()).toBe(0);
+        // Other statements hold all the grant but the state this one reserves to start (exec.vok typedAggregate), and wait
+        // for as much again, which its own grant leaves them: these groups take passes. With the whole grant held the
+        // statement waits for it.
+        const pool = e.cold[0].meter.budget.load() / 3 * 2; let state = budget.stateBytes; if (state > pool) { state = pool; }
+        e.cold[0].meter.grants.store(pool - state); e.cold[0].meter.waiting.store(state);
+        expect(run(c, e, storage, policy, budget, q)).toEqual(want);
+        expect(run(c, e, storage, policy, budget, "SELECT group_passes FROM pg_stat_vokdb")).not.toBe(before);
+        e.cold[0].meter.waiting.store(0);
+    });
+}
+test("groups take the grant once", () => { grantedGroups(); });
+/** A text key from a join's output: its batches each have their own dictionary of the names they use, and two of one
+ * size must not share codes (exec.vok keyRunsGranted). TPC-H Q21 named a supplier by another one's count. The build
+ * side's 200,000 names come in several batches; the first half of the probe rows uses names 1 to 1000, the second
+ * 100001 to 101000, and n100500 has the most rows. */
+function joinedTextTop(): void {
+    withStored(268435456, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE dj (id INTEGER, name TEXT)",
+                "INSERT INTO dj SELECT x, 'n' || x FROM generate_series(1, 200000) AS s(x)",
+                "CREATE TABLE fj (x INTEGER, id INTEGER)",
+                "INSERT INTO fj SELECT x, CASE WHEN x <= 150000 THEN x % 1000 + 1 WHEN x <= 300000 THEN x % 1000 + 100001 ELSE 100500 END FROM generate_series(1, 305000) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        const body = "FROM fj JOIN dj ON fj.id = dj.id WHERE EXISTS (SELECT * FROM fj f2 WHERE f2.id = fj.id AND f2.x <> fj.x) GROUP BY name";
+        const all = run(c, e, storage, policy, budget, `SELECT concat(name, '|', count(*)) ${body} ORDER BY count(*) DESC, name`);
+        expect(all.split("\n")[0]).toBe("n100500|5150");
+        const top = run(c, e, storage, policy, budget, `SELECT concat(name, '|', count(*)) ${body} ORDER BY count(*) DESC, name LIMIT 2`);
+        expect(top).toEqual(all.split("\n").slice(0, 2).join("\n") + "\n");
+    });
+}
+test("a joined text key counts each batch's own codes", () => { joinedTextTop(); });

@@ -1,0 +1,294 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A filter over one batch as bits: each comparison, IS NULL and AND/OR/NOT of them becomes a
+// bit-packed truth (model/core/kernels.vok `Tri`), so the SIMD compare's result is never widened to a
+// column of 0 and 1, rows are counted by popcount and only the survivors are gathered. Only a
+// predicate that cannot fail on a row it would not reach (`harmless`) comes here; anything else
+// keeps the row-by-row lazy meaning of AND/OR in vm.vok. A comparison no typed kernel covers is
+// evaluated by `evalBatch` and read as bits, so the result is the batch evaluator's, bit for bit.
+import {Value} from "@vok/model/value";
+import {Texts, compactText, lowerBound} from "@vok/model/core/column";
+import {DbError} from "@vok/model/error";
+import {
+    bitsCmpInts,
+    bitsCmpFloats,
+    bitsCmpIntCols,
+    bitsCodeRange,
+    bitsCodeTable,
+    bitsOfBytes,
+    bitsOfFlags,
+    bitsAll,
+    bitsNone,
+    bitsAnd,
+    bitsMinus,
+    triLogic,
+    triNot,
+    Tri
+} from "@vok/model/core/kernels";
+import {decFloat, decOf, narrow, rescale, decCompare, decCoef} from "@vok/model/decimal";
+import {truth} from "@vok/model/sql/types/types";
+import {
+    X,
+    Reg,
+    Ctx,
+    evalBatch,
+    regAt,
+    harmless,
+    flipped,
+    dictHolds,
+    unitOfType,
+    temporalAs,
+    EQ,
+    NE,
+    GE,
+    AND,
+    OR,
+    NOT,
+    ISNULL,
+    COL
+} from "./vm.vok";
+import {Batch} from "@vok/model/sql/batch";
+
+/** The rows of `b` that every condition keeps; none when a condition may fail or is not one. */
+export function filterBits(pred: Vec<X>, b: Batch, ctx: Ctx): Option<bytes> throws DbError {
+    for (const p of pred) { if (!harmless(p)) { return undefined; } }
+    let keep = bitsAll(b.n);
+    for (const p of pred) {
+        const t = triOf(p, b, ctx);
+        keep = bitsAnd(keep, t.t);
+    }
+    return keep;
+}
+
+function triOf(x: X, b: Batch, ctx: Ctx): Tri throws DbError {
+    const n = b.n;
+    if (x.op === AND || x.op === OR) {
+        const l = triOf(x.kids[0], b, ctx);
+        const r = triOf(x.kids[1], b, ctx);
+        return triLogic(x.op === AND, l, r, n);
+    }
+    if (x.op === NOT) { return triNot(triOf(x.kids[0], b, ctx), n); }
+    if (x.op >= EQ && x.op <= GE) {
+        const l = evalBatch(x.kids[0], b, ctx);
+        const r = evalBatch(x.kids[1], b, ctx);
+        const t2 = compareBits(x.op, l, r, n);
+        if (t2 !== undefined) { return t2; }
+    }
+    if (x.op === ISNULL && x.kids[0].op === COL) {
+        const nulls = b.cols[x.kids[0].a].nullsOf();
+        if (nulls.length === 0) {
+            if (x.b === 1) { return { t: bitsAll(n), nul: b"" }; }
+            return { t: bitsNone(n), nul: b"" };
+        }
+        const isNull = bitsOfBytes(nulls, 0, n);
+        if (x.b === 1) { return { t: bitsMinus(bitsAll(n), isNull), nul: b"" }; }
+        return { t: isNull, nul: b"" };
+    }
+    return triOfReg(evalBatch(x, b, ctx), n);
+}
+
+/** `t` without its null rows, and the nulls as bits. */
+function withNulls(t: bytes, nulls: bytes, n: i64): Tri {
+    if (nulls.length === 0) { return { t: t, nul: b"" }; }
+    const nul = bitsOfBytes(nulls, 0, n);
+    return { t: bitsMinus(t, nul), nul: nul };
+}
+/** A register's truth as bits. */
+function triOfReg(r: Reg, n: i64): Tri {
+    switch (r.kind) {
+        case "one": { const v = r.v;
+            const t = truth(v);
+            if (t === 1) { return { t: bitsAll(n), nul: b"" }; }
+            if (t === 0) { return { t: bitsNone(n), nul: b"" }; }
+            return { t: bitsNone(n), nul: bitsAll(n) };
+        }
+        case "col": { const c = r.c;
+            if (c.kind === "int") {
+                const v = c.values;
+                const nulls = c.nulls;
+                return withNulls(bitsOfFlags(v, 0, n), nulls, n);
+            } break;
+        }
+        case "vals": { break; }
+    }
+    let flags: Vec<i64> = new Array(n).fill(0);
+    let nulls: bytes = new Array(n).fill(0u);
+    let any = false;
+    for (const i of range(0, n)) {
+        const t = truth(regAt(r, i));
+        if (t === 1) { flags[i] = 1; } else if (t < 0) { nulls[i] = 1u; any = true; }
+    }
+    if (!any) { nulls = b""; }
+    return withNulls(bitsOfFlags(flags, 0, n), nulls, n);
+}
+
+/** An integer or NUMERIC constant as a coefficient at `scale`, when it is exactly one that fits 64 bits. */
+function coefficientAt(v: Value, scale: i64): Option<i64> {
+    let d = decOf(0, 0);
+    if (v.kind === "int") {
+        const x = v.v;
+        d = decOf(x, 0);
+    } else if (v.kind === "decimal") {
+        d = v.d;
+    } else {
+        return undefined;
+    }
+    const r = rescale(d, scale);
+    if (r !== undefined) { if (narrow(r) && decCompare(r, d) === 0) { return decCoef(r); } }
+    return undefined;
+}
+/** A column against a non-null constant, or an integer column against another, in bits; none for
+ * every other pair, which the batch evaluator then decides. */
+export function compareBits(op: i64, l: Reg, r: Reg, n: i64): Option<Tri> {
+    switch (l.kind) {
+        case "one": {
+            switch (r.kind) {
+                case "col": { return compareBits(flipped(op), r, l, n); }
+                case "one": { break; }
+                case "vals": { break; }
+            }
+            return undefined;
+        }
+        case "col": { const c = l.c; const ty = l.ty;
+            const k = op - EQ;
+            switch (r.kind) {
+                case "one": { const v = r.v;
+                    if (v.isNull()) { return undefined; }
+                    switch (c.kind) {
+                        case "int": { const xs = c.values; const nulls = c.nulls;
+                            // A date or time against a constant exactly of its unit (vm.vok temporalCompare).
+                            const unit = unitOfType(ty);
+                            if (unit >= 0) {
+                                const s2 = temporalAs(v, unit);
+                                if (s2 !== undefined) {
+                                    return withNulls(bitsCmpInts(k, xs, 0, n, s2), nulls, n);
+                                } else {
+                                    return undefined;
+                                }
+                            }
+                            if (ty.name() !== "INT") { return undefined; }
+                            if (v.kind === "int") { return withNulls(bitsCmpInts(k, xs, 0, n, v.v), nulls, n); } break;
+                        }
+                        case "float": { const xs = c.values; const nulls = c.nulls;
+                            switch (v.kind) {
+                                case "float": {
+                                    const s = v.v;
+                                    return withNulls(bitsCmpFloats(k, xs, 0, n, s), nulls, n);
+                                }
+                                case "int": {
+                                    const s = v.v;
+                                    return withNulls(bitsCmpFloats(k, xs, 0, n, f64(s)), nulls, n);
+                                }
+                                // A decimal against a float is compared as a float (vm.vok floatsOf).
+                                case "decimal": { const d = v.d;
+                                    return withNulls(bitsCmpFloats(k, xs, 0, n, decFloat(d)), nulls, n);
+                                }
+                                case "null": { break; }
+                                case "text": { break; }
+                                case "boolean": { break; }
+                                case "vector": { break; }
+                                case "blob": { break; }
+                                case "temporal": { break; }
+                            } break;
+                        }
+                        case "text": {
+                            const codes = c.codes;
+                            const dict = c.dict;
+                            const sorted = c.sorted;
+                            const nn = c.nulls;
+                            // Equal or not to a text constant, with a dictionary (the segment's) larger than the rows: a sorted one
+                            // gives the constant's code by one search, and the rows compare codes; else each row's string
+                            // against it, with no pass over the dictionary (vm.vok textEquals). Each row's string took a tenth
+                            // of ClickBench Q22 (SearchPhrase <> '').
+                            if ((op === EQ || op === NE) && dict.size() > n) {
+                                switch (v.kind) {
+                                    case "text": { const s = v.v;
+                                        if (!s.startsWith("\u0003")) {
+                                            let flags: Vec<i64> = new Array(n).fill(0);
+                                            if (sorted) {
+                                                const at = lowerBound(dict, s);
+                                                const code = at < dict.size() && dict.equals(at, s) ? at : -1;
+                                                for (const i of range(0, n)) {
+                                                    if ((i64(codes[i]) === code) === (op === EQ)) { flags[i] = 1; }
+                                                }
+                                            } else {
+                                                for (const i of range(0, n)) {
+                                                    if (dict.equals(i64(codes[i]), s) === (op === EQ)) { flags[i] = 1; }
+                                                }
+                                            }
+                                            return withNulls(bitsOfFlags(flags, 0, n), nn, n);
+                                        } break;
+                                    }
+                                    case "null": { break; }
+                                    case "int": { break; }
+                                    case "float": { break; }
+                                    case "boolean": { break; }
+                                    case "vector": { break; }
+                                    case "decimal": { break; }
+                                    case "blob": { break; }
+                                    case "temporal": { break; }
+                                }
+                            }
+                            const value = compactText(c);
+                            if (value.kind === "text") {
+                                const cs = value.codes;
+                                const d = value.dict;
+                                const so = value.sorted;
+                                const tn = value.nulls;
+                                return withNulls(textBits(op, cs, d, so, v, n), tn, n);
+                            } break;
+                        }
+                        case "decimal": {
+                            const xs = c.values;
+                            const hs = c.highs;
+                            const scale = c.scale;
+                            const nulls = c.nulls;
+                            // Coefficients of one scale against a constant exactly at that scale.
+                            if (hs.length === 0 && scale >= 0) {
+                                const s3 = coefficientAt(v, scale);
+                                if (s3 !== undefined) { return withNulls(bitsCmpInts(k, xs, 0, n, s3), nulls, n); }
+                            } break;
+                        }
+                        case "vector": { break; }
+                        case "blob": { break; } case "mixed": { break; } } break;
+                }
+                case "col": { const c2 = r.c; const t2 = r.ty;
+                    if (c.kind === "int") {
+                        const xs = c.values; const xn = c.nulls;
+                        if (ty.name() !== "INT" || t2.name() !== "INT") { return undefined; }
+                        if (c2.kind === "int") {
+                            const ys = c2.values; const yn = c2.nulls;
+                            const nulls = orBytes(xn, yn, n);
+                            return withNulls(bitsCmpIntCols(k, xs, ys, 0, n), nulls, n);
+                        }
+                    } break;
+                }
+                case "vals": { break; }
+            } break;
+        }
+        case "vals": { break; }
+    }
+    return undefined;
+}
+function orBytes(a: bytes, b: bytes, n: i64): bytes {
+    if (a.length === 0) { return b; }
+    if (b.length === 0) { return a; }
+    let out: bytes = new Array(n).fill(0u);
+    for (const i of range(0, n)) { out[i] = a[i] | b[i]; }
+    return out;
+}
+/** A dictionary column against a constant: each distinct string is compared once, then the codes
+ * that hold are a range (equality, or any comparison on a sorted dictionary) or a table. */
+function textBits(op: i64, codes: Vec<u32>, dict: Texts, sorted: bool, v: Value, n: i64): bytes {
+    const table = dictHolds(op, dict, v);
+    let lo: i64 = -1; let hi: i64 = -1; let runs: i64 = 0; let prev = false;
+    for (const i of range(0, dict.size())) {
+        const holds = table[i] === 1u;
+        if (holds) { if (!prev) { runs += 1; lo = i; } hi = i; }
+        prev = holds;
+    }
+    if (runs === 0) { return bitsNone(n); }
+    if (runs === 1) { return bitsCodeRange(codes, 0, n, u64(lo), u64(hi)); }
+    return bitsCodeTable(codes, table, 0, n);
+}

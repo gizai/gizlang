@@ -1,0 +1,538 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: commits and reads with a storage context.
+import {IoError} from "vok/system";
+import * as Memory from "vok/memory";
+import {Value, decodeCredit} from "@vok/model/value";
+import {Reader, reader} from "@vok/storage/codec";
+import {OpeningCleanup, openingCleanup} from "./log.vok";
+import {PageCache, ResourcePolicy, resourcePolicy, resources, ResourceContext, ResourceLease} from "@vok/storage/disk";
+import {Span, StoredRow, StoredScan, INF} from "./table.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {
+    ioFault,
+    Tx,
+    emptyOps,
+    ownDropped,
+    ownAt,
+    Engine,
+    READ_SCOPE,
+    CommitEncoding,
+    recordHead,
+    readOpWithin,
+    readOpIn,
+    validateJournal,
+    Inspected,
+    recoveryError,
+    PreparedState,
+    PreparedLife,
+    PreparedCommit,
+    StorageContext,
+    requireReadContext,
+    StoredTxIndexScan,
+    ownRowBytes,
+    StoredTxScan,
+    StoredTxPoll,
+    StoredTxBlockPoll
+} from "./engine.vok";
+
+/** A bounded physical prepare followed by the existing WAL/group-sync owner. This API does
+ * not acknowledge durability: its successful sequence still requires syncWithStorage. Whatever the outcome, TX ends: its
+ * snapshot pin and locks go (a query scope keeps its pin, for the read it belongs to). Callers abandoned it after some
+ * failures and not after others, and a refused commit kept its pin. */
+export function Engine.commitWithContext(
+    self: mut Engine, tx: Tx, storage: mut StorageContext, policy: ResourcePolicy
+): i64 throws DbError {
+    // A transaction that wrote nothing and has no reads to validate publishes nothing: it ends its pin, with no commit grant
+    // or prepared commit (a read-only autocommit statement spent 3.6% of its time committing).
+    if (tx.ops.length === 0 && tx.checks.length === 0 && tx.isolation !== READ_SCOPE && tx.ops.revision > 0) {
+        self.abandon(tx);
+        storage.require();
+        return 0;
+    }
+    // Key mutations commit first: their batch took its sequence before this commit takes one (Engine.sealHot).
+    if (self.hot.length > 0) { self.sealHot(storage.pending); }
+    let prepared: PreparedCommit | undefined = undefined;
+    try {
+        const p = self.prepareCommitWithContext(tx, storage, policy);
+        prepared = p;
+    } catch (error) {
+        if (tx.isolation !== READ_SCOPE) { self.abandon(tx); }
+        throw error;
+    }
+    let ready = prepared!;
+    try {
+        const sequence = self.publishPreparedCommit(ready, storage);
+        return sequence;
+    } catch (error) {
+        if (ready.needsCleanup()) { try { self.cancelPreparedCommitWithContext(ready, storage); } catch {} }
+        throw error;
+    }
+}
+export function PreparedCommit.keep(self: PreparedCommit, state: PreparedState): void {
+    Memory.store(
+        self._life, Option.some<PreparedLife>({identity: state.identity, lease: state.lease, phase: state.phase})
+    );
+}
+function preparedCommit(state: PreparedState): PreparedCommit {
+    return {
+        _life: Memory.create(
+            Option.some<PreparedLife>({identity: state.identity, lease: state.lease, phase: state.phase})
+        ),
+        _body: state
+    };
+}
+export function PreparedCommit.closed(self: PreparedCommit): bool {
+    const life = Memory.load(self._life);
+    return (life === undefined) || life.phase !== 0;
+}
+export function PreparedCommit.needsCleanup(self: PreparedCommit): bool {
+    return Memory.load(self._life) !== undefined;
+}
+export function Engine.prepareCommitWithContext(
+    self: mut Engine, tx: Tx, storage: mut StorageContext, policy: ResourcePolicy
+): PreparedCommit throws DbError {
+    storage.require();
+    self.sealHot(storage.pending);
+    const canonical =
+        resourcePolicy(policy.memory, policy.temporary).mapErr(ioFault);
+    if (canonical !== policy) {
+        throw dbError({ kind: "limit" }, "stored commit requires the canonical actor resource policy");
+    }
+    // The grant holds what the commit writes (its operations and their encoding), not a whole statement's credit.
+    let bytes = tx.ops.byteLength() * 4 + 65536; if (bytes > policy.queryBytes) { bytes = policy.queryBytes; }
+    const scope = storage.scope; const need = bytes;
+    const grant = (ResourceContext.scoped(scope).reserve(need, 0)).mapErr(ioFault);
+    try {
+        const prepared = self.prepareCommitContextAdmitted(tx, storage, policy, grant);
+        return prepared;
+    } catch (error) {
+        try { ({ kind: "scoped", scope: storage.scope } satisfies ResourceContext).release(grant); } catch {}
+        throw error;
+    }
+}
+export function PreparedCommit.require(
+    self: PreparedCommit, storage: StorageContext, active: bool
+): PreparedState throws DbError {
+    storage.require(); const credits: ResourceContext = { kind: "scoped", scope: storage.scope };
+    const found = Memory.load(self._life);
+    if (found === undefined) { throw dbError({ kind: "conflict" }, "prepared commit was consumed"); }
+    const life = found;
+    let state = self._body;
+    state.identity = life.identity;
+    state.lease = life.lease;
+    state.phase = life.phase;
+    if (state.identity !== storage.pending.identity || (active && state.phase !== 0) || !credits.valid(state.lease)) {
+        throw dbError({ kind: "conflict" }, "prepared commit belongs to another actor or is retiring");
+    }
+    return state;
+}
+export function Engine.cancelPreparedCommitWithContext(
+    self: mut Engine, prepared: mut PreparedCommit, storage: mut StorageContext
+): bool throws DbError {
+    let state = prepared.require(storage, false);
+    if (state.phase === 0) { state.phase = 1; prepared.keep(state); }
+    try { return self.closePreparedCommit(prepared, state, storage); } finally { prepared._body = state; }
+}
+function Engine.closePreparedCommit(
+    self: mut Engine, prepared: PreparedCommit, state: mut PreparedState, storage: mut StorageContext
+): bool throws DbError {
+    let credits: ResourceContext = { kind: "scoped", scope: storage.scope };
+    const lease = state.lease;
+    state.encoding = {sequence: 0, ops: emptyOps(), sections: [], decoded: []};
+    Memory.store(prepared._life, undefined);
+    try {
+        credits.release(lease);
+    } catch (error) {
+        self.stop(`stored commit admission release failed: ${error.message()}`);
+        throw dbError({ kind: "stopped" }, self.failed);
+    }
+    return true;
+}
+/** A changed cut refuses before pending WAL or logical state is mutated. */
+function Engine.publishPreparedCommit(
+    self: mut Engine, prepared: mut PreparedCommit, storage: mut StorageContext
+): i64 throws DbError {
+    let state = prepared.require(storage, true);
+    if (state.encoding.sequence !== 0) {
+        const log = self.log; log.requirePublished().mapErr(ioFault);
+    }
+    if (state.encoding.sequence !== 0 && (self.failed !== "" || self.standby)) {
+        throw dbError({ kind: "stopped" }, "prepared publication requires a healthy authorized writer");
+    }
+    if (
+        self.clock !== state.clock
+            || self.catalog !== state.catalog
+            || self.log.end !== state.end
+            || self.nextSegment !== state.nextSegment
+    ) {
+        throw dbError({ kind: "conflict" }, "prepared commit source changed before publication");
+    }
+    const plan = state.encoding;
+    state.phase = 1;
+    prepared.keep(state);
+    if (plan.sequence !== 0) { self.queueStoredPlan(plan, storage.pending); }
+    state.phase = 2; prepared.keep(state);
+    if (plan.sequence !== 0) { self.finishCommit(plan); }
+    try { self.closePreparedCommit(prepared, state, storage); } finally { prepared._body = state; }
+    return plan.sequence;
+}
+/** The actor's checkpoint after a synced commit when the changed rows call for one: it bounds the WAL a reopen
+ * replays. A background server checkpoints from its own loop instead. */
+export function Engine.checkpointDueWithContext(
+    self: mut Engine, storage: mut StorageContext, policy: ResourcePolicy
+): i64 throws DbError {
+    if (self.background || self.failed !== "" || !self.checkpointDue()) { return self.committed; }
+    return self.checkpointWithContext(storage);
+}
+/** A checkpoint through the actor's storage: its pending WAL is synced first. */
+export function Engine.checkpointWithContext(
+    self: mut Engine, storage: mut StorageContext
+): i64 throws DbError {
+    storage.require();
+    const log = self.log; log.requirePublished().mapErr(ioFault);
+    self.syncWithStorage(storage.pending);
+    return self.checkpointNow();
+}
+function Engine.prepareCommitContextAdmitted(
+    self: mut Engine, tx: Tx, storage: mut StorageContext, policy: ResourcePolicy, grant: ResourceLease
+): PreparedCommit throws DbError {
+    // The only caller (prepareCommitWithContext) checked the storage and the canonical policy.
+    if (
+        tx.ops.length > policy.queryRows
+            || tx.ops.byteLength() > policy.queryBytes
+            || policy.queryRows <= 0
+            || policy.queryBytes < 4096
+            || policy.pageBytes < 256
+            || policy.pageBytes > 1048576
+    ) {
+        throw dbError({ kind: "limit" }, "stored commit exceeds the actor's canonical resource policy");
+    }
+    self.requireStoredSnapshotPin(tx);
+    const plan = self.prepareCommitIn(tx, policy.queryBytes);
+    return preparedCommit(
+        {
+            encoding: plan,
+            clock: self.clock,
+            catalog: self.catalog,
+            end: self.log.end,
+            nextSegment: self.nextSegment,
+            identity: storage.pending.identity,
+            lease: grant,
+            phase: 0
+        }
+    );
+}
+/** The canonical parser inspects decoded work without growing vectors, then materializes
+ * one bounded commit. No record is physically prepared until its entire appendix validates. */
+export function Engine.storedRecord(
+    self: Engine, r: mut Reader, lsn: i64, policy: ResourcePolicy
+): CommitEncoding throws DbError {
+    if (r.length > policy.queryBytes) {
+        throw dbError({ kind: "limit" }, "stored replay record exceeds actor query credit");
+    }
+    const head = recordHead(r);
+    const count = r.count(2);
+    const start = r.at;
+    if (
+        r.bad || head.ts <= self.clock || head.ts > 4611686018427387903 || head.journal < 0 || head.journal > r.length
+    ) {
+        throw recoveryError(r, lsn);
+    }
+    if (count > policy.queryRows) {
+        throw dbError({ kind: "limit" }, "stored replay operations exceed actor row credit");
+    }
+    let preflight = decodeCredit(policy.queryBytes / 64, policy.queryBytes);
+    for (const i of range(0, count)) {
+        readOpWithin(r, preflight, false);
+        if (r.bad) {
+            if (preflight.refused) {
+                throw dbError({ kind: "limit" }, "stored replay decoded work exceeds actor credit");
+            }
+            throw recoveryError(r, lsn);
+        }
+    }
+    const end = r.at;
+    if (head.journal !== 0) {
+        if (head.journal !== r.at) { throw recoveryError(r, lsn); }
+        validateJournal(r, count, head.ts, 0, policy.queryBytes / 64, policy.queryBytes);
+    }
+    if (r.bad || !r.done()) { throw recoveryError(r, lsn); }
+    r.at = start;
+    let work = decodeCredit(policy.queryBytes / 64, policy.queryBytes);
+    let ops = emptyOps();
+    let state = new Map<string, bool>();
+    for (const i of range(0, count)) {
+        const op = readOpWithin(r, work, true);
+        if (r.bad) { throw recoveryError(r, lsn); }
+        self.checkDecodedOp(op, state);
+        ops.push(op);
+    }
+    if (r.at !== end) { throw recoveryError(r, lsn); }
+    return {sequence: head.ts, ops: ops, sections: [], decoded: []};
+}
+/** Contextful reads do not decode unrelated rows/columns or rebuild resident indexes. */
+export function Engine.scanStoredContext(
+    self: Engine, tx: mut Tx, name: string, credits: ResourceContext
+): StoredScan throws DbError {
+    self.requireStoredReadPin(tx);
+    const found = self.names.get(name);
+    if (found === undefined) { throw dbError({ kind: "missing" }, `no such table: ${name}`); }
+    tx.reads.push({ kind: "scan", table: name });
+    const snapshot = tx.snapshot; const index: i64 = found;
+    return (self.tables[index].scanStoredContext(credits, snapshot)).mapErr(ioFault);
+}
+const OPENING_CLEANUP_BYTES: i64 = 4096;
+/** A failed opening's cleanup, held by reference: it is rare, and inline it would double the
+ * flattened size of every record that holds a StorageContext. */
+function heldCleanup(cleanup: Option<OpeningCleanup>): Option<Ref<OpeningCleanup>> {
+    const value = cleanup;
+    if (value === undefined) { return undefined; } else { return Memory.create(value); }
+}
+export function StorageContext.require(self: StorageContext): bool throws DbError {
+    if (self.closed || self.cache.isClosed()) {
+        throw dbError({ kind: "stopped" }, "physical storage context is closed");
+    }
+    if (self.openingFault !== undefined) { throw self.openingFault!; }
+    return true;
+}
+/** The resource context of an open storage context's scope. */
+export function StorageContext.resources(self: StorageContext): ResourceContext throws DbError {
+    self.require();
+    return ResourceContext.scoped(self.scope);
+}
+/** A secondary opening (such as legacy import) uses this same original actor slot. */
+export function StorageContext.prepareLogOpening(self: mut StorageContext): bool throws DbError {
+    self.require();
+    if (self.openingGrant !== undefined || self.openingCleanup !== undefined) {
+        throw dbError({ kind: "conflict" }, "opening cleanup still owns its original admission");
+    }
+    const scope = self.scope; const grant: ResourceLease = (ResourceContext.scoped(scope).reserve(OPENING_CLEANUP_BYTES, 0)).mapErr(ioFault);
+    self.openingGrant = grant;
+    return true;
+}
+export function StorageContext.prepareOpening(self: mut StorageContext): bool throws DbError {
+    self.requireUnopened();
+    return self.prepareLogOpening();
+}
+function StorageContext.releaseOpeningGrant(self: mut StorageContext): bool throws DbError {
+    if (self.openingGrant !== undefined) {
+        const context: ResourceContext = { kind: "scoped", scope: self.scope }; const grant = self.openingGrant!;
+        if (!(context.release(grant).mapErr(ioFault))) {
+            throw dbError({ kind: "io" }, "opening admission release did not succeed");
+        }
+        self.openingGrant = undefined;
+    }
+    return true;
+}
+/** Opening ownership is transferred before its stack unwinds, even at zero free credit. */
+export function StorageContext.failOpening(
+    self: mut StorageContext, error: DbError, cleanup: Option<OpeningCleanup>
+): Inspected throws DbError {
+    self.openingCleanup = heldCleanup(cleanup);
+    if (cleanup !== undefined) {
+        self.openingFault = error;
+    } else {
+        try { self.releaseOpeningGrant(); } catch { self.openingFault = error; }
+    }
+    throw error;
+}
+export function StorageContext.finishOpening(
+    self: mut StorageContext, opened: Inspected, cleanup: Option<OpeningCleanup>
+): Inspected throws DbError {
+    self.openingCleanup = heldCleanup(cleanup);
+    try {
+        self.releaseOpeningGrant();
+    } catch (error) {
+        self.openingCleanup = heldCleanup(openingCleanup(opened.engine.log, undefined));
+        self.openingFault = error;
+        throw error;
+    }
+    self.opened = true;
+    return opened;
+}
+/** Validate original ownership before IO; a foreign issuer cannot consume this retry owner. */
+export function StorageContext.retryOpeningCleanup(self: mut StorageContext): bool throws DbError {
+    if (self.closed) { throw dbError({ kind: "stopped" }, "physical storage context is closed"); }
+    let context: ResourceContext = { kind: "scoped", scope: self.scope };
+    if (
+        (self.openingCleanup !== undefined && self.openingGrant === undefined)
+            || (self.openingGrant !== undefined && !context.valid(self.openingGrant!))
+    ) {
+        throw dbError({ kind: "conflict" }, "opening cleanup requires its original live admission");
+    }
+    if (self.openingCleanup !== undefined) {
+        const held = self.openingCleanup!;
+        let cleanup = Memory.take(held); let closeError: IoError | undefined = undefined;
+        try { cleanup.dispose(); } catch (e) { closeError = e; } finally { Memory.store(held, cleanup); }
+        if (closeError !== undefined) { throw ioFault(closeError); }
+        self.openingCleanup = undefined;
+    }
+    self.releaseOpeningGrant();
+    self.openingFault = undefined;
+    return true;
+}
+/** Opening or restoring must establish one new Engine ownership, before any file mutation. */
+export function StorageContext.requireUnopened(self: StorageContext): bool throws DbError {
+    self.require();
+    if (self.opened) {
+        throw dbError({ kind: "conflict" }, "physical storage context already owns an opened Engine");
+    }
+    return true;
+}
+/** A point read of a version in memory (Table.residentValues), with no physical row lease: a statement's row reads in
+ * memory as a prepared point read does (db/server/server.vok pointUnit). None when the transaction wrote the key or its
+ * catalog, or the version is in a cold segment or a key run, which getWithContext reaches. RECORD: the read is recorded. */
+export function Engine.residentRow(
+    self: Engine, tx: mut Tx, name: string, key: Value, record: bool
+): Option<Option<Vec<Value>>> {
+    if (tx.catalog || ownAt(tx, name, key) >= 0 || ownDropped(tx, name)) { return undefined; }
+    const i = self.names.get(name);
+    if (i === undefined) { return undefined; } else {
+        let all: Vec<i64>= []; for (const c of range(0, self.tables[i].schema.columns.length)) { all.push(c); }
+        const row = self.tables[i].residentValues(key, tx.snapshot, all);
+        if (row === undefined) {
+            return undefined;
+        } else {
+            if (record) { tx.reads.push({ kind: "key", table: name, key }); }
+            return Option.some(row);
+        }
+    }
+}
+export function Engine.getWithContext(
+    self: Engine, tx: mut Tx, name: string, key: Value, storage: mut StorageContext, maxBytes: i64
+): Option<StoredRow> throws DbError {
+    let context = storage.resources();
+    return self.getContext(tx, name, key, storage.cache, context, maxBytes);
+}
+export function Engine.scanTxIndexWithContext(
+    self: Engine,
+    tx: mut Tx,
+    name: string,
+    index: string,
+    storage: mut StorageContext,
+    columns: Vec<i64>,
+    spans: Vec<Span>,
+    descending: bool,
+    maxKeyBytes: i64,
+    maxStateBytes: i64
+): StoredTxIndexScan throws DbError {
+    let context = storage.resources();
+    return self.scanTxIndexContext(tx, name, index, context, columns, spans, descending, maxKeyBytes, maxStateBytes);
+}
+export function Engine.nextTxIndexWithContext(
+    self: Engine,
+    tx: Tx,
+    scan: mut StoredTxIndexScan,
+    storage: mut StorageContext,
+    maxWorkRows: i64,
+    maxBytes: i64,
+    maxRows: i64
+): StoredTxPoll throws DbError {
+    let context = storage.resources();
+    return self.nextTxIndexContext(tx, scan, context, maxWorkRows, maxBytes, maxRows);
+}
+export function StoredTxIndexScan.close(
+    self: mut StoredTxIndexScan, storage: mut StorageContext
+): bool throws DbError {
+    let context = storage.resources();
+    return self.closeContext(context);
+}
+export function Engine.scanTxColumnsWithContext(
+    self: Engine, tx: mut Tx, name: string, storage: mut StorageContext, columns: Vec<i64>
+): StoredTxScan throws DbError {
+    let context = storage.resources();
+    return self.scanTxColumnsContext(tx, name, storage.cache, context, columns);
+}
+export function Engine.nextTxBlockWithContext(
+    self: Engine,
+    tx: Tx,
+    scan: mut StoredTxScan,
+    storage: mut StorageContext,
+    maxRows: i64,
+    maxWorkRows: i64,
+    maxBytes: i64
+): StoredTxBlockPoll throws DbError {
+    let context = storage.resources();
+    return self.nextTxBlockContext(tx, scan, storage.cache, context, maxRows, maxWorkRows, maxBytes);
+}
+export function StoredTxScan.close(self: mut StoredTxScan, storage: mut StorageContext): bool throws DbError {
+    let context = storage.resources();
+    return self.closeContext(context);
+}
+export function Engine.getContext(
+    self: Engine,
+    tx: mut Tx,
+    name: string,
+    key: Value,
+    cache: mut PageCache,
+    context: ResourceContext,
+    maxBytes: i64
+): Option<StoredRow> throws DbError {
+    requireReadContext(cache, context);
+    // The column list is the schema's width, which the schema already admitted; a lease for it was a reserve and a release
+    // on every whole-row point read.
+    const schema = self.storedSchema(tx, name);
+    let columns: Vec<i64>= [];
+    for (const column of range(0, schema.columns.length)) { columns.push(column); }
+    return self.getColumnsContext(tx, name, key, cache, context, columns, maxBytes);
+}
+/** The same registered cut and own-write decoder serve resident and cold selected points. */
+export function Engine.getColumnsContext(
+    self: Engine,
+    tx: mut Tx,
+    name: string,
+    key: Value,
+    cache: mut PageCache,
+    context: ResourceContext,
+    columns: Vec<i64>,
+    maxBytes: i64
+): Option<StoredRow> throws DbError {
+    requireReadContext(cache, context);
+    const schema = self.storedSchema(tx, name);
+    for (const column of columns) {
+        if (column < 0 || column >= schema.columns.length) {
+            throw dbError({ kind: "schema" }, "selected point column is outside its schema");
+        }
+    }
+    if (maxBytes < 256) { throw dbError({ kind: "limit" }, "selected point requires row credit"); }
+    const own = ownAt(tx, name, key);
+    if (own >= 0) {
+        let r = tx.ops.reader(own);
+        let credit = decodeCredit(maxBytes / 64, maxBytes);
+        const op = readOpIn(r, credit, true, columns);
+        if (r.bad || !r.done()) {
+            throw dbError({ kind: "limit" }, "selected own point exceeds row credit or is malformed");
+        }
+        switch (op.kind) {
+            case "put": {
+                const row = op.row;
+                const lease =
+                    context.reserve(ownRowBytes(row, maxBytes), 0).mapErr(ioFault);
+                tx.reads.push({ kind: "key", table: name, key });
+                return {values: row, begin: tx.snapshot, end: INF, location: -1 - own, lease: lease};
+            }
+            case "delete": {
+                tx.reads.push({ kind: "key", table: name, key });
+                return undefined;
+            }
+            case "schema": { break; }
+            case "drop": { break; }
+            case "object": { break; }
+        }
+        throw dbError({ kind: "corrupt" }, "own point pointer does not refer to a row mutation");
+    }
+    // Without its own DDL the transaction reads the stored table in place: contextTable returns a copy, which dups each of
+    // the Table's fields (a fifth of a KV SET's point read, as Engine.sees found for a point query).
+    let found: StoredRow | undefined = undefined; const stored = self.names.get(name);
+    if (!tx.catalog && stored !== undefined) {
+        found = (self.tables[stored].getStoredColumnsContext(key, tx.snapshot, cache, context, columns, maxBytes)).mapErr(ioFault);
+    }
+    else {
+        const table = self.contextTable(tx, name);
+        found = table.getStoredColumnsContext(key, tx.snapshot, cache, context, columns, maxBytes).mapErr(ioFault);
+    }
+    tx.reads.push({ kind: "key", table: name, key });
+    return found;
+}

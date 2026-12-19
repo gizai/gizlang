@@ -1,0 +1,348 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/complexsync/model: ComplexSync (LatentSync): a video's mouth redrawn to say other speech.
+//
+// The face of each frame is found (InsightFace), its box steadied over the frames (a Kalman filter, as LatentSync's
+// DeepSORT track of one face) and cut out as a 512 x 512 square (the box widened 0.3 of its side up and 1 down). Below
+// the nose, between the outermost of the 68 points, a rectangle is masked. Stable Diffusion's VAE gives the latents of
+// the masked face and of the whole face; with one noise for every frame and the frame's speech (Whisper's states of
+// 10 audio frames around it), the stage 1 weights denoise windows of 16 frames in DDIM steps, 3 frames shared with the next window: each
+// step the UNet predicts a window's noise three times (plain, with the speech, with its motion modules), the speech
+// pulls 3 times and the motion half, and a frame's latents are the mean of its windows'. The one-step stage 3 weights
+// are the fast way, and the default: one pass a window from step 999. They mostly
+// redraw the mouth the video shows, whatever the speech (2026-11-27, the same from their authors' code).
+// The decoded face replaces the cut-out where the mask
+// spreads (dilated by 10 pixels, blurred), and the cut-out goes back into the frame. A video shorter than the speech
+// plays forward, then backward, and so on.
+import * as Math from "vok/math";
+import * as Mp4 from "vok/mp4";
+import * as Task from "vok/task";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {resampled, shifted} from "../../netops/resize.vok";
+import * as Vae from "../../parts/vae.vok";
+import * as Whisper from "../../parts/whisper.vok";
+import * as Aac from "../../video/aac.vok";
+import * as Decode from "../../video/decode.vok";
+import * as Frames from "../../video/frames.vok";
+import * as Faces from "../insightface/faces.vok";
+import * as Unet from "./unet.vok";
+import {UNUSABLE} from "../../parts/stack.vok";
+
+export const MODEL = "complexsync";
+export const FPS: i64 = 25;
+/** The most bytes of a video's source frames a job holds (a 1080p video of the longest speech fits). */
+const FRAMES_BYTES: i64 = 20 << 30;
+/** The files of a model folder. */
+const UNET = "stage3.pt"; const FINE = "stage1.pt"; const WHISPER = "whisper-tiny.safetensors"; const VAE = "sd-vae-ft-mse.safetensors";
+const FACES = "buffalo_l";
+const SIZE: i64 = 512;
+const WINDOW: i64 = 16;
+/** The frames two windows share, and how many frames earlier the windows start at each step.  */
+const OVERLAP: i64 = 3; const SHIFT: i64 = 5;
+/** The frames before the first that the face's track sees (copies of it), to settle. */
+const SETTLE: i64 = 4;
+/** The audio frames (50 a second) a video frame hears: 4 before its own to 5 after. */
+const HEARD: i64 = 10;
+/** The DDIM steps by default, of the TRAINED the model learned (its authors run 12; 6 draw the same mouths and 4 leave
+ * marks: 2026-11-27, a still face and a talking one), and how far the speech pulls a step (its guidance: at 3 the
+ * lips pucker and stand out with a ridge over the upper lip, at 1.5 they are calm; one clip, one seed, 2026-11-27). */
+export const STEPS: i64 = 6; const TRAINED: i64 = 1000; export const GUIDANCE = 1.5;
+/** The step the one-step weights start from. */
+const ONCE: i64 = 999;
+/** Stable Diffusion's latent scale. */
+const SCALE = 0.18215;
+/** The rows below the mouth mask's rectangle, and the dilation and blur of the mask's edge. */
+const CHIN: i64 = 60;
+const SPREAD: i64 = 10;
+/** The rows and columns at the cut-out's edge that stay the frame's. */
+const INSET: i64 = 10;
+const QUALITY: i64 = 22;
+
+export type ComplexSync = {
+    gpu: Gpu; unet: Unet.Unet; fine: Unet.Unet; whisper: Whisper.Whisper; encoder: Vae.Encoder; decoder: Vae.ImageDecoder;
+    faces: Faces.Faces;
+};
+/** ComplexSync of `folder` (stage1.pt, whisper-tiny.safetensors, sd-vae-ft-mse.safetensors, buffalo_l/) on `gpu`. */
+export function load(folder: string, gpu: Gpu): ComplexSync throws string {
+    const some: Option<Gpu> = gpu;
+    return {
+        gpu: gpu, unet: Unet.load(`${folder}/${UNET}`, gpu), fine: Unet.load(`${folder}/${FINE}`, gpu), whisper: Whisper.load(`${folder}/${WHISPER}`, some),
+        encoder: Vae.loadEncoder(`${folder}/${VAE}`, some), decoder: Vae.loadImageDecoder(`${folder}/${VAE}`, some),
+        faces: Faces.faces(`${folder}/${FACES}`, gpu)
+    };
+}
+
+// ---- The face's track ----
+
+/** A frame's cut-out: crop pixel (x, y) is frame pixel ((x - tx) / k, (y - ty) / k); the 68 points in the crop. */
+type Cut = { k: f64; tx: f64; ty: f64; points: Vec<i64>; };
+/** One coordinate of the track (DeepSORT's Kalman filter, whose 8 states fall into 4 such pairs): its value and
+ * speed and their covariance. */
+type Pair = { p: f64; v: f64; pp: f64; pv: f64; vv: f64; };
+/** DeepSORT's noise of a position and of a speed, a fraction of the box's height (the aspect's are fixed). */
+const PLACE = 0.05; const SPEED = 0.00625;
+
+/** The track after a sight of a face's box (DeepSORT's predict, then update; the first sight starts it). */
+function followed(track: Vec<Pair>, box: Vec<f64>): Vec<Pair> {
+    // DeepSORT's box: the detector's, to whole pixels, as tall as it is wide.
+    const x0 = f64(i64(box[0])); const y0 = f64(i64(box[1])); const side = f64(i64(box[2]) - i64(box[0]));
+    const seen = [x0 + side / 2, y0 + side / 2, 1.0, side];
+    let next: Vec<Pair> = [];
+    if (track.length === 0) {
+        for (const c of range(0, 4)) {
+            const a = c === 2; const sp = a ? 1.0e-2 : 2 * PLACE * side; const sv = a ? 1.0e-5 : 10 * SPEED * side;
+            next.push({ p: seen[c], v: 0.0, pp: sp * sp, pv: 0.0, vv: sv * sv });
+        }
+        return next;
+    }
+    const before = track[3].p;
+    for (const c of range(0, 4)) {
+        const a = c === 2; const qp = a ? 1.0e-2 : PLACE * before; const qv = a ? 1.0e-5 : SPEED * before;
+        const t = track[c];
+        next.push({ p: t.p + t.v, v: t.v, pp: t.pp + 2 * t.pv + t.vv + qp * qp, pv: t.pv + t.vv, vv: t.vv + qv * qv });
+    }
+    const after = next[3].p;
+    for (const c of range(0, 4)) {
+        const r = c === 2 ? 0.1 : PLACE * after; const t = next[c]; const s = t.pp + r * r;
+        const e = seen[c] - t.p;
+        next[c] = { p: t.p + t.pp / s * e, v: t.v + t.pv / s * e, pp: t.pp - t.pp * t.pp / s, pv: t.pv - t.pp * t.pv / s, vv: t.vv - t.pv * t.pv / s };
+    }
+    return next;
+}
+/** The cut-out of the track's box (to whole pixels), widened: 0.3 of its width up, 1 down, as wide as tall; the
+ * face's points in it. */
+function cutOf(track: Vec<Pair>, points: Vec<f64>): Cut {
+    const bh = track[3].p; const bw = track[2].p * bh;
+    const left = i64(track[0].p - bw / 2); const top = i64(track[1].p - bh / 2);
+    const right = i64(track[0].p - bw / 2 + bw); const bottom = i64(track[1].p - bh / 2 + bh);
+    const width = f64(right - left); const cx = f64(left + right) / 2;
+    const y0c = i64(f64(top) - width * 0.3); const y1c = i64(f64(bottom) + width * 1.0);
+    const crop = f64(y1c - y0c);
+    const x0c = i64(cx - crop / 2); const x1c = i64(cx + crop / 2);
+    // The least-squares similarity of the box's corners to the crop's (skimage's), then to SIZE pixels.
+    const sw = f64(x1c - x0c); const sh = crop; const fit = crop * (sw + sh) / (sw * sw + sh * sh);
+    const k = f64(SIZE) / crop * fit;
+    const tx = f64(SIZE) / crop * (crop / 2 - fit * f64(x0c + x1c) / 2);
+    const ty = f64(SIZE) / crop * (crop / 2 - fit * f64(y0c + y1c) / 2);
+    let at: Vec<i64> = [];
+    for (const p of range(0, points.length / 2)) { at.push(i64(k * points[2 * p] + tx)); at.push(i64(k * points[2 * p + 1] + ty)); }
+    return { k: k, tx: tx, ty: ty, points: at };
+}
+
+// ---- Masks and pictures (on the GPU) ----
+
+function num(v: f64): TensorLazy.Lazy { return TensorLazy.lazy(TensorCore.scalar(v)); }
+/** What every frame's masks read, made once: the pixel rows ([SIZE, 1]) and columns ([1, SIZE]), the latents' (every
+ * 8th pixel), the blur's weights and where the cut-out goes back ([1, SIZE, SIZE]). */
+type Kit = { y: Tensor; x: Tensor; y8: Tensor; x8: Tensor; blur: Tensor; inside: Tensor; };
+function kit(g: Gpu): Kit {
+    const at = (n: i64, by: f64, shape: Vec<i64>): Tensor =>
+        TensorLazy.lazy(placedOn(TensorCore.arange(n), g)).mul(num(by)).eval().reshape(shape);
+    const y = at(SIZE, 1.0, [SIZE, 1]); const x = at(SIZE, 1.0, [1, SIZE]);
+    return {
+        y: y, x: x, y8: at(SIZE / 8, 8.0, [SIZE / 8, 1]), x8: at(SIZE / 8, 8.0, [1, SIZE / 8]),
+        blur: TensorCore.fromData([SIZE, SIZE], blurred()).on(g),
+        inside: within(y, INSET, SIZE - 1 - INSET).mul(within(x, INSET, SIZE - 1 - INSET)).eval().reshape([1, SIZE, SIZE])
+    };
+}
+/** 1 where v is in [lo, hi] (whole numbers), else 0. */
+function within(v: Tensor, lo: i64, hi: i64): TensorLazy.Lazy {
+    return TensorLazy.lazy(v).greater(num(f64(lo) - 0.5)).mul(num(f64(hi) + 0.5).greater(TensorLazy.lazy(v)));
+}
+/** How far v is outside [lo, hi]. */
+function beyond(v: Tensor, lo: i64, hi: i64): TensorLazy.Lazy {
+    return num(f64(lo)).sub(TensorLazy.lazy(v)).relu().add(TensorLazy.lazy(v).sub(num(f64(hi))).relu());
+}
+/** OpenCV's 21-tap Gaussian of sigma 10 as weights [SIZE, SIZE] (zeros past the edges). */
+function blurred(): Vec<f32> {
+    let g: Vec<f64> = []; let sum = 0.0;
+    for (const i of range(0, 2 * SPREAD + 1)) {
+        const d = f64(i - SPREAD); const v = Math.exp(-d * d / (2.0 * f64(SPREAD * SPREAD))); g.push(v); sum += v;
+    }
+    let m: Vec<f32> = new Array(SIZE * SIZE).fill(0.0);
+    for (const o of range(0, SIZE)) {
+        for (const i of range(0, 2 * SPREAD + 1)) {
+            const s = o + i - SPREAD;
+            if (s >= 0 && s < SIZE) { m[s * SIZE + o] = Math.roundF32(g[i] / sum); }
+        }
+    }
+    return m;
+}
+/** The mouth's rectangle of a cut-out's points: [left, top, right, bottom], inclusive. */
+function mouth(points: Vec<i64>): Vec<i64> {
+    let left = points[0]; let right = points[0];
+    for (const p of range(0, points.length / 2)) {
+        left = Math.minI64(left, points[2 * p]); right = Math.maxI64(right, points[2 * p]);
+    }
+    return [left, points[2 * 28 + 1], right, SIZE - CHIN];
+}
+
+/** A source frame's cut-out ([3, SIZE, SIZE] in [-1, 1]), its mask (1 kept, 0 the mouth; [1, SIZE, SIZE]) and that
+ * mask at the latents' pixels ([1, 64, 64]), and where the new face goes ([1, SIZE, SIZE], 0 to 1: the mouth spread
+ * as OpenCV's dilation by an ellipse of radius SPREAD, then blurred). */
+type Prepared = { face: Tensor; kept: Tensor; small: Tensor; paste: Tensor; };
+function ComplexSync.prepared(self: ComplexSync, frame: Tensor, c: Cut, k: Kit): Prepared {
+    const g: Option<Gpu> = self.gpu; const h = frame.shape[1]; const w = frame.shape[2];
+    const cut = resampled(frame, shifted(g, h, SIZE, 1 / c.k, -c.ty / c.k), shifted(g, w, SIZE, 1 / c.k, -c.tx / c.k));
+    const face = TensorLazy.lazy(cut).mul(num(2.0 / 255.0)).sub(num(1.0)).eval();
+    const r = mouth(c.points);
+    const kept = (y: Tensor, x: Tensor): Tensor => num(1.0).sub(within(y, r[1], r[3]).mul(within(x, r[0], r[2]))).eval();
+    // An integer distance d (dx, dy) is in the ellipse where dy <= SPREAD and dx <= round(sqrt(SPREAD^2 - dy^2)).
+    const dy = beyond(k.y, r[1], r[3]); const dx = beyond(k.x, r[0], r[2]);
+    const spread = num(f64(SPREAD) + 0.5).greater(dy).mul(
+        num(0.5).greater(dx).maximum(num(f64(SPREAD * SPREAD)).greater(dx.sub(num(0.5)).square().add(dy.square())))
+    ).eval().reshape([1, SIZE, SIZE]);
+    return {
+        face: face, kept: kept(k.y, k.x).reshape([1, SIZE, SIZE]), small: kept(k.y8, k.x8).reshape([1, SIZE / 8, SIZE / 8]),
+        paste: resampled(spread, k.blur, k.blur)
+    };
+}
+/** The latents of the mask, the masked face and the face ([9, 1, 64, 64]). */
+function ComplexSync.latents(self: ComplexSync, p: Prepared): Tensor {
+    const scaled = (x: Tensor): Tensor => TensorLazy.lazy(self.encoder.modes(x)).mul(num(SCALE)).eval();
+    const masked = TensorLazy.lazy(p.face).mul(TensorLazy.lazy(p.kept)).eval();
+    return TensorCore.concat([p.small, scaled(masked), scaled(p.face)], 0).reshape([9, 1, SIZE / 8, SIZE / 8]);
+}
+
+// ---- The video ----
+
+/** The speech's AAC, or why it failed. */
+type Sound = { aac: Mp4.Aac; error: string; };
+/** The mean of the latents of a frame from the windows that hold it. */
+type Sum = { latents: Tensor; count: i64; };
+
+/** An MP4 (H.264 at 25 fps and the speech as AAC) of the video `path` (read at 25 fps) saying `speech` (16 kHz mono),
+ * its noise from `seed`: in `steps` guided DDIM steps of the stage 1 weights, or (0) in one step of the stage 3 weights. */
+export function ComplexSync.dubbed(
+    self: ComplexSync, ffmpeg: string, path: string, speech: Vec<f32>, seed: u64, steps: i64 = 0, guidance: f64 = GUIDANCE
+): bytes throws string {
+    const g = self.gpu;
+    // The speech's AAC on a thread of its own, beside the GPU's work.
+    const sound = Task.thread((): Sound => {
+        try { return { aac: Aac.speech(speech, Whisper.RATE), error: "" }; } catch (e) { return { aac: { rate: 0, channels: 0, config: b"", frames: [], delay: 0, samples: 0 }, error: e }; }
+    });
+    const features = self.whisper.features(speech); const t = features.shape[0];
+    const total = t / 2 + 2;
+    // The video ends with the speech's last whole frame (the last windows still see the frames after it).
+    const shown = Math.maxI64(1, Math.minI64(total, i64(speech.length) * FPS / Whisper.RATE));
+    // Frame i hears audio frames 2 i - 4 to 2 i + 5, held at the ends: rows 2 i to 2 i + 9 of these.
+    const ahead = Math.maxI64(0, 2 * (total - 1) + 6 - t);
+    const heard = TensorCore.concat([
+        features.slice(0, 0, 1).expand([4, features.shape[1], features.shape[2]]).contiguous(), features,
+        features.slice(0, t - 1, t).expand([Math.maxI64(ahead, 1), features.shape[1], features.shape[2]]).contiguous()
+    ], 0);
+    const source = Decode.sourceOf(ffmpeg, path); let w = source.width; let h = source.height;
+    // The source frames stay in memory (each is read twice, and again where the video is shorter than the speech):
+    // a video whose frames are over FRAMES_BYTES is made smaller to fit, its shape kept.
+    const fit = Math.sqrt(f64(FRAMES_BYTES) / f64(total * w * h * 3));
+    if (fit < 1.0) { w = i64(f64(w) * fit) / 2 * 2; h = i64(f64(h) * fit) / 2 * 2; }
+    const frames = Decode.filtered(
+        ffmpeg, path, total, fit < 1.0 ? `fps=${FPS},scale=${w}:${h}:flags=lanczos` : `fps=${FPS}`, "rgb24", w * h * 3
+    );
+    const n = frames.length;
+    if (n === 0) { throw `${UNUSABLE}the video has no frames`; }
+    // Frame i of the output shows source frame at(i): forward, then backward, and so on.
+    const at = (i: i64): i64 => { const j = i % (2 * n); return j < n ? j : 2 * n - 1 - j; };
+    const k = kit(g);
+    // Each source frame once: its face, the track (which sees the first frame SETTLE more times first, to settle),
+    // its cut-out and latents.
+    let track: Vec<Pair> = []; let cuts: Vec<Cut> = []; let latents: Vec<Tensor> = [];
+    for (const s of range(0, n)) {
+        const frame = Frames.rgb(g, frames[s], w, h);
+        const face = self.faces.first(frame);
+        if (face === undefined) { throw `${UNUSABLE}no face is visible in the video at second ${s / FPS}: give a video that shows one face in every frame`; }
+        for (const _ of range(0, s === 0 ? SETTLE + 1 : 1)) { track = followed(track, face!.box); }
+        const c = cutOf(track, face!.points); cuts.push(c);
+        latents.push(self.latents(self.prepared(frame, c, k)));
+    }
+    const noise = TensorRandom.normal(TensorRandom.key(seed), [4, 1, SIZE / 8, SIZE / 8]).on(g);
+    // Every frame starts as the same noise. Each step denoises windows of WINDOW frames, OVERLAP of them shared with
+    // the next window, and a frame's latents are the mean of its windows'; the windows start SHIFT frames earlier
+    // each step (a start before the first frame counts from the end), so their seams move.
+    let all: Vec<Tensor> = []; for (const _ of range(0, total)) { all.push(noise); }
+    const silence = TensorCore.zeros([WINDOW, HEARD * features.shape[1], features.shape[2]]).on(g);
+    // In steps: the stage 1 weights with guidance. Without (0): the stage 3 weights, one step from step ONCE, windows
+    // that share one frame and do not move, and the clean latents as they come.
+    const guided = steps > 0; const unet = guided ? self.fine : self.unet;
+    const overlap = guided ? OVERLAP : 1;
+    for (const step of range(0, Math.maxI64(steps, 1))) {
+        const place = guided ? (steps - 1 - step) * (TRAINED / steps) + 1 : ONCE;
+        const before = guided ? place - TRAINED / steps : 0;
+        const kept = Math.sqrt(alphaBar(place)); const lost = Math.sqrt(1 - alphaBar(place));
+        const keptNext = Math.sqrt(alphaBar(Math.maxI64(before, 0))); const lostNext = Math.sqrt(1 - alphaBar(Math.maxI64(before, 0)));
+        let sums = new Map<i64, Sum>();
+        for (let first: i64 = 0; first < total; first += WINDOW - overlap) {
+            const start = first - (guided ? SHIFT * step : 0);
+            let noisy: Vec<Tensor> = []; let given: Vec<Tensor> = []; let rows: Vec<Tensor> = [];
+            for (const j of range(0, WINDOW)) {
+                const i = start + j >= total ? total - 1 : ((start + j) % total + total) % total;
+                noisy.push(all[i]); given.push(latents[at(i)]);
+                rows.push(heard.slice(0, 2 * i, 2 * i + HEARD).reshape([1, HEARD * features.shape[1], features.shape[2]]));
+            }
+            const x = TensorCore.concat(noisy, 1); const clip = TensorCore.concat([x, TensorCore.concat(given, 1)], 0);
+            // With guidance three passes: neither speech nor motion, the speech, the motion; the speech pulls GUIDANCE
+            // times, the motion half. Without: one pass with both.
+            const heardRows = TensorCore.concat(rows, 0); const when = f64(place);
+            const eps = !guided ? unet.noise(clip, heardRows, when, true)
+                : TensorLazy.lazy(unet.noise(clip, silence, when, false)).mul(num(1 - guidance - 0.5))
+                    .add(TensorLazy.lazy(unet.noise(clip, heardRows, when, false)).mul(num(guidance)))
+                    .add(TensorLazy.lazy(unet.noise(clip, silence, when, true)).mul(num(0.5))).eval();
+            // One DDIM step (eta 0): the clean latents the noise says, then noise again for the step before.
+            const clean = TensorLazy.lazy(x).sub(TensorLazy.lazy(eps).mul(num(lost))).div(num(kept));
+            const next = guided ? clean.mul(num(keptNext)).add(TensorLazy.lazy(eps).mul(num(lostNext))).eval() : clean.eval();
+            for (const j of range(0, WINDOW)) {
+                if (start + j >= total) { break; }
+                const i = ((start + j) % total + total) % total;
+                const z = next.slice(1, j, j + 1).contiguous(); const sum = sums.get(i);
+                sums.set(i, sum === undefined ? { latents: z, count: 1 }
+                    : { latents: TensorLazy.lazy(sum!.latents).add(TensorLazy.lazy(z)).eval(), count: sum!.count + 1 });
+            }
+        }
+        for (const i of range(0, total)) {
+            const sum = sums.get(i);
+            if (sum !== undefined) { all[i] = TensorLazy.lazy(sum!.latents).div(num(f64(sum!.count))).eval(); }
+        }
+    }
+    let writer = Frames.h264Writer(g, w, h, FPS, QUALITY, ffmpeg);
+    for (let start: i64 = 0; start < shown; start += WINDOW) {
+        let out: Vec<Tensor> = [];
+        for (const i of range(start, Math.minI64(start + WINDOW, shown))) {
+            const frame = Frames.rgb(g, frames[at(i)], w, h); const c = cuts[at(i)];
+            out.push(self.pasted(frame, self.prepared(frame, c, k), c, k, all[i]));
+        }
+        writer.push(TensorCore.concat(out, 1));
+    }
+    let made: Option<Sound> = undefined;
+    try { const got = sound.join(); made = got; } catch (f) { writer.abandon(); throw `the speech's AAC: fault ${f.code}`; }
+    if (made!.error !== "") { writer.abandon(); throw made!.error; }
+    return Mp4.mp4(writer.dispose(), made!.aac);
+}
+
+/** The frame ([3, h, w] in [0, 255]) with the new face of `latents` pasted in: [3, 1, h, w] in [0, 1]. */
+function ComplexSync.pasted(self: ComplexSync, frame: Tensor, p: Prepared, c: Cut, k: Kit, latents: Tensor): Tensor {
+    const g: Option<Gpu> = self.gpu; const h = frame.shape[1]; const w = frame.shape[2];
+    const z = TensorLazy.lazy(latents.reshape([4, SIZE / 8, SIZE / 8])).div(num(SCALE)).eval();
+    const drawn = self.decoder.pixels(z);
+    // The new face where the mask spread, the cut-out elsewhere; as 0 to 255.
+    const face = TensorLazy.lazy(drawn).sub(TensorLazy.lazy(p.face)).mul(TensorLazy.lazy(p.paste)).add(TensorLazy.lazy(p.face))
+        .add(num(1.0)).mul(num(127.5)).maximum(num(0.0)).minimum(num(255.0)).eval();
+    const wy = shifted(g, SIZE, h, c.k, c.ty); const wx = shifted(g, SIZE, w, c.k, c.tx);
+    const back = resampled(face, wy, wx); const where = resampled(k.inside, wy, wx);
+    return TensorLazy.lazy(back).sub(TensorLazy.lazy(frame)).mul(TensorLazy.lazy(where)).add(TensorLazy.lazy(frame))
+        .div(num(255.0)).eval().reshape([3, 1, h, w]);
+}
+
+/** The product of 1 - beta to step t of the scaled-linear schedule (beta from 0.00085 to 0.012 over 1000 steps). */
+function alphaBar(t: i64): f64 {
+    let a = 1.0;
+    for (const i of range(0, t + 1)) {
+        const b = Math.sqrt(0.00085) + (Math.sqrt(0.012) - Math.sqrt(0.00085)) * f64(i) / 999.0;
+        a *= 1 - b * b;
+    }
+    return a;
+}

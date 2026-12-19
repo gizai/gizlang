@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/stableaudio3/autoencoder: Stable Audio 3's audio autoencoder (TAAE v2 with a patched pretransform):
+// 44.1 kHz stereo, 4096 samples a latent of 256. A patch is 256 samples of both channels (512 values); 16 patches and
+// a learned token make a latent's group of 17 tokens. The decoder's group is the latent and 16 learned tokens. Each
+// is 12 transformer blocks of 1536 whose attention sees 17 tokens to each side, so a latent reaches only 13 latents
+// to each side. Tiles of 128 latents with 16 latents of context on each side therefore give the whole signal's
+// values (the reference's chunked decoding). Every tile is SPAN latents (the last one ends at the signal's end, a
+// short signal padded with silence), so its kernels are made once.
+import * as Math from "vok/math";
+import {Weights} from "../../parts/blocks.vok";
+import * as Stack from "../../parts/stack.vok";
+import * as T from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as L from "../../tensor/lazy.vok";
+import * as Block from "./transformer.vok";
+import {Kind} from "./transformer.vok";
+
+const P = "pretransform.model.";
+export const RATE: i64 = 44100;
+/** Samples a latent, a patch, and patches a latent. */
+export const HOP: i64 = 4096;
+const PATCH: i64 = 256;
+const STRIDE: i64 = 16;
+const WIDTH: i64 = 1536;
+const DEPTH: i64 = 12;
+/** The decoder's blocks from this one on gate their feed-forward with sin(pi x). */
+const SINE_FROM: i64 = 5;
+const TILE: i64 = 128;
+const CONTEXT: i64 = 16;
+const SPAN: i64 = TILE + 2 * CONTEXT;
+function kind(sine: bool): Kind { return { dyt: true, dit: false, radius: STRIDE + 1, sine, eps: 1.0e-3 }; }
+
+/** One side (encoder or decoder): its stack (group 0: its linear and bias, the learned token, the mapping's weight
+ * and bias; then a group a block), its blocks' DyT alphas, and whether it decodes. */
+export type Side = { weights: Stack.Stack; alphas: Vec<Block.Alphas>; decodes: bool; inverse: Vec<f32>; };
+export type Autoencoder = { encoder: Side; decoder: Side; scale: Vec<f32>; bias: Vec<f32>; std: f64; };
+
+function noLora(weight: Tensor, name: string): Tensor throws string { return weight; }
+
+function side(w: Weights, source: string, weights: Stack.Stack, decodes: bool): Side throws string {
+    const p = `${P}${decodes ? "decoder" : "encoder"}.layers.`;
+    const blocks = `${p}${decodes ? 3 : 0}`; const linear = `${p}${decodes ? 1 : 2}`;
+    // The mapping's weight norm: g v / |v| for each output.
+    const v = w.host(`${blocks}.mapping.weight_v`); const g = w.host(`${blocks}.mapping.weight_g`).flat();
+    const outs = v.shape[0]; const ins = v.shape[1]; let mapped = v.flat();
+    for (const o of range(0, outs)) {
+        let sum = 0.0;
+        for (const i of range(0, ins)) { sum += f64(mapped[o * ins + i]) * f64(mapped[o * ins + i]); }
+        const by = f64(g[o]) / Math.sqrt(sum);
+        for (const i of range(0, ins)) { mapped[o * ins + i] = f64(mapped[o * ins + i]) * by; }
+    }
+    const some = weights.gpu;
+    weights.add([w.at(`${linear}.weight`, true), w.row(`${linear}.bias`), w.at(`${blocks}.new_tokens`, false).reshape([1, WIDTH]),
+        T.placedOn(T.fromData([outs, ins], mapped), some).cast(T.BF16), w.row(`${blocks}.mapping.bias`)]);
+    let alphas: Vec<Block.Alphas> = [];
+    for (const i of range(0, DEPTH)) {
+        const b = `${blocks}.transformers.${i}`; const k = kind(decodes && i >= SINE_FROM);
+        alphas.push(Block.alphas(w, b, k));
+        weights.make(source, (): Vec<Tensor> throws string => Block.layer(w, b, k, WIDTH, noLora).tensors());
+    }
+    return { weights, alphas, decodes, inverse: w.host(`${blocks}.transformers.0.rope.inv_freq`).flat() };
+}
+/** The autoencoder of file `w`, its stacks after `peer` (they run in turn with it). */
+export function load(w: Weights, source: string, peer: Stack.Stack): Autoencoder throws string {
+    const std = f64(w.host(`${P}bottleneck.running_std`).flat()[0]);
+    return {
+        encoder: side(w, source, peer.after("Stable Audio 3 encoder", DEPTH + 1), false),
+        decoder: side(w, source, peer.after("Stable Audio 3 decoder", DEPTH + 1), true),
+        scale: w.host(`${P}bottleneck.scaling_factor`).flat(), bias: w.host(`${P}bottleneck.bias`).flat(), std
+    };
+}
+
+
+/** Side s over the rows of a tile: the group's tokens ([groups, 17, 1536]) through the blocks, then each group's
+ * output tokens. */
+function Side.blocks(self: Side, pass: mut Stack.Pass, tokens: Tensor): Tensor {
+    const groups = tokens.shape[0];
+    let x = tokens.reshape([groups * (STRIDE + 1), WIDTH]);
+    const rope = Block.rotary(x.shape[0], self.inverse, x, true);
+    for (const i of range(0, DEPTH)) {
+        const k = kind(self.decodes && i >= SINE_FROM);
+        x = Block.layerOf(pass.at(i + 1), k).forward(k, self.alphas[i], x, { rope, modulation: [], context: [], inpaint: [] });
+    }
+    const groupsOf = x.reshape([groups, STRIDE + 1, WIDTH]);
+    return (self.decodes ? groupsOf.slice(1, 1, STRIDE + 1) : groupsOf.slice(1, STRIDE, STRIDE + 1)).reshape([groups * (self.decodes ? STRIDE : 1), WIDTH]);
+}
+/** The tiles of n latents (n at least SPAN): [first, end, context first] each, each SPAN latents from its context's
+ * first. */
+function tiles(n: i64): Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = [];
+    for (let s: i64 = 0; s < n; s += TILE) {
+        out.push([s, Math.minI64(n, s + TILE), Math.maxI64(0, Math.minI64(s - CONTEXT, n - SPAN))]);
+    }
+    return out;
+}
+
+/** The interleaved stereo samples of latent z ([frames * 256] F32, frame-major), HOP samples a frame. */
+export function Autoencoder.decode(self: Autoencoder, z: Vec<f32>): Vec<f32> throws string {
+    const n = z.length / 256; const padded = Math.maxI64(n, SPAN);
+    let scaled: Vec<f32> = new Array(padded * 256).fill(0.0);
+    for (const i of range(0, z.length)) { scaled[i] = f64(z[i]) * self.std; }
+    let parts: Vec<Tensor> = [];
+    let pass = self.decoder.weights.pass();
+    try {
+        const e = pass.kept(0); const g = e[0].gpu();
+        for (const t of tiles(padded)) {
+            if (t[0] >= n) { break; }
+            const rows = T.placedOn(T.fromData([SPAN, 256], scaled.slice(t[2] * 256, (t[2] + SPAN) * 256)), g).cast(T.BF16);
+            const x = T.lazyAffine(rows, e[0], e[1]).eval();
+            const tokens = T.concat([x.reshape([SPAN, 1, WIDTH]), e[2].reshape([1, 1, WIDTH]).expand([SPAN, STRIDE, WIDTH])], 1, T.F32);
+            const y = self.decoder.blocks(pass, tokens).cast(T.BF16);
+            // Patch f's values c * 256 + h are sample f * 256 + h of channel c: interleaved samples once permuted.
+            const kept = T.lazyAffine(y, e[3], e[4]).eval().slice(0, (t[0] - t[2]) * STRIDE, (Math.minI64(t[1], n) - t[2]) * STRIDE);
+            parts.push(kept.reshape([kept.shape[0], 2, PATCH]).permute([0, 2, 1]).contiguous());
+        }
+        // One read of the whole signal.
+        return (parts.length === 1 ? parts[0] : T.concat(parts, 0, T.F32)).flat();
+    } finally { pass.end(); }
+}
+/** The latent ([frames * 256] F32, frame-major) of interleaved stereo samples, a multiple of HOP of them. */
+export function Autoencoder.encode(self: Autoencoder, wave: Vec<f32>): Vec<f32> throws string {
+    const n = wave.length / 2 / HOP; const padded = Math.maxI64(n, SPAN);
+    let out: Vec<f32> = new Array(n * 256).fill(0.0);
+    let pass = self.encoder.weights.pass();
+    try {
+        const e = pass.kept(0); const g = e[0].gpu(); const frames = SPAN * STRIDE;
+        for (const t of tiles(padded)) {
+            if (t[0] >= n) { break; }
+            // Sample f * 256 + h of channel c is patch f's value c * 256 + h.
+            let samples: Vec<f32> = new Array(frames * PATCH * 2).fill(0.0);
+            const from = t[2] * HOP * 2; const to = Math.minI64(wave.length, (t[2] + SPAN) * HOP * 2);
+            for (const i of range(from, to)) { samples[i - from] = wave[i]; }
+            const patches = T.placedOn(T.fromData([frames, PATCH, 2], samples), g).permute([0, 2, 1]).contiguous().reshape([frames, 2 * PATCH]);
+            const x = T.lazyAffine(patches.cast(T.BF16), e[3], e[4]).eval();
+            const tokens = T.concat([x.reshape([SPAN, STRIDE, WIDTH]), e[2].reshape([1, 1, WIDTH]).expand([SPAN, 1, WIDTH])], 1, T.F32);
+            const y = T.lazyAffine(self.encoder.blocks(pass, tokens).cast(T.BF16), e[0], e[1]).eval().flat();
+            for (const l of range(t[0] - t[2], Math.minI64(t[1], n) - t[2])) {
+                for (const j of range(0, 256)) {
+                    out[(t[2] + l) * 256 + j] = (f64(y[l * 256 + j]) * f64(self.scale[j]) + f64(self.bias[j])) / self.std;
+                }
+            }
+        }
+    } finally { pass.end(); }
+    return out;
+}

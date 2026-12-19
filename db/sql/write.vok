@@ -1,0 +1,508 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// INSERT, UPDATE, DELETE and MERGE: each runs its row source as a query and buffers whole rows in the
+// transaction; COPY FROM and bulk loads; INSTEAD OF triggers and rules on views.
+import {} from "../core/metrics.vok";
+import {I64_MAX} from "vok/math";
+import * as Memory from "vok/memory";
+import {Value, compareValues, sameTuple, IndexDef, valueWireSize, Schema} from "@vok/model/value";
+import {Engine, Tx, ownUnique} from "../core/engine.vok";
+import {DbError, dbError, ErrorKind, detailed} from "@vok/model/error";
+import {requireRoom, WRITE_ROOM} from "../core/segment.vok";
+import {Expr, Statement, Item, Assign, Constraint, Cte, exprAny} from "@vok/model/sql/ast";
+import {truth, assign, Assignment} from "@vok/model/sql/types/types";
+import {X, Ctx, evalRow, constX, CALL, valuesColumn} from "./exec/vm.vok";
+import {Rows, cell} from "@vok/model/sql/batch";
+import {partitionKeyRecord} from "@vok/model/sql/catalog/records";
+import {Scalar, anyNull} from "@vok/model/sql/types/scalar";
+import {Rel, out, VALUES, Out, RoutineCall} from "./exec/plan.vok";
+import {statementNames} from "./bind.vok";
+import {SeqRef} from "@vok/model/sql/catalog/sequence";
+import {execute} from "./exec/exec.vok";
+import {Env, Data} from "./exec/execenv.vok";
+import {StatementBacking, Planned} from "./exec/stored.vok";
+import {Conn, schemaOf, colIndex, relationName, SourceStream, Guard} from "./conn.vok";
+import {Table, indexValues} from "../core/table.vok";
+import {quoteIdentifier} from "vok/text";
+import {Dialect} from "@vok/model/sql/types/dialect";
+import {shownName, withInlined, valuesCte} from "@vok/model/sql/parse";
+import {sqlstate} from "@vok/model/sql/errors";
+import {Fk} from "./catalog/keys.vok";
+import {CopyPage} from "./copy.vok";
+import {foreignServer} from "./catalog/foreigndata.vok";
+import {partitionKey, tableOf} from "./trigger.vok";
+import {} from "./liveview.vok";
+import {} from "./plexec.vok";
+import {BulkConflict, columnsRow, positions} from "./foreignkey.vok";
+import {} from "./writepoint.vok";
+import {} from "./writeinsert.vok";
+import {} from "./writebulk.vok";
+import {} from "./writeupdate.vok";
+import {} from "./writeremove.vok";
+import {} from "./writerule.vok";
+
+/** The names of the columns COPY FROM fills, in order; none when the table or a column is missing. */
+export function Conn.copyColumns(self: Conn, e: Engine, s: Statement): Vec<string> {
+    let names: Vec<string> = [];
+    let t: Table | undefined = undefined;
+    try { t = tableOf(e, self.tx, s.table); } catch {}
+    if (t === undefined) { return names; }
+    if (s.columns.length > 0) {
+        try {
+            const p = positions(t, s.columns);
+            for (const c of p) { names.push(t.schema.columns[c].name); }
+        } catch { /* a column that the table lacks: no names */ }
+        return names;
+    }
+    for (const c of t.schema.columns) { if (c.declared !== "ROWID") { names.push(c.name); } }
+    return names;
+}
+/** A unique-index violation by `row` (key `key`) in `t` as the transaction sees it: the index's
+ * name, or "". */
+export function Conn.uniqueHit(
+    self: mut Conn, e: Engine, t: Table, row: Vec<Value>, key: Value, backing: mut StatementBacking
+): string throws DbError {
+    let holder: Vec<Value> = [];
+    return self.uniqueHolder(e, t, row, key, holder, [], backing);
+}
+/** The unique index whose values `row` repeats from another row ("" for none), with that row's key put in `holder`; with
+ * ONLY, among those indexes alone. */
+export function Conn.uniqueHolder(
+    self: mut Conn,
+    e: Engine,
+    t: Table,
+    row: Vec<Value>,
+    key: Value,
+    holder: mut Vec<Value>,
+    only: Vec<string>,
+    backing: mut StatementBacking
+): string throws DbError {
+    for (const i of range(0, t.schema.indexes.length)) {
+        const def = t.schema.indexes[i];
+        if (!def.unique || (only.length > 0 && !only.includes(def.name))) { continue; }
+        // A DEFERRABLE key is checked after the statement, or at the commit (Conn.checkDeferred).
+        if (only.length === 0 && deferrableIndex(def)) {
+            self.deferCheck(t.schema.name, `\u0001u${def.name}`);
+            continue;
+        }
+        const vals = indexValues(def, row);
+        if (anyNull(vals) && !def.nullsEqual()) { continue; }
+        e.readEntry(self.tx, t.schema.name, def.name, vals);
+        // Committed rows with these values, unless the transaction changed them since.
+        for (const k of backing.uniqueHolders(t, t.secondaryOf(i), vals, self.tx.snapshot)) {
+            if (compareValues(k, key) === 0) { continue; }
+            const r2 = self.ownRow(t, k);
+            if (r2 !== undefined) {
+                if (r2.length === 0) { continue; }
+                if (sameTuple(indexValues(def, r2), vals)) { holder.push(k); return def.name; }
+                continue;
+            } else { holder.push(k); return def.name; }
+        }
+        // The transaction's own rows that have these values now.
+        for (const k of ownUnique(self.tx, t.schema.name, def.name, vals)) {
+            if (compareValues(k, key) === 0) { continue; }
+            const r3 = self.ownRow(t, k);
+            if (r3 !== undefined) {
+                if (r3.length === t.schema.columns.length && sameTuple(indexValues(def, r3), vals)) {
+                    holder.push(k);
+                    return def.name;
+                }
+            }
+        }
+    }
+    return "";
+}
+/** The text an exclusion constraint keeps in a table's "exclude" object: name, elements, operators and predicate,
+ * split by "\u0003" (elements and operators by "\u0004"). Its name is PostgreSQL's: the table, the elements' columns
+ * (an expression "expr") and excl, unless `given` or another of `taken` has it. */
+export function exclusionEntry(e: Engine, tx: Tx, table: string, k: Constraint, given: string, taken: string): string {
+    let name = given.toLowerCase();
+    if (name === "") {
+        let words: Vec<string> = [];
+        for (const el of k.columns) { if (el.startsWith("\u0001")) { words.push("expr"); } else { words.push(el); } }
+        let n: i64 = 0;
+        while (true) {
+            name = relationName(e, tx, table, words, n === 0 ? "excl" : `excl${n}`);
+            if (!taken.includes(`\u0001${name}\u0003`) && !taken.startsWith(`${name}\u0003`)) { break; }
+            n += 1;
+        }
+    }
+    const parts = k.text.split("\u0002"); let ops = parts[0].split("\u0001"); ops = ops.slice(0, ops.length - 1);
+    let elems: Vec<string> = [];
+    for (const el of k.columns) {
+        if (el.startsWith("\u0001")) {
+            elems.push(`(${el.byteSlice(1, el.byteLength)})`);
+        } else {
+            elems.push(quoteIdentifier(el));
+        }
+    }
+    let pred = ""; if (parts.length > 1) { pred = parts[1]; }
+    let es = ""; for (const i of range(0, elems.length)) { if (i > 0) { es += "\u0004"; } es += elems[i]; }
+    let os = ""; for (const i of range(0, ops.length)) { if (i > 0) { os += "\u0004"; } os += ops[i]; }
+    return `${name}\u0003${es}\u0003${os}\u0003${pred}`;
+}
+/** Whether unique index `def` is DEFERRABLE: its duplicates are looked for after the statement, not at each row. */
+export function deferrableIndex(def: IndexDef): bool {
+    const o = ` ${def.options.toLowerCase()} `;
+    return o.includes(" deferrable ") && !o.includes(" not deferrable ");
+}
+export function hasExclusion(checks: Vec<X>): bool {
+    for (const x of checks) { if (x.op === CALL && x.s === "\u0001exclude") { return true; } }
+    return false;
+}
+export function hasGenerated(checks: Vec<X>): bool {
+    for (const x of checks) { if (x.op === CALL && x.s === "\u0001generated") { return true; } }
+    return false;
+}
+/** Whether a generated column (Conn.checks) is one of SCHEMA's key columns: a load's page keeps its keys as converted. */
+export function generatedKey(checks: Vec<X>, schema: Schema): bool {
+    for (const x of checks) {
+        if (x.op === CALL && x.s === "\u0001generated" && schema.keys.includes(x.a)) { return true; }
+    }
+    return false;
+}
+/** PAGE of a load with each generated column computed from its row (generatedRow), its rows' WAL sizes grown by them. */
+export function generatedPage(page: CopyPage, checks: Vec<X>, t: Table, ctx: Ctx, dialect: Dialect): CopyPage throws DbError {
+    let out = page; let at: Vec<i64> = []; let values: Vec<Vec<Value>> = [];
+    for (const x of checks) { if (x.op === CALL && x.s === "\u0001generated") { at.push(x.a); values.push([]); } }
+    for (const r of range(0, page.rows)) {
+        const row = generatedRow(checks, columnsRow(page.columns, t.schema, r), t, ctx, dialect);
+        for (const i of range(0, at.length)) {
+            values[i].push(row[at[i]]); out.sizes[r] += valueWireSize(row[at[i]], I64_MAX) ?? 0;
+        }
+    }
+    for (const i of range(0, at.length)) { out.columns[at[i]] = valuesColumn(values[i]); }
+    return out;
+}
+/** `row0` with each generated column (Conn.checks) computed from the row, in column order. */
+export function generatedRow(
+    checks: Vec<X>, row0: Vec<Value>, t: Table, ctx: Ctx, dialect: Dialect
+): Vec<Value> throws DbError {
+    let row = row0;
+    for (const x of checks) {
+        if (!(x.op === CALL && x.s === "\u0001generated")) { continue; }
+        const v = evalRow(x.kids[0], row, ctx);
+        try { const w = assign(v, t.schema.columns[x.a], dialect); row[x.a] = w; } catch (m) { throw m; }
+    }
+    return row;
+}
+/** Conn.marks: the statement drew a key from a table's counter, and it read through an index. */
+export const DREW_KEY: i64 = 1;
+/** Whether the COPY input of this statement is a streaming one whose CopyDone has not come: the server owns and closes it. */
+export function Conn.copyOpen(self: Conn): bool {
+    if (self.copied === undefined) { return false; }
+    return Memory.load(self.copied!).open();
+}
+/** Conn.bulkLoad of an open source after its first rows `first`. */
+export function Conn.bulkStream(
+    self: mut Conn,
+    e: mut Engine,
+    t: Table,
+    targets: Vec<i64>,
+    first: mut Data,
+    stream: mut SourceStream,
+    checks: Vec<X>,
+    fks: Vec<Fk>,
+    ctx: Ctx,
+    conflict: Option<BulkConflict>,
+    backing: mut StatementBacking
+): Option<Rows> throws DbError {
+    let open = Option.some<SourceStream>(stream);
+    try {
+        return self.bulkLoad(e, t, targets, [], first, false, checks, fks, ctx, conflict, open, backing);
+    } finally {
+        stream = open!;
+    }
+}
+/** Whether guard `g` holds for `row`. */
+export function guardHolds(g: Guard, row: Vec<Value>, ctx: Ctx, e: Engine, tx: Tx): bool throws DbError {
+    let full = row;
+    const a = g.apply;
+    if (a !== undefined) { full = appliedRow(a, row, ctx, e, tx); }
+    return truth(evalRow(g.x, full, ctx)) === 1;
+}
+/** `row` and the values APPLY chain `a` (over a VALUES of the row) appends: its correlated subqueries' values. */
+export function appliedRow(a: Rel, row: Vec<Value>, ctx: Ctx, e: Engine, tx: Tx): Vec<Value> throws DbError {
+    let consts: Vec<X> = []; for (const v of row) { consts.push(constX(v)); }
+    const env: Env = { engine: e, tx: tx, ctx: ctx, works: [], trace: undefined };
+    const d = execute(env, withRow(a, consts));
+    for (const b of d.batches) {
+        if (b.n > 0) {
+            let full: Vec<Value> = [];
+            for (const c of range(0, b.cols.length)) { full.push(cell(b, c, 0)); }
+            return full;
+        }
+    }
+    return row;
+}
+/** APPLY chain `r` with its VALUES holding the one row `row`. */
+function withRow(r: Rel, row: Vec<X>): Rel {
+    let out = r;
+    if (r.op === VALUES) { out.rows = [row]; return out; }
+    out.kids[0] = withRow(r.kids[0], row);
+    return out;
+}
+/** Ok when every guard holds for `row`, else PostgreSQL's 42501. */
+export function rowAllowed(
+    guards: Vec<Guard>, row: Vec<Value>, ctx: Ctx, table: string, e: Engine, tx: Tx
+): bool throws DbError {
+    for (const g of guards) {
+        if (!(guardHolds(g, row, ctx, e, tx))) {
+            throw dbError({ kind: "permission" }, `new row violates row-level security policy for table "${table}"`);
+        }
+    }
+    return true;
+}
+/** Ok when each view WITH CHECK OPTION shows `row`, else PostgreSQL's 44000. */
+export function viewAllowed(
+    checks: Vec<Guard>, views: Vec<Item>, row: Vec<Value>, ctx: Ctx, e: Engine, tx: Tx
+): bool throws DbError {
+    for (const i of range(0, checks.length)) {
+        if (!(guardHolds(checks[i], row, ctx, e, tx))) {
+            throw dbError(
+                { kind: "sqlstate", state: "44000" }, `new row violates check option for view "${views[i].alias}"`
+            );
+        }
+    }
+    return true;
+}
+/** The error of an INSERT whose values do not match its columns (Oracle's ORA-00913 or 00947 by `oracle`). */
+export function Conn.valueCountError(self: Conn, message: string, oracle: i64): DbError {
+    let d = dbError({ kind: "syntax" }, message);
+    if (self.dialect.name === "oracle") { d.nativeCode = oracle; }
+    return d;
+}
+/** An INSERT, UPDATE or DELETE (or COPY FROM), the rows it changed counted in its table's counters. */
+export function Conn.counted(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let kind = s.op; if (kind === "copy") { kind = "insert"; }
+    // A write of a foreign table runs at its server (foreign.vok): every INSERT, UPDATE and DELETE passes here, a
+    // partitioned table's routing to a foreign partition too.
+    if (self.remote !== undefined && s.table !== "") {
+        const stored = e.schemaIn(self.tx, s.table.toLowerCase());
+        if (stored !== undefined) {
+            if (foreignServer(e, self.tx, stored.name) !== "") {
+                // A forwarding loop does not run it: the engine's loop holds the session's transactions at the servers.
+                if (self.ship) { throw dbError({ kind: "unsupported" }, "a foreign table's write runs at the engine's loop"); }
+                if (s.op === "copy") {
+                    throw dbError({ kind: "sqlstate", state: "0A000" }, "cannot copy to a foreign table: insert its rows");
+                }
+                return self.foreignWrite(e, s, stored.name, stored, params, backing);
+            }
+        }
+    }
+    requireRoom(WRITE_ROOM);
+    let r: Rows;
+    try {
+        if (kind === "update") { r = self.update(e, s, params, backing); }
+        else if (kind === "delete") { r = self.remove(e, s, params, false, backing); }
+        else { r = self.insert(e, s, params, backing); }
+    } catch (x) {
+        // Oracle: a NOT NULL column set to NULL by an UPDATE is ORA-01407, by an INSERT ORA-01400.
+        if (kind === "update" && self.dialect.name === "oracle" && sqlstate(x) === "23502") {
+            throw dbError(ErrorKind.sqlstate("GZ1407"), x.message);
+        }
+        throw x;
+    }
+    // The DEFERRABLE unique keys that are not deferred are checked at the end of the statement.
+    if (self.depth === 0) { self.checkDeferred(e, false, backing); }
+    let t: Schema | undefined = undefined;
+    try { t = schemaOf(e, self.tx, s.table); } catch {}
+    if (t !== undefined) {
+        e.metrics.wrote(t.name, kind, r.affected);
+        e.metrics.pend(self.statsPid(), self.statsDepth(), t.name, kind, r.affected);
+    }
+    return r;
+}
+/** WITH x AS (INSERT | UPDATE | DELETE ... RETURNING ...) main: each data-modifying CTE runs once, in order, and
+ * the statements after it read its RETURNING rows, as PostgreSQL runs them (parse.vok dmlWith). */
+export function Conn.withDml(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let ctes: Vec<Cte> = [];
+    const last = s.inner.length - 1;
+    // The statement's text keys one plan: its parts keep none (a later part would take an earlier one's plan).
+    self.cacheKey = "";
+    // A CTE that reads a later one (WITH RECURSIVE allows the forward reference) runs after it.
+    let done: Vec<bool> = []; for (const i of range(0, last)) { done.push(false); }
+    // A data-modifying CTE that another part reads gives its rows only by RETURNING.
+    for (const i of range(0, last)) {
+        const dml = s.inner[i].op === "insert"
+            || s.inner[i].op === "update"
+            || s.inner[i].op === "delete"
+            || s.inner[i].op === "merge";
+        if (!dml || s.inner[i].returning.length > 0) { continue; }
+        for (const j of range(0, s.inner.length)) {
+            if (j !== i && statementNames(s.inner[j], s.columns[i].toLowerCase())) {
+                throw
+                dbError(
+                    { kind: "sqlstate", state: "0A000" },
+                    `WITH query "${s.columns[i]}" does not have a RETURNING clause`
+                )
+                ;
+            }
+        }
+    }
+    // Of the rules on a data-modifying CTE's table, only one unconditional DO INSTEAD command runs (rewriteHandler.c).
+    for (const i of range(0, last)) {
+        const op = s.inner[i].op; if (op !== "insert" && op !== "update" && op !== "delete") { continue; }
+        const rules = self.rulesOn(e, ruleTable(s.inner[i].table), op);
+        let why = "";
+        for (const r of rules) {
+            if (why !== "") { break; }
+            if (!r.instead) { why = "DO ALSO"; } else if (r.where.length > 0) { why = "conditional DO INSTEAD"; }
+            else if (r.actions.length === 0) {
+                why = "DO INSTEAD NOTHING";
+            } else if (r.actions.length > 1) {
+                why = "multi-statement DO INSTEAD";
+            }
+            else if (r.actions[0].op === "noop" && r.actions[0].what === "NOTIFY") { why = "DO INSTEAD NOTIFY"; }
+        }
+        if (why !== "") {
+            throw
+            dbError(
+                { kind: "sqlstate", state: "0A000" },
+                `${why} rules are not supported for data-modifying statements in WITH`
+            )
+            ;
+        }
+    }
+    for (const step of range(0, last)) {
+        let pick: i64 = -1;
+        for (const i of range(0, last)) {
+            if (done[i]) { continue; }
+            if (pick < 0) { pick = i; }
+            let waits = false;
+            for (const j of range(0, last)) {
+                if (j !== i && !done[j] && statementNames(s.inner[i], s.columns[j].toLowerCase())) { waits = true; }
+            }
+            if (!waits) { pick = i; break; }
+        }
+        done[pick] = true;
+        const r = self.work(e, withInlined(s.inner[pick], ctes), params, backing);
+        ctes.push(valuesCte(s.columns[pick], r.columns, r.rows));
+    }
+    return self.work(e, withInlined(s.inner[last], ctes), params, backing);
+}
+/** The table, key parameter and columns of a statement the forwarding loop answers without the statement path
+ * (pg/session.vok pointShape): a point read (Planned.point) whose key columns are each a parameter or a constant, or a read of
+ * a whole table without conditions or parameters. KEYS: the parameter of each key column in key order, or -1 - j for
+ * constant FIXED[j] (TPC-C's `w_id = 1`); none for the whole table. A locking read (FOR UPDATE, FOR SHARE) is none: only
+ * the engine holds row locks. */
+export type PointTarget = { table: string; keys: Vec<i64>; fixed: Vec<Value>; cols: Vec<i64>; out: Vec<Out>; };
+/** A prepared UPDATE by its key, or by a list of keys (`keyed`: Conn.keyed), that a forwarding loop runs without the
+ * statement path (pg/session.vok writeShape): the plan of its target query (the table's columns, then each SET value
+ * over the old row, as Conn.update reads them), how each value goes to its column, and the columns a commit after its
+ * snapshot may take on a newer version of the row (ShippedWrites.patch, as Conn.update sets it). */
+export type PointUpdate = {
+    table: string;
+    plan: Planned;
+    cols: Vec<i64>;
+    keep: Vec<i64>;
+    assigning: Vec<Assignment>;
+    keyed: bool;
+    patch: Vec<i64>;
+};
+/** A prepared INSERT of one VALUES row that a forwarding loop runs without the statement path (pg/session.vok
+ * insertShape): each value bound as Conn.insert binds it, its column, and how it is assigned; any other column is NULL
+ * (the shape refuses one with a default). */
+export type PointInsert = {
+    values: Vec<X>;
+    targets: Vec<i64>;
+    keep: Vec<i64>;
+    assigning: Vec<Assignment>;
+    fns: Vec<Scalar>;
+    seqs: Vec<SeqRef>;
+    params: i64;
+};
+/** Whether a generation expression calls a routine (Conn.generatedOf runs it a row), which the chunked rewrite does not. */
+export function routinesCalled(calls: Vec<RoutineCall>): bool {
+    for (const c of calls) { if (c.fn >= 0) { return true; } }
+    return false;
+}
+/** `x` with each column of the target `table` that `sets` assigns replaced by the value it gets. */
+export function updatedBy(x: Expr, sets: Vec<Assign>, table: string): Expr {
+    if (x.op === "column") {
+        if (x.table !== "" && x.table.toLowerCase() !== table) { return x; }
+        for (const a of sets) {
+            if (a.columns.length !== 1) { continue; }
+            // A SET target may carry the alias: SET t.v = ...
+            const set = a.columns[0].toLowerCase();
+            if (set === x.name.toLowerCase() || set === `${table}.${x.name.toLowerCase()}`) { return a.value; }
+        }
+        return x;
+    }
+    let y = x;
+    let args: Vec<Expr> = []; for (const a of x.args) { args.push(updatedBy(a, sets, table)); } y.args = args;
+    return y;
+}
+/** Whether `x` reads a column of `table` by its name (t.c, t.*). */
+export function readsTable(x: Expr, table: string): bool {
+    return exprAny(x, (y: Expr): bool => y.op === "column" && y.table.toLowerCase() === table);
+}
+/** The name a table's rules are kept under: a temporary table's physical name, else the bare name. */
+export function ruleTable(table: string): string {
+    return table.startsWith("pg_temp_") ? table : shownName(table.toLowerCase());
+}
+/** The names of the columns of a write's target that expression `x` reads, outside its subqueries. */
+export function targetColumnsRead(x: Expr, s: Statement): Vec<string> {
+    let out: Vec<string> = [];
+    if (
+        x.op === "column"
+            && x.ty !== "star"
+            && (
+                x.table === ""
+                    || x.table.toLowerCase() === s.table.toLowerCase()
+                    || x.table.toLowerCase() === s.alias.toLowerCase()
+                    || x.table.toLowerCase() === "excluded"
+            )
+    ) {
+        out.push(x.name.toLowerCase());
+    }
+    for (const a of x.args) { for (const n of targetColumnsRead(a, s)) { out.push(n); } }
+    return out;
+}
+/** The ON CONFLICT clause of INSERT S for the rows it moves to a partition, as " AS alias\u0000 clause"; "" when it has
+ * none or names a constraint, whose name differs in the partition. */
+export function conflictText(s: Statement): string {
+    if (s.conflict.length === 0 || s.conflict[0].text === "") { return ""; }
+    const c = s.conflict[0];
+    if (c.columns.length > 0 && c.columns[0].startsWith("\u0002")) { return ""; }
+    let alias = s.alias; if (alias === "") { alias = s.table.split(".").at(-1) ?? s.table; }
+    return ` AS ${quoteIdentifier(alias)}\u0000 ${c.text}`;
+}
+/** A PRIMARY KEY or UNIQUE (`kind`) on COLS of partitioned table NAME must hold each column of its partition key, and
+ * the key may have no expression (0A000). */
+export function keyCoversPartition(
+    e: Engine, tx: Tx, name: string, cols: Vec<string>, kind: string
+): bool throws DbError {
+    const key = partitionKey(e, tx, name); if (key === "") { return true; }
+    let have: Vec<string> = []; for (const c of cols) { have.push(c.toLowerCase()); }
+    for (const k of partitionKeyRecord(key).keys) {
+        let w = k.trim().split(" ")[0];
+        if (w.startsWith("\"") && w.endsWith("\"") && w.byteLength > 1) {
+            w = w.byteSlice(1, w.byteLength - 1);
+        } else {
+            w = w.toLowerCase();
+        }
+        if (k.byteIndexOf("(") >= 0 || colIndex(schemaOf(e, tx, name), w) < 0) {
+            throw detailed(
+                { kind: "sqlstate", state: "0A000" },
+                `unsupported ${kind} constraint with partition key definition`,
+                `${kind} constraints cannot be used when partition keys include expressions.`
+            );
+        }
+        if (!have.includes(w)) {
+            throw detailed(
+                { kind: "sqlstate", state: "0A000" },
+                "unique constraint on partitioned table must include all partitioning columns",
+                `${kind} constraint on table "${shownName(
+                        name
+                    )}" lacks column "${w}" which is part of the partition key.`
+            );
+        }
+    }
+    return true;
+}

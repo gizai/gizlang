@@ -1,0 +1,366 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// ACE-Step XL Turbo's diffusion transformer. Activations are time-major.
+import * as Math from "vok/math";
+import * as Json from "vok/json";
+import * as Safe from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as Stack from "../../parts/stack.vok";
+import * as Cache from "../../parts/cache.vok";
+import * as Dit from "../../parts/dit.vok";
+import * as Conv from "../../netops/conv.vok";
+import {Weights} from "../../parts/blocks.vok";
+import * as Linear from "../../netops/linear.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as T from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as L from "../../tensor/lazy.vok";
+import {key} from "../../tensor/random.vok";
+
+export type Transformer = {
+    gpu: Gpu; weights: Stack.Stack; head: i64; heads: i64; width: i64; patch: i64;
+    eps: f64; inverse: Vec<f32>; windows: Vec<i64>;
+};
+type Heads = { head: i64; heads: i64; eps: f64; };
+
+/** The tensors of one projection (PROJECTION): its weight and each output's scale, INT8 where `quantized` and the
+ * card has INT8 matrix cores (Linear.quantized); else BF16 with no scale. */
+function projection(w: Weights, name: string, quantized: bool): Vec<Tensor> throws string {
+    const l = Linear.linearOf(w.at(`${name}.weight`, true), T.fromData([0], []));
+    const q = quantized ? l.quantized() : l;
+    return [q.weight, q.scale];
+}
+const PROJECTION: i64 = 2;
+/** The tensors of an attention's weights: its four projections, then its two norms. */
+const ATTENTION: i64 = 4 * PROJECTION + 2;
+/** The tensors of a feed-forward's weights: its three projections. */
+const FEED: i64 = 3 * PROJECTION;
+/** Where a decoder layer's three norms and its table start: after its two attentions; its feed-forward after them. */
+const NORMS: i64 = 2 * ATTENTION;
+/** The rows of x as the projection at `i` of w takes them: INT8 rows and their scales (Linear.int8Rows) for a
+ * quantized one. */
+function rowsFor(x: Tensor, w: Vec<Tensor>, i: i64): Vec<Tensor> {
+    return w[i + 1].shape[0] > 0 ? Linear.int8Rows(x) : [x];
+}
+/** The projection at `i` of w of `rows` (rowsFor's), not yet computed. */
+function projected(rows: Vec<Tensor>, w: Vec<Tensor>, i: i64): L.Lazy {
+    if (rows.length === 1) { return T.lazyLinear(rows[0], w[i]); }
+    return Linear.int8Of(w[i], w[i + 1]).ofRows(rows[0], rows[1]);
+}
+function attentionWeights(w: Weights, name: string, quantized: bool): Vec<Tensor> throws string {
+    let out: Vec<Tensor> = [];
+    for (const proj of ["q_proj", "k_proj", "v_proj", "o_proj"]) { out = out.concat(projection(w, `${name}.${proj}`, quantized)); }
+    out.push(w.at(`${name}.q_norm.weight`, false));
+    out.push(w.at(`${name}.k_norm.weight`, false));
+    return out;
+}
+
+function feedWeights(w: Weights, name: string, quantized: bool): Vec<Tensor> throws string {
+    let out: Vec<Tensor> = [];
+    for (const p of ["gate_proj", "up_proj", "down_proj"]) { out = out.concat(projection(w, `${name}.${p}`, quantized)); }
+    return out;
+}
+
+export type Checkpoint = { config: Json.Json; weights: Weights; source: string; };
+
+export function checkpoint(folder: string, gpu: Gpu): Checkpoint throws string {
+    const config = Json.parse(string(sys.readFile(`${folder}/config.json`))).mapErr(e => e.message);
+    const stored = Safe.storedTensors(folder);
+    let files = new Set<string>();
+    for (const s of stored) { files.add(s.path); }
+    return { config, weights: { named: Safe.byName(stored), gpu }, source: files.values().map(p => Cache.sourceOf(p)).join("\n") };
+}
+
+/** The XL Turbo decoder and its weights, grouped in execution order. Its layers' projections are INT8 where the card
+ * has INT8 matrix cores (half the memory of BF16, and a third less time a step). */
+export function load(folder: string, gpu: Gpu, spare: i64): Transformer throws string {
+    return decoder(checkpoint(folder, gpu), spare);
+}
+export function decoder(file: Checkpoint, spare: i64): Transformer throws string {
+    const c = file.config; const w = file.weights; const gpu = w.gpu;
+    const head = c.field("head_dim").integerOr(0);
+    const heads = c.field("num_attention_heads").integerOr(0);
+    const width = c.field("hidden_size").integerOr(0);
+    const patch = c.field("patch_size").integerOr(0);
+    const eps = c.field("rms_norm_eps").numberOr(1.0e-6);
+    const n = c.field("num_hidden_layers").integerOr(0);
+    const window = c.field("sliding_window").integerOr(0);
+    const windows = c.field("layer_types").list().map(t => t.text() === "sliding_attention" ? window : 0);
+    if (!c.field("is_turbo").booleanOr(false) || head < 2 || head % 2 !== 0 || heads < 1 || width < 1
+        || patch < 1 || n < 1 || windows.length !== n) { throw "invalid ACE-Step Turbo transformer configuration"; }
+    // The reference casts Qwen3's inverse-frequency buffer with the model before evaluating RoPE in f32.
+    const inverse = rotaryFrequencies(c, head);
+    const weights = Stack.stack(gpu, "ACE-Step decoder layers", n + 2, spare);
+    let first: Vec<Tensor> = [w.at("decoder.proj_in.1.weight", true), w.at("decoder.proj_in.1.bias", false)];
+    for (const name of ["time_embed", "time_embed_r"]) {
+        for (const part of ["linear_1", "linear_2", "time_proj"]) {
+            first = first.concat(w.linear(`decoder.${name}.${part}`).tensors());
+        }
+    }
+    first = first.concat(w.linear("decoder.condition_embedder").tensors());
+    weights.add(first);
+    for (const i of range(0, n)) {
+        const p = `decoder.layers.${i}`;
+        weights.make(file.source, (): Vec<Tensor> throws string => {
+            let layer = attentionWeights(w, p + ".self_attn", true).concat(attentionWeights(w, p + ".cross_attn", true));
+            for (const name of ["self_attn_norm", "cross_attn_norm", "mlp_norm", "scale_shift_table"]) {
+                layer.push(w.at(name === "scale_shift_table" ? `${p}.${name}` : `${p}.${name}.weight`, false));
+            }
+            return layer.concat(feedWeights(w, p + ".mlp", true));
+        });
+    }
+    weights.add([w.at("decoder.proj_out.1.weight", true), w.at("decoder.proj_out.1.bias", false),
+        w.at("decoder.norm_out.weight", false), w.at("decoder.scale_shift_table", false)]);
+    return { gpu, weights, head, heads, width, patch, eps, inverse, windows };
+}
+
+function headsOf(q: Tensor, gamma: Tensor, head: i64, eps: f64, rope: Option<Dit.Sequence>): Tensor {
+    const n = q.shape[0]; const heads = q.shape[1] / head;
+    const norm = Rows.rmsNorm(q.reshape([n * heads, head]), gamma, eps, true)[0];
+    if (rope === undefined) { return norm.reshape(q.shape); }
+    return Attention.rotated(norm, rope.cos, rope.sin, head / 2, false, heads, true).reshape(q.shape);
+}
+/** Attention of the rows of x over y's (undefined: its own), in `batch` runs of equal length that see only their
+ * own rows. */
+function attention(
+    m: Heads, w: Vec<Tensor>, i: i64, x: Tensor, y: Option<Tensor>, rope: Option<Dit.Sequence>, radius: i64, batch: i64 = 1
+): L.Lazy {
+    const xs = rowsFor(x, w, i); const ys = y === undefined ? xs : rowsFor(y, w, i + PROJECTION);
+    const q = headsOf(projected(xs, w, i).evalIn(T.BF16), w[i + 4 * PROJECTION], m.head, m.eps, rope);
+    const k = headsOf(projected(ys, w, i + PROJECTION).evalIn(T.BF16), w[i + 4 * PROJECTION + 1], m.head, m.eps, rope);
+    const v = projected(ys, w, i + 2 * PROJECTION).evalIn(T.BF16);
+    const z = Attention.attended(q.reshape([batch, q.shape[0] / batch, q.shape[1]]), k.reshape([batch, k.shape[0] / batch, k.shape[1]]),
+        v.reshape([batch, v.shape[0] / batch, v.shape[1]]), 1 / Math.sqrt(f64(m.head)), false, 0, key(0u), 0, true, m.heads, radius)[0];
+    const out = z.reshape(q.shape).cast(T.BF16);
+    return projected(rowsFor(out, w, i + 3 * PROJECTION), w, i + 3 * PROJECTION);
+}
+function feed(x: Tensor, layer: Vec<Tensor>, i: i64): L.Lazy {
+    const xs = rowsFor(x, layer, i);
+    const gate = Dit.silu(projected(xs, layer, i).evalIn(T.BF16), T.BF16);
+    const up = projected(xs, layer, i + PROJECTION).evalIn(T.BF16);
+    const mid = L.lazy(gate).mul(L.lazy(up)).evalIn(T.BF16);
+    return projected(rowsFor(mid, layer, i + 2 * PROJECTION), layer, i + 2 * PROJECTION);
+}
+function rotaryFrequencies(c: Json.Json, head: i64): Vec<f32> {
+    let inverse: Vec<f32> = [];
+    for (const f of Dit.inverseFrequencies(c.field("rope_theta").numberOr(1000000.0), [head])[0]) {
+        inverse.push(Math.roundBf16(f64(f)));
+    }
+    return inverse;
+}
+/** The rotary angles of `rows` rows, positions counting from 0 again every `run` rows (0: never). */
+function rotary(rows: i64, inverse: Vec<f32>, gpu: Gpu, run: i64 = 0): Dit.Sequence {
+    let positions: Vec<f64> = [];
+    for (const i of range(0, rows)) { positions.push(f64(run > 0 ? i % run : i)); }
+    let rope = Dit.sequenceOf(positions, new Array(rows).fill(0), [inverse], gpu);
+    rope.cos = T.concat([rope.cos, rope.cos], 1, T.BF16);
+    rope.sin = T.concat([rope.sin, rope.sin], 1, T.BF16);
+    return rope;
+}
+
+export type Encoder = {
+    gpu: Gpu; weights: Stack.Stack; geometry: Heads; inverse: Vec<f32>; windows: Vec<i64>;
+    lyrics: i64; timbre: i64; detokenizer: i64; levels: Vec<i64>; window: i64;
+};
+
+/** ACE-Step packs lyric rows, pooled timbre and caption rows in that order. */
+export function encoder(file: Checkpoint, peer: Stack.Stack): Encoder throws string {
+    const c = file.config; const w = file.weights; const gpu = w.gpu;
+    const head = c.field("head_dim").integerOr(128);
+    const geometry: Heads = { head, heads: c.field("encoder_num_attention_heads").integerOr(16),
+        eps: c.field("rms_norm_eps").numberOr(1.0e-6) };
+    const lyrics = c.field("num_lyric_encoder_hidden_layers").integerOr(0);
+    const timbre = c.field("num_timbre_encoder_hidden_layers").integerOr(0);
+    const window = c.field("sliding_window").integerOr(0);
+    const windows = c.field("layer_types").list().map(t => t.text() === "sliding_attention" ? window : 0);
+    const detokenizer = c.field("num_attention_pooler_hidden_layers").integerOr(0);
+    const levels = c.field("fsq_input_levels").list().map(v => v.integerOr(0));
+    if (lyrics < 1 || timbre < 1 || detokenizer < 1 || levels.length === 0 || windows.length < Math.maxI64(lyrics, timbre)) {
+        throw "invalid ACE-Step encoder configuration";
+    }
+    const weights = peer.after("ACE-Step conditioning layers", 1 + lyrics + timbre + 2 * detokenizer);
+    const prefixes = ["encoder.lyric_encoder", "encoder.timbre_encoder", "detokenizer", "tokenizer.attention_pooler"];
+    // The first group (FIRST_*): the three input projections, the timbre token, the quantizer's way out, the
+    // detokenizer's input projection, its tokens of a window and its way out; then the tokenizer's: its projection of
+    // the latent, its pooler's projection and token, and the quantizer's way in.
+    let first = w.linear("encoder.text_projector").tensors();
+    for (const p of prefixes.slice(0, 2)) { first = first.concat(w.linear(p + ".embed_tokens").tensors()); }
+    const token = w.at(prefixes[1] + ".special_token", true);
+    first.push(token.reshape([1, token.size()]));
+    first = first.concat(w.linear("tokenizer.quantizer.project_out").tensors()).concat(w.linear("detokenizer.embed_tokens").tensors());
+    const special = w.at("detokenizer.special_tokens", true);
+    first.push(special.reshape([special.shape[1], special.shape[2]]));
+    first = first.concat(w.linear("detokenizer.proj_out").tensors());
+    first = first.concat(w.linear("tokenizer.audio_acoustic_proj").tensors()).concat(w.linear(prefixes[3] + ".embed_tokens").tensors());
+    const pooling = w.at(prefixes[3] + ".special_token", true);
+    first.push(pooling.reshape([1, pooling.size()]));
+    first = first.concat(w.linear("tokenizer.quantizer.project_in").tensors());
+    weights.add(first);
+    const counts = [lyrics, timbre, detokenizer, detokenizer];
+    for (const j of range(0, prefixes.length)) {
+        for (const i of range(0, counts[j])) {
+            const p = `${prefixes[j]}.layers.${i}`;
+            weights.make(file.source, (): Vec<Tensor> throws string => {
+                let block = attentionWeights(w, p + ".self_attn", false).concat(feedWeights(w, p + ".mlp", false)).concat([
+                    w.at(p + ".input_layernorm.weight", false), w.at(p + ".post_attention_layernorm.weight", false)
+                ]);
+                if (i + 1 === counts[j]) { block.push(w.at(prefixes[j] + ".norm.weight", false)); }
+                return block;
+            });
+        }
+    }
+    const pool = c.field("pool_window_size").integerOr(0);
+    if (pool < 1 || special.shape[1] !== pool) { throw "invalid ACE-Step detokenizer"; }
+    return { gpu, weights, geometry, inverse: rotaryFrequencies(c, head), windows, lyrics, timbre, detokenizer, levels, window: pool };
+}
+const S = Linear.LINEAR_TENSORS;
+const FIRST_QUANTIZER = 3 * S + 1; const FIRST_DETOKENIZER = 4 * S + 1; const FIRST_SPECIAL = 5 * S + 1; const FIRST_OUT = 5 * S + 2;
+const FIRST_ACOUSTIC = 6 * S + 2; const FIRST_POOLER = 7 * S + 2; const FIRST_POOLING = 8 * S + 2; const FIRST_QUANTIZING = 8 * S + 3;
+
+/** The layers from + 0..n of the pass over x0's rows, in runs of `run` rows that see only their own (0: one run). */
+function encodeRows(m: Encoder, pass: mut Stack.Pass, x0: Tensor, from: i64, n: i64, run: i64 = 0): Tensor {
+    let x = x0;
+    const rope = rotary(x.shape[0], m.inverse, m.gpu, run);
+    const eps = m.geometry.eps; const batch = run > 0 ? x.shape[0] / run : 1;
+    for (const i of range(0, n)) {
+        const layer = pass.at(from + i);
+        const a = Rows.rmsNorm(x, layer[ATTENTION + FEED], eps, true)[0];
+        x = attention(m.geometry, layer, 0, a, undefined, rope, run > 0 ? 0 : m.windows[i], batch).roundedBf16().add(L.lazy(x)).evalIn(T.BF16);
+        const f = Rows.rmsNorm(x, layer[ATTENTION + FEED + 1], eps, true)[0];
+        x = feed(f, layer, ATTENTION).roundedBf16().add(L.lazy(x)).evalIn(T.BF16);
+        if (i + 1 === n) { x = Rows.rmsNorm(x, layer[ATTENTION + FEED + 2], eps, true)[0]; }
+    }
+    return x;
+}
+
+export function Encoder.condition(self: Encoder, caption: Tensor, lyrics: Tensor, reference: Tensor): Tensor throws string {
+    const m = self;
+    let pass = m.weights.pass();
+    try {
+        const first = pass.at(0);
+        const stride = Linear.LINEAR_TENSORS;
+        const text = Linear.linearFrom(first, 0).of(caption.on(m.gpu)).evalIn(T.BF16);
+        const l = Linear.linearFrom(first, stride).of(lyrics.on(m.gpu)).evalIn(T.BF16);
+        const r = Linear.linearFrom(first, 2 * stride).of(reference.on(m.gpu)).evalIn(T.BF16);
+        const withToken = T.concat([first[3 * stride], r], 0, T.BF16);
+        const words = encodeRows(m, pass, l, 1, m.lyrics);
+        const timbre = encodeRows(m, pass, withToken, 1 + m.lyrics, m.timbre).rows(0, 1);
+        return T.concat([words, timbre, text], 0, T.BF16);
+    } finally { pass.end(); }
+}
+/** The 25 Hz hints ([codes 5, 64] BF16) of the 5 Hz LM's audio codes: each code's levels from its index (FSQ, one
+ * quantizer: level j of `levels` is (index / the product of the levels before it) mod that level, valued evenly from
+ * -1 to 1 as the quantizer keeps them symmetric), the quantizer's way out, then the detokenizer: each code's row repeated over a
+ * window, plus the window's tokens, through its layers (a window sees only itself) to the latent's width. */
+export function Encoder.hints(self: Encoder, codes: Vec<i64>): Tensor throws string {
+    const m = self; const d = m.levels.length; const n = codes.length;
+    let values: Vec<f32> = new Array(n * d).fill(0.0);
+    for (const i of range(0, n)) {
+        let basis: i64 = 1;
+        for (const j of range(0, d)) {
+            const level = m.levels[j];
+            values[i * d + j] = 2.0 * f64((codes[i] / basis) % level) / f64(level - 1) - 1.0;
+            basis *= level;
+        }
+    }
+    let pass = m.weights.pass();
+    try {
+        // Read again after the detokenizer's layers (FIRST_OUT): held, not a slot's.
+        const first = pass.kept(0);
+        const quantized = Linear.linearFrom(first, FIRST_QUANTIZER).of(T.fromData([n, d], values).on(m.gpu)).evalIn(T.BF16);
+        const x = Linear.linearFrom(first, FIRST_DETOKENIZER).of(quantized).evalIn(T.BF16);
+        const width = x.shape[1];
+        const repeated = L.lazy(x.reshape([n, 1, width])).add(L.lazy(first[FIRST_SPECIAL].reshape([1, m.window, width])))
+            .evalIn(T.BF16).reshape([n * m.window, width]);
+        const h = encodeRows(m, pass, repeated, 1 + m.lyrics + m.timbre, m.detokenizer, m.window);
+        return Linear.linearFrom(first, FIRST_OUT).of(h).evalIn(T.BF16);
+    } finally { pass.end(); }
+}
+/** The audio codes of a latent ([frames, 64]; `silence` pads its last window), as ACE-Step's tokenizer gives them:
+ * the latent's rows projected, each window of them after its pooler's token through the pooler's layers (a window
+ * sees only itself), the token's row into the quantizer: each level j a digit floor((L - 1)(tanh(z) + 1) / 2 + 0.5)
+ * of z soft-clamped to 1 + 1 / (L - 1), the code the digits in the levels' place values. */
+export function Encoder.codesOf(self: Encoder, latent: Tensor, silence: Tensor): Vec<i64> throws string {
+    const m = self; const w = m.window; const frames = latent.shape[0];
+    const pad = (w - frames % w) % w;
+    const x = pad > 0 ? T.concat([latent.on(m.gpu), silence.slice(0, 0, pad).on(m.gpu)], 0, T.BF16) : latent.on(m.gpu).cast(T.BF16);
+    const n = x.shape[0] / w;
+    let pass = m.weights.pass();
+    try {
+        // Read again after the pooler's layers (FIRST_QUANTIZING): held, not a slot's.
+        const first = pass.kept(0);
+        const a = Linear.linearFrom(first, FIRST_ACOUSTIC).of(x).evalIn(T.BF16);
+        const e = Linear.linearFrom(first, FIRST_POOLER).of(a).evalIn(T.BF16);
+        const width = e.shape[1];
+        const tokens = L.lazy(T.zeros([n, 1, width]).on(m.gpu)).add(L.lazy(first[FIRST_POOLING].reshape([1, 1, width]))).evalIn(T.BF16);
+        const rows = T.concat([tokens, e.reshape([n, w, width])], 1, T.BF16).reshape([n * (w + 1), width]);
+        const h = encodeRows(m, pass, rows, 1 + m.lyrics + m.timbre + m.detokenizer, m.detokenizer, w + 1);
+        const pooled = h.reshape([n, (w + 1) * width]).slice(1, 0, width).contiguous();
+        const z = Linear.linearFrom(first, FIRST_QUANTIZING).of(pooled).evalIn(T.F32).host().flat();
+        const d = m.levels.length;
+        let codes: Vec<i64> = [];
+        for (const i of range(0, n)) {
+            let code: i64 = 0; let basis: i64 = 1;
+            for (const j of range(0, d)) {
+                const level = f64(m.levels[j]); const clamp = 1.0 + 1.0 / (level - 1.0);
+                const bounded = Math.tanh(Math.tanh(f64(z[i * d + j]) / clamp) * clamp);
+                code += i64(Math.floor((level - 1.0) * (bounded + 1.0) / 2.0 + 0.5)) * basis;
+                basis *= m.levels[j];
+            }
+            codes.push(code);
+        }
+        return codes;
+    } finally { pass.end(); }
+}
+function timed(w: Vec<Tensor>, i: i64, t: f64, gpu: Gpu): Vec<Tensor> {
+    const f = Dit.sinusoids([Math.roundBf16(t * 1000)], 256).on(gpu).cast(T.BF16);
+    const stride = Linear.LINEAR_TENSORS;
+    const h = Linear.linearFrom(w, i + stride).of(Dit.silu(Linear.linearFrom(w, i).of(f).evalIn(T.BF16), T.BF16)).evalIn(T.BF16);
+    return [h, Linear.linearFrom(w, i + 2 * stride).of(Dit.silu(h, T.BF16)).evalIn(T.BF16)];
+}
+function adapt(m: Transformer, x: Tensor, w: Tensor, table: Tensor, i: i64): Tensor {
+    const norm = Rows.rmsNorm(x, w, m.eps, true)[0];
+    const scale = L.lazy(table.slice(0, i + 1, i + 2)).add(L.lazy(T.scalar(1).on(m.gpu))).roundedBf16();
+    return L.lazy(norm).mul(scale).roundedBf16().add(L.lazy(table.slice(0, i, i + 1))).evalIn(T.BF16);
+}
+
+function gated(x: Tensor, y: L.Lazy, table: Tensor, i: i64): Tensor {
+    return y.roundedBf16().mul(L.lazy(table.slice(0, i, i + 1))).roundedBf16().add(L.lazy(x)).evalIn(T.BF16);
+}
+
+/** The predicted flow in latent rows, given prepared context and encoder states. */
+export function Transformer.velocity(self: Transformer, z: Tensor, context: Tensor, condition: Tensor, t: f64, r: f64): Tensor {
+    const m = self; const n = z.shape[0]; const w = m.width;
+    let pass = m.weights.pass();
+    try {
+        const ends = pass.at(0);
+        let x = T.concat([context.on(m.gpu), z.on(m.gpu)], 1, T.BF16);
+        const tail = n % m.patch;
+        if (tail !== 0) { x = T.concat([x, T.zeros([m.patch - tail, x.shape[1]]).on(m.gpu)], 0, T.BF16); }
+        x = Conv.conv1d(x, ends[0], [ends[1]], m.patch, 0, 1).cast(T.BF16);
+        const rows = x.shape[0];
+        const stride = Linear.LINEAR_TENSORS;
+        const enc = Linear.linearFrom(ends, 2 + 6 * stride).of(condition.on(m.gpu)).evalIn(T.BF16);
+        const a = timed(ends, 2, t, m.gpu); const b = timed(ends, 2 + 3 * stride, Math.roundBf16(t - r), m.gpu);
+        const emb = L.lazy(a[0]).add(L.lazy(b[0])).evalIn(T.BF16);
+        const time = L.lazy(a[1]).add(L.lazy(b[1])).evalIn(T.BF16).reshape([6, w]);
+        const rope = rotary(rows, m.inverse, m.gpu);
+        for (const i of range(0, m.windows.length)) {
+            const layer = pass.at(i + 1);
+            const table = L.lazy(time).add(L.lazy(layer[NORMS + 3].reshape([6, w]))).evalIn(T.BF16);
+            const at = adapt(m, x, layer[NORMS], table, 0);
+            const geometry: Heads = { head: m.head, heads: m.heads, eps: m.eps };
+            x = gated(x, attention(geometry, layer, 0, at, undefined, rope, m.windows[i]), table, 2);
+            const cross = Rows.rmsNorm(x, layer[NORMS + 1], m.eps, true)[0];
+            x = attention(geometry, layer, ATTENTION, cross, enc, undefined, 0).roundedBf16().add(L.lazy(x)).evalIn(T.BF16);
+            const ff = adapt(m, x, layer[NORMS + 2], table, 3);
+            x = gated(x, feed(ff, layer, NORMS + 4), table, 5);
+        }
+        const last = pass.at(m.windows.length + 1);
+        const table = L.lazy(last[3].reshape([2, w])).add(L.lazy(emb)).evalIn(T.BF16);
+        return Conv.convTranspose1d(adapt(m, x, last[2], table, 0), last[0], [last[1]], m.patch, 0)
+            .cast(T.BF16).slice(0, 0, n);
+    } finally { pass.end(); }
+}

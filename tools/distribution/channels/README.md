@@ -8,7 +8,8 @@ Every channel installs the same compiled, signed release through the same steps:
    (`../install.vok`).
 
 No channel has its own verification or packaging logic. The scripts are templates with the catalog's channel
-releases written in (`channels.vok`). `packages.vok` makes the package channels of the toolchain from a catalog:
+releases written in (`channels.vok`). `packages.vok` makes the package channels of the toolchain from a catalog; its
+`vokdb` command comes with it:
 
 ```sh
 curl -fsSL https://vok.sh/api/releases > catalog.json

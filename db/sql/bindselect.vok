@@ -1,0 +1,1540 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The binder: SELECT: its items, set-returning functions, grouping, order and limits.
+import {some} from "vok/collections";
+import {Value, timetzDeclared} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {KV_RELATION} from "../core/catalogrecord.vok";
+import {KvAsk, everyKey} from "../kv/table.vok";
+import {
+    Expr,
+    Select,
+    From,
+    Item,
+    Order,
+    exprAny,
+    expr,
+    columnRef,
+    exprOf,
+    lit,
+    select as newSelect,
+    window as newWindow
+} from "@vok/model/sql/ast";
+import {hasExpr, conjuncts, hasAggregate, sameExpr} from "@vok/model/sql/parse";
+import {parseI64} from "vok/text";
+import {isAggregateCall} from "@vok/model/sql/aggnames";
+import {X, constX, node, colX, CONST, COL, ADD, CALL, AGGREF, WINREF, sameX} from "./exec/vm.vok";
+import {
+    Rel,
+    Out,
+    Agg,
+    Win,
+    rel,
+    out,
+    filter,
+    project,
+    join,
+    SCAN,
+    LOOKUP,
+    VALUES,
+    FILTER,
+    PROJECT,
+    JOIN,
+    AGG,
+    SORT,
+    LIMIT,
+    APPLY,
+    WINDOW
+} from "./exec/plan.vok";
+import {asInt} from "@vok/model/sql/types/types";
+import {inetKindOf} from "@vok/model/sql/types/inet";
+import {lsnDeclared} from "@vok/model/sql/types/lsn";
+import {
+    Binder,
+    bad,
+    find,
+    rowFree,
+    asTextValue,
+    nullsFirstOf,
+    narrow,
+    fromExposed,
+    setNamed,
+    windowed,
+    EXPANDED,
+    nameOf,
+    pgDeclared,
+    tableOf,
+    exact,
+    typeOf,
+    distinct,
+    aggDeclared,
+    aggType,
+    winDeclared,
+    winType,
+    sequenceExpression,
+    hasNextval,
+    hasWindow,
+    havingAliased
+} from "./bind.vok";
+
+/** One SELECT (or VALUES). `finish` applies its ORDER BY and limits. */
+export function Binder.select(self: mut Binder, q: Select, finish: bool): Rel {
+    // Over vokdb_kv, the keys this SELECT keeps go down to the KV shards; the ask ends with this SELECT.
+    const asks = q.from.length === 1 && q.from[0].name === KV_RELATION
+        && (q.from[0].kind === "table" || q.where.length > 0 || q.limit.length > 0);
+    if (asks) { self.kvAsk = kvAskOf(q); }
+    const outerSearch = self.searchTable; self.searchTable = "";
+    const outer = self.windows; self.windows = [];
+    for (const w of q.windows) {
+        for (const previous of self.windows) {
+            if (previous.name === w.name) {
+                self.failWith(
+                    { kind: "query", cause: { kind: "invalid_window" } }, `window "${w.name}" is already defined`
+                );
+            }
+        }
+        const resolved = self.copyWindow(w); self.windows.push(resolved);
+    }
+    let r = rel(VALUES, [], []);
+    if (self.error === "") { r = self.selectBody(q, finish); }
+    self.windows = outer;
+    if (asks) { self.kvAsk = everyKey(); }
+    self.searchTable = outerSearch;
+    return r;
+}
+/** Whether E names the column key of vokdb_kv. */
+function kvKey(e: Expr): bool { return e.op === "column" && e.name.toLowerCase() === "key"; }
+/** The text of a string literal; none for anything else, and for the hex form of a key that is not UTF-8 (its shard
+ * holds other bytes). */
+function kvText(e: Expr): Option<string> {
+    if (e.op !== "lit" || e.value.kind !== "text") { return undefined; }
+    const v = e.value.v;
+    if (v.startsWith("\\x")) { return undefined; }
+    return v;
+}
+/** The keys a SELECT over vokdb_kv asks the shards for: those of key = 'k', key IN (...) and key > 'k' terms of its
+ * WHERE, and its LIMIT (with OFFSET) when nothing else bounds the rows before it: no other WHERE term, no grouping or
+ * DISTINCT, plain columns, and no order but key's (a page: key > 'last' ORDER BY key LIMIT n). The WHERE runs again
+ * over what comes back, so the ask is only ever a superset. */
+function kvAskOf(q: Select): KvAsk {
+    let ask = everyKey();
+    let terms: Vec<Expr> = []; if (q.where.length > 0) { kvTerms(q.where[0], terms); }
+    let exact = true;
+    for (const t of terms) {
+        if (t.op === "=" && t.args.length === 2 && ask.keys.length === 0) {
+            const a = kvKey(t.args[0]) ? kvText(t.args[1]) : kvKey(t.args[1]) ? kvText(t.args[0]) : undefined;
+            if (a !== undefined) { ask.keys = [a]; continue; }
+        }
+        if (t.op === "in" && !t.negated && t.args.length > 1 && kvKey(t.args[0]) && ask.keys.length === 0) {
+            let keys: Vec<string> = [];
+            for (const i of range(1, t.args.length)) {
+                const v = kvText(t.args[i]);
+                if (v !== undefined) { keys.push(v); }
+            }
+            if (keys.length === t.args.length - 1) { ask.keys = keys; continue; }
+        }
+        if (t.op === ">" && t.args.length === 2 && kvKey(t.args[0]) && ask.after === "") {
+            const v = kvText(t.args[1]);
+            if (v !== undefined && v !== "") { ask.after = v; continue; }
+        }
+        exact = false;
+    }
+    if (!exact || q.limit.length !== 1 || q.percent || q.distinct || q.setOp !== "" || q.groupBy.length > 0) {
+        return ask;
+    }
+    if (q.having.length > 0 || q.distinctOn.length > 0) { return ask; }
+    for (const it of q.items) { if (it.expr.op !== "column" && it.expr.op !== "star") { return ask; } }
+    if (q.orderBy.length > 1 || (q.orderBy.length === 1 && (!kvKey(q.orderBy[0].expr) || q.orderBy[0].desc))) {
+        return ask;
+    }
+    let most: i64 = 0;
+    for (const e of [q.limit[0]].concat(q.offset)) {
+        // A sum past the integers asks for every row: it is no count to stop at.
+        if (e.op !== "lit" || e.value.kind !== "int" || e.value.v < 0 || e.value.v > 9223372036854775807 - most) { return ask; }
+        most += e.value.v;
+    }
+    ask.most = most; ask.ordered = q.orderBy.length === 1;
+    return ask;
+}
+/** The AND terms of E. */
+function kvTerms(e: Expr, out: mut Vec<Expr>): void {
+    if (e.op === "and" && e.args.length === 2) { kvTerms(e.args[0], out); kvTerms(e.args[1], out); return; }
+    out.push(e);
+}
+/** A set-returning function of one column a select list may call. */
+function setReturning(x: Expr): bool {
+    if (x.op !== "call" || x.window.length > 0) { return false; }
+    return setNamed(x.name) && !x.name.includes("_each");
+}
+/** The set-returning calls in `x`, outside subqueries. */
+function setCalls(x: Expr): i64 {
+    if (setReturning(x)) { return 1; }
+    let n: i64 = 0; for (const a of x.args) { n += setCalls(a); }
+    return n;
+}
+/** Whether x is a set-returning call whose arguments call none. */
+function setLeaf(x: Expr): bool {
+    if (!setReturning(x)) { return false; }
+    for (const a of x.args) { if (setCalls(a) > 0) { return false; } }
+    return true;
+}
+/** Appends the set-returning calls in x whose arguments call none, left to right. */
+function leafCalls(x: Expr, calls: mut Vec<Expr>): void {
+    if (setLeaf(x)) { calls.push(x); return; }
+    for (const a of x.args) { leafCalls(a, calls); }
+}
+type Seen = { n: i64; };
+/** x with its set-returning calls whose arguments call none, left to right, as columns "\u0001v0", ... of `table`. */
+function leavesReplaced(x: Expr, table: string, seen: mut Seen): Expr {
+    if (setLeaf(x)) { let c = columnRef(table, `\u0001v${seen.n}`); seen.n += 1; return c; }
+    let y = x; let args: Vec<Expr> = [];
+    for (const a of x.args) { args.push(leavesReplaced(a, table, seen)); }
+    y.args = args;
+    return y;
+}
+/** Whether x calls a set-returning function where PostgreSQL refuses one (0A000): in CASE, COALESCE, an aggregate
+ * or a window function. */
+function setRefused(x: Expr): bool {
+    if (
+        (
+            x.op === "case"
+                || (
+                    x.op === "call"
+                        && (
+                            x.name === "coalesce"
+                                || x.ty === "over"
+                                || x.window.length > 0
+                                || isAggregateCall(x.name, x.args.length)
+                        )
+                )
+        )
+            && setCalls(x) > 0
+    ) {
+        return true;
+    }
+    for (const a of x.args) { if (setRefused(a)) { return true; } }
+    return false;
+}
+/** Set-returning functions whose rows have more than one column: in a select list each row is one composite value. */
+function wholeRowSet(name: string): bool {
+    return [
+        "json_populate_recordset", "jsonb_populate_recordset", "json_each", "json_each_text", "jsonb_each",
+        "jsonb_each_text"
+    ].includes(name);
+}
+/** A whole-row set-returning call in a select list (json_each, json(b)_populate_recordset, ...) is its FROM form as a
+ * LATERAL item, read as its whole row, as json(b)_populate_record is in an expression (Binder.function_call). */
+function recordsetsInFrom(q0: Select): Select {
+    if (q0.from.length > 1) { return q0; }
+    let q = q0; let n: i64 = 0;
+    for (const i of range(0, q.items.length)) {
+        const e = q.items[i].expr;
+        if (e.op !== "call" || !wholeRowSet(e.name)) { continue; }
+        n += 1; const table = `\u0001recordset${n}`;
+        let f = new From("function"); f.name = e.name; f.args = e.args; f.alias = table;
+        if (q.from.length === 0) {
+            q.from = [f];
+        } else {
+            let j = new From("join");
+            j.join = "cross";
+            j.left = [q.from[0]];
+            j.right = [f];
+            q.from = [j];
+        }
+        let whole = exprOf("column", []); whole.name = table;
+        if (q.items[i].alias === "") { q.items[i].alias = e.name; }
+        q.items[i].expr = whole;
+    }
+    return q;
+}
+function expandedArrays(x: Expr): Expr {
+    const call = x.op === "field" ? x.args[0] : x;
+    const name = call.name.toLowerCase();
+    if (call.op === "call" && call.args.length === 1 && (name === EXPANDED || name.endsWith(`.${EXPANDED}`))) {
+        const a = call.args[0];
+        let element = exprOf("call", [a]); element.name = "unnest";
+        let length = exprOf("call", [a]); length.name = "cardinality";
+        let ordinal = exprOf("call", [lit({ kind: "int", v: 1 }), length]); ordinal.name = "generate_series";
+        if (x.op === "field" && x.name.toLowerCase() === "x") { return element; }
+        if (x.op === "field" && x.name.toLowerCase() === "n") { return ordinal; }
+        if (x.op !== "field") { let row = exprOf("cast", [exprOf("row", [element, ordinal])]); row.ty = EXPANDED; return row; }
+    }
+    let y = x; let args: Vec<Expr> = [];
+    for (const a of x.args) { args.push(expandedArrays(a)); }
+    y.args = args;
+    return y;
+}
+/** A select list, ORDER BY or DISTINCT ON that calls set-returning functions reads them as FROM items instead,
+ * after the FROM clause as LATERAL items, as PostgreSQL's ProjectSet runs them: the calls whose arguments call
+ * none run side by side (ROWS FROM: the longest sets the rows, the others are NULL past their end), then the calls
+ * over those, one item a level ("\u0001series1", ...; columns "\u0001v0", ..., hidden from *). A row whose sets are
+ * all empty goes. Grouping, aggregates and window functions, which PostgreSQL applies first, run in an inner query
+ * (groupedFirst). */
+function seriesInFrom(given: Select): Select {
+    let q0 = recordsetsInFrom(given);
+    for (const i of range(0, q0.items.length)) { q0.items[i].expr = expandedArrays(q0.items[i].expr); }
+    let count: i64 = 0;
+    for (const it of q0.items) { count += setCalls(it.expr); }
+    for (const o of q0.orderBy) { count += setCalls(o.expr); }
+    for (const d of q0.distinctOn) { count += setCalls(d); }
+    if (q0.from.length === 1 && groupsSets(q0)) { return setsFirst(q0); }
+    if (count === 0 || q0.from.length > 1) { return q0; }
+    for (const it of q0.items) { if (setRefused(it.expr)) { return q0; } }
+    for (const o of q0.orderBy) { if (setRefused(o.expr)) { return q0; } }
+    let q = q0;
+    let grouped = q.groupBy.length > 0 || q.having.length > 0;
+    for (const it of q.items) { if (hasAggregate(it.expr, false) || windowed(it.expr)) { grouped = true; } }
+    for (const o of q.orderBy) { if (hasAggregate(o.expr, false) || windowed(o.expr)) { grouped = true; } }
+    if (grouped) { q = groupedFirst(q); if (q.from.length === 0 || q.from[0].alias !== "\u0001grouped") { return q0; } }
+    // The function names its column, also through a cast.
+    for (const i of range(0, q.items.length)) {
+        const e = q.items[i].expr;
+        if (q.items[i].alias === "" && setReturning(e)) { q.items[i].alias = e.name; }
+        if (q.items[i].alias === "" && e.op === "cast" && setReturning(e.args[0])) {
+            q.items[i].alias = e.args[0].name;
+        }
+    }
+    let level: i64 = 0;
+    while (level < 16) {
+        let calls: Vec<Expr> = [];
+        for (const it of q.items) { leafCalls(it.expr, calls); }
+        for (const o of q.orderBy) { leafCalls(o.expr, calls); }
+        for (const d of q.distinctOn) { leafCalls(d, calls); }
+        if (calls.length === 0) { return q; }
+        level += 1;
+        const table = `\u0001series${level}`;
+        let f = new From("function"); f.name = "\u0001zip"; f.args = calls; f.alias = table;
+        for (const i of range(0, calls.length)) { f.columns.push(`\u0001v${i}`); }
+        if (q.from.length === 0) {
+            q.from = [f];
+        } else {
+            let j = new From("join");
+            j.join = "cross";
+            j.left = [q.from[0]];
+            j.right = [f];
+            q.from = [j];
+        }
+        let seen: Seen = { n: 0 };
+        for (const i of range(0, q.items.length)) { q.items[i].expr = leavesReplaced(q.items[i].expr, table, seen); }
+        for (const i of range(0, q.orderBy.length)) {
+            q.orderBy[i].expr = leavesReplaced(q.orderBy[i].expr, table, seen);
+        }
+        for (const i of range(0, q.distinctOn.length)) {
+            q.distinctOn[i] = leavesReplaced(q.distinctOn[i], table, seen);
+        }
+    }
+    return q;
+}
+/** The select item a GROUP BY entry names (by position or alias), -1 for none. */
+function groupItem(q: Select, g: Expr): i64 {
+    if (g.op === "lit") { const p = asInt(g.value); if (p >= 1 && p <= q.items.length) { return p - 1; } return -1; }
+    if (g.op === "column" && g.table === "") {
+        for (const i of range(0, q.items.length)) { if (q.items[i].alias === g.name) { return i; } }
+    }
+    return -1;
+}
+/** Whether q groups by a set-returning expression, itself or a select item it names. */
+function groupsSets(q: Select): bool {
+    for (const g of q.groupBy) {
+        if (setCalls(g) > 0) { return true; }
+        const at = groupItem(q, g);
+        if (at >= 0 && setCalls(q.items[at].expr) > 0) { return true; }
+    }
+    return false;
+}
+/** q, which groups by a set-returning expression, as PostgreSQL runs it: the sets first, in an inner query over q's one
+ * FROM item and WHERE (named as that item, so its columns read as before), then the grouping over the inner rows, each
+ * set-returning item and GROUP BY expression read as an inner column ("\u0001s0", ...). q itself when its FROM is not
+ * one named item. */
+function setsFirst(q: Select): Select {
+    if (q.from.length !== 1 || q.right.length > 0 || q.setOp !== "") { return q; }
+    let name = q.from[0].alias; if (name === "" && q.from[0].kind === "table") { name = q.from[0].name; }
+    if (name === "" || name.includes(".")) { return q; }
+    let inner = newSelect();
+    inner.from = q.from;
+    inner.where = q.where;
+    inner.items = [{ expr: expr("star"), alias: "", text: "", quoted: false }];
+    let outer = q; outer.where = []; let cols: Vec<string> = [];
+    for (const i of range(0, q.items.length)) {
+        cols.push("");
+        if (setCalls(q.items[i].expr) === 0) { continue; }
+        const col = `\u0001s${inner.items.length}`; cols[i] = col;
+        inner.items.push({ expr: q.items[i].expr, alias: col, text: "", quoted: false });
+        let c = columnRef(name, col); outer.items[i].expr = c;
+        if (outer.items[i].alias === "") { outer.items[i].alias = setName(q.items[i].expr); }
+    }
+    for (const k of range(0, q.groupBy.length)) {
+        const g = q.groupBy[k]; if (setCalls(g) === 0 || groupItem(q, g) >= 0) { continue; }
+        // The same expression as a set-returning item reads that item's column.
+        let col = "";
+        for (const i of range(0, q.items.length)) {
+            if (cols[i] !== "" && hasExpr([q.items[i].expr], g)) { col = cols[i]; }
+        }
+        if (col === "") {
+            col = `\u0001s${inner.items.length}`;
+            inner.items.push({ expr: g, alias: col, text: "", quoted: false });
+        }
+        let c = columnRef(name, col); outer.groupBy[k] = c;
+    }
+    let f = new From("query"); f.query = [seriesInFrom(inner)]; f.alias = name; outer.from = [f];
+    return outer;
+}
+/** The column name of a set-returning item: the function's, also through a cast. */
+function setName(x: Expr): string {
+    if (x.op === "cast" && x.args.length === 1) { return setName(x.args[0]); }
+    if (x.op === "call") { return x.name; }
+    return "";
+}
+/** The pieces of set-returning expressions an outer query reads from the inner one (groupedFirst): each maximal
+ * part free of set-returning calls (but a constant) becomes inner item "\u0001h0", ... */
+type Lift = { items: Vec<Item>; };
+function Lift.of(self: mut Lift, x: Expr): Expr {
+    if (setCalls(x) === 0) {
+        if (x.op === "lit") { return x; }
+        const name = `\u0001h${self.items.length}`;
+        self.items.push({ expr: x, alias: name, text: "", quoted: false });
+        let c = columnRef("\u0001grouped", name); return c;
+    }
+    let y = x; let args: Vec<Expr> = [];
+    for (const a of x.args) { args.push(self.of(a)); }
+    y.args = args;
+    return y;
+}
+/** q, which groups, aggregates or calls window functions, as an outer query over q without its set-returning calls
+ * (FROM item "\u0001grouped"): an item free of them stays inside under its alias, a set-returning item leaves a NULL
+ * in its place (GROUP BY and ORDER BY positions stay) and its other parts go inside (Lift); the outer list, DISTINCT,
+ * ORDER BY, LIMIT and OFFSET read the inner columns. q itself when that cannot hold: a star, a set operation, or a
+ * grouping that names a set-returning item. */
+function groupedFirst(q: Select): Select {
+    if (q.right.length > 0 || q.setOp !== "") { return q; }
+    for (const it of q.items) { if (it.expr.op === "star") { return q; } }
+    for (const g of q.groupBy) {
+        if (setCalls(g) > 0) { return q; }
+        if (g.op === "column" && g.table === "") {
+            for (const it of q.items) { if (it.alias === g.name && setCalls(it.expr) > 0) { return q; } }
+        }
+        if (g.op === "lit") {
+            const p = asInt(g.value);
+            if (p >= 1 && p <= q.items.length && setCalls(q.items[p - 1].expr) > 0) { return q; }
+        }
+    }
+    let inner = q;
+    inner.orderBy = [];
+    inner.limit = [];
+    inner.offset = [];
+    inner.distinct = false;
+    inner.distinctOn = [];
+    inner.items = [];
+    let lift: Lift = { items: [] };
+    let outer = newSelect();
+    let names: Vec<string> = [];
+    for (const i of range(0, q.items.length)) {
+        const it = q.items[i];
+        let name = it.alias; if (name === "") { name = nameOf(it); }
+        names.push(name);
+        if (setCalls(it.expr) === 0) {
+            const hidden = `\u0001i${i}`;
+            inner.items.push({ expr: it.expr, alias: hidden, text: it.text, quoted: false });
+            let c = columnRef("\u0001grouped", hidden);
+            outer.items.push({ expr: c, alias: name, text: it.text, quoted: false });
+        } else {
+            inner.items.push({ expr: lit({ kind: "null" }), alias: `\u0001i${i}`, text: "", quoted: false });
+            outer.items.push({ expr: lift.of(it.expr), alias: it.alias, text: it.text, quoted: false });
+        }
+    }
+    // ORDER BY and DISTINCT ON: an output name or position stays; anything else is read through the inner query.
+    for (const o of q.orderBy) {
+        let e = o.expr;
+        const named = e.op === "lit" || (e.op === "column" && e.table === "" && names.includes(e.name));
+        if (!named) { e = lift.of(e); }
+        outer.orderBy.push({ expr: e, desc: o.desc, nulls: o.nulls });
+    }
+    for (const d of q.distinctOn) {
+        let e = d;
+        if (!(e.op === "lit" || (e.op === "column" && e.table === "" && names.includes(e.name)))) { e = lift.of(e); }
+        outer.distinctOn.push(e);
+    }
+    for (const h of lift.items) { inner.items.push(h); }
+    // GROUP BY positions name the inner items, which keep their places.
+    let from = new From("query"); from.query = [inner]; from.alias = "\u0001grouped";
+    outer.from = [from];
+    outer.distinct = q.distinct; outer.limit = q.limit; outer.offset = q.offset;
+    return outer;
+}
+/** The declared type of the values array_agg `agg` (bound as `collected`) collects: an aggregate's result keeps no
+ * declared type, so a column or cast argument gives it. */
+export function Binder.collectedType(self: mut Binder, agg: Expr, collected: X, scope: Vec<Out>): string {
+    let rd = pgDeclared(collected, scope); rd = rd.withoutSuffix("[]");
+    if (rd === "" && agg.args.length === 1 && (agg.args[0].op === "column" || agg.args[0].op === "cast")) {
+        rd = pgDeclared(self.expr(agg.args[0], scope), scope);
+    }
+    // A literal: numeric for a decimal, integer for a whole number, as PostgreSQL types a constant.
+    if (rd === "" && agg.args.length === 1 && agg.args[0].op === "lit") {
+        const v = agg.args[0].value;
+        if (v.kind === "decimal" || v.kind === "float") {
+            rd = "numeric";
+        } else if (v.kind === "int") {
+            rd = "integer";
+        }
+    }
+    return rd;
+}
+/** SELECT DISTINCT ON (k) ... ORDER BY o as an outer query over q that keeps the first row of each k in the order
+ * o: row_number() OVER (PARTITION BY k ORDER BY o) is 1. The ORDER BY keys and the number are hidden columns of
+ * the inner query (names that start with "\u0001h"). An output name or position in k or o is its item. */
+function Binder.distinctOnFirst(self: mut Binder, q: Select): Select {
+    let keys: Vec<Expr> = []; for (const d of q.distinctOn) { keys.push(itemExpr(q, d)); }
+    let order: Vec<Order> = [];
+    for (const o of q.orderBy) { order.push({ expr: itemExpr(q, o.expr), desc: o.desc, nulls: o.nulls }); }
+    for (const k of keys) {
+        if (k.op === "lit" && k.value.kind === "int") {
+            self.failWith(
+                { kind: "sqlstate", state: "0A000" }, "DISTINCT ON with a position of a * item is not supported"
+            );
+            return q;
+        }
+    }
+    for (const o of order) {
+        if (o.expr.op === "lit" && o.expr.value.kind === "int") {
+            self.failWith(
+                { kind: "sqlstate", state: "0A000" }, "DISTINCT ON with a position of a * item is not supported"
+            );
+            return q;
+        }
+    }
+    // The leading ORDER BY keys are the DISTINCT ON keys.
+    let unique: Vec<Expr> = []; for (const k of keys) { if (!hasExpr(unique, k)) { unique.push(k); } }
+    let seen: Vec<Expr> = [];
+    for (const o of order) {
+        if (seen.length === unique.length) { break; }
+        if (!hasExpr(unique, o.expr)) {
+            self.failWith(
+                { kind: "sqlstate", state: "42P10" },
+                "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
+            );
+            return q;
+        }
+        if (!hasExpr(seen, o.expr)) { seen.push(o.expr); }
+    }
+    const alias = "\u0001distinct";
+    let inner = q;
+    inner.distinctOn = [];
+    inner.orderBy = [];
+    inner.limit = [];
+    inner.offset = [];
+    let w = newWindow(); w.partition = keys; w.order = order;
+    let number = expr("call"); number.name = "row_number"; number.window = [w]; number.ty = "over";
+    let outer = numberedOver(inner, order, number, alias);
+    let n = columnRef(alias, "\u0001hdn");
+    outer.where = [exprOf("=", [n, lit({ kind: "int", v: 1 })])];
+    let from = new From("query"); from.query = [inner]; from.alias = alias;
+    outer.from = [from]; outer.limit = q.limit; outer.offset = q.offset;
+    return outer;
+}
+/** The select of every column of query ALIAS in ORDER, over INNER with the expressions of ORDER and the window call
+ * NUMBER added as hidden columns "\u0001hd0", ... and "\u0001hdn". The caller sets its WHERE and FROM. */
+function numberedOver(inner: mut Select, order: Vec<Order>, number: Expr, alias: string): Select {
+    let outer = newSelect();
+    outer.items = [{ expr: expr("star"), alias: "", text: "", quoted: false }];
+    for (const i of range(0, order.length)) {
+        inner.items.push({ expr: order[i].expr, alias: `\u0001hd${i}`, text: "", quoted: false });
+        let c = columnRef(alias, `\u0001hd${i}`);
+        outer.orderBy.push({ expr: c, desc: order[i].desc, nulls: order[i].nulls });
+    }
+    inner.items.push({ expr: number, alias: "\u0001hdn", text: "", quoted: false });
+    return outer;
+}
+/** FETCH FIRST n [PERCENT] ROWS as an outer select over the query with its rank() (WITH TIES) or row_number() in the
+ * ORDER BY order, hidden column "\u0001hdn": the rows whose number is at most offset + n (PERCENT: n percent of the
+ * row count, rounded up, in hidden column "\u0001hdc"), then OFFSET (PostgreSQL's ties follow the last row). */
+function Binder.limitFirst(self: mut Binder, q: Select): Select {
+    if (q.ties && q.orderBy.length === 0) {
+        self.failWith({ kind: "syntax" }, "WITH TIES cannot be specified without ORDER BY clause");
+        return q;
+    }
+    if (q.ties && q.lock === "skip") {
+        self.failWith({ kind: "syntax" }, "SKIP LOCKED and WITH TIES options cannot be used together");
+        return q;
+    }
+    let order: Vec<Order> = [];
+    for (const o of q.orderBy) { order.push({ expr: itemExpr(q, o.expr), desc: o.desc, nulls: o.nulls }); }
+    const alias = "\u0001ties"; let inner = q; inner.ties = false; inner.percent = false;
+    inner.orderBy = []; inner.limit = []; inner.offset = [];
+    let w = newWindow(); w.order = order;
+    let rank = expr("call"); rank.name = q.ties ? "rank" : "row_number"; rank.window = [w]; rank.ty = "over";
+    let outer = numberedOver(inner, order, rank, alias);
+    let n = columnRef(alias, "\u0001hdn");
+    let count = q.limit[0]; if (q.percent) {
+        let total = expr("call");
+        total.name = "count";
+        total.star = true;
+        total.window = [newWindow()];
+        total.ty = "over";
+        inner.items.push({ expr: total, alias: "\u0001hdc", text: "", quoted: false });
+        let c = columnRef(alias, "\u0001hdc");
+        let ceil = expr("call"); ceil.name = "ceil";
+        ceil.args = [exprOf("/", [exprOf("*", [c, q.limit[0]]), lit({ kind: "float", v: 100.0 })])];
+        count = ceil;
+    }
+    let last = count; if (q.offset.length > 0) { last = exprOf("+", [q.offset[0], last]); }
+    outer.where = [exprOf("<=", [n, last])];
+    let from = new From("query"); from.query = [inner]; from.alias = alias;
+    outer.from = [from]; outer.offset = q.offset;
+    return outer;
+}
+/** `e` of an ORDER BY or DISTINCT ON of `q`: the item at a position or with an output name, else `e`. */
+function itemExpr(q: Select, e: Expr): Expr {
+    if (e.op === "lit" && e.value.kind === "int") {
+        const p = asInt(e.value);
+        if (p >= 1 && p <= q.items.length && q.items[p - 1].expr.op !== "star") { return q.items[p - 1].expr; }
+        return e;
+    }
+    if (e.op === "column" && e.table === "") {
+        for (const it of q.items) {
+            if (it.alias !== "" && it.alias.toLowerCase() === e.name.toLowerCase()) { return it.expr; }
+        }
+    }
+    return e;
+}
+function Binder.selectBody(self: mut Binder, q0: Select, finish: bool): Rel {
+    if (q0.values.length > 0) { return self.valuesRows(q0.values); }
+    if (q0.distinctOn.length > 0 && q0.setOp === "" && q0.right.length === 0) {
+        // Set-returning items run before DISTINCT ON picks rows, as in PostgreSQL.
+        const outer = self.distinctOnFirst(seriesInFrom(q0));
+        if (self.error !== "") { return rel(VALUES, [], []); }
+        return self.selectBody(outer, finish);
+    }
+    if ((q0.ties || q0.percent) && q0.limit.length > 0 && q0.setOp === "" && q0.right.length === 0) {
+        const outer = self.limitFirst(q0);
+        if (self.error !== "") { return rel(VALUES, [], []); }
+        return self.selectBody(outer, finish);
+    }
+    let q = rownumItems(seriesInFrom(q0));
+    q.where = q.where.map(foldedMatches);
+    let input = rel(VALUES, [], []);
+    input.rows = [[]];
+    // Two FROM items of one name at one level are 42712 in PostgreSQL.
+    if (q.from.length > 0 && self.session.dialect.name === "postgres") {
+        let names: Vec<string> = []; fromExposed(q.from[0], names);
+        for (const i of range(0, names.length)) {
+            for (const j of range(0, i)) {
+                if (names[i] === names[j]) {
+                    const cut = names[i].byteLastIndexOf(".");
+                    self.failWith(
+                        { kind: "sqlstate", state: "42712" },
+                        `table name "${names[i].byteSlice(cut + 1, names[i].byteLength)}" specified more than once`
+                    );
+                    return input;
+                }
+            }
+        }
+    }
+    if (q.from.length > 0) {
+        input = self.from(q.from[0]);
+        // Carried columns (parse.vok Parser.hierarchy, Binder.distinctOnFirst) are not in its *.
+        for (const i of range(0, input.out.length)) {
+            if (
+                input.out[i].table.startsWith("\u0001series")
+                    || input.out[i].table === "\u0001grouped"
+                    || input.out[i].name.startsWith("\u0001h")
+            ) {
+                input.out[i].hidden = true;
+            }
+        }
+    }
+    if (self.error !== "") { return input; }
+    let matches: i64 = 0;
+    for (const condition of q.where) { matches += matchCount(condition); }
+    if (matches > 0) {
+        if (matches !== 1 || q.where.length !== 1 || !positiveMatch(q.where[0])) {
+            self.fail("search requires exactly one positive MATCH in an AND predicate");
+            return input;
+        }
+        // GROUP BY reads every hit (facets). DISTINCT and windows would read a top-k that LIMIT cut first.
+        if (q.distinct || q.windows.length > 0) {
+            self.fail("MATCH cannot have DISTINCT or a window");
+            return input;
+        }
+        input = self.searchSource(input);
+    }
+    // Oracle's ROWNUM numbers the rows WHERE keeps, before ORDER BY: a bound on it limits them there, and in the
+    // select list it is the row's number.
+    let where = q.where; let rownumLimit: i64 = -1;
+    if (where.length > 0 && hasRownum(where[0])) {
+        let conj: Vec<Expr> = []; conjuncts(where[0], conj);
+        let rest: Vec<Expr> = [];
+        for (const c of conj) {
+            const n = rownumBound(c);
+            if (n === -2) {
+                rest.push(c);
+            } else if (n >= 0 && (rownumLimit < 0 || n < rownumLimit)) {
+                rownumLimit = n;
+            }
+        }
+        where = [];
+        if (rest.length > 0) {
+            let e = rest[0];
+            for (const i of range(1, rest.length)) { e = exprOf("and", [e, rest[i]]); }
+            where = [e];
+        }
+    }
+    if (where.length > 0) { input = self.where(input, where[0]); }
+    if (rownumLimit >= 0) {
+        let l = rel(LIMIT, [input], input.out);
+        l.limit = [constX({ kind: "int", v: rownumLimit })];
+        input = l;
+    }
+    self.searchTable = "";
+    // NEXTVAL in a select list draws once for each row: the row's number picks its draw.
+    let numbered: Vec<Item> = [];
+    for (const it of q.items) { if (hasNextval(it.expr)) { numbered.push(it); } }
+    if (numbered.length > 0) {
+        // PostgreSQL draws nextval() in a subquery too (a SQL function's body read in FROM); Oracle refuses NEXTVAL there.
+        if (
+            (self.frames.length > 0 && self.session.dialect.name !== "postgres")
+                || q.distinct
+                || q.groupBy.length > 0
+                || q.orderBy.length > 0
+                || q.limit.length > 0
+                || q.offset.length > 0
+        ) {
+            self.failWith({ kind: "sequence_not_allowed" }, "sequence number not allowed here");
+            return input;
+        }
+        let its: Vec<Item> = [];
+        // PostgreSQL draws each call apart: call j of a sequence's m calls in the row. Oracle draws a sequence once a
+        // row, and its CURRVAL in that row is the value drawn.
+        let drawn: Vec<string> = []; for (const it of q.items) { nextvalNames(it.expr, drawn); }
+        let names: Vec<string> = []; if (self.session.dialect.name === "postgres") { names = drawn; }
+        let current: Vec<string> = []; if (self.session.dialect.name === "oracle") { current = drawn; }
+        let seen: Vec<string> = [];
+        for (const it of q.items) { let x = it; x.expr = numberedNextval(it.expr, names, seen, current); its.push(x); }
+        let q2 = q; q2.items = its;
+        return self.select(q2, finish);
+    }
+    // Aggregation when grouped or when an item, HAVING or ORDER BY holds an aggregate.
+    let grouped = q.groupBy.length > 0 || q.having.length > 0;
+    if (!grouped) {
+        for (const it of q.items) { if (hasAggregate(it.expr, false)) { grouped = true; } }
+        for (const o of q.orderBy) { if (hasAggregate(o.expr, false)) { grouped = true; } }
+    }
+    let windowed = false;
+    for (const it of q.items) { if (hasWindow(it.expr)) { windowed = true; } }
+    for (const o of q.orderBy) { if (hasWindow(o.expr)) { windowed = true; } }
+    if (matches > 0 && windowed) { self.fail("MATCH cannot have DISTINCT or a window"); return input; }
+    // Items: stars expanded, each with its output name.
+    let items: Vec<Item> = [];
+    for (const it of q.items) {
+        if (it.expr.op === "star") {
+            let any = false;
+            for (const i of range(0, input.out.length)) {
+                const c = input.out[i];
+                // t.* keeps t's copy of a USING column, which only * and the bare name skip.
+                const qualified = it.expr.table !== ""
+                    && !c.name.startsWith("\u0001")
+                    && !c.table.startsWith("\u0001")
+                    && c.declared !== "ROWID";
+                if (c.hidden && !qualified) { continue; }
+                if (it.expr.table !== "" && c.table.toLowerCase() !== it.expr.table.toLowerCase()) { continue; }
+                let e = colRef(c.table, c.name);
+                // A name the input holds twice (SELECT * FROM (a UNION b UNION c) with two unnamed
+                // columns) is its position.
+                if (find(input.out, c.table, c.name) === -2) {
+                    e = colRef("", "");
+                    e.op = "slot";
+                    e.value = { kind: "int", v: i };
+                }
+                items.push({ expr: e, alias: c.name, text: "", quoted: false });
+                any = true;
+            }
+            // t.* of a FROM item of an enclosing query (a LATERAL item reading one before it): its columns as outer columns.
+            if (!any && it.expr.table !== "") {
+                let level = self.frames.length - 1;
+                while (level >= 0 && !any) {
+                    for (const o of self.frames[level].cols) {
+                        if (
+                            !o.hidden
+                                && o.declared !== "ROWID"
+                                && !o.name.startsWith("\u0001")
+                                && o.table.toLowerCase() === it.expr.table.toLowerCase()
+                        ) {
+                            items.push({ expr: colRef(o.table, o.name), alias: o.name, text: "", quoted: false });
+                            any = true;
+                        }
+                    }
+                    level -= 1;
+                }
+            }
+            if (!any && it.expr.table !== "") { self.failWith({ kind: "missing" }, `no such table: ${it.expr.table}`); }
+            continue;
+        }
+        // (x).*: each field of composite x; (r).* of a FROM item r is r.*.
+        if (it.expr.op === "field_star") {
+            const inner = it.expr.args[0];
+            let fromItem = false;
+            if (inner.op === "column" && inner.table === "") {
+                for (const c of input.out) {
+                    if (c.table.toLowerCase() === inner.name.toLowerCase()) { fromItem = true; }
+                }
+            }
+            if (fromItem) {
+                for (const c of input.out) {
+                    if (!c.hidden && c.table.toLowerCase() === inner.name.toLowerCase()) {
+                        items.push({ expr: colRef(c.table, c.name), alias: c.name, text: "", quoted: false });
+                    }
+                }
+                continue;
+            }
+            const names = self.routineFields(inner);
+            if (names.length > 0) {
+                for (const n of names) {
+                    let f = expr("field");
+                    f.args = [inner];
+                    f.name = n;
+                    items.push({ expr: f, alias: n, text: "", quoted: false });
+                }
+                continue;
+            }
+            const bound = self.expr(inner, input.out);
+            if (bound.op === CALL && bound.s === "\u0001record") {
+                for (const i of range(0, bound.kids.length)) {
+                    let f = expr("field");
+                    f.args = [inner];
+                    f.name = `f${i + 1}`;
+                    items.push({ expr: f, alias: f.name, text: "", quoted: false });
+                }
+                continue;
+            }
+            const row = self.rowType(self.compositeOf(inner, bound, input.out));
+            if (row.length !== 2) { self.fail("type of (x).* is not composite"); continue; }
+            for (const n of row[0]) {
+                let f = expr("field");
+                f.args = [inner];
+                f.name = n;
+                items.push({ expr: f, alias: n, text: "", quoted: false });
+            }
+            continue;
+        }
+        items.push(it);
+    }
+    if (!grouped && !windowed) { return self.plain(input, q, items, finish); }
+    return self.grouped(input, q, items, grouped, finish);
+}
+function hasRownum(e: Expr): bool { return exprAny(e, (x: Expr): bool => x.op === "rownum"); }
+/** The rows a WHERE conjunct on ROWNUM keeps: ROWNUM <= n keeps n, ROWNUM = 1 one, ROWNUM > 1 none (the first row
+ * fails, so no row is ever numbered 2); -1 for all, -2 for a conjunct that is not such a bound. */
+function rownumBound(c: Expr): i64 {
+    if (c.args.length !== 2) { return -2; }
+    let op = c.op; let n: i64 = 0; let bound = false;
+    let k = c.args[1]; let r = c.args[0];
+    if (c.args[1].op === "rownum") {
+        k = c.args[0];
+        r = c.args[1];
+        if (op === "<") {
+            op = ">";
+        } else if (op === ">") {
+            op = "<";
+        } else if (op === "<=") {
+            op = ">=";
+        } else if (op === ">=") {
+            op = "<=";
+        }
+    }
+    if (r.op !== "rownum" || k.op !== "lit") { return -2; }
+    const value = k.value;
+    if (value.kind === "int") { const x = value.v; n = x; bound = true; }
+    if (!bound) { return -2; }
+    if (op === "<=") { if (n < 0) { return 0; } return n; }
+    if (op === "<") { if (n < 1) { return 0; } return n - 1; }
+    if (op === "=") { if (n === 1) { return 1; } return 0; }
+    if (op === ">") { if (n < 1) { return -1; } return 0; }
+    if (op === ">=") { if (n <= 1) { return -1; } return 0; }
+    return -2;
+}
+/** `q` with ROWNUM in its select list numbering the rows. */
+function rownumItems(q: Select): Select {
+    let any = false; for (const it of q.items) { if (hasRownum(it.expr)) { any = true; } }
+    if (!any) { return q; }
+    let out = q; out.items = [];
+    for (const it of q.items) { let x = it; x.expr = rownumNumbered(it.expr); out.items.push(x); }
+    return out;
+}
+/** ROWNUM in a select list: the number of the row, row_number() over the rows in the order WHERE kept them. */
+function rownumNumbered(e: Expr): Expr {
+    if (e.op === "rownum") {
+        let n = expr("call"); n.name = "row_number"; n.ty = "over";
+        n.window = [newWindow()];
+        return n;
+    }
+    let out = e; out.args = [];
+    for (const a of e.args) { out.args.push(rownumNumbered(a)); }
+    return out;
+}
+/** E with each OR of two MATCHes of one query and one mode folded into one MATCH of both sides' columns: a row that holds
+ * the words in either column is found once, scored over both (BM25F). Without it the OR has two MATCHes and fails. */
+function foldedMatches(e: Expr): Expr {
+    let out = e;
+    out.args = e.args.map(foldedMatches);
+    if (out.op !== "or" || out.args.length !== 2 || !plainMatch(out.args[0]) || !plainMatch(out.args[1])) {
+        return out;
+    }
+    const a = out.args[0]; const b = out.args[1];
+    const at = matchColumns(a); const bt = matchColumns(b);
+    if (a.args.length - at !== b.args.length - bt) { return out; }
+    for (const k of range(0, a.args.length - at)) { if (!sameExpr(a.args[at + k], b.args[bt + k])) { return out; } }
+    let one = a; one.args = a.args.slice(0, at);
+    for (const column of b.args.slice(0, bt)) {
+        if (!one.args.some(c => sameExpr(c, column))) { one.args.push(column); }
+    }
+    for (const rest of a.args.slice(at)) { one.args.push(rest); }
+    return one;
+}
+function plainMatch(e: Expr): bool {
+    return e.op === "call" && e.name === "match" && !e.negated && e.query.length === 0;
+}
+/** How many leading arguments of the MATCH call E are its columns: the rest are the query and the mode. */
+function matchColumns(e: Expr): i64 {
+    let n: i64 = 0;
+    while (n < e.args.length - 1 && e.args[n].op === "column") { n += 1; }
+    return n;
+}
+function matchCount(e: Expr): i64 {
+    let count: i64 = 0;
+    if (e.op === "match" || (e.op === "call" && e.name === "match")) { count = 1; }
+    for (const child of e.args) { count += matchCount(child); }
+    return count;
+}
+function positiveMatch(e: Expr): bool {
+    if (e.query.length > 0) { return false; }
+    if (matchCount(e) === 0) {
+        for (const child of e.args) { if (!positiveMatch(child)) { return false; } }
+        return true;
+    }
+    if (e.op === "and") { return positiveMatch(e.args[0]) && positiveMatch(e.args[1]); }
+    return !e.negated && (e.op === "match" || (e.op === "call" && e.name === "match"));
+}
+/** Preserve access policies while adding the search source's hidden score column. */
+function Binder.searchSource(self: mut Binder, input: Rel): Rel {
+    let r = input;
+    if (r.op === SCAN) { self.searchTable = r.table; r.cols.push(-1); }
+    else if (r.kids.length === 1 && r.op === FILTER) { r.kids = [self.searchSource(r.kids[0])]; }
+    else { self.fail("MATCH requires one base table"); return r; }
+    let score = out("\u0001score", "", { kind: "float" }); score.hidden = true; r.out.push(score);
+    return r;
+}
+/** A predicate carries its declared TextIndex identity, query and WAND bound. */
+export function Binder.searchPredicate(self: mut Binder, e: Expr, scope: Vec<Out>): X {
+    if (self.searchTable === "" || e.args.length < 2 || e.negated) {
+        self.fail("MATCH requires its columns, a query and an optional mode in a SELECT WHERE predicate");
+        return bad();
+    }
+    // The leading arguments are the searched columns, each with its own index; then the query and an optional mode.
+    let args: Vec<X> = []; for (const arg of e.args) { args.push(self.expr(arg, scope)); }
+    let columns: Vec<X> = [];
+    while (columns.length < args.length && args[columns.length].op === COL) { columns.push(args[columns.length]); }
+    const rest = args.length - columns.length;
+    if (columns.length === 0 || rest < 1 || rest > 2) {
+        self.fail("MATCH requires its columns, a query and an optional mode in a SELECT WHERE predicate");
+        return bad();
+    }
+    const text = args[columns.length];
+    let typed = true; for (const c of columns) { if (typeOf(c, scope).kind !== "text") { typed = false; } }
+    if (!typed || !rowFree(text, false)) {
+        self.fail("MATCH requires indexed text columns and a row-free query");
+        return bad();
+    }
+    // 'typeahead' also reaches prefixes, typos, Hangul initials and the other keyboard layout (analyzer.vok Word).
+    let mode = constX({ kind: "text", v: "exact" });
+    if (rest === 2) {
+        mode = args[columns.length + 1];
+        if (
+            mode.op !== CONST
+                || mode.v.kind !== "text"
+                || (asTextValue(mode.v) !== "exact" && asTextValue(mode.v) !== "typeahead")
+        ) {
+            self.fail("MATCH mode must be 'exact' or 'typeahead'");
+            return bad();
+        }
+    }
+    const schema = self.engine.schemaIn(self.session.tx, self.searchTable)!;
+    let names: Vec<string> = [];
+    for (const column of columns) {
+        let found = "";
+        for (const index of schema.indexes) {
+            if (index.method === "text" && index.columns.length === 1 && index.columns[0] === column.a) {
+                found = index.name;
+            }
+        }
+        if (found === "") {
+            const missing = `missing full-text index on ${self.searchTable}.${scope[column.a].name}`;
+            self.fail(missing); return bad();
+        }
+        names.push(found);
+    }
+    // kids: the first column, the query, the LIMIT a WAND keeps (wandLimit), the mode, then the other columns (searchPipe).
+    const name = `\u0001match:${names.join(",")}`;
+    let kids = [columns[0], text, constX({ kind: "int", v: -1 }), mode];
+    for (const at of range(1, columns.length)) { kids.push(columns[at]); }
+    let x = node(CALL, kids);
+    x.s = name;
+    x.a = columns[0].a;
+    x.ty = { kind: "boolean" };
+    x.fn = self.fnIndex(name, {
+        fn: (): Value throws DbError => {
+            throw dbError({ kind: "internal" }, "MATCH must execute through its TextIndex");
+        }, min: kids.length, max: kids.length, volatile: false, vector: -1});
+    return x;
+}
+function colRef(table: string, name: string): Expr {
+    return {
+        op: "column",
+        args: [],
+        value: { kind: "null" },
+        name: name,
+        table: table,
+        negated: false,
+        distinct: false,
+        star: false,
+        ty: "",
+        query: [],
+        filter: [],
+        window: [],
+        paren: false,
+        at: -1
+    };
+}
+/** Projects `exprs` (named `o`) over `input`, then DISTINCT, ORDER BY and the limits of `q`. */
+export function Binder.finishSelect(self: mut Binder, input: Rel, exprs0: Vec<X>, o: Vec<Out>, q: Select): Rel {
+    let exprs = exprs0;
+    let r = project(input, exprs, o);
+    if (q.distinctOn.length > 0) { self.fail("DISTINCT ON is not supported yet"); return r; }
+    // ORDER BY keys: an output name or position, else an expression over the input, carried as
+    // hidden columns of the projection.
+    let keys: Vec<X> = [];
+    let hidden: i64 = 0;
+    let all = exprs;
+    let allOut = o;
+    for (const ord of q.orderBy) {
+        const at = self.outputKey(ord.expr, o);
+        if (at >= 0) { keys.push(colX(at, o[at].ty)); continue; }
+        if (self.error !== "") { return r; }
+        const x = self.expr(ord.expr, input.out);
+        let found: i64 = -1;
+        for (const i of range(0, exprs.length)) { if (sameX(exprs[i], x)) { found = i; } }
+        if (found >= 0) { keys.push(colX(found, o[found].ty)); continue; }
+        if (q.distinct) { self.fail("for SELECT DISTINCT, ORDER BY expressions must appear in select list"); return r; }
+        all.push(x);
+        let ho = out("?order?", "", typeOf(x, input.out));
+        ho.declared = pgDeclared(x, input.out);
+        ho.coll = self.collOf(x, input.out);
+        allOut.push(ho);
+        keys.push(colX(all.length - 1, typeOf(x, input.out)));
+        hidden += 1;
+    }
+    // A correlated subquery in ORDER BY is applied after those of the items: its column follows theirs.
+    let src = input;
+    if (self.pending.length > 0) { src = self.applyPending(input); }
+    r = project(src, all, allOut);
+    if (q.distinct) { r = self.distinctRel(r); }
+    r = self.ordered(r, q.orderBy, q.limit, q.offset, keys, [], true);
+    if (
+        q.orderBy.length === 1
+            && q.orderBy[0].desc
+            && q.orderBy[0].expr.op === "call"
+            && q.orderBy[0].expr.name === "score"
+            && r.limit.length === 1
+    ) {
+        let keep = r.limit[0]; if (r.offset.length === 1) { keep = node(ADD, [keep, r.offset[0]]); }
+        r = wandLimit(r, keep);
+        // A lone search gives its rows best first, ties by row, as the stable SORT would: the SORT re-sorted them (7% of an
+        // exact search at 100k documents).
+        if (r.op === SORT && searchOnly(r.kids[0])) {
+            let l = rel(LIMIT, [r.kids[0]], r.out); l.limit = r.limit; l.offset = r.offset; r = l;
+        }
+    } else if (q.orderBy.length === 0 && r.op === LIMIT && r.limit.length === 1 && searchOnly(r.kids[0])) {
+        // Any LIMIT rows will do, so the search keeps its best ones: it read and scored every hit (1.0 ms against 0.13 for
+        // ORDER BY score() at 100k documents).
+        let keep = r.limit[0]; if (r.offset.length === 1) { keep = node(ADD, [keep, r.offset[0]]); }
+        r = wandLimit(r, keep);
+    }
+    // SET hnsw.ef_search: the breadth of a vector index top-k (exec.vok nearTop), in the SORT's index.
+    if (r.op === SORT) {
+        const v = self.setting("hnsw.ef_search");
+        if (v !== undefined) {
+            const matched = parseI64(v.trim()).option();
+            if (matched !== undefined) { const n = matched; if (n > 0) { r.index = n; } }
+        }
+    }
+    if (hidden > 0) { r = narrow(r, exprs.length); }
+    return r;
+}
+/** Whether R is projections of one table's search: its WHERE (the one filter, which holds the match) goes into the scan
+ * whole, so each row is a hit that passed every condition, and a LIMIT of the rows is a LIMIT of the search. */
+function searchOnly(r: Rel): bool {
+    let at = r; let filters: i64 = 0; let found = false;
+    while ((at.op === PROJECT || at.op === FILTER) && at.kids.length === 1) {
+        if (at.op === FILTER) { filters += 1; found = at.pred.some(p => { return matchIn(p); }); }
+        at = at.kids[0];
+    }
+    if (at.op !== SCAN && at.op !== LOOKUP) { return false; }
+    if (at.pred.some(p => { return matchIn(p); })) { return filters === 0; }
+    return filters === 1 && found;
+}
+function matchIn(x: X): bool {
+    return (x.op === CALL && x.s.startsWith("\u0001match:")) || x.kids.some(k => { return matchIn(k); });
+}
+/** Attach the already-bound LIMIT after SQL parameter ordering has been resolved. */
+function wandLimit(input: Rel, keep: X): Rel {
+    let r = input;
+    for (const at of range(0, r.pred.length)) { r.pred[at] = wandPredicate(r.pred[at], keep); }
+    r.kids = r.kids.map(child => { return wandLimit(child, keep); }); return r;
+}
+function wandPredicate(input: X, keep: X): X {
+    let x = input;
+    if (x.op === CALL && x.s.startsWith("\u0001match:")) { x.kids[2] = keep; return x; }
+    x.kids = x.kids.map(child => { return wandPredicate(child, keep); }); return x;
+}
+/** The output column an ORDER BY or GROUP BY term names: a position (1-based) or an alias. */
+function Binder.outputKey(self: mut Binder, e: Expr, o: Vec<Out>): i64 {
+    if (e.op === "lit") {
+        const value = e.value;
+        if (value.kind === "int") {
+            const i = value.v;
+            if (i < 1 || i > o.length) {
+                self.fail(`ORDER BY term out of range - should be between 1 and ${o.length}`);
+                return -1;
+            }
+            return i - 1;
+        }
+    }
+    if (e.op === "column" && e.table === "") {
+        for (const i of range(0, o.length)) {
+            if ((o[i].name).toLowerCase() === e.name.toLowerCase() && o[i].name !== "?column?") { return i; }
+        }
+    }
+    return -1;
+}
+/** Keys that compare the rows of R under their columns' collations (Binder.groupKey); none when every column compares by value. */
+export function Binder.collatedKeys(self: mut Binder, r: Rel): Vec<X> {
+    let keys: Vec<X> = []; let collated = false;
+    for (const i of range(0, r.out.length)) {
+        const x = colX(i, r.out[i].ty);
+        const k = self.groupKey(x, r.out);
+        if (!sameX(k, x)) { collated = true; }
+        keys.push(k);
+    }
+    return collated ? keys : [];
+}
+export function Binder.distinctRel(self: mut Binder, r: Rel): Rel {
+    const keys = self.collatedKeys(r);
+    if (keys.length === 0) { return distinct(r); }
+    let aggs: Vec<Agg> = []; let shown: Vec<X> = [];
+    for (const i of range(0, r.out.length)) {
+        const x = colX(i, r.out[i].ty);
+        if (sameX(keys[i], x)) { shown.push(x); continue; }
+        aggs.push(
+            { name: "any_value", args: [x], direct: [], distinct: false, star: false, filter: [], order: [], desc: [] }
+        );
+        shown.push(colX(-1 - (aggs.length - 1), r.out[i].ty));
+    }
+    let o: Vec<Out> = [];
+    for (const i of range(0, keys.length)) { o.push(r.out[i]); }
+    for (const a of aggs) { o.push(out(a.name, "", a.args[0].ty)); }
+    let g = rel(AGG, [r], o);
+    g.exprs = keys; g.aggs = aggs;
+    for (const i of range(0, shown.length)) {
+        if (shown[i].a < 0) { shown[i] = colX(keys.length - 1 - shown[i].a, r.out[i].ty); }
+    }
+    return project(g, shown, r.out);
+}
+/** ORDER BY (keys already bound when `bound`, else read as output names and positions) and
+ * LIMIT/OFFSET over `r`. */
+export function Binder.ordered(
+    self: mut Binder,
+    r0: Rel,
+    order: Vec<Order>,
+    limit: Vec<Expr>,
+    offset: Vec<Expr>,
+    keys0: Vec<X>,
+    none: Vec<X>,
+    bound: bool
+): Rel {
+    let r = r0;
+    let keys = keys0;
+    if (!bound) {
+        for (const ord of order) {
+            const at = self.outputKey(ord.expr, r.out);
+            if (at < 0) {
+                if (self.error === "") {
+                    self.fail("an ORDER BY term after a compound SELECT must name a result column");
+                }
+                return r;
+            }
+            keys.push(colX(at, r.out[at].ty));
+        }
+    }
+    let lim: Vec<X> = []; let off: Vec<X> = [];
+    for (const e of limit) { lim.push(self.expr(e, [])); }
+    for (const e of offset) { off.push(self.expr(e, [])); }
+    if (keys.length > 0) {
+        // Text orders by its collation.
+        if (self.session.dialect.name === "postgres") {
+            for (const i of range(0, keys.length)) {
+                if (!pgDeclared(keys[i], r.out).endsWith("[]")) { keys[i] = self.collatedKey(keys[i], r.out); }
+            }
+        }
+        // PostgreSQL orders arrays element by element, not as their text.
+        // An inet or cidr value orders as network_cmp does (inet.vok sortKey), a range as range_cmp does.
+        for (const i of range(0, keys.length)) {
+            const d = pgDeclared(keys[i], r.out);
+            if (d.endsWith("[]")) {
+                keys[i] = self.call("\u0001array_key", [keys[i]]);
+            } else if (self.session.dialect.name === "postgres" && self.rangeSub(d) !== "") {
+                keys[i] = self.rangeCall("key", keys[i], constX({ kind: "null" }), d);
+            } else if (self.session.dialect.name === "postgres" && inetKindOf(d) !== "") {
+                keys[i] = self.call("\u0001inet", [constX({ kind: "text", v: "key" }), keys[i]]);
+            } else if (self.session.dialect.name === "postgres" && lsnDeclared(d)) {
+                keys[i] = self.call("\u0001lsn", [constX({ kind: "text", v: "key" }), keys[i]]);
+            } else if (self.session.dialect.name === "postgres" && timetzDeclared(d.toUpperCase())) {
+                keys[i] = self.call("\u0001timetz", [constX({ kind: "text", v: "key" }), keys[i]]);
+            } else {
+                const ls = self.enumOf(d);
+                if (ls !== undefined) { keys[i] = self.enumCall("\u0001enum_pos", d, ls, keys[i]); }
+            }
+        }
+        let s = rel(SORT, [r], r.out);
+        s.exprs = keys;
+        for (const ord of order) { s.desc.push(ord.desc); s.nullsFirst.push(nullsFirstOf(ord, self.session.dialect)); }
+        s.limit = lim; s.offset = off;
+        return s;
+    }
+    if (lim.length > 0 || off.length > 0) { let l = rel(LIMIT, [r], r.out); l.limit = lim; l.offset = off; return l; }
+    return r;
+}
+
+/** A select with GROUP BY, aggregates or window functions. */
+function Binder.grouped(self: mut Binder, input: Rel, q: Select, items: Vec<Item>, grouped: bool, finish: bool): Rel {
+    // Group keys: an output position or alias names an item's expression.
+    let keyExprs: Vec<Expr> = [];
+    for (const g of q.groupBy) {
+        let e = g;
+        if (g.op === "lit") {
+            const value = g.value;
+            if (value.kind === "int") {
+                const i = value.v;
+                if (i >= 1 && i <= items.length) {
+                    e = items[i - 1].expr;
+                } else if (self.session.dialect.name === "postgres") {
+                    self.failWith({ kind: "sqlstate", state: "42P10" }, `GROUP BY position ${i} is not in select list`);
+                    return input;
+                } else {
+                    self.fail("GROUP BY term out of range");
+                    return input;
+                }
+            }
+        }
+        else if (g.op === "column" && g.table === "" && find(input.out, "", g.name) < 0) {
+            for (const it of items) {
+                if (it.alias !== "" && it.alias.toLowerCase() === g.name.toLowerCase()) { e = it.expr; }
+            }
+        }
+        keyExprs.push(e);
+    }
+    let keys: Vec<X> = [];
+    for (const e of keyExprs) {
+        const k = self.expr(e, input.out);
+        keys.push(self.session.dialect.name === "postgres" ? self.groupKey(k, input.out) : k);
+    }
+    // Items, HAVING and ORDER BY bind over the input with aggregates as AGGREF, then lift to the
+    // aggregated row: keys first, then aggregates.
+    self.aggregating = true; self.aggs = []; self.wins = [];
+    let itemX: Vec<X> = [];
+    for (const it of items) { itemX.push(self.expr(it.expr, input.out)); }
+    let havingX: Vec<X> = [];
+    for (const h of q.having) { havingX.push(self.expr(havingAliased(h, items, input.out), input.out)); }
+    let orderX: Vec<X> = []; let orderAt: Vec<i64> = [];
+    let names: Vec<Out> = [];
+    for (const it of items) { names.push(out(nameOf(it), tableOf(it.expr), { kind: "text" })); }
+    for (const ord of q.orderBy) {
+        const at = self.outputKey(ord.expr, names);
+        orderAt.push(at);
+        if (at >= 0) { orderX.push(bad()); } else { orderX.push(self.expr(ord.expr, input.out)); }
+    }
+    self.aggregating = false;
+    // A correlated subquery anywhere in the select (a key, an aggregate's argument, an item, HAVING)
+    // runs per input row before aggregation; its column is an input column like any other.
+    // One whose outer columns are all group keys (or columns of a query further out) has one value a group, as PostgreSQL
+    // runs it once a group: its column reads any row's value (HammerDB's DELIVERY: the customer of each grouped order).
+    let dependent: Vec<i64> = [];
+    if (grouped) {
+        for (const j of range(0, self.pending.length)) {
+            let all = true;
+            for (const code of self.pending[j].outer) {
+                let key = code < 0;
+                for (const k of keys) { if (k.op === COL && k.a === code) { key = true; } }
+                if (!key) { all = false; }
+            }
+            if (all) { dependent.push(input.out.length + j); }
+        }
+    }
+    let src = input;
+    if (self.pending.length > 0) { src = self.applyPending(input); }
+    if (self.error !== "") { return input; }
+    self.dependent = dependent;
+    // Lifted while self.aggs is the query's list: a bare column in SQLite adds any_value.
+    let keyed: Vec<string> = [];
+    if (grouped && self.session.dialect.name === "postgres") { self.keyedTables(src, keys, src.out, keyed); }
+    let lifted: Vec<X> = [];
+    for (const x of itemX) { lifted.push(self.lift(x, keys, src.out, grouped, false, keyed)); }
+    let liftedHaving: Vec<X> = [];
+    for (const x of havingX) { liftedHaving.push(self.lift(x, keys, src.out, grouped, false, keyed)); }
+    let liftedOrder: Vec<X> = [];
+    for (const x of orderX) { liftedOrder.push(self.lift(x, keys, src.out, grouped, false, keyed)); }
+    let lw: Vec<Win> = [];
+    for (const w of self.wins) { lw.push(self.liftWin(w, keys, src.out, grouped, keyed)); }
+    self.dependent = [];
+    if (self.error !== "") { return input; }
+    let aggs = self.aggs;
+    for (const i of range(0, aggs.length)) {
+        let direct: Vec<X> = [];
+        for (const x of aggs[i].direct) { direct.push(self.lift(x, keys, src.out, true, true, keyed)); }
+        aggs[i].direct = direct;
+        // An argument records its type, as a column does: a computed one (v % 7) otherwise read as TEXT where the plan
+        // copies it into an output (optimize.vok distinctFirst: "typed group key is not text").
+        if (aggs[i].args.length === 1) { aggs[i].args[0].ty = typeOf(aggs[i].args[0], src.out); }
+    }
+    if (self.error !== "") { return input; }
+    self.aggs = []; self.wins = [];
+    let r = src;
+    let scope: Vec<Out> = src.out;
+    if (grouped) {
+        let o: Vec<Out> = [];
+        for (const i of range(0, keys.length)) {
+            let ko = out("?key?", "", typeOf(keys[i], src.out));
+            ko.declared = pgDeclared(keys[i], src.out);
+            o.push(ko);
+        }
+        for (const a of aggs) {
+            let ao = out(a.name, "", aggType(a, src.out));
+            ao.declared = aggDeclared(a, src.out);
+            o.push(ao);
+        }
+        // A key that is a column keeps its name, so a lifted bare column reads it.
+        for (const i of range(0, keys.length)) { if (keys[i].op === COL) { o[i] = src.out[keys[i].a]; } }
+        let g = rel(AGG, [src], o);
+        g.exprs = keys; g.aggs = aggs;
+        r = g;
+        scope = o;
+    }
+    r = filter(r, liftedHaving);
+    // Windows read the aggregated row; each appends a column.
+    if (lw.length > 0) {
+        let o = scope;
+        for (const w of lw) {
+            let wo = out(w.agg.name, "", winType(w, scope, self.session.dialect.dateIsTimestamp));
+            wo.declared = winDeclared(w, scope);
+            o.push(wo);
+        }
+        let wr = rel(WINDOW, [r], o);
+        wr.wins = lw;
+        r = wr;
+        const base = scope.length;
+        let i2: Vec<X> = [];
+        for (const x of lifted) { i2.push(winCols(x, base)); }
+        lifted = i2;
+        let o2: Vec<X> = [];
+        for (const x of liftedOrder) { o2.push(winCols(x, base)); }
+        liftedOrder = o2;
+        scope = o;
+    }
+    let o: Vec<Out> = [];
+    for (const i of range(0, items.length)) {
+        let item = self.itemOut(items[i], lifted[i], scope);
+        item.declared = pgDeclared(lifted[i], scope);
+        item.coll = self.collOf(lifted[i], scope);
+        o.push(item);
+    }
+    if (!finish) { return project(r, lifted, o); }
+    // ORDER BY: positions and aliases name items; other terms are hidden projected columns.
+    let all = lifted; let allOut = o;
+    let keysX: Vec<X> = [];
+    let hidden: i64 = 0;
+    for (const i of range(0, q.orderBy.length)) {
+        if (orderAt[i] >= 0) { keysX.push(colX(orderAt[i], o[orderAt[i]].ty)); continue; }
+        let found: i64 = -1;
+        for (const j of range(0, lifted.length)) { if (sameX(lifted[j], liftedOrder[i])) { found = j; } }
+        if (found >= 0) { keysX.push(colX(found, o[found].ty)); continue; }
+        if (q.distinct) { self.fail("for SELECT DISTINCT, ORDER BY expressions must appear in select list"); return r; }
+        all.push(liftedOrder[i]);
+        let ho = out("?order?", "", typeOf(liftedOrder[i], scope));
+        ho.declared = pgDeclared(liftedOrder[i], scope);
+        ho.coll = self.collOf(liftedOrder[i], scope);
+        allOut.push(ho);
+        keysX.push(colX(all.length - 1, typeOf(liftedOrder[i], scope)));
+        hidden += 1;
+    }
+    r = project(r, all, allOut);
+    if (q.distinct) { r = self.distinctRel(r); }
+    r = self.ordered(r, q.orderBy, q.limit, q.offset, keysX, [], true);
+    if (hidden > 0) { r = narrow(r, lifted.length); }
+    return r;
+}
+/** `x` (bound over the input, aggregates as AGGREF) over the aggregated row: an expression equal
+ * to a group key reads that key; AGGREF i reads aggregate i; a bare input column outside the
+ * keys is an error, except in SQLite and MySQL, which read some row's value (any_value). */
+function Binder.lift(
+    self: mut Binder, x: X, keys: Vec<X>, input: Vec<Out>, grouped: bool, keysOnly: bool, keyed: Vec<string>
+): X {
+    if (!grouped) { return x; }
+    for (const i of range(0, keys.length)) { if (sameX(keys[i], x)) { return colX(i, typeOf(keys[i], input)); } }
+    // A key grouped by a nondeterministic collation (Binder.groupKey) shows one of its group's values.
+    for (const i of range(0, keys.length)) {
+        if (keys[i].op === CALL && keys[i].s === "\u0001collkey" && sameX(keys[i].kids[0], x)) {
+            const a: Agg = {
+                name: "any_value", args: [x], direct: [], distinct: false, star: false, filter: [], order: [], desc: []
+            };
+            self.aggs.push(a);
+            return colX(keys.length + self.aggs.length - 1, typeOf(x, input));
+        }
+    }
+    if (x.op === AGGREF) {
+        if (keysOnly) { self.fail("aggregate calls cannot be nested in ordered-set direct arguments"); return bad(); }
+        return colX(keys.length + x.a, aggType(self.aggs[x.a], input));
+    }
+    if (x.op === WINREF) {
+        if (keysOnly) { self.fail("window calls cannot be nested in ordered-set direct arguments"); return bad(); }
+        return x;
+    }
+    if (x.op === COL) {
+        // PostgreSQL: a column of a table whose primary key is grouped depends on the key, so it is one value per group.
+        if (
+            !keysOnly
+                && (
+                    self.session.dialect.bareGroupColumns
+                        || (input[x.a].table !== "" && keyed.includes(input[x.a].table))
+                        || self.dependent.includes(x.a)
+                )
+        ) {
+            const a: Agg = {
+                name: "any_value", args: [x], direct: [], distinct: false, star: false, filter: [], order: [], desc: []
+            };
+            self.aggs.push(a);
+            return colX(keys.length + self.aggs.length - 1, typeOf(x, input));
+        }
+        let shown = input[x.a].name;
+        if (self.session.dialect.name === "postgres" && input[x.a].table !== "") {
+            shown = `${input[x.a].table}.${shown}`;
+        }
+        // Oracle: an aggregate with a plain column and no GROUP BY is ORA-00937, not 00979.
+        if (self.session.dialect.name === "oracle" && keys.length === 0) {
+            self.failWith({ kind: "sqlstate", state: "GZ937" }, "not a single-group group function");
+            return x;
+        }
+        self.failWith(
+            { kind: "sqlstate", state: "42803" },
+            `column "${shown}" must appear in the GROUP BY clause or be used in an aggregate function`
+        );
+        return x;
+    }
+    let out = x;
+    let kids: Vec<X> = [];
+    for (const k of x.kids) { kids.push(self.lift(k, keys, input, grouped, keysOnly, keyed)); }
+    out.kids = kids;
+    return out;
+}
+/** The names (aliases) of the tables in FROM `r` whose primary key `keys` group by: each of their columns is one
+ * value per group (PostgreSQL's functional dependency). A table aliased or temporary is found by its scan. */
+function Binder.keyedTables(self: Binder, r: Rel, keys: Vec<X>, input: Vec<Out>, out: mut Vec<string>): void {
+    if (r.out.length > 0) {
+        const base = scanUnder(r);
+        if (base !== "") {
+            const alias = r.out[0].table;
+            if (alias !== "" && self.keyGrouped(base, alias, keys, input)) { out.push(alias); }
+            return;
+        }
+    }
+    if (r.op === JOIN || r.op === APPLY || r.op === FILTER) {
+        for (const k of r.kids) { self.keyedTables(k, keys, input, out); }
+    }
+}
+/** The table that `r` scans, through filters and projections over one scan; "" for anything else. */
+function scanUnder(r: Rel): string {
+    if (r.op === SCAN || r.op === LOOKUP) { return r.table; }
+    if ((r.op === FILTER || r.op === PROJECT) && r.kids.length === 1) { return scanUnder(r.kids[0]); }
+    return "";
+}
+/** Whether the group keys hold every primary key column of table `table` (its name as the input names it). */
+function Binder.keyGrouped(self: Binder, base: string, table: string, keys: Vec<X>, input: Vec<Out>): bool {
+    const s = self.engine.schemaIn(self.session.tx, base.toLowerCase());
+    if (s !== undefined) {
+        if (s.keys.length === 0) { return false; }
+        for (const k of s.keys) {
+            if (s.columns[k].declared === "ROWID") { return false; }
+            let found = false;
+            for (const g of keys) {
+                if (
+                    g.op === COL
+                        && g.a >= 0
+                        && g.a < input.length
+                        && input[g.a].table === table
+                        && (input[g.a].name).toLowerCase() === (s.columns[k].name).toLowerCase()
+                ) {
+                    found = true;
+                }
+            }
+            if (!found) { return false; }
+        }
+        return true;
+    } else { return false; }
+}
+function Binder.liftWin(
+    self: mut Binder, w: Win, keys: Vec<X>, input: Vec<Out>, grouped: bool, keyed: Vec<string>
+): Win {
+    let o = w;
+    let args: Vec<X> = []; for (const x of w.agg.args) { args.push(self.lift(x, keys, input, grouped, false, keyed)); }
+    o.agg.args = args;
+    let p: Vec<X> = []; for (const x of w.partition) { p.push(self.lift(x, keys, input, grouped, false, keyed)); }
+    o.partition = p;
+    let ord: Vec<X> = []; for (const x of w.order) { ord.push(self.lift(x, keys, input, grouped, false, keyed)); }
+    o.order = ord;
+    return o;
+}
+/** WINREF i becomes the column the WINDOW node appends at base + i. */
+function winCols(x: X, base: i64): X {
+    if (x.op === WINREF) { return colX(base + x.a, { kind: "text" }); }
+    let o = x;
+    let kids: Vec<X> = [];
+    for (const k of x.kids) { kids.push(winCols(k, base)); }
+    o.kids = kids;
+    return o;
+}
+/** `e` with each NEXTVAL given the row's number, row_number() over (), and each CURRVAL of a sequence in `current` read
+ * as its NEXTVAL. */
+function numberedNextval(e0: Expr, names: Vec<string>, seen: mut Vec<string>, current: Vec<string>): Expr {
+    const e = sequenceExpression(e0); let x = e;
+    if (e.op === "currval" && e.args.length === 0 && current.includes(e.name)) { x.op = "nextval"; }
+    if (x.op === "nextval" && e.args.length === 0) {
+        let n = colRef("", "row_number"); n.op = "call"; n.ty = "over";
+        n.window = [newWindow()];
+        x.args = [n];
+        let m: i64 = 0; for (const s of names) { if (s === e.name) { m += 1; } }
+        if (m > 1) {
+            let j: i64 = 0;
+            for (const s of seen) { if (s === e.name) { j += 1; } }
+            seen.push(e.name);
+            x.args.push(lit({ kind: "int", v: m }));
+            x.args.push(lit({ kind: "int", v: j }));
+        }
+        return x;
+    }
+    x.args = [];
+    for (const a of e.args) { x.args.push(numberedNextval(a, names, seen, current)); }
+    return x;
+}
+/** The sequences of the NEXTVAL calls in `e0`, in order. */
+function nextvalNames(e0: Expr, names: mut Vec<string>): void {
+    const e = sequenceExpression(e0);
+    if (e.op === "nextval" && e.args.length === 0) { names.push(e.name); return; }
+    for (const a of e.args) { nextvalNames(a, names); }
+}

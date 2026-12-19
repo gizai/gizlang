@@ -1,0 +1,358 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/score: how well a model reads text it did not train on. `heldOut` is the loss on held-out token shards
+// (@vok/ai/llm/learn Shards), in nats a token and bits a byte: the steadiest measure of a small model. `choices` reads
+// files of minimal pairs (BLiMP's sentence_good and sentence_bad: the likelier sentence wins) or of questions
+// (context, endings, label: the ending of the highest log probability a byte wins, as lm-eval's acc_norm), through
+// the engine that serves the model.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Json, readLines} from "vok/json";
+import * as JsonText from "vok/json";
+import {Gpu} from "@vok/hw/gpu";
+import * as Learn from "./learn.vok";
+import * as LlmModel from "./model.vok";
+import * as LlmEngine from "./engine.vok";
+import * as LlmSample from "./sample.vok";
+import * as LlmState from "./state.vok";
+import {isDiskTier} from "./flash.vok";
+
+/** The held-out loss of a model: nats a token and bits a byte, at the step its folder holds. */
+export type HeldOut = { step: i64; nats: f64; bits: f64; };
+/** The loss of the model in `folder` on the held-out shards of `data`: 512 batches of 32 contexts of `context`
+ * tokens (8.4 M tokens at 512), the same ones each time. The 131 k tokens of one training line differ by 2% from draw
+ * to draw, as much as a recipe's gain, so a comparison reads this. */
+export function heldOut(folder: string, data: string, gpu: Option<Gpu>, context: i64 = 512): HeldOut throws string {
+    let p = Learn.plan(0); p.context = context;
+    const run = Learn.trainer(folder, undefined, p, gpu);
+    const held = Learn.shards(data, "held");
+    const nats = run.heldLoss(held, 32, 512);
+    return { step: run.learner.step, nats: nats, bits: Learn.bitsOf(nats, held) };
+}
+/** The right answers of a file of choices, of all its lines. */
+export type Choices = { file: string; right: i64; all: i64; };
+/** The log probability the model gives `ending` after `start`. */
+function likelihood(e: mut LlmState.Engine, m: LlmState.Model, start: Vec<i64>, ending: Vec<i64>): f64 throws string {
+    const tokens = start.concat(ending);
+    // A GPU step gives the logits of a few rows only (LlmState.wantedRows): the text goes in steps of that many.
+    const most = LlmState.wantedRows(e); const v = m.arch.vocab; let sum = 0.0;
+    e.reset(0);
+    for (let at: i64 = 0; at < tokens.length - 1; at += most) {
+        const n = Math.minI64(most, tokens.length - 1 - at);
+        let rows: Vec<i64> = [];
+        for (const i of range(0, n)) { if (at + i + 1 >= start.length) { rows.push(i); } }
+        const logits = e.step(tokens.slice(at, at + n), new Array(n).fill(0), rows);
+        for (const r of range(0, rows.length)) {
+            sum += f64(logits[r * v + tokens[at + rows[r] + 1]]) - LlmSample.logSum(logits, r * v, v);
+        }
+    }
+    return sum;
+}
+/** The model in `folder` (on the GPU, or on the host with `host`) on each file of choices. Each text starts after
+ * the token that parts documents, as a training context does. */
+export function choices(folder: string, files: Vec<string>, host: bool = false): Vec<Choices> throws string {
+    const m = LlmModel.load(folder, !host, 0, { drafts: 0 });
+    let e = m.engine({ slots: 1, context: m.arch.context, drafts: 0 });
+    const between = m.tokenizer.id(Learn.SPECIALS[0]);
+    if (between === undefined) { throw `${folder} has no ${Learn.SPECIALS[0]}`; }
+    let out: Vec<Choices> = [];
+    for (const file of files) {
+        let right: i64 = 0; let all: i64 = 0;
+        const lines = readLines(file);
+        for (const j of lines) {
+            let start = ""; let endings: Vec<string> = []; let label: i64 = 0;
+            if (j.get("context") !== undefined) {
+                start = j.field("context").text(); label = j.field("label").integer();
+                endings = j.field("endings").list().map((x: Json): string => x.text());
+            } else { endings = [j.field("sentence_good").text(), j.field("sentence_bad").text()]; }
+            const head = [between].concat(m.tokenizer.tokens(start));
+            let best: i64 = 0; let most = -1.0e300;
+            for (const i of range(0, endings.length)) {
+                const p = likelihood(e, m, head, m.tokenizer.tokens(endings[i]));
+                const score = start === "" ? p : p / f64(Math.maxI64(1, endings[i].byteLength));
+                if (score > most) { most = score; best = i; }
+            }
+            all += 1;
+            if (best === label) { right += 1; }
+        }
+        out.push({ file: file, right: right, all: all });
+    }
+    e.close();
+    return out;
+}
+/** The tokens a Reading keeps of each position: its likeliest ones. */
+const READ_TOPS: i64 = 16;
+/** How a model reads a text: for each position after the first the log probability it gives the text's token there
+ * (`nats`: their mean, negated: the loss a token), and `ids`, READ_TOPS tokens a position with their log
+ * probabilities `logs`: the model's likeliest, the first the likeliest of all, or with `like` the tokens of that
+ * reading, which `changed` compares. */
+export type Reading = { positions: i64; nats: f64; ids: Vec<i64>; logs: Vec<f32>; tops: Vec<i64>; };
+/** The reading of the first `most` tokens of `text` by the model in `folder` (on the GPU, or on the host with `host`),
+ * through the engine that serves it. */
+export function reading(
+    folder: string, text: string, host: bool, most: i64 = 2048, like?: Reading
+): Reading throws string {
+    const m = LlmModel.load(folder, !host, 0, { drafts: 0 });
+    let tokens = m.tokenizer.tokens(text);
+    if (tokens.length > most + 1) { tokens = tokens.slice(0, most + 1); }
+    if (tokens.length < 2) { throw "the text holds fewer than 2 tokens"; }
+    let e = m.engine({ slots: 1, context: tokens.length + 64, drafts: 0 });
+    const step = LlmState.wantedRows(e); const v = m.arch.vocab; const k = READ_TOPS;
+    let out: Reading = { positions: tokens.length - 1, nats: 0.0, ids: [], logs: [], tops: [] };
+    let sum = 0.0;
+    e.reset(0);
+    for (let at: i64 = 0; at < tokens.length - 1; at += step) {
+        const n = Math.minI64(step, tokens.length - 1 - at);
+        let rows: Vec<i64> = []; for (const i of range(0, n)) { rows.push(i); }
+        const logits = e.step(tokens.slice(at, at + n), new Array(n).fill(0), rows);
+        for (const r of range(0, n)) {
+            const whole = LlmSample.logSum(logits, r * v, v);
+            sum += f64(logits[r * v + tokens[at + r + 1]]) - whole;
+            // The row's likeliest tokens, the likeliest first.
+            let ids: Vec<i64> = [];
+            for (const t of range(0, v)) {
+                const x = logits[r * v + t];
+                if (ids.length === k && x <= logits[r * v + ids[k - 1]]) { continue; }
+                let place = ids.length < k ? ids.length : k - 1;
+                if (ids.length < k) { ids.push(t); }
+                while (place > 0 && logits[r * v + ids[place - 1]] < x) { ids[place] = ids[place - 1]; place -= 1; }
+                ids[place] = t;
+            }
+            out.tops.push(ids[0]);
+            for (const j of range(0, k)) {
+                const id = like !== undefined ? like.ids[(at + r) * k + j] : ids[j];
+                out.ids.push(id); out.logs.push(f64(logits[r * v + id]) - whole);
+            }
+        }
+    }
+    e.close();
+    out.nats = -sum / f64(out.positions);
+    return out;
+}
+/** What changed from reading `a` to reading `b` of the same text, where b was read with `like` a: the positions whose
+ * likeliest token is the same, and the mean over the positions of the divergence of b from a over a's likeliest
+ * tokens (nats): sum of p_a (log p_a - log p_b). */
+export type Changed = { same: i64; positions: i64; divergence: f64; };
+/** Readings a and b compared (Changed). */
+export function changed(a: Reading, b: Reading): Changed {
+    let same: i64 = 0; let sum = 0.0;
+    for (const i of range(0, a.positions)) {
+        if (a.tops[i] === b.tops[i]) { same += 1; }
+        for (const j of range(0, READ_TOPS)) {
+            const la = f64(a.logs[i * READ_TOPS + j]);
+            sum += Math.exp(la) * (la - f64(b.logs[i * READ_TOPS + j]));
+        }
+    }
+    return { same: same, positions: a.positions, divergence: sum / f64(a.positions) };
+}
+/** The reading as a text to keep in a file (readingOf reads it). */
+export function Reading.text(self: Reading): string {
+    return `{"positions":${self.positions},"nats":${self.nats},"tops":[${self.tops.map((x: i64): string => `${x}`).join(",")}],`
+        + `"ids":[${self.ids.map((x: i64): string => `${x}`).join(",")}],`
+        + `"logs":[${self.logs.map((x: f32): string => `${f64(x)}`).join(",")}]}`;
+}
+/** The reading that Reading.text wrote. */
+export function readingOf(text: string): Reading throws string {
+    let j: Json;
+    try { j = JsonText.parse(text); } catch { throw "not a reading"; }
+    const read = j;
+    const whole = (name: string): Vec<i64> => read.field(name).list().map((x: Json): i64 => x.integer());
+    let logs: Vec<f32> = [];
+    for (const x of read.field("logs").list()) { logs.push(x.numberOr(0.0)); }
+    const out: Reading = {
+        positions: read.field("positions").integer(), nats: read.field("nats").numberOr(0.0), ids: whole("ids"),
+        logs: logs, tops: whole("tops")
+    };
+    if (out.ids.length !== out.positions * READ_TOPS || out.logs.length !== out.ids.length
+        || out.tops.length !== out.positions) { throw "not a reading"; }
+    return out;
+}
+
+// ---- Canonical Same-Origin A/B Benchmark & Quality Report -----------------------------------------------------------
+
+/** Standardized A/B benchmark & quality report across speed, tail latency, memory, accuracy, power, and cost. */
+export type AbMetrics = {
+    model: string;
+    contextTokens: i64;
+    decodeTokens: i64;
+    ttftMs: f64;
+    prefillTokPerSec: f64;
+    decodeTokPerSec: f64;
+    p50StepMs: f64;
+    p95StepMs: f64;
+    peakVramMiB: i64;
+    peakRamMiB: i64;
+    perplexity: f64;
+    top1MatchPct: f64;
+    klDivergenceNats: f64;
+    tokensPerJoule: f64;
+    usdPerMillionTok: f64;
+};
+
+/** Greedy argmax over `logits[0..v)` for deterministic A/B decode benchmarking. */
+function greedyTok(logits: Vec<f32>, v: i64): i64 {
+    let best: i64 = 0; let bestV = f64(logits[0]);
+    for (const i of range(1, v)) {
+        const val = f64(logits[i]);
+        if (val > bestV) { bestV = val; best = i; }
+    }
+    return best;
+}
+
+/** Evaluates `folder` on `prompt` (`decodeTokens` autoregressive steps) and optional baseline `refReading` for exact
+ * Top-1 match + Top-16 KL divergence, returning one standardized `AbMetrics` report. */
+export function measureAb(
+    folder: string, prompt: string, decodeTokens: i64 = 32, host: bool = false,
+    refReading?: Reading, watts: f64 = 0.0, usdPerHour: f64 = 0.0
+): AbMetrics throws string {
+    const m = LlmModel.load(folder, !host, 0, { drafts: 0 });
+    const promptToks = m.tokenizer.tokens(prompt);
+    if (promptToks.length < 2) { throw "measureAb: prompt must tokenize to at least 2 tokens"; }
+    const ctx = promptToks.length + decodeTokens + 64;
+    let e = m.engine({ slots: 1, context: ctx, drafts: 0 });
+    let stepMs: Vec<f64> = [];
+    let ttftMs = 0.0;
+    let prefillTokPerSec = 0.0;
+    let decodeTokPerSec = 0.0;
+    let peakVramMiB: i64 = 0;
+    try {
+        e.reset(0);
+        const t0 = Task.nanos();
+        const logits0 = e.step(promptToks, new Array(promptToks.length).fill(0), [promptToks.length - 1])!;
+        if (m.gpu !== undefined) { m.gpu!.sync(); }
+        ttftMs = f64(Task.nanos() - t0) / 1.0e6;
+        prefillTokPerSec = ttftMs > 0.0 ? f64(promptToks.length) * 1000.0 / ttftMs : 0.0;
+        let nextTok = greedyTok(logits0, m.arch.vocab);
+        let decTotMs = 0.0;
+        for (const _i of range(0, decodeTokens)) {
+            const s0 = Task.nanos();
+            const lg = e.step([nextTok], [0], [0])!;
+            if (m.gpu !== undefined) { m.gpu!.sync(); }
+            const dt = f64(Task.nanos() - s0) / 1.0e6;
+            stepMs.push(dt); decTotMs += dt;
+            nextTok = greedyTok(lg, m.arch.vocab);
+        }
+        decodeTokPerSec = decTotMs > 0.0 ? f64(decodeTokens) * 1000.0 / decTotMs : 0.0;
+        if (m.gpu !== undefined) {
+            const mem = m.gpu!.memory();
+            const room = m.gpu!.room();
+            if (mem.kind === "ok" && room.kind === "ok") {
+                peakVramMiB = (mem.value.total - room.value) >> 20;
+            }
+        }
+    } finally {
+        e.close();
+    }
+    stepMs.sort((a, b) => a < b);
+    const p50 = stepMs.length > 0 ? stepMs[(stepMs.length - 1) / 2] : 0.0;
+    const p95 = stepMs.length > 0 ? stepMs[(stepMs.length * 95 + 99) / 100 - 1] : 0.0;
+    const rd = reading(folder, prompt, host, Math.minI64(2048, promptToks.length), refReading);
+    const ppl = Math.exp(rd.nats);
+    let top1 = 100.0; let kl = 0.0;
+    if (refReading !== undefined) {
+        const ch = changed(refReading!, rd);
+        top1 = ch.positions > 0 ? 100.0 * f64(ch.same) / f64(ch.positions) : 100.0;
+        kl = ch.divergence;
+    }
+    const peakRamMiB = Memory.residentBytes() >> 20;
+    const tpj = watts > 0.0 ? decodeTokPerSec / watts : 0.0;
+    const usdPerM = usdPerHour > 0.0 && decodeTokPerSec > 0.0
+        ? (usdPerHour / 3600.0) * (1.0e6 / decodeTokPerSec) : 0.0;
+    return {
+        model: folder, contextTokens: promptToks.length, decodeTokens: decodeTokens,
+        ttftMs: ttftMs, prefillTokPerSec: prefillTokPerSec, decodeTokPerSec: decodeTokPerSec,
+        p50StepMs: p50, p95StepMs: p95, peakVramMiB: peakVramMiB, peakRamMiB: peakRamMiB,
+        perplexity: ppl, top1MatchPct: top1, klDivergenceNats: kl,
+        tokensPerJoule: tpj, usdPerMillionTok: usdPerM
+    };
+}
+
+/** Formats an `AbMetrics` record as a single compact summary line. */
+export function AbMetrics.summary(self: AbMetrics): string {
+    return `${self.model} | ctx=${self.contextTokens} | TTFT=${self.ttftMs}ms | prefill=${self.prefillTokPerSec} tok/s | `
+        + `decode=${self.decodeTokPerSec} tok/s (p50=${self.p50StepMs}ms p95=${self.p95StepMs}ms) | `
+        + `VRAM=${self.peakVramMiB}MiB RAM=${self.peakRamMiB}MiB | PPL=${self.perplexity} Top1=${self.top1MatchPct}% KL=${self.klDivergenceNats}`;
+}
+
+/** Calibrates per-layer diagonal-Hessian activation importance (`E[x_c^2]`, normalized to mean 1.0) on `text` for
+ * importance-weighted `Q2`/`VQ15` quantization (`Bits.imatrix`), using `Engine.hidden` layer taps on GPU or CPU. */
+export function calibrateImatrix(
+    folder: string, text: string, maxTokens: i64 = 512, host: bool = false
+): Map<string, Vec<f64>> throws string {
+    const m = LlmModel.load(folder, !host, 0, { drafts: 0 });
+    const all = m.tokenizer.tokens(text);
+    const toks = all.length > maxTokens ? all.slice(0, maxTokens) : all;
+    if (toks.length < 2) { throw "calibrateImatrix: calibration text must tokenize to at least 2 tokens"; }
+    const a = m.arch; const dim = a.dim; const layers = a.layers;
+    let taps: Vec<i64> = [];
+    for (const l of range(0, layers)) { taps.push(l + 1); }
+    let e = m.engine({ slots: 1, context: toks.length + 16, drafts: 0 });
+    let sqSums: Vec<Vec<f64>> = [];
+    for (const _l of range(0, layers + 1)) { sqSums.push(new Array(dim).fill(0.0)); }
+    const stepLim = Math.minI64(e.rows, toks.length);
+    // A streamed hyper-connection model cannot return intermediate taps. Its
+    // route table gives an exact sample count for each expert instead.
+    if (a.hc > 1 && isDiskTier(m)) {
+        let stats = new Map<string, Vec<f64>>();
+        try {
+            for (const l of range(0, layers)) { e.flash.calibration.push(new Array(a.experts + a.sharedExperts).fill(0.0)); }
+            for (let at: i64 = 0; at < toks.length; at += stepLim) {
+                const slice = toks.slice(at, Math.minI64(at + stepLim, toks.length));
+                e.step(slice, new Array(slice.length).fill(0), [0]);
+            }
+            for (const l of range(0, layers)) {
+                if (a.isMoeLayer(l)) { stats.set(`${l}.experts`, e.flash.calibration[l]); }
+            }
+        } finally { e.close(); }
+        return stats;
+    }
+    try {
+        e.reset(0);
+        for (let at: i64 = 0; at < toks.length; at += stepLim) {
+            const n = Math.minI64(stepLim, toks.length - at);
+            const slice = toks.slice(at, at + n);
+            const emb = m.embed.readRows(slice);
+            for (const r of range(0, n)) {
+                for (const c of range(0, dim)) {
+                    const v = f64(emb[r * dim + c]);
+                    sqSums[0][c] += v * v;
+                }
+            }
+            const hidden = e.hidden(slice, new Array(n).fill(0), taps);
+            const gotTaps = hidden.length / (n * dim);
+            for (const r of range(0, n)) {
+                for (const l of range(0, Math.minI64(layers, gotTaps))) {
+                    const base = (r * gotTaps + l) * dim;
+                    for (const c of range(0, dim)) {
+                        const v = f64(hidden[base + c]);
+                        sqSums[l + 1][c] += v * v;
+                    }
+                }
+            }
+        }
+    } finally {
+        e.close();
+    }
+    const normalize = (raw: Vec<f64>): Vec<f64> => {
+        let sum = 0.0;
+        for (const v of raw) { sum += v; }
+        const inv = sum > 0.0 ? f64(raw.length) / sum : 1.0;
+        let out: Vec<f64> = [];
+        for (const v of raw) { out.push(Math.max(v * inv, 1.0e-4)); }
+        return out;
+    };
+    const embW = normalize(sqSums[0]);
+    let out = new Map<string, Vec<f64>>();
+    for (const l of range(0, layers)) {
+        let hasData = false;
+        for (const v of sqSums[l]) { if (v > 0.0) { hasData = true; break; } }
+        const w = hasData ? normalize(sqSums[l]) : embW;
+        for (const suffix of ["up", "gu", "qkv", "qa", "kva", "router"]) { out.set(`${l}.${suffix}`, w); }
+    }
+    let hasHead = false;
+    for (const v of sqSums[layers]) { if (v > 0.0) { hasHead = true; break; } }
+    out.set("head", hasHead ? normalize(sqSums[layers]) : embW);
+    return out;
+}

@@ -1,0 +1,529 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+/** @vok/ai/models/hairdeck: HairDeck (hyz317/HairDeck, Apache-2.0): a picture of a head to hair cards, each a strip of
+ * points (place, width, thickness) along a lock, with its colors from root to tip.
+ *
+ * Three networks. The image model is a set DiT over 192 card tokens of 40 values (root, the card's latent, its root's
+ * width direction, its shape, whether it exists), each block a self attention, a cross attention to the picture's
+ * DINOv3 tokens and a GELU MLP under the time's and the picture's adaptive norm; sampled by Euler from noise in 50
+ * steps with classifier-free guidance. The card VAE's decoder turns a card's latent into its points. The color
+ * model, the image model's network fine-tuned, reads 16 CIELAB colors a card off the picture. Cards are in the head
+ * frame: unit the face's width, origin the face's top (`Frame`). */
+import * as Math from "vok/math";
+import * as Json from "vok/json";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as Img from "vok/image";
+import {Point3, point3, add, sub, scale, dot, cross, length, unitOf, between, rotate} from "vok/geometry";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import {silu} from "../../parts/dit.vok";
+import * as Flow from "../../parts/flow.vok";
+import {Weights, weights, Norm, plain, added, attended, Gammas, Mlp, Cross, embedded} from "../../parts/blocks.vok";
+import {Dino} from "../../parts/dinov3.vok";
+import {valuesAt} from "../../weights.vok";
+
+export const REPO = "hyz317/HairDeck";
+/** The picture's side: the model's crop (DINOv3's 28 x 28 patches). */
+export const SIDE: i64 = 448;
+/** Colors a card, root to tip. */
+export const BINS: i64 = 16;
+const WIDTH: i64 = 768;
+const HEADS: i64 = 12;
+const HEAD: i64 = 64;
+const SLOTS: i64 = 192;
+const TOKEN: i64 = 40;
+const ZDIM: i64 = 32;
+/** The token's parts: root (3), latent (ZDIM), root width direction (3), shape, existence. */
+const NORMAL: i64 = 3 + ZDIM;
+const SHAPE: i64 = 6 + ZDIM;
+const EXISTS: i64 = 7 + ZDIM;
+/** The card VAE's width, heads and Fourier frequencies. */
+const CARD: i64 = 256;
+const CARD_HEADS: i64 = 8;
+const FREQUENCIES: i64 = 6;
+
+/** A block: self attention (q and kv as one linear), cross attention, MLP; each head's q and k over its RMS. */
+type Block = { qkv: Linear; out: Linear; g: Gammas; cross: Cross; mlp: Mlp; };
+/** A set DiT: its input, time and pooled-context MLPs (on the host), the context's norm, projection and place
+ * embedding, the learned empty context (guidance's), its blocks and all their modulations as one linear. */
+type Net = {
+    gpu: Gpu; input: Linear; time: Vec<Tensor>; pool: Vec<Tensor>; condNorm: Norm; condProj: Linear; place: Tensor;
+    blank: Tensor; blocks: Vec<Block>; ada: Linear; plain: Norm;
+};
+function netOf(w: Weights, at: string): Net throws string {
+    const some: Option<Gpu> = w.gpu;
+    // RMSNorm's gamma is one head's: each head takes it.
+    const gamma = (name: string): Tensor throws string => {
+        const v = w.host(name).flat(); let all: Vec<f32> = [];
+        for (const _ of range(0, HEADS)) { all = all.concat(v); }
+        return placedOn(TensorCore.fromData([HEADS, HEAD], all), some);
+    };
+    let count: i64 = 0; while (w.has(`${at}blocks.${count}.ada.weight`)) { count += 1; }
+    let blocks: Vec<Block> = []; let adas: Vec<Tensor> = []; let biases: Vec<Tensor> = [];
+    for (const i of range(0, count)) {
+        const b = `${at}blocks.${i}`;
+        blocks.push({
+            qkv: Linears.linearOf(TensorCore.concat([w.at(`${b}.attn.q.weight`, true), w.at(`${b}.attn.kv.weight`, true)], 0, TensorCore.BF16), TensorCore.zeros([0])),
+            out: w.linear(`${b}.attn.o`), g: { q: gamma(`${b}.attn.qn.w`), k: gamma(`${b}.attn.kn.w`) },
+            cross: {
+                q: w.linear(`${b}.xattn.q`), kv: w.linear(`${b}.xattn.kv`), out: w.linear(`${b}.xattn.o`),
+                g: { q: gamma(`${b}.xattn.qn.w`), k: gamma(`${b}.xattn.kn.w`) }, heads: HEADS, head: HEAD
+            },
+            mlp: w.mlp(b)
+        });
+        adas.push(w.at(`${b}.ada.weight`, true)); biases.push(w.at(`${b}.ada.bias`, false));
+    }
+    return {
+        gpu: w.gpu, input: w.linear(`${at}inp`), time: w.hostLinear(`${at}t_mlp.0`).concat(w.hostLinear(`${at}t_mlp.2`)),
+        pool: w.hostLinear(`${at}pool_mlp.0`).concat(w.hostLinear(`${at}pool_mlp.2`)), condNorm: w.norm(`${at}cond_norm`, 1.0e-5),
+        condProj: w.linear(`${at}cond_proj`), place: w.at(`${at}ctx_pos`, false), blank: w.at(`${at}null_ctx`, false),
+        blocks: blocks, ada: Linears.linearOf(TensorCore.concat(adas, 0, TensorCore.BF16), TensorCore.concat(biases, 0).reshape([1, count * 9 * WIDTH])),
+        plain: plain(w.gpu, 1.0e-6, WIDTH)
+    };
+}
+/** The context of DINOv3 tokens ([789, 1024] on the GPU): normed, projected, plus each token's place. */
+function Net.context(self: Net, tokens: Tensor): Tensor {
+    return self.condProj.of(self.condNorm.plainOf(tokens)).add(TensorLazy.lazy(self.place)).eval();
+}
+/** What a context gives every step: each block's keys of it, and its pooled vector (the mean token through the pool
+ * MLP, on the host). */
+type Seen = { keys: Vec<Tensor>; pooled: Tensor; };
+function Net.seen(self: Net, ctx: Tensor): Seen {
+    const rows = ctx.shape[0]; const all = ctx.flat(); let mean: Vec<f32> = new Array(WIDTH).fill(0.0);
+    for (const r of range(0, rows)) { for (const k of range(0, WIDTH)) { mean[k] += all[r * WIDTH + k]; } }
+    for (const k of range(0, WIDTH)) { mean[k] = Math.roundF32(f64(mean[k]) / f64(rows)); }
+    const pooled = Rows.affine(silu(Rows.affine(TensorCore.fromData([1, WIDTH], mean), self.pool[0], self.pool[1], -1)), self.pool[2], self.pool[3], -1);
+    const bf = ctx.cast(TensorCore.BF16); let keys: Vec<Tensor> = [];
+    for (const b of self.blocks) { keys.push(b.cross.keys(bf)); }
+    return { keys: keys, pooled: pooled };
+}
+/** The condition at time t (0 to 1) seeing `s`: the time's embedding plus the pooled context ([1, WIDTH], host). */
+function Net.condition(self: Net, t: f64, s: Seen): Tensor {
+    return TensorLazy.lazy(embedded(1000.0 * t, 10000.0, false, self.time)).add(TensorLazy.lazy(s.pooled)).eval();
+}
+/** The last hidden rows of tokens x ([n, TOKEN] on the GPU) under condition c, seeing `s`. */
+function Net.hidden(self: Net, x: Tensor, c: Tensor, s: Seen): Tensor {
+    const some: Option<Gpu> = self.gpu;
+    const mods = self.ada.of(placedOn(silu(c), some).cast(TensorCore.BF16)).eval().reshape([self.blocks.length * 9, WIDTH]);
+    let h = self.input.of(x.cast(TensorCore.BF16)).eval();
+    for (const [i, b] of self.blocks.entries()) {
+        const m = (k: i64): Tensor => mods.rows(9 * i + k, 9 * i + k + 1);
+        const qkv = b.qkv.of(self.plain.of(h, m(0), m(1))).evalIn(TensorCore.BF16);
+        h = added(h, b.out.of(attended(qkv, HEADS, HEAD, b.g, 1, b.g.q)), m(2));
+        h = added(h, b.cross.of(self.plain.of(h, m(3), m(4)), s.keys[i]), m(5));
+        h = added(h, b.mlp.of(self.plain.of(h, m(6), m(7))), m(8));
+    }
+    return h;
+}
+/** Rows h under a final adaptive norm (its shift and scale from c through `ada`, on the host) through `out`. */
+function Net.head(self: Net, h: Tensor, c: Tensor, ada: Vec<Tensor>, out: Linear): Tensor {
+    const some: Option<Gpu> = self.gpu;
+    const m = placedOn(Rows.affine(silu(c), ada[0], ada[1], -1), some);
+    return out.of(self.plain.of(h, m.slice(1, 0, WIDTH), m.slice(1, WIDTH, 2 * WIDTH))).eval();
+}
+
+/** The card VAE's decoder, on the host (F32): its tensors by name (linears packed), the output's statistics. */
+type Decoder = { named: Map<string, Tensor>; mu: Vec<f64>; sd: Vec<f64>; };
+/** The head frame's token statistics: the roots' and the latents' means and deviations. */
+type Stats = { rootMu: Vec<f64>; rootSd: Vec<f64>; latentMu: Vec<f64>; latentSd: Vec<f64>; };
+/** HairDeck on a GPU: the image and color models, the card decoder, the statistics and the head frame. Its DINOv3 is
+ * the caller's (Pixal3D's is the same model). */
+export type HairDeck = {
+    gpu: Gpu; frame: Frame; image: Net; out: Linear; finalAda: Vec<Tensor>; color: Net; patch: Linear; colorAda: Vec<Tensor>;
+    colorOut: Linear; labMu: Vec<f64>; labSd: Vec<f64>; decoder: Decoder; stats: Stats;
+};
+/** HairDeck of its folder (the repository's ckpt/ and data/). */
+export function loadHairDeck(folder: string, gpu: Gpu): HairDeck throws string {
+    const image = weights(`${folder}/ckpt/image_model/model.safetensors`, gpu);
+    const color = weights(`${folder}/ckpt/color_model/model.safetensors`, gpu);
+    const card = weights(`${folder}/ckpt/card_vae/model.safetensors`, gpu);
+    const json = (path: string): Json.Json throws string =>
+        Json.parse(string(sys.readFile(path))).mapErr(e => `${path}: ${e.message}`);
+    const numbers = (j: Json.Json): Vec<f64> => { let out: Vec<f64> = []; for (const v of j.list()) { out.push(v.numberOr(0.0)); } return out; };
+    let named = new Map<string, Tensor>();
+    for (const [name, _] of card.named.entries()) {
+        // The decoder's alone: the encoder (enc, inp, to_z) makes latents, which the image model gives here.
+        if (name.startsWith("enc.") || name.startsWith("inp.") || name.startsWith("to_z.") || name === "cls" || name === "pe_enc") { continue; }
+        const t = card.host(name);
+        named.set(name, name.endsWith(".weight") && t.shape.length === 2 ? t.packed(true) : t);
+    }
+    const shape = json(`${folder}/ckpt/card_vae/stats.json`); const tokens = json(`${folder}/data/token_stats_head.json`);
+    const latents = json(`${folder}/ckpt/card_vae/latent_stats_head.json`);
+    const lab = (name: string): Vec<f64> throws string => { let out: Vec<f64> = []; for (const v of color.host(name).flat()) { out.push(f64(v)); } return out; };
+    return {
+        gpu: gpu, frame: frameOf(folder), image: netOf(image, ""), out: image.linear("out"), finalAda: image.hostLinear("f_ada"),
+        color: netOf(color, "dit."), patch: color.linear("patch"), colorAda: color.hostLinear("col_ada"), colorOut: color.linear("col_out"),
+        labMu: lab("mu"), labSd: lab("sd"),
+        decoder: { named: named, mu: numbers(shape.field("mu")), sd: numbers(shape.field("sd")) },
+        stats: {
+            rootMu: numbers(tokens.field("root_mu")), rootSd: numbers(tokens.field("root_sd")),
+            latentMu: numbers(latents.field("mu")), latentSd: numbers(latents.field("sd"))
+        }
+    };
+}
+/** The head frame: the canonical face width and face-top anchor (x, y, z) of HairDeck's training heads
+ * (data/head_frame_train.npz). */
+export type Frame = { width: f64; anchor: Vec<f64>; };
+export function frameOf(folder: string): Frame throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(`${folder}/data/head_frame_train.npz`));
+    const o = valuesAt(named, "O");
+    return { width: f64(valuesAt(named, "W")[0]), anchor: [f64(o[0]), f64(o[1]), f64(o[2])] };
+}
+
+/** A card: its points (x, y, z, width, thickness each, root first, head frame), its shape (0 square, 1 triangle),
+ * its root's width direction (unit) and its colors (BINS sRGB triples, 0 to 1, root to tip). */
+export type Card = { points: Vec<f64>; shape: i64; normal: Vec<f64>; colors: Vec<f64>; };
+/** The card tokens ([SLOTS, TOKEN] on the GPU) that DINOv3 tokens `tokens` give from noise `noise` ([SLOTS, TOKEN]),
+ * in `steps` Euler steps with guidance `cfg`. */
+export function HairDeck.sample(self: HairDeck, tokens: Tensor, noise: Tensor, steps: i64, cfg: f64): Tensor {
+    const some: Option<Gpu> = self.gpu; const net = self.image;
+    const seen = net.seen(net.context(tokens)); const blank = net.seen(net.blank);
+    const strength = TensorLazy.lazy(placedOn(TensorCore.scalar(cfg), some));
+    const sigmas = Flow.sigmas(steps, 1.0);
+    let x = placedOn(noise, some);
+    for (const i of range(0, sigmas.length - 1)) {
+        const t = sigmas[i];
+        const v = (s: Seen): TensorLazy.Lazy => { const c = net.condition(t, s); return TensorLazy.lazy(net.head(net.hidden(x, c, s), c, self.finalAda, self.out)); };
+        const vu = v(blank); const vc = v(seen);
+        const guided = vu.add(vc.sub(vu).mul(strength)).eval();
+        x = Flow.euler(x, guided, t, sigmas[i + 1]);
+    }
+    return x;
+}
+/** The cards of tokens x ([SLOTS, TOKEN]), their colors read off the crop `pixels` ([3, SIDE, SIDE], 0 to 1, host)
+ * whose DINOv3 tokens are `tokens`, `matte` its person's pixels (SIDE x SIDE). */
+export function HairDeck.cards(self: HairDeck, x: Tensor, tokens: Tensor, pixels: Tensor, matte: Vec<bool>): Vec<Card> {
+    const raw = x.flat(); const clean = self.cleaned(raw);
+    let slots: Vec<i64> = []; for (const j of range(0, SLOTS)) { if (raw[j * TOKEN + EXISTS] > 0.0) { slots.push(j); } }
+    if (slots.length === 0) { return []; }
+    const lab = self.labs(tokens, pixels, matte, clean);
+    let cards: Vec<Card> = [];
+    for (const [k, points] of self.decoded(raw, slots).entries()) {
+        const j = slots[k]; let n = [0.0, 0.0, 0.0];
+        for (const q of range(0, 3)) { n[q] = f64(raw[j * TOKEN + NORMAL + q]); }
+        const l = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1.0e-12;
+        let colors: Vec<f64> = [];
+        for (const b of range(0, BINS)) {
+            for (const v of srgbOf(lab[(j * BINS + b) * 3], lab[(j * BINS + b) * 3 + 1], lab[(j * BINS + b) * 3 + 2])) { colors.push(v); }
+        }
+        cards.push({ points: points, shape: raw[j * TOKEN + SHAPE] > 0.0 ? 1 : 0, normal: [n[0] / l, n[1] / l, n[2] / l], colors: colors });
+    }
+    return cards;
+}
+/** Tokens as the training's: empty slots zero, existence and shape +-1, root directions unit and pointing away from
+ * the mean root (the training tokens' sign rule). */
+function HairDeck.cleaned(self: HairDeck, raw: Vec<f32>): Vec<f32> {
+    let y: Vec<f32> = new Array(raw.length).fill(0.0); let roots: Vec<Vec<f64>> = []; let mean = [0.0, 0.0, 0.0];
+    for (const j of range(0, SLOTS)) {
+        const at = j * TOKEN;
+        if (raw[at + EXISTS] <= 0.0) { y[at + EXISTS] = -1.0; continue; }
+        for (const k of range(0, TOKEN)) { y[at + k] = raw[at + k]; }
+        const n = [f64(raw[at + NORMAL]), f64(raw[at + NORMAL + 1]), f64(raw[at + NORMAL + 2])];
+        const l = Math.max(1.0e-6, Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]));
+        for (const q of range(0, 3)) { y[at + NORMAL + q] = Math.roundF32(n[q] / l); }
+        y[at + SHAPE] = raw[at + SHAPE] >= 0.0 ? 1.0 : -1.0; y[at + EXISTS] = 1.0;
+        let r: Vec<f64> = [];
+        for (const q of range(0, 3)) { r.push(Math.roundF32(f64(raw[at + q]) * self.stats.rootSd[q] + self.stats.rootMu[q])); mean[q] += r[q]; }
+        roots.push(r);
+    }
+    if (roots.length === 0) { return y; }
+    for (const q of range(0, 3)) { mean[q] /= f64(roots.length); }
+    let k: i64 = 0;
+    for (const j of range(0, SLOTS)) {
+        const at = j * TOKEN; if (y[at + EXISTS] <= 0.0) { continue; }
+        let d = 0.0; for (const q of range(0, 3)) { d += f64(y[at + NORMAL + q]) * (roots[k][q] - mean[q]); }
+        if (d < 0.0) { for (const q of range(0, 3)) { y[at + NORMAL + q] = -y[at + NORMAL + q]; } }
+        k += 1;
+    }
+    return y;
+}
+/** The color model's CIELAB colors (SLOTS x BINS x 3) of clean tokens `clean`. Its context is the image model's
+ * plus, on each patch's token, a projection of the patch's mean color, its share of the person and the person's mean
+ * color there (DINOv3 keeps little exact color). */
+function HairDeck.labs(self: HairDeck, tokens: Tensor, pixels: Tensor, matte: Vec<bool>, clean: Vec<f32>): Vec<f64> {
+    const some: Option<Gpu> = self.gpu; const net = self.color; const grid = SIDE / 16; const v = pixels.flat();
+    let stats: Vec<f32> = new Array(grid * grid * 7).fill(0.0);
+    for (const py of range(0, grid)) {
+        for (const px of range(0, grid)) {
+            let all = [0.0, 0.0, 0.0]; let under = [0.0, 0.0, 0.0]; let inside = 0.0;
+            for (const y of range(py * 16, py * 16 + 16)) {
+                for (const x of range(px * 16, px * 16 + 16)) {
+                    const m = matte[y * SIDE + x] ? 1.0 : 0.0; inside += m;
+                    for (const c of range(0, 3)) { const p = f64(v[(c * SIDE + y) * SIDE + x]); all[c] += p; under[c] += p * m; }
+                }
+            }
+            const at = (py * grid + px) * 7; const share = inside / 256.0;
+            for (const c of range(0, 3)) { stats[at + c] = Math.roundF32(all[c] / 256.0); stats[at + 4 + c] = Math.roundF32(under[c] / 256.0 / Math.max(share, 1.0e-3)); }
+            stats[at + 3] = Math.roundF32(share);
+        }
+    }
+    const ctx = net.context(tokens); const n = ctx.shape[0];
+    const patched = self.patch.of(placedOn(TensorCore.fromData([grid * grid, 7], stats), some)).add(TensorLazy.lazy(ctx.rows(5, n))).eval();
+    const seen = net.seen(TensorCore.concat([ctx.rows(0, 5), patched], 0));
+    const c = net.condition(0.0, seen);
+    const out = net.head(net.hidden(placedOn(TensorCore.fromData([SLOTS, TOKEN], clean), some), c, seen), c, self.colorAda, self.colorOut).flat();
+    let lab: Vec<f64> = [];
+    for (const [i, y] of out.entries()) { lab.push(f64(y) * self.labSd[i % 3] + self.labMu[i % 3]); }
+    return lab;
+}
+/** The points of the cards in `slots` of tokens `raw` (card VAE): each card's point count from its count head, its
+ * points at even steps along it from its root. */
+function HairDeck.decoded(self: HairDeck, raw: Vec<f32>, slots: Vec<i64>): Vec<Vec<f64>> {
+    const t = self.decoder.named; const st = self.stats; const cards = slots.length;
+    const at = (name: string): Tensor => t.get(name)!;
+    const affine = (x: Vec<f32>, rows: i64, name: string): Vec<f32> =>
+        Rows.affine(TensorCore.fromData([rows, x.length / rows], x), at(`${name}.weight`), at(`${name}.bias`), -1).flat();
+    const silus = (x: Vec<f32>): Vec<f32> => { let y: Vec<f32> = []; for (const v of x) { y.push(Math.roundF32(f64(v) / (1.0 + Math.exp(-f64(v))))); } return y; };
+    let z: Vec<f32> = [];
+    for (const j of slots) { for (const k of range(0, ZDIM)) { z.push(Math.roundF32(f64(raw[j * TOKEN + 3 + k]) * st.latentSd[k] + st.latentMu[k])); } }
+    // Point counts: the count head's most likely, at least 3.
+    const counts = affine(silus(affine(z, cards, "n_head.0")), cards, "n_head.2"); const most = counts.length / cards;
+    let n: Vec<i64> = []; let first: Vec<i64> = []; let rows: i64 = 0; let owner: Vec<i64> = [];
+    for (const k of range(0, cards)) {
+        let best: i64 = 0; for (const q of range(1, most)) { if (counts[k * most + q] > counts[k * most + best]) { best = q; } }
+        n.push(Math.maxI64(3, best + 1)); first.push(rows); rows += n[k];
+        for (const _ of range(0, n[k])) { owner.push(k); }
+    }
+    const c = affine(silus(affine(z, cards, "from_z.0")), cards, "from_z.2");
+    // Each point's query: its place u along the card in Fourier features, plus the card's latent.
+    const fd = 1 + 2 * FREQUENCIES; let four: Vec<f32> = [];
+    for (const k of range(0, cards)) {
+        for (const i of range(0, n[k])) {
+            const u = Math.roundF32(f64(i) / f64(n[k] - 1)); four.push(u);
+            let sines: Vec<f32> = []; let cosines: Vec<f32> = [];
+            for (const f of range(0, FREQUENCIES)) { const a = Math.roundF32(u * Math.roundF32(Math.pow(2.0, f64(f)) * Math.PI)); sines.push(Math.sin(a)); cosines.push(Math.cos(a)); }
+            four = four.concat(sines).concat(cosines);
+        }
+    }
+    void(fd);
+    let h = affine(four, rows, "q_in");
+    for (const r of range(0, rows)) { for (const q of range(0, CARD)) { h[r * CARD + q] += c[owner[r] * CARD + q]; } }
+    const modulated = (x: Vec<f32>, m: Vec<f32>, shift: i64, scale: i64): Vec<f32> => {
+        let y = normed(x, rows, CARD, 1.0e-5);
+        for (const r of range(0, rows)) {
+            const o = owner[r] * 6 * CARD;
+            for (const q of range(0, CARD)) { y[r * CARD + q] = Math.roundF32(f64(y[r * CARD + q]) * (1.0 + f64(m[o + scale * CARD + q])) + f64(m[o + shift * CARD + q])); }
+        }
+        return y;
+    };
+    const gated = (x: mut Vec<f32>, y: Vec<f32>, m: Vec<f32>, gate: i64): void => {
+        for (const r of range(0, rows)) { const o = owner[r] * 6 * CARD + gate * CARD; for (const q of range(0, CARD)) { x[r * CARD + q] += m[o + q] * y[r * CARD + q]; } }
+    };
+    const head = CARD / CARD_HEADS; const scale = 1.0 / Math.sqrt(f64(head));
+    let b: i64 = 0;
+    while (t.has(`dec.blocks.${b}.ada.weight`)) {
+        const name = `dec.blocks.${b}`;
+        const m = affine(silus(c), cards, `${name}.ada`);
+        const qkv = affine(modulated(h, m, 0, 1), rows, `${name}.qkv`);
+        let a: Vec<f32> = new Array(rows * CARD).fill(0.0);
+        for (const k of range(0, cards)) {
+            const f = first[k]; const count = n[k];
+            for (const e of range(0, CARD_HEADS)) {
+                for (const i of range(0, count)) {
+                    let w: Vec<f64> = []; let top = -1.0e30;
+                    for (const j of range(0, count)) {
+                        let d = 0.0;
+                        for (const q of range(0, head)) { d += f64(qkv[(f + i) * 3 * CARD + e * head + q]) * f64(qkv[(f + j) * 3 * CARD + CARD + e * head + q]); }
+                        w.push(d * scale); top = Math.max(top, d * scale);
+                    }
+                    let sum = 0.0; for (const j of range(0, count)) { w[j] = Math.exp(w[j] - top); sum += w[j]; }
+                    for (const q of range(0, head)) {
+                        let o = 0.0; for (const j of range(0, count)) { o += w[j] * f64(qkv[(f + j) * 3 * CARD + 2 * CARD + e * head + q]); }
+                        a[(f + i) * CARD + e * head + q] = Math.roundF32(o / sum);
+                    }
+                }
+            }
+        }
+        gated(h, affine(a, rows, `${name}.o`), m, 2);
+        let up = affine(modulated(h, m, 3, 4), rows, `${name}.mlp.0`);
+        for (const [i, v] of up.entries()) { up[i] = Math.roundF32(0.5 * f64(v) * (1.0 + Math.erf(f64(v) * 0.7071067811865476))); }
+        gated(h, affine(up, rows, `${name}.mlp.2`), m, 5);
+        b += 1;
+    }
+    let y = normed(h, rows, CARD, 1.0e-5); const nw = at("norm.weight").flat(); const nb = at("norm.bias").flat();
+    for (const r of range(0, rows)) { for (const q of range(0, CARD)) { y[r * CARD + q] = Math.roundF32(f64(y[r * CARD + q]) * f64(nw[q]) + f64(nb[q])); } }
+    const o = affine(y, rows, "out"); const dec = self.decoder;
+    let out: Vec<Vec<f64>> = [];
+    for (const k of range(0, cards)) {
+        const j = slots[k]; let points: Vec<f64> = [];
+        for (const i of range(0, n[k])) {
+            for (const q of range(0, 5)) {
+                const v = f64(o[(first[k] + i) * 5 + q]) * dec.sd[q] + dec.mu[q];
+                points.push(q < 3 ? v + f64(raw[j * TOKEN + q]) * st.rootSd[q] + st.rootMu[q] : Math.max(0.0, v));
+            }
+        }
+        out.push(points);
+    }
+    return out;
+}
+/** Each row of x ([rows, width]) less its mean, over its deviation (LayerNorm without weights). */
+function normed(x: Vec<f32>, rows: i64, width: i64, eps: f64): Vec<f32> {
+    let y: Vec<f32> = new Array(x.length).fill(0.0);
+    for (const r of range(0, rows)) {
+        let mean = 0.0; for (const q of range(0, width)) { mean += f64(x[r * width + q]); } mean /= f64(width);
+        let v = 0.0; for (const q of range(0, width)) { const d = f64(x[r * width + q]) - mean; v += d * d; }
+        const by = 1.0 / Math.sqrt(v / f64(width) + eps);
+        for (const q of range(0, width)) { y[r * width + q] = Math.roundF32((f64(x[r * width + q]) - mean) * by); }
+    }
+    return y;
+}
+/** CIELAB (D65) to sRGB, 0 to 1, clipped (as skimage's lab2rgb). */
+export function srgbOf(l: f64, a: f64, b: f64): Vec<f64> {
+    const fy = (l + 16.0) / 116.0; const fx = a / 500.0 + fy; const fz = Math.max(0.0, fy - b / 200.0);
+    const back = (t: f64): f64 => t > 0.2068966 ? t * t * t : (t - 16.0 / 116.0) / 7.787;
+    const x = 0.95047 * back(fx); const y = back(fy); const z = 1.08883 * back(fz);
+    const linear = [3.24048134 * x - 1.53715152 * y - 0.49853633 * z, -0.96925495 * x + 1.87599 * y + 0.04155593 * z, 0.05564664 * x - 0.20404134 * y + 1.05731107 * z];
+    let out: Vec<f64> = [];
+    for (const v of linear) { out.push(Math.max(0.0, Math.min(1.0, Math.srgbChannel(v)))); }
+    return out;
+}
+
+// ---- The picture in, the cards out ----------------------------------------------------------------------------------
+/** A head's hair: its cards in the head frame, and the frame. */
+export type Hair = { cards: Vec<Card>; frame: Frame; };
+/** The model's input: the crop ([3, SIDE, SIDE] RGB, 0 to 1, host) and its person's pixels (SIDE x SIDE). */
+export type Input = { pixels: Tensor; matte: Vec<bool>; };
+/** HairDeck's crop of `image` (RGBA, its alpha the person's): the square about the pixels `labels` marks `hair` or
+ * `face`, 8% wider each side, the person on white, at SIDE (undefined: no hair or face). */
+export function inputOf(image: Img.Image, labels: bytes, hair: u64, face: u64): Option<Input> {
+    let x0 = image.width; let y0 = image.height; let x1: i64 = -1; let y1: i64 = -1;
+    for (const y of range(0, image.height)) {
+        for (const x of range(0, image.width)) {
+            const l = labels[y * image.width + x];
+            if (l === hair || l === face) { x0 = Math.minI64(x0, x); y0 = Math.minI64(y0, y); x1 = Math.maxI64(x1, x + 1); y1 = Math.maxI64(y1, y + 1); }
+        }
+    }
+    if (x1 < 0) { return undefined; }
+    const side = i64(Math.round(f64(Math.maxI64(x1 - x0, y1 - y0)) * 1.16)); if (side < 16) { return undefined; }
+    const left = i64(Math.round(f64(x0 + x1) / 2.0 - f64(side) / 2.0)); const top = i64(Math.round(f64(y0 + y1) / 2.0 - f64(side) / 2.0));
+    let rgb: bytes = new Array(side * side * 3).fill(255u); let alpha: bytes = new Array(side * side).fill(0u);
+    for (const y of range(0, side)) {
+        const sy = top + y; if (sy < 0 || sy >= image.height) { continue; }
+        for (const x of range(0, side)) {
+            const sx = left + x; if (sx < 0 || sx >= image.width) { continue; }
+            const at = (sy * image.width + sx) * image.channels; const a = image.channels === 4 ? f64(image.pixels[at + 3]) / 255.0 : 1.0;
+            for (const c of range(0, 3)) { rgb[(y * side + x) * 3 + c] = u64(Math.round(f64(image.pixels[at + c]) * a + 255.0 * (1.0 - a))); }
+            alpha[y * side + x] = image.channels === 4 ? image.pixels[at + 3] : 255u;
+        }
+    }
+    const small = Img.resize({ width: side, height: side, channels: 3, pixels: rgb }, SIDE, SIDE);
+    let planes: Vec<f32> = new Array(3 * SIDE * SIDE).fill(0.0); let matte: Vec<bool> = [];
+    for (const y of range(0, SIDE)) {
+        for (const x of range(0, SIDE)) {
+            for (const c of range(0, 3)) { planes[(c * SIDE + y) * SIDE + x] = Math.roundF32(f64(small.pixels[(y * SIDE + x) * 3 + c]) / 255.0); }
+            matte.push(alpha[((y * side) / SIDE) * side + (x * side) / SIDE] > 127u);
+        }
+    }
+    return { pixels: TensorCore.fromData([3, SIDE, SIDE], planes), matte: matte };
+}
+/** The cards of an input (`dino` reads it), from the noise of `seed`. */
+export function HairDeck.hair(self: HairDeck, dino: Dino, input: Input, seed: u64): Vec<Card> {
+    const tokens = dino.tokens(input.pixels, true, false);
+    const noise = TensorRandom.normal(TensorRandom.key(seed), [SLOTS, TOKEN]);
+    return self.cards(self.sample(tokens, noise, 50, 2.0), tokens, input.pixels, input.matte);
+}
+
+/** Where the head frame lies on a head: `centre` + `scale` (p - the frame's skull centre), in the head's own axes
+ * (y up, the face toward +z). */
+export type Placing = { centre: Vec<f64>; scale: f64; skull: Vec<f64>; };
+/** The skull of HairDeck's training heads: an ellipsoid of radii (0.405, 0.5, 0.5) face widths, 0.1 above and 0.2
+ * behind the face's centre, which is 0.547 below the face's top (hairdeck.vis.head_proxy). Its hair roots lie 0.047
+ * outside it (median): a head's skin lies there, so the fit takes radii that much longer. */
+const SKULL: Vec<f64> = [0.452, 0.547, 0.547];
+/** The placing that lays the training skull on `cranium` (points of a head above its brow, in its own axes): the
+ * ellipsoid's centre and scale by least squares of each point's distance from it (Gauss-Newton). */
+export function placingOf(frame: Frame, cranium: Vec<f64>): Placing {
+    const W = frame.width; const o = frame.anchor;
+    const skull = [o[0], o[1] - 0.447 * W, o[2] - 0.2 * W];
+    const n = cranium.length / 3;
+    let lo = [1.0e30, 1.0e30, 1.0e30]; let hi = [-1.0e30, -1.0e30, -1.0e30];
+    for (const i of range(0, n)) { for (const k of range(0, 3)) { lo[k] = Math.min(lo[k], cranium[3 * i + k]); hi[k] = Math.max(hi[k], cranium[3 * i + k]); } }
+    const s0 = (hi[0] - lo[0]) / (2.0 * SKULL[0] * W);
+    let p = [(lo[0] + hi[0]) / 2.0, hi[1] - s0 * SKULL[1] * W, (lo[2] + hi[2]) / 2.0, s0];
+    const residuals = (q: Vec<f64>): Vec<f64> => {
+        let r: Vec<f64> = [];
+        for (const i of range(0, n)) {
+            let d = 0.0; for (const k of range(0, 3)) { const e = (cranium[3 * i + k] - q[k]) / (q[3] * SKULL[k] * W); d += e * e; }
+            r.push(Math.sqrt(d) - 1.0);
+        }
+        return r;
+    };
+    for (const _ of range(0, 30)) {
+        const r = residuals(p); let jt: Vec<Vec<f64>> = [];
+        for (const k of range(0, 4)) {
+            let q = p; const h = k < 3 ? 1.0e-4 * s0 * W : 1.0e-4 * s0; q[k] += h;
+            const rq = residuals(q); let col: Vec<f64> = []; for (const i of range(0, n)) { col.push((rq[i] - r[i]) / h); } jt.push(col);
+        }
+        let a: Vec<f64> = new Array(16).fill(0.0); let b: Vec<f64> = new Array(4).fill(0.0);
+        for (const i of range(0, n)) { for (const u of range(0, 4)) { b[u] -= jt[u][i] * r[i]; for (const v of range(0, 4)) { a[4 * u + v] += jt[u][i] * jt[v][i]; } } }
+        for (const u of range(0, 4)) { a[5 * u] *= 1.0 + 1.0e-6; }
+        // A step is taken only where it fits better, halved until it does: odd cranium points (a hat, a helmet) made the
+        // undamped step run away to a head a hundred times too large.
+        const step = Math.solved(a, b, 4); const now = r.reduce((t: f64, e: f64): f64 => t + e * e, 0.0); let taken = false;
+        for (const h of [1.0, 0.5, 0.25, 0.125, 0.0625]) {
+            let q = p; for (const k of range(0, 4)) { q[k] += h * step[k]; }
+            if (q[3] < 0.5 * s0 || q[3] > 2.0 * s0) { continue; }
+            if (residuals(q).reduce((t: f64, e: f64): f64 => t + e * e, 0.0) < now) { p = q; taken = true; break; }
+        }
+        if (!taken) { break; }
+    }
+    return { centre: [p[0], p[1], p[2]], scale: p[3], skull: skull };
+}
+/** Point p of the head frame placed on the head (its own axes). */
+export function Placing.of(self: Placing, p: Vec<f64>): Vec<f64> {
+    return [self.centre[0] + self.scale * (p[0] - self.skull[0]), self.centre[1] + self.scale * (p[1] - self.skull[1]), self.centre[2] + self.scale * (p[2] - self.skull[2])];
+}
+
+/** Cards as a mesh (HairDeck's card mesher): a ring of 4 vertices a point about its place, across its width
+ * direction (the root's carried along by Bishop frames) and its thickness; caps at both ends. Each vertex's card and
+ * its place along it (0 at the root, 1 at the tip, by arc length). */
+export type Strands = { positions: Vec<f64>; triangles: Vec<i64>; card: Vec<i64>; along: Vec<f64>; };
+export function strandsOf(cards: Vec<Card>): Strands {
+    let out: Strands = { positions: [], triangles: [], card: [], along: [] };
+    for (const [j, c] of cards.entries()) {
+        const n = c.points.length / 5; if (n < 3) { continue; }
+        const p = (i: i64): Point3 => point3(c.points[5 * i], c.points[5 * i + 1], c.points[5 * i + 2]);
+        // Tangents: the 5-point stencil (-1/12, 2/3, 0, -2/3, 1/12), root-ward; under 5 points the chord.
+        let tangents: Vec<Point3> = [];
+        for (const i of range(0, n)) {
+            if (n < 5) { tangents.push(unitOf(sub(p(n - 1), p(0)))); continue; }
+            const lo = Math.minI64(Math.maxI64(i - 2, 0), n - 5); const w = [-1.0 / 12.0, 2.0 / 3.0, 0.0, -2.0 / 3.0, 1.0 / 12.0];
+            let t = point3(0.0, 0.0, 0.0); for (const k of range(0, 5)) { t = add(t, scale(p(lo + k), w[k])); }
+            tangents.push(unitOf(t));
+        }
+        // Width directions: the root's, carried along with the least turn between tangents (parallel transport).
+        let normals: Vec<Point3> = [perp(point3(c.normal[0], c.normal[1], c.normal[2]), tangents[0])];
+        for (const i of range(1, n)) { normals.push(perp(rotate(between(tangents[i - 1], tangents[i]), normals[i - 1]), tangents[i])); }
+        let along: Vec<f64> = [0.0];
+        for (const i of range(1, n)) { along.push(along[i - 1] + length(sub(p(i), p(i - 1)))); }
+        const first = out.positions.length / 3; const up = c.shape === 1 ? 3.0 : 2.0; const down = c.shape === 1 ? 6.0 : 2.0;
+        for (const i of range(0, n)) {
+            const q = p(i); const w = c.points[5 * i + 3]; const t = c.points[5 * i + 4]; const nn = normals[i];
+            const b = cross(nn, perp(tangents[i], nn));
+            for (const [k, f] of [[w / 2.0, 0.0], [0.0, t / up], [-w / 2.0, 0.0], [0.0, -t / down]].entries()) {
+                void(k);
+                const place = add(q, add(scale(nn, f[0]), scale(b, f[1]))); out.positions.push(place.x); out.positions.push(place.y); out.positions.push(place.z);
+                out.card.push(j); out.along.push(along[n - 1] > 0.0 ? along[i] / along[n - 1] : f64(i) / f64(n - 1));
+            }
+        }
+        const tri = (a: i64, b: i64, d: i64): void => { out.triangles.push(first + a); out.triangles.push(first + b); out.triangles.push(first + d); };
+        tri(0, 2, 1); tri(0, 3, 2);
+        for (const i of range(1, n)) {
+            const l = 4 * i;
+            for (const k of range(0, 4)) { tri(l + k, l - 4 + k, l + (k + 1) % 4); }
+            for (const k of [0, 3, 2, 1]) { tri(l - 4 + (k + 1) % 4, l + (k + 1) % 4, l - 4 + k); }
+        }
+        const tip = 4 * (n - 1);
+        tri(tip, tip + 1, tip + 2); tri(tip, tip + 2, tip + 3);
+    }
+    return out;
+}
+/** v less its part along unit t, made unit. */
+function perp(v: Point3, t: Point3): Point3 { return unitOf(sub(v, scale(t, dot(v, t)))); }

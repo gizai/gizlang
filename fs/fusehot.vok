@@ -1,0 +1,1047 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The FUSE adapter: hot files: local copies, seals and tiers.
+import {Stream, Dir, READ, WRITE, CREATE, TRUNCATE} from "vok/system";
+import {crc32c} from "vok/compress";
+import {native} from "vok/native";
+import {writeU32LE, writeU64LE, unsigned} from "vok/text";
+import * as Text from "vok/text";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Collections from "vok/collections";
+import * as Fs from "./fs.vok";
+import * as Store from "@vok/storage/store";
+import {
+    PAGE_BYTES,
+    FOPEN_PASSTHROUGH,
+    BACKING_OPEN,
+    BACKING_CLOSE,
+    OPEN_READ_WRITE,
+    HOT_MAX_BYTES,
+    HOT_KEEP_BYTES,
+    HOT_KEEP_FILES,
+    HOT_TRIM_SCAN,
+    HOT_COPY_READS,
+    HOT_READ_BYTES,
+    release,
+    Adapter,
+    Hot,
+    HotFiles,
+    Pooled,
+    HOT_POOL,
+    OPEN_EXCLUSIVE,
+    OPEN_CREATE,
+    pageSums,
+    appendPage,
+    Back,
+    QUEUED_SEAL_BYTES,
+    queueOp,
+    entry,
+    opened,
+    waitRecall,
+    Extent,
+    Dirty,
+    FLYING_BYTES,
+    EXTENT_BYTES,
+    Span,
+    settled,
+    errno,
+    SYS_IOCTL,
+    SYS_OPENAT,
+    SYS_UNLINKAT,
+    AT_CWD,
+    closeFd
+} from "./fuse.vok";
+
+/** Hot files in DIRECTORY/hot for a mount of a process that runs as root (passthrough); nothing otherwise. The files a
+ * mount left are dropped: what it did not seal, it did not sync either. */
+export function Adapter.passthrough(self: mut Adapter, directory: string): bool throws string {
+    if (sys.credentials().euid !== 0 || directory.byteLength === 0) { return false; }
+    const os = native();
+    let store: Dir | undefined = undefined;
+    store = sys.directory(directory);
+    const dir = store!;
+    let hot: HotFiles = {
+        store: dir,
+        path: `${directory}/`,
+        os,
+        device: -1,
+        live: Task.atomic(0),
+        files: Memory.create(new Collections.Map<i64, Hot>()),
+        reflink: false,
+        tiered: false,
+        alone: Task.atomic(1),
+        trims: Task.atomic(0),
+        pool: new Task.Queue<Pooled>(),
+        pooled: Task.atomic(0),
+        pooling: Task.atomic(0),
+        doomed: new Task.Queue<string>(),
+        wake: Task.cell<i64>(0)
+    };
+    // The hot files of the last run that are not tier files it did not sync: they go.
+    try { dir.removeTree("hot"); } catch {}
+    dir.makeDir("hot");
+    hot.tiered = self.alone() && dir.exists(Store.TIER_DIRECTORY);
+    // A store that clones lets a seal read only the ranges a write changed (HotFiles.changed).
+    try {
+        dir.writeFile("hot/probe", new Array(PAGE_BYTES).fill(1u));
+        hot.reflink = hot.clone("hot/probe", "hot/probe.base");
+    } catch { /* no probe written: reflink stays as it was */ }
+    try { dir.remove("hot/probe"); } catch {}
+    try { dir.remove("hot/probe.base"); } catch {}
+    if (!hot.reflink) { hot.startPool(); } self.hot = hot; return true;
+}
+/** Keeps HOT_POOL empty hot files open, and removes the doomed ones, on a thread of their own: an ext4 create or
+ * unlink costs one of the mount. A name is never used again (an inode and a handle, or a pool number). */
+function HotFiles.startPool(self: HotFiles): void {
+    const path = self.path;
+    const pool = self.pool;
+    const pooled = self.pooled;
+    const pooling = self.pooling;
+    const doomed = self.doomed;
+    const wake = self.wake;
+    pooling.store(1);
+    Task.thread((): i64 => {
+        const os = native();
+        let made: i64 = 0;
+        while (pooling.load() === 1) {
+            const seen = wake.version();
+            for (const name of doomed.take()) {
+                const memory = os.cString(path + name);
+                os.syscall(SYS_UNLINKAT, [AT_CWD, memory.address(), 0u]);
+            }
+            if (pooled.load() >= HOT_POOL) { wake.wait(seen, -1); continue; }
+            made += 1;
+            const name = `hot/p${made}`;
+            const memory = os.cString(path + name);
+            const fd = os.syscall(SYS_OPENAT, [AT_CWD, memory.address(), OPEN_READ_WRITE | OPEN_CREATE | OPEN_EXCLUSIVE, 384u]);
+            // A create that failed (EMFILE, ENOSPC) is tried again after a pause: nothing signals that it would pass now.
+            if (fd < 0) { if (!Task.sleep(20)) { return 0; } continue; }
+            if (!pool.push({ name, fd })) { closeFd(os, fd); return 0; }
+            pooled.fetchAdd(1);
+        }
+        return 0;
+    });
+}
+/** A pooled empty hot file, if one is ready. */
+function HotFiles.pooledFile(self: HotFiles): Option<Pooled> {
+    let ready = self.pool.take(); if (ready.length === 0) { return undefined; } const first = ready[0];
+    if (ready.length > 1) { self.pool.putBack(ready.slice(1, ready.length)); }
+    self.pooled.fetchAdd(-1);
+    self.wake.store(0);
+    return first;
+}
+/** Stops the pool and closes the files it kept; the hot directory goes with them (Adapter.hotClose). */
+function HotFiles.stopPool(self: HotFiles): void {
+    self.pooling.store(0);
+    self.wake.store(0);
+    for (const p of self.pool.shut()) { closeFd(self.os, p.fd); }
+    for (const name of self.doomed.shut()) { try { self.store.remove(name); } catch {} }
+}
+/** Removes the hot file NAME: on the pool's thread while it runs. */
+function HotFiles.drop(self: HotFiles, name: string): void {
+    if (self.pooling.load() === 1 && self.doomed.push(name)) { self.wake.store(0); return; }
+    try { self.store.remove(name); } catch {}
+}
+/** The backing id of the hot file NAME (FUSE_DEV_IOC_BACKING_OPEN), or <= 0. */
+function HotFiles.register(self: HotFiles, name: string, flags: u64): i64 {
+    return self.registerFd(self.fd(name, flags));
+}
+/** Gives the kernel FD as a passthrough backing file and closes it: the backing id, or -1. */
+function HotFiles.registerFd(self: HotFiles, fd: i64): i64 {
+    if (fd < 0) { return -1; }
+    let map = b"";
+    writeU32LE(map, unsigned(fd, 32));
+    writeU32LE(map, 0u);
+    writeU64LE(map, 0u);
+    const arg = self.os.blockOf(map);
+    const id = self.os.syscall(SYS_IOCTL, [unsigned(self.device, 64), BACKING_OPEN, arg.address()]);
+    closeFd(self.os, fd);
+    return id;
+}
+function HotFiles.unregister(self: HotFiles, id: i64): void {
+    let value = b"";
+    writeU32LE(value, unsigned(id, 32));
+    const arg = self.os.blockOf(value);
+    self.os.syscall(SYS_IOCTL, [unsigned(self.device, 64), BACKING_CLOSE, arg.address()]);
+}
+/** The reply to an open of INODE as FH: passthrough to its hot file when it has one (Adapter.hotOpen). */
+export function Adapter.openReply(self: mut Adapter, inode: i64, fh: i64, truncated: bool, write: bool): bytes {
+    const backing = self.hotOpen(inode, fh, truncated, write);
+    if (backing <= 0) { return opened(fh, false, !self.dropsPages(inode)); }
+    let out = b"";
+    writeU64LE(out, u64(fh));
+    writeU32LE(out, FOPEN_PASSTHROUGH);
+    writeU32LE(out, unsigned(backing, 32));
+    return out;
+}
+/** The backing id of the hot file of INODE with FH as one more open of it; 0 when the open keeps its requests. A closed
+ * hot file serves while the volume has the file it sealed; else a new copy is made from the volume (after the kept
+ * writes of this mount). TRUNCATED: the open emptied the file (O_TRUNC). */
+function Adapter.hotOpen(self: mut Adapter, inode: i64, fh: i64, truncated: bool, write: bool): i64 {
+    if (self.hot === undefined) { return 0; } const hot = self.hot!; if (hot.live.load() !== 1) { return 0; }
+    let file: Fs.Inode | undefined = undefined;
+    try { const found = self.known(inode); file = found; } catch { return 0; }
+    const current = file!;
+    // A file in its tier file is served from it whatever its size: the volume has no other copy of its bytes.
+    if (current.kind !== "file" || (current.size > HOT_MAX_BYTES && current.tier === 0)) { return 0; }
+    // A passthrough write does not reach the mount, which then could not drop set-user-ID or set-group-ID.
+    if (write && (current.mode & 3072) !== 0) { return 0; }
+    // A tier file (Fs.Op.tier) is written only by the mount that holds its bytes.
+    const tiered = hot.tiered; if (tiered && write && current.tier > 0 && !self.holdData(inode)) { return 0; }
+    const held = Memory.load(hot.files).get(inode);
+    if (held === undefined && !write && !truncated && current.size <= HOT_READ_BYTES && current.tier === 0) {
+        return 0;
+    }
+    if (held !== undefined) {
+        // A file this mount made under its delegation changes only here: its hot file is current. So is a tier file.
+        const h = held; const mine = Memory.load(self.back).made.has(inode);
+        if (
+            h.handles.length > 0
+                || mine
+                || h.tier > 0
+                || current.tier > 0
+                || (h.modified === current.modified && h.size === current.size)
+        ) {
+            if (truncated) {
+                let stream: Option<Stream> = hot.store.open(h.name, WRITE).maybe();
+                if (stream === undefined) { return 0; }
+                let ok = true;
+                try { stream.truncate(0); } catch { ok = false; }
+                if (!stream.dispose() || !ok) { return 0; }
+            }
+            const joined = Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): i64 => {
+                const now = files.get(inode);
+                if (now === undefined) { return 0; }
+                let entry = now;
+                entry.handles.push(fh);
+                if (write) { entry.writable = true; }
+                if (truncated && entry.tier === 0) {
+                    entry.size = 0;
+                    entry.sums = [];
+                    entry.modified = current.modified;
+                }
+                files.set(inode, entry);
+                return entry.backing;
+            });
+            if (joined > 0) { return joined; }
+        } else { self.hotEvict(inode); if (tiered && Memory.load(hot.files).has(inode)) { return 0; } }
+    }
+    if (tiered && current.tier > 0) {
+        // Its bytes are in its tier file: no copy. Its length is its size (Adapter.hotFsync).
+        const path = tierPath(inode);
+        if (truncated) {
+            let stream: Option<Stream> = hot.store.open(path, WRITE).maybe();
+            if (stream === undefined) { return 0; }
+            let ok = true;
+            try { stream.truncate(0); } catch { ok = false; }
+            if (!stream.dispose() || !ok) { return 0; }
+        }
+        let length: i64 = 0;
+        let changed: i64 = 0;
+        try { const info = hot.store.info(path); length = info.size; changed = info.modified; } catch { return 0; }
+        const opened = hot.register(path, OPEN_READ_WRITE);
+        if (opened <= 0) { return 0; }
+        const version = current.tier;
+        const at = length;
+        const time = changed;
+        const taken = Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): i64 => {
+            const now = files.get(inode);
+            if (now !== undefined) {
+                let entry = now;
+                entry.handles.push(fh);
+                if (write) { entry.writable = true; }
+                files.set(inode, entry);
+                return entry.backing;
+            }
+            files.set(
+                inode,
+                {
+                    inode,
+                    name: path,
+                    backing: opened,
+                    handles: [fh],
+                    writable: write,
+                    size: at,
+                    sums: [],
+                    modified: time,
+                    tier: version
+                }
+            );
+            return opened;
+        });
+        if (taken !== opened) { hot.unregister(opened); } return taken;
+    }
+    // An empty file that this mount made (a create) has nothing to copy: its open waits for no commit.
+    const empty = current.size === 0 && Memory.load(self.back).made.has(inode);
+    try { self.flush(-1, inode); } catch { return 0; }
+    if (self.pending(inode) && !empty) { self.drain(Memory.load(self.back).queued); }
+    let name = `hot/${inode}-${fh}`;
+    let chunks: Vec<u64> = [];
+    let size: i64 = 0;
+    if (hot.reflink) { try { hot.store.remove(`${name}.base`); } catch {} }
+    // An empty file needs no copy: the open that registers its hot file makes it (3 system calls, not 11), or takes
+    // one from the pool (none).
+    let flags = OPEN_READ_WRITE;
+    let pooled: Pooled | undefined = undefined;
+    if (current.size === 0 && !hot.reflink) {
+        flags = OPEN_READ_WRITE | OPEN_CREATE;
+        pooled = hot.pooledFile();
+        if (pooled !== undefined) { name = pooled.name; }
+    }
+    if (flags === OPEN_READ_WRITE) {
+        let opened: Option<Stream> = undefined;
+        try { opened = hot.store.open(name, READ | WRITE | CREATE | TRUNCATE); } catch { return 0; }
+        const stream = opened!;
+        let failed = false; let ended = false;
+        while (size < current.size && !failed && !ended) {
+            let reads: Vec<Task.Promise<bytes, string>> = []; let at = size;
+            while (reads.length<HOT_COPY_READS && at < current.size) {
+                let count = current.size - at;
+                if (count > EXTENT_BYTES) { count = EXTENT_BYTES; }
+                const from = at;
+                const length = count;
+                const ranges = self.ranges;
+                const target = stream;
+                reads.push((async (): bytes throws string => {
+                    const reply = ranges.readInode(inode, from, length);
+                    target.writeAt(from, reply.data);
+                    return reply.data;
+                })());
+                at += count;
+            }
+            for (const r of reads) {
+                try {
+                    const data = r.value(fault => fault.message);
+                    if (!failed && !ended) {
+                        pageSums(chunks, data);
+                        size += data.length;
+                        if (data.length<EXTENT_BYTES) { ended = true; }
+                    }
+                } catch { failed = true; }
+            }
+        }
+        stream.dispose(); if (failed) { try { hot.store.remove(name); } catch {} return 0; }
+    }
+    hot.baseline(name);
+    let backing: i64 = 0;
+    if (pooled !== undefined) { backing = hot.registerFd(pooled.fd); } else { backing = hot.register(name, flags); }
+    if (backing <= 0) {
+        try { hot.store.remove(name); } catch {}
+        try { hot.store.remove(`${name}.base`); } catch {}
+        return 0;
+    }
+    const copied = size;
+    const sums = chunks;
+    const hotName = name;
+    const made = backing;
+    const kept = Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): i64 => {
+        const now = files.get(inode);
+        if (now !== undefined) {
+            let entry = now;
+            entry.handles.push(fh);
+            if (write) { entry.writable = true; }
+            files.set(inode, entry);
+            return entry.backing;
+        }
+        files.set(
+            inode,
+            {
+                inode,
+                name: hotName,
+                backing: made,
+                handles: [fh],
+                writable: write,
+                size: copied,
+                sums,
+                modified: current.modified,
+                tier: 0
+            }
+        );
+        return made;
+    });
+    // Another open made a copy meanwhile: this one goes.
+    if (kept !== backing) { hot.unregister(backing); try { hot.store.remove(name); } catch {} } return kept;
+}
+/** True when FH is an open of the hot file of INODE that may have written it. */
+export function Adapter.hotWrites(self: Adapter, inode: i64, fh: i64): bool {
+    if (self.hot === undefined) { return false; }
+    const held = Memory.load(self.hot!.files).get(inode);
+    if (held === undefined || !held.writable) { return false; }
+    for (const h of held.handles) { if (h === fh) { return true; } } return false;
+}
+/** Writes the hot file of INODE to the volume: the pages whose CRC-32C changed since the last seal, in runs of up to
+ * EXTENT_BYTES (a new page of zeros past the end the volume had stays a hole), FLYING_BYTES at a time, then its size.
+ * It reads only the ranges that may have changed (HotFiles.changed). 0 or an errno.
+ * A file that this mount made under its delegation goes in the queue (Back), and the close answers at once: with at
+ * most QUEUED_SEAL_BYTES changed, its stored writes, which one batch commits with its create; a larger one, the seal
+ * itself (Adapter.deferSeal), which the queue runs when its turn comes. */
+function Adapter.seal(self: Adapter, inode: i64): i64 { return self.sealFile(inode, false); }
+/** The seal of INODE (Adapter.seal); QUEUED when the queue runs it (Back.sealing): it waits for no queue then. */
+export function Adapter.sealFile(self: Adapter, inode: i64, queued: bool): i64 {
+    if (self.hot === undefined) { return 0; }
+    const hot = self.hot!;
+    const held = Memory.load(hot.files).get(inode);
+    if (held === undefined) { return 0; }
+    const h = held;
+    // A file that was empty at its last seal and is empty now has nothing to seal: one stat answers (a create and close).
+    if (h.size === 0 && h.sums.length === 0) {
+        let infoSize: i64 = -1;
+        try { infoSize = hot.store.info(h.name).size; } catch {}
+        if (infoSize === 0) { return 0; }
+    }
+    const mine = !queued && Memory.load(self.back).made.has(inode);
+    if (!queued && !mine && self.pending(inode)) { self.drain(Memory.load(self.back).queued); }
+    // A close of a large file this mount made waits for no copy: other mounts reach it only by the names this mount
+    // holds, and a recall sends the queue, this seal in it, before it gives them back.
+    if (mine) {
+        let sealSize: i64 = -1;
+        try { sealSize = hot.store.info(h.name).size; } catch {}
+        if (sealSize > QUEUED_SEAL_BYTES && self.deferSeal(inode, sealSize)) { return 0; }
+    }
+    let chunks = h.sums;
+    let batch: Vec<Extent> = [];
+    let bytes: i64 = 0;
+    let error: i64 = 0;
+    let size: i64 = 0;
+    let wrote = false;
+    let stream: Stream; try { stream = hot.store.open(h.name, READ); } catch { return Fs.EIO; }
+    try { size = stream.info().size; } catch { stream.dispose(); return Fs.EIO; }
+    let ranges: Vec<Span> = [{ start: 0, end: size }];
+    ranges = hot.changed(h.name, size) ?? ranges;
+    const pages = (size + PAGE_BYTES - 1) / PAGE_BYTES;
+    if (chunks.length > pages) { chunks = chunks.slice(0, pages); }
+    const zero: bytes = new Array(PAGE_BYTES).fill(0u);
+    for (const r of ranges) {
+        let at = r.start;
+        while (at < r.end && error === 0) {
+            let count = r.end - at; if (count > EXTENT_BYTES) { count = EXTENT_BYTES; }
+            try {
+                let data = b"";
+                while (data.length < count) {
+                    const chunk = stream.readAt(at + data.length, count - data.length);
+                    if (chunk.length === 0) { break; }
+                    data += chunk;
+                }
+                if (data.length === 0) { at = r.end; continue; }
+                let p: i64 = 0; let run: i64 = -1;
+                while (p < data.length) {
+                    let end = p + PAGE_BYTES;
+                    if (end > data.length) { end = data.length; }
+                    const page = data.slice(p, end);
+                    const index = (at + p) / PAGE_BYTES;
+                    const crc = crc32c(page);
+                    const same = index < chunks.length && chunks[index] === crc;
+                    while (chunks.length <= index) { chunks.push(0u); }
+                    chunks[index] = crc;
+                    if (!same && (at + p < h.size || page !== zero.slice(0, page.length))) {
+                        if (run < 0) { run = p; }
+                    }
+                    else if (run >= 0) {
+                        appendPage(batch, at + run, data.slice(run, p));
+                        bytes += p - run;
+                        run = -1;
+                    }
+                    p = end;
+                }
+                if (run >= 0) {
+                    appendPage(batch, at + run, data.slice(run, data.length));
+                    bytes += data.length - run;
+                }
+                if (bytes >= FLYING_BYTES) {
+                    if (!queued && self.pending(inode)) { self.drain(Memory.load(self.back).queued); }
+                    error = self.writeExtents(-inode, batch);
+                    wrote = true;
+                    const none: Vec<Extent> = [];
+                    batch = none;
+                    bytes = 0;
+                }
+                if (data.length < count) { at = r.end; } else { at += data.length; }
+            } catch { error = Fs.EIO; }
+        }
+    }
+    stream.dispose();
+    // A stored write that ends past the size makes it its end (Fs writeSpans): a size change that only does that sends
+    // nothing more.
+    let end: i64 = 0; for (const e of batch) { if (e.offset + e.data.length > end) { end = e.offset + e.data.length; } }
+    if (
+        error === 0
+            && mine
+            && !wrote
+            && bytes <= QUEUED_SEAL_BYTES
+            && self.queueSeal(inode, batch, size, size !== h.size && !(size > h.size && end === size))
+    ) {
+        const sealedSize = size;
+        const sums = chunks;
+        Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+            const now = files.get(inode);
+            if (now === undefined || now.backing !== h.backing) { return false; }
+            let entry = now;
+            entry.size = sealedSize;
+            entry.sums = sums;
+            files.set(inode, entry);
+            return true;
+        });
+        hot.baseline(h.name); return 0;
+    }
+    if (!queued && self.pending(inode)) { self.drain(Memory.load(self.back).queued); }
+    if (error === 0 && batch.length > 0) { error = self.writeExtents(-inode, batch); }
+    if (error === 0 && size !== h.size) {
+        let changes = Fs.attributes();
+        changes.size = size;
+        try {
+            const done = self.ranges.change({ kind: "setattr", inode, handle: 0, changes });
+            if (done.error !== 0) { error = done.error; }
+        } catch (message) {
+            error = errno(message);
+        }
+        self.forget();
+    }
+    if (error !== 0) { return error; }
+    let modified = h.modified;
+    try { modified = self.inode(inode).modified; } catch {}
+    const sealedSize = size;
+    const sums = chunks;
+    const seen = modified;
+    Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+        const now = files.get(inode);
+        if (now === undefined || now.backing !== h.backing) { return false; }
+        let entry = now;
+        entry.size = sealedSize;
+        entry.sums = sums;
+        entry.modified = seen;
+        files.set(inode, entry);
+        return true;
+    });
+    hot.baseline(h.name); return 0;
+}
+/** The name in the store of the tier file of INODE (Store.tierName), which is its hot file on a mount whose hot files
+ * are the homes of their bytes (HotFiles.tiered). */
+function tierPath(inode: i64): string { return `${Store.TIER_DIRECTORY}/${Store.tierName(inode)}`; }
+/** True when INODE has a tier file that this mount keeps (Hot.tier): it is the current copy of its bytes. */
+export function Adapter.tierKept(self: Adapter, inode: i64): bool {
+    if (self.hot === undefined) { return false; }
+    const found = Memory.load(self.hot!.files).get(inode);
+    return (found !== undefined) && found.tier > 0;
+}
+/** True when the hot file of INODE is the home of its bytes (Hot.tier), or becomes it at its next flush: a file of
+ * more than QUEUED_SEAL_BYTES. A smaller one goes to the volume as stored writes, which the log carries. */
+function Adapter.tierHome(self: Adapter, inode: i64): bool {
+    if (self.hot === undefined || !self.hot!.tiered) { return false; }
+    const hot = self.hot!;
+    const found = Memory.load(hot.files).get(inode);
+    if (found === undefined) { return false; }
+    if (found.tier > 0) { return true; }
+    if (hot.alone.load() !== 1) { return false; }
+    try { return hot.store.info(found.name).size > QUEUED_SEAL_BYTES; } catch { return false; }
+}
+/** Takes the bytes of file INODE for this mount (Fs.Op.delegate): its hot file is then their home, and another session
+ * that changes them asks for them back (Adapter.giveData). A file this mount made under its delegation takes them in the
+ * queue. False when another mount keeps them past SESSION_LEASE_MS. */
+function Adapter.holdData(self: mut Adapter, inode: i64): bool {
+    if (Memory.load(self.back).data.has(inode)) { return true; }
+    const queued = Memory.update(self.back, (b: mut Back): bool => {
+        if (!b.made.has(inode)) { return false; }
+        if (!b.data.has(inode)) {
+            b.data.set(inode, true);
+            queueOp(b, { kind: "delegate", inode, release: false }, inode);
+        }
+        return true;
+    });
+    if (queued) { self.kickFlush(); return true; }
+    let waited: i64 = 0;
+    while (true) {
+        try {
+            self.change({ kind: "delegate", inode, release: false });
+            Memory.update(self.back, (b: mut Back): bool => { b.data.set(inode, true); return true; });
+            return true;
+        } catch (code) { if (code !== Fs.EAGAIN || !waitRecall(waited)) { return false; } }
+    }
+}
+/** Puts the tier of INODE in the queue (Fs.Op.tier): from it on, its hot file is the home of its bytes, with the size
+ * and time that the file has now. Nothing when the file did not change since the last one. The flusher syncs the store
+ * before it sends a batch with a tier (Adapter.drain): the bytes are durable before the entry that names them. */
+function Adapter.tierFlush(self: mut Adapter, inode: i64): i64 {
+    if (self.hot === undefined) { return 0; }
+    const hot = self.hot!;
+    const found = Memory.load(hot.files).get(inode);
+    if (found === undefined) { return 0; }
+    const h = found;
+    let size: i64 = 0;
+    let changed: i64 = 0;
+    try { const info = hot.store.info(h.name); size = info.size; changed = info.modified; } catch { return Fs.EIO; }
+    if (h.tier > 0 && size === h.size && changed === h.modified) { return 0; }
+    if (!self.holdData(inode)) { return Fs.EAGAIN; }
+    // A hot file becomes a tier file by its name (the open stays): the sync before the batch takes the name too.
+    if (h.name !== tierPath(inode)) {
+        const path = tierPath(inode);
+        try { hot.store.rename(h.name, path); } catch { return Fs.EIO; }
+        Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+            const current = files.get(inode);
+            if (current === undefined || current.backing !== h.backing) { return false; }
+            let entry = current;
+            entry.name = path;
+            files.set(inode, entry);
+            return true;
+        });
+    }
+    const version = h.tier + 1; const now = sys.time() * 1000000; const length = size; const time = changed;
+    Memory.update(self.back, (b: mut Back): bool => {
+        queueOp(b, { kind: "tier", inode, version, size: length }, inode);
+        const made = b.made.get(inode);
+        if (made !== undefined) {
+            let shown = made;
+            shown.size = length;
+            shown.modified = now;
+            shown.changed = now;
+            b.made.set(inode, shown);
+        }
+        return true;
+    });
+    Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+        const current = files.get(inode);
+        if (current === undefined || current.backing !== h.backing) { return false; }
+        let entry = current;
+        entry.tier = version;
+        entry.size = length;
+        entry.modified = time;
+        // A shorter tier trims the extents (Fs.Op.tier): the sums of the pages it cut no longer name their bytes.
+        if (length < h.size) {
+            const kept = length / PAGE_BYTES;
+            if (entry.sums.length > kept) { entry.sums = entry.sums.slice(0, kept); }
+        }
+        files.set(inode, entry); return true;
+    });
+    self.kickFlush(); return 0;
+}
+/** Writes the bytes of INODE from its tier file to the volume's extents, ends its tier (Fs.Op.tier, size -1), and gives
+ * its bytes back (a recall, the end of the mount); the hot file stays as a copy. False when one of them fails: the
+ * tier file then stays the home of the bytes. */
+function Adapter.untier(self: Adapter, inode: i64): bool {
+    if (self.hot === undefined) { return false; } const hot = self.hot!;
+    self.drain(Memory.load(self.back).queued);
+    const found = Memory.load(hot.files).get(inode);
+    if (found !== undefined && found.tier > 0) {
+        // The size goes, and only the pages that differ from the last seal (Hot.sums): the extents keep that seal's
+        // bytes below the tier's size, so a large file that changed a little moves a little.
+        const version = found.tier;
+        Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+            const now = files.get(inode);
+            if (now === undefined) { return false; }
+            let entry = now;
+            entry.size = -1;
+            files.set(inode, entry);
+            return true;
+        });
+        const sealed = self.sealFile(inode, true);
+        if (sealed !== 0) {
+            console.log(`storage mount: untier of inode ${inode} failed: ${sealed}`);
+            return false;
+        }
+        try {
+            const done = self.ranges.change({ kind: "tier", inode, version, size: -1 }); if (done.error !== 0) {
+                console.log(`storage mount: untier of inode ${inode} failed: ${done.error}`);
+                return false;
+            }
+        } catch (message) {
+            console.log(`storage mount: untier of inode ${inode} failed: ${message}`);
+            return false;
+        }
+        self.forget();
+        Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+            const now = files.get(inode);
+            if (now === undefined) { return false; }
+            let entry = now;
+            entry.tier = 0;
+            files.set(inode, entry);
+            return true;
+        });
+    }
+    if (Memory.load(self.back).data.has(inode)) {
+        try { self.ranges.change({ kind: "delegate", inode, release: true }); } catch {}
+        self.forget();
+        Memory.update(self.back, (b: mut Back): bool => {
+            b.data.delete(inode);
+            b.recalled.delete(inode);
+            return true;
+        });
+    }
+    return true;
+}
+/** After the volume refused a tier (a second node): no new tier, and each hot file whose tier the volume does not have
+ * goes to the extents, and its tier ends. Its hot file stays. False when one of them fails. Runs in the queue's turn
+ * (Adapter.drain): its seals wait for no queue. */
+export function Adapter.tierRefused(self: Adapter): bool {
+    const hot = self.hot!; hot.alone.store(0); let done = true;
+    for (const inode of Memory.load(hot.files).keys()) {
+        const found = Memory.load(hot.files).get(inode);
+        if (found === undefined || found.tier === 0) { continue; }
+        let committed: i64 = 0;
+        try { const file = self.inode(inode); committed = file.tier; } catch { continue; }
+        if (committed === found.tier) { continue; }
+        Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+            const now = files.get(inode);
+            if (now === undefined) { return false; }
+            let entry = now;
+            entry.tier = 0;
+            entry.size = -1;
+            entry.sums = [];
+            files.set(inode, entry);
+            return true;
+        });
+        if (self.sealFile(inode, true) !== 0) { done = false; continue; }
+        if (committed > 0) {
+            try {
+                const ended = self.ranges.change({ kind: "tier", inode, version: committed, size: -1 });
+                if (ended.error !== 0) { done = false; }
+            } catch {
+                done = false;
+            }
+        }
+    }
+    if (!done) { console.log("storage mount: a refused tier did not reach the extents"); } return done;
+}
+/** A recall of the bytes of INODE: they go back once no open of this mount can write them (a passthrough write reaches
+ * the hot file with no request here). */
+export function Adapter.giveData(self: Adapter, inode: i64): void {
+    if (self.hot !== undefined) {
+        const found = Memory.load(self.hot!.files).get(inode);
+        if (found !== undefined && found.writable && found.handles.length > 0) {
+            Memory.update(self.back, (b: mut Back): bool => { b.recalled.set(inode, true); return true; });
+            return;
+        }
+    }
+    self.untier(inode);
+}
+/** The tier files that a run of this mount left when it stopped with no end: each whose file is still in it goes to
+ * the extents (Adapter.untier) once its bytes are this mount's (the delegation of the old session ends with its lease),
+ * and then goes; so does each other one. It runs while the mount serves: until then the node reads the file from its
+ * tier file, and a change of it waits. A file whose untier fails, or that an open took first, keeps its tier file. */
+export function Adapter.recoverTier(self: mut Adapter): void {
+    if (self.hot === undefined || !self.hot!.tiered) { return; } const hot = self.hot!;
+    let names: Vec<string>;
+    try { names = hot.store.list(Store.TIER_DIRECTORY); } catch { return; }
+    for (const name of names) {
+        let inode: i64 = 0;
+        const matched2 = Text.parseI64(name).option();
+        if (matched2 !== undefined) { const v = matched2; inode = v; } else { continue; }
+        const path = tierPath(inode);
+        let version: i64 = 0;
+        let confirmedGone = false;
+        try {
+            version = self.inode(inode).tier;
+            if (version === 0) { confirmedGone = true; }
+        } catch (err) {
+            // Only remove tier/<inode> when metadata explicitly confirms ENOENT, never on transient RPC errors.
+            if (err === Fs.ENOENT) { confirmedGone = true; }
+            else { continue; }
+        }
+        if (confirmedGone) {
+            if (!Memory.load(hot.files).has(inode)) { try { hot.store.remove(path); } catch {} }
+            continue;
+        }
+        // The lease of the old session is SESSION_LEASE_MS: a second wait passes its end.
+        if (!self.holdData(inode) && !self.holdData(inode)) {
+            console.log(
+                `storage mount: the tier file of inode ${inode} stays: another session holds its bytes`
+            );
+            continue;
+        }
+        const id = inode;
+        const tier = version;
+        if (!Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+            if (files.has(id)) { return false; }
+            files.set(
+                id,
+                {
+                    inode: id,
+                    name: path,
+                    backing: 0,
+                    handles: [],
+                    writable: false,
+                    size: -1,
+                    sums: [],
+                    modified: 0,
+                    tier
+                }
+            );
+            return true;
+        })) {
+            continue;
+        }
+        const done = self.untier(inode);
+        Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+            files.delete(id);
+            return true;
+        });
+        if (done) { try { hot.store.remove(path); } catch {} }
+    }
+}
+/** The sync of the hot file of INODE at an fsync of an open that wrote it: of the tier file that is the home of its
+ * bytes (its length is its size, as on a local file system: no commit), else its seal unless the volume has its bytes. */
+export function Adapter.hotFsync(self: mut Adapter, inode: i64): i64 {
+    if (self.tierHome(inode)) {
+        const h = Memory.load(self.hot!.files).get(inode)!;
+        if (h.tier === 0) { return self.tierFlush(inode); }
+        // A sync needs write authority: on a stream opened to read it is refused.
+        let stream: Stream;
+        try { stream = self.hot!.store.open(h.name, WRITE); } catch { return Fs.EIO; }
+        let synced = false;
+        try { stream.sync(); synced = true; } catch { /* not synced: synced stays false */ }
+        stream.dispose();
+        if (!synced) { return Fs.EIO; }
+        return 0;
+    }
+    if (self.hotClean(inode)) { return 0; } return self.seal(inode);
+}
+/** The flush of the writes of an open of INODE at a close: its tier when its hot file is the home of its bytes, else
+ * its seal. */
+export function Adapter.closeWrites(self: mut Adapter, inode: i64): i64 {
+    if (self.tierHome(inode)) { return self.tierFlush(inode); }
+    return self.seal(inode);
+}
+/** True when the hot file of INODE has the bytes of its last seal (Hot.sums), which the volume has: an fsync then has
+ * nothing to make durable (an untar that fsyncs each file it wrote before: one file system sync each). Only a file of
+ * at most QUEUED_SEAL_BYTES is read for it. */
+function Adapter.hotClean(self: Adapter, inode: i64): bool {
+    if (self.hot === undefined) { return false; }
+    const hot = self.hot!;
+    const found = Memory.load(hot.files).get(inode);
+    if (found === undefined) { return false; }
+    const h = found;
+    if (h.tier > 0 || h.size > QUEUED_SEAL_BYTES) { return false; }
+    // A file of another size is not the same: it needs no read (a file that grows by small writes and fsyncs).
+    let infoSize: i64 = -1;
+    try { infoSize = hot.store.info(h.name).size; } catch {}
+    if (infoSize !== h.size) { return false; }
+    try {
+        const data = hot.store.readFile(h.name); if (data.length !== h.size) { return false; }
+        let sums: Vec<u64> = [];
+        pageSums(sums, data);
+        if (sums.length !== h.sums.length) { return false; }
+        for (const i of range(0, sums.length)) { if (sums[i] !== h.sums[i]) { return false; } }
+        return true;
+    } catch {
+        return false;
+    }
+}
+/** True when the volume has one node (Client.topology). */
+export function Adapter.alone(self: Adapter): bool {
+    try { return self.home().topology().length === 1; } catch { return false; }
+}
+/** Puts the seal of INODE that this mount made in the queue: a stored write for each of EXTENTS, then its SIZE when
+ * RESIZED. False when the inode is no longer this mount's to answer, or an extent does not fit one stored write. */
+function Adapter.queueSeal(self: Adapter, inode: i64, extents: Vec<Extent>, size: i64, resized: bool): bool {
+    const limit = self.storedLimit(inode); for (const e of extents) { if (e.data.length > limit) { return false; } }
+    const now = sys.time() * 1000000;
+    const queued = Memory.update(self.back, (b: mut Back): bool => {
+        const found = b.made.get(inode); if (found === undefined) { return false; }
+        for (const e of extents) { queueOp(b, Fs.storeOp(-inode, e.offset, e.data), inode); }
+        if (resized) {
+            let changes = Fs.attributes();
+            changes.size = size;
+            queueOp(b, { kind: "setattr", inode, handle: 0, changes }, inode);
+        }
+        let shown = found;
+        shown.size = size;
+        if (extents.length > 0 || resized) { shown.modified = now; shown.changed = now; }
+        b.made.set(inode, shown);
+        return true;
+    });
+    if (queued) { self.kickFlush(); } return queued;
+}
+/** Puts the kept bytes of HANDLE of INODE in the queue after the make of INODE that waits there (queueSeal), when
+ * none of them is in flight and each fits one stored write: the volume takes the file and its bytes in one commit, and
+ * another mount sees them together, as it sees the file only once the make commits. Else Adapter.flush writes them. */
+export function Adapter.queueKept(self: Adapter, handle: i64, inode: i64): void {
+    if (!self.keeps(handle) || !self.pending(inode)) { return; }
+    const made = Memory.load(self.back).made.get(inode);
+    if (made === undefined) { return; }
+    const limit = self.storedLimit(inode);
+    const taken = Memory.update(self.kept, (files: mut Vec<Dirty>): Vec<Extent> => {
+        for (const i of range(0, files.length)) {
+            if (files[i].handle !== handle) { continue; }
+            if (files[i].flying.length > 0) { return []; }
+            for (const e of files[i].extents) { if (e.data.length > limit) { return []; } }
+            const pieces = settled(files[i].extents); files[i].extents = []; files[i].bytes = 0; return pieces;
+        }
+        return [];
+    });
+    if (taken.length === 0) { return; }
+    let size = made.size;
+    for (const p of taken) { if (p.offset + p.data.length > size) { size = p.offset + p.data.length; } }
+    self.queueSeal(inode, taken, size, false);
+}
+/** Puts the seal of INODE, which this mount made, in the queue (Back.sealing), with its SIZE shown at once. One seal
+ * that did not start yet is enough: it reads the hot file when it runs. False when the inode is no longer this
+ * mount's to answer. */
+function Adapter.deferSeal(self: Adapter, inode: i64, size: i64): bool {
+    const now = sys.time() * 1000000;
+    const queued = Memory.update(self.back, (b: mut Back): bool => {
+        const found = b.made.get(inode); if (found === undefined) { return false; }
+        let waiting = false;
+        for (const s of b.sealing.keys()) { if (s > b.sent && b.sealing.get(s)! === inode) { waiting = true; } }
+        if (!waiting) { queueOp(b, { kind: "reserve", count: 0 }, inode); b.sealing.set(b.queued, inode); }
+        let shown = found;
+        shown.size = size;
+        shown.modified = now;
+        shown.changed = now;
+        b.made.set(inode, shown);
+        return true;
+    });
+    if (queued) { self.kickFlush(); } return queued;
+}
+/** INODE has a seal in the queue (Back.sealing): its hot file is the only copy of its bytes. */
+export function Adapter.sealQueued(self: Adapter, inode: i64): bool {
+    const b = Memory.load(self.back);
+    if (b.sealing.size() === 0) { return false; }
+    for (const i of b.sealing.values()) { if (i === inode) { return true; } }
+    return false;
+}
+/** The end of the open FH of INODE: the last open of a hot file seals it, and it stays for the next open while it is
+ * small (HOT_KEEP_BYTES), the mount keeps few (HOT_KEEP_FILES), and the file still exists. */
+export function Adapter.hotRelease(self: mut Adapter, inode: i64, fh: i64): void {
+    if (self.hot === undefined) { return; } const hot = self.hot!; const writes = self.hotWrites(inode, fh);
+    const left = Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): i64 => {
+        const now = files.get(inode);
+        if (now === undefined) { return -1; }
+        let entry = now;
+        let kept: Vec<i64> = [];
+        let found = false;
+        for (const h of entry.handles) { if (h === fh) { found = true; } else { kept.push(h); } }
+        if (!found) { return -1; }
+        entry.handles = kept;
+        files.set(inode, entry);
+        return kept.length;
+    });
+    if (left !== 0) { return; }
+    let sealed: i64 = 0;
+    if (writes) {
+        sealed = self.closeWrites(inode);
+        if (sealed !== 0) { console.log(`storage mount: flush of inode ${inode} failed: ${sealed}`); }
+    }
+    const entry = Memory.load(hot.files).get(inode); if (entry === undefined) { return; }
+    // A recall that came while this open could write goes now (Adapter.giveData).
+    if (Memory.load(self.back).recalled.has(inode)) { self.giveData(inode); }
+    let isKnown = false;
+    try { self.known(inode); isKnown = true; } catch { /* not known: isKnown stays false */ }
+    if (sealed !== 0 || !isKnown) { self.hotEvict(inode); return; }
+    // The file just closed is the newest: it goes to the end of the map, and the oldest idle files go while the cache
+    // is over its bounds. Dropping the closed file instead made each open of a file read again copy all of it once
+    // the cache held HOT_KEEP_FILES files (a 64 MiB file: 65 ms per open).
+    Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+        const now = files.get(inode);
+        if (now !== undefined) { files.delete(inode); files.set(inode, now); }
+        return true;
+    });
+    self.hotTrim();
+}
+/** Drops the oldest idle hot files once the cache holds more than HOT_KEEP_BYTES or HOT_KEEP_FILES, down to 7/8 of
+ * both, so that a scan of the cache comes once for many closes. The bytes are summed only at every HOT_TRIM_SCAN-th
+ * close: a scan at each close was 5% of a create (3,000 creates, 10b002eb). */
+function Adapter.hotTrim(self: Adapter): void {
+    if (self.hot === undefined) { return; } const hot = self.hot!;
+    const scan = hot.trims.fetchAdd(1) % HOT_TRIM_SCAN === 0;
+    for (const inode of overKept(hot, scan)) { self.hotEvict(inode); }
+}
+/** The oldest idle hot files to drop when the cache is over its bounds (bytes only when SCAN), else none. Its load ends
+ * before the evictions write. */
+function overKept(hot: HotFiles, scan: bool): Vec<i64> {
+    const files = Memory.load(hot.files);
+    let oldest: Vec<i64> = [];
+    if (files.size() <= HOT_KEEP_FILES && !scan) { return oldest; }
+    let bytes: i64 = 0;
+    for (const kept of files.values()) { bytes += kept.size; }
+    if (bytes <= HOT_KEEP_BYTES && files.size() <= HOT_KEEP_FILES) { return oldest; }
+    let count = files.size(); for (const kept of files.values()) {
+        if (count <= HOT_KEEP_FILES / 8 * 7 && bytes <= HOT_KEEP_BYTES / 8 * 7) { break; }
+        if (kept.handles.length === 0 && kept.tier === 0) { oldest.push(kept.inode); count -= 1; bytes -= kept.size; }
+    }
+    return oldest;
+}
+/** Drops the hot file of INODE when no open holds it. A tier file (Hot.tier) goes only with its file. */
+export function Adapter.hotEvict(self: Adapter, inode: i64): void {
+    if (self.hot === undefined) { return; } const hot = self.hot!;
+    if (self.sealQueued(inode)) { return; }
+    const found = Memory.load(hot.files).get(inode);
+    if (found !== undefined && found.tier > 0) {
+        if (self.pending(inode)) { self.drain(Memory.load(self.back).queued); }
+        let present = false;
+        try { self.inode(inode); present = true; } catch { /* no such inode: present stays false */ }
+        if (present) { return; }
+        Memory.update(self.back, (b: mut Back): bool => {
+            b.data.delete(inode);
+            b.recalled.delete(inode);
+            return true;
+        });
+    }
+    const gone = Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): Option<Hot> => {
+        const now = files.get(inode);
+        if (now === undefined || now.handles.length > 0) { return undefined; }
+        files.delete(inode);
+        return now;
+    });
+    if (gone !== undefined) {
+        hot.unregister(gone.backing);
+        hot.drop(gone.name);
+        if (hot.reflink) { try { hot.store.remove(`${gone.name}.base`); } catch {} }
+    }
+}
+/** A size change of INODE (SETATTR) changes its hot file too: the kernel sends it here, not to the backing file. A hot
+ * file that does not take the size fails the request (EIO): the kernel reads the hot file, so its bytes past a smaller
+ * size would be read as the file's, and the record below would name a size the hot file does not have. */
+export function Adapter.hotTruncate(self: Adapter, inode: i64, size: i64): void throws i64 {
+    if (self.hot === undefined) { return; }
+    const hot = self.hot!;
+    const held = Memory.load(hot.files).get(inode);
+    if (held === undefined) { return; }
+    try { using stream = hot.store.open(held.name, WRITE); stream.truncate(size); }
+    catch (why) {
+        console.log(`storage mount: EIO: the hot file ${held.name} did not take size ${size}: ${why.action} ${why.code}`);
+        throw Fs.EIO;
+    }
+    Memory.update(hot.files, (files: mut Collections.Map<i64, Hot>): bool => {
+        const now = files.get(inode);
+        if (now === undefined) { return false; }
+        let entry = now;
+        entry.size = size;
+        const whole = size / PAGE_BYTES;
+        if (entry.sums.length > whole) { entry.sums = entry.sums.slice(0, whole); }
+        files.set(inode, entry);
+        return true;
+    });
+}
+/** The inode of NAME in PARENT when this mount holds hot files, so an unlink or a rename over it can drop its copy. */
+export function Adapter.hotTarget(self: Adapter, parent: i64, name: string): i64 {
+    if (self.hot === undefined || Memory.load(self.hot!.files).size() === 0) { return -1; }
+    try { const inode = self.ranges.lookup(parent, name); return inode.id; } catch { return -1; }
+}
+/** The size of the open hot file of INODE: the kernel wrote it with no request here. */
+export function Adapter.hotSize(self: Adapter, inode: i64): Option<i64> {
+    if (self.hot === undefined) { return undefined; }
+    const hot = self.hot!;
+    const held = Memory.load(hot.files).get(inode);
+    if (held === undefined || held.handles.length === 0) { return undefined; }
+    try { return hot.store.info(held.name).size; } catch { return undefined; }
+}
+/** The end of the mount: each hot file still open is flushed, each tier file goes to the extents (Adapter.untier),
+ * and all go. A tier file whose untier fails stays the home of its bytes: the next start does it (Adapter.recoverTier). */
+export function Adapter.hotClose(self: mut Adapter): void {
+    if (self.hot === undefined) { return; } const hot = self.hot!; hot.stopPool();
+    for (const inode of Memory.load(hot.files).keys()) {
+        const held = Memory.load(hot.files).get(inode);
+        if (held !== undefined && held.handles.length > 0 && held.writable) { self.closeWrites(inode); }
+    }
+    // The seals in the queue read their hot files.
+    self.drain(Memory.load(self.back).queued);
+    for (const inode of Memory.load(hot.files).keys()) {
+        const held = Memory.load(hot.files).get(inode);
+        if (held === undefined) { continue; }
+        hot.unregister(held.backing);
+        if (held.tier > 0 && !self.untier(inode)) { continue; }
+        if (held.name.startsWith(`${Store.TIER_DIRECTORY}/`)) { try { hot.store.remove(held.name); } catch {} }
+    }
+    for (const inode of Memory.load(self.back).data.keys()) { self.untier(inode); }
+    try { hot.store.removeTree("hot"); } catch {}
+}

@@ -1,0 +1,945 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A storage node: one process owns one locked durable range. Connection tasks
+// authenticate and enqueue; only the volume actor changes Raft or filesystem/object
+// metadata. `vok storage node start` (fs/cli.vok) runs one node from its command line; `embedded` runs
+// one inside another process. Automatic scrub preserves policy coverage; no auto-GC.
+import {Dir, Stream, Listener, FileInfo, WRITE, CREATE} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Crypto from "vok/crypto";
+import * as Tls from "vok/tls";
+import {parseI64, hexEncode, hexDecode} from "vok/text";
+import {Disk, diskOf, diskSet, ResourceContext, ResourceLease} from "@vok/storage/disk";
+import {Device, deviceDisk} from "./device.vok";
+import * as Codec from "@vok/storage/codec";
+import * as Protocol from "./protocol.vok";
+import * as Usage from "./usage.vok";
+import * as Store from "@vok/storage/store";
+import * as Volume from "./volume.vok";
+import * as Object from "@vok/storage/object";
+import * as FS from "./fs.vok";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Access from "@vok/storage/access";
+import * as Bucket from "./bucket.vok";
+import * as Sealed from "./sealed.vok";
+import {Durability, validate} from "@vok/storage/store";
+function directory(root: Dir, name: string): Dir throws string {
+    let found: Option<FileInfo> = undefined;
+    try { found = root.info(name); } catch (e) {
+        if (e.code !== -2) { throw "storage directory lookup failed"; }
+        root.makeDir(name);
+    }
+    if (found !== undefined && found!.kind !== "directory") { throw "storage directory path is not a directory"; }
+    return root.sub(name);
+}
+// A node never makes its directory: on a disk that is not mounted, it would start an empty node in its place.
+function openRoot(path: string): Dir throws string {
+    return sys.directory(path);
+}
+function lockRoot(root: Dir): Stream throws string {
+    return root.open("LOCK", WRITE | CREATE);
+}
+type Security = {credentials: Tls.Credentials;};
+type ScrubSchedule = {interval: i64; bytesPerSecond: i64;};
+function publishConfiguration(root: Disk, data: bytes): bool throws string {
+    let written: i64 = 0;
+    try { written = root.replaceFile("CONFIG", data); } catch { throw "storage configuration publication failed"; }
+    if (written !== data.length) { throw "storage short configuration publication"; }
+    let read = b"";
+    try { read = root.readFile("CONFIG"); } catch { throw "storage configuration readback failed"; }
+    if (read !== data) { throw "storage configuration readback mismatch"; }
+    let synced = false;
+    try { synced = root.sync(); } catch { throw "storage configuration directory sync failed"; }
+    if (!synced) { throw "storage configuration directory sync unsupported"; }
+    return true;
+}
+function scrubSchedule(): ScrubSchedule throws string {
+    let interval: i64 = 30000;
+    let bytesPerSecond: i64 = 8388608;
+    const text2 = sys.environment("VOK_STORAGE_SCRUB_INTERVAL_MS");
+    if (text2 !== undefined) { interval = Protocol.integer(text2); }
+    const text3 = sys.environment("VOK_STORAGE_SCRUB_BYTES_PER_SECOND");
+    if (text3 !== undefined) { bytesPerSecond = Protocol.integer(text3); }
+    if (interval < 1000 || interval > 3600000 || bytesPerSecond < 65536 || bytesPerSecond > 67108864) {
+        throw "automatic scrub interval or repair payload rate outside admission";
+    }
+    return { interval, bytesPerSecond };
+}
+// Charge actual root sizes and repair-target work bounds. The interval is
+// between complete sweeps; healthy roots never each wait a sweep interval.
+function automaticScrub(
+    id: i64,
+    tenant: string,
+    master: bytes,
+    endpoints: Task.Cell<Vec<Protocol.Endpoint>>,
+    schedule: ScrubSchedule,
+    route: Option<Protocol.LocalRoute>
+): i64 {
+    const key = Protocol.clientKey(master, tenant, 0, 0);
+    let original: Protocol.Endpoint | undefined = undefined;
+    for (const endpoint of endpoints.load()) { if (endpoint.id === id) { original = endpoint; } }
+    if (original === undefined) { return 0; }
+    let client = new Volume.Client([original], key, tenant, 0, 0);
+    if (route !== undefined) { try { client.transport.attachLocal(route); } catch { client.dispose(); return 1; } }
+    let cursor = "";
+    let reported = "";
+    let pause: i64 = 0;
+    while (true) {
+        if (pause > 0 && !Task.sleep(pause)) { break; }
+        const admitted = endpoints.load();
+        if (admitted.length < 1 || admitted.length > Protocol.MAX_ENDPOINTS) { client.dispose(); return 1; }
+        let own: Protocol.Endpoint | undefined = undefined;
+        for (const endpoint of admitted) { if (endpoint.id === id) { own = endpoint; } }
+        if (own === undefined) { client.dispose(); return 0; }
+        const endpoint = own;
+        const initial = original;
+        if (
+            endpoint.host !== initial.host
+                || endpoint.port !== initial.port
+                || endpoint.backend.incarnation !== initial.backend.incarnation
+                || !Protocol.sameTransport(endpoint.transport, initial.transport)
+        ) {
+            client.dispose();
+            return 0;
+        }
+        const began = Task.now();
+        pause = schedule.interval;
+        let status: Option<Volume.Status> = undefined;
+        // This node's own status: the cluster's is a barrier read, which a follower refused until its deadline each pass.
+        try { status = client.nodeStatus(id); } catch (error) {
+            const line = `automatic scrub authority unavailable: ${error}`;
+            if (line !== reported) { sys.printError(line); reported = line; }
+        }
+        if (status !== undefined) {
+            if (status.node !== id || status.role !== 2) { continue; }
+            try {
+                const page = client.scrubOnce(cursor, 4); cursor = page.next;
+                let required = (page.workBytes * 1000 + schedule.bytesPerSecond - 1) / schedule.bytesPerSecond;
+                const elapsed = Task.now() - began;
+                if (required > elapsed) { pause = required - elapsed; } else { pause = 1; }
+                if (cursor.byteLength === 0 && pause < schedule.interval) {
+                    pause = schedule.interval;
+                } // A clean pass is not logged: one line each 30 s filled the journal of a node and pushed out the logs of incidents.
+                if (page.changed > 0 || page.unconfirmed > 0) {
+                    sys.printError(
+                        `automatic scrub confirmed cut=${page.cut} roots=${page.checked} repaired=${page.changed} unconfirmed=${page.unconfirmed} charged_work_bytes=${page.workBytes}`
+                    );
+                }
+                reported = "";
+            } catch (error) {
+                const line = `automatic scrub inspection or repair unconfirmed: ${error}`;
+                if (line !== reported) {
+                    sys.printError(line);
+                    reported = line;
+                }
+            }
+        }
+    } client.dispose(); return 0;
+}
+function security(transport: Protocol.Transport): Option<Security> throws string {
+    let chainPath = "";
+    let keyPath = "";
+    chainPath = sys.environment("VOK_STORAGE_TLS_CHAIN") ?? chainPath;
+    keyPath = sys.environment("VOK_STORAGE_TLS_KEY") ?? keyPath;
+    match (transport) {
+        Protocol.Transport.tcp() => {
+            if (chainPath.byteLength > 0 || keyPath.byteLength > 0) {
+                throw "TLS credentials require explicit TLS node transport";
+            }
+            return undefined;
+        }
+        Protocol.Transport.tls(name, authority) => {
+            if (chainPath.byteLength === 0 || keyPath.byteLength === 0) {
+                throw "TLS transport requires both chain and key PEM paths";
+            }
+            try { return Security(Tls.credentials(chainPath, keyPath)); } catch {
+                throw "TLS chain or private key PEM rejected";
+            }
+        }
+    }
+}
+function configuration(
+    policy: Durability, endpoints: Vec<Protocol.Endpoint>, voters: Vec<i64>, history: string
+): bytes {
+    let out = b"GIZ-STORAGE-CONFIG-3\u0000";
+    Codec.writeText(out, history);
+    Codec.writeText(out, policy.tenant);
+    Codec.writeInt(out, policy.copies);
+    Codec.writeInt(out, policy.domains);
+    Codec.writeBlob(out, Crypto.sha256(policy.key));
+    Codec.writeInts(out, voters);
+    let tls = false;
+    for (const p of endpoints) {
+        Codec.writeInt(out, p.id);
+        Codec.writeText(out, p.host);
+        Codec.writeInt(out, p.port);
+        Codec.writeText(out, p.backend.provider);
+        Codec.writeText(out, p.backend.site);
+        Codec.writeInt(out, p.backend.incarnation);
+        if (p.transport.kind === "tls") { tls = true; }
+    }
+    if (tls) { out += b"GIZ-STORAGE-TLS-1\u0000"; Codec.writeText(out, Lifecycle.describe(endpoints)); }
+    Codec.seal(out);
+    return out;
+}
+/** The answer to REQUEST of a client of this node: the actor's, or a mount's read that the actor plans and this task
+ * reads (Volume.readPlanned); one that needs the actor goes to it whole. An error ends the client's connection. */
+function answer(
+    tenant: string,
+    mailbox: Task.Channel<Volume.Message>,
+    local: Store.Local,
+    hashers: Task.Channel<Volume.HashJob>,
+    changed: Task.Cell<i64>,
+    request: Protocol.Request,
+    reply: Protocol.MailboxReply
+): Protocol.Response throws string {
+    if (request.method === Volume.CHANGES) {
+        return heldChanges(tenant, mailbox, local, hashers, changed, request, reply);
+    }
+    let sent = request;
+    const known = Volume.arriving(tenant, request, hashers);
+    const planned = Volume.plannedMethod(request.method);
+    if (planned.byteLength > 0) {
+        sent.method = planned;
+    } else if (Volume.internalMethod(request.method)) {
+        return { ok: false, error: "unsupported storage method", data: b"" };
+    }
+    reply.pending();
+    if (!Task.trySend(mailbox, { kind: "incoming", request: sent, reply, known })) {
+        reply.deliver({ ok: false, error: "storage mailbox admission refused", data: b"" });
+        throw "storage mailbox admission refused";
+    }
+    const response = reply.receive(); if (response === undefined) { throw "storage actor ended"; }
+    if (planned.byteLength === 0 || !response.ok) { return response; }
+    const data2 = Volume.answerPlanned(local, request, response.data);
+    if (data2 !== undefined) { return { ok: true, error: "", data: data2 }; }
+    const whole = Protocol.mailboxReply();
+    if (!Task.trySend(mailbox, { kind: "incoming", request, reply: whole, known: undefined })) {
+        whole.dispose();
+        throw "storage mailbox admission refused";
+    }
+    const again = whole.receive();
+    whole.dispose();
+    if (again === undefined) { throw "storage actor ended"; }
+    return again;
+}
+/** A CHANGES answer with no change waits here, not in the actor, until the node's next change (Volume.changeSignal)
+ * or Volume.CHANGES_WAIT_MS: a mount drops a changed name or attribute at once, and a quiet mount asks once a second. */
+function heldChanges(
+    tenant: string,
+    mailbox: Task.Channel<Volume.Message>,
+    local: Store.Local,
+    hashers: Task.Channel<Volume.HashJob>,
+    changed: Task.Cell<i64>,
+    request: Protocol.Request,
+    reply: Protocol.MailboxReply
+): Protocol.Response throws string {
+    const start = Task.now(); let seen = changed.load();
+    let sent = request; sent.method = Volume.CHANGES; let page = answerOnce(mailbox, sent, reply);
+    while (true) {
+        if (!page.ok || Volume.changesReady(request.data, page.data)) { return page; }
+        let at = changed.version();
+        while (changed.load() === seen && Task.now() - start < Volume.CHANGES_WAIT_MS) {
+            at = changed.wait(at, Volume.CHANGES_WAIT_MS - (Task.now() - start));
+        }
+        if (changed.load() === seen) { return page; } seen = changed.load();
+        // A reply answers once (MailboxReply.deliver): an ask again on REPLY waited for no answer.
+        const again = Protocol.mailboxReply();
+        try { page = answerOnce(mailbox, sent, again); } finally { again.dispose(); }
+    }
+}
+function answerOnce(
+    mailbox: Task.Channel<Volume.Message>, request: Protocol.Request, reply: Protocol.MailboxReply
+): Protocol.Response throws string {
+    reply.pending();
+    if (!Task.trySend(mailbox, { kind: "incoming", request, reply, known: undefined })) {
+        reply.deliver({ ok: false, error: "storage mailbox admission refused", data: b"" });
+        throw "storage mailbox admission refused";
+    }
+    const response = reply.receive();
+    if (response === undefined) { throw "storage actor ended"; }
+    return response;
+}
+/** The route of a client in this process to the node of MAILBOX (Protocol.LocalRoute): the answers of the node's
+ * connections, with no socket. A request of another tenant or of a peer is refused. */
+function localRoute(
+    id: i64,
+    tenant: string,
+    mailbox: Task.Channel<Volume.Message>,
+    local: Store.Local,
+    hashers: Task.Channel<Volume.HashJob>,
+    changed: Task.Cell<i64>,
+    credits: ResourceContext
+): Protocol.LocalRoute {
+    return { id, answer: request => {
+        if (request.tenant !== tenant || request.peer !== 0) {
+            throw "storage in-process request lacks authority";
+        }
+        const reply = Protocol.mailboxReplyContext(credits);
+        try { return answer(tenant, mailbox, local, hashers, changed, request, reply); } finally { reply.dispose(); }
+    } };
+}
+/** The session of a client on STREAM after its handshake, which gives up after CLIENT_TIMEOUT_MS. */
+function handshakeSession(
+    stream: Stream, tls: Option<Security>, master: bytes, tenant: string, peers: Vec<Protocol.Endpoint>
+): Protocol.ServerSession throws string {
+    // The deadline's Fault is caught here: uncaught, it ended the connection's task with its socket open.
+    const session: Option<Protocol.ServerSession> = (async (): Protocol.ServerSession throws string => {
+        try { stream.timeout(Protocol.CLIENT_TIMEOUT_MS); } catch {}
+        const credentials = tls;
+        if (credentials !== undefined) {
+            try { Tls.server(stream, credentials.credentials); } catch { throw "storage TLS handshake refused"; }
+        }
+        return Protocol.acceptSession(stream, master, tenant, peers);
+    })().within(Protocol.CLIENT_TIMEOUT_MS, fault => "storage session handshake refused or past its deadline");
+    if (session === undefined) { throw "storage session handshake refused or past its deadline"; }
+    return session;
+}
+function connection(
+    stream: Stream,
+    master: bytes,
+    tenant: string,
+    endpoints: Task.Cell<Vec<Protocol.Endpoint>>,
+    keys: Task.Cell<Vec<Access.Key>>,
+    mailbox: Task.Channel<Volume.Message>,
+    active: Task.Cell<i64>,
+    tls: Option<Security>,
+    observer: Usage.NodeObserver,
+    credits: ResourceContext,
+    local: Store.Local,
+    hashers: Task.Channel<Volume.HashJob>,
+    changed: Task.Cell<i64>
+): i64 {
+    let handshake: Option<Protocol.ServerSession> = undefined;
+    handshake = handshakeSession(stream, tls, master, tenant, endpoints.load()).maybe() ?? handshake;
+    if (handshake !== undefined) {
+        const session = Memory.create(handshake);
+        while (true) {
+            const reply = Protocol.mailboxReplyContext(credits);
+            let finished: i64 = 0;
+            try {
+                finished = Task.within(Protocol.SERVER_IDLE_MS, (): i64 => {
+                    // The session is this connection's alone: it moves out while the next request is read.
+                    let current = Memory.take(session);
+                    let next: Option<Protocol.Accepted> = undefined;
+                    try { next = current.next(stream, endpoints.load(), reply); } catch { return 0; } finally { Memory.store(session, current); }
+                    const accepted = next!;
+                    if (current.peer === 0 && !Access.admits(
+                        keys.load(), current.uid, current.gid, current.generation
+                    )) {
+                        try {
+                            Protocol.reply(stream, accepted, { ok: false, error: "storage key revoked", data: b"" });
+                        } catch {}
+                        return 0;
+                    }
+                    let replied = false;
+                    if (accepted.request.method === Usage.NODE_USAGE) {
+                        const payload = Usage.nodeUsageResponse(observer, tenant, accepted.request);
+                        replied = Protocol.reply(stream, accepted, payload).valueOr(replied);
+                    } else {
+                        let response: Option<Protocol.Response> = undefined;
+                        try {
+                            response = answer(tenant, mailbox, local, hashers, changed, accepted.request, reply);
+                        } catch {
+                            return 0;
+                        }
+                        replied = Protocol.reply(stream, accepted, response!).valueOr(replied);
+                    }
+                    if (!replied) { return 0; }
+                    return 1;
+                });
+            } catch {}
+            reply.dispose();
+            if (finished !== 1) { break; }
+        }
+    }
+    stream.dispose(); active.store(active.load() - 1); return 0;
+}
+/** Threads that hash arriving stored writes (Volume.startHashers): a client sends up to 16 at once (ENDPOINT_LANES); four keep up with a write of one client. */
+const HASH_THREADS: i64 = 4;
+function acceptConnections(
+    listener: Listener,
+    master: bytes,
+    tenant: string,
+    endpoints: Task.Cell<Vec<Protocol.Endpoint>>,
+    keys: Task.Cell<Vec<Access.Key>>,
+    mailbox: Task.Channel<Volume.Message>,
+    tls: Option<Security>,
+    observer: Usage.NodeObserver,
+    credits: ResourceContext,
+    local: Store.Local,
+    hashers: Task.Channel<Volume.HashJob>,
+    changed: Task.Cell<i64>
+): i64 {
+    const active = Task.cell<i64>(0);
+    // Out of descriptors the listener waits (Listener.connections); any other accept failure ends the node, said.
+    const why = listener.connections((stream): bool => {
+        if (active.load() >= Volume.MAX_CONNECTIONS) { stream.dispose(); return true; }
+        let admission = credits;
+        let held: Option<ResourceLease> = undefined;
+        try { held = admission.reserve(Volume.CONNECTION_BYTES, 0); } catch { stream.dispose(); return true; }
+        const lease = held!;
+        active.store(active.load() + 1);
+        Task.spawn(() => {
+            const done = connection(
+                stream,
+                master,
+                tenant,
+                endpoints,
+                keys,
+                mailbox,
+                active,
+                tls,
+                observer,
+                credits,
+                local,
+                hashers,
+                changed
+            );
+            credits.giveBack(lease);
+            return done;
+        });
+        return true;
+    });
+    if (why !== "") { sys.printError(`vokfs node: accept: ${why}`); }
+    return 1;
+}
+/** A signed backup bundle (`Client.backup`) and the master key of its source store. */
+export type Restore = {bundle: bytes; sourceKey: bytes;};
+/** The bytes of the node's cache of blobs it does not own (Store.BlobCache): VOK_STORAGE_CACHE_BYTES, else a tenth of
+ * the free space of the file system of PATH, at most 64 GiB. */
+function cacheLimit(path: string): i64 throws string {
+    const text = sys.environment("VOK_STORAGE_CACHE_BYTES");
+    if (text !== undefined) {
+        const matched = text.parseI64().option();
+        if (matched !== undefined) { const v = matched; if (v >= 0) { return v; } }
+        throw "invalid VOK_STORAGE_CACHE_BYTES";
+    }
+    try {
+        const fs = sys.statFs(path);
+        let limit = fs.bavail * fs.bsize / 10;
+        if (limit > 68719476736) { limit = 68719476736; }
+        return limit;
+    } catch { return 0; }
+}
+/** Where a node keeps its files: ROOT holds CONFIG, METADATA the volume's pages and log, BYTES the blobs. FILES, TIER,
+ * CACHE and PATHS are the folders of a host's file system, when the node has one (none on a raw device). */
+type Place = {
+    root: Disk;
+    metadata: Disk;
+    bytes: Disk;
+    files: Vec<Dir>;
+    tier: Option<Dir>;
+    cache: Option<Store.BlobCache>;
+    paths: Vec<string>;
+};
+/** VOTERS: the voters of the range when this node starts with a new directory (a node that joins a running range gives
+ * its current voters, and is a learner until `topology` makes it a voter); none: every node of ENDPOINTS. */
+export function serve(
+    path: string,
+    id: i64,
+    listener: Listener,
+    tenant: string,
+    endpoints: Vec<Protocol.Endpoint>,
+    copies: i64,
+    domains: i64,
+    master: bytes,
+    history: string,
+    restore: Option<Restore>,
+    route: Option<Task.Channel<Protocol.LocalRoute>>,
+    initial: Vec<i64>,
+    disks: Vec<string>
+): i64 throws string {
+    const root = openRoot(path); const lock = lockRoot(root);
+    let mine = false;
+    try { mine = lock.lock(); } catch { mine = false; }
+    if (!mine) { lock.dispose(); root.dispose(); throw "storage directory already owned"; }
+    const metadata = directory(root, "metadata"); const bytesDir = directory(root, "bytes");
+    // DISKS (node start --disks): more directories, each on a disk of its own, whose bytes/ take an even share of the
+    // blobs (diskSet); kept blobs are synced by one syncfs on each. A bucket URL (Bucket.isBucket) instead holds all the
+    // node's blobs, the journal staying in DIRECTORY: a rendezvous spread over a bucket and a disk would make each read
+    // of the disk's share wait like the bucket's, so a node keeps its bytes on its disks or in one bucket.
+    let blobDisks: Vec<Disk> = [diskOf(bytesDir)];
+    let files = [bytesDir];
+    let paths = [path];
+    for (const extra of disks) {
+        if (Bucket.isBucket(extra)) {
+            if (disks.length !== 1) { throw "a bucket is the one disk of a node's blobs"; }
+            // The provider of a bucket holds no plaintext byte of the node: its blobs are sealed with the storage key.
+            blobDisks = [Sealed.sealedDisk(Bucket.bucketAt(extra), master)]; files = [];
+            continue;
+        }
+        const more = directory(openRoot(extra), "bytes");
+        blobDisks.push(diskOf(more));
+        files.push(more);
+        paths.push(extra);
+    }
+    const place: Place = {
+        root: diskOf(root),
+        metadata: diskOf(metadata),
+        bytes: diskSet(blobDisks),
+        files,
+        tier: directory(root, Store.TIER_DIRECTORY),
+        cache: Store.blobCache(directory(root, Store.CACHE_DIRECTORY), cacheLimit(path)),
+        paths
+    };
+    try {
+        return serveAt(
+            place, id, listener, tenant, endpoints, copies, domains, master, history, restore, route, initial
+        );
+    } finally {
+        lock.dispose(); metadata.dispose(); bytesDir.dispose(); root.dispose();
+    }
+}
+/** The node of PLACE until its mailbox closes. Without LISTENER it takes no connection: the clients of this process
+ * reach it by ROUTE alone (a node on a raw device of VokOS), and its endpoint is a name in the topology. */
+function serveAt(
+    place: Place,
+    id: i64,
+    listener: Option<Listener>,
+    tenant: string,
+    endpoints: Vec<Protocol.Endpoint>,
+    copies: i64,
+    domains: i64,
+    master: bytes,
+    history: string,
+    restore: Option<Restore>,
+    route: Option<Task.Channel<Protocol.LocalRoute>>,
+    initial: Vec<i64>
+): i64 throws string {
+    let voters = initial; if (voters.length === 0) { for (const endpoint of endpoints) { voters.push(endpoint.id); } }
+    let backends: Vec<Store.Backend> = [];
+    let backend = Store.Backend("", 0, "", "", false);
+    let transport = Protocol.Transport.tcp();
+    for (const p of endpoints) {
+        backends.push(p.backend);
+        if (p.id === id) {
+            backend = p.backend;
+            transport = p.transport;
+            if (listener !== undefined && p.port !== listener.port()) {
+                throw "listener does not match node configuration";
+            }
+        }
+    }
+    const tls = security(transport);
+    const policy = Durability(tenant, master, backends, copies, domains, 1, 1);
+    validate(policy);
+    const schedule = scrubSchedule();
+    const config = configuration(policy, endpoints, voters, history);
+    let durable = b""; let absent = false;
+    try { durable = place.root.readFile("CONFIG"); } catch (error) {
+        if (error.code !== -2) { throw "storage configuration lookup failed"; }
+        absent = true;
+    }
+    if (absent) { publishConfiguration(place.root, config); }
+    else if (durable !== config) { throw "storage configuration differs from durable admission"; }
+    let local = Store.qualify(place.bytes, backend, master, policy.revision);
+    local.puts = Store.putGate();
+    local.files = place.files;
+    local.tier = place.tier;
+    local.paths = place.paths;
+    local.cache = place.cache;
+    let volume = Volume.open(place.metadata, local, id, endpoints, voters, policy, master, history);
+    // No socket reaches a node with no listener (a device store): a session open at its start is a mount of a process
+    // that ended (a power cut, a kill). Left to its lease, a file it had open waited 30 s for its first read.
+    if (listener === undefined) { volume.fenceOpenSessions(); }
+    const inbox = volume.mailbox; const admitted = volume.admitted;
+    const given = restore;
+    if (given !== undefined) { volume.importBackup(given.bundle, given.sourceKey); }
+    const observer = Usage.nodeObserver(id);
+    const credits = volume.networkResources();
+    const keys = volume.keys;
+    const blobs = volume.localStore();
+    const hashers = Volume.startHashers(HASH_THREADS);
+    const changed = volume.changeSignal();
+    let acceptTask: Option<Task.Task<i64>> = undefined;
+    if (listener !== undefined) {
+        const accepting = listener;
+        acceptTask = Task.spawn((): i64 => {
+            return acceptConnections(
+                accepting, master, tenant, admitted, keys, inbox, tls, observer, credits, blobs, hashers, changed
+            );
+        });
+    }
+    const queue = route;
+    if (queue !== undefined) { Task.send(queue, localRoute(id, tenant, inbox, blobs, hashers, changed, credits)); }
+    // A node with no listener is scrubbed over its local route: there is no socket to reach it by.
+    let own: Option<Protocol.LocalRoute> = undefined;
+    if (listener === undefined) { own = localRoute(id, tenant, inbox, blobs, hashers, changed, credits); }
+    const scrubRoute = own;
+    const scrubTask = Task.spawn((): i64 => { return automaticScrub(id, tenant, master, admitted, schedule, scrubRoute); });
+    const tickTask = Task.spawn((): i64 => {
+        while (Task.sleep(100)) { if (!Task.send(inbox, Volume.Message.tick())) { break; } }
+        return 0;
+    });
+    if (listener !== undefined) { sys.printError(`storage node ready id=${id} port=${listener.port()}`); }
+    else { sys.printError(`storage node ready id=${id} local`); }
+    try {
+        while (true) {
+            let event = Volume.Message.tick();
+            if (volume.pending.length > 0) {
+                // Taken out before it runs: a commit joins what waits here and leaves the rest (Volume.handle), so a place kept
+                // beside the queue skipped requests that nobody had answered.
+                const first = volume.pending[0];
+                volume.pending = slice(volume.pending, 1, volume.pending.length);
+                event = Volume.Message.incoming(first.request, first.reply, first.known);
+            } else {
+                const message = Task.receive(inbox);
+                if (message !== undefined) { event = message; } else { break; }
+            }
+            match (event) {
+                Volume.Message.tick() => { volume.tick(); }
+                Volume.Message.incoming(request, reply, known) => {
+                    if (Volume.mutating(Volume.innerMethod(request))) { volume.gather(); }
+                    const response = volume.handleKnown(request, known);
+                    reply.deliver(response);
+                    volume.settle();
+                    if (volume.raft.stopped) { throw "storage range stopped after uncertain durable I/O"; }
+                }
+                Volume.Message.outgoing(serial, result) => { volume.peerDone(serial, result); }
+            }
+        }
+        try { volume.raft.flush(); } catch (e) { sys.printError(`storage node ${id}: the last flush at stop failed: ${e}`); }
+        return 0;
+    } finally {
+        Task.cancel(tickTask); Task.ended(tickTask);
+        Task.cancel(scrubTask); Task.ended(scrubTask);
+        if (acceptTask !== undefined) { Task.cancel(acceptTask!); Task.ended(acceptTask!); }
+        if (listener !== undefined) { listener.dispose(); }
+        Task.close(hashers);
+        volume.raft.dispose();
+    }
+}
+/** The file of an embedded store that keeps its identity across restarts. */
+const EMBEDDED = "EMBEDDED";
+const EMBEDDED_FORMAT = "GIZ-STORAGE-EMBEDDED-1";
+type Identity = {port: i64; master: bytes; history: string;};
+/** The identity in EMBEDDED of ROOT, none when the file is missing. A malformed file or another tenant is an error. */
+function embeddedIdentity(root: Disk, path: string, tenant: string): Option<Identity> throws string {
+    const malformed = `${path}/${EMBEDDED} is malformed`;
+    let data = b"";
+    try { data = root.readFile(EMBEDDED); } catch (error) {
+        if (error.code === -2) { return undefined; }
+        throw `${path}/${EMBEDDED}: ${error.message()}`;
+    }
+    const fields = string(data).split("\n");
+    if (fields.length !== 6 || fields[0] !== EMBEDDED_FORMAT || fields[5] !== "") { throw malformed; }
+    if (fields[1] !== tenant) { throw `${path}/${EMBEDDED} belongs to the tenant ${fields[1]}, not ${tenant}`; }
+    const port = parseI64(fields[2]).valueOr(0);
+    const master = hexDecode(fields[4]) ?? b"";
+    if (port < 1 || port > 65535 || master.length !== 32 || !FS.historyValid(fields[3])) { throw malformed; }
+    return Identity(port, master, fields[3]);
+}
+/** A new identity on PORT: a random master key and history. */
+function newIdentity(port: i64): Identity throws string {
+    let random = b"";
+    random = sys.randomBytes(48);
+    return { port, master: random.slice(0, 32), history: `embedded-${hexEncode(random.slice(32, 48))}` };
+}
+/** The text of EMBEDDED for IDENTITY of TENANT. */
+function identityText(tenant: string, identity: Identity): bytes {
+    return utf8(
+        `${EMBEDDED_FORMAT}\n${tenant}\n${identity.port}\n${identity.history}\n${hexEncode(identity.master)}\n`
+    );
+}
+/** An embedded store's port is below the ephemeral ranges (Linux from 32768, macOS
+ * and Windows from 49152), so no outbound connection holds it when the program starts
+ * again. The first use tries random ports from 10000. */
+const EPHEMERAL: i64 = 32768;
+function pickPort(): Option<Listener> {
+    for (const i of range(0, 64)) {
+        let r = b"";
+        try { r = sys.randomBytes(2); } catch { return undefined; }
+        const port = 10000 + (i64(r[0]) * 256 + i64(r[1])) % (EPHEMERAL - 10000);
+        const listener = sys.listen("127.0.0.1", port).maybe(); if (listener !== undefined) { return listener; }
+    }
+    return undefined;
+}
+function embeddedNodes(port: i64): string { return `1,127.0.0.1,${port},embedded,local,1`; }
+/** The environment of a client of the embedded store in `path`: `VOK_STORAGE_NODES` and
+ * `VOK_STORAGE_CREDENTIAL` of the tenant's root principal. */
+export function embeddedEnvironment(path: string, tenant: string): Vec<string> throws string {
+    const root = openRoot(path);
+    let found: Identity | undefined = undefined;
+    try {
+        const value = embeddedIdentity(diskOf(root), path, tenant);
+        found = value;
+    } catch (error) {
+        root.dispose();
+        throw error;
+    }
+    root.dispose();
+    if (found === undefined) { throw `no embedded store at ${path}`; }
+    const identity = found;
+    return [
+        `VOK_STORAGE_NODES=${embeddedNodes(identity.port)}`,
+        `VOK_STORAGE_CREDENTIAL=${Protocol.encodeCredential({ tenant, uid: 0, gid: 0, key: Protocol.clientKey(identity.master,tenant,0,0) })}`
+    ];
+}
+/** A single-node store inside this process, in the folder `path` (made when it is missing). The first use
+ * writes `path/EMBEDDED` (mode 0600): the tenant, a port on 127.0.0.1, the history
+ * and a random master key. A later use reads it and listens on the same port,
+ * because the endpoint is part of the durable topology. A malformed file, another
+ * tenant or a taken port is an error, never a new store: a new master would orphan
+ * the data. The node serves in a task until the process ends. Gives a client of the
+ * tenant's root principal once the node leads. */
+export function embedded(path: string, tenant: string): Volume.Client throws string {
+    return launch(path, tenant, undefined);
+}
+/** The port of a store on a raw device in its topology: a name that no socket takes. */
+const DEVICE_PORT: i64 = 1;
+/** A single-node store inside this process on the raw device at PATH (fs/device.vok): the store of `embedded`, with
+ * no file system of the host under it and no socket. The device keeps EMBEDDED as a folder keeps it. The clients of
+ * this process reach the node by its route; the node commits each change with one sync of the device (a sole voter). */
+export function embeddedDevice(path: string, tenant: string): Volume.Client throws string {
+    const device = deviceDisk(path);
+    let found: Identity | undefined = undefined;
+    try {
+        const value = embeddedIdentity(device, path, tenant);
+        found = value;
+    } catch (error) {
+        device.dispose();
+        throw error;
+    }
+    let identity: Identity = { port: DEVICE_PORT, master: b"", history: "" };
+    if (found !== undefined) { identity = found; } else {
+        try {
+            const made = new Identity(DEVICE_PORT);
+            identity = made;
+        } catch (error) {
+            device.dispose();
+            throw error;
+        }
+        try { device.replaceFile(EMBEDDED, identityText(tenant, identity)); } catch {
+            device.dispose();
+            throw `cannot write ${EMBEDDED}`;
+        }
+    }
+    return serveEmbedded(path, device, identity, tenant, undefined);
+}
+/** A new embedded store in `path` from a backup of another one. Before the call, copy
+ * `bundle` from `Client.backup` of the source, then the files `blob-1-*` of the source's
+ * `bytes/` into `path/bytes/` (after the backup returns: the backup pins them). `path`
+ * must hold no other store file. The new store has a new master key and history, so
+ * `sourceKey` (the source's master key) cannot write it. Gives a client once every
+ * restored chunk is verified; until then the store refuses reads and writes. `EMBEDDED`
+ * appears only then. A failed restore leaves a folder that no call opens: remove it and copy again. */
+export function restoreEmbedded(
+    path: string, tenant: string, bundle: bytes, sourceKey: bytes
+): Volume.Client throws string {
+    return launch(path, tenant, Restore(bundle, sourceKey));
+}
+const RESTORING = "EMBEDDED.restore";
+function launch(path: string, tenant: string, restore: Option<Restore>): Volume.Client throws string {
+    // A program names a folder for its store; the first use makes it.
+    try { sys.makeDirectories(path); } catch (error) { throw `storage root directory unavailable: ${error.message()}`; }
+    const root = openRoot(path);
+    let identity: Identity;
+    try { identity = claimFolder(root, path, tenant, restore); } catch (error) { root.dispose(); throw error; }
+    let client: Volume.Client;
+    try {
+        client = serveEmbedded(path, undefined, identity, tenant, restore);
+    } catch (error) {
+        root.dispose();
+        throw error;
+    }
+    if (restore !== undefined) {
+        let renamed = true;
+        try { root.rename(RESTORING, EMBEDDED); } catch { renamed = false; }
+        if (!renamed) { client.dispose(); root.dispose(); throw `cannot publish ${path}/${EMBEDDED}`; }
+    }
+    root.dispose();
+    return client;
+}
+/** The identity of the folder store ROOT at PATH: the one it holds, or a new one written to it (RESTORING for a
+ * restore). Its port is free when this returns. */
+function claimFolder(
+    root: Dir, path: string, tenant: string, restore: Option<Restore>
+): Identity throws string {
+    const found = embeddedIdentity(diskOf(root), path, tenant);
+    if (restore !== undefined) {
+        for (const name of [EMBEDDED, RESTORING, "CONFIG", "metadata"]) {
+            if (root.exists(name)) {
+                throw `${path} already holds a store (${name}); restore into a folder with only bytes/`;
+            }
+        }
+    }
+    if (found !== undefined) {
+        const identity = found;
+        let free: Option<Listener> = undefined;
+        try { free = sys.listen("127.0.0.1", identity.port); } catch (error) {
+            throw `the port ${identity.port} of the embedded store at ${path} is taken: ${error.message()}`;
+        }
+        free!.dispose();
+        return identity;
+    }
+    const listener = pickPort();
+    if (listener === undefined) { throw `no free port for the embedded store below ${EPHEMERAL}`; }
+    const port = listener.port(); listener.dispose();
+    const identity = new Identity(port);
+    let name = EMBEDDED; if (restore !== undefined) { name = RESTORING; }
+    let written = true;
+    try {
+        root.writeFile(`${name}.new`, identityText(tenant, identity));
+        root.setMode(`${name}.new`, 384);
+        root.rename(`${name}.new`, name);
+    } catch { written = false; }
+    if (!written) { throw `cannot write ${path}/${name}`; }
+    return identity;
+}
+/** Runs the embedded node of PATH (on DEVICE, else in the folder) on a thread of its own, and gives a client of the
+ * tenant's root principal once the node leads (and, for a restore, once every restored chunk is verified). */
+function serveEmbedded(
+    path: string, device: Option<Device>, identity: Identity, tenant: string, restore: Option<Restore>
+): Volume.Client throws string {
+    const endpoints = Protocol.endpoints(embeddedNodes(identity.port));
+    // The route of this process's clients (Protocol.LocalRoute) crosses to the node; FAILED says why the node stopped.
+    const failed = Task.cell(""); const routes = Task.channel<Protocol.LocalRoute>(1);
+    // The node runs on a thread of its own (actor split): the mount's requests and the node's commits use two cores,
+    // and a commit does not hold a request of the mount. The requests of this process cross to it (RouteJob).
+    const jobs = Task.crossing<RouteJob>(64); const kept = identity;
+    Task.thread((): i64 => {
+        return embeddedNode(
+            path, device, kept.port, tenant, endpoints, kept.master, kept.history, restore, jobs, failed
+        );
+    });
+    const crossing = Protocol.LocalRoute(1, (request): Protocol.Response throws string => {
+        const stopped = failed.load(); if (stopped !== "") { throw `storage embedded: ${stopped}`; }
+        using reply = Task.crossingReply<Protocol.Response, string>();
+        const answer = Task.send(jobs, RouteJob(request, reply)) ? reply.wait(-1) : undefined;
+        if (answer === undefined) { throw "storage embedded node stopped"; }
+        return answer;
+    }); Task.send(routes, crossing);
+    // A restore repairs a few chunks a tick, so it may take minutes; an open is ready at once.
+    let rounds: i64 = 400; if (restore !== undefined) { rounds = 24000; } const restoring = restore !== undefined;
+    const fencing = device !== undefined;
+    try {
+        const client = routedClient(endpoints, identity.master, tenant, routes, failed, rounds, (
+            client
+        ): bool => {
+            if (restoring) {
+                try { client.objectPage(new Object.Query("buckets", "")); } catch { return false; }
+            }
+            return !fencing || fenced(client);
+        }); return client;
+    } catch (error) {
+        Task.close(jobs);
+        throw `the embedded store at ${path} ${error}`;
+    }
+}
+/** Whether the store holds no active session: a device store's client is given once the sessions of the process that
+ * used it before are expired (Volume.fenceOpenSessions), so its first mount waits for none of them. */
+function fenced(client: Volume.Client): bool {
+    let after = b""; let more = true;
+    while (more) {
+        try {
+            const page = client.sessionPage(after, 64);
+            for (const row of page.rows) { if (row.phase === "active") { return false; } }
+            more = page.next.length > 0; after = page.next;
+        } catch { return false; }
+    }
+    return true;
+}
+/** The embedded node on a thread of its own (serveEmbedded). It answers JOBS, the requests of the process, until the task that
+ * opened the store ends and JOBS closes. When it cannot serve, FAILED says why, and each request gets that answer. */
+function embeddedNode(
+    path: string,
+    device: Option<Device>,
+    port: i64,
+    tenant: string,
+    endpoints: Vec<Protocol.Endpoint>,
+    master: bytes,
+    history: string,
+    restore: Option<Restore>,
+    jobs: Task.Channel<RouteJob>,
+    failed: Task.Cell<string>
+): i64 {
+    let reason = "stopped";
+    const given = Task.channel<Protocol.LocalRoute>(1);
+    // A node on a raw device takes no connection; a node in a folder listens on its port as well.
+    const nodeFailed = Memory.create<Option<string>>(undefined);
+    let served: Option<Task.Task<i64>> = undefined;
+    if (device !== undefined) {
+        const on = device;
+        served = Option.some(Task.spawn((): i64 => {
+            try {
+                const place = Place(on, on.folder("metadata"), on.folder("bytes"), [], undefined, undefined, []);
+                return serveAt(place, 1, undefined, tenant, endpoints, 1, 1, master, history, restore, given, []);
+            } catch (error) { Memory.store(nodeFailed, error); return 0; } finally { Task.close(given); }
+        }));
+    } else {
+        let listening: Option<Listener> = undefined;
+        try { listening = sys.listen("127.0.0.1", port); } catch (error) { reason = error.message(); }
+        if (listening !== undefined) {
+            const listener = listening;
+            served = Option.some(Task.spawn((): i64 => {
+                try {
+                    return serve(
+                        path, 1, listener, tenant, endpoints, 1, 1, master, history, restore, given, [], []
+                    );
+                } catch (error) { Memory.store(nodeFailed, error); return 0; } finally { Task.close(given); }
+            }));
+        }
+    }
+    if (served !== undefined) {
+        const node = served;
+        const monitor = Task.spawn((): string => {
+            let stopped = "stopped";
+            try { Task.join(node); } catch (fault) { stopped = `node task fault ${fault.code}: ${fault.message}`; }
+            const nodeError = Memory.load(nodeFailed); if (nodeError !== undefined) { stopped = nodeError; }
+            // The route must retire when its actor ends, even while the dispatcher waits for another request.
+            failed.store(stopped); Task.close(given); Task.close(jobs); return stopped;
+        });
+        const route = Task.receive(given);
+        if (route !== undefined) {
+            while (true) {
+                const received = Task.receive(jobs); if (received === undefined) { break; }
+                const job = received;
+                Task.spawn((): i64 => {
+                    job.reply.answer((): Protocol.Response throws string => { return route.answer(job.request); });
+                    return 0;
+                });
+            }
+        }
+        const closing = failed.load() === ""; if (closing) { Task.cancel(node); }
+        reason = Task.join(monitor);
+        if (device !== undefined) { device.dispose(); }
+        if (closing) { return 0; }
+        sys.printError(`storage embedded: ${reason}`); return 1;
+    }
+    // The device's thread writes what it keeps and ends at close; a node that stopped holds it no longer.
+    if (device !== undefined) { device.dispose(); }
+    failed.store(reason); sys.printError(`storage embedded: ${reason}`);
+    Task.close(given); Task.close(jobs); return 1;
+}
+/** A request of this process to the embedded node on its own thread, and the channel for its answer. */
+type RouteJob = {request: Protocol.Request; reply: Task.Reply<Protocol.Response, string>;};
+/** The client of the root principal of TENANT for the node in this process that sends its route on ROUTES (serve, which
+ * closes ROUTES when it stops, and FAILED says why). It reaches the node with no socket (Protocol.LocalRoute); others
+ * use the node's port. It is given once the node leads with its log applied and READY holds, within ROUNDS of 25 ms. */
+export function routedClient(
+    endpoints: Vec<Protocol.Endpoint>,
+    master: bytes,
+    tenant: string,
+    routes: Task.Channel<Protocol.LocalRoute>,
+    failed: Task.Cell<string>,
+    rounds: i64,
+    ready: (client: Volume.Client) => bool
+): Volume.Client throws string {
+    let client = new Volume.Client(endpoints, Protocol.clientKey(master, tenant, 0, 0), tenant, 0, 0);
+    const route = Task.receive(routes);
+    if (route === undefined) { client.dispose(); throw `stopped: ${failed.load()}`; } else {
+        try { client.transport.attachLocal(route); } catch (error) { client.dispose(); throw error; }
+    }
+    for (const i of range(0, rounds)) {
+        if (failed.load() !== "") { client.dispose(); throw `stopped: ${failed.load()}`; }
+        let leads = false;
+        try { const status = client.status(); leads = status.role === 2 && status.applied === status.commit; } catch { /* no status from this node: it does not lead */ }
+        if (leads && ready(client)) { return client; }
+        // The node elects in its own process, which tells nothing: its status is asked again each 25 ms.
+        Task.sleep(25);
+    }
+    client.dispose(); throw "did not start";
+}

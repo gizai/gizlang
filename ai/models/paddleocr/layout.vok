@@ -1,0 +1,496 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/paddleocr/layout: PP-DocLayoutV3, the layout model of PaddleOCR-VL 1.6: a page picture to its blocks
+// (25 labels) in reading order. An RT-DETR: HGNetV2-L's stages (1/4 to 1/32), a hybrid encoder (one attention layer
+// over the 1/32 map, then top-down and bottom-up CSP fusion), mask prototypes (32 at 1/4), and six decoder layers of
+// self-attention and multi-scale deformable attention over 300 queries. The queries start at the encoder's best rows,
+// their boxes from their masks; each layer refines the boxes; the last scores the labels and, through a global pointer,
+// which block reads before which. Batch norms fold into their convolutions at load. The page is shown at 800 x 800
+// (OpenCV's bicubic, as PaddleX shows it, values in [0, 1]); the deformable sampling and the small query steps run on the host.
+// The weights: Hugging Face's PaddlePaddle/PP-DocLayoutV3_safetensors (transformers' pp_doclayout_v3 is the reference).
+import * as Math from "vok/math";
+import * as Img from "vok/image";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {F32, Tensor, concat, fromData, lazyMatmulIn, placedOn, zeros} from "../../tensor/core.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Rows from "../../netops/rows.vok";
+import {conv2d, pool2d, window, zerosBeside} from "../../netops/conv.vok";
+import {Scope, scopeOf} from "../../netops/linear.vok";
+import {bicubic, bilinear, nearest} from "../../netops/resize.vok";
+import {OP_RELU} from "../../tensor/lazy.vok";
+
+/** The labels, in the model's order. */
+export const LABELS: Vec<string> = [
+    "abstract", "algorithm", "aside_text", "chart", "content", "display_formula", "doc_title", "figure_title", "footer",
+    "footer_image", "footnote", "formula_number", "header", "header_image", "image", "inline_formula", "number",
+    "paragraph_title", "reference", "reference_content", "seal", "table", "text", "vertical_text", "vision_footnote"
+];
+const SIDE: i64 = 800;
+const DIM: i64 = 256;
+const HEADS: i64 = 8;
+const LEVELS: i64 = 3;
+const POINTS: i64 = 4;
+const QUERIES: i64 = 300;
+const PROTOTYPES: i64 = 32;
+const EPS = 1.0e-5;
+/** The pipeline's (PaddleOCR-VL 1.6's): a block is kept above this score; same-label boxes overlapping this much are one
+ * (NMS), other labels this much; a box mostly inside a box of these labels ("large" merge mode) is dropped. */
+const THRESHOLD = 0.3;
+const SAME_IOU = 0.6;
+const OTHER_IOU = 0.98;
+const LARGE: Vec<i64> = [3, 5, 6, 15, 17];
+
+/** The model's tensors (model.* less that prefix; batch norms folded) on a GPU, and its stages' blocks. */
+export type Layout = { w: Scope; gpu: Gpu; };
+/** A block of a page: its label, score and box (left, top, right, bottom in the page's pixels), in reading order. */
+export type Region = { label: string; score: f64; box: Vec<f64>; };
+
+/** PP-DocLayoutV3 in `path` (model.safetensors) on `gpu`. */
+export function loadLayout(path: string, gpu: Gpu): Layout throws string {
+    const stored = Safetensors.storedIn(path);
+    const by = Safetensors.byName(stored);
+    let named = new Map<string, Tensor>();
+    const put = (name: string, shape: Vec<i64>, v: Vec<f32>): void => {
+        named.set(name, placedOn(fromData(shape, v), gpu));
+    };
+    for (const s of stored) {
+        if (!s.name.startsWith("model.")) { continue; }
+        const name = s.name.byteSlice(6, s.name.byteLength);
+        if (name.endsWith(".running_mean")) {
+            // A batch norm: it folds into the convolution beside it (its scale in the weights, its shift a bias).
+            const bn = name.byteSlice(0, name.byteLength - 13);
+            const conv = convOf(bn);
+            const out = conv.byteSlice(0, conv.lastIndexOf(".", conv.byteLength));
+            const read = (n: string): Vec<f32> => {
+                const t = Safetensors.found(by, `model.${n}`); return t.read(0, t.count());
+            };
+            const g = read(`${bn}.weight`); const b = read(`${bn}.bias`); const m = read(`${bn}.running_mean`);
+            const v = read(`${bn}.running_var`);
+            const cw = Safetensors.found(by, `model.${conv}.weight`); let wv = cw.read(0, cw.count());
+            const per = wv.length / g.length; let bias: Vec<f32> = new Array(g.length).fill(0.0);
+            for (const o of range(0, g.length)) {
+                const k = f64(g[o]) / Math.sqrt(f64(v[o]) + EPS);
+                for (const i of range(0, per)) { wv[o * per + i] = f64(wv[o * per + i]) * k; }
+                bias[o] = f64(b[o]) - f64(m[o]) * k;
+            }
+            put(`${out}.weight`, cw.shape, wv); put(`${out}.bias`, [g.length], bias);
+            continue;
+        }
+        if (name.endsWith(".running_var") || named.has(name)) { continue; }
+        named.set(name, placedOn(fromData(s.shape, s.read(0, s.count())), gpu));
+    }
+    if (!named.has("backbone.model.embedder.stem1.weight")) { throw `${path}: not PP-DocLayoutV3`; }
+    return { w: scopeOf(named), gpu: gpu };
+}
+/** The convolution a batch norm `bn` follows: X.normalization's X.convolution, X.norm's X.conv, X.1's X.0. */
+function convOf(bn: string): string {
+    const at = bn.lastIndexOf(".", bn.byteLength); const parent = bn.byteSlice(0, at);
+    const last = bn.byteSlice(at + 1, bn.byteLength);
+    return `${parent}.${last === "normalization" ? "convolution" : last === "norm" ? "conv" : "0"}`;
+}
+
+/** The blocks of page `picture`, in reading order, after the pipeline's filters. */
+export function Layout.regions(self: Layout, picture: Img.Image): Vec<Region> throws string {
+    const page = Img.rgb(picture);
+    // PaddleX shrinks the page with OpenCV's INTER_CUBIC (torch's plain bicubic: a = -0.75, no antialiasing) to 8-bit
+    // values, then divides by 255.
+    const n = page.width * page.height; let raw: Vec<f32> = new Array(3 * n).fill(0.0);
+    for (const i of range(0, n)) { for (const c of range(0, 3)) { raw[c * n + i] = f64(page.pixels[3 * i + c]); } }
+    let px = bicubic(placedOn(fromData([3, page.height, page.width], raw), self.gpu), SIDE, SIDE).host().flat();
+    for (const i of range(0, px.length)) { px[i] = Math.min(255.0, Math.max(0.0, Math.round(f64(px[i])))) / 255.0; }
+    const x = placedOn(fromData([3, SIDE, SIDE], px), self.gpu);
+    const out = self.detected(x);
+    return filtered(out, page.width, page.height);
+}
+
+/** One query's result: label scores (logits), box (cx, cy, w, h in [0, 1]) and the order logits against the others. */
+type Detected = { logits: Vec<f32>; boxes: Vec<f64>; order: Vec<f64>; };
+
+function Layout.conv(self: Layout, x: Tensor, name: string, stride: i64 = 1, groups: i64 = 1, act: i64 = 0): Tensor {
+    const w = self.w.w(`${name}.weight`); const k = w.shape[2];
+    const how = window(k, stride, -1, groups).then(act);
+    return conv2d(x, w, self.w.named.get(`${name}.bias`) ?? zeros([0]), how, F32).evalIn(F32)
+        .reshape([w.shape[0], how.rows(x.shape[1]), how.columns(x.shape[2])]);
+}
+/** A 2 x 2 convolution over x with a column and a row of zeros after it (HGNetV2's stem: same size out). */
+function Layout.conv2(self: Layout, x: Tensor, name: string): Tensor {
+    const w = self.w.w(`${name}.weight`);
+    const how = window(2, 1, 0).pads(0, 0, 1, 1).then(OP_RELU);
+    return conv2d(x, w, self.w.w(`${name}.bias`), how, F32).evalIn(F32).reshape([w.shape[0], x.shape[1], x.shape[2]]);
+}
+function silu(x: Tensor): Tensor { return TensorLazy.lazy(x).silu().eval(); }
+function plus(a: Tensor, b: Tensor): Tensor { return TensorLazy.lazy(a).add(TensorLazy.lazy(b)).eval(); }
+/** Rows x through linear `name`. */
+function Layout.linear(self: Layout, x: Tensor, name: string): Tensor { return self.w.linear(x, name, F32); }
+function Layout.norm(self: Layout, x: Tensor, name: string): Tensor { return self.w.layerNorm(x, name, EPS); }
+/** Rows x through the MLP `name` of `layers` linears, ReLU between. */
+function Layout.mlp(self: Layout, x: Tensor, name: string, layers: i64): Tensor {
+    let y = x;
+    for (const i of range(0, layers)) {
+        y = self.linear(y, `${name}.layers.${i}`);
+        if (i < layers - 1) { y = TensorLazy.lazy(y).relu().eval(); }
+    }
+    return y;
+}
+
+/** HGNetV2-L's features of x ([3, 800, 800]): its four stages' outputs (1/4 to 1/32). */
+function Layout.backbone(self: Layout, x: Tensor): Vec<Tensor> {
+    const e = "backbone.model.embedder.";
+    const s1 = self.conv(x, `${e}stem1`, 2, 1, OP_RELU);
+    const s2 = self.conv2(self.conv2(s1, `${e}stem2a`), `${e}stem2b`);
+    // The pool reads the stem padded by a row and a column of zeros (its values are at least 0 after ReLU).
+    const c = s1.shape[0]; const h = s1.shape[1];
+    const wide = concat([s1, zerosBeside(s1, 2, 1)], 2); const padded = concat([wide, zerosBeside(wide, 1, 1)], 1);
+    const pooled = pool2d(padded.reshape([1, c, h + 1, h + 1]), 2, 1, false).reshape([c, h, h]);
+    let y = self.conv(self.conv(concat([pooled, s2], 0), `${e}stem3`, 2, 1, OP_RELU), `${e}stem4`, 1, 1, OP_RELU);
+    let out: Vec<Tensor> = [];
+    for (let s: i64 = 0; self.w.named.has(`backbone.model.encoder.stages.${s}.blocks.0.aggregation.0.weight`); s += 1) {
+        const at = `backbone.model.encoder.stages.${s}.`;
+        if (self.w.named.has(`${at}downsample.weight`)) { y = self.conv(y, `${at}downsample`, 2, y.shape[0]); }
+        for (let b: i64 = 0; self.w.named.has(`${at}blocks.${b}.aggregation.0.weight`); b += 1) {
+            const k = `${at}blocks.${b}.`;
+            let parts: Vec<Tensor> = [y]; let z = y;
+            for (let l: i64 = 0; self.w.named.has(`${k}layers.${l}.weight`) || self.w.named.has(`${k}layers.${l}.conv1.weight`); l += 1) {
+                if (self.w.named.has(`${k}layers.${l}.conv1.weight`)) {
+                    const m = self.conv(z, `${k}layers.${l}.conv1`);
+                    z = self.conv(m, `${k}layers.${l}.conv2`, 1, m.shape[0], OP_RELU);
+                } else { z = self.conv(z, `${k}layers.${l}`, 1, 1, OP_RELU); }
+                parts.push(z);
+            }
+            const a = self.conv(self.conv(concat(parts, 0), `${k}aggregation.0`, 1, 1, OP_RELU), `${k}aggregation.1`, 1, 1, OP_RELU);
+            y = b > 0 ? plus(a, y) : a;
+        }
+        out.push(y);
+    }
+    return out;
+}
+
+/** A CSP block of RepVGG blocks over x (`name`: conv1 and its three bottlenecks, plus conv2). */
+function Layout.csp(self: Layout, x: Tensor, name: string): Tensor {
+    let a = silu(self.conv(x, `${name}.conv1`));
+    for (const i of range(0, 3)) {
+        const b = `${name}.bottlenecks.${i}.`;
+        a = silu(plus(self.conv(a, `${b}conv1`), self.conv(a, `${b}conv2`)));
+    }
+    return plus(a, silu(self.conv(x, `${name}.conv2`)));
+}
+/** The rows of a [c, h, w] map, one a pixel ([h w, c]). */
+function rowsOf(x: Tensor): Tensor { return x.reshape([x.shape[0], x.shape[1] * x.shape[2]]).permute([1, 0]).contiguous(); }
+/** The [c, h, w] map of rows ([h w, c]). */
+function mapOf(x: Tensor, h: i64, w: i64): Tensor { return x.permute([1, 0]).contiguous().reshape([x.shape[1], h, w]); }
+
+/** Attention of rows `q`, `k` (already with their positions) and `v` ([n, 256]), 8 heads, through `name` (q_proj,
+ * k_proj, v_proj, out_proj). */
+function Layout.attended(self: Layout, qk: Tensor, v: Tensor, name: string): Tensor {
+    const n = v.shape[0]; const head = DIM / HEADS;
+    const heads = (t: Tensor): Tensor => t.reshape([n, HEADS, head]).permute([1, 0, 2]).contiguous();
+    const a = Attention.attention(
+        heads(self.linear(qk, `${name}.q_proj`)), heads(self.linear(qk, `${name}.k_proj`)),
+        heads(self.linear(v, `${name}.v_proj`)), 1.0 / Math.sqrt(f64(head)), false, 0.0, TensorRandom.key(0u)
+    );
+    return self.linear(a.permute([1, 0, 2]).contiguous().reshape([n, DIM]), `${name}.out_proj`);
+}
+
+/** The encoder's attention layer over the 1/32 map x ([256, h, w]), with 2-d sine positions on q and k. */
+function Layout.aifi(self: Layout, x: Tensor): Tensor {
+    const h = x.shape[1]; const w = x.shape[2]; const n = h * w; const q = DIM / 4;
+    let pos: Vec<f32> = new Array(n * DIM).fill(0.0);
+    for (const y of range(0, h)) {
+        for (const c of range(0, w)) {
+            for (const i of range(0, q)) {
+                const omega = 1.0 / Math.pow(10000.0, f64(i) / f64(q)); const r = (y * w + c) * DIM;
+                pos[r + i] = Math.sin(f64(y) * omega); pos[r + q + i] = Math.cos(f64(y) * omega);
+                pos[r + 2 * q + i] = Math.sin(f64(c) * omega); pos[r + 3 * q + i] = Math.cos(f64(c) * omega);
+            }
+        }
+    }
+    const l = "encoder.encoder.0.layers.0.";
+    let t = rowsOf(x);
+    const qk = plus(t, placedOn(fromData([n, DIM], pos), self.gpu));
+    t = self.norm(plus(t, self.attended(qk, t, `${l}self_attn`)), `${l}self_attn_layer_norm`);
+    const f = self.linear(TensorLazy.lazy(self.linear(t, `${l}fc1`)).geluErf().eval(), `${l}fc2`);
+    t = self.norm(plus(t, f), `${l}final_layer_norm`);
+    return mapOf(t, h, w);
+}
+
+/** The detection of page x ([3, 800, 800] in [0, 1]): the last decoder layer's label logits, boxes and order logits. */
+function Layout.detected(self: Layout, x: Tensor): Detected throws string {
+    const feats = self.backbone(x);
+    let f: Vec<Tensor> = [];
+    for (const i of range(0, 3)) { f.push(self.conv(feats[i + 1], `encoder_input_proj.${i}`)); }
+    f[2] = self.aifi(f[2]);
+    // Top-down: the coarser map through its lateral, doubled, beside the finer; bottom-up: the finer halved beside it.
+    let top = silu(self.conv(f[2], "encoder.lateral_convs.0"));
+    let mid = self.csp(concat([nearest(top, f[1].shape[1], f[1].shape[2]), f[1]], 0), "encoder.fpn_blocks.0");
+    mid = silu(self.conv(mid, "encoder.lateral_convs.1"));
+    const fine = self.csp(concat([nearest(mid, f[0].shape[1], f[0].shape[2]), f[0]], 0), "encoder.fpn_blocks.1");
+    const p1 = self.csp(concat([silu(self.conv(fine, "encoder.downsample_convs.0", 2)), mid], 0), "encoder.pan_blocks.0");
+    const p2 = self.csp(concat([silu(self.conv(p1, "encoder.downsample_convs.1", 2)), top], 0), "encoder.pan_blocks.1");
+    const pan = [fine, p1, p2];
+    // The mask prototypes: each level to 64 channels at 1/8, summed, then at 1/4 with the backbone's first stage.
+    const m = "encoder.mask_feature_head.";
+    let sum = silu(self.conv(fine, `${m}scale_heads.0.layers.0`));
+    const up = (t: Tensor): Tensor => bilinear(t, 2 * t.shape[1], 2 * t.shape[2]);
+    sum = plus(sum, up(silu(self.conv(p1, `${m}scale_heads.1.layers.0`))));
+    sum = plus(sum, up(silu(self.conv(up(silu(self.conv(p2, `${m}scale_heads.2.layers.0`))), `${m}scale_heads.2.layers.2`))));
+    let mask = up(silu(self.conv(sum, `${m}output_conv`)));
+    mask = plus(mask, silu(self.conv(feats[0], "encoder.encoder_mask_lateral")));
+    mask = self.conv(silu(self.conv(mask, "encoder.encoder_mask_output.base_conv")), "encoder.encoder_mask_output.conv");
+    const mh = mask.shape[1]; const mw = mask.shape[2];
+    const protos = mask.reshape([PROTOTYPES, mh * mw]);
+    // The decoder's levels as rows, one after another.
+    let shapes: Vec<Vec<i64>> = []; let parts: Vec<Tensor> = [];
+    for (const i of range(0, 3)) {
+        const s = self.conv(pan[i], `decoder_input_proj.${i}`); shapes.push([s.shape[1], s.shape[2]]); parts.push(rowsOf(s));
+    }
+    const source = concat(parts, 0); const total = source.shape[0];
+    // An anchor (a pixel's centre, a side of 0.05 * 2^level) near an edge is not a query: its row is zeros. (The
+    // anchors' boxes are not read: the queries' first boxes are their masks'.)
+    let valid: Vec<f32> = [];
+    for (const [l, s] of shapes.entries()) {
+        for (const y of range(0, s[0])) {
+            for (const c of range(0, s[1])) {
+                const a = [(f64(c) + 0.5) / f64(s[1]), (f64(y) + 0.5) / f64(s[0]), 0.05 * Math.pow(2.0, f64(l)), 0.05 * Math.pow(2.0, f64(l))];
+                const ok = a.every(v => v > 0.01 && v < 0.99);
+                valid.push(ok ? 1.0 : 0.0);
+            }
+        }
+    }
+    const memory = TensorLazy.lazy(source).mul(TensorLazy.lazy(placedOn(fromData([total, 1], valid), self.gpu))).eval();
+    const output = self.norm(self.linear(memory, "enc_output.0"), "enc_output.1");
+    const scores = self.linear(output, "enc_score_head").flat(); const labels = LABELS.length;
+    let best: Vec<f64> = [];
+    for (const r of range(0, total)) {
+        let top1 = -1.0e30; for (const k of range(0, labels)) { top1 = Math.max(top1, f64(scores[r * labels + k])); }
+        best.push(top1);
+    }
+    const picked = topK(best, QUERIES);
+    const rows = output.host().flat();
+    let target: Vec<f32> = [];
+    for (const i of picked) { for (const c of range(0, DIM)) { target.push(rows[i * DIM + c]); } }
+    let h = placedOn(fromData([QUERIES, DIM], target), self.gpu);
+    // The queries' first boxes: the boxes of their masks.
+    const query = self.mlp(self.norm(h, "decoder_norm"), "mask_query_head", 3);
+    const masks = lazyMatmulIn(query, false, protos, false, F32).eval().host().flat();
+    let ref: Vec<f64> = [];
+    for (const q of range(0, QUERIES)) {
+        let x0 = 1.0e30; let y0 = 1.0e30; let x1 = 0.0; let y1 = 0.0; let any = false;
+        for (const y of range(0, mh)) {
+            for (const c of range(0, mw)) {
+                if (f64(masks[q * mh * mw + y * mw + c]) > 0.0) {
+                    any = true; x0 = Math.min(x0, f64(c)); y0 = Math.min(y0, f64(y));
+                    x1 = Math.max(x1, f64(c) + 1.0); y1 = Math.max(y1, f64(y) + 1.0);
+                }
+            }
+        }
+        if (!any) { x0 = 0.0; y0 = 0.0; x1 = 0.0; y1 = 0.0; }
+        const b = [(x0 + x1) / 2.0 / f64(mw), (y0 + y1) / 2.0 / f64(mh), (x1 - x0) / f64(mw), (y1 - y0) / f64(mh)];
+        for (const v of b) { ref.push(sigmoid(logit(v))); }
+    }
+    let starts: Vec<i64> = [0]; for (const s of shapes) { starts.push(starts[starts.length - 1] + s[0] * s[1]); }
+    for (const l of range(0, 6)) {
+        const at = `decoder.layers.${l}.`;
+        const pos = self.mlp(placedOn(fromData([QUERIES, 4], ref.map<f32>((v: f64, i: i64): f32 => v)), self.gpu), "decoder.query_pos_head", 2);
+        h = self.norm(plus(h, self.attended(plus(h, pos), h, `${at}self_attn`)), `${at}self_attn_layer_norm`);
+        const q = plus(h, pos);
+        const value = self.linear(source, `${at}encoder_attn.value_proj`).host().flat();
+        const offsets = self.linear(q, `${at}encoder_attn.sampling_offsets`).host().flat();
+        const weights = self.linear(q, `${at}encoder_attn.attention_weights`).host().flat();
+        const sampled = deformed(value, offsets, weights, ref, shapes, starts);
+        const cross = self.linear(placedOn(fromData([QUERIES, DIM], sampled), self.gpu), `${at}encoder_attn.output_proj`);
+        h = self.norm(plus(h, cross), `${at}encoder_attn_layer_norm`);
+        const ffn = self.linear(TensorLazy.lazy(self.linear(h, `${at}fc1`)).relu().eval(), `${at}fc2`);
+        h = self.norm(plus(h, ffn), `${at}final_layer_norm`);
+        const delta = self.mlp(h, "enc_bbox_head", 3).host().flat();
+        for (const i of range(0, 4 * QUERIES)) { ref[i] = sigmoid(f64(delta[i]) + logit(ref[i])); }
+    }
+    const out = self.norm(h, "decoder_norm");
+    const logits = self.linear(out, "enc_score_head").host().flat();
+    const pointer = self.linear(self.linear(out, "decoder_order_head.5"), "decoder_global_pointer.dense").host().flat();
+    const size = 64; let order: Vec<f64> = new Array(QUERIES * QUERIES).fill(0.0);
+    for (const i of range(0, QUERIES)) {
+        for (const j of range(0, QUERIES)) {
+            if (j <= i) { order[i * QUERIES + j] = -1.0e4; continue; }
+            let s = 0.0;
+            for (const d of range(0, size)) { s += f64(pointer[i * 2 * size + d]) * f64(pointer[j * 2 * size + size + d]); }
+            order[i * QUERIES + j] = s / Math.sqrt(f64(size));
+        }
+    }
+    return { logits: logits, boxes: ref, order: order };
+}
+
+function sigmoid(x: f64): f64 { return 1.0 / (1.0 + Math.exp(-x)); }
+/** The logit of x clamped to [1e-5, 1 - 1e-5] (inverse_sigmoid). */
+function logit(x: f64): f64 {
+    const c = Math.min(Math.max(x, 0.0), 1.0);
+    return Math.log(Math.max(c, 1.0e-5) / Math.max(1.0 - c, 1.0e-5));
+}
+/** The indices of the k largest of `v`, largest first. */
+function topK(v: Vec<f64>, k: i64): Vec<i64> {
+    let idx: Vec<i64> = []; for (const i of range(0, v.length)) { idx.push(i); }
+    idx.sort((a, b) => { return v[a] > v[b] || (v[a] === v[b] && a < b); });
+    return idx.slice(0, k);
+}
+/** Multi-scale deformable attention's sampling: for each query and head, the softmax of its 12 weights over the
+ * bilinear values (grid_sample, zeros outside, half-pixel centres) of its 4 points on each level, at its box's centre
+ * plus offsets / 4 times half its size. `value`: [total, 8 x 32] rows; returns [300, 256]. */
+function deformed(
+    value: Vec<f32>, offsets: Vec<f32>, weights: Vec<f32>, ref: Vec<f64>, shapes: Vec<Vec<i64>>, starts: Vec<i64>
+): Vec<f32> {
+    const head = DIM / HEADS; const taps = LEVELS * POINTS;
+    let out: Vec<f32> = new Array(QUERIES * DIM).fill(0.0);
+    for (const q of range(0, QUERIES)) {
+        const cx = ref[4 * q]; const cy = ref[4 * q + 1]; const bw = ref[4 * q + 2]; const bh = ref[4 * q + 3];
+        for (const hd of range(0, HEADS)) {
+            let a: Vec<f64> = []; let top = -1.0e30;
+            for (const t of range(0, taps)) { const v = f64(weights[(q * HEADS + hd) * taps + t]); a.push(v); top = Math.max(top, v); }
+            let sum = 0.0; for (const t of range(0, taps)) { a[t] = Math.exp(a[t] - top); sum += a[t]; }
+            let acc: Vec<f64> = new Array(head).fill(0.0);
+            for (const l of range(0, LEVELS)) {
+                const h = shapes[l][0]; const w = shapes[l][1];
+                for (const p of range(0, POINTS)) {
+                    const o = ((q * HEADS + hd) * LEVELS + l) * POINTS + p;
+                    const lx = cx + f64(offsets[2 * o]) / f64(POINTS) * bw * 0.5;
+                    const ly = cy + f64(offsets[2 * o + 1]) / f64(POINTS) * bh * 0.5;
+                    const wt = a[l * POINTS + p] / sum;
+                    const fx = lx * f64(w) - 0.5; const fy = ly * f64(h) - 0.5;
+                    const x0 = i64(Math.floor(fx)); const y0 = i64(Math.floor(fy));
+                    const dx = fx - f64(x0); const dy = fy - f64(y0);
+                    for (const iy of range(0, 2)) {
+                        for (const ix of range(0, 2)) {
+                            const yi = y0 + iy; const xi = x0 + ix;
+                            if (yi < 0 || yi >= h || xi < 0 || xi >= w) { continue; }
+                            const k = wt * (iy === 0 ? 1.0 - dy : dy) * (ix === 0 ? 1.0 - dx : dx);
+                            const r = (starts[l] + yi * w + xi) * DIM + hd * head;
+                            for (const d of range(0, head)) { acc[d] += k * f64(value[r + d]); }
+                        }
+                    }
+                }
+            }
+            for (const d of range(0, head)) { out[q * DIM + hd * head + d] = acc[d]; }
+        }
+    }
+    return out;
+}
+
+/** The pipeline's boxes from a detection on a page of `width` x `height`: the 300 best (query, label) pairs over
+ * THRESHOLD, NMS, a huge image dropped, boxes inside "large" labels' dropped, reading order, clipped to the page; then
+ * filter_overlap_boxes (references and slivers out, the smaller of two boxes overlapping 70 % out). */
+function filtered(d: Detected, width: i64, height: i64): Vec<Region> {
+    const labels = LABELS.length;
+    // The rank of each query in reading order: its votes of coming after the others.
+    let votes: Vec<f64> = new Array(QUERIES).fill(0.0);
+    for (const j of range(0, QUERIES)) {
+        for (const i of range(0, QUERIES)) {
+            if (i < j) { votes[j] += sigmoid(d.order[i * QUERIES + j]); }
+            if (i > j) { votes[j] += 1.0 - sigmoid(d.order[j * QUERIES + i]); }
+        }
+    }
+    let byVotes: Vec<i64> = []; for (const i of range(0, QUERIES)) { byVotes.push(i); }
+    byVotes.sort((a, b) => { return votes[a] < votes[b] || (votes[a] === votes[b] && a < b); });
+    let rank: Vec<i64> = new Array(QUERIES).fill(0); for (const [r, q] of byVotes.entries()) { rank[q] = r; }
+    let scores: Vec<f64> = []; for (const v of d.logits) { scores.push(sigmoid(f64(v))); }
+    // Boxes: [label, score, x0, y0, x1, y1, order].
+    let boxes: Vec<Vec<f64>> = [];
+    for (const k of topK(scores, QUERIES)) {
+        const s = scores[k]; if (s <= THRESHOLD) { continue; }
+        const q = k / labels; const b = d.boxes.slice(4 * q, 4 * q + 4);
+        boxes.push([f64(k % labels), s, (b[0] - b[2] / 2.0) * f64(width), (b[1] - b[3] / 2.0) * f64(height),
+            (b[0] + b[2] / 2.0) * f64(width), (b[1] + b[3] / 2.0) * f64(height), f64(rank[q])]);
+    }
+    boxes = nms(boxes);
+    if (boxes.length > 1) {
+        const limit = (width > height ? 0.82 : 0.93) * f64(width * height); const image = 14.0;
+        const kept = boxes.filter(b => b[0] !== image
+            || (Math.min(f64(width), b[4]) - Math.max(0.0, b[2])) * (Math.min(f64(height), b[5]) - Math.max(0.0, b[3])) <= limit);
+        if (kept.length > 0) { boxes = kept; }
+    }
+    let drop: Vec<bool> = new Array(boxes.length).fill(false);
+    for (const label of LARGE) {
+        for (const i of range(0, boxes.length)) {
+            for (const j of range(0, boxes.length)) {
+                if (i !== j && i64(boxes[j][0]) === label && inside(boxes[i], boxes[j], 0.9)) { drop[i] = true; }
+            }
+        }
+    }
+    let left: Vec<Vec<f64>> = [];
+    for (const i of range(0, boxes.length)) { if (!drop[i]) { left.push(boxes[i]); } }
+    boxes = left;
+    boxes.sort((a, b) => { return a[6] < b[6]; });
+    let regions: Vec<Region> = [];
+    for (const b of boxes) {
+        const box = [Math.max(0.0, b[2]), Math.max(0.0, b[3]), Math.min(f64(width), b[4]), Math.min(f64(height), b[5])];
+        if (box[2] <= box[0] || box[3] <= box[1]) { continue; }
+        regions.push({ label: LABELS[i64(b[0])], score: b[1], box: box });
+    }
+    return overlapped(regions);
+}
+/** PaddleX's NMS: by score, a box overlapping a kept one by SAME_IOU (same label) or OTHER_IOU (another) goes. */
+function nms(boxes: Vec<Vec<f64>>): Vec<Vec<f64>> {
+    let order: Vec<i64> = []; for (const i of range(0, boxes.length)) { order.push(i); }
+    order.sort((a, b) => { return boxes[a][1] > boxes[b][1]; });
+    let kept: Vec<Vec<f64>> = [];
+    for (const i of order) {
+        const b = boxes[i];
+        if (kept.some(k => iou(k, b) >= (k[0] === b[0] ? SAME_IOU : OTHER_IOU))) { continue; }
+        kept.push(b);
+    }
+    return kept;
+}
+/** PaddleX's IoU of [label, score, x0, y0, x1, y1] boxes, pixels counted inclusively (+1). */
+function iou(a: Vec<f64>, b: Vec<f64>): f64 {
+    const w = Math.max(0.0, Math.min(a[4], b[4]) - Math.max(a[2], b[2]) + 1.0);
+    const h = Math.max(0.0, Math.min(a[5], b[5]) - Math.max(a[3], b[3]) + 1.0);
+    const inter = w * h;
+    const area = (x: Vec<f64>): f64 => (x[4] - x[2] + 1.0) * (x[5] - x[3] + 1.0);
+    return inter / (area(a) + area(b) - inter);
+}
+/** Whether at least `share` of box a's area is inside box b. */
+function inside(a: Vec<f64>, b: Vec<f64>, share: f64): bool {
+    const area = (a[4] - a[2]) * (a[5] - a[3]);
+    const w = Math.max(0.0, Math.min(a[4], b[4]) - Math.max(a[2], b[2]));
+    const h = Math.max(0.0, Math.min(a[5], b[5]) - Math.max(a[3], b[3]));
+    return area > 0.0 && w * h / area >= share;
+}
+/** filter_overlap_boxes: references out; a box under 6 pixels a side out; of two boxes overlapping more than 70 % of the
+ * smaller, the smaller out, unless one is a picture, table, seal or chart and the other is not (a table over a
+ * picture keeps both); an inline formula half inside another box out. */
+function overlapped(all: Vec<Region>): Vec<Region> {
+    const boxes = all.filter(r => r.label !== "reference");
+    let drop: Vec<bool> = new Array(boxes.length).fill(false);
+    const area = (r: Region): f64 => Math.fabs((r.box[2] - r.box[0]) * (r.box[3] - r.box[1]));
+    const figures: Vec<string> = ["image", "table", "seal", "chart"];
+    for (const i of range(0, boxes.length)) {
+        const a = boxes[i];
+        if (a.box[2] - a.box[0] < 6.0 || a.box[3] - a.box[1] < 6.0) { drop[i] = true; }
+        for (const j of range(i + 1, boxes.length)) {
+            if (drop[i] || drop[j]) { continue; }
+            const b = boxes[j];
+            const w = Math.max(0.0, Math.min(a.box[2], b.box[2]) - Math.max(a.box[0], b.box[0]));
+            const h = Math.max(0.0, Math.min(a.box[3], b.box[3]) - Math.max(a.box[1], b.box[1]));
+            const small = Math.min(area(a), area(b)); const ratio = small > 0.0 ? w * h / small : 0.0;
+            if (a.label === "inline_formula" || b.label === "inline_formula") {
+                if (ratio > 0.5) {
+                    if (a.label === "inline_formula") { drop[i] = true; }
+                    if (b.label === "inline_formula") { drop[j] = true; }
+                    continue;
+                }
+            }
+            if (ratio > 0.7) {
+                const one = figures.includes(a.label) || figures.includes(b.label);
+                if (one && a.label !== b.label) {
+                    const both = figures.includes(a.label) && figures.includes(b.label);
+                    if ((a.label !== "table" && b.label !== "table") || both) { continue; }
+                }
+                if (area(a) >= area(b)) { drop[j] = true; } else { drop[i] = true; }
+            }
+        }
+    }
+    let kept: Vec<Region> = [];
+    for (const i of range(0, boxes.length)) { if (!drop[i]) { kept.push(boxes[i]); } }
+    return kept;
+}

@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The session: settings, and what a commit runs or puts back.
+import {ROLLBACKS} from "../core/metrics.vok";
+import {Engine} from "../core/engine.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {Statement} from "@vok/model/sql/ast";
+import {sessionZone, oracleZone} from "@vok/model/sql/types/types";
+import {Rows} from "@vok/model/sql/batch";
+import {HELD_LOCKS} from "./bind.vok";
+import {optionBool} from "./catalog/acl.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {Conn, msSetting, durationMs} from "./conn.vok";
+import {parseI64} from "vok/text";
+import {parse, syntaxError} from "@vok/model/sql/parse";
+import {systemLocale} from "./types/collation.vok";
+import {settingDefaults, hostSettingDenied} from "@vok/model/sql/catalog/gucs";
+import {} from "./foreign.vok";
+import {} from "./plcheck.vok";
+import {validCustomName} from "./select.vok";
+import {} from "./liveview.vok";
+import {} from "./foreignkey.vok";
+import {} from "./catalog/objtype.vok";
+import {} from "./catalog/opfamily.vok";
+import {isolationName, gucText} from "./session.vok";
+
+/** One projection owns both SHOW name and SHOW ALL. Values come from this session. */
+export function Conn.settings(self: Conn): Rows {
+    let isolation = isolationName(self.isolation); if (self.explicit) { isolation = isolationName(self.tx.isolation); }
+    let result: Rows = {
+        columns: ["name", "setting", "description"],
+        types: [{ kind: "text" }, { kind: "text" }, { kind: "text" }],
+        rows: [],
+        affected: 0,
+        declared: []
+    };
+    for (const pair of settingDefaults()) {
+        let v = pair[1];
+        // The settings this connection keeps: its values, not the defaults.
+        if (pair[0] === "default_transaction_isolation") {
+            v = isolationName(self.isolation);
+        } else if (pair[0] === "sql_dialect") {
+            v = self.dialect.name;
+        } else if (pair[0] === "statement_timeout") {
+            v = durationText(self.timeout);
+        }
+        else if (pair[0] === "transaction_isolation") {
+            v = isolation;
+        } else if (pair[0] === "transaction_read_only") {
+            v = self.readOnlyNow() ? "on" : "off";
+        } else if (pair[0] === "transaction_deferrable") {
+            v = self.explicit && (self.gucs.get("\u0001deferrable") ?? "") === "on" ? "on" : "off";
+        }
+        result.rows.push([{ kind: "text", v: pair[0] }, { kind: "text", v }, { kind: "text", v: "" }]);
+    }
+    return result;
+}
+/** A duration in ms as PostgreSQL shows it: in the largest unit that divides it (7s, 1min, 250ms). */
+function durationText(ms: i64): string {
+    if (ms === 0) { return "0"; }
+    const names = ["d", "h", "min", "s"];
+    const sizes: Vec<i64> = [86400000, 3600000, 60000, 1000];
+    for (const i of range(0, 4)) { if (ms % sizes[i] === 0) { return `${ms / sizes[i]}${names[i]}`; } }
+    return `${ms}ms`;
+}
+/** Puts back the settings of `text` (gucText); the undo entries stay. DateStyle follows its setting. */
+export function Conn.restoreGucs(self: mut Conn, text: string): void {
+    let g = new Map<string, string>();
+    for (const k of self.gucs.keys()) { if (k.startsWith("\u0001")) { g.set(k, self.gucs.get(k) ?? ""); } }
+    for (const entry of text.split("\u0003")) {
+        if (entry === "") { continue; }
+        const f = entry.split("\u0002");
+        g.set(f[0], f[1]);
+    }
+    self.gucs = g;
+    self.applyGucs();
+}
+/** Applies the settings that Dialect holds (DateStyle, IntervalStyle, extra_float_digits, TimeZone) from Conn.gucs. */
+function Conn.applyGucs(self: mut Conn): void {
+    const style = `datestyle = ${(self.gucs.get("datestyle") ?? "iso, mdy")}`;
+    const istyle = `intervalstyle = ${(self.gucs.get("intervalstyle") ?? "postgres")}`;
+    const digits = `extra_float_digits = ${(self.gucs.get("extra_float_digits") ?? "1")}`;
+    const zone = `timezone = ${(self.gucs.get("timezone") ?? "default")}`;
+    self.setting(style); self.setting(istyle); self.setting(digits); self.setting(zone);
+    if (self.dialect.name === "oracle") {
+        const oracleZoneSet = `time_zone = ${(self.gucs.get("time_zone") ?? "local")}`;
+        self.setting(oracleZoneSet);
+    }
+}
+/** A temporary table ON COMMIT DROP goes at its transaction's commit (at once outside a transaction block); one ON COMMIT
+ * DELETE ROWS is emptied at each commit. The session keeps their names in its settings. */
+export function Conn.onCommitMark(
+    self: mut Conn, e: mut Engine, s: Statement, backing: mut StatementBacking
+): bool throws DbError {
+    const name = s.table.toLowerCase();
+    if (s.action === "on commit drop") {
+        if (!self.explicit) {
+            self.onCommitSql(e, `DROP TABLE IF EXISTS ${name}`, backing);
+            return true;
+        }
+        const had = self.gucs.get("\u0001ondrop") ?? ""; self.gucs.set("\u0001ondrop", `${had}${name}\u0002`);
+    } else {
+        const had = self.gucs.get("\u0001ondelete") ?? "";
+        self.gucs.set("\u0001ondelete", `${had}${name}\u0002`);
+    }
+    return true;
+}
+export function Conn.onCommitRun(self: mut Conn, e: mut Engine, backing: mut StatementBacking): bool throws DbError {
+    const drops = self.gucs.get("\u0001ondrop") ?? ""; self.gucs.delete("\u0001ondrop");
+    for (const n of drops.split("\u0002")) {
+        if (n !== "") { self.onCommitSql(e, `DROP TABLE IF EXISTS ${n}`, backing); }
+    }
+    const deletes = self.gucs.get("\u0001ondelete") ?? ""; if (deletes === "") { return true; }
+    let kept = "";
+    for (const n of deletes.split("\u0002")) {
+        if (n === "" || e.schemaIn(self.tx, n) === undefined) { continue; }
+        kept += `${n}\u0002`;
+        self.onCommitSql(e, `TRUNCATE ${n}`, backing);
+    }
+    self.gucs.set("\u0001ondelete", kept);
+    return true;
+}
+function Conn.onCommitSql(
+    self: mut Conn, e: mut Engine, sql: string, backing: mut StatementBacking
+): bool throws DbError {
+    let stmts: Vec<Statement>;
+    try { stmts = parse(sql); } catch (m) { throw syntaxError(m); }
+    self.work(e, stmts[0], [], backing);
+    return true;
+}
+/** Keeps the settings at BEGIN, for ROLLBACK. */
+export function Conn.keepBegin(self: mut Conn): void {
+    self.gucs.delete("\u0001role");
+    const snapshot = gucText(self.gucs);
+    self.gucs.set("\u0001begin", snapshot);
+    self.gucs.set("\u0001role", self.role);
+}
+/** A COMMIT that fails: its transaction rolls back and the session ends it with ERROR. */
+export function Conn.abandonCommit(self: mut Conn, e: mut Engine, error: DbError): Rows throws DbError {
+    e.abandon(self.tx);
+    self.foreignEnd(e, false, "");
+    e.metrics.add(ROLLBACKS, 1);
+    self.endGucs(false);
+    e.metrics.ended(self.statsPid(), false);
+    throw error;
+}
+/** AND CHAIN: a new transaction with the ISOLATION, READ ONLY and DEFERRABLE of the one that ended. */
+export function Conn.chain(self: mut Conn, e: mut Engine, isolation: string, readOnly: bool, deferrable: string): void {
+    self.tx = e.begin();
+    self.tx.isolation = isolation;
+    self.explicit = true;
+    self.readOnly = readOnly;
+    self.savepoints = [];
+    self.keepBegin();
+    self.gucs.set("\u0001deferrable", deferrable);
+    self.currvals.set("\u0001queried", 0);
+}
+/** At the end of a transaction: rolled back, the settings of BEGIN come back; committed, those SET LOCAL replaced. The
+ * undo entries are dropped. */
+export function Conn.endGucs(self: mut Conn, committed: bool): void {
+    self.gucs.delete("\u0001ondrop");
+    // ROLLBACK also undoes a SET ROLE of the transaction, and its end a SET LOCAL ROLE.
+    const back = !committed || self.gucs.get("\u0001localrole") !== undefined;
+    const r = self.gucs.get("\u0001role");
+    if (r !== undefined) {
+        if (back && r !== self.role) { self.role = r; self.rolesAt = -1; }
+        self.gucs.delete("\u0001role");
+    }
+    // A ROLLBACK puts back the settings at BEGIN when the transaction changed them.
+    if (!committed) {
+        const kept = self.gucs.get("\u0001begin") ?? "";
+        if (kept !== "" && kept !== gucText(self.gucs)) { self.restoreGucs(kept); }
+    }
+    else {
+        const undo = self.gucs.get("\u0001local") ?? "";
+        for (const entry of undo.split("\u0003")) {
+            if (entry === "") { continue; }
+            const f = entry.split("\u0002");
+            if (f[1] === "\u0004") { self.gucs.delete(f[0]); } else { self.gucs.set(f[0], f[1]); }
+        }
+        if (undo !== "") { self.applyGucs(); }
+    }
+    let undoKeys: Vec<string> = [];
+    for (const k of self.gucs.keys()) { if (k.startsWith("\u0001") && k !== HELD_LOCKS) { undoKeys.push(k); } }
+    for (const k of undoKeys) { self.gucs.delete(k); }
+    // The transaction's locks end with it; the session's advisory locks stay.
+    let kept = "";
+    for (const l of (self.gucs.get(HELD_LOCKS) ?? "").split("\n")) { if (l.startsWith("s\t")) { kept += `${l}\n`; } }
+    self.gucs.set(HELD_LOCKS, kept);
+}
+/** A SET of a PostgreSQL parameter with a fixed set of values takes only one of them (22023). */
+export function Conn.settingFits(self: Conn, e: Engine, text0: string): bool throws DbError {
+    if (self.dialect.name === "oracle") {
+        // ALTER SESSION SET TIME_ZONE names a region, an offset, LOCAL or DBTIMEZONE (ORA-01882 for no such region).
+        const o = text0.trim(); const eq = o.byteIndexOf("=");
+        if (eq > 0 && o.byteSlice(0, eq).trim().toLowerCase() === "time_zone") {
+            let spec = o.byteSlice(eq + 1, o.byteLength).trim();
+            if (spec.byteLength >= 2 && spec.startsWith("'") && spec.endsWith("'")) {
+                spec = spec.byteSlice(1, spec.byteLength - 1);
+            }
+            if (oracleZone(spec, self.dialect) === undefined) {
+                if (spec.startsWith("+") || spec.startsWith("-")) {
+                    throw dbError({ kind: "sqlstate", state: "GZ1875" }, "time zone hour must be between -15 and 15");
+                }
+                throw dbError({ kind: "sqlstate", state: "GZ1882" }, "timezone region not found");
+            }
+        }
+        return true;
+    }
+    if (self.dialect.name !== "postgres") { return true; }
+    let text = text0.trim();
+    if (text.toLowerCase().startsWith("local ")) {
+        text = text.byteSlice(6, text.byteLength).trim();
+    } else if (text.toLowerCase().startsWith("session ")) {
+        text = text.byteSlice(8, text.byteLength).trim();
+    }
+    const t = text.toLowerCase();
+    const eq = t.byteIndexOf("=");
+    let to = t.byteIndexOf(" to ");
+    let skip: i64 = 4;
+    if (eq > 0 && (to < 0 || eq < to)) { to = eq; skip = 1; }
+    if (to <= 0) { return true; }
+    const name = t.byteSlice(0, to).trim();
+    const denied = hostSettingDenied(name);
+    if (denied !== undefined) { throw denied; }
+    let v = text.byteSlice(to + skip, text.byteLength).trim();
+    if (v.byteLength >= 2 && v.startsWith("'") && v.endsWith("'")) { v = v.byteSlice(1, v.byteLength - 1); }
+    const lv = v.toLowerCase();
+    let fits = true;
+    if (name === "password_encryption") { fits = lv === "md5" || lv === "scram-sha-256"; }
+    else if (name === "lc_messages" || name === "lc_monetary" || name === "lc_numeric" || name === "lc_time") {
+        fits = systemLocale(v);
+    }
+    else if (name === "timezone") { fits = sessionZone(v) !== undefined; }
+    else if (name === "statement_timeout") { fits = lv === "default" || durationMs(lv) !== undefined; }
+    else if (name === "extra_float_digits") {
+        const digits = parseI64(lv.replaceAll(" ", "")).valueOr(-99);
+        fits = lv === "default" || digits >= -15 && digits <= 3;
+    }
+    else if (name === "bytea_output") { fits = lv === "hex" || lv === "escape" || lv === "default"; }
+    else if (name === "intervalstyle") {
+        fits = ["postgres", "postgres_verbose", "sql_standard", "iso_8601", "default"].includes(lv);
+    }
+    else if (name === "datestyle") {
+        const known = [
+            "", "mdy", "us", "noneuropean", "default", "dmy", "euro", "european", "ymd", "german", "iso", "postgres",
+            "sql"
+        ];
+        for (const word of lv.replaceAll(",", " ").split(" ")) { if (!known.includes(word)) { fits = false; } }
+    }
+    else if (name === "default_toast_compression") { fits = lv === "pglz" || lv === "lz4" || lv === "default"; }
+    else if (name === "default_with_oids" && optionBool(v) === 1) {
+        throw dbError({ kind: "sqlstate", state: "0A000" }, "tables declared WITH OIDS are not supported");
+    }
+    else if (name.includes(".") && !validCustomName(name)) {
+        throw dbError(
+            { kind: "sqlstate", state: "42602" },
+            `invalid configuration parameter name "${name.replaceAll(" . ", ".").replaceAll("\"", "")}"`
+        );
+    }
+    else if (name === "vacuum_cost_delay") {
+        const us = msSetting(v);
+        if (us !== undefined) {
+            if (us < 0.0 || us > 100000.0) {
+                const ms = us / 1000.0; const shown = ms === f64(i64(ms)) ? `${i64(ms)}` : `${ms}`;
+                throw dbError(
+                    { kind: "query", cause: { kind: "invalid_parameter" } },
+                    `${shown} ms is outside the valid range for parameter "vacuum_cost_delay" (0 .. 100)`
+                );
+            }
+        } else { fits = false; }
+    }
+    else if (name === "default_table_access_method") {
+        fits = lv === "heap" || (lv !== "" && e.objectIn(self.tx, "pg access method", lv) !== undefined);
+    }
+    else if (
+        name.endsWith("_cost")
+            && (
+                name.startsWith("seq_")
+                    || name.startsWith("random_")
+                    || name.startsWith("cpu_")
+                    || name.startsWith("parallel_")
+            )
+    ) {
+        fits = lv !== "nan";
+    }
+    if (fits) { return true; }
+    throw dbError(
+        { kind: "query", cause: { kind: "invalid_parameter" } }, `invalid value for parameter "${name}": "${v}"`
+    );
+}

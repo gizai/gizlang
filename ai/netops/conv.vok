@@ -1,0 +1,986 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/netops/conv: convolution and pooling in 1, 2 and 3 dimensions.
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import * as Math from "vok/math";
+import {BF16, F32, Tensor, concat, elements, fromData, ones, placed, zeros} from "../tensor/core.vok";
+import {blocks256, gpuOf, keyOf} from "../tensor/gpu.vok";
+import {Post, acted, rowsOf} from "../tensor/host.vok";
+import {Lazy, OP_GELU, OP_GELU_ERF, OP_RELU, OP_SIGMOID, Product, lazy, lazyProduct} from "../tensor/lazy.vok";
+import * as Task from "vok/task";
+import {lazyMatmul, lazyMatmulIn} from "../tensor/core.vok";
+import {key} from "../tensor/random.vok";
+import * as Tile from "../tile/ir.vok";
+import {ELEMENTS, each, eachRun, kernel, room} from "../tile/launch.vok";
+import {together} from "./rows.vok";
+
+// ---- Convolution and pooling -------------------------------------------------------------
+// Each kernel here is a program of ELEMENTS flat output elements e (I64 or I32 tiles), computed from integer index
+// arithmetic on e and gathers (a gather at -1 reads 0): on the host the same program, the same bits. I32 index math
+// divides by constants with a multiply and a shift.
+/** An I32 constant, and the gather of `t` at I32 flat indices. */
+function int(p: Tile.Program, v: i64): Tile.Tile { return p.integer(v, [1, 1], Tile.I32); }
+function pick(t: Tile.In, at: Tile.Tile): Tile.Tile { return t.gather(at.to(Tile.I64)); }
+/** Whether 0 <= y < h and 0 <= x < w. */
+function within(p: Tile.Program, y: Tile.Tile, h: i64, x: Tile.Tile, w: i64): Tile.Tile {
+    return y.ge(int(p, 0)).and(y.lt(int(p, h))).and(x.ge(int(p, 0))).and(x.lt(int(p, w)));
+}
+/** The window origin t / stride where t = y - i is at least 0, a multiple of stride and below `count` windows, else
+ * -1 (`ok` takes whether). */
+function origin(p: Tile.Program, t: Tile.Tile, stride: i64, count: i64): Vec<Tile.Tile> {
+    const z = p.integer(0); const ok0 = t.ge(z); const safe = ok0.select(t, z); const s = p.integer(stride);
+    return [safe.div(s), ok0.and(safe.rem(s).eq(z)).and(safe.div(s).lt(p.integer(count)))];
+}
+function ints(a: Vec<f64>): Vec<i64> { return a.map((v: f64): i64 => i64(v)); }
+function floats(a: Vec<i64>): Vec<f64> { return a.map((v: i64): f64 => f64(v)); }
+/** The first largest value of the window at `base` and its flat index into x. */
+function windowMax(p: Tile.Program, X: Tile.In, base: Tile.Tile, w: i64, size: i64): Vec<Tile.Tile> {
+    let best = base; let value = X.gather(base);
+    for (const q of range(1, size * size)) {
+        const at = base.add(p.integer((q / size) * w + q % size)); const v = X.gather(at); const wins = v.gt(value);
+        best = wins.select(at, best); value = wins.select(v, value);
+    }
+    return [value, best];
+}
+/** The patches of x (n, c, h, w) under a kh x kw window at `stride` with `pad`
+ * zeros around: (n * oh * ow, c * kh * kw), so a convolution is one matmul. */
+export function im2col(x: Tensor, kh: i64, kw: i64, stride: i64, pad: i64): Tensor {
+    assert(x.shape.length === 4);
+    const n = x.shape[0]; const c = x.shape[1]; const h = x.shape[2]; const w = x.shape[3];
+    const oh = (h + 2 * pad - kh) / stride + 1; const ow = (w + 2 * pad - kw) / stride + 1;
+    const xs = x.cast(F32);
+    return eachRun(IM2COL, room(xs, [n * oh * ow, c * kh * kw]), [xs], floats([c, h, w, kh, kw, stride, pad, oh, ow]));
+}
+const IM2COL = kernel((p, a): void => {
+    const d = ints(a); const c = d[0]; const h = d[1]; const w = d[2]; const kh = d[3]; const kw = d[4];
+    const stride = d[5]; const pad = d[6]; const oh = d[7]; const ow = d[8]; const X = p.read(1, [ELEMENTS]);
+    const z = (v: i64): Tile.Tile => int(p, v);
+    each(p, (e): Tile.Tile => {
+        const cols = c * kh * kw; const r = e.div(z(cols)); const q = e.rem(z(cols));
+        const b = r.div(z(oh * ow)); const oy = r.div(z(ow)).rem(z(oh)); const ox = r.rem(z(ow));
+        const ch = q.div(z(kh * kw)); const i = q.div(z(kw)).rem(z(kh)); const j = q.rem(z(kw));
+        const y = oy.mul(z(stride)).add(i).sub(z(pad)); const xx = ox.mul(z(stride)).add(j).sub(z(pad));
+        return pick(X, within(p, y, h, xx, w).select(b.mul(z(c)).add(ch).mul(z(h)).add(y).mul(z(w)).add(xx), z(-1)));
+    }, Tile.I32);
+});
+/** The patches of x ([c, h, w]) under a kh x kw window (stride 1, `pad` zeros around) for output rows r0 to r1, laid
+ * by patch entry: [c kh kw, (r1 - r0) ow] of `dtype` (ow = w + 2 pad - kw + 1), entry (ch kh kw + i kw + j,
+ * (oy - r0) ow + ox) = x[ch, oy + i - pad, ox + j - pad]. W [o, c kh kw] times it is the convolution's rows r0 to r1,
+ * channel first, with no padded copy of x; on a GPU its reads and its writes both run along pixels. */
+export function patchRows(x: Tensor, kh: i64, kw: i64, pad: i64, r0: i64, r1: i64, dtype: i64): Tensor {
+    assert(x.shape.length === 3 && r0 >= 0 && r0 <= r1);
+    const c = x.shape[0]; const h = x.shape[1]; const w = x.shape[2];
+    const ow = w + 2 * pad - kw + 1; const cols = c * kh * kw; const pixels = (r1 - r0) * ow;
+    const p2 = x.placement();
+    if (p2 !== undefined) {
+        const dims = [c, h, w, kh, kw, pad, p2.dtype, dtype];
+        const kernel = p2.gpu.compile(`patch rows${keyOf(dims)}`, (): Kernel => { return patchRowsKernel(dims); });
+        const out = p2.gpu.bytes(cols * pixels * K.sizeOf(dtype));
+        const span = 256 * patchPer(ow); const pieces = (pixels + span - 1) / span;
+        if (cols * pixels > 0) { p2.gpu.run(kernel, cols * pieces, 256, [out, p2.buffer], [u64(r0), u64(r1 - r0)]); }
+        return placed([cols, pixels], p2.gpu, out, dtype);
+    }
+    let data: Vec<f32> = new Array(cols * pixels).fill(0.0);
+    const xFlat = x.flat();
+    for (const q of range(0, cols)) {
+        const ch = q / (kh * kw); const i = (q / kw) % kh; const j = q % kw;
+        for (const p of range(0, pixels)) {
+            const y = r0 + p / ow + i - pad; const xx = p % ow + j - pad;
+            if (y >= 0 && y < h && xx >= 0 && xx < w) { data[q * pixels + p] = xFlat[(ch * h + y) * w + xx]; }
+        }
+    }
+    return fromData([cols, pixels], data);
+}
+/** The most bytes of patches that lazyConv builds at once on a GPU. */
+const PATCH_MOST: i64 = 268435456;
+/** w ([o, c kh kw]) times the patches of x ([c, h, w]) under a kh x kw window at stride 1 with `pad` zeros around
+ * (patchRows): the convolution, [o, oh ow] channel first, not yet computed, so its bias and what follows run in the
+ * product's store. On NVIDIA's matrix cores (BF16, 3 x 3, pad 1, w a multiple of 8) the product reads the patches
+ * from x as it copies them (Product.patch, patchFetch), so they are never stored; elsewhere they are built first, at
+ * most PATCH_MOST bytes at once (a larger convolution is computed in pieces of output rows). */
+export function lazyConv(w: Tensor, x: Tensor, kh: i64, kw: i64, pad: i64, compute: i64): Lazy {
+    assert(x.shape.length === 3 && w.shape.length === 2 && w.shape[1] === x.shape[0] * kh * kw);
+    const c = x.shape[0]; const h = x.shape[1]; const wd = x.shape[2];
+    const p = x.placement();
+    if (p !== undefined) {
+        const bf16 = compute === BF16 || (compute < 0 && p.dtype === BF16);
+        if (
+            kh === 3
+                && kw === 3
+                && pad === 1
+                && wd % 8 === 0
+                && bf16
+                && p.gpu.kind === "cuda"
+                && K.hasMma(p.gpu.kind, p.gpu.arch)
+        ) {
+            const image = p.dtype === BF16 ? x : x.cast(BF16);
+            const shape = [w.shape[0], h * wd];
+            const product: Product = {
+                a: w,
+                ta: false,
+                b: image,
+                tb: false,
+                m: w.shape[0],
+                k: c * 9,
+                n: h * wd,
+                compute: compute,
+                low: [],
+                lowAt: -1,
+                patch: [c, h, wd, 3, 3, 1]
+            };
+            return lazyProduct(shape, product);
+        }
+    }
+    if (p === undefined) { return conv2d(x, w, zeros([0]), window(kh, 1, pad), compute); }
+    const dtype = compute >= 0 ? compute : x.dtype();
+    const oh = h + 2 * pad - kh + 1; const row = w.shape[1] * (wd + 2 * pad - kw + 1) * K.sizeOf(dtype);
+    if (row * oh <= PATCH_MOST) {
+        return lazyMatmulIn(w, false, patchRows(x, kh, kw, pad, 0, oh, dtype), false, compute);
+    }
+    // A large picture on a card that a model fills: its patches a piece of output rows at a time.
+    const step = Math.maxI64(1, PATCH_MOST / row); let parts: Vec<Tensor> = [];
+    for (const piece of range(0, (oh + step - 1) / step)) {
+        const from = piece * step;
+        const product = lazyMatmulIn(w, false, patchRows(x, kh, kw, pad, from, Math.minI64(oh, from + step), dtype), false, compute);
+        // In F32, as the whole product hands its sums to what follows (a bias, a cast) before any rounding.
+        parts.push(product.evalIn(F32));
+    }
+    return lazy(concat(parts, 1));
+}
+// ---- The 2-d convolution ---------------------------------------------------------------------------------------
+/** How a 2-d convolution reads its picture: a kh x kw window every `stride` pixels over zeros around (`top`, `left`,
+ * `bottom`, `right`), each of `groups` groups of output channels reading its own share of the input channels, and the
+ * activation of each output (`act`: OP_RELU, OP_GELU, OP_GELU_ERF, OP_SIGMOID of ../tensor/lazy.vok; 0 for none). */
+export type Conv2d = {
+    kh: i64; kw: i64; stride: i64; top: i64; left: i64; bottom: i64; right: i64; groups: i64; act: i64;
+};
+/** A k x k window at `stride` with `pad` zeros on every side (unset: (k - 1) / 2, the pad that keeps a picture's size
+ * at stride 1). */
+export function window(k: i64, stride: i64 = 1, pad: i64 = -1, groups: i64 = 1): Conv2d {
+    const p = pad < 0 ? (k - 1) / 2 : pad;
+    return { kh: k, kw: k, stride: stride, top: p, left: p, bottom: p, right: p, groups: groups, act: 0 };
+}
+/** This window over other zeros around, and with an activation of its outputs. */
+export function Conv2d.pads(self: Conv2d, top: i64, left: i64, bottom: i64, right: i64): Conv2d {
+    return { ...self, top: top, left: left, bottom: bottom, right: right };
+}
+export function Conv2d.then(self: Conv2d, act: i64): Conv2d { return { ...self, act: act }; }
+/** The output rows of a picture of h rows, and the output columns of one of w columns. */
+export function Conv2d.rows(self: Conv2d, h: i64): i64 { return (h + self.top + self.bottom - self.kh) / self.stride + 1; }
+export function Conv2d.columns(self: Conv2d, w: i64): i64 {
+    return (w + self.left + self.right - self.kw) / self.stride + 1;
+}
+/** A 1 x 1 convolution of whole pictures that reads another's outputs: its weights w ([o, c] in any shape of o
+ * rows), bias b ([o]; none when empty) and activation `act` (as Conv2d.act). */
+export type Then = { w: Tensor; b: Tensor; act: i64; };
+/** The convolution of x ([c, h, w]) by w ([o, c / groups, kh, kw] in any shape of o rows) plus b ([o]; none when
+ * empty), then `how.act`, then each 1 x 1 convolution of `then` in turn: [o, rows columns] channel first (o the
+ * last convolution's), not yet computed where a GPU computes it, so what follows
+ * (a residual, a cast) runs in its store. Every 2-d convolution of gizai is this one.
+ *
+ * On the host it is one kernel (hostConv) over the picture kept pixel first: a pixel's outputs are its patch times
+ * the weights' panels (packed once: `packed`), the sums start at the bias and the activation is applied as they are
+ * stored. The result is that buffer read channel first (a view), and the next convolution reads it as it is. On a GPU a 1 x 1 window is a product with the picture, a
+ * stride-1 window lazyConv (NVIDIA's matrix cores read the patches from the picture), a 3 x 3 window at stride 2 a
+ * 2 x 2 window over the picture's four row and column parities (stride2, halved: a quarter of the stride-1
+ * products; w may be halved already, 16 c a row), another window im2col's patches, and a channel alone (groups = c
+ * = o) the sum of its taps over the picture moved by each. `compute` is the products' dtype on a GPU (-1: the
+ * picture's). */
+export function conv2d(
+    x: Tensor, w: Tensor, b: Tensor, how: Conv2d, compute: i64 = -1, then: Vec<Then> = []
+): Lazy {
+    assert(x.shape.length === 3 && how.groups > 0 && x.shape[0] % how.groups === 0);
+    const c = x.shape[0]; const h = x.shape[1]; const wd = x.shape[2]; const o = w.shape[0];
+    const taps = how.kh * how.kw; const per = c / how.groups;
+    const oh = how.rows(h); const ow = how.columns(wd);
+    const halvedAlready = how.groups === 1 && how.stride === 2 && taps === 9 && w.size() === o * c * 16;
+    assert(halvedAlready || w.size() === o * per * taps);
+    assert(b.size() === 0 || b.size() === o);
+    if (x.isHost() && !halvedAlready) {
+        // Weights that wait on a card are read here: the picture says where the convolution runs.
+        const bias: Vec<f32> = b.size() === 0 ? [] : b.host().cast(F32).flat();
+        // The picture pixel first: itself when the convolution before left it so. The outputs are pixel first too,
+        // read channel first as a view, so a chain of convolutions and what runs between them moves no picture.
+        const pixelFirst = x.cast(F32).permute([1, 2, 0]).flat();
+        const last = then.length > 0 ? then[then.length - 1].w.shape[0] : o;
+        return lazy(
+            fromData([oh * ow, last], hostConv(pixelFirst, c, h, wd, w, o, bias, how, stagesOf(o, then))).permute([1, 0])
+        );
+    }
+    if (then.length > 0) {
+        // On a GPU each convolution of the chain is a kernel of its own.
+        let y = conv2d(x, w, b, how, compute);
+        for (const t of then) {
+            const from = y.evalIn(compute >= 0 ? compute : x.dtype());
+            y = conv2d(from.reshape([from.shape[0], oh, ow]), t.w, t.b, window(1).then(t.act), compute);
+        }
+        return y;
+    }
+    let y = lazy(x);
+    if (how.groups === 1) {
+        if (taps === 1 && how.stride === 1 && how.top + how.left + how.bottom + how.right === 0) {
+            y = lazyMatmulIn(w.reshape([o, c]), false, x.reshape([c, h * wd]), false, compute);
+        } else if (how.stride === 1) {
+            // lazyConv's own zeros are the pad every side has; a side with more gets its zeros here.
+            const p = Math.minI64(Math.minI64(how.top, how.bottom), Math.minI64(how.left, how.right));
+            const around = zerosAround(x, how.top - p, how.left - p, how.bottom - p, how.right - p);
+            y = lazyConv(w.reshape([o, c * taps]), around, how.kh, how.kw, p, compute);
+        } else if (how.stride === 2 && how.kh === 3 && how.kw === 3) {
+            // The parities need 2 (rows + 1) rows: the window's zeros, and one more row where that sum is odd.
+            const around = zerosAround(
+                x, how.top, how.left, 2 * (oh + 1) - h - how.top, 2 * (ow + 1) - wd - how.left
+            );
+            y = lazyConv(halvedAlready ? w.reshape([o, 16 * c]) : halved(w, c), stride2(around), 2, 2, 0, compute);
+        } else {
+            const around = zerosAround(x, how.top, how.left, how.bottom, how.right);
+            const cols = im2col(around.reshape([1, c, around.shape[1], around.shape[2]]), how.kh, how.kw, how.stride, 0);
+            y = lazyMatmulIn(w.reshape([o, c * taps]), false, cols, true, compute);
+        }
+    } else if (how.groups === c && o === c && how.stride === 1) {
+        // A channel alone at stride 1: each tap is the padded picture moved by it, times the tap's value a channel.
+        const around = zerosAround(x, how.top, how.left, how.bottom, how.right); const each = w.reshape([c, taps]);
+        let sum = around;
+        for (const t of range(0, taps)) {
+            const moved = around.slice(1, t / how.kw, t / how.kw + oh).slice(2, t % how.kw, t % how.kw + ow);
+            const part = moved.mul(each.slice(1, t, t + 1).reshape([c, 1, 1]));
+            sum = t === 0 ? part : sum.add(part);
+        }
+        y = lazy(sum.reshape([c, oh * ow]));
+    } else if (how.groups === c && o === c) {
+        const around = zerosAround(x, how.top, how.left, how.bottom, how.right);
+        const cols = im2col(around.reshape([1, c, around.shape[1], around.shape[2]]), how.kh, how.kw, how.stride, 0);
+        y = lazy(cols.reshape([oh * ow, c, taps]).mul(w.reshape([c, taps])).sumTo([oh * ow, c, 1]).reshape([oh * ow, c])
+            .permute([1, 0]));
+    } else {
+        // Groups of several channels: each group is a convolution of its own channels.
+        const rows = o / how.groups; const flat = w.reshape([o, per * taps]); let parts: Vec<Tensor> = [];
+        for (const g of range(0, how.groups)) {
+            parts.push(
+                conv2d(
+                    x.slice(0, g * per, (g + 1) * per), flat.slice(0, g * rows, (g + 1) * rows), zeros([0]),
+                    { ...how, groups: 1, act: 0 }, compute
+                ).evalIn(F32)
+            );
+        }
+        y = lazy(concat(parts, 0));
+    }
+    if (b.size() > 0) { y = y.add(lazy(b.reshape([o, 1]))); }
+    if (how.act === OP_RELU) { return y.relu(); }
+    if (how.act === OP_GELU) { return y.gelu(); }
+    if (how.act === OP_GELU_ERF) { return y.geluErf(); }
+    if (how.act === OP_SIGMOID) { return y.sigmoid(); }
+    assert(how.act === 0);
+    return y;
+}
+/** `n` zeros beside x along `axis`: x's shape with n there, where x is and of its dtype. */
+export function zerosBeside(x: Tensor, axis: i64, n: i64): Tensor {
+    let shape: Vec<i64> = [];
+    for (const i of range(0, x.shape.length)) { shape.push(i === axis ? n : x.shape[i]); }
+    const g = x.gpu();
+    if (g !== undefined) {
+        // Zeroed on the card (zero is every dtype's 0): made on the host, the zeros went over the bus and were cast.
+        const bytes = elements(shape) * K.sizeOf(x.dtype()); const out = g.bytes(bytes);
+        g.zero(out, 0, (bytes + 3) / 4);
+        return placed(shape, g, out, x.dtype());
+    }
+    return zeros(shape);
+}
+/** x ([c, h, w]) with rows of zeros above and below and columns of zeros left and right. */
+function zerosAround(x: Tensor, top: i64, left: i64, bottom: i64, right: i64): Tensor {
+    assert(top >= 0 && left >= 0 && bottom >= 0 && right >= 0);
+    let y = x;
+    if (top + bottom > 0) {
+        let parts: Vec<Tensor> = [];
+        if (top > 0) { parts.push(zerosBeside(y, 1, top)); }
+        parts.push(y);
+        if (bottom > 0) { parts.push(zerosBeside(y, 1, bottom)); }
+        y = concat(parts, 1, x.dtype());
+    }
+    if (left + right > 0) {
+        let parts: Vec<Tensor> = [];
+        if (left > 0) { parts.push(zerosBeside(y, 2, left)); }
+        parts.push(y);
+        if (right > 0) { parts.push(zerosBeside(y, 2, right)); }
+        y = concat(parts, 2, x.dtype());
+    }
+    return y;
+}
+/** x ([c, h, w], h and w even) as [4 c, h / 2, w / 2] channels (c, row parity, column parity): channel 4 k + 2 r + s
+ * holds x[k, 2 i + r, 2 j + s]. */
+function stride2(x: Tensor): Tensor {
+    const c = x.shape[0]; const h = x.shape[1] / 2; const w = x.shape[2] / 2;
+    return x.reshape([c, h, 2, w, 2]).permute([0, 2, 4, 1, 3]).reshape([4 * c, h, w]);
+}
+/** The 3 x 3 weights w ([o, c 9]) as the 2 x 2 weights ([o, c 16]) over stride2's channels: tap (a, b) = (2 u + r,
+ * 2 v + s) of channel (r, s) at offset (u, v); the 4 x 4's last row and column are zeros. A model whose weights stay
+ * on a card halves them once, at load. */
+export function halved(w: Tensor, c: i64): Tensor {
+    const o = w.shape[0];
+    const t = w.reshape([o, c, 3, 3]);
+    const wide = concat([t, zerosBeside(t, 3, 1)], 3, t.dtype());
+    const z = concat([wide, zerosBeside(wide, 2, 1)], 2, t.dtype());
+    return z.reshape([o, c, 2, 2, 2, 2]).permute([0, 1, 3, 5, 2, 4]).reshape([o, c * 16]);
+}
+/** The f32 values of the largest block that the allocator keeps when freed without a map of its own (64 KiB). */
+const KEPT: i64 = 16384;
+/** The weights w ([o, c, kh, kw]) of a convolution of whole pictures (groups = 1) as the host kernel reads them:
+ * channel last ([o, kh, kw, c]: a pixel's channels together) with the panels of that matrix as a product's B
+ * (Tensor.packed). conv2d packs weights that are not; a model that keeps its weights on the host packs them once,
+ * at load. */
+export function packed(w: Tensor): Tensor {
+    assert(w.shape.length === 4);
+    return w.host().cast(F32).permute([0, 2, 3, 1]).packed(true);
+}
+/** A stage of a host convolution's chain: the panels of its weights ([k, o] packed), and its bias and activation. */
+type Stage = { bp: Vec<f32>; k: i64; o: i64; post: Post; };
+/** The bias b of o outputs as a product's Post: a value for each column of the panels. */
+function biased(b: Vec<f32>, o: i64, act: i64): Post {
+    let init: Vec<f32> = [];
+    if (b.length > 0) { init = new Array((o + 31) / 32 * 32).fill(0.0); for (const r of range(0, o)) { init[r] = b[r]; } }
+    return { init: init, act: act };
+}
+/** The convolutions `then` as stages after one of o outputs. */
+function stagesOf(o: i64, then: Vec<Then>): Vec<Stage> {
+    let stages: Vec<Stage> = []; let k = o;
+    for (const t of then) {
+        const to = t.w.shape[0]; assert(t.w.size() === to * k && (t.b.size() === 0 || t.b.size() === to));
+        const kept = t.w.panels();
+        stages.push({
+            bp: kept.length > 0 ? kept : packed(t.w.reshape([to, k, 1, 1])).panels(), k: k, o: to,
+            post: biased(t.b.size() === 0 ? [] : t.b.host().cast(F32).flat(), to, t.act)
+        });
+        k = to;
+    }
+    return stages;
+}
+/** y ([n, _], a block of pixels' outputs) through each stage: [n, the last stage's outputs]. */
+function staged(y: Vec<f32>, n: i64, stages: Vec<Stage>): Vec<f32> {
+    let out = y;
+    for (const s of stages) { out = rowsOf(out, s.k, 1, s.bp, s.k, s.o, 0, n, s.post); }
+    return out;
+}
+/** conv2d on the host: x pixel first ([h, w, c]) by w from bias `b` (empty: 0), then how.act, then each stage;
+ * pixel first too ([rows columns, the last outputs]). A pixel's outputs are one row of a matrix product: its patch
+ * (kh runs of kw c values of the picture) times the weights' panels. A block of pixels goes through the window and
+ * every stage on one core, in its cache: a 1 x 1 window packs nothing, the weights are packed once, and the outputs
+ * between two stages (four times the channels in an inverted bottleneck) are never a picture in memory. A channel
+ * alone (groups = c = o) is its own kernel (channelRows). The sums are f32 fused multiply-adds in the order (row,
+ * column, channel) of the window. */
+function hostConv(
+    x: Vec<f32>, c: i64, h: i64, wd: i64, w: Tensor, o: i64, b: Vec<f32>, how: Conv2d, stages: Vec<Stage>
+): Vec<f32> {
+    const taps = how.kh * how.kw; const per = c / how.groups;
+    const oh = how.rows(h); const ow = how.columns(wd); const pixels = oh * ow;
+    if (o === 0 || pixels <= 0) { return []; }
+    const last = stages.length > 0 ? stages[stages.length - 1].o : o;
+    // The MACs of the stages, and the widest row between them.
+    let work: i64 = 0; let widest = o;
+    for (const s of stages) { work += pixels * s.k * s.o; widest = Math.maxI64(widest, s.o); }
+    // A task's outputs fit a block that the allocator keeps (KEPT), and its rows between stages the core's cache.
+    // Every core has a block: a picture of few pixels (7 x 7 of 880 channels) is still work for all of them.
+    const share = ((pixels + Math.maxI64(Task.cores(), 1) - 1) / Math.maxI64(Task.cores(), 1) + 5) / 6 * 6;
+    const most = Math.maxI64(6, Math.minI64(Math.minI64(96, share), Math.minI64(KEPT / last, 32768 / widest)) / 6 * 6);
+    if (how.groups === 1) {
+        const kept = w.panels();
+        const bp = kept.length > 0 ? kept : packed(w.reshape([o, c, how.kh, how.kw])).panels();
+        const k = taps * c; const post = biased(b, o, how.act);
+        // A window of one pixel: the picture is the patches.
+        const whole = taps === 1 && how.stride === 1 && how.top + how.left + how.bottom + how.right === 0;
+        const some = (p0: i64, p1: i64): Vec<f32> => {
+            if (whole) { return staged(rowsOf(x, k, 1, bp, k, o, p0, p1, post), p1 - p0, stages); }
+            return staged(rowsOf(patches(x, c, h, wd, 0, c, how, p0, p1), k, 1, bp, k, o, 0, p1 - p0, post), p1 - p0, stages);
+        };
+        // A block's patches stay in the core's cache too (128 KiB).
+        const block = Math.maxI64(6, Math.minI64(most, 32768 / k / 6 * 6));
+        if (pixels <= block || pixels * k * o + work < (1 << 21)) { return some(0, pixels); }
+        return Task.fill(pixels * last, block * last, (start: i64): Vec<f32> => {
+            return some(start / last, Math.minI64(pixels, start / last + block));
+        });
+    }
+    if (how.groups === c && o === c) {
+        // The taps of every channel together: [taps, c].
+        const each = w.host().cast(F32).reshape([c, taps]).permute([1, 0]).flat();
+        const some = (y0: i64, y1: i64): Vec<f32> => {
+            return staged(channelRows(x, c, h, wd, each, b, how, y0, y1), (y1 - y0) * ow, stages);
+        };
+        const band = Math.maxI64(1, most / ow);
+        if (oh <= band || pixels * c * taps + work < (1 << 21)) { return some(0, oh); }
+        return Task.fill(pixels * last, band * ow * last, (start: i64): Vec<f32> => {
+            const y0 = start / (ow * last); return some(y0, Math.minI64(oh, y0 + band));
+        });
+    }
+    // Groups of several channels: each group's outputs beside the others' in a pixel, then the stages.
+    const rows = o / how.groups; const all = w.host().cast(F32).reshape([o, per, how.kh, how.kw]);
+    let out: Vec<f32> = new Array(pixels * o).fill(0.0);
+    for (const g of range(0, how.groups)) {
+        const post = biased(b.length > 0 ? b.slice(g * rows, (g + 1) * rows) : [], rows, how.act);
+        const part = rowsOf(
+            patches(x, c, h, wd, g * per, per, how, 0, pixels), per * taps, 1,
+            packed(all.slice(0, g * rows, (g + 1) * rows)).panels(), per * taps, rows, 0, pixels, post
+        );
+        for (const p of range(0, pixels)) { for (const r of range(0, rows)) { out[p * o + g * rows + r] = part[p * rows + r]; } }
+    }
+    return staged(out, pixels, stages);
+}
+/** The patches of output pixels p0 .. p1 over channels c0 .. c0 + per of x ([h, w, c]): [p1 - p0, kh kw per], a
+ * row of the window after another, zeros outside the picture. A row of the window inside the picture is one run. */
+function patches(x: Vec<f32>, c: i64, h: i64, wd: i64, c0: i64, per: i64, how: Conv2d, p0: i64, p1: i64): Vec<f32> {
+    const kh = how.kh; const kw = how.kw; const line = kw * per; const k = kh * line; const ow = how.columns(wd);
+    let out: Vec<f32> = new Array((p1 - p0) * k).fill(0.0);
+    for (const p of range(p0, p1)) {
+        const y0 = p / ow * how.stride - how.top; const x0 = p % ow * how.stride - how.left;
+        for (const i of range(0, kh)) {
+            const y = y0 + i; const to = (p - p0) * k + i * line;
+            if (y < 0 || y >= h) { continue; }
+            if (per === c && x0 >= 0 && x0 + kw <= wd) { copy(x, (y * wd + x0) * c, line, out, to); continue; }
+            for (const j of range(0, kw)) {
+                if (x0 + j >= 0 && x0 + j < wd) { copy(x, (y * wd + x0 + j) * c + c0, per, out, to + j * per); }
+            }
+        }
+    }
+    return out;
+}
+/** n values of `from` at `at` into `out` at `to`. */
+function copy(from: Vec<f32>, at: i64, n: i64, out: mut Vec<f32>, to: i64): void {
+    let j: i64 = 0;
+    while (j + 16 <= n) { out[to + j] = f32x16(from, at + j); j += 16; }
+    while (j < n) { out[to + j] = from[at + j]; j += 1; }
+}
+/** Output rows y0 .. y1 of a convolution whose every channel reads itself alone, pixel first ([_, columns, c]): x
+ * ([h, w, c]) by the taps w ([kh kw, c]) from bias b, then how.act. Each tap is 16 channels of a pixel at once (the
+ * last 16 again where c is not a multiple), at any stride. */
+function channelRows(
+    x: Vec<f32>, c: i64, h: i64, wd: i64, w: Vec<f32>, b: Vec<f32>, how: Conv2d, y0: i64, y1: i64
+): Vec<f32> {
+    const kh = how.kh; const kw = how.kw; const ow = how.columns(wd);
+    let out: Vec<f32> = new Array((y1 - y0) * ow * c).fill(0.0);
+    for (const oy of range(y0, y1)) {
+        const ys = oy * how.stride - how.top;
+        // The window's rows and columns inside the picture, once a pixel.
+        const i0 = Math.maxI64(0, 0 - ys); const i1 = Math.minI64(kh, h - ys);
+        for (const ox of range(0, ow)) {
+            const xs = ox * how.stride - how.left; const to = ((oy - y0) * ow + ox) * c;
+            const j0 = Math.maxI64(0, 0 - xs); const j1 = Math.minI64(kw, wd - xs);
+            let ch: i64 = 0;
+            while (ch < c && c >= 16) {
+                const v = Math.minI64(ch, c - 16);
+                let sum = b.length > 0 ? f32x16(b, v) : f32x16(0);
+                for (const i of range(i0, i1)) {
+                    const from = ((ys + i) * wd + xs) * c + v; const tap = i * kw * c + v;
+                    for (const j of range(j0, j1)) { sum = fma(f32x16(w, tap + j * c), f32x16(x, from + j * c), sum); }
+                }
+                out[to + v] = acted(sum, how.act);
+                ch += 16;
+            }
+            // Fewer than 16 channels: one at a time.
+            while (ch < c) {
+                let sum = f32x16(b.length > 0 ? b[ch] : 0);
+                for (const i of range(i0, i1)) {
+                    const from = ((ys + i) * wd + xs) * c + ch; const tap = i * kw * c + ch;
+                    for (const j of range(j0, j1)) { sum = fma(f32x16(w[tap + j * c]), f32x16(x[from + j * c]), sum); }
+                }
+                out[to + ch] = acted(sum, how.act)[0];
+                ch += 1;
+            }
+        }
+    }
+    return out;
+}
+/** The 3 x 3 convolution (zeros around each frame) at `stride`, or the 1 x 1, of every frame of a clip x ([c, frames,
+ * h, w]) by w ([o, c, k, k]) plus b ([o]), the products in BF16: [o, frames, h / stride, w / stride] F32. On NVIDIA's
+ * matrix cores (BF16, w a multiple of 8) a 3 x 3 window at stride 1 is one product of a batch a frame that reads the
+ * patches from x as it is (Product.patch with the clip's channel stride); otherwise the frames are stacked as one
+ * tall picture, each within its own zeros. */
+export function framesConv(x: Tensor, w: Tensor, b: Tensor, stride: i64 = 1): Tensor {
+    const c = x.shape[0]; const f = x.shape[1]; const h = x.shape[2]; const wd = x.shape[3]; const o = w.shape[0];
+    if (w.shape[2] === 1) {
+        return conv2d(x.reshape([c, f * h, wd]), w, b, window(1), BF16).evalIn(F32).reshape([o, f, h, wd]);
+    }
+    const p = x.placement();
+    if (stride === 1 && p !== undefined && wd % 8 === 0 && p.gpu.kind === "cuda" && K.hasMma(p.gpu.kind, p.gpu.arch)) {
+        const image = p.dtype === BF16 ? x : x.cast(BF16);
+        const product: Product = { a: w.reshape([o, c * 9]), ta: false, b: image, tb: false, m: o, k: 9 * c, n: h * wd,
+            compute: BF16, low: [], lowAt: -1, patch: [c, h, wd, 3, 3, 1, f, h * wd, f * h * wd] };
+        return lazyProduct([f, o, h * wd], product).add(lazy(b.reshape([1, o, 1]))).eval()
+            .permute([1, 0, 2]).contiguous().reshape([o, f, h, wd]);
+    }
+    let y = concat([zerosBeside(x, 2, 1), x, zerosBeside(x, 2, 1)], 2);
+    y = concat([zerosBeside(y, 3, 1), y, zerosBeside(y, 3, 1)], 3);
+    const how = window(3, stride, 0); const rows = f * (h + 2);
+    const out = conv2d(y.reshape([c, rows, wd + 2]), w, b, how, BF16).evalIn(F32)
+        .reshape([o, how.rows(rows), how.columns(wd + 2)]);
+    // A frame's outputs are the first of each block of (h + 2) / stride rows; the last block lacks its tail.
+    const block = (h + 2) / stride; const tail = f * block - out.shape[1];
+    const whole = tail > 0 ? concat([out, zerosBeside(out, 1, tail)], 1) : out;
+    return whole.reshape([o, f, block, out.shape[2]]).slice(2, 0, h / stride).contiguous();
+}
+/** w ([o, 27 c], its inputs in (time, channel, height, width) order) over frames 1 .. n of x ([n + 2, c, h, w] BF16,
+ * the edge frames 0 and n + 1 given): the 3 x 3 x 3 convolution with zeros around in space, [n, o, h w], not yet
+ * computed. On NVIDIA's matrix cores (w a multiple of 8) it is one product of n batches whose B is the patches of
+ * frames t .. t + 2 as an image of 3 c channels (Product.patch); elsewhere a lazyConv a frame, each computed in F32. */
+export function lazyConv3(w: Tensor, x: Tensor): Lazy {
+    const n = x.shape[0] - 2; const c = x.shape[1]; const h = x.shape[2]; const wd = x.shape[3]; const o = w.shape[0];
+    assert(w.shape[1] === 27 * c);
+    const p = x.placement();
+    if (p !== undefined) {
+        if (wd % 8 === 0 && p.dtype === BF16 && p.gpu.kind === "cuda" && K.hasMma(p.gpu.kind, p.gpu.arch)) {
+            const product: Product = { a: w, ta: false, b: x, tb: false, m: o, k: 27 * c, n: h * wd, compute: BF16, low: [], lowAt: -1,
+                patch: [3 * c, h, wd, 3, 3, 1, n, c * h * wd] };
+            return lazyProduct([n, o, h * wd], product);
+        }
+    }
+    let frames: Vec<Tensor> = [];
+    for (const t of range(0, n)) {
+        frames.push(
+            lazyConv(w, x.rows(t, t + 3).reshape([3 * c, h, wd]), 3, 3, 1, BF16).evalIn(F32).reshape([1, o, h * wd])
+        );
+    }
+    return lazy(concat(frames, 0));
+}
+function patchRowsKernel(d: Vec<i64>): Kernel {
+    let k = K.kernel("patchrows", 256);
+    const out = k.buffer("out", d[7]); const x = k.buffer("x", d[6]);
+    const r0 = k.scalar("r0"); const band = k.scalar("band");
+    const h = d[1]; const w = d[2]; const kh = d[3]; const kw = d[4]; const pad = d[5]; const ow = w + 2 * pad - kw + 1;
+    // Workgroup (entry q, piece of 256 per pixels of the band), each thread per adjacent pixels of one row (paired
+    // stores; per divides ow): the divisions are by constants but one, a workgroup's.
+    const per = patchPer(ow); const pixels = k.mul(band, k.long(ow));
+    const pieces = k.udiv(k.add(pixels, k.long(256 * per - 1)), k.long(256 * per));
+    const g = k.gid(); const t = k.tid();
+    const q = k.udiv(g, pieces);
+    const p = k.add(k.mul(k.urem(g, pieces), k.long(256 * per)), k.mul(t, k.long(per)));
+    const row = k.udiv(p, k.long(ow)); const ox = k.urem(p, k.long(ow));
+    const ch = k.udiv(q, k.long(kh * kw));
+    const i = k.urem(k.udiv(q, k.long(kw)), k.long(kh));
+    const j = k.urem(q, k.long(kw));
+    const y = k.sub(k.add(k.add(r0, row), i), k.long(pad));
+    const rowInside = k.and(k.ge(y, k.long(0)), k.lt(y, k.long(h)));
+    const base = k.mul(k.add(k.mul(ch, k.long(h)), k.select(rowInside, y, k.long(0))), k.long(w));
+    let v: Vec<i64> = [];
+    for (const e of range(0, per)) {
+        const xx = k.sub(k.add(k.add(ox, k.long(e)), j), k.long(pad));
+        const inside = k.and(rowInside, k.and(k.ge(xx, k.long(0)), k.lt(xx, k.long(w))));
+        v.push(k.select(inside, k.to(K.F32, k.load(x, k.add(base, k.select(inside, xx, k.long(0))))), k.float(0)));
+    }
+    const at = k.add(k.mul(q, pixels), p);
+    k.when(k.lt(p, pixels));
+    if (per === 1) {
+        k.store(out, at, v[0]);
+    } else {
+        for (const e of range(0, per / 2)) { k.store2(out, k.add(at, k.long(2 * e)), v[2 * e], v[2 * e + 1]); }
+    }
+    k.end();
+    return k;
+}
+/** Pixels a thread of patchRowsKernel: 4, 2 or 1, whichever divides ow. */
+function patchPer(ow: i64): i64 { return ow % 4 === 0 ? 4 : ow % 2 === 0 ? 2 : 1; }
+/** PixelNorm of x ([frames, c, pixels] BF16 or F32 on a GPU, channel first in each frame): each pixel's c values over
+ * their RMS (eps), then SiLU when `act`, into out (x's shape and dtype; x itself is allowed): StyleGAN's and LTX's VAE
+ * norm. Optional channel weights multiply the normalized values before the activation. */
+export function pixelNormInto(x: Tensor, eps: f64, act: bool, out: Tensor, weight: Option<Tensor> = undefined): void {
+    const gpu = x.gpu()!; const c = x.shape[1]; const dtype = x.dtype();
+    assert(x.shape.length === 3 && (dtype === BF16 || dtype === F32) && out.dtype() === dtype);
+    let ts = [out, x];
+    if (weight !== undefined) { assert(weight.size() === c); ts.push(weight.cast(F32).on(gpu).reshape([c])); }
+    PIXELNORM.run([Tile.cdiv(x.shape[2], ELEMENTS), x.shape[0]], ts, [f64(c), eps, act ? 1 : 0]);
+}
+/** Program (pixels b, frame f): the sum of squares down each pixel's channels, then each value over the RMS. */
+const PIXELNORM = kernel((p, a): void => {
+    const c = i64(a[0]); const act = a[2] !== 0; const b = p.id(0); const f = p.id(1);
+    const Y = p.write(0, [1, ELEMENTS]); const X = p.read(1, [1, ELEMENTS]);
+    const weighted = p.parameters.length > 2; const G = weighted ? p.read(2, [1]) : X;
+    const sq = p.fold(p.int(0), p.int(c), p.zeros([1, ELEMENTS]), (ch, s): Tile.Tile => {
+        const v = X.at([f, ch, b]); return s.add(v.mul(v));
+    });
+    const inv = p.k(1).div(sq.mul(p.k(1 / f64(c))).add(p.k(a[1])).sqrt());
+    p.loop(p.int(0), p.int(c), [], (ch): Vec<Tile.Tile> => {
+        let y = X.at([f, ch, b]).mul(inv);
+        if (weighted) { y = y.mul(G.at([ch])); }
+        Y.put(act ? y.silu() : y, [f, ch, b]); return [];
+    });
+});
+/** Programs a group of groupNorm sums over. */
+const GROUP_SLICES: i64 = 64;
+/** Instance norm of x ([c, h, w], F32): each channel less its mean, over the square root of its variance plus EPS
+ * (groupNorm with a group a channel, no scale and no shift). */
+export function instanceNorm(x: Tensor, eps: f64): Tensor {
+    const c = x.shape[0];
+    return groupNorm(x, c, ones([c]), zeros([c]), eps, false, F32);
+}
+/** GroupNorm of x ([c, ...] f32, channel first): each of `groups` groups of c / groups channels less its mean, over
+ * the square root of its variance plus eps, times w[ch] plus b[ch], then SiLU when `act`: `dtype` elements of x's
+ * shape. A group's sums run on GROUP_SLICES programs (F32 within one, F64 across), so a few long groups fill a GPU. */
+export function groupNorm(x: Tensor, groups: i64, w: Tensor, b: Tensor, eps: f64, act: bool, dtype: i64): Tensor {
+    const c = x.shape[0]; const size = elements(x.shape); const per = size / groups;
+    assert(c % groups === 0 && elements(w.shape) === c && elements(b.shape) === c);
+    const t = together([x, w, b]); const flat = t[0].reshape([size]); const span = Tile.cdiv(per, GROUP_SLICES);
+    const parts = GROUP_SUMS.run([GROUP_SLICES, groups], [room(flat, [groups * GROUP_SLICES, 2]), flat], floats([per, span]))[0];
+    const stats = GROUP_STATS.run([groups], [room(flat, [groups, 2]), parts], [f64(per), eps])[0];
+    return eachRun(GROUP_APPLY, room(flat, x.shape, dtype), [flat, t[1], t[2], stats], [f64(per), f64(size / c), act ? 1 : 0]);
+}
+/** Program (slice, group): the sum and the sum of squares of its slice of `span` elements of the group, to parts. */
+const GROUP_SUMS = kernel((p, a): void => {
+    const per = i64(a[0]); const span = i64(a[1]); const sl = p.id(0); const g = p.id(1);
+    const P = p.write(0, [1, 2]); const X = p.read(1, [ELEMENTS]); const zero = p.zeros([1, ELEMENTS]);
+    const start = g.mul(p.int(per)).add(sl.mul(p.int(span)));
+    const end = start.add(p.int(span)).minimum(g.add(p.int(1)).mul(p.int(per))).value(Tile.I64);
+    const sums = p.loop(p.int(0), p.int(Tile.cdiv(span, ELEMENTS)), [zero, zero], (t, c): Vec<Tile.Tile> => {
+        const at = start.add(t.mul(p.int(ELEMENTS)));
+        const v = p.iota([1, ELEMENTS], 1, Tile.I64).add(at.value(Tile.I64)).lt(end).select(X.window([at]), p.k(0));
+        return [c[0].add(v), c[1].add(v.mul(v))];
+    });
+    const first = p.iota([1, 2], 1, Tile.I64).eq(p.integer(0));
+    P.put(first.select(sums[0].sum(1), sums[1].sum(1)), [g.mul(p.int(GROUP_SLICES)).add(sl), p.int(0)]);
+});
+/** Program g: the group's mean and inverse deviation from its slices' sums, added in F64. */
+const GROUP_STATS = kernel((p, a): void => {
+    const g = p.id(0); const S = p.write(0, [1, 2]);
+    const parts = p.read(1, [GROUP_SLICES, 2]).at([g, p.int(0)]).to(Tile.F64).sum(0);
+    const first = p.iota([1, 2], 1, Tile.I64).eq(p.integer(0)); const none = p.zeros([1, 2], Tile.F64);
+    const s = first.select(parts, none).sum(1); const q = first.select(none, parts).sum(1);
+    const inverse = p.k(1 / a[0]).to(Tile.F64); const mean = s.mul(inverse);
+    const inv = p.k(1).to(Tile.F64).div(q.mul(inverse).sub(mean.mul(mean)).add(p.k(a[1]).to(Tile.F64)).sqrt());
+    S.put(first.select(mean.to(Tile.F32), inv.to(Tile.F32)), [g, p.int(0)]);
+});
+const GROUP_APPLY = kernel((p, a): void => {
+    const per = i64(a[0]); const pixels = i64(a[1]); const act = a[2] !== 0;
+    const X = p.read(1, [ELEMENTS]); const W = p.read(2, [ELEMENTS]); const B = p.read(3, [ELEMENTS]);
+    const S = p.read(4, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const g = e.div(p.integer(per)).mul(p.integer(2)); const ch = e.div(p.integer(pixels));
+        const v = X.at([p.id(0)]).sub(S.gather(g)).mul(S.gather(g.add(p.integer(1)))).mul(W.gather(ch)).add(B.gather(ch));
+        return act ? v.silu() : v;
+    });
+});
+/** The adjoint of im2col: element (b, ch, y, x) adds every patch entry that
+ * copied it, window offsets (i, j) in increasing order. */
+export function col2im(cols: Tensor, n: i64, c: i64, h: i64, w: i64, kh: i64, kw: i64, stride: i64, pad: i64): Tensor {
+    const oh = (h + 2 * pad - kh) / stride + 1; const ow = (w + 2 * pad - kw) / stride + 1;
+    const dims = [n, c, h, w, kh, kw, stride, pad, oh, ow];
+    const total = n * c * h * w;
+    if (cols.placement() !== undefined) {
+        const p = cols.cast(F32).onGpu();
+        const kernel = p.gpu.compile(`col2im${keyOf(dims)}`, (): Kernel => { return col2imKernel(dims); });
+        const out = p.gpu.buffer(total);
+        if (total > 0) { p.gpu.run(kernel, blocks256(total), 256, [out, p.buffer], []); }
+        return placed([n, c, h, w], p.gpu, out, F32);
+    }
+    const width = c * kh * kw;
+    let data: Vec<f32> = new Array(total).fill(0.0);
+    const colsFlat = cols.flat();
+    for (const e of range(0, total)) {
+        const b = e / (c * h * w); const ch = (e / (h * w)) % c; const y = (e / w) % h; const xx = e % w;
+        let acc = 0.0;
+        for (const i of range(0, kh)) { for (const j of range(0, kw)) {
+            const ty = y + pad - i; const tx = xx + pad - j;
+            if (ty >= 0 && tx >= 0 && ty % stride === 0 && tx % stride === 0 && ty / stride < oh && tx / stride < ow) {
+                const r = (b * oh + ty / stride) * ow + tx / stride;
+                acc = Math.roundF32(acc + colsFlat[r * width + (ch * kh + i) * kw + j]);
+            }
+        } }
+        data[e] = acc;
+    }
+    return fromData([n, c, h, w], data);
+}
+function col2imKernel(d: Vec<i64>): Kernel {
+    let k = K.kernel("col2im", 256);
+    const out = k.buffer("out", K.E_F32); const cols = k.buffer("cols", K.E_F32);
+    const c = d[1];
+    const h = d[2];
+    const w = d[3];
+    const kh = d[4];
+    const kw = d[5];
+    const stride = d[6];
+    const pad = d[7];
+    const oh = d[8];
+    const ow = d[9];
+    const width = c * kh * kw;
+    const e = k.global();
+    k.when(k.lt(e, k.long(d[0] * c * h * w)));
+    const b = k.udiv(e, k.long(c * h * w)); const ch = k.urem(k.udiv(e, k.long(h * w)), k.long(c));
+    const y = k.urem(k.udiv(e, k.long(w)), k.long(h)); const xx = k.urem(e, k.long(w));
+    let acc = k.float(0);
+    for (const i of range(0, kh)) { for (const j of range(0, kw)) {
+        const ty = k.sub(k.add(y, k.long(pad)), k.long(i)); const tx = k.sub(k.add(xx, k.long(pad)), k.long(j));
+        const ok0 = k.and(k.ge(ty, k.long(0)), k.ge(tx, k.long(0)));
+        const sy = k.select(ok0, ty, k.long(0)); const sx = k.select(ok0, tx, k.long(0));
+        const ok = k.and(ok0, k.and(k.and(
+            k.eq(k.rem(sy, k.long(stride)), k.long(0)), k.eq(k.rem(sx, k.long(stride)), k.long(0))
+        ),
+            k.and(k.lt(k.div(sy, k.long(stride)), k.long(oh)), k.lt(k.div(sx, k.long(stride)), k.long(ow)))));
+        const r = k.add(
+            k.mul(k.add(k.mul(b, k.long(oh)), k.div(sy, k.long(stride))), k.long(ow)), k.div(sx, k.long(stride))
+        );
+        const at = k.add(k.mul(r, k.long(width)), k.long((0 * kh + i) * kw + j));
+        const v = k.load(cols, k.select(ok, k.add(at, k.mul(ch, k.long(kh * kw))), k.long(0)));
+        acc = k.select(ok, k.add(acc, v), acc);
+    } }
+    k.store(out, e, acc);
+    k.end();
+    return k;
+}
+/** The patches of x (t, c), time first, under a window of k taps `dilation` apart at `stride`, with `pad` zeros
+ * before and after: (ot, c * k), entry (o, ch * k + j) = x[o * stride + j * dilation - pad, ch], so a 1-D
+ * convolution is one matmul (conv1d). With `count` >= 0, only the `count` rows from row `first`. With `sequences`, x
+ * is that many sequences of equal length one after another, each padded alone: their patches one after another. */
+function im2col1d(
+    x: Tensor, k: i64, stride: i64, pad: i64, dilation: i64, first: i64 = 0, count: i64 = -1, dtype: i64 = F32, sequences: i64 = 1
+): Tensor {
+    assert(x.shape.length === 2 && k >= 1 && stride >= 1 && dilation >= 1 && sequences >= 1 && x.shape[0] % sequences === 0);
+    const t = x.shape[0] / sequences; const c = x.shape[1];
+    const per = (t + 2 * pad - dilation * (k - 1) - 1) / stride + 1;
+    const ot = count >= 0 ? count : per * sequences;
+    const xs = dtype === F32 ? x.cast(F32) : x;
+    // The lengths, the outputs a sequence and the first row are values of the call: a trace with them traced each new
+    // length.
+    return eachRun(
+        IM2COL1D, room(xs, [ot, c * k], dtype), [xs, fromData([1], [f64(first)]), fromData([1], [f64(t)]), fromData([1], [f64(per)])],
+        floats([c, k, stride, pad, dilation])
+    );
+}
+const IM2COL1D = kernel((p, a): void => {
+    const d = ints(a); const c = d[0]; const taps = d[1]; const X = p.read(1, [ELEMENTS]);
+    const first = p.scalar(2).to(Tile.I32); const t = p.scalar(3).to(Tile.I32); const per = p.scalar(4).to(Tile.I32);
+    const z = (v: i64): Tile.Tile => int(p, v);
+    each(p, (e): Tile.Tile => {
+        // Output row r is row r mod per of sequence r / per; its tap reads that sequence's rows only.
+        const q = e.rem(z(c * taps)); const r = e.div(z(c * taps)).add(first); const s = r.div(per);
+        const at = r.rem(per).mul(z(d[2])).add(q.rem(z(taps)).mul(z(d[4]))).sub(z(d[3]));
+        return pick(X, at.ge(z(0)).and(at.lt(t)).select(s.mul(t).add(at).mul(z(c)).add(q.div(z(taps))), z(-1)));
+    }, Tile.I32);
+});
+/** The adjoint of im2col1d at dilation 1 on cols (n, c * k): the (length, c) whose entry (o, ch) adds every
+ * cols[i, ch * k + j] with i * stride + j - pad = o, j in increasing order. A transposed convolution is the matmul
+ * x W then this (convTranspose1d). */
+function col2im1d(cols: Tensor, c: i64, length: i64, k: i64, stride: i64, pad: i64): Tensor {
+    assert(cols.shape.length === 2 && cols.shape[1] === c * k);
+    const n = cols.shape[0];
+    // The lengths n and length are parameters, as for im2col1d.
+    const dims = [c, k, stride, pad];
+    if (cols.placement() !== undefined) {
+        const p = cols.cast(F32).onGpu();
+        const kernel = p.gpu.compile(`col2im1d${keyOf(dims)}`, (): Kernel => { return col2im1dKernel(dims); });
+        const out = p.gpu.buffer(length * c);
+        if (length * c > 0) {
+            p.gpu.run(kernel, blocks256(length * c), 256, [out, p.buffer], [u64(n), u64(length * c)]);
+        }
+        return placed([length, c], p.gpu, out, F32);
+    }
+    let data: Vec<f32> = new Array(length * c).fill(0.0);
+    const colsFlat = cols.flat();
+    for (const o of range(0, length)) { for (const ch of range(0, c)) {
+        let acc = 0.0;
+        for (const j of range(0, k)) {
+            const at = o + pad - j;
+            if (at >= 0 && at % stride === 0 && at / stride < n) {
+                acc = Math.roundF32(acc + colsFlat[(at / stride) * c * k + ch * k + j]);
+            }
+        }
+        data[o * c + ch] = acc;
+    } }
+    return fromData([length, c], data);
+}
+function col2im1dKernel(d: Vec<i64>): Kernel {
+    let k = K.kernel("col2im1d", 256);
+    const out = k.buffer("out", K.E_F32); const cols = k.buffer("cols", K.E_F32);
+    const c = d[0]; const taps = d[1]; const stride = d[2]; const pad = d[3];
+    const n = k.scalar("n"); const total = k.scalar("total");
+    const e = k.global();
+    k.when(k.lt(e, total));
+    const o = k.udiv(e, k.long(c)); const ch = k.urem(e, k.long(c));
+    let acc = k.float(0);
+    for (const j of range(0, taps)) {
+        const at = k.sub(k.add(o, k.long(pad)), k.long(j));
+        const ok0 = k.ge(at, k.long(0)); const safe = k.select(ok0, at, k.long(0));
+        const ok = k.and(
+            ok0, k.and(k.eq(k.rem(safe, k.long(stride)), k.long(0)), k.lt(k.div(safe, k.long(stride)), n))
+        );
+        const v = k.load(
+            cols,
+            k.select(
+                ok,
+                k.add(k.add(k.mul(k.div(safe, k.long(stride)), k.long(c * taps)), k.mul(ch, k.long(taps))), k.long(j)),
+                k.long(0)
+            )
+        );
+        acc = k.select(ok, k.add(acc, v), acc);
+    }
+    k.store(out, e, acc);
+    k.end();
+    return k;
+}
+/** The 1-D convolution of x (t, c), time first, by w (o, c, k) with `bias` (o) unless empty: (ot, o), as PyTorch's
+ * conv1d of xᵀ transposed. F16 or BF16 compute uses narrow patches on the GPU with F32 output. With `sequences`, x is
+ * that many sequences of equal length one after another (a batch), each convolved alone: their outputs one after another. */
+export function conv1d(x: Tensor, w: Tensor, bias: Vec<Tensor>, stride: i64, pad: i64, dilation: i64, compute: i64 = -1, sequences: i64 = 1): Tensor {
+    const o = w.shape[0]; const k = w.shape[2];
+    assert(sequences >= 1 && x.shape[0] % sequences === 0);
+    const t = x.shape[0] / sequences; const ot = ((t + 2 * pad - dilation * (k - 1) - 1) / stride + 1) * sequences; const cols = x.shape[1] * k;
+    if (x.isHost() && dilation === 1) {
+        // On the host, conv2d of a picture a sequence a row: time is its width.
+        const how: Conv2d = { kh: 1, kw: k, stride: stride, top: 0, left: pad, bottom: 0, right: pad, groups: 1, act: 0 };
+        const picture = x.permute([1, 0]).reshape([x.shape[1], sequences, t]);
+        return conv2d(picture, w, bias.length > 0 ? bias[0] : zeros([0]), how).eval().reshape([o, ot]).permute([1, 0]).contiguous();
+    }
+    // The patches of a long input in pieces of CONV_PATCHES values at most.
+    const rows = Math.maxI64(1, CONV_PATCHES / cols);
+    let parts: Vec<Tensor> = [];
+    for (const piece of range(0, (ot + rows - 1) / rows)) {
+        const n = Math.minI64(rows, ot - piece * rows);
+        const patches = im2col1d(x, k, stride, pad, dilation, piece * rows, n, compute < 0 ? F32 : compute, sequences);
+        let y = lazyMatmulIn(patches, false, w.reshape([o, cols]), true, compute);
+        if (bias.length > 0) { y = y.add(lazy(bias[0].reshape([1, o]))); }
+        parts.push(y.evalIn(compute < 0 ? -1 : F32));
+    }
+    return parts.length === 1 ? parts[0] : concat(parts, 0);
+}
+/** The most values of the patches that conv1d makes at once (256 MB of f32). */
+const CONV_PATCHES: i64 = 67108864;
+/** The 1-D transposed convolution of x (n, c), time first, by w (c, o, k) at `stride` with `pad` with `bias` (o)
+ * unless empty: ((n - 1) stride - 2 pad + k, o), as PyTorch's conv_transpose1d of xᵀ transposed. F16 or BF16
+ * compute keeps the accumulation and overlap sums in F32. */
+export function convTranspose1d(x: Tensor, w: Tensor, bias: Vec<Tensor>, stride: i64, pad: i64, compute: i64 = -1): Tensor {
+    const o = w.shape[1]; const k = w.shape[2];
+    const product = lazyMatmulIn(x, false, w.reshape([w.shape[0], o * k]), false, compute);
+    const cols = product.evalIn(compute < 0 ? -1 : F32);
+    const y = col2im1d(cols, o, (x.shape[0] - 1) * stride - 2 * pad + k, k, stride, pad);
+    if (bias.length === 0) { return y; }
+    return lazy(y).add(lazy(bias[0].reshape([1, o]))).eval();
+}
+/** Max (or, `average`, mean) pooling of x (n, c, h, w) over k x k windows at
+ * `stride`: the max is the first largest in window order; the mean adds the
+ * window in order and multiplies by the f32 of 1/(k k). */
+export function pool2d(x: Tensor, size: i64, stride: i64, average: bool): Tensor {
+    const n = x.shape[0]; const c = x.shape[1]; const h = x.shape[2]; const w = x.shape[3];
+    const oh = (h - size) / stride + 1; const ow = (w - size) / stride + 1;
+    const dims = [n, c, h, w, size, stride, oh, ow];
+    const total = n * c * oh * ow;
+    if (x.placement() !== undefined) {
+        const p = x.cast(F32).onGpu();
+        const kernel = p.gpu.compile(`pool${average}${keyOf(dims)}`, (): Kernel => {
+            return poolKernel(dims, average);
+        });
+        const out = p.gpu.buffer(total);
+        if (total > 0) { p.gpu.run(kernel, blocks256(total), 256, [out, p.buffer], []); }
+        return placed([n, c, oh, ow], p.gpu, out, F32);
+    }
+    const inv = Math.roundF32(1 / f64(size * size));
+    let data: Vec<f32> = new Array(total).fill(0.0);
+    const xFlat = x.flat();
+    for (const e of range(0, total)) {
+        const plane = e / (oh * ow); const oy = (e / ow) % oh; const ox = e % ow;
+        const base = plane * h * w + oy * stride * w + ox * stride;
+        let acc = 0.0; let best = xFlat[base];
+        for (const i of range(0, size)) { for (const j of range(0, size)) {
+            const v = xFlat[base + i * w + j];
+            acc = Math.roundF32(acc + v);
+            if (v > best) { best = v; }
+        } }
+        if (average) { data[e] = acc * inv; } else { data[e] = best; }
+    }
+    return fromData([n, c, oh, ow], data);
+}
+function poolKernel(d: Vec<i64>, average: bool): Kernel {
+    let k = K.kernel("pool", 256);
+    const out = k.buffer("out", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const h = d[2]; const w = d[3]; const size = d[4]; const stride = d[5]; const oh = d[6]; const ow = d[7];
+    const e = k.global();
+    k.when(k.lt(e, k.long(d[0] * d[1] * oh * ow)));
+    const plane = k.udiv(e, k.long(oh * ow));
+    const oy = k.urem(k.udiv(e, k.long(ow)), k.long(oh));
+    const ox = k.urem(e, k.long(ow));
+    const base = k.add(k.add(k.mul(plane, k.long(h * w)), k.mul(oy, k.long(stride * w))), k.mul(ox, k.long(stride)));
+    let acc = k.float(0); let best = k.load(x, base);
+    for (const i of range(0, size)) { for (const j of range(0, size)) {
+        const v = k.load(x, k.add(base, k.long(i * w + j)));
+        acc = k.add(acc, v);
+        best = k.select(k.gt(v, best), v, best);
+    } }
+    if (average) { k.store(out, e, k.mul(acc, k.float(1 / f64(size * size)))); } else { k.store(out, e, best); }
+    k.end();
+    return k;
+}
+/** The gradient of pool2d against x from dy: each element adds, over the windows
+ * holding it in order, dy/(k k) (average) or dy where it is the window's max. */
+export function pool2dGrad(dy: Tensor, x: Tensor, size: i64, stride: i64, average: bool): Tensor {
+    const h = x.shape[2]; const w = x.shape[3];
+    const oh = (h - size) / stride + 1; const ow = (w - size) / stride + 1; const t = together([dy, x]);
+    return eachRun(POOLGRAD, room(t[1], x.shape), [t[0], t[1]], floats([h, w, size, stride, oh, ow, average ? 1 : 0]));
+}
+const POOLGRAD = kernel((p, a): void => {
+    const d = ints(a); const h = d[0]; const w = d[1]; const size = d[2]; const stride = d[3]; const oh = d[4]; const ow = d[5];
+    const DY = p.read(1, [ELEMENTS]); const X = p.read(2, [ELEMENTS]); const z = (v: i64): Tile.Tile => p.integer(v);
+    each(p, (e): Tile.Tile => {
+        const plane = e.div(z(h * w)); const y = e.div(z(w)).rem(z(h)); const xx = e.rem(z(w));
+        let acc = p.zeros([1, ELEMENTS]);
+        // Offsets from the last down: the windows holding the element in increasing order.
+        for (const i of range(0, size)) { for (const j of range(0, size)) {
+            const oy = origin(p, y.sub(z(size - 1 - i)), stride, oh); const ox = origin(p, xx.sub(z(size - 1 - j)), stride, ow);
+            let ok = oy[1].and(ox[1]);
+            const g = DY.gather(ok.select(plane.mul(z(oh)).add(oy[0]).mul(z(ow)).add(ox[0]), z(-1)));
+            if (d[6] !== 0) { acc = acc.add(g.mul(p.k(1 / f64(size * size)))); continue; }
+            const base = plane.mul(z(h * w)).add(oy[0].mul(z(stride * w))).add(ox[0].mul(z(stride)));
+            ok = ok.and(windowMax(p, X, base, w, size)[1].eq(e));
+            acc = acc.add(ok.select(g, p.k(0)));
+        } }
+        return acc;
+    });
+});
+function windowArgmax(data: Vec<f32>, base: i64, w: i64, size: i64): i64 {
+    let best: i64 = 0;
+    for (const q of range(1, size * size)) {
+        if (data[base + (q / size) * w + q % size] > data[base + (best / size) * w + best % size]) { best = q; }
+    }
+    return best;
+}
+/** JVP of pooling, selecting the same first maximum as its VJP. */
+export function pool2dTangent(x: Tensor, dx: Tensor, size: i64, stride: i64, average: bool): Tensor {
+    assert(x.shape.sameItems(dx.shape));
+    if (average) { return pool2d(dx, size, stride, true); }
+    const n = x.shape[0]; const c = x.shape[1]; const h = x.shape[2]; const w = x.shape[3];
+    const oh = (h - size) / stride + 1; const ow = (w - size) / stride + 1;
+    const total = n * c * oh * ow;
+    if (!x.isHost() || !dx.isHost()) {
+        const gpu = gpuOf([x, dx]);
+        const dims = [n, c, h, w, size, stride, oh, ow];
+        const kernel = gpu.compile(`pooljvp${keyOf(dims)}`, (): Kernel => {
+            let k = K.kernel("pooljvp", 256);
+            const out = k.buffer("out", K.E_F32); const xs = k.buffer("x", K.E_F32); const tangent = k.buffer("dx", K.E_F32);
+            const e = k.global(); k.when(k.lt(e, k.long(total)));
+            const plane = k.udiv(e, k.long(oh * ow));
+            const base = k.add(k.mul(plane, k.long(h * w)), k.add(k.mul(k.urem(k.udiv(e, k.long(ow)), k.long(oh)), k.long(stride * w)), k.mul(k.urem(e, k.long(ow)), k.long(stride))));
+            let best = base; let value = k.load(xs, base);
+            for (const i of range(0, size)) { for (const j of range(0, size)) {
+                const at = k.add(base, k.long(i * w + j)); const v = k.load(xs, at); const wins = k.gt(v, value);
+                best = k.select(wins, at, best); value = k.select(wins, v, value);
+            } }
+            k.store(out, e, k.load(tangent, best)); k.end(); return k;
+        });
+        const out = gpu.buffer(total);
+        if (total > 0) { gpu.run(kernel, blocks256(total), 256, [out, x.cast(F32).on(gpu).buffer(), dx.cast(F32).on(gpu).buffer()], []); }
+        return placed([n, c, oh, ow], gpu, out, F32);
+    }
+    let data: Vec<f32> = new Array(total).fill(0.0);
+    const xFlat = x.flat();
+    const dxFlat = dx.flat();
+    for (const e of range(0, total)) {
+        const base = e / (oh * ow) * h * w + e / ow % oh * stride * w + e % ow * stride;
+        const at = windowArgmax(xFlat, base, w, size);
+        data[e] = dxFlat[base + at / size * w + at % size];
+    }
+    return fromData([n, c, oh, ow], data);
+}
+/** A causal depthwise convolution (causalDepthwise): its rows, and `all` the rows it read ([k - 1 + t, c]), which
+ * end with the next call's state. */
+export type Depthwise = { mixed: Lazy; all: Tensor; };
+/** The causal depthwise convolution of rows x ([t, c]) by `taps` ([k, c], the first the oldest), after `state` (the
+ * k - 1 rows before x; zeros at a stream's start), plus `bias` ([c]): the token mixer of a streaming ConvNeXt block
+ * (VibeVoice's, Zonos's codec head). */
+export function causalDepthwise(x: Tensor, state: Tensor, taps: Tensor, bias: Tensor): Depthwise {
+    const t = x.shape[0]; const all = concat([state, x], 0);
+    let y = lazy(all.slice(0, 0, t)).mul(lazy(taps.slice(0, 0, 1)));
+    for (const j of range(1, taps.shape[0])) { y = y.add(lazy(all.slice(0, j, j + t)).mul(lazy(taps.slice(0, j, j + 1)))); }
+    return { mixed: y.add(lazy(bias.reshape([1, x.shape[1]]))), all };
+}

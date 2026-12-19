@@ -1,0 +1,533 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/tasks/image: the image task. A model family that makes images gives a Painter (@vok/ai/family's `image`); an
+// ImageModel is a painter on a GPU with what a request needs beside it. This module owns what is the same for every
+// image model: the requests as giz's workers and the OpenAI images API take them, their checks, the GPU room they need,
+// BFL's prompt upsampler, and the worker service of a model (imageService).
+import {DirEntry, Stat} from "vok/system";
+import {Json as JsonValue} from "vok/json";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import {parseI64, parseF64, words} from "vok/text";
+import * as Hub from "@vok/ai/netops/hub";
+import {Gpu, Measures, measures, saveTunings} from "@vok/hw/gpu";
+import * as Image from "vok/image";
+import * as Vae from "../parts/vae.vok";
+import * as W from "@vok/ai/netops/worker";
+import * as Hosting from "../host.vok";
+import {real, CANCELLED} from "../host.vok";
+import * as Up from "./upsampler.vok";
+import {Stack, LATER} from "../parts/stack.vok";
+import * as Loras from "../lora.vok";
+import * as Options from "../options.vok";
+import {Json} from "vok/json";
+
+// ---- Images --------------------------------------------------------------------------------------------------------
+/** What a model family does with an image request (@vok/ai/family's `image` gives it, its model loaded on a GPU):
+ * - `settled`: the request with the model's defaults in place of 0 (its steps, a workflow's size).
+ * - `takes`: whether the model takes the settled request, else why not.
+ * - `paint`: image `i` of the settled request (its seed r.seed + i) of `prompt`: the model's text rows, then its steps
+ *   (`progress` hears the step done and the steps), then the decode. It calls `fits` with the rows of the joint
+ *   sequence and the image's size before its steps (an error stops it), and `stepped` after them.
+ * - `blocks`: the model's blocks (@vok/ai/parts/stack): they give the card's memory to a request that needs it.
+ * - `most`: the largest image and the most pictures it takes (none: STANDARD_MOST). */
+export type Painter = {
+    blocks: Stack;
+    most?: ImageMost;
+    settled: (r: ImageRequest) => ImageRequest;
+    takes: (r: ImageRequest) => bool throws string;
+    paint: (
+        r: ImageRequest,
+        i: i64,
+        prompt: string,
+        progress: (step: i64, total: i64) => bool,
+        fits: (rows: i64, width: i64, height: i64) => bool throws string,
+        stepped: () => i64
+    ) => Painted throws string;
+    // Gives the prompts of the jobs to come, in order, to a shared text encoder (Text.shared), where the painter has
+    // one.
+    ahead?: (prompts: Vec<string>) => void;
+};
+/** What `paint` made: the image, the rows of the joint sequence of its request, and what `stepped` gave. */
+export type Painted = { image: Image.Image; rows: i64; stepped: i64; };
+/** An image model on a GPU: its painter, the folder of its kernels' tunings, what a request needs beside the model
+ * (measured at load), and the bytes its pieces of work took, kept for the next start (Measures). */
+export type ImageModel = {
+    name: string;
+    hub: Hub.Hub;
+    gpu: Gpu;
+    painter: Painter;
+    tunings: string;
+    need: ImageNeed;
+    kept: Measures;
+};
+/** The image model `name` of `painter` on `gpu`: what a request needs beside it measured, and the kernels' tunings
+ * kept in `tunings` (loaded before the load, saved after the measure). */
+export function imageModel(
+    hub: Hub.Hub, name: string, gpu: Gpu, painter: Painter, tunings: string
+): ImageModel throws string {
+    let m: ImageModel = {
+        name: name,
+        hub: hub,
+        gpu: gpu,
+        painter: painter,
+        tunings: tunings,
+        need: { fixed: 0, perRow: 0, perToken: 0 },
+        kept: measures(gpu, tunings)
+    };
+    // What this build measured on this GPU model before holds: a start then paints no probe. The painter's own pieces
+    // of work (Stack.work: a reference's encode) ask for what they took, not their guess.
+    const k = m.kept;
+    painter.blocks.measured(k);
+    if (k.of("image row") > 0 && k.of("image token") > 0) {
+        painter.blocks.settle();
+        m.need = { fixed: k.of("image fixed"), perRow: k.of("image row"), perToken: k.of("image token") };
+    } else {
+        m.need = m.measure();
+        k.keep("image fixed", m.need.fixed); k.keep("image row", m.need.perRow); k.keep("image token", m.need.perToken);
+    }
+    const side = m.need.fixed + m.need.perRow * 4096;
+    console.log(`${name}: ${painter.blocks.about()}; a 1024 x 1024 image takes ${Math.maxI64(side, m.need.perToken * 4096) / 1000000} MB beside them`);
+    saveTunings(gpu, tunings);
+    return m;
+}
+/** What is asked of an image model: the `prompt`; the `pictures` to edit (at most the model's; none: text to image); the size,
+ * `width` × `height` pixels (multiples of 16, at most the model's: Painter.most; 0: 1024 × 1024 for text to image, else the first
+ * picture's aspect at `megapixels`); the `steps` (0: the model's); `seed`: the first of `count` images' noise
+ * seeds (seed, seed + 1, ...: the same seed gives ComfyUI's image, Vae.fluxNoise); `cache`, the step cache's limit
+ * (0 to 0.5: more is faster and a little less exact); `refresh`, the steps between the pictures' key and value updates
+ * (0: never needed); and `upsample`, the prompt written out in full by BFL's upsampler first. */
+export type ImageRequest = {
+    prompt: string;
+    pictures: Vec<Image.Image>;
+    width: i64;
+    height: i64;
+    megapixels: f64;
+    steps: i64;
+    seed: i64;
+    count: i64;
+    cache: f64;
+    refresh: i64;
+    upsample: bool;
+    // The picture workflows (a model takes those it has): "" (from text), "edit" (one or two pictures), "character-sheet" (one picture), "inpaint" (the
+    // picture where `mask` is set painted anew) or "outpaint" (the picture widened by `margins`, top, bottom, left and
+    // right pixels, outpaintMargins).
+    workflow: string;
+    mask: Vec<Image.Image>;
+    margins: Vec<i64>;
+    // Normalized attention guidance (NAG) away from the prompt `negative`: its scale (1: none), tau and alpha.
+    negative: string;
+    guide: Vec<f64>;
+    // The LoRAs it runs with (@vok/ai/lora: each a file at a strength, stacked), beside a workflow's own.
+    loras: Vec<Loras.Spec>;
+};
+/** A text-to-image request for `prompt` with every other setting at its default. */
+export function imageRequest(prompt: string): ImageRequest {
+    return {
+        prompt: prompt,
+        pictures: [],
+        width: 0,
+        height: 0,
+        megapixels: 1.0,
+        steps: 0,
+        seed: 0,
+        count: 1,
+        cache: 0.3,
+        refresh: 0,
+        upsample: false,
+        workflow: "",
+        mask: [],
+        margins: [0, 0, 0, 0],
+        negative: "",
+        guide: [1.0, NAG_TAU, NAG_ALPHA],
+        loras: []
+    };
+}
+const OUTPUT_FORMATS = ["webp", "png", "jpeg"];
+const OUTPUT_QUALITY: i64 = 90;
+/** The form for an image task. Model-specific settings supply the presets for size and other generation options. */
+export function imageOptions(settings: Vec<Options.Field>): Vec<Options.Field> {
+    const common: Vec<Options.Field> = [
+        Options.choices("outputFormat", OUTPUT_FORMATS),
+        { name: "outputQuality", span: [1, 100], initial: Json.number(f64(OUTPUT_QUALITY)) },
+        { name: "seed" }
+    ];
+    const prompt: Vec<Options.Field> = [{ name: "prompt" }];
+    return prompt.concat(settings).concat(common);
+}
+/** The pixels of the largest image and the most pictures a model takes. */
+export type ImageMost = { pixels: i64; pictures: i64; };
+/** What a model takes that names no limits of its own (Painter.most): 4 megapixels, 4 pictures. */
+export const STANDARD_MOST: ImageMost = { pixels: 4_194_304, pictures: 4 };
+/** No limit of size or pictures: the check of a request before its model is known; the model checks its own. */
+export const ANY_SIZE: ImageMost = { pixels: 1 << 40, pictures: 1 << 20 };
+/** The default tau and alpha of normalized attention guidance, and its most scale. */
+const NAG_TAU = 2.5; const NAG_ALPHA = 0.5; const NAG_MOST = 1.5;
+/** Whether `r` is a request an image model takes: the one place that says what is too big, too many or out of range. */
+export function checkImage(r: ImageRequest, most: ImageMost = STANDARD_MOST): bool throws string {
+    const megapixels = f64(most.pixels) / 1048576.0;
+    if (r.prompt.trim() === "") { throw "prompt is required"; }
+    if (r.guide[0] < 1.0 || r.guide[0] > NAG_MOST) { throw `NAG_scale must be between 1 and ${NAG_MOST}`; }
+    if (r.guide[1] < 1.0 || r.guide[1] > 5.0) { throw "NAG_tau must be between 1 and 5"; }
+    if (r.guide[2] < 0.0 || r.guide[2] > 1.0) { throw "NAG_alpha must be between 0 and 1"; }
+    if (r.guide[0] > 1.0 && r.negative.trim() === "") { throw "NAG needs a negative prompt"; }
+    if (r.pictures.length > most.pictures) { throw `at most ${most.pictures} pictures can be edited`; }
+    if (r.width < 0 || r.height < 0 || (r.width > 0) !== (r.height > 0)) { throw "width and height go together"; }
+    if (
+        r.width > 0 && (r.width < 16 || r.width % 16 !== 0 || r.height % 16 !== 0 || r.width > most.pixels / r.height)
+    ) {
+        throw `${r.width}x${r.height}: a side must be a multiple of 16, and the image at most ${megapixels} megapixels`;
+    }
+    if (r.megapixels <= 0.0 || r.megapixels * 1048576.0 > f64(most.pixels)) {
+        throw `megapixels must be above 0 and at most ${megapixels}`;
+    }
+    if (r.steps < 0 || r.steps > 100) { throw "steps must be 1 to 100, or 0 for the model's"; }
+    if (r.count < 1 || r.count > 4) { throw "count must be 1 to 4"; }
+    if (r.cache < 0.0 || r.cache > 0.5 || r.refresh < 0) {
+        throw "cache must be 0 to 0.5, and refresh 0 or more";
+    }
+    if (
+        r.workflow !== ""
+            && r.workflow !== "edit"
+            && r.workflow !== "character-sheet"
+            && r.workflow !== "inpaint"
+            && r.workflow !== "outpaint"
+    ) {
+        throw `workflow ${r.workflow}: create, edit, character-sheet, inpaint or outpaint`;
+    }
+    if (r.workflow === "edit" && (r.pictures.length < 1 || r.pictures.length > 2)) {
+        throw "edit takes one or two pictures";
+    }
+    if (r.workflow !== "" && r.workflow !== "edit" && r.pictures.length !== 1) {
+        throw `${r.workflow} takes one picture`;
+    }
+    if ((r.workflow === "inpaint") !== (r.mask.length === 1)) {
+        throw "inpaint, and only inpaint, takes one mask";
+    }
+    return true;
+}
+/** The request of a JSON object (or a form's text fields) and the pictures that came with it: `prompt`, `size`
+ * ("WIDTHxHEIGHT") or `width` and `height`, `megapixels`, `steps`, `seed` (`seed0` when none), `count`, `n` or `numberResults`,
+ * `stepCache`, `refresh`, `upsample` and `loras` (Loras.specsOf). It is not checked (checkImage). */
+export function imageRequestOf(j: JsonValue, pictures: Vec<Image.Image>, seed0: i64): ImageRequest throws string {
+    let r = imageRequest(j.field("prompt").text());
+    r.pictures = pictures;
+    const [width, height] = Options.dimensions(j, "size");
+    r.width = width; r.height = height;
+    r.megapixels = real(j.field("megapixels"), 1.0);
+    r.steps = Options.integer(Hosting.field(j, ["steps", "num_inference_steps"]), "steps", 0);
+    r.seed = Options.integer(j.field("seed"), "seed", -1);
+    if (r.seed < 0) { r.seed = seed0; }
+    r.count = Options.integer(j.get("numberResults") ?? j.get("count") ?? Options.valueOf(j, "numberResults"), "count", 1);
+    r.cache = real(Hosting.field(j, ["stepCache", "step_cache"]), 0.3);
+    r.refresh = Options.integer(j.field("refresh"), "refresh", 0);
+    r.upsample = j.field("upsample").booleanOr(false) || j.field("upsample").text() === "true";
+    r.workflow = j.field("workflow").text();
+    if (r.workflow === "create") { r.workflow = ""; }
+    // An upscale after the steps (spatial_upsampling, ComfyUI's PiD) is not made: refused, not ignored.
+    if (j.field("spatial_upsampling").text().trim() !== "") {
+        throw "spatial_upsampling is not supported";
+    }
+    r.negative = j.field("negativePrompt").text().trim();
+    r.loras = Loras.specsOf(j.field("loras"));
+    r.guide = [
+        real(j.field("NAG_scale"), 1.0), real(j.field("NAG_tau"), NAG_TAU), real(j.field("NAG_alpha"), NAG_ALPHA)
+    ];
+    if (r.workflow === "outpaint") {
+        r.margins = outpaintMargins(
+            j.field("image_guide_outpainting").text(),
+            j.field("image_guide_outpainting_ratio").text(),
+            r.width > 0 ? r.width : 1024,
+            r.height > 0 ? r.height : 1024
+        );
+    }
+    return r;
+}
+/** The outpaint margins of a `width` x `height` picture in pixels (top, bottom, left, right): `percents`, "T B L R" of
+ * the height and width ("": 10 each, at least one above 0); `ratio`, WIDTH:HEIGHT ("": none), widens the two smaller
+ * margins to it. Each is a multiple of 16, at least 16 where it is above 0. */
+export function outpaintMargins(percents: string, ratio: string, width: i64, height: i64): Vec<i64> throws string {
+    const parts = words(percents.trim() !== "" ? percents : "10 10 10 10");
+    if (parts.length !== 4) { throw "outpainting must contain top bottom left right percentages."; }
+    let ps: Vec<i64> = [];
+    for (const p of parts) {
+        const v = parseI64(p).valueOr(-1);
+        if (v < 0 || v > 100) { throw "outpainting percentages must be integers from 0 to 100."; }
+        ps.push(v);
+    }
+    if (ps[0] + ps[1] + ps[2] + ps[3] === 0) {
+        throw "outpainting percentages must include a value above 0.";
+    }
+    let px: Vec<f64> = [
+        f64(height * ps[0]) / 100.0, f64(height * ps[1]) / 100.0, f64(width * ps[2]) / 100.0, f64(width * ps[3]) / 100.0
+    ];
+    if (ratio.trim() !== "") {
+        const r = ratio.trim().split(":");
+        const rw = r.length === 2 ? parseF64(r[0]) : undefined; const rh = r.length === 2 ? parseF64(r[1]) : undefined;
+        if (rw === undefined || rh === undefined) { throw "outpainting ratio must be WIDTH:HEIGHT"; }
+        if (rw <= 0.0 || rh <= 0.0) { throw "outpainting ratio must be positive"; }
+        const ew = f64(width) + px[2] + px[3]; const eh = f64(height) + px[0] + px[1]; const target = rw / rh;
+        if (ew / eh < target) {
+            const extra = target * eh - ew; px[2] += extra / 2.0; px[3] += extra / 2.0;
+        } else {
+            const extra = ew / target - eh; px[0] += extra / 2.0; px[1] += extra / 2.0;
+        }
+    }
+    let out: Vec<i64> = [];
+    // Python's round: half to even (Math.rint).
+    for (const v of px) { out.push(v > 0.0 ? Math.maxI64(16, i64(Math.rint(v / 16.0)) * 16) : 0); }
+    return out;
+}
+/** How images are written: the file extension ("webp", "png" or "jpg") and the WebP or JPEG quality. */
+export type ImageOutput = { extension: string; quality: i64; };
+/** The output of a request's `outputFormat` (or OpenAI's `output_format`): webp (the default, a tenth of a PNG's bytes),
+ * png or jpeg, at `outputQuality` (or `output_compression`; 90). */
+export function imageOutputOf(j: JsonValue): ImageOutput throws string {
+    const format = Options.valueOf(j, "outputFormat").text().toLowerCase();
+    const quality = Options.integer(Options.valueOf(j, "outputQuality"), "outputQuality", OUTPUT_QUALITY);
+    if (format !== "" && format !== "webp" && format !== "png" && format !== "jpeg" && format !== "jpg") {
+        throw `outputFormat ${format}: webp, png or jpeg`;
+    }
+    if (quality < 1 || quality > 100) { throw "outputQuality must be 1 to 100"; }
+    const extension = format === "jpeg" || format === "jpg" ? "jpg" : format === "png" ? "png" : "webp";
+    return { extension: extension, quality: quality };
+}
+/** `image` in the output's format. */
+export function ImageOutput.encode(self: ImageOutput, image: Image.Image): bytes {
+    if (self.extension === "jpg") { return Image.jpeg(image, self.quality); }
+    return self.extension === "png" ? Image.png(image) : Image.webp(image, self.quality);
+}
+/** The error `make` gives when the upsampler does not fit beside the model (the request can go without it). */
+const NO_ROOM = "no room for the prompt upsampler beside the model on this GPU";
+function gpuSync(g: Gpu): void throws string {
+    try { g.sync(); } catch (e) { throw e.message; }
+}
+function gpuFits(g: Gpu, size: i64): bool throws string {
+    try { return g.fits(size); } catch (e) { throw e.message; }
+}
+/** The fuller prompt that the upsampler writes for `r`. It loads beside the model on the model's Gpu, so the model's
+ * pool of dropped buffers goes back first, and its own buffers go back after; it needs what it took before
+ * (Measures), or before that its files' bytes, and where that does not fit this is NO_ROOM. */
+export function ImageModel.caption(self: ImageModel, r: ImageRequest): string throws string {
+    const folder = Up.upsamplerFolder(self.hub);
+    gpuSync(self.gpu); self.gpu.trim();
+    if (!gpuFits(self.gpu, self.kept.need("prompt upsampler", folderBytes(folder)))) { throw NO_ROOM; }
+    const at = self.kept.begin("prompt upsampler");
+    try {
+        return captionOn(folder, self.gpu, r);
+    } finally {
+        gpuSync(self.gpu); self.kept.end(at); self.gpu.trim();
+    }
+}
+/** The caption of `r` by the upsampler in `folder` loaded on `gpu`: its buffers are dropped when this returns. */
+function captionOn(folder: string, gpu: Gpu, r: ImageRequest): string throws string {
+    let u = Up.loadUpsampler(folder, gpu);
+    return u.caption(r.prompt, r.pictures);
+}
+/** The bytes of the files in `folder`. */
+function folderBytes(folder: string): i64 {
+    let total: i64 = 0;
+    let listed: Option<Vec<DirEntry>> = undefined;
+    try { const got = sys.readDir(folder); listed = got; } catch { return 0; }
+    for (const e of listed!) {
+        let info: Option<Stat> = undefined;
+        try { const got = sys.stat(`${folder}/${e.name}`, true); info = got; } catch { continue; }
+        total += info!.size;
+    }
+    return total;
+}
+/** What a request needs beside the model, measured at load (`measure`): for its steps, `fixed` bytes and `perRow` bytes
+ * for each row of its joint sequence (the image's tokens, the text's and the pictures'); for its decode, `perToken`
+ * bytes for each image token the decoder holds at once (at most Vae.IMAGE_WHOLE: a larger image decodes in tiles). */
+export type ImageNeed = { fixed: i64; perRow: i64; perToken: i64; };
+/** Of one step and the decode of a `side` × `side` text-to-image job: the rows, the device bytes (Gpu.peak) of the step,
+ * the device bytes of the decode, and the image's tokens. */
+export function ImageModel.probe(self: ImageModel, side: i64): Vec<i64> throws string {
+    // The spare is free again after the text encoder and the VAE loaded beside the blocks.
+    // No block comes back while it measures: its bytes are not the request's.
+    const blocks = self.painter.blocks; const spare = blocks.spared();
+    gpuSync(self.gpu); blocks.settle(); blocks.keep(LATER); self.gpu.trim(); self.gpu.resetPeak();
+    const base = self.gpu.used();
+    let probe = imageRequest("a probe of the memory");
+    probe.width = side; probe.height = side; probe.steps = 1; probe.cache = 0.0;
+    const tokens = side * side / 256; const m = self;
+    // The decode counts from what the card holds after the steps: blocks that gave the decode its room left it.
+    let decodeBase = Memory.create<i64>(0);
+    const made = self.painter.paint(probe, 0, probe.prompt, () => { return true; }, () => true,
+        (): i64 => { const peak = m.stepped(true, tokens); Memory.store(decodeBase, m.gpu.used()); return peak; });
+    gpuSync(self.gpu); blocks.keep(spare);
+    return [made.rows, made.stepped - base, self.gpu.peak() - Memory.load(decodeBase), tokens];
+}
+/** The largest image and the most pictures this model takes (Painter.most). */
+export function ImageModel.most(self: ImageModel): ImageMost { return self.painter.most ?? STANDARD_MOST; }
+/** Whether this model takes `r` as its painter settles it. */
+export function ImageModel.takes(self: ImageModel, r: ImageRequest): bool throws string {
+    return self.painter.takes(self.painter.settled(r));
+}
+/** Image `i` of request `r` (settled) of the prompt `text` ("": r.prompt). It fails where the request does not fit
+ * the GPU beside the model (fits). */
+export function ImageModel.paint(
+    self: ImageModel, r: ImageRequest, i: i64, progress: (step: i64, total: i64) => bool, text: string = ""
+): Painted throws string {
+    const m = self;
+    return self.painter.paint(
+        r,
+        i,
+        text !== "" ? text : r.prompt,
+        progress,
+        (rows, width, height): bool throws string => m.fits(rows, width, height, r.pictures.length),
+        (): i64 => m.stepped(false, (r.width > 0 ? r.width : 1024) * (r.height > 0 ? r.height : 1024) / 256)
+    );
+}
+/** Between the steps and the decode of an image of `tokens` tokens. The blocks give the decode its room (what a
+ * token took when the load measured it and an eighth, Vae.IMAGE_TOKEN_BYTES before that), so the decoder decodes as
+ * much at once on a small card as on a large one: an image does not depend on the memory that is free, only its time
+ * does. For a `probe`, returns the device peak of the steps just run; the pool is then trimmed and the peak reset,
+ * so that the decode's peak counts only what it holds. Else 0. */
+export function ImageModel.stepped(self: ImageModel, probe: bool, tokens: i64): i64 {
+    let peak: i64 = 0;
+    if (probe) {
+        try {
+            self.gpu.sync();
+            peak = self.gpu.peak();
+        } catch {}
+    }
+    const each = self.need.perToken > 0 ? self.need.perToken + self.need.perToken / 8 : Vae.IMAGE_TOKEN_BYTES;
+    self.painter.blocks.give(Math.minI64(tokens, Vae.IMAGE_WHOLE) * each);
+    if (probe) { self.gpu.trim(); self.gpu.resetPeak(); }
+    return peak;
+}
+/** What a request needs on this GPU, measured: a 1024² and a 2048² job; the bytes of a step for each row between them,
+ * and the bytes of the 1024² decode for each token. Both jobs are past a block's chunk of rows (@vok/ai/parts/dit CHUNK): below it
+ * the work buffers grow with the rows too, and the slope was ten times what a row takes. */
+export function ImageModel.measure(self: ImageModel): ImageNeed throws string {
+    const small = self.probe(1024);
+    const large = self.probe(2048);
+    const perRow = Math.maxI64(1, (large[1] - small[1]) / Math.maxI64(1, large[0] - small[0]));
+    return {
+        fixed: Math.maxI64(0, small[1] - perRow * small[0]),
+        perRow: perRow,
+        perToken: Math.maxI64(1, small[2] / small[3])
+    };
+}
+/** Whether a job of `rows` (a `width` × `height` image with `pictures`) fits the GPU beside the model now: its
+ * steps' need (ImageNeed; Gpu.fits). A job that does not would stop the program in Gpu.bytes; it is refused with what to change instead. */
+export function ImageModel.fits(
+    self: ImageModel, rows: i64, width: i64, height: i64, pictures: i64
+): bool throws string {
+    // The steps' need only: the decode's room is made after them (ImageModel.stepped), so more blocks stay for the
+    // steps.
+    const need = self.need.fixed + self.need.perRow * rows;
+    gpuSync(self.gpu);
+    // The blocks give the card to the request: the ones that leave copy in each pass, and come back after it.
+    self.painter.blocks.fit(
+        need, `a ${width}x${height} image with ${pictures} pictures`, "ask for a smaller size or fewer pictures"
+    );
+    return true;
+}
+/** What `make` made: the images, and the prompt they were made from (the upsampler's when `upsample`). */
+export type Made = { images: Vec<Image.Image>; prompt: string; };
+/** The images of request `r` (checkImage): `count` of them in turn, from the seeds seed, seed + 1 and on. `progress`
+ * is told the stage ("encoding_prompt", then "generating"), the step done and the steps in all; when it returns false
+ * `make` stops with CANCELLED. The tunings of the kernels it made are kept for the next start. */
+export function ImageModel.make(
+    self: ImageModel, r0: ImageRequest, progress: (stage: string, step: i64, total: i64) => bool
+): Made throws string {
+    checkImage(r0, self.most());
+    const r = self.painter.settled(r0);
+    self.painter.takes(r);
+    const steps = r.steps;
+    const total = steps * r.count;
+    if (!progress("encoding_prompt", 0, total)) { throw CANCELLED; }
+    const text = r.upsample ? self.caption(r) : r.prompt;
+    let images: Vec<Image.Image> = [];
+    for (const i of range(0, r.count)) {
+        const made = self.paint(r, i, (done) => {
+            return progress("generating", i * steps + done, total);
+        }, text);
+        if (!progress("generating", (i + 1) * steps, total)) { throw CANCELLED; }
+        images.push(made.image);
+    }
+    saveTunings(self.gpu, self.tunings);
+    return { images: images, prompt: text };
+}
+
+// ---- The worker ----------------------------------------------------------------------------------------------------
+/** Runs `work` (operation image.generate) on `m`: the job's input is an ImageRequest (imageRequestOf; the pictures as
+ * `referenceImages` uploads) with `outputFormat` and `outputQuality`; its outputs are image-N.webp (or .png, .jpg) in work.dir,
+ * and prompt.txt when `upsample` rewrote the prompt. */
+function imageWork(m: ImageModel, worker: W.Worker, work: W.Work): Vec<string> throws W.Failure {
+    const input = work.input;
+    if (work.model !== m.name) { throw W.invalid(`this worker serves ${m.name}, not ${work.model}`); }
+    const reference = Options.inputName(input, "referenceImages");
+    const pictures = W.uploadedImages(input, input.get(reference) !== undefined ? reference : "image_guide");
+    let asked: Option<ImageRequest> = undefined;
+    try {
+        const got = imageRequestOf(input, pictures, W.seed(input, 2147483648));
+        asked = got;
+    } catch (why) { throw W.invalid(why); }
+    let r = asked!;
+    r.mask = W.uploadedImages(input, "image_mask");
+    let outputOpt: Option<ImageOutput> = undefined;
+    try { const got = imageOutputOf(input); outputOpt = got; } catch (why) { throw W.invalid(why); }
+    const output = outputOpt!;
+    try { checkImage(r, m.most()); } catch (why) { throw W.invalid(why); }
+    try { m.takes(r); } catch (why) { throw W.invalid(why); }
+    let madeOpt: Option<Made> = undefined;
+    // At each step this job paints (its own words taken), the jobs that wait give their prompts to a shared text
+    // encoder (asker).
+    const ask = asker(m); const report = Hosting.reporting(worker, work);
+    const progress = (stage: string, step: i64, total: i64): bool => {
+        if (stage === "generating") { ask(W.waiting(worker)); }
+        return report(stage, step, total);
+    };
+    try { const got = m.make(r, progress); madeOpt = got; } catch (why) {
+        // Room on this GPU is the worker's capacity, not the request's fault: WORKER_NO_MEMORY (status 500).
+        throw why === NO_ROOM ? W.failed("WORKER_NO_MEMORY", NO_ROOM) : Hosting.failure(why);
+    }
+    const made = madeOpt!;
+    let names: Vec<string> = [];
+    if (made.prompt !== r.prompt) {
+        names.push(Hosting.kept(work, "prompt.txt", utf8(made.prompt)));
+    }
+    for (const i of range(0, made.images.length)) {
+        const name = `image-${i + 1}.${output.extension}`;
+        names.push(Hosting.kept(work, name, output.encode(made.images[i])));
+    }
+    return names;
+}
+/** What gives the prompts of the queued jobs, in order, to `m`'s shared text encoder (Painter.ahead) while a job
+ * paints: each request of this model with no pictures and no upsampled prompt, whose words are its prompt's. Any other
+ * job, and a model with no shared encoder, asks nothing; a request that is not valid is left to its own run, which
+ * refuses it. */
+function asker(m: ImageModel): (works: Vec<W.Work>) => void {
+    const send = m.painter.ahead; const settled = m.painter.settled; const name = m.name;
+    return (works: Vec<W.Work>): void => {
+        if (send === undefined) { return; }
+        let prompts: Vec<string> = [];
+        for (const work of works) {
+            const input = work.input;
+            const pictured = input.get(Options.inputName(input, "referenceImages")) !== undefined
+                || input.get("image_guide") !== undefined;
+            if (work.model !== name || pictured) { continue; }
+            try {
+                const r = imageRequestOf(input, [], 0);
+                if (!r.upsample) { prompts.push(settled(r).prompt); }
+            } catch { continue; }
+        }
+        send!(prompts);
+    };
+}
+/** The service of image model `name` as giz's inference worker: operation image.generate, `capacity` jobs held;
+ * `load` makes the model on the host's GPU. */
+export function imageService(
+    name: string, load: (gpu: Gpu) => ImageModel throws string, capacity: i64 = 4
+): Hosting.Service {
+    return Hosting.service(name, [{ id: name, operation: "image.generate" }], capacity, [],
+        h => load(h.gpu),
+        () => W.executor(
+            (m: mut ImageModel, w: W.Worker, work: W.Work): Vec<string> throws W.Failure => imageWork(m, w, work)
+        )
+    );
+}

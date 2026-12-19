@@ -1,0 +1,1010 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+/** Foreign-data wrappers, foreign servers and user mappings: CREATE, ALTER and DROP FOREIGN DATA WRAPPER, SERVER and
+ * USER MAPPING with PostgreSQL's checks (foreigncmds.c). VokDB keeps them in its catalog; no table reads through them.
+ * A wrapper is kept as "handler\u0001validator\u0001options", a server as "wrapper\u0001type\u0001version\u0001options"
+ * and a user mapping, named "role server s" ("public" for PUBLIC), as its options. Options are "name\u0002value" joined
+ * by "\u0003". The owners are object "owner" entries (ownerKey). */
+import {characterList, quoteIdentifier} from "vok/text";
+import {Engine, Tx} from "../../core/engine.vok";
+import {Value, Schema, ColumnDef} from "@vok/model/value";
+import {DbError, dbError, detailed, hinted} from "@vok/model/error";
+import {Statement} from "@vok/model/sql/ast";
+import {lex, Token, IDENT, QUOTED, STRING, OP, END} from "@vok/model/sql/lex";
+import {normalType, schemaOfName, bareName} from "@vok/model/sql/parse";
+import {arrayWord} from "@vok/model/sql/types/dialect";
+import {routinesOf} from "@vok/model/sql/catalog/routine";
+import {ownerKey, ownerIn, roleOf, rolesOf, mayUse, mayOwn, usageGrants, BOOTSTRAP, denied} from "./acl.vok";
+
+export const WRAPPER_KIND = "pg foreign data wrapper";
+export const SERVER_KIND = "pg server";
+export const MAPPING_KIND = "pg user mapping";
+/** The validator PostgreSQL ships for libpq connection options (pg_proc 2316). */
+export const BUILTIN_VALIDATOR = "postgresql_fdw_validator";
+
+export type Wrapper = { handler: string; validator: string; options: Vec<string>; };
+export type Server = { wrapper: string; type: string; version: string; options: Vec<string>; };
+
+/** Stored options (a server's, a wrapper's or a user mapping's) as a list. */
+export function optionList(text: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const o of text.split("\u0003")) { if (o.includes("\u0002")) { out.push(o); } }
+    return out;
+}
+/** A wrapper's stored text as a Wrapper (none set for a text of another form). */
+export function wrapperOf(text: string): Wrapper {
+    const f = text.split("\u0001");
+    if (f.length !== 3) { return { handler: "", validator: "", options: [] }; }
+    return { handler: f[0], validator: f[1], options: optionList(f[2]) };
+}
+function wrapperText(w: Wrapper): string {
+    return `${w.handler}\u0001${w.validator}\u0001${w.options.join("\u0003")}`;
+}
+/** A server's stored text as a Server. */
+export function serverOf(text: string): Server {
+    const f = text.split("\u0001");
+    if (f.length !== 4) { return { wrapper: "", type: "", version: "", options: [] }; }
+    return { wrapper: f[0], type: f[1], version: f[2], options: optionList(f[3]) };
+}
+function serverText(s: Server): string {
+    return `${s.wrapper}\u0001${s.type}\u0001${s.version}\u0001${s.options.join("\u0003")}`;
+}
+/** Options as PostgreSQL's text[] shows them: {name=value,...}, an element with a space, comma, quote or brace quoted. */
+export function optionsArray(options: Vec<string>): string {
+    let items: Vec<string> = [];
+    for (const o of options) {
+        const at = o.byteIndexOf("\u0002");
+        if (at < 0) { continue; }
+        const item = `${o.byteSlice(0, at)}=${o.byteSlice(at + 1, o.byteLength)}`;
+        items.push(arrayWord(item));
+    }
+    return `{${items.join(",")}}`;
+}
+/** The name and the value of each option ("name\u0002value"). */
+function optionPair(o: string): Vec<string> {
+    const at = o.byteIndexOf("\u0002");
+    if (at < 0) { return [o, ""]; }
+    return [o.byteSlice(0, at), o.byteSlice(at + 1, o.byteLength)];
+}
+
+/** A statement's clauses after the object's name, in order: HANDLER, VALIDATOR, TYPE, VERSION, FOREIGN DATA WRAPPER and
+ * OPTIONS, each option "add|set|drop\u0001name\u0001value". */
+type Clauses = {
+    handler: string;
+    validator: string;
+    handlerGiven: bool;
+    validatorGiven: bool;
+    type: string;
+    version: string;
+    typeGiven: bool;
+    versionGiven: bool;
+    wrapper: string;
+    options: Vec<string>;
+};
+
+function isOp(t: Token, text: string): bool { return t.kind === OP && t.text === text; }
+function nameAt(toks: Vec<Token>, at: i64): string {
+    if (at >= toks.length) { return ""; }
+    if (toks[at].kind === IDENT) { return toks[at].text.toLowerCase(); }
+    return toks[at].text;
+}
+function conflicting(): DbError { return dbError({ kind: "syntax" }, "conflicting or redundant options"); }
+/** HANDLER h: a function of no arguments that returns fdw_handler. */
+function handlerCheck(e: Engine, tx: Tx, name: string): bool throws DbError {
+    for (const r of routinesOf(e.objectIn(tx, "routine", name) ?? "")) {
+        if (r.params.length !== 0) { continue; }
+        if (normalType(r.returns) !== "fdw_handler") {
+            throw dbError({ kind: "sqlstate", state: "42809" }, `function ${name} must return type fdw_handler`);
+        }
+        return true;
+    }
+    throw dbError({ kind: "missing_routine" }, `function ${name}() does not exist`);
+}
+/** VALIDATOR v: the built-in one, or a function of (text[], oid). */
+function validatorCheck(e: Engine, tx: Tx, name: string): bool throws DbError {
+    if (name === BUILTIN_VALIDATOR) { return true; }
+    for (const r of routinesOf(e.objectIn(tx, "routine", name) ?? "")) {
+        if (r.params.length === 2 && normalType(r.params[0].ty) === "text[]" && normalType(r.params[1].ty) === "oid") {
+            return true;
+        }
+    }
+    throw dbError({ kind: "missing_routine" }, `function ${name}(text[], oid) does not exist`);
+}
+/** The clauses of `text`. As PostgreSQL does, each HANDLER and VALIDATOR is looked up as it comes, and a second one is
+ * refused (42601). OWNER TO is the statement's alter_owner. */
+function clausesOf(e: Engine, tx: Tx, text: string): Clauses throws DbError {
+    let c: Clauses = {
+        handler: "",
+        validator: "",
+        handlerGiven: false,
+        validatorGiven: false,
+        type: "",
+        version: "",
+        typeGiven: false,
+        versionGiven: false,
+        wrapper: "",
+        options: []
+    };
+    let toks: Vec<Token> = [];
+    try { const t = lex(text); toks = t; } catch (m) { throw dbError({ kind: "syntax" }, m); }
+    let i: i64 = 0;
+    while (i < toks.length && toks[i].kind !== END && !isOp(toks[i], ";")) {
+        const w = toks[i].kind === IDENT ? toks[i].text.toLowerCase() : "";
+        i += 1;
+        if (w === "no") {
+            const what = nameAt(toks, i); i += 1;
+            if (what === "handler") { if (c.handlerGiven) { throw conflicting(); } c.handlerGiven = true; }
+            if (what === "validator") {
+                if (c.validatorGiven) { throw conflicting(); }
+                c.validatorGiven = true;
+            }
+            continue;
+        }
+        if (w === "handler") {
+            if (c.handlerGiven) { throw conflicting(); }
+            c.handlerGiven = true; c.handler = nameAt(toks, i); i += 1;
+            handlerCheck(e, tx, c.handler);
+            continue;
+        }
+        if (w === "validator") {
+            if (c.validatorGiven) { throw conflicting(); }
+            c.validatorGiven = true; c.validator = nameAt(toks, i); i += 1;
+            validatorCheck(e, tx, c.validator);
+            continue;
+        }
+        if (w === "type" && i < toks.length) { c.typeGiven = true; c.type = toks[i].text; i += 1; continue; }
+        if (w === "version" && i < toks.length) { c.versionGiven = true; c.version = toks[i].text; i += 1; continue; }
+        if (w === "foreign") { i += 2; c.wrapper = nameAt(toks, i); i += 1; continue; }
+        if (w === "owner") { i += 2; continue; }
+        if (w === "options" && i < toks.length && isOp(toks[i], "(")) { i = optionsAt(toks, i, c.options); }
+    }
+    return c;
+}
+/** The option actions ("action\u0001name\u0001value") of the list that opens at toks[i0], into `out`; the index after it. */
+function optionsAt(toks: Vec<Token>, i0: i64, out: mut Vec<string>): i64 {
+    let i = i0 + 1;
+    while (i < toks.length && toks[i].kind !== END && !isOp(toks[i], ")")) {
+        let action = "add";
+        const a = toks[i].kind === IDENT ? toks[i].text.toLowerCase() : "";
+        if (
+            (a === "add" || a === "set" || a === "drop")
+                && i + 1 < toks.length
+                && (toks[i + 1].kind === IDENT || toks[i + 1].kind === QUOTED)
+        ) {
+            action = a;
+            i += 1;
+        }
+        const name = nameAt(toks, i); i += 1;
+        let value = "";
+        if (action !== "drop" && i < toks.length && toks[i].kind === STRING) { value = toks[i].text; i += 1; }
+        out.push(`${action}\u0001${name}\u0001${value}`);
+        if (i < toks.length && isOp(toks[i], ",")) { i += 1; }
+    }
+    return i + 1;
+}
+/** `old` changed by the option actions `ops`: ADD of a present option is 42710, SET or DROP of an absent one 42704. */
+function applyOptions(old: Vec<string>, ops: Vec<string>): Vec<string> throws DbError {
+    let out: Vec<string> = []; for (const o of old) { out.push(o); }
+    for (const op of ops) {
+        const f = op.split("\u0001");
+        let at: i64 = -1; for (const j of range(0, out.length)) { if (optionPair(out[j])[0] === f[1]) { at = j; } }
+        if (f[0] === "add") {
+            if (at >= 0) {
+                throw dbError({ kind: "duplicate_object" }, `option "${f[1]}" provided more than once`);
+            }
+            out.push(`${f[1]}\u0002${f[2]}`); continue;
+        }
+        if (at < 0) { throw dbError({ kind: "missing_object" }, `option "${f[1]}" not found`); }
+        if (f[0] === "set") { out[at] = `${f[1]}\u0002${f[2]}`; continue; }
+        let kept: Vec<string> = [];
+        for (const j of range(0, out.length)) { if (j !== at) { kept.push(out[j]); } }
+        out = kept;
+    }
+    return out;
+}
+/** The libpq options the built-in validator takes for a server and for a user mapping (foreign.c, in its order). */
+function validOptions(context: string): Vec<string> {
+    if (context === "server") {
+        return [
+            "authtype",
+            "service",
+            "connect_timeout",
+            "dbname",
+            "host",
+            "hostaddr",
+            "port",
+            "tty",
+            "options",
+            "requiressl",
+            "sslmode",
+            "gsslib"
+        ];
+    }
+    if (context === "mapping") { return ["user", "password"]; }
+    return [];
+}
+/** The edit distance of `a` and `b`. */
+function distance(a: string, b: string): i64 {
+    const x = characterList(a); const y = characterList(b);
+    let prev: Vec<i64> = []; for (const j of range(0, y.length + 1)) { prev.push(j); }
+    for (const i of range(1, x.length + 1)) {
+        let cur: Vec<i64> = [i];
+        for (const j of range(1, y.length + 1)) {
+            let d = prev[j - 1] + (x[i - 1] === y[j - 1] ? 0 : 1);
+            if (prev[j] + 1 < d) { d = prev[j] + 1; }
+            if (cur[j - 1] + 1 < d) { d = cur[j - 1] + 1; }
+            cur.push(d);
+        }
+        prev = cur;
+    }
+    return prev[y.length];
+}
+/** The first of `valid` nearest `name`, within 4 edits and half its length (varlena.c updateClosestMatch), or "". */
+function closest(name: string, valid: Vec<string>): string {
+    let best = ""; let least: i64 = -1;
+    for (const v of valid) {
+        const d = distance(name, v);
+        if (d <= 4 && d * 2 <= name.byteLength && (least < 0 || d < least)) { best = v; least = d; }
+    }
+    return best;
+}
+/** The built-in validator's check of `options` for `context` (wrapper, server or mapping); another validator is not run. */
+function validate(validator: string, context: string, options: Vec<string>): bool throws DbError {
+    if (validator !== BUILTIN_VALIDATOR) { return true; }
+    const valid = validOptions(context);
+    for (const o of options) {
+        const name = optionPair(o)[0];
+        if (valid.includes(name)) { continue; }
+        const refused = dbError({ kind: "syntax" }, `invalid option "${name}"`);
+        if (valid.length === 0) { throw hinted(refused, "There are no valid options in this context."); }
+        const near = closest(name, valid);
+        if (near !== "") { throw hinted(refused, `Perhaps you meant the option "${near}".`); }
+        throw refused;
+    }
+    return true;
+}
+
+function owns(roles: Vec<string>, owner: string): bool {
+    return roles.length === 0 || roles.includes(owner === "" ? BOOTSTRAP : owner);
+}
+function present(e: Engine, tx: Tx, of: string, name: string): bool { return (e.objectIn(tx, of, name) ?? "") !== ""; }
+function noSyntax(): DbError { return dbError({ kind: "syntax" }, "syntax error at or near \";\""); }
+function forget(e: Engine, tx: mut Tx, of: string, aclKind: string, name: string): void {
+    e.setObject(tx, of, name, ""); e.setObject(tx, "owner", ownerKey(of, name), "");
+    if (aclKind !== "") { e.setObject(tx, "oacl", ownerKey(aclKind, name), ""); }
+}
+/** Moves object `name` of `of`, its owner and its grants (kept under `aclKind`) to `to`. */
+function moved(e: Engine, tx: mut Tx, of: string, aclKind: string, name: string, to: string): void {
+    e.setObject(tx, of, to, e.objectIn(tx, of, name) ?? "");
+    e.setObject(tx, "owner", ownerKey(of, to), ownerIn(e, tx, of, name));
+    e.setObject(tx, "oacl", ownerKey(aclKind, to), e.objectIn(tx, "oacl", ownerKey(aclKind, name)) ?? "");
+    forget(e, tx, of, aclKind, name);
+}
+/** The user mappings of server `server`, as their "role server s" names. */
+function mappingsOn(e: Engine, tx: Tx, server: string): Vec<string> {
+    let out: Vec<string> = [];
+    for (const k of e.objectNamesIn(tx, MAPPING_KIND)) {
+        if (k.endsWith(` server ${server}`) && present(e, tx, MAPPING_KIND, k)) { out.push(k); }
+    }
+    return out;
+}
+function mappingRole(key: string): string { return key.byteSlice(0, key.byteIndexOf(" server ")); }
+/** The role a user mapping names: CURRENT_USER, USER and CURRENT_ROLE are the current role. */
+function mappingUser(who: string, role: string): string {
+    if (who === "current_user" || who === "user" || who === "current_role" || who === "session_user") { return role; }
+    return who;
+}
+function roleExists(e: Engine, tx: Tx, name: string): bool {
+    return name === "public" || name === BOOTSTRAP || roleOf(e, tx, name) !== undefined;
+}
+function notOwnedServer(name: string): DbError { return denied(`must be owner of foreign server ${name}`); }
+/** The new owner's roles for a privilege check: none for a superuser. */
+function ownerRoles(e: Engine, tx: Tx, name: string): Vec<string> {
+    const r = roleOf(e, tx, name);
+    if (r !== undefined) { if (r.superuser) { return []; } } else { if (name === BOOTSTRAP) { return []; } }
+    return rolesOf(e, tx, name);
+}
+
+/** CREATE, ALTER or DROP of a foreign-data wrapper, a server or a user mapping (`s.what`) by `role` ("" for the bootstrap
+ * superuser), whose privilege roles are `roles` (none for a superuser). NOTICEs go to `notices`. */
+export function foreignStatement(
+    e: Engine, tx: mut Tx, s: Statement, role0: string, roles: Vec<string>, notices: mut Vec<string>
+): bool throws DbError {
+    const role = role0 === "" ? BOOTSTRAP : role0;
+    if (s.what === "foreign data wrapper") { return wrapperStatement(e, tx, s, role, roles, notices); }
+    if (s.what === "server") { return serverStatement(e, tx, s, role, roles, notices); }
+    return mappingStatement(e, tx, s, role, roles, notices);
+}
+function newOwner(s: Statement, role: string): string {
+    if (s.inner.length !== 1 || s.inner[0].op !== "alter_owner") { return ""; }
+    const n = s.inner[0].name.toLowerCase();
+    if (n === "current_user" || n === "current_role" || n === "session_user") { return role; }
+    return n;
+}
+function emptyAlter(s: Statement, owner: string): bool {
+    return s.action === "alter" && s.options !== "rename" && owner === "" && s.text === s.what;
+}
+
+function wrapperStatement(
+    e: Engine, tx: mut Tx, s: Statement, role: string, roles: Vec<string>, notices: mut Vec<string>
+): bool throws DbError {
+    const name = s.name; const superuser = roles.length === 0; const owner = newOwner(s, role);
+    const missing = dbError({ kind: "missing_object" }, `foreign-data wrapper "${name}" does not exist`);
+    if (s.action === "create") {
+        if (!superuser) {
+            throw hinted(
+                denied(`permission denied to create foreign-data wrapper "${name}"`),
+                "Must be superuser to create a foreign-data wrapper."
+            );
+        }
+        if (present(e, tx, WRAPPER_KIND, name)) {
+            if (s.ifNotExists) {
+                notices.push(`NOTICE\u0001foreign-data wrapper "${name}" already exists, skipping`);
+                return true;
+            }
+            throw dbError({ kind: "duplicate_object" }, `foreign-data wrapper "${name}" already exists`);
+        }
+        const c = clausesOf(e, tx, s.text);
+        const options = applyOptions([], c.options);
+        validate(c.validator, "wrapper", options);
+        e.setObject(
+            tx, WRAPPER_KIND, name, wrapperText({ handler: c.handler, validator: c.validator, options: options })
+        );
+        e.setObject(tx, "owner", ownerKey(WRAPPER_KIND, name), role);
+        return true;
+    }
+    if (s.action === "drop") {
+        let names = [s.name]; for (const n of s.columns) { names.push(n); }
+        for (const n of names) {
+            if (!present(e, tx, WRAPPER_KIND, n)) {
+                if (s.ifExists) {
+                    notices.push(`NOTICE\u0001foreign-data wrapper "${n}" does not exist, skipping`);
+                    continue;
+                }
+                throw dbError({ kind: "missing_object" }, `foreign-data wrapper "${n}" does not exist`);
+            }
+            if (!owns(roles, ownerIn(e, tx, WRAPPER_KIND, n))) {
+                throw denied(`must be owner of foreign-data wrapper ${n}`);
+            }
+            let servers: Vec<string> = [];
+            for (const k of e.objectNamesIn(tx, SERVER_KIND)) {
+                const text = e.objectIn(tx, SERVER_KIND, k) ?? "";
+                if (text !== "" && serverOf(text).wrapper === n) { servers.push(k); }
+            }
+            let lines: Vec<string> = []; let drops: Vec<string> = [];
+            for (const sv of servers) {
+                lines.push(`server ${sv} depends on foreign-data wrapper ${n}`);
+                drops.push(`drop cascades to server ${sv}`);
+                for (const m of mappingsOn(e, tx, sv)) {
+                    lines.push(`user mapping for ${mappingRole(m)} on server ${sv} depends on server ${sv}`);
+                    drops.push(`drop cascades to user mapping for ${mappingRole(m)} on server ${sv}`);
+                }
+            }
+            if (lines.length > 0 && s.options !== "cascade") {
+                throw hinted(
+                    detailed(
+                        { kind: "dependent" },
+                        `cannot drop foreign-data wrapper ${n} because other objects depend on it`,
+                        lines.join("\n")
+                    ),
+                    "Use DROP ... CASCADE to drop the dependent objects too."
+                );
+            }
+            if (drops.length === 1) {
+                notices.push(`NOTICE\u0001${drops[0]}`);
+            } else if (drops.length > 1) {
+                notices.push(`NOTICE\u0001drop cascades to ${drops.length} other objects`);
+            }
+            for (const sv of servers) {
+                for (const m of mappingsOn(e, tx, sv)) { e.setObject(tx, MAPPING_KIND, m, ""); }
+                forget(e, tx, SERVER_KIND, "foreign server", sv);
+            }
+            forget(e, tx, WRAPPER_KIND, "foreign data wrapper", n);
+        }
+        return true;
+    }
+    if (emptyAlter(s, owner)) { throw noSyntax(); }
+    if (s.options === "rename") {
+        if (!present(e, tx, WRAPPER_KIND, name)) { throw missing; }
+        if (!owns(roles, ownerIn(e, tx, WRAPPER_KIND, name))) {
+            throw denied(`must be owner of foreign-data wrapper ${name}`);
+        }
+        const to = s.columns[0];
+        if (present(e, tx, WRAPPER_KIND, to)) {
+            throw dbError({ kind: "duplicate_object" }, `foreign-data wrapper "${to}" already exists`);
+        }
+        moved(e, tx, WRAPPER_KIND, "foreign data wrapper", name, to);
+        for (const k of e.objectNamesIn(tx, SERVER_KIND)) {
+            const text = e.objectIn(tx, SERVER_KIND, k) ?? ""; if (text === "") { continue; }
+            let sv = serverOf(text);
+            if (sv.wrapper === name) { sv.wrapper = to; e.setObject(tx, SERVER_KIND, k, serverText(sv)); }
+        }
+        return true;
+    }
+    if (owner !== "") {
+        if (!present(e, tx, WRAPPER_KIND, name)) { throw missing; }
+        const refused = denied(`permission denied to change owner of foreign-data wrapper "${name}"`);
+        if (!superuser) {
+            throw hinted(refused, "Must be superuser to change owner of a foreign-data wrapper.");
+        }
+        if (!roleExists(e, tx, owner)) {
+            throw dbError({ kind: "missing_object" }, `role "${owner}" does not exist`);
+        }
+        if (ownerRoles(e, tx, owner).length > 0) {
+            throw hinted(refused, "The owner of a foreign-data wrapper must be a superuser.");
+        }
+        e.setObject(tx, "owner", ownerKey(WRAPPER_KIND, name), owner);
+        return true;
+    }
+    if (!superuser) {
+        throw hinted(
+            denied(`permission denied to alter foreign-data wrapper "${name}"`),
+            "Must be superuser to alter a foreign-data wrapper."
+        );
+    }
+    if (!present(e, tx, WRAPPER_KIND, name)) { throw missing; }
+    let w = wrapperOf(e.objectIn(tx, WRAPPER_KIND, name) ?? "");
+    const c = clausesOf(e, tx, s.text);
+    if (c.handlerGiven) { w.handler = c.handler; }
+    if (c.validatorGiven) { w.validator = c.validator; }
+    if (c.options.length > 0) {
+        w.options = applyOptions(w.options, c.options);
+        validate(w.validator, "wrapper", w.options);
+    }
+    e.setObject(tx, WRAPPER_KIND, name, wrapperText(w));
+    return true;
+}
+
+function serverStatement(
+    e: Engine, tx: mut Tx, s: Statement, role: string, roles: Vec<string>, notices: mut Vec<string>
+): bool throws DbError {
+    const name = s.name; const owner = newOwner(s, role);
+    const missing = dbError({ kind: "missing_object" }, `server "${name}" does not exist`);
+    if (s.action === "create") {
+        if (present(e, tx, SERVER_KIND, name)) {
+            if (s.ifNotExists) {
+                notices.push(`NOTICE\u0001server "${name}" already exists, skipping`);
+                return true;
+            }
+            throw dbError({ kind: "duplicate_object" }, `server "${name}" already exists`);
+        }
+        const c = clausesOf(e, tx, s.text);
+        if (!present(e, tx, WRAPPER_KIND, c.wrapper)) {
+            throw dbError({ kind: "missing_object" }, `foreign-data wrapper "${c.wrapper}" does not exist`);
+        }
+        mayUse(e, tx, roles, "foreign data wrapper", c.wrapper, "U", "foreign-data wrapper");
+        const options = applyOptions([], c.options);
+        validate(wrapperOf(e.objectIn(tx, WRAPPER_KIND, c.wrapper) ?? "").validator, "server", options);
+        e.setObject(
+            tx,
+            SERVER_KIND,
+            name,
+            serverText({ wrapper: c.wrapper, type: c.type, version: c.version, options: options })
+        );
+        e.setObject(tx, "owner", ownerKey(SERVER_KIND, name), role);
+        return true;
+    }
+    if (s.action === "drop") {
+        let names = [s.name]; for (const n of s.columns) { names.push(n); }
+        for (const n of names) {
+            if (!present(e, tx, SERVER_KIND, n)) {
+                if (s.ifExists) { notices.push(`NOTICE\u0001server "${n}" does not exist, skipping`); continue; }
+                throw dbError({ kind: "missing_object" }, `server "${n}" does not exist`);
+            }
+            if (!owns(roles, ownerIn(e, tx, SERVER_KIND, n))) { throw notOwnedServer(n); }
+            const maps = mappingsOn(e, tx, n);
+            let lines: Vec<string> = [];
+            for (const m of maps) { lines.push(`user mapping for ${mappingRole(m)} on server ${n}`); }
+            if (maps.length > 0 && s.options !== "cascade") {
+                let detail: Vec<string> = []; for (const l of lines) { detail.push(`${l} depends on server ${n}`); }
+                throw hinted(
+                    detailed(
+                        { kind: "dependent" },
+                        `cannot drop server ${n} because other objects depend on it`,
+                        detail.join("\n")
+                    ),
+                    "Use DROP ... CASCADE to drop the dependent objects too."
+                );
+            }
+            if (lines.length === 1) {
+                notices.push(`NOTICE\u0001drop cascades to ${lines[0]}`);
+            } else if (lines.length > 1) {
+                notices.push(`NOTICE\u0001drop cascades to ${lines.length} other objects`);
+            }
+            for (const m of maps) { e.setObject(tx, MAPPING_KIND, m, ""); }
+            forget(e, tx, SERVER_KIND, "foreign server", n);
+        }
+        return true;
+    }
+    if (emptyAlter(s, owner)) { throw noSyntax(); }
+    if (!present(e, tx, SERVER_KIND, name)) { throw missing; }
+    let sv = serverOf(e.objectIn(tx, SERVER_KIND, name) ?? "");
+    if (s.options === "rename") {
+        if (!owns(roles, ownerIn(e, tx, SERVER_KIND, name))) { throw notOwnedServer(name); }
+        const to = s.columns[0];
+        if (present(e, tx, SERVER_KIND, to)) {
+            throw dbError({ kind: "duplicate_object" }, `server "${to}" already exists`);
+        }
+        for (const m of mappingsOn(e, tx, name)) {
+            e.setObject(tx, MAPPING_KIND, `${mappingRole(m)} server ${to}`, e.objectIn(tx, MAPPING_KIND, m) ?? "");
+            e.setObject(tx, MAPPING_KIND, m, "");
+        }
+        moved(e, tx, SERVER_KIND, "foreign server", name, to);
+        return true;
+    }
+    if (owner !== "") {
+        if (roles.length > 0) {
+            if (!owns(roles, ownerIn(e, tx, SERVER_KIND, name))) { throw notOwnedServer(name); }
+            mayOwn(e, tx, roles, owner);
+            mayUse(
+                e, tx, ownerRoles(e, tx, owner), "foreign data wrapper", sv.wrapper, "U", "foreign-data wrapper"
+            );
+        } else if (!roleExists(e, tx, owner)) {
+            throw dbError({ kind: "missing_object" }, `role "${owner}" does not exist`);
+        }
+        e.setObject(tx, "owner", ownerKey(SERVER_KIND, name), owner);
+        return true;
+    }
+    if (!owns(roles, ownerIn(e, tx, SERVER_KIND, name))) { throw notOwnedServer(name); }
+    const c = clausesOf(e, tx, s.text);
+    if (c.versionGiven) { sv.version = c.version; }
+    if (c.options.length > 0) {
+        sv.options = applyOptions(sv.options, c.options);
+        validate(wrapperOf(e.objectIn(tx, WRAPPER_KIND, sv.wrapper) ?? "").validator, "server", sv.options);
+    }
+    e.setObject(tx, SERVER_KIND, name, serverText(sv));
+    return true;
+}
+
+/** A user mapping DDL's privilege check (foreigncmds.c user_mapping_ddl_aclcheck): the server's owner may; a role may
+ * for its own mapping with USAGE on the server. */
+function mappingAcl(
+    e: Engine, tx: Tx, roles: Vec<string>, role: string, user: string, server: string
+): bool throws DbError {
+    if (owns(roles, ownerIn(e, tx, SERVER_KIND, server))) { return true; }
+    if (user === role) { return mayUse(e, tx, roles, "foreign server", server, "U", "foreign server"); }
+    throw notOwnedServer(server);
+}
+function mappingStatement(
+    e: Engine, tx: mut Tx, s: Statement, role: string, roles: Vec<string>, notices: mut Vec<string>
+): bool throws DbError {
+    const at = s.name.byteIndexOf(" server ");
+    if (at < 0) { throw noSyntax(); }
+    const user = mappingUser(s.name.byteSlice(0, at), role); const server = s.name.byteSlice(at + 8, s.name.byteLength);
+    const key = `${user} server ${server}`;
+    const label = `user mapping for "${user}"`;
+    if (emptyAlter(s, "")) { throw noSyntax(); }
+    if (!roleExists(e, tx, user)) {
+        if (s.action === "drop" && s.ifExists) {
+            notices.push(`NOTICE\u0001role "${user}" does not exist, skipping`);
+            return true;
+        }
+        throw dbError({ kind: "missing_object" }, `role "${user}" does not exist`);
+    }
+    if (!present(e, tx, SERVER_KIND, server)) {
+        if (s.action === "drop" && s.ifExists) {
+            notices.push(`NOTICE\u0001server "${server}" does not exist, skipping`);
+            return true;
+        }
+        throw dbError({ kind: "missing_object" }, `server "${server}" does not exist`);
+    }
+    const exists = present(e, tx, MAPPING_KIND, key);
+    if (s.action === "create") {
+        mappingAcl(e, tx, roles, role, user, server);
+        if (exists) {
+            if (s.ifNotExists) {
+                notices.push(`NOTICE\u0001${label} already exists for server "${server}", skipping`);
+                return true;
+            }
+            throw dbError({ kind: "duplicate_object" }, `${label} already exists for server "${server}"`);
+        }
+    } else if (!exists) {
+        if (s.action === "drop" && s.ifExists) {
+            notices.push(`NOTICE\u0001${label} does not exist for server "${server}", skipping`);
+            return true;
+        }
+        throw dbError({ kind: "missing_object" }, `${label} does not exist for server "${server}"`);
+    } else { mappingAcl(e, tx, roles, role, user, server); }
+    if (s.action === "drop") { e.setObject(tx, MAPPING_KIND, key, ""); return true; }
+    const c = clausesOf(e, tx, s.text);
+    let old: Vec<string> = []; if (exists) { old = optionList(e.objectIn(tx, MAPPING_KIND, key) ?? ""); }
+    const options = applyOptions(old, c.options);
+    const sv = serverOf(e.objectIn(tx, SERVER_KIND, server) ?? "");
+    validate(wrapperOf(e.objectIn(tx, WRAPPER_KIND, sv.wrapper) ?? "").validator, "mapping", options);
+    // The stored text is never "" for a mapping that exists: "\u0003" when it has no options.
+    e.setObject(tx, MAPPING_KIND, key, options.length === 0 ? "\u0003" : options.join("\u0003"));
+    return true;
+}
+
+/** NULL in foreignInformation's rows. */
+export const NULL_CELL = "\u0005";
+function ownerName(e: Engine, tx: Tx, of: string, name: string): string {
+    const o = ownerIn(e, tx, of, name);
+    return o === "" ? BOOTSTRAP : o;
+}
+/** Whether `roles` may see object `name` of `kind` in information_schema: they have its owner's privileges or USAGE on it. */
+function visible(e: Engine, tx: Tx, roles: Vec<string>, kind: string, name: string, owner: string): bool {
+    if (owns(roles, owner)) { return true; }
+    return mayUse(e, tx, roles, kind, name, "U", "").valueOr(false);
+}
+/** information_schema's foreign_data_wrappers, foreign_data_wrapper_options, foreign_servers, foreign_server_options,
+ * user_mappings and user_mapping_options as `user` sees them (privilege roles `roles`, none for a superuser): the
+ * column names, then the rows; NULL_CELL is NULL. None for another name. */
+export function foreignInformation(
+    e: Engine, tx: Tx, name: string, user: string, roles: Vec<string>, database: string
+): Option<Vec<Vec<string>>> {
+    let out: Vec<Vec<string>> = [];
+    if (name === "foreign_data_wrappers" || name === "foreign_data_wrapper_options") {
+        if (name === "foreign_data_wrappers") {
+            out.push(
+                [
+                    "foreign_data_wrapper_catalog",
+                    "foreign_data_wrapper_name",
+                    "authorization_identifier",
+                    "library_name",
+                    "foreign_data_wrapper_language"
+                ]
+            );
+        }
+        else { out.push(["foreign_data_wrapper_catalog", "foreign_data_wrapper_name", "option_name", "option_value"]); }
+        for (const n of e.objectNamesIn(tx, WRAPPER_KIND)) {
+            const text = e.objectIn(tx, WRAPPER_KIND, n) ?? ""; if (text === "") { continue; }
+            const owner = ownerName(e, tx, WRAPPER_KIND, n);
+            if (!visible(e, tx, roles, "foreign data wrapper", n, owner)) { continue; }
+            if (name === "foreign_data_wrappers") { out.push([database, n, owner, NULL_CELL, "c"]); continue; }
+            for (const o of wrapperOf(text).options) { const p = optionPair(o); out.push([database, n, p[0], p[1]]); }
+        }
+        return out;
+    }
+    if (name === "foreign_servers" || name === "foreign_server_options") {
+        if (name === "foreign_servers") {
+            out.push(
+                [
+                    "foreign_server_catalog",
+                    "foreign_server_name",
+                    "foreign_data_wrapper_catalog",
+                    "foreign_data_wrapper_name",
+                    "foreign_server_type",
+                    "foreign_server_version",
+                    "authorization_identifier"
+                ]
+            );
+        }
+        else { out.push(["foreign_server_catalog", "foreign_server_name", "option_name", "option_value"]); }
+        for (const n of e.objectNamesIn(tx, SERVER_KIND)) {
+            const text = e.objectIn(tx, SERVER_KIND, n) ?? ""; if (text === "") { continue; }
+            const owner = ownerName(e, tx, SERVER_KIND, n);
+            if (!visible(e, tx, roles, "foreign server", n, owner)) { continue; }
+            const sv = serverOf(text);
+            if (name === "foreign_servers") {
+                out.push(
+                    [
+                        database,
+                        n,
+                        database,
+                        sv.wrapper,
+                        sv.type === "" ? NULL_CELL : sv.type,
+                        sv.version === "" ? NULL_CELL : sv.version,
+                        owner
+                    ]
+                );
+                continue;
+            }
+            for (const o of sv.options) { const p = optionPair(o); out.push([database, n, p[0], p[1]]); }
+        }
+        return out;
+    }
+    if (name === "user_mappings" || name === "user_mapping_options") {
+        if (name === "user_mappings") {
+            out.push(["authorization_identifier", "foreign_server_catalog", "foreign_server_name"]);
+        }
+        else {
+            out.push(
+                [
+                    "authorization_identifier",
+                    "foreign_server_catalog",
+                    "foreign_server_name",
+                    "option_name",
+                    "option_value"
+                ]
+            );
+        }
+        for (const k of e.objectNamesIn(tx, MAPPING_KIND)) {
+            const text = e.objectIn(tx, MAPPING_KIND, k) ?? ""; if (text === "") { continue; }
+            const at = k.byteIndexOf(" server ");
+            if (at < 0) { continue; }
+            const who = k.byteSlice(0, at);
+            const server = k.byteSlice(at + 8, k.byteLength);
+            const owner = ownerName(e, tx, SERVER_KIND, server);
+            if (!visible(e, tx, roles, "foreign server", server, owner)) { continue; }
+            const auth = who === "public" ? "PUBLIC" : who;
+            if (name === "user_mappings") { out.push([auth, database, server]); continue; }
+            // Option values show to the mapped user, to the server's owner for PUBLIC's mapping, and to a superuser.
+            const shown = mappingShown(e, tx, who, server, user, roles);
+            for (const o of optionList(text)) {
+                const p = optionPair(o);
+                out.push([auth, database, server, p[0], shown ? p[1] : NULL_CELL]);
+            }
+        }
+        return out;
+    }
+    if (name === "foreign_tables" || name === "foreign_table_options") {
+        if (name === "foreign_tables") {
+            out.push(
+                [
+                    "foreign_table_catalog",
+                    "foreign_table_schema",
+                    "foreign_table_name",
+                    "foreign_server_catalog",
+                    "foreign_server_name"
+                ]
+            );
+        }
+        else {
+            out.push(
+                ["foreign_table_catalog", "foreign_table_schema", "foreign_table_name", "option_name", "option_value"]
+            );
+        }
+        for (const n of e.objectNamesIn(tx, TABLE_KIND)) {
+            const server = foreignServer(e, tx, n); if (server === "") { continue; }
+            const dot = n.byteIndexOf(".");
+            const schema = dot < 0 ? "public" : n.byteSlice(0, dot);
+            const table = n.byteSlice(dot + 1, n.byteLength);
+            if (name === "foreign_tables") { out.push([database, schema, table, database, server]); continue; }
+            for (const o of foreignTableOf(e, tx, n).options) {
+                const p = optionPair(o);
+                out.push([database, schema, table, p[0], p[1]]);
+            }
+        }
+        return out;
+    }
+    // USAGE on foreign-data wrappers and servers; the grantor is the owner, who grants every privilege here.
+    if (name === "usage_privileges" || name === "role_usage_grants") {
+        out.push(
+            [
+                "grantor",
+                "grantee",
+                "object_catalog",
+                "object_schema",
+                "object_name",
+                "object_type",
+                "privilege_type",
+                "is_grantable"
+            ]
+        );
+        const kinds = [
+            [WRAPPER_KIND, "foreign data wrapper", "FOREIGN DATA WRAPPER"],
+            [SERVER_KIND, "foreign server", "FOREIGN SERVER"]
+        ];
+        for (const k of kinds) {
+            for (const n of e.objectNamesIn(tx, k[0])) {
+                if (!present(e, tx, k[0], n)) { continue; }
+                const grantor = ownerName(e, tx, k[0], n);
+                for (const g of usageGrants(e, tx, k[1], n)) {
+                    if (
+                        !(
+                            owns(roles, grantor)
+                                || owns(roles, g[0])
+                                || (name === "usage_privileges" && g[0] === "PUBLIC")
+                        )
+                    ) {
+                        continue;
+                    }
+                    out.push([grantor, g[0], database, "", n, k[2], "USAGE", g[1]]);
+                }
+            }
+        }
+        return out;
+    }
+    return undefined;
+}
+
+/** A foreign table's server, by the table's name (object "foreign table"); a foreign table is a table here otherwise. */
+export const TABLE_KIND = "foreign table";
+/** A foreign table's entry: its server ("" for a table that is not foreign) and its OPTIONS. */
+export type ForeignTable = { server: string; options: Vec<string>; };
+/** The reader of a foreign table's entry text ("server\u0001options"). */
+export function foreignTableRecord(text: string): ForeignTable {
+    const f = text.split("\u0001");
+    return { server: f[0], options: f.length > 1 ? optionList(f[1]) : [] };
+}
+/** The entry of table `table` (no server for a table that is not foreign). */
+export function foreignTableOf(e: Engine, tx: Tx, table: string): ForeignTable {
+    return foreignTableRecord(e.objectIn(tx, TABLE_KIND, table) ?? "");
+}
+function foreignTableText(t: ForeignTable): string { return `${t.server}\u0001${t.options.join("\u0003")}`; }
+/** The server of foreign table `table`, or "" for a table that is not foreign. */
+export function foreignServer(e: Engine, tx: Tx, table: string): string { return foreignTableOf(e, tx, table).server; }
+/** Records foreign table `table` on `server`, made by statement text `sql`: the OPTIONS (...) after its SERVER, outside
+ * the column list, are its options. */
+export function foreignTableMade(
+    e: Engine, tx: mut Tx, table: string, server: string, sql: string
+): bool throws DbError {
+    let ops: Vec<string> = [];
+    try { const toks = lex(sql); let depth: i64 = 0; let i: i64 = 0;
+        while (i < toks.length && toks[i].kind !== END) {
+            if (isOp(toks[i], "(")) { depth += 1; } else if (isOp(toks[i], ")")) { depth -= 1; }
+            else if (
+                depth === 0
+                    && toks[i].kind === IDENT
+                    && toks[i].text.toLowerCase() === "options"
+                    && i + 1 < toks.length
+                    && isOp(toks[i + 1], "(")
+            ) {
+                i = optionsAt(toks, i + 1, ops);
+                continue;
+            }
+            i += 1;
+    } } catch { /* a text that does not lex: the options read so far */ }
+    const options = applyOptions([], ops);
+    e.setObject(tx, TABLE_KIND, table, foreignTableText({ server: server, options: options }));
+    return true;
+}
+/** ALTER FOREIGN TABLE `table` OPTIONS `text` ("(...)"). */
+export function foreignTableOptions(e: Engine, tx: mut Tx, table: string, text: string): bool throws DbError {
+    let ops: Vec<string> = [];
+    try {
+        const toks = lex(text);
+        if (toks.length > 0 && isOp(toks[0], "(")) { optionsAt(toks, 0, ops); }
+    } catch (m) {
+        throw dbError({ kind: "syntax" }, m);
+    }
+    const options = applyOptions(foreignTableOf(e, tx, table).options, ops);
+    const server = foreignServer(e, tx, table);
+    e.setObject(tx, TABLE_KIND, table, foreignTableText({ server: server, options: options }));
+    return true;
+}
+function unsupported(what: string): DbError {
+    return dbError({ kind: "sqlstate", state: "0A000" }, `${what} constraints are not supported on foreign tables`);
+}
+/** CREATE FOREIGN TABLE's checks (`s.name` the server): no primary key, unique or foreign key constraint, a server that
+ * exists, and, as a partition, a parent `uniqueParent` ("" for none) with no unique index. */
+export function foreignTableCheck(e: Engine, tx: Tx, s: Statement, uniqueParent: string): bool throws DbError {
+    for (const c of s.specs) {
+        if (c.primary) { throw unsupported("primary key"); }
+        if (c.unique) { throw unsupported("unique"); }
+        if (c.references !== "") { throw unsupported("foreign key"); }
+    }
+    constraintsCheck(s);
+    if (!present(e, tx, SERVER_KIND, s.name)) {
+        throw dbError({ kind: "missing_object" }, `server "${s.name}" does not exist`);
+    }
+    if (uniqueParent !== "") {
+        throw detailed(
+            { kind: "sqlstate", state: "42809" },
+            `cannot create foreign partition of partitioned table "${uniqueParent}"`,
+            `Table "${uniqueParent}" contains indexes that are unique.`
+        );
+    }
+    return true;
+}
+/** A foreign table takes no primary key, unique or foreign key constraint (`s.constraints`). */
+export function constraintsCheck(s: Statement): bool throws DbError {
+    for (const c of s.constraints) {
+        if (c.kind === "primary") { throw unsupported("primary key"); }
+        if (c.kind === "unique") { throw unsupported("unique"); }
+        if (c.kind === "foreign") { throw unsupported("foreign key"); }
+    }
+    return true;
+}
+/** The partitioned table under `table` (itself included) that has a foreign table as a partition, or "". */
+function foreignPartitionHolder(e: Engine, tx: Tx, table: string): string {
+    let below: Vec<string> = [table]; let at: i64 = 0;
+    while (at < below.length && below.length < 4096) {
+        for (const c of (e.objectIn(tx, "children", below[at]) ?? "").split("\n")) {
+            if (c === "") { continue; }
+            if (foreignServer(e, tx, c) !== "") { return below[at]; }
+            below.push(c);
+        }
+        at += 1;
+    }
+    return "";
+}
+/** A unique index on partitioned table `table` (`top`: name the table itself) when a partition is foreign: 42809. */
+export function uniqueOverForeign(e: Engine, tx: Tx, table: string, top: bool): bool throws DbError {
+    const holder = foreignPartitionHolder(e, tx, table); if (holder === "") { return true; }
+    const named = top ? table : holder;
+    throw detailed(
+        { kind: "sqlstate", state: "42809" },
+        `cannot create unique index on partitioned table "${named}"`,
+        `Table "${named}" contains partitions that are foreign tables.`
+    );
+}
+/** `action` on foreign table `table`, which PostgreSQL does not do on one: 42809. */
+export function notForForeign(action: string, table: string): DbError {
+    return detailed(
+        { kind: "sqlstate", state: "42809" },
+        `${action} "${table}"`,
+        "This operation is not supported for foreign tables."
+    );
+}
+/** A read of foreign table `table`: VokDB runs no wrapper, so as PostgreSQL does for a wrapper with no handler, 55000. */
+export function foreignRead(e: Engine, tx: Tx, table: string): Option<DbError> {
+    const server = foreignServer(e, tx, table); if (server === "") { return undefined; }
+    const wrapper = serverOf(e.objectIn(tx, SERVER_KIND, server) ?? "").wrapper;
+    return dbError({ kind: "sqlstate", state: "55000" }, `foreign-data wrapper "${wrapper}" has no handler`);
+}
+/** Whether the options of `who`'s mapping on `server` show to `user` (enabled `roles`, none for a superuser): to the
+ * mapped user, to the server's owner for PUBLIC's mapping, and to a superuser (PostgreSQL's pg_user_mappings). */
+export function mappingShown(e: Engine, tx: Tx, who: string, server: string, user: string, roles: Vec<string>): bool {
+    return roles.length === 0
+        || (who !== "public" && who === user)
+        || (who === "public" && owns(roles, ownerName(e, tx, SERVER_KIND, server)));
+}
+/** Where foreign table `table` is: `options` the connection options of its server and of the mapping of `role` (else
+ * PUBLIC's), as "name\u0002value", and `name` the table at that server, quoted (the options schema_name and
+ * table_name, else the table's own schema and name). None for a table that is not foreign. */
+export type ForeignPlace = { server: string; options: Vec<string>; path: string; };
+export function foreignPlace(e: Engine, tx: Tx, table: string, role: string): Option<ForeignPlace> {
+    const server = foreignServer(e, tx, table); if (server === "") { return undefined; }
+    let options = serverOf(e.objectIn(tx, SERVER_KIND, server) ?? "").options;
+    let mapping = e.objectIn(tx, MAPPING_KIND, `${role} server ${server}`) ?? "";
+    if (mapping === "") { mapping = e.objectIn(tx, MAPPING_KIND, `public server ${server}`) ?? ""; }
+    for (const o of optionList(mapping)) { options.push(o); }
+    let schema = schemaOfName(table, "public"); let name = bareName(table);
+    for (const o of foreignTableOf(e, tx, table).options) {
+        const f = o.split("\u0002");
+        if (f[0] === "schema_name") { schema = f[1]; }
+        if (f[0] === "table_name") { name = f[1]; }
+    }
+    return { server: server, options: options, path: `${schema}.${name}` };
+}
+/** What a request to a foreign server gave: the rows of its last statement as values of the columns asked for, and the
+ * rows its statements changed. */
+export type RemoteRows = { rows: Vec<Vec<Value>>; affected: i64; };
+/** A statement for a foreign server, with its parameters. */
+export type RemoteStatement = { sql: string; params: Vec<Value>; };
+/** A session's connections to the servers of its foreign tables, as function values over the connections it keeps
+ * (pg/remote.vok link()), so no module of db/sql links a network client. The session never waits for a server: a
+ * request runs in a task of its own, and until its answer is here `run` and `finish` throw the error `blocked`. The
+ * statement then runs again from its start (the server parks the session under REMOTE_WAIT) and finds the answers of
+ * its earlier requests kept, so each request reaches the server once.
+ *   run       STATEMENTS in order on the server of OPTIONS (ForeignPlace.options), as one transaction; the cells of the
+ *             last answer are read as COLUMNS. With HOLD (a transaction block) the server's transaction stays open
+ *             until `finish` or `rollback`; WRITE marks it as one that changed rows.
+ *   writers   the connection options of each server whose held transaction changed rows.
+ *   finish    the block commits: PREPARE TRANSACTION GID on each writer and COMMIT on the others; with no GID, COMMIT
+ *             on each.
+ *   rollback  the block ended without a commit: each held transaction rolls back; nothing waits for it.
+ *   poll      whether no request is in flight (the session may run again).
+ *   forget    a new statement starts: the answers kept for the last one go.
+ *   close     the session ended: its connections close.
+ *   boot      the start time of the serving process, which the gids of its two-phase commits carry. */
+export type RemoteLink = {
+    run: (
+        options: Vec<string>, statements: Vec<RemoteStatement>, columns: Vec<ColumnDef>, hold: bool, write: bool
+    ) => RemoteRows throws DbError;
+    writers: () => Vec<string>;
+    finish: (gid: string) => bool throws DbError;
+    rollback: () => bool;
+    poll: () => bool;
+    forget: () => bool;
+    close: () => bool;
+    boot: i64;
+};
+/** The head of the name of a snapshot that a replication slot exports; the snapshot's sequence follows. */
+export const SNAPSHOT_NAME = "gizdb-";
+/** The lock a session waits under while a foreign server works on its request (Conn.blocked). */
+export const REMOTE_WAIT = "remote:";
+export function noLink(table: string): DbError {
+    return dbError(
+        { kind: "sqlstate", state: "55000" },
+        `foreign table "${bareName(table)}" is at another server, which a database in a program does not reach: serve it with vokdb`
+    );
+}
+export function columnsOf(schema: Schema): Vec<ColumnDef> {
+    let out: Vec<ColumnDef> = [];
+    for (const c of schema.columns) { if (c.declared !== "ROWID") { out.push(c); } }
+    return out;
+}
+/** CREATE EXTENSION postgres_fdw: the wrapper postgres_fdw, when the catalog does not hold it yet. Its tables are read
+ * and written through the session's RemoteLink. */
+export function postgresWrapper(e: Engine, tx: mut Tx): void {
+    if (present(e, tx, WRAPPER_KIND, "postgres_fdw")) { return; }
+    e.setObject(
+        tx, WRAPPER_KIND, "postgres_fdw",
+        wrapperText({ handler: "postgres_fdw_handler", validator: "postgres_fdw_validator", options: [] })
+    );
+    e.setObject(tx, "owner", ownerKey(WRAPPER_KIND, "postgres_fdw"), BOOTSTRAP);
+}

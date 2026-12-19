@@ -1,0 +1,169 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+import {expect, test} from "vok/test";
+// @vok/ai/tile on a GPU against the CPU: the same tile programs on host tensors and on the GPU's. Elementwise math
+// gives the CPU's bits; FMA products and sums of small integers are exact in every order, so they agree bit for bit too;
+// matrix-core products agree within f32 error (gfx1151's WMMA gives 7.999998 for a sum of 8), softmax within 2e-6. Without a GPU the CPU runs both sides.
+import * as G from "@vok/hw/gpu";
+import * as TileIr from "@vok/ai/tile/ir";
+import * as TileLaunch from "@vok/ai/tile/launch";
+import * as TensorCore from "@vok/ai/tensor/core";
+import * as TensorRandom from "@vok/ai/tensor/random";
+import * as Attention from "@vok/ai/netops/attention";
+import {Tensor} from "@vok/ai/tensor/core";
+import {values} from "./inputs.vok";
+
+/** Elements further apart than `tolerance` (NaNs equal). */
+function differ(a0: Tensor, b0: Tensor, tolerance: f64): i64 {
+    const a = a0.host(); const b = b0.host();
+    if (a.flat().length !== b.flat().length) { return -1; }
+    let bad: i64 = 0;
+    const aFlat = a.flat();
+    const bFlat = b.flat();
+    for (const i of range(0, aFlat.length)) {
+        const x = aFlat[i]; const y = bFlat[i];
+        let d = x - y; if (d < 0.0) { d = -d; }
+        if (!(x !== x && y !== y) && !(d <= tolerance)) { bad += 1; }
+    }
+    return bad;
+}
+/** t where the program runs: on the GPU (as `dtype`) when there is one. */
+function placed(gpu: Option<G.Gpu>, t: Tensor, dtype: i64): Tensor {
+    const g = gpu;
+    if (g !== undefined) { return t.on(g).cast(dtype); } else { return t; }
+}
+function chain(x: Tensor, y: Tensor, out: Tensor): Tensor {
+    return TileLaunch.kernel((p): void => {
+        const i = p.id(0); const j = p.id(1);
+        const a = p.read(0, [32, 64]).at([i, j]); const b = p.read(1, [1, 64]).at([p.int(0), j]);
+        const v = a.mul(b).add(a.exp().mul(a.k(0.25))).tanh().sub(b.sigmoid()).maximum(a.k(-0.5));
+        p.write(2, [32, 64]).put(a.gt(a.k(0.0)).select(v, a.geluErf()), [i, j]);
+    }).run([TileIr.cdiv(x.shape[0], 32), TileIr.cdiv(x.shape[1], 64)], [x, y, out])[0];
+}
+function matmul(a: Tensor, b: Tensor, out: Tensor, bm: i64, bn: i64, bk: i64, stages: i64 = 0): Tensor {
+    return TileLaunch.kernel((p): void => {
+        const i = p.id(0); const j = p.id(1);
+        const A = p.read(0, [bm, bk]); const B = p.read(1, [bk, bn]);
+        const acc = p.fold(p.int(0), A.blocks(1), p.zeros([bm, bn]),
+            (k, acc): TileIr.Tile => acc.add(A.at([i, k]).dot(B.at([k, j]))));
+        p.write(2, [bm, bn]).put(acc, [i, j]);
+    }, { warps: 0, stages: stages }).run([TileIr.cdiv(a.shape[0], bm), TileIr.cdiv(b.shape[1], bn)], [a, b, out])[0];
+}
+function softmax(x: Tensor, out: Tensor): Tensor {
+    return TileLaunch.kernel((p): void => {
+        const i = p.id(0); const z = p.int(0);
+        const t = p.read(0, [16, 128]).at([i, z]);
+        const e = t.sub(t.max(1)).exp();
+        p.write(1, [16, 128]).put(e.div(e.sum(1)), [i, z]);
+    }).run([TileIr.cdiv(x.shape[0], 16)], [x, out])[0];
+}
+/** One head of attention, flash style: the keys in blocks of 64, a running max, sum and output per query row. */
+function attention(q: Tensor, k: Tensor, v: Tensor, out: Tensor, scale: f64): Tensor {
+    const d = q.shape[1];
+    return TileLaunch.kernel((p): void => {
+        const i = p.id(0); const z = p.int(0);
+        const Q = p.read(0, [64, d]).at([i, z]);
+        const K = p.read(1, [64, d]); const V = p.read(2, [64, d]);
+        const c = p.loop(z, K.blocks(0), [p.full([64, 1], -1.0 / 0.0), p.zeros([64, 1]), p.zeros([64, d])],
+            (j, s): Vec<TileIr.Tile> => {
+                // Keys past the end (the last block's padding) score -infinity.
+                const key = p.iota([64, 64], 1).add(j.mul(j.k(64)).value());
+                const x = key.lt(
+                    K.dim(0).value()
+                ).select(
+                    Q.dot(K.at([j, z]).transpose()).mul(Q.k(scale)), Q.k(-1.0 / 0.0)
+                );
+                const m = s[0].maximum(x.max(1));
+                const e = x.sub(m).exp();
+                const alpha = s[0].sub(m).exp();
+                return [m, s[1].mul(alpha).add(e.sum(1)), s[2].mul(alpha).add(e.to(TileIr.BF16).dot(V.at([j, z])))];
+        });
+        p.write(3, [64, d]).put(c[2].div(c[1]), [i, z]);
+    }).run([TileIr.cdiv(q.shape[0], 64)], [q, k, v, out])[0];
+}
+function runTile(): Vec<string> {
+    let out: Vec<string> = [];
+    const gpu = G.open();
+    const x = TensorCore.tensor([100, 200], values(20000, 1)).mul(TensorCore.scalar(0.31));
+    const y = TensorCore.tensor([1, 200], values(200, 4)).mul(TensorCore.scalar(0.17));
+    out.push(
+        `chain differ ${differ(chain(x, y, TensorCore.zeros([100, 200])), chain(placed(gpu, x, TensorCore.F32), placed(gpu, y, TensorCore.F32), placed(gpu, TensorCore.zeros([100, 200]), TensorCore.F32)), 0.0)}`
+    );
+    const a = TensorCore.tensor([300, 96], values(28800, 2)); const b = TensorCore.tensor([96, 200], values(19200, 5));
+    const want = matmul(a, b, TensorCore.zeros([300, 200]), 64, 64, 32);
+    out.push(
+        `matmul f32 differ ${differ(want, matmul(placed(gpu, a, TensorCore.F32), placed(gpu, b, TensorCore.F32), placed(gpu, TensorCore.zeros([300, 200]), TensorCore.F32), 64, 64, 32), 0.0)}`
+    );
+    out.push(
+        `matmul bf16 differ ${differ(want, matmul(placed(gpu, a, TensorCore.BF16), placed(gpu, b, TensorCore.BF16), placed(gpu, TensorCore.zeros([300, 200]), TensorCore.F32), 128, 128, 32), 1.0e-3)}`
+    );
+    // Three turns of blocks in flight (on AMD the copies are made at once: the turns and slots are what is checked).
+    out.push(
+        `matmul bf16 stages 3 differ ${differ(want, matmul(placed(gpu, a, TensorCore.BF16), placed(gpu, b, TensorCore.BF16), placed(gpu, TensorCore.zeros([300, 200]), TensorCore.F32), 64, 64, 32, 3), 1.0e-3)}`
+    );
+    const s = TensorCore.tensor([40, 128], values(5120, 3)).mul(TensorCore.scalar(0.21));
+    out.push(
+        `softmax differ ${differ(softmax(s, TensorCore.zeros([40, 128])), softmax(placed(gpu, s, TensorCore.F32), placed(gpu, TensorCore.zeros([40, 128]), TensorCore.F32)), 2.0e-6)}`
+    );
+    // Attention: BF16 inputs (exact in BF16: small multiples of 1/8) against the CPU's run of the same program.
+    const q = TensorCore.tensor([130, 64], values(8320, 1)).mul(TensorCore.scalar(0.125));
+    const kk = TensorCore.tensor([130, 64], values(8320, 6)).mul(TensorCore.scalar(0.125));
+    const v = TensorCore.tensor([130, 64], values(8320, 9)).mul(TensorCore.scalar(0.125));
+    const cpu = attention(q, kk, v, TensorCore.zeros([130, 64]), 0.125);
+    const dev = attention(
+        placed(gpu, q, TensorCore.BF16),
+        placed(gpu, kk, TensorCore.BF16),
+        placed(gpu, v, TensorCore.BF16),
+        placed(gpu, TensorCore.zeros([130, 64]), TensorCore.F32),
+        0.125
+    );
+    out.push(`attention differ ${differ(cpu, dev, 2.0e-3)}`);
+    out.push(
+        `attention against tensor ${differ(cpu, Attention.attention(q.reshape([1, 130, 64]), kk.reshape([1, 130, 64]), v.reshape([1, 130, 64]), 0.125, false, 0.0, TensorRandom.key(0u)).reshape([130, 64]), 1.0e-2)}`
+    );
+    // Head dimension 128: the output's fragments differ from the scores', so their row maxima move between them.
+    const q2 = TensorCore.tensor([70, 128], values(8960, 2)).mul(TensorCore.scalar(0.125));
+    const k2 = TensorCore.tensor([70, 128], values(8960, 7)).mul(TensorCore.scalar(0.125));
+    const v2 = TensorCore.tensor([70, 128], values(8960, 3)).mul(TensorCore.scalar(0.125));
+    out.push(
+        `attention 128 differ ${differ(attention(q2, k2, v2, TensorCore.zeros([70, 128]), 0.0884), attention(placed(gpu, q2, TensorCore.BF16), placed(gpu, k2, TensorCore.BF16), placed(gpu, v2, TensorCore.BF16), placed(gpu, TensorCore.zeros([70, 128]), TensorCore.F32), 0.0884), 2.0e-3)}`
+    );
+    // Tunings kept by an earlier process are taken, not measured again; one the caller no longer allows is measured again.
+    let learned: i64 = 5; let again: i64 = 3;
+    const g = gpu;
+    if (g !== undefined) {
+        try { g.learn(`${g.tunings().split("\n")[0]}\n5 tile test key\n7 tile test other\n`); } catch {}
+        learned = g.tune("tile test key", [3, 5], (c: i64): void => {});
+        again = g.tune("tile test other", [3, 5], (c: i64): void => {});
+    }
+    out.push(`tunings learned ${learned}, disallowed measured ${again === 3 || again === 5}`);
+    // A file kept by an older build is taken: a choice is only speed. Its "build" line (the format before) is skipped.
+    let kept = true; let taken = true;
+    if (g !== undefined) {
+        const folder = sys.temporaryDir()!.temporaryPath()!;
+        try { G.saveTunings(g, folder); } catch {}
+        const first = g.tunings().split("\n")[0];
+        kept = string(sys.readFile(g.tuningsFile(folder))!).startsWith(first);
+        try { sys.replaceFile(g.tuningsFile(folder), utf8(`build 0\n${first}\n9 tile test third\n`)); } catch {}
+        try { G.loadTunings(g, folder); } catch {}
+        taken = g.tunings().includes("9 tile test third");
+    }
+    out.push(`tunings name their GPU ${kept}, an older build's taken ${taken}`);
+    return out;
+}
+
+test("tile kernels and tuning cache match reference outputs", () => {
+    expect(runTile()).toEqual([
+        "chain differ 0",
+        "matmul f32 differ 0",
+        "matmul bf16 differ 0",
+        "matmul bf16 stages 3 differ 0",
+        "softmax differ 0",
+        "attention differ 0",
+        "attention against tensor 0",
+        "attention 128 differ 0",
+        "tunings learned 5, disallowed measured true",
+        "tunings name their GPU true, an older build's taken true"
+    ]);
+});

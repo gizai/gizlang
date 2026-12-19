@@ -1,0 +1,1304 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The stored executor: the steps of each node, the poll and the close.
+import {GROUP_PASSES, SKIPPED_ROWS, RESIDENT_PLANS} from "../../core/metrics.vok";
+import {Value, Type, keyValue, encodeTuple} from "@vok/model/value";
+import {now} from "vok/task";
+import {minI64, I64_MAX} from "vok/math";
+import {Engine, Tx, StorageContext, StoredTxPoll, StoredTxBlockPoll, ownTouched} from "../../core/engine.vok";
+import {DbError, dbError, ioError, hasReason, hashSpilled, UNTYPED_KEY} from "@vok/model/error";
+import {StoredRow} from "../../core/table.vok";
+import {Ctx, node, gatherBatch, preparedRowContext, Reg, evalBatch, regAt} from "./vm.vok";
+import {Batch, cell, FinitePoll} from "@vok/model/sql/batch";
+import {
+    Rel,
+    out,
+    SCAN,
+    LOOKUP,
+    RANGE,
+    LATERAL_INNER,
+    LATERAL_LEFT,
+    SCALAR,
+    EXISTS_ROW,
+    IN_SET,
+    PROJECT,
+    FILTER,
+    types,
+    UNION
+} from "./plan.vok";
+import {execute, pollFiniteInput, sharedJoins} from "./exec.vok";
+import {
+    pushFiniteInput,
+    finiteSourceSkip,
+    skippedFiniteSource,
+    finiteInputHolds,
+    finiteInputLeft,
+    finishFiniteInput,
+    closeFiniteInput,
+    DiskFinite,
+    addDiskIo,
+    beginUnionAllInputContext,
+    closeDiskFiniteContext,
+    closeDiskSortInputContext,
+    closeUnionAllInputContext,
+    emptyDiskIo,
+    finishUnionAllBranchContext,
+    finiteInputBytes,
+    finiteInputRows,
+    pollDiskFiniteContext,
+    pollUnionAllInputContext,
+    pushUnionAllInputContext,
+    querySlice
+} from "./finite.vok";
+import {
+    Env,
+    Data,
+    batchOfValues,
+    chargedBatch,
+    partitionExecutionBudget,
+    recordOperator,
+    emptyData,
+    orderCompare
+} from "./execenv.vok";
+import {oneBatch} from "./hashjoin.vok";
+import * as Memory from "vok/memory";
+import {ResourceLease, ResourceContext, IoReceipts} from "@vok/storage/disk";
+import * as Physical from "./exec.vok";
+import {sameTypes} from "./maintain.vok";
+import {TYPED_PASSES, beginHashGrouped} from "./groups.vok";
+import {markColumns, passingRows} from "./pipeline.vok";
+import {
+    STORED_INPUT,
+    STORED_SORT,
+    STORED_APPEND,
+    STORED_PROBE,
+    STORED_HASH,
+    STORED_RESIDENT,
+    SCAN_BLOCK_FLOOR,
+    INDEX_ROW_FLOOR,
+    indexRowBytes,
+    STORED_APPLY,
+    STORED_PARTITION,
+    STORED_RECURSE,
+    STORED_HASHJOIN,
+    fileWave,
+    STORED_ACQUISITION_PROFILE,
+    StoredQuery,
+    StoredDelivery,
+    StoredQueryPoll,
+    StoredStatement,
+    requireStoredClose,
+    sortedNode,
+    openSorted,
+    pollSorted,
+    closeSorted,
+    finishStoredOwner,
+    StoredRead,
+    neededColumns,
+    widenedColumns,
+    rowsOf
+} from "./stored.vok";
+
+/** Whether the input subtree at AT can be read again from its start (StoredQuery.restartInput): a scan, and filters and
+ * projections over scans. */
+export function StoredQuery.restartable(self: StoredQuery, at: i64): bool { return self.readAgain(at, true); }
+/** Whether the input subtree at AT is a scan under filters and projections, which restartInput reads again from its start;
+ * OPENED also asks that its inputs are open (assign), as a restart needs. A plan asks it before they open. */
+export function StoredQuery.readAgain(self: StoredQuery, at: i64, opened: bool): bool {
+    const node = self.nodes[at]; if (node.kind !== STORED_INPUT || (opened && self.state[at].fresh.length !== 1)) { return false; }
+    if (node.plan.op === SCAN) { return node.kids.length === 0; }
+    if (node.plan.op !== FILTER && node.plan.op !== PROJECT) { return false; }
+    for (const child of node.kids) { if (!self.readAgain(child, opened)) { return false; } } return true;
+}
+/** Reads the input subtree at AT again from its start: each input is as it was planned, and its scan opens again at
+ * its next poll (activateInput). */
+export function StoredQuery.restartInput(self: mut StoredQuery, at: i64, storage: mut StorageContext): bool throws DbError {
+    for (const child of self.nodes[at].kids) { self.restartInput(child, storage); }
+    let context = self.issuer.context(storage);
+    if (self.state[at].scans.length === 1) {
+        let cursor = self.state[at].scans[0];
+        self.state[at].scans = [];
+        requireStoredClose(cursor.closeContext(context));
+    }
+    if (self.state[at].inputs.length === 1) {
+        let cursor = self.state[at].inputs[0];
+        self.state[at].inputs = [];
+        if (!cursor.closed) { closeFiniteInput(cursor); }
+    }
+    self.state[at].files = [];
+    self.state[at].inputs = [self.state[at].fresh[0]];
+    // An input that gave all its rows was closed (step): it opens again.
+    self.nodes[at].closed = false;
+    if (self.nodes[at].grant !== undefined) {
+        requireStoredClose(context.release(self.nodes[at].grant!).mapErr(ioError));
+        self.nodes[at].grant = undefined;
+    }
+    return true;
+}
+/** Folds the input's batches into the hash aggregate, then gives its groups within the caller's credit. */
+function StoredQuery.hashStep(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    if (self.state[at].hashedOut.length === 0) {
+        const node = self.nodes[at];
+        if (self.state[at].hashed.length === 0) {
+            const ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+            let grouped = beginHashGrouped(node.plan, ctx);
+            // Planned in passes (addNeeding), the groups start with them.
+            if (node.passes > 1) { grouped.restart(0, node.passes); }
+            self.state[at].hashed = [grouped];
+        }
+        // Spilled, the input goes to its pages first, and each pass reads its own (Spill).
+        const reading = self.state[at].hashed[0].pass; const passCount = self.state[at].hashed[0].passes;
+        if (node.spilled && !self.spillDone(at, 0)) {
+            return self.spillInput(at, 0, node.plan.exprs, e, tx, storage);
+        }
+        // The input batches stay inside this node: they take its own output credit, not its consumer's (a sort above
+        // admits a few dozen rows a batch, which made the join below gather its output a few rows at a time).
+        let child: FinitePoll = { kind: "yield" };
+        if (node.spilled) { child = self.spillRead(at, 0, reading, passCount, storage); }
+        else {
+            child = self.step(node.kids[0], e, tx, storage, node.budget.outputRows, node.budget.outputBytes);
+        }
+        switch (child.kind) {
+            case "batch": {
+                const batch = child.batch;
+                // Taken out of its slot first, the table is the only copy and grows in place; read in place, every batch
+                // copied all its groups (Q18: half its time in page faults).
+                let grouped = self.state[at].hashed[0];
+                self.state[at].hashed = [];
+                let pushed: i64 = 0;
+                // A key typed groups cannot hold folds again in generic groups from the input's start.
+                try { pushed = grouped.push(batch); } catch (error) {
+                    if (
+                        hasReason(error, UNTYPED_KEY)
+                            && !grouped.generic
+                            && grouped.pass === 0
+                            && (node.spilled || self.restartable(node.kids[0]))
+                    ) {
+                        grouped.generic = true;
+                        grouped.restart(0, grouped.passes);
+                        self.state[at].hashed = [grouped];
+                        if (node.spilled) {
+                            self.spillRewind(at, 0);
+                        } else {
+                            self.restartInput(node.kids[0], storage);
+                        }
+                        return FinitePoll.yield();
+                    }
+                    self.state[at].hashed = [grouped];
+                    throw error;
+                }
+                self.state[at].hashed = [grouped];
+                try { self.hashGrant(at, storage, pushed); } catch (error) {
+                    if (
+                        !hashSpilled(error)
+                            || (!node.spilled && !self.restartable(node.kids[0]))
+                            || grouped.pass > 0
+                            || node.plan.exprs.length === 0
+                    ) {
+                        throw error;
+                    }
+                    let need = pushed;
+                    const input = node.plan.kids[0].est;
+                    if (grouped.inputRows > 0 && input > f64(grouped.inputRows)) {
+                        need = i64(f64(need) * input / f64(grouped.inputRows));
+                    }
+                    let passes = grouped.passes * 2;
+                    while (passes<TYPED_PASSES && need / passes>node.budget.stateBytes / 2) { passes = passes * 2; }
+                    if (passes > TYPED_PASSES) { throw error; }
+                    grouped.restart(0, passes); self.nodes[at].passes = passes;
+                    self.state[at].hashed = [grouped];
+                    if (node.spilled) { self.spillRewind(at, 0); }
+                    else { self.nodes[at].spilled = true; self.restartInput(node.kids[0], storage); }
+                }
+                return FinitePoll.yield();
+            }
+            case "done": {
+                let grouped = self.state[at].hashed[0];
+                self.state[at].hashed = [];
+                const pass = grouped.pass;
+                const passes = grouped.passes;
+                self.state[at].hashedOut = [grouped.finish()];
+                self.state[at].hashedAt = 0;
+                // The next pass waits in `hashed` until this pass's groups have left.
+                if (pass + 1 < passes) { grouped.restart(pass + 1, passes); self.state[at].hashed = [grouped]; } break;
+            }
+            case "blocked": { return child; }
+            case "yield": { return child; }
+        }
+    }
+    // The resident executor gives a batch per partition: each is sent in turn.
+    while (self.state[at].hashedOut.length > 1 && self.state[at].hashedAt >= self.state[at].hashedOut[0].n) {
+        self.state[at].hashedOut = self.state[at].hashedOut.slice(1, self.state[at].hashedOut.length);
+        self.state[at].hashedAt = 0;
+    }
+    const out = self.state[at].hashedOut[0]; const from = self.state[at].hashedAt;
+    if (from >= out.n) {
+        if (self.state[at].hashed.length === 1 && self.state[at].hashedOut.length === 1) {
+            // The next pass reads its pages (only spilled groups have passes).
+            self.state[at].hashedOut = [];
+            e.metrics.add(GROUP_PASSES, 1);
+            self.spillRewind(at, 0);
+            return FinitePoll.yield();
+        }
+        return FinitePoll.done();
+    }
+    return self.hashedSlice(at, out, from, rowCredit, byteCredit);
+}
+/** The next rows of the resident node AT: its plan runs whole on the resident executor at its first step, and each
+ * step gives the next rows of its batches. */
+function StoredQuery.residentStep(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    if (self.state[at].hashedOut.length === 0) {
+        let ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+        ctx.stateBytes = self.budget.stateBytes;
+        let resident: Env = {engine: e, tx: tx, ctx: ctx, works: self.works, trace: self.trace};
+        // step() records this node's batches; a traced run records only the nodes below it. Untraced, the plan is read in
+        // place: a copy dups each of its parts.
+        let data = emptyData([]);
+        if (self.trace === undefined) {
+            data = execute(resident, sharedJoins(resident, self.nodes[at].plan), self.state[at].needs);
+        } else {
+            let plan = self.nodes[at].plan;
+            plan.profile = -1;
+            data = execute(resident, sharedJoins(resident, plan), self.state[at].needs);
+        }
+        let out = data.batches;
+        if (out.length === 0) { out = [gatherBatch({cols: [], types: [], n: 0, base: 0, ids: []}, [])]; }
+        self.state[at].hashedOut = out;
+        self.state[at].hashedAt = 0;
+        if (at === self.root) { e.metrics.add(RESIDENT_PLANS, 1); }
+    }
+    // The resident executor gives a batch per partition: each is sent in turn.
+    while (self.state[at].hashedOut.length > 1 && self.state[at].hashedAt >= self.state[at].hashedOut[0].n) {
+        self.state[at].hashedOut = self.state[at].hashedOut.slice(1, self.state[at].hashedOut.length);
+        self.state[at].hashedAt = 0;
+    }
+    const out = self.state[at].hashedOut[0]; const from = self.state[at].hashedAt;
+    if (from >= out.n) { return FinitePoll.done(); }
+    return self.hashedSlice(at, out, from, rowCredit, byteCredit);
+}
+/** Gives the rows of the correlated subquery (APPLY) at AT within the caller's credit: each batch of its input with the
+ * subquery's value of each row (exec.vok applyValue), or a LATERAL's joined rows (lateralRows), held in HASHEDOUT until
+ * given. Rows with equal outer values share one run (applyInner). */
+function StoredQuery.applyStep(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    while (true) {
+        while (self.state[at].hashedOut.length > 1 && self.state[at].hashedAt >= self.state[at].hashedOut[0].n) {
+            self.state[at].hashedOut = self.state[at].hashedOut.slice(1, self.state[at].hashedOut.length);
+            self.state[at].hashedAt = 0;
+        }
+        if (self.state[at].hashedOut.length === 1 && self.state[at].hashedAt < self.state[at].hashedOut[0].n) {
+            const out = self.state[at].hashedOut[0]; const from = self.state[at].hashedAt;
+            return self.hashedSlice(at, out, from, rowCredit, byteCredit);
+        }
+        const child = self.step(self.nodes[at].kids[0], e, tx, storage, rowCredit, byteCredit);
+        switch (child.kind) {
+            case "batch": {
+                const batch = child.batch;
+                const out = self.applied(at, batch, e, tx, storage); self.state[at].hashedOut = [out];
+                self.state[at].hashedAt = 0;
+                break;
+            }
+            case "done": { return child; }
+            case "blocked": { return child; }
+            case "yield": { return child; }
+        }
+    }
+}
+/** Batch B of the input of the APPLY at AT with its subquery's values, or a LATERAL's rows for it. */
+function StoredQuery.applied(
+    self: mut StoredQuery, at: i64, b: Batch, e: Engine, tx: Tx, storage: mut StorageContext
+): Batch throws DbError {
+    const r = self.nodes[at].plan;
+    const ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+    if (r.kind === LATERAL_INNER || r.kind === LATERAL_LEFT) {
+        let rows: Vec<Vec<Value>> = [];
+        for (const i of range(0, b.n)) {
+            const d = self.applyInner(at, e, tx, storage, Physical.applyOuter(r, b, i, ctx), I64_MAX);
+            Physical.lateralRows(r, b, i, d, ctx, rows);
+        }
+        return batchOfValues(rows, r.out.length, types(r));
+    }
+    let subjects: Vec<Reg> = [];
+    for (const x of r.exprs) { subjects.push(evalBatch(x, b, ctx)); }
+    // EXISTS reads one row of its subquery and a scalar two (the second is an error); an IN reads them all.
+    let want = I64_MAX;
+    if (r.kind === EXISTS_ROW) { want = 1; } else if (r.kind === SCALAR) { want = 2; }
+    let vs: Vec<Value> = [];
+    for (const i of range(0, b.n)) {
+        const outer = Physical.applyOuter(r, b, i, ctx);
+        let subject: Value = { kind: "null" };
+        let key = encodeTuple(outer);
+        if (r.kind === IN_SET) { subject = regAt(subjects[0], i); key += encodeTuple([subject]); }
+        if (self.state[at].applied.length === 0) { self.state[at].applied = [new Map<bytes, Value>()]; }
+        const v2 = self.state[at].applied[0].get(key);
+        if (v2 !== undefined) { vs.push(v2); } else {
+            const v = Physical.applyValue(r, self.applyInner(at, e, tx, storage, outer, want), subject);
+            // The values of distinct outer rows are kept up to APPLY_VALUES, then forgotten: they hold no credit.
+            if (self.state[at].applied[0].size() >= APPLY_VALUES) {
+                self.state[at].applied = [new Map<bytes, Value>()];
+            }
+            self.state[at].applied[0].set(key, v);
+            vs.push(v);
+        }
+    }
+    return Physical.appliedBatch(r, b, vs);
+}
+/** The distinct outer rows whose subquery values an APPLY keeps (StoredQuery.applied). */
+const APPLY_VALUES: i64 = 4096;
+/** The first WANT rows of the subquery of the APPLY at AT for the outer row OUTER: its nodes are added with OUTER as the
+ * statement's outer row, so a lookup by the outer row's key reads that row (StoredQuery.subgraph). */
+function StoredQuery.applyInner(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, outer: Vec<Value>, want: i64
+): Data throws DbError {
+    const binding = self.ctx!.binding;
+    const saved = Memory.load(binding);
+    let ctx = saved; ctx.outer = outer;
+    Memory.store(binding, ctx);
+    const inner = self.nodes[at].plan.kids[1];
+    try {
+        return self.subgraph(at, inner, e, tx, storage, ctx, want);
+    } finally {
+        Memory.store(binding, saved);
+    }
+}
+/** The first WANT rows of plan R, a correlated subquery or a recursion's turn of node AT: its nodes are added, run to their
+ * end within AT's credit, closed and taken off the graph again even on exception. */
+function StoredQuery.subgraph(
+    self: mut StoredQuery, at: i64, r: Rel, e: Engine, tx: Tx, storage: mut StorageContext, ctx: Ctx, want: i64
+): Data throws DbError {
+    const mark = self.nodes.length; const factory = self.factoryBytes; const filters = self.filterGrants.length;
+    let result: Option<Data> = undefined;
+    let primary: Option<DbError> = undefined;
+    let failure: Option<DbError> = undefined;
+    try {
+        result = self.subgraphRun(at, r, e, tx, storage, ctx, want);
+    } catch (error) {
+        primary = error;
+    } finally {
+        for (const k of range(mark, self.nodes.length)) {
+            try { self.closeNode(k, storage); } catch (error) { if (failure === undefined) { failure = error; } }
+        }
+        let context = self.issuer.context(storage);
+        for (const k of range(mark, self.state.length)) {
+            for (const spill of self.state[k].spills) {
+                let arena = spill.arena;
+                try { arena.closeContext(context).mapErr(ioError); }
+                catch (error) { if (failure === undefined) { failure = error; } }
+            }
+        }
+        self.nodes = self.nodes.slice(0, mark);
+        self.state = self.state.slice(0, mark);
+        try { self.releaseFilters(filters, context); } catch (error) { if (failure === undefined) { failure = error; } }
+        try {
+            requireStoredClose(context.resize(self.lease!, factory, 0).mapErr(ioError));
+        } catch (error) { if (failure === undefined) { failure = error; } }
+        self.factoryBytes = factory;
+    }
+    if (failure !== undefined) {
+        self.failed = true;
+        if (primary === undefined) { throw failure!; }
+    }
+    if (primary !== undefined) { throw primary!; }
+    return result!;
+}
+function StoredQuery.subgraphRun(
+    self: mut StoredQuery, at: i64, r: Rel, e: Engine, tx: Tx, storage: mut StorageContext, ctx: Ctx, want: i64
+): Data throws DbError {
+    const budget = self.nodes[at].budget;
+    let pin = tx;
+    const env: Env = {engine: e, tx: tx, ctx: ctx, works: self.works, trace: undefined};
+    const mark = self.nodes.length;
+    const top = self.add(env, pin, r, storage, 0);
+    // The subquery's nodes share the node's own credit (StoredQuery.allocate gave it), split as a graph's is: each took all
+    // of it, and a ROWS FROM of two functions asked twice the credit ("stored input activation: not enough memory").
+    const planned = self.requests(env, tx, mark, budget);
+    const phases = self.phasesOf(top, planned);
+    const allocation = partitionExecutionBudget(budget, planned.requests, phases, 0);
+    self.assign(env, mark, planned, allocation);
+    let batches: Vec<Batch> = []; let rows: i64 = 0; let bytes: i64 = 0; let done = false;
+    while (!done && rows < want) {
+        const status = self.step(top, e, tx, storage, minI64(budget.outputRows, want - rows), budget.outputBytes);
+        switch (status.kind) {
+            case "batch": {
+                const batch = status.batch;
+                bytes += chargedBatch(batch);
+                if (bytes > budget.stateBytes / 2) {
+                    throw dbError({ kind: "limit" }, "a subquery's rows exceed the state credit");
+                }
+                batches.push(batch); rows += batch.n; break;
+            }
+            case "done": { done = true; break; }
+            case "yield": { break; }
+            case "blocked": {
+                throw dbError({ kind: "limit" }, "a subquery's batch exceeds its credit");
+            }
+        }
+    }
+    return {batches: batches, types: types(r)};
+}
+/** The next rows the node AT holds in HASHEDOUT, past those given, within the caller's credit; none when it holds none. */
+function StoredQuery.heldOut(
+    self: mut StoredQuery, at: i64, rowCredit: i64, byteCredit: i64
+): Option<FinitePoll> throws DbError {
+    while (self.state[at].hashedOut.length > 0 && self.state[at].hashedAt >= self.state[at].hashedOut[0].n) {
+        self.state[at].hashedOut = self.state[at].hashedOut.slice(1, self.state[at].hashedOut.length);
+        self.state[at].hashedAt = 0;
+    }
+    if (self.state[at].hashedOut.length === 0) { return undefined; }
+    const out = self.state[at].hashedOut[0]; const from = self.state[at].hashedAt;
+    return self.hashedSlice(at, out, from, rowCredit, byteCredit);
+}
+/** Gives the rows of the window at AT (STORED_PARTITION) within the caller's credit. Its input comes sorted by its first
+ * window's partition and order keys: it holds the rows of one partition of that window, then gives them with each
+ * window's value (exec.vok windowBatch). A partition past half the node's state fails the statement. */
+function StoredQuery.partitionStep(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    const ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+    while (true) {
+        const held = self.heldOut(at, rowCredit, byteCredit);
+        if (held !== undefined) { return held!; }
+        if (self.state[at].ended) {
+            if (self.state[at].held.length === 0) { return FinitePoll.done(); }
+            self.windowed(at, ctx);
+            continue;
+        }
+        const child = self.step(self.nodes[at].kids[0], e, tx, storage, rowCredit, byteCredit);
+        switch (child.kind) {
+            case "batch": { const batch = child.batch; self.partitioned(at, batch, ctx); break; }
+            case "done": { self.state[at].ended = true; break; }
+            case "blocked": { return child; }
+            case "yield": { return child; }
+        }
+    }
+}
+/** Batch B of the sorted input of the window at AT: its rows join the partition it holds, and each partition that ends
+ * gets its windows' values (StoredQuery.windowed). */
+function StoredQuery.partitioned(self: mut StoredQuery, at: i64, b: Batch, ctx: Ctx): bool throws DbError {
+    const w = self.nodes[at].plan.wins[0];
+    let keys: Vec<Reg> = [];
+    for (const x of w.partition) { keys.push(evalBatch(x, b, ctx)); }
+    let start: i64 = 0;
+    while (start < b.n) {
+        let key: Vec<Value> = [];
+        for (const k of keys) { key.push(regAt(k, start)); }
+        let same = self.state[at].held.length > 0;
+        for (const i of range(0, key.length)) {
+            if (same && orderCompare(self.state[at].heldKey[i], key[i], false, true) !== 0) { same = false; }
+        }
+        if (self.state[at].held.length > 0 && !same) { self.windowed(at, ctx); }
+        self.state[at].heldKey = key;
+        let end = start + 1;
+        while (end < b.n && Physical.samePartition(keys, start, end)) { end += 1; }
+        let piece = b;
+        if (start > 0 || end < b.n) {
+            let rows: Vec<u32> = [];
+            for (const row of range(start, end)) { rows.push(u64(row)); }
+            piece = Physical.compactBatch(gatherBatch(b, rows));
+        }
+        self.state[at].heldBytes += chargedBatch(piece);
+        if (self.state[at].heldBytes > self.nodes[at].budget.stateBytes / 2) {
+            throw dbError({ kind: "limit" }, "a window partition exceeds the state credit");
+        }
+        self.state[at].held.push(piece);
+        start = end;
+    }
+    return true;
+}
+/** The partition the window at AT holds, with each window's value, to give (HASHEDOUT). */
+function StoredQuery.windowed(self: mut StoredQuery, at: i64, ctx: Ctx): bool throws DbError {
+    const r = self.nodes[at].plan;
+    const input = types(r.kids[0]);
+    const all = oneBatch({batches: self.state[at].held, types: input}, input);
+    self.state[at].held = []; self.state[at].heldBytes = 0;
+    self.state[at].hashedOut.push(Physical.windowBatch(all, r, ctx));
+    return true;
+}
+/** Gives the rows of the recursive query at AT (STORED_RECURSE) within the caller's credit: its anchor's rows, then each
+ * turn's over the rows of the last (its WORK slot of StoredQuery.works), the turn's nodes added, run and taken off the
+ * graph again (StoredQuery.subgraph). A UNION gives each row once and charges the rows it has seen to the node's state.
+ * The recursion ends at a turn of no new rows, at its LIMIT, or when its consumer stops reading. */
+function StoredQuery.recurseStep(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    const r = self.nodes[at].plan;
+    const ts = types(r);
+    while (true) {
+        const held = self.heldOut(at, rowCredit, byteCredit);
+        if (held !== undefined) { return held!; }
+        if (self.state[at].ended) { return FinitePoll.done(); }
+        const ctx = Memory.load(self.ctx!.binding);
+        while (self.works.length <= r.index) { self.works.push(emptyData([])); }
+        const step = r.kids[self.state[at].turns === 0 ? 0 : 1];
+        const turn = self.subgraph(at, step, e, tx, storage, ctx, I64_MAX);
+        self.state[at].turns += 1;
+        if (self.state[at].seen.length === 0) { self.state[at].seen = [new Map<bytes, bool>()]; }
+        // Every turn's rows as the anchor's types, so a step's i + 1 stays the anchor's integer.
+        let rows: Vec<Vec<Value>> = [];
+        for (const b of turn.batches) {
+            for (const i of range(0, b.n)) {
+                let vs: Vec<Value> = [];
+                for (const c of range(0, b.cols.length)) {
+                    vs.push(Physical.recursiveValue(cell(b, c, i), ts[c], r.out[c].name));
+                }
+                if (r.kind === UNION) {
+                    const k = encodeTuple(vs);
+                    if (self.state[at].seen[0].has(k)) { continue; }
+                    self.state[at].seen[0].set(k, true);
+                    self.state[at].heldBytes += 64 + k.length;
+                }
+                rows.push(vs);
+            }
+        }
+        if (rows.length === 0) { self.state[at].ended = true; continue; }
+        const b = batchOfValues(rows, r.out.length, ts);
+        if (self.state[at].heldBytes + chargedBatch(b) > self.nodes[at].budget.stateBytes / 2) {
+            throw dbError({ kind: "limit" }, "a recursive query's rows exceed the state credit");
+        }
+        self.state[at].hashedOut.push(b);
+        self.works[r.index] = {batches: [b], types: ts};
+        self.nodes[at].workRows += b.n;
+        if (r.limit.length > 0) {
+            const cap = querySlice(r, ctx, false);
+            if (cap.left >= 0 && self.nodes[at].workRows >= cap.skip + cap.left) { self.state[at].ended = true; }
+        }
+    }
+}
+/** The next rows of hash join output OUT at node AT from row FROM, halved until they fit BYTECREDIT. */
+export function StoredQuery.hashedSlice(
+    self: mut StoredQuery, at: i64, out: Batch, from: i64, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    let count = out.n - from; if (count > rowCredit) { count = rowCredit; }
+    // A whole batch that fits goes as it is, not gathered into a copy.
+    if (from === 0 && count === out.n && chargedBatch(out) <= byteCredit) {
+        self.state[at].hashedAt = count; return FinitePoll.batch(out);
+    }
+    let rows: Vec<u32> = [];
+    for (const row of range(from, from + count)) { rows.push(u64(row)); }
+    // Compacted, a slice of a page read back charges its own strings, not its page's whole dictionary.
+    let batch = Physical.compactBatch(gatherBatch(out, rows));
+    while (count > 1 && chargedBatch(batch) > byteCredit) {
+        count = count / 2;
+        rows = rows.slice(0, count);
+        batch = Physical.compactBatch(gatherBatch(out, rows));
+    }
+    const cost = chargedBatch(batch); if (cost > byteCredit) { return FinitePoll.blocked(1, cost); }
+    self.state[at].hashedAt = from + count; return FinitePoll.batch(batch);
+}
+function StoredQuery.nodeIo(self: StoredQuery, at: i64): IoReceipts {
+    let receipt = self.nodes[at].io;
+    for (const cursor of self.state[at].builders) { receipt = addDiskIo(receipt, cursor.ioReceipts()); }
+    for (const cursor of self.state[at].sorts) { receipt = addDiskIo(receipt, cursor.ioReceipts()); }
+    for (const cursor of self.state[at].sorted) { receipt = addDiskIo(receipt, cursor.ioReceipts()); }
+    for (const spill of self.state[at].spills) { receipt = addDiskIo(receipt, spill.arena.ioReceipts()); }
+    return receipt;
+}
+/** Acquisition cursors are transferred to this original receiver. Child operators own
+ * their own receipts; only this receiver's connected sort family contributes here. */
+function StoredQuery.operatorIo(self: StoredQuery, at: i64): IoReceipts {
+    let receipt = self.nodeIo(at);
+    for (const child of self.nodes[at].kids) {
+        if (self.nodes[child].kind === STORED_SORT && self.nodes[child].plan.profile === STORED_ACQUISITION_PROFILE) {
+            receipt = addDiskIo(receipt, self.nodeIo(child));
+        }
+    }
+    return receipt;
+}
+export function StoredQuery.step(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    // Only EXPLAIN ANALYZE reads the clock and the I/O receipts: summed every step, the receipts took 10-13% of Q18 and Q21.
+    const traced = self.trace !== undefined;
+    let started: i64 = 0;
+    let nested: i64 = 0;
+    let before: i64 = 0;
+    let beforeIo = emptyDiskIo();
+    if (traced) {
+        started = now();
+        nested = self.measuredMilliseconds;
+        before = self.nodes[at].workRows;
+        beforeIo = self.operatorIo(at);
+    }
+    let result: FinitePoll = { kind: "done" };
+    let failure: DbError | undefined = undefined;
+    try {
+        if (self.nodes[at].kind === STORED_HASH && self.nodes[at].keyPrefix === STORED_RESIDENT
+                && !self.nodes[at].closed) {
+            result = self.residentStep(at, e, tx, rowCredit, byteCredit);
+        } else {
+            result = self.stepPhysical(at, e, tx, storage, rowCredit, byteCredit);
+        }
+        // A node that finished closes now; its close error ends the step like a poll error.
+        if (result.kind === "done") { self.closeNode(at, storage); }
+    } catch (error) { failure = error; }
+    if (self.trace === undefined) {
+        if (failure !== undefined) { throw failure; }
+        return result;
+    }
+    let elapsed = now() - started - (self.measuredMilliseconds - nested);
+    if (elapsed < 0) { elapsed = 0; }
+    self.measuredMilliseconds += elapsed;
+    const node = self.nodes[at];
+    if (node.plan.profile >= 0) {
+        let rows: i64 = 0;
+        let cancelled = false;
+        if (failure !== undefined) { cancelled = failure.code.kind === "cancelled"; }
+        else {
+            const status = result;
+            switch (status.kind) {
+                case "batch": { const batch = status.batch; rows = batch.n; break; }
+                case "yield": { break; }
+                case "blocked": { break; }
+                case "done": { break; }
+            }
+        }
+        let work: i64 | undefined = undefined;
+        if (node.plan.op === SCAN || node.plan.op === LOOKUP || node.plan.op === RANGE) {
+            work = node.workRows - before;
+        }
+        const afterIo = self.operatorIo(at);
+        let read: i64 | undefined = undefined;
+        let written: i64 | undefined = undefined;
+        if (!beforeIo.readUnknown && !afterIo.readUnknown && afterIo.readBytes >= beforeIo.readBytes) {
+            read = afterIo.readBytes - beforeIo.readBytes;
+        }
+        if (!beforeIo.writeUnknown && !afterIo.writeUnknown && afterIo.writeBytes >= beforeIo.writeBytes) {
+            written = afterIo.writeBytes - beforeIo.writeBytes;
+        }
+        try {
+            recordOperator(
+                self.trace!,
+                node.plan.profile,
+                {
+                    rows: rows,
+                    calls: 1,
+                    milliseconds: elapsed,
+                    workRows: work,
+                    kernelCalls: undefined,
+                    polls: 1,
+                    spillReadBytes: read,
+                    spillWrittenBytes: written,
+                    passes: node.passes,
+                    stateBytes: node.peak,
+                    cancelled: cancelled
+                }
+            );
+        } catch (cleanup) {
+            if (failure !== undefined) {
+                throw {...failure, message: `${failure.message}; trace: ${cleanup.message}`};
+            }
+            throw cleanup;
+        }
+    }
+    if (failure !== undefined) { throw failure; }
+    return result;
+}
+/** The rows the OFFSET of input AT drops over the plain scan of its child node CHILD, passed by that scan unread
+ * (Engine.skipTxBlocks): a grid's window at row 50,000,000 (LIMIT 200 OFFSET 50000000) took 39 s at 100M rows, decoding
+ * every column of the rows before it. */
+function StoredQuery.skipUnread(
+    self: mut StoredQuery, at: i64, child: i64, e: Engine, tx: Tx, storage: mut StorageContext
+): bool throws DbError {
+    let input = self.state[at].inputs[0];
+    const unread = finiteSourceSkip(input);
+    if (unread <= 0) { return false; }
+    const below = child;
+    const plain = self.nodes[below].kind === STORED_INPUT
+        && self.nodes[below].plan.op === SCAN
+        && self.nodes[below].plan.pred.length === 0;
+    if (!plain) { return false; }
+    self.activateInput(below, e, tx, storage);
+    if (self.state[below].scans.length !== 1 || !finiteInputHolds(self.state[below].inputs[0])) { return false; }
+    let scan = self.state[below].scans[0];
+    const passed = e.skipTxBlocks(tx, scan, unread);
+    self.state[below].scans[0] = scan;
+    if (passed <= 0) { return false; }
+    skippedFiniteSource(input, passed); self.state[at].inputs[0] = input;
+    self.nodes[below].workRows += passed; e.metrics.add(SKIPPED_ROWS, passed);
+    return true;
+}
+function StoredQuery.stepPhysical(
+    self: mut StoredQuery, at: i64, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    // The node is read in place until its kind needs a copy of it: a copy dups its plan.
+    if (self.nodes[at].closed) { return FinitePoll.done(); }
+    const kind = self.nodes[at].kind;
+    if (kind === STORED_PROBE) { return self.probeStep(at, e, tx, storage, rowCredit, byteCredit); }
+    if (kind === STORED_HASH) { return self.hashStep(at, e, tx, storage, rowCredit, byteCredit); }
+    if (kind === STORED_HASHJOIN) { return self.hashJoinStep(at, e, tx, storage, rowCredit, byteCredit); }
+    if (kind === STORED_APPLY) { return self.applyStep(at, e, tx, storage, rowCredit, byteCredit); }
+    if (kind === STORED_PARTITION) { return self.partitionStep(at, e, tx, storage, rowCredit, byteCredit); }
+    if (kind === STORED_RECURSE) { return self.recurseStep(at, e, tx, storage, rowCredit, byteCredit); }
+    const node = self.nodes[at];
+    const budget = node.budget;
+    let context = self.issuer.context(storage);
+    if (node.kind === STORED_INPUT) {
+        try { self.activateInput(at, e, tx, storage); } catch (error) {
+            let described = error;
+            described.message = `stored input activation: ${error.message}`;
+            throw described;
+        }
+        let input = self.state[at].inputs[0];
+        let status: FinitePoll = { kind: "yield" };
+        try { status = pollFiniteInput(input, rowCredit, byteCredit); } finally { self.state[at].inputs[0] = input; }
+        switch (status.kind) {
+            case "yield": { break; }
+            case "batch": { return status; }
+            case "blocked": { return status; }
+            case "done": { return status; }
+        }
+        if (self.state[at].scans.length === 1) {
+            // A scan takes a block of rows per poll: one row per poll decoded its page again for
+            // every row and copied the page cache out of its Ref every row (scale case DB-6).
+            // A block that cannot have its bytes while the statement's other operators hold the actor's memory is read with half
+            // of them, down to SCAN_BLOCK_FLOOR: a scan never fails for memory a hash holds (ClickBench Q16 at 10M failed every
+            // plan with "stored row acquisition: not enough memory"); the hash passes its own grant first and plans again.
+            let rows = budget.workRows;
+            if (rows > rowCredit) { rows = rowCredit; }
+            let bytes = budget.stateBytes / 8;
+            let blockRows = self.scanRows;
+            if (blockRows > rows) { blockRows = rows; }
+            if (blockRows > bytes / 256) { blockRows = bytes / 256; }
+            if (blockRows < 1) { blockRows = 1; }
+            let cache = Memory.load(self.pages(storage)); let scan = self.state[at].scans[0];
+            let failure: DbError | undefined = undefined;
+            let polled: Option<StoredTxBlockPoll> = undefined;
+            try {
+                // A scan whose conditions read fewer columns than it gives reads a block of those columns
+                // first (a copy of its cursor), and a block where no row passes is not read again with its
+                // other columns: ClickBench Q23 (SELECT * WHERE URL LIKE ...) decoded all 105 columns of 10M
+                // rows for 646 rows. Rows this transaction wrote keep the full read.
+                if (node.plan.op === SCAN && node.plan.pred.length > 0 && !ownTouched(tx, node.plan.table)) {
+                    let reads: Vec<bool> = [];
+                    for (const c of node.plan.out) { reads.push(false); }
+                    for (const x of node.plan.pred) { markColumns(x, reads); }
+                    const probed = neededColumns(node.plan.cols, reads);
+                    if (probed.length > 0 && probed.length < scan.columns.length) {
+                        let probe = scan;
+                        probe.columns = probed;
+                        probe.sourceColumns = probed;
+                        let looked: Option<StoredTxBlockPoll> = undefined;
+                        try {
+                            looked = Option.some(
+                                e.nextTxBlockContext(tx, probe, cache, context, blockRows, rows, bytes));
+                        } catch {}
+                        if (looked !== undefined) {
+                            const got = looked;
+                            // The probe's block is given back whatever it held: one kept at the scan's end held
+                            // its lease for the rest of the statement, and a routine's queries (pgml.train) ran out
+                            // of memory.
+                            if (got.block !== undefined) {
+                                let block = got.block!; let passing: i64 = 1;
+                                if (!got.done && block.n > 0) {
+                                    const batch = widenedColumns(
+                                        block.columns, block.types, types(node.plan), reads
+                                    );
+                                    let sized = batch;
+                                    sized.n = block.n;
+                                    passing = passingRows(
+                                        node.plan.pred,
+                                        sized,
+                                        preparedRowContext({ kind: "statement", statement: self.ctx! })
+                                    );
+                                }
+                                block.closeContext(context).mapErr(ioError);
+                                if (!got.done && passing === 0) {
+                                    scan.physical = probe.physical;
+                                    scan.coldDone = probe.coldDone;
+                                    scan.own = probe.own;
+                                    self.state[at].scans[0] = scan;
+                                    self.nodes[at].workRows += got.scanned;
+                                    return FinitePoll.yield();
+                                }
+                            }
+                        }
+                    }
+                }
+                try {
+                    polled = Option.some(e.nextTxBlockContext(tx, scan, cache, context, blockRows, rows, bytes));
+                } catch (error) { failure = error; }
+                while (failure !== undefined && failure.code.kind === "limit" && bytes / 2 >= SCAN_BLOCK_FLOOR) {
+                    bytes = bytes / 2;
+                    if (blockRows > bytes / 256) { blockRows = bytes / 256; }
+                    failure = undefined;
+                    try {
+                        polled = Option.some(e.nextTxBlockContext(tx, scan, cache, context, blockRows, rows, bytes));
+                    } catch (error) { failure = error; }
+                }
+                self.state[at].scans[0] = scan;
+            } finally { Memory.store(self.cache!, cache); }
+            if (failure !== undefined) {
+                let described = failure;
+                described.message = `stored row acquisition: ${failure.message}${self.heldText(bytes)}`;
+                throw described;
+            }
+            const got = polled!;
+            self.nodes[at].workRows += got.scanned;
+            if (got.block !== undefined) {
+                let block = got.block!;
+                if (block.n > 0) {
+                    const width = node.plan.out.length;
+                    const hint = types(node.plan);
+                    let batch = batchOfValues([], width, hint);
+                    if (self.state[at].needs.length === width) {
+                        let widened = widenedColumns(block.columns, block.types, hint, self.state[at].needs);
+                        widened.n = block.n;
+                        widened.ids = block.ids;
+                        batch = widened;
+                    }
+                    else if (block.columns.length === width && sameTypes(block.types, hint)) {
+                        batch = {cols: block.columns, types: block.types, n: block.n, base: 0, ids: block.ids};
+                    }
+                    else {
+                        let rowsOf: Vec<Vec<Value>> = [];
+                        for (const r of range(0, block.n)) {
+                            let values: Vec<Value> = [];
+                            for (const c of range(0, block.columns.length)) {
+                                values.push(block.columns[c].value(r, block.types[c]));
+                            }
+                            rowsOf.push(values);
+                        }
+                        batch = batchOfValues(rowsOf, width, hint);
+                        batch.ids = block.ids;
+                    }
+                    try { pushFiniteInput(input, batch); } finally {
+                        self.state[at].inputs[0] = input;
+                        block.closeContext(context).mapErr(ioError);
+                    }
+                } else { block.closeContext(context).mapErr(ioError); }
+            } else if (got.done) { finishFiniteInput(input); self.state[at].inputs[0] = input; }
+        } else if (self.state[at].indexed.length === 1) {
+            let rows = budget.workRows; if (rows > rowCredit) { rows = rowCredit; }
+            let scan = self.state[at].indexed[0];
+            let bytes = indexRowBytes(budget);
+            // The rows of one poll go on as one batch, within the work credit and a row's bytes: a batch a row ran the input
+            // and the sort once a row, and a 60-row indexed read took 2.8 ms (2026-10-31).
+            let wanted = finiteInputLeft(input);
+            if (wanted < 0 || wanted > rows) { wanted = rows; }
+            let failure: DbError | undefined = undefined;
+            let polled: Option<StoredTxPoll> = undefined;
+            try { polled = Option.some(e.nextTxIndexContext(tx, scan, context, rows, bytes, wanted)); }
+            catch (error) { failure = error; }
+            // As a scan block: a row that cannot have its bytes while other statements (a trigger's caller) hold the actor's memory is read with half of them.
+            while (failure !== undefined && failure.code.kind === "limit" && bytes / 2 >= INDEX_ROW_FLOOR) {
+                bytes = bytes / 2;
+                failure = undefined;
+                try { polled = Option.some(e.nextTxIndexContext(tx, scan, context, rows, bytes, wanted)); }
+                catch (error) { failure = error; }
+            }
+            self.state[at].indexed[0] = scan;
+            if (failure !== undefined) {
+                let described = failure;
+                described.message = `stored row acquisition: ${failure.message}${self.heldText(bytes)}`;
+                throw described;
+            }
+            let got = polled!;
+            self.nodes[at].workRows += got.scanned;
+            if (got.rows.length > 0) {
+                let values: Vec<Vec<Value>> = []; let ids: Vec<i64> = [];
+                for (const row of got.rows) { values.push(row.values); ids.push(row.id); }
+                const width = node.plan.out.length;
+                const hint = types(node.plan);
+                let batch = batchOfValues([], 0, []);
+                // The rows hold only the needed columns (activateInput): the others are empty, as a scan's are.
+                if (self.state[at].needs.length === width) {
+                    let needed: Vec<Type> = [];
+                    for (const c of range(0, width)) { if (self.state[at].needs[c]) { needed.push(hint[c]); } }
+                    const read = batchOfValues(values, needed.length, needed, true);
+                    batch = widenedColumns(read.cols, read.types, hint, self.state[at].needs);
+                    batch.n = read.n;
+                } else { batch = batchOfValues(values, width, hint, true); }
+                batch.ids = ids;
+                try { pushFiniteInput(input, batch); } finally {
+                    self.state[at].inputs[0] = input;
+                    got.closeContext(context);
+                }
+            }
+            if (got.done) { finishFiniteInput(input); self.state[at].inputs[0] = input; }
+        } else if (self.state[at].points.length > 0 || self.state[at].walks.length > 0) {
+            // A key prefix gives many points: a poll reads at most its row credit of them, as one batch.
+            if (self.state[at].points.length === 0) { self.walkPrefix(at, e, tx); }
+            let n = self.state[at].points.length;
+            if (n > rowCredit) { n = rowCredit; }
+            if (n < 1 && n < self.state[at].points.length) { n = 1; }
+            const left = finiteInputLeft(input); if (left > 0 && n > left) { n = left; }
+            self.nodes[at].workRows += n;
+            let rows: Vec<StoredRow> = []; let values: Vec<Vec<Value>> = []; let ids: Vec<i64> = [];
+            let failure: DbError | undefined = undefined;
+            for (const i of range(0, n)) {
+                let pinned = tx;
+                let cache = Memory.take(self.pages(storage));
+                let selected: Option<StoredRow> = undefined;
+                try {
+                    selected = e.getColumnsContext(
+                        pinned,
+                        node.plan.table,
+                        keyValue(self.state[at].points[i]),
+                        cache,
+                        context,
+                        node.plan.cols,
+                        budget.stateBytes / 8
+                    );
+                } catch (error) { failure = error; } finally { Memory.store(self.cache!, cache); }
+                if (failure !== undefined) { break; }
+                if (selected !== undefined) {
+                    const row = selected; values.push(row.values); ids.push(row.location); rows.push(row);
+                }
+            }
+            self.state[at].points = self.state[at].points.slice(n, self.state[at].points.length);
+            try {
+                if (failure === undefined && values.length > 0) {
+                    let batch = batchOfValues(values, node.plan.out.length, types(node.plan), true);
+                    batch.ids = ids;
+                    try { pushFiniteInput(input, batch); } finally { self.state[at].inputs[0] = input; }
+                }
+            } finally {
+                for (const row of rows) { let held = row; held.closeContext(context).mapErr(ioError); }
+            }
+            if (failure !== undefined) { throw failure; }
+            if (self.state[at].points.length === 0 && self.state[at].walks.length === 0) {
+                finishFiniteInput(input);
+                self.state[at].inputs[0] = input;
+            }
+        } else if (self.state[at].files.length === 1) {
+            // A file gives a batch of its wave a poll and reads its next wave once it gave this one: a LIMIT above that stops
+            // polling reads no unit after.
+            let cursor = self.state[at].files[0];
+            let rows = finiteInputRows(input); if (rows > rowCredit) { rows = rowCredit; }
+            const got = cursor.next(rows, minI64(budget.stateBytes / 8, budget.outputBytes), fileWave(budget));
+            self.state[at].files[0] = cursor;
+            if (got !== undefined) {
+                const batch = got;
+                self.nodes[at].workRows += batch.n;
+                try { pushFiniteInput(input, batch); } finally { self.state[at].inputs[0] = input; }
+            } else { finishFiniteInput(input); self.state[at].inputs[0] = input; }
+        } else if (node.kids.length === 1) {
+            // The child's batch is this node's input: at most the caller's rows, in this node's own byte credit (pushFiniteInput
+            // admits that much, not the caller's bytes), and the transformed batch answers this poll. So a blocked poll names the output this node
+            // holds, which the caller can then admit (tests/db/replication/actorroots.vok).
+            let childRows = finiteInputRows(input); if (childRows > rowCredit) { childRows = rowCredit; }
+            self.skipUnread(at, node.kids[0], e, tx, storage);
+            input = self.state[at].inputs[0];
+            const child = self.step(node.kids[0], e, tx, storage, childRows, finiteInputBytes(input));
+            switch (child.kind) {
+                case "batch": {
+                    const batch = child.batch;
+                    try { pushFiniteInput(input, batch); } finally { self.state[at].inputs[0] = input; }
+                    try { return pollFiniteInput(input, rowCredit, byteCredit); }
+                    finally { self.state[at].inputs[0] = input; }
+                }
+                case "done": { finishFiniteInput(input); self.state[at].inputs[0] = input; break; }
+                case "blocked": { return child; }
+                case "yield": { break; }
+            }
+        }
+        return FinitePoll.yield();
+    }
+    if (node.kind === STORED_APPEND) {
+        if (self.state[at].appended.length === 0) {
+            self.state[at].appended = [
+                beginUnionAllInputContext(
+                    preparedRowContext({ kind: "statement", statement: self.ctx! }), node.plan, context, budget
+                )
+            ];
+        }
+        let cursor = self.state[at].appended[0];
+        let status: FinitePoll = { kind: "yield" };
+        try { status = pollUnionAllInputContext(cursor, context, rowCredit, byteCredit); } finally {
+            self.state[at].appended[0] = cursor;
+        }
+        switch (status.kind) {
+            case "yield": { break; }
+            case "batch": { return status; }
+            case "blocked": { return status; }
+            case "done": { return status; }
+        }
+        const branch = cursor.branch;
+        const child = self.step(node.kids[branch], e, tx, storage, rowCredit, byteCredit);
+        switch (child.kind) {
+            case "batch": {
+                const batch = child.batch;
+                try { pushUnionAllInputContext(cursor, context, branch, batch); } finally {
+                    self.state[at].appended[0] = cursor;
+                }
+                break;
+            }
+            case "done": {
+                try { finishUnionAllBranchContext(cursor, context, branch); } finally {
+                    self.state[at].appended[0] = cursor;
+                }
+                break;
+            }
+            case "blocked": { return child; }
+            case "yield": { break; }
+        }
+        return FinitePoll.yield();
+    }
+    if (node.kind === STORED_SORT) {
+        const built = self.sortReady(at, e, tx, storage, rowCredit, byteCredit);
+        switch (built.kind) {
+            case "done": { break; }
+            case "batch": {
+                throw dbError({ kind: "internal" }, "sort acquisition returned a delivery");
+            }
+            case "blocked": { return built; }
+            case "yield": { return built; }
+        }
+        let cursor = self.state[at].sorts[0];
+        try {
+            return pollDiskFiniteContext(cursor, context, rowCredit, byteCredit);
+        } finally {
+            self.state[at].sorts[0] = cursor;
+        }
+    }
+    let ready = true;
+    if (sortedNode(node.kind)) { ready = self.state[at].sorted.length === 1; }
+    if (!ready) {
+        for (const child of node.kids) {
+            const prepared = self.sortReady(child, e, tx, storage, rowCredit, byteCredit);
+            switch (prepared.kind) {
+                case "done": { break; }
+                case "batch": {
+                    throw dbError({ kind: "internal" }, "prepared sort returned a delivery");
+                }
+                case "blocked": { return prepared; }
+                case "yield": { return prepared; }
+            }
+        }
+        let sources: Vec<DiskFinite> = [];
+        for (const child of node.kids) { sources.push(self.state[child].sorts[0]); }
+        const env: Env = {
+            engine: e,
+            tx: tx,
+            ctx: preparedRowContext({ kind: "statement", statement: self.ctx! }),
+            works: [],
+            trace: undefined
+        };
+        self.state[at].sorted = [openSorted(node.kind, env, node.plan, sources, context, budget)];
+        for (const child of node.kids) { self.state[child].sorts = []; self.nodes[child].closed = true; }
+    }
+    if (sortedNode(node.kind)) {
+        let cursor = self.state[at].sorted[0];
+        try { return pollSorted(cursor, context, rowCredit, byteCredit); } finally { self.state[at].sorted[0] = cursor; }
+    }
+    throw dbError({ kind: "internal" }, "stored graph has an unknown physical strategy");
+}
+export function StoredQuery.poll(
+    self: mut StoredQuery, e: Engine, tx: Tx, storage: mut StorageContext, rowCredit: i64, byteCredit: i64
+): StoredQueryPoll throws DbError {
+    let context = self.issuer.context(storage);
+    if (self.closed || self.failed || self.root < 0 || (self.lease === undefined || !context.valid(self.lease!))) {
+        throw dbError({ kind: "invalid" }, "stored query is closed, failed or belongs to another storage actor");
+    }
+    e.requireStoredSnapshotPin(tx);
+    if (tx.id !== self.txid || tx.snapshot !== self.snapshot || e.catalog !== self.catalog) {
+        throw dbError({ kind: "conflict" }, "stored query snapshot pin or bound catalog changed");
+    }
+    if (rowCredit <= 0 || byteCredit <= 0) { return StoredQueryPoll.blocked(1, 1); }
+    let window = byteCredit;
+    if (window > self.budget.outputBytes) { window = self.budget.outputBytes; }
+    // The step makes a batch of at most WINDOW bytes under its node's own credit; the delivery's grant admits what it made.
+    let status: FinitePoll = { kind: "yield" };
+    try { status = self.step(self.root, e, tx, storage, rowCredit, window); } catch (error) {
+        self.failed = true;
+        throw error;
+    }
+    switch (status.kind) {
+        case "batch": {
+            const batch = status.batch;
+            const bytes = chargedBatch(batch);
+            if (bytes < 0 || bytes > window) {
+                self.failed = true;
+                throw dbError({ kind: "internal" }, "physical result exceeded its admitted delivery window");
+            }
+            let lease: Option<ResourceLease> = undefined;
+            try { lease = Option.some(context.reserve(bytes, 0).mapErr(ioError)); } catch (error) {
+                self.failed = true;
+                throw error;
+            }
+            return StoredQueryPoll.batch({issuer: self.issuer, batch: batch, lease: lease!, closed: false});
+        }
+        case "blocked": {
+            const rows = status.rows;
+            const bytes = status.bytes;
+            return StoredQueryPoll.blocked(rows, bytes);
+        }
+        case "yield": { return StoredQueryPoll.yield(); }
+        case "done": { return StoredQueryPoll.done(); }
+    }
+}
+/** EOF releases the original physical phase before its parent's next acquisition. */
+function StoredQuery.releaseFilters(self: mut StoredQuery, mark: i64, context: ResourceContext): bool throws DbError {
+    while (self.filterGrants.length > mark) {
+        requireStoredClose(context.release(self.filterGrants[self.filterGrants.length - 1]).mapErr(ioError));
+        self.filterGrants = self.filterGrants.slice(0, self.filterGrants.length - 1);
+    }
+    return true;
+}
+function StoredQuery.closeNode(self: mut StoredQuery, at: i64, storage: mut StorageContext): bool throws DbError {
+    if (self.nodes[at].closed) { return true; }
+    let context = self.issuer.context(storage);
+    let failure: DbError | undefined = undefined;
+    const io = self.nodeIo(at);
+    if (self.state[at].scans.length === 1) {
+        let cursor = self.state[at].scans[0]; let closed = false;
+        try { closed = cursor.closeContext(context); } catch (error) { if (failure === undefined) { failure = error; } }
+        self.state[at].scans[0] = cursor;
+        finishStoredOwner(self.state[at].scans, closed, failure);
+    }
+    if (self.state[at].indexed.length === 1) {
+        let cursor = self.state[at].indexed[0]; let closed = false;
+        try { closed = cursor.closeContext(context); } catch (error) { if (failure === undefined) { failure = error; } }
+        self.state[at].indexed[0] = cursor;
+        finishStoredOwner(self.state[at].indexed, closed, failure);
+    }
+    if (self.state[at].inputs.length === 1) {
+        let cursor = self.state[at].inputs[0]; let closed = false;
+        try { closed = closeFiniteInput(cursor); } catch (error) { if (failure === undefined) { failure = error; } }
+        self.state[at].inputs[0] = cursor;
+        finishStoredOwner(self.state[at].inputs, closed, failure);
+    }
+    if (self.state[at].builders.length === 1) {
+        let cursor = self.state[at].builders[0]; let closed = false;
+        try { closed = closeDiskSortInputContext(cursor, context); }
+        catch (error) { if (failure === undefined) { failure = error; } }
+        self.state[at].builders[0] = cursor;
+        finishStoredOwner(self.state[at].builders, closed, failure);
+    }
+    if (self.state[at].sorts.length === 1) {
+        let cursor = self.state[at].sorts[0]; let closed = false;
+        try { closed = closeDiskFiniteContext(cursor, context); }
+        catch (error) { if (failure === undefined) { failure = error; } }
+        self.state[at].sorts[0] = cursor;
+        finishStoredOwner(self.state[at].sorts, closed, failure);
+    }
+    if (self.state[at].sorted.length === 1) {
+        let cursor = self.state[at].sorted[0]; let closed = false;
+        try { closed = closeSorted(cursor, context); } catch (error) { if (failure === undefined) { failure = error; } }
+        self.state[at].sorted[0] = cursor;
+        finishStoredOwner(self.state[at].sorted, closed, failure);
+    }
+    if (self.state[at].appended.length === 1) {
+        let cursor = self.state[at].appended[0]; let closed = false;
+        try { closed = closeUnionAllInputContext(cursor, context); }
+        catch (error) { if (failure === undefined) { failure = error; } }
+        self.state[at].appended[0] = cursor;
+        finishStoredOwner(self.state[at].appended, closed, failure);
+    }
+    if (failure !== undefined) { self.failed = true; throw failure; }
+    self.state[at].hashed = [];
+    self.state[at].hashJoins = [];
+    self.state[at].hashedOut = [];
+    self.state[at].applied = [];
+    self.state[at].points = []; self.state[at].walks = [];
+    self.state[at].held = []; self.state[at].seen = [];
+    const plan = self.nodes[at].plan;
+    if (self.nodes[at].kind === STORED_RECURSE && plan.index < self.works.length) {
+        self.works[plan.index] = emptyData([]);
+    }
+    if (self.nodes[at].grant !== undefined) {
+        requireStoredClose(context.release(self.nodes[at].grant!).mapErr(ioError));
+        self.nodes[at].grant = undefined;
+    }
+    self.nodes[at].io = io;
+    self.nodes[at].closed = true;
+    return true;
+}
+export function StoredQuery.close(self: mut StoredQuery, storage: mut StorageContext): bool throws DbError {
+    if (self.fenceClosed) {
+        if (self.closed || !Memory.sameIdentity(self.issuer.scope, storage.scope)) {
+            throw
+            dbError({ kind: "invalid" }, "stored query is closed or belongs to another storage actor")
+            ;
+        }
+        if (self.cleanupLease !== undefined) {
+            requireStoredClose(
+                ({ kind: "scoped", scope: self.issuer.scope } satisfies ResourceContext).release(self.cleanupLease!)
+                    .mapErr(ioError)
+            );
+            self.cleanupLease = undefined;
+        }
+        self.detachConstruction();
+        self.closed = true;
+        return true;
+    }
+    let context = self.issuer.context(storage);
+    if (self.closed) { throw dbError({ kind: "invalid" }, "stored query is closed"); }
+    if (self.lease !== undefined && !context.valid(self.lease!)) {
+        throw dbError({ kind: "invalid" }, "stored query metadata belongs to another issuer");
+    }
+    let failure: DbError | undefined = undefined;
+    for (const at of range(0, self.nodes.length)) {
+        try { self.closeNode(at, storage); } catch (error) { if (failure === undefined) { failure = error; } }
+    }
+    // A hash node's pages outlive its node's close: they go with the query.
+    for (const at of range(0, self.state.length)) {
+        for (const spill of self.state[at].spills) {
+            let arena = spill.arena;
+            try { arena.closeContext(context).mapErr(ioError); } catch (error) {
+                if (failure === undefined) { failure = error; }
+            }
+        }
+        self.state[at].spills = [];
+    }
+    let deliveries: Vec<Ref<StoredDelivery>> = [];
+    for (const reference of self.retiredDeliveries) {
+        let delivery = Memory.take(reference);
+        try { delivery.close(storage); } catch (error) {
+            deliveries.push(reference);
+            if (failure === undefined) { failure = error; }
+        } finally { Memory.store(reference, delivery); }
+    }
+    self.retiredDeliveries = deliveries;
+    if (failure !== undefined) { self.failed = true; throw failure; }
+    self.nodes = [];
+    self.state = [];
+    self.columns = [];
+    self.types = [];
+    self.ctx = undefined;
+    try { self.releaseFilters(0, context); } catch (error) { if (failure === undefined) { failure = error; } }
+    if (failure !== undefined) { self.failed = true; throw failure; }
+    if (self.cache !== undefined) {
+        const reference = self.cache!;
+        let cache = Memory.take(reference);
+        try { requireStoredClose(cache.closeContext(context).mapErr(ioError)); } finally {
+            Memory.store(reference, cache);
+        }
+        self.cache = undefined;
+    }
+    if (self.lease !== undefined) {
+        requireStoredClose(context.release(self.lease!).mapErr(ioError));
+        self.lease = undefined;
+    }
+    if (self.fenceOwned) {
+        requireStoredClose(
+            ({ kind: "scoped", scope: self.issuer.scope } satisfies ResourceContext).closeFence(self.issuer.fence)
+                .mapErr(ioError)
+        );
+    }
+    self.fenceClosed = true;
+    if (self.cleanupLease !== undefined) {
+        requireStoredClose(
+            ({ kind: "scoped", scope: self.issuer.scope } satisfies ResourceContext).release(self.cleanupLease!)
+                .mapErr(ioError)
+        );
+        self.cleanupLease = undefined;
+    }
+    self.detachConstruction();
+    self.closed = true;
+    return true;
+}
+function StoredQuery.detachConstruction(self: StoredQuery): void {
+    let owner = Memory.load(self.cleanupOwner);
+    owner.query = undefined;
+    owner.fence = undefined;
+    Memory.store(self.cleanupOwner, owner);
+}
+
+export function StoredStatement.readHandle(self: StoredStatement): Option<Ref<StoredRead>> { return self.read; }

@@ -1,0 +1,1068 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// vokdb cluster: many databases behind one port. Each database is a directory under the root,
+// served by a vokdb process of its own that starts at its first connection and stops once it has
+// had none for --idle: an idle database costs no memory, and one database's process cannot reach
+// another's files. The router reads a client's startup message for the database it names and
+// relays the connection to that database's process, which authenticates it as it would alone.
+// On connections to the cluster's own database, postgres, the router answers CREATE, DROP and
+// ALTER DATABASE and `SELECT datname FROM pg_database` itself, once that process has accepted
+// the client; every other statement goes on to the process.
+//
+// Each database's limits live in <root>/<name>.conf (key=value lines, written by CREATE and
+// ALTER DATABASE) and reach its process as flags when it next starts: connection_limit
+// (--max-connections), statement_timeout (--statement-timeout), quota (--quota), memory
+// (VOK_MEMORY_LIMIT); and the host settings, which only the host sets (hostSetting): the server
+// paths archive (--archive) and backups (--backups), and password, the database's own login (else
+// the cluster's). The cluster password then reaches only the cluster's own database. A process gets its listener from the router (--port handed) and the
+// cluster password in its environment, and exits when the router's end of its stdin closes.
+import {
+    accepted,
+    MAX_MESSAGE_BYTES,
+    writeMessage,
+    writeCString,
+    cstringAt,
+    commandComplete,
+    fatalMessage
+} from "vok/sql/postgres";
+import {wireUnit} from "./wire.vok";
+import * as Path from "vok/path";
+import * as Tls from "vok/tls";
+import {validName} from "../server/admin.vok";
+import * as Admin from "../server/admin.vok";
+import { Stream, Listener, Dir, Child, SpawnOptions, ExitStatus, IoError, spawnOptions, TERM, INT
+} from "vok/system";
+import {spawn, sleep, now, cancel, join} from "vok/task";
+import * as Task from "vok/task";
+import {writeU32BE, writeU16BE, unsigned, parseI64, hexEncode} from "vok/text";
+import {durationMs} from "../sql/conn.vok";
+import {HOST_SETTINGS, hostSettingDenied} from "@vok/model/sql/catalog/gucs";
+import {lockFolder, unixListener} from "../server/server.vok";
+import {Startup} from "vok/sql/postgres";
+import {NOT_FOUND} from "vok/system";
+
+/** `host` "" leaves TCP off; `socket`: a directory where the cluster also listens at
+ * `.s.PGSQL.<port>`, as vokdb --socket. `program`: the vokdb binary each database's process runs. `idleMs`: how long a process
+ * without connections lives. `password`: every process's own password (its superuser's). */
+export type ClusterOptions = {
+    host: string;
+    port: i64;
+    root: string;
+    program: string;
+    password: string;
+    idleMs: i64;
+    socket: string;
+    /** PEM files (the chain and its key): the router ends TLS itself and refuses a client in the clear. They are read
+     * again each hour, so a renewed certificate serves within that. */
+    tlsCert: string;
+    tlsKey: string;
+};
+/** How often the TLS files are read again, in ms. */
+const TLS_RELOAD_MS: i64 = 3600000;
+
+const STOPPED: i64 = 0;
+const RUNNING: i64 = 1;
+/** Killed, until its process exits. */
+const STOPPING: i64 = 2;
+/** Being dropped or renamed: connections wait, then find whether it still exists. */
+const CHANGING: i64 = 3;
+/** Its process is being started (starter). */
+const STARTING: i64 = 4;
+/** A database's process: its listener's `port`, the connections relayed to it (`open`) and
+ * when the last one ended (`last`). `pid` tells its exit from a later process's. */
+type Proc = { state: i64; child: Option<Child>; pid: i64; port: i64; open: i64; last: i64; };
+/** A request to start the process of `name`; `reply` gets it (port 0 when there is no such database, -1 when it could
+ * not start). */
+type Birth = { name: string; reply: Task.Channel<Proc>; };
+/** `births`: requests for the starter task. A process and the task watching it belong to the
+ * task that made them and end with it, so the starter, which lives as long as the router, makes
+ * them all, not the client task that asked. */
+type Router = {
+    options: ClusterOptions;
+    root: Dir;
+    procs: Task.Cell<Map<string, Proc>>;
+    births: Task.Channel<Birth>;
+    tls: Option<Tls.Credentials>;
+};
+
+/** serveCluster that also ends on TERM or INT, as vokdb cluster runs. */
+export function serveClusterUntilStopped(
+    options: ClusterOptions, bound: Task.Cell<i64>
+): i64 throws string {
+    try { return startCluster(options, bound, true); } catch (e) { bound.store(-1); throw e; }
+}
+/** Runs the cluster until its listener fails; `bound` gets the port (-1 when startup failed). */
+export function serveCluster(options: ClusterOptions, bound: Task.Cell<i64>): i64 throws string {
+    try { return startCluster(options, bound, false); } catch (e) { bound.store(-1); throw e; }
+}
+function startCluster(options: ClusterOptions, bound: Task.Cell<i64>, watch: bool): i64 throws string {
+    using root = sys.directory(options.root);
+    if (!root.isDirectory("postgres")) {
+        Admin.create(root, "postgres");
+    }
+    // One router per root (each database's process locks its own directory too).
+    const held = lockFolder(options.root);
+    let tls: Option<Tls.Credentials> = undefined;
+    let reloader: Option<Task.Task<i64>> = undefined;
+    let listeners: Vec<Listener> = [];
+    let reaperTask: Option<Task.Task<i64>> = undefined;
+    let starterTask: Option<Task.Task<i64>> = undefined;
+    let signalTask: Option<Task.Task<i64>> = undefined;
+    const stopped = Task.cell<bool>(false);
+    const listenersClosed = Task.atomic(0);
+    const closeListeners = (): void => {
+        if (listenersClosed.compareExchange(0, 1)) {
+            for (const l of listeners) { l.dispose(); }
+        }
+    };
+    try {
+        if (options.tlsCert !== "") {
+            const c = Tls.credentials(options.tlsCert, options.tlsKey)
+                .mapErr(e => `read ${options.tlsCert}: ${e.message()}`);
+            reloader = spawn((): i64 => {
+                while (!stopped.load()) {
+                    const v = stopped.version();
+                    if (stopped.load()) { break; }
+                    stopped.wait(v, TLS_RELOAD_MS);
+                    if (stopped.load()) { break; }
+                    try { c.reload(); } catch {}
+                }
+                return 0;
+            });
+            tls = c;
+        }
+        const r: Router = {
+            options: options,
+            root: root,
+            procs: Task.cell<Map<string, Proc>>(new Map<string, Proc>()),
+            births: Task.channel<Birth>(1024),
+            tls: tls
+        };
+        let port = options.port;
+        if (options.host !== "") {
+            let tcp: Listener;
+            tcp = sys.listen(options.host, options.port);
+            port = tcp.port();
+            listeners.push(tcp);
+        }
+        if (options.socket !== "") { listeners.push(unixListener(options.socket, port)); }
+        if (listeners.length === 0) { throw "no listener: TCP is off and there is no socket"; }
+        reaperTask = spawn((): i64 => { reaper(r); return 0; });
+        starterTask = spawn((): i64 => { starter(r); return 0; });
+        // TERM and INT stop the cluster as they stop vokdb: each database's process gets SIGTERM (the commits it acknowledged
+        // are on disk), and the cluster ends once they have exited, at most STOP_WAIT_MS later. It ignored both before.
+        let accepting: Vec<Task.Task<string>> = [];
+        for (const l of listeners) { const one = l; accepting.push(spawn(() => { return accept(r, one); })); }
+        bound.store(port);
+        const waiting = accepting;
+        if (watch) {
+            const signals = sys.signals([TERM, INT]).mapErr(e => `signals: ${e.message()}`);
+            signalTask = spawn((): i64 => {
+                try {
+                    try { signals.next(); } catch { return 0; }
+                    stopped.store(true);
+                    stopAll(r);
+                    for (const t of waiting) { cancel(t); }
+                    closeListeners();
+                    return 0;
+                } finally {
+                    signals.dispose();
+                }
+            });
+        }
+        let why = "";
+        for (const t of accepting) {
+            try {
+                const m = Task.join(t);
+                if (why === "") { why = m; }
+            } catch { if (why === "") { why = "a listener failed"; } }
+        }
+        if (!stopped.load()) {
+            stopped.store(true);
+            stopAll(r);
+        }
+        if (why !== "" && !watch) { throw why; }
+        if (stopped.load() && why === "") { return 0; }
+        if (watch && stopped.load()) { return 0; }
+        throw why;
+    } finally {
+        stopped.store(true);
+        if (signalTask !== undefined) { cancel(signalTask!); Task.ended(signalTask!); }
+        if (reloader !== undefined) { cancel(reloader!); Task.ended(reloader!); }
+        if (reaperTask !== undefined) { cancel(reaperTask!); Task.ended(reaperTask!); }
+        if (starterTask !== undefined) { cancel(starterTask!); Task.ended(starterTask!); }
+        closeListeners();
+        held.dispose();
+    }
+}
+/** Relays the clients of `listener` until it fails: why. */
+function accept(r: Router, listener: Listener): string {
+    const why = listener.connections((st): bool => { spawn(() => { client(r, st); return 0; }); return true; });
+    return why === "" ? "a listener closed" : `accept: ${why}`;
+}
+
+// ---- connections ------------------------------------------------------------------------------
+
+/** One client: its startup message names the database (the user's name when it names none); the rest is relayed. */
+function client(r: Router, st: Stream): void {
+    let greeted: Option<Startup> = undefined;
+    try { greeted = accepted(st, r.tls); } catch (refused) {
+        if (refused.length > 0) { try { st.write(refused); } catch {} }
+        st.dispose();
+        return;
+    }
+    const startup = greeted!;
+    const user = startup.get("user");
+    const database = startup.get("database") === "" ? user : startup.get("database");
+    relay(r, st, database, startup.message(user, database));
+}
+/** Connects `st` to the process of `database`, sending it what the client sent so far. */
+function relay(r: Router, st: Stream, database: string, sent: bytes): void {
+    let p: Proc;
+    try { p = acquire(r, database); } catch (e) {
+        try { st.write(fatalMessage(e.code, e.message)); } catch {}
+        st.dispose();
+        return;
+    } let linked: Stream;
+    try { linked = sys.connect("127.0.0.1", p.port); } catch {
+        try { st.write(fatalMessage("08006", `database "${database}" is not reachable`)); } catch {}
+        st.dispose(); release(r, database, p.pid); return;
+    }
+    const back = linked;
+    try { back.write(sent); } catch {
+        back.dispose();
+        try { st.write(fatalMessage("08006", `database "${database}" is not reachable`)); } catch {}
+        st.dispose(); release(r, database, p.pid); return;
+    }
+    const done = Task.channel<bool>(2);
+    // The status of the process's last ReadyForQuery ("" before the first).
+    const status = Task.cell<string>("");
+    const own = database === "postgres";
+    const up = spawn(() => {
+        if (own) {
+            admin(r, st, back, status);
+        } else {
+            try {
+                st.copyTo(back);
+            } catch (error) {
+                console.log(`vokdb cluster: relay to database: ${error.message()}`);
+            }
+        }
+        Task.send(done, true);
+        return 0;
+    });
+    const down = spawn(() => {
+        if (own) {
+            watchReady(back, st, status);
+        } else {
+            try {
+                back.copyTo(st);
+            } catch (error) {
+                console.log(`vokdb cluster: relay to client: ${error.message()}`);
+            }
+        }
+        Task.send(done, true);
+        return 0;
+    });
+    // Closing a stream does not wake a task reading it: once either side
+    // ends, both relaying tasks are cancelled.
+    Task.receive(done);
+    cancel(up); cancel(down); try { join(up); } catch {} try { join(down); } catch {}
+    st.dispose(); back.dispose();
+    release(r, database, p.pid);
+}
+
+// ---- processes --------------------------------------------------------------------------------
+
+type Refusal = { code: string; message: string; };
+/** The refusal of a database that the cluster does not hold. */
+function noDatabase(name: string): Refusal { return { code: "3D000", message: `database "${name}" does not exist` }; }
+
+/** Counts a connection to `name`, starting its process when none runs: that process. */
+function acquire(r: Router, name: string): Proc throws Refusal {
+    const missing = noDatabase(name);
+    if (!validName(name)) { throw missing; }
+    while (true) {
+        // Every change of a process's state is a store to procs: a wait parks until the next one.
+        const at = r.procs.version();
+        let m = r.procs.load();
+        let state = STOPPED;
+        const p2 = m.get(name);
+        if (p2 !== undefined) { state = p2.state; }
+        if (state === STOPPING || state === CHANGING || state === STARTING) {
+            r.procs.wait(at, -1);
+            continue;
+        }
+        if (state === RUNNING) {
+            const p3 = m.get(name);
+            if (p3 !== undefined) { let q = p3; q.open += 1; m.set(name, q); }
+            r.procs.store(m);
+            const p4 = m.get(name);
+            if (p4 !== undefined) { return p4; }
+        }
+        // The starter finds whether the database exists and starts it: nothing between the load above and this store
+        // waits, so one task asks for a process of a database.
+        m.set(name, { state: STARTING, child: undefined, pid: 0, port: 0, open: 0, last: 0 });
+        r.procs.store(m);
+        const reply = Task.channel<Proc>(1);
+        Task.send(r.births, { name: name, reply: reply });
+        const born = Task.receive(reply);
+        if (born !== undefined) { if (born.port > 0) { return born; } if (born.port === 0) { throw missing; } }
+        throw { code: "08006", message: `database "${name}" could not start` };
+    }
+}
+/** Uncounts a connection to the process `pid` of `name` (not to a later one of a new database
+ * of the same name). */
+function release(r: Router, name: string, pid: i64): void {
+    let m = r.procs.load();
+    const p = m.get(name);
+    if (p !== undefined) {
+        if (p.pid !== pid) { return; }
+        let q = p;
+        q.open -= 1;
+        q.last = now();
+        m.set(name, q);
+        r.procs.store(m);
+    }
+}
+/** A process for `name` with one connection counted, on a listener of its own. */
+function start(r: Router, name: string): Proc throws string {
+    const conf = settings(r.root, name);
+    // The installed server is the CLI's `vok db`: without the verb the CLI refused the options, and no database started.
+    const verb: Vec<string> = ["vok", "vok.exe"].includes(Path.basename(r.options.program)) ? ["db"] : [];
+    let args = [...verb, "--port", "handed", "--dir", `${r.options.root}/${name}`, "--database", name];
+    // A database's own password (a host setting) logs in to it alone; without one, the cluster's.
+    const secret = conf.get("password") ?? r.options.password;
+    let env = [`VOKDB_PASSWORD=${secret}`, `GIZDB_PASSWORD=${secret}`]; // rename: keep (a vokdb from before the rename)
+    for (const k of conf.keys()) {
+        const v = conf.get(k);
+        if (v !== undefined) {
+            if (k === "connection_limit") { args.push("--max-connections"); args.push(v); }
+            else if (k === "statement_timeout") { args.push("--statement-timeout"); args.push(v); }
+            else if (k === "quota") { args.push("--quota"); args.push(v); }
+            else if (k === "archive") { args.push("--archive"); args.push(v); }
+            else if (k === "backups") { args.push("--backups"); args.push(v); }
+            else if (k === "archive_every") { args.push("--archive-every"); args.push(v); }
+            else if (k === "primary") { args.push("--primary"); args.push(v); }
+            else if (k === "memory") { env.push(`VOK_MEMORY_LIMIT=${bytesOf(v) ?? -1}`); }
+        }
+    }
+    // Shared, so each of its process's threads listens on the port too (db/server/server.vok).
+    const listener = sys.listenShared("127.0.0.1", 0).mapErr(e => `listen: ${e.message()}`);
+    const port = listener.port();
+    const defaults = spawnOptions();
+    const options: SpawnOptions = {
+        ...defaults, stdin: { kind: "pipe" }, environment: env, handed: [{ kind: "listener", value: listener }]
+    };
+    let spawned: Option<Child> = undefined;
+    try { spawned = sys.spawn(r.options.program, args, options); } finally {
+        // Its process holds the listener now; once it exits, connecting fails at once.
+        listener.dispose();
+    }
+    const child = spawned!;
+    return { state: RUNNING, child: child, pid: child.pid(), port: port, open: 1, last: now() };
+}
+/** Starts the processes the clients ask for, each with a task that watches it. */
+function starter(r: Router): void {
+    while (true) {
+        const b = Task.receive(r.births);
+        if (b === undefined) { return; }
+        let born: Proc = { state: STOPPED, child: undefined, pid: 0, port: -1, open: 0, last: 0 };
+        if (!r.root.isDirectory(b.name)) { born.port = 0; } else {
+            try { born = start(r, b.name); } catch (why) { console.log(`vokdb cluster: start ${b.name}: ${why}`); }
+        }
+        // The calls above wait, and other tasks count their connections meanwhile: the processes are read after them.
+        let m = r.procs.load();
+        if (born.state === RUNNING) { m.set(b.name, born); } else { m.delete(b.name); }
+        r.procs.store(m);
+        if (born.state === RUNNING) { watch(r, b.name, born); }
+        Task.respond(b.reply, born);
+    }
+}
+/** Marks `name` stopped once its process exits, however it does. */
+function watch(r: Router, name: string, p: Proc): void {
+    const child2 = p.child;
+    if (child2 !== undefined) {
+        const pid = p.pid;
+        spawn(() => {
+            let how = "";
+            try { how = exitText(child2.wait()); } catch (e) { how = e.message(); } finally { child2.dispose(); }
+            let m = r.procs.load();
+            const q = m.get(name);
+            if (q !== undefined) {
+                if (q.pid === pid) {
+                    if (q.state === RUNNING) {
+                        console.log(`vokdb cluster: the process of ${name} exited (${how})`);
+                    } else if (how !== "status 0") {
+                        console.log(`vokdb cluster: the process of ${name} stopped with ${how}`);
+                    }
+                    let s = q; s.child = undefined; s.pid = 0;
+                    if (s.state !== CHANGING) { s.state = STOPPED; }
+                    m.set(name, s); r.procs.store(m);
+                }
+            }
+            return 0;
+        });
+    }
+}
+function exitText(s: ExitStatus): string {
+    switch (s.kind) {
+        case "code": { const c = s.code; return `status ${c}`; }
+        case "signal": { const n = s.signal; return `signal ${n}`; }
+    }
+}
+/** Stops the processes that had no connection for idleMs. */
+function reaper(r: Router): void {
+    let every = r.options.idleMs / 4;
+    if (every < 10) { every = 10; } if (every > 1000) { every = 1000; }
+    while (true) {
+        sleep(every);
+        const t = now();
+        let m = r.procs.load();
+        let killed = false;
+        for (const name of m.keys()) {
+            const p = m.get(name);
+            if (p !== undefined) {
+                if (p.state === RUNNING && p.open === 0 && t - p.last >= r.options.idleMs) {
+                    let q = p;
+                    q.state = STOPPING;
+                    m.set(name, q);
+                    stop(q);
+                    killed = true;
+                }
+            }
+        }
+        if (killed) { r.procs.store(m); }
+    }
+}
+/** SIGTERM: every commit it acknowledged is already on disk. */
+function stop(p: Proc): void {
+    const c = p.child;
+    if (c !== undefined) { try { c.kill(15); } catch {} }
+}
+/** Takes `name` out of use for a change: waits for its process to exit (killing it; with
+ * `force` even while connections are open). An error when it does not exist, or when it is
+ * still in use after 5 s (PostgreSQL waits as long for sessions that are ending). */
+function seize(r: Router, name: string, force: bool): bool throws Refusal {
+    const since = now();
+    while (true) {
+        // Before the state is read: the check may wait, and nothing between the load and the store below may.
+        if (!r.root.isDirectory(name)) { throw noDatabase(name); }
+        const at = r.procs.version();
+        let m = r.procs.load();
+        let p: Proc = { state: STOPPED, child: undefined, pid: 0, port: 0, open: 0, last: 0 };
+        p = m.get(name) ?? p;
+        if (p.state === STOPPING || p.state === CHANGING) { r.procs.wait(at, -1); continue; }
+        if (p.open > 0 && !force && now() - since < 5000) {
+            r.procs.wait(at, 5000 - (now() - since));
+            continue;
+        }
+        if (p.open > 0 && !force) {
+            throw { code: "55006", message: `database "${name}" is being accessed by other users` };
+        }
+        p.state = CHANGING;
+        m.set(name, p); r.procs.store(m);
+        stop(p);
+        while (true) {
+            const seen = r.procs.version();
+            let gone = true;
+            const q = r.procs.load().get(name);
+            if (q !== undefined) { gone = q.pid === 0; }
+            if (gone) { break; }
+            r.procs.wait(seen, -1);
+        }
+        return true;
+    }
+}
+/** Lets connections to `name` go on (and find whether it still exists). */
+function unseize(r: Router, name: string): void { let m = r.procs.load(); m.delete(name); r.procs.store(m); }
+
+// ---- settings ---------------------------------------------------------------------------------
+
+/** The host settings of database NAME: none when it has no conf file. Any other read failure is an error: an empty map
+ * would start the database with the cluster's password in place of its own. */
+function settings(root: Dir, name: string): Map<string, string> throws string {
+    let m = new Map<string, string>();
+    try {
+        const d = root.readFile(`${name}.conf`);
+        for (const line of string(d).split("\n")) {
+            const at = line.byteIndexOf("=");
+            if (at > 0) { m.set(line.byteSlice(0, at), line.byteSlice(at + 1, line.byteLength)); }
+        }
+    } catch (error) {
+        if (error.code !== NOT_FOUND) { throw `${name}.conf: ${error.message()}`; }
+    }
+    return m;
+}
+function saveSettings(root: Dir, name: string, m: Map<string, string>): bool throws IoError {
+    let text = "";
+    for (const k of m.keys()) {
+        const v = m.get(k);
+        if (v !== undefined) { text = `${text}${k}=${v}\n`; }
+    }
+    if (text === "") {
+        try { root.remove(`${name}.conf`); } catch {}
+        return true;
+    }
+    // One rename: the router and the host (hostSetting) both write it, and a reader never sees half of it.
+    root.replaceFile(`${name}.conf`, utf8(text));
+    return true;
+}
+/** 512, 64K, 10G: a number of bytes. */
+export function bytesOf(v: string): Option<i64> {
+    if (v.byteLength === 0) { return undefined; }
+    let digits = v; let unit: i64 = 1;
+    const last = v.byteSlice(v.byteLength - 1, v.byteLength).toUpperCase();
+    if (last === "K") {
+        unit = 1024;
+    } else if (last === "M") {
+        unit = 1048576;
+    } else if (last === "G") {
+        unit = 1073741824;
+    } else if (last === "T") {
+        unit = 1099511627776;
+    }
+    if (unit > 1) { digits = v.byteSlice(0, v.byteLength - 1); }
+    if (digits.byteLength === 0) { return undefined; }
+    const matched = parseI64(digits).option();
+    if (matched !== undefined) {
+        const n = matched;
+        if (n < 0 || n > 9223372036854775807 / unit) { return undefined; }
+        return n * unit;
+    } else { return undefined; }
+}
+
+// ---- the cluster's own database ---------------------------------------------------------------
+
+/** A connection to postgres: relayed as any other, except the database statements, which the
+ * router answers once the process has accepted the client (its first ReadyForQuery). */
+function admin(r: Router, st: Stream, back: Stream, status: Task.Cell<string>): void {
+    let buf = b"";
+    let open = true;
+    // Statements prepared here, by name.
+    let mine = new Map<string, Vec<string>>();
+    while (open) {
+        let d = b"";
+        try { d = st.read(65536); } catch { break; }
+        if (d.length === 0) { break; }
+        buf += d;
+        let at: i64 = 0;
+        let pass = b"";
+        while (buf.length - at >= 5) {
+            const n = i64(buf.readU32BE(at + 1)) + 1;
+            // A message shorter than its own length field: not a client of the protocol.
+            if (n < 5 || n > MAX_MESSAGE_BYTES + 1) { open = false; break; }
+            if (buf.length - at < n) { break; }
+            let taken: i64 = 0;
+            const tag = buf[at];
+            let reply = b"";
+            let local = false;
+            if (status.load() !== "" && tag === 81u) {
+                try { wireUnit(buf.slice(at, at + n)); } catch {
+                    try { st.write(fatalMessage("08P01", "malformed query message")); } catch {}
+                    open = false;
+                    break;
+                }
+                const words2 = command(cstringAt(buf.slice(at, at + n), 5));
+                if (words2 !== undefined) { local = true; reply = answer(r, words2, status.load()); }
+                taken = n;
+            } else if (status.load() !== ""
+                    && (
+                        tag === 80u
+                            || tag === 66u
+                            || tag === 67u
+                            || tag === 68u
+                            || tag === 69u
+                            || tag === 72u
+                            || tag === 83u
+            )) {
+                // The extended protocol goes on in units, up to a Sync or Flush, each relayed or
+                // answered here as a whole.
+                const end = extendedUnitEnd(buf, at);
+                if (end === -2) { open = false; break; }
+                if (end < 0) { break; }
+                const u = buf.slice(at, end);
+                try { wireUnit(u); } catch {
+                    try { st.write(fatalMessage("08P01", "malformed extended-protocol unit")); } catch {}
+                    open = false;
+                    break;
+                }
+                const words3 = localWords(u, mine);
+                if (words3 !== undefined) { local = true; reply = unit(r, words3, u, status.load()); }
+                taken = end - at;
+            } else { taken = n; }
+            if (local) {
+                if (pass.length > 0) {
+                    try { back.write(pass); } catch { open = false; }
+                    pass = b"";
+                }
+                try { st.write(reply); } catch { open = false; }
+            } else { pass += buf.slice(at, at + taken); }
+            at += taken;
+        }
+        buf = buf.slice(at, buf.length);
+        if (pass.length > 0) { try { back.write(pass); } catch { open = false; } }
+    }
+}
+/** Relays the process's messages to the client, keeping the status of its last ReadyForQuery. */
+function watchReady(back: Stream, st: Stream, status: Task.Cell<string>): void {
+    let buf = b"";
+    while (true) {
+        let d = b"";
+        try { d = back.read(65536); } catch { break; }
+        if (d.length === 0) { break; }
+        try { st.write(d); } catch { break; }
+        buf += d;
+        let at: i64 = 0;
+        while (buf.length - at >= 5) {
+            const n = i64(buf.readU32BE(at + 1)) + 1;
+            if (buf.length - at < n) { break; }
+            if (buf[at] === 90u && n >= 6) { status.store(string(buf.slice(at + 5, at + 6))); }
+            at += n;
+        }
+        buf = buf.slice(at, buf.length);
+    }
+}
+/** The words of a database statement (CREATE, DROP or ALTER DATABASE, or a read of
+ * pg_database); none for any other. A quoted name keeps its case, a bare word is lowercased. */
+function command(sql: string): Option<Vec<string>> {
+    let words: Vec<string> = [];
+    const b = utf8(sql);
+    let i: i64 = 0;
+    while (i < b.length) {
+        const c = b[i];
+        if (c === 32u || c === 9u || c === 10u || c === 13u || c === 59u || c === 44u || c === 40u || c === 41u) {
+            i += 1;
+            continue;
+        }
+        if (c === 61u) { words.push("="); i += 1; continue; }
+        if (c === 34u || c === 39u) {
+            let j = i + 1; let w = b"";
+            while (j < b.length) {
+                if (b[j] === c) { if (j + 1 < b.length && b[j + 1] === c) { w.push(c); j += 2; continue; } break; }
+                w.push(b[j]); j += 1;
+            }
+            let mark = "\""; if (c === 39u) { mark = "'"; } words.push(mark + string(w)); i = j + 1; continue;
+        }
+        let j = i;
+        while (
+            j < b.length
+                && b[j] !== 32u
+                && b[j] !== 9u
+                && b[j] !== 10u
+                && b[j] !== 13u
+                && b[j] !== 59u
+                && b[j] !== 44u
+                && b[j] !== 40u
+                && b[j] !== 41u
+                && b[j] !== 61u
+                && b[j] !== 34u
+                && b[j] !== 39u
+        ) {
+            j += 1;
+        }
+        words.push(string(b.slice(i, j)).toLowerCase()); i = j;
+    }
+    if (
+        words.length >= 2
+            && (words[0] === "create" || words[0] === "drop" || words[0] === "alter")
+            && words[1] === "database"
+    ) {
+        return words;
+    }
+    if (
+        words.length >= 4
+            && words[0] === "select"
+            && words[1] === "datname"
+            && words[2] === "from"
+            && (words[3] === "pg_database" || words[3] === "pg_catalog.pg_database")
+    ) {
+        return words;
+    }
+    return undefined;
+}
+/** A word as a name: quoted keeps its text, bare is already lowercase. */
+function nameOf(w: string): string {
+    if (w.startsWith("\"") || w.startsWith("'")) { return w.byteSlice(1, w.byteLength); }
+    return w;
+}
+/** The end of the Sync or Flush that ends the extended-protocol unit starting at `at` (a Query is no part of one:
+ * Session.unitEnd splits a whole stream); -1 while it has not all
+ * come, -2 at a message shorter than its length field. */
+function extendedUnitEnd(buf: bytes, at: i64): i64 {
+    let i = at;
+    while (buf.length - i >= 5) {
+        const n = i64(buf.readU32BE(i + 1)) + 1;
+        if (n < 5) { return -2; }
+        if (buf.length - i < n) { return -1; }
+        const tag = buf[i];
+        i += n;
+        if (tag === 83u || tag === 72u) { return i; }
+    }
+    return -1;
+}
+/** The words of the database statement a unit runs, when it runs one: one it parses, or one
+ * prepared here that it binds. Keeps `mine`, the statements prepared here by name, in step:
+ * a Parse of another statement or a Close drops the name. A unit that only closes statements
+ * prepared here is answered here too (words "close"). */
+function localWords(u: bytes, mine: mut Map<string, Vec<string>>): Option<Vec<string>> {
+    let hit: Option<Vec<string>> = undefined;
+    let others = false;
+    let closed = false;
+    let i: i64 = 0;
+    while (i < u.length) {
+        const tag = u[i];
+        const n = i64(u.readU32BE(i + 1)) + 1;
+        const frame = u.slice(i, i + n);
+        const first = cstringAt(frame, 5);
+        if (tag === 80u) {
+            const w2 = command(cstringAt(frame, 5 + utf8(first).length + 1));
+            if (w2 !== undefined) { mine.set(first, w2); hit = w2; } else { mine.delete(first); others = true; }
+        } else if (tag === 66u) {
+            const w3 = mine.get(cstringAt(frame, 5 + utf8(first).length + 1));
+            if (w3 !== undefined) { hit = w3; } else { others = true; }
+        } else if (tag === 67u && n > 6 && frame[5] === 83u) {
+            const name = cstringAt(frame, 6);
+            if (mine.has(name)) { closed = true; mine.delete(name); }
+        }
+        i += n;
+    }
+    if (hit !== undefined) { return hit; }
+    if (closed && !others) { return ["close"]; }
+    return undefined;
+}
+/** Answers a unit of the extended protocol (Parse, Bind, Describe, Execute, Close, Flush, Sync)
+ * whose statement is a database statement; after an error the rest up to Sync is skipped, and
+ * a unit ending in Flush gets no ReadyForQuery. */
+function unit(r: Router, words: Vec<string>, u: bytes, status: string): bytes {
+    let out = b"";
+    let i: i64 = 0;
+    let failed = false;
+    while (i < u.length) {
+        const tag = u[i];
+        const n = i64(u.readU32BE(i + 1)) + 1;
+        if (tag === 83u) { writeMessage(out, 90u, utf8(status)); }
+        else if (!failed) {
+            if (tag === 80u) { writeMessage(out, 49u, b""); }
+            else if (tag === 66u) { writeMessage(out, 50u, b""); }
+            else if (tag === 67u) { writeMessage(out, 51u, b""); }
+            else if (tag === 68u) {
+                if (n > 5 && u[i + 5] === 83u) { let p = b""; writeU16BE(p, 0u); writeMessage(out, 116u, p); }
+                out += described(words);
+            }
+            else if (tag === 69u) {
+                try { const reply = perform(r, words); out += reply; } catch (e) { out += refusal(e); failed = true; }
+            }
+        }
+        i += n;
+    }
+    return out;
+}
+/** RowDescription of what the statement returns, or NoData. */
+function described(w: Vec<string>): bytes {
+    let out = b"";
+    if (w[0] !== "select") { writeMessage(out, 110u, b""); return out; }
+    let d = b"";
+    writeU16BE(d, 1u);
+    writeCString(d, "datname");
+    writeU32BE(d, 0u);
+    writeU16BE(d, 0u);
+    writeU32BE(d, 19u);
+    writeU16BE(d, 64u);
+    writeU32BE(d, unsigned(-1, 32));
+    writeU16BE(d, 0u);
+    writeMessage(out, 84u, d);
+    return out;
+}
+function refusal(e: Refusal): bytes {
+    let out = b""; let b = b"";
+    b.push(83u);
+    writeCString(b, "ERROR");
+    b.push(86u);
+    writeCString(b, "ERROR");
+    b.push(67u);
+    writeCString(b, e.code);
+    b.push(77u);
+    writeCString(b, e.message);
+    b.push(0u);
+    writeMessage(out, 69u, b);
+    return out;
+}
+/** Answers a Query whose statement is a database statement. */
+function answer(r: Router, words: Vec<string>, status: string): bytes {
+    let out = b"";
+    if (words[0] === "select") { out += described(words); }
+    try { const reply = perform(r, words); out += reply; } catch (e) { out += refusal(e); }
+    writeMessage(out, 90u, utf8(status));
+    return out;
+}
+function syntax(what: string): Refusal { return { code: "42601", message: `syntax error in ${what}` }; }
+function perform(r: Router, w: Vec<string>): bytes throws Refusal {
+    let out = b"";
+    if (w[0] === "select") {
+        let names: Vec<string> = [];
+        try {
+            const entries = r.root.list("");
+            for (const e of entries) { if (validName(e) && r.root.isDirectory(e)) { names.push(e); } }
+        } catch (e) {
+            throw { code: "58030", message: `list ${r.options.root}: ${e.reason()}` };
+        }
+        for (const n of names) {
+            let row = b"";
+            writeU16BE(row, 1u);
+            writeU32BE(row, unsigned(utf8(n).length, 32));
+            row += utf8(n);
+            writeMessage(out, 68u, row);
+        }
+        commandComplete(out, `SELECT ${names.length}`);
+        return out;
+    }
+    if (w.length < 3) { throw syntax(`${w[0]} DATABASE`); }
+    if (w[0] === "create") {
+        const name = nameOf(w[2]);
+        if (!validName(name)) {
+            throw { code: "42602", message: `invalid database name "${name}": use lowercase letters, digits and _` };
+        }
+        let conf = new Map<string, string>();
+        options(w, 3, conf);
+        if (r.root.isDirectory(name)) {
+            throw { code: "42P04", message: `database "${name}" already exists` };
+        }
+        try {
+            Admin.create(r.root, name);
+        } catch (e) {
+            throw { code: "58030", message: `create ${name}: ${e.reason()}` };
+        }
+        try { saveSettings(r.root, name, conf); } catch (e) {
+            throw { code: "58030", message: `write ${name}.conf: ${e.reason()}` };
+        }
+        commandComplete(out, "CREATE DATABASE");
+        return out;
+    }
+    if (w[0] === "drop") {
+        let at: i64 = 2; let ifExists = false;
+        if (w.length > 4 && w[2] === "if" && w[3] === "exists") { ifExists = true; at = 4; }
+        const name = nameOf(w[at]);
+        const force = w.length > at + 2 && w[at + 1] === "with" && w[at + 2] === "force";
+        if (name === "postgres") {
+            throw { code: "55006", message: "cannot drop the cluster's own database" };
+        }
+        if (!validName(name) || !r.root.isDirectory(name)) {
+            if (ifExists) { commandComplete(out, "DROP DATABASE"); return out; }
+            throw noDatabase(name);
+        }
+        seize(r, name, force);
+        let gone: Option<string> = undefined;
+        try { Admin.drop(r.root, name); } catch (e) { gone = `remove ${name}: ${e.reason()}`; }
+        try { r.root.remove(`${name}.conf`); } catch {}
+        unseize(r, name);
+        if (gone !== undefined) { throw { code: "58030", message: gone }; }
+        commandComplete(out, "DROP DATABASE");
+        return out;
+    }
+    // ALTER DATABASE name RENAME TO new | [WITH] CONNECTION LIMIT n | SET k {TO|=} v | RESET k
+    const name = nameOf(w[2]);
+    if (w.length < 4) { throw syntax("ALTER DATABASE"); }
+    if (!validName(name) || !r.root.isDirectory(name)) {
+        throw noDatabase(name);
+    }
+    if (w[3] === "rename") {
+        if (w.length < 6 || w[4] !== "to") { throw syntax("ALTER DATABASE RENAME"); }
+        const to = nameOf(w[5]);
+        if (name === "postgres" || to === "postgres") {
+            throw { code: "55006", message: "cannot rename the cluster's own database" };
+        }
+        if (!validName(to)) {
+            throw { code: "42602", message: `invalid database name "${to}": use lowercase letters, digits and _` };
+        }
+        if (r.root.isDirectory(to)) {
+            throw { code: "42P04", message: `database "${to}" already exists` };
+        }
+        seize(r, name, false);
+        let moved: Option<string> = undefined;
+        try { r.root.rename(name, to); } catch (e) { moved = e.reason(); }
+        // The settings move with the data, or neither moves: a renamed database must not lose its settings.
+        if (moved === undefined) {
+            let hasConf = true;
+            try { r.root.info(`${name}.conf`); } catch { hasConf = false; }
+            if (hasConf) {
+                try {
+                    r.root.rename(`${name}.conf`, `${to}.conf`);
+                } catch (e) {
+                    moved = `rename ${name}: ${e.reason()}`;
+                    // The data moves back. When it cannot, the error says where the data and the settings are.
+                    try { r.root.rename(to, name); } catch (back) {
+                        moved = `${moved}; the data stays at ${to} and its settings at ${name}.conf: ${back.reason()}`;
+                    }
+                }
+            }
+        }
+        unseize(r, name);
+        if (moved !== undefined) { throw { code: "58030", message: moved }; }
+        commandComplete(out, "ALTER DATABASE");
+        return out;
+    }
+    let conf = new Map<string, string>();
+    try { conf = settings(r.root, name); } catch (why) { throw { code: "58030", message: why } satisfies Refusal; }
+    if (w[3] === "reset") {
+        if (w.length < 5) { throw syntax("ALTER DATABASE RESET"); }
+        const k = settingKey(w[4]);
+        conf.delete(k);
+    } else if (w[3] === "set") {
+        if (w.length < 6) { throw syntax("ALTER DATABASE SET"); }
+        const k = settingKey(w[4]);
+        let v: i64 = 5;
+        if (w[5] === "to" || w[5] === "=") { v = 6; }
+        if (v >= w.length) { throw syntax("ALTER DATABASE SET"); }
+        setting(conf, k, nameOf(w[v]));
+    } else {
+        options(w, 3, conf);
+    }
+    try { saveSettings(r.root, name, conf); } catch (e) {
+        throw { code: "58030", message: `write ${name}.conf: ${e.reason()}` };
+    }
+    // An idle process restarts with the new settings at once; a busy one once it goes idle.
+    let m = r.procs.load();
+    const p = m.get(name);
+    if (p !== undefined) {
+        if (p.state === RUNNING && p.open === 0) {
+            let q = p;
+            q.state = STOPPING;
+            m.set(name, q);
+            r.procs.store(m);
+            stop(q);
+        }
+    }
+    commandComplete(out, "ALTER DATABASE");
+    return out;
+}
+/** CREATE/ALTER DATABASE options from w[from]: CONNECTION LIMIT n is kept; OWNER, ENCODING,
+ * TEMPLATE, LOCALE and the like take their value and change nothing. */
+function options(w: Vec<string>, from: i64, conf: mut Map<string, string>): bool throws Refusal {
+    let i = from;
+    if (i < w.length && w[i] === "with") { i += 1; }
+    while (i < w.length) {
+        if (w[i] === "connection" && i + 1 < w.length && w[i + 1] === "limit") {
+            i += 2; if (i < w.length && w[i] === "=") { i += 1; }
+            if (i >= w.length) { throw syntax("CONNECTION LIMIT"); }
+            setting(conf, "connection_limit", w[i]);
+            i += 1; continue;
+        }
+        const known = [
+            "owner",
+            "encoding",
+            "template",
+            "locale",
+            "lc_collate",
+            "lc_ctype",
+            "tablespace",
+            "allow_connections",
+            "is_template",
+            "strategy",
+            "icu_locale",
+            "locale_provider",
+            "collation_version",
+            "builtin_locale",
+            "icu_rules",
+            "oid"
+        ];
+        let ok = false;
+        for (const k of known) { if (w[i] === k) { ok = true; } }
+        if (!ok) { throw { code: "0A000", message: `database option "${w[i]}" is not supported` }; }
+        i += 1; if (i < w.length && w[i] === "=") { i += 1; }
+        i += 1;
+    }
+    return true;
+}
+function settingKey(w: string): string throws Refusal {
+    const k = nameOf(w);
+    if (k === "statement_timeout" || k === "connection_limit") { return k; }
+    const denied = hostSettingDenied(k);
+    if (denied !== undefined) { throw { code: "42501", message: denied.message }; }
+    const key = k.startsWith("vokdb.") ? k.byteSlice(6, k.byteLength) : "";
+    if (key === "quota" || key === "memory" || key === "archive_every" || key === "primary") { return key; }
+    throw {
+        code: "0A000",
+        message: `database setting "${k}" is not supported (statement_timeout, vokdb.quota, vokdb.memory, vokdb.archive_every, vokdb.primary)`
+    };
+}
+/** Sets KEY (one of HOST_SETTINGS: a server path, or the password of the database's process) of database NAME under
+ * the cluster root ROOT to VALUE, for the next start of its process. It is the host's way, through the folder; false
+ * when it was already so. */
+export function hostSetting(root: string, name: string, key: string, value: string): bool throws string {
+    if (!HOST_SETTINGS.includes(key) || value === "" || value.includes("\n")) {
+        throw `not a host setting: ${key}`;
+    }
+    using dir = sys.directory(root);
+    let conf = settings(dir, name);
+    if (conf.get(key) === value) { return false; }
+    conf.set(key, value);
+    return saveSettings(dir, name, conf);
+}
+/** The password of database NAME under the cluster root ROOT (its host setting), made the first time: the login that
+ * reaches that database alone. */
+export function databasePassword(root: string, name: string): string throws string {
+    using dir = sys.directory(root);
+    const kept = settings(dir, name).get("password");
+    if (kept !== undefined) { return kept; }
+    const made = hexEncode(sys.randomBytes(24).mapErr(e => `random bytes: ${e.message()}`));
+    hostSetting(root, name, "password", made);
+    return made;
+}
+/** Checks `v` for `k` and keeps it; -1 or 0 for connection_limit means none. */
+function setting(conf: mut Map<string, string>, k: string, v: string): bool throws Refusal {
+    const bad: Refusal = { code: "22023", message: `invalid value for ${k}: "${v}"` };
+    if (k === "connection_limit") {
+        const matched = parseI64(v).option();
+        if (matched !== undefined) {
+            const n = matched;
+            if (n < 0) { conf.delete(k); } else { conf.set(k, `${n}`); }
+            return true;
+        } else { throw bad; }
+    }
+    if (k === "statement_timeout") {
+        if (durationMs(v) === undefined) { throw bad; }
+        conf.set(k, v);
+        return true;
+    }
+    if (k === "primary") {
+        if (v === "") { throw bad; }
+        conf.set(k, v);
+        return true;
+    }
+    if (k === "archive_every") {
+        const matched2 = parseI64(v).option();
+        if (matched2 !== undefined) {
+            const n = matched2;
+            if (n < 1) { throw bad; }
+            conf.set(k, `${n}`);
+            return true;
+        } else { throw bad; }
+    }
+    if ((bytesOf(v) ?? 0) <= 0) { throw bad; }
+    conf.set(k, v);
+    return true;
+}
+
+// ---- encoding ---------------------------------------------------------------------------------
+/** How long a stopping cluster waits for its databases' processes to exit. */
+const STOP_WAIT_MS: i64 = 10000;
+/** Sends SIGTERM to every database's process and waits until they have exited, at most STOP_WAIT_MS. */
+function stopAll(r: Router): void {
+    let m = r.procs.load();
+    for (const name of m.keys()) {
+        const p = m.get(name);
+        if (p !== undefined && p.child !== undefined) { let q = p; q.state = STOPPING; m.set(name, q); stop(q); }
+    }
+    r.procs.store(m);
+    const since = now();
+    while (now() - since < STOP_WAIT_MS) {
+        const at = r.procs.version();
+        let live = false;
+        const n = r.procs.load();
+        for (const name of n.keys()) { const p = n.get(name); if (p !== undefined && p.pid !== 0) { live = true; } }
+        if (!live) { return; }
+        r.procs.wait(at, STOP_WAIT_MS - (now() - since));
+    }
+}

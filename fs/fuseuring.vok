@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The FUSE adapter: requests over io_uring.
+import {Stream, Dir, READ, POLLED} from "vok/system";
+import {Native, native} from "vok/native";
+import {writeU32LE, writeU64LE} from "vok/text";
+import * as Text from "vok/text";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Collections from "vok/collections";
+import * as Linux from "vok/linux";
+import * as Target from "vok/target";
+import {Packed, Fixed, Shared} from "vok/target";
+import {
+    machine_linuxAbi as linuxAbi,
+    machine_atomicLoad32 as atomicLoad32,
+    machine_atomicStore32 as atomicStore32,
+    machine_fill
+} from "vok/target";
+import {MAX_KERNEL_PAYLOAD, pollWindow, Adapter, Running, frame, closeFd, Uring, Replies} from "./fuse.vok";
+
+const ABI = linuxAbi();
+const SYS_MMAP: i64 = Linux.wireNumber(ABI, Linux.MMAP);
+const SYS_EVENTFD2: i64 = Linux.wireNumber(ABI, Linux.EVENTFD2);
+const SYS_IO_URING_SETUP: i64 = Linux.wireNumber(ABI, Linux.IO_URING_SETUP);
+const SYS_IO_URING_ENTER: i64 = Linux.wireNumber(ABI, Linux.IO_URING_ENTER);
+const SYS_IO_URING_REGISTER: i64 = Linux.wireNumber(ABI, Linux.IO_URING_REGISTER);
+const URING_DEPTH: i64 = 2;
+// struct fuse_uring_req_header: in_out (128), op_in (128), fuse_uring_ent_in_out (flags, commit_id, payload_sz, ...).
+const URING_HEADER: i64 = 288;
+// The two struct iovec of an entry (header, payload), before its header.
+const URING_IOV: i64 = 32;
+const URING_REGISTER = 1u;
+const URING_COMMIT_AND_FETCH = 2u;
+const SETUP_SQE128 = 1024u;
+const REGISTER_EVENTFD = 4u;
+const OP_URING_CMD = 46u;
+function load32(os: Native, at: u64): u64 { return os.read(at, 4).readU32LE(0); }
+function load32Acquire(at: u64): u64 { return atomicLoad32(i64(at), 2); }
+function store32(os: Native, at: u64, value: u64): void {
+    let out = b"";
+    writeU32LE(out, value & 4294967295u);
+    os.write(at, out);
+}
+function store32Release(at: u64, value: u64): void {
+    atomicStore32(i64(at), value & 4294967295u, 3);
+}
+/** The number of possible CPUs (/sys/devices/system/cpu/possible): the kernel has a queue for each. 0 when unknown. */
+function possibleCpus(): i64 {
+    let raw = b"";
+    let dir: Dir;
+    try { dir = sys.directory("/sys/devices/system/cpu"); } catch { return 0; }
+    raw = dir.readFile("possible").valueOr(raw);
+    dir.dispose();
+    if (!raw.isUtf8(0, raw.length)) { return 0; } let count: i64 = 0;
+    for (const part of string(raw).trim().split(",")) {
+        const ends = part.split("-"); if (ends.length > 2) { return 0; } let first: i64 = -1; let last: i64 = -1;
+        const matched2 = Text.parseI64(ends[0]).option();
+        if (matched2 !== undefined) { const v = matched2; first = v; last = v; } else { return 0; }
+        if (ends.length === 2) {
+            const matched3 = Text.parseI64(ends[1]).option();
+            if (matched3 !== undefined) { const v = matched3; last = v; } else { return 0; }
+        }
+        if (first < 0 || last < first) { return 0; } count += last - first + 1;
+    }
+    return count;
+}
+// struct io_uring_params that io_uring_setup fills in: the ring sizes and features, then each ring's field offsets.
+@Shared @Packed type IoUringParams = {
+    sqEntries: u32; cqEntries: u32; flags: u32; sqThreadCpu: u32; sqThreadIdle: u32; features: u32; wqFd: u32;
+    _g0: Fixed<u8, 12>;
+    sqOff: IoSqringOffsets;
+    cqOff: IoCqringOffsets;
+};
+// struct io_sqring_offsets: where the submission ring's head, tail, mask and index array are in its mapping.
+@Packed type IoSqringOffsets = {
+    head: u32; tail: u32; ringMask: u32; ringEntries: u32; flags: u32; dropped: u32; array: u32; _g0: Fixed<u8, 4>;
+    userAddress: u64;
+};
+// struct io_cqring_offsets: where the completion ring's head, tail, mask and entries are in its mapping.
+@Packed type IoCqringOffsets = {
+    head: u32; tail: u32; ringMask: u32; ringEntries: u32; overflow: u32; cqes: u32; flags: u32; _g0: Fixed<u8, 4>;
+    userAddress: u64;
+};
+/** The ring of the mount on DEVICE, with URING_DEPTH entries registered for each possible CPU. An error when the kernel
+ * or the system refuses: the mount then reads /dev/fuse alone, as on a kernel before 6.14. A refusal that comes later,
+ * as completions with an error, ends the entries (Adapter.uringLoop). */
+function startUring(device: i64): Uring throws string {
+    if (
+        SYS_MMAP < 0
+            || SYS_EVENTFD2 < 0
+            || SYS_IO_URING_SETUP < 0
+            || SYS_IO_URING_ENTER < 0
+            || SYS_IO_URING_REGISTER < 0
+    ) {
+        throw "io_uring syscalls unavailable on this ABI";
+    }
+    const queues = possibleCpus(); if (queues < 1 || queues > 4096) { throw "possible CPUs unknown"; }
+    const os = native();
+    const count = queues * URING_DEPTH; let entries: i64 = 1; while (entries < count) { entries *= 2; }
+    const paramsBlock = os.blockOf(new Array(120).fill(0u)); const params = paramsBlock.address();
+    Target.mmio<IoUringParams>(i64(params)).flags = SETUP_SQE128;
+    const fd = os.syscall(SYS_IO_URING_SETUP, [u64(entries), params]);
+    const p = Target.mmio<IoUringParams>(i64(params));
+    if (fd < 0) { throw "io_uring_setup refused"; }
+    const sqEntries = p.sqEntries; const cqEntries = p.cqEntries; const single = (p.features & 1u) !== 0u;
+    let sqSize = p.sqOff.array + sqEntries * 4u;
+    const cqSize = p.cqOff.cqes + cqEntries * 16u;
+    if (single && cqSize > sqSize) { sqSize = cqSize; }
+    // MAP_SHARED | MAP_POPULATE; the offsets of the CQ ring and of the submission entries.
+    const sqAt = os.syscall(SYS_MMAP, [0u, sqSize, 3u, 32769u, u64(fd), 0u]);
+    let cqAt = sqAt;
+    if (!single) { cqAt = os.syscall(SYS_MMAP, [0u, cqSize, 3u, 32769u, u64(fd), 134217728u]); }
+    const sqesAt = os.syscall(SYS_MMAP, [0u, sqEntries * 128u, 3u, 32769u, u64(fd), 268435456u]);
+    const held = os.ledger(0u);
+    if (sqAt >= 0) { os.enter(held, os.unmapRelease(), [u64(sqAt), sqSize]); }
+    if (!single && cqAt >= 0) { os.enter(held, os.unmapRelease(), [u64(cqAt), cqSize]); }
+    if (sqesAt >= 0) { os.enter(held, os.unmapRelease(), [u64(sqesAt), sqEntries * 128u]); }
+    if (sqAt < 0 || cqAt < 0 || sqesAt < 0) {
+        closeFd(os, fd);
+        throw "io_uring mmap refused";
+    }
+    const sq = u64(sqAt); const cq = u64(cqAt); const sqes = u64(sqesAt);
+    // EFD_CLOEXEC | EFD_NONBLOCK; the ring keeps its own reference, the stream its own copy.
+    const event = os.syscall(SYS_EVENTFD2, [0u, 526336u]);
+    if (event < 0) { closeFd(os, fd); throw "eventfd refused"; }
+    const holder = os.block(4);
+    store32(os, holder.address(), u64(event));
+    const registered = os.syscall(SYS_IO_URING_REGISTER, [u64(fd), REGISTER_EVENTFD, holder.address(), 1u]);
+    let signal: Option<Stream> = sys.importDescriptor(event, READ | POLLED).maybe();
+    closeFd(os, event);
+    if (registered < 0 || signal === undefined) { closeFd(os, fd); throw "io_uring eventfd refused"; }
+    let ring: Uring = {
+        os,
+        device,
+        fd,
+        sqes,
+        sqTail: sq + p.sqOff.tail,
+        sqMask: load32(os, sq + p.sqOff.ringMask),
+        sqArray: sq + p.sqOff.array,
+        cqHead: cq + p.cqOff.head,
+        cqTail: cq + p.cqOff.tail,
+        cqMask: load32(os, cq + p.cqOff.ringMask),
+        cqes: cq + p.cqOff.cqes,
+        slots: [],
+        queues: [],
+        inflight: Memory.create(new Collections.Map<i64, i64>()),
+        signal: signal,
+        held: held,
+        submitLock: Task.atomic(0),
+        active: Task.atomic(0),
+        closing: Task.atomic(0),
+        drained: Task.lasting<i64>(0)
+    };
+    for (const q of range(0, queues)) {
+        for (const d of range(0, URING_DEPTH)) {
+            const slot = os.allocate(URING_IOV + URING_HEADER + MAX_KERNEL_PAYLOAD); let iov = b"";
+            os.enter(held, os.freeRelease(), [slot]);
+            writeU64LE(iov, slot + u64(URING_IOV));
+            writeU64LE(iov, u64(URING_HEADER));
+            writeU64LE(iov, slot + u64(URING_IOV + URING_HEADER));
+            writeU64LE(iov, u64(MAX_KERNEL_PAYLOAD));
+            os.write(slot, iov);
+            ring.slots.push(slot); ring.queues.push(q);
+            try {
+                ring.submit(ring.slots.length - 1, URING_REGISTER, 0u);
+            } catch (message) {
+                ring.end();
+                throw message;
+            }
+        }
+    }
+    os.enter(held, os.closeRelease(), [u64(fd)]);
+    return ring;
+}
+function Uring.acquireSubmit(self: Uring): void {
+    while (!self.submitLock.compareExchange(0, 1)) { Task.pause(); }
+}
+function Uring.releaseSubmit(self: Uring): void {
+    self.submitLock.store(0);
+}
+/** Takes an active worker reference on the ring; returns false once teardown has begun. */
+export function Uring.enter(self: Uring): bool {
+    if (self.closing.load() !== 0) { return false; }
+    self.active.fetchAdd(1);
+    if (self.closing.load() !== 0) {
+        self.leave();
+        return false;
+    }
+    return true;
+}
+/** Releases an active worker reference and wakes Uring.end when the last worker leaves. */
+export function Uring.leave(self: Uring): void {
+    if (self.active.fetchAdd(-1) === 1 && self.closing.load() !== 0) {
+        self.drained.store(self.drained.load() + 1);
+    }
+}
+// struct io_uring_sqe of 128 bytes (SQE128): the URING_CMD fields and the iovecs, then the FUSE command at 48.
+@Shared @Packed type UringSqe = {
+    opcode: u8; flags: u8; ioprio: u16; fd: i32; cmdOp: u32; _g0: Fixed<u8, 4>;
+    addr: u64; len: u32; uringCmdFlags: u32; userData: u64; _g1: Fixed<u8, 8>;
+    requestFlags: u64; commitId: u64; queue: u16; _g2: Fixed<u8, 62>;
+};
+/** Queues command OP (REGISTER, COMMIT_AND_FETCH with COMMIT) for entry SLOT and submits it. */
+function Uring.submit(self: Uring, slot: i64, op: u64, commit: u64): bool throws string {
+    // Serialize SQ ring writes, sqTail release store, and io_uring_enter across concurrent workers.
+    self.acquireSubmit();
+    try {
+        if (self.closing.load() !== 0) { throw "io_uring ring is closing"; }
+        const tail = load32(self.os, self.sqTail); const index = tail & self.sqMask;
+        // The entry is zeroed first: the fields it does not name (the padding, the FUSE command's flags) are 0.
+        const at = i64(self.sqes + index * 128u);
+        machine_fill(at, 0u, 128);
+        const sqe = Target.mmio<UringSqe>(at);
+        sqe.opcode = OP_URING_CMD; sqe.fd = i64(self.device); sqe.cmdOp = op; sqe.addr = self.slots[slot];
+        sqe.len = 2u; sqe.userData = u64(slot); sqe.commitId = commit; sqe.queue = u64(self.queues[slot]);
+        store32(self.os, self.sqArray + index * 4u, index);
+        store32Release(self.sqTail, tail + 1u);
+        const submitted = self.os.syscall(SYS_IO_URING_ENTER, [u64(self.fd), 1u, 0u, 0u, 0u, 0u]);
+        if (submitted !== 1) { throw "io_uring_enter refused a FUSE command"; }
+        return true;
+    } finally {
+        self.releaseSubmit();
+    }
+}
+// struct fuse_uring_req_header of 288 bytes: the request's in header (40 bytes used), its opcode body at 128, then the
+// entry's flags, commit ID and payload size. The kernel writes it.
+@Shared @Packed type UringRequestHeader = {
+    length: u32; opcode: u32; unique: u64; _g0: Fixed<u8, 112>;
+    opIn: Fixed<u8, 128>;
+    flags: u64; commitId: u64; payloadSize: u32; _g1: Fixed<u8, 12>;
+};
+/** The request in entry SLOT as /dev/fuse gives it (its header, the header of its opcode, its payload), noted in
+ * flight. The kernel sets the length in the header: what is not payload is the opcode's header (op_in). */
+function Uring.request(self: Uring, slot: i64): bytes throws string {
+    const header = self.slots[slot] + u64(URING_IOV); const head = Target.mmio<UringRequestHeader>(i64(header));
+    const total = i64(head.length);
+    const payload = i64(head.payloadSize);
+    const own = total - 40 - payload;
+    if (payload < 0 || payload > MAX_KERNEL_PAYLOAD || own < 0 || own > 128) {
+        throw `invalid FUSE io_uring request: length ${total}, payload ${payload}, opcode ${head.opcode} (entry ${slot})`;
+    }
+    let frame = self.os.read(header, 40);
+    if (own > 0) { frame += self.os.read(header + u64(offsetOf<UringRequestHeader>("opIn")), own); }
+    if (payload > 0) { frame += self.os.read(header + u64(URING_HEADER), payload); }
+    const unique = i64(head.unique);
+    Memory.update(self.inflight, (m: mut Collections.Map<i64, i64>): bool => { m.set(unique, slot); return true; });
+    return frame;
+}
+/** The entry of request UNIQUE, which no longer holds it, or -1 when it did not come through the ring. */
+export function Uring.take(self: Uring, unique: i64): i64 {
+    return Memory.update(self.inflight, (m: mut Collections.Map<i64, i64>): i64 => {
+        const found = m.get(unique);
+        if (found === undefined) { return -1; }
+        m.delete(unique);
+        return found;
+    });
+}
+/** REPLY (a fuse_out_header and its body) into entry SLOT, committed with one system call that also takes the entry
+ * for the next request. */
+export function Uring.commit(self: Uring, slot: i64, reply: bytes): bool throws string {
+    const header = self.slots[slot] + u64(URING_IOV); const head = Target.mmio<UringRequestHeader>(i64(header));
+    const body = reply.length - 16;
+    if (body < 0 || body > MAX_KERNEL_PAYLOAD) { throw "invalid FUSE io_uring reply"; }
+    self.os.write(header, reply.slice(0, 16));
+    if (body > 0) { self.os.write(header + u64(URING_HEADER), reply.slice(16, reply.length)); }
+    head.payloadSize = u64(body);
+    return self.submit(slot, URING_COMMIT_AND_FETCH, head.commitId);
+}
+/** Closes the ring and its signal after draining active worker references so ring and slot buffers are never freed
+ * while a worker or submission is still accessing them. */
+function Uring.end(self: Uring): void {
+    self.closing.store(1);
+    while (self.active.load() > 0) {
+        const seen = self.drained.version();
+        if (self.active.load() === 0) { break; }
+        void self.drained.wait(seen, 50);
+    }
+    self.acquireSubmit();
+    self.releaseSubmit();
+    self.signal.dispose();
+    // Close the io_uring fd first so the kernel cancels all registered commands and drops slot iovec references
+    // before os.close(self.held) frees the slot buffers and unmaps the rings.
+    self.os.leave(self.held, self.os.closeRelease(), [u64(self.fd)]); closeFd(self.os, self.fd);
+    self.os.close(self.held);
+    self.drained.dispose();
+}
+// struct io_uring_cqe of 16 bytes: the user data (the entry's slot), the result, and the flags.
+@Shared @Packed type UringCqe = { userData: u64; result: i32; flags: u32; };
+/** The requests that come through RING: each is taken as one from /dev/fuse (Adapter.take). After each batch of
+ * completions the loop looks at the ring for POLL_NS before it waits on the eventfd. Each entry ends at its first
+ * error (the unmount ends them all); the loop ends when all did, or when the mount stops. */
+function Adapter.uringLoop(
+    self: mut Adapter,
+    ring: Uring,
+    replies: Replies,
+    lane: Task.Channel<bytes>,
+    fault: Task.Cell<string>,
+    stop: () => void
+): i64 {
+    let running: Vec<Running> = [];
+    let ended: i64 = 0;
+    const total = ring.slots.length;
+    try { ring.signal.timeout(200); } catch {}
+    const window = pollWindow();
+    while (ended < total && fault.load() === "" && replies.open.load() === 1) {
+        let head = load32(ring.os, ring.cqHead);
+        let tail = load32Acquire(ring.cqTail);
+        const until = Task.nanos() + window;
+        while (head === tail && Task.nanos() < until) { Task.pause(); tail = load32Acquire(ring.cqTail); }
+        if (head === tail) {
+            let signalled: Option<bytes> = undefined;
+            try { signalled = ring.signal.read(8); } catch (e) {
+                if (e.code !== -110) { fault.store(e.message()); stop(); break; }
+            }
+            if (signalled !== undefined && signalled.length === 0) { break; }
+            continue;
+        }
+        while (head !== tail) {
+            // The entry is read before the head moves on: the kernel may reuse it once the head is stored.
+            const cqe = Target.mmio<UringCqe>(i64(ring.cqes + (head & ring.cqMask) * 16u));
+            const slot = i64(cqe.userData); const result = cqe.result;
+            head = (head + 1u) & 4294967295u;
+            store32Release(ring.cqHead, head);
+            if (slot < 0 || slot >= total) { continue; } if (result < 0) { ended += 1; continue; }
+            try {
+                const request = ring.request(slot);
+                if (!self.take(request, replies, lane, running, fault, stop)) { stop(); }
+            } catch (message) {
+                fault.store(message);
+                stop();
+            }
+        }
+    }
+    for (const r of running) { Task.ended(r.worker); } return 0;
+}
+/** The ring of the mount, once the kernel took FUSE over io_uring, and its loop. */
+export function Adapter.uringServe(
+    self: mut Adapter, replies: Replies, lane: Task.Channel<bytes>, fault: Task.Cell<string>, stop: () => void
+): i64 {
+    try {
+        const ring = startUring(replies.device);
+        console.log(`storage mount: FUSE io_uring on, ${ring.slots.length} entries`);
+        // A reply that comes after the loop (a lock wait) goes to /dev/fuse, which refuses it: the ring is closed first.
+        Memory.store(replies.ring, ring);
+        const ended = self.uringLoop(ring, replies, lane, fault, stop);
+        Memory.store(replies.ring, undefined);
+        ring.end();
+        return ended;
+    } catch (message) {
+        console.log(`storage mount: FUSE io_uring off: ${message}`);
+        return 0;
+    }
+}

@@ -1,0 +1,736 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Recovery to a point in time: a base backup (Engine.backup) plus the log files archived after
+// it (Engine.archiveLogsIn) and, when the damaged database's own directory is still readable, its
+// newest log files, replayed up to a wall time. The result is a new database directory; the
+// backup and the archive are only read.
+import {I64_MAX} from "vok/math";
+import { Dir, IoError, FileInfo, FileClone, READ, WRITE, CREATE, TRUNCATE, INVALID_ARGUMENT, NOT_FOUND, OUT_OF_MEMORY
+} from "vok/system";
+import * as Memory from "vok/memory";
+import {parseI64} from "vok/text";
+import {
+    Disk, File, Entries, ResourceLease, ResourcePolicy, Resources, resourcePolicy, resourcesForPolicy, diskOf
+} from "@vok/storage/disk";
+import {ReadResources, Reader, readResources, readResourcesContext} from "@vok/storage/codec";
+import {
+    fileName, startOf, frameScanner, FrameScanner, FrameRange, CommitRange, CommitTracker, commitTracker, FRAME_HEADER
+} from "./log.vok";
+import {
+    headOf, manifestReplayCut, openWithContext, storageContext, detached, immutableBackupFile, StorageContext,
+    Inspected, RecordHead
+} from "./engine.vok";
+import {newHistory, writeHistory} from "./history.vok";
+import {DbError} from "@vok/model/error";
+
+export type RestoreTarget = | {kind: "time"; wall: i64;} | {kind: "lsn"; end: i64;} | {kind: "latest";};
+type SharedFiles = {files: i64; bytes: i64; hardLinks: i64;};
+type SharedBase = {from: Dir; to: Dir; stats: Ref<SharedFiles>;};
+export type Branched = {report: Restored; history: string; sharedFiles: i64; sharedBytes: i64; hardLinks: i64;};
+
+/** What a restore replayed: the commits after the backup, the wall time of the last one, and
+ * where the log was cut (the LSN after the last record kept). */
+export type Restored = { commits: i64; lastWall: i64; end: i64; };
+/** The caller keeps the one actor context and closes the returned Engine through it. */
+export type Recovered = {report: Restored; inspection: Inspected;};
+
+/** Directory operations own one canonical actor from admission through recovery and close.
+ * The caller owns an empty destination and a completed, immutable base backup. */
+export function restoreDirectory(
+    base: Dir, logs: Vec<Disk>, to: Dir, target: RestoreTarget, policy: ResourcePolicy
+): Restored throws string {
+    const recovered = recoverDirectory(base, logs, to, target, policy, false);
+    return recovered.report;
+}
+export function branch(
+    base: Dir, logs: Vec<Disk>, to: Dir, at: RestoreTarget, policy: ResourcePolicy
+): Branched throws string {
+    return recoverDirectory(base, logs, to, at, policy, true);
+}
+function recoverDirectory(
+    base: Dir, logs: Vec<Disk>, to: Dir, target: RestoreTarget, policy: ResourcePolicy, share: bool
+): Branched throws string {
+    const canonical = ioText((): ResourcePolicy throws IoError => {
+        return resourcePolicy(policy.memory, policy.temporary);
+    }, "recovery policy");
+    if (canonical !== policy) { throw "recovery requires canonical resource policy"; }
+    const scope = Memory.create(
+        ioText((): Resources throws IoError => { return resourcesForPolicy(policy); }, "recovery credits")
+    );
+    let storage = dbText((): StorageContext throws DbError => {
+        return storageContext(diskOf(to), scope, policy.cacheSlots, policy.pageBytes);
+    }, "recovery context");
+    const stats = Memory.create(({ files: 0, bytes: 0, hardLinks: 0 } satisfies SharedFiles));
+    let shared: SharedBase | undefined = undefined;
+    if (share) { shared = SharedBase(base, to, stats); }
+    let recovered: Option<Recovered> = undefined;
+    try {
+        recovered = restoreOpen(diskOf(base), logs, storage, target, policy.pageBytes, shared);
+    } catch (message) {
+        try { storage.close(detached()); } catch (error) {
+            throw `recovery cleanup after ${message}: ${error.message}`;
+        }
+        throw message;
+    }
+    const opened = recovered!;
+    let engine = opened.inspection.engine;
+    // The actor is retired even when its stop fails; the stop's error is the one reported.
+    let stopped = false;
+    try { stopped = engine.closeWithStorage(storage.pending); } catch (error) {
+        try { storage.close(engine); } catch (cleanupError) {
+            throw `${error.message} (cleanup failed: ${cleanupError.message})`;
+        }
+        throw error.message;
+    }
+    try { storage.close(engine); } catch (error) {
+        if (stopped) { throw `recovery actor close: ${error.message}`; }
+    }
+    if (!stopped) { throw "recovery close refused"; }
+    const history = newHistory();
+    const durable = ioText(
+        (): bool throws IoError => { return writeHistory(diskOf(to), history); }, "new recovery history"
+    );
+    if (!durable) { throw "new recovery history sync refused"; }
+    const sharedFiles = Memory.load(stats);
+    return {
+        report: opened.report,
+        history: history.id,
+        sharedFiles: sharedFiles.files,
+        sharedBytes: sharedFiles.bytes,
+        hardLinks: sharedFiles.hardLinks
+    };
+}
+function dbText<T>(work: () => T throws DbError, what: string): T throws string {
+    try { return work(); } catch (error) { throw `${what}: ${error.message}`; }
+}
+/** Runs WORK; its IoError becomes WHAT, a colon and the error's message. */
+function ioText<T>(work: () => T throws IoError, what: string): T throws string {
+    try { return work(); } catch (error) { throw `${what}: ${error.message()}`; }
+}
+
+const COPY_WINDOW: i64 = 65536;
+// One cursor/name plus Map shells; per-key credit includes geometric key/value buffers,
+// old/new hash slots and the sorted-key COW buffer, not allocator/RSS or backing Disk data.
+const RESTORE_METADATA_BASE: i64 = 4096;
+const RESTORE_METADATA_ENTRY: i64 = 1024;
+type LogSource = {disk: Disk; size: i64;};
+type BackupLabel = {lsn: i64; wall: i64;};
+
+/** Copies `base` into the empty `to`, then the log records after it from `logs` (the archive, then optionally the
+ * damaged database's directory; of two copies of one log file the longer wins), with the caller's IO windows.
+ * restoreWithContext also opens the result. Time is milliseconds since 1970. An LSN must name an exact complete
+ * commit boundary. Latest stops at a gap or torn frame. Targets before the base are refused. */
+export function restoreWithResources(
+    base: Disk, logs: Vec<Disk>, to: Disk, target: RestoreTarget, context: ReadResources
+): Restored throws string {
+    ioText((): ReadResources throws IoError => {
+        return readResourcesContext(context.context(), context.windowBytes);
+    }, "restore IO context");
+    return restoreFiles(base, logs, to, target, context, undefined, true);
+}
+/** The PITR copy/cut contract into the empty folder of STORAGE, then the open of the restored database. */
+export function restoreWithContext(
+    base: Disk, logs: Vec<Disk>, storage: mut StorageContext, target: RestoreTarget, windowBytes: i64
+): Recovered throws string {
+    return restoreOpen(base, logs, storage, target, windowBytes, undefined);
+}
+function restoreOpen(
+    base: Disk,
+    logs: Vec<Disk>,
+    storage: mut StorageContext,
+    target: RestoreTarget,
+    windowBytes: i64,
+    shared: Option<SharedBase>
+): Recovered throws string {
+    try { storage.requireUnopened(); } catch (error) { throw error.message; }
+    const scope = storage.scope;
+    const context = ioText(
+        (): ReadResources throws IoError => { return readResources(scope, windowBytes); }, "restore IO context"
+    );
+    const report = restoreFiles(base, logs, storage.cache.disk, target, context, shared, true);
+    try {
+        const inspection = openWithContext(storage, true);
+        return {report: report, inspection: inspection};
+    } catch (error) {
+        throw `the restored database does not open: ${error.message}`;
+    }
+}
+/** A standby's locked, unpublished directory can hold provenance and interrupted files.
+ * All backup validation, immutable copying and WAL installation use the restore owner. */
+export function installReplicationBase(base: Disk, to: Disk): Restored throws string {
+    let found: File | undefined = undefined;
+    try { found = to.open("MANIFEST", READ); } catch (error) {
+        if (error.code !== NOT_FOUND) { throw `inspect replication target: ${error.message()}`; }
+    }
+    if (found !== undefined) { found.dispose(); throw "replication target already has a MANIFEST"; }
+    return restoreFiles(base, [], to, { kind: "latest" }, undefined, undefined, false);
+}
+function restoreFiles(
+    base: Disk,
+    logs: Vec<Disk>,
+    to: Disk,
+    target: RestoreTarget,
+    context: Option<ReadResources>,
+    shared: Option<SharedBase>,
+    empty: bool
+): Restored throws string {
+    switch (target.kind) {
+        case "latest": { break; }
+        case "time": { const wall = target.wall; if (wall < 0) { throw "the target time must be nonnegative"; } break; }
+        case "lsn": { const end = target.end; if (end < 0) { throw "the target LSN must be nonnegative"; } break; }
+    }
+    let grant: ResourceLease | undefined = undefined;
+    const c2 = context;
+    if (c2 !== undefined) {
+        try { grant = c2.context().reserve(RESTORE_METADATA_BASE, 0); } catch (error) {
+            throw `restore metadata admission: ${error.message()}`;
+        }
+    }
+    // The helper owns best/starts: its return drops all metadata before the lease is released.
+    // A failed restore throws: the finally still gives the lease back, or the admission stays held.
+    // A refused restore into an empty folder removes what it wrote, so the restore can run there
+    // again (requireEmptyRestoreTarget refused it while a copied base file remained). The check follows the grant.
+    let found = false;
+    try {
+        if (empty) { requireEmptyRestoreTarget(to); found = true; }
+        return restoreFilesIn(base, logs, to, target, context, grant, shared, empty);
+    } catch (error) {
+        if (found) { emptyRestoreTarget(to); }
+        throw error;
+    } finally {
+        const c3 = context;
+        if (c3 !== undefined) {
+            try { c3.context().release(grant!); } catch (error) {
+                throw `release restore metadata: ${error.message()}`;
+            }
+        }
+    }
+}
+function restoreFilesIn(
+    base: Disk,
+    logs: Vec<Disk>,
+    to: Disk,
+    target: RestoreTarget,
+    context: Option<ReadResources>,
+    grant: Option<ResourceLease>,
+    shared: Option<SharedBase>,
+    empty: bool
+): Restored throws string {
+    const label = backupLabel(base, context);
+    const from = label.lsn;
+    const backupWall = label.wall;
+    let replayCut: i64 = 0;
+    try { replayCut = manifestReplayCut(base, context); } catch (error) { throw `base MANIFEST: ${error.message}`; }
+    if (replayCut !== from) { throw "BACKUP_LABEL replay coordinate differs from MANIFEST"; }
+    switch (target.kind) {
+        case "latest": { break; }
+        case "time": {
+            const wall = target.wall;
+            if (wall < backupWall) { throw `the target time is before the base backup (${backupWall})`; } break;
+        }
+        case "lsn": {
+            const end = target.end;
+            if (end < from) { throw `the target LSN is before the base backup (${from})`; } break;
+        }
+    }
+    // The newest copy of every log file: the base's, the archive's, the damaged directory's.
+    let best = new Map<i64, LogSource>();
+    discoverRestoreLogs(base, best, context, grant);
+    for (const d of logs) { discoverRestoreLogs(d, best, context, grant); }
+    let starts = best.keys();
+    starts.sort((a, b) => { return a < b; });
+    // The file holding the checkpoint's LSN starts the chain; files before it are not replayed.
+    let first: i64 = -1;
+    for (const s of starts) { if (s <= from) { first = s; } }
+    if (first < 0) { throw `no log file covers the backup's LSN ${from}`; }
+    // Preflight the actual physical cut before changing the initially empty target.
+    const firstSource = best.get(first)!;
+    if (firstSource.size > I64_MAX - first || from - first > firstSource.size) {
+        throw `no log file covers the backup's LSN ${from}`;
+    }
+    const boundaryName = fileName(first);
+    const boundaryFile = ioText((): File throws IoError => {
+        return firstSource.disk.open(boundaryName, READ);
+    }, "open checkpoint log");
+    let validBoundary = false;
+    let boundaryClosed = false;
+    let boundaryFailure: string | undefined = undefined;
+    try {
+        let scanner = ioText((): FrameScanner throws IoError => {
+            return frameScanner(boundaryFile, firstSource.size, context);
+        }, "checkpoint log");
+        try { validBoundary = scanner.isCommitBoundary(from - first); } catch (error) {
+            boundaryFailure = `checkpoint log boundary: ${error.message()}`;
+        }
+        try { scanner.dispose(); } catch (error) {
+            if (boundaryFailure === undefined) { boundaryFailure = `close checkpoint log windows: ${error.message()}`; }
+        }
+    } finally {
+        boundaryClosed = boundaryFile.dispose();
+    }
+    if (boundaryFailure !== undefined) { throw boundaryFailure; }
+    if (!boundaryClosed) { throw "close checkpoint log: i/o error"; }
+    if (!validBoundary) { throw "BACKUP_LABEL LSN is not a verified WAL commit boundary"; }
+    // An interrupted standby install can hold WAL files from an older base. They must not
+    // join the new verified chain when recovery lists the target directory.
+    if (!empty) {
+        const names = ioText((): Vec<string> throws IoError => { return to.list(""); },
+            "list incomplete replication target");
+        for (const name of names) {
+            if (startOf(name) !== undefined) {
+                ioText((): bool throws IoError => { return to.remove(name); }, `remove incomplete ${name}`);
+            }
+        }
+    }
+    copyRestoreBase(base, to, context, shared);
+    let out: Restored = { commits: 0, lastWall: 0, end: from };
+    let expected = first;
+    for (const start of starts) {
+        if (start < first) { continue; }
+        match (target) {
+            RestoreTarget.lsn(limit) => { if (out.end === limit && start !== first) { break; } }
+            RestoreTarget.time(wall) => {}
+            RestoreTarget.latest() => {}
+        }
+        if (start !== expected) {
+            // A file begins where the log before it ends (a source's size is its whole verified frames, so damage in a
+            // file shows here as a gap). A restore to an LSN fails by that LSN's own check below; one to the latest
+            // commit or to a time ended here in silence, short of the commits the later files hold.
+            if (target.kind !== "lsn") {
+                throw `the log has a gap: it ends at ${expected}, and ${fileName(start)} is the next file`;
+            }
+            break;
+        }
+        const source = best.get(start)!;
+        const file = ioText(
+            (): File throws IoError => { return source.disk.open(fileName(start), READ); }, `open ${fileName(start)}`
+        );
+        let prepared: FrameScanner | undefined = undefined;
+        try { prepared = frameScanner(file, source.size, context); } catch (error) {
+            file.dispose();
+            throw `read ${fileName(start)}: ${error.message()}`;
+        }
+        let scan = prepared!;
+        let at: i64 = 0; let completeAt: i64 = 0; let tracker = commitTracker();
+        let cut = false;
+        switch (target.kind) {
+            case "lsn": {
+                const limit = target.end;
+                if (limit === from && start === first) { at = from - first; completeAt = at; cut = true; } break;
+            }
+            case "time": { break; }
+            case "latest": { break; }
+        }
+        let failed: string | undefined = undefined; while (!cut && at < source.size) {
+            let length: Option<i64> = undefined;
+            try { length = scan.validLength(at); } catch (error) {
+                failed = `read ${fileName(start)}: ${error.message()}`;
+                break;
+            }
+            if (length !== undefined) {
+                let body = scan.payload.view(at + FRAME_HEADER, length);
+                let complete: Option<CommitRange> = undefined;
+                try { complete = tracker.accept({lsn: at, length: length}, body); } catch (error) {
+                    failed = `read commit group: ${error.message()}`;
+                }
+                try { body.dispose(); } catch (error) {
+                    if (failed === undefined) { failed = `close commit group window: ${error.message()}`; }
+                }
+                if (failed !== undefined) { break; }
+                if (complete !== undefined) {
+                    const commit = complete;
+                    if (start + commit.end() > from) {
+                        if (start + commit.start() < from) {
+                            failed = "BACKUP_LABEL LSN is inside a WAL commit";
+                            break;
+                        }
+                        let wall: i64 = 0;
+                        try { wall = restoreCommitWall(commit, scan); } catch (error) { failed = error; }
+                        if (failed !== undefined) { break; }
+                        switch (target.kind) {
+                            case "latest": { break; }
+                            case "time": {
+                                const limit = target.wall;
+                                if (wall === 0) {
+                                    failed = "commit has no wall time for time restore";
+                                } else if (wall > limit) {
+                                    cut = true;
+                                } break;
+                            }
+                            case "lsn": {
+                                const limit = target.end;
+                                if (start + commit.end() > limit) {
+                                    if (out.end !== limit && start + completeAt !== limit) {
+                                        failed = "the target LSN is inside a WAL commit";
+                                    }
+                                    cut = true;
+                                } break;
+                            }
+                        }
+                        if (failed !== undefined || cut) { break; }
+                        if (out.commits === I64_MAX) {
+                            failed = "restore commit count exhausted";
+                            break;
+                        }
+                        out.commits += 1;
+                        if (wall > 0) { out.lastWall = wall; }
+                    }
+                    // A commit after the target time is not copied: the restored log ends before it.
+                    if (!cut) { completeAt = commit.end(); }
+                }
+                at += FRAME_HEADER + length;
+                switch (target.kind) {
+                    case "lsn": { const limit = target.end; if (start + completeAt === limit) { cut = true; } break; }
+                    case "time": { break; }
+                    case "latest": { break; }
+                }
+            } else { cut = true; break; }
+        }
+        try { scan.dispose(); } catch (error) {
+            if (failed === undefined) { failed = `close log windows: ${error.message()}`; }
+        }
+        if (failed !== undefined) { file.dispose(); throw failed; }
+        // Incomplete groups and time-filtered commits expose none of their chunk frames.
+        // The same semantic dispatcher certifies the only prefix copied to the new WAL.
+        if (tracker.active !== undefined) {
+            cut = true;
+            // The log ends at this unfinished group. A next file that does not begin at this file's verified end says that
+            // frames between them are lost: the same gap as below, which the cut would pass in silence.
+            let next: i64 = -1; for (const later of starts) { if (next < 0 && later > start) { next = later; } }
+            if (target.kind !== "lsn" && next >= 0 && next !== start + source.size) {
+                file.dispose();
+                throw `the log has a gap: it ends at ${start + source.size}, and ${fileName(next)} is the next file`;
+            }
+        }
+        let closed = false;
+        try { copyRestored(file, to, fileName(start), completeAt, context); } finally { closed = file.dispose(); }
+        if (!closed) { throw `close ${fileName(start)}: i/o error`; }
+        expected = start + completeAt;
+        out.end = expected;
+        if (cut) { break; }
+        match (target) {
+            RestoreTarget.lsn(limit) => { if (out.end === limit) { break; } }
+            RestoreTarget.time(wall) => {}
+            RestoreTarget.latest() => {}
+        }
+    }
+    switch (target.kind) {
+        case "lsn": {
+            const limit = target.end;
+            if (out.end !== limit) {
+                throw `the target LSN is not an available complete commit boundary; ended at ${out.end}`;
+            } break;
+        }
+        case "time": { break; }
+        case "latest": { break; }
+    }
+    // Publish MANIFEST only after every immutable file and the verified WAL are durable.
+    publishRestoreManifest(base, to, context);
+    const durable = ioText((): bool throws IoError => { return to.sync(); }, "sync the target");
+    if (!durable) { throw "sync the target: refused"; }
+    return out;
+}
+/** Even a huge nonempty target is refused after one entry, without acquiring its listing. */
+function requireEmptyRestoreTarget(to: Disk): bool throws string {
+    const entries = ioText((): Entries throws IoError => { return to.entries(""); }, "open the target directory");
+    let present: Vec<string> = [];
+    let closed = false;
+    try {
+        present = ioText((): Vec<string> throws IoError => { return entries.read(1); }, "read the target directory");
+    } finally { closed = entries.dispose(); }
+    if (!closed) { throw "close the target directory: i/o error"; }
+    if (present.length > 0) { throw "the target directory is not empty"; } return true;
+}
+/** Removes every file of the target of a refused restore (restoreFiles), which it found empty. */
+function emptyRestoreTarget(to: Disk): void throws string {
+    const names = ioText((): Vec<string> throws IoError => { return to.list(""); }, "list the refused restore target");
+    for (const name of names) {
+        ioText((): bool throws IoError => { return to.remove(name); }, `remove ${name} of the refused restore`);
+    }
+}
+function restoreMetadataGrow(
+    context: Option<ReadResources>, grant: Option<ResourceLease>, entries: i64
+): bool throws string {
+    const c = context;
+    if (c === undefined) { return true; } else {
+        if (entries < 0 || entries > (I64_MAX - RESTORE_METADATA_BASE) / RESTORE_METADATA_ENTRY) {
+            throw "restore metadata capacity exhausted";
+        }
+        const credits = c.context();
+        const memory = RESTORE_METADATA_BASE + entries * RESTORE_METADATA_ENTRY;
+        return ioText((): bool throws IoError => { return credits.resize(grant!, memory, 0); },
+            "restore metadata admission");
+    }
+}
+function discoverRestoreLogs(
+    d: Disk, best: mut Map<i64, LogSource>, context: Option<ReadResources>, grant: Option<ResourceLease>
+): bool throws string {
+    const entries = ioText((): Entries throws IoError => { return d.entries(""); }, "open a log directory");
+    let closed = false;
+    try { discoverRestoreLogEntries(d, entries, best, context, grant); } finally { closed = entries.dispose(); }
+    if (!closed) { throw "close a log directory: i/o error"; }
+    return true;
+}
+/** The written length of a log file (FrameScanner.writtenLength). */
+function writtenSize(file: File, context: Option<ReadResources>): i64 throws IoError {
+    const size = file.size();
+    let scanner = frameScanner(file, size, context);
+    let length: i64 = 0;
+    try { length = scanner.writtenLength(); } finally { scanner.dispose(); }
+    return length;
+}
+function discoverRestoreLogEntries(
+    d: Disk,
+    entries: Entries,
+    best: mut Map<i64, LogSource>,
+    context: Option<ReadResources>,
+    grant: Option<ResourceLease>
+): bool throws string {
+    while (true) {
+        const names = ioText((): Vec<string> throws IoError => { return entries.read(1); }, "read a log directory");
+        if (names.length === 0) { return true; }
+        if (names.length !== 1) { throw "log directory cursor exceeded its entry allowance"; }
+        const name = names[0]; const start = startOf(name);
+        if (start !== undefined) {
+            if (start < 0) { continue; }
+            // A new start is admitted before its file is read.
+            let held: i64 = -1;
+            const old = best.get(start);
+            if (old === undefined) {
+                if (best.size() === I64_MAX) {
+                    throw "restore metadata capacity exhausted";
+                }
+                restoreMetadataGrow(context, grant, best.size() + 1);
+            } else { held = old.size; }
+            // The copy with the longest written log wins: preallocated zeros make the file sizes tie.
+            const file = ioText((): File throws IoError => { return d.open(name, READ); }, `open ${name}`);
+            let size: i64 = 0;
+            let closed = false;
+            try { size = writtenSize(file, context); } catch (error) {
+                // The readers that measure a log are metadata memory too: their refusal is an admission refusal.
+                const what = error.code === OUT_OF_MEMORY ? "restore metadata admission" : `size ${name}`;
+                throw `${what}: ${error.message()}`;
+            } finally { closed = file.dispose(); }
+            if (!closed) { throw `close ${name}: i/o error`; }
+            if (size < 0 || size > I64_MAX - start) {
+                throw `invalid log file range: ${name}`;
+            }
+            if (held >= size) { continue; }
+            best.set(start, {disk: d, size: size});
+        }
+    }
+}
+function copyRestoreBase(
+    base: Disk, to: Disk, context: Option<ReadResources>, shared: Option<SharedBase>
+): bool throws string {
+    const entries = ioText((): Entries throws IoError => { return base.entries(""); },
+        "open the base backup directory");
+    let closed = false;
+    try { copyRestoreBaseEntries(base, to, context, entries, shared); } finally { closed = entries.dispose(); }
+    if (!closed) { throw "close the base backup directory: i/o error"; }
+    return true;
+}
+function copyRestoreBaseEntries(
+    base: Disk, to: Disk, context: Option<ReadResources>, entries: Entries, shared: Option<SharedBase>
+): bool throws string {
+    while (true) {
+        const names = ioText((): Vec<string> throws IoError => { return entries.read(1); },
+            "read the base backup directory");
+        if (names.length === 0) { return true; }
+        if (names.length !== 1) { throw "base directory cursor exceeded its entry allowance"; }
+        const name = names[0];
+        if (
+            name === "BACKUP_LABEL"
+                || name === "MANIFEST"
+                || name === "LOCK"
+                || name === "REPLICATION_HISTORY"
+                || name === "REPLICATION_VOTE"
+        ) {
+            continue;
+        }
+        if (startOf(name) !== undefined) { continue; }
+        const clone = shared;
+        if (clone !== undefined) {
+            if (immutableBackupFile(name)) {
+                const info = ioText((): FileInfo throws IoError => { return clone.from.info(name); },
+                    "size immutable");
+                const kind = ioText(
+                    (): FileClone throws IoError => { return clone.from.cloneFile(name, clone.to, name, true); },
+                    `share immutable ${name}`
+                );
+                let stats = Memory.load(clone.stats);
+                if (
+                    info.size < 0
+                        || stats.bytes > I64_MAX - info.size
+                        || stats.files === I64_MAX
+                ) {
+                    throw "branch sharing count exhausted";
+                }
+                stats.files += 1;
+                stats.bytes += info.size;
+                if (kind.kind === "hardLink") { stats.hardLinks += 1; }
+                Memory.store(clone.stats, stats);
+                continue;
+            }
+        }
+        const file = ioText((): File throws IoError => { return base.open(name, READ); }, `open ${name}`);
+        let size: i64 = 0;
+        try { size = file.size(); } catch (error) {
+            file.dispose();
+            throw `size ${name}: ${error.message()}`;
+        }
+        let closed = false;
+        try { copyRestored(file, to, name, size, context); } finally { closed = file.dispose(); }
+        if (!closed) { throw `close ${name}: i/o error`; }
+    }
+}
+function publishRestoreManifest(base: Disk, to: Disk, context: Option<ReadResources>): bool throws string {
+    const name = "MANIFEST";
+    const file = ioText((): File throws IoError => { return base.open(name, READ); }, `open ${name}`);
+    let closed = false;
+    try {
+        const size = ioText((): i64 throws IoError => { return file.size(); }, `size ${name}`);
+        const c = context;
+        const count = ioText((): i64 throws IoError => {
+            return c === undefined ? to.replaceRange(name, file, 0, size, COPY_WINDOW)
+                : to.replaceRangeContext(name, file, c.context(), 0, size, c.windowBytes);
+        }, `copy ${name}`);
+        if (count !== size) { throw `short copy: ${name}`; }
+    } finally {
+        closed = file.dispose();
+    }
+    if (!closed) { throw `close ${name}: i/o error`; }
+    return true;
+}
+function restoreCommitWall(commit: CommitRange, scan: mut FrameScanner): i64 throws string {
+    match (commit) {
+        CommitRange.group(start, end, boundary, identity, sequence, wall, chunks, operations, payloadBytes) => {
+            return wall;
+        }
+        CommitRange.single(frame) => {
+            let count = frame.length;
+            if (count > 24) { count = 24; }
+            const prefix = scan.payload.bytesAt(frame.lsn + FRAME_HEADER, count);
+            if (scan.payload.error !== undefined) {
+                throw `read record head: ${scan.payload.error!.message()}`;
+            }
+            if (scan.payload.bad || prefix.length !== count) {
+                throw "read record head: invalid verified range";
+            }
+            const head = dbText((): RecordHead throws DbError => { return headOf(prefix); }, "read record head");
+            return head.wall;
+        }
+    }
+}
+function backupLabel(base: Disk, context: Option<ReadResources>): BackupLabel throws string {
+    const file = ioText((): File throws IoError => {
+        return base.open("BACKUP_LABEL", READ);
+    }, "read BACKUP_LABEL (not a base backup?)");
+    let size: i64 = 0;
+    try { size = file.size(); } catch (error) {
+        file.dispose();
+        throw `read BACKUP_LABEL: ${error.message()}`;
+    }
+    if (size < 0 || size > 4096) { file.dispose(); throw "BACKUP_LABEL exceeds its metadata bound"; }
+    let lease: ResourceLease | undefined = undefined;
+    const c2 = context;
+    if (c2 !== undefined) {
+        try { lease = c2.context().reserve(4 * size + 128, 0); } catch (error) {
+            file.dispose();
+            throw `BACKUP_LABEL admission: ${error.message()}`;
+        }
+    }
+    let data: bytes = b"";
+    let closed = false;
+    let failure: string | undefined = undefined;
+    try { data = file.readExact(0, size); } catch (error) {
+        failure = `read BACKUP_LABEL: ${error.message()}`;
+    } finally { closed = file.dispose(); }
+    // Decode while the read window is still charged; retaining both forms after release
+    // would make the admission ledger understate this metadata read's live buffers.
+    let label: BackupLabel = {lsn: 0, wall: 0};
+    if (failure === undefined && !data.isUtf8(0, data.length)) {
+        failure = "BACKUP_LABEL is not valid UTF-8";
+    } else if (failure === undefined) {
+        try { label = parseBackupLabel(string(data)); } catch (error) { failure = error; }
+    }
+    data = b"";
+    let released: string | undefined = undefined;
+    const c3 = context;
+    if (c3 !== undefined) {
+        try { c3.context().release(lease!); } catch (error) {
+            released = `release BACKUP_LABEL window: ${error.message()}`;
+        }
+    }
+    if (failure !== undefined) { throw failure; }
+    if (released !== undefined) { throw released; }
+    if (!closed) { throw "close BACKUP_LABEL: i/o error"; }
+    return label;
+}
+/** Destination is an uncommitted, initially empty restore directory. A failed copy remains
+ * an explicit failed restore; no partial file is reported as a successful recovery. */
+function copyRestored(
+    file: File, to: Disk, name: string, size: i64, context: Option<ReadResources>
+): i64 throws string {
+    if (size < 0) { throw `negative file size: ${name}`; }
+    const target = ioText((): File throws IoError => {
+        return to.open(name, WRITE | CREATE | TRUNCATE);
+    }, `write ${name}`);
+    let copied: i64 = 0;
+    const c = context;
+    try {
+        copied = c === undefined ? file.copyRangeTo(target, 0, 0, size, COPY_WINDOW)
+            : file.copyRangeContext(target, c.context(), 0, 0, size, c.windowBytes);
+    } catch (error) {
+        target.dispose();
+        throw `copy ${name}: ${error.message()}`;
+    }
+    let durable = false;
+    let closed = false;
+    try { durable = ioText((): bool throws IoError => { return target.sync(); }, `sync ${name}`); } finally {
+        closed = target.dispose();
+    }
+    if (!durable) { throw `sync ${name}: refused`; }
+    if (!closed) { throw `close ${name}: i/o error`; }
+    return copied;
+}
+/** The completion label determines the replay boundary. A malformed coordinate must
+ * never silently become zero and cause a different history to be restored. */
+function parseBackupLabel(label: string): BackupLabel throws string {
+    let lsn: i64 | undefined = undefined;
+    let wall: i64 | undefined = undefined;
+    const data = utf8(label);
+    let at: i64 = 0;
+    while (at < data.length) {
+        let end = data.indexOf(b"\n", at);
+        if (end < 0) { end = data.length; }
+        const line = label.byteSlice(at, end);
+        at = end + 1;
+        let key = "";
+        if (line.startsWith("lsn=")) {
+            key = "lsn";
+        } else if (line.startsWith("wall=")) {
+            key = "wall";
+        } else {
+            continue;
+        }
+        let value: i64 = 0;
+        const matched = parseI64(line.byteSlice(key.byteLength + 1, line.byteLength));
+        switch (matched.kind) {
+            case "ok": { const n = matched.value; value = n; break; }
+            case "invalid": { throw `invalid BACKUP_LABEL ${key}`; }
+            case "overflow": { throw `overflowing BACKUP_LABEL ${key}`; }
+        }
+        if (value < 0) { throw `negative BACKUP_LABEL ${key}`; }
+        if (key === "lsn") {
+            if (lsn !== undefined) { throw "duplicate BACKUP_LABEL lsn"; }
+            lsn = value;
+        } else {
+            if (wall !== undefined) { throw "duplicate BACKUP_LABEL wall"; }
+            wall = value;
+        }
+    }
+    if (lsn === undefined || wall === undefined) { throw "missing BACKUP_LABEL replay coordinate"; }
+    return {lsn: lsn, wall: wall};
+}

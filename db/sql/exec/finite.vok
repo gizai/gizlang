@@ -1,0 +1,3123 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Finite inputs: operators that pull bounded batches under a budget and spill to disk (sort,
+// group, distinct, rank, join, set, as-of, window, recursion) for the stored graph.
+import {I64_MAX} from "vok/math";
+import * as Task from "vok/task";
+import {GrantHold} from "../../core/engine.vok";
+import {} from "../../core/codec.vok";
+import {decNeg, decNegative, decScale, decShift, decCoef, narrow, precisionOf} from "@vok/model/decimal";
+import {
+    Value,
+    Type,
+    compareValues,
+    writeValue,
+    valueWireSize,
+    encodeTupleBounded,
+    rowDecodeCredit,
+    orderValue,
+    intervalSpan,
+    writeType
+} from "@vok/model/value";
+import {reader, orderI64} from "@vok/storage/codec";
+import {readVarint, writeVarint} from "vok/text";
+import {Column, emptyColumn, orderParallel} from "@vok/model/core/column";
+import {columnBytes, columnOfBytes} from "../../core/segment.vok";
+import {
+    Acc,
+    step,
+    mergeAcc,
+    aggregate,
+    stepWindowSum,
+    finishWindowSum,
+    aggregateKernelSupported,
+    aggregateKernelMatrixBytes,
+    aggregateKernelSize,
+    aggregateKernelOverlapBytes,
+    metricDecodeScratchBytes,
+    aggregateFinalizationChoice
+} from "../functions/aggregate.vok";
+import {Cx} from "@vok/model/sql/types/scalar";
+import {DbError, dbError, ioError} from "@vok/model/error";
+import {span} from "../../core/table.vok";
+import {
+    asInt,
+    asText,
+    castTo,
+    numberOf,
+    isInterval,
+    intervalParts,
+    parseInterval,
+    interval,
+    zeroStep
+} from "@vok/model/sql/types/types";
+import {
+    X,
+    Ctx,
+    Reg,
+    evalBatch,
+    evalRow,
+    regAt,
+    valuesColumn,
+    gatherBatch,
+    CONST,
+    PARAM,
+    COL,
+    CAST,
+    colX,
+    node,
+    LT,
+    GT,
+    GE,
+    overdue,
+    Deadline,
+    PreparedRowContext,
+    StatementContext,
+    preparedRowContext,
+    expressionContext
+} from "./vm.vok";
+import {Batch, cell, FinitePoll, batchRange} from "@vok/model/sql/batch";
+import {
+    Rel,
+    FrameBound,
+    SCAN,
+    LOOKUP,
+    RANGE,
+    VALUES,
+    SERIES,
+    FILTER,
+    PROJECT,
+    SORT,
+    LIMIT,
+    SETOP,
+    WINDOW,
+    LEFT,
+    UNION_ALL,
+    UNION,
+    ASOF,
+    FILES,
+    types,
+    rel,
+    out,
+    physicalPlanBytes,
+    physicalPlanSize,
+    PLAN_BYTE_LIMIT,
+    PLAN_NODE_LIMIT,
+    filter
+} from "./plan.vok";
+import {IoError, osError} from "vok/system";
+import {
+    ResourceContext,
+    ResourceLease,
+    TempPages,
+    tempPagesContext,
+    IoReceipts
+} from "@vok/storage/disk";
+import {
+    Env,
+    ExecutionBudget,
+    MORSEL,
+    WireCredit,
+    aggregateFailure,
+    batchOf,
+    batchOfValues,
+    chargedBatch,
+    chargedValue,
+    codecError,
+    executionLimit,
+    orderCompare,
+    storedTypes,
+    validBudget,
+    wireCharge
+} from "./execenv.vok";
+import {asofTimeOrder, oneBatch} from "./hashjoin.vok";
+import {Finite, LazyFiniteSource, storedColumn} from "./maintain.vok";
+import {Pipe, alsoRead, emptyNeed, emptySource, runStep} from "./pipeline.vok";
+import {checkedNode, finiteSourceSchema} from "./scan.vok";
+
+type LazyFinitePipeline = {pipe: Pipe; source: LazyFiniteSource;};
+/** Actor fs/pins/issuers stay outside this pure prepared-batch pipeline. */
+type QuerySlice = {skip: i64; left: i64;};
+type FiniteSliceStage = {at: i64; slice: QuerySlice;};
+export type FiniteInput = {
+    cursor: Vec<Finite>;
+    source: Rel;
+    computed: bool;
+    rows: i64;
+    slices: Vec<FiniteSliceStage>;
+    capturedBytes: i64;
+    assigned: ExecutionBudget;
+    started: bool;
+    done: bool;
+    closed: bool;
+    poisoned: bool;
+};
+function finiteInputExpression(x: X, ctx: Ctx, width: i64): bool throws DbError {
+    expressionContext(x, ctx);
+    if (x.op === PARAM) { evalRow(x, [], ctx); }
+    if (x.op === COL && (x.a < 0 || x.a >= width)) { throw codecError("finite expression column"); }
+    for (const child of x.kids) { finiteInputExpression(child, ctx, width); }
+    return true;
+}
+type FiniteInputLayout = {sources: i64; slices: i64; steps: i64;};
+function finiteInputBoundary(r: Rel, above: bool): bool {
+    return above && r.op !== FILTER && r.op !== PROJECT && r.op !== LIMIT;
+}
+function finiteInputStage(
+    layout: mut FiniteInputLayout, slices: mut Vec<FiniteSliceStage>, slice: QuerySlice, stageLimit: i64
+): bool throws DbError {
+    if (layout.slices >= stageLimit) { throw executionLimit("finite LIMIT stages"); }
+    layout.slices += 1;
+    slices.push({at: layout.steps, slice: slice});
+    return true;
+}
+function finiteInputPlan(
+    r: Rel,
+    source: mut Vec<Rel>,
+    ctx: Ctx,
+    slices: mut Vec<FiniteSliceStage>,
+    layout: mut FiniteInputLayout,
+    stageLimit: i64,
+    above: bool
+): Rel throws DbError {
+    checkedNode(r);
+    // Conn executes this actual child; only its already-delivered output crosses the boundary.
+    if (finiteInputBoundary(r, above)) {
+        layout.sources += 1;
+        source.push(r);
+        return rel(VALUES, [], r.out);
+    }
+    if (r.op === SCAN || r.op === LOOKUP || r.op === RANGE || r.op === FILES) {
+        for (const column of r.cols) {
+            if (column < 0) {
+                throw dbError({ kind: "unsupported" }, "actor finite source requires explicit stored columns");
+            }
+        }
+        for (const xs of [r.keys, r.exprs, r.offset, r.limit]) {
+            for (const x of xs) { finiteInputExpression(x, ctx, 0); }
+        }
+        for (const x of r.pred) { finiteInputExpression(x, ctx, r.out.length); }
+        let slice: QuerySlice = {skip: 0, left: -1};
+        if (r.op === RANGE || r.op === LOOKUP) { slice = querySlice(r, ctx, false); }
+        layout.sources += 1;
+        source.push(r);
+        let leaf = rel(VALUES, [], r.out);
+        if (r.pred.length > 0) { layout.steps += 1; leaf = filter(leaf, r.pred); }
+        // The physical range walk (or an ordered key walk) supplies candidates; its LIMIT counts predicate survivors here.
+        if ((r.op === RANGE || r.op === LOOKUP) && (r.offset.length > 0 || r.limit.length > 0)) {
+            finiteInputStage(layout, slices, slice, stageLimit);
+        }
+        return leaf;
+    }
+    if (r.op === VALUES || r.op === SERIES) {
+        for (const xs of r.rows) { for (const x of xs) { finiteInputExpression(x, ctx, 0); } }
+        for (const x of r.exprs) { finiteInputExpression(x, ctx, 0); }
+        return r;
+    }
+    if (r.op === LIMIT) {
+        for (const xs of [r.offset, r.limit]) { for (const x of xs) { finiteInputExpression(x, ctx, 0); } }
+        const slice = querySlice(r, ctx, false);
+        const child = finiteInputPlan(r.kids[0], source, ctx, slices, layout, stageLimit, above);
+        finiteInputStage(layout, slices, slice, stageLimit);
+        return child;
+    }
+    if (r.op !== FILTER && r.op !== PROJECT) {
+        throw dbError(
+            { kind: "unsupported" }, "actor finite input requires one scan/lookup/range/values/series pipeline"
+        );
+    }
+    for (const xs of [r.exprs, r.pred]) {
+        for (const x of xs) { finiteInputExpression(x, ctx, r.kids[0].out.length); }
+    }
+    const child = finiteInputPlan(r.kids[0], source, ctx, slices, layout, stageLimit, above);
+    layout.steps += 1;
+    let plan = r;
+    plan.kids = [child];
+    return plan;
+}
+/** Compile the existing pure pipeline without reading resident Table vectors. The actor
+ * acquires the source through the same Table/MVCC owner and retains its leases and pin. */
+export function finiteInput(env: Env, r: Rel, budget: ExecutionBudget): FiniteInput throws DbError {
+    return allocateFiniteInput(env, r, budget, false, []);
+}
+/** Compile unary steps above an actual arbitrary child; Conn owns that child's execution,
+ * statement effects and completion. No fabricated SCAN or independent evaluator is involved. */
+export function finiteInputAbove(env: Env, r: Rel, budget: ExecutionBudget, need: Vec<bool>): FiniteInput throws DbError {
+    return allocateFiniteInput(env, r, budget, true, need);
+}
+function finiteContextValue(credit: mut WireCredit, value: Value): bool throws DbError {
+    const amount = chargedValue(value);
+    if (amount > credit.limit / 8) { throw executionLimit("finite captured context value"); }
+    return wireCharge(credit, 8 * amount);
+}
+type FiniteSetCredit = {credit: WireCredit; error: Option<DbError>;};
+function finiteContextKey(state: mut FiniteSetCredit, key: bytes, value: bool): void {
+    if (state.error !== undefined) { return; }
+    if (key.length > state.credit.limit / 8) { state.error = executionLimit("finite prepared subquery key"); return; }
+    try { wireCharge(state.credit, 512); } catch (error) { state.error = error; return; }
+    try { wireCharge(state.credit, 8 * key.length); } catch (error) { state.error = error; }
+}
+/** Canonical retained prepared-context credit before evaluation/capture. This runs
+ * no SQL and encodes no values; finite allocation uses the same retained geometry. */
+export function capturedContextBytes(ctx: Ctx, limit: i64): i64 throws DbError {
+    let credit: WireCredit = {used: 192, limit: limit};
+    if (limit < 192 || ctx.fns.length > limit / 512) { throw executionLimit("finite function bindings"); }
+    wireCharge(credit, 512 * ctx.fns.length);
+    for (const value of ctx.params) { finiteContextValue(credit, value); }
+    if (ctx.outer.length > limit / 512 || ctx.subs.length > limit / 128) {
+        throw executionLimit("finite prepared dependencies");
+    }
+    wireCharge(credit, 128 * ctx.subs.length);
+    for (const value of ctx.outer) { finiteContextValue(credit, value); }
+    for (const sub of ctx.subs) {
+        finiteContextValue(credit, sub.value);
+        for (const value of sub.values) { finiteContextValue(credit, value); }
+        if (sub.set.size() > limit / 512) { throw executionLimit("finite prepared subquery set"); }
+        let state: FiniteSetCredit = {credit: credit, error: undefined};
+        sub.set.visitRetained(state, finiteContextKey);
+        if (state.error !== undefined) { throw state.error!; }
+        credit = state.credit;
+    }
+    return credit.used;
+}
+/** The bytes a finite input retains: its prepared context and 64 a LIMIT stage. Its plan is not charged: its nodes share
+ * the prepared plan's, which the plan cache holds and which was bounded when it was planned (Planned.bytes). Measuring it
+ * again encoded it, for each input of each read. */
+function capturedBytesOf(ctx: Ctx, budget: ExecutionBudget, slices: i64): i64 throws DbError {
+    let credit: WireCredit = {used: capturedContextBytes(ctx, budget.stateBytes), limit: budget.stateBytes};
+    wireCharge(credit, 64 * slices);
+    if (credit.used >= budget.stateBytes) { throw executionLimit("finite captured context"); }
+    return credit.used;
+}
+/** `need` marks the columns of `r` its consumer reads ([] = all): the steps compute those alone, as their source reads
+ * only what they read (unaryNeed). */
+function allocateFiniteInput(
+    env: Env, r: Rel, budget: ExecutionBudget, above: bool, need: Vec<bool>
+): FiniteInput throws DbError {
+    if (!validBudget(budget)) { throw dbError({ kind: "invalid" }, "execution budgets must be positive"); }
+    if ((env.engine.open.get(env.tx.id) ?? -1) !== env.tx.snapshot) {
+        throw dbError({ kind: "invalid" }, "actor finite input requires its live snapshot pin");
+    }
+    let sources: Vec<Rel>= [];
+    let slices: Vec<FiniteSliceStage>= [];
+    let layout: FiniteInputLayout = {sources: 0, slices: 0, steps: 0};
+    const plan = finiteInputPlan(r, sources, env.ctx, slices, layout, budget.stateBytes / 128, above);
+    if (sources.length > 1) { throw codecError("actor finite input source count"); }
+    const capturedBytes = capturedBytesOf(env.ctx, budget, slices.length);
+    let source = rel(VALUES, [], []);
+    if (sources.length === 1) {
+        source = sources[0];
+        if (!above && source.op !== FILES) {
+            const schema = env.engine.schemaIn(env.tx, source.table);
+            if (schema === undefined) {
+                throw dbError({ kind: "missing" }, "actor finite source table is absent");
+            }
+            finiteSourceSchema(schema, source);
+        }
+    }
+    let bounded = budget; bounded.stateBytes -= capturedBytes;
+    const pipeline = lazyFinitePipeline(env, plan, need);
+    if (pipeline === undefined) { throw codecError("actor finite compiled pipeline"); }
+    let lazy: Vec<LazyFiniteSource>= [];
+    if (sources.length === 0) { lazy = [pipeline.source]; }
+    const cursor: Finite = {
+        pipe: pipeline.pipe, ctx: env.ctx, at: 0, offset: 0, pending: undefined, budget: bounded, lazy: lazy
+    };
+    return {
+        cursor: [cursor],
+        source: source,
+        computed: above,
+        rows: 0,
+        slices: slices,
+        capturedBytes: capturedBytes,
+        assigned: budget,
+        started: false,
+        done: sources.length === 0,
+        closed: false,
+        poisoned: false
+    };
+}
+/** The compiled plan/context stay charged when a graph partitions its execution allowance.
+ * Rebinding only shrinks an untouched cursor; it never evaluates LIMIT or source expressions. */
+export function attachFiniteInputBudget(self: mut FiniteInput, budget: ExecutionBudget): bool throws DbError {
+    if (self.closed || self.poisoned || self.started || self.rows !== 0 || self.cursor.length !== 1) {
+        throw dbError({ kind: "invalid" }, "finite input budget requires an untouched compiled cursor");
+    }
+    const previous = self.assigned; const cursor = self.cursor[0];
+    if (
+        !validBudget(budget)
+            || budget.stateBytes > previous.stateBytes
+            || budget.stateBytes <= self.capturedBytes
+            || budget.stateRows !== previous.stateRows
+            || budget.outputRows !== previous.outputRows
+            || budget.outputBytes !== previous.outputBytes
+            || budget.workRows !== previous.workRows
+    ) {
+        throw executionLimit("finite input assigned budget");
+    }
+    if (
+        cursor.at !== 0
+            || cursor.offset !== 0
+            || cursor.pending !== undefined
+            || cursor.budget.stateBytes !== previous.stateBytes - self.capturedBytes
+    ) {
+        throw codecError("finite input compiled budget or position changed");
+    }
+    let bounded = budget;
+    bounded.stateBytes -= self.capturedBytes;
+    let next = cursor;
+    next.budget = bounded;
+    self.cursor[0] = next;
+    self.assigned = budget;
+    return true;
+}
+/** The rows the first LIMIT of SELF drops of its source's rows (an OFFSET over its source and its projections, which keep
+ * every row), which the source may pass unread (Engine.skipTxBlocks), and their count once it did. */
+export function finiteSourceSkip(self: FiniteInput): i64 {
+    if (self.slices.length === 0 || self.cursor.length !== 1) { return 0; }
+    const steps = self.cursor[0].pipe.steps;
+    for (const at of range(0, self.slices[0].at)) {
+        if (at >= steps.length || steps[at].kind !== "project") { return 0; }
+    }
+    return self.slices[0].slice.skip;
+}
+export function skippedFiniteSource(self: mut FiniteInput, rows: i64): void { self.slices[0].slice.skip -= rows; }
+/** Whether SELF holds no rows and drops none: only projections, no pending batch and no LIMIT. Then a row its source passes
+ * unread is a row it would have given. */
+export function finiteInputHolds(self: FiniteInput): bool {
+    return self.cursor.length === 1
+        && self.cursor[0].pipe.steps.every(s => s.kind === "project")
+        && self.cursor[0].pending === undefined
+        && self.slices.length === 0
+        && !self.done;
+}
+/** The fewest rows a LIMIT of SELF still takes, its OFFSET's included, or -1 when none limits it: a poll of its source
+ * reads no more (an ordered key walk's point reads). */
+export function finiteInputLeft(self: FiniteInput): i64 {
+    let left: i64 = -1;
+    for (const stage of self.slices) {
+        const s = stage.slice;
+        if (s.left >= 0 && (left < 0 || s.left + s.skip < left)) { left = s.left + s.skip; }
+    }
+    return left;
+}
+export function finiteInputExhausted(self: FiniteInput): bool {
+    for (const stage of self.slices) { if (stage.slice.left === 0) { return true; } }
+    return false;
+}
+/** A LIMIT stays at its logical step boundary; moving it past FILTER changes row membership. */
+export function transformFiniteInput(self: mut FiniteInput, cursor: Finite, input: Batch): Batch throws DbError {
+    let batch = input; let stageAt: i64 = 0; for (const at of range(0, cursor.pipe.steps.length + 1)) {
+        while (stageAt < self.slices.length && self.slices[stageAt].at === at) {
+            let stage = self.slices[stageAt];
+            batch = takeQuerySlice(batch, stage.slice);
+            self.slices[stageAt] = stage;
+            stageAt += 1;
+        }
+        if (at < cursor.pipe.steps.length && batch.n > 0) {
+            batch = runStep(cursor.pipe, cursor.pipe.steps[at], batch, cursor.ctx);
+            if (chargedBatch(batch) > cursor.budget.stateBytes) {
+                throw executionLimit("finite expression intermediate batch");
+            }
+        }
+    } if (stageAt !== self.slices.length) {
+        throw codecError("finite LIMIT step layout");
+    } return batch;
+}
+/** The largest batch pushFiniteInput admits: rows and charged bytes (0 when the input is closed). */
+export function finiteInputRows(self: FiniteInput): i64 {
+    if (self.cursor.length !== 1) { return 0; }
+    const b = self.cursor[0].budget;
+    let rows = b.stateRows;
+    for (const cap of [b.workRows, b.outputRows]) { if (rows > cap) { rows = cap; } }
+    return rows;
+}
+/** The bytes of input a node asks of its child: half its state. It holds the input batch and the batch its steps make of
+ * it (pushFiniteInput refuses a transformed batch past the state), and a projection may make it larger: asked for the whole
+ * state, a join's full batch under a concat() projection refused the statement. */
+export function finiteInputBytes(self: FiniteInput): i64 {
+    if (self.cursor.length !== 1) { return 0; }
+    return self.cursor[0].budget.stateBytes / 2;
+}
+/** One admitted prepared batch is transformed by runStep; it cannot replace pending output. */
+export function pushFiniteInput(self: mut FiniteInput, input: Batch): bool throws DbError {
+    if (self.closed || self.poisoned || self.done || finiteInputExhausted(self) || self.cursor.length !== 1) {
+        throw dbError({ kind: "invalid" }, "closed, finished or failed actor finite input");
+    }
+    let cursor = self.cursor[0];
+    overdue(cursor.ctx.deadline);
+    if (cursor.pending !== undefined) {
+        throw dbError({ kind: "invalid" }, "actor finite output must be drained before new input");
+    }
+    if (
+        input.n <= 0
+            || input.cols.length !== self.source.out.length
+            || input.types.length !== self.source.out.length
+            || input.n > cursor.budget.stateRows
+            || input.n > cursor.budget.workRows
+            || input.n > cursor.budget.outputRows
+            || chargedBatch(input) > cursor.budget.stateBytes
+            || input.n > I64_MAX - self.rows
+    ) {
+        throw executionLimit(
+            `actor finite prepared batch: ${input.n} rows/${finiteInputRows(self)}, ${chargedBatch(input)} bytes/${cursor.budget.stateBytes}, ${input.cols.length} columns/${self.source.out.length}`
+        );
+    }
+    // Computed children retain their actual physical types; source hints never cast a SQL value.
+    const actual = storedTypes(input.cols, input.types);
+    for (const at of range(0, input.types.length)) {
+        const count = input.cols[at].count();
+        // A column of mixed values (a NUMERIC's decimals and its NaN, a float) has no type of its own to check.
+        const mixed = input.cols[at].kind === "mixed";
+        if (
+            (!self.computed && !mixed && !input.types[at].fits(self.source.out[at].ty))
+                || !input.types[at].fits(actual[at])
+                || (count !== 0 && count !== input.n)
+        ) {
+            throw
+            codecError(
+                `actor finite prepared types or shape changed: column ${at} ${input.types[at].name()}, stored ${actual[at].name()}, planned ${self.source.out[at].ty.name()}, ${count} of ${input.n} rows`
+            )
+            ;
+        }
+    }
+    self.started = true;
+    self.poisoned = true;
+    const batch = transformFiniteInput(self, cursor, input);
+    const bytes = chargedBatch(batch);
+    if (bytes > cursor.budget.stateBytes || bytes > cursor.budget.outputBytes || batch.n > cursor.budget.outputRows) {
+        throw executionLimit("actor finite transformed batch");
+    }
+    self.rows += input.n;
+    if (batch.n > 0) { cursor.pending = batch; }
+    self.cursor[0] = cursor;
+    self.poisoned = false;
+    return true;
+}
+/** The actor calls EOF only after its canonical scoped scan actually returns None. */
+export function finishFiniteInput(self: mut FiniteInput): bool throws DbError {
+    if (self.closed || self.poisoned || self.done) {
+        throw dbError({ kind: "invalid" }, "actor finite input is already finished or failed");
+    }
+    self.started = true;
+    self.done = true;
+    return true;
+}
+export function closeFiniteInput(self: mut FiniteInput): bool throws DbError {
+    if (self.closed) { throw dbError({ kind: "invalid" }, "actor finite input is already closed"); }
+    self.cursor = [];
+    self.slices = [];
+    self.source = rel(VALUES, [], []);
+    self.closed = true;
+    return true;
+}
+/** UNION ALL appends declared branches in order. It neither sorts nor retains prior branches;
+ * the actor executes each child and keeps its source grant until the pending batch is drained. */
+export type UnionAllInput = {
+    width: i64;
+    branches: i64;
+    branch: i64;
+    rows: i64;
+    deadline: Deadline;
+    budget: ExecutionBudget;
+    lease: ResourceLease;
+    pending: Option<Batch>;
+    closed: bool;
+};
+export function beginUnionAllInputContext(
+    ctx: Ctx, r: Rel, credits: ResourceContext, budget: ExecutionBudget
+): UnionAllInput throws DbError {
+    checkedNode(r);
+    if (r.op !== SETOP || r.kind !== UNION_ALL) {
+        throw dbError({ kind: "unsupported" }, "prepared append requires UNION ALL");
+    }
+    if (!validBudget(budget) || budget.stateBytes < 256 || r.out.length > (budget.stateBytes - 256) / 256) {
+        throw executionLimit("UNION ALL output layout");
+    }
+    overdue(ctx.deadline); const lease = credits.reserve(budget.stateBytes, 0).mapErr(ioError);
+    return {
+        width: r.out.length,
+        branches: r.kids.length,
+        branch: 0,
+        rows: 0,
+        deadline: ctx.deadline,
+        budget: budget,
+        lease: lease,
+        pending: undefined,
+        closed: false
+    };
+}
+function unionAllLive(self: UnionAllInput, credits: ResourceContext): bool throws DbError {
+    if (self.closed) { throw dbError({ kind: "invalid" }, "closed UNION ALL input"); }
+    credits.resize(self.lease, self.budget.stateBytes, 0).mapErr(ioError);
+    overdue(self.deadline);
+    return true;
+}
+export function pushUnionAllInputContext(
+    self: mut UnionAllInput, credits: ResourceContext, branch: i64, input: Batch
+): bool throws DbError {
+    unionAllLive(self, credits);
+    if (branch !== self.branch || branch >= self.branches || self.pending !== undefined) {
+        throw dbError({ kind: "invalid" }, "UNION ALL requires its current branch and drained delivery");
+    }
+    if (
+        input.n <= 0
+            || input.cols.length !== self.width
+            || input.types.length !== self.width
+            || (input.ids.length !== 0 && input.ids.length !== input.n)
+    ) {
+        throw codecError("UNION ALL prepared batch shape");
+    }
+    if (
+        input.n > self.budget.stateRows
+            || input.n > self.budget.outputRows
+            || input.n > self.budget.workRows
+            || input.n > I64_MAX - self.rows
+    ) {
+        throw executionLimit("UNION ALL prepared rows");
+    }
+    const cost = chargedBatch(input);
+    if (cost > self.budget.stateBytes - 256 || cost > self.budget.outputBytes) {
+        throw executionLimit("UNION ALL prepared batch bytes");
+    }
+    const actual = storedTypes(input.cols, input.types);
+    for (const at of range(0, self.width)) {
+        const count = input.cols[at].count();
+        if ((count !== 0 && count !== input.n) || !input.types[at].same(actual[at])) {
+            throw codecError("UNION ALL prepared column layout");
+        }
+    }
+    // Preserve native/mixed cells and branch-local physical types; SQL coercion is the bound child plan's job.
+    self.pending = input; self.rows += input.n; return true;
+}
+export function finishUnionAllBranchContext(
+    self: mut UnionAllInput, credits: ResourceContext, branch: i64
+): bool throws DbError {
+    unionAllLive(self, credits);
+    if (branch !== self.branch || branch >= self.branches || self.pending !== undefined) {
+        throw dbError({ kind: "invalid" }, "UNION ALL branch EOF requires its current drained delivery");
+    }
+    self.branch += 1;
+    return true;
+}
+export function pollUnionAllInputContext(
+    self: mut UnionAllInput, credits: ResourceContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    unionAllLive(self, credits);
+    if (rowCredit <= 0 || byteCredit <= 0) { return { kind: "blocked", rows: 1, bytes: 1 }; }
+    if (self.pending !== undefined) {
+        const batch = self.pending!;
+        const cost = chargedBatch(batch);
+        if (batch.n > rowCredit || cost > byteCredit) { return { kind: "blocked", rows: batch.n, bytes: cost }; }
+        self.pending = undefined;
+        return { kind: "batch", batch };
+    }
+    if (self.branch === self.branches) { return { kind: "done" }; } return { kind: "yield" };
+}
+export function closeUnionAllInputContext(
+    self: mut UnionAllInput, credits: ResourceContext
+): bool throws DbError {
+    if (self.closed || !credits.valid(self.lease)) {
+        throw dbError({ kind: "invalid" }, "closed or foreign UNION ALL input");
+    }
+    self.pending = undefined;
+    credits.release(self.lease).mapErr(ioError);
+    self.closed = true;
+    return true;
+}
+/** Finite source acquisition is lazy; transformations still use the sole pipeline step owner. */
+export function lazyFinitePipeline(env: Env, r: Rel, need: Vec<bool>): Option<LazyFinitePipeline> throws DbError {
+    checkedNode(r);
+    if (r.op === FILTER || r.op === PROJECT) {
+        // Each step computes what its consumer reads, and asks its input for what that reads (pipeBuilding's rule): a
+        // projection under a projection computed a column whose input the scan had not read (R001).
+        let below = alsoRead(need, r.pred);
+        if (r.op === PROJECT) {
+            let used: Vec<X> = [];
+            for (const i of range(0, r.exprs.length)) {
+                if (need.length !== r.exprs.length || need[i]) { used.push(r.exprs[i]); }
+            }
+            below = alsoRead(emptyNeed(r.kids[0].out.length), used);
+        }
+        const child = lazyFinitePipeline(env, r.kids[0], below);
+        if (child === undefined) { return undefined; }
+        let p = child;
+        if (r.op === FILTER) {
+            p.pipe.steps.push({ kind: "filter", pred: r.pred, keep: need });
+        } else {
+            p.pipe.steps.push({ kind: "project", exprs: r.exprs, hint: types(r), keep: need });
+            p.pipe.types = types(r);
+        }
+        return p;
+    }
+    if (r.op !== VALUES && r.op !== SERIES) { return undefined; }
+    // A series keeps its bound expressions (rows[0]) and evaluates them at its first read (step 0 until then), so
+    // their error is the query's, as a VALUES row's is, and not the construction's.
+    let source: LazyFiniteSource = {op: r.op, rows: r.rows, types: types(r), next: 0, stop: 0, step: 0, done: false};
+    if (r.op === SERIES) { source.rows = [r.exprs]; }
+    const p: Pipe = {source: emptySource(), morsels: [], steps: [], tables: [], types: types(r)};
+    return {pipe: p, source: source};
+}
+export function readLazyFiniteRaw(self: mut Finite, count: i64): Batch throws DbError {
+    overdue(self.ctx.deadline);
+    let source = self.lazy[0];
+    const start = self.at;
+    let at = start;
+    let rows: Vec<Vec<Value>>= [];
+    let credit: WireCredit = {used: 128, limit: self.budget.stateBytes};
+    if (source.op === SERIES && source.step === 0 && !source.done) {
+        let bounds: Vec<i64>= [];
+        for (const x of source.rows[0]) {
+            const v = evalRow(x, [], self.ctx);
+            if (v.isNull()) { source.done = true; break; }
+            bounds.push(asInt(v));
+        }
+        if (!source.done) {
+            source.next = bounds[0];
+            source.stop = bounds[1];
+            source.step = bounds[2];
+            if (source.step === 0) {
+                throw zeroStep();
+            }
+            source.done = (source.step > 0 && source.next > source.stop)
+                || (source.step < 0 && source.next < source.stop);
+        }
+    }
+    for (const i of range(0, count)) {
+        if (source.done) { break; } let row: Vec<Value>= [];
+        if (source.op === VALUES) {
+            if (at >= source.rows.length) { source.done = true; break; }
+            const expressions = source.rows[at];
+            if (expressions.length !== source.types.length) {
+                throw dbError({ kind: "invalid" }, "finite VALUES width");
+            }
+            wireCharge(credit, 32 + 16 * expressions.length);
+            for (const x of expressions) {
+                const value = evalRow(x, [], self.ctx);
+                wireCharge(credit, chargedValue(value));
+                row.push(value);
+            }
+        } else {
+            wireCharge(credit, 112); row.push({ kind: "int", v: source.next });
+            // Stop before overflowing the integer domain; a mathematical step beyond it is done.
+            if (
+                (source.step > 0 && source.next > I64_MAX - source.step)
+                    || (source.step < 0 && source.next<(-I64_MAX - 1) - source.step)
+            ) {
+                source.done = true;
+            } else {
+                source.next += source.step;
+                source.done = (source.step > 0 && source.next > source.stop)
+                    || (source.step < 0 && source.next < source.stop);
+            }
+        }
+        if (at === I64_MAX) { throw executionLimit("finite source row ordinal"); }
+        at += 1;
+        rows.push(row);
+        if (source.op === VALUES && at === source.rows.length) { source.done = true; }
+    }
+    let batch = batchOfValues(rows, source.types.length, source.types);
+    batch.base = start;
+    self.at = at;
+    self.lazy[0] = source;
+    return batch;
+}
+export function readLazyFinite(self: mut Finite, count: i64): Batch throws DbError {
+    // Acquisition and expression evaluation publish one successful cursor cut.
+    // A failed projection must not consume input or advance random positions.
+    let staged = self; let batch = readLazyFiniteRaw(staged, count);
+    for (const step of staged.pipe.steps) {
+        if (batch.n > 0) {
+            batch = runStep(staged.pipe, step, batch, staged.ctx);
+            if (chargedBatch(batch) > staged.budget.stateBytes) {
+                throw executionLimit("finite expression intermediate batch");
+            }
+        }
+    }
+    if (chargedBatch(batch) > staged.budget.stateBytes) {
+        throw executionLimit("finite pending batch bytes");
+    }
+    self = staged; return batch;
+}
+export type DiskSortRow = {values: Vec<Value>; keys: Vec<Value>; ordinal: i64;};
+export type DiskSortRun = {start: i64; end: i64; rows: i64;};
+/** A run as a merge reads it: OFFSET, the arena position of its next unread page; REMAINING, its rows not yet taken;
+ * UNREAD, those in pages not yet read; PAGE, the page its head is in (AT); AHEAD, its next page decoded (no rows:
+ * none). */
+type DiskRunReader = {
+    offset: i64; remaining: i64; unread: i64; total: i64; first: bool; page: DiskSortPage; at: i64; ahead: DiskSortPage;
+};
+/** A physical SORT strategy over the same Rel and finite source. The file itself frames runs; two pages of each run
+ * a merge reads (the one it reads and the next) and one output page are resident, never a run/page directory. */
+export type DiskFinite = {
+    /** ARENAS: none until a run is written (writeDiskSortRun), then one; a sort FINISHED with none reads its rows from
+     * HELD, a page of them at a time, as from a run. */
+    arenas: Vec<TempPages>;
+    finished: bool;
+    /** CURSOR without its decoded page, as a closed or untouched reader holds none. */
+    held: DiskSortPage;
+    retiredIo: IoReceipts;
+    scratch: ResourceLease;
+    plan: Rel;
+    ctx: PreparedRowContext;
+    budget: ExecutionBudget;
+    pageRows: i64;
+    pageBytes: i64;
+    rows: i64;
+    offset: i64;
+    skip: i64;
+    left: i64;
+    merge: RunMerge;
+    pending: Option<Batch>;
+    poisoned: bool;
+    closed: bool;
+    asof: bool;
+    /** The rows' keys are order bytes (orderedSort): their pages carry no Value keys. */
+    ordered: bool;
+    /** The grant its rows take past the state (GrantHold.take: once, before a first run would be written; none: the state
+     * alone), and the bytes taken, given back at close. Memory no credit counts, so the scratch lease stays the state. */
+    grants: Option<GrantHold>;
+    granted: i64;
+    buffered: Vec<DiskSortPage>;
+    bufferedBytes: i64;
+    bufferedRows: i64;
+    spans: Vec<DiskSortRun>;
+};
+export function emptyDiskIo(): IoReceipts {
+    return {readBytes: 0, writeBytes: 0, reads: 0, writes: 0, readUnknown: false, writeUnknown: false};
+}
+export function addDiskIo(a: IoReceipts, b: IoReceipts): IoReceipts {
+    let result = a;
+    result.readUnknown = a.readUnknown || b.readUnknown;
+    result.writeUnknown = a.writeUnknown || b.writeUnknown;
+    if (b.readBytes > I64_MAX - a.readBytes) {
+        result.readBytes = I64_MAX;
+        result.readUnknown = true;
+    } else {
+        result.readBytes += b.readBytes;
+    }
+    if (b.reads > I64_MAX - a.reads) {
+        result.reads = I64_MAX;
+        result.readUnknown = true;
+    } else {
+        result.reads += b.reads;
+    }
+    if (b.writeBytes > I64_MAX - a.writeBytes) {
+        result.writeBytes = I64_MAX;
+        result.writeUnknown = true;
+    } else {
+        result.writeBytes += b.writeBytes;
+    }
+    if (b.writes > I64_MAX - a.writes) {
+        result.writes = I64_MAX;
+        result.writeUnknown = true;
+    } else {
+        result.writes += b.writes;
+    }
+    return result;
+}
+/** Cumulative successful physical IO of this original SORT, including retired merge files.
+ * Receivers retain the same cursor. Unknown directions remain partial; credits/payload sizes
+ * never substitute for these common Store receipts, and cleanup does not erase them. */
+export function diskFiniteIo(self: DiskFinite): IoReceipts {
+    let receipt = self.retiredIo;
+    for (const arena of self.arenas) { if (!arena.closed) { receipt = addDiskIo(receipt, arena.ioReceipts()); } }
+    return receipt;
+}
+export function DiskFinite.ioReceipts(self: DiskFinite): IoReceipts { return diskFiniteIo(self); }
+function diskSourcesIo(sources: Vec<DiskFinite>, retired: IoReceipts): IoReceipts {
+    let receipts = retired;
+    for (const source of sources) { receipts = addDiskIo(receipts, source.ioReceipts()); }
+    return receipts;
+}
+function retiredDiskContext(ctx: Ctx): Ctx {
+    let retired = ctx;
+    retired.params = [];
+    retired.outer = [];
+    retired.subs = [];
+    retired.fns = [];
+    return retired;
+}
+/** Account a file lineage only when its sole owner drops it. A failed close
+ * leaves handles in place, so retry and partial cleanup cannot count it twice. */
+function retireDiskSources(
+    sources: mut Vec<DiskFinite>, retired: mut IoReceipts, credits: ResourceContext
+): bool throws DbError {
+    for (const at of range(0, sources.length)) {
+        let source = sources[at];
+        if (!source.closed) {
+            try { closeDiskFiniteContext(source, credits); } finally { sources[at] = source; }
+        }
+    }
+    retired = diskSourcesIo(sources, retired); sources = []; return true;
+}
+export function DiskSortInput.ioReceipts(self: DiskSortInput): IoReceipts {
+    return diskSourcesIo(self.cursor, self.retiredIo);
+}
+export function DiskAsofFinite.ioReceipts(self: DiskAsofFinite): IoReceipts {
+    return diskSourcesIo(self.sources, self.retiredIo);
+}
+export function DiskWindowFinite.ioReceipts(self: DiskWindowFinite): IoReceipts {
+    return diskSourcesIo(self.source, self.retiredIo);
+}
+/** The keys of a sort row: R's sort keys, or an ASOF join's group, time and whether the group holds a NULL. */
+function diskKeys(plan: Rel, asof: bool): i64 {
+    if (asof) { return 3; }
+    return plan.exprs.length;
+}
+/** The keys a row of SELF's pages carries: its Value keys (diskKeys), or -1 for its order bytes (ordered). */
+export function DiskFinite.pageKeys(self: DiskFinite): i64 {
+    if (self.ordered) { return -1; }
+    return diskKeys(self.plan, self.asof);
+}
+/** These are admission bounds, not a prediction of variable payload size. The scheduler
+ * rechecks its final assigned budget here before any physical acquisition or transfer. */
+export type DiskPhysicalAdmission = {
+    minimumStateBytes: i64;
+    receiverCopies: i64;
+};
+export type DiskPhysicalLayout = {pageRows: i64; pageBytes: i64; pendingBytes: i64; maxTurns: i64; maxRows: i64;};
+type DiskOrdering = {plan: Rel; asof: bool;};
+/** One owner chooses the input orderings for both page sizing and admission. */
+function diskPhysicalOrderings(r: Rel, shape: string): Vec<DiskOrdering> throws DbError {
+    if (shape === "sort") { return [{plan: r, asof: false}]; }
+    if (shape === "asof") {
+        let orders: Vec<DiskOrdering>= [];
+        for (const side of range(0, 2)) { orders.push({plan: diskAsofInputPlan(r, side), asof: true}); }
+        return orders;
+    }
+    if (shape === "window" || shape === "running-window") {
+        return [{plan: diskWindowInputPlan(r), asof: false}];
+    }
+    throw dbError({ kind: "unsupported" }, "physical sort strategy");
+}
+function diskSortMinimumPageBytes(r: Rel, asof: bool): i64 throws DbError {
+    const scalar = rowDecodeCredit(1, 1)!.maxBytes; const keys = diskKeys(r, asof);
+    if (r.out.length > (I64_MAX - 71) / scalar - keys) {
+        throw executionLimit("sort scalar page layout");
+    }
+    let bytes = ((r.out.length + keys) * scalar + 71) / 8; if (bytes < 256) { bytes = 256; } return bytes;
+}
+/** A page must decode one complete row with its sort keys. The 256-byte floor
+ * cannot supply that credit for a wide catalog, join or analytical table. */
+export function minimumDiskPhysicalPageBytes(r: Rel, shape: string): i64 throws DbError {
+    let bytes: i64 = 256;
+    for (const order of diskPhysicalOrderings(r, shape)) {
+        const required = diskSortMinimumPageBytes(order.plan, order.asof);
+        if (required > bytes) { bytes = required; }
+    }
+    return bytes;
+}
+function diskPreparedPlanLimit(budget: ExecutionBudget): i64 {
+    let limit = budget.stateBytes / 32;
+    if (limit > PLAN_BYTE_LIMIT) { limit = PLAN_BYTE_LIMIT; }
+    return limit;
+}
+/** Prepared receivers compare complete physical definitions under this exact bound.
+ * Their scheduler must grant that minimum before it partitions a sort family. */
+export function minimumDiskPreparedSourceStateBytes(order: Rel, budget: ExecutionBudget): i64 throws DbError {
+    try {
+        const bytes = physicalPlanSize(order, diskPreparedPlanLimit(budget), PLAN_NODE_LIMIT, 64);
+        return 32 * bytes;
+    } catch (error) {
+        throw codecError(error);
+    }
+}
+/** Original admission kernels serve both planning and allocation; no resource is reserved,
+ * file opened or input consumed by this call. TempPages/I/O and caller lifetimes are separate. */
+export function diskPhysicalAdmission(
+    env: Env, ctx: Ctx, r: Rel, shape: string, budget: ExecutionBudget, layout: DiskPhysicalLayout
+): DiskPhysicalAdmission throws DbError {
+    if (!validBudget(budget) || layout.pageBytes < 256 || layout.pageBytes > budget.stateBytes / 32) {
+        throw executionLimit("physical admission page budget");
+    }
+    let minimum = 32 * layout.pageBytes;
+    let receivers: i64 = 1;
+    let own: i64 = 0;
+    if (shape === "sort") {
+        own = admitDiskSort(r, budget, layout.pageRows, layout.pageBytes, false);
+        receivers = 0;
+    }
+    else if (shape === "asof") { own = admitDiskAsof(r, budget); }
+    else if (shape === "window") { own = admitDiskWindow(env, r, budget); }
+    else if (shape === "running-window") {
+        own = (admitDiskRunningWindow(env, ctx, r, budget, layout.pageBytes)).minimumStateBytes;
+    }
+    else { throw dbError({ kind: "unsupported" }, "physical sort strategy"); }
+    if (shape !== "sort") {
+        for (const order of diskPhysicalOrderings(r, shape)) {
+            admitDiskSort(order.plan, budget, layout.pageRows, layout.pageBytes, order.asof);
+            const definition = minimumDiskPreparedSourceStateBytes(order.plan, budget);
+            if (definition > minimum) { minimum = definition; }
+        }
+    }
+    if (own > minimum) { minimum = own; }
+    return {minimumStateBytes: minimum, receiverCopies: receivers};
+}
+function diskFailure(code: i64): DbError { return ioError(osError(code)); }
+function boundedDiskKey(
+    values: Vec<Value>, limit: i64
+): bytes throws DbError {
+    try {
+        const key = encodeTupleBounded(values, limit);
+        return key;
+    } catch (error) {
+        throw codecError(error);
+    }
+}
+/** Whether keys A (input position AO) go before keys B (BO): by an ASOF join's group and time, or by R's sort keys; ties
+ * by input position, so the sort is stable. */
+function keysBefore(a: Vec<Value>, ao: i64, b: Vec<Value>, bo: i64, r: Rel, asof: bool): bool {
+    if (asof) {
+        const group = compareValues(a[0], b[0]);
+        if (group !== 0) { return group < 0; }
+        const time = asofTimeOrder(a[1], b[1]);
+        if (time !== 0) { return time < 0; }
+        return ao < bo;
+    }
+    for (const i of range(0, r.exprs.length)) {
+        const comparison = orderCompare(a[i], b[i], r.desc[i], r.nullsFirst[i]);
+        if (comparison !== 0) { return comparison < 0; }
+    }
+    return ao < bo;
+}
+// A sort or spill page is pageBytes for its rows, but grows to hold one wider row: the arena admits pages up to an
+// eighth of the state (diskArenaBytes), charged as each page is written. A row is never refused for its width below
+// that; testStoredExplainAnalyze sorts 210-byte texts with 356-byte pages.
+export function diskArenaBytes(budget: ExecutionBudget, pageBytes: i64): i64 {
+    let wide = budget.stateBytes / 8;
+    if (wide < pageBytes) { wide = pageBytes; }
+    return wide;
+}
+/** Rows of a sort run, as columns: a column its consumer does not read is empty (StoredQuery.addSort), each row has its
+ * keys and its position in the input. Runs are written and read a page of these at a time; `total` is the run's rows on
+ * its first page, else 0. */
+export type DiskSortPage = {total: i64; batch: Batch; keys: Vec<Vec<Value>>; order: Vec<bytes>; ordinals: Vec<i64>;};
+const DISK_SORT_PAGE_VERSION = 5u;
+function emptySortPage(): DiskSortPage {
+    return {total: 0, batch: batchOf([], [], 0), keys: [], order: [], ordinals: []};
+}
+/** The rows FROM..TO of PAGE. */
+function sortPageRange(page: DiskSortPage, from: i64, to: i64): DiskSortPage {
+    return {
+        total: 0,
+        batch: batchRange(page.batch, from, to),
+        keys: page.keys.slice(from, to),
+        order: page.order.slice(from, to),
+        ordinals: page.ordinals.slice(from, to)
+    };
+}
+/** PAGES joined end to end. */
+function joinSortPages(pages: Vec<DiskSortPage>): DiskSortPage {
+    if (pages.length === 1) { return pages[0]; }
+    let batches: Vec<Batch> = []; let keys: Vec<Vec<Value>> = []; let order: Vec<bytes> = [];
+    let ordinals: Vec<i64> = [];
+    for (const p of pages) {
+        batches.push(p.batch);
+        for (const k of p.keys) { keys.push(k); }
+        for (const o of p.order) { order.push(o); }
+        for (const o of p.ordinals) { ordinals.push(o); }
+    }
+    return {
+        total: 0,
+        batch: oneBatch({batches: batches, types: pages[0].batch.types}, pages[0].batch.types),
+        keys: keys,
+        order: order,
+        ordinals: ordinals
+    };
+}
+/** PAGE's bytes: the version; TOTAL, the rows, the width and the keys a row as varints; the byte count of the rows'
+ * positions, then each row's position as a varint; each column's type, whether its dictionary is sorted, and its values
+ * in the segment block codec (segment.vok columnBytes; a mixed column as values, an unread one as nothing); then each
+ * row's keys: its Values, or with keys -1 the byte count of the order bytes, then each row's (DiskFinite.ordered). The
+ * positions, the columns and the order bytes encode on the pool; their byte counts frame a page without decoding them
+ * (sortPageFrame). */
+function sortPageBytes(page: DiskSortPage, total: i64): bytes {
+    const b = page.batch; const order = page.order; const ordinals = page.ordinals;
+    const parts = Task.parallel(b.cols.length + 2, (c: i64): bytes => {
+        let out = b"";
+        if (c === b.cols.length) {
+            for (const row of order) { writeVarint(out, row.length); out += row; }
+            return out;
+        }
+        if (c === b.cols.length + 1) {
+            for (const o of ordinals) { writeVarint(out, o); }
+            return out;
+        }
+        writeType(out, b.types[c]);
+        const column = b.cols[c];
+        if (b.n > 0 && column.count() === 0) { out.push(0u); return out; }
+        if (column.kind === "mixed") {
+            out.push(2u);
+            for (const i of range(0, b.n)) { writeValue(out, column.value(i, b.types[c])); }
+            return out;
+        }
+        if (!textSorted(column)) { out.push(3u); } else { out.push(1u); }
+        const packed = columnBytes(column);
+        writeVarint(out, packed.length);
+        out += packed;
+        return out;
+    });
+    let data = b"";
+    data.push(DISK_SORT_PAGE_VERSION);
+    writeVarint(data, total);
+    writeVarint(data, b.n);
+    writeVarint(data, b.cols.length);
+    let keys: i64 = 0;
+    if (page.keys.length > 0) { keys = page.keys[0].length; } else if (page.order.length > 0) { keys = -1; }
+    writeVarint(data, keys);
+    const positions = parts[b.cols.length + 1];
+    writeVarint(data, positions.length);
+    data += positions;
+    for (const c of range(0, b.cols.length)) { data += parts[c]; }
+    if (keys < 0) { writeVarint(data, parts[b.cols.length].length); data += parts[b.cols.length]; }
+    for (const row of page.keys) { for (const k of row) { writeValue(data, k); } }
+    return data;
+}
+/** A sort page framed (sortPageFrame): its header, the byte ranges of its positions, of each packed column (PACKED:
+ * the column, its first and end byte, its tag) and of its order bytes, and what decodes only as values (a mixed
+ * column, Value keys) decoded. Its cut (sortPageCut) reads no file, so pages cut on the pool: the reader of a page's
+ * framing (vokfs/codec Reader) may read a file, which a parallel body may not. */
+type SortPageFrame = {
+    data: bytes;
+    total: i64;
+    n: i64;
+    positions: Vec<i64>;
+    cols: Vec<Column>;
+    types: Vec<Type>;
+    packed: Vec<Vec<i64>>;
+    keys: Vec<Vec<Value>>;
+    order: Vec<i64>;
+};
+/** The page sortPageBytes wrote into DATA framed: WIDTH columns, KEYS keys a row (-1: order bytes), at most ROW_LIMIT
+ * rows. */
+function sortPageFrame(data: bytes, width: i64, keys: i64, rowLimit: i64): SortPageFrame throws DbError {
+    let r = reader(data);
+    const version = r.byte(); const total = r.varint(); const n = r.varint(); const columns = r.varint();
+    const keyCount = r.varint(); const positions = r.varint();
+    if (
+        r.bad
+            || version !== DISK_SORT_PAGE_VERSION
+            || total < 0
+            || n <= 0
+            || n > rowLimit
+            || columns !== width
+            || keyCount !== keys
+            || positions < n
+            || positions > data.length - r.at
+    ) {
+        throw codecError("sort page shape");
+    }
+    const placed = [r.at, r.at + positions];
+    r.at += positions;
+    let carried = keys; if (carried < 0) { carried = 1; }
+    const admitted = rowDecodeCredit(n * (width + carried), data.length);
+    if (admitted === undefined) { throw executionLimit("sort decoded page"); }
+    let credit = admitted;
+    let cols: Vec<Column> = []; let ts: Vec<Type> = []; let packed: Vec<Vec<i64>> = [];
+    for (const c of range(0, width)) {
+        const ty = r.columnType(); const tag = r.byte();
+        if (r.bad) { throw codecError("sort page column"); }
+        ts.push(ty); cols.push(emptyColumn(ty));
+        if (tag === 0u) { continue; }
+        if (tag === 2u) {
+            let values: Vec<Value> = [];
+            for (const i of range(0, n)) { values.push(r.valueWithin(credit, true)); }
+            if (r.bad || credit.refused) { throw codecError("sort page values"); }
+            cols[c] = { kind: "mixed", values };
+            continue;
+        }
+        const size = r.varint();
+        if (r.bad || (tag !== 1u && tag !== 3u) || size < 0 || size > data.length - r.at) {
+            throw codecError("sort page column");
+        }
+        packed.push([c, r.at, r.at + size, i64(tag)]);
+        r.at += size;
+    }
+    let rows: Vec<Vec<Value>> = []; let order: Vec<i64> = [];
+    if (keys < 0) {
+        const size = r.varint();
+        if (r.bad || size < n || size > data.length - r.at) { throw codecError("sort page order"); }
+        order = [r.at, r.at + size];
+        r.at += size;
+    } else {
+        for (const i of range(0, n)) {
+            let row: Vec<Value> = [];
+            for (const k of range(0, keys)) { row.push(r.valueWithin(credit, true)); }
+            rows.push(row);
+        }
+    }
+    if (r.bad || credit.refused || r.at !== data.length) { throw codecError("sort page framing"); }
+    return {
+        data: data,
+        total: total,
+        n: n,
+        positions: placed,
+        cols: cols,
+        types: ts,
+        packed: packed,
+        keys: rows,
+        order: order
+    };
+}
+/** FRAME's rows: its positions, packed columns and order bytes decoded. */
+function sortPageCut(frame: SortPageFrame): DiskSortPage throws DbError {
+    const data = frame.data; const n = frame.n;
+    let ordinals: Vec<i64> = new Array(n).fill(0);
+    let at = frame.positions[0];
+    for (const i of range(0, n)) {
+        let v: VarintSigned;
+        try { v = readVarint(data, at, 64); } catch { throw codecError("sort ordinal"); }
+        if (v.value < 0) { throw codecError("sort ordinal"); }
+        ordinals[i] = v.value; at = v.next;
+    }
+    if (at !== frame.positions[1]) { throw codecError("sort ordinal"); }
+    let cols = frame.cols;
+    for (const p of frame.packed) {
+        try {
+            const column = columnOfBytes(data.slice(p[1], p[2]), n);
+            if (p[3] === 3) { cols[p[0]] = unsortedText(column); } else { cols[p[0]] = column; }
+        } catch (message) {
+            throw codecError(message);
+        }
+    }
+    let order: Vec<bytes> = [];
+    if (frame.order.length > 0) {
+        at = frame.order[0]; const end = frame.order[1];
+        for (const i of range(0, n)) {
+            let v: VarintSigned;
+            try { v = readVarint(data, at, 64); } catch { throw codecError("sort page order"); }
+            if (v.value < 0 || v.next > end || v.value > end - v.next) { throw codecError("sort page order"); }
+            order.push(data.slice(v.next, v.next + v.value)); at = v.next + v.value;
+        }
+        if (at !== end) { throw codecError("sort page order"); }
+    }
+    return {
+        total: frame.total, batch: batchOf(cols, frame.types, n), keys: frame.keys, order: order, ordinals: ordinals
+    };
+}
+/** The page sortPageBytes wrote into DATA: WIDTH columns, KEYS keys a row (-1: order bytes), at most ROW_LIMIT rows. */
+function sortPageOf(data: bytes, width: i64, keys: i64, rowLimit: i64): DiskSortPage throws DbError {
+    return sortPageCut(sortPageFrame(data, width, keys, rowLimit));
+}
+/** PAGE (TOTAL as sortPageBytes takes it) at the end of ARENA. A page past the arena's largest goes in halves. */
+export function writeDiskSortPage(
+    arena: mut TempPages, credits: ResourceContext, page: DiskSortPage, total: i64
+): bool throws DbError {
+    if (page.batch.n <= 0 || total < 0) { throw codecError("sort page population"); }
+    const data = sortPageBytes(page, total);
+    if (data.length > arena.maxPageBytes && page.batch.n > 1) {
+        const half = page.batch.n / 2;
+        writeDiskSortPage(arena, credits, sortPageRange(page, 0, half), total);
+        return writeDiskSortPage(arena, credits, sortPageRange(page, half, page.batch.n), 0);
+    }
+    try { arena.appendContext(credits, data); } catch (e) { throw diskFailure(e.code); }
+    return true;
+}
+export function readDiskSortPage(
+    arena: TempPages, credits: ResourceContext, offset: i64, width: i64, keys: i64, rowLimit: i64
+): DiskSortPage throws DbError {
+    const next = arena.nextContext(credits, offset).mapErr(ioError);
+    if (next === undefined) { throw codecError("missing sort page"); }
+    let page = arena.readContext(credits, next).mapErr(ioError);
+    // The page's read lease goes back when the page does not decode too.
+    try { return sortPageOf(page.data, width, keys, rowLimit); } finally {
+        try { page.closeContext(credits); } catch (e) { throw diskFailure(e.code); }
+    }
+}
+function diskReader(run: DiskSortRun): DiskRunReader {
+    return {
+        offset: run.start,
+        remaining: run.rows,
+        unread: run.rows,
+        total: run.rows,
+        first: true,
+        page: emptySortPage(),
+        at: 0,
+        ahead: emptySortPage()
+    };
+}
+/** The next page of each reader of MERGE with rows unread and none ahead, read and framed in turn and cut on the
+ * pool, a page a task. A merge's runs run dry about together; decoded one at a time on the merge's thread, their
+ * pages took 1.8 s of a 20M-row sorted load's 2.8 s merge (2026-10-30). A page that fails moves no reader. */
+function readAhead(
+    merge: mut RunMerge, arena: TempPages, credits: ResourceContext, width: i64, keys: i64, rowLimit: i64
+): bool throws DbError {
+    let wanted: Vec<i64> = []; let after: Vec<i64> = []; let framed: Vec<SortPageFrame> = [];
+    for (const i of range(0, merge.readers.length)) {
+        const r = merge.readers[i];
+        if (r.unread === 0 || r.ahead.batch.n > 0) { continue; }
+        const next = arena.nextContext(credits, r.offset).mapErr(ioError);
+        if (next === undefined) { throw codecError("missing sort page"); }
+        let page = arena.readContext(credits, next).mapErr(ioError);
+        try { framed.push(sortPageFrame(page.data, width, keys, rowLimit)); } finally {
+            page.closeContext(credits).mapErr(ioError);
+        }
+        wanted.push(i); after.push(next.after());
+    }
+    const frames = framed;
+    const decoded = Task.parallel(frames.length, (i: i64): DiskSortPage throws DbError => {
+        return sortPageCut(frames[i]);
+    });
+    let pages: Vec<DiskSortPage> = [];
+    for (const j of range(0, wanted.length)) {
+        const page = decoded[j];
+        const r = merge.readers[wanted[j]];
+        let expected: i64 = 0; if (r.first) { expected = r.total; }
+        if (page.total !== expected || page.batch.n > r.unread) { throw codecError("sort reader run"); }
+        pages.push(page);
+    }
+    for (const j of range(0, wanted.length)) {
+        let r = merge.readers[wanted[j]];
+        r.ahead = pages[j]; r.unread -= pages[j].batch.n; r.offset = after[j]; r.first = false;
+        merge.readers[wanted[j]] = r;
+    }
+    return true;
+}
+/** The runs a sort reads in order: a reader of each, and a heap of the readers with rows left, the one whose head comes
+ * first on top. FRESH until the first read decodes each run's head; SETTLED while the top reader's head is decoded and
+ * in its place. A finished sort reads its runs through one (the last merge pass streams to its consumer), and a sort
+ * held in memory one run whose page is its HELD rows. */
+type RunMerge = {readers: Vec<DiskRunReader>; heap: Vec<i64>; fresh: bool; settled: bool;};
+function runMerge(runs: Vec<DiskSortRun>): RunMerge {
+    let readers: Vec<DiskRunReader> = [];
+    for (const run of runs) { readers.push(diskReader(run)); }
+    return {readers: readers, heap: [], fresh: true, settled: false};
+}
+/** The rows of MERGE's runs. */
+function mergeRows(merge: RunMerge): i64 { let n: i64 = 0; for (const r of merge.readers) { n += r.total; } return n; }
+/** The rows SELF has left to give. */
+export function DiskFinite.rowsLeft(self: DiskFinite): i64 {
+    let n: i64 = 0; for (const r of self.merge.readers) { n += r.remaining; } return n;
+}
+/** The most rows a page decoded from SELF's runs holds: rows held in memory (no run written) are no decoded page. */
+export function DiskFinite.residentRows(self: DiskFinite): i64 {
+    let n: i64 = 0; if (self.arenas.length === 0) { return n; }
+    for (const r of self.merge.readers) {
+        if (r.page.batch.n > n) { n = r.page.batch.n; }
+        if (r.ahead.batch.n > n) { n = r.ahead.batch.n; }
+    }
+    return n;
+}
+/** Where SELF's readers are in their runs: the sum of their offsets, which only a read moves. */
+export function DiskFinite.readOffset(self: DiskFinite): i64 {
+    let n: i64 = 0; for (const r of self.merge.readers) { n += r.offset; } return n;
+}
+/** How rows of runs compare: by their order bytes, or by their Value keys as keysBefore orders them. */
+type RunOrder = {ordered: bool; plan: Rel; asof: bool;};
+function DiskFinite.runOrder(self: DiskFinite): RunOrder {
+    return {ordered: self.ordered, plan: self.plan, asof: self.asof};
+}
+/** Reader AT of MERGE with its next rows decoded, from the one arena of ARENAS (its page ahead, read with the others'
+ * when it has none) or else the rows HELD in memory, whole: false at the end of its run. */
+function runLoaded(
+    merge: mut RunMerge,
+    at: i64,
+    arenas: Vec<TempPages>,
+    held: DiskSortPage,
+    credits: ResourceContext,
+    width: i64,
+    keys: i64,
+    rowLimit: i64
+): bool throws DbError {
+    let reader = merge.readers[at];
+    if (reader.remaining === 0) { return false; }
+    if (reader.at < reader.page.batch.n) { return true; }
+    if (arenas.length > 0) {
+        if (reader.ahead.batch.n === 0) {
+            readAhead(merge, arenas[0], credits, width, keys, rowLimit);
+            reader = merge.readers[at];
+        }
+        reader.page = reader.ahead; reader.ahead = emptySortPage(); reader.at = 0;
+        merge.readers[at] = reader;
+        return true;
+    }
+    // A poll's slice of the held rows is their one copy: a page copied out first copied each row of ld.sh's 4M-row load twice.
+    reader.page = held; reader.at = reader.offset; reader.offset = held.batch.n; reader.first = false;
+    merge.readers[at] = reader;
+    return true;
+}
+/** MERGE settled (RunMerge): false when no run has rows left. */
+function runSettled(
+    merge: mut RunMerge,
+    arenas: Vec<TempPages>,
+    held: DiskSortPage,
+    credits: ResourceContext,
+    width: i64,
+    keys: i64,
+    rowLimit: i64,
+    order: RunOrder
+): bool throws DbError {
+    if (merge.settled) { return merge.heap.length > 0; }
+    if (merge.fresh) {
+        merge.fresh = false;
+        for (const at of range(0, merge.readers.length)) {
+            if (runLoaded(merge, at, arenas, held, credits, width, keys, rowLimit)) {
+                merge.heap.push(at);
+                heapUp(merge, merge.heap.length - 1, order);
+            }
+        }
+    } else if (merge.heap.length > 0) {
+        if (runLoaded(merge, merge.heap[0], arenas, held, credits, width, keys, rowLimit)) {
+            heapDown(merge, 0, order);
+        } else {
+            merge.heap[0] = merge.heap[merge.heap.length - 1];
+            merge.heap = merge.heap.slice(0, merge.heap.length - 1);
+            if (merge.heap.length > 0) { heapDown(merge, 0, order); }
+        }
+    }
+    merge.settled = true;
+    return merge.heap.length > 0;
+}
+/** The rows from the head of settled MERGE's top run that come before every other run's head: at least one, at most
+ * MOST and the rest of its page. */
+function runSpan(merge: RunMerge, most: i64, order: RunOrder): i64 {
+    const top = merge.readers[merge.heap[0]];
+    let end = top.page.batch.n; if (end - top.at > most) { end = top.at + most; }
+    if (merge.heap.length === 1) { return end - top.at; }
+    let at = top.at + 1;
+    while (at < end && !headBefore(merge, top, at, order)) { at += 1; }
+    return at - top.at;
+}
+/** MERGE with the K rows from its top run's head taken. */
+function runTaken(merge: mut RunMerge, k: i64): void {
+    const top = merge.heap[0];
+    merge.readers[top].at += k; merge.readers[top].remaining -= k; merge.settled = false;
+}
+/** SORT's merge settled (RunMerge): false at the end of its rows. */
+function sortLoaded(sort: mut DiskFinite, credits: ResourceContext, width: i64, keys: i64): bool throws DbError {
+    if (sort.merge.settled) { return sort.merge.heap.length > 0; }
+    const order = sort.runOrder();
+    return runSettled(sort.merge, sort.arenas, sort.held, credits, width, keys, sort.pageRows, order);
+}
+/** The row at the head of SORT, or none at the end of its rows: an unread column's value is NULL. */
+function diskHead(
+    sort: mut DiskFinite, credits: ResourceContext, width: i64, keys: i64
+): Option<DiskSortRow> throws DbError {
+    if (!sortLoaded(sort, credits, width, keys)) { return undefined; }
+    const cursor = sort.merge.readers[sort.merge.heap[0]];
+    const b = cursor.page.batch; const at = cursor.at;
+    let values: Vec<Value> = [];
+    for (const c of range(0, width)) {
+        if (b.n > 0 && b.cols[c].count() === 0) { values.push({ kind: "null" }); } else { values.push(cell(b, c, at)); }
+    }
+    let rowKeys: Vec<Value> = []; if (cursor.page.keys.length > 0) { rowKeys = cursor.page.keys[at]; }
+    return {values: values, keys: rowKeys, ordinal: cursor.page.ordinals[at]};
+}
+/** SORT past the row at its head (diskHead). */
+function diskAdvance(sort: mut DiskFinite): void { runTaken(sort.merge, 1); }
+/** RUNS of INPUT merged into one run at the end of OUTPUT (RunMerge). Rows that come from one page in a row go to the
+ * output as one slice of its columns. */
+function mergeDiskRuns(
+    self: DiskFinite, input: TempPages, output: mut TempPages, credits: ResourceContext, runs: Vec<DiskSortRun>
+): DiskSortRun throws DbError {
+    const width = self.plan.out.length;
+    const keys = self.pageKeys();
+    const order = self.runOrder();
+    const inputs = [input];
+    let merge = runMerge(runs);
+    let total: i64 = 0;
+    for (const run of runs) {
+        if (run.rows > I64_MAX - total) { throw executionLimit("sort run population"); }
+        total += run.rows;
+    }
+    // Output pages hold what the input pages do a row: pageBytes, at most pageRows.
+    let perRow: i64 = 1;
+    if (runSettled(merge, inputs, self.held, credits, width, keys, self.pageRows, order)) {
+        for (const i of merge.heap) {
+            const b = merge.readers[i].page.batch;
+            const c = chargedBatch(b) / b.n;
+            if (c > perRow) { perRow = c; }
+        }
+    }
+    let rowsPerPage = self.pageBytes / perRow; if (rowsPerPage < 1) { rowsPerPage = 1; }
+    if (rowsPerPage > self.pageRows) { rowsPerPage = self.pageRows; }
+    const start = output.end;
+    let pieces: Vec<DiskSortPage> = []; let pieceRows: i64 = 0; let first = true;
+    while (runSettled(merge, inputs, self.held, credits, width, keys, self.pageRows, order)) {
+        overdue(preparedRowContext(self.ctx).deadline);
+        const top = merge.readers[merge.heap[0]];
+        const k = runSpan(merge, rowsPerPage - pieceRows, order);
+        pieces.push(sortPageRange(top.page, top.at, top.at + k)); pieceRows += k;
+        runTaken(merge, k);
+        if (pieceRows >= rowsPerPage) {
+            let count: i64 = 0; if (first) { count = total; first = false; }
+            writeDiskSortPage(output, credits, joinSortPages(pieces), count);
+            pieces = []; pieceRows = 0;
+        }
+    }
+    if (pieceRows > 0) {
+        let count: i64 = 0; if (first) { count = total; }
+        writeDiskSortPage(output, credits, joinSortPages(pieces), count);
+    }
+    return {start: start, end: output.end, rows: total};
+}
+/** Whether row AI of reader A comes before row BI of reader B. */
+function rowBefore(a: DiskRunReader, ai: i64, b: DiskRunReader, bi: i64, order: RunOrder): bool {
+    if (order.ordered) {
+        const x = a.page.order[ai]; const y = b.page.order[bi];
+        if (x < y) { return true; }
+        if (x > y) { return false; }
+        return a.page.ordinals[ai] < b.page.ordinals[bi];
+    }
+    return keysBefore(
+        a.page.keys[ai], a.page.ordinals[ai], b.page.keys[bi], b.page.ordinals[bi], order.plan, order.asof
+    );
+}
+/** Whether the head of reader A comes before the head of reader B. */
+function runBefore(a: DiskRunReader, b: DiskRunReader, order: RunOrder): bool {
+    return rowBefore(a, a.at, b, b.at, order);
+}
+/** Whether a run of MERGE other than its top has a head before row AT of TOP (the top's reader): its children's. */
+function headBefore(merge: RunMerge, top: DiskRunReader, at: i64, order: RunOrder): bool {
+    for (const child of [1, 2]) {
+        if (child < merge.heap.length) {
+            const other = merge.readers[merge.heap[child]];
+            if (rowBefore(other, other.at, top, at, order)) { return true; }
+        }
+    }
+    return false;
+}
+function heapUp(merge: mut RunMerge, at0: i64, order: RunOrder): void {
+    let at = at0;
+    while (at > 0) {
+        const parent = (at - 1) / 2;
+        if (!runBefore(merge.readers[merge.heap[at]], merge.readers[merge.heap[parent]], order)) { return; }
+        const t = merge.heap[at]; merge.heap[at] = merge.heap[parent]; merge.heap[parent] = t; at = parent;
+    }
+}
+function heapDown(merge: mut RunMerge, at0: i64, order: RunOrder): void {
+    let at = at0;
+    while (true) {
+        let best = at;
+        for (const child of [2 * at + 1, 2 * at + 2]) {
+            if (
+                child < merge.heap.length
+                    && runBefore(merge.readers[merge.heap[child]], merge.readers[merge.heap[best]], order)
+            ) {
+                best = child;
+            }
+        }
+        if (best === at) { return; }
+        const t = merge.heap[at]; merge.heap[at] = merge.heap[best]; merge.heap[best] = t; at = best;
+    }
+}
+/** Rows of one sort input batch: its row and key carriers (64 bytes a cell) take at most a quarter of the slots that
+ * appendDiskSortBatch admits, so the rest holds the rows' own bytes. */
+export function diskSortInputRows(order: Rel, budget: ExecutionBudget): i64 {
+    let width = order.out.length;
+    if (order.kids.length > 0) { width = order.kids[0].out.length; }
+    let rows = (budget.stateBytes / 512) / (4 * (1 + width + 2 * order.exprs.length));
+    if (rows < 1) { rows = 1; }
+    return rows;
+}
+/** Each row's sort keys, from the key registers COLUMNS of rows FROM..TO: R's keys as they are, or for an ASOF join the
+ * encoded group, then its time, then whether the group holds a NULL. */
+function diskKeyRows(
+    columns: Vec<Reg>, from: i64, to: i64, asof: bool, pageBytes: i64
+): Vec<Vec<Value>> throws DbError {
+    let out: Vec<Vec<Value>> = [];
+    for (const i of range(from, to)) {
+        let keys: Vec<Value> = [];
+        for (const column of columns) { keys.push(regAt(column, i)); }
+        if (asof) {
+            const prefix = keys.length - 1;
+            let nullable = false;
+            for (const at of range(0, prefix)) { if (keys[at].isNull()) { nullable = true; } }
+            const group = boundedDiskKey(keys.slice(0, prefix), pageBytes);
+            keys = [{ kind: "blob", v: group }, keys[prefix], { kind: "boolean", v: nullable }];
+        }
+        out.push(keys);
+    }
+    return out;
+}
+/** The runs this batch wrote (0 for an empty batch).
+ * The same run encoder accepts dense actor-prepared batches without opening another
+ * Engine scan. Admission precedes key evaluation and temporary-file mutation. */
+export function appendDiskSortBatch(
+    self: mut DiskFinite, credits: ResourceContext, batch: Batch
+): i64 throws DbError {
+    const width = self.plan.kids[0].out.length;
+    if (
+        batch.n < 0
+            || batch.n > self.pageRows
+            || batch.cols.length !== width
+            || batch.types.length !== width
+            || (batch.ids.length !== 0 && batch.ids.length !== batch.n)
+    ) {
+        throw codecError("prepared sort batch shape");
+    }
+    const actual = storedTypes(batch.cols, batch.types);
+    // Planned hints do not cast raw/computed batches; validate the actual carrier metadata. A column the consumer does
+    // not read is empty (StoredQuery.addSort), and stays so in the run.
+    for (const at of range(0, width)) {
+        const empty = batch.n > 0 && batch.cols[at].count() === 0;
+        if (!empty && (batch.cols[at].count() !== batch.n || !batch.types[at].same(actual[at]))) {
+            throw codecError("prepared sort batch column layout");
+        }
+    }
+    if (batch.n === 0) { return 0; }
+    if (batch.n > I64_MAX - self.rows) { throw executionLimit("sort ordinal"); }
+    // A batch past an eighth of the state sorts in halves, so a sort takes any input (a wide one refused ClickBench
+    // Q33 with "prepared sort input overlap").
+    const slots = self.budget.stateBytes / 512;
+    if (width > slots || self.plan.exprs.length > (slots - width) / 2) {
+        throw executionLimit("prepared sort scalar overlap");
+    }
+    const cost = chargedBatch(batch) + 64 * batch.n * (1 + 2 * self.plan.exprs.length);
+    if (batch.n > 1 && cost > self.budget.stateBytes / 8) {
+        const half = batch.n / 2;
+        const runs = appendDiskSortBatch(self, credits, batchRange(batch, 0, half));
+        return runs + appendDiskSortBatch(self, credits, batchRange(batch, half, batch.n));
+    }
+    overdue(preparedRowContext(self.ctx).deadline);
+    let columns: Vec<Reg> = [];
+    for (const expression of self.plan.exprs) {
+        columns.push(evalBatch(expression, batch, preparedRowContext(self.ctx)));
+    }
+    // The keys of a large batch are made on the pool, a stretch of rows a task.
+    const registers = columns;
+    const n = batch.n;
+    const asof = self.asof;
+    const pageBytes = self.pageBytes;
+    let tasks = n / 4096; if (tasks < 1) { tasks = 1; }
+    const parts = tasks;
+    let keys: Vec<Vec<Value>> = []; let rows = batch; let charged = cost;
+    if (self.ordered) {
+        // The keys stay columns beside the rows until the buffer sorts (orderColumns): a scan poll gives a few hundred
+        // rows, too few to encode on the pool, and Values took 64 bytes a key (ld.sh's 4M rows spilled).
+        let cols = batch.cols; let ts = batch.types;
+        for (const at of range(0, registers.length)) {
+            cols.push(keyColumn(registers[at], n)); ts.push(self.plan.exprs[at].ty);
+        }
+        rows = batchOf(cols, storedTypes(cols, ts), n);
+        charged = chargedBatch(rows) + n * (40 + 16 * registers.length);
+    } else {
+        const made = Task.parallel(parts, (p: i64): Vec<Vec<Value>> throws DbError => {
+            return diskKeyRows(registers, n * p / parts, n * (p + 1) / parts, asof, pageBytes);
+        });
+        for (const m of made) { for (const row of m) { keys.push(row); } }
+    }
+    let ordinals: Vec<i64> = new Array(n).fill(0);
+    for (const i of range(0, n)) { ordinals[i] = self.rows + i; }
+    let runs: i64 = 0;
+    // Rows collect across input batches until half the state holds them (the other half takes them sorted), then are
+    // written as one sorted run: a run per input batch wrote 8,000 one-row runs for a scan that yields a row a poll. Before
+    // a first run the sort takes the grant typed groups take past the state: on its state alone, ld.sh's 4M-row ORDER BY
+    // wrote two runs and merged them on one thread (its Sort 2.6 s spilled, 1.8 s held).
+    if (self.buffered.length > 0 && charged > (self.budget.stateBytes + self.granted) / 2 - self.bufferedBytes) {
+        if (self.spans.length === 0 && self.granted === 0 && self.grants !== undefined) {
+            self.granted = self.grants!.take();
+        }
+        if (charged > (self.budget.stateBytes + self.granted) / 2 - self.bufferedBytes) {
+            flushDiskSortRun(self, credits);
+            runs += 1;
+        }
+    }
+    self.buffered.push({total: 0, batch: rows, keys: keys, order: [], ordinals: ordinals});
+    self.bufferedBytes += charged;
+    self.bufferedRows += n;
+    // Top-K: ORDER BY ... LIMIT keeps only its first OFFSET+LIMIT rows, so the rows collected are cut back to them each
+    // time they reach twice as many, and a small LIMIT never writes a run (ClickBench Q32 spilled its whole input for 10 rows).
+    if (self.plan.limit.length > 0 && !self.asof) {
+        const bounds = querySlice(self.plan, preparedRowContext(self.ctx), true);
+        const keep = bounds.skip + bounds.left;
+        if (bounds.left >= 0 && keep <= DISK_TOP_ROWS && self.bufferedRows >= 2 * keep + 64) {
+            const sorted = sortedBuffer(self, true, false);
+            const before = self.bufferedRows;
+            let kept = sortPageRange(sorted, 0, keep); kept.order = [];
+            self.buffered = [kept];
+            self.bufferedRows = keep;
+            self.bufferedBytes = self.bufferedBytes * keep / before;
+        }
+    }
+    self.rows += n; return runs;
+}
+/** Each row's sort keys as one byte string that orders as keysBefore orders them (orderValue; NULL first or last
+ * as nullsFirst says; a descending key's bytes complemented), so a comparison is one memcmp. None for a group sort
+ * (GROUPED), or a key column of mixed kinds or decimal scales, or a scalar outside the supported kinds. The
+ * rows encode on the pool, 4,096 a task. Fixed-scale decimals of up to 38 coefficient digits use their integer
+ * coefficients: their order keys have no fractional suffix, so descending tuple boundaries stay unambiguous. */
+function orderedKeys(keys: Vec<Vec<Value>>, r: Rel, asof: bool): Option<Vec<bytes>> {
+    const n = keys.length;
+    if (asof || n === 0) { return undefined; }
+    let tasks = n / 4096; if (tasks < 1) { tasks = 1; }
+    const parts = tasks; const width = r.exprs.length; const desc = r.desc; const nullsFirst = r.nullsFirst;
+    // A part's column kinds: 0 only NULL, 3 integer, 4 text, 6 time, 100 + decimal scale, -1 unsupported or mixed.
+    const made = Task.parallel(parts, (p: i64): EncodedKeys => {
+        let kinds: Vec<i64> = new Array(width).fill(0);
+        let rows: Vec<bytes> = [];
+        for (const i of range(n * p / parts, n * (p + 1) / parts)) {
+            let out = b"";
+            for (const k of range(0, width)) {
+                const v = keys[i][k];
+                if (v.isNull()) { if (nullsFirst[k]) { out.push(0u); } else { out.push(2u); } continue; }
+                let kind = -1; let key = v;
+                match (v) {
+                    Value.int(x) => { kind = 3; }
+                    Value.text(x) => { if (!x.startsWith("\u0003")) { kind = 4; } }
+                    Value.temporal(x, u) => { kind = 6; }
+                    Value.decimal(d) => {
+                        if (precisionOf(d) <= 38) {
+                            kind = 100 + decScale(d);
+                            key = narrow(d) ? Value.int(decCoef(d)) : Value.decimal(decShift(d, 0));
+                        }
+                    }
+                    Value.null() => {} Value.float(x) => {} Value.boolean(x) => {}
+                    Value.blob(x) => {} Value.vector(x) => {}
+                }
+                if (kind < 0 || (kinds[k] !== 0 && kinds[k] !== kind)) {
+                    kinds[k] = -1;
+                    return {rows: [], kinds: kinds};
+                }
+                kinds[k] = kind;
+                out.push(1u);
+                let value = b"";
+                orderValue(value, key);
+                if (desc[k]) { for (const x of value) { out.push(255u - x); } } else { out += value; }
+            }
+            rows.push(out);
+        }
+        return {rows: rows, kinds: kinds};
+    });
+    let kinds: Vec<i64> = new Array(width).fill(0);
+    let rows: Vec<bytes> = [];
+    for (const m of made) {
+        for (const k of range(0, width)) {
+            if (m.kinds[k] < 0 || (kinds[k] !== 0 && m.kinds[k] !== 0 && kinds[k] !== m.kinds[k])) { return undefined; }
+            if (m.kinds[k] !== 0) { kinds[k] = m.kinds[k]; }
+        }
+        for (const row of m.rows) { rows.push(row); }
+    }
+    return rows;
+}
+type EncodedKeys = {rows: Vec<bytes>; kinds: Vec<i64>;};
+/** Whether R's sort keeps its keys as order bytes (DiskFinite.ordered): a plain ORDER BY whose keys are integers, texts
+ * or times by their types. A consumer that reads the Value keys (KEYED: a window's sort) and an ASOF join keep them. */
+function orderedSort(r: Rel, asof: bool, keyed: bool): bool {
+    if (asof || keyed || r.exprs.length === 0) { return false; }
+    for (const x of r.exprs) {
+        if (x.ty.kind !== "int" && x.ty.kind !== "text" && x.ty.kind !== "temporal") { return false; }
+    }
+    return true;
+}
+/** The N values of REG as a column. */
+function keyColumn(reg: Reg, n: i64): Column {
+    switch (reg.kind) {
+        case "col": { const c = reg.c; if (c.count() === n) { return c; } break; }
+        case "one": { break; } case "vals": { break; }
+    }
+    let values: Vec<Value> = [];
+    for (const i of range(0, n)) { values.push(regAt(reg, i)); }
+    return valuesColumn(values);
+}
+/** The order bytes of rows FROM..TO of BATCH, whose columns from WIDTH on are R's key values: a key's NULL as nullsFirst
+ * says, else 1 and its orderValue, complemented for a descending key. An interval is text 3 and its days and
+ * microseconds, as intervalCompare orders intervals and before any other text. One byte comparison orders two rows as
+ * keysBefore does. A text key encodes each word of its dictionary once when the rows use most of it. */
+function orderColumns(batch: Batch, width: i64, r: Rel, from: i64, to: i64): Vec<bytes> {
+    let rows: Vec<bytes> = [];
+    for (const i of range(from, to)) { rows.push(b""); }
+    for (const k of range(0, r.exprs.length)) {
+        const column = batch.cols[width + k]; const ty = batch.types[width + k]; const desc = r.desc[k];
+        let none = 2u; if (r.nullsFirst[k]) { none = 0u; }
+        if (column.kind === "text") {
+            const codes = column.codes; const dict = column.dict; const nulls = column.nulls;
+            let words: Vec<bytes> = [];
+            if (dict.size() <= 4 * (to - from)) {
+                for (const code of range(0, dict.size())) {
+                    words.push(orderWord({ kind: "text", v: dict.get(code) }, desc));
+                }
+            }
+            for (const i of range(from, to)) {
+                if (nulls.length > 0 && nulls[i] === 1u) { rows[i - from].push(none); continue; }
+                const code = i64(codes[i]);
+                if (words.length > 0) { rows[i - from] += words[code]; } else {
+                    rows[i - from] += orderWord({ kind: "text", v: dict.get(code) }, desc);
+                }
+            }
+            continue;
+        }
+        if (column.kind === "int") {
+            const values = column.values; const nulls = column.nulls;
+            for (const i of range(from, to)) {
+                if (nulls.length > 0 && nulls[i] === 1u) { rows[i - from].push(none); continue; }
+                let v: Value = { kind: "int", v: values[i] };
+                if (ty.kind === "temporal") { v = { kind: "temporal", v: values[i], unit: ty.unit }; }
+                rows[i - from] += orderWord(v, desc);
+            }
+            continue;
+        }
+        for (const i of range(from, to)) {
+            const v = column.value(i, ty);
+            if (v.isNull()) { rows[i - from].push(none); } else { rows[i - from] += orderWord(v, desc); }
+        }
+    }
+    return rows;
+}
+/** 1 and the order bytes of V, not NULL: orderValue, an interval as orderColumns says; complemented when DESC. */
+function orderWord(v: Value, desc: bool): bytes {
+    let word = b""; word.push(1u);
+    if (v.kind === "text" && v.v.startsWith("\u0003")) {
+        const span = intervalSpan(v.v);
+        word.push(4u); word.push(3u); orderI64(word, span[0]); orderI64(word, span[1]);
+    } else {
+        orderValue(word, v);
+    }
+    if (desc) { for (const at of range(1, word.length)) { word[at] = 255u - word[at]; } }
+    return word;
+}
+/** The rows collected, in order: their keys are sorted on the pool (orderParallel), then their columns gathered. A sort
+ * of order bytes encodes them here from its key columns, and drops those unless KEEP (a top-K's rows sort again). Only
+ * rows for a RUN keep their order bytes: held in memory, one reader takes them in order, and a top-K's rows sort again
+ * (a byte string a row, pushed on the one thread: 0.25 s of the 4M-row load). */
+function sortedBuffer(self: DiskFinite, keep: bool, run: bool): DiskSortPage {
+    const held = joinSortPages(self.buffered);
+    const n = held.batch.n;
+    const keys = held.keys; const ordinals = held.ordinals; const plan = self.plan;
+    const asof = self.asof;
+    let parts: i64 = 1; if (n >= 65536) { parts = Task.cores(); }
+    let order: Vec<i64> = [];
+    let encoded: Option<Vec<bytes>> = undefined;
+    let width = held.batch.cols.length;
+    if (self.ordered) {
+        width = plan.kids[0].out.length;
+        let tasks = n / 16384; if (tasks < 1) { tasks = 1; }
+        const pieces = tasks; const rows = held.batch; const at = width;
+        const made = Task.parallel(pieces, (p: i64): Vec<bytes> => {
+            return orderColumns(rows, at, plan, n * p / pieces, n * (p + 1) / pieces);
+        });
+        let all: Vec<bytes> = [];
+        for (const m of made) { for (const row of m) { all.push(row); } }
+        encoded = all;
+        if (keep) { width = held.batch.cols.length; }
+    } else {
+        encoded = orderedKeys(keys, plan, asof);
+    }
+    if (encoded !== undefined) {
+        const e = encoded;
+        order = orderParallel(n, parts, (a: i64, b: i64): bool => {
+            if (e[a] < e[b]) { return true; }
+            if (e[a] > e[b]) { return false; }
+            return ordinals[a] < ordinals[b];
+        });
+    } else {
+        order = orderParallel(n, parts, (a: i64, b: i64): bool => {
+            return keysBefore(keys[a], ordinals[a], keys[b], ordinals[b], plan, asof);
+        });
+    }
+    let picks: Vec<u32> = new Array(n).fill(0u);
+    let sortedKeys: Vec<Vec<Value>> = []; let sortedOrder: Vec<bytes> = [];
+    let sortedOrdinals: Vec<i64> = new Array(n).fill(0);
+    for (const i of range(0, n)) {
+        picks[i] = u64(order[i]);
+        if (!self.ordered) { sortedKeys.push(keys[order[i]]); } else if (run) { sortedOrder.push(encoded![order[i]]); }
+        sortedOrdinals[i] = ordinals[order[i]];
+    }
+    // Each column gathers on a core of its own.
+    const rows = held.batch; const chosen = picks;
+    const cols = Task.parallel(width, (c: i64): Column => {
+        const column = rows.cols[c];
+        if (rows.n > 0 && column.count() === 0) { return column; }
+        return column.gather(chosen);
+    });
+    return {
+        total: 0, batch: batchOf(cols, rows.types.slice(0, width), n), keys: sortedKeys, order: sortedOrder,
+        ordinals: sortedOrdinals
+    };
+}
+/** The collected rows as one sorted run (none when empty). */
+function flushDiskSortRun(self: mut DiskFinite, credits: ResourceContext): bool throws DbError {
+    if (self.bufferedRows === 0) { self.buffered = []; return false; }
+    const sorted = sortedBuffer(self, false, true);
+    self.buffered = [];
+    self.bufferedBytes = 0;
+    self.bufferedRows = 0;
+    writeDiskSortRun(self, credits, sorted);
+    return true;
+}
+/** The largest OFFSET+LIMIT a disk sort keeps in memory as a top-K (appendDiskSortBatch). */
+const DISK_TOP_ROWS: i64 = 65536;
+/** One sorted run of ROWS, in pages of at most pageRows rows and about pageBytes (a wider row gets a page of its own
+ * size, up to the arena's largest). */
+function writeDiskSortRun(
+    self: mut DiskFinite, credits: ResourceContext, rows: DiskSortPage
+): bool throws DbError {
+    if (self.arenas.length === 0) {
+        self.arenas.push(
+            tempPagesContext(credits, diskArenaBytes(self.budget, self.pageBytes)).mapErr(ioError)
+        );
+    }
+    let arena = self.arenas[0];
+    const start = arena.end;
+    const n = rows.batch.n;
+    let perRow = chargedBatch(rows.batch) / n; if (perRow < 1) { perRow = 1; }
+    let perPage = self.pageBytes / perRow;
+    if (perPage < 1) { perPage = 1; }
+    if (perPage > self.pageRows) { perPage = self.pageRows; }
+    let at: i64 = 0;
+    while (at < n) {
+        let end = at + perPage; if (end > n) { end = n; }
+        let total: i64 = 0; if (at === 0) { total = n; }
+        try { writeDiskSortPage(arena, credits, sortPageRange(rows, at, end), total); }
+        finally { self.arenas[0] = arena; }
+        at = end;
+    }
+    self.spans.push({start: start, end: arena.end, rows: n});
+    return true;
+}
+export function finishDiskSortRuns(
+    self: mut DiskFinite, credits: ResourceContext
+): bool throws DbError {
+    // A sort whose rows all stayed in memory (a top-K, or a few rows) is read from there: a temporary directory and a
+    // run written and read back were most of an ORDER BY ... LIMIT 1 of one row (0.39 ms, 2026-10-29).
+    if (self.arenas.length === 0) {
+        if (self.bufferedRows > 0) { self.held = sortedBuffer(self, false, false); }
+        self.buffered = []; self.bufferedBytes = 0; self.bufferedRows = 0;
+        const n = self.held.batch.n;
+        self.merge = runMerge([{start: 0, end: 0, rows: n}]);
+        self.finished = true;
+        return true;
+    }
+    flushDiskSortRun(self, credits);
+    // A pass merges up to fanIn runs: their pages (at most pageBytes, a 32nd of the state; two a run, readAhead) take
+    // half the state.
+    let fanIn = self.budget.stateBytes / (4 * self.pageBytes);
+    if (fanIn < 2) { fanIn = 2; }
+    if (fanIn > 64) { fanIn = 64; }
+    // The last pass streams to the consumer (RunMerge): a merged run written and read back was half the disk work.
+    while (self.spans.length > fanIn) {
+        const opened = tempPagesContext(credits, diskArenaBytes(self.budget, self.pageBytes)).mapErr(ioError);
+        self.arenas.push(opened);
+        const input = self.arenas[0];
+        let output = self.arenas[1];
+        let merged: Vec<DiskSortRun> = [];
+        let at: i64 = 0;
+        while (at < self.spans.length) {
+            overdue(preparedRowContext(self.ctx).deadline);
+            let group: Vec<DiskSortRun> = [];
+            while (at < self.spans.length && group.length < fanIn) { group.push(self.spans[at]); at += 1; }
+            // Keep the live file owner current on failure so cleanup retains its space credit.
+            try { merged.push(mergeDiskRuns(self, input, output, credits, group)); }
+            finally { self.arenas[1] = output; }
+        }
+        let retired = self.arenas[0];
+        try { retired.closeContext(credits); } catch (e) { self.arenas[0] = retired; throw diskFailure(e.code); }
+        self.retiredIo = addDiskIo(self.retiredIo, retired.ioReceipts());
+        self.arenas = [output];
+        self.spans = merged;
+    }
+    self.merge = runMerge(self.spans);
+    let arena = self.arenas[0];
+    arena.sealContext(credits).mapErr(ioError);
+    self.arenas[0] = arena;
+    self.finished = true;
+    return true;
+}
+/** Whether SORT is finished and its run open to read: in memory (no arena) or in its one sealed arena. */
+function diskSorted(sort: DiskFinite): bool {
+    if (!sort.finished) { return false; }
+    return sort.arenas.length === 0 || (sort.arenas.length === 1 && !sort.arenas[0].closed && sort.arenas[0].sealed);
+}
+/** Whether COLUMN is text with its dictionary sorted (codes in the order of their strings); true for any other. */
+function textSorted(column: Column): bool {
+    if (column.kind === "text") { return column.sorted; }
+    return true;
+}
+/** COLUMN, text, marked as having a dictionary in no order. */
+function unsortedText(column: Column): Column {
+    if (column.kind === "text") {
+        const codes = column.codes;
+        const dict = column.dict;
+        const nulls = column.nulls;
+        return { kind: "text", codes, dict, sorted: false, nulls };
+    }
+    return column;
+}
+export function admitDiskSort(
+    r: Rel, budget: ExecutionBudget, pageRows: i64, pageBytes: i64, asof: bool
+): i64 throws DbError {
+    if (!validBudget(budget) || r.op !== SORT || r.kids.length !== 1 || r.out.length !== r.kids[0].out.length) {
+        throw dbError({ kind: "unsupported" }, "prepared sort requires one SORT source and an unchanged output layout");
+    }
+    for (const at of range(0, r.out.length)) {
+        if (!r.out[at].ty.same(r.kids[0].out[at].ty)) { throw codecError("sort output types"); }
+    }
+    if (
+        r.exprs.length !== r.desc.length
+            || r.exprs.length !== r.nullsFirst.length
+            || pageRows <= 0
+            || pageRows > budget.stateRows
+            || pageRows > MORSEL
+            || pageBytes < 256
+            || pageBytes > budget.stateBytes / 32
+    ) {
+        throw executionLimit("sort page layout");
+    }
+    if (asof && r.exprs.length === 0) { throw codecError("sort group layout"); }
+    if (pageBytes<(diskSortMinimumPageBytes(r, asof))) {
+        throw executionLimit("sort scalar page layout");
+    }
+    return 32 * pageBytes;
+}
+export function allocateDiskSort(
+    context: PreparedRowContext,
+    r: Rel,
+    credits: ResourceContext,
+    budget: ExecutionBudget,
+    pageRows: i64,
+    pageBytes: i64,
+    asof: bool,
+    keyed: bool
+): DiskFinite throws DbError {
+    const ctx = preparedRowContext(context); overdue(ctx.deadline);
+    admitDiskSort(r, budget, pageRows, pageBytes, asof);
+    const scratch = credits.reserve(budget.stateBytes, 0).mapErr(ioError);
+    return {
+        arenas: [],
+        finished: false,
+        held: emptySortPage(),
+        retiredIo: emptyDiskIo(),
+        scratch: scratch,
+        plan: r,
+        ctx: context,
+        budget: budget,
+        pageRows: pageRows,
+        pageBytes: pageBytes,
+        rows: 0,
+        offset: 0,
+        skip: 0,
+        left: I64_MAX,
+        merge: runMerge([]),
+        pending: undefined,
+        poisoned: false,
+        closed: false,
+        asof: asof,
+        ordered: orderedSort(r, asof, keyed),
+        grants: undefined,
+        granted: 0,
+        buffered: [],
+        bufferedBytes: 0,
+        bufferedRows: 0,
+        spans: []
+    };
+}
+export function querySlice(r: Rel, ctx: Ctx, offsetFirst: bool): QuerySlice throws DbError {
+    let slice: QuerySlice = {skip: 0, left: -1};
+    let phases = [false, true];
+    if (offsetFirst) { phases = [true, false]; }
+    for (const offset of phases) {
+        let expressions = r.limit;
+        if (offset) { expressions = r.offset; }
+        if (expressions.length === 0) { continue; }
+        const value = evalRow(expressions[0], [], ctx);
+        if (value.isNull()) { continue; }
+        const count = asInt(value);
+        if (offset) { slice.skip = count; if (slice.skip < 0) { slice.skip = 0; } } else { slice.left = count; }
+    }
+    return slice;
+}
+export function takeQuerySlice(batch: Batch, slice: mut QuerySlice): Batch {
+    let from = slice.skip;
+    if (from >= batch.n) { slice.skip -= batch.n; return gatherBatch(batch, []); }
+    slice.skip = 0;
+    let to = batch.n;
+    if (slice.left >= 0 && to - from > slice.left) { to = from + slice.left; }
+    if (slice.left >= 0) { slice.left -= to - from; }
+    if (from === 0 && to === batch.n) { return batch; }
+    let keep: Vec<u32>= [];
+    for (const at of range(from, to)) { keep.push(u64(at)); }
+    return gatherBatch(batch, keep);
+}
+export function configureDiskSlice(self: mut DiskFinite): bool throws DbError {
+    const slice = querySlice(self.plan, preparedRowContext(self.ctx), true);
+    self.skip = slice.skip;
+    self.left = I64_MAX;
+    if (slice.left >= 0) { self.left = slice.left; }
+    return true;
+}
+/** External acquisition retains its own pinned query/source context; this owner sees
+ * dense prepared batches and the same sort keys, framing, runs and merge kernels. */
+export type DiskSortInput = {
+    retiredIo: IoReceipts;
+    cursor: Vec<DiskFinite>;
+    runs: i64;
+    poisoned: bool;
+    closed: bool;
+};
+export function beginDiskSortInputContext(
+    ctx: Ctx,
+    r: Rel,
+    credits: ResourceContext,
+    budget: ExecutionBudget,
+    pageRows: i64,
+    pageBytes: i64,
+    asof: bool,
+    keyed: bool
+): DiskSortInput throws DbError {
+    return beginDiskSortInputIn(
+        { kind: "plain", ctx }, r, credits, budget, pageRows, pageBytes, asof, keyed, undefined
+    );
+}
+/** Issue one VM statement snapshot before staging its child; every ordering receives
+ * the same token and evaluates keys from that snapshot through the usual SORT owner. */
+export function beginDiskStatementSortInputContext(
+    statement: StatementContext,
+    r: Rel,
+    credits: ResourceContext,
+    budget: ExecutionBudget,
+    pageRows: i64,
+    pageBytes: i64,
+    asof: bool,
+    keyed: bool,
+    grants: GrantHold
+): DiskSortInput throws DbError {
+    return beginDiskSortInputIn(
+        { kind: "statement", statement }, r, credits, budget, pageRows, pageBytes, asof, keyed, grants
+    );
+}
+function beginDiskSortInputIn(
+    context: PreparedRowContext,
+    r: Rel,
+    credits: ResourceContext,
+    budget: ExecutionBudget,
+    pageRows: i64,
+    pageBytes: i64,
+    asof: bool,
+    keyed: bool,
+    grants: Option<GrantHold>
+): DiskSortInput throws DbError {
+    let cursor = allocateDiskSort(context, r, credits, budget, pageRows, pageBytes, asof, keyed);
+    cursor.grants = grants;
+    return {retiredIo: emptyDiskIo(), cursor: [cursor], runs: 0, poisoned: false, closed: false};
+}
+export function pushDiskSortInputContext(
+    self: mut DiskSortInput, credits: ResourceContext, batch: Batch
+): bool throws DbError {
+    if (self.closed || self.poisoned || self.cursor.length !== 1) {
+        throw dbError({ kind: "invalid" }, "closed or failed prepared sort input");
+    }
+    let cursor = self.cursor[0];
+    credits.resize(cursor.scratch, cursor.budget.stateBytes, 0).mapErr(ioError);
+    self.poisoned = true;
+    // The cursor leaves the vector while it takes the batch: a copy that the vector shared copied all the rows it
+    // buffered at the first push of each batch (ClickBench Q16 over 10M rows spent 98% of its time there).
+    self.cursor = [];
+    let runs: i64 = 0;
+    try { runs = appendDiskSortBatch(cursor, credits, batch); } finally { self.cursor = [cursor]; }
+    self.runs += runs; self.poisoned = false; return runs > 0;
+}
+export function finishDiskSortInputContext(
+    self: mut DiskSortInput, credits: ResourceContext
+): DiskFinite throws DbError {
+    if (self.closed || self.poisoned || self.cursor.length !== 1) {
+        throw dbError({ kind: "invalid" }, "closed or failed prepared sort input");
+    }
+    let cursor = self.cursor[0];
+    credits.resize(cursor.scratch, cursor.budget.stateBytes, 0).mapErr(ioError);
+    self.poisoned = true;
+    try { finishDiskSortRuns(cursor, credits); } finally { self.cursor[0] = cursor; }
+    try { configureDiskSlice(cursor); } finally { self.cursor[0] = cursor; }
+    self.cursor = [];
+    self.closed = true;
+    return cursor;
+}
+export function closeDiskSortInputContext(
+    self: mut DiskSortInput, credits: ResourceContext
+): bool throws DbError {
+    if (self.closed || self.cursor.length !== 1) {
+        throw dbError({ kind: "invalid" }, "closed prepared sort input");
+    }
+    let cursor = self.cursor[0];
+    try { closeDiskFiniteContext(cursor, credits); } finally {
+        self.cursor[0] = cursor;
+        self.poisoned = cursor.poisoned;
+    }
+    self.retiredIo = addDiskIo(self.retiredIo, cursor.ioReceipts());
+    self.cursor = [];
+    self.closed = true;
+    return true;
+}
+export function pollDiskFiniteContext(
+    self: mut DiskFinite, credits: ResourceContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    if (self.closed || self.poisoned || !diskSorted(self)) {
+        throw dbError({ kind: "invalid" }, "closed, retiring or unfinished disk cursor");
+    }
+    credits.resize(self.scratch, self.budget.stateBytes, 0).mapErr(ioError);
+    if (rowCredit <= 0 || byteCredit <= 0) { return { kind: "blocked", rows: 1, bytes: 1 }; }
+    overdue(preparedRowContext(self.ctx).deadline);
+    let work: i64 = 0;
+    const width = self.plan.out.length; const keys = self.pageKeys(); const order = self.runOrder();
+    // OFFSET skips whole stretches of a page; the rows it passes are never decoded into values.
+    while (self.skip > 0 && sortLoaded(self, credits, width, keys)) {
+        const k = runSpan(self.merge, self.skip, order);
+        runTaken(self.merge, k); self.skip -= k; work += k;
+        if (work >= self.budget.workRows) { return { kind: "yield" }; }
+    }
+    if (
+        self.pending === undefined
+            && self.left > 0
+            && sortLoaded(self, credits, width, keys)
+    ) {
+        let count = rowCredit;
+        for (const cap of [self.pageRows, self.budget.outputRows, self.budget.workRows, self.left]) {
+            if (count > cap) { count = cap; }
+        }
+        // The rows in order: slices of the runs' pages, each while it comes before the other runs' heads. A slice over
+        // the caller's byte credit is cut to fewer rows (kept pending, it blocked its consumer for good).
+        let pieces: Vec<Batch> = []; let taken: i64 = 0; let used: i64 = 0;
+        while (taken < count && sortLoaded(self, credits, width, keys)) {
+            const top = self.merge.readers[self.merge.heap[0]];
+            let k = runSpan(self.merge, count - taken, order);
+            let piece = batchRange(top.page.batch, top.at, top.at + k); let cost = chargedBatch(piece);
+            while (cost > byteCredit - used && k > 1) {
+                let fewer = k * (byteCredit - used) / cost;
+                if (fewer >= k) { fewer = k - 1; }
+                if (fewer < 1) { fewer = 1; }
+                k = fewer; piece = batchRange(top.page.batch, top.at, top.at + k); cost = chargedBatch(piece);
+            }
+            if (pieces.length > 0 && cost > byteCredit - used) { break; }
+            pieces.push(piece); used += cost; taken += k; runTaken(self.merge, k);
+        }
+        let batch = pieces[0];
+        if (pieces.length > 1) { batch = oneBatch({batches: pieces, types: pieces[0].types}, pieces[0].types); }
+        batch.base = 0; batch.ids = [];
+        self.left -= taken;
+        self.pending = batch;
+    }
+    if (self.pending === undefined) { return { kind: "done" }; }
+    const batch = self.pending!;
+    const cost = chargedBatch(batch);
+    if (cost > self.budget.outputBytes) { throw executionLimit("disk output batch"); }
+    if (batch.n > rowCredit || cost > byteCredit) { return { kind: "blocked", rows: batch.n, bytes: cost }; }
+    self.pending = undefined;
+    return { kind: "batch", batch };
+}
+export function closeDiskFiniteContext(self: mut DiskFinite, credits: ResourceContext): bool throws DbError {
+    if (self.closed) { throw dbError({ kind: "invalid" }, "closed disk cursor"); }
+    if (!credits.valid(self.scratch)) {
+        throw dbError({ kind: "invalid" }, "foreign or stale disk cursor resource scope");
+    }
+    for (const arena of self.arenas) {
+        if (!arena.closed && !credits.valid(arena.lease)) {
+            throw dbError({ kind: "invalid" }, "foreign or stale disk arena resource scope");
+        }
+    }
+    // Cleanup may discard state before IO fails; only cleanup retries may then use this owner.
+    self.poisoned = true; self.pending = undefined; self.merge = runMerge([]); self.held = emptySortPage();
+    if (self.grants !== undefined) { self.grants!.give(self.granted); }
+    self.granted = 0;
+    for (const i of range(0, self.arenas.length)) {
+        let arena = self.arenas[i];
+        if (!arena.closed) {
+            try { arena.closeContext(credits); } catch (failure) { throw ioError(failure); } finally {
+                self.arenas[i] = arena;
+            }
+            self.retiredIo = addDiskIo(self.retiredIo, arena.ioReceipts());
+        }
+    }
+    self.arenas = [];
+    self.plan = rel(VALUES, [], []);
+    self.ctx = { kind: "plain", ctx: retiredDiskContext(preparedRowContext(self.ctx)) };
+    try { credits.release(self.scratch); } catch (e) { throw diskFailure(e.code); }
+    self.closed = true;
+    return true;
+}
+/** The one source of `sources`, verified as the sort `order` (verifyDiskPreparedSource). */
+function preparedSource(
+    sources: Vec<DiskFinite>,
+    order: Rel,
+    credits: ResourceContext,
+    budget: ExecutionBudget,
+    asof: bool
+): DiskFinite throws DbError {
+    if (sources.length !== 1) {
+        throw dbError({ kind: "invalid" }, "prepared physical receiver requires one source");
+    }
+    verifyDiskPreparedSource(sources[0], order, credits, budget, asof);
+    return sources[0];
+}
+function verifyDiskPreparedSource(
+    source: DiskFinite,
+    order: Rel,
+    credits: ResourceContext,
+    budget: ExecutionBudget,
+    asof: bool
+): bool throws DbError {
+    if (
+        !validBudget(budget)
+            || source.closed
+            || source.ordered
+            || source.poisoned
+            || source.rows < 0
+            || !diskSorted(source)
+            || source.asof !== asof
+            || source.pending !== undefined
+            || source.skip !== 0
+            || source.left !== I64_MAX
+            || source.offset !== 0
+            || !source.merge.fresh
+            || mergeRows(source.merge) !== source.rows
+    ) {
+        throw dbError(
+            { kind: "invalid" }, "prepared operator requires an untouched sealed sort with its declared key layout"
+        );
+    }
+    if (
+        source.budget.stateRows !== budget.stateRows
+            || source.budget.stateBytes !== budget.stateBytes
+            || source.budget.outputRows !== budget.outputRows
+            || source.budget.outputBytes !== budget.outputBytes
+            || source.budget.workRows !== budget.workRows
+            || source.pageRows <= 0
+            || source.pageRows > budget.stateRows
+            || source.pageRows > MORSEL
+            || source.pageBytes < 256
+            || source.pageBytes > budget.stateBytes / 32
+    ) {
+        throw executionLimit("prepared operator source layout");
+    }
+    credits.resize(source.scratch, source.budget.stateBytes, 0).mapErr(ioError);
+    overdue(preparedRowContext(source.ctx).deadline);
+    // Conservative exact physical identity is a bounded admission pass, not semantic
+    // optimizer equivalence; sorted rows remain in their existing arena afterwards.
+    const limit = diskPreparedPlanLimit(budget);
+    let actual = b"";
+    let expected = b"";
+    try {
+        const data = physicalPlanBytes(source.plan, limit, PLAN_NODE_LIMIT, 64);
+        actual = data;
+    } catch (error) {
+        throw codecError(error);
+    }
+    try {
+        const data = physicalPlanBytes(order, limit, PLAN_NODE_LIMIT, 64);
+        expected = data;
+    } catch (error) {
+        throw codecError(error);
+    }
+    if (actual !== expected) { throw codecError("prepared operator sort definition changed"); }
+    return true;
+}
+/** The pending batch as the next poll: done when there is none, blocked past the credits, else the batch, which
+ * leaves PENDING. */
+function pendingPoll(pending: mut Option<Batch>, rowCredit: i64, byteCredit: i64): FinitePoll {
+    if (pending === undefined) { return { kind: "done" }; }
+    const batch = pending;
+    const cost = chargedBatch(batch);
+    if (batch.n > rowCredit || cost > byteCredit) { return { kind: "blocked", rows: batch.n, bytes: cost }; }
+    pending = undefined;
+    return { kind: "batch", batch };
+}
+function diskPairedRow(
+    left: Vec<Value>, right: Vec<Value>, width: i64, hints: Vec<Type>, budget: ExecutionBudget
+): Batch throws DbError {
+    let credit: WireCredit = {used: 128, limit: budget.outputBytes};
+    for (const row of [left, right]) { for (const value of row) { wireCharge(credit, chargedValue(value)); } }
+    let output = left;
+    for (const value of right) { output.push(value); }
+    const batch = batchOfValues([output], width, hints);
+    if (chargedBatch(batch) > budget.outputBytes) { throw executionLimit("disk join output"); }
+    return batch;
+}
+/** ASOF sweeps the same sorted files, retaining one eligible right row rather than the whole side. */
+export type DiskAsofFinite = {
+    retiredIo: IoReceipts;
+    sources: Vec<DiskFinite>;
+    kind: i64;
+    comparison: i64;
+    width: i64;
+    rightWidth: i64;
+    hints: Vec<Type>;
+    budget: ExecutionBudget;
+    lease: ResourceLease;
+    deadline: Deadline;
+    group: bytes;
+    active: bool;
+    matched: bool;
+    best: Vec<Value>;
+    pending: Option<Batch>;
+    done: bool;
+    poisoned: bool;
+    closed: bool;
+};
+export function diskAsofInputPlan(r: Rel, side: i64): Rel throws DbError {
+    checkedNode(r);
+    if (r.op !== ASOF || side < 0 || side > 1) {
+        throw dbError({ kind: "invalid" }, "prepared ASOF source");
+    }
+    const child = r.kids[side];
+    let order = rel(SORT, [child], child.out);
+    let keys = r.lkeys;
+    if (side === 1) { keys = r.rkeys; }
+    order.exprs = keys;
+    order.exprs.push(r.exprs[side]);
+    for (const at of range(0, order.exprs.length)) { order.desc.push(false); order.nullsFirst.push(true); }
+    return order;
+}
+function admitDiskAsof(r: Rel, budget: ExecutionBudget): i64 throws DbError {
+    checkedNode(r);
+    if (!validBudget(budget) || budget.stateBytes < 512 || r.out.length > (budget.stateBytes - 512) / 512) {
+        throw executionLimit("disk ASOF row layout");
+    }
+    diskAsofInputPlan(r, 0);
+    diskAsofInputPlan(r, 1);
+    return 512 + 512 * r.out.length;
+}
+export function diskAsofFromSortContext(
+    r: Rel, sources: mut Vec<DiskFinite>, credits: ResourceContext, budget: ExecutionBudget
+): DiskAsofFinite throws DbError {
+    admitDiskAsof(r, budget);
+    if (sources.length !== 2) { throw dbError({ kind: "invalid" }, "prepared ASOF requires two sources"); }
+    for (const side of range(0, 2)) {
+        verifyDiskPreparedSource(sources[side], diskAsofInputPlan(r, side), credits, budget, true);
+    }
+    if (sources[0].scratch.same(sources[1].scratch)) {
+        throw dbError({ kind: "invalid" }, "prepared ASOF sources alias");
+    }
+    let deadline = preparedRowContext(sources[0].ctx).deadline;
+    const other = preparedRowContext(sources[1].ctx).deadline;
+    if (other.at > 0 && (deadline.at <= 0 || other.at < deadline.at)) { deadline.at = other.at; }
+    overdue(deadline);
+    const lease = credits.reserve(budget.stateBytes, 0).mapErr(ioError);
+    const cursor: DiskAsofFinite = {
+        retiredIo: emptyDiskIo(),
+        sources: sources,
+        kind: r.kind,
+        comparison: r.index,
+        width: r.out.length,
+        rightWidth: r.kids[1].out.length,
+        hints: types(r),
+        budget: budget,
+        lease: lease,
+        deadline: deadline,
+        group: b"",
+        active: false,
+        matched: false,
+        best: [],
+        pending: undefined,
+        done: false,
+        poisoned: false,
+        closed: false
+    };
+    sources = [];
+    return cursor;
+}
+function diskAsofKey(row: DiskSortRow): bytes throws DbError {
+    if (row.keys.length !== 3) { throw codecError("disk ASOF key width"); }
+    const key = row.keys[0].binary();
+    if (key === undefined) { throw codecError("disk ASOF group key"); }
+    return key;
+}
+function diskAsofNullable(row: DiskSortRow): bool throws DbError {
+    if (row.keys.length !== 3) { throw codecError("disk ASOF key width"); }
+    const matched = row.keys[2];
+    switch (matched.kind) {
+        case "boolean": { const nullable = matched.v; return nullable || row.keys[1].isNull(); }
+        case "null": { break; }
+        case "int": { break; }
+        case "float": { break; }
+        case "text": { break; }
+        case "blob": { break; }
+        case "decimal": { break; }
+        case "temporal": { break; }
+        case "vector": { break; }
+    }
+    throw codecError("disk ASOF NULL flag");
+}
+function diskAsofRow(self: DiskAsofFinite, left: Vec<Value>, right: Vec<Value>, matched: bool): Batch throws DbError {
+    let values = right;
+    if (!matched) { values = []; for (const at of range(0, self.rightWidth)) { values.push({ kind: "null" }); } }
+    return diskPairedRow(left, values, self.width, self.hints, self.budget);
+}
+function pollDiskAsof(
+    self: mut DiskAsofFinite, credits: ResourceContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    overdue(self.deadline);
+    let left = self.sources[0];
+    let right = self.sources[1];
+    for (const source of self.sources) { credits.resize(source.scratch, source.budget.stateBytes, 0).mapErr(ioError); }
+    let work: i64 = 0;
+    const backward = self.comparison === GE || self.comparison === GT;
+    while (self.pending === undefined && !self.done) {
+        const a = diskHead(left, credits, self.width - self.rightWidth, 3);
+        if (a === undefined) { self.done = true; break; }
+        const row = a;
+        const group = diskAsofKey(row);
+        let matched = false;
+        let chosen: Vec<Value>= [];
+        let advanceRight = false;
+        if (!(diskAsofNullable(row))) {
+            if (!self.active || group !== self.group) {
+                self.group = group;
+                self.active = true;
+                self.matched = false;
+                self.best = [];
+            }
+            const b = diskHead(right, credits, self.rightWidth, 3);
+            if (b !== undefined) {
+                const candidate = b; const rightGroup = diskAsofKey(candidate);
+                if (rightGroup < group) { advanceRight = true; }
+                else if (rightGroup === group) {
+                    if (diskAsofNullable(candidate)) {
+                        advanceRight = true;
+                    } else {
+                        const comparison = asofTimeOrder(candidate.keys[1], row.keys[1]);
+                        if (backward) {
+                            if (comparison < 0 || (comparison === 0 && self.comparison === GE)) {
+                                self.best = candidate.values;
+                                self.matched = true;
+                                advanceRight = true;
+                            }
+                        } else {
+                            if (comparison < 0 || (comparison === 0 && self.comparison === LT)) {
+                                advanceRight = true;
+                            } else {
+                                chosen = candidate.values;
+                                matched = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!advanceRight && backward) { chosen = self.best; matched = self.matched; }
+        }
+        if (advanceRight) {
+            diskAdvance(right);
+        } else {
+            if (matched || self.kind === LEFT) { self.pending = diskAsofRow(self, row.values, chosen, matched); }
+            diskAdvance(left);
+        }
+        work += 1;
+        if (self.pending === undefined && work >= self.budget.workRows) {
+            self.sources = [left, right];
+            return { kind: "yield" };
+        }
+    }
+    self.sources = [left, right];
+    return pendingPoll(self.pending, rowCredit, byteCredit);
+}
+/** The start of a disk cursor's poll: a closed or failed cursor (WHAT) fails, its state is charged, and without
+ * credit it is blocked (false). The cursor then counts as failed until its poll returns. */
+function diskPollStart(
+    closed: bool, poisoned: bool, what: string, credits: ResourceContext, lease: ResourceLease, budget: ExecutionBudget,
+    rowCredit: i64, byteCredit: i64
+): bool throws DbError {
+    if (closed || poisoned) { throw dbError({ kind: "invalid" }, `closed or failed disk ${what} cursor`); }
+    credits.resize(lease, budget.stateBytes, 0).mapErr(ioError);
+    return rowCredit > 0 && byteCredit > 0;
+}
+export function pollDiskAsofFiniteContext(
+    self: mut DiskAsofFinite, credits: ResourceContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    if (!diskPollStart(self.closed, self.poisoned, "ASOF", credits, self.lease, self.budget, rowCredit, byteCredit)) {
+        return { kind: "blocked", rows: 1, bytes: 1 };
+    }
+    self.poisoned = true;
+    const result = pollDiskAsof(self, credits, rowCredit, byteCredit);
+    self.poisoned = false;
+    return result;
+}
+export function closeDiskAsofFiniteContext(
+    self: mut DiskAsofFinite, credits: ResourceContext
+): bool throws DbError {
+    if (self.closed || !credits.valid(self.lease)) {
+        throw dbError({ kind: "invalid" }, "closed or foreign disk ASOF cursor");
+    }
+    self.poisoned = true;
+    self.pending = undefined;
+    self.best = [];
+    self.group = b"";
+    self.hints = [];
+    retireDiskSources(self.sources, self.retiredIo, credits);
+    credits.release(self.lease).mapErr(ioError);
+    self.closed = true;
+    return true;
+}
+/** A disk window cursor. A ranking window keeps only the preceding partition and order keys; a cumulative ROWS window
+ * (`running`) keeps the canonical kernel. Neither keeps the rows of a partition. */
+export type DiskWindowFinite = {
+    retiredIo: IoReceipts;
+    source: Vec<DiskFinite>;
+    plan: Rel;
+    budget: ExecutionBudget;
+    lease: ResourceLease;
+    keys: Vec<Value>;
+    partitionKeys: Vec<Value>;
+    started: bool;
+    rows: i64;
+    rank: i64;
+    dense: i64;
+    running: bool;
+    state: Vec<Acc>;
+    sqliteSum: bool;
+    previous: Option<Value>;
+    pending: Option<Batch>;
+    done: bool;
+    poisoned: bool;
+    closed: bool;
+};
+export function rankingValue(name: string, row: i64, rank: i64, dense: i64): Option<Value> {
+    if (name === "row_number") { return Value.int(row); }
+    if (name === "rank") { return Value.int(rank); }
+    if (name === "dense_rank") { return Value.int(dense); }
+    return undefined;
+}
+function sameWindowKeys(a: Vec<Value>, b: Vec<Value>, start: i64, end: i64): bool {
+    for (const i of range(start, end)) { if (orderCompare(a[i], b[i], false, true) !== 0) { return false; } }
+    return true;
+}
+/** Whether window plan `r` is a running (cumulative ROWS) window: its function is an aggregate kernel, not a ranking. */
+export function runningWindow(r: Rel): bool {
+    if (r.wins.length !== 1) { return false; }
+    const a = r.wins[0].agg;
+    return aggregateFinalizationChoice(a.name, a.star, a.distinct, a.args.length) !== undefined;
+}
+/** LAG with its default offset keeps one preceding value, independent of the partition's population. */
+export function lagWindow(r: Rel): bool {
+    if (r.wins.length !== 1) { return false; }
+    const a = r.wins[0].agg;
+    return a.name === "lag" && a.args.length === 1;
+}
+function canonicalWindowType(ty: Type): bool {
+    return ty.kind === "int"
+        || ty.kind === "float"
+        || ty.kind === "text"
+        || ty.kind === "boolean"
+        || ty.kind === "temporal";
+}
+/** Computed keys are cast once before sorting; their logical type alone does not prove their value representation. */
+function windowSortKey(x: X): X {
+    if (x.op === COL || x.op === CONST || !canonicalWindowType(x.ty)) { return x; }
+    let cast = node(CAST, [x]); cast.ty = x.ty; cast.s = x.ty.name(); return cast;
+}
+/** The SORT under a window: its first window's partition keys, then its ORDER BY. */
+export function diskWindowInputPlan(r: Rel): Rel throws DbError {
+    if (
+        r.op !== WINDOW
+            || r.kids.length !== 1
+            || r.wins.length === 0
+            || r.wins[0].order.length !== r.wins[0].desc.length
+            || r.wins[0].order.length !== r.wins[0].nullsFirst.length
+    ) {
+        throw dbError({ kind: "invalid" }, "prepared physical input requires one source");
+    }
+    const w = r.wins[0];
+    let order = rel(SORT, [r.kids[0]], r.kids[0].out);
+    for (const x of w.partition) {
+        order.exprs.push(windowSortKey(x));
+        order.desc.push(false);
+        order.nullsFirst.push(true);
+    }
+    for (const i of range(0, w.order.length)) {
+        order.exprs.push(windowSortKey(w.order[i]));
+        order.desc.push(w.desc[i]);
+        order.nullsFirst.push(w.nullsFirst[i]);
+    }
+    return order;
+}
+/** Whether column COLUMN of R holds values of one representation of type TY: a stored column of that type, or a cast to
+ * TY (castWindowKeys), seen through filters, sorts, limits and projections of columns. */
+function stableColumn(env: Env, r: Rel, column: i64, ty: Type): bool {
+    const stored = storedColumn(env, r, column);
+    if (stored !== undefined) { return stored.same(ty); }
+    if ((r.op === FILTER || r.op === SORT || r.op === LIMIT) && r.kids.length === 1) {
+        return stableColumn(env, r.kids[0], column, ty);
+    }
+    if (r.op === PROJECT && r.kids.length === 1 && column < r.exprs.length) {
+        const x = r.exprs[column];
+        if (x.op === COL) { return stableColumn(env, r.kids[0], x.a, ty); }
+        return x.op === CAST && x.ty.same(ty) && canonicalWindowType(ty);
+    }
+    return false;
+}
+/** Whether key X of the window over SOURCE sorts in one order across the external merge passes: mixed coercive
+ * comparisons need a certified common order. A key is a constant, a stable column (stableColumn), a column of a type
+ * with one representation, or a computed key of a canonical type, which windowSortKey casts. */
+function stableWindowKey(env: Env, source: Rel, x: X): bool {
+    if (x.op === CONST) { return true; }
+    if (x.op !== COL) { return canonicalWindowType(x.ty); }
+    const stored = storedColumn(env, source, x.a);
+    if (stored !== undefined) { return stored.same(x.ty); }
+    const single = x.ty.kind === "int" || x.ty.kind === "text" || x.ty.kind === "boolean" || x.ty.kind === "temporal";
+    return single || stableColumn(env, source, x.a, x.ty);
+}
+/** Window R whose key columns that are not stable (a float score of a subquery: hybrid search ranks by one) are cast to
+ * their own canonical type under it, once a row: the disk ranking refused them, and every such window failed. */
+export function castWindowKeys(env: Env, r: Rel): Rel {
+    if (r.wins.length !== 1 || r.kids.length !== 1) { return r; }
+    const source = r.kids[0];
+    let cast: Vec<bool> = [];
+    for (const i of range(0, source.out.length)) { cast.push(false); }
+    let any = false;
+    for (const x of r.wins[0].partition.concat(r.wins[0].order)) {
+        if (x.op === COL && x.a < cast.length && !stableWindowKey(env, source, x) && canonicalWindowType(x.ty)) {
+            cast[x.a] = true; any = true;
+        }
+    }
+    if (!any) { return r; }
+    let exprs: Vec<X> = [];
+    for (const i of range(0, source.out.length)) {
+        const column = colX(i, source.out[i].ty);
+        if (!cast[i]) { exprs.push(column); continue; }
+        let converted = node(CAST, [column]); converted.ty = source.out[i].ty; converted.s = source.out[i].ty.name();
+        exprs.push(converted);
+    }
+    let projected = rel(PROJECT, [source], source.out); projected.exprs = exprs; projected.est = source.est;
+    let out = r; out.kids = [projected];
+    return out;
+}
+function admitDiskWindow(env: Env, r: Rel, budget: ExecutionBudget): i64 throws DbError {
+    if (
+        !validBudget(budget)
+            || r.op !== WINDOW
+            || r.kids.length !== 1
+            || r.wins.length !== 1
+            || r.out.length !== r.kids[0].out.length + 1
+    ) {
+        throw dbError({ kind: "unsupported" }, "disk ranking requires one window over an admitted finite source");
+    }
+    const w = r.wins[0];
+    const lag = lagWindow(r);
+    if (
+        (!lag && (rankingValue(w.agg.name, 0, 0, 0) === undefined || w.framed || w.agg.args.length > 0))
+            || w.agg.star
+            || w.agg.distinct
+            || w.agg.filter.length > 0
+            || w.agg.direct.length > 0
+            || w.agg.order.length > 0
+            || w.agg.desc.length > 0
+            || w.order.length !== w.desc.length
+            || w.order.length !== w.nullsFirst.length
+    ) {
+        throw dbError({ kind: "unsupported" }, "disk window requires an unframed ranking kernel");
+    }
+    for (const i of range(0, r.kids[0].out.length)) {
+        if (!r.out[i].ty.same(r.kids[0].out[i].ty)) {
+            throw dbError({ kind: "invalid" }, "disk ranking output types");
+        }
+    }
+    const resultType = lag ? w.agg.args[0].ty : { kind: "int" };
+    if (!r.out[r.out.length - 1].ty.same(resultType)) {
+        throw dbError({ kind: "invalid" }, "disk ranking result type");
+    }
+    for (const x of w.partition.concat(w.order)) {
+        if (!stableWindowKey(env, r.kids[0], x)) {
+            throw dbError({ kind: "unsupported" }, "disk ranking key families are not proved stable");
+        }
+    }
+    if (budget.stateBytes < 512 || r.out.length > (budget.stateBytes - 512) / 512) {
+        throw executionLimit("disk ranking row layout");
+    }
+    return 512 + 512 * r.out.length;
+}
+export function allocateDiskWindowFinite(
+    env: Env, ctx: Ctx, r: Rel, credits: ResourceContext, budget: ExecutionBudget, pageBytes: i64
+): DiskWindowFinite throws DbError {
+    const running = runningWindow(r);
+    let sqliteSum = false;
+    if (running) {
+        const admission = admitDiskRunningWindow(env, ctx, r, budget, pageBytes);
+        sqliteSum = nativeWindowSum(r.wins[0].agg.name, ctx.cx, admission.decimal);
+    } else {
+        admitDiskWindow(env, r, budget);
+    }
+    const lease = credits.reserve(budget.stateBytes, 0).mapErr(ioError);
+    return {
+        retiredIo: emptyDiskIo(),
+        source: [],
+        plan: r,
+        budget: budget,
+        lease: lease,
+        keys: [],
+        partitionKeys: [],
+        started: false,
+        rows: 0,
+        rank: 1,
+        dense: 1,
+        running: running,
+        state: [new Acc()],
+        sqliteSum: sqliteSum,
+        previous: undefined,
+        pending: undefined,
+        done: false,
+        poisoned: false,
+        closed: false
+    };
+}
+/** A failed admission leaves the sealed source with its caller; success transfers ownership. */
+export function diskWindowFromSortContext(
+    env: Env, r: Rel, sources: mut Vec<DiskFinite>, credits: ResourceContext, budget: ExecutionBudget
+): DiskWindowFinite throws DbError {
+    const source = preparedSource(sources, diskWindowInputPlan(r), credits, budget, false);
+    let cursor = allocateDiskWindowFinite(
+        env, preparedRowContext(source.ctx), r, credits, budget, source.pageBytes
+    );
+    cursor.source = sources;
+    sources = [];
+    return cursor;
+}
+/** The ranking value of row `row`; the cursor keeps its keys for the next row. */
+function checkWindowKeys(plan: Rel, row: DiskSortRow): bool throws DbError {
+    const w = plan.wins[0];
+    const partition = w.partition.length;
+    const width = partition + w.order.length;
+    if (row.keys.length !== width) { throw codecError("disk ranking key layout"); }
+    for (const at of range(0, width)) {
+        let ty: Type = { kind: "int" };
+        if (at < partition) { ty = w.partition[at].ty; } else { ty = w.order[at - partition].ty; }
+        if (!row.keys[at].accepts(ty)) { throw codecError("disk ranking stored type changed"); }
+    }
+    return true;
+}
+function DiskWindowFinite.rankingStep(self: mut DiskWindowFinite, row: DiskSortRow): Value throws DbError {
+    checkWindowKeys(self.plan, row);
+    const w = self.plan.wins[0];
+    const partition = w.partition.length;
+    const width = partition + w.order.length;
+    const continuing = self.started && sameWindowKeys(self.partitionKeys, row.keys, 0, partition);
+    if (!continuing) {
+        self.partitionKeys = row.keys.slice(0, partition);
+        self.rows = 0;
+        self.rank = 1;
+        self.dense = 1;
+    }
+    if (self.rows === I64_MAX) { throw executionLimit("window partition population"); }
+    self.rows += 1;
+    if (continuing && !sameWindowKeys(self.keys, row.keys, partition, width)) {
+        self.rank = self.rows;
+        self.dense += 1;
+    }
+    let credit: WireCredit = {used: 256, limit: self.budget.stateBytes / 8};
+    for (const values of [row.values, row.keys, self.partitionKeys, self.keys]) {
+        for (const value of values) { wireCharge(credit, chargedValue(value)); }
+    }
+    self.keys = row.keys;
+    return rankingValue(w.agg.name, self.rows, self.rank, self.dense)!;
+}
+function DiskWindowFinite.lagStep(
+    self: mut DiskWindowFinite, row: DiskSortRow, source: DiskFinite
+): Value throws DbError {
+    checkWindowKeys(self.plan, row);
+    const w = self.plan.wins[0];
+    const continuing = self.started && sameWindowKeys(self.partitionKeys, row.keys, 0, w.partition.length);
+    const prior = continuing ? (self.previous ?? { kind: "null" }) : { kind: "null" };
+    const value = evalRow(w.agg.args[0], row.values, preparedRowContext(source.ctx));
+    if (!value.accepts(w.agg.args[0].ty)) { throw codecError("lag window stored type changed"); }
+    let credit: WireCredit = {used: 256, limit: self.budget.stateBytes / 8};
+    for (const values of [row.values, row.keys]) {
+        for (const cell of values) { wireCharge(credit, chargedValue(cell)); }
+    }
+    wireCharge(credit, chargedValue(prior)); wireCharge(credit, chargedValue(value));
+    self.partitionKeys = row.keys.slice(0, w.partition.length); self.previous = value;
+    return prior;
+}
+/** The value of running window row `row`: the partition's kernel stepped by it, then finished. */
+function DiskWindowFinite.runningStep(
+    self: mut DiskWindowFinite, row: DiskSortRow, source: DiskFinite
+): Value throws DbError {
+    const w = self.plan.wins[0];
+    const partition = w.partition.length;
+    if (!self.started || !sameWindowKeys(self.partitionKeys, row.keys, 0, partition)) {
+        self.state = [new Acc()];
+        self.partitionKeys = row.keys.slice(0, partition);
+    }
+    let args: Vec<Value>= [];
+    for (const x of w.agg.args) {
+        const value = evalRow(x, row.values, preparedRowContext(source.ctx));
+        if (valueWireSize(value, source.pageBytes) === undefined) {
+            throw executionLimit("running window carrier");
+        }
+        if (!value.accepts(x.ty)) { throw codecError("running window stored type changed"); }
+        args.push(value);
+    }
+    if (w.agg.star) { args = [{ kind: "null" }]; }
+    // The state is taken out of its cell before it changes: a copy left in the cell shares its buffers, and a merge would
+    // copy them every row. It goes back below (self.state = [acc]).
+    const definition = aggregate(w.agg.name, w.agg.star)!; let acc = self.state[0]; self.state = [];
+    let value: Value = { kind: "null" };
+    if (self.sqliteSum) {
+        // Native SumCtx uses fixed scalar fields and compensation; the ordinary checkpoint
+        // codec deliberately refuses it. Its admitted shell stays under this cursor's lease.
+        stepWindowSum(acc, args[0]);
+        try {
+            const result = finishWindowSum(acc, w.agg.name);
+            value = result;
+        } catch (error) {
+            throw aggregateFailure(error);
+        }
+    } else {
+        let leaf = new Acc();
+        if (definition.nulls || w.agg.star || !args[0].isNull()) {
+            if (definition.step === 11) {
+                try { metricDecodeScratchBytes(args[0], self.budget.stateBytes); } catch (error) { throw error; }
+            }
+            step(leaf, definition.step, args);
+        }
+        mergeAcc(acc, leaf, definition.step);
+        try {
+            aggregateKernelSize(w.agg.name, w.agg.star, w.agg.args.length, acc, self.budget.stateBytes / 16);
+        } catch (error) {
+            throw error;
+        }
+        try { value = definition.finish(acc, [], preparedRowContext(source.ctx).cx); } catch (error) {
+            throw aggregateFailure(error);
+        }
+    }
+    let stateCredit: WireCredit = {used: 256, limit: self.budget.stateBytes / 8};
+    for (const key of self.partitionKeys) { wireCharge(stateCredit, chargedValue(key)); }
+    self.state = [acc];
+    return value;
+}
+function pollDiskWindow(
+    self: mut DiskWindowFinite, credits: ResourceContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    let source = self.source[0];
+    overdue(preparedRowContext(source.ctx).deadline);
+    credits.resize(source.scratch, source.budget.stateBytes, 0).mapErr(ioError);
+    if (self.pending === undefined && !self.done) {
+        let rows: Vec<Vec<Value>> = [];
+        let count = rowCredit;
+        for (const cap of [self.budget.outputRows, self.budget.workRows]) { if (count > cap) { count = cap; } }
+        let limit = byteCredit; if (limit > self.budget.outputBytes) { limit = self.budget.outputBytes; }
+        let delivery: WireCredit = {used: 128 + 32 * self.plan.out.length, limit: self.budget.outputBytes};
+        while (rows.length < count && !self.done) {
+            const next = diskHead(source, credits, source.plan.out.length, source.pageKeys());
+            if (next === undefined) {
+                self.done = true;
+            } else {
+                const row = next;
+                // Reserve a row before changing rank/lag state: a row that does not fit remains at the input head.
+                let cost: i64 = 128;
+                for (const value of row.values) { cost += chargedValue(value); }
+                if (self.previous !== undefined) { cost += chargedValue(self.previous!); }
+                if (rows.length > 0 && cost > limit - delivery.used) { break; }
+                wireCharge(delivery, cost);
+                let output = row.values;
+                if (self.running) {
+                    output.push(self.runningStep(row, source));
+                } else if (lagWindow(self.plan)) {
+                    output.push(self.lagStep(row, source));
+                } else {
+                    output.push(self.rankingStep(row));
+                }
+                rows.push(output);
+                self.started = true;
+                diskAdvance(source);
+            }
+        }
+        if (rows.length > 0) {
+            const batch = batchOfValues(rows, self.plan.out.length, types(self.plan));
+            if (chargedBatch(batch) > self.budget.outputBytes) {
+                throw executionLimit("disk window output");
+            }
+            self.pending = batch;
+        }
+    } self.source[0] = source;
+    if (self.pending === undefined) {
+        return { kind: "done" };
+    } const batch = self.pending!; const cost = chargedBatch(batch); if (batch.n > rowCredit || cost > byteCredit) {
+        return { kind: "blocked", rows: batch.n, bytes: cost };
+    } self.pending = undefined; return { kind: "batch", batch };
+}
+export function pollDiskWindowFiniteContext(
+    self: mut DiskWindowFinite, credits: ResourceContext, rowCredit: i64, byteCredit: i64
+): FinitePoll throws DbError {
+    if (!diskPollStart(self.closed, self.poisoned, "window", credits, self.lease, self.budget, rowCredit, byteCredit)) {
+        return { kind: "blocked", rows: 1, bytes: 1 };
+    }
+    self.poisoned = true;
+    const result = pollDiskWindow(self, credits, rowCredit, byteCredit);
+    self.poisoned = false;
+    return result;
+}
+export function closeDiskWindowFiniteContext(
+    self: mut DiskWindowFinite, credits: ResourceContext
+): bool throws DbError {
+    if (self.closed || !credits.valid(self.lease)) {
+        throw dbError({ kind: "invalid" }, "closed disk window cursor");
+    }
+    self.poisoned = true;
+    self.pending = undefined;
+    self.keys = [];
+    self.state = [];
+    self.previous = undefined;
+    self.partitionKeys = [];
+    retireDiskSources(self.source, self.retiredIo, credits);
+    self.plan = rel(VALUES, [], []);
+    credits.release(self.lease).mapErr(ioError);
+    self.closed = true;
+    return true;
+}
+export function nativeWindowSum(name: string, cx: Cx, decimal: bool): bool {
+    return cx.dialect.name === "sqlite" && (name === "sum" || name === "avg" || name === "total") && !decimal;
+}
+type DiskRunningAdmission = {minimumStateBytes: i64; decimal: bool;};
+function admitDiskRunningWindow(
+    env: Env, ctx: Ctx, r: Rel, budget: ExecutionBudget, pageBytes: i64
+): DiskRunningAdmission throws DbError {
+    if (
+        !validBudget(budget)
+            || r.op !== WINDOW
+            || r.kids.length !== 1
+            || r.wins.length !== 1
+            || r.out.length !== r.kids[0].out.length + 1
+    ) {
+        throw dbError({ kind: "unsupported" }, "disk running window requires one aggregate");
+    }
+    const w = r.wins[0];
+    const a = w.agg;
+    if (
+        !w.framed
+            || !w.rows
+            || w.start !== undefined
+            || w.end === undefined
+            || w.end!.direction !== 0
+            || a.filter.length > 0
+            || a.direct.length > 0
+            || a.order.length > 0
+            || a.desc.length > 0
+            || !aggregateKernelSupported(a.name, a.star, a.distinct, a.args.length)
+            || w.order.length !== w.desc.length
+            || w.order.length !== w.nullsFirst.length
+    ) {
+        throw dbError(
+            { kind: "unsupported" }, "disk running window requires ROWS UNBOUNDED PRECEDING through CURRENT ROW"
+        );
+    }
+    const end = windowBound(w.end, true, { kind: "int" }, ctx);
+    if (end === undefined || asInt(end) !== 0) {
+        throw dbError({ kind: "unsupported" }, "disk running window requires a zero current-row bound");
+    }
+    for (const i of range(0, r.kids[0].out.length)) {
+        if (!r.out[i].ty.same(r.kids[0].out[i].ty)) {
+            throw dbError({ kind: "invalid" }, "disk running output layout");
+        }
+    }
+    // Stable stored types let SQLite select its native storage-value sum policy before output.
+    for (const xs of [w.partition, w.order, a.args]) {
+        for (const x of xs) {
+            if (x.op === CONST) {
+                if (valueWireSize(x.v, pageBytes) === undefined) {
+                    throw executionLimit("running window constant carrier");
+                }
+            } else {
+                if (x.op !== COL) {
+                    throw dbError(
+                        { kind: "unsupported" }, "disk running expressions require stored columns or constants"
+                    );
+                }
+                const stored = storedColumn(env, r.kids[0], x.a);
+                if (stored === undefined || !stored.same(x.ty)) {
+                    throw dbError({ kind: "unsupported" }, "disk running input type is not proved stable");
+                }
+            }
+        }
+    }
+    let decimal = false;
+    if (a.args.length > 0) {
+        const x = a.args[0];
+        decimal = x.ty.kind === "decimal";
+        if (x.op === CONST) { decimal = x.v.kind === "decimal"; }
+    }
+    let reservation: WireCredit = {used: 512, limit: budget.stateBytes};
+    let matrix: i64 = 0;
+    try {
+        const bytes = aggregateKernelMatrixBytes(a.name, a.star, a.args.length, budget.stateBytes);
+        matrix = bytes;
+    } catch (error) {
+        throw error;
+    }
+    if (matrix > budget.stateBytes / 4) { throw executionLimit("running window matrix overlap"); }
+    wireCharge(reservation, 2048);
+    wireCharge(reservation, 4 * matrix);
+    const definition = aggregate(a.name, a.star)!;
+    if (definition.step === 11) {
+        const bytes = aggregateKernelOverlapBytes(
+            a.name,
+            a.star,
+            a.args.length,
+            budget.stateBytes / 16,
+            pageBytes,
+            budget.outputBytes,
+            reservation.limit - reservation.used
+        );
+        wireCharge(reservation, bytes);
+    }
+    return {minimumStateBytes: reservation.used, decimal: decimal};
+}
+
+/** Evaluate a row-free bound once; direction stays separate until its amount is validated. */
+export function windowBound(
+    bound: Option<FrameBound>, rows: bool, keyType: Type, ctx: Ctx
+): Option<Value> throws DbError {
+    const b = bound;
+    if (b === undefined) { return undefined; } else {
+        let v = evalRow(b.amount, [], ctx);
+        if (v.isNull()) { throw dbError({ kind: "null_value" }, "a frame offset must not be NULL"); }
+        // RANGE over a date or time: the offset is an interval, signed by its direction.
+        if (!rows && keyType.kind === "temporal" && v.kind === "text") {
+            let enc = asText(v);
+            if (!isInterval(enc)) {
+                match (parseInterval(enc)) {
+                    Option.some(e) => { enc = e; }
+                    Option.none() => {
+                        throw dbError({ kind: "invalid_text" }, `invalid input syntax for type interval: "${enc}"`);
+                    }
+                }
+            }
+            const p = intervalParts(enc);
+            if (p[0] < 0 || p[1] < 0 || p[2] < 0) {
+                throw dbError({ kind: "invalid_offset" }, "invalid preceding or following size in window function");
+            }
+            if (b.direction < 0) { return Value.text(interval(0 - p[0], 0 - p[1], 0 - p[2])); }
+            return Value.text(enc);
+        }
+        if (v.kind === "text" && (b.amount.op === CONST || b.amount.op === PARAM)) {
+            if (ctx.dialect.affinity) { v = numberOf(asText(v)) ?? { kind: "null" }; }
+            else {
+                let declared = keyType.name();
+                if (keyType.kind === "decimal") { declared = "NUMERIC"; }
+                if (rows) { declared = "BIGINT"; }
+                v = castTo(v, declared, ctx.dialect);
+            }
+        }
+        if (
+            !rows
+                && !ctx.dialect.affinity
+                && (
+                    (keyType.kind === "int" && v.kind !== "int" && !v.isNull())
+                        || (keyType.kind === "decimal" && v.kind === "float")
+                )
+        ) {
+            throw dbError({ kind: "unsupported" }, "RANGE offset type is incompatible with its ordering expression");
+        }
+        match (v) {
+            Value.int(n) => {
+                if (n >= 0) { if (b.direction < 0) { return Value.int(-n); } return v; }
+            }
+            Value.float(f) => {
+                if (!rows && f >= 0.0) {
+                    if (b.direction < 0) { return Value.float(-f); }
+                    return v;
+                }
+            }
+            Value.decimal(d) => {
+                if (!rows && !decNegative(d)) {
+                    if (b.direction < 0) { return Value.decimal(decNeg(d)!); }
+                    return v;
+                }
+            }
+            Value.null() => {}
+            Value.text(t) => {}
+            Value.boolean(flag) => {}
+            Value.vector(xs) => {}
+            Value.blob(blobValue) => {}
+            Value.temporal(raw, u) => {}
+        }
+    }
+    let required = "non-null nonnegative number"; if (rows) { required = "non-null nonnegative integer"; }
+    throw dbError({ kind: "invalid_offset" }, `a frame offset must be a ${required}`);
+}

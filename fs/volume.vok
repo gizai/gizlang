@@ -1,0 +1,1542 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Files and objects are deterministic clients of the same committed range. This
+// owner restores both catalogs at one snapshot cut and never exposes proposals.
+
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Crypto from "vok/crypto";
+import * as Codec from "@vok/storage/codec";
+import {
+    Disk,
+    NativePages,
+    ResourceContext,
+    ResourceLease,
+    Resources,
+    resources,
+    hostPolicy,
+    pageFiles
+} from "@vok/storage/disk";
+import * as FS from "./fs.vok";
+import * as Object from "@vok/storage/object";
+import * as Raft from "./raft.vok";
+import * as Store from "@vok/storage/store";
+import * as Protocol from "./protocol.vok";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Snapshot from "./snapshot.vok";
+import {Catalog, nativeCatalog, writeNativeCatalog} from "@vok/storage/catalog";
+
+import {Durability} from "@vok/storage/store";
+import * as Journal from "vok/journal";
+import * as Access from "@vok/storage/access";
+import {} from "./volumepages.vok";
+import {} from "./volumeroots.vok";
+import {} from "./volumeraft.vok";
+import {} from "./volumemutate.vok";
+import {} from "./volumerepair.vok";
+import {} from "./volumecollect.vok";
+import {} from "./volumeserve.vok";
+import {} from "./volumeclient.vok";
+type Observation = {token: FS.SessionToken; generation: i64; seen: i64;};
+/** What a node has shown to each session: the sessions' tokens, generations and the position each saw. */
+export type Observer = {term: i64; last: i64; after: bytes; rows: Catalog<Observation>;};
+type FsCompletion = {index: i64; outcome: FS.Outcome;};
+// The outcomes of the last applied filesystem commands: each caller of a batch reads its own index.
+/** The result of staging a command at its log position: its outcome, and early when it settled without a proposal (Volume.stage). */
+export type Staged = {early: bool; outcome: FS.Outcome;};
+/** A stored write's bytes and their identity, which a node keeps as a blob (Volume.keep). */
+export type Kept = {blob: Store.Identity; data: bytes;};
+/** A change that a mount may hold in its cache (Client.changes): the attributes or bytes of an inode (inode >= 0), a
+ * name of a directory (name !== ""), or a recall (inode < 0, name ""): session wants the names of directory parent,
+ * which another session holds (FS.Op.delegate); the holder commits what it answered and gives them back. serial
+ * numbers the changes of this node; session made it. */
+export type Change = {serial: i64; session: string; inode: i64; parent: i64; name: string;};
+/** The last MAX_CHANGES changes of this node, oldest first; next: the serial of the next one. */
+type ChangeFeed = {next: i64; items: Vec<Change>;};
+/** A page of changes: first, the serial of the oldest this node still has (a mount that needs older ones lost them);
+ * through, the last serial the page examined. The changes of the asking session are left out. */
+export type Changes = {first: i64; next: i64; through: i64; items: Vec<Change>;};
+const MAX_CHANGES: i64 = 4096;
+const CHANGES_PAGE: i64 = 128;
+/** The method name of the change feed (Client.changes). */
+export const CHANGES = "changes";
+function noChanges(): Vec<Change> { const none: Vec<Change> = []; return none; }
+function inodeChange(inode: i64): Change { return { serial: 0, session: "", inode, parent: -1, name: "" }; }
+/** Asks the holders of the delegated directories that refused COMMAND (EAGAIN) to give them back (Change). */
+export function Volume.noteRecalls(self: Volume, command: FS.Command, outcome: Settled<FS.Outcome>): void {
+    if (outcome.failed !== undefined || outcome.done!.error !== FS.EAGAIN) { return; }
+    for (const id of FS.blockedBy(self.fs, command)) { self.noteRecall(id, command.session); }
+}
+/** EAGAIN while another session holds the names of directory ID: they may differ from what it answered. Its holder is
+ * asked to give them back, and the reader asks again (Fuse). */
+export function Volume.undelegated(self: Volume, id: i64, token: FS.SessionToken): bool throws string {
+    if (!FS.delegatedElsewhere(self.fs, id, token.session)) { return true; }
+    self.noteRecall(id, token.session);
+    throw `${FS.EAGAIN}`;
+}
+/** Queues in the change feed a recall of directory ID: the session that holds its names must give them back to session. */
+export function Volume.noteRecall(self: Volume, id: i64, session: string): void {
+    Memory.update(self.transport().changes, (feed: mut ChangeFeed): bool => {
+        feed.items.push({ serial: feed.next, session, inode: -1, parent: id, name: "" });
+        feed.next += 1;
+        if (feed.items.length >= 2 * MAX_CHANGES) {
+            feed.items = feed.items.slice(feed.items.length - MAX_CHANGES, feed.items.length);
+        }
+        return true;
+    });
+    self.transport().changed.store(Memory.load(self.transport().changes).next);
+}
+function nameChange(parent: i64, name: string): Change { return { serial: 0, session: "", inode: -1, parent, name }; }
+/** The changes of OP that mounts may hold: names and inodes. A write by handle names its inode (-handle by inode). */
+function changedBy(fs: FS.State, op: FS.Op): Vec<Change> {
+    switch (op.kind) {
+        case "create": {
+            const parent = op.parent;
+            const name = op.name;
+            return [nameChange(parent, name), inodeChange(parent)];
+        }
+        case "createOpen": {
+            const parent = op.parent; const name = op.name;
+            return [nameChange(parent, name), inodeChange(parent)];
+        }
+        case "link": {
+            const inode = op.inode; const parent = op.parent; const name = op.name;
+            return [nameChange(parent, name), inodeChange(parent), inodeChange(inode)];
+        }
+        case "clone": {
+            const parent = op.parent;
+            const name = op.name;
+            return [nameChange(parent, name), inodeChange(parent)];
+        }
+        case "copyFile": { const target = op.target; return [inodeChange(target)]; }
+        case "unlink": {
+            const parent = op.parent;
+            const name = op.name;
+            return [nameChange(parent, name), inodeChange(parent)];
+        }
+        case "rename": {
+            const parent = op.parent;
+            const name = op.name;
+            const targetParent = op.targetParent;
+            const targetName = op.targetName;
+            return [
+                nameChange(parent, name),
+                nameChange(targetParent, targetName),
+                inodeChange(parent),
+                inodeChange(targetParent)
+            ];
+        }
+        case "chmod": { const inode = op.inode; return [inodeChange(inode)]; }
+        case "chown": { const inode = op.inode; return [inodeChange(inode)]; }
+        case "xattr": { const inode = op.inode; return [inodeChange(inode)]; }
+        case "setxattr": { const inode = op.inode; return [inodeChange(inode)]; }
+        case "setattr": { const inode = op.inode; return [inodeChange(inode)]; }
+        case "write": { const handle = op.handle; return handleChange(fs, handle); }
+        case "store": { const handle = op.handle; return handleChange(fs, handle); }
+        case "truncate": { const handle = op.handle; return handleChange(fs, handle); }
+        case "punch": { const handle = op.handle; return handleChange(fs, handle); }
+        case "open": { break; }
+        case "close": { break; }
+        case "lock": { break; }
+        case "endSession": { break; }
+        case "openFile": {
+            const inode = op.inode;
+            const truncate = op.truncate;
+            if (truncate) { return [inodeChange(inode)]; }
+            break;
+        }
+        case "lockOwned": { break; }
+        case "closeOwned": { break; }
+        case "releaseLocks": { break; }
+        case "endOwner": { break; }
+        case "access": { break; }
+        case "lockWait": { break; }
+        case "cancelLock": { break; }
+        case "session": { break; }
+        case "make": {
+            const parent = op.parent;
+            const name = op.name;
+            return [nameChange(parent, name), inodeChange(parent)];
+        }
+        case "reserve": { break; }
+        case "delegate": { break; }
+        case "tier": { const inode = op.inode; return [inodeChange(inode)]; }
+        case "band": { return [inodeChange(1)]; }
+        case "junction": {
+            const parent = op.parent;
+            const name = op.name;
+            return [nameChange(parent, name), inodeChange(parent)];
+        }
+        case "moving": { break; }
+        case "batch": {
+            const ops = op.ops;
+            let all: Vec<Change> = [];
+            for (const sub of ops) { for (const c of changedBy(fs, sub)) { all.push(c); } }
+            return all;
+        }
+    }
+    return noChanges();
+}
+function handleChange(fs: FS.State, handle: i64): Vec<Change> {
+    if (handle < 0) { return [inodeChange(-handle)]; }
+    const inode = FS.inodeOfHandle(fs, handle);
+    if (inode < 0) { return noChanges(); }
+    return [inodeChange(inode)];
+}
+/** Notes the changes of COMMAND, which applied with no error, for the mounts (Client.changes). */
+export function Volume.noteChanges(self: Volume, command: FS.Command): void {
+    const changes = changedBy(self.fs, command.op); if (changes.length === 0) { return; }
+    Memory.update(self.transport().changes, (feed: mut ChangeFeed): bool => {
+        for (const c of changes) {
+            let change = c;
+            change.serial = feed.next;
+            change.session = command.session;
+            feed.next += 1;
+            feed.items.push(change);
+        }
+        // In place, and cut by half the feed at a time: a copy of the feed for each command cost as much as the command.
+        if (feed.items.length >= 2 * MAX_CHANGES) {
+            feed.items = feed.items.slice(feed.items.length - MAX_CHANGES, feed.items.length);
+        }
+        return true;
+    });
+    self.transport().changed.store(Memory.load(self.transport().changes).next);
+}
+/** The serial of the next change of this node (ChangeFeed.next), for the connections that hold a CHANGES request
+ * until a change comes (node.vok answer): a mount learns of a change at once, with one request each CHANGES_WAIT_MS
+ * when nothing changes. */
+export function Volume.changeSignal(self: Volume): Task.Cell<i64> { return self.transport().changed; }
+/** How long a changes request waits for a change before its answer goes back, in milliseconds. */
+export const CHANGES_WAIT_MS: i64 = 1000;
+/** True when the CHANGES answer PAGE to the request REQUEST goes back now: a first request (after < 0), a page with
+ * changes, or one that moved past the changes of the asking session. A bad body goes back too, as its error. */
+export function changesReady(request: bytes, page: bytes): bool {
+    let q = Codec.reader(request); const after = q.int64(); if (q.bad || after < 0) { return true; }
+    let r = Codec.reader(page);
+    const first = r.int64();
+    const next = r.int64();
+    const through = r.int64();
+    const count = r.int64();
+    return r.bad || count > 0 || through > after || next <= after;
+}
+/** The changes after serial AFTER that session OWN did not make, from CHANGES_PAGE at most; none for AFTER < 0 (a mount
+ * that starts learns where to start). OWN is the bound session (principalSession), as commands carry it. A change of a
+ * file that is still there names its folder as parent (as of FS now), for the watches of that folder (Fuse watch). */
+export function changesAfter(feed: ChangeFeed, after: i64, own: string, fs: FS.State): bytes {
+    let first = feed.next;
+    if (feed.items.length > 0) { first = feed.items[0].serial; }
+    let items: Vec<Change> = [];
+    let through = feed.next - 1;
+    if (after >= 0) {
+        let at = after + 1 - first;
+        if (at < 0) { at = 0; }
+        let examined: i64 = 0;
+        through = after;
+        while (at < feed.items.length && examined<CHANGES_PAGE) {
+            const c = feed.items[at];
+            if (c.session !== own) { items.push(withFolder(fs, c)); }
+            through = c.serial;
+            examined += 1;
+            at += 1;
+        }
+    }
+    let out = b"";
+    Codec.writeInt(out, first);
+    Codec.writeInt(out, feed.next);
+    Codec.writeInt(out, through);
+    Codec.writeInt(out, items.length);
+    for (const c of items) {
+        Codec.writeInt(out, c.serial);
+        Codec.writeInt(out, c.inode);
+        Codec.writeInt(out, c.parent);
+        Codec.writeText(out, c.name);
+    }
+    return out;
+}
+function withFolder(fs: FS.State, c: Change): Change {
+    if (c.inode < 0 || c.parent >= 0) { return c; }
+    try {
+        const inode = FS.stat(fs, c.inode);
+        if (inode.kind !== "directory") { let named = c; named.parent = inode.parent; return named; }
+    } catch { /* no such inode: c as it is, below */ }
+    return c;
+}
+/** The projected state of a leader's staged proposals first..last of one term, which applyCommitted adopts when the same entries commit instead of applying them again. */
+export type Projection = {
+    first: i64;
+    last: i64;
+    term: i64;
+    fs: FS.State;
+    roots: Ref<Lifecycle.RootIndex>;
+    lifecycle: Lifecycle.State;
+    outcomes: Vec<FS.Outcome>;
+};
+/** The runtime state of a node's sessions: the observer, the completions of applied commands, the leader's projection, and the stale sessions to expire at once (Volume.fenceOpenSessions). */
+export type SessionRuntime = {
+    observer: Observer; completions: Vec<FsCompletion>; projection: Option<Projection>; stale: Vec<FS.Session>;
+};
+/** An object request in flight: its id, digest, outcome, principal and intents. */
+export type ObjectOperation = {
+    id: string;
+    digest: bytes;
+    outcome: Object.Outcome;
+    principal: Access.Principal;
+    revision: i64;
+    intents: Vec<Access.Intent>;
+    requestTime: i64;
+};
+/** A message to the actor of a range: a tick, a request that came in, or a peer's answer. */
+export type Message = | {
+    kind: "tick";
+} | {
+    kind: "incoming";
+    request: Protocol.Request;
+    reply: Protocol.MailboxReply;
+    known: Option<Store.Identity>;
+} | {
+    kind: "outgoing";
+    serial: i64;
+    result: PeerAnswer;
+};
+/** The answer of a peer job: its bytes (value), or the failure that ended it (failed). */
+export type PeerAnswer = { value: Option<bytes>; failed: Option<string>; };
+/** known: the identity of a stored write's bytes, hashed as the request arrived (Volume.arriving), or none. */
+export type Pending = {request: Protocol.Request; reply: Protocol.MailboxReply; known: Option<Store.Identity>;};
+// kept: blobs whose bytes came in the log, written with no sync (Store.Local.keep); synced before the log drops them.
+// heard: when this node last took an append of the current leader (Volume.vote). lease, leaseTerm: until when
+// the leader of that term serves reads with no quorum round (Volume.quorum).
+/** The nodes that the placement of new and moved bytes avoids (Volume.byteOwners): a node whose disk is FULL_PERCENT
+ * full or more, and a node that missed DOWN_MISSES probes in a row. The leader probes each active node every PROBE_MS
+ * on a task of its own (Volume.probeNodes), and keeps the answer in memory: a new leader probes again. Scrub then
+ * copies the bytes of an avoided node to the others, and drops its copies (Volume.trimRoot): a full disk gets space
+ * back, and the bytes of a lost node get their copies back. */
+type Avoidance = {nodes: Vec<string>; misses: Map<string, i64>; probed: i64;};
+/** The interval in milliseconds between the leader's probes of the disk space of each active node. */
+export const PROBE_MS: i64 = 10000;
+const FULL_PERCENT: i64 = 90;
+/** The probes in a row that a node must miss before the leader avoids it as down. */
+export const DOWN_MISSES: i64 = 6;
+/** The method name of the disk space probe, which a node answers with its total and available bytes. */
+export const SPACE = "space";
+/** Regions are node sites (Store.Backend.site). The leader counts the writes of each site's clients (Volume.noteSite)
+ * in windows of HOME_WINDOW_MS, and after HOME_STAY_MS as leader hands the range toward the site that writes most
+ * (Volume.steerHome): MOVING is the voters of the change it runs toward that site, empty when none. In memory only:
+ * a new leader (TERM, since SINCE) counts again. */
+export type Locality = {term: i64; since: i64; window: i64; writes: Map<string, i64>; moving: Vec<i64>;};
+/** An empty locality record: no term, start or window, no counted writes, and no move under way. */
+export function newLocality(): Locality { return Locality(0, 0, 0, new Map<string, i64>(), []); }
+/** The length in milliseconds of a window in which the leader counts the writes of each site. */
+export const HOME_WINDOW_MS: i64 = 60000;
+/** How long in milliseconds a leader must keep its range before it may hand the range to the site that writes most. */
+export const HOME_STAY_MS: i64 = 300000;
+/** The fewest writes that a site must count in a window before it can become the home of a range. */
+export const HOME_MIN_WRITES: i64 = 64;
+/** The most sites whose writes a leader counts; a new site is not counted once this many are. */
+export const COUNTED_SITES: i64 = 64;
+/** A request of a client of a site (Client.inSite): NEAR carries the site, the least applied position the client saw
+ * (its floor) and the inner request. A node of the client's site answers a read (nearReadable) with no leader round
+ * when it applied the floor and heard its leader within NEAR_LAG_MS; otherwise it refuses with NEAR_MISS and the client
+ * asks the leader. So a client reads its own writes and what an open showed it, and other writes at most about
+ * NEAR_LAG_MS late. */
+export const NEAR = "near";
+/** The error of a read that the near node cannot answer; the client then asks the leader. */
+export const NEAR_MISS = "Raft read: the near node cannot answer";
+/** The most a near node may lag its leader, in milliseconds, and still answer a read alone. */
+export const NEAR_LAG_MS: i64 = 1000;
+/** The method name by which a leader tells each other voter that it gave up its leadership (Volume.handOver). */
+export const YIELDED = "yielded";
+/** The method name by which a leadership transfer names the voter that campaigns at its next tick (Volume.handOver). */
+export const LEAD = "lead";
+type Near = {site: string; floor: i64; request: Protocol.Request;};
+/** Decodes the NEAR envelope of REQUEST into its site, floor and inner request; none when REQUEST is not NEAR or the envelope is malformed. */
+export function nearOf(request: Protocol.Request): Option<Near> {
+    if (request.method !== NEAR || request.peer !== 0) { return undefined; }
+    let r = Codec.reader(request.data);
+    const site = r.textWithin(256);
+    const floor = r.int64();
+    const method = r.textWithin(64);
+    const data = r.blob();
+    if (r.bad || !r.done() || floor < 0 || method.byteLength === 0 || method === NEAR) { return undefined; }
+    let inner = request;
+    inner.method = method;
+    inner.data = data;
+    return Near(site, floor, inner);
+}
+/** The request that a NEAR envelope carries, or REQUEST. */
+function innerRequest(request: Protocol.Request): Protocol.Request {
+    const near = nearOf(request);
+    if (near !== undefined) { return near.request; } else { return request; }
+}
+/** Whether METHOD is a read that a near node answers alone: lookup, stat, fstat, getxattr, listxattr, list, read or readInode. */
+export function nearReadable(method: string): bool {
+    return method === "lookup"
+        || method === "stat"
+        || method === "fstat"
+        || method === "getxattr"
+        || method === "listxattr"
+        || method === "list"
+        || method === "read"
+        || method === "readInode";
+}
+/** The transport state of a volume on this node: its local store, caches, network and peer connections, snapshots, avoided nodes, locality and leader lease. */
+export type TransportState = {
+    stripes: Ref<StripeWork>;
+    local: Store.Local;
+    avoid: Ref<Avoidance>;
+    locality: Ref<Locality>;
+    changed: Task.Cell<i64>;
+    network: ResourceContext;
+    peers: Ref<Protocol.ConnectionPool>;
+    incoming: Ref<Option<Snapshot.Incoming>>;
+    incomingSerial: i64;
+    bytes: Ref<Store.ImmutableCache>;
+    snapshots: Map<i64, Raft.Snapshot>;
+    snapshotTerm: i64;
+    kept: Ref<Map<string, Kept>>;
+    named: Ref<Vec<Store.Identity>>;
+    flying: Ref<Vec<PeerWork>>;
+    heard: i64;
+    lease: i64;
+    leaseTerm: i64;
+    changes: Ref<ChangeFeed>;
+};
+/** One replicated range of a volume on this node: its Raft node, its file system, objects, lifecycle and transport. */
+export type Volume = {
+    raft: Raft.Node;
+    fs: FS.State;
+    objects: Object.State;
+    objectOperations: Catalog<ObjectOperation>;
+    lifecycle: Lifecycle.State;
+    admitted: Task.Cell<Vec<Protocol.Endpoint>>;
+    applied: i64;
+    contact: i64;
+    timeout: i64;
+    mailbox: Task.Channel<Message>;
+    pending: Vec<Pending>;
+    serial: i64;
+    rootIndex: Ref<Lifecycle.RootIndex>;
+    objectOperationBytes: i64;
+    objectOperationOldest: i64;
+    collector: Option<Ref<CollectionSession>>;
+    sessionRuntime: Ref<SessionRuntime>;
+    authorization: Ref<Access.Authorization>;
+    transportState: Ref<TransportState>;
+    keys: Task.Cell<Vec<Access.Key>>;
+    // The bytes of the page files when they were last written whole: at open, an install or a compaction
+    // (Volume.compactPages).
+    compacted: i64;
+    // The growth past COMPACTED that a compaction waits for (COMPACTION_SLACK_BYTES).
+    slack: i64;
+};
+// leader: the endpoint index that answered last; each call asks it first.
+// stored: the largest write that rides in its command (FS.storedLimit), as the last status gave it.
+/** A client of a range. endpoints: the range's nodes as this client and its copies know them; a topology change
+ * updates them (Client.learn). site: the site of this client ("" for none: every request goes to the leader).
+ * floor: the highest applied position that this client saw (NEAR). */
+export type Client = {
+    endpoints: Ref<Vec<Protocol.Endpoint>>;
+    key: bytes;
+    tenant: string;
+    uid: i64;
+    gid: i64;
+    transport: Protocol.ConnectionPool;
+    leader: Task.Cell<i64>;
+    stored: Task.Cell<i64>;
+    site: string;
+    floor: Task.Cell<i64>;
+};
+/** Prepared in the caller's owning task, before any request deadline children.
+ * The same transport and byte issuer serve FS, S3 and administrative requests. */
+export function newClient(
+    endpoints: Vec<Protocol.Endpoint>, key: bytes, tenant: string, uid: i64, gid: i64
+): Client throws string {
+    if (
+        Protocol.keyGeneration(key) < 0
+            || tenant.byteLength < 1
+            || tenant.byteLength > 256
+            || uid < 0
+            || gid < 0
+            || endpoints.length < 1
+            || endpoints.length > Protocol.MAX_ENDPOINTS
+    ) {
+        throw "invalid storage client admission";
+    }
+    const issuer = Memory.create(resources(Protocol.TRANSPORT_MEMORY_BYTES, 0, 256)!);
+    const credits: ResourceContext = { kind: "scoped", scope: issuer };
+    let transport = Protocol.connectionPool(key, 0, tenant, uid, gid, credits);
+    for (const endpoint of endpoints) {
+        try { transport.ensure(endpoint); } catch {
+            transport.dispose(); throw "storage client connection pool startup failed";
+        }
+    }
+    return {
+        endpoints: Memory.create(endpoints),
+        key,
+        tenant,
+        uid,
+        gid,
+        transport,
+        leader: Task.cell<i64>(0),
+        stored: Task.cell<i64>(FS.STORED_WRITE_BYTES),
+        site: "",
+        floor: Task.cell<i64>(0)
+    };
+}
+/** Closes the client's connections. */
+export function Client.dispose(self: Client): void { let transport = self.transport; transport.dispose(); }
+/** BAND and INODES: the band of the range's file system (FS.band) and its inodes, which Ranges.place balances. */
+export type Status = {
+    node: i64;
+    epoch: i64;
+    commit: i64;
+    applied: i64;
+    role: i64;
+    stored: i64;
+    band: i64;
+    inodes: i64;
+};
+/** inode: what the command made or changed (FS.changedInode), as its reply found it; none in a receipt read later. */
+export type Mutation = {receipt: FS.Receipt; observed: Journal.Position; inode: Option<FS.Inode>;};
+/** One mutation's answer in a batch: its value (done), or the failure text it got (failed). Exactly one is set. */
+export type Settled<T> = {done: Option<T>; failed: Option<string>;};
+/** The answer of a mutation that failed with TEXT. */
+export function failedWith<T>(text: string): Settled<T> { return {done: undefined, failed: text}; }
+/** A reserved request sequence of a session, and the epoch it belongs to. */
+export type Reservation = {sequence: i64; epoch: i64;};
+/** A session's status and the highest request sequence that it may use (Client.requestCeiling). */
+export type SessionDetails = {session: FS.Session; ceiling: i64;};
+/** One request of a session's tracker: its sequence, whether it is known to be done, whether it is pending, and the observed revision. */
+export type Tracked = {sequence: i64; known: bool; pending: bool; observed: i64;};
+// rows: the requests by sequence, at most MAX_PENDING_REQUESTS; after: where refreshPending looks next (0: from the start).
+/** The requests of a session that are not yet known to be done: their sequences, and the floor below which all are
+ * done. */
+export type Tracker = {next: i64; floor: i64; accepted: i64; after: i64; rows: Map<i64, Tracked>;};
+/** An event for a session client's mailbox: a tick, a reservation request, an accepted mutation, or a stop request. */
+export type ControlEvent = | {
+    kind: "tick";
+} | {
+    kind: "reserve";
+    reply: Task.Reply<Reservation, string>;
+} | {
+    kind: "accept";
+    sequence: i64;
+    mutation: Mutation;
+} | {
+    kind: "stop";
+    reply: Task.Reply<bool, string>;
+};
+/** A client of one filesystem session: it numbers its commands, renews the session and learns their receipts. */
+export type SessionClient = {
+    client: Client;
+    token: FS.SessionToken;
+    mailbox: Task.Channel<ControlEvent>;
+    stopped: Task.Cell<bool>;
+    failed: Task.Cell<string>;
+    worker: Task.Task<i64>;
+    timer: Task.Task<i64>;
+    closing: Task.Channel<bool>;
+};
+/** One maintenance page: `checked` roots verified (`changed` of them repaired); `unconfirmed` roots could not be verified now. */
+export type Maintenance = {cut: i64; checked: i64; changed: i64; next: string; workBytes: i64; unconfirmed: i64;};
+/** One membership step: the cut, the roots copied so far of the total, and whether the change is done. */
+export type Membership = {cut: i64; migrated: i64; total: i64; done: bool;};
+/** One step of a capture for a reclamation or a backup: the cut, the roots seen so far of the total, and whether it is
+ * done. */
+export type Preparation = {cut: i64; examined: i64; total: i64; roots: i64; done: bool;};
+/** One page of object reader reclamation: the revision, the readers seen and released, and where the next page starts. */
+export type ReaderReclamation = {revision: i64; examined: i64; released: i64; next: string;};
+/** The method name of an object view request, which reads the catalog view that an action on a key needs (Client.objectView). */
+export const OBJECT_VIEW = "objectView";
+/** The method name of an object page request: one page of an object query (Client.objectPage). */
+export const OBJECT_PAGE = "objectPage";
+/** The largest object that one put takes; a larger one is a multipart upload of parts of this size. */
+export const PART: i64 = 8388608;
+/** The method name of a request that pins a key's version under a pin id, so that its bytes stay until released (Client.pinObject). */
+export const PIN_OBJECT = "pinObject";
+/** The method name of a request that pins the roots of an id, so that their bytes stay (Client.pin). */
+export const PIN = "pin";
+/** The method name of a request that begins garbage collection of the range (Client.beginGC). */
+export const GC_BEGIN = "gcBegin";
+/** The method name of the administrator's collect request, which reclaims one page of roots on a node (Client.collect). */
+export const GC_COLLECT = "gcCollect";
+/** The method name of a request that prepares one page of roots for garbage collection (Client.prepareGC). */
+export const GC_PREPARE = "gcPrepare";
+/** The method name of a request that prepares one page of roots for a backup (Client.prepareBackup). */
+export const BACKUP_PREPARE = "backupPrepare";
+/** The method name of a request that cancels the open lifecycle capture (Client.cancelCapture). */
+export const CAPTURE_CANCEL = "captureCancel";
+/** The error of a publication that is refused while a lifecycle capture or topology transition pauses publications. */
+export const PUBLICATION_PAUSED = "range lifecycle capture or topology transition pauses publications";
+/** The method name of a request that releases a pin (Client.unpin). */
+export const UNPIN = "unpin";
+/** The method name of a topology change step, which reports the roots copied so far and whether the change is done (Client.membership). */
+export const MEMBERSHIP = "membership";
+/** The method name of a request that cancels a topology change before its joint authority starts (Client.cancelMembership). */
+export const MEMBERSHIP_CANCEL = "membershipCancel";
+/** The method name of a backup request, which returns a backup bundle within a byte budget (Client.backup). */
+export const BACKUP = "backup";
+/** The method name of a repair write, which sends the bytes of a blob to a peer that lacks them. */
+export const REPAIR = "repair";
+/** The method name of a peer's collection request, which reclaims one page of roots that the reclamation cut no longer retains. */
+export const COLLECT = "collect";
+/** The method name of a trim request, which removes a peer's copy of a blob that the peer does not own. */
+export const TRIM = "trim";
+/** The method name of a scrub request, which verifies and repairs one page of roots (Client.scrub). */
+export const SCRUB = "scrub";
+/** The method name of a request for one node's status (Client.nodeStatus). */
+export const NODE_STATUS = "nodeStatus";
+/** The method name of a request for the status of the range (Client.status). */
+export const STATUS = "status";
+/** The method name of a capacity request: the bounds of the range, or of a quota root, and what it holds; a mount's statfs shows them (Client.capacityOf). */
+export const CAPACITY = "capacity";
+/** The method name of a request for the status of a session's command by its sequence, answered by FS.lockStatus (Client.lockStatus). */
+export const LOCK_STATUS = "lockStatus";
+/** The magic bytes that open a volume snapshot envelope, version 4. */
+export const SNAPSHOT_MAGIC = b"GIZ-VOLUME-4\u0000";
+/** The on-disk formats of this module. A test opens a committed store sample of every version. */
+export const SESSION_PAGE: i64 = 64;
+/** The method name of a session offer, which returns the history and incarnation of the volume (Client.offerSession). */
+export const SESSION_OFFER = "sessionOffer";
+/** The method name of a session status request, which returns the session and its request ceiling (Client.sessionDetails). */
+export const SESSION_STATUS = "sessionStatus";
+/** The method name of a request for the receipt of a session's command by its sequence (Client.receipt). */
+export const SESSION_RECEIPT = "sessionReceipt";
+/** The method name of a session authorization request, which returns the journal cursor of the volume (Client.authorize). */
+export const SESSION_AUTH = "sessionAuthorize";
+/** The method name of a request that resumes a session from a historical source token (Client.resumedSession). */
+export const SESSION_RESUMED = "sessionResumed";
+/** The most bytes of the lifecycle state in a volume snapshot. */
+export const MAX_LIFECYCLE_BYTES: i64 = 16777216;
+/** The most bytes of a volume snapshot. */
+export const MAX_VOLUME_SNAPSHOT_BYTES: i64 = 33554432;
+/** The most object operations that the volume keeps when they are not in a native catalog (operationLimit). */
+export const MAX_OBJECT_OPERATIONS: i64 = 8192;
+const MAX_OBJECTS: i64 = 4096;
+const MAX_OBJECT_CHUNKS: i64 = 32768;
+/** The most requests that a session may have pending at once. */
+export const MAX_PENDING_REQUESTS: i64 = 128;
+/** The commands of one session in order (Client.mutateBatch): they commit together, with one log sync on each node. A
+ * mount sends what it answered under its delegations this way (fuse.vok, Adapter.drain). Every answer to a mutation
+ * comes after its commit. */
+export const MUTATE_BATCH = "mutateBatch";
+/** The most commands that one mutation batch may hold. */
+export const MAX_BATCH_COMMANDS: i64 = 128;
+/** Whether METHOD changes the file system (mutate or a batch). */
+export function mutating(method: string): bool { return method === "mutate" || method === MUTATE_BATCH; }
+/** The method of REQUEST, or of the request in its NEAR envelope. */
+export function innerMethod(request: Protocol.Request): string { return innerRequest(request).method; }
+/** The error of a client request that the admission limits refused for now; the client sends it again later. */
+export const ADMISSION_EXHAUSTED = "client request admission exhausted";
+/** How long in milliseconds SessionClient.change sends one command again while its outcome is unknown (the session's lease). */
+export const SETTLE_MS: i64 = 30000;
+/** A session renews, and acknowledges its answered commands (which the volume then prunes, FS.PRUNE_BATCH = 64 at a
+ * time), after this many commands, not only each third of its lease: a loop that created files filled the volume's
+ * operation records (ENOSPC after 4,320 files) when 64 were pruned each 10 s. */
+export const ACKNOWLEDGE_EVERY: i64 = 32;
+/** The byte budget bounds the log; the entry bound only stops a flood of empty commands. A write's bytes are kept
+ * as a blob and its entry names them (Volume.logged), so the budget bounds metadata and entries from before that. */
+export const RAFT_LOG_ENTRIES: i64 = 8192;
+/** The byte budget of the Raft log; the entry budget RAFT_LOG_ENTRIES bounds it too. */
+export const RAFT_LOG_BYTES: i64 = 33554432;
+/** The most log entries that one request to a peer carries. */
+export const PEER_REQUEST_ENTRIES: i64 = 128;
+/** A mutation reply carries the inode its command changed when it encodes in this many bytes (most do; inline extents
+ * and attributes can make one larger): the reply stays in the 64 KiB bound of its method (Protocol.responseLimit). */
+export const MUTATION_INODE_BYTES: i64 = 16384;
+/** A listing reply carries each entry's inode, whose extents may be inline: past this many bytes the page ends early. */
+export const LIST_REPLY_BYTES: i64 = 1048576;
+/** Stored writes of at least this many bytes in all are hashed on the process's threads (resolveStored); below it the
+ * hand-off costs more than it saves. */
+const PARALLEL_HASH_BYTES: i64 = 1048576;
+const ELECTION_ROUND_TRIPS: i64 = 4;
+/** The volume's own Raft election (its storage nodes): a voter grants no vote within this long of hearing its leader.
+ * Not the VokDB election, which waits ELECTION_MS in db/server/server.vok. */
+export const ELECTION_MIN_MS: i64 = 2500;
+// A leader that a quorum heard at time t serves reads alone until t+LEASE_MS: a follower grants no vote
+// within ELECTION_MIN_MS of hearing its leader (Raft thesis 6.4), and half of that covers clock rate drift.
+/** How long a leader serves reads alone after a quorum heard it, in milliseconds. */
+export const LEASE_MS: i64 = 1250;
+const ELECTION_JITTER_MS = 1500u;
+/** The smallest byte budget that a backup may have. */
+export const BACKUP_MIN_BYTES: i64 = 1024;
+/** The longest backup id, in bytes. */
+export const BACKUP_ID_BYTES: i64 = 96;
+/** The bytes that a backup keeps out of its budget for the record of the next file. */
+export const BACKUP_RECORD_RESERVE: i64 = 512;
+/** The length of a SHA-256 digest, in bytes. */
+export const SHA256_BYTES: i64 = 32;
+/** The largest wall-clock time in milliseconds whose value in nanoseconds still fits in an i64. */
+export const MAX_WALL_MS: i64 = 9223372036854;
+/** The number of nanoseconds in one millisecond. */
+export const NS_PER_MS: i64 = 1000000;
+/** The longest object key, in bytes. */
+export const MAX_OBJECT_KEY_BYTES: i64 = 1024;
+/** The longest bucket name, in bytes. */
+export const MAX_BUCKET_BYTES: i64 = 63;
+/** The longest operation id, in bytes. */
+export const MAX_OPERATION_BYTES: i64 = 128;
+/** The longest upload id, in bytes. */
+export const MAX_UPLOAD_ID_BYTES: i64 = 64;
+/** How long in milliseconds a collection waits for its next page request before it ends. */
+export const COLLECTION_IDLE_MS: i64 = 30000;
+/** The serial at which a collection cursor runs out, and its session ends. */
+export const MAX_COLLECTION_SERIAL: i64 = 4611686018427387903;
+/** The response that carries an object's policy (copies, domains, generation and revision) and its encoded state. */
+export function objectResponse(state: Object.State): bytes {
+    let out = b"";
+    Codec.writeInt(out, state.policy.copies);
+    Codec.writeInt(out, state.policy.domains);
+    Codec.writeInt(out, state.policy.generation);
+    Codec.writeInt(out, state.policy.revision);
+    Codec.writeBlob(out, Object.encodeState(state));
+    return out;
+}
+/** The response of a successful call, which carries DATA. */
+export function success(data: bytes): Protocol.Response { return { ok: true, error: "", data }; }
+/** The response of a failed call: ERROR and no data. */
+export function failure(error: string): Protocol.Response { return { ok: false, error, data: b"" }; }
+/** Whether a snapshot at log position INDEX and TERM is not before any cut of VOLUME: its lifecycle, its file system or its open capture. */
+export function withinCut(volume: Volume, index: i64, term: i64): bool {
+    if (volume.lifecycle.cut > index || volume.fs.epoch > term || volume.fs.cut > index) { return false; }
+    if (volume.lifecycle.capture !== undefined) {
+        const capture = Lifecycle.captured(volume.lifecycle);
+        if (capture.cut > index || capture.finished > index || capture.term > term) { return false; }
+    }
+    return true;
+}
+/** Opens the range of this node on DISK: its log, its snapshot and its state. */
+export function open(
+    disk: Disk,
+    local: Store.Local,
+    id: i64,
+    endpoints: Vec<Protocol.Endpoint>,
+    voters: Vec<i64>,
+    policy: Durability,
+    key: bytes,
+    history: string
+): Volume throws string {
+    // The qualified Local owns range credentials. Semantic policy projections
+    // and explicit admission must name that same key before any recovery IO.
+    if (!Crypto.equal(local.key, key) || !Crypto.equal(policy.key, local.key)) {
+        throw "range credentials differ from qualified local Store";
+    }
+    if (voters.length === 0) { throw "bootstrap requires explicit voters"; }
+    for (const voter of voters) {
+        let found = false;
+        for (const p of endpoints) { if (p.id === voter) { found = true; } }
+        if (!found) { throw "bootstrap voter lacks admitted endpoint"; }
+    }
+    const limits: Raft.Limits = {
+        entries: RAFT_LOG_ENTRIES, bytes: RAFT_LOG_BYTES, snapshotBytes: MAX_VOLUME_SNAPSHOT_BYTES
+    };
+    const raft = Raft.open(disk, id, voters, limits);
+    let network: ResourceContext = {
+        kind: "scoped", scope: Memory.create(networkResources(cacheShare(nodeMemory())))
+    };
+    let volume: Volume = { raft, fs: new FS.State(
+        policy, FS.limits(), 0, 0, history
+    ), objects: new Object.State(policy,
+        MAX_OBJECTS,
+        MAX_OBJECT_CHUNKS), objectOperations: new Catalog<ObjectOperation>(false), lifecycle: new Lifecycle.State(
+            policy.tenant, policy.generation, endpoints
+        ), admitted: Task.cell<Vec<Protocol.Endpoint>>(
+            endpoints
+        ), applied: 0, contact: Task.now(), timeout: electionTimeout(endpoints.length), mailbox: Task.channel<Message>(
+                MAX_PENDING_REQUESTS
+            ), pending: [], serial: 0, rootIndex: Memory.create(
+                new Lifecycle.RootIndex()
+            ), objectOperationBytes: 0, objectOperationOldest: 0, collector: undefined, sessionRuntime: Memory.create(
+                (
+                    { observer: new Observer(), completions: [], projection: undefined, stale: [] }
+                    satisfies SessionRuntime
+                )
+            ), authorization: Memory.create(new Access.Authorization()), transportState: Memory.create(
+                TransportState(
+                    Memory.create(StripeWork(0, [], new Map<string, bool>(), "")),
+                    local,
+                    Memory.create(Avoidance([], new Map<string, i64>(), 0)),
+                    Memory.create(new Locality()),
+                    Task.cell<i64>(0),
+                    network,
+                    Memory.create(
+                        Protocol.connectionPool(Protocol.peerKey(local.key, id), id, policy.tenant, 0, 0, network)
+                    ),
+                    Memory.create<Option<Snapshot.Incoming>>(undefined),
+                    0,
+                    Memory.create(makeImmutableCache(local, network)),
+                    new Map<i64, Raft.Snapshot>(),
+                    0,
+                    Memory.create(new Map<string, Kept>()),
+                    Memory.create<Vec<Store.Identity>>([]),
+                    Memory.create<Vec<PeerWork>>([]),
+                    0,
+                    0,
+                    0,
+                    Memory.create(({ next: 0, items: noChanges() } satisfies ChangeFeed))
+                )
+            ), keys: Task.cell<Vec<Access.Key>>([]), compacted: 0, slack: COMPACTION_SLACK_BYTES };
+    const named = volume.transport().named;
+    volume.raft.ordered = (): bool throws string => { return syncKept(local, named); };
+    if (raft.base.data.length > 0) {
+        volume.restoreImage(raft.base.data);
+        if (volume.fs.history !== history) {
+            throw "snapshot history differs from admitted common range identity";
+        }
+        if (!withinCut(volume, raft.base.index, raft.base.term)) {
+            throw "semantic snapshot exceeds committed range cut";
+        }
+    }
+    volume.admitted.store(volume.lifecycle.endpoints);
+    volume.applied = raft.base.index;
+    volume.applyCommitted();
+    volume.pageFilesystem();
+    // What a crash left of a compaction, an install or an import that did not finish.
+    volume.retirePages();
+    return volume;
+}
+/** The node's memory budget: VOK_STORAGE_NETWORK_MEMORY_BYTES, else a quarter of the memory available to
+ * the host (Disk.hostPolicy), at least TRANSPORT_MEMORY_BYTES and at most MAX_NODE_MEMORY. */
+const MAX_NODE_MEMORY: i64 = 8589934592;
+function nodeMemory(): i64 throws string {
+    const text = sys.environment("VOK_STORAGE_NETWORK_MEMORY_BYTES");
+    if (text !== undefined) {
+        const given = Protocol.integer(text);
+        if (given < 1048576 || given > MAX_NODE_MEMORY) {
+            throw "storage network memory budget outside admission";
+        }
+        return given;
+    }
+    let bytes = Protocol.TRANSPORT_MEMORY_BYTES;
+    try { const policy = hostPolicy(0); if (policy.memory > bytes) { bytes = policy.memory; } } catch { /* no host policy: bytes stays */ }
+    if (bytes > MAX_NODE_MEMORY) { bytes = MAX_NODE_MEMORY; }
+    return bytes;
+}
+/** The caches take fixed shares of the node's memory. An eighth keeps state pages: each 4 KiB page keeps its
+ * decoded node, 40 KiB of credit in all. A quarter keeps verified immutable blobs of at most 1 MiB. The rest
+ * is for transport frames. Each cache slot holds one lease of the network resource directory, which keeps
+ * 1024 more for I/O. A fixed 4 MiB page cache kept about 100 decoded pages, fewer than one commit touches,
+ * so each commit read and decoded its paths again (2026-10-15). */
+export type CacheShare = {memory: i64; pageBytes: i64; pageSlots: i64; blobBytes: i64; blobSlots: i64;};
+/** The cache sizes for a node with MEMORY bytes of memory, in the shares that CacheShare describes. */
+export function cacheShare(memory: i64): CacheShare {
+    const pageBytes = memory / 8;
+    let pageSlots = pageBytes / 40960;
+    if (pageSlots < 64) { pageSlots = 64; }
+    if (pageSlots > 65536) { pageSlots = 65536; }
+    const blobBytes = memory / 4;
+    let blobSlots = blobBytes / 1048576;
+    if (blobSlots < 16) { blobSlots = 16; }
+    if (blobSlots > 4096) { blobSlots = 4096; }
+    return { memory, pageBytes, pageSlots, blobBytes, blobSlots };
+}
+/** The slack of the page files: a compaction runs once they hold more than twice the bytes they held when last written
+ * whole, and 64 MiB more. Copy on write appends every change (about 230 B a metadata change, 2026-10-28), so without
+ * it they grow with the changes, not with the state. Each byte a compaction copies paid for one it frees. */
+const COMPACTION_SLACK_BYTES: i64 = 67108864;
+/** The bytes that the page files of OWNER hold: the end of their data plus the end of their index; throws when they cannot be measured. */
+export function pageBytes(owner: Ref<NativePages>): i64 throws string {
+    try {
+        const files = pageFiles(owner);
+        return files.dataEnd + files.indexEnd;
+    } catch {
+        throw "native page files cannot be measured";
+    }
+}
+/** The filesystem blob of a sealed snapshot image, after its envelope magic and its lifecycle blob; throws when the envelope is invalid. */
+export function filesystemImage(image: bytes): bytes throws string {
+    const body = Codec.unseal(image);
+    if (
+        body === undefined
+            || body.length<SNAPSHOT_MAGIC.length
+            || body.slice(0, SNAPSHOT_MAGIC.length) !== SNAPSHOT_MAGIC
+    ) {
+        throw "invalid native snapshot envelope";
+    }
+    let reader = Codec.reader(body);
+    reader.at = SNAPSHOT_MAGIC.length;
+    reader.blobWithin(MAX_LIFECYCLE_BYTES);
+    const filesystem = reader.blobWithin(MAX_VOLUME_SNAPSHOT_BYTES);
+    if (reader.bad) { throw "invalid filesystem snapshot envelope"; }
+    return filesystem;
+}
+/** The connections a node serves at once (node.vok acceptConnections): a client opens up to 16 to a node (Protocol
+ * ENDPOINT_LANES), at most one for each of its parallel calls. */
+export const MAX_CONNECTIONS: i64 = 1024;
+/** The network credit a connection holds from its accept to its end, before any frame of its own: two 16 KiB TLS
+ * records, the 4 KiB authentication frame and the stack pages of its task. A node out of credit refuses a connection
+ * before its task starts, as one at MAX_CONNECTIONS does; a frame is admitted on top (Protocol readFrameAdmitted). */
+export const CONNECTION_BYTES: i64 = 65536;
+function networkResources(
+    share: CacheShare
+): Resources throws string {
+    try {
+        const value = resources(share.memory, 1073741824, share.pageSlots + share.blobSlots + 2 * MAX_CONNECTIONS);
+        return value;
+    } catch (error) {
+        throw `storage network resource directory unavailable: ${error.code}`;
+    }
+}
+/** The sealed snapshot of VOLUME: its lifecycle, file system, objects, authorization and object operations. */
+export function snapshot(volume: Volume): bytes throws string {
+    const size = snapshotSize(volume); const objects = Object.encodeState(volume.objects);
+    const lifecycle = Lifecycle.encodeState(volume.lifecycle); let out = SNAPSHOT_MAGIC;
+    Codec.writeBlob(out, lifecycle);
+    Codec.writeBlob(out, FS.encodeState(volume.fs));
+    Codec.writeBlob(out, objects);
+    Codec.writeBlob(out, Access.encodeAuthorization(Memory.load(volume.authorization)));
+    if (volume.objectOperations.nativeRoot() !== undefined) {
+        Codec.writeInt(out, -1);
+        Codec.writeInt(out, volume.objectOperationBytes);
+        writeNativeCatalog(out, volume.objectOperations.nativeRoot()!);
+    } else {
+        Codec.writeInt(out, volume.objectOperations.length);
+        let cursor = volume.objectOperations.cursor();
+        while (true) { const row = cursor.next(); if (row === undefined) { break; } writeObjectOperation(out, row); }
+    }
+    Codec.seal(out);
+    if (out.length !== size) { throw "derived volume snapshot size mismatch"; }
+    return out;
+}
+/** Same encoded envelope, sized by its owners before allocation or proposal. */
+export function snapshotSize(volume: Volume): i64 throws string {
+    const objects = Object.snapshotBytes(volume.objects); const lifecycle = Lifecycle.encodedSize(volume.lifecycle);
+    const filesystem = FS.encodedSize(volume.fs);
+    if (
+        objects < 0
+            || objects > Object.MAX_SNAPSHOT
+            || lifecycle < 0
+            || lifecycle > MAX_LIFECYCLE_BYTES
+            || filesystem < 0
+            || volume.objectOperationBytes < 0
+    ) {
+        throw "semantic snapshot admission exceeded";
+    }
+    let header = SNAPSHOT_MAGIC;
+    Codec.writeBlob(header, b"");
+    Codec.writeBlob(header, b"");
+    Codec.writeBlob(header, b"");
+    Codec.writeBlob(header, b"");
+    Codec.writeInt(header, volume.objectOperations.length); Codec.seal(header);
+    let size = header.length;
+    for (
+        const part of [
+            objects, lifecycle, filesystem, operationBodyBytes(volume), Memory.load(volume.authorization).encoded
+        ]
+    ) {
+        if (part > volume.raft.limits.snapshotBytes - size) { throw "volume snapshot admission exceeded"; }
+        size += part;
+    } return size;
+}
+/** Appends an object operation to OUT: its principal, revision, intents, id, digest, outcome and request time. */
+export function writeObjectOperation(out: mut bytes, op: ObjectOperation): void {
+    Codec.writeInt(out, op.principal.uid);
+    Codec.writeInt(out, op.principal.gid);
+    Codec.writeInt(out, op.revision);
+    Codec.writeBlob(out, Access.encodeIntents(op.intents));
+    Codec.writeText(out, op.id);
+    Codec.writeBlob(out, op.digest);
+    Object.writeOutcome(out, op.outcome);
+    Codec.writeInt(out, op.requestTime);
+}
+/** Whether an object operation made at AT is older than the presign window (Access.MAX_PRESIGN_MS) at NOW. */
+export function objectOperationExpired(at: i64, now: i64): bool { return now > at && now - at > Access.MAX_PRESIGN_MS; }
+/** The pin ids that a lifecycle COMMAND stages or releases: the purged page, every staged pin of a fence, or the backup pages of a release. */
+export function stagedPins(state: Lifecycle.State, command: Lifecycle.Command): Vec<string> {
+    let ids: Vec<string> = [];
+    switch (command.kind) {
+        case "capturePurge": { const count = command.count; ids = Lifecycle.purgedPage(state, count); break; }
+        case "fence": {
+            let cursor = state.pins.cursor();
+            while (true) {
+                const row = cursor.next();
+                if (row === undefined) { break; }
+                const pin = row;
+                if (pin.kind === Lifecycle.STAGED_PIN) { ids.push(pin.id); }
+            } break;
+        }
+        case "pin": { break; }
+        case "release": { const id = command.id; ids = Lifecycle.backupPages(state, id); break; }
+        case "plan": { break; }
+        case "progress": { break; }
+        case "recovered": { break; }
+        case "cancel": { break; }
+        case "finish": { break; }
+        case "captureBegin": { break; }
+        case "capturePage": { break; }
+        case "captureFinish": { break; }
+        case "captureDrop": { break; }
+    }
+    return ids;
+}
+/** The key of an object operation in objectOperations: who asked and the operation id. */
+export function operationKey(principal: Access.Principal, id: string): bytes {
+    let out = b"";
+    Codec.writeInt(out, principal.uid);
+    Codec.writeInt(out, principal.gid);
+    Codec.writeText(out, id);
+    return out;
+}
+/** The recorded outcome of the object operation with this principal and id, or none; throws when the digest differs or the principal lacks its intents. */
+export function objectOutcome(
+    volume: Volume, principal: Access.Principal, id: string, digest: bytes
+): Option<Object.Outcome> throws string {
+    const row = volume.objectOperations.get(operationKey(principal, id));
+    if (row === undefined) { return undefined; }
+    const op = row;
+    Access.authorizeAll(Memory.load(volume.authorization), principal, op.intents);
+    if (!Crypto.equal(digest, op.digest)) { throw "idempotency key payload mismatch"; }
+    return op.outcome;
+}
+/** The data of a successful call to ENDPOINT through POOL; throws the response's error when the call failed. */
+export function pooledBytes(
+    pool: Protocol.ConnectionPool, endpoint: Protocol.Endpoint, request: Protocol.Request
+): bytes throws string {
+    const response = pool.call(endpoint, request);
+    if (!response.ok) { throw response.error; }
+    return response.data;
+}
+/** A network failure does not downgrade quorum; the caller observes missing authority. */
+export type PeerWork = {
+    serial: i64;
+    endpoint: Protocol.Endpoint;
+    install: bool;
+    lease: ResourceLease;
+    worker: Task.Task<i64>;
+};
+/** An owner's answer to bytes whose staging it has not applied (put). */
+export const UNSTAGED = "invalid immutable upload request or missing committed staging";
+/** The election timeout for a cluster of PEERS nodes: a full round of failed peer calls, at least ELECTION_MIN_MS, plus fresh jitter so that synchronized candidates do not repeat a split vote after a restart. */
+export function electionTimeout(peers: i64): i64 {
+    let budget = (peers - 1) * Protocol.PEER_TIMEOUT_MS * ELECTION_ROUND_TRIPS;
+    if (budget<ELECTION_MIN_MS) { budget = ELECTION_MIN_MS; }
+    return budget + i64(sys.entropy() % ELECTION_JITTER_MS);
+}
+/** An empty observer: term 0, no last observation time, no scan position and no rows. */
+export function newObserver(): Observer { return { term: 0, last: -1, after: b"", rows: new Catalog<Observation>(true) }; }
+/** Derived observations use canonical session physical slots. Slot reuse replaces
+ * an observation; history/incarnation/generation never transfer an old deadline.
+ * The index is transient and bounded by the canonical session pool's peak size. */
+export function observe(
+    observer: mut Observer, state: FS.State, term: i64, leader: bool, now: i64, count: i64
+): Vec<FS.Session> throws string {
+    if (count < 1 || count > SESSION_PAGE) { throw "session observation page admission"; }
+    if (!leader || term <= 0 || now < 0) { observer = new Observer(); return []; }
+    if (observer.term !== term || observer.last < 0 || now < observer.last) {
+        observer = new Observer();
+        observer.term = term;
+    }
+    observer.last = now;
+    let cursor = state.sessions.keyedAfter(b"", observer.after);
+    let expired: Vec<FS.Session> = [];
+    let scanned: i64 = 0;
+    while (scanned < count) {
+        const row = cursor.nextSlot();
+        if (row === undefined) { observer.after = b""; break; }
+        const slot = row;
+        const session = state.sessions.getAtSlot(slot)!;
+        observer.after = state.sessions.keyAtSlot(slot)!;
+        scanned += 1;
+        let key = b"";
+        Codec.writeInt(key, slot);
+        if (session.phase !== "active" || session.token.history !== state.history) {
+            observer.rows.remove(key);
+            continue;
+        }
+        const old = observer.rows.get(key);
+        if (
+            old === undefined
+                || !FS.sameToken(old.token, session.token)
+                || old.generation !== session.generation
+                || now < old.seen
+        ) {
+            observer.rows.put(key, { token: session.token, generation: session.generation, seen: now });
+            continue;
+        }
+        if (now - old.seen >= session.duration) { expired.push(session); }
+    } return expired;
+}
+/** COMMANDS, each stored write with the identity of its bytes (FS.Op.store blob). The bytes are hashed once, here, and
+ * on the process's threads when there are several large ones (a group commit of 1 MiB writes): the kept blob, the log
+ * entry (Volume.logged), the request digest and the extent use the identity. */
+export function resolveStored(tenant: string, commands: Vec<FS.Command>): Vec<FS.Command> {
+    // A stored write is at command at[k], or at op within[k] of its batch (-1: none).
+    let at: Vec<i64> = []; let within: Vec<i64> = []; let pending: Vec<bytes> = [];
+    for (const i of range(0, commands.length)) {
+        const op = commands[i].op;
+        if (op.kind === "store") { if (op.blob === undefined) { at.push(i); within.push(-1); pending.push(op.data); } }
+        if (op.kind === "batch") {
+            for (const j of range(0, op.ops.length)) {
+                const sub = op.ops[j];
+                if (sub.kind === "store") {
+                    if (sub.blob === undefined) { at.push(i); within.push(j); pending.push(sub.data); }
+                }
+            }
+        }
+    }
+    if (at.length === 0) { return commands; } const found = hashAll(tenant, pending);
+    let out = commands;
+    for (const k of range(0, at.length)) {
+        const blob = found[k];
+        if (blob !== undefined) {
+            let command = out[at[k]]; const op = command.op;
+            if (op.kind === "store") {
+                command.op = { kind: "store", handle: op.handle, pieces: op.pieces, data: op.data, blob };
+            }
+            if (op.kind === "batch") {
+                let ops = op.ops;
+                const sub = ops[within[k]];
+                if (sub.kind === "store") {
+                    ops[within[k]] = {
+                        kind: "store", handle: sub.handle, pieces: sub.pieces, data: sub.data, blob
+                    };
+                }
+                command.op = { kind: "batch", ops };
+            }
+            out[at[k]] = command;
+        }
+    }
+    return out;
+}
+/** As a request arrives, before the actor takes it: the identity of the bytes of a stored write of at least
+ * THREAD_HASH_BYTES, hashed on one of the node's hash threads (startHashers). The actor that commits the write then
+ * does not hash it (resolveStored), and the requests of all connections hash at once. A 1 MiB hash was 0.6 ms of the
+ * actor's 6 ms for each MiB written (2026-10-15). None for any other request. */
+export function arriving(
+    tenant: string, request: Protocol.Request, hashers: Task.Channel<HashJob>
+): Option<Store.Identity> {
+    if (request.method !== "mutate" || request.data.length<THREAD_HASH_BYTES) { return undefined; }
+    // The hash thread decodes too: this thread copies nothing.
+    const reply = Task.crossing<Option<Store.Identity>>(1); let found: Store.Identity | undefined = undefined;
+    if (Task.send(hashers, { tenant, data: request.data, reply })) {
+        found = Task.receive(reply) ?? found;
+    }
+    Task.close(reply); return found;
+}
+/** A stored write that arrived (arriving) and the channel for its identity. */
+export type HashJob = {tenant: string; data: bytes; reply: Task.Channel<Option<Store.Identity>>;};
+/** COUNT threads that hash arriving stored writes while the node serves. They live as long as the calling task: a
+ * thread for each write set up a runtime world each time, 2-3 ms, and a 256 MiB close sent 256 of them (0.6-1 s). */
+export function startHashers(count: i64): Task.Channel<HashJob> {
+    const jobs = Task.crossing<HashJob>(64);
+    for (const i of range(0, count)) {
+        Task.thread((): i64 => {
+            while (true) {
+                const job = Task.receive(jobs);
+                if (job === undefined) {
+                    return 0;
+                } else {
+                    // A cancelled request no longer owns its reply channel; that must not end this persistent worker.
+                    Task.respond(job.reply, storedIdentity(job.tenant, job.data));
+                }
+            }
+        });
+    }
+    return jobs;
+}
+function storedIdentity(tenant: string, data: bytes): Option<Store.Identity> {
+    let command: FS.Command | undefined = FS.decodeCommand(data).maybe();
+    if (command === undefined) { return Option.none<Store.Identity>(); }
+    const op = command.op;
+    if (op.kind === "store") {
+        return Store.identity(tenant, op.data).maybe();
+    }
+    return Option.none<Store.Identity>();
+}
+const THREAD_HASH_BYTES: i64 = 262144;
+/** Syncs the blobs in KEPT (Store.Local.syncKept: one syncfs on a node) and drops the ones it synced; a blob kept
+ * while it syncs stays for the next sync. Raft calls it with the named blobs before each log sync (Node.ordered), so
+ * an entry that names bytes is durable only after them; a checkpoint calls it with both lists. */
+export function syncKept(local: Store.Local, kept: Ref<Vec<Store.Identity>>): bool throws string {
+    const taken = Memory.load(kept); if (taken.length === 0) { return true; } local.syncKept(taken);
+    let synced = new Map<string, bool>(); for (const blob of taken) { synced.set(blob.digest, true); }
+    let rest: Vec<Store.Identity> = [];
+    for (const blob of Memory.load(kept)) { if (synced.get(blob.digest) === undefined) { rest.push(blob); } }
+    Memory.store(kept, rest);
+    return true;
+}
+/** The identity of DATA under TENANT, or none when it cannot be hashed. */
+function identityOf(tenant: string, data: bytes): Option<Store.Identity> {
+    try { return Store.identity(tenant, data); } catch { return undefined; }
+}
+/** The identities of INPUTS (none: an input that cannot be hashed), hashed on the process's threads when there are
+ * several and they are large. */
+function hashAll(tenant: string, inputs: Vec<bytes>): Vec<Option<Store.Identity>> {
+    let total: i64 = 0;
+    for (const data of inputs) { total += data.length; }
+    let found: Vec<Option<Store.Identity>> = [];
+    if (inputs.length > 1 && total >= PARALLEL_HASH_BYTES) {
+        found = Task.parallel(inputs.length, (i: i64): Option<Store.Identity> => identityOf(tenant, inputs[i]));
+    } else {
+        for (const data of inputs) { found.push(identityOf(tenant, data)); }
+    }
+    return found;
+}
+/** The immutable bytes that the range retains, one page of identities at a time (each counted once, before copies). */
+export type Retained = {roots: i64; bytes: i64; copies: i64; next: string;};
+/** The most roots of one page of Volume.retained. */
+export const MAX_RETAINED_PAGE: i64 = 4096;
+/** A refusal with what each owner without a receipt said (WHY). */
+export function because(refusal: string, why: Vec<string>): string {
+    return why.length === 0 ? refusal : `${refusal}; no receipt from ${why.join("; ")}`;
+}
+/** Whether RECEIPTS holds a receipt from NODE. */
+export function receiptFrom(receipts: Vec<Store.Receipt>, node: string): bool {
+    for (const receipt of receipts) { if (receipt.node === node) { return true; } }
+    return false;
+}
+/** Whether a node's disk is full: SPACE holds its total and available bytes, and FULL_PERCENT or more of the total is in use. */
+export function full(space: Vec<i64>): bool {
+    return space.length > 0 && space[0] > 0 && (space[0] - space[1]) * 100 >= space[0] * FULL_PERCENT;
+}
+/** The backends of the endpoints whose ids are in IDS. */
+export function selectedBackends(endpoints: Vec<Protocol.Endpoint>, ids: Vec<i64>): Vec<Store.Backend> {
+    let result: Vec<Store.Backend> = [];
+    for (const p of endpoints) { if (ids.includes(p.id)) { result.push(p.backend); } }
+    return result;
+}
+/** Whether the TARGET voters keep a voting majority when any one declared provider or site is lost; throws when the topology is not admissible. This is checked apart from byte-copy domain coverage, which does not imply quorum. */
+export function safeVoters(
+    endpoints: Vec<Protocol.Endpoint>, target: Vec<i64>, previous: Vec<i64>, domains: i64
+): bool throws string {
+    if (target.length < 1 || target.length > 32 || (target.length - 1) / 2<(previous.length - 1) / 2) {
+        throw "topology weakens admitted voting fault tolerance";
+    }
+    let seen: Vec<i64> = [];
+    for (const id of target) {
+        if (seen.includes(id)) { throw "duplicate topology voter"; }
+        seen.push(id);
+    }
+    const backends = selectedBackends(endpoints, target);
+    if (backends.length !== target.length) { throw "topology voter lacks qualified backend"; }
+    if (domains > 1) {
+        for (const p of backends) {
+            let provider: i64 = 0;
+            let site: i64 = 0;
+            for (const q of backends) {
+                if (q.provider !== p.provider) { provider += 1; }
+                if (q.site !== p.site) { site += 1; }
+            }
+            if (provider <= target.length / 2 || site <= target.length / 2) {
+                throw "topology lacks surviving majority after declared domain loss";
+            }
+        }
+    }
+    return true;
+}
+/** The leader's stripe work: the next inode slot to look at, the cold chunks found, the stripes whose pieces were seen
+ * in place (by first digest and owners), and the last stripe pin looked at for dissolution. */
+export type StripeWork = {cursor: i64; candidates: Vec<Store.Identity>; whole: Map<string, bool>; dissolve: string;};
+/** Whether storage GC runs under exclusive admission: the environment variable VOK_STORAGE_GC_EXCLUSIVE is set to 1. */
+export function gcAdmission(): bool {
+    const value = sys.environment("VOK_STORAGE_GC_EXCLUSIVE");
+    if (value !== undefined) { return value === "1"; } else { return false; }
+}
+/** One page of blobs that a collection observed: the blobs, how many it examined, and the token of the next page. */
+export type ObservedPage = {blobs: Vec<Store.Identity>; examined: i64; next: string;};
+/** A request for the next page of a collection: the token to start after, the page size and the reply channel. */
+export type CollectionRequest = {after: string; count: i64; reply: Task.Reply<ObservedPage, string>;};
+/** One collection run on this node: its request channel and worker, its term, cut and generation, its last progress time, the page it serves and its maintenance reply. */
+export type CollectionSession = {
+    requests: Task.Channel<CollectionRequest>;
+    worker: Task.Task<i64>;
+    term: i64;
+    cut: i64;
+    generation: i64;
+    last: i64;
+    request: string;
+    count: i64;
+    reply: Maintenance;
+    replied: bool;
+};
+/** The most retained roots that one membership step copies to the new nodes (Volume.membership). */
+export const MIGRATION_PAGE: i64 = 4;
+/** Reserves the memory that installing a snapshot of SIZE bytes needs (four times SIZE plus 8 KiB) from CONTEXT; throws when it is refused. */
+export function reserveSnapshotMemory(
+    context: ResourceContext, size: i64
+): ResourceLease throws string {
+    try {
+        const lease = context.reserve(size * 4 + 8192, 0);
+        return lease;
+    } catch (error) {
+        throw `snapshot install memory admission refused: ${error.code}`;
+    }
+}
+/** Encodes a maintenance page: its cut, checked and changed counts, next token, work bytes and unconfirmed count. */
+export function encodeMaintenance(value: Maintenance): bytes {
+    let out = b"";
+    Codec.writeInt(out, value.cut);
+    Codec.writeInt(out, value.checked);
+    Codec.writeInt(out, value.changed);
+    Codec.writeText(out, value.next);
+    Codec.writeInt(out, value.workBytes);
+    Codec.writeInt(out, value.unconfirmed);
+    return out;
+}
+/** Encodes a preparation step: its cut, examined and total counts, roots and done flag. */
+export function encodePreparation(value: Preparation): bytes {
+    let out = b"";
+    Codec.writeInt(out, value.cut);
+    Codec.writeInt(out, value.examined);
+    Codec.writeInt(out, value.total);
+    Codec.writeInt(out, value.roots);
+    Codec.writeFlag(out, value.done);
+    return out;
+}
+/** Decodes a preparation step from DATA and checks its counts: examined within total, roots within examined, and done only when all are examined; throws otherwise. */
+export function decodePreparation(data: bytes): Preparation throws string {
+    let r = Codec.reader(data);
+    const cut = r.int64();
+    const examined = r.int64();
+    const total = r.int64();
+    const roots = r.int64();
+    const done = r.flag();
+    if (
+        r.bad
+            || !r.done()
+            || cut < 0
+            || total < 0
+            || total > 4611686018427387903
+            || examined < 0
+            || examined > total
+            || roots < 0
+            || roots > examined
+            || (done && examined !== total)
+    ) {
+        throw "invalid root preparation response";
+    }
+    return { cut, examined, total, roots, done };
+}
+/** Decodes a maintenance page from DATA and checks it: counts not negative, changed within checked, and a next token of at most 64 bytes; throws otherwise. */
+export function decodeMaintenance(data: bytes): Maintenance throws string {
+    let r = Codec.reader(data);
+    const cut = r.int64();
+    const checked = r.int64();
+    const changed = r.int64();
+    const next = r.text();
+    const workBytes = r.int64();
+    const unconfirmed = r.int64();
+    if (
+        r.bad
+            || !r.done()
+            || cut < 0
+            || checked < 0
+            || changed < 0
+            || changed > checked
+            || next.byteLength > 64
+            || workBytes < 0
+            || unconfirmed < 0
+    ) {
+        throw "invalid maintenance result";
+    }
+    return Maintenance(cut, checked, changed, next, workBytes, unconfirmed);
+}
+/** The blobs that a backup bundle of version 3 names (Volume.backup), read without its key: Client.backupTo copies
+ * them, and the restore checks the bundle's signature and each blob. */
+export function backupBlobs(bundle: bytes): Vec<Store.Identity> throws string {
+    const magic = b"GIZ-BACKUP-3\u0000";
+    if (bundle.length < magic.length + SHA256_BYTES || bundle.slice(0, magic.length) !== magic) {
+        throw "invalid backup manifest version";
+    }
+    let body = b"";
+    const value = Codec.unseal(bundle.slice(0, bundle.length - SHA256_BYTES));
+    if (value !== undefined) { body = value; } else { throw "invalid backup manifest seal"; }
+    let r = Codec.reader(body);
+    r.at = magic.length;
+    r.text();
+    r.int64();
+    r.int64();
+    r.blob();
+    const files = r.count64(8);
+    for (const i of range(0, files)) { r.blob(); }
+    const count = r.count64(32);
+    let blobs: Vec<Store.Identity> = [];
+    for (const i of range(0, count)) { blobs.push(r.identity()); }
+    if (r.bad || !r.done()) { throw "invalid backup manifest body"; } return blobs;
+}
+/** Decodes a mutation receipt from DATA: its FS receipt, the journal position it observed, and the inode it changed, if any. */
+export function decodeMutation(data: bytes): Mutation throws string {
+    let r = Codec.reader(data);
+    const receipt = r.fsReceipt();
+    const observed = Journal.readCursor(r.textWithin(1300));
+    let inode: FS.Inode | undefined = undefined;
+    if (r.flag()) { inode = r.inode(); }
+    if (r.bad || !r.done()) { throw "invalid mutation receipt"; }
+    return { receipt, observed, inode };
+}
+/** The logical bytes a range may hold and holds, and its inodes likewise: what a mount answers statfs with. */
+export type Capacity = { bytes: i64; used: i64; inodes: i64; files: i64; };
+/** The bytes of a handle, and whether the read should change the inode's access time (FS.accessStale). */
+export type ReadReply = {data: bytes; stale: bool;};
+/** Encodes the receipts of an upload: their count, then each receipt. */
+export function uploadResponse(receipts: Vec<Store.Receipt>): bytes {
+    let out = b"";
+    Codec.writeInt(out, receipts.length);
+    for (const receipt of receipts) { Store.writeReceipt(out, receipt); }
+    return out;
+}
+/** An object version that a pin holds, and the capability that reads its bytes. */
+export type PinnedVersion = {version: Object.Version; capability: bytes;};
+/** An upload that a pin holds, and the capability that reads its bytes. */
+export type PinnedUpload = {state: Object.State; capability: bytes;};
+/** A move of a named ref: the new version of the ref object, or a conflict when the
+ * ref no longer names `from` or another move came first. */
+export type RefMove = | {kind: "moved"; version: i64;} | {kind: "conflict";};
+/** OUTCOME, or its refusal (a status of 300 or more) as an error. */
+export function accepted(outcome: Object.Outcome): Object.Outcome throws string {
+    if (outcome.status >= 300) { throw `${outcome.code} (${outcome.status})`; }
+    return outcome;
+}
+/** An object version pinned for reading: its size, its chunks in order, and the pin that keeps them until it is closed. */
+export type ObjectRead = { client: Client; size: i64; chunks: Vec<Store.Identity>; capability: bytes; };
+/** A node's connections read for a mount (plannedMethod): the actor resolves the file and the pieces of the read, and
+ * gives the bytes of holes and of blob pages in memory; the connection reads the other pieces from the local pages,
+ * checked by their sums (readPlanned), in parallel with other reads and while the actor syncs its log. A piece that is
+ * not in the local pages, or fails its sums, sends the whole read to the actor ("read"), which checks blob identities. */
+export const READ_PLAN = "readPlan";
+/** The method name of the planned read of an inode, which the actor plans for readInode (plannedMethod). */
+export const READ_INODE_PLAN = "readInodePlan";
+/** A putFile goes the same way: the actor admits it (PUT_PLAN), and the connection hashes and publishes the bytes
+ * (putPlanned), so the owners of a write take its puts in parallel; each was 45-53 ms of a follower's actor for 1 MiB. */
+export const PUT_PLAN = "putFilePlan";
+/** The planned method of METHOD, or "" when the actor answers it whole. */
+export function plannedMethod(method: string): string {
+    if (method === "read") { return READ_PLAN; }
+    if (method === "readInode") { return READ_INODE_PLAN; }
+    if (method === "putFile") { return PUT_PLAN; }
+    return "";
+}
+/** Whether METHOD is planned work of the actor itself, which no client may call. */
+export function internalMethod(method: string): bool {
+    return method === READ_PLAN || method === READ_INODE_PLAN || method === PUT_PLAN;
+}
+/** The reply of REQUEST that the actor planned as PLAN; none when the actor answers it whole. */
+export function answerPlanned(local: Store.Local, request: Protocol.Request, plan: bytes): Option<bytes> {
+    if (request.method === "putFile") { return putPlanned(local, request, plan); }
+    return readPlanned(local, plan);
+}
+/** The receipt of a putFile that the actor admitted: PLAN gives the generation and where the bytes start in it. */
+function putPlanned(local: Store.Local, request: Protocol.Request, plan: bytes): Option<bytes> {
+    let r = Codec.reader(plan);
+    const generation = r.int64();
+    const at = r.int64();
+    if (r.bad || !r.done() || at < 0 || at > request.data.length) { return undefined; }
+    const data = request.data.slice(at, request.data.length); if (!local.enterPut()) { return undefined; }
+    let out: bytes | undefined = undefined;
+    let blob: Option<Store.Identity> = Store.identity(request.tenant, data).maybe();
+    if (blob !== undefined) {
+        try {
+            const receipt = local.publishFresh(blob, data, generation); let written = b"";
+            Store.writeReceipt(written, receipt);
+            out = written;
+        } catch { /* not published here: out stays as it was */ }
+    }
+    local.leavePut(); return out;
+}
+/** The reply of a read that planRead planned, with LOCAL the node's store; none when a piece needs the actor. */
+export function readPlanned(local: Store.Local, plan: bytes): Option<bytes> {
+    let r = Codec.reader(plan);
+    const stale = r.byte();
+    const n = r.int64();
+    if (r.bad || stale > 1u || n < 0 || n > Store.MAX_CHUNK) { return undefined; }
+    let out = b"";
+    for (const i of range(0, n)) {
+        const kind = r.byte();
+        if (kind === 0u) {
+            const length = r.int64();
+            if (r.bad || length < 0 || length > Store.MAX_CHUNK) { return undefined; }
+            const zeros: bytes = new Array(length).fill(0u);
+            out += zeros;
+        }
+        else if (kind === 1u) { out += r.blobWithin(Store.MAX_CHUNK); }
+        else if (kind === 3u) {
+            const inode = r.int64();
+            const start = r.int64();
+            const count = r.int64();
+            const size = r.int64();
+            if (r.bad || count < 0 || count > Store.MAX_CHUNK) { return undefined; }
+            try { const data = local.tierRead(inode, start, count, size); out += data; } catch { return undefined; }
+        }
+        else {
+            const blob = r.identity();
+            const start = r.int64();
+            const count = r.int64();
+            if (r.bad) { return undefined; }
+            const data2 = local.readRange(blob, start, count);
+            if (data2 === undefined) { return undefined; } else { out += data2; }
+        }
+        if (r.bad || out.length > Store.MAX_CHUNK) { return undefined; }
+    }
+    if (!r.done()) { return undefined; } out.push(stale); return out;
+}
+function makeImmutableCache(local: Store.Local, context: ResourceContext): Store.ImmutableCache throws string {
+    const share = cacheShare(context.memoryLimit());
+    try {
+        const cache = Store.immutableCache(local.disk, context, share.blobSlots, share.blobBytes);
+        return cache;
+    } catch (error) {
+        throw `immutable cache resource admission refused: ${error.code}`;
+    }
+}
+
+/** Encodes an object operation as writeObjectOperation writes it. */
+export function encodeObjectOperation(op: ObjectOperation): bytes { let out = b""; writeObjectOperation(out, op); return out; }
+/** Decodes an object operation from DATA, checking its principal, revision, id, digest and request time; throws when one is out of range. */
+export function decodeObjectOperation(data: bytes): ObjectOperation throws string {
+    let r = Codec.reader(data);
+    const principal: Access.Principal = { uid: r.int64(), gid: r.int64() };
+    const revision = r.int64();
+    let intentsReader = Codec.reader(r.blobWithin(4096));
+    const intents = Access.readIntents(intentsReader);
+    const id = r.textWithin(MAX_OPERATION_BYTES);
+    const digest = r.blobWithin(SHA256_BYTES);
+    const outcome = r.objectOutcome();
+    const requestTime = r.int64();
+    if (
+        requestTime < 0
+            || r.bad
+            || !r.done()
+            || intentsReader.bad
+            || !intentsReader.done()
+            || id.byteLength === 0
+            || digest.length !== SHA256_BYTES
+            || principal.uid < 0
+            || principal.gid < 0
+            || revision < 1
+            || revision > 4611686018427387903
+    ) {
+        throw "invalid native object outcome page";
+    }
+    return { id, digest, outcome, principal, revision, intents, requestTime };
+}
+/** The native catalog of object operations in OWNER's pages, of up to 8192 operations; throws when the page files refuse it. */
+export function nativeOperationCatalog(
+    owner: Ref<NativePages>
+): Catalog<ObjectOperation> throws string {
+    try {
+        const catalog = nativeCatalog<ObjectOperation>(
+            owner, false, 8192, encodeObjectOperation, decodeObjectOperation
+        );
+        return catalog;
+    } catch {
+        throw "native object outcome page admission refused";
+    }
+}
+/** The most object operations the volume may hold: no practical limit once they live in a native catalog, else MAX_OBJECT_OPERATIONS. */
+export function operationLimit(volume: Volume): i64 {
+    if (volume.objectOperations.storedRoot() !== undefined) { return 4611686018427387903; }
+    return MAX_OBJECT_OPERATIONS;
+}
+function operationBodyBytes(volume: Volume): i64 {
+    if (volume.objectOperations.storedRoot() === undefined) { return volume.objectOperationBytes; }
+    let root = b"";
+    Codec.writeInt(root, volume.objectOperationBytes);
+    writeNativeCatalog(root, volume.objectOperations.storedRoot()!);
+    return root.length;
+}
+
+/** A volume as the store of a stored VokApp collection (its ContentStore): the pages of a bucket are its `.md` objects,
+ * and a ref move is true when it moved. VokApp imports no store, so the volume gives this view of itself. */
+export type Pages = { client: Client; };
+/** The pages view of the volume that CLIENT reaches. */
+export function pages(client: Client): Pages { return { client }; }

@@ -1,0 +1,1140 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Canonical ModelSpec normalization and cost-based ExecutionPlan tests across model families and GPU targets.
+import {expect, test} from "vok/test";
+import * as Json from "vok/json";
+import * as Math from "vok/math";
+import * as Arch from "@vok/ai/llm/arch";
+import * as QwenMtp from "@vok/ai/llm/models/qwen4/mtp";
+import * as Kv from "@vok/ai/llm/kvformat";
+import * as LlmEngine from "@vok/ai/llm/engine";
+import * as LlmGpu from "@vok/ai/llm/gpu";
+import {tunedRows} from "@vok/ai/llm/gemm";
+import * as LlmKept from "@vok/ai/llm/kept";
+import * as LlmModel from "@vok/ai/llm/model";
+import * as Lic from "@vok/ai/license";
+import * as Flash from "@vok/ai/llm/flash";
+import * as Parallel from "@vok/ai/llm/parallel";
+import * as Plan from "@vok/ai/llm/plan";
+import * as Model from "@vok/ai/llm/model";
+import * as Generate from "@vok/ai/llm/generate";
+import * as Block from "@vok/ai/llm/block";
+import {Guess, newSamState} from "@vok/ai/llm/state";
+import * as Sched from "@vok/ai/llm/schedule";
+import * as LlmState from "@vok/ai/llm/state";
+import * as Q from "@vok/ai/quant";
+import {Stored} from "@vok/ai/netops/safetensors";
+import {ATTENTION, RECURRENT} from "@vok/ai/llm/shape";
+
+test("linear warmup covers exact small shapes and each prompt size bucket once", () => {
+    expect(tunedRows(4)).toEqual([1, 2, 3, 4]);
+    expect(tunedRows(1536).filter(n => n >= 32)).toEqual([32, 64, 128, 256, 512, 1024, 1536]);
+    expect(tunedRows(2048).filter(n => n > 256)).toEqual([512, 1024, 2048]);
+});
+
+test("CSA2 keeps room for each slot before assigning VRAM to experts", () => {
+    let a = Arch.blank("deepseek_v41", 5120, 64, 512, 40);
+    a.oLoraRank = 1024; a.ixDim = 128; a.ffn = 2304; a.experts = 384; a.sharedExperts = 1;
+    a.kvSources = [2, 8, 14, 20]; a.compressRatios = new Array(40).fill(2);
+    a.windows = new Array(40).fill(128);
+    const slots = (n: i64): i64 => Plan.memoryBudgetFor(
+        a, 33_000_000_000, 32_000_000_000, false, 5_000_000_000, 145_000_000_000,
+        false, false, false, 0, 0, 0, 16384, n, 2048
+    ).vramExperts;
+    expect(slots(32) > 0 && slots(32) < slots(16)).toBe(true);
+    const hot = (room: i64, local: i64): i64 => Plan.memoryBudgetFor(
+        a, 64_000_000_000, room, true, 5_000_000_000, 145_000_000_000,
+        false, false, false, 0, 1_000_000_000, 0, 2048, 1, 64, -1, 1.0, false, [], false, false, local
+    ).vramExperts;
+    expect(hot(42_000_000_000, 0)).toBe(0);
+    expect(hot(42_000_000_000, 512_000_000)).toBe(0);
+    const cap = hot(42_000_000_000, 32_000_000_000);
+    expect(cap > 0).toBe(true);
+    expect(hot(50_000_000_000, 32_000_000_000)).toBe(cap);
+    expect(hot(24_000_000_000, 32_000_000_000) < cap).toBe(true);
+    const disk = (local: i64, rows: i64): Plan.MemoryBudget => Plan.memoryBudgetFor(
+        a, 64_000_000_000, 42_000_000_000, true, 5_000_000_000, 145_000_000_000,
+        false, false, false, 0, 1_000_000_000, 0, 32768, 1, rows, -1, 1.0, false, [], false, false, local
+    );
+    const auto = disk(32_000_000_000, 0);
+    expect(auto.maxStepRows).toBe(2048);
+    expect(auto.vramExperts).toBe(disk(32_000_000_000, 2048).vramExperts);
+    expect(auto.vramExperts < disk(32_000_000_000, 512).vramExperts).toBe(true);
+    expect(disk(16_000_000_000, 0).maxStepRows).toBe(1024);
+});
+
+test("specOfArch normalizes dense GQA, hybrid recurrent sparse MoE+HC, and speculation modes", () => {
+    const llama = Arch.archOf(
+        Json.parse(
+            "{\"model_type\":\"llama\",\"hidden_size\":2048,\"intermediate_size\":8192,\"num_hidden_layers\":16,\"num_attention_heads\":16,\"num_key_value_heads\":4,\"head_dim\":128,\"vocab_size\":32000}"
+        )!
+    );
+    const sLlama = Plan.specOfArch(llama, false);
+    expect(sLlama.attention).toEqual("gqa");
+    expect(sLlama.ffn).toEqual("dense");
+    expect(sLlama.residual).toEqual("single");
+    expect(sLlama.norm).toEqual("rmsnorm");
+    expect(sLlama.speculation).toEqual("ngram");
+    expect(sLlama.recurrent).toBe(false);
+    expect(sLlama.sparse).toBe(false);
+
+    // Hybrid GDN + indexed sparse attention + MoE + 4-stream hyper-connection + PLE + block drafter.
+    let hybrid = llama;
+    hybrid.plain = true;
+    hybrid.kinds = [RECURRENT, RECURRENT, RECURRENT, ATTENTION];
+    hybrid.layers = 4;
+    hybrid.kHeads = 16; hybrid.vHeads = 32; hybrid.kDim = 128; hybrid.vDim = 128;
+    hybrid.ixHeads = 4; hybrid.ixDim = 128; hybrid.ixBudget = 2048; hybrid.ixGroup = 4;
+    hybrid.experts = 256; hybrid.topK = 8;
+    hybrid.hc = 4; hybrid.ple = 0; hybrid.mtp = 1;
+    hybrid.wide = 512;
+    hybrid.windows = [0, 0, 0, 0];
+    expect(Kv.kvShapes(hybrid, true)).toEqual([Kv.WIDE, Kv.PLAIN, Kv.INDEX, Kv.INDEX]);
+    expect(Kv.kvIndexFp8(hybrid, true, true, true)).toBe(false);
+    expect(Kv.kvIndexFp8(hybrid, false, true, true)).toBe(true);
+    expect(Kv.kvIndexFp8({ ...hybrid, ixBudget: 8 }, false, true, true)).toBe(false);
+    expect(Kv.kvIndexFp8({ ...hybrid, ixBudget: 64 }, false, true, true)).toBe(true);
+    const sHyb = Plan.specOfArch(hybrid, true);
+    expect(sHyb.attention).toEqual("hybrid_gdn_sparse");
+    expect(sHyb.ffn).toEqual("moe");
+    expect(sHyb.residual).toEqual("hyper_connection");
+    expect(sHyb.speculation).toEqual("dflash");
+    expect(sHyb.recurrent).toBe(true);
+    expect(sHyb.sparse).toBe(true);
+    expect(sHyb.ple).toBe(true);
+    expect(sHyb.experts).toBe(256);
+    expect(sHyb.hc).toBe(4);
+
+    // Short-conv recurrent model (kHeads === 0) maps cleanly to hybrid_short_conv.
+    let sc = hybrid; sc.kHeads = 0; sc.vHeads = 0;
+    expect(Plan.specOfArch(sc, false).attention).toEqual("hybrid_short_conv");
+
+    // Without block drafter, MTP model reports mtp speculation.
+    expect(Plan.specOfArch(hybrid, false).speculation).toEqual("mtp");
+});
+
+test("executionPlanFor selects backend capabilities, exact mode, and multi-GPU eligibility", () => {
+    let a = Arch.archOf(
+        Json.parse(
+            "{\"model_type\":\"llama\",\"hidden_size\":2048,\"intermediate_size\":512,\"num_hidden_layers\":4,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"vocab_size\":32000}"
+        )!
+    );
+    a.plain = true; a.experts = 256; a.topK = 8; a.hc = 4;
+    a.ixHeads = 4; a.ixDim = 128; a.ixBudget = 2048; a.ixGroup = 4;
+
+    const sm120 = Plan.executionPlanFor(a, "cuda", "sm_120", false);
+    expect(sm120.fp4TensorCore).toBe(true);
+    expect(sm120.tma).toBe(true);
+    expect(sm120.sparseUnionLimit).toBe(Plan.SPARSE_UNION_LIMIT);
+    expect(sm120.deltaDoubleBuf).toBe(true);
+    expect(sm120.halfStreams).toBe(true);
+    expect(sm120.moeGemvMaxRows).toBe(16);
+    expect(sm120.multiGpuCapable).toBe(true);
+
+    // Exact mode disables lossy BF16 streams and sparse union shortcuts while preserving hardware metadata.
+    const sm120Exact = Plan.executionPlanFor(a, "cuda", "sm_120", true);
+    expect(sm120Exact.halfStreams).toBe(false);
+    expect(sm120Exact.sparseUnionLimit).toBe(0);
+
+    // Ada sm_89 has FP8 + MMA + portable BF16 HC streams, no native FP4 tensor cores.
+    const sm89 = Plan.executionPlanFor(a, "cuda", "sm_89", false);
+    expect(sm89.fp4TensorCore).toBe(false);
+    expect(sm89.fp8TensorCore).toBe(true);
+    expect(sm89.halfStreams).toBe(true);
+    expect(sm89.moeGemvMaxRows).toBe(1024);
+
+    // RDNA 3.5 gfx1151 enables portable BF16 HC streams, register-word WMMA, and wave32 atomics.
+    const gfx1151 = Plan.executionPlanFor(a, "hip", "gfx1151", false, true);
+    expect(gfx1151.fp4TensorCore).toBe(false);
+    expect(gfx1151.mma).toBe(true);
+    expect(gfx1151.mmaWords).toBe(true);
+    expect(gfx1151.unified).toBe(true);
+    expect(gfx1151.waveWidth).toBe(32);
+    expect(gfx1151.atomics).toBe(true);
+    expect(gfx1151.halfStreams).toBe(true);
+
+    // Apple Silicon Metal exposes wave32 atomics, unified memory, and BF16 HC streams.
+    const metal = Plan.executionPlanFor(a, "metal", "apple9", false, true);
+    expect(metal.unified).toBe(true);
+    expect(metal.waveWidth).toBe(32);
+    expect(metal.atomics).toBe(true);
+    expect(metal.halfStreams).toBe(true);
+
+    // First-principles MoE unit sizing adapts automatically to unseen expert counts and topK ratios.
+    expect(Plan.moeModeFor(sm89, Q.NV4, true)).toEqual("pack_mma");
+    expect(Plan.moeModeFor(sm120, 2, true)).toEqual("pack_mma");
+    expect(Plan.moeModeFor(sm120, Q.VQ15, true)).toEqual("pack_mma");
+    expect(Plan.moeModeFor(sm120, Q.NV4, false, 128)).toEqual("pack_mma");
+    expect(Plan.moeModeFor(sm120, Q.NV4, false, 512)).toEqual("fp4_mma");
+    expect(Plan.moeUnitRows(5, "pack_mma", 384, 6, 128, true)).toBe(4);
+    expect(Plan.moeUnitRows(32, "pack_mma", 384, 6, 128, true)).toBe(4);
+    expect(Plan.moeUnitRows(64, "pack_mma", 384, 6, 128, true)).toBe(4);
+    expect(Plan.moeUnitRows(128, "pack_mma", 384, 6, 128, true)).toBe(16);
+    expect(Plan.moeUnitRows(512, "pack_mma", 384, 6, 128, true)).toBe(32);
+    expect(Plan.moeUnitRows(1024, "pack_mma", 384, 6, 128, true)).toBe(64);
+    expect(Plan.moeUnitRows(16, "pack_mma", 512, 10, 128, true)).toBe(4);
+    expect(Plan.moeUnitRows(64, "pack_mma", 512, 10, 128, true)).toBe(4);
+    expect(Plan.moeUnitRows(1024, "pack_mma", 512, 10, 128, true)).toBe(64);
+    expect(Plan.moeUnitRows(2048, "pack_mma", 512, 10, 128, true)).toBe(64);
+    expect(Plan.moeUnitRows(256, "pack_mma", 256, 8)).toBe(16);
+
+    // Heterogeneous multi-GPU placement (e.g. RTX 5090 32GB + RTX 5060 Ti 16GB PCIe vs NVLink asymmetric EP).
+    let ds = a; ds.layers = 40; ds.experts = 384;
+    const hetPcie = Parallel.planHeterogeneous(ds, [32 << 30, 16 << 30], [1792.0, 448.0], false);
+    expect(hetPcie.mode).toEqual("pp-het");
+    expect(hetPcie.layerRanges[0][0]).toBe(0);
+    expect(hetPcie.layerRanges[0][1]).toBe(hetPcie.layerRanges[1][0]);
+    expect(hetPcie.layerRanges[1][1]).toBe(40);
+    expect(hetPcie.layerRanges[0][1] > hetPcie.layerRanges[1][1] - hetPcie.layerRanges[1][0]).toBe(true);
+    const hetP2p = Parallel.planHeterogeneous(ds, [80 << 30, 40 << 30], [3350.0, 1675.0], true);
+    expect(hetP2p.mode).toEqual("ep-het");
+    expect(hetP2p.expertRanges[0][0]).toBe(0);
+    expect(hetP2p.expertRanges[0][1]).toBe(hetP2p.expertRanges[1][0]);
+    expect(hetP2p.expertRanges[1][1]).toBe(384);
+    expect(Plan.moeUnitRows(512, "pack_mma", 256, 8)).toBe(32);
+    expect(Plan.moeUnitRows(1024, "pack_mma", 256, 8)).toBe(64);
+    expect(Plan.moeUnitRows(2048, "pack_mma", 256, 8)).toBe(64);
+    expect(Plan.moeUnitRows(15, "pack_mma", 256, 8)).toBe(4);
+    expect(Plan.moeUnitRows(16, "pack_mma", 256, 8)).toBe(16);
+    expect(Plan.moeUnitRows(32, "pack_mma", 256, 8)).toBe(16);
+    expect(Plan.moeUnitRows(512, "word_wmma", 256, 8)).toBe(16);
+    expect(Plan.moeUnitRows(1024, "word_wmma", 256, 8)).toBe(32);
+    expect(Plan.moeUnitRows(256, "word_wmma", 64, 8)).toBe(32);
+    expect(Plan.moeUnitRows(512, "word_wmma", 512, 4)).toBe(16);
+    expect(Plan.moeUnitRows(64, "word_wmma", 512, 4)).toBe(4);
+    expect(Plan.moeUnitRows(512, "fp4_mma", 256, 8)).toBe(64);
+    expect(Plan.moeUnitRows(128, "fp4_mma", 64, 8)).toBe(64);
+
+    // Continuous MemoryBudget adapts seamlessly across 8 GB, 12 GB, 16 GB, 32 GB, and UMA GPUs.
+    const mb8 = Plan.memoryBudgetFor(
+        a, 8_188_000_000, 6_400_000_000, false, 2_000_000_000, 17_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472
+    );
+    expect(mb8.vramExperts >= 30 && mb8.vramExperts < 65).toBe(true);
+    expect(mb8.allowDefaultDrafts).toBe(true);
+    expect(mb8.preallocVision).toBe(false);
+    expect(mb8.maxStepRows).toBe(1024);
+
+    const mb16 = Plan.memoryBudgetFor(
+        a, 17_179_869_184, 15_800_000_000, false, 2_000_000_000, 17_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472
+    );
+    expect(mb16.vramExperts >= 115 && mb16.vramExperts <= 155).toBe(true);
+    expect(mb16.allowDefaultDrafts).toBe(true);
+    expect(mb16.preallocVision).toBe(true);
+    expect(mb16.runtimeReserve).toBe(671_088_640);
+
+    // Multi-GPU 2x 16 GB sharded (non-tiered) must NOT reserve 3 GiB per card and starve KV to 0 MiB.
+    const shard16Reserve = Plan.continuousRuntimeReserve(a, 17_179_869_184, false, 3_221_225_472);
+    expect(shard16Reserve <= 950_000_000).toBe(true);
+    // Tight post-flash room (e.g. 2x 5060 Ti 16 GB --slots 16: g.room 4190 MiB - flash 1128 MiB = 3062 MiB)
+    // leaves > 2.2 GiB for KV while roomy 32 GB cards (avail >= 7 GiB) keep the full 3 GiB reserve.
+    const tightAvail: i64 = 3_062 * 1_048_576;
+    const adaptedTight = Plan.adaptiveRuntimeReserve(3_221_225_472, tightAvail, false);
+    expect(tightAvail - adaptedTight >= 2_200 * 1_048_576).toBe(true);
+    expect(Plan.adaptiveRuntimeReserve(3_221_225_472, 8_500 * 1_048_576, false)).toBe(3_221_225_472);
+    expect(Plan.adaptiveRuntimeReserve(3_221_225_472, tightAvail, true)).toBe(3_221_225_472);
+    // Tight 24 GB card with deferred vision (no evictable weight stack): keeps vision peak+slack headroom
+    // without starving the KV pool below half of available post-flash VRAM.
+    const visNeed: i64 = 700 * 1_048_576;
+    expect(Plan.adaptiveRuntimeReserve(671_088_640, 2_000 * 1_048_576, false, visNeed)).toBe(visNeed);
+    expect(Plan.adaptiveRuntimeReserve(671_088_640, 1_000 * 1_048_576, false, visNeed)).toBe(500 * 1_048_576);
+    expect(Plan.adaptiveRuntimeReserve(671_088_640, 2_000 * 1_048_576, true, visNeed)).toBe(671_088_640);
+    // Adaptive off-loop settling: zero overhead on fast decode, engages on medium long-context prefills and slow steps.
+    expect(LlmEngine.shouldSettleStep(1, 1, 31_032, 0.0, 5_000_000.0)).toBe(false);
+    expect(LlmEngine.shouldSettleStep(8, 8, 31_032, 0.0, 12_000_000.0)).toBe(false);
+    expect(LlmEngine.shouldSettleStep(1, 1, 31_032, 0.0, 45_000_000.0)).toBe(true);
+    expect(LlmEngine.shouldSettleStep(128, 1, 31_032, 10_000_000.0, 5_000_000.0)).toBe(true);
+    expect(LlmEngine.shouldSettleStep(64, 1, 2_048, 10_000_000.0, 5_000_000.0)).toBe(false);
+    expect(LlmEngine.shouldSettleStep(64, 1, 2_048, 50_000_000.0, 5_000_000.0)).toBe(true);
+    expect(LlmEngine.shouldSettleStep(512, 1, 512, 5_000_000.0, 5_000_000.0)).toBe(true);
+
+    const mb32 = Plan.memoryBudgetFor(
+        a, 34_000_000_000, 32_500_000_000, false, 2_000_000_000, 17_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472
+    );
+    expect(mb32.vramExperts).toBe(0);
+    expect(mb32.allowDefaultDrafts).toBe(true);
+    expect(mb32.preallocVision).toBe(true);
+    expect(mb32.maxStepRows).toBe(2048);
+
+    // 24 GB GPU driving a desktop (~22.8 GB free VRAM): keeps 100% full VRAM residency by deferring vision prealloc.
+    const mb24 = Plan.memoryBudgetFor(
+        a, 25_769_803_776, 22_800_000_000, false, 2_000_000_000, 17_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472
+    );
+    expect(mb24.vramExperts).toBe(0);
+    expect(mb24.residency).toBe(1.0);
+    expect(mb24.allowDefaultDrafts).toBe(true);
+    expect(mb24.preallocVision).toBe(false);
+    expect(mb24.maxStepRows).toBe(1024);
+
+    // 24 GB GPU requesting 1M native context with --kv 2 on 10-attention sparse MoE spills only cold tail experts for
+    // 1M 2-bit KV.
+    let q4 = a;
+    q4.layers = 40; q4.kv = 2; q4.headDim = 256; q4.experts = 256; q4.sharedExperts = 1;
+    q4.kinds = [];
+    for (const l of range(0, 40)) { q4.kinds.push(l % 4 === 3 ? ATTENTION : RECURRENT); }
+    const mb24_1m = Plan.memoryBudgetFor(
+        q4, 25_757_220_864, 25_247_600_000, false, 2_000_000_000, 18_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472, 1_048_576, 1, 0, -1, 1.0, false, [{ keys: 2, values: 2 }]
+    );
+    expect(mb24_1m.vramExperts > 200 && mb24_1m.vramExperts < 257).toBe(true);
+    expect(mb24_1m.residency >= 0.80).toBe(true);
+    expect(mb24_1m.preallocVision).toBe(false);
+    expect(mb24_1m.allowDefaultDrafts).toBe(true);
+    // With no --kv the room is of 4 bits, the least the engine takes by itself: more experts spill.
+    const mb24_1m4 = Plan.memoryBudgetFor(
+        q4, 25_757_220_864, 25_247_600_000, false, 2_000_000_000, 18_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472, 1_048_576, 1, 0, -1, 1.0
+    );
+    expect(mb24_1m4.vramExperts > 0 && mb24_1m4.vramExperts < mb24_1m.vramExperts).toBe(true);
+    // 32 GB card serving 16 slots of 262,144 positions keeps every expert in VRAM: the slots share the pool.
+    const mb32_16 = Plan.memoryBudgetFor(
+        q4, 34_191_327_232, 33_500_000_000, false, 2_400_000_000, 18_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472, 262_144, 16, 0, -1, 1.0
+    );
+    expect(mb32_16.vramExperts).toBe(0);
+    expect(mb32_16.residency).toBe(1.0);
+    // The published 24 GB recipes keep every expert on the card with --reserve beside the asked room: VokBench
+    // seed-gi-q4-4090-c20a-prefill-40k (--context 1048576 --kv 2 --rows 512 --reserve 134217728 --drafts 0, text
+    // only) and serve --slots 2 --context 8192 --kv 4 --rows 512 --reserve 0.
+    const recipe1m = Plan.memoryBudgetFor(
+        q4, 25_757_220_864, 25_247_600_000, false, 2_000_000_000, 18_400_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472, 1_048_576, 1, 512, 134_217_728, 1.0, false,
+        [{ keys: 2, values: 2 }]
+    );
+    expect(recipe1m.residency).toBe(1.0);
+    const recipe8k = Plan.memoryBudgetFor(
+        q4, 25_757_220_864, 25_247_600_000, false, 2_000_000_000, 18_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472, 8_192, 2, 512, 0, 1.0, false, [{ keys: 4, values: 4 }]
+    );
+    expect(recipe8k.residency).toBe(1.0);
+
+    const mbUma = Plan.memoryBudgetFor(
+        a, 44_000_000_000, 42_000_000_000, true, 2_000_000_000, 17_400_000_000,
+        true, false, true, 0, 1_073_741_824, 3_221_225_472
+    );
+    expect(mbUma.vramExperts).toBe(0);
+    expect(mbUma.residency).toBe(1.0);
+    expect(mbUma.maxStepRows).toBe(2048);
+    for (const disk of [false, true]) {
+        const constrained = Plan.memoryBudgetFor(
+            a, 44_000_000_000, 31_000_000_000, true, 2_000_000_000, 17_400_000_000,
+            false, false, false, 0, 1_073_741_824, 3_221_225_472, 512, 1, 1, 18_000_000_000, 1.0, false, [], false, disk
+        );
+        expect(constrained.vramExperts > 0).toBe(disk);
+    }
+    let dense = a; dense.hc = 1;
+    for (const unified of [true, false]) {
+        const large = Plan.memoryBudgetFor(dense, 96_000_000_000, 93_000_000_000, unified, 2_000_000_000, 0,
+            false, false, false, 0, 1_073_741_824, 3_221_225_472);
+        expect(large.maxStepRows).toBe(unified ? 2048 : 8192);
+    }
+
+    // CPU fallback disables GPU flags and multi-GPU pipeline.
+    const cpu = Plan.executionPlanFor(a, "cpu", "host", false);
+    expect(cpu.backend).toEqual("cpu");
+    expect(cpu.mma).toBe(false);
+    expect(cpu.multiGpuCapable).toBe(false);
+
+    // Blackwell datacenter sm_100/sm_103 use tcgen05 TMEM FP4 MMA + FP4 cvt (not consumer sm_120 warp mma.sync).
+    const p100 = Plan.executionPlanFor(a, "cuda", "sm_100", false);
+    const p103 = Plan.executionPlanFor(a, "cuda", "sm_103", false);
+    const p120 = Plan.executionPlanFor(a, "cuda", "sm_120", false);
+    const p121Uma = Plan.executionPlanFor(a, "cuda", "sm_121", false, true, true);
+    expect(p100.profile.tcgen05).toBe(true);
+    expect(p100.profile.fp4Cvt).toBe(true);
+    expect(p100.fp4TensorCore).toBe(false);
+    expect(p103.profile.tcgen05).toBe(true);
+    expect(p103.profile.fp4Cvt).toBe(true);
+    expect(p120.fp4TensorCore).toBe(true);
+    expect(p120.moeGemvMaxRows).toBe(Plan.MOE_GEMV_MAX_FP4);
+    expect(p121Uma.moeGemvMaxRows).toBe(Plan.MOE_GEMV_MAX_FP4_UMA);
+    expect(Plan.moeUnitRows(12, "fp4_mma", 8, 2, 64, false, Plan.MOE_GEMV_MAX_FP4_UMA)).toBe(16);
+    expect(Plan.moeUnitRows(12, "fp4_mma", 256, 8, 64, false, Plan.MOE_GEMV_MAX_FP4_UMA)).toBe(4);
+    expect(Plan.moeUnitRows(12, "fp4_mma", 256, 8, 64, false, Plan.MOE_GEMV_MAX_FP4)).toBe(4);
+});
+
+test("MLA, Gemma 4 MoE, Qwen3-MoE recipes, fitPlan, KL gate, and optimal-scale NVFP4 MSE", () => {
+    const ds = Arch.archOf(Json.parse(
+        "{\"model_type\":\"deepseek_v3\",\"hidden_size\":7168,\"intermediate_size\":18432,\"moe_intermediate_size\":2048,\"num_hidden_layers\":61,\"num_attention_heads\":128,\"num_key_value_heads\":128,\"kv_lora_rank\":512,\"q_lora_rank\":1536,\"qk_nope_head_dim\":128,\"qk_rope_head_dim\":64,\"v_head_dim\":128,\"n_routed_experts\":256,\"num_experts_per_tok\":8,\"n_shared_experts\":1,\"vocab_size\":129280}"
+    )!);
+    const sDs = Plan.specOfArch(ds, false);
+    expect(sDs.attention).toEqual("mla");
+    expect(sDs.ffn).toEqual("moe");
+    expect(ds.kvLoraRank).toBe(512);
+    expect(ds.experts).toBe(256);
+
+    const g4 = Arch.archOf(Json.parse(
+        "{\"model_type\":\"gemma4\",\"hidden_size\":2048,\"intermediate_size\":8192,\"moe_intermediate_size\":1024,\"num_hidden_layers\":16,\"num_attention_heads\":16,\"num_key_value_heads\":4,\"head_dim\":128,\"vocab_size\":262144,\"enable_moe_block\":true,\"num_experts\":64,\"top_k_experts\":8}"
+    )!);
+    expect(g4.experts).toBe(64);
+    expect(g4.topK).toBe(8);
+    expect(Plan.specOfArch(g4, false).ffn).toEqual("moe");
+
+    const q3m = Arch.archOf(Json.parse(
+        "{\"model_type\":\"qwen3_moe\",\"hidden_size\":2048,\"intermediate_size\":6144,\"moe_intermediate_size\":768,\"num_hidden_layers\":24,\"num_attention_heads\":32,\"num_key_value_heads\":4,\"head_dim\":128,\"vocab_size\":151936,\"num_experts\":128,\"num_experts_per_tok\":8}"
+    )!);
+    expect(Plan.specOfArch(q3m, false).ffn).toEqual("moe");
+
+    // Unified fitPlan chooses vram, hybrid_cpu_gpu, and ssd_stream across memory tiers, with dynamic stateCap.
+    const fVram = Plan.fitPlan(q3m, 64_000_000_000, 128_000_000_000, 4, 8);
+    expect(fVram.tier).toEqual("vram");
+    expect(fVram.recommendedStateCap).toBe(8);
+    expect(Plan.fitPlan(ds, 32_000_000_000, 512_000_000_000, 4, 4).tier).toEqual("hybrid_cpu_gpu");
+    expect(Plan.fitPlan(ds, 16_000_000_000, 32_000_000_000, 4, 4).tier).toEqual("ssd_stream");
+    expect(Plan.fitPlan(q3m, 0, 16_000_000_000, 4, 2).tier).toEqual("cpu");
+
+    // Dynamic recurrent stateCap scales smoothly with free VRAM instead of a fixed 32-slot threshold.
+    let hyb = q3m;
+    hyb.kinds = new Array(24).fill(RECURRENT);
+    hyb.kHeads = 16; hyb.vHeads = 32; hyb.kDim = 128; hyb.vDim = 128; hyb.conv = 4;
+    expect(Plan.dynamicStateCap(hyb, 8_000_000_000, 64) < 64).toBe(true);
+    expect(Plan.dynamicStateCap(hyb, 8_000_000_000, 64) >= 8).toBe(true);
+    expect(Plan.dynamicStateCap(hyb, 128_000_000_000, 64)).toBe(64);
+    expect(Plan.dynamicStateCap(hyb, 12_000_000_000, 256)).toBe(256);
+
+    // KL divergence & qualityReport regression gate.
+    expect(Plan.klDivergence([0.5, 0.3, 0.2], [0.5, 0.3, 0.2]) < 1.0e-9).toBe(true);
+    expect(Plan.klDivergence([0.5, 0.3, 0.2], [0.49, 0.31, 0.2]) < 0.005).toBe(true);
+    const qr = Plan.qualityReport([4.0, 2.0, 0.5, -1.0], [3.98, 2.02, 0.51, -1.01]);
+    expect(qr.top1Match).toBe(true);
+    expect(qr.klNats < 1.0e-3).toBe(true);
+    expect(qr.maxLogitDiff < 0.03).toBe(true);
+
+    // Optimal-scale + error-feedback NVFP4 quantizer strictly beats naive amax/6 MSE on outlier-heavy weights.
+    const row: Vec<f32> = [
+        6.0, 0.42, -0.38, 0.51, -0.44, 0.33, -0.49, 0.41, -0.36, 0.48, -0.42, 0.39, -0.45, 0.43, -0.37, 0.46
+    ];
+    const unit = Q.nvUnit(6.0);
+    const packed = Q.nvQuantized(row, 0, 1, 16, [unit]);
+    const stepOpt = Math.e4m3Value(packed.scales[0]) * unit;
+    const stepNaive = Math.e4m3Value(Math.e4m3Bits(6.0 / 6.0 / unit)) * unit;
+    let errOpt = 0.0; let errNaive = 0.0;
+    for (const i of range(0, 16)) {
+        const b = packed.codes[i / 2];
+        const code = i % 2 === 0 ? i64(b & 15u) : i64((b >> 4u) & 15u);
+        const dOpt = f64(row[i]) - Q.e2m1(code) * stepOpt;
+        errOpt += dOpt * dOpt;
+        const dNaive = f64(row[i]) - Q.e2m1(i64(Q.e2m1Code(f64(row[i]) / stepNaive))) * stepNaive;
+        errNaive += dNaive * dNaive;
+    }
+    expect(errOpt <= errNaive).toBe(true);
+});
+
+test("DeviceProfile, occupancy pruning, multi-axis GemmSchedule codec, and GraphPlanner edge policies", () => {
+    // DeviceProfile classifies ISA families cleanly from hardware capability queries.
+    const p120 = Sched.deviceProfileFor("cuda", "sm_120", false, false);
+    const p89 = Sched.deviceProfileFor("cuda", "sm_89", false, false);
+    const p1151 = Sched.deviceProfileFor("hip", "gfx1151", true, false);
+    const pMetal = Sched.deviceProfileFor("metal", "apple9", true, false);
+    const pCpu = Sched.deviceProfileFor("cpu", "host", true, false);
+    expect(p120.isa).toEqual("fp4_tc");
+    expect(p89.isa).toEqual("pack_mma");
+    expect(p1151.isa).toEqual("word_wmma");
+    expect(pCpu.isa).toEqual("scalar");
+    expect(pMetal.sharedLimitBytes <= 32768).toBe(true);
+
+    // Analytical occupancy pruner rejects shared-memory overflow and >256 VGPR spills.
+    expect(Sched.estimateOccupancy(p1151, 30000, 64, 256) >= 2).toBe(true);
+    expect(Sched.estimateOccupancy(p1151, 70000, 64, 256)).toBe(0);
+    expect(Sched.estimateOccupancy(p89, 40960, 260, 256)).toBe(0);
+    expect(Sched.estimateOccupancy(p89, 40960, 96, 256) >= 2).toBe(true);
+
+    // Bijective GemmSchedule encode/decode round-trips every axis losslessly.
+    const samples: Vec<Sched.GemmSchedule> = [
+        { mode: 0, tiles: 4, cols: 1, splits: 1, pingPong: false },
+        { mode: 3, tiles: 6, cols: 2, splits: 4, pingPong: true },
+        { mode: 6, tiles: 16, cols: 3, splits: 32, pingPong: true }
+    ];
+    for (const s of samples) {
+        const back = Sched.decodeGemmSchedule(Sched.encodeGemmSchedule(s));
+        expect(back.mode).toBe(s.mode);
+        expect(back.tiles).toBe(s.tiles);
+        expect(back.cols).toBe(s.cols);
+        expect(back.splits).toBe(s.splits);
+        expect(back.pingPong).toBe(s.pingPong);
+    }
+
+    // Ada sm_89 dense NV4 pruner automatically unlocks dual-column B-sharing (cols=2) alongside cols=1.
+    const sAda = Sched.pruneGemmSchedules(p89, 12352, 2048, 1024, Q.NV4, [3], 4, 48, 0, false);
+    expect(sAda.some(s => s.cols === 2)).toBe(true);
+    expect(sAda.some(s => s.cols === 1)).toBe(true);
+    // Strix Halo gfx1151 pruner explores multi-axis tiles x cols x pingPong, including cols=3 for skinny tall-K.
+    const sHaloWide = Sched.pruneGemmSchedules(p1151, 12352, 2048, 2048, Q.NV4, [3], 4, 80, 0, false);
+    expect(sHaloWide.some(s => s.tiles === 6 && s.cols === 2 && s.pingPong)).toBe(true);
+    expect(sHaloWide.some(s => s.tiles === 8 && !s.pingPong)).toBe(true);
+    const sHaloSkinny = Sched.pruneGemmSchedules(p1151, 272, 8192, 2048, Q.NV4, [1], 4, 80, 0, false);
+    expect(sHaloSkinny.some(s => s.cols === 3)).toBe(true);
+
+    // Multi-axis MoE unit schedule pruner replaces fixed unitGemmCols heuristics for both word_wmma and pack_mma.
+    const uHaloDown = Sched.pruneUnitSchedules(p1151, 128, 512, 6, false);
+    expect(uHaloDown.some(s => s.cols === 1)).toBe(true);
+    expect(uHaloDown.some(s => s.cols === 2)).toBe(true);
+    expect(uHaloDown.some(s => s.pingPong)).toBe(true);
+    expect(uHaloDown.some(s => !s.pingPong)).toBe(true);
+    for (const u of uHaloDown) {
+        const back = Sched.decodeUnitSchedule(Sched.encodeUnitSchedule(u));
+        expect(back.cols).toBe(u.cols);
+        expect(back.pingPong).toBe(u.pingPong);
+    }
+    const uAdaDown = Sched.pruneUnitSchedules(p89, 128, 512, 4, false);
+    expect(uAdaDown.length).toBe(2);
+    expect(uAdaDown.some(s => s.cols === 1) && uAdaDown.some(s => s.cols === 2)).toBe(true);
+    const uAdaUp = Sched.pruneUnitSchedules(p89, 32, 2048, 4, true);
+    expect(uAdaUp.length).toBe(1);
+    expect(uAdaUp[0].cols).toBe(2);
+    const p121 = Sched.deviceProfileFor("cuda", "sm_121", true, false, true);
+    expect(Sched.gemmTilesFor(p121, Q.NV4, 16, 0)).toEqual([1, 2]);
+    expect(Sched.gemmTilesFor(p121, Q.NV4, 64, 0)).toEqual([2, 4]);
+    expect(Sched.gemmTilesFor(p121, Q.NV4, 256, 0)).toEqual(Sched.NV_TILES);
+    const sPairs = Sched.pruneGemmSchedules(p121, 12352, 2048, 16, Q.NV4, [4], 4, 48, 0, false);
+    expect(sPairs.length > 0 && sPairs.every(s => s.tiles % 2 === 0)).toBe(true);
+
+    // Blackwell sm_120 running pack_mma (tiered or clamped SwiGLU) tunes cols=[1,2] at tiles=4 and pins cols=[1] at tiles=8.
+    const uBwellDown4 = Sched.pruneUnitSchedules(p120, 128, 512, 4, false);
+    expect(uBwellDown4.length).toBe(2);
+    expect(uBwellDown4.some(s => s.cols === 1) && uBwellDown4.some(s => s.cols === 2)).toBe(true);
+    const uBwellDown8 = Sched.pruneUnitSchedules(p120, 128, 512, 8, false);
+    expect(uBwellDown8.length).toBe(1);
+    expect(uBwellDown8[0].cols).toBe(1);
+
+    // Declarative GraphPlanner edge policies (planHcEdge, planMixEdge, planMoeEdge) across GPUs.
+    let a = Arch.archOf(Json.parse(
+        "{\"model_type\":\"llama\",\"hidden_size\":2048,\"intermediate_size\":512,\"num_hidden_layers\":4,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"vocab_size\":32000}"
+    )!);
+    a.plain = true; a.experts = 256; a.topK = 8; a.hc = 4; a.kHeads = 16; a.vHeads = 32; a.kDim = 128; a.vDim = 128;
+    const epHalo = Plan.executionPlanFor(a, "hip", "gfx1151", false, true);
+    const epAda = Plan.executionPlanFor(a, "cuda", "sm_89", false, false);
+    const epBwell = Plan.executionPlanFor(a, "cuda", "sm_120", false, false);
+
+    // Strix Halo prefill (2048 rows): BF16 F_HN + BF16 F_U + wordFusedUp + BF16 out + deferred MoE combine.
+    const hcHalo = Plan.planHcEdge(
+        a, epHalo, 2048, 2048, false, false, false, true,
+        Q.NV4, 272, 8192, false, false, false, Q.NV4, 256, false, false, false
+    );
+    expect(hcHalo.hnElem).toBe(Plan.ELEM_BF16);
+    expect(hcHalo.uElem).toBe(Plan.ELEM_BF16);
+    expect(hcHalo.wordFusedUp).toBe(true);
+    expect(hcHalo.outElem).toBe(Plan.ELEM_BF16);
+    expect(hcHalo.directNorm).toBe(true);
+
+    const mixAda = Plan.planMixEdge(
+        a, epAda, 1024, 1, false, false, false, 1,
+        Q.NV4, 12352, false, false, false, Q.NV4, false, false, false, 0, 1024 * 4096
+    );
+    expect(mixAda.chunkedDelta).toBe(true);
+    expect(mixAda.convRows).toBe(true);
+    expect(mixAda.pElem).toBe(Plan.ELEM_BF16);
+    expect(mixAda.attnOutElem).toBe(Plan.ELEM_BF16);
+    expect(mixAda.gdnOutElem).toBe(Plan.ELEM_BF16);
+
+    // Blackwell sm_120 GDN prefill at 32 <= rows < 64: halfP=BF16 MUST select convRows (never F32-only convKernel).
+    const mixBwell42 = Plan.planMixEdge(
+        a, epBwell, 42, 1, false, false, false, 1,
+        Q.NV4, 12352, false, false, true, Q.NV4, false, false, true, 0, 42 * 4096
+    );
+    expect(mixBwell42.chunkedDelta).toBe(true);
+    expect(mixBwell42.convRows).toBe(true);
+    expect(mixBwell42.pElem).toBe(Plan.ELEM_BF16);
+    expect(mixBwell42.gdnOutElem).toBe(Plan.ELEM_NV4);
+
+    const moeAda = Plan.planMoeEdge(a, epAda, 1024, false, true, true, Q.NV4, false, false, true);
+    expect(moeAda.mode).toEqual("pack_mma");
+    expect(moeAda.ur).toBe(64);
+    expect(moeAda.widePack).toBe(true);
+    expect(moeAda.bf16Out).toBe(true);
+    expect(moeAda.deferCombine).toBe(true);
+
+    const moeBwell = Plan.planMoeEdge(a, epBwell, 512, false, true, false, Q.NV4, true, true, true);
+    expect(moeBwell.mode).toEqual("fp4_mma");
+    expect(moeBwell.fusedFp4Nv).toBe(true);
+    // tileCtxCap: dense attention buckets n<=64; indexed sparse models (Qwen4) skip bucketing below INDEX_TILED (64) or when scoreCap>0.
+    expect(LlmGpu.tileCtxCap(a, 20, 128, 0)).toBe(256);
+    expect(LlmGpu.tileCtxCap(a, 20, 800, 0)).toBe(1024);
+    expect(LlmGpu.tileCtxCap(a, 20, 3000, 0)).toBe(4096);
+    expect(LlmGpu.tileCtxCap(a, 20, 12000, 0)).toBe(16384);
+    expect(LlmGpu.tileCtxCap(a, 20, 32000, 0)).toBe(0);
+    expect(LlmGpu.tileCtxCap(a, 128, 512, 0)).toBe(0);
+    let q4 = a;
+    q4.ixHeads = 4; q4.ixBudget = 2048;
+    expect(LlmGpu.tileCtxCap(q4, 20, 512, 0)).toBe(0);
+    expect(LlmGpu.tileCtxCap(q4, 64, 12000, 512)).toBe(0);
+    expect(LlmGpu.tileCtxCap(q4, 64, 512, 0)).toBe(1024);
+});
+
+test("automatic drafting leaves disk-backed targets their local memory budget", () => {
+    expect(Plan.reserveForExperts(true, false, 64, 32, 33)).toBe(true);
+    expect(Plan.reserveForExperts(true, false, 64, 32, 32)).toBe(false);
+    expect(Plan.reserveForExperts(true, false, 64, 0, 128)).toBe(false);
+    expect(Plan.reserveForExperts(false, false, 32, 0, 128)).toBe(false);
+    expect(Plan.reserveForExperts(false, true, 32, 0, 128)).toBe(true);
+});
+
+test("expert admission protects shared and requested slots across layers and scans", () => {
+    let slots: Vec<i64> = [-1, 2, 0, 1, -1, 3];
+    let owners: Vec<i64> = [2, 3, 1, 5];
+    let scores: Vec<f64> = [0.0, 0.0, 0.0, 9.0, 0.0, 1.0];
+    expect(Flash.claimExperts(slots, owners, scores, 1, 0, 3, [0, 1], [1000, 2], true)).toEqual([true, false]);
+    expect(slots).toEqual([3, 2, 0, 1, -1, -1]);
+    expect(scores[0]).toBe(16.0);
+    expect(Flash.claimExperts(slots, owners, scores, 1, 3, 3, [0, 1], [], true)).toEqual([false, true]);
+    expect(owners).toEqual([2, 3, 4, 0]);
+    expect(slots).toEqual([3, -1, 0, 1, 2, -1]);
+});
+
+test("automatic direct expert reads require aligned records in one local file", () => {
+    const codes: Stored = {path: "a", name: "0.gu.codes", dtype: "U8", shape: [2, 8192], offset: 4096, size: 16384,
+        record: {part: 8192, stride: 12288}};
+    let scales = codes;
+    scales.offset += 8192; scales.name = "0.gu.scales"; scales.size = 8192; scales.shape = [2, 4096];
+    scales.record = {part: 4096, stride: 12288};
+    expect(Plan.directExpertFile([codes, scales], 4096, 0xef53)).toBe(true);
+    expect(Plan.directExpertFile([codes, scales], 4096, 0x58465342)).toBe(true);
+    expect(Plan.directExpertFile([], 4096, 0xef53)).toBe(false);
+    expect(Plan.directExpertFile([codes], 65536, 0xef53)).toBe(false);
+    expect(Plan.directExpertFile([codes], 4096, 0x6969)).toBe(false);
+    expect(Plan.directExpertFile([codes], 4096, 0x2fc12fc1)).toBe(false);
+    scales.path = "b";
+    expect(Plan.directExpertFile([codes, scales], 4096, 0xef53)).toBe(false);
+    scales.path = "a"; scales.offset += 1;
+    expect(Plan.directExpertFile([codes, scales], 4096, 0xef53)).toBe(false);
+    scales.offset -= 1; scales.record = {part: 512, stride: 12288};
+    expect(Plan.directExpertFile([codes, scales], 4096, 0xef53)).toBe(false);
+    scales.record = undefined;
+    expect(Plan.directExpertFile([codes, scales], 4096, 0xef53)).toBe(false);
+});
+
+test("disk shares trade equal byte budgets using actual route demand", () => {
+    const hot: Vec<f64> = [8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+    const cold: Vec<f64> = new Array(8).fill(0.0);
+    expect(Plan.diskShares(4, [1, 1], [1, 1], [cold, cold], 8)).toEqual([4, 4]);
+    expect(Plan.diskShares(4, [1, 1], [1, 1], [hot, cold], 8)).toEqual([6, 2]);
+    expect(Plan.diskShares(4, [2, 1], [1, 1], [hot, cold], 8)).toEqual([5, 2]);
+    expect(Plan.diskShares(4, [1, 1], [4, 1], [hot, cold], 8)).toEqual([4, 4]);
+});
+
+test("disk cache fits aligned slices in the remaining host and pin budgets", () => {
+    const slices: Vec<i64> = [257, 1, 256];
+    expect(Plan.diskCacheSlots(2047, 8192, 8, slices)).toBe(1);
+    expect(Plan.diskCacheSlots(8192, 4096, 8, slices)).toBe(2);
+    expect(Plan.diskCacheSlots(8192, 8192, 3, slices)).toBe(3);
+    expect(Plan.diskCacheSlots(1023, 8192, 8, slices)).toBe(0);
+    expect(Plan.diskCacheSlots(8192, 0, 8, slices)).toBe(0);
+    expect(Plan.diskCacheSlots(8192, 8192, 8, [])).toBe(0);
+    const gib: i64 = 1_073_741_824;
+    expect(Plan.diskCacheSlots(64 * gib, 24 * gib, 64, [gib])).toBe(12);
+    expect(Plan.diskCacheSlots(64 * gib, 40 * gib, 64, [gib])).toBe(24);
+    expect(Plan.diskCacheSlots(64 * gib, 60 * gib, 64, [gib])).toBe(40);
+    expect(Plan.diskCacheSlots(31 * gib, 60 * gib, 64, [gib])).toBe(31);
+});
+
+test("tieredLfuPolicy and tieredDraftCap prevent compact-VRAM thrashing while keeping resident GPUs uncapped", () => {
+    // 1. Compact 8 GB tier (47/257 ≈ 18.3% residency): steady-state never bursts 640 swaps; warmup resets draft pace at step 8.
+    const compactWarm = Plan.tieredLfuPolicy(47.0 / 257.0, 46, 40, 1, 0.2);
+    expect(compactWarm.skip).toBe(false);
+    expect(compactWarm.burst).toBe(true);
+    expect(compactWarm.perLayer).toBe(23);
+
+    const compactReset = Plan.tieredLfuPolicy(47.0 / 257.0, 46, 40, 8, 0.72);
+    expect(compactReset.resetDraftPace).toBe(true);
+    expect(compactReset.skip).toBe(true); // 0.72 >= targetHit (~0.687)
+
+    const compactSteady = Plan.tieredLfuPolicy(47.0 / 257.0, 46, 40, 32, 0.55);
+    expect(compactSteady.skip).toBe(false);
+    expect(compactSteady.burst).toBe(false);
+    expect(compactSteady.perLayer <= 2).toBe(true);
+    expect(compactSteady.maxSwaps <= 48).toBe(true);
+    expect(compactSteady.ratio >= 1.2).toBe(true);
+
+    // Experts that the host holds only while they are cold: one rule at each fourth step, and no large burst.
+    for (const step of [1, 4, 8, 16, 20, 400]) {
+        const swaps = Plan.tieredLfuPolicy(39.0 / 257.0, 38, 36, step, 0.29, true);
+        expect([swaps.skip, swaps.burst]).toEqual([false, false]);
+        expect([swaps.perLayer, swaps.maxSwaps]).toEqual([4, 48]);
+    }
+    expect(Plan.tieredLfuPolicy(39.0 / 257.0, 38, 36, 18, 0.29, true).skip).toBe(true);
+    expect(Plan.tieredLfuPolicy(39.0 / 257.0, 38, 36, 20, 0.70, true).skip).toBe(true);
+
+    // 2. Mid-size 16 GB tier (134/257 ≈ 52% residency): target hit reaches 0.93 ceiling.
+    const midSteady = Plan.tieredLfuPolicy(134.0 / 257.0, 133, 40, 32, 0.94);
+    expect(midSteady.skip).toBe(true);
+    expect(midSteady.targetHit).toBe(0.93);
+
+    // 3. Coupon-collector tieredDraftCap:
+    // Resident / UMA / dense / single-stream stay completely uncapped.
+    expect(Plan.tieredDraftCap(256, 8, 1.0, 32, 8)).toBe(8);
+    expect(Plan.tieredDraftCap(0, 0, 0.2, 8, 8)).toBe(8);
+    expect(Plan.tieredDraftCap(256, 8, 0.18, 1, 8)).toBe(8);
+    // High-residency 16 GB tier (52%) stays uncapped even at C=32.
+    expect(Plan.tieredDraftCap(256, 8, 0.52, 32, 8)).toBe(8);
+    // Low-residency 8 GB tier (18%) under multi-stream C=4 bounds PCIe verify fan-out cleanly (>= 2 so 0 vs 2 is measured).
+    const cap8gC4 = Plan.tieredDraftCap(256, 8, 0.18, 4, 8);
+    expect(cap8gC4 >= 2 && cap8gC4 < 8).toBe(true);
+    // Scales cleanly across unseen 512-expert and 8-expert models.
+    const cap512 = Plan.tieredDraftCap(512, 8, 0.15, 4, 8);
+    expect(cap512 >= 2 && cap512 < 8).toBe(true);
+
+    // Non-uniform U-shaped per-layer VRAM allocation preserves exact total slot sum while boosting high-entropy edge layers.
+    const u40 = Plan.layerVramCounts(40, 385, 70);
+    let uSum: i64 = 0;
+    for (const v of u40) { uSum += v; }
+    expect(uSum).toBe(40 * 70);
+    expect(u40[0] > u40[20]).toBe(true);
+    expect(u40[39] > u40[20]).toBe(true);
+    expect(Plan.layerVramCounts(8, 64, 16)[0]).toBe(16);
+});
+
+test("moeWorkBounds strictly dominates caps, slots, and F32 GEMV rows across all step sizes 1..big", () => {
+    let a = Arch.archOf(Json.parse(
+        "{\"model_type\":\"llama\",\"hidden_size\":2048,\"intermediate_size\":512,\"num_hidden_layers\":2,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":128,\"vocab_size\":32000}"
+    )!);
+    a.plain = true; a.experts = 384; a.topK = 8; a.sharedExperts = 1;
+    for (const cfg of [
+        { mode: "word_wmma", tiered: false, big: 256 },
+        { mode: "fp4_mma", tiered: false, big: 5500 },
+        { mode: "pack_mma", tiered: false, big: 95 },
+        { mode: "pack_mma", tiered: true, big: 256 },
+        { mode: "wgmma_fp4", tiered: false, big: 2048 },
+        { mode: "wgmma_fp4", tiered: true, big: 256 }
+    ]) {
+        const b = Flash.moeWorkBounds(a, cfg.big, cfg.mode, cfg.tiered);
+        const maxUr = Plan.moeMaxUnitRows(cfg.mode, cfg.tiered);
+        for (const n of range(1, cfg.big + 1)) {
+            const ur = Plan.moeUnitRows(n, cfg.mode, a.experts, a.topK, maxUr, cfg.tiered);
+            const cap = ur === 1 ? n * (a.topK + a.sharedExperts)
+                : (n + ur - 1) / ur + Math.minI64(n * a.topK, n * a.topK / ur + a.experts);
+            const sl = cap * ur;
+            expect(b.caps >= cap).toBe(true);
+            expect(b.slots >= sl).toBe(true);
+            if (ur < 16) { expect(b.f32Slots >= sl).toBe(true); }
+        }
+    }
+    // Hopper sm_90a uses 8 rows at C=64, 16 at C=128, and fuses interleaved SwiGLU.
+    let gOss = Arch.archOf(Json.parse(
+        "{\"model_type\":\"gpt_oss\",\"hidden_size\":2880,\"intermediate_size\":2880,\"num_hidden_layers\":2,\"num_attention_heads\":64,\"num_key_value_heads\":8,\"head_dim\":64,\"vocab_size\":32000,\"num_local_experts\":128,\"num_experts_per_tok\":4,\"swiglu_limit\":7.0}"
+    )!);
+    gOss.plain = true;
+    const epH100 = Plan.executionPlanFor(gOss, "cuda", "sm_90a");
+    expect(Plan.moeModeFor(epH100, Q.MX4, false)).toBe("wgmma_fp4");
+    expect(Plan.moeUnitRows(1, "wgmma_fp4", 128, 4, 64, false)).toBe(1);
+    expect(Plan.moeUnitRows(16, "wgmma_fp4", 128, 4, 64, false)).toBe(8);
+    expect(Plan.moeUnitRows(32, "wgmma_fp4", 128, 4, 64, false)).toBe(8);
+    expect(Plan.moeUnitRows(64, "wgmma_fp4", 128, 4, 64, false)).toBe(8);
+    expect(Plan.moeUnitRows(128, "wgmma_fp4", 128, 4, 64, false)).toBe(16);
+    expect(Plan.moeUnitRows(1024, "wgmma_fp4", 128, 4, 64, false)).toBe(64);
+    expect(Plan.moeUnitRows(2048, "wgmma_fp4", 128, 4, 64, false)).toBe(64);
+    const mC1 = Plan.planMoeEdge(gOss, epH100, 1, false, true, false, Q.MX4, false, false, false);
+    expect(mC1.ur).toBe(1); expect(mC1.fusedSmall).toBe(true);
+    const mC16 = Plan.planMoeEdge(gOss, epH100, 16, false, true, false, Q.MX4, false, false, false);
+    expect(mC16.ur).toBe(8); expect(mC16.widePack).toBe(true); expect(mC16.fusedUp).toBe(true); expect(mC16.bf16Mid).toBe(true);
+    const mC64 = Plan.planMoeEdge(gOss, epH100, 64, false, true, false, Q.MX4, false, false, false);
+    expect(mC64.ur).toBe(8); expect(mC64.widePack).toBe(true); expect(mC64.fusedUp).toBe(true);
+});
+
+test("a generic Strix Halo name with unified memory counts as one consumer GPU beside its NPU", () => {
+    const strix: LlmModel.DeviceEntry = {
+        id: "gpu:0", kind: "hip", name: "AMD Radeon Graphics", ordinal: 0, totalBytes: 43808666419,
+        freeBytes: 0, arch: "gfx1151", unified: true
+    };
+    const npu: LlmModel.DeviceEntry = { ...strix, id: "npu:0", kind: "npu", arch: "", unified: false, totalBytes: 0 };
+    const cpu: LlmModel.DeviceEntry = { ...npu, id: "cpu", kind: "cpu", ordinal: -1 };
+    const devices = [strix, npu, cpu];
+    for (const spec of ["auto", "gpu:0", "0", "hip"]) {
+        const selected = LlmModel.licenseGpus(devices, spec);
+        expect(selected.length).toBe(1);
+        expect(Lic.requiredTier(selected)).toBe("free");
+        expect(Lic.evaluateGate(selected, false, undefined, "", "2026-12-14", false, "llm", "2027-03-01").mode).toBe("free");
+    }
+    expect(LlmModel.licenseGpus(devices, "cpu").length).toBe(0);
+    expect(LlmModel.licenseGpus(devices, "npu:0").length).toBe(0);
+    const discrete: LlmModel.DeviceEntry = { ...strix, arch: "gfx1201", unified: false, totalBytes: 24 << 30 };
+    const second: LlmModel.DeviceEntry = { ...discrete, id: "gpu:1", ordinal: 1 };
+    expect(Lic.requiredTier(LlmModel.licenseGpus([discrete, second, npu], "auto"))).toBe("server");
+    expect(Lic.requiredTier(LlmModel.licenseGpus([discrete, second, npu], "gpu:0,1"))).toBe("server");
+    expect(Lic.requiredTier(LlmModel.licenseGpus([discrete, second, npu], "gpu:1"))).toBe("free");
+});
+
+test("validateDevice accepts auto, cpu, and backend specs consistently with hw/gpu", () => {
+    expect(() => LlmModel.validateDevice(".", "auto")).not.toThrow();
+    expect(() => LlmModel.validateDevice(".", "cpu")).not.toThrow();
+    expect(() => LlmModel.validateDevice(".", "invalid_backend")).toThrow();
+    // Requesting a backend name either validates if present or throws a clear missing-backend message (never invalid spec).
+    for (const kind of ["cuda", "hip", "metal"]) {
+        try {
+            LlmModel.validateDevice(".", kind);
+        } catch (err) {
+            expect(err.includes("invalid device spec")).toBe(false);
+            expect(err.includes(kind.toUpperCase())).toBe(true);
+        }
+    }
+});
+
+test("continuousRuntimeReserve and memoryBudgetFor never overflow i64 across 8 GB to 192 GB GPUs", () => {
+    let a = Arch.archOf(Json.parse(
+        "{\"model_type\":\"llama\",\"hidden_size\":2048,\"intermediate_size\":512,\"num_hidden_layers\":40,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"vocab_size\":32000}"
+    )!);
+    a.plain = true; a.experts = 256; a.sharedExperts = 1; a.topK = 8; a.hc = 4;
+    const streamReserve: i64 = 3_221_225_472;
+    let prev: i64 = 0;
+    for (const vram of [
+        8_589_934_592, 16_000_000_000, 17_179_869_184, 20_000_000_000,
+        25_287_983_104, 27_999_999_999, 28_000_000_000, 34_359_738_368, 192_000_000_000
+    ]) {
+        const res = Plan.continuousRuntimeReserve(a, vram, false, streamReserve);
+        expect(res >= prev && res <= streamReserve).toBe(true);
+        prev = res;
+        // Multi-GPU 4x A10 shard (~5 GB weights on 24 GB card): non-tiered memoryBudgetFor must succeed cleanly.
+        const bud = Plan.memoryBudgetFor(
+            a, vram, vram - 500_000_000, false, 600_000_000, 4_500_000_000,
+            true, false, false, 0, 1_073_741_824, streamReserve
+        );
+        expect(bud.runtimeReserve >= 268_435_456 && bud.runtimeReserve <= streamReserve).toBe(true);
+    }
+    // Exact A10 24 GB value from issue #2 scales monotonically between 640 MiB and 3 GiB.
+    const a10 = Plan.continuousRuntimeReserve(a, 25_287_983_104, false, streamReserve);
+    expect(a10 > 2_500_000_000 && a10 < 2_750_000_000).toBe(true);
+    // Sentinel INT64_MAX host RAM must never overflow fitPlan or dynamicStateCap.
+    const fit = Plan.fitPlan(a, 25_287_983_104, 9223372036854775807, 4, 8);
+    expect(fit.tier !== "").toBe(true);
+    expect(Plan.dynamicStateCap(a, 9223372036854775807, 16)).toBe(16);
+});
+
+test("parseByteSize, dual-GPU stageShare VRAM expert scaling, --reserve override, and swarm pool-mark policy", () => {
+    expect(Plan.parseByteSize("134217728")).toBe(134217728);
+    expect(Plan.parseByteSize("512M")).toBe(512 * 1_048_576);
+    expect(Plan.parseByteSize("1G")).toBe(1_073_741_824);
+    expect(Plan.parseByteSize("1.5GiB")).toBe(1_610_612_736);
+    expect(Plan.parseByteSize("2048MiB")).toBe(2048 * 1_048_576);
+    expect(Plan.parseByteSize("bad") === undefined).toBe(true);
+    expect(Plan.parseByteSize("-1G") === undefined).toBe(true);
+
+    let a = Arch.archOf(Json.parse(
+        "{\"model_type\":\"llama\",\"hidden_size\":2048,\"intermediate_size\":512,\"num_hidden_layers\":40,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"vocab_size\":32000}"
+    )!);
+    a.plain = true; a.experts = 256; a.sharedExperts = 1; a.topK = 8; a.hc = 4;
+    // Dual-GPU stage (stageShare=0.5) on a 12 GB card reserves half the post-load headroom, unlocking more hot experts.
+    const single12 = Plan.memoryBudgetFor(
+        a, 12_884_901_888, 11_500_000_000, false, 1_500_000_000, 10_000_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472, 0, 0, 0, -1, 1.0
+    );
+    const stage12 = Plan.memoryBudgetFor(
+        a, 12_884_901_888, 11_500_000_000, false, 1_500_000_000, 10_000_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472, 0, 0, 0, -1, 0.5
+    );
+    expect(stage12.vramExperts > single12.vramExperts).toBe(true);
+    // Explicit --reserve 1G overrides post-load headroom to give user direct control over VRAM expert residency.
+    const explicit1G = Plan.memoryBudgetFor(
+        a, 12_884_901_888, 11_500_000_000, false, 1_500_000_000, 10_000_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472, 0, 0, 0, 1_073_741_824, 1.0
+    );
+    expect(explicit1G.vramExperts > single12.vramExperts).toBe(true);
+    // --reserve 1G on a dual-GPU 12 GB stage with a 32K context leaves the reserve and the work bytes beside the
+    // experts on the card (vok issue 11: the reserve was the whole room and the stage's layers left at warm-up).
+    const stageReserve = Plan.memoryBudgetFor(
+        a, 12_884_901_888, 11_500_000_000, false, 1_500_000_000, 10_000_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472, 32_768, 1, 0, 1_073_741_824, 0.5
+    );
+    const onCard = 1_500_000_000 + 10_000_000_000 * stageReserve.vramExperts / (a.experts + a.sharedExperts);
+    expect(11_500_000_000 - onCard >= 1_073_741_824 + 1_200_000_000).toBe(true);
+
+    // High-concurrency swarm prefix-mark policy: C=8 allowed, C=200 with 430-page marks & 17,578-page pool skipped.
+    expect(LlmKept.allowPoolMark(8, 430, 17_578, false)).toBe(true);
+    expect(LlmKept.allowPoolMark(16, 430, 17_578, false)).toBe(true);
+    expect(LlmKept.allowPoolMark(200, 430, 17_578, false)).toBe(false);
+    expect(LlmKept.allowPoolMark(200, 430, 17_578, true)).toBe(true);
+
+    // High-VRAM auto-KV policy: 96 GB card running FP8 (~54 GB free, 160 KiB/page @ 8-bit) keeps 8-bit KV;
+    // 32 GB card (~8 GB free) stays on adaptive mixed/4-bit unless --kv 8 is explicit.
+    expect(LlmEngine.preferEightBitKv(54_000_000_000, 32, 65_536, 163_840)).toBe(true);
+    expect(LlmEngine.preferEightBitKv(8_000_000_000, 32, 65_536, 163_840)).toBe(false);
+    // A model without costs of its own: two slots of 2048 pages asked and room for 3000 keep 8 bits in a shared pool;
+    // below one whole context, or with the model's own costs, the formats are chosen (kvChoice).
+    expect(LlmEngine.preferEightBitKv(3000 * 163_840, 2, 2048, 163_840, true, false)).toBe(true);
+    expect(LlmEngine.preferEightBitKv(2000 * 163_840, 2, 2048, 163_840, true, false)).toBe(false);
+    expect(LlmEngine.preferEightBitKv(3000 * 163_840, 2, 2048, 163_840, true, true)).toBe(false);
+    expect(LlmEngine.preferEightBitKv(1024 * 163_840, 2, 16_384, 163_840, false, false)).toBe(true);
+    expect(LlmEngine.preferEightBitKv(1000 * 163_840, 2, 16_384, 163_840, false, false)).toBe(false);
+
+    // Qwen4 HC MTP parts and indexer layer budgeting when MTP is active.
+    let q4m = Arch.archOf(Json.parse(
+        "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"model_type\":\"qwen4_moe_text\",\"hidden_size\":2048,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512,\"num_hidden_layers\":4,\"layer_types\":[\"linear_attention\",\"linear_attention\",\"linear_attention\",\"full_attention\"],\"linear_num_key_heads\":16,\"linear_num_value_heads\":32,\"linear_key_head_dim\":128,\"linear_value_head_dim\":128,\"linear_conv_kernel_dim\":4,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":256,\"num_experts_per_tok\":8,\"hc_count\":4,\"hc_lowrank\":256,\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048,\"indexer_compress_ratio\":4,\"mtp_num_hidden_layers\":1,\"vocab_size\":248320}}"
+    )!);
+    const mtpNames = QwenMtp.hcMtpParts(q4m).map(p => p.name);
+    for (const req of ["mtp.fc_emb", "mtp.fc_hid", "mtp.ne", "mtp.nh", "mtp.ah.n", "mtp.mh.n", "mtp.router", "mtp.gu", "mtp.down", "mtp.qkv", "mtp.o", "mtp.ix", "mtp.mix.n", "mtp.mix.down", "mtp.mix.up"]) {
+        expect(mtpNames.includes(req)).toBe(true);
+    }
+    expect(LlmState.indexLayers(q4m, false)).toBe(1);
+    expect(LlmState.indexLayers(q4m, true)).toBe(2);
+
+    // Issue #5: F8 MoE experts use Tensor Core grouped MMA ("pack_mma") on FP8-capable GPUs, GEMV on sm_86.
+    const adaPlan = Plan.executionPlanFor(q4m, "cuda", "sm_89");
+    const hopperPlan = Plan.executionPlanFor(q4m, "cuda", "sm_90a");
+    const bwPlan = Plan.executionPlanFor(q4m, "cuda", "sm_120a");
+    const ampPlan = Plan.executionPlanFor(q4m, "cuda", "sm_86");
+    expect(Plan.moeModeFor(adaPlan, Q.F8, false)).toBe("pack_mma");
+    expect(Plan.moeModeFor(hopperPlan, Q.F8, false)).toBe("pack_mma");
+    expect(Plan.moeModeFor(bwPlan, Q.F8, false)).toBe("pack_mma");
+    expect(Plan.moeModeFor(ampPlan, Q.F8, false)).toBe("gemv");
+
+    // Issue #15: Qwen3.8 Flash Next (qwen4_exp, 48x512 experts) uses modern non-filed MoE and allows NVFP4 + BF16 mix.
+    const q38 = Arch.archOf(Json.parse(
+        "{\"model_type\":\"qwen4_exp\",\"image_token_id\":248056,\"video_token_id\":248057,\"text_config\":{\"model_type\":\"qwen4_exp_text\",\"hidden_size\":2560,\"moe_intermediate_size\":640,\"shared_expert_intermediate_size\":640,\"num_hidden_layers\":4,\"layer_types\":[\"linear_attention\",\"linear_attention\",\"linear_attention\",\"full_attention\"],\"linear_num_key_heads\":16,\"linear_num_value_heads\":48,\"linear_key_head_dim\":128,\"linear_value_head_dim\":128,\"linear_conv_kernel_dim\":4,\"num_attention_heads\":24,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":512,\"num_experts_per_tok\":10,\"hc_count\":4,\"hc_lowrank\":320,\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048,\"indexer_compress_ratio\":4,\"ple_layer_ids\":[2],\"eos_token_id\":248044,\"mtp_num_hidden_layers\":1,\"vocab_size\":248320}}"
+    )!);
+    expect(q38.filed).toBe(false);
+    const nvView: Plan.WeightView = { name: "experts.0.gate_proj.weight", shape: [640, 1280], dtype: "U8", stored: { path: "", name: "x", dtype: "U8", shape: [640, 1280], offset: 0, size: 0 }, quant: Q.NV4, inputs: 2560, blocks: "s", unit: "u", inverse: false, divisor: "" };
+    const bfView: Plan.WeightView = { name: "shared_expert.gate_proj.weight", shape: [640, 2560], dtype: "BF16", stored: { path: "", name: "y", dtype: "BF16", shape: [640, 2560], offset: 0, size: 0 }, quant: 0, inputs: 2560, blocks: "", unit: "", inverse: false, divisor: "" };
+    const mixedSpec = Plan.planned(Arch.linearPart("0.gu", ["a", "b"]), [nvView, bfView], { layers: Q.F8, head: Q.F8 }, { plain: true, coded: true }, false);
+    expect(mixedSpec.format).toBe(Q.NV4);
+
+    // Non-1024-multiple HC dim (2560) and rank (320) unlock skipHn + NV4 output on prefill/batch AND fused splitDown+fusedUp
+    // on small decode (both NV4 main layers and F8 MTP layers), while companion weights (`beside`) stay reserved on top of `post`.
+    let q38Plain = q38; q38Plain.plain = true;
+    const q38Bw = Plan.executionPlanFor(q38Plain, "cuda", "sm_120a");
+    const q38Prefill = Plan.planHcEdge(
+        q38Plain, q38Bw, 128, 2048, false, false, true, true,
+        Q.NV4, 336, 10240, false, false, true, Q.NV4, 320, false, false, true
+    );
+    expect(q38Prefill.skipHn).toBe(true);
+    expect(q38Prefill.outElem).toBe(Plan.ELEM_NV4);
+    const q38Decode = Plan.planHcEdge(
+        q38Plain, q38Bw, 4, 2048, false, false, false, false,
+        Q.NV4, 336, 10240, false, false, false, Q.NV4, 320, false, false, false
+    );
+    expect(q38Decode.splitDown).toBe(true);
+    expect(q38Decode.fusedUp).toBe(true);
+    const q38MtpF8 = Plan.planHcEdge(
+        q38Plain, q38Bw, 2, 2048, false, false, false, false,
+        Q.F8, 336, 10240, false, false, false, Q.F8, 320, false, false, false
+    );
+    expect(q38MtpF8.splitDown).toBe(true);
+    expect(q38MtpF8.fusedUp).toBe(true);
+    const noMtp = Plan.memoryBudgetFor(
+        q38, 34_191_327_232, 33_500_000_000, false, 3_600_000_000, 64_000_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472, 65_536, 16, 0, -1, 1.0
+    );
+    const withMtp = Plan.memoryBudgetFor(
+        q38, 34_191_327_232, 33_500_000_000, false, 3_600_000_000, 64_000_000_000,
+        false, false, false, 1_550_000_000, 1_073_741_824, 3_221_225_472, 65_536, 16, 0, -1, 1.0
+    );
+    expect(withMtp.vramExperts > 0 && withMtp.vramExperts < noMtp.vramExperts).toBe(true);
+});
+
+test("viewOf classifies 2D FP8 block weight_scale as blocks and viewsOf rejects unsupported U8 quant layouts", () => {
+    const mk = (name: string, dtype: string, shape: Vec<i64>): Stored => {
+        return { path: "", name: name, dtype: dtype, shape: shape, offset: 0, size: 0 };
+    };
+    let named = new Map<string, Stored>();
+    const fp8Blk = mk("l0.proj.weight", "F8_E4M3", [256, 256]);
+    const fp8BlkSc = mk("l0.proj.weight_scale", "BF16", [2, 2]);
+    const fp8Row = mk("l0.row.weight", "F8_E4M3", [256, 256]);
+    const fp8RowSc = mk("l0.row.weight_scale", "BF16", [256, 1]);
+    const csfW = mk("l0.csf.weight", "U8", [640, 1280]);
+    const csfSc = mk("l0.csf.weight_scale.nvfp4_csf_fixed", "U8", [40, 1296]);
+    const rawU8 = mk("l0.raw.weight", "U8", [640, 1280]);
+    for (const t of [fp8Blk, fp8BlkSc, fp8Row, fp8RowSc, csfW, csfSc, rawU8]) { named.set(t.name, t); }
+
+    const vBlk = Plan.viewOf(named, fp8Blk);
+    expect(vBlk.quant).toBe(Q.F8);
+    expect(vBlk.blocks).toBe("l0.proj.weight_scale");
+    expect(vBlk.unit).toBe("");
+
+    const vRow = Plan.viewOf(named, fp8Row);
+    expect(vRow.quant).toBe(Q.F8);
+    expect(vRow.blocks).toBe("");
+    expect(vRow.unit).toBe("l0.row.weight_scale");
+
+    let csfErr = "";
+    try { Plan.viewsOf(named, ["l0.csf.weight"]); } catch (e) { csfErr = e; }
+    expect(csfErr.includes("nvfp4_csf")).toBe(true);
+
+    let rawErr = "";
+    try { Plan.viewsOf(named, ["l0.raw.weight"]); } catch (e) { rawErr = e; }
+    expect(rawErr.includes("unsupported quantized U8")).toBe(true);
+});
+
+test("Windows WDDM RTX 5090 --slots 32 --kv 8 reserves WDDM and 8-bit KV headroom cleanly", () => {
+    let q4 = Arch.archOf(
+        Json.parse(
+            `{"model_type":"llama","num_hidden_layers":40,"hidden_size":2048,"intermediate_size":512,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"vocab_size":248320,"max_position_embeddings":262144}`
+        )!
+    );
+    q4.experts = 256; q4.topK = 8; q4.sharedExperts = 1;
+    q4.kinds = new Array(40).fill(RECURRENT);
+    for (const i of [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]) { q4.kinds[i] = ATTENTION; }
+    const kv8: Vec<Kv.KvFormat> = [{ keys: 8, values: 8 }];
+    const linux = Plan.memoryBudgetFor(
+        q4, 34_191_327_232, 33_000_000_000, false, 3_600_000_000, 26_000_000_000,
+        true, false, false, 0, 1_073_741_824, 3_221_225_472, 0, 32, 0, -1, 1.0, false, kv8, false
+    );
+    const win = Plan.memoryBudgetFor(
+        q4, 34_191_327_232, 33_000_000_000, false, 3_600_000_000, 26_000_000_000,
+        true, false, false, 0, 1_073_741_824, 3_221_225_472, 0, 32, 0, -1, 1.0, false, kv8, true
+    );
+    expect(win.vramExperts > 0).toBe(true);
+    expect(win.vramExperts < 257).toBe(true);
+    expect(linux.residency >= win.residency).toBe(true);
+
+    // Single-slot tiered MoE (`--slots 1`) uses a tighter floor than `--slots 16`, granting higher VRAM residency.
+    let fn = q4;
+    fn.layers = 48; fn.dim = 2560; fn.experts = 512; fn.sharedExperts = 1; fn.mtp = 1;
+    fn.kinds = new Array(48).fill(RECURRENT);
+    for (const i of [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47]) { fn.kinds[i] = ATTENTION; }
+    const kv4: Vec<Kv.KvFormat> = [{ keys: 4, values: 4 }];
+    const s1 = Plan.memoryBudgetFor(
+        fn, 34_191_327_232, 33_000_000_000, false, 7_500_000_000, 56_000_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472, 32_768, 1, 0, -1, 1.0, false, kv4, false
+    );
+    const s16 = Plan.memoryBudgetFor(
+        fn, 34_191_327_232, 33_000_000_000, false, 7_500_000_000, 56_000_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472, 32_768, 16, 0, -1, 1.0, false, kv4, false
+    );
+    expect(s1.vramExperts > s16.vramExperts).toBe(true);
+    expect(s1.maxStepRows).toBe(4096);
+    expect(s16.maxStepRows).toBe(2048);
+});
+
+test("asymmetricMoeBits, cb3/cb4 pack_mma, UMA n=4 reuse, conversionKey, Online SAM, Template SAM, and fuseNeuralAndRecall", () => {
+    const q4 = Arch.archOf(Json.parse(
+        "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"model_type\":\"qwen4_moe_text\",\"hidden_size\":2048,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512,\"num_hidden_layers\":4,\"layer_types\":[\"linear_attention\",\"linear_attention\",\"linear_attention\",\"full_attention\"],\"linear_num_key_heads\":16,\"linear_num_value_heads\":32,\"linear_key_head_dim\":128,\"linear_value_head_dim\":128,\"linear_conv_kernel_dim\":4,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":256,\"num_experts_per_tok\":8,\"hc_count\":4,\"hc_lowrank\":256,\"vocab_size\":248320}}"
+    )!);
+    const dense = Arch.archOf(Json.parse(
+        "{\"model_type\":\"llama\",\"hidden_size\":2048,\"intermediate_size\":5120,\"num_hidden_layers\":4,\"num_attention_heads\":16,\"num_key_value_heads\":4,\"vocab_size\":32000}"
+    )!);
+    // 1. Asymmetric MoE precision preserves F8 backbone + NV4/MX4 experts on MoE, leaves dense & explicit experts untouched.
+    const moeNv = Plan.asymmetricMoeBits(q4, { layers: Q.NV4, head: Q.BF16 });
+    expect(moeNv.layers).toBe(Q.F8);
+    expect(moeNv.experts).toBe(Q.NV4);
+    expect(moeNv.head).toBe(Q.BF16);
+    const denseNv = Plan.asymmetricMoeBits(dense, { layers: Q.NV4, head: Q.BF16 });
+    expect(denseNv.layers).toBe(Q.NV4);
+    expect(denseNv.experts).toBe(undefined);
+    const explicitEx = Plan.asymmetricMoeBits(q4, { layers: Q.NV4, head: Q.BF16, experts: 3 });
+    expect(explicitEx.layers).toBe(Q.NV4);
+    expect(explicitEx.experts).toBe(3);
+
+    // 2. cb3/cb4 unlock Tensor Core pack_mma and UMA FP4 enables 4-row expert reuse from n=3..4.
+    const bw = Plan.executionPlanFor(q4, "cuda", "sm_121a");
+    expect(Plan.moeModeFor(bw, 3, false)).toBe("pack_mma");
+    expect(Plan.moeModeFor(bw, 4, false)).toBe("pack_mma");
+    expect(Plan.moeUnitRows(2, "fp4_mma", 256, 8, 64, false, Plan.MOE_GEMV_MAX_FP4_UMA)).toBe(1);
+    expect(Plan.moeUnitRows(4, "fp4_mma", 256, 8, 64, false, Plan.MOE_GEMV_MAX_FP4_UMA)).toBe(4);
+    expect(Plan.moeUnitRows(16, "fp4_mma", 256, 8, 64, false, Plan.MOE_GEMV_MAX_FP4_UMA)).toBe(4);
+    expect(Plan.moeUnitRows(16, "fp4_mma", 8, 2, 64, false, Plan.MOE_GEMV_MAX_FP4_UMA)).toBe(16);
+
+    // 3. conversionKey distinguishes explicit experts and asymmetric FP4 MoE keys.
+    const k1 = Model.conversionKey("rev1", { layers: Q.NV4, head: Q.BF16 }, 0);
+    const k2 = Model.conversionKey("rev1", { layers: Q.F8, head: Q.BF16, experts: Q.NV4 }, 0);
+    const k3 = Model.conversionKey("rev1", { layers: Q.F8, head: Q.BF16, experts: 3 }, 0);
+    expect(k1 !== k2).toBe(true);
+    expect(k2 !== k3).toBe(true);
+
+    // 4. Online Suffix Automaton (SAM) finds arbitrary-length exact suffix and prefers latest occurrence.
+    let sam = newSamState();
+    const held: Vec<i64> = [10, 20, 30, 40, 50, 99, 10, 20, 30, 40, 60, 10, 20, 30];
+    for (const i of range(0, held.length)) { Generate.samExtend(sam, held[i], i + 1); }
+    const hit = Generate.samQuery(sam, held, 40, held.length + 1);
+    expect(hit.length).toBe(4);
+    expect(hit.pos).toBe(10); // points right after the second [10,20,30,40], whose continuation is 60
+
+    // 5. Template SAM substitutes 1 changed token in repetitive code patterns.
+    const tmplHeld: Vec<i64> = [1, 100, 2, 3, 100, 4, 5, 1, 200, 2];
+    const tmpl = Generate.templateRecall(tmplHeld, 3, 3);
+    expect(tmpl.length).toBe(3);
+    expect(tmpl.drafts).toEqual([200, 4, 5]);
+
+    // 6. fuseNeuralAndRecall keeps confident neural tokens and adopts SAM on low confidence or long recall.
+    const neural: Vec<Guess> = [
+        { token: 11, q: { ids: [11], weights: [1.0] }, conf: 0.9 },
+        { token: 22, q: { ids: [22], weights: [1.0] }, conf: 0.3 }
+    ];
+    const fusedShort = Block.fuseNeuralAndRecall(neural, [99, 88], 4);
+    expect(fusedShort[0].token).toBe(11);
+    expect(fusedShort[1].token).toBe(88);
+    const fusedLong = Block.fuseNeuralAndRecall(neural, [99, 88], 10);
+    expect(fusedLong[0].token).toBe(99);
+    expect(fusedLong[1].token).toBe(88);
+
+    // 7. Universal FP8 BF16 prefill edges (HC + Mixing), fp4_mma 128-row units, and 4K UMA MoE prefill.
+    let q4Hc = q4;
+    q4Hc.hc = 4; q4Hc.plain = true; q4Hc.dim = 2048; q4Hc.vHeads = 32; q4Hc.vDim = 128; q4Hc.kHeads = 16; q4Hc.kDim = 128;
+    const bwHc = Plan.executionPlanFor(q4Hc, "cuda", "sm_121a");
+    const hcF8 = Plan.planHcEdge(
+        q4Hc, bwHc, 2048, 2048, false, false, false, true,
+        Q.F8, 272, 8192, false, false, false, Q.F8, 256, false, false, false
+    );
+    expect(hcF8.emitFp8Norm).toBe(true);
+    expect(hcF8.skipHn).toBe(true);
+    expect(hcF8.uElem).toBe(Plan.ELEM_BF16);
+    expect(hcF8.outElem).toBe(Plan.ELEM_BF16);
+    expect(hcF8.directNorm).toBe(true);
+    // Packed weights on unified memory: the up product and the mix are one kernel in wide steps only.
+    const fusedUpOf = (unified: bool, rows: i64): bool => Plan.planHcEdge(
+        q4Hc, Plan.executionPlanFor(q4Hc, "cuda", "sm_121a", false, unified), rows, 4096, false, false, true, false,
+        Q.NV4, 272, 8192, false, false, true, Q.NV4, 256, false, false, true
+    ).nvFusedUp;
+    expect(fusedUpOf(true, 4096)).toBe(true);
+    expect(fusedUpOf(true, 8)).toBe(false);
+    expect(fusedUpOf(false, 4096)).toBe(false);
+    const mixF8 = Plan.planMixEdge(
+        q4Hc, bw, 2048, 1, false, false, false, 1,
+        Q.F8, 12352, false, false, false, Q.F8, false, false, false, 0, 2048 * 4096
+    );
+    expect(mixF8.pElem).toBe(Plan.ELEM_BF16);
+    expect(mixF8.attnOutElem).toBe(Plan.ELEM_BF16);
+    expect(mixF8.gdnOutElem).toBe(Plan.ELEM_BF16);
+    expect(Plan.moeMaxUnitRows("fp4_mma", false)).toBe(128);
+    expect(Plan.moeUnitRows(2048, "fp4_mma", 256, 8, 128, false)).toBe(64);
+    expect(Plan.moeUnitRows(4096, "fp4_mma", 256, 8, 128, false)).toBe(128);
+    const uma128 = Plan.memoryBudgetFor(q4Hc, 128_000_000_000, 120_000_000_000, true, 4_000_000_000, 15_000_000_000,
+        false, false, false, 0, 1_073_741_824, 3_221_225_472);
+    expect(uma128.maxStepRows).toBe(4096);
+    // With the same GPU, a second process can take the room for the wider step.
+    for (const free of [26_000_000_000, 32_000_000_000]) {
+        const shared = Plan.memoryBudgetFor(q4Hc, 34_000_000_000, free, false, 4_000_000_000, 17_000_000_000,
+            false, false, false, 0, 1_073_741_824, 3_221_225_472, 8192);
+        expect(shared.maxStepRows).toBe(free === 26_000_000_000 ? 2048 : 4096);
+        expect(shared.vramExperts).toBe(0);
+    }
+
+    // --reserve 0 and 256 MB on an 8 GB card leave the GiB that the engine asks for beside the weights and the drafter (500 MB).
+    const split: i64 = 1_073_741_824; const fixed: i64 = 3_000_000_000; const routed: i64 = 17_000_000_000; const free8: i64 = 6_900_000_000;
+    for (const reserve of [0, 268_435_456]) {
+        const b = Plan.memoryBudgetFor(q4Hc, 8_560_000_000, free8, false, fixed, routed, true, false, false, 0, split, 3_221_225_472,
+            8192, 2, 512, reserve);
+        expect(b.vramExperts > 0).toBe(true);
+        expect(free8 - fixed - 500_000_000 - routed * b.vramExperts / (q4Hc.experts + q4Hc.sharedExperts) >= split).toBe(true);
+    }
+
+    // 8. Universal ultra-low-bit RCO-style asymmetric MoE precision (12-16 GB VRAM: cb2/cb3/VQ15).
+    const asymCb2 = Plan.asymmetricMoeBits(q4, { layers: 2, head: Q.BF16 });
+    expect(asymCb2.layers).toBe(6);
+    expect(asymCb2.experts).toBe(2);
+    expect(asymCb2.sensitive).toBe(3);
+    const asymCb3 = Plan.asymmetricMoeBits(q4, { layers: 3, head: Q.BF16 });
+    expect(asymCb3.layers).toBe(6);
+    expect(asymCb3.experts).toBe(3);
+    expect(asymCb3.sensitive).toBe(4);
+    const asymVq = Plan.asymmetricMoeBits(q4, { layers: Q.VQ15, head: Q.BF16 });
+    expect(asymVq.layers).toBe(6);
+    expect(asymVq.experts).toBe(Q.VQ15);
+    expect(asymVq.sensitive).toBe(3);
+    const denseCb2 = Plan.asymmetricMoeBits(dense, { layers: 2, head: Q.BF16 });
+    expect(denseCb2.layers).toBe(2);
+    expect(denseCb2.experts).toBe(undefined);
+    const kCb2Auto = Model.conversionKey("rev1", { layers: 2, head: Q.BF16 }, 0);
+    const kCb2Explicit = Model.conversionKey("rev1", { layers: 2, head: Q.BF16, experts: 2 }, 0);
+    expect(kCb2Auto !== kCb2Explicit).toBe(true);
+
+    // 9. Tight-VRAM dense multimodal models defer vision allocation instead of OOMing on text inference.
+    const tightDense = Plan.memoryBudgetFor(dense, 24_000_000_000, 1_500_000_000, false, 1_200_000_000, 0,
+        false, false, true, 0, 1_073_741_824, 3_221_225_472);
+    expect(tightDense.preallocVision).toBe(false);
+    const roomyDense = Plan.memoryBudgetFor(dense, 24_000_000_000, 12_000_000_000, false, 1_200_000_000, 0,
+        false, false, true, 0, 1_073_741_824, 3_221_225_472);
+    expect(roomyDense.preallocVision).toBe(true);
+    expect(Plan.directBf16MixInput(q4Hc, bw, 2048, false, Q.F8, false, false)).toBe(true);
+    expect(Plan.directBf16MixInput(q4Hc, bw, 16, false, Q.F8, false, false)).toBe(false);
+});

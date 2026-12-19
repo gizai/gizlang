@@ -1,0 +1,390 @@
+#!/usr/bin/env vok
+// A disposable replica soak: four rolling ingest clients, two analytical readers,
+// exact generation-aware row oracles, SIGKILL recovery and durable manual promotion.
+// Usage: bin/vok bench/db/reliability/replica.vok [milliseconds] [fresh directory] [sync]; `self-test` checks its oracles.
+import {parseI64} from "vok/text";
+import * as Task from "vok/task";
+import {expect} from "vok/test";
+import {Scratch, scratch, vok, fail, killed} from "@vok/tools/harness";
+import {Node, start, connect, exact, integer, position, caught, rows} from "../../../tools/vokdb-node.vok";
+
+/** The rolling workload has nonempty integer sums; two NULLs are not evidence of agreement. */
+function rollingAnalyticalRows(data: Vec<Vec<Option<string>>>, expectedRows: i64): bool {
+    if (expectedRows < 1 || data.length !== 1 || data[0].length !== 3) { return false; } const row = data[0];
+    if (row[0] !== Option.some<string>(`${expectedRows}`) || row[1] === undefined || row[2] === undefined) {
+        return false;
+    }
+    const matched = parseI64(row[1]!);
+    switch (matched.kind) {
+        case "ok": {
+            const left = matched.value;
+            const matched2 = parseI64(row[2]!).option();
+            if (matched2 !== undefined) { const right = matched2; return left === right; } break;
+        }
+        case "invalid": { break; }
+        case "overflow": { break; }
+    }
+    return false;
+}
+/** Every workload lane must advance between exact barriers, not only once per soak. */
+function rollingProgress(previous: Vec<i64>, current: Vec<i64>): bool {
+    if (previous.length < 1 || current.length !== previous.length) { return false; }
+    for (const lane of range(0, previous.length)) {
+        if (previous[lane] < 0 || current[lane] <= previous[lane]) { return false; }
+    }
+    return true;
+}
+function rollingAnalyticalContracts(): void {
+    const count: Option<string>= "16384";
+    const sum: Option<string>= "114688";
+    const absent: string | undefined = undefined;
+    expect(rollingAnalyticalRows([[count, sum, sum]], 16384)).toBe(true);
+    const cases: Vec<Vec<Vec<Option<string>>>>= [
+        [],
+        [[count]],
+        [[count, sum, sum], [count, sum, sum]],
+        [["16383", sum, sum]],
+        [[count, absent, absent]],
+        [[count, "114687", sum]],
+        [[count, "invalid", "invalid"]],
+        [[count, "9223372036854775808", "9223372036854775808"]]
+    ];
+    for (const data of cases) { expect(!rollingAnalyticalRows(data, 16384)).toBe(true); }
+    expect(rollingProgress([0, 1, 2, 3], [1, 2, 3, 4])).toBe(true);
+    expect(rollingProgress([0, 0], [1, 1])).toBe(true);
+    expect(!rollingProgress([], [])).toBe(true);
+    expect(!rollingProgress([0, 0, 0, 0], [1, 1, 1])).toBe(true);
+    expect(!rollingProgress([0, 1, 2, 3], [10, 10, 2, 10])).toBe(true);
+    expect(!rollingProgress([0, 1, 2, 3], [10, 10, 1, 10])).toBe(true);
+    expect(!rollingProgress([-1, 0], [1, 1])).toBe(true);
+}
+
+const LANES: i64 = 4;
+const WINDOW: i64 = 4096;
+const BATCH: i64 = 32;
+const BINS: i64 = 2001;
+const MAX_DURATION_MS: i64 = 259200000;
+type Control = {
+    pause: Task.Cell<bool>;
+    done: Task.Cell<bool>;
+    generation: Task.Cell<i64>;
+    gate: Task.Channel<bool>;
+    failed: Task.Cell<string>;
+};
+type Worker = { busy: Task.Cell<bool>; acknowledged: Task.Cell<i64>; };
+type Metrics = { count: i64; histogram: Vec<i64>; max: i64; };
+function metrics(): Metrics {
+    let bins: Vec<i64> = [];
+    for (const i of range(0, BINS)) { bins.push(0); }
+    return { count: 0, histogram: bins, max: 0 };
+}
+function sample(m: mut Metrics, elapsed: i64): void {
+    let bin = elapsed; if (bin >= BINS) { bin = BINS - 1; }
+    m.histogram[bin] += 1; m.count += 1; if (elapsed > m.max) { m.max = elapsed; }
+}
+function p99(m: Metrics): i64 {
+    const target = (m.count * 99 + 99) / 100; let total: i64 = 0;
+    for (const i of range(0, BINS)) {
+        total += m.histogram[i];
+        if (total >= target) { if (i === BINS - 1) { return m.max; } return i; }
+    }
+    return 0;
+}
+function merge(a: mut Metrics, b: Metrics): void {
+    a.count += b.count;
+    if (b.max > a.max) { a.max = b.max; }
+    for (const i of range(0, BINS)) { a.histogram[i] += b.histogram[i]; }
+}
+function writeLoop(port: i64, lane: i64, control: Control, worker: Worker): Metrics {
+    let c = connect(port, "postgres"); let generation: i64 = 0; let result = metrics();
+    while (!control.done.load()) {
+        Task.receive(control.gate);
+        const wait = control.pause.load() || control.done.load();
+        if (!wait) { worker.busy.store(true); } Task.send(control.gate, true);
+        if (wait) { Task.sleep(1); continue; }
+        if (generation !== control.generation.load()) {
+            c.dispose();
+            c = connect(port, "postgres");
+            generation = control.generation.load();
+        }
+        const batch = worker.acknowledged.load(); const cycle = batch / (WINDOW / BATCH) + 1;
+        let sql = "INSERT INTO t VALUES ";
+        for (const j of range(0, BATCH)) {
+            const id = lane * WINDOW + (batch % (WINDOW / BATCH)) * BATCH + j + 1;
+            if (j !== 0) { sql += ","; }
+            sql += `(${id},${id * 7 + cycle},'tick-${id}:${cycle}')`;
+        }
+        sql += " ON CONFLICT(id) DO UPDATE SET v=excluded.v,tag=excluded.tag";
+        const began = Task.now();
+        try { c.query(sql, []); worker.acknowledged.store(batch + 1); sample(result, Task.now() - began); } catch (e) {
+            control.failed.store(`ingest ${e.sqlstate}: ${e.message}`); control.done.store(true);
+        }
+        worker.busy.store(false);
+    }
+    c.dispose(); return result;
+}
+function readLoop(
+    role: string, port: i64, done: Task.Cell<bool>, failed: Task.Cell<string>, completed: Task.Cell<i64>
+): Metrics {
+    const c = connect(port, "postgres"); let result = metrics();
+    while (!done.load()) {
+        const began = Task.now();
+        try {
+            const r = c.query("SELECT count(*),sum(v),sum(id*7+cast(split_part(tag,':',2) AS bigint)) FROM t", []);
+            // Publish failure before leaving the worker; join may be hours away.
+            if (!rollingAnalyticalRows(r.rows, LANES * WINDOW)) {
+                let got = `${r.rows.length} rows`;
+                if (r.rows.length === 1) {
+                    got = r.rows[0].map((x: Option<string>): string => { return x ?? "NULL"; }).join(",");
+                }
+                // The keys read twice, and each version's value and tag: which write's versions the read kept.
+                got += `; twice: ${rows(c, "SELECT id, v, tag FROM t WHERE id IN (SELECT id FROM t GROUP BY id HAVING count(*) > 1) ORDER BY id, v LIMIT 8").replaceAll("\n", " ")}`;
+                failed.store(`analytical read of the ${role} violated the rolling row/count/sum oracle: ${got}`);
+                break;
+            }
+            sample(result, Task.now() - began); completed.store(completed.load() + 1);
+        } catch (e) {
+            failed.store(`analytical read ${e.sqlstate}: ${e.message}`); break;
+        }
+        Task.sleep(5);
+    }
+    c.dispose(); return result;
+}
+function pause(control: Control, workers: Vec<Worker>): void {
+    Task.receive(control.gate); control.pause.store(true); Task.send(control.gate, true);
+    for (const worker of workers) { while (worker.busy.load()) { Task.sleep(1); } }
+}
+function oracle(workers: Vec<Worker>): string {
+    let out = "";
+    for (const lane of range(0, LANES)) {
+        const batches = workers[lane].acknowledged.load();
+        for (const i of range(0, WINDOW)) {
+            const block = i / BATCH;
+            let cycle = batches / (WINDOW / BATCH);
+            if (block < batches % (WINDOW / BATCH)) { cycle += 1; }
+            const id = lane * WINDOW + i + 1;
+            out += `${id}|${id * 7 + cycle}|tick-${id}:${cycle}|\n`;
+        }
+    }
+    return out;
+}
+function memory(node: Node): i64 {
+    try { return sys.memoryOf(node.child.pid()).residentBytes / 1024; } catch { fail("process RSS is unavailable"); return 0; }
+}
+function storage(path: string): i64 {
+    const dir = sys.directory(path)!; let total: i64 = 0;
+    for (const name of dir.list("")!) { total += dir.info(name)!.size; } dir.dispose(); return total;
+}
+type Target = { lsn: i64; at: i64; };
+export function main(): void {
+    const args = sys.arguments();
+    if (args.length === 1 && args[0] === "self-test") {
+        rollingAnalyticalContracts();
+        console.log("PASS reliability oracles");
+        return;
+    }
+    let duration: i64 = 900000; if (args.length > 0) { duration = integer(args[0]); }
+    expect(duration >= 3000 && duration <= MAX_DURATION_MS).toBe(true);
+    expect(args.length <= 3).toBe(true);
+    let synchronous = false;
+    if (args.length === 3) { expect(args[2]).toBe("sync"); synchronous = true; }
+    let at: Scratch = scratch();
+    if (args.length >= 2) {
+        at.dir.dispose(); at = { dir: sys.directory(args[1])!, path: args[1] };
+        expect(at.dir.list("")!.length).toBe(0);
+        console.log(`retained reliability cluster=${at.path}`);
+    }
+    const program = `${at.path}/vokdb`;
+    const built = vok(["build", sys.environment("VOK_BUILD_LEVEL") === undefined ? "--release" : "--fast", "db/pg/main.vok", "-o", program]);
+    if (built.code !== 0) { fail(built.out + built.err); }
+    at.dir.makeDir("primary")!; at.dir.makeDir("standby")!;
+    const primaryPath = `${at.path}/primary`; const standbyPath = `${at.path}/standby`;
+    const lp = sys.listen("127.0.0.1", 0)!; const ls = sys.listen("127.0.0.1", 0)!;
+    const primaryPort = lp.port(); const standbyPort = ls.port(); const upstream = `127.0.0.1:${primaryPort}`;
+    let primary = start(program, primaryPath, lp, "", ""); let pc = connect(primaryPort, "postgres");
+    pc.query("CREATE TABLE t(id integer PRIMARY KEY,v integer,tag text)", [])!;
+    pc.query(`INSERT INTO t SELECT g,g*7,'tick-'||g||':0' FROM generate_series(1,${LANES * WINDOW}) g`, [])!;
+    let standby = start(program, standbyPath, ls, upstream, ""); let sc = connect(standbyPort, "postgres");
+    caught(sc, exact(pc));
+    let peer = ""; let mode = "async";
+    if (synchronous) {
+        peer = `127.0.0.1:${standbyPort}`;
+        pc.dispose();
+        killed(primary.child);
+        primary = start(program, primaryPath, lp, "", peer);
+        pc = connect(primaryPort, "postgres");
+        mode = "sync";
+    }
+    const gate = Task.channel<bool>(1); Task.send(gate, true);
+    const control: Control = {
+        pause: Task.cell<bool>(true),
+        done: Task.cell<bool>(false),
+        generation: Task.cell<i64>(0),
+        gate: gate,
+        failed: Task.cell<string>("")
+    };
+    let workers: Vec<Worker> = []; let tasks: Vec<Task.Task<Metrics>> = [];
+    for (const lane of range(0, LANES)) {
+        const worker: Worker = { busy: Task.cell<bool>(false), acknowledged: Task.cell<i64>(0) }; workers.push(worker);
+        tasks.push(Task.spawn((): Metrics => { return writeLoop(primaryPort, lane, control, worker); }));
+    }
+    let pdone = Task.cell<bool>(false); let sdone = Task.cell<bool>(false);
+    const primaryReadCount = Task.cell<i64>(0); const standbyReadCount = Task.cell<i64>(0);
+    const initialPDone = pdone; const initialSDone = sdone;
+    let preader = Task.spawn((): Metrics => {
+        return readLoop("primary", primaryPort, initialPDone, control.failed, primaryReadCount);
+    });
+    let sreader = Task.spawn((): Metrics => {
+        return readLoop("standby", standbyPort, initialSDone, control.failed, standbyReadCount);
+    });
+    let readMetrics = metrics(); let primaryReads: i64 = 0; let standbyReads: i64 = 0;
+    let lag = metrics();
+    let recovery = metrics();
+    let maxLagBytes: i64 = 0;
+    let maxRss: i64 = 0;
+    let maxDisk: i64 = 0;
+    let crashes: i64 = 0;
+    let primaryCrashes: i64 = 0;
+    let checks: i64 = 0;
+    let previousWrites: Vec<i64>= []; for (const worker of workers) { previousWrites.push(worker.acknowledged.load()); }
+    let previousReads = [primaryReadCount.load(), standbyReadCount.load()];
+    let targets: Vec<Target> = []; const began = Task.now(); const deadline = began + duration;
+    let nextCheck = began + 10000;
+    let nextCrash = began + 60000;
+    let nextPrimary = began + 300000;
+    let nextReport = began;
+    control.pause.store(false);
+    while (Task.now() < deadline) {
+        if (control.failed.load() !== "") { fail(control.failed.load()); }
+        const now = Task.now(); const rpos = position(sc); const ppos = position(pc);
+        if (ppos - rpos > maxLagBytes) { maxLagBytes = ppos - rpos; }
+        let waiting: Vec<Target> = [];
+        for (const target of targets) {
+            if (rpos >= target.lsn) { sample(lag, now - target.at); } else { waiting.push(target); }
+        }
+        if (waiting.length >= 2000) { fail("replica is not advancing: bounded lag observation queue exhausted"); }
+        waiting.push({ lsn: ppos, at: now }); targets = waiting;
+        if (now >= nextCrash) {
+            // Sync tests drain acknowledged writers before intentional receiver loss; the
+            // negative receipt fixture separately pins the locally durable timeout outcome.
+            if (synchronous) {
+                pause(control, workers);
+                expect(exact(pc)).toBe(oracle(workers));
+                expect(exact(sc)).toBe(oracle(workers));
+            }
+            sdone.store(true);
+            const receiverReads = Task.join(sreader)!;
+            standbyReads += receiverReads.count;
+            merge(readMetrics, receiverReads);
+            sc.dispose();
+            killed(standby.child);
+            // Async writers remain active while their replica is absent and the primary checkpoints.
+            pc.query("CHECKPOINT", [])!; Task.sleep(100); const restartAt = Task.now();
+            standby = start(program, standbyPath, ls, upstream, "");
+            sc = connect(standbyPort, "postgres");
+            sample(recovery, Task.now() - restartAt);
+            crashes += 1;
+            sdone = Task.cell<bool>(false); const restartedSDone = sdone;
+            sreader = Task.spawn((): Metrics => {
+                return readLoop("standby", standbyPort, restartedSDone, control.failed, standbyReadCount);
+            });
+            nextCrash = Task.now() + 60000;
+            if (synchronous) { expect(exact(sc)).toBe(oracle(workers)); control.pause.store(false); }
+        }
+        if (now >= nextCheck || now >= nextPrimary) {
+            pause(control, workers);
+            let currentWrites: Vec<i64>= [];
+            for (const worker of workers) { currentWrites.push(worker.acknowledged.load()); }
+            if (!rollingProgress(previousWrites, currentWrites)) {
+                fail("an ingest lane did not advance between exact barriers");
+            }
+            previousWrites = currentWrites;
+            // Counters survive receiver and primary restarts; each reader must remain live.
+            const currentReads = [primaryReadCount.load(), standbyReadCount.load()];
+            if (!rollingProgress(previousReads, currentReads)) {
+                fail("an analytical reader did not advance between exact barriers");
+            }
+            previousReads = currentReads;
+            const want = oracle(workers); expect(exact(pc)).toBe(want);
+            if (synchronous) { expect(exact(sc)).toBe(want); } else { caught(sc, want); }
+            expect(position(sc)).toEqual(position(pc)); checks += 1;
+            pc.query("CHECKPOINT", [])!;
+            if (now >= nextPrimary) {
+                pdone.store(true);
+                const writerReads = Task.join(preader)!;
+                primaryReads += writerReads.count;
+                merge(readMetrics, writerReads);
+                pc.dispose();
+                killed(primary.child);
+                const restartAt = Task.now();
+                primary = start(program, primaryPath, lp, "", peer);
+                pc = connect(primaryPort, "postgres");
+                expect(exact(pc)).toBe(want);
+                sample(recovery, Task.now() - restartAt);
+                primaryCrashes += 1;
+                control.generation.store(control.generation.load() + 1);
+                pdone = Task.cell<bool>(false);
+                const restartedPDone = pdone;
+                preader = Task.spawn((): Metrics => {
+                    return readLoop("primary", primaryPort, restartedPDone, control.failed, primaryReadCount);
+                });
+                nextPrimary = Task.now() + 300000;
+            }
+            control.pause.store(false); nextCheck = Task.now() + 10000;
+        }
+        if (now >= nextReport) {
+            const prss = memory(primary);
+            const srss = memory(standby);
+            if (prss + srss > maxRss) { maxRss = prss + srss; }
+            const bytes = storage(primaryPath) + storage(standbyPath);
+            if (bytes > maxDisk) { maxDisk = bytes; }
+            let transactions: i64 = 0; for (const worker of workers) { transactions += worker.acknowledged.load(); }
+            console.log(
+                `reliability mode=${mode} elapsed_ms=${now - began} acknowledged_transactions=${transactions} lag_bytes=${ppos - rpos} rss_kib=${prss + srss} disk_bytes=${bytes}`
+            );
+            nextReport = now + 30000;
+        }
+        Task.sleep(50);
+    }
+    pause(control, workers); control.done.store(true); pdone.store(true); sdone.store(true);
+    let writes = metrics(); for (const task of tasks) { merge(writes, Task.join(task)!); }
+    const finalPrimaryReads = Task.join(preader)!;
+    primaryReads += finalPrimaryReads.count;
+    merge(readMetrics, finalPrimaryReads);
+    const finalStandbyReads = Task.join(sreader)!;
+    standbyReads += finalStandbyReads.count;
+    merge(readMetrics, finalStandbyReads);
+    if (control.failed.load() !== "") { fail(control.failed.load()); }
+    for (const lane of range(0, LANES)) {
+        const acknowledged = workers[lane].acknowledged.load(); expect(acknowledged > 0).toBe(true);
+        console.log(`reliability writer=${lane} acknowledged_transactions=${acknowledged}`);
+    }
+    expect(primaryReads > 0).toBe(true); expect(standbyReads > 0).toBe(true);
+    expect(primaryReadCount.load()).toEqual(primaryReads); expect(standbyReadCount.load()).toEqual(standbyReads);
+    console.log(`reliability primary_analytical_reads=${primaryReads} standby_analytical_reads=${standbyReads}`);
+    // A long workload is not recovery evidence unless its scheduled faults ran.
+    if (duration >= 65000) { expect(crashes > 0).toBe(true); }
+    if (duration >= 305000) { expect(primaryCrashes > 0).toBe(true); }
+    const want = oracle(workers); expect(exact(pc)).toBe(want); const finalAt = Task.now();
+    if (synchronous) { expect(exact(sc)).toBe(want); } else { caught(sc, want); }
+    const catchMs = Task.now() - finalAt;
+    const end = position(pc);
+    expect(position(sc)).toEqual(end);
+    for (const target of targets) { sample(lag, Task.now() - target.at); }
+    const elapsed = Task.now() - began;
+    // Promote only after fencing the old primary and proving the acknowledged cut is durable.
+    pc.dispose();
+    killed(primary.child);
+    expect(rows(sc, "SELECT pg_promote()")).toBe("t|\n");
+    expect(rows(sc, "INSERT INTO t VALUES(20000,1,'promoted:0')")).toBe("");
+    const promoted = `${want}20000|1|promoted:0|\n`; expect(exact(sc)).toBe(promoted);
+    sc.dispose();
+    killed(standby.child);
+    standby = start(program, standbyPath, ls, upstream, "");
+    sc = connect(standbyPort, "postgres");
+    expect(rows(sc, "SELECT pg_is_in_recovery()")).toBe("f|\n"); expect(exact(sc)).toBe(promoted);
+    sc.dispose(); killed(standby.child); lp.dispose(); ls.dispose(); at.dir.dispose();
+    console.log(
+        `reliability PASS mode=${mode} requested_ms=${duration} elapsed_ms=${elapsed} acknowledged_transactions=${writes.count} acknowledged_rows=${writes.count * BATCH} rows_per_s=${writes.count * BATCH * 1000 / elapsed} commit_p99_ms=${p99(writes)} commit_max_ms=${writes.max} analytical_reads=${readMetrics.count} read_p99_ms=${p99(readMetrics)} lag_p99_ms=${p99(lag)} lag_max_bytes=${maxLagBytes} recovery_p99_ms=${p99(recovery)} final_catchup_ms=${catchMs} replica_sigkills=${crashes} primary_sigkills=${primaryCrashes} exact_checks=${checks} max_rss_kib=${maxRss} max_disk_bytes=${maxDisk} failures=0 acknowledged_mismatches=0`
+    );
+}

@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/depthanything/video: depth frames, as ComfyUI's Video Depth Anything nodes make them (VideoDepthAnythingProcess at
+// input size 518, max_res 960, fp32; VideoDepthAnythingOutput in gray), for LTX's depth control.
+//
+// Video Depth Anything Small (ByteDance, Apache-2.0): DINOv2 ViT-S/14 reads each frame (its tokens after blocks 3, 6, 9
+// and 12, through the last norm); a DPT head turns them into four maps (1/4, 1/2, 1 and 2 patches a pixel), refines
+// them coarse to fine, and attends over time (8 heads, 32 frames, a sinusoid a frame) at the two coarse maps and the
+// first two refinements. A video goes in windows of 32 frames, 22 new each: the first 10 of a window are frames of the
+// window before (KEYFRAMES), and the window's depth is scaled and shifted to the one before by least squares at two
+// of them, the next 8 blended into the window before. All frames together are scaled to [0, 1].
+import * as Math from "vok/math";
+import * as Image from "vok/image";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {aligned, bicubic, imagenet} from "../../netops/resize.vok";
+import {OP_RELU} from "../../tensor/lazy.vok";
+import {PATCH, Vit, vit} from "../../parts/dinov2.vok";
+import * as Dpt from "../../parts/dpt.vok";
+import * as Temporal from "../../parts/temporal.vok";
+import {areaResize} from "../../parts/opencv.vok";
+import * as Weights from "../../weights.vok";
+
+/** The file of the network's weights in a ComfyUI models folder. */
+export const DEPTH_FILE = "videodepthanything/video_depth_anything_vits.safetensors";
+/** A window's frames, the frames it shares with the window before, and those of them blended. */
+export const WINDOW: i64 = 32; export const OVERLAP: i64 = 10; export const BLENDED: i64 = 8;
+/** The frames of the window before that start a window (the last 8 are those it blends). */
+export function keyframes(): Vec<i64> { return [0, 12, 24, 25, 26, 27, 28, 29, 30, 31]; }
+const SIZE: i64 = 518; const MAX_RES: i64 = 960;
+const TIME_HEADS: i64 = 8;
+const F32 = TensorCore.F32;
+
+/** The network on a GPU: its tensors by their names in the checkpoint. */
+export type Depth = { w: Linears.Scope; vit: Vit; gpu: Gpu; };
+/** The network of the file at `path` on `gpu`. */
+export function depth(path: string, gpu: Gpu): Depth throws string {
+    const named = Weights.load(path, gpu);
+    if (!named.has("pretrained.pos_embed") || !named.has("head.scratch.output_conv2.2.weight")) {
+        throw `${path}: not Video Depth Anything Small`;
+    }
+    const w = Linears.scopeOf(named);
+    return { w: w, vit: vit(w, "pretrained."), gpu: gpu };
+}
+
+// ---- Sizes and resampling ----------------------------------------------------------------------------------------
+/** The network's input size of a frame of width x height: [width, height], its shorter side to 518 (less when the
+ * frame is wider than 16:9), each a multiple of 14 (as Video Depth Anything's Resize, lower bound, numpy's rounding). */
+export function inputSize(width: i64, height: i64): Vec<i64> {
+    const ratio = f64(Math.maxI64(width, height)) / f64(Math.minI64(width, height));
+    let size = SIZE;
+    if (ratio > 1.78) { size = i64(Math.rint(f64(i64(f64(SIZE) * 1.777 / ratio)) / 14.0)) * 14; }
+    const scale = Math.max(f64(size) / f64(height), f64(size) / f64(width));
+    const fit = (x: f64): i64 => {
+        const y = i64(Math.rint(x / 14.0)) * 14;
+        return y < size ? i64(Math.ceil(x / 14.0)) * 14 : y;
+    };
+    return [fit(scale * f64(width)), fit(scale * f64(height))];
+}
+// ---- The network -------------------------------------------------------------------------------------------------
+/** Motion module `m` (@vok/ai/parts/temporal) over frames xs ([c, h, w] each). */
+function Depth.temporal(self: Depth, xs: Vec<Tensor>, m: i64): Vec<Tensor> {
+    const c = xs[0].shape[0]; const h = xs[0].shape[1]; const w = xs[0].shape[2]; let clip: Vec<Tensor> = [];
+    for (const x of xs) { clip.push(x.reshape([c, 1, h, w])); }
+    const y = Temporal.temporal(
+        self.w, `head.motion_modules.${m}.temporal_transformer.`, TensorCore.concat(clip, 1), TIME_HEADS
+    );
+    let ys: Vec<Tensor> = [];
+    for (const i of range(0, xs.length)) { ys.push(y.slice(1, i, i + 1).contiguous().reshape([c, h, w])); }
+    return ys;
+}
+/** The depth of a window of frames ([3, h, w] each, normalized, h and w multiples of 14): [1, h, w] each. */
+export function Depth.window(self: Depth, frames: Vec<Tensor>): Vec<Tensor> {
+    const h = frames[0].shape[1]; const w = frames[0].shape[2]; const ph = h / PATCH; const pw = w / PATCH;
+    let maps: Vec<Vec<Tensor>> = [[], [], [], []];
+    const tokens = self.vit.tokens(frames, [2, 5, 8, 11]);
+    for (const f of range(0, frames.length)) {
+        let mine: Vec<Tensor> = [];
+        for (const t of tokens) { mine.push(self.vit.map(t, f, ph, pw)); }
+        const m = Dpt.reassembled(self.w, "head.", mine);
+        for (const i of range(0, 4)) { maps[i].push(m[i]); }
+    }
+    const l3 = self.temporal(maps[2], 0); const l4 = self.temporal(maps[3], 1);
+    const s = "head.scratch.";
+    let p4: Vec<Tensor> = []; let r3: Vec<Tensor> = [];
+    for (const i of range(0, frames.length)) {
+        const rn3 = self.w.conv2d(l3[i], `${s}layer3_rn`);
+        r3.push(rn3);
+        p4.push(Dpt.fused(self.w, self.w.conv2d(l4[i], `${s}layer4_rn`), [], `${s}refinenet4`, rn3.shape[1], rn3.shape[2]));
+    }
+    p4 = self.temporal(p4, 2);
+    let p3: Vec<Tensor> = [];
+    for (const i of range(0, frames.length)) {
+        const h2 = maps[1][i].shape[1]; const w2 = maps[1][i].shape[2];
+        p3.push(Dpt.fused(self.w, p4[i], [r3[i]], `${s}refinenet3`, h2, w2));
+    }
+    p3 = self.temporal(p3, 3);
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, frames.length)) {
+        const r1 = self.w.conv2d(maps[0][i], `${s}layer1_rn`);
+        const p2 = Dpt.fused(
+            self.w, p3[i], [self.w.conv2d(maps[1][i], `${s}layer2_rn`)], `${s}refinenet2`, r1.shape[1], r1.shape[2]
+        );
+        const p1 = Dpt.fused(self.w, p2, [r1], `${s}refinenet1`, 2 * r1.shape[1], 2 * r1.shape[2]);
+        const o1 = aligned(self.w.conv2d(p1, `${s}output_conv1`), h, w);
+        out.push(self.w.conv2d(self.w.conv2d(o1, `${s}output_conv2.0`, 1, -1, OP_RELU), `${s}output_conv2.2`, 1, -1, OP_RELU));
+    }
+    return out;
+}
+
+// ---- Video -------------------------------------------------------------------------------------------------------
+/** The windows of n frames: each window's first frame (22 apart), as many windows as cover n plus OVERLAP padding. */
+export function windowStarts(n: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (let i: i64 = 0; i < n; i += WINDOW - OVERLAP) { out.push(i); }
+    return out;
+}
+/** Scale and shift that fit `prediction` to `target` by least squares (the two zero when the system is singular: as
+ * Video Depth Anything's compute_scale_and_shift, 1 and 0). */
+export function scaleAndShift(prediction: Vec<f32>, target: Vec<f32>): Vec<f64> {
+    let a00 = 0.0; let a01 = 0.0; let b0 = 0.0; let b1 = 0.0; const a11 = f64(prediction.length);
+    for (const i of range(0, prediction.length)) {
+        const p = f64(prediction[i]); const t = f64(target[i]);
+        a00 += p * p; a01 += p; b0 += p * t; b1 += t;
+    }
+    const det = a00 * a11 - a01 * a01;
+    if (det === 0.0) { return [1.0, 0.0]; }
+    return [(a11 * b0 - a01 * b1) / det, (-a01 * b0 + a00 * b1) / det];
+}
+/** The depths of each window ([WINDOW] frames of h w values each) joined into one video of n frames (Video Depth
+ * Anything's infer_video_depth after its forward passes). */
+export function joined(windows: Vec<Vec<Vec<f32>>>, n: i64): Vec<Vec<f32>> {
+    const align = OVERLAP - BLENDED; const kf = keyframes();
+    let out: Vec<Vec<f32>> = []; let reference: Vec<Vec<f32>> = [];
+    const fitted = (d: Vec<f32>, k: Vec<f64>): Vec<f32> => {
+        let v: Vec<f32> = new Array(d.length).fill(0.0);
+        for (const i of range(0, d.length)) { v[i] = Math.roundF32(Math.max(0.0, f64(d[i]) * k[0] + k[1])); }
+        return v;
+    };
+    const cat = (parts: Vec<Vec<f32>>): Vec<f32> => {
+        let v: Vec<f32> = [];
+        for (const part of parts) { for (const x of part) { v.push(x); } }
+        return v;
+    };
+    for (const win of windows) {
+        if (out.length === 0) {
+            for (const d of win) { out.push(d); }
+            for (const k of range(0, align)) { reference.push(win[kf[k]]); }
+            continue;
+        }
+        let current: Vec<Vec<f32>> = [];
+        for (const k of range(0, align)) { current.push(win[k]); }
+        const k = scaleAndShift(cat(current), cat(reference));
+        // The last BLENDED frames blend into this window's, weights 0 to 1.
+        for (const i of range(0, BLENDED)) {
+            const post = fitted(win[align + i], k); const at = out.length - BLENDED + i;
+            const wt = f64(i) / f64(BLENDED - 1);
+            let v: Vec<f32> = new Array(post.length).fill(0.0);
+            for (const j of range(0, post.length)) {
+                v[j] = Math.roundF32(f64(out[at][j]) * (1.0 - wt) + f64(post[j]) * wt);
+            }
+            out[at] = v;
+        }
+        for (const i of range(OVERLAP, WINDOW)) { out.push(fitted(win[i], k)); }
+        reference = [reference[0]];
+        for (const j of range(1, align)) { reference.push(fitted(win[kf[j]], k)); }
+    }
+    let kept: Vec<Vec<f32>> = [];
+    for (const i of range(0, n)) { kept.push(out[i]); }
+    return kept;
+}
+/** The depth frames of `frames` (RGB, one size): gray RGB, near bright, all frames scaled together to [0, 1] and cut to
+ * bytes as ComfyUI's images are. Frames over 960 pixels on a side are first made smaller (OpenCV's area resize, even
+ * sides); the depth frames are of that size. */
+export function Depth.frames(self: Depth, frames: Vec<Image.Image>): Vec<Image.Image> {
+    let w = frames[0].width; let h = frames[0].height; const n = frames.length;
+    // As the node's preprocess: a value times 255 in f32, cut to a byte (b / 255 * 255 can fall just under b).
+    let byte: Vec<u64> = [];
+    for (const b of range(0, 256)) {
+        byte.push(u64(i64(Math.floor(f64(Math.roundF32(f64(Math.roundF32(f64(b) / 255.0)) * 255.0))))));
+    }
+    let pixels: Vec<bytes> = [];
+    for (const f of frames) {
+        let px: bytes = new Array(w * h * 3).fill(0u);
+        for (const i of range(0, w * h * 3)) { px[i] = byte[i64(f.pixels[i])]; }
+        pixels.push(px);
+    }
+    if (Math.maxI64(w, h) > MAX_RES) {
+        const k = f64(MAX_RES) / f64(Math.maxI64(w, h));
+        const even = (x: i64): i64 => {
+            const r = i64(Math.rint(f64(x) * k));
+            return r % 2 === 0 ? r : r + 1;
+        };
+        const ow = even(w); const oh = even(h);
+        for (const i of range(0, n)) { pixels[i] = areaResize(pixels[i], w, h, ow, oh); }
+        w = ow; h = oh;
+    }
+    const size = inputSize(w, h); const iw = size[0]; const ih = size[1];
+    const input = (i: i64): Tensor => {
+        const v = Image.planes({ width: w, height: h, channels: 3, pixels: pixels[Math.minI64(i, n - 1)] });
+        return imagenet(bicubic(TensorCore.fromData([3, h, w], v).on(self.gpu), ih, iw));
+    };
+    let windows: Vec<Vec<Vec<f32>>> = []; let before: Vec<Tensor> = [];
+    for (const start of windowStarts(n)) {
+        let win: Vec<Tensor> = [];
+        for (const i of range(0, WINDOW)) {
+            win.push(before.length > 0 && i < OVERLAP ? before[keyframes()[i]] : input(start + i));
+        }
+        let depths: Vec<Vec<f32>> = [];
+        for (const d of self.window(win)) { depths.push(aligned(d, h, w).host().flat()); }
+        windows.push(depths);
+        before = win;
+    }
+    const all = joined(windows, n);
+    let lo = f64(all[0][0]); let hi = lo;
+    for (const d of all) { for (const x of d) { lo = Math.min(lo, f64(x)); hi = Math.max(hi, f64(x)); } }
+    let out: Vec<Image.Image> = [];
+    for (const d of all) {
+        let px: bytes = new Array(3 * h * w).fill(0u);
+        for (const i of range(0, h * w)) {
+            const g = f64(Math.roundF32((f64(d[i]) - lo) / Math.roundF32(hi - lo + 1.0e-6)));
+            const b = u64(Math.minI64(255, Math.maxI64(0, i64(Math.floor(Math.roundF32(255.0 * g))))));
+            px[3 * i] = b; px[3 * i + 1] = b; px[3 * i + 2] = b;
+        }
+        out.push({ width: w, height: h, channels: 3, pixels: px });
+    }
+    return out;
+}

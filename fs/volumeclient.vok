@@ -1,0 +1,2127 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The volume's client: calls, objects, sessions and maintenance.
+import {IoError} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Crypto from "vok/crypto";
+import {hexEncode, parseI64} from "vok/text";
+import * as Codec from "@vok/storage/codec";
+import {ResourceContext, ResourceLease} from "@vok/storage/disk";
+import * as FS from "./fs.vok";
+import * as Object from "@vok/storage/object";
+import * as Raft from "./raft.vok";
+import * as Store from "@vok/storage/store";
+import * as Protocol from "./protocol.vok";
+import * as Usage from "./usage.vok";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Snapshot from "./snapshot.vok";
+import {Durability} from "@vok/storage/store";
+import * as Journal from "vok/journal";
+import * as Access from "@vok/storage/access";
+import {
+    Change,
+    Changes,
+    CHANGES,
+    NEAR,
+    NEAR_MISS,
+    nearReadable,
+    TransportState,
+    Volume,
+    Client,
+    newClient,
+    Status,
+    Mutation,
+    Settled,
+    failedWith,
+    Reservation,
+    SessionDetails,
+    Tracked,
+    Tracker,
+    ControlEvent,
+    SessionClient,
+    Maintenance,
+    Membership,
+    Preparation,
+    ReaderReclamation,
+    OBJECT_VIEW,
+    OBJECT_PAGE,
+    PART,
+    PIN_OBJECT,
+    PIN,
+    GC_BEGIN,
+    GC_COLLECT,
+    GC_PREPARE,
+    BACKUP_PREPARE,
+    CAPTURE_CANCEL,
+    PUBLICATION_PAUSED,
+    UNPIN,
+    MEMBERSHIP,
+    MEMBERSHIP_CANCEL,
+    BACKUP,
+    SCRUB,
+    NODE_STATUS,
+    STATUS,
+    CAPACITY,
+    LOCK_STATUS,
+    SESSION_OFFER,
+    SESSION_STATUS,
+    SESSION_RECEIPT,
+    SESSION_AUTH,
+    SESSION_RESUMED,
+    MAX_PENDING_REQUESTS,
+    MUTATE_BATCH,
+    ADMISSION_EXHAUSTED,
+    SETTLE_MS,
+    ACKNOWLEDGE_EVERY,
+    failure,
+    filesystemImage,
+    snapshot,
+    Retained,
+    reserveSnapshotMemory,
+    decodePreparation,
+    decodeMaintenance,
+    decodeMutation,
+    Capacity,
+    ReadReply,
+    PinnedVersion,
+    PinnedUpload,
+    RefMove,
+    accepted,
+    ObjectRead,
+    Pages
+} from "./volume.vok";
+
+/** Tries the endpoints, the last one that answered first, until one answers. A missing leader or an
+ * unknown commit outcome is retried until the caller's deadline: a retry keeps the command identity.
+ * SEEN keeps the last refusal or fault, which a deadline error names. */
+function Client.exchange(self: Client, method: string, data: bytes, seen: Task.Cell<string>): bytes throws string {
+    let last = "storage authority unavailable";
+    while (true) {
+        const endpoints = Memory.load(self.endpoints);
+        const count = endpoints.length;
+        const first = self.leader.load();
+        let follower: Protocol.Endpoint | undefined = undefined;
+        for (const k of range(0, count)) {
+            const at = (first + k) % count;
+            let answer: Option<Protocol.Response> = undefined;
+            try {
+                answer = self.transport.call(
+                    endpoints[at], { peer: 0, tenant: self.tenant, uid: self.uid, gid: self.gid, method, data }
+                );
+            } catch (error) { last = error; seen.store(last); continue; }
+            const reply = answer!;
+            if (reply.ok) { self.leader.store(at); return reply.data; }
+            last = reply.error;
+            seen.store(last);
+            if (
+                !last.startsWith("Raft read")
+                    && !last.startsWith("commit outcome unknown")
+                    && last !== "not the current range leader"
+            ) {
+                throw last;
+            }
+            if (last === "not the current range leader") { follower = endpoints[at]; }
+        }
+        // No node this client knows leads: a node that answered knows the range's nodes now (a topology change).
+        if (follower !== undefined) { self.learn(follower); } Task.sleep(50);
+    }
+}
+/** Takes the range's nodes from FOLLOWER (topology) and prepares a connection to each, so this client and its copies
+ * follow a topology change: a node added, the leader moved to it, a node removed. */
+function Client.learn(self: Client, follower: Protocol.Endpoint): void {
+    let answer: Option<Protocol.Response> = undefined;
+    try {
+        answer = self.transport.call(
+            follower, { peer: 0, tenant: self.tenant, uid: self.uid, gid: self.gid, method: "topology", data: b"" }
+        );
+    } catch { return; }
+    const reply = answer!;
+    if (!reply.ok) { return; }
+    let learned: Vec<Protocol.Endpoint> = [];
+    try { learned = Protocol.endpoints(string(reply.data)); } catch { return; }
+    let pool = self.transport;
+    let ready: Vec<Protocol.Endpoint> = [];
+    for (const endpoint of learned) { try { pool.ensure(endpoint); ready.push(endpoint); } catch { /* not reached: this endpoint is not ready */ } }
+    if (ready.length > 0) { Memory.store(self.endpoints, ready); }
+}
+/** A request that the range refused while a capture or a change of its nodes pauses publications (PUBLICATION_PAUSED)
+ * did not apply: it is sent again until PAUSE_WAIT_MS, so a mount's write waits for the change instead of failing. */
+export function Client.call(self: Client, method: string, data: bytes): bytes throws string {
+    if (self.site.byteLength === 0) { return self.callAt(method, data); }
+    // A client of a site: a read goes to a node of the site first; every request names the site (NEAR).
+    let wrapped = b"";
+    Codec.writeText(wrapped, self.site);
+    Codec.writeInt(wrapped, self.floor.load());
+    Codec.writeText(wrapped, method);
+    Codec.writeBlob(wrapped, data);
+    if (nearReadable(method)) {
+        for (const endpoint of Memory.load(self.endpoints)) {
+            if (endpoint.backend.site !== self.site) { continue; }
+            let answer: Option<Protocol.Response> = undefined;
+            try {
+                answer = self.transport.call(
+                    endpoint,
+                    { peer: 0, tenant: self.tenant, uid: self.uid, gid: self.gid, method: NEAR, data: wrapped }
+                );
+            } catch { continue; }
+            const reply = answer!;
+            if (reply.ok) { return reply.data; }
+            if (reply.error !== NEAR_MISS && !reply.error.startsWith("Raft read")) {
+                throw reply.error;
+            }
+        }
+    }
+    return self.callAt(NEAR, wrapped);
+}
+/** The same client in SITE: its reads go to the nodes of SITE first, and the leader counts its writes for SITE (NEAR). */
+export function Client.inSite(self: Client, site: string): Client {
+    let client = self;
+    client.site = site;
+    return client;
+}
+/** POSITION was applied: a later near read must reflect it. */
+function Client.saw(self: Client, position: Journal.Position): void {
+    if (position.sequence > self.floor.load()) {
+        self.floor.store(position.sequence);
+    }
+}
+function Client.sawMutation(self: Client, mutation: Mutation): Mutation {
+    self.saw(mutation.observed);
+    return mutation;
+}
+function Client.callAt(self: Client, method: string, data: bytes): bytes throws string {
+    let waited: i64 = 0;
+    while (true) {
+        let reply: bytes = b""; let fault: Option<string> = undefined;
+        try { reply = self.callOnce(method, data); } catch (e) { fault = e; }
+        if (fault === undefined) { return reply; }
+        if (fault !== PUBLICATION_PAUSED || waited >= PAUSE_WAIT_MS) { throw fault; }
+        Task.sleep(PAUSE_RETRY_MS);
+        waited += PAUSE_RETRY_MS;
+    }
+}
+const PAUSE_WAIT_MS: i64 = 60000;
+const PAUSE_RETRY_MS: i64 = 50;
+function Client.callOnce(self: Client, method: string, data: bytes): bytes throws string {
+    const seen = Task.cell("");
+    const result: Option<bytes> = (async (): bytes throws string => self.exchange(method, data, seen))()
+        .within(Protocol.CLIENT_TIMEOUT_MS, fault => `storage authority task fault ${fault.code}; outcome unknown`);
+    if (result === undefined) { throw `storage authority deadline exceeded; outcome unknown (last: ${seen.load()})`; }
+    return result;
+}
+function decodeStatus(data: bytes): Status throws string {
+    let r = Codec.reader(data);
+    const node = r.int64();
+    const epoch = r.int64();
+    const commit = r.int64();
+    const applied = r.int64();
+    const role = r.int64();
+    const stored = r.int64();
+    const band = r.int64();
+    const inodes = r.int64();
+    if (
+        r.bad
+            || !r.done()
+            || band < 0
+            || inodes < 0
+            || node < 1
+            || epoch < 0
+            || commit < 0
+            || applied < 0
+            || applied > commit
+            || role < 0
+            || role > 2
+            || stored<FS.STORED_WRITE_BYTES
+            || stored > Store.MAX_CHUNK
+    ) {
+        throw "invalid status response";
+    }
+    return { node, epoch, commit, applied, role, stored, band, inodes };
+}
+/** The status of the range, from the node that answers. */
+export function Client.status(self: Client): Status throws string {
+    const status = decodeStatus(self.call(STATUS, b""));
+    self.stored.store(status.stored);
+    return status;
+}
+/** The capacity of the range, from the node that answers. */
+export function Client.capacity(self: Client): Capacity throws string { return self.capacityOf(b""); }
+/** The capacity of the quota root of inode ID (FS.quotaOf), with the inodes of the range: what statfs shows in it. */
+export function Client.capacityAt(self: Client, id: i64): Capacity throws string {
+    let at = b""; Codec.writeInt(at, id); return self.capacityOf(at);
+}
+function Client.capacityOf(self: Client, request: bytes): Capacity throws string {
+    let r = Codec.reader(self.call(CAPACITY, request));
+    const capacity: Capacity = { bytes: r.int64(), used: r.int64(), inodes: r.int64(), files: r.int64() };
+    if (r.bad || !r.done() || capacity.bytes < 0 || capacity.used < 0 || capacity.inodes < 0 || capacity.files < 0) {
+        throw "invalid capacity response";
+    }
+    return capacity;
+}
+/** Selected-node observation grants no quorum or read authority. */
+function Client.nodeCall(self: Client, node: i64, method: string): bytes throws string {
+    for (const endpoint of Memory.load(self.endpoints)) {
+        if (endpoint.id === node) {
+            const response = self.transport.call(
+                endpoint, { peer: 0, tenant: self.tenant, uid: self.uid, gid: self.gid, method, data: b"" }
+            );
+            if (!response.ok) { throw response.error; }
+            return response.data;
+        }
+    }
+    throw "selected node is not configured";
+}
+/** The status of the range from NODE. */
+export function Client.nodeStatus(self: Client, node: i64): Status throws string {
+    const status = decodeStatus(self.nodeCall(node, NODE_STATUS));
+    if (status.node !== node) { throw "selected status principal mismatch"; }
+    return status;
+}
+/** The storage usage of NODE. */
+export function Client.nodeUsage(self: Client, node: i64): Usage.NodeUsage throws string {
+    const usage = Usage.readNodeUsage(self.nodeCall(node, Usage.NODE_USAGE));
+    if (usage.observer.node !== node) { throw "selected usage principal mismatch"; }
+    return usage;
+}
+/** An offer to begin a filesystem session. */
+export function Client.offerSession(self: Client): FS.SessionOffer throws string {
+    let r = Codec.reader(self.call(SESSION_OFFER, b""));
+    const history = r.textWithin(128);
+    const incarnation = r.int64();
+    if (r.bad || !r.done() || incarnation <= 0) { throw "invalid issued session offer"; }
+    return { history, incarnation };
+}
+function Client.sessionDetails(self: Client, token: FS.SessionToken): SessionDetails throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    let r = Codec.reader(self.call(SESSION_STATUS, out));
+    const session = r.session(FS.limits());
+    const ceiling = r.int64();
+    if (r.bad || !r.done() || !FS.sameToken(session.token, token) || ceiling < session.floor) {
+        throw "invalid session status response";
+    }
+    return { session, ceiling };
+}
+/** The session of TOKEN. */
+export function Client.sessionStatus(self: Client, token: FS.SessionToken): FS.Session throws string {
+    return (self.sessionDetails(token)).session;
+}
+/** The highest request sequence that the session of TOKEN may use. */
+export function Client.requestCeiling(self: Client, token: FS.SessionToken): i64 throws string {
+    return (self.sessionDetails(token)).ceiling;
+}
+/** Checks the session of TOKEN; the journal position that it may read from. */
+export function Client.authorize(self: Client, token: FS.SessionToken): Journal.Position throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    const position = Journal.readCursor(string(self.call(SESSION_AUTH, out)));
+    if (position.history !== token.history) { throw "session authority returned foreign history"; }
+    self.saw(position);
+    return position;
+}
+/** The receipt of request SEQUENCE of the session of TOKEN. */
+export function Client.receipt(self: Client, token: FS.SessionToken, sequence: i64): Mutation throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, sequence);
+    return self.sawMutation(decodeMutation(self.call(SESSION_RECEIPT, out)));
+}
+/** The lock request SEQUENCE of the session of TOKEN, when it is still waiting. */
+export function Client.lockStatus(self: Client, token: FS.SessionToken, sequence: i64): Mutation throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, sequence);
+    return decodeMutation(self.call(LOCK_STATUS, out));
+}
+/** Epoch resolution is once per call. A caller with an uncertain transport result
+ * retains its resolved command; neither its token nor sequence is regenerated. */
+export function Client.mutate(self: Client, command: FS.Command): Mutation throws string {
+    let actual = command;
+    if (actual.epoch === 0) { actual.epoch = (self.status()).epoch; }
+    return self.sawMutation(decodeMutation(self.call("mutate", FS.encodeCommand(actual))));
+}
+/** COMMANDS in order in one request (MUTATE_BATCH): one round trip and one commit. Each has its mutation or the error
+ * that the volume gave it. */
+export function Client.mutateBatch(
+    self: Client, commands: Vec<FS.Command>
+): Vec<Settled<Mutation>> throws string {
+    let out = b"";
+    Codec.writeInt(out, commands.length);
+    for (const command of commands) { Codec.writeBlob(out, FS.encodeCommand(command)); }
+    let r = Codec.reader(self.call(MUTATE_BATCH, out));
+    const count = r.count64(1);
+    if (r.bad || count !== commands.length) { throw "invalid mutation batch reply"; }
+    let results: Vec<Settled<Mutation>> = [];
+    for (const i of range(0, count)) {
+        if (r.flag()) {
+            const blob = r.blob();
+            try {
+                const one = decodeMutation(blob); self.saw(one.observed);
+                results.push({done: one, failed: undefined});
+            } catch (e) { results.push(failedWith<Mutation>(e)); }
+        } else {
+            results.push(failedWith<Mutation>(r.text()));
+        }
+    }
+    if (r.bad || !r.done()) { throw "invalid mutation batch reply"; } return results;
+}
+/** The changes of the volume after serial AFTER (Change) that the session OWN did not make; AFTER < 0 gives none and
+ * where they start. */
+export function Client.changes(self: Client, after: i64, own: FS.SessionToken): Changes throws string {
+    let request = b"";
+    Codec.writeInt(request, after);
+    FS.writeToken(request, own);
+    let r = Codec.reader(self.call(CHANGES, request));
+    const first = r.int64();
+    const next = r.int64();
+    const through = r.int64();
+    const count = r.count64(28);
+    let items: Vec<Change> = [];
+    for (const i of range(0, count)) {
+        const serial = r.int64();
+        const inode = r.int64();
+        const parent = r.int64();
+        const name = r.textWithin(4096);
+        items.push({ serial, session: "", inode, parent, name });
+    }
+    if (r.bad || !r.done()) { throw "invalid changes response"; }
+    return { first, next, through, items };
+}
+/** The session that resumed the session SOURCE, and how its handles map. */
+export function Client.resumedSession(self: Client, source: FS.SessionToken): FS.Resume throws string {
+    let out = b"";
+    FS.writeToken(out, source);
+    let r = Codec.reader(self.call(SESSION_RESUMED, out));
+    const token = r.sessionToken();
+    const count = r.count64(16);
+    if (count > FS.limits().handles) { throw "resume mapping admission"; }
+    let mapping: Vec<FS.HandleMapping> = [];
+    for (const i of range(0, count)) { const from = r.int64(); mapping.push({ source: from, target: r.int64() }); }
+    if (r.bad || !r.done()) { throw "invalid resume mapping"; }
+    return { token, handles: mapping };
+}
+/** One page of COUNT sessions after AFTER. */
+export function Client.sessionPage(self: Client, after: bytes, count: i64): FS.SessionPage throws string {
+    let out = b"";
+    Codec.writeBlob(out, after);
+    Codec.writeInt(out, count);
+    let r = Codec.reader(self.call("sessionPage", out));
+    const next = r.blobWithin(132);
+    const rows = r.count64(64);
+    if (rows > 64) { throw "session selection admission"; }
+    let sessions: Vec<FS.Session> = [];
+    for (const i of range(0, rows)) { sessions.push(r.session(FS.limits())); }
+    if (r.bad || !r.done()) { throw "invalid session selection response"; }
+    return { rows: sessions, next };
+}
+/** Caller retains the offered raw target capability across uncertain replies;
+ * the historical selection stays canonical and cannot authorize ordinary I/O. */
+export function Client.branchResume(
+    self: Client,
+    offer: FS.SessionOffer,
+    nonce: string,
+    source: FS.SessionToken,
+    expected: i64,
+    uid: i64,
+    gid: i64,
+    duration: i64
+): FS.Resume throws string {
+    if (self.uid !== 0) { throw "branch resume requires administrator"; }
+    const token: FS.SessionToken = { history: offer.history, incarnation: offer.incarnation, session: nonce };
+    const epoch = (self.status()).epoch;
+    const command: FS.Command = {
+        sequence: 0,
+        session: nonce,
+        epoch,
+        uid: self.uid,
+        gid: self.gid,
+        now: 0,
+        op: { kind: "session", control: { kind: "resume", source, expected, uid, gid, duration } },
+        history: token.history,
+        incarnation: token.incarnation
+    };
+    while (true) {
+        let answer: Option<Mutation> = undefined;
+        try { answer = self.mutate(command); } catch {
+            if (!Task.sleep(20)) { throw "resume interrupted; retain offered target identity"; }
+            continue;
+        }
+        const mutation = answer!;
+        if (mutation.receipt.outcome.error !== 0) {
+            throw `resume refused; retain target identity: ${mutation.receipt.outcome.error}`;
+        }
+        const mapping = self.resumedSession(source);
+        if (mapping.token.history !== token.history || mapping.token.incarnation !== token.incarnation) {
+            throw "resume mapping differs from offered target authority";
+        }
+        return { token, handles: mapping.handles };
+    }
+}
+function decodeInode(data: bytes): FS.Inode throws string {
+    let r = Codec.reader(data);
+    const inode = r.inode();
+    if (r.bad || !r.done()) { throw "invalid inode response"; }
+    return inode;
+}
+/** The inode of NAME in the folder PARENT. */
+export function Client.lookup(
+    self: Client, token: FS.SessionToken, parent: i64, name: string
+): FS.Inode throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, parent);
+    Codec.writeText(out, name);
+    return decodeInode(self.call("lookup", out));
+}
+/** The inode INODE. */
+export function Client.stat(self: Client, token: FS.SessionToken, inode: i64): FS.Inode throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, inode);
+    return decodeInode(self.call("stat", out));
+}
+/** The inode of the open handle HANDLE. */
+export function Client.fstat(self: Client, token: FS.SessionToken, handle: i64): FS.Inode throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, handle);
+    return decodeInode(self.call("fstat", out));
+}
+/** The value of the extended attribute NAME of INODE. */
+export function Client.getxattr(self: Client, token: FS.SessionToken, inode: i64, name: string): bytes throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, inode);
+    Codec.writeText(out, name);
+    return self.call("getxattr", out);
+}
+/** The names of the extended attributes of INODE. */
+export function Client.listxattr(self: Client, token: FS.SessionToken, inode: i64): Vec<string> throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, inode);
+    let r = Codec.reader(self.call("listxattr", out));
+    const count = r.count64(8);
+    if (count > 64) { throw "xattr listing admission"; }
+    let names: Vec<string> = [];
+    for (const i of range(0, count)) { names.push(r.text()); }
+    if (r.bad || !r.done()) { throw "invalid listxattr response"; }
+    return names;
+}
+/** A lock of another owner that conflicts with the lock of OWNER on START and LENGTH of HANDLE, or none. */
+export function Client.getlock(
+    self: Client,
+    token: FS.SessionToken,
+    handle: i64,
+    owner: i64,
+    profile: string,
+    start: i64,
+    length: i64,
+    exclusive: bool
+): Option<FS.Lock> throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, handle);
+    Codec.writeInt(out, owner);
+    Codec.writeText(out, profile);
+    Codec.writeInt(out, start);
+    Codec.writeInt(out, length);
+    Codec.writeFlag(out, exclusive);
+    let r = Codec.reader(self.call("getlock", out));
+    const tag = r.byte();
+    let found: Option<FS.Lock> = undefined;
+    if (tag === 1u) {
+        const inode = r.int64();
+        const bound = r.text();
+        const ownerId = r.int64();
+        const kind = r.text();
+        const pid = r.int64();
+        const first = r.int64();
+        const end = r.int64();
+        found = FS.Lock(inode, bound, ownerId, kind, pid, first, end, r.flag());
+    } else if (tag !== 0u) {
+        r.bad = true;
+    }
+    if (r.bad || !r.done()) { throw "invalid getlock response"; }
+    return found;
+}
+/** One page of COUNT entries of the folder PARENT after AFTER, at REVISION. */
+export function Client.list(
+    self: Client, token: FS.SessionToken, parent: i64, revision: i64, after: string, count: i64
+): FS.Listing throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, parent);
+    Codec.writeInt(out, revision);
+    Codec.writeText(out, after);
+    Codec.writeInt(out, count);
+    let r = Codec.reader(self.call("list", out));
+    const actual = r.int64();
+    const next = r.text();
+    const n = r.count64(20);
+    if (n > 4096) { throw "listing response exceeds admission"; }
+    let entries: Vec<FS.Entry> = [];
+    let inodes: Vec<FS.Inode> = [];
+    for (const i of range(0, n)) {
+        const p = r.int64();
+        const name = r.text();
+        entries.push({ parent: p, name, inode: r.int64() });
+        inodes.push(r.inode());
+    }
+    if (r.bad || !r.done()) { throw "invalid listing response"; }
+    return { revision: actual, entries, inodes, next };
+}
+/** COUNT bytes of HANDLE at OFFSET. */
+export function Client.read(
+    self: Client, token: FS.SessionToken, handle: i64, offset: i64, count: i64
+): bytes throws string {
+    return (self.readRelatime(token, handle, offset, count)).data;
+}
+/** COUNT bytes of HANDLE at OFFSET, and whether the access time should change. */
+export function Client.readRelatime(
+    self: Client, token: FS.SessionToken, handle: i64, offset: i64, count: i64
+): ReadReply throws string {
+    return self.readReply("read", token, handle, offset, count);
+}
+/** Reads the file INODE with no open handle (FS.readInode): a mount's read-only open. */
+export function Client.readInode(
+    self: Client, token: FS.SessionToken, inode: i64, offset: i64, count: i64
+): ReadReply throws string {
+    return self.readReply("readInode", token, inode, offset, count);
+}
+function Client.readReply(
+    self: Client, method: string, token: FS.SessionToken, target: i64, offset: i64, count: i64
+): ReadReply throws string {
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, target);
+    Codec.writeInt(out, offset);
+    Codec.writeInt(out, count);
+    const reply = self.call(method, out);
+    if (reply.length < 1 || reply[reply.length - 1] > 1u) { throw "invalid read reply"; }
+    return ReadReply(reply.slice(0, reply.length - 1), reply[reply.length - 1] === 1u);
+}
+/** Stores DATA of the client's tenant; the receipts of its copies. */
+export function Client.upload(self: Client, data: bytes): Vec<Store.Receipt> throws string {
+    Store.identity(self.tenant, data);
+    let out = b"";
+    Codec.writeBlob(out, data);
+    return decodeUpload(self.call("upload", out));
+}
+function decodeUpload(data: bytes): Vec<Store.Receipt> throws string {
+    let r = Codec.reader(data);
+    const count = r.count64(24);
+    if (count > 32) { throw "upload receipt admission"; }
+    let receipts: Vec<Store.Receipt> = [];
+    for (const i of range(0, count)) { receipts.push(r.receipt()); }
+    if (r.bad || !r.done() || receipts.length === 0) { throw "invalid staged upload response"; }
+    return receipts;
+}
+/** Stores DATA for a write to HANDLE; the receipts of its copies. */
+export function Client.uploadFile(
+    self: Client, token: FS.SessionToken, handle: i64, data: bytes
+): Vec<Store.Receipt> throws string {
+    Store.identity(self.tenant, data);
+    let out = b"";
+    FS.writeToken(out, token);
+    Codec.writeInt(out, handle);
+    Codec.writeBlob(out, data);
+    return decodeUpload(self.call("uploadFile", out));
+}
+/** The operation that writes data at offset: up to the range's stored limit (Client.stored) the bytes ride in the
+ * command (one commit makes them durable on a quorum); larger data goes to its owners first (Client.place). */
+export function Client.writeOp(
+    self: Client, token: FS.SessionToken, handle: i64, offset: i64, data: bytes
+): FS.Op throws string {
+    if (data.length > 0 && data.length <= self.stored.load()) { return FS.storeOp(handle, offset, data); }
+    const blob = Store.identity(self.tenant, data);
+    return { kind: "write", handle, offset, blob, proof: self.place(token, handle, blob, data) };
+}
+/** Receipts for DATA from each owner of BLOB. The leader names the generation and the owners (placeFile: no commit, no
+ * bytes); the client sends DATA to all of them at once (putFile), so the leader relays no bytes, its actor waits for no
+ * transfer, and the write takes one commit. When an owner does not answer, the leader places the bytes (uploadFile) and
+ * takes the next owner of the same rank, as for a node that is down. */
+function Client.place(
+    self: Client, token: FS.SessionToken, handle: i64, blob: Store.Identity, data: bytes
+): Vec<Store.Receipt> throws string {
+    let staging = b"";
+    FS.writeToken(staging, token);
+    Codec.writeInt(staging, handle);
+    Store.writeIdentity(staging, blob);
+    let r = Codec.reader(self.call("placeFile", staging)); const generation = r.int64(); const owners = r.ints(32);
+    if (r.bad || !r.done() || owners.length === 0) { throw "invalid file placement response"; }
+    let targets: Vec<Protocol.Endpoint> = [];
+    for (const id of owners) {
+        for (const endpoint of Memory.load(self.endpoints)) { if (endpoint.id === id) { targets.push(endpoint); } }
+    }
+    let receipts: Vec<Store.Receipt> = [];
+    if (targets.length === owners.length) {
+        let put = b"";
+        FS.writeToken(put, token);
+        Codec.writeInt(put, handle);
+        Codec.writeInt(put, generation);
+        Codec.writeBlob(put, data);
+        const pool = self.transport;
+        const request: Protocol.Request = {
+            peer: 0, tenant: self.tenant, uid: self.uid, gid: self.gid, method: "putFile", data: put
+        };
+        let jobs: Vec<Task.Promise<Protocol.Response, string>> = [];
+        for (const endpoint of targets) {
+            jobs.push((async (): Protocol.Response throws string => { return pool.call(endpoint, request); })());
+        }
+        for (const k of range(0, jobs.length)) {
+            try {
+                const reply = jobs[k].value(fault => fault.message); if (reply.ok) {
+                    let rr = Codec.reader(reply.data); const receipt = rr.receipt();
+                    if (
+                        !rr.bad
+                            && rr.done()
+                            && receipt.node === targets[k].backend.node
+                            && receipt.generation === generation
+                            && Store.same(receipt.blob, blob)
+                    ) {
+                        receipts.push(receipt);
+                    }
+                }
+            } catch { /* no receipt from this target */ }
+        }
+    }
+    if (receipts.length === owners.length) { return receipts; }
+    return self.uploadFile(token, handle, data);
+}
+/** Read-only policy projection: the master receipt/peer key never crosses the wire.
+ * Pagination tokens use the gateway's bound client key. Publication verification
+ * remains exclusively at the authoritative volume with its master policy. */
+export function Client.objectState(self: Client): Object.State throws string {
+    return self.decodeObjects(self.call("objectState", b""));
+}
+function Client.decodeObjects(self: Client, body: bytes): Object.State throws string {
+    let r = Codec.reader(body);
+    const copies = r.int64();
+    const domains = r.int64();
+    const generation = r.int64();
+    const revision = r.int64();
+    const data = r.blobWithin(Object.MAX_SNAPSHOT);
+    if (r.bad || !r.done()) { throw "invalid object snapshot response"; }
+    let backends: Vec<Store.Backend> = [];
+    for (const endpoint of Memory.load(self.endpoints)) { backends.push(endpoint.backend); }
+    const policy: Durability = { tenant: self.tenant, key: self.key, backends, copies, domains, generation, revision };
+    return Object.decodeState(data, policy);
+}
+/** One page of the object query Q. */
+export function Client.objectPage(self: Client, q: Object.Query): Object.Page throws string {
+    return Object.decodePage(self.call(OBJECT_PAGE, Object.encodeQuery(q)));
+}
+/** The object catalog view that ACTIONS on KEY of BUCKET need: the version, or the upload UPLOADID. */
+export function Client.objectView(
+    self: Client, bucket: string, key: string, version: i64, uploadId: string, actions: i64
+): Object.State throws string {
+    let out = b"";
+    Codec.writeText(out, bucket);
+    Codec.writeText(out, key);
+    Codec.writeInt(out, version);
+    Codec.writeText(out, uploadId);
+    Codec.writeInt(out, actions);
+    return self.decodeObjects(self.call(OBJECT_VIEW, out));
+}
+function Client.decodePinned(self: Client, body: bytes): PinnedUpload throws string {
+    let r = Codec.reader(body);
+    const token = r.blobWithin(4096);
+    const state = self.decodeObjects(r.blobWithin(Object.MAX_SNAPSHOT + 128));
+    if (r.bad || !r.done() || token.length === 0) { throw "invalid scoped pin response"; }
+    return { state, capability: token };
+}
+/** Pins VERSION of KEY in BUCKET under PINID, so its bytes stay until it is released. */
+export function Client.pinObject(
+    self: Client, bucket: string, key: string, version: i64, pinId: string
+): PinnedVersion throws string {
+    let out = b"";
+    Codec.writeText(out, bucket);
+    Codec.writeText(out, key);
+    Codec.writeInt(out, version);
+    Codec.writeText(out, pinId);
+    const pinned = self.decodePinned(self.call(PIN_OBJECT, out));
+    let selected = version;
+    if (selected === 0) { selected = Object.version(pinned.state, bucket, key); }
+    return
+    { version: Object.getVersion(pinned.state, self.tenant, bucket, key, selected), capability: pinned.capability }
+    ;
+}
+/** Pins the upload UPLOADID of KEY in BUCKET. */
+export function Client.pinUpload(
+    self: Client, bucket: string, key: string, uploadId: string, nonce: string
+): PinnedUpload throws string {
+    let out = b"";
+    Codec.writeText(out, bucket);
+    Codec.writeText(out, key);
+    Codec.writeText(out, uploadId);
+    Codec.writeText(out, nonce);
+    return self.decodePinned(self.call("pinUpload", out));
+}
+/** The bytes of BLOB through the pin capability TOKEN. */
+export function Client.fetchPinned(self: Client, token: bytes, blob: Store.Identity): bytes throws string {
+    let out = b"";
+    Codec.writeBlob(out, token);
+    Store.writeIdentity(out, blob);
+    return self.call("fetchPinned", out);
+}
+/** Releases the pin of TOKEN; the cut. */
+export function Client.releaseObject(self: Client, token: bytes): i64 throws string {
+    let out = b"";
+    Codec.writeBlob(out, token);
+    let r = Codec.reader(self.call("releaseObject", out));
+    const cut = r.int64();
+    if (r.bad || !r.done()) { throw "invalid scoped pin release"; }
+    return cut;
+}
+/** The access rules and keys of the range. */
+export function Client.authorization(self: Client): Access.Authorization throws string {
+    return Access.decodeAuthorization(self.call("authorization", b""));
+}
+/** Releases one page of COUNT object readers after AFTER that REVISION no longer allows. */
+export function Client.reclaimObjectReaders(
+    self: Client, revision: i64, after: string, count: i64
+): ReaderReclamation throws string {
+    let out = b"";
+    Codec.writeInt(out, revision);
+    Codec.writeText(out, after);
+    Codec.writeInt(out, count);
+    let r = Codec.reader(self.call("reclaimObjectReaders", out));
+    const observed = r.int64();
+    const examined = r.int64();
+    const released = r.int64();
+    const next = r.textWithin(128);
+    if (
+        r.bad
+            || !r.done()
+            || observed !== revision
+            || examined < 0
+            || examined > count
+            || released < 0
+            || released > examined
+            || (next.byteLength > 0 && (!Access.scopedPin(next) || next <= after))
+    ) {
+        throw "invalid reader reclamation response";
+    }
+    return { revision: observed, examined, released, next };
+}
+/** Commits the authorization change CHANGE; the new revision. */
+export function Client.changeAuthorization(self: Client, change: Access.RuleChange): i64 throws string {
+    let r = Codec.reader(self.call("changeAuthorization", Access.encodeChange(change)));
+    const revision = r.int64();
+    if (r.bad || !r.done()) { throw "invalid authorization revision response"; }
+    return revision;
+}
+/** Commits the key change CHANGE; the issued key, or none. */
+export function Client.changeKey(self: Client, change: Access.KeyChange): bytes throws string {
+    const key = self.call("changeKey", Access.encodeKeyChange(change));
+    if (key.length > 0 && Protocol.keyGeneration(key) < 1) { throw "invalid issued key response"; }
+    return key;
+}
+/** One page of COUNT retained roots after AFTER. */
+export function Client.retained(self: Client, after: string, count: i64): Retained throws string {
+    let out = b"";
+    Codec.writeText(out, after);
+    Codec.writeInt(out, count);
+    let r = Codec.reader(self.call("retained", out));
+    const roots = r.int64();
+    const bytes = r.int64();
+    const copies = r.int64();
+    const next = r.textWithin(64);
+    if (r.bad || !r.done() || roots < 0 || roots > count || bytes < 0 || copies < 1) {
+        throw "invalid retained page response";
+    }
+    return { roots, bytes, copies, next };
+}
+/** Stores DATA as the object KEY of BUCKET; the receipts of its copies. */
+export function Client.uploadObject(
+    self: Client, bucket: string, key: string, data: bytes
+): Vec<Store.Receipt> throws string {
+    Store.identity(self.tenant, data);
+    let out = b"";
+    Codec.writeText(out, bucket);
+    Codec.writeText(out, key);
+    Codec.writeBlob(out, data);
+    let r = Codec.reader(self.call("uploadObject", out));
+    const count = r.count64(24);
+    if (count > 32) { throw "upload receipt admission"; }
+    let receipts: Vec<Store.Receipt> = [];
+    for (const i of range(0, count)) { receipts.push(r.receipt()); }
+    if (r.bad || !r.done() || receipts.length === 0) { throw "invalid scoped upload response"; }
+    return receipts;
+}
+/** Commits the object request ID with PAYLOAD; its outcome. */
+export function Client.mutateObject(self: Client, id: string, payload: bytes): Object.Outcome throws string {
+    let out = b"";
+    Codec.writeText(out, id);
+    Codec.writeBlob(out, payload);
+    let r = Codec.reader(self.call("mutateObject", out));
+    const outcome = r.objectOutcome();
+    if (r.bad || !r.done()) { throw "invalid object mutation response"; }
+    return outcome;
+}
+/** The outcome of the object request ID, when it is known. */
+export function Client.objectResult(self: Client, id: string): Option<Object.Outcome> throws string {
+    let out = b"";
+    Codec.writeText(out, id);
+    let r = Codec.reader(self.call("objectResult", out));
+    const tag = r.byte();
+    let outcome: Option<Object.Outcome> = undefined;
+    if (tag === 1u) { outcome = r.objectOutcome(); } else if (tag !== 0u) { r.bad = true; }
+    if (r.bad || !r.done()) { throw "invalid object outcome response"; }
+    return outcome;
+}
+/** One object mutation under a new operation id, with its outcome whatever its status.
+ * A lost reply is resolved through the outcome of the same id. */
+export function Client.changeObject(self: Client, command: Object.Command): Object.Outcome throws string {
+    let id = "";
+    const data = sys.randomBytes(16); id = hexEncode(data);
+    try { const outcome = self.mutateObject(id, Object.encode(command)); return outcome; } catch (error) {
+        try { const found = self.objectResult(id); if (found !== undefined) { return found; } } catch { /* the outcome is not read: the error is thrown below */ }
+        throw error;
+    }
+}
+/** `data` as immutable chunks on their durable owners, ready for a put of the object. */
+export function Client.stageObject(
+    self: Client, bucket: string, key: string, data: bytes
+): Vec<Store.Chunk> throws string {
+    let batch = Store.uploadBatch(self.tenant, data.length / Store.MAX_CHUNK + 1);
+    let chunks: Vec<Store.Chunk> = [];
+    let offset: i64 = 0;
+    while (offset < data.length) {
+        let end = offset + Store.MAX_CHUNK;
+        if (end > data.length) { end = data.length; }
+        chunks.push(batch.put(data.slice(offset, end), piece => {
+            return self.uploadObject(bucket, key, piece);
+        }));
+        offset = end;
+    }
+    return chunks;
+}
+/** The current version of the object, if the bucket has it. */
+export function Client.objectSummary(
+    self: Client, bucket: string, key: string
+): Option<Object.Summary> throws string {
+    let q = new Object.Query("list", bucket); q.prefix = key; q.limit = 1;
+    for (const row of (self.objectPage(q)).rows) { if (row.key === key && !row.group) { return row; } }
+    return undefined;
+}
+/** Points ref `name` (draft, review, published) of object `key` from version `from` (0:
+ * no ref yet) to version `to`. The ref is the object `KEY/.refs/NAME`, and its body is
+ * the decimal version it names; the versions of that object are the ref's history. The
+ * move is one put conditional on the ref object's version, after its ETag shows `from`.
+ * The caller names a version of `key` that exists. */
+export function Client.moveRef(
+    self: Client, bucket: string, key: string, name: string, from: i64, to: i64
+): RefMove throws string {
+    if (name.byteLength < 1 || name.includes("/") || from < 0 || to < 1) { throw "invalid ref move"; }
+    const path = `${key}/.refs/${name}`; let base: i64 = 0;
+    const row = self.objectSummary(bucket, path);
+    if (row === undefined) { if (from !== 0) { return { kind: "conflict" }; } } else {
+        if (from === 0 || row.etag !== hexEncode(Crypto.sha256(utf8(`${from}`)))) {
+            return { kind: "conflict" };
+        }
+        base = row.version;
+    }
+    const outcome = self.putAt(bucket, path, utf8(`${to}`), "text/plain", base);
+    if (outcome.status === 412) { return { kind: "conflict" }; }
+    if (outcome.status >= 300) { throw `${outcome.code} (${outcome.status})`; }
+    return { kind: "moved", version: outcome.version };
+}
+/** The version of `key` that ref `name` names, or 0 when the ref does not exist. */
+export function Client.ref(self: Client, bucket: string, key: string, name: string): i64 throws string {
+    if (name.byteLength < 1 || name.includes("/")) { throw "invalid ref name"; }
+    const row = self.objectSummary(bucket, `${key}/.refs/${name}`);
+    if (row === undefined) { return 0; } else {
+        const matched = parseI64(string(self.get(bucket, `${key}/.refs/${name}`, row.version))).option();
+        if (matched !== undefined) { const n = matched; if (n > 0) { return n; } }
+        throw "invalid ref object";
+    }
+}
+/** DATA as the new latest version of `key` (Client.putFrom). Gives that version. */
+export function Client.put(
+    self: Client, bucket: string, key: string, data: bytes, contentType: string
+): i64 throws string {
+    const outcome = self.putFrom(bucket, key, data.length, contentType, (offset, count) => {
+        return data.slice(offset, offset + count);
+    }, done => {});
+    return outcome.version;
+}
+/** SIZE bytes as the new latest version of `key`. PIECE(offset, count) gives them one PART at a time, so at most one
+ * part is in memory; DONE(bytes) follows the progress. An object above PART is a multipart upload, which keeps the
+ * matching parts of an unfinished upload of the key: a retry sends only the rest. Gives the outcome of the
+ * publication (its version and ETag); a refusal is an error. */
+export function Client.putFrom(
+    self: Client,
+    bucket: string,
+    key: string,
+    size: i64,
+    contentType: string,
+    piece: (offset: i64, count: i64) => bytes throws string,
+    done: (bytes: i64) => void
+): Object.Outcome throws string {
+    if (size < 0) { throw "invalid object size"; }
+    let base: i64 = 0;
+    const row2 = self.objectSummary(bucket, key);
+    if (row2 !== undefined) { base = row2.version; }
+    if (size <= PART) {
+        const data = piece(0, size);
+        if (data.length !== size) { throw "a piece of the object is short"; }
+        try {
+            return accepted(self.putAt(bucket, key, data, contentType, base));
+        } finally {
+            done(size);
+        }
+    }
+    let id = ""; let q = new Object.Query("uploads", bucket); q.prefix = key;
+    for (const row of self.rows(q, MAX_UPLOAD_PARTS)) {
+        if (row.key === key && id.byteLength === 0) { id = row.upload; }
+    }
+    let present: Vec<Object.Summary> = [];
+    if (id.byteLength === 0) {
+        const data = sys.randomBytes(32); id = hexEncode(data);
+        accepted(
+            self.changeObject(
+                {
+                    kind: "beginUpload",
+                    tenant: self.tenant,
+                    id,
+                    entry: partEntry(bucket, key, [], 0, NO_ETAG, contentType)
+                }
+            )
+        );
+    } else {
+        let parts = new Object.Query("parts", bucket);
+        parts.key = key;
+        parts.uploadId = id;
+        present = self.rows(parts, MAX_UPLOAD_PARTS);
+    }
+    let tags: Vec<Object.PartTag> = []; let whole = new Crypto.Sha256(); let offset: i64 = 0; let part: i64 = 1;
+    while (offset < size) {
+        let count = PART; if (size - offset < count) { count = size - offset; }
+        const data = piece(offset, count);
+        if (data.length !== count) { throw "a piece of the object is short"; }
+        whole.update(data); const etag = hexEncode(Crypto.sha256(data));
+        let kept = false;
+        for (const row of present) {
+            if (row.part === part && row.etag === etag && row.size === count) { kept = true; }
+        }
+        if (!kept) {
+            const chunks = self.stageObject(bucket, key, data);
+            accepted(
+                self.changeObject(
+                    {
+                        kind: "putPart",
+                        tenant: self.tenant,
+                        id,
+                        part: { number: part, entry: partEntry(bucket, key, chunks, count, etag, contentType) },
+                        chunks
+                    }
+                )
+            );
+        }
+        tags.push({ number: part, etag }); offset += count; part += 1; done(offset);
+    }
+    return accepted(
+        self.changeObject(
+            {
+                kind: "completeUpload",
+                tenant: self.tenant,
+                id,
+                parts: tags,
+                baseVersion: base,
+                etag: hexEncode(whole.digest()),
+                modified: 0
+            }
+        )
+    );
+}
+const MAX_UPLOAD_PARTS: i64 = 1000000;
+const NO_ETAG = "0000000000000000000000000000000000000000000000000000000000000000";
+function partEntry(
+    bucket: string, key: string, chunks: Vec<Store.Chunk>, size: i64, etag: string, contentType: string
+): Object.Entry {
+    let blobs: Vec<Store.Identity> = [];
+    for (const c of chunks) { blobs.push(c.blob); }
+    return {
+        bucket,
+        key,
+        chunks: blobs,
+        size,
+        etag,
+        contentType,
+        metadata: [],
+        modified: 0,
+        version: 0,
+        retainUntil: 0,
+        held: false
+    };
+}
+/** One put of `data` on the condition that the latest version of `key` is `base` (0: none). */
+function Client.putAt(
+    self: Client, bucket: string, key: string, data: bytes, contentType: string, base: i64
+): Object.Outcome throws string {
+    const chunks = self.stageObject(bucket, key, data);
+    let blobs: Vec<Store.Identity> = [];
+    for (const c of chunks) { blobs.push(c.blob); }
+    return self.changeObject(
+        {
+            kind: "put",
+            tenant: self.tenant,
+            entry: {
+                bucket,
+                key,
+                chunks: blobs,
+                size: data.length,
+                etag: hexEncode(Crypto.sha256(data)),
+                contentType,
+                metadata: [],
+                modified: 0,
+                version: 0,
+                retainUntil: 0,
+                held: false
+            },
+            chunks,
+            baseVersion: base
+        }
+    );
+}
+/** The bytes of version `version` of `key` (0: the latest). The read pin is released
+ * on every path. */
+export function Client.get(self: Client, bucket: string, key: string, version: i64): bytes throws string {
+    let nonce = "";
+    const data = sys.randomBytes(16); nonce = hexEncode(data);
+    const pinned = self.pinObject(bucket, key, version, nonce);
+    let out = b""; let failed = "";
+    if (pinned.version.deleted) { failed = "NoSuchKey"; }
+    else {
+        for (const blob of pinned.version.entry.chunks) {
+            try { out += self.fetchChecked(pinned.capability, blob); } catch (error) { failed = error; break; }
+        }
+    }
+    let released: Option<string> = undefined;
+    try { self.releaseObject(pinned.capability); } catch (e) { released = e; }
+    if (failed.byteLength > 0) { throw failed; }
+    if (released !== undefined) { throw released; }
+    return out;
+}
+/** Pins VERSION (0: the latest) of KEY in BUCKET to read its bytes in ranges. Close it to release the pin. The chunks must add
+ * up to the object's size, or the object is refused. */
+export function Client.openObject(self: Client, bucket: string, key: string, version: i64): ObjectRead throws string {
+    let nonce = "";
+    const data = sys.randomBytes(16); nonce = hexEncode(data);
+    const pinned = self.pinObject(bucket, key, version, nonce);
+    if (pinned.version.deleted) { self.releaseObject(pinned.capability); throw "NoSuchKey"; }
+    let total: i64 = 0;
+    for (const blob of pinned.version.entry.chunks) { total += blob.length; }
+    if (total !== pinned.version.entry.size) {
+        self.releaseObject(pinned.capability);
+        throw "the chunks of an object do not add up to its size";
+    }
+    return {
+        client: self,
+        size: pinned.version.entry.size,
+        chunks: pinned.version.entry.chunks,
+        capability: pinned.capability
+    };
+}
+/** Releases the pin of an opened object. */
+export function ObjectRead.dispose(self: ObjectRead): i64 throws string {
+    return self.client.releaseObject(self.capability);
+}
+/** The bytes of the object from OFFSET, at most LENGTH of them (fewer at its end). Only the chunks that overlap the range are
+ * fetched, and each is checked against its identity. */
+export function ObjectRead.readAt(self: ObjectRead, offset: i64, length: i64): bytes throws string {
+    if (offset < 0 || length < 0) { throw "the range of an object is negative"; }
+    const end = offset + length > self.size ? self.size : offset + length;
+    let out = b"";
+    let base: i64 = 0;
+    for (const blob of self.chunks) {
+        if (base >= end) { break; }
+        const next = base + blob.length;
+        if (next > offset) {
+            const data = self.client.fetchChecked(self.capability, blob);
+            const from = offset > base ? offset - base : 0;
+            const to = end < next ? end - base : blob.length;
+            out += data.slice(from, to);
+        }
+        base = next;
+    }
+    return out;
+}
+/** The bytes of OFFSET, LENGTH of them at most, of VERSION of KEY in BUCKET (see ObjectRead.readAt). */
+export function Client.getRange(
+    self: Client, bucket: string, key: string, version: i64, offset: i64, length: i64
+): bytes throws string {
+    const object = self.openObject(bucket, key, version);
+    try {
+        return object.readAt(offset, length);
+    } finally {
+        object.dispose();
+    }
+}
+/** One chunk of a pinned version, checked against its identity. */
+export function Client.fetchChecked(self: Client, capability: bytes, blob: Store.Identity): bytes throws string {
+    const data = self.fetchPinned(capability, blob);
+    if (!Store.same(Store.identity(self.tenant, data), blob)) {
+        throw "a chunk does not match its identity";
+    }
+    return data;
+}
+/** The rows of every page of a query until a page is not truncated. More than `most`
+ * rows is an error, so that a large bucket cannot fill memory. */
+export function Client.rows(self: Client, first: Object.Query, most: i64): Vec<Object.Summary> throws string {
+    let q = first; let out: Vec<Object.Summary> = [];
+    while (true) {
+        const page = self.objectPage(q);
+        for (const row of page.rows) {
+            if (out.length >= most) { throw `more than ${most} rows`; }
+            out.push(row);
+        }
+        if (!page.truncated) { break; }
+        q.after = page.next;
+    }
+    return out;
+}
+/** The nodes of this client's site first. */
+function Client.nearestFirst(self: Client): Vec<Protocol.Endpoint> {
+    const all = Memory.load(self.endpoints);
+    let out: Vec<Protocol.Endpoint> = [];
+    for (const near of [true, false]) {
+        for (const endpoint of all) {
+            if ((self.site.byteLength > 0 && endpoint.backend.site === self.site) === near) { out.push(endpoint); }
+        }
+    }
+    return out;
+}
+/** The bytes of BLOB, from a node that holds a valid copy. */
+export function Client.fetch(self: Client, blob: Store.Identity): bytes throws string {
+    if (!Store.valid(blob) || blob.tenant !== self.tenant) { throw "invalid immutable byte identity"; }
+    let out = b"";
+    Store.writeIdentity(out, blob);
+    let last = "valid immutable replica unavailable";
+    for (const endpoint of self.nearestFirst()) {
+        let answer: Option<Protocol.Response> = undefined;
+        try {
+            answer = self.transport.call(
+                endpoint, { peer: 0, tenant: self.tenant, uid: self.uid, gid: self.gid, method: "blob", data: out }
+            );
+        } catch (error) { last = error; continue; }
+        const reply = answer!;
+        if (reply.ok) {
+            const actual = Store.identity(blob.tenant, reply.data);
+            if (Store.same(actual, blob)) { return reply.data; }
+            last = "immutable digest mismatch";
+        }
+    }
+    throw last;
+}
+/** The nodes of the range. */
+export function Client.topology(self: Client): Vec<Protocol.Endpoint> throws string {
+    return Protocol.endpoints(string(self.call("topology", b"")));
+}
+/** Volume.scrub on the range. */
+export function Client.scrub(self: Client, after: string, count: i64): Maintenance throws string {
+    let out = b"";
+    Codec.writeText(out, after);
+    Codec.writeInt(out, count);
+    return decodeMaintenance(self.call(SCRUB, out));
+}
+/** Starts a reclamation; its cut. */
+export function Client.beginGC(self: Client): i64 throws string {
+    let r = Codec.reader(self.call(GC_BEGIN, b""));
+    const cut = r.int64();
+    if (r.bad || !r.done()) { throw "invalid reclamation fence response"; }
+    return cut;
+}
+/** Volume.prepareGC on the range. */
+export function Client.prepareGC(self: Client, id: string, count: i64): Preparation throws string {
+    let out = b"";
+    Codec.writeText(out, id);
+    Codec.writeInt(out, count);
+    return decodePreparation(self.call(GC_PREPARE, out));
+}
+/** Volume.prepareBackup on the range. */
+export function Client.prepareBackup(self: Client, id: string, count: i64): Preparation throws string {
+    let out = b"";
+    Codec.writeText(out, id);
+    Codec.writeInt(out, count);
+    return decodePreparation(self.call(BACKUP_PREPARE, out));
+}
+/** Cancels the capture in progress. */
+export function Client.cancelCapture(self: Client): bool throws string {
+    let r = Codec.reader(self.call(CAPTURE_CANCEL, b""));
+    const cut = r.int64();
+    if (r.bad || !r.done() || cut < 0) { throw "invalid capture cancellation response"; }
+    return true;
+}
+/** Volume.collect on the range. */
+export function Client.collect(self: Client, node: i64, after: string, count: i64): Maintenance throws string {
+    let out = b"";
+    Codec.writeInt(out, node);
+    Codec.writeText(out, after);
+    Codec.writeInt(out, count);
+    return decodeMaintenance(self.call(GC_COLLECT, out));
+}
+/** Pins ROOTS under ID, so they stay until Client.unpin; the cut. */
+export function Client.pin(self: Client, id: string, roots: Vec<Store.Identity>): i64 throws string {
+    let r = Codec.reader(self.call(PIN, Lifecycle.encode({ kind: "pin", id, profile: Lifecycle.READER_PIN, roots })));
+    const cut = r.int64();
+    if (r.bad || !r.done()) { throw "invalid pin response"; }
+    return cut;
+}
+/** Releases the pin ID; the cut. */
+export function Client.unpin(self: Client, id: string): i64 throws string {
+    let r = Codec.reader(self.call(UNPIN, Lifecycle.encode({ kind: "release", id })));
+    const cut = r.int64();
+    if (r.bad || !r.done()) { throw "invalid pin release response"; }
+    return cut;
+}
+/** The backup ID, at most BUDGET bytes. */
+export function Client.backup(self: Client, id: string, budget: i64): bytes throws string {
+    let out = b"";
+    Codec.writeText(out, id);
+    Codec.writeInt(out, budget);
+    return self.call(BACKUP, out);
+}
+/** Volume.membership on the range. */
+export function Client.membership(
+    self: Client, endpoints: Vec<Protocol.Endpoint>, target: Vec<i64>, count: i64
+): Membership throws string {
+    let out = b"";
+    Codec.writeText(out, Lifecycle.describe(endpoints));
+    Codec.writeInts(out, target);
+    Codec.writeInt(out, count);
+    let r = Codec.reader(self.call(MEMBERSHIP, out));
+    const cut = r.int64();
+    const migrated = r.int64();
+    const total = r.int64();
+    const done = r.flag();
+    if (r.bad || !r.done() || cut < 0 || migrated < 0 || migrated > total) {
+        throw "invalid topology result";
+    }
+    return { cut, migrated, total, done };
+}
+/** Cancels the membership change in progress; the cut. */
+export function Client.cancelMembership(self: Client): i64 throws string {
+    let r = Codec.reader(self.call(MEMBERSHIP_CANCEL, b""));
+    const cut = r.int64();
+    if (r.bad || !r.done()) { throw "invalid topology cancel response"; }
+    return cut;
+}
+/** Writes a snapshot of the range and trims its log; the cut. */
+export function Client.checkpoint(self: Client): i64 throws string {
+    let r = Codec.reader(self.call("checkpoint", b""));
+    const cut = r.int64();
+    if (r.bad || !r.done()) { throw "invalid checkpoint response"; }
+    return cut;
+}
+
+function newTracker(floor: i64, observed: i64): Tracker {
+    return Tracker(floor, floor, observed, 0, new Map<i64, Tracked>());
+}
+function reserveTracker(tracker: mut Tracker): i64 throws string {
+    if (tracker.next === 9223372036854775807 || tracker.rows.size() >= MAX_PENDING_REQUESTS) {
+        throw ADMISSION_EXHAUSTED;
+    }
+    tracker.next += 1;
+    tracker.rows.set(tracker.next, { sequence: tracker.next, known: false, pending: false, observed: 0 });
+    return tracker.next;
+}
+function validMutation(mutation: Mutation, history: string): bool {
+    if (
+        !Journal.validAcknowledgement(
+            { floor: 0, observed: mutation.observed }, history, mutation.observed.sequence
+        )
+    ) {
+        return false;
+    }
+    const position = mutation.receipt.terminal;
+    if (position !== undefined) {
+        try {
+            const order = Journal.compare(position, mutation.observed);
+            if (order > 0 || position.operation !== Journal.COMMIT_END) { return false; }
+        } catch {
+            return false;
+        }
+    }
+    return true;
+}
+function acceptTracker(
+    tracker: mut Tracker, sequence: i64, mutation: Mutation, history: string
+): bool throws string {
+    if (sequence <= 0 || sequence > tracker.next || !validMutation(mutation, history)) {
+        throw "client acceptance lacks issued identity or common cut";
+    }
+    const found = tracker.rows.get(sequence);
+    if (found === undefined) {
+        if (sequence > tracker.floor) { throw "unreserved client acceptance"; }
+        if (mutation.observed.sequence > tracker.accepted) { tracker.accepted = mutation.observed.sequence; }
+        return true;
+    }
+    let row = found;
+    row.known = true;
+    row.pending = mutation.receipt.outcome.error === FS.EINPROGRESS;
+    if (row.pending) { row.observed = mutation.observed.sequence; }
+    tracker.rows.set(sequence, row);
+    if (mutation.observed.sequence > tracker.accepted) { tracker.accepted = mutation.observed.sequence; }
+    while (tracker.floor < tracker.next) {
+        const next = tracker.rows.get(tracker.floor + 1);
+        if (next === undefined || !next.known) { break; }
+        tracker.floor += 1;
+        if (!next.pending) { assert(tracker.rows.delete(tracker.floor)); }
+    }
+    if (sequence <= tracker.floor && !row.pending) { tracker.rows.delete(sequence); } return true;
+}
+/** A still-pending read proves no terminal effect through this exact barrier.
+ * A terminal status alone is not adapter acceptance of its result. */
+function observePending(
+    tracker: mut Tracker, sequence: i64, mutation: Mutation, history: string
+): bool throws string {
+    if (!validMutation(mutation, history)) { throw "pending observation returned foreign cut"; }
+    const found = tracker.rows.get(sequence);
+    if (found === undefined || !found.pending) { return false; }
+    if (mutation.receipt.outcome.error !== FS.EINPROGRESS) { return false; }
+    let row = found;
+    if (mutation.observed.sequence > row.observed) {
+        row.observed = mutation.observed.sequence;
+        tracker.rows.set(sequence, row);
+    }
+    return true;
+}
+function trackerAcknowledgement(tracker: Tracker, history: string): Journal.Acknowledgement {
+    let cut = tracker.accepted;
+    for (const pending of tracker.rows.values()) {
+        if (pending.sequence <= tracker.floor && pending.pending && pending.observed < cut) { cut = pending.observed; }
+    }
+    return { floor: tracker.floor, observed: Journal.boundary(history, cut) };
+}
+/** Reads the receipt of the next pending request after Tracker.after, in sequence order; false when it came round. */
+function Client.refreshPending(self: Client, token: FS.SessionToken, tracker: mut Tracker): bool throws string {
+    let next: i64 = -1;
+    for (const sequence of tracker.rows.keys()) {
+        if (sequence > tracker.after && (next < 0 || sequence < next)) { next = sequence; }
+    }
+    if (next < 0) { tracker.after = 0; return false; }
+    const waiting = tracker.rows.get(next)!;
+    tracker.after = next;
+    if (waiting.pending) {
+        const mutation = self.receipt(token, waiting.sequence);
+        observePending(tracker, waiting.sequence, mutation, token.history);
+    }
+    return true;
+}
+/** Begin is a caller-held CAS identity until authority answers; no offer or nonce
+ * is regenerated after an uncertain transport result. */
+export function Client.beginSession(
+    self: Client, offer: FS.SessionOffer, nonce: string, duration: i64
+): FS.SessionToken throws string {
+    let token: FS.SessionToken = { history: offer.history, incarnation: offer.incarnation, session: nonce };
+    let command: FS.Command = {
+        sequence: 0,
+        session: nonce,
+        epoch: (self.status()).epoch,
+        uid: self.uid,
+        gid: self.gid,
+        now: 0,
+        op: { kind: "session", control: { kind: "begin", duration } },
+        history: token.history,
+        incarnation: token.incarnation
+    };
+    while (true) {
+        let answer: Option<Mutation> = undefined;
+        try { answer = self.mutate(command); } catch {
+            if (!Task.sleep(20)) { throw "session issuance interrupted; retain offered identity"; }
+            continue;
+        }
+        const mutation = answer!;
+        if (mutation.receipt.outcome.error === 0) { return token; }
+        if (mutation.receipt.outcome.error !== FS.ESTALE) {
+            throw `session issuance refused: ${mutation.receipt.outcome.error}`;
+        }
+        let session: FS.Session | undefined = undefined;
+        let statusFault: string | undefined = undefined;
+        try { session = self.sessionStatus(token); } catch (error) { statusFault = error; }
+        if (session !== undefined) {
+            if (session.phase === "active") { return token; }
+            throw "issued session is fenced";
+        }
+        if (statusFault !== `${FS.ESTALE}`) {
+            throw "session issuance resolution unavailable; retain offered identity";
+        }
+        // Only a definite committed CAS refusal plus a fresh authority
+        // proving absence permits resolving another offer. Unknown
+        // transport outcomes above retain the exact command unchanged.
+        const next = self.offerSession();
+        if (next.history !== token.history || next.incarnation < token.incarnation) {
+            throw "session issuance changed range history";
+        }
+        token = { history: next.history, incarnation: next.incarnation, session: nonce };
+        command = {
+            sequence: 0,
+            session: nonce,
+            epoch: (self.status()).epoch,
+            uid: self.uid,
+            gid: self.gid,
+            now: 0,
+            op: { kind: "session", control: { kind: "begin", duration } },
+            history: token.history,
+            incarnation: token.incarnation
+        };
+    }
+}
+
+/** Retires the session of TOKEN, which its process left with no end (a mount that starts again after a crash): its
+ * delegations, locks and opens go now, not at the end of its lease. An administrator drops the outcomes it did not
+ * accept: no process takes them. A session that is gone already is no error. */
+export function Client.retireSession(self: Client, token: FS.SessionToken): bool throws string {
+    let current: FS.Session | undefined = undefined;
+    try {
+        const session = self.sessionStatus(token);
+        current = session;
+    } catch (error) {
+        if (error === `${FS.ESTALE}`) { return true; }
+        throw error;
+    }
+    const session = current!;
+    if (session.phase === "retiring") { return self.finishRetirement(token); }
+    if (session.phase !== "active") { return true; }
+    const command: FS.Command = {
+        sequence: 0,
+        session: token.session,
+        epoch: (self.status()).epoch,
+        uid: self.uid,
+        gid: self.gid,
+        now: 0,
+        op: { kind: "session", control: { kind: "retire", expected: session.generation, abandon: self.uid === 0 } },
+        history: token.history,
+        incarnation: token.incarnation
+    };
+    const error = (self.mutate(command)).receipt.outcome.error;
+    if (error === FS.EINPROGRESS) { return self.finishRetirement(token); }
+    if (error !== 0) { throw `${error}`; }
+    return true;
+}
+/** Finish the existing durable prune cursor. Fencing alone does not prove that
+ * the ledger was reclaimed, nor authorize accepting an unknown result. */
+function Client.finishRetirement(self: Client, token: FS.SessionToken): bool throws string {
+    for (const page of range(0, FS.limits().operations / FS.PRUNE_BATCH + 2)) {
+        let current: FS.Session | undefined = undefined;
+        try { const session = self.sessionStatus(token); current = session; } catch (error) {
+            if (error === `${FS.ESTALE}`) { return true; }
+            throw `retirement status unknown; retained authority: ${error}`;
+        }
+        const session = current!;
+        if (session.phase !== "retiring") { throw "retirement lacks committed fence"; }
+        const epoch = (self.status()).epoch;
+        const command: FS.Command = {
+            sequence: 0,
+            session: token.session,
+            epoch,
+            uid: self.uid,
+            gid: self.gid,
+            now: 0,
+            op: { kind: "session", control: { kind: "prune", expected: session.generation } },
+            history: token.history,
+            incarnation: token.incarnation
+        };
+        const mutation = self.mutate(command);
+        if (mutation.receipt.outcome.error !== 0) {
+            throw "retirement pruning refused; receipts retained";
+        }
+        let after: FS.Session;
+        try { after = self.sessionStatus(token); } catch (error) {
+            if (error === `${FS.ESTALE}`) { return true; }
+            throw `retirement completion unknown; receipts retained: ${error}`;
+        } if (after.pruneThrough.length === 0) {
+            throw "session fenced; unaccepted outcomes remain retained";
+        }
+        if (after.pruneThrough === session.pruneThrough && after.pruneAfter <= session.pruneAfter) {
+            throw "retirement cursor failed to advance; receipts retained";
+        }
+    } throw "retirement exceeded canonical ledger bound; receipts retained";
+}
+/** Answers a stop: the session is retired, after its retirement has finished when it was still PENDING. */
+function retired(reply: Task.Reply<bool, string>, client: Client, token: FS.SessionToken, pending: bool): bool {
+    return reply.answer((): bool throws string => { return pending ? client.finishRetirement(token) : true; });
+}
+function sessionController(
+    client: Client,
+    token: FS.SessionToken,
+    mailbox: Task.Channel<ControlEvent>,
+    stopped: Task.Cell<bool>,
+    failed: Task.Cell<string>,
+    initial: FS.Session,
+    epoch: i64,
+    confirmed: Task.Cell<i64>
+): i64 {
+    let tracker = new Tracker(initial.floor, initial.observed);
+    let generation = initial.generation;
+    let currentEpoch = epoch;
+    let wanted: FS.Command | undefined = undefined;
+    let retiring = false;
+    let stopReply: Option<Task.Reply<bool, string>> = undefined;
+    let lastRenewal = confirmed.load();
+    let acknowledged = initial.floor;
+    let interval = initial.duration / 3;
+    if (interval < 1) { interval = 1; }
+    while (true) {
+        const event = Task.receive(mailbox);
+        if (event === undefined) { break; }
+        let drive = false;
+        match (event) {
+            ControlEvent.reserve(reply) => {
+                if (retiring || failed.load() !== "") { reply.fail("session controller is fenced"); } else {
+                    try {
+                        const granted: Reservation = { sequence: reserveTracker(tracker), epoch: currentEpoch };
+                        reply.answer((): Reservation => { return granted; });
+                    } catch (error) { reply.fail(error); }
+                }
+            }
+            ControlEvent.accept(sequence, mutation) => {
+                try {
+                    acceptTracker(tracker, sequence, mutation, token.history);
+                    if (tracker.floor - acknowledged >= ACKNOWLEDGE_EVERY) { drive = true; }
+                } catch (error) {
+                    failed.store(error);
+                }
+                if (mutation.receipt.fenced) {
+                    failed.store("filesystem session fenced");
+                } else if (mutation.receipt.outcome.error === FS.ESTALE && failed.load() === "") {
+                    try { currentEpoch = client.status().epoch; } catch {}
+                }
+            }
+            ControlEvent.stop(reply) => { retiring = true; stopReply = reply; drive = true; }
+            ControlEvent.tick() => {
+                const now = Task.now();
+                if (now < lastRenewal || now - lastRenewal >= interval || wanted !== undefined || retiring) {
+                    drive = true;
+                }
+            }
+        }
+        if (failed.load() !== "") {
+            if (stopReply !== undefined) { stopReply.fail(failed.load()); break; }
+            continue;
+        }
+        if (!drive) { continue; }
+        if (wanted === undefined) {
+            // A failed observation retains the old conservative pin. One bounded
+            // read per renewal round cannot turn 128 waiters into a blocking scan.
+            try { client.refreshPending(token, tracker); } catch {}
+            try { const status = client.status(); currentEpoch = status.epoch; } catch { continue; }
+            const ack = trackerAcknowledgement(tracker, token.history);
+            acknowledged = tracker.floor;
+            wanted = FS.Command(
+                0,
+                token.session,
+                currentEpoch,
+                client.uid,
+                client.gid,
+                0,
+                { kind: "session", control: { kind: "renew", expected: generation, acknowledgement: ack } },
+                token.history,
+                token.incarnation
+            );
+        }
+        const command = wanted!;
+        let applied: Option<Mutation> = undefined;
+        try { applied = client.mutate(command); } catch { continue; }
+        if (applied !== undefined) {
+            const mutation = applied;
+                const outcome = mutation.receipt.outcome;
+                if (retiring && mutation.receipt.fenced && (outcome.error === 0 || outcome.error === FS.EINPROGRESS)) {
+                    retired(stopReply!, client, token, outcome.error !== 0);
+                    break;
+                }
+                if (outcome.error === 0 && !mutation.receipt.fenced) {
+                    generation = outcome.revision;
+                    wanted = undefined;
+                    lastRenewal = Task.now();
+                    confirmed.store(lastRenewal);
+                }
+                else {
+                    try {
+                        const session = client.sessionStatus(token); if (session.phase !== "active") {
+                            failed.store("filesystem session expired");
+                        } else if (session.generation >= generation) {
+                            generation = session.generation;
+                            if (session.floor > tracker.floor || session.observed > tracker.accepted) {
+                                failed.store("session acknowledgement advanced outside its controller");
+                            }
+                            wanted = undefined;
+                        }
+                    } catch { failed.store("filesystem session authority unavailable after control refusal"); }
+                }
+            }
+        if (retiring && wanted === undefined && failed.load() === "") {
+            const retirement: FS.Command = {
+                sequence: 0,
+                session: token.session,
+                epoch: currentEpoch,
+                uid: client.uid,
+                gid: client.gid,
+                now: 0,
+                op: { kind: "session", control: { kind: "retire", expected: generation, abandon: false } },
+                history: token.history,
+                incarnation: token.incarnation
+            };
+            let retirementApplied: Option<Mutation> = undefined;
+            try { retirementApplied = client.mutate(retirement); } catch { wanted = retirement; }
+            if (retirementApplied !== undefined) {
+                const mutation = retirementApplied;
+                if (mutation.receipt.outcome.error === 0 || mutation.receipt.outcome.error === FS.EINPROGRESS) {
+                    retired(stopReply!, client, token, mutation.receipt.outcome.error !== 0);
+                    break;
+                }
+                failed.store("session retirement refused");
+            }
+        }
+    } stopped.store(true); Task.close(mailbox);
+    // Closing rejects new sends but preserves queued values. Resolve every
+    // queued reservation/stop reply so concurrent callers cannot wait forever
+    // after the sole controller has exited.
+    while (true) {
+        const pending = Task.receive(mailbox); if (pending === undefined) { break; } match (pending) {
+            ControlEvent.reserve(reply) => { reply.fail("filesystem session controller stopped"); }
+            ControlEvent.stop(reply) => { reply.fail("filesystem session controller stopped"); }
+            ControlEvent.accept(sequence, mutation) => {} ControlEvent.tick() => {}
+        }
+    } client.dispose(); return 0;
+}
+/** A client of the same principal with its own connections, and the same in-process routes (Protocol.LocalRoute). */
+export function Client.sibling(self: Client): Client throws string {
+    let client = new Client(Memory.load(self.endpoints), self.key, self.tenant, self.uid, self.gid);
+    client.site = self.site;
+    for (const route of self.transport.locals) { client.transport.attachLocal(route); } return client;
+}
+/** Begins a session for NONCE that lasts DURATION milliseconds, and starts its client. */
+export function Client.openSession(self: Client, nonce: string, duration: i64): SessionClient throws string {
+    const offer = self.offerSession();
+    const token = self.beginSession(offer, nonce, duration);
+    return self.startSession(token);
+}
+/** Starts the client of the new session TOKEN. */
+export function Client.startSession(self: Client, token: FS.SessionToken): SessionClient throws string {
+    const details = self.sessionDetails(token); const session = details.session;
+    if (session.phase !== "active" || details.ceiling !== 0 || session.generation !== 1) {
+        throw "controller requires fresh issued authority; existing sessions need explicit client-state recovery";
+    }
+    // The controller has its own connections: a renewal never waits for a lane behind the data requests of the
+    // session (a flush of many writes), which held it past the lease and fenced the session (2026-10-15).
+    const epoch = (self.status()).epoch;
+    const mailbox = Task.channel<ControlEvent>(MAX_PENDING_REQUESTS);
+    const stopped = Task.cell(false);
+    const failed = Task.cell("");
+    const client = self.sibling();
+    const confirmed = Task.cell(Task.now());
+    const worker = Task.spawn((): i64 => {
+        return sessionController(client, token, mailbox, stopped, failed, session, epoch, confirmed);
+    });
+    let interval = session.duration / 3;
+    if (interval < 1) { interval = 1; }
+    if (interval > 1000) { interval = 1000; }
+    const delay = interval;
+    const timer = Task.spawn((): i64 => {
+        while (!stopped.load() && Task.sleep(delay)) {
+            const now = Task.now();
+            const last = confirmed.load();
+            if (now < last || now - last >= session.duration) {
+                failed.store("filesystem session renewal unconfirmed; authority unknown");
+            }
+            Task.trySend(mailbox, ControlEvent.tick());
+        }
+        return 0;
+    });
+    return SessionClient(self, token, mailbox, stopped, failed, worker, timer, Task.crossing<bool>(1));
+}
+/** The command of OP, with the session's next sequence. */
+export function SessionClient.command(self: SessionClient, op: FS.Op): FS.Command throws string {
+    if (self.failed.load() !== "" || self.stopped.load()) {
+        throw "filesystem session controller stopped";
+    }
+    using reply = Task.reply<Reservation, string>();
+    if (!Task.send(self.mailbox, { kind: "reserve", reply })) {
+        throw "filesystem session controller stopped";
+    }
+    const reserved = reply.wait(-1)!;
+    return
+    {
+        sequence: reserved.sequence,
+        session: self.token.session,
+        epoch: reserved.epoch,
+        uid: self.client.uid,
+        gid: self.client.gid,
+        now: 0,
+        op,
+        history: self.token.history,
+        incarnation: self.token.incarnation
+    }
+    ;
+}
+/** Records that the command SEQUENCE committed as MUTATION. */
+export function SessionClient.accept(self: SessionClient, sequence: i64, mutation: Mutation): bool throws string {
+    if (!Task.send(self.mailbox, { kind: "accept", sequence, mutation })) {
+        throw "filesystem session controller stopped before acceptance";
+    }
+    return true;
+}
+/** Runs op as the next command of this session. A stale epoch changes nothing (ESTALE): the controller
+ * learns the new one, and one new command is tried. A fenced session is ESTALE. The mutation also gives the inode
+ * the command made or changed (Mutation.inode). */
+export function SessionClient.mutate(self: SessionClient, op: FS.Op): Mutation throws string {
+    for (const attempt of range(0, 2)) {
+        const command = self.reserveWaiting(op);
+        const mutation = self.settle(command);
+        self.accept(command.sequence, mutation);
+        if (mutation.receipt.fenced) { throw `${FS.ESTALE}`; }
+        if (mutation.receipt.outcome.error !== FS.ESTALE || attempt === 1) { return mutation; }
+    } throw `${FS.ESTALE}`;
+}
+/** Commits OP; its outcome. */
+export function SessionClient.change(self: SessionClient, op: FS.Op): FS.Outcome throws string {
+    return (self.mutate(op)).receipt.outcome;
+}
+/** OPS in order as commands of this session in one batch (Client.mutateBatch): one round trip and one commit. Each has
+ * its mutation or its error. A lost reply sends the same commands again (the volume applies a sequence once); a command
+ * that the volume did not settle goes again alone (settle), so no sequence stays reserved. A stale epoch runs its op again. */
+export function SessionClient.mutateMany(
+    self: SessionClient, ops: Vec<FS.Op>
+): Vec<Settled<Mutation>> throws string {
+    let commands: Vec<FS.Command> = []; for (const op of ops) { commands.push(self.reserveWaiting(op)); }
+    let replies: Vec<Settled<Mutation>> = []; let wait: i64 = 10; let waited: i64 = 0;
+    while (true) {
+        let failure: Option<string> = undefined;
+        try { replies = self.client.mutateBatch(commands); } catch (message) { failure = message; }
+        if (failure === undefined) { break; }
+        if (self.failed.load() !== "" || self.stopped.load() || waited >= SETTLE_MS || !Task.sleep(wait)) {
+            throw failure;
+        }
+        waited += wait;
+        if (wait < 1000) { wait *= 2; }
+    }
+    for (const i of range(0, commands.length)) {
+        if (replies[i].failed !== undefined) {
+            try {
+                replies[i] = {done: self.settle(commands[i]), failed: undefined};
+            } catch (e) { replies[i] = failedWith<Mutation>(e); }
+        }
+        if (replies[i].done !== undefined) {
+            const mutation = replies[i].done!; self.accept(commands[i].sequence, mutation);
+            if (mutation.receipt.fenced) {
+                replies[i] = failedWith<Mutation>(`${FS.ESTALE}`);
+            } else if (mutation.receipt.outcome.error === FS.ESTALE) {
+                try {
+                    replies[i] = {done: self.mutate(ops[i]), failed: undefined};
+                } catch (e) { replies[i] = failedWith<Mutation>(e); }
+            }
+        }
+    }
+    return replies;
+}
+/** Writes DATA at OFFSET as the next command (Client.writeOp). A range that grew past its copies takes no stored write
+ * above FS.STORED_WRITE_BYTES (EINVAL): the client then learns that limit, and the write goes again by upload. */
+export function SessionClient.write(
+    self: SessionClient, handle: i64, offset: i64, data: bytes
+): FS.Outcome throws string {
+    const op = self.client.writeOp(self.token, handle, offset, data); const outcome = self.change(op);
+    if (outcome.error !== FS.EINVAL || op.kind !== "store" || data.length <= FS.STORED_WRITE_BYTES) {
+        return outcome;
+    }
+    self.client.stored.store(FS.STORED_WRITE_BYTES);
+    return self.change(self.client.writeOp(self.token, handle, offset, data));
+}
+/** DATA as PIECES of the file of HANDLE in one stored write (FS.StorePiece): the small writes a flush holds. EINVAL
+ * when the range takes smaller stored writes (FS.storedLimit); later writes then take that limit. */
+export function SessionClient.store(
+    self: SessionClient, handle: i64, pieces: Vec<FS.StorePiece>, data: bytes
+): FS.Outcome throws string {
+    const outcome = self.change({ kind: "store", handle, pieces, data, blob: undefined });
+    if (outcome.error === FS.EINVAL && data.length > FS.STORED_WRITE_BYTES) {
+        self.client.stored.store(FS.STORED_WRITE_BYTES);
+    }
+    return outcome;
+}
+/** A command for OP. While MAX_PENDING_REQUESTS commands of the session wait for their answers, it waits for one. */
+function SessionClient.reserveWaiting(self: SessionClient, op: FS.Op): FS.Command throws string {
+    let wait: i64 = 1; let waited: i64 = 0;
+    while (true) {
+        try { const command = self.command(op); return command; } catch (message) {
+            if (message !== ADMISSION_EXHAUSTED || waited >= SETTLE_MS || !Task.sleep(wait)) {
+                throw message;
+            }
+            waited += wait;
+            if (wait < 64) { wait *= 2; }
+        }
+    }
+}
+/** The answer to COMMAND. A lost reply or a busy authority leaves its outcome unknown, and the controller keeps its
+ * sequence reserved until it is accepted: a command given up holds the session's floor, and after
+ * MAX_PENDING_REQUESTS of them every command was refused. So the same command (the volume applies a sequence once)
+ * goes again until the authority answers, the controller stops, or SETTLE_MS pass. */
+export function SessionClient.settle(self: SessionClient, command: FS.Command): Mutation throws string {
+    let wait: i64 = 10; let waited: i64 = 0;
+    while (true) {
+        try { const mutation = self.client.mutate(command); return mutation; } catch (message) {
+            if (self.failed.load() !== "" || self.stopped.load() || waited >= SETTLE_MS || !Task.sleep(wait)) {
+                throw message;
+            }
+            waited += wait;
+            if (wait < 1000) { wait *= 2; }
+        }
+    }
+}
+/** Stops the session's tasks and ends the session. */
+export function SessionClient.dispose(self: SessionClient): bool throws string {
+    // A full, never-drained channel is the atomic sole-consumer claim. Concurrent
+    // close callers get an explicit refusal and never consume the same tasks.
+    if (!Task.trySend(self.closing, true)) { throw "filesystem session close already owned"; }
+    using reply = Task.reply<bool, string>();
+    let ended = false;
+    let refusal: Option<string> = "filesystem session controller already stopped";
+    if (Task.send(self.mailbox, { kind: "stop", reply })) {
+        try {
+            const result = reply.wait(-1);
+            refusal = undefined;
+            if (result !== undefined) { ended = result; } else {
+                refusal = "filesystem session retirement completion unknown";
+            }
+        } catch (error) { refusal = error; }
+    }
+    let faulted = false;
+    try { Task.join(self.worker); } catch { faulted = true; }
+    try { Task.join(self.timer); } catch { faulted = true; }
+    Task.close(self.closing);
+    if (faulted) {
+        throw "filesystem session cleanup task fault; retirement unconfirmed";
+    }
+    if (refusal !== undefined) { throw refusal; }
+    return ended;
+}
+
+export function Volume.transport(self: Volume): TransportState { return Memory.load(self.transportState); }
+export function Volume.rootProjection(self: Volume): Lifecycle.RootIndex throws string {
+    if (self.fs.pages !== undefined) { return Lifecycle.nativeRootIndex(self.fs.pages!); }
+    return new Lifecycle.RootIndex();
+}
+/** The image a transfer to PEER sends: fixed while the peer lacks it, so a transfer of several rounds
+ * sends one image although the leader compacts meanwhile; the current base once the peer holds it. */
+export function Volume.frozenSnapshot(self: Volume, peer: i64): Raft.Snapshot {
+    let state = self.transport();
+    if (state.snapshotTerm !== self.raft.term) {
+        state.snapshots = new Map<i64, Raft.Snapshot>();
+        state.snapshotTerm = self.raft.term;
+    }
+    let snapshot = self.raft.base;
+    const captured = state.snapshots.get(peer);
+    if (captured !== undefined && captured.index > self.raft.matchedOf(peer)) {
+        snapshot = captured;
+    } else {
+        state.snapshots.set(peer, snapshot);
+    }
+    Memory.store(self.transportState, state);
+    return snapshot;
+}
+/** The resource context of the range's network buffers. */
+export function Volume.networkResources(self: Volume): ResourceContext { return self.transport().network; }
+export function Volume.incomingSerial(self: Volume, serial: i64): void {
+    let state = self.transport();
+    state.incomingSerial = serial;
+    Memory.store(self.transportState, state);
+}
+
+export function Volume.reserveNetwork(self: Volume, bytes: i64): ResourceLease throws IoError {
+    let context = self.transport().network;
+    return context.reserve(bytes, 0);
+}
+export function Volume.releaseNetwork(self: Volume, lease: ResourceLease): bool throws IoError {
+    let context = self.transport().network;
+    return context.release(lease);
+}
+export function Volume.closeIncoming(self: Volume, incoming: Snapshot.Incoming): bool throws string {
+    if (incoming.lease === undefined) { return false; }
+    let context = self.transport().network;
+    return incoming.close(self.raft.disk, context);
+}
+/** The snapshot transfer in flight from PEER, the leader of this term or a later one. WHOLE says the request that
+ * names it was read whole and fits the transfer; a request without both is refused, as the WHAT step. */
+export function Volume.transferFrom(self: Volume, peer: i64, whole: bool, what: string): Snapshot.Incoming throws string {
+    const previous = Memory.load(self.transport().incoming);
+    if (!whole || peer === 0 || previous === undefined || previous.leader !== peer || previous.term < self.raft.term) {
+        throw `snapshot ${what} lacks current transfer authority`;
+    }
+    return previous;
+}
+export function Volume.installedCut(self: Volume, incoming: Snapshot.Incoming): bool {
+    return self.raft.base.data.length > 0
+        && incoming.index === self.raft.base.index
+        && incoming.snapshotTerm === self.raft.base.term
+        && Crypto.equal(incoming.digest, Crypto.sha256(self.raft.base.data));
+}
+export function Volume.finishIncoming(
+    self: mut Volume, incoming: Snapshot.Incoming, serial: i64, body: bytes
+): bytes throws string {
+    const filesystem = filesystemImage(body);
+    if (FS.nativeImage(filesystem)) {
+        if (incoming.parts.length !== 3) { throw "native snapshot omits its two page files"; }
+        const maxPageBytes = FS.nativePageBytes(filesystem);
+        const saved = Snapshot.binding(self.raft.disk, incoming.digest);
+        if (saved !== undefined) {
+            if (
+                saved.dataEnd !== incoming.parts[1].size
+                    || saved.indexEnd !== incoming.parts[2].size
+                    || saved.maxPageBytes !== maxPageBytes
+            ) {
+                throw "resumed snapshot differs from its immutable physical closure";
+            }
+        } else {
+            Snapshot.bind(
+                self.raft.disk,
+                incoming.digest,
+                {
+                    object: incoming.identity,
+                    dataPath: incoming.parts[1].path,
+                    indexPath: incoming.parts[2].path,
+                    dataEnd: incoming.parts[1].size,
+                    indexEnd: incoming.parts[2].size,
+                    maxPageBytes
+                }
+            );
+        }
+    } else if (incoming.parts.length !== 1) {
+        throw "managed snapshot contains unexpected page files";
+    }
+    return self.installSnapshot(
+        {
+            term: incoming.term,
+            leader: incoming.leader,
+            serial,
+            snapshot: { index: incoming.index, term: incoming.snapshotTerm, voters: incoming.voters, data: body }
+        }
+    );
+}
+export function Volume.beginIncoming(self: Volume, head: bytes, peer: i64): Snapshot.Incoming throws string {
+    let context = self.transport().network;
+    return Snapshot.begin(self.raft.disk, context, head, peer, self.raft.term, self.raft.limits.snapshotBytes);
+}
+export function Volume.incomingChunk(
+    self: Volume, incoming: mut Snapshot.Incoming, identity: bytes, offset: i64, data: bytes
+): i64 throws string {
+    let context = self.transport().network;
+    return incoming.chunk(self.raft.disk, context, identity, offset, data);
+}
+
+export function Volume.reserveIncomingMemory(self: Volume, bytes: i64): ResourceLease throws string {
+    let context = self.transport().network;
+    return reserveSnapshotMemory(context, bytes);
+}
+/** The bytes of BLOB. */
+export function Volume.fetch(self: Volume, blob: Store.Identity): bytes throws string {
+    return self.fetchRange(blob, 0, blob.length);
+}
+/** The access byte, then each piece: 0 and the length of a hole, 1 and the bytes, or 2, a blob, its start and count. */
+export function Volume.planRead(self: Volume, pieces: Vec<Store.RangePiece>, stale: u64): bytes {
+    let out = b"";
+    out.push(stale);
+    Codec.writeInt(out, pieces.length);
+    const owner = self.transport().bytes;
+    let cache = Memory.load(owner);
+    for (const piece of pieces) {
+        const length = piece.end - piece.offset;
+        if (piece.blob === undefined) { out.push(0u); Codec.writeInt(out, length); continue; }
+        const blob = piece.blob!;
+        const data = cache.resident(blob, piece.start, length);
+        if (data !== undefined) { out.push(1u); Codec.writeBlob(out, data); } else {
+            out.push(2u);
+            Store.writeIdentity(out, blob);
+            Codec.writeInt(out, piece.start);
+            Codec.writeInt(out, length);
+        }
+    }
+    return out;
+}
+/** The node's store of local blobs, which its connections read (readPlanned). */
+export function Volume.localStore(self: Volume): Store.Local { return self.transport().local; }
+/** A blob in memory answers at once. A local blob answers from its pages, checked by their sums (Store.Local.readRange):
+ * a 4 KiB read reads one 4 KiB page, not the whole chunk. Else the cache gives the blob, which a miss reads whole and checks by
+ * its identity. */
+export function Volume.fetchRange(self: Volume, blob: Store.Identity, start: i64, count: i64): bytes throws string {
+    if (blob.tenant !== self.fs.policy.tenant) { throw "cross-tenant immutable range read"; }
+    const owner = self.transport().bytes;
+    const resident = Memory.update(owner, (cache: mut Store.ImmutableCache): Option<bytes> => cache.resident(blob, start, count));
+    if (resident !== undefined) { return resident!; }
+    const data3 = self.keptBytes(blob);
+    if (data3 !== undefined) {
+        if (start >= 0 && count >= 0 && start + count <= data3.length) {
+            return slice(data3, start, start + count);
+        }
+    }
+    const data4 = self.transport().local.readRange(blob, start, count);
+    if (data4 !== undefined) { return data4; }
+    // The cache is the node's: other tasks read it while this one pulls, so the pull waits outside it.
+    const hit = Memory.update(owner, (cache: mut Store.ImmutableCache): CacheRead => {
+        try { return { data: cache.cached(blob, start, count), error: "" }; } catch (e) { return { data: undefined, error: e }; }
+    });
+    if (hit.error !== "") { throw hit.error; }
+    if (hit.data !== undefined) { return hit.data!; }
+    const pulled = self.fetchUncached(blob);
+    const kept = Memory.update(owner, (cache: mut Store.ImmutableCache): CacheRead => {
+        try { return { data: cache.admit(blob, pulled, start, count), error: "" }; } catch (e) { return { data: undefined, error: e }; }
+    });
+    if (kept.error !== "") { throw kept.error; }
+    return kept.data!;
+}
+/** What a read of the shared cache gave: its bytes, or why it failed. */
+type CacheRead = { data: Option<bytes>; error: string; };
+
+/** One admitted endpoint/attempt for paced background work. Ordinary callers
+ * retain their explicit authority discovery path. */
+export function Client.scrubOnce(self: Client, after: string, count: i64): Maintenance throws string {
+    const endpoints = Memory.load(self.endpoints);
+    if (endpoints.length !== 1) { throw "paced scrub requires one endpoint"; }
+    let body = b"";
+    Codec.writeText(body, after);
+    Codec.writeInt(body, count);
+    const response = self.transport.call(
+        endpoints[0], { peer: 0, tenant: self.tenant, uid: self.uid, gid: self.gid, method: SCRUB, data: body }
+    );
+    if (!response.ok) { throw response.error; }
+    return decodeMaintenance(response.data);
+}
+
+/** The keys of at most MOST `.md` objects in BUCKET that are not deleted and not refs. */
+export function Pages.keys(self: Pages, bucket: string, most: i64): Vec<string> throws string {
+    let out: Vec<string> = [];
+    for (const row of self.client.rows(new Object.Query("list", bucket), most)) {
+        if (!row.group && !row.deleted && row.key.endsWith(".md") && !row.key.includes("/.refs/")) {
+            out.push(row.key);
+        }
+    }
+    return out;
+}
+/** The bytes of version VERSION of KEY (0: the latest), as Client.get. */
+export function Pages.get(self: Pages, bucket: string, key: string, version: i64): bytes throws string {
+    return self.client.get(bucket, key, version);
+}
+/** DATA as the new latest version of KEY, as Client.put. Gives that version. */
+export function Pages.put(
+    self: Pages, bucket: string, key: string, data: bytes, contentType: string
+): i64 throws string {
+    return self.client.put(bucket, key, data, contentType);
+}
+/** The version of KEY that ref NAME names, or 0 when the ref does not exist. */
+export function Pages.ref(self: Pages, bucket: string, key: string, name: string): i64 throws string {
+    return self.client.ref(bucket, key, name);
+}
+/** Moves ref NAME of KEY from version FROM to version TO, as Client.moveRef.
+ * True when it moved, false on a conflict. */
+export function Pages.moveRef(
+    self: Pages, bucket: string, key: string, name: string, from: i64, to: i64
+): bool throws string {
+    const move = self.client.moveRef(bucket, key, name, from, to);
+    switch (move.kind) {
+        case "moved": { return true; }
+        case "conflict": { return false; }
+    }
+}

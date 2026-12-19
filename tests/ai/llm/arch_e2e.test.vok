@@ -1,0 +1,463 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// End-to-end conversion, load, multi-token prefill, autoregressive decode, and independent f64 reference
+// accuracy tests for DeepSeek-V3 MLA + MoE, General hc=1 MoE (Mixtral, Qwen3-MoE, Gemma 4 MoE), and
+// Gemma 4 Double-Wide MLP, verifying per-layer LayerPlan dispatch on both host CPU and GPU when available.
+import {expect, test} from "vok/test";
+import * as Math from "vok/math";
+import {fabs} from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {packF32s} from "vok/text";
+import * as TensorCore from "@vok/ai/tensor/core";
+import * as TensorRandom from "@vok/ai/tensor/random";
+import * as LlmConvert from "@vok/ai/llm/convert";
+import * as LlmModel from "@vok/ai/llm/model";
+import * as LlmPlan from "@vok/ai/llm/plan";
+import * as Q from "@vok/ai/quant";
+import {frequencies} from "@vok/ai/netops/positions";
+import {add, bpeJson, bpeSize} from "./repos.vok";
+
+/** Writes a deterministic synthetic safetensors checkpoint + config + tokenizer into `dir`. */
+function writeSynthetic(
+    dir: string, configJson: string, names: Vec<string>, shapes: Vec<Vec<i64>>, seed: u64
+): Map<string, Vec<f64>> {
+    sys.makeDirectories(dir);
+    sys.directory(dir).writeFile("config.json", utf8(configJson));
+    sys.directory(dir).writeFile("tokenizer.json", utf8(bpeJson(true, false)));
+    let entries: Vec<Safetensors.Entry> = [];
+    let raw: bytes = b"";
+    let key = TensorRandom.key(seed);
+    let weights = new Map<string, Vec<f64>>();
+    let offset: i64 = 0;
+    for (const i of range(0, names.length)) {
+        let count: i64 = 1;
+        for (const d of shapes[i]) { count *= d; }
+        const split = key.split(2); key = split[0];
+        const norm = names[i].includes("norm") || names[i].endsWith("layer_scalar");
+        const vals = TensorRandom.normal(split[1], [count]).values();
+        let f32s: Vec<f32> = new Array(count).fill(0.0);
+        let f64s: Vec<f64> = new Array(count).fill(0.0);
+        for (const j of range(0, count)) {
+            const v = norm ? 1.0 + 0.05 * f64(vals[j]) : 0.05 * f64(vals[j]);
+            f32s[j] = v; f64s[j] = f64(f32s[j]);
+        }
+        weights.set(names[i], f64s);
+        entries.push({ name: names[i], dtype: "F32", shape: shapes[i], offset: offset, size: 4 * count });
+        packF32s(raw, f32s);
+        offset += 4 * count;
+    }
+    const header = Safetensors.header(entries, "");
+    sys.directory(dir).writeFile("model.safetensors", header + raw);
+    return weights;
+}
+
+/** Matrix-vector product y[o] = sum_k W[o, k] * x[k]. */
+function matvec(w: Vec<f64>, rows: i64, cols: i64, x: Vec<f64>): Vec<f64> {
+    let y: Vec<f64> = new Array(rows).fill(0.0);
+    for (const r of range(0, rows)) {
+        let s = 0.0;
+        for (const c of range(0, cols)) { s += w[r * cols + c] * x[c]; }
+        y[r] = s;
+    }
+    return y;
+}
+
+/** RMSNorm over vector x of width `n`. */
+function rms(x: Vec<f64>, w: Vec<f64>, eps: f64 = 1.0e-6): Vec<f64> {
+    let ss = 0.0;
+    for (const v of x) { ss += v * v; }
+    const sc = 1.0 / sqrt(ss / f64(x.length) + eps);
+    let out: Vec<f64> = new Array(x.length).fill(0.0);
+    for (const i of range(0, x.length)) { out[i] = x[i] * sc * (w.length > 0 ? w[i] : 1.0); }
+    return out;
+}
+
+/** Half-split RoPE on vector `v` of length `d` at position `pos` with inverse frequencies `freqs`. */
+function rope(v: Vec<f64>, pos: i64, freqs: Vec<f64>): Vec<f64> {
+    const half = freqs.length;
+    let out = v.slice(0, v.length);
+    for (const j of range(0, half)) {
+        const ang = f64(pos) * freqs[j];
+        const c = Math.cos(ang); const s = Math.sin(ang);
+        const a0 = v[j]; const a1 = v[j + half];
+        out[j] = a0 * c - a1 * s;
+        out[j + half] = a1 * c + a0 * s;
+    }
+    return out;
+}
+
+/** Independent f64 reference forward pass for DeepSeek-V3 MLA + Routed & Shared MoE. */
+function refDeepSeekMla(
+    w: Map<string, Vec<f64>>, tokens: Vec<i64>,
+    dim: i64, heads: i64, qRank: i64, kvRank: i64, nope: i64, ropeDim: i64, vd: i64,
+    ffn: i64, experts: i64, topK: i64, layers: i64, vocab: i64
+): Vec<f64> {
+    const hd = nope + ropeDim;
+    const freqs = frequencies(10000.0, ropeDim);
+    const scale = 1.0 / sqrt(f64(hd));
+    const emb = w.get("model.embed_tokens.weight")!;
+    let xs: Vec<Vec<f64>> = [];
+    for (const t of tokens) { xs.push(emb.slice(t * dim, (t + 1) * dim)); }
+    for (const l of range(0, layers)) {
+        const p = `model.layers.${l}.`;
+        const s = `${p}self_attn.`;
+        const qaW = w.get(`${s}q_a_proj.weight`)!;
+        const qanW = w.get(`${s}q_a_layernorm.weight`)!;
+        const qbW = w.get(`${s}q_b_proj.weight`)!;
+        const kvaW = w.get(`${s}kv_a_proj_with_mqa.weight`)!;
+        const kvanW = w.get(`${s}kv_a_layernorm.weight`)!;
+        const kvbW = w.get(`${s}kv_b_proj.weight`)!;
+        const oW = w.get(`${s}o_proj.weight`)!;
+        const n1 = w.get(`${p}input_layernorm.weight`)!;
+        const n2 = w.get(`${p}post_attention_layernorm.weight`)!;
+        let qs: Vec<Vec<f64>> = [];
+        let cKvs: Vec<Vec<f64>> = [];
+        let kRs: Vec<Vec<f64>> = [];
+        for (const t of range(0, tokens.length)) {
+            const y = rms(xs[t], n1);
+            const qRaw = matvec(qbW, heads * hd, qRank, rms(matvec(qaW, qRank, dim, y), qanW));
+            let qRow: Vec<f64> = new Array(heads * hd).fill(0.0);
+            for (const h of range(0, heads)) {
+                for (const i of range(0, nope)) { qRow[h * hd + i] = qRaw[h * hd + i]; }
+                const qr = rope(qRaw.slice(h * hd + nope, h * hd + hd), t, freqs);
+                for (const i of range(0, ropeDim)) { qRow[h * hd + nope + i] = qr[i]; }
+            }
+            qs.push(qRow);
+            const kva = matvec(kvaW, kvRank + ropeDim, dim, y);
+            cKvs.push(rms(kva.slice(0, kvRank), kvanW));
+            kRs.push(rope(kva.slice(kvRank, kvRank + ropeDim), t, freqs));
+        }
+        let kvExps: Vec<Vec<f64>> = [];
+        for (const t of range(0, tokens.length)) {
+            kvExps.push(matvec(kvbW, heads * (nope + vd), kvRank, cKvs[t]));
+        }
+        for (const r of range(0, tokens.length)) {
+            let attnOut: Vec<f64> = new Array(heads * vd).fill(0.0);
+            for (const h of range(0, heads)) {
+                let scores: Vec<f64> = new Array(r + 1).fill(0.0);
+                let top = -1.0e300;
+                for (const t of range(0, r + 1)) {
+                    let dot = 0.0;
+                    const kb = h * (nope + vd);
+                    for (const i of range(0, nope)) { dot += qs[r][h * hd + i] * kvExps[t][kb + i]; }
+                    for (const i of range(0, ropeDim)) { dot += qs[r][h * hd + nope + i] * kRs[t][i]; }
+                    scores[t] = dot * scale;
+                    top = Math.max(top, scores[t]);
+                }
+                let sum = 0.0;
+                for (const t of range(0, r + 1)) { scores[t] = Math.exp(scores[t] - top); sum += scores[t]; }
+                for (const t of range(0, r + 1)) {
+                    const wt = scores[t] / sum;
+                    const vb = h * (nope + vd) + nope;
+                    for (const i of range(0, vd)) { attnOut[h * vd + i] += wt * kvExps[t][vb + i]; }
+                }
+            }
+            const o = matvec(oW, dim, heads * vd, attnOut);
+            for (const i of range(0, dim)) { xs[r][i] += o[i]; }
+            // MoE FFN (topK softmax + ungated shared expert).
+            const fy = rms(xs[r], n2);
+            const rLogits = matvec(w.get(`${p}mlp.gate.weight`)!, experts, dim, fy);
+            let order: Vec<i64> = [];
+            for (const e of range(0, experts)) { order.push(e); }
+            order.sort((a, b) => rLogits[a] > rLogits[b]);
+            const chosen = order.slice(0, topK);
+            let rSum = 0.0; const rTop = rLogits[chosen[0]];
+            for (const e of chosen) { rSum += Math.exp(rLogits[e] - rTop); }
+            let fOut: Vec<f64> = new Array(dim).fill(0.0);
+            for (const e of chosen) {
+                const wt = Math.exp(rLogits[e] - rTop) / rSum;
+                const g = matvec(w.get(`${p}mlp.experts.${e}.gate_proj.weight`)!, ffn, dim, fy);
+                const u = matvec(w.get(`${p}mlp.experts.${e}.up_proj.weight`)!, ffn, dim, fy);
+                let act: Vec<f64> = new Array(ffn).fill(0.0);
+                for (const i of range(0, ffn)) { act[i] = Math.silu(g[i]) * u[i]; }
+                const d = matvec(w.get(`${p}mlp.experts.${e}.down_proj.weight`)!, dim, ffn, act);
+                for (const i of range(0, dim)) { fOut[i] += wt * d[i]; }
+            }
+            // Shared expert (weight 1.0).
+            const sg = matvec(w.get(`${p}mlp.shared_experts.gate_proj.weight`)!, ffn, dim, fy);
+            const su = matvec(w.get(`${p}mlp.shared_experts.up_proj.weight`)!, ffn, dim, fy);
+            let sAct: Vec<f64> = new Array(ffn).fill(0.0);
+            for (const i of range(0, ffn)) { sAct[i] = Math.silu(sg[i]) * su[i]; }
+            const sd = matvec(w.get(`${p}mlp.shared_experts.down_proj.weight`)!, dim, ffn, sAct);
+            for (const i of range(0, dim)) { xs[r][i] += fOut[i] + sd[i]; }
+        }
+    }
+    const last = rms(xs[tokens.length - 1], w.get("model.norm.weight")!);
+    return matvec(w.get("lm_head.weight")!, vocab, dim, last);
+}
+
+/** Independent f64 reference forward pass for General hc=1 MoE (Mixtral / Qwen3-MoE / Gemma 4 MoE). */
+function refGeneralMoe(
+    w: Map<string, Vec<f64>>, tokens: Vec<i64>, family: string,
+    dim: i64, heads: i64, kv: i64, hd: i64, ffn: i64, experts: i64, topK: i64, layers: i64, vocab: i64
+): Vec<f64> {
+    const freqs = frequencies(10000.0, hd);
+    const scale = family === "gemma4" ? 1.0 : 1.0 / sqrt(f64(hd));
+    const embedScale = family === "gemma4" ? Math.roundBf16(sqrt(f64(dim))) : 1.0;
+    const emb = w.get("model.embed_tokens.weight")!;
+    let xs: Vec<Vec<f64>> = [];
+    for (const t of tokens) {
+        let row = emb.slice(t * dim, (t + 1) * dim);
+        for (const i of range(0, dim)) { row[i] *= embedScale; }
+        xs.push(row);
+    }
+    const moePfx = family === "mixtral" ? "block_sparse_moe." : "mlp.";
+    for (const l of range(0, layers)) {
+        const p = `model.layers.${l}.`;
+        const s = `${p}self_attn.`;
+        const qW = w.get(`${s}q_proj.weight`)!;
+        const kW = w.get(`${s}k_proj.weight`)!;
+        const vW = w.get(`${s}v_proj.weight`)!;
+        const oW = w.get(`${s}o_proj.weight`)!;
+        const n1 = w.get(`${p}input_layernorm.weight`)!;
+        const n2 = w.get(`${p}${family === "gemma4" ? "pre_feedforward_layernorm" : "post_attention_layernorm"}.weight`)!;
+        const qkNorm = family === "qwen3_moe" || family === "gemma4";
+        let qs: Vec<Vec<f64>> = []; let ks: Vec<Vec<f64>> = []; let vs: Vec<Vec<f64>> = [];
+        for (const t of range(0, tokens.length)) {
+            const y = rms(xs[t], n1);
+            let q = matvec(qW, heads * hd, dim, y);
+            let k = matvec(kW, kv * hd, dim, y);
+            let v = matvec(vW, kv * hd, dim, y);
+            for (const h of range(0, heads)) {
+                let seg = q.slice(h * hd, (h + 1) * hd);
+                if (qkNorm) { seg = rms(seg, w.get(`${s}q_norm.weight`)!); }
+                seg = rope(seg, t, freqs);
+                for (const i of range(0, hd)) { q[h * hd + i] = seg[i]; }
+            }
+            for (const h of range(0, kv)) {
+                let seg = k.slice(h * hd, (h + 1) * hd);
+                if (qkNorm) { seg = rms(seg, w.get(`${s}k_norm.weight`)!); }
+                seg = rope(seg, t, freqs);
+                for (const i of range(0, hd)) { k[h * hd + i] = seg[i]; }
+                if (family === "gemma4") {
+                    const vn = rms(v.slice(h * hd, (h + 1) * hd), []);
+                    for (const i of range(0, hd)) { v[h * hd + i] = vn[i]; }
+                }
+            }
+            qs.push(q); ks.push(k); vs.push(v);
+        }
+        const group = heads / kv;
+        for (const r of range(0, tokens.length)) {
+            let attnOut: Vec<f64> = new Array(heads * hd).fill(0.0);
+            for (const h of range(0, heads)) {
+                const kh = h / group;
+                let scores: Vec<f64> = new Array(r + 1).fill(0.0); let top = -1.0e300;
+                for (const t of range(0, r + 1)) {
+                    let dot = 0.0;
+                    for (const i of range(0, hd)) { dot += qs[r][h * hd + i] * ks[t][kh * hd + i]; }
+                    scores[t] = dot * scale; top = Math.max(top, scores[t]);
+                }
+                let sum = 0.0;
+                for (const t of range(0, r + 1)) { scores[t] = Math.exp(scores[t] - top); sum += scores[t]; }
+                for (const t of range(0, r + 1)) {
+                    const wt = scores[t] / sum;
+                    for (const i of range(0, hd)) { attnOut[h * hd + i] += wt * vs[t][kh * hd + i]; }
+                }
+            }
+            let o = matvec(oW, dim, heads * hd, attnOut);
+            if (family === "gemma4") { o = rms(o, w.get(`${p}post_attention_layernorm.weight`)!); }
+            for (const i of range(0, dim)) { xs[r][i] += o[i]; }
+            const fy = rms(xs[r], n2);
+            const rLogits = matvec(w.get(`${p}${moePfx}gate.weight`)!, experts, dim, fy);
+            let order: Vec<i64> = [];
+            for (const e of range(0, experts)) { order.push(e); }
+            order.sort((a, b) => rLogits[a] > rLogits[b]);
+            const chosen = order.slice(0, topK);
+            let rSum = 0.0; const rTop = rLogits[chosen[0]];
+            for (const e of chosen) { rSum += Math.exp(rLogits[e] - rTop); }
+            let fOut: Vec<f64> = new Array(dim).fill(0.0);
+            for (const e of chosen) {
+                const wt = Math.exp(rLogits[e] - rTop) / rSum;
+                const gName = family === "mixtral" ? `${p}${moePfx}experts.${e}.w1.weight` : `${p}${moePfx}experts.${e}.gate_proj.weight`;
+                const uName = family === "mixtral" ? `${p}${moePfx}experts.${e}.w3.weight` : `${p}${moePfx}experts.${e}.up_proj.weight`;
+                const dName = family === "mixtral" ? `${p}${moePfx}experts.${e}.w2.weight` : `${p}${moePfx}experts.${e}.down_proj.weight`;
+                const g = matvec(w.get(gName)!, ffn, dim, fy);
+                const u = matvec(w.get(uName)!, ffn, dim, fy);
+                let act: Vec<f64> = new Array(ffn).fill(0.0);
+                for (const i of range(0, ffn)) {
+                    act[i] = (family === "gemma4" ? Math.gelu(g[i]) : Math.silu(g[i])) * u[i];
+                }
+                const d = matvec(w.get(dName)!, dim, ffn, act);
+                for (const i of range(0, dim)) { fOut[i] += wt * d[i]; }
+            }
+            if (family === "gemma4") { fOut = rms(fOut, w.get(`${p}post_feedforward_layernorm.weight`)!); }
+            for (const i of range(0, dim)) { xs[r][i] += fOut[i]; }
+            if (family === "gemma4") {
+                const ls = w.get(`${p}layer_scalar`)![0];
+                for (const i of range(0, dim)) { xs[r][i] *= ls; }
+            }
+        }
+    }
+    const last = rms(xs[tokens.length - 1], w.get("model.norm.weight")!);
+    const headW = family === "gemma4" ? emb : w.get("lm_head.weight")!;
+    return matvec(headW, vocab, dim, last);
+}
+
+test("DeepSeek-V3 MLA + MoE end-to-end conversion, prefill+decode, LayerPlan, and f64 accuracy", () => {
+    const dim: i64 = 128; const heads: i64 = 2; const qRank: i64 = 128; const kvRank: i64 = 128;
+    const nope: i64 = 64; const ropeDim: i64 = 64; const vd: i64 = 64; const ffn: i64 = 128;
+    const experts: i64 = 4; const topK: i64 = 2; const layers: i64 = 2; const vocab = bpeSize();
+    const hd = nope + ropeDim;
+    const cfg = `{"model_type":"deepseek_v3","hidden_size":${dim},"intermediate_size":${ffn},"moe_intermediate_size":${ffn},"num_hidden_layers":${layers},"num_attention_heads":${heads},"num_key_value_heads":${heads},"kv_lora_rank":${kvRank},"q_lora_rank":${qRank},"qk_nope_head_dim":${nope},"qk_rope_head_dim":${ropeDim},"v_head_dim":${vd},"n_routed_experts":${experts},"num_experts_per_tok":${topK},"n_shared_experts":1,"vocab_size":${vocab},"max_position_embeddings":64,"rms_norm_eps":1e-6,"rope_theta":10000.0}`;
+    let names: Vec<string> = []; let shapes: Vec<Vec<i64>> = [];
+    add(names, shapes, "model.embed_tokens.weight", [vocab, dim]);
+    for (const l of range(0, layers)) {
+        const p = `model.layers.${l}.`; const s = `${p}self_attn.`;
+        add(names, shapes, `${p}input_layernorm.weight`, [dim]);
+        add(names, shapes, `${p}post_attention_layernorm.weight`, [dim]);
+        add(names, shapes, `${s}q_a_proj.weight`, [qRank, dim]);
+        add(names, shapes, `${s}q_a_layernorm.weight`, [qRank]);
+        add(names, shapes, `${s}q_b_proj.weight`, [heads * hd, qRank]);
+        add(names, shapes, `${s}kv_a_proj_with_mqa.weight`, [kvRank + ropeDim, dim]);
+        add(names, shapes, `${s}kv_a_layernorm.weight`, [kvRank]);
+        add(names, shapes, `${s}kv_b_proj.weight`, [heads * (nope + vd), kvRank]);
+        add(names, shapes, `${s}o_proj.weight`, [dim, heads * vd]);
+        add(names, shapes, `${p}mlp.gate.weight`, [experts, dim]);
+        for (const e of range(0, experts)) {
+            add(names, shapes, `${p}mlp.experts.${e}.gate_proj.weight`, [ffn, dim]);
+            add(names, shapes, `${p}mlp.experts.${e}.up_proj.weight`, [ffn, dim]);
+            add(names, shapes, `${p}mlp.experts.${e}.down_proj.weight`, [dim, ffn]);
+        }
+        add(names, shapes, `${p}mlp.shared_experts.gate_proj.weight`, [ffn, dim]);
+        add(names, shapes, `${p}mlp.shared_experts.up_proj.weight`, [ffn, dim]);
+        add(names, shapes, `${p}mlp.shared_experts.down_proj.weight`, [dim, ffn]);
+    }
+    add(names, shapes, "model.norm.weight", [dim]);
+    add(names, shapes, "lm_head.weight", [vocab, dim]);
+    const dir = sys.makeTempDir("mla-e2e");
+    try {
+        const w = writeSynthetic(`${dir}/src`, cfg, names, shapes, 101u);
+        LlmConvert.convert(`${dir}/src`, `${dir}/out`, { layers: Q.BF16, head: Q.BF16 });
+        const m = LlmModel.load(`${dir}/out`, false);
+        let e = m.engine({ slots: 1, context: 32, drafts: 0 });
+        expect(e.plan.layers.length).toBe(layers);
+        expect(e.plan.layers[0].attn).toEqual("mla");
+        expect(e.plan.layers[0].ffn).toEqual("moe");
+        expect(e.plan.layers[0].sharedExperts).toBe(1);
+        const prompt: Vec<i64> = [5, 17, 42, 9];
+        // Prefill 3 tokens, then decode 4th token to prove cached latent KV works across steps!
+        e.step(prompt.slice(0, 3), [0, 0, 0], []);
+        const got = e.step([prompt[3]], [0], [0]);
+        const ref = refDeepSeekMla(w, prompt, dim, heads, qRank, kvRank, nope, ropeDim, vd, ffn, experts, topK, layers, vocab);
+        const refF32: Vec<f32> = ref.map<f32>((v): f32 => v);
+        const rep = LlmPlan.qualityReport(refF32, got);
+        expect(rep.top1Match).toBe(true);
+        expect(rep.maxLogitDiff < 0.05).toBe(true);
+        expect(rep.klNats < 1.0e-3).toBe(true);
+    } finally { sys.removeTree(dir); }
+});
+
+test("General hc=1 MoE (Mixtral, Qwen3-MoE, Gemma 4 MoE) end-to-end inference and f64 accuracy", () => {
+    const dim: i64 = 128; const heads: i64 = 2; const kv: i64 = 1; const hd: i64 = 128;
+    const ffn: i64 = 128; const experts: i64 = 4; const topK: i64 = 2; const layers: i64 = 2; const vocab = bpeSize();
+    const families = ["mixtral", "qwen3_moe", "gemma4"];
+    for (const fam of families) {
+        const cfg = fam === "mixtral"
+            ? `{"model_type":"mixtral","hidden_size":${dim},"intermediate_size":${ffn},"num_hidden_layers":${layers},"num_attention_heads":${heads},"num_key_value_heads":${kv},"head_dim":${hd},"num_local_experts":${experts},"num_experts_per_tok":${topK},"vocab_size":${vocab},"max_position_embeddings":64,"rms_norm_eps":1e-6,"rope_theta":10000.0}`
+            : fam === "qwen3_moe"
+            ? `{"model_type":"qwen3_moe","hidden_size":${dim},"intermediate_size":${ffn},"moe_intermediate_size":${ffn},"num_hidden_layers":${layers},"num_attention_heads":${heads},"num_key_value_heads":${kv},"head_dim":${hd},"num_experts":${experts},"num_experts_per_tok":${topK},"norm_topk_prob":true,"vocab_size":${vocab},"max_position_embeddings":64,"rms_norm_eps":1e-6,"rope_theta":10000.0}`
+            : `{"model_type":"gemma4_text","hidden_size":${dim},"intermediate_size":${ffn},"moe_intermediate_size":${ffn},"num_hidden_layers":${layers},"num_attention_heads":${heads},"num_key_value_heads":${kv},"head_dim":${hd},"enable_moe_block":true,"num_experts":${experts},"top_k_experts":${topK},"hidden_activation":"gelu_pytorch_tanh","layer_types":["full_attention","full_attention"],"vocab_size":${vocab},"max_position_embeddings":64,"rms_norm_eps":1e-6,"rope_theta":10000.0}`;
+        let names: Vec<string> = []; let shapes: Vec<Vec<i64>> = [];
+        add(names, shapes, "model.embed_tokens.weight", [vocab, dim]);
+        const moePfx = fam === "mixtral" ? "block_sparse_moe." : "mlp.";
+        for (const l of range(0, layers)) {
+            const p = `model.layers.${l}.`; const s = `${p}self_attn.`;
+            add(names, shapes, `${p}input_layernorm.weight`, [dim]);
+            add(names, shapes, `${p}post_attention_layernorm.weight`, [dim]);
+            if (fam === "gemma4") {
+                add(names, shapes, `${p}pre_feedforward_layernorm.weight`, [dim]);
+                add(names, shapes, `${p}post_feedforward_layernorm.weight`, [dim]);
+                add(names, shapes, `${p}layer_scalar`, [1]);
+            }
+            add(names, shapes, `${s}q_proj.weight`, [heads * hd, dim]);
+            add(names, shapes, `${s}k_proj.weight`, [kv * hd, dim]);
+            add(names, shapes, `${s}v_proj.weight`, [kv * hd, dim]);
+            add(names, shapes, `${s}o_proj.weight`, [dim, heads * hd]);
+            if (fam === "qwen3_moe" || fam === "gemma4") {
+                add(names, shapes, `${s}q_norm.weight`, [hd]);
+                add(names, shapes, `${s}k_norm.weight`, [hd]);
+            }
+            add(names, shapes, `${p}${moePfx}gate.weight`, [experts, dim]);
+            for (const e of range(0, experts)) {
+                if (fam === "mixtral") {
+                    add(names, shapes, `${p}${moePfx}experts.${e}.w1.weight`, [ffn, dim]);
+                    add(names, shapes, `${p}${moePfx}experts.${e}.w3.weight`, [ffn, dim]);
+                    add(names, shapes, `${p}${moePfx}experts.${e}.w2.weight`, [dim, ffn]);
+                } else {
+                    add(names, shapes, `${p}${moePfx}experts.${e}.gate_proj.weight`, [ffn, dim]);
+                    add(names, shapes, `${p}${moePfx}experts.${e}.up_proj.weight`, [ffn, dim]);
+                    add(names, shapes, `${p}${moePfx}experts.${e}.down_proj.weight`, [dim, ffn]);
+                }
+            }
+        }
+        add(names, shapes, "model.norm.weight", [dim]);
+        if (fam !== "gemma4") { add(names, shapes, "lm_head.weight", [vocab, dim]); }
+        const dir = sys.makeTempDir(`moe-${fam}`);
+        try {
+            const w = writeSynthetic(`${dir}/src`, cfg, names, shapes, 202u);
+            LlmConvert.convert(`${dir}/src`, `${dir}/out`, { layers: Q.BF16, head: Q.BF16 });
+            const m = LlmModel.load(`${dir}/out`, false);
+            let e = m.engine({ slots: 1, context: 32, drafts: 0 });
+            expect(e.plan.layers[0].ffn).toEqual("moe");
+            expect(e.plan.layers[0].experts).toBe(experts);
+            const prompt: Vec<i64> = [3, 11, 29];
+            e.step(prompt.slice(0, 2), [0, 0], []);
+            const got = e.step([prompt[2]], [0], [0]);
+            const ref = refGeneralMoe(w, prompt, fam, dim, heads, kv, hd, ffn, experts, topK, layers, vocab);
+            const rep = LlmPlan.qualityReport(ref.map<f32>((v): f32 => v), got);
+            expect(rep.top1Match).toBe(true);
+            expect(rep.maxLogitDiff < 0.08).toBe(true);
+            expect(rep.klNats < 1.0e-3).toBe(true);
+        } finally { sys.removeTree(dir); }
+    }
+});
+
+test("Gemma 4 Double-Wide MLP (use_double_wide_mlp) end-to-end conversion, LayerPlan, and forward pass", () => {
+    const dim: i64 = 128; const heads: i64 = 2; const kv: i64 = 1; const hd: i64 = 128;
+    const ffn: i64 = 128; const layers: i64 = 4; const sharedKv: i64 = 2; const vocab = bpeSize();
+    const cfg = `{"model_type":"gemma4_text","hidden_size":${dim},"intermediate_size":${ffn},"num_hidden_layers":${layers},"num_attention_heads":${heads},"num_key_value_heads":${kv},"head_dim":${hd},"hidden_activation":"gelu_pytorch_tanh","layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"],"sliding_window":8,"num_kv_shared_layers":${sharedKv},"use_double_wide_mlp":true,"vocab_size":${vocab},"max_position_embeddings":64,"rms_norm_eps":1e-6,"rope_theta":10000.0}`;
+    let names: Vec<string> = []; let shapes: Vec<Vec<i64>> = [];
+    add(names, shapes, "model.embed_tokens.weight", [vocab, dim]);
+    for (const l of range(0, layers)) {
+        const p = `model.layers.${l}.`; const s = `${p}self_attn.`;
+        const shared = l >= layers - sharedKv;
+        const lFfn = shared ? 2 * ffn : ffn;
+        add(names, shapes, `${p}input_layernorm.weight`, [dim]);
+        add(names, shapes, `${p}post_attention_layernorm.weight`, [dim]);
+        add(names, shapes, `${p}pre_feedforward_layernorm.weight`, [dim]);
+        add(names, shapes, `${p}post_feedforward_layernorm.weight`, [dim]);
+        add(names, shapes, `${p}layer_scalar`, [1]);
+        add(names, shapes, `${s}q_proj.weight`, [heads * hd, dim]);
+        add(names, shapes, `${s}q_norm.weight`, [hd]);
+        if (!shared) {
+            add(names, shapes, `${s}k_proj.weight`, [kv * hd, dim]);
+            add(names, shapes, `${s}v_proj.weight`, [kv * hd, dim]);
+            add(names, shapes, `${s}k_norm.weight`, [hd]);
+        }
+        add(names, shapes, `${s}o_proj.weight`, [dim, heads * hd]);
+        add(names, shapes, `${p}mlp.gate_proj.weight`, [lFfn, dim]);
+        add(names, shapes, `${p}mlp.up_proj.weight`, [lFfn, dim]);
+        add(names, shapes, `${p}mlp.down_proj.weight`, [dim, lFfn]);
+    }
+    add(names, shapes, "model.norm.weight", [dim]);
+    const dir = sys.makeTempDir("gemma4-dw");
+    try {
+        writeSynthetic(`${dir}/src`, cfg, names, shapes, 303u);
+        LlmConvert.convert(`${dir}/src`, `${dir}/out`, { layers: Q.BF16, head: Q.BF16 });
+        const m = LlmModel.load(`${dir}/out`, false);
+        let e = m.engine({ slots: 1, context: 32, drafts: 0 });
+        expect(e.plan.layers[0].ffn).toEqual("dense");
+        expect(e.plan.layers[0].ffnWidth).toBe(ffn);
+        expect(e.plan.layers[2].ffn).toEqual("double_wide");
+        expect(e.plan.layers[2].ffnWidth).toBe(2 * ffn);
+        expect(e.plan.layers[3].ffn).toEqual("double_wide");
+        expect(e.plan.layers[3].ffnWidth).toBe(2 * ffn);
+        e.step([2, 8], [0, 0], []);
+        const logits = e.step([15], [0], [0]);
+        expect(logits.length).toBe(vocab);
+        let maxAbs = 0.0;
+        for (const v of logits) { maxAbs = Math.max(maxAbs, fabs(f64(v))); }
+        expect(maxAbs > 0.0 && maxAbs < 1.0e4).toBe(true);
+    } finally { sys.removeTree(dir); }
+});

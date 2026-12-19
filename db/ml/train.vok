@@ -1,0 +1,2144 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// PostgresML 2.10's training and prediction (docs/internals/sql-ml.md §5, §6) on the VokDB catalog: projects, snapshots and their
+// column statistics, the numeric dataset, the fit with its search and test metrics, deployments, and the models that
+// prediction reads. The SQL is PostgresML's, run through Conn.spi. The numbers are f32, as PostgresML's are, and
+// follow its order of operations so that statistics and metrics agree.
+import {Json, parse as parseJson, quote, reader} from "vok/json";
+import {nanos, now} from "vok/task";
+import {parseF64, hexEncode, parseI64, quoteIdentifier} from "vok/text";
+import {floor, abs, roundF32} from "vok/math";
+import {sha256} from "vok/crypto";
+import {sortedValues} from "vok/stats";
+import * as MlBytes from "@vok/ai/ml/bytes";
+import * as Classify from "@vok/ai/ml/classify";
+import * as MlData from "@vok/ai/ml/data";
+import * as Metrics from "@vok/ai/ml/metrics";
+import * as Prep from "@vok/ai/ml/preprocess";
+import * as OnnxDecode from "@vok/ai/onnx/decode";
+import * as OnnxEncode from "@vok/ai/onnx/encode";
+import * as OnnxModel from "@vok/ai/onnx/model";
+import * as Memory from "vok/memory";
+import {Value, ColumnDef, Type} from "@vok/model/value";
+import {Column as Cells} from "@vok/model/core/column";
+import {DbError, dbError, memoryError, reasoned, hasReason, TRAINING_OVER} from "@vok/model/error";
+import {Engine} from "../core/engine.vok";
+import {Conn, SpiBatches} from "../sql/conn.vok";
+import {Models} from "./embed.vok";
+import * as OpenAi from "@vok/ai/netops/openai";
+import {StatementBacking} from "../sql/exec/stored.vok";
+import {Rows, Batch, unnamed} from "@vok/model/sql/batch";
+import {arrayElements, arrayLiteral} from "@vok/model/sql/types/types";
+import {dialectOf} from "@vok/model/sql/types/dialect";
+import {pgType, pgTypeName} from "../sql/catalog/pgcatalog.vok";
+import {floats, jsonReal, realArray} from "../sql/types/reals.vok";
+import {PGML_VERSION} from "./schema.vok";
+
+/** PostgresML's key of a NULL category. */
+const NULL_KEY = "__NULL__";
+
+/** The error PostgresML reports where its Rust code unwraps a missing value. */
+function unwrapNone(): DbError { return dbError({ kind: "internal" }, "called `Option::unwrap()` on a `None` value"); }
+export function textOf(v: Value): string { if (v.isNull()) { return ""; } return v.show(); }
+/** A number of a value; NaN for NULL and for text that is not a number. */
+export function numberOf(v: Value): f64 {
+    switch (v.kind) {
+        case "int": { const x = v.v; return f64(x); }
+        case "float": { const x = v.v; return x; }
+        case "boolean": { const b = v.v; if (b) { return 1.0; } return 0.0; }
+        case "null": { return nan; }
+        case "text": { const t = v.v;
+            if (t === "t" || t === "true") { return 1.0; }
+            if (t === "f" || t === "false") { return 0.0; } break;
+        }
+        case "decimal": { break; } case "blob": { break; } case "vector": { break; } case "temporal": { break; }
+    }
+    return parseF64(v.show()) ?? nan;
+}
+function intOf(v: Value): i64 { const x = numberOf(v); if (x !== x) { return 0; } return i64(x); }
+function flagOf(v: Value): bool {
+    if (v.kind === "boolean") {
+        const b = v.v;
+        return b;
+    } else if (v.kind === "int") {
+        const x = v.v;
+        return x !== 0;
+    } else if (v.kind === "text") {
+        const t = v.v;
+        return t === "t" || t === "true";
+    }
+    return false;
+}
+/** Half away from zero, as Rust's f32::round. */
+function rounded(x: f64): f64 { if (x < 0.0) { return -floor(-x + 0.5); } return floor(x + 0.5); }
+/** An SDK failure as an internal DbError: `call.mapErr(sdkError)` gives the call's value or that failure. */
+export function sdkError(m: string): DbError { return dbError({ kind: "internal" }, m); }
+
+// ---- JSON ----
+
+/** The members of a JSON object as [key, value text], in order; none for another kind. */
+export function members(text: string): Vec<Vec<string>> {
+    let out: Vec<Vec<string>> = [];
+    let r = reader(text);
+    if (!r.object()) { return out; }
+    while (r.key()) {
+        let key = ""; const k = r.keyText();
+        if (k !== undefined) { key = k; } else { return out; }
+        const sp = r.span();
+        if (sp !== undefined) { out.push([key, text.byteSlice(sp.start, sp.end)]); } else { return out; }
+    }
+    return out;
+}
+/** The items of a JSON array as their texts; none for another kind. */
+export function items(text: string): Vec<string> {
+    let out: Vec<string> = [];
+    let r = reader(text);
+    if (!r.array()) { return out; }
+    while (r.item()) {
+        const sp = r.span();
+        if (sp !== undefined) { out.push(text.byteSlice(sp.start, sp.end)); } else { return out; }
+    }
+    return out;
+}
+function jsonOf(text: string): Json {
+    return parseJson(text).valueOr({ kind: "null" });
+}
+/** serde_json's Debug form of a JSON value, for PostgresML's messages. */
+function debugJson(raw: string): string {
+    if (raw.startsWith("\"")) { return `String(${raw})`; }
+    if (raw === "true" || raw === "false") { return `Bool(${raw})`; }
+    if (raw === "null") { return "Null"; }
+    if (raw.startsWith("[") || raw.startsWith("{")) { return raw; }
+    return `Number(${raw})`;
+}
+function realsJson(v: Vec<f64>): string {
+    let out = "[";
+    for (const i of range(0, v.length)) { if (i > 0) { out += ","; } out += jsonReal(v[i]); }
+    return `${out}]`;
+}
+function objectJson(keys: Vec<string>, values: Vec<string>): string {
+    let out = "{";
+    for (const i of range(0, keys.length)) { if (i > 0) { out += ","; } out += `${quote(keys[i])}:${values[i]}`; }
+    return `${out}}`;
+}
+
+// ---- Snapshots ----
+
+export type Category = { key: string; value: f64; members: i64; };
+export type Stats = {
+    min: f64;
+    max: f64;
+    maxAbs: f64;
+    mean: f64;
+    median: f64;
+    mode: f64;
+    variance: f64;
+    stdDev: f64;
+    missing: i64;
+    distinct: i64;
+    histogram: Vec<i64>;
+    ventiles: Vec<f64>;
+    categorical: bool;
+    categories: Vec<Category>;
+};
+export type Column = {
+    name: string;
+    pgType: string;
+    nullable: bool;
+    label: bool;
+    position: i64;
+    size: i64;
+    array: bool;
+    encode: string;
+    ordinal: Vec<string>;
+    impute: string;
+    scale: string;
+    stats: Stats;
+};
+export type Snapshot = {
+    id: i64;
+    relation: string;
+    y: Vec<string>;
+    testSize: f64;
+    sampling: string;
+    materialized: bool;
+    columns: Vec<Column>;
+};
+
+function emptyStats(): Stats {
+    return {
+        min: nan,
+        max: nan,
+        maxAbs: nan,
+        mean: nan,
+        median: nan,
+        mode: nan,
+        variance: nan,
+        stdDev: nan,
+        missing: 0,
+        distinct: 0,
+        histogram: new Array(20).fill(0),
+        ventiles: new Array(19).fill(nan),
+        categorical: false,
+        categories: []
+    };
+}
+function categoricalType(t: string): bool {
+    return t === "bpchar" || t === "text" || t === "varchar" || t === "bpchar[]" || t === "text[]" || t === "varchar[]";
+}
+
+function columnJson(c: Column): string {
+    let enc = quote(c.encode);
+    if (c.encode === "ordinal") {
+        let o: Vec<string> = [];
+        for (const v of c.ordinal) { o.push(quote(v)); }
+        enc = `{"ordinal":[${o.join(",")}]}`;
+    }
+    const t = c.stats;
+    let hist: Vec<string> = []; for (const h of t.histogram) { hist.push(`${h}`); }
+    let cats = "null";
+    if (t.categorical) {
+        let parts: Vec<string> = [];
+        for (const k of t.categories) {
+            parts.push(`${quote(k.key)}:{"value":${jsonReal(k.value)},"members":${k.members}}`);
+        }
+        cats = `{${parts.join(",")}}`;
+    }
+    return `{"name":${quote(c.name)},"pg_type":${quote(c.pgType)},"nullable":${c.nullable},"label":${c.label}`
+        +",\"position\":" + `${c.position}` + ",\"size\":" + `${c.size}` + ",\"array\":" + `${c.array}`
+        +",\"preprocessor\":{\"encode\":" + enc + ",\"impute\":" + quote(
+            c.impute
+        ) + ",\"scale\":" + quote(
+            c.scale
+        ) + "}"
+        +",\"statistics\":{\"min\":" + jsonReal(
+            t.min
+        ) + ",\"max\":" + jsonReal(
+            t.max
+        ) + ",\"max_abs\":" + jsonReal(
+            t.maxAbs
+        ) + ",\"mean\":" + jsonReal(
+            t.mean
+        )
+        +",\"median\":" + jsonReal(
+            t.median
+        ) + ",\"mode\":" + jsonReal(
+            t.mode
+        ) + ",\"variance\":" + jsonReal(
+            t.variance
+        ) + ",\"std_dev\":" + jsonReal(
+            t.stdDev
+        )
+        +",\"missing\":" + `${t.missing}` + ",\"distinct\":" + `${t.distinct}` + ",\"histogram\":[" + hist.join(
+            ","
+        ) + "],\"ventiles\":" + realsJson(
+            t.ventiles
+        )
+        +",\"categories\":" + cats + "}}";
+}
+function columnsJson(s: Snapshot): string {
+    let parts: Vec<string> = [];
+    for (const c of s.columns) { parts.push(columnJson(c)); }
+    return `[${parts.join(",")}]`;
+}
+/** A preprocessor's three settings from its JSON, with PostgresML's defaults; c takes them. */
+function preprocessor(c: mut Column, j: Json): void {
+    const value = j.field("encode");
+    if (value.kind === "string") { const s = value.value; c.encode = s; } else if (value.kind === "object") {
+        const keys = value.keys; const values = value.values;
+        if (keys.length > 0 && keys[0] === "ordinal") {
+            c.encode = "ordinal";
+            c.ordinal = [];
+            for (const v of values[0].list()) { c.ordinal.push(v.text()); }
+        }
+    }
+    const impute = j.field("impute").text(); if (impute !== "") { c.impute = impute; }
+    const scale = j.field("scale").text(); if (scale !== "") { c.scale = scale; }
+}
+function columnOf(j: Json): Column {
+    let c: Column = {
+        name: j.field("name").text(),
+        pgType: j.field("pg_type").text(),
+        nullable: j.field("nullable").boolean(),
+        label: j.field("label").boolean(),
+        position: j.field("position").integer(),
+        size: j.field("size").integer(),
+        array: j.field("array").boolean(),
+        encode: "native",
+        ordinal: [],
+        impute: "error",
+        scale: "preserve",
+        stats: emptyStats()
+    };
+    preprocessor(c, j.field("preprocessor"));
+    const t = j.field("statistics");
+    c.stats.min = t.field("min").numberOr(nan);
+    c.stats.max = t.field("max").numberOr(nan);
+    c.stats.maxAbs = t.field("max_abs").numberOr(nan);
+    c.stats.mean = t.field("mean").numberOr(nan);
+    c.stats.median = t.field("median").numberOr(nan);
+    c.stats.mode = t.field("mode").numberOr(nan);
+    c.stats.variance = t.field("variance").numberOr(nan); c.stats.stdDev = t.field("std_dev").numberOr(nan);
+    c.stats.missing = t.field("missing").integer(); c.stats.distinct = t.field("distinct").integer();
+    const hist = t.field("histogram").list();
+    for (const i of range(0, hist.length)) { if (i < 20) { c.stats.histogram[i] = hist[i].integer(); } }
+    const ven = t.field("ventiles").list();
+    for (const i of range(0, ven.length)) { if (i < 19) { c.stats.ventiles[i] = ven[i].numberOr(nan); } }
+    const cell = t.field("categories");
+    if (cell.kind === "object") {
+        const keys = cell.keys; const values = cell.values;
+        c.stats.categorical = true;
+        for (const i of range(0, keys.length)) {
+            c.stats.categories.push(
+                {
+                    key: keys[i],
+                    value: values[i].field("value").numberOr(nan),
+                    members: values[i].field("members").integer()
+                }
+            );
+        }
+    }
+    return c;
+}
+
+/** PostgresML's fully_qualified_table: [schema, table] of a relation that exists. */
+function Conn.qualified(self: mut Conn, e: mut Engine, relation: string): Vec<string> throws DbError {
+    const parts = relation.split(".");
+    if (parts.length > 2) {
+        throw dbError(
+            { kind: "internal" }, `Relation name "${relation}" is not parsable into schema name and table name`
+        );
+    }
+    if (parts.length === 1) {
+        if (!self.relationExists(e, parts[0])) {
+            throw dbError(
+                { kind: "internal" },
+                `Relation "${parts[0]}" could not be found in the public schema. Please specify the table schema, e.g. pgml.${parts[0]}`
+            );
+        }
+        return ["public", parts[0]];
+    }
+    let stored = parts[1]; if (parts[0] === "pgml") { stored = `pgml.${parts[1]}`; }
+    if (!self.relationExists(e, stored)) {
+        throw dbError({ kind: "internal" }, `Relation "${parts[0]}"."${parts[1]}" doesn't exist`);
+    }
+    return parts;
+}
+function Conn.relationExists(self: Conn, e: Engine, stored: string): bool {
+    return (e.schemaIn(self.tx, stored) !== undefined) || e.objectIn(self.tx, "view", stored) !== undefined;
+}
+function quoted(at: Vec<string>): string { return `${quoteIdentifier(at[0])}.${quoteIdentifier(at[1])}`; }
+/** information_schema's udt_name of a column: int4, float4, text, ...; an array is "_int4", given here as "int4[]". */
+function udtName(c: ColumnDef): string {
+    let d = c.declared.trim(); let array = false;
+    while (d.endsWith("[]")) { d = d.byteSlice(0, d.byteLength - 2).trim(); array = true; }
+    if (d.toUpperCase().endsWith(" ARRAY")) { d = d.byteSlice(0, d.byteLength - 6).trim(); array = true; }
+    let base = c; base.declared = d;
+    const name = pgTypeName(pgType(base).oid);
+    if (array) { return `${name}[]`; }
+    return name;
+}
+/** The columns of a relation, in order. */
+function Conn.relationColumns(
+    self: mut Conn, e: mut Engine, at: Vec<string>, backing: mut StatementBacking
+): Vec<ColumnDef> throws DbError {
+    let stored = at[1]; if (at[0] === "pgml") { stored = `pgml.${at[1]}`; }
+    const sc = e.schemaIn(self.tx, stored);
+    if (sc !== undefined) {
+        let out: Vec<ColumnDef> = [];
+        for (const c of sc.columns) { if (c.declared !== "ROWID") { out.push(c); } }
+        return out;
+    }
+    const r = self.spi(e, `SELECT * FROM ${quoted(at)} LIMIT 0`, [], backing);
+    let out: Vec<ColumnDef> = [];
+    for (const i of range(0, r.columns.length)) {
+        let declared = ""; if (i < r.declared.length) { declared = r.declared[i]; }
+        out.push(
+            {
+                name: r.columns[i],
+                ty: r.types[i],
+                nullable: true,
+                declared: declared,
+                default: "",
+                fill: { kind: "null" }
+            }
+        );
+    }
+    return out;
+}
+
+/** Snapshot::create: the snapshot's columns and preprocessors, saved in pgml.snapshots; a materialized one copies its
+ * sampled rows to pgml.snapshot_ID. */
+export function Conn.createSnapshot(
+    self: mut Conn,
+    e: mut Engine,
+    relation: string,
+    y: Vec<string>,
+    hasY: bool,
+    testSize: f64,
+    sampling: string,
+    materialized: bool,
+    preprocess: string,
+    backing: mut StatementBacking
+): Snapshot throws DbError {
+    const at = self.qualified(e, relation);
+    const pre = members(preprocess);
+    let s: Snapshot = {
+        id: 0,
+        relation: relation,
+        y: y,
+        testSize: roundF32(testSize),
+        sampling: sampling,
+        materialized: materialized,
+        columns: []
+    };
+    let position: i64 = 0;
+    for (const d of self.relationColumns(e, at, backing)) {
+        let pg = udtName(d);
+        let size: i64 = 1; let array = false;
+        if (pg.endsWith("[]")) { size = 0; array = true; }
+        position += 1;
+        let label = false; for (const name of y) { if (name === d.name) { label = true; } }
+        let c: Column = {
+            name: d.name,
+            pgType: pg,
+            nullable: d.nullable,
+            label: label,
+            position: position,
+            size: size,
+            array: array,
+            encode: "native",
+            ordinal: [],
+            impute: "error",
+            scale: "preserve",
+            stats: emptyStats()
+        };
+        for (const p of pre) {
+            if (p[0] !== d.name) { continue; }
+            preprocessor(c, jsonOf(p[1]));
+            if (categoricalType(pg)) {
+                if (c.impute === "mean" && c.encode !== "target") {
+                    throw dbError(
+                        { kind: "internal" },
+                        `Error initializing preprocessor for column: ${quote(d.name)}` + ".\n\n  You can not specify {\"impute: mean\"} for a categorical variable unless it is also encoded using `target_mean`, because there is no \"average\" category. `{\"impute: mode\"}` is valid alternative, since there is a most common category. Another option would be to encode using target_mean, and then the target mean will be imputed for missing categoricals."
+                    );
+                }
+            } else if (c.encode !== "native") {
+                throw dbError(
+                    { kind: "internal" },
+                    `Error initializing preprocessor for column: ${quote(d.name)}.\n\n  It does not make sense to {"encode: ${c.encode}` + "}} a continuous variable. Please use the default `native`."
+                );
+            }
+        }
+        if (categoricalType(pg) || c.encode !== "native") {
+            c.stats.categorical = true;
+            c.stats.categories.push({ key: NULL_KEY, value: 0.0, members: 0 });
+        }
+        s.columns.push(c);
+    }
+    if (hasY) {
+        for (const name of y) {
+            let found = false; for (const c of s.columns) { if (c.label && c.name === name) { found = true; } }
+            if (!found) {
+                throw dbError(
+                    { kind: "internal" },
+                    "Column `" + name + "` not found. Did you pass the correct `y_column_name`?"
+                );
+            }
+        }
+    }
+    let yv: Value = { kind: "null" };
+    if (hasY) {
+        let names: Vec<Value> = [];
+        for (const name of y) { names.push({ kind: "text", v: name }); }
+        yv = { kind: "text", v: arrayLiteral(names, dialectOf("postgres")) };
+    }
+    const r = self.spi(
+        e,
+        "INSERT INTO pgml.snapshots (relation_name, y_column_name, test_size, test_sampling, status, columns, materialized) VALUES ($1, $2, $3, $4::pgml.sampling, $5::pgml.status, $6, $7) RETURNING id",
+        [
+            { kind: "text", v: relation },
+            yv,
+            { kind: "float", v: s.testSize },
+            { kind: "text", v: sampling },
+            { kind: "text", v: "in_progress" },
+            { kind: "text", v: columnsJson(s) },
+            { kind: "boolean", v: materialized }
+        ],
+        backing
+    );
+    s.id = intOf(r.rows[0][0]);
+    if (materialized) {
+        self.spi(
+            e, `CREATE TABLE "pgml"."snapshot_${s.id}" AS ${samplingSql(sampling, quoted(at), s.columns)}`, [], backing
+        );
+    }
+    return s;
+}
+const SNAPSHOT = "SELECT snapshots.id, snapshots.relation_name, snapshots.y_column_name::TEXT, snapshots.test_size, snapshots.test_sampling::TEXT, snapshots.columns::TEXT, snapshots.materialized FROM pgml.snapshots";
+function snapshotOf(row: Vec<Value>): Snapshot {
+    let s: Snapshot = {
+        id: intOf(row[0]),
+        relation: textOf(row[1]),
+        y: [],
+        testSize: roundF32(numberOf(row[3])),
+        sampling: textOf(row[4]),
+        materialized: flagOf(row[6]),
+        columns: []
+    };
+    if (!row[2].isNull()) { for (const v of arrayElements(row[2])) { s.y.push(textOf(v)); } }
+    for (const j of jsonOf(textOf(row[5])).list()) { s.columns.push(columnOf(j)); }
+    return s;
+}
+function Conn.snapshotWhere(
+    self: mut Conn, e: mut Engine, rest: string, id: i64, backing: mut StatementBacking
+): Option<Snapshot> throws DbError {
+    const r = self.spi(e, SNAPSHOT + rest, [{ kind: "int", v: id }], backing);
+    if (r.rows.length === 0) { return undefined; }
+    return snapshotOf(r.rows[0]);
+}
+/** PostgresML's Sampling::get_sql over `relation` with all of `columns`. */
+function samplingSql(sampling: string, relation: string, columns: Vec<Column>): string {
+    let names: Vec<string> = []; for (const c of columns) { names.push(quoteIdentifier(c.name)); }
+    const cols = names.join(", ");
+    if (sampling === "random") { return `SELECT * FROM ${relation} ORDER BY RANDOM()`; }
+    if (sampling === "last") { return `SELECT * FROM ${relation}`; }
+    return `SELECT ${cols} FROM (SELECT *, ROW_NUMBER() OVER(PARTITION BY ${cols} ORDER BY RANDOM()) AS rn FROM ${relation}) AS subquery ORDER BY rn, RANDOM()`;
+}
+function Conn.selectSql(self: mut Conn, e: mut Engine, s: Snapshot): string throws DbError {
+    if (s.materialized) {
+        let names: Vec<string> = [];
+        for (const c of s.columns) { names.push(quoteIdentifier(c.name)); }
+        return `SELECT ${names.join(", ")} FROM "pgml"."snapshot_${s.id}"`;
+    }
+    const at = self.qualified(e, s.relation);
+    return samplingSql(s.sampling, quoted(at), s.columns);
+}
+
+// ---- The numeric dataset ----
+
+/** The rows of a snapshot as f32 features and labels by element (a column of `rows` values each, the training rows
+ * first), in the order of positionsOf. */
+type Encoded = { x: Vec<Vec<f64>>; y: Vec<Vec<f64>>; rows: i64; train: i64; test: i64; };
+/** What the executor's batches give of one snapshot column, before the split is known: its numbers (an array's
+ * elements in turn), or its category keys. */
+type Raw = { numbers: Vec<f64>; keys: Vec<string>; };
+type RawRows = { cols: Vec<Raw>; rows: i64; };
+/** The positions of each feature (or label) element: its column and its first place in a preprocessed row. */
+type Positions = { columns: Vec<i64>; at: Vec<i64>; };
+/** A dataset as PostgresML's fit and test read it; x and xt are preprocessed rows of `width` values. */
+export type Dataset = {
+    x: Vec<f64>;
+    y: Vec<f64>;
+    xt: Vec<f64>;
+    yt: Vec<f64>;
+    width: i64;
+    features: i64;
+    labels: i64;
+    rows: i64;
+    train: i64;
+    test: i64;
+    classes: i64;
+};
+
+function quantitative(t: string): bool {
+    return t === "bool"
+        || t === "int2"
+        || t === "int4"
+        || t === "int8"
+        || t === "float4"
+        || t === "float8"
+        || t === "numeric";
+}
+function scalarOf(v: Value, t: string): f64 {
+    if (v.isNull()) { return nan; }
+    if (t === "numeric") { return roundF32(rounded(numberOf(v))); }
+    return roundF32(numberOf(v));
+}
+function trainRows(testSize: f64, n: i64): i64 throws DbError {
+    let test: i64 = 0;
+    if (testSize > 1.0) { test = i64(testSize); } else { test = i64(rounded(roundF32(f64(n) * testSize))); }
+    if (n - test <= 0) {
+        throw dbError({ kind: "internal" }, `test_size = ${test} is too large. There are only ${n} samples.`);
+    }
+    return n - test;
+}
+/** A snapshot column's value of row `r` of a batch as a scalar feature: the int and float columns are read in place. */
+function scalarAt(col: Cells, ty: Type, r: i64, t: string): f64 {
+    if (t !== "numeric") {
+        switch (col.kind) {
+            case "int": { const values = col.values; const nulls = col.nulls;
+                if (nulls.length > 0 && nulls[r] === 1u) { return nan; }
+                return roundF32(f64(values[r]));
+            }
+            case "float": { const values = col.values; const nulls = col.nulls;
+                if (nulls.length > 0 && nulls[r] === 1u) { return nan; }
+                return roundF32(values[r]);
+            }
+            case "text": { break; }
+            case "blob": { break; }
+            case "vector": { break; }
+            case "decimal": { break; }
+            case "mixed": { break; }
+        }
+    }
+    return scalarOf(col.value(r, ty), t);
+}
+/** What one pgml.train may use: the bytes of its training data and its time, 0 for no limit, and the time (Task.now)
+ * when it must stop. Each is the session's pgml.max_training_bytes or pgml.max_training_seconds, at most the value
+ * ALTER ROLE ... SET gave the role (Conn.roleSettings): a role cannot raise its own limit. */
+type Limits = { bytes: i64; seconds: i64; deadline: i64; };
+const OVER_LIMIT = "pgml.train: the training data needs more than pgml.max_training_bytes";
+/** An amount with an optional unit: B, kB, MB, GB, TB (1024 each) for bytes; s, min, h for seconds; -1 when it is not
+ * one. */
+function amount(text: string, bytes: bool): i64 {
+    const t = text.trim().toLowerCase();
+    let digits: i64 = 0;
+    while (digits < t.byteLength && t.byteSlice(digits, digits + 1) >= "0" && t.byteSlice(digits, digits + 1) <= "9") {
+        digits += 1;
+    }
+    if (digits === 0) { return -1; }
+    let n: i64 = 0;
+    const matched = parseI64(t.byteSlice(0, digits)).option();
+    if (matched !== undefined) { const v = matched; n = v; } else { return -1; }
+    const unit = t.byteSlice(digits, t.byteLength).trim();
+    const units = bytes ? ["", "b", "kb", "mb", "gb", "tb"] : ["", "s", "min", "h"];
+    const scales = bytes ? [1, 1, 1024, 1048576, 1073741824, 1099511627776] : [1, 1, 60, 3600];
+    for (const i of range(0, units.length)) { if (unit === units[i]) { return n * scales[i]; } }
+    return -1;
+}
+function Conn.limitOf(self: Conn, name: string, bytes: bool): i64 {
+    let out: i64 = 0;
+    for (const key of [name, `\u0001role.${name}`]) {
+        const v = self.gucs.get(key);
+        if (v !== undefined) { const n = amount(v, bytes); if (n > 0 && (out === 0 || n < out)) { out = n; } }
+    }
+    return out;
+}
+function Conn.trainingLimits(self: Conn, e: Engine): Limits {
+    const seconds = self.limitOf("pgml.max_training_seconds", false);
+    let deadline: i64 = 0; if (seconds > 0) { deadline = now() + seconds * 1000; }
+    // Without a setting, the rows share the pool the statements of the engine take their grants from (Engine.grant):
+    // a training larger than it streams or is refused, and does not take the memory of every session.
+    let bytes = self.limitOf("pgml.max_training_bytes", true);
+    if (bytes === 0) { bytes = e.grantHold().budget.load() / 3 * 2; }
+    return { bytes: bytes, seconds: seconds, deadline: deadline };
+}
+function overtime(l: Limits): bool throws DbError {
+    if (l.deadline > 0 && now() > l.deadline) {
+        throw dbError(
+            { kind: "cancelled" },
+            `canceling pgml.train: it ran longer than pgml.max_training_seconds (${l.seconds})`
+        );
+    }
+    return true;
+}
+/** Snapshot::numeric_encoded_dataset: the snapshot's query in column batches (Conn.spiBatches), then categories take
+ * codes in the order the training rows meet them. */
+function Conn.encoded(
+    self: mut Conn, e: mut Engine, s: mut Snapshot, l: Limits, backing: mut StatementBacking
+): Encoded throws DbError {
+    const sql = self.selectSql(e, s);
+    let source = self.spiBatches(e, sql, [], backing);
+    let read: Option<RawRows> = undefined;
+    try { read = self.rawColumns(e, s, source, l, false, backing); } finally { self.closeBatches(source, backing); }
+    const got = read!;
+    return encodeColumns(s, got.cols, got.rows, trainRows(s.testSize, got.rows));
+}
+/** The n rows of `raw` as one column a feature element. A category takes its code; rows from `split` on do not add
+ * categories (an unknown one is NaN) or count as their members. */
+function encodeColumns(s: mut Snapshot, raw: Vec<Raw>, n: i64, split: i64): Encoded throws DbError {
+    let enc: Encoded = { x: [], y: [], rows: n, train: split, test: n - split };
+    for (const ci of range(0, s.columns.length)) {
+        const c = s.columns[ci];
+        if (!c.stats.categorical) {
+            for (const k of range(0, c.size)) {
+                let out = new Array(n).fill(0.0);
+                if (c.size === 1) {
+                    out = raw[ci].numbers;
+                } else {
+                    for (const r of range(0, n)) { out[r] = raw[ci].numbers[r * c.size + k]; }
+                }
+                if (c.label) { enc.y.push(out); } else { enc.x.push(out); }
+            }
+            continue;
+        }
+        let index = new Map<string, i64>();
+        for (const i of range(0, c.stats.categories.length)) { index.set(c.stats.categories[i].key, i); }
+        let out = new Array(n).fill(0.0);
+        for (const r of range(0, n)) {
+            const key = raw[ci].keys[r]; const train = r < split;
+            const at = index.get(key);
+            if (at !== undefined) {
+                if (train) { s.columns[ci].stats.categories[at].members += 1; }
+                out[r] = s.columns[ci].stats.categories[at].value;
+            } else {
+                if (!train) { out[r] = nan; continue; }
+                const len = s.columns[ci].stats.categories.length;
+                let value = f64(len);
+                if (key === NULL_KEY) { value = 0.0; }
+                else if (c.encode === "ordinal") {
+                    let found: i64 = -1;
+                    for (const j of range(0, c.ordinal.length)) {
+                        if (found < 0 && c.ordinal[j] === key) { found = j; }
+                    }
+                    if (found < 0) {
+                        let valid: Vec<string> = [];
+                        for (const o of c.ordinal) { valid.push(quote(o)); }
+                        throw dbError(
+                            { kind: "internal" },
+                            `value is not present in ordinal: ${quote(key)}. Valid values: [${valid.join(", ")}]`
+                        );
+                    }
+                    value = f64(found + 1);
+                }
+                s.columns[ci].stats.categories.push({ key: key, value: value, members: 1 });
+                index.set(key, len);
+                out[r] = value;
+            }
+        }
+        if (c.label) { enc.y.push(out); } else { enc.x.push(out); }
+    }
+    return enc;
+}
+/** Where each snapshot column is in the batches of `source`, and how it is read. */
+type Reader = { kinds: Vec<string>; positions: Vec<i64>; };
+function readerOf(s: Snapshot, source: SpiBatches): Reader throws DbError {
+    let r: Reader = { kinds: [], positions: [] };
+    for (const c of s.columns) {
+        let kind = "scalar"; if (c.stats.categorical) { kind = "category"; } else if (c.array) { kind = "array"; }
+        if (
+            kind === "category"
+                && !(quantitative(c.pgType) || c.pgType === "bpchar" || c.pgType === "text" || c.pgType === "varchar")
+        ) {
+            throw dbError(
+                { kind: "internal" }, `Unhandled type for categorical variable: ${c.name} ${quote(c.pgType)}`
+            );
+        }
+        if (kind === "array" && !quantitative(c.pgType.slice(0, c.pgType.length - 2))) {
+            throw dbError(
+                { kind: "internal" }, `Unhandled type for quantitative array column: ${c.name} ${quote(c.pgType)}`
+            );
+        }
+        if (kind === "scalar" && !quantitative(c.pgType)) {
+            throw dbError(
+                { kind: "internal" }, `Unhandled type for quantitative scalar column: ${c.name} ${quote(c.pgType)}`
+            );
+        }
+        let at: i64 = -1;
+        for (const j of range(0, source.names.length)) { if (at < 0 && source.names[j] === c.name) { at = j; } }
+        if (at < 0) {
+            throw dbError({ kind: "internal" }, "Column `" + c.name + "` not found in " + s.relation);
+        }
+        r.kinds.push(kind); r.positions.push(at);
+    }
+    return r;
+}
+function emptyRaw(s: Snapshot): Vec<Raw> {
+    let raw: Vec<Raw> = [];
+    for (const _ of s.columns) { raw.push({ numbers: [], keys: [] }); }
+    return raw;
+}
+/** The values of batch `b` added to `raw`: the bytes they take. */
+function readBatch(rd: Reader, s: mut Snapshot, b: Batch, raw: mut Vec<Raw>): i64 throws DbError {
+    const kinds = rd.kinds; const positions = rd.positions; let used: i64 = 0;
+    for (const ci of range(0, kinds.length)) {
+        const col = b.cols[positions[ci]]; const ty = b.types[positions[ci]]; const t = s.columns[ci].pgType;
+        if (kinds[ci] === "scalar") {
+            used += 8 * b.n;
+            for (const r of range(0, b.n)) { raw[ci].numbers.push(scalarAt(col, ty, r, t)); }
+            continue;
+        }
+        if (kinds[ci] === "category") {
+            for (const r of range(0, b.n)) {
+                const v = col.value(r, ty);
+                let key = NULL_KEY;
+                if (!v.isNull()) { key = categoryKey(v, t); }
+                raw[ci].keys.push(key);
+                used += 16 + key.length;
+            }
+            continue;
+        }
+        const numeric = t === "numeric[]";
+        for (const r of range(0, b.n)) {
+            const v = col.value(r, ty);
+            if (v.isNull()) {
+                throw unwrapNone();
+            }
+            const xs = floats(v);
+            if (s.columns[ci].size === 0) { s.columns[ci].size = xs.length; }
+            else if (s.columns[ci].size !== xs.length) {
+                throw dbError(
+                    { kind: "internal" },
+                    "Mismatched array length for feature `" + s.columns[
+                        ci
+                    ].name + "`. Expected: " + `${s.columns[ci].size}` + " Received: " + `${xs.length}`
+                );
+            }
+            used += 8 * xs.length;
+            for (const x of xs) {
+                if (numeric) { raw[ci].numbers.push(roundF32(rounded(f64(x)))); } else { raw[ci].numbers.push(f64(x)); }
+            }
+        }
+    }
+    return used;
+}
+/** Each snapshot column's raw values from the batches of `source`, read from the column layout (no rows of values).
+ * Past pgml.max_training_bytes the read fails, or with `prefix` stops: the rows read so far. */
+function Conn.rawColumns(
+    self: mut Conn,
+    e: mut Engine,
+    s: mut Snapshot,
+    source: mut SpiBatches,
+    l: Limits,
+    prefix: bool,
+    backing: mut StatementBacking
+): RawRows throws DbError {
+    const rd = readerOf(s, source);
+    let raw = emptyRaw(s); let rows: i64 = 0; let used: i64 = 0;
+    while (true) {
+        const next = self.nextBatch(e, source, backing);
+        if (next === undefined) { break; }
+        const b = next; rows += b.n;
+        overtime(l);
+        used += readBatch(rd, s, b, raw);
+        if (l.bytes > 0 && used > l.bytes) {
+            if (prefix) { break; }
+            throw reasoned({ kind: "limit" }, TRAINING_OVER, `${OVER_LIMIT} (${l.bytes} bytes)`);
+        }
+    }
+    return { cols: raw, rows: rows };
+}
+/** The text of a category, as Rust's to_string gives it. */
+function categoryKey(v: Value, t: string): string {
+    if (t === "bool") { if (flagOf(v)) { return "true"; } return "false"; }
+    return v.show();
+}
+function encodedWidth(c: Column): i64 {
+    if (c.encode === "one_hot") { return c.stats.categories.length - 1; }
+    return 1;
+}
+function positionsOf(s: Snapshot, labels: bool): Positions {
+    let p: Positions = { columns: [], at: [] };
+    let row: i64 = 0;
+    for (const k of range(0, s.columns.length)) {
+        if (s.columns[k].label !== labels) { continue; }
+        const w = encodedWidth(s.columns[k]);
+        for (const _ of range(0, s.columns[k].size)) { p.columns.push(k); p.at.push(row); row += w; }
+    }
+    return p;
+}
+function sizeOf(s: Snapshot, labels: bool): i64 {
+    let n: i64 = 0;
+    for (const c of s.columns) { if (c.label === labels) { n += c.size; } }
+    return n;
+}
+function widthOf(s: Snapshot): i64 {
+    let n: i64 = 0;
+    for (const c of s.columns) { if (!c.label) { n += c.size * encodedWidth(c); } }
+    return n;
+}
+function numClasses(s: Snapshot): i64 {
+    if (s.y.length === 0) { return 0; }
+    for (const c of s.columns) {
+        if (c.label && c.name === s.y[0]) {
+            if (c.stats.categorical) { return c.stats.categories.length; }
+            return c.stats.distinct;
+        }
+    }
+    return 0;
+}
+
+/** Column::analyze: target encoding first, then the statistics of the values that are not NaN, in f32. The histogram
+ * adds to the one the column has, as PostgresML's does. */
+function analyze(c: mut Column, data: Vec<f64>, rows: i64, target: Vec<f64>): bool throws DbError {
+    if (c.encode === "target") {
+        const count = c.stats.categories.length;
+        let sums = new Array(count + 1).fill(0.0); let total = 0.0;
+        for (const i of range(0, rows)) {
+            total = roundF32(total + target[i]);
+            let k: i64 = 0; if (data[i] === data[i] && data[i] > 0.0) { k = i64(data[i]); }
+            if (k > count) {
+                throw dbError(
+                    { kind: "internal" }, `index out of bounds: the len is ${count + 1} but the index is ${k}`
+                );
+            }
+            sums[k] = roundF32(sums[k] + target[i]);
+        }
+        const avg = roundF32(total / f64(count));
+        for (const j of range(0, count)) {
+            if (c.stats.categories[j].members > 0) {
+                let k: i64 = 0;
+                const v = c.stats.categories[j].value;
+                if (v === v && v > 0.0) { k = i64(v); }
+                if (k > count) { k = count; }
+                c.stats.categories[j].value = roundF32(sums[k] / f64(c.stats.categories[j].members));
+            }
+            else { c.stats.categories[j].value = avg; }
+        }
+    }
+    let present: Vec<f64> = []; for (const i of range(0, rows)) { const v = data[i]; if (v === v) { present.push(v); } }
+    const vals = sortedValues(present);
+    const n = vals.length;
+    if (n === 0) { throw unwrapNone(); }
+    let t = c.stats;
+    t.min = vals[0]; t.max = vals[n - 1];
+    if (abs(t.min) > abs(t.max)) { t.maxAbs = abs(t.min); } else { t.maxAbs = abs(t.max); }
+    let sum = 0.0; for (const v of vals) { sum = roundF32(sum + v); }
+    t.mean = roundF32(sum / f64(n));
+    t.median = vals[n / 2];
+    t.missing = rows - n;
+    if (c.label && t.missing > 0) {
+        throw dbError(
+            { kind: "internal" },
+            `The training data labels in "${c.name}" contain ${t.missing}` + " NULL values. Consider filtering these values from the training data by creating a VIEW that includes a SQL filter like `WHERE " + c.name + " IS NOT NULL`."
+        );
+    }
+    let sq = 0.0; for (const v of vals) { const d = roundF32(t.mean - v); sq = roundF32(sq + roundF32(d * d)); }
+    t.variance = roundF32(sq / f64(n)); t.stdDev = roundF32(sqrt(t.variance));
+    const step = roundF32(roundF32(t.max - t.min) / 20.0);
+    let bounds: Vec<f64> = []; for (const i of range(0, 21)) { bounds.push(roundF32(t.min + roundF32(step * f64(i)))); }
+    let h: i64 = 0;
+    const ventile = roundF32(f64(n) / 20.0);
+    let streak: i64 = 1; let longest: i64 = 0; let previous = nan; let modes: Vec<f64> = [];
+    t.distinct = 0;
+    for (const i of range(0, n)) {
+        const value = vals[i];
+        if (value === previous) { streak += 1; }
+        else if (previous === previous) {
+            if (streak > longest) {
+                modes = [previous];
+                longest = streak;
+            } else if (streak === longest) {
+                modes.push(previous);
+            }
+            streak = 1; t.distinct += 1;
+        }
+        previous = value;
+        while (h < 20 && value >= bounds[h]) { h += 1; }
+        t.histogram[h - 1] += 1;
+        const v = i64(roundF32(f64(i) / ventile));
+        if (v < 19) { t.ventiles[v] = value; }
+    }
+    t.distinct += 1;
+    if (streak > longest) { t.mode = previous; } else { t.mode = modes[modes.length / 2]; }
+    for (const i of range(1, 19)) { if (t.ventiles[i] !== t.ventiles[i]) { t.ventiles[i] = t.ventiles[i - 1]; } }
+    c.stats = t;
+    return true;
+}
+/** The column's analysis as the statistics that @vok/ai/ml/preprocess imputes and scales with. */
+function prepStats(c: Column): Prep.ColumnStats {
+    const t = c.stats;
+    return {
+        mean: t.mean, deviation: t.stdDev, min: t.min, max: t.max, maxAbs: t.maxAbs, median: t.median, mode: t.mode,
+        low: t.ventiles[5], high: t.ventiles[15]
+    };
+}
+function impute(c: Column, s: Prep.ColumnStats, v: f64): f64 throws DbError {
+    const filled = Prep.imputed(c.impute, s, v);
+    if (filled !== undefined) { return filled; }
+    throw dbError(
+        { kind: "internal" },
+        `${c.stats.missing} missing values for ${c.name}. You may provide a preprocessor to impute a value. e.g:\n\n pgml.train(() => '{${quote(c.name)}: {"impute": "mean"}}'`
+    );
+}
+/** Column::preprocess of rows [from, to) of each feature element (`data`, a column each) into rows of `width`. */
+function preprocessed(
+    s: Snapshot, data: Vec<Vec<f64>>, from: i64, to: i64, p: Positions, width: i64
+): Vec<f64> throws DbError {
+    let out = new Array((to - from) * width).fill(0.0);
+    for (const j of range(0, p.columns.length)) {
+        const c = s.columns[p.columns[j]];
+        const hot = c.encode === "one_hot"; const stats = prepStats(c);
+        for (const r of range(from, to)) {
+            const v = impute(c, stats, data[j][r]);
+            const at = (r - from) * width + p.at[j];
+            if (hot) {
+                let code: i64 = 0;
+                if (v === v && v > 0.0) { code = i64(v); }
+                for (const i of range(0, c.stats.categories.length - 1)) { if (i === code) { out[at + i] = 1.0; } }
+            }
+            else { out[at] = Prep.scaled(c.scale, stats, v, true); }
+        }
+    }
+    return out;
+}
+/** Analyzes each column on the training rows of `enc` against the first label, and records the analysis of
+ * `samples` rows. */
+function Conn.analyzed(
+    self: mut Conn, e: mut Engine, s: mut Snapshot, enc: Encoded, samples: i64, backing: mut StatementBacking
+): bool throws DbError {
+    const nl = sizeOf(s, true);
+    const lp = positionsOf(s, true); const fp = positionsOf(s, false);
+    if (nl > 0) {
+        const target = enc.y[0];
+        for (const j of range(0, lp.columns.length)) {
+            let c = s.columns[lp.columns[j]];
+            analyze(c, enc.y[j], enc.train, target);
+            s.columns[lp.columns[j]] = c;
+        }
+        for (const j of range(0, fp.columns.length)) {
+            let c = s.columns[fp.columns[j]];
+            analyze(c, enc.x[j], enc.train, target);
+            s.columns[fp.columns[j]] = c;
+        }
+    } else {
+        for (const j of range(0, fp.columns.length)) {
+            let c = s.columns[fp.columns[j]];
+            analyze(c, enc.x[j], enc.train, enc.x[j]);
+            s.columns[fp.columns[j]] = c;
+        }
+    }
+    return self.saveColumns(e, s, samples, backing);
+}
+/** The analysis and the columns of snapshot `s` in pgml.snapshots. */
+function Conn.saveColumns(
+    self: mut Conn, e: mut Engine, s: Snapshot, samples: i64, backing: mut StatementBacking
+): bool throws DbError {
+    self.spi(
+        e,
+        "UPDATE pgml.snapshots SET analysis = $1, columns = $2 WHERE id = $3",
+        [
+            { kind: "text", v: `{"samples":${jsonReal(roundF32(f64(samples)))}}` },
+            { kind: "text", v: columnsJson(s) },
+            { kind: "int", v: s.id }
+        ],
+        backing
+    );
+    return true;
+}
+/** Snapshot::tabular_dataset: encode, analyze against the first label, record the analysis, preprocess. */
+function Conn.tabular(
+    self: mut Conn, e: mut Engine, s: mut Snapshot, l: Limits, backing: mut StatementBacking
+): Dataset throws DbError {
+    const enc = self.encoded(e, s, l, backing);
+    self.analyzed(e, s, enc, enc.rows, backing);
+    const nf = sizeOf(s, false); const nl = sizeOf(s, true); const fp = positionsOf(s, false);
+    const width = widthOf(s);
+    const x = preprocessed(s, enc.x, 0, enc.train, fp, width);
+    const xt = preprocessed(s, enc.x, enc.train, enc.rows, fp, width);
+    let y = new Array(enc.train * nl).fill(0.0); let yt = new Array(enc.test * nl).fill(0.0);
+    for (const j of range(0, nl)) {
+        for (const r of range(0, enc.rows)) {
+            if (r < enc.train) { y[r * nl + j] = enc.y[j][r]; } else { yt[(r - enc.train) * nl + j] = enc.y[j][r]; }
+        }
+    }
+    return {
+        x: x,
+        y: y,
+        xt: xt,
+        yt: yt,
+        width: width,
+        features: nf,
+        labels: nl,
+        rows: enc.rows,
+        train: enc.train,
+        test: enc.test,
+        classes: numClasses(s)
+    };
+}
+/** Dataset::fold: the k-th of `folds` slices of the training rows is the test set. */
+function fold(d: Dataset, k: i64, folds: i64): Dataset {
+    const size = d.train / folds; const start = k * size; const end = start + size;
+    const w = d.width; const l = d.labels;
+    let x = d.x.slice(0, start * w); for (const v of d.x.slice(end * w, d.x.length)) { x.push(v); }
+    let y = d.y.slice(0, start * l); for (const v of d.y.slice(end * l, d.y.length)) { y.push(v); }
+    return {
+        x: x,
+        y: y,
+        xt: d.x.slice(start * w, end * w),
+        yt: d.y.slice(start * l, end * l),
+        width: w,
+        features: d.features,
+        labels: l,
+        rows: d.train,
+        train: d.train - size,
+        test: size,
+        classes: d.classes
+    };
+}
+
+// ---- Fit ----
+
+function targetMetric(task: string): string {
+    if (task === "regression") { return "r2"; }
+    if (task === "decomposition") { return "cumulative_explained_variance"; }
+    if (task === "clustering") { return "silhouette"; }
+    return "f1";
+}
+/** One fit: the model and its metrics, in PostgresML's order, with fit_time and score_time last. */
+type Run = { model: MlData.Model; keys: Vec<string>; values: Vec<f64>; };
+function predictions(m: MlData.Model, x: Vec<f64>, n: i64): Vec<f64> {
+    let out = m.predictRows(x, n);
+    for (const i of range(0, out.length)) { out[i] = roundF32(out[i]); }
+    return out;
+}
+function testMetrics(task: string, m: MlData.Model, d: Dataset, run: mut Run): bool throws DbError {
+    return metricsOf(task, m, d.yt, predictions(m, d.xt, d.test), d.xt, d.test, d.width, d.classes, run);
+}
+/** The test metrics of the task from the labels and predictions of the test rows (`xt`, `test` rows of `width`, for
+ * silhouette). */
+function metricsOf(
+    task: string,
+    m: MlData.Model,
+    yt: Vec<f64>,
+    yhat: Vec<f64>,
+    xt: Vec<f64>,
+    test: i64,
+    width: i64,
+    classes: i64,
+    run: mut Run
+): bool throws DbError {
+    if (task === "regression") {
+        run.keys = ["r2", "mean_absolute_error", "mean_squared_error"];
+        run.values = [Metrics.r2(yt, yhat), Metrics.meanAbsoluteError(yt, yhat), Metrics.meanSquaredError(yt, yhat)];
+    } else if (task === "classification") {
+        if (classes === 2) {
+            run.keys.push("roc_auc");
+            run.values.push(Metrics.rocAuc(yt, yhat));
+            run.keys.push("log_loss");
+            run.values.push(Metrics.logLoss(yt, yhat));
+        }
+        const cm = Metrics.classMetrics(yt, yhat, classes).mapErr(sdkError);
+        for (const k of ["f1", "precision", "recall", "accuracy", "mcc"]) { run.keys.push(k); }
+        for (const v of [cm.f1, cm.precision, cm.recall, cm.accuracy, cm.mcc]) { run.values.push(v); }
+    } else if (task === "clustering") {
+        run.keys.push("silhouette"); run.values.push(Metrics.silhouette(xt, test, width, yhat).mapErr(sdkError));
+    } else if (task === "decomposition") {
+        let total = 0.0; for (const v of m.explained) { total += v; }
+        run.keys.push("cumulative_explained_variance"); run.values.push(roundF32(total));
+    } else { throw dbError({ kind: "internal" }, `No test metrics available for task: ${task}`); }
+    return true;
+}
+/** The seed of a training: `random_state` of the hyperparameters, else 0, so the same rows and settings give the
+ * same model (PostgresML takes the clock). */
+function seedOf(h: Json): u64 { return u64(MlData.integer(h, "random_state", 0)); }
+function fitOne(task: string, algorithm: string, h: Json, d: Dataset): Run throws DbError {
+    const t0 = nanos();
+    const data: MlData.Data = { rows: d.train, features: d.width, x: d.x, targets: d.labels, y: d.y };
+    const m = Classify.fit(task, algorithm, h, data, seedOf(h)).mapErr(sdkError);
+    const t1 = nanos();
+    let run: Run = { model: m, keys: [], values: [] };
+    testMetrics(task, m, d, run);
+    const t2 = nanos();
+    run.keys.push("fit_time"); run.values.push(roundF32(f64(t1 - t0) / 1.0e9));
+    run.keys.push("score_time"); run.values.push(roundF32(f64(t2 - t1) / 1.0e9));
+    return run;
+}
+function metricIn(run: Run, key: string): Option<f64> {
+    for (const i of range(0, run.keys.length)) { if (run.keys[i] === key) { return run.values[i]; } }
+    return undefined;
+}
+/** ndarray's mean and std (ddof 0, Welford with a fused multiply-add) of f32 values. */
+function mean32(v: Vec<f64>): f64 { return roundF32(Metrics.sum32(v) / f64(v.length)); }
+function std32(v: Vec<f64>): f64 {
+    let mean = 0.0; let sq = 0.0;
+    for (const i of range(0, v.length)) {
+        const delta = roundF32(v[i] - mean);
+        mean = roundF32(mean + roundF32(delta / f64(i + 1)));
+        sq = roundF32(roundF32(v[i] - mean) * delta + sq);
+    }
+    return roundF32(sqrt(roundF32(sq / f64(v.length))));
+}
+/** The result of Model::fit: the chosen model, its hyperparameters and its metrics (JSON).
+ * baseline: the target metric of the model a warm start went on from, on the same test rows. */
+type Fitted = { model: MlData.Model; hyperparams: string; metrics: string; baseline: Option<f64>; };
+/** Model::fit: each hyperparameter set of the search, on each fold; the best by the task's metric. */
+function search(
+    task: string,
+    algorithm: string,
+    hyperparams: string,
+    kind: string,
+    searchParams: string,
+    searchArgs: string,
+    d: Dataset,
+    l: Limits
+): Fitted throws DbError {
+    let nIter: i64 = 10; let cv: i64 = 1; if (kind !== "") { cv = 5; }
+    for (const m of members(searchArgs)) {
+        if (m[0] === "n_iter") { nIter = intOf({ kind: "text", v: m[1] }); }
+        else if (m[0] === "cv") { cv = intOf({ kind: "text", v: m[1] }); }
+        else {
+            throw dbError({ kind: "internal" }, `Unknown () => ${quote(m[0])}: ${debugJson(m[1])}`);
+        }
+    }
+    let names: Vec<string> = []; let choices: Vec<Vec<string>> = [];
+    for (const m of members(hyperparams)) { names.push(m[0]); choices.push([m[1]]); }
+    for (const m of members(searchParams)) {
+        for (const n of names) {
+            if (n === m[0]) {
+                throw dbError(
+                    { kind: "internal" },
+                    "`" + m[
+                        0
+                    ] + "` cannot be present in both hyperparams and search_params. Please choose one or the other."
+                );
+            }
+        }
+        names.push(m[0]); choices.push(items(m[1]));
+    }
+    let sets: Vec<Vec<string>> = [[]];
+    for (const c of choices) {
+        let next: Vec<Vec<string>> = [];
+        for (const s of sets) { for (const v of c) { let t = s; t.push(v); next.push(t); } }
+        sets = next;
+    }
+    if (kind === "random") {
+        let rng = new Random(seedOf(jsonOf(hyperparams)));
+        let k = nIter; if (k > sets.length) { k = sets.length; }
+        rng.shuffleFirst(sets, k);
+        sets = sets.slice(0, k);
+    }
+    if (sets.length === 0) {
+        throw unwrapNone();
+    }
+    let texts: Vec<string> = []; let parsed: Vec<Json> = [];
+    for (const s of sets) { const t = objectJson(names, s); texts.push(t); parsed.push(jsonOf(t)); }
+    let runs: Vec<Run> = [];
+    // The time limit is checked before and after each fit; one fit of the SDK runs to its end.
+    if (cv < 2) { for (const h of parsed) { overtime(l); runs.push(fitOne(task, algorithm, h, d)); } }
+    else {
+        for (const k of range(0, cv)) {
+            const f = fold(d, k, cv);
+            for (const h of parsed) { overtime(l); runs.push(fitOne(task, algorithm, h, f)); }
+        }
+    }
+    overtime(l);
+    if (runs.length === 1) {
+        return { model: runs[0].model, hyperparams: texts[0], metrics: metricsJson(runs[0], ""), baseline: undefined };
+    }
+    const target = targetMetric(task);
+    const count = sets.length;
+    let best = -inf; let bestIndex: i64 = 0; let bestRun: i64 = -1;
+    let fits: Vec<Vec<f64>> = [];
+    let scores: Vec<Vec<f64>> = [];
+    let tests: Vec<Vec<f64>> = [];
+    let folds: Vec<Vec<f64>> = [];
+    for (const _ of range(0, count)) {
+        fits.push(new Array(cv).fill(0.0));
+        scores.push(new Array(cv).fill(0.0));
+        tests.push(new Array(cv).fill(0.0));
+    }
+    for (const _ of range(0, cv)) { folds.push(new Array(count).fill(0.0)); }
+    for (const i of range(0, runs.length)) {
+        const f = i / count; const k = i % count;
+        let metric = nan;
+        const v2 = metricIn(runs[i], target);
+        if (v2 !== undefined) { metric = v2; } else {
+            throw unwrapNone();
+        }
+        fits[k][f] = metricIn(runs[i], "fit_time")!; scores[k][f] = metricIn(runs[i], "score_time")!;
+        tests[k][f] = metric; folds[f][k] = metric;
+        if (metric > best) { bestIndex = k; best = metric; bestRun = i; }
+    }
+    if (bestRun < 0) {
+        throw unwrapNone();
+    }
+    let keys = ["params", "n_splits", "best_index"];
+    let values = [`[${texts.join(",")}]`, `${cv}`, `${bestIndex}`];
+    for (
+        const pair of [
+            ["mean_fit_time", "fit"],
+            ["std_fit_time", "fit"],
+            ["mean_score_time", "score"],
+            ["std_score_time", "score"],
+            ["mean_test_score", "test"],
+            ["std_test_score", "test"]
+        ]
+    ) {
+        let src = tests; if (pair[1] === "fit") { src = fits; } else if (pair[1] === "score") { src = scores; }
+        let out: Vec<f64> = [];
+        for (const v of src) { if (pair[0].startsWith("mean")) { out.push(mean32(v)); } else { out.push(std32(v)); } }
+        keys.push(pair[0]); values.push(realsJson(out));
+    }
+    for (const k of range(0, cv)) { keys.push(`split${k}_test_score`); values.push(realsJson(folds[k])); }
+    for (const j of range(0, names.length)) {
+        let col: Vec<string> = [];
+        for (const s of sets) { col.push(s[j]); }
+        keys.push(`param_${names[j]}`);
+        values.push(`[${col.join(",")}]`);
+    }
+    return {
+        model: runs[bestRun].model,
+        hyperparams: texts[bestIndex],
+        metrics: metricsJson(runs[bestRun], objectJson(keys, values)),
+        baseline: undefined
+    };
+}
+function metricsJson(run: Run, searchResults: string): string {
+    let values: Vec<string> = []; for (const v of run.values) { values.push(jsonReal(v)); }
+    let keys = run.keys;
+    if (searchResults !== "") { keys.push("search_results"); values.push(searchResults); }
+    return objectJson(keys, values);
+}
+
+// ---- Projects, training and deployment ----
+
+type Project = { id: i64; name: string; task: string; };
+function isTask(t: string): bool {
+    for (
+        const x of "regression,classification,decomposition,clustering,question_answering,summarization,translation,text_classification,text_generation,text2text,embedding,text_pair_classification,conversation".split(
+            ","
+        )
+    ) {
+        if (x === t) { return true; }
+    }
+    return false;
+}
+function Conn.project(
+    self: mut Conn, e: mut Engine, name: string, backing: mut StatementBacking
+): Option<Project> throws DbError {
+    const r = self.spi(
+        e,
+        "SELECT id, name, task::TEXT FROM pgml.projects WHERE name = $1 LIMIT 1",
+        [{ kind: "text", v: name }],
+        backing
+    );
+    if (r.rows.length === 0) { return undefined; }
+    return { id: intOf(r.rows[0][0]), name: textOf(r.rows[0][1]), task: textOf(r.rows[0][2]) };
+}
+function Conn.deploy(
+    self: mut Conn, e: mut Engine, project: i64, model: i64, strategy: string, backing: mut StatementBacking
+): bool throws DbError {
+    self.spi(
+        e,
+        "INSERT INTO pgml.deployments (project_id, model_id, strategy) VALUES ($1, $2, $3::pgml.strategy) RETURNING id",
+        [{ kind: "int", v: project }, { kind: "int", v: model }, { kind: "text", v: strategy }],
+        backing
+    );
+    return true;
+}
+function metricOf(json: string, key: string): Option<f64> {
+    const v = jsonOf(json).get(key);
+    if (v !== undefined) {
+        if (v.kind === "number") { return v.value; }
+    }
+    return undefined;
+}
+
+/** The rows of a silhouette past which a streamed fit does not keep test rows: silhouette takes all pairs. */
+const SILHOUETTE_ROWS: i64 = 2000;
+/** pgml.train of an algorithm that learns in batches (Classify.streams) when its rows do not fit pgml.max_training_bytes.
+ * The statistics and the category codes come from the first rows that fit half the limit. Then the rows stream again:
+ * each batch of training rows is preprocessed and learned (Classify.Partial), and the test rows, which come last, are
+ * predicted by the final model. Only the batch and the labels and predictions of the test rows are in memory.
+ * A warm start goes on from model `from` instead, whose snapshot's columns `s` already has: one pass over the rows. */
+function Conn.streamedFit(
+    self: mut Conn,
+    e: mut Engine,
+    s: mut Snapshot,
+    task: string,
+    algorithm: string,
+    hyper: string,
+    l: Limits,
+    from: Option<MlData.Model>,
+    backing: mut StatementBacking
+): Fitted throws DbError {
+    const t0 = nanos();
+    const sql = self.selectSql(e, s);
+    // The count needs no order: no sort of the rows.
+    let plain = s; plain.sampling = "last";
+    const all = self.selectSql(e, plain);
+    const n = intOf((self.spi(e, `SELECT count(*) FROM (${all}) AS streamed`, [], backing)).rows[0][0]);
+    const split = trainRows(s.testSize, n);
+    let half = l; half.bytes = l.bytes / 2;
+    const nl = sizeOf(s, true); const fp = positionsOf(s, false); const width = widthOf(s);
+    const h = jsonOf(hyper);
+    let made: Option<Classify.Partial> = undefined;
+    const m2 = from;
+    if (m2 !== undefined) {
+        self.saveColumns(e, s, n, backing);
+        made = Classify.resume(m2, h, seedOf(h)).mapErr(sdkError);
+    } else {
+        let first = self.spiBatches(e, sql, [], backing);
+        let read: Option<RawRows> = undefined;
+        try { read = self.rawColumns(e, s, first, half, true, backing); } finally { self.closeBatches(first, backing); }
+        const got = read!;
+        let sampled = got.rows; if (sampled > split) { sampled = split; }
+        const enc = encodeColumns(s, got.cols, got.rows, sampled);
+        self.analyzed(e, s, enc, n, backing);
+        let classes: Vec<f64> = [];
+        if (task === "classification") {
+            for (const r of range(0, sampled)) {
+                const v = enc.y[0][r];
+                let seen = false;
+                for (const c of classes) { if (c === v) { seen = true; } }
+                if (!seen) { classes.push(v); }
+            }
+        }
+        made = Classify.partial(task, algorithm, h, width, nl, classes, seedOf(h)).mapErr(sdkError);
+    }
+    let p = made!;
+    let model = p.result(); let trained = false;
+    let yt: Vec<f64> = []; let yhat: Vec<f64> = []; let xt: Vec<f64> = []; let kept: i64 = 0; let before: Vec<f64> = [];
+    let t1 = t0;
+    let source = self.spiBatches(e, sql, [], backing);
+    const rd = readerOf(s, source);
+    let at: i64 = 0; let failure: Option<DbError> = undefined;
+    while (true) {
+        try { overtime(l); } catch (error) { failure = error; break; }
+        let next: Option<Batch> = undefined;
+        try { next = self.nextBatch(e, source, backing); } catch (error) { failure = error; break; }
+        if (next === undefined) { break; }
+        const b = next;
+        let raw = emptyRaw(s);
+        try { readBatch(rd, s, b, raw); } catch (error) { failure = error; break; }
+        let cols: Encoded = { x: [], y: [], rows: 0, train: 0, test: 0 };
+        try { cols = encodeColumns(s, raw, b.n, 0); } catch (error) { failure = error; break; }
+        let x: Vec<f64> = [];
+        try { x = preprocessed(s, cols.x, 0, b.n, fp, width); } catch (error) { failure = error; break; }
+        let y = new Array(b.n * nl).fill(0.0);
+        for (const j of range(0, nl)) { for (const r of range(0, b.n)) { y[r * nl + j] = cols.y[j][r]; } }
+        // The rows [at, at + b.n): those before `split` train, the rest test.
+        let cut = split - at; if (cut < 0) { cut = 0; } if (cut > b.n) { cut = b.n; }
+        if (cut > 0) {
+            try {
+                p.feed(x.slice(0, cut * width), y.slice(0, cut * nl), cut).mapErr(sdkError);
+            } catch (error) { failure = error; break; }
+        }
+        if (cut < b.n) {
+            if (!trained) { model = p.result(); trained = true; t1 = nanos(); }
+            const tx = x.slice(cut * width, b.n * width);
+            for (const v of predictions(model, tx, b.n - cut)) { yhat.push(v); }
+            const m3 = from;
+            if (m3 !== undefined) { for (const v of predictions(m3, tx, b.n - cut)) { before.push(v); } }
+            for (const v of y.slice(cut * nl, b.n * nl)) { yt.push(v); }
+            if (task === "clustering") {
+                for (const r of range(0, b.n - cut)) {
+                    if (kept < SILHOUETTE_ROWS) {
+                        for (const j of range(0, width)) { xt.push(tx[r * width + j]); }
+                        kept += 1;
+                    }
+                }
+            }
+        }
+        at += b.n;
+    }
+    // A failed close is thrown only when the loop did not fail, as before.
+    try { self.closeBatches(source, backing); } catch (error) { if (failure === undefined) { throw error; } }
+    if (failure !== undefined) { throw failure; }
+    if (!trained) { model = p.result(); t1 = nanos(); }
+    let run: Run = { model: model, keys: [], values: [] };
+    if (task === "clustering") { yhat = yhat.slice(0, kept); }
+    metricsOf(task, model, yt, yhat, xt, kept, width, numClasses(s), run);
+    let baseline: Option<f64> = undefined;
+    const m4 = from;
+    if (m4 !== undefined) {
+        let old: Run = { model: m4, keys: [], values: [] };
+        if (task === "clustering") { before = before.slice(0, kept); }
+        metricsOf(task, m4, yt, before, xt, kept, width, numClasses(s), old);
+        const target = targetMetric(task);
+        for (const i of range(0, old.keys.length)) { if (old.keys[i] === target) { baseline = old.values[i]; } }
+    }
+    const t2 = nanos();
+    run.keys.push("fit_time"); run.values.push(roundF32(f64(t1 - t0) / 1.0e9));
+    run.keys.push("score_time"); run.values.push(roundF32(f64(t2 - t1) / 1.0e9));
+    return { model: model, hyperparams: hyper, metrics: metricsJson(run, ""), baseline: baseline };
+}
+/** The columns of `s` encoded as those of snapshot `old` (a warm start): each takes the encoding, the imputation,
+ * the scaling and the statistics of the column of its name. */
+function warmColumns(s: mut Snapshot, old: Snapshot): bool throws DbError {
+    for (const i of range(0, s.columns.length)) {
+        let found = false;
+        for (const c of old.columns) {
+            if (c.name !== s.columns[i].name) { continue; }
+            if (c.label !== s.columns[i].label || c.size !== s.columns[i].size) {
+                throw dbError(
+                    { kind: "internal" },
+                    `warm_start: column ${quote(c.name)} does not match the deployed model's snapshot`
+                );
+            }
+            s.columns[i].encode = c.encode;
+            s.columns[i].ordinal = c.ordinal;
+            s.columns[i].impute = c.impute;
+            s.columns[i].scale = c.scale;
+            s.columns[i].stats = c.stats;
+            found = true;
+        }
+        if (!found) {
+            throw dbError(
+                { kind: "internal" },
+                `warm_start: the deployed model's snapshot has no column ${quote(s.columns[i].name)}`
+            );
+        }
+    }
+    return true;
+}
+/** The project NAME, made with `task` when it does not exist; an error when it exists with another task. */
+function Conn.projectFor(
+    self: mut Conn, e: mut Engine, name: string, task: string, backing: mut StatementBacking
+): Project throws DbError {
+    let project: Project = { id: 0, name: name, task: task };
+    const p = self.project(e, name, backing);
+    if (p !== undefined) { project = p; } else {
+        if (task === "") {
+            throw dbError(
+                { kind: "internal" },
+                "Project `" + name + "` does not exist. To create a new project, you must specify a `task`."
+            );
+        }
+        const r = self.spi(
+            e,
+            "INSERT INTO pgml.projects (name, task) VALUES ($1, $2::pgml.task) RETURNING id, name, task::TEXT",
+            [{ kind: "text", v: name }, { kind: "text", v: task }],
+            backing
+        );
+        project = { id: intOf(r.rows[0][0]), name: textOf(r.rows[0][1]), task: textOf(r.rows[0][2]) };
+    }
+    if (task !== "" && task !== project.task) {
+        throw dbError(
+            { kind: "internal" },
+            "Project `" + quote(
+                project.name
+            ) + "` already exists with a different task: `" + project.task + "`. Create a new project instead."
+        );
+    }
+    return project;
+}
+/** A model's file, its pgml.lineage row and its status successful. */
+function Conn.recordModel(
+    self: mut Conn,
+    e: mut Engine,
+    id: i64,
+    model: MlData.Model,
+    source: string,
+    seed: i64,
+    columns: string,
+    versions: string,
+    backing: mut StatementBacking
+): bool throws DbError {
+    const file = MlBytes.encode(model);
+    const position = self.tx.snapshot;
+    self.spi(
+        e,
+        "INSERT INTO pgml.files (model_id, path, part, data) VALUES($1, 'estimator.rmp', 0, $2) RETURNING id",
+        [{ kind: "int", v: id }, { kind: "blob", v: file }],
+        backing
+    );
+    self.spi(
+        e,
+        "INSERT INTO pgml.lineage (model_id, snapshot_position, source, seed, columns, versions, sha256) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        [
+            { kind: "int", v: id },
+            { kind: "int", v: position },
+            { kind: "text", v: source },
+            { kind: "int", v: seed },
+            { kind: "text", v: columns },
+            { kind: "text", v: versions },
+            { kind: "text", v: hexEncode(sha256(file)) }
+        ],
+        backing
+    );
+    self.spi(
+        e,
+        "UPDATE pgml.models SET status = $1::pgml.status WHERE id = $2",
+        [{ kind: "text", v: "successful" }, { kind: "int", v: id }],
+        backing
+    );
+    return true;
+}
+/** pgml.train and pgml.train_joint, with the 15 arguments of TRAIN_ARGS (db/ml/schema.vok). */
+export function Conn.pgmlTrain(
+    self: mut Conn, e: mut Engine, a: Vec<Value>, joint: bool, backing: mut StatementBacking
+): Rows throws DbError {
+    const name = textOf(a[0]);
+    let task = "";
+    if (!a[1].isNull()) {
+        task = textOf(a[1]);
+        if (!isTask(task)) {
+            throw dbError({ kind: "internal" }, "called `Result::unwrap()` on an `Err` value: ()");
+        }
+    }
+    const project = self.projectFor(e, name, task, backing);
+    const hasY = !a[3].isNull();
+    let y: Vec<string> = [];
+    if (hasY) {
+        if (joint) { for (const v of arrayElements(a[3])) { y.push(textOf(v)); } } else { y.push(textOf(a[3])); }
+    }
+    let s: Snapshot = {
+        id: 0, relation: "", y: [], testSize: 0.25, sampling: "last", materialized: false, columns: []
+    };
+    if (a[2].isNull()) {
+        const found = self.snapshotWhere(
+            e,
+            " JOIN pgml.models ON models.snapshot_id = snapshots.id AND models.project_id = $1 ORDER BY snapshots.id DESC LIMIT 1",
+            project.id,
+            backing
+        );
+        if (found !== undefined) { s = found; } else {
+            throw dbError(
+                { kind: "internal" },
+                "You must pass a `relation_name` and `y_column_name` to snapshot the first time you train a model."
+            );
+        }
+    } else {
+        if ((project.task === "regression" || project.task === "classification") && !hasY) {
+            throw dbError(
+                { kind: "internal" },
+                "You must pass a `y_column_name` when you pass a `relation_name` for a supervised task."
+            );
+        }
+        let pre = "{}"; if (!a[14].isNull()) { pre = textOf(a[14]); }
+        s = self.createSnapshot(
+            e, textOf(a[2]), y, hasY, numberOf(a[9]), textOf(a[10]), flagOf(a[13]), pre, backing
+        );
+    }
+    let algorithm = textOf(a[4]);
+    if (algorithm === "linear" && project.task === "clustering") { algorithm = "kmeans"; }
+    else if (algorithm === "linear" && project.task === "decomposition") { algorithm = "pca"; }
+    let runtime = textOf(a[11]);
+    if (runtime === "") {
+        runtime = "python";
+        if (s.y.length === 1) {
+            if (algorithm === "xgboost" || algorithm === "lightgbm") { runtime = "rust"; }
+            else if (algorithm === "linear") {
+                if (project.task === "regression") { runtime = "rust"; }
+                else if (project.task !== "classification") {
+                    throw dbError(
+                        { kind: "internal" },
+                        "No default runtime available for tasks other than `classification` and `regression` when using a linear algorithm."
+                    );
+                }
+            }
+        }
+    }
+    let hyper = "{}"; if (!a[5].isNull()) { hyper = textOf(a[5]); }
+    let searchParams = "{}"; if (!a[7].isNull()) { searchParams = textOf(a[7]); }
+    let searchArgs = "{}"; if (!a[8].isNull()) { searchArgs = textOf(a[8]); }
+    const limits = self.trainingLimits(e);
+    let d: Dataset = {
+        x: [], y: [], xt: [], yt: [], width: 0, features: 0, labels: 0, rows: 0, train: 0, test: 0, classes: 0
+    };
+    let streamed = false;
+    let from: Option<MlData.Model> = undefined;
+    if (MlData.flag(jsonOf(hyper), "warm_start", false)) {
+        // Go on from the deployed model: its algorithm, and its columns' encodings for the rows.
+        const old = self.loadModel(e, { kind: "text", v: name }, backing);
+        if (old.model.algorithm !== algorithm) {
+            throw dbError(
+                { kind: "internal" },
+                "warm_start goes on from the deployed model of `" + name + "`, a " + old.model.algorithm + " model, not " + algorithm
+            );
+        }
+        if (textOf(a[6]) !== "") {
+            throw dbError({ kind: "internal" }, "warm_start goes on from one model, so it does not search");
+        }
+        warmColumns(s, old.s);
+        if (widthOf(s) !== old.model.features) {
+            throw dbError(
+                { kind: "internal" },
+                `warm_start: the relation gives ${widthOf(s)} features, the deployed model takes ${old.model.features}`
+            );
+        }
+        from = old.model; streamed = true; d.features = sizeOf(s, false);
+    }
+    if (!streamed) {
+        try {
+            const got = self.tabular(e, s, limits, backing);
+            d = got;
+        } catch (error) {
+            if (!hasReason(error, TRAINING_OVER)) { throw error; }
+            if (!Classify.streams(project.task, algorithm)) {
+                throw memoryError(
+                    `${error.message}; ${algorithm} needs all its rows in memory: only stochastic_gradient_descent, perceptron, passive_aggressive and mini_batch_kmeans learn in batches`
+                );
+            }
+            if (textOf(a[6]) !== "") {
+                throw memoryError(`${error.message}; a search fits all the rows many times, so it does not stream`);
+            }
+            if (s.y.length > 1) {
+                throw memoryError(`${error.message}; a joint model does not stream`);
+            }
+            streamed = true; d.features = sizeOf(s, false); }
+    }
+    const created = self.spi(
+        e,
+        "INSERT INTO pgml.models (project_id, snapshot_id, algorithm, runtime, hyperparams, status, search, search_params, search_args, num_features) VALUES ($1, $2, cast($3 AS pgml.algorithm), cast($4 AS pgml.runtime), $5, cast($6 as pgml.status), $7, $8, $9, $10) RETURNING id",
+        [
+            { kind: "int", v: project.id },
+            { kind: "int", v: s.id },
+            { kind: "text", v: algorithm },
+            { kind: "text", v: runtime },
+            { kind: "text", v: hyper },
+            { kind: "text", v: "in_progress" },
+            a[6],
+            { kind: "text", v: searchParams },
+            { kind: "text", v: searchArgs },
+            { kind: "int", v: d.features }
+        ],
+        backing
+    );
+    const id = intOf(created.rows[0][0]);
+    let result: Option<Fitted> = undefined;
+    if (streamed) { result = self.streamedFit(e, s, project.task, algorithm, hyper, limits, from, backing); }
+    else { result = search(project.task, algorithm, hyper, textOf(a[6]), searchParams, searchArgs, d, limits); }
+    const fitted = result!;
+    self.spi(
+        e,
+        "UPDATE pgml.models SET hyperparams = $1, metrics = $2 WHERE id = $3 RETURNING id",
+        [{ kind: "text", v: fitted.hyperparams }, { kind: "text", v: fitted.metrics }, { kind: "int", v: id }],
+        backing
+    );
+    let source = s.relation; if (s.materialized) { source = `pgml.snapshot_${s.id}`; }
+    const versions = `{"pgml":${quote(PGML_VERSION)},"ml_format":${MlData.ML_FORMAT},"runtime":${quote(runtime)},"algorithm":${quote(algorithm)}}`;
+    self.recordModel(
+        e, id, fitted.model, source, i64(seedOf(jsonOf(fitted.hyperparams))), columnsJson(s), versions, backing
+    );
+    let deploy = true;
+    if (a[12].isNull() || flagOf(a[12])) {
+        const r = self.spi(
+            e,
+            "SELECT models.metrics::TEXT FROM pgml.models JOIN pgml.deployments ON deployments.model_id = models.id JOIN pgml.projects ON projects.id = deployments.project_id WHERE projects.name = $1 ORDER by deployments.created_at DESC, deployments.id DESC LIMIT 1",
+            [{ kind: "text", v: name }],
+            backing
+        );
+        if (r.rows.length > 0 && !r.rows[0][0].isNull()) {
+            const metric = targetMetric(project.task);
+            // A warm start compares on its test rows: the deployed model's own score is of older rows.
+            let old = metricOf(textOf(r.rows[0][0]), metric);
+            if (fitted.baseline !== undefined) { old = fitted.baseline; }
+            const now = metricOf(fitted.metrics, metric);
+            if (old !== undefined && now !== undefined) { if (old > now) { deploy = false; } }
+            else if (old !== undefined) { deploy = false; }
+        }
+    } else { deploy = false; }
+    if (deploy) { self.deploy(e, project.id, id, "new_score", backing); }
+    return unnamed(
+        [
+            [
+                { kind: "text", v: project.name },
+                { kind: "text", v: project.task },
+                { kind: "text", v: algorithm },
+                { kind: "boolean", v: deploy }
+            ]
+        ]
+    );
+}
+/** pgml.snapshot: a materialized snapshot of a relation. */
+export function Conn.pgmlSnapshot(
+    self: mut Conn, e: mut Engine, a: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let pre = "{}"; if (!a[4].isNull()) { pre = textOf(a[4]); }
+    self.createSnapshot(e, textOf(a[0]), [textOf(a[1])], true, numberOf(a[2]), textOf(a[3]), true, pre, backing);
+    return unnamed([[a[0], a[1]]]);
+}
+/** pgml.deploy(model_id). */
+export function Conn.pgmlDeployModel(
+    self: mut Conn, e: mut Engine, model: i64, backing: mut StatementBacking
+): Rows throws DbError {
+    const r = self.spi(
+        e,
+        "SELECT projects.id, projects.name, models.algorithm::TEXT FROM pgml.models JOIN pgml.projects ON projects.id = models.project_id WHERE models.id = $1",
+        [{ kind: "int", v: model }],
+        backing
+    );
+    if (r.rows.length === 0) {
+        throw dbError({ kind: "internal" }, `pgml.models WHERE id = ${model} could not be loaded. Does it exist?`);
+    }
+    self.deploy(e, intOf(r.rows[0][0]), model, "specific", backing);
+    return unnamed([[r.rows[0][1], { kind: "text", v: "specific" }, r.rows[0][2]]]);
+}
+/** pgml.deploy(project_name, strategy, algorithm). */
+export function Conn.pgmlDeployStrategy(
+    self: mut Conn, e: mut Engine, a: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const name = textOf(a[0]); const strategy = textOf(a[1]);
+    let project: i64 = 0; let task = "";
+    const p = self.project(e, name, backing);
+    if (p !== undefined) { project = p.id; task = p.task; } else {
+        throw dbError({ kind: "internal" }, "Project named `" + name + "` does not exist.");
+    }
+    let sql = "SELECT models.id, models.algorithm::TEXT FROM pgml.models JOIN pgml.projects ON projects.id = models.project_id";
+    let predicate = "\nWHERE projects.name = $1";
+    let bound: Vec<Value> = [{ kind: "text", v: name }];
+    if (!a[2].isNull()) { predicate += "\nAND algorithm::TEXT = $2"; bound.push({ kind: "text", v: textOf(a[2]) }); }
+    if (strategy === "best_score") {
+        sql += `${predicate}\nORDER BY models.metrics->>'${targetMetric(task)}' DESC NULLS LAST`;
+    }
+    else if (strategy === "most_recent") { sql += `${predicate}\nORDER by models.created_at DESC, models.id DESC`; }
+    else if (strategy === "rollback") {
+        sql += "\nJOIN pgml.deployments ON deployments.project_id = projects.id AND deployments.model_id = models.id AND models.id != (SELECT deployments.model_id FROM pgml.deployments JOIN pgml.projects ON projects.id = deployments.project_id WHERE projects.name = $1 ORDER by deployments.created_at DESC, deployments.id DESC LIMIT 1)"
+            +predicate + "\nORDER by deployments.created_at DESC, deployments.id DESC";
+    } else { throw dbError({ kind: "internal" }, "invalid strategy"); }
+    const r = self.spi(e, `${sql}\nLIMIT 1`, bound, backing);
+    if (r.rows.length === 0) {
+        throw dbError({ kind: "internal" }, "No qualified models exist for this deployment.");
+    }
+    self.deploy(e, project, intOf(r.rows[0][0]), strategy, backing);
+    return unnamed([[{ kind: "text", v: name }, { kind: "text", v: strategy }, r.rows[0][1]]]);
+}
+
+// ---- Prediction ----
+
+/** A model as prediction reads it: the estimator, its task and the snapshot that encodes a row. */
+export type Loaded = {
+    id: i64;
+    task: string;
+    model: MlData.Model;
+    s: Snapshot;
+    fp: Positions;
+    width: i64;
+    index: Vec<Map<string, i64>>;
+};
+
+/** The model of a project's latest deployment (text) or of a model id (an integer). */
+export function Conn.loadModel(
+    self: mut Conn, e: mut Engine, key: Value, backing: mut StatementBacking
+): Loaded throws DbError {
+    let id: i64 = 0;
+    switch (key.kind) {
+        case "int": { const x = key.v; id = x; break; }
+        case "null": { break; }
+        case "float": { const x = key.v; id = i64(x); break; }
+        case "decimal": { id = intOf(key); break; }
+        case "text": { const t = key.v;
+            const r = self.spi(
+                e,
+                "SELECT deployments.project_id, deployments.model_id FROM pgml.deployments JOIN pgml.projects ON projects.id = deployments.project_id WHERE projects.name = $1 ORDER BY deployments.created_at DESC, deployments.id DESC LIMIT 1",
+                [key],
+                backing
+            );
+            if (r.rows.length === 0) {
+                throw dbError({ kind: "internal" }, "No deployed model exists for the project named: `" + t + "`");
+            }
+            id = intOf(r.rows[0][1]); break;
+        }
+        case "blob": { break; } case "boolean": { break; } case "vector": { break; } case "temporal": { break; }
+    }
+    const r = self.spi(
+        e,
+        "SELECT projects.task::TEXT, models.snapshot_id FROM pgml.models JOIN pgml.projects ON projects.id = models.project_id WHERE models.id = $1",
+        [{ kind: "int", v: id }],
+        backing
+    );
+    const f = self.spi(
+        e, "SELECT data FROM pgml.files WHERE model_id = $1 ORDER BY part LIMIT 1", [{ kind: "int", v: id }], backing
+    );
+    if (r.rows.length === 0 || f.rows.length === 0 || f.rows[0][0].isNull()) {
+        throw dbError({ kind: "internal" }, `pgml.models WHERE id = ${id} could not be loaded. Does it exist?`);
+    }
+    let data = b"";
+    const row = f.rows[0][0];
+    if (row.kind === "blob") { data = row.v; }
+    const pinned = self.spi(
+        e, "SELECT sha256 FROM pgml.lineage WHERE model_id = $1", [{ kind: "int", v: id }], backing
+    );
+    if (pinned.rows.length > 0 && textOf(pinned.rows[0][0]) !== hexEncode(sha256(data))) {
+        throw dbError({ kind: "internal" }, `pgml.files of model ${id} does not match the SHA-256 in pgml.lineage`);
+    }
+    const m = MlBytes.decode(data).mapErr(sdkError);
+    let s: Snapshot = {
+        id: 0, relation: "", y: [], testSize: 0.25, sampling: "last", materialized: false, columns: []
+    };
+    const found = self.snapshotWhere(e, " WHERE id = $1", intOf(r.rows[0][1]), backing);
+    if (found !== undefined) { s = found; }
+    let index: Vec<Map<string, i64>> = [];
+    for (const c of s.columns) {
+        let codes = new Map<string, i64>();
+        for (const i of range(0, c.stats.categories.length)) { codes.set(c.stats.categories[i].key, i); }
+        index.push(codes);
+    }
+    return {
+        id: id,
+        task: textOf(r.rows[0][0]),
+        model: m,
+        s: s,
+        fp: positionsOf(s, false),
+        width: widthOf(s),
+        index: index
+    };
+}
+/** The session keeps at most this many loaded models (Conn.predictor); past it, it starts again. */
+const PREDICTORS: i64 = 64;
+/** A loaded pgml model: its predictions of a kind (predict, predict_proba, ...) for a feature array or a record. */
+export type Predictor = (kind: string, features: Value) => Vec<f64> throws DbError effects {fail, alloc};
+/** The models pgml.embed and pgml.transform read (db/ml/embed.vok) and the encoders and decoders they keep (none: no model can be loaded), the model
+ * API that pgml.transform calls (@vok/ai/netops/hub; none: AI_URL and AI_API_KEY are unset), the pgml models loaded
+ * (Conn.predictor in db/ml/train.vok) by model id and the SHA-256 of the model's file, and the model each user and role
+ * found for a project name or model id. A server's sessions share one. */
+export type PgmlState = {
+    models: Option<Models>;
+    api: Option<OpenAi.ModelApi>;
+    predictors: Map<string, Predictor>;
+    deployed: Map<string, Deployed>;
+};
+/** The model ("id sha256") a lookup found, at the write stamp of the deployment tables (Engine.writeStamp) and the
+ * catalog count it saw. */
+export type Deployed = { stamp: i64; catalog: i64; model: string; };
+export function pgmlState(models: Option<Models>, api: Option<OpenAi.ModelApi>): PgmlState {
+    return {
+        models: models, api: api, predictors: new Map<string, Predictor>(), deployed: new Map<string, Deployed>()
+    };
+}
+/** The predictions of the model of `key` (as Conn.loadModel): one query finds the model and its file's SHA-256, and each
+ * model loads once. The query runs again only when a commit the snapshot sees wrote a deployment table, the
+ * transaction wrote one, or the catalog moved; so a deployment swaps the model for the next statement, and a
+ * transaction under repeatable read keeps one model. */
+export function Conn.predictor(
+    self: mut Conn, held: Ref<PgmlState>, e: mut Engine, key: Value, backing: mut StatementBacking
+): Predictor throws DbError {
+    let name = "";
+    let named = false;
+    if (key.kind === "text") { const t = key.v; name = t; named = true; }
+    let asked = `${self.user}\u0001${self.role}\u0001`;
+    if (named) { asked += `t${name}`; } else { asked += `i${intOf(key)}`; }
+    const stamp = e.writeStamp(self.tx, ["pgml.deployments", "pgml.lineage", "pgml.projects"]);
+    let state = Memory.load(held);
+    if (stamp >= 0) {
+        const d = state.deployed.get(asked);
+        if (d !== undefined) {
+            if (d.stamp === stamp && d.catalog === e.catalog) {
+                const p2 = state.predictors.get(d.model);
+                if (p2 !== undefined) { return p2; }
+            }
+        }
+    }
+    let id: i64 = 0;
+    let r: Rows = unnamed([]);
+    if (named) {
+        r = self.spi(
+            e,
+            "SELECT deployments.model_id, lineage.sha256 FROM pgml.deployments JOIN pgml.projects ON projects.id = deployments.project_id LEFT JOIN pgml.lineage ON lineage.model_id = deployments.model_id WHERE projects.name = $1 ORDER BY deployments.created_at DESC, deployments.id DESC LIMIT 1",
+            [key],
+            backing
+        );
+        if (r.rows.length === 0) {
+            throw
+            dbError({ kind: "internal" }, "No deployed model exists for the project named: `" + name + "`")
+            ;
+        }
+    } else { id = intOf(key);
+        r = self.spi(
+            e, "SELECT model_id, sha256 FROM pgml.lineage WHERE model_id = $1", [{ kind: "int", v: id }], backing
+        );
+    }
+    let k = "";
+    if (r.rows.length > 0) {
+        id = intOf(r.rows[0][0]);
+        if (!r.rows[0][1].isNull()) { k = `${id} ${textOf(r.rows[0][1])}`; }
+    }
+    state = Memory.load(held);
+    if (k === "") {
+        const m = self.loadModel(e, { kind: "int", v: id }, backing);
+        return (kind, features) => {
+            return m.predictions(kind, features);
+        };
+    }
+    let found = state.predictors.get(k);
+    if (found === undefined) {
+        const m = self.loadModel(e, { kind: "int", v: id }, backing);
+        const made: Predictor = (kind, features) => {
+            return m.predictions(kind, features);
+        };
+        found = made;
+    }
+    const p = found!;
+    state = Memory.load(held);
+    if (state.predictors.size() >= PREDICTORS || state.deployed.size() >= PREDICTORS * 16) {
+        state.predictors = new Map<string, Predictor>();
+        state.deployed = new Map<string, Deployed>();
+    }
+    state.predictors.set(k, p);
+    state.deployed.set(asked, { stamp: stamp, catalog: e.catalog, model: k });
+    Memory.store(held, state);
+    return p;
+}
+/** The fields of a record's text, (1,"a b",): none for an empty unquoted field (NULL). */
+function recordFields(text: string): Vec<Option<string>> {
+    let out: Vec<Option<string>> = [];
+    const b = utf8(text);
+    let i: i64 = 1; let end = b.length - 1;
+    if (b.length < 2) { return out; }
+    while (i <= end) {
+        if (i === end || b[i] === 44u) { out.push(undefined); i += 1; continue; }
+        let field = b""; let quotedField = false;
+        while (i < end && b[i] !== 44u) {
+            if (b[i] === 34u) {
+                quotedField = true; i += 1;
+                while (i < end) {
+                    if (b[i] === 34u && i + 1 < end && b[i + 1] === 34u) { field.push(34u); i += 2; continue; }
+                    if (b[i] === 34u) { i += 1; break; }
+                    if (b[i] === 92u && i + 1 < end) { field.push(b[i + 1]); i += 2; continue; }
+                    field.push(b[i]); i += 1;
+                }
+                continue;
+            }
+            field.push(b[i]); i += 1;
+        }
+        if (field.length === 0 && !quotedField) { out.push(undefined); } else { out.push(string(field)); }
+        i += 1;
+    }
+    return out;
+}
+/** The preprocessed features of one record: each feature column takes the record's field of its order. */
+function rowFeatures(m: Loaded, text: string): Vec<f64> throws DbError {
+    const fields = recordFields(text);
+    let numeric: Vec<f64> = [];
+    let k: i64 = 0;
+    for (const ci of range(0, m.s.columns.length)) {
+        const c = m.s.columns[ci];
+        if (c.label) { continue; }
+        let field: Option<string> = undefined; if (k < fields.length) { field = fields[k]; }
+        k += 1;
+        if (c.stats.categorical) {
+            let key = NULL_KEY;
+            const f2 = field;
+            if (f2 !== undefined) {
+                key = f2;
+                if (c.pgType === "bool") { key = "false"; if (f2 === "t" || f2 === "true") { key = "true"; } }
+            }
+            const at = m.index[ci].get(key);
+            if (at !== undefined) { numeric.push(c.stats.categories[at].value); } else { numeric.push(nan); }
+            continue;
+        }
+        const f4 = field;
+        if (f4 === undefined) { for (const _ of range(0, c.size)) { numeric.push(nan); } } else {
+            if (c.array) { for (const x of floats({ kind: "text", v: f4 })) { numeric.push(f64(x)); } }
+            else { numeric.push(scalarOf({ kind: "text", v: f4 }, c.pgType)); }
+        }
+    }
+    let stride: i64 = 0; for (const c of m.s.columns) { if (!c.label) { stride += c.size; } }
+    while (numeric.length < stride) { numeric.push(nan); }
+    let cols: Vec<Vec<f64>> = []; for (const v of numeric) { cols.push([v]); }
+    return preprocessed(m.s, cols, 0, 1, m.fp, m.width);
+}
+/** The predictions of `kind` (predict, predict_batch, predict_proba, predict_joint, decompose) of a feature array or a
+ * record. predict gives the first value, the others all of them. */
+export function Loaded.predictions(self: Loaded, kind: string, features: Value): Vec<f64> throws DbError {
+    let x: Vec<f64> = [];
+    let text = "";
+    if (features.kind === "text") { text = features.v; }
+    if (text.startsWith("(")) { x = rowFeatures(self, text); }
+    else { for (const v of floats(features)) { x.push(f64(v)); } }
+    if (kind === "predict_proba") {
+        if (self.task === "regression") {
+            throw dbError({ kind: "internal" }, "You can't predict probabilities for a regression model");
+        }
+        if (self.task !== "classification") {
+            throw dbError({ kind: "internal" }, "no predict_proba for huggingface");
+        }
+    }
+    if (kind === "predict_joint") {
+        if (self.task === "classification") {
+            throw dbError({ kind: "internal" }, "You can't predict joint probabilities for a classification model");
+        }
+        if (self.task !== "regression") {
+            throw dbError({ kind: "internal" }, "no predict_joint for huggingface");
+        }
+    }
+    const w = self.model.features;
+    if (w === 0 || x.length % w !== 0) {
+        throw dbError({ kind: "internal" }, `cannot reshape array of size ${x.length} into shape (${w})`);
+    }
+    let out: Vec<f64> = [];
+    if (kind === "predict_proba") {
+        out = self.model.probaRows(x, x.length / w).mapErr(sdkError);
+    } else {
+        out = self.model.predictRows(x, x.length / w);
+    }
+    for (const i of range(0, out.length)) { out[i] = roundF32(out[i]); }
+    if (kind === "predict") {
+        if (out.length === 0) {
+            throw dbError({ kind: "internal" }, "index out of bounds: the len is 0 but the index is 0");
+        }
+        return [out[0]];
+    }
+    return out;
+}
+/** The SQL value of predictions: a real for predict, a real[] for the others. */
+export function predictionValue(kind: string, v: Vec<f64>): Value {
+    if (kind === "predict") { return { kind: "float", v: v[0] }; }
+    let fs: Vec<f32> = []; for (const x of v) { fs.push(x); }
+    return realArray(fs);
+}
+
+// ---- Exchange ----
+
+/** pgml.export_onnx: the ONNX file of a model (@vok/ai/onnx). Its input X is the features as pgml.predict takes an
+ * array: after the snapshot's preprocessing. */
+export function Conn.pgmlExportOnnx(
+    self: mut Conn, e: mut Engine, a: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    if (a[0].isNull()) { return unnamed([[{ kind: "null" }]]); }
+    const m = self.loadModel(e, a[0], backing);
+    return unnamed([[{ kind: "blob", v: OnnxEncode.encode(m.model, PGML_VERSION).mapErr(sdkError) }]]);
+}
+/** pgml.import_onnx: a model of an ONNX file (@vok/ai/onnx decode), recorded and deployed as a trained one. It has no
+ * snapshot, so it predicts from feature arrays. pgml.lineage keeps the SHA-256 of the ONNX file. */
+export function Conn.pgmlImportOnnx(
+    self: mut Conn, e: mut Engine, a: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    let data = b"";
+    const arg = a[1];
+    if (arg.kind === "blob") {
+        const b = arg.v;
+        data = b;
+    } else if (arg.kind === "null") {
+        throw dbError({ kind: "internal" }, "pgml.import_onnx: the model is NULL");
+    }
+    const m = OnnxDecode.decode(data).mapErr(sdkError);
+    if (!a[2].isNull() && textOf(a[2]) !== m.task) {
+        throw dbError(
+            { kind: "internal" }, `pgml.import_onnx: the ONNX file is a ${m.task} model, not ${textOf(a[2])}`
+        );
+    }
+    const project = self.projectFor(e, textOf(a[0]), m.task, backing);
+    const created = self.spi(
+        e,
+        "INSERT INTO pgml.models (project_id, snapshot_id, algorithm, runtime, hyperparams, status, search, search_params, search_args, num_features) VALUES ($1, NULL, 'onnx', NULL, '{}', 'in_progress', NULL, '{}', '{}', $2) RETURNING id",
+        [{ kind: "int", v: project.id }, { kind: "int", v: m.features }],
+        backing
+    );
+    const id = intOf(created.rows[0][0]);
+    const versions = `{"pgml":${quote(PGML_VERSION)},"ml_format":${MlData.ML_FORMAT},"runtime":"onnx","algorithm":"onnx","onnx_sha256":${quote(hexEncode(sha256(data)))}}`;
+    self.recordModel(e, id, m, "onnx", 0, "[]", versions, backing);
+    const deploy = a[3].isNull() || flagOf(a[3]);
+    if (deploy) { self.deploy(e, project.id, id, "new_score", backing); }
+    return unnamed(
+        [
+            [
+                { kind: "text", v: project.name },
+                { kind: "text", v: project.task },
+                { kind: "text", v: "onnx" },
+                { kind: "boolean", v: deploy }
+            ]
+        ]
+    );
+}
+function tensorSpec(p: OnnxModel.Port): string {
+    let dtype = "float32"; if (p.elem === OnnxModel.T_INT64) { dtype = "int64"; }
+    let shape = ""; for (const d of p.dims) { if (shape !== "") { shape += ", "; } shape += `${d}`; }
+    return `{"type": "tensor", "tensor-spec": {"dtype": "${dtype}", "shape": [${shape}]}, "name": ${quote(p.name)}}`;
+}
+function specs(ports: Vec<OnnxModel.Port>): string {
+    let out = "";
+    for (const p of ports) { if (out !== "") { out += ", "; } out += tensorSpec(p); }
+    return `'[${out}]'`;
+}
+/** pgml.mlflow_model: the MLmodel file of MLflow for the file of pgml.export_onnx saved as model.onnx: the onnx and
+ * python_function flavors, the signature of the ONNX graph, and the model's pgml.lineage as metadata. */
+export function Conn.pgmlMlflowModel(
+    self: mut Conn, e: mut Engine, a: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    if (a[0].isNull()) { return unnamed([[{ kind: "null" }]]); }
+    const m = self.loadModel(e, a[0], backing);
+    const ports = OnnxEncode.portsOf(m.model).mapErr(sdkError);
+    const onnx = OnnxEncode.encode(m.model, PGML_VERSION).mapErr(sdkError);
+    const l = self.spi(
+        e,
+        "SELECT lineage.snapshot_position, lineage.source, lineage.seed, lineage.sha256, lineage.versions::TEXT, lineage.created_at::TEXT, projects.name FROM pgml.models JOIN pgml.projects ON projects.id = models.project_id LEFT JOIN pgml.lineage ON lineage.model_id = models.id WHERE models.id = $1",
+        [{ kind: "int", v: m.id }],
+        backing
+    );
+    const r = l.rows[0];
+    const uuid = hexEncode(sha256(onnx)).byteSlice(0, 32);
+    let t = "artifact_path: model\nflavors:\n  onnx:\n    code: null\n    data: model.onnx\n    onnx_version: 1.10.0\n  python_function:\n    data: model.onnx\n    loader_module: mlflow.onnx\n";
+    t += `metadata:\n  vokdb_model_id: ${m.id}\n  vokdb_project: ${quote(textOf(r[6]))}\n`;
+    if (!r[0].isNull()) {
+        t += `  vokdb_snapshot_position: ${intOf(r[0])}\n  vokdb_source: ${quote(textOf(r[1]))}\n  vokdb_seed: ${intOf(r[2])}\n  vokdb_sha256: ${textOf(r[3])}\n  vokdb_versions: '${textOf(r[4])}'\n`;
+    }
+    t += `model_uuid: ${uuid}\nsignature:\n  inputs: ${specs(ports[0])}\n  outputs: ${specs(ports[1])}\n`;
+    if (!r[5].isNull()) { t += `utc_time_created: '${textOf(r[5])}'\n`; }
+    return unnamed([[{ kind: "text", v: t }]]);
+}

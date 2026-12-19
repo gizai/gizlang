@@ -1,0 +1,2074 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/tile/codegen: a program lowered to vokhw/kernel code.
+import * as K from "@vok/hw/kernel";
+import * as Memory from "vok/memory";
+import {dynamicAxis, gridParameters, shapeOwners} from "./ir.vok";
+import {Kernel, hasMma, sharedLimit} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {
+    Coord, LVal, L_BLK, L_MMA, L_SLC, L_UNI, Memo, NAT_FREE, NAT_NONE, Plan, analyze, blocked, fuse, layId, operandsOf,
+    log2, sixteenBit, through
+} from "./analysis.vok";
+import {
+    BF16, B_ADD, B_AND, B_DIV, B_EQ, B_GE, B_GT, B_LE, B_LT, B_MAX, B_MIN, B_MUL, B_OR, B_REM, B_XOR, B_MULHI, B_MULLO, B_SHL, B_SHR, B_BITAND,
+    B_GELU_GRAD, B_GELU_ERF_GRAD, B_SUB, F16, F32, F64, I32, I64, U8, I8, FP8, I_ADD, I_DIV, I_MIN, I_MUL, I_REM, I_SUB,
+    N_ALIAS, N_BINARY, N_CAST, N_DIM, N_DOT, N_END, N_FULL, N_GRID, N_ID, N_INT, N_IOP, N_IOTA, N_LOAD, N_GATHER,
+    N_INDEX, N_SCALAR, N_LOOP, N_LOOP_INDEX, N_REDUCE, N_SELECT, N_SPLAT, N_STORE, N_TRANSPOSE, N_UNARY, Node, Prog,
+    Tile, R_MAX, R_SUM, U_ABS, U_EXP, U_FLOOR, U_SIN, U_RINT, U_EXP2, U_GELU, U_GELU_ERF, U_LOG, U_NEG, U_NOT, U_RELU, U_RSQRT,
+    U_SIGMOID, U_SQRT, U_TANH, arg, fusedProduct, need, same, tile
+} from "./ir.vok";
+
+// ---- GPU: code ------------------------------------------------------------------------------
+/** Loads a loop reads with no test (wholeLoads), and the test that every turn of each is inside. */
+type Whole = { loads: Vec<i64>; all: i64; };
+type St = { prog: Prog; plan: Plan; threads: i64; vals: Vec<LVal>; memo: Vec<Memo>; depth: i64; scratch: i64; fixedShapes: bool;
+    /** The coordinates a free value was made at, each a negative Memo.lay (operandAt). */
+    places: Map<string, i64>;
+    tid: i64;
+    bufs: Vec<i64>;
+    scalars: Vec<i64>;
+    guardedStore: i64; guardedIndex: i64;
+    dims: Vec<Vec<i64>>;
+    strides: Vec<Vec<i64>>;
+    gridv: Vec<i64>;
+    ids: Vec<i64>;
+    vars: Vec<Vec<Vec<i64>>>;
+    pipes: Vec<Pipe>; piped: Vec<Piped>; asyncCopy: bool; shared: i64;
+    // Whether a matrix-core accumulator's elements 2q and 2q + 1 are side by side in a row (NVIDIA, Apple; not RDNA).
+    sidePairs: bool;
+    // Workgroup arrays of finished unpiped products, free again after the barrier each ends with (spare).
+    spare: Vec<i64>;
+    // The loads that the loop being made reads without a test: inside at every turn (codegenLoop).
+    trusted: Vec<i64>;
+    // The layout of the free value being made (emitFree), whose slice a made [1, 1] operand is read in.
+    emitting: i64; };
+/** A product whose operand blocks a loop reads ahead (`stages` turns of workgroup memory `sa`, `sb`). `slot`: a
+ * variable holding the turn's slot (turn mod stages), turned by a select instead of a remainder; `early`: variables
+ * holding the fragments of the turn's first 16 of k, loaded by the turn before. */
+type Pipe = { dot: i64; loop: i64; sa: i64; sb: i64; stages: i64; slot: i64; early: Vec<i64>; };
+/** A load a loop without a piped product reads ahead (`stages` turns of workgroup memory `smem`, rows `stride` apart),
+ * read where used from the slot that variable `slot` names; `at`: that slot's value this turn. */
+type Piped = { load: i64; loop: i64; smem: i64; stride: i64; stages: i64; slot: i64; at: i64; };
+type Place = { ok: i64; at: i64; };
+
+function elemOf(dtype: i64): i64 {
+    need(dtype === F32 || dtype === F64 || dtype === I32 || dtype === I64 || dtype === U8 || dtype === I8 || dtype === F16
+        || dtype === BF16 || dtype === FP8, `tensors of storage type ${dtype} are not tile arguments`);
+    return dtype;
+}
+/** The program as one GPU kernel: buffers, distinct dynamic shapes, needed grid extents, then scalar values.
+ * Fixed shapes omit dimension and grid arguments; their cache key owns those constants. */
+export function lowerKernel(p0: Prog, kind: string, arch: string, warps: i64, fixedShapes: bool = false): Kernel {
+    const p = fuse(p0);
+    const plan = analyze(p, hasMma(kind, arch), warps);
+    const threads = 32 * warps;
+    let k = K.kernel("tile", threads);
+    let bufs: Vec<i64> = [];
+    for (const i of range(0, p.args.length)) {
+        bufs.push(p.args[i].scalar ? -1 : k.buffer(`t${i}`, elemOf(p.args[i].dtype)));
+    }
+    let dims: Vec<Vec<i64>> = [];
+    const owners = shapeOwners(p);
+    for (const i of range(0, p.args.length)) {
+        let d: Vec<i64> = [];
+        // The last stride and unit axes are constants of irKey; the other axes are launch arguments.
+        const s = p.args[i].shape;
+        for (const axis of range(0, s.length)) {
+            d.push(!fixedShapes && dynamicAxis(s, axis)
+                ? owners[i] < i ? dims[owners[i]][axis] : k.scalar(`d${i}_${axis}`) : k.long(s[axis]));
+        }
+        dims.push(d);
+    }
+    const axes = gridParameters(p, fixedShapes); let gridv: Vec<i64> = [];
+    for (const axis of range(0, 3)) {
+        gridv.push(fixedShapes ? k.long(axis < p.grid.length ? p.grid[axis] : 1)
+            : axes.includes(axis) ? k.scalar(`g${axis}`) : k.long(1));
+    }
+    let scalars: Vec<i64> = [];
+    for (const i of range(0, p.args.length)) {
+        scalars.push(p.args[i].scalar ? scalarWord(k, k.scalar(`v${i}`), p.args[i].dtype) : -1);
+    }
+    const g0 = gridv[0]; const g1 = gridv[1];
+    const tid = k.tid(); const gid = k.gid();
+    // A linear grid's id is already the launch id; dividing it by its extent costs a 64-bit division.
+    // With `schedule.swizzle > 1`, 2D/3D grids map `(id0, id1)` in vertical strips of `swizzle` tiles along axis 0
+    // for L2 cache reuse (exact bijection over `[0..g0) x [0..g1)`, identical bits to unswizzled).
+    let ids = [gid, k.long(0), k.long(0)];
+    if (p.grid.length > 1) {
+        const first = fixedShapes ? k.long(p.grid[0]) : g0;
+        const sw = p.schedule.swizzle ?? 0;
+        if (sw > 1) {
+            const second = fixedShapes ? k.long(p.grid[1]) : g1;
+            const planeSize = k.mul(first, second);
+            const id2 = p.grid.length > 2 ? k.udiv(gid, planeSize) : k.long(0);
+            const plane = p.grid.length > 2 ? k.urem(gid, planeSize) : gid;
+            const groupM = k.long(sw);
+            const strip = k.mul(groupM, second);
+            const grp = k.udiv(plane, strip);
+            const inGrp = k.urem(plane, strip);
+            const first0 = k.mul(grp, groupM);
+            const width = k.min(groupM, k.sub(first, first0));
+            ids = [k.add(first0, k.urem(inGrp, width)), k.udiv(inGrp, width), id2];
+        } else {
+            const row = k.udiv(gid, first);
+            ids = [k.urem(gid, first), row, k.long(0)];
+            if (p.grid.length > 2) {
+                const second = fixedShapes ? k.long(p.grid[1]) : g1;
+                ids = [ids[0], k.urem(row, second), k.udiv(row, second)];
+            }
+        }
+    }
+    if (fixedShapes) {
+        for (const axis of range(0, p.grid.length)) { if (p.grid[axis] === 1) { ids[axis] = k.long(0); } }
+    }
+    let strides: Vec<Vec<i64>> = [];
+    for (const d of dims) {
+        let st: Vec<i64> = new Array(d.length).fill(0);
+        st[d.length - 1] = k.long(1);
+        let j = d.length - 2;
+        while (j >= 0) { st[j] = k.mul(st[j + 1], d[j + 1]); j -= 1; }
+        strides.push(st);
+    }
+    let vals: Vec<LVal> = []; let vars: Vec<Vec<Vec<i64>>> = [];
+    for (const n of p.nodes) { vals.push({ lay: -1, regs: [], acc: [] }); vars.push([]); }
+    let s: St = { prog: p, plan: plan, threads: threads, vals: vals, memo: [], places: new Map<string, i64>(), depth: 0, scratch: -1,
+        tid: tid, bufs: bufs, scalars: scalars, guardedStore: -1, guardedIndex: -1, dims: dims, strides: strides, gridv: gridv, ids: ids, vars: vars,
+        pipes: [], piped: [], trusted: [], emitting: -1, fixedShapes: fixedShapes,
+        asyncCopy: kind === "cuda" && hasMma(kind, arch), shared: sharedLimit(kind, arch), sidePairs: kind !== "hip", spare: [] };
+    const store = independentStore(s);
+    if (store < 0) { codegenRange(k, s, 0, p.nodes.length); }
+    else {
+        let ready: Vec<bool> = new Array(p.nodes.length).fill(false);
+        for (const offset of p.nodes[store].list) { prepareIndex(k, s, offset, ready); }
+        const shape = p.nodes[p.nodes[store].b].shape;
+        const lay = layId(s.plan.lays, blocked(shape)); const c = coordsOf(k, s, lay)[0];
+        const place = placeOf(k, s, p.nodes[store].a, p.nodes[store].list, c);
+        const active = c.own < 0 ? place.ok : k.and(place.ok, c.own);
+        s.guardedStore = store; s.guardedIndex = flatStoreIndex(s, p.nodes[store]);
+        k.when(active); codegenRange(k, s, 0, p.nodes.length); k.end();
+    }
+    const limit = sharedLimit(kind, arch);
+    need(k.sharedBytes() <= limit, `this tile program needs ${k.sharedBytes()} bytes of workgroup memory and ${arch}`
+        +" has " + `${limit}` + ": use smaller blocks");
+    return k;
+}
+/** One element per thread, with no exchange, can guard all of its work by its sole output. */
+function independentStore(s: St): i64 {
+    let store: i64 = -1;
+    for (const i of range(0, s.prog.nodes.length)) {
+        const n = s.prog.nodes[i];
+        if (n.kind === N_DOT || n.kind === N_REDUCE || n.kind === N_TRANSPOSE) { return -1; }
+        if (n.kind === N_STORE) { if (store >= 0 || n.n === 1) { return -1; } store = i; }
+    }
+    if (store < 0) { return -1; }
+    const output = s.prog.nodes[store]; const shape = s.prog.nodes[output.b].shape;
+    if (shape.length !== 2 || shape[0] * shape[1] !== s.threads) { return -1; }
+    for (const n of s.prog.nodes) {
+        if (n.kind === N_LOAD || n.kind === N_GATHER || n.kind === N_IOTA) {
+            if (!n.shape.sameItems(shape)) { return -1; }
+        }
+    }
+    for (const offset of output.list) { if (!kernelIndex(s.prog, offset)) { return -1; } }
+    return store;
+}
+function kernelIndex(p: Prog, at: i64): bool {
+    const n = p.nodes[at];
+    if (n.kind === N_INT || n.kind === N_ID || n.kind === N_GRID || n.kind === N_DIM
+        || (n.kind === N_SCALAR && n.shape.length === 0)) { return true; }
+    return n.kind === N_IOP && kernelIndex(p, n.a) && kernelIndex(p, n.b);
+}
+function prepareIndex(k: mut Kernel, s: mut St, at: i64, ready: mut Vec<bool>): void {
+    if (ready[at]) { return; }
+    const n = s.prog.nodes[at];
+    if (n.kind === N_IOP) { prepareIndex(k, s, n.a, ready); prepareIndex(k, s, n.b, ready); }
+    codegenNode(k, s, at); ready[at] = true;
+}
+function scalarWord(k: mut Kernel, word: i64, dtype: i64): i64 {
+    if (dtype === F32) { return k.bits(K.F32, k.to(K.I32, word)); }
+    if (dtype === F64) { return k.bits(K.F64, word); }
+    return k.to(dtype, word);
+}
+/** Embed a scalar Tile expression in an existing kernel, binding its scalar parameters to existing registers. */
+export function lowerScalar(k: mut Kernel, expression: Tile, bindings: Vec<i64>): i64 {
+    const p = Memory.load(expression._r); const result = expression._node;
+    let values: Vec<i64> = [];
+    for (const n of p.nodes) {
+        let value: i64 = -1;
+        need(n.shape.sameItems([1, 1]), "a scalar Tile expression has scalar values only");
+        if (n.kind === N_SCALAR) {
+            value = bindings[p.args[n.a].binding];
+            need(k.code[value].t === n.dtype, "a scalar Tile binding has its declared computation type");
+        } else if (n.kind === N_FULL) {
+            value = n.dtype === F64 ? k.double(n.x) : n.dtype === I64 || n.dtype === I32 ? number(k, n.dtype, n.n) : k.float(n.x);
+        } else if (n.kind === N_ALIAS) { value = values[n.a]; }
+        else if (n.kind === N_UNARY || n.kind === N_CAST) { value = applyUnary(k, n, values[n.a]); }
+        else if (n.kind === N_BINARY) {
+            const fused = fusedProduct(p, n);
+            if (fused.length > 0) {
+                const product = p.nodes[fused[0]]; value = k.fma(values[product.a], values[product.b], values[fused[1]]);
+            } else { value = applyBinaryAt(k, p, n, values[n.a], values[n.b], false); }
+        } else if (n.kind === N_SELECT) {
+            value = k.select(k.ne(values[n.a], k.float(0)), values[n.b], values[n.c]);
+        } else { need(false, "a scalar Tile expression takes only scalar inputs and elementwise math"); }
+        values.push(value);
+    }
+    need(result >= 0 && result < values.length, "a scalar Tile result names a value"); return values[result];
+}
+function uni(v: i64): LVal { return { lay: L_UNI, regs: [v], acc: [] }; }
+function countOf(s: St, lay: i64): i64 {
+    const l = s.plan.lays[lay];
+    if (l.kind === L_UNI) { return 1; }
+    if (l.kind === L_SLC) { return countOf(s, l.parent); }
+    if (l.kind === L_MMA) { const wn = s.plan.warps / l.wm; return (l.rows / (16 * l.wm)) * (l.cols / (16 * wn)) * 8; }
+    const e = l.rows * l.cols;
+    if (e >= s.threads) { return e / s.threads; }
+    return 1;
+}
+/** Each register's coordinates in `lay` (made again where they are used: the GPU's compiler merges repeats). */
+function coordsOf(k: mut Kernel, s: St, lay: i64): Vec<Coord> {
+    const l = s.plan.lays[lay]; const t = s.tid;
+    let out: Vec<Coord> = [];
+    if (l.kind === L_SLC) {
+        const parent = coordsOf(k, s, l.parent);
+        const zero = k.long(0);
+        for (const c of parent) {
+            let row = c.row; let col = c.col; let first: i64 = -1;
+            if (l.axis === 1) { col = zero; first = k.eq(c.col, zero); }
+            else if (l.axis === 0) { row = zero; first = k.eq(c.row, zero); }
+            else { row = zero; col = zero; first = k.and(k.eq(c.row, zero), k.eq(c.col, zero)); }
+            let own = first; if (c.own >= 0) { own = k.and(c.own, first); }
+            out.push({ row: row, col: col, own: own, run: l.axis === 0 ? c.run : 0 });
+        }
+        return out;
+    }
+    if (l.kind === L_MMA) {
+        const wn = s.plan.warps / l.wm; const fm = l.rows / (16 * l.wm); const fn = l.cols / (16 * wn);
+        const w = k.ushr(t, k.long(5));
+        const rowBase = k.mul(k.udiv(w, k.long(wn)), k.long(l.rows / l.wm));
+        const colBase = k.mul(k.urem(w, k.long(wn)), k.long(l.cols / wn));
+        for (const q of range(0, fm * fn)) {
+            for (const r of range(0, 8)) {
+                out.push({ row: k.add(k.add(rowBase, k.long(16 * (q / fn))), k.mmaRow(r)),
+                    col: k.add(k.add(colBase, k.long(16 * (q % fn))), k.mmaCol(r)), own: -1, run: 0 });
+            }
+        }
+        return out;
+    }
+    assert(l.kind === L_BLK);
+    const e = l.rows * l.cols;
+    let n: i64 = 1; let base: i64 = 0; let own: i64 = -1;
+    if (e >= s.threads) { n = e / s.threads; base = k.shl(t, k.long(log2(n))); }
+    else { const live = k.lt(t, k.long(e)); base = k.select(live, t, k.long(e - 1)); own = live; }
+    if (l.rows === 1 && n > 8) {
+        // One row: 8 consecutive elements a thread (16 bytes of BF16), threads side by side, so a warp's loads coalesce.
+        const col = k.shl(t, k.long(3));
+        for (const v of range(0, n)) {
+            const at = v / 8 * 8 * s.threads + v % 8;
+            out.push({ row: k.long(0), col: at === 0 ? col : k.add(col, k.long(at)), own: own, run: v % 8 === 0 ? 8 : 0 });
+        }
+        return out;
+    }
+    // A thread's n elements are consecutive from a multiple of n: one row and column made once, then constants (a
+    // shift and a mask an element made the GPU's compiler redo the address of each).
+    const row = l.rows === 1 ? k.long(0) : k.ushr(base, k.long(log2(l.cols)));
+    const col = l.rows === 1 ? base : k.and(base, k.long(l.cols - 1));
+    for (const v of range(0, n)) {
+        if (v === 0) { out.push({ row: row, col: col, own: own, run: n <= l.cols ? n : l.cols }); }
+        else if (n <= l.cols) { out.push({ row: row, col: k.add(col, k.long(v)), own: own, run: 0 }); }
+        else {
+            const run = v % l.cols === 0 ? l.cols : 0;
+            out.push({ row: k.add(row, k.long(v / l.cols)), col: k.long(v % l.cols), own: own, run: run });
+        }
+    }
+    return out;
+}
+function ensureScratch(k: mut Kernel, s: mut St, count: i64, elem: i64 = K.E_F32): void {
+    if (s.scratch < 0 || k.shared[s.scratch].elem !== elem) { s.scratch = k.workgroup(elem, count); return; }
+    if (k.shared[s.scratch].count < count) { k.shared[s.scratch].count = count; }
+}
+function replicate(v: i64, count: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const i of range(0, count)) { out.push(v); }
+    return out;
+}
+function extracted(k: mut Kernel, acc: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const a of acc) { for (const r of range(0, 8)) { out.push(k.mmaGet(a, r)); } }
+    return out;
+}
+/** Node x's values in layout `lay`: its own, a free value made there, or moved through workgroup memory. */
+function valueIn(k: mut Kernel, s: mut St, x: i64, lay: i64): LVal {
+    for (const m of s.memo) { if (m.node === x && m.lay === lay) { return m.val; } }
+    const nat = s.plan.natural[x];
+    if (nat === lay) {
+        const v = s.vals[x];
+        if (v.regs.length > 0 || v.acc.length === 0) { return v; }
+        const out: LVal = { lay: lay, regs: extracted(k, v.acc), acc: v.acc };
+        s.memo.push({ node: x, lay: lay, depth: s.depth, val: out });
+        return out;
+    }
+    if (nat === L_UNI) {
+        const u = s.vals[x].regs[0];
+        return { lay: lay, regs: replicate(u, countOf(s, lay)), acc: [] };
+    }
+    need(s.plan.lays[lay].kind !== L_UNI, "internal: a varying value asked for as uniform");
+    let regs: Vec<i64> = [];
+    if (s.plan.free[x]) { regs = freeIn(k, s, x, lay, coordsOf(k, s, lay)); }
+    else {
+        regs = sharedSlice(s, nat, lay, s.vals[x].regs);
+        if (regs.length === 0) { regs = convert(k, s, x, lay, false); }
+    }
+    const out: LVal = { lay: lay, regs: regs, acc: [] };
+    s.memo.push({ node: x, lay: lay, depth: s.depth, val: out });
+    return out;
+}
+/** Registers of Slice `to` read from the same reduction in Slice `from`, when both slice Mma layouts whose fragments
+ * hold the kept rows (axis 1) or columns (axis 0) alike: a row's value in one product's fragments is in the same
+ * registers in another's (online softmax rescales its output by the scores' row maxima). Empty when they differ. */
+function sharedSlice(s: St, from: i64, to: i64, regs: Vec<i64>): Vec<i64> {
+    const a = s.plan.lays[from]; const b = s.plan.lays[to];
+    if (a.kind !== L_SLC || b.kind !== L_SLC || a.axis !== b.axis || a.axis > 1) { return []; }
+    const pa = s.plan.lays[a.parent]; const pb = s.plan.lays[b.parent];
+    if (pa.kind !== L_MMA || pb.kind !== L_MMA || pa.wm !== pb.wm) { return []; }
+    if ((a.axis === 1 && pa.rows !== pb.rows) || (a.axis === 0 && pa.cols !== pb.cols)) { return []; }
+    const wn = s.plan.warps / pa.wm;
+    const fna = pa.cols / (16 * wn);
+    const fnb = pb.cols / (16 * wn);
+    const fmb = pb.rows / (16 * pb.wm);
+    let out: Vec<i64> = [];
+    for (const q of range(0, fmb * fnb)) {
+        // The first fragment of `from` with the same kept fragment index.
+        let src = (q / fnb) * fna; if (a.axis === 0) { src = q % fnb; }
+        for (const r of range(0, 8)) { out.push(regs[src * 8 + r]); }
+    }
+    return out;
+}
+/** Moves node x's values from its layout to `dst` through workgroup memory (`swap`: dst is x transposed). */
+function convert(k: mut Kernel, s: mut St, x: i64, dst: i64, swap: bool): Vec<i64> {
+    const nat = s.plan.natural[x];
+    const src = valueIn(k, s, x, nat);
+    const from = coordsOf(k, s, nat);
+    const shape = s.prog.nodes[x].shape; const C = shape[1];
+    ensureScratch(k, s, shape[0] * C, k.code[src.regs[0]].t);
+    const sc = s.scratch;
+    for (const i of range(0, from.length)) {
+        const at = k.add(k.mul(from[i].row, k.long(C)), from[i].col);
+        if (from[i].own >= 0) {
+            k.when(from[i].own);
+            k.sstore(sc, at, src.regs[i]);
+            k.end();
+        } else {
+            k.sstore(sc, at, src.regs[i]);
+        }
+    }
+    k.barrier();
+    const to = coordsOf(k, s, dst);
+    let out: Vec<i64> = [];
+    for (const c of to) {
+        let at = k.add(k.mul(c.row, k.long(C)), c.col);
+        if (swap) { at = k.add(k.mul(c.col, k.long(C)), c.row); }
+        out.push(k.sload(sc, at));
+    }
+    k.barrier();
+    return out;
+}
+/** Coordinates as an operand of `shape` sees them: a size-1 dimension reads its element 0. */
+function narrowed(k: mut Kernel, coords: Vec<Coord>, shape: Vec<i64>): Vec<Coord> {
+    if (shape[0] !== 1 && shape[1] !== 1) { return coords; }
+    let out: Vec<Coord> = [];
+    const zero = k.long(0);
+    for (const c of coords) {
+        let row = c.row; if (shape[0] === 1) { row = zero; }
+        let col = c.col; if (shape[1] === 1) { col = zero; }
+        out.push({ row: row, col: col, own: c.own, run: shape[1] === 1 ? 0 : c.run });
+    }
+    return out;
+}
+function operandAt(k: mut Kernel, s: mut St, o: i64, coords: Vec<Coord>): Vec<i64> {
+    const nat = s.plan.natural[o];
+    if (nat === L_UNI) { return replicate(s.vals[o].regs[0], coords.length); }
+    const shape = s.prog.nodes[o].shape;
+    // A made [1, 1] value (a whole reduction), read as the value being made reads one: in its layout's slice.
+    if (!s.plan.free[o] && shape[0] === 1 && shape[1] === 1 && s.emitting >= 0) {
+        const sl = layId(s.plan.lays, { kind: L_SLC, rows: 1, cols: 1, parent: s.emitting, axis: 2, wm: 0 });
+        return replicate(valueIn(k, s, o, sl).regs[0], coords.length);
+    }
+    need(s.plan.free[o], "internal: a free value over a made one");
+    // A free value used twice at the same coordinates is made once: without this, each use of a shared expression made
+    // it again, and a kernel of a few hundred math nodes (a projection of Gaussians) grew to millions of instructions.
+    // The key is the coordinates before narrowing (narrowed makes a new zero register each time); the memo's scopes
+    // (loop turns, branches) are valueIn's.
+    let key = `${o}`;
+    for (const c of coords) { key = `${key}|${shape[0] === 1 ? -1 : c.row},${shape[1] === 1 ? -1 : c.col},${c.own},${shape[1] === 1 ? 0 : c.run}`; }
+    let place = s.places.get(key) ?? 0;
+    if (place === 0) { place = -2 - s.places.size; s.places.set(key, place); }
+    for (const m of s.memo) { if (m.node === o && m.lay === place) { return m.val.regs; } }
+    const regs = emitFree(k, s, o, narrowed(k, coords, shape));
+    s.memo.push({ node: o, lay: place, depth: s.depth, val: { lay: -1, regs: regs, acc: [] } });
+    return regs;
+}
+/** The free value x at coordinates `cs` of layout `lay`. */
+function freeIn(k: mut Kernel, s: mut St, x: i64, lay: i64, cs: Vec<Coord>): Vec<i64> {
+    const outer = s.emitting; s.emitting = lay; const regs = emitFree(k, s, x, cs); s.emitting = outer; return regs;
+}
+/** Broadcast coordinates repeat registers. Reuse their loads before asking a backend to eliminate them. */
+function previousCoord(coords: Vec<Coord>, at: i64): i64 {
+    for (const j of range(0, at)) {
+        if (coords[j].row === coords[at].row && coords[j].col === coords[at].col) { return j; }
+    }
+    return -1;
+}
+/** A free node's values at `coords`. */
+function emitFree(k: mut Kernel, s: mut St, x: i64, coords: Vec<Coord>): Vec<i64> {
+    const n = s.prog.nodes[x];
+    let out: Vec<i64> = [];
+    if (n.kind === N_GATHER) {
+        const indices = operandAt(k, s, n.b, coords);
+        return gatherValues(k, s, n, indices);
+    }
+    if (n.kind === N_LOAD) {
+        const q = pipedOf(s, x);
+        if (q >= 0) {
+            // Piped: this turn's block is in its slot, zeros past the tensor's edge.
+            const pp = s.piped[q]; const base = k.mul(pp.at, k.long(n.shape[0] * pp.stride));
+            const e = k.shared[pp.smem].elem; const per = 16 / K.sizeOf(e);
+            const wide = (e === K.E_F32 || e === K.E_BF16 || e === K.E_F16) && n.shape[1] % per === 0 && pp.stride % per === 0;
+            let i = 0;
+            while (i < coords.length) {
+                const c = coords[i];
+                const prior = previousCoord(coords, i);
+                if (prior >= 0) { out.push(out[prior]); i += 1; continue; }
+                const at = k.add(base, k.add(k.mul(c.row, k.long(pp.stride)), c.col));
+                if (!wide || c.run < per || c.run % per !== 0) { out.push(k.sload(pp.smem, at)); i += 1; continue; }
+                // A run of columns from a multiple of 16 bytes: 16 bytes a load, not an element.
+                for (const part of range(0, c.run / per)) {
+                    unpacked(k, e, k.sload4(pp.smem, part === 0 ? at : k.add(at, k.long(part * per))), out);
+                }
+                i += c.run;
+            }
+            return out;
+        }
+        const e = k.params[s.bufs[n.a]].elem; const per = 16 / K.sizeOf(e);
+        const wide = e === K.E_F32 || e === K.E_BF16 || e === K.E_F16;
+        let i = 0;
+        while (i < coords.length) {
+            const c = coords[i];
+            const prior = previousCoord(coords, i);
+            if (prior >= 0) { out.push(out[prior]); i += 1; continue; }
+            if (!wide || c.run < per || c.run % per !== 0) {
+                // A trusted load (codegenLoop) is inside at every turn: no test.
+                const trusted = s.trusted.includes(x);
+                out.push(trusted ? k.load(s.bufs[n.a], placeOf(k, s, n.a, n.list, c).at) : loadElement(k, s, n, c));
+                i += 1; continue;
+            }
+            // A run of columns: 16 bytes a load where the run is inside and its start on 16 bytes, else elements.
+            const head = placeOf(k, s, n.a, n.list, c);
+            // Inside at every turn (codegenLoop): no test, so the GPU's compiler can unroll the loop.
+            if (s.trusted.includes(x)) {
+                wideLoads(k, s.bufs[n.a], head.at, c.run / per, e, out); i += c.run; continue;
+            }
+            const last: Coord = { row: c.row, col: k.add(c.col, k.long(c.run - 1)), own: -1, run: 0 };
+            const tail = placeOf(k, s, n.a, n.list, last);
+            const fast = k.and(k.and(head.ok, tail.ok), k.eq(k.and(head.at, k.long(per - 1)), k.long(0)));
+            let vars: Vec<i64> = [];
+            for (const j of range(0, c.run)) { vars.push(k.variable(k.float(0))); }
+            k.when(fast);
+            let got: Vec<i64> = []; wideLoads(k, s.bufs[n.a], head.at, c.run / per, e, got);
+            for (const j of range(0, c.run)) { k.set(vars[j], got[j]); }
+            k.otherwise();
+            for (const j of range(0, c.run)) {
+                const at = coords[i + j];
+                k.set(vars[j], loadElement(k, s, n, { row: at.row, col: at.col, own: at.own, run: 0 }));
+            }
+            k.end();
+            for (const v of vars) { out.push(k.get(v)); }
+            i += c.run;
+        }
+        return out;
+    }
+    if (n.kind === N_IOTA) {
+        for (const c of coords) {
+            out.push(k.to(n.dtype, n.a === 0 ? c.row : c.col));
+        }
+        return out;
+    }
+    if (n.kind === N_ALIAS) { return operandAt(k, s, n.a, coords); }
+    if (n.kind === N_UNARY || n.kind === N_CAST) {
+        const a = operandAt(k, s, n.a, coords);
+        for (const v of a) { out.push(applyUnary(k, n, v)); }
+        return out;
+    }
+    if (n.kind === N_TRANSPOSE) {
+        let swapped: Vec<Coord> = [];
+        for (const c of coords) { swapped.push({ row: c.col, col: c.row, own: c.own, run: 0 }); }
+        return operandAt(k, s, n.a, swapped);
+    }
+    if (n.kind === N_BINARY) {
+        const parts = alignedIndexParts(s.prog, n, s.fixedShapes);
+        if (parts.length > 0) {
+            if (n.op === B_REM) { return operandAt(k, s, parts[2], coords); }
+            const block = indexOf(s, parts[0]);
+            return replicate(parts[1] === 1 ? block : k.mul(block, k.long(parts[1])), coords.length);
+        }
+        const f = fusedProduct(s.prog, n);
+        if (f.length > 0) {
+            const d = s.prog.nodes[f[0]];
+            const p = operandAt(k, s, d.a, coords); const q = operandAt(k, s, d.b, coords);
+            const c = operandAt(k, s, f[1], coords);
+            for (const j of range(0, c.length)) { out.push(k.fma(p[j], q[j], c[j])); }
+            return out;
+        }
+        const a = operandAt(k, s, n.a, coords); const b = operandAt(k, s, n.b, coords);
+        for (const i of range(0, a.length)) { out.push(applyBinaryAt(k, s.prog, n, a[i], b[i], s.fixedShapes)); }
+        return out;
+    }
+    assert(n.kind === N_SELECT);
+    const m = operandAt(k, s, n.a, coords);
+    if (readsMemory(s.prog, n.b) || readsMemory(s.prog, n.c)) {
+        for (const i of range(0, coords.length)) {
+            // Each branch evaluates one coordinate; the parent layout's vector run does not accompany it.
+            const at: Coord = {...coords[i], run: 0};
+            const value = k.variable(number(k, K.valueOf(n.dtype), 0));
+            // Values made in a branch are not made on the other path: the memo forgets them after each branch.
+            const before = s.memo.length;
+            k.when(k.ne(m[i], k.float(0)));
+            k.set(value, operandAt(k, s, n.b, [at])[0]); s.memo = s.memo.slice(0, before);
+            k.otherwise(); k.set(value, operandAt(k, s, n.c, [at])[0]); s.memo = s.memo.slice(0, before); k.end();
+            out.push(k.get(value));
+        }
+        return out;
+    }
+    const y = operandAt(k, s, n.b, coords);
+    const z = operandAt(k, s, n.c, coords);
+    for (const i of range(0, m.length)) { out.push(k.select(k.ne(m[i], k.float(0)), y[i], z[i])); }
+    return out;
+}
+/** Free expressions contain no exchanges: a selection can avoid the unchosen branch's reads and math. */
+function readsMemory(p: Prog, at: i64): bool {
+    let seen: Vec<bool> = new Array(p.nodes.length).fill(false); return readsFrom(p, at, seen);
+}
+/** readsMemory with each node walked once: a shared expression is a DAG, and a walk of its paths is exponential in
+ * its depth. */
+function readsFrom(p: Prog, at: i64, seen: mut Vec<bool>): bool {
+    if (seen[at]) { return false; }
+    seen[at] = true;
+    const n = p.nodes[at];
+    if (n.kind === N_LOAD || n.kind === N_GATHER) { return true; }
+    if (n.kind !== N_BINARY && n.kind !== N_UNARY && n.kind !== N_CAST && n.kind !== N_SELECT && n.kind !== N_ALIAS) { return false; }
+    for (const operand of operandsOf(n)) { if (readsFrom(p, operand, seen)) { return true; } }
+    return false;
+}
+/** Masks are F32 1 and 0 in registers: a compare selects them, and is, or and not are mul, max and 1 - x. */
+function applyBinary(k: mut Kernel, op: i64, a: i64, b: i64): i64 {
+    if (op === B_ADD) { return k.add(a, b); }
+    if (op === B_SUB) { return k.sub(a, b); }
+    if (op === B_MUL || op === B_AND) { return k.mul(a, b); }
+    if (op === B_DIV) { return k.div(a, b); }
+    if (op === B_REM) { return k.rem(a, b); }
+    if (op === B_GELU_GRAD) { return k.geluGrad(a, b); }
+    if (op === B_GELU_ERF_GRAD) { return k.geluErfGrad(a, b); }
+    if (op === B_MAX || op === B_OR) { return k.max(a, b); }
+    if (op === B_MIN) { return k.min(a, b); }
+    const c = op === B_LT ? k.lt(a, b) : op === B_LE ? k.le(a, b) : op === B_GT ? k.gt(a, b) : op === B_GE ? k.ge(a, b)
+        : op === B_EQ ? k.eq(a, b) : k.ne(a, b);
+    return k.select(c, k.float(1), k.float(0));
+}
+function applyBinaryAt(k: mut Kernel, p: Prog, n: Node, a: i64, b: i64, fixed: bool): i64 {
+    if ((n.dtype === I64 || n.dtype === I32) && (n.op === B_DIV || n.op === B_REM)) {
+        const x = tileIndexBounds(p, n.a, fixed); const y = tileIndexBounds(p, n.b, fixed); const d = p.nodes[n.b];
+        const fits = n.dtype === I32 || (x.length > 0 && x[0] > -2147483648 && x[1] < 2147483648);
+        if (d.kind === N_FULL && d.n > 0 && fits) { return byConstant(k, a, d.n, n.op === B_REM, x.length > 0 && x[0] >= 0); }
+        if (x.length > 0 && y.length > 0 && x[0] >= 0 && y[0] > 0) {
+            return n.op === B_DIV ? k.udiv(a, b) : k.urem(a, b);
+        }
+    }
+    if (n.op === B_XOR || n.op === B_BITAND) { return n.op === B_XOR ? k.xor(a, b) : k.and(a, b); }
+    if (n.op === B_SHL || n.op === B_SHR) {
+        const count = k.and(b, n.dtype === I32 ? k.int(31) : k.long(63));
+        return n.op === B_SHL ? k.shl(a, count) : k.shr(a, count);
+    }
+    if (n.op === B_MULHI) { return k.ushr(k.mul(a, b), k.long(32)); }
+    if (n.op === B_MULLO) { return k.and(k.mul(a, b), k.long(4294967295)); }
+    return applyBinary(k, n.op, a, b);
+}
+/** a / d or a % d, truncated, for |a| below 2^31 and a constant d > 0, in a's type: a multiply and a shift in 64 bits
+ * (Granlund and Montgomery, N = 31: m = ceil(2^(31 + l) / d), l = ceil(log2 d)), never a division. */
+function byConstant(k: mut Kernel, a: i64, d: i64, rem: bool, nonNegative: bool): i64 {
+    const t = k.code[a].t; const x = t === K.I64 ? a : k.to(K.I64, a);
+    let l: i64 = 0; let p2: i64 = 1; while (p2 < d) { p2 = p2 * 2; l += 1; }
+    const negative = nonNegative ? -1 : k.lt(x, k.long(0));
+    const size = nonNegative ? x : k.select(negative, k.sub(k.long(0), x), x);
+    let q = p2 === d ? k.ushr(size, k.long(l)) : k.ushr(k.mul(size, k.long((p2 * 2147483648 + d - 1) / d)), k.long(31 + l));
+    if (!nonNegative) { q = k.select(negative, k.sub(k.long(0), q), q); }
+    const r = rem ? k.sub(x, k.mul(q, k.long(d))) : q;
+    return t === K.I64 ? r : k.to(t, r);
+}
+function applyUnary(k: mut Kernel, n: Node, x: i64): i64 {
+    if (n.kind === N_CAST) {
+        const dtype = K.valueOf(n.dtype);
+        const value = k.code[x].t === dtype ? x : k.to(dtype, x);
+        return dtype === K.F32 ? k.roundTo(n.dtype, value) : value;
+    }
+    const op = n.op;
+    if (op === U_NEG) { return k.neg(x); } if (op === U_ABS) { return k.abs(x); } if (op === U_EXP) { return k.exp(x); }
+    if (op === U_LOG) { return k.log(x); }
+    if (op === U_SQRT) { return k.sqrt(x); }
+    if (op === U_RSQRT) { return k.div(k.float(1), k.sqrt(x)); }
+    if (op === U_SIGMOID) { return k.sigmoid(x); }
+    if (op === U_TANH) { return k.tanh(x); }
+    if (op === U_GELU) { return k.gelu(x); }
+    if (op === U_GELU_ERF) { return k.geluErf(x); } if (op === U_FLOOR) { return k.floor(x); }
+    if (op === U_SIN) { return k.sin(x); } if (op === U_RINT) { return k.rint(x); } if (op === U_EXP2) { return k.exp2(x); }
+    if (op === U_NOT) { return k.sub(k.float(1), x); }
+    assert(op === U_RELU);
+    // relu(NaN) is 0, as the CPU's: max takes the number.
+    return k.max(x, k.float(0));
+}
+function applyReduce(k: mut Kernel, op: i64, a: i64, b: i64): i64 {
+    if (op === R_SUM) { return k.add(a, b); } if (op === R_MAX) { return k.max(a, b); }
+    return k.min(a, b);
+}
+function gatherValues(k: mut Kernel, s: St, n: Node, indices: Vec<i64>): Vec<i64> {
+    const shape = s.prog.args[n.a].shape;
+    let length: i64 = -1;
+    for (const axis of range(0, shape.length)) {
+        if (shape[axis] !== 1) { length = length < 0 ? s.dims[n.a][axis] : k.mul(length, s.dims[n.a][axis]); }
+    }
+    if (length < 0) { length = k.long(1); }
+    let extent: i64 = 1; let constant = true;
+    for (const axis of range(0, shape.length)) {
+        const d = shape[axis];
+        if ((!s.fixedShapes && dynamicAxis(shape, axis)) || d < 0 || (d > 0 && extent > 9223372036854775807 / d)) { constant = false; break; }
+        extent = extent * d;
+    }
+    const bounds = tileIndexBounds(s.prog, n.b, s.fixedShapes);
+    const nonnegative = bounds.length > 0 && bounds[0] >= 0;
+    const whole = (constant && nonnegative && bounds[1] < extent) || insideStoreRows(s, n);
+    let out: Vec<i64> = [];
+    for (const at of indices) {
+        if (whole) { out.push(k.load(s.bufs[n.a], at)); continue; }
+        let ok = k.lt(at, length); if (!nonnegative) { ok = k.and(k.ge(at, k.long(0)), ok); }
+        const v = k.variable(number(k, K.valueOf(n.dtype), 0));
+        k.when(ok); k.set(v, k.load(s.bufs[n.a], at)); k.end();
+        out.push(k.get(v));
+    }
+    return out;
+}
+/** A flat store bounds its exact offset + lane index, independent of the physical thread layout. */
+function flatStoreIndex(s: St, store: Node): i64 {
+    const a = s.prog.args[store.a];
+    if (a.shape.length !== 1 || a.block.length !== 1) { return -1; }
+    for (const at of range(0, s.prog.nodes.length)) {
+        const n = s.prog.nodes[at];
+        if (n.kind !== N_BINARY || n.op !== B_ADD || n.dtype !== I64) { continue; }
+        for (const side of range(0, 2)) {
+            const lane = s.prog.nodes[side === 0 ? n.a : n.b]; const base = s.prog.nodes[side === 0 ? n.b : n.a];
+            if (lane.kind === N_IOTA && lane.a === 1 && lane.shape.sameItems([1, a.block[0]])
+                && base.kind === N_SPLAT && sameIndex(s.prog, base.a, store.list[0])) { return at; }
+        }
+    }
+    return -1;
+}
+/** scale * variable + [low, high], with overflow excluded by the caller's exact index bounds. */
+function affineTileRange(p: Prog, at: i64, variable: i64): Vec<i64> {
+    if (at === variable) { return [1, 0, 0]; }
+    const n = p.nodes[at];
+    if (n.kind === N_FULL && n.dtype === I64 && n.n >= 0) { return [0, n.n, n.n]; }
+    if (n.kind !== N_BINARY || (n.op !== B_ADD && n.op !== B_MUL)) { return []; }
+    const a = affineTileRange(p, n.a, variable); const b = affineTileRange(p, n.b, variable);
+    if (a.length === 0 || b.length === 0) { return []; }
+    let op = I_ADD; let left = a; let right = b;
+    if (n.op === B_MUL) {
+        op = I_MUL;
+        if (b[0] === 0 && b[1] === b[2]) { right = [b[1], b[1], b[1]]; }
+        else if (a[0] === 0 && a[1] === a[2]) { left = b; right = [a[1], a[1], a[1]]; }
+        else { return []; }
+    }
+    let result: Vec<i64> = [];
+    for (const i of range(0, 3)) {
+        const bounds = arithmeticBounds(op, [left[i], left[i]], [right[i], right[i]]);
+        if (bounds.length === 0) { return []; } result.push(bounds[0]);
+    }
+    return result;
+}
+/** Shared row dimensions prove row * stride + column inside, under that row's output guard. */
+function insideStoreRows(s: St, n: Node): bool {
+    if (s.guardedStore < 0 || s.guardedIndex < 0 || tileIndexBounds(s.prog, n.b, s.fixedShapes).length === 0) { return false; }
+    const out = s.prog.args[s.prog.nodes[s.guardedStore].a]; const input = s.prog.args[n.a];
+    if (input.shapeBinding !== out.shapeBinding || input.shape.length < 1 || out.shape.length !== 1) { return false; }
+    let stride: i64 = 1;
+    for (const axis of range(1, input.shape.length)) {
+        if ((!s.fixedShapes && dynamicAxis(input.shape, axis)) || input.shape[axis] < 1
+            || stride > 9223372036854775807 / input.shape[axis]) { return false; }
+        stride *= input.shape[axis];
+    }
+    const affine = affineTileRange(s.prog, n.b, s.guardedIndex);
+    return affine.length > 0 && affine[0] === stride && affine[1] >= 0 && affine[2] < stride;
+}
+/** Where element (row, col) of a block at `offsets` is in argument `arg`, and whether it is inside the tensor. */
+function placeOf(k: mut Kernel, s: St, arg: i64, offsets: Vec<i64>, c: Coord): Place {
+    let offs: Vec<i64> = [];
+    for (const o of offsets) { offs.push(s.vals[o].regs[0]); }
+    const a = s.prog.args[arg]; const lead = a.shape.length - a.block.length;
+    let nonnegative = true;
+    for (const axis of range(0, offsets.length)) {
+        const bounds = indexBounds(s.prog, offsets[axis], s.fixedShapes);
+        const width = axis < lead ? 1 : a.block[axis - lead];
+        nonnegative = nonnegative && bounds.length > 0 && bounds[0] >= 0 && bounds[1] <= 9223372036854775807 - (width - 1);
+    }
+    return placeAt(k, s, arg, offs, c, wholeBlock(s, arg, offsets), nonnegative);
+}
+/** As placeOf, the block's element offsets given as values. */
+function placeAt(k: mut Kernel, s: St, arg: i64, offs: Vec<i64>, c: Coord, trusted: bool = false, nonnegative: bool = false): Place {
+    const dims = s.dims[arg]; const strides = s.strides[arg]; const rank = dims.length;
+    const blocked2 = s.prog.args[arg].block.length === 2;
+    let extent: i64 = 1; let narrow = trusted;
+    for (const d of s.prog.args[arg].shape) {
+        if (d < 1 || d > 2147483647 / extent) { narrow = false; break; }
+        extent = extent * d;
+    }
+    let ok: i64 = -1; let at: i64 = -1;
+    for (const d of range(0, rank)) {
+        let pos = offs[d];
+        if (d === rank - 1) { pos = k.add(pos, c.col); }
+        if (d === rank - 2 && blocked2) { pos = k.add(pos, c.row); }
+        let inside = trusted ? k.truth(true) : k.lt(pos, dims[d]);
+        if (!trusted && !nonnegative) { inside = k.and(k.ge(pos, k.long(0)), inside); }
+        if (ok < 0) { ok = inside; } else { ok = k.and(ok, inside); }
+        let term = narrow ? k.to(K.I32, pos) : pos;
+        if (d < rank - 1) { term = k.mul(term, narrow ? k.to(K.I32, strides[d]) : strides[d]); }
+        if (at < 0) { at = term; } else { at = k.add(at, term); }
+    }
+    return { ok: ok, at: narrow ? wideIndex(k, at) : at };
+}
+/** Conservative bounds of a uniform index: exact extents when fixed, GPU id ranges and unknown dimensions otherwise.
+ * Unknown, overflowing arithmetic, or a loop that runs no turns is empty. */
+function indexBounds(p: Prog, at: i64, fixed: bool = true): Vec<i64> {
+    const n = p.nodes[at];
+    const limit: i64 = 9223372036854775807;
+    if (n.kind === N_INT) { return [n.n, n.n]; }
+    // GPU workgroup ids are unsigned 32-bit values, also after a grid's decomposition.
+    if (n.kind === N_ID) { return !fixed ? [0, 4294967295] : p.grid[n.a] > 0 ? [0, p.grid[n.a] - 1] : []; }
+    if (n.kind === N_GRID) { return fixed ? [p.grid[n.a], p.grid[n.a]] : [0, limit]; }
+    if (n.kind === N_DIM) {
+        const shape = p.args[n.a].shape; const d = shape[n.b];
+        return fixed || !dynamicAxis(shape, n.b) ? [d, d] : [0, limit];
+    }
+    if (n.kind === N_LOOP_INDEX) {
+        const loop = p.nodes[n.a]; const a = indexBounds(p, loop.a, fixed); const b = indexBounds(p, loop.b, fixed);
+        if (a.length === 0 || b.length === 0 || b[1] <= a[0]) { return []; }
+        return [a[0], b[1] - 1];
+    }
+    if (n.kind !== N_IOP) { return []; }
+    const a = indexBounds(p, n.a, fixed); const b = indexBounds(p, n.b, fixed);
+    return arithmeticBounds(n.op, a, b);
+}
+function arithmeticBounds(op: i64, a: Vec<i64>, b: Vec<i64>): Vec<i64> {
+    const limit: i64 = 9223372036854775807;
+    if (a.length === 0 || b.length === 0 || a[0] < 0 || b[0] < 0) { return []; }
+    if (op === I_ADD) {
+        if (a[1] > limit - b[1]) { return []; }
+        return [a[0] + b[0], a[1] + b[1]];
+    }
+    if (op === I_SUB) { return [a[0] - b[1], a[1] - b[0]]; }
+    if (op === I_MUL) {
+        if (b[1] > 0 && a[1] > limit / b[1]) { return []; }
+        return [a[0] * b[0], a[1] * b[1]];
+    }
+    if (op === I_DIV && b[0] === b[1] && b[0] > 0) { return [a[0] / b[0], a[1] / b[0]]; }
+    if (op === I_REM && b[0] === b[1] && b[0] > 0) { return [0, b[0] - 1]; }
+    return [];
+}
+/** Bounds of exact per-element indices, without treating a large integer as an F32 value. */
+function tileIndexBounds(p: Prog, at: i64, fixed: bool = true): Vec<i64> {
+    const n = p.nodes[at];
+    if (n.dtype !== I64 && n.dtype !== I32) { return []; }
+    if (n.kind === N_FULL) { return [n.n, n.n]; }
+    if (n.kind === N_SPLAT) { return indexBounds(p, n.a, fixed); }
+    if (n.kind === N_IOTA) { return [0, n.shape[n.a] - 1]; }
+    if (n.kind !== N_BINARY) { return []; }
+    let op: i64 = 0;
+    if (n.op === B_ADD) { op = I_ADD; } else if (n.op === B_SUB) { op = I_SUB; }
+    else if (n.op === B_MUL) { op = I_MUL; } else if (n.op === B_DIV) { op = I_DIV; }
+    else if (n.op === B_REM) { op = I_REM; } else { return []; }
+    return arithmeticBounds(op, tileIndexBounds(p, n.a, fixed), tileIndexBounds(p, n.b, fixed));
+}
+/** (block * multiple + lane) / divisor is uniform when the lane is smaller than divisor and the block is aligned. */
+function alignedIndexParts(p: Prog, n: Node, fixed: bool): Vec<i64> {
+    if (n.dtype !== I64 || (n.op !== B_DIV && n.op !== B_REM)) { return []; }
+    const divisor = p.nodes[n.b]; const sum = p.nodes[n.a];
+    if (divisor.kind !== N_FULL || divisor.n <= 0 || sum.kind !== N_BINARY || sum.op !== B_ADD
+        || tileIndexBounds(p, n.a, fixed).length === 0) { return []; }
+    for (const side of range(0, 2)) {
+        const base = p.nodes[side === 0 ? sum.a : sum.b]; const lane = side === 0 ? sum.b : sum.a;
+        if (base.kind !== N_SPLAT) { continue; }
+        const product = p.nodes[base.a];
+        if (product.kind !== N_IOP || product.op !== I_MUL) { continue; }
+        const bounds = tileIndexBounds(p, lane, fixed);
+        if (bounds.length === 0 || bounds[0] < 0 || bounds[1] >= divisor.n) { continue; }
+        for (const factor of range(0, 2)) {
+            const scale = p.nodes[factor === 0 ? product.a : product.b]; const block = factor === 0 ? product.b : product.a;
+            if (scale.kind === N_INT && scale.n > 0 && scale.n % divisor.n === 0) {
+                return [block, scale.n / divisor.n, lane];
+            }
+        }
+    }
+    return [];
+}
+/** Every block is inside for every launch point and turn, proven only for a fully specialized shape. */
+function wholeBlock(s: St, arg: i64, offsets: Vec<i64>): bool {
+    if (!s.fixedShapes) { return false; }
+    const a = s.prog.args[arg]; const lead = a.shape.length - a.block.length;
+    for (const axis of range(0, a.shape.length)) {
+        const bounds = indexBounds(s.prog, offsets[axis]); const width = axis < lead ? 1 : a.block[axis - lead];
+        if (bounds.length === 0 || bounds[0] < 0 || bounds[1] > a.shape[axis] - width) { return false; }
+    }
+    return true;
+}
+function multipleOf(p: Prog, at: i64, divisor: i64): bool {
+    const n = p.nodes[at];
+    if (n.kind === N_INT) { return n.n % divisor === 0; }
+    if (n.kind !== N_IOP) { return false; }
+    if (n.op === I_MUL) { return multipleOf(p, n.a, divisor) || multipleOf(p, n.b, divisor); }
+    if (n.op === I_ADD || n.op === I_SUB) { return multipleOf(p, n.a, divisor) && multipleOf(p, n.b, divisor); }
+    return false;
+}
+/** Nonnegative index arithmetic may use I32 only when its entire range fits. Addresses still widen to I64. */
+function bounded32(p: Prog, at: i64): bool {
+    const bounds = indexBounds(p, at);
+    return bounds.length > 0 && bounds[0] >= 0 && bounds[1] <= 2147483647;
+}
+function wideIndex(k: mut Kernel, at: i64): i64 {
+    return k.and(k.to(K.I64, at), k.long(4294967295));
+}
+function loadElement(k: mut Kernel, s: St, n: Node, c: Coord): i64 {
+    const pl = placeOf(k, s, n.a, n.list, c);
+    const v = k.load(s.bufs[n.a], k.select(pl.ok, pl.at, k.long(0)));
+    return k.select(pl.ok, v, number(k, k.code[v].t, 0));
+}
+function number(k: mut Kernel, dtype: i64, value: i64): i64 {
+    if (dtype === F64) { return k.double(f64(value)); }
+    if (dtype === I64) { return k.long(value); }
+    if (dtype === I32) { return k.int(value); }
+    return k.float(f64(value));
+}
+function codegenRange(k: mut Kernel, s: mut St, start: i64, end: i64): void {
+    let i = start;
+    while (i < end) {
+        if (s.prog.nodes[i].kind === N_LOOP) { i = codegenLoop(k, s, i); continue; }
+        const reduced = columnReductions(k, s, i, end);
+        if (reduced > i) { i = reduced; continue; }
+        codegenNode(k, s, i);
+        i += 1;
+    }
+}
+function indexOf(s: St, x: i64): i64 { return s.vals[x].regs[0]; }
+function codegenNode(k: mut Kernel, s: mut St, i: i64): void {
+    const n = s.prog.nodes[i]; const nat = s.plan.natural[i]; const kind = n.kind;
+    if (kind === N_ID) { s.vals[i] = uni(s.ids[n.a]); return; }
+    if (kind === N_GRID) { s.vals[i] = uni(s.gridv[n.a]); return; }
+    if (kind === N_DIM) { s.vals[i] = uni(s.dims[n.a][n.b]); return; }
+    if (kind === N_SCALAR) { s.vals[i] = uni(s.scalars[n.a]); return; }
+    if (kind === N_INDEX) {
+        // A made [1, 1] value (as a loop's bound that the loop body also reads) is every thread's own register.
+        if (!s.plan.free[n.a] && s.plan.natural[n.a] !== L_UNI) {
+            s.vals[i] = uni(k.to(K.I64, valueIn(k, s, n.a, s.plan.natural[n.a]).regs[0])); return;
+        }
+        const at: Coord = { row: k.long(0), col: k.long(0), own: -1, run: 0 };
+        s.vals[i] = uni(k.to(K.I64, operandAt(k, s, n.a, [at])[0])); return;
+    }
+    if (kind === N_INT) { s.vals[i] = uni(k.long(n.n)); return; }
+    if (kind === N_IOP) {
+        const small = s.fixedShapes && bounded32(s.prog, i) && bounded32(s.prog, n.a) && bounded32(s.prog, n.b);
+        const a = small ? k.to(K.I32, indexOf(s, n.a)) : indexOf(s, n.a);
+        const b = small ? k.to(K.I32, indexOf(s, n.b)) : indexOf(s, n.b);
+        let v: i64 = 0;
+        if (n.op === I_ADD) {
+            v = k.add(a, b);
+        } else if (n.op === I_SUB) {
+            v = k.sub(a, b);
+        } else if (n.op === I_MUL) {
+            v = k.mul(a, b);
+        }
+        else if (n.op === I_DIV) { v = k.div(a, b); } else if (n.op === I_REM) { v = k.rem(a, b); }
+        else if (n.op === I_MIN) { v = k.min(a, b); } else { v = k.max(a, b); }
+        s.vals[i] = uni(small ? wideIndex(k, v) : v); return;
+    }
+    if (kind === N_FULL) {
+        s.vals[i] = uni(n.dtype === F64 ? k.double(n.x) : n.dtype === I64 || n.dtype === I32 ? number(k, n.dtype, n.n) : k.float(n.x));
+        return;
+    }
+    if (kind === N_SPLAT) { s.vals[i] = uni(k.to(n.dtype, indexOf(s, n.a))); return; }
+    if (kind === N_STORE) { codegenStore(k, s, n); return; }
+    if (kind === N_END || nat === NAT_NONE || nat === NAT_FREE) { return; }
+    if (s.plan.once[i]) {
+        // A free value a deeper loop uses: made once here, in Blocked layout.
+        const cs = coordsOf(k, s, nat);
+        s.vals[i] = { lay: nat, regs: freeIn(k, s, i, nat, cs), acc: [] }; return;
+    }
+    if (kind === N_ALIAS) { s.vals[i] = s.vals[n.a]; return; }
+    if (kind === N_REDUCE) { codegenReduce(k, s, i); return; }
+    if (kind === N_GATHER) {
+        const indices = valueIn(k, s, n.b, nat).regs;
+        s.vals[i] = { lay: nat, regs: gatherValues(k, s, n, indices), acc: [] }; return;
+    }
+    if (kind === N_DOT) { codegenDot(k, s, i); return; }
+    if (kind === N_TRANSPOSE) {
+        if (nat === L_UNI) { s.vals[i] = s.vals[n.a]; return; }
+        s.vals[i] = { lay: nat, regs: convert(k, s, n.a, nat, true), acc: [] }; return;
+    }
+    if (kind === N_UNARY || kind === N_CAST) {
+        if (nat === L_UNI) { s.vals[i] = uni(applyUnary(k, n, indexOf(s, n.a))); return; }
+        const a = valueIn(k, s, n.a, nat);
+        let regs: Vec<i64> = [];
+        for (const v of a.regs) { regs.push(applyUnary(k, n, v)); }
+        s.vals[i] = { lay: nat, regs: regs, acc: [] }; return;
+    }
+    assert(kind === N_BINARY || kind === N_SELECT);
+    if (nat === L_UNI) {
+        if (kind === N_BINARY) {
+            const f = fusedProduct(s.prog, n);
+            if (f.length > 0) {
+                const d = s.prog.nodes[f[0]];
+                s.vals[i] = uni(k.fma(indexOf(s, d.a), indexOf(s, d.b), indexOf(s, f[1])));
+            } else { s.vals[i] = uni(applyBinaryAt(k, s.prog, n, indexOf(s, n.a), indexOf(s, n.b), s.fixedShapes)); }
+        }
+        else { s.vals[i] = uni(k.select(k.ne(indexOf(s, n.a), k.float(0)), indexOf(s, n.b), indexOf(s, n.c))); }
+        return;
+    }
+    const f = fusedProduct(s.prog, n);
+    if (f.length > 0) {
+        const d = s.prog.nodes[f[0]];
+        const x = operandIn(k, s, d.a, n.shape, nat); const y = operandIn(k, s, d.b, n.shape, nat);
+        const c = operandIn(k, s, f[1], n.shape, nat);
+        let fused: Vec<i64> = [];
+        for (const j of range(0, c.length)) { fused.push(k.fma(x[j], y[j], c[j])); }
+        s.vals[i] = { lay: nat, regs: fused, acc: [] }; return;
+    }
+    const a = operandIn(k, s, n.a, n.shape, nat); const b = operandIn(k, s, n.b, n.shape, nat);
+    let regs: Vec<i64> = [];
+    if (kind === N_BINARY) { for (const j of range(0, a.length)) { regs.push(applyBinaryAt(k, s.prog, n, a[j], b[j], s.fixedShapes)); } }
+    else {
+        const c = operandIn(k, s, n.c, n.shape, nat);
+        for (const j of range(0, a.length)) { regs.push(k.select(k.ne(a[j], k.float(0)), b[j], c[j])); }
+    }
+    s.vals[i] = { lay: nat, regs: regs, acc: [] };
+}
+/** Operand o of a node of `shape` in layout `lay`: the same shape there, a smaller one in lay's slice. */
+function operandIn(k: mut Kernel, s: mut St, o: i64, shape: Vec<i64>, lay: i64): Vec<i64> {
+    const os = s.prog.nodes[o].shape;
+    if (os[0] === shape[0] && os[1] === shape[1]) { return valueIn(k, s, o, lay).regs; }
+    let axis: i64 = 1;
+    if (os[0] === 1 && shape[0] > 1) { axis = 0; if (os[1] === 1 && shape[1] > 1) { axis = 2; } }
+    const sl = layId(s.plan.lays, { kind: L_SLC, rows: os[0], cols: os[1], parent: lay, axis: axis, wm: 0 });
+    return valueIn(k, s, o, sl).regs;
+}
+/** Whether two uniform offsets denote the same expression. Shape aliases name the same dynamic dimensions. */
+function sameIndex(p: Prog, a: i64, b: i64): bool {
+    if (a === b) { return true; }
+    const x = p.nodes[a]; const y = p.nodes[b];
+    if (x.kind !== y.kind) { return false; }
+    if (x.kind === N_INT) { return x.n === y.n; }
+    if (x.kind === N_ID || x.kind === N_GRID) { return x.a === y.a; }
+    if (x.kind === N_DIM) { return x.b === y.b && p.args[x.a].shapeBinding === p.args[y.a].shapeBinding; }
+    return x.kind === N_IOP && x.op === y.op && sameIndex(p, x.a, y.a) && sameIndex(p, x.b, y.b);
+}
+/** A free expression can run inside its store's guard; only loads with matching bounds become trusted. */
+function storeGuards(s: St, store: Node, x: i64, loads: mut Vec<i64>, seen: mut Vec<bool>): bool {
+    // Each node once (see readsFrom): a node seen before answered true, or the walk has already stopped.
+    if (seen[x]) { return true; }
+    seen[x] = true;
+    if (s.plan.natural[x] === L_UNI) { return true; }
+    if (!s.plan.free[x]) { return false; }
+    const n = s.prog.nodes[x];
+    if (n.kind === N_LOAD) {
+        const a = s.prog.args[n.a]; const out = s.prog.args[store.a];
+        let same = a.shapeBinding === out.shapeBinding && a.block.sameItems(out.block) && n.list.length === store.list.length;
+        if (same) { for (const i of range(0, n.list.length)) { same = same && sameIndex(s.prog, n.list[i], store.list[i]); } }
+        if (same) { loads.push(x); } return true;
+    }
+    if (n.kind === N_GATHER) { return storeGuards(s, store, n.b, loads, seen); }
+    if (n.kind !== N_ALIAS && n.kind !== N_UNARY && n.kind !== N_CAST && n.kind !== N_BINARY
+        && n.kind !== N_SELECT && n.kind !== N_IOTA) { return false; }
+    for (const o of operandsOf(n)) { if (!storeGuards(s, store, o, loads, seen)) { return false; } }
+    return true;
+}
+function codegenStore(k: mut Kernel, s: mut St, n: Node): void {
+    const x = n.b; const nat = s.plan.natural[x];
+    let lay = nat;
+    if (nat === NAT_FREE || nat === L_UNI) { lay = layId(s.plan.lays, blocked(s.prog.nodes[x].shape)); }
+    const cs = coordsOf(k, s, lay);
+    const buf = s.bufs[n.a];
+    let loads: Vec<i64> = [];
+    // A masked store's mask, one register a stored element: it joins each element's bounds.
+    const shape = s.prog.nodes[x].shape; const mask = n.c >= 0 ? operandIn(k, s, n.c, shape, lay) : [];
+    if (n.n === 1) {
+        // A scatter: each element at its own index, inside the tensor's elements.
+        const v = valueIn(k, s, x, lay); const at = operandIn(k, s, n.list[0], shape, lay);
+        let size = k.long(1); for (const d of s.dims[n.a]) { size = k.mul(size, d); }
+        for (const j of range(0, cs.length)) {
+            let ok = k.and(k.ge(at[j], k.long(0)), k.lt(at[j], size));
+            if (cs[j].own >= 0) { ok = k.and(ok, cs[j].own); }
+            if (mask.length > 0) { ok = k.and(ok, k.ne(mask[j], k.float(0))); }
+            k.when(ok); k.store(buf, at[j], v.regs[j]); k.end();
+        }
+        return;
+    }
+    let seen: Vec<bool> = new Array(s.prog.nodes.length).fill(false);
+    if (nat === NAT_FREE && cs.length === 1 && n.c < 0 && storeGuards(s, n, x, loads, seen)) {
+        // One element per thread: guard the math; different read windows retain their own bounds.
+        const pl = placeOf(k, s, n.a, n.list, cs[0]);
+        const ok = cs[0].own < 0 ? pl.ok : k.and(pl.ok, cs[0].own);
+        const trusted = s.trusted; s.trusted += loads;
+        // The math is made under the guard: the memo forgets what it made there, which no later store may reuse.
+        const before = s.memo.length;
+        k.when(ok); const v = freeIn(k, s, x, lay, cs); k.store(buf, pl.at, v[0]); k.end();
+        s.memo = s.memo.slice(0, before); s.trusted = trusted; return;
+    }
+    const v = valueIn(k, s, x, lay);
+    const e = k.params[buf].elem;
+    // Where matrix-core elements 2q and 2q + 1 sit side by side in one row (sidePairs): one store of the pair where both
+    // are inside and the first is even (half the stores, and 16-bit pairs as one word). Else each alone.
+    const pairs = s.sidePairs && s.plan.lays[lay].kind === L_MMA && (e === K.E_F32 || e === K.E_F16 || e === K.E_BF16);
+    let j: i64 = 0;
+    while (j < cs.length) {
+        const pl = placeOf(k, s, n.a, n.list, cs[j]);
+        let ok = pl.ok; if (cs[j].own >= 0) { ok = k.and(ok, cs[j].own); }
+        if (mask.length > 0) { ok = k.and(ok, k.ne(mask[j], k.float(0))); }
+        // A blocked row or column reduction keeps consecutive columns. Test the run once and store pairs, rather
+        // than repeating its bounds, address and half conversion for every element. Edges keep scalar stores.
+        const run = cs[j].run;
+        if (run >= 2 && mask.length === 0 && (e === K.E_F32 || e === K.E_F16 || e === K.E_BF16)) {
+            const last = placeOf(k, s, n.a, n.list, cs[j + run - 1]);
+            const whole = k.and(k.and(ok, last.ok), k.eq(k.and(pl.at, k.long(1)), k.long(0)));
+            k.when(whole);
+            for (const r of range(0, run / 2)) {
+                k.store2(buf, k.add(pl.at, k.long(2 * r)), v.regs[j + 2 * r], v.regs[j + 2 * r + 1]);
+            }
+            k.otherwise();
+            for (const r of range(0, run)) {
+                const each = placeOf(k, s, n.a, n.list, cs[j + r]);
+                const live = cs[j + r].own < 0 ? each.ok : k.and(each.ok, cs[j + r].own);
+                k.when(live); k.store(buf, each.at, v.regs[j + r]); k.end();
+            }
+            k.end();
+            j += run;
+            continue;
+        }
+        if (pairs && mask.length === 0 && k.code[v.regs[j]].t === K.F32 && k.code[v.regs[j + 1]].t === K.F32) {
+            const next = placeOf(k, s, n.a, n.list, cs[j + 1]);
+            const both = k.and(k.and(ok, next.ok), k.eq(k.and(pl.at, k.long(1)), k.long(0)));
+            k.when(both);
+            k.store2(buf, pl.at, v.regs[j], v.regs[j + 1]);
+            k.otherwise();
+            k.when(ok); k.store(buf, pl.at, v.regs[j]); k.end();
+            k.when(next.ok); k.store(buf, next.at, v.regs[j + 1]); k.end();
+            k.end();
+            j += 2;
+            continue;
+        }
+        k.when(ok); k.store(buf, pl.at, v.regs[j]); k.end();
+        j += 1;
+    }
+}
+function codegenReduce(k: mut Kernel, s: mut St, i: i64): void {
+    const n = s.prog.nodes[i]; const nat = s.plan.natural[i];
+    if (nat === L_UNI) {
+        const v = indexOf(s, n.a); const extent = s.prog.nodes[n.a].shape[n.b];
+        if (n.op === R_SUM) { s.vals[i] = uni(k.mul(v, number(k, k.code[v].t, extent))); } else { s.vals[i] = uni(v); }
+        return;
+    }
+    const base = s.plan.lays[nat].parent;
+    const x = valueIn(k, s, n.a, base).regs;
+    if (s.plan.lays[base].kind === L_MMA) {
+        s.vals[i] = { lay: nat, regs: reduceMma(k, s, base, x, n.op, n.b), acc: [] };
+        return;
+    }
+    if (n.b === 1) { s.vals[i] = { lay: nat, regs: reduceRows(k, s, base, x, n.op), acc: [] }; }
+    else { s.vals[i] = { lay: nat, regs: reduceColumns(k, s, base, x, n.op), acc: [] }; }
+}
+/** The pairwise tree of `values` (a power of two of them) in index order, the lowest bit first: the order of every
+ * Tile reduction, on each GPU, at each warp count, and on the CPU (cpu.vok). */
+function treeOf(k: mut Kernel, op: i64, values: Vec<i64>): i64 {
+    if (values.length === 1) { return values[0]; }
+    let next: Vec<i64> = []; for (const j of range(0, values.length / 2)) { next.push(applyReduce(k, op, values[2 * j], values[2 * j + 1])); }
+    return treeOf(k, op, next);
+}
+/** The tree of `count` values of workgroup memory `sc` from `at`, `step` apart (the warps' partials). */
+function sharedTree(k: mut Kernel, op: i64, sc: i64, at: i64, count: i64, step: i64): i64 {
+    let v: Vec<i64> = []; for (const j of range(0, count)) { v.push(k.sload(sc, k.add(at, k.long(j * step)))); }
+    return treeOf(k, op, v);
+}
+/** Each row's reduction for every register of Blocked `lay`: a thread's run, its row's threads, its warps, each a tree.
+ * A one-row tile of more than 8 a thread holds groups of 8 apart (coordsOf): each group crosses threads, then they join. */
+function reduceRows(k: mut Kernel, s: mut St, lay: i64, regs: Vec<i64>, op: i64): Vec<i64> {
+    const l = s.plan.lays[lay]; const R = l.rows; const C = l.cols; const e = R * C;
+    let n: i64 = 1; if (e >= s.threads) { n = e / s.threads; }
+    let out: Vec<i64> = [];
+    if (n >= C) {
+        for (const j of range(0, n / C)) {
+            const v = treeOf(k, op, regs.slice(j * C, j * C + C));
+            for (const c of range(0, C)) { out.push(v); }
+        }
+        return out;
+    }
+    const per = R === 1 && n > 8 ? 8 : n;
+    let parts: Vec<i64> = [];
+    for (const q of range(0, n / per)) {
+        parts.push(acrossRow(k, s, lay, treeOf(k, op, regs.slice(q * per, q * per + per)), op, n, q, n / per));
+    }
+    const v = treeOf(k, op, parts);
+    for (const j of range(0, n)) { out.push(v); }
+    return out;
+}
+/** A thread's partial `v` of its row (group q of `groups`) reduced across the row's C / n threads. */
+function acrossRow(k: mut Kernel, s: mut St, lay: i64, v0: i64, op: i64, n: i64, q: i64, groups: i64): i64 {
+    const l = s.plan.lays[lay]; const R = l.rows; const C = l.cols; const e = R * C; const t = s.tid;
+    let v = v0; const g = C / n;
+    let m: i64 = 1;
+    while (m < g && m < 32) { v = applyReduce(k, op, v, k.shuffleXor(v, m)); m = m * 2; }
+    if (g <= 32) { return v; }
+    const wpr = g / 32;
+    let base: i64 = 0; let lane0 = k.eq(k.and(t, k.long(31)), k.long(0));
+    if (e >= s.threads) { base = k.shl(t, k.long(log2(n))); }
+    else { const live = k.lt(t, k.long(e)); base = k.select(live, t, k.long(e - 1)); lane0 = k.and(lane0, live); }
+    const row = R === 1 ? k.long(0) : k.ushr(base, k.long(log2(C)));
+    const slot = k.and(k.ushr(t, k.long(5)), k.long(wpr - 1));
+    ensureScratch(k, s, R * wpr * groups, k.code[v].t);
+    const sc = s.scratch;
+    const first = k.add(k.mul(row, k.long(wpr)), k.long(q * R * wpr));
+    k.when(lane0); k.sstore(sc, k.add(first, slot), v); k.end();
+    k.barrier();
+    v = sharedTree(k, op, sc, first, wpr, 1);
+    k.barrier();
+    return v;
+}
+/** Each column's reduction for every register of Blocked `lay`: a thread's own rows, then a butterfly across the
+ * lanes of the other rows, then one row a warp in workgroup memory, which each thread combines for its columns. A
+ * thread holds the n elements from t * n, so the lanes that share columns differ only in the high bits of the lane. A
+ * serial walk down all rows in workgroup memory made a gemv's sum several times its loop's cost (11/09). */
+function fastColumns(s: St, lay: i64): bool {
+    const l = s.plan.lays[lay]; const n = l.rows * l.cols / s.threads;
+    return l.kind === L_BLK && n > 0 && s.threads % 32 === 0 && l.cols / (n < l.cols ? n : l.cols) <= 32;
+}
+/** Consecutive independent column reductions share one exchange and two barriers. */
+function columnReductions(k: mut Kernel, s: mut St, first: i64, end: i64): i64 {
+    let stop = first; let base: i64 = -1;
+    let inputs: Vec<Vec<i64>> = []; let ops: Vec<i64> = [];
+    while (stop < end) {
+        const node = s.prog.nodes[stop]; const nat = s.plan.natural[stop];
+        if (node.kind !== N_REDUCE || node.b !== 0 || nat === L_UNI || node.a >= first) { break; }
+        const next = s.plan.lays[nat].parent;
+        if (!fastColumns(s, next) || (base >= 0 && (base !== next || k.code[inputs[0][0]].t !== K.valueOf(node.dtype)))) { break; }
+        base = next;
+        inputs.push(valueIn(k, s, node.a, base).regs); ops.push(node.op); stop += 1;
+    }
+    if (stop === first) { return first; }
+    // A reduction used only by one store needs no replicated slice: distribute its output columns across threads.
+    let stores: Vec<Node> = []; let after = stop;
+    let single = s.threads > 32 && inputs.length * s.plan.lays[base].cols <= s.threads;
+    while (after < end && stores.length < inputs.length) {
+        const node = s.prog.nodes[after];
+        if (node.kind === N_STORE && node.n === 0 && node.c < 0 && node.b === first + stores.length) { stores.push(node); }
+        else if (node.kind !== N_INT && node.kind !== N_IOP) { break; }
+        after += 1;
+    }
+    if (stores.length === inputs.length) {
+        for (const at of range(first, stop)) {
+            let uses: i64 = 0;
+            for (const node of s.prog.nodes) { for (const operand of operandsOf(node)) { if (operand === at) { uses += 1; } } }
+            single = single && uses === 1;
+        }
+    } else { single = false; }
+    if (single) {
+        for (const at of range(stop, after)) { if (s.prog.nodes[at].kind !== N_STORE) { codegenNode(k, s, at); } }
+        reduceColumnsBatch(k, s, base, inputs, ops, stores);
+        return after;
+    }
+    const out = reduceColumnsBatch(k, s, base, inputs, ops, []);
+    for (const q of range(0, out.length)) {
+        const at = first + q;
+        s.vals[at] = { lay: s.plan.natural[at], regs: out[q], acc: [] };
+    }
+    return stop;
+}
+function reduceColumns(k: mut Kernel, s: mut St, lay: i64, regs: Vec<i64>, op: i64): Vec<i64> {
+    if (!fastColumns(s, lay)) { return reduceColumnsWalk(k, s, lay, coordsOf(k, s, lay), regs, op); }
+    return reduceColumnsBatch(k, s, lay, [regs], [op], [])[0];
+}
+function reduceColumnsBatch(k: mut Kernel, s: mut St, lay: i64, inputs: Vec<Vec<i64>>, ops: Vec<i64>, stores: Vec<Node>): Vec<Vec<i64>> {
+    const l = s.plan.lays[lay]; const R = l.rows; const C = l.cols;
+    const cs = coordsOf(k, s, lay);
+    const e = R * C; const n = e / s.threads;
+    // The lanes of one row's columns (g of them, each `w` columns wide) must fit in a warp.
+    const w = n < C ? n : C; const g = C / w;
+    let values: Vec<Vec<i64>> = [];
+    for (const q of range(0, inputs.length)) {
+        const regs = inputs[q]; const op = ops[q];
+        let v: Vec<i64> = [];
+        for (const c of range(0, w)) {
+            let own: Vec<i64> = [];
+            for (const r of range(0, n / w)) { own.push(regs[r * w + c]); }
+            v.push(treeOf(k, op, own));
+        }
+        let m = g;
+        while (m < 32) {
+            for (const c of range(0, w)) { v[c] = applyReduce(k, op, v[c], k.shuffleXor(v[c], m)); }
+            m = m * 2;
+        }
+        values.push(v);
+    }
+    const warps = s.threads / 32;
+    if (warps > 1) {
+        ensureScratch(k, s, inputs.length * warps * C, k.code[inputs[0][0]].t);
+        const sc = s.scratch;
+        const lane = k.and(s.tid, k.long(31));
+        const row = k.mul(k.ushr(s.tid, k.long(5)), k.long(C));
+        k.when(k.lt(lane, k.long(g)));
+        for (const q of range(0, values.length)) {
+            for (const c of range(0, w)) {
+                k.sstore(sc, k.add(k.long(q * warps * C), k.add(row, cs[c].col)), values[q][c]);
+            }
+        }
+        k.end();
+        k.barrier();
+        if (stores.length > 0) {
+            const column = k.urem(s.tid, k.long(C));
+            const output = k.udiv(s.tid, k.long(C));
+            const same = stores.every((node, q) => node.a === stores[0].a && ops[q] === ops[0]);
+            if (same) {
+                k.when(k.lt(s.tid, k.long(stores.length * C)));
+                const at = k.add(k.mul(output, k.long(warps * C)), column);
+                const sum = sharedTree(k, ops[0], sc, at, warps, C);
+                let address = k.long(0); let inside = k.truth(false);
+                for (const q of range(0, stores.length)) {
+                    const node = stores[q];
+                    const place = placeOf(k, s, node.a, node.list, { row: k.long(0), col: column, own: -1, run: 0 });
+                    const taken = k.eq(output, k.long(q));
+                    address = k.select(taken, place.at, address); inside = k.select(taken, place.ok, inside);
+                }
+                k.when(inside); k.store(s.bufs[stores[0].a], address, sum); k.end(); k.end();
+                k.barrier();
+                return [];
+            }
+            for (const q of range(0, stores.length)) {
+                k.when(k.eq(output, k.long(q)));
+                const at = k.add(k.long(q * warps * C), column);
+                const sum = sharedTree(k, ops[q], sc, at, warps, C);
+                const node = stores[q];
+                const place = placeOf(k, s, node.a, node.list, { row: k.long(0), col: column, own: -1, run: 0 });
+                k.when(place.ok); k.store(s.bufs[node.a], place.at, sum); k.end();
+                k.end();
+            }
+            k.barrier();
+            return [];
+        }
+        for (const q of range(0, values.length)) {
+            const op = ops[q];
+            for (const c of range(0, w)) {
+                const at = k.add(k.long(q * warps * C), cs[c].col);
+                values[q][c] = sharedTree(k, op, sc, at, warps, C);
+            }
+        }
+        k.barrier();
+    }
+    let out: Vec<Vec<i64>> = [];
+    for (const q of range(0, inputs.length)) {
+        let regs: Vec<i64> = [];
+        for (const j of range(0, inputs[q].length)) { regs.push(values[q][j % w]); }
+        out.push(regs);
+    }
+    return out;
+}
+/** reduceColumns for a block of fewer elements than threads or rows wider than a warp: down the rows in workgroup
+ * memory. */
+function reduceColumnsWalk(k: mut Kernel, s: mut St, lay: i64, cs: Vec<Coord>, regs: Vec<i64>, op: i64): Vec<i64> {
+    const l = s.plan.lays[lay]; const R = l.rows; const C = l.cols;
+    ensureScratch(k, s, R * C, k.code[regs[0]].t);
+    const sc = s.scratch;
+    for (const j of range(0, cs.length)) {
+        const at = k.add(k.mul(cs[j].row, k.long(C)), cs[j].col);
+        if (cs[j].own >= 0) {
+            k.when(cs[j].own);
+            k.sstore(sc, at, regs[j]);
+            k.end();
+        } else {
+            k.sstore(sc, at, regs[j]);
+        }
+    }
+    k.barrier();
+    // The tree down the rows in place, one level a barrier: row r takes row r + h at level h.
+    let h: i64 = 1;
+    while (h < R) {
+        const pairs = R / (2 * h) * C;
+        const item = k.repeat(s.tid, k.long(pairs), k.long(s.threads));
+        const at = k.add(k.mul(k.mul(k.udiv(item, k.long(C)), k.long(2 * h)), k.long(C)), k.urem(item, k.long(C)));
+        k.sstore(sc, at, applyReduce(k, op, k.sload(sc, at), k.sload(sc, k.add(at, k.long(h * C)))));
+        k.next(); k.barrier(); h = h * 2;
+    }
+    let out: Vec<i64> = [];
+    for (const c of cs) { out.push(k.sload(sc, c.col)); }
+    k.barrier();
+    return out;
+}
+/** Each row's (axis 1) or column's (axis 0) reduction for every register of Mma `lay`, in the fragments: the warp's
+ * fragments along the axis element by element, then a lane's elements of one row (column), then the lanes that hold
+ * that row, then the warps along the axis through workgroup memory. Which elements and lanes share a row is asked of
+ * mmaRow (mmaCol) at run time and compared, so the same code serves every vendor's fragment layout whose lanes of a
+ * row form an xor group (NVIDIA's lanes 4g to 4g + 3, RDNA's 16 lanes of a half wave); the compares are constant per
+ * lane and element, and the GPU's compiler folds them. */
+function reduceMma(k: mut Kernel, s: mut St, lay: i64, regs: Vec<i64>, op: i64, axis: i64): Vec<i64> {
+    const l = s.plan.lays[lay]; const wn = s.plan.warps / l.wm;
+    const fm = l.rows / (16 * l.wm); const fn = l.cols / (16 * wn);
+    // Kept fragments (along the other axis) and reduced ones.
+    let kept = fm; let along = fn; if (axis === 0) { kept = fn; along = fm; }
+    let keys: Vec<i64> = [];
+    for (const r of range(0, 8)) { keys.push(axis === 1 ? k.mmaRow(r) : k.mmaCol(r)); }
+    let part: Vec<i64> = [];
+    for (const f of range(0, kept)) {
+        for (const r of range(0, 8)) {
+            let v: i64 = -1;
+            for (const g of range(0, along)) {
+                let q = f * fn + g; if (axis === 0) { q = g * fn + f; }
+                const x = regs[q * 8 + r];
+                v = v < 0 ? x : applyReduce(k, op, v, x);
+            }
+            part.push(v);
+        }
+    }
+    // A lane's elements of one row: every other element whose key is the same.
+    let lane: Vec<i64> = [];
+    for (const f of range(0, kept)) {
+        for (const r of range(0, 8)) {
+            let v = part[f * 8 + r];
+            for (const o of range(0, 8)) {
+                if (o !== r) { v = k.select(k.eq(keys[o], keys[r]), applyReduce(k, op, v, part[f * 8 + o]), v); }
+            }
+            lane.push(v);
+        }
+    }
+    // The lanes of one row: a butterfly that adds a partner only when it holds the same row.
+    let key32: Vec<i64> = [];
+    for (const r of range(0, 8)) { key32.push(k.to(K.I32, keys[r])); }
+    for (const m of [1, 2, 4, 8, 16]) {
+        for (const r of range(0, 8)) {
+            const same = k.eq(k.shuffleXor(key32[r], m), key32[r]);
+            for (const f of range(0, kept)) {
+                const v = lane[f * 8 + r];
+                lane[f * 8 + r] = k.select(same, applyReduce(k, op, v, k.shuffleXor(v, m)), v);
+            }
+        }
+    }
+    // The warps along the axis, in a fixed order.
+    let ways = wn; if (axis === 0) { ways = l.wm; }
+    if (ways > 1) {
+        const w = k.ushr(s.tid, k.long(5));
+        let mine = k.urem(w, k.long(wn)); let base = k.mul(k.udiv(w, k.long(wn)), k.long(l.rows / l.wm));
+        let extent = l.rows;
+        if (axis === 0) {
+            mine = k.udiv(w, k.long(wn));
+            base = k.mul(k.urem(w, k.long(wn)), k.long(l.cols / wn));
+            extent = l.cols;
+        }
+        ensureScratch(k, s, extent * ways);
+        const sc = s.scratch;
+        let at: Vec<i64> = [];
+        for (const f of range(0, kept)) {
+            for (const r of range(0, 8)) {
+                const line = k.add(k.add(base, k.long(16 * f)), keys[r]);
+                at.push(k.mul(line, k.long(ways)));
+                // Every lane of the row writes the same value.
+                k.sstore(sc, k.add(at[f * 8 + r], mine), lane[f * 8 + r]);
+            }
+        }
+        k.barrier();
+        for (const j of range(0, at.length)) {
+            let v = k.sload(sc, at[j]);
+            for (const o of range(1, ways)) { v = applyReduce(k, op, v, k.sload(sc, k.add(at[j], k.long(o)))); }
+            lane[j] = v;
+        }
+        k.barrier();
+    }
+    let out: Vec<i64> = [];
+    for (const q of range(0, fm * fn)) {
+        let f = q / fn; if (axis === 0) { f = q % fn; }
+        for (const r of range(0, 8)) { out.push(lane[f * 8 + r]); }
+    }
+    return out;
+}
+/** Row stride of a piped product's A blocks of depth Kd: 32 swizzled (Kernel.mmaLoadA), so 4 stages of 128 x 256 fit 99
+ * KiB of workgroup memory; else Kd + 8, the padding that spreads a fragment load's rows over the banks. */
+function aStride(Kd: i64): i64 { return Kd === 32 ? 32 : Kd + 8; }
+/** Column `col` of row `row` in a swizzled block (rows of 32): its 8-element chunk XOR (row / 2) % 4. */
+function swizzle(k: mut Kernel, row: i64, col: i64, swizzled: bool): i64 {
+    if (!swizzled) { return col; }
+    return k.xor(col, k.and(k.shl(row, k.long(2)), k.long(24)));
+}
+/** Load node x (a block of its argument at element offsets `offs`) into workgroup memory `smem` from element `base`,
+ * rows `stride` apart, as stored (no conversion). A block wholly inside its tensor, with rows on 16-byte boundaries,
+ * moves in 16-byte copies: in the background on NVIDIA sm_80+ (cp.async; `wait` waits for them, else the caller
+ * commits and waits). Any other block (an edge, an odd row length or window) moves element by element and reads 0
+ * past the edge. */
+function copyBlock(
+    k: mut Kernel, s: mut St, x: i64, offs: Vec<i64>, smem: i64, base: i64, stride: i64, wait: bool,
+    swizzled: bool = false
+): void {
+    const n = s.prog.nodes[x]; const arg = n.a; const R = n.shape[0]; const C = n.shape[1];
+    const per = 16 / K.sizeOf(k.shared[smem].elem);
+    const vector = C % per === 0 && stride % per === 0;
+    if (vector) {
+        // Uniform: every program of the grid takes one side.
+        k.when(inside(k, s, x, offs, per));
+        // Unrolled: the count is known, and a loop of 2 or 4 turns costs as much as its copies.
+        const across = C / per; const total = R * across;
+        for (const j of range(0, (total + s.threads - 1) / s.threads)) {
+            const c = k.add(s.tid, k.long(j * s.threads));
+            const partial = (j + 1) * s.threads > total;
+            if (partial) { k.when(k.lt(c, k.long(total))); }
+            const row = k.udiv(c, k.long(across)); const at = k.mul(k.urem(c, k.long(across)), k.long(per));
+            const pl = placeAt(k, s, arg, offs, { row: row, col: at, own: -1, run: 0 });
+            const to = k.add(base, k.add(k.mul(row, k.long(stride)), swizzle(k, row, at, swizzled)));
+            k.copy(smem, to, s.bufs[arg], pl.at, k.truth(true));
+            if (partial) { k.end(); }
+        }
+        if (wait) { k.commit(); k.wait(0); }
+        k.otherwise();
+    }
+    // A loop, not unrolled: an edge block is rare, and hundreds of unrolled loads beside the fast copies made the GPU's
+    // compiler schedule the whole loop body worse (a 64 x 64 product ran 3 times slower).
+    const e = k.repeat(s.tid, k.long(R * C), k.long(s.threads));
+    const row = k.udiv(e, k.long(C)); const col = k.urem(e, k.long(C));
+    const pl = placeAt(k, s, arg, offs, { row: row, col: col, own: -1, run: 0 });
+    const v = k.select(pl.ok, k.load(s.bufs[arg], k.select(pl.ok, pl.at, k.long(0))), k.float(0));
+    k.sstore(smem, k.add(base, k.add(k.mul(row, k.long(stride)), swizzle(k, row, col, swizzled))), v);
+    k.next();
+    if (vector) { k.end(); }
+}
+/** The value of Index node x, with loop index `li` at value v (nodes inside the loop are made again from it). */
+function indexValue(k: mut Kernel, s: St, x: i64, li: i64, v: i64): i64 {
+    if (x === li) { return v; }
+    // Made before the loop: its value, not the expression again (a turn would redo its divisions).
+    if (x < li - 1 && s.vals[x].regs.length > 0) { return s.vals[x].regs[0]; }
+    const n = s.prog.nodes[x];
+    if (n.kind === N_INT) { return k.long(n.n); }
+    if (n.kind === N_ID) { return s.ids[n.a]; }
+    if (n.kind === N_GRID) { return s.gridv[n.a]; }
+    if (n.kind === N_DIM) { return s.dims[n.a][n.b]; }
+    if (n.kind === N_IOP) {
+        const a = indexValue(k, s, n.a, li, v); const b = indexValue(k, s, n.b, li, v);
+        if (n.op === I_ADD) { return k.add(a, b); }
+        if (n.op === I_SUB) { return k.sub(a, b); }
+        if (n.op === I_MUL) { return k.mul(a, b); }
+        if (n.op === I_DIV) { return k.div(a, b); }
+        if (n.op === I_REM) { return k.rem(a, b); }
+        if (n.op === I_MIN) { return k.min(a, b); }
+        return k.max(a, b);
+    }
+    return s.vals[x].regs[0];
+}
+/** Whether Index node x can be made from loop `loop`'s index alone (and values made before the loop). */
+function indexable(p: Prog, x: i64, loop: i64): bool {
+    const n = p.nodes[x];
+    if (x === loop + 1 || x < loop) { return true; }
+    if (n.kind === N_INT || n.kind === N_ID || n.kind === N_GRID || n.kind === N_DIM) { return true; }
+    if (n.kind === N_IOP) { return indexable(p, n.a, loop) && indexable(p, n.b, loop); }
+    return false;
+}
+/** A direct load whose block a loop can read ahead: a free load of 16-bit storage with offsets from the loop index. */
+function aheadLoad(s: St, x: i64, loop: i64): bool {
+    const n = s.prog.nodes[x];
+    if (n.kind !== N_LOAD || !s.plan.free[x] || !sixteenBit(s.prog.args[n.a].dtype)) { return false; }
+    for (const o of n.list) { if (!indexable(s.prog, o, loop)) { return false; } }
+    return true;
+}
+/** The products of loop i's own body (not a nested loop's) that read their operands ahead, with their workgroup
+ * memory, and the blocks of the first stages - 1 turns started. */
+function startPipes(k: mut Kernel, s: mut St, i: i64): void {
+    const n = s.prog.nodes[i]; const e = s.plan.ends[i]; const m = n.list.length;
+    let stages = s.prog.schedule.stages; if (stages === 0) { stages = s.asyncCopy ? 2 : 1; }
+    if (stages < 2) { return; }
+    let j = i + 2 + m;
+    while (j < e) {
+        const d = s.prog.nodes[j];
+        if (d.kind === N_LOOP) { j = s.plan.ends[j] + 1 + d.list.length; continue; }
+        if (d.kind === N_DOT && s.plan.dotLay[j] >= 0 && aheadLoad(s, through(s.prog, d.a), i) && aheadLoad(s, through(s.prog, d.b), i)) {
+            const a = s.prog.nodes[d.a]; const b = s.prog.nodes[d.b];
+            const M = a.shape[0]; const Kd = a.shape[1]; const N = b.shape[1];
+            const turn = (M * aStride(Kd) + Kd * (N + 8)) * 2;
+            let st = stages;
+            while (st > 1 && k.sharedBytes() + st * turn > s.shared) { st -= 1; }
+            if (st > 1) {
+                const sa = k.workgroup(a.dtype, st * M * aStride(Kd));
+                const sb = k.workgroup(b.dtype, st * Kd * (N + 8));
+                s.pipes.push({ dot: j, loop: i, sa: sa, sb: sb, stages: st, slot: k.variable(k.long(0)), early: [] });
+                const q = s.pipes.length - 1;
+                const from = indexOf(s, n.a); const to = indexOf(s, n.b);
+                for (const t of range(0, st - 1)) {
+                    const at = k.add(from, k.long(t));
+                    k.when(k.lt(at, to));
+                    readAhead(k, s, q, at, k.long(t));
+                    k.end();
+                    k.commit();
+                }
+                // The first turn's first fragments, once its blocks have landed (read past the end, they go unused).
+                k.wait(st - 2);
+                k.barrier();
+                let early: Vec<i64> = [];
+                for (const v of tilesAt(k, s, j, sa, sb, k.long(0), 0, aStride(Kd))) { early.push(k.variable(v)); }
+                let pipe = s.pipes[q]; pipe.early = early; s.pipes[q] = pipe;
+            }
+        }
+        j += 1;
+    }
+    if (s.pipes.length > 0 && s.pipes[s.pipes.length - 1].loop === i) { return; }
+    // Without a piped product, each load of 16-bit storage the loop's turn index places is read ahead the same way.
+    // Copies of one turn are one group, so loads and products are never piped in one loop.
+    let loads: Vec<i64> = []; let bytes: i64 = 0;
+    j = i + 2 + m;
+    while (j < e) {
+        const d = s.prog.nodes[j];
+        if (d.kind === N_LOOP) { j = s.plan.ends[j] + 1 + d.list.length; continue; }
+        if (aheadLoad(s, j, i)) { loads.push(j); bytes += d.shape[0] * (d.shape[1] + 8) * 2; }
+        j += 1;
+    }
+    if (loads.length === 0) { return; }
+    let st = stages;
+    // Half the room at most: the loop body still stages its products and sums in workgroup memory after this.
+    while (st > 1 && k.sharedBytes() + st * bytes > s.shared / 2) { st -= 1; }
+    if (st < 2) { return; }
+    const slot = k.variable(k.long(0));
+    const first = s.piped.length;
+    for (const x of loads) {
+        const d = s.prog.nodes[x];
+        const smem = k.workgroup(s.prog.args[d.a].dtype, st * d.shape[0] * (d.shape[1] + 8));
+        s.piped.push({ load: x, loop: i, smem: smem, stride: d.shape[1] + 8, stages: st, slot: slot, at: -1 });
+    }
+    const from = indexOf(s, n.a); const to = indexOf(s, n.b);
+    for (const t of range(0, st - 1)) {
+        const at = k.add(from, k.long(t));
+        k.when(k.lt(at, to));
+        for (const q of range(first, s.piped.length)) { pipedAhead(k, s, q, at, k.long(t)); }
+        k.end();
+        k.commit();
+    }
+}
+/** Piped load q's block of turn index `at` into slot `slot`, not waited for. */
+function pipedAhead(k: mut Kernel, s: mut St, q: i64, at: i64, slot: i64): void {
+    const pp = s.piped[q]; const x = s.prog.nodes[pp.load];
+    let offs: Vec<i64> = []; for (const o of x.list) { offs.push(indexValue(k, s, o, pp.loop + 1, at)); }
+    copyBlock(k, s, pp.load, offs, pp.smem, k.mul(slot, k.long(x.shape[0] * pp.stride)), pp.stride, false);
+}
+/** The head of a turn of loop i with piped loads: once this turn's blocks have landed for every thread and every
+ * thread is past the last turn (which read the slot it frees), that slot takes the blocks of stages - 1 turns ahead. */
+function pipedTurn(k: mut Kernel, s: mut St, i: i64): void {
+    let first: i64 = -1;
+    for (const q of range(0, s.piped.length)) { if (s.piped[q].loop === i && first < 0) { first = q; } }
+    if (first < 0) { return; }
+    const p0 = s.piped[first]; const st = p0.stages; const ln = s.prog.nodes[i];
+    const slot = k.get(p0.slot);
+    k.wait(st - 2);
+    k.barrier();
+    const ahead = k.add(indexOf(s, i + 1), k.long(st - 1));
+    const freed = k.select(k.eq(slot, k.long(0)), k.long(st - 1), k.sub(slot, k.long(1)));
+    k.when(k.lt(ahead, indexOf(s, ln.b)));
+    for (const q of range(first, s.piped.length)) {
+        if (s.piped[q].loop === i) { pipedAhead(k, s, q, ahead, freed); }
+    }
+    k.end();
+    k.commit();
+    k.set(p0.slot, k.select(k.eq(slot, k.long(st - 1)), k.long(0), k.add(slot, k.long(1))));
+    for (const q of range(first, s.piped.length)) {
+        if (s.piped[q].loop === i) { let p = s.piped[q]; p.at = slot; s.piped[q] = p; }
+    }
+}
+function pipedOf(s: St, x: i64): i64 {
+    for (const q of range(0, s.piped.length)) { if (s.piped[q].load === x) { return q; } }
+    return -1;
+}
+/** Pipe q's operand blocks of turn index `at` into slot `slot`, not waited for. */
+function readAhead(k: mut Kernel, s: mut St, q: i64, at: i64, slot: i64): void {
+    const pp = s.pipes[q]; const d = s.prog.nodes[pp.dot];
+    const xa = through(s.prog, d.a); const xb = through(s.prog, d.b);
+    const a = s.prog.nodes[xa]; const b = s.prog.nodes[xb];
+    const M = a.shape[0]; const Kd = a.shape[1]; const N = b.shape[1];
+    let oa: Vec<i64> = []; for (const o of a.list) { oa.push(indexValue(k, s, o, pp.loop + 1, at)); }
+    let ob: Vec<i64> = []; for (const o of b.list) { ob.push(indexValue(k, s, o, pp.loop + 1, at)); }
+    const sw = aStride(Kd);
+    copyBlock(k, s, xa, oa, pp.sa, k.mul(slot, k.long(M * sw)), sw, false, sw === 32);
+    copyBlock(k, s, xb, ob, pp.sb, k.mul(slot, k.long(Kd * (N + 8))), N + 8, false);
+}
+function pipeOf(s: St, dot: i64): i64 {
+    for (const q of range(0, s.pipes.length)) { if (s.pipes[q].dot === dot) { return q; } }
+    return -1;
+}
+/** Node x stored into workgroup memory `smem` with row stride `stride`, from the layout it is made in (a free or uniform
+ * value in Blocked layout): a product's result feeds the next product with no conversion. */
+function stage(k: mut Kernel, s: mut St, x: i64, smem: i64, stride: i64): void {
+    const ld = s.prog.nodes[x];
+    if (ld.kind === N_LOAD && s.plan.free[x] && elemOf(s.prog.args[ld.a].dtype) === k.shared[smem].elem) {
+        let offs: Vec<i64> = [];
+        for (const o of ld.list) { offs.push(s.vals[o].regs[0]); }
+        copyBlock(k, s, x, offs, smem, k.long(0), stride, true);
+        return;
+    }
+    const nat = s.plan.natural[x];
+    let lay = nat;
+    if (nat < 0 || nat === L_UNI) { lay = layId(s.plan.lays, blocked(s.prog.nodes[x].shape)); }
+    const v = valueIn(k, s, x, lay);
+    const cs = coordsOf(k, s, lay);
+    for (const j of range(0, cs.length)) {
+        const at = k.add(k.mul(cs[j].row, k.long(stride)), cs[j].col);
+        if (cs[j].own >= 0) {
+            k.when(cs[j].own);
+            k.sstore(smem, at, v.regs[j]);
+            k.end();
+        } else {
+            k.sstore(smem, at, v.regs[j]);
+        }
+    }
+}
+/** A matrix-core product's warp grid: warps along M, along N, and each warp's 16 x 16 tiles of C along M and N. */
+type Warps = { wm: i64; wn: i64; fm: i64; fn: i64; };
+function warpsOf(s: St, dot: i64): Warps {
+    const n = s.prog.nodes[dot]; const wm = s.plan.lays[s.plan.dotLay[dot]].wm; const wn = s.plan.warps / wm;
+    return { wm: wm, wn: wn, fm: s.prog.nodes[n.a].shape[0] / (16 * wm), fn: s.prog.nodes[n.b].shape[1] / (16 * wn) };
+}
+function fragments(s: St, dot: i64): i64 { const w = warpsOf(s, dot); return w.fm * w.fn; }
+/** This warp's fragments of product `dot` for k from 16 kk (A's fm tiles, then B's fn), from stage `slot` of its
+ * operands in workgroup memory `sa` (rows of `sw`: a piped product's aStride, else Kd + 8) and `sb` (rows padded by 8
+ * elements). */
+function tilesAt(k: mut Kernel, s: St, dot: i64, sa: i64, sb: i64, slot: i64, kk: i64, sw: i64): Vec<i64> {
+    const n = s.prog.nodes[dot]; const w = warpsOf(s, dot);
+    const M = s.prog.nodes[n.a].shape[0]; const Kd = s.prog.nodes[n.a].shape[1]; const N = s.prog.nodes[n.b].shape[1];
+    const aBase = k.mul(slot, k.long(M * sw)); const bBase = k.mul(slot, k.long(Kd * (N + 8)));
+    const warp = k.ushr(s.tid, k.long(5));
+    const rowBase = k.mul(k.udiv(warp, k.long(w.wn)), k.long(M / w.wm));
+    const colBase = k.mul(k.urem(warp, k.long(w.wn)), k.long(N / w.wn));
+    let tiles: Vec<i64> = [];
+    for (const qm of range(0, w.fm)) {
+        const row = k.add(rowBase, k.long(16 * qm));
+        tiles.push(k.mmaLoadA(sa, k.add(aBase, k.add(k.mul(row, k.long(sw)), k.long(16 * kk))), k.long(sw), sw === 32));
+    }
+    for (const qn of range(0, w.fn)) {
+        const col = k.add(colBase, k.long(16 * qn));
+        tiles.push(k.mmaLoadBT(sb, k.add(bBase, k.add(k.long(16 * kk * (N + 8)), col)), k.long(N + 8)));
+    }
+    return tiles;
+}
+/** acc plus the products of fragments `tiles` (tilesAt) of product `dot`. */
+function products(k: mut Kernel, s: St, dot: i64, tiles: Vec<i64>, acc: Vec<i64>): Vec<i64> {
+    const w = warpsOf(s, dot);
+    let out = acc;
+    for (const q of range(0, w.fm * w.fn)) { out[q] = k.mma(tiles[q / w.fn], tiles[w.fm + q % w.fn], out[q]); }
+    return out;
+}
+function codegenDot(k: mut Kernel, s: mut St, i: i64): void {
+    const n = s.prog.nodes[i]; const lay = s.plan.natural[i];
+    const a = s.prog.nodes[n.a]; const b = s.prog.nodes[n.b];
+    const M = a.shape[0]; const Kd = a.shape[1]; const N = b.shape[1];
+    if (s.plan.dotLay[i] >= 0) {
+        let acc: Vec<i64> = []; let addLater: Vec<i64> = [];
+        if (n.c >= 0) {
+            // Fragments accumulate in place; any other accumulator is added after the product.
+            if (s.plan.natural[n.c] === lay && s.vals[n.c].acc.length > 0) { acc = s.vals[n.c].acc; }
+            else { addLater = valueIn(k, s, n.c, lay).regs; }
+        }
+        if (acc.length === 0) { for (const q of range(0, fragments(s, i))) { acc.push(k.mmaZero()); } }
+        const pq = pipeOf(s, i);
+        if (pq >= 0) {
+            // A turn of a piped product, with one barrier: the fragments of its first 16 of k were loaded before the
+            // turn began. Its other fragments are loaded, the blocks of stages - 1 turns ahead are started into the
+            // slot the last turn read (all its reads were before the last barrier), and the first products run. After
+            // the barrier (the next turn's blocks have landed for every thread), the next turn's first fragments load
+            // while this turn's last products keep the matrix cores busy.
+            const pp = s.pipes[pq]; const ln = s.prog.nodes[pp.loop]; const st = pp.stages;
+            const slot = k.get(pp.slot);
+            let later: Vec<Vec<i64>> = [];
+            for (const kk of range(1, Kd / 16)) { later.push(tilesAt(k, s, i, pp.sa, pp.sb, slot, kk, aStride(Kd))); }
+            const ahead = k.add(indexOf(s, pp.loop + 1), k.long(st - 1));
+            k.when(k.lt(ahead, indexOf(s, ln.b)));
+            readAhead(k, s, pq, ahead, k.select(k.eq(slot, k.long(0)), k.long(st - 1), k.sub(slot, k.long(1))));
+            k.end();
+            k.commit();
+            let early: Vec<i64> = [];
+            for (const v of pp.early) { early.push(k.get(v)); }
+            acc = products(k, s, i, early, acc);
+            k.wait(st - 2);
+            k.barrier();
+            const next = k.select(k.eq(slot, k.long(st - 1)), k.long(0), k.add(slot, k.long(1)));
+            k.set(pp.slot, next);
+            const coming = tilesAt(k, s, i, pp.sa, pp.sb, next, 0, aStride(Kd));
+            for (const j of range(0, coming.length)) { k.set(pp.early[j], coming[j]); }
+            for (const t of later) { acc = products(k, s, i, t, acc); }
+        } else {
+            const sa = spare(k, s, a.dtype, M * (Kd + 8)); const sb = spare(k, s, b.dtype, Kd * (N + 8));
+            stage(k, s, n.a, sa, Kd + 8); stage(k, s, n.b, sb, N + 8);
+            k.barrier();
+            for (const kk of range(0, Kd / 16)) {
+                acc = products(k, s, i, tilesAt(k, s, i, sa, sb, k.long(0), kk, Kd + 8), acc);
+            }
+            // The buffers are staged again by the next turn or the next product.
+            k.barrier();
+            s.spare.push(sa); s.spare.push(sb);
+        }
+        if (addLater.length > 0) {
+            const prod = extracted(k, acc);
+            let regs: Vec<i64> = [];
+            for (const j of range(0, prod.length)) { regs.push(k.add(addLater[j], prod[j])); }
+            s.vals[i] = { lay: lay, regs: regs, acc: [] };
+        } else { s.vals[i] = { lay: lay, regs: [], acc: acc }; }
+        return;
+    }
+    // FMA: f32 operands in workgroup memory, each register its sum over k in order.
+    const sa = spare(k, s, K.E_F32, M * Kd); const sb = spare(k, s, K.E_F32, Kd * N);
+    stage(k, s, n.a, sa, Kd); stage(k, s, n.b, sb, N);
+    k.barrier();
+    const cs = coordsOf(k, s, lay);
+    let init: Vec<i64> = [];
+    if (n.c >= 0) { init = valueIn(k, s, n.c, lay).regs; } else { for (const c of cs) { init.push(k.float(0)); } }
+    let vars: Vec<i64> = [];
+    for (const v of init) { vars.push(k.variable(v)); }
+    const p = k.repeat(k.long(0), k.long(Kd), k.long(1));
+    for (const j of range(0, cs.length)) {
+        const x = k.sload(sa, k.add(k.mul(cs[j].row, k.long(Kd)), p));
+        const y = k.sload(sb, k.add(k.mul(p, k.long(N)), cs[j].col));
+        k.set(vars[j], k.fma(x, y, k.get(vars[j])));
+    }
+    k.next();
+    let regs: Vec<i64> = [];
+    for (const v of vars) { regs.push(k.get(v)); }
+    k.barrier();
+    s.spare.push(sa); s.spare.push(sb);
+    s.vals[i] = { lay: lay, regs: regs, acc: [] };
+}
+/** A workgroup array of `count` elements `elem` for an unpiped product: a finished one's of that type (grown if
+ * smaller), else a new one. Products one after another then use the room of the largest, not the sum of all. */
+function spare(k: mut Kernel, s: mut St, elem: i64, count: i64): i64 {
+    for (const j of range(0, s.spare.length)) {
+        const id = s.spare[j];
+        if (k.shared[id].elem === elem) {
+            if (k.shared[id].count < count) { k.shared[id].count = count; }
+            s.spare.splice(j, 1);
+            return id;
+        }
+    }
+    return k.workgroup(elem, count);
+}
+/** A loop: its carried values as kernel variables in their layouts (fragments for an accumulating product), the body
+ * once inside a repeat; returns the position after its RESULTs. */
+function codegenLoop(k: mut Kernel, s: mut St, i: i64): i64 {
+    const n = s.prog.nodes[i]; const e = s.plan.ends[i]; const m = n.list.length;
+    let all: Vec<Vec<i64>> = [];
+    for (const j of range(0, m)) {
+        const at = i + 2 + j; const lay = s.plan.natural[at];
+        let vars: Vec<i64> = [];
+        if (s.plan.accForm[at]) {
+            for (const q of range(0, countOf(s, lay) / 8)) { vars.push(k.variable(k.mmaZero())); }
+        }
+        else { const init = valueIn(k, s, n.list[j], lay); for (const v of init.regs) { vars.push(k.variable(v)); } }
+        all.push(vars);
+    }
+    s.vars[i] = all;
+    startPipes(k, s, i);
+    const whole = wholeLoads(k, s, i);
+    const from = indexOf(s, n.a); const to = indexOf(s, n.b);
+    let proven = whole.loads.length > 0;
+    for (const x of whole.loads) {
+        const load = s.prog.nodes[x]; const axis = load.list.length - 1;
+        const per = 16 / K.sizeOf(k.params[s.bufs[load.a]].elem);
+        proven = proven && wholeBlock(s, load.a, load.list) && s.prog.args[load.a].shape[axis] % per === 0
+            && multipleOf(s.prog, load.list[axis], per);
+    }
+    if (boundedGatherFold(k, s, i, all, from, to)) {
+        // Its zero-padded suffix contributes nothing: each lane stops at its last valid input.
+    } else if (proven) {
+        s.trusted = whole.loads;
+        const a = indexBounds(s.prog, n.a); const b = indexBounds(s.prog, n.b);
+        const block: i64 = m > 2 ? 2 : 4;
+        const exact = a.length > 0 && b.length > 0 && a[0] === a[1] && b[0] === b[1] && (b[0] - a[0]) % block === 0;
+        turns(k, s, i, all, from, to, exact ? block : 1);
+        s.trusted = [];
+    } else if (whole.all < 0) { turns(k, s, i, all, from, to, 1); } else {
+        // Where every turn is inside: loads with no test, in blocks of 4 turns (turns), so 4 turns' loads are in flight
+        // at once. A test a turn, or a loop of unknown length, kept one: a GEMV ran at half speed.
+        k.when(whole.all);
+        s.trusted = whole.loads;
+        const block: i64 = 4;
+        const span = k.select(k.lt(to, from), k.long(0), k.sub(to, from));
+        const body = k.add(from, k.mul(k.udiv(span, k.long(block)), k.long(block)));
+        turns(k, s, i, all, from, body, block); turns(k, s, i, all, body, to, 1);
+        s.trusted = [];
+        k.otherwise();
+        turns(k, s, i, all, from, to, 1);
+        k.end();
+    }
+    for (const j of range(0, m)) {
+        const at = e + 1 + j; const lay = s.plan.natural[at];
+        let got: Vec<i64> = [];
+        for (const v of all[j]) { got.push(k.get(v)); }
+        if (s.plan.accForm[i + 2 + j]) {
+            s.vals[at] = { lay: lay, regs: [], acc: got };
+        } else {
+            s.vals[at] = { lay: lay, regs: got, acc: [] };
+        }
+    }
+    return e + 1 + m;
+}
+/** A sum of base + j gathers with one element per thread needs no masked reads inside its ordered loop. */
+function boundedGatherFold(k: mut Kernel, s: mut St, i: i64, all: Vec<Vec<i64>>, from: i64, to: i64): bool {
+    if (!s.fixedShapes) { return false; }
+    const p = s.prog; const loop = p.nodes[i]; const end = s.plan.ends[i];
+    if (loop.list.length !== 1 || end !== i + 7) { return false; }
+    const init = p.nodes[loop.list[0]]; const lay = s.plan.natural[i + 2];
+    if (init.kind !== N_FULL || init.n !== 0 || f64Bits(init.x) !== 0u
+        || s.plan.lays[lay].kind !== L_BLK || countOf(s, lay) !== 1) { return false; }
+    const scalar = p.nodes[i + 3]; const address = p.nodes[i + 4];
+    const gather = p.nodes[i + 5]; const sum = p.nodes[i + 6];
+    if (scalar.kind !== N_SPLAT || scalar.a !== i + 1 || scalar.dtype !== I64
+        || address.kind !== N_BINARY || address.op !== B_ADD || address.a >= i || address.b !== i + 3
+        || gather.kind !== N_GATHER || gather.b !== i + 4
+        || sum.kind !== N_BINARY || sum.op !== B_ADD || sum.a !== i + 2 || sum.b !== i + 5
+        || p.nodes[end].list[0] !== i + 6) { return false; }
+    if (p.args[gather.a].shape.length !== 1) { return false; }
+    const base = tileIndexBounds(p, address.a); const lower = indexBounds(p, loop.a); const upper = indexBounds(p, loop.b);
+    if (base.length === 0 || lower.length === 0 || upper.length === 0 || base[0] < 0 || lower[0] < 0
+        || upper[1] < 1 || base[1] > 9223372036854775807 - (upper[1] > lower[1] ? upper[1] : lower[1])
+        || s.plan.natural[address.a] !== lay) { return false; }
+    for (const node of p.nodes.slice(end + 1, p.nodes.length)) {
+        if (operandsOf(node).some(x => x > i && x < end)) { return false; }
+    }
+    const start = valueIn(k, s, address.a, lay).regs[0];
+    const coordinate = coordsOf(k, s, lay)[0];
+    let storeOnly = true; let uses: i64 = 0;
+    for (const node of p.nodes) {
+        for (const operand of operandsOf(node)) {
+            if (operand === end + 1) { uses += 1; storeOnly = storeOnly && node.kind === N_STORE && node.n === 0; }
+        }
+    }
+    const guarded = coordinate.own >= 0 && storeOnly && uses === 1;
+    if (guarded) { k.when(coordinate.own); }
+    // Carry the address, rather than adding base to a relative counter on every read.
+    const first = k.add(start, from); const last = k.min(k.add(start, to), s.dims[gather.a][0]);
+    const acc = all[0][0]; const buffer = s.bufs[gather.a];
+    const layout = s.plan.lays[lay];
+    if (layout.rows * layout.cols < 32) {
+        // A partial warp needs more independent reads; a full warp already supplies them.
+        const span = k.max(k.long(0), k.sub(last, first));
+        const bulk = k.add(first, k.mul(k.udiv(span, k.long(8)), k.long(8)));
+        const head = k.repeat(first, bulk, k.long(8));
+        let loaded: Vec<i64> = [];
+        for (const offset of range(0, 8)) { loaded.push(k.load(buffer, offset === 0 ? head : k.add(head, k.long(offset)))); }
+        for (const value of loaded) { k.set(acc, k.add(k.get(acc), value)); }
+        k.next();
+        const tail = k.repeat(bulk, last, k.long(1));
+        k.set(acc, k.add(k.get(acc), k.load(buffer, tail))); k.next();
+    } else {
+        const at = k.repeat(first, last, k.long(1));
+        k.set(acc, k.add(k.get(acc), k.load(buffer, at))); k.next();
+    }
+    if (guarded) { k.end(); }
+    return true;
+}
+/** Whether load x's block at `offs` lies wholly inside its tensor, its rows on `per`-element (16-byte) boundaries. */
+function inside(k: mut Kernel, s: St, x: i64, offs: Vec<i64>, per: i64): i64 {
+    const n = s.prog.nodes[x]; const arg = n.a; const R = n.shape[0]; const C = n.shape[1];
+    const dims = s.dims[arg]; const rank = dims.length; const blocked2 = s.prog.args[arg].block.length === 2;
+    const last = rank - 1; const col = offs[last];
+    let fast = k.and(k.eq(k.urem(dims[last], k.long(per)), k.long(0)), k.eq(k.urem(col, k.long(per)), k.long(0)));
+    fast = k.and(fast, k.and(k.ge(col, k.long(0)), k.le(k.add(col, k.long(C)), dims[last])));
+    for (const d of range(0, last)) {
+        let extent: i64 = 1; if (d === last - 1 && blocked2) { extent = R; }
+        fast = k.and(fast, k.and(k.ge(offs[d], k.long(0)), k.le(k.add(offs[d], k.long(extent)), dims[d])));
+    }
+    return fast;
+}
+/** Whether load x's block is inside its tensor at every turn of loop `loop` (from `from` to `to`), or -1 where that
+ * cannot be told before it: its offsets must be affine in the turn, so the first, second and last turns decide (the
+ * ends bound it, two neighbours fix the step's alignment). */
+function wholeTurns(k: mut Kernel, s: St, x: i64, loop: i64, from: i64, to: i64, per: i64): i64 {
+    const n = s.prog.nodes[x];
+    if (wholeBlock(s, n.a, n.list)) {
+        const axis = n.list.length - 1;
+        if (s.prog.args[n.a].shape[axis] % per === 0 && multipleOf(s.prog, n.list[axis], per)) { return k.truth(true); }
+    }
+    for (const o of n.list) { if (!affine(s.prog, o, loop + 1)) { return -1; } }
+    let all: i64 = -1;
+    for (const at of [from, k.add(from, k.long(1)), k.sub(to, k.long(1))]) {
+        let offs: Vec<i64> = []; for (const o of n.list) { offs.push(indexValue(k, s, o, loop + 1, at)); }
+        const ok = inside(k, s, x, offs, per);
+        all = all < 0 ? ok : k.and(all, ok);
+    }
+    return all;
+}
+/** Whether Index node x is a + b * (loop index li) for a, b made without li. */
+function affine(p: Prog, x: i64, li: i64): bool {
+    if (x === li || !uses(p, x, li)) { return true; }
+    const n = p.nodes[x];
+    if (n.kind !== N_IOP) { return false; }
+    if (n.op === I_ADD || n.op === I_SUB) { return affine(p, n.a, li) && affine(p, n.b, li); }
+    if (n.op !== I_MUL) { return false; }
+    return (!uses(p, n.a, li) && affine(p, n.b, li)) || (!uses(p, n.b, li) && affine(p, n.a, li));
+}
+/** Whether Index node x is made from loop index li: from it, or from a value made in the loop (a page read a turn). */
+function uses(p: Prog, x: i64, li: i64): bool {
+    const n = p.nodes[x];
+    if (n.kind === N_IOP) { return uses(p, n.a, li) || uses(p, n.b, li); }
+    return x === li || (x > li && n.kind === N_INDEX);
+}
+/** Appends the F32 values of 16-byte load v of `e` elements (F32 or BF16) to out. */
+function unpacked(k: mut Kernel, e: i64, v: i64, out: mut Vec<i64>): void {
+    for (const j of range(0, 4)) {
+        const w = k.lane(v, j);
+        if (e === K.E_F32) { out.push(w); continue; }
+        out.push(k.decode16(w, e)); out.push(k.decode16(k.ushr(w, k.int(16)), e));
+    }
+}
+/** Appends the F32 values of `parts` 16-byte loads of buffer b from element `at` (`e`: F32 or BF16) to out. */
+function wideLoads(k: mut Kernel, b: i64, at: i64, parts: i64, e: i64, out: mut Vec<i64>): void {
+    const per = 16 / K.sizeOf(e);
+    for (const part of range(0, parts)) {
+        unpacked(k, e, k.load4(b, part === 0 ? at : k.add(at, k.long(part * per)), k.truth(true)), out);
+    }
+}
+/** The turns of loop i from `from` to `to`, its carried values in `all` (codegenLoop). With `block` > 1, `to - from`
+ * is a multiple of it and each turn of an outer loop runs a loop of `block` turns of constant bounds: the GPU's
+ * compiler unrolls only such a loop, and only then issues several turns' loads before their first use. */
+function turns(k: mut Kernel, s: mut St, i: i64, all: Vec<Vec<i64>>, from: i64, to: i64, block: i64): void {
+    const n = s.prog.nodes[i]; const e = s.plan.ends[i]; const m = n.list.length;
+    let stores = false; for (const x of range(i + 2 + m, e)) { stores = stores || s.prog.nodes[x].kind === N_STORE; }
+    if (block > 1 && !stores) {
+        blockTurns(k, s, i, all, from, to, block);
+        return;
+    }
+    const small = s.fixedShapes && bounded32(s.prog, n.a) && bounded32(s.prog, n.b);
+    let counter = small ? wideIndex(k, k.repeat(k.to(K.I32, from), k.to(K.I32, to), k.int(block)))
+        : k.repeat(from, to, k.long(block));
+    if (block > 1) { counter = k.add(counter, k.repeat(k.long(0), k.long(block), k.long(1))); }
+    s.depth += 1;
+    s.vals[i + 1] = uni(counter);
+    pipedTurn(k, s, i);
+    for (const j of range(0, m)) {
+        const at = i + 2 + j; const lay = s.plan.natural[at];
+        let got: Vec<i64> = [];
+        for (const v of all[j]) { got.push(k.get(v)); }
+        if (s.plan.accForm[at]) {
+            s.vals[at] = { lay: lay, regs: [], acc: got };
+        } else {
+            s.vals[at] = { lay: lay, regs: got, acc: [] };
+        }
+    }
+    codegenRange(k, s, i + 2 + m, e);
+    const ends = s.prog.nodes[e].list;
+    for (const j of range(0, m)) {
+        const at = i + 2 + j; const lay = s.plan.natural[at];
+        if (s.plan.accForm[at]) {
+            const y = s.vals[ends[j]];
+            need(y.acc.length === all[j].length, "internal: an accumulator lost its fragments");
+            for (const q of range(0, all[j].length)) { k.set(all[j][q], y.acc[q]); }
+        } else {
+            const y = valueIn(k, s, ends[j], lay);
+            for (const q of range(0, all[j].length)) { k.set(all[j][q], y.regs[q]); }
+        }
+    }
+    if (block > 1) { k.next(); }
+    k.next();
+    let kept: Vec<Memo> = [];
+    for (const mm of s.memo) { if (mm.depth < s.depth) { kept.push(mm); } }
+    s.memo = kept;
+    s.depth -= 1;
+}
+/** turns with `block` > 1 for a body with no store, inner loop, product or pipe (wholeLoads): each turn of an outer
+ * loop makes the loads (and their index math) of all `block` turns first, then each turn's work in order, its carried
+ * values passed straight on. All the block's loads are issued before their first use in the code itself: left to the
+ * GPU's compiler, a change after the loop once cut a GEMV's loads in flight from 6 to 2 (11/09). */
+function blockTurns(k: mut Kernel, s: mut St, i: i64, all: Vec<Vec<i64>>, from: i64, to: i64, block: i64): void {
+    const n = s.prog.nodes[i]; const e = s.plan.ends[i]; const m = n.list.length; const first = i + 2 + m;
+    // The nodes made before any work: loads and index math that no carried value, and no index read this turn, reaches.
+    let carried: Vec<bool> = new Array(e).fill(false); let gathered: Vec<bool> = new Array(e).fill(false); let early: Vec<bool> = new Array(e).fill(false);
+    for (const j of range(0, m)) { carried[i + 2 + j] = true; }
+    for (const x of range(first, e)) {
+        const d = s.prog.nodes[x];
+        carried[x] = operandsOf(d).some(y => y < e && carried[y]); const kind = d.kind;
+        gathered[x] = kind === N_INDEX || operandsOf(d).some(y => y >= first && y < e && gathered[y]);
+        early[x] = !carried[x] && !gathered[x] && (kind === N_LOAD || kind === N_IOP || kind === N_INT || kind === N_DIM || kind === N_ID
+            || kind === N_GRID || kind === N_FULL || kind === N_SPLAT || kind === N_SCALAR);
+    }
+    const small = s.fixedShapes && bounded32(s.prog, n.a) && bounded32(s.prog, n.b);
+    const base = small ? wideIndex(k, k.repeat(k.to(K.I32, from), k.to(K.I32, to), k.int(block)))
+        : k.repeat(from, to, k.long(block));
+    s.depth += 1;
+    let made: Vec<Vec<LVal>> = []; let memos: Vec<Vec<Memo>> = [];
+    for (const c of range(0, block)) {
+        s.vals[i + 1] = uni(c === 0 ? base : k.add(base, k.long(c)));
+        for (const x of range(first, e)) { if (early[x]) { codegenNode(k, s, x); } }
+        // A free load is made where it is used (valueIn), so the early pass alone made none of them: each free
+        // operand that no carried value reaches is made here, in its user's layout, and kept for the turn's work.
+        for (const y of range(first, e)) {
+            const d = s.prog.nodes[y]; const nat = s.plan.natural[y];
+            if (early[y] || nat === NAT_FREE || nat === NAT_NONE || nat === L_UNI) { continue; }
+            if (d.kind !== N_BINARY && d.kind !== N_SELECT && d.kind !== N_UNARY && d.kind !== N_CAST) { continue; }
+            const f = fusedProduct(s.prog, d);
+            const ops = f.length > 0 ? [s.prog.nodes[f[0]].a, s.prog.nodes[f[0]].b, f[1]]
+                : d.kind === N_SELECT ? [d.a, d.b, d.c] : d.kind === N_BINARY ? [d.a, d.b] : [d.a];
+            for (const o of ops) {
+                if (o >= first && o < e && !carried[o] && !gathered[o] && s.plan.free[o]) { operandIn(k, s, o, d.shape, nat); }
+            }
+        }
+        made.push(s.vals.slice(i + 1, e)); memos.push(s.memo);
+        dropMemo(s);
+    }
+    let now: Vec<Vec<i64>> = [];
+    for (const vars of all) { let got: Vec<i64> = []; for (const v of vars) { got.push(k.get(v)); } now.push(got); }
+    const ends = s.prog.nodes[e].list;
+    for (const c of range(0, block)) {
+        for (const x of range(i + 1, e)) { s.vals[x] = made[c][x - i - 1]; }
+        s.memo = memos[c];
+        for (const j of range(0, m)) {
+            const at = i + 2 + j; const lay = s.plan.natural[at];
+            s.vals[at] = s.plan.accForm[at] ? { lay: lay, regs: [], acc: now[j] } : { lay: lay, regs: now[j], acc: [] };
+        }
+        for (const x of range(first, e)) { if (!early[x]) { codegenNode(k, s, x); } }
+        for (const j of range(0, m)) {
+            const at = i + 2 + j;
+            if (s.plan.accForm[at]) {
+                now[j] = s.vals[ends[j]].acc;
+                need(now[j].length === all[j].length, "internal: an accumulator lost its fragments");
+            } else {
+                now[j] = valueIn(k, s, ends[j], s.plan.natural[at]).regs;
+            }
+        }
+        dropMemo(s);
+    }
+    for (const j of range(0, m)) { for (const q of range(0, all[j].length)) { k.set(all[j][q], now[j][q]); } }
+    k.next();
+    s.depth -= 1;
+}
+/** Forgets the values made in a deeper loop than the code now made. */
+function dropMemo(s: mut St): void {
+    let kept: Vec<Memo> = [];
+    for (const mm of s.memo) { if (mm.depth < s.depth) { kept.push(mm); } }
+    s.memo = kept;
+}
+/** The loads straight from memory in the turns of loop i (one with no inner loop, product or pipe: a copy of those
+ * would make their workgroup memory twice) whose runs read 16 bytes at a time, and the test that each is inside at
+ * every turn (wholeTurns), all and-ed: -1 when none can be told. */
+function wholeLoads(k: mut Kernel, s: St, i: i64): Whole {
+    const n = s.prog.nodes[i]; const e = s.plan.ends[i];
+    const none: Whole = { loads: [], all: -1 };
+    for (const p of s.piped) { if (p.loop === i) { return none; } }
+    for (const x of range(i + 1, e)) {
+        const d = s.prog.nodes[x].kind; if (d === N_LOOP || d === N_DOT) { return none; }
+    }
+    let loads: Vec<i64> = []; let all: i64 = -1;
+    for (const x of range(i + 1, e)) {
+        const d = s.prog.nodes[x];
+        if (d.kind !== N_LOAD || pipedOf(s, x) >= 0 || !s.plan.free[x] || d.shape.length !== 2) { continue; }
+        const el = k.params[s.bufs[d.a]].elem;
+        if (el !== K.E_F32 && el !== K.E_BF16 && el !== K.E_F16) { continue; }
+        const w = wholeTurns(k, s, x, i, indexOf(s, n.a), indexOf(s, n.b), 16 / K.sizeOf(el));
+        if (w >= 0) { loads.push(x); all = all < 0 ? w : k.and(all, w); }
+    }
+    return { loads: loads, all: all };
+}

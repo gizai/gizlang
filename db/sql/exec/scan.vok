@@ -1,0 +1,1917 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Table access as pipeline sources: scans of hot and cold parts with zone maps, key lookups,
+// ranges, text search, and the cold column reads (resolveParts) they share.
+import {CHAIN_KERNELS, JOIN_TESTS, LANE_KERNELS, LATE_ROWS, ZONE_SKIPPED_ROWS} from "../../core/metrics.vok";
+import {I64_MAX, maxI64, minI64} from "vok/math";
+import * as Task from "vok/task";
+import {decOf, narrow, trimmed, decFloat, decOfFloat, rescale, cut, decScale, decCoef} from "@vok/model/decimal";
+import {
+    Value, Type, Schema, compareValues, orderValues, orderValue, TIME, TIMESTAMP, keyValue, encodeTuple
+} from "@vok/model/value";
+import {prefixEnd} from "@vok/storage/ordered";
+import {Column, builder, emptyColumn, lowerBound, textsOf} from "@vok/model/core/column";
+import {ZONE, Segment, ColdHome, Picked, readBlock, decodeColumn, decodeRows, DECODE_ROOM, coldRoom} from "../../core/segment.vok";
+import {bitsRows, bitsCount} from "@vok/model/core/kernels";
+import {filterBits} from "./pred.vok";
+import {
+    TextIndex,
+    Searched,
+    TopK,
+    best,
+    matching,
+    resolve,
+    topK,
+    indexColumn,
+    postingsBuilder,
+    emptyIndex,
+    textWeight,
+    union,
+    Kept,
+    everyRow,
+    onlyRows,
+    exceptRows,
+    keeper
+} from "@vok/model/core/inverted";
+import {tokens, words, operators, Operators, Word} from "@vok/model/core/analyzer";
+import {GrantHold, Tx, ownAt, ownTouched, ownWrote} from "../../core/engine.vok";
+import {DbError, dbError, ErrorKind, reasoned, SCAN_SPILL} from "@vok/model/error";
+import {Table, Part, Span, Visible, span, ColumnEq} from "../../core/table.vok";
+import {truth, asInt, asText, numberOf, temporalOfText} from "@vok/model/sql/types/types";
+import {
+    X,
+    Ctx,
+    evalRow,
+    foldedAll,
+    unitOfType,
+    temporalAs,
+    keyOf,
+    colX,
+    constX,
+    node,
+    CONST,
+    PARAM,
+    COL,
+    EQ,
+    NE,
+    LT,
+    LE,
+    GT,
+    GE,
+    overdue,
+    CALL,
+    SUB,
+    EXISTS,
+    INSUB,
+    OUTER,
+    QUANTIFIED,
+    AND,
+    OR,
+    NOT,
+    ISNULL,
+    ROWBOUND,
+    flipped,
+    rowExpressionIn
+} from "./vm.vok";
+import {Batch} from "@vok/model/sql/batch";
+import {
+    Rel,
+    SCAN,
+    LOOKUP,
+    RANGE,
+    types,
+    out,
+    validateNode,
+    RANGE_LOWER,
+    RANGE_LOWER_INCLUSIVE,
+    RANGE_UPPER,
+    RANGE_UPPER_INCLUSIVE,
+    RANGE_DESCENDING,
+    RANGE_NULLS_LAST,
+    PRIMARY_INDEX,
+    PRIMARY_PREFIX
+} from "./plan.vok";
+import {filterKernel, usesLanes} from "./compiled.vok";
+import {IoError} from "vok/system";
+import {Disk} from "@vok/storage/disk";
+import {Env, MORSEL, batchOfValues, codecError, nullColumn, storedTypes} from "./execenv.vok";
+import {
+    Morsel,
+    Pipe,
+    Source,
+    Step,
+    alsoRead,
+    chainOf,
+    emptySource,
+    markColumns,
+    narrowCols,
+    runStep,
+    testedJoins,
+    withChain,
+    withKernel
+} from "./pipeline.vok";
+
+/** The rows of `r`. */
+export function checkedNode(r: Rel): bool throws DbError {
+    try {
+        const ok = validateNode(r);
+        return ok;
+    } catch (message) {
+        throw dbError({ kind: "invalid" }, message);
+    }
+}
+export function batchesPipe(bs: Vec<Batch>, ts: Vec<Type>): Pipe {
+    let s = emptySource();
+    s.batches = bs;
+    let ms: Vec<Morsel> = [];
+    for (const i of range(0, bs.length)) { ms.push({ part: -1, start: i, end: i + 1 }); }
+    return { source: s, morsels: ms, steps: [], tables: [], types: ts };
+}
+
+/** What zoneBlocks reads of column C of SEG against constant V: the column, or for a cold one of integers or floats an empty
+ * column of its kind, since their zones need nothing else (a text or decimal zone needs its dictionary or scale). A cold text
+ * column against '' needs only whether its dictionary starts with '' (Segment.emptyFirst): a dictionary of that alone. */
+function zoneShape(seg: Segment, c: i64, ty: Type, v: Value): Column {
+    if (seg.cold.length === 0) { return seg.columns[c]; }
+    let empty = false;
+    if (v.kind === "text") { const s = v.v; empty = s === ""; }
+    if (empty) {
+        const first = seg.emptyFirst(c);
+        if (first !== undefined) {
+            let dict: Vec<string> = [];
+            if (first) { dict.push(""); }
+            return { kind: "text", codes: [], dict: textsOf(dict), sorted: true, nulls: b"" };
+        }
+    }
+    if (ty.kind === "float") {
+        return { kind: "float", values: [], nulls: b"" };
+    } else if (ty.kind === "int" || ty.kind === "boolean" || ty.kind === "temporal") {
+        return { kind: "int", values: [], nulls: b"" };
+    } else if (ty.kind === "decimal") {
+        // Its scale from the block's first bytes: the whole column was read back for it.
+        const scale = seg.decimalScale(c);
+        if (scale !== undefined) { return { kind: "decimal", values: [], highs: [], scale, scales: b"", nulls: b"" }; }
+    }
+    return seg.column(c);
+}
+/** A condition of a scan that zone maps can test: its column (an output position), comparison and constant. */
+type ZoneTerm = { col: i64; op: i64; v: Value; };
+/** The conditions of scan R that compare a column with a constant, the constants evaluated once for every part. */
+export function zoneTerms(r: Rel, ctx: Ctx): Vec<ZoneTerm> throws DbError {
+    let out: Vec<ZoneTerm> = [];
+    for (const x of r.pred) {
+        if (x.kids.length !== 2 || x.b !== 0) { continue; }
+        let op = x.op; let col: i64 = -1; let other = x.kids[1];
+        if (x.kids[0].op === COL && zoneConstant(x.kids[1], ctx)) { col = x.kids[0].a; }
+        else if (x.kids[1].op === COL && zoneConstant(x.kids[0], ctx)) {
+            col = x.kids[1].a;
+            other = x.kids[0];
+            op = flipped(op);
+        }
+        if (col < 0 || !(op === EQ || op === NE || op === LT || op === LE || op === GT || op === GE)) { continue; }
+        out.push({ col: col, op: op, v: evalRow(other, [], ctx) });
+    }
+    return out;
+}
+/** The blocks of part P that TERMS (zoneTerms of scan R) may hold a row of: empty when the part has no zone maps. */
+function zoneBlocks(p: Part, r: Rel, terms: Vec<ZoneTerm>): Vec<bool> throws DbError {
+    let keep: Vec<bool> = [];
+    const seg = p.segment;
+    if (seg !== undefined) {
+        const blocks = (seg.rows + ZONE - 1) / ZONE;
+        for (const term of terms) {
+            const col = term.col; const op = term.op; const v = term.v;
+            const c = r.cols[col];
+            if (c >= seg.width()) { continue; }
+            const z = seg.zones[c];
+            let fits: Vec<bool> = [];
+            const matched = zoneShape(seg, c, r.out[col].ty, v);
+            switch (matched.kind) {
+                case "int": {
+                    if (z.lo.length !== blocks) { continue; }
+                    let ok = false; let n: i64 = 0; let f = 0.0; let exact = false;
+                    // A date or time column holds integers of its unit: the constant is compared as one when it is exactly one.
+                    const unit = unitOfType(r.out[col].ty);
+                    if (unit >= 0) {
+                        const s2 = temporalAs(v, unit);
+                        if (s2 !== undefined) { ok = true; n = s2; exact = true; }
+                    }
+                    else {
+                        if (v.kind === "int") {
+                            const i = v.v;
+                            ok = true;
+                            n = i;
+                            exact = true;
+                        } else if (v.kind === "float") {
+                            const g = v.v;
+                            ok = g === g;
+                            f = g;
+                        }
+                    }
+                    if (!ok || (op === NE && !exact)) { continue; }
+                    for (const k of range(0, blocks)) {
+                        const lo = z.lo[k]; const hi = z.hi[k];
+                        if (lo > hi) { fits.push(false); }
+                        else if (exact) { fits.push(withinInt(lo, hi, op, n)); }
+                        // Against a float, an integer's f64 may round onto it: strict bounds are not trusted.
+                        else {
+                            let o2 = op;
+                            if (op === LT) { o2 = LE; }
+                            if (op === GT) { o2 = GE; }
+                            fits.push(within(f64(lo), f64(hi), o2, f, false));
+                        }
+                    } break;
+                }
+                case "float": {
+                    // NaN sorts above every number and is not in the zone: > and >= cannot rule a block out.
+                    if (op === GT || op === GE || op === NE) { continue; }
+                    let ok = false; let f = 0.0;
+                    if (v.kind === "int") {
+                        const n = v.v;
+                        ok = true;
+                        f = f64(n);
+                    } else if (v.kind === "float") {
+                        const g = v.v;
+                        ok = g === g;
+                        f = g;
+                    }
+                    if (!ok || z.flo.length !== blocks) { continue; }
+                    // An integer constant's f64 may round onto a stored float: a strict bound is not trusted.
+                    let o2 = op; if (op === LT) { o2 = LE; }
+                    for (const k of range(0, blocks)) {
+                        fits.push(within(z.flo[k], z.fhi[k], o2, f, !(z.flo[k] <= z.fhi[k])));
+                    } break;
+                }
+                case "text": {
+                    const dict = matched.dict; const sorted = matched.sorted;
+                    let t = ""; let ok = false;
+                    if (v.kind === "text") { const s = v.v; t = s; ok = true; }
+                    if (!ok || !sorted || z.lo.length !== blocks) { continue; }
+                    // The value's place among the sorted dictionary's codes: a code below `at` is a smaller text.
+                    const at = lowerBound(dict, t);
+                    const present = at < dict.size() && dict.equals(at, t);
+                    for (const k of range(0, blocks)) {
+                        const lo = z.lo[k]; const hi = z.hi[k];
+                        let m = lo <= hi;
+                        if (m) {
+                            if (op === EQ) { m = present && lo <= at && at <= hi; }
+                            else if (op === NE) { m = !(present && lo === at && hi === at); }
+                            else if (op === LT) { m = lo < at; }
+                            else if (op === LE) { m = lo < at || (present && lo <= at); }
+                            else if (op === GT) { m = hi > at || (hi === at && !present); }
+                            else if (op === GE) { m = hi >= at; }
+                        }
+                        fits.push(m);
+                    } break;
+                }
+                case "vector": { continue; }
+                // Decimal zones hold coefficients at the column's one scale: an integer or decimal constant
+                // is one there, or between two (c < 0.055 at scale 2 is c <= 5, c > 0.055 is c >= 6).
+                case "decimal": {
+                    const sc = matched.scale;
+                    if (sc < 0 || op === NE || z.lo.length !== blocks) { continue; }
+                    let d = decOf(0, 0);
+                    if (v.kind === "int") {
+                        const i = v.v;
+                        d = decOf(i, 0);
+                    } else if (v.kind === "decimal") {
+                        const dc = v.d;
+                        d = trimmed(dc);
+                    } else {
+                        continue;
+                    }
+                    let o2 = op; let k: i64 = 0; let none = false;
+                    if (decScale(d) <= sc) {
+                        const e = rescale(d, sc);
+                        if (e !== undefined) { if (!narrow(e)) { continue; } k = decCoef(e); } else { continue; }
+                    }
+                    else {
+                        const f = cut(d, sc, "floor");
+                        if (!narrow(f) || decCoef(f) === I64_MAX) { continue; }
+                        k = decCoef(f);
+                        if (op === EQ) {
+                            none = true;
+                        } else if (op === LT || op === LE) {
+                            o2 = LE;
+                        } else {
+                            o2 = GE;
+                            k += 1;
+                        }
+                    }
+                    for (const b of range(0, blocks)) {
+                        const lo = z.lo[b];
+                        const hi = z.hi[b];
+                        fits.push(!none && lo <= hi && withinInt(lo, hi, o2, k));
+                    } break;
+                }
+                case "blob": { continue; }
+                case "mixed": { continue; }
+            }
+            if (keep.length === 0) {
+                keep = fits;
+            } else {
+                for (const k of range(0, blocks)) { keep[k] = keep[k] && fits[k]; }
+            }
+            // No block is left: the other conditions cannot add one (ClickBench's CounterID = 62 rules out most parts).
+            let any = false; for (const b of keep) { if (b) { any = true; break; } } if (!any) { break; }
+        }
+    }
+    return keep;
+}
+/** Whether a block with values in [lo, hi] (`empty` when it holds only NULLs) may hold one that compares `op` with `v`. */
+function within(lo: f64, hi: f64, op: i64, v: f64, empty: bool): bool {
+    if (empty) { return false; }
+    if (op === EQ) { return lo <= v && v <= hi; }
+    if (op === LT) { return lo < v; }
+    if (op === LE) { return lo <= v; }
+    if (op === GT) { return hi > v; }
+    return hi >= v;
+}
+/** A literal or parameter: known before the scan, the same for every row.
+ * Whether X is one value for the whole scan, evaluated once (zoneTerms): a constant, a parameter, or an expression of them
+ * whose calls are not volatile. `ts > now() - interval '1 day'` and `symbol = chr(48) || '20'` read every block (1 s on a
+ * 237M-row table whose literal took 18 ms). */
+function zoneConstant(x: X, ctx: Ctx): bool {
+    if (x.op === CONST || x.op === PARAM) { return true; }
+    // A call can have no arguments. NOW() is stable for the statement, while random() fails the volatility check.
+    if (x.kids.length === 0 && x.op !== CALL) { return false; }
+    if (x.op === SUB || x.op === EXISTS || x.op === INSUB || x.op === QUANTIFIED) { return false; }
+    if ((x.op === CALL || x.fn >= 0) && (x.fn < 0 || x.fn >= ctx.fns.length || ctx.fns[x.fn].volatile)) {
+        return false;
+    }
+    for (const k of x.kids) { if (!zoneConstant(k, ctx)) { return false; } }
+    return true;
+}
+function withinInt(lo: i64, hi: i64, op: i64, v: i64): bool {
+    if (op === EQ) { return lo <= v && v <= hi; }
+    if (op === NE) { return lo !== v || hi !== v; }
+    if (op === LT) { return lo < v; }
+    if (op === LE) { return lo <= v; }
+    if (op === GT) { return hi > v; }
+    return hi >= v;
+}
+/** The table columns a scan reads, by output position: -1 where neither the consumer (`need`) nor the
+ * scan's own conditions read it. */
+function readCols(r: Rel, need: Vec<bool>): Vec<i64> {
+    if (need.length === 0) { return r.cols; }
+    const used = alsoRead(need, r.pred);
+    let out: Vec<i64> = [];
+    for (const i of range(0, r.cols.length)) { if (used[i]) { out.push(r.cols[i]); } else { out.push(-1); } }
+    return out;
+}
+/** A scan: the visible rows of the table's parts in morsels, hiding stored versions of keys the
+ * transaction wrote, then its own rows; then the pushed predicate. */
+export function matchNode(x: X): Option<X> {
+    if (x.op === CALL && x.s.startsWith("\u0001match:")) { return x; }
+    if (x.op === AND) {
+        for (const child of x.kids) { const found = matchNode(child); if (found !== undefined) { return found; } }
+    }
+    return undefined;
+}
+function withoutMatch(x: X): X {
+    if (x.op === CALL && x.s.startsWith("\u0001match:")) { return constX({ kind: "boolean", v: true }); }
+    let result = x; result.kids = x.kids.map(child => { return withoutMatch(child); }); return result;
+}
+function searchRow(values: Vec<Value>, r: Rel, score: f64): Vec<Value> {
+    let row: Vec<Value> = [];
+    for (const column of r.cols) {
+        if (column < 0) { row.push({ kind: "float", v: score }); } else { row.push(values[column]); }
+    }
+    return row;
+}
+/** The table columns of WIDTH that PREDICATES read through the slots of R's output; every output column when one holds a
+ * subquery, whose reads this does not follow. A search reads only these of a candidate row: a document's other text (an
+ * Elasticsearch `_source`) is not decoded to test a filter. */
+function columnsRead(r: Rel, width: i64, predicates: Vec<X>): bytes {
+    let slots = b""; for (const at of range(0, r.cols.length)) { slots.push(0u); }
+    let plain = true;
+    for (const p of predicates) { plain = slotsRead(p, slots) && plain; }
+    let read = b""; for (const at of range(0, width)) { read.push(0u); }
+    for (const at of range(0, r.cols.length)) {
+        if (r.cols[at] >= 0 && (!plain || slots[at] === 1u)) { read[r.cols[at]] = 1u; }
+    }
+    return read;
+}
+/** Marks in SLOTS the output slots X reads; false when X holds a subquery or an outer reference. */
+function slotsRead(x: X, slots: mut bytes): bool {
+    if (x.op === SUB || x.op === EXISTS || x.op === INSUB || x.op === QUANTIFIED || x.op === OUTER) { return false; }
+    if (x.op === COL && x.a >= 0 && x.a < slots.length) { slots[x.a] = 1u; }
+    let plain = true;
+    for (const kid of x.kids) { plain = slotsRead(kid, slots) && plain; }
+    return plain;
+}
+function searchPass(values: Vec<Value>, predicates: Vec<X>, ctx: Ctx): bool throws DbError {
+    for (const predicate of predicates) {
+        if (truth(evalRow(predicate, values, ctx)) !== 1) { return false; }
+    }
+    return true;
+}
+/** The resident source uses the declared segment TextIndexes and the bounded delta.
+ * Physical roots require their storage owner's text adapter; never fall back to a scan. */
+export function searchPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
+    const table = env.engine.tableNamed(env.tx, r.table);
+    let bound: X | undefined = undefined; let predicates: Vec<X> = [];
+    for (const predicate of r.pred) {
+        const found = matchNode(predicate); if (found !== undefined) { bound = found; }
+        const residual = withoutMatch(predicate);
+        if (residual.op !== CONST || truth(residual.v) !== 1) { predicates.push(residual); }
+    }
+    const search = bound!;
+    // The searched columns: the first is kids[0], the others follow the mode (Binder.searchPredicate).
+    let fields: Vec<i64> = [search.a];
+    for (const at of range(4, search.kids.length)) { fields.push(search.kids[at].a); }
+    let names: Vec<string> = []; let weights: Vec<f64> = [];
+    for (const column of fields) {
+        let found = "";
+        for (const index of table.schema.indexes) {
+            if (index.method === "text" && index.columns.length === 1 && index.columns[0] === column) {
+                found = index.name; weights.push(textWeight(index.options));
+            }
+        }
+        if (found === "") {
+            throw dbError(
+                { kind: "missing" }, `missing full-text index on ${r.table}.${table.schema.columns[column].name}`
+            );
+        }
+        names.push(found);
+    }
+    if (`\u0001match:${names.join(",")}` !== search.s) {
+        throw dbError({ kind: "missing" }, `the full-text indexes of ${r.table} changed`);
+    }
+    const text = evalRow(search.kids[1], [], env.ctx);
+    if (!text.isNull() && text.kind !== "text") {
+        throw dbError({ kind: "invalid" }, "MATCH query must be text or NULL");
+    }
+    const typeahead = search.kids.length > 3 && asText(evalRow(search.kids[3], [], env.ctx)) === "typeahead";
+    // The phrases and excluded words of the text narrow the rows; the rest of it ranks them.
+    const ops = operators(asText(text), typeahead);
+    const said = words(ops.scored, typeahead);
+    // A btree lookup may have consumed equality predicates during optimization.
+    if (r.op === LOOKUP) {
+        let keys = table.schema.keys; if (r.index >= 0) { keys = table.schema.indexes[r.index].columns; }
+        for (const at of range(0, r.keys.length)) {
+            let slot: i64 = -1;
+            for (const pos of range(0, r.cols.length)) { if (r.cols[pos] === keys[at]) { slot = pos; } }
+            if (slot < 0) { throw dbError({ kind: "internal" }, "search lookup key is absent"); }
+            predicates.push(node(EQ, [colX(slot, table.schema.columns[keys[at]].ty), r.keys[at]]));
+        }
+    }
+    // A parameter and its cast are evaluated once, not at each candidate row.
+    predicates = foldedAll(predicates, env.ctx);
+    const parts = table.parts(); let total: i64 = 0; for (const part of parts) { total += part.rows; }
+    const own = ownRows(env.tx, table, r.table);
+    let keep = total + own.length; const requested = evalRow(search.kids[2], [], env.ctx);
+    if (requested.kind !== "int") {
+        throw dbError({ kind: "invalid" }, "search LIMIT must be an integer");
+    }
+    const n = asInt(requested); if (n >= 0 && n < keep) { keep = n; }
+    // A count reads no column and no score: it counts the rows from their postings (matching).
+    const counting = need.length > 0 && !need.some(x => x);
+    let heap = topK(keep); let count: i64 = 0;
+    const width = table.schema.columns.length;
+    if (keep > 0 && !text.isNull()) {
+        const read = columnsRead(r, width, predicates);
+        const hits = fieldHits(
+            env, table, r, parts, own, fields, weights, ops, said, predicates, read, keep, counting
+        );
+        heap = hits.heap; count = hits.count;
+    }
+    // A hit reads only the columns its consumer needs (a count reads none): the searched text is often the widest.
+    let shown = b""; for (const at of range(0, width)) { shown.push(0u); }
+    for (const at of range(0, r.cols.length)) {
+        if (r.cols[at] >= 0 && (need.length !== r.cols.length || need[at])) { shown[r.cols[at]] = 1u; }
+    }
+    let source = emptySource();
+    if (counting) {
+        // A counted row is read by no one: its columns are NULLs, with no row of values made for each.
+        let cols: Vec<Column> = []; for (const t of types(r)) { cols.push(nullColumn(t, count)); }
+        source.batches = [{cols: cols, types: types(r), n: count, base: 0, ids: []}];
+    } else {
+        let rows: Vec<Vec<Value>> = [];
+        for (const hit of heap.sorted()) {
+            rows.push(searchRow(rowValues(table, parts, own, total, hit.row, shown), r, hit.score));
+        }
+        source.batches = [batchOfValues(rows, r.out.length, types(r))];
+    }
+    return {source: source, morsels: [{part: -1, start: 0, end: 1}], steps: [], tables: [], types: types(r)};
+}
+/** The values of ROW, numbered across the parts and then the transaction's own rows (from TOTAL): of the columns that
+ * SHOWN marks, and NULL in the others. */
+function rowValues(
+    table: Table, parts: Vec<Part>, own: Vec<Vec<Value>>, total: i64, row: i64, shown: bytes
+): Vec<Value> {
+    if (row >= total) { return own[row - total]; }
+    let offset: i64 = 0;
+    for (const part of parts) {
+        if (row < offset + part.rows) {
+            let values: Vec<Value> = [];
+            for (const at of range(0, table.schema.columns.length)) {
+                values.push(
+                    shown[at] === 1u ? part.column(at).value(
+                        row - offset, table.schema.columns[at].ty
+                    ): { kind: "null" }
+                );
+            }
+            return values;
+        }
+        offset += part.rows;
+    }
+    return [];
+}
+/** The search of the words SAID in COLUMNS, weighted by WEIGHTS, over the segment TextIndexes and the transaction's own
+ * rows, of the rows that pass PREDICATES (which read the columns READ marks) and OPS: its best KEEP rows by BM25F, or with
+ * COUNTING only how many rows it finds, at most KEEP (matching). */
+type Hits = { heap: TopK; count: i64; };
+function fieldHits(
+    env: Env,
+    table: Table,
+    r: Rel,
+    parts: Vec<Part>,
+    own: Vec<Vec<Value>>,
+    columns: Vec<i64>,
+    weights: Vec<f64>,
+    ops: Operators,
+    said: Vec<Word>,
+    predicates: Vec<X>,
+    read: bytes,
+    keep: i64,
+    counting: bool
+): Hits throws DbError {
+    let fields: Vec<Vec<TextIndex>> = [];
+    let nullsOf: Vec<Vec<bytes>> = [];
+    let visibles: Vec<Kept> = [];
+    let total: i64 = 0;
+    // A typeahead word expands over every part's dictionary at once: each part scores the same terms.
+    let dictionaries: Vec<TextIndex> = [];
+    // The (part, column) pairs read from a delta page's postings: a dictionary until the query is known.
+    let pending: Vec<i64> = [];
+    // The cold segments' indexes (part, column): their dictionary pages are read before the query is
+    // resolved, their postings' pages after (ColdHome.fill). NAMED are the words a phrase or an exclusion looks up.
+    let paged: Vec<i64> = []; let named: Vec<string> = [];
+    for (const list of ops.phrases) { for (const w of list) { named.push(w); } }
+    for (const list of ops.excluded) { for (const w of list) { named.push(w); } }
+    for (const part of parts) {
+        overdue(env.ctx.deadline);
+        // Every row visible and none of them written by this transaction: the live rows are the index's documents
+        // (TextIndex.statistics, searchFields), so a query reads its postings and no row. Otherwise the part's visible rows
+        // are listed already, and a key each of the transaction's writes is found once.
+        let visible = everyRow();
+        const seen = part.visible(env.tx.snapshot);
+        if (!seen.all) { visible = onlyRows(seen.rows); }
+        if (ownTouched(env.tx, r.table)) { visible = hideOwn(env.tx, table, r.table, part, visible); }
+        let indexes: Vec<TextIndex> = []; let absent: Vec<bytes> = [];
+        for (const column of columns) {
+            let index = emptyIndex();
+            // A segment written before CREATE INDEX has none until the checkpoint builds it (Segment.reindexed): until
+            // then its column is indexed here, as the delta's is, so a new @Model.Search field finds old rows at once.
+            const segment = part.segment;
+            if (segment !== undefined && column < segment.text.length && segment.text[column].rows === part.rows) {
+                index = segment.text[column];
+                if (segment.cold.length > 0) {
+                    paged.push(fields.length); paged.push(indexes.length);
+                    index = paging(segment.cold[0], segment.slot(column), index, index.dictionaryPages(said, named));
+                }
+            } else if (column < part.text.length && part.text[column].rows === part.rows) {
+                index = part.text[column];
+            } else if (column < part.postings.length && part.postings[column].lengths.length === part.rows) {
+                index = part.postings[column].dictionary();
+                pending.push(fields.length); pending.push(indexes.length);
+            } else {
+                const value = part.column(column);
+                if (value.kind === "text") {
+                    const codes = value.codes;
+                    const dict = value.dict;
+                    const nulls = value.nulls;
+                    index = indexColumn(codes, dict, nulls);
+                }
+            }
+            // A live row of a column is a visible row with a value there: the nulls are read only when some row is not seen.
+            absent.push(visible.every() ? b"" : part.column(column).nullsOf());
+            indexes.push(index); dictionaries.push(index);
+        }
+        fields.push(indexes); nullsOf.push(absent); visibles.push(visible); total += part.rows;
+    }
+    let ownFields: Vec<TextIndex> = []; let ownNulls: Vec<bytes> = [];
+    for (const column of columns) {
+        let builder = postingsBuilder();
+        for (const row of range(0, own.length)) {
+            const value = own[row][column];
+            builder.add(row, tokens(asText(value)), !value.isNull());
+        }
+        const index = builder.finish(own.length);
+        ownFields.push(index); ownNulls.push(b""); dictionaries.push(index);
+    }
+    let ownKept: Vec<u32> = [];
+    for (const row of range(0, own.length)) {
+        if (searchPass(searchRow(own[row], r, 0.0), predicates, env.ctx)) { ownKept.push(u64(row)); }
+    }
+    const q = resolve(said, dictionaries);
+    let terms = q.terms; for (const w of named) { terms.push(w); }
+    for (const i of range(0, paged.length / 2)) {
+        const at = paged[2 * i]; const k = paged[2 * i + 1]; const index = fields[at][k];
+        fields[at][k] = paging(
+            parts[at].segment!.cold[0], parts[at].segment!.slot(columns[k]), index, index.postingPages(terms, !counting, named)
+        );
+    }
+    // The lengths of the rows the terms hold, once their postings are here: a count reads none.
+    for (const i of range(0, counting ? 0 : paged.length / 2)) {
+        const at = paged[2 * i]; const k = paged[2 * i + 1]; const index = fields[at][k];
+        fields[at][k] = paging(parts[at].segment!.cold[0], parts[at].segment!.slot(columns[k]), index, index.lengthPages(q.terms));
+    }
+    for (const i of range(0, pending.length / 2)) {
+        const at = pending[2 * i]; const k = pending[2 * i + 1];
+        fields[at][k] = parts[at].postings[columns[k]].only(parts[at].rows, terms);
+    }
+    let searched: Vec<Searched> = []; let base: i64 = 0;
+    for (const at of range(0, parts.length)) {
+        const part = parts[at]; const visible = visibles[at];
+        let kept = visible;
+        if (predicates.length > 0) {
+            // Only the rows that hold a term in a column are read for the conditions.
+            let seen = keeper(visible); let passed: Vec<u32> = [];
+            for (const row of union(fields[at].map(index => { return index.candidates(q); }))) {
+                if (!seen.has(row)) { continue; }
+                let values: Vec<Value> = [];
+                for (const k of range(0, table.schema.columns.length)) {
+                    values.push(
+                        read[k] === 1u ? part.column(k).value(row, table.schema.columns[k].ty) : { kind: "null" }
+                    );
+                }
+                if (searchPass(searchRow(values, r, 0.0), predicates, env.ctx)) { passed.push(u64(row)); }
+            }
+            kept = onlyRows(passed);
+        }
+        searched.push(
+            { fields: fields[at], nulls: nullsOf[at], visible: visible, kept: kept, base: base, rows: part.rows }
+        );
+        base += part.rows;
+    }
+    searched.push(
+        {
+            fields: ownFields,
+            nulls: ownNulls,
+            visible: everyRow(),
+            kept: onlyRows(ownKept),
+            base: total,
+            rows: own.length
+        }
+    );
+    if (counting) { return { heap: topK(0), count: matching(q, ops, searched, keep) }; }
+    return { heap: best(q, ops, weights, searched, keep), count: 0 };
+}
+/** VISIBLE without the rows of PART whose keys the transaction TX wrote in table NAME (ownAt): its own rows stand for
+ * them. */
+function hideOwn(tx: Tx, table: Table, name: string, part: Part, visible: Kept): Kept {
+    const first = part.loc(0); let hidden: Vec<i64> = [];
+    for (const i of range(0, tx.ops.length)) {
+        let key: Option<Value> = undefined;
+        const matched = tx.ops.at(i);
+        switch (matched.kind) {
+            case "put": {
+                const n = matched.table; const row = matched.row;
+                if (n === name) { key = keyValue(table.schema.keys.map(at => { return row[at]; })); } break;
+            }
+            case "delete": { const n = matched.table; const k = matched.key; if (n === name) { key = k; } break; }
+            case "schema": { break; }
+            case "drop": { break; }
+            case "object": { break; }
+        }
+        if (key === undefined || ownAt(tx, name, key) < 0) { continue; }
+        const loc = table.find(key, tx.snapshot);
+        if (loc >= first && loc - first < part.rows) { hidden.push(loc - first); }
+    }
+    if (hidden.length === 0) { return visible; }
+    let dropped: Vec<u32> = []; for (const row of union([hidden])) { dropped.push(u64(row)); }
+    if (visible.every()) { return exceptRows(dropped); }
+    let drop = keeper(onlyRows(dropped)); let rows: Vec<u32> = [];
+    for (const row of visible.list) { if (!drop.has(i64(row))) { rows.push(row); } }
+    return onlyRows(rows);
+}
+/** INDEX, of column COLUMN of a cold segment, with its pages WANT held (ColdHome.fill). */
+function paging(home: ColdHome, column: i64, index: TextIndex, want: Vec<i64>): TextIndex throws DbError {
+    try {
+        const out = home.fill(column, index, want);
+        return out;
+    } catch (e) {
+        throw dbError({ kind: "io" }, `text index read: ${e.message()}`);
+    }
+}
+/** A resident scan whose columns not yet in memory pass the cells' budget: the statement runs again on the stored
+ * path, which streams them from their files block by block (session.vok storedData). */
+export const SCAN_OVERFLOW = "scan past the memory budget: ";
+/** The error of an optimistic hash or typed groups whose state passed the statement's; storedData runs the statement
+ * again, planned on the estimates. */
+export const HASH_OVERFLOW = "hash state past the statement's state: ";
+/** The most tasks that read a scan's cold blocks at once (resolveParts). */
+const COLD_READERS: i64 = 16;
+/** One cold column a scan reads back (resolveParts). */
+type ScanRead = { part: i64; column: i64; block: bytes; rows: i64; };
+/** One column a Task.parallel part decoded (resolveShare, lateParts): the column, or the error its decode threw. */
+type Decoded = {kind: "column"; column: Column} | {kind: "failed"; why: string};
+/** The rows a filter keeps of one morsel (lateParts): its bits, none for a morsel of no part, untested when a term cannot
+ * test it, or the error the test threw. */
+type Tested = {kind: "bits"; bits: bytes} | {kind: "none"} | {kind: "untested"} | {kind: "failed"; why: DbError};
+/** Column COLUMNS[j] of cold segment HOMES[j]: the block whole when ROWS is empty, else what decodeRows needs for rows
+ * PICKS[j] of its ROWS[j] (ColdHome.picked). Up to COLD_READERS tasks of this thread read at once (spawn: the files' handles
+ * stay on this thread), so a cold run's reads overlap on the disk instead of one at a time. */
+export function coldReads(homes: Vec<ColdHome>, columns: Vec<i64>, rows: Vec<i64>, picks: Vec<Vec<u32>>): Vec<Picked> throws DbError {
+    let spans: Vec<Vec<i64>> = [];
+    for (const j of range(0, homes.length)) {
+        try {
+            const span = homes[j].span(columns[j]);
+            spans.push(span);
+        } catch (e) {
+            throw dbError({ kind: "io" }, `cold column read: ${e.message()}`);
+        }
+    }
+    const cold = homes;
+    const wanted = columns;
+    const where = spans;
+    const counts = rows;
+    const chosen = picks;
+    let k = COLD_READERS;
+    if (k > cold.length) { k = cold.length; }
+    const readers = k;
+    let tasks: Vec<Task.Promise<Vec<Picked>, DbError>> = [];
+    for (const t of range(0, readers)) {
+        const lo = cold.length * t / readers; const hi = cold.length * (t + 1) / readers;
+        tasks.push((async (): Vec<Picked> throws DbError => {
+            let got: Vec<Picked> = [];
+            for (const j of range(lo, hi)) {
+                try {
+                    if (counts.length === 0) {
+                        got.push({ data: readBlock(cold[j].disk, cold[j].path, where[j]), frames: [], checked: false });
+                    } else { got.push(cold[j].picked(wanted[j], counts[j], chosen[j], true)); }
+                } catch (e) { throw dbError({ kind: "io" }, `cold column read: ${e.message()}`); }
+            }
+            return got;
+        })());
+    }
+    let out: Vec<Picked> = []; let failure: DbError | undefined = undefined;
+    for (const task of tasks) {
+        try {
+            for (const block of task.value(fault => dbError({ kind: "io" }, `cold column read: fault ${fault.summary()}`))) {
+                out.push(block);
+            }
+        } catch (e) {
+            if (failure === undefined) { failure = e; }
+        }
+    }
+    const error = failure;
+    if (error !== undefined) { throw error; }
+    return out;
+}
+/** PARTS with the columns COLS names in their `columns`, in each part READ marks (each part then holds one per schema
+ * column; the others are empty): a cold segment's read back from its file, the files read on this thread and the
+ * blocks decoded on every core, since a morsel's work is pure (a parallel body may not read a file). A column a
+ * segment predates is its fill.
+ * SCAN_OVERFLOW when the columns read back would pass half the cells' budget: a scan never holds more than memory. The
+ * cells keep what fits and make room for the rest at the next eviction (Engine.evictCold). */
+export function resolveParts(parts: Vec<Part>, cols: Vec<i64>, read: Vec<bool>): Vec<Part> throws DbError {
+    return resolveShare(parts, cols, read, 2);
+}
+/** resolveParts within the cells' budget over SHARE. */
+function resolveShare(parts: Vec<Part>, cols: Vec<i64>, read: Vec<bool>, share: i64): Vec<Part> throws DbError {
+    let out = parts; let jobs: Vec<ScanRead> = []; let estimate = 0; let most = -1; let blank: Vec<Column> = [];
+    for (const i of range(0, parts.length)) {
+        const p = parts[i]; const width = p.types.length;
+        let cold = false; let segmentWidth = p.columns.length;
+        const seg = p.segment;
+        if (seg !== undefined) {
+            cold = seg.cold.length > 0;
+            segmentWidth = seg.width();
+            if (cold && seg.cold[0].meter.budget.load() > 0) { most = seg.cold[0].meter.budget.load() / share; }
+        }
+        // A cold part starts from the empty columns of its table's types, made once for all its parts: a 105-column table made 105 for each part.
+        let columns = p.columns; if (cold) { columns = blank; if (blank.length !== width) { columns = []; } }
+        while (columns.length < width) { columns.push(emptyColumn(p.types[columns.length])); }
+        if (cold) { blank = columns; }
+        for (const c of cols) {
+            if (!read[i] || c < 0 || c >= width) { continue; }
+            if (c >= segmentWidth) { columns[c] = p.column(c); continue; }
+            if (!cold) { continue; }
+            const home = p.segment!.cold[0];
+            const slot = p.segment!.slot(c);
+            match (home.cached(slot)) {
+                Option.some(column) => { columns[c] = column; }
+                Option.none() => {
+                    jobs.push({ part: i, column: c, block: b"", rows: p.rows });
+                    estimate += home.readBack(slot, p.rows, p.types[c]);
+                }
+            }
+        }
+        out[i].columns = columns;
+    }
+    if (jobs.length === 0) { return out; }
+    // The columns it reads back are not kept while the process's room is short.
+    parts[jobs[0].part].segment!.cold[0].meter.roomShort();
+    if (most >= 0 && estimate > most) {
+        throw reasoned(ErrorKind.limit(), SCAN_SPILL, `${SCAN_OVERFLOW}${estimate} bytes`);
+    }
+    let homes: Vec<ColdHome> = [];
+    let columns: Vec<i64> = [];
+    for (const job of jobs) { homes.push(parts[job.part].segment!.cold[0]); columns.push(parts[job.part].segment!.slot(job.column)); }
+    const blocks = coldReads(homes, columns, [], []);
+    let reads = jobs; for (const j of range(0, reads.length)) { reads[j].block = blocks[j].data; }
+    // The decodes run a core each at once: each may take its share of the room, not all of it (DECODE_ROOM past it).
+    let ways = reads.length; if (ways > Task.cores()) { ways = Task.cores(); } const pending = reads;
+    const room = homes[0].meter.decodeRoom() / ways;
+    const decoded = Task.parallel(pending.length, (j: i64): Decoded => {
+        try { return { kind: "column", column: decodeColumn(pending[j].block, pending[j].rows, room) }; }
+        catch (why) { return { kind: "failed", why }; }
+    });
+    for (const j of range(0, pending.length)) {
+        // A part past its share decodes again alone, with all the room.
+        let one = decoded[j];
+        if (one.kind === "failed" && one.why === DECODE_ROOM && ways > 1) {
+            try {
+                const column = decodeColumn(pending[j].block, pending[j].rows, homes[0].meter.decodeRoom());
+                one = { kind: "column", column };
+            } catch (again) { one = { kind: "failed", why: again }; }
+        }
+        if (one.kind === "failed") { throw coldColumnError(one.why); }
+        const job = pending[j];
+        parts[job.part].segment!.cold[0].keep(parts[job.part].segment!.slot(job.column), one.column);
+        out[job.part].columns[job.column] = one.column;
+    }
+    return out;
+}
+/** The filter TERMS of the first of STEPS (plainTerms), when it is a filter: it reads the source's batch. */
+function scanTerms(steps: Vec<Step>): Vec<X> {
+    if (steps.length === 0) { return []; }
+    const first = steps[0];
+    if (first.kind === "filter") { const pred = first.pred; return plainTerms(pred); }
+    return [];
+}
+/** The conjuncts of PRED that compare columns with constants alone, as pred.vok filterBits reads them: a row one rejects
+ * is not in the scan's result, whatever the other conjuncts give. */
+function plainTerms(pred: Vec<X>): Vec<X> {
+    let out: Vec<X> = [];
+    for (const x of pred) {
+        if (x.op === AND && x.kids.length === 2) { for (const y of plainTerms(x.kids)) { out.push(y); } }
+        else if (plainTerm(x)) { out.push(x); }
+    }
+    return out;
+}
+function plainTerm(x: X): bool {
+    if (x.op === COL || x.op === CONST) { return true; }
+    if (!((x.op >= EQ && x.op <= GE) || x.op === ISNULL || x.op === NOT || x.op === AND || x.op === OR)) { return false; }
+    for (const k of x.kids) { if (!plainTerm(k)) { return false; } }
+    return x.kids.length > 0;
+}
+/** The output positions X reads into OUT. */
+function termColumns(x: X, out: mut Vec<i64>): void {
+    if (x.op === COL) { out.push(x.a); }
+    for (const k of x.kids) { termColumns(k, out); }
+}
+/** Whether column C of PART is a text column its cold segment holds. */
+function coldText(part: Part, c: i64): bool {
+    const seg = part.segment;
+    if (seg !== undefined) { return seg.cold.length > 0 && c < seg.width() && part.types[c].kind === "text"; }
+    return false;
+}
+/** The parts of S (over morsels MS) with columns COLS read, as resolveShare reads them, but a text column that the filter
+ * TERMS (plainTerms) do not read is decoded only at the rows they keep, NULL at the others, in a cold part of which they
+ * keep at most an eighth. The terms reject the other rows before any other conjunct or step reads them. A filter of 12
+ * hours, 15,604 rows, decoded the request traces of all 4.45M rows its zones kept: 5.9 s, and past 6 GB beside a join. */
+function lateParts(env: Env, s: Source, ms: Vec<Morsel>, cols: Vec<i64>, terms: Vec<X>, share: i64): Vec<Part> throws DbError {
+    const parts = s.parts; const all: Vec<bool> = new Array(parts.length).fill(true);
+    if (terms.length === 0 || s.own.size() > 0) { return resolveShare(parts, cols, all, share); }
+    let read: Vec<i64> = []; for (const t of terms) { termColumns(t, read); }
+    let tested: Vec<i64> = []; for (const a of read) { if (a < s.cols.length && s.cols[a] >= 0) { tested.push(s.cols[a]); } }
+    let late: Vec<i64> = []; let early: Vec<i64> = [];
+    for (const c of cols) {
+        if (c < 0) { continue; }
+        let text = false; for (const p of parts) { if (coldText(p, c)) { text = true; break; } }
+        if (text && !tested.includes(c)) { if (!late.includes(c)) { late.push(c); } } else { early.push(c); }
+    }
+    if (late.length === 0) { return resolveShare(parts, cols, all, share); }
+    let out = resolveShare(parts, early, all, share);
+    // The rows the terms keep, part by part, read from a source whose late columns are none.
+    let narrow = s; narrow.parts = out;
+    for (const k of range(0, narrow.cols.length)) { if (late.includes(narrow.cols[k])) { narrow.cols[k] = -1; } }
+    // The rows are counted first; only a part that keeps few of them lists its rows. A filter that kept every row of 1M
+    // listed each one, a fifth of a GROUP BY. Each morsel is tested on a core of its own: tested one after another on the
+    // statement's thread, TPC-H Q12's 6M lineitem rows were 20 of its 29 ms at SF1.
+    const source = narrow; const ctx = env.ctx; const morsels = ms;
+    const tries = Task.parallel(morsels.length, (i: i64): Tested => {
+        const m = morsels[i];
+        if (m.part < 0) { return { kind: "none" }; }
+        try {
+            const bits = filterBits(terms, sourceBatch(source, m), ctx);
+            if (bits === undefined) { return { kind: "untested" }; }
+            return { kind: "bits", bits: bits };
+        } catch (why) { return { kind: "failed", why: why }; }
+    });
+    let kept: Vec<i64> = new Array(parts.length).fill(0); let held: Vec<bytes> = [];
+    for (const i of range(0, ms.length)) {
+        const one = tries[i];
+        switch (one.kind) {
+            case "none": { break; }
+            case "untested": { return resolveShare(parts, cols, all, share); }
+            case "failed": { throw one.why; }
+            case "bits": { kept[ms[i].part] += bitsCount(one.bits); held.push(one.bits); break; }
+        }
+    }
+    let dense: Vec<bool> = []; let sparse = false;
+    for (const i of range(0, parts.length)) {
+        let d = kept[i] * 8 > parts[i].rows;
+        if (!d) { d = true; for (const c of late) { if (coldText(parts[i], c)) { d = false; } } }
+        dense.push(d); if (!d) { sparse = true; }
+    }
+    let picks: Vec<Vec<u32>> = []; for (const i of range(0, parts.length)) { picks.push([]); }
+    if (sparse) {
+        let at: i64 = 0;
+        for (const m of ms) {
+            if (m.part < 0) { continue; }
+            const bits = held[at]; at += 1;
+            if (dense[m.part]) { continue; }
+            const vis = narrow.vis[m.part];
+            let rows: Vec<u32> = []; if (!vis.all) { rows = rowsBetween(vis.rows, m.start, m.end); }
+            for (const r of bitsRows(bits)) { picks[m.part].push(vis.all ? u64(m.start) + r : rows[i64(r)]); }
+        }
+    }
+    const whole = resolveShare(parts, late, dense, share);
+    let jobs: Vec<ScanRead> = []; let homes: Vec<ColdHome> = []; let columns: Vec<i64> = [];
+    for (const i of range(0, parts.length)) {
+        for (const c of late) {
+            if (dense[i] || !coldText(parts[i], c)) { out[i].columns[c] = whole[i].columns[c]; continue; }
+            const home = parts[i].segment!.cold[0];
+            const slot = parts[i].segment!.slot(c);
+            match (home.cached(slot)) {
+                Option.some(column) => { out[i].columns[c] = column; }
+                Option.none() => {
+                    jobs.push({ part: i, column: c, block: b"", rows: parts[i].rows }); homes.push(home); columns.push(slot);
+                }
+            }
+        }
+    }
+    if (!sparse || jobs.length === 0) { return out; }
+    let counts: Vec<i64> = []; let each: Vec<Vec<u32>> = [];
+    for (const job of jobs) { counts.push(job.rows); each.push(picks[job.part]); }
+    const blocks = coldReads(homes, columns, counts, each);
+    const pending = jobs; const chosen = picks; const room = homes[0].meter.decodeRoom() / Task.cores();
+    const decoded = Task.parallel(pending.length, (j: i64): Decoded => {
+        const job = pending[j];
+        try {
+            const column = decodeRows(blocks[j], job.rows, chosen[job.part], room);
+            return { kind: "column", column: spreadText(column, job.rows, chosen[job.part]) };
+        } catch (why) { return { kind: "failed", why }; }
+    });
+    for (const j of range(0, pending.length)) {
+        const one = decoded[j];
+        if (one.kind === "failed") { throw coldColumnError(one.why); }
+        out[pending[j].part].columns[pending[j].column] = one.column;
+    }
+    let skipped: i64 = 0; for (const i of range(0, parts.length)) { if (!dense[i]) { skipped += parts[i].rows - picks[i].length; } }
+    env.engine.metrics.add(LATE_ROWS, skipped);
+    return out;
+}
+/** Text column C of the rows PICKS of a part of ROWS rows, each at its row, the others NULL. */
+function spreadText(c: Column, rows: i64, picks: Vec<u32>): Column {
+    let codes: Vec<u32> = new Array(rows).fill(0u); let nulls: bytes = new Array(rows).fill(1u);
+    if (c.kind === "text") {
+        const from = c.codes; const marks = c.nulls;
+        for (const k of range(0, picks.length)) {
+            const r = i64(picks[k]); codes[r] = from[k];
+            nulls[r] = marks.length > 0 ? marks[k] : 0u;
+        }
+        return { kind: "text", codes, dict: c.dict, sorted: c.sorted, nulls };
+    }
+    return c;
+}
+/** The most cold bytes a scan reads back at once, as ColdHome.readBack counts them (resolveParts): a scan past it reads its
+ * parts a window at a time (windowFrom, windowPipe), so it holds one window, not the table. Half the cells' budget caps it.
+ * Each window ends in a wait for its slowest part: at 256 MiB the first runs after a restart of ClickBench Q18 and Q30
+ * took 5.9 s and 1.67 s, at 1 GiB 4.15 s and 1.34 s. */
+const COLD_WINDOW: i64 = 1073741824;
+/** The cold bytes resolveParts would read back for columns COLS of PART: none when it is hot or they are held. */
+function coldBytes(part: Part, cols: Vec<i64>): i64 {
+    const seg = part.segment;
+    if (seg !== undefined) {
+        if (seg.cold.length === 0) { return 0; }
+        let n: i64 = 0;
+        const width = seg.width();
+        for (const c of cols) {
+            if (c >= 0 && c < width && !seg.cold[0].holds(seg.slot(c))) {
+                n += seg.cold[0].readBack(seg.slot(c), part.rows, part.types[c]);
+            }
+        }
+        return n;
+    } else { return 0; }
+}
+/** Half the cells' budget of PARTS, the most a window holds (windowFrom); no bound without a budget. */
+function windowRoom(parts: Vec<Part>): i64 {
+    for (const p of parts) {
+        const seg = p.segment;
+        if (seg !== undefined) {
+            if (seg.cold.length > 0) { const b = seg.cold[0].meter.budget.load(); if (b > 0) { return b / 2; } }
+        }
+    }
+    return 9223372036854775807;
+}
+/** Whether scan `r` of `t`, with its outputs `need`, reads each cold segment back within a window of the cells' room:
+ * half the data `budget` (Engine.dataBudget), as ColdHome.readBack and resolveParts count them (past it,
+ * SCAN_OVERFLOW). A plan that takes the resident executor checks it first, so a segment larger than memory streams
+ * instead. It reads no cell (a forwarding thread plans too): a column already held counts as well. */
+export function coldFits(t: Table, r: Rel, need: Vec<bool>, budget: i64): bool {
+    if (budget <= 0) { return true; }
+    let cols = r.cols; if (need.length === r.cols.length) { cols = readCols(r, need); }
+    // A text column that the plain filter terms do not read is decoded only at the rows they keep (lateParts): it counts at
+    // the share of rows the estimate keeps, unless lateParts would decode it whole. Counted whole, a 12-hour filter's
+    // request traces sent pulse's usage statement to the stored path, which decodes every row: 20 s.
+    const terms = plainTerms(r.pred); let tested: Vec<i64> = [];
+    for (const x of terms) {
+        let read: Vec<i64> = []; termColumns(x, read);
+        for (const a of read) { if (a < r.cols.length && r.cols[a] >= 0) { tested.push(r.cols[a]); } }
+    }
+    const rows = t.storedRows(); const kept = rows > 0 ? r.est / f64(rows) : 1.0;
+    const late = terms.length > 0 && kept * 8.0 < 1.0;
+    for (const s of t.segments) {
+        if (s.cold.length === 0) { continue; }
+        let n: i64 = 0;
+        for (const c of cols) {
+            if (c >= 0 && c < s.width() && c < t.schema.columns.length) {
+                const ty = t.schema.columns[c].ty; const whole = s.cold[0].readBack(s.slot(c), s.rows, ty);
+                if (late && ty.kind === "text" && !tested.includes(c)) { n += i64(f64(whole) * kept) + 8 * s.rows; }
+                else { n += whole; }
+            }
+        }
+        if (n > budget / 2) { return false; }
+    }
+    return true;
+}
+/** Whether scanPipe left cold columns for windowPipe to read after it claims their bytes. */
+function unread(s: Source): bool {
+    for (const i of range(0, s.parts.length)) {
+        if (s.parts[i].columns.length === 0 && s.parts[i].types.length > 0) { return true; }
+    }
+    return false;
+}
+/** The morsel range [START, end) of `p` that reads at most a window of cold bytes (one part at least), sized when it starts,
+ * and the bytes HOLD claims for it until windowPipe reads them: every morsel from START, and none, when its source reads no
+ * column lazily. A cursor can lift the target size, but still has to fit the available room. */
+export function windowFrom(p: Pipe, start: i64, hold: GrantHold, target: i64 = COLD_WINDOW): Vec<i64> {
+    const n = p.morsels.length; const s = p.source;
+    if (!unread(s)) { return [start, n, 0]; }
+    // A window also keeps within half the room the process has left now (coldRoom): what the windows before it left (the
+    // statement's groups) counts. Counted by the cells' budget alone, or by the room before the first window, a window of
+    // ClickBench Q34's URLs at 2.6 GB, decoded beside the cells and the groups, passed the limit (R011). The windows other
+    // loops sized and still read count too: ten concurrent ClickBench queries each took half the same room (R011).
+    const cores = Task.cores();
+    const budget = windowRoom(s.parts);
+    const window = minI64(target, budget);
+    let span: Vec<i64> = [];
+    for (const attempt of range(0, 8)) {
+        const others = hold.windows.load();
+        // A previous reader can finish during a retry. Its claim is gone but the column is resident.
+        const room = minI64(budget, (coldRoom() - others) / 2);
+        span = windowSpan(p, start, room, window, cores);
+        if (hold.claim(others, span[1], true)) { return [start, span[0], span[1]]; }
+    }
+    // On sustained contention take only the first part. The last estimate may already be stale.
+    span = windowSpan(p, start, 0, window, cores);
+    hold.claim(0, span[1], false);
+    return [start, span[0], span[1]];
+}
+/** The end of the window from morsel START of `p` within ROOM bytes, and its cold bytes (windowFrom). */
+function windowSpan(p: Pipe, start: i64, room: i64, window: i64, cores: i64): Vec<i64> {
+    const n = p.morsels.length; const s = p.source;
+    let bytes: i64 = 0; let last: i64 = -1; let held: i64 = 0; let j = start;
+    while (j < n) {
+        const part = p.morsels[j].part;
+        if (part !== last) {
+            last = part; const more = coldBytes(s.parts[part], s.cols);
+            // A window takes a part a core before it closes past COLD_WINDOW, within half the cells' budget: each part of a
+            // window is decoded by a task, and four parts of 100M URLs a window left eight of twelve cores idle.
+            if (j > start && (bytes + more > room || (bytes + more > window && held >= cores))) { break; }
+            bytes += more; held += 1;
+        }
+        j += 1;
+    }
+    return [j, bytes];
+}
+/** `p` over morsels W (windowFrom) alone, with the parts they read and their columns read back, and the scan's filter
+ * loaded for them. HOLD gives back the bytes W claimed once they are read. */
+export function windowPipe(p: Pipe, w: Vec<i64>, hold: GrantHold, env: Env): Pipe throws DbError {
+    try { return windowRead(p, w, env); } finally { hold.unclaim(w[2]); }
+}
+function windowRead(p: Pipe, w: Vec<i64>, env: Env): Pipe throws DbError {
+    if (!unread(p.source)) { return p; }
+    let s = p.source; let local: Vec<i64> = new Array(s.parts.length).fill(-1);
+    let parts: Vec<Part> = []; let vis: Vec<Visible> = []; let ms: Vec<Morsel> = [];
+    for (const j of range(w[0], w[1])) {
+        let m = p.morsels[j];
+        if (local[m.part] < 0) { local[m.part] = parts.length; parts.push(s.parts[m.part]); vis.push(s.vis[m.part]); }
+        m.part = local[m.part]; ms.push(m);
+    }
+    // A window holds half the cells' budget as windowFrom counted it; the columns evicted since (another loop's
+    // Engine.evictCold) are read again into the memory they freed, up to the whole budget. Failing there replanned ClickBench
+    // Q14 in a tenth of its memory onto a disk sort: 2.2 s to 29.6.
+    s.parts = parts; s.vis = vis;
+    s.parts = lateParts(env, s, ms, s.cols, scanTerms(p.steps), 1);
+    s.kernel = [];
+    s.chain = [];
+    if (p.source.kernel.length > 0) { s = withKernel(s, p.source.kernel[0], ms); }
+    if (p.source.chain.length > 0) { s = withChain(s, p.source.chain[0], ms); }
+    let q = p; q.source = s; q.morsels = ms;
+    return q;
+}
+/** `p` without the rows of the blocks whose zone of a tested join's key holds none of its build's keys
+ * (Built.mayHoldBetween), which pg_stat_vokdb.zone_skipped_rows counts: TPC-H Q18's IN of about 600 large orders tested
+ * each of lineitem's 60M rows, which are stored in l_orderkey order. */
+function joinZones(env: Env, p0: Pipe): Pipe {
+    let p = p0; const s = p.source;
+    if (s.parts.length === 0 || s.own.size() > 0) { return p; }
+    let tests: Vec<i64> = [];
+    for (const t of testedJoins(p)) {
+        const at = p.tables[t].rel.lkeys[0].a;
+        // Zones hold a column's stored integers: a date, time or NUMERIC key compares otherwise.
+        if (s.hint[at].kind === "int") { tests.push(t); }
+    }
+    if (tests.length === 0) { return p; }
+    let ms: Vec<Morsel> = []; let dropped: i64 = 0;
+    for (const m of p.morsels) {
+        const seg = m.part >= 0 ? s.parts[m.part].segment : undefined;
+        if (seg === undefined) { ms.push(m); continue; }
+        const blocks = (seg.rows + ZONE - 1) / ZONE;
+        let b = m.start / ZONE; let run: i64 = -1;
+        while (b * ZONE < m.end) {
+            let from = b * ZONE; if (from < m.start) { from = m.start; }
+            let to = (b + 1) * ZONE; if (to > m.end) { to = m.end; }
+            let keep = true;
+            for (const t of tests) {
+                const c = s.cols[p.tables[t].rel.lkeys[0].a];
+                if (c >= seg.width() || seg.zones[c].lo.length !== blocks) { continue; }
+                const z = seg.zones[c];
+                if (!p.tables[t].mayHoldBetween(z.lo[b], z.hi[b])) { keep = false; break; }
+            }
+            if (keep && run < 0) { run = from; }
+            if (!keep) {
+                if (run >= 0) { ms.push({ part: m.part, start: run, end: from }); run = -1; }
+                dropped += to - from;
+            }
+            b += 1;
+        }
+        if (run >= 0) { ms.push({ part: m.part, start: run, end: m.end }); }
+    }
+    if (dropped === 0) { return p; }
+    env.engine.metrics.add(ZONE_SKIPPED_ROWS, dropped);
+    p.morsels = ms;
+    return p;
+}
+/** `p`, a pipeline whole, with its leading filters and joins compiled as one loop over its scan once the unit is loaded
+ * (pipeline.vok chainOf); a scan that reads its cold columns a window at a time loads it for each window (windowPipe). */
+export function sealedPipe(env: Env, p0: Pipe): Pipe {
+    let p = joinZones(env, p0);
+    const c = chainOf(p, env.ctx);
+    if (c.entry === 0) {
+        if (p.source.parts.length > 0 && testedJoins(p).length > 0) { env.engine.metrics.add(JOIN_TESTS, 1); }
+        return p;
+    }
+    env.engine.metrics.add(CHAIN_KERNELS, 1); if (usesLanes(c)) { env.engine.metrics.add(LANE_KERNELS, 1); }
+    if (unread(p.source)) { p.source.chain = [c]; } else { p.source = withChain(p.source, c, p.morsels); }
+    return p;
+}
+export function scanPipe(env: Env, r: Rel, need: Vec<bool>): Pipe throws DbError {
+    const t = env.engine.tableNamed(env.tx, r.table);
+    let s = emptySource();
+    s.cols = readCols(r, need);
+    // The own-write filter reads the key columns too: only of a table this transaction wrote.
+    const own = ownTouched(env.tx, r.table);
+    let wanted = s.cols; if (own) { for (const k of t.schema.keys) { wanted.push(k); } }
+    // Zone maps first: a part none of whose blocks can match is not in the scan, so what follows (reads, kernels, a
+    // parallel body's capture) costs the parts it reads: ClickBench's CounterID = 62 reads 6 of 812.
+    let all: Vec<Part> = []; let keeps: Vec<Vec<bool>> = []; let dropped: i64 = 0;
+    let terms: Vec<ZoneTerm> = []; let termed = false;
+    for (const p of t.parts()) {
+        if (!termed && p.segment !== undefined) { terms = zoneTerms(r, env.ctx); termed = true; }
+        const keep = zoneBlocks(p, r, terms);
+        let any = keep.length === 0;
+        for (const b of keep) { if (b) { any = true; break; } }
+        if (any) { all.push(p); keeps.push(keep); } else { dropped += p.rows; }
+    }
+    // Even a scan that fits in one window competes for room with other readers. Keep cached reads
+    // and the transaction's own writes eager. Only the latter need extra key columns.
+    const windowed = !own && all.some(part => coldBytes(part, wanted) > 0);
+    s.parts = all;
+    s.hint = types(r);
+    for (const part of s.parts) { s.vis.push(part.visible(env.tx.snapshot)); }
+    s.keys = t.schema.keys;
+    for (const k of s.keys) { s.keyTypes.push(t.schema.columns[k].ty); }
+    let ms: Vec<Morsel> = []; let kept: i64 = 0; let zoned = dropped;
+    for (const i of range(0, s.parts.length)) {
+        const n = s.parts[i].rows;
+        const keep = keeps[i];
+        if (keep.length > 0) { zoned += n; }
+        if (keep.length === 0) {
+            let at: i64 = 0;
+            while (at < n) {
+                let end = at + MORSEL;
+                if (end > n) { end = n; }
+                ms.push({ part: i, start: at, end: end });
+                at = end;
+            }
+            continue;
+        }
+        // Runs of blocks that may match, cut at MORSEL rows.
+        let k: i64 = 0;
+        while (k < keep.length) {
+            if (!keep[k]) { k += 1; continue; }
+            let start = k * ZONE;
+            let end = start;
+            while (k < keep.length && keep[k]) {
+                end = (k + 1) * ZONE; if (end > n) { end = n; }
+                k += 1;
+                if (end - start >= MORSEL) { ms.push({ part: i, start: start, end: end }); start = end; }
+            }
+            if (end > start) { ms.push({ part: i, start: start, end: end }); }
+        }
+    }
+    for (const m of ms) { if (keeps[m.part].length > 0) { kept += m.end - m.start; } }
+    if (zoned > kept) { env.engine.metrics.add(ZONE_SKIPPED_ROWS, zoned - kept); }
+    // The transaction's own writes to this table: the newest per key wins.
+    let latest = new Map<bytes, i64>();
+    let order: Vec<bytes> = [];
+    for (const i of range(0, own ? env.tx.ops.length : 0)) {
+        const matched = env.tx.ops.at(i);
+        switch (matched.kind) {
+            case "put": {
+                const n = matched.table; const row = matched.row;
+                if (n === r.table) {
+                    const k = keyBytes(t, row);
+                    if (!latest.has(k)) { order.push(k); }
+                    latest.set(k, i);
+                    s.own.set(k, true);
+                } break;
+            }
+            case "delete": {
+                const n = matched.table; const key = matched.key;
+                if (n === r.table) {
+                    const k = keyOf(key);
+                    if (!latest.has(k)) { order.push(k); }
+                    latest.set(k, -1);
+                    s.own.set(k, true);
+                } break;
+            }
+            case "schema": { break; } // Writes before the table was dropped are gone with it.
+            case "drop": {
+                const n = matched.table;
+                if (n === r.table) { latest = new Map<bytes, i64>(); order = []; }
+                break;
+            }
+            case "object": { break; }
+        }
+    }
+    let p: Pipe = { source: s, morsels: ms, steps: [], tables: [], types: types(r) };
+    if (order.length > 0) {
+        let rows: Vec<Vec<Value>> = [];
+        for (const k of order) {
+            const i = latest.get(k)!;
+            if (i < 0) { continue; }
+            const value = env.tx.ops.at(i);
+            if (value.kind === "put") {
+                const row = value.row;
+                let vs: Vec<Value> = [];
+                for (const c of s.cols) { if (c < 0) { vs.push({ kind: "null" }); } else { vs.push(row[c]); } }
+                rows.push(vs);
+            }
+        }
+        if (rows.length > 0) {
+            p.source.batches = [batchOfValues(rows, r.cols.length, types(r))];
+            p.morsels.push({ part: -1, start: 0, end: 1 });
+        }
+    }
+    // Constant parts once: the bit filters (pred.vok filterBits) take constants only.
+    const pred = r.pred.length > 0 ? foldedAll(r.pred, env.ctx) : [];
+    if (!windowed) { p.source.parts = lateParts(env, p.source, p.morsels, wanted, plainTerms(pred), 2); }
+    if (r.pred.length > 0) {
+        p.steps.push({ kind: "filter", pred, keep: need });
+        // A windowed scan binds its filter for each window (windowRead); any other read its parts above, so it binds now.
+        // Tested on `s`, whose parts stay unread, every filter of a cold table kept no params and never ran.
+        if (windowed) { p.source.kernel = [filterKernel(pred, p.source.hint, env.ctx, [])]; }
+        else if (order.length === 0) {
+            p.source = withKernel(
+                p.source, filterKernel(pred, p.source.hint, env.ctx, narrowCols(p.source, p.morsels)), p.morsels
+            );
+        }
+    }
+    return p;
+}
+/** The rows of `table` the transaction wrote last for each key, after any drop of it. */
+export function ownRows(tx: Tx, t: Table, table: string): Vec<Vec<Value>> {
+    let latest = new Map<bytes, i64>();
+    let order: Vec<bytes> = [];
+    for (const i of range(0, tx.ops.length)) {
+        const matched = tx.ops.at(i);
+        switch (matched.kind) {
+            case "put": {
+                const n = matched.table; const row = matched.row;
+                if (n === table) {
+                    const k = keyBytes(t, row);
+                    if (!latest.has(k)) { order.push(k); }
+                    latest.set(k, i);
+                } break;
+            }
+            case "delete": {
+                const n = matched.table; const key = matched.key;
+                if (n === table) { const k = keyOf(key); if (!latest.has(k)) { order.push(k); } latest.set(k, -1); }
+                break;
+            }
+            case "schema": { break; }
+            case "drop": {
+                const n = matched.table;
+                if (n === table) { latest = new Map<bytes, i64>(); order = []; }
+                break;
+            }
+            case "object": { break; }
+        }
+    }
+    let rows: Vec<Vec<Value>> = [];
+    for (const k of order) {
+        const i = latest.get(k)!;
+        if (i < 0) { continue; }
+        const value = tx.ops.at(i);
+        if (value.kind === "put") { rows.push(value.row); }
+    }
+    return rows;
+}
+/** The key of a row as keyOf gives it for a delete's key value. */
+function keyBytes(t: Table, row: Vec<Value>): bytes { return keyOf(t.keyOf(row)); }
+/** A primary-key or secondary-index probe for keys of the statement, as its transaction sees the rows. */
+export function lookupPipe(env: Env, r: Rel): Pipe throws DbError {
+    const t = env.engine.tableNamed(env.tx, r.table);
+    let values: Vec<Value> = [];
+    let rows: Vec<Vec<Value>> = [];
+    let found = false;
+    const vs2 = lookupKeys(t.schema, r, env.ctx);
+    if (vs2 !== undefined) { values = vs2; found = true; }
+    // A top walk keeps the rows that pass the conditions (prefixRows).
+    const top = topWalk(r, env.ctx);
+    if (found) {
+        if (r.index === PRIMARY_PREFIX) { rows = prefixRows(env, t.schema, r, values, top); }
+        else if (r.index < 0) {
+            const row = env.engine.seesOf(env.tx, r.table, keyValue(values), r.cols);
+            if (row !== undefined) { rows.push(row); }
+        } else {
+            // A stored row whose key the transaction wrote is replaced by its own version, which
+            // counts when its index columns hold the values. (Scanning instead would lose the
+            // index condition: r.pred holds only what the probe does not.)
+            const wrote = ownWrote(env.tx, r.table);
+            for (const loc of t.lookup(t.secondaryOf(r.index), values, env.tx.snapshot)) {
+                if (wrote && ownAt(env.tx, r.table, t.keyAt(loc)) >= 0) { continue; }
+                rows.push(t.valuesAt(loc, r.cols));
+            }
+            if (wrote) {
+                const ix = t.schema.indexes[r.index].columns;
+                const want = encodeTuple(values);
+                for (const row of ownRows(env.tx, t, r.table)) {
+                    let have: Vec<Value> = []; for (const j of range(0, values.length)) { have.push(row[ix[j]]); }
+                    if (encodeTuple(have) !== want) { continue; }
+                    let vs: Vec<Value> = []; for (const c of r.cols) { vs.push(row[c]); } rows.push(vs);
+                }
+            }
+        }
+    }
+    let p = batchesPipe([batchOfValues(rows, r.cols.length, types(r), true)], types(r));
+    if (rows.length === 0) { p = batchesPipe([], types(r)); }
+    if (r.pred.length > 0 && !top) { p.steps.push({ kind: "filter", pred: r.pred, keep: [] }); }
+    return p;
+}
+
+/** A walk of an index's key range (plan.vok RANGE), in the index's order. Rows come in batches of
+ * WALK; with a limit the walk stops once that many rows passed the conditions. */
+const WALK: i64 = 1024;
+export type RangeBounds = {spans: Vec<Span>; descending: bool;};
+/** The resident and actor range producers share the same ordered boundary construction;
+ * predicates and survivor LIMIT remain in the executor rather than the physical walk. */
+export function rangeBounds(schema: Schema, r: Rel, ctx: Ctx): RangeBounds throws DbError {
+    checkedNode(r);
+    finiteSourceSchema(schema, r);
+    if (r.op !== RANGE) { throw codecError("range bounds require RANGE"); }
+    const def = schema.indexes[r.index];
+    let prefix = b"";
+    const vs = lookupKeys(schema, r, ctx);
+    if (vs !== undefined) {
+        prefix = orderValues(vs);
+    } else {
+        return {spans: [], descending: (r.kind & RANGE_DESCENDING) !== 0};
+    }
+    const col = schema.columns[def.columns[r.keys.length]];
+    // Bounds of the wrong kind (text for a number) or NULL widen the walk; the conditions decide.
+    let lo: bytes | undefined = undefined; let hi: bytes | undefined = undefined;
+    if ((r.kind & RANGE_LOWER) !== 0) {
+        lo = rangeBoundOf(r.exprs[0], schema, def.columns, r.keys.length, prefix, ctx);
+    }
+    if ((r.kind & RANGE_UPPER) !== 0) {
+        hi = rangeBoundOf(r.exprs[r.exprs.length - 1], schema, def.columns, r.keys.length, prefix, ctx);
+    }
+    // NULLs (tag 1) sort below every value: a bound leaves them out, otherwise they form their own span.
+    let nulls = prefix; nulls.push(1u);
+    let values = prefix; values.push(2u);
+    let from = values;
+    const b2 = lo;
+    if (b2 !== undefined) {
+        if ((r.kind & RANGE_LOWER_INCLUSIVE) !== 0) { from = b2; } else { from = prefixEnd(b2) ?? b2; }
+    }
+    let to = prefixEnd(prefix);
+    const b3 = hi;
+    if (b3 !== undefined) { if ((r.kind & RANGE_UPPER_INCLUSIVE) !== 0) { to = prefixEnd(b3); } else { to = b3; } }
+    let spans: Vec<Span> = [span(from, to)];
+    if (lo === undefined && hi === undefined) {
+        const nullSpan = span(nulls, values);
+        if ((r.kind & RANGE_NULLS_LAST) === 0) { spans = [nullSpan, span(from, to)]; } else { spans.push(nullSpan); }
+    }
+    return {spans: spans, descending: (r.kind & RANGE_DESCENDING) !== 0};
+}
+export function rangePipe(env: Env, r: Rel): Pipe throws DbError {
+    const t = env.engine.tableNamed(env.tx, r.table); const bounds = rangeBounds(t.schema, r, env.ctx);
+    if (bounds.spans.length === 0) { return batchesPipe([], types(r)); }
+    let c = t.cursor(t.secondaryOf(r.index), bounds.spans, env.tx.snapshot);
+    c.desc = bounds.descending;
+    let limit: i64 = -1;
+    if (r.limit.length > 0) { limit = asInt(evalRow(r.limit[0], [], env.ctx)); }
+    const wrote = ownWrote(env.tx, r.table);
+    let filterStep: Vec<Step> = [];
+    if (r.pred.length > 0) { filterStep.push({ kind: "filter", pred: r.pred, keep: [] }); }
+    let p0: Pipe = { source: emptySource(), morsels: [], steps: filterStep, tables: [], types: types(r) };
+    let out: Vec<Batch> = [];
+    let passed: i64 = 0;
+    while (limit < 0 || passed < limit) {
+        overdue(env.ctx.deadline);
+        let want = WALK; if (limit < 0) { want = -1; }
+        const locs = t.nextLocs(c, want);
+        if (locs.length === 0) { break; }
+        let rows: Vec<Vec<Value>> = [];
+        for (const loc of locs) {
+            // A stored row whose key the transaction wrote is replaced by its own version.
+            if (wrote && ownAt(env.tx, r.table, t.keyAt(loc)) >= 0) { continue; }
+            rows.push(t.valuesAt(loc, r.cols));
+        }
+        if (rows.length > 0) {
+            let b = batchOfValues(rows, r.cols.length, types(r));
+            for (const st of p0.steps) { if (b.n > 0) { b = runStep(p0, st, b, env.ctx); } }
+            if (b.n > 0) { out.push(b); passed += b.n; }
+        }
+        if (limit < 0) { break; }
+    }
+    if (wrote) {
+        let own: Vec<Vec<Value>> = [];
+        for (const row of ownRows(env.tx, t, r.table)) {
+            let vs: Vec<Value> = [];
+            for (const k of r.cols) { vs.push(row[k]); }
+            own.push(vs);
+        }
+        if (own.length > 0) {
+            let b = batchOfValues(own, r.cols.length, types(r));
+            for (const st of p0.steps) { if (b.n > 0) { b = runStep(p0, st, b, env.ctx); } }
+            if (b.n > 0) { out.push(b); }
+        }
+    }
+    return batchesPipe(out, types(r));
+}
+/** The index key a range bound starts or ends at: the prefix, then the bound as the column orders
+ * it; none when the bound cannot be compared in the column's order. */
+function rangeBoundOf(
+    x: X, schema: Schema, columns: Vec<i64>, fixed: i64, prefix: bytes, ctx: Ctx
+): Option<bytes> throws DbError {
+    if (x.op !== ROWBOUND) { return boundOf(x, schema.columns[columns[fixed]].ty, prefix, ctx); }
+    if (x.kids.length > columns.length - fixed) { throw codecError("row boundary exceeds index width"); }
+    let encoded = prefix;
+    for (const i of range(0, x.kids.length)) {
+        const bound = boundOf(x.kids[i], schema.columns[columns[fixed + i]].ty, encoded, ctx);
+        if (bound === undefined) { return Option.none(); } else { encoded = bound; }
+    }
+    return Option.some(encoded);
+}
+function boundOf(x: X, ty: Type, prefix: bytes, ctx: Ctx): Option<bytes> throws DbError {
+    const v = evalRow(x, [], ctx);
+    let ok = false;
+    switch (v.kind) {
+        // Numbers of every kind share one order (orderValue), so any number bounds any number column.
+        case "int": { ok = numberType(ty); break; }
+        case "decimal": { ok = numberType(ty); break; }
+        case "float": { const f = v.v; ok = f === f && numberType(ty); break; }
+        // A text bound on a number or time column is that column's value when it converts (PostgreSQL types a
+        // quoted literal or text parameter from the column): an unconverted text bound sorted past every number,
+        // so `time_unix_ms > $1` walked the whole index (vok.sh /health, 2026-10-14).
+        case "text": {
+            if (ty.kind === "text") {
+                ok = true;
+            } else if (ty.kind !== "boolean" && ty.kind !== "vector" && ty.kind !== "blob") {
+                ok = keyAs(v, ty) !== undefined;
+            } break;
+        }
+        case "blob": { ok = keyAs(v, ty) !== undefined; break; }
+        case "temporal": { ok = keyAs(v, ty) !== undefined; break; }
+        case "null": { break; } case "boolean": { break; } case "vector": { break; }
+    }
+    if (!ok) { return Option.none(); }
+    let out = prefix;
+    const k = keyAs(v, ty);
+    if (k !== undefined) { orderValue(out, k); } else { orderValue(out, v); }
+    return Option.some(out);
+}
+
+/** The ascending row numbers `rows` has in [start, end). */
+export function rowsBetween(rows: Vec<u32>, start: i64, end: i64): Vec<u32> {
+    return rows.slice(firstRowFrom(rows, start), firstRowFrom(rows, end));
+}
+/** The index of the first row number in ascending `rows` that is `at` or above. */
+function firstRowFrom(rows: Vec<u32>, at: i64): i64 {
+    let lo: i64 = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (i64(rows[mid]) < at) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+/** The batch of morsel `m`, before the steps. */
+export function sourceBatch(s: Source, m: Morsel): Batch {
+    if (m.part === -1) { return s.batches[m.start]; }
+    if (m.part === -2) {
+        let v: Vec<i64> = [];
+        let x = s.series[0] + m.start * s.series[2];
+        // No step past the last value: the one after a series that ends at an i64's limit was a fault (R003).
+        for (const i of range(m.start, m.end)) { v.push(x); if (i + 1 < m.end) { x += s.series[2]; } }
+        return {
+            cols: [{ kind: "int", values: v, nulls: b"" }],
+            types: [{ kind: "int" }],
+            n: m.end - m.start,
+            base: m.start,
+            ids: []
+        };
+    }
+    const p = s.parts[m.part];
+    const vis = s.vis[m.part];
+    let rows: Vec<u32> = [];
+    let all = vis.all;
+    if (!all) { rows = rowsBetween(vis.rows, m.start, m.end); }
+    // Stored versions of keys the transaction wrote are hidden; its rows come as their own morsel.
+    if (s.own.size() > 0) {
+        if (all) { all = false; for (const r of range(m.start, m.end)) { rows.push(u64(r)); } }
+        let kept: Vec<u32> = [];
+        for (const r of rows) {
+            let kv: Vec<Value> = [];
+            for (const i of range(0, s.keys.length)) { kv.push(p.columns[s.keys[i]].value(i64(r), s.keyTypes[i])); }
+            const key = keyValue(kv);
+            if (!s.own.has(keyOf(key))) { kept.push(r); }
+        }
+        rows = kept;
+    }
+    let cols: Vec<Column> = [];
+    if (all) {
+        for (const i of range(0, s.cols.length)) {
+            if (s.cols[i] < 0) {
+                cols.push(emptyColumn(s.hint[i]));
+            } else {
+                cols.push(p.columns[s.cols[i]].range(m.start, m.end));
+            }
+        }
+        return { cols: cols, types: storedTypes(cols, s.hint), n: m.end - m.start, base: p.loc(m.start), ids: [] };
+    }
+    for (const i of range(0, s.cols.length)) {
+        if (s.cols[i] < 0) { cols.push(emptyColumn(s.hint[i])); } else { cols.push(p.columns[s.cols[i]].gather(rows)); }
+    }
+    let ids: Vec<i64> = [];
+    for (const r of rows) { ids.push(p.loc(i64(r))); }
+    return { cols: cols, types: storedTypes(cols, s.hint), n: rows.length, base: 0, ids: ids };
+}
+
+/** The key values of lookup `r` in the stored types of the columns they probe, as a comparison
+ * of the column with them would read them (a text parameter '5' probes int key 5); none when
+ * no row can match (a NULL, or a text that is no number for a numeric column). */
+export function lookupKeys(s: Schema, r: Rel, ctx: Ctx): Option<Vec<Value>> throws DbError {
+    // MATCH appends one virtual score. Key acquisition validates the physical layout;
+    // the search source supplies the score, and stored finite scans keep their strict check.
+    let physical = r;
+    const last = r.cols.length - 1;
+    if (
+        last >= 0
+            && r.cols.length === r.out.length
+            && r.cols[last] === -1
+            && r.out[last].hidden
+            && r.out[last].name === "\u0001score"
+            && r.out[last].ty.kind === "float"
+    ) {
+        let indexed = false;
+        for (const predicate of r.pred) { if (matchNode(predicate) !== undefined) { indexed = true; } }
+        if (indexed) { physical.cols = r.cols.slice(0, last); physical.out = r.out.slice(0, last); }
+    }
+    finiteSourceSchema(s, physical);
+    let cols = s.keys;
+    if (r.index >= 0) { cols = s.indexes[r.index].columns; }
+    return keyValuesOf(s, cols, r.keys, [], ctx);
+}
+/** Inclusive candidate bounds. Temporal tuple bytes order numerically only within one positive digit width. */
+export type PrefixBounds = {low: Option<Value>; high: Option<Value>;};
+/** The keys a walk of a key prefix reads at a time (Engine.prefixRowsFrom). */
+export const TOP_KEYS: i64 = 64;
+/** The conditions of PREDS that an output of the lookup R equals a number, its column a number too: a walk checks them
+ * before it reads the rest of a row (Table.prefixRowsFrom). The conditions still decide on the rows read. */
+export function columnEqs(s: Schema, r: Rel, preds: Vec<X>): Vec<ColumnEq> {
+    let out: Vec<ColumnEq> = [];
+    for (const p of preds) {
+        if (p.op !== EQ || p.b !== 0 || p.kids.length !== 2) { continue; }
+        for (const i of range(0, 2)) {
+            const c = p.kids[i]; const k = p.kids[1 - i];
+            if (c.op !== COL || k.op !== CONST || c.a < 0 || c.a >= r.cols.length || r.cols[c.a] < 0) { continue; }
+            const ty = s.columns[r.cols[c.a]].ty;
+            if ((ty.kind === "int" || ty.kind === "decimal") && (k.v.kind === "int" || k.v.kind === "decimal")) {
+                out.push({at: c.a, value: k.v});
+            }
+        }
+    }
+    return out;
+}
+export function prefixBounds(s: Schema, r: Rel, ctx: Ctx): PrefixBounds throws DbError {
+    let low: Option<Value> = undefined; let high: Option<Value> = undefined;
+    if (r.index !== PRIMARY_PREFIX) { return {low: low, high: high}; }
+    const column = s.keys[r.keys.length]; let next: i64 = 0;
+    if ((r.kind & RANGE_LOWER) !== 0) {
+        const values = keyValuesOf(s, [column], [r.exprs[next]], [], ctx); next += 1;
+        if (values !== undefined) { low = values[0]; }
+    }
+    if ((r.kind & RANGE_UPPER) !== 0) {
+        const values = keyValuesOf(s, [column], [r.exprs[next]], [], ctx);
+        if (values !== undefined) { high = values[0]; }
+    }
+    // Whole decimals can mix integer and floating tuple tags; an upper byte bound would omit integers after floats.
+    if (s.columns[column].ty.kind === "decimal") { high = undefined; }
+    if (s.columns[column].ty.kind === "temporal") {
+        if (low === undefined || high === undefined) { return {low: undefined, high: undefined}; }
+        const a = encodeTuple([low]); const b = encodeTuple([high]);
+        if (a.length !== b.length || a[1] < 48u || a[1] > 57u || b[1] < 48u || b[1] > 57u) {
+            return {low: undefined, high: undefined};
+        }
+    }
+    return {low: low, high: high};
+}
+/** The keys of KEYS (each the values of key columns COLUMNS) that pass R's conditions on key columns alone: a range
+ * on the next key column (stock-level's ol_o_id >= n) then reads no row outside it. A condition is read on a row of
+ * the key alone. */
+export function keptKeys(columns: Vec<i64>, r: Rel, keys: Vec<Vec<Value>>, ctx: Ctx): Vec<Vec<Value>> {
+    const mask = keptMask(columns, r, keys, ctx);
+    let out: Vec<Vec<Value>> = []; for (const i of range(0, keys.length)) { if (mask[i]) { out.push(keys[i]); } }
+    return out;
+}
+/** Whether each key of KEYS passes R's conditions on key columns alone (keptKeys). */
+function keptMask(columns: Vec<i64>, r: Rel, keys: Vec<Vec<Value>>, ctx: Ctx): Vec<bool> {
+    // The key column each output holds, or -1.
+    let slot: Vec<i64> = [];
+    for (const c of r.cols) {
+        let j: i64 = -1; for (const k of range(0, columns.length)) { if (columns[k] === c) { j = k; } } slot.push(j);
+    }
+    let conditions: Vec<X> = [];
+    for (const x of r.pred) {
+        let read: Vec<bool> = []; for (const c of r.cols) { read.push(false); }
+        markColumns(x, read);
+        let keyed = false; let other = false;
+        for (const i of range(0, read.length)) {
+            if (read[i]) { if (slot[i] < 0) { other = true; } else { keyed = true; } }
+        }
+        if (keyed && !other) { conditions.push(x); }
+    }
+    let out: Vec<bool> = [];
+    for (const key of keys) {
+        if (conditions.length === 0) { out.push(true); continue; }
+        let row: Vec<Value> = [];
+        for (const j of slot) { if (j >= 0) { row.push(key[j]); } else { row.push({ kind: "null" }); } }
+        let passes = true;
+        for (const x of conditions) {
+            try { const v = evalRow(x, row, ctx); if (truth(v) !== 1) { passes = false; } } catch { /* not evaluated on this row: passes stays */ }
+        }
+        out.push(passes);
+    }
+    return out;
+}
+/** Whether the lookup R by a part of the primary key keeps its LIMIT's rows as it walks (prefixRows): a LIMIT orderedWalks
+ * gave it, under conditions on the row alone. */
+function topWalk(r: Rel, ctx: Ctx): bool {
+    if (r.index !== PRIMARY_PREFIX || r.limit.length === 0) { return false; }
+    for (const x of r.pred) { if (!rowExpressionIn(x, ctx.params.length)) { return false; } }
+    return true;
+}
+/** The rows of the lookup R by the key prefix KEY that its transaction sees, their columns R.cols: walked in key order
+ * (Engine.prefixRowsFrom), else, when the table holds keys its tree misses, its keys listed (Engine.prefixKeys) and read one by
+ * one. A TOP walk (topWalk) goes from the end its LIMIT and DESC say, its LIMIT's keys first, then twice as many each step
+ * up to TOP_KEYS, and keeps the LIMIT's rows that pass its conditions: order status's newest order of a customer is one
+ * row of a district's thousands, and a step of TOP_KEYS rows read 64 of them. */
+function prefixRows(env: Env, s: Schema, r: Rel, key: Vec<Value>, top: bool): Vec<Vec<Value>> throws DbError {
+    const e = env.engine; const tx = env.tx; const ctx = env.ctx;
+    // The parameters of the conditions, and their casts, are evaluated once, not on each row.
+    const preds = foldedAll(r.pred, ctx);
+    const equal = columnEqs(s, r, preds);
+    let want: i64 = -1; let desc = false;
+    if (top) { want = asInt(evalRow(r.limit[0], [], ctx)); desc = r.desc[0]; }
+    const bounds = prefixBounds(s, r, ctx);
+    let low = bounds.low; if (desc) { low = undefined; }
+    let n = I64_MAX; if (top) { n = minI64(maxI64(want, 1), TOP_KEYS); }
+    let kept: Vec<Vec<Value>> = [];
+    const walked = e.prefixRowsFrom(tx, r.table, key, undefined, low, desc, n, r.cols, equal);
+    if (walked !== undefined) {
+        let w = walked;
+        while (true) {
+            for (const found of w.rows) {
+                if (found === undefined || (top && kept.length >= want)) { continue; }
+                const row = found; let passes = true;
+                if (top) {
+                    for (const x of preds) { if (passes && truth(evalRow(x, row, ctx)) !== 1) { passes = false; } }
+                }
+                if (passes) { kept.push(row); }
+            }
+            if (!top || kept.length >= want || w.keys.length < n) { return kept; }
+            const last: Option<Vec<Value>> = w.keys[w.keys.length - 1];
+            n = minI64(2 * n, TOP_KEYS);
+            w = (e.prefixRowsFrom(tx, r.table, key, last, undefined, desc, n, r.cols, equal))!;
+        }
+    }
+    const keys = keptKeys(s.keys, r, e.prefixKeys(tx, r.table, key, bounds.low, bounds.high), ctx);
+    // Key order is value order for an integer next key column (orderedWalks); a decimal's NaN comes first in key order,
+    // and a top over it reads every key.
+    let ordered = top;
+    for (const k of keys) { if (k[key.length].kind !== "int" && k[key.length].kind !== "decimal") { ordered = false; } }
+    let i: i64 = 0;
+    while (i < keys.length && !(ordered && kept.length >= want)) {
+        const k = keys[desc ? keys.length - 1 - i : i]; i += 1;
+        const found = e.seesOf(tx, r.table, keyValue(k), r.cols);
+        if (found !== undefined) {
+            const row = found; let passes = true;
+            if (top) {
+                for (const x of preds) { if (passes && truth(evalRow(x, row, ctx)) !== 1) { passes = false; } }
+            }
+            if (passes) { kept.push(row); }
+        }
+    }
+    return kept;
+}
+/** The values of `xs` over `row` as the key types of columns `cols` of `s`: none when one is NULL
+ * or has no value of its column's type, so no row can match. Lookups and primary-key probe joins share it. */
+export function keyValuesOf(
+    s: Schema, cols: Vec<i64>, xs: Vec<X>, row: Vec<Value>, ctx: Ctx
+): Option<Vec<Value>> throws DbError {
+    let out: Vec<Value> = [];
+    for (const i of range(0, xs.length)) {
+        const v = evalRow(xs[i], row, ctx);
+        if (v.isNull()) { return undefined; }
+        const k = keyAs(v, s.columns[cols[i]].ty);
+        if (k !== undefined) { out.push(k); } else { return undefined; }
+    }
+    return out;
+}
+export function finiteSourceSchema(s: Schema, r: Rel): bool throws DbError {
+    if (r.op !== SCAN && r.op !== LOOKUP && r.op !== RANGE) {
+        throw codecError("finite physical source kind");
+    }
+    const prefix = r.op === LOOKUP && r.index === PRIMARY_PREFIX;
+    if (
+        r.table !== s.name || r.cols.length !== r.out.length || (r.index < -1 && !prefix) || r.index >= s.indexes.length
+    ) {
+        throw codecError("finite physical source schema");
+    }
+    for (const at of range(0, r.cols.length)) {
+        const column = r.cols[at];
+        if (column < 0 || column >= s.columns.length || !s.columns[column].ty.same(r.out[at].ty)) {
+            throw codecError("actor finite source schema changed");
+        }
+    }
+    let keys = s.keys;
+    if (r.index >= 0) { keys = s.indexes[r.index].columns; }
+    for (const column of keys) {
+        if (column < 0 || column >= s.columns.length) { throw codecError("finite physical index schema"); }
+    }
+    if (
+        r.op === LOOKUP
+            && (r.keys.length > keys.length || (r.index === PRIMARY_INDEX && r.keys.length !== keys.length)
+                || (prefix && r.keys.length >= keys.length))
+    ) {
+        throw codecError("finite lookup key width");
+    }
+    if (r.op === RANGE && (r.index < 0 || r.keys.length >= keys.length)) {
+        throw codecError("finite range key width");
+    }
+    return true;
+}
+function numberType(ty: Type): bool {
+    if (ty.kind === "int") {
+        return true;
+    } else if (ty.kind === "float") {
+        return true;
+    } else if (ty.kind === "decimal") {
+        return true;
+    }
+    return false;
+}
+export function keyAs(v: Value, ty: Type): Option<Value> {
+    if (v.kind === "blob" && ty.kind !== "blob") { return undefined; }
+    switch (ty.kind) {
+        case "int": {
+            switch (v.kind) {
+                case "text": {
+                    const s = v.v;
+                    const n2 = numberOf(s);
+                    if (n2 !== undefined) { return keyAs(n2, ty); } else { return undefined; } break;
+                }
+                case "float": {
+                    const x = v.v;
+                    const n = i64(x);
+                    if (f64(n) === x) { return Value.int(n); }
+                    return undefined;
+                }
+                case "decimal": {
+                    const dc = v.d;
+                    const t = trimmed(dc);
+                    if (decScale(t) === 0 && narrow(t)) { return Value.int(decCoef(t)); }
+                    return undefined;
+                }
+                case "boolean": { const x = v.v; if (x) { return Value.int(1); } return Value.int(0); }
+                case "int": { break; }
+                case "null": { break; }
+                case "vector": { break; }
+                case "blob": { break; }
+                case "temporal": { break; }
+            } break;
+        }
+        case "float": {
+            switch (v.kind) {
+                case "text": {
+                    const s = v.v;
+                    const n3 = numberOf(s);
+                    if (n3 !== undefined) { return keyAs(n3, ty); } else { return undefined; } break;
+                }
+                // As sqlCompare: a decimal against a float column is that float.
+                case "decimal": { const dc = v.d; return Value.float(decFloat(dc)); }
+                case "int": { const x = v.v; return Value.float(f64(x)); }
+                case "float": { break; }
+                case "boolean": { break; }
+                case "null": { break; }
+                case "vector": { break; }
+                case "blob": { break; }
+                case "temporal": { break; }
+            } break;
+        }
+        case "text": {
+            if (v.kind === "int") { const x = v.v; return Value.text(`${x}`); } break;
+        }
+        case "decimal": {
+            const sc = ty.scale;
+            // A key of a decimal column: the value at the column's scale, none when it has more digits.
+            let d = decOf(0, 0);
+            switch (v.kind) {
+                case "decimal": { const dc = v.d; d = dc; break; }
+                case "int": { const x = v.v; d = decOf(x, 0); break; }
+                case "text": {
+                    const s = v.v;
+                    const n4 = numberOf(s);
+                    if (n4 !== undefined) { return keyAs(n4, ty); } else { return undefined; } break;
+                }
+                case "float": {
+                    const x = v.v;
+                    const e = decOfFloat(x, -1);
+                    if (e !== undefined) {
+                        if (compareValues({ kind: "decimal", d: e }, v) !== 0) { return undefined; }
+                        d = e;
+                    } else {
+                        return undefined;
+                    } break;
+                }
+                case "boolean": { return undefined; }
+                case "null": { break; }
+                case "vector": { return undefined; }
+                case "blob": { break; }
+                case "temporal": { return undefined; }
+            }
+            if (sc < 0) { return Value.decimal(d); }
+            const t = trimmed(d);
+            if (decScale(t) > sc) { return undefined; }
+            const r = rescale(t, sc);
+            if (r !== undefined) { return Value.decimal(r); } else { return undefined; } break;
+        }
+        // Dates and timestamps order and key by their instant (orderValue, encodeTuple), so either
+        // keys the other; text is read as one. A time of day is only a time.
+        case "blob": { if (v.kind !== "blob") { return undefined; } return v; } case "temporal": {
+            const unit = ty.unit;
+            if (v.kind === "temporal") {
+                const u = v.unit;
+                if ((u === TIME) === (unit === TIME)) { return v; }
+                return undefined;
+            } else if (v.kind === "text") {
+                const s = v.v;
+                let w = TIMESTAMP;
+                if (unit === TIME) { w = TIME; }
+                const x2 = temporalOfText(s, w);
+                if (x2 !== undefined) { return Value.temporal(x2, w); } else { return undefined; }
+            }
+            return undefined;
+        }
+        case "boolean": { break; } case "vector": { break; }
+    }
+    return v;
+}
+/** The error of a cold column decodeColumn refused for WHY: a limit when the memory left could not hold it, else corrupt. */
+export function coldColumnError(why: string): DbError {
+    if (why === DECODE_ROOM) { return dbError({ kind: "limit" }, `cold column: ${why}`); }
+    return dbError({ kind: "corrupt" }, `cold column: ${why}`);
+}

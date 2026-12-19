@@ -1,0 +1,578 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A block drafter (DFlash, DFlash 2) on a GPU: the context it keeps from the target's steps, and its draft pass. A
+// step of the target adds, after each tapped layer, that layer's residual stream times its part of fc (tap); after
+// the last layer the drafter's context keys and values of the step's rows go to each slot's ring (writeContext). A
+// draft pass (launchBlock) reads a block of rows a sequence, the target's next token and then mask tokens, through the
+// drafter's layers: each row attends to the ring's last `window` positions and to every row of its block. The target's
+// head then gives each later row's candidates, and the selector (select, on the host) picks one path through them.
+import * as Math from "vok/math";
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import * as RowOps from "../netops/rows.vok";
+import {linear} from "./gemm.vok";
+import {Dist, Sampling, draw} from "./sample.vok";
+import {DraftShape, SILU} from "./shape.vok";
+import {
+    BlockState, Drafter, Engine, Guess, LOG2E, W_C, W_DESC, W_HID, W_MAP, W_P, W_Q, W_X, W_Y, addressAt, descRows,
+    partFloats,
+    ropeTable,
+    ringPositions
+} from "./state.vok";
+
+/** The splits of the window a draft's attention reads at once, each of WINDOW_SPAN positions; the block's own rows
+ * are one more split. */
+const WINDOW_SPAN: i64 = 64;
+function windowSplits(d: DraftShape): i64 { return (d.window + WINDOW_SPAN - 1) / WINDOW_SPAN; }
+
+/** The floats of BlockState.meta for `slots` sequences: per row its token, per sequence its slot, anchor position and
+ * first readable position (and one spare), then per drafted row (each but the first of a block) its row. */
+function blockMetaSize(d: DraftShape, slots: i64): i64 { return d.block * slots + 4 * slots + d.block * slots; }
+function metaSeqs(d: DraftShape, slots: i64): i64 { return d.block * slots; }
+function metaMap(d: DraftShape, slots: i64): i64 { return d.block * slots + 4 * slots; }
+/** The floats of each of BlockState's buffers, in its order (ring as F16 pairs): for an engine of `slots` slots and
+ * `rows` rows a step. */
+export function blockSizes(r: Drafter, slots: i64, rows: i64, depth: i64): Vec<i64> {
+    const d = r.shape; const a = d.arch; const kvWidth = a.kv * a.headDim;
+    return [
+        slots * a.layers * ringPositions(d, depth) * kvWidth,
+        Math.maxI64(rows, d.block * slots) * a.headDim,
+        blockMetaSize(d, slots),
+        slots * a.kv * (windowSplits(d) + 1) * d.block * (a.heads / a.kv) * partFloats(a.headDim),
+        d.block * slots * Math.maxI64(a.dim, a.heads * a.headDim)
+    ];
+}
+
+// ---- The context, in each step of the target ----------------------------------------------------------------------
+/** The tap of the target's global layer `layer` among the drafter's, or -1. */
+export function tapOf(e: Engine, layer: i64): i64 {
+    const r = e.model.drafter;
+    if (e.block === undefined || r === undefined) { return -1; }
+    return r.shape.taps.indexOf(layer);
+}
+/** Global tap indices (into drafter.shape.taps) captured by a non-last multi-GPU stage `e`. */
+export function stageTapIndices(e: Engine): Vec<i64> {
+    const taps = e.model.tapLayers;
+    if (e.block !== undefined || taps.length === 0) { return []; }
+    const base = e.model.firstLayer;
+    const lo = e.model.arch.hc > 1 ? base : base + 1;
+    const hi = lo + e.model.layers.length;
+    let out: Vec<i64> = [];
+    for (const j of range(0, taps.length)) {
+        if (taps[j] >= lo && taps[j] < hi) { out.push(j); }
+    }
+    return out;
+}
+/** Local slot index `0..K-1` in `e.device.tapBuf` for global layer `layer` on a non-last stage, or -1. */
+export function stageTapOf(e: Engine, layer: i64): i64 {
+    const idxs = stageTapIndices(e);
+    for (const k of range(0, idxs.length)) {
+        if (e.model.tapLayers[idxs[k]] === layer) { return k; }
+    }
+    return -1;
+}
+/** Adds the n rows at `from` (W_X: the stream) times fc's part of tap j to W_HID (the first tap writes it). */
+export function tap(e: Engine, g: Gpu, n: i64, j: i64, from: u64 = 0u): void {
+    const r = e.model.drafter!;
+    const x = from !== 0u ? from : e.device.work[W_X].address();
+    linear(e, g, e.model.device[r.fc[j]], x, e.device.work[W_HID].address(), n, j > 0);
+}
+/** The drafter's keys and values of the step's n rows from their taps in W_HID: normed (hn), each layer's k and v,
+ * the keys normed (k_norm) and turned to their positions, into each row's slot's ring as F16. */
+export function writeContext(e: Engine, g: Gpu, n: i64): void {
+    const m = e.model; const r = m.drafter!; const b = e.block!; const d = r.shape; const a = d.arch;
+    const Y = e.device.work[W_Y].address(); const P = e.device.work[W_P].address();
+    RowOps.normRotateInto(
+        g, n, a.dim, a.eps, false, a.dim, 0, Y, e.device.work[W_HID].address(), m.deviceSmall[r.hn].address(),
+        m.signs[0].address(), e.device.work[W_MAP].address()
+    );
+    linear(e, g, m.device[r.context], Y, P, n, false);
+    const positions = ringPositions(d, e.draft.depth);
+    const kernel = g.compile(`llm block ring ${a.layers} ${a.kv} ${a.headDim} ${positions} ${a.eps}`, (): Kernel => {
+        return ringKernel(a.layers, a.kv, a.headDim, positions, a.eps);
+    });
+    for (const l of range(0, a.layers)) {
+        g.launch(kernel, n * a.kv, 32, [
+            b.ring.address(), P, addressAt(e.device.work[W_DESC], descRows(e.rows)), b.rope.address(),
+            m.deviceSmall[r.layers[l].kn].address(), u64(l)
+        ]);
+    }
+}
+/** Workgroup (row, kv head) of layer `layer`: the head's key in p (rows of each layer's keys, then values) normed with
+ * w and turned by the row's rotary pairs (HF's halves: j with j + half), and its value, into the ring at the row's
+ * slot and position (the descriptor's). One warp; lane l holds dims l, l + 32, l + 64, l + 96. */
+function ringKernel(layers: i64, kv: i64, headDim: i64, positions: i64, eps: f64): Kernel {
+    let k = K.kernel("block_ring", 32);
+    const ring = k.buffer("ring", K.E_F16); const p = k.buffer("p", K.E_F32); const desc = k.buffer("desc", K.E_F32);
+    const rope = k.buffer("rope", K.E_F32); const w = k.buffer("w", K.E_F32); const layer = k.scalar("layer");
+    const row = k.udiv(k.gid(), k.long(kv)); const h = k.urem(k.gid(), k.long(kv)); const lane = k.tid();
+    const slot = k.to(K.I64, k.load(desc, k.mul(row, k.long(2))));
+    const position = k.to(K.I64, k.load(desc, k.add(k.mul(row, k.long(2)), k.long(1))));
+    const width = kv * headDim;
+    const from = k.add(k.mul(row, k.long(2 * width * layers)), k.add(k.mul(layer, k.long(2 * width)), k.mul(h, k.long(headDim))));
+    const keys = normTurned(k, p, from, w, rope, k.mul(row, k.long(headDim)), lane, headDim, eps);
+    const to = k.add(
+        k.mul(k.add(k.mul(k.add(k.mul(slot, k.long(layers)), layer), k.long(positions)), k.urem(position, k.long(positions))), k.long(2 * width)),
+        k.mul(h, k.long(headDim))
+    );
+    for (const j of range(0, headDim / 32)) {
+        const at = k.add(lane, k.long(32 * j));
+        k.store(ring, k.add(to, at), keys[j]);
+        k.store(ring, k.add(k.add(to, k.long(width)), at), k.load(p, k.add(k.add(from, k.long(width)), at)));
+    }
+    return k;
+}
+/** A head's headDim values of x at `from` (lane l holds l + 32 j) over their RMS times w, turned by the rotary pairs
+ * at rope[at + 2 j], rope[at + 2 j + 1] (cos, sin of frequency j, headDim / 2 of them; HF's rotate_half). */
+function normTurned(
+    k: mut Kernel, x: i64, from: i64, w: i64, rope: i64, at: i64, lane: i64, headDim: i64, eps: f64
+): Vec<i64> {
+    let v: Vec<i64> = []; let sum = k.float(0.0);
+    for (const j of range(0, headDim / 32)) {
+        const value = k.load(x, k.add(from, k.add(lane, k.long(32 * j)))); v.push(value); sum = k.fma(value, value, sum);
+    }
+    const scale = k.rmsScale(k.warpSum(sum), headDim, eps);
+    for (const j of range(0, v.length)) { v[j] = k.mul(k.mul(v[j], scale), k.load(w, k.add(lane, k.long(32 * j)))); }
+    const half = headDim / 64; let out: Vec<i64> = v.slice(0, v.length);
+    for (const j of range(0, half)) {
+        const f = k.add(lane, k.long(32 * j));
+        const c = k.load(rope, k.add(at, k.mul(f, k.long(2)))); const s = k.load(rope, k.add(at, k.add(k.mul(f, k.long(2)), k.long(1))));
+        const y = k.turned(v[j], v[j + half], c, s);
+        out[j] = y[0]; out[j + half] = y[1];
+    }
+    return out;
+}
+
+// ---- A draft pass -------------------------------------------------------------------------------------------------
+/** The drafter over `count` sequences of a block of rows each, their embeddings in W_X and BlockState.meta and .rope
+ * written (blockDrafted): each later row normed in W_Y (the head's input, Gpu.launchLogits) and its selector projection
+ * (W_P). */
+export function launchBlock(e: Engine, g: Gpu, count: i64, later: i64): void {
+    const m = e.model; const r = m.drafter!; const b = e.block!; const d = r.shape; const a = d.arch;
+    const n = d.block * count;
+    const X = e.device.work[W_X].address(); const Y = e.device.work[W_Y].address();
+    const P = e.device.work[W_P].address(); const Q = e.device.work[W_Q].address(); const C = e.device.work[W_C].address();
+    const mixed = b.mixed.address(); const signs = m.signs[0].address(); const map = e.device.work[W_MAP].address();
+    const normed = (w: i64, x: u64, y: u64, rows: i64, at: u64): void => {
+        RowOps.normRotateInto(g, rows, a.dim, a.eps, false, a.dim, 0, y, x, m.deviceSmall[w].address(), signs, at);
+    };
+    for (const l of range(0, a.layers)) {
+        const layer = r.layers[l]; const conv = r.convs[l];
+        normed(layer.n1, X, Y, n, map);
+        const input = conv.length > 0 ? mixed : Y;
+        if (conv.length > 0) { convolve(e, g, n, conv[1], conv[0], Y, C, mixed, true); }
+        linear(e, g, m.device[layer.qkv], input, Q, n, false);
+        attend(e, g, count, layer.qn, layer.kn, l);
+        if (conv.length > 0) {
+            linear(e, g, m.device[layer.o], mixed, P, n, false);
+            convolve(e, g, n, -1, conv[0], P, C, X, false);
+        } else { linear(e, g, m.device[layer.o], mixed, X, n, true); }
+        normed(layer.n2, X, Y, n, map);
+        if (conv.length > 0) { convolve(e, g, n, conv[3], conv[2], Y, C, mixed, true); }
+        const up = m.device[layer.up];
+        linear(e, g, up, conv.length > 0 ? mixed : Y, P, n, false);
+        RowOps.siluMulRotatedInto(g, n, a.ffn, m.linearWidth(layer.up), Y, P, signs, SILU, 0, K.E_F32, 0, false);
+        if (conv.length > 0) {
+            linear(e, g, m.device[layer.down], Y, P, n, false);
+            convolve(e, g, n, -1, conv[2], P, C, X, false);
+        } else { linear(e, g, m.device[layer.down], Y, X, n, true); }
+    }
+    // The later rows of each block, normed into W_Y: the selector's input, then the head's (Gpu.launchLogits), which
+    // the target reads rotated unless it is a plain model (the drafter's own linears never do).
+    const rows = addressAt(b.meta, metaMap(d, e.slots));
+    if (r.selector >= 0 || m.arch.plain) { normed(r.norm, X, Y, later, rows); }
+    if (r.selector >= 0) { linear(e, g, m.device[r.selector], Y, P, later, false); }
+    if (!m.arch.plain) {
+        RowOps.normRotateInto(g, later, a.dim, a.eps, true, a.dim, 0, Y, X, m.deviceSmall[r.norm].address(), signs, rows);
+    }
+}
+/** A grouped dynamic convolution of 2 taps over the block's rows: out[t, c] = sum over o of (base[o][c] + dyn[t, o,
+ * c / 16]) h[t - o, c], h[t - o] zero before the block's first row. `prepare` (projection: the linear of the dynamic
+ * kernels): the kernels of both from h into `dyn` (W_C), the first's output into out; else the second's (base its
+ * second half, dyn as prepare left it) added to out. */
+function convolve(
+    e: Engine, g: Gpu, n: i64, projection: i64, base: i64, h: u64, dyn: u64, out: u64, prepare: bool
+): void {
+    const m = e.model; const d = m.drafter!.shape; const dim = d.arch.dim;
+    if (prepare) { linear(e, g, m.device[projection], h, dyn, n, false); }
+    const kernel = g.compile(`llm block conv ${dim} ${d.block} ${d.convGroup} ${prepare}`, (): Kernel => {
+        return convKernel(dim, d.block, d.convGroup, prepare);
+    });
+    g.launch(kernel, n * dim / 256, 256, [out, h, dyn, m.deviceSmall[base].address()]);
+}
+/** The weight of a convolution's tap `kernel` (which x 2 + offset) at row t and channel c (of group g): base
+ * (rows of 2 which x 2 offsets x dim) plus the row's dynamic one (dyn: per row 2 x 2 x groups). */
+function convTap(
+    k: mut Kernel, base: i64, dyn: i64, t: i64, c: i64, g: i64, dim: i64, groups: i64, kernel: i64
+): i64 {
+    const at = k.add(k.mul(t, k.long(4 * groups)), k.add(k.long(kernel * groups), g));
+    return k.add(k.load(base, k.add(k.long(kernel * dim), c)), k.load(dyn, at));
+}
+function convKernel(dim: i64, block: i64, group: i64, prepare: bool): Kernel {
+    let k = K.kernel("block_conv", 256);
+    const out = k.buffer("out", K.E_F32); const h = k.buffer("h", K.E_F32); const dyn = k.buffer("dyn", K.E_F32);
+    const base = k.buffer("base", K.E_F32);
+    const parts = dim / 256; const groups = dim / group; const which = prepare ? 0 : 1;
+    const t = k.udiv(k.gid(), k.long(parts));
+    const c = k.add(k.mul(k.urem(k.gid(), k.long(parts)), k.long(256)), k.tid());
+    const g = k.udiv(c, k.long(group));
+    let sum = k.mul(convTap(k, base, dyn, t, c, g, dim, groups, 2 * which), k.load(h, k.add(k.mul(t, k.long(dim)), c)));
+    // The block's first row has no row before it in the block: it reads its own row, weighted 0.
+    const first = k.eq(k.urem(t, k.long(block)), k.long(0));
+    const before = k.load(h, k.add(k.mul(k.select(first, t, k.sub(t, k.long(1))), k.long(dim)), c));
+    sum = k.add(sum, k.select(first, k.float(0.0), k.mul(convTap(k, base, dyn, t, c, g, dim, groups, 2 * which + 1), before)));
+    const at = k.add(k.mul(t, k.long(dim)), c);
+    k.store(out, at, prepare ? sum : k.add(k.load(out, at), sum));
+    return k;
+}
+/** Each block's attention over its rows' q, k and v (W_Q, the qkv linear's rows), into BlockState.mixed: q and k
+ * normed (qn, kn) and turned to their positions in place, then per (sequence, kv head, split) the partial results of
+ * the block's rows and the kv head's q heads, then their sum (joinKernel). */
+function attend(e: Engine, g: Gpu, count: i64, qn: i64, kn: i64, layer: i64): void {
+    const m = e.model; const r = m.drafter!; const b = e.block!; const d = r.shape; const a = d.arch;
+    const n = d.block * count; const Q = e.device.work[W_Q].address(); const splits = windowSplits(d) + 1;
+    const prep = g.compile(`llm block qk ${a.heads} ${a.kv} ${a.headDim} ${a.eps}`, (): Kernel => {
+        return qkKernel(a.heads, a.kv, a.headDim, a.eps);
+    });
+    g.launch(prep, n * (a.heads + a.kv), 32, [
+        Q, m.deviceSmall[qn].address(), m.deviceSmall[kn].address(), b.rope.address()
+    ]);
+    const positions = ringPositions(d, e.draft.depth);
+    const key = `${a.layers} ${a.heads} ${a.kv} ${a.headDim} ${d.block} ${d.window} ${positions} ${e.slots} ${d.causal}`;
+    const kernel = g.compile(`llm block attend ${key}`, (): Kernel => {
+        return attendKernel(d, e.slots, positions);
+    });
+    g.launch(kernel, count * a.kv * splits, 32 * d.block, [
+        b.parts.address(), Q, b.ring.address(), b.meta.address(), u64(layer)
+    ]);
+    const join = g.compile(`llm block join ${a.heads} ${a.kv} ${a.headDim} ${d.block} ${splits}`, (): Kernel => {
+        return joinKernel(d, splits);
+    });
+    g.launch(join, n * a.heads, a.headDim, [b.mixed.address(), b.parts.address()]);
+}
+/** Warp (row, head) of the rows of W_Q (q heads, then kv heads of keys, then of values): a q head normed with qn, a
+ * key head with kn, each turned by its row's rotary pairs (BlockState.rope). */
+function qkKernel(heads: i64, kv: i64, headDim: i64, eps: f64): Kernel {
+    let k = K.kernel("block_qk", 32);
+    const q = k.buffer("q", K.E_F32); const qn = k.buffer("qn", K.E_F32); const kn = k.buffer("kn", K.E_F32);
+    const rope = k.buffer("rope", K.E_F32);
+    const row = k.udiv(k.gid(), k.long(heads + kv)); const head = k.urem(k.gid(), k.long(heads + kv));
+    const lane = k.tid(); const width = (heads + 2 * kv) * headDim;
+    const from = k.add(k.mul(row, k.long(width)), k.mul(head, k.long(headDim)));
+    const isQ = k.lt(head, k.long(heads));
+    k.when(isQ);
+    storeHead(k, q, from, lane, headDim, normTurned(k, q, from, qn, rope, k.mul(row, k.long(headDim)), lane, headDim, eps));
+    k.otherwise();
+    storeHead(k, q, from, lane, headDim, normTurned(k, q, from, kn, rope, k.mul(row, k.long(headDim)), lane, headDim, eps));
+    k.end();
+    return k;
+}
+function storeHead(k: mut Kernel, y: i64, from: i64, lane: i64, headDim: i64, v: Vec<i64>): void {
+    for (const j of range(0, v.length)) { k.store(y, k.add(from, k.add(lane, k.long(32 * j))), v[j]); }
+}
+/** Keys staged per shared-memory tile of attendKernel (32 x 128 x 2B x 2 = 16 KiB, fits Apple 32 KiB too). */
+const BLOCK_TILE: i64 = 32;
+/** Workgroup (sequence, kv head g, split s): warp i is the block's row i, its lanes divided across the kv head's q
+ * heads (dims values a lane). Split s below the window's splits stages each BLOCK_TILE slice of the ring's F16 keys
+ * and values once into workgroup memory via coalesced 16-byte async copies, then every warp reads them from shared
+ * memory; the last split attends the block's own rows in W_Q. Writes per row and q head the split's values weighted
+ * by 2^(score - largest), the largest score (log2) and the weights' sum. */
+function attendKernel(d: DraftShape, slots: i64, positions: i64): Kernel {
+    const a = d.arch; const group = a.heads / a.kv; const lanes = 32 / group; const dims = a.headDim / lanes;
+    assert(group * lanes === 32 && dims * lanes === a.headDim && dims % 8 === 0 && WINDOW_SPAN % BLOCK_TILE === 0);
+    const splits = windowSplits(d); const kvWidth = a.kv * a.headDim;
+    const qkvWidth = (a.heads + 2 * a.kv) * a.headDim;
+    const threads = 32 * d.block;
+    let k = K.kernel("block_attend", threads);
+    const parts = k.buffer("parts", K.E_F32); const q = k.buffer("q", K.E_F32); const ring = k.buffer("ring", K.E_F16);
+    const meta = k.buffer("meta", K.E_F32); const layer = k.scalar("layer");
+    const ks = k.workgroup(K.E_F16, BLOCK_TILE * a.headDim);
+    const vs = k.workgroup(K.E_F16, BLOCK_TILE * a.headDim);
+    const w = k.gid(); const seq = k.udiv(w, k.long(a.kv * (splits + 1)));
+    const g = k.urem(k.udiv(w, k.long(splits + 1)), k.long(a.kv)); const split = k.urem(w, k.long(splits + 1));
+    const t = k.tid(); const i = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const hh = k.udiv(lane, k.long(lanes)); const sub = k.urem(lane, k.long(lanes));
+    const seqAt = k.add(k.long(metaSeqs(d, slots)), k.mul(seq, k.long(4)));
+    const slot = k.to(K.I64, k.load(meta, seqAt));
+    const anchor = k.to(K.I64, k.load(meta, k.add(seqAt, k.long(1))));
+    const lowest = k.to(K.I64, k.load(meta, k.add(seqAt, k.long(2))));
+    const row = k.add(k.mul(seq, k.long(d.block)), i);
+    const qAt = k.add(k.mul(row, k.long(qkvWidth)), k.add(k.mul(k.add(k.mul(g, k.long(group)), hh), k.long(a.headDim)), k.mul(sub, k.long(dims))));
+    // Scores in log2 units: q times the arch's scale and log2 e (vectorized 16-byte loads).
+    const scale = a.scale * LOG2E;
+    let qs: Vec<i64> = [];
+    for (const c of range(0, dims / 4)) {
+        const qv = k.load4(q, k.add(qAt, k.long(4 * c)), k.truth(true));
+        for (const e of range(0, 4)) { qs.push(k.mul(k.lane(qv, e), k.float(scale))); }
+    }
+    const best = k.variable(k.float(-1.0 / 0.0)); const total = k.variable(k.float(0.0));
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, dims)) { acc.push(k.variable(k.float(0.0))); }
+    const subAt = k.mul(sub, k.long(dims));
+    const dimAt = k.add(k.mul(g, k.long(a.headDim)), subAt);
+    k.when(k.lt(split, k.long(splits)));
+    {
+        const start = k.add(k.sub(anchor, k.long(WINDOW_SPAN * splits)), k.mul(split, k.long(WINDOW_SPAN)));
+        const ctaLow = k.max(lowest, k.sub(anchor, k.long(d.window - 1)));
+        const ctaFirst = k.max(k.long(0), k.sub(ctaLow, start));
+        const ctaLast = k.min(k.long(WINDOW_SPAN), k.sub(anchor, start));
+        // Row i reads positions from max(lowest, anchor + i - (window - 1)) to anchor - 1.
+        const low = k.max(lowest, k.sub(k.add(anchor, i), k.long(d.window - 1)));
+        const first = k.max(k.long(0), k.sub(low, start)); const last = k.min(k.long(WINDOW_SPAN), k.sub(anchor, start));
+        const ringBase = k.mul(k.add(k.mul(slot, k.long(a.layers)), layer), k.long(positions));
+        const headOff = k.mul(g, k.long(a.headDim));
+        const chunks = BLOCK_TILE * (a.headDim / 8);
+        const perRow = a.headDim / 8;
+        // CTA-uniform empty-split early out: skips all copies and barriers for splits before the sequence's window.
+        k.when(k.lt(ctaFirst, ctaLast));
+        for (const tile0 of range(0, WINDOW_SPAN / BLOCK_TILE)) {
+            const tb = tile0 * BLOCK_TILE;
+            const tileFirst = k.max(ctaFirst, k.long(tb));
+            const tileLast = k.min(ctaLast, k.long(tb + BLOCK_TILE));
+            k.when(k.lt(tileFirst, tileLast));
+            const c = k.repeat(t, k.long(chunks), k.long(threads));
+            const jj = k.udiv(c, k.long(perRow)); const d8 = k.mul(k.urem(c, k.long(perRow)), k.long(8));
+            const pos = k.add(start, k.add(k.long(tb), jj));
+            const ok = k.both(k.ge(pos, ctaLow), k.lt(pos, anchor));
+            const rpos = k.select(ok, k.urem(pos, k.long(positions)), k.long(0));
+            const rbase = k.add(k.mul(k.add(ringBase, rpos), k.long(2 * kvWidth)), k.add(headOff, d8));
+            const slotAt = k.add(k.mul(jj, k.long(a.headDim)), d8);
+            k.copy(ks, slotAt, ring, rbase, ok);
+            k.copy(vs, slotAt, ring, k.add(rbase, k.long(kvWidth)), ok);
+            k.next();
+            k.commit();
+            k.wait(0);
+            k.barrier();
+            const rFirst = k.max(first, k.long(tb));
+            const rLast = k.min(last, k.long(tb + BLOCK_TILE));
+            const j = k.repeat(rFirst, rLast, k.long(1));
+            const sbase = k.add(k.mul(k.sub(j, k.long(tb)), k.long(a.headDim)), subAt);
+            attendSharedKey(k, ks, vs, sbase, qs, lanes, best, total, acc);
+            k.next();
+            k.barrier();
+            k.end();
+        }
+        k.end();
+    }
+    k.otherwise();
+    {
+        const j = k.repeat(k.long(0), d.causal ? k.add(i, k.long(1)) : k.long(d.block), k.long(1));
+        const base = k.add(k.mul(k.add(k.mul(seq, k.long(d.block)), j), k.long(qkvWidth)), k.add(k.long(a.heads * a.headDim), dimAt));
+        attendKey4(k, q, base, kvWidth, qs, lanes, best, total, acc);
+        k.next();
+    }
+    k.end();
+    const pair = k.add(k.mul(i, k.long(group)), hh);
+    const out = k.mul(k.add(k.mul(w, k.long(d.block * group)), pair), k.long(partFloats(a.headDim)));
+    for (const j of range(0, dims / 2)) {
+        k.store2(parts, k.add(out, k.add(subAt, k.long(2 * j))), k.get(acc[2 * j]), k.get(acc[2 * j + 1]));
+    }
+    k.when(k.eq(sub, k.long(0)));
+    k.store(parts, k.add(out, k.long(a.headDim)), k.get(best));
+    k.store(parts, k.add(out, k.long(a.headDim + 1)), k.get(total));
+    k.end();
+    return k;
+}
+/** One staged F16 key/value pair in shared memory (ks, vs at sbase): 16-byte shared loads decoded to F32. */
+function attendSharedKey(
+    k: mut Kernel, ks: i64, vs: i64, sbase: i64, qs: Vec<i64>, lanes: i64, best: i64, total: i64, acc: Vec<i64>
+): void {
+    let dot = k.float(0.0);
+    for (const c of range(0, qs.length / 8)) {
+        const kv = k.sload4(ks, k.add(sbase, k.long(8 * c)));
+        for (const e of range(0, 4)) {
+            const word = k.lane(kv, e);
+            dot = k.fma(qs[8 * c + 2 * e], k.decode16(word, K.E_F16), dot);
+            dot = k.fma(qs[8 * c + 2 * e + 1], k.decode16(k.ushr(word, k.int(16)), K.E_F16), dot);
+        }
+    }
+    for (let x: i64 = 1; x < lanes; x *= 2) { dot = k.add(dot, k.shuffleXor(dot, x)); }
+    const step = k.softmaxTop(k.get(best), dot); const top = step[0];
+    const fade = step[1]; const weight = k.exp2(k.sub(dot, top));
+    k.set(total, k.fma(k.get(total), fade, weight)); k.set(best, top);
+    for (const c of range(0, qs.length / 8)) {
+        const vv = k.sload4(vs, k.add(sbase, k.long(8 * c)));
+        for (const e of range(0, 4)) {
+            const word = k.lane(vv, e);
+            const i0 = 8 * c + 2 * e;
+            k.set(acc[i0], k.fma(k.get(acc[i0]), fade, k.mul(weight, k.decode16(word, K.E_F16))));
+            k.set(acc[i0 + 1], k.fma(k.get(acc[i0 + 1]), fade, k.mul(weight, k.decode16(k.ushr(word, k.int(16)), K.E_F16))));
+        }
+    }
+}
+/** One F32 key/value in global memory (block's own rows): vectorized 16-byte loads. */
+function attendKey4(
+    k: mut Kernel, keys: i64, base: i64, kvWidth: i64, qs: Vec<i64>, lanes: i64, best: i64, total: i64, acc: Vec<i64>
+): void {
+    let dot = k.float(0.0);
+    for (const c of range(0, qs.length / 4)) {
+        const kv = k.load4(keys, k.add(base, k.long(4 * c)), k.truth(true));
+        for (const e of range(0, 4)) { dot = k.fma(qs[4 * c + e], k.lane(kv, e), dot); }
+    }
+    for (let x: i64 = 1; x < lanes; x *= 2) { dot = k.add(dot, k.shuffleXor(dot, x)); }
+    const step = k.softmaxTop(k.get(best), dot); const top = step[0];
+    const fade = step[1]; const weight = k.exp2(k.sub(dot, top));
+    k.set(total, k.fma(k.get(total), fade, weight)); k.set(best, top);
+    for (const c of range(0, qs.length / 4)) {
+        const vv = k.load4(keys, k.add(base, k.long(kvWidth + 4 * c)), k.truth(true));
+        for (const e of range(0, 4)) {
+            const idx = 4 * c + e;
+            k.set(acc[idx], k.fma(k.get(acc[idx]), fade, k.mul(weight, k.lane(vv, e))));
+        }
+    }
+}
+/** Workgroup (row, q head), a thread a dim: the splits' partial results summed (each by 2^(its largest - the
+ * largest)) over the sum of their weights, into the row's attention output (rows of heads x headDim). */
+function joinKernel(d: DraftShape, splits: i64): Kernel {
+    const a = d.arch; const group = a.heads / a.kv; const floats = partFloats(a.headDim);
+    let k = K.kernel("block_join", a.headDim);
+    const out = k.buffer("out", K.E_F32); const parts = k.buffer("parts", K.E_F32);
+    const row = k.udiv(k.gid(), k.long(a.heads)); const head = k.urem(k.gid(), k.long(a.heads)); const dim = k.tid();
+    const seq = k.udiv(row, k.long(d.block)); const i = k.urem(row, k.long(d.block));
+    const g = k.udiv(head, k.long(group)); const pair = k.add(k.mul(i, k.long(group)), k.urem(head, k.long(group)));
+    let at: Vec<i64> = [];
+    for (const s of range(0, splits)) {
+        at.push(k.mul(k.add(k.mul(k.add(k.mul(k.add(k.mul(seq, k.long(a.kv)), g), k.long(splits)), k.long(s)), k.long(d.block * group)), pair), k.long(floats)));
+    }
+    let top = k.float(-1.0 / 0.0);
+    for (const s of range(0, splits)) { top = k.max(top, k.load(parts, k.add(at[s], k.long(a.headDim)))); }
+    let sum = k.float(0.0); let value = k.float(0.0);
+    for (const s of range(0, splits)) {
+        const f = k.exp2(k.sub(k.load(parts, k.add(at[s], k.long(a.headDim))), top));
+        sum = k.fma(f, k.load(parts, k.add(at[s], k.long(a.headDim + 1))), sum);
+        value = k.fma(f, k.load(parts, k.add(at[s], dim)), value);
+    }
+    k.store(out, k.add(k.mul(row, k.long(a.heads * a.headDim)), k.add(k.mul(head, k.long(a.headDim)), dim)), k.div(value, sum));
+    return k;
+}
+
+// ---- The selector, on the host ------------------------------------------------------------------------------------
+/** A sequence's drafts after its anchor token: at each drafted row of its block (rows `first` on of the candidates
+ * `cand` and selector projections `hp`), the head's `top` most likely tokens scored by their logits plus the codebooks'
+ * pairing of the token before (the anchor, then the last draft) with each; the best, or one drawn from the scores at
+ * the request's temperature (its q the distribution of that draw). Without a selector, the most likely token. */
+export function select(
+    r: Drafter, anchor: i64, cand: Vec<f32>, hp: Vec<f32>, first: i64, sampling: Sampling, state: mut Vec<u64>, width: i64
+): Vec<Guess> {
+    const d = r.shape; const rank = d.rank; const top = d.top > 0 ? d.top : 1;
+    let out: Vec<Guess> = [];
+    let before = anchor;
+    for (const i of range(0, width)) {
+        const row = (first + i) * RowOps.CANDIDATE_ROW;
+        // The candidates: each thread's TOP_EACH best, largest first; the row's best `top` of them.
+        let ids: Vec<i64> = []; let values: Vec<f64> = [];
+        for (const c of range(0, RowOps.CANDIDATE_ROW / 2)) {
+            const v = f64(cand[row + 2 * c]);
+            // A NaN score (as deviceDist) has no token: i64 of its id is any number, and the step then throws.
+            if (!(v > -1.0 / 0.0)) { continue; }
+            if (values.length === top && v <= values[top - 1]) { continue; }
+            const id = i64(cand[row + 2 * c + 1]);
+            let at = values.length;
+            while (at > 0 && values[at - 1] < v) { at -= 1; }
+            if (values.length < top) { values.push(v); ids.push(id); }
+            for (let k = values.length - 1; k > at; k -= 1) { values[k] = values[k - 1]; ids[k] = ids[k - 1]; }
+            values[at] = v; ids[at] = id;
+        }
+        let scores = values.slice(0, values.length);
+        if (rank > 0 && ids.length > 0) {
+            const cb0 = r.codebooks[0]; const cb1 = r.codebooks[1];
+            const pOff = before * 2 * rank; const hpOff = (first + i) * rank;
+            let pw: Vec<f64> = [];
+            for (const x of range(0, rank)) {
+                pw.push(Math.bf16Value(cb0.readU16LE(pOff + 2 * x)) * f64(hp[hpOff + x]));
+            }
+            for (const c of range(0, ids.length)) {
+                const sOff = ids[c] * 2 * rank;
+                let dot = 0.0;
+                for (const x of range(0, rank)) { dot += pw[x] * Math.bf16Value(cb1.readU16LE(sOff + 2 * x)); }
+                scores[c] = scores[c] + dot;
+            }
+        }
+        // The trained selector caps the sum (DraftShape.cap): the head's logits came uncapped.
+        if (d.cap > 0.0) {
+            for (const c of range(0, scores.length)) { scores[c] = d.cap * Math.tanh(scores[c] / d.cap); }
+        }
+        let pick: i64 = 0;
+        let q: Dist = { ids: [], weights: [] };
+        let conf = 1.0;
+        if (sampling.temperature > 0.0 && ids.length > 0) {
+            let most = scores[0]; for (const s of scores) { most = Math.max(most, s); }
+            let weights: Vec<f64> = []; let sumW = 0.0;
+            for (const s of scores) { const wv = Math.exp((s - most) / sampling.temperature); weights.push(wv); sumW += wv; }
+            q = { ids: ids, weights: weights };
+            pick = ids.indexOf(draw(q, state));
+            if (pick >= 0 && sumW > 0.0) { conf = weights[pick] / sumW; }
+        } else if (ids.length > 0) {
+            for (const c of range(1, scores.length)) { if (scores[c] > scores[pick]) { pick = c; } }
+            const most = scores[pick]; let sumW = 0.0;
+            for (const s of scores) { sumW += Math.exp(s - most); }
+            if (sumW > 0.0) { conf = 1.0 / sumW; }
+        }
+        const token = ids.length > 0 ? ids[pick] : before;
+        out.push({ token: token, q: q.ids.length > 0 ? q : { ids: [token], weights: [1.0] }, conf: conf });
+        before = token;
+    }
+    return out;
+}
+
+
+/** Adaptive draft-length policy shared across MTP, DFlash 2, and DSpark: returns the number of drafts to verify
+ * given per-position acceptance confidences `confs` and expected verify-cost ratio `threshold` (always >= 1 if non-empty). */
+export function adaptiveDraftCount(confs: Vec<f64>, threshold: f64 = 0.25): i64 {
+    if (confs.length === 0) { return 0; }
+    let cum = 1.0;
+    let keep: i64 = 1;
+    for (const i of range(0, confs.length)) {
+        cum *= confs[i];
+        keep = i + 1;
+        if (cum < threshold) { break; }
+    }
+    return keep;
+}
+
+/** Fuses DFlash2/MTP neural drafts with Online SAM / Template SAM recall drafts: keeps neural tokens where confident,
+ * prefers SAM when SAM has a high-confidence match (`recallLen >= 8`) or neural confidence falls below `minConf`. */
+export function fuseNeuralAndRecall(
+    neural: Vec<Guess>, recall: Vec<i64>, recallLen: i64, minConf: f64 = 0.55
+): Vec<Guess> {
+    if (recall.length === 0) { return neural; }
+    if (neural.length === 0 || recallLen >= 16) {
+        return recall.map((t: i64): Guess => ({ token: t, q: { ids: [t], weights: [1.0] }, conf: 0.95 }));
+    }
+    let out: Vec<Guess> = [];
+    const n = Math.maxI64(neural.length, recall.length);
+    for (const i of range(0, n)) {
+        if (i < neural.length && (i >= recall.length || ((neural[i].conf ?? 1.0) >= minConf && recallLen < 8))) {
+            out.push(neural[i]);
+        } else if (i < recall.length) {
+            const t = recall[i];
+            out.push({ token: t, q: { ids: [t], weights: [1.0] }, conf: recallLen >= 8 ? 0.9 : 0.7 });
+        }
+    }
+    return out;
+}
+
+// ---- A draft pass's inputs and results ----------------------------------------------------------------------------
+/** Writes a draft pass's inputs: per sequence (slot anchors[i], its next token tokens[i] at the slot's length) its
+ * block of rows (the token, then mask tokens), their positions' rotary pairs, its first readable ring position and its
+ * drafted rows. Keeps the token ids for a stored embedding, and their device address for a mapped embedding. */
+export function blockInputs(e: Engine, g: Gpu, anchors: Vec<i64>, tokens: Vec<i64>, width: i64): { address: u64; tokens: Vec<f32>; } {
+    const r = e.model.drafter!; const b = e.block!; const d = r.shape; const positions = ringPositions(d, e.draft.depth);
+    let ids: Vec<f32> = []; let seqs: Vec<f32> = []; let map: Vec<f32> = []; let at: Vec<i64> = [];
+    for (const i of range(0, anchors.length)) {
+        const s = anchors[i]; const p = e.lengths[s];
+        for (const j of range(0, d.block)) {
+            ids.push(f64(j === 0 ? tokens[i] : d.mask)); at.push(p + j);
+            // Keep all mask rows for attention. Pack only the required head rows of each sequence.
+            if (j > 0 && j <= width) { map.push(f64(i * d.block + j)); }
+        }
+        seqs.push(f64(s)); seqs.push(f64(p)); seqs.push(f64(Math.maxI64(0, Math.maxI64(b.from[s], b.high[s] - positions))));
+        seqs.push(0.0);
+    }
+    g.write(b.meta, ids); g.write(b.meta, seqs, metaSeqs(d, e.slots)); g.write(b.meta, map, metaMap(d, e.slots));
+    g.write(b.rope, ropeTable(d.arch, at));
+    return { address: b.meta.address(), tokens: ids };
+}

@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Writes: DELETE and the move of rows between partitions.
+import {} from "../core/metrics.vok";
+import {Value, Schema} from "@vok/model/value";
+import {Engine} from "../core/engine.vok";
+import {DbError, dbError, detailed} from "@vok/model/error";
+import {Expr, Statement, expr} from "@vok/model/sql/ast";
+import {X, evalRow, constX} from "./exec/vm.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {Scalar} from "@vok/model/sql/types/scalar";
+import {rel} from "./exec/plan.vok";
+import {binder, pgDeclared, nameOf} from "./bind.vok";
+import {SeqRef} from "@vok/model/sql/catalog/sequence";
+import {optimize} from "./exec/optimize.vok";
+import {permit} from "./catalog/acl.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {Conn, noRows, scopeOf} from "./conn.vok";
+import {} from "../core/table.vok";
+import {AUTO} from "./catalog/pgcatalog.vok";
+import {quoteIdentifier} from "vok/text";
+import {referencing} from "./catalog/keys.vok";
+import {join} from "vok/task";
+import {} from "./select.vok";
+import {RowEvent, partitionBound, partitionKey, rowFields, tableOf} from "./trigger.vok";
+import {} from "./liveview.vok";
+import {partitionCondition} from "./plexec.vok";
+import {readsOther} from "./foreignkey.vok";
+import {targetColumnsRead} from "./write.vok";
+import {} from "./writeinsert.vok";
+import {} from "./writebulk.vok";
+import {} from "./writeupdate.vok";
+
+/** DELETE (and TRUNCATE): the matching rows' keys deleted. */
+export function Conn.remove(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, truncate: bool, backing: mut StatementBacking
+): Rows throws DbError {
+    const t = tableOf(e, self.tx, s.table);
+    // TRUNCATE drops and defines the same schema in this transaction: no row is read, so it runs in
+    // constant memory (scale case DB-4). A table that a foreign key references keeps the row path, and so does one whose
+    // serial columns draw its keys, unless RESTART IDENTITY starts them again: the drop would start them at 1.
+    if (
+        truncate
+            && referencing(e, self.tx, t.schema.name).length === 0
+            && (s.action === "restart" || !t.schema.columns.some(c => c.default === AUTO))
+    ) {
+        permit(e, self.tx, self.roles, t.schema.name, "D");
+        const lives = self.writing(e, t.schema.name, true);
+        self.dropSchema(e, t.schema.name, backing); self.defineSchema(e, t.schema, backing);
+        for (const l of lives) { self.refreshLive(e, l.name.byteSlice(6, l.name.byteLength), backing); }
+        self.changes = 0; return noRows();
+    }
+    // A column WHERE or RETURNING reads needs SELECT on it.
+    if (!truncate && self.roles.length > 0 && self.dialect.name === "postgres" && s.method !== "\u0001merge") {
+        let read: Vec<string> = [];
+        for (const w of s.where) { for (const n of targetColumnsRead(w, s)) { read.push(n); } }
+        for (const it of s.returning) {
+            if (it.expr.op === "star") {
+                for (const c of t.schema.columns) { if (c.declared !== "ROWID") { read.push(c.name); } }
+            }
+            for (const n of targetColumnsRead(it.expr, s)) { read.push(n); }
+        }
+        self.mayRead(e, t.schema, t.schema.name, read);
+    }
+    if (truncate) {
+        permit(e, self.tx, self.roles, t.schema.name, "D");
+    } else {
+        permit(e, self.tx, self.roles, t.schema.name, "d");
+    }
+    if (!truncate && s.returning.length === 0 && self.bulkMay(s, t, backing)) {
+        const none: Vec<Scalar> = [];
+        const noSeqs: Vec<SeqRef> = [];
+        const bulkCtx = self.ctxOf(e, none, noSeqs, 0, params);
+        let done2: Option<Rows> = undefined;
+        done2 = self.bulkRewrite(e, s, t, "delete", [], [], [], bulkCtx, params, backing);
+        if (done2 !== undefined) { return done2; }
+    }
+    let alias = s.alias; if (alias === "") { alias = t.schema.name; }
+    let b = self.binder(e);
+    const scope = scopeOf(t, alias);
+    // An item that reads a USING table is computed by the target query (fromItems; fromAt its place), as in Conn.update.
+    let returning: Vec<X> = []; let names: Vec<string> = []; let fromItems: Vec<Expr> = []; let fromAt: Vec<i64> = [];
+    for (const it of self.items(e, s.returning, t, alias)) {
+        names.push(nameOf(it));
+        if (s.from.length > 0 && readsOther(it.expr, t, alias)) {
+            fromAt.push(fromItems.length);
+            fromItems.push(it.expr);
+            returning.push(constX({ kind: "null" }));
+            continue;
+        }
+        fromAt.push(-1); returning.push(b.expr(it.expr, scope));
+    }
+    if (b.error !== "") { throw b.failure(); }
+    const r = self.targetsOf(e, s, t, fromItems, params, "delete", backing);
+    const width = t.schema.columns.length;
+    let ctx = self.ctx(e, b, params);
+    // RETURNING's subqueries run once, before the rows.
+    if (b.subs.length > ctx.subs.length) {
+        for (const i of range(ctx.subs.length, b.subs.length)) { b.subs[i].rel = optimize(e, self.tx, b.subs[i].rel); }
+        for (const sp of b.subs) { self.record(e, sp.rel, ctx); }
+        ctx = self.subsOf(e, ctx, b.subs, [], backing);
+    }
+    let result = noRows();
+    for (const i of range(0, names.length)) {
+        result.columns.push(names[i]); const j = fromAt[i];
+        if (j >= 0) { result.types.push(r.types[width + j]); result.declared.push(r.declared[width + j]); continue; }
+        result.types.push(returning[i].ty); result.declared.push(pgDeclared(returning[i], scope));
+    }
+    let done = new Map<string, bool>();
+    let count: i64 = 0;
+    // TRUNCATE in PostgreSQL empties every referencing table with it (the statement checked them): no key to check.
+    const parents = !(truncate && self.dialect.name === "postgres")
+        && referencing(e, self.tx, t.schema.name).length > 0;
+    let olds: Vec<Vec<Value>> = [];
+    // TRUNCATE fires no row triggers, as in PostgreSQL.
+    const trigs = self.writing(e, t.schema.name, truncate);
+    let events: Vec<RowEvent> = [];
+    if (trigs.length > 0) {
+        self.fireStatement(e, t.schema.name, rowFields(t), trigs, "before", "delete", backing);
+    }
+    for (const row of r.rows) {
+        const key = t.keyOf(row);
+        if (s.from.length > 0) { const k = key.show(); if (done.has(k)) { continue; } done.set(k, true); }
+        if (trigs.length > 0) {
+            const got = self.fireRow(e, t, trigs, "before", "delete", row, [], backing);
+            if (got.length === 0) { continue; }
+        }
+        self.deleteRow(e, t.schema.name, key, backing);
+        if (trigs.length > 0) { events.push({ event: "delete", old: row, new: [] }); }
+        if (parents) { olds.push(row); }
+        count += 1;
+        if (returning.length > 0) {
+            let rv: Vec<Value> = [];
+            for (const i of range(0, returning.length)) {
+                const j = fromAt[i];
+                if (j >= 0) { rv.push(row[width + j]); } else { rv.push(evalRow(returning[i], row, ctx)); }
+            }
+            result.rows.push(rv);
+        }
+    }
+    self.parentsChanged(e, t, olds, [], backing);
+    if (trigs.length > 0) { self.fireAfter(e, t, trigs, "delete", events, backing); }
+    if (truncate) { count = 0; }
+    self.changes = count;
+    result.affected = count;
+    return result;
+}
+/** Whether every row of `table` passes `check` (NULL passes). */
+export function Conn.rowsPass(
+    self: mut Conn, e: mut Engine, table: string, check: string, backing: mut StatementBacking
+): bool throws DbError {
+    const r = self.inner(
+        e, `SELECT 1 FROM ${quoteIdentifier(table)} WHERE NOT COALESCE((${check}), TRUE) LIMIT 1`, [], backing
+    );
+    return r.rows.length === 0;
+}
+/** The quoted columns of SCHEMA but ROWID, comma separated, as a moved row lists them. */
+function rowColumns(schema: Schema): string {
+    let names: Vec<string> = [];
+    for (const c of schema.columns) { if (c.declared !== "ROWID") { names.push(quoteIdentifier(c.name)); } }
+    return names.join(", ");
+}
+/** After an UPDATE of a partitioned table: a row whose key left its partition's bound moves to the partition that
+ * holds it now. */
+export function Conn.moveRows(
+    self: mut Conn, e: mut Engine, table: string, params: Vec<Value>, backing: mut StatementBacking
+): bool throws DbError {
+    let name = table.toLowerCase();
+    if (partitionKey(e, self.tx, name) === "" && name.byteIndexOf(".") < 0) { return true; }
+    try { const t = tableOf(e, self.tx, table); name = t.schema.name; } catch { return true; }
+    const key = partitionKey(e, self.tx, name); if (key === "") { return true; }
+    const t = tableOf(e, self.tx, name);
+    const cols = rowColumns(t.schema);
+    let others = "FALSE"; let fallback = "";
+    const text = e.objectIn(self.tx, "children", name);
+    if (text !== undefined) {
+        for (const c of text.split("\n")) {
+            if (c === "" || e.schemaIn(self.tx, c) === undefined) { continue; }
+            const b = partitionBound(e, self.tx, c);
+            if (b === "") { continue; }
+            if (b === "default") { fallback = c; continue; }
+            const cond = partitionCondition(key, b); others += ` OR COALESCE((${cond}), FALSE)`;
+            self.relocate(
+                e,
+                name,
+                cols,
+                ` FROM ONLY ${quoteIdentifier(c)} WHERE NOT COALESCE((${cond}), FALSE)`,
+                params,
+                backing
+            );
+        }
+    }
+    if (fallback !== "") {
+        self.relocate(e, name, cols, ` FROM ONLY ${quoteIdentifier(fallback)} WHERE (${others})`, params, backing);
+    }
+    return true;
+}
+/** Moves the rows `from` (" FROM ONLY partition WHERE ...") selects to the partitioned table `name`, which routes
+ * them: they leave the partition first, so its bound check sees only the rows it keeps. */
+function Conn.relocate(
+    self: mut Conn,
+    e: mut Engine,
+    name: string,
+    cols: string,
+    from: string,
+    params: Vec<Value>,
+    backing: mut StatementBacking
+): bool throws DbError {
+    const rows = self.inner(e, `SELECT ${cols}${from}`, params, backing);
+    if (rows.rows.length === 0) { return true; }
+    self.inner(e, `DELETE${from}`, params, backing);
+    let values = ""; let given: Vec<Value> = [];
+    for (const row of rows.rows) {
+        let one = "";
+        for (const v of row) { given.push(v); if (one !== "") { one += ", "; } one += "$" + `${given.length}`; }
+        if (values !== "") { values += ", "; } values += `(${one})`;
+    }
+    self.inner(e, `INSERT INTO ${quoteIdentifier(name)} (${cols}) VALUES ${values}`, given, backing);
+    return true;
+}
+/** After rows go into `table`: a partitioned table keeps none, it moves each to the partition whose bound holds
+ * it (DEFAULT last); a partition keeps only rows its bound holds. */
+export function Conn.routeRows(
+    self: mut Conn, e: mut Engine, table: string, conflict: string, params: Vec<Value>, backing: mut StatementBacking
+): bool throws DbError {
+    let name = table.toLowerCase();
+    // Most tables are not partitions: a named lookup, no schema read.
+    if (partitionKey(e, self.tx, name) === "" && partitionBound(e, self.tx, name) === "" && name.byteIndexOf(".") < 0) {
+        return true;
+    }
+    try { const t = tableOf(e, self.tx, table); name = t.schema.name; } catch { return true; }
+    // A partition keeps only rows that its bound and the bounds of the partitions above it hold; a DEFAULT bound holds
+    // the rows that no other partition of its parent holds.
+    let held = ""; let level = name;
+    while (true) {
+        const bound = partitionBound(e, self.tx, level); if (bound === "") { break; }
+        let parent = "";
+        const text2 = e.objectIn(self.tx, "parents", level);
+        if (text2 !== undefined) { parent = text2.split("\n")[0]; }
+        if (parent === "") { break; }
+        const pkey = partitionKey(e, self.tx, parent); if (pkey === "") { break; }
+        let cond = `COALESCE((${partitionCondition(pkey, bound)}), FALSE)`;
+        if (bound === "default") {
+            let others = "";
+            const text3 = e.objectIn(self.tx, "children", parent);
+            if (text3 !== undefined) {
+                for (const c of text3.split("\n")) {
+                    const b = partitionBound(e, self.tx, c);
+                    if (
+                        c === ""
+                            || c === level
+                            || b === ""
+                            || b === "default"
+                            || e.schemaIn(self.tx, c) === undefined
+                    ) {
+                        continue;
+                    }
+                    if (others !== "") { others += " OR "; }
+                    others += `COALESCE((${partitionCondition(pkey, b)}), FALSE)`;
+                }
+            }
+            cond = "TRUE"; if (others !== "") { cond = `NOT (${others})`; }
+        }
+        if (cond !== "TRUE") { if (held !== "") { held += " AND "; } held += cond; }
+        level = parent;
+    }
+    if (held !== "") {
+        const r = self.inner(
+            e, `SELECT 1 FROM ONLY ${quoteIdentifier(name)} WHERE NOT (${held}) LIMIT 1`, params, backing
+        );
+        if (r.rows.length > 0) {
+            if ((self.gucs.get("\u0001routed") ?? "") === "on") {
+                for (const g of self.firing(e, name)) {
+                    if (g.fires("before", "insert", true)) {
+                        throw detailed(
+                            { kind: "sqlstate", state: "0A000" },
+                            "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
+                            `Before executing trigger "${g.name}", the row was to be in partition "public.${name}".`
+                        );
+                    }
+                }
+            }
+            throw dbError({ kind: "check" }, `new row for relation "${name}" violates partition constraint`);
+        }
+    }
+    const key = partitionKey(e, self.tx, name); if (key === "") { return true; }
+    const t = tableOf(e, self.tx, name);
+    const cols = rowColumns(t.schema);
+    let kids: Vec<string> = []; let fallback = "";
+    const text4 = e.objectIn(self.tx, "children", name);
+    if (text4 !== undefined) {
+        for (const c of text4.split("\n")) {
+            if (c === "" || e.schemaIn(self.tx, c) === undefined) { continue; }
+            const b = partitionBound(e, self.tx, c);
+            if (b === "default") { fallback = c; } else if (b !== "") { kids.push(c); }
+        }
+    }
+    if (fallback !== "") { kids.push(fallback); }
+    const from = ` FROM ONLY ${quoteIdentifier(name)}`;
+    for (const c of kids) {
+        const cond = partitionCondition(key, partitionBound(e, self.tx, c));
+        // The partition knows its rows were routed to it (a BEFORE trigger may not move them on).
+        const routed = self.gucs.get("\u0001routed") ?? ""; self.gucs.set("\u0001routed", "on");
+        let moved: Rows;
+        try {
+            moved = self.inner(
+                e,
+                `INSERT INTO ${quoteIdentifier(
+                    c
+                )}${conflict.split(
+                    "\u0000"
+                )[
+                    0
+                ]} (${cols}) SELECT ${cols}${from} WHERE ${cond}${(
+                    conflict.split("\u0000").at(1) ?? ""
+                )}`,
+                params,
+                backing
+            );
+        } finally { self.gucs.set("\u0001routed", routed); }
+        // A BEFORE trigger of the partition that returns NULL skips its rows: they leave the parent all the same.
+        if (moved.affected > 0 || conflict !== "" || self.triggersOf(e, c).length > 0) {
+            self.inner(e, `DELETE${from} WHERE ${cond}`, params, backing);
+        }
+    }
+    const left = self.inner(e, `SELECT 1${from} LIMIT 1`, params, backing);
+    if (left.rows.length > 0) {
+        throw dbError({ kind: "check" }, `no partition of relation "${name}" found for row`);
+    }
+    return true;
+}

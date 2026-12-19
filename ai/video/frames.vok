@@ -1,0 +1,164 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/video/frames: H.264 tracks of frame tensors (NVENC, or x264 through ffmpeg on other GPUs).
+import * as Math from "vok/math";
+import {writeU32BE} from "vok/text";
+import * as Tile from "../tile/ir.vok";
+import {kernel} from "../tile/launch.vok";
+import {Kernel} from "@vok/hw/kernel";
+import {F32, I8, Tensor, placed, scalar} from "../tensor/core.vok";
+import {lazy} from "../tensor/lazy.vok";
+import {Gpu} from "@vok/hw/gpu";
+import {Track} from "vok/mp4";
+import {Encoder, encoder, nv12Kernel, annexB} from "@vok/hw/codec";
+import {ffmpegOut, frames} from "./decode.vok";
+
+/** The program that reads and writes media where a caller names none: ffmpeg on PATH (ffprobe beside it). */
+export const FFMPEG = "ffmpeg";
+
+/** An RGB frame (w x h, 3 bytes a pixel) as [3, h, w] f32 in [0, 255] on `gpu`: its bytes go up as they are and the
+ * GPU spreads them (a byte read as I8 is v - 256 from 128 on). */
+export function rgb(gpu: Gpu, frame: bytes, w: i64, h: i64): Tensor {
+    const signed = placed([h, w, 3], gpu, gpu.uploadBytes(frame), I8).cast(F32);
+    const below = lazy(signed).neg().greater(lazy(scalar(0.0)));
+    return lazy(signed).add(below.mul(lazy(scalar(256.0)))).eval().permute([2, 0, 1]).contiguous();
+}
+/** The H.264 track of `frames` ([3, n, height, width] RGB in [0, 1], f32 on a GPU; height and width even) at `fps`
+ * frames a second: High profile, P frames only, a key frame each 250 frames, at constant quality `quality` (0 to 51,
+ * lower is better; 22 gives 39 dB and 1.5 MB on 5 s of H3's 480p video). On NVIDIA NVENC encodes (about 2 ms a frame),
+ * on AMD libva; on another GPU (Apple's), and where neither opens (rented containers that hide the encoder),
+ * `ffmpeg` (its name on PATH, or a path) does, with libx264. */
+export function h264(
+    frames: Tensor, fps: i64, quality: i64, ffmpeg: string = FFMPEG, baseline: bool = false
+): Track throws string {
+    if (frames.isHost()) { throw "h264: the frames are not on a GPU"; }
+    let w = h264Writer(frames.gpu()!, frames.shape[3], frames.shape[2], fps, quality, ffmpeg, baseline);
+    w.push(frames);
+    return w.dispose();
+}
+/** An H.264 track that takes its frames a part at a time, as `h264` encodes them: on NVENC or libva as each part
+ * comes, or, without either, as NV12 bytes that libx264 encodes at `close`. */
+export type H264 = {
+    gpu: Gpu; ffmpeg: string; width: i64; height: i64; fps: i64; quality: i64; kernel: u64;
+    encoders: Vec<Encoder>; raw: bytes; n: i64; baseline?: bool;
+};
+/** A writer of width x height frames (even) at `fps` and `quality`, on `gpu`. */
+export function h264Writer(
+    gpu: Gpu,
+    width: i64,
+    height: i64,
+    fps: i64,
+    quality: i64,
+    ffmpeg: string = FFMPEG,
+    baseline: bool = false
+): H264 throws string {
+    if (height % 2 !== 0 || width % 2 !== 0) { throw `h264: ${width} x ${height} is not even`; }
+    let w: H264 = {
+        gpu: gpu, ffmpeg: ffmpeg, width: width, height: height, fps: fps, quality: quality,
+        kernel: gpu.compile("video nv12", (): Kernel => nv12Kernel(false)),
+        encoders: [],
+        raw: b"",
+        n: 0,
+        baseline: baseline
+    };
+    if (gpu.kind === "cuda" || gpu.kind === "hip") {
+        // An encoder that does not open fails before any frame, so libx264 can take all of them.
+        try { w.encoders.push(encoder(gpu, "h264", width, height, fps, quality, baseline)); } catch {}
+    }
+    return w;
+}
+/** The frames ([3, n, height, width] RGB in [0, 1], f32 on the writer's GPU), after those pushed before. */
+export function H264.push(self: mut H264, frames: Tensor): void throws string {
+    const n = frames.shape[1];
+    if (frames.isHost() || frames.shape[2] !== self.height || frames.shape[3] !== self.width) {
+        throw `h264: frames that are not ${self.width} x ${self.height} on a GPU`;
+    }
+    if (self.encoders.length > 0) {
+        try {
+            for (const f of range(0, n)) { self.encoders[0].encode(self.kernel, frames.address(), f, n); }
+        } catch (e) {
+            self.encoders[0].dispose();
+            self.encoders = [];
+            throw e;
+        }
+        self.n += n;
+        return;
+    }
+    const size = self.width * self.height * 3 / 2; const nv12 = self.gpu.bytes(size)!;
+    for (const f of range(0, n)) {
+        self.gpu.launch(self.kernel, (self.height / 2 * (self.width / 2) + 255) / 256, 256,
+            [nv12.address(), frames.address(), u64(f), u64(n), u64(self.height), u64(self.width), u64(self.width)])!;
+        self.raw += self.gpu.downloadBytes(nv12, size);
+    }
+    self.n += n;
+}
+/** Frees the writer's encoder with no track: for a job that failed or was cancelled between its frames. A writer
+ * left open held its encoder session, of which a card gives few. */
+export function H264.abandon(self: mut H264): void {
+    if (self.encoders.length > 0) { self.encoders[0].dispose(); self.encoders = []; }
+    self.raw = b"";
+}
+/** The track of the frames pushed. */
+export function H264.dispose(self: mut H264): Track throws string {
+    if (self.encoders.length > 0) { const t = self.encoders[0].dispose(); self.encoders = []; return t; }
+    return x264(
+        self.ffmpeg, self.raw, self.n, self.width, self.height, self.fps, self.quality, self.baseline ?? false
+    );
+}
+/** The track from ffmpeg's libx264 with NVENC's settings, at crf `quality` - 4 (x264's crf 18 gives what NVENC's 22
+ * gives), of n NV12 frames (`raw`). */
+function x264(
+    ffmpeg: string, raw: bytes, n: i64, width: i64, height: i64, fps: i64, quality: i64, baseline: bool
+): Track throws string {
+    const args = ["-v", "error", "-f", "rawvideo", "-pix_fmt", "nv12", "-s", `${width}x${height}`, "-r", `${fps}`,
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        baseline ? "baseline" : "high",
+        "-pix_fmt",
+        "yuv420p",
+        "-bf",
+        "0",
+        "-g",
+        "250",
+        "-crf", `${Math.maxI64(quality - 4, 0)}`, "-f", "h264", "-"];
+    const stream = ffmpegOut(ffmpeg, args, raw).mapErr(e => `h264: ${e}`);
+    let sps: bytes = b""; let pps: bytes = b"";
+    let track: Track = { codec: "h264", width: width, height: height, fps: fps, headers: [], frames: [], keys: [] };
+    // A picture starts at an SEI or at a slice whose first macroblock is 0 (first_mb_in_slice, ue(v), is the bit 1).
+    let sample: bytes = b""; let sliced = false; let key = false;
+    for (const u of annexB(stream)) {
+        const t = u[0] & 31u;
+        if (t === 7u) { sps = u; continue; }
+        if (t === 8u) { pps = u; continue; }
+        if (t === 9u) { continue; }
+        const slice = t === 1u || t === 5u;
+        if (sliced && (t === 6u || (slice && (u[1] & 128u) !== 0u))) {
+            track.frames.push(sample); track.keys.push(key);
+            sample = b""; sliced = false; key = false;
+        }
+        if (slice) { sliced = true; key = key || t === 5u; }
+        writeU32BE(sample, u64(u.length)); sample += u;
+    }
+    if (sliced) { track.frames.push(sample); track.keys.push(key); }
+    if (sps.length < 4 || pps.length === 0) { throw "h264: x264 gave no parameter sets"; }
+    track.headers = [sps, pps];
+    if (track.frames.length !== n) { throw `h264: x264 gave ${track.frames.length} of ${n} frames`; }
+    return track;
+}
+/** Frame `f` of planar RGB [3, n, h, w] F32 in [0, 1] at `rgb` on `gpu` to the RGBA image at `out` (4 bytes a pixel,
+ * rows of 4 w bytes, alpha 255): each value times 255 to the nearest byte. */
+export function rgbaInto(gpu: Gpu, out: u64, rgb: u64, f: i64, n: i64, h: i64, w: i64): void {
+    RGBA.runAt(gpu, [Tile.cdiv(h * w, 256)], [{ address: out, shape: [h * w, 4], dtype: Tile.U8 },
+        { address: rgb + u64(4 * f * h * w), shape: [1, 3 * n * h * w], dtype: Tile.F32 }], [f64(n * h * w)]);
+}
+const RGBA = kernel((p, a): void => {
+    const b = p.id(0); const c = p.iota([256, 4], 1, Tile.I64);
+    const e = p.iota([256, 4], 0, Tile.I64).add(b.mul(p.int(256)).value(Tile.I64));
+    const v = p.read(1, [1, 256]).gather(c.minimum(p.integer(2)).mul(p.integer(i64(a[0]))).add(e));
+    const byte = v.mul(p.k(255.0)).rint().maximum(p.k(0.0)).minimum(p.k(255.0));
+    p.write(0, [256, 4]).put(c.lt(p.integer(3)).select(byte, p.k(255.0)).to(Tile.I32), [b, p.int(0)]);
+});

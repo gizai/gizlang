@@ -1,0 +1,872 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: index and column scans of a transaction.
+import {IoError} from "vok/system";
+import {sort} from "vok/collections";
+import * as Memory from "vok/memory";
+import {} from "./codec.vok";
+import {
+    Value,
+    Schema,
+    IndexDef,
+    decodeCredit,
+    valueWireSize,
+    orderValues,
+    keyValue,
+    keyValueBounded
+} from "@vok/model/value";
+import {reader} from "@vok/storage/codec";
+import {PageCache, ResourceContext, ResourceLease} from "@vok/storage/disk";
+import {
+    Table,
+    Span,
+    StoredRow,
+    StoredScan,
+    StoredBlock,
+    span,
+    storedSecondaryEntry,
+    StoredIndexRun,
+    ResidentRow
+} from "./table.vok";
+import {prefixEnd, OrderedEntry} from "@vok/storage/ordered";
+import {Builder, builder} from "@vok/model/core/column";
+import {DbError, dbError} from "@vok/model/error";
+import {
+    ioFault,
+    Op,
+    Tx,
+    slotOf,
+    ownAt,
+    Engine,
+    readOpIn,
+    StorageContext,
+    requireReadContext,
+    StoredTxIndexScan,
+    ownRowBytes,
+    StoredTxScan,
+    StoredTxRow,
+    StoredTxPoll,
+    StoredTxBlockPoll
+} from "./engine.vok";
+
+export function Engine.nextContext(
+    self: Engine, name: string, scan: mut StoredScan, cache: mut PageCache, context: ResourceContext, maxBytes: i64
+): Option<StoredRow> throws DbError {
+    requireReadContext(cache, context);
+    const found = self.names.get(name);
+    if (found === undefined) { throw dbError({ kind: "missing" }, `no such table: ${name}`); }
+    return (self.tables[found].nextStoredContext(scan, cache, context, maxBytes)).mapErr(ioFault);
+}
+function Engine.ownKeyProjected(
+    self: Engine, tx: Tx, name: string, ordinal: i64, schema: Schema, maxBytes: i64
+): Value throws DbError {
+    let r = tx.ops.reader(ordinal);
+    let credit = decodeCredit(maxBytes / 64, maxBytes);
+    const op = readOpIn(r, credit, true, schema.keys);
+    if (r.bad || !r.done()) {
+        throw dbError({ kind: "limit" }, "own key decoding exceeds projection credit or is malformed");
+    }
+    switch (op.kind) {
+        case "put": {
+            const target = op.table; const row = op.row;
+            if (target === name && row.length === schema.keys.length) { return keyValue(row); } break;
+        }
+        case "delete": { const target = op.table; const key = op.key; if (target === name) { return key; } break; }
+        case "schema": { break; }
+        case "drop": { break; }
+        case "object": { break; }
+    }
+    throw dbError({ kind: "corrupt" }, "own ordered pointer does not refer to its table mutation");
+}
+function Engine.ownIndexProjection(
+    self: Engine,
+    tx: Tx,
+    name: string,
+    schema: Schema,
+    source: Vec<i64>,
+    keys: Vec<i64>,
+    def: IndexDef,
+    maxKeyBytes: i64,
+    scratchBytes: i64,
+    stateBytes: i64
+): Vec<OrderedEntry> throws DbError {
+    let out: Vec<OrderedEntry>= []; let used: i64 = 0;
+    for (const ordinal of range(0, tx.ops.length)) {
+        let r = tx.ops.reader(ordinal);
+        let credit = decodeCredit(scratchBytes / 64, scratchBytes);
+        const tag = r.byte();
+        if (tag !== 1u) { continue; }
+        const target = r.valueTextWithin(credit, true);
+        if (r.bad) { throw dbError({ kind: "limit" }, "index own-write header exceeds state admission"); }
+        if (target !== name) { continue; }
+        r.at = 0;
+        const op = readOpIn(r, credit, true, source);
+        if (r.bad || !r.done()) {
+            throw dbError({ kind: "limit" }, "index own-write projection exceeds state admission or is malformed");
+        }
+        switch (op.kind) {
+            case "put": {
+                const row = op.row;
+                let primary: Vec<Value>= [];
+                for (const key of keys) { primary.push(row[key]); }
+                if (ownAt(tx, name, keyValue(primary)) !== ordinal) { continue; }
+                // Preflight ordering expansion before the canonical encoder allocates bytes.
+                let bound: i64 = 8;
+                for (const column of def.columns) {
+                    const size = valueWireSize(row[column], maxKeyBytes);
+                    if (size === undefined || size > (maxKeyBytes - bound - 64) / 9) {
+                        throw dbError({ kind: "limit" }, "own secondary key exceeds declared key credit");
+                    }
+                    bound += 64 + size * 9;
+                }
+                if (bound > (stateBytes - used - 128) / 8) {
+                    throw dbError({ kind: "limit" }, "latest own index projection exceeds state credit");
+                }
+                const encoded = storedSecondaryEntry(def, row, -1 - ordinal);
+                if (encoded.length > maxKeyBytes) {
+                    throw dbError({ kind: "limit" }, "own secondary key exceeds declared key credit");
+                }
+                used += 128 + encoded.length * 8;
+                out.push({key: encoded, value: ordinal}); break;
+            } case "delete": { break; } case "schema": { break; } case "drop": { break; } case "object": { break; }
+        }
+    }
+    out.sort((a, b) => { return a.key < b.key; }); return out;
+}
+function Engine.indexCursorIn(
+    self: Engine,
+    tx: Tx,
+    name: string,
+    index: string,
+    context: ResourceContext,
+    columns: Vec<i64>,
+    spans: Vec<Span>,
+    descending: bool,
+    maxKeyBytes: i64,
+    maxStateBytes: i64
+): StoredTxIndexScan throws DbError {
+    const schema = self.storedSchema(tx, name);
+    const table = self.contextTable(tx, name);
+    const found = table.indexDefinition(index);
+    if (found === undefined) {
+        throw dbError({ kind: "unsupported" }, `contextful index acquisition requires a declared btree: ${index}`);
+    }
+    const def = found;
+    if (tx.ops.revision <= 0 || maxKeyBytes < 128 || maxKeyBytes > 1048576 || maxStateBytes < 8192) {
+        throw dbError({ kind: "limit" }, "index cursor requires bounded state, key and operation revision");
+    }
+    // The cursor holds its metadata, at most maxStateBytes/4 (buildIndexCursor). Its polls charge their own windows;
+    // a lease of the whole state counted them twice and refused index reads at a server's statement budget.
+    const lease = context.reserve(maxStateBytes / 4, 0).mapErr(ioFault);
+    try {
+        const cursor = self.buildIndexCursor(
+            tx, name, index, table, schema, def, columns, spans, descending, maxKeyBytes, maxStateBytes, lease
+        ); return cursor;
+    } catch (error) { context.giveBack(lease); throw error; }
+}
+function Engine.buildIndexCursor(
+    self: Engine,
+    tx: Tx,
+    name: string,
+    index: string,
+    table: Table,
+    schema: Schema,
+    def: IndexDef,
+    columns: Vec<i64>,
+    spans: Vec<Span>,
+    descending: bool,
+    maxKeyBytes: i64,
+    maxStateBytes: i64,
+    lease: ResourceLease
+): StoredTxIndexScan throws DbError {
+    if (
+        schema.columns.length > maxStateBytes / 1024
+            || columns.length > maxStateBytes / 1024
+            || spans.length > maxStateBytes / 1024
+            || maxKeyBytes > (maxStateBytes / 4 - 2048) / 8
+    ) {
+        throw dbError({ kind: "limit" }, "index cursor metadata exceeds state credit");
+    }
+    let metadata = 2048 + maxKeyBytes * 8 + name.byteLength * 4 + index.byteLength * 4 + schema.columns.length * 256 + columns.length * 64;
+    for (const s of spans) {
+        if (s.from.length > maxKeyBytes || (s.to !== undefined && s.to!.length > maxKeyBytes + 1)) {
+            throw dbError({ kind: "limit" }, "index range exceeds key credit");
+        }
+        let size = s.from.length;
+        if (s.to !== undefined) { size += s.to!.length; }
+        if (size > (maxStateBytes / 4 - metadata - 128) / 4) {
+            throw dbError({ kind: "limit" }, "index range metadata exceeds state credit");
+        }
+        metadata += 128 + size * 4;
+    }
+    if (metadata > maxStateBytes / 4) {
+        throw dbError({ kind: "limit" }, "index cursor metadata exceeds state credit");
+    }
+    let source = columns;
+    for (const column of source) {
+        if (column < 0 || column >= schema.columns.length) {
+            throw dbError({ kind: "schema" }, "index selected column is outside its schema");
+        }
+    }
+    let keys: Vec<i64>= [];
+    let indexed: Vec<i64>= [];
+    for (const column of schema.keys) {
+        let at: i64 = -1;
+        for (const position of range(0, source.length)) { if (source[position] === column) { at = position; break; } }
+        if (at < 0) { at = source.length; source.push(column); }
+        keys.push(at);
+    }
+    for (const column of def.columns) {
+        if (column < 0 || column >= schema.columns.length) {
+            throw dbError({ kind: "corrupt" }, "index definition is outside its schema");
+        }
+        let at: i64 = -1;
+        for (const position of range(0, source.length)) { if (source[position] === column) { at = position; break; } }
+        if (at < 0) { at = source.length; source.push(column); }
+        indexed.push(at);
+    }
+    const projected: IndexDef = {
+        name: def.name, columns: indexed, unique: def.unique, method: def.method, options: def.options
+    };
+    const own = self.ownIndexProjection(
+        tx, name, schema, source, keys, projected, maxKeyBytes, maxStateBytes / 2, maxStateBytes / 4
+    );
+    return {
+        table: table,
+        name: name,
+        index: index,
+        def: def,
+        owner: tx.id,
+        snapshot: tx.snapshot,
+        revision: tx.ops.revision,
+        catalog: self.catalog,
+        schema: schema,
+        columns: columns,
+        sourceColumns: source,
+        keyColumns: keys,
+        spans: spans,
+        descending: descending,
+        at: 0,
+        bookmark: undefined,
+        own: own,
+        ownAt: 0,
+        started: false,
+        maxKeyBytes: maxKeyBytes,
+        lease: lease,
+        closed: false
+    };
+}
+export function Engine.scanTxIndexContext(
+    self: Engine,
+    tx: mut Tx,
+    name: string,
+    index: string,
+    context: ResourceContext,
+    columns: Vec<i64>,
+    spans: Vec<Span>,
+    descending: bool,
+    maxKeyBytes: i64,
+    maxStateBytes: i64
+): StoredTxIndexScan throws DbError {
+    const cursor = self.indexCursorIn(
+        tx, name, index, context, columns, spans, descending, maxKeyBytes, maxStateBytes
+    );
+    tx.reads.push({ kind: "scan", table: name });
+    return cursor;
+}
+/** The rows whose index INDEX holds one of KEYS (each a leading prefix of its columns), one cursor for all: a probe join
+ * reads a batch's keys at once, where a cursor a key took 20 us. Equality reads track the actual prefix dependency of each
+ * key, including an empty result. */
+export function Engine.lookupTxContext(
+    self: Engine,
+    tx: mut Tx,
+    name: string,
+    index: string,
+    keys: Vec<Vec<Value>>,
+    context: ResourceContext,
+    columns: Vec<i64>,
+    maxKeyBytes: i64,
+    maxStateBytes: i64
+): StoredTxIndexScan throws DbError {
+    const table = self.contextTable(tx, name);
+    const def = table.indexDefinition(index);
+    if (def === undefined || keys.length === 0) {
+        throw dbError({ kind: "schema" }, "index equality requires a nonempty declared prefix");
+    }
+    if (maxKeyBytes < 128 || maxKeyBytes > 1048576) {
+        throw dbError({ kind: "limit" }, "index equality requires bounded key credit");
+    }
+    let spans: Vec<Span> = [];
+    for (const values of keys) {
+        if (values.length === 0 || values.length > def.columns.length) {
+            throw dbError({ kind: "schema" }, "index equality requires a nonempty declared prefix");
+        }
+        let bound: i64 = 0;
+        for (const value of values) {
+            const size = valueWireSize(value, maxKeyBytes);
+            if (size === undefined || size > (maxKeyBytes - bound - 64) / 9) {
+                throw dbError({ kind: "limit" }, "index equality exceeds key credit");
+            }
+            bound += 64 + size * 9;
+        }
+        const from = orderValues(values);
+        spans.push(span(from, prefixEnd(from)));
+    }
+    const lease = context.reserve(1024 + maxKeyBytes * 8, 0).mapErr(ioFault);
+    let cursor: StoredTxIndexScan | undefined = undefined; let releaseError: IoError | undefined = undefined;
+    try {
+        cursor = self.indexCursorIn(tx, name, index, context, columns, spans, false, maxKeyBytes, maxStateBytes);
+    } finally {
+        try { context.release(lease); } catch (e) { releaseError = e; }
+    }
+    if (releaseError !== undefined) { throw ioFault(releaseError); }
+    for (const values of keys) { tx.reads.push({ kind: "entry", table: name, index, values }); }
+    return cursor!;
+}
+export function StoredTxIndexScan.closeContext(
+    self: mut StoredTxIndexScan, context: ResourceContext
+): bool throws DbError {
+    if (self.closed || !context.valid(self.lease)) {
+        throw dbError({ kind: "conflict" }, "index cursor close requires its original issuer");
+    }
+    self.own = [];
+    self.sourceColumns = [];
+    self.keyColumns = [];
+    self.columns = [];
+    self.spans = [];
+    self.bookmark = undefined;
+    self.schema = { name: "", columns: [], keys: [], indexes: [] };
+    self.table = new Table(self.schema);
+    self.name = "";
+    self.index = "";
+    self.closed = true;
+    const lease = self.lease;
+    return context.release(lease).mapErr(ioFault);
+}
+function Engine.indexOwnRow(
+    self: Engine,
+    tx: Tx,
+    scan: StoredTxIndexScan,
+    ordinal: i64,
+    maxBytes: i64
+): StoredTxRow throws DbError {
+    let r = tx.ops.reader(ordinal);
+    let credit = decodeCredit(maxBytes / 64, maxBytes);
+    const op = readOpIn(r, credit, true, scan.columns);
+    if (r.bad || !r.done()) {
+        throw dbError({ kind: "limit" }, "indexed own row exceeds selected-row credit or is malformed");
+    }
+    switch (op.kind) {
+        case "put": {
+            const table = op.table; const row = op.row;
+            if (table === scan.name) {
+                return {id: -1 - ordinal, values: row, bytes: ownRowBytes(row, maxBytes)};
+            } break;
+        }
+        case "delete": { break; }
+        case "schema": { break; }
+        case "drop": { break; }
+        case "object": { break; }
+    }
+    throw dbError({ kind: "corrupt" }, "own index points outside its table mutation");
+}
+/** The physical entries an index poll reads with one seek (Table.indexRunContext). */
+const INDEX_RUN: i64 = 256;
+/** The next rows of SCAN in index order, the transaction's own rows merged in: at most MAXROWS, after at most MAXWORKROWS
+ * entries, until the rows hold MAXBYTES; each row takes at most MAXBYTES. A row that does not fit once others were read
+ * waits for the next poll. One poll checks the cursor once and reads the index a run at a time: a poll a row checked the
+ * cursor, leased its entry and sought it again, 15% of a comments page's CPU (2026-10-31). */
+export function Engine.nextTxIndexContext(
+    self: Engine,
+    tx: Tx,
+    scan: mut StoredTxIndexScan,
+    context: ResourceContext,
+    maxWorkRows: i64,
+    maxBytes: i64,
+    maxRows: i64
+): StoredTxPoll throws DbError {
+    const schema = self.storedSchema(tx, scan.name);
+    if (
+        scan.closed
+            || scan.owner !== tx.id
+            || scan.snapshot !== tx.snapshot
+            || scan.revision !== tx.ops.revision
+            || tx.ops.revision <= 0
+            || scan.catalog !== self.catalog
+            || schema !== scan.schema
+    ) {
+        throw
+        dbError({ kind: "conflict" }, "index cursor no longer matches its original snapshot, schema and writes")
+        ;
+    }
+    if (maxWorkRows <= 0 || maxBytes < 4096 || maxRows <= 0) {
+        throw dbError({ kind: "limit" }, "index poll requires positive work, rows and selected-row credit");
+    }
+    if (!context.valid(scan.lease)) {
+        throw dbError({ kind: "conflict" }, "index cursor requires its original issuer");
+    }
+    let next = scan;
+    let work: i64 = 0;
+    let rows: Vec<StoredTxRow> = [];
+    let held: i64 = 0;
+    let fault: Option<DbError> = undefined;
+    // The physical entries of the current span from the bookmark on; RUNAT is the first one not yet taken.
+    let run: Option<StoredIndexRun> = undefined;
+    let runAt: i64 = 0;
+    while (work < maxWorkRows && rows.length < maxRows && held < maxBytes && next.at < next.spans.length) {
+        const bounds = next.spans[next.at];
+        if (!next.started) {
+            next.ownAt = 0;
+            if (next.descending) { next.ownAt = next.own.length - 1; }
+            next.started = true;
+        }
+        let from = bounds.from;
+        let to = bounds.to;
+        if (next.bookmark !== undefined) {
+            if (next.descending) { to = next.bookmark; } else { from = next.bookmark!; }
+        }
+        while (next.ownAt >= 0 && next.ownAt < next.own.length) {
+            const encoded = next.own[next.ownAt].key;
+            if (next.descending) {
+                if (to === undefined || encoded < to) { break; }
+                next.ownAt -= 1;
+            } else {
+                if (!(encoded < from)) { break; }
+                next.ownAt += 1;
+            }
+        }
+        let own: OrderedEntry | undefined = undefined;
+        if (next.ownAt >= 0 && next.ownAt < next.own.length) {
+            const entry = next.own[next.ownAt];
+            if (!(entry.key < from) && (to === undefined || entry.key < to)) { own = entry; }
+        }
+        if (run === undefined || runAt >= run.keys.length) {
+            if (run !== undefined) {
+                let used = run;
+                run = undefined;
+                try { used.closeContext(context); } catch (error) { fault = ioFault(error); break; }
+            }
+            let ahead = maxWorkRows - work;
+            if (ahead > INDEX_RUN) { ahead = INDEX_RUN; }
+            try {
+                run = next.table.indexRunContext(
+                    next.index, from, to, next.descending, context, next.maxKeyBytes, ahead
+                );
+                runAt = 0;
+            } catch (error) { fault = ioFault(error); break; }
+        }
+        const entries = run!;
+        const physical = runAt < entries.keys.length;
+        let useOwn = false;
+        if (own !== undefined) {
+            useOwn = !physical;
+            if (physical) {
+                if (next.descending) {
+                    useOwn = entries.keys[runAt] < own.key;
+                } else {
+                    useOwn = own.key < entries.keys[runAt];
+                }
+            }
+        }
+        if (!physical && own === undefined) {
+            next.at += 1;
+            next.started = false;
+            next.bookmark = undefined;
+            work += 1;
+            // The next span starts from its own bounds.
+            let used = entries;
+            run = undefined;
+            try { used.closeContext(context); } catch (error) { fault = ioFault(error); break; }
+            continue;
+        }
+        let encoded = b"";
+        let row: StoredTxRow | undefined = undefined;
+        if (useOwn) {
+            encoded = own!.key;
+            try { row = self.indexOwnRow(tx, next, own!.value, maxBytes); } catch (error) {
+                if (rows.length === 0 || error.code.kind !== "limit") { fault = error; }
+                break;
+            }
+            if (next.descending) { next.ownAt -= 1; } else { next.ownAt += 1; }
+        }
+        else {
+            encoded = entries.keys[runAt];
+            // A transaction that wrote nothing reads only the selected columns: the keys and indexed columns of the source
+            // serve its own rows.
+            const reading = tx.ops.length === 0 ? next.columns : next.sourceColumns;
+            let selected: ResidentRow | undefined = undefined;
+            try { selected = next.table.rowColumns(entries.locations[runAt], reading, maxBytes); } catch (error) {
+                const failed = ioFault(error);
+                if (rows.length === 0 || failed.code.kind !== "limit") { fault = failed; }
+                break;
+            }
+            runAt += 1;
+            const acquired = selected!;
+            if (acquired.begin <= tx.snapshot && tx.snapshot < acquired.end) {
+                // A transaction that wrote nothing has no version of its own to put first: its key is not made.
+                let mine = false;
+                if (tx.ops.length > 0) {
+                    let keys: Vec<Value>= [];
+                    for (const at of next.keyColumns) { keys.push(acquired.values[at]); }
+                    mine = ownAt(tx, next.name, keyValue(keys)) >= 0;
+                }
+                // The entry is not checked against the row: a row of a table with secondary indexes never
+                // changes at its location (Table.overwrite), so the entry is the row's. Encoding it again was
+                // 6% of a thread read.
+                if (!mine) {
+                    let output = acquired.values;
+                    if (output.length > next.columns.length) { output = output.slice(0, next.columns.length); }
+                    row = {id: acquired.location, values: output, bytes: acquired.bytes};
+                }
+            }
+        }
+        if (next.descending) {
+            next.bookmark = encoded;
+        } else {
+            const after = prefixEnd(encoded);
+            if (after === undefined) {
+                fault = dbError({ kind: "corrupt" }, "secondary entry has no strict successor");
+                break;
+            }
+            next.bookmark = after;
+        }
+        work += 1;
+        if (row !== undefined) {
+            held += row.bytes;
+            rows.push(row);
+        }
+    }
+    if (run !== undefined) {
+        let used = run;
+        try { used.closeContext(context); } catch (error) { if (fault === undefined) { fault = ioFault(error); } }
+    }
+    // A poll that fails, its grant included, leaves the cursor where it was: a caller that retries with fewer bytes reads
+    // the same rows again.
+    if (fault !== undefined) { throw fault; }
+    let lease: Option<ResourceLease> = undefined;
+    if (rows.length > 0) {
+        const need = held; lease = context.reserve(need, 0).mapErr(ioFault);
+    }
+    scan = next;
+    return {rows: rows, lease: lease, scanned: work, done: next.at >= next.spans.length};
+}
+/** Gives back the poll's grant; its rows are dropped. */
+export function StoredTxPoll.closeContext(self: mut StoredTxPoll, context: ResourceContext): bool throws DbError {
+    self.rows = [];
+    if (self.lease === undefined) { return true; }
+    const lease = self.lease!;
+    self.lease = undefined;
+    return context.release(lease).mapErr(ioFault);
+}
+export function Engine.scanTxColumnsContext(
+    self: Engine, tx: mut Tx, name: string, cache: mut PageCache, context: ResourceContext, columns: Vec<i64>
+): StoredTxScan throws DbError {
+    requireReadContext(cache, context);
+    const schema = self.storedSchema(tx, name);
+    if (tx.ops.revision <= 0) {
+        throw dbError({ kind: "limit" }, "transaction operation revision exhausted");
+    }
+    for (const column of columns) {
+        if (column < 0 || column >= schema.columns.length) {
+            throw dbError({ kind: "schema" }, "transaction scope selected column is outside its schema");
+        }
+    }
+    const table = self.contextTable(tx, name);
+    const lease = context.reserve(1024 + name.byteLength + 32 * (columns.length + schema.keys.length), 0).mapErr(ioFault);
+    let source = columns;
+    let keys: Vec<i64>= [];
+    for (const key of schema.keys) {
+        let found: i64 = -1;
+        for (const at of range(0, source.length)) { if (source[at] === key) { found = at; break; } }
+        if (found < 0) { found = source.length; source.push(key); }
+        keys.push(found);
+    }
+    let physical: StoredScan | undefined = undefined;
+    try {
+        const scan = table.scanStoredContext(context, tx.snapshot);
+        physical = scan;
+    } catch (error) {
+        context.giveBack(lease);
+        throw ioFault(error);
+    }
+    tx.reads.push({ kind: "scan", table: name });
+    return
+    {
+        physical: physical!,
+        lease: lease,
+        name: name,
+        owner: tx.id,
+        revision: tx.ops.revision,
+        catalog: self.catalog,
+        schema: schema,
+        columns: columns,
+        sourceColumns: source,
+        keyColumns: keys,
+        own: 0,
+        coldDone: false
+    }
+    ;
+}
+export function StoredTxScan.closeContext(self: mut StoredTxScan, context: ResourceContext): bool throws DbError {
+    if (self.physical.closed || !context.valid(self.lease) || !context.valid(self.physical.lease)) {
+        throw
+        dbError({ kind: "conflict" }, "transaction scope cursor close requires its original live issuer")
+        ;
+    }
+    self.physical.closeContext(context).mapErr(ioFault);
+    self.columns = [];
+    self.sourceColumns = [];
+    self.keyColumns = [];
+    self.schema = { name: "", columns: [], keys: [], indexes: [] };
+    self.name = "";
+    const lease = self.lease;
+    return context.release(lease).mapErr(ioFault);
+}
+/** Native row and vector polls share one registered-cut and own-write overlay algorithm. */
+export function Engine.nextTxBlockContext(
+    self: Engine,
+    tx: Tx,
+    scan: mut StoredTxScan,
+    cache: mut PageCache,
+    context: ResourceContext,
+    maxRows: i64,
+    maxWorkRows: i64,
+    maxBytes: i64
+): StoredTxBlockPoll throws DbError {
+    requireReadContext(cache, context);
+    if (scan.physical.closed) {
+        throw dbError({ kind: "conflict" }, "transaction block cursor is closed");
+    }
+    const schema = self.storedSchema(tx, scan.name);
+    if (
+        scan.owner !== tx.id
+            || scan.physical.snapshot !== tx.snapshot
+            || scan.revision !== tx.ops.revision
+            || tx.ops.revision <= 0
+            || scan.catalog !== self.catalog
+            || schema !== scan.schema
+    ) {
+        throw
+        dbError(
+            { kind: "conflict" },
+            "transaction block cursor no longer matches its original snapshot, schema and writes"
+        )
+        ;
+    }
+    if (maxRows <= 0 || maxWorkRows <= 0 || maxBytes < 4096 || maxRows > (maxBytes - 256) / 16) {
+        throw
+        dbError({ kind: "limit" }, "transaction block poll requires bounded row, work and byte credit")
+        ;
+    }
+    if (!context.valid(scan.lease) || !context.valid(scan.physical.lease)) {
+        throw dbError({ kind: "conflict" }, "transaction block cursor requires its original live issuer");
+    }
+    const keyBytes = maxBytes / 4;
+    const scratch = 256 + maxRows * 8 + schema.keys.length * 64 + keyBytes;
+    if (scratch > maxBytes - 512) {
+        throw dbError({ kind: "limit" }, "transaction block key mask exceeds byte credit");
+    }
+    const grant = context.reserve(scratch, 0).mapErr(ioFault);
+    let next = scan;
+    let polled: StoredTxBlockPoll | undefined = undefined; let releaseError: IoError | undefined = undefined;
+    try {
+        polled = self.nextTxBlockIn(tx, next, cache, context, maxRows, maxWorkRows, maxBytes - scratch, keyBytes);
+    } finally {
+        try { context.release(grant); } catch (e) { releaseError = e; }
+    }
+    if (releaseError !== undefined) {
+        if (polled!.block !== undefined) {
+            let block = polled!.block!;
+            try { block.closeContext(context); } catch {}
+        }
+        throw ioFault(releaseError);
+    }
+    scan = next;
+    return polled!;
+}
+/** Moves SCAN past at most ROWS stored rows of a table that TX did not write (Table.skipStored); the rows it passed. */
+export function Engine.skipTxBlocks(self: Engine, tx: Tx, scan: mut StoredTxScan, rows: i64): i64 throws DbError {
+    if (scan.coldDone || slotOf(tx, scan.name) >= 0) { return 0; }
+    return (self.contextTable(tx, scan.name)).skipStored(scan.physical, rows);
+}
+function Engine.nextTxBlockIn(
+    self: Engine,
+    tx: Tx,
+    next: mut StoredTxScan,
+    cache: mut PageCache,
+    context: ResourceContext,
+    maxRows: i64,
+    maxWorkRows: i64,
+    maxBytes: i64,
+    keyBytes: i64
+): StoredTxBlockPoll throws DbError {
+    let spent: i64 = 0;
+    if (!next.coldDone) {
+        let physicalBytes = maxBytes;
+        if (maxRows > 1 && slotOf(tx, next.name) >= 0) { physicalBytes = maxBytes / 2; }
+        const table = self.contextTable(tx, next.name);
+        const found = table.nextStoredBlockContext(
+                next.physical, cache, context, next.sourceColumns, maxRows, maxWorkRows, physicalBytes
+            ).mapErr(ioFault);
+        if (found !== undefined) {
+            let block = found;
+            // Only a transaction that wrote this table hides rows by key: with no own writes every row stays, and no key is
+            // built per row (a quarter of a stored Q6 scan).
+            const owns = slotOf(tx, next.name) >= 0; let kept: Vec<u32>= [];
+            for (const row of range(0, block.n)) {
+                if (!owns) { kept.push(u64(row)); continue; }
+                let value: Value | undefined = undefined;
+                try { value = block.keyWithin(row, next.keyColumns, keyBytes); } catch (error) {
+                    try { block.closeContext(context); } catch {}
+                    throw ioFault(error);
+                }
+                if (ownAt(tx, next.name, value!) < 0) { kept.push(u64(row)); }
+            }
+            if (kept.length === block.n) {
+                if (block.columns.length > next.columns.length) {
+                    block.columns = block.columns.slice(0, next.columns.length);
+                    block.types = block.types.slice(0, next.columns.length);
+                }
+            }
+            else {
+                try {
+                    block.projectContext(kept, next.columns.length, context, maxBytes - physicalBytes);
+                } catch (error) {
+                    try { block.closeContext(context); } catch {}
+                    throw ioFault(error);
+                }
+            }
+            return {block: block, scanned: block.scanned, done: false};
+        }
+        next.coldDone = true; spent = 1;
+    }
+    if (next.own >= tx.ops.length) { return {block: undefined, scanned: spent, done: true}; }
+    if (spent >= maxWorkRows) { return {block: undefined, scanned: spent, done: false}; }
+    const lease = context.reserve(maxBytes, 0).mapErr(ioFault);
+    let block: StoredBlock = {columns: [], types: [], ids: [], n: 0, scanned: spent, leases: [lease], closed: false};
+    try {
+        const done = self.ownTxBlock(tx, next, maxRows, maxWorkRows, maxBytes, keyBytes, block);
+        return {block: block, scanned: block.scanned, done: done};
+    } catch (error) {
+        try { block.closeContext(context); } catch {}
+        throw error;
+    }
+}
+function Engine.ownTxBlock(
+    self: Engine,
+    tx: Tx,
+    next: mut StoredTxScan,
+    maxRows: i64,
+    maxWorkRows: i64,
+    maxBytes: i64,
+    keyBytes: i64,
+    block: mut StoredBlock
+): bool throws DbError {
+    let used = 256 + next.columns.length * 256;
+    if (used > maxBytes) {
+        throw dbError({ kind: "limit" }, "own transaction block shape exceeds byte credit");
+    }
+    let made: Vec<Builder>= [];
+    for (const column of next.columns) {
+        made.push(builder(next.schema.columns[column].ty));
+        block.types.push(next.schema.columns[column].ty);
+    }
+    while (next.own < tx.ops.length && block.scanned < maxWorkRows && block.n < maxRows) {
+        const ordinal = next.own;
+        let r = tx.ops.reader(ordinal);
+        const decoded = (maxBytes - used) / 2;
+        let credit = decodeCredit(decoded / 64, decoded);
+        const tag = r.byte();
+        let target = "";
+        if (tag === 1u) { target = r.valueTextWithin(credit, true); }
+        if (r.bad) {
+            if (block.n > 0) { break; }
+            throw dbError({ kind: "limit" }, "own transaction block header exceeds credit or is malformed");
+        }
+        if (tag !== 1u || target !== next.name) { next.own += 1; block.scanned += 1; continue; }
+        r.at = 0;
+        const op = readOpIn(r, credit, true, next.sourceColumns);
+        if (r.bad || !r.done()) {
+            if (block.n > 0) { break; }
+            throw dbError({ kind: "limit" }, "own transaction block selected decode exceeds credit or is malformed");
+        }
+        let selected: Vec<Value> | undefined = undefined;
+        match (op) {
+            Op.put(table, row) => {
+                let keys: Vec<Value>= [];
+                for (const at of next.keyColumns) { keys.push(row[at]); }
+                let key: Value | undefined = undefined;
+                try { key = keyValueBounded(keys, keyBytes / 2); } catch (error) {
+                    if (block.n > 0) { break; }
+                    throw dbError({ kind: "limit" }, error);
+                }
+                if (ownAt(tx, next.name, key!) === ordinal) { selected = row; }
+            }
+            Op.delete(table, key) => {}
+            Op.schema(shape) => {}
+            Op.drop(table) => {}
+            Op.object(kind, id, text) => {}
+        }
+        if (selected !== undefined) {
+            const row = selected;
+            const outputLimit = maxBytes - decoded;
+            let size = used + 16;
+            let admitted = size <= outputLimit;
+            for (const at of range(0, next.columns.length)) {
+                const value = row[at];
+                const def = next.schema.columns[next.columns[at]];
+                if (!value.accepts(def.ty) || (value.isNull() && !def.nullable)) {
+                    throw dbError({ kind: "corrupt" }, "own transaction block disagrees with its selected schema");
+                }
+                const wire = valueWireSize(value, outputLimit - size);
+                if (wire === undefined || wire > (outputLimit - size) / 4) { admitted = false; break; }
+                size += wire * 4;
+            }
+            if (!admitted) {
+                if (block.n > 0) { break; }
+                throw dbError({ kind: "limit" }, "own transaction block row exceeds byte credit");
+            }
+            for (const at of range(0, next.columns.length)) { made[at].add(row[at]); }
+            used = size;
+            block.ids.push(-1 - ordinal);
+            block.n += 1;
+        }
+        next.own += 1; block.scanned += 1;
+    } for (const column of made) {
+        block.columns.push(column.finish(false));
+    } return next.own >= tx.ops.length;
+}
+
+/** Call only after Engine.closeWithStorage and release of every logical snapshot. Open
+ * transactions or an unconfirmed pending range refuse cleanup at the existing owner. */
+export function StorageContext.close(self: mut StorageContext, engine: Engine): bool throws DbError {
+    if (self.closed) { throw dbError({ kind: "stopped" }, "physical storage context is closed"); }
+    if (engine.open.size() !== 0) {
+        throw dbError({ kind: "conflict" }, "physical storage cleanup requires all transaction snapshots to close");
+    }
+    let context: ResourceContext = { kind: "scoped", scope: self.scope };
+    if (!Memory.sameIdentity(self.scope, self.pending.scope)) {
+        throw dbError({ kind: "conflict" }, "physical cleanup requires its original pending issuer");
+    }
+    self.retryOpeningCleanup();
+    if (!self.cache.isClosed()) {
+        // Cleanup needs original ownership and the confirmed cut, not a reusable scratch
+        // arena: reset may poison that arena after WAL fsync already succeeded.
+        self.pending.requireCleanup(engine);
+        if (engine.failed === "" && (engine.unsynced() || engine.clock !== engine.committed)) {
+            throw dbError({ kind: "conflict" }, "physical cleanup requires the original durable commit cut");
+        }
+        const retired = self.cache.closeContext(context).mapErr(ioFault);
+        if (!retired) { throw dbError({ kind: "io" }, "physical cache cleanup did not succeed"); }
+    }
+    // A retired cache blocks normal reuse; a later IO refusal must retain the original
+    // pending arena and metadata so this same cleanup can resume without admission.
+    if (!self.pending.closed) {
+        const drained = self.pending.close(engine);
+        if (!drained) { throw dbError({ kind: "io" }, "physical pending cleanup did not succeed"); }
+    }
+    self.closed = true; return true;
+}
+
+// ---- sizes ----------------------------------------------------------------------------------

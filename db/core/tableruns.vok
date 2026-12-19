@@ -1,0 +1,735 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Tables: key runs, the key order, index cursors and statistics.
+import {I64_MAX} from "vok/math";
+import {sort} from "vok/collections";
+import {Value, IndexDef, orderValues, encodeTuple, keyValue, DATE} from "@vok/model/value";
+import {Column} from "@vok/model/core/column";
+import {Segment} from "./segment.vok";
+import {ResourceContext, RESOURCE_MEMORY, RESOURCE_STALE} from "@vok/storage/disk";
+import {IoError, osError, INVALID_ARGUMENT} from "vok/system";
+import * as Task from "vok/task";
+import {prefixEnd} from "@vok/storage/ordered";
+import {
+    INF,
+    SHIFT,
+    Table,
+    KeyRun,
+    position,
+    keyOrderOf,
+    keySort,
+    tupleBytes,
+    tupleOrder,
+    KeyParts,
+    keyParts,
+    keyOfColumns,
+    Span,
+    span,
+    Cursor,
+    entryKey,
+    prefixKeys,
+    StoredIndexRun,
+    indexValues,
+    storedSecondaryEntry,
+    Part
+} from "./table.vok";
+
+/** Segment ID, attached, whose keys ascend strictly, as a key run (a reopened load). */
+export function Table.addRunOf(self: mut Table, id: i64): void {
+    const rows = self.segments[position(self, id * SHIFT)].rows; if (rows === 0) { return; }
+    // Its two end keys only: a cold segment's key columns are not read back whole (Segment.rowsOf).
+    const s = self.segments[position(self, id * SHIFT)]; let low: Vec<Value> = []; let high: Vec<Value> = [];
+    for (const c of self.schema.keys) {
+        const ty = self.schema.columns[c].ty;
+        if (c >= s.width()) { low.push(self.schema.columns[c].fill); high.push(self.schema.columns[c].fill); continue; }
+        const ends = s.rowsOf(c, [0u, u64(rows - 1)]); low.push(ends.value(0, ty)); high.push(ends.value(1, ty));
+    }
+    self.addRun(id, keyValue(low), keyValue(high));
+}
+/** Segment ID, attached, as a key run from LOW to HIGH. */
+export function Table.addRun(self: mut Table, id: i64, low: Value, high: Value): void {
+    self.runs.push({ id: id, low: low, high: high });
+    self.runOrder.push(self.runs.length - 1);
+    self.runReach.push(high);
+    let j = self.runOrder.length - 1;
+    while (j > 0 && self.keyOrder(self.runs[self.runOrder[j - 1]].low, low) > 0) {
+        const t = self.runOrder[j - 1];
+        self.runOrder[j - 1] = self.runOrder[j];
+        self.runOrder[j] = t;
+        j -= 1;
+    }
+    self.reachRuns(j);
+}
+/** runReach from position FROM of runOrder on. */
+function Table.reachRuns(self: mut Table, from: i64): void {
+    for (const j of range(from, self.runOrder.length)) {
+        const high = self.runs[self.runOrder[j]].high;
+        if (j > 0 && self.keyOrder(self.runReach[j - 1], high) > 0) {
+            self.runReach[j] = self.runReach[j - 1];
+        } else {
+            self.runReach[j] = high;
+        }
+    }
+}
+/** The table's runs whose KEEP is true, in their order. */
+export function Table.keepRuns(self: mut Table, keep: Vec<bool>): void {
+    let runs: Vec<KeyRun> = []; let moved: Vec<i64> = [];
+    for (const i of range(0, self.runs.length)) {
+        if (keep[i]) { moved.push(runs.length); runs.push(self.runs[i]); } else { moved.push(-1); }
+    }
+    let order: Vec<i64> = []; for (const at of self.runOrder) { if (moved[at] >= 0) { order.push(moved[at]); } }
+    self.runs = runs;
+    self.runOrder = order;
+    self.runReach = [];
+    for (const at of order) { self.runReach.push(self.runs[at].high); }
+    self.reachRuns(0);
+}
+/** The table without its key runs from segment FIRST on: what a load's chunk probes, the load's own runs left out (Engine.chunkedDistinct checks them). */
+export function Table.withoutRunsFrom(self: Table, first: i64): Table {
+    let dropped = false;
+    let keep: Vec<bool> = [];
+    for (const run of self.runs) { keep.push(run.id < first); if (run.id >= first) { dropped = true; } }
+    if (!dropped) { return self; }
+    let out = self; out.keepRuns(keep); return out;
+}
+/** Whether the key runs from segment FIRST on are apart: in runOrder each one's high key is below the next one's low key,
+ * so no key is in two of them. */
+export function Table.runsApartFrom(self: Table, first: i64): bool {
+    let last: i64 = -1;
+    for (const at of self.runOrder) {
+        if (self.runs[at].id < first) { continue; }
+        if (last >= 0 && self.keyOrder(self.runs[last].high, self.runs[at].low) >= 0) { return false; }
+        last = at;
+    }
+    return true;
+}
+/** Whether segment S lacks the graph of a vector index of the schema (CREATE INDEX made after its rows), cold or not. */
+function Table.lacksGraph(self: Table, s: Segment): bool {
+    for (const i of range(0, s.graphs.length)) {
+        if (self.schema.indexedBy(i, "vector") && s.graphs[i].rows !== s.rows) { return true; }
+    }
+    return false;
+}
+/** How many key runs begin at or before the highest key of the runs before them in key order. */
+export function Table.meetingRuns(self: Table): i64 {
+    let n: i64 = 0;
+    for (const j of range(1, self.runOrder.length)) {
+        if (self.keyOrder(self.runReach[j - 1], self.runs[self.runOrder[j]].low) >= 0) { n += 1; }
+    }
+    return n;
+}
+/** The ids, in key order, of the next key runs a checkpoint joins into one run (Table.installRun): at least two
+ * neighbours in runOrder, each below SMALL rows (with GRAPHLESS: each lacking the graph of a vector index the schema
+ * has, whatever its size) and together at most CAP, whose keys no other run reaches. A COPY of 10k rows a statement
+ * left 10 runs of 100k SIFT rows, and a vector top-k took each one's 10k rows exactly. A CREATE INDEX after a load
+ * built one graph per run: a search of 1M SIFT rows walked 20 graphs, a fifth of the rate of one. */
+export function Table.joinableRuns(self: Table, small: i64, cap: i64, graphless: bool): Vec<i64> {
+    let group: Vec<i64> = []; let rows: i64 = 0;
+    for (const j of range(0, self.runOrder.length)) {
+        const run = self.runs[self.runOrder[j]]; const s = self.segments[self.positions.get(run.id)!]; const n = s.rows;
+        const apart = (j === 0 || self.keyOrder(self.runReach[j - 1], run.low) < 0)
+            && (j + 1 === self.runOrder.length || self.keyOrder(run.high, self.runs[self.runOrder[j + 1]].low) < 0);
+        const fits = graphless ? self.lacksGraph(s) : n < small;
+        if (apart && fits && rows + n <= cap) { group.push(run.id); rows += n; continue; }
+        if (group.length >= 2) { return group; }
+        group = []; rows = 0;
+        if (apart && fits && n <= cap) { group.push(run.id); rows = n; }
+    }
+    if (group.length >= 2) { return group; }
+    return [];
+}
+/** A level of key runs joins the smaller levels when it holds at most this many times their rows (Table.tieredRuns). */
+const JOIN_TIER: i64 = 4;
+/** The key runs whose key ranges meet that a checkpoint joins next (joinRuns cuts them into runs with keys apart), or
+ * none. An unsorted load leaves such runs (4M rows, 31 runs that each spanned every key), and so does each upsert:
+ * every read of a key searched each. Runs that meet, one after another in key order, are a cluster. A cluster's runs
+ * are its levels: a level's runs are apart from each other, as the pieces of one join are. The smallest levels join the
+ * next ones while each holds at most JOIN_TIER times the rows of those before it (size tiers, as an LSM tree's): a small run
+ * does not make the table's rows be written again, and a key is in at most a few levels. Chosen by the room, the runs
+ * of a table larger than a checkpoint's room never joined. */
+export function Table.tieredRuns(self: Table): Vec<i64> {
+    let cluster: Vec<i64> = [];
+    for (const j of range(0, self.runOrder.length + 1)) {
+        const meets = j < self.runOrder.length && j > 0
+            && self.keyOrder(self.runReach[j - 1], self.runs[self.runOrder[j]].low) >= 0;
+        if (meets) { cluster.push(self.runOrder[j]); continue; }
+        if (cluster.length >= 2) { const group = self.tierOf(cluster); if (group.length >= 2) { return group; } }
+        cluster = []; if (j < self.runOrder.length) { cluster.push(self.runOrder[j]); }
+    }
+    return [];
+}
+/** The runs of the smallest levels of cluster MEMBERS (positions in `runs`, in key order) that join, or none. */
+function Table.tierOf(self: Table, members: Vec<i64>): Vec<i64> {
+    // A run joins the level whose last run ends lowest, when that is below its low key; else it begins a level. The
+    // levels are a heap by their last high key: searched one by one, the 1,171 runs of a load, each a level, took a
+    // million comparisons each time the engine's loop asked whether a join was due.
+    let levels: Vec<Vec<i64>> = []; let highs: Vec<Value> = []; let rows: Vec<i64> = []; let heap: Vec<i64> = [];
+    for (const at of members) {
+        const n = self.segments[self.positions.get(self.runs[at].id)!].rows; let i: i64 = 0;
+        if (heap.length > 0 && self.keyOrder(highs[heap[0]], self.runs[at].low) < 0) {
+            const l = heap[0]; levels[l].push(at); highs[l] = self.runs[at].high; rows[l] += n;
+            // Its high key grew: down the heap.
+            while (true) {
+                let least = i; const a = 2 * i + 1; const b = a + 1;
+                if (a < heap.length && self.keyOrder(highs[heap[a]], highs[heap[least]]) < 0) { least = a; }
+                if (b < heap.length && self.keyOrder(highs[heap[b]], highs[heap[least]]) < 0) { least = b; }
+                if (least === i) { break; }
+                const t = heap[i]; heap[i] = heap[least]; heap[least] = t; i = least;
+            }
+            continue;
+        }
+        levels.push([at]); highs.push(self.runs[at].high); rows.push(n); heap.push(levels.length - 1);
+        i = heap.length - 1;
+        while (i > 0 && self.keyOrder(highs[heap[i]], highs[heap[(i - 1) / 2]]) < 0) {
+            const t = heap[i]; heap[i] = heap[(i - 1) / 2]; heap[(i - 1) / 2] = t; i = (i - 1) / 2;
+        }
+    }
+    let order: Vec<i64> = []; for (const l of range(0, levels.length)) { order.push(l); }
+    const sizes = rows; order.sort((a: i64, b: i64): bool => sizes[a] < sizes[b]);
+    // The first level within JOIN_TIER times the rows of the smaller ones, those with it, and each next one while it is
+    // within the tier too. A level far smaller than the next (the last rows of a load) waits for no one: begun at the
+    // smallest level alone, a run of 300 rows beside 1,170 runs of 5,000 chose no join at all.
+    let group: Vec<i64> = []; let held: i64 = 0; let joined = false;
+    for (const k of range(0, order.length)) {
+        const l = order[k];
+        if (k > 0 && rows[l] <= JOIN_TIER * held) { joined = true; } else if (joined) { break; }
+        for (const at of levels[l]) { group.push(self.runs[at].id); }
+        held += rows[l];
+    }
+    if (!joined) { return []; }
+    return group;
+}
+/** The parts of segments IDS, in that order (a join of key runs). */
+export function Table.partsOfIds(self: Table, ids: Vec<i64>): Vec<Part> {
+    let all = self.partsOf(true); let out: Vec<Part> = [];
+    for (const id of ids) { for (const p of all) { if (p.id === id) { out.push(p); } } }
+    return out;
+}
+/** The position in `runs` of the run segment ID, or -1. */
+export function Table.runOf(self: Table, id: i64): i64 {
+    for (const i of range(0, self.runs.length)) { if (self.runs[i].id === id) { return i; } }
+    return -1;
+}
+/** The location of KEY in a run, or -1: the runs whose low key is at most KEY, while one may reach it (runReach), are
+ * searched by halving their rows. A key in two runs (loaded again after a delete, or written again) is the version that
+ * began last (Table.beginAt): the time of the version says which is newer, not the place of its run. A join of runs is
+ * installed after runs that loaded while it was made, and a reopen attaches it by its id, the highest: read as the newest
+ * run, its ended version hid the live one, and an upsert of 37,000 rows left 38,071. */
+export function Table.runLocate(self: Table, key: Value): i64 {
+    let lo: i64 = 0; let hi = self.runOrder.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (self.keyOrder(self.runs[self.runOrder[mid]].low, key) <= 0) { lo = mid + 1; } else { hi = mid; }
+    }
+    let j = lo - 1; let found: i64 = -1;
+    while (j >= 0 && self.keyOrder(key, self.runReach[j]) <= 0) {
+        const at = self.runOrder[j]; j -= 1;
+        if (self.keyOrder(key, self.runs[at].high) <= 0) { found = self.newerOf(found, self.runSearch(self.runs[at], key)); }
+    }
+    return found;
+}
+/** Of two locations of one key in the runs (-1: none), the one of the newer version (Table.versionAfter). */
+function Table.newerOf(self: Table, a: i64, b: i64): i64 {
+    if (a < 0) { return b; }
+    if (b < 0) { return a; }
+    if (self.versionAfter(b, a)) { return b; }
+    return a;
+}
+/** Whether the version at A of a key is newer than its version at B: the one that ended later (a live one never ended),
+ * else the one that began later. The times say it, not the places: a merge writes one begin for all rows of a settled
+ * segment, and a table one release wrote may hold a merged segment before an older one the merge left (Table.installAs). */
+export function Table.versionAfter(self: Table, a: i64, b: i64): bool {
+    const ea = self.endAt(a); const eb = self.endAt(b);
+    if (ea !== eb) { return ea > eb; }
+    return self.beginAt(a) > self.beginAt(b);
+}
+/** Puts the version at LOC in the chain of older versions under TOP, the newest of its key, at its place by time. */
+export function Table.chainUnder(self: mut Table, top: i64, loc: i64): void {
+    let at = top;
+    while (true) {
+        const below = self.prevAt(at);
+        if (below < 0 || below === loc || !self.versionAfter(below, loc)) { break; }
+        at = below;
+    }
+    const below = self.prevAt(at);
+    if (below === loc) { return; }
+    if (below >= 0 && self.prevAt(loc) < 0) { self.setPrev(loc, below); }
+    self.setPrev(at, loc);
+}
+/** The location of KEY in RUN, or -1: its rows halved. A key of several columns is split into its parts once (keyParts),
+ * and each step compares a row part by part (Table.partOrder); the whole tuple of the row was encoded each step, most
+ * of a probe of SSB's lineorder. */
+function Table.runSearch(self: Table, run: KeyRun, key: Value): i64 {
+    const s = self.segments[self.positions.get(run.id)!];
+    let keyColumns: Vec<Column> = []; for (const k of self.schema.keys) { keyColumns.push(s.column(k)); }
+    const r = self.rowSearch(keyColumns, key, 0, s.rows - 1);
+    if (r < 0) { return -1; }
+    return run.id * SHIFT + r;
+}
+/** The row of KEY among rows LO to HI of a run's key columns KEYCOLUMNS, or -1 - the row it would be at. */
+export function Table.rowSearch(self: Table, keyColumns: Vec<Column>, key: Value, from: i64, to: i64): i64 {
+    let lo = from; let hi = to;
+    if (self.schema.keys.length > 1) {
+        const parts = keyParts(tupleBytes(key));
+        while (lo <= hi) {
+            const mid = (lo + hi) / 2; let c: i64 = 0;
+            for (const i of range(0, keyColumns.length)) {
+                c = self.partOrder(parts, i, keyColumns[i], mid);
+                if (c !== 0) { break; }
+            }
+            if (c === 0) { return mid; } if (c < 0) { hi = mid - 1; } else { lo = mid + 1; }
+        }
+        return -1 - lo;
+    }
+    // A text key that is not an interval (which begins with byte 3) orders by its bytes, so it compares with the row's
+    // string in place: the row's key made as a value at each step was most of a reopen's search of the runs.
+    let text = b""; let plain = false;
+    switch (key.kind) {
+        case "text": { const t = utf8(key.v); text = t; plain = t.length === 0 || t[0] !== 3u; break; }
+        case "int": { break; } case "null": { break; } case "float": { break; } case "boolean": { break; }
+        case "vector": { break; } case "decimal": { break; } case "blob": { break; } case "temporal": { break; }
+    }
+    while (lo <= hi) {
+        const mid = (lo + hi) / 2;
+        let c: i64 = 0; let done = false;
+        if (plain) {
+            const column = keyColumns[0];
+            switch (column.kind) {
+                case "text": {
+                    const nulls = column.nulls; const dict = column.dict; const codes = column.codes;
+                    if (nulls.length === 0 || nulls[mid] === 0u) {
+                        c = -dict.compareUtf8(i64(codes[mid]), text); done = true;
+                    } break;
+                }
+                case "int": { break; } case "float": { break; } case "vector": { break; } case "blob": { break; }
+                case "mixed": { break; } case "decimal": { break; }
+            }
+        }
+        if (!done) { c = self.keyOrder(key, keyOfColumns(self.schema, keyColumns, mid)); }
+        if (c === 0) { return mid; }
+        if (c < 0) { hi = mid - 1; } else { lo = mid + 1; }
+    }
+    return -1 - lo;
+}
+/** Table.locate of each of KEYS, which are in key order (keySort). The runs are searched on every core, each for the keys
+ * in its range, a key from the row after the last one's; their key columns are read here first, as a cold run's load.
+ * The lookups of a chunk's keys, one by one, were a third of an upsert's thread. */
+export function Table.locateSorted(self: Table, keys: Vec<Value>): Vec<i64> {
+    let out: Vec<i64> = [];
+    if (self.runs.length === 0) {
+        for (const key of keys) { out.push(self.locate(key)); }
+        return out;
+    }
+    let tree: Vec<bool> = [];
+    for (const key of keys) {
+        let loc: i64 | undefined = undefined;
+        if (self.primary.count() > 0) { loc = self.primary.get(self.treeKey(key)); }
+        out.push(loc ?? -1); tree.push(loc !== undefined);
+    }
+    const found = self.runsHolding(keys, -1);
+    for (const i of range(0, keys.length)) { if (!tree[i]) { out[i] = found[i]; } }
+    return out;
+}
+/** The location in the runs of each of the sorted KEYS, all different, or -1: the runs searched on every core. A key in two
+ * runs (loaded again after a delete, or superseded) is the version that began last (Table.newerOf). Only the runs with a version that began
+ * after SINCE are searched (-1: all): their key columns are read and decoded, the others not at all. */
+function Table.runsHolding(self: Table, keys: Vec<Value>, since: i64): Vec<i64> {
+    let picked: Vec<i64> = []; let columns: Vec<Vec<Column>> = [];
+    for (const at of range(0, self.runs.length)) {
+        const s = self.segments[self.positions.get(self.runs[at].id)!];
+        if (s.maxBegin <= since) { continue; }
+        // A run none of the keys is in the range of is not read: with runs whose keys are apart (joinRuns), a chunk of
+        // keys read the key column of every run of the table.
+        let lo: i64 = 0; let hi = keys.length;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (self.keyOrder(keys[mid], self.runs[at].low) < 0) { lo = mid + 1; } else { hi = mid; }
+        }
+        if (lo === keys.length || self.keyOrder(keys[lo], self.runs[at].high) > 0) { continue; }
+        let kc: Vec<Column> = []; for (const k of self.schema.keys) { kc.push(s.column(k)); }
+        picked.push(at); columns.push(kc);
+    }
+    const t = self; const held = columns; const asked = keys; const runs = picked;
+    const found = Task.parallel(runs.length, (i: i64): Vec<i64> => { return t.runMatches(runs[i], held[i], asked); });
+    let out: Vec<i64> = new Array(keys.length).fill(-1);
+    for (const at of range(0, found.length)) {
+        const f = found[at];
+        let j: i64 = 0;
+        while (j < f.length) { out[f[j]] = self.newerOf(out[f[j]], f[j + 1]); j += 2; }
+    }
+    return out;
+}
+/** The location in the runs of each of KEYS, in any order and with repeats, or -1, among the runs with a version that began
+ * after SINCE (Table.reindex). */
+export function Table.runLocations(self: Table, keys: Vec<Value>, since: i64): Vec<i64> {
+    let out: Vec<i64> = new Array(keys.length).fill(-1);
+    let any = false;
+    for (const run of self.runs) { if (self.segments[self.positions.get(run.id)!].maxBegin > since) { any = true; } }
+    if (!any || keys.length === 0) { return out; }
+    // runMatches goes past a key's row once it found it, so each key is asked once.
+    const sorted = keySort(self.schema, keys);
+    let asked: Vec<Value> = []; let first: Vec<i64> = [];
+    for (const r of sorted.order) {
+        if (asked.length === 0 || self.keyOrder(asked[asked.length - 1], keys[r]) !== 0) { asked.push(keys[r]); }
+        first.push(asked.length - 1);
+    }
+    const found = self.runsHolding(asked, since);
+    for (const i of range(0, sorted.order.length)) { out[sorted.order[i]] = found[first[i]]; }
+    return out;
+}
+/** The keys of the sorted KEYS that run AT (its key columns KEYCOLUMNS) holds: each one's position in KEYS, then its location. */
+function Table.runMatches(self: Table, at: i64, keyColumns: Vec<Column>, keys: Vec<Value>): Vec<i64> {
+    const run = self.runs[at]; let out: Vec<i64> = [];
+    let lo: i64 = 0; let hi = keys.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (self.keyOrder(keys[mid], run.low) < 0) { lo = mid + 1; } else { hi = mid; }
+    }
+    const last = keyColumns[0].count() - 1;
+    let row: i64 = 0; let i = lo;
+    while (i < keys.length && row <= last && self.keyOrder(keys[i], run.high) <= 0) {
+        const r = self.rowSearch(keyColumns, keys[i], row, last);
+        if (r >= 0) { out.push(i); out.push(run.id * SHIFT + r); row = r + 1; } else { row = -1 - r; }
+        i += 1;
+    }
+    return out;
+}
+/** The order of key runs: a key of one column by its value (compareValues); a key of several, the canonical tuple
+ * (keyValue), component by component with integers by value. The tuple's bytes hold integers as decimal text, so
+ * "10" sorted before "9", every chunk of an ascending load spanned the others and each key searched them all. */
+function Table.keyOrder(self: Table, a: Value, b: Value): i64 { return keyOrderOf(self.schema, a, b); }
+/** Part I of key P against row ROW of key column COLUMN, as tupleOrder orders them: an integer by value, else the row's
+ * value encoded alone. */
+export function Table.partOrder(self: Table, p: KeyParts, i: i64, column: Column, row: i64): i64 {
+    const ty = self.schema.columns[self.schema.keys[i]].ty;
+    if (p.isInt[i] && ty.name() === "INT") {
+        switch (column.kind) {
+            case "int": {
+                const v = column.values; const nulls = column.nulls;
+                if (nulls.length === 0 || nulls[row] === 0u) {
+                    const b = v[row];
+                    if (p.ints[i] < b) { return -1; }
+                    if (p.ints[i] > b) { return 1; }
+                    return 0;
+                } break;
+            }
+            case "float": { break; }
+            case "text": { break; }
+            case "vector": { break; }
+            case "blob": { break; }
+            case "mixed": { break; }
+            case "decimal": { break; }
+        }
+    }
+    // A text or a time compares in place: the row's value encoded for each step was most of a key read of a loaded table.
+    switch (column.kind) {
+        case "text": {
+            const codes = column.codes; const dict = column.dict; const nulls = column.nulls;
+            if (p.isText[i] && (nulls.length === 0 || nulls[row] === 0u)) {
+                const order = dict.compareText(i64(codes[row]), p.texts[i]);
+                if (order > 0) { return -1; }
+                if (order < 0) { return 1; }
+                return 0;
+            } break;
+        }
+        case "int": {
+            const v = column.values; const nulls = column.nulls;
+            if (
+                p.isTime[i] && ty.kind === "temporal" && ty.unit !== DATE && (nulls.length === 0 || nulls[row] === 0u)
+            ) {
+                return decimalTextOrder(p.parts[i], 1, p.parts[i].length - 1, v[row]);
+            } break;
+        }
+        case "float": { break; }
+        case "vector": { break; }
+        case "blob": { break; }
+        case "mixed": { break; }
+        case "decimal": { break; }
+    }
+    return tupleOrder(p.parts[i], encodeTuple([column.value(row, ty)]));
+}
+/** Bytes X[XS..XE), the decimal text of an integer, against the decimal text of V, bytewise as tupleOrder orders a time,
+ * without making the text. */
+function decimalTextOrder(x: bytes, xs: i64, xe: i64, v: i64): i64 {
+    let at = xs;
+    if (v < 0) {
+        if (at >= xe) { return -1; }
+        if (x[at] !== 45u) { if (x[at] < 45u) { return -1; } return 1; }
+        at += 1;
+    }
+    let m = 0u; if (v < 0) { m = u64(0 - (v + 1)) + 1u; } else { m = u64(v); }
+    let p = 1u; while (m / p >= 10u) { p = p * 10u; }
+    while (true) {
+        const d = 48u + (m / p) % 10u;
+        if (at >= xe) { return -1; }
+        if (x[at] !== d) { if (x[at] < d) { return -1; } return 1; }
+        at += 1;
+        if (p === 1u) { break; }
+        p = p / 10u;
+    }
+    if (at < xe) { return 1; }
+    return 0;
+}
+/** The tree's entry for KEY: its newest version is at LOC. */
+export function Table.index(self: mut Table, key: Value, loc: i64): void {
+    const k = self.treeKey(key); self.primary.put(k, loc);
+    self.advanceKey(key);
+}
+/** An integer key at or past nextKey moves it on. */
+export function Table.advanceKey(self: mut Table, key: Value): void {
+    switch (key.kind) {
+        // The largest key leaves nextKey on it: the next generated key is then a duplicate, not a fault (R003) here.
+        case "int": { const k = key.v; if (k >= self.nextKey) { self.nextKey = k < I64_MAX ? k + 1 : k; } break; }
+        case "null": { break; }
+        case "float": { break; }
+        case "boolean": { break; }
+        case "vector": { break; }
+        case "decimal": { break; }
+        case "text": { break; }
+        case "blob": { break; }
+        case "temporal": { break; }
+    }
+}
+export function Table.unindex(self: mut Table, key: Value): void {
+    const k = self.treeKey(key); self.primary.remove(k);
+}
+/** The commit that last wrote `key` (created, replaced or deleted it), or 0. */
+export function Table.lastChange(self: Table, key: Value): i64 {
+    const loc = self.locate(key);
+    if (loc < 0) { return 0; }
+    const end = self.endAt(loc);
+    if (end !== INF) { return end; }
+    return self.beginAt(loc);
+}
+/** The versions the table holds, all in memory; -1 when a segment is on disk (cold). */
+export function Table.residentVersions(self: Table): i64 {
+    let total = self.delta.rows;
+    for (const s of self.segments) { if (s.cold.length > 0) { return -1; } total += s.rows; }
+    return total;
+}
+/** The locations of the versions SNAPSHOT sees, segments first and then the delta, in storage order. None when a
+ * segment is on disk (cold) or the table holds more than LIMIT versions: a caller then takes the paged scan. */
+export function Table.visibleLocs(self: Table, snapshot: i64, limit: i64): Option<Vec<i64>> {
+    const total = self.residentVersions();
+    if (total < 0 || total > limit) { return undefined; }
+    let out: Vec<i64> = [];
+    for (const s of self.segments) {
+        for (const r of range(0, s.rows)) {
+            const loc = s.id * SHIFT + r;
+            if (self.visible(loc, snapshot)) { out.push(loc); }
+        }
+    }
+    for (const r of range(0, self.delta.rows)) { if (self.visible(r, snapshot)) { out.push(r); } }
+    return out;
+}
+/** The versions SNAPSHOT sees, from their begins and ends alone: no column is read back (SELECT count(*), exec.vok
+ * countedRows). A segment every version of which SNAPSHOT sees counts its rows. */
+export function Table.visibleCount(self: Table, snapshot: i64): i64 {
+    let n: i64 = 0;
+    for (const p of range(0, self.segments.length)) {
+        const s = self.segments[p];
+        if (s.maxBegin <= snapshot && self.minEnd[p] > snapshot) { n += s.rows; continue; }
+        for (const r of range(0, s.rows)) { if (self.visible(s.id * SHIFT + r, snapshot)) { n += 1; } }
+    }
+    for (const r of range(0, self.delta.rows)) { if (self.visible(r, snapshot)) { n += 1; } }
+    return n;
+}
+/** Whether the table holds any of KEYS (in key order) live at SNAPSHOT. When every key is in a run (no key map, none
+ * cold), the runs whose range meets KEYS' are found by halving runOrder first: a chunk of a load in key order meets none,
+ * and its keys are not looked up one by one (each a key encoding, a map probe and a run search: a fifth of the load's
+ * thread in SSB's lineorder). */
+export function Table.holdsAny(self: Table, keys: Vec<Value>, snapshot: i64): bool {
+    if (keys.length === 0) { return false; }
+    if (self.primary.count() === 0) {
+        if (self.runs.length === 0) { return false; }
+        const lo = keys[0]; const hi = keys[keys.length - 1];
+        let a: i64 = 0; let b = self.runOrder.length;
+        while (a < b) {
+            const mid = (a + b) / 2;
+            if (self.keyOrder(self.runs[self.runOrder[mid]].low, hi) <= 0) { a = mid + 1; } else { b = mid; }
+        }
+        if (a === 0 || self.keyOrder(self.runReach[a - 1], lo) < 0) { return false; }
+    }
+    for (const key of keys) { if (self.find(key, snapshot) >= 0) { return true; } }
+    return false;
+}
+/** Latest points use the hash projection; historical points use the same ordered
+ * version envelope as persisted roots, never a scan of unrelated physical rows. */
+export function Table.find(self: Table, key: Value, snapshot: i64): i64 {
+    const loc = self.locate(key);
+    if (loc < 0) { return -1; }
+    return self.seenAt(loc, snapshot);
+}
+/** The version SNAPSHOT sees of the key whose newest version is at LOC, back along the versions each replaced, or -1:
+ * a version that began by SNAPSHOT and is not visible ended by then, and so did every older one. */
+export function Table.seenAt(self: Table, loc: i64, snapshot: i64): i64 {
+    let at = loc;
+    while (at >= 0) {
+        if (self.beginAt(at) <= snapshot) { if (snapshot < self.endAt(at)) { return at; } return -1; }
+        at = self.prevAt(at);
+    }
+    return -1;
+}
+export function Table.get(self: Table, key: Value, snapshot: i64): Option<Vec<Value>> {
+    const loc = self.find(key, snapshot);
+    if (loc < 0) { return undefined; }
+    return self.rowAt(loc);
+}
+export function Table.advancePrimaryRevision(self: mut Table): void {
+    if (self.primaryRevision<INF) {
+        self.primaryRevision += 1;
+    }
+}
+/** The secondary index named `name`, by position, or -1. */
+export function Table.secondaryNamed(self: Table, name: string): i64 {
+    for (const i of range(0, self.secondary.length)) { if (self.secondary[i].def.name === name) { return i; } }
+    return -1;
+}
+/** The secondary index of the schema's index at `position` (schema.indexes, which holds text indexes too), by
+ * position among the btree indexes the table keeps, or -1. A plan names an index by its schema position. */
+export function Table.secondaryOf(self: Table, position: i64): i64 {
+    return position < 0 || position >= self.schema.indexes.length ? -1 : self.secondaryNamed(self.schema.indexes[position].name);
+}
+/** The locations of versions visible to `snapshot` whose first index columns equal `values`, the first MOST of them
+ * (all when -1). */
+export function Table.lookup(self: Table, index: i64, values: Vec<Value>, snapshot: i64, most: i64 = -1): Vec<i64> {
+    const from = orderValues(values);
+    let c = self.cursor(index, [span(from, prefixEnd(from))], snapshot);
+    return self.nextLocs(c, most);
+}
+export function Table.cursor(self: Table, index: i64, spans: Vec<Span>, snapshot: i64): Cursor {
+    return {
+        index: index, spans: spans, desc: false, snapshot: snapshot, at: 0, pos: { node: -1, at: 0 }, started: false
+    };
+}
+/** The next at most `max` (all when -1) visible locations of the walk. */
+export function Table.nextLocs(self: Table, c: mut Cursor, max: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    const tree = self.secondary[c.index].tree;
+    while (c.at < c.spans.length) {
+        const s = c.spans[c.at];
+        if (!c.started) {
+            c.started = true;
+            if (c.desc) {
+                const t2 = s.to;
+                if (t2 !== undefined) { c.pos = tree.before(t2); } else { c.pos = tree.last(); }
+            }
+            else { c.pos = tree.seek(s.from); }
+        }
+        // A leaf at a time (Ordered.run), in pieces that double from 8: keyAt, valAt and next each found the node again,
+        // 1.6k instructions an entry of a comments thread's index. A piece takes no more entries than MAX has room for,
+        // so the walk always stops at the end of one.
+        let piece: i64 = 8; let ended = false;
+        while (!ended && c.pos.node >= 0) {
+            let n = piece; if (max >= 0 && n > max - out.length) { n = max - out.length; }
+            if (n <= 0) { return out; }
+            const run = tree.run(c.pos, c.desc, n);
+            for (const i of range(0, run.keys.length)) {
+                const k = run.keys[i];
+                if (c.desc) { if (k < s.from) { ended = true; break; } }
+                else {
+                    const t3 = s.to;
+                    if (t3 !== undefined) { if (!(k < t3)) { ended = true; break; } }
+                }
+                if (self.visible(run.vals[i], c.snapshot)) { out.push(run.vals[i]); }
+            }
+            if (ended) { break; }
+            c.pos = run.past;
+            if (max >= 0 && out.length >= max) { return out; }
+            if (piece < 1024) { piece *= 2; }
+        }
+        c.at += 1; c.started = false;
+    }
+    return out;
+}
+/** The last commit that wrote a version holding `values` in index `index`, or 0. */
+export function Table.indexChange(self: Table, index: i64, values: Vec<Value>): i64 {
+    return self.secondary[index].changed.get(entryKey(values)) ?? 0;
+}
+export function StoredIndexRun.closeContext(self: mut StoredIndexRun, credits: ResourceContext): bool throws IoError {
+    if (!credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    self.keys = [];
+    self.locations = [];
+    return credits.release(self.lease);
+}
+export function Table.indexDefinition(self: Table, name: string): Option<IndexDef> {
+    for (const def of self.schema.indexes) { if (def.name === name && def.method === "btree") { return def; } }
+    return undefined;
+}
+/** At most MAX entries of index NAME from FROM (inclusive) up to TO (exclusive; none for the end), in the canonical entry
+ * encoding, from the low end (DESCENDING: the high end), read with one seek (Ordered.run). An empty run ends the range. It holds
+ * at most the keys of 256 + 4 * MAXKEYBYTES bytes, and one key at least. */
+export function Table.indexRunContext(
+    self: Table,
+    name: string,
+    from: bytes,
+    to: Option<bytes>,
+    descending: bool,
+    credits: ResourceContext,
+    maxKeyBytes: i64,
+    max: i64
+): StoredIndexRun throws IoError {
+    if (
+        maxKeyBytes < 8
+            || maxKeyBytes > 1048576
+            || max < 1
+            || from.length > maxKeyBytes
+            || (to !== undefined && to.length > maxKeyBytes + 1)
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const index = self.secondaryNamed(name);
+    if (index < 0) { throw osError(-95); }
+    const tree = self.secondary[index].tree;
+    let position = tree.seek(from);
+    if (descending) { position = tree.last(); if (to !== undefined) { position = tree.before(to); } }
+    let keys: Vec<bytes> = [];
+    let locations: Vec<i64> = [];
+    let bytes: i64 = 256;
+    // Pieces that double from 8 entries: a point lookup reads few entries past its range.
+    let piece: i64 = 8;
+    let ended = false;
+    while (!ended && position.node >= 0 && keys.length < max) {
+        if (piece > max - keys.length) { piece = max - keys.length; }
+        const run = tree.run(position, descending, piece);
+        ended = run.keys.length < piece;
+        for (const at of range(0, run.keys.length)) {
+            const key = run.keys[at];
+            if (key < from || (to !== undefined && !(key < to))) { ended = true; break; }
+            if (key.length > maxKeyBytes) { throw osError(RESOURCE_MEMORY); }
+            // A run holds what one entry was allowed (indexCursorBytes in stored.vok counts on it).
+            if (keys.length > 0 && bytes + 16 + key.length > 256 + maxKeyBytes * 4) { ended = true; break; }
+            keys.push(key);
+            locations.push(run.vals[at]);
+            bytes += 16 + key.length;
+        }
+        position = run.past;
+        piece = piece * 2;
+    }
+    return {keys: keys, locations: locations, lease: credits.reserve(bytes, 0)};
+}
+export function Table.indexRow(self: mut Table, row: Vec<Value>, loc: i64, ts: i64): void {
+    for (const i of range(0, self.secondary.length)) {
+        self.secondary[i].tree.put(storedSecondaryEntry(self.secondary[i].def, row, loc), loc);
+        if (ts > 0) {
+            for (const k of prefixKeys(self.secondary[i].def, row)) { self.secondary[i].changed.set(k, ts); }
+        }
+    }
+}
+export function Table.touchIndexes(self: mut Table, row: Vec<Value>, ts: i64): void {
+    for (const i of range(0, self.secondary.length)) {
+        for (const k of prefixKeys(self.secondary[i].def, row)) { self.secondary[i].changed.set(k, ts); }
+    }
+}
+/** The index prefixes an UPDATE's old version OLD leaves. An index whose values ROW keeps is skipped: indexRow marks the
+ * same prefixes at the same `ts`, and each was worked out and marked twice. */
+export function Table.touchLeft(self: mut Table, old: Vec<Value>, row: Vec<Value>, ts: i64): void {
+    for (const i of range(0, self.secondary.length)) {
+        const def = self.secondary[i].def;
+        if (ts > 0 && orderValues(indexValues(def, old)) === orderValues(indexValues(def, row))) { continue; }
+        for (const k of prefixKeys(def, old)) { self.secondary[i].changed.set(k, ts); }
+    }
+}
+
+// ---- writes (by the serial writer, at commit) ------------------------------------------------

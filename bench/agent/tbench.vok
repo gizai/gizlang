@@ -1,0 +1,343 @@
+#!/usr/bin/env vok
+// Terminal-Bench (harbor-framework/terminal-bench-2-1): each task is a container image, an instruction and the tests
+// that score it. An agent harness works in the task's container until it is done or its time is up, then the task's
+// tests run there and write its reward (1 solved, 0 not). Two harnesses on the same model:
+//   vok    @vok/ai/agent's loop with @vok/ai/agent/coding's tools in the container (read, bash, edit, write)
+//   codex  Codex CLI (`codex exec`) inside the container, as Harbor's codex agent runs it
+// and two that check a task itself: `oracle` runs its solution/solve.sh, `nop` does nothing. A task is sound when
+// oracle passes it and nop does not (bench/agent/synth.vok makes tasks so). A task.toml without docker_image is built
+// from its environment/ folder on the Docker host.
+//
+// vok run bench/agent/tbench.vok -- AGENT TASKS [NAME...] [--trials N] [--parallel N] [--out DIR] [--effort E]
+// TASKS is the tasks folder of a clone of the benchmark on this machine (instructions, task.toml); TB_REMOTE_TASKS is
+// the same folder on TB_HOST, the Docker host (ssh; "" runs docker here). The model is AI_MODEL of AI_URL with
+// AI_API_KEY (AI_API=responses for the Responses API) for vok; for codex, TB_CODEX (the folder of the codex binaries
+// on the Docker host: codex, its helpers, rg), TB_CODEX_HOME (its config folder there) and TB_CODEX_ENV (its key file
+// there); --effort sets both harnesses' reasoning effort (low, medium, high, xhigh; none: the model's default).
+// Each trial adds a line to OUT/results.jsonl and its log to OUT/logs.
+import {spawnOptions, Ran, CaptureBudget} from "vok/system";
+import * as Text from "vok/text";
+import * as Task from "vok/task";
+import * as Json from "vok/json";
+import * as Agent from "@vok/ai/agent";
+import * as Coding from "@vok/ai/agent/coding";
+import * as OpenAi from "@vok/ai/netops/openai";
+
+/** The most bytes of the tests' output the log keeps: their start and their end. */
+const MOST_OUTPUT: i64 = 16000;
+/** The tokens past which the conversation is compacted to the model's own handoff summary. */
+const COMPACT_AT: i64 = 200000;
+
+const INSTRUCTIONS = "\n\nComplete the task fully on your own: no person will answer questions or confirm anything, "
+    +"and you are scored only on the final state of the machine. Commands run without a terminal or stdin: use "
+    +"non-interactive flags and never open editors or pagers. Start a server the task needs left running in the "
+    +"background (nohup cmd > log 2>&1 &) and check that it answers. Follow the task's exact names, paths, formats and "
+    +"constraints; do not change tests or skip requirements. Verify your result yourself before you finish, then "
+    +"reply with a short summary and no question.";
+
+type Options = {
+    agent: string;
+    tasks: string;
+    names: Vec<string>;
+    trials: i64;
+    parallel: i64;
+    out: string;
+    effort: OpenAi.Effort;
+};
+type Setting = { image: string; agentS: i64; verifierS: i64; cpus: string; memoryMb: string; };
+type Outcome = {
+    task: string;
+    agent: string;
+    model: string;
+    effort: string;
+    trial: i64;
+    reward: f64;
+    seconds: i64;
+    tokens: i64;
+    input: i64;
+    cached: i64;
+    error: string;
+};
+
+/** The Docker host's command line for `docker` with ARGS (each a word that needs no quoting, or quoted already), and
+ * INPUT on its standard input. */
+function docker(args: string, ms: i64, most: i64, input: Option<bytes> = undefined): Ran {
+    const host = sys.environment("TB_HOST") ?? "";
+    const budget: CaptureBudget = { milliseconds: ms, outputBytes: most };
+    if (host === "") { return sys.ranBounded("sh", ["-c", `docker ${args}`], spawnOptions(), input, budget); }
+    return sys.ranBounded("ssh", ["-o", "BatchMode=yes", host, `docker ${args}`], spawnOptions(), input, budget);
+}
+/** Appends TEXT to the file PATH. A failure is printed with the path, and the run goes on. */
+function note(path: string, text: string): void {
+    try { sys.appendFile(path, utf8(text)); } catch (e) { sys.printError(`${path}: ${e.message()}`); }
+}
+/** TEXT as one word of the Docker host's shell, whatever it holds. */
+function word(text: string): string { return `"$(echo ${Text.base64Encode(utf8(text))} | base64 -d)"`; }
+/** The start and end of TEXT, at most MOST_OUTPUT bytes. */
+function clipped(text: string): string {
+    if (text.byteLength <= MOST_OUTPUT) { return text; }
+    const half = MOST_OUTPUT / 2;
+    return `${text.byteSlice(0, half)}\n[... ${text.byteLength - MOST_OUTPUT} bytes cut ...]\n${text.byteSlice(text.byteLength - half, text.byteLength)}`;
+}
+
+/** The value of KEY in [SECTION] of the task.toml TEXT, unquoted ("" when absent). */
+function setting(text: string, section: string, key: string): string {
+    let at = "";
+    for (const raw of text.split("\n")) {
+        const line = raw.trim();
+        if (line.startsWith("[")) { at = line; continue; }
+        if (at !== `[${section}]` || !line.startsWith(key)) { continue; }
+        const rest = line.byteSlice(key.byteLength, line.byteLength).trim();
+        if (!rest.startsWith("=")) { continue; }
+        let value = rest.byteSlice(1, rest.byteLength).trim();
+        if (value.startsWith("\"")) { value = value.byteSlice(1, value.byteLength - 1); }
+        return value;
+    }
+    return "";
+}
+function seconds(text: string, otherwise: i64): i64 {
+    const whole = text.split(".")[0];
+    return parseI64(whole).valueOr(otherwise);
+}
+
+/** The task container NAME as @vok/ai/agent/coding's Shell: bash there, stdin given, both streams in one output. */
+function inside(name: string): Coding.Shell {
+    return (command, input, seconds): Ran => {
+        const run = `exec 2>&1; exec timeout -k 5 ${seconds} bash -c "$1"`;
+        return docker(
+            `exec${input !== undefined ? " -i" : ""} ${name} sh -c ${word(run)} - ${word(command)}`,
+            (seconds + 30) * 1000, 1 << 22, input
+        );
+    };
+}
+
+/** The vok harness: @vok/ai/agent with @vok/ai/agent/coding's tools in the container, until it answers or its time is
+ * up. */
+function vok(
+    name: string, instruction: string, s: Setting, log: string, effort: OpenAi.Effort
+): Outcome throws string {
+    const model = sys.environment("AI_MODEL") ?? "";
+    const shell = inside(name);
+    const cwd = shell("pwd", undefined, 30).out.trim();
+    let a = Agent.agent(
+        Agent.endpoint(model), Coding.instructions(cwd === "" ? "/" : cwd) + INSTRUCTIONS, Coding.tools(shell)
+    );
+    a.rounds = 1000;
+    a.repeats = 0;
+    a.maxMs = s.agentS * 1000;
+    a.compactAt = COMPACT_AT;
+    a.settings.effort = effort;
+    let error = "";
+    // Each call's line says when it came, how long the model wrote before it and how much it reasoned, and each
+    // result how long the tool ran: where a run's time went.
+    const begun = Task.now(); let since = begun; let reasoned: i64 = 0;
+    const heard = (p: Agent.Piece): void => {
+        const now = Task.now();
+        if (p.kind === "reasoning") { reasoned += p.text.length; }
+        else if (p.kind === "call") {
+            const at = `[${(now - begun) / 1000} s, model ${(now - since) / 1000} s, ${reasoned} reasoning bytes]`;
+            note(log, `\n$ ${at} ${p.call.name} ${Text.clip(p.call.arguments, 2000)}\n`);
+            since = now; reasoned = 0;
+        }
+        else if (p.kind === "result" || p.kind === "failed") {
+            note(log, `[tool ${(now - since) / 1000} s]\n${Text.clip(p.text, 2000)}\n`);
+            since = now;
+        }
+        else if (p.kind === "text") { note(log, p.text); }
+        else if (p.kind !== "reasoning") { note(log, `\n[${p.kind}] ${p.text}\n`); }
+    };
+    try { Agent.run(a, instruction, heard); } catch (e) { error = `${e}`; }
+    return {
+        task: "",
+        agent: "vok",
+        model,
+        effort,
+        trial: 0,
+        reward: 0.0,
+        seconds: 0,
+        tokens: a.tokens,
+        input: a.input,
+        cached: a.cached,
+        error
+    };
+}
+
+/** The codex harness: the codex binary copied into the container, run there with its config and key, and with
+ * reasoning effort `effort` ("": its config's). */
+function codex(
+    name: string, instruction: string, s: Setting, log: string, effort: OpenAi.Effort
+): Outcome {
+    const binary = sys.environment("TB_CODEX") ?? "";
+    const home = sys.environment("TB_CODEX_HOME") ?? "";
+    const keys = sys.environment("TB_CODEX_ENV") ?? "";
+    const model = sys.environment("AI_MODEL") ?? "";
+    docker(`cp ${binary}/. ${name}:/usr/local/bin/`, 120000, 1 << 16);
+    docker(`exec ${name} mkdir -p /root/.codex`, 60000, 1 << 16);
+    docker(`cp ${home}/. ${name}:/root/.codex/`, 60000, 1 << 16);
+    const asked = effort !== "" ? ` -c model_reasoning_effort=${effort}` : "";
+    const r = docker(
+        `exec --env-file ${keys} -e HOME=/root ${name} timeout -k 10 ${s.agentS} codex exec --skip-git-repo-check `
+            +`--dangerously-bypass-approvals-and-sandbox --json -m ${model}${asked} ${word(instruction)}`,
+        (s.agentS + 60) * 1000,
+        1 << 26
+    );
+    note(log, r.out + r.err);
+    // Its usage: the last turn's totals of each `turn.completed` event, added up.
+    let tokens: i64 = 0;
+    let input: i64 = 0;
+    let cached: i64 = 0;
+    for (const line of r.out.split("\n")) {
+        if (!line.includes("\"turn.completed\"")) { continue; }
+        const usage = Json.parse(line).valueOr({ kind: "null" }).field("usage");
+        input += usage.field("input_tokens").integer();
+        cached += usage.field("cached_input_tokens").integer();
+        tokens += usage.field("output_tokens").integer();
+    }
+    const error = r.code === 0 ? "" : (r.code === 124 ? "timed out" : `exit ${r.code}`);
+    return {
+        task: "", agent: "codex", model, effort, trial: 0, reward: 0.0, seconds: 0, tokens, input, cached, error
+    };
+}
+
+/** One trial of TASK: its container, the agent, the tests, the reward. */
+function trial(o: Options, task: string, n: i64): Outcome {
+    const local = `${o.tasks}/${task}`;
+    const toml = string(sys.readFile(`${local}/task.toml`).valueOr(b""));
+    const instruction = string(sys.readFile(`${local}/instruction.md`).valueOr(b""));
+    const s: Setting = {
+        image: setting(toml, "environment", "docker_image"),
+        agentS: seconds(setting(toml, "agent", "timeout_sec"), 900),
+        verifierS: seconds(setting(toml, "verifier", "timeout_sec"), 900),
+        cpus: setting(toml, "environment", "cpus"),
+        memoryMb: setting(toml, "environment", "memory_mb")
+    };
+    const remote = `${sys.environment("TB_REMOTE_TASKS") ?? o.tasks}/${task}`;
+    const name = `tb-${o.agent}-${task}-${n}-${sys.processId()}`;
+    const log = `${o.out}/logs/${o.agent}-${task}-${n}.log`;
+    note(log, `# ${task} (${o.agent}, trial ${n})\n${instruction}\n`);
+    const started = Task.now();
+    const cpus = s.cpus !== "" ? ` --cpus ${s.cpus}` : "";
+    const memory = s.memoryMb !== "" ? ` --memory ${s.memoryMb}m` : "";
+    let image = s.image; let built: Ran = { code: 0, out: "", err: "" };
+    if (image === "") {
+        image = `synth-${task}`.toLowerCase();
+        built = docker(`build -q -t ${image} ${remote}/environment`, 1800000, 1 << 20);
+    }
+    const up = built.code !== 0 ? built : docker(
+        `run -d --name ${name}${cpus}${memory} --entrypoint sleep ${image} infinity`, 1800000, 1 << 20
+    );
+    let outcome: Outcome = {
+        task, agent: o.agent, model: "", effort: o.effort, trial: n, reward: 0.0, seconds: 0, tokens: 0, input: 0,
+        cached: 0, error: ""
+    };
+    if (up.code !== 0) {
+        outcome.error = `the container did not start: ${Text.clip(up.err.trim(), 300)}`;
+    } else {
+        docker(`exec ${name} mkdir -p /logs/agent /logs/verifier`, 60000, 1 << 16);
+        if (o.agent === "codex") {
+            outcome = codex(name, instruction, s, log, o.effort);
+        } else if (o.agent === "oracle") {
+            docker(`cp ${remote}/solution ${name}:/solution`, 120000, 1 << 16);
+            const solved = docker(`exec ${name} timeout ${s.agentS} bash /solution/solve.sh`, (s.agentS + 60) * 1000, 1 << 24);
+            note(log, `\n# solution (exit ${solved.code})\n${clipped(solved.out + solved.err)}\n`);
+        } else if (o.agent === "vok") {
+            try {
+                const g = vok(name, instruction, s, log, o.effort);
+                outcome = g;
+            } catch (why) {
+                outcome.error = why;
+            }
+        }
+        outcome.task = task;
+        outcome.trial = n;
+        // The tests see the container as the agent left it.
+        docker(`cp ${remote}/tests ${name}:/tests`, 120000, 1 << 16);
+        const tested = docker(
+            `exec ${name} timeout ${s.verifierS} bash /tests/test.sh`, (s.verifierS + 60) * 1000, 1 << 24
+        );
+        note(log, `\n# tests (exit ${tested.code})\n${clipped(tested.out + tested.err)}\n`);
+        const reward = docker(`exec ${name} cat /logs/verifier/reward.txt`, 60000, 1 << 16);
+        outcome.reward = parseF64(reward.out.trim()) ?? 0.0;
+    }
+    docker(`rm -f ${name}`, 120000, 1 << 16);
+    outcome.seconds = (Task.now() - started) / 1000;
+    note(`${o.out}/results.jsonl`, `${Json.encode<Outcome>(outcome)}\n`);
+    console.log(
+        `${task} #${n} ${o.agent}: reward ${outcome.reward} in ${outcome.seconds} s, ${outcome.tokens} out / ${outcome.input} in (${outcome.cached} cached)${outcome.error !== "" ? ` (${Text.clip(outcome.error, 200)})` : ""}`
+    );
+    return outcome;
+}
+
+function options(): Option<Options> {
+    const args = sys.arguments();
+    let o: Options = { agent: "", tasks: "", names: [], trials: 1, parallel: 4, out: "tbench-out", effort: "" };
+    let free: Vec<string> = [];
+    let i: i64 = 0;
+    while (i < args.length) {
+        const a = args[i];
+        const value = i + 1 < args.length ? args[i + 1] : "";
+        if (a === "--trials") { o.trials = parseI64(value).valueOr(1); i += 2; }
+        else if (a === "--parallel") { o.parallel = parseI64(value).valueOr(4); i += 2; }
+        else if (a === "--effort") {
+            try {
+                const e = OpenAi.parseEffort(value);
+                o.effort = e;
+            } catch (why) {
+                sys.fail(why, 2);
+            }
+            i += 2;
+        }
+        else if (a === "--out") { o.out = value; i += 2; }
+        else if (a === "--") { i += 1; }
+        else { free.push(a); i += 1; }
+    }
+    if (free.length < 2 || !["vok", "codex", "oracle", "nop"].includes(free[0])) { return undefined; }
+    o.agent = free[0];
+    o.tasks = free[1];
+    o.names = free.slice(2, free.length);
+    if (o.names.length === 0) {
+        for (const e of sys.readDir(o.tasks).valueOr([])) {
+            const toml = sys.readFile(`${o.tasks}/${e.name}/task.toml`).maybe();
+            if (toml !== undefined) { o.names.push(e.name); }
+        }
+        o.names.sort((x, y) => x < y);
+    }
+    return o;
+}
+
+function main(): void {
+    const o = options();
+    if (o !== undefined) {
+        sys.makeDirectories(`${o.out}/logs`);
+        let queue: Vec<string> = [];
+        for (const n of range(1, o.trials + 1)) { for (const t of o.names) { queue.push(`${t}\n${n}`); } }
+        let next: i64 = 0;
+        let solved = 0.0;
+        let done: i64 = 0;
+        let workers: Vec<Task.Task<i64>> = [];
+        for (const w of range(0, o.parallel)) {
+            workers.push(Task.spawn((): i64 => {
+                while (next < queue.length) {
+                    const job = queue[next].split("\n");
+                    next += 1;
+                    const r = trial(o, job[0], parseI64(job[1]).valueOr(1));
+                    solved += r.reward;
+                    done += 1;
+                }
+                return 0;
+            }));
+        }
+        let faults: i64 = 0;
+        for (const w of workers) {
+            try { Task.join(w); } catch (f) { faults += 1; sys.printError(`a worker failed: ${f.summary()}`); }
+        }
+        console.log(`${o.agent}: ${solved} of ${done} solved (${done > 0 ? (solved * 100.0) / f64(done) : 0.0}%)`);
+        if (faults > 0) { sys.exit(1); }
+    } else {
+        sys.fail(
+            "usage: vok run bench/agent/tbench.vok -- vok|codex|oracle|nop TASKS [NAME...] [--trials N] [--parallel N] [--out DIR] "
+                +"[--effort E]",
+            2
+        );
+    }
+}

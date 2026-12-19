@@ -1,0 +1,302 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/qwen4/ple: Qwen4 per-layer n-gram embedding gather, gating, causal dilated convolution,
+// and state save/restore.
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+import {loadQuad} from "../../../netops/rows.vok";
+import {linear} from "../../gemm.vok";
+import {pleKeeps, pleRows} from "../../host.vok";
+import {loadI64} from "../../kv.vok";
+import {padToken} from "../../sample.vok";
+import {
+    Engine, F_CONV, F_E, F_H, F_KV, F_PG, F_PIDS, F_PN, Layer, PLE_DILATION, PLE_TAPS, Rows, pleKept, pleRing
+} from "../../state.vok";
+
+/** Zero-copy GPU gather of BF16 n-gram rows (1 warp per 256-col row, 16-byte coalesced PCIe loads -> F32 F_E). */
+function pleEmbedKernel(cols: i64): Kernel {
+    assert(cols % 8 === 0);
+    let k = K.kernel("pleembed", 256);
+    const out = k.buffer("out", K.E_F32); const table = k.buffer("table", K.E_BF16); const ids = k.buffer("ids", K.E_I32);
+    const total = k.scalar("total");
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const r = k.add(k.mul(k.gid(), k.long(8)), warp);
+    k.when(k.lt(r, total));
+    const id = k.to(K.I64, k.load(ids, r));
+    const baseSrc = k.mul(id, k.long(cols)); const baseDst = k.mul(r, k.long(cols));
+    for (let c: i64 = 0; c < cols / 8; c += 32) {
+        const col = k.mul(k.add(lane, k.long(c)), k.long(8));
+        k.when(k.lt(col, k.long(cols)));
+        const four = k.load4(table, k.add(baseSrc, col), k.truth(true));
+        for (const h of range(0, 4)) {
+            const word = k.lane(four, h);
+            const lo = k.bits(K.F32, k.shl(word, k.int(16)));
+            const hi = k.bits(K.F32, k.and(word, k.int(-65536)));
+            k.store2(out, k.add(baseDst, k.add(col, k.long(2 * h))), lo, hi);
+        }
+        k.end();
+    }
+    k.end();
+    return k;
+}
+/** Unified zero-copy GPU gather + dequant of quantized n-gram rows (`bits` = 2: Q2_0 10B, 4: Q4_0 18B, 8: Q8_0 34B
+ * per 32-element block; 1 warp per 4 blocks / 128-col row, 8 threads per block -> coalesced F32 F_E). */
+function pleEmbedQuantKernel(cols: i64, bits: i64): Kernel {
+    assert(cols % 32 === 0 && (bits === 2 || bits === 4 || bits === 8));
+    const blocks = cols / 32;
+    const u16PerBlk = bits === 8 ? 17 : bits === 4 ? 9 : 5;
+    let k = K.kernel(`pleembed_q${bits}`, 256);
+    const out = k.buffer("out", K.E_F32); const table = k.buffer("table", K.E_U16); const ids = k.buffer("ids", K.E_I32);
+    const total = k.scalar("total");
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const r = k.add(k.mul(k.gid(), k.long(8)), warp);
+    k.when(k.lt(r, total));
+    const id = k.to(K.I64, k.load(ids, r));
+    const rowU16 = k.mul(id, k.long(blocks * u16PerBlk)); const baseDst = k.mul(r, k.long(cols));
+    const sub = k.ushr(lane, k.long(3)); const j = k.and(lane, k.long(7));
+    for (let b0: i64 = 0; b0 < blocks; b0 += 4) {
+        const blk = k.add(sub, k.long(b0));
+        k.when(k.lt(blk, k.long(blocks)));
+        const blkU16 = k.add(rowU16, k.mul(blk, k.long(u16PerBlk)));
+        const d = k.decode16(k.load(table, blkU16), K.E_F16);
+        const blkDst = k.add(baseDst, k.mul(blk, k.long(32)));
+        if (bits === 2) {
+            const md = k.mul(d, k.float(-1.5));
+            const w = k.load(table, k.add(blkU16, k.add(k.ushr(j, k.long(1)), k.long(1))));
+            const b = k.select(k.eq(k.and(j, k.long(1)), k.long(0)), k.and(w, k.int(255)), k.ushr(w, k.int(8)));
+            const dst = k.add(blkDst, k.mul(j, k.long(4)));
+            k.store2(out, dst, k.fma(k.to(K.F32, k.and(b, k.int(3))), d, md), k.fma(k.to(K.F32, k.and(k.ushr(b, k.int(2)), k.int(3))), d, md));
+            k.store2(out, k.add(dst, k.long(2)), k.fma(k.to(K.F32, k.and(k.ushr(b, k.int(4)), k.int(3))), d, md), k.fma(k.to(K.F32, k.ushr(b, k.int(6))), d, md));
+        } else if (bits === 4) {
+            const md = k.mul(d, k.float(-8.0));
+            const w = k.load(table, k.add(blkU16, k.add(j, k.long(1))));
+            const dst = k.add(blkDst, k.mul(j, k.long(2)));
+            k.store2(out, dst, k.fma(k.to(K.F32, k.and(w, k.int(15))), d, md), k.fma(k.to(K.F32, k.and(k.ushr(w, k.int(8)), k.int(15))), d, md));
+            k.store2(out, k.add(dst, k.long(16)), k.fma(k.to(K.F32, k.and(k.ushr(w, k.int(4)), k.int(15))), d, md), k.fma(k.to(K.F32, k.ushr(w, k.int(12))), d, md));
+        } else {
+            const w0 = k.load(table, k.add(blkU16, k.add(k.mul(j, k.long(2)), k.long(1))));
+            const w1 = k.load(table, k.add(blkU16, k.add(k.mul(j, k.long(2)), k.long(2))));
+            const s8 = (b: i64): i64 => k.mul(k.sub(k.to(K.F32, k.xor(b, k.int(128))), k.float(128.0)), d);
+            const dst = k.add(blkDst, k.mul(j, k.long(4)));
+            k.store2(out, dst, s8(k.and(w0, k.int(255))), s8(k.ushr(w0, k.int(8))));
+            k.store2(out, k.add(dst, k.long(2)), s8(k.and(w1, k.int(255))), s8(k.ushr(w1, k.int(8))));
+        }
+        k.end();
+    }
+    k.end();
+    return k;
+}
+/** What a step's PLE reads from the host, before its kernels (launchPle): the rows' n-gram embeddings into F_E; each
+ * slot's last two tokens move on, and are kept after each row its drafts' judging may go back to (pleAccepted). */
+export function stagePle(e: mut Engine, g: Gpu, rows: Rows): void throws string {
+    const p = pleRows(e, rows);
+    const mapped = e.model.files.mapped;
+    if (mapped !== undefined && e.model.arch.plain && p.ids.length > 0) {
+        const count = p.ids.length;
+        let raw: bytes = new Array(4 * count).fill(0u);
+        for (const i of range(0, count)) {
+            const v = u64(p.ids[i]);
+            raw[4 * i] = v & 255u; raw[4 * i + 1] = (v >> 8u) & 255u;
+            raw[4 * i + 2] = (v >> 16u) & 255u; raw[4 * i + 3] = (v >> 24u) & 255u;
+        }
+        const idBuf = e.flash.bufs[F_PIDS];
+        g.writeBytes(idBuf, raw);
+        const rs = e.model.files.rows[0];
+        const cols = rs.shape[1];
+        const qBits: i64 = rs.dtype === "Q8_0" ? 8 : rs.dtype === "Q4_0" ? 4 : rs.dtype === "Q2_0" ? 2 : 0;
+        const gather = qBits > 0
+            ? g.compile(`llm k_pl_e q${qBits} ${cols}`, (): Kernel => { return pleEmbedQuantKernel(cols, qBits); })
+            : g.compile(`llm k_pl_e ${cols}`, (): Kernel => { return pleEmbedKernel(cols); });
+        g.launch(gather, (count + 7) / 8, 256, [e.flash.bufs[F_E].address(), mapped!.address, idBuf.address(), u64(count)])!;
+    } else {
+        g.write(e.flash.bufs[F_E], p.emb);
+    }
+    pleKeeps(e, rows, p);
+}
+/** The PLE of a layer over the n rows of the step, added to H (as pleAdded on the host): the projection of the rows'
+ * n-gram embeddings (stagePle), each stream's gate and gated value, and the convolution over the slot's last gated
+ * values, of this step's rows or of the card's ring. `rowsAt`: the rows' slots and positions. */
+export function launchPle(e: Engine, g: Gpu, layer: Layer, n: i64, rowsAt: u64): void {
+    const m = e.model; const a = m.arch; const hd = a.hc * a.dim; const f = e.flash; const ring = pleRing(e);
+    const kv = m.device[layer.ple[0]];
+    const halfH = e.plan.halfStreams; const hTag = halfH ? " bh" : "";
+    linear(e, g, kv, f.bufs[F_E].address(), f.bufs[F_KV].address(), n, false);
+    const gate = g.compile(`llm k_pl_g ${a.dim} ${a.hc} ${kv.n} ${a.eps}${hTag}`, (): Kernel => {
+        return pleGateKernel(a.dim, a.hc, kv.n, a.eps, halfH);
+    });
+    g.launch(gate, n * a.hc, 256, [f.bufs[F_PG].address(), f.bufs[F_PN].address(), f.bufs[F_KV].address(),
+        f.bufs[F_H].address(), m.deviceSmall[layer.ple[1]].address(), m.deviceSmall[layer.ple[2]].address(),
+        m.deviceSmall[layer.ple[3]].address()])!;
+    const total = n * hd / 4;
+    const fuseKeep = n === 1;
+    const add = g.compile(`llm k_pl_a ${a.dim} ${a.hc} ${ring}${hTag}${fuseKeep ? " keep" : ""}`, (): Kernel => {
+        return pleAddKernel(hd, ring, halfH, fuseKeep);
+    });
+    g.launch(add, (total + 255) / 256, 256, [f.bufs[F_H].address(), f.bufs[F_PG].address(), f.bufs[F_PN].address(),
+        f.bufs[F_CONV].address(), m.deviceSmall[layer.ple[4]].address(), rowsAt, u64(total)])!;
+    if (!fuseKeep) {
+        const keep = g.compile(`llm k_pl_k ${a.dim} ${a.hc} ${ring}`, (): Kernel => { return pleKeepKernel(hd, ring); });
+        g.launch(keep, (total + 255) / 256, 256,
+            [f.bufs[F_CONV].address(), f.bufs[F_PN].address(), rowsAt, u64(total), u64(n)])!;
+    }
+}
+/** The PLE convolution inputs of slot s before position `at` (Saved.ple: pleKept positions, the oldest first; zeros
+ * before the first position): the host engine's, or those of the card's ring. */
+export function pleSaved(e: Engine, s: i64, at: i64): Vec<f32> {
+    const g = e.model.gpu; const a = e.model.arch; const hd = a.hc * a.dim; const kept = pleKept();
+    if (e.flash.convs.length === 0) { return []; }
+    if (g === undefined) { return e.flash.convs[s]; }
+    const ring = pleRing(e); let out: Vec<f32> = new Array(kept * hd).fill(0.0);
+    const all = g.download(e.flash.bufs[F_CONV], ring * hd, s * ring * hd);
+    for (const i of range(0, kept)) {
+        const pos = at - kept + i;
+        if (pos < 0) { continue; }
+        for (const c of range(0, hd)) { out[i * hd + c] = all[(pos % ring) * hd + c]; }
+    }
+    return out;
+}
+/** Slot s, which holds `tokens`, takes the PLE convolution inputs `ple` of the positions before their end (pleSaved)
+ * and its last two tokens (an eos before the first), which the PLE reads. */
+export function pleRestored(e: mut Engine, s: i64, ple: Vec<f32>, tokens: Vec<i64>): void {
+    const g = e.model.gpu; const a = e.model.arch; const hd = a.hc * a.dim; const kept = pleKept();
+    const at = tokens.length;
+    e.flash.history[2 * s] = at >= 1 ? padToken(a.pads, tokens[at - 1]) : a.eos;
+    e.flash.history[2 * s + 1] = at >= 2 ? padToken(a.pads, tokens[at - 2]) : a.eos;
+    if (g === undefined) { e.flash.convs[s] = ple; return; }
+    const ring = pleRing(e);
+    for (const i of range(0, kept)) {
+        const pos = at - kept + i;
+        if (pos >= 0) { g.write(e.flash.bufs[F_CONV], ple.slice(i * hd, (i + 1) * hd), (s * ring + pos % ring) * hd); }
+    }
+}
+/** Workgroup (row r, stream s) of the PLE: the stream's key (kv: rows of kvn, a key a stream then one value) and its
+ * state (h: rows of hc dim), each over its RMS times its weights (nk, nq), give the gate: with x their product over
+ * sqrt(dim), the sigmoid of sign(x) sqrt(max(|x|, 1e-6)). The gated value (the gate times the row's value) into pg,
+ * and over its RMS times nc into pn (rows of hc dim). */
+function pleGateKernel(dim: i64, hc: i64, kvn: i64, eps: f64, halfH: bool = false): Kernel {
+    let k = K.kernel("plegate", 256);
+    const pg = k.buffer("pg", K.E_F32); const pn = k.buffer("pn", K.E_F32); const kv = k.buffer("kv", K.E_F32);
+    const h = k.buffer("h", halfH ? K.E_BF16 : K.E_F32); const nk = k.buffer("nk", K.E_F32); const nq = k.buffer("nq", K.E_F32);
+    const nc = k.buffer("nc", K.E_F32);
+    const part = k.workgroup(K.E_F32, 32);
+    const r = k.udiv(k.gid(), k.long(hc)); const s = k.urem(k.gid(), k.long(hc));
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const ws = k.mul(s, k.long(dim));
+    const keyAt = k.add(k.mul(r, k.long(kvn)), ws); const valueAt = k.add(k.mul(r, k.long(kvn)), k.long(hc * dim));
+    const stateAt = k.add(k.mul(r, k.long(hc * dim)), ws);
+    // The sums of the key's squares, the state's, their weighted product and the value's squares.
+    let sums: Vec<i64> = [];
+    for (const j of range(0, 4)) { sums.push(k.variable(k.float(0.0))); }
+    const i = k.repeat(k.mul(t, k.long(4)), k.long(dim), k.long(1024));
+    const kx = k.load4(kv, k.add(keyAt, i), k.truth(true)); const hx = loadQuad(k, h, k.add(stateAt, i), halfH);
+    const wk = k.load4(nk, k.add(ws, i), k.truth(true)); const wq = k.load4(nq, k.add(ws, i), k.truth(true));
+    const vx = k.load4(kv, k.add(valueAt, i), k.truth(true));
+    for (const j of range(0, 4)) {
+        const kj = k.lane(kx, j); const hj = hx[j]; const vj = k.lane(vx, j);
+        k.set(sums[0], k.fma(kj, kj, k.get(sums[0]))); k.set(sums[1], k.fma(hj, hj, k.get(sums[1])));
+        k.set(sums[2], k.fma(k.mul(kj, k.lane(wk, j)), k.mul(hj, k.lane(wq, j)), k.get(sums[2])));
+        k.set(sums[3], k.fma(vj, vj, k.get(sums[3])));
+    }
+    k.next();
+    for (const j of range(0, 4)) {
+        const mine = k.warpSum(k.get(sums[j]));
+        k.when(k.eq(lane, k.long(0))); k.sstore(part, k.add(k.mul(warp, k.long(4)), k.long(j)), mine); k.end();
+    }
+    k.barrier();
+    let totals: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        let total = k.sload(part, k.long(j));
+        for (const w of range(1, 8)) { total = k.add(total, k.sload(part, k.long(4 * w + j))); }
+        totals.push(total);
+    }
+    const x = k.mul(k.mul(totals[2], k.mul(k.rmsScale(totals[0], dim, eps), k.rmsScale(totals[1], dim, eps))),
+        k.float(1.0 / sqrt(f64(dim))));
+    const size = k.sqrt(k.max(k.abs(x), k.float(1.0e-6)));
+    const gate = k.sigmoid(k.select(k.gt(x, k.float(0.0)), size, k.select(k.lt(x, k.float(0.0)), k.neg(size), k.float(0.0))));
+    const scale = k.rmsScale(k.mul(k.mul(gate, gate), totals[3]), dim, eps);
+    const i2 = k.repeat(k.mul(t, k.long(4)), k.long(dim), k.long(1024));
+    const v2 = k.load4(kv, k.add(valueAt, i2), k.truth(true)); const wc = k.load4(nc, k.add(ws, i2), k.truth(true));
+    let gs: Vec<i64> = []; let ns: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        gs.push(k.mul(gate, k.lane(v2, j))); ns.push(k.mul(k.mul(gs[j], scale), k.lane(wc, j)));
+    }
+    const to = k.add(stateAt, i2);
+    k.store2(pg, to, gs[0], gs[1]); k.store2(pg, k.add(to, k.long(2)), gs[2], gs[3]);
+    k.store2(pn, to, ns[0], ns[1]); k.store2(pn, k.add(to, k.long(2)), ns[2], ns[3]);
+    k.next();
+    return k;
+}
+/** Thread i of `total` (4 floats of row r of hd): h += pg + silu(y), y the row's PLE convolution: its PLE_TAPS taps (w:
+ * the taps of each of the hd channels) over the normed gated values of positions PLE_DILATION apart, the row's own the
+ * last (pn). An earlier position's are in pn where it is a row of the step (the rows of a slot follow each other), else
+ * in the slot's ring (`ring` positions, a position at its remainder), and zero before the first position. */
+function pleAddKernel(hd: i64, ring: i64, halfH: bool = false, keep: bool = false): Kernel {
+    let k = K.kernel("pleadd", 256);
+    const h = k.buffer("h", halfH ? K.E_BF16 : K.E_F32); const pg = k.buffer("pg", K.E_F32); const pn = k.buffer("pn", K.E_F32);
+    const conv = k.buffer("conv", K.E_F32); const w = k.buffer("w", K.E_F32); const desc = k.buffer("rows", K.E_F32);
+    const total = k.scalar("total");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const per = hd / 4;
+    const r = k.udiv(i, k.long(per)); const c = k.mul(k.urem(i, k.long(per)), k.long(4));
+    const slot = loadI64(k, desc, k.mul(r, k.long(2)));
+    const pos = loadI64(k, desc, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const at = k.mul(i, k.long(4));
+    const own = k.load4(pn, at, k.truth(true));
+    let y: Vec<i64> = [];
+    for (const l of range(0, 4)) {
+        y.push(k.mul(k.load(w, k.add(k.mul(k.add(c, k.long(l)), k.long(PLE_TAPS)), k.long(PLE_TAPS - 1))), k.lane(own, l)));
+    }
+    for (const j of range(0, PLE_TAPS - 1)) {
+        const back = PLE_DILATION * (PLE_TAPS - 1 - j);
+        const before = k.select(k.ge(r, k.long(back)), k.sub(r, k.long(back)), k.long(0));
+        const q = k.sub(pos, k.long(back));
+        const here = k.both(k.ge(r, k.long(back)), k.both(k.eq(loadI64(k, desc, k.mul(before, k.long(2))), slot),
+            k.eq(loadI64(k, desc, k.add(k.mul(before, k.long(2)), k.long(1))), q)));
+        const some = k.ge(q, k.long(0));
+        const kept = k.add(k.mul(slot, k.long(ring)), k.urem(k.select(some, q, k.long(0)), k.long(ring)));
+        const stepped = k.load4(pn, k.add(k.mul(before, k.long(hd)), c), k.truth(true));
+        const ringed = k.load4(conv, k.add(k.mul(kept, k.long(hd)), c), k.truth(true));
+        for (const l of range(0, 4)) {
+            const tap = k.select(here, k.lane(stepped, l), k.select(some, k.lane(ringed, l), k.float(0.0)));
+            y[l] = k.fma(k.load(w, k.add(k.mul(k.add(c, k.long(l)), k.long(PLE_TAPS)), k.long(j))), tap, y[l]);
+        }
+    }
+    const hv = loadQuad(k, h, at, halfH); const gv = k.load4(pg, at, k.truth(true));
+    let out: Vec<i64> = [];
+    for (const l of range(0, 4)) { out.push(k.add(hv[l], k.add(k.lane(gv, l), k.silu(y[l])))); }
+    k.store2(h, at, out[0], out[1]); k.store2(h, k.add(at, k.long(2)), out[2], out[3]);
+    if (keep) {
+        const to = k.add(k.mul(k.add(k.mul(slot, k.long(ring)), k.urem(pos, k.long(ring))), k.long(hd)), c);
+        k.store2(conv, to, k.lane(own, 0), k.lane(own, 1));
+        k.store2(conv, k.add(to, k.long(2)), k.lane(own, 2), k.lane(own, 3));
+    }
+    k.end();
+    return k;
+}
+/** Thread i of `total` (4 floats of row r of hd; the step has n rows): the row's normed gated values (pn) into its
+ * position's place in its slot's ring (pleAddKernel), unless a later row of the step takes that place (the row `ring`
+ * after it is of its slot). */
+function pleKeepKernel(hd: i64, ring: i64): Kernel {
+    let k = K.kernel("plekeep", 256);
+    const conv = k.buffer("conv", K.E_F32); const pn = k.buffer("pn", K.E_F32); const desc = k.buffer("rows", K.E_F32);
+    const total = k.scalar("total"); const n = k.scalar("n");
+    const i = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(i, total));
+    const per = hd / 4;
+    const r = k.udiv(i, k.long(per)); const c = k.mul(k.urem(i, k.long(per)), k.long(4));
+    const slot = loadI64(k, desc, k.mul(r, k.long(2)));
+    const pos = loadI64(k, desc, k.add(k.mul(r, k.long(2)), k.long(1)));
+    const later = k.add(r, k.long(ring)); const inside = k.lt(later, n);
+    const taken = k.both(inside, k.eq(loadI64(k, desc, k.mul(k.select(inside, later, k.long(0)), k.long(2))), slot));
+    k.when(k.not(taken));
+    const v = k.load4(pn, k.mul(i, k.long(4)), k.truth(true));
+    const to = k.add(k.mul(k.add(k.mul(slot, k.long(ring)), k.urem(pos, k.long(ring))), k.long(hd)), c);
+    k.store2(conv, to, k.lane(v, 0), k.lane(v, 1)); k.store2(conv, k.add(to, k.long(2)), k.lane(v, 2), k.lane(v, 3));
+    k.end();
+    k.end();
+    return k;
+}

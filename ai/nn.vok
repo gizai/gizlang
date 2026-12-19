@@ -1,0 +1,547 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/nn: what training a network needs on top of @vok/ai/grad. Layers are functions of a Graph and their parameters
+// (plain Tensors the caller keeps), losses are Graph values, optimizers update the parameters in fused passes, and a
+// Learner takes the steps of any model, alone or in a group of ranks (@vok/ai/dist). A Run is a training run on disk.
+import * as TensorCore from "./tensor/core.vok";
+import * as TensorLazy from "./tensor/lazy.vok";
+import * as TensorRandom from "./tensor/random.vok";
+import {Tensor} from "./tensor/core.vok";
+import {lazy} from "./tensor/lazy.vok";
+import {Key} from "./tensor/random.vok";
+import * as Rows from "./netops/rows.vok";
+import {Graph, Var, Grads, graph} from "./grad.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Text from "vok/text";
+import * as Dist from "./dist.vok";
+import {Group} from "./dist.vok";
+import {metadataOf} from "@vok/ai/netops/safetensors";
+import {parseI64} from "vok/text";
+
+// ---- Layers and losses ---------------------------------------------------------
+/** A dense layer's parameters, [weight (inputs, outputs), bias (outputs)], uniform
+ * in +-1/sqrt(inputs) as PyTorch's nn.Linear starts. */
+export function linearInit(k: Key, inputs: i64, outputs: i64): Vec<Tensor> {
+    const keys = k.split(2);
+    const bound = 1 / sqrt(f64(inputs));
+    return [
+        TensorRandom.uniform(keys[0], [inputs, outputs], -bound, bound),
+        TensorRandom.uniform(keys[1], [outputs], -bound, bound)
+    ];
+}
+/** x (..., inputs) times weight plus bias. */
+export function linear(g: mut Graph, x: Var, weight: Var, bias: Var): Var {
+    const product = g.matmul(x, weight);
+    return g.add(product, bias);
+}
+/** Each tensor of PARAMS as an input of G, in order. */
+export function inputs(g: mut Graph, params: Vec<Tensor>): Vec<Var> {
+    let out: Vec<Var> = [];
+    for (const p of params) { out.push(g.input(p)); }
+    return out;
+}
+/** The gradient of each of VARS, in order (for an optimizer's step), not yet computed: the step's update runs as each
+ * is stored. */
+export function gradients(grads: Grads, vars: Vec<Var>): Vec<TensorLazy.Lazy> {
+    let out: Vec<TensorLazy.Lazy> = [];
+    for (const v of vars) { out.push(grads.pending(v)); }
+    return out;
+}
+/** The mean of (y - target)^2. */
+export function mse(g: mut Graph, y: Var, target: Var): Var {
+    const d = g.sub(y, target);
+    const squared = g.square(d);
+    return g.mean(squared);
+}
+/** Rows of 0s with a 1 at each label: (labels, classes). */
+export function oneHot(labels: Vec<i64>, classes: i64): Tensor {
+    let data: Vec<f32> = new Array(labels.length * classes).fill(0.0);
+    for (const r of range(0, labels.length)) {
+        assert(labels[r] >= 0 && labels[r] < classes);
+        data[r * classes + labels[r]] = 1;
+    }
+    return TensorCore.fromData([labels.length, classes], data);
+}
+/** The share of rows whose largest logit is at the label. */
+export function accuracy(logits: Tensor, labels: Vec<i64>): f64 {
+    const best = logits.argmax();
+    let right: i64 = 0;
+    for (const r of range(0, labels.length)) { if (best[r] === labels[r]) { right += 1; } }
+    return f64(right) / f64(labels.length);
+}
+
+// ---- Optimizers ------------------------------------------------------------------
+function s(x: f64): TensorLazy.Lazy { return lazy(TensorCore.scalar(x)); }
+/** x as the new value of t: on a GPU in t's own memory (TensorLazy.Lazy.evalInto), so a recording (Gpu.record) of a step
+ * replays its updates, unless another expression of the step (`others`) reads t; else a new tensor. */
+function put(t: Tensor, x: TensorLazy.Lazy, others: Vec<TensorLazy.Lazy>): Tensor {
+    if (t.isHost()) { return x.eval(); }
+    for (const o of others) { if (o.reads(t)) { return x.eval(); } }
+    x.evalInto(t);
+    return t;
+}
+function named(prefix: string, tensors: Vec<Tensor>): Vec<TensorCore.Named> {
+    let out: Vec<TensorCore.Named> = [];
+    for (const i of range(0, tensors.length)) { out.push({ name: `${prefix}.${i}`, tensor: tensors[i] }); }
+    return out;
+}
+/** The tensors `prefix.0`, `prefix.1`, ... of STATE, one for each of LIKE in its shape and on its device. */
+function restored(state: Vec<TensorCore.Named>, prefix: string, like: Vec<Tensor>): Vec<Tensor> throws string {
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, like.length)) {
+        const found = state.filter(n => n.name === `${prefix}.${i}`);
+        if (found.length !== 1 || !found[0].tensor.shape.sameItems(like[i].shape)) {
+            throw `the optimizer state has no ${prefix}.${i} of the parameter's shape`;
+        }
+        out.push(TensorCore.placedOn(found[0].tensor, like[i].gpu()));
+    }
+    if (state.some(n => n.name === `${prefix}.${like.length}`)) { throw `the optimizer state has more ${prefix} than parameters`; }
+    return out;
+}
+/** Adam (Kingma and Ba) with decoupled weight decay (AdamW when decay > 0), as torch.optim.AdamW. */
+export type Adam = {
+    rate: f64;
+    beta1: f64;
+    beta2: f64;
+    epsilon: f64;
+    decay: f64;
+    /** The parameters, by their place, that take no weight decay (norms, embeddings). */
+    plain: Vec<i64>;
+    /** Each parameter's rate multiplier (a tensor its shape broadcasts to: a rate for each column, as 3D Gaussian
+     * splatting fits its splats' values), or none: one rate for all. */
+    scales: Vec<Tensor>;
+    _m: Vec<Tensor>;
+    _v: Vec<Tensor>;
+    /** beta1^t and beta2^t on the parameters' device: a replayed step (Gpu.record) updates them as it does m and v. */
+    _powers: Vec<Tensor>;
+};
+/** An Adam optimizer with this learning rate. */
+export function adam(rate: f64): Adam { return adamW(rate, 0); }
+/** An AdamW optimizer with this learning rate and weight decay. */
+export function adamW(rate: f64, decay: f64): Adam {
+    return { rate: rate, beta1: 0.9, beta2: 0.999, epsilon: 1.0e-8, decay: decay, plain: [], scales: [], _m: [], _v: [], _powers: [] };
+}
+/** One step: moves PARAMS against GRADS. */
+export function Adam.step(self: mut Adam, params: mut Vec<Tensor>, grads: Vec<TensorLazy.Lazy>): void {
+    assert(params.length === grads.length);
+    if (params.length === 0) { return; }
+    if (self._m.length === 0) {
+        for (const p of params) { self._m.push(p.filled(p.shape, 0)); self._v.push(p.filled(p.shape, 0)); }
+        self._powers = [params[0].filled([], 1), params[0].filled([], 1)];
+    }
+    self._powers = [
+        put(self._powers[0], lazy(self._powers[0]).mul(s(self.beta1)), []),
+        put(self._powers[1], lazy(self._powers[1]).mul(s(self.beta2)), [])
+    ];
+    const c1 = s(1).sub(lazy(self._powers[0])); const c2 = s(1).sub(lazy(self._powers[1]));
+    for (const i of range(0, params.length)) {
+        // g is read twice: computed once.
+        const g = lazy(grads[i].eval());
+        const m = put(self._m[i], lazy(self._m[i]).mul(s(self.beta1)).add(g.mul(s(1 - self.beta1))), []);
+        const v = put(self._v[i], lazy(self._v[i]).mul(s(self.beta2)).add(g.square().mul(s(1 - self.beta2))), []);
+        self._m[i] = m; self._v[i] = v;
+        const p = lazy(params[i]);
+        const update = lazy(m).div(c1).div(lazy(v).div(c2).sqrt().add(s(self.epsilon)));
+        const decay = self.plain.includes(i) ? 0.0 : self.decay;
+        const step = update.add(p.mul(s(decay))).mul(s(self.rate));
+        params[i] = put(params[i], p.sub(self.scales.length > 0 ? step.mul(lazy(self.scales[i])) : step), grads);
+    }
+}
+/** The moments and bias-correction powers a resumed run needs, named for TensorCore.toSafetensors (the parameters are
+ * the caller's). */
+export function Adam.state(self: Adam): Vec<TensorCore.Named> {
+    return named("m", self._m).concat(named("v", self._v)).concat(named("power", self._powers));
+}
+/** Takes a state of Adam.state for PARAMS; the next step continues the run that saved it. */
+export function Adam.restore(self: mut Adam, params: Vec<Tensor>, state: Vec<TensorCore.Named>): void throws string {
+    if (params.length === 0) { throw "an optimizer state needs parameters"; }
+    self._m = restored(state, "m", params); self._v = restored(state, "v", params);
+    const scalar = params[0].filled([], 0);
+    self._powers = restored(state, "power", [scalar, scalar]);
+}
+/** Muon (Jordan and others, 2024) for a network's hidden matrices: momentum of the gradient (Nesterov's), made close
+ * to the nearest orthogonal matrix by five Newton-Schulz steps, so every direction of a matrix moves at one rate. A
+ * step is p = p (1 - rate decay) - rate sqrt(max(1, rows / columns)) O. Not for embeddings, an output head, norms or
+ * biases: those take Adam. */
+export type Muon = { rate: f64; momentum: f64; decay: f64; _velocity: Vec<Tensor>; };
+/** A Muon optimizer with this learning rate, momentum 0.95 and no weight decay. */
+export function muon(rate: f64): Muon { return { rate: rate, momentum: 0.95, decay: 0, _velocity: [] }; }
+/** The optimizer state a resumed run needs (Adam.state). */
+export function Muon.state(self: Muon): Vec<TensorCore.Named> { return named("velocity", self._velocity); }
+/** Takes a state of Muon.state for PARAMS; the next step continues the run that saved it. */
+export function Muon.restore(self: mut Muon, params: Vec<Tensor>, state: Vec<TensorCore.Named>): void throws string {
+    self._velocity = restored(state, "velocity", params);
+}
+/** Matrices X (n, rows, columns), rows at most columns, each after five steps of X = a X + (b A + c A A) X with
+ * A = X X', from X over its Frobenius norm: its singular values go near 1 (0.7 to 1.2), which is all a step needs.
+ * The coefficients are Muon's. On a GPU the products are in bf16 and each step's matrices are stored in it (no cast
+ * has a pass of its own): the steps correct their own rounding, and they were a sixth of a training step in f32. */
+function orthogonal(x: Tensor): Tensor {
+    const n = x.shape[0];
+    const half = TensorCore.BF16;
+    let out = lazy(x).div(lazy(x.square().sumTo([n, 1, 1]).sqrt().add(TensorCore.scalar(1.0e-7)))).evalIn(half);
+    for (const i of range(0, 5)) {
+        const a = TensorCore.batchMatmul(out, false, out, true);
+        const b = lazy(a).mul(s(-4.7750)).add(lazy(TensorCore.batchMatmul(a, false, a, false)).mul(s(2.0315))).evalIn(half);
+        out = lazy(out).mul(s(3.4445)).add(lazy(TensorCore.batchMatmul(b, false, out, false))).evalIn(half);
+    }
+    return out;
+}
+/** The most numbers of one batch of Muon's products: 64 MB in f32. A larger model's matrices of one shape go in
+ * several batches; one batch of all of them (28 layers of Qwen3-0.6B) and its products took more than a 16 GB card had
+ * left. */
+const MUON_BATCH: i64 = 1 << 24;
+/** One step: moves PARAMS, matrices each, against GRADS. The matrices of one shape (a model's layers) take their
+ * steps together, as batches of products of at most MUON_BATCH numbers: a model's hundreds of small products were a
+ * launch each. */
+export function Muon.step(self: mut Muon, params: mut Vec<Tensor>, grads: Vec<TensorLazy.Lazy>): void {
+    assert(params.length === grads.length);
+    if (self._velocity.length === 0) { for (const p of params) { self._velocity.push(p.filled(p.shape, 0)); } }
+    let done: Vec<bool> = new Array(params.length).fill(false);
+    for (const first of range(0, params.length)) {
+        if (done[first]) { continue; }
+        assert(params[first].shape.length === 2);
+        const rows = params[first].shape[0]; const columns = params[first].shape[1];
+        const wide = rows <= columns;
+        const most = Math.maxI64(1, MUON_BATCH / (rows * columns));
+        let shaped: Vec<i64> = [];
+        for (const i of range(first, params.length)) {
+            if (!done[i] && params[i].shape.sameItems(params[first].shape)) { done[i] = true; shaped.push(i); }
+        }
+        for (let from: i64 = 0; from < shaped.length; from += most) {
+            const group = shaped.slice(from, Math.minI64(from + most, shaped.length));
+            let ahead: Vec<Tensor> = [];
+            for (const i of group) {
+                const g = grads[i].eval();
+                const v = put(self._velocity[i], lazy(self._velocity[i]).mul(s(self.momentum)).add(lazy(g)), []);
+                self._velocity[i] = v;
+                const next = lazy(g).add(lazy(v).mul(s(self.momentum))).eval();
+                ahead.push((wide ? next : next.transpose().contiguous()).reshape([1, wide ? rows : columns, wide ? columns : rows]));
+            }
+            const turned = orthogonal(ahead.length === 1 ? ahead[0] : TensorCore.concat(ahead, 0));
+            const scale = self.rate * sqrt(f64(rows > columns ? rows : columns) / f64(columns));
+            for (const at of range(0, group.length)) {
+                const i = group[at];
+                const one = turned.slice(0, at, at + 1).reshape([wide ? rows : columns, wide ? columns : rows]);
+                const o = wide ? one : one.transpose();
+                params[i] = put(params[i], lazy(params[i]).mul(s(1 - self.rate * self.decay)).sub(lazy(o).mul(s(scale))), grads);
+            }
+        }
+    }
+}
+// ---- A training step ----------------------------------------------------------------------------------------
+/** A run of training: its parameters, its optimizers' state (Learner.state, Adam.state) and the steps it took. A run
+ * that takes each step's batch and random key from the step (a seeded order, Key.split) goes on from it as it would
+ * have run on. */
+export type Run = { params: Vec<Tensor>; state: Vec<TensorCore.Named>; step: i64; };
+/** The run as one safetensors file: `param.N`, `state.NAME`, and the step in its metadata. */
+export function Run.encode(self: Run): bytes {
+    let tensors = named("param", self.params);
+    for (const n of self.state) { tensors.push({ name: `state.${n.name}`, tensor: n.tensor }); }
+    return TensorCore.toSafetensors(tensors, `{"step":"${self.step}"}`);
+}
+/** The run of Run.encode's bytes, on the host. */
+export function run(data: bytes): Run throws string {
+    let tensors = TensorCore.fromSafetensors(data);
+    const step = parseI64(metadataOf(data).field("step").text()).valueOr(-1);
+    if (step < 0) { throw "a training run has no step"; }
+    let out: Run = { params: [], state: [], step: step };
+    let indexed: Vec<[i64, Tensor]> = [];
+    for (const n of tensors) {
+        if (n.name.startsWith("state.")) { out.state.push({ name: n.name.byteSlice(6, n.name.byteLength), tensor: n.tensor }); }
+        else if (n.name.startsWith("param.")) {
+            const idx = parseI64(n.name.byteSlice(6, n.name.byteLength)).valueOr(-1);
+            if (idx < 0) { throw `a training run has an unexpected tensor ${n.name}`; }
+            indexed.push([idx, n.tensor]);
+        } else { throw `a training run has an unexpected tensor ${n.name}`; }
+    }
+    indexed.sort((a: [i64, Tensor], b: [i64, Tensor]): bool => a[0] < b[0]);
+    for (const i of range(0, indexed.length)) {
+        if (indexed[i][0] !== i) { throw `a training run is missing param.${i}`; }
+        out.params.push(indexed[i][1]);
+    }
+    return out;
+}
+/** The rates of a step: Muon's (0: Adam moves the matrices too), Adam's, and the matrices' decay; the batches whose
+ * mean gradient one step takes; and the steps a rank of a group takes alone between two syncs (1: the group sums each
+ * step's gradients). */
+export type Rates = { muon: f64; adam: f64; decay: f64; accumulate: i64; sync: i64; };
+/** What trains any model: its parameters where they train, Muon for the hidden matrices and AdamW (beta2 0.95) for
+ * the rest, after them the matrices when Muon's rate is 0; only the matrices decay. A step takes the mean gradient of
+ * `accumulate` batches, then the mean over the group whose ranks train the model as one (@vok/ai/dist: data parallel,
+ * in bf16 on the network). In a group each tensor's optimizer runs on one rank, its owner (Dist.owners; ZeRO's first
+ * stage): the owner takes the group's sum of its gradient (Group.scatter), steps, and sends its move to every rank
+ * (Group.gather), so a rank holds the optimizers' state of its own tensors only and runs their steps only. With `sync` above 1 each rank takes that many steps alone, and then `sync` moves the
+ * group's parameters (DiLoCo: one model on the network per `sync` steps, for a slow network); each rank keeps its own
+ * optimizers. A model's graph gives a loss, and `descend` moves the parameters down its gradient. */
+export type Learner = {
+    params: Vec<Tensor>; muon: Muon; adam: Adam; rates: Rates; places: Vec<Vec<i64>>; step: i64; group: Group;
+    _held: Vec<Tensor>; _batches: i64;
+    /** Each parameter's owner in a group that sums each step (none alone or with sync); the places of every rank's
+     * optimizers, which name the run's state; and the whole state at the root after Learner.sync. */
+    owners: Vec<i64>; _full: Vec<Vec<i64>>; _kept: Vec<TensorCore.Named>;
+    /** The parameters at the last sync, its step, and the momentum of the syncs' moves, on the host. */
+    _synced: Vec<Tensor>; _at: i64; _outer: Vec<Tensor>;
+};
+/** The root's run on every rank of `group`: a rank other than the root holds none, and every rank starts the same. */
+export function shared(group: Group, given: Run): Run throws string {
+    if (group.size === 1) { return given; }
+    let data: bytes = b"";
+    try { data = group.broadcast(given.encode()); } catch (e: Dist.Lost) { throw e.text(); }
+    return run(data);
+}
+/** The learner of `run` on `gpu` (the host without one) in `group`: `matrices` are the places of the hidden matrices
+ * among its parameters, in order. */
+export function learner(run: Run, matrices: Vec<i64>, r: Rates, gpu: Option<Gpu>, group: Group = Dist.alone()): Learner throws string {
+    const card = gpu;
+    const params = card !== undefined ? onGpu(run.params, card) : run.params;
+    let others: Vec<i64> = [];
+    for (const i of range(0, params.length)) { if (!matrices.includes(i)) { others.push(i); } }
+    const full = r.muon > 0 ? [matrices, others] : [[], others.concat(matrices)];
+    const owners = group.size > 1 && r.sync <= 1 ? Dist.owners(params, group.size) : [];
+    const places = owners.length === 0 ? full : full.map((list: Vec<i64>): Vec<i64> => list.filter((i: i64): bool => owners[i] === group.rank));
+    let m = muon(r.muon); m.decay = r.decay; let a = adamW(r.adam, r.decay);
+    a.beta2 = 0.95;
+    // No decay on the embeddings, the heads, the norms and the small tensors: Adam's parameters that are no matrix.
+    for (const k of range(0, places[1].length)) { if (!matrices.includes(places[1][k])) { a.plain.push(k); } }
+    const own = (prefix: string, k: i64): Vec<TensorCore.Named> => placed(run.state, prefix, full[k], places[k]);
+    if (places[0].length > 0 && own("muon.", 0).length > 0) { m.restore(places[0].map((i: i64): Tensor => params[i]), own("muon.", 0)); }
+    if (places[1].length > 0 && own("adam.", 1).length > 0) { a.restore(places[1].map((i: i64): Tensor => params[i]), own("adam.", 1)); }
+    return {
+        params: params, muon: m, adam: a, rates: r, places: places, step: run.step, group: group, _held: [], _batches: 0,
+        owners: owners, _full: full, _kept: [],
+        _synced: [], _at: run.step, _outer: run.state.filter(n => n.name.startsWith("outer.")).map((n: TensorCore.Named): Tensor => n.tensor)
+    };
+}
+/** The rates times `factor` (a schedule's at this step). */
+export function Learner.scaled(self: mut Learner, factor: f64): void { self.muon.rate = self.rates.muon * factor; self.adam.rate = self.rates.adam * factor; }
+/** The optimizers' state, on the host, as Learner's `run` takes it back: a parameter's entries named by its place
+ * among all ranks' (`_full`), so one run's state does not depend on its ranks. In a group that owns its tensors, the
+ * state the root gathered at the last Learner.sync. */
+export function Learner.state(self: Learner): Vec<TensorCore.Named> {
+    if (self.owners.length > 0) { return self._kept; }
+    let out = self.own();
+    for (const i of range(0, self._outer.length)) { out.push({ name: `outer.${i}`, tensor: self._outer[i] }); }
+    return out;
+}
+/** This rank's optimizers' state on the host, each parameter's entries by its place in `_full`. */
+function Learner.own(self: Learner): Vec<TensorCore.Named> {
+    let out: Vec<TensorCore.Named> = [];
+    for (const m of placed(self.muon.state(), "", self.places[0], self._full[0])) { out.push({ name: `muon.${m.name}`, tensor: m.tensor.host() }); }
+    for (const m of placed(self.adam.state(), "", self.places[1], self._full[1])) { out.push({ name: `adam.${m.name}`, tensor: m.tensor.host() }); }
+    return out;
+}
+/** The entries of `state` under `prefix` (without it) of the parameters in `to`, renamed from their places in `from`
+ * (KIND.N: the N-th of `from`) to their places in `to`; entries of no parameter (Adam's powers) stay. */
+function placed(state: Vec<TensorCore.Named>, prefix: string, from: Vec<i64>, to: Vec<i64>): Vec<TensorCore.Named> {
+    let out: Vec<TensorCore.Named> = [];
+    for (const n of state) {
+        if (!n.name.startsWith(prefix)) { continue; }
+        const rest = n.name.byteSlice(prefix.byteLength, n.name.byteLength); const dot = rest.lastIndexOf(".");
+        if (dot < 0 || dot >= rest.byteLength) { continue; }
+        const kind = rest.byteSlice(0, dot);
+        if (kind === "power") { out.push({ name: rest, tensor: n.tensor }); continue; }
+        const idx = Text.parseI64(rest.byteSlice(dot + 1, rest.byteLength)).valueOr(-1);
+        if (idx < 0 || idx >= from.length) { continue; }
+        const at = to.indexOf(from[idx]);
+        if (at >= 0) { out.push({ name: `${kind}.${at}`, tensor: n.tensor }); }
+    }
+    return out;
+}
+/** DiLoCo's outer step, on every rank at once: the parameters of the last sync move by the mean of the ranks' moves
+ * since, by Nesterov's momentum (rate 0.7, momentum 0.9), and every rank takes them. A run syncs before it is measured
+ * or written, so that every rank holds the model; with no step since the last sync it does nothing. */
+export function Learner.sync(self: mut Learner): void throws string {
+    if (self.owners.length > 0) {
+        // Every rank's optimizer state at the root, which writes the run (Learner.state).
+        let parts: Vec<bytes> = [];
+        try { parts = self.group.collect(TensorCore.toSafetensors(self.own())); } catch (e: Dist.Lost) { throw e.text(); }
+        self._kept = [];
+        for (const p of parts) {
+            for (const n of TensorCore.fromSafetensors(p)) { if (!self._kept.some(k => k.name === n.name)) { self._kept.push(n); } }
+        }
+        return;
+    }
+    self.outer();
+}
+/** DiLoCo's outer step (Learner.sync) after `sync` steps alone. */
+function Learner.outer(self: mut Learner): void throws string {
+    if (self.group.size === 1 || self.rates.sync <= 1 || self._at === self.step) { return; }
+    let moves: Vec<Tensor> = [];
+    for (const i of range(0, self.params.length)) { moves.push(lazy(self._synced[i]).sub(lazy(self.params[i].host())).eval()); }
+    let total: Vec<Tensor> = [];
+    try { total = self.group.sum(moves); } catch (e: Dist.Lost) { throw e.text(); }
+    if (self._outer.length === 0) { self._outer = moves.map((t: Tensor): Tensor => TensorCore.zeros(t.shape)); }
+    const share = s(1 / f64(self.group.size));
+    for (const i of range(0, total.length)) {
+        const move = lazy(total[i]).mul(share);
+        self._outer[i] = lazy(self._outer[i]).mul(s(0.9)).add(move).eval();
+        self._synced[i] = lazy(self._synced[i]).sub(move.add(lazy(self._outer[i]).mul(s(0.9))).mul(s(0.7))).eval();
+        const card = self.params[i].gpu();
+        self.params[i] = card !== undefined ? self._synced[i].on(card) : self._synced[i];
+    }
+    self._at = self.step;
+}
+/** Moves the parameters, whose graph inputs are `p`, down the gradient of `loss`: after `accumulate` calls the mean
+ * of their gradients, over the group, each by its optimizer. The graph's values are dropped first: a vocabulary of
+ * 151,936 makes logits of hundreds of MB, and with them held the optimizers' memory did not fit. */
+export function Learner.descend(self: mut Learner, g: mut Graph, p: Vec<Var>, loss: Var): void throws string {
+    const made = gradients(g.backward(loss), p).map((d: TensorLazy.Lazy): Tensor => d.eval());
+    g.clear();
+    let grads = made.map((t: Tensor): TensorLazy.Lazy => lazy(t));
+    if (self.rates.accumulate > 1) {
+        // The batches' gradients add up where they train; the step takes their mean after the last one.
+        if (self._held.length === 0) { self._held = made; }
+        else { for (const i of range(0, made.length)) { self._held[i] = lazy(self._held[i]).add(grads[i]).eval(); } }
+        self._batches += 1;
+        if (self._batches < self.rates.accumulate) { return; }
+        const share = s(1 / f64(self.rates.accumulate));
+        grads = self._held.map((t: Tensor): TensorLazy.Lazy => lazy(t).mul(share));
+        self._held = []; self._batches = 0;
+    }
+    if (self.group.size > 1 && self.rates.sync > 1 && self._synced.length === 0) {
+        // The first sync's start: the same on every rank, as the run began.
+        self._synced = self.params.map((t: Tensor): Tensor => t.host()); self._at = self.step;
+    }
+    // An owner's gradients summed over the group, and its tensors before its step.
+    let before: Vec<Tensor> = [];
+    if (self.owners.length > 0) {
+        let sums: Vec<Tensor> = [];
+        try { sums = self.group.scatter(grads.map((d: TensorLazy.Lazy): Tensor => d.eval()), self.owners); }
+        catch (e: Dist.Lost) { throw e.text(); }
+        const share = s(1 / f64(self.group.size)); let k: i64 = 0;
+        for (const i of range(0, self.params.length)) {
+            const mine = self.owners[i] === self.group.rank;
+            if (mine) { grads[i] = lazy(sums[k]).mul(share); k += 1; }
+            before.push(mine ? lazy(self.params[i]).eval() : self.params[i]);
+        }
+    }
+    let own: Vec<Tensor> = []; let by: Vec<TensorLazy.Lazy> = [];
+    for (const i of self.places[0]) { own.push(self.params[i]); by.push(grads[i]); }
+    if (own.length > 0) { self.muon.step(own, by); }
+    for (const i of range(0, self.places[0].length)) { self.params[self.places[0][i]] = own[i]; }
+    own = []; by = [];
+    for (const i of self.places[1]) { own.push(self.params[i]); by.push(grads[i]); }
+    if (own.length > 0) { self.adam.step(own, by); }
+    for (const i of range(0, self.places[1].length)) { self.params[self.places[1][i]] = own[i]; }
+    if (self.owners.length > 0) {
+        // Each owner's moves to every rank, in bf16; the owner takes the rounded move too, so every rank holds the
+        // same parameters.
+        let moves: Vec<Tensor> = [];
+        for (const i of range(0, self.params.length)) {
+            moves.push(self.owners[i] === self.group.rank ? lazy(self.params[i]).sub(lazy(before[i])).eval() : self.params[i]);
+        }
+        let moved: Vec<Tensor> = [];
+        try { moved = self.group.gather(moves, self.owners); } catch (e: Dist.Lost) { throw e.text(); }
+        for (const i of range(0, self.params.length)) { self.params[i] = lazy(before[i]).add(lazy(moved[i])).eval(); }
+    }
+    self.step += 1;
+    if (self.step % Math.maxI64(self.rates.sync, 1) === 0) { self.outer(); }
+}
+// ---- Transformer (GPT) ---------------------------------------------------------
+/** A decoder-only transformer as GPT-2 builds one: pre-norm blocks of causal
+ * multi-head attention and a 4x GELU MLP, learned positions, a final norm and
+ * an unbiased head. */
+export type GptConfig = { vocab: i64; context: i64; dim: i64; heads: i64; layers: i64; dropout: f64; };
+const PER_LAYER: i64 = 12;
+function checkGpt(c: GptConfig): void {
+    assert(c.vocab > 0 && c.context > 0 && c.dim > 0 && c.heads > 0 && c.layers >= 0);
+    assert(c.dim % c.heads === 0 && c.dropout >= 0 && c.dropout < 1);
+}
+/** Parameters in order: token and position embeddings; per layer ln1 (w, b), qkv
+ * (w, b), proj (w, b), ln2 (w, b), fc (w, b), fc2 (w, b); final norm (w, b);
+ * head. Weights normal(0, 0.02), biases 0, norms 1 and 0 (GPT-2's start). */
+export function gptInit(k: Key, c: GptConfig): Vec<Tensor> {
+    checkGpt(c);
+    const keys = k.split(2 + 6 * c.layers + 1);
+    let at: i64 = 0;
+    let out: Vec<Tensor> = [];
+    const d = c.dim;
+    out.push(normal02(keys[0], [c.vocab, d])); out.push(normal02(keys[1], [c.context, d]));
+    at = 2;
+    for (const l of range(0, c.layers)) {
+        out.push(TensorCore.ones([d])); out.push(TensorCore.zeros([d]));
+        out.push(normal02(keys[at], [d, 3 * d])); out.push(TensorCore.zeros([3 * d]));
+        out.push(normal02(keys[at + 1], [d, d])); out.push(TensorCore.zeros([d]));
+        out.push(TensorCore.ones([d])); out.push(TensorCore.zeros([d]));
+        out.push(normal02(keys[at + 2], [d, 4 * d])); out.push(TensorCore.zeros([4 * d]));
+        out.push(normal02(keys[at + 3], [4 * d, d])); out.push(TensorCore.zeros([d]));
+        at += 6;
+    }
+    out.push(TensorCore.ones([d])); out.push(TensorCore.zeros([d]));
+    out.push(normal02(keys[at], [d, c.vocab]));
+    return out;
+}
+function normal02(k: Key, shape: Vec<i64>): Tensor {
+    return lazy(TensorRandom.normal(k, shape)).mul(lazy(TensorCore.scalar(0.02))).eval();
+}
+/** What a forward pass gives a caller after each layer, which returns the value the layer goes on with: the stream
+ * (batch * t, dim) after the MLP, as the next layer reads it. A value added there (the gradient of a loss by it tells
+ * where the stream should go), a value read, or a layer of the caller's own. */
+export type Between = (g: mut Graph, layer: i64, value: Var) => Var;
+/** Logits (batch * t, vocab) of the token ids (batch rows of t). `key` draws the dropout masks when training
+ * (c.dropout > 0); `stream` sees each layer's stream (Between). */
+export function gpt(
+    g: mut Graph, c: GptConfig, p: Vec<Var>, ids: Vec<i64>, batch: i64, t: i64, k: Option<Key>,
+    stream: Option<Between> = undefined
+): Var {
+    checkGpt(c);
+    assert(p.length === 5 + c.layers * PER_LAYER);
+    assert(batch > 0 && t > 0 && ids.length === batch * t && t <= c.context);
+    const d = c.dim; const h = c.heads; const hd = d / h;
+    let positions: Vec<i64> = [];
+    for (const b of range(0, batch)) { for (const i of range(0, t)) { positions.push(i); } }
+    const tok = g.embedding(p[0], ids);
+    const pos = g.embedding(p[1], positions);
+    let x = g.add(tok, pos);
+    const scale = 1 / sqrt(f64(hd));
+    let keys: Vec<Key> = [];
+    let rate = 0.0;
+    const key2 = k;
+    if (key2 !== undefined) { keys = key2.split(3 * c.layers); rate = c.dropout; }
+    for (const l of range(0, c.layers)) {
+        const q0 = 2 + l * PER_LAYER;
+        // Attention: q, k, v (batch, t, heads hd) from one projection, the heads side by side.
+        const a = g.layerNorm(x, p[q0], p[q0 + 1], 1.0e-5);
+        const qkv = g.reshape(linear(g, a, p[q0 + 2], p[q0 + 3]), [batch, t, 3 * d]);
+        const q = g.slice(qkv, 2, 0, d); const kk = g.slice(qkv, 2, d, 2 * d); const v = g.slice(qkv, 2, 2 * d, 3 * d);
+        let weights = TensorRandom.key(0u); if (rate > 0) { weights = keys[3 * l]; }
+        const att = g.attention(q, kk, v, scale, true, rate, weights, h);
+        let y = linear(g, g.reshape(att, [batch * t, d]), p[q0 + 4], p[q0 + 5]);
+        if (rate > 0) { y = g.dropout(y, keys[3 * l + 1], rate); }
+        x = g.add(x, y);
+        // MLP.
+        const m = g.layerNorm(x, p[q0 + 6], p[q0 + 7], 1.0e-5);
+        const hidden = g.gelu(linear(g, m, p[q0 + 8], p[q0 + 9]));
+        let z = linear(g, hidden, p[q0 + 10], p[q0 + 11]);
+        if (rate > 0) { z = g.dropout(z, keys[3 * l + 2], rate); }
+        x = g.add(x, z);
+        const seeStream = stream;
+        if (seeStream !== undefined) { x = seeStream(g, l, x); }
+    }
+    const f = 2 + c.layers * PER_LAYER;
+    const out = g.layerNorm(x, p[f], p[f + 1], 1.0e-5);
+    return g.matmul(out, p[f + 2]);
+}
+/** `count` tokens after `prompt`, each the most likely (greedy). Each token runs the whole sequence again through a
+ * new graph (no cache): O(n²) work, for tests and small models; @vok/ai/llm decodes with a key-value cache. */
+export function generate(c: GptConfig, params: Vec<Tensor>, prompt: Vec<i64>, count: i64): Vec<i64> {
+    assert(prompt.length > 0 && prompt.length + count - 1 <= c.context);
+    let ids = prompt; let out: Vec<i64> = [];
+    for (const i of range(0, count)) {
+        let g = graph();
+        const t = ids.length;
+        const last = g.value(g.slice(gpt(g, c, inputs(g, params), ids, 1, t, undefined), 0, t - 1, t)).host();
+        const next = last.argmax()[0];
+        out.push(next); ids = ids.concat([next]);
+    }
+    return out;
+}
+
+/** The parameters on `gpu`. */
+export function onGpu(params: Vec<Tensor>, gpu: Gpu): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const t of params) { out.push(t.on(gpu)); }
+    return out;
+}

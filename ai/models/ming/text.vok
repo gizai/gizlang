@@ -1,0 +1,857 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/ming/text: Ming-Image's conditioning: its language model (a mixture of experts) over the prompt and
+// the 256 query rows, the connector over the query rows, and the projections to the image model's two streams.
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {sha256} from "vok/crypto";
+import {hexEncode, packF32s} from "vok/text";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as Unicode from "vok/unicode";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear, LINEAR_TENSORS, linearFrom, linearOf} from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import {frequencies, frequency} from "../../netops/positions.vok";
+import {TextServer, Words, bf16Of, encoderOf, wordsServer} from "../../llm/conditioning.vok";
+import {visionSize} from "../../llm/vision.vok";
+import {resizedValues} from "../../parts/clip.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import * as Tok from "../../tokenizer.vok";
+import {groupAt, keepGroup, storedOn, weightAt} from "../../weights.vok";
+import {Stack, stack} from "../../parts/stack.vok";
+import {sourceOf} from "../../parts/cache.vok";
+import {ZIMAGE_QUERIES} from "../zimage/model.vok";
+
+// ---- One layer for both language models --------------------------------------------------------------------------
+// Ming-Image's language model (BailingMoE V2: 20 causal layers of 2048, a fused QKV with RMS norms on each query and
+// key head, half of a head turned, a dense MLP in layer 0 and 256 experts after it) and its connector (Qwen2: 28
+// layers of 1536 that see every row, biased Q, K and V, a dense MLP) are one layer's code over these sizes. A layer's
+// linears are INT8 rows (Linears.int8Rows; converted once: convertMingText), its group of the stack: a card holds the
+// layers it has room for and copies the others a layer ahead, so the 39 GB of source weights run as 17 GB beside
+// other models, on a card of 8 GB too.
+/** A language model's sizes: `half` rotary pairs a head, `experts` (0: a dense MLP of `ffn`) of `expert` values each
+ * and one shared expert as large, and whether a row sees only the rows before it. */
+type Shape = {
+    layers: i64; dim: i64; heads: i64; kv: i64; head: i64; half: i64; theta: f64; eps: f64; ffn: i64; normed: bool;
+    causal: bool; experts: i64; expert: i64;
+};
+/** A language model where it runs: each layer's group in `layers` (Layer; a model of experts' dense first layer in
+ * `first`), the final norm's weight, and each MoE layer's router biases cached on the host after its first pass. */
+type Lm = { shape: Shape; first: Option<Stack>; layers: Stack; final: Tensor; biases: Ref<Vec<Vec<Vec<f32>>>>; };
+/** The experts a token's MLP sums, the groups they are chosen in, the groups kept, and the weights' scale. */
+const TOP: i64 = 8; const GROUPS: i64 = 8; const KEPT: i64 = 4; const ROUTED = 2.5;
+/** The first layers of a model of experts whose MLP is dense (BailingMoE's first_k_dense_replace). */
+const DENSE: i64 = 1;
+/** A layer's tensors from its group: the fused QKV and the output linear, the norms (input, before the MLP, and with
+ * `normed` each query and key head's), then a dense MLP's [gate; up] and down, or the routers (the text's weight and
+ * bias, the pictures' weight and bias), the experts' [gate; up] and down (expert e's rows together) and the shared
+ * expert's. */
+type Layer = { qkv: Linear; out: Linear; norms: Vec<Tensor>; routers: Vec<Tensor>; up: Linear; down: Linear; shared: Vec<Linear>; };
+function layerOf(s: Shape, ts: Vec<Tensor>, dense: bool): Layer {
+    let at = 2 * LINEAR_TENSORS; const count = s.normed ? 4 : 2;
+    const norms = ts.slice(at, at + count); at += count;
+    const routers = dense ? [] : ts.slice(at, at + 4); at += routers.length;
+    let shared: Vec<Linear> = [];
+    if (!dense) { shared = [linearFrom(ts, at + 2 * LINEAR_TENSORS), linearFrom(ts, at + 3 * LINEAR_TENSORS)]; }
+    return { qkv: linearFrom(ts, 0), out: linearFrom(ts, LINEAR_TENSORS), norms: norms, routers: routers,
+        up: linearFrom(ts, at), down: linearFrom(ts, at + LINEAR_TENSORS), shared: shared };
+}
+/** Quantized linear l (INT8 or INT4) of BF16 rows x ([n, in]), in F32. */
+function through(l: Linear, x: Tensor): Tensor {
+    const bits = l.weight.dtype() === TensorCore.I4 ? 4 : 8;
+    const a = Linears.int8Rows(x, bits);
+    return l.ofRows(a[0], a[1]).evalIn(TensorCore.F32);
+}
+/** Single-launch grouped INT8/INT4 MoE matmul on CUDA matrix cores: each workgroup computes one 16 x 64 tile of C
+ * (4 warps of 16 x 16, 3-stage async shared memory pipeline) for slice `gid / cBlocks` described in `meta`
+ * ([expert, rowStart, rowEnd] F32 triples), applying row scales `sa`, weight scales `sb`, and optionally per-row
+ * routing weight `by`. */
+function groupedGemmKernel(dtype: i64, withBy: bool): Kernel {
+    const threads: i64 = 128; const aStage: i64 = 16 * 32; const bStage: i64 = 64 * 32; const stages: i64 = 3;
+    let k = K.kernel("moe_grouped_mma", threads);
+    const c = k.buffer("c", K.E_F32);
+    const a = k.buffer("a", K.E_U16);
+    const b = k.buffer("b", K.E_U16);
+    const sa = k.buffer("sa", K.E_F32);
+    const sb = k.buffer("sb", K.E_F32);
+    const meta = k.buffer("meta", K.E_F32);
+    const by = k.buffer("by", K.E_F32);
+    const kk = k.scalar("kk");
+    const n = k.scalar("n");
+    const cBlocks = k.scalar("cBlocks");
+    const as = k.workgroup(dtype, stages * aStage);
+    const bs = k.workgroup(dtype, stages * bStage);
+    const g0 = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5));
+    const sliceIdx = k.udiv(g0, cBlocks); const cBlock = k.urem(g0, cBlocks);
+    const mAt = k.mul(sliceIdx, k.long(3));
+    const expert = k.to(K.I64, k.load(meta, mAt));
+    const rStart = k.to(K.I64, k.load(meta, k.add(mAt, k.long(1))));
+    const rEnd = k.to(K.I64, k.load(meta, k.add(mAt, k.long(2))));
+    const cb = k.mul(cBlock, k.long(64));
+    const wRowBase = k.add(k.mul(expert, n), cb);
+    const slot = (o: i64, p: i64): i64 => k.add(k.shl(o, k.long(5)), k.xor(p, k.and(k.shl(o, k.long(2)), k.long(24))));
+    // Thread copy coordinates for A (64 copies of 8 U16 -> threads < 64) and B (256 copies -> 2 per thread).
+    const ao = k.ushr(t, k.long(2)); const ap = k.shl(k.and(t, k.long(3)), k.long(3));
+    const aRow = k.add(rStart, ao); const aIn = k.lt(aRow, rEnd); const aSlot = slot(ao, ap);
+    const aIsCopier = k.lt(t, k.long(64));
+    let bRows: Vec<i64> = []; let bIns: Vec<i64> = []; let bPs: Vec<i64> = []; let bSlots: Vec<i64> = [];
+    for (const j of range(0, 2)) {
+        const e = k.add(t, k.long(threads * j));
+        const bo = k.ushr(e, k.long(2)); const bp = k.shl(k.and(e, k.long(3)), k.long(3));
+        bRows.push(k.add(wRowBase, bo)); bIns.push(k.lt(k.add(cb, bo), n)); bPs.push(bp); bSlots.push(slot(bo, bp));
+    }
+    const fetch = (stage: i64, stepIdx: i64): void => {
+        const kv = k.shl(stepIdx, k.long(5));
+        const aBase = k.mul(stage, k.long(aStage)); const bBase = k.mul(stage, k.long(bStage));
+        k.when(aIsCopier);
+        const kA = k.add(kv, ap);
+        k.copy(as, k.add(aBase, aSlot), a, k.add(k.mul(aRow, kk), kA), k.and(aIn, k.lt(kA, kk)));
+        k.end();
+        for (const j of range(0, 2)) {
+            const kB = k.add(kv, bPs[j]);
+            k.copy(bs, k.add(bBase, bSlots[j]), b, k.add(k.mul(bRows[j], kk), kB), k.and(bIns[j], k.lt(kB, kk)));
+        }
+    };
+    const steps = k.udiv(k.add(kk, k.long(31)), k.long(32));
+    for (const s of range(0, stages - 1)) {
+        k.when(k.lt(k.long(s), steps)); fetch(k.long(s), k.long(s)); k.end();
+        k.commit();
+    }
+    k.wait(stages - 2); k.barrier();
+    const acc = k.variable(k.mmaZero());
+    const warpColOff = k.mul(warp, k.long(16 * 32));
+    const step = k.repeat(k.long(0), steps, k.long(1));
+    const stage = k.urem(step, k.long(stages));
+    const ahead = k.add(step, k.long(stages - 1));
+    k.when(k.lt(ahead, steps)); fetch(k.urem(ahead, k.long(stages)), ahead); k.end();
+    k.commit();
+    const aOff = k.mul(stage, k.long(aStage));
+    const bOff = k.add(k.mul(stage, k.long(bStage)), warpColOff);
+    const ta0 = k.mmaLoadA(as, aOff, k.long(32), true);
+    const tb0 = k.mmaLoadB(bs, bOff, k.long(32), true);
+    k.set(acc, k.mma(ta0, tb0, k.get(acc)));
+    const ta1 = k.mmaLoadA(as, k.add(aOff, k.long(16)), k.long(32), true);
+    const tb1 = k.mmaLoadB(bs, k.add(bOff, k.long(16)), k.long(32), true);
+    k.set(acc, k.mma(ta1, tb1, k.get(acc)));
+    k.wait(stages - 2); k.barrier();
+    k.next();
+    const sum = k.get(acc); const zero = k.long(0);
+    const colBase = k.add(cb, k.mul(warp, k.long(16)));
+    const wColBase = k.mul(expert, n);
+    for (const r of range(0, 8)) {
+        const row = k.add(rStart, k.mmaRow(r));
+        const col = k.add(colBase, k.mmaCol(r));
+        const ok = k.and(k.lt(row, rEnd), k.lt(col, n));
+        const safeRow = k.select(ok, row, zero);
+        const safeCol = k.select(ok, k.add(wColBase, col), zero);
+        let scale = k.mul(k.load(sa, safeRow), k.load(sb, safeCol));
+        if (withBy) { scale = k.mul(scale, k.load(by, safeRow)); }
+        const val = k.mul(k.mmaGet(sum, r, true), scale);
+        k.when(ok); k.store(c, k.add(k.mul(row, n), col), val); k.end();
+    }
+    return k;
+}
+/** Runs `e` experts' quantized linear `l` ([e * n, k]) over grouped rows `a` (`from[j]..from[j+1]` belong to expert j),
+ * multiplying each output row by `by` when provided. Uses a single CUDA MMA launch where supported, else falls back
+ * per expert. */
+function groupedGemm(
+    l: Linear, a: Vec<Tensor>, from: Vec<i64>, metaGpu: Option<Tensor>, numSlices: i64, e: i64, n: i64,
+    by: Option<Tensor> = undefined
+): Tensor {
+    const pairs = a[0].shape[0]; const gpu = a[0].gpu()!;
+    const out = TensorCore.onDevice([pairs, n], gpu, gpu.bytes(pairs * n * 4), TensorCore.F32);
+    if (pairs === 0) { return out; }
+    const wDtype = l.weight.dtype();
+    const isI8 = wDtype === TensorCore.I8 && K.hasI8Mma(gpu.kind, gpu.arch);
+    const isI4 = wDtype === TensorCore.I4 && K.hasI4Mma(gpu.kind, gpu.arch);
+    const k = a[0].shape[1];
+    const kk = isI4 ? k / 4 : k / 2;
+    if (gpu.kind === "cuda" && (isI8 || isI4) && n % 64 === 0 && kk % 8 === 0 && metaGpu !== undefined) {
+        const elem = isI4 ? K.E_I4X4 : K.E_I8X2;
+        const withBy = by !== undefined;
+        const kernel = gpu.compile(
+            `moe grouped mma ${elem} ${withBy}`, (): Kernel => groupedGemmKernel(elem, withBy)
+        );
+        const cBlocks = n / 64;
+        gpu.launch(kernel, numSlices * cBlocks, 128, [
+            out.address(), a[0].address(), l.weight.address(), a[1].address(), l.scale.address(),
+            metaGpu!.address(), withBy ? by!.address() : a[1].address(),
+            u64(kk), u64(n), u64(cBlocks)
+        ]);
+        return out;
+    }
+    for (const j of range(0, e)) {
+        if (from[j + 1] === from[j]) { continue; }
+        l.rows(j * n, (j + 1) * n).ofRows(a[0].rows(from[j], from[j + 1]), a[1].rows(from[j], from[j + 1]))
+            .evalInto(out.rows(from[j], from[j + 1]));
+    }
+    return by !== undefined ? TensorLazy.lazy(out).mul(TensorLazy.lazy(by!.reshape([pairs, 1]))).eval() : out;
+}
+/** SwiGLU of y ([n, 2 ffn]: the gates, then the ups), in BF16. */
+function gated(y: Tensor, ffn: i64): Tensor {
+    return TensorLazy.lazy(y.slice(1, 0, ffn)).silu().mul(TensorLazy.lazy(y.slice(1, ffn, 2 * ffn))).evalIn(TensorCore.BF16);
+}
+/** x's rows over their RMS times `weight`, in F32. */
+function normed(x: Tensor, weight: Tensor, eps: f64): Tensor { return Rows.rmsNorm(x, weight, eps)[0]; }
+/** The rotary tables ([n, head] each: cos, sin) of rows at `positions` (3 a row: time, height, width; a text row's
+ * are equal): pair f of a head's first `half` pairs turns by its position times theta^(-f / half), a text's as any
+ * rotary; with `video` (Ming-Image's video_rope) the first three quarters of the pairs take the height (even f) and
+ * the width (odd f), the last quarter the time. The values past the pairs do not turn. */
+function turns(s: Shape, positions: Vec<f64>, video: bool, gpu: Gpu): Vec<Tensor> {
+    const n = positions.length / 3; const half = s.half;
+    let cos: Vec<f32> = new Array(n * s.head).fill(1.0); let sin: Vec<f32> = new Array(n * s.head).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const f of range(0, half)) {
+            const axis = !video || f >= half / 4 * 3 ? 0 : 1 + f % 2;
+            const angle = Math.roundF32(Math.roundF32(positions[3 * r + axis]) * Math.roundF32(frequency(s.theta, 2 * half, f)));
+            for (const at of [r * s.head + f, r * s.head + half + f]) { cos[at] = Math.cos(angle); sin[at] = Math.sin(angle); }
+        }
+    }
+    return [TensorCore.fromData([n, s.head], cos).on(gpu), TensorCore.fromData([n, s.head], sin).on(gpu)];
+}
+/** The experts of each of `n` tokens and their weights, from the routers' scores (`logits0` for text rows, `logits1`
+ * for pictured rows, each [n, experts] before the sigmoid) and the routing biases: the KEPT groups of the highest sum
+ * of their two best biased scores, the TOP best biased scores among them, each weighed by its own score over their
+ * sum, times ROUTED. */
+function routedAll(
+    logits: Vec<f32>, off1: i64, bias0: Vec<f32>, bias1: Vec<f32>, pictured: Vec<bool>, n: i64, experts: i64
+): Vec<Vec<f64>> {
+    const each = experts / GROUPS;
+    let ids: Vec<f64> = new Array(n * TOP).fill(0.0);
+    let weights: Vec<f64> = new Array(n * TOP).fill(0.0);
+    let score: Vec<f64> = new Array(experts).fill(0.0);
+    let biased: Vec<f64> = new Array(experts).fill(0.0);
+    let groups: Vec<f64> = new Array(GROUPS).fill(0.0);
+    let openGroups: Vec<i64> = new Array(KEPT).fill(0);
+    let open: Vec<bool> = new Array(GROUPS).fill(false);
+    let taken: Vec<bool> = new Array(experts).fill(false);
+    let chosen: Vec<i64> = new Array(TOP).fill(0);
+    for (const r of range(0, n)) {
+        const pic = pictured[r];
+        const bias = pic ? bias1 : bias0;
+        const base = (pic ? off1 : 0) + r * experts;
+        for (const g of range(0, GROUPS)) {
+            let first = -1.0e30; let second = -1.0e30;
+            const gBase = g * each;
+            for (const j of range(gBase, gBase + each)) {
+                const v = Math.roundF32(1.0 / (1.0 + Math.exp(-f64(logits[base + j]))));
+                const b = Math.roundF32(v + f64(bias[j]));
+                score[j] = v; biased[j] = b; taken[j] = false;
+                if (b > first) { second = first; first = b; } else if (b > second) { second = b; }
+            }
+            groups[g] = first + second;
+            open[g] = false;
+        }
+        for (const k of range(0, KEPT)) {
+            let best: i64 = -1;
+            for (const g of range(0, GROUPS)) { if (!open[g] && (best < 0 || groups[g] > groups[best])) { best = g; } }
+            open[best] = true; openGroups[k] = best;
+        }
+        let sum = 0.0;
+        for (const k of range(0, TOP)) {
+            let best: i64 = -1;
+            for (const gi of range(0, KEPT)) {
+                const gBase = openGroups[gi] * each;
+                for (const j of range(gBase, gBase + each)) {
+                    if (!taken[j] && (best < 0 || biased[j] > biased[best])) { best = j; }
+                }
+            }
+            taken[best] = true; chosen[k] = best; sum += score[best];
+        }
+        const invSum = ROUTED / (sum + 1.0e-20);
+        for (const k of range(0, TOP)) {
+            const j = chosen[k];
+            ids[r * TOP + k] = f64(j); weights[r * TOP + k] = score[j] * invSum;
+        }
+    }
+    return [ids, weights];
+}
+/** The experts' sum for rows m ([n, dim] F32, normed): each row's TOP experts (the pictures' router where `pictured`
+ * marks the row, else the text's), every (row, expert) pair grouped by its expert so an expert runs once over its
+ * rows, plus the shared expert over all of them. */
+function Lm.experts(self: Lm, layerIdx: i64, l: Layer, m: Tensor, pictured: Vec<bool>): Tensor {
+    const s = self.shape; const gpu = m.gpu()!; const n = m.shape[0]; const e = s.experts;
+    const hasPic = pictured.includes(true);
+    let layerBiases = Memory.load(self.biases)[layerIdx];
+    if (layerBiases.length === 0) {
+        layerBiases = [l.routers[1].host().flat(), l.routers[3].host().flat()];
+        let bs = Memory.load(self.biases); bs[layerIdx] = layerBiases; Memory.store(self.biases, bs);
+    }
+    const logits = hasPic
+        ? TensorCore.concat([
+            TensorCore.lazyLinear(m, l.routers[0]).evalIn(TensorCore.F32),
+            TensorCore.lazyLinear(m, l.routers[2]).evalIn(TensorCore.F32)
+        ], 0, TensorCore.F32).host().flat()
+        : TensorCore.lazyLinear(m, l.routers[0]).evalIn(TensorCore.F32).host().flat();
+    const p = routedAll(logits, hasPic ? n * e : 0, layerBiases[0], layerBiases[1], pictured, n, e);
+    // The pairs in their experts' order: pair p is row tokens[p] with the weight by[p]; expert j's are from[j] .. from[j + 1].
+    let lists: Vec<Vec<i64>> = []; for (const _ of range(0, e)) { lists.push([]); }
+    let weight: Vec<Vec<f64>> = []; for (const _ of range(0, e)) { weight.push([]); }
+    for (const r of range(0, n)) {
+        for (const k of range(0, TOP)) { const j = i64(p[0][r * TOP + k]); lists[j].push(r); weight[j].push(p[1][r * TOP + k]); }
+    }
+    let tokens: Vec<i64> = []; let by: Vec<f32> = []; let from: Vec<i64> = [0];
+    let meta: Vec<f32> = [];
+    for (const j of range(0, e)) {
+        const start = tokens.length;
+        for (const r of lists[j]) { tokens.push(r); }
+        for (const w of weight[j]) { by.push(w); }
+        const end = tokens.length;
+        from.push(end);
+        for (let r = start; r < end; r += 16) {
+            meta.push(f64(j)); meta.push(f64(r)); meta.push(f64(Math.minI64(r + 16, end)));
+        }
+    }
+    const pairs = tokens.length; const two = 2 * s.expert; const numSlices = meta.length / 3;
+    const metaGpu: Option<Tensor> = numSlices > 0 ? TensorCore.fromData([meta.length], meta).on(gpu) : undefined;
+    const byGpu: Option<Tensor> = pairs > 0 ? TensorCore.fromData([pairs], by).on(gpu) : undefined;
+    const upBits = l.up.weight.dtype() === TensorCore.I4 ? 4 : 8;
+    const downBits = l.down.weight.dtype() === TensorCore.I4 ? 4 : 8;
+    const a = Linears.int8Rows(m.take(tokens, TensorCore.BF16), upBits);
+    const mid = groupedGemm(l.up, a, from, metaGpu, numSlices, e, two);
+    const b = Linears.int8Rows(gated(mid, s.expert), downBits);
+    const weighed = groupedGemm(l.down, b, from, metaGpu, numSlices, e, s.dim, byGpu);
+    const common = through(l.shared[1], gated(through(l.shared[0], m.cast(TensorCore.BF16)), s.expert));
+    return TensorLazy.lazy(weighed.addRows(tokens, n)).add(TensorLazy.lazy(common)).eval();
+}
+/** Rows x ([n, dim] F32) after layer `l`: attention over the rows turned by `tables` (turns), then the MLP. */
+function Lm.layer(self: Lm, layerIdx: i64, l: Layer, x: Tensor, tables: Vec<Tensor>, pictured: Vec<bool>): Tensor {
+    const s = self.shape; const n = x.shape[0]; const q = s.heads * s.head; const k = s.kv * s.head;
+    const qkv = through(l.qkv, normed(x, l.norms[0], s.eps).cast(TensorCore.BF16));
+    let queries = qkv.slice(1, 0, q).reshape([n * s.heads, s.head]);
+    let keys = qkv.slice(1, q, q + k).reshape([n * s.kv, s.head]);
+    if (s.normed) { queries = normed(queries, l.norms[2], s.eps); keys = normed(keys, l.norms[3], s.eps); }
+    queries = Attention.rotated(queries, tables[0], tables[1], s.half, false, s.heads);
+    keys = Attention.rotated(keys, tables[0], tables[1], s.half, false, s.kv);
+    const seen = Attention.attended(
+        queries.reshape([1, n, q]), keys.reshape([1, n, k]), qkv.slice(1, q + k, q + 2 * k).reshape([1, n, k]),
+        1.0 / Math.sqrt(f64(s.head)), s.causal, 0.0, TensorRandom.key(0u), 0, true, s.heads
+    )[0].reshape([n, q]);
+    const y = TensorLazy.lazy(x).add(TensorLazy.lazy(through(l.out, seen.cast(TensorCore.BF16)))).eval();
+    const m = normed(y, l.norms[1], s.eps);
+    const mlp = l.routers.length > 0 ? self.experts(layerIdx, l, m, pictured)
+        : through(l.down, gated(through(l.up, m.cast(TensorCore.BF16)), s.ffn));
+    return TensorLazy.lazy(y).add(TensorLazy.lazy(mlp)).eval();
+}
+/** Rows x through the model: the states `kept` asks for (state i is layer i's input; the last, `layers`, is the
+ * final norm's output), in their order. */
+function Lm.states(self: Lm, x0: Tensor, tables: Vec<Tensor>, pictured: Vec<bool>, kept: Vec<i64>): Vec<Tensor> throws string {
+    const s = self.shape; let x = x0; let out: Vec<Tensor> = [];
+    const first = self.first; const apart = first === undefined ? 0 : 1;
+    if (first !== undefined) {
+        if (kept.includes(0)) { out.push(x); }
+        x = self.layer(0, layerOf(s, first.whole(), true), x, tables, pictured);
+    }
+    let pass = self.layers.pass();
+    const g = self.layers.gpu;
+    // The pass ends whatever the layers throw: an open pass kept its slots and its copies in flight.
+    try {
+        for (const i of range(apart, s.layers)) {
+            if (kept.includes(i)) { out.push(x); }
+            x = self.layer(i - apart, layerOf(s, pass.at(i - apart), s.experts === 0), x, tables, pictured);
+            if (g !== undefined) { Task.pause(); g!.enter(); }
+        }
+    } finally { pass.end(); }
+    if (kept.includes(s.layers)) { out.push(normed(x, self.final, s.eps)); }
+    return out;
+}
+/** A weight matrix of a file's linears `names` one after the other (BF16 where it runs), as an INT8 or INT4 linear
+ * with the biases `biases` (none: no bias). */
+function fused(named: Map<string, Stored>, names: Vec<string>, biases: Vec<string>, gpu: Gpu, bits: i64 = 8): Vec<Tensor> throws string {
+    const some: Option<Gpu> = gpu;
+    let rows: Vec<Tensor> = []; for (const name of names) { rows.push(weightAt(named, `${name}.weight`, some, true)); }
+    const w = rows.length === 1 ? rows[0] : TensorCore.concat(rows, 0, TensorCore.BF16);
+    let b: Vec<Tensor> = []; for (const name of biases) { b.push(weightAt(named, `${name}.bias`, some, false)); }
+    const bias = b.length === 0 ? TensorCore.fromData([0], []) : TensorCore.concat(b, 0).reshape([1, w.shape[0]]);
+    return linearOf(w, bias).quantized(bits).tensors();
+}
+/** Layer `i`'s group (Layer) of the language model of `s` from the source tensors `named` under `prefix`: `dense`
+ * says its MLP is dense, `bailing` reads BailingMoE's names, else Qwen2's. */
+function groupOf(
+    named: Map<string, Stored>, prefix: string, s: Shape, i: i64, dense: bool, bailing: bool, gpu: Gpu,
+    expertBits: i64 = 8
+): Vec<Tensor> throws string {
+    const some: Option<Gpu> = gpu; const p = `${prefix}layers.${i}.`;
+    const at = bailing ? `${p}attention.` : `${p}self_attn.`;
+    const qkv = bailing ? [`${at}query_key_value`] : [`${at}q_proj`, `${at}k_proj`, `${at}v_proj`];
+    let group = fused(named, qkv, bailing ? [] : qkv, gpu);
+    const add = (names: Vec<string>, bits: i64 = 8): void throws string => {
+        for (const t of fused(named, names, [], gpu, bits)) { group.push(t); }
+    };
+    add([bailing ? `${at}dense` : `${at}o_proj`]);
+    for (const n of ["input_layernorm", "post_attention_layernorm"]) { group.push(weightAt(named, `${p}${n}.weight`, some, false)); }
+    if (s.normed) { for (const n of ["q_norm", "k_norm"]) { group.push(weightAt(named, `${at}${n}.weight`, some, false)); } }
+    const mlp = (m: string): Vec<string> => [`${m}gate_proj`, `${m}up_proj`];
+    if (dense) { add(mlp(`${p}mlp.`)); add([`${p}mlp.down_proj`]); return group; }
+    for (const router of ["gate", "image_gate"]) {
+        group.push(weightAt(named, `${p}mlp.${router}.weight`, some, false));
+        group.push(weightAt(named, `${p}mlp.${router}.expert_bias`, some, false));
+    }
+    let ups: Vec<string> = []; let downs: Vec<string> = [];
+    for (const e of range(0, s.experts)) {
+        for (const m of mlp(`${p}mlp.experts.${e}.`)) { ups.push(m); }
+        downs.push(`${p}mlp.experts.${e}.down_proj`);
+    }
+    add(ups, expertBits); add(downs, expertBits); add(mlp(`${p}mlp.shared_experts.`)); add([`${p}mlp.shared_experts.down_proj`]);
+    return group;
+}
+/** The language model `name` of `s` from a converted folder (convertMingText: a file a layer, its group), its layers
+ * after `before`'s in the card's plan (none: a stack of its own). A model of experts has its dense first layer in
+ * a stack of its own: a stack places its groups as equal ones, and that layer is a twentieth of an experts' layer. */
+function loadLm(folder: string, name: string, s: Shape, final: Tensor, gpu: Gpu, before: Option<Stack>): Lm throws string {
+    const some: Option<Gpu> = gpu; const title = `Ming-Image ${name}`; const apart = s.experts > 0 ? DENSE : 0;
+    const layers = before !== undefined ? before.after(title, s.layers) : stack(some, title, s.layers - apart, SPARE);
+    const first = apart > 0 ? layers.beside(`${title}'s dense layer`, apart) : undefined;
+    for (const i of range(0, s.layers)) {
+        const path = layerFile(folder, name, i);
+        (first !== undefined && i < apart ? first : layers).make(sourceOf(path), (): Vec<Tensor> throws string => groupAt(path, gpu), true);
+    }
+    let emptyBiases: Vec<Vec<Vec<f32>>> = [];
+    for (const _ of range(0, s.layers - apart)) { emptyBiases.push([]); }
+    return { shape: s, first: first, layers: layers, final: final, biases: Memory.create(emptyBiases) };
+}
+/** The file of layer `i` of language model `name` in a converted folder. */
+function layerFile(folder: string, name: string, i: i64): string { return `${folder}/${name}-${i < 10 ? "0" : ""}${i}.safetensors`; }
+
+// ---- Ming-Image's vision tower (Qwen2.5-VL ViT + BailingMM2 linear_proj) -------------------------------------------
+/** Target pixel area and side multiple for Ming-Image's vision encoder (smart_resize: 672 x 672, factor 28). */
+export const VISION_PIXELS: i64 = 451584; export const VISION_UNIT: i64 = 28;
+const VISION_FILE = "vision.safetensors";
+const VISION_DEPTH: i64 = 32; const VISION_DIM: i64 = 1280; const VISION_HEADS: i64 = 16; const VISION_HEAD: i64 = 80;
+const VISION_HALF: i64 = 40; const VISION_FFN: i64 = 3456; const VISION_PATCH: i64 = 14; const VISION_WINDOW: i64 = 4;
+const VISION_TENSORS: i64 = 10;
+const CLIP_MEAN: Vec<f64> = [0.48145466, 0.4578275, 0.40821073];
+const CLIP_STD: Vec<f64> = [0.26862954, 0.26130258, 0.27577711];
+/** One cached picture's embeddings (keyed by shape and pixel SHA-256). */
+type CachedPicture = { key: string; seen: SeenPicture; bytes: i64; };
+const VISION_CACHE_BYTES: i64 = 256 << 20;
+/** Ming-Image's vision encoder: the pre-summed patch projection on GPU (1.5 MB), the 32 ViT blocks + merger/proj
+ * staged in a Stack (0 VRAM when idle), and an LRU host cache of encoded reference pictures. */
+type MingVision = { gpu: Gpu; patch: Tensor; blocks: Stack; cache: Ref<Vec<CachedPicture>>; };
+/** One encoded picture: its L2-normalized [gridH * gridW, 2048] embeddings on the host and merged grid dimensions. */
+type SeenPicture = { embeds: Vec<f32>; gridH: i64; gridW: i64; };
+/** Whether `folder` holds the converted vision tower (convertMingVision's). */
+export function mingVisionHere(folder: string): bool { return sys.exists(`${folder}/${VISION_FILE}`); }
+/** Converts Ming-Image's Qwen2.5-VL vision tower and linear_proj from `from`/mllm to `to`/vision.safetensors. */
+export function convertMingVision(from: string, to: string, gpu: Gpu): void throws string {
+    const some: Option<Gpu> = gpu;
+    const lm = Safetensors.byName(Safetensors.storedTensors(`${from}/mllm`));
+    if (!lm.has("vision.patch_embed.proj.weight") || !lm.has("linear_proj.0.weight")) {
+        throw `${from}: no Ming-Image vision tower in mllm`;
+    }
+    sys.makeDirectories(to).mapErr(x => x.message());
+    // Sum temporal_patch_size = 2 axis of [1280, 3, 2, 14, 14] -> [1280, 588] BF16 for still images.
+    const ps = Safetensors.found(lm, "vision.patch_embed.proj.weight");
+    const pw = ps.read(0, ps.count());
+    let patch: Vec<f32> = new Array(VISION_DIM * 588).fill(0.0);
+    for (const o of range(0, VISION_DIM)) {
+        for (const c of range(0, 3)) {
+            const srcBase = (o * 3 + c) * 392; const dstBase = (o * 3 + c) * 196;
+            for (const j of range(0, 196)) {
+                patch[dstBase + j] = Math.roundF32(f64(pw[srcBase + j]) + f64(pw[srcBase + 196 + j]));
+            }
+        }
+    }
+    const row = (name: string): Tensor throws string => {
+        const t = weightAt(lm, name, some, false); return t.reshape([1, t.shape[0]]);
+    };
+    let all: Vec<Tensor> = [
+        placedOn(TensorCore.fromData([VISION_DIM, 588], patch), some).cast(TensorCore.BF16),
+        weightAt(lm, "vision.merger.ln_q.weight", some, false),
+        weightAt(lm, "vision.merger.mlp.0.weight", some, true), row("vision.merger.mlp.0.bias"),
+        weightAt(lm, "vision.merger.mlp.2.weight", some, true), row("vision.merger.mlp.2.bias"),
+        weightAt(lm, "linear_proj.0.weight", some, true), row("linear_proj.0.bias"),
+        weightAt(lm, "linear_proj.2.weight", some, true), row("linear_proj.2.bias")
+    ];
+    for (const i of range(0, VISION_DEPTH)) {
+        const b = `vision.blocks.${i}.`;
+        all.push(weightAt(lm, `${b}attn.qkv.weight`, some, true));
+        all.push(row(`${b}attn.qkv.bias`));
+        all.push(weightAt(lm, `${b}attn.proj.weight`, some, true));
+        all.push(row(`${b}attn.proj.bias`));
+        all.push(weightAt(lm, `${b}norm1.weight`, some, false));
+        all.push(weightAt(lm, `${b}norm2.weight`, some, false));
+        const gateW = weightAt(lm, `${b}mlp.gate_proj.weight`, some, true);
+        const upW = weightAt(lm, `${b}mlp.up_proj.weight`, some, true);
+        all.push(TensorCore.concat([gateW, upW], 0, TensorCore.BF16));
+        const gateB = weightAt(lm, `${b}mlp.gate_proj.bias`, some, false);
+        const upB = weightAt(lm, `${b}mlp.up_proj.bias`, some, false);
+        all.push(TensorCore.concat([gateB, upB], 0).reshape([1, 2 * VISION_FFN]));
+        all.push(weightAt(lm, `${b}mlp.down_proj.weight`, some, true));
+        all.push(row(`${b}mlp.down_proj.bias`));
+    }
+    keepGroup(`${to}/${VISION_FILE}`, all);
+}
+/** Loads the converted vision tower from `folder`/vision.safetensors, placed after `before` so it never evicts the
+ * language model or connector. */
+function loadMingVision(folder: string, gpu: Gpu, before: Stack): MingVision throws string {
+    const some: Option<Gpu> = gpu;
+    const path = `${folder}/${VISION_FILE}`;
+    const by = Safetensors.byName(Safetensors.storedIn(path));
+    const at = (idx: i64, linear: bool): Tensor throws string => storedOn(Safetensors.found(by, `${idx}`), some, linear);
+    const patch = at(0, true);
+    const src = sourceOf(path);
+    const blocks = before.after("Ming-Image vision", VISION_DEPTH + 1);
+    const linearBlock: Vec<bool> = [true, false, true, false, false, false, true, false, true, false];
+    for (const i of range(0, VISION_DEPTH)) {
+        const base = VISION_TENSORS + i * VISION_TENSORS;
+        blocks.make(`${src}:b${i}`, (): Vec<Tensor> throws string => {
+            let ts: Vec<Tensor> = [];
+            for (const j of range(0, VISION_TENSORS)) { ts.push(at(base + j, linearBlock[j])); }
+            return ts;
+        }, true);
+    }
+    const linearHead: Vec<bool> = [false, true, false, true, false, true, false, true, false];
+    blocks.make(`${src}:head`, (): Vec<Tensor> throws string => {
+        let ts: Vec<Tensor> = [];
+        for (const j of range(0, 9)) { ts.push(at(1 + j, linearHead[j])); }
+        return ts;
+    }, true);
+    const noCache: Vec<CachedPicture> = [];
+    return { gpu: gpu, patch: patch, blocks: blocks, cache: Memory.create(noCache) };
+}
+/** Looks up cached embeddings for `key`, promoting hits to most-recently-used. */
+function MingVision.cached(self: MingVision, key: string): Option<SeenPicture> {
+    let cached = Memory.load(self.cache);
+    for (const i of range(0, cached.length)) {
+        if (cached[i].key !== key) { continue; }
+        const hit = cached[i];
+        if (i + 1 < cached.length) { cached.splice(i, 1); cached.push(hit); Memory.store(self.cache, cached); }
+        return hit.seen;
+    }
+    return undefined;
+}
+/** Stores `seen` under `key`, evicting oldest entries past VISION_CACHE_BYTES. */
+function MingVision.remember(self: MingVision, key: string, seen: SeenPicture): void {
+    let all = Memory.load(self.cache).filter(c => c.key !== key);
+    all.push({ key: key, seen: seen, bytes: 4 * seen.embeds.length });
+    let total: i64 = 0; for (const c of all) { total += c.bytes; }
+    while (all.length > 1 && total > VISION_CACHE_BYTES) { total -= all[0].bytes; all.splice(0, 1); }
+    Memory.store(self.cache, all);
+}
+/** Encodes RGB picture `picture` ([3, h, w] in [0, 1] on host) into L2-normalized [mh * mw, 2048] embeddings, reusing
+ * cached embeddings for identical reference pictures. */
+function MingVision.see(self: MingVision, picture: Tensor): SeenPicture throws string {
+    const g = self.gpu;
+    const h = picture.shape[1]; const w = picture.shape[2];
+    const sz = visionSize(w, h, VISION_PIXELS, VISION_PIXELS, VISION_UNIT);
+    const ow = sz[0]; const oh = sz[1];
+    let pix = picture.shape[0] === 3 ? picture.flat() : picture.slice(0, 0, 3).flat();
+    let raw = utf8(`${h}x${w}:`);
+    packF32s(raw, pix);
+    const key = hexEncode(sha256(raw));
+    const hit = self.cached(key);
+    if (hit !== undefined) { return hit!; }
+    if (oh !== h || ow !== w) {
+        pix = resizedValues(pix, 3, h, w, oh, ow, "bicubic");
+        for (const i of range(0, pix.length)) { pix[i] = Math.min(1.0, Math.max(0.0, f64(pix[i]))); }
+    }
+    const gh = oh / VISION_PATCH; const gw = ow / VISION_PATCH;
+    const mh = gh / 2; const mw = gw / 2; const n = gh * gw; const merged = mh * mw;
+    // Partition merged 2x2 groups into window-size classes so windowed attention batches each size in one launch.
+    const fullRows = mh / VISION_WINDOW; const fullCols = mw / VISION_WINDOW;
+    const remRow = mh % VISION_WINDOW; const remCol = mw % VISION_WINDOW;
+    let order: Vec<i64> = []; let groups: Vec<Vec<i64>> = [];
+    const addClass = (yFrom: i64, yCount: i64, yStep: i64, xFrom: i64, xCount: i64, xStep: i64): void => {
+        if (yCount <= 0 || xCount <= 0 || yStep <= 0 || xStep <= 0) { return; }
+        const startRaw = order.length * 4;
+        for (const wr of range(0, yCount)) {
+            for (const wc of range(0, xCount)) {
+                for (const dy of range(0, yStep)) {
+                    for (const dx of range(0, xStep)) {
+                        order.push((yFrom + wr * yStep + dy) * mw + (xFrom + wc * xStep + dx));
+                    }
+                }
+            }
+        }
+        const countRaw = order.length * 4 - startRaw;
+        groups.push([startRaw, countRaw, yStep * xStep * 4]);
+    };
+    addClass(0, fullRows, VISION_WINDOW, 0, fullCols, VISION_WINDOW);
+    addClass(0, fullRows, VISION_WINDOW, fullCols * VISION_WINDOW, remCol > 0 ? 1 : 0, remCol);
+    addClass(fullRows * VISION_WINDOW, remRow > 0 ? 1 : 0, remRow, 0, fullCols, VISION_WINDOW);
+    addClass(fullRows * VISION_WINDOW, remRow > 0 ? 1 : 0, remRow, fullCols * VISION_WINDOW, remCol > 0 ? 1 : 0, remCol);
+    // Build raw patches [n, 588] and 2D split-half RoPE tables [n, 80] in window-class order.
+    const quarter = VISION_HALF / 2;
+    const freqs = frequencies(10000.0, VISION_HALF);
+    let patches: Vec<f32> = new Array(n * 588).fill(0.0);
+    let cos: Vec<f32> = new Array(n * VISION_HEAD).fill(1.0);
+    let sin: Vec<f32> = new Array(n * VISION_HEAD).fill(0.0);
+    let rowIdx: i64 = 0;
+    for (const mIdx of order) {
+        const my = mIdx / mw; const mx = mIdx % mw;
+        for (const iy of range(0, 2)) {
+            for (const ix of range(0, 2)) {
+                const py = 2 * my + iy; const px = 2 * mx + ix;
+                const pBase = rowIdx * 588;
+                for (const c of range(0, 3)) {
+                    const mean = CLIP_MEAN[c]; const invStd = 1.0 / CLIP_STD[c];
+                    const cOff = c * 196; const planeOff = c * oh * ow;
+                    for (const y of range(0, VISION_PATCH)) {
+                        const imgRow = planeOff + (py * VISION_PATCH + y) * ow + px * VISION_PATCH;
+                        const dstRow = pBase + cOff + y * VISION_PATCH;
+                        for (const x of range(0, VISION_PATCH)) {
+                            patches[dstRow + x] = Math.roundF32((f64(pix[imgRow + x]) - mean) * invStd);
+                        }
+                    }
+                }
+                for (const j of range(0, quarter)) {
+                    const f = Math.roundF32(freqs[j]);
+                    const ay = Math.roundF32(f64(py) * f); const ax = Math.roundF32(f64(px) * f);
+                    const cy = Math.cos(ay); const sy = Math.sin(ay);
+                    const cx = Math.cos(ax); const sx = Math.sin(ax);
+                    const base = rowIdx * VISION_HEAD;
+                    cos[base + j] = cy; sin[base + j] = sy;
+                    cos[base + VISION_HALF + j] = cy; sin[base + VISION_HALF + j] = sy;
+                    cos[base + quarter + j] = cx; sin[base + quarter + j] = sx;
+                    cos[base + VISION_HALF + quarter + j] = cx; sin[base + VISION_HALF + quarter + j] = sx;
+                }
+                rowIdx += 1;
+            }
+        }
+    }
+    const cosGpu = TensorCore.fromData([n, VISION_HEAD], cos).on(g);
+    const sinGpu = TensorCore.fromData([n, VISION_HEAD], sin).on(g);
+    const pGpu = TensorCore.fromData([n, 588], patches).on(g).cast(TensorCore.BF16);
+    let x = TensorCore.lazyMatmulIn(pGpu, false, self.patch, true, TensorCore.F32).eval();
+    let pass = self.blocks.pass();
+    let projected = x;
+    try {
+        for (const i of range(0, VISION_DEPTH)) {
+            const b = pass.at(i);
+            const full = i === 7 || i === 15 || i === 23 || i === 31;
+            const qkv = Rows.affine(normed(x, b[4], 1.0e-6).cast(TensorCore.BF16), b[0], b[1], -1);
+            const qk = Attention.rotated(
+                qkv.slice(1, 0, 2 * VISION_DIM).reshape([n * 2 * VISION_HEADS, VISION_HEAD]),
+                cosGpu, sinGpu, VISION_HALF, false, 2 * VISION_HEADS
+            ).reshape([n, 2 * VISION_DIM]);
+            const qkvR = TensorCore.concat([qk, qkv.slice(1, 2 * VISION_DIM, 3 * VISION_DIM)], 1, TensorCore.BF16);
+            let att = qkvR;
+            if (full) {
+                att = Attention.attendedRows(qkvR, VISION_HEADS, VISION_HEAD, false, 0);
+            } else if (groups.length === 1) {
+                att = Attention.attendedRows(qkvR, VISION_HEADS, VISION_HEAD, false, groups[0][2]);
+            } else {
+                let parts: Vec<Tensor> = [];
+                for (const gr of groups) {
+                    parts.push(Attention.attendedRows(qkvR.rows(gr[0], gr[0] + gr[1]), VISION_HEADS, VISION_HEAD, false, gr[2]));
+                }
+                att = TensorCore.concat(parts, 0, TensorCore.BF16);
+            }
+            x = TensorLazy.lazy(x).add(TensorLazy.lazy(Rows.affine(att, b[2], b[3], -1))).eval();
+            const m = normed(x, b[5], 1.0e-6).cast(TensorCore.BF16);
+            const u = gated(Rows.affine(m, b[6], b[7], -1), VISION_FFN);
+            x = TensorLazy.lazy(x).add(TensorLazy.lazy(Rows.affine(u, b[8], b[9], -1))).eval();
+            if ((i + 1) % 4 === 0) { Task.pause(); g.enter(); }
+        }
+        const hd = pass.at(VISION_DEPTH);
+        let y = normed(x, hd[0], 1.0e-6).reshape([merged, 4 * VISION_DIM]).cast(TensorCore.BF16);
+        y = TensorLazy.lazy(Rows.affine(y, hd[1], hd[2], -1)).geluErf().evalIn(TensorCore.BF16);
+        y = Rows.affine(y, hd[3], hd[4], -1).cast(TensorCore.BF16);
+        let inv: Vec<i64> = new Array(merged).fill(0);
+        for (const k of range(0, merged)) { inv[order[k]] = k; }
+        y = y.take(inv, TensorCore.BF16);
+        y = TensorLazy.lazy(Rows.affine(y, hd[5], hd[6], -1)).geluErf().evalIn(TensorCore.BF16);
+        projected = Rows.affine(y, hd[7], hd[8], -1).host();
+    } finally { pass.end(); }
+    const dim = MODEL.dim;
+    let out = projected.flat();
+    for (const r of range(0, merged)) {
+        const base = r * dim; let sq = 0.0;
+        for (const j of range(0, dim)) { const v = f64(out[base + j]); sq += v * v; }
+        const invNorm = 1.0 / Math.max(Math.sqrt(sq), 1.0e-12);
+        for (const j of range(0, dim)) { out[base + j] = Math.roundF32(f64(out[base + j]) * invNorm); }
+    }
+    const result: SeenPicture = { embeds: out, gridH: mh, gridW: mw };
+    self.remember(key, result);
+    return result;
+}
+
+// ---- Ming-Image's text ---------------------------------------------------------------------------------------------
+/** What the encoder's work takes on the card beside a layer: a prompt's rows, their attention and the experts' pairs. */
+const SPARE: i64 = 1 << 30;
+/** The query rows, the tokens around them and the row they fill, and the states the prompt's rows are read at. */
+const QUERIES: i64 = ZIMAGE_QUERIES; const PATCH: i64 = 157157; const STATES: Vec<i64> = [5, 12, 20];
+/** The tokens the encoder reads under (fits up to 4 reference images plus prompt and 256 queries). */
+const CONTEXT: i64 = 4096;
+/** What the prompt is wrapped in (the reference's chat template, thinking off). */
+const SYSTEM = "<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|><role>HUMAN</role>";
+const ANSWER = "<|role_end|><role>ASSISTANT</role>";
+/** The two language models' sizes. */
+const MODEL: Shape = {
+    layers: 20, dim: 2048, heads: 16, kv: 4, head: 128, half: 32, theta: 600000.0, eps: 1.0e-6, ffn: 5120,
+    normed: true, causal: true, experts: 256, expert: 512
+};
+const CONNECTOR: Shape = {
+    layers: 28, dim: 1536, heads: 12, kv: 2, head: 128, half: 64, theta: 1000000.0, eps: 1.0e-6, ffn: 8960,
+    normed: false, causal: false, experts: 0, expert: 0
+};
+/** The ends' file of a converted folder (ENDS: the tensors' order in it) and its tokenizer. */
+const ENDS = "ends.safetensors"; const TOKENIZER = "tokenizer.json";
+/** Ming-Image's text encoder on a GPU (loadMingText): the language model, the connector, the optional vision tower,
+ * the token embeddings in their file (with a host cache), the learned query rows, and the projections. */
+export type MingText = {
+    gpu: Gpu; tokenizer: Tok.Tokenizer; embed: Stored; tokens: Ref<Map<i64, Vec<f32>>>; queries: Vec<f32>;
+    model: Lm; connector: Lm; vision: Option<MingVision>; small: Vec<Tensor>;
+};
+/** Whether `folder` is a converted text encoder (convertMingText's). */
+export function mingTextHere(folder: string): bool { return sys.exists(`${folder}/${ENDS}`); }
+/** Converts the text encoder of a Ming-Image folder `from` (the repository's mllm, connector and mlp folders: 39 GB
+ * of BF16 and F32) to folder `to` on `gpu`, as it runs: each layer's linears quantized in a file of its own,
+ * the vision tower in vision.safetensors, the ends (the final norms, the projections, the query rows, the token
+ * embeddings) in one, and the tokenizer. The ends are written last: a folder with them is whole. */
+export function convertMingText(from: string, to: string, gpu: Gpu, expertBits: i64 = 8): void throws string {
+    const some: Option<Gpu> = gpu;
+    const lm = Safetensors.byName(Safetensors.storedTensors(`${from}/mllm`));
+    const bridge = Safetensors.byName(Safetensors.storedTensors(`${from}/connector`));
+    const heads = Safetensors.byName(Safetensors.storedIn(`${from}/mlp/model.safetensors`));
+    if (!heads.has("proj_directvlm.1.weight") || !lm.has("model.model.word_embeddings.weight")) {
+        throw `${from}: not Ming-Image's text encoder`;
+    }
+    sys.makeDirectories(to).mapErr(x => x.message());
+    for (const i of range(0, MODEL.layers)) {
+        keepGroup(layerFile(to, "model", i), groupOf(lm, "model.model.", MODEL, i, i < DENSE, true, gpu, expertBits));
+    }
+    for (const i of range(0, CONNECTOR.layers)) {
+        keepGroup(layerFile(to, "connector", i), groupOf(bridge, "model.", CONNECTOR, i, true, false, gpu));
+    }
+    if (lm.has("vision.patch_embed.proj.weight")) { convertMingVision(from, to, gpu); }
+    let ends: Vec<Tensor> = [
+        weightAt(lm, "model.model.norm.weight", some, false), weightAt(bridge, "model.norm.weight", some, false),
+        weightAt(heads, "proj_directvlm.0.weight", some, false)
+    ];
+    for (const name of ["proj_directvlm.1", "proj_in", "proj_out"]) {
+        ends.push(weightAt(heads, `${name}.weight`, some, true)); ends.push(weightAt(heads, `${name}.bias`, some, false));
+    }
+    ends.push(weightAt(heads, "query_tokens_dict.16x16", some, false));
+    ends.push(weightAt(lm, "model.model.word_embeddings.weight", some, true));
+    sys.copyFile(`${from}/mllm/${TOKENIZER}`, `${to}/${TOKENIZER}`).mapErr(x => x.message());
+    keepGroup(`${to}/${ENDS}`, ends);
+}
+/** The text encoder of a converted folder (convertMingText) on `gpu`. */
+export function loadMingText(folder: string, gpu: Gpu): MingText throws string {
+    const some: Option<Gpu> = gpu;
+    if (!mingTextHere(folder)) { throw `${folder}: not Ming-Image's converted text encoder (no ${ENDS})`; }
+    const ends = Safetensors.byName(Safetensors.storedIn(`${folder}/${ENDS}`));
+    const at = (i: i64, linear: bool): Tensor throws string => weightAt(ends, `${i}`, some, linear);
+    const tokenizer = Tok.parse(string(sys.readFile(`${folder}/${TOKENIZER}`).mapErr(x => x.message())));
+    const model = loadLm(folder, "model", MODEL, at(0, false), gpu, undefined);
+    const connector = loadLm(folder, "connector", CONNECTOR, at(1, false), gpu, model.layers);
+    const vision: Option<MingVision> = mingVisionHere(folder) ? loadMingVision(folder, gpu, connector.layers) : undefined;
+    const small = [at(2, false), at(3, true), at(4, false), at(5, true), at(6, false), at(7, true), at(8, false)];
+    return { gpu: gpu, tokenizer: tokenizer, embed: Safetensors.found(ends, "10"),
+        tokens: Memory.create(new Map<i64, Vec<f32>>()),
+        queries: Safetensors.found(ends, "9").read(0, QUERIES * MODEL.dim),
+        model: model, connector: connector, vision: vision, small: small };
+}
+/** Reads token embedding `id` from the host cache or from `ends.safetensors`. */
+function MingText.tokenEmbed(self: MingText, id: i64): Vec<f32> {
+    const hit = Memory.load(self.tokens).get(id);
+    if (hit !== undefined) { return hit!; }
+    const dim = self.model.shape.dim;
+    const v = self.embed.read(id * dim, dim);
+    let cache = Memory.load(self.tokens);
+    if (cache.size < 4096) { cache.set(id, v); Memory.store(self.tokens, cache); }
+    return v;
+}
+/** The text (and optional reference pictures, [3, h, w] in [0, 1]) of `prompt` for Ming-Image's image model
+ * ([QUERIES + tokens, 3840] f32 on the host, BF16 values): the query rows' stream (2560 values, zeros after them:
+ * the language model's last state at the query rows, through the connector), then the prompt's (its rows at STATES
+ * side by side, over their RMS, projected). */
+export function MingText.encode(self: MingText, prompt: string, pictures: Vec<Tensor> = []): Tensor throws string {
+    const g = self.gpu; const dim = self.model.shape.dim;
+    let seen: Vec<SeenPicture> = [];
+    if (pictures.length > 0) {
+        if (self.vision === undefined) { throw "Ming-Image's text encoder has no vision tower (vision.safetensors)"; }
+        for (const p of pictures) { seen.push(self.vision!.see(p)); }
+    }
+    let rows: Vec<f32> = []; let positions: Vec<f64> = []; let pictured: Vec<bool> = [];
+    let stIdx: i64 = 0; let count: i64 = 0;
+    const pushToken = (id: i64): void => {
+        for (const v of self.tokenEmbed(id)) { rows.push(v); }
+        const t = f64(stIdx);
+        positions.push(t); positions.push(t); positions.push(t);
+        pictured.push(false);
+        stIdx += 1; count += 1;
+    };
+    if (seen.length === 0) {
+        for (const id of self.tokenizer.tokens(SYSTEM + prompt + ANSWER)) { pushToken(id); }
+    } else {
+        for (const id of self.tokenizer.tokens(SYSTEM)) { pushToken(id); }
+        const nl = self.tokenizer.tokens("\n");
+        for (const s of seen) {
+            pushToken(PATCH + 1);
+            const tVal = f64(stIdx);
+            const halfH = (s.gridH - 1) / 2; const halfW = (s.gridW - 1) / 2;
+            const m = s.gridH * s.gridW;
+            for (const idx of range(0, m)) {
+                const r = idx / s.gridW; const c = idx % s.gridW;
+                const base = idx * dim;
+                for (const j of range(0, dim)) { rows.push(s.embeds[base + j]); }
+                positions.push(tVal);
+                positions.push(tVal + f64(r - halfH));
+                positions.push(tVal + f64(c - halfW));
+                pictured.push(true);
+            }
+            stIdx += 1; count += m;
+            pushToken(PATCH + 2);
+            for (const id of nl) { pushToken(id); }
+        }
+        for (const id of self.tokenizer.tokens(prompt + ANSWER)) { pushToken(id); }
+    }
+    const n = count;
+    if (n + QUERIES + 2 > CONTEXT) { throw `the prompt is ${n} tokens; Ming-Image's text encoder reads under ${CONTEXT - QUERIES - 2}`; }
+    // The 256 learnable query rows are a 1 x QUERIES image block after the prefix, its center at tVal.
+    pushToken(PATCH + 1);
+    const qTime = f64(stIdx); const qHalf = (QUERIES - 1) / 2;
+    for (const q of range(0, QUERIES)) {
+        const base = q * dim;
+        for (const j of range(0, dim)) { rows.push(self.queries[base + j]); }
+        positions.push(qTime); positions.push(qTime); positions.push(qTime + f64(q - qHalf));
+        pictured.push(true);
+    }
+    stIdx += 1; count += QUERIES;
+    pushToken(PATCH + 2);
+    const states = self.model.states(
+        TensorCore.fromData([count, dim], rows).on(g), turns(self.model.shape, positions, true, g), pictured, STATES
+    );
+    const sm = self.small; const last = states[states.length - 1];
+    let read: Vec<Tensor> = []; for (const s of states) { read.push(s.rows(0, n)); }
+    const prompted = Rows.affine(
+        normed(TensorCore.concat(read, 1), sm[0], 1.0e-5).cast(TensorCore.BF16), sm[1], sm[2].reshape([1, sm[2].shape[0]]), TensorCore.BF16
+    ).cast(TensorCore.F32).host();
+    const c = self.connector.shape;
+    let places: Vec<f64> = []; for (const i of range(0, QUERIES)) { for (const _ of range(0, 3)) { places.push(f64(i)); } }
+    const asked = Rows.affine(
+        last.rows(n + 1, n + 1 + QUERIES).cast(TensorCore.BF16), sm[3], sm[4].reshape([1, c.dim]), TensorCore.BF16
+    ).cast(TensorCore.F32);
+    const none: Vec<bool> = new Array(QUERIES).fill(false);
+    const bridged = self.connector.states(asked, turns(c, places, false, g), none, [c.layers])[0];
+    const queried = Rows.affine(
+        bridged.cast(TensorCore.BF16), sm[5], sm[6].reshape([1, sm[6].shape[0]]), TensorCore.BF16
+    ).cast(TensorCore.F32).host();
+    const wide = prompted.shape[1]; const narrow = queried.shape[1];
+    let out: Vec<f32> = new Array((QUERIES + n) * wide).fill(0.0);
+    const q = queried.flat(); const p = prompted.flat();
+    for (const r of range(0, QUERIES)) { for (const j of range(0, narrow)) { out[r * wide + j] = q[r * narrow + j]; } }
+    for (const i of range(0, p.length)) { out[QUERIES * wide + i] = p[i]; }
+    return bf16Of(TensorCore.fromData([QUERIES + n, wide], out));
+}
+/** Ming-Image's words from its encoder `e` (text and optional reference pictures). */
+export function mingWords(e: MingText): Words {
+    return (prompt, pictures): Tensor throws string => e.encode(Unicode.normalize(prompt.trim(), "NFC"), pictures);
+}
+/** The server of `e` as model `name`'s shared text encoder (@vok/ai/llm/conditioning's protocol). */
+export function mingTextServer(name: string, e: MingText): TextServer {
+    return wordsServer(name, encoderOf(e.embed.path, e.gpu), mingWords(e), e.model.layers);
+}

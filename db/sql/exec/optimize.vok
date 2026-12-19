@@ -1,0 +1,3380 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The optimizer: rewrites a bound plan (plan.vok) into the one the executor runs. Conditions
+// move down to the rows they read (into scans, below projections and grouping, onto the right
+// side of joins); equalities between join sides become hash keys; chains of inner joins are
+// ordered by least estimated cost (rows of each join and of each hashed input; dynamic
+// programming over subsets, greedy past DP_INPUTS), joined along their equalities; a scan whose conditions fix the primary key or an index becomes a lookup.
+// Estimates come from the tables' statistics (db/core/stats.vok: NULLs, distinct values, common values,
+// histograms) where a condition compares a column, else from fixed selectivities; a secondary
+// index that would find over 2% of a large table is not used (a scan reads it faster).
+import {Value, Type, Schema, ColumnDef, precisionWritten, DATE, DAY_US, micros} from "@vok/model/value";
+import {Engine, Tx, ownTouched} from "../../core/engine.vok";
+import {ColumnStats, equalFraction, belowFraction, distinctOf} from "../../core/stats.vok";
+import {dialectOf} from "@vok/model/sql/types/dialect";
+import {like} from "../functions/fntext.vok";
+import {scalar} from "../functions/func.vok";
+import {
+    X,
+    colX,
+    COALESCE,
+    node,
+    sameX,
+    within,
+    readsInput,
+    evalRow,
+    emptyCtx,
+    foldedAll,
+    Ctx,
+    CONST,
+    COL,
+    PARAM,
+    OUTER,
+    NOT,
+    EQ,
+    NE,
+    LT,
+    LE,
+    GT,
+    GE,
+    AND,
+    OR,
+    IN,
+    LIKE,
+    ISNULL,
+    CALL,
+    AGGREF,
+    SUB,
+    WINREF,
+    NEG,
+    ADD,
+    SUBTRACT,
+    MUL,
+    DIV,
+    CAST,
+    CASE,
+    ROWCMP,
+    ROWBOUND,
+    flipped
+} from "./vm.vok";
+import {Rel, Out, Agg, out, rel, filter, project, columnsOf, sortWindow, FILTER_BARRIER, SCAN, LOOKUP, RANGE, VALUES, SERIES, FILTER, PROJECT, JOIN, AGG, SORT, LIMIT, SETOP, APPLY, WINDOW, ASOF, FILES,
+    INNER, LEFT, SEMI, ANTI, FULL, CROSS, CHANGES, SCALAR, EXISTS_ROW, IN_SET, RECURSE, WORK, WORK_SUB, UNION_ALL, join,
+    RANGE_LOWER,
+    RANGE_LOWER_INCLUSIVE,
+    RANGE_UPPER,
+    RANGE_UPPER_INCLUSIVE,
+    RANGE_DESCENDING,
+    RANGE_NULLS_LAST,
+    PRIMARY_PREFIX,
+    PRIMARY_INDEX} from "./plan.vok";
+import {markColumns} from "./pipeline.vok";
+
+export function optimize(e: Engine, tx: Tx, r: Rel): Rel {
+    let x = pushdown(lateApplies(constants(literalRows(r))), []);
+    x = narrowWindows(x);
+    x = reorder(e, tx, x);
+    x = earlySemi(x);
+    x = lookups(e, tx, x, -1);
+    x = keySorts(e, tx, x);
+    x = ranges(e, tx, x);
+    x = orderedWalks(e, tx, x);
+    x = reduceGroups(e, tx, x);
+    x = eagerCounts(e, tx, x);
+    x = uniqueGroups(e, tx, x);
+    x = lateKeys(e, tx, x);
+    x = distinctFirst(x);
+    x = impliedKeys(x);
+    estimate(e, tx, x);
+    return x;
+}
+
+/** A chain of UNION ALL as one n-ary UNION ALL, and each run of constant rows in it as one VALUES. The binder nests
+ * `a UNION ALL b UNION ALL c` to the left, so a report of 40 branches was 40 plans deep and passed the plan's depth. */
+function literalRows(r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = literalRows(x.kids[i]); }
+    if (x.op !== SETOP || x.kind !== UNION_ALL) { return x; }
+    let kids: Vec<Rel> = [];
+    for (const k of x.kids) {
+        const u = bare(k);
+        if (u.op === SETOP && u.kind === UNION_ALL && sameOuts(u.out, x.out)) { for (const g of u.kids) { kids.push(g); } } else { kids.push(k); }
+    }
+    let out: Vec<Rel> = [];
+    for (const k of kids) {
+        const rows = constantRows(k, x.out);
+        const n = out.length;
+        if (rows !== undefined && n > 0 && out[n - 1].op === VALUES && constantRows(out[n - 1], x.out) !== undefined) {
+            let v = out[n - 1]; for (const row of rows) { v.rows.push(row); } out[n - 1] = v;
+        } else if (rows !== undefined) {
+            let v = rel(VALUES, [], x.out); v.rows = rows; out.push(v);
+        } else { out.push(k); }
+    }
+    if (out.length === 1) { return out[0]; }
+    x.kids = out;
+    return x;
+}
+/** R without a PROJECT that passes every column of its input in order (the binder puts one over a nested SELECT). */
+function bare(r: Rel): Rel {
+    if (r.op !== PROJECT || r.kids.length !== 1 || r.exprs.length !== r.kids[0].out.length) { return r; }
+    for (const i of range(0, r.exprs.length)) { if (r.exprs[i].op !== COL || r.exprs[i].a !== i) { return r; } }
+    return r.kids[0];
+}
+/** `r` with each read of a column that holds one value on every row replaced by that value's expression, where an
+ * operator reads its input's columns: a projected constant, and the row of a one-row constant side of an inner join,
+ * which leaves the join (the other side, filtered by the join's conditions, with the row as columns). An exporter's `FROM
+ * usage, anchor` (anchor a one-row WITH of NOW() - 2 minutes) joined 33.7M rows to that row and ran DATE_SUB on each;
+ * its window is now a constant condition of the scan, which reads the zones of 4 weeks. No column is dropped, so an
+ * operator this leaves alone still reads the column. */
+function constants(r: Rel): Rel { return carried(r).rel; }
+/** A plan and, for each of its output columns, the expression every row holds there, if one. */
+type Carried = { rel: Rel; k: Vec<Option<X>>; };
+function carried(r: Rel): Carried {
+    let x = r; let ks: Vec<Vec<Option<X>>> = [];
+    for (const i of range(0, x.kids.length)) { const c = carried(x.kids[i]); x.kids[i] = c.rel; ks.push(c.k); }
+    let none: Vec<Option<X>> = []; for (const i of range(0, x.out.length)) { none.push(undefined); }
+    const op = x.op;
+    if (op === JOIN) {
+        let both: Vec<Option<X>> = []; for (const c of ks[0]) { both.push(c); } for (const c of ks[1]) { both.push(c); }
+        const nl = x.kids[0].out.length; const nr = x.kids[1].out.length;
+        if ((x.kind === INNER || x.kind === CROSS) && x.lkeys.length === 0) {
+            const rv = constantRows(x.kids[1], x.kids[1].out); const lv = constantRows(x.kids[0], x.kids[0].out);
+            let row: Vec<X> = []; let kept = 0;
+            if (rv !== undefined && rv.length === 1) { row = rv[0]; kept = 0; }
+            else if (lv !== undefined && lv.length === 1) { row = lv[0]; kept = 1; }
+            if (row.length > 0) {
+                const side = x.kids[kept]; const at = kept === 0 ? 0 : row.length;
+                let exprs: Vec<X> = []; let k: Vec<Option<X>> = [];
+                if (kept === 1) { for (const c of row) { exprs.push(c); k.push(c); } }
+                for (const i of range(0, side.out.length)) { exprs.push(colX(i, side.out[i].ty)); k.push(ks[kept][i]); }
+                if (kept === 0) { for (const c of row) { exprs.push(c); k.push(c); } }
+                // The conditions read the joined row: the kept side's columns where it puts them, the row's values.
+                let from: Vec<X> = [];
+                for (const i of range(0, nl + nr)) { from.push(i >= at && i < at + side.out.length ? colX(i - at, side.out[i - at].ty) : exprs[i]); }
+                let preds: Vec<X> = []; for (const p of x.pred) { preds.push(carriedIn(substitute(p, from), ks[kept])); }
+                return { rel: project(filter(side, preds), exprs, x.out), k };
+            }
+        }
+        let preds: Vec<X> = []; for (const p of x.pred) { preds.push(carriedIn(p, both)); } x.pred = preds;
+        return { rel: x, k: x.kind === INNER || x.kind === CROSS ? both : none };
+    }
+    if (op === FILTER) {
+        let preds: Vec<X> = []; for (const p of x.pred) { preds.push(carriedIn(p, ks[0])); } x.pred = preds;
+        return { rel: x, k: ks[0] };
+    }
+    if (op === PROJECT) {
+        let exprs: Vec<X> = []; let k: Vec<Option<X>> = [];
+        for (const e of x.exprs) {
+            const c = carriedIn(e, ks[0]); exprs.push(c);
+            if (constant(c)) { k.push(c); } else { k.push(undefined); }
+        }
+        x.exprs = exprs;
+        return { rel: x, k };
+    }
+    if (op === AGG) {
+        for (const i of range(0, x.aggs.length)) {
+            let a = x.aggs[i];
+            let args: Vec<X> = []; for (const e of a.args) { args.push(carriedIn(e, ks[0])); } a.args = args;
+            let fs: Vec<X> = []; for (const e of a.filter) { fs.push(carriedIn(e, ks[0])); } a.filter = fs;
+            let os: Vec<X> = []; for (const e of a.order) { os.push(carriedIn(e, ks[0])); } a.order = os;
+            x.aggs[i] = a;
+        }
+        return { rel: x, k: none };
+    }
+    if ((op === SORT || op === LIMIT) && x.out.length === ks[0].length) {
+        let exprs: Vec<X> = []; for (const e of x.exprs) { exprs.push(carriedIn(e, ks[0])); } x.exprs = exprs;
+        return { rel: x, k: ks[0] };
+    }
+    return { rel: x, k: none };
+}
+/** `x` with each column of K that holds one value read as that value. */
+function carriedIn(x: X, k: Vec<Option<X>>): X {
+    if (x.op === COL) {
+        if (x.a >= 0 && x.a < k.length) { const c = k[x.a]; if (c !== undefined) { return c; } }
+        return x;
+    }
+    if (x.kids.length === 0) { return x; }
+    let o = x; let kids: Vec<X> = [];
+    for (const c of x.kids) { kids.push(carriedIn(c, k)); }
+    o.kids = kids;
+    return o;
+}
+/** Whether two row shapes have the same column types. */
+function sameOuts(a: Vec<Out>, b: Vec<Out>): bool {
+    if (a.length !== b.length) { return false; }
+    for (const i of range(0, a.length)) { if (!a[i].ty.same(b[i].ty)) { return false; } }
+    return true;
+}
+/** The rows of R, a VALUES or a SELECT of constants, when its columns have the types OUTS. */
+function constantRows(r0: Rel, outs: Vec<Out>): Option<Vec<Vec<X>>> {
+    const r = bare(r0);
+    if (!sameOuts(r.out, outs)) { return undefined; }
+    if (r.op === VALUES) { return r.rows; }
+    if (r.op !== PROJECT || r.kids.length !== 1 || r.kids[0].op !== VALUES || r.kids[0].rows.length !== 1) { return undefined; }
+    for (const x of r.exprs) { if (!constant(x)) { return undefined; } }
+    return [r.exprs];
+}
+/** ORDER BY ... LIMIT k over scalar subqueries of the select list, ordered by columns of their outer rows: each outer row
+ * gives one row, so the top k outer rows are taken first and only they run the subqueries. The sort stays above. A page
+ * of 20 users with their order counts counted the orders of all 100 users of the org (1.6 ms, PostgreSQL 0.15). */
+function lateApplies(r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = lateApplies(x.kids[i]); }
+    if (x.op !== SORT || x.kids.length !== 1 || x.limit.length === 0 || x.limit[0].op !== CONST) { return x; }
+    if (x.offset.length > 0 && x.offset[0].op !== CONST) { return x; }
+    let want = asLimit(x.limit[0]);
+    if (x.offset.length > 0) {
+        const off = asLimit(x.offset[0]);
+        if (want < 0 || off < 0) { return x; }
+        want = sortWindow(want, off);
+    }
+    if (want <= 0) { return x; }
+    let keys = x.exprs;
+    let applies = false;
+    let s = x.kids[0];
+    while (s.op === PROJECT || (s.op === APPLY && s.kind === SCALAR)) {
+        if (s.op === PROJECT) {
+            for (const i of range(0, keys.length)) {
+                if (keys[i].op !== COL || s.exprs[keys[i].a].op !== COL) { return x; }
+                keys[i] = s.exprs[keys[i].a];
+            }
+        } else {
+            for (const k of keys) { if (k.op !== COL || k.a >= s.kids[0].out.length) { return x; } }
+        }
+        if (s.op === APPLY) { applies = true; }
+        s = s.kids[0];
+    }
+    // A plan optimized again has its top already.
+    if (!applies || (s.op === SORT && s.limit.length > 0)) { return x; }
+    let top = rel(SORT, [s], s.out);
+    top.exprs = keys; top.desc = x.desc; top.nullsFirst = x.nullsFirst; top.limit = [constX(want)];
+    x.kids[0] = placeTop(x.kids[0], top);
+    return x;
+}
+/** R with the input below its projections and scalar applies replaced by TOP (lateApplies). */
+function placeTop(r: Rel, top: Rel): Rel {
+    if (r.op !== PROJECT && !(r.op === APPLY && r.kind === SCALAR)) { return top; }
+    let o = r;
+    o.kids[0] = placeTop(r.kids[0], top);
+    return o;
+}
+/** A sort of the one row that a whole primary key reads is that row: the sort goes, and the read is a point read
+ * (select.vok pointOf), which a sort above it hid. A typed read is ordered by its key, so a read of one record by
+ * its key built a sort and a stored query (2026-11-04). A LIMIT of at least one row and no OFFSET goes with it. */
+function keySorts(e: Engine, tx: Tx, r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = keySorts(e, tx, x.kids[i]); }
+    if (x.op !== SORT || x.kids.length !== 1 || x.offset.length > 0) { return x; }
+    if (x.limit.length > 0) {
+        if (x.limit[0].op !== CONST) { return x; }
+        const most = x.limit[0].v;
+        if (most.kind !== "int" || most.v < 1) { return x; }
+    }
+    const kid = x.kids[0];
+    let read = kid; if (read.op === PROJECT && read.kids.length === 1) { read = read.kids[0]; }
+    if (read.op !== LOOKUP || read.index !== PRIMARY_INDEX) { return x; }
+    const t = e.tableIn(tx, read.table);
+    if (t === undefined || t.schema.keys.length === 0 || read.keys.length !== t.schema.keys.length) { return x; }
+    return kid;
+}
+/** A window over a table carries only columns its consumer or its function reads, not every field of a wide mart. */
+function narrowWindows(r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = narrowWindows(x.kids[i]); }
+    if (x.op !== PROJECT || x.kids.length !== 1) { return x; }
+    let w = x.kids[0];
+    if (w.op !== WINDOW || w.wins.length !== 1 || w.kids.length !== 1) { return x; }
+    const src = w.kids[0];
+    if (src.op !== SCAN && src.op !== LOOKUP && src.op !== RANGE) { return x; }
+    const n = src.out.length; let used = new Array(w.out.length).fill(false);
+    for (const e of x.exprs) { markColumns(e, used); }
+    let win = w.wins[0];
+    for (const xs of [win.partition, win.order, win.agg.args, win.agg.direct, win.agg.filter, win.agg.order]) {
+        for (const e of xs) { markColumns(e, used); }
+    }
+    if (win.start !== undefined) { markColumns(win.start!.amount, used); }
+    if (win.end !== undefined) { markColumns(win.end!.amount, used); }
+    let map = new Array(w.out.length).fill(-1); let cols: Vec<X> = []; let outs: Vec<Out> = [];
+    for (const i of range(0, n)) {
+        if (used[i]) { map[i] = cols.length; cols.push(colX(i, src.out[i].ty)); outs.push(src.out[i]); }
+    }
+    if (cols.length === 0 || cols.length === n) { return x; }
+    map[n] = cols.length;
+    w.kids = [project(src, cols, outs)];
+    outs.push(w.out[n]); w.out = outs;
+    win.partition = remapped(win.partition, map); win.order = remapped(win.order, map);
+    win.agg.args = remapped(win.agg.args, map); win.agg.direct = remapped(win.agg.direct, map);
+    win.agg.filter = remapped(win.agg.filter, map); win.agg.order = remapped(win.agg.order, map);
+    if (win.start !== undefined) { let b = win.start!; b.amount = remap(b.amount, map); win.start = b; }
+    if (win.end !== undefined) { let b = win.end!; b.amount = remap(b.amount, map); win.end = b; }
+    w.wins = [win]; x.kids = [w]; x.exprs = remapped(x.exprs, map);
+    return x;
+}
+function remapped(xs: Vec<X>, map: Vec<i64>): Vec<X> {
+    let out: Vec<X> = []; for (const x of xs) { out.push(remap(x, map)); } return out;
+}
+
+/** Membership on one inner-join input can discard rows before the join expands them.
+ * Plain column projections preserve multiplicity; outer joins and evaluated expressions stop
+ * the rewrite so it cannot change null extension or suppress expression errors/effects. */
+function earlySemi(r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = earlySemi(x.kids[i]); }
+    if (x.op !== JOIN || x.kind !== SEMI || x.pred.length !== 0 || x.lkeys.length === 0) { return x; }
+    for (const k of x.lkeys) { if (k.op !== COL) { return x; } }
+    const l = x.kids[0];
+    if (l.op === PROJECT) {
+        for (const k of l.exprs) { if (k.op !== COL) { return x; } }
+        let ks: Vec<X> = [];
+        for (const k of x.lkeys) { ks.push(substitute(k, l.exprs)); }
+        let p = l; p.kids = [earlySemi(join(l.kids[0], x.kids[1], SEMI, ks, x.rkeys, []))];
+        return p;
+    }
+    if (l.op !== JOIN || (l.kind !== INNER && l.kind !== CROSS) || !repeatable(l)) { return x; }
+    const n = l.kids[0].out.length;
+    let left = true; let right = true;
+    for (const k of x.lkeys) {
+        if (!within(k, 0, n)) { left = false; }
+        if (!within(k, n, l.out.length)) { right = false; }
+    }
+    let p = l;
+    if (left) { p.kids[0] = earlySemi(join(l.kids[0], x.kids[1], SEMI, x.lkeys, x.rkeys, [])); return p; }
+    if (right) {
+        let ks: Vec<X> = []; for (const k of x.lkeys) { ks.push(shift(k, -n)); }
+        p.kids[1] = earlySemi(join(l.kids[1], x.kids[1], SEMI, ks, x.rkeys, [])); return p;
+    }
+    return x;
+}
+
+// ---- groups a join reads --------------------------------------------------------------------
+
+/** A join of few rows with a grouped aggregate on its group keys aggregates only the groups those
+ * rows name: the aggregate's input is semi-joined with their keys first (Q17's average per part
+ * read all 6M lineitem rows into 200k groups to meet 204 parts). A group keeps all its rows, so
+ * its aggregates do not change; the rows are evaluated twice, so only when that repeats them. */
+function reduceGroups(e: Engine, tx: Tx, r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = reduceGroups(e, tx, x.kids[i]); }
+    // A membership test of few rows against many keeps only the many rows that meet the few's keys: TPC-H Q4's 570k orders
+    // (SF10) tested against 20M lineitem rows built those 20M, too many for the resident executor, and sorted them on disk.
+    // A condition beside the keys (Q21's l2.l_suppkey <> l1.l_suppkey) still needs a key match first.
+    // The few rows are computed twice: the second time without their own membership tests (untested), whose keys hold the
+    // few's and so keep every row that meets them. Copied whole, Q21's NOT EXISTS over its EXISTS copied the four-way join
+    // four times; kept out, its NOT EXISTS built 38M lineitem rows at SF10.
+    if (
+        x.op === JOIN
+            && (x.kind === SEMI || x.kind === ANTI)
+            && x.lkeys.length > 0
+            && repeatable(x.kids[0])
+    ) {
+        for (const k of x.rkeys) { if (!movable(k)) { return x; } }
+        estimate(e, tx, x);
+        if (x.kids[0].est * 4.0 > x.kids[1].est) { return x; }
+        let outs: Vec<Out> = []; let kk: Vec<X> = [];
+        for (const i of range(0, x.lkeys.length)) {
+            outs.push(out("?key?", "", x.lkeys[i].ty));
+            kk.push(colX(i, x.lkeys[i].ty));
+        }
+        x.kids[1] = join(x.kids[1], project(untested(x.kids[0]), x.lkeys, outs), SEMI, x.rkeys, kk, []);
+        return x;
+    }
+    // A top read again keeps other rows of a tie: its keys then come from its input, a superset (lateApplies).
+    let few = x.kids.length > 0 ? x.kids[0] : x;
+    while (few.op === SORT && few.kids.length === 1 && !untied(e, tx, few)) { few = few.kids[0]; }
+    const plain = few.op === SORT ? few.kids[0] : few;
+    if (x.op !== JOIN || !(x.kind === INNER || x.kind === LEFT) || x.lkeys.length === 0 || !repeatable(plain)) {
+        return x;
+    }
+    let cols: Vec<i64> = []; let lk: Vec<X> = [];
+    for (const i of range(0, x.rkeys.length)) {
+        if (x.rkeys[i].op === COL) { cols.push(x.rkeys[i].a); lk.push(x.lkeys[i]); }
+    }
+    if (cols.length === 0) { return x; }
+    estimate(e, tx, x);
+    if (x.kids[0].est * 10.0 > x.kids[1].est) { return x; }
+    let outs: Vec<Out> = [];
+    for (const k of lk) { outs.push(out("?key?", "", k.ty)); }
+    const k2 = reducedAgg(e, tx, x.kids[1], cols, project(few, lk, outs));
+    if (k2 !== undefined) { x.kids[1] = k2; return x; }
+    // Any other many side keeps only the rows that meet the few's keys: a LEFT JOIN of 20 users to their 70 days of
+    // usage built all 1.1M usage rows of those days (17.7 s, and past the statement's state at 6 GB).
+    // A key an index starts with is probed (stored.vok tableProbe), which reads only the rows the few meet.
+    for (const c of cols) { if (probes(e, tx, x.kids[1], c)) { return x; } }
+    let rk: Vec<X> = []; let kk: Vec<X> = [];
+    for (const i of range(0, cols.length)) { rk.push(colX(cols[i], x.kids[1].out[cols[i]].ty)); kk.push(colX(i, lk[i].ty)); }
+    // A key match alone kept years of usage for an eight-day cohort. Carry its movable ordering conditions too,
+    // so the same runtime filter bounds the scan and the semi join keeps only rows any complete few row can meet.
+    const nl = x.kids[0].out.length; const nr = x.kids[1].out.length;
+    let residuals: Vec<X> = [];
+    let map: Vec<i64> = new Array(nl + nr).fill(-1);
+    for (const i of range(0, nr)) { map[nl + i] = i; }
+    for (const pred of x.pred.slice(0, 8)) {
+        if ((pred.op !== LT && pred.op !== LE && pred.op !== GT && pred.op !== GE) || pred.b !== 0 || !movable(pred)) { continue; }
+        for (const i of range(0, nl)) {
+            if (map[i] < 0 && readsColumn(pred, i)) {
+                map[i] = nr + lk.length;
+                lk.push(colX(i, few.out[i].ty)); outs.push(few.out[i]);
+            }
+        }
+        residuals.push(remap(pred, map));
+    }
+    x.kids[1] = join(x.kids[1], project(few, lk, outs), SEMI, rk, kk, residuals);
+    return x;
+}
+/** Whether column COL of R comes straight from a table whose primary key or a btree index starts with it. */
+function probes(e: Engine, tx: Tx, r: Rel, col: i64): bool {
+    const o = origin(r, col);
+    if (o === undefined || o.path.length > 0) { return false; }
+    const schema = e.schemaIn(tx, o.table);
+    if (schema === undefined) { return false; }
+    if (schema.keys.length > 0 && schema.keys[0] === o.column) { return true; }
+    for (const d of schema.indexes) {
+        if (d.method === "btree" && d.columns.length > 0 && d.columns[0] === o.column) { return true; }
+    }
+    return false;
+}
+/** Whether SORT R orders the rows of one table read by its whole one-column primary key, so no two rows tie and a read
+ * again keeps the same rows. */
+function untied(e: Engine, tx: Tx, r: Rel): bool {
+    let s = r.kids[0];
+    while (s.op === PROJECT || s.op === FILTER) { s = s.kids[0]; }
+    if (s.op !== SCAN && s.op !== LOOKUP && s.op !== RANGE) { return false; }
+    const schema = e.schemaIn(tx, s.table);
+    if (schema === undefined || schema.keys.length !== 1) { return false; }
+    for (const k of r.exprs) {
+        if (k.op !== COL) { continue; }
+        const o = origin(r.kids[0], k.a);
+        if (o !== undefined && o.column === schema.keys[0]) { return true; }
+    }
+    return false;
+}
+/** `r`, projections and filters over an aggregate whose columns `cols` are its group keys, with the
+ * aggregate's input joined to the distinct `keys` on them; none when a column is not a group key. */
+function reducedAgg(e: Engine, tx: Tx, r: Rel, cols: Vec<i64>, keys: Rel): Option<Rel> {
+    if (r.op === PROJECT) {
+        let inner: Vec<i64> = [];
+        for (const c of cols) { if (r.exprs[c].op !== COL) { return undefined; } inner.push(r.exprs[c].a); }
+        const k2 = reducedAgg(e, tx, r.kids[0], inner, keys);
+        if (k2 !== undefined) { let o = r; o.kids = [k2]; return o; } else { return undefined; }
+    }
+    // HAVING keeps or drops whole groups.
+    if (r.op === FILTER) {
+        const k3 = reducedAgg(e, tx, r.kids[0], cols, keys);
+        if (k3 !== undefined) { let o = r; o.kids = [k3]; return o; } else { return undefined; }
+    }
+    if (r.op !== AGG || r.exprs.length === 0) { return undefined; }
+    let gk: Vec<X> = []; let kk: Vec<X> = [];
+    for (const i of range(0, cols.length)) {
+        if (cols[i] >= r.exprs.length || !movable(r.exprs[cols[i]])) { return undefined; }
+        gk.push(r.exprs[cols[i]]); kk.push(colX(i, keys.out[i].ty));
+    }
+    // The distinct keys join the input, so each row meets one. A few keys probe an index the input's key starts
+    // (stored.vok tableProbe): as a semi join, a page of 20 users scanned all 500k orders to count theirs (0.84 ms,
+    // PostgreSQL 0.15). Else the keys are the hashed side, as joinStep hashes the smaller one: with the input hashed,
+    // TPC-H Q17 built all 6M lineitem rows for 204 parts (81 ms, 11 ms the other way).
+    let distinct = rel(AGG, [keys], keys.out); distinct.exprs = columnsOf(keys);
+    const input = r.kids[0]; const n = keys.out.length;
+    let probed = false;
+    for (const g of gk) { if (g.op === COL && probes(e, tx, input, g.a)) { probed = true; } }
+    let read: Vec<X> = [];
+    for (const i of range(0, input.out.length)) { read.push(colX(probed ? n + i : i, input.out[i].ty)); }
+    const joined = probed ? join(distinct, input, INNER, kk, gk, []) : join(input, distinct, INNER, gk, kk, []);
+    let o = r;
+    o.kids = [project(joined, read, input.out)];
+    return o;
+}
+/** Whether evaluating `r` again gives the same rows: tables, filters, projections and joins of
+ * expressions without function calls (which may be volatile). */
+export function repeatable(r: Rel): bool {
+    const op = r.op;
+    // A list of literal rows (a UNION ALL of SELECTs of constants, as a report's cohort is) gives the same rows too.
+    if (!(op === SCAN || op === LOOKUP || op === RANGE || op === FILTER || op === PROJECT || op === JOIN || op === VALUES || op === SETOP)) {
+        return false;
+    }
+    for (const xs of [r.pred, r.exprs, r.lkeys, r.rkeys, r.keys]) {
+        for (const y of xs) { if (!movable(y)) { return false; } }
+    }
+    for (const k of r.kids) { if (!repeatable(k)) { return false; } }
+    return true;
+}
+
+/** COUNTs of the other side of a LEFT join, grouped by columns of the preserved side, add up what each key of the other
+ * side holds: TPC-H Q13 joined 15M orders to 1.5M customers, ten rows each, to count them. The other side is counted by its
+ * join keys first (a row a key), and the outer aggregate adds those counts; a left row that meets no key adds none, so its
+ * sum is NULL and a projection makes it 0. Only when the other side has several rows a left row. */
+function eagerCounts(e: Engine, tx: Tx, r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = eagerCounts(e, tx, x.kids[i]); }
+    if (x.op !== AGG || x.exprs.length === 0 || x.aggs.length === 0 || x.kids.length !== 1) { return x; }
+    let j = x.kids[0];
+    if (
+        j.op !== JOIN
+            || j.kind !== LEFT
+            || j.pred.length > 0
+            || j.lkeys.length === 0
+            || j.kids[0].out.length + j.kids[1].out.length !== j.out.length
+    ) {
+        return x;
+    }
+    const nl = j.kids[0].out.length;
+    for (const k of j.rkeys) { if (k.op !== COL) { return x; } }
+    for (const g of x.exprs) { if (!within(g, 0, nl)) { return x; } }
+    for (const a of x.aggs) {
+        if (
+            a.name !== "count"
+                || a.distinct
+                || a.star
+                || a.filter.length > 0
+                || a.order.length > 0
+                || a.direct.length > 0
+                || a.args.length !== 1
+                || a.args[0].op !== COL
+                || a.args[0].a < nl
+        ) {
+            return x;
+        }
+    }
+    estimate(e, tx, j);
+    if (j.kids[0].est * 4.0 > j.kids[1].est) { return x; }
+    const nk = j.rkeys.length; const ng = x.exprs.length;
+    // The other side, counted by its join keys: its keys, then a count for each aggregate.
+    let inner: Vec<Out> = []; let rk: Vec<X> = [];
+    for (const k of j.rkeys) { inner.push(out("?key?", "", k.ty)); rk.push(colX(inner.length - 1, k.ty)); }
+    let partial = x.aggs;
+    for (const i of range(0, partial.length)) {
+        partial[i].args = [colX(partial[i].args[0].a - nl, partial[i].args[0].ty)];
+        inner.push(x.out[ng + i]);
+    }
+    let counted = rel(AGG, [j.kids[1]], inner);
+    counted.exprs = j.rkeys; counted.aggs = partial;
+    let wide = join(j.kids[0], counted, LEFT, j.lkeys, rk, []);
+    let outer = x;
+    outer.kids = [wide];
+    let sums: Vec<Agg> = [];
+    for (const i of range(0, partial.length)) {
+        sums.push(
+            {
+                name: "sum",
+                args: [colX(nl + nk + i, { kind: "int" })],
+                direct: [],
+                distinct: false,
+                star: false,
+                filter: [],
+                order: [],
+                desc: []
+            }
+        );
+    }
+    outer.aggs = sums;
+    let exprs: Vec<X> = [];
+    for (const i of range(0, ng)) { exprs.push(colX(i, x.out[i].ty)); }
+    for (const i of range(0, partial.length)) {
+        exprs.push(node(COALESCE, [colX(ng + i, x.out[ng + i].ty), constX(0)]));
+    }
+    return project(outer, exprs, x.out);
+}
+
+/** SUM, MIN or MAX grouped by columns that make the rows distinct (a unique key, or the keys of an aggregate below) give each
+ * row's own value: the groups need no hash table. TPC-H Q13's customers, with the count of their orders (eagerCounts), were
+ * grouped by their primary key, 1.5M groups of one row. */
+function uniqueGroups(e: Engine, tx: Tx, r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = uniqueGroups(e, tx, x.kids[i]); }
+    if (x.op !== AGG || x.exprs.length === 0 || x.aggs.length === 0 || x.kids.length !== 1) { return x; }
+    for (const k of x.exprs) { if (k.op !== COL) { return x; } }
+    let exprs: Vec<X> = x.exprs;
+    for (const i of range(0, x.aggs.length)) {
+        const a = x.aggs[i];
+        if (
+            a.distinct
+                || a.star
+                || a.filter.length > 0
+                || a.order.length > 0
+                || a.direct.length > 0
+                || a.args.length !== 1
+        ) {
+            return x;
+        }
+        if (a.name !== "sum" && a.name !== "min" && a.name !== "max") { return x; }
+        if (!a.args[0].ty.same(x.out[x.exprs.length + i].ty)) { return x; }
+        exprs.push(a.args[0]);
+    }
+    if (uniqueRows(e, tx, x.kids[0], x.exprs) < 0.0) { return x; }
+    return project(x.kids[0], exprs, x.out);
+}
+
+/** A text GROUP BY key that the primary key of its own table fixes (TPC-H Q10: c_name, c_address, c_phone and c_comment follow
+ * c_custkey) is no key to group by. Under ORDER BY ... LIMIT k, the groups by the other keys give their top k first, and a join
+ * on the primary key then gives those k rows their text: its probe side is the table, whose scan reads a text column for the
+ * rows that meet the join only. Q10's 1.1M groups held four strings each, 45 ms a column to build and to free. The sort stays
+ * above the join, so the rows come out as before. */
+function lateKeys(e: Engine, tx: Tx, r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = lateKeys(e, tx, x.kids[i]); }
+    if (
+        x.op !== SORT || x.kids.length !== 1 || x.limit.length === 0 || x.limit[0].op !== CONST || x.offset.length > 0
+    ) {
+        return x;
+    }
+    const want = asLimit(x.limit[0]);
+    if (want <= 0 || want > 10000) { return x; }
+    let agg = x.kids[0]; let pexprs: Vec<X> = []; let pout = x.out;
+    if (agg.op === PROJECT) { pexprs = agg.exprs; pout = agg.out; agg = agg.kids[0]; }
+    else { for (const i of range(0, agg.out.length)) { pexprs.push(colX(i, agg.out[i].ty)); } }
+    if (agg.op !== AGG || agg.kids.length !== 1 || agg.exprs.length < 2) { return x; }
+    const nk = agg.exprs.length; const na = agg.aggs.length; const m = pexprs.length;
+    // The keys' scans: a table instance whose primary key is among the keys.
+    const c = agg.kids[0];
+    let tables: Vec<string> = []; let columns: Vec<i64> = []; let paths: Vec<Vec<i64>> = [];
+    for (const k of agg.exprs) {
+        tables.push(""); columns.push(-1); paths.push([]);
+        if (k.op !== COL) { continue; }
+        const o2 = origin(c, k.a);
+        if (o2 !== undefined) {
+            if (!o2.nullable && o2.column >= 0) {
+                tables[tables.length - 1] = o2.table;
+                columns[columns.length - 1] = o2.column;
+                paths[paths.length - 1] = o2.path;
+            }
+        }
+    }
+    let late: Vec<i64> = [];
+    let pk: Vec<i64> = [];
+    let keyColumns: Vec<i64> = [];
+    let path: Vec<i64> = [];
+    let table = "";
+    for (const i of range(0, nk)) {
+        if (columns[i] < 0) { continue; }
+        let same: Vec<i64> = [];
+        for (const j of range(0, nk)) {
+            if (columns[j] >= 0 && tables[j] === tables[i] && (paths[j] === paths[i])) { same.push(j); }
+        }
+        const s = e.schemaIn(tx, tables[i]);
+        if (s !== undefined) {
+            let cols: Vec<i64> = []; for (const j of same) { cols.push(columns[j]); }
+            if (!includesAll(cols, s.keys)) { continue; }
+            let dependent: Vec<i64> = []; let keys: Vec<i64> = [];
+            for (const key of s.keys) { for (const j of same) { if (columns[j] === key) { keys.push(j); break; } } }
+            for (const j of same) {
+                let inKey = false; for (const key of s.keys) { if (columns[j] === key) { inKey = true; } }
+                if (!inKey && agg.exprs[j].ty.name() === "TEXT") { dependent.push(j); }
+            }
+            if (dependent.length === 0) { continue; }
+            late = dependent; pk = keys; path = paths[i]; table = tables[i];
+            for (const key of s.keys) { keyColumns.push(key); }
+        }
+        if (late.length > 0) { break; }
+    }
+    if (late.length === 0) { return x; }
+    const sc = scanAt(c, path);
+    if (sc !== undefined) {
+        estimate(e, tx, agg);
+        if (agg.est < 65536.0) { return x; }
+        let isLate = new Array(nk).fill(false); for (const j of late) { isLate[j] = true; }
+        // The groups by the other keys; newAt: an aggregate output column's place in them.
+        let newAt: Vec<i64> = new Array(nk + na).fill(-1); let kept: Vec<i64> = [];
+        for (const i of range(0, nk)) { if (!isLate[i]) { newAt[i] = kept.length; kept.push(i); } }
+        for (const j of range(0, na)) { newAt[nk + j] = kept.length + j; }
+        let outs: Vec<Out> = []; let keys: Vec<X> = [];
+        for (const i of kept) { outs.push(agg.out[i]); keys.push(agg.exprs[i]); }
+        for (const j of range(0, na)) { outs.push(agg.out[nk + j]); }
+        let grouped = agg; grouped.out = outs; grouped.exprs = keys;
+        // The projection and the sort over them, without the late keys.
+        let first: Vec<i64> = []; let at = new Array(m).fill(-1); let lateAt = new Array(m).fill(-1);
+        let pexpr: Vec<X> = []; let pcols: Vec<Out> = [];
+        for (const i of range(0, m)) {
+            const ex = pexprs[i];
+            if (ex.op === COL && ex.a < nk && isLate[ex.a]) { lateAt[i] = ex.a; continue; }
+            if (!mapped(ex, newAt)) { return x; }
+            at[i] = pexpr.length; pexpr.push(remap(ex, newAt)); pcols.push(pout[i]); first.push(i);
+        }
+        if (first.length === 0) { return x; }
+        let sortKeys: Vec<X> = [];
+        for (const se of x.exprs) { if (!mapped(se, at)) { return x; } sortKeys.push(remap(se, at)); }
+        for (const j of pk) { pexpr.push(colX(newAt[j], agg.out[j].ty)); pcols.push(agg.out[j]); }
+        let top = x; top.kids = [project(grouped, pexpr, pcols)]; top.out = pcols; top.exprs = sortKeys;
+        // The table, by the primary key and the late columns.
+        let tcols: Vec<i64> = []; let touts: Vec<Out> = [];
+        let lk: Vec<X> = []; let rk: Vec<X> = [];
+        for (const q of range(0, keyColumns.length)) {
+            const p = placeColumn(sc, keyColumns[q], tcols, touts); if (p < 0) { return x; }
+            lk.push(colX(p, touts[p].ty)); rk.push(colX(first.length + q, pcols[first.length + q].ty));
+        }
+        let lateTo = new Array(m).fill(-1);
+        for (const i of range(0, m)) {
+            if (lateAt[i] >= 0) {
+                lateTo[i] = placeColumn(sc, columns[lateAt[i]], tcols, touts);
+                if (lateTo[i] < 0) { return x; }
+            }
+        }
+        let finish: Vec<X> = [];
+        for (const i of range(0, m)) {
+            if (lateAt[i] >= 0) {
+                finish.push(colX(lateTo[i], pout[i].ty));
+            } else {
+                finish.push(colX(tcols.length + at[i], pout[i].ty));
+            }
+        }
+        let scan = rel(SCAN, [], touts); scan.table = table; scan.cols = tcols;
+        let wide = join(scan, top, INNER, lk, rk, []);
+        const rows = project(wide, finish, pout);
+        let o = x; o.kids = [rows];
+        return o;
+    } else { return x; }
+}
+
+/** The place of table column `col` among `cols` (added, with its output, from the scan `sc` that reads it); -1 when `sc` has none. */
+function placeColumn(sc: Rel, col: i64, cols: mut Vec<i64>, outs: mut Vec<Out>): i64 {
+    for (const q of range(0, cols.length)) { if (cols[q] === col) { return q; } }
+    for (const q of range(0, sc.cols.length)) {
+        if (sc.cols[q] === col) { cols.push(col); outs.push(sc.out[q]); return cols.length - 1; }
+    }
+    return -1;
+}
+
+/** An aggregate without keys of one DISTINCT argument beside plain aggregates of other columns, as two one-row aggregates
+ * of its scan, crossed: the plain ones over the rows, the DISTINCT ones grouped by their argument first (distinctFirst).
+ * As partials of each inner group the plain ones widened 17.6M groups of ClickBench's 100M hits: COUNT(*), COUNT(DISTINCT
+ * UserID), SUM(ResolutionWidth), MIN(EventTime), MAX(URL) ran past 60 s, where each part alone takes 0.2-2 s. A count, and
+ * a plain aggregate of the DISTINCT argument itself (a Data Studio column head), stay partials: they cost an inner group
+ * nearly nothing. X itself when it does not apply. */
+function splitDistinct(x: Rel): Rel {
+    if (
+        x.exprs.length > 0
+            || x.pred.length > 0
+            || x.out.length !== x.aggs.length
+            || x.kids.length !== 1
+            || x.kids[0].op !== SCAN
+    ) {
+        return x;
+    }
+    let arg: Vec<X> = []; let wide = false;
+    for (const a of x.aggs) {
+        if (a.filter.length > 0 || a.order.length > 0 || a.direct.length > 0) { return x; }
+        if (a.distinct) {
+            if (a.star || a.args.length !== 1) { return x; }
+            if (arg.length === 0) { arg = a.args; } else if (!sameX(a.args[0], arg[0])) { return x; }
+        }
+    }
+    if (arg.length === 0) { return x; }
+    for (const a of x.aggs) {
+        if (!a.distinct && a.name !== "count" && !(a.args.length === 1 && sameX(a.args[0], arg[0]))) { wide = true; }
+    }
+    if (!wide) { return x; }
+    let plain = x; plain.aggs = []; plain.out = [];
+    let distinct = x; distinct.aggs = []; distinct.out = [];
+    let at: Vec<i64> = [];
+    for (const i of range(0, x.aggs.length)) {
+        if (x.aggs[i].distinct) {
+            at.push(-1 - distinct.aggs.length);
+            distinct.aggs.push(x.aggs[i]);
+            distinct.out.push(x.out[i]);
+        }
+        else { at.push(plain.aggs.length); plain.aggs.push(x.aggs[i]); plain.out.push(x.out[i]); }
+    }
+    const crossed = join(plain, distinctFirst(distinct), INNER, [], [], []);
+    let exprs: Vec<X> = [];
+    for (const i of range(0, x.aggs.length)) {
+        const column = at[i] >= 0 ? at[i] : plain.aggs.length - 1 - at[i];
+        exprs.push(colX(column, x.out[i].ty));
+    }
+    return project(crossed, exprs, x.out);
+}
+/** The value a DISTINCT aggregate of X counts: E of CASE WHEN c THEN E [ELSE NULL] END, else X (distinctFirst). */
+function distinctBase(x: X): X {
+    if (x.op !== CASE || x.b !== 0) { return x; }
+    if (x.a === 0 && x.kids.length === 2) { return x.kids[1]; }
+    if (x.a === 1 && x.kids.length === 3 && x.kids[2].op === CONST && x.kids[2].v.kind === "null") { return x.kids[1]; }
+    return x;
+}
+/** Aggregates that are all count, sum, avg, min or max of DISTINCT, of two or more arguments, as Spark's Expand: the input
+ * once a argument, each copy with that argument and NULL for the others, as one UNION ALL grouped by the keys and every
+ * argument (the deduplication), then grouped by the keys without DISTINCT. A copy's NULLs are no value of the others,
+ * which every one of these aggregates skips, and the keys group their NULLs as the plain aggregate does. Each copy reads
+ * the input again, but the groups pass by key and value: the distinct users and products of 31 days collected 2.5M values
+ * in 31 groups, which no pass could split, and past the statement's state at 1 GiB the statement failed after 30 s.
+ * X itself when it does not apply. */
+function distinctExpand(x: Rel): Rel {
+    if (x.pred.length > 0 || x.kids.length !== 1 || x.out.length !== x.exprs.length + x.aggs.length) { return x; }
+    let args: Vec<X> = []; let of: Vec<i64> = [];
+    for (const a of x.aggs) {
+        const n = a.name;
+        if (!a.distinct || a.star || a.args.length !== 1 || a.filter.length > 0 || a.order.length > 0 || a.direct.length > 0) {
+            return x;
+        }
+        if (n !== "count" && n !== "sum" && n !== "avg" && n !== "min" && n !== "max") { return x; }
+        let at = -1; for (const j of range(0, args.length)) { if (sameX(args[j], a.args[0])) { at = j; } }
+        if (at < 0) { at = args.length; args.push(a.args[0]); }
+        of.push(at);
+    }
+    if (args.length < 2) { return x; }
+    const nk = x.exprs.length; const input = x.kids[0];
+    let o: Vec<Out> = [];
+    for (const i of range(0, nk)) { o.push(x.out[i]); }
+    for (const v of args) { o.push(out("?distinct?", "", v.ty)); }
+    let copies: Vec<Rel> = [];
+    for (const i of range(0, args.length)) {
+        let exprs = x.exprs;
+        for (const j of range(0, args.length)) {
+            if (j === i) { exprs.push(args[j]); } else { let none = colX(0, args[j].ty); none.op = CONST; none.v = { kind: "null" }; exprs.push(none); }
+        }
+        copies.push(project(input, exprs, o));
+    }
+    let union = rel(SETOP, copies, o); union.kind = UNION_ALL;
+    let keys: Vec<X> = []; for (const c of range(0, nk + args.length)) { keys.push(colX(c, o[c].ty)); }
+    let inner = rel(AGG, [union], o); inner.exprs = keys;
+    let outer = rel(AGG, [inner], x.out);
+    for (const i of range(0, nk)) { outer.exprs.push(colX(i, o[i].ty)); }
+    for (const i of range(0, x.aggs.length)) {
+        outer.aggs.push({...x.aggs[i], distinct: false, args: [colX(nk + of[i], args[of[i]].ty)]});
+    }
+    return outer;
+}
+/** Aggregates that are all count, sum, avg, min or max of DISTINCT one same argument group by the
+ * keys and that argument first, then aggregate without DISTINCT: the deduplication is the hash
+ * grouping (integer keys stay integers), not each group collecting and sorting its values.
+ * count(DISTINCT c) over 10M rows: 1.5 s before. NULLs form one inner group, which every one of
+ * these aggregates ignores. A count, min, max, or float sum or avg without DISTINCT beside them is a partial of each inner
+ * group, which the outer aggregate folds again (a count by sum, an avg by a sum over a count): count(*), count(DISTINCT s)
+ * collected every s of the table in one group. A min or max of the DISTINCT argument itself is its inner key: Data Studio's
+ * column head (count, count(DISTINCT), min, max, avg) kept two more copies of each of 6M phrases at 100M rows, past the
+ * server's memory, and with its avg it collected the column's 100M values in one group. */
+function distinctFirst(r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = distinctFirst(x.kids[i]); }
+    if (x.op !== AGG || x.aggs.length === 0) { return x; }
+    const split = splitDistinct(x); if (split.op !== AGG) { return split; }
+    let arg: Vec<X> = []; let plain: i64 = 0;
+    for (const a of x.aggs) {
+        const n = a.name;
+        if (a.filter.length > 0 || a.order.length > 0 || a.direct.length > 0) { return x; }
+        if (!a.distinct) {
+            const one = a.args.length === 1;
+            const float = one && a.args[0].ty.name() === "FLOAT";
+            if (n !== "count" && !((n === "min" || n === "max") && one) && !((n === "sum" || n === "avg") && float)) {
+                return x;
+            }
+            plain += 1;
+            continue;
+        }
+        if (a.star || a.args.length !== 1) { return x; }
+        const base = distinctBase(a.args[0]);
+        if (arg.length === 0) { arg = [base]; } else if (!sameX(base, arg[0])) { return distinctExpand(x); }
+        if (n !== "count" && n !== "sum" && n !== "avg" && n !== "min" && n !== "max") { return x; }
+    }
+    if (arg.length === 0 || (plain > 0 && x.pred.length > 0)) { return x; }
+    // COUNT(DISTINCT integer) alone stays one operator: the typed groups keep (group, value) pairs in a set (groups.vok PairSet).
+    if (x.exprs.length > 0 && x.aggs.length === 1 && x.aggs[0].name === "count" && arg[0].ty.name() === "INT") {
+        return x;
+    }
+    const nk = x.exprs.length;
+    const key = colX(nk, arg[0].ty);
+    let o: Vec<Out> = [];
+    for (const i of range(0, nk)) { o.push(x.out[i]); }
+    o.push(out("?distinct?", "", arg[0].ty));
+    // Each aggregate's inner partials, and the outer aggregates that fold them (an avg folds two).
+    let partials: Vec<Agg> = [];
+    let aggs: Vec<Agg> = [];
+    let oo: Vec<Out> = [];
+    for (const i of range(0, nk)) { oo.push(x.out[i]); }
+    let at: Vec<i64> = [];
+    for (const i of range(0, x.aggs.length)) {
+        let a = x.aggs[i];
+        at.push(oo.length);
+        const own = !a.distinct && (a.name === "min" || a.name === "max") && sameX(a.args[0], arg[0]);
+        // CASE WHEN c THEN arg END: each inner group holds one value of arg, so its MAX of the CASE is that value when
+        // a row of it meets c, else NULL, and the outer aggregate folds those once each (the exporter's five weekly
+        // COUNT(DISTINCT CASE ... userId) collected a set each: 0.88 s, against 0.07 s for one).
+        if (a.distinct && !sameX(a.args[0], arg[0])) {
+            const p = colX(nk + 1 + partials.length, arg[0].ty);
+            partials.push({...a, name: "max", distinct: false}); o.push(out("?distinct?", "", arg[0].ty));
+            aggs.push({...a, distinct: false, args: [p]}); oo.push(x.out[nk + i]);
+            continue;
+        }
+        if (a.distinct || own) {
+            a.distinct = false; a.args = [key]; aggs.push(a); oo.push(x.out[nk + i]);
+            continue;
+        }
+        if (a.name === "avg") {
+            const s = colX(nk + 1 + partials.length, { kind: "float" });
+            partials.push({...a, name: "sum"}); o.push(out("?sum?", "", { kind: "float" }));
+            const c = colX(nk + 1 + partials.length, { kind: "int" });
+            partials.push({...a, name: "count", star: false}); o.push(out("?count?", "", { kind: "int" }));
+            aggs.push({...a, name: "sum", args: [s]}); oo.push(out("?sum?", "", { kind: "float" }));
+            aggs.push({...a, name: "sum", args: [c]}); oo.push(out("?count?", "", { kind: "int" }));
+            continue;
+        }
+        const p = colX(nk + 1 + partials.length, x.out[nk + i].ty);
+        partials.push(a); o.push(x.out[nk + i]);
+        aggs.push({...a, name: a.name === "count" ? "sum" : a.name, star: false, args: [p]}); oo.push(x.out[nk + i]);
+    }
+    let inner = rel(AGG, x.kids, o);
+    inner.exprs = x.exprs; inner.exprs.push(arg[0]); inner.aggs = partials;
+    let keys: Vec<X> = [];
+    for (const i of range(0, nk)) { keys.push(colX(i, o[i].ty)); }
+    const folded = oo.length !== x.out.length;
+    let outer = rel(AGG, [inner], oo);
+    outer.exprs = keys; outer.aggs = aggs;
+    // Without keys an empty input still gives a row, whose sum of counts is NULL: the count is 0.
+    const zeroed = nk === 0 && x.aggs.some(a => a.name === "count" && !a.distinct);
+    if (!folded && !zeroed) { return outer; }
+    let exprs: Vec<X> = [];
+    for (const i of range(0, nk)) { exprs.push(colX(i, x.out[i].ty)); }
+    for (const i of range(0, x.aggs.length)) {
+        const a = x.aggs[i];
+        const v = colX(at[i], x.out[nk + i].ty);
+        if (a.name === "avg" && !a.distinct) {
+            const n = colX(at[i] + 1, { kind: "int" });
+            let quotient = node(DIV, [v, n]); quotient.ty = { kind: "float" };
+            let some = node(GT, [n, constX(0)]); some.ty = { kind: "boolean" };
+            let avg = node(CASE, [some, quotient]); avg.ty = { kind: "float" };
+            exprs.push(avg);
+        } else if (a.name === "count" && !a.distinct && nk === 0) {
+            exprs.push(node(COALESCE, [v, constX(0)]));
+        } else { exprs.push(v); }
+    }
+    return project(outer, exprs, x.out);
+}
+
+/** A GROUP BY key that the other keys fix is no key to group by: a constant (ClickBench Q34's GROUP BY 1, URL), or an
+ * expression of integer key columns, constants and functions that are not volatile (Q35's ClientIP - 1 beside ClientIP).
+ * The aggregate groups by the rest, and a projection above gives each group the keys left out. Q35 hashed four keys a row
+ * into typed groups, 2.1 s at 100M rows; by ClientIP alone its top of counts took 0.3 s. Equal integers are the same value,
+ * so the fixed key cannot split a group; a key of another type can (1.0 and 1.00 are equal decimals). No HAVING. */
+function impliedKeys(r: Rel): Rel {
+    let x = r;
+    for (const i of range(0, x.kids.length)) { x.kids[i] = impliedKeys(x.kids[i]); }
+    // A projection over the one added here reads the aggregate straight: those expressions are cheap and not volatile.
+    if (x.op === PROJECT && x.kids[0].op === PROJECT && x.kids[0].kids[0].op === AGG) {
+        for (const k of x.kids[0].exprs) { if (!movable(k)) { return x; } }
+        let exprs: Vec<X> = []; for (const k of x.exprs) { exprs.push(substitute(k, x.kids[0].exprs)); }
+        let o = x; o.exprs = exprs; o.kids = [x.kids[0].kids[0]]; return o;
+    }
+    if (x.op !== AGG || x.exprs.length < 2 || x.pred.length > 0 || x.kids.length !== 1) { return x; }
+    let cols: Vec<i64> = []; for (const k of x.exprs) { if (k.op === COL && k.ty.name() === "INT") { cols.push(k.a); } }
+    // Each key's place among the keys kept, -1 when the others fix it; each input column's key.
+    let at: Vec<i64> = [];
+    let kept: Vec<X> = [];
+    let outs: Vec<Out> = [];
+    let map: Vec<i64> = new Array(x.kids[0].out.length).fill(-1);
+    for (const j of range(0, x.exprs.length)) {
+        const k = x.exprs[j];
+        if (k.op !== COL && fixedBy(k, cols)) { at.push(-1); continue; }
+        if (k.op === COL && map[k.a] < 0) { map[k.a] = kept.length; }
+        at.push(kept.length); kept.push(k); outs.push(x.out[j]);
+    }
+    if (kept.length === x.exprs.length || kept.length === 0) { return x; }
+    let exprs: Vec<X> = [];
+    for (const j of range(0, x.exprs.length)) {
+        if (at[j] < 0) { exprs.push(remap(x.exprs[j], map)); } else { exprs.push(colX(at[j], x.out[j].ty)); }
+    }
+    const ne = x.exprs.length;
+    for (const i of range(0, x.aggs.length)) {
+        outs.push(x.out[ne + i]);
+        exprs.push(colX(kept.length + i, x.out[ne + i].ty));
+    }
+    let g = x; g.exprs = kept; g.out = outs;
+    return project(g, exprs, x.out);
+}
+/** The one column `x` reads when it reads one and calls no volatile function, else -1. */
+function keyColumn(x: X): i64 {
+    const c = firstColumn(x);
+    return c >= 0 && fixedBy(x, [c]) ? c : -1;
+}
+function firstColumn(x: X): i64 {
+    if (x.op === COL) { return x.a; }
+    for (const k of x.kids) { const c = firstColumn(k); if (c >= 0) { return c; } }
+    return -1;
+}
+/** Whether `x` reads only the columns `cols` and calls no volatile function. */
+function fixedBy(x: X, cols: Vec<i64>): bool {
+    if (x.op === COL) { for (const c of cols) { if (c === x.a) { return true; } } return false; }
+    if (x.op === AGGREF || x.op === WINREF || (x.op === CALL && !pure(x))) { return false; }
+    for (const k of x.kids) { if (!fixedBy(k, cols)) { return false; } }
+    return true;
+}
+
+// ---- expression helpers ---------------------------------------------------------------------
+
+/** Whether X is the constant TRUE. */
+function alwaysTrue(x: X): bool {
+    if (x.op !== CONST) { return false; }
+    const v = x.v;
+    if (v.kind === "boolean") { return v.v; }
+    return false;
+}
+/** The conjuncts of `x` (AND flattened). A conjunct every branch of an OR holds is one of the
+ * OR's as well: (a AND c) OR (b AND c) is c AND (a OR b), so a join condition written into each
+ * branch (TPC-H Q19) still joins instead of filtering a cross product. */
+function conjuncts(x: X, out: mut Vec<X>): void {
+    if (x.op === AND && x.b === 0) { for (const k of x.kids) { conjuncts(k, out); } return; }
+    // TRUE keeps every row: the Gate's condition for a role on the whole table, which kept a key read from a point read.
+    if (alwaysTrue(x)) { return; }
+    if (x.op === OR) {
+        let branches: Vec<Vec<X>> = [];
+        let ors: Vec<X> = []; disjuncts(x, ors);
+        for (const d of ors) { let cs: Vec<X> = []; conjuncts(d, cs); branches.push(cs); }
+        let common: Vec<X> = [];
+        for (const c of branches[0]) {
+            let all = true;
+            for (const i of range(1, branches.length)) { if (!holds(branches[i], c)) { all = false; } }
+            if (all && !holds(common, c)) { common.push(c); }
+        }
+        if (common.length > 0) {
+            for (const c of common) { out.push(c); }
+            let rest: Vec<X> = [];
+            for (const cs of branches) {
+                let left: Vec<X> = [];
+                for (const c of cs) { if (!holds(common, c)) { left.push(c); } }
+                // A branch left with nothing is true, and so is the whole OR.
+                if (left.length === 0) { return; }
+                let a = left[0];
+                for (const i of range(1, left.length)) { a = node(AND, [a, left[i]]); }
+                rest.push(a);
+            }
+            let o = rest[0];
+            for (const i of range(1, rest.length)) { o = node(OR, [o, rest[i]]); }
+            out.push(o);
+            return;
+        }
+    }
+    out.push(x);
+}
+/** The condition on columns LO..HI that OR condition X implies: the OR of each branch's conditions on those columns
+ * alone; none when a branch has none, or X reads only those columns. TPC-H Q19's three branches each name a brand of
+ * part: the part input keeps the parts of those brands before the join, and the join tests its OR on few rows
+ * (PostgreSQL's extract_restriction_or_clauses). */
+function impliedOn(x: X, lo: i64, hi: i64): Option<X> {
+    if (x.op !== OR || within(x, lo, hi)) { return undefined; }
+    let ors: Vec<X> = []; disjuncts(x, ors);
+    let implied: Vec<X> = [];
+    for (const d of ors) {
+        let cs: Vec<X> = []; conjuncts(d, cs);
+        let mine: Vec<X> = [];
+        for (const c of cs) { if (readsInput(c) && within(c, lo, hi) && movable(c)) { mine.push(c); } }
+        if (mine.length === 0) { return undefined; }
+        let a = mine[0];
+        for (const i of range(1, mine.length)) { a = node(AND, [a, mine[i]]); }
+        implied.push(a);
+    }
+    let o = implied[0];
+    for (const i of range(1, implied.length)) { o = node(OR, [o, implied[i]]); }
+    return o;
+}
+/** What the conditions XS over both inputs of join R imply of one input, when the other is ROWS of constants at column
+ * AT: the OR over those rows of XS with each row put in. A report's two periods (`JOIN windows w ON cs.created >=
+ * w.start_utc AND cs.created < w.end_utc`) read and parsed the JSON of all 47k checkouts for the 564 of the periods.
+ * LEFT says the rows are the left input. None past 16 rows, or when no condition reads both inputs. */
+function rowsImply(xs: Vec<X>, r: Rel, rows: Vec<Vec<X>>, at: i64, left: bool): Option<X> {
+    if (rows.length === 0 || rows.length > 16) { return undefined; }
+    const nl = r.kids[0].out.length; const n = nl + r.kids[1].out.length;
+    let both: Vec<X> = [];
+    for (const x of xs) { if (readsInput(x) && !within(x, 0, nl) && !within(x, nl, n) && movable(x)) { both.push(x); } }
+    if (both.length === 0) { return undefined; }
+    let o: Option<X> = undefined;
+    for (const row of rows) {
+        let exprs: Vec<X> = [];
+        for (const i of range(0, n)) {
+            const mine = left ? i < nl : i >= nl;
+            if (mine) { exprs.push(row[i - at]); } else { exprs.push(colX(i, i < nl ? r.kids[0].out[i].ty : r.kids[1].out[i - nl].ty)); }
+        }
+        let a = substitute(both[0], exprs);
+        for (const i of range(1, both.length)) { a = node(AND, [a, substitute(both[i], exprs)]); }
+        o = o === undefined ? a : node(OR, [o, a]);
+    }
+    return o;
+}
+function disjuncts(x: X, out: mut Vec<X>): void {
+    if (x.op === OR) { for (const k of x.kids) { disjuncts(k, out); } return; }
+    out.push(x);
+}
+function holds(xs: Vec<X>, x: X): bool { for (const y of xs) { if (sameX(x, y)) { return true; } } return false; }
+/** The value the conditions PREDS fix column COL to (`col = $1`: a literal or a parameter, or a cast of one), if one does. */
+function fixedValue(preds: Vec<X>, col: i64): Option<X> {
+    for (const p of preds) {
+        if (p.op !== EQ || p.b !== 0 || p.kids.length !== 2) { continue; }
+        for (const s of range(0, 2)) {
+            let v = p.kids[1 - s];
+            if (v.op === CAST && v.kids.length === 1) { v = v.kids[0]; }
+            if (p.kids[s].op === COL && p.kids[s].a === col && (v.op === CONST || v.op === PARAM)) { return p.kids[1 - s]; }
+        }
+    }
+    return undefined;
+}
+/** The conditions that call no routine first, then the others, each in its order: a routine (a pgml prediction, a
+ * PL/pgSQL function) costs far more than a comparison, so it sees only the rows the others keep, as PostgreSQL orders
+ * conditions by cost (order_qual_clauses). A sequence draw keeps its place. */
+function routinesLast(xs: Vec<X>): Vec<X> {
+    let out: Vec<X> = []; let later: Vec<X> = [];
+    for (const x of xs) { if (callsRoutine(x)) { later.push(x); } else { out.push(x); } }
+    for (const x of later) { out.push(x); }
+    return out;
+}
+function callsRoutine(x: X): bool {
+    if (x.op === CALL && x.s !== "" && !x.s.startsWith("\u0001") && x.s !== "nextval" && x.s !== "currval") {
+        return true;
+    }
+    for (const k of x.kids) { if (callsRoutine(k)) { return true; } }
+    return false;
+}
+function splitAll(xs: Vec<X>): Vec<X> { let out: Vec<X> = []; for (const x of xs) { conjuncts(x, out); } return out; }
+/** `x` with every column moved by `d`. */
+export function shift(x: X, d: i64): X {
+    if (d === 0) { return x; }
+    let o = x;
+    if (x.op === COL) { o.a = x.a + d; return o; }
+    let kids: Vec<X> = [];
+    for (const k of x.kids) { kids.push(shift(k, d)); }
+    o.kids = kids;
+    return o;
+}
+/** `x` with column i read as `exprs[i]`. */
+function substitute(x: X, exprs: Vec<X>): X {
+    if (x.op === COL) { return exprs[x.a]; }
+    let o = x;
+    let kids: Vec<X> = [];
+    for (const k of x.kids) { kids.push(substitute(k, exprs)); }
+    o.kids = kids;
+    return o;
+}
+/** `x` with column i read as `map[i]` (all mapped). */
+export function remap(x: X, map: Vec<i64>): X {
+    let o = x;
+    if (x.op === COL) { o.a = map[x.a]; return o; }
+    let kids: Vec<X> = [];
+    for (const k of x.kids) { kids.push(remap(k, map)); }
+    o.kids = kids;
+    return o;
+}
+/** Whether every column `x` reads is mapped. */
+function mapped(x: X, map: Vec<i64>): bool {
+    if (x.op === COL) { return map[x.a] >= 0; }
+    for (const k of x.kids) { if (!mapped(k, map)) { return false; } }
+    return true;
+}
+/** Whether moving `x`, or evaluating it once more, changes nothing but where it runs: no aggregate, window or volatile
+ * call. A call of a library function that is not volatile moves: a LEFT JOIN of 258 checkouts to their usage by a JSON
+ * user id built all 33.7M usage rows, since the few side was not taken as repeatable. */
+function movable(x: X): bool {
+    if (x.op === AGGREF || x.op === WINREF || (x.op === CALL && !pure(x))) { return false; }
+    for (const k of x.kids) { if (!movable(k)) { return false; } }
+    return true;
+}
+/** Whether `x` is the same for every row: constants, parameters, outer values, subquery results, and the library
+ * functions of them that are not volatile (id = mod($1, 1000) + 1 is a lookup). */
+function constant(x: X): bool {
+    if (x.op === COL || x.op === AGGREF || x.op === WINREF) { return false; }
+    if (x.op === CALL && !pure(x)) { return false; }
+    for (const k of x.kids) { if (!constant(k)) { return false; } }
+    return true;
+}
+/** Whether `x` calls a library function that gives the same value for the same arguments. */
+function pure(x: X): bool {
+    if (x.fn < 0 || x.s === "" || x.s.startsWith("\u0001") || x.s === "nextval" || x.s === "currval") { return false; }
+    const f = scalar(x.s);
+    if (f !== undefined) { return !f.volatile; } else { return false; }
+}
+
+// ---- pushdown -------------------------------------------------------------------------------
+
+/** `r` with the conditions `preds` (over its output) applied, each as low as it can go. */
+function pushdown(r: Rel, preds: Vec<X>): Rel {
+    const op = r.op;
+    if (op === FILTER) {
+        // Security-barrier / RLS filters form a strict evaluation barrier: outer predicates must NEVER
+        // be pushed below or reordered ahead of the barrier's inner predicates.
+        if (r.kind === FILTER_BARRIER) {
+            let o = r;
+            o.kids = [pushdown(r.kids[0], [])];
+            return filter(o, routinesLast(preds));
+        }
+        // The inner conditions run first: a view's WHERE keeps rows from outer conditions.
+        let all = routinesLast(splitAll(r.pred));
+        for (const p of preds) { all.push(p); }
+        return pushdown(r.kids[0], all);
+    }
+    if (op === SCAN || op === FILES) {
+        let s = r;
+        // Preserve existing SCAN predicate order (which may hold inner barrier conditions before outer ones).
+        let ps = splitAll(r.pred);
+        for (const p of preds) { ps.push(p); }
+        s.pred = ps;
+        return s;
+    }
+    if (op === PROJECT) {
+        let below: Vec<X> = []; let above: Vec<X> = [];
+        let simple = true;
+        for (const x of r.exprs) { if (!movable(x)) { simple = false; } }
+        for (const p of preds) {
+            const q = substitute(p, r.exprs);
+            if (simple && movable(q)) { below.push(q); } else { above.push(p); }
+        }
+        let o = r;
+        o.kids = [pushdown(r.kids[0], below)];
+        return filter(o, above);
+    }
+    if (op === JOIN) { return pushJoin(r, preds); }
+    if (op === ASOF) {
+        // A condition on the left row alone keeps or drops it before it looks for its partner, the same
+        // rows; one reading the right row must wait for the match (a right row it drops was the nearest).
+        const n = r.kids[0].out.length;
+        let below: Vec<X> = []; let above: Vec<X> = [];
+        for (const p of preds) { if (within(p, 0, n) && movable(p)) { below.push(p); } else { above.push(p); } }
+        let o = r;
+        o.kids = [pushdown(r.kids[0], below), pushdown(r.kids[1], [])];
+        return filter(o, above);
+    }
+    if (op === AGG) {
+        // Conditions on group keys hold for a group exactly when they hold for its rows.
+        const nk = r.exprs.length;
+        let below: Vec<X> = []; let above: Vec<X> = [];
+        for (const p of preds) {
+            if (nk > 0 && within(p, 0, nk) && readsInput(p)) {
+                let keys: Vec<X> = r.exprs;
+                const q = substitute(p, keys);
+                if (movable(q)) { below.push(q); continue; }
+            }
+            above.push(p);
+        }
+        let o = r;
+        o.kids = [pushdown(r.kids[0], below)];
+        return filter(o, above);
+    }
+    if (op === APPLY) {
+        const u = unnest(r, preds);
+        if (u !== undefined) { return pushdown(u.rel, u.preds); }
+        const n = r.kids[0].out.length;
+        let below: Vec<X> = []; let above: Vec<X> = [];
+        for (const p of preds) { if (within(p, 0, n)) { below.push(p); } else { above.push(p); } }
+        let o = r;
+        o.kids = [pushdown(r.kids[0], below), pushdown(r.kids[1], [])];
+        return filter(o, above);
+    }
+    if (op === SORT && r.limit.length === 0 && r.offset.length === 0) {
+        let o = r;
+        o.kids = [pushdown(r.kids[0], preds)];
+        return o;
+    }
+    let o = r;
+    let kids: Vec<Rel> = [];
+    for (const k of r.kids) { kids.push(pushdown(k, [])); }
+    o.kids = kids;
+    return filter(o, preds);
+}
+// ---- correlated subqueries ------------------------------------------------------------------
+
+/** A correlated subquery as a join, where its meaning allows one, instead of a run per outer row
+ * (APPLY): the conditions that read the outer row (OUTER) are pulled out of the subquery's
+ * filters, scans and inner joins and become the join's. EXISTS kept by a WHERE conjunct is a
+ * SEMI join (NOT EXISTS an ANTI one), `x IN (subquery)` a SEMI join on x as well, and a scalar
+ * aggregate without GROUP BY (TPC-H Q2, Q17, Q20) whose outer conditions are all equalities is
+ * that aggregate grouped by their inner sides, LEFT joined: a group the outer row finds none of
+ * aggregates no row, which for sum, avg, min and max is NULL, as the subquery's one row would
+ * be (count's 0 is not, so a count alone stays an APPLY). The appended column keeps its place: the EXISTS
+ * column of the rows a SEMI join keeps is true (an ANTI join's false). */
+type Unnested = { rel: Rel; preds: Vec<X>; };
+type Pulled = { rel: Rel; conds: Vec<X>; };
+function unnest(r: Rel, preds: Vec<X>): Option<Unnested> {
+    const left = r.kids[0];
+    const n = left.out.length;
+    if (r.kind === EXISTS_ROW || r.kind === IN_SET) {
+        let kept: i64 = -1; let kind = SEMI;
+        for (const i of range(0, preds.length)) {
+            const p = preds[i];
+            if (p.op === COL && p.a === n) { kept = i; }
+            else if (r.kind === EXISTS_ROW && p.op === NOT && p.kids[0].op === COL && p.kids[0].a === n) {
+                kept = i;
+                kind = ANTI;
+            }
+        }
+        if (kept < 0) { if (r.kind === EXISTS_ROW) { return markExists(r, preds); } return undefined; }
+        let sub = r.kids[1];
+        let subject: X | undefined = undefined;
+        if (r.kind === IN_SET) {
+            if (sub.op !== PROJECT) { return undefined; }
+            subject = sub.exprs[0];
+            sub = sub.kids[0];
+        } else {
+            sub = existsInput(sub);
+        }
+        const p2 = pull(sub);
+        if (p2 !== undefined) {
+            let on: Vec<X> = [];
+            for (const c of p2.conds) { on.push(outerAs(c, r.outer, left, n)); }
+            const x = subject;
+            if (x !== undefined) {
+                if (hasOuter(x)) { return undefined; }
+                on.push(node(EQ, [r.exprs[0], shift(x, n)]));
+            }
+            const j = join(left, p2.rel, kind, [], [], on);
+            let exprs = columnsOf(left);
+            let mark = colX(0, { kind: "boolean" });
+            mark.op = CONST;
+            mark.v = { kind: "boolean", v: kind === SEMI };
+            exprs.push(mark);
+            let rest: Vec<X> = [];
+            for (const i of range(0, preds.length)) { if (i !== kept) { rest.push(preds[i]); } }
+            return { rel: project(j, exprs, r.out), preds: rest };
+        } else { return undefined; }
+    }
+    if (r.kind !== SCALAR) { return undefined; }
+    const top = r.kids[1];
+    if (top.op !== PROJECT || top.exprs.length !== 1 || top.kids[0].op !== AGG) { return undefined; }
+    const agg = top.kids[0];
+    if (agg.exprs.length > 0 || agg.aggs.length === 0 || !strict(top.exprs[0])) { return undefined; }
+    for (const a of agg.aggs) {
+        if (
+            a.name !== "sum"
+                && a.name !== "avg"
+                && a.name !== "min"
+                && a.name !== "max"
+                && a.name !== "count"
+                || outerInAll(a.args)
+                || outerInAll(a.filter)
+        ) {
+            return undefined;
+        }
+    }
+    // A count beside them (an exact avg is sum / count) is 0, not NULL, for no row: the strict result is NULL either way when
+    // it reads a sum, avg, min or max. TPC-H Q17's 0.2 * avg(l_quantity) stayed an APPLY, a statement-state error at SF1.
+    let empty = false;
+    for (const i of range(0, agg.aggs.length)) {
+        if (agg.aggs[i].name !== "count" && readsColumn(top.exprs[0], i)) { empty = true; }
+    }
+    if (!empty) { return countUnnest(r, preds, top, agg); }
+    const p3 = pull(agg.kids[0]);
+    if (p3 !== undefined) {
+        const sides = correlation(p3.conds);
+        if (sides === undefined) { return undefined; }
+        const inner = sides.inner; const outer = sides.outer;
+        const k = inner.length;
+        let o: Vec<Out> = [];
+        for (const i of range(0, k)) { o.push(out("?key?", "", inner[i].ty)); }
+        for (const i of range(0, agg.aggs.length)) { o.push(agg.out[i]); }
+        let grouped = rel(AGG, [p3.rel], o);
+        grouped.exprs = inner; grouped.aggs = agg.aggs;
+        let exprs: Vec<X> = []; let po: Vec<Out> = [];
+        for (const i of range(0, k)) { exprs.push(colX(i, o[i].ty)); po.push(o[i]); }
+        exprs.push(shift(top.exprs[0], k)); po.push(top.out[0]);
+        const right = project(grouped, exprs, po);
+        const j = keyJoin(r, left, right, outer, o);
+        let cols = columnsOf(left);
+        cols.push(colX(n + k, top.out[0].ty));
+        return { rel: project(j, cols, r.out), preds: preds };
+    } else { return undefined; }
+}
+/** A scalar aggregate of counts (no row gives 0, not NULL) whose outer conditions are all equalities, as the
+ * subquery aggregated by those keys, which the outer rows LEFT join: a key with no row counts 0. Few outer rows reduce the
+ * groups to their keys (reduceGroups). Run once an outer row
+ * (APPLY), a count of each of 100 users' orders took 5.7 ms, PostgreSQL 0.16 ms. */
+function countUnnest(r: Rel, preds: Vec<X>, top: Rel, agg: Rel): Option<Unnested> {
+    const left = r.kids[0];
+    const n = left.out.length;
+    const p = pull(agg.kids[0]);
+    if (p === undefined) { return undefined; }
+    const sides = correlation(p.conds);
+    if (sides === undefined) { return undefined; }
+    const inner = sides.inner;
+    const k = inner.length;
+    let ko: Vec<Out> = [];
+    for (const i of range(0, k)) {
+        const x = outerAs(sides.outer[i], r.outer, left, n);
+        // An outer side that reads a query further out has no column of these rows to take.
+        if (hasOuter(x)) { return undefined; }
+        ko.push(out("?key?", "", inner[i].ty));
+    }
+    // The groups the outer rows meet: few outer rows join the inner rows by their distinct keys first (reduceGroups).
+    let o = ko;
+    for (const i of range(0, agg.aggs.length)) { o.push(agg.out[i]); }
+    let grouped = rel(AGG, [p.rel], o);
+    grouped.aggs = agg.aggs;
+    grouped.exprs = inner;
+    const j = keyJoin(r, left, grouped, sides.outer, ko);
+    let read: Vec<X> = [];
+    for (const i of range(0, agg.aggs.length)) {
+        const v = colX(n + k + i, agg.out[i].ty);
+        if (agg.aggs[i].name === "count") {
+            let zero = node(COALESCE, [v, constX(0)]); zero.ty = agg.out[i].ty; read.push(zero);
+        } else { read.push(v); }
+    }
+    let cols = columnsOf(left);
+    cols.push(substitute(top.exprs[0], read));
+    return { rel: project(j, cols, r.out), preds: preds };
+}
+/** `left` LEFT JOIN `right` on each outer side of `outer` equal to the key column of `right` at its place in `keys`. */
+function keyJoin(r: Rel, left: Rel, right: Rel, outer: Vec<X>, keys: Vec<Out>): Rel {
+    const n = left.out.length;
+    let on: Vec<X> = [];
+    for (const i of range(0, outer.length)) {
+        on.push(node(EQ, [outerAs(outer[i], r.outer, left, n), colX(n + i, keys[i].ty)]));
+    }
+    return join(left, right, LEFT, [], [], on);
+}
+/** EXISTS that no WHERE conjunct keeps (one side of an OR, a select item) whose outer conditions
+ * are all equalities: a LEFT join to the distinct inner sides of those equalities, and the EXISTS
+ * column is whether the outer row found one. A NULL outer side finds none, as its equality is
+ * not true. */
+function markExists(r: Rel, preds: Vec<X>): Option<Unnested> {
+    const left = r.kids[0];
+    const n = left.out.length;
+    const p = pull(existsInput(r.kids[1]));
+    if (p !== undefined) {
+        const sides = correlation(p.conds);
+        if (sides === undefined) { return undefined; }
+        const inner = sides.inner; const outer = sides.outer;
+        const k = inner.length;
+        let o: Vec<Out> = [];
+        for (const i of range(0, k)) { o.push(out("?key?", "", inner[i].ty)); }
+        let keys = rel(AGG, [p.rel], o);
+        keys.exprs = inner;
+        const j = keyJoin(r, left, keys, outer, o);
+        let cols = columnsOf(left);
+        let missing = node(ISNULL, [colX(n, o[0].ty)]); missing.ty = { kind: "boolean" };
+        let found = node(NOT, [missing]); found.ty = { kind: "boolean" };
+        cols.push(found);
+        return { rel: project(j, cols, r.out), preds: preds };
+    } else { return undefined; }
+}
+/** What EXISTS reads of subquery `sub` is whether it has a row: the projections, unlimited sorts and groupings on top go. */
+function existsInput(sub: Rel): Rel {
+    let at = sub;
+    while (
+        (
+            at.op === PROJECT
+                || at.op === SORT
+                && at.limit.length === 0
+                && at.offset.length === 0
+                || at.op === AGG
+                && at.aggs.length === 0
+                && at.exprs.length > 0
+        )
+            && !outerHere(at)
+    ) {
+        at = at.kids[0];
+    }
+    return at;
+}
+type Correlation = {inner: Vec<X>; outer: Vec<X>;};
+/** Outer conditions `conds` as pairs of an inner and an outer side; none unless there is one and each is an equality of an
+ * expression of the input and one of the outer row. */
+function correlation(conds: Vec<X>): Option<Correlation> {
+    if (conds.length === 0) { return undefined; }
+    let inner: Vec<X> = []; let outer: Vec<X> = [];
+    for (const c of conds) {
+        if (c.op !== EQ || c.b !== 0) { return undefined; }
+        const a = c.kids[0]; const b = c.kids[1];
+        if (!hasOuter(a) && readsInput(a) && hasOuter(b) && !readsInput(b)) { inner.push(a); outer.push(b); }
+        else if (!hasOuter(b) && readsInput(b) && hasOuter(a) && !readsInput(a)) {
+            inner.push(b);
+            outer.push(a);
+        }
+        else { return undefined; }
+    }
+    return {inner: inner, outer: outer};
+}
+/** `r` without the conditions that read the outer row, and those conditions over its output;
+ * None when the outer row is read anywhere else than a filter, a scan or an inner join's
+ * conditions. The output stays the same columns. */
+function pull(r: Rel): Option<Pulled> {
+    if (!outerIn(r)) { return { rel: r, conds: [] }; }
+    if (r.op === FILTER || r.op === SCAN) {
+        let own: Vec<X> = []; let conds: Vec<X> = [];
+        for (const p of splitAll(r.pred)) { if (hasOuter(p)) { conds.push(p); } else { own.push(p); } }
+        if (r.op === SCAN) {
+            let s = r;
+            s.pred = own;
+            if (outerIn(s)) { return undefined; }
+            return { rel: s, conds: conds };
+        }
+        const k2 = pull(r.kids[0]);
+        if (k2 !== undefined) {
+            for (const c of k2.conds) { conds.push(c); }
+            return { rel: filter(k2.rel, own), conds: conds };
+        } else { return undefined; }
+    }
+    if (r.op === JOIN && (r.kind === INNER || r.kind === CROSS) && !outerInAll(r.lkeys) && !outerInAll(r.rkeys)) {
+        const nl = r.kids[0].out.length;
+        let own: Vec<X> = []; let conds: Vec<X> = [];
+        for (const p of splitAll(r.pred)) { if (hasOuter(p)) { conds.push(p); } else { own.push(p); } }
+        const a = pull(r.kids[0]);
+        if (a !== undefined) {
+            const b = pull(r.kids[1]);
+            if (b !== undefined) {
+                for (const c of a.conds) { conds.push(c); }
+                for (const c of b.conds) { conds.push(shift(c, nl)); }
+                let j = r; j.kids = [a.rel, b.rel]; j.pred = own;
+                return { rel: j, conds: conds };
+            } else { return undefined; }
+        } else { return undefined; }
+    }
+    return undefined;
+}
+function hasOuter(x: X): bool {
+    if (x.op === OUTER) { return true; }
+    for (const k of x.kids) { if (hasOuter(k)) { return true; } }
+    return false;
+}
+function outerInAll(xs: Vec<X>): bool { for (const x of xs) { if (hasOuter(x)) { return true; } } return false; }
+/** Whether the plan reads the outer row: a nested APPLY's subquery reads its own outer row. */
+function outerIn(r: Rel): bool {
+    if (outerHere(r)) { return true; }
+    for (const i of range(0, r.kids.length)) {
+        if (!(r.op === APPLY && i === 1) && outerIn(r.kids[i])) { return true; }
+    }
+    return false;
+}
+/** Whether the node itself, not its inputs, reads the outer row. */
+function outerHere(r: Rel): bool {
+    if (
+        outerInAll(r.keys)
+            || outerInAll(r.pred)
+            || outerInAll(r.exprs)
+            || outerInAll(r.lkeys)
+            || outerInAll(r.rkeys)
+            || outerInAll(r.limit)
+            || outerInAll(r.offset)
+    ) {
+        return true;
+    }
+    for (const a of r.aggs) {
+        if (outerInAll(a.args) || outerInAll(a.direct) || outerInAll(a.filter) || outerInAll(a.order)) { return true; }
+    }
+    for (const w of r.wins) {
+        if (outerInAll(w.agg.args) || outerInAll(w.partition) || outerInAll(w.order)) { return true; }
+    }
+    for (const row of r.rows) { if (outerInAll(row)) { return true; } }
+    return false;
+}
+/** A condition of the subquery (its columns from `n` on) with the outer row read from `left`. */
+function outerAs(x: X, outer: Vec<i64>, left: Rel, n: i64): X {
+    if (x.op === OUTER) {
+        const c = outer[x.a];
+        if (c < 0) { let up = x; up.a = -1 - c; return up; }
+        return colX(c, left.out[c].ty);
+    }
+    let o = x;
+    if (x.op === COL) { o.a = x.a + n; return o; }
+    let kids: Vec<X> = [];
+    for (const k of x.kids) { kids.push(outerAs(k, outer, left, n)); }
+    o.kids = kids;
+    return o;
+}
+/** Whether `x` is NULL when the columns it reads are: arithmetic and casts of them. */
+function strict(x: X): bool {
+    if (x.op === COL || x.op === CONST) { return true; }
+    if (x.op !== NEG && x.op !== ADD && x.op !== SUBTRACT && x.op !== MUL && x.op !== DIV && x.op !== CAST) {
+        return false;
+    }
+    for (const k of x.kids) { if (!strict(k)) { return false; } }
+    return true;
+}
+
+/** A join with WHERE conditions `preds` over its output and its own ON conditions. */
+function pushJoin(r: Rel, preds: Vec<X>): Rel {
+    const nl = r.kids[0].out.length;
+    const nr = r.kids[1].out.length;
+    let kind = r.kind;
+    if (kind === CROSS) { kind = INNER; }
+    let leftOn: Vec<X> = []; let rightOn: Vec<X> = [];
+    let leftOut: Vec<X> = []; let rightOut: Vec<X> = [];
+    let above: Vec<X> = [];
+    let on: Vec<X> = splitAll(r.pred);
+    const innerCount = on.length;
+    // WHERE conditions: an inner join takes them as its own; outer joins only on the kept side.
+    for (const p of preds) {
+        if (kind === INNER) { on.push(p); continue; }
+        if ((kind === LEFT || kind === SEMI || kind === ANTI) && within(p, 0, nl)) { leftOut.push(p); continue; }
+        above.push(p);
+    }
+    let lkeys = r.lkeys; let rkeys = r.rkeys; let rest: Vec<X> = [];
+    for (const oi of range(0, on.length)) {
+        const p = on[oi];
+        const isInner = oi < innerCount;
+        if (!readsInput(p)) {
+            if (kind === INNER) { if (isInner) { leftOn.push(p); } else { leftOut.push(p); } } else { rest.push(p); }
+            continue;
+        }
+        if (within(p, 0, nl)) {
+            if (kind === INNER) { if (isInner) { leftOn.push(p); } else { leftOut.push(p); } } else { rest.push(p); }
+            continue;
+        }
+        if (within(p, nl, nl + nr) && kind !== FULL) {
+            if (isInner) { rightOn.push(shift(p, -nl)); } else { rightOut.push(shift(p, -nl)); }
+            continue;
+        }
+        if (p.op === EQ && p.b === 0) {
+            const a = p.kids[0]; const b = p.kids[1];
+            // A key may call a function that is not volatile: `p.id = get_json_string(cs.payload, ...)` ran as a nested loop of
+            // 468 rows by 824,573 (146 s).
+            if (readsInput(a) && readsInput(b) && movable(a) && movable(b)) {
+                if (within(a, 0, nl) && within(b, nl, nl + nr)) { lkeys.push(a); rkeys.push(shift(b, -nl)); continue; }
+                if (within(b, 0, nl) && within(a, nl, nl + nr)) { lkeys.push(b); rkeys.push(shift(a, -nl)); continue; }
+            }
+        }
+        // An OR over both inputs stays a join condition; what it implies of each input alone filters that input first.
+        if (kind === INNER) {
+            const x2 = impliedOn(p, 0, nl);
+            if (x2 !== undefined) { if (isInner) { leftOn.push(x2); } else { leftOut.push(x2); } }
+            const x3 = impliedOn(p, nl, nl + nr);
+            if (x3 !== undefined) { if (isInner) { rightOn.push(shift(x3, -nl)); } else { rightOut.push(shift(x3, -nl)); } }
+        }
+        rest.push(p);
+    }
+    let left: Vec<X> = routinesLast(leftOn);
+    for (const p of routinesLast(leftOut)) { left.push(p); }
+    let right: Vec<X> = routinesLast(rightOn);
+    for (const p of routinesLast(rightOut)) { right.push(p); }
+    // A side of a few constant rows filters the other side by what its rows allow; a side that a LEFT or ANTI join keeps
+    // takes nothing (its rows show though they meet none).
+    const lv = constantRows(r.kids[0], r.kids[0].out); const rv = constantRows(r.kids[1], r.kids[1].out);
+    if (kind === INNER && rv !== undefined) {
+        const x = rowsImply(rest, r, rv, nl, false);
+        if (x !== undefined) { left.push(x); }
+    }
+    if ((kind === INNER || kind === LEFT || kind === SEMI || kind === ANTI) && lv !== undefined) {
+        const x = rowsImply(rest, r, lv, 0, true);
+        if (x !== undefined) { right.push(shift(x, -nl)); }
+    }
+    // A key equal to a constant on one side holds the other side's key to it, as PostgreSQL's equivalence classes: `JOIN
+    // orders o ON o.user_id = u.id WHERE u.id = $1` read every order (0.56 ms, PostgreSQL 0.05), not the user's by index.
+    if (kind === INNER) {
+        for (const i of range(0, lkeys.length)) {
+            const lk = lkeys[i]; const rk = rkeys[i];
+            const k = lk.ty.kind;
+            if (lk.op !== COL || rk.op !== COL || !lk.ty.same(rk.ty) || !(k === "int" || k === "temporal")) { continue; }
+            const toRight = fixedValue(left, lk.a);
+            if (toRight !== undefined) { const x = node(EQ, [rk, toRight]); if (!holds(right, x)) { right.push(x); } }
+            const toLeft = fixedValue(right, rk.a);
+            if (toLeft !== undefined) { const x = node(EQ, [lk, toLeft]); if (!holds(left, x)) { left.push(x); } }
+        }
+    }
+    let o = r;
+    o.kind = kind;
+    o.kids = [pushdown(r.kids[0], left), pushdown(r.kids[1], right)];
+    o.lkeys = lkeys; o.rkeys = rkeys; o.pred = rest;
+    return filter(o, above);
+}
+
+// ---- join order -----------------------------------------------------------------------------
+
+/** Inputs of a chain of inner joins, and its conditions over their columns side by side. */
+type Chain = { leaves: Vec<Rel>; conds: Vec<X>; };
+function flatten(r: Rel, c: mut Chain): void {
+    if (r.op === JOIN && r.kind === INNER) {
+        const base = width(c);
+        flatten(r.kids[0], c);
+        const mid = width(c);
+        flatten(r.kids[1], c);
+        for (const i of range(0, r.lkeys.length)) {
+            c.conds.push(node(EQ, [shift(r.lkeys[i], base), shift(r.rkeys[i], mid)]));
+        }
+        for (const p of r.pred) { c.conds.push(shift(p, base)); }
+        return;
+    }
+    c.leaves.push(r);
+}
+function width(c: Chain): i64 { let n: i64 = 0; for (const l of c.leaves) { n += l.out.length; } return n; }
+
+function reorder(e: Engine, tx: Tx, r: Rel): Rel {
+    let o = r;
+    if (r.op === JOIN && r.kind === INNER) {
+        let c: Chain = { leaves: [], conds: [] };
+        flatten(r, c);
+        let leaves: Vec<Rel> = [];
+        for (const l of c.leaves) { leaves.push(reorder(e, tx, l)); }
+        c.leaves = leaves;
+        if (leaves.length > 2 || leaves.length === 2) { return order(e, tx, c, r.out); }
+    }
+    let kids: Vec<Rel> = [];
+    for (const k of r.kids) { kids.push(reorder(e, tx, k)); }
+    o.kids = kids;
+    return o;
+}
+/** A left-deep join of some of a chain's inputs: the inputs in it (bits), the result, where each
+ * chain column is in it (-1: not joined), the conditions applied, and its cost: the rows of
+ * every join so far plus the rows each hashed. */
+type Joined = { mask: i64; cur: Rel; map: Vec<i64>; used: Vec<bool>; cost: f64; };
+/** Chains up to this many inputs are ordered by dynamic programming over subsets (System R's
+ * left-deep search: 2^n states); longer ones greedily. */
+const DP_INPUTS: i64 = 10;
+
+/** Orders the chain's joins by least cost: each step hashes one more input and joins it to
+ * those so far along their equalities, and an input with none is joined only when no other
+ * is left (no cross product an equality could avoid). A projection restores the written
+ * column order. */
+function order(e: Engine, tx: Tx, c: Chain, outs: Vec<Out>): Rel {
+    const n = c.leaves.length;
+    let offsets: Vec<i64> = []; let at: i64 = 0;
+    for (const l of c.leaves) { offsets.push(at); at += l.out.length; }
+    const total = at;
+    let leaves = c.leaves;
+    for (const i of range(0, n)) { let l = leaves[i]; estimate(e, tx, l); leaves[i] = l; }
+    let used: Vec<bool> = []; for (const x of c.conds) { used.push(false); }
+    // Conditions on one input apply to it before any join.
+    for (const ci of range(0, c.conds.length)) {
+        for (const i of range(0, n)) {
+            if (within(c.conds[ci], offsets[i], offsets[i] + leaves[i].out.length)) {
+                let l = pushdown(leaves[i], [shift(c.conds[ci], -offsets[i])]);
+                estimate(e, tx, l); leaves[i] = l;
+                used[ci] = true;
+            }
+        }
+    }
+    let starts: Vec<Joined> = [];
+    for (const i of range(0, n)) {
+        let map: Vec<i64> = [];
+        for (const k of range(0, total)) { map.push(-1); }
+        for (const j of range(0, leaves[i].out.length)) { map[offsets[i] + j] = j; }
+        starts.push({ mask: 1 << i, cur: leaves[i], map: map, used: used, cost: 0.0 });
+    }
+    let done = starts[0];
+    if (n <= DP_INPUTS) {
+        let best: Vec<Option<Joined>> = [];
+        for (const m of range(0, 1 << n)) { best.push(undefined); }
+        for (const s of starts) { best[s.mask] = s; }
+        // A subset's supersets are larger numbers, so each is final before it is extended.
+        for (const m of range(1, 1 << n)) {
+            const s2 = best[m];
+            if (s2 !== undefined) {
+                for (const i of nextInputs(c, s2, leaves, offsets)) {
+                    const t = joinStep(e, tx, c, s2, leaves[i], offsets[i], i);
+                    const b = best[t.mask];
+                    if (b !== undefined) { if (t.cost < b.cost) { best[t.mask] = t; } } else { best[t.mask] = t; }
+                }
+            }
+        }
+        done = best[(1 << n) - 1]!;
+    } else {
+        // Greedy: from the largest input, each step the cheapest next join.
+        let first: i64 = 0;
+        for (const i of range(1, n)) { if (leaves[i].est > leaves[first].est) { first = i; } }
+        done = starts[first];
+        for (const step of range(1, n)) {
+            let pick: Option<Joined> = undefined;
+            for (const i of nextInputs(c, done, leaves, offsets)) {
+                const t = joinStep(e, tx, c, done, leaves[i], offsets[i], i);
+                const b3 = pick;
+                if (b3 !== undefined) { if (t.cost < b3.cost) { pick = t; } } else { pick = t; }
+            }
+            done = pick!;
+        }
+    }
+    let cur = done.cur; const map = done.map;
+    // Conditions that read no column at all.
+    let rest: Vec<X> = [];
+    for (const ci of range(0, c.conds.length)) { if (!done.used[ci]) { rest.push(remap(c.conds[ci], map)); } }
+    cur = filter(cur, rest);
+    let identity = true;
+    for (const i of range(0, total)) { if (map[i] !== i) { identity = false; } }
+    if (identity) { return cur; }
+    let exprs: Vec<X> = [];
+    for (const i of range(0, total)) { exprs.push(colX(map[i], outs[i].ty)); }
+    return project(cur, exprs, outs);
+}
+/** The inputs `s` may join next: those an unused condition links to it, or all left when none is. */
+function nextInputs(c: Chain, s: Joined, leaves: Vec<Rel>, offsets: Vec<i64>): Vec<i64> {
+    let linked: Vec<i64> = []; let any: Vec<i64> = [];
+    for (const i of range(0, leaves.length)) {
+        if ((s.mask & (1 << i)) !== 0) { continue; }
+        any.push(i);
+        for (const ci of range(0, c.conds.length)) {
+            if (
+                !s.used[ci]
+                    && touches(c.conds[ci], offsets[i], leaves[i].out.length)
+                    && joinable(c.conds[ci], s.map, offsets[i], leaves[i].out.length)
+            ) {
+                linked.push(i);
+                break;
+            }
+        }
+    }
+    if (linked.length > 0) { return linked; }
+    return any;
+}
+/** `s` joined to input `i` (hashed): equalities between the two become keys, the other
+ * conditions both sides now cover filter the join. */
+function joinStep(e: Engine, tx: Tx, c: Chain, s: Joined, leaf: Rel, offset: i64, i: i64): Joined {
+    const nl = s.cur.out.length; const nr = leaf.out.length;
+    let map = s.map;
+    for (const j of range(0, nr)) { map[offset + j] = nl + j; }
+    let used = s.used;
+    let lkeys: Vec<X> = []; let rkeys: Vec<X> = []; let pred: Vec<X> = [];
+    for (const ci of range(0, c.conds.length)) {
+        if (used[ci] || !mapped(c.conds[ci], map)) { continue; }
+        used[ci] = true;
+        const x = remap(c.conds[ci], map);
+        if (x.op === EQ && x.b === 0 && readsInput(x.kids[0]) && readsInput(x.kids[1])) {
+            const a = x.kids[0]; const b = x.kids[1];
+            if (within(a, 0, nl) && within(b, nl, nl + nr)) { lkeys.push(a); rkeys.push(shift(b, -nl)); continue; }
+            if (within(b, 0, nl) && within(a, nl, nl + nr)) { lkeys.push(b); rkeys.push(shift(a, -nl)); continue; }
+        }
+        pred.push(x);
+    }
+    // The smaller side is hashed: an input larger than what is joined so far probes it instead
+    // (Q9 hashed 1.5M orders for 319k lineitem rows), its columns first.
+    if (leaf.est > s.cur.est) {
+        let swap: Vec<i64> = [];
+        for (const k of range(0, nl)) { swap.push(nr + k); }
+        for (const k of range(0, nr)) { swap.push(k); }
+        for (const k of range(0, map.length)) { if (map[k] >= 0) { map[k] = swap[map[k]]; } }
+        let sp: Vec<X> = []; for (const x of pred) { sp.push(remap(x, swap)); }
+        let w = rel(JOIN, [leaf, s.cur], []);
+        for (const o of leaf.out) { w.out.push(o); }
+        for (const o of s.cur.out) { w.out.push(o); }
+        w.kind = INNER; w.lkeys = rkeys; w.rkeys = lkeys; w.pred = sp;
+        estimateNode(e, tx, w);
+        return { mask: s.mask | (1 << i), cur: w, map: map, used: used, cost: s.cost + w.est + s.cur.est };
+    }
+    let j = rel(JOIN, [s.cur, leaf], []);
+    for (const o of s.cur.out) { j.out.push(o); }
+    for (const o of leaf.out) { j.out.push(o); }
+    j.kind = INNER; j.lkeys = lkeys; j.rkeys = rkeys; j.pred = pred;
+    estimateNode(e, tx, j);
+    return { mask: s.mask | (1 << i), cur: j, map: map, used: used, cost: s.cost + j.est + leaf.est };
+}
+function touches(x: X, from: i64, n: i64): bool {
+    if (x.op === COL) { return x.a >= from && x.a < from + n; }
+    for (const k of x.kids) { if (touches(k, from, n)) { return true; } }
+    return false;
+}
+/** Whether `x` reads only joined columns and the input at [from, from + n). */
+function joinable(x: X, map: Vec<i64>, from: i64, n: i64): bool {
+    if (x.op === COL) { return map[x.a] >= 0 || (x.a >= from && x.a < from + n); }
+    for (const k of x.kids) { if (!joinable(k, map, from, n)) { return false; } }
+    return true;
+}
+function joinEstimate(l: f64, r: f64, keyed: bool): f64 {
+    if (!keyed) { return l * r; }
+    if (l > r) { return l; }
+    return r;
+}
+
+// ---- lookups --------------------------------------------------------------------------------
+
+/** Scans whose conditions give every primary key column (or every column of an index) a value
+ * that is the same for every row become lookups. TOP, when not -1, is the output of R that a sort with a limit above
+ * orders by. */
+function lookups(e: Engine, tx: Tx, r: Rel, top: i64): Rel {
+    let o = r;
+    if (r.op === SCAN && r.pred.length > 0) {
+        const schema = e.schemaIn(tx, r.table);
+        if (schema !== undefined) {
+            // The value fixed for each table column, by condition position.
+            let fixed: Vec<i64> = [];
+            for (const c of schema.columns) { fixed.push(-1); }
+            for (const i of range(0, r.pred.length)) {
+                const p = r.pred[i];
+                if (p.op !== EQ || p.b !== 0) { continue; }
+                if (p.kids[0].op === COL && constant(p.kids[1])) { fixed[r.cols[p.kids[0].a]] = i * 2; }
+                else if (p.kids[1].op === COL && constant(p.kids[0])) { fixed[r.cols[p.kids[1].a]] = i * 2 + 1; }
+            }
+            let choice: Vec<i64> = []; let index: i64 = -2;
+            if (covers(fixed, schema.keys)) { choice = schema.keys; index = -1; }
+            else {
+                // The index whose longest fixed prefix is longest: (chat, seq) serves chat = $1.
+                for (const i of range(0, schema.indexes.length)) {
+                    const d = schema.indexes[i];
+                    if (d.method !== "btree") { continue; }
+                    let n: i64 = 0;
+                    while (n < d.columns.length && fixed[d.columns[n]] >= 0) { n += 1; }
+                    if (n > choice.length) { choice = d.columns.slice(0, n); index = i; }
+                }
+                // Leading primary key columns read their keys from the primary tree (Table.prefixKeys).
+                let n: i64 = 0;
+                while (n < schema.keys.length && fixed[schema.keys[n]] >= 0) { n += 1; }
+                if (n > choice.length && prefixed(schema)) {
+                    choice = schema.keys.slice(0, n);
+                    index = PRIMARY_PREFIX;
+                }
+            }
+            let keys: Vec<X> = []; let usedPred: Vec<i64> = [];
+            for (const c of choice) {
+                const f = fixed[c];
+                const p = r.pred[f / 2];
+                if (f % 2 === 0) { keys.push(p.kids[1]); } else { keys.push(p.kids[0]); }
+                usedPred.push(f / 2);
+            }
+            // An index that finds over 2% of a large table costs more than scanning its columns:
+            // 200k rows, 10% by index 8.5 ms against a scan's 3 ms; 0.1% 0.05 ms against 0.8 ms.
+            // A range on the next primary key column narrows the keys before any row is read (keptKeys).
+            // A sort by it with a limit reads the keys from one end and stops at the rows it keeps (select.vok keyValues): order
+            // status's latest order of a customer is in the last of a district's orders, a tenth of the table.
+            if (
+                (
+                    index >= 0
+                        && !(schema.indexes[index].unique && choice.length === schema.indexes[index].columns.length)
+                )
+                    || (
+                        index === PRIMARY_PREFIX
+                            && !ranged(r, schema.keys[choice.length])
+                            && !(top >= 0 && r.cols[top] === schema.keys[choice.length])
+                    )
+            ) {
+                const rows = tableRows(e, tx, r.table);
+                const f2 = keyedFraction(e, tx, r.table, choice, keys);
+                if (f2 !== undefined) {
+                    if (
+                        rows > 1000.0 && (f2 > 0.02 || (index === PRIMARY_PREFIX && rows * f2 > f64(PREFIX_KEYS_MAX)))
+                    ) {
+                        index = -2;
+                    }
+                }
+            }
+            if (index !== -2) {
+                let rest: Vec<X> = [];
+                for (const i of range(0, r.pred.length)) {
+                    let u = false;
+                    for (const k of usedPred) { if (k === i) { u = true; } }
+                    if (!u) { rest.push(r.pred[i]); }
+                }
+                o.op = LOOKUP; o.keys = keys; o.index = index; o.pred = rest; o.kind = 0; o.exprs = [];
+                // Bounds narrow the key walk before rows are fetched; the predicates still decide inclusivity.
+                if (index === PRIMARY_PREFIX) {
+                    const next = schema.columns[schema.keys[choice.length]].ty;
+                    const b = boundsOn(r, schema.keys[choice.length]);
+                    const integral = next.kind === "int" || (next.kind === "decimal" && next.scale === 0);
+                    if (integral || next.kind === "temporal" || next.kind === "text") {
+                        o.kind = b.flags;
+                        o.exprs = b.exprs;
+                    }
+                }
+                return o;
+            }
+            const x = keyList(r, schema);
+            if (x !== undefined) { return x; }
+        }
+    }
+    // The output a sort with a limit orders by, followed through the projections under it.
+    let below: i64 = -1;
+    if (r.op === SORT && r.exprs.length === 1 && r.limit.length === 1 && r.exprs[0].op === COL) {
+        below = r.exprs[0].a;
+    }
+    if (r.op === PROJECT && top >= 0 && top < r.exprs.length && r.exprs[top].op === COL) { below = r.exprs[top].a; }
+    let kids: Vec<Rel> = [];
+    for (const k of r.kids) { kids.push(lookups(e, tx, k, below)); }
+    o.kids = kids;
+    return o;
+}
+/** The most constants of `key IN (...)` that become a list of primary-key lookups. */
+const KEY_LIST_MAX: i64 = 1024;
+/** The most keys a lookup by a part of the primary key is planned to list (each a point read): it lists them in memory
+ * first, reading whole key columns of the key runs under the prefix. A parameter's share (rows over distinct values) of
+ * production's 237M-row bars_intraday was 4.3M keys, and `symbol = $1` failed with "not enough memory" where the
+ * literal's scan with zone maps took 1.1 s. */
+const PREFIX_KEYS_MAX: i64 = 65536;
+/** `key = c1 OR key = c2 ...` as `key IN (c1, c2, ...)`: the same rows, NULLs included. Else P itself. */
+function keyIn(p: X, r: Rel, key: i64): X {
+    if (p.op !== OR) { return p; }
+    let leaves: Vec<X> = []; let open = [p];
+    let next: i64 = 0;
+    while (next < open.length) {
+        const x = open[next];
+        next += 1;
+        if (x.op === OR) { for (const k of x.kids) { open.push(k); } } else { leaves.push(x); }
+    }
+    let column = node(IN, []); let values: Vec<X> = [];
+    for (const x of leaves) {
+        if (x.op !== EQ || x.b !== 0 || x.kids.length !== 2) { return p; }
+        let side: i64 = -1;
+        for (const s of range(0, 2)) { if (x.kids[s].op === COL && r.cols[x.kids[s].a] === key) { side = s; } }
+        if (side < 0) { return p; }
+        column = x.kids[side]; values.push(x.kids[1 - side]);
+    }
+    let kids = [column]; for (const v of values) { kids.push(v); }
+    let listed = node(IN, kids); listed.ty = p.ty; return listed;
+}
+/** `x = ANY (ARRAY[a, b])` (or SOME, the array cast or not) as `x IN (a, b)`: the same rows, NULLs included. The
+ * executor folds a constant array to IN too (vm.vok memberOf), but after planning: a key's array scanned the table,
+ * 23 ms for 3 of 100k users where PostgreSQL probes in 0.03 ms. Else P itself. */
+function anyIn(p: X): X {
+    if (p.op !== CALL || p.s !== "\u0001quantified" || p.kids.length < 4) { return p; }
+    const op = p.kids[2]; const quantifier = p.kids[3];
+    if (op.op !== CONST || quantifier.op !== CONST || op.v.show() !== "=" || quantifier.v.show() === "all") { return p; }
+    let arr = p.kids[1];
+    while (arr.op === CAST && arr.kids.length === 1) { arr = arr.kids[0]; }
+    if (arr.op !== CALL || arr.s !== "\u0001array" || arr.kids.length === 0) { return p; }
+    let kids = [p.kids[0]]; for (const k of arr.kids) { kids.push(k); }
+    let listed = node(IN, kids); listed.ty = p.ty; return listed;
+}
+/** A scan with `key IN (c1, ...)` on its one integer primary-key column as a primary-key probe join
+ * from the distinct constants: `UPDATE ... WHERE id IN ($1, ...)` reads its rows, not the table
+ * (TechEmpower's batched update scanned 10,000 rows for 20). Only a WHERE condition is rewritten:
+ * a NULL constant matches no key, as IN's NULL drops the row. The other conditions filter the probed rows. */
+function keyList(r: Rel, schema: Schema): Option<Rel> {
+    if (schema.keys.length !== 1) { return undefined; }
+    const key = schema.keys[0]; const ty = schema.columns[key].ty;
+    if (ty.kind !== "int") { return undefined; }
+    let at: i64 = -1; let kept: i64 = -1; let listed = node(IN, []);
+    for (const i of range(0, r.cols.length)) { if (r.cols[i] === key) { at = i; } }
+    for (const i of range(0, r.pred.length)) {
+        const p = keyIn(anyIn(r.pred[i]), r, key);
+        if (kept >= 0 || p.op !== IN || p.b !== 0 || p.kids.length < 2 || p.kids.length > KEY_LIST_MAX + 1) {
+            continue;
+        }
+        if (p.kids[0].op !== COL || r.cols[p.kids[0].a] !== key) { continue; }
+        // Integers only (a literal by its value, a parameter by its cast), so the join matches exactly what IN compares equal.
+        // An uncast parameter takes the key's type, as PostgreSQL infers it (`aid IN ($1, $2)` from pgbench -M prepared).
+        let all = true;
+        for (const k of p.kids.slice(1, p.kids.length)) {
+            if (!constant(k) || !(k.op === PARAM || k.ty.same(ty) || integral(k))) {
+                all = false;
+            }
+        }
+        if (all) { kept = i; listed = p; }
+    }
+    // Else `key = ANY ($1)` of an integer array: its keys are the array's elements, a series of subscripts read at run
+    // time (the binder's extra arguments, bind.vok quantifiedArray). NULLs and repeats drop as they do from a list.
+    let values = rel(VALUES, [], [out("key", "", ty)]);
+    if (kept < 0) {
+        for (const i of range(0, r.pred.length)) {
+            const p = r.pred[i];
+            if (kept >= 0 || p.op !== CALL || p.s !== "\u0001quantified" || p.kids.length !== 6) { continue; }
+            if (p.kids[0].op !== COL || r.cols[p.kids[0].a] !== key || !constant(p.kids[1])) { continue; }
+            let series = rel(SERIES, [], [out("\u0001k", "", { kind: "int" })]);
+            series.exprs = [constX(1), p.kids[4], constX(1)];
+            values = project(series, [subscripted(p.kids[5], colX(0, { kind: "int" }))], [out("key", "", ty)]);
+            kept = i;
+        }
+        if (kept < 0) { return undefined; }
+    } else {
+        let rows: Vec<Vec<X>> = [];
+        for (const k of listed.kids.slice(1, listed.kids.length)) {
+            if (k.op === PARAM && !k.ty.same(ty)) {
+                let c = node(CAST, [k]);
+                c.s = "bigint";
+                c.ty = ty;
+                rows.push([c]);
+            } else {
+                rows.push([k]);
+            }
+        }
+        values.rows = rows;
+    }
+    // The constants may repeat; each key is probed once.
+    let keys = rel(AGG, [values], values.out); keys.exprs = [colX(0, ty)];
+    let scan = r; scan.pred = [];
+    if (at < 0) { at = r.cols.length; scan.cols.push(key); scan.out.push(out(schema.columns[key].name, r.table, ty)); }
+    const j = join(keys, scan, INNER, [colX(0, ty)], [colX(at, ty)], []);
+    let exprs: Vec<X> = []; for (const i of range(0, r.out.length)) { exprs.push(colX(i + 1, r.out[i].ty)); }
+    let rest: Vec<X> = []; for (const i of range(0, r.pred.length)) { if (i !== kept) { rest.push(r.pred[i]); } }
+    return filter(project(j, exprs, r.out), rest);
+}
+/** A copy of ELEMENT, the binder's first array element (under its cast), reading ordinal K. It builds new nodes:
+ * the predicate keeps its own element, and a non-default lower bound still enumerates every key. */
+function subscripted(element: X, k: X): X {
+    if (element.op === CALL && element.s === "\u0001subscript" && element.kids.length === 2) {
+        const index = node(ADD, [k, node(SUBTRACT, [element.kids[1], constX(1)])]);
+        return { ...element, kids: [element.kids[0], index] };
+    }
+    return { ...element, kids: element.kids.map((kid: X): X => subscripted(kid, k)) };
+}
+/** Whether X is an integer from integer literals and cast parameters: `id IN ($1, $1 + 1)` scanned 500k orders where
+ * the list of its literals probed them. */
+function integral(x: X): bool {
+    if (x.op === CONST) { return x.v.kind === "int"; }
+    if (x.op === CAST) { return x.ty.kind === "int"; }
+    if (!(x.op === ADD || x.op === SUBTRACT || x.op === MUL || x.op === NEG) || x.kids.length === 0) { return false; }
+    for (const k of x.kids) { if (!integral(k)) { return false; } }
+    return true;
+}
+/** Whether leading primary key columns can find their keys in the primary tree: a hashed primary has no order, and a
+ * blob key column's escape is not a prefix of the key's. */
+function prefixed(schema: Schema): bool {
+    if (schema.keys.length < 2) { return false; }
+    for (const k of schema.keys) { if (schema.columns[k].ty.kind === "blob") { return false; } }
+    return true;
+}
+/** Whether a condition of R bounds table column COLUMN by a constant. */
+function ranged(r: Rel, column: i64): bool {
+    for (const p of r.pred) {
+        if (p.op !== LT && p.op !== LE && p.op !== GT && p.op !== GE) { continue; }
+        for (const i of range(0, 2)) {
+            const c = p.kids[i];
+            if (c.op === COL && r.cols[c.a] === column && constant(p.kids[1 - i])) { return true; }
+        }
+    }
+    return false;
+}
+function covers(fixed: Vec<i64>, cols: Vec<i64>): bool {
+    if (cols.length === 0) { return false; }
+    for (const c of cols) { if (fixed[c] < 0) { return false; } }
+    return true;
+}
+
+// ---- ranges and ordered walks ---------------------------------------------------------------
+
+/** Per table column, the position of a condition `column = constant` among `pred` (times 2, plus 1
+ * when the column is on the right), or -1. */
+function fixedColumns(schema: Schema, r: Rel): Vec<i64> {
+    let fixed: Vec<i64> = new Array(schema.columns.length).fill(-1);
+    for (const i of range(0, r.pred.length)) {
+        const p = r.pred[i];
+        if (p.op !== EQ || p.b !== 0) { continue; }
+        if (p.kids[0].op === COL && constant(p.kids[1])) { fixed[r.cols[p.kids[0].a]] = i * 2; }
+        else if (p.kids[1].op === COL && constant(p.kids[0])) { fixed[r.cols[p.kids[1].a]] = i * 2 + 1; }
+    }
+    return fixed;
+}
+/** The constants a fixed prefix of index columns equals. */
+function fixedKeys(r: Rel, fixed: Vec<i64>, cols: Vec<i64>): Vec<X> {
+    let keys: Vec<X> = [];
+    for (const c of cols) {
+        const f = fixed[c];
+        const p = r.pred[f / 2];
+        if (f % 2 === 0) { keys.push(p.kids[1]); } else { keys.push(p.kids[0]); }
+    }
+    return keys;
+}
+/** A btree index of `schema` that a walk can use, with how many leading columns are fixed. */
+type Usable = { index: i64; fixed: i64; };
+function usableIndexes(schema: Schema, fixed: Vec<i64>): Vec<Usable> {
+    let out: Vec<Usable> = [];
+    for (const i of range(0, schema.indexes.length)) {
+        const d = schema.indexes[i];
+        if (d.method !== "btree") { continue; }
+        let n: i64 = 0;
+        while (n < d.columns.length && fixed[d.columns[n]] >= 0) { n += 1; }
+        out.push({ index: i, fixed: n });
+    }
+    return out;
+}
+/** Whether a column of type `ty` orders as its index does under SQL comparison (numbers and text). */
+function orderable(ty: Type): bool {
+    return ty.kind !== "boolean" && ty.kind !== "vector";
+}
+
+/** The first lower and upper bound `pred` puts on table column `c` (flags as RANGE's `kind`). */
+type Bounds = { flags: i64; exprs: Vec<X>; };
+function boundsOn(r: Rel, c: i64): Bounds {
+    let lo: Vec<X> = []; let hi: Vec<X> = []; let fl: i64 = 0;
+    for (const p of r.pred) {
+        const k = comparedOf(p);
+        if (k.col < 0 || r.cols[k.col] !== c || p.b !== 0) { continue; }
+        if ((k.op === GT || k.op === GE) && lo.length === 0) {
+            lo.push(k.other);
+            fl = fl | RANGE_LOWER;
+            if (k.op === GE) { fl = fl | RANGE_LOWER_INCLUSIVE; }
+        }
+        if ((k.op === LT || k.op === LE) && hi.length === 0) {
+            hi.push(k.other);
+            fl = fl | RANGE_UPPER;
+            if (k.op === LE) { fl = fl | RANGE_UPPER_INCLUSIVE; }
+        }
+    }
+    for (const h of hi) { lo.push(h); }
+    return { flags: fl, exprs: lo };
+}
+/** Scans that compare a column of an index (after an equal prefix of it) with constants, and keep
+ * few rows, become walks of that index's key range (RANGE): a selective `created_at > $1`
+ * or `price BETWEEN 10 AND 20` reads the rows it finds instead of every row. */
+function ranges(e: Engine, tx: Tx, r: Rel): Rel {
+    let o = r;
+    if (r.op === LOOKUP && r.index >= 0) {
+        const schema2 = e.schemaIn(tx, r.table);
+        if (schema2 !== undefined) {
+            const bounds = rowBoundsOn(r, schema2, schema2.indexes[r.index].columns, r.keys.length);
+            if (bounds.flags !== 0) { o.op = RANGE; o.kind = bounds.flags; o.exprs = bounds.exprs; return o; }
+        }
+    }
+    if (r.op === SCAN) {
+        const schema3 = e.schemaIn(tx, r.table);
+        if (schema3 !== undefined) {
+            const fixed = fixedColumns(schema3, r);
+            for (const usable of usableIndexes(schema3, fixed)) {
+                const index = schema3.indexes[usable.index];
+                const bounds = rowBoundsOn(r, schema3, index.columns, usable.fixed);
+                if (bounds.flags !== 0) {
+                    o.op = RANGE; o.index = usable.index; o.kind = bounds.flags; o.exprs = bounds.exprs;
+                    o.keys = fixedKeys(r, fixed, index.columns.slice(0, usable.fixed)); return o;
+                }
+            }
+        }
+    }
+    // A lookup by a prefix of an index with bounds on the next column walks just that range.
+    if (r.op === LOOKUP && r.index >= 0) {
+        const schema4 = e.schemaIn(tx, r.table);
+        if (schema4 !== undefined) {
+            const d = schema4.indexes[r.index];
+            if (r.keys.length < d.columns.length && orderable(schema4.columns[d.columns[r.keys.length]].ty)) {
+                const b = boundsOn(r, d.columns[r.keys.length]);
+                if (b.flags !== 0) { o.op = RANGE; o.kind = b.flags; o.exprs = b.exprs; return o; }
+            }
+        }
+    }
+    if (r.op === SCAN && r.pred.length > 0) {
+        const schema5 = e.schemaIn(tx, r.table);
+        if (schema5 !== undefined) {
+            const fixed = fixedColumns(schema5, r);
+            const rows = tableRows(e, tx, r.table);
+            let best: i64 = -1; let bestF = 0.02; let bestEq: i64 = 0; let bounds: Vec<X> = []; let flags: i64 = 0;
+            for (const u of usableIndexes(schema5, fixed)) {
+                const d = schema5.indexes[u.index];
+                if (u.fixed >= d.columns.length) { continue; }
+                const c = d.columns[u.fixed];
+                if (!orderable(schema5.columns[c].ty)) { continue; }
+                const b = boundsOn(r, c);
+                if (b.flags === 0) { continue; }
+                const f = fractionAll(e, tx, r, r.pred);
+                if (rows > 1000.0 && f >= bestF) { continue; }
+                if (rows <= 1000.0 && best >= 0) { continue; }
+                best = u.index; bestF = f; bestEq = u.fixed; flags = b.flags; bounds = b.exprs;
+            }
+            // A small table is scanned: a walk pays per row what a scan pays per batch.
+            if (best >= 0 && rows > 1000.0) {
+                o.op = RANGE; o.index = best; o.kind = flags; o.exprs = bounds;
+                o.keys = fixedKeys(r, fixed, schema5.indexes[best].columns.slice(0, bestEq));
+                return o;
+            }
+        }
+    }
+    let kids: Vec<Rel> = [];
+    for (const k of r.kids) { kids.push(ranges(e, tx, k)); }
+    o.kids = kids;
+    return o;
+}
+/** Match a row predicate to consecutive index columns after its fixed prefix. */
+function rowBoundsOn(r: Rel, schema: Schema, columns: Vec<i64>, fixed: i64): Bounds {
+    let lower: Vec<X> = []; let upper: Vec<X> = []; let flags: i64 = 0;
+    for (const predicate of r.pred) {
+        if (predicate.op !== ROWCMP) { continue; }
+        const width = predicate.kids.length / 2;
+        if (width > columns.length - fixed) { continue; }
+        let side: i64 = 0; if (predicate.kids[0].op !== COL) { side = 1; }
+        let fits = true; let values: Vec<X> = [];
+        for (const i of range(0, width)) {
+            const column = predicate.kids[i * 2 + side]; const value = predicate.kids[i * 2 + 1 - side];
+            if (column.op !== COL || !constant(value) || !orderable(schema.columns[columns[fixed + i]].ty)) {
+                fits = false;
+                break;
+            }
+            if (r.cols[column.a] !== columns[fixed + i]) { fits = false; break; }
+            values.push(value);
+        }
+        if (!fits) { continue; }
+        let op = predicate.a;
+        if (side === 1) {
+            if (op === GT) {
+                op = LT;
+            } else if (op === GE) {
+                op = LE;
+            } else if (op === LT) {
+                op = GT;
+            } else {
+                op = GE;
+            }
+        }
+        const bound = node(ROWBOUND, values);
+        if ((op === GT || op === GE) && lower.length === 0) {
+            lower.push(bound);
+            flags = flags | RANGE_LOWER;
+            if (op === GE) { flags = flags | RANGE_LOWER_INCLUSIVE; }
+        }
+        if ((op === LT || op === LE) && upper.length === 0) {
+            upper.push(bound);
+            flags = flags | RANGE_UPPER;
+            if (op === LE) { flags = flags | RANGE_UPPER_INCLUSIVE; }
+        }
+    }
+    for (const bound of upper) { lower.push(bound); }
+    return { flags: flags, exprs: lower };
+}
+
+/** ORDER BY ... LIMIT k over a scan (or range walk) whose order an index gives: the walk reads the
+ * index in that order and stops after the first k rows that pass the scan's conditions, instead of
+ * reading every row to keep the top k. The sort stays above it, so the transaction's own rows,
+ * which the walk adds unordered, still sort in. */
+function orderedWalks(e: Engine, tx: Tx, r: Rel): Rel {
+    let o = r;
+    let kids: Vec<Rel> = [];
+    for (const k of r.kids) { kids.push(orderedWalks(e, tx, k)); }
+    o.kids = kids;
+    if (
+        r.op !== SORT
+            || r.limit.length === 0
+            || r.limit[0].op !== CONST
+            || r.offset.length > 0
+            && r.offset[0].op !== CONST
+    ) {
+        return o;
+    }
+    let want = asLimit(r.limit[0]);
+    if (r.offset.length > 0) {
+        const off = asLimit(r.offset[0]);
+        if (want < 0 || off < 0) { return o; }
+        want = sortWindow(want, off);
+    }
+    if (want <= 0 || want > 100000) { return o; }
+    // The scan below, through projections of plain columns; each sort key's table column.
+    let path: Vec<i64> = [];
+    let cols: Vec<i64> = [];
+    for (const x of r.exprs) { if (x.op !== COL) { return o; } cols.push(x.a); }
+    let s = o.kids[0];
+    while (s.op === PROJECT) {
+        for (const i of range(0, cols.length)) {
+            const x = s.exprs[cols[i]];
+            if (x.op !== COL) { return o; }
+            cols[i] = x.a;
+        }
+        path.push(0);
+        s = s.kids[0];
+    }
+    // A lookup by a part of the primary key ordered by its next key column walks the keys from that end and stops at
+    // the rows its conditions keep (Table.prefixRowsFrom): order status's newest order of a customer is one row of a
+    // district's thousands. Its LIMIT and DESC say the walk; the sort above still orders the rows.
+    if (s.op === LOOKUP && s.index === PRIMARY_PREFIX) {
+        const keyed = e.schemaIn(tx, s.table);
+        if (keyed !== undefined) {
+            if (cols.length !== 1 || s.keys.length >= keyed.keys.length) { return o; }
+            const c = keyed.keys[s.keys.length];
+            if (s.cols[cols[0]] !== c || !integerKey(keyed.columns[c])) { return o; }
+            let w = s; w.limit = [constX(want)]; w.desc = [r.desc[0]];
+            o.kids[0] = replaceScan(o.kids[0], w);
+        }
+        return o;
+    }
+    if (s.op !== SCAN && s.op !== RANGE && !(s.op === LOOKUP && s.index >= 0)) { return o; }
+    if (s.op === RANGE && (s.kind & RANGE_DESCENDING) !== 0) { return o; }
+    const schema = e.schemaIn(tx, s.table);
+    if (schema !== undefined) {
+        const fixed = fixedColumns(schema, s);
+        let tcols: Vec<i64> = [];
+        for (const c of cols) { tcols.push(s.cols[c]); }
+        for (const u of usableIndexes(schema, fixed)) {
+            const d = schema.indexes[u.index];
+            if (s.op !== SCAN && u.index !== s.index) { continue; }
+            // Fixed columns may be skipped by the sort; then the sort keys follow in order.
+            let at = u.fixed;
+            if (s.op !== SCAN) { at = s.keys.length; }
+            if (at + tcols.length > d.columns.length) { continue; }
+            let ok = true;
+            for (const i of range(0, tcols.length)) {
+                const c = d.columns[at + i];
+                if (tcols[i] !== c || !orderable(schema.columns[c].ty) || r.desc[i] !== r.desc[0]) {
+                    ok = false;
+                    break;
+                }
+                // After the first key, NULLs must fall where the walk puts them (lowest).
+                if (i > 0 && schema.columns[c].nullable && r.nullsFirst[i] === r.desc[i]) { ok = false; break; }
+            }
+            if (!ok) { continue; }
+            // A walk that must pass many rows to find k is slower than the scan's top-k.
+            const rows = tableRows(e, tx, s.table);
+            let f = fractionAll(e, tx, s, s.pred);
+            if (f < 0.000001) { f = 0.000001; }
+            if (f64(want) / f > 10000.0 && f64(want) / f > rows * 0.02) { continue; }
+            let w = s;
+            if (s.op === SCAN) {
+                // The walk starts at the conditions' bounds on its first column: keyset paging (`created_at > $1 ORDER BY
+                // created_at LIMIT 10`) walked from the index's end and passed every older row (106 ms, PostgreSQL 0.03).
+                const b = boundsOn(s, d.columns[at]);
+                w.index = u.index;
+                w.kind = b.flags;
+                w.exprs = b.exprs;
+                w.keys = fixedKeys(s, fixed, d.columns.slice(0, at));
+            }
+            if (s.op === LOOKUP) { w.kind = 0; w.exprs = []; }
+            w.op = RANGE;
+            if (r.desc[0]) { w.kind = w.kind | RANGE_DESCENDING; }
+            if (!r.nullsFirst[0]) { w.kind = w.kind | RANGE_NULLS_LAST; }
+            w.limit = [constX(want)];
+            o.kids[0] = replaceScan(o.kids[0], w);
+            return o;
+        }
+    }
+    return o;
+}
+/** Whether SORT R's input already comes in its order, so R sorts nothing: a lookup by a prefix of an index or of the
+ * primary key whose next columns are R's keys, ascending, reached through projections of plain columns, of a table the
+ * transaction did not write (the lookup adds those rows unordered). The stored executor then reads the lookup's rows as
+ * R's (stored.vok). A comments thread sorted its index's order again: half of its read (2026-11-01). */
+export function indexOrdered(e: Engine, tx: Tx, r: Rel): bool {
+    if (r.op !== SORT || r.limit.length > 0 || r.offset.length > 0) { return false; }
+    let cols: Vec<i64> = [];
+    for (const x of r.exprs) { if (x.op !== COL) { return false; } cols.push(x.a); }
+    let s = r.kids[0];
+    while (s.op === PROJECT) {
+        for (const i of range(0, cols.length)) {
+            const x = s.exprs[cols[i]];
+            if (x.op !== COL) { return false; }
+            cols[i] = x.a;
+        }
+        s = s.kids[0];
+    }
+    const prefix = s.index === PRIMARY_PREFIX;
+    if (s.op !== LOOKUP || (s.index < 0 && !prefix) || s.kids.length > 0 || s.exprs.length > 0 || s.limit.length > 0
+        || ownTouched(tx, s.table)) {
+        return false;
+    }
+    const schema = e.schemaIn(tx, s.table);
+    if (schema === undefined) { return false; } else {
+        const walked = prefix ? schema.keys : schema.indexes[s.index].columns; const at = s.keys.length;
+        let next = at;
+        for (const i of range(0, cols.length)) {
+            const c = s.cols[cols[i]];
+            // A column the lookup holds equal orders nothing: a grant read by its target orders by (target, principal).
+            if (walked.slice(0, at).includes(c)) { continue; }
+            // The primary key's tree orders only integers by value (integerKey): a decimal key comes back unsorted.
+            if (
+                next >= walked.length || walked[next] !== c || !orderable(schema.columns[c].ty) || r.desc[i] ||
+                    (prefix && !integerKey(schema.columns[c]))
+            ) {
+                return false;
+            }
+            // The walk puts NULLs lowest, where only NULLS FIRST wants them. A key column holds no NULL.
+            if (!prefix && schema.columns[c].nullable && !r.nullsFirst[i]) { return false; }
+            next += 1;
+        }
+        return true;
+    }
+}
+/** Whether column C holds integers of i64 only, which key order holds by value: an integer, or a decimal of scale 0 and
+ * at most 18 digits (whose NaN a walk of its keys gives up at). */
+function integerKey(c: ColumnDef): bool {
+    const matched = c.ty;
+    switch (matched.kind) {
+        case "int": { return true; }
+        case "decimal": {
+            const scale = matched.scale;
+            const p = precisionWritten(c.declared);
+            return scale === 0 && p > 0 && p <= 18;
+        }
+        case "float": { break; }
+        case "text": { break; }
+        case "blob": { break; }
+        case "boolean": { break; }
+        case "vector": { break; }
+        case "temporal": { break; }
+    }
+    return false;
+}
+function asLimit(x: X): i64 {
+    const value = x.v;
+    if (value.kind === "int") { return value.v; }
+    return -1;
+}
+function constX(n: i64): X {
+    let x = colX(0, { kind: "int" });
+    x.op = CONST;
+    x.a = 0;
+    x.v = { kind: "int", v: n };
+    return x;
+}
+/** `r` with the scan under its projections replaced by `w`. */
+function replaceScan(r: Rel, w: Rel): Rel {
+    if (r.op === PROJECT) { let o = r; o.kids[0] = replaceScan(r.kids[0], w); return o; }
+    return w;
+}
+
+// ---- estimates ------------------------------------------------------------------------------
+
+/** A table's live rows: the share of live rows its statistics counted, times the rows it stores now (deleted ones
+ * included), as PostgreSQL scales reltuples to the pages the table has now. Statistics are taken on a thread of their own
+ * (Table.analyzeAside), so a table that grew since reads its size, not the old sample's: a sort of 8,000 rows planned on
+ * 1,000 ran past the statement's state, and TPC-H's 25 nations planned as the one row of their empty table's statistics. */
+function tableRows(e: Engine, tx: Tx, name: string): f64 {
+    const t = e.tableIn(tx, name);
+    if (t !== undefined) {
+        // A stored table counts the rows of its segments too: without them every stored table looks
+        // empty and no join order or probe choice can tell a large table from a small one. The count, not Table.parts:
+        // that finished a copy of each open delta page's columns for each table of each plan, and at the memory limit
+        // the copy ended the forwarding loop that planned (giz.ai warehouse, 2026-12-12).
+        const n = t.storedRows();
+        const s = t.stats;
+        if (s !== undefined && s.stored > 0.0) { return s.rows * f64(n) / s.stored; }
+        return f64(n);
+    } else { return 1000.0; }
+}
+/** The fraction of rows a condition keeps, by its form, when no statistics say more. */
+function selectivity(x: X): f64 {
+    if (x.op === EQ) { if (constant(x.kids[0]) || constant(x.kids[1])) { return 0.05; } return 0.1; }
+    if (x.op === NE) { return 0.9; }
+    if (x.op === LT || x.op === LE || x.op === GT || x.op === GE) { return 0.33; }
+    if (x.op === IN) { let s = 0.05 * f64(x.kids.length - 1); if (s > 0.5) { s = 0.5; } return s; }
+    if (x.op === LIKE) { return 0.25; }
+    if (x.op === AND) { let s = 1.0; for (const k of x.kids) { s = s * selectivity(k); } return s; }
+    if (x.op === OR) {
+        let s = 0.0;
+        for (const k of x.kids) { s += selectivity(k); }
+        if (s > 1.0) { s = 1.0; }
+        return s;
+    }
+    return 0.5;
+}
+/** A table column a plan column reads unchanged.
+ * `path`: the side (0 left, 1 right) taken at each join from `r` down to the scan, which tells two scans of one table
+ * apart; `nullable`: a join may give the column NULL in place of a row. */
+type Origin = { table: string; column: i64; path: Vec<i64>; nullable: bool; };
+/** Where column `col` of `r`'s output comes from: through filters, sorts, projections of a
+ * column, either side of a join and grouping keys, down to a scan. */
+function origin(r: Rel, col: i64): Option<Origin> {
+    const op = r.op;
+    if (op === SCAN || op === LOOKUP || op === RANGE) {
+        if (col < r.cols.length) {
+            return { table: r.table, column: r.cols[col], path: [], nullable: false };
+        }
+        return undefined;
+    }
+    if (op === FILTER || op === SORT || op === LIMIT) { return origin(r.kids[0], col); }
+    if (op === PROJECT || op === AGG) {
+        if (col < r.exprs.length && r.exprs[col].op === COL) { return origin(r.kids[0], r.exprs[col].a); }
+        return undefined;
+    }
+    if (op === JOIN) {
+        const n = r.kids[0].out.length;
+        let side: i64 = 0; let at = col; if (col >= n) { side = 1; at = col - n; }
+        if (side === 1 && (r.kind === SEMI || r.kind === ANTI)) { return undefined; }
+        const o = origin(r.kids[side], at);
+        if (o !== undefined) {
+            let path: Vec<i64> = [side]; for (const q of o.path) { path.push(q); }
+            return Option.some(
+                {
+                    table: o.table,
+                    column: o.column,
+                    path: path,
+                    nullable: o.nullable
+                        || r.kind === FULL
+                        || (r.kind === LEFT && side === 1)
+                }
+            );
+        } else { return undefined; }
+    }
+    return undefined;
+}
+/** The scan that `path` (an Origin's) leads to from `r`. */
+function scanAt(r: Rel, path: Vec<i64>): Option<Rel> {
+    let x = r; let i: i64 = 0;
+    while (x.op !== SCAN) {
+        if (x.op === JOIN) { if (i >= path.length) { return undefined; } x = x.kids[path[i]]; i += 1; }
+        else if (
+            x.kids.length === 1
+                && (x.op === FILTER || x.op === SORT || x.op === LIMIT || x.op === PROJECT || x.op === AGG)
+        ) {
+            x = x.kids[0];
+        }
+        else { return undefined; }
+    }
+    if (i !== path.length) { return undefined; }
+    return x;
+}
+/** The rows of the table `r` scans (through filters and projections, which keep its rows
+ * distinct) when `keys` cover its primary key or a unique index; -1 when they do not. */
+function uniqueRows(e: Engine, tx: Tx, r: Rel, keys: Vec<X>): f64 {
+    // An inner join keeps a side's keys unique when the other side's join keys are unique in it: each row meets at most
+    // one row. TPC-H Q3's orders joined to customer kept o_orderkey unique; as not, lineitem joined to them seemed to
+    // keep every row, and the plan hashed 7M orders before customer filtered them.
+    let j = r; while (j.op === FILTER || j.op === SORT || j.op === LIMIT) { j = j.kids[0]; }
+    if (j.op === JOIN && (j.kind === INNER || j.kind === LEFT) && j.kids.length === 2 && keys.length > 0) {
+        const nl = j.kids[0].out.length; let side: i64 = -1; let shifted: Vec<X> = [];
+        for (const k of keys) {
+            if (k.op !== COL) { return -1.0; }
+            let s: i64 = 0; if (k.a >= nl) { s = 1; }
+            if (side >= 0 && s !== side) { return -1.0; }
+            side = s; shifted.push(shift(k, -nl * s));
+        }
+        // A LEFT join keeps each left row once or more: its left keys stay unique when each left row meets at most one right row.
+        if (j.kind === LEFT && side !== 0) { return -1.0; }
+        let other = j.lkeys; if (side === 0) { other = j.rkeys; }
+        if (other.length === 0 || uniqueRows(e, tx, j.kids[1 - side], other) < 0.0) { return -1.0; }
+        return uniqueRows(e, tx, j.kids[side], shifted);
+    }
+    // An aggregate gives one row for each combination of its group keys.
+    if (j.op === AGG && j.exprs.length > 0 && keys.length >= j.exprs.length) {
+        let seen = new Array(j.exprs.length).fill(false);
+        for (const k of keys) { if (k.op !== COL) { return -1.0; } if (k.a < j.exprs.length) { seen[k.a] = true; } }
+        for (const s of seen) { if (!s) { return -1.0; } }
+        // A key of one table column has its values for a domain, as a table its rows: the distinct user ids of 97 users
+        // estimated their 500k orders whole.
+        if (j.exprs.length === 1) {
+            const k = known(e, tx, j, 0);
+            if (k !== undefined) { const d = distinctOf(k.s, k.rows); if (d > j.est) { return d; } }
+        }
+        return j.est;
+    }
+    let b = r;
+    while (b.op === FILTER || b.op === SORT || b.op === LIMIT || b.op === PROJECT) { b = b.kids[0]; }
+    if (!(b.op === SCAN || b.op === LOOKUP || b.op === RANGE)) { return -1.0; }
+    let cols: Vec<i64> = [];
+    for (const k of keys) {
+        if (k.op !== COL) { return -1.0; }
+        const o = origin(r, k.a);
+        if (o !== undefined) { if (o.table !== b.table) { return -1.0; } cols.push(o.column); } else { return -1.0; }
+    }
+    const s2 = e.schemaIn(tx, b.table);
+    if (s2 !== undefined) {
+        if (includesAll(cols, s2.keys)) { return tableRows(e, tx, b.table); }
+        for (const ix of s2.indexes) {
+            if (ix.unique && includesAll(cols, ix.columns)) { return tableRows(e, tx, b.table); }
+        }
+    }
+    return -1.0;
+}
+function includesAll(cols: Vec<i64>, key: Vec<i64>): bool {
+    if (key.length === 0) { return false; }
+    for (const k of key) {
+        let has = false;
+        for (const c of cols) { if (c === k) { has = true; } }
+        if (!has) { return false; }
+    }
+    return true;
+}
+/** The statistics of the table column behind column `col` of `r`, and that table's rows. */
+type Known = { s: ColumnStats; rows: f64; };
+function known(e: Engine, tx: Tx, r: Rel, col: i64): Option<Known> {
+    const o = origin(r, col);
+    if (o !== undefined) {
+        const t = e.tableIn(tx, o.table);
+        if (t !== undefined) {
+            const ts = t.stats;
+            if (ts !== undefined) {
+                if (o.column < ts.columns.length) {
+                    return { s: ts.columns[o.column], rows: ts.rows };
+                }
+            }
+        }
+    }
+    return undefined;
+}
+/** A literal's value; none for what is only known when the statement runs ($1). Casts and arithmetic of literals are
+ * computed: date '1995-03-15' is a cast of its text and date '1993-07-01' + interval '3' month a sum. As none, a
+ * range kept a third of the rows by its form: TPC-H Q3's and Q4's orders seemed too many for the resident executor. */
+function valueOf(x: X): Option<Value> {
+    if (x.op === CONST) { return x.v; }
+    if (!literalArithmetic(x)) { return undefined; }
+    try { return evalRow(x, [], emptyCtx(dialectOf("postgres"))); } catch { return undefined; }
+}
+function literalArithmetic(x: X): bool {
+    if (x.op === CONST) { return true; }
+    if (
+        !(x.op === CAST || x.op === ADD || x.op === SUBTRACT || x.op === MUL || x.op === DIV || x.op === NEG)
+            || x.kids.length === 0
+    ) {
+        return false;
+    }
+    for (const k of x.kids) { if (!literalArithmetic(k)) { return false; } }
+    return true;
+}
+/** A comparison of a column of `input` with a value the same for every row, as (column, op,
+ * value expression) with the column on the left; column -1 when `x` is not one. */
+type Compared = { col: i64; op: i64; other: X; };
+function comparedOf(x: X): Compared {
+    const op = x.op;
+    if (!(op === EQ || op === NE || op === LT || op === LE || op === GT || op === GE) || x.kids.length !== 2) {
+        return { col: -1, op: op, other: x };
+    }
+    if (x.kids[0].op === COL && constant(x.kids[1])) { return { col: x.kids[0].a, op: op, other: x.kids[1] }; }
+    if (x.kids[1].op === COL && constant(x.kids[0])) { return { col: x.kids[1].a, op: flipped(op), other: x.kids[0] }; }
+    return { col: -1, op: op, other: x };
+}
+/** The fraction of rows where the column compares so with `v`. */
+function comparedFraction(k: Known, op: i64, v: Option<Value>): f64 {
+    const live = 1.0 - k.s.nullFraction;
+    if (op === EQ) { return equalFraction(k.s, v, k.rows); }
+    let f = live / 3.0;
+    const x = v;
+    if (x !== undefined) {
+        if (op === NE) { f = live - equalFraction(k.s, v, k.rows); }
+        else if (op === LT) { f = belowFraction(k.s, x, false); }
+        else if (op === LE) { f = belowFraction(k.s, x, true); }
+        else if (op === GT) { f = live - belowFraction(k.s, x, true); }
+        else if (op === GE) { f = live - belowFraction(k.s, x, false); }
+    } else { if (op === NE) { f = live - equalFraction(k.s, v, k.rows); } }
+    if (f < 0.0) { f = 0.0; }
+    return f;
+}
+/** The fraction of `input`'s rows condition `x` keeps: from the statistics of the columns it
+ * compares when there are some, else by its form. */
+function fraction(e: Engine, tx: Tx, input: Rel, x: X): f64 {
+    const op = x.op;
+    const c = comparedOf(x);
+    if (c.col >= 0) {
+        const k2 = known(e, tx, input, c.col);
+        if (k2 !== undefined) { return comparedFraction(k2, c.op, valueOf(c.other)); }
+    }
+    if (op === EQ && x.kids.length === 2 && x.kids[0].op === COL && x.kids[1].op === COL) {
+        const a2 = known(e, tx, input, x.kids[0].a);
+        if (a2 !== undefined) {
+            const b2 = known(e, tx, input, x.kids[1].a);
+            if (b2 !== undefined) {
+                let d = distinctOf(a2.s, a2.rows);
+                const db = distinctOf(b2.s, b2.rows);
+                if (db > d) { d = db; }
+                return 1.0 / d;
+            }
+        }
+    }
+    if (op === ISNULL && x.kids.length === 1 && x.kids[0].op === COL) {
+        const k3 = known(e, tx, input, x.kids[0].a);
+        if (k3 !== undefined) { if (x.b === 1) { return 1.0 - k3.s.nullFraction; } return k3.s.nullFraction; }
+    }
+    if (op === IN && x.b === 0 && x.kids.length > 1 && x.kids[0].op === COL) {
+        const k4 = known(e, tx, input, x.kids[0].a);
+        if (k4 !== undefined) {
+            let f = 0.0;
+            for (const i of range(1, x.kids.length)) { f += equalFraction(k4.s, valueOf(x.kids[i]), k4.rows); }
+            if (f > 1.0 - k4.s.nullFraction) { f = 1.0 - k4.s.nullFraction; }
+            return f;
+        }
+    }
+    // LIKE 'abc%...' keeps at most the values from 'abc' to 'abc\uFFFF', the histogram's share of them,
+    // as PostgreSQL's prefix_selectivity: 0.25 by its form was 50k of part's 200k rows for 'forest%'
+    // (2127), so Q20's aggregate seemed too large to reduce to the parts it meets.
+    if (op === LIKE && (x.b & 3) === 0 && x.kids.length === 2 && x.kids[0].op === COL) {
+        const v = valueOf(x.kids[1]);
+        if (v !== undefined) {
+            match (v) {
+                Value.text(pat) => {
+                    let n: i64 = 0;
+                    while (
+                        n < pat.byteLength
+                            && pat.byteSlice(n, n + 1) !== "%"
+                            && pat.byteSlice(n, n + 1) !== "_"
+                            && pat.byteSlice(n, n + 1) !== "\\"
+                    ) {
+                        n += 1;
+                    }
+                    if (n > 0) {
+                        const k5 = known(e, tx, input, x.kids[0].a);
+                        if (k5 !== undefined) {
+                            const p = pat.byteSlice(0, n);
+                            let f = belowFraction(
+                                k5.s, { kind: "text", v: `${p}\uFFFF` }, false
+                            ) - belowFraction(
+                                k5.s, { kind: "text", v: p }, false
+                            );
+                            if (n === pat.byteLength) { f = equalFraction(k5.s, Value.text(p), k5.rows); }
+                            if (k5.rows > 0.0 && f < 1.0 / k5.rows) { f = 1.0 / k5.rows; }
+                            return f;
+                        }
+                    }
+                }
+                Value.null() => {}
+                Value.int(i) => {}
+                Value.float(fl) => {}
+                Value.boolean(bo) => {}
+                Value.vector(ve) => {}
+                Value.decimal(de) => {}
+                Value.blob(blobValue) => {}
+                Value.temporal(tmv, tmu) => {}
+            }
+        }
+    }
+    // Any other pattern: the share of the common values and of the histogram's bounds it matches, as PostgreSQL's
+    // histogram_selectivity. By its form (a quarter), TPC-H Q9's p_name LIKE '%green%' kept 500k of 2M parts, not 108k.
+    if (op === LIKE && x.kids.length >= 2 && x.kids[0].op === COL) {
+        const k6 = known(e, tx, input, x.kids[0].a);
+        if (k6 !== undefined) {
+            const f2 = patternFraction(k6, x);
+            if (f2 !== undefined) { return f2; }
+        }
+    }
+    if (op === AND && x.b === 0) { return fractionAll(e, tx, input, x.kids); }
+    if (op === OR) {
+        let keep = 1.0;
+        for (const k of x.kids) { keep = keep * (1.0 - fraction(e, tx, input, k)); }
+        return 1.0 - keep;
+    }
+    if (op === NOT && x.kids.length === 1) { return 1.0 - fraction(e, tx, input, x.kids[0]); }
+    return selectivity(x);
+}
+/** The fraction of rows all of `preds` keep. A lower and an upper bound on one column (BETWEEN)
+ * keep what lies between them: their fractions summed less the column's non-NULL rows, not
+ * multiplied, as PostgreSQL's clauselist_selectivity. A bound of unknown value (a parameter) keeps its
+ * DEFAULT_RANGE_INEQ_SEL, 0.005: by a third of a third, `aid BETWEEN $1 AND $1 + 9` scanned pgbench_accounts. */
+function fractionAll(e: Engine, tx: Tx, input: Rel, preds: Vec<X>): f64 {
+    let f = 1.0;
+    let done: Vec<bool> = new Array(preds.length).fill(false);
+    for (const i of range(0, preds.length)) {
+        if (done[i]) { continue; }
+        const a = comparedOf(preds[i]);
+        if (a.col >= 0 && a.op !== EQ && a.op !== NE) {
+            const upper = a.op === LT || a.op === LE;
+            for (const j of range(i + 1, preds.length)) {
+                if (done[j]) { continue; }
+                const b = comparedOf(preds[j]);
+                if (b.col !== a.col || b.op === EQ || b.op === NE || (b.op === LT || b.op === LE) === upper) {
+                    continue;
+                }
+                const k = known(e, tx, input, a.col);
+                if (valueOf(a.other) === undefined || valueOf(b.other) === undefined) {
+                    f = f * 0.005;
+                    done[i] = true; done[j] = true;
+                } else if (k !== undefined) {
+                    let both = comparedFraction(
+                        k, a.op, valueOf(a.other)
+                    ) + comparedFraction(
+                        k, b.op, valueOf(b.other)
+                    ) - (
+                        1.0 - k.s.nullFraction
+                    );
+                    if (both < 0.0) { both = 0.0; }
+                    f = f * both;
+                    done[i] = true; done[j] = true;
+                }
+                break;
+            }
+        }
+        if (!done[i]) { f = f * fraction(e, tx, input, preds[i]); done[i] = true; }
+    }
+    return f;
+}
+/** Distinct values of column `col` of `r` (at most its estimated rows), or -1 when unknown. */
+function distinctIn(e: Engine, tx: Tx, r: Rel, col: i64): f64 {
+    const k = known(e, tx, r, col);
+    if (k !== undefined) {
+        let d = distinctOf(k.s, k.rows);
+        if (d > r.est) { d = r.est; }
+        if (d < 1.0) { d = 1.0; }
+        return d;
+    } else { return -1.0; }
+}
+/** The groups of keys XS over R (an AGG estimate): the product of the keys' distinct values (keyColumn, truncatedValues;
+ * a constant has one), at most R's rows; -1 when a key's are unknown. Over a UNION ALL, the sum of its arms', each key a
+ * column read through the arm's projection: Expand's copies (distinctExpand) hold groups no other copy holds. Over an
+ * aggregate, a group key's values are those of its input. As a tenth of the input, 30 days of distinct users and products
+ * by day were 0.5M groups of 2.5M, and the statement ran three times before its last plan spilled. */
+function groupsOf(e: Engine, tx: Tx, r: Rel, xs: Vec<X>): f64 {
+    let cols = true; for (const x of xs) { if (x.op !== COL) { cols = false; } }
+    if (cols && r.op === SETOP && r.kind === UNION_ALL) {
+        let sum = 0.0;
+        for (const arm of r.kids) {
+            let below = arm; let mapped = xs;
+            if (arm.op === PROJECT) { below = arm.kids[0]; mapped = []; for (const x of xs) { mapped.push(arm.exprs[x.a]); } }
+            const g = groupsOf(e, tx, below, mapped); if (g < 0.0) { return -1.0; }
+            sum += g;
+        }
+        if (sum > r.est) { sum = r.est; }
+        return sum;
+    }
+    if (cols && r.op === AGG && r.kids.length === 1) {
+        let mapped: Vec<X> = [];
+        for (const x of xs) { if (x.a >= r.exprs.length) { return -1.0; } mapped.push(r.exprs[x.a]); }
+        let g = groupsOf(e, tx, r.kids[0], mapped); if (g > r.est) { g = r.est; }
+        return g;
+    }
+    let est = 1.0;
+    for (const x of xs) {
+        if (x.op === CONST) { continue; }
+        let d = -1.0;
+        const c = keyColumn(x);
+        if (c >= 0) {
+            d = distinctIn(e, tx, r, c);
+            const t = truncatedValues(e, tx, r, x, c);
+            if (t > 0.0 && (d < 0.0 || t < d)) { d = t; }
+        }
+        if (d < 0.0) { return -1.0; }
+        est = est * d;
+    }
+    if (est > r.est) { est = r.est; }
+    return est;
+}
+/** The microseconds that key X truncates its time to, -1 when it truncates none: a DATE of a time (DATE(t), t::date), a
+ * date_trunc by a constant unit, or a date_format by a constant format, at the format's finest field. */
+function grainOf(x: X): i64 {
+    if (x.op === COL) { return -1; }
+    const t = x.ty; if (t.kind === "temporal" && t.unit === DATE) { return DAY_US; }
+    if (x.op !== CALL || x.kids.length !== 2) { return -1; }
+    const n = x.s.toLowerCase();
+    if ((n === "date_trunc" || n === "datetrunc") && x.kids[0].op === CONST) {
+        const v = x.kids[0].v; if (v.kind !== "text") { return -1; }
+        const u = v.v.toLowerCase(); const hour: i64 = 3600000000;
+        if (u === "second") { return 1000000; } if (u === "minute") { return 60000000; } if (u === "hour") { return hour; }
+        if (u === "day") { return DAY_US; } if (u === "week") { return 7 * DAY_US; } if (u === "month") { return 28 * DAY_US; }
+        if (u === "quarter") { return 90 * DAY_US; } if (u === "year") { return 365 * DAY_US; }
+        return -1;
+    }
+    if (n === "date_format" && x.kids[1].op === CONST) {
+        const v = x.kids[1].v; if (v.kind !== "text") { return -1; }
+        const f = v.v;
+        if (f.includes("%f")) { return -1; }
+        if (f.includes("%s") || f.includes("%S") || f.includes("%T") || f.includes("%r")) { return 1000000; }
+        if (f.includes("%i")) { return 60000000; }
+        if (f.includes("%H") || f.includes("%h") || f.includes("%k") || f.includes("%l") || f.includes("%I")) { return 3600000000; }
+        if (f.includes("%d") || f.includes("%e") || f.includes("%j") || f.includes("%D") || f.includes("%w")) { return DAY_US; }
+        if (f.includes("%m") || f.includes("%c") || f.includes("%M") || f.includes("%b")) { return 28 * DAY_US; }
+        if (f.includes("%Y") || f.includes("%y")) { return 365 * DAY_US; }
+    }
+    return -1;
+}
+/** A time as microseconds; none for another value. */
+function timeMicros(v: Value): Option<i64> {
+    if (v.kind === "temporal") { return micros(v.v, v.unit); }
+    return undefined;
+}
+/** The time span [lo, hi] (microseconds) of column COL of R: its statistics' least and greatest value, narrowed by the
+ * comparisons with constants that R's filters and scan put on it. Empty when unknown. */
+function timeSpan(e: Engine, tx: Tx, r: Rel, col: i64): Vec<i64> {
+    let lo: i64 = 0; let hi: i64 = 0; let lower = false; let upper = false;
+    const k = known(e, tx, r, col);
+    if (k !== undefined) {
+        let values = k.s.bounds; for (const v of k.s.common) { values.push(v); }
+        for (const v of values) {
+            const m = timeMicros(v);
+            if (m !== undefined) {
+                if (!lower || m < lo) { lo = m; lower = true; }
+                if (!upper || m > hi) { hi = m; upper = true; }
+            }
+        }
+    }
+    let at = r; let c = col;
+    while (true) {
+        for (const x of at.pred) {
+            if (x.kids.length !== 2 || x.b !== 0) { continue; }
+            let op = x.op; let other = x.kids[1];
+            if (x.kids[0].op === COL && x.kids[0].a === c) {} else if (x.kids[1].op === COL && x.kids[1].a === c) {
+                other = x.kids[0]; op = flipped(op);
+            } else { continue; }
+            const v = valueOf(other); if (v === undefined) { continue; }
+            const m = timeMicros(v); if (m === undefined) { continue; }
+            if ((op === GT || op === GE || op === EQ) && (!lower || m > lo)) { lo = m; lower = true; }
+            if ((op === LT || op === LE || op === EQ) && (!upper || m < hi)) { hi = m; upper = true; }
+        }
+        if (at.op === FILTER) { at = at.kids[0]; continue; }
+        if (at.op === PROJECT && c < at.exprs.length && at.exprs[c].op === COL) { c = at.exprs[c].a; at = at.kids[0]; continue; }
+        break;
+    }
+    if (!lower || !upper || hi < lo) { return []; }
+    return [lo, hi];
+}
+/** The most values key X, a truncation of time column COL of R (grainOf), takes: R's span of the column in grains, plus
+ * one; -1 when X truncates none or the span is unknown. As the column's own distinct values, GROUP BY DATE(createdAt) of
+ * 30 days was taken for 2.1M groups, and its stored aggregate wrote its whole input to pages for 31. */
+function truncatedValues(e: Engine, tx: Tx, r: Rel, x: X, col: i64): f64 {
+    const grain = grainOf(x); if (grain <= 0) { return -1.0; }
+    const span = timeSpan(e, tx, r, col); if (span.length === 0) { return -1.0; }
+    return f64((span[1] - span[0]) / grain) + 2.0;
+}
+/** Fills `est` on every node. */
+export function estimate(e: Engine, tx: Tx, r: mut Rel): void {
+    for (const i of range(0, r.kids.length)) { let k = r.kids[i]; estimate(e, tx, k); r.kids[i] = k; }
+    estimateNode(e, tx, r);
+}
+/** `r.est` from its inputs' estimates. */
+function estimateNode(e: Engine, tx: Tx, r: mut Rel): void {
+    let est = 1000.0;
+    const op = r.op;
+    if (op === SCAN || op === RANGE) { est = tableRows(e, tx, r.table) * fractionAll(e, tx, r, r.pred); }
+    else if (op === FILES) { est = fileRows(r) * fractionAll(e, tx, r, r.pred); if (est < 1.0) { est = 1.0; } }
+    else if (op === LOOKUP) { est = lookupRows(e, tx, r); }
+    else if (op === VALUES) { est = f64(r.rows.length); }
+    else if (op === WORK && r.kind === WORK_SUB) { est = r.est; }
+    // A series of constant integer bounds has (stop - start) / step + 1 rows.
+    else if (op === SERIES) { est = seriesRows(r); }
+    else if (op === FILTER) { est = r.kids[0].est * fractionAll(e, tx, r.kids[0], r.pred); }
+    else if (op === PROJECT || op === SORT || op === WINDOW || op === APPLY || op === ASOF) { est = r.kids[0].est; }
+    else if (op === JOIN) {
+        const l = r.kids[0].est; const rr = r.kids[1].est;
+        est = joinEstimate(l, rr, r.lkeys.length > 0);
+        // Equal keys: each left row meets the right rows sharing its key, 1 / max(distinct keys)
+        // of the pairs, as PostgreSQL's eqjoinsel without common values. A key of several
+        // columns has at most as many values as its side has rows (lineitem's part and supplier
+        // are partsupp's key, not independent columns: their product was 2400 rows for 6M).
+        let dl = 1.0; let dr = 1.0; let all = r.lkeys.length > 0;
+        for (const i of range(0, r.lkeys.length)) {
+            if (r.lkeys[i].op !== COL || r.rkeys[i].op !== COL) { all = false; break; }
+            const a = distinctIn(e, tx, r.kids[0], r.lkeys[i].a); const b = distinctIn(e, tx, r.kids[1], r.rkeys[i].a);
+            if (a < 0.0 || b < 0.0) { all = false; break; }
+            dl = dl * a; dr = dr * b;
+        }
+        if (dl > l) { dl = l; } if (dr > rr) { dr = rr; }
+        // An empty side clamps its count to 0: d stays at least 1, so 0 rows estimate 0, not 0/0.
+        let d = dl; if (dr > d) { d = dr; } if (d < 1.0) { d = 1.0; }
+        let semi = 1.0; if (dl > 0.0) { semi = dr / dl; } if (semi > 1.0) { semi = 1.0; }
+        if (all) { est = l * rr / d; }
+        // A side's keys that are its table's unique key: each row of the other side meets at most
+        // one of its rows, the fraction of that table its own conditions left (a foreign key's
+        // join: lineitem to partsupp keeps all 6M rows, to part filtered by name a few percent). The other side's key may be
+        // an expression: 258 checkouts joined to 824,573 principals by a JSON user id were taken for 824,573 rows.
+        if (r.lkeys.length > 0 && (r.kind === INNER || r.kind === LEFT)) {
+            const ur = uniqueRows(e, tx, r.kids[1], r.rkeys); const ul = uniqueRows(e, tx, r.kids[0], r.lkeys);
+            let fk = -1.0;
+            if (ur > 0.0) { let s = rr / ur; if (s > 1.0) { s = 1.0; } fk = l * s; }
+            if (ul > 0.0) { let s = l / ul; if (s > 1.0) { s = 1.0; } if (fk < 0.0 || rr * s < fk) { fk = rr * s; } }
+            if (fk >= 0.0) { est = fk; }
+        }
+        if (r.kind === SEMI) { est = l * 0.5; if (all) { est = l * semi; } }
+        if (r.kind === ANTI) { est = l * 0.5; if (all) { est = l * (1.0 - semi); } }
+        if (r.kind === LEFT && est < l) { est = l; }
+        est = est * fractionAll(e, tx, r, r.pred);
+    }
+    else if (op === AGG) {
+        if (r.exprs.length === 0) { est = 1.0; }
+        else {
+            // Groups: the product of the keys' distinct values, at most the input's rows (groupsOf). Data Studio's histogram
+            // of 24 buckets (GROUP BY CASE ... FLOOR(width) ... END) was estimated at a tenth of 100M rows and went to the
+            // stored path, past 60 s.
+            est = groupsOf(e, tx, r.kids[0], r.exprs);
+            if (est < 0.0) { est = r.kids[0].est * 0.1; }
+        }
+    }
+    else if (op === LIMIT) { est = r.kids[0].est; }
+    else if (op === SETOP) { est = 0.0; for (const k of r.kids) { est += k.est; } }
+    // A recursion's turns are unknown: the anchor's rows ten times over.
+    else if (op === RECURSE) { est = r.kids[0].est * 10.0; }
+    if (est < 1.0) { est = 1.0; }
+    r.est = est;
+}
+/** Rows a lookup finds: one by the whole primary key or a unique index, else the table's rows
+ * times each fixed column's equal fraction; then its other conditions. */
+function lookupRows(e: Engine, tx: Tx, r: Rel): f64 {
+    let est = 1.0;
+    const schema = e.schemaIn(tx, r.table);
+    if (schema !== undefined) {
+        let columns = schema.keys; let unique = true;
+        if (r.index >= 0) { columns = schema.indexes[r.index].columns; unique = schema.indexes[r.index].unique; }
+        if (!unique || r.keys.length < columns.length) {
+            est = 10.0;
+            const f = keyedFraction(e, tx, r.table, columns.slice(0, r.keys.length), r.keys);
+            if (f !== undefined) { est = tableRows(e, tx, r.table) * f; }
+        }
+    }
+    est = est * fractionAll(e, tx, r, r.pred);
+    if (est < 1.0) { est = 1.0; }
+    return est;
+}
+/** The fraction of `table`'s rows whose `columns` equal `keys`, from its statistics. */
+function keyedFraction(e: Engine, tx: Tx, table: string, columns: Vec<i64>, keys: Vec<X>): Option<f64> {
+    const t = e.tableIn(tx, table);
+    if (t !== undefined) {
+        const ts = t.stats;
+        if (ts !== undefined) {
+            let f = 1.0;
+            for (const i of range(0, columns.length)) {
+                if (columns[i] >= ts.columns.length) { return undefined; }
+                f = f * equalFraction(ts.columns[columns[i]], valueOf(keys[i]), ts.rows);
+            }
+            return f;
+        }
+    }
+    return undefined;
+}
+
+// ---- explain --------------------------------------------------------------------------------
+
+/** The plan as indented lines, one per node. */
+export function explain(r: Rel): string { let out = ""; let at: i64 = 0; explainAt(r, 0, [], at, out); return out; }
+/** The plan with `notes[i]` after the i-th line (EXPLAIN ANALYZE's actual rows and times). */
+export function explainWith(r: Rel, notes: Vec<string>): string {
+    let out = "";
+    let at: i64 = 0;
+    explainAt(r, 0, notes, at, out);
+    return out;
+}
+function explainAt(r: Rel, depth: i64, notes: Vec<string>, at: mut i64, out: mut string): void {
+    let pad = ""; for (const i of range(0, depth)) { pad += "  "; }
+    let line = "";
+    const op = r.op;
+    if (op === SCAN) { line = `Scan ${r.table}`; }
+    else if (op === FILES && r.kind === 4 && r.keys.length > 7) { line = `Read Foreign query: ${r.keys[7].v.show()}`; }
+    else if (op === FILES) { let f = ["", "Parquet", "CSV", "JSON", "Foreign"]; line = `Read ${f[r.kind]} ${r.table}`; }
+    else if (op === LOOKUP) {
+        if (r.index === PRIMARY_PREFIX) {
+            line = `Lookup ${r.table} by primary key prefix`;
+            if (r.limit.length > 0) { line += r.desc[0] ? " descending (first rows)" : " (first rows)"; }
+        } else if (r.index < 0) {
+            line = `Lookup ${r.table} by primary key`;
+        } else {
+            line = `Lookup ${r.table} by index ${r.index}`;
+        }
+    }
+    else if (op === RANGE) {
+        line = `Range ${r.table} by index ${r.index}`;
+        if ((r.kind & RANGE_DESCENDING) !== 0) { line += " descending"; }
+        if (r.limit.length > 0) { line += " (first rows)"; }
+    }
+    else if (op === VALUES) { line = `Values ${r.rows.length} rows`; }
+    else if (op === SERIES) { line = "Series"; }
+    else if (op === CHANGES) { line = `Changes of ${r.table}`; }
+    else if (op === FILTER) { line = `Filter ${r.pred.length} conditions`; }
+    else if (op === PROJECT) { line = `Project ${r.exprs.length} columns`; }
+    else if (op === JOIN) {
+        const kinds = ["Inner", "Left", "Semi", "Anti", "Full", "Cross"];
+        line = `Hash ${kinds[r.kind]} Join on ${r.lkeys.length} keys`;
+        if (r.lkeys.length === 0) { line = `Nested Loop ${kinds[r.kind]} Join`; }
+        // keyList: a key IN list probes the table by its primary key, one lookup a distinct key.
+        if (
+            r.kind === INNER
+                && r.kids[0].op === AGG
+                && r.kids[0].kids.length === 1
+                && r.kids[0].kids[0].op === VALUES
+                && r.kids[1].op === SCAN
+        ) {
+            line = `Lookup ${r.kids[1].table} by primary key, ${r.kids[0].kids[0].rows.length} listed keys`;
+        }
+        if (
+            r.kind === INNER
+                && r.kids[0].op === AGG
+                && r.kids[0].kids.length === 1
+                && r.kids[0].kids[0].op === PROJECT
+                && r.kids[0].kids[0].kids[0].op === SERIES
+                && r.kids[1].op === SCAN
+        ) {
+            line = `Lookup ${r.kids[1].table} by primary key, the keys of an array`;
+        }
+    }
+    else if (op === ASOF) {
+        line = `Asof Join on ${r.lkeys.length} keys`;
+        if (r.kind === LEFT) { line = `Asof Left Join on ${r.lkeys.length} keys`; }
+    }
+    else if (op === AGG) { line = `Aggregate by ${r.exprs.length} keys, ${r.aggs.length} aggregates`; }
+    else if (op === SORT) { line = `Sort by ${r.exprs.length} keys`; if (r.limit.length > 0) { line += " (top)"; } }
+    else if (op === LIMIT) { line = "Limit"; }
+    else if (op === SETOP) { line = "Set operation"; }
+    else if (op === RECURSE) { line = "Recursive union"; if (r.kind === UNION_ALL) { line += " all"; } }
+    else if (op === WORK && r.kind === WORK_SUB) { line = "Rows of a shared WITH query"; }
+    else if (op === WORK) { line = "Rows of the last turn"; }
+    else if (op === APPLY) { line = "Apply subquery per row"; }
+    else if (op === WINDOW) { line = `Window ${r.wins.length} functions`; }
+    if (r.pred.length > 0 && (op === SCAN || op === FILES || op === LOOKUP || op === RANGE || op === JOIN)) {
+        line += `, ${r.pred.length} conditions`;
+    }
+    line += `  (rows ${i64(r.est)})`;
+    if (at < notes.length) { line += ` ${notes[at]}`; }
+    at += 1;
+    out += `${pad}${line}\n`;
+    for (const k of r.kids) { explainAt(k, depth + 1, notes, at, out); }
+}
+/** The rows a file source holds (bind.vok fileSource's fourth constant). */
+function fileRows(r: Rel): f64 {
+    const value = r.keys[3].v;
+    if (value.kind === "int") { const n = value.v; return f64(n); }
+    return 1000.0;
+}
+
+// ---- probe joins ----------------------------------------------------------------------------
+
+/** For a JOIN whose right side is a plain scan that its join keys and its own constant equalities give all of its table's
+ * primary key (stock-level's s_w_id = $1, s_i_id = ol_i_id): for each key column, the value over a left row (its left
+ * join key, or the constant); else empty. Each join key is a key column's. */
+export function probeKeys(s: Schema, r: Rel): Vec<X> {
+    if (
+        r.op !== JOIN
+            || r.kids.length !== 2
+            || !(r.kind === INNER || r.kind === LEFT)
+            || r.lkeys.length === 0
+            || r.lkeys.length !== r.rkeys.length
+    ) {
+        return [];
+    }
+    const right = r.kids[1];
+    if (
+        !(right.op === SCAN || (right.op === LOOKUP && right.index === PRIMARY_PREFIX))
+            || right.kids.length !== 0
+            || r.out.length !== r.kids[0].out.length + right.out.length
+            || s.keys.length < r.rkeys.length
+    ) {
+        return [];
+    }
+    for (const c of right.cols) { if (c < 0) { return []; } }
+    let keyed: Vec<X> = []; let used: i64 = 0;
+    for (const key of s.keys) {
+        let found: i64 = -1;
+        for (const j of range(0, r.rkeys.length)) {
+            const x = r.rkeys[j];
+            if (x.op === COL && x.a >= 0 && x.a < right.cols.length && right.cols[x.a] === key) {
+                if (found >= 0) { return []; }
+                found = j;
+            }
+        }
+        if (found >= 0) { keyed.push(r.lkeys[found]); used += 1; continue; }
+        // A primary key prefix lookup holds its leading key columns' values.
+        let fixed: X | undefined = undefined;
+        if (right.op === LOOKUP && keyed.length < right.keys.length) { fixed = right.keys[keyed.length]; }
+        for (const p of right.pred) {
+            if (p.op !== EQ || p.b !== 0) { continue; }
+            for (const i of range(0, 2)) {
+                const c = p.kids[i];
+                if (c.op === COL && right.cols[c.a] === key && constant(p.kids[1 - i])) { fixed = p.kids[1 - i]; }
+            }
+        }
+        if (fixed === undefined) { return []; }
+        keyed.push(fixed);
+    }
+    if (used !== r.rkeys.length) { return []; }
+    return keyed;
+}
+/** How a JOIN reads its right table once per left row: by its primary key (INDEX -1, probeKeys) or by the leading columns
+ * of the btree index INDEX; KEYS gives each probed column's value over a left row. */
+export type Probe = { index: i64; keys: Vec<X>; };
+/** The probe of `r`'s right table: its primary key, else the btree index whose leading columns the join keys and the
+ * right side's constant equalities give the most of, every join key among them. */
+export function probeOf(s: Schema, r: Rel): Option<Probe> {
+    const primary = probeKeys(s, r);
+    if (primary.length > 0) { return { index: -1, keys: primary }; }
+    if (r.op !== JOIN || r.kids.length !== 2 || !(r.kind === INNER || r.kind === LEFT) || r.lkeys.length === 0) {
+        return undefined;
+    }
+    const right = r.kids[1];
+    if (right.op !== SCAN || right.kids.length !== 0 || r.lkeys.length !== r.rkeys.length) { return undefined; }
+    if (r.out.length !== r.kids[0].out.length + right.out.length) { return undefined; }
+    for (const c of right.cols) { if (c < 0) { return undefined; } }
+    let best: Option<Probe> = undefined; let bestKeys: i64 = 0;
+    for (const i of range(0, s.indexes.length)) {
+        const d = s.indexes[i];
+        if (d.method !== "btree") { continue; }
+        let keyed: Vec<X> = []; let used: i64 = 0;
+        for (const column of d.columns) {
+            let found: X | undefined = undefined;
+            for (const j of range(0, r.rkeys.length)) {
+                const x = r.rkeys[j];
+                if (x.op === COL && x.a >= 0 && x.a < right.cols.length && right.cols[x.a] === column) {
+                    found = r.lkeys[j]; used += 1;
+                }
+            }
+            if (found === undefined) {
+                for (const p of right.pred) {
+                    if (p.op !== EQ || p.b !== 0) { continue; }
+                    for (const side of range(0, 2)) {
+                        const c = p.kids[side];
+                        if (c.op === COL && right.cols[c.a] === column && constant(p.kids[1 - side])) { found = p.kids[1 - side]; }
+                    }
+                }
+            }
+            if (found === undefined) { break; }
+            keyed.push(found);
+        }
+        if (used !== r.rkeys.length || keyed.length <= bestKeys) { continue; }
+        best = { index: i, keys: keyed }; bestKeys = keyed.length;
+    }
+    return best;
+}
+/** The probe of `r` (probeOf) when probing the right table once per left row costs less than reading and sorting it: a
+ * left side (statementRows) of under 1/16 of the rows a scan of the right table reads (scannedRows), and by a secondary
+ * index, under 1/16 of its distinct leading values. Else none. */
+export function tableProbe(e: Engine, tx: Tx, r: Rel, ctx: Ctx): Option<Probe> {
+    if (r.op !== JOIN || r.kids.length !== 2) { return undefined; }
+    const s = e.schemaIn(tx, r.kids[1].table);
+    if (s !== undefined) {
+        // A side that scans more rows than the probed table holds streams them on the stored path at a fraction of a
+        // scan's speed: TPC-H Q12 filtered 6M lineitem rows to 31k there to probe orders (1.7 s), where the resident
+        // join scans both (0.3 s).
+        const probed = scannedRows(e, tx, r.kids[1].table);
+        const left = statementRows(e, tx, r.kids[0], ctx);
+        if (left * 16.0 > probed || readRows(e, tx, r.kids[0], ctx) > probed) { return undefined; }
+        const p = probeOf(s, r);
+        if (p === undefined) { return undefined; }
+        const found = p;
+        if (found.index < 0 || s.indexes[found.index].unique) { return found; }
+        // Each probe reads the rows of one key: few keys (a status column) would read the table many times over.
+        const right = r.kids[1];
+        const first = s.indexes[found.index].columns[0];
+        let at: i64 = -1;
+        for (const i of range(0, right.cols.length)) { if (right.cols[i] === first) { at = i; } }
+        if (at < 0) { return undefined; }
+        const k = known(e, tx, right, at);
+        if (k === undefined) { return undefined; }
+        if (left * 16.0 > distinctOf(k.s, k.rows)) { return undefined; }
+        return found;
+    } else { return undefined; }
+}
+/** The rows a scan of table NAME reads: its stored versions, ended ones included (Table.storedRows), at least its live
+ * rows. TPC-C's stock keeps 25 versions a row between flushes: its scan read 50,123 rows for 2,000. */
+function scannedRows(e: Engine, tx: Tx, name: string): f64 {
+    const live = tableRows(e, tx, name);
+    const t = e.tableIn(tx, name);
+    if (t !== undefined) { const n = f64(t.storedRows()); if (n > live) { return n; } }
+    return live;
+}
+/** The rows R reads before its conditions: a scan's stored rows (scannedRows), an index read's estimate, and the sum of
+ * its inputs' for any other operator (TPC-H Q8 probed orders from a join that scanned all of lineitem). */
+function readRows(e: Engine, tx: Tx, r: Rel, ctx: Ctx): f64 {
+    if (r.op === SCAN && r.kids.length === 0) { return scannedRows(e, tx, r.table); }
+    if (r.kids.length === 0) { return statementRows(e, tx, r, ctx); }
+    let n = 0.0; for (const k of r.kids) { n += readRows(e, tx, k, ctx); }
+    return n;
+}
+/** The rows of R estimated with the statement's values (vm.vok folded: parameters, uncorrelated subqueries) in the
+ * conditions of its reads under filters and projections. TPC-C's stock level reads the order lines of a district's last 20
+ * orders (`ol_o_id >= (SELECT d_next_o_id - 20 ...)`, 159 rows), which an unknown bound estimated at a third of the
+ * district's (7,764): stock was scanned in all its versions to join them, a quarter of PostgreSQL's speed. */
+function statementRows(e: Engine, tx: Tx, r: Rel, ctx: Ctx): f64 {
+    if (r.op === SCAN || r.op === LOOKUP || r.op === RANGE) {
+        let o = r;
+        o.pred = foldedAll(r.pred, ctx);
+        o.keys = foldedAll(r.keys, ctx);
+        estimateNode(e, tx, o);
+        return o.est;
+    }
+    if (r.op === FILTER && r.kids.length === 1) {
+        let f = statementRows(e, tx, r.kids[0], ctx) * fractionAll(e, tx, r.kids[0], foldedAll(r.pred, ctx));
+        if (f < 1.0) { f = 1.0; }
+        return f;
+    }
+    if (r.op === PROJECT && r.kids.length === 1) { return statementRows(e, tx, r.kids[0], ctx); }
+    return r.est;
+}
+/** `r` (an INNER JOIN) with its sides exchanged, so the left table can be the probed one. Its
+ * conditions keep the layout of `r`: the caller evaluates them over left-then-right rows. */
+export function mirrored(r: Rel): Rel {
+    let m = r; m.kids = [r.kids[1], r.kids[0]]; m.lkeys = r.rkeys; m.rkeys = r.lkeys;
+    let outs = r.out.slice(r.kids[0].out.length, r.out.length);
+    for (const o of r.out.slice(0, r.kids[0].out.length)) { outs.push(o); }
+    m.out = outs;
+    return m;
+}
+/** Rows of a series whose start, stop and step are integer constants; 1000 when they are not. */
+function seriesRows(r: Rel): f64 {
+    let n: Vec<i64> = [];
+    for (const x of r.exprs) {
+        if (x.op !== CONST) { return 1000.0; }
+        const value = x.v;
+        if (value.kind === "int") {
+            n.push(value.v);
+        } else if (value.kind === "null") {
+            return 1.0;
+        } else {
+            return 1000.0;
+        }
+    }
+    if (n.length < 2) { return 1000.0; }
+    let step: i64 = 1; if (n.length >= 3) { step = n[2]; }
+    if (step === 0) { return 1000.0; }
+    const rows = (n[1] - n[0]) / step + 1;
+    if (rows < 1) { return 1.0; }
+    return f64(rows);
+}
+
+/** The fraction of rows LIKE `x` (a column, a literal pattern, an optional literal escape) keeps by the column's common
+ * values and histogram bounds; none without a histogram of 20 bounds or more. NULLs never match, either way. */
+function patternFraction(k: Known, x: X): Option<f64> {
+    if (k.s.bounds.length < 20) { return undefined; }
+    let pattern = "";
+    const v2 = valueOf(x.kids[1]);
+    if (v2 !== undefined) {
+        if (v2.kind === "text") { pattern = v2.v; } else { return undefined; }
+    } else { return undefined; }
+    let escape = "\\";
+    if (x.kids.length > 2) {
+        const v3 = valueOf(x.kids[2]);
+        if (v3 !== undefined) {
+            if (v3.kind === "text") { escape = v3.v; } else { return undefined; }
+        } else { return undefined; }
+    }
+    const fold = (x.b & 2) !== 0;
+    let f = 0.0; let commonAll = 0.0;
+    for (const i of range(0, k.s.common.length)) {
+        commonAll += k.s.frequency[i];
+        const value = k.s.common[i];
+        if (value.kind === "text") { const t = value.v; if (like(pattern, t, escape, fold)) { f += k.s.frequency[i]; } }
+    }
+    let hits: i64 = 0;
+    for (const b of k.s.bounds) {
+        if (b.kind === "text") { const t = b.v; if (like(pattern, t, escape, fold)) { hits += 1; } }
+    }
+    let rest = 1.0 - k.s.nullFraction - commonAll; if (rest < 0.0) { rest = 0.0; }
+    f += rest * f64(hits) / f64(k.s.bounds.length);
+    if (k.rows > 0.0 && f < 1.0 / k.rows) { f = 1.0 / k.rows; }
+    if ((x.b & 1) !== 0) { f = 1.0 - k.s.nullFraction - f; if (f < 0.0) { f = 0.0; } }
+    return f;
+}
+/** `r` with each SEMI or ANTI join replaced by its left side, whose columns it gives: a superset of r's rows. */
+function untested(r: Rel): Rel {
+    if (r.op === JOIN && (r.kind === SEMI || r.kind === ANTI)) { return untested(r.kids[0]); }
+    let x = r; for (const i of range(0, x.kids.length)) { x.kids[i] = untested(x.kids[i]); }
+    return x;
+}
+/** Whether `x` reads input column `i`. */
+function readsColumn(x: X, i: i64): bool {
+    if (x.op === COL) { return x.a === i; }
+    for (const k of x.kids) { if (readsColumn(k, i)) { return true; } }
+    return false;
+}

@@ -1,0 +1,273 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The FUSE adapter: kept writes and their flush.
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Fs from "./fs.vok";
+import {
+    release,
+    Adapter,
+    Behind,
+    Back,
+    adapter,
+    Extent,
+    Flying,
+    Dirty,
+    FLYING_BYTES,
+    EXTENT_BYTES,
+    take,
+    Running,
+    reap,
+    settled,
+    storeJobs,
+    errno
+} from "./fuse.vok";
+
+type Taken = {handle: i64; batch: Flying;};
+type FlushStep = {taken: Vec<Taken>; busy: bool;};
+type BehindStep = {taken: Option<Taken>; kept: i64;};
+const FLUSH_PARALLEL: i64 = 32;
+/** Keeps one WRITE of HANDLE (of INODE); the bytes the handle now keeps. */
+export function Adapter.keep(self: Adapter, handle: i64, inode: i64, offset: i64, data: bytes): i64 {
+    const now = sys.time() * 1000000;
+    return Memory.update(self.kept, (files: mut Vec<Dirty>): i64 => {
+        for (const i of range(0, files.length)) {
+            if (files[i].handle !== handle) { continue; }
+            // In place: a copy of the entry copied its extents on each write, a cost that grew with the bytes kept.
+            const n = files[i].extents.length;
+            if (
+                n > 0
+                    && files[i].extents[n - 1].offset + files[i].extents[n - 1].data.length === offset
+                    && files[i].extents[n - 1].data.length + data.length <= EXTENT_BYTES
+            ) {
+                files[i].extents[n - 1].data += data;
+            } else {
+                files[i].extents.push({ offset, data });
+            }
+            files[i].bytes += data.length; files[i].written = now; return files[i].bytes;
+        }
+        files.push(
+            {
+                handle,
+                inode,
+                bytes: data.length,
+                extents: [{ offset, data }],
+                flying: [],
+                flyingBytes: 0,
+                flushEnd: 0,
+                error: 0,
+                serial: 0,
+                written: now
+            }
+        );
+        return data.length;
+    });
+}
+/** Writes the kept bytes of HANDLE, or of every handle of INODE when HANDLE < 0, and waits for the bytes in flight. */
+export function Adapter.flush(self: Adapter, handle: i64, inode: i64): bool throws i64 {
+    while (true) {
+        const seen = self.flew.version();
+        const step = Memory.update(self.kept, (files: mut Vec<Dirty>): FlushStep => {
+            let taken: Vec<Taken> = []; let busy = false;
+            for (const i of range(0, files.length)) {
+                if ((handle >= 0 && files[i].handle !== handle) || (handle < 0 && files[i].inode !== inode)) {
+                    continue;
+                }
+                if (files[i].flying.length > 0) { busy = true; } if (files[i].extents.length === 0) { continue; }
+                let file = files[i];
+                const out = take(file, 9223372036854775807);
+                if (file.extents.length > 0) { busy = true; }
+                files[i] = file;
+                if (out !== undefined) { taken.push({ handle: file.handle, batch: out }); }
+            }
+            return { taken, busy };
+        });
+        if (step.taken.length === 0) { if (!step.busy) { return true; } self.flew.wait(seen, -1); continue; }
+        for (const t of step.taken) { self.flushed(t.handle, t.batch.id, self.writeExtents(t.handle, t.batch.pieces)); }
+    }
+}
+/** The end of the write of batch ID of HANDLE, with its ERROR (0 or the first). */
+function Adapter.flushed(self: Adapter, handle: i64, id: i64, error: i64): void {
+    Memory.update(self.kept, (files: mut Vec<Dirty>): bool => {
+        for (const i of range(0, files.length)) {
+            if (files[i].handle !== handle) { continue; } let file = files[i]; let flying: Vec<Flying> = [];
+            for (const b of file.flying) { if (b.id === id) { file.flyingBytes -= b.bytes; } else { flying.push(b); } }
+            file.flying = flying;
+            if (flying.length === 0) { file.flushEnd = 0; }
+            if (error !== 0 && file.error === 0) { file.error = error; }
+            files[i] = file;
+        }
+        return true;
+    });
+    self.flew.store(self.flew.load() + 1);
+}
+/** Starts a write of the kept bytes of HANDLE once it keeps EXTENT_BYTES, while its bytes in flight leave room, and
+ * returns at once (write-behind); the bytes the handle still keeps. Its error is the error of a later write, close or
+ * fsync of the handle. */
+export function Adapter.flushBehind(self: Adapter, handle: i64): i64 {
+    const step = Memory.update(self.kept, (files: mut Vec<Dirty>): BehindStep => {
+        for (const i of range(0, files.length)) {
+            // No room in flight: nothing to take (a WRITE that waits for room waits for the end of a write: flew).
+            if (files[i].handle !== handle) { continue; }
+            if (files[i].bytes<EXTENT_BYTES || files[i].flyingBytes>= FLYING_BYTES) {
+                return { taken: undefined, kept: files[i].bytes };
+            }
+            let file = files[i]; const out = take(file, FLYING_BYTES - file.flyingBytes); files[i] = file;
+            if (out === undefined) { return { taken: undefined, kept: file.bytes }; }
+            return { taken: Taken(handle, out), kept: file.bytes };
+        }
+        return { taken: undefined, kept: 0 };
+    });
+    if (step.taken === undefined) { return step.kept; } const t = step.taken!;
+    const jobs = self.behind;
+    if (jobs !== undefined) {
+        if (Task.trySend(jobs, { kind: "flush", handle: t.handle, batch: t.batch })) { return step.kept; }
+    }
+    self.flushed(t.handle, t.batch.id, self.writeExtents(t.handle, t.batch.pieces)); return step.kept;
+}
+/** Runs the work requests leave (Behind) until serve closes JOBS, each job in its own task. */
+export function Adapter.behindLoop(self: Adapter, jobs: Task.Channel<Behind>): i64 {
+    let running: Vec<Running> = [];
+    while (true) {
+        const job = Task.receive(jobs);
+        if (job === undefined) { break; }
+        reap(running);
+        const adapter = self;
+        const next = job;
+        const done = Task.cell(false);
+        running.push({ done, worker: Task.spawn((): i64 => {
+            let a = adapter;
+            a.runBehind(next);
+            done.store(true);
+            return 0;
+        }) });
+    }
+    for (const r of running) { Task.ended(r.worker); } return 0;
+}
+function Adapter.runBehind(self: mut Adapter, job: Behind): void {
+    switch (job.kind) {
+        case "flush": {
+            const handle = job.handle;
+            const batch = job.batch;
+            self.flushed(handle, batch.id, self.writeExtents(handle, batch.pieces));
+            break;
+        }
+        case "access": { const handle = job.handle; self.access(handle); break; }
+    }
+}
+/** Changes the access time of the file of the open FH (relatime). */
+export function Adapter.access(self: mut Adapter, fh: i64): void {
+    let served: Option<i64> = self.serverHandle(fh).maybe();
+    if (served !== undefined) {
+        const handle = served;
+        try { self.change({ kind: "access", handle }); } catch {}
+    }
+}
+/** The error a kept write of HANDLE met, then cleared; RELEASE also drops the handle's entry. */
+export function Adapter.writeError(self: Adapter, handle: i64, release: bool): i64 {
+    return Memory.update(self.kept, (files: mut Vec<Dirty>): i64 => {
+        let error: i64 = 0; let others: Vec<Dirty> = [];
+        for (const f of files) {
+            if (f.handle !== handle) { others.push(f); continue; }
+            error = f.error;
+            let file = f;
+            file.error = 0;
+            if (!release || file.flying.length > 0 || file.extents.length > 0) { others.push(file); }
+        }
+        files = others; return error;
+    });
+}
+/** The kept bytes of INODE (of each of its handles) that a read of [OFFSET, END) meets, settled (newest wins): the
+ * bytes in flight are older than the bytes kept. covered: they hold all of the read. known: where the kept bytes end. */
+type KeptRead = {pieces: Vec<Extent>; covered: bool; known: i64;};
+export function Adapter.keptWithin(self: Adapter, inode: i64, offset: i64, end: i64): KeptRead {
+    let found: Vec<Extent> = []; let known: i64 = 0; const files = Memory.load(self.kept);
+    for (const f of files) {
+        if (f.inode !== inode) { continue; }
+        if (f.flushEnd > known) { known = f.flushEnd; }
+        for (const b of f.flying) {
+            for (const e of b.pieces) { if (e.offset < end && offset < e.offset + e.data.length) { found.push(e); } }
+        }
+    }
+    for (const f of files) {
+        if (f.inode !== inode) { continue; }
+        for (const e of f.extents) {
+            if (e.offset + e.data.length > known) { known = e.offset + e.data.length; }
+            if (e.offset < end && offset < e.offset + e.data.length) { found.push(e); }
+        }
+    }
+    if (found.length === 0) { return { pieces: [], covered: false, known }; }
+    const pieces = settled(found);
+    let at = offset;
+    for (const p of pieces) {
+        if (p.offset > at) { break; }
+        if (p.offset + p.data.length > at) { at = p.offset + p.data.length; }
+        if (at >= end) { break; }
+    }
+    return { pieces, covered: at >= end, known };
+}
+/** Writes EXTENTS of HANDLE (or of inode -HANDLE) to the volume, after the changes of its inode that wait in the queue:
+ * a WRITE of a file this mount made keeps its bytes while its make waits (Adapter.ordered). The extents (settled: sorted, disjoint)
+ * go all in parallel. 0, or the first error. */
+export function Adapter.writeExtents(self: Adapter, handle: i64, extents: Vec<Extent>): i64 {
+    let inode = -handle;
+    if (handle > 0) {
+        inode = 0;
+        for (const f of Memory.load(self.kept)) { if (f.handle === handle) { inode = f.inode; } }
+    }
+    if (inode > 0 && self.pending(inode)) { self.drain(Memory.load(self.back).queued); }
+    if (inode > 0) {
+        const written = inode;
+        Memory.update(self.back, (b: mut Back): bool => {
+            if (b.made.has(written)) { b.made.delete(written); }
+            return true;
+        });
+    }
+    const jobs = storeJobs(extents, self.storedLimit(handle)); const target = self.writeTarget(handle);
+    let error: i64 = 0; let at: i64 = 0;
+    while (at < jobs.length) {
+        let end = at + FLUSH_PARALLEL; if (end > jobs.length) { end = jobs.length; }
+        let tasks: Vec<Task.Task<i64>> = [];
+        for (const i of range(at, end)) {
+            const adapter = self;
+            const job = jobs[i];
+            tasks.push(Task.spawn((): i64 => { return adapter.writeJob(target, job); }));
+        }
+        for (const t of tasks) {
+            try {
+                const e = Task.join(t);
+                if (e !== 0 && error === 0) { error = e; }
+            } catch { if (error === 0) { error = Fs.EIO; } }
+        }
+        at = end;
+    }
+    return error;
+}
+/** One job of storeJobs: one stored write of its pieces. A range that refuses it (smaller stored writes) takes each
+ * extent alone (Adapter.writeExtent). */
+function Adapter.writeJob(self: Adapter, handle: i64, job: Vec<Extent>): i64 {
+    if (job.length === 1) { return self.writeExtent(handle, job[0]); }
+    let pieces: Vec<Fs.StorePiece> = [];
+    let data = b"";
+    for (const e of job) { pieces.push({ offset: e.offset, length: e.data.length }); data += e.data; }
+    let stored: Option<Fs.Outcome> = undefined;
+    try { stored = self.ranges.store(handle, pieces, data); } catch (message) { self.forget(); return errno(message); }
+    self.forget();
+    if (stored!.error !== Fs.EINVAL) { return stored!.error; }
+    let error: i64 = 0;
+    for (const e of job) {
+        const failed = self.writeExtent(handle, e);
+        if (failed !== 0 && error === 0) { error = failed; }
+    }
+    return error;
+}
+function Adapter.writeExtent(self: Adapter, handle: i64, extent: Extent): i64 {
+    let written: Option<Fs.Outcome> = undefined;
+    try { written = self.ranges.write(handle, extent.offset, extent.data); } catch (message) {
+        self.forget();
+        return errno(message);
+    }
+    self.forget();
+    return written!.error;
+}

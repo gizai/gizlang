@@ -1,0 +1,622 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// LIVE materialized views and rules: their definition, their incremental refresh after each commit, and the rules
+// (CREATE RULE) a write is rewritten by.
+import {Value, ColumnDef, compareValues, encodeTuple} from "@vok/model/value";
+import {Engine} from "../core/engine.vok";
+import {LIVE_SUBTRACTED} from "../core/metrics.vok";
+import {DbError, dbError, relationExists} from "@vok/model/error";
+import {Select, From, Expr, Statement, exprOf, lit, expr, select} from "@vok/model/sql/ast";
+import {assign, arith} from "@vok/model/sql/types/types";
+import {Rows} from "@vok/model/sql/batch";
+import {out} from "./exec/plan.vok";
+import {mustOwn} from "./catalog/acl.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {Conn, PlOut, noRows, liveAt} from "./conn.vok";
+import {Table} from "../core/table.vok";
+import {Trigger} from "@vok/model/sql/catalog/routine";
+import {join as joinText, quoteIdentifier, quoteIdentifierPath, hexEncode} from "vok/text";
+import {Dialect} from "@vok/model/sql/types/dialect";
+import {parse, sameExpr, syntaxError, hasAggregate} from "@vok/model/sql/parse";
+import {Subst, parseExpr} from "./catalog/proc.vok";
+import {sqlstate} from "@vok/model/sql/errors";
+import {andOf} from "./select.vok";
+import {tableOf} from "./trigger.vok";
+import {ruleRecord} from "@vok/model/sql/catalog/records";
+
+function liveItem(q: Select, g: Expr): i64 {
+    for (const i of range(0, q.items.length)) { if (sameExpr(q.items[i].expr, g)) { return i; } }
+    if (g.op === "lit") {
+        const value = g.value;
+        if (value.kind === "int") { const n = value.v; if (n >= 1 && n <= q.items.length) { return n - 1; } }
+    }
+    return -1;
+}
+/** A table's columns but its hidden row id. */
+function liveColumns(t: Table): Vec<ColumnDef> {
+    let out: Vec<ColumnDef> = [];
+    for (const c of t.schema.columns) { if (c.declared !== "ROWID") { out.push(c); } }
+    return out;
+}
+/** The AFTER statement trigger that keeps LIVE materialized view `mv` of table `table` current: it reads the changed rows
+ * as transition tables. */
+function liveTrigger(table: string, mv: string): Trigger {
+    return {
+        name: `\u0001live ${mv}`,
+        table: table,
+        timing: "after",
+        events: ["insert", "update", "delete"],
+        columns: [],
+        row: false,
+        when: "",
+        func: "",
+        body: "",
+        language: "",
+        mode: "O",
+        args: [],
+        oldTable: "\u0001live_old",
+        newTable: "\u0001live_new"
+    };
+}
+/** The triggers a write of `table` fires, and those of its LIVE materialized views; a TRUNCATE (`truncate`) fires only the
+ * latter. A LIVE materialized view itself takes writes only from its maintenance (42809). */
+export function Conn.writing(self: Conn, e: Engine, table: string, truncate: bool): Vec<Trigger> throws DbError {
+    let out: Vec<Trigger> = []; if (!truncate) { out = self.firing(e, table); }
+    const live = e.objectIn(self.tx, "live", table) ?? "";
+    if (live.startsWith("\u0001")) {
+        if (!self.maintaining()) {
+            throw dbError({ kind: "sqlstate", state: "42809" }, `cannot change materialized view "${table}"`);
+        }
+    }
+    else if (live !== "") { for (const mv of live.split("\n")) { out.push(liveTrigger(table, mv)); } }
+    return out;
+}
+/** The rows of transition table `name` of the triggers running now. */
+export function Conn.transitionRows(self: Conn, name: string): Vec<Vec<Value>> {
+    let i = self.transitions.length - 1;
+    while (i >= 0) { if (self.transitions[i].name === name) { return self.transitions[i].rows; } i -= 1; }
+    return [];
+}
+/** More touched groups with a NULL key than this compute the whole view again. */
+const LIVE_GROUPS: i64 = 1000;
+/** Query `q` over transition table `side` in place of its table, under the same name. */
+function liveOver(q: Select, side: string): Select {
+    let out = q; let from = q.from[0];
+    let alias = from.alias; if (alias === "") { const parts = from.name.split("."); alias = parts[parts.length - 1]; }
+    from.name = side; from.schema = ""; from.alias = alias; from.only = false; out.from = [from];
+    return out;
+}
+/** The row of columns `defs` a trigger returned in `out`; the hidden row id keeps its value in `prior`. */
+export function returnedRow(
+    out: PlOut, prior: Vec<Value>, defs: Vec<ColumnDef>, dialect: Dialect
+): Vec<Value> throws DbError {
+    let row: Vec<Value> = [];
+    for (const i of range(0, defs.length)) {
+        if (defs[i].declared === "ROWID" && i < prior.length) { row.push(prior[i]); continue; }
+        let v: Value = { kind: "null" }; const name = (defs[i].name).toLowerCase();
+        for (const j of range(0, out.fields.length)) {
+            if (out.fields[j] === name && j < out.values.length) { v = out.values[j]; }
+        }
+        row.push(assign(v, defs[i], dialect));
+    }
+    return row;
+}
+/** Takes rule `rule` out of the list of `table`'s rules. */
+export function Conn.forgetRule(self: mut Conn, e: mut Engine, table: string, rule: string): void {
+    let list: Vec<string> = [];
+    for (const r of (e.objectIn(self.tx, "rules", table) ?? "").split("\n")) {
+        if (r !== "" && r !== rule) { list.push(r); }
+    }
+    e.setObject(self.tx, "rules", table, joinText(list, "\n"));
+}
+/** One rule of a relation (CREATE RULE): `instead`, the condition (`where`, none for every row) and the
+ * commands it runs (none for DO NOTHING). */
+export type Rule = { name: string; instead: bool; cond: string; where: Vec<Expr>; actions: Vec<Statement>; };
+/** The rules of relation `table` on `event` (insert, update, delete), in name order. */
+export function Conn.rulesOn(self: Conn, e: Engine, table: string, event: string): Vec<Rule> throws DbError {
+    let out: Vec<Rule> = [];
+    const text = e.objectIn(self.tx, "rules", table);
+    if (text !== undefined) {
+        for (const r of text.split("\n")) {
+            if (r === "") { continue; }
+            const found = ruleRecord(e.objectIn(self.tx, "pg rule", `${r} on ${table}`) ?? "");
+            if (found === undefined) { continue; }
+            const rec = found;
+            if (rec.event !== event || rec.disabled) { continue; }
+            let rule: Rule = { name: r, instead: rec.instead, cond: rec.condition, where: [], actions: [] };
+            if (rec.condition !== "") {
+                let x: Expr;
+                try { x = parseExpr(rec.condition); } catch (m) { throw syntaxError(m); }
+                rule.where = [x];
+            }
+            if (rec.commands !== "") {
+                let st: Vec<Statement>;
+                try { st = parse(rec.commands); } catch (m) { throw syntaxError(m); }
+                rule.actions = st;
+            }
+            out.push(rule);
+        }
+    }
+    return out;
+}
+/** NEW and OLD of row `i` of `d` as the literals a rule's condition and commands read. */
+export function ruleSubst(d: DmlRows, event: string, i: i64): Subst {
+    let names: Vec<string> = []; let values: Vec<Expr> = [];
+    for (const k of range(0, d.fields.length)) {
+        if (event !== "delete") {
+            names.push(`new.${d.fields[k]}`);
+            values.push(typedLiteral(d.news[i][k], d.defs[k].declared));
+        }
+        if (event !== "insert") {
+            names.push(`old.${d.fields[k]}`);
+            values.push(typedLiteral(d.olds[i][k], d.defs[k].declared));
+        }
+    }
+    return {
+        names: names,
+        values: values,
+        positional: [],
+        tables: [],
+        physical: [],
+        colls: [],
+        base: 0,
+        reads: undefined,
+        conflict: ""
+    };
+}
+/** The rows that INSERT, UPDATE or DELETE `s` would write to its relation (a view or a table), as the
+ * relation's columns (`fields`, `defs`): NEW rows (`news`) for INSERT and UPDATE, OLD rows (`olds`) for
+ * UPDATE and DELETE. A column that INSERT does not give is NULL on a view and its default on a table. */
+export type DmlRows = {
+    fields: Vec<string>;
+    defs: Vec<ColumnDef>;
+    olds: Vec<Vec<Value>>;
+    news: Vec<Vec<Value>>;
+    qual: string;
+};
+/** A literal of declared type `declared` ("" for its own). */
+export function typedLiteral(v: Value, declared: string): Expr {
+    if (declared === "") { return lit(v); }
+    let c = exprOf("cast", [lit(v)]); c.ty = declared;
+    return c;
+}
+/** CREATE LIVE MATERIALIZED VIEW v AS SELECT keys, aggregates FROM t [WHERE ...] GROUP BY keys [HAVING ...]: a table of
+ * the query's rows that each write to t keeps current in its own transaction (Conn.maintainLive). Object "live" of the
+ * view is "\u0001" + t + "\u0001" + the query; that of t lists its views, one per line. The view's table is keyed by
+ * its hidden row id, the encoded group (liveRow): a change reads and writes the rows of its groups alone. */
+export function Conn.createLive(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const name = s.name.toLowerCase();
+    if (e.schemaIn(self.tx, name) !== undefined || e.objectIn(self.tx, "view", name) !== undefined) {
+        if (s.ifNotExists) { return noRows(); }
+        throw relationExists(name);
+    }
+    const q = s.query[0];
+    let aggregates = false;
+    for (const it of q.items) {
+        if (it.expr.op === "star" || it.expr.op === "column" && it.expr.ty === "star") { aggregates = false; break; }
+        if (hasAggregate(it.expr, false)) { aggregates = true; }
+    }
+    let shaped = q.with.length === 0
+        && q.setOp === ""
+        && !q.distinct
+        && q.distinctOn.length === 0
+        && q.windows.length === 0
+        && q.orderBy.length === 0
+        && q.limit.length === 0
+        && q.offset.length === 0
+        && q.values.length === 0;
+    shaped = shaped && q.from.length === 1 && q.from[0].kind === "table" && (aggregates || q.groupBy.length > 0);
+    for (const g of q.groupBy) { if (liveItem(q, g) < 0) { shaped = false; } }
+    if (!shaped) {
+        throw dbError(
+            { kind: "unsupported" },
+            "a live materialized view reads one table and groups it: SELECT keys, aggregates FROM t [WHERE ...] GROUP BY keys, each key in the select list"
+        );
+    }
+    const base = (tableOf(e, self.tx, q.from[0].name)).schema.name;
+    let cols = "";
+    if (s.columns.length > 0) {
+        let names: Vec<string> = [];
+        for (const c of s.columns) { names.push(quoteIdentifier(c)); }
+        cols = ` (${joinText(names, ", ")})`;
+    }
+    // CREATE TABLE AS names and types the items; its row id becomes the group's encoded key.
+    self.inner(e, `CREATE TABLE ${quoteIdentifier(name)}${cols} AS ${s.text} WITH NO DATA`, params, backing);
+    let schema = (tableOf(e, self.tx, name)).schema;
+    schema.columns[schema.keys[0]].ty = { kind: "blob" };
+    self.defineSchema(e, schema, backing);
+    e.setObject(self.tx, "live", name, `\u0001${base}\u0001${s.text}`);
+    let list = e.objectIn(self.tx, "live", base) ?? ""; if (list !== "") { list += "\n"; }
+    e.setObject(self.tx, "live", base, list + name);
+    const v = self.liveOf(e, name);
+    let r = noRows(); r.affected = self.liveAll(e, v, backing);
+    return r;
+}
+/** A LIVE materialized view as its maintenance reads it: the name of its table, its query, its items (the columns but the
+ * row id), the items its GROUP BY names, how each other item combines (count, sum, min or max; "" none) and the item
+ * that is a count(*) (-1 none). */
+type Live = {name: string; q: Select; columns: Vec<ColumnDef>; keys: Vec<i64>; combine: Vec<string>; star: i64;};
+function Conn.liveOf(self: Conn, e: Engine, mv: string): Live throws DbError {
+    const def = e.objectIn(self.tx, "live", mv) ?? ""; const at = liveAt(def);
+    let q0 = select();
+    try {
+        const st = parse(def.byteSlice(at + 1, def.byteLength));
+        q0 = st[0].query[0];
+    } catch (m) {
+        throw syntaxError(m);
+    }
+    const t = tableOf(e, self.tx, mv);
+    // A view of an older build is keyed by an integer row id, which a group cannot find.
+    if (t.schema.keys.length !== 1 || t.schema.keys[0] !== 0 || t.schema.columns[0].ty.kind !== "blob") {
+        throw dbError(
+            { kind: "sqlstate", state: "55000" },
+            `live materialized view "${mv}" was made by an older build: drop it and create it again`
+        );
+    }
+    let keys: Vec<i64> = []; for (const g of q0.groupBy) { keys.push(liveItem(q0, g)); }
+    let combine: Vec<string> = []; let star: i64 = -1;
+    for (const i of range(0, q0.items.length)) {
+        const x = q0.items[i].expr; let how = "";
+        if (keys.includes(i)) {
+            how = "key";
+        } else if (x.op === "call" && !x.distinct && x.window.length === 0 && x.ty !== "over") {
+            const n = x.name.toLowerCase();
+            if (n === "count" || n === "sum" || n === "min" || n === "max") { how = n; }
+            if (n === "count" && x.star && x.filter.length === 0 && star < 0) { star = i; }
+        }
+        combine.push(how);
+    }
+    return {name: t.schema.name, q: q0, columns: liveColumns(t), keys: keys, combine: combine, star: star};
+}
+/** The view row of ITEMS: its row id, the encoded tuple of its key items (of none without GROUP BY), so a NULL group is a
+ * row as any other; then the items. */
+function liveRow(v: Live, items: Vec<Value>): Vec<Value> {
+    let group: Vec<Value> = []; for (const k of v.keys) { group.push(items[k]); }
+    let row: Vec<Value> = [{ kind: "blob", v: encodeTuple(group) }];
+    for (const x of items) { row.push(x); }
+    return row;
+}
+/** Brings LIVE materialized view `mv` up to the rows a statement (`event`) changed in its table, the transition tables
+ * "\u0001live_old" and "\u0001live_new". The partial aggregates of the changed rows come from the view's query over the
+ * transition tables, and go to the view's rows of their groups by point reads and writes. New rows add theirs when each
+ * item but the keys is a count, sum, min or max and there is no HAVING. Removed rows take theirs off when each such item
+ * is a count, a sum of a number column that holds no NULL, a min or a max, a count(*) tells when a group is empty, and
+ * there is a GROUP BY; a group whose min or max a removed row held is computed again. Any other change computes again
+ * the groups its rows touch (Conn.liveGroups), or with no GROUP BY the whole view. */
+export function Conn.maintainLive(
+    self: mut Conn, e: mut Engine, mv: string, event: string, backing: mut StatementBacking
+): bool throws DbError {
+    const def = e.objectIn(self.tx, "live", mv) ?? "";
+    if (!def.startsWith("\u0001") || liveAt(def) < 0) { return true; }
+    const olds = self.transitionRows("\u0001live_old"); const news = self.transitionRows("\u0001live_new");
+    if (olds.length === 0 && news.length === 0) { return true; }
+    const v = self.liveOf(e, mv);
+    const q0 = v.q;
+    let combining = q0.having.length === 0;
+    for (const how of v.combine) { if (how === "") { combining = false; } }
+    const delta = olds.length === 0 && combining;
+    let inverse = olds.length > 0 && combining && v.keys.length > 0 && v.star >= 0;
+    if (inverse) {
+        const source = tableOf(e, self.tx, q0.from[0].name);
+        for (const i of range(0, v.combine.length)) {
+            const x = q0.items[i].expr; const how = v.combine[i];
+            if (how === "sum" && !(x.filter.length === 0 && x.args.length === 1 && liveNumber(source, x.args[0]))) {
+                inverse = false;
+            }
+            if ((how === "min" || how === "max") && x.filter.length > 0) { inverse = false; }
+        }
+    }
+    if (delta || inverse) {
+        if (news.length > 0) {
+            for (const part of self.livePartials(e, v, "\u0001live_new", backing)) {
+                const row = liveRow(v, part);
+                const held = backing.readRow(e, self.tx, v.name, row[0], true);
+                if (held === undefined) { self.putRow(e, v.name, row, backing); continue; }
+                self.putRow(
+                    e, v.name, liveRow(v, liveCombined(v, held.slice(1, held.length), part, self.dialect)), backing
+                );
+            }
+        }
+        if (inverse) {
+            e.metrics.add(LIVE_SUBTRACTED, 1);
+            let again: Vec<Vec<Value>> = [];
+            for (const part of self.livePartials(e, v, "\u0001live_old", backing)) {
+                const row = liveRow(v, part);
+                const found = backing.readRow(e, self.tx, v.name, row[0], true);
+                if (found === undefined) { again.push(part); continue; }
+                const held = found.slice(1, found.length);
+                const left = arith("-", held[v.star], part[v.star], self.dialect);
+                if (left.kind === "int" && left.v === 0) { self.deleteRow(e, v.name, row[0], backing); continue; }
+                // Its min or max may be a removed row's (the removed partial at most the view's min, at least its max): only
+                // the table has the new one.
+                let extreme = false;
+                for (const i of range(0, v.combine.length)) {
+                    const a = part[i]; const m = held[i]; const how = v.combine[i];
+                    if ((how === "min" || how === "max") && !a.isNull()) {
+                        const c = m.isNull() ? 0 : compareValues(a, m);
+                        if ((how === "min" && c <= 0) || (how === "max" && c >= 0)) { extreme = true; }
+                    }
+                }
+                if (extreme) { again.push(part); continue; }
+                let items: Vec<Value> = [];
+                for (const i of range(0, v.combine.length)) {
+                    const how = v.combine[i];
+                    items.push(
+                        how === "count" || how === "sum" ? arith("-", held[i], part[i], self.dialect) : held[i]
+                    );
+                }
+                self.putRow(e, v.name, liveRow(v, items), backing);
+            }
+            if (again.length > 0) { self.liveGroups(e, v, liveKeys(v, again), backing); }
+        }
+        return true;
+    }
+    if (v.keys.length === 0) { self.liveAll(e, v, backing); return true; }
+    // The groups the changed rows touch, by the view's key items.
+    let groups: Vec<Vec<Value>> = [];
+    for (const side of ["\u0001live_old", "\u0001live_new"]) {
+        let kq = liveOver(q0, side); kq.items = []; kq.having = [];
+        for (const k of v.keys) {
+            kq.items.push({ expr: q0.items[k].expr, alias: v.columns[k].name, text: "", quoted: false });
+        }
+        for (const row of (self.innerQuery(e, kq, [], backing)).rows) { groups.push(row); }
+    }
+    return self.liveGroups(e, v, groups, backing);
+}
+/** The partial aggregates of the view's query over transition table SIDE: a row of items for each group. */
+function Conn.livePartials(
+    self: mut Conn, e: mut Engine, v: Live, side: string, backing: mut StatementBacking
+): Vec<Vec<Value>> throws DbError {
+    return (self.innerQuery(e, liveOver(v.q, side), [], backing)).rows;
+}
+/** The key items of each of ROWS (rows of items). */
+function liveKeys(v: Live, rows: Vec<Vec<Value>>): Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = [];
+    for (const row of rows) { let g: Vec<Value> = []; for (const k of v.keys) { g.push(row[k]); } out.push(g); }
+    return out;
+}
+/** The items of a group that held HELD, after the partial aggregates PART of new rows: counts and sums add, a min or
+ * max keeps the lesser or greater, a NULL (no value) gives way to the other. */
+function liveCombined(v: Live, held: Vec<Value>, part: Vec<Value>, dialect: Dialect): Vec<Value> throws DbError {
+    let out: Vec<Value> = [];
+    for (const i of range(0, v.combine.length)) {
+        const how = v.combine[i]; const m = held[i]; const a = part[i];
+        if (how === "key" || a.isNull()) { out.push(m); continue; }
+        if (m.isNull()) { out.push(a); continue; }
+        if (how === "count" || how === "sum") { out.push(arith("+", m, a, dialect)); continue; }
+        const c = compareValues(a, m);
+        out.push((how === "min" && c < 0) || (how === "max" && c > 0) ? a : m);
+    }
+    return out;
+}
+/** At most this many touched groups are computed again one by one when an index of the table finds a group's rows; more,
+ * or with no such index, are computed in one pass over the table. */
+const LIVE_PROBES: i64 = 64;
+/** Computes again from the table the groups GROUPS (their key values) of view V: each one's row is written, or deleted
+ * when the group has no row left. Each group is its own query, `key = value` (IS NULL for a NULL), when a btree index
+ * of the table leads with the key columns and there are at most LIVE_PROBES groups: the optimizer then reads the
+ * group's rows by the index. Else one query takes the rows of all of them, a hash semi-join of the table's rows with the
+ * groups' keys (by IS NOT DISTINCT FROM for a group with a NULL key, a test of each pair: past LIVE_GROUPS of those, the
+ * whole view is computed again). Without an index, a group computed again reads the whole table. */
+function Conn.liveGroups(
+    self: mut Conn, e: mut Engine, v: Live, groups: Vec<Vec<Value>>, backing: mut StatementBacking
+): bool throws DbError {
+    let unique: Vec<Vec<Value>> = []; let seen = new Map<string, bool>();
+    for (const g of groups) {
+        const id = hexEncode(encodeTuple(g));
+        if (seen.get(id) === undefined) { seen.set(id, true); unique.push(g); }
+    }
+    let rows = new Map<string, Vec<Value>>();
+    if (unique.length <= LIVE_PROBES && liveIndexed(v, tableOf(e, self.tx, v.q.from[0].name))) {
+        for (const g of unique) {
+            let q = v.q;
+            for (const i of range(0, v.keys.length)) {
+                let same = exprOf(g[i].isNull() ? "distinctfrom" : "=", [v.q.items[v.keys[i]].expr, lit(g[i])]);
+                same.negated = g[i].isNull();
+                q.where = [andOf(q.where, same)];
+            }
+            for (const row of (self.innerQuery(e, q, [], backing)).rows) {
+                rows.set(hexEncode(encodeTuple(liveKeys(v, [row])[0])), row);
+            }
+        }
+    } else {
+        let plain: Vec<Vec<Value>> = []; let nullish: Vec<Vec<Value>> = [];
+        for (const g of unique) { if (g.some(x => x.isNull())) { nullish.push(g); } else { plain.push(g); } }
+        if (nullish.length > LIVE_GROUPS) { self.liveAll(e, v, backing); return true; }
+        for (const nulls of [false, true]) {
+            const part = nulls ? nullish : plain; if (part.length === 0) { continue; }
+            for (const row of self.liveRegroup(e, v, part, nulls, backing)) {
+                rows.set(hexEncode(encodeTuple(liveKeys(v, [row])[0])), row);
+            }
+        }
+    }
+    for (const g of unique) {
+        const found = rows.get(hexEncode(encodeTuple(g)));
+        if (found !== undefined) { self.putRow(e, v.name, liveRow(v, found), backing); continue; }
+        const key: Value = { kind: "blob", v: encodeTuple(g) };
+        if ((backing.readRow(e, self.tx, v.name, key, true)) !== undefined) {
+            self.deleteRow(e, v.name, key, backing);
+        }
+    }
+    return true;
+}
+/** Whether a btree index (or the primary key) of TABLE leads with V's key items, each a column of it. */
+function liveIndexed(v: Live, table: Table): bool {
+    let columns: Vec<i64> = [];
+    for (const k of v.keys) {
+        const x = v.q.items[k].expr; if (x.op !== "column") { return false; }
+        let at: i64 = -1;
+        for (const i of range(0, table.schema.columns.length)) {
+            if (table.schema.columns[i].name.toLowerCase() === x.name.toLowerCase()) { at = i; }
+        }
+        if (at < 0) { return false; }
+        columns.push(at);
+    }
+    let leads: Vec<Vec<i64>> = [table.schema.keys];
+    for (const x of table.schema.indexes) { if (x.method === "btree") { leads.push(x.columns); } }
+    for (const lead of leads) {
+        if (lead.length >= columns.length && columns.every(c => lead.slice(0, columns.length).includes(c))) {
+            return true;
+        }
+    }
+    return false;
+}
+/** The view query's rows of the groups GROUPS (their key values), in one pass over the table: a group matches by "=" on
+ * each key, or with NULLS by IS NOT DISTINCT FROM. */
+function Conn.liveRegroup(
+    self: mut Conn, e: mut Engine, v: Live, groups: Vec<Vec<Value>>, nulls: bool, backing: mut StatementBacking
+): Vec<Vec<Value>> throws DbError {
+    // Its columns have names no column of the table has: the key expressions inside the EXISTS below read the table.
+    let kcols: Vec<ColumnDef> = [];
+    for (const i of range(0, v.keys.length)) { let c = v.columns[v.keys[i]]; c.name = `\u0001k${i}`; kcols.push(c); }
+    // Only the touched groups: EXISTS (SELECT 1 FROM keys a WHERE a.k = <key expression>).
+    let sub = select(); sub.items = [{ expr: lit({ kind: "int", v: 1 }), alias: "", text: "", quoted: false }];
+    let from = new From("table"); from.name = "\u0001live_keys"; from.alias = "\u0001a"; sub.from = [from];
+    for (const i of range(0, v.keys.length)) {
+        let c = expr("column");
+        c.table = "\u0001a";
+        c.name = `\u0001k${i}`;
+        let eq = exprOf(nulls ? "distinctfrom" : "=", [c, v.q.items[v.keys[i]].expr]);
+        eq.negated = nulls;
+        sub.where = [andOf(sub.where, eq)];
+    }
+    let touched = expr("exists"); touched.query = [sub];
+    let q = v.q; q.where = [andOf(q.where, touched)];
+    self.transitions.push({ name: "\u0001live_keys", columns: kcols, rows: groups });
+    try { return self.innerQuery(e, q, [], backing).rows; } finally {
+        self.transitions = self.transitions.slice(0, self.transitions.length - 1);
+    }
+}
+/** Whether X is a column of TABLE that holds an exact number (an integer or a decimal) and no NULL: a sum of it
+ * subtracts exactly, and a group that has rows has one. */
+function liveNumber(table: Table, x: Expr): bool {
+    if (x.op !== "column") { return false; }
+    for (const c of table.schema.columns) {
+        if (c.name.toLowerCase() !== x.name.toLowerCase()) { continue; }
+        if (c.nullable) { return false; }
+        switch (c.ty.kind) {
+            case "int": { return true; }
+            case "decimal": { return true; }
+            case "float": { return false; } case "text": { return false; } case "blob": { return false; }
+            case "boolean": { return false; }
+            case "vector": { return false; }
+            case "temporal": { return false; }
+        }
+    }
+    return false;
+}
+/** All the rows of view V computed again from its table: the rows whose group is gone are deleted, and each group's row
+ * written. The number of rows. */
+function Conn.liveAll(self: mut Conn, e: mut Engine, v: Live, backing: mut StatementBacking): i64 throws DbError {
+    let fresh = new Map<string, bool>(); let rows: Vec<Vec<Value>> = [];
+    for (const items of (self.innerQuery(e, v.q, [], backing)).rows) {
+        const row = liveRow(v, items); fresh.set(hexEncode(row[0].binary()!), true); rows.push(row);
+    }
+    let kept = select(); kept.items = [];
+    for (const c of v.columns) {
+        let x = expr("column"); x.name = c.name;
+        kept.items.push({ expr: x, alias: "", text: "", quoted: false });
+    }
+    let from = new From("table"); from.name = v.name; kept.from = [from];
+    for (const items of (self.innerQuery(e, kept, [], backing)).rows) {
+        const row = liveRow(v, items);
+        if (fresh.get(hexEncode(row[0].binary()!)) === undefined) { self.deleteRow(e, v.name, row[0], backing); }
+    }
+    for (const row of rows) { self.putRow(e, v.name, row, backing); }
+    return rows.length;
+}
+/** REFRESH of LIVE materialized view `mv`: all its rows computed again. */
+export function Conn.refreshLive(
+    self: mut Conn, e: mut Engine, mv: string, backing: mut StatementBacking
+): bool throws DbError {
+    const v = self.liveOf(e, mv);
+    self.liveAll(e, v, backing);
+    return true;
+}
+/** CREATE MATERIALIZED VIEW: a table of the query's rows, and its query kept as object "matview" (its first character
+ * "1" when populated, "0" after WITH NO DATA, then the query text). REFRESH computes the rows again (Conn.refreshMatview). */
+export function Conn.createMatview(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    const name = s.name.toLowerCase();
+    if (e.schemaIn(self.tx, name) !== undefined || e.objectIn(self.tx, "view", name) !== undefined) {
+        if (s.ifNotExists) { return noRows(); }
+        throw relationExists(name);
+    }
+    const empty = s.method === "materialized empty";
+    let cols = "";
+    if (s.columns.length > 0) {
+        let names: Vec<string> = [];
+        for (const c of s.columns) { names.push(quoteIdentifier(c)); }
+        cols = ` (${joinText(names, ", ")})`;
+    }
+    const made = self.inner(
+        e,
+        `CREATE TABLE ${quoteIdentifierPath(name)}${cols} AS ${s.text}${(empty ? " WITH NO DATA" : "")}`,
+        params,
+        backing
+    );
+    const key = (tableOf(e, self.tx, name)).schema.name;
+    e.setObject(self.tx, "matview", key, (empty ? "0" : "1") + s.text);
+    let r = noRows(); r.affected = made.affected;
+    return r;
+}
+/** REFRESH MATERIALIZED VIEW [CONCURRENTLY] mv [WITH NO DATA]: its rows computed again from its query, or none (not
+ * populated). CONCURRENTLY needs a populated view and a unique index on its plain columns. */
+function Conn.refreshMatview(
+    self: mut Conn, e: mut Engine, s: Statement, backing: mut StatementBacking
+): Rows throws DbError {
+    const t = tableOf(e, self.tx, s.name); const key = t.schema.name;
+    const def = e.objectIn(self.tx, "matview", key) ?? "";
+    mustOwn(e, self.tx, self.roles, key);
+    const noData = s.text === "no data";
+    if (s.options === "concurrently") {
+        if (noData) {
+            throw dbError({ kind: "syntax" }, "CONCURRENTLY and WITH NO DATA options cannot be used together");
+        }
+        if (def.startsWith("0")) {
+            throw dbError(
+                { kind: "sqlstate", state: "0A000" },
+                "CONCURRENTLY cannot be used when the materialized view is not populated"
+            );
+        }
+        let fit = t.schema.keys.length > 0 && t.schema.columns[t.schema.keys[0]].declared !== "ROWID";
+        for (const x of t.schema.indexes) { if (x.unique) { fit = true; } }
+        if (!fit) {
+            throw dbError(
+                { kind: "sqlstate", state: "55000" },
+                `cannot refresh materialized view "${(key.includes(".") ? key : `public.${key}`)}" concurrently`
+            );
+        }
+    }
+    // Populated while its rows are written, so that the writes may read it.
+    e.setObject(self.tx, "matview", key, `1${def.byteSlice(1, def.byteLength)}`);
+    self.inner(e, `DELETE FROM ${quoteIdentifierPath(key)}`, [], backing);
+    if (!noData) {
+        self.inner(e, `INSERT INTO ${quoteIdentifierPath(key)} ${def.byteSlice(1, def.byteLength)}`, [], backing);
+    }
+    else { e.setObject(self.tx, "matview", key, `0${def.byteSlice(1, def.byteLength)}`); }
+    return noRows();
+}
+/** The kept query of materialized view `name` (Conn.createMatview), or "" when it names no materialized view. */
+export function Conn.matview(self: Conn, e: Engine, name: string): string {
+    try {
+        const t = tableOf(e, self.tx, name);
+        return e.objectIn(self.tx, "matview", t.schema.name) ?? "";
+    } catch {
+        return "";
+    }
+}
+/** REFRESH or ALTER MATERIALIZED VIEW on a materialized view: RENAME TO renames its table and moves its query. */
+export function Conn.alterMatview(
+    self: mut Conn, e: mut Engine, s: Statement, backing: mut StatementBacking
+): Rows throws DbError {
+    if (s.what === "REFRESH MATERIALIZED VIEW") { return self.refreshMatview(e, s, backing); }
+    if (s.action !== "rename") { return noRows(); }
+    const old = (tableOf(e, self.tx, s.name)).schema.name;
+    self.inner(e, `ALTER TABLE ${quoteIdentifierPath(old)} RENAME TO ${quoteIdentifier(s.text)}`, [], backing);
+    return noRows();
+}

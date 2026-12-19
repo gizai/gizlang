@@ -1,0 +1,1349 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/netops/attention8: attention on the 8-bit matrix cores (INT8 or FP8 queries and keys, BF16 values).
+import {Buffer, Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import * as Math from "vok/math";
+import {packI64s} from "vok/text";
+import {Tensor} from "../tensor/core.vok";
+import {key} from "../tensor/random.vok";
+import {Boost, HeadPrep, KEYS, QUERIES, QUERIES8, copyHeadRows, rowLanes} from "./attentioncommon.vok";
+
+// ---- Attention on 8-bit matrix cores ----------------------------------------------------------
+/** Rows of a slice of the channel statistics (statsKernel). */
+const SLICE: i64 = 256;
+/** Queries in attention8's form: q INT8 rows (qi, [rows, width]) and a scale a row and head (qs, [rows, heads] F32). */
+export type Queries8 = { qi: Buffer; qs: Buffer; };
+/** Keys and values of n rows in attention8's form: k less its channel means INT8 with a scale a block of 64 keys and
+ * head (ki, ks), v E4M3 transposed (vt: `pad` keys a channel), and stats (k's channel means, then v's scales). */
+export type Keys8 = {
+    n: i64; pad: i64; ki: Buffer; ks: Buffer; vt: Buffer; stats: Buffer; route?: Route8; tiles?: Tiles; coarse?: Buffer;
+};
+/** Rows in tiles of 64 (VSA, as ComfyUI's BlockSparseAttention runs a checkpoint trained with it): tile row r holds
+ * sequence row src[r], or none (-1: the rows a tile lacks, after its `len` live ones); sequence row i is tile row
+ * inv[i]. The first `prefix` tiles are the rows every query attends (a text, references, an audio), whose queries
+ * attend every tile; the others are videos' (cubes of 4 x 4 x 4 of a grid), one region after another: region i is
+ * the tiles from regions[i] to the next one's first (the last: to the end). `rows`: 64 a tile. */
+export type Tiles = { rows: i64; prefix: i64; regions: Vec<i64>; src: Buffer; inv: Buffer; len: Buffer; };
+/** `values` as a buffer of i64. */
+function longs(gpu: Gpu, values: Vec<i64>): Buffer { let out = b""; packI64s(out, values); return gpu.uploadBytes(out); }
+/** The rows of a tile. */
+export const TILE: i64 = KEYS;
+/** The tiles of the sequence rows `src` (64 a tile, -1 where a tile has no row), the first `prefix` tiles the rows
+ * every query attends, of a sequence of `n` rows; `regions`: the first tile of each region after the prefix's (none:
+ * one region). */
+export function tilesOf(gpu: Gpu, src: Vec<i64>, prefix: i64, n: i64, regions: Vec<i64> = []): Tiles {
+    assert(src.length % KEYS === 0 && prefix >= 1 && prefix * KEYS < src.length);
+    let inv: Vec<i64> = new Array(n).fill(-1); let len: Vec<i64> = [];
+    for (const t of range(0, src.length / KEYS)) {
+        let live: i64 = 0;
+        for (const j of range(0, KEYS)) {
+            const s = src[t * KEYS + j];
+            // A tile's live rows come first.
+            if (s >= 0) { assert(live === j && inv[s] < 0); inv[s] = t * KEYS + j; live += 1; }
+        }
+        assert(live >= 1); len.push(live);
+    }
+    for (const i of inv) { assert(i >= 0); }
+    return {
+        rows: src.length, prefix: prefix, regions: [prefix].concat(regions), src: longs(gpu, src), inv: longs(gpu, inv),
+        len: longs(gpu, len)
+    };
+}
+/** Block-sparse attention (Spark-Attn, github.com/zechengtang/Spark-H3): each group of 128 queries attends a share
+ * `ratio` of the candidate blocks of 64 keys (the whole blocks of the rows from `from` on: a video's), those its mean
+ * query scores highest, beside its own blocks, their neighbours and every other block (the rows before `from`). A
+ * candidate it leaves out counts as one key (Spark-Reweight): the block's keys and values weighted by the attention
+ * of the anchor (the mean query of the candidates' rows), with the block's log mass added to its score, which is the
+ * block's whole part at the anchor. Blocks are runs of rows as they are (no Spark-Reblock).
+ * With `tiles` (VSA): the blocks are the tiles; a query tile attends the share `ratio` of the tiles after the prefix
+ * that its mean query scores highest by their mean keys, its own tile and the two beside it, and the prefix; a tile it
+ * leaves out counts for nothing. A caller's gate (attend8) adds the coarse branch: gate times the attention of the
+ * tile's mean query over every tile's mean key and value. */
+export type Sparse = { from: i64; ratio: f64; tiles?: Tiles; };
+/** The routes of block-sparse attention: `list` holds, a group of queries and head, the count of the blocks of keys it
+ * attends, then their indexes in rising order (`cap` values in all); a block cut short by n is the last of each, and
+ * `partial` is then 1. */
+export type Route8 = { cap: i64; partial: i64; list: Buffer; mask: Buffer; lm: Buffer; tails: i64; };
+/** A score no key has: a masked key's. */
+const LEAST = -1.0e30;
+/** The two signed bytes of a pair of INT8 codes (E_I8X2), as F32. */
+function codes(k: mut Kernel, pair: i64): Vec<i64> {
+    return [
+        k.to(K.F32, k.shr(k.shl(pair, k.int(24)), k.int(24))), k.to(K.F32, k.shr(k.shl(pair, k.int(16)), k.int(24)))
+    ];
+}
+/** The sums of the queries qi (times their scales qs) of head h over the rows from `first` to `end`, a channel of the
+ * head each, in workgroup memory `red` from `at`: `parts` threads a pair of channels take the rows in turn. Every
+ * thread runs it; a barrier follows. */
+function querySums(
+    k: mut Kernel, qi: i64, qs: i64, red: i64, at: i64, first: i64, end: i64, h: i64, heads: i64, head: i64, threads: i64
+): void {
+    const pairs = head / 2; const parts = threads / pairs; const t = k.tid();
+    const pair = k.urem(t, k.long(pairs)); const part = k.udiv(t, k.long(pairs));
+    const x = k.variable(k.float(0)); const y = k.variable(k.float(0));
+    const r = k.repeat(k.add(first, part), end, k.long(parts));
+    const c = codes(k, k.load(qi, k.add(k.mul(r, k.long(heads * pairs)), k.add(k.mul(h, k.long(pairs)), pair))));
+    const s = k.load(qs, k.add(k.mul(r, k.long(heads)), h));
+    k.set(x, k.fma(c[0], s, k.get(x))); k.set(y, k.fma(c[1], s, k.get(y)));
+    k.next();
+    const slot = k.add(k.long(at), k.add(k.mul(part, k.long(head)), k.mul(pair, k.long(2))));
+    k.sstore(red, slot, k.get(x)); k.sstore(red, k.add(slot, k.long(1)), k.get(y));
+    k.barrier();
+}
+/** Channel c's sum of querySums' parts. */
+function querySum(k: mut Kernel, red: i64, at: i64, c: i64, head: i64, threads: i64): i64 {
+    let sum = k.sload(red, k.add(k.long(at), c));
+    for (const p of range(1, threads / (head / 2))) { sum = k.add(sum, k.sload(red, k.add(k.long(at + p * head), c))); }
+    return sum;
+}
+/** Workgroup h: the mean of the queries of rows `from` to n of head h (Spark-Reweight's anchor), to a[h head + c]. */
+function anchorKernel(heads: i64, head: i64): Kernel {
+    let k = K.kernel("attanchor", 256);
+    const a = k.buffer("a", K.E_F32); const qi = k.buffer("qi", K.E_I8X2); const qs = k.buffer("qs", K.E_F32);
+    const from = k.scalar("from"); const n = k.scalar("n");
+    const red = k.workgroup(K.E_F32, 256 / (head / 2) * head);
+    const t = k.tid(); const h = k.gid();
+    querySums(k, qi, qs, red, 0, from, n, h, heads, head, 256);
+    k.when(k.lt(t, k.long(head)));
+    k.store(
+        a, k.add(k.mul(h, k.long(head)), t), k.div(querySum(k, red, 0, t, head, 256), k.to(K.F32, k.sub(n, from)))
+    );
+    k.end();
+    return k;
+}
+/** Whether a group of queries always attends key block b itself: b is no candidate (before c0 or from c1 on), or
+ * one of the group's own two blocks or a neighbour of them. */
+function forcedBlock(k: mut Kernel, b: i64, g: i64, c0: i64, c1: i64): i64 {
+    const own = k.mul(g, k.long(QUERIES8 / KEYS));
+    return k.or(
+        k.or(k.lt(b, c0), k.ge(b, c1)),
+        k.and(k.ge(k.add(b, k.long(1)), own), k.le(b, k.add(own, k.long(QUERIES8 / KEYS))))
+    );
+}
+/** The score of the `quota`-th highest of the `blocks` scores of workgroup memory `sc` (a score of LEAST is none), as
+ * a variable: within 1 / 16384 of the scores' range. A barrier before it; every thread runs it. */
+function quotaLevel(k: mut Kernel, sc: i64, blocks: i64, quota: i64): i64 {
+    const t = k.tid();
+    // Two rounds in which each thread counts the scores from its own level up (a rank of each candidate among all took
+    // 4 times the loads). `cn` holds each thread's least and greatest score, then its count.
+    const cn = k.workgroup(K.E_F32, 256);
+    const low = k.variable(k.float(-LEAST)); const high = k.variable(k.float(LEAST));
+    const b2 = k.repeat(t, blocks, k.long(128));
+    const mine = k.sload(sc, b2);
+    k.set(low, k.select(k.gt(mine, k.float(LEAST / 2)), k.min(k.get(low), mine), k.get(low)));
+    k.set(high, k.max(k.get(high), mine));
+    k.next();
+    k.sstore(cn, t, k.get(low)); k.sstore(cn, k.add(t, k.long(128)), k.get(high));
+    k.barrier();
+    const i = k.repeat(k.long(0), k.long(128), k.long(1));
+    k.set(low, k.min(k.get(low), k.sload(cn, i))); k.set(high, k.max(k.get(high), k.sload(cn, k.add(i, k.long(128)))));
+    k.next();
+    k.barrier();
+    // Round 1: the levels low + (high - low) (t + 1) / 128; round 2: from the last level that `quota` scores reach (low
+    // where none does) to the next, in 128 steps from it. `from` ends as the level taken.
+    const from = k.variable(k.get(low)); const step = k.variable(k.div(k.sub(k.get(high), k.get(low)), k.float(128)));
+    for (const round of range(0, 2)) {
+        const level = k.fma(k.to(K.F32, k.add(t, k.long(1 - round))), k.get(step), k.get(from));
+        const count = k.variable(k.float(0));
+        const o = k.repeat(k.long(0), blocks, k.long(1));
+        k.set(count, k.add(k.get(count), k.select(k.ge(k.sload(sc, o), level), k.float(1), k.float(0))));
+        k.next();
+        k.sstore(cn, t, k.get(count));
+        k.barrier();
+        // The counts fall as the levels rise: `reached` levels have the quota.
+        const reached = k.variable(k.float(0));
+        const j = k.repeat(k.long(0), k.long(128), k.long(1));
+        k.set(
+            reached,
+            k.add(k.get(reached), k.select(k.ge(k.sload(cn, j), k.to(K.F32, quota)), k.float(1), k.float(0)))
+        );
+        k.next();
+        k.barrier();
+        k.set(from, k.fma(k.sub(k.get(reached), k.float(round === 0 ? 0 : 1)), k.get(step), k.get(from)));
+        k.set(step, k.div(k.get(step), k.float(128)));
+    }
+    return from;
+}
+/** Workgroup (group of 128 queries, head): Route8's list of the group. Its mean query scores each candidate
+ * block (c0 to c1) by the block's summary key (`sum`: a row a block, summarize) and log mass (lm); the
+ * `quota` highest are attended beside the forced ones (forcedBlock). `room`: the blocks its memory holds. */
+function routeKernel(heads: i64, head: i64, room: i64): Kernel {
+    let k = K.kernel("attroute", 128);
+    const list = k.buffer("list", K.E_I64); const mask = k.buffer("mask", K.E_I64);
+    const qi = k.buffer("qi", K.E_I8X2); const qs = k.buffer("qs", K.E_F32);
+    const sum = k.buffer("sum", K.E_BF16); const lm = k.buffer("lm", K.E_F32);
+    const nq = k.scalar("nq"); const blocks = k.scalar("blocks"); const c0 = k.scalar("c0"); const c1 = k.scalar("c1");
+    const quota = k.scalar("quota"); const cap = k.scalar("cap"); const tails = k.scalar("tails");
+    const width = heads * head; const parts = 128 / (head / 2); const mean = parts * head;
+    const qm = k.workgroup(K.E_F32, mean + head);
+    const sc = k.workgroup(K.E_F32, room); const fl = k.workgroup(K.E_F32, room);
+    const t = k.tid(); const g = k.udiv(k.gid(), k.long(heads)); const h = k.urem(k.gid(), k.long(heads));
+    const q0 = k.mul(g, k.long(QUERIES8)); const q1 = k.min(k.add(q0, k.long(QUERIES8)), nq);
+    querySums(k, qi, qs, qm, 0, q0, q1, h, heads, head, 128);
+    k.when(k.lt(t, k.long(head)));
+    k.sstore(qm, k.add(k.long(mean), t), k.div(querySum(k, qm, 0, t, head, 128), k.to(K.F32, k.sub(q1, q0))));
+    k.end();
+    k.barrier();
+    // The scores (base 2) of the candidates, a thread each in turn.
+    const dot = k.variable(k.float(0));
+    const b = k.repeat(t, blocks, k.long(128));
+    k.set(dot, k.float(0));
+    const c = k.repeat(k.long(0), k.long(head), k.long(1));
+    k.set(
+        dot,
+        k.fma(
+            k.sload(qm, k.add(k.long(mean), c)),
+            k.load(sum, k.add(k.mul(b, k.long(2 * width)), k.add(k.mul(h, k.long(head)), c))),
+            k.get(dot)
+        )
+    );
+    k.next();
+    const score = k.fma(k.get(dot), k.float(Math.LOG2E / sqrt(f64(head))), k.load(lm, k.add(k.mul(b, k.long(heads)), h)));
+    k.sstore(sc, b, k.select(forcedBlock(k, b, g, c0, c1), k.float(LEAST), score));
+    k.next();
+    k.barrier();
+    const from = quotaLevel(k, sc, blocks, quota);
+    // 1 for a forced block, 2 for a candidate at the level or above.
+    const b4 = k.repeat(t, blocks, k.long(128));
+    const taken = k.and(k.ge(k.sload(sc, b4), k.get(from)), k.gt(k.sload(sc, b4), k.float(LEAST / 2)));
+    k.sstore(
+        fl, b4, k.select(forcedBlock(k, b4, g, c0, c1), k.float(1), k.select(taken, k.float(2), k.float(0)))
+    );
+    k.next();
+    k.barrier();
+    // The list, in rising order; of candidates that tie at the level, the first up to the quota. And the mask: a word
+    // of each 64 blocks, a block's bit set where the list holds it.
+    k.when(k.eq(t, k.long(0)));
+    const at = k.mul(k.gid(), cap);
+    const count = k.variable(k.long(0)); const extra = k.variable(k.long(0)); const word = k.variable(k.long(0));
+    const b3 = k.repeat(k.long(0), blocks, k.long(1));
+    const flag = k.sload(fl, b3);
+    const candidate = k.gt(flag, k.float(1.5));
+    const listed = k.or(k.and(k.gt(flag, k.float(0.5)), k.not(candidate)), k.and(candidate, k.lt(k.get(extra), quota)));
+    k.set(word, k.or(k.get(word), k.select(listed, k.shl(k.long(1), k.and(b3, k.long(63))), k.long(0))));
+    k.when(listed);
+    k.store(list, k.add(at, k.add(k.long(1), k.get(count))), b3);
+    k.set(count, k.add(k.get(count), k.long(1)));
+    k.set(extra, k.add(k.get(extra), k.select(candidate, k.long(1), k.long(0))));
+    k.end();
+    k.when(k.or(k.eq(k.and(b3, k.long(63)), k.long(63)), k.eq(b3, k.sub(blocks, k.long(1)))));
+    k.store(mask, k.add(k.mul(k.gid(), tails), k.ushr(b3, k.long(6))), k.get(word));
+    k.set(word, k.long(0));
+    k.end();
+    k.next();
+    k.store(list, at, k.get(count));
+    k.end();
+    return k;
+}
+/** The mean of the queries of the `live` rows from row q0 of head h, a channel each, in workgroup memory `qm` from
+ * `parts` `head` on (its first part is querySums' room). Every thread runs it; a barrier follows. */
+function meanQuery(k: mut Kernel, qi: i64, qs: i64, qm: i64, q0: i64, live: i64, h: i64, heads: i64, head: i64): void {
+    const mean = 128 / (head / 2) * head; const t = k.tid();
+    querySums(k, qi, qs, qm, 0, q0, k.add(q0, live), h, heads, head, 128);
+    k.when(k.lt(t, k.long(head)));
+    k.sstore(
+        qm, k.add(k.long(mean), t),
+        k.div(querySum(k, qm, 0, t, head, 128), k.to(K.F32, k.max(live, k.long(1))))
+    );
+    k.end();
+    k.barrier();
+}
+/** The scores (base 2) of every tile's mean key (`sum`: a row a tile, summarize) by meanQuery's mean of head h, to
+ * workgroup memory `sc`: warp w takes the tiles w, w + 4, ..., its lanes 4 adjacent channels each, so a tile's row is
+ * read in whole words (a thread a tile read 128 scattered values each: 2 ms a launch of a 5 s video's tiles, a third of
+ * the attention's own time). */
+function tileScores(k: mut Kernel, qm: i64, sum: i64, sc: i64, blocks: i64, h: i64, heads: i64, head: i64): void {
+    const mean = 128 / (head / 2) * head; const width = heads * head;
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    let q: Vec<i64> = [];
+    for (const j of range(0, head / 32)) { q.push(k.sload(qm, k.add(k.long(mean + 32 * j), lane))); }
+    const b = k.repeat(warp, blocks, k.long(4));
+    const row = k.add(k.mul(b, k.long(2 * width)), k.add(k.mul(h, k.long(head)), lane));
+    let dot = k.float(0);
+    for (const j of range(0, head / 32)) { dot = k.fma(q[j], k.load(sum, k.add(row, k.long(32 * j))), dot); }
+    const score = k.mul(k.warpSum(dot), k.float(Math.LOG2E / sqrt(f64(head))));
+    k.when(k.eq(lane, k.long(0))); k.sstore(sc, b, score); k.end();
+    k.next();
+}
+/** Workgroup (pair of tiles, head): the routes of Tiles. Each tile's mean query scores the tiles after the prefix
+ * (from c0 on) by their mean keys (`sum`); of each of the `regions` (tiles lo to hi, `quota` of them: scalars a
+ * region) it attends those at the quota-th highest score or above, beside itself, the tiles beside it and the
+ * prefix; a tile of the prefix every tile. `mask` gets a tile's and head's tiles (a bit each, `words` words), `list`
+ * the pair's (Route8's list: either tile's), which attentionFp8Kernel's workgroup of both tiles reads once. */
+function tileRouteKernel(heads: i64, head: i64, room: i64, regions: i64): Kernel {
+    let k = K.kernel("atttiles", 128);
+    const list = k.buffer("list", K.E_I64); const mask = k.buffer("mask", K.E_I64);
+    const qi = k.buffer("qi", K.E_I8X2); const qs = k.buffer("qs", K.E_F32);
+    const sum = k.buffer("sum", K.E_BF16); const len = k.buffer("len", K.E_I64);
+    const blocks = k.scalar("blocks"); const c0 = k.scalar("c0"); const cap = k.scalar("cap"); const words = k.scalar("words");
+    let lo: Vec<i64> = []; let hi: Vec<i64> = []; let quota: Vec<i64> = [];
+    for (const i of range(0, regions)) {
+        lo.push(k.scalar(`lo${i}`)); hi.push(k.scalar(`hi${i}`)); quota.push(k.scalar(`quota${i}`));
+    }
+    const qm = k.workgroup(K.E_F32, 128 / (head / 2) * head + head);
+    const sc = k.workgroup(K.E_F32, room); const sr = k.workgroup(K.E_F32, room); const fl = k.workgroup(K.E_F32, 2 * room);
+    const t = k.tid(); const g = k.udiv(k.gid(), k.long(heads)); const h = k.urem(k.gid(), k.long(heads));
+    for (const side of range(0, 2)) {
+        const tile = k.add(k.mul(g, k.long(2)), k.long(side)); const exists = k.lt(tile, blocks);
+        const live = k.select(exists, k.load(len, k.select(exists, tile, k.long(0))), k.long(0));
+        meanQuery(k, qi, qs, qm, k.mul(tile, k.long(KEYS)), live, h, heads, head);
+        // The scores, and 1 for each tile it always attends.
+        tileScores(k, qm, sum, sc, blocks, h, heads, head);
+        const b = k.repeat(t, blocks, k.long(128));
+        const forced = k.or(
+            k.or(k.lt(b, c0), k.lt(tile, c0)), k.and(k.ge(k.add(b, k.long(1)), tile), k.le(b, k.add(tile, k.long(1))))
+        );
+        k.sstore(fl, k.add(b, k.long(side * room)), k.select(k.and(exists, forced), k.float(1), k.float(0)));
+        k.next();
+        k.barrier();
+        for (const i of range(0, regions)) {
+            const b2 = k.repeat(t, blocks, k.long(128));
+            k.sstore(sr, b2, k.select(k.and(k.ge(b2, lo[i]), k.lt(b2, hi[i])), k.sload(sc, b2), k.float(LEAST)));
+            k.next();
+            k.barrier();
+            const from = quotaLevel(k, sr, blocks, quota[i]);
+            const b4 = k.repeat(t, blocks, k.long(128));
+            const taken = k.and(
+                exists, k.and(k.ge(k.sload(sr, b4), k.get(from)), k.gt(k.sload(sr, b4), k.float(LEAST / 2)))
+            );
+            const at4 = k.add(b4, k.long(side * room));
+            k.sstore(fl, at4, k.select(taken, k.float(1), k.sload(fl, at4)));
+            k.next();
+            k.barrier();
+        }
+    }
+    // The masks, and the list in rising order.
+    k.when(k.eq(t, k.long(0)));
+    const at = k.mul(k.gid(), cap);
+    const count = k.variable(k.long(0));
+    let word: Vec<i64> = [];
+    for (const _ of range(0, 2)) { word.push(k.variable(k.long(0))); }
+    const b3 = k.repeat(k.long(0), blocks, k.long(1));
+    let either = k.truth(false);
+    for (const side of range(0, 2)) {
+        const listed = k.gt(k.sload(fl, k.add(b3, k.long(side * room))), k.float(0.5));
+        k.set(word[side], k.or(k.get(word[side]), k.select(listed, k.shl(k.long(1), k.and(b3, k.long(63))), k.long(0))));
+        either = k.or(either, listed);
+    }
+    k.when(either);
+    k.store(list, k.add(at, k.add(k.long(1), k.get(count))), b3);
+    k.set(count, k.add(k.get(count), k.long(1)));
+    k.end();
+    k.when(k.or(k.eq(k.and(b3, k.long(63)), k.long(63)), k.eq(b3, k.sub(blocks, k.long(1)))));
+    for (const side of range(0, 2)) {
+        const tile = k.add(k.mul(g, k.long(2)), k.long(side));
+        k.store(mask, k.add(k.mul(k.add(k.mul(tile, k.long(heads)), h), words), k.ushr(b3, k.long(6))), k.get(word[side]));
+        k.set(word[side], k.long(0));
+    }
+    k.end();
+    k.next();
+    k.store(list, at, k.get(count));
+    k.end();
+    return k;
+}
+/** Workgroup (tile, head): VSA's coarse branch of the tile, to oc[tile width + channel]: the attention of its mean
+ * query (meanQuery) over every tile's mean key and value (`sum`; v's scales `vs`), which attentionFp8Kernel adds to
+ * each of the tile's rows times the row's gate. */
+function coarseKernel(heads: i64, head: i64, room: i64): Kernel {
+    let k = K.kernel("attcoarse", 128);
+    const oc = k.buffer("oc", K.E_F32);
+    const qi = k.buffer("qi", K.E_I8X2); const qs = k.buffer("qs", K.E_F32);
+    const sum = k.buffer("sum", K.E_BF16); const vs = k.buffer("vs", K.E_F32); const len = k.buffer("len", K.E_I64);
+    const blocks = k.scalar("blocks");
+    const width = heads * head;
+    const qm = k.workgroup(K.E_F32, 128 / (head / 2) * head + head); const sc = k.workgroup(K.E_F32, room);
+    const t = k.tid(); const tile = k.udiv(k.gid(), k.long(heads)); const h = k.urem(k.gid(), k.long(heads));
+    meanQuery(k, qi, qs, qm, k.mul(tile, k.long(KEYS)), k.load(len, tile), h, heads, head);
+    tileScores(k, qm, sum, sc, blocks, h, heads, head);
+    k.barrier();
+    const top = k.variable(k.float(LEAST));
+    const i = k.repeat(k.long(0), blocks, k.long(1));
+    k.set(top, k.max(k.get(top), k.sload(sc, i)));
+    k.next();
+    k.barrier();
+    const b2 = k.repeat(t, blocks, k.long(128));
+    k.sstore(sc, b2, k.exp2(k.sub(k.sload(sc, b2), k.get(top))));
+    k.next();
+    k.barrier();
+    // Thread c: the value's channel c of the head.
+    const c = k.add(k.mul(h, k.long(head)), k.urem(t, k.long(head)));
+    const den = k.variable(k.float(0)); const acc = k.variable(k.float(0));
+    const j = k.repeat(k.long(0), blocks, k.long(1));
+    const p = k.sload(sc, j);
+    k.set(den, k.add(k.get(den), p));
+    k.set(acc, k.fma(p, k.load(sum, k.add(k.mul(j, k.long(2 * width)), k.add(k.long(width), c))), k.get(acc)));
+    k.next();
+    k.when(k.lt(t, k.long(head)));
+    k.store(oc, k.add(k.mul(tile, k.long(width)), c), k.mul(k.div(k.get(acc), k.get(den)), k.load(vs, c)));
+    k.end();
+    return k;
+}
+/** Room for the queries of n rows. */
+export function queries8(gpu: Gpu, n: i64, heads: i64, head: i64): Queries8 {
+    return { qi: gpu.bytes(n * heads * head), qs: gpu.bytes(n * heads * 4) };
+}
+/** The prep's weights (qw or kw by `queries`), cos and sin, its half and eps: none without a prep. */
+function prepOf8(prep: Vec<HeadPrep>, queries: bool): PrepArgs {
+    for (const p of prep) {
+        return {
+            weights: [queries ? p.qw.address() : p.kw.address(), p.cos.address(), p.sin.address()],
+            half: p.cos.shape[1], eps: p.eps, own: p.own ?? false, late: p.late ?? false, shared: p.sharedTurns ?? false
+        };
+    }
+    return { weights: [], half: 0, eps: 0, own: false, late: false, shared: false };
+}
+type PrepArgs = { weights: Vec<u64>; half: i64; eps: f64; own: bool; late: bool; shared: bool; };
+/** headPrep's rotation row and first weight for head h of sequence row `row`. */
+export function prepAt(k: mut Kernel, own: bool, row: i64, h: i64, heads: i64, head: i64, shared: bool): Vec<i64> {
+    return [own && !shared ? k.add(k.mul(row, k.long(heads)), h) : row, own ? k.mul(h, k.long(head)) : -1];
+}
+/** q of the m BF16 rows at `rows` (`stride` values a row, q from column `at`) into rows r0 to r0 + m of `into`, each
+ * prepared as `prep` says for its sequence row row0 + its row. With `tiles` (one): each into its tile row. */
+export function quantizeQueries(
+    gpu: Gpu, rows: u64, m: i64, stride: i64, at: i64, heads: i64, head: i64, prep: Vec<HeadPrep>, row0: i64,
+    into: Queries8, r0: i64, tiles: Vec<Tiles> = []
+): void {
+    const p = prepOf8(prep, true); const on = p.weights.length > 0; const half = p.half; const eps = p.eps;
+    // Tiles: each row goes to its tile row (Tiles.inv of sequence row row0 + its row).
+    const tiled = tiles.length > 0; const to = tiled ? 0 : r0;
+    const qi = into.qi.address() + u64(to * heads * head); const qs = into.qs.address() + u64(4 * to * heads);
+    // The buffers of keys and values go unread: `rows` stands in for them.
+    let args = [qi, rows, qs, rows, rows, rows, rows];
+    for (const w of p.weights) { args.push(w); }
+    for (const t of tiles) { args.push(t.inv.address()); }
+    args.push(u64(m)); args.push(0u); args.push(u64(row0));
+    gpu.launch(
+        gpu.compile(
+            `attention rows quant q ${heads} ${head} ${stride} ${at}${on ? ` prep ${half} ${eps}${p.own ? " own" : ""}${p.late ? " late" : ""}${p.shared ? " shared" : ""}` : ""}${tiled ? " tiled" : ""}`,
+            (): Kernel => quantKernel(heads, head, on, half, eps, p.own, p.late, p.shared, true, stride, at, false, false, tiled)
+        ),
+        (m + KEYS - 1) / KEYS * heads,
+        256,
+        args
+    );
+}
+/** k and v of the n BF16 rows at `rows` (`stride` values a row, k from column `at`, v from at + width) in attention8's
+ * form, k prepared as `prep` says for sequence rows row0 on. Two passes: the statistics (k's channel means and v's
+ * ranges need every row), then each block of keys. With `sparse` and the queries `q` of the same n rows: the routes
+ * of block-sparse attention too (Route8); with its tiles, the keys are the tiles' rows (Tiles.rows of them, q's in
+ * tile rows too: quantizeQueries), and VSA's coarse branch of each tile comes with them. */
+export function keys8(
+    gpu: Gpu, rows: u64, n: i64, stride: i64, at: i64, heads: i64, head: i64, prep: Vec<HeadPrep>, row0: i64,
+    sparse: Vec<Sparse> = [], q: Vec<Queries8> = []
+): Keys8 {
+    const width = heads * head;
+    let tiles: Vec<Tiles> = []; for (const s of sparse) { const t = s.tiles; if (t !== undefined) { tiles.push(t); } }
+    const tiled = tiles.length > 0; const kn = tiled ? tiles[0].rows : n;
+    const blocks = (kn + QUERIES - 1) / QUERIES; const slices = (n + SLICE - 1) / SLICE;
+    // Sparse: a tail of summary blocks (Route8), a summary a block of keys, follows the keys' own blocks.
+    const routed = sparse.length > 0 && !tiled; const tails = routed ? (blocks + KEYS - 1) / KEYS : 0;
+    const pad = (blocks + tails) * KEYS;
+    const part = gpu.bytes(2 * slices * width * 4);
+    let out: Keys8 = {
+        n: kn, pad: pad, ki: gpu.bytes((routed ? pad : kn) * width), ks: gpu.bytes((blocks + tails) * heads * 4),
+        vt: gpu.bytes(width * pad), stats: gpu.bytes(2 * width * 4)
+    };
+    const p = prepOf8(prep, false); const on = p.weights.length > 0; const half = p.half; const eps = p.eps;
+    const tag = `${stride} ${at}${on ? ` prep ${half} ${eps}${p.own ? " own" : ""}${p.late ? " late" : ""}${p.shared ? " shared" : ""}` : ""}`;
+    let statsArgs = [part.address(), rows];
+    if (on) { for (const w of p.weights) { statsArgs.push(w); } }
+    statsArgs.push(u64(n)); statsArgs.push(u64(row0));
+    gpu.launch(
+        gpu.compile(
+            `attention rows stats ${heads} ${head} ${tag}`,
+            (): Kernel => statsKernel(heads, head, on, half, eps, p.own, p.late, p.shared, stride, at)
+        ),
+        slices * heads,
+        256,
+        statsArgs
+    );
+    gpu.launch(
+        gpu.compile(`attention rows reduce ${width}`, (): Kernel => reduceKernel(width)),
+        width / 128,
+        128,
+        [out.stats.address(), part.address(), u64(n), u64(slices)]
+    );
+    // The buffers of queries go unread: `rows` stands in for them.
+    let args = [rows, out.ki.address(), rows, out.ks.address(), out.vt.address(), rows, out.stats.address()];
+    for (const w of p.weights) { args.push(w); }
+    // Sparse: the anchor (the mean query of the candidates' rows), then each block's summary (its k and its v weighted
+    // by the anchor's attention: a row of k then v) and log mass beside its keys. Tiles: each tile's mean k and v.
+    const summed = routed || tiled;
+    const anchor = gpu.bytes(routed ? width * 4 : 4); const sum = gpu.bytes(summed ? blocks * 2 * width * 2 : 4);
+    const lm = gpu.bytes(routed ? blocks * heads * 4 : 4);
+    for (const s of sparse) {
+        assert(q.length === 1 && s.from < n);
+        if (tiled) { continue; }
+        gpu.launch(
+            gpu.compile(`attention rows anchor ${heads} ${head}`, (): Kernel => anchorKernel(heads, head)),
+            heads,
+            256,
+            [anchor.address(), q[0].qi.address(), q[0].qs.address(), u64(s.from), u64(n)]
+        );
+        args.push(anchor.address()); args.push(sum.address()); args.push(lm.address());
+    }
+    for (const t of tiles) { args.push(sum.address()); args.push(t.src.address()); args.push(t.len.address()); }
+    args.push(u64(kn)); args.push(u64(pad)); args.push(u64(row0));
+    gpu.launch(
+        gpu.compile(
+            `attention rows quant kv ${heads} ${head} ${tag}${routed ? " summed" : ""}${tiled ? " tiled" : ""}`,
+            (): Kernel => quantKernel(
+                heads, head, on, half, eps, p.own, p.late, p.shared, false, stride, at, routed, false, tiled
+            )
+        ),
+        blocks * heads,
+        256,
+        args
+    );
+    // The tail: the summaries as blocks of keys and values after the keys' own (a summary is k less its means and v
+    // over its scales already, so the pass takes no statistics).
+    if (routed) {
+        gpu.launch(
+            gpu.compile(
+                `attention rows quant kv ${heads} ${head} ${2 * width} 0 tail`,
+                (): Kernel => quantKernel(
+                    heads, head, false, 0, 0.0, false, false, false, false, 2 * width, 0, false, true
+                )
+            ),
+            tails * heads,
+            256,
+            [
+                rows, out.ki.address(), rows, out.ks.address(), out.vt.address(), sum.address(), out.stats.address(),
+                u64(blocks), u64(pad), 0u, u64(blocks)
+            ]
+        );
+    }
+    const room = (blocks + 1023) / 1024 * 1024;
+    for (const s of sparse) {
+        if (tiled) { continue; }
+        const c0 = (s.from + KEYS - 1) / KEYS; const c1 = n / KEYS; assert(c1 > c0);
+        const quota = Math.minI64(c1 - c0, Math.maxI64(1, i64(Math.round(s.ratio * f64(c1 - c0)))));
+        const groups = (n + QUERIES8 - 1) / QUERIES8;
+        const cap = 1 + c0 + (blocks - c1) + QUERIES8 / KEYS + 2 + quota;
+        const route: Route8 = {
+            cap: cap, partial: n % KEYS === 0 ? 0 : 1, list: gpu.bytes(groups * heads * cap * 8),
+            mask: gpu.bytes(groups * heads * tails * 8), lm: lm, tails: tails
+        };
+        gpu.launch(
+            gpu.compile(`attention rows route ${heads} ${head} ${room}`, (): Kernel => routeKernel(heads, head, room)),
+            groups * heads,
+            128,
+            [
+                route.list.address(), route.mask.address(), q[0].qi.address(), q[0].qs.address(), sum.address(),
+                lm.address(), u64(n),
+                u64(blocks), u64(c0), u64(c1), u64(quota), u64(cap), u64(tails)
+            ]
+        );
+        out.route = route;
+    }
+    // Tiles: each pair of tiles' route (a tile's own tiles in `mask`, `tails` words each), and each tile's coarse
+    // branch. VSA keeps round(ratio x a region's tiles) of them, 1 to all but one.
+    for (const t of tiles) {
+        const groups = (blocks + 1) / 2; const words = (blocks + 63) / 64;
+        const route: Route8 = {
+            cap: blocks + 1, partial: 0, list: gpu.bytes(groups * heads * (blocks + 1) * 8),
+            mask: gpu.bytes(2 * groups * heads * words * 8), lm: lm, tails: words
+        };
+        let routeArgs = [
+            route.list.address(), route.mask.address(), q[0].qi.address(), q[0].qs.address(), sum.address(),
+            t.len.address(), u64(blocks), u64(t.prefix), u64(blocks + 1), u64(words)
+        ];
+        const count = t.regions.length;
+        for (const i of range(0, count)) {
+            const lo = t.regions[i]; const hi = i + 1 < count ? t.regions[i + 1] : blocks; assert(hi > lo);
+            const quota = Math.maxI64(1, Math.minI64(hi - lo - 1, i64(Math.round(sparse[0].ratio * f64(hi - lo)))));
+            routeArgs.push(u64(lo)); routeArgs.push(u64(hi)); routeArgs.push(u64(quota));
+        }
+        gpu.launch(
+            gpu.compile(
+                `attention rows tiles ${heads} ${head} ${room} ${count}`,
+                (): Kernel => tileRouteKernel(heads, head, room, count)
+            ),
+            groups * heads,
+            128,
+            routeArgs
+        );
+        const coarse = gpu.bytes(blocks * width * 4);
+        gpu.launch(
+            gpu.compile(`attention rows coarse ${heads} ${head} ${room}`, (): Kernel => coarseKernel(heads, head, room)),
+            blocks * heads,
+            128,
+            [
+                coarse.address(), q[0].qi.address(), q[0].qs.address(), sum.address(),
+                out.stats.address() + u64(4 * width), t.len.address(), u64(blocks)
+            ]
+        );
+        out.route = route; out.tiles = t; out.coarse = coarse;
+    }
+    return out;
+}
+/** Attention of the m queries from row r0 of q over every key of `keys` into o ([m, heads head] BF16); over each
+ * group's routed blocks alone where the keys have routes (Route8; r0 is then a multiple of
+ * 128, as the routes' groups are). */
+export function attend8(
+    gpu: Gpu, q: Queries8, keys: Keys8, r0: i64, m: i64, heads: i64, head: i64, o: Tensor, boost: Vec<Boost> = []
+): void {
+    const width = heads * head;
+    assert(boost.length <= 1);
+    const boosted = boost.length > 0; const route = keys.route; const routed = route !== undefined;
+    const tiles = keys.tiles; const coarse = keys.coarse; const tiled = tiles !== undefined && coarse !== undefined;
+    const kernel = gpu.compile(
+        `attention rows fp8 ${heads} ${head}${boosted ? " boost" : ""}${routed ? " routed" : ""}${tiled ? " tiled" : ""}`,
+        (): Kernel => attentionFp8Kernel(heads, head, boosted, routed, tiled)
+    );
+    const groups = (m + QUERIES8 - 1) / QUERIES8;
+    // Q K' and P V: 4 operations a query, key and channel; each group of queries reads its keys and values once
+    // (every one, or at most the blocks of its route).
+    let read = keys.n;
+    if (route !== undefined) { read = Math.minI64(read, (route.cap - 1 + route.tails) * KEYS); }
+    gpu.work(4 * m * read * width, 3 * m * width + groups * 2 * read * width);
+    let args = [
+        o.address(),
+        q.qi.address() + u64(r0 * width),
+        keys.ki.address(),
+        q.qs.address() + u64(4 * r0 * heads),
+        keys.ks.address(),
+        keys.vt.address(),
+        keys.stats.address() + u64(4 * width)
+    ];
+    if (route !== undefined) {
+        args.push(route.list.address()); args.push(route.mask.address());
+        if (tiles !== undefined && coarse !== undefined) {
+            assert(r0 === 0 && m === keys.n);
+            args.push(tiles.len.address()); args.push(tiles.src.address()); args.push(coarse.address());
+        } else { args.push(route.lm.address()); }
+    }
+    args.push(u64(keys.n)); args.push(u64(m)); args.push(u64(groups)); args.push(u64(keys.pad));
+    args.push(u64(f32Bits(Math.LOG2E / sqrt(f64(head)))));
+    for (const b of boost) {
+        args.push(u64(b.queries));
+        args.push(u64(b.from));
+        args.push(u64(b.to));
+        args.push(u64(f32Bits(Math.log2(b.factor))));
+    }
+    if (route !== undefined) {
+        assert(r0 % QUERIES8 === 0 && !boosted);
+        args.push(u64(route.cap)); args.push(u64(r0 / QUERIES8)); if (!tiled) { args.push(u64(route.partial)); }
+        args.push(u64(route.tails));
+    }
+    gpu.launch(kernel, groups * heads, 128, args);
+}
+/** attention with Q Kᵀ on the INT8 matrix cores and P V on the E4M3 ones (SageAttention's split) of the n rows of qkv
+ * (q, k and v a row), the first nq of them queries: q INT8 with a scale a row and head, k less its channel mean INT8
+ * with a scale a block of 64 keys and head, v E4M3 over the largest magnitude of its channel. */
+export function attention8(
+    gpu: Gpu,
+    qkv: Tensor,
+    n: i64,
+    heads: i64,
+    head: i64,
+    o: Tensor,
+    prep: Vec<HeadPrep>,
+    row0: i64,
+    nq: i64,
+    boost: Vec<Boost> = []
+): void {
+    const width = heads * head;
+    const q = queries8(gpu, nq, heads, head);
+    quantizeQueries(gpu, qkv.address(), nq, 3 * width, 0, heads, head, prep, row0, q, 0);
+    const keys = keys8(gpu, qkv.address(), n, 3 * width, width, heads, head, prep, row0);
+    attend8(gpu, q, keys, 0, nq, heads, head, o, boost);
+}
+/** A head's values v of a warp (lane l holds values l + 32 j) prepared as HeadPrep says for sequence row `row`: over
+ * their RMS times the weights w ([head] F32), then values e < 2 half turned with e ± half (its value from its lane
+ * by shuffles) by cos and sin rows of half. With `base` (HeadPrep's own form, prepAt): the weights are the head's own
+ * from `base`, after the turn, and `row` is the head's row of cos and sin. Every lane of the warp must run it. */
+export function headPrep(
+    k: mut Kernel, v: Vec<i64>, w: i64, cos: i64, sin: i64, row: i64, half: i64, head: i64, eps: f64, base: i64 = -1,
+    late: bool = false
+): Vec<i64> {
+    const lane = k.and(k.tid(), k.long(31)); const own = base >= 0; const after = late && half > 0;
+    let sum = k.float(0); for (const x of v) { sum = k.fma(x, x, sum); }
+    const inv = k.rmsScale(k.warpSum(sum), head, eps);
+    let weights: Vec<i64> = [];
+    for (const j of range(0, v.length)) {
+        const e = k.add(lane, k.long(32 * j));
+        weights.push(k.load(w, own ? k.add(base, e) : e));
+    }
+    let normed: Vec<i64> = [];
+    for (const j of range(0, v.length)) {
+        const scaled = k.mul(v[j], inv);
+        normed.push(after ? scaled : k.mul(scaled, weights[j]));
+    }
+    if (half === 0) { return normed; }
+    let out: Vec<i64> = [];
+    for (const j of range(0, v.length)) {
+        if (32 * j >= 2 * half) { out.push(after ? k.mul(normed[j], weights[j]) : normed[j]); continue; }
+        const e = k.add(lane, k.long(32 * j));
+        const first = k.lt(e, k.long(half)); const rotated = k.lt(e, k.long(2 * half));
+        const partner = k.select(rotated, k.select(first, k.add(e, k.long(half)), k.sub(e, k.long(half))), e);
+        const from = k.and(partner, k.long(31)); const slot = k.ushr(partner, k.long(5));
+        let p = k.shuffle(normed[0], from);
+        for (const s of range(1, v.length)) { p = k.select(k.eq(slot, k.long(s)), k.shuffle(normed[s], from), p); }
+        const i = k.add(
+            k.mul(row, k.long(half)), k.select(rotated, k.select(first, e, k.sub(e, k.long(half))), k.long(0))
+        );
+        const c = k.load(cos, i); const ps = k.mul(p, k.load(sin, i));
+        const y = k.select(first, k.sub(k.mul(normed[j], c), ps), k.add(k.mul(normed[j], c), ps));
+        const turned = k.select(rotated, y, normed[j]);
+        out.push(after ? k.mul(turned, weights[j]) : turned);
+    }
+    return out;
+}
+/** Workgroup (slice, head), 8 warps of a row each in turn: over the slice's rows (`stride` values a row, k from column
+ * `at`, v from at + width), the sum of k's channels (prepared with kw, cos and sin when `prep`) and the largest
+ * magnitude of v's, to part[slice 2 width + ch] and part[(slice 2 + 1) width + ch]. */
+function statsKernel(
+    heads: i64, head: i64, prep: bool, half: i64, eps: f64, own: bool, late: bool, shared: bool, stride: i64, at0: i64
+): Kernel {
+    let k = K.kernel("attstats", 256);
+    const part = k.buffer("part", K.E_F32); const qkv = k.buffer("rows", K.E_BF16);
+    let kw: i64 = -1; let cos: i64 = -1; let sin: i64 = -1;
+    if (prep) { kw = k.buffer("kw", K.E_F32); cos = k.buffer("cos", K.E_F32); sin = k.buffer("sin", K.E_F32); }
+    const n = k.scalar("n"); const row0 = k.scalar("row0");
+    const red = k.workgroup(K.E_F32, 2 * 8 * head);
+    const width = heads * head; const per = head / 32;
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const slice = k.udiv(k.gid(), k.long(heads)); const h = k.urem(k.gid(), k.long(heads));
+    const first = k.add(k.mul(slice, k.long(SLICE)), warp);
+    let sums: Vec<i64> = []; let tops: Vec<i64> = [];
+    for (const _ of range(0, per)) { sums.push(k.variable(k.float(0))); tops.push(k.variable(k.float(0))); }
+    const i = k.repeat(k.long(0), k.long(SLICE / 8), k.long(1));
+    const r = k.add(first, k.mul(i, k.long(8))); const ok = k.lt(r, n); const row = k.select(ok, r, k.long(0));
+    const at = k.add(k.mul(row, k.long(stride)), k.add(k.long(at0), k.add(k.mul(h, k.long(head)), lane)));
+    let kv: Vec<i64> = [];
+    for (const j of range(0, per)) { kv.push(k.load(qkv, k.add(at, k.long(32 * j)))); }
+    if (prep) {
+        const turn = prepAt(k, own, k.add(row0, row), h, heads, head, shared);
+        kv = headPrep(k, kv, kw, cos, sin, turn[0], half, head, eps, turn[1], late);
+    }
+    for (const j of range(0, per)) {
+        const v = k.abs(k.load(qkv, k.add(at, k.long(width + 32 * j))));
+        k.set(sums[j], k.add(k.get(sums[j]), k.select(ok, kv[j], k.float(0))));
+        k.set(tops[j], k.max(k.get(tops[j]), k.select(ok, v, k.float(0))));
+    }
+    k.next();
+    for (const j of range(0, per)) {
+        const e = k.add(lane, k.long(32 * j));
+        k.sstore(red, k.add(k.mul(warp, k.long(head)), e), k.get(sums[j]));
+        k.sstore(red, k.add(k.mul(k.add(warp, k.long(8)), k.long(head)), e), k.get(tops[j]));
+    }
+    k.barrier();
+    k.when(k.lt(t, k.long(head)));
+    let sum = k.sload(red, t); let top = k.sload(red, k.add(t, k.long(8 * head)));
+    for (const w of range(1, 8)) {
+        sum = k.add(sum, k.sload(red, k.add(t, k.long(w * head))));
+        top = k.max(top, k.sload(red, k.add(t, k.long((8 + w) * head))));
+    }
+    const out = k.add(k.mul(slice, k.long(2 * width)), k.add(k.mul(h, k.long(head)), t));
+    k.store(part, out, sum); k.store(part, k.add(out, k.long(width)), top);
+    k.end();
+    return k;
+}
+/** The range of v as E4M3 in attention: P (at most 448) times v, summed over a block of 64 keys in F16,
+ * stays within 57344, below F16's largest value. */
+const V_RANGE = 2;
+/** The bytes of a row of v (a channel's 64 keys) in quantKernel's workgroup memory: 16-byte aligned, and 80 / 4 = 20
+ * banks apart, so a warp's 32 channels hit 4 rows a bank. */
+const V_ROW: i64 = 80;
+/** Thread ch over the slices of part: k's channel mean to stats[ch], v's scale (largest magnitude / V_RANGE) to
+ * stats[width + ch]. */
+function reduceKernel(width: i64): Kernel {
+    let k = K.kernel("attreduce", 128);
+    const stats = k.buffer("stats", K.E_F32);
+    const part = k.buffer("part", K.E_F32);
+    const n = k.scalar("n");
+    const slices = k.scalar("slices");
+    const ch = k.add(k.mul(k.gid(), k.long(128)), k.tid());
+    const sum = k.variable(k.float(0)); const top = k.variable(k.float(0));
+    const s = k.repeat(k.long(0), slices, k.long(1));
+    const at = k.add(k.mul(s, k.long(2 * width)), ch);
+    k.set(sum, k.add(k.get(sum), k.load(part, at)));
+    k.set(top, k.max(k.get(top), k.load(part, k.add(at, k.long(width)))));
+    k.next();
+    k.store(stats, ch, k.div(k.get(sum), k.to(K.F32, n)));
+    k.store(stats, k.add(ch, k.long(width)), k.max(k.div(k.get(top), k.float(V_RANGE)), k.float(1.0e-30)));
+    return k;
+}
+/** The position in a block of 64 of vt of the block's key l. The A tile of E4M3 weights holds a row's 4 values
+ * 4t..4t+3 of each 16 from accumulator columns 2t, 2t + 1, 8 + 2t, 9 + 2t, so position x of 16 (t = x / 4, i = x % 4)
+ * holds key 2t + i (i < 2) or 8 + 2t + i - 2; key y < 8 is at 4 (y / 2) + y % 2, key y = 8 + z at 4 (z / 2) + z % 2 + 2. */
+function positionOf(k: mut Kernel, l: i64): i64 {
+    const y = k.and(l, k.long(15)); const low = k.lt(y, k.long(8)); const z = k.select(low, y, k.sub(y, k.long(8)));
+    return k.add(
+        k.sub(l, y),
+        k.add(k.add(k.mul(k.ushr(z, k.long(1)), k.long(4)), k.and(z, k.long(1))), k.select(low, k.long(0), k.long(2)))
+    );
+}
+/** Workgroup (block of 64 rows, head), 8 warps of a row each in turn, reading rows of `stride` values (BF16) from
+ * column `at`; with `queries` their q (prepared with qw, cos and sin when `prep`), else their k and v (k prepared with
+ * kw, cos and sin, v at column at + width):
+ * - q as INT8 rows, each times 127 over its largest magnitude, rounded; the scales (largest / 127) to
+ *   qs[row heads + head];
+ * - k less the channel means (stats) as INT8 with one scale for the block and head (SageAttention's blocks), to
+ *   ks[block heads + head];
+ * - v as E4M3 over vs (stats from width), transposed: vt[(h head + c) pad + position] (positionOf) a block, zero past n.
+ * k (F16) and v (E4M3) wait in workgroup memory for the block's scale and the turn: 24 KB at heads of 128, so 4
+ * workgroups an SM hide the reads' latency (F32 rows took 65 KB, 1 an SM, at a third of the bandwidth). v's rows of
+ * V_ROW bytes keep their 16-byte words aligned for the copy out. */
+function quantKernel(
+    heads: i64, head: i64, prep: bool, half: i64, eps: f64, own: bool, late: bool, shared: bool, queries: bool, stride: i64, at0: i64,
+    summed: bool = false, tail: bool = false, tiled: bool = false
+): Kernel {
+    assert(head === 64 || head === 128);
+    let k = K.kernel("attquant", 256);
+    const qi = k.buffer("qi", K.E_I8X2);
+    const ki = k.buffer("ki", K.E_I8X2);
+    const qs = k.buffer("qs", K.E_F32);
+    const ks = k.buffer("ks", K.E_F32);
+    const vt = k.buffer("vt", K.E_I32); const rows = k.buffer("rows", K.E_BF16); const stats = k.buffer("stats", K.E_F32);
+    let w: i64 = -1; let cos: i64 = -1; let sin: i64 = -1;
+    if (prep) { w = k.buffer("w", K.E_F32); cos = k.buffer("cos", K.E_F32); sin = k.buffer("sin", K.E_F32); }
+    let anchor: i64 = -1; let sum: i64 = -1; let lm: i64 = -1;
+    if (summed) { anchor = k.buffer("anchor", K.E_F32); sum = k.buffer("sum", K.E_BF16); lm = k.buffer("lm", K.E_F32); }
+    // Tiles: the queries' rows go to their tile rows (inv); a tile's keys are its rows of the sequence (src, len).
+    const inv = tiled && queries ? k.buffer("inv", K.E_I64) : -1;
+    if (tiled && !queries) { sum = k.buffer("sum", K.E_BF16); }
+    const src = tiled && !queries ? k.buffer("src", K.E_I64) : -1; const len = tiled && !queries ? k.buffer("len", K.E_I64) : -1;
+    const n = k.scalar("n"); const pad = k.scalar("pad"); const row0 = k.scalar("row0");
+    // A tail's blocks go b0 blocks on: after the keys' own.
+    const b0 = tail ? k.scalar("b0") : k.long(0);
+    const width = heads * head; const per = head / 32;
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const kb = k.udiv(k.gid(), k.long(heads)); const h = k.urem(k.gid(), k.long(heads));
+    const first = k.mul(kb, k.long(KEYS)); const ch0 = k.mul(h, k.long(head));
+    if (queries) {
+        const i = k.repeat(k.long(0), k.long(KEYS / 8), k.long(1));
+        const r = k.add(first, k.add(k.mul(i, k.long(8)), warp)); const ok = k.lt(r, n); const row = k.select(ok, r, k.long(0));
+        const to = tiled ? k.load(inv, k.add(row0, row)) : row;
+        const at = k.add(k.mul(row, k.long(stride)), k.add(k.long(at0), k.add(ch0, lane)));
+        let q: Vec<i64> = [];
+        for (const j of range(0, per)) { q.push(k.load(rows, k.add(at, k.long(32 * j)))); }
+        if (prep) {
+            const turn = prepAt(k, own, k.add(row0, row), h, heads, head, shared);
+            q = headPrep(k, q, w, cos, sin, turn[0], half, head, eps, turn[1], late);
+        }
+        // Its row's scale, and pairs of adjacent values (lanes l and l + 1) stored by the even lane.
+        let top = k.abs(q[0]); for (const j of range(1, per)) { top = k.max(top, k.abs(q[j])); }
+        const qscale = k.max(k.div(k.warpMax(top), k.float(127)), k.float(1.0e-30));
+        const qinv = k.div(k.float(1), qscale);
+        const even = k.and(ok, k.eq(k.and(lane, k.long(1)), k.long(0)));
+        for (const j of range(0, per)) {
+            const code = k.and(k.to(K.I32, k.rint(k.mul(q[j], qinv))), k.int(255));
+            const other = k.shuffleXor(code, 1);
+            k.when(even);
+            k.store(
+                qi,
+                k.ushr(k.add(k.mul(to, k.long(width)), k.add(ch0, k.add(lane, k.long(32 * j)))), k.long(1)),
+                k.or(code, k.shl(other, k.int(8)))
+            );
+            k.end();
+        }
+        k.when(k.and(ok, k.eq(lane, k.long(0)))); k.store(qs, k.add(k.mul(to, k.long(heads)), h), qscale); k.end();
+        k.next();
+        return k;
+    }
+    const ksm = k.workgroup(K.E_F16, KEYS * head);
+    const vsm = k.workgroup(K.E_E4M3, head * V_ROW);
+    const red = k.workgroup(K.E_F32, 8);
+    let means: Vec<i64> = []; let scales: Vec<i64> = [];
+    for (const j of range(0, per)) {
+        const ch = k.add(ch0, k.add(lane, k.long(32 * j)));
+        if (tail) { means.push(k.float(0)); scales.push(k.float(1)); continue; }
+        means.push(k.load(stats, ch)); scales.push(k.div(k.float(1), k.load(stats, k.add(ch, k.long(width)))));
+    }
+    const topv = k.variable(k.float(0));
+    const i = k.repeat(k.long(0), k.long(KEYS / 8), k.long(1));
+    const l = k.add(k.mul(i, k.long(8)), warp);
+    const r = k.add(first, l); const from = tiled ? k.load(src, r) : r;
+    const ok = tiled ? k.ge(from, k.long(0)) : k.lt(r, n); const row = k.select(ok, from, k.long(0));
+    const at = k.add(k.mul(row, k.long(stride)), k.add(k.long(at0), k.add(ch0, lane)));
+    let kv: Vec<i64> = [];
+    for (const j of range(0, per)) { kv.push(k.load(rows, k.add(at, k.long(32 * j)))); }
+    if (prep) {
+        const turn = prepAt(k, own, k.add(row0, row), h, heads, head, shared);
+        kv = headPrep(k, kv, w, cos, sin, turn[0], half, head, eps, turn[1], late);
+    }
+    // k less its means, and v over its scales at its key's position.
+    const position = positionOf(k, l);
+    let ktop = k.float(0);
+    for (const j of range(0, per)) {
+        const e = k.add(lane, k.long(32 * j));
+        const kc = k.select(ok, k.sub(kv[j], means[j]), k.float(0));
+        ktop = k.max(ktop, k.abs(kc));
+        k.sstore(ksm, k.add(k.mul(l, k.long(head)), e), kc);
+        const v = k.load(rows, k.add(at, k.long(width + 32 * j)));
+        k.sstore(vsm, k.add(k.mul(e, k.long(V_ROW)), position), k.select(ok, k.mul(v, scales[j]), k.float(0)));
+    }
+    k.set(topv, k.max(k.get(topv), ktop));
+    k.next();
+    const wtop = k.warpMax(k.get(topv));
+    k.when(k.eq(lane, k.long(0))); k.sstore(red, warp, wtop); k.end();
+    k.barrier();
+    let kmax = k.sload(red, k.long(0)); for (const v of range(1, 8)) { kmax = k.max(kmax, k.sload(red, k.long(v))); }
+    const kscale = k.max(k.div(kmax, k.float(127)), k.float(1.0e-30)); const kinv = k.div(k.float(1), kscale);
+    const dfirst = k.add(first, k.mul(b0, k.long(KEYS)));
+    k.when(k.eq(t, k.long(0))); k.store(ks, k.add(k.gid(), k.mul(b0, k.long(heads))), kscale); k.end();
+    // k's pairs: thread t takes pairs t + 256 m of the block (head / 2 a row).
+    for (const m of range(0, KEYS * head / 512)) {
+        const p = k.add(t, k.long(256 * m));
+        const kl = k.udiv(p, k.long(head / 2));
+        const c2 = k.urem(p, k.long(head / 2));
+        const a = k.sload(ksm, k.add(k.mul(kl, k.long(head)), k.mul(c2, k.long(2))));
+        const b = k.sload(ksm, k.add(k.mul(kl, k.long(head)), k.add(k.mul(c2, k.long(2)), k.long(1))));
+        const ca = k.and(k.to(K.I32, k.rint(k.mul(a, kinv))), k.int(255));
+        const cb = k.and(k.to(K.I32, k.rint(k.mul(b, kinv))), k.int(255));
+        const kr = k.add(dfirst, kl);
+        k.when(k.lt(k.add(first, kl), n));
+        k.store(
+            ki, k.add(k.mul(kr, k.long(width / 2)), k.add(k.ushr(ch0, k.long(1)), c2)), k.or(ca, k.shl(cb, k.int(8)))
+        );
+        k.end();
+    }
+    // v's channels: thread t takes 16 keys (a word of 16 bytes) t + 256 m, 4 threads a channel.
+    for (const m of range(0, head * KEYS / 16 / 256)) {
+        const p = k.add(t, k.long(256 * m)); const c = k.ushr(p, k.long(2)); const piece = k.and(p, k.long(3));
+        const word4 = k.sload4(vsm, k.add(k.mul(c, k.long(V_ROW)), k.mul(piece, k.long(16))));
+        const word = k.add(k.ushr(k.add(k.mul(k.add(ch0, c), pad), dfirst), k.long(2)), k.mul(piece, k.long(4)));
+        for (const j of range(0, 4)) { k.store(vt, k.add(word, k.long(j)), k.lane(word4, j)); }
+    }
+    if (summed) { summarize(k, ksm, vsm, anchor, sum, lm, n, first, ch0, heads, head); }
+    if (tiled) { summarize(k, ksm, vsm, anchor, sum, lm, n, first, ch0, heads, head, k.load(len, kb)); }
+    return k;
+}
+/** The summary of quantKernel's block of keys (ksm: KEYS rows of k less its means; vsm: its v over their scales) from
+ * row `first`, of the head
+ * at channel ch0, as Spark-Reweight makes it: with the weights p = softmax(anchor . k / sqrt(head)) over the block's
+ * keys (those before n), sum p k to sum[block 2 width + channel] and sum p v to sum[block 2 width + width + channel],
+ * and to lm[block heads + head] the base-2 log of the
+ * block's mass less the summary key's own score, both from the anchor: a query q then takes the block's mass as
+ * 2^(q . k' + lm) and its value as v', exact at the anchor. With `live` (a tile's live keys, its first): the plain
+ * means of those keys and their values, and no mass (VSA's summary; no anchor). The workgroup's 256 threads. */
+function summarize(
+    k: mut Kernel, ksm: i64, vsm: i64, anchor: i64, sum: i64, lm: i64, n: i64, first: i64, ch0: i64, heads: i64,
+    head: i64, live: i64 = -1
+): void {
+    const width = heads * head; const span = head / 4; const scale = k.float(Math.LOG2E / sqrt(f64(head)));
+    const flat = live >= 0;
+    // 256 partial scores (a key and a quarter of its channels a thread), KEYS scores then weights, 8 warps' sums.
+    const m = k.workgroup(K.E_F32, 256 + KEYS + 8);
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const top = k.variable(k.float(LEAST));
+    if (flat) {
+        k.when(k.lt(t, k.long(KEYS)));
+        k.sstore(m, k.add(t, k.long(256)), k.select(k.lt(t, live), k.float(1), k.float(0)));
+        k.end();
+        k.barrier();
+    } else {
+        const key = k.and(t, k.long(KEYS - 1)); const quarter = k.ushr(t, k.long(6));
+        const dot = k.variable(k.float(0));
+        const e = k.repeat(k.long(0), k.long(span), k.long(1));
+        const ch = k.add(k.mul(quarter, k.long(span)), e);
+        k.set(
+            dot,
+            k.fma(k.load(anchor, k.add(ch0, ch)), k.sload(ksm, k.add(k.mul(key, k.long(head)), ch)), k.get(dot))
+        );
+        k.next();
+        k.sstore(m, t, k.get(dot));
+        k.barrier();
+        k.when(k.lt(t, k.long(KEYS)));
+        let score = k.sload(m, t);
+        for (const p of range(1, 4)) { score = k.add(score, k.sload(m, k.add(t, k.long(KEYS * p)))); }
+        k.sstore(m, k.add(t, k.long(256)), k.select(k.lt(k.add(first, t), n), k.mul(score, scale), k.float(LEAST)));
+        k.end();
+        k.barrier();
+        const i = k.repeat(k.long(0), k.long(KEYS), k.long(1));
+        k.set(top, k.max(k.get(top), k.sload(m, k.add(i, k.long(256)))));
+        k.next();
+        k.barrier();
+        k.when(k.lt(t, k.long(KEYS)));
+        k.sstore(m, k.add(t, k.long(256)), k.exp2(k.sub(k.sload(m, k.add(t, k.long(256))), k.get(top))));
+        k.end();
+        k.barrier();
+    }
+    // Thread c of the first `head`: k's channel c; of the next `head`: v's channel c (over its scale, as vsm holds it).
+    const c = k.urem(t, k.long(head)); const ofK = k.lt(t, k.long(head)); const ofV = k.lt(t, k.long(2 * head));
+    const den = k.variable(k.float(0)); const acc = k.variable(k.float(0));
+    const j = k.repeat(k.long(0), k.long(KEYS), k.long(1));
+    const p = k.sload(m, k.add(j, k.long(256)));
+    const x = k.select(
+        ofK, k.sload(ksm, k.add(k.mul(j, k.long(head)), c)), k.sload(vsm, k.add(k.mul(c, k.long(V_ROW)), positionOf(k, j)))
+    );
+    k.set(den, k.add(k.get(den), p)); k.set(acc, k.fma(p, x, k.get(acc)));
+    k.next();
+    const mean = k.div(k.get(acc), k.get(den));
+    const block = k.udiv(first, k.long(KEYS));
+    k.when(ofV);
+    k.store(
+        sum,
+        k.add(k.mul(block, k.long(2 * width)), k.add(k.select(ofK, k.long(0), k.long(width)), k.add(ch0, c))),
+        mean
+    );
+    k.end();
+    if (flat) { return; }
+    const own = k.warpSum(k.select(ofK, k.mul(k.load(anchor, k.add(ch0, c)), mean), k.float(0)));
+    k.when(k.eq(lane, k.long(0))); k.sstore(m, k.add(warp, k.long(256 + KEYS)), own); k.end();
+    k.barrier();
+    k.when(k.eq(t, k.long(0)));
+    let total = k.sload(m, k.long(256 + KEYS));
+    for (const w of range(1, 8)) { total = k.add(total, k.sload(m, k.long(256 + KEYS + w))); }
+    k.store(
+        lm,
+        k.gid(),
+        k.sub(k.add(k.get(top), k.mul(k.log(k.get(den)), k.float(Math.LOG2E))), k.mul(total, scale))
+    );
+    k.end();
+}
+/** 64 keys of vt (rows: the head's channels, 32 pairs each) to workgroup memory `s` from `slot`, rows of 40 pairs. */
+function copyT(k: mut Kernel, s: i64, slot: i64, vt: i64, h: i64, key0: i64, pad: i64, head: i64): void {
+    const t = k.tid();
+    for (const j of range(0, head * 4 / 128)) {
+        const c = k.add(t, k.long(128 * j));
+        const row = k.ushr(c, k.long(2)); const piece = k.mul(k.and(c, k.long(3)), k.long(8));
+        const index = k.add(k.ushr(k.add(k.mul(k.add(k.mul(h, k.long(head)), row), pad), key0), k.long(1)), piece);
+        k.copy(s, k.add(slot, k.add(k.mul(row, k.long(40)), piece)), vt, index, k.truth(true));
+    }
+}
+/** rowsAttentionKernel with S = Q Kᵀ from INT8 rows (quantKernel) on the s8 matrix cores, each score times
+ * its query's and key block's scales, and P V on the E4M3 matrix cores: P times 448 (in the exponent of its
+ * weights) as E4M3 A tiles of 32 keys, v from vt (quantKernel, within V_RANGE), F16 sums over a block of keys
+ * (mmaHalf: twice the F32 rate on GeForce) to F32, each output channel times its vs at the end. sm_89
+ * and later (hasFp8Mma). A workgroup takes QUERIES8 queries, a warp 32 (two m tiles): each B tile of keys or values
+ * serves both, which halves the tile loads and the key and value copies a query. Workgroup memory holds the
+ * queries, two stages of keys and one of values (46 KB at heads of 128, so 2 workgroups an SM); the next block's
+ * values copy while its keys' scores run. */
+function attentionFp8Kernel(
+    heads: i64, head: i64, boosted: bool = false, routed: bool = false, tiled: bool = false
+): Kernel {
+    assert(!(boosted && routed) && (routed || !tiled));
+    const half = head / 2; const stride8 = half + 8; const vstride: i64 = 40;
+    let k = K.kernel("attentionfp8", 128);
+    const o = k.buffer("o", K.E_BF16);
+    const qi = k.buffer("qi", K.E_I8X2); const ki = k.buffer("ki", K.E_I8X2);
+    const qs = k.buffer("qs", K.E_F32); const ks = k.buffer("ks", K.E_F32);
+    const vt = k.buffer("vt", K.E_E4M3X2); const vs = k.buffer("vs", K.E_F32);
+    let list: i64 = -1; let mask: i64 = -1; let lm: i64 = -1;
+    let len: i64 = -1; let src: i64 = -1; let oc: i64 = -1;
+    if (routed) { list = k.buffer("list", K.E_I64); mask = k.buffer("mask", K.E_I64); }
+    if (routed && !tiled) { lm = k.buffer("lm", K.E_F32); }
+    if (tiled) { len = k.buffer("len", K.E_I64); src = k.buffer("src", K.E_I64); oc = k.buffer("oc", K.E_F32); }
+    const n = k.scalar("n"); const nq = k.scalar("nq"); const blocks = k.scalar("blocks"); const pad = k.scalar("pad");
+    const scale = k.bits(K.F32, k.to(K.I32, k.scalar("scale")));
+    // Boost: queries from bq get log2(factor) added to the scores of keys bk0 to bk1 (in the scores' base 2).
+    let bq: i64 = 0; let bk0: i64 = 0; let bk1: i64 = 0; let lift: i64 = 0;
+    if (boosted) {
+        bq = k.scalar("bq");
+        bk0 = k.scalar("bk0");
+        bk1 = k.scalar("bk1");
+        lift = k.bits(K.F32, k.to(K.I32, k.scalar("lift")));
+    }
+    const width = heads * head;
+    assert(QUERIES === KEYS && QUERIES8 === 2 * QUERIES);
+    const sk = k.workgroup(K.E_I8X2, 2 * KEYS * stride8); const sv = k.workgroup(K.E_E4M3X2, head * vstride);
+    const sq = k.workgroup(K.E_I8X2, QUERIES8 * stride8);
+    const lanes = rowLanes("cuda");
+    const t = k.tid(); const warp = k.ushr(t, k.long(5));
+    const h = k.udiv(k.gid(), blocks); const q0 = k.mul(k.urem(k.gid(), blocks), k.long(QUERIES8));
+    const column = k.mul(h, k.long(head)); const column8 = k.mul(h, k.long(half));
+    const keyBlocks = k.udiv(k.add(n, k.long(KEYS - 1)), k.long(KEYS));
+    const stage8 = k.long(KEYS * stride8);
+    // Routed (Route8): the turns' blocks are the group's list's, the one n cuts short the last; else every block in turn.
+    // After them come the turns of the tail: every block of summaries (the blocks after the keys' own), a summary
+    // counting where its block is not in the list (Route8's mask).
+    let turns = keyBlocks; let whole = k.udiv(n, k.long(KEYS)); let listAt = k.long(0);
+    let total = keyBlocks; let limit = n; let maskAt = k.long(0); let tail0 = k.long(0);
+    // Tiles: the workgroup's two tiles are 2 pair and 2 pair + 1, a warp's rows of the one of its half; `words`: the
+    // words of a tile's mask.
+    let pair = k.long(0); let words = k.long(0);
+    if (routed) {
+        const cap = k.scalar("cap"); const g0 = k.scalar("g0"); const partial = tiled ? k.long(0) : k.scalar("partial");
+        const tails = k.scalar("tails");
+        pair = k.add(g0, k.urem(k.gid(), blocks)); words = tails;
+        const group = k.add(k.mul(pair, k.long(heads)), h);
+        listAt = k.add(k.mul(group, cap), k.long(1));
+        turns = k.load(list, k.mul(group, cap)); whole = k.sub(turns, partial);
+        if (tiled) { total = turns; } else {
+            total = k.add(turns, tails); tail0 = keyBlocks; maskAt = k.mul(group, tails);
+            limit = k.mul(k.add(keyBlocks, tails), k.long(KEYS));
+        }
+    }
+    // The block of keys of a turn: the list's, then the tail's.
+    const blockOf = (kk: mut Kernel, turn: i64): i64 => {
+        if (!routed) { return turn; }
+        const listed = kk.load(list, kk.add(listAt, kk.min(turn, kk.sub(turns, kk.long(1)))));
+        return kk.select(kk.lt(turn, turns), listed, kk.add(tail0, kk.sub(turn, turns)));
+    };
+    const block0 = blockOf(k, k.long(0));
+    // The warp's queries: rows 32 warp + 16 mt of the workgroup's 128, in sq for the whole loop (registers go to the
+    // sums). Copy groups in order: the queries and block 0's keys, block 0's values; then each turn j the keys of
+    // j + 1 and, after its products, the values of j + 1.
+    const first = k.add(q0, k.mul(warp, k.long(32))); const rowOf = [first, k.add(first, k.long(16))];
+    copyHeadRows(k, sq, k.long(0), qi, q0, column8, nq, width / 2, half, QUERIES);
+    copyHeadRows(k, sq, stage8, qi, k.add(q0, k.long(QUERIES)), column8, nq, width / 2, half, QUERIES);
+    copyHeadRows(k, sk, k.long(0), ki, k.mul(block0, k.long(KEYS)), column8, limit, width / 2, half, QUERIES);
+    k.commit();
+    copyT(k, sv, k.long(0), vt, h, k.mul(block0, k.long(KEYS)), pad, head);
+    k.commit();
+    const least = -1.0e30;
+    // Per m tile: the query scale of each row slot (its elements share a row), the running maximum and sum.
+    let rowScale: Vec<Vec<i64>> = []; let m: Vec<Vec<i64>> = []; let l: Vec<Vec<i64>> = [];
+    for (const mt of range(0, 2)) {
+        let scales: Vec<i64> = []; let ms: Vec<i64> = []; let ls: Vec<i64> = [];
+        for (const sl of range(0, lanes.slots)) {
+            let r: i64 = 0; while (lanes.slot[r] !== sl) { r += 1; }
+            const row = k.add(rowOf[mt], k.mmaRow(r));
+            scales.push(
+                k.mul(k.load(qs, k.add(k.mul(k.select(k.lt(row, nq), row, k.long(0)), k.long(heads)), h)), scale)
+            );
+            ms.push(k.variable(k.float(least))); ls.push(k.variable(k.float(0)));
+        }
+        rowScale.push(scales); m.push(ms); l.push(ls);
+    }
+    let out: Vec<Vec<i64>> = [];
+    for (const _ of range(0, 2)) {
+        let o8: Vec<i64> = [];
+        for (const __ of range(0, 8 * head / 16)) { o8.push(k.variable(k.float(0))); }
+        out.push(o8);
+    }
+    const jv = k.variable(k.long(0));
+    // Turns of blocks of keys: the whole ones in a loop, the one n cuts short (`masked`: the only one that
+    // compares its keys with n), then the tail's (`tailed`: a summary's score takes its block's log mass).
+    // Tiles: one loop of the list's tiles (`tile`), a key counting where the warp's tile attends its tile (the mask)
+    // and it is one of the tile's live keys.
+    for (const kind of tiled ? [3] : routed ? [0, 1, 2] : [0, 1]) {
+        const masked = kind === 1; const tailed = kind === 2; const biased = boosted || tailed; const tile = kind === 3;
+        if (masked) { k.when(k.lt(k.get(jv), turns)); } else { k.loop(); k.breakIf(k.ge(k.get(jv), tailed ? total : whole)); }
+        const turn = k.get(jv);
+        const odd = k.and(turn, k.long(1));
+        const after = k.add(turn, k.long(1));
+        const j = blockOf(k, turn);
+        const next = blockOf(k, k.min(after, k.sub(total, k.long(1))));
+        k.when(k.lt(after, total));
+        copyHeadRows(
+            k,
+            sk,
+            k.mul(k.xor(odd, k.long(1)), stage8),
+            ki,
+            k.mul(next, k.long(KEYS)),
+            column8,
+            limit,
+            width / 2,
+            half,
+            KEYS
+        );
+        k.end();
+        k.commit();
+        // All but these keys: block j's keys and values are in.
+        k.wait(1);
+        k.barrier();
+        const kscale = k.load(ks, k.add(k.mul(j, k.long(heads)), h));
+        let kept = k.truth(true); let live = k.long(KEYS);
+        if (tile) {
+            const mine = k.add(k.mul(k.add(k.mul(pair, k.long(2)), k.ushr(warp, k.long(1))), k.long(heads)), h);
+            const word = k.load(mask, k.add(k.mul(mine, words), k.ushr(j, k.long(6))));
+            kept = k.ne(k.and(k.ushr(word, k.and(j, k.long(63))), k.long(1)), k.long(0));
+            live = k.load(len, j);
+        }
+        // The I32 sums as F32; scores are these times their row's qk (positive), so a row's largest sum gives its
+        // maximum. Each B tile serves both m tiles.
+        let sums: Vec<i64> = [];
+        for (const _ of range(0, 2 * KEYS / 16)) { sums.push(k.mmaZero()); }
+        for (const p of range(0, half / 16)) {
+            let a: Vec<i64> = [];
+            for (const mt of range(0, 2)) {
+                a.push(
+                    k.mmaLoadA(
+                        sq,
+                        k.add(k.mul(k.add(k.mul(warp, k.long(32)), k.long(16 * mt)), k.long(stride8)), k.long(16 * p)),
+                        k.long(stride8)
+                    )
+                );
+            }
+            for (const f of range(0, KEYS / 16)) {
+                const b = k.mmaLoadB(sk, k.add(k.mul(odd, stage8), k.long(16 * f * stride8 + 16 * p)), k.long(stride8));
+                for (const mt of range(0, 2)) { sums[mt * KEYS / 16 + f] = k.mma(a[mt], b, sums[mt * KEYS / 16 + f]); }
+            }
+        }
+        let raw: Vec<Vec<i64>> = [[], []];
+        for (const f of range(0, KEYS / 16)) {
+            const acc = [sums[f], sums[KEYS / 16 + f]];
+            for (const mt of range(0, 2)) {
+                for (const r of range(0, 8)) {
+                    const v = k.mmaGet(acc[mt], r, true);
+                    if (tile) {
+                        const counts = k.and(kept, k.lt(k.add(k.long(16 * f), k.mmaCol(r)), live));
+                        raw[mt].push(k.select(counts, v, k.float(least)));
+                        continue;
+                    }
+                    if (!masked) { raw[mt].push(v); continue; }
+                    raw[
+                        mt
+                    ].push(
+                        k.select(
+                            k.lt(k.add(k.add(k.mul(j, k.long(KEYS)), k.long(16 * f)), k.mmaCol(r)), n),
+                            v,
+                            k.float(least)
+                        )
+                    );
+                }
+            }
+        }
+        // Weights times 448 (E4M3's range): 2^(sum qk - m + log2 448), one fma before ex2. l sums them so.
+        let alpha: Vec<Vec<i64>> = []; let pa: Vec<Vec<i64>> = [];
+        for (const mt of range(0, 2)) {
+            let al: Vec<i64> = []; let qk: Vec<i64> = []; let bias: Vec<i64> = [];
+            // Boosted, each score is made first (sum qk plus the lift where its query and key take it), and the
+            // maximum is of those.
+            let scored: Vec<i64> = [];
+            if (boosted) {
+                let lifts: Vec<i64> = [];
+                for (const sl of range(0, lanes.slots)) {
+                    let r: i64 = 0; while (lanes.slot[r] !== sl) { r += 1; }
+                    lifts.push(k.select(k.ge(k.add(rowOf[mt], k.mmaRow(r)), bq), lift, k.float(0)));
+                }
+                for (const f of range(0, KEYS / 16)) {
+                    for (const r of range(0, 8)) {
+                        const sl = lanes.slot[r];
+                        const key = k.add(k.add(k.mul(j, k.long(KEYS)), k.long(16 * f)), k.mmaCol(r));
+                        const inside = k.and(k.ge(key, bk0), k.lt(key, bk1));
+                        scored.push(
+                            k.fma(
+                                raw[mt][f * 8 + r],
+                                k.mul(rowScale[mt][sl], kscale),
+                                k.select(inside, lifts[sl], k.float(0))
+                            )
+                        );
+                    }
+                }
+            }
+            // The tail: a summary's score is sum qk plus its block's log mass (Spark-Reweight), and a summary whose
+            // block the group attends itself (the mask's bit), or of no block, counts for nothing.
+            if (tailed) {
+                const at = k.sub(turn, turns);
+                const word = k.load(mask, k.add(maskAt, at));
+                for (const f of range(0, KEYS / 16)) {
+                    for (const r of range(0, 8)) {
+                        const sl = lanes.slot[r];
+                        const col = k.add(k.long(16 * f), k.mmaCol(r));
+                        const block = k.add(k.mul(at, k.long(KEYS)), col);
+                        const out8 = k.or(
+                            k.ne(k.and(k.ushr(word, col), k.long(1)), k.long(0)), k.ge(block, keyBlocks)
+                        );
+                        const mass = k.load(lm, k.add(k.mul(k.select(out8, k.long(0), block), k.long(heads)), h));
+                        scored.push(
+                            k.fma(
+                                raw[mt][f * 8 + r],
+                                k.mul(rowScale[mt][sl], kscale),
+                                k.select(out8, k.float(least), mass)
+                            )
+                        );
+                    }
+                }
+            }
+            for (const sl of range(0, lanes.slots)) {
+                let x = k.float(least);
+                for (const f of range(0, KEYS / 16)) {
+                    for (const r of range(0, 8)) {
+                        if (lanes.slot[r] === sl) { x = k.max(x, biased ? scored[f * 8 + r] : raw[mt][f * 8 + r]); }
+                    }
+                }
+                for (const mk of lanes.masks) { x = k.max(x, k.shuffleXor(x, mk)); }
+                const s = k.mul(rowScale[mt][sl], kscale);
+                const step = k.softmaxTop(k.get(m[mt][sl]), biased ? x : k.mul(x, s)); const now = step[0];
+                qk.push(s); bias.push(k.sub(k.float(Math.log2(448)), now)); al.push(step[1]);
+                k.set(m[mt][sl], now);
+            }
+            let weight: Vec<i64> = [];
+            for (const f of range(0, KEYS / 16)) {
+                for (const r of range(0, 8)) {
+                    const sl = lanes.slot[r];
+                    weight.push(
+                        k.exp2(
+                            biased ? k.add(scored[f * 8 + r], bias[sl]) : k.fma(raw[mt][f * 8 + r], qk[sl], bias[sl])
+                        )
+                    );
+                }
+            }
+            for (const sl of range(0, lanes.slots)) {
+                let x = k.float(0);
+                for (const f of range(0, KEYS / 16)) {
+                    for (const r of range(0, 8)) { if (lanes.slot[r] === sl) { x = k.add(x, weight[f * 8 + r]); } }
+                }
+                for (const mk of lanes.masks) { x = k.add(x, k.shuffleXor(x, mk)); }
+                k.set(l[mt][sl], k.fma(k.get(l[mt][sl]), al[sl], x));
+            }
+            // Registers of a 32-key A tile: row g of the first 16 keys (elements 0, 1, 4, 5), row g + 8 (2, 3, 6, 7),
+            // then the same of the next 16.
+            let tiles: Vec<i64> = [];
+            for (const q of range(0, KEYS / 32)) {
+                let values: Vec<i64> = [];
+                for (const f of [2 * q, 2 * q + 1]) {
+                    for (const e of [0, 1, 4, 5, 2, 3, 6, 7]) { values.push(weight[f * 8 + e]); }
+                }
+                tiles.push(k.mmaPackA(values, K.E_E4M3X2));
+            }
+            alpha.push(al); pa.push(tiles);
+        }
+        for (const c of range(0, head / 16)) {
+            let acc = [k.mmaZero(), k.mmaZero()];
+            for (const q of range(0, KEYS / 32)) {
+                const b = k.mmaLoadB(sv, k.long(16 * c * vstride + 16 * q), k.long(vstride));
+                for (const mt of range(0, 2)) { acc[mt] = k.mmaHalf(pa[mt][q], b, acc[mt]); }
+            }
+            for (const mt of range(0, 2)) {
+                for (const r of range(0, 8)) {
+                    k.set(
+                        out[mt][c * 8 + r],
+                        k.fma(k.get(out[mt][c * 8 + r]), alpha[mt][lanes.slot[r]], k.mmaGet(acc[mt], r))
+                    );
+                }
+            }
+        }
+        k.barrier();
+        // Every warp is done with block j's values: the next block's take their place.
+        k.when(k.lt(after, total)); copyT(k, sv, k.long(0), vt, h, k.mul(next, k.long(KEYS)), pad, head); k.end();
+        k.commit();
+        k.set(jv, after);
+        if (masked) { k.end(); } else { k.endLoop(); }
+    }
+    for (const mt of range(0, 2)) {
+        let inverse: Vec<i64> = [];
+        for (const sl of range(0, lanes.slots)) { inverse.push(k.div(k.float(1), k.get(l[mt][sl]))); }
+        for (const c of range(0, head / 16)) {
+            for (const r of range(0, 8)) {
+                const row = k.add(rowOf[mt], k.mmaRow(r));
+                const col = k.add(column, k.add(k.long(16 * c), k.mmaCol(r)));
+                // Tiles: a tile row's output goes to its row of the sequence (none for a row the tile lacks), plus
+                // the row's gate (o holds it) times its tile's coarse branch.
+                const inside = k.lt(row, nq);
+                const to = tiled ? k.load(src, k.select(inside, row, k.long(0))) : row;
+                k.when(tiled ? k.and(inside, k.ge(to, k.long(0))) : inside);
+                if (r % 2 === 0) {
+                    const at = k.add(k.mul(to, k.long(width)), col);
+                    let pair2: Vec<i64> = [];
+                    for (const e of range(0, 2)) {
+                        const fine = k.mul(
+                            k.mul(k.get(out[mt][c * 8 + r + e]), inverse[lanes.slot[r + e]]), k.load(vs, e === 0 ? col : k.add(col, k.long(1)))
+                        );
+                        if (!tiled) { pair2.push(fine); continue; }
+                        const tile = k.add(k.mul(pair, k.long(2)), k.ushr(warp, k.long(1)));
+                        pair2.push(
+                            k.fma(
+                                k.load(o, k.add(at, k.long(e))),
+                                k.load(oc, k.add(k.mul(tile, k.long(width)), k.add(col, k.long(e)))),
+                                fine
+                            )
+                        );
+                    }
+                    k.store2(o, at, pair2[0], pair2[1]);
+                }
+                k.end();
+            }
+        }
+    }
+    return k;
+}

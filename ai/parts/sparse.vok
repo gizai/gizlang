@@ -1,0 +1,266 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/sparse: sparse voxel grids and the 3D convolutions of networks on them (TRELLIS.2's structure and
+// latent decoders). A grid is its voxels' coordinates and, for each voxel, the rows of its 27 neighbours (itself
+// among them); a submanifold convolution is then one gather of those rows and one matrix product.
+//
+// No hash and no sort finds a neighbour. A first grid (at most 128 voxels a side) is indexed by a dense volume. A
+// grid split from it keeps 8 children (or fewer) of each voxel, child s of voxel p at 2 p + (s & 1, s >> 1 & 1,
+// s >> 2): the neighbour at offset d of child s is child (s + d) mod 2 of the parent's neighbour at offset
+// floor((s + d) / 2), on each axis. So each level's neighbours come from its parent's in one pass, exactly.
+//
+// A dense grid (a decoder of all voxels) is the same: every voxel kept, neighbours outside the side missing, which is
+// a convolution's zero padding.
+//
+// Rows are whole numbers in F32, so a grid has at most 2^24 voxels (Grid.split refuses more). What a level of a large
+// grid makes is made some rows at a time (byRows, Conv.rows, Split.bounds and Split.rows): the card holds a level's
+// output and one chunk's work, not the wide rows of every voxel at once.
+import {Gpu} from "@vok/hw/gpu";
+import * as Math from "vok/math";
+import * as Tile from "../tile/ir.vok";
+import {kernel, room, each, eachRun, ELEMENTS} from "../tile/launch.vok";
+import * as TensorCore from "../tensor/core.vok";
+import {Tensor, fromData, placedOn} from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import {exclusiveSum} from "../tensor/sort.vok";
+import * as Linears from "../netops/linear.vok";
+import {Linear} from "../netops/linear.vok";
+
+/** The voxels of a grid at most: a row is a whole number in F32. */
+export const VOXELS: i64 = 1 << 24;
+/** The neighbours of a voxel: offsets (dx, dy, dz) in -1..1, offset k = (dx + 1) 9 + (dy + 1) 3 + (dz + 1). */
+export const NEIGHBOURS: i64 = 27;
+/** The children of a voxel. */
+export const CHILDREN: i64 = 8;
+
+/** A sparse grid on a GPU: `side` voxels on each axis, `count` voxels; `coords` ([count, 3] F32: x, y, z) and
+ * `neighbours` ([count, NEIGHBOURS] F32: each neighbour's row, -1 where there is none). */
+export type Grid = { side: i64; count: i64; coords: Tensor; neighbours: Tensor; };
+/** A grid split from a parent grid: the grid; each voxel's parent's row and which child of it the voxel is (s of
+ * CHILDREN; both [count] F32, the voxels in their parents' order); each parent's children ([parents, CHILDREN] F32:
+ * the child's row, -1 where it is not kept) and its first child's row (`starts`: [parents, 1] F32). */
+export type Split = { grid: Grid; parents: Tensor; slots: Tensor; children: Tensor; starts: Tensor; };
+
+/** The grid of voxels `coords` (x, y, z triples, each below `side`, at most 128) on `gpu`: its neighbours from a
+ * dense volume of rows. */
+export function gridOf(coords: Vec<i64>, side: i64, gpu: Gpu): Grid {
+    assert(side <= 128 && coords.length % 3 === 0);
+    const n = coords.length / 3;
+    let volume: Vec<i64> = new Array(side * side * side).fill(-1);
+    for (const i of range(0, n)) { volume[(coords[3 * i] * side + coords[3 * i + 1]) * side + coords[3 * i + 2]] = i; }
+    let neighbours: Vec<f32> = new Array(n * NEIGHBOURS).fill(-1.0); let c: Vec<f32> = new Array(3 * n).fill(0.0);
+    for (const i of range(0, n)) {
+        const x = coords[3 * i]; const y = coords[3 * i + 1]; const z = coords[3 * i + 2];
+        c[3 * i] = f64(x); c[3 * i + 1] = f64(y); c[3 * i + 2] = f64(z);
+        for (const k of range(0, NEIGHBOURS)) {
+            const a = x + k / 9 - 1; const b = y + k / 3 % 3 - 1; const d = z + k % 3 - 1;
+            if (a < 0 || b < 0 || d < 0 || a >= side || b >= side || d >= side) { continue; }
+            neighbours[i * NEIGHBOURS + k] = f64(volume[(a * side + b) * side + d]);
+        }
+    }
+    const some: Option<Gpu> = gpu;
+    return {
+        side: side, count: n, coords: placedOn(fromData([n, 3], c), some),
+        neighbours: placedOn(fromData([n, NEIGHBOURS], neighbours), some)
+    };
+}
+/** The full grid of `side` voxels a side (a dense volume's), its rows in x, then y, then z order: row
+ * (x side + y) side + z, as a [channels, side, side, side] tensor's elements lie. */
+export function full(side: i64, gpu: Gpu): Grid {
+    let coords: Vec<i64> = [];
+    for (const x of range(0, side)) { for (const y of range(0, side)) { for (const z of range(0, side)) {
+        coords.push(x); coords.push(y); coords.push(z);
+    } } }
+    return gridOf(coords, side, gpu);
+}
+/** The coordinates of the grid's voxels on the host (x, y, z triples). */
+export function Grid.points(self: Grid): Vec<i64> {
+    const v = self.coords.host().flat();
+    let out: Vec<i64> = new Array(v.length).fill(0);
+    for (const i of range(0, v.length)) { out[i] = i64(v[i]); }
+    return out;
+}
+
+// ---- Splitting ----------------------------------------------------------------------------------------------------
+/** Rows of a program of SPLIT and of CHILD_NEIGHBOURS. */
+const ROWS: i64 = 64;
+/** Program b of SPLIT: parents b ROWS.. of `keep` (binding 3: [n, CHILDREN] F32, a child kept where above 0), whose
+ * first children are at `starts` (4: [n, 1], the exclusive sum of the kept children) and whose coordinates are
+ * binding 5 ([n, 3]): their children's rows (0: [n, CHILDREN], -1 none), and each child's number among them (1: s),
+ * coordinates (2: 2 parent + the child's offset, flat) and parent row (6) scattered to its row. */
+const SPLIT = kernel((p, a): void => {
+    const first = p.id(0).mul(p.int(ROWS)); const z = p.int(0);
+    const n = p.read(3, [ROWS, CHILDREN]).dim(0).value(Tile.I64);
+    const rows = p.iota([ROWS, 1], 0, Tile.I64).add(first.value(Tile.I64)); const live = rows.lt(n);
+    const kept = p.read(3, [ROWS, CHILDREN]).window([first, z]).gt(p.k(0)).and(live);
+    const ones = kept.select(p.k(1), p.k(0));
+    // The rank of each kept child among its parent's: the kept children before it.
+    const before = p.iota([CHILDREN, 1], 0, Tile.I64).lt(p.iota([1, CHILDREN], 1, Tile.I64)).select(p.k(1), p.k(0));
+    const row = p.read(4, [ROWS, 1]).window([first, z]).add(ones.dot(before));
+    p.write(0, [ROWS, CHILDREN]).putWindow(kept.select(row, p.k(-1)), [first, z], live);
+    const at = kept.select(row, p.k(0)).to(Tile.I64);
+    const s = p.iota([1, CHILDREN], 1, Tile.I64);
+    p.write(1, [ELEMENTS]).scatter(s.add(rows.mul(p.integer(0))).to(Tile.F32), at, kept);
+    p.write(6, [ELEMENTS]).scatter(rows.add(s.mul(p.integer(0))).to(Tile.F32), at, kept);
+    for (const axis of range(0, 3)) {
+        const bit = s.shr(p.integer(axis)).bitAnd(p.integer(1)).to(Tile.F32);
+        const parent = p.read(5, [ROWS, 1]).window([first, p.int(axis)]);
+        p.write(2, [ELEMENTS]).scatter(parent.mul(p.k(2)).add(bit), at.mul(p.integer(3)).add(p.integer(axis)), kept);
+    }
+});
+/** Element e of CHILD_NEIGHBOURS: neighbour e % 27 of child e / 27 (child s of its parent), from the parent's
+ * neighbours and children: child (s + d) mod 2 of the parent's neighbour floor((s + d) / 2), each axis. */
+const CHILD_NEIGHBOURS = kernel((p): void => {
+    const slots = p.read(1, [ELEMENTS]); const parents = p.read(2, [ELEMENTS]); const children = p.read(3, [ELEMENTS]);
+    const rows = p.read(4, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const c = e.div(p.integer(NEIGHBOURS)); const k = e.rem(p.integer(NEIGHBOURS));
+        const parent = rows.gather(c).to(Tile.I64); const s = slots.gather(c).to(Tile.I64);
+        let pk = p.integer(0); let sub = p.integer(0);
+        for (const axis of range(0, 3)) {
+            const d = k.div(p.integer(axis === 0 ? 9 : axis === 1 ? 3 : 1)).rem(p.integer(3)).sub(p.integer(1));
+            const t = s.shr(p.integer(axis)).bitAnd(p.integer(1)).add(d);
+            // floor(t / 2) for t in -1..2: -1, 0, 0, 1.
+            const up = t.add(p.integer(2)).div(p.integer(2)).sub(p.integer(1));
+            pk = pk.add(up.add(p.integer(1)).mul(p.integer(axis === 0 ? 9 : axis === 1 ? 3 : 1)));
+            sub = sub.add(t.sub(up.mul(p.integer(2))).shl(p.integer(axis)));
+        }
+        const q = parents.gather(parent.mul(p.integer(NEIGHBOURS)).add(pk));
+        const has = q.ge(p.k(0));
+        const child = children.gather(has.select(q, p.k(0)).to(Tile.I64).mul(p.integer(CHILDREN)).add(sub));
+        return has.select(child, p.k(-1));
+    }, Tile.I64);
+});
+/** The children of the grid's voxels kept by `keep` ([count, CHILDREN] F32, a child where above 0; undefined: all
+ * of them). One read of the children's count on the host. */
+export function Grid.split(self: Grid, keep: Option<Tensor> = undefined): Split {
+    const some = self.coords.gpu(); const n = self.count;
+    const kept = keep ?? placedOn(TensorCore.ones([n, CHILDREN]), some);
+    const counts = TensorLazy.lazy(kept).greater(TensorLazy.lazy(TensorCore.scalar(0))).eval().sumTo([n, 1]);
+    const starts = exclusiveSum(counts);
+    const tail = TensorCore.concat([starts.rows(n - 1, n), counts.rows(n - 1, n)], 1).host().flat();
+    const total = i64(f64(tail[0]) + f64(tail[1]));
+    Tile.need(total <= VOXELS, `a sparse grid has at most ${VOXELS} voxels, not ${total} or more`);
+    const children = room(kept, [n, CHILDREN]); const slots = room(kept, [total]); const coords = room(kept, [total, 3]);
+    const parents = room(kept, [total]);
+    SPLIT.run([Tile.cdiv(n, ROWS)], [children, slots, coords.reshape([3 * total]), kept, starts, self.coords, parents], []);
+    const neighbours = room(kept, [total, NEIGHBOURS]);
+    eachRun(CHILD_NEIGHBOURS, neighbours, [slots, self.neighbours, children, parents], []);
+    return {
+        grid: { side: 2 * self.side, count: total, coords: coords, neighbours: neighbours },
+        parents: parents, slots: slots, children: children, starts: starts
+    };
+}
+/** The children's rows of the parents taken `per` at a time: the children of parents k per.. (k + 1) per are rows
+ * bounds[k]..bounds[k + 1] (the last bound the count). One read on the host. */
+export function Split.bounds(self: Split, per: i64): Vec<i64> {
+    let firsts: Vec<i64> = [];
+    for (let p: i64 = 0; p < self.starts.shape[0]; p += per) { firsts.push(p); }
+    let out: Vec<i64> = [];
+    for (const v of self.starts.take(firsts).host().flat()) { out.push(i64(v)); }
+    out.push(self.grid.count);
+    return out;
+}
+/** Rows r0..r1 of the split grid's features ([r1 - r0, c]) from `x`, the rows p0.. of the parent grid's features
+ * ([.., CHILDREN c]) that hold those children's parents: each child its block of its parent's row (channel to
+ * space). */
+export function Split.rows(self: Split, x: Tensor, p0: i64, r0: i64, r1: i64): Tensor {
+    // Each child's row among x's blocks: (its parent - p0) CHILDREN + its number.
+    const at = TensorLazy.lazy(self.parents.rows(r0, r1)).sub(TensorLazy.lazy(TensorCore.scalar(f64(p0))))
+        .mul(TensorLazy.lazy(TensorCore.scalar(f64(CHILDREN)))).add(TensorLazy.lazy(self.slots.rows(r0, r1))).eval();
+    return x.reshape([x.shape[0] * CHILDREN, x.shape[1] / CHILDREN]).takeAt(at);
+}
+/** Features `x` ([parents, CHILDREN c]) of the parent grid as the split grid's ([count, c]), all rows at once. */
+export function Split.spread(self: Split, x: Tensor): Tensor { return self.rows(x, 0, 0, self.grid.count); }
+/** Where the voxels of a grid split from `first` (at most 128 a side) by a chain of splits are, on the host: the
+ * first grid's rows in a dense volume (`side` voxels a side), then each split's children (level l's at `at[l]`). A
+ * voxel's row is a read a level (rowAt): no hash of the millions of voxels is made or asked. */
+export type Rows = { side: i64; volume: Vec<i64>; children: Vec<f32>; at: Vec<i64>; };
+export function rowsOf(first: Grid, splits: Vec<Split>): Rows {
+    const side = first.side; const p = first.points();
+    let volume: Vec<i64> = new Array(side * side * side).fill(-1);
+    for (const i of range(0, first.count)) { volume[(p[3 * i] * side + p[3 * i + 1]) * side + p[3 * i + 2]] = i; }
+    let children: Vec<f32> = []; let at: Vec<i64> = [];
+    for (const split of splits) { at.push(children.length); children = children.concat(split.children.host().flat()); }
+    return { side: side, volume: volume, children: children, at: at };
+}
+/** The row of voxel (x, y, z) of the grid `depth` splits down a Rows (its fields; each coordinate below `side`
+ * times 2 a split); -1: the grid has no voxel there. */
+export function rowAt(volume: Vec<i64>, side: i64, children: Vec<f32>, at: Vec<i64>, depth: i64, x: i64, y: i64, z: i64): i64 {
+    let r = volume[((x >> depth) * side + (y >> depth)) * side + (z >> depth)];
+    for (const l of range(0, depth)) {
+        if (r < 0) { return -1; }
+        const b = depth - 1 - l;
+        r = i64(children[at[l] + r * CHILDREN + ((x >> b) & 1) + 2 * ((y >> b) & 1) + 4 * ((z >> b) & 1)]);
+    }
+    return r;
+}
+/** A tensor of rows made in chunks: `make(k)` gives rows bounds[k]..bounds[k + 1] (none where they are equal), which
+ * go into their place as they are made: the card holds the tensor and one chunk's work, not the tensor twice. */
+export function byBounds(bounds: Vec<i64>, make: (k: i64) => Tensor): Tensor {
+    const n = bounds[bounds.length - 1]; assert(n > 0);
+    let out: Option<Tensor> = undefined;
+    for (const k of range(0, bounds.length - 1)) {
+        if (bounds[k + 1] === bounds[k]) { continue; }
+        const part = make(k);
+        if (bounds[k + 1] - bounds[k] === n) { return part; }
+        if (out === undefined) { out = room(part, [n, part.shape[1]], part.dtype()); }
+        out!.rows(bounds[k], bounds[k + 1]).assign(part);
+    }
+    return out!;
+}
+/** A tensor of `n` rows made at most `per` rows at a time: `make(r0, r1)` gives rows r0..r1 (byBounds). */
+export function byRows(n: i64, per: i64, make: (r0: i64, r1: i64) => Tensor): Tensor {
+    let bounds: Vec<i64> = [];
+    for (let r: i64 = 0; r < n; r += per) { bounds.push(r); }
+    bounds.push(n);
+    return byBounds(bounds, (k: i64): Tensor => make(bounds[k], bounds[k + 1]));
+}
+
+// ---- Convolution --------------------------------------------------------------------------------------------------
+/** Element e of GATHER: column e % (27 c) of row e / (27 c) of the gathered rows: channel j % c of the neighbour
+ * j / c of the row (0 where there is none), the rows' neighbours binding 2. */
+const GATHER = kernel((p, a): void => {
+    const c = i64(a[0]); const width = NEIGHBOURS * c;
+    const X = p.read(1, [ELEMENTS]); const N = p.read(2, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const r = e.div(p.integer(width)); const j = e.rem(p.integer(width));
+        const id = N.gather(r.mul(p.integer(NEIGHBOURS)).add(j.div(p.integer(c))));
+        const has = id.ge(p.k(0));
+        const v = X.gather(has.select(id, p.k(0)).to(Tile.I64).mul(p.integer(c)).add(j.rem(p.integer(c))));
+        return has.select(v.to(Tile.F32), p.k(0));
+    }, Tile.I64);
+});
+/** The bytes of gathered rows a convolution makes at once. */
+const GATHERED: i64 = 1 << 28;
+/** A submanifold 3 x 3 x 3 convolution: `l`'s weight is [out, 27 in] (offset-major, as `convolution` makes it). */
+export type Conv = { l: Linear; };
+/** The convolution of a checkpoint's weight `w` ([out, 27, in] values in offset order, any layout reshaped so) and
+ * bias `b` ([out]), on the GPU in BF16. */
+export function convolution(w: Tensor, b: Tensor): Conv {
+    const out = w.shape[0];
+    return { l: Linears.linearOf(w.reshape([out, w.size() / out]).cast(TensorCore.BF16), b.reshape([1, out])) };
+}
+/** The convolution of features `x` ([count, in]) on grid `g`: [count, out] F32, its rows made a chunk at a time. */
+export function Conv.of(self: Conv, g: Grid, x: Tensor): Tensor {
+    const flat = self.flat(g, x);
+    return byRows(g.count, self.chunk(), (r0: i64, r1: i64): Tensor => self.rows(g, flat, r0, r1).eval());
+}
+/** The features `x` ([count, in]) as Conv.rows reads them: flat, in BF16. */
+export function Conv.flat(self: Conv, g: Grid, x: Tensor): Tensor {
+    const c = x.shape[1]; const n = x.shape[0]; assert(n === g.count && self.l.weight.shape[1] === NEIGHBOURS * c);
+    return x.cast(TensorCore.BF16).reshape([n * c]);
+}
+/** The rows the convolution makes at once: at most GATHERED bytes of gathered values. */
+export function Conv.chunk(self: Conv): i64 { return Math.maxI64(1, GATHERED / (2 * self.l.weight.shape[1])); }
+/** Rows r0..r1 of the convolution of the features `flat` (Conv.flat) on grid `g` ([r1 - r0, out]), not yet computed. */
+export function Conv.rows(self: Conv, g: Grid, flat: Tensor, r0: i64, r1: i64): TensorLazy.Lazy {
+    return self.l.of(gathered(flat, g, self.l.weight.shape[1] / NEIGHBOURS, r0, r1));
+}
+/** Rows r0..r1 of the gathered neighbours of `flat` (the features, [count c] BF16): [r1 - r0, 27 c] BF16. The
+ * kernel sees those rows' neighbours alone, so one program serves every chunk. */
+function gathered(flat: Tensor, g: Grid, c: i64, r0: i64, r1: i64): Tensor {
+    const out = room(flat, [r1 - r0, NEIGHBOURS * c], TensorCore.BF16);
+    return eachRun(GATHER, out, [flat, g.neighbours.rows(r0, r1)], [f64(c)]);
+}

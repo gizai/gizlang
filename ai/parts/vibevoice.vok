@@ -1,0 +1,171 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/vibevoice: VibeVoice's acoustic codec: 24 kHz mono audio and 64 values a 3200-sample frame (7.5 a
+// second), both ways, by causal convolution stacks (ConvNeXt-like blocks of a depthwise convolution and an MLP). Each
+// layer takes the end of what it read before (its left context) as a state and gives it back, so a whole clip from
+// a blank state and the same clip a frame at a time give the same values: a conversation streams through it.
+import {Stored} from "@vok/ai/netops/safetensors";
+import {Gpu, Recording} from "@vok/hw/gpu";
+import * as TensorCore from "../tensor/core.vok";
+import {BF16, F32, Tensor, lazyMatmulIn} from "../tensor/core.vok";
+import {lazy} from "../tensor/lazy.vok";
+import * as Conv from "../netops/conv.vok";
+import * as Rows from "../netops/rows.vok";
+import * as Weights from "../weights.vok";
+
+/** The samples of a second of the codec's audio. */
+export const RATE: i64 = 24000;
+/** The samples of one frame: one latent. */
+export const FRAME: i64 = 3200;
+/** The shape of a codec: its latent's values, the first stage's channels, the decoder's upsampling ratios (the
+ * encoder takes them in reverse), each stage's blocks (the encoder's, then the decoder's) and the norms' epsilon. */
+export type Sizes = { latent: i64; channels: i64; ratios: Vec<i64>; encoder: Vec<i64>; decoder: Vec<i64>; eps: f64; };
+/** VibeVoice's own: 64 values, 32 channels, ratios 8 5 5 4 2 2, blocks 3 3 3 3 3 3 8 and 8 3 3 3 3 3 3. */
+export function sizes(): Sizes {
+    return { latent: 64, channels: 32, ratios: [8, 5, 5, 4, 2, 2], encoder: [3, 3, 3, 3, 3, 3, 8], decoder: [8, 3, 3, 3, 3, 3, 3], eps: 1.0e-5 };
+}
+/** A layer of a stack: a convolution (`kind` CONV: weight [out, in, k], `stride`), a transposed one (UP: weight [in,
+ * out, 2 stride]) or a block (BLOCK: its depthwise taps [7, c] and the rest by name), its weights in `w` under
+ * `name`, and its state's rows (the left context; a transposed convolution's overlap). */
+type Layer = { kind: i64; name: string; stride: i64; context: i64; channels: i64; };
+const CONV: i64 = 0;
+const UP: i64 = 1;
+const BLOCK: i64 = 2;
+/** The depthwise convolution of a block: 7 taps. */
+const TAPS: i64 = 7;
+/** A codec on a GPU: its weights by name (small ones F32, products' BF16) and its two stacks. */
+export type Codec = { sizes: Sizes; w: Map<string, Tensor>; encoder: Vec<Layer>; decoder: Vec<Layer>; gpu: Gpu; };
+/** A stack's states, one a layer ([context, channels] F32 each): blank (zeros) at the start of a stream. */
+export type State = Vec<Tensor>;
+
+/** The codec of the tensors `named` whose names start with `prefix` ("codec." in Haru's file), on `gpu`. */
+export function load(named: Map<string, Stored>, prefix: string, s: Sizes, gpu: Gpu): Codec throws string {
+    let w = new Map<string, Tensor>();
+    for (const [name, stored] of named) {
+        if (!name.startsWith(prefix)) { continue; }
+        const key = name.slice(prefix.length);
+        const big = stored.shape.length === 2;
+        let t = Weights.storedOn(stored, gpu, big);
+        // A block's depthwise taps as rows of channels: [c, 1, 7] -> [7, c].
+        if (key.includes(".conv.weight") && stored.shape.length === 3 && stored.shape[1] === 1) {
+            t = t.reshape([stored.shape[0], TAPS]).transpose().contiguous();
+        }
+        w.set(key, t);
+    }
+    if (!w.has("encoder.head.weight") || !w.has("decoder.head.weight")) { throw `no VibeVoice codec under ${prefix}`; }
+    return { sizes: s, w: w, encoder: encoderLayers(s), decoder: decoderLayers(s), gpu: gpu };
+}
+function encoderLayers(s: Sizes): Vec<Layer> {
+    let out: Vec<Layer> = []; const strides = s.ratios.slice(0, s.ratios.length).reverse();
+    for (const i of range(0, s.encoder.length)) {
+        if (i === 0) { out.push({ kind: CONV, name: "encoder.stem", stride: 1, context: 6, channels: 1 }); }
+        else { out.push({ kind: CONV, name: `encoder.down.${i - 1}`, stride: strides[i - 1], context: strides[i - 1], channels: s.channels << (i - 1) }); }
+        for (const j of range(0, s.encoder[i])) { out.push({ kind: BLOCK, name: `encoder.stages.${i}.${j}`, stride: 1, context: TAPS - 1, channels: s.channels << i }); }
+    }
+    out.push({ kind: CONV, name: "encoder.head", stride: 1, context: 6, channels: s.channels << strides.length });
+    return out;
+}
+function decoderLayers(s: Sizes): Vec<Layer> {
+    let out: Vec<Layer> = []; const n = s.ratios.length;
+    for (const i of range(0, s.decoder.length)) {
+        if (i === 0) { out.push({ kind: CONV, name: "decoder.stem", stride: 1, context: 6, channels: s.latent }); }
+        else { out.push({ kind: UP, name: `decoder.up.${i - 1}`, stride: s.ratios[i - 1], context: s.ratios[i - 1], channels: s.channels << (n - i) }); }
+        for (const j of range(0, s.decoder[i])) { out.push({ kind: BLOCK, name: `decoder.stages.${i}.${j}`, stride: 1, context: TAPS - 1, channels: s.channels << (n - i) }); }
+    }
+    out.push({ kind: CONV, name: "decoder.head", stride: 1, context: 6, channels: s.channels });
+    return out;
+}
+/** A blank state of the encoder (or, `decoder`, the decoder). */
+export function Codec.blank(self: Codec, decoder: bool): State {
+    let out: State = [];
+    for (const l of decoder ? self.decoder : self.encoder) { out.push(TensorCore.zeros([l.context, l.channels]).on(self.gpu)); }
+    return out;
+}
+/** Latent means ([n, latent] F32) of `audio` ([n FRAME, 1] F32, from -1 to 1) after the stream `state` (the
+ * encoder's), and the state after it. */
+export function Codec.encode(self: Codec, audio: Tensor, state: State): Encoded {
+    const r = run(self, self.encoder, audio, state);
+    return { values: r.values, state: r.state };
+}
+/** Audio ([n FRAME, 1] F32) of latents ([n, latent]) after the stream `state` (the decoder's), and the state after
+ * it. */
+export function Codec.decode(self: Codec, latents: Tensor, state: State): Encoded { return run(self, self.decoder, latents, state); }
+/** A stack's output and its state after it. */
+export type Encoded = { values: Tensor; state: State; };
+/** A stream of frames through one stack (Codec.stream): its state, the frame's input and output buffers, and the
+ * frame's kernels as recorded after its first frame, replayed for each one after: a conversation's frame launches
+ * them once. */
+export type Stream = {
+    codec: Codec; decoder: bool; state: State; input: Tensor; output: Tensor; frames: i64; step: Option<Recording>;
+};
+/** A stream of the decoder (a latent [1, latent] in, FRAME samples out) or of the encoder (FRAME samples [FRAME, 1] in,
+ * a latent mean out), from a blank state. */
+export function Codec.stream(self: Codec, decoder: bool): Stream {
+    const input = TensorCore.zeros(decoder ? [1, self.sizes.latent] : [FRAME, 1]).on(self.gpu);
+    const output = TensorCore.zeros(decoder ? [FRAME, 1] : [1, self.sizes.latent]).on(self.gpu);
+    return { codec: self, decoder: decoder, state: self.blank(decoder), input: input, output: output, frames: 0, step: undefined };
+}
+/** The output of the next frame `x` of the stream (a view of its output buffer, which the next frame overwrites). */
+export function Stream.push(self: mut Stream, x: Tensor): Tensor {
+    self.input.assign(x);
+    const gpu = self.codec.gpu; const held: Stream = self;
+    const work = (): void => {
+        const r = run(held.codec, held.decoder ? held.codec.decoder : held.codec.encoder, held.input, held.state);
+        for (const i of range(0, r.state.length)) { held.state[i].assign(r.state[i]); }
+        held.output.assign(r.values);
+    };
+    if (self.step !== undefined) { gpu.replay(self.step!); }
+    else if (self.frames === 0 || gpu.profiling()) { work(); }
+    else { const r = gpu.record(work); gpu.replay(r); self.step = r; }
+    self.frames += 1;
+    return self.output;
+}
+/** Starts the stream again from a blank state (its recording stays: it reads the same buffers). */
+export function Stream.reset(self: mut Stream): void {
+    for (const t of self.state) { t.assign(TensorCore.zeros(t.shape)); }
+}
+/** Gives back the stream's recording. */
+export function Stream.close(self: mut Stream): void {
+    if (self.step !== undefined) { self.codec.gpu.release(self.step!); self.step = undefined; }
+}
+function run(c: Codec, layers: Vec<Layer>, x0: Tensor, state: State): Encoded {
+    let x = x0; let after: State = [];
+    for (const i of range(0, layers.length)) {
+        const l = layers[i];
+        const r = l.kind === BLOCK ? block(c, l, x, state[i]) : (l.kind === UP ? up(c, l, x, state[i]) : conv(c, l, x, state[i]));
+        x = r.values; after.push(r.state[0]);
+    }
+    return { values: x, state: after };
+}
+/** A causal convolution: the state's rows, then x's, through the convolution; the state after is the last `context`
+ * rows read. */
+function conv(c: Codec, l: Layer, x: Tensor, state: Tensor): Encoded {
+    const all = TensorCore.concat([state, x], 0); const n = all.shape[0];
+    const y = Conv.conv1d(all, c.w.get(`${l.name}.weight`)!, [c.w.get(`${l.name}.bias`)!], l.stride, 0, 1);
+    return { values: y, state: [all.slice(0, n - l.context, n).contiguous()] };
+}
+/** A causal transposed convolution (kernel 2 stride): its first `stride` rows take the overlap kept from before, and
+ * its last `stride` rows are kept for the next. */
+function up(c: Codec, l: Layer, x: Tensor, state: Tensor): Encoded {
+    const y = Conv.convTranspose1d(x, c.w.get(`${l.name}.weight`)!, [], l.stride, 0); const n = x.shape[0] * l.stride;
+    const first = lazy(y.slice(0, 0, l.stride)).add(lazy(state));
+    const head = TensorCore.concat([first.eval(), y.slice(0, l.stride, n)], 0);
+    const bias = c.w.get(`${l.name}.bias`)!;
+    return { values: lazy(head).add(lazy(bias.reshape([1, bias.shape[0]]))).eval(), state: [y.slice(0, n, n + l.stride).contiguous()] };
+}
+/** A block: x plus gamma times the depthwise convolution of its norm, then plus ffn_gamma times the MLP (GELU) of its
+ * norm. */
+function block(c: Codec, l: Layer, x: Tensor, state: Tensor): Encoded {
+    const at = (s: string): Tensor => c.w.get(`${l.name}.${s}`)!;
+    const eps = c.sizes.eps; const t = x.shape[0]; const ch = x.shape[1];
+    const normed = Rows.rmsNorm(x, at("norm.weight"), eps)[0];
+    const d = Conv.causalDepthwise(normed, state, at("conv.weight"), at("conv.bias")); const all = d.all;
+    const mixed = d.mixed.mul(lazy(at("gamma").reshape([1, ch]))).add(lazy(x)).eval();
+    const inner = Rows.rmsNorm(mixed, at("ffn_norm.weight"), eps)[0];
+    const hidden = lazyMatmulIn(inner, false, at("fc1.weight"), true, BF16).add(lazy(at("fc1.bias").reshape([1, 4 * ch]))).geluErf().evalIn(BF16);
+    const out = lazyMatmulIn(hidden, false, at("fc2.weight"), true, BF16).add(lazy(at("fc2.bias").reshape([1, ch])))
+        .mul(lazy(at("ffn_gamma").reshape([1, ch]))).add(lazy(mixed)).evalIn(F32);
+    const n = all.shape[0];
+    return { values: out, state: [all.slice(0, n - (TAPS - 1), n).contiguous()] };
+}

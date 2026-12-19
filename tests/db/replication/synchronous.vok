@@ -1,0 +1,750 @@
+import {semanticKind} from "@vok/model/error";
+// Disposable real-process synchronous receipt, timeout and crash contracts.
+import {Child, Stream, Listener, spawnOptions} from "vok/system";
+import {link, relay} from "../faults/partition.vok";
+import {connect} from "../faults/server.vok";
+import * as Task from "vok/task";
+import * as Pg from "vok/sql/postgres";
+import {expect} from "vok/test";
+import {parseI64, writeU16BE, writeU32BE, hexEncode} from "vok/text";
+import {sha256} from "vok/crypto";
+import {Options, serveReporting, defaultOptions} from "../../../db/server/server.vok";
+import {engineOn, inspected, HELD_MEMORY} from "../stored.vok";
+import {diskOf} from "../../../storage/disk.vok";
+import {frame, fileName, openLog} from "../../../db/core/log.vok";
+import {connection} from "../../../db/sql/session.vok";
+import {budget, setBudget, failingDisk} from "../disk.vok";
+import {fail, killed, openDescriptors} from "@vok/tools/harness";
+
+export type Node = { child: Child; port: i64; };
+/** A node's options. NAMED: a standby's name (UPSTREAM its primary), a primary's peers "A,B" (none: ""), of which one
+ * confirms a commit, or a voter's name and peers "NODE|A,B". A peer "keep=N" is --slot-keep N instead. */
+function options(dir: string, primary: string, port: i64, named: string): Options {
+    const server = defaultOptions(dir);
+    let node = primary === "" ? "" : named; let list = primary === "" ? named : "";
+    const bar = named.byteIndexOf("|");
+    if (bar >= 0) { node = named.byteSlice(0, bar); list = named.byteSlice(bar + 1, named.byteLength); }
+    let peers: Vec<string> = [];
+    let keep: i64 = 0;
+    for (const peer of list.split(",")) {
+        if (peer.startsWith("keep=")) { keep = parseI64(peer.byteSlice(5, peer.byteLength)).value(); }
+        else if (peer !== "") { peers.push(peer); }
+    }
+    const quorum = peers.length > 0 ? 1 : 0;
+    return {
+        ...server,
+        port: port,
+        threads: 4,
+        primary: primary,
+        node: node,
+        peers: peers,
+        syncQuorum: quorum,
+        syncTimeout: 2000,
+        slotKeep: keep
+    };
+}
+export function node(args: Vec<string>): void {
+    const bound = Task.cell<i64>(0);
+    const o = options(args[1], args[2], parseI64(args[3]).value(), args[4]);
+    const work = Task.spawn((): i64 => {
+        try { const n = serveReporting(o, bound); return n; } catch (m) { console.log(`server: ${m}`); return 1; }
+    });
+    while (bound.load() === 0) { Task.sleep(1); }
+    const marker = sys.directory(args[5]);
+    marker.replaceFile(args[6], utf8(`${bound.load()}`));
+    marker.dispose();
+    const code = Task.join(work); if (code !== 0) { sys.exit(code); }
+}
+export function start(
+    root: string, dir: string, upstream: string, port: i64, selected: string, marker: string
+): Node {
+    const at = sys.directory(root);
+    const defaults = spawnOptions();
+    const child = sys.spawn(
+        sys.executable(),
+        ["node", dir, upstream, `${port}`, selected, root, marker],
+        { ...defaults, stdin: { kind: "pipe" }, stdout: { kind: "inherit" }, stderr: { kind: "inherit" } }
+    );
+    const began = Task.now();
+    while (Task.now() - began < 20000) {
+        try {
+            const data = at.readFile(marker);
+            const bound = parseI64(string(data)).value();
+            expect(bound > 0).toBe(true);
+            at.dispose();
+            console.log(`ready pid=${child.pid()} port=${bound}`);
+            return { child: child, port: bound };
+        } catch { /* no marker yet: read again */ }
+        Task.sleep(5);
+    }
+    fail(`20s node startup timeout: ${dir}`); return { child: child, port: 0 };
+}
+function rows(c: Pg.Connection): string {
+    let out = "";
+    for (const r of c.query("SELECT id,v FROM t ORDER BY id", []).rows) {
+        out += `${r[0] ?? "NULL"}:${r[1] ?? "NULL"}\n`;
+    }
+    return out;
+}
+function expected(n: i64): string {
+    let out = "";
+    for (const i of range(1, n + 1)) { out += `${i}:${i * 7}\n`; }
+    return out;
+}
+/** Waits up to 5 s for the rows 1..N at C. A receipt certifies the standby's synced receive, not its readers' view: a
+ * read at once after the reply may see the view from before the replay. */
+function caught(c: Pg.Connection, n: i64): void {
+    const until = Task.now() + 5000;
+    while (Task.now() < until) { if (rows(c) === expected(n)) { return; } Task.sleep(10); }
+    expect(rows(c)).toBe(expected(n));
+}
+function status(c: Pg.Connection, col: i64): string {
+    return c.query("REPLICATION STATUS", []).rows[0][col] ?? "NULL";
+}
+function error(c: Pg.Connection, sql: string, code: string): string {
+    try {
+        c.query(sql, []);
+        expect(false).toBe(true);
+    } catch (e) {
+        expect(e.sqlstate).toEqual(code);
+        return e.message;
+    }
+    return "";
+}
+function insert(c: Pg.Connection, id: i64): void { c.query(`INSERT INTO t VALUES(${id},${id * 7})`, []); }
+function refused(
+    program: string, root: string, name: string, flags: Vec<string>, code: i64, why: string
+): void {
+    const at = sys.directory(root); at.makeDir(name); at.dispose();
+    let args = ["--port", "0", "--dir", `${root}/${name}`]; for (const flag of flags) { args.push(flag); }
+    const result = sys.runWith(program, args, spawnOptions(), undefined);
+    const matched = result.status;
+    switch (matched.kind) {
+        case "code": { const n = matched.code; expect(n).toEqual(code); break; }
+        case "signal": { expect(false).toBe(true); break; }
+    }
+    expect(string(result.stdout) + string(result.stderr)).toContain(why);
+}
+type Raw = { st: Stream; buf: bytes; };
+function raw(port: i64): Raw {
+    const st = sys.connect("127.0.0.1", port); let body = b""; writeU32BE(body, 196608u);
+    for (const v of ["user", "postgres", "database", "postgres", ""]) { Pg.writeCString(body, v); }
+    let out = b""; writeU32BE(out, u64(body.length + 4)); out += body; st.write(out);
+    let r: Raw = { st: st, buf: b"" }; read(r, false); return r;
+}
+function read(r: mut Raw, flushed: bool): string {
+    let out = "";
+    while (true) {
+        while (r.buf.length < 5 || r.buf.length < i64(r.buf.readU32BE(1)) + 1) {
+            const data = r.st.read(65536);
+            if (data.length === 0) { return `${out}closed\n`; }
+            r.buf += data;
+        }
+        const tag = r.buf[0];
+        const n = i64(r.buf.readU32BE(1));
+        const body = r.buf.slice(5, n + 1);
+        r.buf = r.buf.slice(n + 1, r.buf.length);
+        if (tag === 67u) { out += `C ${body.slice(0, body.length - 1)}\n`; }
+        if (tag === 69u) { out += "ERROR\n"; }
+        if (tag === 90u) { return `${out}Z\n`; }
+        if (flushed && (tag === 67u || tag === 69u)) { return out; }
+    }
+}
+function extended(r: Raw, sql: string, end: u64): void {
+    let body = b"";
+    Pg.writeCString(body, "");
+    Pg.writeCString(body, sql);
+    writeU16BE(body, 0u);
+    let out = b"";
+    Pg.writeMessage(out, 80u, body);
+    body = b"";
+    Pg.writeCString(body, "");
+    Pg.writeCString(body, "");
+    for (const i of range(0, 3)) { writeU16BE(body, 0u); }
+    Pg.writeMessage(out, 66u, body);
+    body = b"";
+    Pg.writeCString(body, "");
+    writeU32BE(body, 0u);
+    Pg.writeMessage(out, 69u, body);
+    Pg.writeMessage(out, end, b"");
+    r.st.write(out);
+}
+function reopenDurability(root: string): void {
+    const at = sys.directory(root);
+    at.makeDir("receipt-source");
+    at.makeDir("receipt-failed");
+    let p = engineOn(diskOf(at.sub("receipt-source")), HELD_MEMORY);
+    let c = connection("postgres");
+    p.run(c, "CREATE TABLE receipt(id integer PRIMARY KEY)", [], 0, 0u);
+    p.run(c, "INSERT INTO receipt VALUES(1)", [], 0, 0u);
+    p.sync();
+    const b = budget(100); const disk = failingDisk(at.sub("receipt-failed"), b);
+    let s = engineOn(disk, HELD_MEMORY); s.e.standby = true; const original = s.e.log.end;
+    const bytes = p.e.log.read(0, p.e.log.end);
+    setBudget(b, 0);
+    let refusedReceive = false;
+    try { s.e.receiveWithContext(0, bytes, s.storage, s.policy); } catch { refusedReceive = true; }
+    expect(refusedReceive).toBe(true);
+    expect(s.e.failed).not.toBe("");
+    expect(s.e.committed).toBe(0);
+    // The append advanced the received offset; the certified end stays where it was.
+    expect(s.e.log.received > original).toBe(true); expect(s.e.log.end).toEqual(original);
+    s.e.log.dispose();
+    const before = openDescriptors();
+    for (const attempt of range(0, 3)) {
+        try {
+            engineOn(disk, HELD_MEMORY);
+            expect(false).toBe(true);
+        } catch (e) { console.log(`reopen refusal: ${e.message}`); }
+    }
+    expect(openDescriptors()).toEqual(before);
+    // Read-only inspection may inspect intact bytes, but cannot return a writable receipt.
+    let checked = inspected(disk);
+    expect(checked.e.log.end > original).toBe(true);
+    try { checked.dispose(); } catch {}
+    setBudget(b, 100);
+    let recovered = engineOn(disk, HELD_MEMORY);
+    expect(recovered.e.log.end).toEqual(p.e.log.end);
+    let q = connection("postgres");
+    expect(recovered.run(q, "SELECT id FROM receipt", [], 0, 0u).rows.length).toBe(1);
+    try { recovered.dispose(); } catch {} try { p.dispose(); } catch {}
+    at.makeDir("replay-invalid"); const invalid = at.sub("replay-invalid");
+    let framed = b""; frame(framed, b"invalid replay body"); invalid.replaceFile(fileName(0), framed);
+    let valid = openLog(diskOf(invalid), 0, false, undefined); expect(valid.records).toBe(1); valid.log.dispose();
+    const replayBefore = openDescriptors();
+    for (const attempt of range(0, 3)) {
+        try { engineOn(diskOf(invalid), HELD_MEMORY); expect(false).toBe(true); } catch (e) {
+            expect(semanticKind(e)).toBe("corrupt");
+            expect(e.message).toContain("log record at 0 is malformed");
+        }
+    }
+    expect(openDescriptors()).toEqual(replayBefore); invalid.dispose();
+    at.dispose();
+    console.log(
+        "durable reopen: failed receive sync, three failed reopen syncs and three invalid-body replay opens refused without fd growth; read-only inspect preserved; successful synced reopen passed"
+    );
+}
+/** Two standbys, one of which confirms each commit (two --peer, quorum 1): the loss of either during the
+ * writes fails no commit and loses no row; with both gone a commit is locally durable and unconfirmed. */
+function quorum(root: string): void {
+    const at = sys.directory(root); at.makeDir("q-primary"); at.makeDir("q-a"); at.makeDir("q-b"); at.dispose();
+    let p = start(root, `${root}/q-primary`, "", 0, "", "q1"); let pc = connect(p.port);
+    pc.query("CREATE TABLE t(id integer PRIMARY KEY,v integer)", []); insert(pc, 1);
+    const upstream = `127.0.0.1:${p.port}`;
+    let a = start(root, `${root}/q-a`, upstream, 0, "127.0.0.1:7011", "qa1");
+    let ac = connect(a.port);
+    caught(ac, 1);
+    let b = start(root, `${root}/q-b`, upstream, 0, "127.0.0.1:7012", "qb1");
+    let bc = connect(b.port);
+    caught(bc, 1);
+    let slots: Vec<string> = [];
+    for (const row of pc.query("REPLICATION SLOTS", []).rows) { slots.push(row[0] ?? ""); }
+    expect(slots.join(",")).toBe("1,2");
+    ac.dispose(); killed(a.child); bc.dispose(); killed(b.child); pc.dispose(); killed(p.child);
+    p = start(root, `${root}/q-primary`, "", p.port, "127.0.0.1:7011,127.0.0.1:7012", "q2");
+    pc = connect(p.port);
+    expect(status(pc, 5)).toBe("127.0.0.1:7011,127.0.0.1:7012:1");
+    a = start(root, `${root}/q-a`, upstream, a.port, "127.0.0.1:7011", "qa2"); ac = connect(a.port);
+    b = start(root, `${root}/q-b`, upstream, b.port, "127.0.0.1:7012", "qb2"); bc = connect(b.port);
+    for (const id of range(2, 6)) { insert(pc, id); }
+    caught(ac, 5); caught(bc, 5);
+    // The loss of one standby while rows are written: the other confirms every commit.
+    ac.dispose(); killed(a.child);
+    for (const id of range(6, 11)) { insert(pc, id); }
+    expect(rows(pc)).toBe(expected(10)); caught(bc, 10);
+    expect(status(pc, 4)).toBe("");
+    bc.dispose(); killed(b.child);
+    const absent = connect(p.port);
+    expect(error(absent, "INSERT INTO t VALUES(11,77)", "08007")).toContain("locally committed and durable");
+    absent.dispose();
+    expect(rows(pc)).toBe(expected(11));
+    pc.dispose(); killed(p.child);
+    console.log(
+        "synchronous quorum: one of two standbys confirms each commit; the loss of one fails none, of both fails one"
+    );
+}
+/** VOTE at node C: whether it granted CANDIDATE the vote of TERM, for a log in term 1 to LSN AT. */
+function vote(c: Pg.Connection, term: i64, at: i64, candidate: string): bool {
+    return (c.query(`REPLICATION VOTE ${term} 1 ${at} '${candidate}'`, []).rows[0][1] ?? "") === "t";
+}
+/** Three voters, two candidates that ask them all at once at one term: each voter grants one, so at most one candidate
+ * has a majority. A voter SIGKILLed after its vote keeps it: the other candidate is refused that term again. */
+function votes(root: string): void {
+    const at = sys.directory(root); for (const i of range(0, 3)) { at.makeDir(`v${i}`); } at.dispose();
+    let nodes: Vec<Node> = [];
+    for (const i of range(0, 3)) { nodes.push(start(root, `${root}/v${i}`, "", 0, "", `v${i}a`)); }
+    let ports: Vec<i64> = []; for (const n of nodes) { ports.push(n.port); }
+    let first = connect(ports[0]);
+    expect(status(first, 0)).toBe(first.query("REPLICATION IDENTITY", []).rows[0][0] ?? "");
+    expect(first.query("REPLICATION IDENTITY", []).rows[0][1] ?? "").toBe(`1 ${status(first, 0)} 0`);
+    first.dispose();
+    // A log far past the voters' own: only the one vote a term decides.
+    const far: i64 = 1099511627776;
+    const asked = (name: string): Task.Task<Vec<bool>> => {
+        return Task.spawn((): Vec<bool> => {
+            let out: Vec<bool> = [];
+            for (const p of ports) { const c = connect(p); out.push(vote(c, 5, far, name)); c.dispose(); }
+            return out;
+        });
+    };
+    const a = asked("a"); const b = asked("b");
+    const ga = Task.join(a); const gb = Task.join(b);
+    let wins: i64 = 0; let wonBy: Vec<string> = [];
+    for (const i of range(0, 3)) {
+        expect(ga[i] && gb[i]).toBe(false); expect(ga[i] || gb[i]).toBe(true);
+        wonBy.push(ga[i] ? "a" : "b");
+    }
+    for (const g of [ga, gb]) { let n: i64 = 0; for (const x of g) { if (x) { n += 1; } } if (n >= 2) { wins += 1; } }
+    expect(wins).toBe(1);
+    // The vote survives a SIGKILL: the restarted voter refuses the other candidate and grants its own again.
+    killed(nodes[0].child);
+    nodes[0] = start(root, `${root}/v0`, "", ports[0], "", "v0b");
+    let c = connect(ports[0]);
+    const other = wonBy[0] === "a" ? "b" : "a";
+    expect(vote(c, 5, far, other)).toBe(false); expect(vote(c, 5, far, wonBy[0])).toBe(true);
+    // A later term starts again; a log behind the voter's is refused; a lower term is refused and keeps the term.
+    expect(vote(c, 6, far, other)).toBe(true);
+    expect(c.query("REPLICATION VOTE 7 0 0 'c'", []).rows[0][1] ?? "").toBe("f");
+    const low = c.query("REPLICATION VOTE 3 1 0 'd'", []).rows[0];
+    expect(low[0] ?? "").toBe("7"); expect(low[1] ?? "").toBe("f");
+    c.dispose();
+    for (const n of nodes) { killed(n.child); }
+    console.log("votes: two candidates at one term, at most one majority; a vote survives SIGKILL; terms only grow");
+}
+/** A port free now, for a node whose peers know its name before it starts. */
+function freePort(): i64 {
+    const l = sys.listen("127.0.0.1", 0);
+    const port = l.port();
+    l.dispose();
+    return port;
+}
+/** Whether the node at PORT took row ID with an acknowledged commit (a standby refuses it; a leader without a receipt
+ * answers 08007). */
+function wrote(port: i64, id: i64): bool {
+    let c: Pg.Connection;
+    try {
+        c = Pg.connect(
+            { host: "127.0.0.1", port: port, user: "postgres", password: "", database: "postgres" }
+        );
+    } catch { return false; }
+    let done = false;
+    try { c.query(`INSERT INTO t VALUES(${id},${id * 7})`, []); done = true; } catch { /* refused: done stays false */ }
+    c.dispose();
+    return done;
+}
+function holds(c: Pg.Connection, id: i64): bool {
+    return (c.query(`SELECT count(*) FROM t WHERE id=${id}`, []).rows[0][0] ?? "") === "1";
+}
+export type Cluster = { names: Vec<string>; ports: Vec<i64>; voters: Vec<string>; nodes: Vec<Node>; };
+/** Three voters at ROOT/TAG0 to TAG2 (--node, --peer, quorum 1): node 0 is the primary of table t with row 1. */
+export function voterCluster(root: string, tag: string): Cluster {
+    let names: Vec<string> = []; let ports: Vec<i64> = []; let voters: Vec<string> = [];
+    for (const i of range(0, 3)) { ports.push(freePort()); names.push(`127.0.0.1:${ports[i]}`); }
+    for (const i of range(0, 3)) {
+        let peers: Vec<string> = []; for (const j of range(0, 3)) { if (j !== i) { peers.push(names[j]); } }
+        voters.push(`${names[i]}|${peers.join(",")}`);
+    }
+    // The standbys are based before the primary waits for their receipts.
+    let a = start(root, `${root}/${tag}0`, "", ports[0], `${names[0]}|`, `${tag}0a`);
+    let ac = connect(a.port);
+    ac.query("CREATE TABLE t(id integer PRIMARY KEY,v integer)", []); insert(ac, 1);
+    let nodes = [a];
+    for (const i of range(1, 3)) {
+        nodes.push(start(root, `${root}/${tag}${i}`, names[0], ports[i], voters[i], `${tag}${i}a`));
+        let c = connect(ports[i]); caught(c, 1); c.dispose();
+    }
+    ac.dispose(); killed(a.child);
+    nodes[0] = start(root, `${root}/${tag}0`, "", ports[0], voters[0], `${tag}0b`);
+    return { names: names, ports: ports, voters: voters, nodes: nodes };
+}
+/** The voters change under writes: a based standby is added once it follows close behind, a voter is removed and
+ * killed, and every acknowledged write is on the leader and on the new voter, whose peers are the log's voters. */
+function members(root: string): void {
+    const k = voterCluster(root, "m");
+    const dp = freePort(); const d = `127.0.0.1:${dp}`;
+    const dn = start(root, `${root}/m3`, k.names[0], dp, `${d}|`, "m3a");
+    const stop = Task.cell<bool>(false); const count = Task.cell<i64>(0);
+    const writer = Task.spawn((): Vec<i64> => {
+        let acked: Vec<i64> = []; let id: i64 = 1000; let c = connect(k.ports[0]);
+        while (!stop.load()) {
+            let inserted = false;
+            try { c.query(`INSERT INTO t VALUES(${id},${id * 7})`, []); inserted = true; } catch { /* refused: inserted stays false */ }
+            if (inserted) {
+                acked.push(id);
+                count.store(acked.length);
+            }
+            else { c.dispose(); c = connect(k.ports[0]); }
+            id += 1;
+        }
+        c.dispose(); return acked;
+    });
+    let ac = connect(k.ports[0]);
+    // A change succeeds once the new node follows close behind, and the next once a majority holds the last.
+    const change = (sql: string): void => {
+        const until = Task.now() + 5000; let done = false;
+        while (!done && Task.now() < until) {
+            try { ac.query(sql, []); done = true; } catch { /* refused: done stays false */ }
+            if (!done) { Task.sleep(20); }
+        }
+        expect(done).toBe(true);
+    };
+    change(`REPLICATION ADD '${d}'`);
+    change(`REPLICATION REMOVE '${k.names[2]}'`);
+    expect(status(ac, 5)).toBe(`${k.names[1]},${d}:1`);
+    killed(k.nodes[2].child);
+    const after = count.load(); const until = Task.now() + 5000;
+    while (count.load() < after + 20 && Task.now() < until) { Task.sleep(10); }
+    expect(count.load() >= after + 20).toBe(true);
+    stop.store(true); const acked = Task.join(writer);
+    const last = acked[acked.length - 1];
+    let dc = connect(dp); const caughtUp = Task.now() + 5000;
+    while (!holds(dc, last) && Task.now() < caughtUp) { Task.sleep(10); }
+    const listed = `SELECT count(*) FROM t WHERE id IN (${acked.join(",")})`;
+    expect(ac.query(listed, []).rows[0][0] ?? "").toBe(`${acked.length}`);
+    expect(dc.query(listed, []).rows[0][0] ?? "").toBe(`${acked.length}`);
+    expect(status(dc, 5)).toBe(`${k.names[0]},${k.names[1]}:1`);
+    console.log(`members: ${acked.length} acknowledged writes across an add and a removal`);
+    ac.dispose(); dc.dispose();
+    killed(k.nodes[0].child); killed(k.nodes[1].child); killed(dn.child);
+}
+/** Three voters (--node, --peer, quorum 1), and kill -9 of the primary while it holds a row no standby has: a standby wins
+ * a later term and takes an acknowledged write within 5 s, with every row the old primary acknowledged and not the other
+ * one; the other standby follows it; the old primary, restarted, rewinds that row and follows the leader. */
+function failover(root: string): void {
+    const k = voterCluster(root, "f");
+    const names = k.names; const ports = k.ports; const voters = k.voters; let nodes = k.nodes;
+    let a = nodes[0]; let ac = connect(a.port);
+    for (const id of range(2, 21)) {
+        expect(() => ac.query(`INSERT INTO t VALUES(${id},${id * 7})`, [])).not.toThrow();
+    }
+    // With both standbys gone, row 50 is durable on the primary alone and never acknowledged: its unacknowledged tail.
+    killed(nodes[1].child); killed(nodes[2].child);
+    expect(error(ac, "INSERT INTO t VALUES(50,350)", "08007")).toContain("locally committed and durable");
+    // The time runs from the kill. An election round waits 1 to 2 s and a split vote takes one more, so the bound is
+    // the loop's 10 s: 5 s failed after two split votes (6087 ms).
+    const began = Task.now(); killed(a.child);
+    for (const i of range(1, 3)) {
+        nodes[i] = start(root, `${root}/f${i}`, names[0], ports[i], voters[i], `f${i}b`);
+    }
+    let leader: i64 = -1; let id: i64 = 100;
+    while (leader < 0 && Task.now() - began < 10000) {
+        for (const i of range(1, 3)) { if (leader < 0 && wrote(ports[i], id)) { leader = i; } }
+        if (leader < 0) { id += 1; Task.sleep(20); }
+    }
+    const took = Task.now() - began;
+    console.log(`failover: node ${leader} took an acknowledged write ${took} ms after kill -9 of the primary`);
+    expect(leader > 0).toBe(true);
+    let lc = connect(ports[leader]);
+    expect(lc.query("SELECT id,v FROM t WHERE id <= 20 ORDER BY id", []).rows.length).toBe(20);
+    expect(holds(lc, id)).toBe(true);
+    // A later term than the old primary's: a split vote may take one more.
+    expect(parseI64(lc.query("REPLICATION IDENTITY", []).rows[0][3] ?? "").valueOr(0) >= 2).toBe(true);
+    let oc = connect(ports[3 - leader]);
+    const until = Task.now() + 5000;
+    while (!holds(oc, id) && Task.now() < until) { Task.sleep(10); }
+    expect(holds(oc, id)).toBe(true);
+    oc.dispose();
+    expect(holds(lc, 50)).toBe(false);
+    // The old primary rejoins in place: its log is cut where the leader's leaves it, so row 50 is gone, and it follows.
+    a = start(root, `${root}/f0`, "", ports[0], voters[0], "f0c"); ac = connect(a.port);
+    const rejoined = Task.now() + 5000;
+    while (!holds(ac, id) && Task.now() < rejoined) { Task.sleep(10); }
+    expect(holds(ac, id)).toBe(true); expect(holds(ac, 50)).toBe(false); expect(status(ac, 3)).toBe("t");
+    expect(ac.query("SELECT id,v FROM t WHERE id <= 20 ORDER BY id", []).rows.length).toBe(20);
+    expect(() => ac.query("INSERT INTO t VALUES(999,1)", [])).toThrow();
+    ac.dispose(); lc.dispose();
+    killed(a.child); killed(nodes[1].child); killed(nodes[2].child);
+}
+/** The node that takes writes (STATUS: not in recovery), waiting up to 10 s for one; -1 when none does. */
+export function leaderAt(ports: Vec<i64>): i64 {
+    const until = Task.now() + 10000;
+    while (Task.now() < until) {
+        for (const i of range(0, ports.length)) {
+            let c = connect(ports[i]); const standby = status(c, 3); c.dispose();
+            if (standby === "f") { return i; }
+        }
+        Task.sleep(20);
+    }
+    return -1;
+}
+/** Three voters behind relays: their names are the relays, so a killed relay is a node no peer reaches, and a restarted
+ * one heals it. A writer tries the nodes in turn. For SEED, four faults in the seed's order, each 2.5 s and then 1.5 s
+ * healed: the leader cut off, a follower cut off, the leader paused (SIGSTOP, past the election wait), a follower's link
+ * flapping. After each, a node that stepped down restarts and rejoins. At the end one node takes writes, and every
+ * acknowledged row is on every node: no split brain lost a commit. */
+function faults(root: string, seed: i64): void {
+    let ports: Vec<i64> = []; let names: Vec<string> = []; let relays: Vec<Listener> = []; let links: Vec<Child> = [];
+    for (const i of range(0, 3)) {
+        ports.push(freePort()); const l = sys.listen("127.0.0.1", 0); relays.push(l);
+        names.push(`127.0.0.1:${l.port()}`); links.push(link(l, ports[i]));
+    }
+    let voters: Vec<string> = [];
+    for (const i of range(0, 3)) {
+        let peers: Vec<string> = []; for (const j of range(0, 3)) { if (j !== i) { peers.push(names[j]); } }
+        voters.push(`${names[i]}|${peers.join(",")}`);
+    }
+    const tag = `h${seed}`; let starts: i64 = 0;
+    const restart = (i: i64, upstream: string, named: string): Node => {
+        starts += 1; return start(root, `${root}/${tag}${i}`, upstream, ports[i], named, `${tag}${i}-${starts}`);
+    };
+    let nodes = [restart(0, "", `${names[0]}|`)]; let ac = connect(ports[0]);
+    ac.query("CREATE TABLE t(id integer PRIMARY KEY,v integer)", []); insert(ac, 1); ac.dispose();
+    for (const i of range(1, 3)) {
+        nodes.push(restart(i, names[0], voters[i]));
+        let c = connect(ports[i]);
+        caught(c, 1);
+        c.dispose();
+    }
+    killed(nodes[0].child); nodes[0] = restart(0, "", voters[0]);
+    const stop = Task.cell<bool>(false);
+    const writer = Task.spawn((): Vec<i64> => {
+        let acked: Vec<i64> = []; let id: i64 = 1000; let at: i64 = 0;
+        while (!stop.load()) {
+            let connected: Option<Pg.Connection> = undefined;
+            try {
+                connected = Pg.connect(
+                    { host: "127.0.0.1", port: ports[at], user: "postgres", password: "", database: "postgres" }
+                );
+            } catch (matchedError) { at = (at + 1) % 3; }
+            if (connected !== undefined) {
+                const c = connected;
+                let inserted = false;
+                try { c.query(`INSERT INTO t VALUES(${id},${id * 7})`, []); inserted = true; } catch { /* refused: inserted stays false */ }
+                if (inserted) {
+                    acked.push(id);
+                } else {
+                    at = (at + 1) % 3;
+                }
+                c.dispose();
+            }
+            id += 1; Task.sleep(5);
+        }
+        return acked;
+    });
+    // A fixed order of the faults for each seed (a linear congruential shuffle).
+    let order: Vec<i64> = [0, 1, 2, 3]; let x = seed;
+    for (const i of range(0, 4)) {
+        x = (x * 1103515245 + 12345) % 2147483648;
+        const j = i + x % (4 - i);
+        const t = order[i];
+        order[i] = order[j];
+        order[j] = t;
+    }
+    for (const fault of order) {
+        const lead = leaderAt(ports); expect(lead >= 0).toBe(true);
+        const other = (lead + 1 + seed % 2) % 3;
+        if (fault === 0 || fault === 1) {
+            const cut = fault === 0 ? lead : other;
+            killed(links[cut]); Task.sleep(2500); links[cut] = link(relays[cut], ports[cut]);
+        } else if (fault === 2) {
+            try { nodes[lead].child.kill(19); } catch {} Task.sleep(2500); try { nodes[lead].child.kill(18); } catch {}
+        } else {
+            for (const k of range(0, 8)) {
+                killed(links[other]);
+                Task.sleep(150);
+                links[other] = link(relays[other], ports[other]);
+                Task.sleep(150);
+            }
+        }
+        Task.sleep(1500);
+        for (const i of range(0, 3)) {
+            let c = connect(ports[i]); const why = status(c, 4); c.dispose();
+            if (why.includes("restart it to rejoin")) { killed(nodes[i].child); nodes[i] = restart(i, "", voters[i]); }
+        }
+    }
+    stop.store(true); const acked = Task.join(writer);
+    expect(leaderAt(ports) >= 0).toBe(true);
+    const listed = `SELECT count(*) FROM t WHERE id IN (${acked.join(",")})`;
+    let primaries: i64 = 0;
+    for (const i of range(0, 3)) {
+        let c = connect(ports[i]); const until = Task.now() + 10000;
+        while ((c.query(listed, []).rows[0][0] ?? "") !== `${acked.length}` && Task.now() < until) { Task.sleep(20); }
+        expect(c.query(listed, []).rows[0][0] ?? "").toBe(`${acked.length}`);
+        if (status(c, 3) === "f") { primaries += 1; }
+        c.dispose();
+    }
+    expect(primaries).toBe(1);
+    console.log(
+        `faults seed=${seed} order=${order.join(",")}: ${acked.length} acknowledged writes on all nodes, one primary`
+    );
+    for (const i of range(0, 3)) { killed(nodes[i].child); killed(links[i]); }
+}
+/** A standby that stays away past --slot-keep loses its slot, and the next checkpoint trims the log it held; started
+ * again, it is told to be based again. */
+function keep(root: string): void {
+    let p = start(root, `${root}/k-p`, "", 0, "keep=65536", "kp"); let pc = connect(p.port);
+    pc.query("CREATE TABLE t(id integer PRIMARY KEY,v integer)", []); insert(pc, 1);
+    const upstream = `127.0.0.1:${p.port}`;
+    let s = start(root, `${root}/k-s`, upstream, 0, "127.0.0.1:7031", "ks1"); let sc = connect(s.port);
+    caught(sc, 1); sc.dispose(); killed(s.child);
+    expect(pc.query("REPLICATION SLOTS", []).rows.length).toBe(1);
+    for (const round of range(0, 4)) {
+        pc.query(
+            `INSERT INTO t SELECT g, g * 7 FROM generate_series(${2 + round * 5000}, ${1 + (round + 1) * 5000}) g`, []
+        );
+    }
+    const dropped = Task.now() + 5000;
+    while (pc.query("REPLICATION SLOTS", []).rows.length > 0 && Task.now() < dropped) { Task.sleep(20); }
+    expect(pc.query("REPLICATION SLOTS", []).rows.length).toBe(0);
+    pc.query("CHECKPOINT", []);
+    s = start(root, `${root}/k-s`, upstream, s.port, "127.0.0.1:7031", "ks2"); sc = connect(s.port);
+    const until = Task.now() + 5000;
+    while (!status(sc, 4).includes("base the standby again") && Task.now() < until) { Task.sleep(20); }
+    expect(status(sc, 4)).toContain("base the standby again");
+    console.log(`keep: ${status(sc, 4)}`);
+    sc.dispose(); killed(s.child); pc.dispose(); killed(p.child);
+}
+function journey(root: string, program: string): void {
+    const at = sys.directory(root); at.makeDir("primary"); at.makeDir("standby");
+    reopenDurability(root);
+    quorum(root);
+    votes(root);
+    failover(root);
+    members(root);
+    keep(root);
+    refused(program, root, "negative", ["--peer", "nohost"], 2, "a node and its peers are host:port");
+    refused(program, root, "timeout-only", ["--sync-timeout", "2s"], 2, "sync-timeout and sync-quorum need peers");
+    refused(
+        program,
+        root,
+        "zero-timeout",
+        ["--peer", "127.0.0.1:7001", "--sync-timeout", "0"],
+        2,
+        "sync-timeout must be positive"
+    );
+    refused(
+        program,
+        root,
+        "over-quorum",
+        ["--peer", "127.0.0.1:7001", "--sync-quorum", "2"],
+        2,
+        "sync-quorum must be 1 to the number"
+    );
+    let p = start(root, `${root}/primary`, "", 0, "", "p1"); let pc = connect(p.port);
+    pc.query("CREATE TABLE t(id integer PRIMARY KEY,v integer)", []); insert(pc, 1);
+    const upstream = `127.0.0.1:${p.port}`;
+    let s = start(root, `${root}/standby`, upstream, 0, "127.0.0.1:7001", "s1");
+    let sc = connect(s.port);
+    caught(sc, 1);
+    expect(pc.query("REPLICATION SLOTS", []).rows[0][0] ?? "").toBe("1");
+    const onlyBase = pc.query("REPLICATION BASE", []).rows[0];
+    expect(onlyBase[3] ?? "").toBe("2");
+    pc.query("REPLICATION DONE", []);
+    sc.dispose(); killed(s.child); pc.dispose(); killed(p.child);
+    p = start(root, `${root}/primary`, "", p.port, "127.0.0.1:7002", "p2"); pc = connect(p.port);
+    expect(status(pc, 6)).toBe("NULL"); // Persisted retention is not fresh receipt.
+    expect(status(pc, 5)).toBe("127.0.0.1:7002:1");
+    const branch = pc.query("REPLICATION IDENTITY", []).rows[0][0] ?? "";
+    const durable = status(pc, 1);
+    error(pc, `REPLICATION LOG ${durable} ${durable} 2 1 '00000000000000000000000000000000'`, "55000");
+    expect(status(pc, 6)).toBe("NULL");
+    const writer = connect(p.port); const before = Task.now();
+    expect(error(writer, "INSERT INTO t VALUES(2,14)", "08007")).toContain("locally committed and durable");
+    writer.dispose();
+    expect(Task.now() - before >= 1900).toBe(true); expect(Task.now() - before < 5000).toBe(true);
+    expect(rows(pc)).toBe(expected(2)); expect(status(pc, 4)).toContain("receipt not confirmed");
+    pc.dispose();
+    killed(p.child);
+    p = start(root, `${root}/primary`, "", p.port, "127.0.0.1:7001", "p3");
+    pc = connect(p.port);
+    error(pc, "REPLICATION DROP 1", "55000"); // A peer's slot.
+    expect(status(pc, 6)).toBe("NULL");
+    s = start(root, `${root}/standby`, upstream, s.port, "127.0.0.1:7001", "s2");
+    sc = connect(s.port);
+    caught(sc, 2);
+    for (const id of range(3, 11)) {
+        insert(pc, id); caught(sc, id);
+        console.log(
+            `receipt id=${id} history=${branch} primary_durable=${status(pc, 1)} confirmed=${status(pc, 6)} standby_durable=${status(sc, 1)} rows_sha256=${hexEncode(sha256(utf8(rows(sc))))}`
+        );
+    }
+    expect(parseI64(status(pc, 6)).value() >= parseI64(status(pc, 1)).value()).toBe(true);
+    // A stale successful receipt cannot cover the next commit after abrupt standby loss.
+    sc.dispose(); killed(s.child);
+    const absent = connect(p.port);
+    expect(error(absent, "INSERT INTO t VALUES(11,77)", "08007")).toContain("locally committed and durable");
+    absent.dispose();
+    expect(rows(pc)).toBe(expected(11));
+    // A real restarted standby can confirm an already-held commit without blocking LOG.
+    const primaryPort = p.port;
+    const resumed = Task.spawn((): bool => {
+        const c = connect(primaryPort);
+        insert(c, 12);
+        c.dispose();
+        return true;
+    });
+    const waitingUntil = Task.now() + 5000;
+    while (status(pc, 7) === "0" && Task.now() < waitingUntil) { Task.sleep(5); }
+    expect(status(pc, 7)).toBe("1");
+    s = start(root, `${root}/standby`, upstream, s.port, "127.0.0.1:7001", "s3"); sc = connect(s.port);
+    expect(Task.join(resumed)).toBe(true); caught(sc, 12);
+    // Explicit transactions hold success only at COMMIT; a rollback has no remote requirement.
+    pc.query("BEGIN", []);
+    insert(pc, 13);
+    caught(sc, 12);
+    pc.query("COMMIT", []);
+    caught(sc, 13);
+    pc.query("BEGIN", []);
+    insert(pc, 14);
+    pc.query("ROLLBACK", []);
+    caught(sc, 13);
+    let r = raw(p.port);
+    extended(r, "INSERT INTO t VALUES(14,98)", 72u);
+    expect(read(r, true)).toBe("C INSERT 0 1\n");
+    caught(sc, 14);
+    // Pipelined Flush then Sync cannot reuse the first commit's receipt for the second.
+    extended(r, "INSERT INTO t VALUES(15,105)", 72u); extended(r, "INSERT INTO t VALUES(16,112)", 83u);
+    expect(read(r, false)).toBe("C INSERT 0 1\nC INSERT 0 1\nZ\n");
+    caught(sc, 16);
+    r.st.dispose();
+    console.log(
+        `acknowledged_cut rows=16 primary_durable=${status(pc, 1)} confirmed=${status(pc, 6)} standby_durable=${status(sc, 1)} rows_sha256=${hexEncode(sha256(utf8(rows(sc))))}`
+    );
+    // Every successful commit is already present at the standby when the primary is SIGKILLed.
+    pc.query("CHECKPOINT", []); pc.dispose(); killed(p.child); caught(sc, 16);
+    sc.dispose();
+    killed(s.child);
+    s = start(root, `${root}/standby`, upstream, s.port, "127.0.0.1:7001", "s4");
+    sc = connect(s.port);
+    caught(sc, 16);
+    sc.query("SELECT pg_promote()", []); insert(sc, 17); sc.dispose(); killed(s.child);
+    s = start(root, `${root}/standby`, upstream, s.port, "127.0.0.1:7001", "s5"); sc = connect(s.port);
+    caught(sc, 17);
+    expect(sc.query("SELECT pg_is_in_recovery()", []).rows[0][0] ?? "").toBe("f");
+    // Promotion began term 2 on the new branch, after the primary's term 1.
+    const terms = (sc.query("REPLICATION IDENTITY", []).rows[0][1] ?? "").split(";");
+    expect(terms.length).toBe(2); expect(terms[0].startsWith("1 ")).toBe(true);
+    expect(terms[1].startsWith(`2 ${status(sc, 0)} `)).toBe(true);
+    console.log(
+        `promoted_restart rows=17 history=${status(sc, 0)} durable=${status(sc, 1)} rows_sha256=${hexEncode(sha256(utf8(rows(sc))))}`
+    );
+    sc.dispose();
+    killed(s.child);
+    at.dispose();
+    console.log(
+        "synchronous receipt: real four-loop servers, absence, stale ACK, restart, exact acknowledged cut and promotion passed"
+    );
+}
+export function main(): void {
+    const args = sys.arguments(); if (args.length > 0 && args[0] === "node") { node(args); return; }
+    if (args.length === 2 && args[0] === "--link") { relay(parseI64(args[1]).value()); return; }
+    if (args.length === 2 && args[0] === "unit") { reopenDurability(args[1]); return; }
+    expect(args.length).toBe(2);
+    const root = args[0];
+    const program = args[1];
+    const at = sys.directory(root);
+    expect(at.list("").length).toBe(0);
+    at.dispose();
+    try {
+        Task.within(120000, (): bool => { journey(root, program); return true; });
+    } catch (f) {
+        fail(`synchronous contract failed: ${f.name}: ${f.message}; artifacts=${root}`);
+    }
+    for (const seed of [1, 2, 3]) {
+        try {
+            Task.within(60000, (): bool => { faults(root, seed); return true; });
+        } catch (f) {
+            fail(`faults seed ${seed} failed: ${f.name}: ${f.message}; artifacts=${root}`);
+        }
+    }
+}

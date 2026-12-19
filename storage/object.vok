@@ -1,0 +1,2170 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Object names are semantic catalog entries over the same immutable Store as
+// files. This owner is deterministic; only the volume journal publishes commands.
+import {writeU32LE, writeU64BE, lowerHex, asciiDigit} from "vok/text";
+import {Catalog, Cursor} from "./catalog.vok";
+import {Ordered, prefixEnd} from "./ordered.vok";
+import * as Crypto from "vok/crypto";
+import * as Memory from "vok/memory";
+import {reader, Reader, writeText, writeInt, seal, unseal} from "./codec.vok";
+// The versions of the object command (in the Raft log) and of the object state (in the volume snapshot).
+const COMMAND_MAGIC = b"GIZ-OBJECT-COMMAND-2\u0000"; const STATE_MAGIC = b"GIZ-OBJECT-STATE-3\u0000";
+/** The on-disk formats of this module. A test opens a committed store sample of every version. */
+import * as Store from "./store.vok";
+import {Durability, validate, receipts} from "./store.vok";
+import * as Access from "./access.vok";
+/** The most bytes of an encoded object snapshot. */
+export const MAX_SNAPSHOT: i64 = 8388608;
+/** Object owns semantic classification; Access maps intents to permissions. */
+function publicationActions(e: Entry): i64 {
+    let actions = Access.WRITE;
+    if (e.held) { actions = actions | Access.HOLD; }
+    if (e.retainUntil > 0) { actions = actions | Access.RETENTION; }
+    return actions;
+}
+/** The access intents of COMMAND by TENANT: what it does to which bucket and key. It fails when the tenant does not own
+ * its target. */
+export function commandIntents(state: State, tenant: string, command: Command): Vec<Access.Intent> throws string {
+    let intents: Vec<Access.Intent> = []; let owner = "";
+    switch (command.kind) {
+        case "bucket": {
+            const t = command.tenant;
+            const n = command.name;
+            owner = t;
+            intents.push({ actions: Access.BUCKET, bucket: n, key: "" });
+            break;
+        }
+        case "put": {
+            const t = command.tenant;
+            const e = command.entry;
+            owner = t;
+            intents.push({ actions: publicationActions(e), bucket: e.bucket, key: e.key });
+            break;
+        }
+        case "delete": {
+            const t = command.tenant;
+            const b = command.bucket;
+            const k = command.key;
+            owner = t;
+            intents.push({ actions: Access.DELETE, bucket: b, key: k });
+            break;
+        }
+        case "removeVersion": {
+            const t = command.tenant;
+            const b = command.bucket;
+            const k = command.key;
+            owner = t;
+            intents.push({ actions: Access.DELETE, bucket: b, key: k });
+            break;
+        }
+        case "setLegalHold": {
+            const t = command.tenant;
+            const b = command.bucket;
+            const k = command.key;
+            owner = t;
+            intents.push({ actions: Access.HOLD, bucket: b, key: k });
+            break;
+        }
+        case "extendRetention": {
+            const t = command.tenant;
+            const b = command.bucket;
+            const k = command.key;
+            owner = t;
+            intents.push({ actions: Access.RETENTION, bucket: b, key: k });
+            break;
+        }
+        case "beginUpload": {
+            const t = command.tenant; const e = command.entry;
+            owner = t;
+            intents.push({ actions: publicationActions(e), bucket: e.bucket, key: e.key }); break;
+        }
+        case "putPart": {
+            const t = command.tenant; const id = command.id;
+            owner = t;
+            const found = state.uploads.get(utf8(id));
+            if (found === undefined) { throw "NoSuchUpload"; }
+            const e = found.entry;
+            intents.push({ actions: Access.WRITE, bucket: e.bucket, key: e.key }); break;
+        }
+        case "completeUpload": {
+            const t = command.tenant; const id = command.id;
+            owner = t;
+            const found = state.uploads.get(utf8(id));
+            if (found === undefined) { throw "NoSuchUpload"; }
+            const row = found.entry;
+            intents.push({ actions: publicationActions(row) | Access.READ, bucket: row.bucket, key: row.key }); break;
+        }
+        case "abortUpload": {
+            const t = command.tenant; const id = command.id;
+            owner = t;
+            const found = state.uploads.get(utf8(id));
+            if (found === undefined) { throw "NoSuchUpload"; }
+            const e = found.entry;
+            intents.push({ actions: Access.WRITE, bucket: e.bucket, key: e.key }); break;
+        }
+        case "copy": {
+            const t = command.tenant;
+            const b = command.sourceBucket;
+            const k = command.sourceKey;
+            const e = command.entry;
+            owner = t;
+            intents.push({ actions: Access.READ, bucket: b, key: k });
+            intents.push({ actions: publicationActions(e), bucket: e.bucket, key: e.key }); break;
+        }
+    }
+    if (owner !== tenant) { throw "AccessDenied"; } return intents;
+}
+/** The access intents of the query Q. */
+export function queryIntents(q: Query): Vec<Access.Intent> {
+    let actions = Access.LIST;
+    if (q.kind === "search") { actions = actions | Access.READ; }
+    let key = q.prefix;
+    if (q.kind === "parts") { key = q.key; }
+    return [{ actions, bucket: q.bucket, key }];
+}
+/** The access intent of ACTIONS on KEY of BUCKET. It fails when ACTIONS is not a valid set. */
+export function viewIntents(bucket: string, key: string, actions: i64): Vec<Access.Intent> throws string {
+    if (actions <= 0 || actions > Access.ALL_ACTIONS) { throw "AccessDenied"; }
+    return [{ actions, bucket, key }];
+}
+/** Staging is destination scoped and cannot reserve bytes for a new semantic
+ * record after catalog admission has closed. Existing multipart names may
+ * replace bounded parts; final publication still checks the exact catalog. */
+export function stageIntents(
+    state: State, tenant: string, bucket: string, key: string
+): Vec<Access.Intent> throws string {
+    if (!authorized(state, tenant, bucket) || !validKey(key)) { throw "AccessDenied"; }
+    if (
+        snapshotBytes(state) >= MAX_SNAPSHOT
+            || (population(state) >= state.maxObjects && state.uploadPaths.prefixCount(pathKey(bucket, key)) === 0)
+    ) {
+        throw "InsufficientStorage";
+    }
+    return viewIntents(bucket, key, Access.WRITE);
+}
+/** A write/management projection keeps only condition/version descriptors.
+ * READ projections retain immutable manifests; byte delivery still requires
+ * the authority's principal-bound pin capability. */
+export function projectForIntent(
+    state: State, bucket: string, key: string, version: i64, uploadId: string, actions: i64
+): State throws string {
+    let projected = project(state, bucket, key, version, uploadId);
+    if ((actions & Access.READ) !== 0) { return projected; }
+    for (const rank of range(0, projected.entries.length)) {
+        const slot = projected.entries.slotAtRank(rank);
+        let e = projected.entries.getAtSlot(slot)!;
+        e.chunks = [];
+        e.size = 0;
+        e.metadata = [];
+        e.contentType = "";
+        assert(projected.entries.setAtSlot(slot, e));
+    }
+    for (const rank of range(0, projected.history.length)) {
+        const slot = projected.history.slotAtRank(rank);
+        let v = projected.history.getAtSlot(slot)!;
+        v.entry.chunks = [];
+        v.entry.size = 0;
+        v.entry.metadata = [];
+        v.entry.contentType = "";
+        assert(projected.history.setAtSlot(slot, v));
+    }
+    let uploadSlots = projected.uploads.cursor();
+    while (true) {
+        const uploadSlot = uploadSlots.nextSlot();
+        if (uploadSlot === undefined) { break; }
+        const slot = uploadSlot;
+        let u = projected.uploads.getAtSlot(slot)!;
+        u.entry.metadata = [];
+        u.entry.contentType = "";
+        for (const partRank of range(0, u.parts.length)) {
+            const partSlot = u.parts.slotAtRank(partRank);
+            let p = u.parts.getAtSlot(partSlot)!;
+            p.entry.chunks = [];
+            p.entry.size = 0;
+            p.entry.metadata = [];
+            p.entry.contentType = "";
+            assert(u.parts.setAtSlot(partSlot, p));
+        }
+        assert(projected.uploads.setAtSlot(slot, u));
+    }
+    projected.rootCount = 0; projected.encodedBytes = encodeState(projected).length; return projected;
+}
+
+/** A bucket and the tenant that owns it. */
+export type Bucket = { name: string; tenant: string; };
+/** An object: its bucket, key, chunks, size, ETag, type, metadata, time, version, and retention. */
+export type Entry = {
+    bucket: string;
+    key: string;
+    chunks: Vec<Store.Identity>;
+    size: i64;
+    etag: string;
+    contentType: string;
+    metadata: Vec<Metadata>;
+    modified: i64;
+    version: i64;
+    retainUntil: i64;
+    held: bool;
+};
+/** An object version, or a delete marker when DELETED. */
+export type Version = { entry: Entry; deleted: bool; };
+/** A user metadata entry of an object. */
+export type Metadata = { name: string; value: string; };
+/** A part of a multipart upload. */
+export type Part = { number: i64; entry: Entry; };
+/** A part number and its ETag, as a complete request lists them. */
+export type PartTag = { number: i64; etag: string; };
+/** A multipart upload: its id, the object that it makes, and its parts. */
+export type Upload = { id: string; entry: Entry; parts: Catalog<Part>; };
+/** Disposable mutation effects, never serialized or used as catalog authority.
+ * A missing roots value drops exactly one source; a present value replaces it. */
+export type RootChange = {source: string; roots: Option<Vec<Store.Identity>>;};
+/** The object catalog of a store: buckets, objects, delete markers, old versions and uploads, with their limits. */
+export type State = {
+    policy: Durability;
+    buckets: Catalog<Bucket>;
+    entries: Catalog<Entry>;
+    markers: Catalog<Entry>;
+    history: Catalog<Version>;
+    uploads: Catalog<Upload>;
+    sequence: i64;
+    maxObjects: i64;
+    maxChunks: i64;
+    rootCount: i64;
+    rootChanges: Vec<RootChange>;
+    encodedBytes: i64;
+    uploadPaths: Ordered;
+    pathNodes: i64;
+    pathSlots: i64;
+};
+/** The root source name of the object version ID. */
+export function versionSource(id: i64): string { return `2:version:${id}`; }
+/** The root source name of part NUMBER of the upload ID. */
+export function partSource(id: string, number: i64): string { return `2:part:${id}:${number}`; }
+/** Forgets the root changes that the last commands made. */
+export function clearRootChanges(state: mut State): void { state.rootChanges = []; }
+function rootVersion(state: mut State, entry: Entry): void {
+    state.rootChanges.push({ source: versionSource(entry.version), roots: entry.chunks });
+}
+/** Logical managed-path writes, not allocator credit or measured RSS. */
+export function pathWork(state: State): Vec<i64> {
+    let nodes = state.pathNodes;
+    let slots = state.pathSlots;
+    for (
+        const work of [
+            state.buckets.pathWork(),
+            state.entries.pathWork(),
+            state.markers.pathWork(),
+            state.history.pathWork(),
+            state.uploads.pathWork()
+        ]
+    ) {
+        nodes += work[0];
+        slots += work[1];
+    }
+    return [nodes, slots];
+}
+/** The bytes of the encoded snapshot of STATE. */
+export function snapshotBytes(state: State): i64 { return state.encodedBytes; }
+/** The canonical format uses fixed-width integer/count/checksum fields and a
+ * single byte for each history tag. Sequence/count/protection value changes
+ * cannot change their width; affected variable records use the wire writers. */
+const HISTORY_TAG_BYTES: i64 = 1;
+function changeSize(state: mut State, removed: i64, added: i64): bool {
+    if (
+        state.encodedBytes < 0
+            || state.encodedBytes > MAX_SNAPSHOT
+            || removed < 0
+            || added < 0
+            || removed > state.encodedBytes
+    ) {
+        return false;
+    }
+    const remaining = state.encodedBytes - removed;
+    if (added > MAX_SNAPSHOT - remaining) { return false; }
+    state.encodedBytes = remaining + added;
+    return true;
+}
+function dropUploadRoots(state: mut State, upload: Upload): bool {
+    if (!changeSize(state, uploadHeadBytes(upload), 0)) { return false; }
+    for (const partRank of range(0, upload.parts.length)) {
+        const part = upload.parts.at(partRank);
+        if (!changeSize(state, partBytes(part), 0)) { return false; }
+        state.rootCount -= part.entry.chunks.length;
+        state.rootChanges.push({ source: partSource(upload.id, part.number), roots: undefined });
+    }
+    return true;
+}
+/** A change of the object catalog: bucket, put, delete, version, retention, upload, part, complete, abort or copy. */
+export type Command =
+    | { kind: "bucket"; tenant: string; name: string; remove: bool; }
+    | { kind: "put"; tenant: string; entry: Entry; chunks: Vec<Store.Chunk>; baseVersion: i64; }
+    | { kind: "delete"; tenant: string; bucket: string; key: string; baseVersion: i64; modified: i64; }
+    | { kind: "removeVersion"; tenant: string; bucket: string; key: string; version: i64; now: i64; }
+    | { kind: "setLegalHold"; tenant: string; bucket: string; key: string; version: i64; held: bool; }
+    | { kind: "extendRetention"; tenant: string; bucket: string; key: string; version: i64; retainUntil: i64; }
+    | { kind: "beginUpload"; tenant: string; id: string; entry: Entry; }
+    | { kind: "putPart"; tenant: string; id: string; part: Part; chunks: Vec<Store.Chunk>; }
+    | {
+        kind: "completeUpload";
+        tenant: string;
+        id: string;
+        parts: Vec<PartTag>;
+        baseVersion: i64;
+        etag: string;
+        modified: i64;
+    }
+    | { kind: "abortUpload"; tenant: string; id: string; }
+    | {
+        kind: "copy";
+        tenant: string;
+        sourceBucket: string;
+        sourceKey: string;
+        sourceVersion: i64;
+        entry: Entry;
+        baseVersion: i64;
+    };
+/** What a command gave: its HTTP status and S3 code, and the ETag, version and time of the object. */
+export type Outcome = { status: i64; code: string; etag: string; version: i64; modified: i64; };
+/** Snapshots and native responses use the same bounded semantic outcome codec. */
+export function writeOutcome(out: mut bytes, result: Outcome): void {
+    writeInt(out, result.status);
+    writeText(out, result.code);
+    writeText(out, result.etag);
+    writeInt(out, result.version);
+    writeInt(out, result.modified);
+}
+/** The next outcome of the reader. */
+export function Reader.objectOutcome(self: mut Reader): Outcome {
+    const status = self.int64();
+    const code = self.textWithin(128);
+    const etag = self.textWithin(64);
+    const version = self.int64();
+    const modified = self.int64();
+    if (
+        status < 100
+            || status > 599
+            || version < 0
+            || modified < 0
+            || code.includes("\u0000")
+            || etag.includes("\u0000")
+    ) {
+        self.bad = true;
+    }
+    return { status, code, etag, version, modified };
+}
+function outcome(status: i64, code: string): Outcome { return { status, code, etag: "", version: 0, modified: 0 }; }
+/** An empty catalog with POLICY and its limits. It fails when POLICY is not valid. */
+export function newState(policy: Durability, maxObjects: i64, maxChunks: i64): State throws string {
+    validate(policy);
+    // Count budgets are independent of exact canonical 8 MiB snapshot admission.
+    if (maxObjects < 1 || maxObjects > 4096 || maxChunks < 1 || maxChunks > 65536) {
+        throw "invalid object catalog admission";
+    }
+    let state: State = {
+        policy,
+        buckets: new Catalog<Bucket>(true),
+        entries: new Catalog<Entry>(true),
+        markers: new Catalog<Entry>(true),
+        history: new Catalog<Version>(true),
+        uploads: new Catalog<Upload>(false),
+        sequence: 0,
+        maxObjects,
+        maxChunks,
+        rootCount: 0,
+        rootChanges: [],
+        encodedBytes: 0,
+        uploadPaths: new Ordered(),
+        pathNodes: 0,
+        pathSlots: 0
+    };
+    state.encodedBytes = encodeState(state).length;
+    return state;
+}
+/** Whether NAME is a valid S3 bucket name. */
+export function validBucket(name: string): bool {
+    if (
+        name.byteLength < 3 || name.byteLength > 63 || name.includes("..") || name.includes(".-") || name.includes("-.")
+    ) {
+        return false;
+    }
+    const data = utf8(name); let nonNumeric = false;
+    for (const i of range(0, data.length)) {
+        const c = data[i]; const letter = c >= 97u && c <= 122u; const digit = asciiDigit(c);
+        if (!letter && !digit && c !== 45u && c !== 46u) { return false; }
+        if ((i === 0 || i === data.length - 1) && !letter && !digit) { return false; }
+        if (letter || c === 45u) { nonNumeric = true; }
+    }
+    return nonNumeric;
+}
+/** Whether KEY is a valid object key (1 to 1024 bytes). */
+export function validKey(key: string): bool {
+    if (key.byteLength < 1 || key.byteLength > 1024) { return false; }
+    // XML listings cannot represent these controls; refuse them explicitly.
+    for (const c of utf8(key)) { if (c < 32u || c === 127u) { return false; } }
+    return true;
+}
+function bucketKey(bucket: string): bytes { let out = b""; writeText(out, bucket); return out; }
+function queryPrefix(bucket: string, prefix: string): bytes { return bucketKey(bucket) + utf8(prefix); }
+/** The catalog key of KEY in BUCKET. */
+export function pathKey(bucket: string, key: string): bytes { return queryPrefix(bucket, key) + b"\u0000"; }
+/** NUMBER as 8 big-endian bytes, which order as the numbers do. */
+export function numberKey(number: i64): bytes { let out = b""; writeU64BE(out, u64(number)); return out; }
+function versionKey(bucket: string, key: string, id: i64): bytes {
+    return pathKey(bucket, key) + numberKey(9223372036854775807 - id);
+}
+function uploadKey(upload: Upload): bytes { return pathKey(upload.entry.bucket, upload.entry.key) + utf8(upload.id); }
+function addUpload(state: mut State, upload: Upload): void {
+    state.uploads.put(utf8(upload.id), upload);
+    state.uploadPaths.put(uploadKey(upload), state.uploads.slot(utf8(upload.id))!);
+    state.pathNodes += state.uploadPaths.directoryNodes;
+    state.pathSlots += state.uploadPaths.directorySlots;
+}
+function removeUpload(state: mut State, upload: Upload): void {
+    state.uploads.remove(utf8(upload.id));
+    state.uploadPaths.remove(uploadKey(upload));
+    state.pathNodes += state.uploadPaths.directoryNodes;
+    state.pathSlots += state.uploadPaths.directorySlots;
+}
+function bucketAt(state: State, name: string): i64 {
+    const slot = state.buckets.slot(utf8(name));
+    if (slot !== undefined) { return slot; }
+    return -1;
+}
+/** Whether TENANT owns BUCKET in this store. */
+export function authorized(state: State, tenant: string, bucket: string): bool {
+    const found = state.buckets.get(utf8(bucket));
+    return (found !== undefined) && tenant === state.policy.tenant && found.tenant === tenant;
+}
+/** The slot of the current object KEY of BUCKET, or -1. */
+export function find(state: State, bucket: string, key: string): i64 {
+    const slot = state.entries.slot(pathKey(bucket, key));
+    if (slot !== undefined) { return slot; }
+    return -1;
+}
+function markerAt(state: State, bucket: string, key: string): i64 {
+    const slot = state.markers.slot(pathKey(bucket, key));
+    if (slot !== undefined) { return slot; }
+    return -1;
+}
+/** The version of the current object or delete marker KEY of BUCKET, or 0. */
+export function version(state: State, bucket: string, key: string): i64 {
+    const current = state.entries.get(pathKey(bucket, key));
+    if (current !== undefined) { return current.version; }
+    const marker = state.markers.get(pathKey(bucket, key));
+    if (marker !== undefined) { return marker.version; }
+    return 0;
+}
+/** The version ID of KEY in BUCKET, current or old. It fails with AccessDenied or NoSuchVersion. */
+export function getVersion(
+    state: State, tenant: string, bucket: string, key: string, id: i64
+): Version throws string {
+    if (!authorized(state, tenant, bucket)) { throw "AccessDenied"; }
+    if (id <= 0) { throw "NoSuchVersion"; }
+    const current = state.entries.get(pathKey(bucket, key));
+    if (current !== undefined && current.version === id) { return { entry: current, deleted: false }; }
+    const marker = state.markers.get(pathKey(bucket, key));
+    if (marker !== undefined && marker.version === id) { return { entry: marker, deleted: true }; }
+    const old = state.history.get(versionKey(bucket, key, id));
+    if (old !== undefined) { return old; }
+    throw "NoSuchVersion";
+}
+/** One bounded query owner over canonical indexes. Summaries never include
+ * immutable manifests; normal pages inspect only matching index candidates. */
+export type Position = {key: string; version: i64; upload: string; part: i64;};
+/** A list query: its kind, bucket, prefix and delimiter, where it starts, its limits, and its filters. */
+export type Query = {
+    kind: string;
+    bucket: string;
+    prefix: string;
+    delimiter: string;
+    after: Position;
+    limit: i64;
+    budget: i64;
+    terms: Vec<Metadata>;
+    history: bool;
+    uploadId: string;
+    key: string;
+};
+/** One row of a list page: an object, version, upload or part, or a common prefix (GROUP). */
+export type Summary = {
+    key: string;
+    version: i64;
+    deleted: bool;
+    latest: bool;
+    etag: string;
+    size: i64;
+    modified: i64;
+    upload: string;
+    part: i64;
+    group: bool;
+};
+/** A page of a list query, where the next page starts, and what the page cost. */
+export type Page = {
+    rows: Vec<Summary>;
+    next: Position;
+    truncated: bool;
+    examined: i64;
+    sequence: i64;
+    copies: i64;
+    domains: i64;
+};
+/** A query of KIND on BUCKET with the default limits (1000 rows). */
+export function newQuery(kind: string, bucket: string): Query {
+    return {
+        kind,
+        bucket,
+        prefix: "",
+        delimiter: "",
+        after: { key: "", version: 0, upload: "", part: 0 },
+        limit: 1000,
+        budget: 4096,
+        terms: [],
+        history: false,
+        uploadId: "",
+        key: ""
+    };
+}
+function validQuery(q: Query): bool {
+    if (q.kind === "buckets") {
+        return q.bucket.byteLength === 0
+            && q.prefix.byteLength === 0
+            && q.after.key.byteLength <= 63
+            && q.limit >= 0
+            && q.limit <= 1000
+            && q.budget >= 1
+            && q.budget <= 4096;
+    }
+    if (
+        !validBucket(q.bucket)
+            || q.prefix.byteLength > 65536
+            || q.delimiter.byteLength > 1024
+            || q.after.key.byteLength > 65536
+            || q.after.version < 0
+            || q.after.upload.byteLength > 65536
+            || q.after.part < 0
+            || q.after.part > 10000
+            || q.limit < 0
+            || q.limit > 1000
+            || q.budget < 1
+            || q.budget > 4096
+            || q.terms.length > 64
+            || q.uploadId.byteLength > 65536
+            || q.key.byteLength > 1024
+    ) {
+        return false;
+    }
+    if (
+        q.kind !== "list" && q.kind !== "versions" && q.kind !== "uploads" && q.kind !== "parts" && q.kind !== "search"
+    ) {
+        return false;
+    }
+    if (q.kind === "parts" && (!validKey(q.key) || q.uploadId.byteLength > 65536)) { return false; }
+    let bytes: i64 = 0;
+    for (const term of q.terms) { bytes += term.name.byteLength + term.value.byteLength; }
+    return bytes <= 262144;
+}
+function summary(state: State, v: Version): Summary {
+    const e = v.entry;
+    return {
+        key: e.key,
+        version: e.version,
+        deleted: v.deleted,
+        latest: version(state, e.bucket, e.key) === e.version,
+        etag: e.etag,
+        size: e.size,
+        modified: e.modified,
+        upload: "",
+        part: 0,
+        group: false
+    };
+}
+function position(row: Summary): Position {
+    return { key: row.key, version: row.version, upload: row.upload, part: row.part };
+}
+function addRow(page: mut Page, row: Summary, limit: i64): bool {
+    if (page.rows.length === limit) { page.truncated = true; return false; }
+    page.rows.push(row);
+    page.next = position(row);
+    return true;
+}
+/** A common prefix is one logical result in every namespace listing. Seeking
+ * beyond its encoded interval skips versions, delete markers and upload IDs
+ * together; a large directory never consumes the candidate budget repeatedly. */
+function commonPrefix(q: Query, key: string): Option<string> {
+    if (
+        q.delimiter.byteLength === 0
+            || !key.startsWith(q.prefix)
+            || (q.kind !== "list" && q.kind !== "versions" && q.kind !== "uploads")
+    ) {
+        return undefined;
+    }
+    const at = key.byteSlice(q.prefix.byteLength, key.byteLength).byteIndexOf(q.delimiter);
+    if (at < 0) { return undefined; }
+    return key.byteSlice(0, q.prefix.byteLength + at + q.delimiter.byteLength);
+}
+function grouped(q: Query, row: Summary): Summary {
+    const prefix = commonPrefix(q, row.key);
+    if (prefix === undefined) { return row; }
+    return {
+        key: prefix,
+        version: 0,
+        deleted: false,
+        latest: false,
+        etag: "",
+        size: 0,
+        modified: 0,
+        upload: "",
+        part: 0,
+        group: true
+    };
+}
+function resumeKey(q: Query, key: bytes): bytes {
+    const group = commonPrefix(q, q.after.key);
+    if (group === undefined) { return key; }
+    return prefixEnd(queryPrefix(q.bucket, group))!;
+}
+function matches(e: Entry, terms: Vec<Metadata>): bool {
+    for (const term of terms) {
+        let found = false;
+        for (const m of e.metadata) { if (m.name === term.name && m.value === term.value) { found = true; break; } }
+        if (!found) { return false; }
+    }
+    return true;
+}
+type VersionCursor = {entries: Ref<Cursor<Entry>>; markers: Ref<Cursor<Entry>>; history: Ref<Cursor<Version>>;};
+function asVersion(entry: Option<Entry>, deleted: bool): Option<Version> {
+    if (entry === undefined) { return undefined; }
+    return Version(entry, deleted);
+}
+function versionCursor(state: State, q: Query): VersionCursor {
+    const prefix = queryPrefix(q.bucket, q.prefix);
+    let entries = state.entries.keyed(prefix);
+    let markers = state.markers.keyed(prefix);
+    let history = state.history.keyed(prefix);
+    if (q.after.key.byteLength > 0) {
+        const exact = pathKey(q.bucket, q.after.key);
+        if (q.after.version > 0) {
+            const inclusive = queryPrefix(q.bucket, q.after.key);
+            entries = state.entries.keyedAfter(prefix, inclusive);
+            markers = state.markers.keyedAfter(prefix, inclusive);
+            history = state.history.keyedAfter(prefix, versionKey(q.bucket, q.after.key, q.after.version));
+        } else {
+            entries = state.entries.keyedAfter(prefix, exact);
+            markers = state.markers.keyedAfter(prefix, exact);
+            history = state.history.keyedAfter(prefix, prefixEnd(exact)!);
+        }
+    }
+    if (q.after.key.byteLength > 0 && q.after.version > 0) {
+        let probe = entries;
+        const a = probe.next();
+        if (a !== undefined && a.key === q.after.key && a.version >= q.after.version) { entries = probe; }
+        probe = markers;
+        const b = probe.next();
+        if (b !== undefined && b.key === q.after.key && b.version >= q.after.version) { markers = probe; }
+    }
+    const group = commonPrefix(q, q.after.key);
+    if (group !== undefined) {
+        const end = resumeKey(q, prefix);
+        entries = state.entries.keyedAfter(prefix, end);
+        markers = state.markers.keyedAfter(prefix, end);
+        history = state.history.keyedAfter(prefix, end);
+    }
+    return { entries: Memory.create(entries), markers: Memory.create(markers), history: Memory.create(history) };
+}
+function earlier(a: Version, b: Version): bool {
+    if (a.entry.key === b.entry.key) { return a.entry.version > b.entry.version; }
+    return a.entry.key < b.entry.key;
+}
+function VersionCursor.next(self: mut VersionCursor): Option<Version> {
+    let entries = Memory.load(self.entries);
+    let markers = Memory.load(self.markers);
+    let history = Memory.load(self.history);
+    const a = asVersion(entries.next(), false);
+    const b = asVersion(markers.next(), true);
+    const c = history.next();
+    let selected: i64 = -1;
+    let best: Option<Version> = undefined;
+    for (const i of range(0, 3)) {
+        let v = a;
+        if (i === 1) { v = b; }
+        if (i === 2) { v = c; }
+        if (v !== undefined && (best === undefined || earlier(v, best))) { selected = i; best = v; }
+    }
+    if (selected === 0) { self.entries = Memory.create(entries); }
+    if (selected === 1) { self.markers = Memory.create(markers); }
+    if (selected === 2) { self.history = Memory.create(history); }
+    return best;
+}
+/** The buckets of the tenant after `q.after.key` that `listed` admits, in name order. */
+export function bucketPage(
+    state: State, tenant: string, q: Query, listed: (bucket: string) => bool
+): Page throws string {
+    if (q.kind !== "buckets" || !validQuery(q)) { throw "InvalidArgument"; }
+    let page: Page = {
+        rows: [],
+        next: { key: "", version: 0, upload: "", part: 0 },
+        truncated: false,
+        examined: 0,
+        sequence: state.sequence,
+        copies: state.policy.copies,
+        domains: state.policy.domains
+    };
+    if (q.limit === 0) { return page; }
+    let cursor = state.buckets.keyedAfter(b"", utf8(q.after.key));
+    if (q.after.key.byteLength === 0) { cursor = state.buckets.cursor(); }
+    while (page.examined < q.budget) {
+        const next = cursor.next();
+        if (next === undefined) { return page; }
+        page.examined += 1;
+        const bucket = next;
+        if (bucket.tenant !== tenant || tenant !== state.policy.tenant || !listed(bucket.name)) {
+            page.next = { key: bucket.name, version: 0, upload: "", part: 0 };
+            continue;
+        }
+        if (
+            !addRow(
+                page,
+                {
+                    key: bucket.name,
+                    version: 0,
+                    deleted: false,
+                    latest: false,
+                    etag: "",
+                    size: 0,
+                    modified: 0,
+                    upload: "",
+                    part: 0,
+                    group: false
+                },
+                q.limit
+            )
+        ) {
+            return page;
+        }
+    }
+    page.truncated = true; return page;
+}
+/** The page of Q for TENANT. It fails when Q is not valid or TENANT does not own its bucket. */
+export function queryPage(state: State, tenant: string, q: Query): Page throws string {
+    if (!validQuery(q)) { throw "InvalidArgument"; }
+    if (!authorized(state, tenant, q.bucket)) { throw "AccessDenied"; }
+    let page: Page = {
+        rows: [],
+        next: { key: "", version: 0, upload: "", part: 0 },
+        truncated: false,
+        examined: 0,
+        sequence: state.sequence,
+        copies: state.policy.copies,
+        domains: state.policy.domains
+    };
+    let selectedUpload: Option<Upload> = undefined;
+    if (q.kind === "parts") { selectedUpload = upload(state, tenant, q.bucket, q.key, q.uploadId); }
+    if (q.limit === 0) { return page; }
+    const prefix = queryPrefix(q.bucket, q.prefix);
+    if (q.kind === "list" || (q.kind === "search" && !q.history)) {
+        let cursor = state.entries.keyedAfter(prefix, resumeKey(q, pathKey(q.bucket, q.after.key)));
+        if (q.after.key.byteLength === 0) { cursor = state.entries.keyed(prefix); }
+        while (page.examined < q.budget) {
+            const next = cursor.next();
+            if (next === undefined) { return page; }
+            page.examined += 1;
+            const e = next;
+            if (!e.key.startsWith(q.prefix)) { continue; }
+            let row = summary(state, { entry: e, deleted: false });
+            row = grouped(q, row);
+            if (row.group) {
+                const end = prefixEnd(queryPrefix(q.bucket, row.key))!;
+                cursor = state.entries.keyedAfter(prefix, end);
+            }
+            if (row.key <= q.after.key) { continue; }
+            if (q.kind === "search" && !matches(e, q.terms)) {
+                page.next = { key: e.key, version: e.version, upload: "", part: 0 };
+                continue;
+            }
+            if (!addRow(page, row, q.limit)) { return page; }
+        }
+    } else if (q.kind === "versions" || q.kind === "search") {
+        let cursor = versionCursor(state, q);
+        while (page.examined < q.budget) {
+            const next = cursor.next();
+            if (next === undefined) { return page; }
+            page.examined += 1;
+            const v = next;
+            if (!v.entry.key.startsWith(q.prefix)) { continue; }
+            if (q.kind === "search" && (v.deleted || !matches(v.entry, q.terms))) {
+                page.next = { key: v.entry.key, version: v.entry.version, upload: "", part: 0 };
+                continue;
+            }
+            const row = grouped(q, summary(state, v));
+            if (row.group) {
+                let continued = q;
+                continued.after = position(row);
+                cursor = versionCursor(state, continued);
+                if (row.key <= q.after.key) { continue; }
+            }
+            if (!addRow(page, row, q.limit)) { return page; }
+        }
+    } else if (q.kind === "uploads") {
+        let start = prefix;
+        if (q.after.key.byteLength > 0) {
+            if (q.after.upload.byteLength > 0) {
+                start = pathKey(q.bucket, q.after.key) + utf8(q.after.upload) + b"\u0000";
+            } else {
+                start = prefixEnd(pathKey(q.bucket, q.after.key))!;
+            }
+            start = resumeKey(q, start);
+            if (start < prefix) { start = prefix; }
+        }
+        let at = state.uploadPaths.seek(start);
+        while (page.examined < q.budget) {
+            if (at.node < 0 || state.uploadPaths.keyAt(at).indexOf(prefix, 0) !== 0) { return page; }
+            const u = state.uploads.getAtSlot(state.uploadPaths.valAt(at))!;
+            at = state.uploadPaths.next(at);
+            page.examined += 1;
+            if (!u.entry.key.startsWith(q.prefix)) { continue; }
+            const e = u.entry;
+            const row = grouped(
+                q,
+                {
+                    key: e.key,
+                    version: 0,
+                    deleted: false,
+                    latest: false,
+                    etag: "",
+                    size: 0,
+                    modified: e.modified,
+                    upload: u.id,
+                    part: 0,
+                    group: false
+                }
+            );
+            if (row.group) {
+                at = state.uploadPaths.seek(prefixEnd(queryPrefix(q.bucket, row.key))!);
+                if (row.key <= q.after.key) { continue; }
+            }
+            if (!addRow(page, row, q.limit)) { return page; }
+        }
+    } else {
+        const u = selectedUpload!;
+        let cursor = u.parts.keyedAfter(b"", numberKey(q.after.part));
+        while (page.examined < q.budget) {
+            const next = cursor.next();
+            if (next === undefined) { return page; }
+            page.examined += 1;
+            const p = next;
+            const e = p.entry;
+            const row: Summary = {
+                key: q.key,
+                version: 0,
+                deleted: false,
+                latest: false,
+                etag: e.etag,
+                size: e.size,
+                modified: e.modified,
+                upload: q.uploadId,
+                part: p.number,
+                group: false
+            };
+            if (!addRow(page, row, q.limit)) { return page; }
+        }
+    } page.truncated = true; return page;
+}
+function writePosition(out: mut bytes, p: Position): void {
+    writeText(out, p.key);
+    writeInt(out, p.version);
+    writeText(out, p.upload);
+    writeInt(out, p.part);
+}
+function Reader.position(self: mut Reader, maximum: i64): Position {
+    return {
+        key: self.textWithin(maximum), version: self.int64(), upload: self.textWithin(maximum), part: self.int64()
+    };
+}
+/** The encoding of Q. */
+export function encodeQuery(q: Query): bytes {
+    let out = b"GIZ-OBJECT-QUERY-1\u0000";
+    writeText(out, q.kind);
+    writeText(out, q.bucket);
+    writeText(out, q.prefix);
+    writeText(out, q.delimiter);
+    writePosition(out, q.after);
+    writeInt(out, q.limit);
+    writeInt(out, q.budget);
+    writeU32LE(out, u64(q.terms.length));
+    for (const m of q.terms) { writeText(out, m.name); writeText(out, m.value); }
+    if (q.history) { out.push(1u); } else { out.push(0u); }
+    writeText(out, q.uploadId);
+    writeText(out, q.key);
+    seal(out);
+    return out;
+}
+/** The query of DATA. It fails when the encoding is not valid. */
+export function decodeQuery(data: bytes): Query throws string {
+    if (data.length > 524288) { throw "InvalidArgument"; }
+    const raw = unseal(data);
+    if (raw === undefined) { throw "InvalidArgument"; }
+    const body = raw;
+    const magic = b"GIZ-OBJECT-QUERY-1\u0000";
+    if (body.length < magic.length || body.slice(0, magic.length) !== magic) { throw "InvalidArgument"; }
+    let r = reader(body);
+    r.at = magic.length;
+    const kind = r.textWithin(16);
+    const bucket = r.textWithin(63);
+    let q = new Query(kind, bucket);
+    q.prefix = r.textWithin(65536);
+    q.delimiter = r.textWithin(1024);
+    q.after = r.position(65536);
+    q.limit = r.int64();
+    q.budget = r.int64();
+    const count = r.count(8);
+    if (count > 64) { throw "InvalidArgument"; }
+    for (const i of range(0, count)) {
+        const name = r.textWithin(128);
+        q.terms.push({ name, value: r.textWithin(262144) });
+    }
+    const history = r.byte();
+    q.history = history === 1u;
+    q.uploadId = r.textWithin(65536);
+    q.key = r.textWithin(1024);
+    if (history > 1u || r.bad || !r.done() || !validQuery(q)) { throw "InvalidArgument"; }
+    return q;
+}
+function writeSummary(out: mut bytes, row: Summary): void {
+    writeText(out, row.key);
+    writeInt(out, row.version);
+    if (row.deleted) { out.push(1u); } else { out.push(0u); }
+    if (row.latest) { out.push(1u); } else { out.push(0u); }
+    writeText(out, row.etag);
+    writeInt(out, row.size);
+    writeInt(out, row.modified);
+    writeText(out, row.upload);
+    writeInt(out, row.part);
+    if (row.group) { out.push(1u); } else { out.push(0u); }
+}
+function Reader.summary(self: mut Reader): Summary {
+    const key = self.textWithin(1024);
+    const version = self.int64();
+    const deleted = self.byte();
+    const latest = self.byte();
+    const etag = self.textWithin(64);
+    const size = self.int64();
+    const modified = self.int64();
+    const upload = self.textWithin(64);
+    const part = self.int64();
+    const group = self.byte();
+    if (
+        deleted > 1u || latest > 1u || group > 1u || version < 0 || size < 0 || modified < 0 || part < 0 || part > 10000
+    ) {
+        self.bad = true;
+    }
+    return {
+        key,
+        version,
+        deleted: deleted === 1u,
+        latest: latest === 1u,
+        etag,
+        size,
+        modified,
+        upload,
+        part,
+        group: group === 1u
+    };
+}
+/** The encoding of PAGE. */
+export function encodePage(page: Page): bytes {
+    let out = b"GIZ-OBJECT-PAGE-1\u0000";
+    writeInt(out, page.sequence);
+    writeInt(out, page.copies);
+    writeInt(out, page.domains);
+    writeInt(out, page.examined);
+    if (page.truncated) { out.push(1u); } else { out.push(0u); }
+    writePosition(out, page.next);
+    writeU32LE(out, u64(page.rows.length));
+    for (const row of page.rows) { writeSummary(out, row); }
+    seal(out);
+    return out;
+}
+/** The page of DATA. It fails when the encoding is not valid. */
+export function decodePage(data: bytes): Page throws string {
+    if (data.length > 4194304) { throw "invalid object query page"; }
+    const raw = unseal(data);
+    if (raw === undefined) { throw "invalid object query page"; }
+    const body = raw;
+    const magic = b"GIZ-OBJECT-PAGE-1\u0000";
+    if (body.length < magic.length || body.slice(0, magic.length) !== magic) {
+        throw "invalid object query page";
+    }
+    let r = reader(body);
+    r.at = magic.length;
+    const sequence = r.int64();
+    const copies = r.int64();
+    const domains = r.int64();
+    const examined = r.int64();
+    const truncated = r.byte();
+    const after = r.position(1024);
+    const count = r.count(43);
+    if (count > 1000) { throw "invalid object query page"; }
+    let rows: Vec<Summary> = [];
+    for (const i of range(0, count)) { rows.push(r.summary()); }
+    if (
+        r.bad
+            || !r.done()
+            || truncated > 1u
+            || sequence < 0
+            || copies < 1
+            || copies > 32
+            || domains < 1
+            || domains > copies
+            || examined < 0
+            || examined > 4096
+            || after.version < 0
+            || after.part < 0
+            || after.part > 10000
+    ) {
+        throw "invalid object query page";
+    }
+    return { rows, next: after, truncated: truncated === 1u, examined, sequence, copies, domains };
+}
+/** The shared GC owner sees every current and historical immutable root. */
+export function roots(state: State): Vec<Store.Identity> {
+    let out: Vec<Store.Identity> = [];
+    for (const eRank of range(0, state.entries.length)) {
+        const e = state.entries.at(eRank);
+        for (const blob of e.chunks) { out.push(blob); }
+    }
+    for (const vRank of range(0, state.history.length)) {
+        const v = state.history.at(vRank);
+        for (const blob of v.entry.chunks) { out.push(blob); }
+    }
+    for (const uRank of range(0, state.uploads.length)) {
+        const u = state.uploads.at(uRank);
+        for (const pRank of range(0, u.parts.length)) {
+            const p = u.parts.at(pRank);
+            for (const blob of p.entry.chunks) { out.push(blob); }
+        }
+    }
+    return out;
+}
+/** The upload ID of KEY in BUCKET. It fails with AccessDenied or NoSuchUpload. */
+export function upload(state: State, tenant: string, bucket: string, key: string, id: string): Upload throws string {
+    if (!authorized(state, tenant, bucket)) { throw "AccessDenied"; }
+    const found = state.uploads.get(utf8(id));
+    if (found !== undefined && found.entry.bucket === bucket && found.entry.key === key) { return found; }
+    throw "NoSuchUpload";
+}
+function uploadAt(state: State, id: string): i64 {
+    const slot = state.uploads.slot(utf8(id));
+    if (slot !== undefined) { return slot; }
+    return -1;
+}
+/** Select the exact acknowledged parts. Completion never trusts client-supplied
+ * manifests; the committed staging catalog is the only byte reference owner. */
+export function selected(u: Upload, tags: Vec<PartTag>): Vec<Part> throws string {
+    if (tags.length < 1 || tags.length > 10000) { throw "InvalidRequest"; }
+    let out: Vec<Part> = [];
+    let previous: i64 = 0;
+    let count: i64 = 0;
+    for (const i of range(0, tags.length)) {
+        const tag = tags[i];
+        if (tag.number <= previous) { throw "InvalidPartOrder"; }
+        previous = tag.number;
+        const found = u.parts.get(numberKey(tag.number));
+        if (found === undefined || found.entry.etag !== tag.etag) { throw "InvalidPart"; }
+        const part = found;
+        if (part.entry.chunks.length > 65536 - count) { throw "EntityTooLarge"; }
+        count += part.entry.chunks.length;
+        let size: i64 = 0;
+        for (const blob of part.entry.chunks) {
+            if (!Store.valid(blob) || blob.length === 0 || blob.length > part.entry.size - size) {
+                throw "InvalidPart";
+            }
+            size += blob.length;
+        }
+        if (size !== part.entry.size) { throw "InvalidPart"; }
+        if (i < tags.length - 1 && size < 5242880) { throw "EntityTooSmall"; }
+        out.push(part);
+    }
+    return out;
+}
+/** The current object KEY of BUCKET. It fails with AccessDenied or NoSuchKey. */
+export function get(state: State, tenant: string, bucket: string, key: string): Entry throws string {
+    if (!authorized(state, tenant, bucket)) { throw "AccessDenied"; }
+    const at = find(state, bucket, key);
+    if (at < 0) { throw "NoSuchKey"; }
+    return state.entries.getAtSlot(at)!;
+}
+function validEtag(etag: string): bool {
+    if (etag.byteLength === 64) { return lowerHex(etag); }
+    const dash = etag.byteIndexOf("-");
+    if (dash !== 32 || etag.byteLength < 34 || etag.byteLength > 38) { return false; }
+    if (!lowerHex(etag.byteSlice(0, 32))) { return false; }
+    const suffix = etag.byteSlice(33, etag.byteLength);
+    for (const c of utf8(suffix)) { if (c < 48u || c > 57u) { return false; } }
+    return true;
+}
+function validEntry(e: Entry, policy: Durability, maxChunks: i64): bool {
+    if (
+        maxChunks < 1
+            || maxChunks > 65536
+            || !validBucket(e.bucket)
+            || !validKey(e.key)
+            || e.size < 0
+            || e.size > maxChunks * Store.MAX_CHUNK
+            || e.chunks.length > maxChunks
+            || !validEtag(e.etag)
+            || e.contentType.byteLength > 256
+            || e.metadata.length > 64
+            || e.modified < 0
+            || e.retainUntil < 0
+    ) {
+        return false;
+    }
+    let size: i64 = 0;
+    for (const blob of e.chunks) {
+        if (!Store.valid(blob) || blob.tenant !== policy.tenant || blob.length === 0 || blob.length > e.size - size) {
+            return false;
+        }
+        size += blob.length;
+    }
+    if (size !== e.size) { return false; }
+    let metadataBytes: i64 = 0;
+    for (const i of range(0, e.metadata.length)) {
+        const m = e.metadata[i]; for (const j of range(0, i)) { if (e.metadata[j].name === m.name) { return false; } }
+        if (
+            m.name.byteLength === 0
+                || m.name.byteLength > 128
+                || m.name !== m.name.toLowerCase()
+                || m.value.includes("\r")
+                || m.value.includes("\n")
+        ) {
+            return false;
+        }
+        for (const c of utf8(m.name)) {
+            if (!((c >= 97u && c <= 122u) || asciiDigit(c) || c === 45u)) { return false; }
+        }
+        metadataBytes += m.name.byteLength + m.value.byteLength;
+    }
+    return metadataBytes <= 2048 && !e.contentType.includes("\r") && !e.contentType.includes("\n");
+}
+function writeEntry(out: mut bytes, e: Entry): void {
+    writeText(out, e.bucket);
+    writeText(out, e.key);
+    writeInt(out, e.size);
+    writeText(out, e.etag);
+    writeText(out, e.contentType);
+    writeInt(out, e.modified);
+    writeInt(out, e.version);
+    writeU32LE(out, u64(e.chunks.length)); for (const blob of e.chunks) { Store.writeIdentity(out, blob); }
+    writeU32LE(out, u64(e.metadata.length));
+    for (const m of e.metadata) { writeText(out, m.name); writeText(out, m.value); }
+    writeInt(out, e.retainUntil);
+    if (e.held) { out.push(1u); } else { out.push(0u); }
+}
+function writeBucket(out: mut bytes, bucket: Bucket): void {
+    writeText(out, bucket.name);
+    writeText(out, bucket.tenant);
+}
+function writeVersion(out: mut bytes, version: Version): void {
+    if (version.deleted) { out.push(1u); } else { out.push(0u); }
+    writeEntry(out, version.entry);
+}
+function writePart(out: mut bytes, part: Part): void { writeInt(out, part.number); writeEntry(out, part.entry); }
+function writeUploadHead(out: mut bytes, upload: Upload): void {
+    writeText(out, upload.id);
+    writeEntry(out, upload.entry);
+    writeU32LE(out, u64(upload.parts.length));
+}
+function writeUpload(out: mut bytes, upload: Upload): void {
+    writeUploadHead(out, upload);
+    for (const partRank of range(0, upload.parts.length)) {
+        const part = upload.parts.at(partRank);
+        writePart(out, part);
+    }
+}
+function entryBytes(objectEntry: Entry): i64 { let encoded = b""; writeEntry(encoded, objectEntry); return encoded.length; }
+function bucketBytes(bucket: Bucket): i64 { let out = b""; writeBucket(out, bucket); return out.length; }
+function versionBytes(version: Version): i64 { let out = b""; writeVersion(out, version); return out.length; }
+function partBytes(part: Part): i64 { let out = b""; writePart(out, part); return out.length; }
+function uploadHeadBytes(upload: Upload): i64 { let out = b""; writeUploadHead(out, upload); return out.length; }
+function Reader.entry(self: mut Reader, maxChunks: i64): Entry {
+    const bucket = self.text();
+    const key = self.text();
+    const size = self.int64();
+    const etag = self.text();
+    const contentType = self.text();
+    const modified = self.int64();
+    const version = self.int64();
+    let chunks: Vec<Store.Identity> = []; const n = self.count(16);
+    if (n > maxChunks) {
+        self.bad = true;
+        return {
+            bucket,
+            key,
+            chunks: [],
+            size,
+            etag,
+            contentType,
+            metadata: [],
+            modified,
+            version,
+            retainUntil: 0,
+            held: false
+        };
+    }
+    for (const i of range(0, n)) { chunks.push(self.identity()); }
+    let metadata: Vec<Metadata> = [];
+    const m = self.count(8);
+    if (m > 64) {
+        self.bad = true;
+    } else {
+        for (const i of range(0, m)) { const name = self.text(); metadata.push({ name, value: self.text() }); }
+    }
+    const retainUntil = self.int64();
+    const held = self.byte();
+    if (held > 1u) { self.bad = true; }
+    return {
+        bucket, key, chunks, size, etag, contentType, metadata, modified, version, retainUntil, held: held === 1u
+    };
+}
+function writeChunks(out: mut bytes, chunks: Vec<Store.Chunk>): void {
+    writeU32LE(out, u64(chunks.length));
+    for (const chunk of chunks) { Store.writeChunk(out, chunk); }
+}
+/** Exact per-chunk contribution to putPart's two canonical manifest fields.
+ * Count, size and digest fields keep their existing fixed widths. */
+export function partChunkBytes(chunk: Store.Chunk): i64 {
+    let out = b"";
+    Store.writeIdentity(out, chunk.blob);
+    Store.writeChunk(out, chunk);
+    return out.length;
+}
+function Reader.chunks(self: mut Reader, maxChunks: i64): Vec<Store.Chunk> {
+    let chunks: Vec<Store.Chunk> = [];
+    const n = self.count(20);
+    if (n > maxChunks) { self.bad = true; return chunks; }
+    for (const i of range(0, n)) { const chunk = self.chunk(); if (self.bad) { break; } chunks.push(chunk); }
+    return chunks;
+}
+/** The encoding of COMMAND. */
+export function encode(command: Command): bytes {
+    let out = COMMAND_MAGIC;
+    switch (command.kind) {
+        case "bucket": {
+            const tenant = command.tenant; const name = command.name; const remove = command.remove;
+            out.push(1u);
+            writeText(out, tenant);
+            writeText(out, name);
+            if (remove) { out.push(1u); } else { out.push(0u); } break;
+        }
+        case "put": {
+            const tenant = command.tenant;
+            const e = command.entry;
+            const chunks = command.chunks;
+            const base = command.baseVersion;
+            out.push(2u);
+            writeText(out, tenant);
+            writeInt(out, base);
+            writeEntry(out, e);
+            writeChunks(out, chunks); break;
+        }
+        case "delete": {
+            const tenant = command.tenant;
+            const bucket = command.bucket;
+            const key = command.key;
+            const base = command.baseVersion;
+            const modified = command.modified;
+            out.push(3u);
+            writeText(out, tenant);
+            writeText(out, bucket);
+            writeText(out, key);
+            writeInt(out, base);
+            writeInt(out, modified); break;
+        }
+        case "removeVersion": {
+            const tenant = command.tenant;
+            const bucket = command.bucket;
+            const key = command.key;
+            const version = command.version;
+            const now = command.now;
+            out.push(4u);
+            writeText(out, tenant);
+            writeText(out, bucket);
+            writeText(out, key);
+            writeInt(out, version);
+            writeInt(out, now); break;
+        }
+        case "beginUpload": {
+            const tenant = command.tenant; const id = command.id; const e = command.entry;
+            out.push(6u);
+            writeText(out, tenant);
+            writeText(out, id);
+            writeEntry(out, e); break;
+        }
+        case "putPart": {
+            const tenant = command.tenant;
+            const id = command.id;
+            const p = command.part;
+            const chunks = command.chunks;
+            out.push(7u);
+            writeText(out, tenant);
+            writeText(out, id);
+            writePart(out, p);
+            writeChunks(out, chunks); break;
+        }
+        case "completeUpload": {
+            const tenant = command.tenant;
+            const id = command.id;
+            const parts = command.parts;
+            const base = command.baseVersion;
+            const etag = command.etag;
+            const modified = command.modified;
+            out.push(8u);
+            writeText(out, tenant);
+            writeText(out, id);
+            writeU32LE(out, u64(parts.length));
+            for (const p of parts) { writeInt(out, p.number); writeText(out, p.etag); }
+            writeInt(out, base);
+            writeText(out, etag);
+            writeInt(out, modified); break;
+        }
+        case "abortUpload": {
+            const tenant = command.tenant;
+            const id = command.id;
+            out.push(9u);
+            writeText(out, tenant);
+            writeText(out, id);
+            break;
+        }
+        case "copy": {
+            const tenant = command.tenant;
+            const bucket = command.sourceBucket;
+            const key = command.sourceKey;
+            const version = command.sourceVersion;
+            const e = command.entry;
+            const base = command.baseVersion;
+            out.push(10u);
+            writeText(out, tenant);
+            writeText(out, bucket);
+            writeText(out, key);
+            writeInt(out, version);
+            writeEntry(out, e);
+            writeInt(out, base); break;
+        }
+        case "setLegalHold": {
+            const tenant = command.tenant;
+            const bucket = command.bucket;
+            const key = command.key;
+            const version = command.version;
+            const held = command.held;
+            out.push(11u);
+            writeText(out, tenant);
+            writeText(out, bucket);
+            writeText(out, key);
+            writeInt(out, version);
+            if (held) { out.push(1u); } else { out.push(0u); } break;
+        }
+        case "extendRetention": {
+            const tenant = command.tenant;
+            const bucket = command.bucket;
+            const key = command.key;
+            const version = command.version;
+            const retainUntil = command.retainUntil;
+            out.push(12u);
+            writeText(out, tenant);
+            writeText(out, bucket);
+            writeText(out, key);
+            writeInt(out, version);
+            writeInt(out, retainUntil); break;
+        }
+    }
+    seal(out); return out;
+}
+/** The command of DATA, with at most MAXCHUNKS chunks. It fails when the encoding is not valid. */
+export function decode(data: bytes, maxChunks: i64): Command throws string {
+    if (data.length > 16777216) { throw "InvalidRequest"; }
+    let body = b"";
+    const b = unseal(data);
+    if (b !== undefined) { body = b; } else { throw "InvalidRequest"; }
+    let r = reader(body);
+    const magic = COMMAND_MAGIC;
+    if (body.length < magic.length + 1 || body.slice(0, magic.length) !== magic) {
+        throw "InvalidRequest";
+    }
+    r.at = magic.length;
+    const tag = r.byte();
+    const tenant = r.text();
+    let command: Command = { kind: "bucket", tenant, name: "", remove: false };
+    if (tag === 1u) {
+        const name = r.text();
+        const remove = r.byte();
+        if (remove > 1u) { r.bad = true; }
+        command = { kind: "bucket", tenant, name, remove: remove === 1u };
+    }
+    else if (tag === 2u) {
+        const base = r.int64();
+        const entry = r.entry(maxChunks);
+        command = { kind: "put", tenant, entry, chunks: r.chunks(maxChunks), baseVersion: base };
+    }
+    else if (tag === 3u) {
+        const bucket = r.text();
+        const key = r.text();
+        const base = r.int64();
+        command = { kind: "delete", tenant, bucket, key, baseVersion: base, modified: r.int64() };
+    }
+    else if (tag === 4u) {
+        const bucket = r.text();
+        const key = r.text();
+        const version = r.int64();
+        command = { kind: "removeVersion", tenant, bucket, key, version, now: r.int64() };
+    }
+    else if (tag === 6u) {
+        const id = r.text();
+        command = { kind: "beginUpload", tenant, id, entry: r.entry(maxChunks) };
+    }
+    else if (tag === 7u) {
+        const id = r.text();
+        const number = r.int64();
+        const e = r.entry(maxChunks);
+        command = { kind: "putPart", tenant, id, part: { number, entry: e }, chunks: r.chunks(maxChunks) };
+    }
+    else if (tag === 8u) {
+        const id = r.text();
+        let parts: Vec<PartTag> = [];
+        const n = r.count(12);
+        if (n > 10000) {
+            r.bad = true;
+        } else {
+            for (const i of range(0, n)) { const number = r.int64(); parts.push({ number, etag: r.text() }); }
+        }
+        const base = r.int64();
+        const etag = r.text();
+        command = { kind: "completeUpload", tenant, id, parts, baseVersion: base, etag, modified: r.int64() };
+    }
+    else if (tag === 9u) { command = { kind: "abortUpload", tenant, id: r.text() }; }
+    else if (tag === 10u) {
+        const bucket = r.text();
+        const key = r.text();
+        const version = r.int64();
+        const e = r.entry(maxChunks);
+        command = {
+            kind: "copy",
+            tenant,
+            sourceBucket: bucket,
+            sourceKey: key,
+            sourceVersion: version,
+            entry: e,
+            baseVersion: r.int64()
+        };
+    }
+    else if (tag === 11u) {
+        const bucket = r.text();
+        const key = r.text();
+        const version = r.int64();
+        const held = r.byte();
+        if (held > 1u) { r.bad = true; }
+        command = { kind: "setLegalHold", tenant, bucket, key, version, held: held === 1u };
+    }
+    else if (tag === 12u) {
+        const bucket = r.text();
+        const key = r.text();
+        const version = r.int64();
+        command = { kind: "extendRetention", tenant, bucket, key, version, retainUntil: r.int64() };
+    }
+    else { r.bad = true; }
+    if (r.bad || !r.done()) { throw "InvalidRequest"; } return command;
+}
+/** Automatic ingress time does not change the logical request identity. An
+ * explicit retention deadline remains part of the canonical command digest. */
+export function requestDigest(payload: bytes, maxChunks: i64): bytes throws string {
+    return Crypto.sha256(encode(automaticTime(decode(payload, maxChunks), 0)));
+}
+/** Only trusted server ingress supplies expiry time; apply stays deterministic
+ * and replicas replay the exact stamped command already committed by Raft. */
+export function ingress(payload: bytes, maxChunks: i64, now: i64): bytes throws string {
+    if (now < 0) { throw "InvalidRequest"; }
+    return encode(automaticTime(decode(payload, maxChunks), now));
+}
+function automaticTime(command: Command, now: i64): Command {
+    switch (command.kind) {
+        case "bucket": { return command; }
+        case "put": {
+            const tenant = command.tenant;
+            const e = command.entry;
+            const chunks = command.chunks;
+            const base = command.baseVersion;
+            let entry = e;
+            entry.modified = now;
+            return { kind: "put", tenant, entry, chunks, baseVersion: base };
+        }
+        case "delete": {
+            const tenant = command.tenant;
+            const bucket = command.bucket;
+            const key = command.key;
+            const base = command.baseVersion;
+            return { kind: "delete", tenant, bucket, key, baseVersion: base, modified: now };
+        }
+        case "removeVersion": {
+            const tenant = command.tenant;
+            const bucket = command.bucket;
+            const key = command.key;
+            const version = command.version;
+            return { kind: "removeVersion", tenant, bucket, key, version, now };
+        }
+        case "beginUpload": {
+            const tenant = command.tenant; const id = command.id; const e = command.entry;
+            let entry = e;
+            entry.modified = now;
+            return { kind: "beginUpload", tenant, id, entry };
+        }
+        case "putPart": {
+            const tenant = command.tenant;
+            const id = command.id;
+            const p = command.part;
+            const chunks = command.chunks;
+            let part = p;
+            part.entry.modified = now;
+            return { kind: "putPart", tenant, id, part, chunks };
+        }
+        case "completeUpload": {
+            const tenant = command.tenant;
+            const id = command.id;
+            const parts = command.parts;
+            const base = command.baseVersion;
+            const etag = command.etag;
+            return { kind: "completeUpload", tenant, id, parts, baseVersion: base, etag, modified: now };
+        }
+        case "abortUpload": { return command; }
+        case "copy": {
+            const tenant = command.tenant;
+            const bucket = command.sourceBucket;
+            const key = command.sourceKey;
+            const version = command.sourceVersion;
+            const e = command.entry;
+            const base = command.baseVersion;
+            let entry = e;
+            entry.modified = now;
+            return {
+                kind: "copy",
+                tenant,
+                sourceBucket: bucket,
+                sourceKey: key,
+                sourceVersion: version,
+                entry,
+                baseVersion: base
+            };
+        }
+        case "setLegalHold": { return command; }
+        case "extendRetention": { return command; }
+    }
+}
+function population(state: State): i64 {
+    return state.entries.length + state.markers.length + state.history.length + state.uploads.length;
+}
+function discardCurrent(state: mut State, bucket: string, key: string): void {
+    state.entries.remove(pathKey(bucket, key)); state.markers.remove(pathKey(bucket, key));
+}
+function archiveCurrent(state: mut State, bucket: string, key: string): bool {
+    const at = find(state, bucket, key);
+    if (at >= 0) {
+        if (!changeSize(state, 0, HISTORY_TAG_BYTES)) { return false; }
+        const entry = state.entries.getAtSlot(at)!;
+        state.history.put(versionKey(entry.bucket, entry.key, entry.version), { entry, deleted: false });
+    }
+    const marker = markerAt(state, bucket, key);
+    if (marker >= 0) {
+        if (!changeSize(state, 0, HISTORY_TAG_BYTES)) { return false; }
+        const entry = state.markers.getAtSlot(marker)!;
+        state.history.put(versionKey(entry.bucket, entry.key, entry.version), { entry, deleted: true });
+    }
+    discardCurrent(state, bucket, key);
+    return true;
+}
+/** Protection fields are independent. An omitted field is read only from the
+ * committed version here, so a stale prepared request cannot change it. */
+function protectVersion(
+    state: mut State, tenant: string, bucket: string, key: string, id: i64, held: Option<bool>, retainUntil: Option<i64>
+): Outcome {
+    if (!authorized(state, tenant, bucket)) { return outcome(403, "AccessDenied"); }
+    let found: Option<Version> = undefined;
+    try { const v = getVersion(state, tenant, bucket, key, id); found = v; } catch (e) { return outcome(404, e); }
+    const existing = found!;
+    let updated = existing.entry;
+    updated.held = held ?? updated.held;
+    updated.retainUntil = retainUntil ?? updated.retainUntil;
+    if (existing.deleted || updated.retainUntil < 0) { return outcome(400, "InvalidRequest"); }
+    if (updated.retainUntil < existing.entry.retainUntil) { return outcome(403, "AccessDenied"); }
+    const at = find(state, bucket, key);
+    if (at >= 0 && state.entries.getAtSlot(at)!.version === id) {
+        assert(state.entries.setAtSlot(at, updated));
+    } else {
+        state.history.put(versionKey(bucket, key, id), { entry: updated, deleted: false });
+    }
+    state.sequence += 1;
+    return { status: 200, code: "", etag: updated.etag, version: id, modified: 0 };
+}
+function applyInner(state: mut State, payload: bytes): Outcome {
+    let parsed: Option<Command> = undefined;
+    try { const c = decode(payload, state.maxChunks); parsed = c; } catch (e) { return outcome(400, e); }
+    if (state.sequence === 9223372036854775807) { return outcome(507, "InsufficientStorage"); }
+    match (parsed!) {
+        Command.bucket(tenant, name, remove) => {
+            if (tenant !== state.policy.tenant) { return outcome(403, "AccessDenied"); }
+            if (!validBucket(name)) { return outcome(400, "InvalidBucketName"); }
+            const at = bucketAt(state, name);
+            if (!remove) {
+                if (at >= 0) { return outcome(200, ""); }
+                if (state.buckets.length >= state.maxObjects) { return outcome(507, "InsufficientStorage"); }
+                const bucket: Bucket = { name, tenant };
+                if (!changeSize(state, 0, bucketBytes(bucket))) { return outcome(507, "InsufficientStorage"); }
+                state.buckets.put(utf8(bucket.name), bucket);
+                state.sequence += 1;
+                return { status: 200, code: "", etag: "", version: state.sequence, modified: 0 };
+            }
+            if (at < 0) { return outcome(404, "NoSuchBucket"); }
+            const prefix = bucketKey(name);
+            let objects = state.entries.keyed(prefix);
+            let markers = state.markers.keyed(prefix);
+            let history = state.history.keyed(prefix);
+            const staged = state.uploadPaths.seek(prefix);
+            if (
+                objects.next() !== undefined
+                    || markers.next() !== undefined
+                    || history.next() !== undefined
+                    || (staged.node >= 0 && state.uploadPaths.keyAt(staged).indexOf(prefix, 0) === 0)
+            ) {
+                return outcome(409, "BucketNotEmpty");
+            }
+            if (!changeSize(state, bucketBytes(state.buckets.getAtSlot(at)!), 0)) {
+                return outcome(507, "InsufficientStorage");
+            }
+            state.buckets.remove(utf8(name));
+            state.sequence += 1;
+            return { status: 204, code: "", etag: "", version: state.sequence, modified: 0 };
+        }
+        Command.put(tenant, entry, chunks, base) => {
+            if (!authorized(state, tenant, entry.bucket)) { return outcome(403, "AccessDenied"); }
+            if (
+                !validEntry(entry, state.policy, state.maxChunks) || chunks.length !== entry.chunks.length || base < 0
+            ) {
+                return outcome(400, "InvalidRequest");
+            }
+            if (version(state, entry.bucket, entry.key) !== base) { return outcome(412, "PreconditionFailed"); }
+            const retained = entry.chunks.length + state.rootCount;
+            if (retained > state.maxChunks || population(state) >= state.maxObjects) {
+                return outcome(507, "InsufficientStorage");
+            }
+            for (const i of range(0, chunks.length)) {
+                if (!Store.same(chunks[i].blob, entry.chunks[i])) { return outcome(400, "InvalidRequest"); }
+                try { receipts(state.policy, chunks[i].blob, chunks[i].receipts); } catch { return outcome(503, "DurabilityUnavailable"); }
+            }
+            state.sequence += 1; let published = entry; published.version = state.sequence;
+            if (!changeSize(state, 0, entryBytes(published)) || !archiveCurrent(state, entry.bucket, entry.key)) {
+                return outcome(507, "InsufficientStorage");
+            }
+            state.entries.put(pathKey(published.bucket, published.key), published);
+            state.rootCount += published.chunks.length;
+            rootVersion(state, published);
+            return {
+                status: 200, code: "", etag: published.etag, version: published.version, modified: published.modified
+            };
+        }
+        Command.delete(tenant, bucket, key, base, modified) => {
+            if (!authorized(state, tenant, bucket)) { return outcome(403, "AccessDenied"); }
+            if (!validKey(key) || base < 0 || modified < 0) { return outcome(400, "InvalidRequest"); }
+            if (version(state, bucket, key) !== base) { return outcome(412, "PreconditionFailed"); }
+            if (population(state) >= state.maxObjects || !archiveCurrent(state, bucket, key)) {
+                return outcome(507, "InsufficientStorage");
+            }
+            state.sequence += 1;
+            const marker: Entry = {
+                bucket,
+                key,
+                chunks: [],
+                size: 0,
+                etag: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                contentType: "",
+                metadata: [],
+                modified,
+                version: state.sequence,
+                retainUntil: 0,
+                held: false
+            };
+            if (!changeSize(state, 0, entryBytes(marker))) { return outcome(507, "InsufficientStorage"); }
+            state.markers.put(pathKey(marker.bucket, marker.key), marker);
+            rootVersion(state, marker);
+            return { status: 204, code: "", etag: "", version: state.sequence, modified };
+        }
+        Command.removeVersion(tenant, bucket, key, id, now) => {
+            if (!authorized(state, tenant, bucket)) { return outcome(403, "AccessDenied"); }
+            if (now < 0) { return outcome(400, "InvalidRequest"); }
+            let target: Option<Version> = undefined; let missing: string | undefined = undefined;
+            try { target = getVersion(state, tenant, bucket, key, id); } catch (reason) { missing = reason; }
+            if (missing !== undefined) { return outcome(404, missing); }
+            const v = target!; if (v.entry.held || v.entry.retainUntil > now) { return outcome(403, "AccessDenied"); }
+            if (version(state, bucket, key) === id) {
+                if (!changeSize(state, entryBytes(v.entry), 0)) { return outcome(507, "InsufficientStorage"); }
+                discardCurrent(state, bucket, key);
+                let past = state.history.keyed(pathKey(bucket, key));
+                const best = past.next();
+                if (best !== undefined) {
+                    if (!changeSize(state, HISTORY_TAG_BYTES, 0)) { return outcome(507, "InsufficientStorage"); }
+                    const restored = best;
+                    const restoreId = restored.entry.version;
+                    state.history.remove(versionKey(bucket, key, restoreId));
+                    if (restored.deleted) {
+                        state.markers.put(pathKey(restored.entry.bucket, restored.entry.key), restored.entry);
+                    } else {
+                        state.entries.put(pathKey(restored.entry.bucket, restored.entry.key), restored.entry);
+                    }
+                }
+            } else {
+                if (!changeSize(state, versionBytes(v), 0)) { return outcome(507, "InsufficientStorage"); }
+                state.history.remove(versionKey(bucket, key, id));
+            }
+            state.rootCount -= v.entry.chunks.length;
+            state.rootChanges.push({ source: versionSource(id), roots: undefined });
+            state.sequence += 1;
+            return { status: 204, code: "", etag: "", version: id, modified: 0 };
+        }
+        Command.setLegalHold(tenant, bucket, key, id, held) => {
+            return protectVersion(state, tenant, bucket, key, id, held, undefined);
+        }
+        Command.extendRetention(tenant, bucket, key, id, retainUntil) => {
+            return protectVersion(state, tenant, bucket, key, id, undefined, retainUntil);
+        }
+        Command.beginUpload(tenant, id, e) => {
+            if (!authorized(state, tenant, e.bucket)) { return outcome(403, "AccessDenied"); }
+            if (
+                id.byteLength !== 64
+                    || !validEntry(e, state.policy, state.maxChunks)
+                    || e.version !== 0
+                    || e.size !== 0
+                    || e.chunks.length !== 0
+            ) {
+                return outcome(400, "InvalidRequest");
+            }
+            if (!lowerHex(id)) { return outcome(400, "InvalidRequest"); }
+            if (uploadAt(state, id) >= 0) { return outcome(409, "OperationAborted"); }
+            if (population(state) >= state.maxObjects) { return outcome(507, "InsufficientStorage"); }
+            const upload: Upload = { id, entry: e, parts: new Catalog<Part>(true) };
+            if (!changeSize(state, 0, uploadHeadBytes(upload))) { return outcome(507, "InsufficientStorage"); }
+            addUpload(state, upload);
+            state.sequence += 1;
+            return { status: 200, code: "", etag: id, version: 0, modified: 0 };
+        }
+        Command.putPart(tenant, id, p, chunks) => {
+            const at = uploadAt(state, id);
+            if (at < 0) { return outcome(404, "NoSuchUpload"); }
+            const u = state.uploads.getAtSlot(at)!;
+            if (!authorized(state, tenant, u.entry.bucket)) { return outcome(403, "AccessDenied"); }
+            if (
+                p.number < 1
+                    || p.number > 10000
+                    || p.entry.bucket !== u.entry.bucket
+                    || p.entry.key !== u.entry.key
+                    || p.entry.version !== 0
+                    || p.entry.held
+                    || p.entry.retainUntil !== 0
+                    || !validEntry(p.entry, state.policy, state.maxChunks)
+                    || chunks.length !== p.entry.chunks.length
+            ) {
+                return outcome(400, "InvalidRequest");
+            }
+            let oldChunks: i64 = 0;
+            let oldBytes: i64 = 0;
+            const old = u.parts.get(numberKey(p.number));
+            if (old !== undefined) { oldChunks = old.entry.chunks.length; oldBytes = partBytes(old); }
+            if (state.rootCount - oldChunks + chunks.length > state.maxChunks) {
+                return outcome(507, "InsufficientStorage");
+            }
+            for (const i of range(0, chunks.length)) {
+                if (!Store.same(chunks[i].blob, p.entry.chunks[i])) { return outcome(400, "InvalidRequest"); }
+                try { receipts(state.policy, chunks[i].blob, chunks[i].receipts); } catch { return outcome(503, "DurabilityUnavailable"); }
+            }
+            if ((old === undefined && u.parts.length >= 10000) || !changeSize(state, oldBytes, partBytes(p))) {
+                return outcome(507, "InsufficientStorage");
+            }
+            let updated = u;
+            updated.parts.resetWork();
+            updated.parts.put(numberKey(p.number), p);
+            const work = updated.parts.pathWork();
+            state.pathNodes += work[0];
+            state.pathSlots += work[1];
+            assert(state.uploads.setAtSlot(at, updated));
+            state.rootCount += p.entry.chunks.length - oldChunks;
+            state.rootChanges.push({ source: partSource(id, p.number), roots: p.entry.chunks });
+            state.sequence += 1;
+            return { status: 200, code: "", etag: p.entry.etag, version: 0, modified: p.entry.modified };
+        }
+        Command.abortUpload(tenant, id) => {
+            const at = uploadAt(state, id);
+            if (at < 0) { return outcome(404, "NoSuchUpload"); }
+            const upload = state.uploads.getAtSlot(at)!;
+            if (!authorized(state, tenant, upload.entry.bucket)) { return outcome(403, "AccessDenied"); }
+            if (!dropUploadRoots(state, upload)) { return outcome(507, "InsufficientStorage"); }
+            removeUpload(state, upload);
+            state.sequence += 1;
+            return { status: 204, code: "", etag: "", version: 0, modified: 0 };
+        }
+        Command.completeUpload(tenant, id, tags, base, etag, modified) => {
+            const at = uploadAt(state, id);
+            if (at < 0) { return outcome(404, "NoSuchUpload"); }
+            const u = state.uploads.getAtSlot(at)!;
+            if (!authorized(state, tenant, u.entry.bucket)) { return outcome(403, "AccessDenied"); }
+            if (version(state, u.entry.bucket, u.entry.key) !== base) { return outcome(412, "PreconditionFailed"); }
+            let parts: Vec<Part> = []; let rejected: string | undefined = undefined;
+            try { parts = selected(u, tags); } catch (reason) { rejected = reason; }
+            if (rejected !== undefined) { return outcome(400, rejected); }
+            let published = u.entry;
+            published.chunks = [];
+            published.size = 0;
+            published.etag = etag;
+            published.modified = modified;
+            for (const p of parts) {
+                published.size += p.entry.size;
+                for (const blob of p.entry.chunks) { published.chunks.push(blob); }
+            }
+            if (!validEntry(published, state.policy, state.maxChunks)) { return outcome(400, "InvalidRequest"); }
+            if (!dropUploadRoots(state, u)) { return outcome(507, "InsufficientStorage"); }
+            removeUpload(state, u);
+            state.sequence += 1;
+            published.version = state.sequence;
+            if (
+                !changeSize(state, 0, entryBytes(published)) || !archiveCurrent(state, published.bucket, published.key)
+            ) {
+                return outcome(507, "InsufficientStorage");
+            }
+            state.entries.put(pathKey(published.bucket, published.key), published);
+            state.rootCount += published.chunks.length;
+            rootVersion(state, published);
+            return { status: 200, code: "", etag, version: published.version, modified: published.modified };
+        }
+        Command.copy(tenant, bucket, key, id, e, base) => {
+            if (!authorized(state, tenant, e.bucket)) { return outcome(403, "AccessDenied"); }
+            let source: Option<Version> = undefined; let missing: string | undefined = undefined;
+            try { source = getVersion(state, tenant, bucket, key, id); } catch (reason) { missing = reason; }
+            if (missing !== undefined) { return outcome(404, missing); }
+            const original = source!;
+            if (original.deleted) { return outcome(404, "NoSuchKey"); }
+            if (
+                !validEntry(e, state.policy, state.maxChunks)
+                    || e.size !== original.entry.size
+                    || e.etag !== original.entry.etag
+                    || e.chunks.length !== original.entry.chunks.length
+            ) {
+                return outcome(400, "InvalidRequest");
+            }
+            for (const i of range(0, e.chunks.length)) {
+                if (!Store.same(e.chunks[i], original.entry.chunks[i])) { return outcome(400, "InvalidRequest"); }
+            }
+            if (version(state, e.bucket, e.key) !== base) { return outcome(412, "PreconditionFailed"); }
+            if (population(state) >= state.maxObjects || state.rootCount + e.chunks.length > state.maxChunks) {
+                return outcome(507, "InsufficientStorage");
+            }
+            state.sequence += 1;
+            let published = e;
+            published.version = state.sequence;
+            if (!changeSize(state, 0, entryBytes(published)) || !archiveCurrent(state, e.bucket, e.key)) {
+                return outcome(507, "InsufficientStorage");
+            }
+            state.entries.put(pathKey(published.bucket, published.key), published);
+            state.rootCount += published.chunks.length;
+            rootVersion(state, published);
+            return { status: 200, code: "", etag: e.etag, version: published.version, modified: published.modified };
+        }
+    }
+}
+/** Publish an admitted catalog atomically. Exact canonical bytes are the sole
+ * snapshot sizing rule; a retained version cannot make later recovery impossible. */
+export function apply(state: mut State, payload: bytes): Outcome {
+    clearRootChanges(state);
+    state.buckets.resetWork();
+    state.entries.resetWork();
+    state.markers.resetWork();
+    state.history.resetWork();
+    state.uploads.resetWork();
+    state.pathNodes = 0;
+    state.pathSlots = 0;
+    let candidate = state;
+    const result = applyInner(candidate, payload);
+    if (result.status >= 400) { return result; }
+    if (
+        candidate.rootCount < 0
+            || candidate.rootCount > candidate.maxChunks
+            || snapshotBytes(candidate) < 0
+            || snapshotBytes(candidate) > MAX_SNAPSHOT
+    ) {
+        return outcome(507, "InsufficientStorage");
+    }
+    state = candidate;
+    return result;
+}
+/** Authorized selected-path projection or a bucket descriptor without rows.
+ * It owns no journal or byte store; the Volume read barrier supplies its cut. */
+export function project(state: State, bucket: string, key: string, id: i64, uploadId: string): State throws string {
+    if (!validBucket(bucket) || id < 0 || (id > 0 && key.byteLength === 0) || (key.byteLength > 0 && !validKey(key))) {
+        throw "InvalidArgument";
+    }
+    let out = new State(state.policy, state.maxObjects, state.maxChunks);
+    out.sequence = state.sequence;
+    if (!authorized(state, state.policy.tenant, bucket)) {
+        if (key.byteLength > 0 || id > 0 || uploadId.byteLength > 0) { throw "AccessDenied"; }
+        return out;
+    }
+    const owner = state.buckets.get(utf8(bucket))!;
+    out.buckets.put(utf8(bucket), owner);
+    if (!changeSize(out, 0, bucketBytes(owner))) { throw "InsufficientStorage"; }
+    if (key.byteLength > 0) {
+        const current = state.entries.get(pathKey(bucket, key));
+        if (current !== undefined) {
+            const entry = current;
+            out.entries.put(pathKey(bucket, key), entry);
+            out.rootCount += entry.chunks.length;
+            if (!changeSize(out, 0, entryBytes(entry))) { throw "InsufficientStorage"; }
+        }
+        const marker = state.markers.get(pathKey(bucket, key));
+        if (marker !== undefined) {
+            out.markers.put(pathKey(bucket, key), marker);
+            if (!changeSize(out, 0, entryBytes(marker))) { throw "InsufficientStorage"; }
+        }
+        if (id > 0 && version(state, bucket, key) !== id) {
+            const old = getVersion(state, state.policy.tenant, bucket, key, id);
+            out.history.put(versionKey(bucket, key, id), old);
+            out.rootCount += old.entry.chunks.length;
+            if (!changeSize(out, 0, versionBytes(old))) { throw "InsufficientStorage"; }
+        }
+        if (uploadId.byteLength > 0) {
+            includeUpload(out, upload(state, state.policy.tenant, bucket, key, uploadId));
+        }
+        return out;
+    }
+    return out;
+}
+function includeUpload(state: mut State, upload: Upload): bool throws string {
+    let added = uploadHeadBytes(upload);
+    let roots: i64 = 0;
+    for (const rank of range(0, upload.parts.length)) {
+        const part = upload.parts.at(rank);
+        const bytes = partBytes(part);
+        if (bytes > MAX_SNAPSHOT - added) { throw "InsufficientStorage"; }
+        added += bytes;
+        roots += part.entry.chunks.length;
+    }
+    if (!changeSize(state, 0, added)) { throw "InsufficientStorage"; }
+    addUpload(state, upload);
+    state.rootCount += roots;
+    return true;
+}
+/** Join two already-authorized projections; domain keys own deduplication. */
+export function include(destination: mut State, source: State): bool throws string {
+    if (destination.policy.tenant !== source.policy.tenant) { throw "AccessDenied"; }
+    for (const rank of range(0, source.buckets.length)) {
+        const bucket = source.buckets.at(rank);
+        if (destination.buckets.get(utf8(bucket.name)) === undefined) {
+            if (!changeSize(destination, 0, bucketBytes(bucket))) { throw "InsufficientStorage"; }
+            destination.buckets.put(utf8(bucket.name), bucket);
+        }
+    }
+    for (const rank of range(0, source.entries.length)) {
+        const entry = source.entries.at(rank);
+        const key = pathKey(entry.bucket, entry.key);
+        if (destination.entries.get(key) === undefined) {
+            if (!changeSize(destination, 0, entryBytes(entry))) { throw "InsufficientStorage"; }
+            destination.entries.put(key, entry);
+            destination.rootCount += entry.chunks.length;
+        }
+    }
+    for (const rank of range(0, source.markers.length)) {
+        const entry = source.markers.at(rank);
+        const key = pathKey(entry.bucket, entry.key);
+        if (destination.markers.get(key) === undefined) {
+            if (!changeSize(destination, 0, entryBytes(entry))) { throw "InsufficientStorage"; }
+            destination.markers.put(key, entry);
+        }
+    }
+    for (const rank of range(0, source.history.length)) {
+        const old = source.history.at(rank);
+        const key = versionKey(old.entry.bucket, old.entry.key, old.entry.version);
+        if (destination.history.get(key) === undefined) {
+            if (!changeSize(destination, 0, versionBytes(old))) { throw "InsufficientStorage"; }
+            destination.history.put(key, old);
+            destination.rootCount += old.entry.chunks.length;
+        }
+    }
+    return true;
+}
+/** The encoding of STATE (a snapshot). */
+export function encodeState(state: State): bytes {
+    let out = STATE_MAGIC;
+    writeInt(out, state.sequence);
+    writeInt(out, state.maxObjects);
+    writeInt(out, state.maxChunks);
+    writeText(out, state.policy.tenant);
+    writeInt(out, state.policy.revision);
+    writeU32LE(out, u64(state.buckets.length));
+    for (const bRank of range(0, state.buckets.length)) { const b = state.buckets.at(bRank); writeBucket(out, b); }
+    writeU32LE(out, u64(state.entries.length));
+    for (const eRank of range(0, state.entries.length)) { const e = state.entries.at(eRank); writeEntry(out, e); }
+    writeU32LE(out, u64(state.markers.length));
+    for (const eRank of range(0, state.markers.length)) { const e = state.markers.at(eRank); writeEntry(out, e); }
+    writeU32LE(out, u64(state.history.length));
+    for (const vRank of range(0, state.history.length)) { const v = state.history.at(vRank); writeVersion(out, v); }
+    writeU32LE(out, u64(state.uploads.length));
+    let uploadRows = state.uploads.cursor();
+    while (true) { const u = uploadRows.next(); if (u === undefined) { break; } writeUpload(out, u); }
+    seal(out);
+    return out;
+}
+/** The state of the snapshot DATA with POLICY. It fails when the snapshot is not valid. */
+export function decodeState(data: bytes, policy: Durability): State throws string {
+    if (data.length > MAX_SNAPSHOT) { throw "object snapshot exceeds admission"; }
+    let body = b"";
+    const b2 = unseal(data);
+    if (b2 !== undefined) { body = b2; } else { throw "object snapshot checksum mismatch"; }
+    const magic = STATE_MAGIC;
+    if (body.length < magic.length || body.slice(0, magic.length) !== magic) {
+        throw "invalid object snapshot";
+    }
+    let r = reader(body);
+    r.at = magic.length;
+    const sequence = r.int64();
+    const maxObjects = r.int64();
+    const maxChunks = r.int64();
+    const tenant = r.text();
+    const revision = r.int64();
+    let state = new State(policy, maxObjects, maxChunks);
+    if (tenant !== policy.tenant || revision !== policy.revision || sequence < 0) {
+        throw "object snapshot policy mismatch";
+    }
+    state.sequence = sequence;
+    const buckets = r.count(8); if (buckets > maxObjects) { throw "object snapshot bucket admission"; }
+    for (const i of range(0, buckets)) {
+        const name = r.text();
+        const owner = r.text();
+        if (!validBucket(name) || owner !== tenant || bucketAt(state, name) >= 0) {
+            throw "invalid snapshot bucket";
+        }
+        state.buckets.put(utf8(name), { name, tenant: owner });
+    }
+    const entries = r.count(48);
+    if (entries > maxObjects) { throw "object snapshot entry admission"; }
+    let chunks: i64 = 0;
+    for (const i of range(0, entries)) {
+        const e = r.entry(maxChunks);
+        chunks += e.chunks.length;
+        if (
+            !validEntry(e, policy, maxChunks)
+                || !authorized(state, tenant, e.bucket)
+                || find(state, e.bucket, e.key) >= 0
+                || e.version <= 0
+                || e.version > sequence
+                || chunks > maxChunks
+        ) {
+            throw "invalid snapshot object";
+        }
+        state.entries.put(pathKey(e.bucket, e.key), e);
+    }
+    const markers = r.count(48);
+    if (markers > maxObjects - population(state)) { throw "object snapshot marker admission"; }
+    for (const i of range(0, markers)) {
+        const e = r.entry(maxChunks);
+        if (
+            !validEntry(e, policy, maxChunks)
+                || !authorized(state, tenant, e.bucket)
+                || version(state, e.bucket, e.key) > 0
+                || e.version <= 0
+                || e.version > sequence
+                || e.chunks.length !== 0
+                || e.held
+                || e.retainUntil !== 0
+        ) {
+            throw "invalid snapshot delete marker";
+        }
+        state.markers.put(pathKey(e.bucket, e.key), e);
+    }
+    const history = r.count(49);
+    if (history > maxObjects - population(state)) { throw "object snapshot history admission"; }
+    for (const i of range(0, history)) {
+        const deleted = r.byte();
+        const e = r.entry(maxChunks);
+        chunks += e.chunks.length;
+        if (
+            deleted > 1u
+                || !validEntry(e, policy, maxChunks)
+                || !authorized(state, tenant, e.bucket)
+                || e.version <= 0
+                || e.version > sequence
+                || state.history.get(versionKey(e.bucket, e.key, e.version)) !== undefined
+                || chunks > maxChunks
+                || (deleted === 1u && (e.chunks.length !== 0 || e.held || e.retainUntil !== 0))
+        ) {
+            throw "invalid snapshot history";
+        }
+        state.history.put(versionKey(e.bucket, e.key, e.version), { entry: e, deleted: deleted === 1u });
+    }
+    const uploads = r.count(64);
+    if (uploads > maxObjects - population(state)) { throw "object snapshot upload admission"; }
+    for (const i of range(0, uploads)) {
+        const id = r.text();
+        const e = r.entry(maxChunks);
+        if (
+            id.byteLength !== 64
+                || uploadAt(state, id) >= 0
+                || !validEntry(e, policy, maxChunks)
+                || !authorized(state, tenant, e.bucket)
+                || e.version !== 0
+                || e.size !== 0
+        ) {
+            throw "invalid snapshot upload";
+        }
+        if (!lowerHex(id)) { throw "invalid snapshot upload ID"; }
+        let parts = new Catalog<Part>(true);
+        const n = r.count(56);
+        if (n > 10000) { throw "object snapshot part admission"; }
+        let previous: i64 = 0;
+        for (const j of range(0, n)) {
+            const number = r.int64();
+            const part = r.entry(maxChunks);
+            chunks += part.chunks.length;
+            if (
+                number <= previous
+                    || number > 10000
+                    || part.bucket !== e.bucket
+                    || part.key !== e.key
+                    || part.version !== 0
+                    || part.held
+                    || part.retainUntil !== 0
+                    || !validEntry(part, policy, maxChunks)
+                    || chunks > maxChunks
+            ) {
+                throw "invalid snapshot part";
+            }
+            previous = number;
+            parts.put(numberKey(number), { number, entry: part });
+        }
+        addUpload(state, { id, entry: e, parts });
+    }
+    // Global version IDs are unique and every historical key has exactly one
+    // newer current object or marker. Snapshot recovery never invents a head.
+    let ids: Vec<i64> = [];
+    for (const eRank of range(0, state.entries.length)) { const e = state.entries.at(eRank); ids.push(e.version); }
+    for (const eRank of range(0, state.markers.length)) { const e = state.markers.at(eRank); ids.push(e.version); }
+    for (const vRank of range(0, state.history.length)) {
+        const v = state.history.at(vRank);
+        if (version(state, v.entry.bucket, v.entry.key) <= v.entry.version) {
+            throw "historical version has no newer head";
+        }
+        ids.push(v.entry.version);
+    }
+    ids.sort((a, b) => { return a < b; });
+    for (const i of range(1, ids.length)) {
+        if (ids[i] === ids[i - 1]) { throw "duplicate snapshot version"; }
+    }
+    if (r.bad || !r.done()) { throw "invalid object snapshot"; }
+    state.rootCount = chunks;
+    state.encodedBytes = data.length;
+    return state;
+}

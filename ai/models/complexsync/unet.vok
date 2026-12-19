@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/complexsync/unet: ComplexSync's lip-sync UNet (LatentSync's UNet3D, stage 1, its LoRA merged).
+//
+// A window of 16 frames of 64 x 64 latents is one clip [13, frames, 64, 64] (channels first): the noise, the mouth
+// mask, the masked face's latents and the reference face's latents. Stable Diffusion's UNet shape (levels of 320, 640, 1280 and 1280
+// channels, two ResNets a level down and three up, 32 groups) runs on each frame; its ResNets norm over the whole
+// clip (the 5-d GroupNorm of the original), its transformers (8 heads) attend over a frame's pixels and then to the
+// frame's 50 audio rows (Whisper's 5 states of 10 audio frames, 384 wide), and a motion module (@vok/ai/parts/temporal)
+// after each transformer or ResNet of every level joins the frames (not in a pass without `motion`, a branch of the
+// guidance). The output is the predicted noise. A convolution
+// runs on all frames at once (Conv.framesConv).
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {BF16, F32, Tensor} from "../../tensor/core.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Attention from "../../netops/attention.vok";
+import {sinusoids} from "../../parts/dit.vok";
+import {geglu, temporal} from "../../parts/temporal.vok";
+import {storedOn} from "../../weights.vok";
+
+const PREFIX = "base_model.model.";
+/** The LoRA's alpha (the training config's lora_alpha): a merged delta is B A alpha / rank. */
+const LORA_ALPHA = 128.0;
+const GROUPS: i64 = 32;
+const EPS = 1.0e-5;
+const FRAME_EPS = 1.0e-6;
+const HEADS: i64 = 8;
+const TIME_WIDTH: i64 = 320;
+
+/** The UNet where it runs: its tensors by name (the LoRA merged; weights BF16, norms and tables F32). */
+export type Unet = { w: Linears.Scope; gpu: Gpu; };
+
+/** The UNet of ComplexSync's checkpoint `path` (stage1.pt, PEFT's names) on `gpu`, each LoRA merged into its base. */
+export function load(path: string, gpu: Gpu): Unet throws string {
+    let named = new Map<string, Tensor>(); let a = new Map<string, Tensor>(); let b = new Map<string, Tensor>();
+    for (const s of Safetensors.storedIn(path)) {
+        if (!s.name.startsWith(PREFIX)) { continue; }
+        const name = s.name.byteSlice(PREFIX.byteLength, s.name.byteLength).replace(".base_layer.", ".");
+        const t = storedOn(s, gpu, false);
+        if (name.includes(".lora_A.")) { a.set(name.split(".lora_A.")[0], t); }
+        else if (name.includes(".lora_B.")) { b.set(name.split(".lora_B.")[0], t); }
+        else { named.set(name, t); }
+    }
+    if (!named.has("conv_in.weight")) { throw `${path}: no LatentSync UNet`; }
+    for (const m of a.keys()) {
+        const down = a.get(m)!; const up = b.get(m); const base = named.get(`${m}.weight`);
+        if (up === undefined || base === undefined) { throw `${path}: LoRA ${m} has no pair or base`; }
+        const rank = down.shape[0];
+        const delta = TensorCore.lazyMatmulIn(
+            up.reshape([up.shape[0], rank]), false, down.reshape([rank, down.size() / rank]), false, F32
+        ).eval().reshape(base.shape);
+        named.set(`${m}.weight`, TensorLazy.lazy(base).add(TensorLazy.lazy(delta).mul(
+            TensorLazy.lazy(TensorCore.scalar(LORA_ALPHA / f64(rank)))
+        )).eval());
+    }
+    for (const name of named.keys()) {
+        const t = named.get(name)!;
+        if (t.shape.length >= 2 && !name.endsWith(".pe")) { named.set(name, t.cast(BF16)); }
+    }
+    return { w: Linears.scopeOf(named), gpu: gpu };
+}
+
+/** The predicted noise ([4, frames, h, w] F32) of a clip `x` ([13, frames, h, w] F32 on the UNet's card) at step
+ * `t`, each frame hearing its rows of `audio` ([frames, 50, 384]); the motion modules join the frames with `motion`. */
+export function Unet.noise(self: Unet, x: Tensor, audio: Tensor, t: f64, motion: bool): Tensor {
+    const w = self.w;
+    const time = TensorCore.placedOn(sinusoids([t], TIME_WIDTH), self.gpu);
+    const emb = w.linear(
+        TensorLazy.lazy(w.linear(time, "time_embedding.linear_1", BF16)).silu().eval(), "time_embedding.linear_2", BF16
+    );
+    const step = TensorLazy.lazy(emb).silu().eval();
+    let h = self.conv(x, "conv_in");
+    let skips = [h];
+    for (let level: i64 = 0; w.named.has(`down_blocks.${level}.resnets.0.conv1.weight`); level += 1) {
+        const p = `down_blocks.${level}`;
+        for (let i: i64 = 0; w.named.has(`${p}.resnets.${i}.conv1.weight`); i += 1) {
+            h = self.layer(self.resnet(h, step, `${p}.resnets.${i}`), audio, p, i, motion); skips.push(h);
+        }
+        if (w.named.has(`${p}.downsamplers.0.conv.weight`)) { h = self.conv(h, `${p}.downsamplers.0.conv`, 2); skips.push(h); }
+    }
+    h = self.resnet(h, step, "mid_block.resnets.0");
+    h = self.transformer(h, audio, "mid_block.attentions.0");
+    h = self.resnet(h, step, "mid_block.resnets.1");
+    for (let level: i64 = 0; w.named.has(`up_blocks.${level}.resnets.0.conv1.weight`); level += 1) {
+        const p = `up_blocks.${level}`;
+        for (let i: i64 = 0; w.named.has(`${p}.resnets.${i}.conv1.weight`); i += 1) {
+            const skip = skips.pop()!;
+            h = self.layer(self.resnet(TensorCore.concat([h, skip], 0), step, `${p}.resnets.${i}`), audio, p, i, motion);
+        }
+        if (w.named.has(`${p}.upsamplers.0.conv.weight`)) {
+            const c = h.shape[0]; const f = h.shape[1]; const hh = h.shape[2]; const ww = h.shape[3];
+            const near = TensorLazy.lazy(h.reshape([c, f, hh, 1, ww, 1])).expand([c, f, hh, 2, ww, 2]).eval()
+                .reshape([c, f, 2 * hh, 2 * ww]);
+            h = self.conv(near, `${p}.upsamplers.0.conv`);
+        }
+    }
+    return self.conv(w.groupNorm(h, "conv_norm_out", GROUPS, EPS, true, BF16), "conv_out");
+}
+
+/** After ResNet `i` of block `p`: its transformer and, with `motion`, its motion module, where the block has them. */
+function Unet.layer(self: Unet, x: Tensor, audio: Tensor, p: string, i: i64, motion: bool): Tensor {
+    let h = x;
+    if (self.w.named.has(`${p}.attentions.${i}.proj_in.weight`)) { h = self.transformer(h, audio, `${p}.attentions.${i}`); }
+    const m = `${p}.motion_modules.${i}.temporal_transformer.`;
+    return motion && self.w.named.has(`${m}proj_in.weight`) ? temporal(self.w, m, h, HEADS) : h;
+}
+
+/** Convolution `name` (3 x 3 over a pad of 1, or 1 x 1) of each frame of x ([c, frames, h, w]) at `stride`. */
+function Unet.conv(self: Unet, x: Tensor, name: string, stride: i64 = 1): Tensor {
+    return Conv.framesConv(x, self.w.w(`${name}.weight`), self.w.w(`${name}.bias`), stride);
+}
+
+/** ResNet `name` of x ([c, frames, h, w]) at the step's embedding `step` (after SiLU, [1, 1280]); its norms span the
+ * whole clip. */
+function Unet.resnet(self: Unet, x: Tensor, step: Tensor, name: string): Tensor {
+    const w = self.w;
+    const bias = w.linear(step, `${name}.time_emb_proj`, BF16);
+    let h = self.conv(w.groupNorm(x, `${name}.norm1`, GROUPS, EPS, true, BF16), `${name}.conv1`);
+    h = TensorLazy.lazy(h).add(TensorLazy.lazy(bias.reshape([bias.size(), 1, 1, 1]))).eval();
+    h = self.conv(w.groupNorm(h, `${name}.norm2`, GROUPS, EPS, true, BF16), `${name}.conv2`);
+    const short = w.named.has(`${name}.conv_shortcut.weight`) ? self.conv(x, `${name}.conv_shortcut`) : x;
+    return TensorLazy.lazy(short).add(TensorLazy.lazy(h)).eval();
+}
+
+/** Transformer `name` of x ([c, frames, h, w]): each frame's pixels attend to each other, then to the frame's audio
+ * rows, then a GEGLU feed-forward; plus x. */
+function Unet.transformer(self: Unet, x: Tensor, audio: Tensor, name: string): Tensor {
+    const w = self.w; const c = x.shape[0]; const f = x.shape[1]; const hw = x.shape[2] * x.shape[3];
+    const scale = 1.0 / sqrt(f64(c / HEADS)); const key = TensorRandom.key(0u);
+    const rows = w.frameNorm(x.permute([1, 0, 2, 3]).contiguous(), `${name}.norm`, GROUPS, FRAME_EPS, false, BF16)
+        .reshape([f, c, hw]).permute([0, 2, 1]).contiguous().reshape([f * hw, c]);
+    let s = w.linear(rows, `${name}.proj_in`, BF16);
+    const b = `${name}.transformer_blocks.0.`;
+    // Each input of several products is cast to BF16 once.
+    const h1 = w.layerNorm(s, `${b}norm1`, EPS).cast(BF16);
+    const q1 = (n: string): Tensor => w.linear(h1, `${b}attn1.${n}`, BF16).reshape([f, hw, c]);
+    let o = Attention.attended(q1("to_q"), q1("to_k"), q1("to_v"), scale, false, 0.0, key, 0, true, HEADS)[0];
+    s = TensorLazy.lazy(s).add(TensorLazy.lazy(w.linear(o.reshape([f * hw, c]), `${b}attn1.to_out.0`, BF16))).eval();
+    const heard = audio.reshape([audio.shape[0] * audio.shape[1], audio.shape[2]]).cast(BF16);
+    const kv = (n: string): Tensor => w.linear(heard, `${b}attn2.${n}`, BF16).reshape([f, audio.shape[1], c]);
+    const q2 = w.linear(w.layerNorm(s, `${b}norm2`, EPS), `${b}attn2.to_q`, BF16).reshape([f, hw, c]);
+    o = Attention.attended(q2, kv("to_k"), kv("to_v"), scale, false, 0.0, key, 0, true, HEADS)[0];
+    s = TensorLazy.lazy(s).add(TensorLazy.lazy(w.linear(o.reshape([f * hw, c]), `${b}attn2.to_out.0`, BF16))).eval();
+    s = TensorLazy.lazy(s).add(TensorLazy.lazy(geglu(w, w.layerNorm(s, `${b}norm3`, EPS), `${b}ff`))).eval();
+    const out = w.linear(s, `${name}.proj_out`, BF16).reshape([f, hw, c]).permute([2, 0, 1]).contiguous();
+    return TensorLazy.lazy(out).add(TensorLazy.lazy(x.reshape([c, f, hw]))).eval().reshape(x.shape);
+}

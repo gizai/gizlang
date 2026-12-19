@@ -1,0 +1,951 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/krea2/model: Krea 2 Turbo: its SVDQuant W4A4 transformer, its text encoder (Qwen3-VL-4B on
+// @vok/ai/llm), Qwen-Image's VAE (Wan's) and the pipeline with edits, repaints and outpaints.
+import * as Math from "vok/math";
+import {sha256} from "vok/crypto";
+import {hexEncode, packF32s} from "vok/text";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Flow from "../../parts/flow.vok";
+import {Linear} from "../../netops/linear.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {Lazy} from "../../tensor/lazy.vok";
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import * as LlmEngine from "../../llm/engine.vok";
+import * as LlmState from "../../llm/state.vok";
+import * as LlmVision from "../../llm/vision.vok";
+import * as LlmModel from "../../llm/model.vok";
+import * as Img from "vok/image";
+import {SPARE, validSize, weightsAfter} from "../image.vok";
+import * as Memory from "vok/memory";
+import {
+    Arch,
+    CHUNK,
+    DOWN,
+    HEAD,
+    K_NORM,
+    Modulation,
+    NORM1,
+    NORM2,
+    OUT,
+    QKV,
+    Q_NORM,
+    Sequence,
+    UP,
+    gatedInto,
+    linearInto,
+    loraOf,
+    normedInto,
+    prepOf,
+    productOf,
+    quantizedOf,
+    runsIn,
+    sequenceOf,
+    sinusoids,
+    inverseFrequencies,
+    withLora,
+    workOf
+} from "../../parts/dit.vok";
+import * as WanVae from "../../parts/wanvae.vok";
+import {IMAGE_PAD, Kept, VISION_END, VISION_START, VL4B_LAYERS, Words, encoderEngine, encoderKeep, encoderModel, fitted, hiddenInto, noKept, own, seeing, seen} from "../../llm/conditioning.vok";
+import {packedNoise, patched, pixelsImage} from "../../parts/vae.vok";
+import * as Weights from "../../weights.vok";
+import {convRotLinear, weightAt} from "../../weights.vok";
+import {Stack, stack} from "../../parts/stack.vok";
+import * as Loras from "../../lora.vok";
+
+/** The request of `prompt` for repainting `canvas` ([3, h, w] RGB in [0, 1], h and w multiples of 16) where `mask`
+ * ([h × w] in [0, 1]) is 1, as ComfyUI's VAEEncodeForInpaint and KSampler make it: the pixels where the mask rounds to
+ * 1 gray, encoded; the rounded mask widened by `grow` pixels (a box of grow from grow / 2 before), at the latents'
+ * size by bilinear, as each token value's share painted anew. */
+export function Krea2Pipeline.repaint(
+    self: Krea2Pipeline, prompt: string, canvas: Tensor, mask: Vec<f32>, grow: i64
+): Krea2Request throws string {
+    const h = canvas.shape[1]; const w = canvas.shape[2]; const n = h * w;
+    if (mask.length !== n) { throw "the mask is not of the picture's size"; }
+    let r = self.condition(prompt, w, h);
+    const v = canvas.host().flat();
+    let pixels: Vec<f32> = new Array(3 * n).fill(0.0); let round: Vec<bool> = [];
+    for (const p of range(0, n)) { round.push(Math.rint(f64(mask[p])) >= 1.0); }
+    for (const c of range(0, 3)) {
+        for (const p of range(0, n)) {
+            pixels[c * n + p] = Math.roundF32(2.0 * (round[p] ? 0.5 : f64(v[c * n + p])) - 1.0);
+        }
+    }
+    // torch's conv2d of ones (grow × grow, padding ceil((grow - 1) / 2)), its first h × w.
+    const pad = grow / 2;
+    let painted: Vec<f32> = new Array(n).fill(0.0);
+    for (const y of range(0, h)) {
+        for (const x of range(0, w)) {
+            let on = round[y * w + x];
+            if (grow > 0) {
+                on = false;
+                for (const dy of range(0, grow)) {
+                    const yy = y - pad + dy; if (yy < 0 || yy >= h) { continue; }
+                    for (const dx of range(0, grow)) {
+                        const xx = x - pad + dx;
+                        if (xx >= 0 && xx < w && round[yy * w + xx]) { on = true; }
+                    }
+                }
+            }
+            painted[y * w + x] = on ? 1.0 : 0.0;
+        }
+    }
+    // Bilinear to an eighth (align_corners false): the mean of each 8 × 8 cell's middle 2 × 2.
+    const lh = h / 8; const lw = w / 8;
+    let latent: Vec<f32> = new Array(16 * lh * lw).fill(0.0);
+    for (const y of range(0, lh)) {
+        for (const x of range(0, lw)) {
+            const a = (8 * y + 3) * w + 8 * x + 3;
+            const value = Math.roundF32(
+                0.25 * (f64(painted[a]) + f64(painted[a + 1]) + f64(painted[a + w]) + f64(painted[a + w + 1]))
+            );
+            for (const c of range(0, 16)) { latent[(c * lh + y) * lw + x] = value; }
+        }
+    }
+    r.known = [Memory.load(self.encoder).encode(TensorCore.fromData([3, h, w], pixels))];
+    r.mask = [
+        patched(TensorCore.fromData([16, lh, lw], latent), 2)
+    ];
+    return r;
+}
+/** Krea 2 with the LoRAs `specs` (Krea2.adapt). */
+export function Krea2Pipeline.adapt(self: Krea2Pipeline, specs: Vec<Loras.Spec>): bool throws string {
+    let m = Memory.load(self.model);
+    try {
+        return m.adapt(specs);
+    } finally {
+        Memory.store(self.model, m);
+    }
+}
+
+// ---- Krea 2 Turbo ---------------------------------------------------------------------------
+// Krea's Krea 2 Turbo (a single-stream DiT distilled to 8 steps), as ComfyUI runs it (comfy/ldm/krea2/model.py) from the
+// SVDQuant W4A4 file: each block linear is INT4 rows rotated by ConvRot's Hadamard of 256 with a scale a row, plus a
+// low-rank BF16 branch (x l2ᵀ) l1ᵀ beside it; the activations go to INT4 as Linears.int8Rows makes them. The prompt is the
+// residual stream of Qwen3-VL-4B after 12 of its layers (2, 5, ..., 35) a token; the text fusion runs 2 blocks over
+// each token's 12 rows, weighs the 12 to one (the projector), runs 2 blocks over the prompt, then an MLP to the
+// model's width. 28 blocks run over [prompt; image] (Wan's 16 latent channels, 2 x 2 patches, a token's values in
+// (channel, y, x) order). A block: RMSNorm (weight 1 + scale) times 1 + scale plus shift feeds the attention (48 query
+// heads, 12 key and value heads, a head norm, its output times the sigmoid of a gate linear) and the SwiGLU MLP;
+// each output times its gate adds to x. One modulation for all rows: the time embedding's projection plus a block's
+// own row. RoPE turns adjacent pairs of a head over 3 axes (16, 24 and 24 pairs, theta 1000): the prompt at (0, 0,
+// 0), image token (y, x) at (0, y, x). The model gives the velocity. Qwen-Image's VAE (Wan 2.1's) decodes one frame.
+/** Krea 2's sizes: the file holds no config, and these match its tensors (checked as it loads). */
+function krea2Arch(): Arch {
+    return { family: "krea2", hidden: 6144, layers: 28, refiner: 2, heads: 48, head: HEAD, ffn: 16384, latents: 16, audio: 0, patch: [
+        2, 2
+    ],
+        textDim: 2560, freqDim: 256, timeHidden: 6144, timeDim: 256, eps: 1.0e-5, qkEps: 1.0e-5, finalEps: 1.0e-5 };
+}
+/** The text fusion's blocks: 20 heads of 128 over the text encoder's 2560 values. */
+function krea2FusionArch(): Arch {
+    return { family: "krea2", hidden: 2560, layers: 2, refiner: 2, heads: 20, head: HEAD, ffn: 6912, latents: 16, audio: 0, patch: [
+        2, 2
+    ],
+        textDim: 2560, freqDim: 256, timeHidden: 6144, timeDim: 256, eps: 1.0e-5, qkEps: 1.0e-5, finalEps: 1.0e-5 };
+}
+/** The key and value heads of Krea 2's blocks: query head h reads key and value head h / 4. */
+const KREA2_KV_HEADS: i64 = 12;
+/** The steps Krea 2 Turbo is made for (ComfyUI's workflow; 10 for a character sheet). */
+export const KREA2_STEPS: i64 = 8;
+/** The shift of Krea 2's schedule: ComfyUI's ModelSamplingFlux at 1.15 moves t by e^1.15. */
+const KREA2_SHIFT = 1.15;
+/** The layers of Qwen3-VL-4B Krea 2's text encoder runs, and every third from layer 2 its rows read. */
+export const KREA2_TEXT_LAYERS: i64 = VL4B_LAYERS;
+const KREA2_TAPS: i64 = 12;
+/** The tokens Krea 2's text encoder reads under (a picture's rows with them). */
+export const KREA2_TEXT_CONTEXT: i64 = 2048;
+/** The indexes in krea2Names of the keys', values', attention gate's and MLP gate's linears; QKV holds the queries'
+ * and UP the MLP's up projection, each a linear of its own. */
+const KREA2_K: i64 = 8; const KREA2_V: i64 = 9; const KREA2_GATE: i64 = 10; const KREA2_MLP_GATE: i64 = 11;
+/** The indexes in krea2Names of a Krea 2 block's linears, in Krea2Block.linears' order. */
+function krea2Linears(): Vec<i64> { return [QKV, OUT, UP, DOWN, KREA2_K, KREA2_V, KREA2_GATE, KREA2_MLP_GATE]; }
+/** A Krea 2 block (or a text fusion block): the queries', keys' and values' linears, the attention's gate and output,
+ * the MLP's gate, up and down linears (each with its LoRA: an SVDQuant file's low-rank branch), and its norms (RMSNorm
+ * weights 1 + scale): before the attention, before the MLP, and the queries' and keys' head norms. */
+type Krea2Block = {
+    q: Linear; k: Linear; v: Linear; gate: Linear; out: Linear; mlpGate: Linear; up: Linear; down: Linear;
+    norm1: Tensor; norm2: Tensor; qNorm: Tensor; kNorm: Tensor;
+};
+/** Its linears in krea2Linears' order. */
+function Krea2Block.linears(self: Krea2Block): Vec<Linear> {
+    return [self.q, self.out, self.up, self.down, self.k, self.v, self.gate, self.mlpGate];
+}
+/** The block with linears `ls` (krea2Linears' order) in place of its own. */
+function Krea2Block.withLinears(self: Krea2Block, ls: Vec<Linear>): Krea2Block {
+    return { ...self, q: ls[0], out: ls[1], up: ls[2], down: ls[3], k: ls[4], v: ls[5], gate: ls[6], mlpGate: ls[7] };
+}
+/** The block of the tensors of krea2Names (`linears` at the linears' indexes, `norms` at the norms'). */
+function krea2BlockOf(linears: Vec<Linear>, norms: Vec<Tensor>): Krea2Block {
+    return {
+        q: linears[QKV], k: linears[KREA2_K], v: linears[KREA2_V], gate: linears[KREA2_GATE], out: linears[OUT],
+        mlpGate: linears[KREA2_MLP_GATE],
+        up: linears[UP],
+        down: linears[DOWN],
+        norm1: norms[NORM1],
+        norm2: norms[NORM2],
+        qNorm: norms[Q_NORM], kNorm: norms[K_NORM]
+    };
+}
+/** Its tensors (krea2BlockFrom reads them back): each linear's (Linear.tensors) in krea2Linears' order, then its norms. */
+function Krea2Block.tensors(self: Krea2Block): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const l of self.linears()) { out = out.concat(l.tensors()); }
+    return out.concat([self.norm1, self.norm2, self.qNorm, self.kNorm]);
+}
+/** The block of tensors `ts` (Krea2Block.tensors). */
+function krea2BlockFrom(ts: Vec<Tensor>): Krea2Block {
+    let ls: Vec<Linear> = [];
+    for (const i of range(0, 8)) { ls.push(Linears.linearFrom(ts, i * Linears.LINEAR_TENSORS)); }
+    const at = 8 * Linears.LINEAR_TENSORS;
+    return {
+        q: ls[0], out: ls[1], up: ls[2], down: ls[3], k: ls[4], v: ls[5], gate: ls[6], mlpGate: ls[7],
+        norm1: ts[at], norm2: ts[at + 1], qNorm: ts[at + 2], kNorm: ts[at + 3]
+    };
+}
+/** Its LoRAs' A and B, a linear after another (krea2Linears' order): what Krea2.adapt stages. */
+function Krea2Block.loras(self: Krea2Block): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const l of self.linears()) { out.push(l.a); out.push(l.b); }
+    return out;
+}
+/** The block with the LoRAs `ts` (Krea2Block.loras) in place of its own. */
+function Krea2Block.withLoras(self: Krea2Block, ts: Vec<Tensor>): Krea2Block {
+    let ls: Vec<Linear> = []; const own = self.linears();
+    for (const j of range(0, own.length)) { ls.push({ ...own[j], a: ts[2 * j], b: ts[2 * j + 1] }); }
+    return self.withLinears(ls);
+}
+/** The names of a Krea 2 block's tensors (the indexes of blockTensors and krea2Linears): linears, then norms. */
+function krea2Names(): Vec<string> {
+    return ["attn.wq", "attn.wo", "mlp.up", "mlp.down", "prenorm.scale", "postnorm.scale", "attn.qknorm.qnorm.scale", "attn.qknorm.knorm.scale",
+        "attn.wk", "attn.wv", "attn.gate", "mlp.gate"];
+}
+/** A stored norm scale s as Krea's RMSNorm weight 1 + s (F32), where it runs; with `pairs` a head's even values first. */
+function onePlus(
+    named: Map<string, Stored>, name: string, gpu: Option<Gpu>, pairs: bool
+): Tensor throws string {
+    const s = Safetensors.found(named, name);
+    let v = s.read(0, s.count());
+    for (const i of range(0, v.length)) { v[i] = Math.roundF32(1.0 + f64(v[i])); }
+    const t = TensorCore.fromData([v.length], v);
+    return placedOn(pairs ? Linears.pairsFirst(t, 1, v.length) : t, gpu);
+}
+/** The rows of a linear of `n` outputs in the order a block takes them: the queries and keys (`heads`) with each
+ * head's even values first (pairsFirst), the rest as stored. */
+function krea2Rows(n: i64, head: i64, heads: bool): Vec<i64> {
+    let from: Vec<i64> = [];
+    for (const r of range(0, n)) {
+        if (!heads) { from.push(r); continue; }
+        const h = r / head; const p = r % head / (head / 2); const i = r % (head / 2);
+        from.push(h * head + 2 * i + p);
+    }
+    return from;
+}
+/** Block `prefix` of the SVDQuant W4A4 file on `gpu`: each linear's INT4 rows in Linears.int8Rows' input order
+ * (canonicalInto), its row scales, and its low-rank branch as its LoRA (A = l2, B = l1, BF16), rows as krea2Rows
+ * orders them. */
+function krea2Block(
+    named: Map<string, Stored>, prefix: string, a: Arch, gpu: Gpu
+): Krea2Block throws string {
+    const some: Option<Gpu> = gpu; const names = krea2Names();
+    let linears: Vec<Linear> = []; let norms: Vec<Tensor> = [];
+    for (const i of range(0, names.length)) {
+        const name = prefix + names[i];
+        linears.push(Linears.linearOf(TensorCore.zeros([0]), TensorCore.zeros([0]))); norms.push(TensorCore.zeros([0]));
+        if (i >= NORM1 && i <= K_NORM) { norms[i] = onePlus(named, name, some, i >= Q_NORM); continue; }
+        const stored = Safetensors.found(named, `${name}.weight`);
+        const n = stored.shape[0];
+        if (stored.dtype !== "I8") { throw `${name}: not an INT4 linear of the SVDQuant W4A4 file`; }
+        const heads = i === QKV || i === KREA2_K;
+        const from = krea2Rows(n, a.head, heads);
+        const up = weightAt(named, `${name}.svdq_l1`, some, true);
+        const q = convRotLinear(named, name, from, gpu, 4);
+        linears[i] = { ...q,
+            a: weightAt(named, `${name}.svdq_l2`, some, true),
+            b: heads ? Linears.pairsFirst(up, n / a.head, a.head).cast(TensorCore.BF16) : up };
+    }
+    return krea2BlockOf(linears, norms);
+}
+/** Text fusion block `prefix` (BF16 linears, no rotary: its q and k rows as stored) on `gpu`. */
+function krea2FusionBlock(named: Map<string, Stored>, prefix: string, gpu: Gpu): Krea2Block throws string {
+    const some: Option<Gpu> = gpu; const names = krea2Names();
+    let linears: Vec<Linear> = []; let norms: Vec<Tensor> = [];
+    for (const i of range(0, names.length)) {
+        const name = prefix + names[i]; const norm = i >= NORM1 && i <= K_NORM;
+        norms.push(norm ? onePlus(named, name, some, false) : TensorCore.zeros([0]));
+        const w = norm ? TensorCore.zeros([0]) : weightAt(named, `${name}.weight`, some, true);
+        linears.push(Linears.linearOf(w, TensorCore.zeros([0])));
+    }
+    return krea2BlockOf(linears, norms);
+}
+/** Device memory of Krea 2's attention input: queries, keys and values of a chunk of rows, each its own linear. */
+function krea2Spread(gpu: Gpu, qkv: Tensor, q: Tensor, k: Tensor, v: Tensor, head: i64, repeat: i64): void {
+    const width = q.shape[1]; const kv = k.shape[1];
+    const kernel = gpu.compile(
+        `krea2 spread ${width} ${kv} ${head}`, (): Kernel => spreadKernel(width, kv, head, repeat)
+    );
+    gpu.launch(kernel, q.shape[0], 256, [qkv.address(), q.address(), k.address(), v.address()]);
+}
+/** Workgroup r: row r of qkv ([rows, 3 width] BF16) from q's row, then each query head h's key and value rows from key and
+ * value head h / repeat of k and v (grouped-query attention as the full attention reads it). */
+function spreadKernel(width: i64, kv: i64, head: i64, repeat: i64): Kernel {
+    let k = K.kernel("krea2spread", 256);
+    const out = k.buffer("out", K.E_U16);
+    const q = k.buffer("q", K.E_U16);
+    const kk = k.buffer("k", K.E_U16);
+    const v = k.buffer("v", K.E_U16);
+    const r = k.gid(); const t = k.tid(); const row = k.mul(r, k.long(3 * width));
+    const c = k.repeat(t, k.long(width), k.long(256));
+    k.store(out, k.add(row, c), k.load(q, k.add(k.mul(r, k.long(width)), c)));
+    k.next();
+    for (const part of range(1, 3)) {
+        const j = k.repeat(t, k.long(width), k.long(256));
+        const h = k.udiv(j, k.long(head)); const e = k.sub(j, k.mul(h, k.long(head)));
+        const at = k.add(k.mul(r, k.long(kv)), k.add(k.mul(k.udiv(h, k.long(repeat)), k.long(head)), e));
+        k.store(out, k.add(row, k.add(k.long(part * width), j)), k.load(part === 1 ? kk : v, at));
+        k.next();
+    }
+    return k;
+}
+/** A Krea 2 block (or a text fusion block, `kv` heads of keys and values) on x in place, a chunk of rows at a time as
+ * gpuForward runs: the queries, keys and values to one qkv (krea2Spread), attention over all rows (a group of
+ * s.group), the gate linear's sigmoid times the attention's output in its product's epilogue, then the output
+ * projection gated into x; the MLP's gate linear, then silu of it times the up projection in the up product's
+ * epilogue, the down projection gated into x. */
+function krea2Forward(b: Krea2Block, a: Arch, kv: i64, x: Tensor, m: Modulation, s: Sequence): Tensor {
+    return krea2Rest(b, a, x, m, s, krea2Attention(b, a, kv, x, m, s));
+}
+/** ComfyUI's NAGuidance on attention outputs `o` (the guided rows) and `on` (the negative's), [rows, width] BF16:
+ * g = scale o - (scale - 1) on, times min(|g| / |o|, tau) / (|g| / |o|) (L1 norms of a row, at least 1e-6), mixed
+ * alpha g + (1 - alpha) o, into both. */
+function nagInto(o: Tensor, on: Tensor, scale: f64, tau: f64, alpha: f64): void {
+    const g = o.gpu()!; const n = o.shape[0]; const w = o.shape[1];
+    const c = (v: f64): TensorLazy.Lazy => TensorLazy.lazy(TensorCore.scalar(v).on(g));
+    // Chunks of rows bound the F32 temporaries (25 MB a chunk at 6144 values).
+    for (const r0 of range(0, (n + 1023) / 1024)) {
+        const from = r0 * 1024; const to = Math.minI64(n, from + 1024); const rows = to - from;
+        const zp = o.rows(from, to); const zn = on.rows(from, to);
+        const guided = TensorLazy.lazy(zp).mul(c(scale)).sub(TensorLazy.lazy(zn).mul(c(scale - 1.0))).eval();
+        const np = TensorLazy.lazy(zp).abs().eval().sumTo([rows, 1]);
+        const ng = TensorLazy.lazy(guided).abs().eval().sumTo([rows, 1]);
+        const ratio = TensorLazy.lazy(ng).maximum(c(1.0e-6)).div(TensorLazy.lazy(np).maximum(c(1.0e-6))).eval();
+        const factor = TensorLazy.lazy(ratio).minimum(c(tau)).div(TensorLazy.lazy(ratio)).eval();
+        TensorLazy.lazy(
+            guided
+        ).mul(
+            TensorLazy.lazy(factor)
+        ).mul(
+            c(alpha)
+        ).add(
+            TensorLazy.lazy(zp).mul(c(1.0 - alpha))
+        ).evalInto(
+            zp
+        );
+        TensorLazy.lazy(zp).evalInto(zn);
+    }
+}
+/** The attention output of Krea 2 block b on x ([n, width] BF16; krea2Forward's first half). */
+function krea2Attention(b: Krea2Block, a: Arch, kv: i64, x: Tensor, m: Modulation, s: Sequence): Tensor {
+    const gpu = x.gpu()!;
+    const n = s.rows;
+    const h = a.hidden;
+    const width = a.width();
+    const kvWidth = kv * a.head;
+    const chunks = (n + CHUNK - 1) / CHUNK; const span = ((n + chunks - 1) / chunks + 127) / 128 * 128;
+    const work = workOf(gpu, b.linears(), Math.minI64(n, span), a); const fused = b.q.isInt8();
+    const qkv = TensorCore.onDevice([n, 3 * width], gpu, gpu.bytes(2 * n * 3 * width), TensorCore.BF16);
+    const qs = TensorCore.onDevice([span, width], gpu, gpu.bytes(2 * span * width), TensorCore.BF16);
+    const ks = TensorCore.onDevice([span, kvWidth], gpu, gpu.bytes(2 * span * kvWidth), TensorCore.BF16);
+    const vs = TensorCore.onDevice([span, kvWidth], gpu, gpu.bytes(2 * span * kvWidth), TensorCore.BF16);
+    for (const c of range(0, chunks)) {
+        const r0 = c * span; const r1 = Math.minI64(n, r0 + span); const rows = r1 - r0;
+        const y = TensorCore.within(work.x, gpu, [rows, h], TensorCore.BF16);
+        normedInto(work, b.q, a, x.rows(r0, r1), b.norm1, m.attn[0], m.attn[1], s.map.rows(r0, r1), y);
+        linearInto(work, y, b.q, b.q.weight, qs.rows(0, rows), fused);
+        linearInto(work, y, b.k, b.k.weight, ks.rows(0, rows), fused);
+        linearInto(work, y, b.v, b.v.weight, vs.rows(0, rows), fused);
+        krea2Spread(gpu, qkv.rows(r0, r1), qs.rows(0, rows), ks.rows(0, rows), vs.rows(0, rows), a.head, a.heads / kv);
+    }
+    return Attention.attendedRows(
+        qkv, a.heads, a.head, !s.exact, s.group, [prepOf(b.qNorm, b.kNorm, s, a)], 0, s.boost
+    );
+}
+/** x after Krea 2 block b, given its attention output o (krea2Attention): the gate and output projection, then the MLP. */
+function krea2Rest(b: Krea2Block, a: Arch, x: Tensor, m: Modulation, s: Sequence, o: Tensor): Tensor {
+    const gpu = x.gpu()!; const n = s.rows; const h = a.hidden;
+    const chunks = (n + CHUNK - 1) / CHUNK; const span = ((n + chunks - 1) / chunks + 127) / 128 * 128;
+    const work = workOf(gpu, b.linears(), Math.minI64(n, span), a); const fused = b.q.isInt8();
+    for (const c of range(0, chunks)) {
+        const r0 = c * span; const r1 = Math.minI64(n, r0 + span); const rows = r1 - r0;
+        // The gate reads the same normed rows as the projections: they are made again (x is unchanged so far).
+        const y = TensorCore.within(work.x, gpu, [rows, h], TensorCore.BF16);
+        normedInto(work, b.gate, a, x.rows(r0, r1), b.norm1, m.attn[0], m.attn[1], s.map.rows(r0, r1), y);
+        const os = o.rows(r0, r1); const q = quantizedOf(work, y, b.gate, fused);
+        const gate = withLora(b.gate, loraOf(work, y, b.gate, q), productOf(b.gate, b.gate.weight, y, q[0], q[1]));
+        gate.roundedBf16().sigmoid().mul(TensorLazy.lazy(os)).evalInto(os);
+        gatedInto(work, x.rows(r0, r1), os, b.out, b.out.weight, m.attn[2], runsIn(s.runs, r0, r1), false);
+    }
+    for (const c of range(0, chunks)) {
+        const r0 = c * span; const r1 = Math.minI64(n, r0 + span); const rows = r1 - r0;
+        const xs = x.rows(r0, r1);
+        const y = TensorCore.within(work.x, gpu, [rows, h], TensorCore.BF16);
+        normedInto(work, b.mlpGate, a, xs, b.norm2, m.mlp[0], m.mlp[1], s.map.rows(r0, r1), y);
+        const g = TensorCore.within(work.mid, gpu, [rows, a.ffn], TensorCore.BF16);
+        linearInto(work, y, b.mlpGate, b.mlpGate.weight, g, fused);
+        const q = quantizedOf(work, y, b.up, fused);
+        // The up product's epilogue: silu(gate) times up, each as production stores it in BF16.
+        const up = withLora(b.up, loraOf(work, y, b.up, q), productOf(b.up, b.up.weight, y, q[0], q[1]));
+        up.roundedBf16().mul(TensorLazy.lazy(g).silu().roundedBf16()).evalInto(g);
+        gatedInto(work, xs, g, b.down, b.down.weight, m.mlp[2], runsIn(s.runs, r0, r1), false);
+    }
+    return x;
+}
+/** The rows of a linear that Krea2.linear copies to the GPU at once: 151 MB of F32 at Krea 2's 6144 inputs. */
+const KREA2_HOST_ROWS: i64 = 6144;
+/** Linear `name` (its weight and bias) of the file as F32 Linears on the host of KREA2_HOST_ROWS rows each, read apart
+ * once: Krea2.linear copies each to the GPU in turn (Linear.rows views only GPU memory). */
+function hostLinear(named: Map<string, Stored>, name: string): Vec<Linear> throws string {
+    const w = Safetensors.found(named, `${name}.weight`); const n = w.shape[0]; const inputs = w.shape[1];
+    const b = Safetensors.found(named, `${name}.bias`);
+    let chunks: Vec<Linear> = [];
+    for (const c of range(0, (n + KREA2_HOST_ROWS - 1) / KREA2_HOST_ROWS)) {
+        const lo = c * KREA2_HOST_ROWS; const rows = Math.minI64(KREA2_HOST_ROWS, n - lo);
+        chunks.push(
+            Linears.linearOf(
+                TensorCore.fromData([rows, inputs], w.read(lo * inputs, rows * inputs)),
+                TensorCore.fromData([1, rows], b.read(lo, rows))
+            )
+        );
+    }
+    return chunks;
+}
+/** The Krea 2 Turbo model on a GPU (loadKrea2): its blocks and modulations, the host-side linears, and the LoRA it runs with. */
+export type Krea2 = {
+    arch: Arch;
+    gpu: Gpu;
+    first: Vec<Tensor>;
+    time: Vec<Vec<Linear>>;
+    project: Vec<Linear>;
+    mods: Vec<Vec<f32>>;
+    last: Vec<Tensor>;
+    lastMod: Vec<f32>;
+    fusion: Vec<Krea2Block>; projector: Vec<f32>; textMlp: Vec<Tensor>;
+    // The 28 blocks, and with the LoRA in `adapter` (Krea2.adapt) each block's low-rank rows with its own: two Stacks,
+    // placed by the card's memory (a block and its rows run together, so each has its slots).
+    blocks: Stack; adapter: string; loras: Stack;
+};
+/** Krea 2 Turbo from the SVDQuant W4A4 file (Krea2-Turbo-SVDQuant-W4A4-rank256-actaware.safetensors) on `gpu`, which
+ * needs INT4 matrix cores (K.hasI4Mma). */
+function loadKrea2(path: string, gpu: Gpu): Krea2 throws string {
+    if (!K.hasI4Mma(gpu.kind, gpu.arch)) {
+        throw "Krea 2's W4A4 file runs on a GPU with INT4 matrix cores";
+    }
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    const a = krea2Arch(); const some: Option<Gpu> = gpu;
+    const at = (name: string, linear: bool): Tensor throws string => weightAt(named, name, some, linear);
+    // The time MLP and its projection (1.1 GB in F32) stay on the host and run on the GPU a chunk at a time
+    // (Krea2.times): on a 16 GB card their room on the GPU is what a 2048 x 2048 image needs beside the model.
+    const onHost = (name: string): Vec<Linear> throws string => hostLinear(named, name);
+    if (
+        (Safetensors.found(named, "blocks.0.mlp.up.weight")).shape[0] !== a.ffn
+            || (Safetensors.found(named, "txtmlp.1.weight")).shape[1] !== a.textDim
+    ) {
+        throw `${path}: not Krea 2 (its MLP or text MLP differ)`;
+    }
+    const host = (name: string): Vec<f32> throws string => Weights.valuesAt(named, name);
+    let k: Krea2 = { arch: a, gpu: gpu, first: [at("first.weight", true), at("first.bias", false)],
+        time: [onHost("tmlp.0"), onHost("tmlp.2")], project: onHost("tproj.1"), mods: [],
+        last: [
+            onePlus(named, "last.norm.scale", some, false),
+            at("last.linear.weight", true),
+            at("last.linear.bias", false)
+        ],
+        lastMod: host("last.modulation.lin"), fusion: [], projector: host("txtfusion.projector.weight"),
+        textMlp: [onePlus(
+            named, "txtmlp.0.scale", some, false
+        ), at(
+            "txtmlp.1.weight", true
+        ), at(
+            "txtmlp.1.bias", false
+        ),
+            at("txtmlp.3.weight", true), at("txtmlp.3.bias", false)],
+        blocks: stack(some, "Krea 2 blocks", a.layers, SPARE), adapter: "",
+        loras: stack(some, "Krea 2 LoRA rows", a.layers, SPARE) };
+    k.loras = k.blocks.beside("Krea 2 LoRA rows", a.layers);
+    for (const part of ["layerwise_blocks", "refiner_blocks"]) {
+        for (const i of range(0, 2)) {
+            k.fusion.push(krea2FusionBlock(named, `txtfusion.${part}.${i}.`, gpu));
+        }
+    }
+    for (const i of range(0, a.layers)) {
+        k.blocks.add(krea2Block(named, `blocks.${i}.`, a, gpu).tensors());
+        k.mods.push(host(`blocks.${i}.mod.lin`));
+    }
+    return k;
+}
+/** Krea 2 with the LoRAs `specs` (@vok/ai/lora: any layout, each at its strength, stacked; none: the model alone) as more
+ * rows of each linear's low-rank branch; nothing is read when it has them. The rows are a Stack: on the GPU where it has
+ * room beside the blocks, else in host memory and copied a block ahead (Krea2.velocity), so a LoRA as large as the
+ * identity edit's (1.8 GB) takes no more of a full card than two blocks' rows, and text to image none. */
+export function Krea2.adapt(self: mut Krea2, specs: Vec<Loras.Spec>): bool throws string {
+    const key = Loras.key(specs);
+    if (key === self.adapter) { return false; }
+    self.loras.clear(); self.adapter = "";
+    let plain: Vec<Tensor> = [];
+    for (const _ of range(0, 2 * krea2Linears().length)) { plain.push(TensorCore.zeros([0])); }
+    for (const i of range(0, self.fusion.length)) { self.fusion[i] = self.fusion[i].withLoras(plain); }
+    if (specs.length === 0) { return true; }
+    const lora = Loras.lora(specs);
+    const names = krea2Names(); const some: Option<Gpu> = self.gpu; const head = self.arch.head;
+    const fusion = (i: i64): string => i < 2 ? `txtfusion.layerwise_blocks.${i}` : `txtfusion.refiner_blocks.${i - 2}`;
+    let linears: Vec<string> = [];
+    for (const i of range(0, self.fusion.length)) { for (const j of krea2Linears()) { linears.push(`${fusion(i)}.${names[j]}`); } }
+    for (const i of range(0, self.blocks.length())) { for (const j of krea2Linears()) { linears.push(`blocks.${i}.${names[j]}`); } }
+    lora.fits(linears);
+    // Linear `name`'s A and B ([out, rank], BF16), B's rows a head's pairs first where `heads`; [] without one.
+    const pair = (name: string, heads: bool): Vec<Tensor> throws string => {
+        const ab = lora.pair([name], some);
+        if (ab.length === 0 || !heads) { return ab; }
+        return [ab[0], Linears.pairsFirst(ab[1], ab[1].shape[0] / head, head)];
+    };
+    // The text fusion's BF16 blocks take the LoRA as their low-rank branch, on the GPU (100 MB at rank 256).
+    for (const i of range(0, self.fusion.length)) {
+        let rows: Vec<Tensor> = [];
+        for (const j of krea2Linears()) {
+            const ab = pair(`${fusion(i)}.${names[j]}`, false);
+            if (ab.length === 0) { rows.push(TensorCore.zeros([0])); rows.push(TensorCore.zeros([0])); } else { rows.push(ab[0]); rows.push(ab[1]); }
+        }
+        self.fusion[i] = self.fusion[i].withLoras(rows);
+    }
+    // The rows take the blocks' spare: the request's need is the same beside both.
+    self.loras = self.blocks.beside("Krea 2 LoRA rows", self.blocks.length());
+    let pass = self.blocks.pass();
+    try {
+        for (const i of range(0, self.blocks.length())) {
+            let rows = krea2BlockFrom(pass.at(i)).loras(); const ls = krea2Linears();
+            for (const k of range(0, ls.length)) {
+                const j = ls[k];
+                const ab = pair(`blocks.${i}.${names[j]}`, j === QKV || j === KREA2_K);
+                if (ab.length === 0) { continue; }
+                const a = rows[2 * k]; const b = rows[2 * k + 1];
+                // A's rows after the file's [rank, in]; B's columns after its [out, rank] (concat gives F32).
+                rows[2 * k] = TensorCore.concat([a, ab[0]], 0).cast(a.dtype());
+                rows[2 * k + 1] = TensorCore.concat([b, ab[1]], 1).cast(b.dtype());
+            }
+            self.loras.add(rows);
+        }
+    } finally { pass.end(); }
+    self.adapter = key;
+    return true;
+}
+/** What Krea2.request makes for the steps: the prompt's rows after the text fusion ([prompt rows, hidden] f32), the
+ * image's size in tokens, and the sequence of [prompt; image]; the reference pictures' tokens, grids and boost (as
+ * Krea2.request takes them); for repainting, the picture's tokens (`known`: one, or none) and how much of each of
+ * their values is painted anew (`mask`, 0 to 1: ComfyUI's noise mask; Krea2.repaint); for normalized attention
+ * guidance, the negative prompt's request and the guidance's scale, tau and alpha (Krea2.guided). */
+export type Krea2Request = {
+    prompt: Tensor;
+    height: i64;
+    width: i64;
+    joint: Sequence;
+    known: Vec<Tensor>;
+    mask: Vec<Tensor>;
+    refs: Vec<Tensor>;
+    grids: Vec<i64>;
+    boost: f64; negative: Vec<Krea2Request>; guide: Vec<f64>;
+};
+/** The request of `text` (Krea2Text.encode's rows: [tokens, 12 × 2560]) for an image of `height` x `width` tokens
+ * (16 pixels each), after reference pictures `refs` (their tokens, [gh × gw, 64] each, and their grids in `grids`:
+ * gh, gw, at most the image's) as krea2edit's fit: the joint rows [text; refs; image], reference i at rotary frame
+ * i + 1 on a grid of stride 1 centered in the image's (a half position where the gap is odd). The image's queries
+ * weigh the last reference's keys `boost` times (krea2edit's ref_boost). */
+export function Krea2.request(
+    self: Krea2, text: Tensor, height: i64, width: i64, refs: Vec<Tensor> = [], grids: Vec<i64> = [], boost: f64 = 1.0
+): Krea2Request {
+    const gpu = self.gpu;
+    const some: Option<Gpu> = gpu;
+    const f = krea2FusionArch();
+    const d = f.hidden;
+    const n = text.shape[0];
+    const inv = krea2Frequencies();
+    const zero = placedOn(TensorCore.zeros([1, d]), some); const one = placedOn(TensorCore.ones([1, d]), some);
+    const still: Modulation = { attn: [zero, zero, one], mlp: [zero, zero, one] };
+    // Each token's 12 rows attend among themselves (a group of 12), then the projector weighs them to one row.
+    let x = text.reshape([n * KREA2_TAPS, d]).on(gpu);
+    const layers = sequenceOf(new Array(3 * n * KREA2_TAPS).fill(0.0), new Array(n * KREA2_TAPS).fill(0), inv, some, true, KREA2_TAPS);
+    for (const b of self.fusion.slice(0, 2)) { x = krea2Forward(b, f, f.heads, x, still, layers); }
+    // The sums run in f64 on the host, each rounded to f32: these few rows steer every step, and the 4-bit blocks
+    // turn a last-bit change here into another picture of the same seed.
+    const v = x.host().flat();
+    let rows: Vec<f32> = new Array(n * d).fill(0.0);
+    for (const t of range(0, n)) {
+        for (const e of range(0, d)) {
+            let sum = 0.0;
+            for (const j of range(0, KREA2_TAPS)) {
+                sum += f64(self.projector[j]) * f64(v[(t * KREA2_TAPS + j) * d + e]);
+            }
+            rows[t * d + e] = Math.roundF32(sum);
+        }
+    }
+    x = TensorCore.fromData([n, d], rows).on(gpu);
+    const prompt = sequenceOf(new Array(3 * n).fill(0.0), new Array(n).fill(0), inv, some, true);
+    for (const b of self.fusion.slice(2, 4)) { x = krea2Forward(b, f, f.heads, x, still, prompt); }
+    const y = Linears.modulatedNorm(x, self.textMlp[0], zero, zero, placedOn(TensorCore.zeros([n]), some), f.eps);
+    const hidden = TensorLazy.lazy(Rows.affine(y, self.textMlp[1], self.textMlp[2], TensorCore.BF16)).gelu().eval();
+    return joinedOf(
+        Rows.affine(hidden, self.textMlp[3], self.textMlp[4], TensorCore.BF16), height, width, refs, grids, boost
+    );
+}
+/** The rotary frequencies of Krea 2's three position axes (frame, row, column). */
+function krea2Frequencies(): Vec<Vec<f32>> { return inverseFrequencies(1000.0, [32, 48, 48]); }
+/** The request of the fused prompt rows `p` (Krea2.request's). */
+function joinedOf(p: Tensor, height: i64, width: i64, refs: Vec<Tensor>, grids: Vec<i64>, boost: f64): Krea2Request {
+    const some: Option<Gpu> = p.gpu(); const inv = krea2Frequencies(); const n = p.shape[0];
+    let positions = new Array(3 * n).fill(0.0); let ahead: i64 = 0; let last: i64 = 0;
+    for (const i of range(0, refs.length)) {
+        const gh = grids[2 * i]; const gw = grids[2 * i + 1];
+        const dy = Math.max(0.0, f64(height - gh) / 2.0); const dx = Math.max(0.0, f64(width - gw) / 2.0);
+        for (const r of range(0, gh * gw)) {
+            positions.push(f64(i + 1));
+            positions.push(f64(r / gw) + dy);
+            positions.push(f64(r % gw) + dx);
+        }
+        last = ahead; ahead += gh * gw;
+    }
+    for (const r of range(0, height * width)) {
+        positions.push(0.0);
+        positions.push(f64(r / width));
+        positions.push(f64(r % width));
+    }
+    let joint = sequenceOf(positions, new Array(n + ahead + height * width).fill(0), inv, some);
+    if (boost !== 1.0 && refs.length > 0) {
+        joint.boost = [{ queries: n + ahead, from: n + last, to: n + ahead, factor: boost }];
+    }
+    return {
+        prompt: p,
+        height: height,
+        width: width,
+        joint: joint,
+        known: [],
+        mask: [],
+        refs: refs,
+        grids: grids,
+        boost: boost,
+        negative: [],
+        guide: []
+    };
+}
+/** Request r guided away from request `negative` (its negative prompt's, for the same image) as ComfyUI's NAGuidance
+ * at cfg 1: both run as one batch, each block's attention output of the image rows (references and image) replaced in
+ * both by `scale` r's minus `scale` - 1 the negative's, its L1 norm a row at most `tau` times r's, mixed `alpha` with
+ * r's. ComfyUI batches the two only where their prompt lengths' least common multiple is at most 4 times the shorter
+ * (each repeated to it); otherwise each runs alone and the guidance does nothing, so r is returned unchanged. */
+export function guided(r: Krea2Request, negative: Krea2Request, scale: f64, tau: f64, alpha: f64): Krea2Request {
+    const a = r.prompt.shape[0]; const b = negative.prompt.shape[0];
+    const both = a / Math.gcdI64(a, b) * b;
+    if (both / Math.minI64(a, b) > 4) { return r; }
+    const longer = (q: Krea2Request, n: i64): Krea2Request => {
+        let parts: Vec<Tensor> = []; for (const _ of range(0, both / n)) { parts.push(q.prompt); }
+        let out = joinedOf(
+            TensorCore.concat(parts, 0).cast(q.prompt.dtype()), q.height, q.width, q.refs, q.grids, q.boost
+        );
+        out.known = q.known; out.mask = q.mask;
+        return out;
+    };
+    let out = longer(r, a); out.negative = [longer(negative, b)]; out.guide = [scale, tau, alpha];
+    return out;
+}
+/** x ([rows, in] F32 on the GPU) by the F32 Linear on the host in `chunks` (hostLinear): each chunk copied to the GPU
+ * and used in BF16 (as its weights were stored there), then dropped; [rows, out] F32 on the GPU. */
+export function Krea2.linear(self: Krea2, x: Tensor, chunks: Vec<Linear>): Tensor {
+    let parts: Vec<Tensor> = [];
+    for (const part of chunks) {
+        parts.push(Rows.affine(x, part.weight.on(self.gpu).cast(TensorCore.BF16), part.bias.on(self.gpu), -1));
+    }
+    return parts.length === 1 ? parts[0] : TensorCore.concat(parts, 1);
+}
+/** The time embeddings of `sigmas` (each × 1000) through the time MLP (GELU, tanh form), and their projections to the
+ * blocks' 6 rows: [t, tv], [sigmas, hidden] and [sigmas, 6 hidden] on the host. */
+function Krea2.times(self: Krea2, sigmas: Vec<f64>): Vec<Tensor> {
+    const e = sinusoids(sigmas.map(s => s * 1000.0), self.arch.freqDim);
+    const t = self.linear(TensorLazy.lazy(self.linear(e.on(self.gpu), self.time[0])).gelu().eval(), self.time[1]);
+    return [t.host(), self.linear(TensorLazy.lazy(t).gelu().eval(), self.project).host()];
+}
+/** The velocity at `sigma` of x, step `step` of the time rows `times` (Krea2.times). */
+export function Krea2.velocity(self: Krea2, r: Krea2Request, times: Vec<Tensor>, step: i64, x: Tensor): Tensor {
+    const a = self.arch;
+    const gpu = self.gpu;
+    const some: Option<Gpu> = gpu;
+    const h = a.hidden;
+    const m = r.height * r.width;
+    const p = r.prompt.shape[0];
+    // The time rows are on the host (Krea2.times): row `step` of each.
+    const stepOf = (t: Tensor): Vec<f32> => {
+        const w = t.shape[1];
+        return t.host().flat().slice(step * w, (step + 1) * w);
+    };
+    const tv = stepOf(times[1]);
+    const row = (v: Vec<f32>, from: i64, plus: Vec<f32>, at: i64): Tensor => {
+        let out: Vec<f32> = new Array(h).fill(0.0);
+        for (const i of range(0, h)) { out[i] = Math.roundF32(f64(v[from + i]) + f64(plus[at + i])); }
+        return TensorCore.fromData([1, h], out).on(gpu);
+    };
+    // A block's rows: prescale, preshift, pregate, postscale, postshift, postgate.
+    const modOf = (i: i64): Modulation => {
+        const mod = self.mods[i]; const part = (j: i64): Tensor => row(tv, j * h, mod, j * h);
+        return { attn: [part(1), part(0), part(2)], mlp: [part(4), part(3), part(5)] };
+    };
+    // [text; references; image]: the references' tokens are clean latents, embedded as the image's.
+    let parts = [r.prompt]; let ahead: i64 = 0;
+    for (const ref of r.refs) {
+        parts.push(Rows.affine(ref.on(gpu), self.first[0], self.first[1], TensorCore.BF16));
+        ahead += ref.shape[0];
+    }
+    parts.push(Rows.affine(x.on(gpu), self.first[0], self.first[1], TensorCore.BF16));
+    let joint = TensorCore.concat(parts, 0);
+    // Guided (Krea2.guided): the negative prompt's rows before the same image rows.
+    const guide = r.guide; const nq = r.negative.length > 0 ? r.negative[0].prompt.shape[0] : 0;
+    let other = r.negative.length > 0 ? TensorCore.concat(
+        [r.negative[0].prompt].concat(parts.slice(1, parts.length)), 0
+    ): joint;
+    // With a LoRA, block i runs with the low-rank rows of Krea2.adapt in place of its own.
+    const adapted = self.loras.length() > 0;
+    let pass = self.blocks.pass(); let rows = self.loras.pass();
+    // The passes end on a failure too: a block left paged in would stay on the card.
+    try {
+        for (const i of range(0, self.blocks.length())) {
+            let b = krea2BlockFrom(pass.at(i));
+            if (adapted) { b = b.withLoras(rows.at(i)); }
+            const mod = modOf(i);
+            if (guide.length === 0) { joint = krea2Forward(b, a, KREA2_KV_HEADS, joint, mod, r.joint); continue; }
+            const o = krea2Attention(b, a, KREA2_KV_HEADS, joint, mod, r.joint);
+            const on = krea2Attention(b, a, KREA2_KV_HEADS, other, mod, r.negative[0].joint);
+            nagInto(o.rows(p, o.shape[0]), on.rows(nq, on.shape[0]), guide[0], guide[1], guide[2]);
+            joint = krea2Rest(b, a, joint, mod, r.joint, o); other = krea2Rest(b, a, other, mod, r.negative[0].joint, on);
+        }
+    } finally { pass.end(); rows.end(); }
+    // The final layer: the time embedding plus its rows (scale, then shift), RMSNorm times 1 + scale plus shift, linear.
+    const th = stepOf(times[0]);
+    const y = Linears.modulatedNorm(
+        joint.slice(0, p + ahead, p + ahead + m),
+        self.last[0],
+        row(th, 0, self.lastMod, h),
+        row(th, 0, self.lastMod, 0),
+        placedOn(TensorCore.zeros([m]), some),
+        a.finalEps
+    );
+    return Rows.affine(y, self.last[1], self.last[2], TensorCore.BF16);
+}
+/** Krea 2's sigmas for `steps` steps: ComfyUI's simple scheduler on ModelSamplingFlux's table at shift 1.15. */
+function krea2Sigmas(steps: i64): Vec<f64> { return Flow.zImageSigmas(steps, Math.exp(KREA2_SHIFT)); }
+/** Seed `seed`'s noise as Krea 2's tokens ([height × width, 64] f32 on the host): torch.randn of the latent [1, 16,
+ * 2 height, 2 width] on the CPU (ComfyUI's prepare_noise), patchified with a token's values in (channel, y, x) order. */
+function krea2Noise(seed: u64, height: i64, width: i64): Tensor {
+    return patched(packedNoise(seed, 16, height, width), 2);
+}
+/** The image tokens at sigma 0 from noise x0 over `steps` Euler steps (ComfyUI's euler: x += v (next - sigma)).
+ * Repainting (r.known), each step sees the known tokens noised to its sigma where they are kept, and moves x toward
+ * its denoised tokens with the known ones in their place (ComfyUI's KSamplerX0Inpaint). `progress` hears the steps
+ * done after each, and stops the sampling when it returns false. */
+export function Krea2.sample(
+    self: Krea2, r: Krea2Request, steps: i64, x0: Tensor, progress: (done: i64, total: i64) => bool
+): Tensor {
+    const s = krea2Sigmas(steps); const g = self.gpu;
+    const times = self.times(s.slice(0, steps));
+    const at = (v: f64): Lazy => { return TensorLazy.lazy(TensorCore.scalar(v).on(g)); };
+    const noise = x0.on(g); const painting = r.known.length > 0;
+    const known = painting ? r.known[0].on(g) : noise; const m = painting ? r.mask[0].on(g) : noise;
+    // Kept values: sigma noise plus 1 - sigma of the known (CONST.noise_scaling), as the first x is.
+    const noised = (x: Tensor, sigma: f64): Tensor => {
+        return TensorLazy.lazy(
+            x
+        ).mul(
+            TensorLazy.lazy(m)
+        ).add(
+            at(
+                sigma
+            ).mul(
+                TensorLazy.lazy(noise)
+            ).add(
+                at(1.0 - sigma).mul(TensorLazy.lazy(known))
+            ).mul(
+                at(1.0).sub(TensorLazy.lazy(m))
+            )
+        ).eval();
+    };
+    let x = painting ? TensorLazy.lazy(
+        noise
+    ).mul(
+        at(s[0])
+    ).add(
+        TensorLazy.lazy(known).mul(at(1.0 - s[0]))
+    ).eval(): noise;
+    if (!progress(0, steps)) { return x.host(); }
+    for (const i of range(0, steps)) {
+        if (!painting) {
+            const v = self.velocity(r, times, i, x);
+            x = Flow.euler(x, v, s[i], s[i + 1]);
+        } else {
+            const seen = noised(x, s[i]);
+            const v = self.velocity(r, times, i, seen);
+            const denoised = TensorLazy.lazy(
+                seen
+            ).sub(
+                TensorLazy.lazy(v).mul(at(s[i]))
+            ).mul(
+                TensorLazy.lazy(m)
+            ).add(
+                TensorLazy.lazy(known).mul(at(1.0).sub(TensorLazy.lazy(m)))
+            );
+            x = TensorLazy.lazy(x).add(TensorLazy.lazy(x).sub(denoised).mul(at((s[i + 1] - s[i]) / s[i]))).eval();
+        }
+        if (!progress(i + 1, steps)) { break; }
+    }
+    return x.host();
+}
+/** Krea 2's text encoder: Qwen3-VL-4B's first KREA2_TEXT_LAYERS layers on a @vok/ai/llm engine, and its vision tower
+ * where the folder has one (an edit's grounding). */
+export type Krea2Text = { model: LlmState.Model; vision: Vec<LlmVision.Vision>; kept: Kept; };
+/** Krea 2's text encoder in `folder` (Qwen3-VL-4B converted by @vok/ai/llm, at least KREA2_TEXT_LAYERS layers) on `gpu`. */
+function loadKrea2Text(folder: string, gpu: Option<Gpu>, after: i64 = 0): Krea2Text throws string {
+    return krea2TextOf(encoderModel(folder, gpu, KREA2_TEXT_LAYERS, "Krea 2", "Qwen3-VL-4B", true, after));
+}
+/** Krea 2's text encoder of model `m` (Qwen3-VL-4B, at least KREA2_TEXT_LAYERS layers), with its vision tower, and
+ * the engine a server keeps for it (`kept`). */
+export function krea2TextOf(m: LlmState.Model, kept: Kept = noKept()): Krea2Text {
+    let vision: Vec<LlmVision.Vision> = [];
+    const v = m.vision;
+    if (v !== undefined) { vision.push(v); }
+    return { model: m, vision: vision, kept: kept };
+}
+/** The text rows of `prompt` for Krea 2 ([tokens, 12 × 2560] f32 on the host): the prompt in Qwen-Image's system
+ * template, then the residual stream after layers 2, 5, ..., 35 side by side for each token from the prompt on (the
+ * system turn and "<|im_start|>user\n" dropped, as ComfyUI's Krea2TEModel). */
+export function Krea2Text.encode(
+    self: mut Krea2Text, prompt: string, pictures: Vec<Tensor> = []
+): Tensor throws string {
+    const tok = self.model.tokenizer;
+    const system = LlmModel.turn("system", "Describe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:") + LlmModel.opening("user");
+    const reply = prompt + LlmModel.CLOSING + LlmModel.opening("assistant");
+    // Pictures first in the user's turn (Krea2EditGroundedEncode): the vision tower's rows on their rotary grids.
+    let s = LlmVision.stream(3);
+    if (pictures.length === 0) { s.words(tok.tokens(system + reply), 0); }
+    else {
+        if (self.vision.length === 0) {
+            throw "Krea 2's text encoder has no vision tower (visual.safetensors) for pictures";
+        }
+        s.words(tok.tokens(system), 0);
+        const words = tok.tokens(system + reply).length + 2 * pictures.length;
+        const small = fitted(pictures, words, KREA2_TEXT_CONTEXT, "Krea 2's text encoder");
+        seeing(self.kept);
+        try {
+            for (const p of small) {
+                let raw = utf8(`${p.shape.join("x")}:`);
+                packF32s(raw, p.flat());
+                s.picture(self.vision[0], p, VISION_START, IMAGE_PAD, VISION_END, [], false, hexEncode(sha256(raw)));
+            }
+        }
+        finally { seen(self.kept); }
+        s.words(tok.tokens(reply), 0);
+    }
+    const ids = s.ids; const n = ids.length;
+    if (n >= KREA2_TEXT_CONTEXT) {
+        throw `the prompt is ${n} tokens; Krea 2's text encoder reads under ${KREA2_TEXT_CONTEXT}`;
+    }
+    let start: i64 = 0; let seen: i64 = 0;
+    for (const i of range(0, n)) { if (ids[i] === 151644 && seen < 2) { start = i; seen += 1; } }
+    if (start + 2 < n && ids[start + 1] === 872 && ids[start + 2] === 198) { start += 3; }
+    let taps: Vec<i64> = []; for (const j of range(0, KREA2_TAPS)) { taps.push(2 + 3 * j); }
+    const width = KREA2_TAPS * self.model.arch.dim;
+    let e = encoderEngine(self.model, n, self.kept);
+    let rows: Vec<f32> = new Array(n * width).fill(0.0);
+    try { hiddenInto(e, ids, taps, rows, [s]); } finally { encoderKeep(self.kept, e); }
+    return TensorCore.fromData([n - start, width], rows.slice(start * width, n * width));
+}
+/** Krea 2's words from its own encoder `t` (Krea2Text.encode). */
+export function krea2Words(t: Krea2Text): Words {
+    return own(t, (e: mut Krea2Text, prompt, pictures): Tensor throws string => e.encode(prompt, pictures));
+}
+/** Krea 2 Turbo ready to paint (loadKrea2Pipeline): the model, its text encoder and Qwen-Image's VAE decoder, each by
+ * reference and on `gpu`; in stages as Z-Image's: `condition`, `sample` and `decode`. */
+export type Krea2Pipeline = {
+    gpu: Gpu;
+    model: Ref<Krea2>;
+    words: Words;
+    decoder: Ref<WanVae.Still>;
+    encoder: Ref<WanVae.Still>;
+};
+/** The model's blocks, placed by the card's memory. */
+export function Krea2Pipeline.blocks(self: Krea2Pipeline): Stack { return Memory.load(self.model).blocks; }
+/** Krea 2 Turbo on `gpu` from the SVDQuant W4A4 file (loadKrea2), the text encoder's folder (Qwen3-VL-4B converted)
+ * and qwen_image_vae.safetensors. */
+export function loadKrea2Pipeline(
+    model: string, vae: string, text: string, gpu: Gpu, shared: Option<Words> = undefined
+): Krea2Pipeline throws string {
+    const some: Option<Gpu> = gpu;
+    // The text encoder and the VAE first: the blocks then take the room that is left (the file holds them as they run).
+    // With `shared` (a shared encoder's words: Text.shared) no text encoder loads here.
+    const words = shared !== undefined ? shared : krea2Words(loadKrea2Text(text, some, weightsAfter(model)));
+    const d = WanVae.stillDecoder(vae, some); const e = WanVae.stillEncoder(vae, some);
+    return { gpu: gpu, model: Memory.create(loadKrea2(model, gpu)), words: words,
+        decoder: Memory.create(d), encoder: Memory.create(e) };
+}
+/** The request of `prompt` for an image of `width` x `height` pixels (multiples of 16). */
+export function Krea2Pipeline.condition(
+    self: Krea2Pipeline, prompt: string, width: i64, height: i64
+): Krea2Request throws string {
+    if (!validSize(width, height)) {
+        throw "an image's sides are multiples of 16";
+    }
+    return Memory.load(self.model).request(self.words(prompt, []), height / 16, width / 16);
+}
+/** The request of an edit as krea2edit's nodes make it: `prompt` grounded on `seen` (pictures for the vision tower,
+ * [3, h, w] in [0, 1], h and w multiples of 32), the references `refs` ([3, h, w] in [0, 1], fitted to the image:
+ * sides multiples of 16, at most `width` x `height`) encoded, the last weighed `boost` times by the image. */
+export function Krea2Pipeline.edit(
+    self: Krea2Pipeline,
+    prompt: string,
+    seen: Vec<Tensor>,
+    refs: Vec<Tensor>,
+    width: i64,
+    height: i64,
+    boost: f64
+): Krea2Request throws string {
+    if (!validSize(width, height)) {
+        throw "an image's sides are multiples of 16";
+    }
+    const rows = self.words(prompt, seen);
+    const encoder = Memory.load(self.encoder);
+    let tokens: Vec<Tensor> = []; let grids: Vec<i64> = [];
+    for (const ref of refs) {
+        const h = ref.shape[1]; const w = ref.shape[2];
+        if (h % 16 !== 0 || w % 16 !== 0 || h > height || w > width) {
+            throw "a reference is fitted to multiples of 16 within the image";
+        }
+        const two = TensorLazy.lazy(TensorCore.scalar(2.0)); const one = TensorLazy.lazy(TensorCore.scalar(1.0));
+        tokens.push(encoder.encode(TensorLazy.lazy(ref).mul(two).sub(one).eval()));
+        grids.push(h / 16); grids.push(w / 16);
+    }
+    return Memory.load(self.model).request(rows, height / 16, width / 16, tokens, grids, boost);
+}
+/** The image's tokens from seed `seed`'s noise (krea2Noise: ComfyUI's for the same seed) over `steps` steps. */
+export function Krea2Pipeline.sample(
+    self: Krea2Pipeline, r: Krea2Request, seed: u64, steps: i64, progress: (done: i64, total: i64) => bool
+): Tensor {
+    return Memory.load(self.model).sample(r, steps, krea2Noise(seed, r.height, r.width), progress);
+}
+/** The image of tokens `x` (Krea2Pipeline.sample's). */
+export function Krea2Pipeline.decode(self: Krea2Pipeline, r: Krea2Request, x: Tensor): Img.Image {
+    return pixelsImage(Memory.load(self.decoder).decode(x, r.height, r.width));
+}

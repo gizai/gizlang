@@ -1,0 +1,405 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/haru/model: Haru, a full-duplex spoken dialogue model (higurashi-ai/Haru-4B): it listens and speaks at
+// once, one 133 ms frame (3200 samples at 24 kHz) at a time. A position of its language model (Qwen 3.5, @vok/ai/llm) is a
+// frame: the sum of the embeddings of its text token, of its own audio latent and of the user's (VibeVoice latents,
+// @vok/ai/parts/vibevoice). The hidden state of frame t gives frame t + 1: its text token by the tied head, and its audio
+// latent by a MeanFlow head in one step. The prompt is a character card (a ChatML system turn) and then a recording
+// of the voice to speak with, on the model's audio stream.
+import * as Math from "vok/math";
+import * as Json from "vok/json";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {BF16, F32, Tensor, fromData, lazyMatmulIn} from "../../tensor/core.vok";
+import {lazy} from "../../tensor/lazy.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Weights from "../../weights.vok";
+import * as VibeVoice from "../../parts/vibevoice.vok";
+import * as LlmModel from "../../llm/model.vok";
+import * as LlmEngine from "../../llm/engine.vok";
+import {Engine, Model as Llm} from "../../llm/state.vok";
+import * as Sample from "../../llm/sample.vok";
+import {sinusoid} from "../../netops/positions.vok";
+import * as Memory from "vok/memory";
+import {Character, Opening, Said, Talker} from "../../tasks/dialogue.vok";
+
+/** The model's name in the catalog. */
+export const MODEL = "haru-4b";
+/** Samples a second. */
+export const RATE: i64 = VibeVoice.RATE;
+/** Samples a frame: a position of the language model. */
+export const FRAME: i64 = VibeVoice.FRAME;
+/** The width of the MeanFlow head's scalar features. */
+const FREQUENCIES: i64 = 256;
+/** The norm epsilon of the audio projectors. */
+const PROJECTOR_EPS: f64 = 1.0e-6;
+/** Prompt rows a step at most. */
+const PREFILL: i64 = 512;
+
+/** A loaded Haru: its language model and engine (one slot a conversation), its codec, its other weights by name (the
+ * MeanFlow head, both audio projectors), its final norm's weight (1 + w, as Qwen 3.5's), and its config. */
+export type Haru = {
+    lm: Llm;
+    engine: Engine;
+    codec: VibeVoice.Codec;
+    w: Map<string, Tensor>;
+    norm: Tensor;
+    embed: Stored;
+    gpu: Gpu;
+    pad: i64; eop: i64; eos: i64;
+    // The embedding rows of pad then eop (emitted reads them each frame).
+    ends: Vec<f32>;
+    scale: f64; bias: f64; latentStd: f64; eps: f64; interval: f64; heads: i64;
+    /** The head's constant condition at the model's own guidance (a conversation at another has its own, Talk): the
+     * sum of the time, interval, step and guidance features (one step from t 0 over the whole interval). */
+    constant: Tensor;
+    guidance: f64;
+};
+
+/** The positions of a conversation: about 36 minutes at 7.5 frames a second, with its card and voice. */
+export const CONTEXT: i64 = 16384;
+/** Haru of the files in `folder` (config.json, model.safetensors, tokenizer.json), its language model's linears as
+ * converted in `lm` (@vok/ai/llm `converted`), on `gpu`, for `slots` conversations at once. */
+export function load(folder: string, lm: string, gpu: Gpu, slots: i64 = 1): Haru throws string {
+    const config = Safetensors.jsonAt(`${folder}/config.json`);
+    if (config.field("model_type").text() !== "haru") { throw `${folder}: not a Haru model`; }
+    const model = LlmModel.load(lm, true, 0, { drafts: 0 });
+    const named = Safetensors.byName(Safetensors.storedIn(`${folder}/model.safetensors`));
+    let w = new Map<string, Tensor>();
+    for (const [name, s] of named) {
+        if (name.startsWith("head.") || name.startsWith("model_audio_proj.") || name.startsWith("user_audio_proj.")) {
+            w.set(name, Weights.storedOn(s, gpu, s.shape.length === 2));
+        }
+    }
+    const c = config.field("codec"); const h = config.field("head");
+    let sizes = VibeVoice.sizes();
+    sizes.latent = c.field("latent_dim").integerOr(64); sizes.eps = c.field("norm_eps").numberOr(1.0e-5);
+    const codec = VibeVoice.load(named, "codec.", sizes, gpu);
+    let norm = Weights.storedHost(Safetensors.found(named, "lm.norm.weight")).flat();
+    for (const i of range(0, norm.length)) { norm[i] = f64(norm[i]) + 1.0; }
+    const guidance = h.field("guidance_scale").numberOr(1.5);
+    // The engine last, with the head and the codec on the card: its KV pages take the room they leave, for CONTEXT
+    // frames a conversation.
+    const engine = model.engine({ slots: slots, drafts: 0, prefix: false, context: CONTEXT });
+    const embed = Safetensors.found(named, "lm.embed_tokens.weight");
+    const pad = config.field("pad_token_id").integerOr(248076); const eop = config.field("eop_token_id").integerOr(248071);
+    let m: Haru = {
+        lm: model, engine: engine, codec: codec, w: w, norm: fromData([norm.length], norm).on(gpu),
+        embed: embed, gpu: gpu, pad: pad, eop: eop, ends: embed.readRows([pad, eop]),
+        eos: config.field("lm").field("eos_token_id").integerOr(-1),
+        scale: Weights.valuesAt(named, "latent_scale")[0], bias: Weights.valuesAt(named, "latent_bias")[0],
+        latentStd: c.field("latent_std").numberOr(0.5), eps: h.field("norm_eps").numberOr(1.0e-5),
+        interval: h.field("interval_embed").numberOr(7.0), heads: h.field("num_layers").integerOr(4),
+        constant: TensorCore.zeros([0]), guidance: guidance
+    };
+    m.constant = constantOf(m, guidance);
+    return m;
+}
+/** The head's condition features that do not depend on the frame: time 0, the interval, step 1 and guidance g. */
+function constantOf(m: Haru, g: f64): Tensor {
+    let sum = lazy(scalar(m, "t_embed", 0.0));
+    sum = sum.add(lazy(scalar(m, "dt_embed", m.interval)));
+    sum = sum.add(lazy(scalar(m, "h_embed", 1.0)));
+    return sum.add(lazy(scalar(m, "omega_embed", 1.0 - 1.0 / g))).eval();
+}
+/** A scalar's features through head embedding `name`: cos and sin of value times 10000^(-i/128), then two linears
+ * with SiLU between. */
+function scalar(m: Haru, name: string, value: f64): Tensor {
+    let f: Vec<f32> = []; for (const v of sinusoid(value, FREQUENCIES)) { f.push(v); }
+    const x = fromData([1, FREQUENCIES], f).on(m.gpu);
+    const inner = product(m, x, `head.${name}.fc1`).silu().evalIn(F32);
+    return product(m, inner, `head.${name}.fc2`).evalIn(F32);
+}
+function product(m: Haru, x: Tensor, name: string): TensorCore.Lazy {
+    return lazyMatmulIn(x, false, m.w.get(`${name}.weight`)!, true, BF16);
+}
+/** Normalized latents ([n, 64]) of raw codec latents, and back. */
+function scaled(m: Haru, raw: Tensor): Tensor { return raw.add(m.bias).mul(m.scale).contiguous(); }
+function unscaled(m: Haru, z: Tensor): Tensor { return z.mul(1.0 / m.scale).add(-m.bias).contiguous(); }
+/** Raw latents ([n, 64]) through audio projector `name`: fc1, RMS norm, fc2. */
+function projected(m: Haru, name: string, raw: Tensor): Tensor {
+    const bias = (s: string): TensorCore.Lazy => lazy(m.w.get(`${name}.${s}.bias`)!.reshape([1, m.lm.arch.dim]));
+    const first = product(m, scaled(m, raw), `${name}.fc1`).add(bias("fc1")).evalIn(F32);
+    const normed = Rows.rmsNorm(first, m.w.get(`${name}.norm.weight`)!, PROJECTOR_EPS)[0];
+    return product(m, normed, `${name}.fc2`).add(bias("fc2")).evalIn(F32);
+}
+/** The MeanFlow head's latent (normalized, [1, 64]) of a final hidden state ([1, dim]) from `noise` ([1, 64]): one
+ * step z = noise + u(noise | h), u by four AdaLN SwiGLU layers and an AdaLN projection. */
+function headLatent(m: Haru, hidden: Tensor, noise: Tensor, constant: Tensor): Tensor {
+    const dim = m.lm.arch.dim;
+    const c = product(m, hidden, "head.cond_proj").add(lazy(constant)).silu().evalIn(F32);
+    let x = product(m, noise, "head.latent_proj").evalIn(F32);
+    const ones = (n: i64): Tensor => TensorCore.full([n], 1.0).on(m.gpu);
+    const part = (t: Tensor, k: i64): TensorCore.Lazy => lazy(t.slice(1, k * dim, (k + 1) * dim));
+    for (const i of range(0, m.heads)) {
+        const at = `head.layers.${i}`;
+        const ada = product(m, c, `${at}.ada`).evalIn(F32);
+        const h = Rows.rmsNorm(x, m.w.get(`${at}.norm.weight`)!, m.eps)[0];
+        const moved = lazy(h).mul(lazy(ada.slice(1, dim, 2 * dim).add(1.0).contiguous())).add(part(ada, 0)).evalIn(F32);
+        const gate = product(m, moved, `${at}.ffn.gate_proj`).silu().mul(product(m, moved, `${at}.ffn.up_proj`)).evalIn(F32);
+        x = product(m, gate, `${at}.ffn.down_proj`).mul(part(ada, 2)).add(lazy(x)).evalIn(F32);
+    }
+    const ada = product(m, c, "head.final.ada").evalIn(F32);
+    const h = Rows.rmsNorm(x, ones(dim), m.eps)[0];
+    const moved = lazy(h).mul(lazy(ada.slice(1, dim, 2 * dim).add(1.0).contiguous())).add(part(ada, 0)).evalIn(F32);
+    return product(m, moved, "head.final.proj").add(lazy(noise)).evalIn(F32);
+}
+
+// ---- The character card -------------------------------------------------------------------------------------------
+/** A card's wording in one language: the lead sentence, the seven headers, the two genders and three frequencies, and
+ * the card used when none is given (`example`: persona, name, relationship, situation; the Haru repository's "chat"
+ * card, Apache-2.0): the model was trained with a card, and with none it plays both sides of a talk. */
+type Wording = { language: string; lead: string; headers: Vec<string>; genders: Vec<string>; backchannels: Vec<string>; example: Vec<string>; };
+function wordings(): Vec<Wording> {
+    return [
+        { language: "ja", lead: "あなたは以下の人物として、相手と音声で会話します。", headers: ["【あなたの人物設定】", "【あなたの名前】", "【あなたの性別】", "【あなたの相づち】", "【相手の名前】", "【関係性】", "【状況】"], genders: ["女性", "男性"], backchannels: ["少なめ", "普通", "多め"], example: ["22歳で大学4年生。趣味はランニング。落ち着いた話し方をする。新しい技術やビジネス、経済、歴史など幅広い分野に興味がある。\n\n普段はフランクで親しみやすく、友達とは冗談も言い合う。会話のテンポは速めで、気になることがあれば相手の話の途中でも質問する。相手の意見に対しても率直に反応し、自分の考えを積極的に共有する。興味のある話題になると熱量が上がり、少し早口になる。知的好奇心が強く、論理的で頭の回転が速い。物事の表面的な説明では満足せず、相手に質問して本質を掘り下げるのが好き。", "ハル", "ハルと相手は初対面。", "初対面で自由に雑談している。特定の話題や会話の流れは決めないが最初に自己紹介をしてから始める。お互いに質問や相槌、ツッコミを交えながら自然に会話を続ける。"] },
+        { language: "en", lead: "You are the person described below, talking with the other person by voice.", headers: ["[Your Persona]", "[Your Name]", "[Your Gender]", "[Your Backchannels]", "[The Other Person's Name]", "[Relationship]", "[Situation]"], genders: ["female", "male"], backchannels: ["sparse", "moderate", "frequent"], example: ["Haru is 22 and a senior in college. Goes running most mornings to clear the head. Speaks in a calm, even voice. Curious about a lot of things: new technology, startups and business, economics, history.\n\nEasygoing and friendly, the kind of person who jokes around with friends. Talks at a quick pace and will jump in with a question mid-sentence when something sounds interesting. Reacts honestly to other people's opinions and is quick to share a point of view. When the topic is a favorite one, Haru gets excited and starts talking a little faster. Sharp, logical and intellectually curious. Not satisfied with a surface-level explanation, Haru keeps asking \"wait, why is that?\" until the real reason comes out.", "Haru", "Haru and the other person have never met before.", "The two are meeting for the first time and just chatting. There is no set topic or plan, but they start by introducing themselves. From there the conversation goes wherever it goes, with questions, quick reactions and some friendly teasing on both sides."] },
+        { language: "zh", lead: "你是下面描述的人物，正在与对方进行语音对话。", headers: ["【你的人物设定】", "【你的名字】", "【你的性别】", "【你的附和】", "【对方的名字】", "【关系】", "【情境】"], genders: ["女性", "男性"], backchannels: ["较少", "适中", "较多"], example: ["22岁，大四学生。爱好是跑步。说话语气沉稳。对新技术、商业、经济、历史等很多领域都感兴趣。\n\n平时随和好相处，跟朋友在一起也爱开玩笑。说话节奏偏快，听到感兴趣的地方，会在对方说到一半时就忍不住提问。对别人的看法会直率地回应，也乐于说出自己的想法。聊到喜欢的话题就会兴奋起来，语速也跟着变快。求知欲强，思路清晰，反应很快。不满足于表面的解释，喜欢追问“为什么”，一直问到事情的本质。", "Haru", "Haru和对方是第一次见面。", "两个人初次见面，随意地聊天。没有固定的话题和流程，不过会先做个自我介绍再开始。之后互相提问、接话、偶尔吐槽几句，自然地聊下去。"] },
+        { language: "ko", lead: "당신은 아래에 설명된 인물이며, 상대방과 음성으로 대화합니다.", headers: ["[당신의 인물 설정]", "[당신의 이름]", "[당신의 성별]", "[당신의 맞장구]", "[상대방의 이름]", "[관계]", "[상황]"], genders: ["여성", "남성"], backchannels: ["적음", "보통", "많음"], example: ["스물두 살, 대학교 4학년. 취미는 러닝. 차분한 말투로 이야기한다. 새로운 기술, 비즈니스, 경제, 역사 등 다양한 분야에 관심이 많다.\n\n평소에는 털털하고 친근한 성격이라 친구들과 농담도 잘 주고받는다. 말하는 속도가 빠른 편이고, 궁금한 게 생기면 상대가 말하는 도중에도 바로 물어본다. 상대의 의견에 솔직하게 반응하고 자기 생각도 적극적으로 이야기한다. 좋아하는 주제가 나오면 신이 나서 말이 조금 빨라진다. 지적 호기심이 강하고 논리적이며 머리 회전이 빠르다. 겉핥기식 설명으로는 만족하지 못하고, 질문을 거듭해서 본질을 파고드는 것을 좋아한다.", "Haru", "Haru와 상대는 오늘 처음 만난 사이다.", "처음 만난 두 사람이 자유롭게 이야기를 나누고 있다. 정해진 주제나 흐름은 없지만, 먼저 서로 자기소개를 하고 시작한다. 질문과 맞장구, 가벼운 농담을 주고받으며 자연스럽게 대화를 이어 간다."] }
+    ];
+}
+/** The languages a card can be written in. */
+export function languages(): Vec<string> { return wordings().map(w => w.language); }
+/** The system prompt (Haru's character card) of `given` in its language (languages(); others as English); with no
+ * persona, the language's example card. */
+export function cardText(given: Character): string {
+    let card = given;
+    let w = wordings()[1];
+    for (const x of wordings()) { if (x.language === card.language) { w = x; } }
+    const genders = ["female", "male"]; const often = ["low", "mid", "high"];
+    // No persona: the language's example card, with whatever else was given.
+    if (card.persona.trim() === "") {
+        const e = w.example; const or = (x: string, d: string): string => x.trim() !== "" ? x : d;
+        card = { persona: e[0], name: or(card.name, e[1]), gender: card.gender, backchannel: or(card.backchannel, "mid"), other: card.other,
+            relationship: or(card.relationship, e[2]), situation: or(card.situation, e[3]), language: card.language };
+    }
+    const values = [card.persona, card.name, genders.includes(card.gender) ? w.genders[genders.indexOf(card.gender)] : "",
+        often.includes(card.backchannel) ? w.backchannels[often.indexOf(card.backchannel)] : "", card.other, card.relationship, card.situation];
+    let lines = [w.lead];
+    for (const i of range(0, values.length)) {
+        if (values[i].trim() !== "") { lines.push(w.headers[i]); lines.push(values[i].trim()); }
+    }
+    return lines.join("\n");
+}
+
+// ---- A conversation ----------------------------------------------------------------------------------------------
+/** How a conversation samples: the text's temperature and top-k, the audio's guidance (1 to 2), a bias of the logit
+ * of starting to speak (EOP; above 0: sooner), whether the model speaks first, the DRY penalty's multiplier (0: off)
+ * and the seed. */
+export type Settings = {
+    temperature: f64; topK: i64; guidance: f64; eopBias: f64; speakFirst: bool; dry: f64; seed: u64;
+};
+/** The reference's settings: temperature 0.7, top-k 25, guidance 1.5, DRY 0.8, a random seed. */
+export function settings(): Settings {
+    return { temperature: 0.7, topK: 25, guidance: 1.5, eopBias: 0.0, speakFirst: false, dry: 0.8, seed: 0u };
+}
+/** A frame the model says: its audio (FRAME samples, -1 to 1), its text token and the text it adds ("" for none; one
+ * space for the start of a silence). */
+export type Frame = { audio: Vec<f32>; token: i64; text: string; };
+/** A conversation in slot `slot` of the model's engine: the codec's streams (the person's audio in, the model's out),
+ * the last frame's token and latent (raw, [1, 64]), the text stream's history (for DRY), the bytes of a character not
+ * yet whole, the random state, and the head's constant at its own guidance (the model's at the model's guidance):
+ * conversations at other guidances share one model. */
+export type Talk = {
+    slot: i64; s: Settings; listen: VibeVoice.Stream; speak: VibeVoice.Stream;
+    token: i64; latent: Tensor; history: Vec<i64>; pending: Vec<i64>; gap: bool; forced: i64;
+    random: Vec<u64>; key: TensorRandom.Key; frames: i64; constant: Tensor;
+};
+/** Opens a conversation in `slot` with system prompt `card` (cardText; "" for none) and the voice of `voice` (mono
+ * samples at RATE; empty for none, 180 s at most): reads the prompt and gives the model's first frame. */
+export function Haru.talk(self: mut Haru, slot: i64, card: string, voice: Vec<f32>, s: Settings): [Talk, Frame] throws string {
+    self.engine.reset(slot);
+    let t: Talk = {
+        slot: slot, s: s, listen: self.codec.stream(false), speak: self.codec.stream(true), token: self.pad,
+        latent: TensorCore.zeros([1, 64]).on(self.gpu), history: [], pending: [], gap: false, forced: s.speakFirst ? 1 : 0,
+        random: [seedOf(s) ^ 0x9E3779B97F4A7C15u], key: TensorRandom.key(seedOf(s)), frames: 0,
+        constant: s.guidance === self.guidance ? self.constant : constantOf(self, s.guidance)
+    };
+    const tok = self.lm.tokenizer;
+    let tokens: Vec<i64> = [];
+    if (card !== "") { tokens = tok.encode(`<|im_start|>system\n${card}<|im_end|>\n`, 0).ids; }
+    const cardRows = tokens.length;
+    // The voice: its latents on the model's stream, text PAD and EOP on its last frame.
+    const most = 180 * RATE; const clip = voice.length > most ? voice.slice(voice.length - most, voice.length) : voice;
+    let reference = TensorCore.zeros([0, 64]);
+    if (clip.length > 0) {
+        reference = sampled(self, t, self.codec.encode(whole(self, clip), self.codec.blank(false)).values);
+        for (const i of range(0, reference.shape[0])) { tokens.push(i + 1 < reference.shape[0] ? self.pad : self.eop); }
+    }
+    const grid = s.speakFirst ? [self.pad, self.eop] : (tokens.length === 0 ? [self.pad] : []);
+    for (const g of grid) { tokens.push(g); }
+    // The rows of the grid hear silence and hold the speaker's room tone (the reference's quietest frame).
+    const silence = silenceOf(self);
+    const tone = reference.shape[0] > 0 ? reference.slice(0, quietest(clip), quietest(clip) + 1) : silence;
+    let model: Vec<Tensor> = []; let user: Vec<Tensor> = []; let rows: Vec<i64> = [];
+    for (const i of range(cardRows, tokens.length)) {
+        rows.push(i);
+        const inGrid = i >= tokens.length - grid.length;
+        model.push(inGrid ? tone : reference.slice(0, i - cardRows, i - cardRows + 1));
+        user.push(inGrid ? silence : TensorCore.zeros([1, 64]).on(self.gpu));
+    }
+    // The audio rows' embeddings: the token's, the model's stream and (on the grid only) the user's.
+    let embeds: Vec<f32> = [];
+    if (rows.length > 0) {
+        const m = projected(self, "model_audio_proj", TensorCore.concat(model, 0));
+        const u = projected(self, "user_audio_proj", TensorCore.concat(user, 0));
+        let mask: Vec<f32> = []; for (const i of range(0, rows.length)) { mask.push(rows[i] >= tokens.length - grid.length ? 1.0 : 0.0); }
+        embeds = lazy(tokenRows(self, tokens.slice(cardRows, tokens.length))).add(lazy(m))
+            .add(lazy(u).mul(lazy(fromData([rows.length, 1], mask).on(self.gpu)))).eval().flat();
+    }
+    let last: LlmEngine.Stepped = { logits: [], hidden: [] };
+    const dim = self.lm.arch.dim;
+    for (let from: i64 = 0; from < tokens.length; from += PREFILL) {
+        const to = Math.minI64(tokens.length, from + PREFILL);
+        // Rows from cardRows on are audio rows: their embeddings are in `embeds` from row cardRows.
+        const a = Math.maxI64(from, cardRows);
+        const audio = a < to ? embeds.slice((a - cardRows) * dim, (to - cardRows) * dim) : [];
+        last = stepRows(self, slot, tokens.slice(from, to), from, a - from, audio);
+    }
+    const first = emitted(self, t, last);
+    return [t, first];
+}
+/** Hears the user's next frame (FRAME samples at RATE) and gives the model's next one. */
+export function Haru.hear(self: mut Haru, t: mut Talk, audio: Vec<f32>): Frame throws string {
+    if (audio.length !== FRAME) { throw `a frame is ${FRAME} samples, not ${audio.length}`; }
+    const user = sampled(self, t, t.listen.push(fromData([FRAME, 1], audio)));
+    const sum = lazy(tokenRows(self, [t.token])).add(lazy(projected(self, "model_audio_proj", t.latent)))
+        .add(lazy(projected(self, "user_audio_proj", user))).eval().flat();
+    const step = stepRows(self, t.slot, [t.token], self.engine.length(t.slot), 0, sum);
+    return emitted(self, t, step);
+}
+/** Ends a conversation: its slot is free for another. */
+export function Haru.hangUp(self: mut Haru, t: mut Talk): void { self.engine.reset(t.slot); t.listen.close(); t.speak.close(); }
+/** The seed of a conversation: the settings' or, 0 there, a random one. */
+function seedOf(s: Settings): u64 {
+    if (s.seed !== 0u) { return s.seed; }
+    let seed: u64 = 1u;
+    // Without random bytes, a fixed seed: the conversation still runs.
+    try { for (const b of sys.randomBytes(8)) { seed = (seed << 8u) | b; } } catch { seed = 0x5EEDu; }
+    return seed;
+}
+/** The embedding rows of `tokens` on the GPU ([n, dim]). */
+function tokenRows(m: Haru, tokens: Vec<i64>): Tensor throws string {
+    return fromData([tokens.length, m.lm.arch.dim], m.embed.readRows(tokens)).on(m.gpu);
+}
+/** Runs `tokens` (positions from `first`) in a slot; its rows from `audio` on take `embeds` (dim floats each) in place
+ * of their token's embedding. The logits and the last hidden state (before the final norm) of the last row. */
+function stepRows(m: mut Haru, slot: i64, tokens: Vec<i64>, first: i64, audio: i64, embeds: Vec<f32>): LlmEngine.Stepped throws string {
+    const dim = m.lm.arch.dim;
+    let visual: Sample.Visual = { rows: [], embeds: embeds, deep: [], grid: [] };
+    for (const i of range(0, tokens.length)) {
+        const p = first + i;
+        visual.grid.push(p); visual.grid.push(p); visual.grid.push(p);
+        if (i >= audio && (i - audio) * dim < embeds.length) { visual.rows.push(i); }
+    }
+    let slots: Vec<i64> = []; for (const i of range(0, tokens.length)) { slots.push(slot); }
+    return m.engine.stepped(tokens, slots, [tokens.length - 1], visual);
+}
+/** The frame of the last hidden state (dim floats, before the final norm): its token sampled, its latent by the head,
+ * its audio decoded. */
+function emitted(m: mut Haru, t: mut Talk, step: LlmEngine.Stepped): Frame throws string {
+    const dim = m.lm.arch.dim;
+    const hidden = Rows.rmsNorm(fromData([1, dim], step.hidden).on(m.gpu), m.norm, m.lm.arch.eps)[0];
+    const h = hidden.flat();
+    let logits = step.logits;
+    // PAD and EOP decide whether to speak: their logits in f64 from the stored rows.
+    const rows = m.ends;
+    for (const k of range(0, 2)) {
+        let sum = 0.0; for (const c of range(0, dim)) { sum += f64(h[c]) * f64(rows[k * dim + c]); }
+        logits[k === 0 ? m.pad : m.eop] = sum;
+    }
+    logits[m.eop] = f64(logits[m.eop]) + t.s.eopBias;
+    if (t.s.dry > 0.0) { for (const [token, penalty] of Sample.dryPenalties(t.history, t.s.dry)) { logits[token] = f64(logits[token]) - penalty; } }
+    if (t.forced > 0) {
+        for (const b of [m.pad, m.eop, m.eos]) { if (b >= 0) { logits[b] = -1.0e30; } }
+        t.forced -= 1;
+    }
+    const token = Sample.pick(logits, 0, logits.length, { temperature: t.s.temperature, topK: t.s.topK, topP: 1.0, seed: 0u }, t.random);
+    const keys = t.key.split(2); t.key = keys[0];
+    const noise = TensorRandom.normal(keys[1], [1, 64]).on(m.gpu);
+    const latent = unscaled(m, headLatent(m, hidden, noise, t.constant));
+    let audio = t.speak.push(latent).flat();
+    for (const i of range(0, audio.length)) { audio[i] = Math.max(-1.0, Math.min(1.0, f64(audio[i]))); }
+    t.token = token; t.latent = latent; t.frames += 1;
+    const silent = token === m.pad || token === m.eop;
+    if (!silent && token !== m.eos) { t.history.push(token); if (t.history.length > Sample.DRY_HISTORY) { t.history = t.history.slice(t.history.length - Sample.DRY_HISTORY, t.history.length); } }
+    return { audio: audio, token: token, text: textOf(m, t, token, silent) };
+}
+/** The text a token adds: a run of silent tokens is one space, and a character's tokens wait until it is whole. */
+function textOf(m: Haru, t: mut Talk, token: i64, silent: bool): string {
+    if (silent) {
+        if (t.gap) { return ""; }
+        t.gap = true; return " ";
+    }
+    t.gap = false; t.pending.push(token);
+    const text = m.lm.tokenizer.decode(t.pending, false);
+    if (text.endsWith("\u{FFFD}")) { return ""; }
+    t.pending = [];
+    return text;
+}
+/** Latents drawn around codec means ([n, 64]): one noise scale for the whole draw. */
+function sampled(m: Haru, t: mut Talk, mean: Tensor): Tensor {
+    const keys = t.key.split(2); t.key = keys[0];
+    const both = TensorRandom.normal(keys[1], [mean.shape[0] * 64 + 1]).flat();
+    const scale = f64(both[mean.shape[0] * 64]) * m.latentStd / 0.8;
+    const noise = fromData(mean.shape, both.slice(0, mean.shape[0] * 64)).on(m.gpu);
+    return mean.add(noise.mul(scale)).contiguous();
+}
+/** Mono samples on the GPU as [n FRAME, 1], zeros after them to a whole frame. */
+function whole(m: Haru, samples: Vec<f32>): Tensor {
+    const n = (samples.length + FRAME - 1) / FRAME * FRAME;
+    let s = samples; while (s.length < n) { s.push(0.0); }
+    return fromData([n, 1], s).on(m.gpu);
+}
+/** The latent mean of digital silence: the last frame of 16 silent frames. */
+function silenceOf(m: Haru): Tensor {
+    const e = m.codec.encode(TensorCore.zeros([16 * FRAME, 1]).on(m.gpu), m.codec.blank(false)).values;
+    return e.slice(0, 15, 16).contiguous();
+}
+/** The whole frame of least energy of a clip. */
+function quietest(clip: Vec<f32>): i64 {
+    let best: i64 = 0; let least = 1.0e30;
+    for (const f of range(0, clip.length / FRAME)) {
+        let e = 0.0; for (const i of range(f * FRAME, (f + 1) * FRAME)) { e += f64(clip[i]) * f64(clip[i]); }
+        if (e < least) { least = e; best = f; }
+    }
+    return best;
+}
+
+// ---- The dialogue task ---------------------------------------------------------------------------------------------
+/** Haru as a Talker (@vok/ai/tasks/dialogue): one conversation at a time, in slot 0. */
+export function talker(m: Haru): Talker {
+    const held = Memory.create(m);
+    const none: Option<Talk> = undefined; const talking = Memory.create(none);
+    return {
+        gpu: m.gpu, rate: RATE, frame: FRAME,
+        open: (o): Said throws string => {
+            let h = Memory.load(held);
+            let s = settings();
+            if (o.temperature > 0.0) { s.temperature = o.temperature; }
+            if (o.guidance > 0.0) { s.guidance = o.guidance; }
+            s.eopBias = o.eagerness; s.speakFirst = o.speakFirst; s.seed = o.seed;
+            const [t, f] = h.talk(0, cardText(o.character), o.voice, s);
+            Memory.store(held, h); Memory.store(talking, t);
+            return { audio: f.audio, text: f.text };
+        },
+        hear: (samples): Said throws string => {
+            let h = Memory.load(held); const was = Memory.load(talking);
+            if (was === undefined) { throw "no conversation is open"; }
+            let t = was;
+            const f = h.hear(t, samples);
+            Memory.store(held, h); Memory.store(talking, t);
+            return { audio: f.audio, text: f.text };
+        },
+        close: (): void => {
+            const was = Memory.load(talking);
+            if (was !== undefined) { let h = Memory.load(held); let t = was; h.hangUp(t); Memory.store(held, h); }
+            Memory.store(talking, none);
+        }
+    };
+}
+

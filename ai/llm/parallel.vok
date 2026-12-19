@@ -1,0 +1,616 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/parallel: Datacenter multi-GPU parallelism — Tensor Parallelism (TP), Expert Parallelism (EP),
+// Data-Parallel Attention (DP-Attn), and Dual-Microbatch comm/compute overlap built on GpuMesh P2P collectives.
+import * as Math from "vok/math";
+import {Buffer, GpuError, GpuMesh, MESH_MAX_CTAS, emitMeshBarrier} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {
+    BF16, F16, F8, GROUP, MX4, NV4, codeBits, isFp4, roundUp, scaled
+} from "../quant.vok";
+import {Arch} from "./shape.vok";
+import {Linear, Model} from "./state.vok";
+
+// ---- Parallel Topology Planning -------------------------------------------------------------------------------------
+
+/** Multi-GPU parallel execution topology chosen for a model and GPU cluster. */
+export type ParallelPlan = {
+    world: i64;
+    tp: i64;
+    ep: i64;
+    pp: i64;
+    dpAttn: bool;
+    dualMicrobatch: bool;
+    hasP2p: bool;
+    summary: string;
+};
+
+/** Largest divisor of `a` (and `b` when > 0) not exceeding `cap`, power of two preferred. */
+function maxParallelDivisor(cap: i64, a: i64, b: i64 = 0): i64 {
+    let best: i64 = 1;
+    let d: i64 = 1;
+    while (d <= cap) {
+        if (cap % d === 0 && a % d === 0 && (b <= 0 || b % d === 0 || d > b)) { best = d; }
+        d *= 2;
+    }
+    return best;
+}
+
+/** Auto-selects the optimal multi-GPU parallel plan (TP / EP / DP-Attn / PP) for architecture `a` on `world` GPUs.
+ * Explicit `reqTp` / `reqEp` / `reqPp` (> 0) override auto-selection after validating divisibility. */
+export function planParallel(
+    a: Arch, world: i64, hasP2p: bool, reqTp: i64 = 0, reqEp: i64 = 0, reqDpAttn: bool = false, reqPp: i64 = 0
+): ParallelPlan throws string {
+    if (world <= 1) {
+        return {
+            world: 1, tp: 1, ep: 1, pp: 1, dpAttn: false, dualMicrobatch: false, hasP2p: false,
+            summary: "single-gpu"
+        };
+    }
+    if (reqTp > 0 || reqEp > 0 || reqPp > 0) {
+        const tp = reqTp > 0 ? reqTp : 1;
+        const ep = reqEp > 0 ? reqEp : 1;
+        const pp = reqPp > 0 ? reqPp : 1;
+        const used = reqDpAttn ? Math.maxI64(tp, ep) * pp : tp * pp;
+        if (used > world) {
+            throw `parallel plan (tp=${tp}, ep=${ep}, pp=${pp}, dpAttn=${reqDpAttn}) exceeds ${world} GPUs`;
+        }
+        if (tp > 1 && a.heads % tp !== 0) {
+            throw `tp=${tp} must divide attention heads (${a.heads})`;
+        }
+        if (tp > 1 && a.kv >= tp && a.kv % tp !== 0) {
+            throw `tp=${tp} must divide kv heads (${a.kv})`;
+        }
+        if (ep > 1 && (a.experts <= 0 || a.experts % ep !== 0)) {
+            throw `ep=${ep} must divide routed experts (${a.experts})`;
+        }
+        const dual = ep > 1 && hasP2p;
+        const tag = `tp=${tp} ep=${ep} pp=${pp}${reqDpAttn ? " dp-attn" : ""}${dual ? " dual-mb" : ""}`;
+        return {
+            world: world, tp: tp, ep: ep, pp: pp, dpAttn: reqDpAttn, dualMicrobatch: dual, hasP2p: hasP2p,
+            summary: tag
+        };
+    }
+    // Without fast P2P (consumer PCIe multi-GPU), Pipeline Parallelism minimizes cross-link bytes.
+    if (!hasP2p) {
+        return {
+            world: world, tp: 1, ep: 1, pp: world, dpAttn: false, dualMicrobatch: false, hasP2p: false,
+            summary: `pp=${world} (no-p2p)`
+        };
+    }
+    // Datacenter NVLink / xGMI mesh:
+    // - Large MoE models (DeepSeek-V4.1 128E, Muse-Spark 256E, Llama4-Maverick 128E, gpt-oss-120b 128E):
+    //   use TP across all GPUs for B=1 latency, plus EP across the same mesh for zero weight duplication on experts!
+    //   When world >= 4 and latent/CSA2 attention is present, enable DP-Attn + EP + dual-microbatch overlap.
+    const isLargeMoe = a.experts >= 32 && a.experts % world === 0;
+    const tpCap = maxParallelDivisor(world, a.heads, a.kv >= world ? a.kv : 0);
+    if (isLargeMoe && world >= 4 && (a.oLoraRank > 0 || a.kvLoraRank > 0)) {
+        return {
+            world: world, tp: 1, ep: world, pp: 1, dpAttn: true, dualMicrobatch: true, hasP2p: true,
+            summary: `dp-attn=${world} ep=${world} dual-mb`
+        };
+    }
+    if (isLargeMoe) {
+        return {
+            world: world, tp: tpCap, ep: world, pp: 1, dpAttn: false, dualMicrobatch: world >= 4, hasP2p: true,
+            summary: `tp=${tpCap} ep=${world}${world >= 4 ? " dual-mb" : ""}`
+        };
+    }
+    if (tpCap === world) {
+        return {
+            world: world, tp: world, ep: 1, pp: 1, dpAttn: false, dualMicrobatch: false, hasP2p: true,
+            summary: `tp=${world}`
+        };
+    }
+    const pp = world / tpCap;
+    return {
+        world: world, tp: tpCap, ep: 1, pp: pp, dpAttn: false, dualMicrobatch: false, hasP2p: true,
+        summary: `tp=${tpCap} pp=${pp}`
+    };
+}
+
+// ---- Tensor-Parallel Architecture & Weight Sharding -----------------------------------------------------------------
+
+/** Returns rank `rank`'s local `Arch` view under `tp`-way Tensor Parallelism and `ep`-way Expert Parallelism.
+ * Attention heads, KV heads (replicated if `a.kv < tp`), dense FFN width, and routed experts are sharded cleanly. */
+export function shardedArch(a: Arch, tp: i64, ep: i64 = 1): Arch {
+    if (tp <= 1 && ep <= 1) { return a; }
+    let out = a;
+    if (tp > 1) {
+        assert(a.heads % tp === 0);
+        out.heads = a.heads / tp;
+        out.kv = a.kv >= tp ? a.kv / tp : a.kv;
+        if (a.experts <= 0) {
+            out.ffn = a.ffn / tp;
+        }
+        if (a.denseFfn > 0) {
+            out.denseFfn = a.denseFfn / tp;
+        }
+        if (a.oGroups >= tp && a.oGroups % tp === 0) {
+            out.oGroups = a.oGroups / tp;
+        }
+    }
+    if (ep > 1 && a.experts > 0) {
+        assert(a.experts % ep === 0);
+        out.experts = a.experts / ep;
+    }
+    return out;
+}
+
+/** Column-sharded slice specification for a linear weight of logical shape `[n, k]`. */
+export type ShardSlice = {
+    rowStart: i64;
+    rowCount: i64;
+    colStart: i64;
+    colCount: i64;
+};
+
+/** Computes the exact row/col slices of a dense weight `[n, k]` for TP rank `rank` of `tp`:
+ * - `kind === "col"`: contiguous output-row shard `[rank * n/tp .. (rank+1) * n/tp)`
+ * - `kind === "gate_up"`: paired gate + up shard (`[r*h..(r+1)*h]` and `[h*tp + r*h .. h*tp + (r+1)*h]`)
+ * - `kind === "row"`: input-column shard `[rank * k/tp .. (rank+1) * k/tp)` (aligned to 64-element chunks) */
+export function tpSlices(n: i64, k: i64, tp: i64, rank: i64, kind: string): Vec<ShardSlice> {
+    assert(tp >= 1 && rank >= 0 && rank < tp);
+    if (tp === 1) { return [{ rowStart: 0, rowCount: n, colStart: 0, colCount: k }]; }
+    if (kind === "gate_up") {
+        const half = n / 2; const part = half / tp;
+        return [
+            { rowStart: rank * part, rowCount: part, colStart: 0, colCount: k },
+            { rowStart: half + rank * part, rowCount: part, colStart: 0, colCount: k }
+        ];
+    }
+    if (kind === "row") {
+        const part = k / tp;
+        assert(part % 64 === 0);
+        return [{ rowStart: 0, rowCount: n, colStart: rank * part, colCount: part }];
+    }
+    // Default: "col" (output-row shard)
+    const part = n / tp;
+    assert(part % 16 === 0);
+    return [{ rowStart: rank * part, rowCount: part, colStart: 0, colCount: k }];
+}
+
+/** Whether `shared_expert` can be TP-sharded across all `ep` ranks (eliminating GPU0 VRAM + compute imbalance). */
+export function canTpShardShared(a: Arch, ep: i64, format: i64 = 0): bool {
+    const align = isFp4(format) ? 64 : GROUP;
+    return ep > 1 && a.sharedExperts === 1 && !a.sharedGated() && a.ffn % (align * ep) === 0;
+}
+
+/** Slices a stored host `Linear` along output rows (`slices` must be 16-row aligned and span full `k`) or input
+ * columns (`colStart/colCount` must be 64-chunk aligned, full `n`) without re-quantizing codes or scales! */
+export function shardHostLinear(w: Linear, slices: Vec<ShardSlice>): Linear {
+    const bits = codeBits(w.format);
+    const chunks = w.k / 64;
+    const laneBytes = 4 * bits;
+    const chunkCodeBytes = 32 * laneBytes; // bytes per 16x64 block
+    const mx = w.format === MX4;
+    const nv = w.format === NV4;
+    const hasSc = scaled(w.format) || isFp4(w.format);
+    const scPerChunk = mx ? 32 : nv ? 64 : 16; // bytes per 16x64 block (for F16 scales per GROUP=128, 32 bytes / 2 chunks)
+    const groups = w.k / GROUP;
+
+    // Row-sharded (column-parallel) vs column-sharded (row-parallel)
+    const colSharded = slices.length === 1 && slices[0].colCount < w.k;
+    if (!colSharded) {
+        let totalRows: i64 = 0;
+        for (const s of slices) { assert(s.rowStart % 16 === 0 && s.rowCount % 16 === 0); totalRows += s.rowCount; }
+        let outCodes: bytes = b"";
+        let outScales: bytes = b"";
+        let outBook: Vec<f32> = [];
+        for (const s of slices) {
+            const b0 = s.rowStart / 16; const b1 = (s.rowStart + s.rowCount) / 16;
+            const cOff = b0 * chunks * chunkCodeBytes;
+            const cEnd = b1 * chunks * chunkCodeBytes;
+            outCodes = outCodes + w.codes.slice(cOff, cEnd);
+            if (isFp4(w.format)) {
+                outScales = outScales + w.scales.slice(b0 * chunks * scPerChunk, b1 * chunks * scPerChunk);
+            } else if (scaled(w.format)) {
+                outScales = outScales + w.scales.slice(b0 * groups * 32, b1 * groups * 32);
+            }
+            if (nv && w.book.length >= w.n) {
+                for (const r of range(s.rowStart, s.rowStart + s.rowCount)) { outBook.push(w.book[r]); }
+            }
+        }
+        if (!nv) { outBook = w.book; }
+        return { n: totalRows, k: w.k, format: w.format, turned: w.turned, codes: outCodes, scales: outScales, book: outBook };
+    }
+    // Input-column shard (row-parallel `o_proj` / `down_proj` / TP-sharded `shared_down`): extract chunks `[c0..c1)` per
+    // 16-row block within `[rowStart .. rowStart + rowCount)`.
+    const sl = slices[0];
+    assert(sl.rowStart % 16 === 0 && sl.rowCount % 16 === 0 && sl.colStart % 64 === 0 && sl.colCount % 64 === 0);
+    const c0 = sl.colStart / 64; const cCnt = sl.colCount / 64;
+    const b0 = sl.rowStart / 16; const b1 = (sl.rowStart + sl.rowCount) / 16;
+    let outCodes: bytes = b"";
+    let outScales: bytes = b"";
+    for (const b of range(b0, b1)) {
+        const base = (b * chunks + c0) * chunkCodeBytes;
+        outCodes = outCodes + w.codes.slice(base, base + cCnt * chunkCodeBytes);
+        if (isFp4(w.format)) {
+            const sBase = (b * chunks + c0) * scPerChunk;
+            outScales = outScales + w.scales.slice(sBase, sBase + cCnt * scPerChunk);
+        } else if (scaled(w.format)) {
+            // A shard within one scale group keeps the group's row scales (exact for unrotated codes, such as F8).
+            const inGroup = !w.turned && sl.colStart % GROUP + sl.colCount <= GROUP;
+            assert(inGroup || (sl.colStart % GROUP === 0 && sl.colCount % GROUP === 0));
+            const g0 = sl.colStart / GROUP; const gCnt = (sl.colCount + GROUP - 1) / GROUP;
+            const sBase = (b * groups + g0) * 32;
+            outScales = outScales + w.scales.slice(sBase, sBase + gCnt * 32);
+        }
+    }
+    let outBook = w.book;
+    if (nv && w.book.length >= w.n && sl.rowCount < w.n) {
+        outBook = w.book.slice(sl.rowStart, sl.rowStart + sl.rowCount);
+    }
+    return { n: sl.rowCount, k: sl.colCount, format: w.format, turned: w.turned, codes: outCodes, scales: outScales, book: outBook };
+}
+
+/** Computes the exact QKV output slices for TP rank `rank` of `tp` (handling GQA, gated Q, and gateSplit layouts). */
+export function tpQkvSlices(a: Arch, tp: i64, rank: i64): Vec<ShardSlice> {
+    if (tp <= 1) { return [{ rowStart: 0, rowCount: a.qkvRows(), colStart: 0, colCount: a.dim }]; }
+    const hd = a.headDim; const qPart = (a.heads / tp) * hd;
+    const kvSharded = a.kv >= tp && a.kv % tp === 0;
+    const kvRank = kvSharded ? rank : 0;
+    const kvPart = (kvSharded ? a.kv / tp : a.kv) * hd;
+    const qTotal = a.qRows();
+    const kBase = qTotal;
+    const vBase = qTotal + a.kv * hd;
+    if (a.gated && a.gateSplit) {
+        // [Q(heads*hd), Gate(heads*hd), K(kv*hd), V(kv*hd)]
+        return [
+            { rowStart: rank * qPart, rowCount: qPart, colStart: 0, colCount: a.dim },
+            { rowStart: a.heads * hd + rank * qPart, rowCount: qPart, colStart: 0, colCount: a.dim },
+            { rowStart: kBase + kvRank * kvPart, rowCount: kvPart, colStart: 0, colCount: a.dim },
+            { rowStart: vBase + kvRank * kvPart, rowCount: kvPart, colStart: 0, colCount: a.dim }
+        ];
+    }
+    const qRowPart = qTotal / tp;
+    return [
+        { rowStart: rank * qRowPart, rowCount: qRowPart, colStart: 0, colCount: a.dim },
+        { rowStart: kBase + kvRank * kvPart, rowCount: kvPart, colStart: 0, colCount: a.dim },
+        { rowStart: vBase + kvRank * kvPart, rowCount: kvPart, colStart: 0, colCount: a.dim }
+    ];
+}
+
+// ---- Expert-Parallel (EP) Routing & Dispatch Helpers ---------------------------------------------------------------
+
+/** Local expert range `[start, end)` owned by EP rank `epRank` of `ep` ranks. */
+export function epExpertRange(totalExperts: i64, ep: i64, epRank: i64): { start: i64; end: i64; count: i64; } {
+    const per = totalExperts / ep;
+    return { start: epRank * per, end: (epRank + 1) * per, count: per };
+}
+
+/** Filters global routed expert picks `[n * each]` for EP rank `epRank`: keeps picks owned by this rank
+ * (re-indexed to `0..localExperts-1`) and shared expert (index `localExperts`), zeroing remote experts' weights.
+ * Mathematically exact when combined across all EP ranks via `GpuMesh.allReduce`. */
+export function epFilterPicks(
+    picks: Vec<i64>, weights: Vec<f64>, totalExperts: i64, ep: i64, epRank: i64, hasShared: bool
+): { picks: Vec<i64>; weights: Vec<f64>; } {
+    const r = epExpertRange(totalExperts, ep, epRank);
+    let outPicks: Vec<i64> = [];
+    let outWeights: Vec<f64> = [];
+    for (const i of range(0, picks.length)) {
+        const ex = picks[i];
+        if (ex >= r.start && ex < r.end) {
+            outPicks.push(ex - r.start);
+            outWeights.push(weights[i]);
+        } else if (hasShared && ex === totalExperts && epRank === 0) {
+            // Rank 0 owns the shared expert contribution so AllReduce sums it exactly once!
+            outPicks.push(r.count);
+            outWeights.push(weights[i]);
+        } else {
+            outPicks.push(-1);
+            outWeights.push(0.0);
+        }
+    }
+    return { picks: outPicks, weights: outWeights };
+}
+
+/** GPU kernel that filters global MoE routing table `(F_GMAP, F_TABLE)` in-place for EP rank `epRank`
+ * (zero host sync, 100% CUDA/HIP Graph-capturable): remote picks get weight 0 and expert -1. */
+export function epMaskRouteKernel(startEx: i64, endEx: i64, totalEx: i64, keepShared: bool): Kernel {
+    const localCount = endEx - startEx;
+    let k = K.kernel("ep_mask_route", 256);
+    const picks = k.buffer("picks", K.E_F32);
+    const table = k.buffer("table", K.E_F32);
+    const entries = k.scalar("entries");
+    const idx = k.add(k.mul(k.gid(), k.long(256)), k.tid());
+    k.when(k.lt(idx, entries));
+    const ex = k.to(K.I64, k.load(picks, idx));
+    const isLocal = k.both(k.ge(ex, k.long(startEx)), k.lt(ex, k.long(endEx)));
+    const isShared = keepShared ? k.eq(ex, k.long(totalEx)) : k.truth(false);
+    k.when(isLocal);
+    k.store(picks, idx, k.to(K.F32, k.sub(ex, k.long(startEx))));
+    k.otherwise();
+    k.when(isShared);
+    k.store(picks, idx, k.to(K.F32, k.long(localCount)));
+    k.otherwise();
+    k.store(picks, idx, k.float(-1.0));
+    k.store(table, k.add(k.mul(idx, k.long(2)), k.long(1)), k.float(0.0));
+    k.end();
+    k.end();
+    k.end();
+    return k;
+}
+
+// ---- CPU Reference Parallel Verification Helpers --------------------------------------------------------------------
+
+/** Reference multi-rank TP linear forward on CPU: runs `tp` independently sharded `Linear`s and reduces/concatenates
+ * their outputs to verify mathematical equivalence against the unsharded single-GPU weight. */
+export function cpuTpLinearVerify(
+    runPiece: (w: Linear, x: Vec<f32>, rows: i64) => Vec<f32>,
+    shards: Vec<Linear>, x: Vec<f32>, rows: i64, rowParallel: bool
+): Vec<f32> {
+    const tp = shards.length;
+    if (tp === 1) { return runPiece(shards[0], x, rows); }
+    if (rowParallel) {
+        const partK = shards[0].k; const fullK = partK * tp; const n = shards[0].n;
+        let sum: Vec<f64> = new Array(rows * n).fill(0.0);
+        for (const r of range(0, tp)) {
+            let xPart: Vec<f32> = new Array(rows * partK).fill(0.0);
+            for (const row of range(0, rows)) {
+                for (const c of range(0, partK)) { xPart[row * partK + c] = x[row * fullK + r * partK + c]; }
+            }
+            const yPart = runPiece(shards[r], xPart, rows);
+            for (const i of range(0, rows * n)) { sum[i] += f64(yPart[i]); }
+        }
+        return sum.map<f32>((v): f32 => v);
+    }
+    // Column-parallel: concatenate outputs per row across ranks
+    const partN = shards[0].n; const fullN = partN * tp;
+    let out: Vec<f32> = new Array(rows * fullN).fill(0.0);
+    for (const r of range(0, tp)) {
+        const yPart = runPiece(shards[r], x, rows);
+        for (const row of range(0, rows)) {
+            for (const c of range(0, partN)) { out[row * fullN + r * partN + c] = yPart[row * partN + c]; }
+        }
+    }
+    return out;
+}
+
+/** Shards a host `Model` for TP rank `tpRank` of `tp` and EP rank `epRank` of `ep` (zero re-quantization):
+ * - CSA2 attention: `qb` & `oa` column-sharded, `o` (`wo_b`) row-sharded, `sink` sliced to `heads/tp`.
+ * - Standard GQA: `qkv` sliced via `tpQkvSlices`, `o` row-sharded.
+ * - MoE: routed experts `up` & `down` sliced to `[epRank * localEx .. (epRank + 1) * localEx)` (+ shared on rank 0).
+ * - Dense MLP: `up` sliced via `gate_up`, `down` row-sharded.
+ * Returns a standalone host `Model` ready to run on CPU or upload to GPU `gpus[rank]` for `GpuMesh` TP+EP! */
+export function shardHostModel(m: Model, tp: i64, ep: i64, tpRank: i64, epRank: i64): Model {
+    const a = m.arch;
+    let out = m;
+    out.arch = shardedArch(a, tp, ep);
+    let downFmt: i64 = 0;
+    for (const li of range(0, m.layers.length)) {
+        if (a.isMoeLayer(li) && m.layers[li].down >= 0) { downFmt = m.linears[m.layers[li].down].format; break; }
+    }
+    const tpSh = canTpShardShared(a, ep, downFmt);
+    if (ep > 1 && (epRank > 0 || tpSh)) { out.arch.sharedExperts = 0; }
+    let linears = m.linears.slice(0, m.linears.length);
+    let layers = m.layers.slice(0, m.layers.length);
+    let small = m.small.slice(0, m.small.length);
+    for (const li of range(0, m.layers.length)) {
+        const layer = m.layers[li];
+        if (tp > 1) {
+            if (a.oLoraRank > 0) {
+                if (layer.qb >= 0) {
+                    const w = linears[layer.qb];
+                    linears[layer.qb] = shardHostLinear(w, tpSlices(w.n, w.k, tp, tpRank, "col"));
+                }
+                if (layer.oa >= 0) {
+                    const w = linears[layer.oa];
+                    linears[layer.oa] = shardHostLinear(w, tpSlices(w.n, w.k, tp, tpRank, "col"));
+                }
+                if (layer.o >= 0) {
+                    const w = linears[layer.o];
+                    linears[layer.o] = shardHostLinear(w, tpSlices(w.n, w.k, tp, tpRank, "row"));
+                }
+                if (layer.sink >= 0) {
+                    const s = small[layer.sink];
+                    const hPart = a.heads / tp;
+                    small[layer.sink] = s.slice(tpRank * hPart, (tpRank + 1) * hPart);
+                }
+            } else if (layer.qkv >= 0) {
+                linears[layer.qkv] = shardHostLinear(linears[layer.qkv], tpQkvSlices(a, tp, tpRank));
+                if (layer.o >= 0) {
+                    const w = linears[layer.o];
+                    linears[layer.o] = shardHostLinear(w, tpSlices(w.n, w.k, tp, tpRank, "row"));
+                }
+            }
+            if (!a.isMoeLayer(li) && layer.up >= 0 && layer.down >= 0) {
+                const wu = linears[layer.up];
+                linears[layer.up] = shardHostLinear(wu, tpSlices(wu.n, wu.k, tp, tpRank, "gate_up"));
+                const wd = linears[layer.down];
+                linears[layer.down] = shardHostLinear(wd, tpSlices(wd.n, wd.k, tp, tpRank, "row"));
+            }
+        }
+        if (ep > 1 && a.isMoeLayer(li) && layer.up >= 0 && layer.down >= 0) {
+            const r = epExpertRange(a.experts, ep, epRank);
+            const hasSh = a.sharedExperts > 0 && epRank === 0 && !tpSh;
+            const upPer = 2 * a.ffn; const dnPer = a.dim;
+            const origUp = linears[layer.up]; const origDn = linears[layer.down];
+            let upSlices: Vec<ShardSlice> = [{ rowStart: r.start * upPer, rowCount: r.count * upPer, colStart: 0, colCount: origUp.k }];
+            let dnSlices: Vec<ShardSlice> = [{ rowStart: r.start * dnPer, rowCount: r.count * dnPer, colStart: 0, colCount: origDn.k }];
+            if (hasSh) {
+                upSlices.push({ rowStart: a.experts * upPer, rowCount: a.sharedExperts * upPer, colStart: 0, colCount: origUp.k });
+                dnSlices.push({ rowStart: a.experts * dnPer, rowCount: a.sharedExperts * dnPer, colStart: 0, colCount: origDn.k });
+            }
+            linears[layer.up] = shardHostLinear(origUp, upSlices);
+            linears[layer.down] = shardHostLinear(origDn, dnSlices);
+            if (tpSh) {
+                const shFfn = a.ffn / ep;
+                const shUpSlices: Vec<ShardSlice> = [
+                    { rowStart: a.experts * upPer + epRank * shFfn, rowCount: shFfn, colStart: 0, colCount: origUp.k },
+                    { rowStart: a.experts * upPer + a.ffn + epRank * shFfn, rowCount: shFfn, colStart: 0, colCount: origUp.k }
+                ];
+                const shDnSlices: Vec<ShardSlice> = [
+                    { rowStart: a.experts * dnPer, rowCount: dnPer, colStart: epRank * shFfn, colCount: shFfn }
+                ];
+                let nl = layers[li];
+                nl.shUp = linears.length; linears.push(shardHostLinear(origUp, shUpSlices));
+                nl.shDown = linears.length; linears.push(shardHostLinear(origDn, shDnSlices));
+                layers[li] = nl;
+            }
+        }
+    }
+    out.linears = linears;
+    out.layers = layers;
+    out.small = small;
+    return out;
+}
+
+// ---- Fused Multi-GPU Collectives ------------------------------------------------------------------------------------
+
+/** Fused One-Shot Direct-Load P2P AllReduce + Residual Add + RMSNorm kernel: eliminates a full HBM round-trip on
+ * every TP layer boundary. One workgroup per row (up to `MESH_MAX_CTAS`), 256 threads per workgroup. */
+function p2pAllReduceRmsNormKernel(n: i64, rank: i64, dim: i64, eps: f64, oneNorms: bool, hasResidual: bool): Kernel {
+    let k = K.kernel(`p2p_ar_rmsnorm_${n}_${rank}_${dim}`, 256);
+    const residual = k.buffer("residual", K.E_F32);
+    const normed = k.buffer("normed", K.E_F32);
+    const weight = k.buffer("weight", K.E_F32);
+    let srcs: Vec<i64> = [];
+    for (const p of range(0, n)) { srcs.push(k.buffer(`src${p}`, K.E_F32)); }
+    let sigs: Vec<i64> = [];
+    for (const p of range(0, n)) { sigs.push(k.buffer(`sig${p}`, K.E_I32)); }
+    const rows = k.scalar("rows");
+    const cta = k.gid();
+    const t = k.tid();
+    emitMeshBarrier(k, sigs, rank, cta, 0);
+    const r = k.repeat(cta, rows, k.long(MESH_MAX_CTAS));
+    const rowBase = k.mul(r, k.long(dim));
+    const ss = k.variable(k.float(0.0));
+    const c = k.repeat(t, k.long(dim), k.long(256));
+    const idx = k.add(rowBase, c);
+    let sum = k.load(srcs[0], idx);
+    for (const p of range(1, n)) { sum = k.add(sum, k.load(srcs[p], idx)); }
+    if (hasResidual) { sum = k.add(sum, k.load(residual, idx)); }
+    k.store(residual, idx, sum);
+    k.set(ss, k.fma(sum, sum, k.get(ss)));
+    k.next();
+    const scale = k.rmsScale(k.groupSum(k.get(ss)), dim, eps);
+    const c2 = k.repeat(t, k.long(dim), k.long(256));
+    const idx2 = k.add(rowBase, c2);
+    const w = oneNorms ? k.add(k.float(1.0), k.load(weight, c2)) : k.load(weight, c2);
+    k.store(normed, idx2, k.mul(k.mul(k.load(residual, idx2), scale), w));
+    k.next();
+    k.next();
+    emitMeshBarrier(k, sigs, rank, cta, 1);
+    return k;
+}
+
+/** Fused One-Shot Direct-Load P2P AllReduce + Residual Add + RMSNorm across `mesh` (`rows x dim` F32).
+ * Sums `partials[0..N-1]` across all ranks, optionally adds `residuals[r]` in place, and writes the RMS-normalized
+ * output into `outs[r]` in a single kernel launch per rank. */
+export function meshAllReduceRmsNorm(
+    mesh: GpuMesh, partials: Vec<Buffer>, residuals: Vec<Buffer>, outs: Vec<Buffer>, weights: Vec<Buffer>,
+    rows: i64, dim: i64, eps: f64, oneNorms: bool = false, addResidual: bool = true
+): bool throws GpuError {
+    const n = mesh.gpus.length;
+    if (n <= 1 || rows <= 0 || !mesh.fullPeer) { return false; }
+    const ctas = Math.minI64(MESH_MAX_CTAS, Math.maxI64(1, rows));
+    for (const r of range(0, n)) {
+        const g = mesh.gpus[r];
+        g.enter();
+        const k = g.compile(
+            `llm p2p_ar_rmsnorm ${n} ${r} ${dim} ${eps} ${oneNorms} ${addResidual}`,
+            (): Kernel => p2pAllReduceRmsNormKernel(n, r, dim, eps, oneNorms, addResidual)
+        );
+        let args: Vec<u64> = [residuals[r].address(), outs[r].address(), weights[r].address()];
+        for (const p of range(0, n)) { args.push(partials[p].address()); }
+        for (const p of range(0, n)) { args.push(mesh.signals[p].address()); }
+        args.push(u64(rows));
+        g.launch(k, ctas, 256, args)!;
+    }
+    mesh.gpus[0].enter();
+    return true;
+}
+
+// ---- Heterogeneous Multi-GPU Placement (e.g. RTX 5090 32GB + RTX 5060 Ti 16GB, or Mixed Datacenter) -----------------
+
+/** Proportional placement plan across heterogeneous GPUs (differing VRAM capacities and/or memory bandwidths). */
+export type HeterogeneousPlan = {
+    world: i64;
+    mode: string;
+    layerRanges: Vec<Vec<i64>>;
+    expertRanges: Vec<Vec<i64>>;
+    shares: Vec<f64>;
+    summary: string;
+};
+
+/** Partitions `total` items proportionally across `weights` (each GPU receives at least 1 when `total >= n`, sum exact). */
+function proportionalRanges(total: i64, weights: Vec<f64>): Vec<Vec<i64>> {
+    const n = weights.length;
+    let out: Vec<Vec<i64>> = [];
+    if (n === 0) { return out; }
+    let wSum = 0.0;
+    for (const w of weights) { wSum += Math.max(w, 1.0e-6); }
+    let counts: Vec<i64> = new Array(n).fill(0);
+    let used: i64 = 0;
+    for (const i of range(0, n)) {
+        const share = Math.max(weights[i], 1.0e-6) / wSum;
+        const c = total >= n ? Math.maxI64(1, i64(Math.floor(f64(total) * share + 0.5))) : i64(Math.floor(f64(total) * share));
+        counts[i] = c; used += c;
+    }
+    while (used > total) {
+        let best: i64 = 0;
+        for (const i of range(1, n)) { if (counts[i] > counts[best]) { best = i; } }
+        counts[best] -= 1; used -= 1;
+    }
+    while (used < total) {
+        let best: i64 = 0; let bestDef = -1.0e30;
+        for (const i of range(0, n)) {
+            const def = f64(total) * (Math.max(weights[i], 1.0e-6) / wSum) - f64(counts[i]);
+            if (def > bestDef) { bestDef = def; best = i; }
+        }
+        counts[best] += 1; used += 1;
+    }
+    let at: i64 = 0;
+    for (const i of range(0, n)) {
+        out.push([at, at + counts[i]]);
+        at += counts[i];
+    }
+    return out;
+}
+
+/** Computes a VRAM- and bandwidth-proportional heterogeneous placement plan across `vramBytes.length` GPUs.
+ * - Consumer PCIe mixed cards (no P2P, e.g. RTX 5090 32GB + RTX 5060 Ti 16GB): weighted Pipeline Parallelism (`pp-het`)
+ *   blending 70% VRAM share + 30% bandwidth share so neither VRAM nor memory bandwidth bottlenecks the pipeline.
+ * - Fast P2P clusters with asymmetric VRAM: asymmetric Expert Parallelism (`ep-het`) over routed experts. */
+export function planHeterogeneous(
+    a: Arch, vramBytes: Vec<i64>, bandwidthGbs: Vec<f64>, hasP2p: bool
+): HeterogeneousPlan {
+    const n = vramBytes.length;
+    if (n <= 1) {
+        return {
+            world: Math.maxI64(1, n), mode: "single-gpu",
+            layerRanges: [[0, a.layers]], expertRanges: [[0, Math.maxI64(0, a.experts)]],
+            shares: [1.0], summary: "single-gpu"
+        };
+    }
+    let vSum = 0.0; let bSum = 0.0;
+    for (const i of range(0, n)) {
+        vSum += f64(Math.maxI64(1, vramBytes[i]));
+        bSum += Math.max(1.0, i < bandwidthGbs.length ? bandwidthGbs[i] : 1.0);
+    }
+    let shares: Vec<f64> = [];
+    for (const i of range(0, n)) {
+        const vs = f64(Math.maxI64(1, vramBytes[i])) / vSum;
+        const bs = Math.max(1.0, i < bandwidthGbs.length ? bandwidthGbs[i] : 1.0) / bSum;
+        shares.push(0.7 * vs + 0.3 * bs);
+    }
+    const useEp = hasP2p && a.experts >= n;
+    const layerRanges = useEp ? new Array(n).fill([0, a.layers]) : proportionalRanges(a.layers, shares);
+    const expertRanges = a.experts > 0
+        ? (useEp ? proportionalRanges(a.experts, shares) : new Array(n).fill([0, a.experts]))
+        : new Array(n).fill([0, 0]);
+    const mode = useEp ? "ep-het" : "pp-het";
+    let parts: Vec<string> = [];
+    for (const i of range(0, n)) {
+        const rng = useEp ? expertRanges[i] : layerRanges[i];
+        parts.push(`gpu${i}=${rng[1] - rng[0]}`);
+    }
+    return {
+        world: n, mode: mode, layerRanges: layerRanges, expertRanges: expertRanges,
+        shares: shares, summary: `${mode}(${parts.join(",")})`
+    };
+}

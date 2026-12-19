@@ -1,0 +1,431 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/ardy/model: NVIDIA's ARDY (ARDY-SOMA-RP-30FPS-Horizon60), a person's motion from a text, made two
+// seconds at a time after the motion so far, as nv-tlabs/ardy computes it. A token is 4 frames: the global root of
+// each (its place x, y, z and heading cos, sin) and 128 latent values of the body. A window denoises 15 new tokens
+// after at most 60 tokens of history in 10 DDIM steps, each step two transformers of 8 layers: the root stage gives
+// the roots, the body stage the latents, reading the roots as local velocities. Classifier-free guidance weighs the
+// text against no text. A causal transformer (the FSQ tokenizer's decoder) gives each frame's body: the joints' places,
+// global rotations (6D), velocities and foot contacts of SOMA's 30 joints. Many people step in one batch.
+import * as Npy from "vok/npy";
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Encoder from "../../netops/encoder.vok";
+import {Affine, Layer} from "../../netops/encoder.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Weights from "../../weights.vok";
+import {FPS, REP, ROOT} from "../soma.vok";
+
+/** The new frames of a window (Ardy.step). */
+export const HORIZON: i64 = 60;
+/** A token's frames, and the most history frames a window reads. */
+const TOKEN: i64 = 4; const HISTORY: i64 = 240;
+const BODY: i64 = 361; const LOCAL: i64 = 4;
+/** A token's root values (TOKEN frames of ROOT), its latent values, and a token. */
+const ROOTS: i64 = 20; const LATENT: i64 = 128; const HYBRID: i64 = 148;
+/** The denoiser's and the decoder's widths, heads, layers; the FSQ half width. */
+const WIDTH: i64 = 1024; const HEADS: i64 = 8; const LAYERS: i64 = 8;
+const DEC_WIDTH: i64 = 512; const DEC_HEADS: i64 = 4;
+const HALF: f64 = 32.0;
+/** A text vector's width (LLM2Vec's). */
+export const TEXT: i64 = 4096;
+/** The DDIM steps and the guidance of the text (ARDY's defaults). */
+const STEPS: i64 = 10; const GUIDANCE: f64 = 2.0;
+/** The linears' products: F16 on matrix cores, sums in F32 (1.7 times F32's speed for 30 people, the motion as near
+ * the reference's; BF16 products moved its contacts and velocities off within two windows). Attention stays F32. */
+const COMPUTE = TensorCore.F16;
+
+/** A stage of the denoiser: its text and heading embeddings, the learned positions of text, time and heading, its
+ * layers and output. */
+type Stage = { text: Affine; heading: Affine; prefix: Tensor; layers: Vec<Layer>; out: Affine;
+    /** The places of the tokens, from the oldest history token's (-HISTORY / TOKEN) to the last new one's
+     * ([HISTORY / TOKEN + HORIZON / TOKEN, WIDTH]), and each denoising step's time embedding ([STEPS] of [1, WIDTH]):
+     * made once at load. */
+    places: Tensor; times: Vec<Tensor>; };
+/** ARDY on a GPU: its two stages, the projections of a token into each (history and generation: the generation's
+ * first columns; its constraint columns, the observed body and the mask of TOKEN frames, apart with no bias), the
+ * decoder, and the statistics: of the features (global root, local root, body: 370) and of the latents after
+ * quantization. */
+export type Ardy = {
+    gpu: Gpu; root: Stage; body: Stage;
+    rootHistory: Affine; rootNew: Affine; bodyHistory: Affine; bodyNew: Affine; rootGoal: Affine; bodyGoal: Affine;
+    decIn: Affine; decCond: Affine; decLayers: Vec<Layer>; decOut: Affine;
+    /** The decoder's places of its tokens ([HISTORY / TOKEN + HORIZON / TOKEN, DEC_WIDTH]). */
+    decPlaces: Tensor;
+    mean: Vec<f64>; std: Vec<f64>; latentMean: Vec<f64>; latentStd: Vec<f64>;
+};
+
+// ---- Loading ------------------------------------------------------------------------------------------------------
+/** ARDY of `folder` (denoiser.safetensors, tokenizer.safetensors, stats/) on `gpu`. */
+export function load(folder: string, gpu: Gpu): Ardy throws string {
+    let w = Weights.load(`${folder}/denoiser.safetensors`, gpu, (n): string => n.startsWith("denoiser.") ? n.slice(9, n.length) : "");
+    for (const [k, v] of Weights.load(`${folder}/tokenizer.safetensors`, gpu, (n): string => n.startsWith("pose_net.decoder.") ? `dec.${n.slice(17, n.length)}` : "")) { w.set(k, v); }
+    const at = (n: string): Tensor throws string => { const t = w.get(n); if (t === undefined) { throw `${folder}: ARDY has no ${n}`; } return t!; };
+    const affine = (n: string): Affine throws string => Encoder.affine(w, n, COMPUTE);
+    // A projection's first `columns` inputs, and the rest: a constraint's, zero without one.
+    const first = (n: string, columns: i64): Affine throws string => ({ w: at(`${n}.weight`).slice(1, 0, columns).contiguous(), b: at(`${n}.bias`), compute: COMPUTE });
+    const rest = (n: string, columns: i64): Affine throws string => {
+        const all = at(`${n}.weight`);
+        return { w: all.slice(1, columns, all.shape[1]).contiguous(), b: TensorCore.placedOn(TensorCore.fromData([WIDTH], new Array(WIDTH).fill(0.0)), gpu), compute: COMPUTE };
+    };
+    let table: Vec<f32> = [];
+    for (const i of range(-HISTORY / TOKEN, HORIZON / TOKEN)) { for (const v of sinusoid(f64(i), WIDTH)) { table.push(v); } }
+    const places = TensorCore.placedOn(TensorCore.fromData([HISTORY / TOKEN + HORIZON / TOKEN, WIDTH], table), gpu);
+    const stage = (n: string): Stage throws string => {
+        const layers = Encoder.layers(w, `${n}.seqTransEncoder.layers`, LAYERS, HEADS, true, COMPUTE);
+        const time0 = affine(`${n}.embed_timestep.time_embed.0`); const time2 = affine(`${n}.embed_timestep.time_embed.2`);
+        const prefix = at(`${n}.learned_prefix_embedding.embedding.weight`);
+        let times: Vec<Tensor> = [];
+        for (const step of range(0, STEPS)) {
+            const hidden = time0.of(TensorCore.placedOn(TensorCore.fromData([1, WIDTH], sinusoid(f64(step), WIDTH)), gpu));
+            times.push(time2.of(hidden.mul(hidden.sigmoid())).add(prefix.rows(1, 2)));
+        }
+        return { text: affine(`${n}.embed_text`), heading: affine(`${n}.linear_first_heading_angle`), prefix, layers,
+            out: affine(`${n}.output_linear`), places, times };
+    };
+    let decTable: Vec<f32> = [];
+    for (const k of range(0, HISTORY / TOKEN + HORIZON / TOKEN)) { for (const v of sinusoid(f64(k), DEC_WIDTH)) { decTable.push(v); } }
+    const decPlaces = TensorCore.placedOn(TensorCore.fromData([HISTORY / TOKEN + HORIZON / TOKEN, DEC_WIDTH], decTable), gpu);
+    const dec = Encoder.layers(w, "dec.seqTransEncoder.layers", LAYERS, DEC_HEADS, true, COMPUTE);
+    const npy = (path: string): Vec<f64> throws string => {
+        const data = sys.readFile(`${folder}/${path}`).mapErr(e => `${folder}/${path}: ${e.message()}`)!;
+        return Npy.npyF32(data).map(v => f64(v));
+    };
+    return {
+        gpu, root: stage("root_model"), body: stage("body_model"),
+        rootHistory: affine("global_root_hybrid_proj"), rootNew: first("global_root_hybrid_constraints_proj", HYBRID),
+        bodyHistory: affine("local_root_hybrid_proj"), bodyNew: first("local_root_hybrid_constraints_proj", TOKEN * LOCAL + LATENT),
+        rootGoal: rest("global_root_hybrid_constraints_proj", HYBRID), bodyGoal: rest("local_root_hybrid_constraints_proj", TOKEN * LOCAL + LATENT),
+        decIn: affine("dec.input_proj"), decCond: affine("dec.external_cond_blocks.0"), decLayers: dec, decOut: affine("dec.output_proj"), decPlaces,
+        mean: npy("stats/motion/mean.npy"), std: npy("stats/motion/std.npy"),
+        latentMean: npy("stats/post_quantization/mean.npy"), latentStd: npy("stats/post_quantization/std.npy")
+    };
+}
+
+// ---- Transformers -------------------------------------------------------------------------------------------------
+/** The sinusoid of position `p` (sin at even, cos at odd values, frequencies 10000^(-2k/width)): torch's PositionalEncoding,
+ * a negative position's too (PositionalEncodingNegativeIndex). */
+function sinusoid(p: f64, width: i64): Vec<f32> {
+    let out: Vec<f32> = [];
+    for (const k of range(0, width / 2)) {
+        const a = p * Math.roundF32(Math.pow(10000.0, -f64(2 * k) / f64(width)));
+        out.push(Math.sin(a)); out.push(Math.cos(a));
+    }
+    return out;
+}
+/** Stage s's output for the generated tokens ([b (t - origin), out]) of the projected tokens `x` ([b t, WIDTH]) of b
+ * sequences of t tokens, whose first generated token is `origin` (positions count from it), at denoising step `step`,
+ * with the text vectors `text` ([b, TEXT]) and the first frame's heading angles `heading` (b). */
+function Stage.of(self: Stage, x: Tensor, b: i64, t: i64, origin: i64, step: i64, text: Tensor, heading: Vec<f64>): Tensor {
+    const g = x.gpu();
+    const time = self.times[step].flat();
+    let angles: Vec<f32> = []; for (const a of heading) { angles.push(Math.cos(a)); angles.push(Math.sin(a)); }
+    const turned = self.heading.of(TensorCore.placedOn(TensorCore.fromData([b, 2], angles), g));
+    const p = (i: i64): Tensor => self.prefix.rows(i, i + 1);
+    let times: Vec<f32> = []; for (const _ of range(0, b)) { for (const v of time) { times.push(v); } }
+    const prefix = TensorCore.concat([
+        self.text.of(text).add(p(0)).reshape([b, 1, WIDTH]),
+        TensorCore.placedOn(TensorCore.fromData([b, 1, WIDTH], times), g),
+        turned.add(p(2)).reshape([b, 1, WIDTH])
+    ], 1);
+    const first = HISTORY / TOKEN - origin;
+    const motion = x.reshape([b, t, WIDTH]).add(self.places.rows(first, first + t).contiguous().reshape([1, t, WIDTH]));
+    let rows = TensorCore.concat([prefix, motion], 1).reshape([b * (t + 3), WIDTH]);
+    for (const l of self.layers) { rows = l.of(rows, b, t + 3, false); }
+    return self.out.of(rows.reshape([b, t + 3, WIDTH]).slice(1, 3 + origin, t + 3).contiguous().reshape([b * (t - origin), WIDTH]));
+}
+
+// ---- Roots --------------------------------------------------------------------------------------------------------
+/** The local roots ([n frames x LOCAL], normalized) of the global roots `roots` ([n x ROOT], normalized) of one
+ * sequence: the heading's rate and the place's x and z rate (the last frame's that of the frame before it), and the
+ * height. */
+function Ardy.localRoots(self: Ardy, roots: Vec<f64>): Vec<f64> {
+    const n = roots.length / ROOT;
+    // Each frame's raw place x, height, z and heading angle, once.
+    let x: Vec<f64> = new Array(n).fill(0.0); let y: Vec<f64> = new Array(n).fill(0.0); let z: Vec<f64> = new Array(n).fill(0.0);
+    let angle: Vec<f64> = new Array(n).fill(0.0);
+    for (const f of range(0, n)) {
+        const at = f * ROOT;
+        x[f] = self.raw(0, roots[at]); y[f] = self.raw(1, roots[at + 1]); z[f] = self.raw(2, roots[at + 2]);
+        angle[f] = Math.atan2(self.raw(4, roots[at + 4]), self.raw(3, roots[at + 3]));
+    }
+    let out: Vec<f64> = new Array(n * LOCAL).fill(0.0);
+    for (const f of range(0, n)) {
+        const g = f < n - 1 ? f : Math.maxI64(f - 1, 0); const h = g + 1 < n ? g + 1 : g; const moves = h !== g;
+        const d = angle[h] - angle[g];
+        const turn = moves ? FPS * Math.atan2(Math.sin(d), Math.cos(d)) : 0.0;
+        out[f * LOCAL] = self.norm(ROOT, turn);
+        out[f * LOCAL + 1] = self.norm(ROOT + 1, moves ? FPS * (x[h] - x[g]) : 0.0);
+        out[f * LOCAL + 2] = self.norm(ROOT + 2, moves ? FPS * (z[h] - z[g]) : 0.0);
+        out[f * LOCAL + 3] = self.norm(ROOT + 3, y[f]);
+    }
+    return out;
+}
+/** Feature `k`'s normalized value of raw `v`, and back. */
+function Ardy.norm(self: Ardy, k: i64, v: f64): f64 { return (v - self.mean[k]) / Math.sqrt(self.std[k] * self.std[k] + 1.0e-5); }
+function Ardy.raw(self: Ardy, k: i64, v: f64): f64 { return v * Math.sqrt(self.std[k] * self.std[k] + 1.0e-5) + self.mean[k]; }
+
+// ---- Generation ---------------------------------------------------------------------------------------------------
+/** Where a person's root is to be at frame `frame` of its next window (0 to HORIZON - 1): its place x and z in the
+ * world, and its heading (radians from +z toward +x) when given. */
+export type Goal = { frame: i64; x: f64; z: f64; heading?: f64; };
+/** People in motion, one sequence each: their history of tokens (HYBRID values each, roots about the place `center`
+ * last recentred on: x and z each), their heading at the first token they read, their text vectors ([TEXT]), and the
+ * goals of their next window (Ardy.step reads and clears them). */
+export type People = { tokens: Vec<Vec<f64>>; center: Vec<Vec<f64>>; heading: Vec<f64>; text: Vec<Vec<f32>>; goals: Vec<Vec<Goal>>; };
+/** People with no motion yet, facing +z at the origin, each with its text vector. */
+export function people(texts: Vec<Vec<f32>>): People {
+    let p: People = { tokens: [], center: [], heading: [], text: texts, goals: [] };
+    for (const _ of texts) { p.tokens.push([]); p.center.push([0.0, 0.0]); p.heading.push(0.0); p.goals.push([]); }
+    return p;
+}
+/** The DDIM schedule of STEPS steps (ARDY's cosine betas): each step's ᾱ and the one before it. */
+function schedule(): Vec<Vec<f64>> {
+    const bar = (t: f64): f64 => { const c = Math.cos((t + 0.008) / 1.008 * Math.PI / 2.0); return c * c; };
+    let ac: Vec<f64> = []; let prod = 1.0;
+    for (const i of range(0, STEPS)) {
+        const beta = Math.min(1.0 - bar(f64(i + 1) / f64(STEPS)) / bar(f64(i) / f64(STEPS)), 0.999);
+        prod = Math.roundF32(prod * Math.roundF32(1.0 - beta)); ac.push(Math.max(prod, 1.0e-9));
+    }
+    let prev: Vec<f64> = [1.0]; for (const i of range(0, STEPS - 1)) { prev.push(ac[i]); }
+    return [ac, prev];
+}
+/** A window's goals as the denoiser reads them: per person, each new frame's observed root (ROOT values, normalized,
+ * about the person's center) and its mask (1 where observed); and the goal columns' share of each new token's
+ * projection into the root and the body stage ([b x 15, WIDTH] each). */
+type Goals = { values: Vec<Vec<f64>>; on: Vec<Vec<f64>>; root: Tensor; body: Tensor; };
+/** The goals of `p` for its next window: none when no person has one. */
+function Ardy.goals(self: Ardy, p: People): Option<Goals> {
+    if (p.goals.every(gs => gs.length === 0)) { return undefined; }
+    const b = p.tokens.length; const gen = HORIZON / TOKEN; const columns = (BODY + REP) * TOKEN;
+    let values: Vec<Vec<f64>> = []; let on: Vec<Vec<f64>> = []; let rows: Vec<f32> = new Array(b * gen * columns).fill(0.0);
+    for (const i of range(0, b)) {
+        let v: Vec<f64> = new Array(HORIZON * ROOT).fill(0.0); let m: Vec<f64> = new Array(HORIZON * ROOT).fill(0.0);
+        for (const goal of p.goals[i]) {
+            const f = Math.minI64(Math.maxI64(goal.frame, 0), HORIZON - 1);
+            let dims = [0, 2];
+            v[f * ROOT] = self.norm(0, goal.x - p.center[i][0]); v[f * ROOT + 2] = self.norm(2, goal.z - p.center[i][1]);
+            if (goal.heading !== undefined) {
+                v[f * ROOT + 3] = self.norm(3, Math.cos(goal.heading!)); v[f * ROOT + 4] = self.norm(4, Math.sin(goal.heading!));
+                dims = [0, 2, 3, 4];
+            }
+            // A token's goal columns: the observed body of its frames (none here), then each frame's mask of REP.
+            const row = (i * gen + f / TOKEN) * columns + BODY * TOKEN + (f % TOKEN) * REP;
+            for (const d of dims) { m[f * ROOT + d] = 1.0; rows[row + d] = 1.0; }
+        }
+        values.push(v); on.push(m);
+    }
+    const g: Option<Gpu> = self.gpu;
+    const masks = TensorCore.placedOn(TensorCore.fromData([b * gen, columns], rows), g);
+    return { values, on, root: self.rootGoal.of(masks), body: self.bodyGoal.of(masks) };
+}
+/** The next window of every person: HORIZON new frames as 15 tokens added to its history, its roots recentred on its
+ * last frame. `noise` gives a person's starting noise (15 x HYBRID); none: drawn from `seed`. A person's goals guide
+ * its window as a third pass: no text, the goals observed (classifier-free guidance of the goals, as of the text). */
+export function Ardy.step(self: Ardy, p: mut People, seed: u64, noise: Option<(person: i64) => Vec<f32>> = undefined): void {
+    const b = p.tokens.length; const gen = HORIZON / TOKEN;
+    const hist = Math.minI64(p.tokens[0].length / HYBRID, HISTORY / TOKEN);
+    const t = hist + gen;
+    const g: Option<Gpu> = self.gpu;
+    // Each person's tokens: its last `hist` history tokens, then noise.
+    let x: Vec<Vec<f64>> = [];
+    for (const i of range(0, b)) {
+        const h = p.tokens[i]; let row = h.slice(h.length - hist * HYBRID, h.length);
+        const z = noise !== undefined ? noise!(i) : TensorRandom.normal(TensorRandom.key(seed + u64(i)), [gen * HYBRID]).flat();
+        for (const v of z) { row.push(f64(v)); }
+        x.push(row);
+    }
+    // The passes: the text; the goals with no text (where any); neither. Guidance weighs them.
+    const goals = self.goals(p); const copies = goals !== undefined ? 3 : 2;
+    let texts: Vec<f32> = [];
+    for (const i of range(0, b)) { for (const v of p.text[i]) { texts.push(v); } }
+    for (const _ of range(0, (copies - 1) * b * TEXT)) { texts.push(0.0); }
+    const text = TensorCore.placedOn(TensorCore.fromData([copies * b, TEXT], texts), g);
+    let headings: Vec<f64> = []; for (const _ of range(0, copies)) { for (const a of p.heading) { headings.push(a); } }
+    // The history's projection into the root stage stays for the window's steps: its tokens are clean.
+    let past: Vec<f32> = [];
+    for (const _ of range(0, copies)) { for (const i of range(0, b)) { for (const v of x[i].slice(0, hist * HYBRID)) { past.push(v); } } }
+    const rootPast = hist > 0 ? self.rootHistory.of(TensorCore.placedOn(TensorCore.fromData([copies * b * hist, HYBRID], past), g)).reshape([copies * b, hist, WIDTH]) : undefined;
+    const w: Window = { copies, hist, t, text, headings, goals, rootPast };
+    const s = schedule(); const ac = s[0]; const prev = s[1];
+    for (let step = STEPS - 1; step >= 0; step -= 1) {
+        const clean = self.denoised(x, step, w);
+        const a = Math.sqrt(1.0 / ac[step]); const e = Math.sqrt(1.0 / ac[step] - 1.0);
+        const keep = Math.sqrt(prev[step]); const spread = Math.sqrt(1.0 - prev[step]);
+        for (const i of range(0, b)) {
+            for (const k of range(0, (t - hist) * HYBRID)) {
+                const at = hist * HYBRID + k; const x0 = clean[i * (t - hist) * HYBRID + k];
+                x[i][at] = x0 * keep + spread * (a * x[i][at] - x0) / e;
+            }
+        }
+    }
+    for (const i of range(0, b)) { self.keep(p, i, x[i].slice(hist * HYBRID, t * HYBRID)); p.goals[i] = []; }
+}
+/** What a window's denoising steps share: its passes (2, or 3 with goals), its history tokens and all tokens of a
+ * sequence, the text vectors and headings of every pass, the goals, and the history's projection into the root
+ * stage ([copies b, hist, WIDTH]; none without history). */
+type Window = { copies: i64; hist: i64; t: i64; text: Tensor; headings: Vec<f64>; goals: Option<Goals>; rootPast: Option<Tensor>; };
+/** The clean tokens the denoiser sees in `x` (each person's hist + 15 tokens), guided: no text plus GUIDANCE times
+ * the text's change, and with `goals` GUIDANCE times the goals' change. The passes are copies of the people: the
+ * text's, the goals' (with goals), neither's. */
+function Ardy.denoised(self: Ardy, x: Vec<Vec<f64>>, step: i64, w: Window): Vec<f64> {
+    const b = x.length; const hist = w.hist; const t = w.t; const gen = t - hist; const copies = w.copies;
+    const g: Option<Gpu> = self.gpu; const goals = w.goals; const width = TOKEN * LOCAL + LATENT;
+    // The root stage's new tokens: latents, then roots; in the goals' pass a new frame's observed root values take the
+    // place of its own.
+    let fresh: Vec<f32> = new Array(copies * b * gen * HYBRID).fill(0.0);
+    for (const c of range(0, copies)) {
+        for (const i of range(0, b)) {
+            const xi = x[i];
+            for (const k of range(0, gen)) {
+                const from = (hist + k) * HYBRID; const to = ((c * b + i) * gen + k) * HYBRID;
+                for (const j of range(0, LATENT)) { fresh[to + j] = xi[from + ROOTS + j]; }
+                for (const j of range(0, ROOTS)) {
+                    let v = xi[from + j];
+                    if (c === 1 && goals !== undefined) { const at = k * ROOTS + j; v += goals!.on[i][at] * (goals!.values[i][at] - v); }
+                    fresh[to + LATENT + j] = v;
+                }
+            }
+        }
+    }
+    const rootNew = self.rootNew.of(TensorCore.placedOn(TensorCore.fromData([copies * b * gen, HYBRID], fresh), g));
+    const roots = self.root.of(joined(w.rootPast, goals !== undefined ? withGoals(rootNew, b, gen, goals!.root) : rootNew, copies * b, gen),
+        copies * b, t, hist, step, w.text, w.headings).flat();
+    // Each pass's roots: the history's, then the predicted ones; their local roots and the latents for the body stage.
+    let bodyPast: Vec<f32> = new Array(copies * b * hist * width).fill(0.0);
+    let bodyNew: Vec<f32> = new Array(copies * b * gen * width).fill(0.0);
+    let r: Vec<f64> = new Array(t * ROOTS).fill(0.0);
+    for (const c of range(0, copies * b)) {
+        const xi = x[c % b];
+        for (const k of range(0, t)) {
+            for (const j of range(0, ROOTS)) { r[k * ROOTS + j] = k < hist ? xi[k * HYBRID + j] : f64(roots[(c * gen + k - hist) * ROOTS + j]); }
+        }
+        const local = self.localRoots(r);
+        for (const k of range(0, hist)) {
+            const to = (c * hist + k) * width;
+            for (const j of range(0, TOKEN * LOCAL)) { bodyPast[to + j] = local[k * TOKEN * LOCAL + j]; }
+            for (const j of range(0, LATENT)) { bodyPast[to + TOKEN * LOCAL + j] = xi[k * HYBRID + ROOTS + j]; }
+        }
+        for (const k of range(hist, t)) {
+            const to = (c * gen + k - hist) * width;
+            for (const j of range(0, TOKEN * LOCAL)) { bodyNew[to + j] = local[k * TOKEN * LOCAL + j]; }
+            for (const j of range(0, LATENT)) { bodyNew[to + TOKEN * LOCAL + j] = xi[k * HYBRID + ROOTS + j]; }
+        }
+    }
+    const pastIn = hist > 0 ? self.bodyHistory.of(TensorCore.placedOn(TensorCore.fromData([copies * b * hist, width], bodyPast), g)).reshape([copies * b, hist, WIDTH]) : undefined;
+    const bodyFresh = self.bodyNew.of(TensorCore.placedOn(TensorCore.fromData([copies * b * gen, width], bodyNew), g));
+    const latents = self.body.of(joined(pastIn, goals !== undefined ? withGoals(bodyFresh, b, gen, goals!.body) : bodyFresh, copies * b, gen),
+        copies * b, t, hist, step, w.text, w.headings).flat();
+    // The new tokens guided ([b x gen x HYBRID]): no text, plus the text's change and the goals' change.
+    let out: Vec<f64> = new Array(b * gen * HYBRID).fill(0.0);
+    const none = (copies - 1) * b;
+    for (const i of range(0, b)) {
+        for (const k of range(hist, t)) {
+            const to = (i * gen + k - hist) * HYBRID;
+            for (const j of range(0, HYBRID)) {
+                const at = (c: i64): f64 => j < ROOTS ? f64(roots[(c * gen + k - hist) * ROOTS + j]) : f64(latents[(c * gen + k - hist) * LATENT + j - ROOTS]);
+                const u = at(none + i);
+                out[to + j] = u + GUIDANCE * (at(i) - u) + (goals !== undefined ? GUIDANCE * (at(b + i) - u) : 0.0);
+            }
+        }
+    }
+    return out;
+}
+/** A stage's input ([n t, WIDTH]) of n sequences: the history's projection `past` ([n, hist, WIDTH]; none: no
+ * history), then the new tokens' `fresh` ([n gen, WIDTH]). */
+function joined(past: Option<Tensor>, fresh: Tensor, n: i64, gen: i64): Tensor {
+    const now = fresh.reshape([n, gen, WIDTH]);
+    if (past === undefined) { return now.reshape([n * gen, WIDTH]); }
+    const hist = past!.shape[1];
+    return TensorCore.concat([past!, now], 1).reshape([n * (hist + gen), WIDTH]);
+}
+/** The new tokens' projections `all` ([3 b gen, WIDTH], the passes in turn) with the goal columns' share `goal`
+ * ([b gen, WIDTH]) added to the goals' pass (the second). */
+function withGoals(all: Tensor, b: i64, gen: i64, goal: Tensor): Tensor {
+    const n = b * gen;
+    return TensorCore.concat([all.rows(0, n), all.rows(n, 2 * n).add(goal), all.rows(2 * n, 3 * n)], 0);
+}
+/** Person i's new tokens `fresh` added to its history: its latents quantized again, every root recentred on the last
+ * frame's place (its x and z), and its heading at the first frame a next window reads. */
+function Ardy.keep(self: Ardy, p: mut People, i: i64, fresh: Vec<f64>): void {
+    let all = p.tokens[i]; for (const v of fresh) { all.push(v); }
+    const tokens = all.length / HYBRID; const frames = tokens * TOKEN;
+    const cx = self.raw(0, all[(tokens - 1) * HYBRID + (TOKEN - 1) * ROOT]); const cz = self.raw(2, all[(tokens - 1) * HYBRID + (TOKEN - 1) * ROOT + 2]);
+    for (const k of range(0, tokens)) {
+        for (const f of range(0, TOKEN)) {
+            const at = k * HYBRID + f * ROOT;
+            all[at] = self.norm(0, self.raw(0, all[at]) - cx); all[at + 2] = self.norm(2, self.raw(2, all[at + 2]) - cz);
+        }
+        for (const j of range(0, LATENT)) {
+            const at = k * HYBRID + ROOTS + j; const s = Math.sqrt(self.latentStd[j] * self.latentStd[j] + 1.0e-5);
+            const q = Math.round(Math.min(Math.max(all[at] * s + self.latentMean[j], -1.0), 1.0) * HALF) / HALF;
+            all[at] = (q - self.latentMean[j]) / s;
+        }
+    }
+    p.tokens[i] = all; p.center[i] = [p.center[i][0] + cx, p.center[i][1] + cz];
+    const sf = Math.maxI64(0, frames - HISTORY); const at = (sf / TOKEN) * HYBRID + (sf % TOKEN) * ROOT;
+    p.heading[i] = Math.atan2(self.raw(4, all[at + 4]), self.raw(3, all[at + 3]));
+}
+
+// ---- Frames -------------------------------------------------------------------------------------------------------
+/** Every person's frames from frame `since` (a window's first; 0: all) as features ([frames x REP], not normalized),
+ * its roots in the world: each window of 15 tokens decoded after at most HISTORY frames before it, all people in one
+ * batch. A game takes each window's new frames with `since` at its first. */
+export function Ardy.features(self: Ardy, p: People, since: i64 = 0): Vec<Vec<f64>> {
+    const b = p.tokens.length; const tokens = p.tokens[0].length / HYBRID; const gen = HORIZON / TOKEN;
+    // The roots in the world: the place each person was last recentred on added back.
+    let roots: Vec<Vec<f64>> = [];
+    for (const i of range(0, b)) {
+        const all = p.tokens[i]; let r: Vec<f64> = [];
+        for (const k of range(0, tokens)) {
+            for (const f of range(0, TOKEN)) {
+                const at = k * HYBRID + f * ROOT;
+                r.push(self.norm(0, self.raw(0, all[at]) + p.center[i][0])); r.push(all[at + 1]);
+                r.push(self.norm(2, self.raw(2, all[at + 2]) + p.center[i][1])); r.push(all[at + 3]); r.push(all[at + 4]);
+            }
+        }
+        roots.push(r);
+    }
+    let out: Vec<Vec<f64>> = []; for (const _ of range(0, b)) { out.push([]); }
+    for (let k0: i64 = since / HORIZON * gen; k0 < tokens; k0 += gen) {
+        const k1 = Math.minI64(k0 + gen, tokens); const h0 = Math.maxI64(0, k0 - HISTORY / TOKEN); const n = (k1 - h0) * TOKEN;
+        const body = self.decoded(p.tokens.map(a => a.slice(h0 * HYBRID, k1 * HYBRID)), roots.map(r => r.slice(h0 * TOKEN * ROOT, k1 * TOKEN * ROOT)));
+        for (const i of range(0, b)) {
+            for (const f of range((k0 - h0) * TOKEN, n)) {
+                for (const k of range(0, ROOT)) { out[i].push(self.raw(k, roots[i][(h0 * TOKEN + f) * ROOT + k])); }
+                for (const k of range(0, BODY)) { out[i].push(self.raw(ROOT + LOCAL + k, body[(i * n + f) * BODY + k])); }
+            }
+        }
+    }
+    return out;
+}
+/** The bodies ([b x frames x BODY], normalized) the decoder gives b people's tokens `tokens` (each t tokens) with
+ * their global roots `roots`, in one batch. */
+function Ardy.decoded(self: Ardy, tokens: Vec<Vec<f64>>, roots: Vec<Vec<f64>>): Vec<f32> {
+    const b = tokens.length; const t = tokens[0].length / HYBRID; const g: Option<Gpu> = self.gpu;
+    let latents: Vec<f32> = []; let cond: Vec<f32> = [];
+    for (const i of range(0, b)) {
+        const local = self.localRoots(roots[i]);
+        for (const k of range(0, t)) {
+            for (const j of range(0, LATENT)) {
+                const s = Math.sqrt(self.latentStd[j] * self.latentStd[j] + 1.0e-5);
+                latents.push(Math.round(Math.min(Math.max(tokens[i][k * HYBRID + ROOTS + j] * s + self.latentMean[j], -1.0), 1.0) * HALF) / HALF);
+            }
+            for (const v of local.slice(k * TOKEN * LOCAL, (k + 1) * TOKEN * LOCAL)) { cond.push(v); }
+        }
+    }
+    const h = self.decIn.of(TensorCore.placedOn(TensorCore.fromData([b * t, LATENT], latents), g));
+    const joined = TensorCore.concat([h, TensorCore.placedOn(TensorCore.fromData([b * t, TOKEN * LOCAL], cond), g)], 1);
+    let rows = self.decCond.of(joined).relu().reshape([b, t, DEC_WIDTH]).add(self.decPlaces.rows(0, t).contiguous().reshape([1, t, DEC_WIDTH]))
+        .reshape([b * t, DEC_WIDTH]);
+    for (const l of self.decLayers) { rows = l.of(rows, b, t, true); }
+    const pose = self.decOut.of(rows).flat();
+    // A frame's pose: its local root (left out), then its body.
+    let out: Vec<f32> = [];
+    for (const f of range(0, b * t * TOKEN)) { for (const k of range(0, BODY)) { out.push(pose[f * (LOCAL + BODY) + LOCAL + k]); } }
+    return out;
+}

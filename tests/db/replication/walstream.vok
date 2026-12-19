@@ -1,0 +1,581 @@
+import {semanticKind} from "@vok/model/error";
+// Recovery IO is bounded independently of WAL size; short reads and errors never certify a tail.
+import {Dir, IoError, READ} from "vok/system";
+import * as Task from "vok/task";
+import {expect} from "vok/test";
+import * as Memory from "vok/memory";
+import {Disk, File, Entries, Resources, ResourceContext, resources, diskOf} from "../../../storage/disk.vok";
+import {openLog, frame, fileName} from "../../../db/core/log.vok";
+import {
+    budgetedFileReader, readResources, encodedParts, ENCODED_CHUNK_BYTES, writeVarint
+} from "@vok/storage/codec";
+import {frameHeadParts} from "../../../db/core/log.vok";
+import {Engine, StorageContext, storageContext, openWithContext, detached} from "../../../db/core/engine.vok";
+import {engineOn, HELD_MEMORY} from "../stored.vok";
+import {Database} from "../../../db/database.vok";
+import {Schema} from "@vok/model/value";
+import {failingReadDisk, budget, setBudget} from "../disk.vok";
+import {writeHistory} from "../../../db/core/history.vok";
+
+type Observed = {
+    inner: Disk;
+    maximum: Task.Cell<i64>;
+    calls: Task.Cell<i64>;
+    syncs: Task.Cell<i64>;
+    opens: Task.Cell<i64>;
+    closes: Task.Cell<i64>;
+    short: i64;
+    emptyAt: i64;
+};
+type ObservedFile = {
+    inner: File;
+    maximum: Task.Cell<i64>;
+    calls: Task.Cell<i64>;
+    syncs: Task.Cell<i64>;
+    closes: Task.Cell<i64>;
+    short: i64;
+    emptyAt: i64;
+};
+function observed(dir: Dir, short: i64, emptyAt: i64): Observed {
+    return {
+        inner: diskOf(dir),
+        maximum: Task.cell<i64>(0),
+        calls: Task.cell<i64>(0),
+        syncs: Task.cell<i64>(0),
+        opens: Task.cell<i64>(0),
+        closes: Task.cell<i64>(0),
+        short: short,
+        emptyAt: emptyAt
+    };
+}
+function Observed.list(self: Observed, path: string): Vec<string> throws IoError { return self.inner.list(path); }
+function Observed.entries(self: Observed, path: string): Entries throws IoError { return self.inner.entries(path); }
+function Observed.open(self: Observed, path: string, mode: i64): File throws IoError {
+    const inner = self.inner.open(path, mode);
+    self.opens.store(self.opens.load() + 1);
+    const out: ObservedFile = {
+        inner: inner,
+        maximum: self.maximum,
+        calls: self.calls,
+        syncs: self.syncs,
+        closes: self.closes,
+        short: self.short,
+        emptyAt: self.emptyAt
+    };
+    return out;
+}
+function Observed.readFile(self: Observed, path: string): bytes throws IoError { return self.inner.readFile(path); }
+function Observed.replaceFile(self: Observed, path: string, data: bytes): i64 throws IoError {
+    return self.inner.replaceFile(path, data);
+}
+function Observed.replaceRange(
+    self: Observed, path: string, source: File, start: i64, length: i64, windowBytes: i64
+): i64 throws IoError {
+    return self.inner.replaceRange(path, source, start, length, windowBytes);
+}
+function Observed.remove(self: Observed, path: string): bool throws IoError { return self.inner.remove(path); }
+function Observed.link(self: Observed, from: string, to: string): bool throws IoError {
+    return self.inner.link(from, to);
+}
+function Observed.sync(self: Observed): bool throws IoError {
+    self.syncs.store(self.syncs.load() + 1);
+    return self.inner.sync();
+}
+function ObservedFile.readMany(self: ObservedFile, parts: Vec<i64>): bytes throws IoError {
+    return self.inner.readMany(parts);
+}
+function ObservedFile.readAt(self: ObservedFile, at: i64, count: i64): bytes throws IoError {
+    if (count > self.maximum.load()) { self.maximum.store(count); }
+    self.calls.store(self.calls.load() + 1);
+    if (self.emptyAt >= 0 && at >= self.emptyAt) { return b""; }
+    let n = count;
+    if (self.short > 0 && n > self.short) { n = self.short; }
+    return self.inner.readAt(at, n);
+}
+function ObservedFile.writeAt(self: ObservedFile, at: i64, data: bytes): i64 throws IoError {
+    return self.inner.writeAt(at, data);
+}
+function ObservedFile.truncate(self: ObservedFile, n: i64): i64 throws IoError { return self.inner.truncate(n); }
+function ObservedFile.sync(self: ObservedFile): bool throws IoError {
+    self.syncs.store(self.syncs.load() + 1);
+    return self.inner.sync();
+}
+function ObservedFile.size(self: ObservedFile): i64 throws IoError { return self.inner.size(); }
+function ObservedFile.last(self: ObservedFile): bool { return self.inner.last(); }
+function ObservedFile.dispose(self: ObservedFile): bool {
+    const closed = self.inner.dispose();
+    if (closed) { self.closes.store(self.closes.load() + 1); }
+    return closed;
+}
+function readError<T>(run: () => T throws IoError, code: i64): void {
+    try { run(); expect(false).toBe(true); } catch (e) { expect(e.code).toEqual(code); }
+}
+function readLimit(scope: Ref<Resources>, limit: i64): void {
+    let credits = Memory.load(scope);
+    credits.limit(limit, 0);
+    Memory.store(scope, credits);
+}
+/** One actor ledger admits the selected windows before IO; refusal never downsizes them. */
+function readerAdmission(base: Dir): void {
+    base.makeDir("wal-admission");
+    const dir = base.sub("wal-admission");
+    const raw = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz";
+    dir.replaceFile("bytes", raw);
+    const scope = Memory.create<Resources>(resources(32768, 0, 8));
+    const baseline = Memory.load(scope).usage().memory;
+    const disk = observed(dir, 0, -1);
+    const file = disk.open("bytes", READ);
+    let r = budgetedFileReader(file, 0, raw.length, false, scope, 64);
+    expect(disk.calls.load()).toBe(0);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline + 1280);
+    expect(r.windowBytes).toBe(64);
+    expect(r.take(10)).toEqual(raw.slice(0, 10));
+    expect(r.data.length <= 64).toBe(true);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline + 1320);
+    let index = r.view(20, 16);
+    expect(!index.bad).toBe(true);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline + 2600);
+    expect(index.take(16)).toEqual(raw.slice(20, 36));
+    index.dispose()!;
+    expect(Memory.load(scope).usage().memory).toEqual(baseline + 1320);
+    expect(r.take(1)).toEqual(raw.slice(10, 11));
+    r.dispose()!;
+    r.dispose()!;
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    expect(file.dispose()).toBe(true);
+    // Factory refusal performs no read and retains the caller's file ownership.
+    const blockedFile = disk.open("bytes", READ);
+    const calls = disk.calls.load();
+    readError(() => budgetedFileReader(blockedFile, 0, raw.length, true, scope, 8192), -12);
+    expect(disk.calls.load()).toEqual(calls);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    expect(blockedFile.readExact(0, 1)).toEqual(b"a");
+    expect(blockedFile.dispose()).toBe(true);
+    const limitedFile = disk.open("bytes", READ);
+    let limited = budgetedFileReader(limitedFile, 0, raw.length, true, scope, 64);
+    readLimit(scope, baseline + 1280);
+    const pressureCalls = disk.calls.load();
+    expect(limited.take(1)).toEqual(b"");
+    expect(limited.error!.code).toBe(-12);
+    expect(disk.calls.load()).toEqual(pressureCalls);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline + 1280);
+    limited.dispose()!;
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    readLimit(scope, 32768);
+    // A view needs its own window credit from the same ledger; no unadmitted fallback.
+    const viewFile = disk.open("bytes", READ);
+    let parent = budgetedFileReader(viewFile, 0, raw.length, true, scope, 64);
+    readLimit(scope, baseline + 1280);
+    let refused = parent.view(0, 8);
+    expect(parent.bad && refused.bad).toBe(true);
+    expect(parent.error!.code).toBe(-12);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline + 1280);
+    refused.dispose()!;
+    parent.dispose()!;
+    readLimit(scope, 32768);
+    // Opaque lease generations fence copied aliases before either read IO or descriptor close.
+    const aliasFile = disk.open("bytes", READ);
+    let owner = budgetedFileReader(aliasFile, 0, raw.length, true, scope, 64);
+    let alias = owner;
+    let viewAlias = owner;
+    owner.dispose()!;
+    const aliasCalls = disk.calls.load();
+    expect(alias.take(1)).toEqual(b"");
+    expect(alias.error!.code).toBe(-116);
+    let aliasCode = 0;
+    try { alias.dispose(); } catch (e) { aliasCode = e.code; }
+    expect(aliasCode).toEqual(-116);
+    let staleView = viewAlias.view(0, 1);
+    expect(staleView.bad).toBe(true);
+    expect(staleView.error!.code).toBe(-116);
+    staleView.dispose()!;
+    let viewCode = 0;
+    try { viewAlias.dispose(); } catch (e) { viewCode = e.code; }
+    expect(viewCode).toEqual(-116);
+    expect(disk.calls.load()).toEqual(aliasCalls);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    const copiedFile = disk.open("bytes", READ);
+    let growing = budgetedFileReader(copiedFile, 0, raw.length, true, scope, 64);
+    let earlier = growing;
+    expect(growing.take(32)).toEqual(raw.slice(0, 32));
+    expect(Memory.load(scope).usage().memory).toEqual(baseline + 1408);
+    expect(earlier.take(1)).toEqual(b"a");
+    expect(Memory.load(scope).usage().memory).toEqual(baseline + 1408);
+    growing.dispose()!;
+    let earlierCode = 0;
+    try { earlier.dispose(); } catch (e) { earlierCode = e.code; }
+    expect(earlierCode).toEqual(-116);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    // IO refusal retains its original error, then releases the admitted live buffers.
+    const allowance = budget(0);
+    const broken = failingReadDisk(dir, allowance).open("bytes", READ);
+    let fault = budgetedFileReader(broken, 0, raw.length, true, scope, 64);
+    expect(fault.take(1)).toEqual(b"");
+    expect(fault.error!.code).toBe(-5);
+    fault.dispose()!;
+    expect(fault.error!.code).toBe(-5);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    // Canonical short IO still makes progress within the exact selected window.
+    const short = observed(dir, 3, -1);
+    const shortFile = short.open("bytes", READ);
+    let small = budgetedFileReader(shortFile, 0, raw.length, true, scope, 16);
+    expect(small.take(raw.length)).toEqual(raw);
+    expect(!small.bad && small.data.length <= 16).toBe(true);
+    small.dispose()!;
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    dir.dispose();
+}
+function encodedContracts(body: bytes): void {
+    let parts = encodedParts();
+    parts.append(body.slice(0, 65535));
+    const retained = parts;
+    parts.append(body.slice(65535, 131089));
+    expect(parts.length).toBe(131089);
+    for (const i of range(0, parts.data.length)) {
+        expect(parts.data[i].length <= ENCODED_CHUNK_BYTES).toBe(true);
+        if (i + 1 < parts.data.length) { expect(parts.data[i].length).toEqual(ENCODED_CHUNK_BYTES); }
+    }
+    let cross = parts.reader(65530, 32);
+    expect(cross.take(32)).toEqual(body.slice(65530, 65562));
+    expect(cross.done() && !cross.bad).toBe(true);
+    cross.dispose()!;
+    let original = retained.reader(0, retained.length);
+    expect(original.take(retained.length)).toEqual(body.slice(0, 65535));
+    original.dispose()!;
+    let pin = parts.reader(0, parts.length);
+    parts.truncate(65537);
+    parts.append(b"new");
+    expect(parts.length).toBe(65540);
+    let replaced = parts.reader(65535, 5);
+    expect(replaced.take(5)).toEqual(body.slice(65535, 65537) + b"new");
+    replaced.dispose()!;
+    expect(pin.take(131089)).toEqual(body.slice(0, 131089));
+    pin.dispose()!;
+    parts.truncate(0);
+    expect(parts.data.length).toBe(0);
+    parts.append(b"again");
+    let restarted = parts.reader(0, 5);
+    expect(restarted.take(5)).toEqual(b"again");
+    restarted.dispose()!;
+    let integers = encodedParts();
+    integers.append(body.slice(0, 65535));
+    let number = b"";
+    writeVarint(number, 300);
+    integers.append(number);
+    let zigzag = integers.reader(65535, number.length);
+    expect(zigzag.varint()).toBe(300);
+    expect(zigzag.done() && !zigzag.bad).toBe(true);
+    zigzag.dispose()!;
+    const head = b"header";
+    const a = body.slice(0, 65535);
+    const b = body.slice(65535, 131089);
+    let expected = b"";
+    frame(expected, head + a + b);
+    const sealed = frameHeadParts(head, [[a], [b]]) + a + b;
+    expect(sealed).toEqual(expected);
+}
+function opSavepoints(e: mut Database, payload: bytes): void {
+    let tx = e.e.begin();
+    for (const i of range(0, 160)) { e.e.put(tx, "wide", [{ kind: "int", v: i }, { kind: "blob", v: payload }]); }
+    const saved = tx.ops.length; const byteCut = tx.ops.byteLength(); const retained = tx;
+    for (const i of range(160, 320)) { e.e.put(tx, "wide", [{ kind: "int", v: i }, { kind: "blob", v: payload }]); }
+    expect(tx.ops.byteLength() > 2 * ENCODED_CHUNK_BYTES).toBe(true);
+    e.e.truncate(tx, saved);
+    expect(tx.ops.byteLength()).toEqual(byteCut);
+    for (const part of tx.ops.encoded.data) { expect(part.length <= ENCODED_CHUNK_BYTES).toBe(true); }
+    e.e.put(tx, "wide", [{ kind: "int", v: 999 }, { kind: "blob", v: b"replacement" }]);
+    expect(e.get(tx, "wide", { kind: "int", v: 200 })).toBeUndefined();
+    expect(e.get(tx, "wide", { kind: "int", v: 999 })!).toEqual(
+        [{ kind: "int", v: 999 }, { kind: "blob", v: b"replacement" }]
+    );
+    expect(retained.ops.length).toEqual(saved);
+    expect(retained.ops.byteLength()).toEqual(byteCut);
+    const matched = retained.ops.at(saved - 1);
+    switch (matched.kind) {
+        case "put": {
+            const name = matched.table;
+            const row = matched.row;
+            expect(name).toBe("wide");
+            expect(row).toEqual([{ kind: "int", v: 159 }, { kind: "blob", v: payload }]);
+            break;
+        }
+        case "delete": { expect(false).toBe(true); break; }
+        case "schema": { expect(false).toBe(true); break; }
+        case "drop": { expect(false).toBe(true); break; }
+        case "object": { expect(false).toBe(true); break; }
+    }
+    e.e.abandon(tx);
+}
+function wideJournal(e: mut Engine, after: i64, sequence: i64, payload: bytes): void {
+    const rows = e.changes("wide", after, "", { kind: "null" }, 4096);
+    expect(rows.length).toBe(2048);
+    for (const i of range(0, rows.length)) {
+        expect(rows[i].lsn).toEqual(sequence);
+        expect(!rows[i].deleted).toBe(true);
+        expect(rows[i].key).toEqual({ kind: "int", v: i });
+        expect(rows[i].row).toEqual([{ kind: "int", v: i }, { kind: "blob", v: payload }]);
+    }
+}
+/** The 2048 rows of table wide, each read through STORAGE. */
+function sameWide(e: mut Engine, storage: mut StorageContext, payload: bytes): void {
+    let read = e.begin();
+    for (const i of range(0, 2048)) {
+        let row = e.getWithContext(read, "wide", { kind: "int", v: i }, storage, 1048576)! ;
+        expect(row.values).toEqual([{ kind: "int", v: i }, { kind: "blob", v: payload }]);
+        let context: ResourceContext = { kind: "scoped", scope: storage.scope };
+        row.closeContext(context);
+    }
+    e.abandon(read);
+}
+/** The stored open of DIR reads its log in windows of the storage's page (2048 bytes); a refused open releases its credits
+ * and handles. */
+function admittedRecovery(dir: Dir, payload: bytes, cut: i64): void {
+    const scope = Memory.create<Resources>(resources(16777216, 4194304, 64));
+    const baseline = Memory.load(scope).usage().memory;
+    const context = readResources(scope, 2048);
+    const disk = observed(dir, 0, -1);
+    let storage = storageContext(disk, scope, 4, 2048);
+    let inspected = openWithContext(storage, false).engine;
+    expect(inspected.clock).toEqual(cut);
+    expect(disk.syncs.load()).toBe(0);
+    expect(disk.maximum.load() <= 2048).toBe(true);
+    sameWide(inspected, storage, payload);
+    inspected.closeWithStorage(storage.pending);
+    storage.close(inspected);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    expect(disk.opens.load()).toEqual(disk.closes.load());
+    const raw = dir.readFile(fileName(0));
+    // With no room past the storage's own credits the open is refused, and it releases every handle and credit.
+    const blocked = observed(dir, 0, -1);
+    storage = storageContext(blocked, scope, 4, 2048);
+    const held = Memory.load(scope).usage().memory;
+    readLimit(scope, held);
+    let refused = false;
+    try { openWithContext(storage, true); } catch { refused = true; }
+    expect(refused).toBe(true);
+    storage.retryOpeningCleanup();
+    storage.close(detached());
+    readLimit(scope, 16777216);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    expect(blocked.opens.load()).toEqual(blocked.closes.load());
+    expect(blocked.syncs.load()).toBe(0);
+    expect(dir.readFile(fileName(0))).toEqual(raw);
+    let fault = observed(dir, 0, -1);
+    fault.inner = failingReadDisk(dir, budget(2));
+    storage = storageContext(fault, scope, 4, 2048);
+    try { openWithContext(storage, true); expect(false).toBe(true); } catch (error) {
+        expect(semanticKind(error)).toBe("io");
+        expect(error.message).toContain("i/o error");
+    }
+    storage.retryOpeningCleanup();
+    storage.close(detached());
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    expect(fault.opens.load()).toEqual(fault.closes.load());
+    expect(dir.readFile(fileName(0))).toEqual(raw);
+    const recovered = observed(dir, 0, -1);
+    storage = storageContext(recovered, scope, 4, 2048);
+    let opened = openWithContext(storage, true).engine;
+    expect(opened.clock).toEqual(cut);
+    expect(recovered.syncs.load() > 0 && recovered.maximum.load() <= 2048).toBe(true);
+    sameWide(opened, storage, payload);
+    opened.closeWithStorage(storage.pending);
+    storage.close(opened);
+    expect(recovered.opens.load()).toEqual(recovered.closes.load());
+    // Caller scope is reused for a second explicit scan; it is never embedded in Engine.
+    const verified = openLog(recovered, 0, false, context);
+    let cursor = verified.cursor();
+    while (true) {
+        const next = verified.log.nextRange(cursor, context);
+        if (next === undefined) { break; }
+        let r = verified.log.frameReader(next, context);
+        expect(r.take(1).length === 1 && !r.bad).toBe(true);
+        r.dispose()!;
+    }
+    verified.log.dispose();
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    expect(recovered.opens.load()).toEqual(recovered.closes.load());
+}
+function admittedRanges(base: Dir): void {
+    base.makeDir("wal-range-admission");
+    const dir = base.sub("wal-range-admission");
+    let first = b"";
+    frame(first, b"first");
+    let last = b"";
+    frame(last, b"last");
+    dir.replaceFile(fileName(0), first);
+    dir.replaceFile(fileName(first.length), last);
+    const scope = Memory.create<Resources>(resources(8192, 0, 8));
+    const baseline = Memory.load(scope).usage().memory;
+    const context = readResources(scope, 64);
+    const disk = observed(dir, 0, -1);
+    const opened = openLog(disk, 0, false, context);
+    expect(opened.records).toBe(2);
+    expect(disk.opens.load() - disk.closes.load()).toBe(1);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    let cursor = opened.cursor();
+    const range = opened.log.nextRange(cursor, context)!;
+    readLimit(scope, baseline);
+    const calls = disk.calls.load();
+    readError(() => opened.log.frameReader(range, context), -12);
+    expect(disk.calls.load()).toEqual(calls);
+    expect(disk.opens.load() - disk.closes.load()).toBe(1);
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    readLimit(scope, 8192);
+    let r = opened.log.frameReader(range, context);
+    expect(r.take(range.length)).toEqual(b"first");
+    r.dispose()!;
+    expect(disk.opens.load() - disk.closes.load()).toBe(1);
+    opened.log.dispose();
+    expect(disk.opens.load()).toEqual(disk.closes.load());
+    expect(Memory.load(scope).usage().memory).toEqual(baseline);
+    dir.dispose();
+}
+export function walStreaming(base: Dir): void {
+    readerAdmission(base);
+    admittedRanges(base);
+    base.makeDir("wal-window");
+    const dir = base.sub("wal-window");
+    let body = b"";
+    for (const i of range(0, 1048576 + 33)) { body.push(97u + u64(i % 23)); }
+    let raw = b"";
+    frame(raw, body);
+    const second = raw.length;
+    frame(raw, b"last");
+    dir.replaceFile(fileName(0), raw);
+    encodedContracts(body);
+    const disk = observed(dir, 0, -1);
+    const opened = openLog(disk, 0, false, undefined);
+    expect(opened.records).toBe(2);
+    expect(disk.syncs.load()).toBe(0);
+    expect(disk.maximum.load() <= 1048576).toBe(true);
+    let cursor = opened.cursor();
+    const first = opened.log.nextRange(cursor, undefined)!;
+    expect(first.length).toEqual(body.length);
+    let r = opened.log.frameReader(first, undefined);
+    let at: i64 = 0;
+    while (at < first.length) {
+        let n = first.length - at;
+        if (n > 8191) { n = 8191; }
+        expect(r.take(n)).toEqual(body.slice(at, at + n));
+        expect(r.data.length <= 1048576).toBe(true);
+        at += n;
+    }
+    expect(r.done() && !r.bad).toBe(true);
+    try { r.dispose(); } catch {}
+    const tail = opened.log.nextRange(cursor, undefined)!;
+    expect(tail.lsn).toEqual(second);
+    expect(opened.log.nextRange(cursor, undefined)).toBeUndefined();
+    opened.log.dispose();
+    // A zero tail (written ahead, File.writeAhead) ends the log; it is scanned once forward rather than rereading a window per
+    // candidate byte.
+    let zero = raw;
+    for (const i of range(0, 1048576 + 19)) { zero.push(0u); }
+    dir.replaceFile(fileName(0), zero);
+    const damaged = observed(dir, 0, -1);
+    const found = openLog(damaged, 0, false, undefined);
+    expect(found.torn).toBe(0);
+    expect(found.records).toBe(2);
+    // Canonical File.readExact splits a window into64KiB requests; calls scale with those
+    // few scan/CRC passes, not with the million individual zero-header candidates.
+    expect(damaged.calls.load() <= 8 * (zero.length / 65536 + 1) + 16).toBe(true);
+    expect(dir.readFile(fileName(0))).toEqual(zero);
+    found.log.dispose();
+    const repaired = openLog(diskOf(dir), 0, true, undefined);
+    expect(repaired.torn).toBe(0);
+    expect(repaired.log.end).toEqual(raw.length);
+    repaired.log.dispose();
+    expect(dir.readFile(fileName(0))).toEqual(zero);
+    dir.replaceFile(fileName(0), raw);
+    // Premature EOF is a read error even at the last frame; neither inspect nor repair truncates.
+    const stopped = observed(dir, 0, 8);
+    try {
+        const o = openLog(stopped, 0, true, undefined);
+        o.log.dispose(); expect(false).toBe(true);
+    } catch (e) { expect(e.message()).toContain("i/o error"); }
+    expect(dir.readFile(fileName(0))).toEqual(raw);
+    base.makeDir("wal-short");
+    const shortDir = base.sub("wal-short");
+    let small = b"";
+    frame(small, b"one");
+    frame(small, b"two");
+    shortDir.replaceFile(fileName(0), small);
+    const short = observed(shortDir, 3, -1);
+    const recovered = openLog(short, 0, true, undefined);
+    expect(recovered.records).toBe(2);
+    let shortCursor = recovered.cursor();
+    const range = recovered.log.nextRange(shortCursor, undefined)!;
+    let shortReader = recovered.log.frameReader(range, undefined);
+    expect(shortReader.take(range.length)).toEqual(b"one");
+    expect(!shortReader.bad).toBe(true);
+    try { shortReader.dispose(); } catch {}
+    recovered.log.dispose();
+    // Reader-stage IO preserves its original error after scan already verified the bytes.
+    const allowance = budget(100);
+    const verified = openLog(failingReadDisk(shortDir, allowance), 0, true, undefined);
+    let faultCursor = verified.cursor();
+    const faultRange = verified.log.nextRange(faultCursor, undefined)!;
+    let faultReader = verified.log.frameReader(faultRange, undefined);
+    setBudget(allowance, 0);
+    expect(faultReader.take(1)).toEqual(b"");
+    expect(faultReader.bad && faultReader.error !== undefined).toBe(true);
+    expect(faultReader.error!.code).toBe(-5);
+    try { faultReader.dispose(); } catch {}
+    verified.log.dispose();
+    expect(shortDir.readFile(fileName(0))).toEqual(small);
+    // Engine replays many operations without retaining the entire commit or offset array.
+    base.makeDir("wal-engine");
+    const engineDir = base.sub("wal-engine");
+    writeHistory(diskOf(engineDir), new History());
+    let e = engineOn(diskOf(engineDir), HELD_MEMORY);
+    let tx = e.e.begin();
+    const schema: Schema = { name: "wide", columns: [
+        {
+            name: "id",
+            ty: { kind: "int" },
+            nullable: false,
+            declared: "INTEGER",
+            default: "",
+            fill: { kind: "int", v: 0 }
+        },
+        {
+            name: "payload",
+            ty: { kind: "blob" },
+            nullable: false,
+            declared: "BYTEA",
+            default: "",
+            fill: { kind: "blob", v: b"" }
+        }
+    ], keys: [0], indexes: [] };
+    e.e.define(tx, schema);
+    e.commit(tx);
+    e.sync();
+    const payload = body.slice(0, 1024);
+    opSavepoints(e, payload);
+    const start = e.e.committed;
+    tx = e.e.begin();
+    for (const i of range(0, 2048)) { e.e.put(tx, "wide", [{ kind: "int", v: i }, { kind: "blob", v: payload }]); }
+    const sequence = e.commit(tx);
+    for (const piece of e.e.pending) { expect(piece.length <= 1048576).toBe(true); }
+    e.sync();
+    const cut = e.e.clock;
+    wideJournal(e.e, start, sequence, payload);
+    e.dispose();
+    admittedRecovery(engineDir, payload, cut);
+    const engineDisk = observed(engineDir, 0, -1);
+    e = engineOn(engineDisk, HELD_MEMORY);
+    expect(e.e.clock).toEqual(cut);
+    expect(engineDisk.maximum.load() <= 1048576).toBe(true);
+    expect(engineDisk.syncs.load() > 0).toBe(true);
+    let read = e.e.begin();
+    for (const i of range(0, 2048)) {
+        expect(e.get(read, "wide", { kind: "int", v: i })!).toEqual(
+            [{ kind: "int", v: i }, { kind: "blob", v: payload }]
+        );
+    }
+    e.e.abandon(read);
+    wideJournal(e.e, start, sequence, payload);
+    e.dispose();
+    engineDir.dispose();
+    shortDir.dispose();
+    dir.dispose();
+}

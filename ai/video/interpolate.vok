@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/video/interpolate: frame interpolation.
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import {native, Native, Ledger} from "vok/native";
+import {Track} from "vok/mp4";
+import {Encoder, encoder, nv12Kernel} from "@vok/hw/codec";
+
+// ---- Frame interpolation ------------------------------------------------------------------------------------------
+// NVIDIA's optical flow accelerator (NVOFA: the driver's libnvidia-opticalflow.so.1, its API 2.0, the layouts of
+// nvOpticalFlowCommon.h and nvOpticalFlowCuda.h) gives the motion between two frames on the GPU, each way in its own
+// session (each keeps its own temporal hints). A kernel warps both frames to each time between them and blends them,
+// each side weighted by its nearness in time. The frames go to NV12 and NVENC. No frame leaves the GPU.
+
+const OF_API: i64 = 32;
+// NV_OF_CUDA_API_FUNCTION_LIST: the byte offsets of its functions.
+const OF_CREATE: i64 = 0;
+const OF_INIT: i64 = 8;
+const OF_BUFFER: i64 = 16;
+const OF_POINTER: i64 = 32;
+const OF_STRIDE: i64 = 40;
+const OF_STREAMS: i64 = 48; const OF_EXECUTE: i64 = 56; const OF_FREE: i64 = 64; const OF_DESTROY: i64 = 72;
+/** The qualities of an interpolation, as giz's interpolate-video takes them: the flow's grid (pixels a vector a side)
+ * and the accelerator's effort for each. */
+export function interpolationQualities(): Vec<string> { return ["FAST", "BALANCED", "QUALITY"]; }
+function gridOf(quality: string): i64 { return [4, 2, 1][interpolationQualities().indexOf(quality)]; }
+function effortOf(quality: string): i64 { return [20, 10, 5][interpolationQualities().indexOf(quality)]; }
+/** Whether this host has the optical flow accelerator's library. */
+export function canInterpolate(): bool {
+    return native().open("libnvidia-opticalflow.so.1") !== undefined;
+}
+/** An interpolation before NVENC: each source frame written into `input` (on the GPU: an RGBA image of width x height,
+ * rows of 4 width bytes) and pushed goes to the encoder after `times` - 1 frames made between it and the frame before,
+ * so n frames give (n - 1) times + 1. `close` gives the track. */
+export type Interpolator = {
+    width: i64;
+    height: i64;
+    times: i64;
+    input: Buffer;
+    _gpu: Gpu;
+    _nat: Native;
+    _list: u64;
+    _scratch: u64;
+    _sessions: Vec<u64>;
+    // Of each session (forward, backward): its two luma frames (handle and address) and its flow.
+    _buffers: Vec<u64>;
+    _luma: Vec<u64>;
+    _lumaPitch: Vec<i64>;
+    _flows: Vec<u64>;
+    _flowAt: Vec<u64>;
+    _flowPitch: Vec<i64>;
+    _grid: i64;
+    _frames: Vec<Buffer>;
+    _slot: i64;
+    _blend: Buffer;
+    _encoder: Encoder;
+    _kernels: Vec<u64>;
+    _count: i64;
+    // The sessions, their buffers and the native memory, given back after the GPU's work by dispose or the last copy's
+    // drop.
+    _held: Ledger;
+};
+/** The function at `at` of the accelerator's function list. */
+function Interpolator.fn(self: Interpolator, at: i64): u64 { return self._nat.read(self._list + u64(at), 8).readU64LE(0); }
+/** The function at `at` of the accelerator's function list, called; an error names `what` unless it gives 0. */
+export function Interpolator.call(self: Interpolator, at: i64, what: string, args: Vec<u64>): i64 throws string {
+    const f = self.fn(at);
+    const status = i64(self._nat.call(f, args) & 4294967295u);
+    if (status === 0) { return 0; }
+    const names = [
+        "", "OF_NOT_AVAILABLE", "UNSUPPORTED_DEVICE", "DEVICE_DOES_NOT_EXIST", "INVALID_PTR", "INVALID_PARAM",
+        "INVALID_CALL", "INVALID_VERSION", "OUT_OF_MEMORY", "NOT_INITIALIZED", "UNSUPPORTED_FEATURE", "GENERIC"
+    ];
+    throw `nvof: ${what} returned ${status < names.length ? names[status] : `${status}`}`;
+}
+/** A new accelerator buffer of `session` (NV_OF_BUFFER_DESCRIPTOR: width, height, usage, format), kept for close: its
+ * device address and its rows' pitch in bytes. */
+export function Interpolator.buffer(
+    self: mut Interpolator, session: u64, width: i64, height: i64, usage: i64, format: i64
+): Vec<i64> throws string {
+    let d: bytes = new Array(16).fill(0u);
+    d.setU32LE(0, u64(width)); d.setU32LE(4, u64(height)); d.setU32LE(8, u64(usage)); d.setU32LE(12, u64(format));
+    self._nat.write(self._scratch, d);
+    // NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR.
+    self.call(OF_BUFFER, "buffer", [session, self._scratch, 2u, self._scratch + 16u]);
+    const handle = self._nat.read(self._scratch + 16u, 8).readU64LE(0);
+    self._buffers.push(handle); self._nat.enter(self._held, self.fn(OF_FREE), [handle]);
+    const f = self._nat.read(self._list + u64(OF_POINTER), 8).readU64LE(0);
+    const address = self._nat.call(f, [handle]);
+    self.call(OF_STRIDE, "stride", [handle, self._scratch]);
+    return [i64(handle), i64(address), i64(self._nat.read(self._scratch, 4).readU32LE(0))];
+}
+/** An interpolator of width x height frames at `fps` into a `codec` track at `fps` x `times` (2 to 8; NVENC at constant
+ * quality `quality`, as encoder), its flow of `effort` (interpolationQualities). An error says when the driver has no
+ * optical flow accelerator (libnvidia-opticalflow.so.1) or the GPU has none. */
+export function interpolator(
+    gpu: Gpu, width: i64, height: i64, fps: i64, times: i64, effort: string, quality: i64, codec: string
+): Interpolator throws string {
+    if (gpu.kind !== "cuda") { throw "nvof: NVIDIA GPUs only"; }
+    if (times < 2 || times > 8) { throw `interpolate: ${times} times is not 2 to 8`; }
+    if (!interpolationQualities().includes(effort)) {
+        throw `interpolate: the quality ${effort} is not FAST, BALANCED or QUALITY`;
+    }
+    const nat = native();
+    const found = nat.open("libnvidia-opticalflow.so.1");
+    if (found === undefined) {
+        throw "nvof: no libnvidia-opticalflow.so.1 (the NVIDIA driver's optical flow)";
+    }
+    const cudaLib = nat.open("libcuda.so.1") ?? nat.open("nvcuda.dll") ?? nat.open("C:/Windows/System32/nvcuda.dll");
+    const held = nat.ledger(cudaLib?.symbol("cuCtxSynchronize") ?? 0u);
+    const list = nat.allocate(96); nat.enter(held, nat.freeRelease(), [list]);
+    let zero: bytes = new Array(96).fill(0u);
+    nat.write(list, zero);
+    // The largest use: the execute parameters (56 and 24 bytes).
+    const scratch = nat.allocate(80); nat.enter(held, nat.freeRelease(), [scratch]);
+    const size = 4 * width * height;
+    let x: Interpolator = {
+        width: width,
+        height: height,
+        times: times,
+        input: gpu.bytes(size).mapErr(e => e.message),
+        _gpu: gpu,
+        _nat: nat,
+        _list: list,
+        _scratch: scratch,
+        _sessions: [],
+        _buffers: [],
+        _luma: [],
+        _lumaPitch: [],
+        _flows: [],
+        _flowAt: [],
+        _flowPitch: [],
+        _grid: gridOf(effort),
+        _frames: [],
+        _slot: 0,
+        _blend: gpu.bytes(size).mapErr(e => e.message),
+        _encoder: encoder(gpu, codec, width, height, fps * times, quality),
+        _kernels: [
+            gpu.compile("video luma", (): Kernel => lumaKernel()),
+            gpu.compile("video between", (): Kernel => betweenKernel()),
+            gpu.compile("video nv12 rgba", (): Kernel => nv12Kernel(true))
+        ],
+        _count: 0,
+        _held: held
+    };
+    try { x.started(effort); } catch (m) { x.dispose(); throw m; }
+    let second: Option<Buffer> = undefined;
+    try { const got = gpu.bytes(size); second = got; } catch (e) { x.dispose(); throw e.message; }
+    x._frames = [x.input, second!];
+    return x;
+}
+/** The two sessions on the GPU's context and stream, with their buffers. */
+function Interpolator.started(self: mut Interpolator, effort: string): i64 throws string {
+    const nat = self._nat;
+    const lib = nat.open("libnvidia-opticalflow.so.1")!;
+    if ((nat.call(lib.symbol("NvOFAPICreateInstanceCuda")!, [u64(OF_API), self._list]) & 4294967295u) !== 0u) {
+        throw "nvof: NvOFAPICreateInstanceCuda failed (a driver without optical flow API 2.0)";
+    }
+    const cuda = (nat.open("libcuda.so.1") ?? nat.open("nvcuda.dll") ?? nat.open("C:/Windows/System32/nvcuda.dll"))!;
+    nat.call(cuda.symbol("cuCtxGetCurrent")!, [self._scratch]);
+    const context = nat.read(self._scratch, 8).readU64LE(0);
+    const grid = self._grid;
+    for (const _ of range(0, 2)) {
+        self.call(OF_CREATE, "create", [context, self._scratch]);
+        const session = nat.read(self._scratch, 8).readU64LE(0);
+        self._sessions.push(session); nat.enter(self._held, self.fn(OF_DESTROY), [session]);
+        // NV_OF_INIT_PARAMS: width, height, output grid, hint grid, mode (optical flow), effort.
+        let p: bytes = new Array(48).fill(0u);
+        p.setU32LE(0, u64(self.width));
+        p.setU32LE(4, u64(self.height));
+        p.setU32LE(8, u64(grid));
+        p.setU32LE(12, u64(grid));
+        p.setU32LE(16, 1u); p.setU32LE(20, u64(effortOf(effort)));
+        nat.write(self._scratch, p);
+        self.call(OF_INIT, `init (grid ${grid})`, [session, self._scratch]);
+        self.call(OF_STREAMS, "streams", [session, self._gpu.stream(), self._gpu.stream()]);
+        for (const slot of range(0, 2)) {
+            // Input, GRAYSCALE8 (slot 0 and 1).
+            const b = self.buffer(session, self.width, self.height, 1, 1);
+            self._luma.push(u64(b[1])); self._lumaPitch.push(b[2]);
+        }
+        // Output, SHORT2 (a vector of S10.5 x and y each grid x grid pixels).
+        const f = self.buffer(session, (self.width + grid - 1) / grid, (self.height + grid - 1) / grid, 2, 5);
+        self._flows.push(u64(f[0])); self._flowAt.push(u64(f[1])); self._flowPitch.push(f[2] / 4);
+    }
+    return 0;
+}
+/** Session `s`'s flow from luma frame `from` to luma frame `to` (NV_OF_EXECUTE_INPUT_PARAMS, OUTPUT_PARAMS). */
+function Interpolator.flow(self: mut Interpolator, s: i64, from: i64, to: i64): i64 throws string {
+    const handles = self._buffers;
+    // Each session's buffers: its two luma frames, then its flow.
+    const lumaOf = (i: i64): u64 => handles[s * 3 + i];
+    let input: bytes = new Array(56).fill(0u);
+    input.setU64LE(0, lumaOf(from)); input.setU64LE(8, lumaOf(to));
+    let output: bytes = new Array(24).fill(0u);
+    output.setU64LE(0, self._flows[s]);
+    self._nat.write(self._scratch, input + output);
+    return self.call(OF_EXECUTE, "execute", [self._sessions[s], self._scratch, self._scratch + 56u]);
+}
+/** The frame in `input` after the frames made between it and the frame before, through the encoder; then `input` is
+ * the other frame buffer. */
+export function Interpolator.push(self: mut Interpolator): void throws string {
+    const gpu = self._gpu; const w = self.width; const h = self.height;
+    const now = self._slot; const before = 1 - now;
+    const blocks = (w * h + 255) / 256;
+    gpu.launch(self._kernels[0], blocks, 256, [
+        self._luma[now], self._luma[2 + now], self._frames[now].address(), u64(w), u64(h), u64(self._lumaPitch[now]),
+        u64(self._lumaPitch[2 + now])
+    ]).mapErr(e => `nvof: ${e.message}`);
+    if (self._count > 0) {
+        self.flow(0, before, now);
+        self.flow(1, now, before);
+        for (const k of range(1, self.times)) {
+            gpu.launch(self._kernels[1], blocks, 256, [
+                self._blend.address(), self._frames[before].address(), self._frames[now].address(), self._flowAt[0],
+                self._flowAt[1], u64(k), u64(self.times), u64(w), u64(h), u64(self._flowPitch[0]),
+                u64(self._flowPitch[1]), u64(self._grid)
+            ]).mapErr(e => `nvof: ${e.message}`);
+            self._encoder.encode(self._kernels[2], self._blend.address(), 0, 1);
+        }
+    }
+    self._encoder.encode(self._kernels[2], self._frames[now].address(), 0, 1);
+    self._count += 1;
+    self._slot = before;
+    self.input = self._frames[before];
+}
+/** The buffer of the next frame: `input`, which each push changes. A caller that kept the first one wrote every
+ * frame there, and each second frame read was the other buffer's bytes, never written. */
+export function Interpolator.frame(self: Interpolator): Buffer { return self.input; }
+/** Frees the sessions and the encoder: the track of the frames pushed. */
+export function Interpolator.dispose(self: mut Interpolator): Track {
+    // The flows and blends in flight read the sessions' buffers: they end first.
+    try { self._gpu.sync(); } catch {}
+    self._nat.close(self._held);
+    self._buffers = []; self._sessions = []; self._list = 0u; self._scratch = 0u;
+    return self._encoder.dispose();
+}
+/** An RGBA image of w x h to its luma (BT.601, full range) in two images of `pitch` bytes a row (one a session). */
+function lumaKernel(): Kernel {
+    let k = K.kernel("luma", 256);
+    const a = k.buffer("a", K.E_U8); const b = k.buffer("b", K.E_U8); const rgba = k.buffer("rgba", K.E_U8);
+    const w = k.scalar("w");
+    const h = k.scalar("h");
+    const pa = k.scalar("pa");
+    const pb = k.scalar("pb");
+    const e = k.global();
+    k.when(k.lt(e, k.mul(w, h)));
+    const y = k.udiv(e, w); const x = k.urem(e, w);
+    const r = channel(k, rgba, e, 0); const g = channel(k, rgba, e, 1); const b2 = channel(k, rgba, e, 2);
+    const luma = k.toByte(k.fma(r, k.float(0.299), k.fma(g, k.float(0.587), k.mul(b2, k.float(0.114)))));
+    k.store(a, k.add(k.mul(y, pa), x), luma);
+    k.store(b, k.add(k.mul(y, pb), x), luma);
+    k.end();
+    return k;
+}
+/** Channel c (F32, 0 to 255) of pixel `at` (I64) of an RGBA image. */
+function channel(k: mut Kernel, image: i64, at: i64, c: i64): i64 {
+    return k.to(K.F32, k.load(image, k.add(k.mul(at, k.long(4)), k.long(c))));
+}
+function lerp(k: mut Kernel, a: i64, b: i64, t: i64): i64 { return k.fma(k.sub(b, a), t, a); }
+/** The corners of the bilinear sample at (px, py) (F32) of a grid of gw x gh (I64), clamped to it: x0, x1, y0, y1
+ * (I64) and the fractions fx, fy (F32). */
+function corners(k: mut Kernel, px: i64, py: i64, gw: i64, gh: i64): Vec<i64> {
+    const zero = k.float(0.0); const one = k.long(1);
+    const gx = k.min(k.max(px, zero), k.to(K.F32, k.sub(gw, one)));
+    const gy = k.min(k.max(py, zero), k.to(K.F32, k.sub(gh, one)));
+    const fx0 = k.floor(gx); const fy0 = k.floor(gy);
+    const x0 = k.to(K.I64, fx0); const y0 = k.to(K.I64, fy0);
+    return [
+        x0, k.min(k.add(x0, one), k.sub(gw, one)), y0, k.min(k.add(y0, one), k.sub(gh, one)), k.sub(gx, fx0),
+        k.sub(gy, fy0)
+    ];
+}
+/** The flow (x, y in pixels, F32) at pixel (px, py) of a flow of a vector each g x g pixels (S10.5 x in the low half
+ * of each I32, y in the high half; rows of `pitch` vectors), bilinear between the vectors' centers. */
+function flowAt(k: mut Kernel, flow: i64, pitch: i64, g: i64, gw: i64, gh: i64, px: i64, py: i64): Vec<i64> {
+    const half = k.float(0.5); const size = k.to(K.F32, g);
+    const c = corners(k, k.sub(k.div(k.add(px, half), size), half), k.sub(k.div(k.add(py, half), size), half), gw, gh);
+    const s = k.int(16);
+    let v: Vec<Vec<i64>> = [];
+    for (const yi of [2, 3]) {
+        for (const xi of [0, 1]) {
+            const word = k.load(flow, k.add(k.mul(c[yi], pitch), c[xi]));
+            v.push([k.to(K.F32, k.shr(k.shl(word, s), s)), k.to(K.F32, k.shr(word, s))]);
+        }
+    }
+    let out: Vec<i64> = [];
+    for (const i of range(0, 2)) {
+        const top = lerp(k, v[0][i], v[1][i], c[4]); const bottom = lerp(k, v[2][i], v[3][i], c[4]);
+        out.push(k.mul(lerp(k, top, bottom, c[5]), k.float(1.0 / 32.0)));
+    }
+    return out;
+}
+/** The red, green and blue (F32, 0 to 255) at (px, py) of an RGBA image of w x h, bilinear, clamped to its edges. */
+function pixelAt(k: mut Kernel, image: i64, w: i64, h: i64, px: i64, py: i64): Vec<i64> {
+    const c = corners(k, px, py, w, h);
+    let out: Vec<i64> = [];
+    for (const i of range(0, 3)) {
+        const top = lerp(
+            k,
+            channel(k, image, k.add(k.mul(c[2], w), c[0]), i),
+            channel(k, image, k.add(k.mul(c[2], w), c[1]), i),
+            c[4]
+        );
+        const bottom = lerp(
+            k,
+            channel(k, image, k.add(k.mul(c[3], w), c[0]), i),
+            channel(k, image, k.add(k.mul(c[3], w), c[1]), i),
+            c[4]
+        );
+        out.push(lerp(k, top, bottom, c[5]));
+    }
+    return out;
+}
+/** The frame at time t = i / m between RGBA images a and b (w x h) from the flow from a to b (`ab`) and from b to a
+ * (`ba`): each pixel p takes a at p + f(t, 0) and b at p + f(t, 1), the flows from time t to each frame estimated from
+ * the two flows at p (Jiang et al., Super SloMo, 2018: f(t, 0) = -(1 - t) t ab + t^2 ba, f(t, 1) = (1 - t)^2 ab -
+ * t (1 - t) ba), each side weighted by its nearness in time. A weight that also falls with each side's forward-backward
+ * flow error (to drop pixels hidden in the other frame) measured worse on every setting (0.3 to 0.6 dB). */
+function betweenKernel(): Kernel {
+    let k = K.kernel("between", 256);
+    const out = k.buffer("out", K.E_U8); const a = k.buffer("a", K.E_U8); const b = k.buffer("b", K.E_U8);
+    const ab = k.buffer("ab", K.E_I32); const ba = k.buffer("ba", K.E_I32);
+    const i = k.scalar("i");
+    const m = k.scalar("m");
+    const w = k.scalar("w");
+    const h = k.scalar("h");
+    const pab = k.scalar("pab");
+    const pba = k.scalar("pba");
+    const g = k.scalar("g");
+    const e = k.global();
+    k.when(k.lt(e, k.mul(w, h)));
+    const gw = k.udiv(k.add(w, k.sub(g, k.long(1))), g); const gh = k.udiv(k.add(h, k.sub(g, k.long(1))), g);
+    const px = k.to(K.F32, k.urem(e, w)); const py = k.to(K.F32, k.udiv(e, w));
+    const t = k.div(k.to(K.F32, i), k.to(K.F32, m)); const s = k.sub(k.float(1.0), t);
+    const f = flowAt(k, ab, pab, g, gw, gh, px, py); const r = flowAt(k, ba, pba, g, gw, gh, px, py);
+    const st = k.mul(s, t); const tt = k.mul(t, t); const ss = k.mul(s, s);
+    let q0: Vec<i64> = []; let q1: Vec<i64> = [];
+    for (const c of range(0, 2)) {
+        const p = c === 0 ? px : py;
+        q0.push(k.add(p, k.fma(tt, r[c], k.neg(k.mul(st, f[c])))));
+        q1.push(k.add(p, k.fma(ss, f[c], k.neg(k.mul(st, r[c])))));
+    }
+    const c0 = pixelAt(k, a, w, h, q0[0], q0[1]); const c1 = pixelAt(k, b, w, h, q1[0], q1[1]);
+    for (const c of range(0, 3)) {
+        const v = lerp(k, c0[c], c1[c], t);
+        k.store(out, k.add(k.mul(e, k.long(4)), k.long(c)), k.toByte(v));
+    }
+    k.store(out, k.add(k.mul(e, k.long(4)), k.long(3)), k.int(255));
+    k.end();
+    return k;
+}

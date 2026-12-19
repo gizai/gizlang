@@ -1,0 +1,831 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// An eviction (Engine.evictCold) releases the columns read back least recently first, one column of a segment at a time: a
+// scan reads every segment, so whole segments by their last read released the columns of the statement that read them.
+import * as Task from "vok/task";
+import {expect, test} from "vok/test";
+import * as Memory from "vok/memory";
+import {StorageContext, Engine, ReadView, detached, evictionShare, releaseGrants} from "../../db/core/engine.vok";
+import {diskOf} from "../../storage/disk.vok";
+import {Conn} from "../../db/sql/conn.vok";
+import {withStored, run, engineOn} from "./stored.vok";
+import {scratch} from "@vok/tools/harness";
+import {connection} from "../../db/sql/session.vok";
+import {Env} from "../../db/sql/exec/execenv.vok";
+import {finite} from "../../db/sql/exec/exec.vok";
+import {rel, out, SCAN} from "../../db/sql/exec/plan.vok";
+import {scanPipe, windowFrom, windowPipe} from "../../db/sql/exec/scan.vok";
+import {emptyCtx} from "../../db/sql/exec/vm.vok";
+import {decodeColumn, DECODE_ROOM} from "../../db/core/segment.vok";
+
+test("index eviction shares past the integer product", () => {
+    expect(evictionShare(8589934592, 4294967296, 17179869184)).toBe(2147483648);
+    expect(evictionShare(17179869184, 8589934592, 17179869184)).toBe(8589934592);
+    expect(evictionShare(0, 8589934592, 17179869184)).toBe(0);
+});
+
+function leastRecent(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE ev (a BIGINT, b BIGINT)",
+                "INSERT INTO ev SELECT x, x * 3 FROM generate_series(1::bigint, 400000::bigint) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        e.evictCold(1);
+        e.cold[0].budget = 67108864; e.cold[0].meter.budget.store(67108864);
+        // a, then b: both kept. Each read has a filter: a whole table's sum comes from the segment heads (zonedAggregates)
+        // and reads no column.
+        expect(run(c, e, storage, policy, budget, "SELECT sum(a) FROM ev WHERE a > 0")).toBe("80000200000\n");
+        expect(run(c, e, storage, policy, budget, "SELECT sum(b) FROM ev WHERE b > 0")).toBe("240000600000\n");
+        const t = e.table("ev")!; let as: i64 = 0; let bs: i64 = 0; let ca: i64 = -1; let cb: i64 = -1;
+        for (const i of range(0, e.tables[t].schema.columns.length)) {
+            const name = e.tables[t].schema.columns[i].name;
+            if (name === "a") { ca = i; }
+            if (name === "b") { cb = i; }
+        }
+        for (const s of e.tables[t].segments) {
+            if (s.cold.length > 0) { as += s.cold[0].heldAt(ca); bs += s.cold[0].heldAt(cb); }
+        }
+        let cold: i64 = 0; for (const s of e.tables[t].segments) { if (s.cold.length > 0) { cold += 1; } }
+        expect(cold > 1 && as > 0 && bs > 0).toBe(true);
+        // A budget of b and half of a: a goes first, from every segment, before any b.
+        e.evictCold(bs + as / 2);
+        let left: i64 = 0;
+        let kept: i64 = 0;
+        for (const s of e.tables[t].segments) {
+            if (s.cold.length > 0) { left += s.cold[0].heldAt(ca); kept += s.cold[0].heldAt(cb); }
+        }
+        expect(left < as && (left === 0 || kept === bs)).toBe(true);
+        expect(run(c, e, storage, policy, budget, "SELECT sum(a) + sum(b) FROM ev WHERE a > 0")).toBe("320000800000\n");
+    });
+}
+/** The bytes the segments of table NAME keep: resident columns and the columns their homes hold. */
+function keptBytes(e: Engine, name: string): i64 {
+    let n: i64 = 0;
+    for (const s of e.tables[e.table(name)!].segments) {
+        for (const c of s.columns) { n += c.footprint(); }
+        if (s.cold.length > 0) { n += s.cold[0].heldBytes(); }
+    }
+    return n;
+}
+// A table read back keeps its columns over a resident table no statement read: resident columns went only after every
+// column read back, and point reads of the later table decoded their blocks each time.
+function residentNotFirst(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE rb (a BIGINT, b BIGINT)",
+                "INSERT INTO rb SELECT x, x * 3 FROM generate_series(1::bigint, 100000::bigint) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        e.evictCold(1);
+        expect(keptBytes(e, "rb")).toBe(0);
+        e.cold[0].budget = 1073741824; e.cold[0].meter.budget.store(1073741824);
+        for (
+            const sql of [
+                "CREATE TABLE rs (a BIGINT, b BIGINT, c BIGINT, d BIGINT, f BIGINT, g BIGINT)",
+                "INSERT INTO rs SELECT x, x, x, x, x, x FROM generate_series(1::bigint, 400000::bigint) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        expect(run(c, e, storage, policy, budget, "SELECT sum(a) + sum(b) FROM rb WHERE a > 0")).toBe("20000200000\n");
+        const read = keptBytes(e, "rb"); const resident = keptBytes(e, "rs");
+        expect(read > 0 && resident > 4 * read).toBe(true);
+        // Room for the table read back and half the resident one: the resident columns go, the ones read back stay.
+        e.cold[0].meter.wanted.store(0);
+        e.evictCold(read + resident / 2);
+        expect(keptBytes(e, "rb")).toEqual(read);
+        expect(keptBytes(e, "rs") < resident).toBe(true);
+        expect(run(c, e, storage, policy, budget, "SELECT sum(a) + sum(g) FROM rs WHERE a > 0")).toBe("160000400000\n");
+    });
+}
+test("eviction releases resident columns not read", () => { residentNotFirst(); });
+test("eviction releases least recent columns", () => { leastRecent(); });
+/** The cells give way when the process's room is short (ColdMeter.roomShort): an eviction lets the held columns go, and a
+ * column read back is not kept. A budget of eight times the limit or more leaves the room short in any process. */
+function roomGivesWay(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE rg (a BIGINT, b BIGINT)",
+                "INSERT INTO rg SELECT x, x * 3 FROM generate_series(1::bigint, 100000::bigint) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        expect(run(c, e, storage, policy, budget, "SELECT sum(a) FROM rg")).toBe("5000050000\n");
+        expect(keptBytes(e, "rg") > 0).toBe(true);
+        const huge = 16 * Memory.limitBytes();
+        e.cold[0].budget = huge; e.cold[0].meter.budget.store(huge);
+        // The room is asked again once ROOM_CHECK_MS passed since the scan asked.
+        Task.sleep(150);
+        expect(e.coldDue()).toBe(true);
+        e.evictCold();
+        expect(keptBytes(e, "rg")).toBe(0);
+        expect(run(c, e, storage, policy, budget, "SELECT sum(b) FROM rg")).toBe("15000150000\n");
+        expect(keptBytes(e, "rg")).toBe(0);
+    });
+}
+test("cells give way when room is short", () => { roomGivesWay(); });
+/** A column block that decodes past the memory left is refused before it is allocated, an error of the statement that reads
+ * it: a decode of a 1.7 GB block faulted the engine loop and ended the server (db/core/segment.vok decodeColumn). */
+function decodePastRoom(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE wide (a BIGINT, b TEXT)",
+                "INSERT INTO wide SELECT x, repeat(md5(x::text), 12) FROM generate_series(1::bigint, 20000::bigint) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        e.evictCold(1);
+        const t = e.tables[e.table("wide")!]; const s = t.segments[0];
+        // Column b by name: a table without a key has its rowid first.
+        let b: i64 = 0;
+        for (const i of range(0, t.schema.columns.length)) { if (t.schema.columns[i].name === "b") { b = i; } }
+        const block = s.cold[0].block(b);
+        // 20,000 texts of 384 bytes: their dictionary decodes to 7.7 MB, twice that while it becomes strings.
+        try {
+            decodeColumn(block, s.rows, 4194304);
+            expect(false).toBe(true);
+        } catch (why) { expect(why).toEqual(DECODE_ROOM); }
+        expect(decodeColumn(block, s.rows, 1073741824)!.count()).toEqual(s.rows);
+        e.cold[0].budget = 67108864; e.cold[0].meter.budget.store(67108864);
+        expect(run(c, e, storage, policy, budget, "SELECT sum(length(b)) FROM wide")).toBe("7680000\n");
+    });
+}
+test("decode past room is refused", () => { decodePastRoom(); });
+/** A top of whole rows over a cold table holds its first rows, not a run of each window: the runs of every window, kept to
+ * the end, held the table (LIMIT 20000 of 41 columns over 35M rows passed 4 GB). 230 MB of texts by a text key (an integer
+ * key takes zoneCut) in five windows: the held rows grew by a window's runs each, 240,000 at the last. */
+function topOverWindows(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE wide (a BIGINT, b TEXT)",
+                "INSERT INTO wide SELECT x, repeat(md5(x::text), 12) FROM generate_series(1::bigint, 600000::bigint) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        e.evictCold(1);
+        e.cold[0].budget = 134217728; e.cold[0].meter.budget.store(134217728);
+        expect(
+            run(c, e, storage, policy, budget,
+                "SELECT concat(count(*), ' ', sum(length(b))) FROM (SELECT a, b FROM wide ORDER BY b DESC LIMIT 20000) t")
+        ).toBe("20000 7680000\n");
+    });
+}
+test("a top over cold windows holds its first rows", () => { topOverWindows(); });
+/** The bytes the segments of table NAME keep resident, not read back. */
+function residentBytes(e: Engine, name: string): i64 {
+    let n: i64 = 0;
+    for (const s of e.tables[e.table(name)!].segments) { for (const c of s.columns) { n += c.footprint(); } }
+    return n;
+}
+// A load's runs and the cells share one budget (Engine.evictChunked): with the cells holding all of it, a keyed INSERT
+// ... SELECT keeps its runs in their files. Each held the whole budget, and 26M rows under 2.6 GB ended the server.
+function loadBesideCells(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (
+            const sql of [
+                "CREATE TABLE src (a BIGINT, b BIGINT, c BIGINT, d BIGINT)",
+                "INSERT INTO src SELECT x, x * 3, x, x FROM generate_series(1::bigint, 400000::bigint) AS s(x)",
+                "CHECKPOINT"
+            ]
+        ) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        e.evictCold(1);
+        e.cold[0].budget = 1073741824; e.cold[0].meter.budget.store(1073741824);
+        expect(run(c, e, storage, policy, budget, "SELECT sum(a) + sum(b) + sum(c) + sum(d) FROM src WHERE a > 0")).toBe(
+            "480001200000\n"
+        );
+        const read = keptBytes(e, "src");
+        expect(read > 0).toBe(true);
+        e.cold[0].budget = read; e.cold[0].meter.budget.store(read);
+        for (const sql of ["CREATE TABLE k (a BIGINT PRIMARY KEY, b BIGINT)", "INSERT INTO k SELECT a, b FROM src"]) {
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        // Only the last run, attached after the last eviction, stays (6.4 MB of runs stayed before).
+        expect(
+            `${residentBytes(e, "k") < read / 8} ${residentBytes(e, "k")} of ${read}`
+        ).toBe(`true ${residentBytes(e, "k")} of ${read}`);
+        expect(
+            run(c, e, storage, policy, budget, "SELECT count(*) * 1000000000000 + sum(b) FROM k")
+        ).toBe("400000240000600000\n");
+    });
+}
+test("a load keeps what the cells leave", () => { loadBesideCells(); });
+// A GROUP BY of a text column read a window at a time: its groups and the rows it spreads own their strings, as the windows
+// after theirs drop their parts (db/sql/exec/groups.vok `fresh`). Kept, the parts' dictionaries stayed past their windows,
+// and ClickBench's GROUP BY URL over 100M rows at 2.6 GB ended with R011.
+function textGroupsInWindows(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE tw (x BIGINT, s TEXT, u TEXT)")).toBe("");
+        for (const k of range(0, 4)) {
+            const from = k * 50000 + 1;
+            const insert = `INSERT INTO tw SELECT x, 'k' || (x % 5000) || repeat('s', 40), 'u' || x || repeat('u', 40) FROM generate_series(${from}::bigint, ${from + 49999}::bigint) AS g(x)`;
+            expect(run(c, e, storage, policy, budget, insert)).toBe("");
+            expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        }
+        expect(e.tables[e.table("tw")!].segments.length > 1).toBe(true);
+        // A part's columns are each about 3 MB read back: one part a window.
+        e.evictCold(1);
+        e.cold[0].budget = 8388608; e.cold[0].meter.budget.store(8388608);
+        // Groups of 40 rows each (a table a task), and groups of one row each (spread rows).
+        expect(
+            run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                "SELECT concat(count(*), '|', min(n), '|', max(n), '|', min(s), '|', max(s)) FROM (SELECT s, count(*) AS n FROM tw GROUP BY s) q"
+            )
+        ).toBe(
+            "5000|40|40|k0ssssssssssssssssssssssssssssssssssssssss|k9ssssssssssssssssssssssssssssssssssssssss\n"
+        );
+        expect(
+            run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                "SELECT concat(u, '|', count(*)) FROM tw GROUP BY u ORDER BY count(*) DESC, u LIMIT 2"
+            )
+        ).toBe(
+            "u100000uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu|1\nu100001uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu|1\n"
+        );
+        expect(
+            run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                "SELECT concat(count(*), '|', sum(n)) FROM (SELECT u, count(*) AS n FROM tw GROUP BY u) q"
+            )
+        ).toBe(
+            "200000|200000\n"
+        );
+    });
+}
+test("text groups own their strings across windows", () => { textGroupsInWindows(); });
+// A statement's task that ends with a runtime fault runs no Engine.ungrant: its grant goes back with the rest of what it left
+// (stored.vok abandonStored). Kept, one taken by ClickBench Q29 at 2.6 GB (R011) halved the state of every later GROUP BY.
+function grantAfterFault(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        const hold = e.grantHold(); const engine = e;
+        try { Task.join(Task.spawn((): i64 => {
+            const taken = engine.grant(); const none: Vec<i64> = [];
+            return taken + none[taken];
+        })); expect(false).toBe(true); } catch (f) { expect(f.code).toBe(1); }
+        expect(e.cold[0].meter.grants.load() > 0).toBe(true);
+        releaseGrants(hold);
+        expect(e.cold[0].meter.grants.load()).toBe(0);
+        const again = e.grant();
+        expect(again > 0).toBe(true);
+        e.ungrant(again);
+        expect(e.cold[0].meter.grants.load()).toBe(0);
+    });
+}
+test("a faulted statement gives back its grant", () => { grantAfterFault(); });
+test("a small cold scan claims its read before decoding and releases only its own bytes", () => {
+    withStored(67108864, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of [
+            "CREATE TABLE samples (id BIGINT PRIMARY KEY)",
+            "INSERT INTO samples SELECT x FROM generate_series(1, 8192) AS s(x)",
+            "CHECKPOINT",
+            "INSERT INTO samples SELECT x FROM generate_series(8193, 16384) AS s(x)",
+            "CHECKPOINT", "BEGIN"
+        ]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        e.evictCold(1);
+        expect(keptBytes(e, "samples")).toBe(0);
+        let scan = rel(SCAN, [], [out("id", "samples", { kind: "int" })]);
+        scan.table = "samples"; scan.cols = [0];
+        const env: Env = {engine: e, tx: c.tx, ctx: emptyCtx(c.dialect), works: [], trace: undefined};
+        const hold = e.grantHold();
+        expect(hold.claim(0, 1024, true)).toBe(true);
+        const meter = e.cold[0].meter;
+        const previous = meter.budget.load();
+        meter.budget.store(2 * 8192 * 8);
+        // The cursor must not expose a prefix or leave the first window charged.
+        let failed = "";
+        try { finite(env, scan, budget); } catch (err) { failed = err.message; }
+        expect(failed).toBe("execution budget exceeded: finite cursor columns");
+        expect(hold.windows.load()).toBe(1024);
+        meter.budget.store(previous);
+        // With ample room the scan fits in one small window. Its bytes still count.
+        const pipe = scanPipe(env, scan, [])!;
+        const span = windowFrom(pipe, 0, hold);
+        expect(span[2]).toBe(16384 * 8);
+        expect(hold.windows.load()).toBe(1024 + span[2]);
+        const decoded = windowPipe(pipe, span, hold, env)!;
+        expect(decoded.source.parts.length).toBe(2);
+        expect(hold.windows.load()).toBe(1024);
+        const cached = scanPipe(env, scan, [])!;
+        expect(windowFrom(cached, 0, hold)[2]).toBe(0);
+        hold.unclaim(1024);
+        expect(run(c, e, storage, policy, budget, "ROLLBACK")).toBe("");
+    });
+});
+
+// A scan's window claims its bytes until they are read (scan.vok windowFrom): a loop that sizes its window meanwhile leaves
+// them room, and a claim sized against windows that changed since is refused. Unclaimed, ten concurrent ClickBench queries
+// each took half the same room (R011). A fault gives the claim back with the grant (stored.vok abandonStored).
+function windowClaims(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        const hold = e.grantHold(); const windows = e.cold[0].meter.windows;
+        expect(hold.claim(0, 1000, true)).toBe(true);
+        expect(hold.claim(0, 500, true)).toBe(false);
+        expect(hold.claim(1000, 500, true)).toBe(true);
+        hold.unclaim(500);
+        expect(windows.load()).toBe(1000);
+        releaseGrants(hold);
+        expect(windows.load()).toBe(0);
+        expect(hold.windowed.load()).toBe(0);
+    });
+}
+test("a window's claim goes back once read or after a fault", () => { windowClaims(); });
+// A statement's state comes from the engine's pool (exec.vok typedAggregate): while the pool is short a statement waits,
+// a give back wakes it, and what it waits for stays out of a grant. Unreserved, ten concurrent ClickBench GROUP BYs each
+// filled a state beside the grants and the cells (R011).
+function poolAdmission(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        const hold = e.grantHold(); const grants = e.cold[0].meter.grants;
+        const pool = e.cold[0].meter.budget.load() / 3 * 2;
+        expect(pool > 4096).toBe(true);
+        // Another loop holds all but 1000 bytes: a state of 4096 waits, one of 1000 fits.
+        grants.store(pool - 1000);
+        expect(hold.reserve(4096)).toBe(-1);
+        // A statement that holds a grant does not wait: a nested aggregate runs in what it holds.
+        hold.granted.store(1);
+        expect(hold.reserve(4096)).toBe(0);
+        hold.granted.store(0);
+        // What a statement waits for stays out of a grant.
+        const seen = hold.freed.version(); const meter = e.cold[0].meter;
+        const waiter = Task.spawn((): i64 => {
+            const h = hold; const v = h.awaitFreed(seen, 4096, 60000); return v;
+        });
+        while (meter.waiting.load() === 0) { Task.pause(); }
+        expect(hold.take()).toBe(0);
+        // A give back wakes it, and the state then fits.
+        grants.store(pool - 4096); hold.give(1);
+        expect(Task.join(waiter) > seen).toBe(true);
+        expect(meter.waiting.load()).toBe(0);
+        const state = hold.reserve(4096);
+        expect(state).toBe(4096);
+        hold.give(state);
+        grants.store(0); hold.granted.store(0);
+        // A fault while it waited leaves its bytes counted; releaseGrants takes them off.
+        meter.waiting.store(500); hold.waited.store(500);
+        releaseGrants(hold);
+        expect(meter.waiting.load()).toBe(0);
+    });
+}
+test("a statement waits for the pool and a give back wakes it", () => { poolAdmission(); });
+// A top of counts by a text key past the statement's state lists only a few codes a piece: by count DESC the groups that can
+// be among the first (exec.vok prunedCounts), otherwise all of them in passes over a share of the partitions each, each
+// keeping only its own codes' strings (keyPartitions). ClickBench's GROUP BY URL at 2.6 GB went to typed groups, 32 passes
+// over the URLs (77 s).
+function topCountsPast(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE tp (x BIGINT, u TEXT)")).toBe("");
+        for (const k of range(0, 4)) {
+            const from = k * 15000 + 1;
+            const insert = `INSERT INTO tp SELECT x, CASE WHEN x % 6 = 0 THEN 'h' || (x / 6 % 10) ELSE 'u' || x END || repeat('u', 40) FROM generate_series(${from}::bigint, ${from + 14999}::bigint) AS g(x)`;
+            expect(run(c, e, storage, policy, budget, insert)).toBe("");
+            expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        }
+        const metrics = "SELECT concat(top_counts, ' ', pruned_tops, ' ', group_passes) FROM pg_stat_vokdb";
+        let seen: Vec<string> = [run(c, e, storage, policy, budget, metrics).trim()];
+        // One read lists 50,010 codes (3.6 MB): past the state, with no grant left.
+        const taken = e.grant(); let small = budget; small.stateBytes = 2097152;
+        // Ten keys of 1,000 rows (every sixth) and 50,000 of one: the ten first, in no order among them.
+        const top = "SELECT u, count(*) AS c FROM tp GROUP BY u ORDER BY c DESC LIMIT 10";
+        let keys = run(c, e, storage, policy, small, top).trim().split("\n");
+        seen.push(run(c, e, storage, policy, budget, metrics).trim());
+        // The least counted: ten keys of one row each.
+        const least = "SELECT sum(c) FROM (SELECT u, count(*) AS c FROM tp GROUP BY u ORDER BY c LIMIT 10) q";
+        const ones = run(c, e, storage, policy, small, least);
+        seen.push(run(c, e, storage, policy, budget, metrics).trim());
+        e.ungrant(taken);
+        keys.sort((a, b) => { return a < b; });
+        let ten: Vec<string> = [];
+        for (const k of range(0, 10)) { ten.push(`h${k}${"".padStart(40, "u")}`); }
+        expect(keys.join(",")).toBe(ten.join(","));
+        expect(ones).toBe("10\n");
+        // Each a top of counts: the first pruned, the second in passes.
+        let grew: Vec<string> = [];
+        for (const i of [1, 2]) {
+            const a = seen[i - 1].split(" "); const b = seen[i].split(" "); let row = "";
+            for (const j of range(0, 3)) { row += Number.parseInt(b[j])! > Number.parseInt(a[j])! ? "+" : "="; }
+            grew.push(row);
+        }
+        expect(grew.join(" ")).toBe("++= +=+");
+        expect(
+            run(
+                c,
+                e,
+                storage,
+                policy,
+                budget,
+                "SELECT count(*) FROM (SELECT u FROM tp GROUP BY u HAVING count(*) = 1000) q"
+            )
+        ).toBe("10\n");
+    });
+}
+test("a top of counts by text past its state lists a few codes", () => { topCountsPast(); });
+// A text MIN or MAX keeps its string a group (groups.vok TypedAgg.tvals, textHeld): charged at 25 bytes a group, ClickBench
+// Q29's MIN(Referer) a domain passed the process's limit (R011). Counted, the groups take passes in the state.
+function textExtremesCount(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE tm (k BIGINT, t TEXT)")).toBe("");
+        const insert = "INSERT INTO tm SELECT x % 20000, repeat('t', 2000) || (x % 20000) FROM generate_series(1::bigint, 40000::bigint) AS g(x)";
+        expect(run(c, e, storage, policy, budget, insert)).toBe("");
+        const passes = "SELECT group_passes FROM pg_stat_vokdb";
+        const before = Number.parseInt(run(c, e, storage, policy, budget, passes).trim())!;
+        const taken = e.grant(); let small = budget; small.stateBytes = 16777216;
+        // 20,000 groups of a 2,004-byte string: 40 MB, 1.5 MB at 25 bytes a group.
+        const most = "SELECT concat(length(max(m)), '|', right(max(m), 4)) FROM (SELECT k, min(t) AS m FROM tm GROUP BY k) q";
+        expect(run(c, e, storage, policy, small, most)).toBe("2004|9999\n");
+        e.ungrant(taken);
+        expect(Number.parseInt(run(c, e, storage, policy, budget, passes).trim())! > before).toBe(true);
+    });
+}
+test("a text extreme's strings count in the state", () => { textExtremesCount(); });
+// GROUP BY past the state under HAVING count(*) > N: one read counts the rows by key hash, and the passes fold only rows of
+// hashes counted past N (exec.vok typedGranted, havingLeast): ClickBench Q29 kept 25 of millions of groups in 8 passes.
+function havingCuts(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE th (x BIGINT, u TEXT)")).toBe("");
+        const insert = "INSERT INTO th SELECT x, CASE WHEN x % 6 = 0 THEN 'h' || (x / 6 % 5) ELSE 'u' || x END || repeat('u', 40) FROM generate_series(1::bigint, 60000::bigint) AS g(x)";
+        expect(run(c, e, storage, policy, budget, insert)).toBe("");
+        const cuts = "SELECT having_cuts FROM pg_stat_vokdb";
+        const before = run(c, e, storage, policy, budget, cuts);
+        const taken = e.grant(); let small = budget; small.stateBytes = 4194304;
+        // Five keys of 2,000 rows (every sixth row) among 50,000 of one.
+        const kept = "SELECT concat(left(u, 2), '|', count(*)) FROM th GROUP BY u HAVING count(*) > 1000 ORDER BY u";
+        const five = "h0|2000\nh1|2000\nh2|2000\nh3|2000\nh4|2000\n";
+        expect(run(c, e, storage, policy, small, kept)).toBe(five);
+        const middle = run(c, e, storage, policy, budget, cuts);
+        const mirrored = "SELECT concat(left(u, 2), '|', count(*)) FROM th GROUP BY u HAVING 2000 <= count(*) ORDER BY u";
+        expect(run(c, e, storage, policy, small, mirrored)).toBe(five);
+        e.ungrant(taken);
+        // Each read past the state once, then the passes over the hashes counted past it.
+        const after = run(c, e, storage, policy, budget, cuts);
+        expect(`${before.trim()} ${middle.trim()} ${after.trim()}`).toBe("0 1 2");
+    });
+}
+test("GROUP BY under HAVING count(*) folds only the hashes counted past it", () => { havingCuts(); });
+
+/** The bytes of the large blocks in use (Memory.census: "large N bytes B kept K"). */
+function largeBytes(): i64 {
+    for (const line of Memory.census(0).split("\n")) {
+        if (line.startsWith("large ")) { return Number.parseInt(line.split(" ")[3]) ?? 0; }
+    }
+    return 0;
+}
+// A table written whole again and again keeps the columns of one generation: a segment that a checkpoint made cold and the
+// next merge replaced kept its columns in its home's cells, 14 columns a merge (a 37,000-row table written every ten
+// minutes held 4 GB after two days, and a small GROUP BY had no room).
+function rewrittenWhole(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE rw (k BIGINT PRIMARY KEY, v TEXT, n BIGINT)")).toBe("");
+        let early: i64 = 0;
+        for (const r of range(0, 18)) {
+            if (r === 6) { early = largeBytes(); }
+            const sql = `INSERT INTO rw SELECT x, 'value of a row that is written again ' || x, ${r} `
+                + "FROM generate_series(1::bigint, 20000::bigint) AS s(x) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, n = EXCLUDED.n";
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+            expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        }
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) || '|' || min(n) FROM rw")).toBe("20000|17\n");
+        // One generation is about 1.5 MB of columns: twelve more rounds add less than two of them.
+        expect(largeBytes() - early < 3145728).toBe(true);
+        // The engine holds a home for each segment of the table and for those that wait for their files' removal.
+        expect(e.homeCount() <= e.tables[e.table("rw")!].segments.length + 8).toBe(true);
+    });
+}
+test("a table written whole again keeps one generation of columns", () => { rewrittenWhole(); });
+
+// Statements that each load a key run join their runs at checkpoints that the count of runs makes due: a load writes a
+// file, not the log, so neither the changed rows nor the log made one due, and each read searched every run (980 of a
+// 37,000-row table). A key written again is read as the version that began last, wherever a join put its run: read as
+// the newest run, a join installed after later loads hid their rows, and the upsert left more rows than keys.
+function upsertRuns(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE ur (k BIGINT PRIMARY KEY, v TEXT, n BIGINT)")).toBe("");
+        let most: i64 = 0;
+        for (const r of range(0, 40)) {
+            const sql = `INSERT INTO ur SELECT x, 'a row of a run that is written again ' || x, ${r} `
+                + "FROM generate_series(1::bigint, 3000::bigint) AS s(x) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, n = EXCLUDED.n";
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+            const runs = e.tables[e.table("ur")!].runs.length; if (runs > most) { most = runs; }
+        }
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) || '|' || min(n) || '|' || max(n) FROM ur")).toBe("3000|39|39\n");
+        expect(most < 32).toBe(true);
+    });
+}
+test("runs that upserts load join, and a key reads as its last version", () => { upsertRuns(); });
+
+// The runs that loads left join at checkpoints that nothing wrote before: a checkpoint was due only by what was written
+// (rows, log, new runs), so a table kept the runs of its last loads (645 of one table, each read searched), and a
+// checkpoint with nothing new in the log dropped the join it had made. pg_stat_vokdb_tables shows a table's runs and the
+// join its next checkpoint makes.
+function joinsWithoutWrites(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE jw (k BIGINT PRIMARY KEY, v TEXT)")).toBe("");
+        for (const r of range(0, 25)) {
+            // A statement of 10,000 rows or more loads a key run (BULK_INSERT_ROWS).
+            const sql = `INSERT INTO jw SELECT x, 'a row of a run ' || x FROM generate_series(${r * 12000 + 1}::bigint, ${r * 12000 + 12000}::bigint) AS s(x)`;
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        const facts = "SELECT runs || '|' || small_runs || '|' || next_join FROM pg_stat_vokdb_tables WHERE relname = 'jw'";
+        const left = e.tables[e.table("jw")!].runs.length;
+        expect(left > 1).toBe(true);
+        expect(run(c, e, storage, policy, budget, facts)).toBe(`${left}|${left}|small ${left}\n`);
+        expect(e.joinDue()).toBe(true);
+        let checkpoints: i64 = 0;
+        while (e.joinDue() && checkpoints < 8) {
+            expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe(""); checkpoints += 1;
+        }
+        expect(e.joinDue()).toBe(false);
+        expect(e.tables[e.table("jw")!].runs.length).toBe(1);
+        expect(run(c, e, storage, policy, budget, facts)).toBe("1|0|\n");
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) || '|' || sum(k) FROM jw")).toBe("300000|45000150000\n");
+    });
+}
+test("the runs loads left join at checkpoints without a write", () => { joinsWithoutWrites(); });
+
+// The tables take a checkpoint's merge room in turn, and segments left to merge make the next checkpoint due with no
+// write. In their fixed order the first table took the room at every checkpoint while it had segments to merge, and a
+// checkpoint that joined no runs ended the chain: a server that wrote little kept 2,760 segments and their ended
+// versions after its first checkpoint, and a table behind the first never joined its runs.
+function segmentsOf(e: Engine, name: string): i64 { return e.tables[e.table(name)!].segments.length; }
+function mergesInTurn(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE ma (k BIGINT PRIMARY KEY, v BIGINT)")).toBe("");
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE mb (k BIGINT PRIMARY KEY, v BIGINT)")).toBe("");
+        // No room: each checkpoint leaves the segment it flushed.
+        e.capMerges(0);
+        for (const r of range(0, 12)) {
+            expect(run(c, e, storage, policy, budget, `INSERT INTO ma VALUES (${r}, ${r})`)).toBe("");
+            expect(run(c, e, storage, policy, budget, `INSERT INTO mb VALUES (${r}, ${r})`)).toBe("");
+            expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        }
+        expect(segmentsOf(e, "ma")).toBe(12); expect(segmentsOf(e, "mb")).toBe(12);
+        expect(e.joinDue()).toBe(false);
+        // Room for a few segments of one table a checkpoint.
+        e.capMerges(2048);
+        expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        const a1 = segmentsOf(e, "ma"); const b1 = segmentsOf(e, "mb");
+        expect(a1 < 12 || b1 < 12).toBe(true); expect(a1 === 12 || b1 === 12).toBe(true);
+        expect(e.joinDue()).toBe(true);
+        expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        // The other table took the second checkpoint's room.
+        expect(segmentsOf(e, "ma") < 12 && segmentsOf(e, "mb") < 12).toBe(true);
+        let checkpoints: i64 = 0;
+        while (e.joinDue() && checkpoints < 40) {
+            expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe(""); checkpoints += 1;
+        }
+        expect(e.joinDue()).toBe(false);
+        expect(segmentsOf(e, "ma") <= 9 && segmentsOf(e, "mb") <= 9).toBe(true);
+        expect(run(c, e, storage, policy, budget, "SELECT (SELECT count(*) || '|' || sum(v) FROM ma) || ' ' || (SELECT count(*) || '|' || sum(v) FROM mb)")).toBe("12|66 12|66\n");
+    });
+}
+test("tables take the merge room in turn, and merges left make a checkpoint due", () => { mergesInTurn(); });
+
+// A merge of one segment is made only to drop its ended versions. The first segment of a table, with no ended row and
+// no neighbour that fits the room, was written again as it was at each checkpoint: the ended rows behind it stayed, and
+// with merges that keep a checkpoint due, the server checkpointed without end.
+function oneSegmentMergeDrops(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE od (k BIGINT PRIMARY KEY, v BIGINT)")).toBe("");
+        e.capMerges(0);
+        expect(run(c, e, storage, policy, budget, "INSERT INTO od SELECT x, 0 FROM generate_series(1, 1000) AS s(x)")).toBe("");
+        expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        for (const r of range(0, 8)) {
+            const sql = `INSERT INTO od SELECT x, 0 FROM generate_series(${1001 + r * 9000}, ${10000 + r * 9000}) AS s(x)`;
+            expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        }
+        expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        // Two updates: the ended versions are then more than half of the table's rows, which a merge of one segment asks.
+        for (const v of range(1, 3)) {
+            expect(run(c, e, storage, policy, budget, `UPDATE od SET v = ${v} WHERE k > 1000`)).toBe("");
+            expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        }
+        const ended = "SELECT ended_rows FROM pg_stat_vokdb_tables WHERE relname = 'od'";
+        expect(run(c, e, storage, policy, budget, ended)).toBe("144000\n");
+        // Room for the first segment alone: it has nothing to drop, so no merge is made and none is due.
+        e.capMerges(1048576);
+        expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        expect(e.joinDue()).toBe(false);
+        expect(run(c, e, storage, policy, budget, ended)).toBe("144000\n");
+        // With room, the ended versions go, and the checkpoints end.
+        e.capMerges(-1);
+        let checkpoints: i64 = 0;
+        expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe("");
+        while (e.joinDue() && checkpoints < 20) {
+            expect(run(c, e, storage, policy, budget, "CHECKPOINT")).toBe(""); checkpoints += 1;
+        }
+        expect(e.joinDue()).toBe(false);
+        expect(run(c, e, storage, policy, budget, ended)).toBe("0\n");
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) || '|' || sum(v) FROM od")).toBe("73000|144000\n");
+    });
+}
+test("a merge of one segment drops ended versions or is not made", () => { oneSegmentMergeDrops(); });
+
+// A DELETE of many rows by a long text key stages its operations in batches that both sides bound by one rule
+// (Ops.fits): the statement counted the payload alone, the batch its offsets too, and the batch refused the statement
+// ("one row exceeds a bulk chunk").
+function deleteByTextKey(): void {
+    withStored(1073741824, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE dk (k TEXT PRIMARY KEY, n BIGINT)")).toBe("");
+        const sql = "INSERT INTO dk SELECT 'a key of sixty bytes or more, as a provider and a model make: ' || x, x "
+            + "FROM generate_series(1::bigint, 40000::bigint) AS s(x)";
+        expect(run(c, e, storage, policy, budget, sql)).toBe("");
+        expect(run(c, e, storage, policy, budget, "DELETE FROM dk")).toBe("");
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) FROM dk")).toBe("0\n");
+    });
+}
+test("a DELETE of many rows by a long text key stages within its batches", () => { deleteByTextKey(); });
+
+// A read view crosses to another thread (a forwarding loop, a statistics sample) with trees whose leaf pages an eviction
+// moved to a spill file. That thread reads them through its own handle of the folder (tableOfImage): the engine's handle
+// is fault 14 there, which ended a server's forwarding loops at every statement once its index had passed the budget.
+function spilledTreeElsewhere(): void {
+    const at = scratch();
+    let h = engineOn(diskOf(at.dir), 1073741824);
+    let c = connection("postgres");
+    for (
+        const sql of [
+            "CREATE TABLE sp (id BIGINT PRIMARY KEY, v BIGINT)",
+            "CREATE INDEX sp_v ON sp (v)",
+            "INSERT INTO sp SELECT x, x * 7 FROM generate_series(1::bigint, 20000::bigint) AS s(x)",
+            // An updated key has its entry in the primary tree (a loaded run's keys have none).
+            "UPDATE sp SET v = v + 1",
+            "CHECKPOINT"
+        ]
+    ) {
+        expect(run(c, h.e, h.storage, h.policy, h.budget, sql)).toBe("");
+    }
+    h.e.evictCold(1);
+    const t = h.e.table("sp")!;
+    const keys = h.e.tables[t].primary.entries().keys.length;
+    const indexed = h.e.tables[t].secondary[0].tree.entries().keys.length;
+    // The premise: pages of both trees are in spill files now.
+    expect(h.e.tables[t].primary.cold.length).toBe(1);
+    expect(h.e.tables[t].secondary[0].tree.cold.length).toBe(1);
+    expect(keys > 0 && indexed > 0).toBe(true);
+    const view: ReadView = h.e.readView()!;
+    const path = at.path;
+    const read = Task.thread((): Vec<i64> => {
+        const own = sys.directory(path);
+        let reader = detached();
+        reader.dir = diskOf(own);
+        reader.adoptView(view, 1);
+        const ti = reader.table("sp")!;
+        const counts = [
+            reader.tables[ti].primary.entries().keys.length, reader.tables[ti].secondary[0].tree.entries().keys.length
+        ];
+        own.dispose();
+        return counts;
+    }).join();
+    expect(read).toEqual([keys, indexed]);
+    h.release(c);
+    h.dispose();
+}
+test("a view's spilled tree pages read on another thread", () => { spilledTreeElsewhere(); });
+
+// An eviction appends only the leaves changed since they were read back: a page held 64 leaves, and an upsert of 6,000
+// keys into a 35M-key primary tree wrote two thirds of it to the spill file again each statement (17 GB, then a stall).
+function spillAppendsChanges(): void {
+    const at = scratch();
+    let h = engineOn(diskOf(at.dir), 1073741824);
+    let c = connection("postgres");
+    for (
+        const sql of [
+            "CREATE TABLE su (k VARCHAR(32) PRIMARY KEY, v BIGINT)",
+            "INSERT INTO su SELECT 'ev' || ((x * 2654435761) % 4294967311), x FROM generate_series(1::bigint, 40000::bigint) AS s(x)",
+            // An updated key has its entry in the primary tree (a loaded run's keys have none).
+            "UPDATE su SET v = v + 1",
+            "CHECKPOINT"
+        ]
+    ) {
+        expect(run(c, h.e, h.storage, h.policy, h.budget, sql)).toBe("");
+    }
+    const t = h.e.table("su")!;
+    h.e.evictCold(1);
+    const spilled = h.e.tables[t].primary.cold[0].end.load();
+    // Ten keys, each in its own page: ten leaves change, not 640.
+    let sql = "INSERT INTO su (k, v) VALUES ";
+    for (const i of range(0, 10)) {
+        const x = i * 4000 + 1; if (i > 0) { sql += ", "; }
+        sql += `('ev${(x * 2654435761) % 4294967311}', 0)`;
+    }
+    expect(run(c, h.e, h.storage, h.policy, h.budget, sql + " ON CONFLICT (k) DO UPDATE SET v = excluded.v")).toBe("");
+    h.e.evictCold(1);
+    const grown = h.e.tables[t].primary.cold[0].end.load() - spilled;
+    expect(grown > 0 && grown < spilled / 20).toBe(true);
+    expect(run(c, h.e, h.storage, h.policy, h.budget, "SELECT count(*) FROM su WHERE v = 0")).toBe("10\n");
+    expect(run(c, h.e, h.storage, h.policy, h.budget, "SELECT v FROM su WHERE k = 'ev1013904211'")).toBe("3\n");
+    h.release(c);
+    h.dispose();
+}
+test("an eviction appends only the spilled leaves an upsert changed", () => { spillAppendsChanges(); });
+
+// Upserts that change spilled leaves again and again: the spill file is written again once most of it is dead, and the
+// files no tree names go at the next sweep. Only an open removed them, and a server up three days held 99 files, 33 GB.
+function spillCompacts(): void {
+    const at = scratch();
+    let h = engineOn(diskOf(at.dir), 1073741824);
+    let c = connection("postgres");
+    for (
+        const sql of [
+            "CREATE TABLE sc (k VARCHAR(32) PRIMARY KEY, v BIGINT)",
+            "INSERT INTO sc SELECT 'ev' || ((x * 2654435761) % 4294967311), x FROM generate_series(1::bigint, 40000::bigint) AS s(x)",
+            "UPDATE sc SET v = v + 1",
+            "CHECKPOINT"
+        ]
+    ) {
+        expect(run(c, h.e, h.storage, h.policy, h.budget, sql)).toBe("");
+    }
+    const t = h.e.table("sc")!;
+    h.e.evictCold(1);
+    const first = h.e.tables[t].primary.cold[0].end.load();
+    for (const round of range(1, 13)) {
+        let sql = "INSERT INTO sc (k, v) VALUES ";
+        for (const i of range(0, 400)) {
+            const x = i * 100 + round; if (i > 0) { sql += ", "; }
+            sql += `('ev${(x * 2654435761) % 4294967311}', ${-round})`;
+        }
+        expect(run(c, h.e, h.storage, h.policy, h.budget, sql + " ON CONFLICT (k) DO UPDATE SET v = excluded.v")).toBe("");
+        h.e.evictCold(1);
+        expect(h.e.tables[t].primary.cold[0].end.load() < 3 * first).toBe(true);
+    }
+    expect(run(c, h.e, h.storage, h.policy, h.budget, "CHECKPOINT")).toBe("");
+    let spills = 0; for (const name of at.dir.list("")) { if (name.startsWith("spill-")) { spills += 1; } }
+    expect(spills).toBe(1);
+    expect(run(c, h.e, h.storage, h.policy, h.budget, "SELECT count(*) FROM sc WHERE v < 0")).toBe("4800\n");
+    expect(run(c, h.e, h.storage, h.policy, h.budget, "SELECT v FROM sc WHERE k = 'ev3872768720'")).toBe("51\n");
+    h.release(c);
+    h.dispose();
+}
+test("a spill file is written again once most of it is dead, and an old one goes", () => { spillCompacts(); });

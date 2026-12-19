@@ -1,0 +1,328 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/ben2/model: Prama's BEN2 (Background Erase Network, MIT), the subject's alpha of a picture, as BEN2.py's
+// BEN_Base computes it. The picture at 1024 x 1024 goes to a Swin-B backbone as five 512 x 512 views (its four
+// quarters and the whole at half size); an MVANet decoder joins them: a cross attention of the whole's coarsest map
+// over the quarters (MCLM), then four refinements, each of the quarters over the whole (MCRM), coarse to fine; a head
+// adds the picture's own pixels back at full size, and the sigmoid of its one channel is the alpha.
+import * as Math from "vok/math";
+import * as Img from "vok/image";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Swin from "../../netops/swin.vok";
+import {sinePositions} from "../../netops/positions.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Resize from "../../netops/resize.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Weights from "../../weights.vok";
+import * as Profile from "vok/profile";
+
+/** The side the network reads, and a view's side. */
+const SIDE: i64 = 1024; const VIEW: i64 = 512;
+/** The decoder's channels. */
+const EMB: i64 = 128;
+/** Swin-B: its stages' blocks and heads (32 values a head), its windows' side and their shift. */
+function depths(): Vec<i64> { return [2, 2, 18, 2]; }
+const HEAD: i64 = 32; const WINDOW: i64 = 12; const SHIFT: i64 = 6;
+const F32 = TensorCore.F32;
+/** The products of linears and convolutions: BF16 on matrix cores, summed in f32. */
+const MATRIX = TensorCore.BF16;
+
+/** Where a stage's rows go: each window's rows (`windows`: for every view, window and place in it, the row of the
+ * view's map, or the zero row past them) and back (`back`: each row of the map, its row among the windows), unshifted
+ * and shifted by SHIFT; and the shifted windows' mask ([windows, WINDOW², WINDOW²]: -100 between the cyclic shift's
+ * regions). */
+type Stage = { side: i64; count: i64; windows: Vec<Tensor>; back: Vec<Tensor>; mask: Tensor; };
+/** The network on a GPU: its tensors by their names in BEN2's file, its stages' rows, and each backbone block's
+ * relative position bias ([heads, WINDOW², WINDOW²]; the shifted blocks' with their stage's mask, per window). */
+export type Ben2 = { named: Map<string, Tensor>; gpu: Gpu; stages: Vec<Stage>; bias: Vec<Tensor>; };
+
+/** The network of BEN2's file at `path` on `gpu`. */
+export function ben2(path: string, gpu: Gpu): Ben2 throws string {
+    const named = Weights.load(path, gpu, (name): string => name.endsWith("relative_position_index") ? "" : name);
+    if (!named.has("backbone.patch_embed.proj.weight") || !named.has("insmask_head.6.weight")) { throw `${path}: not BEN2`; }
+    let b: Ben2 = { named: named, gpu: gpu, stages: [], bias: [] };
+    for (const i of range(0, 4)) { b.stages.push(stage(VIEW / 4 >> i, gpu)); }
+    for (const i of range(0, 4)) {
+        const heads = 4 << i;
+        for (const j of range(0, depths()[i])) {
+            const table = named.get(`backbone.layers.${i}.blocks.${j}.attn.relative_position_bias_table`)!;
+            const own = relative(table, heads, gpu);
+            b.bias.push(j % 2 === 0 ? own : own.reshape([1, heads, WINDOW * WINDOW, WINDOW * WINDOW]).add(
+                b.stages[i].mask.reshape([b.stages[i].count, 1, WINDOW * WINDOW, WINDOW * WINDOW])
+            ).contiguous());
+        }
+    }
+    return b;
+}
+function Ben2.w(self: Ben2, name: string): Tensor { return self.named.get(name)!; }
+
+/** The subject's alpha of `picture` (RGBA): one byte a pixel at its size, as BEN2's inference makes it (the picture's
+ * RGB at 1024 x 1024 by Lanczos, the alpha back at its size by bilinear, spread to 0..255 and cut to bytes). */
+export function Ben2.alpha(self: Ben2, picture: Img.Image): bytes {
+    const span = Profile.begin("ben2 alpha");
+    try {
+        const v = Resize.imagenetPlanes(Img.planes(Img.resize(Img.rgb(picture), SIDE, SIDE)));
+        const x = TensorCore.fromData([3, SIDE, SIDE], v).on(self.gpu);
+        const mask = Resize.bilinear(self.mask(x), picture.height, picture.width);
+        const a = mask.values(); let low = a[0]; let high = a[0];
+        for (const y of a) { low = Math.min(low, y); high = Math.max(high, y); }
+        const spread = high > low ? high - low : 1.0;
+        let out: bytes = new Array(a.length).fill(0u);
+        for (const i of range(0, a.length)) { out[i] = u64(i64((a[i] - low) / spread * 255.0)); }
+        return out;
+    } finally { span.end(); }
+}
+/** The alpha ([1, SIDE, SIDE] F32) of x ([3, SIDE, SIDE], normalized), BEN_Base.forward. */
+function Ben2.mask(self: Ben2, x: Tensor): Tensor {
+    // The quarters (top left, top right, bottom left, bottom right) and the whole at half size: the backbone's views.
+    let views: Vec<Tensor> = [];
+    for (const q of range(0, 4)) { views.push(quarter(x, q)); }
+    views.push(Resize.bilinear(x, VIEW, VIEW));
+    const f = self.backbone(views);
+    let e5 = self.cbrs(f[4], "output5"); let e4 = self.cbrs(f[3], "output4"); let e3 = self.cbrs(f[2], "output3");
+    let e2 = self.cbrs(f[1], "output2"); let e1 = self.cbrs(f[0], "output1");
+    e5 = self.mclm(e5);
+    e4 = self.cbrs(self.mcrm(added(e4, e5), "dec_blk4"), "conv4");
+    e3 = self.cbrs(self.mcrm(added(e3, e4), "dec_blk3"), "conv3");
+    e2 = self.cbrs(self.mcrm(added(e2, e3), "dec_blk2"), "conv2");
+    e1 = self.cbrs(self.mcrm(added(e1, e2), "dec_blk1"), "conv1");
+    const g = e1[4];
+    let y = whole(e1).add(Resize.bilinear(g, 2 * g.shape[1], 2 * g.shape[2]));
+    y = self.conv(self.cbr(self.cbr(y, "insmask_head.0"), "insmask_head.3"), "insmask_head.6");
+    const shallow = self.conv(x, "shallow.0");
+    const near = (t: Tensor): Tensor => Resize.nearest(t, 2 * t.shape[1], 2 * t.shape[2]);
+    const pixels = (t: Tensor): Tensor => t.add(Resize.bilinear(shallow, t.shape[1], t.shape[2]));
+    y = self.cbr(near(pixels(y)), "upsample1.0");
+    y = self.cbr(near(pixels(y)), "upsample2.0");
+    return TensorLazy.lazy(self.conv(y, "output.0")).sigmoid().eval();
+}
+
+// ---- The backbone ------------------------------------------------------------------------------------------------
+/** Swin-B's maps of views ([3, VIEW, VIEW] each): for each of the patch embedding and the four stages, the views'
+ * maps ([c, side, side] each, through the stage's norm). */
+function Ben2.backbone(self: Ben2, views: Vec<Tensor>): Vec<Vec<Tensor>> {
+    let rows: Vec<Tensor> = [];
+    for (const v of views) {
+        const p = self.conv(v, "backbone.patch_embed.proj", 4, 0);
+        rows.push(p.reshape([EMB, p.shape[1] * p.shape[2]]).transpose());
+    }
+    let x = self.norm(TensorCore.concat(rows, 0), "backbone.patch_embed.norm");
+    let out: Vec<Vec<Tensor>> = [maps(x, views.length, VIEW / 4)];
+    let block: i64 = 0;
+    for (const i of range(0, 4)) {
+        const s = self.stages[i]; const c = EMB << i; const heads = 4 << i;
+        for (const j of range(0, depths()[i])) {
+            const at = `backbone.layers.${i}.blocks.${j}.`;
+            const shifted = j % 2 === 1;
+            const windows = self.norm(x, `${at}norm1`).concat0(c).takeAt(s.windows[shifted ? 1 : 0]);
+            const attended = self.windowed(windows, `${at}attn.`, heads, self.bias[block]);
+            x = x.add(attended.takeAt(s.back[shifted ? 1 : 0]));
+            const h = TensorLazy.lazy(self.linear(self.norm(x, `${at}norm2`), `${at}mlp.fc1`)).geluErf().eval();
+            x = x.add(self.linear(h, `${at}mlp.fc2`));
+            block += 1;
+        }
+        out.push(maps(self.norm(x, `backbone.norm${i}`), views.length, s.side));
+        if (i < 3) {
+            const d = `backbone.layers.${i}.downsample.`;
+            const merged = x.takeAt(merging(views.length, s.side, self.gpu)).reshape([x.shape[0] / 4, 4 * c]);
+            const normed = self.norm(merged, `${d}norm`);
+            x = Rows.affine(normed, self.w(`${d}reduction.weight`), TensorCore.zeros([2 * c]).on(self.gpu), MATRIX);
+        }
+    }
+    return out;
+}
+/** Attention within windows of rows w ([windows WINDOW², c]): softmax(q kᵀ / sqrt(HEAD) + bias) v of each window's
+ * heads, then the projection. */
+function Ben2.windowed(self: Ben2, w: Tensor, at: string, heads: i64, bias: Tensor): Tensor {
+    const c = w.shape[1]; const t = WINDOW * WINDOW; const count = w.shape[0] / t;
+    const qkv = self.linear(w, `${at}qkv`).reshape([count, t, 3, heads, HEAD]).permute([2, 0, 3, 1, 4]).contiguous();
+    const part = (k: i64): Tensor => qkv.slice(0, k, k + 1).reshape([count * heads, t, HEAD]);
+    const scores = TensorCore.batchMatmul(part(0), false, part(1), true).mul(1.0 / Math.sqrt(f64(HEAD)));
+    const windows = bias.shape.length === 4 ? bias.shape[0] : 1;
+    const weights = scores.reshape([count / windows, windows * heads, t, t]).add(
+        bias.reshape([1, windows * heads, t, t])
+    ).softmax().reshape([count * heads, t, t]);
+    const o = TensorCore.batchMatmul(weights, false, part(2), false).reshape([count, heads, t, HEAD]).permute([0, 2, 1, 3]);
+    return self.linear(o.reshape([count * t, c]), `${at}proj`);
+}
+
+// ---- The decoder -------------------------------------------------------------------------------------------------
+/** MCLM: the whole's map (the last of l) over the quarters' pooled at 1, 1/4 and 1/8 with sine positions, then each
+ * quarter over its quarter of the whole. */
+function Ben2.mclm(self: Ben2, l: Vec<Tensor>): Vec<Tensor> {
+    const at = "multifieldcrossatt."; const h = l[0].shape[1];
+    const joined = whole(l);
+    let pools: Vec<Tensor> = []; let poses: Vec<Tensor> = [];
+    for (const r of [1, 4, 8]) {
+        const t = (h + r / 2) / r;
+        pools.push(rows(Resize.area(joined, joined.shape[1] / t)));
+        poses.push(sine(t, self.gpu));
+    }
+    const kv = TensorCore.concat(pools, 0);
+    let g = rows(l[4]);
+    g = self.settled(g, self.attend(g.add(sine(h, self.gpu)), kv.add(TensorCore.concat(poses, 0)), kv, `${at}attention.0`),
+        at, "linear1", "linear2");
+    let out: Vec<Tensor> = [];
+    const half = h / 2; const grid = g.reshape([h, h, EMB]);
+    for (const q of range(0, 4)) {
+        const y0 = (q / 2) * half; const x0 = (q % 2) * half;
+        const part = grid.slice(0, y0, y0 + half).slice(1, x0, x0 + half).contiguous().reshape([half * half, EMB]);
+        const lq = rows(l[q]);
+        out.push(map(self.settled(lq, self.attend(lq, part, part, `${at}attention.${q + 1}`), at, "linear3", "linear4"), h));
+    }
+    out.push(map(g, h));
+    return out;
+}
+/** MCRM `at`: each quarter, times the whole's saliency at its place, over its quarter of the whole pooled at 1/2, 1/4
+ * and 1/8; the whole gains the quarters' result. */
+function Ben2.mcrm(self: Ben2, x: Vec<Tensor>, at: string): Vec<Tensor> {
+    const g = x[4]; const h = g.shape[1]; const half = h / 2;
+    const salient = TensorLazy.lazy(self.conv(g, `${at}.sal_conv`)).sigmoid().eval();
+    const map2 = Resize.nearest(salient, 2 * h, 2 * h);
+    let src: Vec<Tensor> = [];
+    for (const q of range(0, 4)) {
+        const loc = x[q].mul(quarter(map2, q));
+        const own = quarter(g, q);
+        let pools: Vec<Tensor> = [];
+        for (const r of [2, 4, 8]) {
+            const t = (h + r / 2) / r;
+            pools.push(rows(Resize.area(own, own.shape[1] / t)));
+        }
+        const kv = TensorCore.concat(pools, 0); const lq = rows(loc);
+        src.push(map(self.settled(lq, self.attend(lq, kv, kv, `${at}.attention.${q}`), `${at}.`, "linear3", "linear4"), h));
+    }
+    const back = Resize.nearest(whole(src), h, h);
+    src.push(g.add(back));
+    return src;
+}
+/** Rows x plus a, then norm1; plus the MLP of linears `up` and `down` (GELU between), then norm2. */
+function Ben2.settled(self: Ben2, x: Tensor, a: Tensor, at: string, up: string, down: string): Tensor {
+    const y = self.norm(x.add(a), `${at}norm1`);
+    const m = TensorLazy.lazy(self.linear(y, `${at}${up}`)).geluErf().eval();
+    return self.norm(y.add(self.linear(m, `${at}${down}`)), `${at}norm2`);
+}
+/** torch's MultiheadAttention `at` of one head: queries q over keys k and values v (rows of EMB), its projections
+ * around it. */
+function Ben2.attend(self: Ben2, q: Tensor, k: Tensor, v: Tensor, at: string): Tensor {
+    const w = self.w(`${at}.in_proj_weight`); const b = self.w(`${at}.in_proj_bias`);
+    const part = (x: Tensor, i: i64): Tensor => Rows.affine(
+        x, w.slice(0, i * EMB, (i + 1) * EMB), b.slice(0, i * EMB, (i + 1) * EMB), MATRIX
+    ).cast(TensorCore.BF16);
+    const kv = TensorCore.concat([part(k, 1), part(v, 2)], 1, TensorCore.BF16);
+    const out = TensorCore.zeros([q.shape[0], EMB]).on(self.gpu).cast(TensorCore.BF16);
+    Attention.crossAttentionRows(part(q, 0), kv, 1, EMB, out, []);
+    return self.linear(out, `${at}.out_proj`);
+}
+
+// ---- Layers ------------------------------------------------------------------------------------------------------
+/** Convolution `name` of x ([c, h, w]): k x k (its weight's) at `stride` with `pad` zeros around (-1: the same size). */
+function Ben2.conv(self: Ben2, x: Tensor, name: string, stride: i64 = 1, pad: i64 = -1): Tensor {
+    const w = self.w(`${name}.weight`); const how = Conv.window(w.shape[2], stride, pad);
+    return Conv.conv2d(x, w, self.w(`${name}.bias`), how, MATRIX).evalIn(F32).reshape(
+        [w.shape[0], how.rows(x.shape[1]), how.columns(x.shape[2])]
+    );
+}
+/** make_cbr of x ([c, h, w]): convolution `conv`, InstanceNorm and GELU. */
+function Ben2.cbr(self: Ben2, x: Tensor, conv: string): Tensor {
+    return TensorLazy.lazy(Conv.instanceNorm(self.conv(x, conv), 1.0e-5)).geluErf().eval();
+}
+/** make_cbr `name` (its convolution at `name.0`) of every map of xs. */
+function Ben2.cbrs(self: Ben2, xs: Vec<Tensor>, name: string): Vec<Tensor> {
+    return xs.map(x => self.cbr(x, `${name}.0`));
+}
+function Ben2.linear(self: Ben2, x: Tensor, name: string): Tensor {
+    return Rows.affine(x, self.w(`${name}.weight`), self.w(`${name}.bias`), MATRIX);
+}
+function Ben2.norm(self: Ben2, x: Tensor, name: string): Tensor {
+    return Rows.layerNorm(x, self.w(`${name}.weight`), self.w(`${name}.bias`), 1.0e-5)[0];
+}
+
+// ---- Shapes ------------------------------------------------------------------------------------------------------
+/** Each map of a plus b's at its size (bilinear). */
+function added(a: Vec<Tensor>, b: Vec<Tensor>): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, a.length)) {
+        out.push(a[i].add(Resize.bilinear(b[i], a[i].shape[1], a[i].shape[2])));
+    }
+    return out;
+}
+/** Quarter q (top left, top right, bottom left, bottom right) of x ([c, h, w]). */
+function quarter(x: Tensor, q: i64): Tensor {
+    const h = x.shape[1] / 2; const w = x.shape[2] / 2; const y0 = (q / 2) * h; const x0 = (q % 2) * w;
+    return x.slice(1, y0, y0 + h).slice(2, x0, x0 + w).contiguous();
+}
+/** The first four maps of xs ([c, h, w] each) as the quarters of one [c, 2h, 2w]. */
+function whole(xs: Vec<Tensor>): Tensor {
+    return TensorCore.concat([TensorCore.concat([xs[0], xs[1]], 2), TensorCore.concat([xs[2], xs[3]], 2)], 1);
+}
+/** A map ([c, h, w]) as rows ([h w, c]), and back. */
+function rows(x: Tensor): Tensor { return x.reshape([x.shape[0], x.shape[1] * x.shape[2]]).transpose(); }
+function map(x: Tensor, side: i64): Tensor { return x.transpose().reshape([x.shape[1], side, side]); }
+/** Rows of `views` maps of side x side (in order) as their maps. */
+function maps(x: Tensor, views: i64, side: i64): Vec<Tensor> {
+    let out: Vec<Tensor> = []; const n = side * side;
+    for (const v of range(0, views)) { out.push(map(x.rows(v * n, (v + 1) * n), side)); }
+    return out;
+}
+/** Rows x ([n, c]) and one zero row after them. */
+function Tensor.concat0(self: Tensor, c: i64): Tensor {
+    return TensorCore.concat([self, TensorCore.placedOn(TensorCore.zeros([1, c]), self.gpu())], 0);
+}
+/** The sine positions of a side x side map ([side², EMB]: PositionEmbeddingSine, normalized, of the pixels' centers). */
+function sine(side: i64, gpu: Gpu): Tensor {
+    return TensorCore.fromData([side * side, EMB], sinePositions(EMB, side, side, 0.5)).on(gpu);
+}
+/** A stage of `views` maps of side x side: its windows' rows and the shifted windows' mask (BasicLayer's). */
+function stage(side: i64, gpu: Gpu): Stage {
+    const views: i64 = 5; const per = (side + WINDOW - 1) / WINDOW;
+    const count = per * per; const t = WINDOW * WINDOW; const zero = views * side * side;
+    let windows: Vec<Tensor> = []; let back: Vec<Tensor> = [];
+    for (const shift of [0, SHIFT]) {
+        const order = Swin.windowOrder(side, side, WINDOW, WINDOW, shift, shift);
+        let ids: Vec<f32> = new Array(views * count * t).fill(0.0);
+        let inverse: Vec<f32> = new Array(views * side * side).fill(0.0);
+        for (const v of range(0, views)) {
+            for (const p of range(0, count * t)) {
+                const row = v * count * t + p;
+                if (order[p] >= 0) { ids[row] = f64(v * side * side + order[p]); inverse[v * side * side + order[p]] = f64(row); }
+                else { ids[row] = f64(zero); }
+            }
+        }
+        windows.push(TensorCore.fromData([views * count * t], ids).on(gpu));
+        back.push(TensorCore.fromData([views * side * side], inverse).on(gpu));
+    }
+    const mask = Swin.shiftMask(side, side, WINDOW, WINDOW, SHIFT, SHIFT);
+    return { side: side, count: count, windows: windows, back: back, mask: TensorCore.fromData([count, t, t], mask).on(gpu) };
+}
+/** The rows of PatchMerging: for each 2 x 2 cell of `views` maps of side x side, its rows (0, 0), (1, 0), (0, 1), (1, 1). */
+function merging(views: i64, side: i64, gpu: Gpu): Tensor {
+    const half = side / 2; let ids: Vec<f32> = [];
+    for (const v of range(0, views)) {
+        for (const y of range(0, half)) {
+            for (const x of range(0, half)) {
+                for (const d of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+                    ids.push(f64(v * side * side + (2 * y + d[0]) * side + 2 * x + d[1]));
+                }
+            }
+        }
+    }
+    return TensorCore.fromData([ids.length], ids).on(gpu);
+}
+/** The relative position bias of a block ([heads, WINDOW², WINDOW²]) from its table ([(2 WINDOW - 1)², heads]). */
+function relative(table: Tensor, heads: i64, gpu: Gpu): Tensor {
+    const t = WINDOW * WINDOW; const span = 2 * WINDOW - 1; const v = table.values();
+    let out: Vec<f32> = new Array(heads * t * t).fill(0.0);
+    for (const i of range(0, t)) {
+        for (const j of range(0, t)) {
+            const at = (i / WINDOW - j / WINDOW + WINDOW - 1) * span + i % WINDOW - j % WINDOW + WINDOW - 1;
+            for (const h of range(0, heads)) { out[(h * t + i) * t + j] = v[at * heads + h]; }
+        }
+    }
+    return TensorCore.fromData([heads, t, t], out).on(gpu);
+}

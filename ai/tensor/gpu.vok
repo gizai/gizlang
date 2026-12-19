@@ -1,0 +1,1023 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/tensor/gpu: tensors on a GPU: kernels for elementwise chains and matmul on the FMA units, in the CPU's order.
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import * as Tile from "../tile/ir.vok";
+import {lowerKernel, lowerScalar} from "../tile/codegen.vok";
+import {F32, I8, Tensor, broadcastShape, elements, fromData, outBuffer, placed} from "./storage.vok";
+import {Semiring, Ring, Field, Ordered, exp, log} from "vok/math";
+import {packF64s, packI32s, packI64s, unpackF64s, unpackI32s, unpackI64s} from "vok/text";
+import {
+    Lazy,
+    Step,
+    OP_ABS,
+    OP_ADD,
+    OP_BF16,
+    OP_DIV,
+    OP_EXP,
+    OP_GELU,
+    OP_GELU_ERF,
+    OP_GELU_ERF_GRAD,
+    OP_GELU_GRAD,
+    OP_GREATER,
+    OP_INPUT,
+    OP_LOG,
+    OP_MAX,
+    OP_MIN,
+    OP_MUL,
+    OP_NEG,
+    OP_RELU,
+    OP_SIGMOID,
+    OP_SQRT,
+    OP_SQUARE,
+    OP_SUB,
+    OP_TANH
+} from "./lazy.vok";
+import {key} from "./random.vok";
+import {hostEval} from "./host.vok";
+
+// ---- GPU -------------------------------------------------------------------
+// Operations on GPU tensors are vokhw/kernel Kernels, printed for the GPU at
+// hand and compiled once per shape of work. An f32 kernel does the CPU's
+// operations in the CPU's order with no contraction, so its result is the CPU's
+// bit for bit (but the sign of a zero from max/min); F16 and BF16 tensors load
+// as f32 and store rounded to nearest even.
+/** The GPU of the first operand there, every other operand moved to it. */
+export function gpuOf(xs: Vec<Tensor>): Gpu {
+    for (const t of xs) { const p = t._gpu;
+        if (p !== undefined) { return p.gpu; } }
+    assert(false);
+}
+/** The text of SHAPE as a key ("[2,3,]"). */
+export function keyOf(shape: Vec<i64>): string {
+    let s = "[";
+    for (const d of shape) { s = `${s}${d},`; }
+    return `${s}]`;
+}
+/** The blocks of 256 threads that cover THREADS threads. */
+export function blocks256(threads: i64): i64 { return (threads + 255) / 256; }
+/** For each output axis, input t's stride (0 where it is broadcast), and the
+ * output's extent and inner size there: how an output index reads t. */
+type Axis = { stride: i64; extent: i64; inner: i64; leading: bool; };
+function axesOf(t: Vec<i64>, shape: Vec<i64>): Vec<Axis> {
+    const rank = shape.length;
+    const offset = rank - t.length;
+    let out: Vec<Axis> = [];
+    let s: i64 = 1; let inner: i64 = 1;
+    let strides: Vec<i64> = new Array(rank).fill(0);
+    for (const k of range(0, t.length)) {
+        const axis = t.length - 1 - k;
+        if (t[axis] !== 1) { strides[axis + offset] = s; }
+        s = s * t[axis];
+    }
+    let inners: Vec<i64> = new Array(rank).fill(1);
+    for (const k of range(0, rank)) { const axis = rank - 1 - k; inners[axis] = inner; inner = inner * shape[axis]; }
+    let leading = true;
+    for (const axis of range(0, rank)) {
+        if (strides[axis] !== 0) { out.push({ stride: strides[axis], extent: shape[axis], inner: inners[axis], leading: leading }); }
+        if (shape[axis] !== 1) { leading = false; }
+    }
+    return out;
+}
+/** Output index i's element of input `shape` broadcast to `out`. */
+function indexIn(k: mut Kernel, i: i64, shape: Vec<i64>, out: Vec<i64>): i64 {
+    const own = elements(shape);
+    if (own === 1) { return k.long(0); }
+    if (shape.sameItems(out)) { return i; }
+    let at = k.long(0);
+    for (const x of axesOf(shape, out)) {
+        // The first axis needs no remainder (i < total): its extent stays out of the kernel (rowFree).
+        const q = x.leading ? k.udiv(
+            i, k.long(x.inner)
+        ): k.urem(
+            k.udiv(i, k.long(x.inner)), k.long(x.extent)
+        );
+        at = k.add(at, k.mul(q, k.long(x.stride)));
+    }
+    return at;
+}
+/** A chain's inputs as a kernel takes them: dtypes[j] is input j's buffer type, -1 for a one-element host input (a
+ * scalar parameter, its f32 bits), -2 for the product the chain runs over (matmulKernel, mmaKernel) or -3 for its
+ * Product.low (two buffers, D and U: mmaKernel only). */
+export type ChainArgs = { x: Lazy; dtypes: Vec<i64>; buffers: Vec<Buffer>; scalars: Vec<u64>; shapes: Vec<Vec<i64>>; key: string; };
+export function chainArgs(x: Lazy, gpu: Gpu): ChainArgs {
+    const shapes = rowFree(x);
+    let out: ChainArgs = { x: x, dtypes: [], buffers: [], scalars: [], shapes: shapes, key: "" };
+    for (const j of range(0, x.inputs.length)) {
+        const t = x.inputs[j];
+        if (j === 0 && x._product !== undefined) { out.dtypes.push(-2); out.key = `${out.key} p`; }
+        else if (lowInput(x, j)) {
+            const p = x._product!; const d = p.low[0].on(gpu); const u = p.low[1].on(gpu);
+            out.dtypes.push(-3);
+            out.buffers.push(d.buffer());
+            out.buffers.push(u.buffer());
+            out.key = `${out.key} l${d.dtype()},${p.low[0].shape[1]}`;
+        }
+        else if (t.isHost() && elements(t.shape) === 1) {
+            out.dtypes.push(-1);
+            out.scalars.push(u64(f32Bits(t.flat()[0])));
+            out.key = `${out.key} s`;
+        }
+        else {
+            const on = t.on(gpu);
+            out.dtypes.push(on.dtype());
+            out.buffers.push(on.buffer());
+            out.key = `${out.key} ${on.dtype()}${keyOf(shapes[j])}`;
+        }
+    }
+    for (const s of x.steps) { out.key = `${out.key} ${s.op},${s.a},${s.b}`; }
+    out.key = `${out.key} ${keyOf(shapes[shapes.length - 1])}`;
+    return out;
+}
+/** The rows of a chain's kernel: its first axis, and an input's of its rank and first extent, built as ROWS. */
+const ROWS: i64 = 2147483647;
+/** The shapes a chain's kernel is built for (its inputs', then its own): the first axis stands as ROWS where the
+ * output's and an input's of the same rank agree, as the kernel reads the rows only by its count n. So one kernel
+ * serves every count of rows; with the real count in its key, each new text or clip length compiled kernels for
+ * seconds. */
+function rowFree(x: Lazy): Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = [];
+    const rank = x.shape.length;
+    for (const t of x.inputs) {
+        let s = t.shape.slice(0, t.shape.length);
+        if (rank > 0 && s.length === rank && s[0] === x.shape[0]) { s[0] = ROWS; }
+        out.push(s);
+    }
+    let own = x.shape.slice(0, rank);
+    if (rank > 0) { own[0] = ROWS; }
+    out.push(own);
+    return out;
+}
+/** Whether input j of x stands for its Product.low. */
+function lowInput(x: Lazy, j: i64): bool { const p = x._product;
+    if (p !== undefined) { return p.low.length > 0 && p.lowAt === j; } else { return false; } }
+/** The chain's buffers in kernel k (declared before any scalar): input j's, or -1. */
+export function chainBuffers(k: mut Kernel, dtypes: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const j of range(0, dtypes.length)) {
+        if (dtypes[j] === -3) { out.push(k.buffer(`d${j}`, K.E_U16)); k.buffer(`u${j}`, K.E_U16); }
+        else if (dtypes[j] < 0) { out.push(-1); } else { out.push(k.buffer(`in${j}`, dtypes[j])); }
+    }
+    return out;
+}
+/** The chain's scalar parameters in kernel k: input j's, or -1. */
+export function chainScalars(k: mut Kernel, dtypes: Vec<i64>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const j of range(0, dtypes.length)) {
+        if (dtypes[j] === -1) { out.push(k.scalar(`s${j}`)); } else { out.push(-1); }
+    }
+    return out;
+}
+/** The one Lazy-to-Tile operation map, shared by standalone kernels and embedded product epilogues. */
+function chainExpression(p: Tile.Program, steps: Vec<Step>, inputs: Vec<Tile.Tile>): Tile.Tile {
+    let at: Vec<Tile.Tile> = [];
+    for (const step of steps) {
+        if (step.op === OP_INPUT) { at.push(inputs[step.a]); continue; }
+        const a = at[step.a];
+        const paired = (step.op >= OP_ADD && step.op <= OP_MIN) || step.op === OP_GREATER
+            || step.op === OP_GELU_GRAD || step.op === OP_GELU_ERF_GRAD;
+        const b = paired ? at[step.b] : a;
+        let value = a;
+        if (step.op === OP_ADD) { value = a.add(b); }
+        else if (step.op === OP_SUB) { value = a.sub(b); }
+        else if (step.op === OP_MUL) { value = a.mul(b); }
+        else if (step.op === OP_DIV) { value = a.div(b); }
+        else if (step.op === OP_MAX) { value = a.maximum(b); }
+        else if (step.op === OP_MIN) { value = a.minimum(b); }
+        else if (step.op === OP_GREATER) { value = a.gt(b).select(p.k(1), p.k(0)); }
+        else if (step.op === OP_NEG) { value = a.neg(); }
+        else if (step.op === OP_ABS) { value = a.abs(); }
+        else if (step.op === OP_SQRT) { value = a.sqrt(); }
+        else if (step.op === OP_EXP) { value = a.exp(); }
+        else if (step.op === OP_LOG) { value = a.log(); }
+        else if (step.op === OP_TANH) { value = a.tanh(); }
+        else if (step.op === OP_SIGMOID) { value = a.sigmoid(); }
+        else if (step.op === OP_RELU) { value = a.relu(); }
+        else if (step.op === OP_SQUARE) { value = a.mul(a); }
+        else if (step.op === OP_GELU) { value = a.gelu(); }
+        else if (step.op === OP_GELU_GRAD) { value = a.geluGrad(b); }
+        else if (step.op === OP_GELU_ERF) { value = a.geluErf(); }
+        else if (step.op === OP_GELU_ERF_GRAD) { value = a.geluErfGrad(b); }
+        else if (step.op === OP_BF16) { value = a.to(Tile.BF16); }
+        else { Tile.need(false, `unknown Tensor chain operation ${step.op}`); }
+        at.push(value);
+    }
+    return at[at.length - 1];
+}
+/** The chain's value at output element i: `first` is the product's value there (-1 where there is none), `second` its
+ * Product.low's (mmaKernel), at row
+ * `row` and column `col` of C, so an input of C's shape reads element i, a row vector element col and a column
+ * vector element row without a division. */
+export function chainValue(
+    k: mut Kernel, x: Lazy, slots: Vec<i64>, scalars: Vec<i64>, i: i64, first: i64, row: i64, col: i64, second: i64 = -1
+): i64 {
+    let values: Vec<i64> = []; let parameters: Vec<Tile.Parameter> = [];
+    const shapes = rowFree(x);
+    for (const j of range(0, x.inputs.length)) {
+        let v: i64 = 0;
+        if (j === 0 && first >= 0) { v = first; }
+        else if (lowInput(x, j)) { assert(second >= 0); v = second; }
+        else if (slots[j] < 0) { v = k.bits(K.F32, k.to(K.I32, scalars[j])); }
+        else { v = k.load(slots[j], inputIndex(k, i, row, col, shapes[j], shapes[shapes.length - 1])); }
+        if (slots[j] >= 0 && x.inputs[j].dtype() === I8) { v = k.to(K.F32, v); }
+        values.push(v); parameters.push({ shape: [1], dtype: k.code[v].t });
+    }
+    let result: Option<Tile.Tile> = undefined;
+    Tile.trace([1], parameters, (p): void => {
+        p.contraction(false); let inputs: Vec<Tile.Tile> = [];
+        for (const j of range(0, parameters.length)) { inputs.push(p.scalar(j)); }
+        result = chainExpression(p, x.steps, inputs);
+    });
+    return lowerScalar(k, result!, values);
+}
+/** The element of input `shape` (broadcast to `out`) at output element i, at row `row` and column `col` of a product
+ * (-1 where there is none). */
+function inputIndex(k: mut Kernel, i: i64, row: i64, col: i64, shape: Vec<i64>, out: Vec<i64>): i64 {
+    if (row >= 0) {
+        const n = out[out.length - 1]; const own = elements(shape);
+        if (own > 1 && own === n && shape[shape.length - 1] === n) { return col; }
+        // Axis by axis: with ROWS standing for the first axis, a product of the extents overflows.
+        if (own > 1 && shape.length === out.length && shape[shape.length - 1] === 1 && sameRows(shape, out)) {
+            return row;
+        }
+    }
+    return indexIn(k, i, shape, out);
+}
+/** Whether `shape` and `out` (of one rank) agree on every axis but the last. */
+function sameRows(shape: Vec<i64>, out: Vec<i64>): bool {
+    for (const a of range(0, out.length - 1)) { if (shape[a] !== out[a]) { return false; } }
+    return true;
+}
+/** Flat buffers keep one varying leading extent; the other dimensions are constants of the chain key. */
+function tailElements(shape: Vec<i64>): i64 {
+    let count: i64 = 1; for (const axis of range(1, shape.length)) { count *= shape[axis]; } return count;
+}
+function sameFlatClass(shape: Vec<i64>, out: Vec<i64>): bool {
+    const varying = shape.length > 0 && shape[0] === ROWS;
+    const outputVarying = out.length > 0 && out[0] === ROWS;
+    if (varying !== outputVarying) { return false; }
+    return varying ? tailElements(shape) === tailElements(out) : elements(shape) === elements(out);
+}
+function chainParameters(types: Vec<i64>, dtype: i64, shapes: Vec<Vec<i64>>): Vec<Tile.Parameter> {
+    let parameters: Vec<Tile.Parameter> = [{ shape: [ROWS], dtype: dtype }];
+    for (const j of range(0, types.length)) {
+        if (types[j] === -1) { parameters.push({ shape: [1], dtype: Tile.F32 }); continue; }
+        Tile.need(types[j] >= 0, "a standalone chain has no pending product");
+        if (sameFlatClass(shapes[j], shapes[shapes.length - 1])) { parameters.push({ shape: [ROWS], dtype: types[j], shapeOf: 0 }); }
+        else if (shapes[j].length > 0 && shapes[j][0] === ROWS) {
+            parameters.push({ shape: [ROWS, tailElements(shapes[j])], dtype: types[j] });
+        } else { parameters.push({ shape: [1, elements(shapes[j])], dtype: types[j] }); }
+    }
+    return parameters;
+}
+function chainDimensions(x: Lazy, types: Vec<i64>, shapes: Vec<Vec<i64>>): Vec<u64> {
+    let dimensions = [u64(elements(x.shape))];
+    for (const j of range(0, types.length)) {
+        if (types[j] >= 0 && shapes[j].length > 0 && shapes[j][0] === ROWS
+            && !sameFlatClass(shapes[j], shapes[shapes.length - 1])) { dimensions.push(u64(x.inputs[j].shape[0])); }
+    }
+    return dimensions;
+}
+function chainIndex(p: Tile.Program, index: Tile.Tile, shape: Vec<i64>, out: Vec<i64>): Tile.Tile {
+    let at = p.integer(0, index.shape);
+    for (const axis of axesOf(shape, out)) {
+        let q = index.div(p.integer(axis.inner));
+        if (!axis.leading) { q = q.rem(p.integer(axis.extent)); }
+        at = at.add(q.mul(p.integer(axis.stride)));
+    }
+    return at;
+}
+/** The chain as one Tile kernel, traced only when this operation and shape class is compiled. */
+function chainKernel(kind: string, arch: string, steps: Vec<Step>, types: Vec<i64>, dtype: i64, shapes: Vec<Vec<i64>>): Kernel {
+    const parameters = chainParameters(types, dtype, shapes);
+    const prog = Tile.trace([1], parameters, (p): void => {
+        p.contraction(false); const out = p.write(0, [256]); const id = p.id(0);
+        const index = p.iota([256], 1, Tile.I64).add(id.mul(p.int(256)).value(Tile.I64));
+        let inputs: Vec<Tile.Tile> = [];
+        for (const j of range(0, types.length)) {
+            if (types[j] === -1) { inputs.push(p.scalar(j + 1, [256])); continue; }
+            const source = p.read(j + 1, [256]);
+            const value = parameters[j + 1].shapeOf === 0 ? source.at([id])
+                : source.gather(chainIndex(p, index, shapes[j], shapes[shapes.length - 1]));
+            inputs.push(types[j] === I8 ? value.to(Tile.F32) : value);
+        }
+        out.put(chainExpression(p, steps, inputs), [id]);
+    }, { warps: 8, stages: 0 });
+    return lowerKernel(prog, kind, arch, 8);
+}
+/** The chain's tensor on `gpu` as `dtype` (-1: F32), in one kernel; host inputs are uploaded first, but for
+ * one-element ones, which go as parameters. */
+export function evalGpu(x: Lazy, gpu: Gpu, dtype: i64, into: Option<Buffer>): Tensor {
+    let stored = F32; if (dtype >= 0) { stored = dtype; }
+    const out = stored;
+    const args = chainArgs(x, gpu);
+    const types = args.dtypes; const shapes = args.shapes; const steps = x.steps;
+    const kind = gpu.kind; const arch = gpu.arch;
+    const kernel = gpu.compile(`tile${Tile.ABI} chain ${out}${args.key}`, (): Kernel => { return chainKernel(kind, arch, steps, types, out, shapes); });
+    const total = elements(x.shape);
+    const c = outBuffer(gpu, into, total * K.sizeOf(out));
+    let all = [c];
+    for (const b of args.buffers) { all.push(b); }
+    let scalars = chainDimensions(x, types, shapes); scalars += args.scalars;
+    if (total > 0) { gpu.run(kernel, blocks256(total), 256, all, scalars); }
+    return placed(x.shape, gpu, c, out);
+}
+function castKernel(kind: string, arch: string, from: i64, to: i64): Kernel {
+    // Flat extents are launch parameters, so one program serves every element count, including one.
+    const prog = Tile.trace([1], [{ shape: [ROWS], dtype: to }, { shape: [ROWS], dtype: from, shapeOf: 0 }], (p): void => {
+        const out = p.write(0, [256]); const x = p.read(1, [256]); const i = p.id(0);
+        const v = x.at([i]);
+        const integer = (from === K.E_I8 || from === K.E_U8) && K.valueOf(to) === K.F32;
+        out.put(integer ? v.to(Tile.F32) : v, [i]);
+    }, { warps: 8, stages: 0 });
+    return lowerKernel(prog, kind, arch, 8);
+}
+/** A GPU tensor's values stored as `dtype`. */
+export function castGpu(t: Tensor, dtype: i64): Tensor {
+    const p = t.onGpu();
+    const from = p.dtype;
+    const kind = p.gpu.kind; const arch = p.gpu.arch;
+    const kernel = p.gpu.compile(`tile${Tile.ABI} cast ${from} ${dtype}`, (): Kernel => {
+        return castKernel(kind, arch, from, dtype);
+    });
+    const total = elements(t.shape);
+    const out = p.gpu.bytes(total * K.sizeOf(dtype));
+    const blocks = blocks256(total);
+    if (total > 0) { p.gpu.run(kernel, blocks, 256, [out, p.buffer], [u64(total)]); }
+    return placed(t.shape, p.gpu, out, dtype);
+}
+/** The first row and column of C of tile g of a matrix of `per` tiles, `tiles` of them a row of tiles, each `rows` x
+ * `cols` (values): in groups of TILE_GROUP rows of tiles, column by column, so the tiles that run at once share their
+ * rows of A and columns of B in the cache. */
+const TILE_GROUP: i64 = 8;
+function tileOrigin(k: mut Kernel, g: i64, per: i64, tiles: i64, rows: i64, cols: i64): Vec<i64> {
+    const rowsOfTiles = k.udiv(per, tiles); const groupSize = k.mul(k.long(TILE_GROUP), tiles);
+    const first = k.mul(k.udiv(g, groupSize), k.long(TILE_GROUP)); const inGroup = k.urem(g, groupSize);
+    const height = k.min(k.sub(rowsOfTiles, first), k.long(TILE_GROUP));
+    return [k.mul(k.add(first, k.urem(inGroup, height)), rows), k.mul(k.udiv(inGroup, height), cols)];
+}
+/** The scalars that place a product kernel's workgroups (tileOf): first, count, subRows, subCols. */
+export function tileScalars(k: mut Kernel): Vec<i64> {
+    return [k.scalar("first"), k.scalar("count"), k.scalar("subRows"), k.scalar("subCols")];
+}
+/** Workgroup g0's batch and the first row and column of its part of C. A batch has `count` workgroups, from tile
+ * `first` on, of C in tiles (tileOrigin) of rows subRows x cols subCols; each workgroup makes one of the subRows x
+ * subCols parts of rows x cols of its tile. So the last wave of a plan of large tiles can run as parts on more
+ * workgroups, with the same sums. A plain launch has first 0, count per and one part. */
+export function tileOf(k: mut Kernel, g0: i64, tiles: i64, per: i64, place: Vec<i64>, rows: i64, cols: i64): Vec<i64> {
+    const batch = k.udiv(g0, place[1]); const r = k.urem(g0, place[1]);
+    const parts = k.mul(place[2], place[3]); const part = k.urem(r, parts);
+    const origin = tileOrigin(
+        k, k.add(place[0], k.udiv(r, parts)), per, tiles, k.mul(k.long(rows), place[2]), k.mul(k.long(cols), place[3])
+    );
+    return [
+        batch,
+        k.add(origin[0], k.mul(k.udiv(part, place[3]), k.long(rows))),
+        k.add(origin[1], k.mul(k.urem(part, place[3]), k.long(cols)))
+    ];
+}
+// matmul on the FMA units: 256 threads (16x16) per `rows` x `cols` tile of C (64, 128 or 256 each; 64 threads, 8x8,
+// for 32 x 32), each thread rows / 16 x cols / 16 sums in groups of 4 rows and 4 columns, 4 x lanes apart. k goes in
+// steps of 16 through `stages` buffers of workgroup memory, laid across k (rows of the tile's side + 4). With 3 or more stages
+// (F32 operands) the copies run in the background (Kernel.copy, copyElement) while the tile multiplies the steps
+// before, as in mmaKernel; there an operand read along k in 16 bytes is laid along k instead (rows of 16 + 4),
+// so it copies 16 bytes at a time, not 4. With 2 each thread loads its elements of the next step into registers
+// while the tile multiplies this one, and stores them in the other buffer after: where copies are done at once,
+// so the loads of a step wait for no workgroup-memory write. Each sum adds a[i][p] * b[p][j] by fma for p = 0..k
+// in order from 0, as the CPU's tiles do; past k both operands are zero, which leaves a sum unchanged. Element (i,
+// p) of batch q of A is a[q*abatch + i*ars + p*aps] (B likewise), so one kernel reads either operand transposed
+// in place; rows and columns past the edge are not stored.
+const FMA_DEPTH: i64 = 16;
+export function matmulKernel(
+    da: i64,
+    db: i64,
+    dc: i64,
+    rows: i64,
+    cols: i64,
+    stages: i64,
+    alongA: bool,
+    alongB: bool,
+    wideA: bool,
+    wideB: bool,
+    chain: Lazy,
+    dtypes: Vec<i64>
+): Kernel {
+    assert(
+        ((rows === 32 && cols === 32) || (rows >= 64 && cols >= 64 && rows <= 256 && cols <= 256))
+            && (stages === 2 || (stages >= 3 && da === F32 && db === F32))
+    );
+    const lanes = fmaLanes(rows); const threads = lanes * lanes;
+    let k = K.kernel("matmul", threads);
+    const c = k.buffer("c", dc); const a = k.buffer("a", da); const b = k.buffer("b", db);
+    const ins = chainBuffers(k, dtypes);
+    const m = k.scalar("m");
+    const kk = k.scalar("k");
+    const n = k.scalar("n");
+    const tiles = k.scalar("tiles");
+    const per = k.scalar("per");
+    const place = tileScalars(k);
+    const ars = k.scalar("ars"); const aps = k.scalar("aps"); const brs = k.scalar("brs"); const bps = k.scalar("bps");
+    const abatch = k.scalar("abatch"); const bbatch = k.scalar("bbatch"); const ss = chainScalars(k, dtypes);
+    // Rows of a side + 4 floats: a 16-byte read of a row stays aligned, and the reads of a warp meet each bank once.
+    const sides = [fmaSide(stages >= 3 && alongA && wideA, rows), fmaSide(stages >= 3 && alongB && wideB, cols)];
+    const as = k.workgroup(K.E_F32, stages * sides[0].stage); const bs = k.workgroup(K.E_F32, stages * sides[1].stage);
+    const g0 = k.gid(); const t = k.tid();
+    const origin = tileOf(k, g0, tiles, per, place, rows, cols);
+    const batch = origin[0];
+    const rb = origin[1];
+    const cb = origin[2];
+    const tx = k.and(t, k.long(lanes - 1)); const ty = k.udiv(t, k.long(lanes));
+    const groups = [rows / (4 * lanes), cols / (4 * lanes)];
+    // A thread's rows of C start at ry, its columns at cx (fmaFirst), each its 4 groups elements fmaOffset on.
+    const ry = fmaFirst(k, sides[0], ty); const cx = fmaFirst(k, sides[1], tx);
+    const steps = k.udiv(k.add(kk, k.long(FMA_DEPTH - 1)), k.long(FMA_DEPTH));
+    const aBase = k.mul(batch, abatch); const bBase = k.mul(batch, bbatch);
+    const shared = [as, bs];
+    let acc: Vec<i64> = [];
+    if (stages >= 3) {
+        const ops = [
+            fmaCopier(k, a, as, sides[0], t, alongA, wideA, rb, m, aBase, ars, aps),
+            fmaCopier(k, b, bs, sides[1], t, alongB, wideB, cb, n, bBase, bps, brs)
+        ];
+        for (const s of range(0, stages - 1)) { fmaFill(k, ops, k.long(s), k.long(s * FMA_DEPTH), kk); k.commit(); }
+        for (const q of range(0, 16 * groups[0] * groups[1])) { acc.push(k.variable(k.float(0))); }
+        // The buffer this step reads; the one it fills is the one before it (stages - 1 ahead), wrapped without a
+        // division.
+        const reading = k.variable(k.long(0));
+        const step = k.repeat(k.long(0), steps, k.long(1));
+        k.wait(stages - 2); k.barrier();
+        const now = k.get(reading);
+        const ahead = k.add(step, k.long(stages - 1));
+        const filling = k.select(k.eq(now, k.long(0)), k.long(stages - 1), k.sub(now, k.long(1)));
+        k.when(k.lt(ahead, steps)); fmaFill(k, ops, filling, k.mul(ahead, k.long(FMA_DEPTH)), kk); k.end();
+        k.commit();
+        fmaProducts(k, shared, sides, acc, now, groups, ry, cx);
+        k.set(reading, k.select(k.eq(now, k.long(stages - 1)), k.long(0), k.add(now, k.long(1))));
+        k.next();
+    } else {
+        const ops = [
+            fmaCopies(k, a, t, rows, alongA, wideA, rb, m, aBase, ars, aps),
+            fmaCopies(k, b, t, cols, alongB, wideB, cb, n, bBase, bps, brs)
+        ];
+        fmaLoad(k, ops, k.long(0), kk);
+        const start = k.long(0); fmaStore(k, shared, ops, [start, start]);
+        k.barrier();
+        for (const q of range(0, 16 * groups[0] * groups[1])) { acc.push(k.variable(k.float(0))); }
+        const step = k.repeat(k.long(0), steps, k.long(1));
+        // The buffer this step reads (0 or 1), and the other one, which takes the next step.
+        const now = k.and(step, k.long(1)); const other = k.sub(k.long(1), now);
+        const ahead = k.add(step, k.long(1));
+        k.when(k.lt(ahead, steps)); fmaLoad(k, ops, k.mul(ahead, k.long(FMA_DEPTH)), kk); k.end();
+        fmaProducts(k, shared, sides, acc, now, groups, ry, cx);
+        const into = [k.mul(other, k.long(sides[0].stage)), k.mul(other, k.long(sides[1].stage))];
+        k.when(k.lt(ahead, steps)); fmaStore(k, shared, ops, into); k.end();
+        k.barrier();
+        k.next();
+    }
+    const cbase = k.mul(batch, k.mul(m, n));
+    // The chain's values first, then the stores: a load of the chain's inputs then waits for no store before it (they
+    // may be the same memory). An element outside C reads element 0 and is not stored.
+    const zero = k.long(0);
+    let outs: Vec<Vec<i64>> = [];
+    for (const r of range(0, 4 * groups[0])) { for (const q of range(0, 4 * groups[1])) {
+        const i = k.add(k.add(rb, ry), k.long(fmaOffset(sides[0], r)));
+        const j = k.add(k.add(cb, cx), k.long(fmaOffset(sides[1], q)));
+        const ok = k.and(k.lt(i, m), k.lt(j, n));
+        const at = k.add(cbase, k.add(k.mul(i, n), j));
+        outs.push(
+            [
+                at,
+                ok,
+                chainValue(
+                    k,
+                    chain,
+                    ins,
+                    ss,
+                    k.select(ok, at, zero),
+                    k.get(acc[r * 4 * groups[1] + q]),
+                    k.select(ok, i, zero),
+                    k.select(ok, j, zero)
+                )
+            ]
+        );
+    } }
+    for (const o of outs) { k.when(o[1]); k.store(c, o[0], o[2]); k.end(); }
+    return k;
+}
+/** How one operand's `edge` x 16 tile lies in a stage of workgroup memory: across k (rows of edge + 4 for each k) or,
+ * where `rows`, along k (a row of FMA_DEPTH + 4 for each row of the tile); `stage` elements a stage. */
+type FmaSide = { rows: bool; stage: i64; lanes: i64; edge: i64; };
+const FMA_ROW: i64 = 20; // FMA_DEPTH + 4
+export function fmaSide(rows: bool, edge: i64): FmaSide {
+    if (rows) { return { rows: true, stage: edge * FMA_ROW, lanes: fmaLanes(edge), edge: edge }; }
+    return { rows: false, stage: FMA_DEPTH * (edge + 4), lanes: fmaLanes(edge), edge: edge };
+}
+/** Across k a thread's elements of an operand (rows of A, columns of B) are in groups of 4 consecutive ones, 64 apart,
+ * as a 16-byte read gives them. Along k they are 16 apart: the 16 threads of a row of threads then read 16 rows of
+ * the tile, FMA_ROW floats apart, which meet each bank once (4 apart they would meet 2 of the 8 groups of banks). */
+function fmaFirst(k: mut Kernel, side: FmaSide, x: i64): i64 {
+    if (side.rows) { return x; }
+    return k.shl(x, k.long(2));
+}
+function fmaOffset(side: FmaSide, r: i64): i64 {
+    if (side.rows) { return side.lanes * r; }
+    return 4 * side.lanes * (r / 4) + r % 4;
+}
+/** The threads along each side of a tile: 16 (256 threads), or 8 (64) for the 32 x 32 tiles of a small C. */
+export function fmaLanes(edge: i64): i64 { if (edge === 32) { return 8; } return 16; }
+/** The sums of one step from stage `now` of the buffers: for each p, a thread's 4 groups rows of A and columns of B,
+ * and an fma into each of its sums. Across k a 16-byte read gives 4 rows (columns) at one p; along k it gives 4 p of
+ * one row, so it is read once for 4 p. */
+function fmaProducts(
+    k: mut Kernel, shared: Vec<i64>, sides: Vec<FmaSide>, acc: Vec<i64>, now: i64, groups: Vec<i64>, ry: i64, cx: i64
+): void {
+    const firsts = [ry, cx];
+    let bases: Vec<i64> = [];
+    for (const s of range(0, 2)) {
+        let at = k.mul(now, k.long(sides[s].stage));
+        if (sides[s].rows) { at = k.add(at, k.mul(firsts[s], k.long(FMA_ROW))); } else { at = k.add(at, firsts[s]); }
+        bases.push(at);
+    }
+    let held: Vec<Vec<i64>> = [[], []];
+    for (const p of range(0, FMA_DEPTH)) {
+        let values: Vec<Vec<i64>> = [[], []];
+        for (const s of range(0, 2)) {
+            if (sides[s].rows) {
+                if (p % 4 === 0) {
+                    held[s] = [];
+                    for (const r of range(0, 4 * groups[s])) {
+                        held[
+                            s
+                        ].push(
+                            k.sload4(shared[s], k.add(bases[s], k.long(fmaOffset(sides[s], r) * FMA_ROW + p)))
+                        );
+                    }
+                }
+                for (const v of held[s]) { values[s].push(k.lane(v, p % 4)); }
+            } else {
+                for (const h of range(0, groups[s])) {
+                    const v = k.sload4(
+                        shared[s], k.add(bases[s], k.long(p * (sides[s].edge + 4) + 4 * sides[s].lanes * h))
+                    );
+                    for (const r of range(0, 4)) { values[s].push(k.lane(v, r)); }
+                }
+            }
+        }
+        for (const r of range(0, 4 * groups[0])) { for (const q of range(0, 4 * groups[1])) {
+            const v = acc[r * 4 * groups[1] + q];
+            k.set(v, k.fma(values[0][r], values[1][q], k.get(v)));
+        } }
+    }
+}
+/** A thread's background copies of one operand's edge x 16 tile of a step: for each, a variable with its element of
+ * memory (outer index clamped to the last row, k from the next step to copy), its k offset and its slot in a stage. 4
+ * elements a copy where `wide` (across k, or along k where the side has rows), else one; along k consecutive threads
+ * go along k, so the copies of a row meet in the same sectors. */
+type FmaCopier = {
+    buffer: i64;
+    shared: i64;
+    stage: i64;
+    wide: bool;
+    index: Vec<i64>;
+    depth: Vec<i64>;
+    slots: Vec<i64>;
+    jump: i64;
+};
+function fmaCopier(
+    k: mut Kernel,
+    buffer: i64,
+    shared: i64,
+    side: FmaSide,
+    t: i64,
+    along: bool,
+    wide: bool,
+    outer0: i64,
+    limit: i64,
+    base: i64,
+    os: i64,
+    ks: i64
+): FmaCopier {
+    const w = side.rows || !along && wide;
+    let out: FmaCopier = {
+        buffer: buffer,
+        shared: shared,
+        stage: side.stage,
+        wide: w,
+        index: [],
+        depth: [],
+        slots: [],
+        jump: k.mul(ks, k.long(FMA_DEPTH))
+    };
+    let width: i64 = 1; if (w) { width = 4; }
+    const edge = side.edge;
+    // A copy of 4 across k starts at a multiple of 4 (limit is one), so a clamped one starts 4 before the end.
+    let back = width; if (along) { back = 1; }
+    const last = k.sub(limit, k.long(back));
+    for (const j of range(0, edge * FMA_DEPTH / width / (side.lanes * side.lanes))) {
+        const e = k.add(t, k.long(side.lanes * side.lanes * j));
+        let o = k.udiv(e, k.long(FMA_DEPTH)); let p = k.urem(e, k.long(FMA_DEPTH));
+        if (side.rows) { o = k.udiv(e, k.long(FMA_DEPTH / 4)); p = k.mul(k.urem(e, k.long(FMA_DEPTH / 4)), k.long(4)); }
+        else if (!along) {
+            o = k.mul(k.urem(e, k.long(edge / width)), k.long(width));
+            p = k.udiv(e, k.long(edge / width));
+        }
+        const r = k.add(outer0, o);
+        out.index.push(k.variable(k.add(base, k.add(k.mul(k.select(k.lt(r, limit), r, last), os), k.mul(p, ks)))));
+        out.depth.push(p);
+        if (side.rows) {
+            out.slots.push(k.add(k.mul(o, k.long(FMA_ROW)), p));
+        } else {
+            out.slots.push(k.add(k.mul(p, k.long(edge + 4)), o));
+        }
+    }
+    return out;
+}
+/** Both operands' tiles of the step at k0 (the next one each copier has not copied) into stage `s` of the buffers,
+ * zero past kk (a whole step copies with no checks); each copier then moves on a step. */
+function fmaFill(k: mut Kernel, ops: Vec<FmaCopier>, s: i64, k0: i64, kk: i64): void {
+    k.when(k.le(k.add(k0, k.long(FMA_DEPTH)), kk));
+    for (const c of ops) { fmaCopies1(k, c, s, true, k0, kk); }
+    k.otherwise();
+    for (const c of ops) { fmaCopies1(k, c, s, false, k0, kk); }
+    k.end();
+    for (const c of ops) { for (const v of c.index) { k.set(v, k.add(k.get(v), c.jump)); } }
+}
+/** One copier's copies: all of them where `whole`, else those before kk (the rest are zero; a copy of 4 along k is
+ * whole or past kk, as k is a multiple of 4). */
+function fmaCopies1(k: mut Kernel, c: FmaCopier, s: i64, whole: bool, k0: i64, kk: i64): void {
+    const at = k.mul(s, k.long(c.stage));
+    for (const j of range(0, c.index.length)) {
+        let ok = k.truth(true);
+        if (!whole) { ok = k.lt(k.add(k0, c.depth[j]), kk); }
+        const index = k.get(c.index[j]); const slot = k.add(at, c.slots[j]);
+        if (c.wide) {
+            k.copy(c.shared, slot, c.buffer, index, ok);
+        } else {
+            k.copyElement(c.shared, slot, c.buffer, index, ok);
+        }
+    }
+}
+/** A thread's elements of one operand's edge x 16 tile of a step, `width` (1 or 4) consecutive ones in memory a
+ * load: for each load, a variable with its element of memory (outer index clamped to the last row, k from the step's
+ * first) and its k offset in the step; for each element, its slot in a buffer and the variable it is loaded into.
+ * `along` is the step from one k to the next. */
+type FmaCopies = {
+    buffer: i64;
+    width: i64;
+    index: Vec<i64>;
+    along: i64;
+    depth: Vec<i64>;
+    slots: Vec<i64>;
+    held: Vec<i64>;
+};
+function fmaCopies(
+    k: mut Kernel,
+    buffer: i64,
+    t: i64,
+    edge: i64,
+    along: bool,
+    wide: bool,
+    outer0: i64,
+    limit: i64,
+    base: i64,
+    os: i64,
+    ks: i64
+): FmaCopies {
+    let width: i64 = 1; if (wide) { width = 4; }
+    let out: FmaCopies = { buffer: buffer, width: width, index: [], along: ks, depth: [], slots: [], held: [] };
+    // A load of 4 across starts at a multiple of 4 (limit is one), so a clamped one starts 4 before the end.
+    let back: i64 = 1; if (!along) { back = width; }
+    const last = k.sub(limit, k.long(back));
+    // Consecutive threads go along the operand's consecutive dimension: 16 / width loads cover a row along k, or
+    // edge / width loads a row of k across it.
+    const span = 16 / width; const across = edge / width; const threads = fmaLanes(edge) * fmaLanes(edge);
+    for (const j of range(0, edge * 16 / width / threads)) {
+        let o = k.add(k.udiv(t, k.long(span)), k.long(threads / span * j));
+        let p = k.mul(k.urem(t, k.long(span)), k.long(width));
+        if (!along) {
+            o = k.mul(k.urem(t, k.long(across)), k.long(width));
+            p = k.add(k.udiv(t, k.long(across)), k.long(threads / across * j));
+        }
+        const r = k.add(outer0, o);
+        out.index.push(k.variable(k.add(base, k.add(k.mul(k.select(k.lt(r, limit), r, last), os), k.mul(p, ks)))));
+        out.depth.push(p);
+        for (const l of range(0, width)) {
+            let slot = k.add(k.mul(p, k.long(edge + 4)), k.add(o, k.long(l)));
+            if (along) { slot = k.add(k.mul(k.add(p, k.long(l)), k.long(edge + 4)), o); }
+            out.slots.push(slot); out.held.push(k.variable(k.float(0)));
+        }
+    }
+    return out;
+}
+/** Each operand's elements of the step at k0 into its `held`, zero past kk; the indices then move one step on. A
+ * whole step reads with no checks. */
+function fmaLoad(k: mut Kernel, ops: Vec<FmaCopies>, k0: i64, kk: i64): void {
+    k.when(k.le(k.add(k0, k.long(FMA_DEPTH)), kk));
+    for (const o of ops) { fmaLoads(k, o, true, k0, kk); }
+    k.otherwise();
+    for (const o of ops) { fmaLoads(k, o, false, k0, kk); }
+    k.end();
+    for (const o of ops) {
+        const jump = k.mul(o.along, k.long(FMA_DEPTH));
+        for (const v of o.index) { k.set(v, k.add(k.get(v), jump)); }
+    }
+}
+/** One operand's loads: all of them where `whole`, else those before kk (the rest are zero). */
+function fmaLoads(k: mut Kernel, o: FmaCopies, whole: bool, k0: i64, kk: i64): void {
+    const zero = k.float(0); const origin = k.long(0);
+    for (const j of range(0, o.index.length)) {
+        let ok = k.truth(true); if (!whole) { ok = k.lt(k.add(k0, o.depth[j]), kk); }
+        if (o.width === 4) {
+            const v = k.load4(o.buffer, k.select(ok, k.get(o.index[j]), origin), ok);
+            for (const l of range(0, 4)) { k.set(o.held[4 * j + l], k.lane(v, l)); }
+        } else {
+            k.set(o.held[j], k.select(ok, k.load(o.buffer, k.select(ok, k.get(o.index[j]), origin)), zero));
+        }
+    }
+}
+function fmaStore(k: mut Kernel, shared: Vec<i64>, ops: Vec<FmaCopies>, at: Vec<i64>): void {
+    for (const s of range(0, 2)) {
+        for (const j of range(0, ops[s].held.length)) {
+            k.sstore(shared[s], k.add(at[s], ops[s].slots[j]), k.get(ops[s].held[j]));
+        }
+    }
+}
+/** A copy on `gpu` (the same tensor when it is there). */
+export function Tensor.on(self: Tensor, gpu: Gpu): Tensor {
+    const p = self._gpu;
+    if (p !== undefined) {
+        if (p.gpu.same(gpu)) { return self; }
+        return self.host().on(gpu);
+    } else {
+        return placed(self.shape, gpu, gpu.upload(self.flat()), F32);
+    }
+}
+/** A copy in host memory (the same tensor when it is there), as f32. */
+export function Tensor.host(self: Tensor): Tensor {
+    // A pending chain (Tensor._pending) is evaluated here, once: every read of the values comes through host or flat.
+    const chain = self._pending; if (chain !== undefined) { return hostEval(chain[0]); }
+    const p = self._gpu;
+    if (p === undefined) { return self; } else {
+        if (p.dtype === F32) { return fromData(self.shape, p.gpu.download(p.buffer)); }
+        return fromData(self.shape, p.gpu.download(castGpu(self, F32).buffer()));
+    }
+}
+/** The same values stored as `dtype` (F32, F16, BF16 or FP8; rounded to nearest even, FP8 saturated at ±448):
+ * on a GPU. A host tensor is f32 and stays as it is, so one model code runs in both places. */
+export function Tensor.cast(self: Tensor, dtype: i64): Tensor {
+    if (self.dtype() === dtype || self.isHost()) { return self; }
+    return castGpu(self, dtype);
+}
+
+// ---- Other element types --------------------------------------------------------------------------------------------
+// A Tensor<f64> or Tensor<i64> goes to a GPU as its own type. Its elementwise operations run as the chain kernels of
+// f32 do (chainValue loads, computes and stores the buffers' type), its sums and products as the kernels below. Each
+// adds in the host's order, so integers match the host exactly and f64 does where the GPU has IEEE f64.
+
+/** An element type of GPU tensors besides f32 (f64, i64): its vokhw/kernel element type and the bytes of its values. A
+ * narrow type has its value type's static members (i32 has i64's), so it is none. */
+export interface DeviceElement {
+    device(): i64;
+    packed(values: Vec<Self>): bytes;
+    unpacked(data: bytes, n: i64): Vec<Self>;
+}
+/** K.E_F64, DeviceElement's type of f64. */
+export function f64.device(): i64 { return K.E_F64; }
+/** VALUES as little-endian bytes. */
+export function f64.packed(values: Vec<f64>): bytes { let out = b""; packF64s(out, values); return out; }
+/** N values from little-endian DATA. */
+export function f64.unpacked(data: bytes, n: i64): Vec<f64> { return unpackF64s(data, 0, n); }
+/** K.E_I64, DeviceElement's type of i64. */
+export function i64.device(): i64 { return K.E_I64; }
+/** VALUES as little-endian bytes. */
+export function i64.packed(values: Vec<i64>): bytes { let out = b""; packI64s(out, values); return out; }
+/** N values from little-endian DATA. */
+export function i64.unpacked(data: bytes, n: i64): Vec<i64> { return unpackI64s(data, 0, n); }
+/** K.E_I32, DeviceElement's type of i32. */
+export function i32.device(): i64 { return K.E_I32; }
+/** VALUES as little-endian bytes. */
+export function i32.packed(values: Vec<i32>): bytes { let out = b""; packI32s(out, values); return out; }
+/** N values from little-endian DATA. */
+export function i32.unpacked(data: bytes, n: i64): Vec<i32> { return unpackI32s(data, 0, n); }
+/** A copy on `gpu` (the same tensor when it is there), in its own element type. */
+export function Tensor.on<T extends DeviceElement>(self: Tensor<T>, gpu: Gpu): Tensor<T> {
+    const p = self._gpu;
+    if (p !== undefined) {
+        if (p.gpu.same(gpu)) { return self; }
+        return fetched(self).on(gpu);
+    }
+    const buffer = gpu.uploadBytes(T.packed(self.values()));
+    return { shape: self.shape, _data: [], _gpu: { gpu: gpu, buffer: buffer, dtype: T.device() } };
+}
+/** T in host memory: itself there, else its GPU memory's values. */
+function fetched<T extends DeviceElement>(self: Tensor<T>): Tensor<T> {
+    const p = self._gpu;
+    if (p === undefined) { return self; }
+    const n = elements(self.shape);
+    return Tensor.of(self.shape, T.unpacked(p.gpu.downloadBytes(p.buffer, n * K.sizeOf(p.dtype), 0), n));
+}
+/** A copy in host memory (the same tensor when it is there). */
+export function Tensor.host(self: Tensor<f64>): Tensor<f64> { return fetched(self); }
+/** A copy in host memory (the same tensor when it is there). */
+export function Tensor.host(self: Tensor<i64>): Tensor<i64> { return fetched(self); }
+/** A copy in host memory (the same tensor when it is there). */
+export function Tensor.host(self: Tensor<i32>): Tensor<i32> { return fetched(self); }
+/** A GPU tensor of any element type as the Tensor<f32> that the chain kernels take: the same memory and dtype. */
+function carrier<T>(t: Tensor<T>): Tensor { return { shape: t.shape, _data: [], _gpu: t._gpu }; }
+/** The GPU memory of a kernel's output as a Tensor<T>. */
+function typed<T>(t: Tensor): Tensor<T> { return { shape: t.shape, _data: [], _gpu: t._gpu }; }
+/** A op B (OP_ADD to OP_DIV), broadcasting: on the host, or as one chain kernel when both are on one GPU. */
+function combined<T extends Field>(a: Tensor<T>, b: Tensor<T>, op: i64, f: (x: T, y: T) => T): Tensor<T> {
+    if (a._gpu === undefined && b._gpu === undefined) {
+        // Two whole buffers of one shape: one loop per operator, with no call per element, so it vectorizes.
+        if (a._view === undefined && b._view === undefined && a._pending === undefined && b._pending === undefined && sameShape(a.shape, b.shape) && op !== OP_MAX && op !== OP_MIN) {
+            return Tensor.of(a.shape, elementwise(a._data, b._data, op));
+        }
+        return a.zipKeeping(b, f);
+    }
+    // A host operand (a scalar, a row) goes to the other's GPU in its own type.
+    const gpu = a._gpu !== undefined ? a._gpu!.gpu : b._gpu!.gpu;
+    const left = a.placedOn(gpu); const right = b.placedOn(gpu);
+    const p = left._gpu!; const q = right._gpu!;
+    assert(p.gpu.same(q.gpu) && p.dtype === q.dtype);
+    const x: Lazy = {
+        shape: broadcastShape(a.shape, b.shape), inputs: [carrier(left), carrier(right)],
+        steps: [{ op: OP_INPUT, a: 0, b: 0 }, { op: OP_INPUT, a: 1, b: 0 }, { op: op, a: 0, b: 1 }], _product: undefined
+    };
+    return typed(evalGpu(x, p.gpu, p.dtype, undefined));
+}
+/** Whether shapes A and B are equal. */
+function sameShape(a: Vec<i64>, b: Vec<i64>): bool {
+    if (a.length !== b.length) { return false; }
+    for (let k = 0; k < a.length; k += 1) { if (a[k] !== b[k]) { return false; } }
+    return true;
+}
+/** X op Y at each index, for OP_ADD, OP_SUB, OP_MUL or OP_DIV of equal lengths. */
+function elementwise<T extends Field>(x: Vec<T>, y: Vec<T>, op: i64): Vec<T> {
+    const n = x.length; assert(y.length === n);
+    let out: Vec<T> = new Array(n).fill(T.zero());
+    if (op === OP_ADD) { for (let i = 0; i < n; i += 1) { out[i] = x[i] + y[i]; } }
+    else if (op === OP_SUB) { for (let i = 0; i < n; i += 1) { out[i] = x[i] - y[i]; } }
+    else if (op === OP_MUL) { for (let i = 0; i < n; i += 1) { out[i] = x[i] * y[i]; } }
+    else { assert(op === OP_DIV); for (let i = 0; i < n; i += 1) { out[i] = x[i] / y[i]; } }
+    return out;
+}
+/** OP of each element: F on the host, or one chain kernel on its GPU. */
+function mapped<T>(a: Tensor<T>, op: i64, f: (x: T) => T): Tensor<T> {
+    const p = a._gpu;
+    if (p === undefined) { return a.mapKeeping(f); }
+    const x: Lazy = {
+        shape: a.shape, inputs: [carrier(a)], steps: [{ op: OP_INPUT, a: 0, b: 0 }, { op: op, a: 0, b: 0 }],
+        _product: undefined
+    };
+    return typed(evalGpu(x, p.gpu, p.dtype, undefined));
+}
+/** This tensor on GPU, the same one when it is there: a host operand beside a GPU one (combined). */
+function Tensor.placedOn<T extends DeviceElement>(self: Tensor<T>, gpu: Gpu): Tensor<T> { return self.on(gpu); }
+/** A type that is no DeviceElement is never on a GPU (on takes only a DeviceElement), so never beside a GPU operand. */
+function Tensor.placedOn<T>(self: Tensor<T>, gpu: Gpu): Tensor<T> { assert(false); return self; }
+/** Each element negated. */
+export function Tensor.neg<T extends Ring>(self: Tensor<T>): Tensor<T> {
+    return mapped(self, OP_NEG, (x: T): T => T.zero() - x);
+}
+/** Each element's absolute value. */
+export function Tensor.abs<T extends Ring & Ordered>(self: Tensor<T>): Tensor<T> {
+    return mapped(self, OP_ABS, (x: T): T => x < T.zero() ? T.zero() - x : x);
+}
+/** The larger of each pair, broadcasting. */
+export function Tensor.maximum<T extends Field & Ordered>(self: Tensor<T>, b: Tensor<T>): Tensor<T> {
+    return combined(self, b, OP_MAX, (x: T, y: T): T => x < y ? y : x);
+}
+/** The smaller of each pair, broadcasting. */
+export function Tensor.minimum<T extends Field & Ordered>(self: Tensor<T>, b: Tensor<T>): Tensor<T> {
+    return combined(self, b, OP_MIN, (x: T, y: T): T => y < x ? y : x);
+}
+/** Each element's square root, correctly rounded on the host and on a GPU. */
+export function Tensor.sqrt(self: Tensor<f64>): Tensor<f64> { return mapped(self, OP_SQRT, (x): f64 => sqrt(x)); }
+/** e to each element; on a GPU within 1 ulp of the host's. */
+export function Tensor.exp(self: Tensor<f64>): Tensor<f64> { return mapped(self, OP_EXP, (x): f64 => exp(x)); }
+/** The natural logarithm of each element; on a GPU within 2 ulp of the host's. */
+export function Tensor.log(self: Tensor<f64>): Tensor<f64> { return mapped(self, OP_LOG, (x): f64 => log(x)); }
+/** The element-wise sum, broadcasting: `a + b` is `a.add(b)`. */
+export function Tensor.add<T extends Field>(self: Tensor<T>, b: Tensor<T>): Tensor<T> {
+    return combined(self, b, OP_ADD, (x, y): T => x + y);
+}
+/** The element-wise difference, broadcasting: `a - b`. */
+export function Tensor.sub<T extends Field>(self: Tensor<T>, b: Tensor<T>): Tensor<T> {
+    return combined(self, b, OP_SUB, (x, y): T => x - y);
+}
+/** The element-wise product, broadcasting: `a * b`. */
+export function Tensor.mul<T extends Field>(self: Tensor<T>, b: Tensor<T>): Tensor<T> {
+    return combined(self, b, OP_MUL, (x, y): T => x * y);
+}
+/** The element-wise quotient, broadcasting: `a / b`. On a GPU an integer division by 0 gives no error. */
+export function Tensor.div<T extends Field>(self: Tensor<T>, b: Tensor<T>): Tensor<T> {
+    return combined(self, b, OP_DIV, (x, y): T => x / y);
+}
+/** SELF + B, B added to every element (`t + 1.0`): a number beside a tensor broadcasts, as a 0-d tensor does. */
+export function Tensor.add<T extends Field>(self: Tensor<T>, b: T): Tensor<T> { return self.add(Tensor.full([], b)); }
+/** SELF - B, element by element. */
+export function Tensor.sub<T extends Field>(self: Tensor<T>, b: T): Tensor<T> { return self.sub(Tensor.full([], b)); }
+/** SELF * B, element by element. */
+export function Tensor.mul<T extends Field>(self: Tensor<T>, b: T): Tensor<T> { return self.mul(Tensor.full([], b)); }
+/** SELF / B, element by element. */
+export function Tensor.div<T extends Field>(self: Tensor<T>, b: T): Tensor<T> { return self.div(Tensor.full([], b)); }
+/** SELF + T, element by element: `1.0 + t`. */
+export function f64.add(self: f64, t: Tensor<f64>): Tensor<f64> { return Tensor.full([], self).add(t); }
+/** SELF - T, element by element. */
+export function f64.sub(self: f64, t: Tensor<f64>): Tensor<f64> { return Tensor.full([], self).sub(t); }
+/** SELF * T, element by element. */
+export function f64.mul(self: f64, t: Tensor<f64>): Tensor<f64> { return Tensor.full([], self).mul(t); }
+/** SELF / T, element by element. */
+export function f64.div(self: f64, t: Tensor<f64>): Tensor<f64> { return Tensor.full([], self).div(t); }
+/** The elements a thread of partsKernel adds, in order (a power of two: its division is a shift). */
+const PART: i64 = 4096;
+/** Thread c's sum of elements c * PART to (c + 1) * PART - 1 of x (of n) in order. */
+function partsKernel(kind: string, arch: string, dtype: i64, n: i64, parts: i64, width: i64, warps: i64): Kernel {
+    const prog = Tile.trace([Tile.cdiv(parts, width)], [{ shape: [parts], dtype: dtype }, { shape: [n], dtype: dtype }], (p): void => {
+        p.contraction(false);
+        const out = p.write(0, [width]);
+        const id = p.id(0); const columns = p.iota([width], 1, Tile.I64).add(id.mul(p.int(width)).value(Tile.I64));
+        const base = columns.mul(p.integer(PART)); const input = p.read(1, [width]);
+        const sum = p.fold(p.int(0), p.int(n < PART ? n : PART), p.zeros([width], dtype), (j, acc): Tile.Tile => {
+            return acc.add(input.gather(base.add(j.value(Tile.I64))));
+        });
+        out.put(sum, [id]);
+    }, { warps: warps, stages: 0 });
+    return lowerKernel(prog, kind, arch, warps, true);
+}
+/** The sum of every element, added in row-major order; on a GPU each PART elements in order there, then those sums in
+ * order on the host (the same as the host's for integers). Tensor<f32>'s takes the order policy (reduce.vok). */
+export function Tensor.sum<T extends Semiring>(self: Tensor<T>): T {
+    let sum = T.zero();
+    const p = self._gpu;
+    if (p === undefined) { for (const v of self.values()) { sum = sum + v; } return sum; }
+    const dtype = p.dtype;
+    const n = elements(self.shape); const parts = (n + PART - 1) / PART;
+    if (n === 0) { return sum; }
+    let width: i64 = 1; while (width < parts && width < 256) { width = width * 2; }
+    const warps: i64 = 8;
+    const kind = p.gpu.kind; const arch = p.gpu.arch;
+    const kernel = p.gpu.compile(`tile${Tile.ABI} parts ${dtype} ${n}`, (): Kernel => { return partsKernel(kind, arch, dtype, n, parts, width, warps); });
+    const out = p.gpu.bytes(parts * K.sizeOf(dtype));
+    p.gpu.run(kernel, Tile.cdiv(parts, width), warps * 32, [out, p.buffer], []);
+    const sums: Tensor<T> = { shape: [parts], _data: [], _gpu: { gpu: p.gpu, buffer: out, dtype: dtype } };
+    for (const v of sums.host().flat()) { sum = sum + v; }
+    return sum;
+}
+/** One output tile; every element adds its products in k order, with separate multiply and add rounding. */
+type ProductBlock = { rows: i64; columns: i64; threads: i64; };
+function productBlock(m: i64, n: i64): ProductBlock {
+    let rows: i64 = 1; while (rows < m && rows < 16) { rows = rows * 2; }
+    let columns: i64 = 1; while (columns < n && columns < 256 / rows) { columns = columns * 2; }
+    return { rows: rows, columns: columns, threads: rows * columns < 32 ? 32 : rows * columns };
+}
+function productKernel(kind: string, arch: string, dtype: i64, m: i64, depth: i64, n: i64, plan: ProductBlock): Kernel {
+    const block = [plan.rows, plan.columns]; const threads = plan.threads;
+    const prog = Tile.trace([Tile.cdiv(m, block[0]), Tile.cdiv(n, block[1])], [
+        { shape: [m, depth], dtype: dtype }, { shape: [depth, n], dtype: dtype }, { shape: [m, n], dtype: dtype }
+    ], (p): void => {
+        p.contraction(false);
+        const i = p.id(0); const j = p.id(1);
+        const a = p.read(0, [block[0], 1]); const b = p.read(1, [1, block[1]]);
+        const result = p.fold(p.int(0), p.int(depth), p.zeros(block, dtype), (step, acc) => {
+            return acc.add(a.at([i, step]).mul(b.at([step, j])));
+        });
+        p.write(2, block).put(result, [i, j]);
+    }, { warps: threads / 32, stages: 0 });
+    return lowerKernel(prog, kind, arch, threads / 32, true);
+}
+/** The matrix product of an (m, k) and a (k, n) tensor. Each element adds its k products in order. On the host either
+ * may be any view (a transpose is read in place); a host operand moves to the other's GPU. */
+export function Tensor.matmul<T extends Semiring>(self: Tensor<T>, b: Tensor<T>): Tensor<T> {
+    assert(self.shape.length === 2 && b.shape.length === 2 && self.shape[1] === b.shape[0]);
+    const m = self.shape[0]; const k = self.shape[1]; const n = b.shape[1];
+    if (self._gpu !== undefined || b._gpu !== undefined) {
+        const gpu = self._gpu !== undefined ? self._gpu!.gpu : b._gpu!.gpu;
+        const left = self.placedOn(gpu); const right = b.placedOn(gpu);
+        const p = left._gpu!; const q = right._gpu!;
+        assert(p.gpu.same(q.gpu) && p.dtype === q.dtype);
+        const dtype = p.dtype;
+        const out = p.gpu.bytes(m * n * K.sizeOf(dtype));
+        if (m * n > 0) {
+            const block = productBlock(m, n);
+            const kind = p.gpu.kind; const arch = p.gpu.arch;
+            const kernel = p.gpu.compile(`tile${Tile.ABI} product ${dtype} ${m} ${k} ${n}`, (): Kernel => productKernel(kind, arch, dtype, m, k, n, block));
+            const rows = Tile.cdiv(m, block.rows); const columns = Tile.cdiv(n, block.columns);
+            p.gpu.run(kernel, rows * columns, block.threads, [p.buffer, q.buffer, out], []);
+        }
+        return { shape: [m, n], _data: [], _gpu: { gpu: p.gpu, buffer: out, dtype: dtype } };
+    }
+    const sa = self.strides(); const sb = b.strides(); const oa = self.offset(); const ob = b.offset();
+    let out: Vec<T> = new Array(m * n).fill(T.zero());
+    for (let i = 0; i < m; i += 1) {
+        for (let r = 0; r < k; r += 1) {
+            const x = self._data[oa + i * sa[0] + r * sa[1]]; const row = ob + r * sb[0];
+            for (let j = 0; j < n; j += 1) { out[i * n + j] = out[i * n + j] + x * b._data[row + j * sb[1]]; }
+        }
+    }
+    return Tensor.of([m, n], out);
+}

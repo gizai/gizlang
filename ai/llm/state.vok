@@ -1,0 +1,1367 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+// @vok/ai/llm/state: the data of a model and of its engine: their records, the constants of their shapes, the pure
+// reads over them and the reset of a slot. The modules that run an engine (kv, gemm, delta, gpu, host, flash,
+// generate, engine) and the module that loads a model (model) import it. It imports none of them.
+import * as Math from "vok/math";
+import {hexEncode} from "vok/text";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Template, Value} from "vok/jinja";
+import {Stored, bytesOf, decoded} from "@vok/ai/netops/safetensors";
+import * as G from "@vok/hw/gpu";
+import {Buffer, Gpu, GpuMesh, Mapped, Pinned} from "@vok/hw/gpu";
+import {hostCodes, isPanel, roundUp} from "../quant.vok";
+import {Tokenizer} from "../tokenizer.vok";
+import * as NpuLlm from "./npu/gemma.vok";
+import * as Engram from "./models/deepseek/engram.vok";
+import {CallPlace, Recognizer, Vocabulary} from "./grammar.vok";
+import * as Script from "./script.vok";
+import {} from "./engine.vok";
+import {KV2_RECENT, KV2_SINK, KvGroup, KvPlan, PAGE, kvShapes} from "./kvformat.vok";
+import {SpillPool, dropSlotSpills} from "./kvspill.vok";
+
+/** Remote pipeline stage TCP endpoint (`host:port`). */
+export type RemoteEndpoint = { host: string; port: i64; };
+import {ExecutionPlan, FitPlan, MemoryBudget, ModelSpec} from "./plan.vok";
+import {Dist, Logprob, Request, Sampling, greedy} from "./sample.vok";
+import {ATTENTION, Arch, DraftShape, GLOBAL, LOCAL} from "./shape.vok";
+import {Vision} from "./vision.vok";
+import {Stack} from "../parts/stack.vok";
+
+/** This server's run, in every id it makes beside its request number: ids counted from 1 at each start repeated across
+ * restarts (chatcmpl-1 twice), and a client that keys on them mixed two answers (2026-12-09). */
+function initRunId(): string {
+    let raw: bytes = utf8(`${sys.time()}`);
+    try { raw = sys.randomBytes(6); } catch {}
+    return hexEncode(raw).byteSlice(0, 12);
+}
+export const RUN = initRunId();
+
+// ---- An engine's work buffers on a GPU (DeviceState.work) and a step's descriptor ------------------------------------
+// The index of each work buffer in DeviceState.work; Engine sizes them in this order.
+/** The rows' hidden states (rows by dim). */
+export const W_X: i64 = 0;
+/** A product's input, normed (rows by the widest input). */
+export const W_Y: i64 = 1;
+/** A product's output (rows by the widest output). */
+export const W_P: i64 = 2;
+/** The rows' queries and attention's output (rows by the attention width). */
+export const W_Q: i64 = 3;
+/** The convolution's inputs and outputs (rows by convDim). */
+export const W_C: i64 = 4;
+/** Attention's partial results of each split (partCapacity). */
+export const W_PARTS: i64 = 5;
+/** The step's descriptor (descSize). */
+export const W_DESC: i64 = 6;
+/** The slot of each row. */
+export const W_MAP: i64 = 7;
+/** The page table: each slot's KV pages. */
+export const W_TABLE: i64 = 8;
+/** The KV pool: the pages of every slot's keys and values. */
+export const W_POOL: i64 = 9;
+/** Each slot's last convolution inputs. */
+export const W_CONV: i64 = 10;
+/** Each slot's delta rule states, BF16 two to a float. */
+export const W_STATE: i64 = 11;
+/** The partial sums of a split product, or the wanted rows' logits. */
+export const W_SCRATCH: i64 = 12;
+/** The last hidden states of a step's rows, normed, for the MTP layer. */
+export const W_HID: i64 = 13;
+/** The embeddings of the MTP layer's tokens. */
+export const W_EMB: i64 = 14;
+/** The step rows whose hidden states the MTP layer reads. */
+export const W_SRC: i64 = 15;
+/** The wanted rows' logits. */
+export const W_LOGITS: i64 = 16;
+/** The wanted rows' most likely tokens. */
+export const W_TOP: i64 = 17;
+/** Each slot's convolution inputs of its drafts in the last step (Engine.generate). */
+export const W_DRAFT_CONV: i64 = 18;
+/** Each slot's delta rule terms of its drafts in the last step (deltaTerms). */
+export const W_DRAFT_DELTA: i64 = 19;
+/** The head blocks a draft reads (Engine.draftBlocks). */
+export const W_DRAFT_BLOCKS: i64 = 20;
+/** The wanted rows' sampling candidates (candidatesKernel). */
+export const W_CAND: i64 = 21;
+/** x of an FP8 product (fp8Kernel): its rows' scales (big floats), then its E4M3 values, 4 to a float; or x turned
+ * back from its rotation for a K format (plainKernel). */
+export const W_X8: i64 = 22;
+/** The rows' per-layer inputs (rows by layers by layerInput), after their projection. */
+export const W_LAYER_INPUT: i64 = 23;
+/** The rows' per-layer embeddings (rows by layers by layerInput), as the host looked them up. */
+export const W_LAYER_EMBED: i64 = 24;
+/** Compressed MLA latent KV cache on GPU ([slots, attnLayers, context, kvLoraRank + qkRopeDim], 1 float when unused). */
+export const W_MLA_KV: i64 = 25;
+/** Lossless F16 prefix sink + recent ring buffer for 2-bit KV groups (`KV2_HI_SLOTS` positions/slot, 1 float when unused). */
+export const W_KV_HI: i64 = 26;
+/** Per-slot F16 hi-precision bounds for 2-bit KV (`3 * slots` floats: `[hiSink, recentLo, hiBase]` per slot). */
+export const W_KV_HI_META: i64 = 27;
+// ---- Flash work buffers (Flash.bufs, f32 unless noted) --------------------------------------------------------------
+/** The hc residual streams (rows by hc by dim; BF16 when halfStreams). */
+export const F_H: i64 = 0;
+/** Normed streams (or stream rscales when skipHn). */
+export const F_HN: i64 = 1;
+/** Normed streams, rotated for K-format linears. */
+export const F_HR: i64 = 2;
+/** Hyper-connection down projection output. */
+export const F_D: i64 = 3;
+/** Hyper-connection activated middle vector, rotated. */
+export const F_M: i64 = 4;
+/** Hyper-connection per-stream injection weights. */
+export const F_INJ: i64 = 5;
+/** Hyper-connection up projection output (mix logits). */
+export const F_U: i64 = 6;
+/** Block output written before residual injection. */
+export const F_O: i64 = 7;
+/** Router logits over experts (plus shared expert gate). */
+export const F_R: i64 = 8;
+/** PLE n-gram embeddings gathered for the step. */
+export const F_E: i64 = 9;
+/** PLE key/value linear projection output. */
+export const F_KV: i64 = 10;
+/** Expert inputs gathered by expert. */
+export const F_GX: i64 = 11;
+/** Expert gate and up projection outputs. */
+export const F_GP: i64 = 12;
+/** Expert activated middle values (silu(gate) * up). */
+export const F_GM: i64 = 13;
+/** Expert down projection outputs. */
+export const F_GD: i64 = 14;
+/** Step row of each gathered expert input. */
+export const F_GMAP: i64 = 15;
+/** Per-row expert entry indices and routing weights for combineKernel. */
+export const F_TABLE: i64 = 16;
+/** Grouped expert units (expert id, count) followed by their step row map. */
+export const F_UNITS: i64 = 17;
+/** Per-expert member row table and per-expert pick counts. */
+export const F_MEMBER: i64 = 18;
+/** Quantized NVFP4 expert inputs (shared by up GEMMs). */
+export const F_NV: i64 = 19;
+/** Indexer linear output (query heads then key). */
+export const F_IP: i64 = 20;
+/** Indexer normed, rotated query heads. */
+export const F_IQ: i64 = 21;
+/** Indexer group scores for a batch of rows. */
+export const F_SCORE: i64 = 22;
+/** Indexer top-k picked group indices per row. */
+export const F_PICK: i64 = 23;
+/** PLE gated values before convolution. */
+export const F_PG: i64 = 24;
+/** PLE RMS-normed gated values (convolution input). */
+export const F_PN: i64 = 25;
+/** Per-slot PLE convolution history ring. */
+export const F_CONV: i64 = 26;
+/** Step n-gram row indices (I32) for zero-copy GPU PLE gather. */
+export const F_PIDS: i64 = 27;
+/** Per-slot ring of unfinished raw indexer keys (slots x ixLayers x IX_RAW_RING x ixDim) for compact INDEX pages. */
+export const F_IK: i64 = 28;
+/** Ring depth per (slot, layer) in F_IK: covers cross-step groups and draft/recall rewinds without aliasing. */
+export const IX_RAW_RING: i64 = 32;
+/** Floats of a draft row's delta rule terms per value head: its normed key, value, decay and beta. */
+export function deltaTerms(a: Arch): i64 { return a.kDim + a.vDim + 2; }
+/** The descriptor of a step (W_DESC, f32) for `rows` rows: per row its slot and position, per sequence its slot, first
+ * row, row count and drafts (its last rows, see Engine.generate), per row the rotary cosines and sines, the wanted rows,
+ * then the tiles (first row and rows, see tileKernel), the local rotary table, the rows' tokens (embedKernel) and the
+ * rotary table of the rows' groups (descStarts). */
+export function descRows(rows: i64): i64 { return 0; }
+/** Where the per-sequence part of the descriptor starts. */
+export function descSegments(rows: i64): i64 { return 2 * rows; }
+/** Where the rows' rotary cosines and sines start. */
+export function descRope(rows: i64): i64 { return 6 * rows; }
+/** Where the wanted rows start. */
+export function descWanted(a: Arch, rows: i64): i64 { return (6 + a.ropeWidth()) * rows; }
+/** Where the tiles start. */
+export function descTiles(a: Arch, rows: i64): i64 { return (7 + a.ropeWidth()) * rows; }
+/** The local layers' rotary table (Arch.local), after the tiles. */
+export function descLocal(a: Arch, rows: i64): i64 { return (9 + a.ropeWidth()) * rows; }
+/** Where the rows' tokens start (embedKernel). */
+export function descTokens(a: Arch, rows: i64): i64 { return (9 + 2 * a.ropeWidth()) * rows; }
+/** The rotary table of the rows' groups' first positions (Rows.starts; a model of indexed layers), after the tokens. */
+export function descStarts(a: Arch, rows: i64): i64 { return (10 + 2 * a.ropeWidth()) * rows; }
+/** The floats of the whole descriptor. */
+export function descSize(a: Arch, rows: i64): i64 {
+    return (10 + (a.ixHeads > 0 ? 3 : 2) * a.ropeWidth()) * rows;
+}
+/** The address FLOATS floats into B. */
+export function addressAt(b: Buffer, floats: i64): u64 { return b.address() + u64(floats * 4); }
+// ---- An engine ------------------------------------------------------------------------------------------------------
+/** Splits of the keys that attention reads at once: a step by tiles takes partSplits; attendKernel (fewer rows) more, up to
+ * two waves of its workgroups on the GPU (Gpu.slots; ATTEND_GROUPS where the driver does not say) within the parts
+ * buffer (partCapacity), each split of at least SPAN keys. (One row's 4 kv heads in 16 splits kept 64 workgroups on 76
+ * multiprocessors: 60K keys took 0.8 ms a layer, nine times what the memory takes to read them.) */
+export const SPLITS: i64 = 16;
+/** The fewest keys of a split. */
+export const SPAN: i64 = 64;
+/** The workgroups of attention's two waves where the driver does not say (Gpu.slots). */
+export const ATTEND_GROUPS: i64 = 512;
+/** The parts buffer (W_PARTS) holds SPLITS parts of PART_ROWS rows (or of the engine's rows when fewer), and at least
+ * one part of each row: a step of more rows takes fewer splits a row (partSplits). */
+const PART_ROWS: i64 = 256;
+/** The parts the parts buffer holds for an engine of `rows` rows. */
+export function partCapacity(rows: i64): i64 { return Math.maxI64(Math.minI64(rows, PART_ROWS) * SPLITS, rows); }
+/** The floats of a split's partial result of one row and query head (attention's parts, the drafter's too): its weighted
+ * values (headDim), their largest score and the sum of their weights. */
+export function partFloats(headDim: i64): i64 { return headDim + 2; }
+/** log2 e: softmax weights are 2^(x log2 e) on the GPU's exp2 (its exp polynomial cost some 25 instructions a weight). */
+export const LOG2E = Math.LOG2E;
+/** The most rows a GPU linear reads its weights for at once on CUDA cores; from GEMM_ROWS rows a linear runs on
+ * matrix cores where the GPU has them. */
+export const GEMV_ROWS: i64 = 8;
+/** The fewest rows a linear runs on matrix cores for. */
+export const GEMM_ROWS: i64 = 32;
+/** The classes of context length Drafting.steps keeps apart (paceClass). */
+export const PACE_CLASSES: i64 = 4;
+/** The drafts an engine reads per sequence and step by default: recalled drafts (LlmGenerate.recalled) take all of
+ * them; those of the MTP layer or lookup at most LEVELS, as the n-th is kept less often than the one before
+ * and each costs a row (and with an MTP layer a step of it and the head). */
+export const DRAFTS: i64 = 127;
+/** The most drafts an MTP layer, block drafter, or lookup makes a step (LlmGenerate.draftLevels). */
+export const LEVELS: i64 = 15;
+/** A draft reads one DRAFT_SHARE-th of the head's blocks of 16 rows (as FR-Spec, arXiv 2502.14856, which takes the
+ * frequent tokens of a corpus): the first half of them always (a BPE vocabulary's first ids are its frequent tokens),
+ * the other half the last blocks of the tokens the engine read, so the language of a prompt comes in with it. */
+export const DRAFT_SHARE: i64 = 8;
+/** The last keys the MTP layer attends to: its drafts lean on the near text, and the model checks every one, so the
+ * output is the same; at 252K a draft pass reads an eighth of the keys. */
+export const MTP_WINDOW: i64 = 32768;
+/** The rows of a piece of a long prompt that a stream model reads while other work waits (plan): a recorded shape. */
+export const STREAM_PIECE: i64 = 1024;
+/** Keep three quarters of a step when sharing a slow GPU. Smaller pieces
+ * repeatedly load the same routed weights and delay the waiting prompt. */
+export const STREAM_SHORT: i64 = 3 * STREAM_PIECE / 4;
+/** The most step shapes an engine keeps recorded. Holds all decode slot/draft combinations and block passes for 12+ slots. */
+export const RECORDINGS: i64 = 128;
+/** The device memory free before a new recording at least (one of q27-4's steps took 6 MiB). */
+export const RECORD_ROOM: i64 = 50_331_648;
+/** The engine of a model: `slots` sequences of at most `context` positions, steps of at most `rows` rows. */
+export type Engine = {
+    model: Model; spec: ModelSpec; plan: ExecutionPlan; fit: FitPlan; slots: i64; context: i64; rows: i64;
+    // The requests that may wait for a slot before a server refuses a long prompt (0: none is refused).
+    waits: i64;
+    lengths: Vec<i64>;
+    // Per slot whether its sequence is long (stretches): its rows turn by Arch.long.
+    long: Vec<bool>;
+    // How each pool layer keeps its keys and values (KvPlan).
+    kv: KvPlan;
+    host: HostState;
+    device: DeviceState;
+    draft: Drafting;
+    queue: Queue;
+    prefix: PrefixCache;
+    /** The tokens' bytes for grammars (Tokenizer.tokenBytes, sorted), read at the first request with a grammar. */
+    vocabulary: Vocabulary;
+    // The experts' work buffers and Qwen3.8 Flash's state on a GPU (Flash; empty for models without experts).
+    flash: Flash;
+    // A looped model's work buffers on a GPU (loop.vok LoopBuffers; empty for the other models).
+    looped: Vec<Buffer>;
+    // The engines of the model's stages (Model.stages): each holds its layers' work buffers, KV pages and states on its
+    // GPU, and runs a step's rows after the one before. This engine plans the steps for all.
+    stages: Vec<Engine>;
+    // Peer rank engines (`rank 1..world-1`) under TP+EP data-parallel collective execution (`Model.peers`, `GpuMesh`).
+    peers: Vec<Engine>;
+    mesh?: GpuMesh;
+    peerRecordings: Vec<Vec<G.Recording>>;
+    // Optional remote next Pipeline-Parallel node (`HOST:PORT`) for cross-node TCP activation handoff.
+    remoteNext?: RemoteEndpoint;
+    /** Linears give x to the GEMMs as the F32 the model computes (rounded to F16 there): no gemm16Kernel, whose 16-bit
+     * weights take x in their own type (BF16 for BF16 weights, as other servers' activations), and NV4 and F8 weights
+     * run as GEMVs, not GEMMs of x in NVFP4 or FP8. Off: the faster. */
+    exact: bool;
+    /** The fusions the engine takes (EngineOptions.fuse, FUSIONS): `conv`, the delta rule's convolution within its chunks'
+     * terms (deltaPrepKernel), and `nv`, gate_up's activations as the down GEMM's NVFP4 input (gemmNvKernel's `nv`).
+     * Neither was faster on the RTX 5090 at 2048 rows, so both are off by default. */
+    fuse: Vec<string>;
+    /** The LoRAs it serves (Engine.adapt): a request names one (Request.adapter). */
+    lora: EngineLora;
+    // A block drafter's state on the GPU (Model.drafter; none without one).
+    block?: BlockState;
+    // DeepSeek-V4.1 DSpark 3-layer drafter runtime when the model has one (@vok/ai/llm/models/deepseek/dspark).
+    dspark?: DsparkRuntime;
+    // DeepSeek-V4.1 CSA2 Compressor, 2-level Hierarchical Indexer, and Engram runtime state (none for other models).
+    csa2?: Csa2State;
+    /** When true, tiered MoE routes strictly to VRAM-resident experts (0 PCIe reads) for self-speculative drafting. */
+    vramOnly: bool;
+};
+/** DeepSeek-V4.1 CSA2 runtime state: shared compressed KV caches (`kvSources.length` slots), shared indexer K caches,
+ * partial-group softmax compressor state (`cmpStateKv`, `cmpStateScore`), 2-level candidate bitmask, shared Top-K
+ * indices, and CPU-offloaded Engram hash history + host staging. */
+export type Csa2State = {
+    compressKv: Vec<Buffer>; indexK: Vec<Buffer>; cmpStateKv: Vec<Buffer>; cmpStateScore: Vec<Buffer>;
+    cmpBackupKv: Vec<Buffer>; cmpBackupScore: Vec<Buffer>; cmpDraftKv: Vec<Buffer>; cmpDraftScore: Vec<Buffer>;
+    indexScores?: Buffer; candidates?: Buffer; topkIdxs?: Buffer; scratch?: Buffer;
+    // Host mirrors for the CPU reference and per-slot lookup history.
+    hostCompressKv: Vec<Vec<f32>>; hostIndexK: Vec<Vec<f32>>;
+    hostCmpKv: Vec<Vec<f32>>; hostCmpScore: Vec<Vec<f32>>;
+    hostCandidates: Vec<bool>; hostTopk: Vec<i64>;
+    engram: Engram.Lookup;
+    engramInputs: Vec<Buffer>;
+};
+/** A block drafter's state (Drafter): per slot its context keys and values of each drafter layer at the last positions
+ * (`ring`, F16: slot, layer, position modulo ringPositions, then the kv heads' keys and their values), the rotary table of
+ * the rows of a step (`rope`), a draft pass's tokens, sequences and rows (`meta`, blockMeta), its attention's partial
+ * results (`parts`) and the inputs of its linears (`mixed`). Per slot the first position its ring holds for the sequence
+ * there (`from`) and the end of the positions written to it (`high`): a draft reads positions from both on. */
+export type BlockState = {
+    ring: Buffer; rope: Buffer; meta: Buffer; parts: Buffer; mixed: Buffer; from: Vec<i64>; high: Vec<i64>;
+};
+/** An engine's state on the host: per slot and pool layer the keys and values (position, kv head, dimension; as kvStore
+ * keeps them, see kvRounded) and the rotated means of their pages of 2-bit codes (pageMean), per slot and recurrent layer the convolution's last inputs and the delta rule's state,
+ * and its last step's drafts' convolution inputs and delta rule terms (cpuReplay); the last hidden states that the MTP
+ * layer reads. Where 2-bit pages keep a lossless window (DeviceState.hiSink) the keys and values also stay in F16
+ * (`fullKeys`, `fullValues`), and `window` is the step's hiWindow. */
+export type HostState = {
+    keys: Vec<Vec<f32>>; values: Vec<Vec<f32>>; means: Vec<Vec<f32>>; convs: Vec<Vec<f32>>; states: Vec<Vec<f32>>;
+    replay: Vec<Vec<f32>>; hidden: Vec<f32>; fullKeys: Vec<Vec<f32>>; fullValues: Vec<Vec<f32>>; window: Vec<i64>;
+};
+/** The lossless window of 2-bit pages for a step of rows at `slots`, `positions` (3 a slot: [hiSink, recentLo, hiBase]):
+ * a position below hiSink (the prompt's first KV2_SINK) or from recentLo (the last KV2_RECENT, from a page start, not
+ * before hiBase) reads F16 keys and values. A row at position 0 starts its slot's sequence again. */
+export function hiWindow(e: mut Engine, slots: Vec<i64>, positions: Vec<i64>): Vec<i64> {
+    let maxEnd: Vec<i64> = [];
+    for (const s of range(0, e.slots)) { maxEnd.push(e.lengths[s]); }
+    for (const i of range(0, slots.length)) {
+        const s = slots[i];
+        if (positions[i] === 0) { e.device.hiSink[s] = KV2_SINK; e.device.hiBase[s] = 0; maxEnd[s] = 0; }
+    }
+    for (const i of range(0, slots.length)) { maxEnd[slots[i]] = Math.maxI64(maxEnd[slots[i]], positions[i] + 1); }
+    let out: Vec<i64> = [];
+    for (const s of range(0, e.slots)) {
+        const rawLo = maxEnd[s] > KV2_RECENT ? (maxEnd[s] - KV2_RECENT) / PAGE * PAGE : 0;
+        out.push(e.device.hiSink[s]); out.push(Math.maxI64(e.device.hiBase[s], rawLo)); out.push(e.device.hiBase[s]);
+    }
+    return out;
+}
+/** An engine's state on a GPU: the work buffers (W_*), each slot's pages, the page table and the free pages; the step
+ * shapes launched once, the recordings of those launched again, the bytes a picture's pass takes (Vision.peak), those
+ * the driver may keep after passes (`slack`) and the buffer of both, held between passes (pictureRoom; a cell: the
+ * copies of a served engine share it, and a copy that kept its own Vec kept the buffer, 11/6). */
+export type DeviceState = {
+    work: Vec<Buffer>; tapBuf?: Buffer; stagePin?: Pinned; pages: Vec<Vec<i64>>; table: Vec<f32>; free: Vec<i64>; maxPages: i64;
+    /** Dynamic physical recurrent state pool capacity (`<= slots`), per-slot physical state index (`-1` when unassigned),
+     * and free physical state indices (empty when `stateCap === slots` and identity-mapped). */
+    stateCap: i64; stateOf: Vec<i64>; freeStates: Vec<i64>;
+    /** Per-KV-group byte offsets into `W_KV_HI` (`-1` when unused) and per-slot `[hiSink, hiBase]` host trackers. */
+    hiOffsets: Vec<i64>; hiSink: Vec<i64>; hiBase: Vec<i64>;
+    /** CSA2 ring-buffered KV stride (`<= context`) and FP8 E4M3 KV cache toggle (`1 B/elem` vs `2 B/elem` BF16). */
+    csa2Cap: i64; csa2Fp8: bool;
+    /** Per page of the pool its holders (pageNew, pageHeld, pageLeft): each slot and kept chat that lists it, and
+     * for a page of saved states each list of marks that holds it. A page with none is free. */
+    refs: Vec<i64>;
+    /** The free pages the running step counted for its rows and drafts and did not take yet (needed, paged): a save
+     * of states inside the step leaves them. */
+    owed: i64;
+    /** Active-request host-RAM KV spill pool and per-slot list of logical page indices currently spilled to RAM. */
+    spill: SpillPool;
+    spilledPages: Vec<Vec<i64>>;
+    seen: Vec<string>; recordings: Vec<G.Recording>; seeing: i64; slack: i64;
+    // Whether the picture room stays held between passes (the plan's preallocVision). Else pictureRoom makes it for
+    // each pass and gives it back after, so a plan that keeps every expert on the card still sees pictures.
+    holdsPictures: bool;
+    // The count of the weights' moves (Stack.moved) at which the model's linears were given their addresses; -1: not yet.
+    placed: i64;
+    held: Ref<Vec<Buffer>>;
+    // The picture passes open on the engine (pictureRoom to pictureHeld): the room is held again when the last ends.
+    passes: Ref<i64>;
+    /** The buffer of the hidden states a step keeps (Engine.hidden), of the engine's largest step: made at the
+     * first such step and held while the engine lives, so an encoder's prompts ask the card for no other. */
+    taps: Ref<Vec<Buffer>>;
+    /** The buffers of a picture's rows for the deeper layers in such a step (Visual.deep), each of the largest step:
+     * held as `taps`. */
+    deep: Ref<Vec<Buffer>>;
+};
+/** Drafts and pacing: the most drafts a sequence's step reads (0: none; see Engine.step), per slot its drafts of the
+ * last step not accepted yet and their first draft row (draftBase), and the drafts generate read and kept. The head blocks a draft reads (DRAFT_SHARE; empty:
+ * all; on a GPU also in W_DRAFT_BLOCKS), per head block its entry there or -1, and the entry of the second half the
+ * next new block takes. Per context class c (paceClass), count n of generating sequences and count i of
+ * draftLevels(depth), the ns a step took (a moving average; 0: not measured yet) at
+ * steps[(c * (slots + 1) + n) * levels + i]. Per depth i, the share of drafts right through draft i (reach[i], a
+ * moving average; -1: none judged yet), the same of each slot's own drafts (own[s * LEVELS + i]; draftReads), and per
+ * slot its drafts not judged yet (Ahead). Per slot the recalled drafts it reads now (copied; 0: none) and, of its
+ * recalled drafts so far, those kept and the runs that ended at a wrong one (copies[2 * s], copies[2 * s + 1]; sums
+ * that fade; those of all slots at index `slots`; LlmGenerate.copyMost). The drafts of the last step
+ * and the count warming forces (-1: none; draftLevel), and the recalled drafts it forces (copying; 0: none). The tokens a lookup and a recalled draft match before them
+ * (EngineOptions.lookup, EngineOptions.recall). */
+export type Drafting = {
+    depth: i64; selfDraft: bool; pending: Vec<i64>; bases: Vec<i64>; drafts: i64; kept: i64; emitted: i64;
+    draftBlocks: Vec<i64>; blockEntry: Vec<i64>;
+    nextEntry: i64;
+    steps: Vec<f64>; reach: Vec<f64>; own: Vec<f64>; ahead: Vec<Vec<Ahead>>; level: i64; forced: i64; copying: i64; lookup: i64;
+    recall: i64; copied: Vec<i64>; copies: Vec<f64>;
+    // Per count of sequences a row's share of a step of none, fixed by the warm-up (0: ROW_SHARE); the step the batch began at.
+    rowShare: Vec<f64>; began: i64;
+    // Completed single-sequence copy steps by context class and verification width.
+    copyStats: Vec<CopyStats>;
+};
+export type CopyStats = { steps: i64; kept: i64; ns: i64; };
+/** Drafts a source made after a sequence's next token, the first at index `at` of its held tokens: all it made, also
+ * those the step did not read, judged against the tokens the sequence holds later (LlmGenerate.judged). */
+export type Ahead = { at: i64; tokens: Vec<i64>; };
+/** Online Suffix Automaton (SAM) per slot for O(1) arbitrary-length suffix recall (Dual-SAM over prompt + generation). */
+export type SamState = {
+    len: Vec<i64>;
+    link: Vec<i64>;
+    endPos: Vec<i64>;
+    next: Vec<Map<i64, i64>>;
+    last: i64;
+    built: i64;
+};
+/** Creates an empty online Suffix Automaton with root state 0. */
+export function newSamState(): SamState {
+    return { len: [0], link: [-1], endPos: [0], next: [new Map<i64, i64>()], last: 0, built: 0 };
+}
+/** Resets `sam` to its empty root state in place. */
+export function clearSamState(sam: mut SamState): void {
+    sam.len = [0]; sam.link = [-1]; sam.endPos = [0]; sam.next = [new Map<i64, i64>()]; sam.last = 0; sam.built = 0;
+}
+
+/** The requests in turn (Engine.add): those waiting for a slot, and per slot the one it serves (id -1: none), the token
+ * it reads next (-1: none yet, it reads its prompt) and its drafts of the tokens after that. Per slot the tokens its
+ * keys, values and states hold while its request runs (it leaves them as a kept chat, LlmKept.vacate), the marks of
+ * its bounded suffix automaton for recent matches and its full-history 6-gram index. The next request id and step. */
+export type Queue = {
+    waiting: Vec<Turn>; turns: Vec<Turn>; next: Vec<i64>; guesses: Vec<Vec<Guess>>; held: Vec<Vec<i64>>;
+    marks: Vec<Vec<Saved>>;
+    grams6: Vec<Map<i64, i64>>; chains6: Vec<Vec<i64>>; cursor: Vec<i64>; sam: Vec<SamState>; ids: i64; steps: i64;
+    // The tokens the steps gave out and the prompt rows they read, since the engine was made (the server's /metrics),
+    // and the ns of the steps that read prompt rows: the prefill rate is read over readTime, not over the wall clock.
+    made: i64; read: i64; readTime: i64;
+    promptSteps: i64; fullPrompts: i64; poolMarks: i64; hostMarks: i64; graphHits: i64;
+    // Output and elapsed nanoseconds of decode-only batches. Mixed steps include prefill time.
+    decoded: i64; decodeTime: i64;
+    // A stream model's turns (LlmGenerate.plan): the step that last read prompt rows, and the ns a step of prompt
+    // rows alone and one of generating sequences alone took (moving averages; 0: not measured yet).
+    turned: i64; readNs: f64; madeNs: f64;
+    // In a single prompt step, save the state after this many rows in idle draft storage.
+    checkpoint: i64;
+    // Filed-chat restores and their measured parts, for the server's /metrics.
+    restores: i64; restoreNs: i64; restoreRoomNs: i64; restoreOpenNs: i64;
+    // Of the prompts that took a slot: the tokens each went on from (a kept chat's, up to a mark of it), and the most
+    // that a kept chat had of it (LlmKept.shared): what lies between was read again for lack of a mark.
+    taken: i64; shared: i64;
+};
+/** What a slot's block drafter still holds after its chat left: the context of positions `from` to `high` of kept chat
+ * `chat` (-1: of none). The chat's next turn takes the same slot when it is free, and its first drafts read that
+ * context: without it they came from nothing, and fewer were kept (1.8 against 3.0 a step with 4 chats in turn). */
+export type Ring = { chat: i64; from: i64; high: i64; };
+/** No drafter context of a kept chat. */
+export const NO_RING: Ring = { chat: -1, from: 0, high: 0 };
+/** The chats the engine keeps for later prompts (Kept; LlmKept): each with an id (`ids`: the next), and per slot the
+ * id of the kept chat its sequence started from (`from`; -1: none), which the slot's own chat replaces when it is
+ * kept; `rings` holds per slot what its drafter keeps of the chat that left it (Ring). `folder` holds the files of those that left the pool ("?" until first used, "" for none). With `reuse` off
+ * each prompt reads all of its tokens. */
+export type PrefixCache = {
+    kept: Vec<Kept>;
+    from: Vec<i64>;
+    rings: Vec<Ring>;
+    ids: i64;
+    reuse: bool;
+    folder: string;
+};
+/** A step: per row its token, slot, position and rotary position (or three: grid, Visual.grid), the rows whose logits are wanted, per sequence its
+ * slot, first row and row count, and per sequence its drafts (its last rows, see Engine.generate). A row sees the keys
+ * before its position, and its own when `own` is 1 (0: a padding row, see Engine.padding); when `own` is more, every
+ * row sees the slot's first `own` keys (a bidirectional encoder's prompt in one step, see Engine.hidden). */
+export type Rows = {
+    argmaxOnly?: bool;
+    tokens: Vec<i64>;
+    slots: Vec<i64>;
+    positions: Vec<i64>;
+    ropes: Vec<i64>;
+    grid: Vec<i64>;
+    own: i64;
+    wanted: Vec<i64>;
+    segments: Vec<i64>;
+    drafts: Vec<i64>;
+    // Where the attention is indexed (Arch.ixHeads): the rotary position of the first position of each row's group
+    // (three a row with a grid), which turns the group's key.
+    starts: Vec<i64>;
+    layerInputs?: Vec<f32>;
+};
+/** The most tokens a reply is taken to write when it may write more: Qwen's recommended output length. */
+const REPLY_MOST: i64 = 32768;
+/** Whether a request of `prompt` tokens that writes at most `limit` is long: the model has a long table (Arch.long)
+ * and the request may pass Arch.longFrom. The others turn by the plain table (logits as within the trained context);
+ * one that passes longFrom all the same goes on with it. */
+export function stretches(e: Engine, prompt: i64, limit: i64): bool {
+    const a = e.model.arch;
+    return a.long.length > 0 && prompt + Math.minI64(limit, REPLY_MOST) > a.longFrom;
+}
+/** The attention layers of `a`. */
+export function attentionLayers(a: Arch): i64 { return a.kinds.count(k => k === ATTENTION); }
+/** The layers that keep convolution (and delta rule) states between steps: the recurrent (non-attention) ones, or
+ * every layer of a looped model (its keys, values and outputs pass short convolutions). */
+export function stateLayers(a: Arch): i64 { return a.loop !== undefined ? a.layers : a.layers - attentionLayers(a); }
+/** True where a slot keeps states of one position (recurrent layers, a PLE): it goes back only to where it saved them
+ * (Saved), and a start is taken whole. A model without them cuts its keys and values anywhere. */
+export function stateful(a: Arch): bool { return stateLayers(a) > 0 || a.ple >= 0; }
+/** Whether generate drafts with the model's MTP layer (on a model in stages, the last stage's: headOf). */
+export function drafting(e: Engine): bool { return e.draft.depth > 0 && mtpOn(headOf(e)); }
+/** Whether generate drafts via zero-VRAM self-assisted VRAM-only MoE speculation (SpecMoE / S2-MoE). */
+export function selfDrafting(e: Engine): bool {
+    return e.draft.depth > 0 && e.draft.selfDraft && e.model.pinnedExperts > 0;
+}
+/** Whether generate drafts by lookup (a model without an MTP layer, block drafter, or self-drafter; not on an NPU). */
+export function looksUp(e: Engine): bool {
+    return e.draft.depth > 0 && !drafting(e) && !selfDrafting(e) && !blocksOn(e) && e.model.npu === undefined;
+}
+/** Whether this engine's own model runs the MTP layer: its buffers and KV pages hold it. */
+export function mtpOn(e: Engine): bool {
+    return e.draft.depth > 0 && e.model.mtp !== undefined && attentionLayers(e.model.arch) > 0;
+}
+/** The pool layers of indexer keys: one per attention layer of a model whose attention is indexed (Arch.ixHeads),
+ * plus one for the MTP layer when Qwen4 native MTP drafting is active. */
+export function indexLayers(a: Arch, mtp: bool = false): i64 {
+    return a.ixHeads > 0 ? attentionLayers(a) + (mtp ? 1 : 0) : 0;
+}
+/** The layers in the KV pages: the model's attention layers, its MTP layer's when generate drafts with it, then the
+ * indexers' keys (indexPool). */
+export function poolLayers(e: Engine): i64 {
+    const mtp = mtpOn(e);
+    return attentionLayers(e.model.arch) + (mtp ? 1 : 0) + indexLayers(e.model.arch, mtp);
+}
+/** The pool layer of the indexer keys of the attention layer whose pool layer is `at` (Layer.at). */
+export function indexPool(e: Engine, at: i64): i64 { return attentionLayers(e.model.arch) + (mtpOn(e) ? 1 : 0) + at; }
+/** The bytes of a KV page: keys and values of PAGE positions in each pool layer (Engine.kv). */
+export function pageBytes(e: Engine): i64 { return e.kv.bytes; }
+/** Per pool layer (Layer.at) its head shape (kvformat PLAIN, WIDE, INDEX): the attention layers', the MTP layer's,
+ * then the indexers' keys. */
+export function poolShapes(e: Engine): Vec<i64> {
+    return kvShapes(e.model.arch, mtpOn(e));
+}
+/** The group of the KV pages that keeps the keys and values pool layer `at` (Layer.source) reads. */
+export function kvGroup(e: Engine, at: i64): KvGroup { return e.kv.groups[e.kv.places[at].group]; }
+/** Floats of a position's keys (or values) in pool layer l (Layer.at) on the host. */
+export function hostWidth(e: Engine, l: i64): i64 {
+    const a = e.model.arch; const ix = indexLayers(a, mtpOn(e)); let at: i64 = 0;
+    if (a.oLoraRank > 0) { return a.headDim; }
+    if (a.kvLoraRank > 0) { return a.mlaKvWidth(); }
+    if (ix > 0 && l >= poolLayers(e) - ix) { return a.ixDim; }
+    for (const i of range(0, a.layers)) {
+        if (a.kinds[i] !== ATTENTION) { continue; }
+        if (at === l) { return a.wideAt(i) ? a.wideKv * a.wide : a.kv * a.headDim; }
+        at++;
+    }
+    return a.kv * a.headDim;
+}
+/** Floats of the widest input of a linear and of the widest output. */
+export function widestInput(a: Arch): i64 {
+    const ffnMax = Math.maxI64(a.doubleWide && a.sharedKv > 0 ? 2 * a.ffn : a.ffn, a.denseFfn);
+    const mlaIn = a.kvLoraRank > 0
+        ? Math.maxI64(Math.maxI64(a.qLoraRank, a.kvLoraRank), a.heads * a.vHeadDim)
+        : a.oLoraRank > 0
+            ? Math.maxI64(Math.maxI64(a.qLoraRank, a.oGroups * a.oLoraRank), a.heads * a.headDim)
+            : 0;
+    return Math.maxI64(
+        Math.maxI64(Math.maxI64(a.dim, ffnMax), Math.maxI64(attentionWidth(a), a.vHeads * a.vDim)),
+        Math.maxI64(a.mtp > 0 ? 2 * a.dim : 0, mlaIn)
+    );
+}
+/** Floats of the widest output of a linear, rounded up to 16. */
+export function widestOutput(a: Arch): i64 {
+    let qkv: i64 = 0;
+    for (const v of a.views()) { qkv = Math.maxI64(qkv, v.qkvRows()); }
+    if (a.kvLoraRank > 0) {
+        qkv = Math.maxI64(qkv, a.heads * (a.qkNopeDim + a.vHeadDim));
+        qkv = Math.maxI64(qkv, a.heads * (a.qkNopeDim + a.qkRopeDim));
+        qkv = Math.maxI64(qkv, a.kvLoraRank + a.qkRopeDim);
+    }
+    if (a.oLoraRank > 0) {
+        qkv = Math.maxI64(qkv, a.heads * a.headDim);
+        qkv = Math.maxI64(qkv, a.oGroups * a.oLoraRank);
+    }
+    // A looped model's q linear: queries, output gates, relative states and sink logits.
+    if (a.loop !== undefined) { qkv = Math.maxI64(qkv, 2 * a.heads * a.headDim + a.heads * (a.loop!.rel + 1)); }
+    const ffnMax = Math.maxI64(a.doubleWide && a.sharedKv > 0 ? 2 * a.ffn : a.ffn, a.denseFfn);
+    return roundUp(Math.maxI64(Math.maxI64(Math.maxI64(qkv, 2 * ffnMax), a.inRows()), a.layers * a.layerInput), 16);
+}
+/** Floats of the widest attention output of a row: heads times the widest head. */
+export function attentionWidth(a: Arch): i64 {
+    if (a.kvLoraRank > 0) { return a.heads * Math.maxI64(a.headDim, a.vHeadDim); }
+    return a.heads * Math.maxI64(a.headDim, a.wide);
+}
+/** Physical recurrent state index for logical slot `slot` (identity when unpooled, or `-1` when unassigned). */
+export function stateSlotOf(e: Engine, slot: i64): i64 {
+    return slot >= 0 && slot < e.device.stateOf.length ? e.device.stateOf[slot] : slot;
+}
+/** Number of subordinate replica engines (pipeline stages plus tensor/expert-parallel peers). */
+export function replicaCount(e: Engine): i64 { return e.stages.length + e.peers.length; }
+/** Returns the `i`-th subordinate replica engine (`0..stages-1`, then `peers`). */
+export function replicaGet(e: Engine, i: i64): Engine {
+    return i < e.stages.length ? e.stages[i] : e.peers[i - e.stages.length];
+}
+/** Stores an updated subordinate replica engine back at index `i`. */
+export function replicaSet(e: mut Engine, i: i64, sub: Engine): void {
+    if (i < e.stages.length) { e.stages[i] = sub; } else { e.peers[i - e.stages.length] = sub; }
+}
+/** Acquires a physical recurrent state index for logical slot `slot` (idempotent; mirrors stages and peers). */
+export function acquireStateSlot(e: mut Engine, slot: i64): i64 {
+    if (e.device.stateOf.length <= slot) { return slot; }
+    if (e.device.stateOf[slot] >= 0) { return e.device.stateOf[slot]; }
+    const st = e.device.freeStates.pop();
+    if (st === undefined) { throw "no free recurrent state slot"; }
+    e.device.stateOf[slot] = st!;
+    for (const i of range(0, replicaCount(e))) {
+        let sub = replicaGet(e, i);
+        if (sub.device.stateOf.length > slot) { sub.device.stateOf[slot] = st!; }
+        replicaSet(e, i, sub);
+    }
+    return st!;
+}
+/** Releases logical slot `slot`'s physical recurrent state index back to the pool (when pooled; mirrors stages and peers). */
+export function releaseStateSlot(e: mut Engine, slot: i64): void {
+    if (e.device.stateCap >= e.slots || e.device.stateOf.length <= slot) { return; }
+    const st = e.device.stateOf[slot];
+    if (st < 0) { return; }
+    e.device.stateOf[slot] = -1;
+    e.device.freeStates.push(st);
+    for (const i of range(0, replicaCount(e))) {
+        let sub = replicaGet(e, i);
+        if (sub.device.stateOf.length > slot) { sub.device.stateOf[slot] = -1; }
+        replicaSet(e, i, sub);
+    }
+}
+/** The most rows of a step whose logits a GPU engine gives: 1 + LEVELS a sequence, and the recalled drafts of one sequence
+ * beyond those (Engine.advance recalls for one a step): 1 + depth a sequence would hold 0.5 GB of logits at 8 slots. */
+export function wantedRows(e: Engine): i64 {
+    const d = Math.maxI64(1, e.draft.depth);
+    const active = e.device.stateCap > 0 ? Math.minI64(e.slots, e.device.stateCap) : e.slots;
+    const perSlot = active > 4 ? Math.minI64(d, 8) : Math.minI64(d, LEVELS);
+    return Math.maxI64(Math.maxI64(16, e.slots), (1 + perSlot) * active + d - perSlot);
+}
+/** The draft rows each recurrent layer of W_DRAFT_CONV and W_DRAFT_DELTA holds (draftBase): a step's drafts are among its
+ * wanted rows. */
+export function draftRows(e: Engine): i64 { return e.draft.depth > 0 ? wantedRows(e) : 1; }
+/** The engine whose model has the head: the last stage's (Engine.stages), else e. */
+export function headOf(e: Engine): Engine { return e.stages.length > 0 ? e.stages[e.stages.length - 1] : e; }
+/** The expert cache of an engine: its slots, the experts found in it and read into it, and the ms the reads took. */
+export type ExpertCache = { slots: i64; hits: i64; misses: i64; readMs: f64; };
+/** A draft per sequence: its token, sampling distribution, and optional selector confidence in (0, 1]. */
+export type Guess = { token: i64; q: Dist; conf?: f64; };
+/** What a step gave a request (Engine.advance): its new tokens (without a stop token), the tokens at the start of its
+ * prompt that its slot held already (not read again), and why it ended: "stop" (a stop token), "length" (its limit, the
+ * context's end, or a KV cache too small for it alone) or "" (it goes on). */
+export type Progress = { id: i64; tokens: Vec<i64>; cached: i64; end: string; logprobs: Vec<Logprob>; };
+/** What a request's constraints (Sampling) read of its answer: whether they still wait for Sampling.after (a thought is
+ * free), its grammar's recognizer from the grammar's start on, its place by Sampling.calls, and its script guard (its
+ * rule and its answer's place). */
+export type Constraint = { reading?: Recognizer; call: CallPlace; script?: Script.Guard; waits: bool; };
+/** A request in an engine's turn: its id, its random state, the tokens it gave, the prompt position after which its
+ * slot saves the recurrent states (Engine.add), the position after which its prompt's start
+ * is shared (Engine.add; 0: none), the prompt tokens its slot held already, what its constraints read of its answer
+ * (Constraint), whether its sequence is long (stretches), and the ns (Task.nanos) it began to wait, or
+ * to run once it took a slot (admit). */
+export type Turn = {
+    id: i64;
+    request: Request;
+    random: Vec<u64>;
+    made: i64;
+    mark: i64;
+    head: i64;
+    /** The tokens of its start that a kept chat shares with no mark to go on from (admit; whole pages, 0: none): a
+     * mark is made there as the prompt is read, and they become a common kept chat (share). The chats of one agent
+     * share its tools, which the template writes before each chat's own system text. */
+    base: i64;
+    cached: i64;
+    /** The prompt tokens the request reads: all but those of the start it takes (admit); while it waits, of the best
+     * start the engine held when it came (unread). */
+    fresh: i64;
+    /** The tokens at its prompt's end that are its own answer so far: a request that stepped down goes on from its
+     * prompt and them (stepDown). What counts an answer's tokens (the penalties, min_tokens) counts them. */
+    answered: i64;
+    /** The times it left its slot for a request that waited (stepDown): a long one leaves for a quick one once. */
+    stepped: i64;
+    long: bool;
+    since: i64;
+    constraint: Constraint;
+};
+/** A turn of no request: the turn of an empty slot. */
+export function noTurn(): Turn {
+    return {
+        id: -1,
+        request: { prompt: [], limit: 0, sampling: greedy() },
+        random: [0u],
+        made: 0,
+        mark: 0,
+        head: 0,
+        base: 0,
+        cached: 0,
+        fresh: 0,
+        answered: 0,
+        stepped: 0,
+        long: false,
+        since: 0,
+        constraint: { call: { seen: 0 }, waits: false }
+    };
+}
+/** A mark: the recurrent states of a chat after its first `at` tokens, where a prompt that starts with those tokens
+ * can go on (a slot holds its marks in Queue.marks, a kept chat in Kept.marks; both ascending). The convolutions' last
+ * inputs and the delta rules' states are in KV pages of the pool (`pages`, LlmKept.savedPages: a copy on the device,
+ * not over the bus; the pages count their holders, DeviceState.refs), or in the file `file` of the engine's folder
+ * once the chat left the pool (the pages' words as they are), or on the host (`conv` and `state`: a host engine's,
+ * and a GPU's where the pool had no room; from a GPU the states' BF16, two to a float). `ple` is the PLE's
+ * convolution inputs before `at` (pleSaved; always on the host: they are small), empty on a model without one. */
+export type Saved = { at: i64; conv: Vec<f32>; state: Vec<f32>; pages: Vec<i64>; ple: Vec<f32>; ik?: Vec<f32>; file: string; };
+/** A chat the engine keeps for later prompts: its tokens, its marks (the states a prompt can go on from: one that
+ * starts with the chat's first tokens takes the last mark before the first token that differs; a model without states
+ * goes on anywhere), and their keys and values in one of three places. In the pool: `pages`, its KV pages there, which
+ * slots and other kept chats read in place (DeviceState.refs). In files, once the pool needed its pages: `file`, with
+ * each page in a file named by the tokens up to it, so chats with the same first tokens file those pages once. On the
+ * host, for an engine without a pool: a copy per pool layer (`keys`, `values`). `common`: many chats start with it
+ * (Engine.add's head: the system turn and tools of an agent's chats), so no chat that started from it replaces it.
+ * `used` is the step a slot last took it. On a model in stages, `stages` holds each later stage's pages and marks. A
+ * long sequence's chat (Turn.long) is taken by a long one only: their keys turn by another table; one made under a
+ * LoRA (`lora`: its index; NO_LORA: the model alone) by that LoRA's requests only. */
+export type Kept = {
+    id: i64;
+    tokens: Vec<i64>;
+    long: bool;
+    lora: i64;
+    common: bool;
+    marks: Vec<Saved>;
+    pages: Vec<i64>;
+    keys: Vec<Vec<f32>>;
+    values: Vec<Vec<f32>>;
+    means: Vec<Vec<f32>>;
+    used: i64;
+    stages: Vec<Kept>;
+    file: string;
+};
+/** A free page of the pool, now with one holder. */
+export function pageNew(e: mut Engine): i64 { const p = e.device.free.pop()!; e.device.refs[p] = 1; return p; }
+/** One more holder of pool page p. */
+export function pageHeld(e: mut Engine, p: i64): void { e.device.refs[p] += 1; }
+/** One holder less of pool page p: free with none. */
+export function pageLeft(e: mut Engine, p: i64): void {
+    e.device.refs[p] -= 1;
+    if (e.device.refs[p] <= 0) { e.device.refs[p] = 0; e.device.free.push(p); }
+}
+/** The holders of marks `marks` leave their pages (pageLeft). */
+export function marksLeft(e: mut Engine, marks: Vec<Saved>): void {
+    for (const m of marks) { for (const p of m.pages) { pageLeft(e, p); } }
+}
+// ---- A model --------------------------------------------------------------------------------------------------------
+/** CPU weights. Q4/Q6 codes use quant.hostCodes output panels; other codes keep the stored lane layout.
+ * `turned`: the linear reads its inputs unrotated in a rotated model (K formats), so x is turned back first. */
+export type Linear = {
+    n: i64; k: i64; format: i64; codes: bytes; scales: bytes; book: Vec<f32>; turned: bool;
+    records?: { codes: Stored; scales?: Stored; };
+};
+/** Read a complete projection or just one aligned expert. Each 16-row
+ * panel is independent. The codebook stays shared across all rows. */
+export function Linear.materialize(self: Linear, expert: i64 = -1): Linear throws string {
+    if (self.records === undefined) { throw "linear has no stored weights"; }
+    const source = self.records!;
+    const record = source.codes.record;
+    const count = expert >= 0 && record !== undefined ? source.codes.size / record.part : 1;
+    if (expert >= count || count <= 0 || self.n % count !== 0) { throw "invalid expert projection"; }
+    const index = Math.maxI64(0, expert);
+    const n = self.n / count;
+    const take = source.codes.count() / count;
+    const data = source.codes.bytes(index * take, take);
+    let scales: bytes = b"";
+    if (source.scales !== undefined) {
+        const length = source.scales!.count() / count;
+        scales = source.scales!.bytes(index * length, length);
+    }
+    return {
+        n, k: self.k, format: self.format, book: self.book, turned: self.turned, scales,
+        codes: isPanel(self.format) ? hostCodes(data, n, self.k, self.format) : data
+    };
+}
+/** The LoRAs an engine serves on a GPU, many at once (Engine.adapt): `names` by index; for each device linear (by its
+ * index, DeviceLinear.id; `at`) its rank R (the most of any LoRA's; others padded with zeros) and the LoRAs' A [LoRAs, R, k]
+ * (each row rotated as the linear's inputs are) and B [LoRAs, n, R], scales in B, F32. Each step row's LoRA (-1: none)
+ * is in `rows` (I32), from each slot's (`slot`), each wanted row's after Engine.rows (the head's), and a linear's x A in
+ * `low` [rows, the largest R]. A slot's keys and
+ * values were made under `made[slot]` (a LoRA's index, NO_LORA, or STALE_LORA): another LoRA does not reuse them (admit). */
+export type EngineLora = {
+    names: Vec<string>; sources: Vec<string>; at: Vec<i64>; ranks: Vec<i64>; a: Vec<Buffer>; b: Vec<Buffer>; rows: Vec<Buffer>;
+    low: Vec<Buffer>; slot: Vec<i64>; made: Vec<i64>;
+    // Host-side LoRA weights `[adapters * r * k]` / `[adapters * n * r]` for CPU LoRA serving (`gpu === undefined`).
+    hostA?: Vec<Vec<f32>>; hostB?: Vec<Vec<f32>>; hostRows?: Vec<i64>;
+    // Whether a row of the step in hand has a LoRA (gpuForward / cpuForward). A step of base rows only is the base model's step:
+    // its linears take the fused and 16-bit paths a LoRA's F32 rows cannot.
+    live: bool;
+};
+/** A row, slot or keys of no LoRA: the base model's. */
+export const NO_LORA: i64 = -1;
+/** Keys made under a LoRA that is no longer served (Engine.adapt): no request's LoRA, and not the base model's. */
+export const STALE_LORA: i64 = -2;
+/** An engine of `slots` slots that serves no LoRA. */
+export function noLora(slots: i64): EngineLora {
+    return {
+        names: [], sources: [], at: [], ranks: [], a: [], b: [], rows: [], low: [],
+        slot: new Array(slots).fill(NO_LORA), made: new Array(slots).fill(NO_LORA), live: false
+    };
+}
+/** Per-expert VRAM/pinned-RAM split for a tiered MoE linear: hot experts live in VRAM (slots 0..vramCount-1), cold
+ * experts in zero-copy page-locked host RAM (slots 0..pinCount-1); `slotOf[e]` maps expert e to >=0 VRAM slot or
+ * `-1 - pinSlot`, shared by a layer's `up` and `down` projections. In a disk cache, negative means absent
+ * and the host slots follow the VRAM slots. */
+export type ExpertTier = {
+    vramCount: i64; pinCount: i64;
+    pinCodes: Buffer; pinScales: Buffer; pinBook: Buffer;
+    slotOf: Buffer;
+    codesPer: i64; scalesPer: i64; bookPer: i64;
+    // Disk-backed cold expert source (set when cold experts stream from model.safetensors instead of pinned RAM).
+    diskFd?: i64; scalesFd?: i64; codesOff?: i64; scalesOff?: i64; recordStride?: i64;
+    hostBook?: Vec<f32>; hostSubs?: bytes;
+};
+/** Host-side LFU state. On disk tiers, vramOwner includes the mapped slots after VRAM. */
+export type TierHost = {
+    experts: i64; fixed: i64; vramCount: i64; pinCount: i64;
+    slotOf: Vec<Vec<i64>>; vramOwner: Vec<Vec<i64>>; scores: Vec<Vec<f64>>;
+    hits: Buffer; swapHost?: Pinned;
+    steps: i64;
+    // Zero for resident tiers, one for buffered files, page size for direct I/O.
+    diskAlignment: i64; diskFds: Vec<i64>;
+};
+/** On a GPU, a K format's book holds its subs' bytes (see K formats); `maps` are the copy engine's maps of an
+ * NV4 weight's codes and scales for gemmNvKernel (nvMaps), none for other formats. */
+export type DeviceLinear = {
+    n: i64; k: i64; format: i64; codes: Buffer; scales: Buffer; book: Buffer; turned: bool; maps: Vec<Buffer>;
+    // The first block of 16 rows of this linear in its maps: not 0 for some rows of a linear (an expert of a stack).
+    base: i64;
+    // Its index among the model's linears (Model.device), -1 for an expert's: a stable key, as codes move (placedIn).
+    id: i64;
+    tier?: ExpertTier;
+};
+/** A layer's tensors: indexes into the model's linears (qkv, o, input, out, up, down) and small tensors (the
+ * others), -1 where the layer has none. `at` is its index among the layers of its kind (an attention layer's: its pool
+ * layer, Engine.kv), `wide` whether its heads are Arch.wideAt's. */
+export type Layer = {
+    kind: i64;
+    at: i64;
+    wide: bool;
+    source: i64;
+    layerInput: Vec<i64>;
+    // The keys an attention layer sees (0: all; Arch.windows) and its rotary table (Arch.ropes).
+    window: i64;
+    rope: i64;
+    // The norms before the attention (n1) and the MLP (n2), and after them (n3, n4): -1 where the family has none.
+    n1: i64;
+    n2: i64;
+    n3: i64;
+    n4: i64;
+    // Gemma 4's layer scalar (Arch.scalars), -1 where the family has none.
+    scalar: i64;
+    qkv: i64;
+    o: i64;
+    qn: i64;
+    kn: i64;
+    bias: i64;
+    // DeepSeek Multi-Head Latent Attention (Arch.kvLoraRank > 0): Q/KV low-rank projections and RMS norms (-1 when unused).
+    qa: i64;
+    qan: i64;
+    qb: i64;
+    kva: i64;
+    kvan: i64;
+    kvb: i64;
+    input: i64;
+    out: i64;
+    conv: i64;
+    decay: i64;
+    dt: i64;
+    gn: i64;
+    up: i64;
+    down: i64;
+    // TP-sharded shared expert (when EP > 1 splits shared_expert across all ranks for zero VRAM/compute imbalance).
+    shUp: i64;
+    shDown: i64;
+    // Flash: its hyper-connections (Hc: norm, down, up) around the attention and the experts, its router (the experts'
+    // logits, then the shared expert's gate) and its PLE (kv, the norms of keys, queries and the convolution, and the
+    // convolution's weights); empty where the layer has none.
+    ah: Vec<i64>;
+    mh: Vec<i64>;
+    router: i64;
+    ple: Vec<i64>;
+    // Its indexer (Arch.ixHeads): the linear of its query heads then its key, and the norms of a query head and of
+    // a group's key; empty where every key is attended.
+    ix: Vec<i64>;
+    // Datacenter model traits (-1 / empty when unused):
+    sink: i64; rb: i64; rgA: i64; rgF: i64; guBias: i64; downBias: i64; oa: i64;
+    moePre: i64; moePreN: i64; moePostN: i64; moePost: i64;
+    hcAttn: Vec<i64>; hcFfn: Vec<i64>;
+    csa2?: Csa2Layer;
+    loop?: LoopLayer;
+};
+/** DeepSeek-V4.1 CSA2 per-layer Compressor, 2-level Indexer, and Engram tensor indices (-1 when unused). */
+export type Csa2Layer = {
+    compressRatio: i64; kvSourceIdx: i64; isKvSource: bool; isIndexSource: bool;
+    isCandidateSource: bool; usesCandidates: bool;
+    cmpWkv: i64; cmpWgate: i64; cmpNorm: i64;
+    ixQb: i64; ixW: i64; ixK: i64; ixKn: i64;
+    engIdx: i64; engWkv: i64; engQw: i64; engKw: i64;
+};
+/** A looped model's layer (shape.vok Loop; arch.vok loopParts names its tensors): its pass and its index among the
+ * loop's weight layers (-1 outside the loop), whether a block starts at it and whether it attends to every key; its
+ * residual queries (aq, mq), the norms of its k and v inputs on a full attention layer (nk, nv; its q's is Layer.n1),
+ * its q, k and v linears, clip scales (qs, rs), relative profiles (rp), convolutions (kc, vc, ac, mc), router bias
+ * (rb) and message gates (gates: q, k, v and MLP, each down, forget, gain); its experts are Layer.up and Layer.down,
+ * its router Layer.router. */
+export type LoopLayer = {
+    pass: i64; index: i64; boundary: bool; global: bool; aq: i64; mq: i64; nk: i64; nv: i64; q: i64; k: i64; v: i64;
+    qs: i64; rs: i64; rp: i64; kc: i64; vc: i64; ac: i64; mc: i64; rb: i64; gates: Vec<i64>;
+};
+/** The MTP layer (Qwen3.5, DeepSeek V3): a token's embedding and the main model's last hidden state at the position
+ * before it, each normed (ne, nh), joined by the fc linear, then one attention layer (its KV pages after the main
+ * attention layers') and its norm before the shared head: the most likely token after that token. */
+export type Mtp = {
+    layer: Layer; fc: i64; ne: i64; nh: i64; norm: i64;
+    hc?: { fcEmb: i64; fcHid: i64; mixer: Vec<i64>; };
+};
+/** A block drafter on the model's GPU (DraftShape, draftParts), its tensors in Model.device and Model.small: per layer
+ * its Layer and its convolutions' base kernels and projections (before the attention, before the MLP: [ab, ap, mb, mp];
+ * empty without them), the linear of every layer's context keys and values, the linear of each tap, the norms of the
+ * context and the output, and the selector's projection (-1: none) with its codebooks in host memory (BF16 rows of
+ * shape.rank: the token before, the candidate). */
+export type Drafter = {
+    shape: DraftShape; layers: Vec<Layer>; convs: Vec<Vec<i64>>; context: i64; fc: Vec<i64>; hn: i64; norm: i64;
+    selector: i64; codebooks: Vec<bytes>;
+};
+/** A Flash model's own files: the experts' (its descriptor, the file offset of each layer's records, a record's
+ * bytes and its two codebooks on the GPU, gate and up, then down) and the PLE's n-gram rows (BF16; none without a
+ * PLE) with their hash multipliers, each head's vocabulary size and first row. `table`: the rows' bytes in memory,
+ * in parts of TABLE_PART rows (none: the rows are read from the file). */
+export type FlashFiles = {
+    fd: i64; at: Vec<i64>; record: i64; bits: i64; books: Vec<Buffer>;
+    rows: Vec<Stored>; mult: Vec<u64>; sizes: Vec<i64>; offsets: Vec<i64>; table: Vec<bytes>; scale: f64; mapped?: Mapped;
+};
+/** The rows of a part of an n-gram table held in memory (FlashFiles.table). */
+export const TABLE_PART: i64 = 262144;
+/** Rows `ids` of the n-gram table of `f`, one after another: from memory where it is held, else from the file.
+ * Large batches (`ids.length >= 1024`) decode in parallel across worker threads without per-row slice allocations. */
+export function FlashFiles.tableRows(self: FlashFiles, ids: Vec<i64>): Vec<f32> throws string {
+    const s = self.rows[0];
+    const sc = self.scale;
+    if (self.table.length === 0) {
+        let out = s.readRows(ids);
+        if (sc !== 1.0) { for (const i of range(0, out.length)) { out[i] = f64(out[i]) * sc; } }
+        return out;
+    }
+    const cols = s.shape[1]; const size = bytesOf(s.dtype, cols);
+    const total = ids.length; const dtype = s.dtype; const shape0 = s.shape[0];
+    const table = self.table;
+    const decodeSlice = (subIds: Vec<i64>): Vec<f32> => {
+        const count = subIds.length;
+        if (dtype === "BF16") {
+            let out: Vec<f32> = new Array(count * cols).fill(0.0);
+            for (const k of range(0, count)) {
+                const id = subIds[k]; assert(id >= 0 && id < shape0);
+                const at = (id % TABLE_PART) * size; const part = table[id / TABLE_PART];
+                const dst = k * cols;
+                for (const j of range(0, cols)) {
+                    const v = f32FromBits(u64(part.readU16LE(at + 2 * j)) << 16u);
+                    out[dst + j] = sc !== 1.0 ? f64(v) * sc : v;
+                }
+            }
+            return out;
+        }
+        let held: bytes = b"";
+        for (const id of subIds) {
+            assert(id >= 0 && id < shape0);
+            const at = (id % TABLE_PART) * size;
+            held += table[id / TABLE_PART].slice(at, at + size);
+        }
+        let out = decoded(dtype, held, count * cols);
+        if (sc !== 1.0) { for (const i of range(0, out.length)) { out[i] = f64(out[i]) * sc; } }
+        return out;
+    };
+    const band = Task.share(total, 512);
+    if (band >= total) { return decodeSlice(ids); }
+    let handles: Vec<Task.Thread<Vec<f32>>> = [];
+    for (let lo: i64 = 0; lo < total; lo += band) {
+        const hi = Math.minI64(total, lo + band);
+        const subIds = ids.slice(lo, hi);
+        handles.push(Task.thread((): Vec<f32> => { return decodeSlice(subIds); }));
+    }
+    let out: Vec<f32> = [];
+    for (const h of handles) {
+        let part: Vec<f32> = [];
+        try { part = h.join(); } catch (f) { throw `ngram table decode fault ${f.code}`; }
+        out = out.concat(part);
+    }
+    return out;
+}
+/** FlashFiles of no file. */
+export function noFiles(): FlashFiles {
+    return { fd: -1, at: [], record: 0, bits: 0, books: [], rows: [], mult: [], sizes: [], offsets: [], table: [], scale: 1.0 };
+}
+/** Flash's state on a GPU (Engine.flash): its work buffers (F_*), the expert cache and the PLE's states. The cache
+ * holds an expert in each slot (expertBytes) in blocks (`chunks`) of `perChunk` slots: slots 0 to layers - 1 the
+ * layers' shared experts for good. Other slots use the same decaying score as tiered projections.
+ * Per expert its slot or -1, per slot its expert or -1. The hits and misses of the cache
+ * and the ns its reads took, and the experts a tiered model moved onto the card (promoteTiered). Per slot of the
+ * engine the last two tokens (the latest first) and the PLE convolution's last inputs. */
+export type Flash = {
+    bufs: Vec<Buffer>;
+    // The cache's memory: blocks of perChunk slots; another model's request takes the last ones (flashSetup's giver),
+    // and a step takes them again while the card has room, up to `most` blocks.
+    chunks: Ref<Vec<Buffer>>; perChunk: i64; most: i64;
+    slotOf: Vec<i64>; owner: Vec<i64>; scores: Vec<f64>; hand: i64;
+    hits: i64; misses: i64; readNs: i64; readBytes: i64; swaps: i64;
+    warmStage?: Task.Cell<string>;
+    prefill: bool; promptHits: i64; promptMisses: i64; promptBytes: i64; promptNs: i64;
+    predicted: i64; useful: i64; cacheId: i64;
+    calibration: Vec<Vec<f64>>;
+    history: Vec<i64>; convs: Vec<Vec<f32>>;
+    // Per slot, its PLE state after the rows a step kept and after each draft it read then (launchPle), until the
+    // drafts are judged (pleAccepted).
+    drafts: Vec<Vec<PleState>>;
+    // Per-layer predictions are hints, never active routes.
+    last: Vec<Vec<i64>>;
+    // Hybrid GPU+CPU MoE offload: experts >= splitEx run concurrently on host CPU threads via hostUp/hostDown.
+    splitEx: i64; hostUp: Vec<Linear>; hostDown: Vec<Linear>; cpuExpertCalls: i64;
+};
+/** The Flash state of an engine without Flash. */
+export function noFlash(): Flash {
+    const none: Vec<Buffer> = [];
+    return { bufs: [], chunks: Memory.create(
+        none
+    ), perChunk: 1, most: 0, slotOf: [], owner: [], scores: [], hand: 0, hits: 0,
+        misses: 0, readNs: 0, readBytes: 0, swaps: 0, prefill: false, promptHits: 0, promptMisses: 0,
+        promptBytes: 0, promptNs: 0, predicted: 0, useful: 0, cacheId: 0, calibration: [], history: [], convs: [], drafts: [], last: [],
+        splitEx: 0, hostUp: [], hostDown: [], cpuExpertCalls: 0 };
+}
+/** A slot's PLE state after a row: the row's token, the one before, and the convolution's inputs (launchPle). */
+export type PleState = { last: i64; before: i64; convs: Vec<f32>; };
+/** How a model's reply marks its thinking: `open` is the text it writes to start a thought ("": the prompt opens it,
+ * as ChatML's <think>), `close` the text that ends it ("": the model does not think), and `text` the text that opens
+ * its answer's message, which the answer drops ("": none; Inkling 2 writes its messages' marks). */
+export type Thought = { open: string; close: string; text: string; };
+/** The Thought of a model that does not think. */
+export function noThought(): Thought { return { open: "", close: "", text: "" }; }
+/** A model's chat template (chat_template.jinja or tokenizer_config.json's chat_template) as Hugging Face renders it,
+ * the special tokens it may name (`names`, their `values`: bos_token, eos_token), and whether its top reasoning effort
+ * is called xhigh (Qwen 3.8), where a chat's "high" goes; `effort` is what a request that names none gets ("": the
+ * template's own default; a catalog entry's, @vok/ai/family Entry.effort). `encoding` is the class of the tokenizer the
+ * model's makers wrote for it (tokenizer_config.json's tokenizer_class; "" without one): a family whose models have a
+ * chat encoding of their own knows them by it (chatTokens in ai/chat). */
+export type Chat = {
+    template: Template; names: Vec<string>; values: Vec<Value>; xhigh: bool; effort: string; encoding: string;
+};
+/** DeepSeek-V4.1 DSpark 3-layer block drafter (`mtp.0..2`) loaded from `${folder}/dspark/`. */
+export type DsparkModel = {
+    model: Ref<Model>;
+    mainProj: i64;
+    mainNorm: i64;
+    norm: i64;
+    markovEmbed: bytes;
+    markovHead: bytes;
+    confProj: Vec<f32>;
+    taps: Vec<i64>;
+    block: i64;
+    noiseToken: i64;
+    markovRank: i64;
+    window: i64;
+};
+/** Per-Engine GPU state for DeepSeek-V4.1 DSpark (`mtp.0..2`): target-layer stream-mean taps, 128-pos context KV ring,
+ * block-draft KV, un-normed pre-head hidden states for `confidence_head`, and 3-layer draft sub-engine. */
+export type DsparkRuntime = {
+    engine: Ref<Engine>;
+    tapBuf: Buffer;
+    mainX: Buffer;
+    ring: Buffer;
+    blockKv: Buffer;
+    unnormX: Buffer;
+    meta: Buffer;
+    rope: Buffer;
+    from: Vec<i64>;
+    high: Vec<i64>;
+};
+/** A converted model, on the GPU that vokhw/gpu opens (VOK_DEVICE) when there is one (`device`), else on the
+ * host (`linears`); the small tensors are on both. The embedding stays in the file, and where the GPU of the first layer
+ * reads it (embedTable, Gpu.mapFile): a step there gathers its tokens' rows on the GPU, the host reads them from the file.
+ * `chat` its chat template when it has one (Chat),
+ * `thought` how its reply marks its thinking (Thought),
+ * `call` the mark where its tool calls start (@vok/ai/llm/model CALL, PYTHON_CALL; "": it writes none); `stops` are the tokens that end
+ * a generation and `sampling` the model's own settings. `mtp` is the MTP layer on a GPU when the model has one, `vision`
+ * its vision tower when its folder has one (convertVision), `stages` the models of its later layers on other GPUs
+ * (loadAcross). */
+export type Model = {
+    // Logical projections split into physical linears of different K formats, in output row order.
+    partitions: Map<i64, Vec<i64>>;
+    // A linear's bias (Arch.biases), its index among the small tensors, by the linear's index: linear adds it.
+    biases: Map<i64, i64>;
+    arch: Arch;
+    folder: string;
+    tokenizer: Tokenizer;
+    stops: Vec<i64>;
+    chat?: Chat;
+    thought: Thought;
+    /** The token that closes a thought (Thought.close where it is one token; -1: none): a grammar starts after it, the
+     * script guard reads a new part there. */
+    thoughtEnd: i64;
+    call: string;
+    /** Whether a call names its tool in a <function=NAME> tag (callStarts). */
+    tagged?: bool;
+    sampling: Sampling;
+    embed: Stored;
+    layers: Vec<Layer>; norm: i64; head: i64; mtp: Option<Mtp>; mixer: Vec<i64>;
+    /** A looped model's (Arch.loop) embedding norm, final input query and message queries (q and MLP, k and v). */
+    looped?: { embedNorm: i64; out: i64; queries: i64; kvQueries: i64; };
+    // Its block drafter (Drafter) when its folder has one (drafter/, convertDrafter); it drafts in place of the MTP layer.
+    drafter?: Drafter;
+    // DeepSeek-V4.1 DSpark 3-layer block drafter (dspark/, convertDspark); shares target embed & head.
+    dspark?: DsparkModel;
+    linears: Vec<Linear>; small: Vec<Vec<f32>>;
+    gpu: Option<Gpu>; device: Vec<DeviceLinear>; deviceSmall: Vec<Buffer>; signs: Vec<Buffer>;
+    // Each device linear's source linears (Part.sources, without .weight), its outputs after each other: what a LoRA
+    // adapts (Engine.adapt).
+    sources: Vec<Vec<string>>;
+    // The embedding rows as the file stores them, for a GPU that runs the first layer (whole, not layered): in host
+    // memory, as a step reads a few rows of it and its device memory holds more KV pages.
+    embedTable?: Mapped;
+    layerInput?: { embed: Stored; projection: i64; norm: i64; };
+    files: FlashFiles;
+    vision?: Vision;
+    // On a GPU, its layers' linears: a group a layer, on the card or in page-locked host memory by the card's room
+    // (@vok/ai/parts/stack). `spots` says which linears read each group's tensors, and `beside` the bytes the
+    // weights leave free on the card for what loads after the model (loadOn).
+    weights?: Stack;
+    spots: Vec<Vec<Spot>>;
+    beside: i64;
+    // Experts resident in zero-copy page-locked host memory across tiered MoE layers (loadOn).
+    pinnedExperts: i64;
+    tierHost?: Ref<TierHost>;
+    budget?: MemoryBudget;
+    // It runs once a request (a text encoder), so its staged layers copy each pass where the card is full: they do
+    // not make the other owners leave it to come back (a model that answers token by token does).
+    once: bool;
+    firstLayer: i64;
+    tapLayers: Vec<i64>;
+    stages: Vec<Model>;
+    // Peer rank models (`rank 1..world-1`) for TP+EP collective execution (`loadParallel`) and their shared P2P mesh.
+    peers: Vec<Model>;
+    tp: i64;
+    ep: i64;
+    mesh?: GpuMesh;
+    // Its attention layers' measured costs in each of kvFormats (kvMeasured): its folder's kv-costs, its own rows
+    // (kvCostsText), which the engine's default choice of KV formats reads and weighs (kvChoice); none: kvPrior.
+    kvCosts?: string;
+    // A model on an AMD NPU (@vok/ai/llm/npu/gemma's folder: model.q4nx): the NPU runs its layers and gives its logits, and
+    // this module keeps its chats, sampling and serving (one sequence at a time; no layers here).
+    npu?: NpuLlm.Model;
+};
+/** A linear of a layer's group (Model.weights): its place among the model's device linears, and which of the
+ * group's tensors are its codes, its scales and its book. */
+export type Spot = { linear: i64; codes: i64; scales: i64; book: i64; };
+/** Per row the rows of each of `states` (rows of dim floats each), in turn. */
+export function interleaved(states: Vec<Vec<f32>>, rows: i64, dim: i64): Vec<f32> {
+    let out: Vec<f32> = [];
+    for (const r of range(0, rows)) {
+        for (const s of states) { for (const i of range(0, dim)) { out.push(s[r * dim + i]); } }
+    }
+    return out;
+}
+/** The embedding rows of the tokens, read from the model file. */
+export function embedded(e: Engine, tokens: Vec<i64>): Vec<f32> throws string {
+    const scale = e.model.arch.embedScale;
+    let out = e.model.embed.readRows(tokens);
+    if (scale !== 1.0) { for (const i of range(0, out.length)) { out[i] = f64(out[i]) * scale; } }
+    return out;
+}
+/** The rotary cosines and sines of each row's position in rotary table `table` (GLOBAL, LOCAL): rotary/2 pairs a row,
+ * on the global table of the long frequencies times Arch.longScale for a row of a long sequence (`long`, Rows.long),
+ * else times Arch.ropeScale. With a `grid` (three positions a row: time, height, width) frequency j takes height's where j % 3 is 1 and width's where it is 2, within 3
+ * times their sections (a.sections), time's elsewhere: Qwen3-VL's interleaved multimodal rotary positions. A model
+ * with no sections reads `positions` alone. With a.split the axes take runs of the sections instead (Qwen2-VL's and
+ * PaddleOCR-VL's: the first sections[0] frequencies time's, the next sections[1] height's, the rest width's). */
+export function ropeTable(
+    a: Arch, positions: Vec<i64>, grid: Vec<i64> = [], table: i64 = GLOBAL, long: Vec<bool> = []
+): Vec<f32> {
+    const local = table === LOCAL && a.local.length > 0;
+    const multi = grid.length > 0 && a.sections.length > 0;
+    let out: Vec<f32> = new Array(2 * positions.length * (local ? a.local.length : a.rope.length)).fill(0.0);
+    // A row one position after the last turns the last row's angles by each frequency (two products, not cos and sin
+    // again); every 64th row starts from cos and sin, so the f64 sums drift far below an f32 step.
+    let c: Vec<f64> = []; let s: Vec<f64> = []; let turnC: Vec<f64> = []; let turnS: Vec<f64> = [];
+    let at: i64 = 0; let wasLong = false;
+    for (const r of range(0, positions.length)) {
+        const stretch = !local && a.long.length > 0 && r < long.length && long[r];
+        const freqs = local ? a.local : stretch ? a.long : a.rope;
+        const scale = local ? 1.0 : stretch ? a.longScale : a.ropeScale;
+        const same = !multi && r > 0 && positions[r] === positions[r - 1] && stretch === wasLong;
+        const turned = !multi && !same && r % 64 !== 0 && positions[r] === positions[r - 1] + 1 && stretch === wasLong;
+        if (!same && !turned && !multi) {
+            const newTurn = turnC.length === 0 || stretch !== wasLong;
+            c = []; s = []; wasLong = stretch;
+            if (newTurn) { turnC = []; turnS = []; }
+            for (const j of range(0, freqs.length)) {
+                const angle = f64(positions[r]) * freqs[j];
+                c.push(Math.cos(angle)); s.push(Math.sin(angle));
+                if (newTurn) { turnC.push(Math.cos(freqs[j])); turnS.push(Math.sin(freqs[j])); }
+            }
+        }
+        for (const j of range(0, freqs.length)) {
+            if (multi) {
+                const axis = a.split ? (j < a.sections[0] ? 0 : j < a.sections[0] + a.sections[1] ? 1 : 2)
+                    : j % 3 > 0 && j < 3 * a.sections[j % 3] ? j % 3 : 0;
+                const angle = f64(grid[3 * r + axis]) * freqs[j];
+                out[at] = scale * Math.cos(angle); out[at + 1] = scale * Math.sin(angle);
+            } else {
+                if (turned) {
+                    const nc = c[j] * turnC[j] - s[j] * turnS[j]; s[j] = s[j] * turnC[j] + c[j] * turnS[j]; c[j] = nc;
+                }
+                out[at] = scale * c[j]; out[at + 1] = scale * s[j];
+            }
+            at += 2;
+        }
+    }
+    return out;
+}
+/** The rotary table of the first position of each row's group of Arch.ixGroup positions, which turns the group's
+ * index key: of the rows' `positions`, and with `grid` of the three rotary positions a row of `starts` (Rows.starts),
+ * which a model with sections reads (ropeTable). */
+export function startsTable(a: Arch, positions: Vec<i64>, starts: Vec<i64>, grid: bool, long: Vec<bool>): Vec<f32> {
+    const group = a.ixGroup; const none: Vec<i64> = [];
+    return ropeTable(a, positions.map(p => p - p % group), grid ? starts : none, GLOBAL, long);
+}
+/** Empties a slot for a new sequence. */
+export function Engine.reset(self: mut Engine, slot: i64): void {
+    const a = self.model.arch; const r = stateLayers(a); const at = poolLayers(self);
+    self.lengths[slot] = 0; self.long[slot] = false;
+    if (self.block !== undefined) { let b = self.block!; b.from[slot] = 0; b.high[slot] = 0; self.block = b; }
+    if (self.dspark !== undefined) { let ds = self.dspark!; ds.from[slot] = 0; ds.high[slot] = 0; self.dspark = ds; }
+    self.draft.pending[slot] = 0;
+    self.queue.held[slot] = [];
+    // The index of its tokens' pairs (recalled) is the old sequence's: a longer one after it kept the index, its own
+    // first tokens were never indexed, and its places were the old tokens'.
+    self.queue.grams6[slot].clear(); self.queue.chains6[slot] = []; self.queue.cursor[slot] = 0;
+    clearSamState(self.queue.sam[slot]);
+    const marks = self.queue.marks[slot]; marksLeft(self, marks); self.queue.marks[slot] = [];
+    for (const p of self.device.pages[slot]) { if (p >= 0) { pageLeft(self, p); } }
+    self.device.pages[slot] = []; self.prefix.from[slot] = -1; self.prefix.rings[slot] = NO_RING;
+    dropSlotSpills(self.device.spill, slot);
+    if (slot < self.device.spilledPages.length) { self.device.spilledPages[slot] = []; }
+    if (slot < self.device.hiSink.length) { self.device.hiSink[slot] = KV2_SINK; self.device.hiBase[slot] = 0; }
+    const gpu = self.model.gpu;
+    if (gpu === undefined) {
+        for (const l of range(0, at)) {
+            self.host.keys[slot * at + l] = []; self.host.values[slot * at + l] = []; self.host.means[slot * at + l] = [];
+            self.host.fullKeys[slot * at + l] = []; self.host.fullValues[slot * at + l] = [];
+        }
+        for (const l of range(0, r)) {
+            self.host.convs[slot * r + l] = new Array((a.conv - 1) * a.convDim()).fill(0.0);
+            self.host.states[slot * r + l] = new Array(a.vHeads * a.kDim * a.vDim).fill(0.0);
+        }
+    } else if (r > 0) {
+        const st = stateSlotOf(self, slot);
+        if (st >= 0) {
+            gpu.zero(self.device.work[W_CONV], st * r * (a.conv - 1) * a.convDim(), r * (a.conv - 1) * a.convDim());
+            gpu.zero(
+                self.device.work[W_STATE], st * r * a.vHeads * a.kDim * a.vDim / 2, r * a.vHeads * a.kDim * a.vDim / 2
+            );
+        }
+    }
+    if (gpu !== undefined && a.ixHeads > 0 && self.flash.bufs.length > F_IK) {
+        const ixSpan = indexLayers(a, mtpOn(self)) * IX_RAW_RING * a.ixDim;
+        if (ixSpan > 0 && (slot + 1) * ixSpan <= self.flash.bufs[F_IK].count) {
+            gpu.zero(self.flash.bufs[F_IK], slot * ixSpan, ixSpan);
+        }
+    }
+    if (self.flash.history.length > 0) {
+        self.flash.history[2 * slot] = a.eos; self.flash.history[2 * slot + 1] = a.eos;
+        self.flash.convs[slot] = new Array(pleKept() * a.hc * a.dim).fill(0.0);
+        self.flash.drafts[slot] = [];
+    }
+    if (self.csa2 !== undefined) {
+        let cs = self.csa2!;
+        Engram.truncate(cs.engram, slot, 0);
+        for (const si of range(0, a.kvSources.length)) {
+            const lid = a.kvSources[si];
+            const ratio = lid >= 0 && lid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[lid]) : 1;
+            const span = ratio * a.headDim;
+            if (gpu !== undefined && si < cs.cmpStateKv.length) {
+                gpu.zero(cs.cmpStateKv[si], slot * span, span);
+                gpu.zero(cs.cmpStateScore[si], slot * span, span);
+            } else if (si < cs.hostCmpKv.length) {
+                for (const j of range(0, span)) {
+                    cs.hostCmpKv[si][slot * span + j] = 0.0;
+                    cs.hostCmpScore[si][slot * span + j] = -1.0e30;
+                }
+            }
+        }
+        self.csa2 = cs;
+    }
+    for (const i of range(0, self.stages.length)) {
+        let st = self.stages[i]; st.model.gpu!.enter(); st.reset(slot); self.stages[i] = st;
+    }
+    for (const i of range(0, self.peers.length)) {
+        let pr = self.peers[i]; pr.model.gpu!.enter(); pr.reset(slot); self.peers[i] = pr;
+    }
+    if (self.stages.length > 0 || self.peers.length > 0) { gpu!.enter(); }
+}
+/** The taps of the PLE convolution. */
+export const PLE_TAPS: i64 = 4;
+/** The dilation of the PLE convolution. */
+export const PLE_DILATION: i64 = 3;
+/** Positions of the PLE convolution's inputs a slot keeps: (taps - 1) times the dilation. */
+export function pleKept(): i64 { return (PLE_TAPS - 1) * PLE_DILATION; }
+/** The positions of a slot whose PLE convolution inputs the card keeps (F_CONV, a ring by position): those a row's
+ * taps reach back, and a step's draft rows, which write theirs before they are judged. */
+export function pleRing(e: Engine): i64 { return pleKept() + 1 + e.draft.depth; }
+/** The block-drafter ring state of `e` (the final stage's when sharded across GPUs). */
+export function blockOf(e: Engine): Option<BlockState> { return headOf(e).block; }
+/** Updates slot `slot`'s block-drafter ring bounds `[from, high]` on `e` (or its final stage when sharded). */
+export function setBlockBounds(e: mut Engine, slot: i64, from: i64, high: i64): void {
+    if (e.stages.length > 0) {
+        const last = e.stages.length - 1;
+        let h = e.stages[last];
+        if (h.block !== undefined) {
+            let b = h.block!; b.from[slot] = from; b.high[slot] = high; h.block = b;
+        }
+        if (h.dspark !== undefined) {
+            let ds = h.dspark!; ds.from[slot] = from; ds.high[slot] = high; h.dspark = ds;
+        }
+        e.stages[last] = h;
+        return;
+    }
+    if (e.block !== undefined) { let b = e.block!; b.from[slot] = from; b.high[slot] = high; e.block = b; }
+    if (e.dspark !== undefined) { let ds = e.dspark!; ds.from[slot] = from; ds.high[slot] = high; e.dspark = ds; }
+}
+/** Advances slot `slot`'s block-drafter ring high-water mark to at least `high` on `e` (or its final stage). */
+export function advanceBlockHigh(e: mut Engine, slot: i64, high: i64): void {
+    if (e.stages.length > 0) {
+        const last = e.stages.length - 1;
+        let h = e.stages[last];
+        if (h.block !== undefined) {
+            let b = h.block!; b.high[slot] = Math.maxI64(b.high[slot], high); h.block = b;
+        }
+        if (h.dspark !== undefined) {
+            let ds = h.dspark!; ds.high[slot] = Math.maxI64(ds.high[slot], high); h.dspark = ds;
+        }
+        e.stages[last] = h;
+        return;
+    }
+    if (e.block !== undefined) { let b = e.block!; b.high[slot] = Math.maxI64(b.high[slot], high); e.block = b; }
+    if (e.dspark !== undefined) { let ds = e.dspark!; ds.high[slot] = Math.maxI64(ds.high[slot], high); e.dspark = ds; }
+}
+/** Whether this engine drafts with its model's block drafter (Model.drafter), including multi-GPU stages. */
+export function blocksOn(e: Engine): bool {
+    return e.draft.depth > 0 && (blockOf(e) !== undefined || headOf(e).dspark !== undefined);
+}
+/** The positions a slot's ring holds for each drafter layer on an engine of `depth` drafts: the window, and the most
+ * rows a step writes past a sequence's next token (a block's later rows, or recalled drafts), so the rows a step
+ * rejects land where the window no longer reads. */
+export function ringPositions(d: DraftShape, depth: i64): i64 { return d.window + 1 + Math.maxI64(depth, d.block - 1); }
+/** The device memory a model's weights leave free on its GPU at least, for an engine's work buffers and KV pages: a
+ * model that leaves less takes the GPU's other GPUs too (loadAcross), or keeps layers in host memory (Model.weights). */
+export const SPLIT_ROOM: i64 = 1_073_741_824;
+/** The rows from which a step waits for its GPU on a thread of its own (Gpu.settle), at its end (engine
+ * finishStep, before the tier's hit counts are read) and before each read of the GPU's results within it (tiered MoE
+ * routing, CPU experts): a decode step (a few rows a slot) is shorter than the
+ * thread costs, and a prefill step that waited in a copy held the server's thread, so its HTTP requests and /monitor
+ * stopped for 1.0 to 1.4 s each prefill (Qwen4-35B on an 8 GB card, 2026-12-12; issue 13 on an RX 6800). */
+export const SETTLE_ROWS: i64 = 512;
+/** Device reserve kept for recorded step graphs and driver workspaces on stream (hc > 1) models on roomy GPUs. */
+export const STREAM_RESERVE: i64 = 3_221_225_472;
+/** The output width of a logical projection, including its physical runs of different K formats. */
+export function Model.linearWidth(self: Model, at: i64): i64 {
+    const indices = self.partitions.get(at);
+    if (indices === undefined) { return self.gpu !== undefined ? self.device[at].n : self.linears[at].n; }
+    let width: i64 = 0;
+    for (const i of indices) { width += self.gpu !== undefined ? self.device[i].n : self.linears[i].n; }
+    return width;
+}

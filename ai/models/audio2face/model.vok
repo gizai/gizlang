@@ -1,0 +1,497 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/audio2face/model: NVIDIA's Audio2Face-3D v3.0 (NVIDIA Open Model License): speech to a face's motion,
+// as the weights of MHR's face expressions 60 times a second, solved as the Audio2Face-3D SDK solves its actor's.
+//
+// The network (network.onnx) reads 1 s windows of 16 kHz speech every 0.5 s, the first 1 s before the speech. HuBERT
+// base (@vok/ai/parts/wav2vec) encodes a window; its last states, resampled to the window's 60 frames, are projected to
+// 256. A denoiser makes the 30 middle frames of the actor's face (skin, tongue, gum and eye values, 88831 a frame) in
+// two diffusion steps (t = 999, then 0): each step embeds the face it is given (noise for the first), and a two-layer
+// GRU, which keeps a state of each step from window to window, reads the speech, that embedding and the constant
+// embeddings of the actor, the step's time and the emotion (none); four heads give the face, plus the actor's mean.
+// The first step's answer goes to the second as DDPM mixes it: a share of it, of the noise it began from, and new
+// noise.
+//
+// The SDK then smooths the skin (two first-order filters, faster for the upper face), blends the upper and lower face
+// by a soft mask of the height, and solves each frame for blendshape weights (bounded least squares with L1, L2,
+// temporal and symmetry terms on the solve's vertices). The blendshapes here are MHR's own expressions, put on the
+// actor's face (moves), so the weights move the MHR head with no table between two sets of names. Smoothing, blend and the solve's
+// right side are linear, so here the second pass's skin head goes straight to the solve's right side: its product
+// with each blendshape's masked delta is folded into one [512, 2 poses] matrix at load, and only the bounded solve
+// runs a frame.
+import * as Json from "vok/json";
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as Onnx from "../../onnx/decode.vok";
+import * as W2 from "../../parts/wav2vec.vok";
+import * as Random from "../../tensor/random.vok";
+import * as Weights from "../../weights.vok";
+import {F32, Tensor, concat, fromData, lazyMatmulIn, placedOn, scalar, zeros} from "../../tensor/core.vok";
+import {lazy} from "../../tensor/lazy.vok";
+import {Gru} from "../../netops/gru.vok";
+import * as Rig from "../mhr/rig.vok";
+import {EXPRESSIONS, EXPRESSION_NAMES} from "../mhr/rig.vok";
+import * as Eyes from "../mhr/eyes.vok";
+import {closest, grid} from "vok/geometry";
+import {fitted, placedBy} from "../../tensor/linalg.vok";
+import {solved} from "vok/math";
+
+/** The rate of the speech the model reads. */
+export const RATE: i64 = 16000;
+/** The frames a second of the motion. */
+export const FPS: i64 = 60;
+/** A window's samples and its frames; the frames it makes start LEFT frames in, CENTER of them. */
+const WINDOW: i64 = 16000;
+const FRAMES: i64 = 60;
+const LEFT: i64 = 15;
+const CENTER: i64 = 30;
+/** The face's parts in a frame of the network: skin (24002 vertices, x y z), tongue, gum (the jaw) and eyes. */
+const PARTS: Vec<i64> = [72006, 16806, 15, 4];
+/** The export's constants of the diffusion schedule: the steps' times, and each step's log variance, share of its
+ * answer and share of the face it was given. */
+const SCHEDULE: Vec<string> = ["onnx::Gather_284", "onnx::Gather_2320", "onnx::Gather_2353", "onnx::Gather_2387"];
+/** The actors the network knows, in its identity input's order. */
+export const ACTORS: Vec<string> = ["Claire", "James", "Mark"];
+
+/** A linear of the network on the GPU: its weight [in, out] (as the export keeps it) and bias. */
+type Linear = { w: Tensor; b: Tensor; };
+function Linear.of(self: Linear, x: Tensor): Tensor { return lazyMatmulIn(x, false, self.w, false, F32).add(lazy(self.b)).eval(); }
+function Linear.relu(self: Linear, x: Tensor): Tensor { return lazyMatmulIn(x, false, self.w, false, F32).add(lazy(self.b)).relu().eval(); }
+
+/** The model of one actor where it runs, and its solve. */
+export type Model = {
+    gpu: Gpu; encoder: W2.Encoder; hubert: Linear;
+    /** The embedding of each part (its first layer), the gum's and eyes' second, and the joined embedding's two. */
+    embeds: Vec<Linear>; gum: Linear; eye: Linear; joined: Vec<Linear>;
+    /** Each step's two GRU layers, in the order they run: the actor's, the step's time and the emotion's embeddings
+     * folded into the first layer's input bias. */
+    layers: Vec<Vec<Gru>>;
+    /** Each step's share of its answer, of the face it was given and of new noise: the next step's face. */
+    mixes: Vec<Vec<f64>>;
+    /** Each part's head: its first layer and its second. */
+    heads: Vec<Vec<Linear>>;
+    /** The actor's mean face, each part ([1, part]), added to the heads' answer. */
+    means: Vec<Tensor>;
+    /** The first step's face and the noise mixed into its answer ([CENTER, part] each part), as the SDK's constant
+     * noise. */
+    noise: Vec<Vec<Tensor>>;
+    /** The skin head's hidden layer to the solve's right side: [512, 2 poses], the lower face's then the upper's. */
+    project: Tensor;
+    solve: Solve;
+};
+/** The bounded least squares of a frame's expression weights: `poses` (the MHR expressions it solves), the normal
+ * matrix `a` (poses x poses, with its terms), the right side's `constant` part, the temporal term's weight of the
+ * frame before, the smoothing of the lower and upper face (each frame's share), the eyes' strength, and the SDK's
+ * saccades (degrees, x then y a frame, times their strength) added to both eyes' turns. */
+export type Solve = { poses: Vec<string>; a: Vec<f64>; constant: Vec<f64>; temporal: f64; lower: f64; upper: f64; eyes: f64; saccades: Vec<f64>; };
+
+/** The model of `actor` (one of ACTORS) in `folder` (the files of huggingface.co/nvidia/Audio2Face-3D-v3.0) that moves
+ * MHR's face (its model file `mhr`, @vok/ai/models/mhr/files), on `gpu`; `seed` makes its noise. */
+export function load(folder: string, actor: string, mhr: string, gpu: Gpu, seed: u64 = 0u): Model throws string {
+    const id = ACTORS.indexOf(actor); if (id < 0) { throw `Audio2Face: no actor ${actor}: ${ACTORS.join(", ")}`; }
+    let t = Onnx.torchWeights(`${folder}/network.onnx`);
+    // The feature encoder's first GroupNorm: its affine weight and bias are the export's [512, 1] constants.
+    const norm = "model.audio_model.feature_extractor.conv_layers.0.layer_norm";
+    for (const [part, at] of [["weight", ""], ["bias", "1_"]]) {
+        let s = Safetensors.found(t.stored, `/${norm.replaceAll(".", "/").replace("conv_layers/0", "conv_layers.0")}/Unsqueeze_${at}output_0`);
+        s.name = `${norm}.${part}`; s.shape = [s.shape[0]]; t.stored.set(s.name, s);
+    }
+    const host = (name: string): Tensor throws string => Weights.storedHost(Safetensors.found(t.stored, name));
+    const on = (x: Tensor): Tensor => placedOn(x, gpu);
+    const linear = (name: string): Linear throws string => ({ w: on(host(`model.${name}.weight`)), b: on(host(`model.${name}.bias`)) });
+    // A 9-tap convolution along an embedding's values (one channel) is a banded matrix: folded into the layer before.
+    const banded = (name: string, conv: string): Linear throws string => {
+        const l = linear(name); const n = l.w.shape[1];
+        const taps = host(`model.${conv}.weight`).flat(); const bias = f64(host(`model.${conv}.bias`).flat()[0]);
+        let band: Vec<f32> = new Array(n * n).fill(0.0);
+        for (const o of range(0, n)) { for (const k of range(0, taps.length)) {
+            const i = o + k - taps.length / 2; if (i >= 0 && i < n) { band[i * n + o] = taps[k]; }
+        } }
+        const b = on(fromData([n, n], band));
+        return { w: l.w.matmul(b), b: l.b.reshape([1, n]).matmul(b).add(bias).reshape([n]) };
+    };
+    // The diffusion schedule as the export holds it: the steps' times, and each step's log variance and shares of its
+    // answer and of its face (the steps run from the last time to the first).
+    const times = host(SCHEDULE[0]).flat(); const variance = host(SCHEDULE[1]).flat();
+    const answer = host(SCHEDULE[2]).flat(); const given = host(SCHEDULE[3]).flat();
+    if (f64(times[0]) !== 0.0 || f64(answer[0]) !== 1.0 || f64(given[0]) !== 0.0) { throw "Audio2Face: the last step is not the clean one"; }
+    // The constant inputs of the first GRU layer after the speech's 256 and the face's 285: the actor, the step's time
+    // (its row of the time table, then a linear and Mish) and no emotion.
+    const actorRow = host("model.embed_id.weight").flat().slice(id * 32, id * 32 + 32);
+    const table = host("/model/Constant_2_output_0").flat();
+    const time = host("model.proj_time.0.weight").flat(); const timeBias = host("model.proj_time.0.bias").flat();
+    let grus: Vec<Vec<Tensor>> = [];
+    for (const names of [["", "1_", "2_"], ["3_", "4_", "5_"]]) {
+        let three: Vec<Tensor> = []; for (const n of names) { three.push(host(`/model/gru/Unsqueeze_${n}output_0`)); } grus.push(three);
+    }
+    let layers: Vec<Vec<Gru>> = []; let mixes: Vec<Vec<f64>> = [];
+    for (let k = times.length - 1; k >= 0; k -= 1) {
+        const row = i64(times[k]) * 1000; let constant: Vec<f64> = actorRow.map(v => f64(v));
+        for (const o of range(0, 256)) {
+            let v = f64(timeBias[o]); for (const i of range(0, 1000)) { v += f64(time[o * 1000 + i]) * f64(table[row + i]); }
+            constant.push(v * Math.tanh(Math.log(1.0 + Math.exp(v))));
+        }
+        let step: Vec<Gru> = [];
+        for (const l of range(0, 2)) {
+            const w = grus[l][0]; const r = grus[l][1]; const b = grus[l][2].flat();
+            const rows = w.shape[1]; const width = w.shape[2]; const own = l === 0 ? 541 : width;
+            const flat = w.flat(); let input: Vec<f32> = []; let bias: Vec<f32> = b.slice(0, rows);
+            for (const o of range(0, rows)) {
+                input = input.concat(flat.slice(o * width, o * width + own));
+                if (l === 0) {
+                    let v = f64(bias[o]); for (const c of range(0, constant.length)) { v += f64(flat[o * width + own + c]) * constant[c]; }
+                    bias[o] = v;
+                }
+            }
+            step.push({ input: on(fromData([rows, own], input)), recurrent: on(r.reshape([rows, r.shape[2]])), inputBias: on(fromData([rows], bias)),
+                recurrentBias: on(fromData([rows], b.slice(rows, 2 * rows))), hidden: r.shape[2] });
+        }
+        layers.push(step);
+        mixes.push([f64(answer[k]), f64(given[k]), k > 0 ? Math.exp(0.5 * f64(variance[k])) : 0.0]);
+    }
+    const mean = host("/Constant_2_output_0").flat().slice(id * 88831, (id + 1) * 88831);
+    let means: Vec<Tensor> = []; let noise: Vec<Vec<Tensor>> = [[], []]; let at: i64 = 0; const keys = Random.key(seed).split(2 * PARTS.length);
+    for (const p of range(0, PARTS.length)) {
+        means.push(on(fromData([1, PARTS[p]], mean.slice(at, at + PARTS[p])))); at += PARTS[p];
+        for (const n of range(0, 2)) { noise[n].push(on(Random.normal(keys[n * PARTS.length + p], [CENTER, PARTS[p]]))); }
+    }
+    let heads: Vec<Vec<Linear>> = [];
+    for (const h of ["final_layer", "final_layer_tongue", "final_layer_gum", "final_layer_eye"]) { heads.push([linear(`${h}.0`), linear(`${h}.2`)]); }
+    const scale = f64(host("/Constant_65_output_0").flat()[id]);
+    const solve = solveOf(folder, actor, mhr, scale, heads[0][1], gpu);
+    return {
+        gpu: gpu, encoder: W2.load(t.stored, "model.audio_model.", gpu, t.turned), hubert: linear("proj_hubert"),
+        embeds: [banded("geometry_embedding.face_embedding.0", "geometry_embedding.face_embedding.1"),
+            banded("geometry_embedding.tongue_embedding.0", "geometry_embedding.tongue_embedding.1"),
+            linear("geometry_embedding.gum_embedding.0"), linear("geometry_embedding.eye_embedding.0")],
+        gum: linear("geometry_embedding.gum_embedding.2"), eye: linear("geometry_embedding.eye_embedding.2"),
+        joined: [linear("geometry_embedding.final.0"), linear("geometry_embedding.final.2")],
+        layers: layers, mixes: mixes, heads: heads, means: means, noise: noise, project: solve.project, solve: solve.solve
+    };
+}
+/** The solve of `actor`'s skin blendshapes (bs_skin_ACTOR.npz, the solve's settings in bs_skin_config_ACTOR.json)
+ * with the SDK's skin settings (model_config_ACTOR.json, model_data_ACTOR.npz), and the skin head's projection to its
+ * right side: `scale` is the network's factor of the skin head, `skin` that head's last layer. */
+type Solved = { project: Tensor; solve: Solve; };
+function solveOf(folder: string, actor: string, mhr: string, scale: f64, skin: Linear, gpu: Gpu): Solved throws string {
+    const json = (name: string): Json.Json throws string =>
+        Json.parse(string(sys.readFile(`${folder}/${name}`))).mapErr(e => `${name}: ${e.message}`);
+    const settings = json(`model_config_${actor}.json`).field("config");
+    const solve = json(`bs_skin_config_${actor}.json`).field("blendshape_params");
+    const number = (j: Json.Json, key: string, otherwise: f64): f64 => j.field(key).numberOr(otherwise);
+    const bs = Safetensors.storedIn(`${folder}/bs_skin_${actor}.npz`); const data = Safetensors.storedIn(`${folder}/model_data_${actor}.npz`);
+    const values = (named: Vec<Stored>, name: string): Vec<f32> throws string => Weights.valuesAt(Safetensors.byName(named), name);
+    // The solve's coordinates: the frontal mask's vertices, x y z.
+    const mask = values(bs, "frontalMask"); let rows: Vec<i64> = [];
+    for (const v of mask) { for (const c of range(0, 3)) { rows.push(i64(v) * 3 + c); } }
+    const n = rows.length;
+    const moved = moves(folder, actor, mhr, rows);
+    const poses = moved.poses; const k = poses.length; const deltas = moved.deltas;
+    // The lower face's share of each vertex: a sigmoid of its height in the neutral face (0 at the top, 1 at the chin).
+    const face = values(data, "neutral_skin"); let low = 1.0e30; let high = -1.0e30;
+    for (const v of range(0, face.length / 3)) { low = Math.min(low, f64(face[3 * v + 1])); high = Math.max(high, f64(face[3 * v + 1])); }
+    const level = number(settings, "face_mask_level", 0.6); const softness = number(settings, "face_mask_softness", 0.0085);
+    const lowerStrength = number(settings, "lower_face_strength", 1.0); const upperStrength = number(settings, "upper_face_strength", 1.0);
+    const strength = number(settings, "skin_strength", 1.0);
+    // The skin a frame moves from the neutral face is skin_strength x the head's answer, the eyes opened by
+    // eyelid_open_offset and the lips by lip_open_offset: the solve's right side is A^T of that.
+    const eyes = values(data, "eye_close_pose_delta"); const lips = values(data, "lip_open_pose_delta");
+    const eyelid = number(settings, "eyelid_open_offset", 0.0); const lip = number(settings, "lip_open_offset", 0.0);
+    const bias = skin.b.flat();
+    let shares: Vec<f32> = new Array(n * 2 * k).fill(0.0); let constant: Vec<f64> = new Array(k).fill(0.0);
+    for (const r of range(0, n)) {
+        const v = rows[r] / 3;
+        const lower = 1.0 / (1.0 + Math.exp(-(level - (f64(face[3 * v + 1]) - low) / (high - low)) / softness));
+        const wl = lowerStrength * lower; const wu = upperStrength * (1.0 - lower);
+        const fixed = (wl + wu) * (strength * scale * f64(bias[rows[r]]) - eyelid * f64(eyes[rows[r]]) + lip * f64(lips[rows[r]]));
+        for (const j of range(0, k)) {
+            const a = deltas[r * k + j];
+            shares[r * 2 * k + j] = Math.roundF32(a * wl * strength * scale); shares[r * 2 * k + k + j] = Math.roundF32(a * wu * strength * scale);
+            constant[j] += a * fixed;
+        }
+    }
+    // The head's last weight at the solve's coordinates ([coordinates, 512]) times the shares: [512, 2 k].
+    const picked = skin.w.transpose().take(rows);
+    const project = lazyMatmulIn(picked, true, placedOn(fromData([n, 2 * k], shares), gpu), false, F32).eval();
+    // The normal matrix with the SDK's terms, scaled by the face's size against the template's.
+    let lo = [1.0e30, 1.0e30, 1.0e30]; let hi = [-1.0e30, -1.0e30, -1.0e30];
+    for (const i of range(0, face.length)) { lo[i % 3] = Math.min(lo[i % 3], f64(face[i])); hi[i % 3] = Math.max(hi[i % 3], f64(face[i])); }
+    const size = Math.sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2]));
+    const s = (size / number(solve, "templateBBSize", 54.7)) * (size / number(solve, "templateBBSize", 54.7));
+    const l1 = number(solve, "strengthL1regularization", 1.0); const l2 = number(solve, "strengthL2regularization", 3.5);
+    const temporal = number(solve, "strengthTemporalSmoothing", 0.0); const symmetry = number(solve, "strengthSymmetry", 100.0);
+    let a: Vec<f64> = new Array(k * k).fill(0.0);
+    for (const i of range(0, k)) { for (const j of range(0, k)) {
+        let v = l1 * l1 * 0.25 * s; for (const r of range(0, n)) { v += deltas[r * k + i] * deltas[r * k + j]; }
+        a[i * k + j] = v + (i === j ? l2 * 10.0 * s + temporal * 100.0 * s : 0.0);
+    } }
+    // An expression of the left side and its right one move alike.
+    let pairs: Vec<Vec<i64>> = [];
+    for (const i of range(0, k)) {
+        const name = poses[i]; const at = name.lastIndexOf("_L");
+        if (at < 0) { continue; }
+        const j = poses.indexOf(`${name.slice(0, at)}_R${name.slice(at + 2, name.length)}`); if (j >= 0) { pairs.push([i, j]); }
+    }
+    for (const p of pairs) {
+        const w = symmetry * 10.0 * s;
+        a[p[0] * k + p[0]] += w; a[p[1] * k + p[1]] += w; a[p[0] * k + p[1]] -= w; a[p[1] * k + p[0]] -= w;
+    }
+    const dt = 1.0 / f64(FPS);
+    // A smoothing is a half-life TAU: 1 - 0.5^(dt / tau), Math.eased with tau / ln 2.
+    const share = (tau: f64): f64 => tau > 0.0 ? Math.eased(dt, tau / Math.log(2.0)) : 1.0;
+    return { project: project, solve: {
+        poses: poses, a: a, constant: constant, temporal: temporal * s,
+        lower: share(number(settings, "lower_face_smoothing", 0.0)), upper: share(number(settings, "upper_face_smoothing", 0.0)),
+        eyes: number(settings, "eyeballs_strength", 1.0), saccades: values(data, "saccade_rot_matrix").map(v => f64(v) * number(settings, "saccade_strength", 1.0))
+    } };
+}
+
+/** The landmarks that place MHR's face on the actor's: each the vertex that a set of the actor's blendshapes
+ * (bs_skin) moves most, and the one that the MHR expressions of the same motion move most. */
+const LANDMARKS: Vec<Vec<Vec<string>>> = [
+    [["mouthSmileLeft"], ["lipCornerPuller_L"]], [["mouthSmileRight"], ["lipCornerPuller_R"]],
+    [["mouthUpperUpLeft", "mouthUpperUpRight"], ["upperLipRaiser_L", "upperLipRaiser_R"]],
+    [["mouthLowerDownLeft", "mouthLowerDownRight"], ["lowerLipDepressor_L", "lowerLipDepressor_R"]],
+    [["jawOpen"], ["jawDrop"]], [["eyeBlinkLeft"], ["eyesClosed_L"]], [["eyeBlinkRight"], ["eyesClosed_R"]],
+    [["browOuterUpLeft"], ["outerBrowRaiser_L"]], [["browOuterUpRight"], ["outerBrowRaiser_R"]],
+    [["noseSneerLeft", "noseSneerRight"], ["noseWrinkler_L", "noseWrinkler_R"]]
+];
+/** The MHR expressions that move the skin (the eyes' looks turn the eyes: no skin to solve) and how each moves the
+ * actor's face at coordinates `rows` (rows x poses). MHR's mean face goes onto the actor's by the similarity of their
+ * landmarks; an actor's vertex reads the motion of the closest point of MHR's face on its own side of the mouth (a
+ * vertex is below the mouth when the jaw moves it at least half as much as the chin), turned and scaled as the faces
+ * are. */
+type Moves = { poses: Vec<string>; deltas: Vec<f64>; };
+function moves(folder: string, actor: string, mhr: string, rows: Vec<i64>): Moves throws string {
+    const bs = Safetensors.byName(Safetensors.storedIn(`${folder}/bs_skin_${actor}.npz`));
+    const face = Weights.valuesAt(Safetensors.byName(Safetensors.storedIn(`${folder}/model_data_${actor}.npz`)), "neutral_skin");
+    const rig = Rig.load(mhr); const m = Rig.VERTICES * 3;
+    const own = (name: string): Vec<f32> => { const e = EXPRESSION_NAMES.indexOf(name); return rig.expression.slice(e * m, (e + 1) * m); };
+    const magnitudes = (d: Vec<f32>): Vec<f64> => {
+        let out: Vec<f64> = []; for (const v of range(0, d.length / 3)) { out.push(Math.sqrt(f64(d[3 * v]) * f64(d[3 * v]) + f64(d[3 * v + 1]) * f64(d[3 * v + 1]) + f64(d[3 * v + 2]) * f64(d[3 * v + 2]))); }
+        return out;
+    };
+    const strongest = (shapes: Vec<Vec<f32>>): i64 => {
+        const each = shapes.map(magnitudes); let best: i64 = 0; let most = -1.0;
+        for (const v of range(0, each[0].length)) {
+            let least = 1.0e30; for (const e of each) { least = Math.min(least, e[v]); }
+            if (least > most) { most = least; best = v; }
+        }
+        return best;
+    };
+    let pairs: Vec<f64> = []; let used: Vec<i64> = [];
+    for (const l of LANDMARKS) {
+        let shapes: Vec<Vec<f32>> = []; for (const name of l[0]) { shapes.push(Weights.valuesAt(bs, name)); }
+        const b = strongest(shapes); const a = strongest(l[1].map(own));
+        for (const c of range(0, 3)) { pairs.push(f64(rig.base[3 * a + c])); }
+        for (const c of range(0, 3)) { pairs.push(f64(face[3 * b + c])); }
+        used.push(used.length);
+    }
+    const fit = fitted(pairs, used); if (fit.length === 0) { throw "Audio2Face: MHR's face does not fit the actor's"; }
+    let placed: Vec<f64> = [];
+    for (const v of range(0, Rig.VERTICES)) { for (const x of placedBy(fit, [f64(rig.base[3 * v]), f64(rig.base[3 * v + 1]), f64(rig.base[3 * v + 2])])) { placed.push(x); } }
+    // Each side of the mouth by the jaw's motion: the actor's jawOpen, MHR's jawDrop.
+    const below = (d: Vec<f32>): Vec<bool> => { const g = magnitudes(d); let most = 0.0; for (const x of g) { most = Math.max(most, x); } return g.map(x => x >= 0.5 * most); };
+    const actorBelow = below(Weights.valuesAt(bs, "jawOpen")); const mhrBelow = below(own("jawDrop"));
+    let around: Vec<Vec<i64>> = []; for (const _ of range(0, Rig.VERTICES)) { around.push([]); }
+    for (const t of range(0, rig.triangles.length / 3)) { for (const c of range(0, 3)) { around[rig.triangles[3 * t + c]].push(t); } }
+    const g = grid(placed, 1.0);
+    let poses: Vec<string> = []; for (const name of EXPRESSION_NAMES) { if (!name.startsWith("eyesLook")) { poses.push(name); } }
+    const k = poses.length; const shapes = poses.map(own);
+    let deltas: Vec<f64> = new Array(rows.length * k).fill(0.0);
+    for (let r = 0; r < rows.length; r += 3) {
+        const v = rows[r] / 3; const x = f64(face[3 * v]); const y = f64(face[3 * v + 1]); const z = f64(face[3 * v + 2]);
+        let near = g.nearest(x, y, z, 4.0, (i: i64): bool => mhrBelow[i] === actorBelow[v]);
+        if (near < 0) { near = g.nearest(x, y, z, 8.0, (i: i64): bool => true); }
+        if (near < 0) { continue; }
+        // The closest point of the triangles about that vertex, and its weights.
+        let best: Vec<f64> = []; let corners: Vec<i64> = []; let gap = 1.0e30;
+        for (const t of around[near]) {
+            const a = rig.triangles[3 * t]; const b = rig.triangles[3 * t + 1]; const c = rig.triangles[3 * t + 2];
+            const q = closest(placed, a, b, c, x, y, z);
+            const d = (q[0] - x) * (q[0] - x) + (q[1] - y) * (q[1] - y) + (q[2] - z) * (q[2] - z);
+            if (d < gap) { gap = d; best = q; corners = [a, b, c]; }
+        }
+        for (const j of range(0, k)) {
+            let d = [0.0, 0.0, 0.0];
+            for (const c of range(0, 3)) { for (const e of range(0, 3)) { d[e] += best[3 + c] * f64(shapes[j][3 * corners[c] + e]); } }
+            for (const e of range(0, 3)) { deltas[(r + e) * k + j] = fit[3 * e] * d[0] + fit[3 * e + 1] * d[1] + fit[3 * e + 2] * d[2]; }
+        }
+    }
+    return { poses: poses, deltas: deltas };
+}
+/** The embedding ([CENTER, 285]) of a face given by its parts. */
+function Model.embedded(self: Model, parts: Vec<Tensor>): Tensor {
+    const gum = self.gum.relu(self.embeds[2].relu(parts[2]));
+    const eye = self.eye.relu(self.embeds[3].relu(parts[3]));
+    const joined = concat([self.embeds[0].relu(parts[0]), self.embeds[1].relu(parts[1]), gum, eye], 1);
+    return self.joined[1].of(self.joined[0].relu(joined));
+}
+/** The GRU's states of step `k` ([CENTER, 256]) from the speech's rows and a face, from `state` (one row a layer),
+ * which becomes the step's last. */
+function Model.pass(self: Model, k: i64, speech: Tensor, parts: Vec<Tensor>, state: mut Vec<Tensor>): Tensor {
+    let x = concat([speech, self.embedded(parts)], 1);
+    for (const l of range(0, self.layers[k].length)) {
+        x = self.layers[k][l].run(x, state[l]); state[l] = x.slice(0, CENTER - 1, CENTER);
+    }
+    return x;
+}
+
+/** A face made as its speech comes (Model.stream), the same face as the whole speech's at once: the speech no window
+ * has left behind yet (`speech`, from sample `from` of the whole), the windows done, the network's states after
+ * them, the frames given, and the solve's state: its filters, the weights of the frame before, and the right sides
+ * (`rows`, a frame each) of the frames not given yet. */
+export type Stream = {
+    model: Model; speech: Vec<f32>; from: i64; heard: i64; windows: i64; state: Vec<Vec<Tensor>>; frames: i64;
+    rows: Vec<f32>; filters: Vec<f64>; x: Vec<f64>;
+};
+/** How many windows a speech of `heard` samples so far has whole, and how many of its frames they settle; with
+ * `ended`, every window and frame of it. Window w is the second that ends 0.5 w s into the speech, and frame f of it
+ * is frame 30 w + f - 45 of the speech: a frame is settled once the 0.25 s after it are heard. */
+export function settled(heard: i64, ended: bool): Vec<i64> {
+    const frames = (heard * FPS + RATE - 1) / RATE;
+    if (ended) { return [(frames + LEFT + 2 * CENTER - 1) / CENTER, frames]; }
+    const windows = heard / (WINDOW / 2) + 1;
+    return [windows, Math.maxI64(0, Math.minI64(frames, windows * CENTER - LEFT - CENTER))];
+}
+/** A face that begins: Stream.weights gives its frames as the speech comes. */
+export function Model.stream(self: Model): Stream {
+    let state: Vec<Vec<Tensor>> = [];
+    for (const _ of range(0, self.layers.length)) { state.push([placedOn(zeros([1, 256]), self.gpu), placedOn(zeros([1, 256]), self.gpu)]); }
+    const k = self.solve.poses.length;
+    return { model: self, speech: [], from: 0, heard: 0, windows: 0, state, frames: 0, rows: [], filters: new Array(4 * k).fill(0.0), x: new Array(k).fill(0.0) };
+}
+/** The MHR expression weights (EXPRESSION_NAMES' order, 72 a frame, 60 frames a second) of the next frames, now that
+ * `samples` more of the speech (16 kHz mono) came: each frame the windows that end in the speech heard have (a frame
+ * needs the 0.25 s after it, so 0.25 to 0.75 s wait), and with `ended` every frame left, silence after the speech.
+ * Stream.frames is the first one's place in the speech before the call. */
+export function Stream.weights(self: mut Stream, samples: Vec<f32>, ended: bool): Vec<f64> {
+    self.speech = self.speech.concat(samples); self.heard += samples.length;
+    const settles = settled(self.heard, ended); const windows = settles[0]; const frames = (self.heard * FPS + RATE - 1) / RATE;
+    const had = self.windows;
+    for (let w: i64 = self.windows; w < windows; w += 1) {
+        const start = -WINDOW + w * WINDOW / 2 - self.from; let window: Vec<f32> = new Array(WINDOW).fill(0.0);
+        for (const i of range(Math.maxI64(0, -start), Math.minI64(WINDOW, self.speech.length - start))) { window[i] = self.speech[start + i]; }
+        self.rows = self.rows.concat(self.model.rows(window, self.state).flat());
+    }
+    if (windows > self.windows) {
+        self.windows = windows;
+        // The next window begins 0.5 s before this one's end: the speech before it is behind every window.
+        const keep = Math.maxI64(self.from, (windows - 2) * WINDOW / 2);
+        self.speech = self.speech.slice(Math.minI64(self.speech.length, keep - self.from), self.speech.length); self.from = keep;
+    }
+    // Frame f of window w is frame 30 w + f - 45 of the speech: the first one and a half windows are before it.
+    const row = 2 * self.model.solve.poses.length + 4; const before = LEFT + CENTER;
+    if (self.windows * CENTER < before) { return []; }
+    // The rows kept begin at the first frame not given: the rows before the speech go as the second window ends.
+    if (had * CENTER < before) { self.rows = self.rows.slice(before * row, self.rows.length); }
+    const ready = Math.maxI64(self.frames, settles[1]);
+    const sides = self.rows.slice(0, (ready - self.frames) * row);
+    self.rows = self.rows.slice((ready - self.frames) * row, self.rows.length);
+    const made = self.model.solve.weights(sides, self.frames, self.filters, self.x);
+    self.frames = ready;
+    return made;
+}
+/** The right sides of the solve and the eyes' turns ([CENTER, 2 poses + 4]: lower face, upper face, then the right
+ * eye's x and y and the left's, in degrees) of the middle half of `window` (a second of 16 kHz mono speech), a frame
+ * each 1/60 s, after the windows before it: `state` is each step's two GRU states, and becomes this window's. */
+function Model.rows(self: Model, window: Vec<f32>, state: mut Vec<Vec<Tensor>>): Tensor {
+    const lerp = placedOn(W2.lerpRows(49, FRAMES, LEFT, CENTER), self.gpu);
+    const steps = self.layers.length;
+    {
+        const states = self.encoder.states(self.encoder.features(fromData([WINDOW, 1], window)));
+        const speech = self.hubert.of(lerp.matmul(states[states.length - 1]));
+        // Each step but the last from the face before it (noise for the first): its answer (with the actor's mean),
+        // mixed with that face and new noise, is the next step's face.
+        let face = self.noise[0];
+        for (const k of range(0, steps - 1)) {
+            const rows = self.pass(k, speech, face, state[k]); const mix = self.mixes[k];
+            let next: Vec<Tensor> = [];
+            for (const p of range(0, PARTS.length)) {
+                const h = self.heads[p];
+                next.push(lazyMatmulIn(h[0].relu(rows), false, h[1].w, false, F32).add(lazy(h[1].b)).add(lazy(self.means[p])).mul(lazy(scalar(mix[0])))
+                    .add(lazy(face[p]).mul(lazy(scalar(mix[1])))).add(lazy(self.noise[1][p]).mul(lazy(scalar(mix[2])))).eval());
+            }
+            face = next;
+        }
+        const last = self.pass(steps - 1, speech, face, state[steps - 1]);
+        const eyes = self.heads[3][1].of(self.heads[3][0].relu(last)).add(self.means[3]);
+        return concat([lazyMatmulIn(self.heads[0][0].relu(last), false, self.project, false, F32).eval(), eyes], 1);
+    }
+}
+/** The MHR expression weights (EXPRESSION_NAMES' order, 72 a frame) of right sides `sides` (Model.rows, on the host),
+ * the frames from frame `from` of the speech on, as the SDK solves its blendshapes frame by frame: the lower and upper
+ * face smoothed (`filters`, which go on), then a bounded least squares from the frame before (`x`, which becomes the
+ * last frame's). */
+function Solve.weights(self: Solve, sides: Vec<f32>, from: i64, filters: mut Vec<f64>, x: mut Vec<f64>): Vec<f64> {
+    const k = self.poses.length; const row = 2 * k + 4; const frames = sides.length / row;
+    const look = (name: string): i64 => EXPRESSION_NAMES.indexOf(name);
+    let out: Vec<f64> = new Array(frames * EXPRESSIONS).fill(0.0);
+    const at = self.poses.map(p => EXPRESSION_NAMES.indexOf(p));
+    for (const g of range(0, frames)) {
+        const f = from + g;
+        let b: Vec<f64> = new Array(k).fill(0.0);
+        for (const j of range(0, k)) {
+            for (const half of range(0, 2)) {
+                const raw = f64(sides[g * row + half * k + j]); const share = half === 0 ? self.lower : self.upper;
+                const c = (half * k + j) * 2;
+                if (f === 0) { filters[c] = raw; filters[c + 1] = raw; }
+                filters[c] += (raw - filters[c]) * share; filters[c + 1] += (filters[c] - filters[c + 1]) * share;
+                b[j] += filters[c + 1];
+            }
+            b[j] += self.constant[j] + self.temporal * x[j];
+        }
+        const next = bounded(self.a, b, x); for (const j of range(0, k)) { x[j] = next[j]; }
+        for (const j of range(0, k)) { out[g * EXPRESSIONS + at[j]] = x[j]; }
+        // The eyes as the SDK turns them, the saccade the same for both: x turns the eye down, y to the face's left.
+        // The SDK's offsets of each eye's rest are its actor's; MHR's eyes rest straight ahead.
+        const n = self.saccades.length / 2;
+        for (const [eye, side] of [[0, "R"], [1, "L"]]) {
+            const down = f64(sides[g * row + 2 * k + 2 * eye]) * self.eyes + self.saccades[2 * (f % n)];
+            const left = f64(sides[g * row + 2 * k + 2 * eye + 1]) * self.eyes + self.saccades[2 * (f % n) + 1];
+            const share = (degrees: f64): f64 => Math.min(1.0, Math.max(0.0, degrees * Math.PI / 180.0 / Eyes.LOOK_TURN));
+            out[g * EXPRESSIONS + look(`eyesLookDown_${side}`)] = share(down); out[g * EXPRESSIONS + look(`eyesLookUp_${side}`)] = share(-down);
+            out[g * EXPRESSIONS + look(`eyesLookLeft_${side}`)] = share(left); out[g * EXPRESSIONS + look(`eyesLookRight_${side}`)] = share(-left);
+        }
+    }
+    return out;
+}
+/** The x in [0, 1] that minimizes x^T a x / 2 - b^T x (a symmetric and positive definite), the bounds that held
+ * at `start` taken first: an active set. The free values solve their part of a x = b (Cholesky); a free value past a
+ * bound is held at it, and a held value whose gradient points inside is freed, until neither happens. */
+function bounded(a: Vec<f64>, b: Vec<f64>, start: Vec<f64>): Vec<f64> {
+    const k = b.length;
+    // Each value's state: 0 free, 1 held at 0, 2 held at its upper bound.
+    let held: Vec<i64> = []; let x: Vec<f64> = [];
+    for (const i of range(0, k)) {
+        const v = Math.min(1.0, Math.max(0.0, start[i])); x.push(v); held.push(v <= 0.0 ? 1 : (v >= 1.0 ? 2 : 0));
+    }
+    for (const _ of range(0, 4 * k)) {
+        let free: Vec<i64> = []; for (const i of range(0, k)) { if (held[i] === 0) { free.push(i); } else { x[i] = held[i] === 1 ? 0.0 : 1.0; } }
+        const n = free.length; let part: Vec<f64> = new Array(n * n).fill(0.0); let side: Vec<f64> = new Array(n).fill(0.0);
+        for (const r of range(0, n)) {
+            side[r] = b[free[r]];
+            for (const j of range(0, k)) { if (held[j] !== 0) { side[r] -= a[free[r] * k + j] * x[j]; } }
+            for (const c of range(0, n)) { part[r * n + c] = a[free[r] * k + free[c]]; }
+        }
+        const v = solved(part, side, n); let moved = false;
+        for (const r of range(0, n)) {
+            const i = free[r]; x[i] = v[r];
+            if (v[r] < 0.0) { held[i] = 1; x[i] = 0.0; moved = true; } else if (v[r] > 1.0) { held[i] = 2; x[i] = 1.0; moved = true; }
+        }
+        if (moved) { continue; }
+        for (const i of range(0, k)) {
+            if (held[i] === 0) { continue; }
+            let g = -b[i]; for (const j of range(0, k)) { g += a[i * k + j] * x[j]; }
+            if ((held[i] === 1 && g < -1.0e-12) || (held[i] === 2 && g > 1.0e-12)) { held[i] = 0; moved = true; }
+        }
+        if (!moved) { break; }
+    }
+    return x;
+}
+/** The MHR expression weights (EXPRESSION_NAMES' order, 72 a frame, 60 frames a second) of `samples` (16 kHz mono
+ * speech). */
+export function Model.weights(self: Model, samples: Vec<f32>): Vec<f64> { let whole = self.stream(); return whole.weights(samples, true); }

@@ -1,0 +1,844 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Hash joins: the built side (Built), its partitioned key tables, and the probe
+// that gathers matching rows of a batch.
+import {Value, Type} from "@vok/model/value";
+import {Column, concat, emptyColumn, gatherPieces} from "@vok/model/core/column";
+import {DbError} from "@vok/model/error";
+import {sqlCompare} from "@vok/model/sql/types/types";
+import {X, Ctx, Reg, evalBatch, selected, gatherBatch, valuesColumn, keyOf, COL, LT, GT, GE} from "./vm.vok";
+import {Batch, cell} from "@vok/model/sql/batch";
+import {Rel, INNER, SEMI, ANTI, CROSS} from "./plan.vok";
+import {unsigned} from "vok/text";
+import {
+    Data, Keys, PART_SHIFT, PARTS, Pack, batchOf, joinKeys, nullColumn, storedTypes, typedValues
+} from "./execenv.vok";
+import * as Task from "vok/task";
+
+/** A built hash join: the build rows as one batch, partitioned key maps from key to a run of
+ * build rows (`runs`), and the join's description. */
+export type Built = {
+    rel: Rel;
+    data: Batch;
+    /** The text columns of the build rows that `data` holds empty: per column the batches' columns, laid end to end from
+     * the rows `pstarts` (Column.gatherPieces). A text column of a large dictionary is not merged with the others. */
+    pieces: Vec<Vec<Column>>;
+    pstarts: Vec<i64>;
+    ints: bool;
+    /** Per partition: integer keys in an open-addressing table (intFind), text keys in a map, each to its key number. */
+    itabs: Vec<Vec<i64>>;
+    smaps: Vec<Map<bytes, i64>>;
+    /** Per partition: the start of each key's rows in `rows`, and the rows. */
+    starts: Vec<Vec<i64>>;
+    rows: Vec<Vec<i64>>;
+    /** Several integer keys packed into one (packsOf), or empty. */
+    packs: Vec<Pack>;
+    /** One integer key (or the packed one): how many build rows have one (-1: not such a key), and their range. */
+    keyed: i64;
+    klo: i64;
+    khi: i64;
+    /** Whether the integer keys are found by rank (rankedRange): `bits` holds a bit for each value from klo to khi that is a
+     * key, `ranks` the keys before each of its words, the key number of a key being its rank. Its rows are `order[a..e)`,
+     * `firsts[rank]` and `firsts[rank + 1]` being a and e; with a row for each key `firsts` is empty and the rows are
+     * `order[rank]`. A build whose rows are in key order has no `order`: its rows are the numbers a..e (sortedRank). No tables are built, and the build's rows are indexed in key order, so a probe in key order (a table
+     * stored in key order) reads the bits, the ranks and the rows in order: a lookup was a hash and two or three cache
+     * misses (TPC-H SF10 Q5: 10.8 ns a row against 2.3 for the bits, in a 30M-row loop). */
+    ranked: bool;
+    bits: Vec<u64>;
+    ranks: Vec<i64>;
+    firsts: Vec<i64>;
+    order: Vec<i64>;
+    /** A Bloom filter of the integer keys of a build of more than BLOOM_KEYS that has tables (two bits in one word a key),
+     * tested before its table: a probe that misses a table larger than the caches then reads a word that stays in them. */
+    bloom: Vec<u64>;
+    /** The distinct integer keys in order of a build with tables of at most SORTED_KEYS keys, else empty: a stored scan
+     * reads no block whose zone holds none of them (scan.vok joinZones). */
+    sorted: Vec<i64>;
+    /** At most 4096 distinct single-column build keys, under a bounded byte credit, for a probe scan's IN predicate. */
+    scanKeys: Vec<Value>;
+};
+/** Integer keys past which a build with tables has a Bloom filter (Built.bloom). */
+export const BLOOM_KEYS: i64 = 262144;
+/** Integer keys up to which a build with tables keeps them in order (Built.sorted). */
+const SORTED_KEYS: i64 = 4096;
+/** The distinct integer keys of PIECES in order, or none past SORTED_KEYS (Built.sorted). */
+export function sortedKeys(pieces: Vec<Vec<Keyed>>): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const piece of pieces) {
+        for (const kp of piece) {
+            for (const x of kp.iv) { out.push(x); if (out.length > SORTED_KEYS) { return []; } }
+        }
+    }
+    out.sort((a, b) => { return a < b; });
+    let n: i64 = 0;
+    for (const i of range(0, out.length)) { if (n === 0 || out[i] !== out[n - 1]) { out[n] = out[i]; n += 1; } }
+    return out.slice(0, n);
+}
+/** Whether build `t` may hold a key from LO to HI (a block's zone; LO > HI: a block of NULLs): its range, then its keys
+ * in order (Built.sorted) when it keeps them. */
+export function Built.mayHoldBetween(self: Built, lo: i64, hi: i64): bool {
+    if (lo > hi || self.keyed <= 0 || hi < self.klo || lo > self.khi) { return false; }
+    const keys = self.sorted;
+    if (keys.length === 0) { return true; }
+    let a: i64 = 0; let b = keys.length;
+    while (a < b) { const mid = (a + b) / 2; if (keys[mid] < lo) { a = mid + 1; } else { b = mid; } }
+    return a < keys.length && keys[a] <= hi;
+}
+/** Whether integer key X is a key of the build: its bit, else its range, filter and table. */
+export function Built.holds(self: Built, x: i64): bool {
+    if (self.ranked) {
+        return x >= self.klo
+            && x <= self.khi
+            && ((self.bits[(x - self.klo) >> 6] >> unsigned((x - self.klo) & 63, 64)) & 1u) !== 0u;
+    }
+    if (self.keyed >= 0 && (x < self.klo || x > self.khi)) { return false; }
+    const h = x.hash(); return mayHold(self.bloom, h) && intFind(self.itabs[i64(h >> PART_SHIFT)], x, h) >= 0;
+}
+/** Whether a key of hash H may be in BLOOM (Built.bloom); true when there is no filter. */
+export function mayHold(bloom: Vec<u64>, h: u64): bool {
+    if (bloom.length === 0) { return true; }
+    const bits = (1u << (h & 63u)) | (1u << ((h >> 6u) & 63u));
+    return (bloom[i64((h >> 24u) & unsigned(bloom.length - 1, 64))] & bits) === bits;
+}
+/** The key number of integer key X of a ranked build (its rank), or -1. */
+export function Built.rank(self: Built, x: i64): i64 {
+    if (x < self.klo || x > self.khi) { return -1; }
+    const at = x - self.klo; const w = self.bits[at >> 6]; const b = unsigned(at & 63, 64);
+    if (((w >> b) & 1u) === 0u) { return -1; }
+    return self.ranks[at >> 6] + i64((w & ((1u << b) - 1u)).countOnes());
+}
+/** The most values from klo to khi a ranked build covers (2^28: its bits and ranks take 64 MB). */
+const RANK_RANGE: i64 = 268435456;
+/** Whether a build of KEYED integer keys from KLO to KHI is found by rank (Built.ranked): its range fits RANK_RANGE and is
+ * not much sparser than a key in a thousand values, which keeps a build of a few keys over a wide range on tables. */
+export function rankedRange(keyed: i64, klo: i64, khi: i64): bool {
+    return keyed > 0
+        && klo >= -1152921504606846976
+        && khi <= 1152921504606846976
+        && khi - klo < RANK_RANGE
+        && khi - klo < 1024 * keyed + 1048576;
+}
+/** The Bloom filter (Built.bloom) of the integer keys of PIECES: none up to BLOOM_KEYS, else 16 bits a key. */
+export function keyBloom(pieces: Vec<Vec<Keyed>>): Vec<u64> {
+    let n: i64 = 0; for (const piece of pieces) { for (const kp of piece) { n += kp.iv.length; } }
+    if (n <= BLOOM_KEYS) { return []; }
+    let words: i64 = 1; while (words * 4 < n) { words *= 2; }
+    let bloom: Vec<u64> = new Array(words).fill(0u); const mask = unsigned(words - 1, 64);
+    for (const piece of pieces) {
+        for (const kp of piece) {
+            for (const x of kp.iv) {
+                const h = x.hash();
+                const w = i64((h >> 24u) & mask);
+                bloom[w] = bloom[w] | (1u << (h & 63u)) | (1u << ((h >> 6u) & 63u));
+            }
+        }
+    }
+    return bloom;
+}
+/** The key number of integer key X, of hash H (i64.hash: its top bits are its partition), in table TAB of a
+ * partition, or -1. TAB holds a key and its key number + 1 a slot (0: empty), a power of two slots at most half
+ * full, probed from H's low bits: a probe reads one cache line for most keys, hit or miss. The SDK map it replaced
+ * read its slots and its entries, and a Bloom filter before them: Built.holds and the map were a third of TPC-H Q3,
+ * Q9 and Q21 at SF10. */
+export function intFind(tab: Vec<i64>, x: i64, h: u64): i64 {
+    const mask = tab.length / 2 - 1; let s = i64(h & unsigned(mask, 64));
+    while (true) {
+        const id = tab[2 * s + 1];
+        if (id === 0) { return -1; }
+        if (tab[2 * s] === x) { return id - 1; }
+        s = (s + 1) & mask;
+    }
+}
+/** An empty table (intFind) for N keys. */
+function intTable(n: i64): Vec<i64> {
+    let slots: i64 = 2;
+    while (slots < 2 * n) { slots *= 2; }
+    return new Array(2 * slots).fill(0);
+}
+/** X of hash H in TAB with key number NEXT unless it is there: its key number. */
+function intPut(tab: mut Vec<i64>, x: i64, h: u64, next: i64): i64 {
+    const mask = tab.length / 2 - 1; let s = i64(h & unsigned(mask, 64));
+    while (true) {
+        const id = tab[2 * s + 1];
+        if (id === 0) { tab[2 * s] = x; tab[2 * s + 1] = next + 1; return next; }
+        if (tab[2 * s] === x) { return id - 1; }
+        s = (s + 1) & mask;
+    }
+}
+/** Every row of `d` as one batch (`outs`: the column types when there is no batch). Batches that
+ * store a column alike are concatenated; otherwise (an int beside a NULL-only batch, decimals
+ * of two scales) its values are. A column nobody reads stays empty. */
+export function oneBatch(d: Data, outs: Vec<Type>): Batch {
+    if (d.batches.length === 1) { return d.batches[0]; }
+    let total: i64 = 0;
+    for (const b of d.batches) { total += b.n; }
+    if (d.batches.length === 0) {
+        let cols: Vec<Column> = [];
+        for (const t of outs) { cols.push(emptyColumn(t)); }
+        return batchOf(cols, outs, 0);
+    }
+    const first = d.batches[0]; const held = d.batches;
+    // Each column is joined on a core of its own.
+    const cols = Task.parallel(outs.length, (c: i64): Column => {
+        let ps: Vec<Column> = [];
+        let alike = true; let unread = false;
+        for (const b of held) {
+            ps.push(b.cols[c]);
+            if (!b.types[c].same(first.types[c])) { alike = false; }
+            if (b.n > 0 && b.cols[c].count() === 0) { unread = true; }
+        }
+        if (unread) { return emptyColumn(first.types[c]); }
+        if (alike) { return concat(ps, first.types[c]); }
+        let vs: Vec<Value> = [];
+        for (const b of held) { for (const i of range(0, b.n)) { vs.push(cell(b, c, i)); } }
+        return typedValues(vs, first.types[c]);
+    });
+    return batchOf(cols, storedTypes(cols, first.types), total);
+}
+export type Keyed = { iv: Vec<i64>; sv: Vec<bytes>; rows: Vec<i64>; nulls: i64; };
+/** The part of a ranked build (Built.ranked) that holds the words `w0` to `w1` of its bits: the keys of PIECES' partition `p`
+ * are those words' values, from LO. `keys` is how many of them are distinct; `firsts` is empty when each has one row. */
+export type RankPart = { bits: Vec<u64>; ranks: Vec<i64>; firsts: Vec<i64>; order: Vec<i64>; keys: i64; };
+export function rankPart(pieces: Vec<Vec<Keyed>>, p: i64, lo: i64, w0: i64, w1: i64, membership: bool): RankPart {
+    const base = lo + 64 * w0;
+    let bits: Vec<u64> = new Array(w1 - w0).fill(0u);
+    let rows: i64 = 0;
+    for (const piece of pieces) {
+        const iv = piece[p].iv; rows += iv.length;
+        for (const x of iv) { const at = x - base; bits[at >> 6] = bits[at >> 6] | (1u << unsigned(at & 63, 64)); }
+    }
+    let ranks: Vec<i64> = new Array(w1 - w0).fill(0); let keys: i64 = 0;
+    for (const w of range(0, w1 - w0)) { ranks[w] = keys; keys += i64(bits[w].countOnes()); }
+    if (membership) { return { bits: bits, ranks: ranks, firsts: [], order: [], keys: keys }; }
+    if (keys === rows) {
+        let order: Vec<i64> = new Array(rows).fill(0);
+        for (const piece of pieces) {
+            const kp = piece[p];
+            for (const j of range(0, kp.iv.length)) {
+                const at = kp.iv[j] - base;
+                order[
+                    ranks[at >> 6] + i64((bits[at >> 6] & ((1u << unsigned(at & 63, 64)) - 1u)).countOnes())
+                ] = kp.rows[
+                    j
+                ];
+            }
+        }
+        return { bits: bits, ranks: ranks, firsts: [], order: order, keys: keys };
+    }
+    // Several rows to a key: the rows of each key together, in build order (a key's rows are in one partition, chunk by chunk).
+    let firsts: Vec<i64> = new Array(keys + 1).fill(0);
+    for (const piece of pieces) {
+        const iv = piece[p].iv;
+        for (const x of iv) {
+            const at = x - base;
+            firsts[ranks[at >> 6] + i64((bits[at >> 6] & ((1u << unsigned(at & 63, 64)) - 1u)).countOnes()) + 1] += 1;
+        }
+    }
+    for (const k of range(0, keys)) { firsts[k + 1] += firsts[k]; }
+    let next: Vec<i64> = firsts.slice(0, keys); let order: Vec<i64> = new Array(rows).fill(0);
+    for (const piece of pieces) {
+        const kp = piece[p];
+        for (const j of range(0, kp.iv.length)) {
+            const at = kp.iv[j] - base;
+            const k = ranks[at >> 6] + i64((bits[at >> 6] & ((1u << unsigned(at & 63, 64)) - 1u)).countOnes());
+            order[next[k]] = kp.rows[j]; next[k] += 1;
+        }
+    }
+    return { bits: bits, ranks: ranks, firsts: firsts, order: order, keys: keys };
+}
+/** `b` ranked from the parts `parts` of its key range, in order (rankPart): their bits end to end, their ranks and rows
+ * shifted past the keys and rows of the parts before. */
+export function rankedOf(b: mut Built, parts: Vec<RankPart>, membership: bool): void {
+    let keys: i64 = 0; let rows: i64 = 0; let runs = false; let k0s: Vec<i64> = []; let r0s: Vec<i64> = [];
+    for (const part of parts) {
+        k0s.push(keys);
+        r0s.push(rows);
+        keys += part.keys;
+        rows += part.order.length;
+        if (part.firsts.length > 0) { runs = true; }
+    }
+    // Each part's ranks and firsts are shifted on a core of their own; the parts are then laid end to end (a memory copy each).
+    const ks = k0s; const rs = r0s; const withRuns = runs && !membership;
+    const shifted = Task.parallel(parts.length, (p: i64): Vec<Vec<i64>> => {
+        const part = parts[p];
+        let ranks: Vec<i64> = new Array(part.ranks.length).fill(0);
+        for (const x of range(0, part.ranks.length)) { ranks[x] = part.ranks[x] + ks[p]; }
+        let firsts: Vec<i64> = [];
+        if (withRuns) {
+            firsts = new Array(part.keys).fill(0);
+            if (part.firsts.length > 0) { for (const k of range(0, part.keys)) { firsts[k] = part.firsts[k] + rs[p]; } }
+            else { for (const k of range(0, part.keys)) { firsts[k] = k + rs[p]; } }
+        }
+        return [ranks, firsts];
+    });
+    let bits: Vec<u64> = []; let ranks: Vec<i64> = []; let order: Vec<i64> = []; let firsts: Vec<i64> = [];
+    for (const p of range(0, parts.length)) {
+        bits += parts[p].bits; ranks += shifted[p][0];
+        if (!membership) { order += parts[p].order; if (withRuns) { firsts += shifted[p][1]; } }
+    }
+    if (runs) { firsts.push(rows); }
+    b.ranked = true; b.bits = bits; b.ranks = ranks; b.order = order; b.firsts = firsts;
+}
+/** One chunk of a build's batches whose integer keys ascend: their keys, and the build row of the first. */
+export type SortedRun = { keys: Vec<Keys>; base: i64; };
+type RunBits = { w0: i64; bits: Vec<u64>; starts: Vec<i64>; first: i64; last: i64; };
+/** The bits of run `run` from key LO: the words it touches, and with DUPS the build row where each key's rows begin. */
+function runBits(run: SortedRun, lo: i64, dups: bool): RunBits {
+    let first: i64 = 0; let last: i64 = 0; let have = false;
+    for (const k of run.keys) { for (const x of k.iv) { if (!have) { first = x; have = true; } last = x; } }
+    const w0 = (first - lo) >> 6; const w1 = (last - lo) >> 6;
+    let bits: Vec<u64> = new Array(w1 - w0 + 1).fill(0u); let starts: Vec<i64> = []; let row = run.base; let prev = first - 1;
+    for (const k of run.keys) {
+        for (const x of k.iv) {
+            const at = x - lo - 64 * w0; bits[at >> 6] = bits[at >> 6] | (1u << unsigned(at & 63, 64));
+            if (dups && x !== prev) { starts.push(row); }
+            prev = x; row += 1;
+        }
+    }
+    return { w0: w0, bits: bits, starts: starts, first: first, last: last };
+}
+/** `b` ranked from RUNS, the chunks of its batches in order, whose keys ascend (not strictly with DUPS) from LO to HI over
+ * TOTAL rows and have no NULL: the build rows are already in key order, so a key's number is its rank and its rows are
+ * the rows from the start of its run (`firsts`) to the next, with no `order`, no redistribution and no copy of the rows.
+ * TPC-H's builds on a primary key (customer, orders, part, supplier) are such: 29 to 50 ms of a 200 ms Q5 went to
+ * redistributing and combining their rows. */
+export function sortedRank(b: mut Built, runs: Vec<SortedRun>, lo: i64, hi: i64, dups: bool, total: i64): void {
+    const words = (hi - lo) / 64 + 1;
+    const parts = Task.parallel(runs.length, (c: i64): RunBits => { return runBits(runs[c], lo, dups); });
+    let bits: Vec<u64> = new Array(words).fill(0u); let firsts: Vec<i64> = []; let prevLast = lo - 1;
+    for (const part of parts) {
+        for (const w of range(0, part.bits.length)) { bits[part.w0 + w] = bits[part.w0 + w] | part.bits[w]; }
+        if (dups) {
+            for (const j of range(0, part.starts.length)) {
+                if (j > 0 || part.first !== prevLast) { firsts.push(part.starts[j]); }
+            }
+        }
+        prevLast = part.last;
+    }
+    let ranks: Vec<i64> = new Array(words).fill(0); let keys: i64 = 0;
+    for (const w of range(0, words)) { ranks[w] = keys; keys += i64(bits[w].countOnes()); }
+    if (dups) { firsts.push(total); }
+    b.ranked = true; b.bits = bits; b.ranks = ranks; b.firsts = firsts; b.order = [];
+}
+/** The (key, row) pairs of the batches from FIRST (their keys KS, their first rows STARTS) by the key's hash partition (the
+ * rows only when ROWS); `nulls` of the first is the NULL rows. */
+export function splitKeys(
+    ks: Vec<Keys>, first: i64, starts: Vec<i64>, ns: Vec<i64>, ints: bool, rows: bool
+): Vec<Keyed> {
+    let out: Vec<Keyed> = [];
+    for (const p of range(0, PARTS)) { out.push({ iv: [], sv: [], rows: [], nulls: 0 }); }
+    for (const j of range(0, ks.length)) {
+        const keys = ks[j]; const n = ns[first + j]; const base = starts[first + j];
+        for (const row of range(0, n)) {
+            if (keys.isNull(row)) { out[0].nulls += 1; continue; }
+            const p = keys.part(row);
+            if (ints) { out[p].iv.push(keys.iv[row]); } else { out[p].sv.push(keys.sv[row]); }
+            if (rows) { out[p].rows.push(base + row); }
+        }
+    }
+    return out;
+}
+/** As splitKeys for a ranked build (Built.ranked): by the range of the key's word, WORDS words from KLO over PARTS ranges. */
+export function rangeKeys(
+    ks: Vec<Keys>, first: i64, starts: Vec<i64>, ns: Vec<i64>, klo: i64, words: i64, rows: bool
+): Vec<Keyed> {
+    let out: Vec<Keyed> = [];
+    for (const q of range(0, PARTS)) { out.push({ iv: [], sv: [], rows: [], nulls: 0 }); }
+    for (const j of range(0, ks.length)) {
+        const keys = ks[j]; const n = ns[first + j]; const base = starts[first + j];
+        for (const row of range(0, n)) {
+            if (keys.isNull(row)) { continue; }
+            const x = keys.iv[row]; const q = ((x - klo) >> 6) * PARTS / words;
+            out[q].iv.push(x); if (rows) { out[q].rows.push(base + row); }
+        }
+    }
+    return out;
+}
+/** The bits of the keys KS over WORDS words from KLO (a chunk of a semi or anti join's build). */
+export function bitmapOf(ks: Vec<Keys>, klo: i64, words: i64): Vec<u64> {
+    let bits: Vec<u64> = new Array(words).fill(0u);
+    for (const keys of ks) {
+        if (keys.nulls.length > 0) {
+            for (const i of range(0, keys.iv.length)) {
+                if (keys.nulls[i] !== 1u) {
+                    const at = keys.iv[i] - klo;
+                    bits[at >> 6] = bits[at >> 6] | (1u << unsigned(at & 63, 64));
+                }
+            }
+        }
+        else {
+            for (const x of keys.iv) {
+                const at = x - klo;
+                bits[at >> 6] = bits[at >> 6] | (1u << unsigned(at & 63, 64));
+            }
+        }
+    }
+    return bits;
+}
+/** `b` ranked, for membership only, from the bitmaps of its chunks (bitmapOf): their union and its ranks. */
+export function bitsOf(b: mut Built, maps: Vec<Vec<u64>>, words: i64): void {
+    let bits: Vec<u64> = new Array(words).fill(0u);
+    for (const m of maps) { for (const w of range(0, words)) { bits[w] = bits[w] | m[w]; } }
+    let ranks: Vec<i64> = new Array(words).fill(0); let keys: i64 = 0;
+    for (const w of range(0, words)) { ranks[w] = keys; keys += i64(bits[w].countOnes()); }
+    b.ranked = true; b.bits = bits; b.ranks = ranks; b.firsts = []; b.order = [];
+}
+export type HashPart = { itab: Vec<i64>; smap: Map<bytes, i64>; starts: Vec<i64>; rows: Vec<i64>; };
+/** Partition `p` of every piece as a map from key to its key number, and the rows of each key
+ * number contiguous (starts[k]..starts[k+1]) in build order. */
+export function hashPart(pieces: Vec<Vec<Keyed>>, p: i64, ints: bool, membership: bool): HashPart {
+    let itab: Vec<i64> = []; let smap = new Map<bytes, i64>();
+    if (ints) { let n: i64 = 0; for (const piece of pieces) { n += piece[p].iv.length; } itab = intTable(n); }
+    if (membership) {
+        for (const piece of pieces) {
+            const kp = piece[p]; let count = kp.sv.length; if (ints) { count = kp.iv.length; }
+            for (const j of range(0, count)) {
+                if (ints) { const x = kp.iv[j]; intPut(itab, x, x.hash(), 0); }
+                else { smap.merge(kp.sv[j], 0, (old) => { return old; }); }
+            }
+        }
+        return { itab: itab, smap: smap, starts: [], rows: [] };
+    }
+    let ids: Vec<i64> = [];
+    let counts: Vec<i64> = [];
+    for (const piece of pieces) {
+        const kp = piece[p];
+        for (const j of range(0, kp.rows.length)) {
+            const next = counts.length;
+            let id: i64 = 0;
+            if (ints) { const x = kp.iv[j]; id = intPut(itab, x, x.hash(), next); }
+            else { id = smap.merge(kp.sv[j], next, (old) => { return old; }); }
+            if (id === next) { counts.push(0); }
+            counts[id] += 1;
+            ids.push(id);
+        }
+    }
+    let starts: Vec<i64> = [];
+    let sum: i64 = 0;
+    for (const c of counts) { starts.push(sum); sum += c; }
+    starts.push(sum);
+    let fill: Vec<i64> = starts.slice(0, counts.length);
+    let rows: Vec<i64> = [];
+    for (const i of range(0, sum)) { rows.push(0); }
+    let at: i64 = 0;
+    for (const piece of pieces) {
+        const kp = piece[p];
+        for (const j of range(0, kp.rows.length)) {
+            const id = ids[at];
+            rows[fill[id]] = kp.rows[j];
+            fill[id] += 1;
+            at += 1;
+        }
+    }
+    return { itab: itab, smap: smap, starts: starts, rows: rows };
+}
+/** A probe batch joined with the build rows. */
+export function probe(t: Built, b: Batch, ctx: Ctx): Batch throws DbError {
+    const r = t.rel;
+    const kind = r.kind;
+    if ((kind === SEMI || kind === ANTI) && r.pred.length === 0 && r.lkeys.length > 0) {
+        const keys = joinKeys(r.lkeys, b, ctx, t.ints, t.packs);
+        let keep: Vec<u32> = [];
+        // An integer key equal to the row before's has its answer (keys stored in order repeat).
+        let last: i64 = 0; let lastHit = false; let lastSet = false;
+        for (const i of range(0, b.n)) {
+            let hit = false;
+            if (!keys.isNull(i)) {
+                if (t.ranked) { hit = t.holds(keys.iv[i]); }
+                else if (t.ints) {
+                    const x = keys.iv[i];
+                    if (lastSet && x === last) { hit = lastHit; }
+                    else { hit = t.holds(x); last = x; lastHit = hit; lastSet = true; }
+                } else { hit = t.smaps[keys.part(i)].has(keys.sv[i]); }
+            }
+            if (kind === SEMI) { if (hit) { keep.push(u64(i)); } }
+            else if (!hit) { keep.push(u64(i)); }
+        }
+        if (keep.length === b.n) { return b; }
+        return gatherBatch(b, keep);
+    }
+    // A semi or anti join with a residual condition needs one passing pair a probe row (semiRounds).
+    if ((kind === SEMI || kind === ANTI) && r.pred.length > 0 && r.lkeys.length > 0) { return semiRounds(t, b, ctx); }
+    // Candidate pairs pass the residual condition PAIRS at a time, so a nested loop or a key
+    // shared by many rows holds a chunk of pairs, not every pair (a 20000-row cross join's
+    // 400M pairs ran out of memory before the condition dropped them).
+    let left: Vec<u32> = []; let right: Vec<u32> = [];
+    let cand: Pairs = { left: [], right: [] };
+    if (r.lkeys.length === 0) {
+        // No equality: every pair (a nested loop over the built rows).
+        for (const i of range(0, b.n)) {
+            for (const j of range(0, t.data.n)) { cand.left.push(u64(i)); cand.right.push(u64(j)); }
+            if (cand.left.length >= PAIRS) {
+                passed(r, b, t, cand, left, right, ctx);
+                cand = { left: [], right: [] };
+            }
+        }
+    } else {
+        const keys = joinKeys(r.lkeys, b, ctx, t.ints, t.packs);
+        if (t.ranked) {
+            // The rows of a key are order[a..e): one row (a key of one row has none in firsts), else firsts[rank..rank + 1].
+            const single = t.firsts.length === 0; const ident = t.order.length === 0;
+            // A key of one row gives at most a pair a probe row: room for them all at once, no growth on the way.
+            if (single && r.pred.length === 0) {
+                cand = { left: Vec.withCapacity<u64>(b.n), right: Vec.withCapacity<u64>(b.n) };
+            }
+            // Every value from klo to khi a key of one row, in key order (a dimension's dense ids): a key's row is its offset.
+            const dense = single
+                && ident
+                && t.keyed === t.khi - t.klo + 1
+                && t.keyed === t.data.n
+                && r.pred.length === 0;
+            const lo = t.klo; const span = t.khi - t.klo; const hasNulls = keys.nulls.length > 0;
+            if (dense && kind === INNER && !hasNulls) {
+                // Every row's key in range (a fact table's join to its dimension): the batch keeps its columns and the
+                // build's columns are read at the keys' offsets, with no pairs made or checked (OLAP Q4).
+                let at: Vec<u32> = new Array(b.n).fill(0u); let inside = true;
+                for (const i of range(0, b.n)) {
+                    const k = keys.iv[i] - lo;
+                    if (k < 0 || k > span) { inside = false; break; }
+                    at[i] = u64(k);
+                }
+                if (inside) {
+                    let cols: Vec<Column> = []; let ts: Vec<Type> = [];
+                    for (const c of range(0, b.cols.length)) { cols.push(b.cols[c]); ts.push(b.types[c]); }
+                    addBuilt(cols, ts, t, at);
+                    return batchOf(cols, ts, b.n);
+                }
+            }
+            if (dense) {
+                for (const i of range(0, b.n)) {
+                    const at = keys.iv[i] - lo;
+                    if (at < 0 || at > span || (hasNulls && keys.nulls[i] === 1u)) { continue; }
+                    cand.left.push(u64(i)); cand.right.push(u64(at));
+                }
+            }
+            else { for (const i of range(0, b.n)) {
+                if (keys.isNull(i)) { continue; }
+                const id = t.rank(keys.iv[i]);
+                if (id < 0) { continue; }
+                if (single) {
+                    cand.left.push(u64(i));
+                    if (ident) { cand.right.push(u64(id)); } else { cand.right.push(u64(t.order[id])); }
+                }
+                else {
+                    for (const j of range(t.firsts[id], t.firsts[id + 1])) {
+                        cand.left.push(u64(i));
+                        if (ident) { cand.right.push(u64(j)); } else { cand.right.push(u64(t.order[j])); }
+                    }
+                }
+                if (cand.left.length >= PAIRS && r.pred.length > 0) {
+                    passed(r, b, t, cand, left, right, ctx);
+                    cand = { left: [], right: [] };
+                }
+            }}
+        } else {
+            // An integer key equal to the row before's has its partition and key number (keys stored in order repeat).
+            let last: i64 = 0; let lastP: i64 = 0; let lastId: i64 = -1; let lastSet = false;
+            for (const i of range(0, b.n)) {
+                if (keys.isNull(i)) { continue; }
+                let p: i64 = 0; let id: i64 = -1;
+                if (t.ints) {
+                    const x = keys.iv[i];
+                    if (lastSet && x === last) { p = lastP; id = lastId; }
+                    else {
+                        const h = x.hash();
+                        p = i64(h >> PART_SHIFT);
+                        if (mayHold(t.bloom, h)) { id = intFind(t.itabs[p], x, h); }
+                        last = x;
+                        lastP = p;
+                        lastId = id;
+                        lastSet = true;
+                    }
+                }
+                else {
+                    p = keys.part(i);
+                    id = t.smaps[p].get(keys.sv[i]) ?? id;
+                }
+                if (id < 0) { continue; }
+                for (const j of range(t.starts[p][id], t.starts[p][id + 1])) {
+                    cand.left.push(u64(i));
+                    cand.right.push(u64(t.rows[p][j]));
+                }
+                if (cand.left.length >= PAIRS && r.pred.length > 0) {
+                    passed(r, b, t, cand, left, right, ctx);
+                    cand = { left: [], right: [] };
+                }
+            }
+        }
+    }
+    // With no residual condition the pairs are the answer: chunks only bound the memory a condition needs.
+    if (r.pred.length === 0 && left.length === 0) {
+        left = cand.left;
+        right = cand.right;
+    } else {
+        passed(r, b, t, cand, left, right, ctx);
+    }
+    if (kind === INNER || kind === CROSS) { return joinedBuilt(b, left, t, right); }
+    let matched = b"";
+    for (const i of range(0, b.n)) { matched.push(0u); }
+    for (const l of left) { matched[i64(l)] = 1u; }
+    if (kind === SEMI || kind === ANTI) {
+        let keep: Vec<u32> = [];
+        for (const i of range(0, b.n)) {
+            let hit = matched[i] === 1u;
+            if (kind === SEMI) { if (hit) { keep.push(u64(i)); } continue; }
+            if (!hit) { keep.push(u64(i)); }
+        }
+        if (keep.length === b.n) { return b; }
+        return gatherBatch(b, keep);
+    }
+    // LEFT: unmatched probe rows with NULLs for the build columns.
+    const pairs = joinedBuilt(b, left, t, right);
+    let miss: Vec<u32> = [];
+    for (const i of range(0, b.n)) { if (matched[i] === 0u) { miss.push(u64(i)); } }
+    if (miss.length === 0) { return pairs; }
+    let cols: Vec<Column> = [];
+    let ts: Vec<Type> = [];
+    for (const c of range(0, b.cols.length)) { cols.push(gatherRead(b.cols[c], b.n, miss)); ts.push(b.types[c]); }
+    // A build column nobody reads is empty (gatherRead): its NULLs stay empty too.
+    for (const c of range(0, t.data.cols.length)) {
+        if (t.data.n > 0 && t.data.cols[c].count() === 0 && !(c < t.pieces.length && t.pieces[c].length > 0)) {
+            cols.push(emptyColumn(t.data.types[c]));
+        } else {
+            cols.push(nullColumn(t.data.types[c], miss.length));
+        }
+        ts.push(t.data.types[c]);
+    }
+    const extra: Batch = batchOf(cols, ts, miss.length);
+    if (pairs.n === 0) { return extra; }
+    return appendBatch(pairs, extra);
+}
+/** Semi or anti join T of probe batch B under its residual condition: each probe row's candidates are tested in rounds,
+ * one, then two, then four of them and so on, and a row leaves at its first passing pair. Testing every pair took 6 s for
+ * EXISTS (... f2.id = fj.id AND f2.x <> fj.x) over 305,000 rows, whose keys of 5,000 rows made 25M pairs where the first
+ * pair answered. */
+function semiRounds(t: Built, b: Batch, ctx: Ctx): Batch throws DbError {
+    const r = t.rel;
+    const keys = joinKeys(r.lkeys, b, ctx, t.ints, t.packs);
+    // A probe row's candidates are the positions [at, end) of partition `part` (builtRow).
+    let part: Vec<i64> = new Array(b.n).fill(0); let at: Vec<i64> = new Array(b.n).fill(0);
+    let end: Vec<i64> = new Array(b.n).fill(0); let live: Vec<i64> = [];
+    for (const i of range(0, b.n)) {
+        if (keys.isNull(i)) { continue; }
+        if (t.ranked) {
+            const id = t.rank(keys.iv[i]);
+            if (id < 0) { continue; }
+            if (t.firsts.length === 0) { at[i] = id; end[i] = id + 1; } else { at[i] = t.firsts[id]; end[i] = t.firsts[id + 1]; }
+        } else {
+            let p: i64 = 0; let id: i64 = -1;
+            if (t.ints) {
+                const x = keys.iv[i]; const h = x.hash(); p = i64(h >> PART_SHIFT);
+                if (mayHold(t.bloom, h)) { id = intFind(t.itabs[p], x, h); }
+            } else { p = keys.part(i); id = t.smaps[p].get(keys.sv[i]) ?? -1; }
+            if (id < 0) { continue; }
+            part[i] = p; at[i] = t.starts[p][id]; end[i] = t.starts[p][id + 1];
+        }
+        live.push(i);
+    }
+    let matched: bytes = new Array(b.n).fill(0u); let width: i64 = 1;
+    while (live.length > 0) {
+        let cand: Pairs = { left: [], right: [] }; let left: Vec<u32> = []; let right: Vec<u32> = [];
+        for (const i of live) {
+            let stop = at[i] + width; if (stop > end[i]) { stop = end[i]; }
+            for (const j of range(at[i], stop)) { cand.left.push(u64(i)); cand.right.push(u64(builtRow(t, part[i], j))); }
+            at[i] = stop;
+            if (cand.left.length >= PAIRS) { passed(r, b, t, cand, left, right, ctx); cand = { left: [], right: [] }; }
+        }
+        passed(r, b, t, cand, left, right, ctx);
+        for (const l of left) { matched[i64(l)] = 1u; }
+        let next: Vec<i64> = [];
+        for (const i of live) { if (matched[i] === 0u && at[i] < end[i]) { next.push(i); } }
+        live = next; width *= 2;
+    }
+    let keep: Vec<u32> = [];
+    for (const i of range(0, b.n)) { if ((matched[i] === 1u) === (r.kind === SEMI)) { keep.push(u64(i)); } }
+    if (keep.length === b.n) { return b; }
+    return gatherBatch(b, keep);
+}
+/** The build row at position J of partition P: the rows of a ranked build are `order` (none: the positions themselves). */
+function builtRow(t: Built, p: i64, j: i64): i64 {
+    if (t.ranked) { return t.order.length === 0 ? j : t.order[j]; }
+    return t.rows[p][j];
+}
+/** Candidate pairs (probe row, build row) one chunk of a probe. */
+type Pairs = { left: Vec<u32>; right: Vec<u32>; };
+const PAIRS: i64 = 65536;
+/** Appends the pairs of `cand` that pass the join's residual condition to `left` and `right`. */
+function passed(
+    r: Rel, b: Batch, t: Built, cand: Pairs, left: mut Vec<u32>, right: mut Vec<u32>, ctx: Ctx
+): bool throws DbError {
+    let l = cand.left; let rt = cand.right;
+    if (r.pred.length > 0 && l.length > 0) {
+        let pairs = joinedBuilt(b, l, t, rt);
+        for (const x of r.pred) {
+            if (pairs.n === 0) { break; }
+            const keep = selected(evalBatch(x, pairs, ctx), pairs.n);
+            if (keep.length < pairs.n) {
+                pairs = gatherBatch(pairs, keep);
+                let l2: Vec<u32> = []; let r2: Vec<u32> = [];
+                for (const k of keep) { l2.push(l[i64(k)]); r2.push(rt[i64(k)]); }
+                l = l2; rt = r2;
+            }
+        }
+    }
+    for (const x of l) { left.push(x); }
+    for (const x of rt) { right.push(x); }
+    return true;
+}
+/** Rows `left` of `a` beside rows `right` of the build rows of `t`. */
+function joinedBuilt(a: Batch, left: Vec<u32>, t: Built, right: Vec<u32>): Batch {
+    let cols: Vec<Column> = []; let ts: Vec<Type> = [];
+    // Every probe row once, in order (a key of one build row each, as a fact table's join to its dimension): the probe
+    // columns are the batch's own, not a gather of each.
+    if (inOrder(left, a.n)) { for (const c of range(0, a.cols.length)) { cols.push(a.cols[c]); ts.push(a.types[c]); } }
+    else {
+        for (const c of range(0, a.cols.length)) { cols.push(gatherRead(a.cols[c], a.n, left)); ts.push(a.types[c]); }
+    }
+    addBuilt(cols, ts, t, right);
+    return batchOf(cols, ts, left.length);
+}
+/** The columns of rows `right` of the build rows of `t` after `cols`, their types after `ts`: its text columns kept in
+ * pieces are gathered from them. */
+export function addBuilt(cols: mut Vec<Column>, ts: mut Vec<Type>, t: Built, right: Vec<u32>): void {
+    for (const c of range(0, t.data.cols.length)) {
+        if (c < t.pieces.length && t.pieces[c].length > 0) {
+            cols.push(gatherPieces(t.pieces[c], t.pstarts, right));
+        } else {
+            cols.push(gatherRead(t.data.cols[c], t.data.n, right));
+        }
+        ts.push(t.data.types[c]);
+    }
+}
+/** Rows `left` of `a` beside rows `right` of `b`. */
+export function joined(a: Batch, left: Vec<u32>, b: Batch, right: Vec<u32>): Batch {
+    let cols: Vec<Column> = []; let ts: Vec<Type> = [];
+    for (const c of range(0, a.cols.length)) { cols.push(gatherRead(a.cols[c], a.n, left)); ts.push(a.types[c]); }
+    for (const c of range(0, b.cols.length)) { cols.push(gatherRead(b.cols[c], b.n, right)); ts.push(b.types[c]); }
+    return batchOf(cols, ts, left.length);
+}
+/** Rows `rows` of a column of a batch of `n` rows; a column nobody reads (empty) stays empty. */
+function gatherRead(c: Column, n: i64, rows: Vec<u32>): Column {
+    if (c.count() === 0 && n > 0) { return c; }
+    return c.gather(rows);
+}
+/** Two batches of the same columns, one after the other. */
+function appendBatch(a: Batch, b: Batch): Batch {
+    let cols: Vec<Column> = [];
+    let ts: Vec<Type> = [];
+    for (const c of range(0, a.cols.length)) {
+        const t = a.types[c];
+        if (t === b.types[c]) { cols.push(concat([a.cols[c], b.cols[c]], t)); }
+        else {
+            // INT buffers can also mean BOOL or temporal units: decode each source with its own type.
+            let vs: Vec<Value> = [];
+            for (const i of range(0, a.n)) { vs.push(cell(a, c, i)); }
+            for (const i of range(0, b.n)) { vs.push(cell(b, c, i)); }
+            cols.push(valuesColumn(vs));
+        }
+        ts.push(t);
+    }
+    return batchOf(cols, storedTypes(cols, ts), a.n + b.n);
+}
+export function asofKey(kv: Vec<Value>): bytes { let s = b""; for (const v of kv) { s += keyOf(v); } return s; }
+/** Matching clock representations compare raw i64; mixed clocks retain the existing SQL owner. */
+export function asofTimeOrder(a: Value, b: Value): i64 {
+    if (a.isNull()) { if (b.isNull()) { return 0; } return -1; } if (b.isNull()) { return 1; }
+    if (a.kind === "int") {
+        const x = a.v;
+        if (b.kind === "int") { const y = b.v; if (x < y) { return -1; } if (x > y) { return 1; } return 0; }
+    } else if (a.kind === "temporal") {
+        const x = a.v; const u = a.unit;
+        if (b.kind === "temporal") {
+            const y = b.v; const v = b.unit;
+            if (u === v) { if (x < y) { return -1; } if (x > y) { return 1; } return 0; }
+        }
+    }
+    return sqlCompare(a, b);
+}
+/** Only matching integer clocks or temporal units share raw i64 order. */
+export function asofIntTime(r: Reg, against: Type): Option<Vec<i64>> {
+    switch (r.kind) {
+        case "col": { const c = r.c; const ty = r.ty;
+            if (ty !== against || (ty.kind !== "int" && ty.kind !== "temporal")) { return undefined; }
+            if (c.kind === "int") { return c.values; } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    return undefined;
+}
+/** The row of `rows` (ordered by `ts`) nearest `t` by `op`: GE the last at or before it, GT the last
+ * before it, LE the first at or after it, LT the first after it; -1 when none. */
+export function nearest<T, F>(rows: Vec<i64>, ts: Vec<T>, t: T, op: i64, compare: F): i64 effects { compare, fail } {
+    // The first row whose time is past `t` (or at it, for GT and LE).
+    const strict = op === GE || op === LT;
+    let lo = 0; let hi = rows.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        const c = compare(ts[rows[mid]], t);
+        if (c < 0 || (strict && c === 0)) { lo = mid + 1; } else { hi = mid; }
+    }
+    if (op === GE || op === GT) { if (lo === 0) { return -1; } return rows[lo - 1]; }
+    if (lo === rows.length) { return -1; }
+    return rows[lo];
+}
+/** Column positions of a row [a (na), b (nb)] in the row [b, a]. */
+export function swapCols(x: X, na: i64, nb: i64): X {
+    let o = x;
+    if (x.op === COL) { if (x.a < na) { o.a = x.a + nb; } else { o.a = x.a - na; } return o; }
+    let kids: Vec<X> = [];
+    for (const k of x.kids) { kids.push(swapCols(k, na, nb)); }
+    o.kids = kids;
+    return o;
+}
+
+/** Strings (in all the dictionaries of a column's batches) from which a build keeps a text column in pieces. */
+const LAZY_STRINGS: i64 = 65536;
+/** The columns of the batches of build `d` that stay in pieces (Built.pieces): text columns every batch reads whose
+ * dictionaries hold more than LAZY_STRINGS strings in all. Empty when no column does. */
+export function lazyText(d: Data): Vec<bool> {
+    if (d.batches.length < 2) { return []; }
+    const width = d.batches[0].cols.length; let out: Vec<bool> = new Array(width).fill(false); let any = false;
+    for (const c of range(0, width)) {
+        let strings: i64 = 0; let ok = true;
+        for (const b of d.batches) {
+            if (b.n === 0) { continue; }
+            const matched = b.cols[c];
+            switch (matched.kind) {
+                case "text": { const codes = matched.codes; const dict = matched.dict;
+                    if (codes.length === 0) { ok = false; }
+                    strings += dict.size(); break;
+                }
+                case "int": { ok = false; break; }
+                case "float": { ok = false; break; }
+                case "vector": { ok = false; break; }
+                case "decimal": { ok = false; break; }
+                case "blob": { ok = false; break; }
+                case "mixed": { ok = false; break; }
+            }
+        }
+        if (ok && strings > LAZY_STRINGS) { out[c] = true; any = true; }
+    }
+    if (!any) { return []; }
+    return out;
+}
+/** The batches' columns of each column LAZY marks (a batch of no rows gives an empty column), the others empty. */
+export function piecesOf(d: Data, lazy: Vec<bool>): Vec<Vec<Column>> {
+    let out: Vec<Vec<Column>> = [];
+    for (const c of range(0, lazy.length)) {
+        let ps: Vec<Column> = [];
+        if (lazy[c]) {
+            for (const b of d.batches) {
+                if (b.n === 0) { ps.push(emptyColumn(d.batches[0].types[c])); } else { ps.push(b.cols[c]); }
+            }
+        }
+        out.push(ps);
+    }
+    return out;
+}
+/** Whether pairs' probe rows LEFT are each of N rows once, in order: its probe columns are the batch's own. */
+export function inOrder(left: Vec<u32>, n: i64): bool {
+    if (left.length !== n) { return false; }
+    for (const k of range(0, n)) { if (i64(left[k]) !== k) { return false; } }
+    return true;
+}

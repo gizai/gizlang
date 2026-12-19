@@ -1,0 +1,1054 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The session: a statement on the stored executor, its backing and its close.
+import {MEMORY_REFUSALS, ROLLBACKS} from "../core/metrics.vok";
+import * as Memory from "vok/memory";
+import {Value} from "@vok/model/value";
+import {Engine, StorageContext, ShippedWrites, emptyTx, PREPARED} from "../core/engine.vok";
+import {DbError, dbError, withCleanup, semanticKind, ioError} from "@vok/model/error";
+import {Select, Statement, Expr} from "@vok/model/sql/ast";
+import {scalar} from "./functions/func.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {
+    Rel,
+    SCAN,
+    PROJECT,
+    VALUES,
+    AGG,
+    JOIN,
+    INNER,
+    LOOKUP,
+    RANGE,
+    SERIES,
+    CHANGES,
+    RECURSE,
+    WORK,
+    APPLY
+} from "./exec/plan.vok";
+import {ABORTED_XIDS} from "./bind.vok";
+import {ExecutionBudget} from "./exec/execenv.vok";
+import {
+    StatementBacking,
+    StoredConstruction,
+    StoredRead,
+    StoredStatement,
+    beginStoredPreparation,
+    failedConstruction,
+    removeStoredConstruction,
+    storedRowWork
+} from "./exec/stored.vok";
+import {Conn, DOOMED, isolationOf, noRows} from "./conn.vok";
+import {substStatement} from "./catalog/proc.vok";
+import {foreignKeys} from "./catalog/keys.vok";
+import {join, now} from "vok/task";
+import {ResourcePolicy, ResourceContext} from "@vok/storage/disk";
+import {} from "./foreign.vok";
+import {REMOTE_WAIT} from "./catalog/foreigndata.vok";
+import {} from "./plcheck.vok";
+import {psqlVariable, routineInFrom} from "./select.vok";
+import {tableOf} from "./trigger.vok";
+import {} from "./liveview.vok";
+import {finishBacking} from "./plexec.vok";
+import {} from "./foreignkey.vok";
+import {DREW_KEY} from "./write.vok";
+import {Table} from "../core/table.vok";
+import {} from "./catalog/objtype.vok";
+import {} from "./catalog/opfamily.vok";
+import {isDdl, rowsWorkBytes, abortedError, usesTemp} from "./session.vok";
+import {} from "./sessionrole.vok";
+import {} from "./sessiondispatch.vok";
+import {} from "./sessionsettings.vok";
+
+/** The same statement/transaction owner, with an externally owned physical acquisition
+ * capability. The caller must close the result after serializing or otherwise consuming it. */
+export function Conn.statementStored(
+    self: mut Conn,
+    e: mut Engine,
+    s: Statement,
+    params: Vec<Value>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget
+): StoredStatement throws DbError {
+    return self.statementCounted(e, s, params, storage, policy, budget, false);
+}
+/** The rows of read Q when its cached plan (Conn.cacheKey) reads one row by its whole primary key (Conn.pointRead), on the
+ * connection's standing owner as a short statement is, with no stored query and no cursor. None for any other read: the
+ * caller reads it on the stored path. A lane's read of one record by its key built a stored query, a page cache and a
+ * cursor (2026-11-04). */
+export function Conn.pointRows(
+    self: mut Conn,
+    e: mut Engine,
+    q: Select,
+    params: Vec<Value>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget
+): Option<Rows> throws DbError {
+    if (self.depth !== 0 || self.failedStored.length !== 0 || self.draws.length !== 0 || q.lock !== "") {
+        return undefined;
+    }
+    const cached = self.reusable(e, q);
+    if (cached === undefined) { return undefined; }
+    const p = cached.plan;
+    if (p.point.length === 0 || p.seqs.length > 0 || p.locks.length > 0 || p.subs.length > 0 || p.promotes) {
+        return undefined;
+    }
+    // One row by its key, read on the standing owner as a short statement is: the statement path's dispatch around it
+    // was three times the read (2026-11-04).
+    const reference = self.standingOwner(storage, budget);
+    let backing: StatementBacking = {
+        kind: "stored",
+        actor: storage,
+        policy,
+        budget,
+        grant: Memory.load(reference).leases[1],
+        finite: false,
+        delivery: undefined,
+        construction: reference
+    };
+    try {
+        self.startDeadline();
+        const ready = self.prepareStoredExecution(e, q, params, backing);
+        return checkedOutput(self.pointRead(e, ready, backing), budget);
+    } finally {
+        switch (backing.kind) { case "stored": { const actor = backing.actor; storage = actor; break; } }
+    }
+}
+export function Conn.statementStoredRead(
+    self: mut Conn,
+    e: mut Engine,
+    s: Statement,
+    params: Vec<Value>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget
+): StoredStatement throws DbError {
+    return self.statementCounted(e, s, params, storage, policy, budget, true);
+}
+/** statementStoredMode, with a statement that memory refused counted (its grant, a state past its bound, the server's
+ * budget: 53200): the operator's sign that the budget is small for the work, which no counter showed. */
+function Conn.statementCounted(
+    self: mut Conn,
+    e: mut Engine,
+    s: Statement,
+    params: Vec<Value>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget,
+    read: bool
+): StoredStatement throws DbError {
+    // -12 is the code of memoryError (vok/system OUT_OF_MEMORY).
+    try { return self.statementStoredMode(e, s, params, storage, policy, budget, read); } catch (error) {
+        if (error.code.kind === "memory" || error.nativeCode === -12) { e.metrics.add(MEMORY_REFUSALS, 1); }
+        throw error;
+    }
+}
+function Conn.statementStoredMode(
+    self: mut Conn,
+    e: mut Engine,
+    s: Statement,
+    params: Vec<Value>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget,
+    streaming: bool
+): StoredStatement throws DbError {
+    let context: ResourceContext = { kind: "scoped", scope: storage.scope };
+    if (self.opLease !== undefined && !context.valid(self.opLease!)) {
+        throw dbError({ kind: "invalid" }, "SQL transaction requires its original live storage issuer");
+    }
+    self.closeOwners(e, storage, true);
+    if (self.shortStatement(e, s)) {
+        const answered = self.shortStored(e, s, params, storage, policy, budget);
+        if (answered !== undefined) { return answered; }
+    }
+    // Admit even an empty response before BEGIN/COMMIT changes the session or its pin.
+    const reference = beginStoredPreparation(self.failedStored, storage, budget);
+    let owner = Memory.load(reference);
+    const output = owner.leases[1];
+    let backing: StatementBacking = {
+        kind: "stored",
+        actor: storage,
+        policy,
+        budget,
+        grant: output,
+        finite: streaming,
+        delivery: undefined,
+        construction: reference
+    };
+    let answer: Option<Rows> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { answer = self.statementBacking(e, s, params, backing); } catch (error) { failure = error; }
+    switch (backing.kind) {
+        case "stored": {
+            const actor = backing.actor;
+            const limits = backing.budget;
+            const grant = backing.grant;
+            const delivery = backing.delivery;
+            storage = actor;
+            self.endImplicit(storage);
+            if (failure !== undefined) { return self.failStoredStatement(e, storage, reference, delivery, failure); }
+            const rows = answer!;
+            if (grant === undefined) {
+                return self.failStoredStatement(
+                    e,
+                    storage,
+                    reference,
+                    delivery,
+                    dbError({ kind: "stopped" }, "stored statement lost its admitted result grant")
+                );
+            }
+            owner = Memory.load(reference);
+            let retainedWork: i64 = 0;
+            if (delivery !== undefined) { retainedWork = owner.workBytes; }
+            let owned = rows;
+            let bytes: i64 = 0;
+            let retainFailure: DbError | undefined = undefined;
+            try { bytes = rowsWorkBytes(rows, limits.outputBytes); } catch (error) { retainFailure = error; }
+            if (retainFailure === undefined) {
+                let kept = false;
+                try {
+                    kept = ({ kind: "scoped", scope: storage.scope } satisfies ResourceContext)
+                        .resize(grant, bytes + retainedWork, 0);
+                } catch (error) { retainFailure = ioError(error); }
+                if (retainFailure === undefined && !kept) {
+                    retainFailure = dbError({ kind: "io" }, "stored owner refused closure");
+                }
+            }
+            if (retainFailure !== undefined) {
+                owned.rows = [];
+                owned.columns = [];
+                owned.types = [];
+                return self.failStoredStatement(e, storage, reference, delivery, retainFailure);
+            }
+            const issuer = owner.fence;
+            const slot = owner.leases[0];
+            owner.leases = [];
+            owner.fence = undefined;
+            Memory.store(reference, owner);
+            removeStoredConstruction(self.failedStored, reference);
+            return {
+                rows: owned,
+                lease: grant,
+                retainedWorkBytes: retainedWork,
+                released: false,
+                closed: false,
+                read: delivery,
+                issuer: issuer,
+                cleanupLease: slot
+            };
+        }
+    }
+}
+/** Whether write `s` read only rows it locked, which are durable when it takes them (Engine.lockRows waits for the
+ * sync of their last commit, and a snapshot under durableReads sees only durable ones), so its answer shows no commit
+ * that a sync has not yet covered: an INSERT of VALUES rows into a table with no key (but its ROWID), unique index,
+ * foreign key, trigger or column default, which reads none; and an UPDATE by its primary key (a short statement) that
+ * changed `affected` rows, at least one, with no subquery, foreign key, row security, trigger or change of a key column. */
+export function Conn.readsOnlyLocked(self: Conn, e: Engine, s: Statement, affected: i64): bool {
+    if (s.op === "update") {
+        if (affected < 1 || !e.durableReads || !self.shortStatement(e, s)) { return false; }
+        const cached = self.plans.get(self.cacheKey);
+        if (cached === undefined) { return false; } else {
+            if (cached.update.length !== 1) { return false; } const b = cached.update[0];
+            if (
+                b.subs.length > 0
+                    || b.guards.length > 0
+                    || b.views.length > 0
+                    || b.fks.length > 0
+                    || b.parents
+                    || b.seqs.length > 0
+            ) {
+                return false;
+            }
+            let t: Table;
+            try { t = tableOf(e, self.tx, s.table); } catch (error) { return false; }
+            if (
+                self.firing(e, t.schema.name).length > 0
+                    || (e.objectIn(self.tx, "live", t.schema.name) ?? "") !== ""
+            ) {
+                return false;
+            }
+            for (const c of b.cols) { for (const k of t.schema.keys) { if (c === k) { return false; } } }
+            return true;
+        }
+    }
+    if (s.op !== "insert" || s.query.length !== 0 || s.conflict.length !== 0 || s.defaults) { return false; }
+    let t: Table;
+    try { t = tableOf(e, self.tx, s.table); } catch (error) { return false; }
+    const rowid = t.schema.keys.length === 1 && t.schema.columns[t.schema.keys[0]].declared === "ROWID";
+    if (
+        (t.schema.keys.length > 0 && !rowid)
+            || foreignKeys(e, self.tx, t.schema.name).length > 0
+            || self.firing(e, t.schema.name).length > 0
+            || (e.objectIn(self.tx, "live", t.schema.name) ?? "") !== ""
+    ) {
+        return false;
+    }
+    for (const i of t.schema.indexes) { if (i.unique) { return false; } }
+    for (const c of t.schema.columns) { if (c.default !== "" && c.declared !== "ROWID") { return false; } }
+    return true;
+}
+/** A short statement touches one row by its primary key, or ends a transaction: BEGIN, COMMIT, ROLLBACK, a SELECT or
+ * an UPDATE or DELETE whose cached plan is a point read, and an INSERT of one VALUES row. It runs on the connection's
+ * standing owner, so it writes no ledger: its work and rows are checked against the statement budget, not reserved
+ * (a fence, grants, resizes and releases were about 8 ledger writes for each statement, pgbench). */
+function Conn.shortStatement(self: Conn, e: Engine, s: Statement): bool {
+    if (self.depth !== 0 || self.failedStored.length !== 0 || self.draws.length !== 0 || self.copied !== undefined) {
+        return false;
+    }
+    if (s.op === "begin" || s.op === "commit" || s.op === "rollback") { return true; }
+    if (s.op === "insert") {
+        if (s.rows.length !== 1 || s.query.length !== 0 || s.conflict.length !== 0 || s.defaults) { return false; }
+        // A statement past the budget runs again (Conn.shortStored): its first run must leave nothing outside its
+        // transaction, so no trigger fires and every value is repeatable.
+        for (const v of s.rows[0]) { if (!repeatable(v)) { return false; } }
+        return self.firing(e, s.table).length === 0;
+    }
+    if (self.cacheKey === "" || (s.op !== "select" && s.op !== "update" && s.op !== "delete")) { return false; }
+    if (s.op === "select") {
+        if (s.query.length !== 1 || s.query[0].lock !== "" || routineInFrom(s.query[0])) { return false; }
+    } else if (s.from.length > 0) {
+        return false;
+    }
+    // The first run of a statement plans it on the statement path; later runs find its point plan here.
+    const cached = self.plans.get(self.cacheKey);
+    if (cached === undefined) { return false; } else {
+        const p = cached.plan;
+        return self.planCurrent(cached, e)
+            && (
+                p.point.length > 0
+                    || listProbe(p.rel)
+                    || (s.op === "select" && smallInput(e, p.rel, SHORT_VERSIONS) >= 0)
+            )
+            && p.subs.length === 0
+            && p.seqs.length === 0
+            && p.calls.length === 0
+            && p.locks.length === 0;
+    }
+}
+/** The most table versions a SELECT on the short path reads, all its tables together. A read of them cannot outgrow the
+ * statement budget by much, and one that does runs again on the statement path (SELECT 1 and a small table's sorted
+ * page took 100 us there, most of it the reservations and the stored graph). */
+const SHORT_VERSIONS: i64 = 1024;
+/** What is left of LEFT after the versions the tables of R hold, or -1 when R reads more, a table on disk, or a set whose
+ * size the tables do not bound (generate_series, changes(), a recursion, a correlated subquery). */
+function smallInput(e: Engine, r: Rel, left: i64): i64 {
+    if (r.op === SERIES || r.op === CHANGES || r.op === RECURSE || r.op === WORK || r.op === APPLY) { return -1; }
+    if (r.op === VALUES && r.rows.length > 64) { return -1; }
+    let rest = left;
+    if (r.op === SCAN || r.op === LOOKUP || r.op === RANGE) {
+        const t = e.table(r.table);
+        if (t === undefined) { return -1; }
+        const n = e.tables[t].residentVersions();
+        if (n < 0 || n > rest) { return -1; }
+        rest -= n;
+    }
+    for (const k of r.kids) { rest = smallInput(e, k, rest); if (rest < 0) { return -1; } }
+    return rest;
+}
+/** Whether running X again changes nothing outside its transaction: no subquery, and only built-in functions that are
+ * not volatile (a volatile one may take an advisory lock, write a file or change a setting, twice). */
+function repeatable(x: Expr): bool {
+    if (x.query.length > 0) { return false; }
+    if (x.op === "call") {
+        const f = scalar(x.name.toLowerCase());
+        if (f === undefined || f.volatile) { return false; }
+    }
+    for (const a of x.args) { if (!repeatable(a)) { return false; } }
+    return true;
+}
+/** A plan that probes a table's key once for each row of a listed VALUES (at most 1024), as Conn.keyedRead does:
+ * UPDATE ... WHERE id IN ($1, ...) and UPDATE ... FROM (VALUES ...). */
+function listProbe(rel: Rel): bool {
+    let j = rel; while (j.op === PROJECT && j.kids.length === 1) { j = j.kids[0]; }
+    if (j.op !== JOIN || j.kind !== INNER || j.kids.length !== 2) { return false; }
+    let listed = j.kids[0];
+    if (listed.op === SCAN) { listed = j.kids[1]; }
+    if (listed.op === AGG && listed.kids.length === 1) { listed = listed.kids[0]; }
+    return listed.op === VALUES && listed.rows.length <= 1024;
+}
+/** Runs a short statement on the standing owner. A statement over its budget gives none, and the statement path
+ * runs it again with its own grants: it has written nothing (its operations were dropped with its failure). */
+function Conn.shortStored(
+    self: mut Conn,
+    e: mut Engine,
+    s: Statement,
+    params: Vec<Value>,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    budget: ExecutionBudget
+): Option<StoredStatement> throws DbError {
+    const reference = self.standingOwner(storage, budget);
+    const output = Memory.load(reference).leases[1];
+    const aborted = self.aborted; const explicit = self.explicit;
+    let backing: StatementBacking = {
+        kind: "stored",
+        actor: storage,
+        policy,
+        budget,
+        grant: output,
+        finite: false,
+        delivery: undefined,
+        construction: reference
+    };
+    let answer: Option<Rows> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { answer = self.statementBacking(e, s, params, backing); } catch (error) { failure = error; }
+    switch (backing.kind) {
+        case "stored": {
+            const actor = backing.actor;
+            storage = actor; break;
+        }
+    }
+    self.endImplicit(storage);
+    let owner = Memory.load(reference);
+    if (owner.query !== undefined || owner.read !== undefined) {
+        owner.failed = true;
+        Memory.store(reference, owner);
+        self.failedStored.push(reference);
+        self.standing = undefined;
+    }
+    if (failure !== undefined) {
+        // A statement past the short path's credit runs again on the stored path (none: not done), but not one
+        // that ended an explicit transaction: its COMMIT cleared the transaction, so it ran again on none and
+        // answered success for rows it never wrote (a commit refused at the quota).
+        if (semanticKind(failure) === "limit" && !aborted && !(explicit && !self.explicit)) {
+            self.aborted = false;
+            return undefined;
+        }
+        throw failure;
+    }
+    const rows = answer!;
+    const bytes = rowsWorkBytes(rows, budget.outputBytes);
+    if (bytes > budget.outputBytes) {
+        throw dbError({ kind: "limit" }, "statement result exceeds its admitted byte credit");
+    }
+    return {
+        rows: rows,
+        lease: output,
+        retainedWorkBytes: 0,
+        released: true,
+        closed: false,
+        read: undefined,
+        issuer: undefined,
+        cleanupLease: undefined
+    };
+}
+/** The connection's standing owner: one fence and its two grants, which hold no bytes. Made by the first short
+ * statement, it lives until the connection closes (closeStored). */
+function Conn.standingOwner(
+    self: mut Conn, storage: mut StorageContext, budget: ExecutionBudget
+): Ref<StoredConstruction> throws DbError {
+    const reference2 = self.standing;
+    if (reference2 !== undefined) {
+        let owner = Memory.load(reference2);
+        if (Memory.sameIdentity(owner.scope, storage.scope)) {
+            owner.workBytes = 0;
+            Memory.store(reference2, owner);
+            return reference2;
+        }
+    }
+    let owners: Vec<Ref<StoredConstruction>>= [];
+    const reference = beginStoredPreparation(owners, storage, budget);
+    let owner = Memory.load(reference);
+    owner.standing = true;
+    Memory.store(reference, owner);
+    self.standing = reference;
+    return reference;
+}
+function Conn.failStoredStatement(
+    self: mut Conn,
+    e: mut Engine,
+    storage: mut StorageContext,
+    reference: Ref<StoredConstruction>,
+    delivery: Option<Ref<StoredRead>>,
+    error: DbError
+): StoredStatement throws DbError {
+    let original = error;
+    try {
+        self.discardStoredRead(e, storage, delivery);
+    } catch (cleanup) {
+        original = withCleanup(error, cleanup.message);
+        self.leak(`stored read cleanup failed: ${cleanup.message}`);
+    }
+    let owner = Memory.load(reference);
+    return failedConstruction<StoredStatement>(self.failedStored, reference, owner, original, storage);
+}
+function Conn.discardStoredRead(
+    self: mut Conn, e: mut Engine, storage: mut StorageContext, read: Option<Ref<StoredRead>>
+): bool throws DbError {
+    const reference = read;
+    if (reference === undefined) { return true; } else {
+        const scope = Memory.load(reference);
+        const original = scope.query.cleanupOwner;
+        // Marked failed first, in a store of its own: a close that faults leaves the owner for the session's cleanup.
+        let marked = Memory.take(original);
+        marked.read = reference;
+        marked.query = undefined;
+        marked.fence = undefined;
+        marked.failed = true;
+        Memory.store(original, marked);
+        self.failedStored.push(original);
+        let owner = Memory.take(original);
+        let closed = false;
+        try { closed = owner.close(e, storage); } finally { Memory.store(original, owner); }
+        removeStoredConstruction(self.failedStored, original);
+        return closed;
+    }
+}
+function Conn.statementBacking(
+    self: mut Conn, e: mut Engine, s0: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    // A statement that starts (not one that runs again after a foreign server answered) keeps no answer of the last.
+    const link = self.remote;
+    if (link !== undefined && self.depth === 0 && self.blocked !== REMOTE_WAIT) { const forget = link.forget; forget(); }
+    return self.statementRun(e, s0, params, backing);
+}
+/** ERROR is a request to a foreign server that is not answered yet (RemoteLink): the session waits for it and the
+ * statement runs again. */
+function Conn.remoteWait(self: mut Conn, error: DbError): void {
+    if (error.code.kind === "blocked" && self.blocked === "") { self.blocked = REMOTE_WAIT; }
+}
+function Conn.statementRun(
+    self: mut Conn, e: mut Engine, s0: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    // now() and the input 'now' read the transaction start: in a transaction block, the clock of its BEGIN.
+    if (self.explicit) { self.now = self.dialect.clock; } else { self.dialect.clock = self.now; }
+    // Unqualified names reach the session's temporary tables and search_path's schemas first.
+    let s = s0; const names = self.nameSubst(e); if (names.tables.length > 0) { s = substStatement(s0, names); }
+    if (s.table !== "" && (s.op === "insert" || s.op === "update" || s.op === "delete" || s.op === "merge")) {
+        for (const m of self.mutating()) {
+            if (m === s.table.toLowerCase()) {
+                throw dbError(
+                    { kind: "sqlstate", state: "GZ091" },
+                    `table ${m.toUpperCase()} is mutating, trigger/function may not see it`
+                );
+            }
+        }
+    }
+    // Only a superuser writes the system catalogs (42501).
+    if (
+        s.table !== ""
+            && self.roles.length > 0
+            && self.dialect.name === "postgres"
+            && (s.op === "insert" || s.op === "update" || s.op === "delete")
+    ) {
+        const tn = s.table.toLowerCase(); const short = tn.byteSlice(tn.byteLastIndexOf(".") + 1, tn.byteLength);
+        if (
+            tn.startsWith("pg_toast.")
+                || (
+                    (tn.startsWith("pg_catalog.") || tn.startsWith("pg_"))
+                        && short.startsWith("pg_")
+                        && e.schemaIn(self.tx, tn) === undefined
+                )
+        ) {
+            throw dbError({ kind: "permission" }, `permission denied for table ${short}`);
+        }
+    }
+    // A transaction that used a temporary object is marked in currvals under a key no sequence has (PREPARE TRANSACTION refuses it).
+    if (self.explicit && usesTemp(s0, s)) {
+        self.currvals.set("\u0001temp", 1);
+    } else if (!self.explicit) {
+        self.currvals.set("\u0001temp", 0);
+    }
+
+    const op = s.op;
+    // A :name with no value is a psql variable psql did not substitute.
+    if (s0.named && params.length === 0 && self.dialect.name === "postgres") {
+        if (self.explicit) { self.aborted = true; }
+        throw psqlVariable();
+    }
+    self.wait = 0; self.blocked = ""; self.notices = []; self.promote = false;
+    if (self.depth === 0) { self.marks = 0; self.rowids = 0; }
+    if (self.depth === 0) { self.roleSettings(e); }
+    self.startDeadline();
+    self.access(e);
+    if (op === "begin") {
+        if (self.explicit) {
+            if (self.dialect.abortsOnError) { return noRows(); }
+            throw dbError({ kind: "invalid" }, "cannot start a transaction within a transaction");
+        }
+        self.tx = e.begin();
+        self.tx.isolation = isolationOf(s.text, self.isolation);
+        self.explicit = true;
+        self.aborted = false;
+        self.savepoints = [];
+        // READ ONLY, READ WRITE or default_transaction_read_only; DEFERRABLE is shown by SHOW transaction_deferrable.
+        self.readOnly = s.text.includes("read only") || !s.text.includes("read write") && self.defaultReadOnly();
+        self.keepBegin(); self.currvals.set("\u0001queried", 0);
+        self.gucs.set(
+            "\u0001deferrable", s.text.includes("deferrable") && !s.text.includes("not deferrable") ? "on" : "off"
+        );
+        return noRows();
+    }
+    // Two-phase commit, as a PostgreSQL server takes part in one (engine.vok PREPARED). PREPARE TRANSACTION ends the
+    // session's transaction either way: prepared, or rolled back when it cannot be.
+    if (op === "two_phase") {
+        // A forwarding loop does not run it: the engine's loop holds the prepared transactions.
+        if (self.ship) { throw dbError({ kind: "unsupported" }, "a prepared transaction is held at the engine's loop"); }
+        if (s.what === "prepare") {
+            if (!self.explicit) {
+                throw dbError({ kind: "sqlstate", state: "25P01" }, "PREPARE TRANSACTION can only be used in transaction blocks");
+            }
+            let record = ""; let refused: Option<DbError> = undefined;
+            const temporary = (self.currvals.get("\u0001temp") ?? 0) === 1;
+            self.currvals.set("\u0001temp", 0);
+            if (temporary) {
+                refused = dbError(
+                    { kind: "sqlstate", state: "0A000" },
+                    "cannot PREPARE a transaction that has operated on temporary objects"
+                );
+            } else if (self.aborted) {
+                refused = dbError({ kind: "sqlstate", state: "25P02" }, "current transaction is aborted");
+            } else if (self.remote !== undefined && self.remoteWriters() > 0) {
+                refused = dbError(
+                    { kind: "sqlstate", state: "0A000" }, "cannot PREPARE a transaction that wrote to a foreign server"
+                );
+            } else {
+                try {
+                    self.checkDeferred(e, true, backing);
+                    record = e.prepareRecord(self.tx, s.name, self.role, self.now);
+                } catch (error) { refused = error; }
+            }
+            self.endCursors(false);
+            self.explicit = false;
+            self.aborted = false;
+            const prepared = self.tx;
+            if (refused === undefined) {
+                // The record commits alone; the transaction then waits, with its rows locked, for its decision.
+                let note = e.begin();
+                e.setObject(note, PREPARED, s.name, record);
+                try { finishBacking(e, note, self.deferSync, self.now, backing); } catch (error) { refused = error; }
+            }
+            const failure = refused;
+            if (failure !== undefined) {
+                e.abandon(prepared);
+                e.metrics.add(ROLLBACKS, 1);
+                self.foreignEnd(e, false, "");
+                self.endGucs(false);
+                e.metrics.ended(self.statsPid(), false);
+                self.dropStaged(e);
+                self.tx = emptyTx(0, 0);
+                throw failure;
+            }
+            e.holdPrepared(s.name, prepared);
+            self.foreignEnd(e, true, "");
+            self.tx = emptyTx(0, 0);
+            self.endGucs(true);
+            e.metrics.ended(self.statsPid(), true);
+            return noRows();
+        }
+        if (self.explicit) {
+            throw dbError(
+                { kind: "sqlstate", state: "25001" }, `${s.what.toUpperCase()} PREPARED cannot run inside a transaction block`
+            );
+        }
+        const held = e.takePrepared(s.name);
+        if (held === undefined) {
+            throw dbError({ kind: "missing_object" }, `prepared transaction with identifier "${s.name}" does not exist`);
+        } else {
+            let ending = held;
+            if (s.what === "commit") {
+                // Its rows were locked since it prepared: nothing it read or wrote changed, so the commit checks nothing.
+                ending.reads = []; ending.checks = [];
+                e.setObject(ending, PREPARED, s.name, "");
+                try { finishBacking(e, ending, self.deferSync, self.now, backing); } catch (error) {
+                    // It stays prepared: its decision can be given again.
+                    if (e.failed === "") { e.holdPrepared(s.name, held); }
+                    throw error;
+                }
+            } else {
+                e.abandon(ending);
+                let gone = e.begin();
+                e.setObject(gone, PREPARED, s.name, "");
+                finishBacking(e, gone, self.deferSync, self.now, backing);
+            }
+        }
+        return noRows();
+    }
+    // COMMIT AND CHAIN and ROLLBACK AND CHAIN start a new transaction like the one they end.
+    const chain = (op === "commit" || op === "rollback") && s.text === "chain";
+    if (chain && !self.explicit) {
+        throw dbError(
+            { kind: "sqlstate", state: "25P01" }, `${op.toUpperCase()} AND CHAIN can only be used in transaction blocks`
+        );
+    }
+    const isolation = self.tx.isolation;
+    const readOnly = self.readOnly;
+    const deferrable = self.gucs.get("\u0001deferrable") ?? "off";
+    if (op === "commit") {
+        if (!self.explicit) {
+            if (self.dialect.abortsOnError || self.dialect.implicitCommit) { return noRows(); }
+            throw dbError({ kind: "invalid" }, "cannot commit - no transaction is active");
+        }
+        // A statement answered early got another answer here (db/server/forward.vok shipAhead): the transaction rolls back.
+        const doomed = self.gucs.get(DOOMED) ?? "";
+        if (doomed !== "") {
+            self.explicit = false;
+            self.aborted = false;
+            self.endCursors(false);
+            self.dropStaged(e);
+            return self.abandonCommit(e, dbError({ kind: "conflict" }, doomed));
+        }
+        // Temporary tables ON COMMIT DROP go and those ON COMMIT DELETE ROWS are emptied, within the transaction.
+        if (!self.aborted) {
+            try { self.onCommitRun(e, backing); } catch (err) {
+                self.explicit = false;
+                self.endCursors(false);
+                return self.abandonCommit(e, err);
+            }
+        }
+        // The deferred foreign keys are checked before the commit; a failure rolls the transaction back.
+        let prepared = "";
+        if (!self.aborted) {
+            try { self.checkDeferred(e, true, backing); } catch (err) {
+                self.explicit = false;
+                self.endCursors(false);
+                return self.abandonCommit(e, err);
+            }
+            // The foreign servers' part of the transaction (foreign.vok): one alone commits, several prepare. While
+            // they work the block stays as it is, and this COMMIT runs again.
+            try { prepared = self.foreignCommit(e, backing); } catch (err) {
+                if (err.code.kind === "blocked") { self.blocked = REMOTE_WAIT; return noRows(); }
+                self.explicit = false;
+                self.endCursors(false);
+                return self.abandonCommit(e, err);
+            }
+        }
+        self.explicit = false;
+        self.endCursors(!self.aborted);
+        const committed = !self.aborted;
+        if (self.aborted) {
+            e.abandon(self.tx); e.metrics.add(ROLLBACKS, 1); self.aborted = false; self.dropStaged(e);
+            self.foreignEnd(e, false, "");
+        }
+        else {
+            // A load staged for this COMMIT goes first, as one group (Conn.commitStaged); its failure rolls back.
+            try { self.commitStaged(e, backing); } catch (err) {
+                self.foreignAbort(e, prepared, backing);
+                return self.abandonCommit(e, err);
+            }
+            // A commit that fails here may or may not be in the log: the log decides the prepared parts, not this session.
+            try { finishBacking(e, self.tx, self.deferSync, self.now, backing); } catch (err) {
+                // The engine works and its log holds no decision: the transaction did not commit.
+                if (e.failed === "") { self.foreignAbort(e, prepared, backing); }
+                throw err;
+            }
+            self.foreignEnd(e, true, prepared);
+        }
+        self.endGucs(committed); e.metrics.ended(self.statsPid(), committed);
+        if (chain) { self.chain(e, isolation, readOnly, deferrable); }
+        return noRows();
+    }
+    if (op === "rollback") {
+        self.endCursors(false);
+        const rolledBack = self.tx.id;
+        if (self.explicit) { e.abandon(self.tx); e.metrics.add(ROLLBACKS, 1); }
+        self.foreignEnd(e, false, "");
+        self.dropStaged(e);
+        self.explicit = false; self.aborted = false;
+        self.endGucs(false); e.metrics.ended(self.statsPid(), false);
+        let ids = `${`${(self.gucs.get(ABORTED_XIDS) ?? "")} `}${rolledBack}`.trim().split(" ");
+        if (ids.length > 64) { ids = ids.slice(ids.length - 64, ids.length); }
+        self.gucs.set(ABORTED_XIDS, ids.join(" "));
+        if (chain) { self.chain(e, isolation, readOnly, deferrable); }
+        return noRows();
+    }
+    // A load staged for COMMIT becomes this transaction's own rows before another statement reads or writes (a SELECT of its
+    // table, a savepoint): only another COPY stages more, into any table (one the bulk path refuses makes them rows first).
+    if (self.staged.length > 0 && !(op === "copy" && s.what === "from")) {
+        try {
+            self.materializeStaged(e, backing);
+        } catch (err) {
+            if (self.dialect.abortsOnError) { self.aborted = true; }
+            throw err;
+        }
+    }
+    // In an aborted transaction only ROLLBACK TO SAVEPOINT runs; SAVEPOINT and RELEASE fail as in PostgreSQL.
+    if (op === "rollback_to") { return self.savepoint(e, s); }
+    if (self.aborted) {
+        const why = self.gucs.get(DOOMED);
+        if (why !== undefined) { throw dbError({ kind: "conflict" }, why); }
+        throw abortedError();
+    }
+    if (op === "savepoint" || op === "release") { return self.savepoint(e, s); }
+    // Oracle: DDL commits the work before it and is committed alone; a new transaction follows.
+    if (self.explicit && self.dialect.implicitCommit && isDdl(op)) {
+        finishBacking(e, self.tx, self.deferSync, self.now, backing);
+        self.explicit = false;
+        const out = self.statementBacking(e, s, params, backing);
+        self.tx = e.begin(); self.tx.isolation = self.isolation; self.explicit = true; self.savepoints = [];
+        return out;
+    }
+    if (!self.explicit) {
+        // A write alone reads the newest commit (Engine.beginWrite): a durable snapshot made it wait for the sync of each
+        // newer row it met and run again.
+        const writes = op === "insert" || op === "insert_all" || op === "update" || op === "delete" || op === "merge";
+        if (writes) { self.tx = e.beginWrite(); } else { self.tx = e.begin(); }
+        self.tx.isolation = self.isolation;
+        e.seed(self.tx, self.prior);
+        let answer: Option<Rows> = undefined;
+        let failure: DbError | undefined = undefined;
+        try { answer = self.bodyBacking(e, s, params, backing); } catch (error) { failure = error; self.remoteWait(error); }
+        // Under default_transaction_read_only a statement alone is a read-only transaction too.
+        if (failure === undefined && self.tx.ops.length > 0 && self.readOnlyNow() && self.writesPermanent(0)) {
+            failure = dbError(
+                { kind: "stopped" }, `cannot execute ${self.readOnlyCommand(s, 0)} in a read-only transaction`
+            );
+        }
+        // Alone, a statement waits only for rows another transaction holds, or for rows committed after its snapshot.
+        // Without that wait, the commit's check failed such a row with 40001 (TechEmpower /updates: 10-25% of its transactions).
+        if (failure === undefined && (e.holders.size() > 0 || self.tx.snapshot < e.clock)) {
+            // A wait that fails is the statement's failure: the transaction is abandoned below, and its row locks with it.
+            try { self.lockWrites(e, 0); } catch (error) { failure = error; }
+        }
+        // The portals a routine opened and its large-object descriptors end with the statement's transaction.
+        self.endCursors(true);
+        const done = failure === undefined && self.blocked === "";
+        e.metrics.ended(self.statsPid(), done);
+        let fds: Vec<string> = [];
+        for (const k of self.gucs.keys()) { if (k.startsWith("\u0001lofd")) { fds.push(k); } }
+        for (const k of fds) { self.gucs.delete(k); }
+        if (failure !== undefined) {
+            e.abandon(self.tx);
+            if (self.blocked === "") { e.metrics.add(ROLLBACKS, 1); }
+            // A routine's statement waiting for a lock fails the call; the whole statement runs again.
+            if (self.blocked !== "") { return noRows(); }
+            throw failure;
+        }
+        const rows = answer!;
+        if (self.blocked !== "") { e.abandon(self.tx); return rows; }
+        // A write that sequences, key counters, locks, DDL or notices do not tie to this engine is kept for the
+        // engine's loop (ship); any other leaves `shipped` empty and the server runs the statement there.
+        if (self.ship) {
+            if (
+                (self.tx.ops.length > 0 || self.shipReads)
+                    && self.tx.locks.length === 0
+                    && !self.tx.catalog
+                    && self.draws.length === 0
+                    && (self.marks & DREW_KEY) === 0
+                    && self.notices.length === 0
+            ) {
+                self.shipped.push(self.tx);
+            }
+            e.abandon(self.tx);
+            return rows;
+        }
+        finishBacking(e, self.tx, self.deferSync, self.now, backing); return rows;
+    }
+    // READ COMMITTED: each statement, and each run of one that waited, reads the latest commit.
+    // A write or a FOR UPDATE reads the newest commit (Engine.refresh, early lock release).
+    if (self.tx.isolation === "committed") {
+        const newest = op === "insert"
+            || op === "insert_all"
+            || op === "update"
+            || op === "delete"
+            || op === "merge"
+            || (op === "select" && s.query.length > 0 && s.query[0].lock !== "");
+        try {
+            e.refresh(self.tx, newest);
+        } catch (err) {
+            if (self.dialect.abortsOnError) { self.aborted = true; }
+            throw err;
+        }
+    }
+    // A read-only transaction changes no table: DDL is refused before it runs (writes by the operations it adds, below).
+    if (self.readOnly && self.explicit && (op === "drop" || op.startsWith("alter") || op === "truncate")) {
+        if (self.dialect.abortsOnError) { self.aborted = true; }
+        throw dbError({ kind: "stopped" }, `cannot execute ${self.readOnlyCommand(s, 0)} in a read-only transaction`);
+    }
+    // A statement other than SET and SHOW takes the transaction's snapshot: READ WRITE comes too late after it.
+    if (op !== "set" && op !== "show") { self.currvals.set("\u0001queried", 1); }
+    const ops = self.tx.ops.length; const reads = self.tx.reads.length; const locks = self.tx.locks.length;
+    let ran: Option<Rows> = undefined;
+    let ranFailure: DbError | undefined = undefined;
+    try { ran = self.bodyBacking(e, s, params, backing); } catch (error) { ranFailure = error; }
+    if (
+        self.readOnly && self.explicit && self.tx.ops.length > ops && self.writesPermanent(ops)
+            && ranFailure === undefined
+    ) {
+        ranFailure = dbError(
+            { kind: "stopped" }, `cannot execute ${self.readOnlyCommand(s, ops)} in a read-only transaction`
+        );
+    }
+    try {
+        if (ranFailure !== undefined) { throw ranFailure; }
+        self.lockWrites(e, ops);
+        if (self.blocked !== "") {
+            e.truncate(self.tx, ops);
+            e.unlockFrom(self.tx, locks);
+            self.tx.reads = self.tx.reads.slice(0, reads);
+        }
+        return ran!;
+    } catch (err) {
+        self.remoteWait(err);
+        e.truncate(self.tx, ops); e.unlockFrom(self.tx, locks);
+        if (self.blocked !== "") { self.tx.reads = self.tx.reads.slice(0, reads); return noRows(); }
+        // The reads stay: the statement saw them, and a retry must see the same.
+        if (self.dialect.abortsOnError) { self.aborted = true; }
+        throw err;
+    }
+}
+function Conn.bodyBacking(
+    self: mut Conn, e: mut Engine, s: Statement, params: Vec<Value>, backing: mut StatementBacking
+): Rows throws DbError {
+    switch (backing.kind) {
+        case "stored": {
+            const grant = backing.grant;
+            if (grant === undefined) {
+                throw dbError({ kind: "invalid" }, "stored statement has no admitted output grant");
+            } break;
+        }
+    }
+    let answer: Option<Rows> = undefined;
+    let failure: DbError | undefined = undefined;
+    try { answer = self.body(e, s, params, backing); } catch (error) { failure = error; }
+    if (s.op === "copy" && s.what === "from" && self.copyOpen()) {
+        self.copied = undefined;
+    } else if (s.op === "copy" && s.what === "from") {
+        try {
+            self.closeCopied();
+        } catch (error) {
+            self.leak(`COPY input cleanup failed: ${error.message}`);
+            throw error;
+        }
+    } switch (backing.kind) {
+        case "stored": {
+            if (failure !== undefined) { throw failure; }
+            return checkedOutput(answer!, backing.budget);
+        }
+    }
+}
+/** Collected rows use one output admission rule, including a lane's primary-key operator. */
+function checkedOutput(rows: Rows, budget: ExecutionBudget): Rows throws DbError {
+    if (rows.rows.length > budget.outputRows) {
+        throw dbError({ kind: "limit" }, "statement result exceeds its admitted row credit");
+    }
+    let size: i64 = 128;
+    for (const row of rows.rows) {
+        const bytes = storedRowWork(row, budget.outputBytes);
+        if (bytes > budget.outputBytes - size) {
+            throw dbError({ kind: "limit" }, "statement result exceeds its admitted byte credit");
+        }
+        size += bytes;
+    }
+    return rows;
+}
+function Conn.startDeadline(self: mut Conn): void {
+    if (self.depth === 0) { self.deadline.at = 0; if (self.timeout > 0) { self.deadline.at = now() + self.timeout; } }
+}
+/** Takes a statement a forwarding loop ran for this session's open transaction into it (Engine.adoptShippedWithContext)
+ * instead of running it here, its ops credited as a statement's here are. False, with the transaction as it was but for
+ * the snapshot a statement here moves too, when it cannot be taken: the statement then runs here. */
+export function Conn.adoptShipped(
+    self: mut Conn, e: mut Engine, shipped: ShippedWrites, storage: mut StorageContext, policy: ResourcePolicy
+): bool {
+    if (!self.explicit || self.aborted || self.readOnly || self.depth !== 0 || self.blocked !== "" || self.tx.catalog) {
+        return false;
+    }
+    const from = self.tx.ops.length; const locks = self.tx.locks.length;
+    try {
+        const taken = e.adoptShippedWithContext(self.tx, shipped, storage);
+        if (!taken) { return false; }
+    } catch {
+        return false;
+    }
+    let refused = false;
+    try { self.admitStoredOps(storage, policy, 0); } catch { refused = true; }
+    if (refused) {
+        e.unlockFrom(self.tx, locks);
+        e.truncate(self.tx, from);
+        return false;
+    }
+    return true;
+}
+/** After a stored statement outside an explicit transaction: its transaction ends and its operation credit is given back. */
+function Conn.endImplicit(self: mut Conn, storage: StorageContext): void {
+    if (self.explicit) { return; }
+    self.tx = emptyTx(0, 0);
+    try {
+        self.releaseStoredOps(storage);
+    } catch (error) {
+        self.leak(`stored operation cleanup failed: ${error.message}`);
+    }
+}
+/** Called only once the transaction and its operation buffers have been dropped. */
+function Conn.releaseStoredOps(self: mut Conn, storage: StorageContext): bool throws DbError {
+    const lease = self.opLease;
+    if (lease === undefined) { return true; } else {
+        let released = false;
+        try {
+            released = ({ kind: "scoped", scope: storage.scope } satisfies ResourceContext).release(lease);
+        } catch (error) { throw ioError(error); }
+        if (!released) { throw dbError({ kind: "io" }, "stored owner refused closure"); }
+        self.opLease = undefined;
+        self.opReserved = 0;
+        return true;
+    }
+}
+/** Close the failed owners (`failedOnly`: at each statement boundary, so one failed statement never
+ * refuses the statements after it on the same connection), or every owner (the connection ends).
+ * An owner whose close fails stays, with its error. */
+export function Conn.closeOwners(
+    self: mut Conn, e: mut Engine, storage: mut StorageContext, failedOnly: bool
+): bool throws DbError {
+    let retained: Vec<Ref<StoredConstruction>>= [];
+    let failure: DbError | undefined = undefined;
+    let at = self.failedStored.length;
+    while (at > 0) {
+        at -= 1;
+        const reference = self.failedStored[at];
+        if (failedOnly && !Memory.load(reference).failed) { retained.push(reference); continue; }
+        let owner = Memory.take(reference);
+        let closeFailure: DbError | undefined = undefined;
+        try {
+            owner.close(e, storage);
+        } catch (error) { closeFailure = error; } finally { Memory.store(reference, owner); }
+        if (closeFailure !== undefined) {
+            retained.push(reference);
+            if (failure === undefined) { failure = closeFailure; }
+        }
+    }
+    self.failedStored = [];
+    let keep = retained.length;
+    while (keep > 0) { keep -= 1; self.failedStored.push(retained[keep]); }
+    if (failure !== undefined) { throw failure; }
+    return true;
+}
+export function Conn.closeStored(self: mut Conn, e: mut Engine, storage: mut StorageContext): bool throws DbError {
+    self.closeOwners(e, storage, false);
+    const reference = self.standing;
+    if (reference !== undefined) {
+        let owner = Memory.take(reference);
+        owner.standing = false;
+        try { owner.close(e, storage); } finally { Memory.store(reference, owner); }
+        self.standing = undefined;
+    }
+    if (self.explicit) { e.abandon(self.tx); }
+    self.foreignEnd(e, false, "");
+    const link = self.remote;
+    if (link !== undefined) { const close = link.close; close(); }
+    self.tx = emptyTx(0, 0);
+    self.explicit = false;
+    self.dropStaged(e);
+    let copiedFailure: DbError | undefined = undefined;
+    try { self.closeCopied(); } catch (error) { copiedFailure = error; }
+    try {
+        return self.releaseStoredOps(storage);
+    } finally {
+        if (copiedFailure !== undefined) { throw copiedFailure; }
+    }
+}
+export function Conn.closeCopied(self: mut Conn): bool throws DbError {
+    if (self.copied === undefined) { return true; }
+    const reference = self.copied!;
+    let input = Memory.take(reference);
+    let acknowledged = false;
+    try { acknowledged = input.dispose(); } finally { Memory.store(reference, input); }
+    if (!acknowledged) { throw dbError({ kind: "io" }, "stored owner refused closure"); }
+    self.copied = undefined;
+    return true;
+}

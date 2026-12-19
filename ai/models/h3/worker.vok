@@ -1,0 +1,590 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/h3/worker: giz's worker of MiniMax H3 (@vok/ai/models/h3/generate's H3): its video.generate jobs as WanGP makes them (sliding
+// windows, a video to extend, control videos, Ref2VA references, and a soundtrack).
+import {Json as JsonValue} from "vok/json";
+import {parseI64} from "vok/text";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import * as Mp4 from "vok/mp4";
+import * as W from "@vok/ai/netops/worker";
+import {measures} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as H3Gen from "./generate.vok";
+import * as AudioParts from "../../parts/audio.vok";
+import * as Aac from "../../video/aac.vok";
+import * as Decode from "../../video/decode.vok";
+import * as Enhance from "../../video/enhance.vok";
+import * as Frames from "../../video/frames.vok";
+import * as Wav from "../../video/wav.vok";
+import * as Hosting from "../../host.vok";
+import * as Jobs from "../../tasks/enhance.vok";
+import * as Loras from "../../lora.vok";
+import * as Options from "../../options.vok";
+
+const REF2VA_MODEL = "minimax_h3_ref2va_pruned_fp8";
+/** What `serve` serves: H3 FL2VA from the model folder `fl2va` and Ref2VA from `ref2va` (either "" for none), with the
+ * text encoder `text` ("": its own, or HOST:PORT), `spare` bytes of the GPU left free, and the `loudness` (LUFS; 0: as
+ * made) a video's own audio goes out at. */
+export type Serving = { fl2va: string; ref2va: string; text: string; spare: i64; loudness: i64; };
+/** giz's worker for its H3 pools at `place`: video.generate of minimax_h3_fl2va_pruned (and the id vok names it by,
+ * minimax_h3_fl2va_pruned_int8_convrot) and of Ref2VA into output.mp4 (output.2x.mp4 by RTX Video, in the process, when
+ * the input asks upscale and the upscale ran). One process serves both
+ * of H3's models with one transformer on the GPU at a time (H3.use swaps it for a job of the other), as WanGP does on
+ * one card. */
+export function service(s: Serving, place: Hosting.Place): Hosting.Service throws string {
+    const folder = s.fl2va !== "" ? s.fl2va : s.ref2va;
+    if (folder === "") { throw "H3 needs the FL2VA or the Ref2VA folder"; }
+    let models: Vec<W.Model> = [];
+    if (s.fl2va !== "") {
+        models.push({ id: "minimax_h3_fl2va_pruned", operation: "video.generate" });
+        models.push({ id: "minimax_h3_fl2va_pruned_int8_convrot", operation: "video.generate" });
+    }
+    if (s.ref2va !== "") {
+        models.push({ id: REF2VA_MODEL, operation: "video.generate" });
+        models.push({ id: "minimax_h3_ref2va_pruned", operation: "video.generate" });
+    }
+    const ffmpeg = place.ffmpeg;
+    return Hosting.service("H3", models, 1, [],
+        (h): H3Gen.H3 throws string => {
+            // The offered step counts keep their tables from the load on; a request of another count or shift keeps
+            // its own for the requests after it (Model.scheduled).
+            const engine = H3Gen.loadH3(folder, h.gpu, s.text, s.spare, H3Gen.OFFERED_STEPS);
+            // The work beside the blocks (a decode, a reference's encode) asks for what it took before.
+            engine.model.blocks.measured(measures(h.gpu, `${h.place.state}/tune`));
+            return engine;
+        },
+        () => W.executor((
+            engine: mut H3Gen.H3, worker: W.Worker, work: W.Work
+        ): Vec<string> throws W.Failure => {
+            const referencing = work.model.startsWith("minimax_h3_ref2va");
+            // A request's steps pick the distillation of its folder: 4 or 2 take the pi-H3 adapter of that many
+            // passes where the folder holds it, any other count the stock one. A change reloads the transformer.
+            const asked = Options.integer(work.input.field("steps"), "steps", H3Gen.STOCK_STEPS).mapErr(e => W.invalid(e));
+            try {
+                engine.use(referencing ? s.ref2va : s.fl2va, asked);
+            } catch (why) {
+                throw W.failed("WORKER_FAILED", `the transformer did not load: ${why}`);
+            }
+            return h3Run(engine, worker, work, ffmpeg, referencing, s.loudness);
+        })
+    );
+}
+/** Runs `work` on `engine`: output.mp4 in work.dir (output.2x.mp4 when upscaled; the name of the file it made is its answer). A video longer than giz's
+ * slidingWindowSize is made in windows as WanGP makes it: each window after the first continues the last
+ * slidingWindowOverlap frames (and their audio) of the one before, which it then leaves out. */
+function h3Run(
+    engine: mut H3Gen.H3, worker: W.Worker, work: W.Work, ffmpeg: string, ref2va: bool, loudness: i64
+): Vec<string> throws W.Failure {
+    let original: Vec<Wav.Wave> = [];
+    const kind = work.input.field("audioPromptType").text();
+    if (ref2va) {}
+    else if (kind.includes("A")) { original = [soundtrack(ffmpeg, work.input.field("audio"))]; }
+    else if (kind.includes("K")) { original = [soundtrack(ffmpeg, work.input.field("controlVideo"))]; }
+    const size = Hosting.whole(work.input.field("slidingWindowSize"), 0);
+    const asked = Hosting.whole(work.input.field("slidingWindowOverlap"), 18);
+    const overlap = asked <= 0 ? 0 : Math.maxI64(1, (asked - 1 + 8) / 17 * 17 + 1);
+    const extended = uploaded(ffmpeg, work.input, h3Job(work.input, original, ref2va));
+    const job = ref2va ? referenced(
+        ffmpeg, work.input, extended.job
+    ): controlled(
+        ffmpeg, work.input, extended.job
+    );
+    // An upscale is checked before the GPU makes the video, so a job never fails after it.
+    const upscale = work.input.field("upscale").booleanOr(false);
+    if (upscale) { upscaleReady(job.width, job.height); }
+    // Whether the video goes out upscaled is one decision for the whole job: its windows are one track of one size, and
+    // its file's name says which (output.2x.mp4 only for frames that are 2x). Before, each window decided alone, and a
+    // video whose upscale could not run went out under the 2x name.
+    const enhanced = Memory.create(upscale); const tracks = Memory.create(0);
+    const encode = (frames: Tensor): Mp4.Track throws string => {
+        if (!Memory.load(enhanced)) { return Frames.h264(frames, job.fps, H3_QUALITY, ffmpeg); }
+        try {
+            const track = Enhance.enhancedFrames(frames, h3Upscale(), job.fps, Jobs.QUALITY);
+            Memory.store(tracks, Memory.load(tracks) + 1);
+            return track;
+        } catch (why) {
+            // A job delivers its video: where the upscaler cannot run at the first window (no room for its encoder),
+            // every window goes as made. After an upscaled window the track cannot change its size: the job fails.
+            if (Memory.load(tracks) > 0) { throw `upscale: ${why}`; }
+            Memory.store(enhanced, false);
+            return Frames.h264(frames, job.fps, H3_QUALITY, ffmpeg);
+        }
+    };
+    // The windows' lengths as WanGP plans them: slidingWindowSize first, then while 17 frames or more are left,
+    // floor_frame_count(left + overlap, 107, 17, 5) up to slidingWindowSize.
+    let lengths: Vec<i64> = [job.frames];
+    if (size > 0 && job.frames > size && overlap < size) {
+        lengths = [size]; let got = size;
+        while (job.frames - got >= 17) {
+            const lower = (job.frames - got + overlap - 5) / 17 * 17 + 5;
+            const n = Math.minI64(size, Math.maxI64(107, lower)); lengths.push(n); got += n - overlap;
+        }
+    }
+    const windows = lengths.length;
+    if (ref2va && windows > 1) { throw W.invalid("references fit one window"); }
+    if (job.frozen && windows > 1) {
+        throw
+        W.invalid("audio from a control video fits one window")
+        ;
+    }
+    const rate = f64(AudioParts.AUDIO_SAMPLE_RATE); const fps = f64(job.fps);
+    const samplesOf = (frames: i64): i64 => { return i64(Math.round(f64(frames) / fps * rate)); };
+    let pieces: Vec<Mp4.Track> = []; let left: Vec<f32> = []; let right: Vec<f32> = [];
+    // The soundtrack's samples that whole windows took as they are (WanGP outputs them, not the windows' audio).
+    let covered: i64 = 0; let filling = job.soundtrack;
+    let made: i64 = 0; let history: Vec<Tensor> = []; let sound: Vec<Tensor> = [];
+    // A video to extend: its last `overlap` frames and their audio start the first window like the windows after it; its
+    // frames before them are kept as given, in front of the windows'.
+    const extending = extended.frames.length > 0; let head: i64 = 0;
+    if (extending) {
+        const total = extended.frames.length; const keep = Math.minI64(total, overlap > 0 ? overlap : 1);
+        head = total - keep;
+        history = [framesTensor(extended.frames, head, total, job.width, job.height, false)];
+        const heardOf = (from: i64, n: i64): Tensor => {
+            const all = extended.sound[0]; const have = all.shape[1]; let part: Vec<f32> = [];
+            const allFlat = all.flat();
+            for (const ch of range(0, 2)) {
+                for (const i of range(0, n)) { part.push(from + i < have ? allFlat[ch * have + from + i] : 0.0); }
+            }
+            return TensorCore.fromData([2, n], part);
+        };
+        if (extended.sound.length > 0) {
+            sound = [heardOf(samplesOf(head), samplesOf(keep))];
+            const before = heardOf(0, samplesOf(head));
+            const beforeFlat = before.flat();
+            for (const i of range(0, before.shape[1])) {
+                left.push(beforeFlat[i]);
+                right.push(beforeFlat[before.shape[1] + i]);
+            }
+        } else {
+            for (const i of range(0, samplesOf(head))) { left.push(0.0); right.push(0.0); }
+        }
+        for (let from: i64 = 0; from < head; from += 48) {
+            const upTo = Math.minI64(from + 48, head);
+            const shown = engine.model.placed(framesTensor(extended.frames, from, upTo, job.width, job.height, true));
+            pieces.push(encode(shown).mapErr(m => W.failed("WORKER_ENCODE", m)));
+        }
+    }
+    for (const window of range(0, windows)) {
+        let w = job; w.frames = lengths[window];
+        // The control video and its mask from the window's first frame.
+        const first = window === 0 ? 0 : made - overlap;
+        w.control = job.control.slice(
+            Math.minI64(first, job.control.length), Math.minI64(first + w.frames, job.control.length)
+        );
+        w.mask = job.mask.slice(Math.minI64(first, job.mask.length), Math.minI64(first + w.frames, job.mask.length));
+        if (window > 0 || extending) {
+            w.start = [];
+            w.end = [];
+            w.injected = [];
+            w.positions = [];
+            w.history = history;
+            w.sound = sound;
+        }
+        // A soundtrack's part from the window's first frame (its overlap included).
+        if (job.soundtrack && job.sound.length > 0) {
+            const all = job.sound[0];
+            const from = Math.minI64(samplesOf(window === 0 ? 0 : made - overlap), all.shape[1]);
+            const n = Math.minI64(samplesOf(w.frames), all.shape[1] - from);
+            filling = filling && n === samplesOf(w.frames);
+            let piece: Vec<f32> = [];
+            const allFlat = all.flat();
+            for (const ch of range(0, 2)) {
+                for (const i of range(0, n)) { piece.push(allFlat[ch * all.shape[1] + from + i]); }
+            }
+            w.sound = [TensorCore.fromData([2, n], piece)];
+        }
+        const base = window;
+        let r: H3Gen.H3Output = { video: TensorCore.zeros([0]), audio: TensorCore.zeros([0]) };
+        try {
+            r = engine.generate(w, (stage, step, steps) => {
+                const name = stage === "sampling" ? "generating" : stage === "decoding" ? "encoding_video" : "encoding_prompt";
+                return W.report(
+                    worker,
+                    work,
+                    {
+                        stage: name,
+                        step: stage === "sampling" ? base * steps + step : step,
+                        total: stage === "sampling" ? windows * steps : steps,
+                        remaining: 0.0
+                    }
+                );
+            });
+        } catch (m) {
+            // Rows past the card's most are the request's fault; rows that do not fit the memory free now are
+            // the worker's capacity (Hosting.TOO_LARGE).
+            throw m.startsWith("the request is too big") ? W.invalid(m) : Hosting.failure(m);
+        }
+        const n = r.video.shape[1]; const skip = window === 0 ? 0 : overlap;
+        pieces.push(encode(skip === 0 ? r.video : r.video.slice(1, skip, n)).mapErr(m => W.failed("WORKER_ENCODE", m)));
+        const total = r.audio.shape[1]; const from = Math.minI64(window === 0 ? 0 : samplesOf(overlap), total);
+        const audio = r.audio.flat();
+        for (const i of range(from, total)) { left.push(audio[i]); right.push(audio[total + i]); }
+        if (filling) { covered = left.length; }
+        made += n - skip;
+        if (overlap > 0 && window + 1 < windows) {
+            const last = r.video.slice(1, n - overlap, n).host(); let mapped: Vec<f32> = [];
+            for (const v of last.flat()) { mapped.push(v * 2.0 - 1.0); }
+            history = [TensorCore.fromData(last.shape, mapped)];
+            const keep = Math.minI64(samplesOf(overlap), total); let tail: Vec<f32> = [];
+            for (const ch of range(0, 2)) {
+                for (const i of range(total - keep, total)) { tail.push(audio[ch * total + i]); }
+            }
+            sound = [TensorCore.fromData([2, keep], tail)];
+        }
+    }
+    // The windows' tracks as one (each starts with a key frame and the same parameter sets), cut to the frames asked.
+    let video = pieces[0]; let frames: Vec<bytes> = []; let keys: Vec<bool> = [];
+    for (const t of pieces) {
+        for (const i of range(0, t.frames.length)) {
+            if (frames.length < job.frames + head) { frames.push(t.frames[i]); keys.push(t.keys[i]); }
+        }
+    }
+    video.frames = frames; video.keys = keys;
+    const samples = Math.minI64(samplesOf(frames.length), left.length);
+    let stereo: Vec<f32> = [];
+    for (const i of range(0, samples)) { stereo.push(left[i]); }
+    for (const i of range(0, samples)) { stereo.push(right[i]); }
+    let audio: Wav.Wave = { rate: AudioParts.AUDIO_SAMPLE_RATE, samples: TensorCore.fromData([2, samples], stereo) };
+    if (filling) { audio = cut(original[0], f64(frames.length) / fps); }
+    else if (covered > 0) {
+        const all = job.sound[0]; const n = Math.minI64(covered, samples);
+        const allFlat = all.flat();
+        for (const ch of range(0, 2)) {
+            for (const i of range(0, n)) { stereo[ch * samples + i] = allFlat[ch * all.shape[1] + i]; }
+        }
+        audio = { rate: AudioParts.AUDIO_SAMPLE_RATE, samples: TensorCore.fromData([2, samples], stereo) };
+    }
+    // Where the worker names a loudness, a track the model made whole goes out at it: a pi-Flow student's was 10 LU above the 6-step model's
+    // on the same requests (-12 against -22 LUFS, medians of 11), and both went over full scale in some. A soundtrack
+    // given, and a video that goes on from one, keep their level.
+    else if (!extending && loudness !== 0) {
+        audio = Wav.levelled(audio, f64(loudness), H3_PEAK, H3_BOOST);
+    }
+    const name = Memory.load(enhanced) ? "output.2x.mp4" : "output.mp4";
+    const aac = Aac.aac(audio.samples, audio.rate, H3Gen.H3_AUDIO_BITS).mapErr(m => W.failed("WORKER_ENCODE", m));
+    Hosting.kept(work, name, Mp4.mp4(video, aac));
+    return [name];
+}
+/** The largest sample a levelled H3 track may have (dBFS: 1 dB under a true peak of -1, as samples are measured, not
+ * the wave between them), and the most it is raised (dB: a quiet scene stays quiet). */
+const H3_PEAK = -2.0; const H3_BOOST = 6.0;
+/** NVENC's constant quality of an H3 video: WanGP's libx264_8 output is x264 crf 10 (about 10 Mbit/s at 480p), and
+ * NVENC's 14 gives what crf 10 gives (h264's libx264 path takes 14 - 4). 22 gave a quarter of the bits, a visible loss. */
+const H3_QUALITY: i64 = 14;
+/** The 2x upscale of an H3 video (input upscale: true), as wgp-api's NVIDIA VSR asks it. */
+export function h3Upscale(): Enhance.Enhance {
+    return { effect: "SUPER_RESOLUTION", size: "FHD", quality: "HIGH", scale: 2 };
+}
+/** Whether the upscale of a width x height video can run here: its output's size, and the RTX Video libraries. */
+function upscaleReady(width: i64, height: i64): i64 throws W.Failure {
+    try { Enhance.enhancedSize(h3Upscale(), width, height); } catch (m) { throw W.invalid(`upscale: ${m}`); }
+    if (!Enhance.canEnhance()) {
+        throw W.failed("WORKER_UPSCALE", "upscale: this worker has no RTX Video libraries");
+    }
+    return 0;
+}
+type Extended = { job: H3Gen.H3Job; frames: Vec<bytes>; sound: Vec<Tensor>; };
+function uploaded(ffmpeg: string, input: JsonValue, base: H3Gen.H3Job): Extended throws W.Failure {
+    const none: Extended = { job: base, frames: [], sound: [] };
+    const path = W.inputPath(input.field("video")) ?? "";
+    if (path === "") { return none; }
+    if (
+        base.start.length > 0
+            || base.soundtrack
+            || base.frozen
+            || (W.inputPath(input.field("controlVideo")) ?? "") !== ""
+    ) {
+        throw
+        W.invalid("a video to extend cannot be combined with a first frame, a soundtrack or a control video")
+        ;
+    }
+    let job = base;
+    let info: Vec<i64> = [];
+    try { const v = Decode.probe(ffmpeg, path); info = v; } catch (m) { throw W.invalid(`video: ${m}`); }
+    const scale = Math.sqrt(f64(job.width * job.height) / f64(info[0] * info[1]));
+    job.height = i64(Math.round(f64(info[1]) * scale / 32.0)) * 32;
+    job.width = i64(Math.round(f64(info[0]) * scale / 32.0)) * 32;
+    if (job.width < 32 || job.height < 32) { throw W.invalid("video is too narrow"); }
+    let out: Extended = { job: job, frames: [], sound: [] };
+    try {
+        const f = Decode.frames(
+            ffmpeg, path, Decode.frameIndices(info[2], job.fps, 480), job.width, job.height, false
+        ); out.frames = f;
+    } catch (m) { throw W.invalid(`video: ${m}`); }
+    // The audio is optional: a file without a track keeps silence.
+    try { out.sound = [heard(Decode.audio(ffmpeg, path))]; } catch {}
+    return out;
+}
+/** The frames `from` to `to` of `frames` (`width` x `height` RGB bytes each) as [3, n, height, width] f32: in [-1, 1] as
+ * WanGP's history (x / 127.5 - 1), or in [0, 1] when `unit`. */
+function framesTensor(frames: Vec<bytes>, from: i64, to: i64, width: i64, height: i64, unit: bool): Tensor {
+    const n = to - from; const area = width * height;
+    let v: Vec<f32> = new Array(3 * n * area).fill(0.0);
+    for (const f of range(0, n)) {
+        const b = frames[from + f];
+        for (const i of range(0, area)) {
+            for (const c of range(0, 3)) {
+                const x = f64(b[3 * i + c]);
+                v[
+                    (c * n + f) * area + i
+                ] = unit ? Math.roundF32(
+                    x / 255.0
+                ): Math.roundF32(
+                    Math.roundF32(x / 127.5) - 1.0
+                );
+            }
+        }
+    }
+    return TensorCore.fromData([3, n, height, width], v);
+}
+/** `job` with the control video of `input` (and its mask, and the strengths): the job's size follows the video's shape
+ * inside the area asked for, in multiples of 32, as for a first frame. */
+function controlled(ffmpeg: string, input: JsonValue, base: H3Gen.H3Job): H3Gen.H3Job throws W.Failure {
+    const path = W.inputPath(input.field("controlVideo")) ?? "";
+    if (path === "") { return base; }
+    let job = base;
+    let info: Vec<i64> = [];
+    try { const v = Decode.probe(ffmpeg, path); info = v; } catch (m) { throw W.invalid(`controlVideo: ${m}`); }
+    const scale = Math.sqrt(f64(job.width * job.height) / f64(info[0] * info[1]));
+    job.height = i64(Math.round(f64(info[1]) * scale / 32.0)) * 32;
+    job.width = i64(Math.round(f64(info[0]) * scale / 32.0)) * 32;
+    if (job.width < 32 || job.height < 32) { throw W.invalid("controlVideo is too narrow"); }
+    try {
+        const f = Decode.frames(
+            ffmpeg, path, Decode.frameIndices(info[2], job.fps, job.frames), job.width, job.height, false
+        ); job.control = f;
+    } catch (m) { throw W.invalid(`controlVideo: ${m}`); }
+    const maskPath = W.inputPath(input.field("videoMask")) ?? "";
+    if (maskPath !== "") {
+        let shape: Vec<i64> = [];
+        try {
+            const v = Decode.probe(ffmpeg, maskPath);
+            shape = v;
+        } catch (m) {
+            throw W.invalid(`videoMask: ${m}`);
+        }
+        try {
+            const f = Decode.frames(
+                ffmpeg, maskPath, Decode.frameIndices(shape[2], job.fps, job.frames), job.width, job.height, true
+            ); job.mask = f;
+        } catch (m) { throw W.invalid(`videoMask: ${m}`); }
+    }
+    job.denoising = Hosting.real(input.field("denoisingStrength"), 1.0);
+    job.masking = Hosting.real(input.field("maskingStrength"), 1.0);
+    if (job.frozen) {
+        // The control video is the video, to 5 + 17 k frames; WanGP leaves the keyframes out.
+        let n = Math.minI64(job.frames, job.control.length);
+        if (n < 5) { throw W.invalid("audio from a control video needs 5 frames at least"); }
+        n = (n - 5) / 17 * 17 + 5;
+        job.frames = n; job.control = job.control.slice(0, n); job.mask = [];
+        job.start = []; job.end = []; job.injected = []; job.positions = [];
+    }
+    return job;
+}
+/** `base` with ref2va's references from `input`, in WanGP's order: referenceImages (up to 9), the reference video
+ * (controlVideo, mode V-; referenceVideo) and the audio reference (audio, audioPromptType A). One picture or the
+ * video at least: FastH3 Omni takes pictures alone. */
+function referenced(ffmpeg: string, input: JsonValue, base: H3Gen.H3Job): H3Gen.H3Job throws W.Failure {
+    let job = base;
+    const mode = input.field("controlMode").text();
+    if (mode !== "" && mode !== "V-") { throw W.invalid("a reference video is controlMode V-"); }
+    const images = W.uploadedImages(input, "referenceImages");
+    const path = W.inputPath(input.field("controlVideo")) ?? "";
+    if (images.length > 9 || images.length === 0 && path === "") {
+        throw W.invalid("Ref2VA takes a reference video, 1 to 9 reference images, or both");
+    }
+    for (const p of images) {
+        job.refs.push({ kind: "image", image: [p], frames: [], width: 0, height: 0, sound: [] });
+    }
+    if (path !== "") { job.refs.push(referenceVideo(ffmpeg, input, path, job)); }
+    const hasAudio = (W.inputPath(input.field("audio")) ?? "") !== "";
+    const kind = input.field("audioPromptType").text();
+    if (kind.includes("A") || kind === "" && hasAudio) {
+        job.refs.push(
+            { kind: "audio", image: [], frames: [], width: 0, height: 0, sound: [heard(soundtrack(ffmpeg, input.field("audio")))] }
+        );
+    }
+    job.soundtrack = false; job.sound = []; job.frozen = false;
+    return job;
+}
+/** The reference video at `path` of a request for `job`: to 15 s at the job's rate, 17 k + 5 frames, sized as WanGP's
+ * get_reference_video_dimensions does, with its soundtrack when audioPromptType has K. */
+function referenceVideo(ffmpeg: string, input: JsonValue, path: string, job: H3Gen.H3Job): H3Gen.H3Ref throws W.Failure {
+    let info: Vec<i64> = [];
+    try { const v = Decode.probe(ffmpeg, path); info = v; } catch (m) { throw W.invalid(`controlVideo: ${m}`); }
+    const sw = f64(info[0]); const sh = f64(info[1]);
+    const scale = Math.min(
+        Math.sqrt(f64(job.height * job.width) / (sh * sw)),
+        Math.min(768.0 / Math.min(sh, sw), 1344.0 / Math.max(sh, sw))
+    );
+    const tall = sh > sw;
+    const height = Math.minI64((tall ? 1344 : 768) / 32 * 32, Math.maxI64(32, i64(Math.round(sh * scale / 32.0)) * 32));
+    const width = Math.minI64((tall ? 768 : 1344) / 32 * 32, Math.maxI64(32, i64(Math.round(sw * scale / 32.0)) * 32));
+    let frames: Vec<bytes> = [];
+    try {
+        const f = Decode.frames(
+            ffmpeg, path, Decode.frameIndices(info[2], job.fps, 15 * job.fps), width, height, false
+        ); frames = f;
+    } catch (m) { throw W.invalid(`controlVideo: ${m}`); }
+    if (frames.length < 5) { throw W.invalid("a reference video needs 5 frames at least"); }
+    const n = (frames.length - 5) / 17 * 17 + 5;
+    const kind = input.field("audioPromptType").text();
+    let sound: Vec<Tensor> = [];
+    if (kind.includes("K")) { sound.push(heard(soundtrack(ffmpeg, input.field("controlVideo")))); }
+    return { kind: "video", image: [], frames: frames.slice(0, n), width: width, height: height, sound: sound };
+}
+/** The audio of the uploaded file `value` (any file ffmpeg reads), its first two channels at most. */
+function soundtrack(ffmpeg: string, value: JsonValue): Wav.Wave throws W.Failure {
+    const path = W.inputPath(value) ?? "";
+    if (path === "") { throw W.invalid("a soundtrack needs an uploaded audio file"); }
+    let wave: Wav.Wave = { rate: 0, samples: TensorCore.zeros([0]) };
+    try { const w = Decode.audio(ffmpeg, path, 300.0); wave = w; } catch (m) {
+        throw
+        W.invalid(m.includes("matches no streams") ? "the file has no audio track" : `audio: ${m}`)
+        ;
+    }
+    if (wave.samples.shape[0] <= 2) { return wave; }
+    return { rate: wave.rate, samples: wave.samples.slice(0, 0, 2) };
+}
+/** `wave` as H3 hears it: two channels (a mono wave twice) at its sample rate. */
+function heard(wave: Wav.Wave): Tensor {
+    const n = wave.samples.shape[1]; const channels = wave.samples.shape[0];
+    let two: Vec<f32> = [];
+    const samples = wave.samples.flat();
+    for (const ch of range(0, 2)) {
+        const from = (channels === 1 ? 0 : ch) * n;
+        for (const i of range(0, n)) { two.push(samples[from + i]); }
+    }
+    return Wav.resampled(
+        { rate: wave.rate, samples: TensorCore.fromData([2, n], two) }, AudioParts.AUDIO_SAMPLE_RATE
+    ).samples;
+}
+/** The first `seconds` of `wave` (padded with silence) at a rate AAC takes: its own (32, 44.1 or 48 kHz), else H3's. */
+function cut(wave: Wav.Wave, seconds: f64): Wav.Wave {
+    const kept = wave.rate === 32000
+        || wave.rate === 44100
+        || wave.rate === 48000 ? wave : Wav.resampled(wave, AudioParts.AUDIO_SAMPLE_RATE);
+    const n = i64(Math.round(seconds * f64(kept.rate)));
+    const channels = kept.samples.shape[0];
+    const have = kept.samples.shape[1];
+    let out: Vec<f32> = [];
+    const samples = kept.samples.flat();
+    for (const ch of range(0, channels)) {
+        for (const i of range(0, n)) { out.push(i < have ? samples[ch * have + i] : 0.0); }
+    }
+    return { rate: kept.rate, samples: TensorCore.fromData([channels, n], out) };
+}
+/** giz's input for MiniMax H3 Turbo (its item's fields after transformInput) as a H3Gen.H3Job; refused when it asks for
+ * what this worker does not run yet. */
+function h3Job(input: JsonValue, track: Vec<Wav.Wave>, ref2va: bool): H3Gen.H3Job throws W.Failure {
+    let loras: Vec<Loras.Spec> = [];
+    try { loras = Loras.specsOf(input.field("loras")); } catch (m) { throw W.invalid(m); }
+    for (
+        const unsupported of ref2va ? [
+            "sourceImage",
+            "maskImage",
+            "subjectReferences",
+            "outpainting",
+            "image",
+            "imageEnd",
+            "injectedFrames",
+            "video"
+        ]: [
+            "sourceImage", "maskImage", "referenceImages", "subjectReferences", "outpainting"
+        ]
+    ) {
+        const v = input.field(unsupported);
+        if (v.text() !== "" || v.list().length > 0 || v.booleanOr(false) || v.get("$inputFile") !== undefined) {
+            throw W.invalid(`${unsupported} is not supported by this worker yet`);
+        }
+    }
+    // H3 has no guidance phases: WanGP ignores guidanceScale, so does this worker.
+    const solver = input.field("sampleSolver").text();
+    if (solver !== "" && solver !== "euler" && solver !== "res_multistep") {
+        throw W.invalid("the samplers are euler and res_multistep");
+    }
+    const [w, h] = Options.dimensions(input, "resolution").mapErr(e => W.invalid(e));
+    const width = w > 0 ? w : 832; const height = h > 0 ? h : 480;
+    const steps = Options.integer(input.field("steps"), "steps", H3Gen.STOCK_STEPS).mapErr(e => W.invalid(e));
+    // WanGP makes at least 107 frames (H3 frames_minimum): a shorter request gets 107.
+    const frames = Math.maxI64(Options.integer(input.field("frames"), "frames", 107).mapErr(e => W.invalid(e)), 107);
+    // Work past what the card holds ends the process (a GPU allocation is not caught), so it is refused here.
+    if (width < 64 || height < 64) { throw W.invalid("resolution must be at least 64x64"); }
+    if (frames > 737) { throw W.invalid("frames are at most 737"); }
+    if (width > 1280 * 736 / height) { throw W.invalid("resolution is at most 1280x736 in area"); }
+    if (steps < 1 || steps > 50) { throw W.invalid("steps are 1 to 50"); }
+    // The most that was run: 10 s of 1280 x 736 (243 frames, 67135 rows) on a 24 GB card, both a 6-step model and a
+    // pi-Flow student with its pixel head. A card that does not hold a request refuses it by its rows (H3.generate).
+    if (width * height * Math.minI64(frames, 481) > 1280 * 736 * 243) {
+        throw
+        W.invalid(
+            `${width}x${height} with ${frames} frames is over this worker's limit (1280x736 at 243 frames, 832x480 at 481); lower the resolution or length`
+        )
+        ;
+    }
+    if (input.field("prompt").text().byteLength > 20000) {
+        throw W.invalid("the prompt is over 20000 characters");
+    }
+    const cacheKind = input.field("skipStepsCacheType").text();
+    if (cacheKind !== "" && cacheKind !== "first_block") {
+        throw W.invalid(`step skipping ${cacheKind} is not supported (first_block is)`);
+    }
+    const seed = W.seed(input);
+    const injected = W.uploadedImages(input, "injectedFrames");
+    let positions: Vec<i64> = [];
+    for (const p of input.field("injectedFramePositions").text().replaceAll(",", " ").split(" ")) {
+        if (p === "") { continue; }
+        if (p === "L" || p === "l") { positions.push(-1); continue; }
+        const n = parseI64(p).valueOr(0);
+        if (n < 1) { throw W.invalid("frame positions start at 1"); }
+        positions.push(n - 1);
+    }
+    if (positions.length !== injected.length) {
+        throw W.invalid("one frame position for each injected frame");
+    }
+    // A soundtrack (audioPromptType A) is kept as given; the other sources need a control video.
+    const source = input.field("audioPromptType").text();
+    if (
+        source.includes("2")
+            && (source.includes("A") || source.includes("K") || (W.inputPath(input.field("controlVideo")) ?? "") === "")
+    ) {
+        throw W.invalid("audio from a control video needs a control video and no soundtrack");
+    }
+    let sound: Vec<Tensor> = [];
+    for (const t of track) { sound.push(heard(t)); }
+    return {
+        prompt: input.field("prompt").text(),
+        width: width,
+        height: height,
+        frames: frames,
+        fps: 24,
+        steps: steps,
+        shift: Hosting.real(input.field("flowShift"), H3Gen.VIDEO_SHIFT),
+        seed: seed,
+        cache: cacheKind === "first_block" ? Hosting.real(input.field("skipStepsMultiplier"), 0.08) : 0.0,
+        cacheStart: i64(Hosting.real(input.field("skipStepsStartStepPerc"), 25.0) * f64(steps) / 100.0),
+        start: W.uploadedImages(input, "image"),
+        end: W.uploadedImages(input, "imageEnd"),
+        injected: injected,
+        positions: positions,
+        history: [],
+        sound: sound,
+        soundtrack: sound.length > 0,
+        control: [],
+        mask: [],
+        denoising: 1.0,
+        masking: 1.0,
+        solver: solver === "" ? "euler" : solver,
+        frozen: source.includes("2"),
+        refs: [],
+        relative: Hosting.real(input.field("imageRefsRelativeSize"), 100.0),
+        // Ref2VA videos were not looked at with block-sparse attention: none where the request names no share.
+        sparse: Hosting.real(input.field("sparseAttention"), ref2va ? 0.0 : -1.0),
+        sparseBelow: Hosting.real(input.field("sparseAttentionBelow"), -1.0),
+        loras: loras
+    };
+}

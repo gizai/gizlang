@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+import {expect, test} from "vok/test";
+import {builder} from "@vok/model/core/column";
+import {Value} from "@vok/model/value";
+import {operationBatch} from "../../db/core/engine.vok";
+import {Engine, StorageContext} from "../../db/core/engine.vok";
+import {Conn} from "../../db/sql/conn.vok";
+import {withStored, run, runWith} from "./stored.vok";
+import {parse} from "@vok/model/sql/parse";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+
+test("collected output keeps one state allowance across batches", () => {
+    withStored(67108864, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        for (const sql of [
+            "CREATE TABLE collected (id INT PRIMARY KEY, payload TEXT)",
+            "INSERT INTO collected SELECT x, repeat('p', 2048) FROM generate_series(1,257) x",
+            "CHECKPOINT"
+        ]) { expect(run(c, e, storage, policy, budget, sql)).toBe(""); }
+        // Stale estimates choose collection, but actual rows still exceed the inline source cap.
+        const at = e.table("collected")!;
+        e.tables[at].stats = {rows: 1.0, stored: 257.0, columns: []}; e.tables[at].changed = 0;
+        let small = budget; small.outputRows = 512; small.outputBytes = 1048576; small.workRows = 128;
+        let expected = ""; for (const n of range(1, 258)) { expected += `${n}\n`; }
+        expect(run(c, e, storage, policy, small, "SELECT id FROM collected")).toEqual(expected);
+        small.stateBytes = 1048576; small.outputBytes = 65536;
+        const refused = run(c, e, storage, policy, small, "SELECT payload FROM collected");
+        expect(
+            refused.startsWith("error ") && (refused.includes("credit") || refused.includes("budget"))
+        ).toBe(true);
+        // Read as a stream (a pinned session's, COPY TO), the same few wide rows pass the collected build's credit and stream
+        // through a retained read instead (select.vok Conn.storedDelivery, ROW_CREDIT).
+        let streamed = c.statementStoredRead(e, parse("SELECT payload FROM collected")![0], [], storage, policy, small)!;
+        expect(streamed.read).toBeDefined();
+        const reader = streamed.read!; let owner = Memory.load(reader); owner.close(e, storage)!; Memory.store(reader, owner);
+        streamed.close(storage)!;
+        expect(run(c, e, storage, policy, budget, "SELECT count(*) FROM collected")).toBe("257\n");
+        // A text DISTINCT counts on the stored path over a resident projection (the one-row side of constants left the
+        // join), which reads only the columns the count reads: the payloads stay unread (stored.vok residentStep).
+        const distinct = "WITH a AS (SELECT 100 AS top) SELECT count(DISTINCT CASE WHEN collected.id <= a.top THEN 'k' || (collected.id % 7) END) FROM collected, a";
+        expect(run(c, e, storage, policy, budget, distinct)).toBe("7\n");
+    });
+});
+
+test("stored builder charges payload once", () => {
+    let blob = builder({ kind: "blob" }); expect(blob.retainedBytes()).toBe(8);
+    const data: bytes = new Array(524288).fill(119u); blob.add({ kind: "blob", v: data });
+    expect(blob.retainedBytes()).toBe(524304);
+    blob.add({ kind: "null" }); expect(blob.retainedBytes()).toBe(524314);
+    let text = builder({ kind: "text" }); const value = string(data); text.add({ kind: "text", v: value });
+    expect(text.retainedBytes()).toBe(524396);
+    text.add({ kind: "text", v: value }); expect(text.retainedBytes()).toBe(524400);
+    text.add({ kind: "null" }); expect(text.retainedBytes()).toBe(524407);
+});
+test("cached point reads share the statement output and context budgets", () => {
+    withStored(67108864, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE point_budget (id INT PRIMARY KEY, payload TEXT)")).toBe("");
+        expect(run(c, e, storage, policy, budget, "INSERT INTO point_budget VALUES (1, repeat('p', 2048))")).toBe("");
+        const sql = "SELECT payload FROM point_budget WHERE id = $1";
+        const query = parse(sql)![0].query[0]; const params: Vec<Value> = [{kind: "int", v: 1}];
+        c.cacheKey = sql;
+        let warm = c.statementStored(e, parse(sql)![0], params, storage, policy, budget)!;
+        expect(warm.rows.rows.length).toBe(1); warm.close(storage)!;
+        c.tx = e.begin();
+        let small = {...budget, outputRows: 0};
+        let refused = false;
+        try { c.pointRows(e, query, params, storage, policy, small); } catch { refused = true; }
+        expect(refused).toBe(true);
+        small = {...budget, outputBytes: 512};
+        refused = false;
+        try { c.pointRows(e, query, params, storage, policy, small); } catch { refused = true; }
+        expect(refused).toBe(true);
+        small = {...budget, stateBytes: 512};
+        refused = false;
+        try { c.pointRows(e, query, params, storage, policy, small); } catch { refused = true; }
+        expect(refused).toBe(true);
+        const stop = Task.cell<i64>(1); c.deadline.stop = stop;
+        refused = false;
+        try { c.pointRows(e, query, params, storage, policy, budget); } catch { refused = true; }
+        stop.store(0);
+        expect(refused).toBe(true);
+        const found = c.pointRows(e, query, params, storage, policy, budget)!;
+        expect(found.rows[0][0].show()).toBe("p".repeat(2048));
+        e.abandon(c.tx);
+    });
+});
+test("array key reads preserve membership and refuse excess input credit", () => {
+    withStored(67108864, (
+        c: mut Conn, e: mut Engine, storage: mut StorageContext, policy, budget
+    ): void => {
+        expect(run(c, e, storage, policy, budget, "CREATE TABLE array_budget (id BIGINT PRIMARY KEY)")).toBe("");
+        expect(run(c, e, storage, policy, budget, "INSERT INTO array_budget SELECT x FROM generate_series(1,64) x")).toBe("");
+        const sql = "SELECT id FROM array_budget WHERE id = ANY($1::bigint[]) ORDER BY id";
+        c.cacheKey = sql;
+        for (const input of ["{3,3,NULL,-1,999}", "{}", "{2,1,2}"]) {
+            const expected = input === "{}" ? "" : input === "{2,1,2}" ? "1\n2\n" : "3\n";
+            expect(runWith(c, e, storage, policy, budget, sql, [{kind: "text", v: input}])).toBe(expected);
+        }
+        expect(runWith(c, e, storage, policy, budget, sql, [{kind: "null"}])).toBe("");
+        expect(runWith(c, e, storage, policy, budget, sql, [{kind: "text", v: "[0:2]={1,3,5}"}])).toBe("1\n3\n5\n");
+        c.cacheKey = "";
+        expect(runWith(c, e, storage, policy, budget, "SELECT sum(x) FROM unnest($1::bigint[]) x",
+            [{kind: "text", v: "[-3:-1]={1,3,5}"}])).toBe("9\n");
+        c.cacheKey = sql;
+        const large = `{${"1,".repeat(32767)}1}`;
+        const small = {...budget, stateBytes: 4096};
+        const refused = runWith(c, e, storage, policy, small, sql, [{kind: "text", v: large}]);
+        expect(refused.startsWith("error ")).toBe(true);
+        expect(runWith(c, e, storage, policy, budget, sql, [{kind: "text", v: large}])).toBe("1\n");
+        expect(runWith(c, e, storage, policy, budget, sql, [{kind: "text", v: "{bad}"}]).startsWith("error ")).toBe(true);
+        const stop = Task.cell<i64>(1); c.deadline.stop = stop;
+        expect(runWith(c, e, storage, policy, budget, sql, [{kind: "text", v: large}]).includes("administrator command")).toBe(true);
+        stop.store(0);
+        expect(runWith(c, e, storage, policy, budget, sql, [{kind: "text", v: "{4}"}])).toBe("4\n");
+    });
+});
+
+test("stored ops charges chunks and offsets", () => {
+    let ops = operationBatch(); expect(ops.retainedBytes()).toBe(0);
+    const data: bytes = new Array(524288).fill(119u); ops.push({ kind: "put", table: "t", row: [{ kind: "blob", v: data }] });
+    expect(ops.byteLength()).toBe(524303); expect(ops.retainedBytes()).toBe(524455);
+});

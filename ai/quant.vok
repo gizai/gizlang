@@ -1,0 +1,1220 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/quant: the formats of stored weights, apart from the model families and the kernels that run them. A
+// format says how a linear's weights are stored: a codebook of 2 to 8 bits, F8, BF16 or F16, each block of GROUP
+// inputs rotated (Rotation), in the order the matrix cores read it (Quantization); or W4, the checkpoint format of
+// production's H3 (a 16-value codebook, E4M3 group scales, the regular Hadamard of netops' ROTATED); or K4, K6 and K8,
+// a GGUF file's Q4_K, Q6_K and Q8_0 blocks as they are (K formats). This module encodes a format when a model is converted, and
+// decodes it on the host and to the matrix cores' INT8.
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import {writeU16LE, parseInt, joinRanges} from "vok/text";
+import {scaleMin} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "./tensor/core.vok";
+import {Tensor} from "./tensor/core.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {regularSign, regularSource} from "./tensor/kops.vok";
+
+/** The inputs of a linear rotate and share a scale in blocks of this many. */
+export const GROUP: i64 = 128;
+/** The values a regular Hadamard rotation of W4's inputs takes at once (ConvRot's group; netops int8Rows). */
+export const ROTATED: i64 = 256;
+
+// ---- Rotation ------------------------------------------------------------------------
+// Every linear reads its input rotated: x' = H D x / sqrt(128) on each block of 128 values, H the Walsh-Hadamard
+// matrix and D a fixed diagonal of signs. The rotation is orthogonal, so W x = (W D H / sqrt(128)) x': the converter
+// stores each row's blocks rotated the same way. It spreads outliers over the block, so few codebook values suffice.
+
+/** The signs of D: fixed, the same for every block of every model. */
+export function signs(): Vec<f32> {
+    let out: Vec<f32> = []; let s = 0x9E3779B97F4A7C15u;
+    for (const i of range(0, GROUP)) {
+        s = s ^ (s >> 12u);
+        s = s ^ (s << 25u);
+        s = s ^ (s >> 27u);
+        if ((s.wrappingMul(2685821657736338717u) >> 63u) === 1u) { out.push(-1); } else { out.push(1); }
+    }
+    return out;
+}
+/** Rotates v[at, at + n) in place, n the length of d (a power of 2): H D v / sqrt(n). */
+export function rotate(v: mut Vec<f32>, at: i64, d: Vec<f32>): void {
+    const n = d.length;
+    for (const i of range(0, n)) { v[at + i] = v[at + i] * d[i]; }
+    Math.hadamard(v, at, n);
+    const scale = 1 / sqrt(f64(n));
+    for (const i of range(0, n)) { v[at + i] = v[at + i] * scale; }
+}
+/** Rotates each block of GROUP of v[at, at + width) in place by the signs d. */
+export function rotateBlocks(v: mut Vec<f32>, at: i64, width: i64, d: Vec<f32>): void {
+    for (const b of range(0, width / GROUP)) { rotate(v, at + b * GROUP, d); }
+}
+
+// ---- Formats ---------------------------------------------------------------------------
+// A linear's weights are in one format, an axis apart from the model's family (Arch) and from the kernels:
+//   2 to 8     a codebook of 2^bits values with a scale for each row of each 128 inputs (Quantization)
+//   F8         FP8 E4M3 values with the same scales (each block's largest value at 448)
+//   BF16, F16  the values as they are
+// Every format keeps the layout of Quantization, a value a code of the format's width (codeBits), so one kernel reads
+// each: a code becomes its value by the codebook or by its float bits. The stored codes tensor carries the format: U8
+// codes with a book, or BF16, F16 or F8_E4M3 values.
+
+/** The format of dense bfloat16 values (see Formats); formats 2 to 8 are codebooks of that many bits. */
+export const BF16: i64 = 16;
+/** The format of dense IEEE half-precision values. */
+export const F16: i64 = 17;
+/** The format of FP8 E4M3 values with block scales. */
+export const F8: i64 = 18;
+/** The format of NVFP4: E2M1 values with an E4M3 scale for each 16 inputs and a scale for each row (NV4). */
+export const NV4: i64 = 19;
+/** The format of OCP MXFP4: E2M1 values with a UE8M0 power-of-2 scale for each 32 inputs, no row scale (MX4). */
+export const MX4: i64 = 24;
+/** The format of 2D-VQ 1.5-bit lattice weights: 3-bit indices into 8 learned 2D centroids `(x, y)` per adjacent pair
+ * (3 U32 words per lane per 128-K group = 1.50 bpw codes + 0.125 bpw F16 scale = 1.625 bpw). */
+export const VQ15: i64 = 25;
+/** Whether f is an E2M1 4-bit floating-point format (NV4 or MX4). */
+export function isFp4(f: i64): bool { return f === NV4 || f === MX4; }
+/** Whether f is the 2D-VQ 1.5-bit lattice format (`VQ15`). */
+export function isVq15(f: i64): bool { return f === VQ15; }
+/** Whether f is a format. */
+export function isFormat(f: i64): bool {
+    return (f >= 2 && f <= 8) || f === BF16 || f === F16 || f === F8 || f === NV4 || f === MX4 || f === VQ15;
+}
+/** The name of format f as people name it (the CLI's --weights, NAME:FORMAT and a Vok package's branch): cb2 to cb8
+ * (codebooks), bf16, f16, fp8, fp4, mxfp4, vq1.5, and GGUF's own q4_k, q6_k and q8_0. */
+export function formatName(f: i64): string {
+    if (f === K4) { return "q4_k"; }
+    if (f === K6) { return "q6_k"; }
+    if (f === K8) { return "q8_0"; }
+    if (f === F8) { return "fp8"; }
+    if (f === NV4) { return "fp4"; }
+    if (f === MX4) { return "mxfp4"; }
+    if (f === VQ15) { return "vq1.5"; }
+    if (f <= 8) { return `cb${f}`; }
+    return formatKey(f);
+}
+/** The token of format f in a file: a linear's QuantSpec, a conversion's cache key and folder. These are the names the
+ * formats had before formatName, and they stay: a Vok file of version 1 and every cached conversion keep them. */
+export function formatKey(f: i64): string {
+    if (f === K4) { return "k4"; }
+    if (f === K6) { return "k6"; }
+    if (f === K8) { return "k8"; }
+    if (f === BF16) { return "bf16"; }
+    if (f === F16) { return "f16"; }
+    if (f === F8) { return "f8"; }
+    if (f === NV4) { return "nv4"; }
+    if (f === MX4) { return "mx4"; }
+    if (f === VQ15) { return "vq15"; }
+    return `q${f}`;
+}
+/** The format of `name`: its formatName, its formatKey (the name before, still taken), or a number of codebook bits. */
+export function parseFormat(name: string): Option<i64> {
+    for (const f of [2, 3, 4, 5, 6, 7, 8, BF16, F16, F8, NV4, MX4, VQ15]) {
+        if (name === formatName(f) || name === formatKey(f) || name === `${f}` && f <= 8) { return f; }
+    }
+    return undefined;
+}
+/** The bits of a code of format f (for VQ15: 3 bits per weight pair = 1.5 bpw). */
+export function codeBits(f: i64): i64 {
+    if (f === K4 || isFp4(f)) { return 4; }
+    if (f === K6) { return 6; }
+    if (f === K8) { return 8; }
+    if (f === VQ15) { return 3; }
+    if (isFloat(f)) { return 16; }
+    if (f === F8) { return 8; }
+    return f;
+}
+/** Whether format f has an F16 scale for each row of each block of GROUP inputs (a codebook or F8). */
+export function scaled(f: i64): bool { return f !== BF16 && f !== F16 && !isFp4(f) && !isK(f); }
+/** The safetensors dtype of format f's codes. */
+export function dtypeOf(f: i64): string {
+    if (f === BF16) { return "BF16"; }
+    if (f === F16) { return "F16"; }
+    if (f === F8) { return "F8_E4M3"; }
+    return "U8";
+}
+/** The value of code c of format f, on the host: a codebook's from `book`. */
+export function hostValue(f: i64, book: Vec<f32>, c: i64): f64 {
+    if (f === BF16) { return Math.bf16Value(u64(c)); }
+    if (f === F16) { return Math.halfValue(u64(c)); }
+    if (f === F8) { return Math.e4m3Value(u64(c)); }
+    if (isFp4(f)) { return e2m1(c); }
+    return f64(book[c]);
+}
+
+// ---- Quantization ----------------------------------------------------------------------
+// A linear of n rows and k inputs (n padded to 16, k to 128) is stored as three tensors:
+//   NAME.codes  U8  [n/16, k/64, 128 bits]: a chunk of 16 rows by 64 inputs is 32 lanes of 32 codes, lane l holding
+//               the codes of its four 16x16 tiles in the order of the m16n8k16 A fragment, with the inputs of each
+//               tile relabeled so a lane's four columns are adjacent: for lane l (g = l / 4, q = l % 4) and value
+//               j (0..7) of tile t, the row is g + 8 ((j >> 1) & 1) and the input 16 t + 4 q + (j & 1) + 2 (j >> 2).
+//               Code v = 8 t + j of a lane sits at bit v bits of the lane's 4 bits bytes, little-endian.
+//   NAME.scales F16 [n/16, k/128, 16]: the scale of each row of each block of 128 inputs.
+//   NAME.book   F32 [2^bits]: the codebook, sorted.
+// A weight is book[code] * scale.
+
+/** The row (0..15) of value j of a lane in group g. */
+export function tileRow(g: i64, j: i64): i64 { return g + 8 * ((j >> 1) & 1); }
+/** The input (0..15 within its tile) of value j of a lane at q. */
+export function tileCol(q: i64, j: i64): i64 { return 4 * q + (j & 1) + 2 * (j >> 2); }
+/** In a kernel, the inverse of tileRow and tileCol: the place, among 16 rows' codes in the order of Quantization, of
+ * the code of row `rr` (0..15) at input `c`. The one other spelling of the layout (laneOrder and halfCodes use the two). */
+export function laneSpot(k: mut Kernel, rr: i64, c: i64): i64 {
+    const cc = k.urem(c, k.long(64)); const col = k.urem(cc, k.long(16)); const rem = k.urem(col, k.long(4));
+    const j = k.add(k.add(k.urem(rem, k.long(2)), k.mul(k.long(2), k.udiv(rr, k.long(8)))), k.mul(k.long(4), k.udiv(rem, k.long(2))));
+    const lane = k.add(k.mul(k.urem(rr, k.long(8)), k.long(4)), k.udiv(col, k.long(4)));
+    return k.add(k.mul(k.add(k.mul(k.add(k.mul(k.udiv(c, k.long(64)), k.long(32)), lane), k.long(4)), k.udiv(cc, k.long(16))), k.long(8)), j);
+}
+/** N rounded up to a multiple of M. */
+export function roundUp(n: i64, m: i64): i64 { return (n + m - 1) / m * m; }
+
+/** The decision points between the sorted codebook's neighbors, padded to a multiple of 16 with a value above all. */
+export function thresholdsOf(book: Vec<f64>): Vec<f32> {
+    let out: Vec<f32> = [];
+    for (const i of range(1, book.length)) { out.push((book[i - 1] + book[i]) * 0.5); }
+    while (out.length % 16 !== 0) { out.push(3.0e38); }
+    return out;
+}
+/** The index of the codebook value nearest x: how many decision points lie below it, 16 at a step. */
+function nearest(th: Vec<f32>, x: f64): i64 {
+    const v = f32x16(x); let n: i64 = 0; let i: i64 = 0;
+    while (i < th.length) { n += bitmask(f32x16(th, i) < v).countOnes(); i += 16; }
+    return n;
+}
+/** A codebook of 2^bits values for the samples (sorted): Lloyd's algorithm in one dimension, where each value's
+ * samples are a run of the sorted list, started evenly spaced over the samples' range. (Started at the quantiles,
+ * the tails keep wide cells: at 8 bits the error of normal samples is 1.9 times the even start's.) */
+export function bookOf(sorted: Vec<f64>, bits: i64): Vec<f64> {
+    const size = 1 << bits; const n = sorted.length;
+    let prefix: Vec<f64> = new Array(n + 1).fill(0.0);
+    for (const i of range(0, n)) { prefix[i + 1] = prefix[i] + sorted[i]; }
+    let book: Vec<f64> = [];
+    for (const i of range(0, size)) { book.push(sorted[0] + (sorted[n - 1] - sorted[0]) * (f64(i) + 0.5) / f64(size)); }
+    for (const round of range(0, 40)) {
+        let lo: i64 = 0;
+        let next: Vec<f64> = [];
+        for (const i of range(0, size)) {
+            let hi = n;
+            if (i + 1 < size) { hi = sorted.lowerBound((book[i] + book[i + 1]) * 0.5); }
+            if (hi > lo) { next.push((prefix[hi] - prefix[lo]) / f64(hi - lo)); } else { next.push(book[i]); }
+            lo = Math.maxI64(lo, hi);
+        }
+        book = next;
+    }
+    return book;
+}
+/** A row-block's codes and scales, as the file holds them. */
+export type Packed = { codes: bytes; scales: bytes; };
+/** Host panels: each four-input tile holds 16 fields, one per output row, of four Q4 or Q6 codes in consecutive
+ * input columns. Replace the lane layout once at CPU load; keep no second copy of the codes. */
+export function hostCodes(codes: bytes, n: i64, k: i64, bits: i64 = 4): bytes {
+    assert((bits === 4 || bits === 6) && n >= 0 && n % 16 === 0 && k >= 0 && k % GROUP === 0 && codes.length === n * k / 8 * bits);
+    if (codes.length === 0) { return b""; }
+    const rowBytes = k * 2 * bits; const blocks = n / 16;
+    // Complete row blocks are independent. Keep at least 1 MiB per task so small projections stay on their caller.
+    const band = Task.share(blocks, (1048576 + rowBytes - 1) / rowBytes);
+    const parts = Task.parallel((blocks + band - 1) / band, (part: i64): bytes => {
+        const first = part * band; const last = Math.minI64(blocks, first + band);
+        let out: bytes = new Array<u8>((last - first) * rowBytes).fill(0u);
+        for (const rb of range(first, last)) { for (let p: i64 = 0; p < k; p += 4) {
+            const dst = ((rb - first) * (k / 4) + p / 4) * 8 * bits;
+            const src = (rb * (k / 64) + p / 64) * 128 * bits + (p % 16) / 4 * 4 * bits + (p % 64) / 16 * bits;
+            const word = hostWords(codes, src, 16 * bits);
+            if (bits === 4) {
+                const a = u16x8((word & 255u) | ((word >> 8u) & 65280u));
+                const b = u16x8(((word >> 8u) & 255u) | ((word >> 16u) & 65280u));
+                out[dst] = shuffle(a, b, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            } else {
+                const tail = hostWords(codes, src + 2, 16 * bits);
+                const a = (word & 4095u) | (((tail >> 8u) & 4095u) << 12u);
+                const b = ((word >> 12u) & 4095u) | ((tail >> 20u) << 12u);
+                out[dst] = shuffle(u8x32(a), u8x32(b), [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 28, 29, 30, 32, 33, 34, 36, 37, 38, 40, 41]);
+                out[dst + 32] = shuffle(u8x32(b), [10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 28, 29, 30]);
+            }
+        } }
+        return out;
+    });
+    if (parts.length === 1) { return parts[0]; }
+    let spans: Vec<i64> = [];
+    for (const part of parts) { spans.push(0); spans.push(part.length); }
+    return joinRanges(b"", parts, spans);
+}
+/** Eight independent bounded words; every output panel reuses these row pairs. */
+function hostWords(codes: bytes, at: i64, stride: i64): u32x8 {
+    return u32x8([codes.readU32LE(at), codes.readU32LE(at + stride), codes.readU32LE(at + 2 * stride),
+        codes.readU32LE(at + 3 * stride), codes.readU32LE(at + 4 * stride), codes.readU32LE(at + 5 * stride),
+        codes.readU32LE(at + 6 * stride), codes.readU32LE(at + 7 * stride)]);
+}
+/** Importance-weighted 1D Lloyd-Max codebook of `2^bits` centroids: minimizes `sum_i w_i * (x_i - c_k)^2` using
+ * diagonal Hessian (`imatrix`) weights when `weights` is non-empty, else delegates to unweighted `bookOf`. */
+export function bookOfWeighted(samples: Vec<f64>, weights: Vec<f64>, bits: i64): Vec<f64> {
+    if (weights.length !== samples.length || samples.length === 0) {
+        let s = samples.slice(0, samples.length);
+        if (s.length === 0) { s.push(0.0); }
+        s.sort((a, b) => a < b);
+        return bookOf(s, bits);
+    }
+    const size = 1 << bits; const n = samples.length;
+    let lo = samples[0]; let hi = samples[0];
+    for (const v of samples) { if (v < lo) { lo = v; } if (v > hi) { hi = v; } }
+    let book: Vec<f64> = [];
+    for (const i of range(0, size)) { book.push(lo + (hi - lo) * (f64(i) + 0.5) / f64(size)); }
+    for (const _round of range(0, 32)) {
+        let num: Vec<f64> = new Array(size).fill(0.0);
+        let den: Vec<f64> = new Array(size).fill(0.0);
+        for (const i of range(0, n)) {
+            const x = samples[i]; const w = Math.max(weights[i], 1.0e-12);
+            let best: i64 = 0; let bestD = Math.abs(x - book[0]);
+            for (const c of range(1, size)) {
+                const d = Math.abs(x - book[c]);
+                if (d < bestD) { bestD = d; best = c; }
+            }
+            num[best] += w * x; den[best] += w;
+        }
+        for (const c of range(0, size)) {
+            if (den[c] > 0.0) { book[c] = num[c] / den[c]; }
+        }
+    }
+    book.sort((a, b) => a < b);
+    return book;
+}
+
+/** Importance-weighted 2D Lloyd-Max codebook of 8 centroids (`16` floats: `[x0, y0, ..., x7, y7]`) for `VQ15`
+ * (1.625 bpw 2D lattice vector quantization). Initialized on the symmetric octagonal/ternary 2D ring. */
+export function book2DOf(xs: Vec<f64>, ys: Vec<f64>, weights: Vec<f64> = []): Vec<f64> {
+    let book: Vec<f64> = [
+        -1.0, -1.0, -1.0, 0.0, -1.0, 1.0, 0.0, -1.0,
+         0.0,  1.0,  1.0, -1.0,  1.0, 0.0,  1.0, 1.0
+    ];
+    const n = Math.minI64(xs.length, ys.length);
+    if (n === 0) { return book; }
+    const useW = weights.length === n;
+    for (const _round of range(0, 24)) {
+        let sx: Vec<f64> = new Array(8).fill(0.0);
+        let sy: Vec<f64> = new Array(8).fill(0.0);
+        let sw: Vec<f64> = new Array(8).fill(0.0);
+        for (const i of range(0, n)) {
+            const x = xs[i]; const y = ys[i]; const w = useW ? Math.max(weights[i], 1.0e-12) : 1.0;
+            let best: i64 = 0; let bestD = 1.0e300;
+            for (const c of range(0, 8)) {
+                const dx = x - book[2 * c]; const dy = y - book[2 * c + 1];
+                const d = dx * dx + dy * dy;
+                if (d < bestD) { bestD = d; best = c; }
+            }
+            sx[best] += w * x; sy[best] += w * y; sw[best] += w;
+        }
+        for (const c of range(0, 8)) {
+            if (sw[c] > 0.0) { book[2 * c] = sx[c] / sw[c]; book[2 * c + 1] = sy[c] / sw[c]; }
+        }
+    }
+    return book;
+}
+
+/** Nearest 2D centroid index (0..7) in `book[16]` minimizing weighted squared distance to `(x, y)`. */
+function nearest2D(book: Vec<f64>, x: f64, y: f64, wx: f64, wy: f64): i64 {
+    let best: i64 = 0; let bestD = 1.0e300;
+    for (const c of range(0, 8)) {
+        const dx = x - book[2 * c]; const dy = y - book[2 * c + 1];
+        const d = wx * dx * dx + wy * dy * dy;
+        if (d < bestD) { bestD = d; best = c; }
+    }
+    return best;
+}
+
+/** Quantizes 16 rows of k inputs into `VQ15` (`1.625 bpw` 2D lattice VQ): 3 U32 words per lane per 128-K group
+ * (384 bytes/block) + F16 per-128 block scales, with optional diagonal Hessian (`imatrix`) column importance weights. */
+export function vq15Packed(
+    rows: Vec<f32>, at: i64, count: i64, k: i64, book: Vec<f64>, d: Vec<f32>, importance: Vec<f64> = []
+): Packed {
+    const width = roundUp(k, GROUP); const groups = width / GROUP;
+    const v = rotatedRows(rows, at, count, k, d);
+    const hasImp = importance.length >= k;
+    let scales: bytes = b"";
+    let chosen: Vec<f64> = new Array(16 * groups).fill(0.0);
+    let pairCodes: Vec<i64> = new Array(16 * (width / 2)).fill(0);
+    for (const r of range(0, 16)) {
+        for (const b of range(0, groups)) {
+            const base = r * width + b * GROUP;
+            let sum = 0.0; let wSum = 0.0;
+            for (const i of range(0, GROUP)) {
+                const col = b * GROUP + i;
+                const wi = hasImp && col < k ? Math.max(importance[col], 1.0e-12) : 1.0;
+                const vv = f64(v[base + i]);
+                sum += wi * vv * vv; wSum += wi;
+            }
+            let s = wSum > 0.0 ? sqrt(sum / wSum) : 0.0;
+            if (s > 0.0) {
+                for (const _round of range(0, 2)) {
+                    let xy = 0.0; let yy = 0.0;
+                    for (let p: i64 = 0; p < GROUP; p += 2) {
+                        const c0 = b * GROUP + p; const c1 = c0 + 1;
+                        const w0 = hasImp && c0 < k ? Math.max(importance[c0], 1.0e-12) : 1.0;
+                        const w1 = hasImp && c1 < k ? Math.max(importance[c1], 1.0e-12) : 1.0;
+                        const v0 = f64(v[base + p]); const v1 = f64(v[base + p + 1]);
+                        const ci = nearest2D(book, v0 / s, v1 / s, w0, w1);
+                        const bx = book[2 * ci]; const by = book[2 * ci + 1];
+                        xy += w0 * v0 * bx + w1 * v1 * by;
+                        yy += w0 * bx * bx + w1 * by * by;
+                    }
+                    if (xy > 0.0 && yy > 0.0) { s = xy / yy; }
+                }
+            }
+            s = Math.halfValue(Math.halfBits(s));
+            chosen[r * groups + b] = s;
+            for (let p: i64 = 0; p < GROUP; p += 2) {
+                const c0 = b * GROUP + p; const c1 = c0 + 1;
+                const w0 = hasImp && c0 < k ? Math.max(importance[c0], 1.0e-12) : 1.0;
+                const w1 = hasImp && c1 < k ? Math.max(importance[c1], 1.0e-12) : 1.0;
+                const v0 = s > 0.0 ? f64(v[base + p]) / s : 0.0;
+                const v1 = s > 0.0 ? f64(v[base + p + 1]) / s : 0.0;
+                pairCodes[r * (width / 2) + (b * GROUP + p) / 2] = nearest2D(book, v0, v1, w0, w1);
+            }
+        }
+    }
+    for (const b of range(0, groups)) {
+        for (const r of range(0, 16)) { writeU16LE(scales, Math.halfBits(chosen[r * groups + b])); }
+    }
+    // Pack 32 lanes x 32 3-bit pair indices = 96 bits = 3 U32 words/lane (384 bytes per 16x128 group).
+    let codes: bytes = b"";
+    for (const grp of range(0, groups)) {
+        for (const lane of range(0, 32)) {
+            const g = lane / 4; const q = lane % 4;
+            let w0 = 0u; let w1 = 0u; let w2 = 0u;
+            let idx: i64 = 0;
+            for (const half of range(0, 2)) {
+                const cBase = grp * 128 + half * 64;
+                for (const t of range(0, 4)) {
+                    for (const p of range(0, 4)) {
+                        const j0 = 2 * p;
+                        const r = tileRow(g, j0); const col = cBase + 16 * t + tileCol(q, j0);
+                        const code = u64(pairCodes[r * (width / 2) + col / 2]) & 7u;
+                        const bit = idx * 3;
+                        const wi = bit / 32; const sh = u64(bit % 32);
+                        if (wi === 0) {
+                            w0 = w0 | ((code << sh) & 0xFFFFFFFFu);
+                            if (bit % 32 > 29) { w1 = w1 | (code >> (32u - sh)); }
+                        } else if (wi === 1) {
+                            w1 = w1 | ((code << sh) & 0xFFFFFFFFu);
+                            if (bit % 32 > 29) { w2 = w2 | (code >> (32u - sh)); }
+                        } else {
+                            w2 = w2 | ((code << sh) & 0xFFFFFFFFu);
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+            for (const w of [w0, w1, w2]) {
+                codes.push(w & 255u); codes.push((w >> 8u) & 255u);
+                codes.push((w >> 16u) & 255u); codes.push((w >> 24u) & 255u);
+            }
+        }
+    }
+    return { codes: codes, scales: scales };
+}
+
+/** Quantizes 16 rows of k inputs (rows[at..], row after row; missing rows are zero) to `book`: each row's blocks
+ * rotated, then for each block of 128 a scale found by alternating the nearest codes and (optionally importance-weighted)
+ * least-squares scale, with 3-point scale polish for ultra-low-bit (`bits <= 3`) formats. */
+const LOWBIT_SCALE_GRID: Vec<f64> = [0.92, 0.96, 0.98, 1.0, 1.02, 1.04, 1.08];
+export function packed(
+    rows: Vec<f32>, at: i64, count: i64, k: i64, book: Vec<f64>, th: Vec<f32>, bits: i64, d: Vec<f32>,
+    importance: Vec<f64> = []
+): Packed {
+    const width = roundUp(k, GROUP); const groups = width / GROUP;
+    const v = rotatedRows(rows, at, count, k, d);
+    const hasImp = importance.length >= k;
+    const rounds = bits <= 3 ? 5 : 3;
+    const fastQ2 = bits === 2 && !hasImp && book.length === 4 && th.length >= 3;
+    const t0 = fastQ2 ? f64(th[0]) : 0.0; const t1 = fastQ2 ? f64(th[1]) : 0.0; const t2 = fastQ2 ? f64(th[2]) : 0.0;
+    const b0 = fastQ2 ? book[0] : 0.0; const b1 = fastQ2 ? book[1] : 0.0;
+    const b2 = fastQ2 ? book[2] : 0.0; const b3 = fastQ2 ? book[3] : 0.0;
+    const b0sq = b0 * b0; const b1sq = b1 * b1; const b2sq = b2 * b2; const b3sq = b3 * b3;
+    let codes: Vec<i64> = new Array(16 * width).fill(0);
+    let scales: bytes = b"";
+    let chosen: Vec<f64> = new Array(16 * groups).fill(0.0);
+    for (const r of range(0, 16)) {
+        for (const b of range(0, groups)) {
+            const base = r * width + b * GROUP;
+            let sum = 0.0; let wSum = 0.0;
+            if (fastQ2) {
+                for (const i of range(0, GROUP)) { const xv = f64(v[base + i]); sum += xv * xv; }
+                let s = sqrt(sum / f64(GROUP));
+                if (s > 0.0) {
+                    for (const _round of range(0, rounds)) {
+                        const m0 = t0 * s; const m1 = t1 * s; const m2 = t2 * s;
+                        let xy = 0.0; let yy = 0.0;
+                        for (const i of range(0, GROUP)) {
+                            const xv = f64(v[base + i]);
+                            if (xv <= m1) {
+                                if (xv <= m0) { xy += xv * b0; yy += b0sq; }
+                                else { xy += xv * b1; yy += b1sq; }
+                            } else {
+                                if (xv <= m2) { xy += xv * b2; yy += b2sq; }
+                                else { xy += xv * b3; yy += b3sq; }
+                            }
+                        }
+                        if (xy <= 0.0 || yy <= 0.0) { break; }
+                        const next = xy / yy;
+                        if (next === s) { break; }
+                        s = next;
+                    }
+                    let bestS = s; let bestErr = 1.0e300;
+                    for (const mul of LOWBIT_SCALE_GRID) {
+                        const cand = Math.halfValue(Math.halfBits(s * mul));
+                        if (cand <= 0.0) { continue; }
+                        const m0 = t0 * cand; const m1 = t1 * cand; const m2 = t2 * cand;
+                        const c0 = b0 * cand; const c1 = b1 * cand; const c2 = b2 * cand; const c3 = b3 * cand;
+                        let err = 0.0;
+                        for (const i of range(0, GROUP)) {
+                            const xv = f64(v[base + i]);
+                            const diff = xv <= m1 ? (xv <= m0 ? xv - c0 : xv - c1) : (xv <= m2 ? xv - c2 : xv - c3);
+                            err += diff * diff;
+                        }
+                        if (err < bestErr) { bestErr = err; bestS = cand; }
+                    }
+                    s = bestS;
+                }
+                s = Math.halfValue(Math.halfBits(s));
+                chosen[r * groups + b] = s;
+                if (s > 0.0) {
+                    const m0 = t0 * s; const m1 = t1 * s; const m2 = t2 * s;
+                    for (const i of range(0, GROUP)) {
+                        const xv = f64(v[base + i]);
+                        codes[base + i] = xv <= m1 ? (xv <= m0 ? 0 : 1) : (xv <= m2 ? 2 : 3);
+                    }
+                } else {
+                    const zc = nearest(th, 0.0);
+                    for (const i of range(0, GROUP)) { codes[base + i] = zc; }
+                }
+                continue;
+            }
+            for (const i of range(0, GROUP)) {
+                const col = b * GROUP + i;
+                const wi = hasImp && col < k ? Math.max(importance[col], 1.0e-12) : 1.0;
+                sum += wi * v[base + i] * v[base + i]; wSum += wi;
+            }
+            let s = wSum > 0.0 ? sqrt(sum / wSum) : 0.0;
+            if (s > 0.0) {
+                for (const _round of range(0, rounds)) {
+                    const invS = 1.0 / s;
+                    let xy = 0.0; let yy = 0.0;
+                    for (const i of range(0, GROUP)) {
+                        const col = b * GROUP + i;
+                        const wi = hasImp && col < k ? Math.max(importance[col], 1.0e-12) : 1.0;
+                        const y = book[nearest(th, v[base + i] * invS)];
+                        xy += wi * v[base + i] * y;
+                        yy += wi * y * y;
+                    }
+                    if (xy > 0.0 && yy > 0.0) { s = xy / yy; }
+                }
+                if (bits <= 3) {
+                    let bestS = s; let bestErr = 1.0e300;
+                    for (const mul of LOWBIT_SCALE_GRID) {
+                        const cand = Math.halfValue(Math.halfBits(s * mul));
+                        if (cand <= 0.0) { continue; }
+                        const invC = 1.0 / cand;
+                        let err = 0.0;
+                        for (const i of range(0, GROUP)) {
+                            const col = b * GROUP + i;
+                            const wi = hasImp && col < k ? Math.max(importance[col], 1.0e-12) : 1.0;
+                            const diff = f64(v[base + i]) - book[nearest(th, v[base + i] * invC)] * cand;
+                            err += wi * diff * diff;
+                        }
+                        if (err < bestErr) { bestErr = err; bestS = cand; }
+                    }
+                    s = bestS;
+                }
+            }
+            s = Math.halfValue(Math.halfBits(s));
+            chosen[r * groups + b] = s;
+            const invS = s > 0.0 ? 1.0 / s : 0.0;
+            const zc = nearest(th, 0.0);
+            for (const i of range(0, GROUP)) {
+                codes[base + i] = s > 0.0 ? nearest(th, v[base + i] * invS) : zc;
+            }
+        }
+    }
+    for (const b of range(0, groups)) {
+        for (const r of range(0, 16)) { writeU16LE(scales, Math.halfBits(chosen[r * groups + b])); }
+    }
+    return { codes: laneOrder(codes, width, bits), scales: scales };
+}
+/** 16 rows of k inputs (rows[at..], row after row; missing rows are zero), each block of GROUP rotated by the signs d
+ * (none: as they are), `width` apart. */
+function rotatedRows(rows: Vec<f32>, at: i64, count: i64, k: i64, d: Vec<f32>): Vec<f32> {
+    const width = roundUp(k, GROUP);
+    let v: Vec<f32> = new Array(16 * width).fill(0.0);
+    for (const r of range(0, Math.minI64(count, 16))) {
+        for (const c of range(0, k)) { v[r * width + c] = rows[at + r * k + c]; }
+        if (d.length > 0) { rotateBlocks(v, r * width, width, d); }
+    }
+    return v;
+}
+/** The order of Quantization over 16 rows of `width` codes: at place p (lane after lane of each 64 columns, 32 codes a
+ * lane), the code's row times `width` plus its column. The one walk of the packers. */
+function laneIndices(width: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const chunk of range(0, width / 64)) { for (const lane of range(0, 32)) { for (const t of range(0, 4)) { for (const j of range(0, 8)) {
+        out.push(tileRow(lane / 4, j) * width + chunk * 64 + 16 * t + tileCol(lane % 4, j));
+    } } } }
+    return out;
+}
+/** The codes of 16 rows (`width` apart) in the order of Quantization, `bits` each (a lane's codes fill whole bytes).
+ * Streams directly into a pre-sized output buffer with zero intermediate index-array allocation. */
+function laneOrder(codes: Vec<i64>, width: i64, bits: i64): bytes {
+    let out: bytes = new Array<u8>(2 * width * bits).fill(0u);
+    let pos: i64 = 0;
+    if (bits === 2) {
+        for (const chunk of range(0, width / 64)) {
+            const cBase = chunk * 64;
+            for (const lane of range(0, 32)) {
+                const g = lane / 4; const q = lane % 4;
+                const r0 = g * width; const r1 = (g + 8) * width;
+                const col0 = cBase + 4 * q;
+                for (const t of range(0, 4)) {
+                    const col = col0 + 16 * t;
+                    const b0 = u64(codes[r0 + col]) | (u64(codes[r0 + col + 1]) << 2u)
+                        | (u64(codes[r1 + col]) << 4u) | (u64(codes[r1 + col + 1]) << 6u);
+                    const b1 = u64(codes[r0 + col + 2]) | (u64(codes[r0 + col + 3]) << 2u)
+                        | (u64(codes[r1 + col + 2]) << 4u) | (u64(codes[r1 + col + 3]) << 6u);
+                    out[pos] = b0; out[pos + 1] = b1; pos += 2;
+                }
+            }
+        }
+        return out;
+    }
+    let acc = 0u; let filledBits = 0u;
+    for (const chunk of range(0, width / 64)) {
+        const cBase = chunk * 64;
+        for (const lane of range(0, 32)) {
+            const g = lane / 4; const q = lane % 4;
+            for (const t of range(0, 4)) {
+                for (const j of range(0, 8)) {
+                    const idx = tileRow(g, j) * width + cBase + 16 * t + tileCol(q, j);
+                    acc = acc | (u64(codes[idx]) << filledBits); filledBits += u64(bits);
+                    while (filledBits >= 8u) { out[pos] = acc & 255u; pos += 1; acc = acc >> 8u; filledBits -= 8u; }
+                }
+            }
+        }
+    }
+    return out;
+}
+/** 16 rows of k inputs, unrotated, as BF16 or F16 codes in the order of Quantization (laneOrder's at 16 bits): each
+ * code's two bytes written in its place. Through laneOrder's codes and bits, a refresh of a 112M model's linears
+ * took a quarter of a GRPO run's host time (11/16). */
+function halfCodes(rows: Vec<f32>, at: i64, count: i64, k: i64, f: i64): bytes {
+    const width = k % 64 === 0 ? k : roundUp(k, GROUP); const n = Math.minI64(count, 16);
+    let out: bytes = new Array<u8>(32 * width).fill(0u);
+    let p: i64 = 0;
+    for (const i of laneIndices(width)) {
+        const r = i / width; const c = i % width;
+        if (r < n && c < k) {
+            const v = f64(rows[at + r * k + c]);
+            const h = f === F16 ? Math.halfBits(v) : Math.bf16Bits(v);
+            out[p] = h & 255u; out[p + 1] = h >> 8u;
+        }
+        p += 2;
+    }
+    return out;
+}
+/** 16 rows of k inputs in F8 from an FP8 checkpoint's `count` rows (missing rows are zero) without re-quantizing E4M3 codes:
+ * `e4m3` is k bytes a row; uses per-`(row, 128-K group)` `blockUnits` when provided (128x128 block-scaled FP8), else `units[r]`. */
+export function f8Packed(e4m3: bytes, units: Vec<f64>, count: i64, k: i64, blockUnits: Vec<f64> = []): Packed {
+    const width = k % 64 === 0 ? k : roundUp(k, GROUP); const groups = (width + GROUP - 1) / GROUP; const rows = Math.minI64(count, 16);
+    const hasBlock = blockUnits.length >= rows * groups;
+    let codes: Vec<i64> = new Array(16 * width).fill(0);
+    for (const r of range(0, rows)) { for (const c of range(0, k)) { codes[r * width + c] = i64(e4m3[r * k + c]); } }
+    let scales: bytes = b"";
+    for (const b of range(0, groups)) {
+        for (const r of range(0, 16)) {
+            const sc = r < rows ? (hasBlock ? blockUnits[r * groups + b] : units[r]) : 1.0;
+            writeU16LE(scales, Math.halfBits(sc));
+        }
+    }
+    return { codes: laneOrder(codes, width, 8), scales: scales };
+}
+/** 16 rows of k inputs (as `packed`) in dense format f: each row's blocks rotated, then with F8 each block scaled so its
+ * largest value is 448. */
+export function densePacked(rows: Vec<f32>, at: i64, count: i64, k: i64, f: i64, d: Vec<f32>): Packed {
+    if (isFloat(f) && d.length === 0) { return { codes: halfCodes(rows, at, count, k, f), scales: b"" }; }
+    const width = d.length === 0 && k % 64 === 0 ? k : roundUp(k, GROUP); const groups = (width + GROUP - 1) / GROUP;
+    const v = rotatedRows(rows, at, count, k, d);
+    const vWidth = roundUp(k, GROUP);
+    let codes: Vec<i64> = new Array(16 * width).fill(0);
+    let chosen: Vec<f64> = new Array(16 * groups).fill(1.0);
+    for (const r of range(0, 16)) {
+        for (const b of range(0, groups)) {
+            const base = r * vWidth + b * GROUP;
+            const cBase = r * width + b * GROUP;
+            const span = Math.minI64(GROUP, width - b * GROUP);
+            if (f === F8) {
+                let most = 0.0;
+                for (const i of range(0, span)) {
+                    const x = v[base + i] < 0 ? -v[base + i] : v[base + i];
+                    if (x > most) { most = x; }
+                }
+                let s = Math.halfValue(Math.halfBits(most / 448));
+                if (s === 0) { s = 1; }
+                chosen[r * groups + b] = s;
+                for (const i of range(0, span)) { codes[cBase + i] = i64(Math.e4m3Bits(v[base + i] / s)); }
+            } else if (f === F16) {
+                for (const i of range(0, span)) { codes[cBase + i] = i64(Math.halfBits(v[base + i])); }
+            } else {
+                for (const i of range(0, span)) {
+                    codes[cBase + i] = i64(Math.bf16Bits(v[base + i]));
+                }
+            }
+        }
+    }
+    let scales: bytes = b"";
+    if (f === F8) {
+        for (const b of range(0, groups)) {
+            for (const r of range(0, 16)) { writeU16LE(scales, Math.halfBits(chosen[r * groups + b])); }
+        }
+    }
+    return { codes: laneOrder(codes, width, codeBits(f)), scales: scales };
+}
+
+// ---- K formats ----------------------------------------------------------------------------
+// K4 and K6 keep a GGUF file's Q4_K and Q6_K blocks (ggml-quants.c) without a new rounding, so a model runs with the
+// weights its file holds. Their inputs are not rotated. A linear of n rows and k inputs (k a multiple of 256) is stored
+// as three tensors:
+//   NAME.codes  U8  the blocks' q (Q4_K: 0 to 15; Q6_K: 0 to 63) in the order of Quantization, 4 or 6 bits each
+//   NAME.scales F16 [n/16, k/256, 2, 16]: d and dmin of each row's block of 256 (K6: dmin is 32 d)
+//   NAME.subs   K4: U8 [n/16, k/32, 2, 16], each row's scale and minimum of each 32 inputs; K6: I8 [n/16, k/16, 16],
+//               each row's scale of each 16 inputs
+// A weight is d a q - dmin b, (a, b) the sub-scales of its input (K6: a and a).
+// K8 keeps Q8_0 in two tensors: codes U8 in lane order (signed byte xor 128), scales F16 [n/16, k/32, 16].
+// Its weight is (code - 128) * scale, with no sub-scales or dense float intermediate.
+
+/** The format of GGUF's Q4_K blocks (see K formats). */
+export const K4: i64 = 20;
+/** The format of GGUF's Q6_K blocks (see K formats). */
+export const K6: i64 = 22;
+/** GGUF Q8_0: signed bytes and one F16 scale per 32 inputs. */
+export const K8: i64 = 23;
+/** Whether f is a K format. */
+export function isK(f: i64): bool { return f === K4 || f === K6 || f === K8; }
+/** Whether f is a codebook format of f bits (8 at most): each code is an index into its linear's book of values. */
+export function isCodebook(f: i64): bool { return f <= 8; }
+/** Whether f is a half-precision float format (BF16, F16). */
+export function isFloat(f: i64): bool { return f === BF16 || f === F16; }
+/** Whether a linear of format f is kept on the host in the 16-row panel layout of its codes (Q4, Q6: hostCodes). */
+export function isPanel(f: i64): bool { return f === 4 || f === 6; }
+/** Whether a linear of format f has a book buffer: a codebook's values, NV4's row scales, or a K format's terms (Q8_0
+ * has none). */
+export function hasBook(f: i64): bool { return isCodebook(f) || f === NV4 || f === VQ15 || (isK(f) && f !== K8); }
+/** The K format that stores GGUF block type `dtype` as it is (Q4_K, Q6_K), or none. */
+export function kFormatOf(dtype: string): Option<i64> {
+    if (dtype === "Q4_K") { return K4; }
+    if (dtype === "Q6_K") { return K6; }
+    if (dtype === "Q8_0") { return K8; }
+    return undefined;
+}
+/** The inputs that share a sub-scale in K format f. */
+export function kSub(f: i64): i64 { return f === K6 ? 16 : 32; }
+/** The rows of a block of 16 in K format f, as the file holds them. */
+export type KPacked = { codes: bytes; scales: bytes; subs: bytes; };
+/** 16 rows of k inputs from `data`, the GGUF blocks of `count` rows (row after row; missing rows are zero), in K format
+ * f. */
+export function kPacked(data: bytes, count: i64, k: i64, f: i64): KPacked {
+    if (f === K8) {
+        // Reorder packed bytes directly. Do not allocate or round a dense float matrix to load Q8_0.
+        let codes: bytes = new Array<u8>(16 * k).fill(128u);
+        let scales: bytes = new Array<u8>(16 * (k / 32) * 2).fill(0u);
+        const rows = Math.minI64(count, 16);
+        for (const r of range(0, rows)) {
+            for (const b of range(0, k / 32)) {
+                const from = (r * (k / 32) + b) * 34; const to = (b * 16 + r) * 2;
+                scales[to] = data[from]; scales[to + 1] = data[from + 1];
+            }
+        }
+        const order = laneIndices(k);
+        for (const p of range(0, order.length)) {
+            const r = order[p] / k; const c = order[p] % k;
+            if (r < rows) { codes[p] = data[(r * (k / 32) + c / 32) * 34 + 2 + c % 32] ^ 128u; }
+        }
+        return { codes, scales, subs: b"" };
+    }
+    const supers = k / 256; const block = f === K4 ? 144 : 210; const each = 256 / kSub(f);
+    let codes: Vec<i64> = new Array(16 * k).fill(0);
+    let d: Vec<i64> = new Array(16 * supers * 2).fill(0);
+    let subs: Vec<i64> = new Array(16 * supers * each * (f === K4 ? 2 : 1)).fill(0);
+    for (const r of range(0, Math.minI64(count, 16))) {
+        for (const sb of range(0, supers)) {
+            const at = (r * supers + sb) * block; const first = r * k + 256 * sb;
+            if (f === K4) {
+                d[(sb * 2) * 16 + r] = i64(data.readU16LE(at)); d[(sb * 2 + 1) * 16 + r] = i64(data.readU16LE(at + 2));
+                for (const j of range(0, 8)) {
+                    const sm = scaleMin(data, at + 4, j);
+                    subs[((sb * 8 + j) * 2) * 16 + r] = sm[0]; subs[((sb * 8 + j) * 2 + 1) * 16 + r] = sm[1];
+                }
+                for (const j of range(0, 4)) {
+                    for (const l of range(0, 32)) {
+                        const q = i64(data[at + 16 + 32 * j + l]);
+                        codes[first + 64 * j + l] = q & 15; codes[first + 64 * j + 32 + l] = q >> 4;
+                    }
+                }
+            } else {
+                const dh = i64(data.readU16LE(at + 208));
+                d[(sb * 2) * 16 + r] = dh;
+                d[(sb * 2 + 1) * 16 + r] = i64(Math.halfBits(32 * Math.halfValue(u64(dh))));
+                for (const j of range(0, 16)) { subs[(sb * 16 + j) * 16 + r] = i64(data[at + 192 + j]); }
+                for (const n of range(0, 2)) {
+                    const ql = at + 64 * n; const qh = at + 128 + 32 * n;
+                    for (const l of range(0, 32)) {
+                        const a = i64(data[ql + l]); const b = i64(data[ql + l + 32]); const h = i64(data[qh + l]);
+                        const o = first + 128 * n + l;
+                        codes[o] = (a & 15) | ((h & 3) << 4); codes[o + 32] = (b & 15) | (((h >> 2) & 3) << 4);
+                        codes[o + 64] = (a >> 4) | (((h >> 4) & 3) << 4);
+                        codes[o + 96] = (b >> 4) | (((h >> 6) & 3) << 4);
+                    }
+                }
+            }
+        }
+    }
+    let scales: bytes = b""; for (const v of d) { writeU16LE(scales, u64(v)); }
+    let small: bytes = b""; for (const v of subs) { small.push(u64(v)); }
+    return { codes: laneOrder(codes, k, codeBits(f)), scales: scales, subs: small };
+}
+/** Weight `row` (0 to 15) of row block rb, input `col`, of a linear of k inputs in K format f, from its code q, the
+ * linear's scales and its subs as numbers, on the host. */
+export function kValue(f: i64, k: i64, scales: bytes, subs: Vec<f32>, rb: i64, row: i64, col: i64, q: i64): f64 {
+    if (f === K8) {
+        return Math.halfValue(scales.readU16LE(((rb * (k / 32) + col / 32) * 16 + row) * 2)) * f64(q - 128);
+    }
+    const sb = rb * (k / 256) + col / 256; const sub = rb * (k / kSub(f)) + col / kSub(f);
+    const d = Math.halfValue(scales.readU16LE(((sb * 2) * 16 + row) * 2));
+    const dmin = Math.halfValue(scales.readU16LE(((sb * 2 + 1) * 16 + row) * 2));
+    if (f === K4) {
+        return d * f64(subs[(sub * 2) * 16 + row]) * f64(q) - dmin * f64(subs[(sub * 2 + 1) * 16 + row]);
+    }
+    const a = f64(subs[sub * 16 + row]);
+    return d * a * f64(q) - dmin * a;
+}
+
+// ---- NV4 ----------------------------------------------------------------------------------
+// NV4 keeps an NVFP4 checkpoint's values (NVIDIA Model Optimizer's) without a new rounding, in the order of the FP4
+// matrix cores (mma m16n8k64 with E4M3 block scales). Its inputs are not rotated. A linear of n rows (padded to 16) and
+// k inputs (a multiple of 64) is stored as three tensors:
+//   NAME.codes   U8 [n/16, k/64, 512]: a chunk of 16 rows by 64 inputs is 32 lanes of 16 bytes, lane l (g = l / 4,
+//                q = l % 4) holding the A fragment's 4 words: word w the E2M1 codes of row g + 8 (w & 1), inputs
+//                32 (w >> 1) + 8 q to 32 (w >> 1) + 8 q + 7, input i of them in nibble i (the low nibble first).
+//   NAME.scales  F8_E4M3 [n/16, k/64, 64]: for each chunk the 4 bytes of each row (16 of them): the E4M3 scales of its
+//                4 blocks of 16 inputs, in their order (the matrix cores' scale word).
+//   NAME.book    F32 [n]: each row's scale.
+// A weight is E2M1(code) * scale of its block * scale of its row.
+
+/** The value of E2M1 code c (1 sign, 2 exponent and 1 mantissa bits): 0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives. */
+export function e2m1(c: i64): f64 {
+    const m = c & 7;
+    const v = m < 4 ? 0.5 * f64(m) : (m < 6 ? f64(m - 2) : f64(2 * m - 8));
+    return (c & 8) !== 0 ? -v : v;
+}
+/** The row (0 to 15) of word w of a lane in group g (NV4). */
+export function nvRow(g: i64, w: i64): i64 { return g + 8 * (w & 1); }
+/** The input (0 to 63 within its chunk) of nibble i of word w of a lane at q (NV4). */
+export function nvInput(q: i64, w: i64, i: i64): i64 { return 32 * (w >> 1) + 8 * q + i; }
+/** The block of 16 inputs (0 to 3 within its chunk) of word w of a lane at q (NV4). */
+export function nvBlock(q: i64, w: i64): i64 { return 2 * (w >> 1) + (q >> 1); }
+/** 16 rows of k inputs in NV4 from an NVFP4 checkpoint's `count` rows (missing rows are zero): `nibbles` k / 2 bytes a
+ * row (two E2M1 codes a byte, the first in the low nibble) and `blocks` k / 16 E4M3 scales a row. */
+export function nvPacked(nibbles: bytes, blocks: bytes, count: i64, k: i64): Packed {
+    const rows = Math.minI64(count, 16);
+    const code = (r: i64, p: i64): u64 => {
+        if (r >= rows) { return 0u; }
+        return (nibbles[r * (k / 2) + p / 2] >> u64(4 * (p % 2))) & 15u;
+    };
+    let codes: bytes = b""; let scales: bytes = b"";
+    for (const c of range(0, k / 64)) {
+        for (const lane of range(0, 32)) {
+            const g = lane / 4; const q = lane % 4;
+            for (const w of range(0, 4)) {
+                for (const b of range(0, 4)) {
+                    const r = nvRow(g, w); const p = 64 * c + nvInput(q, w, 2 * b);
+                    codes.push(code(r, p) | (code(r, p + 1) << 4u));
+                }
+            }
+        }
+        for (const r of range(0, 16)) {
+            for (const b of range(0, 4)) { scales.push(r < rows ? blocks[r * (k / 16) + 4 * c + b] : 0u); }
+        }
+    }
+    return { codes: codes, scales: scales };
+}
+
+/** The E2M1 code nearest x, ties to the even code, saturated at ±6. */
+export function e2m1Code(x: f64): u64 {
+    const a = Math.abs(x);
+    const m = a <= 0.25 ? 0u : (a < 0.75 ? 1u : (a <= 1.25 ? 2u : (a < 1.75 ? 3u : (a <= 2.5 ? 4u : (a < 3.5 ? 5u : (a <= 5 ? 6u : 7u))))));
+    return x < 0 ? m | 8u : m;
+}
+/** The NVFP4 second-level scale of values whose largest magnitude is BIG: it puts BIG at the largest E2M1 code (6)
+ * times the largest E4M3 scale (448), rounded to f32 as a checkpoint keeps it; 1 for all zeros. Never 0. */
+export function nvUnit(big: f64): f64 {
+    const unit = f64(Math.roundF32(big / (6.0 * 448.0)));
+    return unit > 0 ? unit : 1;
+}
+/** The E2M1 magnitudes nearest |x| / step lane by lane, as e2m1Code rounds them. */
+function e2m1Lanes(a: f32x16): f32x16 {
+    return select(a <= 0.25, f32x16(0.0), select(a < 0.75, f32x16(0.5), select(a <= 1.25, f32x16(1.0),
+        select(a < 1.75, f32x16(1.5), select(a <= 2.5, f32x16(2.0), select(a < 3.5, f32x16(3.0),
+        select(a <= 5.0, f32x16(4.0), f32x16(6.0))))))));
+}
+/** The squared error of a block's magnitudes `a` in E2M1 codes of `step` (above 0). */
+function nvBlockError(a: f32x16, step: f64): f64 {
+    const d = a - e2m1Lanes(a * f32x16(1.0 / step)) * f32x16(step);
+    return f64((d * d).reduceAdd());
+}
+/** `count` rows of k float values (from `at` in `values`, each row's scale in `units`, each above 0: nvUnit) in NVFP4 as a checkpoint
+ * stores them (nvPacked's nibbles and blocks). Each block of 16 takes the E4M3 scale of least squared error among its
+ * largest value at the code 6 and a little past it (clipped). Searches of lower block error did not lower a model's:
+ * the largest value at the code 4 (Four Over Six) put a small model's logits 40% further from FP8's (weights.test),
+ * and a denser clip with a least-squares refit raised Qwen4-35B's perplexity (5.733 to 5.773). */
+export function nvQuantized(values: Vec<f32>, at: i64, count: i64, k: i64, units: Vec<f64>): Packed {
+    let nibbles: bytes = b""; let blocks: bytes = b"";
+    const factors: Vec<f64> = [1.0, 0.94, 0.88, 0.82];
+    for (const r of range(0, count)) {
+        const u = units[r];
+        for (const b of range(0, k / 16)) {
+            const base = at + r * k + 16 * b;
+            // The block's magnitudes in one vector: a code's sign is the value's, so only they set the error.
+            const a = abs(f32x16(values, base));
+            const big = f64(a.reduceMax());
+            let bestS = Math.e4m3Bits(big / 6.0 / u);
+            let bestErr = 1.0e300;
+            if (big > 0.0) {
+                for (const f of factors) {
+                    const cand = Math.e4m3Bits(big * f / 6.0 / u);
+                    const step = Math.e4m3Value(cand) * u;
+                    if (step <= 0.0) { continue; }
+                    const err = nvBlockError(a, step);
+                    if (err < bestErr) { bestErr = err; bestS = cand; }
+                }
+            }
+            const step = Math.e4m3Value(bestS) * u;
+            blocks.push(bestS);
+            for (const i of range(0, 8)) {
+                const lo = step > 0.0 ? e2m1Code(f64(values[base + 2 * i]) / step) : 0u;
+                const hi = step > 0.0 ? e2m1Code(f64(values[base + 2 * i + 1]) / step) : 0u;
+                nibbles.push(lo | (hi << 4u));
+            }
+        }
+    }
+    return { codes: nibbles, scales: blocks };
+}
+
+// ---- MX4 (OCP MXFP4) ----------------------------------------------------------------------
+// MX4 stores OCP MXFP4 weights (DeepSeek-V4.1-Flash, OpenAI gpt-oss-120b/20b) without re-quantization, in the exact
+// 16x64 lane order of NV4 (and Blackwell/MI355X FP4 matrix cores) with per-32 UE8M0 power-of-2 scales and no row scale:
+//   NAME.codes   U8 [n/16, k/64, 512]: identical lane layout to NV4.
+//   NAME.scales  U8 [n/16, k/64, 32]: for each 64-K chunk, 16 rows x 2 UE8M0 bytes (byte 0: K 0..31, byte 1: K 32..63).
+// A weight is E2M1(code) * 2^(scale - 127).
+
+/** Exact float64 value of a UE8M0 scale byte `b` (0..254 -> 2^(b - 127); 255 -> 0.0 safe sentinel). */
+export function ue8m0Value(b: u64): f64 {
+    const u = i64(b & 255u);
+    if (u >= 255) { return 0.0; }
+    // Every finite UE8M0 power is normal in binary64. Change the bias without a libm call.
+    return f64FromBits(u64(u + 1023 - 127) << 52u);
+}
+/** Smallest UE8M0 exponent byte whose scale 2^(e - 127) is >= x (for x > 0), clamped to [0, 254]. */
+export function ue8m0Bits(x: f64): u64 {
+    if (x <= 0.0) { return 0u; }
+    const exp = Math.ceil(Math.log2(x)) + 127.0;
+    if (exp <= 0.0) { return 0u; }
+    if (exp >= 254.0) { return 254u; }
+    return u64(i64(exp));
+}
+/** Packs up to 16 rows of k inputs (k % 64 === 0) into MX4 lane order: `nibbles` (k/2 bytes/row, low nibble first)
+ * and `blocks` (k/32 UE8M0 bytes/row). */
+export function mxPacked(nibbles: bytes, blocks: bytes, count: i64, k: i64): Packed {
+    const rows = Math.minI64(count, 16);
+    const code = (r: i64, p: i64): u64 => {
+        if (r >= rows) { return 0u; }
+        return (nibbles[r * (k / 2) + p / 2] >> u64(4 * (p % 2))) & 15u;
+    };
+    let codes: bytes = b""; let scales: bytes = b"";
+    for (const c of range(0, k / 64)) {
+        for (const lane of range(0, 32)) {
+            const g = lane / 4; const q = lane % 4;
+            for (const w of range(0, 4)) {
+                for (const b of range(0, 4)) {
+                    const r = nvRow(g, w); const p = 64 * c + nvInput(q, w, 2 * b);
+                    codes.push(code(r, p) | (code(r, p + 1) << 4u));
+                }
+            }
+        }
+        for (const r of range(0, 16)) {
+            for (const b of range(0, 2)) { scales.push(r < rows ? blocks[r * (k / 32) + 2 * c + b] : 0u); }
+        }
+    }
+    return { codes: codes, scales: scales };
+}
+/** Quantizes `count` rows of k floats (from `at` in `values`, k % 32 === 0) to OCP MXFP4 (nibbles + UE8M0 scales),
+ * picking between ceil(log2(amax/6)) and one step lower to minimize per-block MSE. */
+export function mxQuantized(values: Vec<f32>, at: i64, count: i64, k: i64): Packed {
+    let nibbles: bytes = b""; let blocks: bytes = b"";
+    for (const r of range(0, count)) {
+        for (const b of range(0, k / 32)) {
+            const base = at + r * k + 32 * b;
+            let big = 0.0;
+            for (const i of range(0, 32)) { big = Math.max(big, Math.abs(f64(values[base + i]))); }
+            let bestE = ue8m0Bits(big / 6.0);
+            if (big > 0.0 && bestE > 0u) {
+                let bestErr = 1.0e300;
+                for (const delta of [0, -1]) {
+                    const cand = u64(i64(bestE) + delta);
+                    const step = ue8m0Value(cand);
+                    let err = 0.0;
+                    for (const i of range(0, 32)) {
+                        const v = f64(values[base + i]);
+                        const q = e2m1(i64(e2m1Code(v / step))) * step;
+                        const d = v - q;
+                        err += d * d;
+                    }
+                    if (err < bestErr) { bestErr = err; bestE = cand; }
+                }
+            }
+            const step = big > 0.0 ? ue8m0Value(bestE) : 0.0;
+            blocks.push(bestE);
+            for (const i of range(0, 16)) {
+                const lo = step > 0.0 ? e2m1Code(f64(values[base + 2 * i]) / step) : 0u;
+                const hi = step > 0.0 ? e2m1Code(f64(values[base + 2 * i + 1]) / step) : 0u;
+                nibbles.push(lo | (hi << 4u));
+            }
+        }
+    }
+    return { codes: nibbles, scales: blocks };
+}
+
+// ---- QuantSpec ------------------------------------------------------------------------------------------------------
+// One description of how a linear's values are stored. A converted file names each linear's spec in its metadata
+// ("quant"), so a loader never guesses a format from dtypes, shapes or the tensors beside the codes: it parses the
+// spec, checks it against this version's (specOf) and checks every piece's dtype, shape and size (piecesOf).
+
+/** The version of the specs and layouts this module writes and reads. A change of any layout raises it. */
+export const SPEC_VERSION: i64 = 1;
+/** How a linear is stored: its format (Formats, K formats), the bits of a code, the inputs one scale covers (0: no
+ * scales), the scales' kind ("f16": a row's of a block of GROUP; "e4m3": NVFP4's, with a scale a row; "k": a K block's
+ * scales and subs; "": none), the values of its codebook (0: none), the block of the Hadamard rotation of its inputs
+ * (0: its inputs are as the model computes them), the order of its codes ("lanes": 16 rows by 64 inputs in the order
+ * the matrix cores read them) and the version. */
+export type QuantSpec = {
+    format: i64; bits: i64; group: i64; scale: string; book: i64; rotation: i64; layout: string; version: i64;
+};
+/** The spec of format f, its inputs rotated when `rotated` (K formats, NV4 and MX4 keep their source's inputs). */
+export function specOf(f: i64, rotated: bool): QuantSpec {
+    const kept = isK(f) || isFp4(f);
+    return {
+        format: f,
+        bits: codeBits(f),
+        group: isK(f) ? kSub(f) : (f === NV4 ? 16 : (f === MX4 ? 32 : (scaled(f) ? GROUP : 0))),
+        scale: isK(f) ? "k" : (f === NV4 ? "e4m3" : (f === MX4 ? "ue8m0" : (scaled(f) ? "f16" : ""))),
+        book: f === VQ15 ? 16 : (f <= 8 ? 1 << f : 0),
+        rotation: rotated && !kept ? GROUP : 0,
+        layout: "lanes",
+        version: SPEC_VERSION
+    };
+}
+/** The spec as a file's metadata holds it: "q4;bits=4;group=128;scale=f16;book=16;rotation=128;layout=lanes;version=1". */
+export function QuantSpec.text(self: QuantSpec): string {
+    return `${formatKey(self.format)};bits=${self.bits};group=${self.group};scale=${self.scale};book=${self.book}`
+        + `;rotation=${self.rotation};layout=${self.layout};version=${self.version}`;
+}
+/** The spec of `text` (QuantSpec.text); none for a text that is not one. */
+export function parseSpec(text: string): Option<QuantSpec> {
+    const fields = text.split(";");
+    let format: i64 = -1;
+    for (const f of [2, 3, 4, 5, 6, 7, 8, BF16, F16, F8, NV4, MX4, VQ15, K4, K6, K8]) { if (formatKey(f) === fields[0]) { format = f; } }
+    if (format < 0 || fields.length !== 8) { return undefined; }
+    let s: QuantSpec = { format: format, bits: -1, group: -1, scale: "?", book: -1, rotation: -1, layout: "", version: -1 };
+    for (const field of fields.slice(1, 8)) {
+        const eq = field.byteIndexOf("=");
+        if (eq < 0) { return undefined; }
+        const key = field.byteSlice(0, eq); const value = field.byteSlice(eq + 1, field.byteLength);
+        const n = parseInt(value) ?? -1;
+        if (key === "bits") { s.bits = n; } else if (key === "group") { s.group = n; }
+        else if (key === "scale") { s.scale = value; } else if (key === "book") { s.book = n; }
+        else if (key === "rotation") { s.rotation = n; } else if (key === "layout") { s.layout = value; }
+        else if (key === "version") { s.version = n; } else { return undefined; }
+    }
+    return s;
+}
+/** Why this version cannot run a linear stored as `s` ("" when it can): its fields are this version's for its format. */
+export function QuantSpec.refusal(self: QuantSpec): string {
+    if (self.version !== SPEC_VERSION) { return `layout version ${self.version} (this version reads ${SPEC_VERSION})`; }
+    const own = specOf(self.format, self.rotation > 0);
+    return own.text() === self.text() ? "" : `${self.text()} is not ${own.text()}`;
+}
+/** A tensor of a stored linear: NAME.`name` of `dtype` and `shape`, `size` bytes. */
+export type Piece = { name: string; dtype: string; shape: Vec<i64>; size: i64; };
+/** The tensors of a linear of `rows` rows and `cols` inputs stored as `s`, in the file's order: its codes, then its
+ * scales, book and subs where it has them. The one statement of each format's sizes and shapes: a conversion lays its
+ * file out by it, and a loader checks a file against it. */
+export function piecesOf(s: QuantSpec, rows: i64, cols: i64): Vec<Piece> throws string {
+    const f = s.format; const n = roundUp(rows, 16);
+    if (isK(f)) {
+        if (f === K8) {
+            if (cols % GROUP !== 0) { throw "a Q8_0 linear's inputs are a multiple of 128"; }
+            return [
+                { name: "codes", dtype: "U8", shape: [n / 16, cols / 64, 1024], size: n * cols },
+                { name: "scales", dtype: "F16", shape: [n / 16, cols / 32, 16], size: n * (cols / 32) * 2 }
+            ];
+        }
+        if (cols % 256 !== 0) { throw "a K block linear's inputs are a multiple of 256"; }
+        const four = f === K4;
+        return [
+            { name: "codes", dtype: "U8", shape: [n / 16, cols / 64, 128 * s.bits], size: n * cols * s.bits / 8 },
+            { name: "scales", dtype: "F16", shape: [n / 16, cols / 256, 2, 16], size: n * (cols / 256) * 4 },
+            {
+                name: "subs",
+                dtype: four ? "U8" : "I8",
+                shape: four ? [n / 16, cols / 32, 2, 16] : [n / 16, cols / 16, 16],
+                size: n * (cols / s.group) * (four ? 2 : 1)
+            }
+        ];
+    }
+    if (f === NV4) {
+        if (cols % 64 !== 0) { throw "an NVFP4 linear's inputs are a multiple of 64"; }
+        return [
+            { name: "codes", dtype: "U8", shape: [n / 16, cols / 64, 512], size: n * cols / 2 },
+            { name: "scales", dtype: "F8_E4M3", shape: [n / 16, cols / 64, 64], size: n * cols / 16 },
+            { name: "book", dtype: "F32", shape: [n], size: 4 * n }
+        ];
+    }
+    if (f === MX4) {
+        if (cols % 64 !== 0) { throw "an MXFP4 linear's inputs are a multiple of 64"; }
+        return [
+            { name: "codes", dtype: "U8", shape: [n / 16, cols / 64, 512], size: n * cols / 2 },
+            { name: "scales", dtype: "U8", shape: [n / 16, cols / 64, 32], size: n * cols / 32 }
+        ];
+    }
+    if (f === VQ15) {
+        const width = roundUp(cols, GROUP);
+        const groups = width / GROUP;
+        return [
+            { name: "codes", dtype: "U8", shape: [n / 16, groups, 384], size: (n / 16) * groups * 384 },
+            { name: "scales", dtype: "F16", shape: [n / 16, groups, 16], size: (n / 16) * groups * 32 },
+            { name: "book", dtype: "F32", shape: [16], size: 64 }
+        ];
+    }
+    const width = s.rotation === 0 && (isFloat(f) || f === F8) && cols % 64 === 0 ? cols : roundUp(cols, GROUP);
+    const groups = (width + GROUP - 1) / GROUP;
+    let out: Vec<Piece> = [{
+        name: "codes", dtype: dtypeOf(f), shape: [n / 16, width / 64, f <= 8 ? 128 * f : 1024], size: n * width * s.bits / 8
+    }];
+    if (s.scale === "f16") {
+        out.push({ name: "scales", dtype: "F16", shape: [n / 16, groups, 16], size: n / 16 * groups * 32 });
+    }
+    if (s.book > 0) { out.push({ name: "book", dtype: "F32", shape: [s.book], size: 4 * s.book }); }
+    return out;
+}
+// ---- W4 -----------------------------------------------------------------------------------
+/** The decoding of a W4 linear, as production quantizes H3 (WanGP's asym_w4a8_int8 with ConvRot): its codes, two a
+ * byte (the low nibble first), index `codebook` (16 values); a code's value times the E4M3 scale of its 16 inputs
+ * (`groups`, [out, in / 16]), rounded to nearest even and held within ±127, is the INT8 weight, and `scale` ([1, out]
+ * f32) is each output's. Its inputs go through a Hadamard transform of 256 and an INT8 scale a row (@vok/ai/netops int8Rows). */
+export type W4 = { groups: Tensor; codebook: Tensor; scale: Tensor; };
+/** The INT8 weights of W4 codes w ([out, in / 2], U8 values on the host) by this decoding, on the host, as F32
+ * ([out, in]), each input o at its place after the regular rotation (K.regularSource, signed by K.regularSign): the
+ * order int8Rows rotates the inputs in, so the weights take x as int8Rows gives it. decodeInto on a GPU. */
+export function W4.hostWeights(self: W4, w: Tensor): Tensor {
+    const out = w.shape[0]; const inputs = 2 * w.shape[1];
+    let weights: Vec<f32> = new Array(out * inputs).fill(0.0);
+    const wFlat = w.flat();
+    const bookFlat = self.codebook.flat();
+    const groupsFlat = self.groups.flat();
+    for (const r of range(0, out)) {
+        for (const o of range(0, inputs)) {
+            const at = o % ROTATED; const j = o - at + regularSource(at);
+            const byte = i64(wFlat[r * inputs / 2 + j / 2]); const code = j % 2 === 0 ? byte & 15 : byte >> 4;
+            const v = f64(bookFlat[code]) * f64(groupsFlat[r * inputs / 16 + j / 16]);
+            weights[r * inputs + o] = f64(regularSign(at)) * Math.min(Math.max(Math.rint(v), -127), 127);
+        }
+    }
+    return TensorCore.fromData([out, inputs], weights);
+}
+/** The INT8 weights of W4 codes w ([out, in / 2]) by this decoding, into `out` ([out, in] I8). */
+export function W4.decodeInto(self: W4, w: Tensor, out: Tensor): void {
+    const gpu = w.gpu()!; const rows = w.shape[0]; const inputs = 2 * w.shape[1];
+    const kernel = gpu.compile(`quant w4 decode4 ${inputs}`, (): Kernel => decodeKernel(inputs));
+    gpu.launch(kernel, rows, 256, [out.address(), w.address(), self.groups.address(), self.codebook.address()]);
+}
+/** Workgroup r: row r, 4 outputs a thread a turn, stored as one word (a byte a store took 2.5 times the bus's time:
+ * a pass of H3 decodes 17 GB). Output o takes stored input regularSource(o), signed, the order @vok/ai/netops int8Rows
+ * rotates the inputs in. */
+function decodeKernel(inputs: i64): Kernel {
+    assert(inputs % 4 === 0);
+    let k = K.kernel("w4decode", 256);
+    const out = k.buffer("out", K.E_I32);
+    const codes = k.buffer("codes", K.E_U8);
+    const groups = k.buffer("groups", K.E_E4M3);
+    const book = k.buffer("codebook", K.E_F32);
+    const r = k.gid(); const t = k.tid();
+    const o4 = k.repeat(t, k.long(inputs / 4), k.long(256));
+    let word = k.int(0);
+    for (const q of range(0, 4)) {
+        const at = k.regularIndex(k.add(k.mul(o4, k.long(4)), k.long(q)), ROTATED); const j = at[0];
+        const byte = k.to(K.I64, k.load(codes, k.add(k.mul(r, k.long(inputs / 2)), k.ushr(j, k.long(1)))));
+        const code = k.select(k.eq(k.and(j, k.long(1)), k.long(0)), k.and(byte, k.long(15)), k.ushr(byte, k.long(4)));
+        const s = k.load(groups, k.add(k.mul(r, k.long(inputs / 16)), k.ushr(j, k.long(4))));
+        const v = k.min(k.max(k.rint(k.mul(k.load(book, code), s)), k.float(-127)), k.float(127));
+        const signed = k.to(K.I32, k.select(at[1], k.neg(v), v));
+        word = k.or(word, k.shl(k.and(signed, k.int(255)), k.int(8 * q)));
+    }
+    k.store(out, k.add(k.mul(r, k.long(inputs / 4)), o4), word);
+    k.next();
+    return k;
+}
+/** The regular Hadamard rotation as a matrix ([256, 256] BF16 on `gpu`) of Kernel.hadamard: R[j][i] =
+ * regularSign(i) (-1)^popcount(i & j) / 16 (signs, then Sylvester's order). */
+export function regularRotation(gpu: Gpu): Tensor {
+    const n = ROTATED; let r: Vec<f32> = new Array(n * n).fill(0.0);
+    for (const j of range(0, n)) {
+        for (const i of range(0, n)) {
+            let odd: i64 = 0; let both = i & j;
+            while (both > 0) { odd = odd ^ (both & 1); both = both >> 1; }
+            r[j * n + i] = f64(regularSign(i) * (odd === 1 ? -1 : 1)) / 16;
+        }
+    }
+    return TensorCore.fromData([n, n], r).on(gpu).cast(TensorCore.BF16);
+}
+/** Code v of a lane whose codes are the I32 words `w`. */
+export function codeOf(k: mut Kernel, w: Vec<i64>, v: i64, bits: i64): i64 {
+    const bit = v * bits; const word = bit / 32; const shift = bit % 32;
+    let x = w[word];
+    if (shift > 0) { x = k.ushr(x, k.int(shift)); }
+    if (shift + bits > 32) { x = k.or(x, k.shl(w[word + 1], k.int(32 - shift))); }
+    return k.and(x, k.int((1 << bits) - 1));
+}
+/** Exact F32 value of a UE8M0 scale byte `b` (I32) in a GPU kernel: 2^(b - 127) for 0..254, 0.0 for sentinel 255. */
+export function ue8m0F32(k: mut Kernel, b: i64): i64 {
+    const u = k.and(b, k.int(255));
+    return k.select(
+        k.eq(u, k.int(0)), k.float(5.8774717541114375e-39),
+        k.select(k.ge(u, k.int(255)), k.float(0.0), k.bits(K.F32, k.shl(u, k.int(23))))
+    );
+}
+/** The value of code c (I32) of format f in a kernel: from the codebook in workgroup memory `values`, or from its float
+ * bits (F16 and F8 by their magnitude bits moved into an F32 and scaled by 2^112 or 2^120, then their sign). */
+export function codeValue(k: mut Kernel, f: i64, values: i64, c: i64): i64 {
+    if (f <= 8 || ((f === F8 || isFp4(f)) && values >= 0)) { return k.sload(values, k.to(K.I64, c)); }
+    if (isFp4(f)) {
+        // IEEE-754 bit construction: shift 3-bit E2M1 magnitude into bits 22..24 (m=1 forms subnormal 2^-127) and sign
+        // into bit 31, then scale by 2^126 (exact power of 2, zero branches, zero LUT).
+        const bits = k.or(k.shl(k.and(c, k.int(7)), k.int(22)), k.shl(k.and(c, k.int(8)), k.int(28)));
+        return k.mul(k.bits(K.F32, bits), k.float(8.507059173023462e37));
+    }
+    if (isK(f)) { return k.to(K.F32, f === K8 ? k.sub(c, k.int(128)) : c); }
+    if (f === BF16) { return k.bits(K.F32, k.shl(c, k.int(16))); }
+    const half = f === F16;
+    const magnitude = k.mul(
+        k.bits(K.F32, k.shl(k.and(c, k.int(half ? 0x7FFF : 0x7F)), k.int(half ? 13 : 20))),
+        k.float(half ? 5.192296858534828e33 : 1.329227995784916e36)
+    );
+    const sign = k.shl(k.and(c, k.int(half ? 0x8000 : 0x80)), k.int(half ? 16 : 24));
+    return k.bits(K.F32, k.or(k.bits(K.I32, magnitude), sign));
+}

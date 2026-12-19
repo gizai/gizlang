@@ -1,0 +1,951 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The volume: peers, replication, elections, the log and proposals.
+import {some} from "vok/collections";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Codec from "@vok/storage/codec";
+import {ResourceLease, closePages} from "@vok/storage/disk";
+import * as FS from "./fs.vok";
+import * as Raft from "./raft.vok";
+import * as Store from "@vok/storage/store";
+import * as Protocol from "./protocol.vok";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Snapshot from "./snapshot.vok";
+import * as Journal from "vok/journal";
+import {
+    Observer,
+    Staged,
+    Kept,
+    Message,
+    PeerAnswer,
+    Pending,
+    Volume,
+    PUBLICATION_PAUSED,
+    REPAIR,
+    NODE_STATUS,
+    SESSION_PAGE,
+    MAX_PENDING_REQUESTS,
+    RAFT_LOG_ENTRIES,
+    RAFT_LOG_BYTES,
+    PEER_REQUEST_ENTRIES,
+    LEASE_MS,
+    MAX_WALL_MS,
+    NS_PER_MS,
+    failure,
+    pageBytes,
+    snapshot,
+    snapshotSize,
+    pooledBytes,
+    PeerWork,
+    UNSTAGED,
+    electionTimeout,
+    newObserver,
+    observe,
+    syncKept,
+    READ_PLAN,
+    READ_INODE_PLAN
+} from "./volume.vok";
+
+/** Sends the outcome of WORK to INBOX as the outgoing reply of peer work SERIAL: its bytes, or its failure. */
+function sendOutgoing(inbox: Task.Channel<Message>, serial: i64, work: () => bytes throws string): void {
+    let value: Option<bytes> = undefined; let failed: Option<string> = undefined;
+    try { value = work(); } catch (error) { failed = error; }
+    Task.send(inbox, Message.outgoing(serial, { value, failed }));
+}
+// Outbound I/O does not block the single authority from receiving Raft messages.
+// Public mutations remain queued until the current operation has resolved.
+export function Volume.peerCall(
+    self: mut Volume, endpoint: Protocol.Endpoint, method: string, data: bytes
+): bytes throws string {
+    const request: Protocol.Request = {
+        peer: self.raft.id, tenant: self.fs.policy.tenant, uid: 0, gid: 0, method, data
+    };
+    const inbox = self.mailbox;
+    self.serial += 1;
+    const serial = self.serial;
+    self.preparePeers();
+    const pool = Memory.load(self.transport().peers);
+    Task.spawn(() => {
+        sendOutgoing(inbox, serial, () => pooledBytes(pool, endpoint, request));
+        return 0;
+    });
+    while (true) {
+        const received = Task.receive(self.mailbox);
+        if (received === undefined) { throw "volume mailbox closed"; }
+        const event = received;
+        switch (event.kind) {
+            case "tick": { break; }
+            case "outgoing": {
+                const number = event.serial;
+                const result = event.result;
+                if (number === serial) {
+                    if (result.value === undefined) { throw result.failed!; }
+                    return result.value!;
+                }
+                self.peerDone(number, result);
+                break;
+            }
+            case "incoming": {
+                const incoming = event.request; const reply = event.reply; const known = event.known;
+                if (
+                    incoming.peer > 0
+                        || incoming.method === "put"
+                        || incoming.method === "blob"
+                        || incoming.method === NODE_STATUS
+                ) {
+                    const response = self.handle(incoming);
+                    reply.deliver(response);
+                    self.settle();
+                }
+
+                else if (self.pending.length<MAX_PENDING_REQUESTS) {
+                    self.pending.push({ request: incoming, reply, known });
+                }
+                else { reply.deliver(failure("storage actor admission exceeded")); } break;
+
+            }
+        }
+    }
+}
+/** The pool keeps its connections behind its own reference (ConnectionPool.connections), so a copy reconciles and
+ * ensures them in place: storing the copy back after the waits would drop what other tasks changed. */
+function Volume.preparePeers(self: Volume): bool throws string {
+    let pool = Memory.load(self.transport().peers);
+    pool.reconcile(self.lifecycle.endpoints);
+    for (const endpoint of self.lifecycle.endpoints) {
+        if (endpoint.id !== self.raft.id) { pool.ensure(endpoint); }
+    }
+    return true;
+}
+export function Volume.byteCall(
+    self: Volume, endpoint: Protocol.Endpoint, method: string, data: bytes
+): bytes throws string {
+    self.preparePeers();
+    return pooledBytes(
+        Memory.load(self.transport().peers),
+        endpoint,
+        { peer: self.raft.id, tenant: self.fs.policy.tenant, uid: 0, gid: 0, method, data }
+    );
+}
+/** Only the authority actor drains its mailbox. Physical work may run in
+ * parallel, while peer consensus messages keep making progress and public
+ * mutations remain ordered behind the current command. */
+function Volume.serviceWaiting(
+    self: mut Volume, incoming: Protocol.Request, reply: Protocol.MailboxReply, known: Option<Store.Identity>
+): void {
+    if (incoming.peer > 0 || incoming.method === NODE_STATUS) { reply.deliver(self.handle(incoming)); self.settle(); }
+    else if (self.pending.length<MAX_PENDING_REQUESTS) { self.pending.push({ request: incoming, reply, known }); }
+    else { reply.deliver(failure("storage actor admission exceeded")); }
+}
+export function Volume.transferReceipts(
+    self: mut Volume, blob: Store.Identity, data: bytes, target: Vec<i64>, repair: bool, why: mut Vec<string>
+): Vec<Store.Receipt> throws string {
+    let left: Vec<i64> = [];
+    let receipts = self.transferOnce(blob, data, target, repair, left, why);
+    // An owner refuses bytes whose staging it has not applied: its append still flew when the leader's one round told
+    // the commit (stageBlob), and on a busy host two owners of three gave no receipt (durable coverage unavailable).
+    // The leader runs a round that waits for its appends, then asks the owners that refused so again; an owner that is
+    // down is not asked again. A fast round does not wait once the entry is committed, so one of them raced the same
+    // append again. The first waiting round ends the append that flies, the second tells its commit; the third is spare.
+    for (const attempt of range(0, 3)) {
+        if (left.length === 0 || self.raft.role !== 2) { break; }
+        self.replicateRound(false);
+        let again: Vec<i64> = [];
+        for (const receipt of self.transferOnce(blob, data, left, repair, again, why)) { receipts.push(receipt); }
+        left = again;
+    }
+    for (const id of left) { why.push(`node ${id}: it has not applied the staging after three rounds`); }
+    return receipts;
+}
+/** An owner's answer to a transfer of bytes: its receipt; unstaged, when it has not applied their staging (it is asked
+ * again); refused, with the text it gave; or invalid, when its receipt does not prove the copy. */
+type OwnerAnswer = | { kind: "receipt"; receipt: Store.Receipt; } | { kind: "unstaged"; } | { kind: "refused"; reason: string; }
+    | { kind: "invalid"; };
+/** Decodes the answer of the owner at ENDPOINT to a transfer of BLOB, from the wire's text or bytes. The one place. */
+function ownerAnswer(result: PeerAnswer, endpoint: Protocol.Endpoint, blob: Store.Identity): OwnerAnswer throws string {
+    if (result.value === undefined) {
+        const failure = result.failed!;
+        if (failure.includes(UNSTAGED)) { return { kind: "unstaged" }; }
+        return { kind: "refused", reason: failure };
+    }
+    let reader = Codec.reader(result.value!);
+    const receipt = reader.receipt();
+    if (
+        reader.bad
+            || !reader.done()
+            || receipt.node !== endpoint.backend.node
+            || receipt.incarnation !== endpoint.backend.incarnation
+            || !Store.same(receipt.blob, blob)
+    ) {
+        return { kind: "invalid" };
+    }
+    return { kind: "receipt", receipt };
+}
+/** One transfer of BLOB's bytes to the owners TARGET: the receipts of the ones that took them. UNSTAGED takes the ones
+ * that have not applied the staging yet, WHY what each other owner without a receipt said. */
+function Volume.transferOnce(
+    self: mut Volume, blob: Store.Identity, data: bytes, target: Vec<i64>, repair: bool, unstaged: mut Vec<i64>,
+    why: mut Vec<string>
+): Vec<Store.Receipt> throws string {
+    self.preparePeers();
+    const pool = Memory.load(self.transport().peers);
+    const generation = self.lifecycle.generation;
+    let request = b"";
+    if (repair) { Store.writeIdentity(request, blob); }
+    Codec.writeInt(request, generation);
+    Codec.writeBlob(request, data);
+    let method = "put";
+    if (repair) { method = REPAIR; }
+    let jobs: Vec<PeerWork> = []; let receipts: Vec<Store.Receipt> = [];
+    for (const endpoint of self.lifecycle.endpoints) {
+        if (endpoint.id === self.raft.id || !target.includes(endpoint.id)) { continue; }
+        let reservation: Option<ResourceLease> = undefined;
+        try { reservation = self.reserveNetwork(request.length * 8 + 8192); } catch (e) { why.push(`node ${endpoint.id}: no room on the network budget: ${e.message()}`); continue; }
+        const lease = reservation!;
+        self.serial += 1;
+        const serial = self.serial;
+        const inbox = self.mailbox;
+        const outgoing: Protocol.Request = {
+            peer: self.raft.id, tenant: self.fs.policy.tenant, uid: 0, gid: 0, method, data: request
+        };
+        const worker = Task.spawn((): i64 => {
+            sendOutgoing(inbox, serial, () => pooledBytes(pool, endpoint, outgoing));
+            return 0;
+        });
+        jobs.push({ serial, endpoint, install: false, lease, worker });
+    }
+    if (target.includes(self.raft.id)) {
+        try {
+            if (repair) { receipts.push(self.transport().local.repair(blob, data, generation)); }
+            else { receipts.push(self.transport().local.publish(blob, data, generation)); }
+        } catch (e) { why.push(`node ${self.raft.id}, this one: ${e}`); }
+    }
+    let finished: Vec<i64> = []; let remaining = jobs.length; let failureMessage = "";
+    while (remaining > 0) {
+        const received = Task.receive(self.mailbox);
+        if (received === undefined) { failureMessage = "storage mailbox closed during immutable transfer"; break; }
+        switch (received.kind) {
+            case "tick": { break; }
+            case "incoming": {
+                const incoming = received.request;
+                const reply = received.reply;
+                const known = received.known;
+                self.serviceWaiting(incoming, reply, known);
+                break;
+            }
+            case "outgoing": {
+                const serial = received.serial; const result = received.result;
+                let selected: PeerWork | undefined = undefined;
+                for (const job of jobs) {
+                    if (job.serial === serial && !finished.includes(serial)) { selected = job; break; }
+                }
+                if (selected === undefined) { self.peerDone(serial, result); continue; }
+                const job = selected;
+                finished.push(serial);
+                remaining -= 1;
+                const answer = ownerAnswer(result, job.endpoint, blob);
+                switch (answer.kind) {
+                    case "receipt": { receipts.push(answer.receipt); break; }
+                    case "unstaged": { unstaged.push(job.endpoint.id); break; }
+                    case "refused": { why.push(`node ${job.endpoint.id}: ${answer.reason}`); break; }
+                    case "invalid": { failureMessage = "immutable transfer receipt identity mismatch"; break; }
+                }
+                break;
+            }
+        }
+    }
+    for (const job of jobs) {
+        if (!finished.includes(job.serial)) { Task.cancel(job.worker); }
+        Task.ended(job.worker);
+        try { self.releaseNetwork(job.lease); } catch {}
+    }
+    if (failureMessage.byteLength > 0) { throw failureMessage; }
+    if (generation !== self.lifecycle.generation) {
+        throw "immutable transfer placement generation changed";
+    }
+    return receipts;
+}
+/** The leader's flying peer jobs. Each peer call has its own timeout (Protocol), so every job finishes. */
+function Volume.adoptFlying(self: mut Volume): Vec<PeerWork> {
+    const jobs = Memory.load(self.transport().flying);
+    const none: Vec<PeerWork> = [];
+    Memory.store(self.transport().flying, none);
+    return jobs;
+}
+function flyingTo(jobs: Vec<PeerWork>, peer: i64): bool {
+    for (const job of jobs) { if (job.endpoint.id === peer) { return true; } }
+    return false;
+}
+/** Gives the Raft outcome of a finished append or snapshot job: the refusal, or "". */
+function Volume.peerReply(self: mut Volume, job: PeerWork, result: PeerAnswer): string {
+    if (result.value === undefined) { return ""; }
+    const body = result.value!;
+    let failure = "";
+    try {
+        if (job.install) {
+            const receipt = Raft.readInstallReply(body);
+            if (receipt.follower !== job.endpoint.id) { failure = "snapshot response peer mismatch"; }
+            else { self.raft.ackSnapshot(receipt); }
+        } else {
+            const receipt = Raft.readAppendReply(body);
+            if (receipt.follower !== job.endpoint.id) { failure = "append response peer mismatch"; }
+            else { self.raft.ack(receipt); }
+        }
+    } catch (error) { failure = error; }
+    return failure;
+}
+/** The serial of the message that wakes the actor when the log sync of Volume.flushServing ends: no peer job has it. */
+const SYNC_WAKE: i64 = -1;
+/** The reads a node's actor answers while its log syncs (Volume.flushServing): they read the file system state only. */
+function servedDuringSync(request: Protocol.Request): bool {
+    const m = request.method;
+    return request.peer === 0
+        && (
+            m === "lookup"
+                || m === "stat"
+                || m === "fstat"
+                || m === "getxattr"
+                || m === "listxattr"
+                || m === "list"
+                || m === READ_PLAN
+                || m === READ_INODE_PLAN
+        );
+}
+type Synced = {node: Raft.Node; flushed: bool; error: Option<string>;};
+type DeferredOutgoing = { serial: i64; result: PeerAnswer; };
+/** The log sync of a round with no peer job, in a task, while the actor answers reads (servedDuringSync) from the state
+ * before the round: the round changes no state until its commit (its projection is apart). Other requests wait in the
+ * pending queue, in order, outgoing peer replies wait until the sync finishes so no concurrent term/disk race or
+ * stale-snapshot overwrite occurs, and a tick goes back to the mailbox. */
+function Volume.flushServing(self: mut Volume): bool throws string {
+    const node = self.raft;
+    // Transfer sole ownership of the cached log handle to the flush task until mergeFlushed returns it.
+    self.raft.persistence.logFile = undefined;
+    self.raft.persistence.logVersion = 0;
+    const done = Task.cell<bool>(false);
+    const waiting = Task.cell<bool>(false);
+    const inbox = self.mailbox;
+    const sync = Task.spawn((): Synced => {
+        let n = node;
+        let flushed = false; let error: Option<string> = undefined;
+        try { flushed = n.flush(); } catch (why) { error = why; }
+        return Synced(n, flushed, error);
+    });
+    const faulted = Task.cell<string>("");
+    const completion = Task.spawn((): Option<Synced> => {
+        let synced: Option<Synced> = undefined;
+        try { synced = Task.join(sync); } catch (fault) { faulted.store(fault.message); }
+        // A task fault also completes the wait; otherwise the actor waits forever for a success-only signal.
+        done.store(true);
+        if (waiting.load()) { Task.trySend(inbox, Message.outgoing(SYNC_WAKE, { value: b"", failed: undefined })); }
+        return synced;
+    });
+    let ticked = false;
+    let deferredOutgoing: Vec<DeferredOutgoing> = [];
+    while (!done.load()) {
+        waiting.store(true);
+        if (done.load()) { waiting.store(false); break; }
+        const received = Task.receive(inbox);
+        waiting.store(false);
+        if (received === undefined) { break; }
+        match (received!) {
+            Message.tick() => { ticked = true; }
+            Message.incoming(request, reply, known) => {
+                if (servedDuringSync(request)) {
+                    reply.deliver(self.handleKnown(request, known));
+                } else if (self.pending.length<MAX_PENDING_REQUESTS) {
+                    self.pending.push(Pending(request, reply, known));
+                } else {
+                    reply.deliver(failure("storage actor admission exceeded"));
+                }
+            }
+            Message.outgoing(serial, result) => {
+                if (serial !== SYNC_WAKE) { deferredOutgoing.push({ serial, result }); }
+            }
+        }
+    }
+    if (ticked) { Task.trySend(inbox, Message.tick()); }
+    match (Task.join(completion)!) {
+        Option.none() => {
+            self.raft.stopped = true;
+            for (const item of deferredOutgoing) { self.peerDone(item.serial, item.result); }
+            throw `Raft log sync faulted: ${faulted.load()}; reopen required`;
+        }
+        Option.some(synced) => {
+            self.raft.mergeFlushed(synced.node);
+            for (const item of deferredOutgoing) { self.peerDone(item.serial, item.result); }
+            match (synced.error) { Option.some(why) => { throw why; } Option.none() => { return synced.flushed; } }
+        }
+    }
+}
+/** Takes the answer RESULT of the peer work SERIAL. */
+export function Volume.peerDone(self: mut Volume, serial: i64, result: PeerAnswer): void {
+    let found: PeerWork | undefined = undefined;
+    let kept: Vec<PeerWork> = [];
+    for (const job of Memory.load(self.transport().flying)) {
+        if (job.serial === serial) { found = job; } else { kept.push(job); }
+    }
+    if (found === undefined) { return; }
+    Memory.store(self.transport().flying, kept);
+    const job = found;
+    Task.ended(job.worker);
+    try { self.releaseNetwork(job.lease); } catch {}
+    self.peerReply(job, result);
+}
+export function Volume.replicate(self: mut Volume): bool throws string { return self.replicateRound(false); }
+/** A bounded parallel round keeps receiving authenticated Raft messages while
+ * transport workers wait. The fast authority path finishes at current quorum;
+ * ordinary ticks continue learner and slow-peer progress. */
+export function Volume.replicateRound(self: mut Volume, fast: bool): bool throws string {
+    if (self.raft.role !== 2) { return false; }
+    self.preparePeers();
+    const pool = Memory.load(self.transport().peers);
+    const goal = self.raft.lastIndex();
+    const wantsRead = self.raft.readCut >= 0;
+    // A fast path runs rounds until its entries commit: an append carries at most 1 MiB (Raft APPEND_BYTES), so a group
+    // of 1 MiB writes takes one round each. A round that commits more sends the next appends at once, and a slow peer's
+    // append keeps flying. Three rounds that commit nothing end it, as before.
+    let rounds = 1; if (fast) { rounds = 3 + goal - self.raft.commit; } for (const attempt of range(0, rounds)) {
+        let jobs = self.adoptFlying(); let refused = ""; const before = self.raft.commit;
+        for (const endpoint of self.lifecycle.endpoints) {
+            if (
+                endpoint.id === self.raft.id
+                    || flyingTo(jobs, endpoint.id)
+                    || (
+                        !self.lifecycle.active.includes(endpoint.id)
+                            && !self.lifecycle.target.includes(endpoint.id)
+                            && !self.raft.voters.includes(endpoint.id)
+                            && !self.raft.joint.includes(endpoint.id)
+                    )
+            ) {
+                continue;
+            }
+            let data = b"";
+            let install = false;
+            let method = "append";
+            let expected = 0;
+            let requested: Option<Raft.Append> = undefined; let requestFault: Option<string> = undefined;
+            try { requested = self.raft.request(endpoint.id, PEER_REQUEST_ENTRIES); } catch (e) { requestFault = e; }
+            if (requestFault === undefined) {
+                const request = requested!;
+                    expected = 4096;
+                    for (const entry of request.entries) { expected += entry.data.length * 8 + 4096; }
+                    let reservation: Option<ResourceLease> = undefined;
+                    try { reservation = self.reserveNetwork(expected); } catch { continue; }
+                    const lease = reservation!;
+                    data = Raft.append(request);
+                    self.serial += 1;
+                    const serial = self.serial;
+                    const inbox = self.mailbox;
+                    const outgoing = Protocol.Request(self.raft.id, self.fs.policy.tenant, 0, 0, method, data);
+                    const worker = Task.spawn((): i64 => {
+                        sendOutgoing(inbox, serial, () => pooledBytes(pool, endpoint, outgoing));
+                        return 0;
+                    });
+                    jobs.push(PeerWork(serial, endpoint, install, lease, worker));
+            } else {
+                const error = requestFault;
+                    const frozen = self.frozenSnapshot(endpoint.id);
+                    let transfer: Option<Raft.Install> = undefined;
+                    try {
+                        transfer = self.raft.snapshotRequest(endpoint.id, frozen);
+                    } catch { refused = "snapshot request refused"; break; }
+                    const selected = transfer!;
+                    const files = self.snapshotFiles(selected.snapshot.data);
+                    expected = Snapshot.SNAPSHOT_CHUNK_BYTES * 8 + 8192;
+                    let reservation: Option<ResourceLease> = undefined;
+                    try { reservation = self.reserveNetwork(expected); } catch { continue; }
+                    const lease = reservation!;
+                    install = true;
+                    self.serial += 1;
+                    const serial = self.serial;
+                    const inbox = self.mailbox;
+                    const tenant = self.fs.policy.tenant;
+                    const disk = self.raft.disk;
+                    const worker = Task.spawn((): i64 => {
+                        sendOutgoing(
+                            inbox, serial, () => Snapshot.snapshotStep(pool, endpoint, selected, tenant, disk, files)
+                        );
+                        return 0;
+                    });
+                    jobs.push(PeerWork(serial, endpoint, install, lease, worker));
+                }
+        }
+        // The leader syncs its new entries while the followers receive and sync them. With no peer job to wait for, the
+        // actor answers reads while it syncs (Volume.flushServing).
+        try {
+            if (jobs.length === 0) { self.flushServing(); } else { self.raft.flush(); }
+        } catch (error) { refused = error; }
+        // A round waits for its appends only: a snapshot transfer runs on, and its reply counts when it comes.
+        let remaining = 0;
+        for (const job of jobs) { if (!job.install) { remaining += 1; } }
+        let finished: Vec<i64> = [];
+        while (remaining > 0 && refused.byteLength === 0 && self.raft.role === 2) {
+            if (fast && self.raft.commit >= goal && (!wantsRead || self.raft.readReady())) { break; }
+            if (fast && !wantsRead && self.raft.commit > before) { break; }
+            const received = Task.receive(self.mailbox);
+            if (received === undefined) { refused = "storage mailbox closed"; break; }
+            match (received!) {
+                Message.tick() => {}
+                Message.incoming(incoming, reply, known) => {
+                    if (
+                        incoming.peer > 0
+                            || incoming.method === "put"
+                            || incoming.method === "blob"
+                            || incoming.method === NODE_STATUS
+                    ) {
+                        reply.deliver(self.handle(incoming));
+                        self.settle();
+                    } else if (self.pending.length<MAX_PENDING_REQUESTS) {
+                        self.pending.push(Pending(incoming, reply, known));
+                    } else {
+                        reply.deliver(failure("storage actor admission exceeded"));
+                    }
+                }
+                Message.outgoing(serial, result) => {
+                    let found = Option.none<PeerWork>();
+                    for (const job of jobs) {
+                        if (job.serial === serial && !finished.includes(serial)) { found = job; break; }
+                    }
+                    if (found === undefined) { self.peerDone(serial, result); continue; }
+                    const job = found;
+                    finished.push(serial);
+                    if (!job.install) { remaining -= 1; }
+                    const answer = self.peerReply(job, result); if (answer.byteLength > 0) { refused = answer; }
+                }
+            }
+        }
+        // A peer job that has not finished keeps flying: the next round, or peerDone, takes its reply.
+        // Cancelling it would lose the reply of a slow follower in every fast round, so that follower
+        // would never catch up (a snapshot it installs again and again). Refusal or a lost lead cancels it.
+        let flying: Vec<PeerWork> = [];
+        for (const job of jobs) {
+            if (finished.includes(job.serial)) {
+                Task.ended(job.worker);
+                try { self.releaseNetwork(job.lease); } catch {}
+            } else if (refused.byteLength === 0 && self.raft.role === 2) {
+                flying.push(job);
+            } else {
+                Task.cancel(job.worker);
+                Task.ended(job.worker);
+                try { self.releaseNetwork(job.lease); } catch {}
+            }
+        }
+        Memory.store(self.transport().flying, flying);
+        if (refused.byteLength > 0) { throw refused; }
+        if (self.raft.role !== 2) { break; }
+        self.applyCommitted();
+        if (fast && self.raft.commit >= goal && (!wantsRead || self.raft.readReady())) { break; }
+        if (jobs.length === 0) { break; }
+        if (fast && attempt >= 2 && self.raft.commit === before) { break; }
+    } self.applyCommitted(); return self.raft.role === 2;
+}
+/** Runs the timers of the range: elections, heartbeats, leases and expiry. True when this node leads. */
+export function Volume.tick(self: mut Volume): bool throws string {
+    self.expireCollection();
+    if (self.raft.stopped) { throw "range requires restart after uncertain persistence"; }
+    const now = Task.now();
+    // The leader renews its read lease before it runs out, so reads in a quiet period take no quorum round.
+    if (self.raft.role === 2) {
+        self.replicate();
+        if (self.fs.ready && Task.now() >= self.transport().lease - LEASE_MS / 2) {
+            try { self.quorum(); } catch {}
+        }
+        if (!self.fs.ready) {
+            let bootstrap = b"\u0005";
+            Codec.writeText(bootstrap, self.fs.history);
+            self.propose(bootstrap);
+        }
+        self.observeSessions(now);
+        self.probeNodes();
+        if (self.lifecycle.restoreRoots.length > 0) {
+            self.replicate();
+            const start = self.lifecycle.restored;
+            let count: i64 = 0;
+            while (start + count < self.lifecycle.restoreRoots.length && count < 4) {
+                const retained = self.lifecycle.restoreRoots[start + count];
+                const active = self.lifecycle.active;
+                try { self.repairRoot(retained, active); count += 1; } catch { return false; }
+            }
+            self.mutateLifecycle({ kind: "recovered", start, count });
+        }
+        // A failed step is tried again at a later tick: it never stops the range.
+        if (self.fs.ready && self.lifecycle.restoreRoots.length === 0) {
+            try { self.steerHome(); } catch {}
+        }
+        return true;
+    }
+    let runtime = Memory.load(self.sessionRuntime);
+    runtime.observer = new Observer();
+    self.sessionRuntime = Memory.create(runtime);
+    if (!self.raft.voters.includes(self.raft.id) && !self.raft.joint.includes(self.raft.id)) {
+        return false;
+    }
+    // A lone voter is its own quorum: no other leader can exist to hear from, and the wait put 2.5-4 s on each start.
+    const alone = self.raft.voters.length === 1 && self.raft.joint.length === 0;
+    if (!alone && now - self.contact < self.timeout) { return false; }
+    self.contact = now;
+    self.timeout = electionTimeout(self.lifecycle.endpoints.length);
+    const campaign = self.raft.campaign();
+    if (self.raft.role === 1) {
+        self.preparePeers();
+        const pool = Memory.load(self.transport().peers);
+        const inbox = self.mailbox;
+        const payload = Raft.vote(campaign);
+        let awaiting = new Map<i64, i64>();
+        for (const endpoint of self.lifecycle.endpoints) {
+            if (endpoint.id === self.raft.id) { continue; }
+            self.serial += 1;
+            const serial = self.serial;
+            awaiting.set(serial, endpoint.id);
+            const target = endpoint;
+            const req: Protocol.Request = {
+                peer: self.raft.id, tenant: self.fs.policy.tenant, uid: 0, gid: 0, method: "vote", data: payload
+            };
+            Task.spawn((): i64 => {
+                sendOutgoing(inbox, serial, () => pooledBytes(pool, target, req));
+                return 0;
+            });
+        }
+        while (awaiting.size() > 0 && self.raft.role === 1) {
+            const received = Task.receive(self.mailbox);
+            if (received === undefined) { break; }
+            const event = received;
+            switch (event.kind) {
+                case "tick": { break; }
+                case "outgoing": {
+                    const peerId = awaiting.get(event.serial);
+                    if (peerId !== undefined) {
+                        awaiting.delete(event.serial);
+                        if (event.result.value !== undefined) {
+                            try {
+                                const reply = Raft.readVoteReply(event.result.value!);
+                                if (reply.voter === peerId) { self.raft.recordVote(reply); }
+                            } catch { /* ignore malformed vote reply from peer */ }
+                        }
+                    } else {
+                        self.peerDone(event.serial, event.result);
+                    }
+                    break;
+                }
+                case "incoming": {
+                    const incoming = event.request; const reply = event.reply; const known = event.known;
+                    if (
+                        incoming.peer > 0
+                            || incoming.method === "put"
+                            || incoming.method === "blob"
+                            || incoming.method === NODE_STATUS
+                    ) {
+                        reply.deliver(self.handleKnown(incoming, known));
+                    } else {
+                        self.pending.push({ request: incoming, reply, known });
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (self.raft.role === 2) { self.replicate(); } return self.raft.role === 2;
+}
+/** Marks the sessions this volume holds as it opens as ended: their next leader ticks expire them, one a tick, without
+ * waiting for their leases. Only a volume that no other process reaches may call it. */
+export function Volume.fenceOpenSessions(self: mut Volume): void {
+    let runtime = Memory.load(self.sessionRuntime);
+    let cursor = self.fs.sessions.keyedAfter(b"", b"");
+    while (true) {
+        const row = cursor.nextSlot(); if (row === undefined) { break; }
+        const session = self.fs.sessions.getAtSlot(row)!;
+        if (session.phase === "active" && session.token.history === self.fs.history) { runtime.stale.push(session); }
+    }
+    self.sessionRuntime = Memory.create(runtime);
+}
+function Volume.observeSessions(self: mut Volume, now: i64): bool throws string {
+    let runtime = Memory.load(self.sessionRuntime);
+    let observer = runtime.observer;
+    let expired = observe(observer, self.fs, self.raft.term, self.raft.role === 2, now, SESSION_PAGE);
+    if (runtime.stale.length > 0 && self.fs.ready) {
+        expired = [runtime.stale[0]];
+        runtime.stale = runtime.stale.slice(1);
+    }
+    runtime.observer = observer;
+    self.sessionRuntime = Memory.create(runtime);
+    for (const session of expired) {
+        if (self.raft.role !== 2 || self.raft.term !== observer.term) { break; }
+        const wall = sys.time();
+        if (wall < 0 || wall > MAX_WALL_MS) { throw "session expiry timestamp outside representation"; }
+        const command: FS.Command = {
+            sequence: 0,
+            session: session.token.session,
+            epoch: self.raft.term,
+            uid: 0,
+            gid: 0,
+            now: wall * NS_PER_MS,
+            op: { kind: "session", control: { kind: "expire", expected: session.generation } },
+            history: session.token.history,
+            incarnation: session.token.incarnation
+        };
+        let outcome: FS.Outcome | undefined = undefined;
+        try { outcome = self.mutate(command); } catch (error) { if (error !== PUBLICATION_PAUSED) { throw error; } }
+        if (outcome !== undefined && outcome.error !== 0 && outcome.error !== FS.ESTALE) {
+            throw `session expiry refused: ${outcome.error}`;
+        }
+        break;
+    }
+    return true;
+}
+/** The cut a read may use. A leader within its lease (LEASE_MS after a quorum heard it) answers alone;
+ * otherwise one quorum round confirms it, and renews the lease from the round's start. */
+export function Volume.quorum(self: mut Volume): i64 throws string {
+    const state = self.transport();
+    if (
+        self.raft.role === 2
+            && state.leaseTerm === self.raft.term
+            && Task.now() < state.lease
+            && self.raft.termAt(self.raft.commit) === self.raft.term
+    ) {
+        self.applyCommitted();
+        if (self.applied < self.raft.commit) { throw "volume read cut is not applied"; }
+        return self.raft.commit;
+    }
+    const started = Task.now();
+    const token = self.raft.beginRead();
+    self.replicateRound(true);
+    const index = self.raft.readIndex(token);
+    self.renewLease(started);
+    self.applyCommitted();
+    if (self.applied < index) { throw "volume read cut is not applied"; }
+    return index;
+}
+/** A quorum heard this leader after STARTED: its lease runs from there. */
+function Volume.renewLease(self: Volume, started: i64): void {
+    if (self.raft.role !== 2) { return; }
+    let state = self.transport();
+    state.lease = started + LEASE_MS;
+    state.leaseTerm = self.raft.term;
+    Memory.store(self.transportState, state);
+}
+/** This node took an append of its current leader now. */
+export function Volume.hear(self: Volume): void {
+    let state = self.transport();
+    state.heard = Task.now();
+    Memory.store(self.transportState, state);
+}
+/** A read barrier: the commit index that a read waits for. It fails unless this node leads with a quorum. */
+export function Volume.barrier(self: mut Volume): i64 throws string {
+    const cut = self.quorum();
+    if (!self.fs.ready) { throw "range history awaits committed bootstrap"; }
+    if (self.lifecycle.restoreRoots.length > 0) {
+        throw "range restore awaits verified durable byte coverage";
+    }
+    return cut;
+}
+/** The byte files kept from the log (one syncfs) and the page files sync at the same time: neither depends on the other. */
+export function Volume.checkpoint(self: mut Volume): Raft.Snapshot throws string {
+    if (self.applied !== self.raft.commit) { throw "volume checkpoint cut is not applied"; }
+    const previous = self.compactPages();
+    let base: Option<Raft.Snapshot> = undefined;
+    let fault: Option<string> = undefined;
+    try { base = self.compactAt(); } catch (e) { fault = e; }
+    // The old owner of a compaction goes with the step: the range reads only the new one.
+    if (previous !== undefined) { try { closePages(previous); } catch {} }
+    if (fault !== undefined) { throw fault; }
+    // The new files are whole once the checkpoint wrote its pages out.
+    if (previous !== undefined) { self.compacted = pageBytes(self.fs.pages!); }
+    self.retirePages();
+    return base!;
+}
+/** The image of the applied state, bound to its page files with the kept bytes synced, as the Raft base. */
+function Volume.compactAt(self: mut Volume): Raft.Snapshot throws string {
+    const image = snapshot(self);
+    const transport = self.transport();
+    const local = transport.local;
+    const kept = transport.kept;
+    const named = transport.named;
+    const syncing = (async (): bool throws string => {
+        syncKept(local, named);
+        return writeKept(local, kept);
+    })();
+    let bindFault: Option<string> = undefined;
+    try { self.bindSnapshot(image); } catch (e) { bindFault = e; }
+    let syncFault: Option<string> = undefined;
+    try { syncing.value(fault => "kept byte sync task fault"); } catch (e) { syncFault = e; }
+    if (bindFault !== undefined) { throw bindFault; }
+    if (syncFault !== undefined) { throw syncFault; }
+    return self.raft.compact(self.applied, image);
+}
+/** Each node checkpoints its applied state when its log fills to its share of RAFT_LOG_ENTRIES or RAFT_LOG_BYTES
+ * (entries from before Volume.logged carry their bytes). The shares differ, so a quorum never pauses at once: a follower of voter rank r
+ * of n checkpoints at (2n+r)/4n, the leader, which every write waits for, last at 3/4 (the rest is headroom for
+ * writes that commit while it cannot checkpoint). A sole node: at 1/2. */
+export function Volume.compactLog(self: mut Volume): bool throws string {
+    if (self.applied !== self.raft.commit || self.raft.joint.length > 0) { return false; }
+    let bytes: i64 = 0;
+    for (const e of self.raft.entries) { bytes += e.data.length; }
+    const n = self.raft.voters.length;
+    let share = 2 * n;
+    if (n > 1 && self.raft.role === 2) {
+        share = 3 * n;
+    } else if (n > 1) {
+        for (const r of range(0, n)) { if (self.raft.voters[r] === self.raft.id) { share = 2 * n + r; } }
+    }
+    if (self.raft.entries.length * 4 * n<RAFT_LOG_ENTRIES * share && bytes * 4 * n<RAFT_LOG_BYTES * share) {
+        return false;
+    }
+    self.checkpoint();
+    return true;
+}
+/** Keeps the bytes of the stored writes of batch OP, which stay in its entry (FS.batchable); one that failed is kept
+ * too, as the bytes of any entry are. */
+export function Volume.keepBatch(self: Volume, op: FS.Op): bool throws string {
+    if (op.kind === "batch") {
+        for (const sub of op.ops) {
+            if (sub.kind === "store") {
+                if (sub.blob !== undefined && sub.data.length > 0) { self.keep(sub.blob!, sub.data); }
+            }
+        }
+    }
+    return true;
+}
+/** Keeps the bytes of a small stored write, which its log entry holds, in memory: no file for each write. The
+ * checkpoint writes them as blobs before its log drops the entries (writeKept), and reads take them from here until
+ * then (Volume.keptBytes). A crash loses nothing: the log has them, and its replay keeps them again. */
+export function Volume.keep(self: Volume, identity: Store.Identity, data: bytes): bool throws string {
+    Memory.update(self.transport().kept, (kept: mut Map<string, Kept>): bool => {
+        kept.set(identity.digest, { blob: identity, data });
+        return true;
+    });
+    return true;
+}
+/** The bytes of BLOB that this node keeps in memory (Volume.keep). */
+export function Volume.keptBytes(self: Volume, blob: Store.Identity): Option<bytes> {
+    const k = Memory.load(self.transport().kept).get(blob.digest);
+    if (k !== undefined) { if (k.blob.tenant === blob.tenant && k.blob.length === blob.length) { return k.data; } }
+    return undefined;
+}
+/** Writes the bytes kept in memory as blobs, syncs them (one syncfs on a node) and drops them: the checkpoint runs it
+ * before its log drops the entries that hold them. Bytes kept while it runs stay for the next. */
+function writeKept(local: Store.Local, kept: Ref<Map<string, Kept>>): bool throws string {
+    const taken = Memory.load(kept);
+    if (taken.size() === 0) { return true; }
+    let blobs: Vec<Store.Identity> = [];
+    for (const k of taken.values()) { local.keep(k.blob, k.data); blobs.push(k.blob); }
+    local.syncKept(blobs);
+    const written = blobs;
+    Memory.update(kept, (map: mut Map<string, Kept>): bool => {
+        for (const blob of written) { map.delete(blob.digest); }
+        return true;
+    });
+    return true;
+}
+export function Volume.syncKept(self: Volume): bool throws string {
+    const transport = self.transport();
+    syncKept(transport.local, transport.named);
+    return writeKept(transport.local, transport.kept);
+}
+/** Keeps the bytes that a log entry names by identity (Volume.logged, Volume.carried): Raft syncs them before the entry. */
+function Volume.name(self: Volume, identity: Store.Identity, data: bytes): bool throws string {
+    const transport = self.transport();
+    const blob = transport.local.keep(identity, data);
+    let named = Memory.load(transport.named);
+    named.push(blob);
+    Memory.store(transport.named, named);
+    return true;
+}
+/** The log payload of COMMAND. On a one-node range the bytes of a stored write of at least FS.INLINE_STORE_BYTES go to
+ * their blob now, and the entry names them by identity (FS tag 30): the node writes them once, not in the log and again
+ * as a blob, and Raft syncs the blob before the entry. With more nodes the bytes stay in the entry, for an append
+ * carries no bytes beside its entries. A smaller write stays in its entry: its
+ * one log sync is the cheapest durable write (as ZFS logs small writes in its intent log); its bytes are kept in memory now too
+ * (Volume.keep), for an adopted projection applies nothing again, and become a blob at the checkpoint. A failed write keeps its bytes. */
+export function Volume.logged(self: Volume, command: FS.Command, outcome: FS.Outcome): bytes throws string {
+    let entry = command; const op = command.op; self.keepBatch(op);
+    if (op.kind === "store") {
+        if (op.blob !== undefined && op.data.length > 0 && outcome.error === 0) {
+            if (op.data.length >= FS.INLINE_STORE_BYTES && self.fs.policy.backends.length <= 1) {
+                self.name(op.blob!, op.data);
+                entry.op = { kind: "store", handle: op.handle, pieces: op.pieces, data: b"", blob: op.blob };
+            } else {
+                self.keep(op.blob!, op.data);
+            }
+        }
+    }
+    let payload = b"\u0001"; FS.writeCommand(payload, entry); return payload;
+}
+export function Volume.propose(self: mut Volume, payload: bytes): i64 throws string {
+    if (self.raft.role !== 2) { throw "not the current range leader"; } self.compactLog();
+    // A commit means a quorum took entries made after STARTED: it renews the lease too.
+    const started = Task.now();
+    const term = self.raft.term;
+    const index = self.raft.propose(payload);
+    self.replicateRound(true);
+    if (self.raft.commit < index || self.raft.termAt(index) !== term) {
+        throw "commit outcome unknown: proposed term/index lacks committed authority";
+    }
+    self.renewLease(started);
+    self.applyCommitted();
+    return index;
+}
+/** Projects command on the staged candidate self, at log position next. Some(outcome) settles it
+ * without a proposal and leaves self unchanged; none admits it and self includes it. */
+export function Volume.stage(self: mut Volume, command: FS.Command, next: i64): Staged throws string {
+    // A committed exact request is evidence, independent of a later leader's term.
+    try {
+        const previous = FS.replay(self.fs, command);
+        if (previous !== undefined) { return Staged(true, previous); }
+    } catch (error) {
+        return Staged(true, { error, value: 0, revision: 0 });
+    }
+    if (command.epoch !== self.raft.term) { return Staged(true, { error: FS.ESTALE, value: 0, revision: 0 }); }
+    const op = command.op;
+    if (FS.storesBytes(op) && self.raft.voters.length < self.fs.policy.copies) {
+        throw "bytes in the range log need at least as many voters as byte copies";
+    }
+    let candidate = self;
+    const projected = FS.apply(candidate.fs, command, Journal.boundary(self.fs.history, next));
+    if (command.sequence === 0) {
+        if (projected.error !== 0 && projected.error !== FS.EINPROGRESS) { return Staged(true, projected); }
+    } else {
+        try {
+            FS.receipt(
+                candidate.fs,
+                { history: command.history, incarnation: command.incarnation, session: command.session },
+                command.sequence,
+                command.uid,
+                command.gid
+            );
+        } catch { return Staged(true, projected); }
+    }
+    // FS.replay above found no record of the sequence before the command, so a record now is the command's own.
+    // Controls such as renew/ack/prune remain live while roots are captured.
+    // Expire/retire may reap an open-unlinked inode: the canonical FS delta,
+    // rather than a second operation classification, decides publication safety.
+    // Relatime's existing access operation changes timestamps/revision only.
+    const rootNeutral = command.op.kind === "access"
+        || (command.op.kind === "session" && FS.rootDelta(candidate.fs).length === 0);
+    if (!rootNeutral && Lifecycle.pausesPublications(self.lifecycle)) { throw PUBLICATION_PAUSED; }
+    candidate.filesRoots();
+    if (projected.error === 0) { candidate.adoptStages(); }
+    try { snapshotSize(candidate); } catch { return Staged(true, { error: FS.ENOSPC, value: 0, revision: 0 }); }
+    // A projection that the commit adopts is not applied again: its changes are noted here.
+    if (projected.error === 0) { candidate.noteChanges(command); }
+    self = candidate;
+    return Staged(false, projected);
+}
+export function Volume.leading(self: Volume): bool {
+    return self.raft.role === 2
+        && self.fs.ready
+        && self.lifecycle.restoreRoots.length === 0
+        && self.applied === self.raft.commit
+        && self.raft.termAt(self.raft.commit) === self.raft.term;
+}
+export function Volume.completion(self: Volume, index: i64, term: i64): FS.Outcome throws string {
+    if (self.raft.commit < index || self.raft.termAt(index) !== term) {
+        throw "commit outcome unknown: proposed term/index lacks committed authority";
+    }
+    for (const done of Memory.load(self.sessionRuntime).completions) {
+        if (done.index === index) { return done.outcome; }
+    }
+    throw "commit outcome unknown: completion superseded; retry identical identity";
+}

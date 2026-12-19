@@ -111,7 +111,7 @@ Everything in this repository is Apache-2.0 and builds and runs with no other co
 | VokHW | [`hw`](hw/README.md) | Cross-vendor CPU/GPU discovery, GPU kernel compiler and driver loader (CUDA PTX, AMD ROCm, Apple Metal), video codecs and hardware telemetry |
 | Polyglot VM | [`vm`](vm/README.md) | JavaScript/TypeScript, Python 3 (`libvokpython`), WebAssembly SIMD, Lua 5.1 and Node-API (`libvoknapi`) coroutine bridges |
 
-Vok also distributes optional prebuilt plugins that are free to use but not open source, distributed from [vok.sh/packages](https://vok.sh/packages). Nothing in this
+The toolchain and its packages, including the AI, database, file system and storage packages, are open source under Apache-2.0. Prebuilt binaries of them are distributed from [vok.sh/packages](https://vok.sh/packages). Nothing in this
 repository depends on them.
 
 ## Build from source
@@ -143,6 +143,5 @@ Ask questions in [Discussions](https://github.com/vok-sh/vok/discussions), repor
 in a public issue. See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a change, [GOVERNANCE.md](GOVERNANCE.md) for
 who decides and how releases are made, and the [changelog](https://vok.sh/changelog) for release notes.
 
-This repository is [Apache-2.0](LICENSE). Optional inference binaries such as `@vok/llm` and
-`@vok/ai-media` are separate products under the [Vok EULA](https://vok.sh/license#vokcloud-license).
+This repository is [Apache-2.0](LICENSE). The AI, database, file system and storage packages, including `@vok/llm` and `@vok/ai-media`, are open source under the same license. Their prebuilt binaries come from [vok.sh/packages](https://vok.sh/packages).
 Check [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) for third-party terms.

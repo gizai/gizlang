@@ -1,0 +1,467 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// db/local.vok: the VokDB engine in this process, the one owner of that path. It serves a folder (serve), and gives
+// typed records (`@vok/model/data`) their engine as a Data.Engine. `@vok/model/data`, `@vok/model/store` and the record layer import no engine
+// module, so an app on SQLite or PostgreSQL links none. Only .vok programs reach it.
+import * as Task from "vok/task";
+import * as Http from "vok/http";
+import * as Sql from "vok/sql";
+import {SqlError, sqlError} from "vok/sql";
+import {hexEncode, parseI64} from "vok/text";
+import {Position, cursor, readCursor} from "vok/journal";
+import * as Access from "./access.vok";
+import * as Server from "./server/server.vok";
+import * as Store from "@vok/model/store";
+import * as Data from "@vok/model/data";
+import * as Tree from "@vok/model/sql/tree";
+import * as Model from "@vok/model/model";
+import * as Query from "@vok/model/query";
+import * as Policy from "@vok/model/policy";
+import {Value} from "@vok/model/value";
+import {DbError, dbError, semanticKind} from "@vok/model/error";
+import {dialectOf} from "@vok/model/sql/types/dialect";
+
+/** Where typed connections reach an engine this process serves, from any thread. */
+export type Endpoint = { endpoint: Access.Endpoint; identity: string; secret: bytes; };
+/** A VokDB folder this process serves (serve): its engine for typed records (Data.open with `engine`, Data.connect), where it is, and STOP,
+ * which stops its server after a checkpoint. A connection to it is Store.open of its folder, as from any other process. */
+export type Served = { engine: Data.Engine; endpoint: Endpoint; stop: () => void; };
+
+/** How a served folder keeps a commit. With `sync` (the default) a commit answers after the disk holds it: it survives a
+ * power loss. Without it a commit answers when the operating system has it: it survives the end of the process, and a
+ * power loss may lose the last commits (never a part of one). */
+export type Options = { sync: bool; };
+/** The folders of the databases that `memory` serves start with this name, then the process id. */
+const MEMORY_NAME = "gizdb-memory-";
+/** The memory file system of this host, where it has one (Linux); else none. */
+const MEMORY_FILES = "/dev/shm";
+/** Serves a new, empty VokDB in memory until Served.stop, which ends it: nothing of it stays. Its files are in the
+ * host's memory file system where there is one, else in the temporary folder, and no commit waits for a disk. A
+ * database to keep, in memory or not, is `serve` of a folder you name, with `{ sync: false }` to not wait for the disk. */
+export function memory(): Served throws SqlError {
+    let base = MEMORY_FILES;
+    if (sys.exists(MEMORY_FILES)) { sweep(); } else {
+        try { base = sys.temporaryDir().temporaryPath(); } catch (e) { throw sqlError(`no temporary folder: ${e.reason()}`); }
+    }
+    const made = hexEncode(sys.randomBytes(6).mapErr(e => sqlError(`random: ${e.reason()}`)));
+    const folder = `${base}/${MEMORY_NAME}${sys.processId()}-${made}`;
+    const served = serve(folder, { sync: false });
+    const stop = served.stop;
+    return { engine: served.engine, endpoint: served.endpoint, stop: (): void => {
+        stop();
+        try { sys.removeTree(folder); } catch {}
+    } };
+}
+/** Removes the memory databases of processes that ended without their stop (a crash): their memory would stay taken. */
+function sweep(): void {
+    try {
+        const dir = sys.directory(MEMORY_FILES);
+        try {
+            for (const name of dir.list("")) {
+                if (!name.startsWith(MEMORY_NAME)) { continue; }
+                const owner = name.byteSlice(MEMORY_NAME.byteLength, name.byteLength).split("-")[0];
+                if (owner !== "" && !sys.exists(`/proc/${owner}`)) { try { dir.removeTree(name); } catch {} }
+            }
+        } finally { dir.dispose(); }
+    } catch { /* not listed: the leftovers stay */ }
+}
+/** Serves the VokDB folder `location` in this process until Served.stop: its engine for typed records (Data.open with `engine`), and the
+ * PostgreSQL server at its unix socket, which every connection reaches with Store.open, this process's too. Its first
+ * start moves in the SQLite file `location`.db when there is one (Store.movedIn). A folder that a process serves already
+ * is an error: serving has one owner. */
+export function serve(location: string, how: Options = { sync: true }): Served throws SqlError {
+    const place = Store.placeOf(location);
+    if (Store.serving(place.path)) { throw sqlError(`The VokDB folder ${place.path} is served already.`); }
+    // The server listens in the socket folder; it makes only its data folder.
+    const run = Store.vokdbSocket(place.path);
+    sys.makeDirectories(run).mapErr(e => { return sqlError(e.message()); });
+    const options: Server.Options = {
+        ...Server.defaultOptions(`${place.path}/${Store.VOKDB_FILES}`),
+        host: "",
+        port: 5432,
+        socket: run,
+        password: place.secret,
+        quota: Sql.quota(),
+        // Prefer two loops so a session can answer while another runs a long statement.
+        threads: Server.sessionThreads(2).mapErr(e => sqlError(e.message())),
+        synchronousCommit: how.sync
+    };
+    let started: Server.Running;
+    try { started = Server.startData(options, "web"); } catch (why) {
+        throw sqlError(`VokDB did not start in ${place.path}: ${why}`);
+    }
+    const running = started;
+    const endpoint: Endpoint = { endpoint: running.endpoint, identity: running.identity, secret: running.secret };
+    const served: Served = {
+        engine: engineOf(endpoint),
+        endpoint: endpoint,
+        // The stop, not Task.cancel: the server then checkpoints and ends its accepting thread and loops.
+        stop: (): void => { try { running.close(); } catch {} }
+    };
+    try { Store.movedIn(location, place.path); } catch (e) {
+        served.stop();
+        throw e;
+    }
+    return served;
+}
+const SHARED_SERVED: Task.Cell<Map<string, Endpoint>> = Task.cell(new Map<string, Endpoint>());
+const SHARED_LOCK: Task.Atomic = Task.atomic(0);
+/** Process-scoped embedded server registry: serves LOCATION once in this process (serialized against concurrent callers)
+ * and returns its native Endpoint so callers use in-process Access instead of opening per-request Unix-socket PG pools.
+ * Returns none when another process already serves LOCATION. */
+export function shared(location: string, how: Options = { sync: true }): Option<Endpoint> throws SqlError {
+    const place = Store.placeOf(location);
+    const existing = SHARED_SERVED.load().get(place.path);
+    if (existing !== undefined) { return existing; }
+    while (!SHARED_LOCK.compareExchange(0, 1)) { Task.sleep(1); }
+    try {
+        const again = SHARED_SERVED.load().get(place.path);
+        if (again !== undefined) { return again; }
+        if (Store.serving(place.path)) { return undefined; }
+        let served: Option<Served> = undefined;
+        try { served = serve(location, how); } catch (e) {
+            // Another process may have started serving between the check and lock acquisition.
+            if (Store.serving(place.path)) { return undefined; }
+            throw e;
+        }
+        const ep = served!.endpoint;
+        let next = SHARED_SERVED.load();
+        next.set(place.path, ep);
+        SHARED_SERVED.store(next);
+        return ep;
+    } finally {
+        SHARED_LOCK.store(0);
+    }
+}
+/** The engine at ENDPOINT as typed records take it (Data.Engine). */
+export function engineOf(endpoint: Endpoint): Data.Engine { return endpoint; }
+/** NAME on a connection of its own whose calls all go to the data actor (a factory that may make no state of its thread,
+ * App.Serving.uploads). */
+export function Endpoint.connect(self: Endpoint, name: string): Data.Db throws DbError {
+    return db(connectTo(self), name);
+}
+/** NAME on a connection of its own whose reads run on the thread of SYS (Access.Lane). */
+export function Endpoint.of(self: Endpoint, name: string): Data.Db throws DbError {
+    const opened = connectTo(self);
+    return engineDb(opened, name, Access.lane(opened));
+}
+/** A connection of its own to ENDPOINT. */
+export function connectTo(endpoint: Endpoint): Access.Connection throws DbError {
+    return Access.connect(endpoint.endpoint, endpoint.identity, endpoint.secret);
+}
+/** The database NAME of CONNECTION, on the VokDB engine: every call goes to its data actor. Data.open reads on its thread. */
+export function db(connection: Access.Connection, name: string): Data.Db {
+    return engineDb(connection, name, undefined);
+}
+/** The database NAME of CONNECTION, whose reads run on LANE when it has one (Data.open makes its own lane). */
+export function engineDb(connection: Access.Connection, name: string, lane: Option<Access.Lane>): Data.Db {
+    return { source: Access.native(connection, name, lane), ops: {
+        install: (shapes): bool throws Model.Rejection => {
+            return engineInstall(connection, shapes);
+        }, define: (statements): bool throws Model.Rejection => {
+            return engineDefine(connection, statements);
+        }, write: (writes, conflict, schema): i64 throws Model.Rejection => {
+            return engineWrite(connection, writes, conflict, schema);
+        }, follow: (find, dependencies): string throws Model.Rejection => {
+            return engineFollow(connection, find, dependencies);
+        }, changed: (id, waitMs) => {
+            return engineChanged(connection, id, waitMs);
+        }, unfollow: id => { return engineUnfollow(connection, id); }, dispose: (): bool throws DbError => {
+            const own = lane;
+            let failed: DbError | undefined = undefined;
+            if (own !== undefined) { try { own.dispose(); } catch (e) { failed = e; } }
+            connection.dispose();
+            if (failed !== undefined) { throw failed; }
+            return true;
+        }, within: (work): bool throws Model.Rejection => {
+            return engineWithin(connection, name, work);
+        }, version: (): i64 => { return connection.commits(); }
+    }, schema: "", scope: undefined, rowLimit: 0, store: undefined };
+}
+/** As Store.migrate on a SQL store: a table that is there gets its missing columns first (Store.additions), so an app
+ * whose record gained a field starts on its old rows; then the tables and indexes that are not there. */
+function engineInstall(connection: Access.Connection, shapes: Vec<Model.Shape>): bool throws Model.Rejection {
+    const dialect = dialectOf("postgres");
+    let ddl: Vec<Tree.Statement> = [];
+    for (const shape of shapes) {
+        const existing = engineColumns(connection, Model.tableOf(shape)).mapErr(e => e.rejection());
+        if (existing.length > 0) {
+            for (const sql of Store.additions(shape, dialect, existing).mapErr(e => e.rejection())) {
+                for (const statement of Tree.statements(sql).mapErr(e => e.rejection())) { ddl.push(statement); }
+            }
+        }
+        for (const statement of Tree.defineCommands(Model.schema(shape, dialect)).mapErr(e => e.rejection())) {
+            ddl.push(statement);
+        }
+    }
+    for (const statement of ddl) { connection.write([statement], []).mapErr(e => e.rejection()); }
+    return true;
+}
+/** The columns of TABLE on the engine, none when it is not there. */
+function engineColumns(connection: Access.Connection, table: string): Vec<string> throws DbError {
+    // A table of a schema (auth.users) is looked up in that schema.
+    const dot = table.byteIndexOf(".");
+    const own = dot > 0 ? table.byteSlice(dot + 1, table.byteLength) : table;
+    const schema = dot > 0 ? table.byteSlice(0, dot) : "";
+    // SELECT column_name FROM information_schema.columns WHERE table_schema = SCHEMA (else current_schema()) AND table_name = OWN
+    let here = Tree.expr("call");
+    here.name = "current_schema";
+    // As the parser keeps a table of a system schema: its own name, and the schema beside it.
+    let named = Tree.table("columns");
+    named.from[0].schema = "information_schema";
+    named.items = [{ expr: Tree.columnRef("", "column_name"), alias: "", text: "", quoted: false }];
+    named.where = [
+        Tree.exprOf(
+            "and",
+            [
+                Tree.exprOf(
+                    "=",
+                    [Tree.columnRef("", "table_schema"), schema === "" ? here : Tree.lit({ kind: "text", v: schema })]
+                ),
+                Tree.exprOf("=", [Tree.columnRef("", "table_name"), Tree.lit({ kind: "text", v: own })])
+            ]
+        )
+    ];
+    let reader: Access.Token | undefined = undefined;
+    const matched = connection.read(
+        Tree.rows(named, [{ name: "column_name", ty: { kind: "text" }, nullable: false }]), true
+    );
+    switch (matched.kind) {
+        case "opened": { const id = matched.reader; reader = id; break; }
+        case "connected": { break; }
+        case "batch": { break; }
+        case "blocked": { break; }
+        case "yield": { break; }
+        case "done": { break; }
+        case "written": { break; }
+        case "observed": { break; }
+        case "delta": { break; }
+        case "control": { break; }
+        case "closed": { break; }
+    }
+    if (reader === undefined) {
+        throw dbError({ kind: "protocol" }, "expected a reader of a table's columns");
+    }
+    let names: Vec<string> = []; let done = false;
+    while (!done) {
+        try {
+            const reply = connection.page(reader, 1024, Access.PAGE_BYTES); switch (reply.kind) {
+                case "batch": {
+                    const batch = reply.batch;
+                    for (const at of range(0, batch.n)) {
+                        const name = Tree.cell(batch, 0, at);
+                        if (name.kind === "text") { names.push(name.v); }
+                    } break;
+                }
+                case "done": { done = true; break; }
+                case "yield": { break; }
+                case "connected": { done = true; break; }
+                case "opened": { done = true; break; }
+                case "blocked": { done = true; break; }
+                case "written": { done = true; break; }
+                case "observed": { done = true; break; }
+                case "delta": { done = true; break; }
+                case "control": { done = true; break; }
+                case "closed": { done = true; break; }
+            }
+        } catch (error) { try { connection.retire(reader); } catch {} throw error; }
+    }
+    try { connection.retire(reader); } catch {}
+    return names;
+}
+function engineDefine(connection: Access.Connection, statements: Vec<string>): bool throws Model.Rejection {
+    for (const text of statements) {
+        for (const statement of Tree.statements(text).mapErr(e => e.rejection())) {
+            connection.write([statement], []).mapErr(e => e.rejection());
+        }
+    }
+    return true;
+}
+function engineWrite(
+    connection: Access.Connection, writes: Vec<Policy.Write>, conflict: string, schema: string
+): i64 throws Model.Rejection {
+    // A write that lost a race to a later commit (a row it read, such as a foreign key's parent, was written meanwhile)
+    // changed nothing: it runs again on a new snapshot, where its guards and checks are read again. One that still
+    // conflicts is the caller's conflict.
+    let tries: i64 = 1;
+    while (true) {
+        try { return engineWriteOnce(connection, writes, schema); } catch (error) {
+            const kind = semanticKind(error);
+            if (kind === "conflict" && tries < WRITE_TRIES) { tries += 1; continue; }
+            if (kind === "conflict" || kind === "unique" || kind === "exists") {
+                throw Model.rejection(Http.STATUS_CONFLICT, conflict);
+            }
+            throw error.rejection();
+        }
+    }
+}
+/** How many times a write runs before its conflict is the caller's (engineWrite). */
+const WRITE_TRIES: i64 = 4;
+function engineWriteOnce(connection: Access.Connection, writes: Vec<Policy.Write>, schema: string): i64 throws DbError {
+    // One write is one call: the engine commits it at once, so a large INSERT loads as a batch (Conn.closing).
+    if (writes.length === 1) {
+        return written(connection.write(Policy.commandsIn(writes[0], schema), writes[0].params));
+    }
+    const tx = connection.begin();
+    let affected: i64;
+    try { affected = stagedOnce(tx, writes, schema); } catch (e) {
+        try { tx.rollback(); } catch {}
+        throw e;
+    }
+    void(tx.commit());
+    return affected;
+}
+/** WRITES staged in the open transaction TX, placed in SCHEMA ("" none); how many rows they changed. */
+function staged(
+    tx: Access.Transaction, writes: Vec<Policy.Write>, conflict: string, schema: string
+): i64 throws Model.Rejection {
+    try { return stagedOnce(tx, writes, schema); } catch (error) {
+        const kind = semanticKind(error);
+        if (kind === "conflict" || kind === "unique" || kind === "exists") {
+            throw Model.rejection(Http.STATUS_CONFLICT, conflict);
+        }
+        throw error.rejection();
+    }
+}
+/** WRITES in TX, each its own statement group: each numbers its parameters from $1. How many rows they changed. */
+function stagedOnce(tx: Access.Transaction, writes: Vec<Policy.Write>, schema: string): i64 throws DbError {
+    let affected: i64 = 0;
+    for (const w of writes) { affected += written(tx.write(Policy.commandsIn(w, schema), w.params)); }
+    return affected;
+}
+/** WORK with records whose reads and writes are one transaction of CONNECTION: committed when WORK succeeds, else undone. */
+function engineWithin(
+    connection: Access.Connection, name: string, work: (held: Data.Db) => bool throws Model.Rejection
+): bool throws Model.Rejection {
+    const tx = connection.begin().mapErr(e => e.rejection());
+    try { work(engineHeld(connection, tx, name)); } catch (r) { try { tx.rollback(); } catch {} throw r; }
+    tx.commit().mapErr(e => e.rejection());
+    return true;
+}
+/** The records of the open transaction TX of CONNECTION. */
+function engineHeld(connection: Access.Connection, tx: Access.Transaction, name: string): Data.Db {
+    return { source: Access.nativeIn(tx, name), ops: {
+        install: (): bool throws Model.Rejection => {
+            throw Data.heldRefusal();
+        }, define: (): bool throws Model.Rejection => {
+            throw Data.heldRefusal();
+        }, write: (writes, conflict, schema): i64 throws Model.Rejection => {
+            // A refused write inside a savepoint leaves the transaction open, with its snapshot, once rolled back to it.
+            tx.savepoint(Data.WRITE_POINT).mapErr(e => e.rejection());
+            let n: i64 = 0;
+            try { n = staged(tx, writes, conflict, schema); } catch (r) {
+                tx.rollbackTo(Data.WRITE_POINT).mapErr(e => e.rejection());
+                throw r;
+            }
+            tx.release(Data.WRITE_POINT).mapErr(e => e.rejection());
+            return n;
+        }, follow: (find, dependencies): string throws Model.Rejection => {
+            return engineFollow(connection, find, dependencies);
+        }, changed: (id, waitMs) => {
+            return engineChanged(connection, id, waitMs);
+        }, unfollow: id => {
+            return engineUnfollow(connection, id);
+        }, dispose: (): bool throws DbError => {
+            return true;
+        }, within: (inner): bool throws Model.Rejection => {
+            tx.savepoint(Data.WITHIN_POINT).mapErr(e => e.rejection());
+            try { inner(engineHeld(connection, tx, name)); } catch (r) {
+                tx.rollbackTo(Data.WITHIN_POINT).mapErr(e => e.rejection());
+                throw r;
+            }
+            tx.release(Data.WITHIN_POINT).mapErr(e => e.rejection());
+            return true;
+        }, version: (): i64 => { return -1; }
+    }, schema: "", scope: undefined, rowLimit: 0, store: undefined };
+}
+function written(reply: Access.Reply): i64 { return reply.kind === "written" ? reply.affected : 0; }
+/** One reader's live view of a selection: a VokDB watch (Access.observe) of
+ * the changes of the selection's table in the WAL journal (changes()). The
+ * filter and RLS are evaluated on both WAL images, so a row leaving the selection invalidates its key too.
+ * The follow id holds the watch's token (its capability), the key column and the
+ * position read up to, so any thread's connection of the same principal can
+ * read it, and the Db keeps no state for it. The engine retires a watch that
+ * nobody reads for its lease (Access.Config.leaseMs). */
+type Follow = { token: Access.Token; position: Position; key: i64; };
+function followId(f: Follow): string { return `${Access.tokenText(f.token)}.${f.key}.${cursor(f.position)}`; }
+function readFollow(id: string): Option<Follow> {
+    const parts = id.split(".");
+    if (parts.length !== 4) { return undefined; }
+    const token = Access.readToken(`${parts[0]}.${parts[1]}`);
+    if (token !== undefined) {
+        const matched = parseI64(parts[2]).option();
+        if (matched !== undefined) {
+            const key = matched;
+            try {
+            const position = readCursor(parts[3]);
+            if (key >= 0) { return Follow(token, position, key); }
+            } catch { /* not a cursor: the command is read on, below */ }
+        }
+    }
+    return undefined;
+}
+function engineFollow(
+    connection: Access.Connection, find: Query.Query<Vec<Value>>, dependencies: Vec<string>
+): string throws Model.Rejection {
+    let query = Query.prepared(find, [], false).mapErr(e => e.rejection());
+    // A watch keeps a set of rows: VokDB maintains no order for it.
+    query.tree.orderBy = [];
+    const shape = find.shape;
+    let key: i64 = -1;
+    for (const at of range(0, shape.fields.length)) { if (key < 0 && shape.fields[at].key) { key = at; } }
+    if (key < 0) { throw dbError({ kind: "schema" }, `${shape.name} has no key to follow`).rejection(); }
+    let view = "";
+    try { view = hexEncode(sys.randomBytes(16)); } catch (e) {
+        throw dbError({ kind: "io" }, e.reason()).rejection();
+    }
+    const reply = connection.observe(view, query, true, dependencies).mapErr(e => e.rejection());
+    if (reply.kind === "observed") { return followId({ token: reply.watch, position: reply.position, key }); }
+    throw dbError({ kind: "internal" }, "observe gave no watch").rejection();
+}
+function engineUnfollow(connection: Access.Connection, id: string): bool throws Model.Rejection {
+    const found = readFollow(id);
+    if (found !== undefined) { try { connection.retire(found.token); } catch {} }
+    return true;
+}
+function engineChanged(connection: Access.Connection, id: string, waitMs: i64): Data.Changed throws Model.Rejection {
+    const deadline = Task.now() + waitMs;
+    const found = readFollow(id);
+    if (found === undefined) { return { keys: [], lost: true, follow: id, whole: false }; }
+    let f = found;
+    // Every commit of the engine moves the count once it is durable (Access Actor.signal), so the wait asks once a move.
+    let seen = connection.commits();
+    while (true) {
+        try {
+            const reply = connection.changes(f.token, f.position); if (reply.kind === "delta") {
+                const delivery = reply.delivery;
+                if (delivery.generation !== "") {
+                    f.position = delivery.through;
+                    return { keys: [], lost: false, follow: followId(f), whole: true };
+                }
+                let keys: Vec<Value> = []; let included = new Map<bytes, bool>();
+                for (const signed of delivery.batches) {
+                    // Either authorized image can invalidate the key; the caller reads its current membership.
+                    const hit = signed.batch.cols.length - 1;
+                    for (const row of range(0, signed.batch.n)) {
+                        if (
+                            f.key < hit
+                                && Tree.cell(signed.batch, hit, row) === (
+                                    { kind: "boolean", v: true } satisfies Value
+                                )
+                        ) {
+                            Data.changedKey(keys, included, Tree.cell(signed.batch, f.key, row));
+                        }
+                    }
+                }
+                f.position = delivery.through;
+                if (keys.length > 0 || Task.now() >= deadline) {
+                    return { keys, lost: false, follow: followId(f), whole: false };
+                }
+            }
+        } catch { return { keys: [], lost: true, follow: id, whole: false }; }
+        const left = deadline - Task.now();
+        if (left <= 0) { return { keys: [], lost: false, follow: followId(f), whole: false }; }
+        seen = connection.waitCommits(seen, left);
+    }
+}

@@ -1,0 +1,1763 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Foreign keys and the other constraints a write checks: the referenced and referencing rows, their actions
+// (CASCADE, SET NULL, SET DEFAULT, RESTRICT), deferred checks, and the staged rows of a bulk load.
+import * as Memory from "vok/memory";
+import {Value, compareValues, keyValue, ColumnDef, Schema, encodeTuple, sameTuple, IndexDef} from "@vok/model/value";
+import {
+    Engine, StorageContext, ownUnique, ChunkedTx, StagedLoad, ownAt, Ops, operationBatch, joinedColumns
+} from "../core/engine.vok";
+import {STAGED_COMMITS} from "../core/metrics.vok";
+import {DbError, dbError, detailed, noRelation, memoryError, hasReason, CHUNKED_KEY_TWICE} from "@vok/model/error";
+import {requireRoom, WRITE_ROOM} from "../core/segment.vok";
+import {Select, From, Expr, Statement, Item, exprOf, columnRef, lit, expr, select} from "@vok/model/sql/ast";
+import {assign, assignAs, assignment, Assignment, keeps, render, truth} from "@vok/model/sql/types/types";
+import {X, Ctx, constX, node, CALL, evalRow} from "./exec/vm.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {anyNull} from "@vok/model/sql/types/scalar";
+import {Binder, pgDeclared, nameOf} from "./bind.vok";
+import {sequence} from "@vok/model/sql/catalog/sequence";
+import {optimize} from "./exec/optimize.vok";
+import {nativeTableAccess, permitColumns} from "./catalog/acl.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {
+    Conn, colIndex, noRows, UpdateBound, partialSet, sameColumns, scopeOf, riOff, indexOwner
+} from "./conn.vok";
+import {Table, indexValues, keySort} from "../core/table.vok";
+import {triggersOf} from "@vok/model/sql/catalog/routine";
+import {primaryKeyName, AUTO} from "./catalog/pgcatalog.vok";
+import {hasKey} from "@vok/model/value";
+import {quoteIdentifier} from "vok/text";
+import {Dialect} from "@vok/model/sql/types/dialect";
+import {parse, syntaxError, shownName} from "@vok/model/sql/parse";
+import {parseExpr, substStatement} from "./catalog/proc.vok";
+import {sqlstate} from "@vok/model/sql/errors";
+import {
+    systemColumn,
+    Fk,
+    joinPositions,
+    foreignKeys,
+    referencing,
+    actionKind,
+    namedOf,
+    disabledChecks,
+    fksOf,
+    actionColumns,
+    generationOf,
+    identityKind,
+    hasIdentity,
+    namesKind
+} from "./catalog/keys.vok";
+import {Column, builder} from "@vok/model/core/column";
+import {sameColumnName} from "@vok/model/core/names";
+import {parallel, cores, join} from "vok/task";
+import {CopyPage, copyFormat, binaryKind} from "./copy.vok";
+import {pgIdent} from "./functions/fntext.vok";
+import {some} from "vok/collections";
+import {} from "./select.vok";
+import {partitionKey, tableOf} from "./trigger.vok";
+import {checksOf} from "@vok/model/sql/catalog/records";
+
+export function Conn.fkEntry(
+    self: Conn, e: Engine, schema: Schema, cols: Vec<string>, reference: string, given: string
+): string throws DbError {
+    const f = reference.split("\u0002");
+    const parent = f[0].toLowerCase();
+    nativeTableAccess(self.roles, parent);
+    let ps = schema;
+    if (parent !== schema.name) {
+        const x2 = e.schemaIn(self.tx, parent);
+        if (x2 !== undefined) { ps = x2; } else { throw noRelation(f[0]); }
+    }
+    let at: Vec<i64> = [];
+    let named: Vec<string> = [];
+    for (const n of cols) { named.push(n); }
+    if (f[1] !== "") { for (const n of f[1].split(",")) { named.push(n); } }
+    for (const n of named) {
+        if (systemColumn(n.toLowerCase())) {
+            throw dbError({ kind: "unsupported" }, "system columns cannot be used in foreign keys");
+        }
+    }
+    for (const n of cols) {
+        const i = colIndex(schema, n);
+        if (i < 0) {
+            throw
+            dbError({ kind: "missing_column" }, `column "${n}" referenced in foreign key constraint does not exist`)
+            ;
+        }
+        at.push(i);
+    }
+    // SET NULL (c1) and SET DEFAULT (c1) of ON DELETE set some of the key's columns, kept as their positions.
+    let onDelete = f[2];
+    if (actionKind(f[2]) !== f[2]) {
+        let set: Vec<i64> = [];
+        for (const n of f[2].byteSlice(f[2].byteIndexOf("(") + 1, f[2].byteLength - 1).split(",")) {
+            const i = colIndex(schema, n);
+            if (i < 0) {
+                throw
+                dbError(
+                    { kind: "missing_column" }, `column "${n}" referenced in foreign key constraint does not exist`
+                )
+                ;
+            }
+            if (!at.some(x => x === i)) {
+                throw
+                dbError(
+                    { kind: "sqlstate", state: "42P10" },
+                    `column "${n}" referenced in ON DELETE SET action must be part of foreign key`
+                )
+                ;
+            }
+            set.push(i);
+        }
+        onDelete = `${actionKind(f[2])}(${joinPositions(set)})`;
+    }
+    if (actionKind(f[3]) !== f[3]) {
+        throw
+        dbError(
+            { kind: "unsupported" },
+            `a column list with ${actionKind(f[3]).toUpperCase()} is only supported for ON DELETE actions`
+        )
+        ;
+    }
+    let refs: Vec<i64> = [];
+    if (f[1] === "") {
+        if (ps.columns[ps.keys[0]].declared === "ROWID") {
+            throw dbError({ kind: "invalid" }, `there is no primary key for referenced table "${parent}"`);
+        }
+        refs = ps.keys;
+    } else {
+        for (const n of f[1].split(",")) {
+            const i = colIndex(ps, n);
+            if (i < 0) {
+                throw
+                dbError(
+                    { kind: "missing_column" }, `column "${n}" referenced in foreign key constraint does not exist`
+                )
+                ;
+            }
+            refs.push(i);
+        }
+    }
+    if (refs.length !== at.length) {
+        throw
+        dbError({ kind: "invalid" }, "number of referencing and referenced columns for foreign key disagree")
+        ;
+    }
+    // The referenced columns are the primary key or a unique index of the other table (in any order).
+    if (self.dialect.name === "postgres" && parent !== schema.name && !sameColumns(refs, ps.keys)) {
+        let unique = false;
+        for (const ix of ps.indexes) { if (ix.unique && sameColumns(refs, ix.columns)) { unique = true; } }
+        if (!unique) {
+            throw
+            dbError(
+                { kind: "sqlstate", state: "42830" },
+                `there is no unique constraint matching given keys for referenced table "${parent}"`
+            )
+            ;
+        }
+    }
+    let name = given.toLowerCase();
+    if (name === "") {
+        name = shownName(schema.name);
+        for (const n of cols) { name += `_${n.toLowerCase()}`; }
+        name += "_fkey";
+    }
+    // Each column pair needs an equality PostgreSQL can index: the same btree family, or a child type that casts
+    // implicitly to the parent's.
+    if (self.dialect.name === "postgres") {
+        for (const i of range(0, at.length)) {
+            const cd = schema.columns[at[i]].declared.toLowerCase().trim();
+            const pd = ps.columns[refs[i]].declared.toLowerCase().trim();
+            // Two enum types never compare.
+            const enums = cd !== pd
+                && e.objectIn(self.tx, "enum", cd) !== undefined
+                && e.objectIn(self.tx, "enum", pd) !== undefined;
+            if (enums || !fkComparable(cd, pd)) {
+                throw
+                dbError({ kind: "type_mismatch" }, `foreign key constraint "${name}" cannot be implemented`)
+                ;
+            }
+        }
+    }
+    let flags = ""; for (const i of range(4, f.length)) { flags += `\u0002${f[i]}`; }
+    return
+    `${name}\u0002${joinPositions(at)}\u0002${parent}\u0002${joinPositions(refs)}\u0002${onDelete}\u0002${f[3]}${flags}\u0001`
+    ;
+}
+/** The btree operator family PostgreSQL compares a column of type `declared` in; the type's own name for one not listed. */
+export function fkFamily(declared: string): string {
+    let t = declared.toLowerCase().trim(); const p = t.byteIndexOf("("); if (p >= 0) { t = t.byteSlice(0, p).trim(); }
+    if (
+        t === "smallint"
+            || t === "int2"
+            || t === "integer"
+            || t === "int"
+            || t === "int4"
+            || t === "bigint"
+            || t === "int8"
+            || t.endsWith("serial")
+            || t === "serial2"
+            || t === "serial4"
+            || t === "serial8"
+    ) {
+        return "integer";
+    }
+    if (t === "decimal") { return "numeric"; }
+    if (t === "real" || t === "float4" || t === "double precision" || t === "float8" || t === "float") {
+        return "float";
+    }
+    if (t === "varchar" || t === "character varying" || t === "name") { return "text"; }
+    if (t === "char" || t === "character" || t === "bpchar") { return "bpchar"; }
+    if (t === "date" || t.startsWith("timestamp")) { return "datetime"; }
+    if (t === "cidr") { return "inet"; }
+    if (t === "bool") { return "boolean"; }
+    return t;
+}
+/** Whether a foreign key from a column of type `child` to one of type `parent` can be enforced (42804 when not). */
+function fkComparable(child: string, parent: string): bool {
+    // An array compares only with an array, by its elements.
+    const ct = child.toLowerCase().trim(); const pt = parent.toLowerCase().trim();
+    if (ct.endsWith("[]") || pt.endsWith("[]")) {
+        if (!ct.endsWith("[]") || !pt.endsWith("[]")) { return ct === "" || pt === ""; }
+        return fkComparable(ct.byteSlice(0, ct.byteLength - 2), pt.byteSlice(0, pt.byteLength - 2));
+    }
+    const c = fkFamily(child); const p = fkFamily(parent);
+    if (c === p || c === "" || p === "") { return true; }
+    // A type outside these families (a domain, an enum, a user type) is left to its values.
+    const known = [
+        "integer",
+        "numeric",
+        "float",
+        "text",
+        "bpchar",
+        "datetime",
+        "inet",
+        "boolean",
+        "uuid",
+        "bytea",
+        "interval",
+        "money",
+        "oid",
+        "time",
+        "json",
+        "jsonb"
+    ];
+    if (!known.some(x => x === c) || !known.some(x => x === p)) { return true; }
+    return (c === "integer" && (p === "numeric" || p === "float"))
+        || (c === "numeric" && p === "float")
+        || (c === "bpchar" && p === "text")
+        || (c === "text" && p === "bpchar");
+}
+/** `cols` of `t` equal to $first, $first+1, ... */
+export function matching(t: Schema, cols: Vec<i64>, first: i64): string {
+    let out = "";
+    for (const i of range(0, cols.length)) {
+        if (out !== "") { out += " AND "; }
+        out += quoteIdentifier(t.columns[cols[i]].name) + " = $" + `${first + i}`;
+    }
+    return out;
+}
+export function picked(row: Vec<Value>, cols: Vec<i64>): Vec<Value> {
+    let out: Vec<Value> = [];
+    for (const c of cols) { out.push(row[c]); }
+    return out;
+}
+/** Keeps the reads since `from` for every isolation level's commit to validate (Tx.checks). */
+export function Conn.checked(self: mut Conn, from: i64): void {
+    if (self.tx.isolation === "serializable") { return; }
+    for (const i of range(from, self.tx.reads.length)) { self.tx.checks.push(self.tx.reads[i]); }
+}
+/** A row of `t` (ROW, all of its columns, or empty) names a parent row of key `k` that is missing. */
+export function Conn.childError(self: Conn, t: Table, k: Fk, row: Vec<Value>): DbError {
+    if (self.dialect.name === "postgres") {
+        const message = `insert or update on table "${shownName(t.schema.name)}" violates foreign key constraint "${k.name}"`;
+        const key = row.length >= t.schema.columns.length ? keyShown(t, k.cols, picked(row, k.cols), self.dialect) : "";
+        if (key === "") { return dbError({ kind: "foreign" }, message); }
+        return detailed({ kind: "foreign" }, message, `${key} is not present in table "${shownName(k.parent)}".`);
+    }
+    if (self.dialect.oraErrors) {
+        return dbError({ kind: "foreign" }, `integrity constraint (${k.name}) violated - parent key not found`);
+    }
+    return dbError({ kind: "foreign" }, "FOREIGN KEY constraint failed");
+}
+/** Whether key `k` is checked at the commit, not at the statement: a deferrable key in a transaction block that SET
+ * CONSTRAINTS (by name, then ALL) or INITIALLY DEFERRED defers. The settings are undo entries, so the transaction's end
+ * drops them. */
+export function Conn.deferredKey(self: Conn, k: Fk): bool {
+    if (!k.deferrable || !self.explicit) { return false; }
+    const named = self.gucs.get(`\u0001fk ${k.name.toLowerCase()}`) ?? "";
+    if (named !== "") { return named === "deferred"; }
+    const all = self.gucs.get("\u0001fk") ?? "";
+    if (all !== "") { return all === "deferred"; }
+    return k.deferred;
+}
+/** Keeps constraint `name` of table `child` for a check at the commit, or when SET CONSTRAINTS makes it immediate: a
+ * foreign key, or a deferrable unique index ("\u0001u" and its name). */
+export function Conn.deferCheck(self: mut Conn, child: string, name: string): void {
+    const held = self.gucs.get("\u0001fkcheck") ?? "";
+    const entry = `${child}\u0002${name}\u0003`;
+    if (!`\u0003${held}`.includes(`\u0003${entry}`)) { self.gucs.set("\u0001fkcheck", held + entry); }
+}
+/** A parent row of `t` whose key (OLD, the values of k.refs) key `k` still names was deleted or changed. */
+export function Conn.referencedError(self: Conn, t: Table, k: Fk, old: Vec<Value>): DbError {
+    if (self.dialect.name === "postgres") {
+        const message = `update or delete on table "${shownName(t.schema.name)}" violates foreign key constraint "${k.name}" on table "${shownName(k.child)}"`;
+        const key = keyShown(t, k.refs, old, self.dialect);
+        if (key === "") { return dbError({ kind: "foreign" }, message); }
+        return detailed({ kind: "foreign" }, message, `${key} is still referenced from table "${shownName(k.child)}".`);
+    }
+    if (self.dialect.oraErrors) {
+        return dbError(
+            { kind: "foreign_referenced" }, `integrity constraint (${k.name}) violated - child record found`
+        );
+    }
+    return dbError({ kind: "foreign" }, "FOREIGN KEY constraint failed");
+}
+/** keeps() of each column COPY FROM fills, so its reader can read integers as integers; none
+ * when the table is missing (the COPY then reports it). */
+export function Conn.copyKinds(self: Conn, e: Engine, s: Statement): Vec<i64> {
+    let kinds: Vec<i64> = [];
+    let t: Table | undefined = undefined;
+    t = tableOf(e, self.tx, s.table).maybe() ?? t;
+    if (t === undefined) { return kinds; }
+    let targets: Vec<i64> = [];
+    if (s.columns.length > 0) {
+        try { const p = positions(t, s.columns); targets = p; } catch { return []; }
+    }
+    else {
+        for (const i of range(0, t.schema.columns.length)) {
+            if (t.schema.columns[i].declared !== "ROWID") { targets.push(i); }
+        }
+    }
+    // Binary data is read by each column's send format (copy.vok binaryKind), text by what it keeps.
+    let binary = false;
+    // A COPY format that fails to parse leaves binary false: the columns read as text.
+    try { binary = copyFormat(s.text).binary; } catch {}
+    for (const c of targets) {
+        if (binary) {
+            kinds.push(binaryKind(t.schema.columns[c].ty, t.schema.columns[c].declared));
+        } else {
+            kinds.push(keeps(t.schema.columns[c], self.dialect));
+        }
+    }
+    return kinds;
+}
+/** Ok when the current roles may INSERT the columns COPY FROM fills: checked before the data is asked for, as PostgreSQL does. */
+export function Conn.copyPermit(self: Conn, e: Engine, s: Statement): bool throws DbError {
+    // A missing column fails before the data is asked for, as in PostgreSQL.
+    let t: Table;
+    try { t = tableOf(e, self.tx, s.table); } catch { return true; }
+    if (s.columns.length > 0) { positions(t, s.columns); }
+    return permitColumns(e, self.tx, self.roles, t.schema.name, "a", s.columns);
+}
+/** A load whose rows need no read but batch probes: an autocommit load into a table without
+ * triggers, row policies or computed defaults, keyed by a hidden ROWID or by given primary key
+ * columns, whose foreign keys name other tables' primary keys. Each chunk probes its keys, unique
+ * index values and parents at once (Conn.stageBulk); CHECK constraints are evaluated per row. UPSERT: its ON CONFLICT
+ * settles a chunk at a time (Conn.stageConflicted). */
+export function Conn.bulkFits(
+    self: Conn, e: Engine, t: Table, targets: Vec<i64>, s: Statement, fks: Vec<Fk>, readers: i64, upsert: bool
+): bool {
+    if (
+        self.depth !== 0
+            || (self.explicit && !self.stages(s))
+            || (
+                self.tx.ops.length !== 0
+                    && !self.truncatedEmpty(e)
+                    && !(self.explicit && self.putsElsewhere([t.schema.name]))
+            )
+            || readers !== 0
+            || (s.conflict.length > 0 && !upsert)
+            || s.or !== ""
+            || s.returning.length > 0
+            || s.where.length > 0
+            || `\n${s.text}`.includes("\ndefault=")
+            || t.schema.keys.length === 0
+    ) {
+        return false;
+    }
+    // A chunk probes committed keys: rows this transaction put into the table or a parent are not among them.
+    const puts = self.putTables();
+    if (puts.includes(t.schema.name)) { return false; }
+    // A chunk probes its parents' primary keys at once; a parent of its own rows or by other columns reads per row.
+    for (const k of fks) {
+        if (k.parent === t.schema.name) { return false; }
+        // A chunk probes the parents' committed keys: rows staged for a parent in this transaction are not among them.
+        for (const load of self.staged) { if (load.table === k.parent) { return false; } }
+        if (puts.includes(k.parent)) { return false; }
+        try {
+            const p = tableOf(e, self.tx, k.parent);
+            if (!k.refs.sameItems(p.schema.keys)) { return false; }
+        } catch {
+            return false;
+        }
+    }
+
+    let given: Vec<bool>= [];
+    for (const c of t.schema.columns) { given.push(false); }
+    for (const c of targets) { given[c] = true; }
+    for (const key of t.schema.keys) {
+        if (t.schema.columns[key].declared === "ROWID") {
+            if (given[key] || t.schema.keys.length !== 1) { return false; }
+        } else if (!given[key]) {
+            return false;
+        }
+    }
+    for (const c of range(0, t.schema.columns.length)) {
+        if (!given[c] && t.schema.columns[c].declared !== "ROWID" && t.schema.columns[c].default !== "") {
+            return false;
+        }
+    }
+    return true;
+}
+/** Whether a COPY or INSERT in this explicit transaction stages its load for the COMMIT (Engine.StagedLoad): a COPY in a
+ * READ COMMITTED transaction, or the INSERT that closes an Access write (Conn.closing). ClickBench's load is BEGIN, TRUNCATE, COPY ... FREEZE, COMMIT: each row was an operation of the transaction
+ * until its commit, which took 107 s and 15.9 GB for 10M rows (an autocommit COPY loads in chunks) and refused 100M at the
+ * operation credit. Loads into several tables stage apart and commit as one group: pgbench -i is BEGIN, a TRUNCATE of four
+ * tables, a COPY into three, COMMIT. A later load into a table numbers a hidden ROWID after its rows staged before
+ * (Conn.bulkChunks). */
+function Conn.stages(self: Conn, s: Statement): bool {
+    // A closing INSERT (an Access write's last, under REPEATABLE READ) commits at once: no statement reads its rows before, and
+    // the COMMIT refuses a table that changed since it was staged (Engine.commitStagedWithContext).
+    return (s.op === "copy" && self.tx.isolation === "committed" || s.op === "insert" && self.closing) && !self.aborted;
+}
+/** Whether this transaction wrote nothing but a few rows (TRUNCATED_OPS) into tables other than TABLES. They go into a load's
+ * group at its COMMIT (Conn.commitStaged): a migrate page's cursor commits with the page's rows, which load in bulk. */
+export function Conn.putsElsewhere(self: Conn, tables: Vec<string>): bool {
+    if (self.tx.ops.length === 0 || self.tx.ops.length > TRUNCATED_OPS) { return false; }
+    for (const oi of range(0, self.tx.ops.length)) {
+        const matched = self.tx.ops.at(oi);
+        switch (matched.kind) {
+            case "put": { const table = matched.table; if (tables.includes(table)) { return false; } break; }
+            case "drop": { return false; }
+            case "schema": { return false; }
+            case "delete": { return false; }
+            case "object": { return false; }
+        }
+    }
+    return true;
+}
+/** Whether this explicit transaction wrote nothing but TRUNCATEs (Conn.remove: a table's drop and the same definition) of
+ * tables that hold no committed row. A COPY then stages as in a transaction of its own (Conn.bulkLoad): the TRUNCATEs have
+ * nothing to remove. Rows put into a table it truncated go into the same group (Conn.commitStaged). BEGIN; TRUNCATE t; COPY t;
+ * COMMIT (pg_restore, ClickBench's PostgreSQL load) took the row path and failed at its operation credit (10M rows); pgbench -i
+ * truncates four tables, INSERTs 110 rows into two of them and COPYs into a third, and all its rows took the row path. */
+export function Conn.truncatedEmpty(self: Conn, e: Engine): bool {
+    return self.explicit && self.truncatedOnly(e);
+}
+/** Conn.truncatedEmpty without its explicit transaction. */
+function Conn.truncatedOnly(self: Conn, e: Engine): bool {
+    if (self.tx.ops.length === 0 || self.tx.ops.length > TRUNCATED_OPS) { return false; }
+    // Each table's last op is its definition: a drop after it (TRUNCATE, then DROP TABLE) removes the table.
+    let defined = new Map<string, bool>();
+    let names: Vec<string> = [];
+    for (const oi of range(0, self.tx.ops.length)) {
+        let name = "";
+        const matched = self.tx.ops.at(oi);
+        switch (matched.kind) {
+            case "drop": { const table = matched.table; name = table; defined.set(table, false); break; }
+            case "schema": {
+                const schema = matched.schema;
+                name = schema.name; defined.set(schema.name, true);
+                const i = e.table(schema.name);
+                if (i === undefined) { return false; } else { if (schema !== e.tables[i].schema) { return false; } }
+                break;
+            }
+            case "put": {
+                const table = matched.table;
+                name = table;
+                if (defined.get(table) !== true) { return false; }
+                break;
+            }
+            case "delete": { return false; }
+            case "object": { return false; }
+        }
+        names.push(name);
+        const i = e.table(name);
+        if (i === undefined) { return false; } else {
+            const t = e.tables[i]; if (t.segments.length > 0 || t.delta.rows > 0) { return false; }
+        }
+    }
+    for (const name of names) { if (defined.get(name) !== true) { return false; } }
+    return true;
+}
+/** The most operations Conn.truncatedEmpty reads: a transaction of more rows commits them as its own. */
+const TRUNCATED_OPS: i64 = 10000;
+/** The tables this transaction put rows into, each once, in order. */
+export function Conn.putTables(self: Conn): Vec<string> {
+    let tables: Vec<string>= [];
+    for (const oi of range(0, self.tx.ops.length)) {
+        const matched = self.tx.ops.at(oi);
+        switch (matched.kind) {
+            case "put": { const table = matched.table; if (!tables.includes(table)) { tables.push(table); } break; }
+            case "delete": { break; } case "drop": { break; } case "schema": { break; } case "object": { break; }
+        }
+    }
+    return tables;
+}
+/** This transaction's rows of each table it put rows into, one Ops each (Engine.commitStagedWithContext). */
+function Conn.putWrites(self: Conn): Vec<Ops> {
+    let writes: Vec<Ops>= [];
+    for (const table of self.putTables()) {
+        let w = operationBatch();
+        for (const oi of range(0, self.tx.ops.length)) {
+            const op = self.tx.ops.at(oi);
+            switch (op.kind) {
+                case "put": { const of = op.table; if (of === table) { w.push(op); } break; }
+                case "delete": { break; } case "drop": { break; } case "schema": { break; } case "object": { break; }
+            }
+        }
+        writes.push(w);
+    }
+    return writes;
+}
+/** LOADS as one load, their runs in order. */
+function mergedLoads(loads: Vec<StagedLoad>): StagedLoad {
+    let both = loads[0];
+    for (const j of range(1, loads.length)) {
+        const load = loads[j];
+        for (const k of range(0, load.runs.length)) {
+            both.runs.push(load.runs[k]);
+            both.low.push(load.low[k]);
+            both.high.push(load.high[k]);
+        }
+        both.hashes.addAll(load.hashes);
+        for (const task of load.syncing) { both.syncing.push(task); }
+        for (const run of load.adopting) { both.adopting.push(run); }
+        for (const b of load.building) { both.building.push(b); }
+        both.rows += load.rows;
+    }
+    return both;
+}
+/** LOADS as one load for each table (mergedLoads), the tables in the order of their first load. */
+function loadsByTable(loads: Vec<StagedLoad>): Vec<StagedLoad> {
+    let tables: Vec<string> = [];
+    for (const load of loads) { if (!tables.includes(load.table)) { tables.push(load.table); } }
+    let out: Vec<StagedLoad> = [];
+    for (const name of tables) {
+        let mine: Vec<StagedLoad> = [];
+        for (const load of loads) { if (load.table === name) { mine.push(load); } }
+        out.push(mergedLoads(mine));
+    }
+    return out;
+}
+/** Lets the staged loads go (ROLLBACK, a connection's end). */
+export function Conn.dropStaged(self: mut Conn, e: mut Engine): void {
+    const loads = self.staged;
+    self.staged = [];
+    for (const load of loads) { e.dropStaged(load); }
+}
+/** The staged loads' rows as this transaction's own writes (Conn.putRow), its files then let go: a statement of the
+ * transaction besides COMMIT and ROLLBACK reads them as written. Staging probed their keys against the table; two of its
+ * rows with one key (the commit's check, Engine.chunkedDistinct) fail here as a row would. */
+export function Conn.materializeStaged(
+    self: mut Conn, e: mut Engine, backing: mut StatementBacking
+): bool throws DbError {
+    if (self.staged.length === 0) { return true; }
+    let held = self.staged; try { e.settleStaged(held, true); } finally { self.staged = held; }
+    const loads = self.staged;
+    self.staged = [];
+    let failure: DbError | undefined = undefined;
+    for (const load of loadsByTable(loads)) {
+        if (failure !== undefined) { break; }
+        const table = load.table;
+        let t: Table | undefined = undefined;
+        try { t = tableOf(e, self.tx, table); } catch (error) { failure = error; }
+        if (t === undefined) { break; }
+        const schema = t.schema; let seen = new Map<bytes, bool>();
+        for (const s of load.runs) {
+            if (failure !== undefined) { break; }
+            const width = s.width();
+            let columns: Vec<Column>= [];
+            for (const c of range(0, width)) { columns.push(s.column(c)); }
+            for (const r of range(0, s.rows)) {
+                let row: Vec<Value>= [];
+                for (const c of range(0, schema.columns.length)) {
+                    if (c < width) {
+                        row.push(columns[c].value(r, schema.columns[c].ty));
+                    } else {
+                        row.push(schema.columns[c].fill);
+                    }
+                }
+                // A hidden ROWID is drawn now: the staged runs numbered their rows apart from the table's counter.
+                if (schema.columns[schema.keys[0]].declared === "ROWID") {
+                    let k: i64;
+                    try { k = backing.allocate(e, self.tx, table); } catch (error) { failure = error; break; }
+                    row[schema.keys[0]] = { kind: "int", v: k };
+                }
+                const named = encodeTuple([keyValue(picked(row, schema.keys))]);
+                if (seen.has(named)) { failure = self.uniqueError(t, ""); break; }
+                seen.set(named, true);
+                try { self.putRow(e, table, row, backing); } catch (error) { failure = error; break; }
+            }
+        }
+    }
+    for (const load of loads) { e.dropStaged(load); }
+    const error2 = failure;
+    if (error2 !== undefined) { throw error2; } else { return true; }
+}
+/** Commits the loads staged for this COMMIT as one chunked group, as an autocommit COPY commits, when the transaction
+ * wrote nothing else but TRUNCATEs of empty tables and rows into them (Conn.truncatedOnly), or a few rows into other tables
+ * (Conn.putsElsewhere), which go into the group; otherwise, or when the engine cannot begin a group now, its rows commit as
+ * the transaction's own writes (materializeStaged). */
+export function Conn.commitStaged(self: mut Conn, e: mut Engine, backing: mut StatementBacking): bool throws DbError {
+    if (self.staged.length === 0) { return true; }
+    let held = self.staged; try { e.settleStaged(held, true); } finally { self.staged = held; }
+    // COMMIT ended the explicit transaction (Session): truncatedEmpty would refuse it.
+    let staged: Vec<string> = []; for (const load of self.staged) { staged.push(load.table); }
+    if (self.tx.ops.length === 0 || self.truncatedOnly(e) || self.putsElsewhere(staged)) {
+        const loads = loadsByTable(self.staged); const writes = self.putWrites();
+        match (backing) {
+            StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+                let storage = actor; let duplicate = "";
+                let sequence: Option<i64> = undefined;
+                let failure: DbError | undefined = undefined;
+                // The stored backing takes the storage the call used, even when the call fails.
+                try {
+                    sequence = e.commitStagedWithContext(loads, writes, storage, policy, duplicate);
+                } catch (error) { failure = error; } finally {
+                    backing = {
+                        kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
+                    };
+                }
+                if (failure !== undefined) {
+                    self.staged = [];
+                    if (hasReason(failure, CHUNKED_KEY_TWICE)) {
+                        let t: Table | undefined = undefined;
+                        try { t = tableOf(e, self.tx, duplicate); } catch {}
+                        if (t !== undefined) { throw self.uniqueError(t, ""); }
+                    }
+                    throw failure;
+                }
+                if (sequence !== undefined) {
+                    e.metrics.add(STAGED_COMMITS, 1);
+                    self.staged = [];
+                    // The group wrote the transaction's rows; its drops and definitions change nothing
+                    // (truncatedEmpty).
+                    if (self.tx.ops.length > 0) { e.abandon(self.tx); self.tx = e.begin(); }
+                    return true;
+                }
+            }
+        }
+    }
+    return self.materializeStaged(e, backing);
+}
+/** Row R of COLUMNS of a table of SCHEMA. */
+export function columnsRow(columns: Vec<Column>, schema: Schema, r: i64): Vec<Value> {
+    let row: Vec<Value>= [];
+    for (const c of range(0, columns.length)) { row.push(columns[c].value(r, schema.columns[c].ty)); }
+    return row;
+}
+/** The parts a page of N rows is converted in: one per core, each at least 1024 rows. */
+export function copyParts(n: i64): i64 {
+    let parts = cores();
+    if (parts > n / 1024) { parts = n / 1024; }
+    if (parts < 1) { parts = 1; }
+    return parts;
+}
+/** The room a chunk's staging takes beyond WRITE_ROOM: its rows' bytes times STAGE_ROOM_FACTOR (columns, keys, journal,
+ * segment build and the growth of what the load keeps), and STAGE_RUN_BYTES a row for each key run that an upsert's rows
+ * are searched in (Table.runsHolding answers a position and a location a key, a run): 700 runs ended a 512 MiB server
+ * there. */
+const STAGE_ROOM_FACTOR: i64 = 8;
+const STAGE_RUN_BYTES: i64 = 16;
+/** stageBulk as one memory region: what staging a chunk makes and does not keep (its rows, ops,
+ * journal and segment build) is freed when it returns, not by a full collection later. */
+export function Conn.stageRegion(
+    self: Conn,
+    e: mut Engine,
+    group: mut ChunkedTx,
+    pages: Vec<CopyPage>,
+    fks: Vec<Fk>,
+    storage: mut StorageContext,
+    t: Table
+    ,
+    conflict: Option<BulkConflict>
+): i64 throws DbError {
+    // A closure takes no mutable capture: the region works on boxed copies (old objects, so its stores
+    // into them are kept by the barrier) and the caller takes them back. The boxes end empty (Memory.take): they are old once
+    // the region ends, so only a major collection would free them, and each one loaded back held its copy of the engine,
+    // the load's tables and the storage. A load kept every chunk's tables that way, their columns evicted since included:
+    // SSB SF10's lineorder grew by 2.3 GB a file of 5M rows and stopped with R011 after 40M rows.
+    // With less room than the chunk takes, the load fails alone (53200), not the server (R011 in stageFreshAdmitted: 2M keyed
+    // rows of COPY at 256 MiB, tests/db/scale).
+    let bytes: i64 = 0; let rows: i64 = 0;
+    for (const page of pages) { rows += page.sizes.length; for (const n of page.sizes) { bytes += n; } }
+    const probes = conflict === undefined ? 0 : rows * t.runs.length * STAGE_RUN_BYTES;
+    requireRoom(WRITE_ROOM + STAGE_ROOM_FACTOR * bytes + probes);
+    const engine = Memory.create<Engine>(e);
+    const held = Memory.create<ChunkedTx>(group);
+    const context = Memory.create<StorageContext>(storage);
+    const conn = self;
+    const result = Memory.region((): i64 throws DbError => {
+        let staging = Memory.take(engine);
+        let chunked = Memory.take(held);
+        let actor = Memory.take(context);
+        // Stored back on a failure too: the group's builds that ended in it must not be joined again (closeChunked).
+        try { return conn.stageBulk(staging, chunked, pages, fks, actor, t, conflict); }
+        finally { Memory.store(engine, staging); Memory.store(held, chunked); Memory.store(context, actor); }
+    });
+    e = Memory.take(engine); group = Memory.take(held); storage = Memory.take(context); return result;
+}
+/** Stages one chunk after refusing it, as the row path refuses its rows, when a row already holds
+ * one of its keys or unique index values, the chunk repeats unique values, or a foreign key finds
+ * no parent; each is one batch probe for the chunk. Its keys are then new (a hidden ROWID is new
+ * too), so its journal reads no before-image. */
+function Conn.stageBulk(
+    self: Conn,
+    e: mut Engine,
+    group: mut ChunkedTx,
+    pages: Vec<CopyPage>,
+    fks: Vec<Fk>,
+    storage: mut StorageContext,
+    t: Table
+    ,
+    conflict: Option<BulkConflict>
+): i64 throws DbError {
+    // The pages' columns go to the run's build, which joins them on its thread (Engine.stageFreshAdmitted).
+    const schema = t.schema;
+    let parts: Vec<Vec<Column>>= []; for (const p of pages) { parts.push(p.columns); }
+    let keys: Vec<Value>= [];
+    if (pages.length === 1) {
+        keys = pages[0].keys;
+    } else {
+        for (const p of pages) { for (const k of p.keys) { keys.push(k); } }
+    }
+    const plan = conflict;
+    // An upsert and the probes of unique indexes and foreign keys read the chunk's rows and the load's earlier runs: the
+    // pages join here, and the earlier runs attach first.
+    let probed = fks.length > 0 || plan !== undefined;
+    for (const def of schema.indexes) { if (def.unique) { probed = true; } }
+    if (probed) { e.attachBuilds(group); parts = [joinedColumns(parts, schema)]; }
+    if (plan !== undefined) { return self.stageConflicted(e, group, parts[0], keys, storage, t, plan); }
+    // The chunk goes to the engine in key order (columnRun), so a key it holds twice is two neighbours: a map of
+    // every key was a lookup and an encoding a row.
+    let order: Vec<u32>= [];
+    if (keys.length > 0) {
+        const sorted = keySort(schema, keys);
+        if (sorted.duplicate) { throw self.uniqueError(t, ""); }
+        let moved = false;
+        let at: Vec<u32>= new Array(keys.length).fill(0u);
+        for (const i of range(0, keys.length)) {
+            at[i] = u64(sorted.order[i]);
+            if (sorted.order[i] !== i) { moved = true; }
+        }
+        if (moved) {
+            order = at;
+            let ordered: Vec<Value>= [];
+            for (const r of sorted.order) { ordered.push(keys[r]); }
+            keys = ordered;
+        }
+    }
+    if (keys.length > 0 && (e.chunkedHoldsAnyWithContext(group, keys, storage))) {
+        throw self.uniqueError(t, "");
+    }
+    // Unique indexes and foreign keys read the rows.
+    let rows: Vec<Vec<Value>>= [];
+    if (probed) {
+        const columns = parts[0];
+        for (const r of range(0, columns[0].count())) { rows.push(columnsRow(columns, schema, r)); }
+    }
+    for (const def of t.schema.indexes) {
+        if (!def.unique) { continue; }
+        let values: Vec<Vec<Value>>= [];
+        let seen = new Map<bytes, bool>();
+        for (const row of rows) {
+            const vals = indexValues(def, row);
+            if (anyNull(vals) && !def.nullsEqual()) { continue; }
+            const named = encodeTuple(vals);
+            if (seen.has(named)) { throw self.uniqueError(t, def.name); }
+            seen.set(named, true);
+            values.push(vals);
+        }
+        for (const holds of e.chunkedUniqueHeldWithContext(group, def.name, values, storage)) {
+            if (holds) { throw self.uniqueError(t, def.name); }
+        }
+    }
+    for (const k of fks) {
+        let parents: Vec<Value>= [];
+        for (const row of rows) { const vs = picked(row, k.cols); if (!anyNull(vs)) { parents.push(keyValue(vs)); } }
+        if (parents.length === 0) { continue; }
+        const live = e.chunkedLiveKeysWithContext(group, k.parent, parents, storage);
+        for (const p of parents) {
+            if (!live.get(encodeTuple([p]))!) { throw self.childError(t, k, []); }
+        }
+    } return e.stageChunkedFreshWithContext(group, parts, order, keys, [], [], storage);
+}
+/** ON CONFLICT of a load on the primary key, settled a chunk at a time (Conn.stageConflicted). DO UPDATE (`update`) sets
+ * columns `sets` to `setX` over the held row then EXCLUDED's, where each of `whereX` holds; `checks` are the table's CHECK
+ * constraints. A chunk's changed rows are staged as one run that supersedes the rows they change. */
+export type BulkConflict = {
+    update: bool;
+    sets: Vec<i64>;
+    setX: Vec<X>;
+    whereX: Vec<X>;
+    checks: Vec<X>;
+    ctx: Ctx;
+};
+/** A load's chunk under ON CONFLICT (BulkConflict), as the row path takes each row: a key the chunk repeats, or that a
+ * row the load wrote holds, is skipped by DO NOTHING and refused by DO UPDATE; a key that a row held before the
+ * statement is skipped, or that row is changed. The other rows load as new keys. Returns the rows inserted and changed. */
+function Conn.stageConflicted(
+    self: Conn,
+    e: mut Engine,
+    group: mut ChunkedTx,
+    columns: Vec<Column>,
+    keys: Vec<Value>,
+    storage: mut StorageContext,
+    t: Table,
+    plan: BulkConflict
+): i64 throws DbError {
+    const schema = t.schema; const twice = "ON CONFLICT DO UPDATE command cannot affect row a second time";
+    let rows: Vec<i64>= [];
+    const sorted = keySort(schema, keys);
+    if (!sorted.duplicate) { rows = sorted.order; }
+    else {
+        if (plan.update) { throw dbError({ kind: "cardinality" }, twice); }
+        // DO NOTHING keeps a key's first row.
+        let seen = new Map<bytes, bool>(); let firsts: Vec<i64>= []; let firstKeys: Vec<Value>= [];
+        for (const r of range(0, keys.length)) {
+            const k = encodeTuple([keys[r]]);
+            if (!seen.has(k)) { seen.set(k, true); firsts.push(r); firstKeys.push(keys[r]); }
+        }
+        for (const at of keySort(schema, firstKeys).order) { rows.push(firsts[at]); }
+    }
+    let probe: Vec<Value>= []; for (const r of rows) { probe.push(keys[r]); }
+    // A key whose hash the load's runs hold (ChunkedTx.hashes) may be one the load wrote.
+    group.hashes.settle();
+    const known = group.hashes; const asked = probe; let tasks: i64 = 1; if (probe.length >= 4096) { tasks = cores(); }
+    const parts = tasks;
+    const marks = parallel(parts, (p: i64): Vec<bool> => {
+        let out: Vec<bool>= [];
+        for (const i of range(asked.length * p / parts, asked.length * (p + 1) / parts)) {
+            out.push(known.holds(encodeTuple([asked[i]]).hash()));
+        }
+        return out;
+    });
+    let suspect: Vec<bool>= []; for (const part of marks) { for (const m of part) { suspect.push(m); } }
+    const held = e.chunkedHeldRowsWithContext(group, probe, suspect, storage);
+    let fresh: Vec<u32>= [];
+    let freshKeys: Vec<Value>= [];
+    let puts: Vec<Vec<Value>>= [];
+    let olds: Vec<Vec<Value>>= [];
+    let locs: Vec<i64>= [];
+    let putKeys: Vec<Value>= [];
+    // Each SET column's assignment once: made for each value, it read the declared type again (a fifth of an upsert).
+    let assigns: Vec<Assignment>= [];
+    for (const c of plan.sets) { assigns.push(assignment(schema.columns[c], self.dialect)); }
+    for (const j of range(0, rows.length)) {
+        const r = rows[j];
+        const h = held[j];
+        if (h === undefined) { fresh.push(u64(r)); freshKeys.push(keys[r]); } else {
+            if (!plan.update) { continue; }
+            if (h.own) { throw dbError({ kind: "cardinality" }, twice); }
+            let both = h.row; for (const v of columnsRow(columns, schema, r)) { both.push(v); }
+            let pass = true;
+            for (const w of plan.whereX) { if (truth(evalRow(w, both, plan.ctx)) !== 1) { pass = false; } }
+            if (!pass) { continue; }
+            let upd = h.row;
+            for (const k of range(0, plan.sets.length)) {
+                const c = plan.sets[k];
+                const v = evalRow(plan.setX[k], both, plan.ctx);
+                upd[c] = assignAs(v, schema.columns[c], assigns[k], self.dialect);
+                if (upd[c].isNull() && !schema.columns[c].nullable) {
+                    throw dbError(
+                        { kind: "null" }, `NOT NULL constraint failed: ${schema.name}.${schema.columns[c].name}`
+                    );
+                }
+            }
+            for (const x of plan.checks) {
+                if (truth(evalRow(x, upd, plan.ctx)) === 0) {
+                    throw dbError({ kind: "check" }, `CHECK constraint failed: ${schema.name}`);
+                }
+            }
+            puts.push(upd); olds.push(h.row); locs.push(h.loc); putKeys.push(keys[r]);
+        }
+    }
+    if (puts.length > 0) {
+        e.stageChunkedFreshWithContext(
+            group, [rowColumns(schema, puts)], [], putKeys, locs, rowColumns(schema, olds), storage
+        );
+    }
+    if (fresh.length > 0) {
+        const at = fresh; const all = columns;
+        const kept = parallel(all.length, (c: i64): Column => { return all[c].gather(at); });
+        e.stageChunkedFreshWithContext(group, [kept], [], freshKeys, [], [], storage);
+    }
+    // The hashes of this chunk's keys come with its runs (Engine.attachBuilt), before the next chunk's probe.
+    e.attachBuilds(group);
+    return fresh.length + puts.length;
+}
+/** ROWS of SCHEMA as columns, a column a task. */
+function rowColumns(schema: Schema, rows: Vec<Vec<Value>>): Vec<Column> {
+    const held = rows; const s = schema;
+    return parallel(s.columns.length, (c: i64): Column => {
+        let b = builder(s.columns[c].ty);
+        for (const row of held) { b.add(row[c]); }
+        return b.finish(false);
+    });
+}
+/** Deletes the rows that hold `row`'s unique index values (INSERT OR REPLACE). */
+export function Conn.removeUniqueHolders(
+    self: mut Conn, e: Engine, t: Table, row: Vec<Value>, key: Value, backing: mut StatementBacking
+): bool throws DbError {
+    for (const i of range(0, t.schema.indexes.length)) {
+        const def = t.schema.indexes[i];
+        if (!def.unique) { continue; }
+        const vals = indexValues(def, row);
+        for (const k of backing.uniqueHolders(t, t.secondaryOf(i), vals, self.tx.snapshot)) {
+            if (compareValues(k, key) !== 0) { self.deleteRow(e, t.schema.name, k, backing); }
+        }
+        // And the transaction's own rows that hold them now.
+        for (const k of ownUnique(self.tx, t.schema.name, def.name, vals)) {
+            if (compareValues(k, key) === 0) { continue; }
+            const r = self.ownRow(t, k);
+            if (r !== undefined) {
+                if (r.length === t.schema.columns.length && sameTuple(indexValues(def, r), vals)) {
+                    self.deleteRow(e, t.schema.name, k, backing);
+                }
+            }
+        }
+    }
+    return true;
+}
+/** RETURNING's items with * expanded. */
+export function Conn.items(self: Conn, e: Engine, items: Vec<Item>, t: Table, alias: string): Vec<Item> {
+    let out: Vec<Item> = [];
+    for (const it of items) {
+        if (it.expr.op === "star") {
+            for (const c of t.schema.columns) {
+                if (c.declared !== "ROWID") {
+                    out.push({ expr: columnRef(alias, c.name), alias: c.name, text: "", quoted: false });
+                }
+            }
+            continue;
+        }
+        out.push(it);
+    }
+    return out;
+}
+/** The rows of `t` that `s` (UPDATE or DELETE) touches, with the values it computes: a query
+ * selecting every column of the target (hidden ones too), then `extra`, over the target and any
+ * FROM/USING items, filtered by WHERE. */
+const BULK_REWRITE_ROWS: i64 = 100000;
+/* A large autocommit UPDATE or DELETE through one chunked transaction, as a large load is (Conn.bulkLoad): the
+ * target rows stream from their scan and each chunk of changes is one WAL group record applied to the group's copy
+ * of the tables, so a statement over more rows than memory holds commits at once and a failure leaves none of it.
+ * The scan reads the statement's snapshot, never the group's writes. None when the statement needs a per-row rule
+ * the chunk does not run (a trigger, row security, RETURNING, a referenced or unique column): the row path runs. */
+/** Whether a chunked rewrite (Conn.bulkRewrite) may take statement `s` on `t`, before its context is built: a point
+ * UPDATE by key never does. */
+export function Conn.bulkMay(self: Conn, s: Statement, t: Table, backing: StatementBacking): bool {
+    if (
+        self.depth !== 0
+            || self.explicit
+            || self.tx.ops.length !== 0
+            || s.from.length > 0
+            || s.returning.length > 0
+            || t.schema.keys.length === 0
+            || !backing.persisted()
+    ) {
+        return false;
+    }
+    const width = t.schema.columns.length;
+    let total = t.delta.rows; let bytes = t.delta.retainedBytes();
+    for (const part of t.segments) { total += part.rows; bytes += part.storedBytes(width); }
+    // The row path holds each target row as values, charged as collected rows are (select.vok collectStoredRows: 64
+    // bytes, and 64 plus four times its size for each value). Past half the statement's state it would fail, so the
+    // chunked rewrite takes it: an UPDATE of 35,000 rows on a 64 MiB server (8 MiB state), or a DELETE of 120 rows of
+    // 64 KiB texts there (tests/db/bulk-load).
+    const held = total * 64 * (width + 2) + 4 * bytes;
+    return (total >= BULK_REWRITE_ROWS || held > backing.stateBytes() / 2) && !pinsKey(s.where, t, s.alias);
+}
+/** True when WHERE pins every key column to a literal or parameter (an AND of `key = value` or `key IN (values)`): the
+ * statement changes at most as many rows as its values, which the row path writes. TE /updates' 20-row `id IN (...)`
+ * took the chunked rewrite, which counts ended versions in its table size, with a WAL group record of its own. A point UPDATE or DELETE of a large table took the chunked rewrite, whose
+ * own log sync came on top of the group commit's (pgbench UPDATE at 1 client: 2.8 ms against PostgreSQL's 1.9 ms). */
+function pinsKey(where: Vec<Expr>, t: Table, alias: string): bool {
+    if (where.length !== 1) { return false; }
+    let pinned: Vec<string>= [];
+    pinnedColumns(where[0], t.schema.name, alias, pinned);
+    for (const k of t.schema.keys) {
+        let found = false;
+        for (const name of pinned) { if (name === t.schema.columns[k].name) { found = true; } }
+        if (!found) { return false; }
+    }
+    return true;
+}
+function pinnedColumns(x: Expr, name: string, alias: string, out: mut Vec<string>): void {
+    if (x.op === "and") { for (const a of x.args) { pinnedColumns(a, name, alias, out); } return; }
+    if (x.op === "in" && !x.negated && x.args.length > 1) {
+        const c = x.args[0];
+        if (c.op !== "column" || !(c.table === "" || c.table === name || c.table === alias)) { return; }
+        for (const i of range(1, x.args.length)) { if (!fixedValue(x.args[i])) { return; } }
+        out.push(c.name);
+        return;
+    }
+    if (x.op !== "=" || x.args.length !== 2) { return; }
+    for (const i of range(0, 2)) {
+        const c = x.args[i];
+        const v = x.args[1 - i];
+        if (c.op === "column" && (c.table === "" || c.table === name || c.table === alias) && fixedValue(v)) {
+            out.push(c.name);
+        }
+    }
+}
+/** A literal or a parameter, cast or not. */
+function fixedValue(v: Expr): bool {
+    if (v.op === "lit" || v.op === "param") { return true; }
+    return v.op === "cast" && v.args.length === 1 && fixedValue(v.args[0]);
+}
+/** The query of the rows an UPDATE or DELETE targets: the table's columns, then `extra`, joined to its FROM items. */
+export function targetQuery(s: Statement, t: Table, extra: Vec<Expr>): Select {
+    let alias = s.alias; if (alias === "") { alias = t.schema.name; }
+    let q = select();
+    for (const c of t.schema.columns) {
+        q.items.push({ expr: columnRef(alias, c.name), alias: "", text: "", quoted: false });
+    }
+    for (const x of extra) { q.items.push({ expr: x, alias: "", text: "", quoted: false }); }
+    let target = new From("table"); target.name = t.schema.name; target.alias = s.alias; target.only = true;
+    let f = target;
+    for (const other of s.from) {
+        let joined = new From("join"); joined.join = "cross"; joined.left = [f]; joined.right = [other]; f = joined;
+    }
+    q.from = [f];
+    q.where = s.where;
+    return q;
+}
+/** An INSERT value that sets fields of a column (parse.vok elementTargets) starts from a NULL of the column's type. */
+export function targetInto(v: Expr, col: ColumnDef): Expr {
+    if (v.op === "lit" && v.ty === "\u0001target") {
+        let c = exprOf("cast", [lit({ kind: "null" })]);
+        c.ty = col.declared;
+        return c;
+    }
+    if (
+        v.op !== "field"
+            && v.op !== "subscripts"
+            && (v.op !== "call" || (v.name !== "\u0001field_set" && v.name !== "\u0001array_set"))
+    ) {
+        return v;
+    }
+    let out = v; let args: Vec<Expr> = []; for (const a of v.args) { args.push(targetInto(a, col)); } out.args = args;
+    return out;
+}
+/** Value `v` for column `col`: an X'..' literal of whole bytes stored into a bytea column stays a blob (Binder.expr
+ * reads X'..' as a bit string in PostgreSQL). */
+export function blobInto(v: Expr, col: ColumnDef): Expr {
+    if (v.op === "lit" && v.ty === "blob" && col.ty.kind === "blob") { let out = v; out.ty = "bytea"; return out; }
+    return v;
+}
+/** ROW(v.*) in a multi-column SET: v's columns, when FROM names them (FROM (VALUES ...) AS v(i, j)); else the row as is. */
+export function starRow(value: Expr, from: Vec<From>): Expr {
+    if (value.op !== "row" || value.args.length !== 1 || value.args[0].op !== "column" || value.args[0].ty !== "star") {
+        return value;
+    }
+    const ref = value.args[0].name.toLowerCase();
+    for (const f of from) {
+        if (f.alias.toLowerCase() !== ref || f.columns.length === 0) { continue; }
+        let out = value; let args: Vec<Expr> = [];
+        for (const c of f.columns) { let x = columnRef(f.alias, c); args.push(x); }
+        out.args = args; return out;
+    }
+    return value;
+}
+/** The `n` values of a multi-column SET (a, b) = source: a row's fields, or one subquery per item of a subquery
+ * (SET (a, b) = (SELECT x, y ...)); none when the widths differ. */
+export function setParts(value: Expr, n: i64): Vec<Expr> {
+    if (value.op === "row") { if (value.args.length === n) { return value.args; } return []; }
+    if (value.op !== "subquery" || value.query.length !== 1) { return []; }
+    const q = value.query[0];
+    if (q.items.length !== n || q.setOp !== "" || q.values.length > 0) { return []; }
+    for (const item of q.items) { if (item.expr.star || item.expr.op === "star") { return []; } }
+    for (const o of q.orderBy) { if (o.expr.op === "lit") { return []; } }
+    let out: Vec<Expr> = [];
+    for (const i of range(0, n)) {
+        let one = q;
+        one.items = [q.items[i]];
+        let x = expr("subquery");
+        x.query = [one];
+        out.push(x);
+    }
+    return out;
+}
+export function Conn.updateBound(self: mut Conn, e: Engine, s: Statement, t: Table): UpdateBound throws DbError {
+    const key = self.cacheKey; const keep = key !== "" && !self.tx.catalog;
+    if (keep) {
+        const c2 = self.plans.get(key);
+        if (c2 !== undefined) { if (self.planCurrent(c2, e) && c2.update.length > 0) { return c2.update[0]; } }
+    }
+    let cols: Vec<i64> = []; let values: Vec<Expr> = [];
+    for (const a of s.sets) {
+        const at = positions(t, a.columns);
+        if (self.dialect.name === "postgres" && a.value.op === "column" && a.value.ty === "star") {
+            if (at.length > 1) {
+                throw
+                dbError(
+                    { kind: "sqlstate", state: "0A000" },
+                    "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
+                )
+                ;
+            }
+            throw
+            dbError(
+                { kind: "type_mismatch" },
+                `column "${t.schema.columns[
+                        at[0]
+                    ].name}" is of type ${t.schema.columns[
+                        at[0]
+                    ].declared.toLowerCase()} but expression is of type record`
+            )
+            ;
+        }
+        if (at.length === 1) { cols.push(at[0]); values.push(blobInto(a.value, t.schema.columns[at[0]])); continue; }
+        const parts = setParts(starRow(a.value, s.from), at.length);
+        if (parts.length === at.length) {
+            for (const i of range(0, at.length)) { cols.push(at[i]); values.push(parts[i]); }
+            continue;
+        }
+        throw dbError({ kind: "invalid" }, "a multi-column SET needs a row of the same width");
+    }
+    // A column is set once, unless each SET writes a part of it (a[1], c.f).
+    if (self.dialect.name === "postgres") {
+        for (const i of range(0, cols.length)) {
+            for (const j of range(i + 1, cols.length)) {
+                if (cols[i] === cols[j] && !(partialSet(values[i]) && partialSet(values[j]))) {
+                    throw
+                    dbError(
+                        { kind: "syntax" },
+                        `multiple assignments to same column "${t.schema.columns[cols[i]].name}"`
+                    )
+                    ;
+                }
+            }
+        }
+    }
+    // SET c = DEFAULT is c's default expression; a GENERATED ALWAYS identity column takes no other value (428C9).
+    let identities = "";
+    if (self.dialect.name === "postgres") {
+        const text2 = e.objectIn(self.tx, "constraint", t.schema.name);
+        if (text2 !== undefined) { if (hasIdentity(text2)) { identities = text2; } }
+    }
+    let generatedNames = "";
+    const text3 = e.objectIn(self.tx, "constraint", t.schema.name);
+    if (text3 !== undefined) {
+        if (namesKind(text3, "g")) { generatedNames = text3; }
+    }
+    for (const i of range(0, values.length)) {
+        const col = t.schema.columns[cols[i]];
+        if (values[i].op === "default") {
+            if (col.default === AUTO || col.declared === "ROWID") {
+                throw
+                dbError(
+                    { kind: "unsupported" },
+                    `SET ${col.name} = DEFAULT is not supported for a column whose values come from the table's keys`
+                )
+                ;
+            }
+            if (col.default === "") { values[i] = lit({ kind: "null" }); continue; }
+            try { const x = parseExpr(col.default); values[i] = x; } catch (m) { throw syntaxError(m); }
+            continue;
+        }
+        if (identities !== "" && identityKind(identities, col.name) === "a") {
+            throw
+            dbError({ kind: "sqlstate", state: "428C9" }, `column "${col.name}" can only be updated to DEFAULT`)
+            ;
+        }
+        if (generatedNames !== "" && generationOf(generatedNames, col.name) !== "") {
+            throw
+            dbError({ kind: "sqlstate", state: "428C9" }, `column "${col.name}" can only be updated to DEFAULT`)
+            ;
+        }
+    }
+    let b = self.binder(e);
+    const checks = self.checks(e, t, b);
+    const guards = self.guards(e, t, "update", b);
+    const views = self.viewChecks(t, s, b);
+    const fks = riOff(e, self.tx, t.schema.name) ? [] : foreignKeys(e, self.tx, t.schema.name);
+    // Rows other rows reference: their old and new values, for the keys' ON UPDATE.
+    const parents = referencing(e, self.tx, t.schema.name).length > 0;
+    let alias = s.alias; if (alias === "") { alias = t.schema.name; }
+    const scope = scopeOf(t, alias);
+    let returning: Vec<X> = []; let names: Vec<string> = [];
+    // An item that reads a FROM table is computed by the target query, over the SET values of the columns it reads
+    // (fromItems); its place among RETURNING is fromAt.
+    let fromItems: Vec<Expr> = []; let fromAt: Vec<i64> = [];
+    for (const it of self.items(e, s.returning, t, alias)) {
+        names.push(nameOf(it));
+        if (s.from.length > 0 && readsOther(it.expr, t, alias)) {
+            fromAt.push(fromItems.length);
+            fromItems.push(setValuesIn(it.expr, t, alias, cols, values));
+            returning.push(constX({ kind: "null" }));
+            continue;
+        }
+        fromAt.push(-1); returning.push(b.expr(it.expr, scope));
+    }
+    let retDeclared: Vec<string> = []; for (const x of returning) { retDeclared.push(pgDeclared(x, scope)); }
+    if (b.error !== "") { throw b.failure(); }
+    // The subqueries of row security and RETURNING, run once before the rows.
+    for (const i of range(0, b.subs.length)) { b.subs[i].rel = optimize(e, self.tx, b.subs[i].rel); }
+    let keeping: Vec<i64> = []; let assigning: Vec<Assignment> = [];
+    for (const c of cols) {
+        keeping.push(keeps(t.schema.columns[c], self.dialect));
+        assigning.push(assignment(t.schema.columns[c], self.dialect));
+    }
+    const bound: UpdateBound = {
+        cols: cols,
+        keep: keeping,
+        assigning: assigning,
+        values: values,
+        fromItems: fromItems,
+        fromAt: fromAt,
+        checks: checks,
+        guards: guards,
+        views: views,
+        fks: fks,
+        parents: parents,
+        returning: returning,
+        names: names,
+        declared: retDeclared,
+        fns: b.fns,
+        seqs: b.seqs,
+        params: b.params,
+        subs: b.subs,
+        calls: b.calls
+    };
+    // The statement's plan entry (its target query, cached by the first run) carries them.
+    if (keep && !b.session.volatile) {
+        const c3 = self.plans.get(key);
+        if (c3 !== undefined) {
+            if (self.planCurrent(c3, e)) { let kept = c3; kept.update = [bound]; self.plans.set(key, kept); }
+        }
+    }
+    return bound;
+}
+/** Whether `x` reads a column of a FROM item of an UPDATE of `t` (named `alias`): one of another qualifier, or a bare
+ * name `t` has not. */
+export function readsOther(x: Expr, t: Table, alias: string): bool {
+    if (x.op === "column" && !x.star) {
+        if (x.table !== "") {
+            return x.table.toLowerCase() !== alias.toLowerCase() && x.table.toLowerCase() !== t.schema.name;
+        }
+        return colIndex(t.schema, x.name) < 0;
+    }
+    for (const a of x.args) { if (readsOther(a, t, alias)) { return true; } }
+    return false;
+}
+/** `x` with each column of `t` that the UPDATE sets replaced by its SET value: the value RETURNING reads. */
+function setValuesIn(x: Expr, t: Table, alias: string, cols: Vec<i64>, values: Vec<Expr>): Expr {
+    if (
+        x.op === "column"
+            && !x.star
+            && (
+                x.table === ""
+                    || x.table.toLowerCase() === alias.toLowerCase()
+                    || x.table.toLowerCase() === t.schema.name
+            )
+    ) {
+        const at = colIndex(t.schema, x.name);
+        for (const i of range(0, cols.length)) { if (cols[i] === at && !partialSet(values[i])) { return values[i]; } }
+        return x;
+    }
+    let o = x;
+    let args: Vec<Expr> = [];
+    for (const a of x.args) { args.push(setValuesIn(a, t, alias, cols, values)); }
+    o.args = args;
+    return o;
+}
+/** Whether an UPDATE that sets `cols` to `values` where `where` holds reads no column of a row but its key, and sets no
+ * column that a key or a unique index holds: then its new values do not change with the row's other columns, and
+ * the engine may set them on the row's newest version (PostgreSQL's EvalPlanQual for READ COMMITTED). */
+export function patchable(t: Table, cols: Vec<i64>, where: Vec<Expr>, values: Vec<Expr>): bool {
+    if (cols.length === 0) { return false; }
+    let keys: Vec<string> = []; for (const k of t.schema.keys) { keys.push(t.schema.columns[k].name); }
+    for (const c of cols) {
+        for (const k of t.schema.keys) { if (c === k) { return false; } }
+        for (const index of t.schema.indexes) {
+            if (index.unique) { for (const ic of index.columns) { if (ic === c) { return false; } } }
+        }
+    }
+    for (const x of where) { if (!readsKeyOnly(x, keys)) { return false; } }
+    for (const x of values) { if (!readsKeyOnly(x, keys)) { return false; } }
+    return true;
+}
+function readsKeyOnly(x: Expr, keys: Vec<string>): bool {
+    if (x.query.length > 0 || x.window.length > 0 || x.star) { return false; }
+    if (x.op === "column") {
+        let found = false;
+        for (const k of keys) { if (k === x.name) { found = true; } }
+        if (!found) { return false; }
+    }
+    for (const a of x.args) { if (!readsKeyOnly(a, keys)) { return false; } }
+    for (const a of x.filter) { if (!readsKeyOnly(a, keys)) { return false; } }
+    return true;
+}
+/** The positions in `t` of the named columns. */
+export function positions(t: Table, names: Vec<string>): Vec<i64> throws DbError {
+    let out: Vec<i64> = [];
+    for (const n of names) {
+        let at: i64 = -1;
+        for (const i of range(0, t.schema.columns.length)) {
+            if (sameColumnName(t.schema.columns[i].name, n)) { at = i; }
+        }
+        if (at < 0) {
+            throw dbError(
+                { kind: "missing_column" },
+                `column "${n}" of relation "${shownName(t.schema.name)}" does not exist`
+            );
+        }
+        out.push(at);
+    }
+    return out;
+}
+/** The transaction's latest write of key `k`: the row, an empty row for a delete, or none. */
+export function Conn.ownRow(self: Conn, t: Table, k: Value): Option<Vec<Value>> {
+    const at = ownAt(self.tx, t.schema.name, k);
+    if (at < 0) { return undefined; }
+    const value = self.tx.ops.at(at);
+    if (value.kind === "put") { return value.row; } else if (value.kind === "delete") { return []; }
+    return undefined;
+}
+/** A key as PostgreSQL's DETAIL shows it: "Key (a, b)=(1, x)", a NULL as null; "" when a column is an expression. */
+function keyShown(t: Table, cols: Vec<i64>, values: Vec<Value>, dialect: Dialect): string {
+    let names = ""; let shown = "";
+    for (const i of range(0, cols.length)) {
+        const c = cols[i];
+        if (c < 0 || c >= t.schema.columns.length || i >= values.length) { return ""; }
+        if (i > 0) { names += ", "; shown += ", "; }
+        names += pgIdent(t.schema.columns[c].name);
+        shown += render(values[i], t.schema.columns[c].declared, dialect) ?? "null";
+    }
+    return `Key (${names})=(${shown})`;
+}
+/** The unique violation of ROW (all of the table's columns) in INDEX ("" for the primary key), with its key. */
+export function Conn.uniqueErrorOf(self: Conn, t: Table, index: string, row: Vec<Value>): DbError {
+    const err = self.uniqueError(t, index);
+    if (self.dialect.name !== "postgres") { return err; }
+    let cols = t.schema.keys;
+    if (index !== "") { for (const def of t.schema.indexes) { if (def.name === index) { cols = def.columns; } } }
+    let values: Vec<Value> = []; for (const c of cols) { if (c >= 0 && c < row.length) { values.push(row[c]); } }
+    const key = keyShown(t, cols, values, self.dialect);
+    if (key === "") { return err; }
+    return detailed(err.code, err.message, `${key} already exists.`);
+}
+export function Conn.uniqueError(self: Conn, t: Table, index: string): DbError {
+    // The primary key's constraint is named as PostgreSQL names it (pgcatalog.vok too).
+    if (self.dialect.name === "postgres") {
+        let name = index;
+        if (name === "") { name = `${t.schema.name}_pkey`; }
+        return dbError({ kind: "unique" }, `duplicate key value violates unique constraint "${name}"`);
+    }
+    let cols = "";
+    for (const def of t.schema.indexes) {
+        if (def.name === index) {
+            for (const c of def.columns) {
+                if (cols !== "") { cols += ", "; }
+                cols += `${t.schema.name}.${t.schema.columns[c].name}`;
+            }
+        }
+    }
+    if (index === "") {
+        for (const k of t.schema.keys) {
+            if (cols !== "") { cols += ", "; }
+            cols += `${t.schema.name}.${t.schema.columns[k].name}`;
+        }
+    }
+    return dbError({ kind: "unique" }, `UNIQUE constraint failed: ${cols}`);
+}
+/** The CHECK constraints of a table, bound over its row. */
+export function Conn.checks(self: mut Conn, e: Engine, t: Table, b: mut Binder): Vec<X> throws DbError {
+    let out: Vec<X> = [];
+    // Generated columns come first: "\u0001generated" calls of their expressions, a: the column (generatedRow).
+    const text2 = e.objectIn(self.tx, "constraint", t.schema.name);
+    if (text2 !== undefined) {
+        if (namesKind(text2, "g")) {
+            const scope = scopeOf(t, t.schema.name);
+            for (const n of namedOf(text2)) {
+                if (n.kind !== "g") { continue; }
+                const at = colIndex(t.schema, n.arg); if (at < 0) { continue; }
+                let stmts: Vec<Statement> = [];
+                try { stmts = parse(`SELECT ${n.name}`); } catch (m) { throw syntaxError(m); }
+                const x = b.expr(stmts[0].query[0].items[0].expr, scope);
+                if (b.error !== "") { throw b.failure(); }
+                let g = node(CALL, [x]); g.s = "\u0001generated"; g.a = at; out.push(g);
+            }
+        }
+    }
+    const text3 = e.objectIn(self.tx, "check", t.schema.name);
+    if (text3 !== undefined) {
+        const scope = scopeOf(t, t.schema.name);
+        let off: Vec<i64> = [];
+        const named = e.objectIn(self.tx, "constraint", t.schema.name);
+        if (named !== undefined) { off = disabledChecks(namedOf(named)); }
+        let position: i64 = -1;
+        for (const part of checksOf(text3)) {
+            position += 1;
+            // A DISABLEd CHECK holds for every row.
+            if (off.includes(position)) { out.push(constX({ kind: "boolean", v: true })); continue; }
+            let stmts: Vec<Statement> = [];
+            try { stmts = parse(`SELECT ${part}`); } catch (m) { throw syntaxError(m); }
+            out.push(b.expr(stmts[0].query[0].items[0].expr, scope));
+            if (b.error !== "") { throw b.failure(); }
+        }
+    }
+    self.exclusions(e, t, b, out);
+    return out;
+}
+/** Each exclusion constraint of `t` as a check (Conn.excluded): "\u0001exclude" with the query that finds a conflicting
+ * row (its key columns, then its elements) and the constraint's entry, then the new row's elements (a: how many), its predicate and its key. */
+function Conn.exclusions(self: Conn, e: Engine, t: Table, b: mut Binder, out: mut Vec<X>): bool throws DbError {
+    const text = e.objectIn(self.tx, "exclude", t.schema.name);
+    if (text !== undefined) {
+        const scope = scopeOf(t, t.schema.name);
+        for (const entry of text.split("\u0001")) {
+            if (entry === "") { continue; }
+            const f = entry.split("\u0003"); const elems = f[1].split("\u0004"); const ops = f[2].split("\u0004");
+            let keys: Vec<string> = [];
+            for (const k of t.schema.keys) { keys.push(quoteIdentifier(t.schema.columns[k].name)); }
+            let sql = `SELECT ${keys.join(", ")}, ${elems.join(", ")} FROM ${quoteIdentifier(t.schema.name)} WHERE `;
+            let texts: Vec<string> = [];
+            for (const i of range(0, elems.length)) {
+                let typed = "";
+                const at = colIndex(t.schema, elems[i].replaceAll("\"", ""));
+                if (at >= 0 && !elems[i].startsWith("(")) { typed = `::${t.schema.columns[at].declared}`; }
+                sql += `${elems[i]} ${ops[i]}` + " $" + `${i + 1}` + typed + " AND "; texts.push(elems[i]);
+            }
+            let pred = "true"; if (f[3] !== "") { pred = `(${f[3]})`; sql += `${pred} AND `; }
+            texts.push(pred);
+            sql += "NOT (";
+            for (const j of range(0, t.schema.keys.length)) {
+                const kc = quoteIdentifier(t.schema.columns[t.schema.keys[j]].name);
+                if (j > 0) { sql += " AND "; }
+                sql += kc + " IS NOT DISTINCT FROM $" + `${elems.length + 1 + j}`;
+                texts.push(kc);
+            }
+            sql += ") LIMIT 1";
+            let kids: Vec<X> = [constX({ kind: "text", v: sql }), constX({ kind: "text", v: entry })];
+            for (const s of texts) {
+                let stmts: Vec<Statement>;
+                try { stmts = parse(`SELECT ${s}`); } catch (m) { throw syntaxError(m); }
+                kids.push(b.expr(stmts[0].query[0].items[0].expr, scope));
+                if (b.error !== "") { throw b.failure(); }
+            }
+            let g = node(CALL, kids); g.s = "\u0001exclude"; g.a = elems.length; out.push(g);
+        }
+    }
+    return true;
+}
+/** Whether deferrable unique index `def` waits for the commit: SET CONSTRAINTS (by name, then ALL) or INITIALLY
+ * DEFERRED, in a transaction block. */
+export function Conn.deferredIndex(self: Conn, def: IndexDef): bool {
+    if (!self.explicit) { return false; }
+    const named = self.gucs.get(`\u0001fk ${def.name.toLowerCase()}`) ?? "";
+    if (named !== "") { return named === "deferred"; }
+    const all = self.gucs.get("\u0001fk") ?? "";
+    if (all !== "") { return all === "deferred"; }
+    return ` ${def.options.toLowerCase()} `.includes(" deferred ");
+}
+/** The columns INSERT, UPDATE or DELETE ... RETURNING gives, without running it. */
+export function Conn.describeReturning(self: mut Conn, e: Engine, s0: Statement): Rows throws DbError {
+    let s = s0; const names = self.nameSubst(e); if (names.tables.length > 0) { s = substStatement(s0, names); }
+    const t = tableOf(e, self.tx, s.table);
+    let alias = s.alias; if (alias === "") { alias = t.schema.name; }
+    let b = self.binder(e); const scope = scopeOf(t, alias); let result = noRows();
+    for (const it of self.items(e, s.returning, t, alias)) {
+        result.columns.push(nameOf(it));
+        // An item that reads a FROM table has the type the target query gives it (Conn.update).
+        if (s.from.length > 0 && readsOther(it.expr, t, alias)) {
+            const d = self.describe(e, targetQuery(s, t, [it.expr]));
+            const at = d.types.length - 1;
+            result.types.push(d.types[at]);
+            result.declared.push(d.declared[at]);
+            continue;
+        }
+        const x = b.expr(it.expr, scope); result.types.push(x.ty); result.declared.push(pgDeclared(x, scope));
+    }
+    if (b.error !== "") { throw b.failure(); }
+    return result;
+}
+/** The value of a constant SQL expression (a DEFAULT's text). */
+export function Conn.constant(
+    self: mut Conn, e: mut Engine, text: string, backing: mut StatementBacking
+): Value throws DbError {
+    let stmts: Vec<Statement>;
+    try { stmts = parse(`SELECT ${text}`); } catch (m) { throw syntaxError(m); }
+    const r = self.innerQuery(e, stmts[0].query[0], [], backing);
+    if (r.rows.length === 0) { return { kind: "null" }; }
+    return r.rows[0][0];
+}
+/** Whether the parent row `row` of `t` names under `k` exists. A parent named by its primary key
+ * is one keyed read; any other columns a query. */
+export function Conn.parentHolds(
+    self: mut Conn, e: mut Engine, t: Table, k: Fk, row: Vec<Value>, backing: mut StatementBacking
+): bool throws DbError {
+    const vs = picked(row, k.cols);
+    // MATCH FULL: a key with some but not all columns null fails; MATCH SIMPLE: any null references nothing.
+    if (anyNull(vs)) {
+        if (k.full) { for (const v of vs) { if (!v.isNull()) { return false; } } }
+        return true;
+    }
+    const p = tableOf(e, self.tx, k.parent);
+    const from = self.tx.reads.length;
+    let found = false;
+    // A partitioned parent keeps its rows in its partitions: the query reads them.
+    if (k.refs.sameItems(p.schema.keys) && partitionKey(e, self.tx, k.parent) === "") {
+        // The key is read as the parent stores it: an int8 child names an int parent, an int child a numeric one. A
+        // value the parent's type cannot hold names no row.
+        let keyed: Vec<Value> = []; let fits = true;
+        for (const j of range(0, vs.length)) {
+            try {
+                const x = assign(vs[j], p.schema.columns[k.refs[j]], self.dialect);
+                keyed.push(x);
+            } catch {
+                fits = false;
+            }
+        }
+        if (fits) { found = (backing.readRow(e, self.tx, k.parent, keyValue(keyed), true)) !== undefined; }
+    }
+    else {
+        found = (
+            self.inner(
+                e,
+                `SELECT 1 FROM ${quoteIdentifier(k.parent)} WHERE ${matching(p.schema, k.refs, 1)} LIMIT 1`,
+                vs,
+                backing
+            )
+        ).rows.length > 0;
+    }
+    self.checked(from);
+    return found;
+}
+/** Checks every row of the kept keys that are no longer deferred (all of them at the commit, `all`). */
+export function Conn.checkDeferred(
+    self: mut Conn, e: mut Engine, all: bool, backing: mut StatementBacking
+): bool throws DbError {
+    const held = self.gucs.get("\u0001fkcheck") ?? "";
+    if (held === "") { return true; }
+    let kept = "";
+    for (const entry of held.split("\u0003")) {
+        if (entry === "") { continue; }
+        const f = entry.split("\u0002");
+        if (e.schemaIn(self.tx, f[0]) === undefined) { continue; }
+        const t = tableOf(e, self.tx, f[0]);
+        if (f[1].startsWith("\u0001u")) {
+            for (const def of t.schema.indexes) {
+                if (`\u0001u${def.name}` !== f[1]) { continue; }
+                if (!all && self.deferredIndex(def)) { kept += `${entry}\u0003`; continue; }
+                self.checkUnique(e, t, def, backing);
+            }
+            continue;
+        }
+        for (const k of foreignKeys(e, self.tx, f[0])) {
+            if (k.name !== f[1]) { continue; }
+            if (!all && self.deferredKey(k)) { kept += `${entry}\u0003`; continue; }
+            self.checkChildren(e, t, k, backing);
+        }
+    }
+    self.gucs.set("\u0001fkcheck", kept);
+    return true;
+}
+/** SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }: outside a transaction block it changes nothing. A key
+ * made immediate is checked at once for the rows changed before. */
+export function Conn.setConstraints(
+    self: mut Conn, e: mut Engine, text: string, backing: mut StatementBacking
+): Rows throws DbError {
+    const words = text.toLowerCase().replaceAll(
+        " . ", "."
+    ).replaceAll(
+        " .", "."
+    ).replaceAll(
+        ". ", "."
+    ).replaceAll(
+        ",", " "
+    ).trim().split(
+        " "
+    );
+    let names: Vec<string> = []; for (const w of words) { if (w !== "" && w !== "constraints") { names.push(w); } }
+    if (names.length < 2) { throw dbError({ kind: "syntax" }, "syntax error at end of input"); }
+    const mode = names[names.length - 1];
+    if (mode !== "deferred" && mode !== "immediate") {
+        throw dbError({ kind: "syntax" }, `syntax error at or near "${mode}"`);
+    }
+    if (!self.explicit) { return noRows(); }
+    if (names.length === 2 && names[0] === "all") {
+        let undo: Vec<string> = [];
+        for (const key of self.gucs.keys()) { if (key.startsWith("\u0001fk ")) { undo.push(key); } }
+        for (const key of undo) { self.gucs.delete(key); }
+        self.gucs.set("\u0001fk", mode);
+    } else {
+        for (const i of range(0, names.length - 1)) {
+            const n = names[i].replaceAll("\"", "");
+            const parts = n.split("."); const bare = parts[parts.length - 1];
+            let found = false; let deferrable = false;
+            for (const child of e.objectNamesIn(self.tx, "fk")) {
+                for (const k of fksOf(child, e.objectIn(self.tx, "fk", child)!)) {
+                    if (k.name.toLowerCase() === bare) { found = true; if (k.deferrable) { deferrable = true; } }
+                }
+            }
+            // A unique or primary key kept DEFERRABLE, and a constraint trigger, which VokDB checks and fires at once.
+            for (const tn of e.objectNamesIn(self.tx, "trigger")) {
+                for (const g of triggersOf(e.objectIn(self.tx, "trigger", tn) ?? "")) {
+                    if (g.name.toLowerCase() === bare) { found = true; deferrable = true; }
+                }
+            }
+            if (!found) {
+                const t = indexOwner(e, self.tx, bare);
+                if (t !== undefined) {
+                    for (const ix of t.indexes) {
+                        if (ix.name === bare) {
+                            found = true;
+                            const o = ` ${ix.options.toLowerCase()} `;
+                            deferrable = o.includes(" deferrable ") && !o.includes(" not deferrable ");
+                        }
+                    }
+                }
+            }
+            if (!found) {
+                throw dbError({ kind: "missing_object" }, `constraint "${bare}" does not exist`);
+            }
+            if (!deferrable) {
+                throw dbError({ kind: "sqlstate", state: "55000" }, `constraint "${bare}" is not deferrable`);
+            }
+            self.gucs.set(`\u0001fk ${bare}`, mode);
+        }
+    }
+    if (mode === "immediate") { self.checkDeferred(e, false, backing); }
+    return noRows();
+}
+/** After a statement deleted parent rows of `t` (`olds`) or changed their referenced columns
+ * (`olds` to `news`, same length): each key to `t` acts on the child rows that named an old
+ * row: cascades, sets null or the default, or fails while any remains. */
+export function Conn.parentsChanged(
+    self: mut Conn, e: mut Engine, t: Table, olds: Vec<Vec<Value>>, news: Vec<Vec<Value>>, backing: mut StatementBacking
+): bool throws DbError {
+    if (olds.length === 0 || riOff(e, self.tx, t.schema.name)) { return true; }
+    for (const k of referencing(e, self.tx, t.schema.name)) {
+        const c = tableOf(e, self.tx, k.child);
+        let given = k.onDelete;
+        if (news.length > 0) { given = k.onUpdate; }
+        const action = actionKind(given); const only = actionColumns(given);
+        // NO ACTION of a deferred key is checked at the commit; RESTRICT never waits.
+        if (action === "no action" && self.deferredKey(k)) { self.deferCheck(k.child, k.name); continue; }
+        for (const i of range(0, olds.length)) {
+            const old = picked(olds[i], k.refs);
+            if (anyNull(old)) { continue; }
+            if (news.length > 0 && sameTuple(old, picked(news[i], k.refs))) { continue; }
+            const where = ` WHERE ${matching(c.schema, k.cols, 1)}`;
+            if (action === "cascade" && news.length === 0) {
+                self.inner(e, `DELETE FROM ${quoteIdentifier(k.child)}${where}`, old, backing);
+                continue;
+            }
+            if (action === "cascade" || action === "set null" || action === "set default") {
+                let sets = ""; let params = old;
+                for (const j of range(0, k.cols.length)) {
+                    if (only.length > 0 && !only.some(x => x === k.cols[j])) { continue; }
+                    if (sets !== "") { sets += ", "; }
+                    const col = c.schema.columns[k.cols[j]];
+                    let v: Value = { kind: "null" };
+                    if (action === "cascade") { v = news[i][k.refs[j]]; }
+                    else if (action === "set default" && col.default !== "") {
+                        v = self.constant(e, col.default, backing);
+                    }
+                    params.push(v);
+                    sets += quoteIdentifier(col.name) + " = $" + `${params.length}`;
+                }
+                const changed = self.inner(
+                    e, `UPDATE ${quoteIdentifier(k.child)} SET ${sets}${where}`, params, backing
+                );
+                // A default the child rows took names a parent row that must still be there.
+                const fresh = params.slice(old.length, params.length);
+                if (
+                    action === "set default"
+                        && only.length === 0
+                        && changed.affected > 0
+                        && !anyNull(fresh)
+                        && (
+                            self.inner(
+                                e,
+                                `SELECT 1 FROM ${quoteIdentifier(k.parent)} WHERE ${matching(t.schema, k.refs, 1)} LIMIT 1`,
+                                fresh,
+                                backing
+                            )
+                        ).rows.length === 0
+                ) {
+                    throw self.referencedError(t, k, old);
+                }
+                continue;
+            }
+            const from = self.tx.reads.length;
+            const r = self.inner(e, `SELECT 1 FROM ${quoteIdentifier(k.child)}${where} LIMIT 1`, old, backing);
+            self.checked(from);
+            // NO ACTION passes while a row holds the old key at the statement's end: an update that gave another row that
+            // key, or a row a partitioned parent moved to a partition. RESTRICT fails at once.
+            let kept = false;
+            if (r.rows.length > 0 && actionKind(given) !== "restrict") {
+                kept = (
+                    self.inner(
+                        e,
+                        `SELECT 1 FROM ${quoteIdentifier(k.parent)} WHERE ${matching(t.schema, k.refs, 1)} LIMIT 1`,
+                        old,
+                        backing
+                    )
+                ).rows.length > 0;
+            }
+            if (r.rows.length > 0 && !kept) { throw self.referencedError(t, k, old); }
+        }
+    }
+    return true;
+}
+/** Fails while a row of `t` names a parent row key `k` finds missing. */
+export function Conn.checkChildren(
+    self: mut Conn, e: mut Engine, t: Table, k: Fk, backing: mut StatementBacking
+): bool throws DbError {
+    let names = "";
+    for (const c of k.cols) { if (names !== "") { names += ", "; } names += quoteIdentifier(t.schema.columns[c].name); }
+    const rows = self.inner(e, `SELECT DISTINCT ${names} FROM ${quoteIdentifier(t.schema.name)}`, [], backing);
+    for (const vs of rows.rows) {
+        let row: Vec<Value> = []; for (const c of t.schema.columns) { row.push({ kind: "null" }); }
+        for (const j of range(0, k.cols.length)) { row[k.cols[j]] = vs[j]; }
+        if (!(self.parentHolds(e, t, k, row, backing))) { throw self.childError(t, k, row); }
+    }
+    return true;
+}
+/** Fails while two rows of `t` hold the same values of unique index `def` (NULLs differ unless NULLS NOT DISTINCT). */
+function Conn.checkUnique(
+    self: mut Conn, e: mut Engine, t: Table, def: IndexDef, backing: mut StatementBacking
+): bool throws DbError {
+    let names = ""; let filled = "";
+    for (const c of def.columns) {
+        const n = quoteIdentifier(t.schema.columns[c].name);
+        if (names !== "") { names += ", "; }
+        names += n;
+        if (!def.nullsEqual()) { filled += ` AND ${n} IS NOT NULL`; }
+    }
+    const rows = self.inner(
+        e,
+        `SELECT ${names} FROM ${quoteIdentifier(t.schema.name)} WHERE true${filled} GROUP BY ${names} HAVING count(*) > 1 LIMIT 1`,
+        [],
+        backing
+    );
+    for (const vs of rows.rows) {
+        let row: Vec<Value> = []; for (const c of t.schema.columns) { row.push({ kind: "null" }); }
+        for (const j of range(0, def.columns.length)) { row[def.columns[j]] = vs[j]; }
+        throw self.uniqueErrorOf(t, def.name, row);
+    }
+    return true;
+}
+/** The locks a foreign key check holds in pg_locks: `mode` on the referenced table `parent`, and ACCESS SHARE on the
+ * primary keys of both tables, which the check reads. */
+export function Conn.foreignKeyLocks(
+    self: mut Conn, e: Engine, child: string, parent: string, mode: string, checked: bool
+): void {
+    if (!self.explicit) { return; }
+    self.holdLock(false, "relation", mode, parent);
+    if (!checked) { return; }
+    for (const n of [child, parent]) {
+        const t = e.schemaIn(self.tx, n);
+        if (t !== undefined) {
+            if (hasKey(t)) { self.holdLock(false, "relation", "AccessShareLock", primaryKeyName(e, self.tx, t)); }
+        }
+    }
+}

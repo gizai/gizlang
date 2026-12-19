@@ -1,0 +1,916 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The state of the DB actor (server.vok): its options, server, clients and backends, and the limits that bound them.
+import {STATS_TAKEN} from "../core/metrics.vok";
+import {DbError, dbError} from "@vok/model/error";
+import {socketFile} from "@vok/model/store";
+import {
+    ColumnWire, Prepared, Portal, notices, noticeWorkBytes, status, rowDescription, rowDescriptionWorkBytes
+} from "../pg/wire.vok";
+import {pageDirectoryReservation} from "vok/collections";
+import {Ordered} from "@vok/storage/ordered";
+import {System, Stream, Listener, Ready, IoError, Dir} from "vok/system";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {I64_MAX} from "vok/math";
+import {Type, Value} from "@vok/model/value";
+import {
+    Engine, Op, Done, StorageContext
+} from "../core/engine.vok";
+import {
+    Resources,
+    ResourcePolicy,
+    ResourceLease,
+    File,
+    ResourceContext
+} from "@vok/storage/disk";
+import {Statement} from "@vok/model/sql/ast";
+import {connection} from "../sql/session.vok";
+import {PointUpdate, PointInsert} from "../sql/write.vok";
+import {Conn, Pgml} from "../sql/conn.vok";
+import {StoredStatement} from "../sql/exec/stored.vok";
+import {Rows} from "@vok/model/sql/batch";
+import {dialectOf, Dialect} from "@vok/model/sql/types/dialect";
+import {writeU32BE} from "vok/text";
+import {CopyInput, CopyFormat} from "../sql/copy.vok";
+import {Primary, ReplicationBackup, Hand} from "../pg/replica.vok";
+import {link as remoteLink} from "../pg/remote.vok";
+import * as KafkaGroup from "../kafka/group.vok";
+import * as Access from "../access.vok";
+
+/** How the server runs: `dir` holds the database; `password` "" accepts any client. `threads`
+ * above 1 runs that many loops on one port (System.listenShared), each on a thread of its own:
+ * they speak to the clients and forward each one's statements to the engine's loop (as a
+ * client of its own on an inner port), and relay the answers. */
+export type Options = {
+    host: string;
+    port: i64;
+    dir: string;
+    password: string;
+    threads: i64;
+    /** `quota`: the bytes the database's files may hold (0: no limit); past it a write fails as on
+     * a full disk. `archive`: a directory the log's files are copied to for recovery to a point in
+     * time (db/core/backup.vok), at every checkpoint and every `archiveEvery` ms that saw a commit.
+     * `tlsCert`, `tlsKey`: PEM files (the chain, own certificate first, and its key) that make the
+     * server accept TLS (sslmode=require or verify-full); they are read for each new TLS connection,
+     * so replacing the files rotates the certificate without a restart. `tlsRequire` refuses
+     * sessions that did not ask for TLS. `socket`: a directory where the server also listens at the
+     * unix-domain socket `.s.PGSQL.<port>`, as PostgreSQL's unix_socket_directories; `host` "" then
+     * leaves TCP off (one thread). `port` -1: the listener the parent process handed over (vokdb
+     * cluster); one handed over unshared takes one thread. `maxConnections`: client sessions at once (0: no limit;
+     * past it 53300). `statementTimeout`: each session's statement_timeout in ms until it sets one.
+     * `primary`: host:port of the primary this server is a standby of (db/pg/replica.vok), "" for none. */
+    quota: i64;
+    archive: string;
+    archiveEvery: i64;
+    tlsCert: string;
+    tlsKey: string;
+    tlsRequire: bool;
+    maxConnections: i64;
+    statementTimeout: i64;
+    /** The name current_database() gives (vokdb cluster passes each database's). */
+    database: string;
+    socket: string;
+    files: string;
+    /** The directory BACKUP TO writes below; "": BACKUP is refused. */
+    backups: string;
+    primary: string;
+    /** This node's name as its peers know it (--node host:port, "" none): its slot on a primary and its votes carry it. */
+    node: string;
+    /** The other voters (--peer host:port): a commit's reply waits for SYNCQUORUM of their confirmations (--sync-quorum,
+     * default 1); no peer, no wait. */
+    peers: Vec<string>;
+    syncQuorum: i64;
+    syncTimeout: i64;
+    /** The log bytes a replication slot may hold behind the log's end (--slot-keep, 0: no limit): a checkpoint drops a
+     * slot past it, and its standby is based again. */
+    slotKeep: i64;
+    kafkaPort: i64;
+    kafkaTopic: string;
+    kafkaTenant: string;
+    kvPort: i64;
+    synchronousCommit: bool;
+    /** PostgresML for each loop's sessions, when the program links it (the vokdb program, db/ml/pgml.vok ServerPgml):
+     * a server that only imports db/ links no model code, so an app does not build or load gizai. */
+    pgml: Option<PgmlLink>;
+};
+/** Makes the PostgresML of one loop, so its models and caches stay on that loop. An interface value holds only the
+ * value it was made from, so each loop thread may hold one that keeps no state. */
+export interface PgmlLink { make(self: Self): Pgml; }
+
+type Client = {
+    protocol: i64;
+    stream: Stream;
+    live: bool;
+    buf: bytes;
+    started: bool;
+    authed: bool;
+    conn: Conn;
+    prepared: Map<string, Prepared>;
+    portals: Map<string, Portal>;
+    /** Failed transient cleanup retains its original grants until disconnect/Sync retries. */
+    retired: Vec<PgRetired>;
+    /** An extended-protocol error: the messages up to Sync are skipped. */
+    skipping: bool;
+    /** On the engine's loop, while it runs again a statement a forwarding loop answered early (db/server/forward.vok shipAhead):
+     * the answer the client got, then what it answers here so far, which reply holds back; [] at other times. */
+    again: Vec<bytes>;
+    /** Waiting in changes(): the message is rerun when `table` is written after `since` or at
+     * `deadline` (ms, 0 when no wait has started). Waiting for a lock: rerun once `lock` is free. */
+    parked: bool;
+    deadline: i64;
+    table: string;
+    since: i64;
+    lock: string;
+    /** One of the server's own connections, by its startup code: the ticker (TICKER), the stream of the primary's log into
+     * this standby's loop (FEED, replica.vok follow) or the poke connection (POKE); 0 for a session. */
+    internal: i64;
+    /** The session came through a TLS relay (tlsRelay). */
+    secure: bool;
+    /** A client session counted in shared.sessions (not one of the server's own connections). */
+    counted: bool;
+    /** Role name currently counted in shared.roleSessions ("" when none). */
+    roleCounted: string;
+    backend: Option<Backend>;
+    ownsBackend: bool;
+    /** Replies held until the next sync. */
+    held: bytes;
+    heldLease: Option<ResourceLease>;
+    /** The PostgreSQL wire dialect of the rows it is sent (pgRow), made once: dialectOf per row was a point read's 3%. */
+    wire: Vec<Dialect>;
+    inputLease: Option<ResourceLease>;
+    outputLease: Option<ResourceLease>;
+    /** The memory the input and output leases hold, kept with every reserve and resize of them: reading it back from the
+     * ledger (ResourceContext.granted) was four ledger takes per point read. 0 without a lease. */
+    inputGrant: i64;
+    outputGrant: i64;
+    pending: Option<Ref<PgRequest>>;
+    /** Actual engine commits await this branch's durable receipt, never a BASE retention cut. */
+    awaitCommit: bool;
+    /** A write that read commits not yet durable (Engine.beginWrite): its reply waits for their sync here, never for a
+     * standby's receipt, which only the client's own commit awaits (awaitCommit). */
+    awaitRead: bool;
+    heldLsn: i64;
+    /** The engine clock the held reply saw: it leaves once the engine is durable through it. */
+    heldClock: i64;
+    /** The newest commit a statement of the open transaction read (Engine.refresh: a write reads commits not yet durable):
+     * the statement that ends the transaction answers only after their sync (awaitRead). */
+    seen: i64;
+    heldHistory: string;
+    heldDeadline: i64;
+    /** The existing authoritative peer connection carries every forwarding statement. */
+    back: Option<Stream>;
+    /** SCRAM-SHA-256 in progress: the verifier, then the client-first-message-bare, the
+     * server-first-message and the nonce; and the user logging in. */
+    sasl: Vec<string>;
+    user: string;
+    /** The raw staged COPY source and first typed failure belong to this client until
+     * CopyDone transfers them into the original SQL statement owner. */
+    copying: Vec<Statement>;
+    copyInput: Option<Ref<CopyInput>>;
+    copyError: Option<DbError>;
+    /** The connection owns one completed online backup until DONE or disconnect. */
+    base: Option<ReplicationBackup>;
+    /** pg_stat_activity: the application name, and when (ms since 1970) the session began, its statement began and its transaction began (0: none). */
+    application: string;
+    backendAt: i64;
+    queryAt: i64;
+    xactAt: i64;
+    /** In a forwarding loop: what it knows of the forwarded part of the session (Relay). */
+    relay: Relay;
+    /** The engine's answers wait unread: the client's were past QUEUED_REPLY_BYTES (server.vok relay, relayOn). */
+    relayHeld: bool;
+    /** In a forwarding loop: runLocal holds the answer of the unit it runs, so an error can still go to the engine. */
+    capture: bool;
+    /** In the engine's loop: a forwarding loop's connection (PROXY), which alone may send shipped writes. */
+    proxied: bool;
+};
+/** Transport continuation retains the existing statement/read owner; it never reparses or
+ * reruns a published statement while waiting for a stream or standby receipt. */
+export type PgUnit = {
+    sql: string;
+    statements: Vec<Statement>;
+    at: i64;
+    active: Option<StoredStatement>;
+    sent: i64;
+    aborted: bool;
+    lease: ResourceLease;
+    copy: Option<CopyFormat>;
+    /** An Execute's COPY TO: its reply ends without ReadyForQuery, which the Sync after it sends. */
+    extended: bool;
+};
+export type PgRequest = | {kind: "simple"; unit: PgUnit;} | {kind: "execute"; name: string; left: i64; limited: bool;};
+export type PgRetired = | {kind: "portal"; portal: Portal;} | {kind: "grant"; lease: ResourceLease;};
+export const PG_DELIVERY_STEPS: i64 = 16;
+export const PG_UNIT_BASE_BYTES: i64 = 4096;
+export const PG_SYNTAX_WORK_BYTES: i64 = 128;
+
+/** A checkpoint computing off the writer (db/core/engine.vok runCheckpoint); `done` turns 1 when it has (minus the
+ * fault code when a fault ended it, and the thread then has no value), so joining it then does not wait. Then `taken`
+ * holds its result (a Vec of none or one) while a task writes its new segment files, and `wrote` turns 1, or the
+ * error code. */
+export type Job = {
+    thread: Task.Thread<Option<Done>>;
+    done: Task.Cell<i64>;
+    /** The report of the fault that ended it ("" for none): its name, reason and frames. */
+    fault: Task.Cell<string>;
+    taken: Vec<Done>;
+    wrote: Task.Cell<i64>;
+};
+export type Server = {
+    storage: Option<Ref<StorageContext>>;
+    /** At most one native data actor; its carrier keeps the server ABI bounded. */
+    data: Vec<Access.Actor>;
+    dataReplies: Vec<DataReceipt>;
+    transport: Ref<Resources>;
+    /** The members of the Kafka listener's consumer groups (kafka/group.vok), owned by the loop that serves Kafka. */
+    kafkaGroups: KafkaGroup.Groups;
+    /** When the loop next looks for expired Kafka transactions (Kafka.expireWithContext), in sys.time() ms. */
+    kafkaExpiry: i64;
+    listeners: Vec<Listener>;
+    directory: Option<Dir>;
+    archiveDirectory: Option<Dir>;
+    policy: ResourcePolicy;
+    options: Options;
+    e: Engine;
+    /** The engine's loop: the checkpoint computing on a thread of its own, if one is. */
+    job: Option<Job>;
+    set: Ready;
+    clients: Vec<Client>;
+    /** The sessions of this forwarding loop whose next unit waits for a newer read view (relayWaits, resumeRelays). */
+    viewWaits: Vec<ViewWait>;
+    /** The view the unit this forwarding loop runs needs (relayWaits, relayView). */
+    ready: i64;
+    /** The engine's clock and log end through which its commits are in the log file, maybe not synced (flush): under
+     * synchronous_commit off a commit's answer waits for this, not for the sync (receipts). */
+    written: i64;
+    writtenEnd: i64;
+    /** The statements of the SQL texts the clients parsed (parsedText): pgbench-like loads send one text again and again. */
+    parsed: Ref<Map<string, Vec<Statement>>>;
+    free: Vec<i64>;
+    byStream: Map<i64, i64>;
+    /** The ticker's and the poke's startup codes carry this token, so no client can pose as it. */
+    token: bytes;
+    /** The loop's own connection: a byte on it means "sync now"; `poked` while one is unread.
+     * None in a forwarding loop, which never commits. */
+    poke: Option<Stream>;
+    poked: bool;
+    /** When the server last logged a session it ended for a refused grant (refuse), and how many it ended since. */
+    refusedAt: i64;
+    refusedSince: i64;
+    /** A commit asked for a sync (flush) that has not started: a sync runs only for one, a held reply or a standby, so a
+     * finished sync starts no next one (200 syncs a second, each a pool hop, 2026-10-31). */
+    syncDue: bool;
+    /** The log sync in flight (flush): its result (0 while it runs, 1 when synced, else the error code), and the log end,
+     * clock and bytes it covers, pinned when it was submitted, so commits applied during it wait for the next one. */
+    logSync: Ref<LogSync>;
+    holding: Vec<i64>;
+    /** FORWARD for a loop that forwards to the engine's loop at `inner`; backs maps its
+     * connections there to their clients, and its watch connection to -1: when that one ends,
+     * the engine's loop has, and so does this loop (`stopped`). */
+    role: i64;
+    inner: i64;
+    backs: Map<i64, i64>;
+    stopped: bool;
+    shared: Shared;
+    /** The SCRAM verifier of `options.password` (made at the first login that needs it). */
+    admin: string;
+    /** The engine's loop: what it last published (Published), one Ref for the record limit. */
+    published: Ref<Published>;
+    /** PostgresML (db/ml/pgml.vok), one for the loop's sessions, so they share the models it loaded. */
+    pgml: Option<Pgml>;
+    /** Storage retry (Retry), one Ref for the record limit. */
+    retry: Ref<Retry>;
+    /** When the engine's loop next archives the log (Options.archive), and the last archive failure it printed; one
+     * Ref, so Server stays within its record limit. */
+    archiving: Ref<Archiving>;
+    /** A standby: the primary, the durable end of its log its feed reads, and set by pg_promote. */
+    primary: Option<Primary>;
+    history: string;
+    replicationError: Task.Cell<string>;
+    applied: Task.Cell<i64>;
+    promoted: Task.Cell<bool>;
+    /** A voter's election (Options.peers), one Ref for the record limit. */
+    election: Ref<Election>;
+    backendRegistry: Option<Ref<BackendRegistry>>;
+    monitor: Option<Stream>;
+    /** The number of the latest read view: in the engine loop the last one published, in a forwarding loop the one its
+     * engine holds (0: none yet). A number, not the commit: a recovered engine can publish another view at the same commit. */
+    viewSeq: i64;
+    /** This loop's slot of Views.pins, -1 before its first view. */
+    viewPin: i64;
+    /** In a forwarding loop, the statistics count of its view (ReadView.stats). */
+    viewStats: i64;
+};
+export type Backend = {id: i64; secret: u64; cancelled: Option<Task.Cell<bool>>;};
+type BackendRegistry = {
+    scope: Ref<Resources>;
+    entries: PageDirectory<Option<Backend>>;
+    free: PageDirectory<i64>;
+    index: Ordered;
+    lease: ResourceLease;
+};
+/** Forwarding loops share scalar authentication/session admission. Every statement and
+ * durable reply belongs to the original authoritative Engine connection.
+ * views: the engine's read views (Access.Views) for the forwarding threads, and the data actor's lanes when it runs one
+ * (Endpoint.served). A reader whose view is older asks for one and sends its read to the engine's loop meanwhile. A view
+ * made after every commit copied the delta page and key hash nodes that each next commit wrote (2026-10-17). */
+export type Shared = {
+    /** `roles`: the committed roles (roleTexts), stored with the durable position, so a login on any
+     * loop checks the roles every confirmed commit made. */
+    roles: Task.Cell<Map<string, string>>;
+    /** `kvAccess`: the ACL records of the view vokdb_kv (kvAccessTexts), published with the roles, which the KV server checks. */
+    kvAccess: Task.Cell<Map<string, string>>;
+    kvBound: Task.Cell<i64>;
+    /** `sessions`: client sessions open in every loop, changed only while holding `gate` (a token
+     * taken from it and sent back), so loops on other threads count exactly. */
+    sessions: Task.Cell<i64>;
+    roleSessions: Task.Cell<Map<string, i64>>;
+    gate: Task.Channel<bool>;
+    views: Access.Views;
+    durableAt: Task.Atomic;
+    stop: Task.Cell<i64>;
+    loops: Vec<Loop>;
+    /** The next backend identity (the pid a client cancels by): every loop draws its own, so a login never waits for the engine loop. */
+    backendIds: Task.Atomic;
+    /** Stored when a statement names a subscription, and at the start when the catalog holds one: the subscriptions'
+     * supervisor (pg/subscriber.vok) waits for it, so a server without subscriptions runs nothing for them. */
+    subscriptions: Task.Cell<i64>;
+    /** Stored when a commit left parts prepared at foreign servers, and at the start when the catalog holds a
+     * decision or a foreign server: the resolver (pg/resolver.vok) waits for it. */
+    resolving: Task.Cell<i64>;
+    /** When this process started serving, in ms: its two-phase commits carry it in their gids, so the resolver tells a
+     * commit in flight here from one whose process is gone. */
+    boot: i64;
+};
+/** A forwarding loop as the acceptor sees it (db/server/server.vok admit): its client sessions, the connections handed to it
+ * that it has not counted yet, the descriptor that hands it one (-1 until it takes them), and the time (Task.now) it
+ * began to serve a stream, 0 when it serves none (busy: a statement may run there). Shared.loops holds them all with the loop's own first, and none on the engine's. */
+export type Loop = {
+    sessions: Task.Atomic;
+    pending: Task.Atomic;
+    hand: Task.Cell<Option<Task.Channel<i64>>>;
+    busy: Task.Atomic;
+    /** Its slot of Views.pins (-1: none), which its supervisor gives back when the loop ends in a fault. */
+    pin: Task.Atomic;
+};
+export const BACKEND_KEY_MAX: i64 = 2147483647;
+const BACKEND_RECORD_BYTES: i64 = 256;
+const BACKEND_MUTATION_BYTES: i64 = 65536;
+export const BACKEND_PROXY_BYTES: i64 = 8;
+export const BACKEND_CONTROL: i64 = 1195989602;
+export const BACKEND_REGISTER: i64 = 1;
+export const BACKEND_RETIRE: i64 = 2;
+export const BACKEND_CONTROL_BYTES: i64 = 12;
+export const POSTGRES: i64 = 0;
+export const KAFKA: i64 = 1;
+export const READ_BYTES: i64 = 262144;
+export const TICK_MS: i64 = 50;
+export const RETRY_FIRST_MS: i64 = 1000;
+export const RETRY_MAX_MS: i64 = 30000;
+export const PROBE_BYTES: i64 = 65536;
+export const TOKEN_BYTES: i64 = 16;
+export const LOOPBACK = "127.0.0.1";
+export const ACTOR_MEMORY_BYTES: i64 = 67108864;
+export const ACTOR_TEMPORARY_BYTES: i64 = 67108864;
+export type OpenedStore = {
+    engine: Engine;
+    storage: Ref<StorageContext>;
+    policy: ResourcePolicy;
+    directory: Dir;
+    archiveDirectory: Option<Dir>;
+};
+export type Startup = {
+    lock: Option<Stream>;
+    folder: Option<Dir>;
+    store: Option<OpenedStore>;
+    set: Option<Ready>;
+    listeners: Vec<Listener>;
+};
+export const ENGINE: i64 = 0;
+export const FORWARD: i64 = 1;
+
+/** The unix-domain socket at which the loop whose loopback listener has PORT also listens (listenInner): another
+ * loop's connection there costs less a message than one over loopback TCP. The port, held while the server runs, makes
+ * the name unique. */
+export function innerPath(port: i64): string {
+    return `${sys.environment("TMPDIR") ?? "/tmp"}/.gizdb-${port}`;
+}
+/** A connection of the server to itself: at its port, or at its socket when TCP is off. */
+export function dialSelf(options: Options, port: i64): Stream throws IoError {
+    if (options.host === "") { return sys.connectUnix(socketFile(options.socket, options.port)); }
+    return sys.connect(LOOPBACK, port);
+}
+export function closeFailure(failure: mut string, error: string): void { if (failure === "") { failure = error; } }
+/** Closes an opened store: its pending storage, its storage context, then its directories. Each failure goes to
+ * FAILURE; the directory messages start with PREFIX. */
+export function closeOpened(opened: OpenedStore, storage: mut StorageContext, prefix: string, failure: mut string): void {
+    let engine = opened.engine;
+    try { engine.closeWithStorage(storage.pending); } catch (error) { closeFailure(failure, error.message); }
+    try { storage.close(engine); } catch (error) { closeFailure(failure, error.message); }
+    const files = engine.files;
+    if (files !== undefined) { if (!files.dispose()) { closeFailure(failure, `${prefix}query file directory close failed`); } }
+    const archive = opened.archiveDirectory;
+    if (archive !== undefined) { if (!archive.dispose()) { closeFailure(failure, `${prefix}archive directory close failed`); } }
+    if (!opened.directory.dispose()) { closeFailure(failure, `${prefix}database directory close failed`); }
+}
+/* Reopens a stopped engine from its files (recovery replays the durable log, so the commits it
+ * lost are gone) once a probe write shows the storage takes writes again; until then retries
+ * with a doubling wait up to 30 s. Sessions outside a transaction go on with the new engine. */
+/** While the engine is stopped (read-only after a storage failure): when to try reopening it next (0: not stopped, -1:
+ * never), and the wait after that. */
+export type Retry = {at: i64; backoff: i64;};
+/** A TLS relay's first message (tlsRelay): the token, then the client's own startup. */
+export const TLSHELLO: i64 = 1195989596;
+/** A forwarding loop's connection for one of its clients: authenticated by the token. */
+export const PROXY: i64 = 1195989592;
+/** The session of a client on stream ST of this server: its commits wait for the loop's one sync of many (flush), which
+ * holds their replies until then; a session syncing alone would neither share the sync nor reach storageFailed when it
+ * fails. Its statements stop when the client closes its connection (vm.vok overdue). */
+export function serverConn(s: Server, st: Stream, dialect: string): Conn {
+    let c = connection(dialect);
+    c.pgml = s.pgml;
+    c.remote = remoteLink(s.shared.boot, s.poke);
+    c.deferSync = true;
+    c.timeout = s.options.statementTimeout;
+    c.timeoutDefault = s.options.statementTimeout;
+    c.deadline.client = st.descriptor();
+    c.deadline.stop = s.shared.stop;
+    return c;
+}
+export function backendKey(id: i64): bytes { let key = b""; writeU32BE(key, u64(id)); return key; }
+/** A session's backend identity. A forwarding loop takes its id itself and tells the engine loop without waiting for it: the
+ * engine loop may be inside a long statement, and a login that waited for it left every new connection unserved (and the
+ * loop's other sessions with it) until the statement ended. */
+export function acquireBackend(s: mut Server, secret: u64): Backend throws DbError {
+    const id = s.shared.backendIds.fetchAdd(1);
+    if (s.role === FORWARD) {
+        if (id > BACKEND_KEY_MAX) { throw dbError({ kind: "limit" }, "backend identity space exhausted"); }
+        backendSend(s.inner, s.token, BACKEND_REGISTER, id, secret);
+        return {id: id, secret: secret, cancelled: undefined};
+    }
+    return registerBackend(s, id, secret);
+}
+/** Registers backend ID, taken from Shared.backendIds, in this World's registry. */
+export function registerBackend(s: mut Server, id: i64, secret: u64): Backend throws DbError {
+    Task.receive(s.shared.gate);
+    try {
+        return registerBackendLocked(s, id, secret);
+    } finally {
+        Task.send(s.shared.gate, true);
+    }
+}
+/** Claims a connection slot for `role` when `limit >= 0`; returns false if the role is already at its CONNECTION LIMIT. */
+export function claimRoleSession(shared: Shared, role: string, limit: i64): bool {
+    if (role === "" || limit < 0) { return true; }
+    if (limit === 0) { return false; }
+    Task.receive(shared.gate);
+    let ok = false;
+    try {
+        let counts = shared.roleSessions.load();
+        const cur = counts.get(role) ?? 0;
+        if (cur < limit) {
+            counts.set(role, cur + 1);
+            shared.roleSessions.store(counts);
+            ok = true;
+        }
+    } finally {
+        Task.send(shared.gate, true);
+    }
+    return ok;
+}
+/** Releases a previously claimed per-role connection slot. */
+export function releaseRoleSession(shared: Shared, role: string): void {
+    if (role === "") { return; }
+    Task.receive(shared.gate);
+    try {
+        let counts = shared.roleSessions.load();
+        const cur = counts.get(role) ?? 0;
+        if (cur <= 1) { counts.delete(role); } else { counts.set(role, cur - 1); }
+        shared.roleSessions.store(counts);
+    } finally {
+        Task.send(shared.gate, true);
+    }
+}
+/** Only this World owns the path-copy registry. Proxy peers exchange scalar identities. */
+function registerBackendLocked(s: mut Server, id: i64, secret: u64): Backend throws DbError {
+    if (s.stopped) { throw dbError({ kind: "stopped" }, "backend registry is closed"); }
+    if (s.backendRegistry === undefined) {
+        let lease: ResourceLease | undefined = undefined;
+        try { const value = (
+            { kind: "scoped", scope: s.transport } satisfies ResourceContext
+        ).reserve(BACKEND_MUTATION_BYTES, 0); lease = value; } catch (error) {
+            throw dbError({ kind: "limit" }, error.message());
+        }
+        const registry: BackendRegistry = {
+            scope: s.transport,
+            entries: new PageDirectory<Option<Backend>>(),
+            free: new PageDirectory<i64>(),
+            index: new Ordered(),
+            lease: lease!
+        };
+        s.backendRegistry = Memory.create(registry);
+    }
+    let registry = Memory.load(s.backendRegistry!);
+    if (id > BACKEND_KEY_MAX) {
+        throw dbError({ kind: "limit" }, "backend identity space exhausted");
+    }
+    let count = registry.entries.count(); if (registry.free.count() === 0) { count += 1; }
+    const entries = pageDirectoryReservation(count, BACKEND_RECORD_BYTES);
+    const free = pageDirectoryReservation(count, 8);
+    const index = registry.index.reservation(true);
+    let work = BACKEND_MUTATION_BYTES;
+    for (const amount of [entries, free, index]) {
+        if (amount < 0 || amount > (I64_MAX - work) / 2) {
+            throw dbError({ kind: "limit" }, "backend registry credit overflow");
+        }
+        work += amount * 2;
+    }
+    try {
+        ({ kind: "scoped", scope: registry.scope } satisfies ResourceContext).resize(registry.lease, work, 0);
+    } catch (error) {
+        throw dbError({ kind: "limit" }, error.message());
+    }
+    const backend: Backend = {id: id, secret: secret, cancelled: Task.cell<bool>(false)};
+    let at = registry.entries.count();
+    if (registry.free.count() > 0) {
+        at = registry.free.pop()!;
+        assert(registry.entries.set(at, Option.some<Backend>(backend)));
+    } else {
+        registry.entries.append(Option.some<Backend>(backend))!;
+    }
+    registry.index.put(backendKey(backend.id), at);
+    s.backendRegistry = Memory.create(registry);
+    return backend;
+}
+/** Tells the engine loop's authority, over the authenticated actor transport, to register (BACKEND_REGISTER) or retire
+ * (BACKEND_RETIRE) backend ID. It does not wait for an answer: the engine loop may be inside a long statement, and a request
+ * reaches it in the order it was sent. Managed registry pages never leave the authoritative World. */
+export function backendSend(
+    inner: i64, token: bytes, operation: i64, id: i64, secret: u64
+): bool throws DbError {
+    let peer: Stream | undefined = undefined;
+    try {
+        const stream = sys.connect(LOOPBACK, inner);
+        peer = stream;
+    } catch (error) {
+        throw dbError({ kind: "io" }, error.message());
+    }
+    const stream = peer!;
+    let request = b"";
+    writeU32BE(request, u64(8 + token.length + BACKEND_CONTROL_BYTES));
+    writeU32BE(request, u64(BACKEND_CONTROL));
+    request += token;
+    writeU32BE(request, u64(operation));
+    writeU32BE(request, u64(id));
+    writeU32BE(request, secret);
+    try { stream.write(request); } catch (error) {
+        throw dbError({ kind: "io" }, error.message());
+    } finally { stream.dispose(); }
+    return true;
+}
+export function newClient(s: mut Server, st: Stream): i64 {
+    const c: Client = {
+        protocol: POSTGRES,
+        stream: st,
+        live: true,
+        buf: b"",
+        started: false,
+        authed: s.options.password === "",
+        conn: serverConn(s, st, "postgres"),
+        prepared: new Map<string, Prepared>(),
+        portals: new Map<string, Portal>(),
+        retired: [],
+        skipping: false,
+        again: [],
+        parked: false,
+        deadline: 0,
+        table: "",
+        since: 0,
+        lock: "",
+        internal: 0,
+        secure: false,
+        counted: false,
+        roleCounted: "",
+        backend: undefined,
+        ownsBackend: false,
+        held: b"",
+        heldLease: undefined,
+        inputLease: undefined,
+        outputLease: undefined,
+        inputGrant: 0,
+        outputGrant: 0,
+        pending: undefined,
+        awaitCommit: false,
+        awaitRead: false,
+        heldLsn: 0,
+        heldClock: 0,
+        seen: 0,
+        heldHistory: "",
+        heldDeadline: 0,
+        back: undefined,
+        sasl: [],
+        user: "",
+        wire: [dialectOf("postgres")],
+        copying: [],
+        copyInput: undefined,
+        copyError: undefined,
+        base: undefined,
+        application: "",
+        backendAt: 0,
+        queryAt: 0,
+        xactAt: 0,
+        relay: new Relay(),
+        relayHeld: false,
+        capture: false,
+        proxied: false,
+    };
+    let slot: i64 = 0;
+    if (s.free.length > 0) {
+        slot = s.free[s.free.length - 1];
+        s.free = s.free.slice(0, s.free.length - 1);
+        s.clients[slot] = c;
+    }
+    else { slot = s.clients.length; s.clients.push(c); }
+    s.byStream.set(st.handle(), slot);
+    return slot;
+}
+
+export type DataReceipt = {
+    request: Access.Request;
+    reply: Access.Reply;
+    lsn: i64;
+    history: string;
+    deadline: i64;
+    lease: ResourceLease;
+};
+export function stopDataReplies(s: mut Server, message: string): void {
+    const pending = s.dataReplies;
+    s.dataReplies = [];
+    for (const receipt of pending) {
+        refuseData(s, receipt.request, receipt.lease, dbError({ kind: "sqlstate", state: "08007" }, message));
+    }
+}
+/** Answers a data request with its reply and gives its lease back. */
+export function answerData(s: Server, receipt: DataReceipt): void {
+    receipt.request.answer.answer((): Access.Reply => { return receipt.reply; });
+    try { ({ kind: "scoped", scope: s.transport } satisfies ResourceContext).release(receipt.lease); } catch {}
+}
+/** Answers a data request with the failure ERROR and gives its lease back. */
+export function refuseData(s: Server, request: Access.Request, lease: ResourceLease, error: DbError): void {
+    request.answer.fail(error);
+    try { ({ kind: "scoped", scope: s.transport } satisfies ResourceContext).release(lease); } catch {}
+}
+export function receiptCovered(history: string, heldHistory: string, lsn: i64, confirmed: i64): bool {
+    return lsn > 0 && heldHistory === history && confirmed >= lsn;
+}
+/** Whether reads see only synced commits: commits answer after their sync (synchronous_commit on), so no read shows a
+ * commit that a crash could lose. */
+export function durableReads(s: Server): bool { return (s.poke !== undefined) && s.options.synchronousCommit; }
+/** One output buffer owns its admission through encoding and the durable queue's copy. */
+export function admitPgOutput(s: mut Server, slot: i64, out: bytes, work: i64): bool throws DbError {
+    if (work < 0 || out.length > (s.policy.memory - work) / 2) {
+        throw dbError({ kind: "limit" }, "PostgreSQL output exceeds its transport credit");
+    }
+    // A grant that covers the need already is kept as it is (it shrinks at flush, releasePgOutput): a point read's header,
+    // row and completion were three resizes of one grant that the first admission (run) already covered. A grant that
+    // must grow doubles, up to the two pages releasePgOutput keeps, so a page of rows resizes it a few times, not once a
+    // row: TPC-H Q16's 18k rows spent half their delivery resizing the transport's credit.
+    const need = out.length * 2 + work;
+    let bytes = need; const doubled = 2 * s.clients[slot].outputGrant;
+    if (doubled > bytes && doubled <= 2 * s.policy.pageBytes) { bytes = doubled; }
+    const lease2 = s.clients[slot].outputLease;
+    try {
+        if (lease2 !== undefined) {
+            if (s.clients[slot].outputGrant < need) {
+                ResourceContext.scoped(s.transport).resize(lease2, bytes, 0);
+                s.clients[slot].outputGrant = bytes;
+            }
+        } else {
+            const lease = ResourceContext.scoped(s.transport).reserve(bytes, 0);
+            s.clients[slot].outputLease = lease;
+            s.clients[slot].outputGrant = bytes;
+        }
+    } catch (error) {
+        throw dbError({ kind: "limit" }, error.message());
+    }
+    return true;
+}
+export function releasePgOutput(s: mut Server, slot: i64): void {
+    // A grant of a page or less stays for the next answer (admitPgOutput keeps a grant that covers it): released and
+    // reserved again, it was two credit updates per point read. The connection's close releases it (disconnect).
+    if (s.clients[slot].outputLease !== undefined && s.clients[slot].outputGrant <= s.policy.pageBytes * 2) { return; }
+    s.clients[slot].outputGrant = 0;
+    try {
+        closePgLease(s.transport, s.clients[slot].outputLease);
+    } catch (error) {
+        s.clients[slot].conn.leak(`PostgreSQL output cleanup failed: ${error.message}`);
+    }
+}
+export function pgHeader(
+    s: mut Server, slot: i64, rows: Rows, formats: Vec<i64>, out: mut bytes
+): bool throws DbError {
+    const work = rowDescriptionWorkBytes(rows, s.policy.memory);
+    admitPgOutput(s, slot, out, work);
+    rowDescription(out, rows, formats);
+    return true;
+}
+export function pgNotices(s: mut Server, slot: i64, out: mut bytes): bool throws DbError {
+    const bytes = noticeWorkBytes(s.clients[slot].conn, s.policy.memory);
+    admitPgOutput(s, slot, out, bytes);
+    notices(s.clients[slot].conn, out);
+    return true;
+}
+/** A log sync in flight: its result (0 while it runs, 1 when synced, else the error code), and the log end, clock
+ * and bytes it covers, pinned when it was submitted, so commits applied during it wait for the next one. */
+export type PendingSync = {done: Task.Cell<i64>; lsn: i64; clock: i64; bytes: i64; began: i64;};
+/** The log sync in flight, and the log end through which every commit's reply has left (receipts, reply): a failed
+ * write cuts the log back to it (settleFailedWrite). `handle` is the sync task's own handle on the log file that starts at
+ * `handleStart`. One sync runs at a time: on ext4 over NVMe (backup) the device takes flushes one after the other, and a
+ * second sync submitted while one ran made a commit wait for up to three (INSERT transactions at 16 clients 1,690 -> 2,480
+ * tps without it). One Ref, so Server stays within its record limit. */
+export type Archiving = {at: i64; error: string;};
+/** What the engine's loop last published: the catalog count of the roles in shared.roles, the commit of the read view
+ * (-1: publish again), and the checkpoint it holds (its manifest LSN): a checkpoint joins, merges and indexes segments
+ * with no commit, and a loop that kept the view before a CHECKPOINT walked no graph (1M SIFT rows: 200 searches/s), and
+ * the statistics count it holds (ReadView.stats). */
+export type Published = {roles: i64; view: i64; manifest: i64; stats: i64;};
+export type LogSync = {pending: Option<PendingSync>; ackedEnd: i64; handle: Option<File>; handleStart: i64;};
+export function closePgLease(
+    scope: Ref<Resources>, lease: mut Option<ResourceLease>
+): bool throws DbError {const grant = lease;
+    if (grant === undefined) { return true; } else {
+        let ok: bool;
+        try {
+            ok = ({ kind: "scoped", scope } satisfies ResourceContext).release(grant);
+        } catch (error) {
+            throw dbError({ kind: "io" }, error.message());
+        }
+        if (!ok) {
+            throw dbError({ kind: "io" }, "PostgreSQL grant release was not acknowledged");
+        }
+        lease = undefined;
+        return true;
+}}
+/** What a prepared `SELECT columns FROM table WHERE key = $n`, or `SELECT columns FROM table` (no key: the whole
+ * table, as TechEmpower's fortunes reads it), reads, worked out once per statement and catalog (Relay.shapes) instead of
+ * walking its syntax on every execution: the table (-1: neither), the parameter of each key column (`keys`, in key order,
+ * -1 - j for constant `fixed[j]`; none for the whole table; `keyTypes`: the key columns' types), the selected columns, and the result's header as the binder makes it for plain column items
+ * (Binder.itemOut, pgDeclared: the item's name and the column's declared type). The fixed parts of its answer are
+ * encoded here once: BindComplete with and without the text RowDescription, and CommandComplete with ReadyForQuery
+ * for one row and for none. Only for a superuser, who reads past row security as in PostgreSQL.
+ * A prepared statement's shape (pointShape): a point read, or with `kind` a write by key (writeRow). An UPDATE
+ * (writeShape) sets each column of `cols` to parameter `sources[k]`, plus or minus (`forms[k]` 1 or 2) column
+ * `operands[k]`, or runs `update` (Conn.pointUpdate) when its values have another form; an INSERT fills each column by
+ * `forms`, or runs `insert` (Conn.pointInsert). */
+export type PointShape = {
+    catalog: i64;
+    params: i64;
+    types: Vec<i64>;
+    table: i64;
+    keys: Vec<i64>;
+    fixed: Vec<Value>;
+    keyTypes: Vec<Type>;
+    selected: Vec<i64>;
+    header: Rows;
+    /** The wire description of the header's columns (columnWires), made with it. */
+    wires: Vec<ColumnWire>;
+    described: bytes;
+    bound: bytes;
+    one: bytes;
+    none: bytes;
+    kind: i64;
+    cols: Vec<i64>;
+    forms: Vec<i64>;
+    sources: Vec<i64>;
+    consts: Vec<i64>;
+    operands: Vec<i64>;
+    keeps: Vec<i64>;
+    patch: Vec<i64>;
+    update: Option<PointUpdate>;
+    insert: Option<PointInsert>;
+};
+/** What a forwarding loop knows of the part of a session its engine's loop runs: the units sent and not yet answered
+ * (each Query or Sync is answered with one ReadyForQuery), the transaction status of the last answer, and whether
+ * the session is pinned to the engine (it changed session state, or sent COPY). While nothing
+ * is outstanding, the status is idle and it is not pinned, the loop runs the session's read-only units itself, on the
+ * engine's latest durable read view (localUnit). `head` and `left` frame the relayed answers. */
+export type Relay = {
+    outstanding: i64;
+    status: u64;
+    pinned: bool;
+    head: bytes;
+    left: i64;
+    safe: Map<string, i64>;
+    points: Map<string, i64>;
+    shapes: Vec<PointShape>;
+    /** `wrote`: a forwarded unit may have changed rows; when its answers end, `fresh` becomes the engine's durable clock
+     * as they left (answered), which covers that change, and the session reads here only from a view committed at or after
+     * it (it sees its own writes). A view number would wait for the next view, one sync later, while the current one holds it. */
+    wrote: bool;
+    fresh: i64;
+    /** `mirror`: the session is in a transaction the engine's loop holds, and `own` is what it wrote there, so the
+     * transaction's next statement can run here (txUnit). It starts with the answer to a plain BEGIN (`begun`), or with a
+     * unit that begins with one (beginUnit), and ends with the transaction or an error. `shipping` marks a unit sent to the
+     * engine whose acknowledgement (SHIP_WRITES, taken out of the stream while `dropping`) has not come: none ends the
+     * mirror. The acknowledgement of a unit the engine ran itself (SHIP_MARK) holds the ops it added (`ack` while
+     * `acking`), which replace `own` from where the unit began. */
+    mirror: bool;
+    begun: bool;
+    shipping: bool;
+    dropping: bool;
+    acking: bool;
+    ack: bytes;
+    own: Vec<Op>;
+    /** `unnamed`: the Parse of the unnamed statement this loop ran and the engine's loop does not hold (localUnit). A unit
+     * that binds it without a Parse goes to the engine with that Parse first (withUnnamed), and its ParseComplete is taken
+     * out of the stream after `skip` more ReadyForQuery (-1: none). `parsed`: the Close and Parse of each named statement this
+     * loop ran; the next unit sent to the engine's loop goes after them (withParsed). */
+    unnamed: bytes;
+    parsed: bytes;
+    skip: i64;
+    /** `ahead`: the units of the transaction this loop answered itself and sent to the engine (SHIP_AHEAD) whose
+     * acknowledgement (one byte in `ack`) has not come. They are not outstanding: the next unit runs here at once. */
+    ahead: i64;
+    /** `deferred`: the session is in a read committed transaction this loop began itself, whose BEGIN the engine has not had:
+     * its reads answer here, its COMMIT or ROLLBACK too, and the first unit that goes to the engine takes a BEGIN first
+     * (begunSent), whose answer, the first `hide` ones, the client does not get. */
+    deferred: bool;
+    hide: i64;
+};
+function newRelay(): Relay {
+    return {
+        outstanding: 0,
+        status: 73u,
+        pinned: false,
+        head: b"",
+        left: 0,
+        safe: new Map<string, i64>(),
+        points: new Map<string, i64>(),
+        shapes: [],
+        wrote: false,
+        fresh: 0,
+        mirror: false,
+        begun: false,
+        shipping: false,
+        dropping: false,
+        acking: false,
+        ack: b"",
+        own: [],
+        unnamed: b"",
+        parsed: b"",
+        skip: -1,
+        ahead: 0,
+        deferred: false,
+        hide: 0
+    };
+}
+/** Takes the engine's latest published read view when this loop does not hold it yet. */
+export function adoptView(s: mut Server): void {
+    const views = s.shared.views;
+    if (views.viewAt.load() !== s.viewSeq) {
+        // Its pin says which views this loop may still read (Views.pins); with no slot left its reads go to the engine's loop.
+        if (s.viewPin < 0) {
+            s.viewPin = views.claim();
+            if (s.viewPin >= 0 && s.shared.loops.length > 0) { s.shared.loops[0].pin.store(s.viewPin); }
+        }
+        if (s.viewPin < 0) { return; }
+        const taken = views.take(s.viewPin, s.e.viewPin());
+        if (taken !== undefined) { s.e.adoptView(taken.view, taken.at); s.viewSeq = taken.at; s.viewStats = taken.view.stats; }
+    }
+    pinView(s);
+}
+/** Publishes the lowest view this loop may still read: it rises when the loop takes a newer view or lets its view go,
+ * once no transaction of an older one is open here. */
+export function pinView(s: mut Server): void { if (s.viewPin >= 0) { s.shared.views.pin(s.viewPin, s.e.viewPin()); } }
+/** Whether this loop's view holds what the unit run here must see (Server.ready); if not, it asks for a newer one. */
+export function relayView(s: mut Server, slot: i64): bool {
+    adoptView(s);
+    if (s.viewSeq > 0 && s.e.committed >= s.ready && statsFresh(s)) { return true; }
+    s.shared.views.wanted.store(1);
+    return false;
+}
+/** A session whose unit waits for a read view at `need`; `handle` tells it from a later client in its slot. */
+export type ViewWait = {slot: i64; handle: i64; need: i64;};
+/** Whether this forwarding loop's view holds the newest table statistics: ANALYZE changes them with no commit, and a loop
+ * that planned with the statistics of a load still running ran TPC-H Q7 for 82 s right after an SF1 load (0.2 s after). */
+export function statsFresh(s: Server): bool { return s.viewStats >= s.e.metrics.value(STATS_TAKEN); }
+/** A voter's election (server.vok elections): the cells it shares with its follow loop (HAND), how long it waits without an
+ * answer before it asks its peers who leads (TIMEOUT ms, 1 to 2 s at random, so two voters seldom run at once), the round
+ * in flight (PHASE 1 a seek, 2 a canvass, 0 none; its answer in RESULT, "" while it runs; begun at STARTED), the term it
+ * runs for (TERM), when it last granted a vote (GRANTED, Task.now()), the soonest the next round starts (DUE), the other
+ * voters (PEERS: --peer until the log holds a membership record, server.vok membership), and the end of the log at the
+ * last membership change (CHANGED, -1 none), which a majority holds before the next one. */
+export type Election = {
+    hand: Hand;
+    timeout: i64;
+    phase: i64;
+    result: Task.Cell<string>;
+    started: i64;
+    term: i64;
+    granted: i64;
+    due: i64;
+    peers: Vec<string>;
+    changed: i64;
+};

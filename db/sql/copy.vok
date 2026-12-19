@@ -1,0 +1,1961 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// COPY's data formats, as PostgreSQL reads and writes them: text (tab-separated, \N for NULL,
+// backslash escapes) and CSV (quoted fields, NULL as an unquoted empty field); binary (each field in its type's send
+// format) is read only. A reader takes the data in the chunks the client sends, so a load never holds the stream as one
+// text.
+import {signed, unsigned, digitValue, hexEncode, asciiDigit, joinRanges} from "vok/text";
+import {Value, Type, DATE, TIMESTAMP, TIME, TIMESTAMPTZ, TS_INFINITY, DATE_INFINITY, isTz} from "@vok/model/value";
+import {Column, Builder} from "@vok/model/core/column";
+import {daysFromCivil, monthDays} from "vok/time";
+import {Writer} from "@vok/model/core/parquet";
+import {
+    renderWorkBytes, KEEP_DATE, KEEP_TIMESTAMP, KEEP_DECIMAL, keepsInt, sparseText, plainFloat
+} from "@vok/model/sql/types/types";
+import {decOf} from "@vok/model/decimal";
+import {Dialect} from "@vok/model/sql/types/dialect";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {Stream, IoError, READ} from "vok/system";
+import {DbError, dbError, ErrorKind, QueryErrorKind, memoryError} from "@vok/model/error";
+import {coldRoom, NO_ROOM} from "../core/segment.vok";
+import {quotedCuts} from "./source.vok";
+import {
+    Resources,
+    ResourceLease,
+    ResourceContext,
+    TempPages,
+    PageRange,
+    LeasedPage,
+    tempPagesContext,
+    RESOURCE_MEMORY,
+    RESOURCE_STALE
+} from "@vok/storage/disk";
+
+/** A COPY's options: CSV, text or Parquet (the rows go to `writer`, made when the columns are known),
+ * `target`: a file of the server's files directory (empty: the client), a header line, the delimiter, the text of NULL, CSV's quote
+ * and escape. HEADER MATCH (`match`) checks the header line against `names`, the columns COPY fills (CopyFormat.bind).
+ * `marker` is the DEFAULT text: an unquoted field that spells it reads as COPY_DEFAULT. FORCE_NULL and FORCE_NOT_NULL
+ * name columns (`forced`: name=null or name=notnull lines); `forceNull` and `forceNotNull` mark their fields. */
+export type CopyFormat = {
+    csv: bool;
+    binary: bool;
+    header: bool;
+    delimiter: u64;
+    nullText: string;
+    quote: u64;
+    escape: u64;
+    parquet: bool;
+    target: string;
+    writer: Option<Ref<Writer>>;
+    match: bool;
+    names: Vec<string>;
+    marker: string;
+    forced: string;
+    forceNull: Vec<bool>;
+    forceNotNull: Vec<bool>;
+};
+/** The value of a field that spells the DEFAULT marker: the column takes its default. */
+export const COPY_DEFAULT = "\u0000default";
+
+/** PostgreSQL's default: text, tab-separated, \N for NULL. */
+export function textCopy(): CopyFormat {
+    return {
+        csv: false,
+        binary: false,
+        header: false,
+        delimiter: 9u,
+        nullText: "\\N",
+        quote: 34u,
+        escape: 34u,
+        parquet: false,
+        target: "",
+        writer: undefined,
+        match: false,
+        names: [],
+        marker: "",
+        forced: "",
+        forceNull: [],
+        forceNotNull: []
+    };
+}
+/** What a CopyFormat parses by, without its writer: a thread that reads a file may hold no Ref (CopyInput.nextRanges). */
+type ParseFormat = {
+    csv: bool;
+    header: bool;
+    delimiter: u64;
+    nullText: string;
+    quote: u64;
+    escape: u64;
+    match: bool;
+    names: Vec<string>;
+    marker: string;
+    forced: string;
+    forceNull: Vec<bool>;
+    forceNotNull: Vec<bool>;
+};
+function parseFormat(f: CopyFormat): ParseFormat {
+    return {
+        csv: f.csv,
+        header: f.header,
+        delimiter: f.delimiter,
+        nullText: f.nullText,
+        quote: f.quote,
+        escape: f.escape,
+        match: f.match,
+        names: f.names,
+        marker: f.marker,
+        forced: f.forced,
+        forceNull: f.forceNull,
+        forceNotNull: f.forceNotNull
+    };
+}
+function ParseFormat.format(self: ParseFormat): CopyFormat {
+    let f = textCopy();
+    f.csv = self.csv; f.header = self.header; f.delimiter = self.delimiter; f.nullText = self.nullText;
+    f.quote = self.quote; f.escape = self.escape; f.match = self.match; f.names = self.names; f.marker = self.marker;
+    f.forced = self.forced; f.forceNull = self.forceNull; f.forceNotNull = self.forceNotNull;
+    return f;
+}
+/** The format `options` names, as `name=value` lines (Statement.text of COPY). */
+export function copyFormat(options: string): CopyFormat throws DbError {
+    let f = textCopy();
+    let delimiter = ""; let nullText = "\n"; let quote = ""; let escape = "";
+    for (const line of options.split("\n")) {
+        if (line === "") { continue; }
+        const at = line.byteIndexOf("=");
+        if (at < 0) { continue; }
+        const key = line.byteSlice(0, at); const value = line.byteSlice(at + 1, line.byteLength);
+        const low = value.toLowerCase();
+        if (key === "format") {
+            if (low === "csv") {
+                f.csv = true;
+            } else if (low === "binary") {
+                f.binary = true;
+            } else if (low === "parquet") {
+                f.parquet = true;
+            } else if (low !== "text") {
+                throw dbError({ kind: "unsupported" }, `COPY format "${value}" is not supported`);
+            }
+        }
+        else if (key === "header") {
+            if (low === "match") { f.header = true; f.match = true; }
+            else if (low === "true" || low === "on" || low === "1") { f.header = true; }
+            else if (low !== "false" && low !== "off" && low !== "0") {
+                throw dbError({ kind: "syntax" }, "header requires a Boolean value or \"match\"");
+            }
+        }
+        else if (key === "delimiter") { delimiter = value; }
+        else if (key === "null") { nullText = value; }
+        else if (key === "quote") { quote = value; }
+        else if (key === "escape") { escape = value; }
+        else if (key === "default") { f.marker = value; }
+        else if (key === "force_null" || key === "force_not_null") {
+            const kind = key === "force_null" ? "null" : "notnull";
+            for (const name of value.split(",")) { f.forced += `${name}=${kind}\n`; }
+        }
+        // encoding, freeze and force_quote change nothing here.
+    }
+    if (f.csv) { f.delimiter = 44u; f.nullText = ""; }
+    if (delimiter !== "") {
+        const d = utf8(delimiter);
+        if (d.length !== 1) {
+            throw dbError({ kind: "unsupported" }, "COPY delimiter must be a single one-byte character");
+        }
+        f.delimiter = d[0];
+    }
+    if (nullText !== "\n") { f.nullText = nullText; }
+    if (quote !== "") { f.quote = utf8(quote)[0]; f.escape = f.quote; }
+    if (escape !== "") { f.escape = utf8(escape)[0]; }
+    if (f.marker !== "") {
+        if (f.binary) {
+            throw dbError({ kind: "syntax" }, "cannot specify DEFAULT in BINARY mode");
+        }
+        const m = utf8(f.marker);
+        if (holdsByte(m, 10u) || holdsByte(m, 13u)) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } },
+                "COPY default representation cannot use newline or carriage return"
+            );
+        }
+        if (holdsByte(m, f.delimiter)) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } },
+                "COPY delimiter must not appear in the DEFAULT specification"
+            );
+        }
+        if (f.csv && holdsByte(m, f.quote)) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } },
+                "CSV quote character must not appear in the DEFAULT specification"
+            );
+        }
+        if (f.marker === f.nullText) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } },
+                "NULL specification and DEFAULT specification cannot be the same"
+            );
+        }
+    }
+    if (f.forced !== "" && !f.csv) {
+        throw dbError({ kind: "unsupported" }, "COPY FORCE_NULL and FORCE_NOT_NULL require CSV mode");
+    }
+    return f;
+}
+/** Checks the options against the direction: HEADER MATCH, DEFAULT and the FORCE options are for COPY FROM only. */
+export function CopyFormat.direction(self: CopyFormat, from: bool): bool throws DbError {
+    if (from) { return true; }
+    if (self.match) {
+        throw dbError({ kind: "unsupported" }, "cannot use \"match\" with HEADER in COPY TO");
+    }
+    if (self.marker !== "") {
+        throw dbError({ kind: "unsupported" }, "COPY DEFAULT only available using COPY FROM");
+    }
+    return true;
+}
+/** Binds the options to `columns`, the columns COPY FROM fills in order: the header names and the FORCE fields. */
+export function CopyFormat.bind(self: mut CopyFormat, columns: Vec<string>): bool throws DbError {
+    self.names = columns;
+    self.forceNull = []; self.forceNotNull = [];
+    if (self.forced === "") { return true; }
+    for (const c of columns) { self.forceNull.push(false); self.forceNotNull.push(false); }
+    for (const line of self.forced.split("\n")) {
+        if (line === "") { continue; }
+        const at = line.byteIndexOf("=");
+        if (at < 0) { continue; }
+        const name = line.byteSlice(0, at); const kind = line.byteSlice(at + 1, line.byteLength);
+        let found = false;
+        for (const i of range(0, columns.length)) {
+            if (name !== "*" && columns[i] !== name) { continue; }
+            found = true;
+            if (kind === "null") { self.forceNull[i] = true; } else { self.forceNotNull[i] = true; }
+        }
+        if (!found) {
+            const option = kind === "null" ? "FORCE_NULL" : "FORCE_NOT_NULL";
+            throw dbError({ kind: "sqlstate", state: "42P10" }, `${option} column "${name}" not referenced by COPY`);
+        }
+    }
+    return true;
+}
+
+/** Reads rows from COPY data: `rest` holds a record the chunks so far end inside, `skip` the
+ * header line still to drop, `done` once the \. line ends the data. A field of a column whose
+ * `kinds` entry keeps integers (keepsInt) that spells an integer is read as one, so
+ * the row needs no conversion; any other field is text the column converts. */
+type CopyWork = {scope: Ref<Resources>; lease: ResourceLease; limit: i64; used: i64;};
+const COPY_WORK_BASE: i64 = 4096;
+const COPY_INPUT_COPIES: i64 = 8;
+const COPY_FIELD_COPIES: i64 = 4;
+const COPY_FIELD_METADATA: i64 = 192;
+const COPY_SPAN_COPIES: i64 = 4;
+const COPY_SPAN_METADATA: i64 = 48;
+/** The input a COPY parses at once, its pages gathered: one 64 KiB page was too little to split across cores. A streaming
+ * input commits each batch (the run files and the WAL synced): 8 MiB batches made 75 of them in a COPY of 4M rows, whose
+ * syncs held the server's thread (2.6 s; 2.0 s in batches of 32 MiB). */
+export const COPY_BATCH: i64 = 33554432;
+/** The least input split for a parallel parse (CopyReader.feed). */
+const COPY_PARALLEL: i64 = 262144;
+export type CopyReader = {
+    fmt: CopyFormat;
+    nulls: bytes;
+    marker: bytes;
+    kinds: Vec<i64>;
+    rest: bytes;
+    skip: bool;
+    done: bool;
+    work: Option<Ref<CopyWork>>;
+};
+
+export function copyReader(fmt: CopyFormat, kinds: Vec<i64>): CopyReader {
+    return {
+        fmt: fmt,
+        nulls: utf8(fmt.nullText),
+        marker: utf8(fmt.marker),
+        kinds: kinds,
+        rest: b"",
+        skip: fmt.header
+            || fmt.binary,
+        done: false,
+        work: undefined
+    };
+}
+/** Rows of a load converted for its table (Conn.bulkChunks): a column a schema column (a hidden ROWID's numbered after),
+ * each row's key (none for a hidden ROWID) and its values' wire bytes. */
+export type CopyPage = {columns: Vec<Column>; keys: Vec<Value>; sizes: Vec<i64>; rows: i64;};
+/** Rows FROM to TO of a page. */
+export function CopyPage.slice(self: CopyPage, from: i64, to: i64): CopyPage {
+    if (from === 0 && to === self.rows) { return self; }
+    let columns: Vec<Column> = [];
+    for (const c of self.columns) { columns.push(c.range(from, to)); }
+    let keys: Vec<Value> = [];
+    if (self.keys.length > 0) { keys = self.keys.slice(from, to); }
+    return {columns: columns, keys: keys, sizes: self.sizes.slice(from, to), rows: to - from};
+}
+/** Raw COPY frames use the canonical temporary-page owner. The original parser admits
+ * each actual decoded field before growth; one page's decoded rows stay leased until
+ * the INSERT owner has consumed them. No commit or data executor lives here.
+ * `buffer` gathers CopyData frames into whole pages before they reach `pages`: a client may send a frame per row
+ * (pgbench -i does), and a page write per frame made loading a million rows take a hundred seconds. It never holds
+ * more than one page, like the transport's read buffer. A `streaming` input keeps its frames in `pending` instead, and the
+ * server loads each COPY_BATCH of them as it arrives (CopyInput.ready): written to pages and read back after CopyDone, a
+ * ClickBench load received its whole input before it parsed a row. `began` says the server opened a transaction for the
+ * loads, which CopyDone commits; `rows` counts the rows they loaded. `carry` holds the rows of a batch past its last whole
+ * chunk for the next one: staged at each batch's end, they made a segment a batch more (twice those of one COPY statement),
+ * and ClickBench's short queries read them all. `ahead` parses the last batch on a thread of its own (CopyInput.nextPages).
+ * `frames` holds a streaming input's new frames as ranges `spans` of the buffers they arrived in, `fill` bytes, copied
+ * once into `pending` when a batch is read (CopyInput.gather): a slice of each frame and its append to `pending` were two
+ * copies of every byte on the server's one thread. `density` is the fields a KiB of the last batch parsed ahead held.
+ * `file` is a server file in text format, which the parse threads read in ranges themselves (CopyInput.nextRanges). */
+export type CopyInput = {
+    buffer: bytes;
+    pending: bytes;
+    pages: TempPages;
+    scope: Ref<Resources>;
+    reader: CopyReader;
+    page: Option<LeasedPage>;
+    offset: i64;
+    sealed: bool;
+    finished: bool;
+    failed: bool;
+    closed: bool;
+    streaming: bool;
+    began: bool;
+    rows: i64;
+    carry: Vec<CopyPage>;
+    ahead: Vec<Task.Thread<Ahead>>;
+    frames: Vec<bytes>;
+    spans: Vec<i64>;
+    fill: i64;
+    density: i64;
+    file: Option<CopyFile>;
+};
+function copyIo(code: i64): DbError {
+    if (code === RESOURCE_MEMORY) {
+        return dbError({ kind: "limit" }, "COPY work exceeds its original storage credit");
+    }
+    if (code === RESOURCE_STALE) { return dbError({ kind: "invalid" }, "COPY storage issuer or grant is stale"); }
+    return dbError({ kind: "io" }, `COPY storage operation failed: ${code}`);
+}
+export function beginCopyInput(
+    scope: Ref<Resources>, fmt: CopyFormat, kinds: Vec<i64>, pageBytes: i64, maxWork: i64
+): CopyInput throws DbError {
+    if (
+        maxWork<COPY_WORK_BASE
+            || kinds.length > (maxWork - COPY_WORK_BASE) / 64
+            || fmt.nullText.byteLength > (maxWork - COPY_WORK_BASE - kinds.length * 64) / 2
+    ) {
+        throw dbError({ kind: "limit" }, "COPY layout exceeds its original work credit");
+    }
+    let lease: ResourceLease | undefined = undefined;
+    try {
+        const value = ({ kind: "scoped", scope } satisfies ResourceContext).reserve(
+            COPY_WORK_BASE + kinds.length * 64 + fmt.nullText.byteLength * 2, 0
+        ); lease = value;
+    } catch (error) { throw copyIo(error.code); }
+    let context: ResourceContext = { kind: "scoped", scope };
+    let pages: TempPages | undefined = undefined;
+    try {
+        const value = tempPagesContext(context, pageBytes);
+        pages = value;
+    } catch (error) {
+        try { ({ kind: "scoped", scope } satisfies ResourceContext).release(lease!); } catch {}
+        throw copyIo(error.code);
+    }
+    let reader = copyReader(fmt, kinds);
+    reader.work = Memory.create(({ scope, lease: lease!, limit: maxWork, used: COPY_WORK_BASE } satisfies CopyWork));
+    return {
+        buffer: b"",
+        pending: b"",
+        pages: pages!,
+        scope: scope,
+        reader: reader,
+        page: undefined,
+        offset: 0,
+        sealed: false,
+        finished: false,
+        failed: false,
+        closed: false,
+        streaming: false,
+        began: false,
+        rows: 0,
+        carry: [],
+        ahead: [],
+        frames: [],
+        spans: [],
+        fill: 0,
+        density: 0,
+        file: undefined
+    };
+}
+export function CopyInput.append(self: mut CopyInput, chunk: bytes): bool throws DbError {
+    if (self.closed || self.sealed || self.failed) {
+        throw dbError({ kind: "invalid" }, "COPY input is closed, sealed or failed");
+    }
+    if (self.streaming) { return self.appendRange(chunk, 0, chunk.length); }
+    let at: i64 = 0;
+    while (at < chunk.length) {
+        let end = chunk.length;
+        if (end - at > self.pages.maxPageBytes - self.buffer.length) {
+            end = at + self.pages.maxPageBytes - self.buffer.length;
+        }
+        self.buffer += chunk.slice(at, end);
+        at = end;
+        if (self.buffer.length >= self.pages.maxPageBytes) { self.flush(); }
+    }
+    return true;
+}
+/** CopyInput.append of SOURCE's bytes FROM to TO; a streaming input keeps the range itself (`frames`). */
+export function CopyInput.appendRange(self: mut CopyInput, source: bytes, from: i64, to: i64): bool throws DbError {
+    if (!self.streaming || self.closed || self.sealed || self.failed) { return self.append(source.slice(from, to)); }
+    if (to > from) { self.frames.push(source); self.spans.push(from); self.spans.push(to); self.fill += to - from; }
+    return true;
+}
+/** Copies the held frames to the end of `pending`, once. */
+function CopyInput.gather(self: mut CopyInput): void {
+    if (self.frames.length === 0) { return; }
+    self.pending = joinRanges(self.pending, self.frames, self.spans); self.frames = []; self.spans = []; self.fill = 0;
+}
+/** The position after the last text-format record end in D[from, to): a line end whose backslashes before it, all within
+ * the range, are even; -1 when there is none. */
+function lineEndIn(d: bytes, from: i64, to: i64): i64 {
+    let i = to - 1;
+    while (i >= from) {
+        if (d[i] === 10u) {
+            let k = i - 1;
+            while (k >= from && d[k] === 92u) { k -= 1; }
+            if (k >= from && (i - 1 - k) % 2 === 0) { return i + 1; }
+        }
+        i -= 1;
+    }
+    return -1;
+}
+function CopyInput.flush(self: mut CopyInput): bool throws DbError {
+    if (self.buffer.length === 0) { return true; }
+    let context: ResourceContext = { kind: "scoped", scope: self.scope };
+    const page = self.buffer;
+    self.buffer = b"";
+    try {
+        self.pages.appendContext(context, page);
+        return true;
+    } catch (error) {
+        self.failed = true;
+        throw copyIo(error.code);
+    }
+}
+export function CopyInput.seal(self: mut CopyInput): bool throws DbError {
+    if (self.closed || self.sealed || self.failed) {
+        throw dbError({ kind: "invalid" }, "COPY input is closed, sealed or failed");
+    }
+    self.flush();
+    let context: ResourceContext = { kind: "scoped", scope: self.scope };
+    try {
+        const ok = self.pages.sealContext(context);
+        self.sealed = true;
+        return ok;
+    } catch (error) {
+        self.failed = true;
+        throw copyIo(error.code);
+    }
+}
+/** The work bytes parsing BYTES of input after the reader's partial record charges; -1 when they pass `limit`. The
+ * input is charged once before it is parsed: its fields are at most FIELDS (its delimiters and line ends plus one, an
+ * upper bound counted once as its pages were gathered), and their bytes at most its own. */
+function copyCharge(reader: CopyReader, bytes: i64, fields: i64, limit: i64): i64 {
+    const cost = parseCost(reader);
+    const layout = COPY_WORK_BASE + reader.kinds.length * 64 + reader.nulls.length * 2;
+    if (
+        layout > limit
+            || reader.rest.length > (limit - layout) / cost.copies
+            || bytes > (limit - layout) / cost.copies - reader.rest.length
+    ) {
+        return -1;
+    }
+    const total = reader.rest.length + bytes;
+    if (fields > (limit - layout - total * cost.copies) / cost.metadata) { return -1; }
+    return layout + total * cost.copies + fields * cost.metadata;
+}
+/** What a parse charges a byte of its input (`copies`) and a field (`metadata`), by the way READER parses
+ * (CopyReader.spans). The row path makes a Value of each field and copies the input into rows. The span path holds a
+ * field as its span (16 bytes), its hit (8) and its converted cell (at most 16), and the input as read, joined, copied
+ * by a text column's dictionary and by a field's string. Charged as the row path, the ranges of a server file in flight
+ * (CopyInput.nextRanges) held 16 MB of a ClickBench load, less than one chunk staged meanwhile (36 MB). */
+type ParseCost = {copies: i64; metadata: i64;};
+function parseCost(reader: CopyReader): ParseCost {
+    if (reader.spans()) { return {copies: COPY_SPAN_COPIES, metadata: COPY_SPAN_METADATA}; }
+    return {copies: COPY_INPUT_COPIES + COPY_FIELD_COPIES, metadata: COPY_FIELD_METADATA};
+}
+/** The input bytes a batch of LIMIT work bytes takes: 7/8 of what that parses at DENSITY fields a KiB (copyCharge), at
+ * most COPY_BATCH. */
+function batchBytes(reader: CopyReader, limit: i64, density: i64): i64 {
+    const cost = parseCost(reader);
+    const most = limit / (cost.copies + density * cost.metadata / 1024) / 8 * 7;
+    return most > COPY_BATCH ? COPY_BATCH : most;
+}
+/** The fields' upper bound of the reader's partial record and `d`. */
+function CopyInput.fieldsOf(self: CopyInput, d: bytes): i64 { return fieldsIn(self.reader, d, d.length); }
+/** The fields bound of the input READER holds and the first END bytes of D: counted in place, since a copy to count it took
+ * the memory a COPY at its limit had not (R011 in fittingIn). */
+function fieldsIn(reader: CopyReader, d: bytes, end: i64): i64 {
+    return boundaries(reader.fmt, reader.rest, reader.rest.length) + boundaries(reader.fmt, d, end) + 1;
+}
+/** The longest prefix of `data` (halved from all of it, FIELDS its fields' bound) whose parse the work room holds
+ * (workRoom, besides `data` and the copies of it that splitting makes: COPY_SPLIT_COPIES); 0 when one byte does not fit.
+ * A COPY of any size streams: the rest waits in `pending` for the next call. */
+function CopyInput.fitting(self: CopyInput, data: bytes, fields: i64): i64 {
+    return fittingIn(self.reader, data, fields, workRoom(self.reader, COPY_SPLIT_COPIES * data.length));
+}
+/** `data` and its copies while a batch parses: the cut into the chunk and `pending` (feedFitting), the join with the reader's
+ * rest and the slice of each parallel part (CopyReader.feedParts). Charged once, a 35 MB batch at a 256 MiB limit parsed
+ * past it and its R011 ended the server (tests/db/scale refused). */
+const COPY_SPLIT_COPIES: i64 = 4;
+/** The work bytes a parse may take now, besides HELD bytes it copies: the COPY's credit, or less when the process has
+ * less memory room (coldRoom: its limit less what it holds). Within the credit alone, a COPY of 2M keyed rows at a
+ * 256 MiB limit parsed past the process's limit, and its R011 ended the server: now its batch halves to the room, and the
+ * COPY fails with 53200 (NO_ROOM) when not one byte fits. */
+function workRoom(reader: CopyReader, held: i64): i64 {
+    // Half the room: the parse ahead runs while the batch before it stages (Conn.stageRegion), and both took all of it
+    // (R011 in feedParts at 195 of 256 MiB).
+    const credit = Memory.load(reader.work!).limit; const room = (coldRoom() - held) / 2;
+    if (room < credit) { return room; }
+    return credit;
+}
+function fittingIn(reader: CopyReader, data: bytes, fields: i64, limit: i64): i64 {
+    let n = data.length; let f = fields;
+    while (n > 0 && copyCharge(reader, n, f, limit) < 0) { n = n / 2; f = fieldsIn(reader, data, n); }
+    return n;
+}
+function CopyInput.feedFitting<F>(
+    self: mut CopyInput, data: bytes, fields: i64, each: F
+): Vec<ReturnType<F>> throws DbError {
+    const n = self.fitting(data, fields);
+    if (n === 0) { self.failed = true; throw memoryError(NO_ROOM); }
+    let chunk = data;
+    let f = fields;
+    if (n < data.length) {
+        self.pending = data.slice(n, data.length);
+        chunk = data.slice(0, n);
+        f = self.fieldsOf(chunk);
+    }
+    try { return self.feed<F>(chunk, false, f, each); } catch (error) { self.failed = true; throw error; }
+}
+function CopyInput.feed<F>(
+    self: mut CopyInput, chunk: bytes, last: bool, fields: i64, each: F
+): Vec<ReturnType<F>> throws DbError {
+    const reference = self.reader.work!; const asked = Memory.load(reference);
+    const used = copyCharge(self.reader, chunk.length, fields, asked.limit);
+    if (used < 0) { throw copyIo(RESOURCE_MEMORY); }
+    try {
+        ({ kind: "scoped", scope: asked.scope } satisfies ResourceContext).resize(asked.lease, used, 0);
+    } catch (error) {
+        throw copyIo(error.code);
+    }
+    // The lease is resized before the work is held: nothing waits between the take and the store.
+    let work = Memory.take(reference); work.used = used; Memory.store(reference, work);
+    try { return self.reader.feedParts<F>(chunk, last, each); } catch (message) {
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, message);
+    }
+}
+/** The delimiters and line ends in `d`, escaped and quoted ones too: an upper bound of the fields they end, in either format. */
+function boundaries(fmt: CopyFormat, d: bytes, end: i64): i64 {
+    if (fmt.binary) { return end / 8; }
+    let set = b"";
+    set.push(fmt.delimiter);
+    set.push(10u);
+    set.push(13u);
+    return d.countAny(0, end, set);
+}
+function CopyInput.closePage(self: mut CopyInput, context: ResourceContext): bool throws DbError {
+    if (self.page === undefined) { return true; }
+    let owned = self.page!;
+    let ok = false;
+    try { ok = owned.closeContext(context); } catch (error) { throw copyIo(error.code); } finally { self.page = owned; }
+    self.page = undefined;
+    return ok;
+}
+/** Whether a streaming input holds a batch to load now: COPY_BATCH bytes of frames, or a range of its file not yet taken. */
+export function CopyInput.ready(self: CopyInput): bool {
+    if (!self.streaming || self.sealed || self.failed) { return false; }
+    const file2 = self.file;
+    if (file2 !== undefined) {
+        return file2.next < file2.size || self.ahead.length > 0;
+    } else {
+        return self.pending.length + self.fill >= COPY_BATCH;
+    }
+}
+/** Whether more frames may still come to this streaming input: its loads so far end without its last record. */
+export function CopyInput.open(self: CopyInput): bool { return self.streaming && !self.sealed; }
+/** The parsed rows of the next batch of input; none at the end. */
+export function CopyInput.next(self: mut CopyInput): Option<Vec<Vec<Value>>> throws DbError {
+    const parts = self.nextParts((part: CopyFields): Vec<Vec<Value>> => { return part.rowsOf(); });
+    const found = parts;
+    if (found === undefined) { return undefined; } else {
+        if (found.length === 1) { return found[0]; }
+        let rows: Vec<Vec<Value>> = [];
+        for (const part of found) { for (const row of part) { rows.push(row); } }
+        return rows;
+    }
+}
+/** The page a converter made of a batch's fields, or the error it failed with (pageOf). */
+export type Converted = {kind: "page"; page: CopyPage} | {kind: "failed"; error: DbError};
+/** The page of C, or the error C failed with, thrown. */
+export function pageOf(c: Converted): CopyPage throws DbError {
+    switch (c.kind) {
+        case "page": { return c.page; }
+        case "failed": { throw c.error; }
+    }
+}
+/** The converter of a batch's fields (CopyInput.nextPages). */
+export type Convert = (part: CopyFields) => Converted effects {fail, alloc};
+/** What a batch parsed on a thread of its own gave (CopyInput.nextPages): its pages, whether it held the end marker, the
+ * CSV record its last line end fell inside (a quoted line end), its error ("" none). */
+type Ahead = {pages: Vec<Converted>; done: bool; rest: bytes; error: string; density: i64;};
+/** A server file of a COPY in text format (COPY FROM 'name' in DIRECTORY, SIZE bytes): `next` is where the next range starts
+ * (CopyInput.nextRanges). */
+export type CopyFile = {directory: string; name: string; size: i64; next: i64;};
+/** The ranges of a server file that parse at once (CopyInput.nextRanges): one reads its bytes while another parses. */
+const FILE_AHEAD: i64 = 3;
+/** The batch that THREAD parsed (Ahead), its error the COPY's; its end marker and density are the input's. */
+function CopyInput.joinAhead(self: mut CopyInput, thread: Task.Thread<Ahead>): Ahead throws DbError {
+    let got: Ahead;
+    try {
+        got = thread.join();
+    } catch {
+        self.failed = true;
+        throw dbError({ kind: "internal" }, "COPY parse thread failed");
+    }
+    if (got.error === NO_ROOM) { self.failed = true; throw memoryError(NO_ROOM); }
+    if (got.error !== "") {
+        self.failed = true;
+        throw dbError({ kind: "query", cause: { kind: "bad_copy" } }, got.error);
+    }
+    if (got.done) { self.reader.done = true; }
+    if (got.density > 0) { self.density = got.density; }
+    return got;
+}
+/** DATA parsed by READER whole, in rounds of what the work credit LIMIT holds (fittingIn); LAST: the input ends with it. A
+ * rest given back was parsed later on the server's thread, which nothing overlapped (half of a ClickBench load, whose 105
+ * fields a row charge more than its bytes). */
+function parseAhead(reader: mut CopyReader, data: bytes, limit: i64, last: bool, convert: Convert): Ahead {
+    let pages: Vec<Converted> = []; let left = data; let fields = fieldsIn(reader, data, data.length);
+    const density = data.length > 0 ? fields * 1024 / data.length : 0;
+    while (left.length > 0 && !reader.done) {
+        if (left.length < data.length) { fields = fieldsIn(reader, left, left.length); }
+        const n = fittingIn(reader, left, fields, limit);
+        if (n === 0) { return {pages: [], done: false, rest: b"", error: NO_ROOM, density: density}; }
+        // A round of the whole batch, the usual case, goes as it is: memmove (this copy and joined) was a third of this
+        // thread, which a load waits on (COPY of 4M rows, a build host).
+        let fitting = left; if (n < left.length) { fitting = slice(left, 0, n); }
+        let got: Vec<Converted> = [];
+        try { got = reader.feedParts(fitting, last && n === left.length, convert); } catch (message) {
+            return {pages: [], done: false, rest: b"", error: message, density: density};
+        }
+        for (const p of got) { pages.push(p); }
+        left = n < left.length ? slice(left, n, left.length) : b"";
+    }
+    return {pages: pages, done: reader.done, rest: reader.rest + left, error: "", density: density};
+}
+/** CopyInput.nextParts of a load's converter, with a streaming input's batches parsed on a thread of their own while the
+ * server reads the next one: a call takes the pages of the batch before (none for the first) and starts this one. A
+ * parse on every core held the server's one thread, which read no frame meanwhile: 2.8 s of a 7.3 s ClickBench load
+ * (1M rows). */
+export function CopyInput.nextPages(self: mut CopyInput, convert: Convert): Option<Vec<Converted>> throws DbError {
+    if (self.file !== undefined) { return self.nextRanges(convert); }
+    let taken = Option.none<Vec<Converted>>();
+    if (self.ahead.length > 0) {
+        const thread = self.ahead[0]; self.ahead = [];
+        const got = self.joinAhead(thread);
+        // The batch's partial record starts the next one.
+        if (got.rest.length > 0) { self.pending = got.rest + self.pending; }
+        taken = got.pages;
+    }
+    // A header and a partial record of the reader stay on nextParts, and so does input that is all in `pending` (a batch
+    // nextParts joined and parsed in part).
+    if (
+        !self.ready()
+            || self.frames.length === 0
+            || self.reader.fmt.binary
+            || self.reader.skip
+            || self.reader.done
+            || self.reader.rest.length > 0
+    ) {
+        if (taken !== undefined) { return taken; }
+        return self.nextParts(convert);
+    }
+    // The batch ends at the last record end of its frames; the thread copies the frames before it to one buffer (joined): the
+    // copy on the server's thread was a quarter of it in a 10M-row ClickBench load. The frames after it stay for the next batch.
+    // It takes about COPY_BATCH bytes, or 7/8 of what the work credit could parse (copyCharge, its fields at the last batch's
+    // density): frames that came while the batch before was staged wait for the next batch. A batch of every buffered frame
+    // parsed a whole 79 MB \copy at once and passed a 384 MB server's limit (tests/db/scale). A batch past the credit is
+    // parsed in rounds, each of them cut, counted and copied again: two a batch of ClickBench's hits (105 fields in about 950
+    // bytes) were a fifth of its parse.
+    // The thread's copy of the batch (joined) is held besides the parse: at most COPY_BATCH bytes.
+    const limit = workRoom(self.reader, COPY_BATCH);
+    const most = batchBytes(self.reader, limit, self.density);
+    let k = 0; let held = 0;
+    while (k < self.frames.length - 1) {
+        held += self.spans[2 * k + 1] - self.spans[2 * k];
+        if (held >= most) { break; }
+        k += 1;
+    }
+    let cut = -1;
+    while (k >= 0) {
+        cut = lineEndIn(self.frames[k], self.spans[2 * k], self.spans[2 * k + 1]);
+        if (cut >= 0) { break; }
+        k -= 1;
+    }
+    if (cut < 0) { if (taken !== undefined) { return taken; } return self.nextParts(convert); }
+    const prefix = self.pending;
+    const frames = slice(self.frames, 0, k + 1);
+    let cutSpans = slice(self.spans, 0, 2 * k + 2);
+    const last = cutSpans[2 * k + 1];
+    cutSpans[2 * k + 1] = cut;
+    const spans = cutSpans;
+    let rest: Vec<bytes> = [];
+    let restSpans: Vec<i64> = [];
+    if (cut < last) { rest.push(self.frames[k]); restSpans.push(cut); restSpans.push(last); }
+    for (const j of range(k + 1, self.frames.length)) {
+        rest.push(self.frames[j]);
+        restSpans.push(self.spans[2 * j]);
+        restSpans.push(self.spans[2 * j + 1]);
+    }
+    self.pending = b"";
+    self.frames = rest;
+    self.spans = restSpans;
+    self.fill = 0;
+    for (const j of range(0, rest.length)) { self.fill += restSpans[2 * j + 1] - restSpans[2 * j]; }
+    // The thread takes the format without its writer, a Ref, which no thread may share (ParseFormat). A CSV batch cut at a
+    // line end inside quotes leaves its partial record (Ahead.rest). CSV stayed on nextParts: the server's thread waited for
+    // each batch's parse before it staged the one before.
+    const fmt = parseFormat(self.reader.fmt);
+    const kinds = self.reader.kinds;
+    self.ahead = [Task.thread((): Ahead => {
+        let reader = copyReader(fmt.format(), kinds);
+        reader.skip = false;
+        return parseAhead(reader, joinRanges(prefix, frames, spans), limit, false, convert);
+    })];
+    return taken;
+}
+/** CopyInput.nextPages of a server file (`file`): FILE_AHEAD ranges parse at once, each on a thread of its own that reads
+ * it (copyRange), and a call takes the oldest one's pages; none once the file is all taken. Read on the server's thread a
+ * batch at a time, the copies into fresh pages were 12.3 s of a 10M-row ClickBench load (39.6 s), while the parse waited. */
+function CopyInput.nextRanges(self: mut CopyInput, convert: Convert): Option<Vec<Converted>> throws DbError {
+    let file = self.file!;
+    // The ranges that parse at once share the work room; a range is 7/8 of what its share parses (as in nextPages).
+    const limit = workRoom(self.reader, 0) / FILE_AHEAD;
+    let most = batchBytes(self.reader, limit, self.density);
+    if (most < 1) { most = 1; }
+    const fmt = parseFormat(self.reader.fmt);
+    const kinds = self.reader.kinds; const directory = file.directory; const name = file.name; const size = file.size;
+    while (!self.reader.done && self.ahead.length < FILE_AHEAD && file.next < size) {
+        const lo = file.next;
+        const hi = lo + most < size ? lo + most : size;
+        const header = lo === 0 && self.reader.skip;
+        file.next = hi;
+        // The header is the first range's to drop.
+        self.reader.skip = false;
+        self.ahead.push(Task.thread((): Ahead => {
+            return copyRange(directory, name, size, lo, hi, fmt, kinds, header, limit, convert);
+        }));
+    }
+    self.file = file;
+    if (self.ahead.length === 0) { return undefined; }
+    const thread = self.ahead[0]; self.ahead = slice(self.ahead, 1, self.ahead.length);
+    const got = self.joinAhead(thread);
+    if (got.rest.length > 0) {
+        self.failed = true;
+        throw dbError(ErrorKind.query(QueryErrorKind.bad_copy()), "COPY file range ends inside a record");
+    }
+    // Past the end marker the file is all taken, and the ranges after it give nothing.
+    if (self.reader.done) {
+        for (const later of self.ahead) { try { later.join(); } catch {} }
+        self.ahead = [];
+        file.next = file.size; self.file = file;
+    }
+    return got.pages;
+}
+/** The pages of the records of server file NAME (SIZE bytes, in DIRECTORY) that start in [LO, HI), read and parsed on this
+ * thread (recordStart); HEADER: the range starts with the header line, which is skipped. */
+function copyRange(
+    directory: string,
+    name: string,
+    size: i64,
+    lo: i64,
+    hi: i64,
+    fmt: ParseFormat,
+    kinds: Vec<i64>,
+    header: bool,
+    limit: i64,
+    convert: Convert
+): Ahead {
+    let reader = copyReader(fmt.format(), kinds);
+    reader.skip = header;
+    let data = b""; let last = false;
+    try { const range = rangeBytes(directory, name, size, lo, hi); data = range.data; last = range.last; } catch (error) {
+        return {
+            pages: [],
+            done: false,
+            rest: b"",
+            error: `could not read file "${name}": ${error.message()}`,
+            density: 0
+        };
+    }
+    return parseAhead(reader, data, limit, last, convert);
+}
+/** The bytes of a file's records that start in a range (rangeBytes); `last`: they end the file. */
+type FileRange = {data: bytes; last: bool;};
+function rangeBytes(
+    directory: string, name: string, size: i64, lo: i64, hi: i64
+): FileRange throws IoError {
+    const dir = sys.directory(directory);
+    let opened: Option<Stream> = undefined;
+    try { opened = Option.some(dir.open(name, READ)); } finally { dir.dispose(); }
+    const file = opened!;
+    try {
+        return recordRange(file, size, lo, hi);
+    } finally {
+        file.dispose();
+    }
+}
+function recordRange(file: Stream, size: i64, lo: i64, hi: i64): FileRange throws IoError {
+    const start = recordStart(file, lo, size); const end = recordStart(file, hi, size);
+    if (end <= start) { return {data: b"", last: end === size}; }
+    return {data: file.readAt(start, end - start), last: end === size};
+}
+/** The bytes recordStart reads at a time to find a line end. */
+const RANGE_PROBE: i64 = 65536;
+/** The first record start of text-format FILE (SIZE bytes) at or after AT: 0, SIZE, or the byte after a line end that no
+ * odd run of backslashes escapes (as recordFields reads it, and lineEndIn). */
+function recordStart(file: Stream, at: i64, size: i64): i64 throws IoError {
+    if (at <= 0) { return 0; }
+    let from = at - 1;
+    while (from < size) {
+        const probe = file.readAt(from, RANGE_PROBE);
+        if (probe.length === 0) { return size; }
+        for (const i of range(0, probe.length)) {
+            if (probe[i] === 10u) {
+                const escaped = escapedEnd(file, probe, from, i);
+                if (!escaped) { return from + i + 1; }
+            }
+        }
+        from += probe.length;
+    }
+    return size;
+}
+/** Whether the line end at PROBE[I] (FROM + I of FILE) follows an odd run of backslashes, read back past PROBE's start. */
+function escapedEnd(file: Stream, probe: bytes, from: i64, i: i64): bool throws IoError {
+    let run: i64 = 0; let k = i - 1;
+    while (k >= 0 && probe[k] === 92u) { run += 1; k -= 1; }
+    let back = from;
+    while (k < 0 && back > 0) {
+        const step = back < 256 ? back : 256;
+        const before = file.readAt(back - step, step);
+        k = before.length - 1;
+        while (k >= 0 && before[k] === 92u) { run += 1; k -= 1; }
+        back -= step;
+    }
+    return run % 2 === 1;
+}
+/** The next batch of input parsed in parts, a part a core, each part's rows given to EACH on the core that parsed them
+ * (a load converts them there: CopyInput.next gathered every row's Values on one thread, which then shared and freed
+ * them); none at the end. The caller takes a batch per call, so a COPY loads its input owner once a batch, not once a row. */
+export function CopyInput.nextParts<F>(self: mut CopyInput, each: F): Option<Vec<ReturnType<F>>> throws DbError {
+    if (self.closed || !self.sealed && !self.streaming) {
+        throw dbError({ kind: "invalid" }, "COPY input must be sealed before execution");
+    }
+    if (self.failed) { throw dbError({ kind: "invalid" }, "COPY input failed; its owner must close it"); }
+    self.gather();
+    while (true) {
+        let context: ResourceContext = { kind: "scoped", scope: self.scope };
+        try { self.closePage(context); } catch (error) { self.failed = true; throw error; }
+        if (self.finished || self.reader.done) { return undefined; }
+        if (self.pending.length > 0) {
+            const data = self.pending;
+            self.pending = b"";
+            const parts = self.feedFitting<F>(data, self.fieldsOf(data), each);
+            // The partial record starts the next frames: put first by feedParts, it copied every batch on the input's thread.
+            if (self.streaming && !self.sealed && self.pending.length === 0 && self.reader.rest.length > 0) {
+                self.pending = self.reader.rest;
+                self.reader.rest = b"";
+                if (parts.length > 0) { return parts; }
+                return undefined;
+            }
+            if (parts.length > 0) { return parts; } continue;
+        }
+        // A streaming input before CopyDone has no more yet: its partial record waits in the reader for the next frames.
+        if (!self.sealed) { return undefined; }
+        let next: PageRange | undefined = undefined;
+        try { next = self.pages.nextContext(context, self.offset); } catch (error) {
+            self.failed = true; throw copyIo(error.code);
+        }
+        if (next === undefined) {
+            self.finished = true;
+            let parts: Vec<ReturnType<F>> = [];
+            try {
+                parts = self.feed<F>(
+                    b"", true, boundaries(self.reader.fmt, self.reader.rest, self.reader.rest.length) + 1, each
+                );
+            } catch (error) { self.failed = true; throw error; }
+            if (self.reader.rest.length > 0) {
+                self.failed = true;
+                throw
+                dbError({ kind: "query", cause: { kind: "bad_copy" } }, "COPY input ends inside a quoted record")
+                ;
+            }
+            if (parts.length > 0) { return parts; }
+            continue;
+        }
+        // Pages are gathered to a batch whose charge the work credit holds, parsed at once. CopyInput.feed charges each byte
+        // and field as its parse path holds them (parseCost): a fixed share of the credit (a 32nd) refused ClickBench's rows, 105 short
+        // fields in 780 bytes, under an 8 GiB cgroup. A page past the charge stays for the next batch, which reads it again.
+        const work = Memory.load(self.reader.work!);
+        // The last batch's partial record starts this one: put first by feedParts, it copied every batch (a fifth of a
+        // ClickBench load's one thread).
+        let data = self.reader.rest;
+        self.reader.rest = b"";
+        let taken = false;
+        let more: PageRange | undefined = next;
+        let fields = boundaries(self.reader.fmt, data, data.length) + 1;
+        while (more !== undefined) {
+            const range = more!;
+            try { self.page = self.pages.readContext(context, range); } catch (error) {
+                self.failed = true; throw copyIo(error.code);
+            }
+            const piece = self.page!.data;
+            const within = boundaries(self.reader.fmt, piece, piece.length);
+            const fits = data.length + piece.length <= COPY_BATCH
+                && copyCharge(self.reader, data.length + piece.length, fields + within, work.limit) >= 0;
+            if (fits || !taken) { self.offset = range.after(); data += piece; fields += within; taken = true; }
+            try { self.closePage(context); } catch (error) { self.failed = true; throw error; }
+            if (!fits) { break; }
+            try { more = self.pages.nextContext(context, self.offset); } catch (error) {
+                self.failed = true; throw copyIo(error.code);
+            }
+        }
+        const parts = self.feedFitting<F>(data, fields, each); if (parts.length > 0) { return parts; }
+    }
+}
+export function CopyInput.dispose(self: mut CopyInput): bool throws DbError {
+    if (self.closed) { throw dbError({ kind: "invalid" }, "COPY input is closed"); }
+    let context: ResourceContext = { kind: "scoped", scope: self.scope };
+    self.closePage(context);
+    if (!self.pages.closed) {
+        try { self.pages.closeContext(context); } catch (error) { throw copyIo(error.code); }
+    }
+    const work = Memory.load(self.reader.work!);
+    for (const thread of self.ahead) { try { thread.join(); } catch {} }
+    self.ahead = [];
+    self.buffer = b"";
+    self.carry = [];
+    self.frames = [];
+    self.spans = [];
+    self.fill = 0;
+    self.reader.rest = b"";
+    self.reader.kinds = [];
+    self.reader.nulls = b"";
+    try {
+        const ok = ({ kind: "scoped", scope: work.scope } satisfies ResourceContext).release(work.lease);
+        self.reader.work = undefined;
+        self.closed = true;
+        return ok;
+    } catch (error) {
+        throw copyIo(error.code);
+    }
+}
+
+/** Adds the whole records of `chunk` to `rows`; with `last`, a final record without a line end
+ * too. */
+export function CopyReader.feed(
+    self: mut CopyReader, chunk: bytes, rows: mut Vec<Vec<Value>>, last: bool
+): bool throws string {
+    const parts = self.feedParts(chunk, last, (part: CopyFields): Vec<Vec<Value>> => { return part.rowsOf(); });
+    for (const part of parts) { for (const row of part) { rows.push(row); } }
+    return true;
+}
+/** The whole records of `chunk` (with `last`, a final record without a line end too) in parts, each part's rows given to
+ * `each` on the core that parsed them; a part without rows gives nothing. */
+function CopyReader.feedParts<F>(
+    self: mut CopyReader, chunk: bytes, last: bool, each: F
+): Vec<ReturnType<F>> throws string {
+    let outs: Vec<ReturnType<F>> = [];
+    if (self.done) { return outs; }
+    let d = chunk;
+    if (self.rest.length > 0) { d = self.rest + chunk; self.rest = b""; }
+    if (self.fmt.binary) { return self.feedBinary<F>(d, each); }
+    // A large input is cut at record ends into a part per core, each parsed alone (PostgreSQL parses a COPY on one core).
+    // A header is read first, alone. CSV with quotes is cut where the quotes before a line end are even (quotedCuts), so
+    // its last part may end inside a record and leave it for the next input; with an escape of its own it is not cut.
+    const cores = Task.cores();
+    const quoted = self.fmt.csv && holdsByte(d, self.fmt.quote);
+    if (!self.skip && cores > 1 && d.length >= COPY_PARALLEL && (!quoted || self.fmt.escape === self.fmt.quote)) {
+        let end = d.length; let cuts: Vec<i64> = [0];
+        if (quoted) { cuts = quotedCuts(d, self.fmt.quote, cores); }
+        else {
+            if (!last) { end = lastRecordEnd(d, self.fmt.csv); }
+            for (const p of range(1, cores)) {
+                const at = recordEnd(d, end * p / cores, self.fmt.csv);
+                if (at > cuts[cuts.length - 1] && at < end) { cuts.push(at); }
+            }
+        }
+        if (end > 0) {
+            // A part's reader is built from the format alone: the work credit is a heap Ref of this thread (R014 on another).
+            cuts.push(end);
+            const parts = cuts.length - 1;
+            let plain = self.fmt;
+            plain.writer = undefined;
+            const fmt = plain;
+            const kinds = self.kinds;
+            const data = d;
+            const bounds = cuts;
+            const parsed = Task.parallel(parts, (p: i64): ParsedPart<ReturnType<F>> => {
+                let reader = copyReader(fmt, kinds); reader.skip = false;
+                let out = copyFieldsOf([]);
+                try {
+                    const fields = reader.feedFields(data.slice(bounds[p], bounds[p + 1]), last && p === parts - 1);
+                    out = fields;
+                } catch (message) {
+                    return { out: undefined, done: false, rest: b"", error: message };
+                }
+                let given: ReturnType<F> | undefined = undefined; if (!out.empty()) { given = each(out); }
+                return { out: given, done: reader.done, rest: reader.rest, error: "" };
+            });
+            for (const part of parsed) {
+                if (part.error !== "") { throw part.error; }
+                const value = part.out;
+                if (value !== undefined) { outs.push(value); }
+                if (part.done) { self.done = true; return outs; }
+                if (part.rest.length > 0) { self.rest = part.rest; }
+            }
+            if (end < d.length) { self.rest = self.rest + d.slice(end, d.length); }
+            return outs;
+        }
+    }
+    const fields = self.feedFields(d, last);
+    if (!fields.empty()) { outs.push(each(fields)); }
+    return outs;
+}
+/** How a field of binary COPY reads into a column (Conn.copyKinds with FORMAT binary): PostgreSQL's send format of the
+ * column's type. BINARY_NONE is a type this reader does not take. */
+const BINARY_NONE: i64 = -1;
+const BINARY_INT: i64 = 1;
+const BINARY_FLOAT: i64 = 2;
+const BINARY_TEXT: i64 = 3;
+const BINARY_BOOL: i64 = 4;
+const BINARY_NUMERIC: i64 = 5;
+const BINARY_DATE: i64 = 6;
+const BINARY_TIMESTAMP: i64 = 7;
+const BINARY_TIMESTAMPTZ: i64 = 8;
+const BINARY_TIME: i64 = 9;
+const BINARY_BYTEA: i64 = 10;
+const BINARY_VECTOR: i64 = 11;
+const BINARY_SPARSEVEC: i64 = 12;
+const BINARY_UUID: i64 = 13;
+const BINARY_JSONB: i64 = 14;
+/** The binary COPY code of a column of type TY declared DECLARED. */
+export function binaryKind(ty: Type, declared: string): i64 {
+    const d = declared.toUpperCase();
+    switch (ty.kind) {
+        case "int": { return BINARY_INT; }
+        case "float": { return BINARY_FLOAT; }
+        case "boolean": { return BINARY_BOOL; }
+        case "decimal": { return BINARY_NUMERIC; } case "blob": { return BINARY_BYTEA; }
+        case "vector": { if (d.startsWith("HALFVEC")) { return BINARY_NONE; } return BINARY_VECTOR; }
+        case "temporal": {
+            const u = ty.unit;
+            if (u === DATE) { return BINARY_DATE; }
+            if (u === TIME) { return BINARY_TIME; }
+            if (isTz(u)) { return BINARY_TIMESTAMPTZ; }
+            return BINARY_TIMESTAMP;
+        }
+        case "text": {
+            if (d === "UUID") { return BINARY_UUID; }
+            if (d === "JSONB") { return BINARY_JSONB; }
+            if (d.startsWith("SPARSEVEC")) { return BINARY_SPARSEVEC; }
+            // These types keep their text here, but PostgreSQL sends them in another form.
+            const word = d.split("(")[0].trim();
+            if (
+                d.endsWith("]")
+                    || word.endsWith("RANGE")
+                    || word === "INTERVAL"
+                    || word === "INET"
+                    || word === "CIDR"
+                    || word.startsWith("MACADDR")
+                    || word === "MONEY"
+                    || word === "TIMETZ"
+                    || word.startsWith("BIT")
+                    || word === "VARBIT"
+                    || word === "POINT"
+                    || word === "LINE"
+                    || word === "LSEG"
+                    || word === "BOX"
+                    || word === "PATH"
+                    || word === "POLYGON"
+                    || word === "CIRCLE"
+                    || word === "TSVECTOR"
+                    || word === "TSQUERY"
+            ) {
+                return BINARY_NONE;
+            }
+            return BINARY_TEXT;
+        }
+    }
+}
+/** The signature that starts binary COPY data. */
+const BINARY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00";
+/** The whole tuples of binary COPY data D as one part of rows, read by the column codes (binaryKind); a tuple D ends
+ * inside stays in `rest`. The header comes first (`skip`), and a field count of -1 ends the data. */
+function CopyReader.feedBinary<F>(self: mut CopyReader, d: bytes, each: F): Vec<ReturnType<F>> throws string {
+    let outs: Vec<ReturnType<F>> = []; let at: i64 = 0;
+    for (const k of self.kinds) {
+        if (k === BINARY_NONE) {
+            throw "COPY FORMAT binary does not read a column of this type; use FORMAT text";
+        }
+    }
+    if (self.skip) {
+        if (d.length < 19) { self.rest = d; return outs; }
+        if (d.slice(0, 11) !== BINARY_SIGNATURE) { throw "COPY file signature not recognized"; }
+        const ext = i64(d.readU32BE(15)); if (d.length < 19 + ext) { self.rest = d; return outs; }
+        at = 19 + ext; self.skip = false;
+    }
+    const width = self.kinds.length; let rows: Vec<Vec<Value>> = [];
+    while (at + 2 <= d.length) {
+        const count = signed(u64(d.readU16BE(at)), 16);
+        if (count === -1) { self.done = true; break; }
+        if (count !== width) { throw `row field count is ${count}, expected ${width}`; }
+        let p = at + 2; let row: Vec<Value> = []; let whole = true;
+        for (const j of range(0, width)) {
+            if (p + 4 > d.length) { whole = false; break; }
+            const n = signed(u64(d.readU32BE(p)), 32); p += 4;
+            if (n < 0) { row.push({ kind: "null" }); continue; }
+            if (p + n > d.length) { whole = false; break; }
+            row.push(binaryField(self.kinds[j], d, p, n)); p += n;
+        }
+        if (!whole) { break; }
+        rows.push(row); at = p;
+    }
+    if (!self.done && at < d.length) { self.rest = d.slice(at, d.length); }
+    if (rows.length > 0) { outs.push(each(copyFieldsOf(rows))); }
+    return outs;
+}
+/** Microseconds from 1970 to 2000, the epoch of PostgreSQL's binary dates and times (10,957 days). */
+const EPOCH_2000_MICROS: i64 = 946684800000000;
+/** The field of N bytes at D[AT] in the binary send format of column code KIND, as the value the row path assigns. */
+export function binaryField(kind: i64, d: bytes, at: i64, n: i64): Value throws string {
+    if (kind === BINARY_INT) {
+        if (n === 8) { return { kind: "int", v: signed(d.readU64BE(at), 64) }; }
+        if (n === 4) { return { kind: "int", v: signed(u64(d.readU32BE(at)), 32) }; }
+        if (n === 2) { return { kind: "int", v: signed(u64(d.readU16BE(at)), 16) }; }
+    } else if (kind === BINARY_FLOAT) {
+        if (n === 8) { return { kind: "float", v: d.readF64BE(at) }; }
+        if (n === 4) { return { kind: "float", v: d.readF32BE(at) }; }
+    } else if (kind === BINARY_BOOL) {
+        if (n === 1) { return { kind: "boolean", v: d[at] !== 0u }; }
+    } else if (kind === BINARY_TEXT) {
+        return { kind: "text", v: string(d.slice(at, at + n)) };
+    } else if (kind === BINARY_JSONB) {
+        if (n >= 1 && d[at] === 1u) { return { kind: "text", v: string(d.slice(at + 1, at + n)) }; }
+    } else if (kind === BINARY_BYTEA) {
+        return { kind: "blob", v: d.slice(at, at + n) };
+    } else if (kind === BINARY_DATE) {
+        if (n === 4) {
+            const days = signed(u64(d.readU32BE(at)), 32);
+            if (days === 2147483647) { return { kind: "temporal", v: DATE_INFINITY, unit: DATE }; }
+            if (days === -2147483648) { return { kind: "temporal", v: 0 - DATE_INFINITY, unit: DATE }; }
+            return { kind: "temporal", v: days + 10957, unit: DATE };
+        }
+    } else if (kind === BINARY_TIMESTAMP || kind === BINARY_TIMESTAMPTZ) {
+        if (n === 8) {
+            let unit = TIMESTAMP;
+            if (kind === BINARY_TIMESTAMPTZ) { unit = TIMESTAMPTZ; }
+            const us = signed(d.readU64BE(at), 64);
+            if (us === TS_INFINITY) { return { kind: "temporal", v: TS_INFINITY, unit }; }
+            if (us === -9223372036854775808) { return { kind: "temporal", v: 0 - TS_INFINITY, unit }; }
+            if (us >= TS_INFINITY - EPOCH_2000_MICROS) { throw "timestamp out of range"; }
+            return { kind: "temporal", v: us + EPOCH_2000_MICROS, unit };
+        }
+    } else if (kind === BINARY_TIME) {
+        if (n === 8) { return { kind: "temporal", v: signed(d.readU64BE(at), 64), unit: TIME }; }
+    } else if (kind === BINARY_UUID) {
+        if (n === 16) {
+            const hex = hexEncode(d.slice(at, at + 16));
+            return
+            {
+                kind: "text",
+                v: `${hex.byteSlice(0, 8)}-${hex.byteSlice(8, 12)}-${hex.byteSlice(12, 16)}-${hex.byteSlice(16, 20)}-${hex.byteSlice(20, 32)}`
+            }
+            ;
+        }
+    } else if (kind === BINARY_NUMERIC) {
+        const text = numericText(d, at, n);
+        if (text !== undefined) { return { kind: "text", v: text }; }
+    } else if (kind === BINARY_VECTOR) {
+        // pgvector's vector_send: the dimensions (u16), an unused u16, then each element as a float4.
+        if (n >= 4) {
+            const dim = i64(d.readU16BE(at));
+            if (n === 4 + 4 * dim) {
+                let v: Vec<f32> = [];
+                for (const k of range(0, dim)) { v.push(d.readF32BE(at + 4 + 4 * k)); }
+                return { kind: "vector", v };
+            }
+        }
+    } else if (kind === BINARY_SPARSEVEC) {
+        // sparsevec_send: the dimensions, the nonzero count and an unused int4, then the 0-based indices and the elements.
+        if (n >= 12) {
+            const dim = signed(u64(d.readU32BE(at)), 32); const nnz = signed(u64(d.readU32BE(at + 4)), 32);
+            if (dim >= 0 && nnz >= 0 && n === 12 + 8 * nnz) {
+                let v: Vec<f32> = []; for (const k of range(0, dim)) { v.push(0.0); }
+                for (const k of range(0, nnz)) {
+                    const i = signed(u64(d.readU32BE(at + 12 + 4 * k)), 32);
+                    if (i < 0 || i >= dim) { throw `invalid binary sparsevec index ${i}`; }
+                    v[i] = d.readF32BE(at + 12 + 4 * nnz + 4 * k);
+                }
+                // A sparsevec column keeps pgvector's text, {index:value}/dimensions (types.vok).
+                return { kind: "text", v: sparseText(v) };
+            }
+        }
+    }
+    throw `invalid binary field of ${n} bytes for its column`;
+}
+/** The text of a numeric in its binary send format at D[AT, AT+N): digit count, weight, sign and display scale (u16
+ * each), then base-10000 digits; none when it is malformed. */
+function numericText(d: bytes, at: i64, n: i64): Option<string> {
+    if (n < 8) { return undefined; }
+    const count = i64(d.readU16BE(at));
+    const weight = signed(u64(d.readU16BE(at + 2)), 16);
+    const sign = d.readU16BE(at + 4);
+    const scale = i64(d.readU16BE(at + 6));
+    if (n !== 8 + 2 * count) { return undefined; }
+    if (sign === 0xC000u) { return "NaN"; }
+    if (sign === 0xD000u) { return "Infinity"; }
+    if (sign === 0xF000u) { return "-Infinity"; }
+    let s = ""; if (sign === 0x4000u) { s = "-"; }
+    if (weight < 0) { s += "0"; }
+    for (const k of range(0, weight + 1)) {
+        let g: i64 = 0;
+        if (k < count) { g = i64(d.readU16BE(at + 8 + 2 * k)); }
+        if (k === 0) { s += `${g}`; } else { s += `${10000 + g}`.byteSlice(1, 5); }
+    }
+    if (scale > 0) {
+        let fraction = ""; let k = weight + 1;
+        while (fraction.byteLength < scale) {
+            let g: i64 = 0;
+            if (k >= 0 && k < count) { g = i64(d.readU16BE(at + 8 + 2 * k)); }
+            fraction += `${10000 + g}`.byteSlice(1, 5);
+            k += 1;
+        }
+        s += `.${fraction.byteSlice(0, scale)}`;
+    }
+    return s;
+}
+/** What `each` gave for one part's rows (CopyReader.feedParts; none without rows), whether the part held the end marker,
+ * what it left unread and its error ("" none). */
+type ParsedPart<T> = { out: Option<T>; done: bool; rest: bytes; error: string; };
+/** Whether D holds byte B. */
+function holdsByte(d: bytes, b: u64): bool { let set = b""; set.push(b); return d.indexOfAny(set, 0) >= 0; }
+/** The position after the first record end at or after AT in D: a line end, in text format one no backslash escapes;
+ * D's length when there is none. */
+function recordEnd(d: bytes, at: i64, csv: bool): i64 {
+    let i = at;
+    while (i < d.length) {
+        if (d[i] === 10u) {
+            let k = i - 1;
+            let slashes: i64 = 0;
+            if (!csv) { while (k >= 0 && d[k] === 92u) { slashes += 1; k -= 1; } }
+            if (slashes % 2 === 0) { return i + 1; }
+        }
+        i += 1;
+    }
+    return d.length;
+}
+/** The position after the last record end in D (recordEnd), 0 when there is none. */
+function lastRecordEnd(d: bytes, csv: bool): i64 {
+    let i = d.length - 1;
+    while (i >= 0) {
+        if (d[i] === 10u) {
+            let k = i - 1;
+            let slashes: i64 = 0;
+            if (!csv) { while (k >= 0 && d[k] === 92u) { slashes += 1; k -= 1; } }
+            if (slashes % 2 === 0) { return i + 1; }
+        }
+        i -= 1;
+    }
+    return 0;
+}
+/** CopyReader.feed of D on this thread. */
+function CopyReader.feedSerial(
+    self: mut CopyReader, d: bytes, rows: mut Vec<Vec<Value>>, last: bool
+): bool throws string {
+    const n = d.length;
+    // Text records walk the chunk's structural index (bytes.positions): its delimiters, line ends and
+    // backslashes, 64 bytes a step (CopyReader.indexedRecord).
+    let hits: Vec<i64> = []; let h: i64 = 0;
+    if (!self.fmt.csv) {
+        let set = b"";
+        set.push(self.fmt.delimiter);
+        set.push(10u);
+        set.push(92u);
+        d.positions(0, n, set, hits);
+    }
+    let start: i64 = 0;
+    while (start < n) {
+        let row: Vec<Value> = [];
+        let end: i64 = -1;
+        if (self.fmt.csv) { end = csvRecord(d, start, self, row, last); }
+        else {
+            while (h < hits.length && hits[h] < start) { h += 1; }
+            end = self.indexedRecord(d, start, hits, h, row, last);
+        }
+        if (end < 0) { break; }
+        const at = start;
+        start = end;
+        if (
+            end - at >= 2
+                && d[at] === 92u
+                && d[at + 1] === 46u
+                && (end - at === 2 || d[at + 2] === 10u || d[at + 2] === 13u)
+        ) {
+            self.done = true;
+            return true;
+        }
+        if (self.skip) {
+            self.skip = false;
+            if (self.fmt.match) { headerMatches(row, self.fmt.names, self.fmt.nullText); }
+            continue;
+        }
+        // An empty line at the very end is the data's last line end, not a row.
+        if (row.length === 0) { continue; }
+        rows.push(row);
+    }
+    if (start < n) { self.rest = d.slice(start, n); }
+    return true;
+}
+/** Ok when the header line `row` names `names` in order (HEADER MATCH). */
+function headerMatches(row: Vec<Value>, names: Vec<string>, nullText: string): bool throws string {
+    if (row.length !== names.length) {
+        throw `wrong number of fields in header line: got ${row.length}, expected ${names.length}`;
+    }
+    for (const i of range(0, names.length)) {
+        if (row[i].isNull()) {
+            throw `column name mismatch in header line field ${i + 1}: got null value ("${nullText}"), expected "${names[i]}"`;
+        }
+        const got = row[i].show();
+        if (got !== names[i]) {
+            throw `column name mismatch in header line field ${i + 1}: got "${got}", expected "${names[i]}"`;
+        }
+    }
+    return true;
+}
+/** A part of a COPY's records as a parse thread read them. A text part whose records all have `width` fields keeps
+ * their bounds (CopyReader.recordFields) over `data`: field j of record i is at spans[2 (i width + j)], and a load
+ * converts each column from them (Conn.bulkChunks), with no Vec<Value> per row; a row's Values were made, gathered and
+ * freed for each row, most of a ClickBench parse. A CSV part takes spans too (CopyReader.csvRecordFields). Any other
+ * part (binary, a header, a DEFAULT marker, FORCE_NULL or FORCE_NOT_NULL, an escape of its own, a quote inside an unquoted
+ * field, a record of another width) gives its rows in `values`, `rows` 0. */
+export type CopyFields = {
+    data: bytes;
+    spans: Vec<i64>;
+    rows: i64;
+    width: i64;
+    reader: CopyReader;
+    values: Vec<Vec<Value>>
+};
+/** Whether the part gives nothing. */
+export function CopyFields.empty(self: CopyFields): bool { return self.rows === 0 && self.values.length === 0; }
+/** The value of field j of record i of a part with spans. */
+export function CopyFields.value(self: CopyFields, i: i64, j: i64): Value {
+    const s = 2 * (i * self.width + j);
+    return spanValue(self.reader, self.data, self.spans[s], self.spans[s + 1], j);
+}
+/** Field j of every record as an integer of at most WIDTH bytes (8, 4 or 2), a column at once into OUT, and in MISSES the
+ * records whose field is none (NULL, an escape, another spelling, too wide): Conn.bulkChunks reads those by value. Per
+ * field, the Option, the Value and the checks of a call were most of an integer column's conversion. */
+export function CopyFields.ints(self: CopyFields, j: i64, width: i64, out: mut Vec<i64>, misses: mut Vec<i64>): void {
+    const d = self.data; const spans = self.spans; const step = 2 * self.width;
+    const csv = self.reader.fmt.csv; const quote = self.reader.fmt.quote; const nulls = self.reader.nulls;
+    let high: i64 = 9223372036854775807;
+    if (width === 4) { high = 2147483647; } else if (width === 2) { high = 32767; }
+    // The reader's fields are read once, and a minus and 1 to 18 digits parse here, 8 at once (eightDigits): through
+    // quotedAt, isNull and plainInt for each field, a ClickBench load spent 31 ns an integer (13% of its CPU).
+    let s = 2 * j;
+    for (const i of range(0, self.rows)) {
+        let from = spans[s]; let to = spans[s + 1]; s += step;
+        if (csv && from >= 0 && from < d.length && d[from] === quote) { from += 1; to -= 1; }
+        else if (from < 0 || spells(nulls, d, from, to)) { out.push(0); misses.push(i); continue; }
+        let a = from; let negative = false;
+        if (a < to && d[a] === 45u) { negative = true; a += 1; }
+        const n = to - a; let v: i64 = -1;
+        if (n >= 1 && n <= 8 && a + 8 <= d.length) {
+            const shift = u64(8 * (8 - n));
+            const x = d.readU64LE(a) << shift; const zeros = ZEROS << shift; const nibbles = NIBBLES << shift;
+            if ((x & nibbles) === zeros && (x.wrappingAdd(SIXES << shift) & nibbles) === zeros) {
+                v = eightDigits(x - zeros);
+            }
+        } else if (n >= 1 && n <= 18) {
+            let k = a; let w: i64 = 0;
+            while (k < to) { const c = d[k]; if (c < 48u || c > 57u) { break; } w = w * 10 + i64(c - 48u); k += 1; }
+            if (k === to) { v = w; }
+        }
+        if (v >= 0) {
+            if (v <= high || negative && v - 1 === high) { out.push(negative ? 0 - v : v); }
+            else { out.push(0); misses.push(i); }
+            continue;
+        }
+        const x = plainInt(d, from, to);
+        if (x !== undefined && x <= high && x >= -1 - high) { out.push(x); } else { out.push(0); misses.push(i); }
+    }
+}
+/** ASCII "0" in each byte of a word, the high nibble of each byte, and 6 in each byte (CopyFields.ints). */
+const ZEROS = 0x3030303030303030u;
+const NIBBLES = 0xF0F0F0F0F0F0F0F0u;
+const SIXES = 0x0606060606060606u;
+/** The number of the 8 digits X holds, one a byte from its lowest, as values 0 to 9: two digits, then four, then eight at
+ * once (D. Lemire, "Fast numerical parsing", simdjson's parse_eight_digits_unrolled). */
+function eightDigits(x: u64): i64 {
+    const pairs = x.wrappingMul(10u).wrappingAdd(x >> 8u);
+    const mask = 0x000000FF000000FFu;
+    const out = (pairs & mask).wrappingMul(0x000F424000000064u).wrappingAdd(
+        ((pairs >> 16u) & mask).wrappingMul(0x0000271000000001u)
+    ) >> 32u;
+    return i64(out);
+}
+/** Field j of record i as the double it spells by plainDouble, when it is not NULL. */
+export function CopyFields.float(self: CopyFields, i: i64, j: i64): Option<f64> {
+    const s = 2 * (i * self.width + j); const from = self.spans[s]; const to = self.spans[s + 1];
+    if (quotedAt(self.reader, self.data, from)) { return plainDouble(self.data, from + 1, to - 1); }
+    if (from < 0 || isNull(self.reader, self.data, from, to)) { return undefined; }
+    return plainDouble(self.data, from, to);
+}
+/** Into OUT, the dictionary code in B (Builder.textCodeAt) of field J of each record, or -1 for one that is NULL or has an
+ * escape, which the caller reads by value. */
+export function CopyFields.textCodes(self: CopyFields, j: i64, b: mut Builder, out: mut Vec<i64>): void {
+    const d = self.data; const spans = self.spans; const step = 2 * self.width;
+    const csv = self.reader.fmt.csv; const quote = self.reader.fmt.quote; const nulls = self.reader.nulls;
+    let s = 2 * j;
+    for (const i of range(0, self.rows)) {
+        let from = spans[s]; let to = spans[s + 1]; s += step;
+        if (csv && from >= 0 && from < d.length && d[from] === quote) { from += 1; to -= 1; }
+        else if (from < 0 || spells(nulls, d, from, to)) { out.push(-1); continue; }
+        out.push(b.textCodeAt(d, from, to));
+    }
+}
+/** The part's rows. */
+export function CopyFields.rowsOf(self: CopyFields): Vec<Vec<Value>> {
+    if (self.rows === 0) { return self.values; }
+    let rows: Vec<Vec<Value>> = [];
+    for (const i of range(0, self.rows)) {
+        let row: Vec<Value> = [];
+        for (const j of range(0, self.width)) { row.push(self.value(i, j)); }
+        rows.push(row);
+    }
+    return rows;
+}
+/** A part of the given rows. */
+export function copyFieldsOf(rows: Vec<Vec<Value>>): CopyFields {
+    return { data: b"", spans: [], rows: 0, width: 0, reader: copyReader(textCopy(), []), values: rows };
+}
+/** Whether the reader parses text as spans (feedFields), not as rows of Values: FORCE_NULL and FORCE_NOT_NULL, a CSV
+ * escape of its own, a header still to drop and DEFAULT are the row path's. */
+function CopyReader.spans(self: CopyReader): bool {
+    const rowPath = self.fmt.csv && (self.fmt.forced !== "" || self.fmt.escape !== self.fmt.quote);
+    return !self.fmt.binary && !rowPath && !self.skip && self.kinds.length > 0 && self.marker.length === 0;
+}
+/** CopyReader.feedSerial of D as fields. */
+function CopyReader.feedFields(self: mut CopyReader, d: bytes, last: bool): CopyFields throws string {
+    let plain = self.fmt; plain.writer = undefined;
+    let out: CopyFields = {
+        data: d, spans: [], rows: 0, width: self.kinds.length, reader: copyReader(plain, self.kinds), values: []
+    };
+    // A CSV part takes spans as text does (csvRecordFields), its quoted fields too: a part with a quote went the row path, a
+    // Value a field and its conversion after, most of a COPY's time (ClickBench hits, a 2M-row file at 99 MB/s on 12 cores).
+    // FORCE_NULL and FORCE_NOT_NULL, and an escape of its own, are the row path's.
+    const csv = self.fmt.csv;
+    if (!self.spans()) { return self.feedRows(out, d, last); }
+    const n = d.length;
+    let set = b"";
+    set.push(self.fmt.delimiter);
+    set.push(10u);
+    if (csv) { set.push(13u); set.push(self.fmt.quote); } else { set.push(92u); }
+    // Both are sized once, a field ending at a hit or at the end: grown by pushes, their copies were 5% of a COPY.
+    let hits: Vec<i64> = Vec.withCapacity<i64>(d.countAny(0, n, set));
+    d.positions(0, n, set, hits);
+    let spans: Vec<i64> = Vec.withCapacity<i64>(2 * (hits.length + 1)); let start: i64 = 0; let h: i64 = 0;
+    while (start < n) {
+        while (h < hits.length && hits[h] < start) { h += 1; }
+        const before = spans.length;
+        let end: i64 = 0;
+        if (csv) { end = self.csvRecordFields(d, start, hits, h, last, spans); }
+        else { end = self.recordFields(d, start, hits, h, last, spans); }
+        // A quote where a field neither starts nor ends is the row path's to read (csvRecord).
+        if (end === -2) { return self.feedRows(out, d, last); }
+        if (end < 0) { break; }
+        const at = start; start = end;
+        if (
+            end - at >= 2
+                && d[at] === 92u
+                && d[at + 1] === 46u
+                && (end - at === 2 || d[at + 2] === 10u || d[at + 2] === 13u)
+        ) {
+            spans = spans.slice(0, before);
+            self.done = true;
+            break;
+        }
+        const count = (spans.length - before) / 2;
+        if (count === 0) { continue; }
+        // A record of another width is the row path's to report (Conn.bulkChunks).
+        if (count !== out.width) { return self.feedRows(out, d, last); }
+        out.rows += 1;
+    }
+    if (!self.done && start < n) { self.rest = d.slice(start, n); }
+    out.spans = spans; return out;
+}
+/** OUT holding all of D read the row path's way (feedSerial), a row of Values a record, and none of its spans. */
+function CopyReader.feedRows(self: mut CopyReader, out: CopyFields, d: bytes, last: bool): CopyFields throws string {
+    let rows: Vec<Vec<Value>> = [];
+    self.feedSerial(d, rows, last);
+    let whole = out; whole.values = rows; whole.rows = 0; whole.spans = [];
+    return whole;
+}
+/** The microseconds since 1970 of YYYY-MM-DD HH:MM:SS (or T between them) at d[from, from+19), a valid date and a time
+ * before 24:00:00; none for any other spelling, which then reads as text for assign to parse. */
+function isoTimestamp(d: bytes, from: i64): Option<i64> {
+    if (d[from + 10] !== 32u && d[from + 10] !== 84u || d[from + 13] !== 58u || d[from + 16] !== 58u) {
+        return undefined;
+    }
+    let parts: Vec<i64> = [0, 0, 0]; const spans = [[11, 13], [14, 16], [17, 19]];
+    for (const p of range(0, 3)) {
+        for (const i of range(spans[p][0], spans[p][1])) {
+            const c = d[from + i];
+            if (c < 48u || c > 57u) { return undefined; }
+            parts[p] = parts[p] * 10 + i64(c - 48u);
+        }
+    }
+    if (parts[0] > 23 || parts[1] > 59 || parts[2] > 59) { return undefined; }
+    const days = isoDate(d, from);
+    if (days !== undefined) {
+        return ((days * 24 + parts[0]) * 60 + parts[1]) * 60000000 + parts[2] * 1000000;
+    } else {
+        return undefined;
+    }
+}
+/** The end of the text-format record at `start` (after its line end), read over the hits from `h` (its delimiters,
+ * line ends and backslashes), with each field's bounds pushed to `spans`: its start, -1 - its start when it has an
+ * escape, then its end. -1 when `d` ends first and more may come. A backslash escapes the byte after it, a delimiter,
+ * line end or backslash too, whose hit is then skipped. Only a field with an escape is unescaped (spanValue): a record
+ * with one went byte by byte, and most ClickBench records have one (a fifth of a load's parse). */
+function CopyReader.recordFields(
+    self: CopyReader, d: bytes, start: i64, hits: Vec<i64>, h: i64, last: bool, spans: mut Vec<i64>
+): i64 {
+    const n = d.length; let e = h; let lineEnd = n;
+    while (e < hits.length) {
+        const p = hits[e];
+        const c = d[p];
+        if (c === 10u) { lineEnd = p; break; }
+        if (c === 92u && e + 1 < hits.length && hits[e + 1] === p + 1) { e += 1; }
+        e += 1;
+    }
+    if (e >= hits.length && !last) { return -1; }
+    let stop = lineEnd; if (stop > start && d[stop - 1] === 13u) { stop -= 1; }
+    if (stop === start) { return lineEnd + 1; }
+    let fieldStart = start; let escaped = false; let k = h;
+    while (k < e) {
+        const p = hits[k]; if (p >= stop) { break; }
+        if (d[p] === 92u) {
+            if (p + 1 < stop) { escaped = true; if (k + 1 < e && hits[k + 1] === p + 1) { k += 1; } }
+            k += 1;
+            continue;
+        }
+        if (escaped) { spans.push(-1 - fieldStart); } else { spans.push(fieldStart); } spans.push(p);
+        fieldStart = p + 1; escaped = false; k += 1;
+    }
+    if (escaped) { spans.push(-1 - fieldStart); } else { spans.push(fieldStart); } spans.push(stop);
+    return lineEnd + 1;
+}
+/** The end of the CSV record at `start` (after its line end), read over the hits from `h` (its delimiters, line ends,
+ * carriage returns and quotes), with each field's bounds pushed to `spans` as recordFields pushes them: a quoted field from
+ * its opening quote to after its closing one, -1 - its start when a doubled quote is in it (spanValue). -1 when `d` ends
+ * first and more may come; -2 when a quote stands inside an unquoted field or text follows a closing quote, which csvRecord
+ * reads. A line end or carriage return ends a record outside quotes, as csvRecord ends it. */
+function CopyReader.csvRecordFields(
+    self: CopyReader, d: bytes, start: i64, hits: Vec<i64>, h: i64, last: bool, spans: mut Vec<i64>
+): i64 {
+    const n = d.length; const q = self.fmt.quote; const delimiter = self.fmt.delimiter;
+    let k = h; let at = start;
+    while (true) {
+        while (k < hits.length && hits[k] < at) { k += 1; }
+        let end = n; let escaped = false;
+        if (at < n && d[at] === q) {
+            k += 1; let closed = false;
+            while (k < hits.length) {
+                const p = hits[k];
+                if (d[p] !== q) { k += 1; continue; }
+                if (p + 1 < n && d[p + 1] === q) { escaped = true; k += 2; continue; }
+                // A doubled quote at the input's end decides only once the next byte is here.
+                if (p + 1 >= n && !last) { return -1; }
+                end = p + 1; k += 1; closed = true; break;
+            }
+            if (!closed) { return last ? -2 : -1; }
+            if (end < n && d[end] !== delimiter && d[end] !== 10u && d[end] !== 13u) { return -2; }
+        } else if (k < hits.length) {
+            end = hits[k];
+            if (d[end] === q) { return -2; }
+        } else if (!last) {
+            return -1;
+        }
+        if (escaped) { spans.push(-1 - at); } else { spans.push(at); } spans.push(end);
+        if (end >= n) { return n; }
+        const c = d[end];
+        if (c === delimiter) { at = end + 1; continue; }
+        if (c === 13u) {
+            if (end + 1 >= n) { return last ? n : -1; }
+            if (d[end + 1] === 10u) { return end + 2; }
+        }
+        return end + 1;
+    }
+}
+/** CopyReader.recordFields with the record's values added to `row`. */
+function CopyReader.indexedRecord(
+    self: CopyReader, d: bytes, start: i64, hits: Vec<i64>, h: i64, row: mut Vec<Value>, last: bool
+): i64 {
+    let spans: Vec<i64> = []; const end = self.recordFields(d, start, hits, h, last, spans);
+    for (const k of range(0, spans.length / 2)) { row.push(spanValue(self, d, spans[2 * k], spans[2 * k + 1], k)); }
+    return end;
+}
+/** The value of the field of column `col` that recordFields bounds by FROM and TO. The null text is compared before
+ * unescaping: \N is NULL, \\N the text \N. A quoted CSV field (csvRecordFields) is text, never NULL, as csvField reads it. */
+function spanValue(r: CopyReader, d: bytes, from: i64, to: i64, col: i64): Value {
+    if (r.fmt.csv && from < 0) { return { kind: "text", v: csvUnquoted(d, -1 - from, to, r.fmt.quote) }; }
+    // A quoted field is never NULL, but it spells its column's type as a plain one does: as text, each TIMESTAMP of a
+    // quoted ClickBench file went through temporalInput (a tenth of the COPY).
+    if (quotedAt(r, d, from)) { return typedField(r, d, from + 1, to - 1, col); }
+    if (from < 0) {
+        const start = -1 - from;
+        if (isNull(r, d, start, to)) { return { kind: "null" }; }
+        if (r.marker.length > 0 && spells(r.marker, d, start, to)) { return { kind: "text", v: COPY_DEFAULT }; }
+        return { kind: "text", v: unescaped(d, start, to) };
+    }
+    return rawField(r, d, from, to, col);
+}
+
+/** Whether the field at FROM is a quoted CSV field with no doubled quote (csvRecordFields): its text is between its quotes. */
+function quotedAt(r: CopyReader, d: bytes, from: i64): bool {
+    return r.fmt.csv && from >= 0 && from < d.length && d[from] === r.fmt.quote;
+}
+/** The text of the quoted CSV field d[from, to), its doubled quotes Q made one. */
+function csvUnquoted(d: bytes, from: i64, to: i64, q: u64): string {
+    let out = b""; let i = from + 1;
+    while (i < to - 1) { const c = d[i]; out.push(c); i += c === q ? 2 : 1; }
+    return string(out);
+}
+/** The field d[from, to) with nothing to unescape: NULL when it is the null text, an integer
+ * for an integer column when it spells one, else text. */
+function isNull(r: CopyReader, d: bytes, from: i64, to: i64): bool { return spells(r.nulls, d, from, to); }
+/** Whether d[from, to) is the bytes `want`. */
+function spells(want: bytes, d: bytes, from: i64, to: i64): bool {
+    const nn = want.length;
+    if (to - from !== nn) { return false; }
+    for (const k of range(0, nn)) { if (d[from + k] !== want[k]) { return false; } }
+    return true;
+}
+/** The integer d[from, to) spells: an optional sign and at most 19 digits, short of overflow (ClickBench's 64-bit ids went
+ * through assign as text, a sixth of a parse); none for any other spelling. */
+function plainInt(d: bytes, from: i64, to: i64): Option<i64> {
+    if (to <= from || to - from > 20) { return undefined; }
+    let i = from; let negative = false;
+    if (d[i] === 45u) { negative = true; i += 1; } else if (d[i] === 43u) { i += 1; }
+    if (i >= to || to - i > 19) { return undefined; }
+    let v: i64 = 0;
+    // 18 digits or fewer cannot overflow.
+    if (to - i <= 18) {
+        while (i < to) {
+            const c = d[i];
+            if (c < 48u || c > 57u) { return undefined; }
+            v = v * 10 + i64(c - 48u);
+            i += 1;
+        }
+        if (negative) { v = 0 - v; }
+        return v;
+    }
+    while (i < to && asciiDigit(d[i])) {
+        const digit = i64(d[i] - 48u);
+        if (v > 922337203685477580 || v === 922337203685477580 && digit > 7) { return undefined; }
+        v = v * 10 + digit;
+        i += 1;
+    }
+    if (i < to) { return undefined; }
+    if (negative) { v = 0 - v; } return v;
+}
+function rawField(r: CopyReader, d: bytes, from: i64, to: i64, col: i64): Value {
+    if (isNull(r, d, from, to)) { return { kind: "null" }; }
+    if (r.marker.length > 0 && spells(r.marker, d, from, to)) { return { kind: "text", v: COPY_DEFAULT }; }
+    return typedField(r, d, from, to, col);
+}
+/** The field d[from, to), not NULL: the integer, decimal, double, date or timestamp it spells for its column, else text. */
+function typedField(r: CopyReader, d: bytes, from: i64, to: i64, col: i64): Value {
+    if (col < r.kinds.length && keepsInt(r.kinds[col])) {
+        const v = plainInt(d, from, to);
+        if (v !== undefined) { return { kind: "int", v }; }
+    }
+    if (col < r.kinds.length && r.kinds[col] >= KEEP_DECIMAL) {
+        const units = plainDecimal(d, from, to, (r.kinds[col] - KEEP_DECIMAL) / 1000);
+        if (units !== undefined) { return { kind: "decimal", d: decOf(units, (r.kinds[col] - KEEP_DECIMAL) / 1000) }; }
+    }
+    if (col < r.kinds.length && r.kinds[col] === 2) {
+        const g = plainDouble(d, from, to); if (g !== undefined) { return { kind: "float", v: g }; }
+        const f = plainFloat(string(d.slice(from, to)));
+        if (f !== undefined) { return { kind: "float", v: f }; }
+    }
+    if (col < r.kinds.length && r.kinds[col] === KEEP_DATE && to - from === 10) {
+        const days = isoDate(d, from);
+        if (days !== undefined) { return { kind: "temporal", v: days, unit: DATE }; }
+    }
+    if (col < r.kinds.length && r.kinds[col] === KEEP_TIMESTAMP && to - from === 19) {
+        const micros = isoTimestamp(d, from);
+        if (micros !== undefined) { return { kind: "temporal", v: micros, unit: TIMESTAMP }; }
+    }
+    return { kind: "text", v: string(d.slice(from, to)) };
+}
+/** The double that [-]digits[.digits] at d[from, to) spells, of at most 15 digits and not zero: its digits and 10^(fraction digits)
+ * are exact doubles (below 2^53), so their quotient is the value rounded once (Clinger's fast path). None for any other spelling, which then
+ * takes plainFloat: a string, a trim and two parses a field were a seventh of a COPY of six double columns. */
+function plainDouble(d: bytes, from: i64, to: i64): Option<f64> {
+    let i = from; let negative = false; if (i < to && d[i] === 45u) { negative = true; i += 1; }
+    let units: i64 = 0; let digits: i64 = 0; let fraction: i64 = -1; let scale: i64 = 1;
+    while (i < to) {
+        const c = d[i];
+        if (c === 46u && fraction < 0) {
+            fraction = 0;
+        } else if (asciiDigit(c)) {
+            units = units * 10 + i64(c - 48u);
+            digits += 1;
+            if (fraction >= 0) { fraction += 1; scale = scale * 10; }
+        } else {
+            return undefined;
+        }
+        if (digits > 15) { return undefined; }
+        i += 1;
+    }
+    if (units === 0 || fraction === 0) { return undefined; }
+    const v = f64(units) / f64(scale);
+    if (negative) { return -v; }
+    return v;
+}
+/** [-]digits[.digits] at d[from, to) with at most `scale` fraction digits, as units of 10^-scale
+ * that fit 18 digits; none for any other spelling, which then reads as text for assign to parse. */
+function plainDecimal(d: bytes, from: i64, to: i64, scale: i64): Option<i64> {
+    let i = from; let negative = false; if (i < to && d[i] === 45u) { negative = true; i += 1; }
+    let units: i64 = 0; let digits: i64 = 0; let fraction: i64 = -1;
+    while (i < to) {
+        const c = d[i];
+        if (c === 46u && fraction < 0) {
+            fraction = 0;
+        } else if (asciiDigit(c)) {
+            units = units * 10 + i64(c - 48u);
+            digits += 1;
+            if (fraction >= 0) { fraction += 1; }
+        } else {
+            return undefined;
+        }
+        if (digits > 18) { return undefined; }
+        i += 1;
+    }
+    if (digits === 0 || fraction === 0) { return undefined; }
+    if (fraction < 0) { fraction = 0; }
+    if (fraction > scale || digits + scale - fraction > 18) { return undefined; }
+    for (const k of range(fraction, scale)) { units = units * 10; }
+    if (negative) { units = 0 - units; } return units;
+}
+/** The day of YYYY-MM-DD at d[from, from+10), a valid date of years 1 to 9999; none for any other
+ * spelling, which then reads as text for assign to parse. */
+function isoDate(d: bytes, from: i64): Option<i64> {
+    if (d[from + 4] !== 45u || d[from + 7] !== 45u) { return undefined; }
+    let parts: Vec<i64> = [0, 0, 0]; const spans = [[0, 4], [5, 7], [8, 10]];
+    for (const p of range(0, 3)) {
+        for (const i of range(spans[p][0], spans[p][1])) {
+            const c = d[from + i];
+            if (c < 48u || c > 57u) { return undefined; }
+            parts[p] = parts[p] * 10 + i64(c - 48u);
+        }
+    }
+    if (parts[0] < 1 || parts[1] < 1 || parts[1] > 12 || parts[2] < 1 || parts[2] > monthDays(parts[0], parts[1])) {
+        return undefined;
+    }
+    return daysFromCivil(parts[0], parts[1], parts[2]);
+}
+
+/** The text of the field d[from, to) with its escapes read: \t, \n, \r, \b, \f, \v, octal \ooo and hex \xhh, else
+ * the byte after the backslash. A backslash at its end is itself. */
+function unescaped(d: bytes, from: i64, to: i64): string {
+    let field = b"";
+    let j = from;
+    while (j < to) {
+        const c = d[j];
+        if (c === 92u && j + 1 < to) {
+            const e = d[j + 1];
+            j += 2;
+            if (e === 116u) {
+                field.push(9u);
+            } else if (e === 110u) {
+                field.push(10u);
+            } else if (e === 114u) {
+                field.push(13u);
+            }
+            else if (e === 98u) {
+                field.push(8u);
+            } else if (e === 102u) {
+                field.push(12u);
+            } else if (e === 118u) {
+                field.push(11u);
+            }
+            else if (e >= 48u && e <= 55u) {
+                let v = e - 48u; let k: i64 = 0;
+                while (k < 2 && j < to && d[j] >= 48u && d[j] <= 55u) { v = v * 8u + (d[j] - 48u); j += 1; k += 1; }
+                field.push(v & 255u);
+            }
+            else if (e === 120u && j < to && digitValue(d[j], 16) >= 0) {
+                let v = unsigned(digitValue(d[j], 16), 64); j += 1;
+                if (j < to && digitValue(d[j], 16) >= 0) { v = v * 16u + unsigned(digitValue(d[j], 16), 64); j += 1; }
+                field.push(v);
+            }
+            else { field.push(e); }
+            continue;
+        }
+        field.push(c);
+        j += 1;
+    }
+    return string(field);
+}
+
+/** The end of the CSV record at `start` (a line end inside quotes belongs to the field) with its
+ * fields added to `row`, or -1 when `d` ends first and more may come. */
+function csvRecord(d: bytes, start: i64, r: CopyReader, row: mut Vec<Value>, last: bool): i64 {
+    const n = d.length;
+    const fmt = r.fmt;
+    let fields: Vec<Value> = [];
+    let field = b"";
+    let quoted = false;
+    let inQuote = false;
+    let fieldStart = start;
+    let i = start;
+    while (true) {
+        if (i >= n) {
+            if (!last || inQuote) { return -1; }
+            if (i === start) { return n; }
+            break;
+        }
+        const c = d[i];
+        if (inQuote) {
+            if (c === fmt.escape && i + 1 < n && (d[i + 1] === fmt.quote || d[i + 1] === fmt.escape)) {
+                field.push(d[i + 1]);
+                i += 2;
+                continue;
+            }
+            if (c === fmt.quote) {
+                // A doubled quote at the chunk's end decides only once the next byte is here.
+                if (i + 1 >= n && !last && fmt.escape === fmt.quote) { return -1; }
+                inQuote = false; i += 1; continue;
+            }
+            field.push(c); i += 1; continue;
+        }
+        if (c === fmt.quote) {
+            if (!quoted) { field = d.slice(fieldStart, i); }
+            inQuote = true;
+            quoted = true;
+            i += 1;
+            continue;
+        }
+        if (c === fmt.delimiter || c === 10u || c === 13u) {
+            fields.push(csvField(r, d, fieldStart, i, field, quoted, fields.length));
+            field = b""; quoted = false;
+            if (c === fmt.delimiter) { i += 1; fieldStart = i; continue; }
+            if (c === 13u) { if (i + 1 >= n && !last) { return -1; } if (i + 1 < n && d[i + 1] === 10u) { i += 1; } }
+            i += 1;
+            for (const v of fields) { row.push(v); }
+            return i;
+        }
+        if (quoted) { field.push(c); }
+        i += 1;
+    }
+    fields.push(csvField(r, d, fieldStart, i, field, quoted, fields.length));
+    for (const v of fields) { row.push(v); }
+    return n;
+}
+/** A CSV field: `field` when it was quoted, which FORCE_NULL reads as NULL when it is the null text; else d[from, to),
+ * which FORCE_NOT_NULL reads as text even when it is the null text. */
+function csvField(r: CopyReader, d: bytes, from: i64, to: i64, field: bytes, quoted: bool, col: i64): Value {
+    if (quoted) {
+        const text = string(field);
+        if (col < r.fmt.forceNull.length && r.fmt.forceNull[col] && text === r.fmt.nullText) {
+            return { kind: "null" };
+        }
+        return { kind: "text", v: text };
+    }
+    const v = rawField(r, d, from, to, col);
+    if (col < r.fmt.forceNotNull.length && r.fmt.forceNotNull[col] && v.isNull()) {
+        return { kind: "text", v: string(d.slice(from, to)) };
+    }
+    return v;
+}
+
+/** One row as a line of COPY data; `texts` holds each value as a client reads it, None for NULL. */
+const COPY_OUTPUT_BASE_BYTES: i64 = 128;
+const COPY_OUTPUT_FIELD_BYTES: i64 = 64;
+const COPY_RENDER_OVERLAP: i64 = 3; // Retained rendered strings, UTF-8 and their growth overlap.
+const COPY_LINE_OVERLAP: i64 = 4; // Growing line and appended frame buffers coexist.
+const COPY_ESCAPE_EXPANSION: i64 = 2; // Every text escape and CSV doubled character emits at most two bytes.
+export function copyRowWorkBytes(row: Vec<Value>, fmt: CopyFormat, wire: Dialect, limit: i64): i64 throws DbError {
+    let bytes = COPY_OUTPUT_BASE_BYTES;
+    for (const value of row) {
+        if (bytes > limit - COPY_OUTPUT_FIELD_BYTES) {
+            throw dbError({ kind: "limit" }, "COPY output exceeds its transport work credit");
+        }
+        bytes += COPY_OUTPUT_FIELD_BYTES;
+        let size = fmt.nullText.byteLength; let copies = COPY_LINE_OVERLAP;
+        if (value.kind !== "null") {
+            copies = COPY_RENDER_OVERLAP + COPY_ESCAPE_EXPANSION * COPY_LINE_OVERLAP;
+            const rendered = renderWorkBytes(value, "", wire, (limit - bytes) / copies);
+            if (rendered === undefined) {
+                throw dbError({ kind: "limit" }, "COPY output exceeds its transport work credit");
+            }
+            size = rendered;
+        }
+        if (size > (limit - bytes) / copies) {
+            throw dbError({ kind: "limit" }, "COPY output exceeds its transport work credit");
+        }
+        bytes += size * copies;
+    } if (bytes > limit) {
+        throw dbError({ kind: "limit" }, "COPY output exceeds its transport work credit");
+    } return bytes;
+}
+export function copyLine(out: mut bytes, texts: Vec<Option<string>>, fmt: CopyFormat): void {
+    for (const i of range(0, texts.length)) {
+        if (i > 0) { out.push(fmt.delimiter); }
+        const t = texts[i];
+        if (t === undefined) { out += utf8(fmt.nullText); } else {
+            const d = utf8(t);
+            if (fmt.csv) {
+                // A lone \. would read back as the end of the data.
+                let quote = d.length === 0 || t === fmt.nullText || (texts.length === 1 && t === "\\.");
+                for (const c of d) {
+                    if (c === fmt.delimiter || c === fmt.quote || c === 10u || c === 13u) { quote = true; }
+                }
+                if (!quote) { out += d; continue; }
+                out.push(fmt.quote);
+                for (const c of d) {
+                    if (c === fmt.quote || c === fmt.escape) { out.push(fmt.escape); }
+                    out.push(c);
+                }
+                out.push(fmt.quote);
+                continue;
+            }
+            for (const c of d) {
+                if (c === 92u) { out.push(92u); out.push(92u); }
+                else if (c === 10u) { out.push(92u); out.push(110u); }
+                else if (c === 13u) { out.push(92u); out.push(114u); }
+                else if (c === 9u) { out.push(92u); out.push(116u); }
+                else if (c === fmt.delimiter) { out.push(92u); out.push(c); }
+                else { out.push(c); }
+            }
+        }
+    }
+    out.push(10u);
+}

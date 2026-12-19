@@ -1,0 +1,386 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: shipped writes of another node.
+import {Value, compareValues} from "@vok/model/value";
+import {Reader} from "@vok/storage/codec";
+import {} from "./codec.vok";
+import {DbError} from "@vok/model/error";
+import {Op, Read, Tx, noteOp, Engine, rowLock, StorageContext, ShippedWrites} from "./engine.vok";
+
+export function Reader.reads(self: mut Reader): Vec<Read> {
+    const n = self.count(1); let out: Vec<Read>= [];
+    for (const i of range(0, n)) {
+        if (self.bad) { break; } const tag = self.byte();
+        if (tag === 1u) { const table = string(self.blob()); out.push({ kind: "key", table, key: self.value() }); }
+        else if (tag === 2u) {
+            const table = string(self.blob());
+            const index = string(self.blob());
+            const m = self.count(1);
+            let values: Vec<Value>= [];
+            for (const k of range(0, m)) { values.push(self.value()); }
+            out.push({ kind: "entry", table, index, values });
+        }
+        else if (tag === 3u) {
+            out.push({ kind: "scan", table: string(self.blob()) });
+        } else if (tag === 4u) {
+            out.push({ kind: "catalog", revision: self.int64() });
+        } else if (tag === 5u) {
+            out.push({ kind: "quiescent" });
+        } else {
+            self.bad = true;
+        }
+    }
+    return out;
+}
+/** The hidden ROWID column of table NAME, or -1. */
+function Engine.rowidColumn(self: Engine, name: string): i64 {
+    const i = self.names.get(name);
+    if (i !== undefined) {
+        const s = self.tables[i].schema;
+        if (s.keys.length === 1 && s.columns[s.keys[0]].declared === "ROWID") { return s.keys[0]; }
+    }
+    return -1;
+}
+function standIn(v: Value): i64 {
+    if (v.kind === "int") { const x = v.v; if (x < 0) { return x; } }
+    return 0;
+}
+/** OP with the engine's own key for a shipped row's hidden ROWID stand-in (-1, -2, …, Conn.defaultOf). The table's counter
+ * is the engine's: a forwarding loop's view has a copy that other loops and the engine draw from too, and keys drawn
+ * from it collided (TPC-B's pgbench_history: 9% of transactions failed on a conflict). No client sees a ROWID. */
+function Engine.ownKey(self: mut Engine, tx: Tx, op: Op, drawn: mut Map<i64, i64>): Op throws DbError {
+    switch (op.kind) {
+        case "put": {
+            const name = op.table; const row = op.row;
+            const k = self.rowidColumn(name);
+            if (k < 0 || k >= row.length) { return op; }
+            const x = standIn(row[k]);
+            if (x === 0) { return op; }
+            let key: i64 = 0;
+            const y = drawn.get(x);
+            if (y !== undefined) { key = y; } else { key = self.allocate(tx, name); drawn.set(x, key); }
+            let next = row; next[k] = { kind: "int", v: key }; return { kind: "put", table: name, row: next };
+        }
+        case "delete": { break; } case "schema": { break; } case "drop": { break; } case "object": { break; }
+    }
+    return op;
+}
+/** The transaction of a shipped write set, pinned at its snapshot, so the commit validates it against every commit
+ * since (validateIn: the rows it writes, the unique entries it found free and, under every isolation, what it read). None, changing nothing, for a snapshot this engine cannot validate (a stopped engine,
+ * one after its clock) or a row an open transaction holds locked: the statement then runs here as before, and waits
+ * for that lock as PostgreSQL does. */
+export function Engine.adoptShipped(self: mut Engine, shipped: ShippedWrites): Option<Tx> {
+    if (self.failed !== "" || shipped.snapshot < 0 || shipped.snapshot > self.clock || shipped.ops.length === 0) {
+        return undefined;
+    }
+    // An UPDATE that set its columns from keys and constants is taken onto its rows' newest versions (Engine.rebased).
+    // Only a rebased UPDATE takes the versions the statement read as its before-images: rebased checked each key.
+    let ops = shipped.ops;
+    let snapshot = shipped.snapshot;
+    let reads = shipped.reads;
+    let checks = shipped.checks;
+    let before: Vec<Option<Vec<Value>>>= [];
+    if (shipped.patch.length > 0) {
+        const newest = self.rebased(shipped, self.clock);
+        if (newest !== undefined) {
+            ops = newest.ops;
+            before = newest.before;
+            snapshot = self.clock;
+            reads = [];
+            checks = [];
+        }
+    }
+    let tx = self.begin();
+    tx.snapshot = snapshot;
+    self.open.set(tx.id, snapshot);
+    tx.isolation = shipped.isolation;
+    let drawn = new Map<i64, i64>();
+    for (const op of ops) {
+        switch (op.kind) {
+            case "put": { break; }
+            case "delete": { break; }
+            case "schema": { self.abandon(tx); return undefined; }
+            case "drop": { self.abandon(tx); return undefined; }
+            case "object": { self.abandon(tx); return undefined; }
+        }
+        try {
+            const own = self.ownKey(tx, op, drawn); tx.ops.push(own);
+            const at = tx.ops.length - 1;
+            switch (own.kind) {
+                case "put": { const n = own.table; noteOp(tx, at, own, self.schemaIn(tx, n)); break; }
+                case "delete": { noteOp(tx, at, own, undefined); break; }
+                case "schema": { break; }
+                case "drop": { break; }
+                case "object": { break; }
+            }
+        } catch { self.abandon(tx); return undefined; }
+    }
+    tx.reads = reads; tx.checks = checks;
+    // Under every isolation its reads hold too: the statement ran at an older snapshot than the engine's, so a row it relied
+    // on (a foreign key's parent, a WHERE it matched) changed since sends it back to run here.
+    if (tx.isolation !== "serializable") { for (const r of reads) { tx.checks.push(r); } }
+    // With no row locked and no serializable reads to note, no key of it needs a look (a lock name each was 5% of the thread).
+    if (self.holders.size() > 0 || tx.isolation === "serializable") {
+        for (const k of range(0, tx.ops.length)) {
+            const wrote = tx.ops.writeKey(k, self.names, self.tables);
+            if (wrote.name === "") { continue; }
+            if (self.holders.get(rowLock(wrote.name, wrote.key)) !== undefined) { self.abandon(tx); return undefined; }
+            if (tx.isolation === "serializable") { tx.reads.push({ kind: "key", table: wrote.name, key: wrote.key }); }
+        }
+    }
+    if (before.length === ops.length) {
+        self.journalWork[0].shippedBefore = before;
+        self.journalWork[0].shippedTx = tx.id;
+    }
+    return tx;
+}
+/** A shipped UPDATE's puts on its rows' newest versions and their before-images (Engine.rebased). */
+type Rebased = {ops: Vec<Op>; before: Vec<Option<Vec<Value>>>;};
+/** The puts of a shipped autocommit READ COMMITTED UPDATE (ShippedWrites.patch) made on its rows' versions at NEWEST (the
+ * clock, or the sequence of the key mutations that wait for their commit, Engine.mutateShipped): each
+ * row a commit changed since the statement's snapshot takes the newest version with the patched columns set, as
+ * PostgreSQL's EvalPlanQual sets them. Its values read only the row's key, which did not change. Every other row it
+ * read must be unchanged. None when one is not: a row of it deleted, a read that changed, or a read of another kind;
+ * the statement then runs here. TE /updates: a forwarding loop reads a view one sync old, so under load most of its
+ * UPDATEs met a row changed since and ran again on this loop. */
+function Engine.rebased(self: Engine, shipped: ShippedWrites, newest: i64): Option<Rebased> {
+    if (shipped.isolation !== "committed") { return undefined; }
+    let name = ""; let rows: Vec<Vec<Value>>= [];
+    for (const op of shipped.ops) {
+        switch (op.kind) {
+            case "put": {
+                const n = op.table;
+                const row = op.row;
+                if (name !== "" && n !== name) { return undefined; }
+                name = n;
+                rows.push(row);
+                break;
+            }
+            case "delete": { return undefined; }
+            case "schema": { return undefined; }
+            case "drop": { return undefined; }
+            case "object": { return undefined; }
+        }
+    }
+    const found = self.names.get(name);
+    if (found === undefined) { return undefined; }
+    const t = self.tables[found];
+    for (const c of shipped.patch) { if (c < 0 || c >= t.schema.columns.length) { return undefined; } }
+    let keys: Vec<Value>= [];
+    for (const row of rows) {
+        if (row.length !== t.schema.columns.length) { return undefined; }
+        keys.push(t.keyOf(row));
+    }
+    for (const list of [shipped.reads, shipped.checks]) {
+        for (const r of list) {
+            switch (r.kind) {
+                case "key": {
+                    const table = r.table; const key = r.key;
+                    if (table === name) {
+                        let target = false;
+                        for (const k of keys) { if (compareValues(k, key) === 0) { target = true; break; } }
+                        if (target) { continue; }
+                    }
+                    const i2 = self.names.get(table);
+                    if (i2 === undefined) {
+                        return undefined;
+                    } else {
+                        if (self.tables[i2].lastChange(key) > shipped.snapshot) { return undefined; }
+                    }
+                    break;
+                }
+                // A scan of the target table found the rows by their keys alone (patch: its WHERE reads only the key). A row inserted
+                // since under one of those keys is not the statement's, as under PostgreSQL's READ COMMITTED; one deleted refuses below.
+                case "scan": {
+                    const table = r.table;
+                    if (table !== name) {
+                        const i3 = self.names.get(table);
+                        if (i3 === undefined) {
+                            return undefined;
+                        } else {
+                            if (self.tables[i3].lastWrite > shipped.snapshot) { return undefined; }
+                        }
+                    } break;
+                }
+                // The catalog the statement was planned on must be the one now (no table or column changed since).
+                case "catalog": {
+                    const revision = r.revision;
+                    if (revision !== self.catalog) { return undefined; }
+                    break;
+                }
+                case "entry": { return undefined; } case "quiescent": { return undefined; }
+            }
+        }
+    }
+    let out: Vec<Op>= []; let before: Vec<Option<Vec<Value>>>= [];
+    for (const i of range(0, rows.length)) {
+        const last = t.lastChange(keys[i]); if (last > newest) { return undefined; }
+        // A row no commit changed since the statement read it keeps the version it read as its before-image.
+        if (last <= shipped.snapshot) {
+            out.push({ kind: "put", table: name, row: rows[i] });
+            if (i < shipped.before.length) { before.push(shipped.before[i]); } else { before.push(undefined); }
+            continue;
+        }
+        const version = t.get(keys[i], newest);
+        if (version === undefined) { return undefined; } else {
+            before.push(version);
+            let row = version;
+            for (const c of shipped.patch) { row[c] = rows[i][c]; }
+            out.push({ kind: "put", table: name, row });
+        }
+    }
+    return {ops: out, before: before};
+}
+/** A shipped autocommit READ COMMITTED UPDATE (ShippedWrites.patch) as key mutations (Engine.mutate): its puts on its rows'
+ * versions in the batch (Engine.rebased), each with its before-image, sealed with the pass's others as one commit. It
+ * needs no transaction: rebased checked all it read, no row is locked, and no unique index other than the key can
+ * refuse it. A transaction per UPDATE was most of the writer's time on TE /updates (its own index of its writes, its
+ * validation, its record and its upkeep). False, nothing changed, when it is not one: a row locked, a unique secondary
+ * index, a row without its before-image, or a statement rebased refuses; the caller then commits it
+ * as a transaction (Engine.adoptShipped). */
+export function Engine.mutateShipped(self: mut Engine, shipped: ShippedWrites): bool {
+    if (
+        self.failed !== ""
+            || self.standby
+            || self.clock >= 4611686018427387903
+            || shipped.patch.length === 0
+            || self.holders.size() > 0
+            || self.prepared.size() > 0
+            || self.reserved.size() > 0
+            || shipped.snapshot < 0
+            || shipped.snapshot > self.clock
+    ) {
+        return false;
+    }
+    try { self.log.requirePublished(); } catch { return false; }
+    const newest = self.rebased(shipped, self.hotSnapshot());
+    if (newest === undefined) { return false; } else {
+        if (newest.ops.length === 0 || newest.before.length !== newest.ops.length) { return false; }
+        for (const image of newest.before) { if (image === undefined) { return false; } }
+        // Every op is checked: one after the first that is no put was dropped without a word.
+        let checked = "";
+        for (const matched of newest.ops) {
+            switch (matched.kind) {
+                case "put": {
+                    const name = matched.table;
+                    if (name !== checked) {
+                        const i = self.names.get(name);
+                        if (i === undefined) { return false; } else {
+                            for (const def of self.tables[i].schema.indexes) { if (def.unique) { return false; } }
+                        }
+                        checked = name;
+                    } break;
+                }
+                case "delete": { return false; }
+                case "schema": { return false; }
+                case "drop": { return false; }
+                case "object": { return false; }
+            }
+        }
+        for (const k of range(0, newest.ops.length)) {
+            const matched2 = newest.ops[k];
+            switch (matched2.kind) {
+                case "put": {
+                    const name = matched2.table;
+                    const row = matched2.row;
+                    try { self.mutate(name, row, newest.before[k]); } catch { return false; }
+                    break;
+                }
+                case "delete": { break; }
+                case "schema": { break; }
+                case "drop": { break; }
+                case "object": { break; }
+            }
+        }
+        return true;
+    }
+}
+/** A shipped statement of this loop's open READ COMMITTED transaction TX (db/server/server.vok txUnit), taken into TX instead of
+ * running it here: what it read and the rows it writes are unchanged since the snapshot it ran at, and no other
+ * transaction holds those rows, so it is the statement this loop would run now. As at a statement's start (Engine.refresh),
+ * the snapshot first moves to now; then its ops join TX and their rows are locked for it (Engine.lockRows). A read ships with
+ * no ops: only what it read is checked. False, with
+ * nothing of the statement in TX, when any of it fails: the statement then runs here, and waits as PostgreSQL does. */
+export function Engine.adoptShippedWithContext(
+    self: mut Engine, tx: mut Tx, shipped: ShippedWrites, storage: mut StorageContext
+): bool throws DbError {
+    storage.require();
+    self.requireStoredSnapshotPin(tx);
+    const result = self.adoptShippedIn(tx, shipped);
+    return result;
+}
+function Engine.adoptShippedIn(
+    self: mut Engine, tx: mut Tx, shipped: ShippedWrites
+): bool throws DbError {
+    if (
+        self.failed !== ""
+            || tx.isolation !== "committed"
+            || shipped.isolation !== "committed"
+            || shipped.snapshot < 0
+            || shipped.snapshot > self.clock
+    ) {
+        return false;
+    }
+    for (const op of shipped.ops) {
+        switch (op.kind) {
+            case "put": { break; }
+            case "delete": { break; }
+            case "schema": { return false; }
+            case "drop": { return false; }
+            case "object": { return false; }
+        }
+    }
+    try { self.validateReadsIn(shipped.reads, shipped.snapshot, tx.id); } catch { return false; }
+    try { self.validateReadsIn(shipped.checks, shipped.snapshot, tx.id); } catch { return false; }
+    // A statement made on the newest rows (db/server/forward.vok rebased) moves it past the durable commits, as Engine.refresh's NEWEST.
+    let seen = self.visible(); if (shipped.snapshot > seen) { seen = shipped.snapshot; }
+    if (tx.snapshot < seen) {
+        self.validate(tx);
+        tx.snapshot = seen;
+        self.open.set(tx.id, tx.snapshot);
+        tx.reads = [];
+        tx.checks = [];
+    }
+    const from = tx.ops.length; const locks = tx.locks.length; let drawn = new Map<i64, i64>();
+    // Its ops are noted as they join (noteOp) instead of noting every op of TX again (reindex): it changes no schema.
+    for (const op of shipped.ops) {
+        try {
+            const own = self.ownKey(tx, op, drawn); tx.ops.push(own); const at = tx.ops.length - 1;
+            switch (own.kind) {
+                case "put": { const n = own.table; noteOp(tx, at, own, self.schemaIn(tx, n)); break; }
+                case "delete": { noteOp(tx, at, own, undefined); break; }
+                case "schema": { break; }
+                case "drop": { break; }
+                case "object": { break; }
+            }
+        } catch { self.truncate(tx, from); return false; }
+    }
+    // One pass checks its rows and names their locks. Engine.lockRows' checks follow from it: TX's snapshot is at least
+    // the statement's, so no row is newer than it, and a row no commit wrote takes no lock there either.
+    let names: Vec<string>= [];
+    for (const k of range(from, tx.ops.length)) {
+        const wrote = tx.ops.writeKey(k, self.names, self.tables); if (wrote.name === "") { continue; }
+        if (self.names.get(wrote.name) === undefined) { self.truncate(tx, from); return false; }
+        const last = self.lastChangeIn(wrote.name, wrote.key);
+        if (last > shipped.snapshot) { self.truncate(tx, from); return false; }
+        if (last > 0) { names.push(rowLock(wrote.name, wrote.key)); }
+    }
+    try {
+        const blocked = self.lockAll(tx, names);
+        if (blocked !== "") { self.unlockFrom(tx, locks); self.truncate(tx, from); return false; }
+    } catch {
+        self.unlockFrom(tx, locks);
+        self.truncate(tx, from);
+        return false;
+    }
+    for (const r of shipped.checks) { tx.checks.push(r); }
+    return true;
+}
+/** Starts TX with OPS as its own writes: a forwarding loop runs a statement of a transaction the engine's loop holds
+ * (db/server/server.vok txUnit) on its view, after what that transaction wrote before. */
+export function Engine.seed(self: Engine, tx: mut Tx, ops: Vec<Op>): void {
+    if (ops.length === 0) { return; }
+    for (const op of ops) { tx.ops.push(op); }
+    self.reindex(tx);
+}

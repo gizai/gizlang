@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/ltx/upsampler: LTX-2.5's latent upsampler, which doubles a video latent's height and width.
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Conv from "../../netops/conv.vok";
+import {Gpu} from "@vok/hw/gpu";
+import {normalized, unnormalized} from "../../parts/vae.vok";
+import {Conv3, LATENT, conv3Of, framesOn} from "../../parts/videovae.vok";
+import * as Weights from "../../weights.vok";
+import {storedOn} from "../../weights.vok";
+
+// ---- The latent upsampler ----------------------------------------------------------------
+/** giz's quality mode doubles the first stage's latent in space (ComfyUI's LatentUpsampler under LTXVLatentUpsampler):
+ * on the latent without its normalization, a 3D conv to 1024 channels, GroupNorm (32 groups) and SiLU, 4 residual
+ * blocks, a 2D conv to 4 times the channels a frame and a pixel shuffle, 4 residual blocks, a 3D conv back to 128;
+ * then normalized again. Its 3D convs pad with zeros in time as in space. */
+export type Upsampler = {
+    gpu: Gpu; input: Conv3; inNorm: Vec<Tensor>; convs: Vec<Conv3>; norms: Vec<Vec<Tensor>>; up: Tensor; upBias: Tensor;
+    output: Conv3; mean: Vec<f32>; std: Vec<f32>;
+};
+const UP_GROUPS: i64 = 32;
+function groupNormAt(named: Map<string, Stored>, name: string, gpu: Gpu): Vec<Tensor> throws string {
+    const w = Weights.valuesAt(named, `${name}.weight`); const b = Weights.valuesAt(named, `${name}.bias`);
+    return [TensorCore.fromData([w.length], w).on(gpu), TensorCore.fromData([b.length], b).on(gpu)];
+}
+/** The upsampler in ComfyUI's file `path` on `gpu`, with the latent statistics of the video VAE at `vae`. */
+export function loadUpsampler(path: string, vae: string, gpu: Gpu): Upsampler throws string {
+    const stats = Safetensors.byName(Safetensors.storedIn(vae));
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    let convs: Vec<Conv3> = []; let norms: Vec<Vec<Tensor>> = [];
+    for (const stage of ["res_blocks", "post_upsample_res_blocks"]) {
+        for (const i of range(0, 4)) {
+            for (const k of [1, 2]) {
+                convs.push(conv3Of(named, `${stage}.${i}.conv${k}`, gpu));
+                norms.push(groupNormAt(named, `${stage}.${i}.norm${k}`, gpu));
+            }
+        }
+    }
+    const some: Option<Gpu> = gpu;
+    const up = Safetensors.found(named, "upsampler.0.weight");
+    const upBias = Weights.valuesAt(named, "upsampler.0.bias");
+    return { gpu: gpu, input: conv3Of(named, "initial_conv", gpu),
+        inNorm: groupNormAt(named, "initial_norm", gpu), convs: convs, norms: norms,
+        up: storedOn(up, some, true).reshape([up.shape[0], up.shape[1] * 9]),
+        upBias: TensorCore.fromData([upBias.length, 1], upBias).on(gpu),
+        output: conv3Of(named, "final_conv", gpu),
+        mean: Weights.valuesAt(stats, "per_channel_statistics.mean-of-means"),
+        std: Weights.valuesAt(stats, "per_channel_statistics.std-of-means") };
+}
+/** x's edge frames ([n + 2, ...]) as zeros. */
+function zeroEdges(x: Tensor): void {
+    const n = x.shape[0] - 2; let one = x.shape; one[0] = 1;
+    const zero = TensorLazy.lazy(TensorCore.fromData([1], [0.0]).on(x.gpu()!)).expand(one);
+    zero.evalInto(x.rows(0, 1)); zero.evalInto(x.rows(n + 1, n + 2));
+}
+/** GroupNorm of frames 1 .. n of x ([n + 2, c, h, w] BF16) by `norm` (weight, bias), then SiLU when `act`, in place. */
+function groupNormed(x: Tensor, norm: Vec<Tensor>, act: bool): void {
+    const n = x.shape[0] - 2;
+    const inner = x.rows(1, n + 1);
+    const y = Conv.groupNorm(
+        inner.permute([1, 0, 2, 3]).cast(TensorCore.F32), UP_GROUPS, norm[0], norm[1], 1.0e-5, act, TensorCore.BF16
+    );
+    TensorLazy.lazy(y.permute([1, 0, 2, 3])).evalInto(inner);
+}
+/** `latent` ([128, frames, h, w], normalized as the VAE's latents are) at twice its size. */
+export function Upsampler.run(self: Upsampler, latent: Tensor): Tensor {
+    const mean = self.mean; const std = self.std;
+    const g = self.gpu; const n = latent.shape[1]; const h = latent.shape[2]; const w = latent.shape[3];
+    const raw = unnormalized(latent, 0, mean, std);
+    const x0 = framesOn(g, n, LATENT, h, w);
+    TensorLazy.lazy(
+        raw.on(g).permute([1, 0, 2, 3])
+    ).roundedBf16().evalInto(
+        x0.rows(1, n + 1)
+    );
+    zeroEdges(x0);
+    const mid = self.input.w.shape[0];
+    const conv = (x: Tensor, c: Conv3, out: Tensor): void => {
+        const o = c.w.shape[0]; const hw = x.shape[2] * x.shape[3];
+        Conv.lazyConv3(c.w, x).add(TensorLazy.lazy(c.b.reshape([1, o, 1])).expand([n, o, hw]))
+            .evalInto(out.rows(1, n + 1).reshape([n, o, hw]));
+        zeroEdges(out);
+    };
+    // A residual block: x = SiLU(norm2(conv2(SiLU(norm1(conv1 x)))) + x), t and u its work.
+    const block = (x: Tensor, t: Tensor, u: Tensor, k: i64): void => {
+        conv(x, self.convs[2 * k], t); groupNormed(t, self.norms[2 * k], true);
+        conv(t, self.convs[2 * k + 1], u); groupNormed(u, self.norms[2 * k + 1], false);
+        const inner = u.rows(1, n + 1);
+        TensorLazy.lazy(inner).add(TensorLazy.lazy(x.rows(1, n + 1))).evalInto(inner);
+        TensorLazy.lazy(inner).silu().evalInto(x.rows(1, n + 1));
+    };
+    let x = framesOn(g, n, mid, h, w); let t = framesOn(g, n, mid, h, w); let u = framesOn(g, n, mid, h, w);
+    conv(x0, self.input, x); groupNormed(x, self.inNorm, true);
+    for (const k of range(0, 4)) { block(x, t, u, k); }
+    // Each frame: the 2D conv to 4 mid channels (c, then the 2 x 2 cell), shuffled to twice the height and width.
+    const big = framesOn(g, n, mid, 2 * h, 2 * w);
+    for (const f of range(0, n)) {
+        const y = Conv.conv2d(x.rows(f + 1, f + 2).reshape([mid, h, w]), self.up, self.upBias, Conv.window(3), TensorCore.BF16)
+            .evalIn(TensorCore.BF16);
+        // Channel c 4 + 2 p + q to pixel (2 y + p, 2 x + q) of channel c: (c, p, q, y, x) as (c, y, p, x, q).
+        TensorLazy.lazy(
+            y.reshape([mid, 2, 2, h, w]).permute([0, 3, 1, 4, 2])
+        ).evalInto(
+            big.rows(f + 1, f + 2).reshape([mid, h, 2, w, 2])
+        );
+    }
+    zeroEdges(big);
+    x = big; t = framesOn(g, n, mid, 2 * h, 2 * w); u = framesOn(g, n, mid, 2 * h, 2 * w);
+    for (const k of range(4, 8)) { block(x, t, u, k); }
+    const out = framesOn(g, n, LATENT, 2 * h, 2 * w);
+    conv(x, self.output, out);
+    // Back to [128, n, 2h, 2w], normalized.
+    return normalized(out.rows(1, n + 1).permute([1, 0, 2, 3]).cast(TensorCore.F32), 0, mean, std);
+}

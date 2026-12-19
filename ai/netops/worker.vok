@@ -1,0 +1,1484 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/netops/worker: giz's inference worker protocol, version 1 (giz's ml/worker and wgp-api speak it): a service takes
+// jobs over HTTP on a thread of its own, the caller runs them one at a time where its models are, and the worker keeps
+// each result until vok acknowledges it.
+//
+// POST /v1/jobs takes {operation, model, input, idempotencyKey} as JSON, or as the form field "request" with the files
+// it names ({"$file": field}), which stream to disk as they arrive; the executor sees each such file as
+// {"$inputFile": {name, contentType, path}}. A key gives the same job for the same request (the first 32 hex digits of
+// SHA-256 of model, operation and key). The worker holds `capacity` jobs of each model (queued and processing) and answers 429
+// WORKER_BUSY beyond them. GET /v1/jobs/{id} reads a job (with waitMs, at its next change), DELETE cancels it, POST
+// /v1/jobs/{id}/ack frees a finished one, GET /files/{id}/{name} serves its outputs (a job that wrote
+// output.json gives that JSON as its output instead, naming its other files). GET /v1/queue, /v1/health, /v1/models and /metrics describe the
+// worker; POST /v1/intake/close and /v1/intake/open stop and start new jobs. Each job lives in its own folder under
+// the state folder (job.json, its inputs and outputs), so a restart keeps the queued and finished ones; a job that was
+// processing fails with WORKER_INTERRUPTED. Under `serve`, where VOK_WORKER_AUTHORIZATION is set, every /v1/ request
+// must carry it as its Authorization header (401 otherwise). POST /v1/models/unload gives the device memory back while
+// no job runs (Executor.release; 409 while one does), and the next job brings it back; with VOK_WORKER_RELEASE_AFTER
+// (seconds) the worker does so itself once it had no job that long.
+//
+// A streamed route (Config.streams: a path such as /v1/realtime/audio) is a POST that the executor answers at once, as
+// text/event-stream: its request waits in a queue apart from the jobs, and the executor takes it before the next job
+// (and between the parts of a long job, takeLive), sends the reply's pieces (sendLive) and ends it (endLive). A GET
+// that opens a WebSocket on such a path is a two-way one (a conversation): each message the peer sends comes to the
+// executor (hearLive), and each piece it sends goes out as one message: text (sendLive), or binary (sendLiveBytes).
+//
+// The state of a job here is in memory; job.json is only for its recovery after a restart. The record of a job is the
+// caller's (vokapp/jobs: its retries, leases and settlement); this device only runs, reports and frees.
+//
+// `call` is the other side: a program that runs a job on a worker uploads its files, waits, cancels and acknowledges.
+import {DirEntry, Listener, NOT_FOUND, READ} from "vok/system";
+import {Option} from "vok/core";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Http from "vok/http";
+import {jsonReply, queryOf} from "vok/http";
+import * as Metrics from "vok/metrics";
+import * as Profile from "vok/profile";
+import * as TLS from "vok/tls";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import {hexEncode, wholeOf} from "vok/text";
+import * as Img from "vok/image";
+import {sha256, randomBytes} from "vok/crypto";
+import {minI64, I64_MAX} from "vok/math";
+
+/** The error code of a job refused because the worker holds `capacity` jobs. */
+export const WORKER_BUSY = "WORKER_BUSY";
+/** The error code of a job that was processing when the worker stopped. */
+export const WORKER_INTERRUPTED = "WORKER_INTERRUPTED";
+/** The error code of a job whose input the executor refuses. */
+export const WORKER_INVALID_INPUT = "WORKER_INVALID_INPUT";
+/** The offered execution slot can no longer accept this job. */
+export const WORKER_SLOT_EXPIRED = "WORKER_SLOT_EXPIRED";
+const SLOT_MS: i64 = 60000;
+/** The most bytes of one job's uploads. */
+const MOST_INPUT: i64 = 2147483648;
+/** How long a finished job that vok never acknowledges stays, in milliseconds. */
+const KEEP_MS: i64 = 86400000;
+
+/** A model the worker serves, with its operation ("video.generate"). */
+export type Model = { id: string; operation: string; };
+/** A route of an inline worker (Config.inline): it runs on the executor's thread, so it may hold the executor's values
+ * (queues, Refs). */
+export type LocalRoute = (request: Http.Request, accepting: bool) => Option<Http.ReplyPlan> effects {io, fail, read, write, console};
+/** The worker: its models, the jobs it holds at once, the folder of its jobs, and the paths of its streamed routes. */
+export type Config = {
+    models: Vec<Model>; capacity: i64; state: string; streams?: Vec<string>;
+    /** Require an offered slot on new video jobs after direct callers have drained. */
+    slotOnly?: bool;
+    // The worker's build: its program file's SHA-256 (`start` reads it), a model's revision in GET /v1/models, so a
+    // client that keeps what a job made (vok assets make) makes it again once the worker runs another build.
+    revision?: string;
+    route?: (request: Http.Request, accepting: bool) => Option<Http.ReplyPlan> effects {io, fail};
+    externalActive?: Task.Atomic;
+    loadedModels?: Task.Cell<Vec<string>>;
+    // The worker waits on this channel when it has no job: a route that hands the executor work sends on it.
+    wake?: Task.Channel<i64>;
+    // The server runs as a task of the executor's thread, not on a thread of its own, with the LocalRoute that
+    // `start` is given: it answers when the executor waits, pauses or reports (`report`).
+    inline?: bool;
+    // The most bytes of the body of a POST that the route answers (none: Http.MOST_BODY).
+    mostBody?: i64;
+    // The executor gives the device memory back (Executor.release): on POST /v1/models/unload, and by itself after
+    // this many ms without a job (0: only on the request).
+    release?: i64;
+};
+/** The path that asks the executor to give the device memory back (Config.release). */
+export const UNLOAD = "/v1/models/unload";
+/** A request of a streamed route: its path and body, and where the pieces of its reply go. A WebSocket's has no body
+ * and brings the peer's messages on `input`. */
+export type Live = { path: string; body: bytes; events: Task.Channel<bytes>; input?: Task.Channel<bytes>; };
+/** The streamed requests the worker holds at once; more are refused with 429. */
+const LIVE_CAPACITY: i64 = 8;
+/** A job for the executor: its input (files as {"$inputFile": ...}) and the folder its outputs go into. */
+export type Work = { id: string; operation: string; model: string; input: JsonValue; dir: string; };
+/** Why a job failed: its code (WORKER_INVALID_INPUT, or the executor's own), message and HTTP status (4xx: the
+ * request; 5xx: the worker). */
+export type Failure = { code: string; message: string; status: i64; };
+/** Where a job is: its stage as vok names them (initializing, loading_model, encoding_prompt, generating,
+ * encoding_video), its step of total, and the seconds it expects to take still. */
+export type Progress = { stage: string; step: i64; total: i64; remaining: f64; };
+
+/** One job's state. Times are milliseconds since 1970 (0: not yet). */
+export type Record = {
+    id: string;
+    operation: string;
+    model: string;
+    input: string;
+    status: string;
+    priority?: string;
+    stage: string;
+    step: i64;
+    total: i64;
+    remaining: f64;
+    output: Vec<string>;
+    /** The output itself, when the job wrote OUTPUT_JSON: a model whose answer is data, which names its other files by
+     * their /files/ID/NAME paths. */
+    result?: JsonValue;
+    preview?: string;
+    error: string;
+    code: string;
+    errorStatus: i64;
+    created: i64;
+    started: i64;
+    completed: i64;
+    acknowledged: bool;
+    cancel: bool;
+    // The time each stage before the present one took ("NAME MS, " each) and when the present one began: the
+    // journal's line of a job's end (stagesOf). In memory only.
+    stages?: string;
+    stageAt?: i64;
+};
+/** A model's jobs on this worker: how long its last one took (ms), its operation, how many ended in each way and
+ * their milliseconds in all (the metrics of each model: a worker of several models tells each one's GPU time). */
+export type Took = {
+    model: string; ms: i64; operation: string; completed: i64; failed: i64; aborted: i64; busy: i64;
+};
+/** Counts job `r`, ended as `status`, in its model's Took (under the jobs' lock). */
+function tallied(s: State, r: Record, status: string): void {
+    const all = s.took.load();
+    let t: Took = { model: r.model, ms: 0, operation: r.operation, completed: 0, failed: 0, aborted: 0, busy: 0 };
+    for (const x of all) { if (x.model === r.model) { t = x; } }
+    if (r.started > 0) { t.ms = r.completed - r.started; t.busy += t.ms; }
+    if (status === "completed") { t.completed += 1; } else if (status === "failed") { t.failed += 1; } else { t.aborted += 1; }
+    s.took.store(all.filter(x => x.model !== r.model).concat([t]));
+}
+/** A claimed worker slot key and its expiry timestamp (ms). */
+export type Slot = {key: string; until: i64;};
+const NO_SLOT: Slot = {key: "", until: 0};
+/** What the server's thread and the executor share: the jobs (changed only under `lock`), whether intake is open, the
+ * wake-up of the executor, the counts of finished jobs and their milliseconds, the port the server took (0 until it
+ * listens, -1 when it cannot) and whether it is to stop. */
+export type State = {
+    config: Config;
+    // The in-flight jobs of this device, not a durable job store: the durable record is the caller's (vokapp/jobs).
+    jobs: Task.Cell<Vec<Record>>;
+    lock: Task.Atomic;
+    accepting: Task.Atomic;
+    slotOffer: Task.Cell<Slot>;
+    wake: Task.Channel<i64>;
+    live: Task.Channel<Live>;
+    done: Task.Atomic;
+    failed: Task.Atomic; aborted: Task.Atomic; port: Task.Cell<i64>; closing: Task.Cell<i64>;
+    // Each model's jobs (Took): the queue takes the quickest model's jobs first (claim); the metrics count each model's.
+    took: Task.Cell<Vec<Took>>;
+    authorization: string;
+};
+/** A started worker: its state, the server's thread and its port. */
+export type Worker = {
+    state: State; server: Vec<Task.Thread<i64>>; port: i64;
+    // What runs at each `report` of a job, on the executor's thread: the turns of what else it serves meanwhile.
+    turn: Ref<Vec<() => void>>;
+};
+
+/** Serves `config`'s models on host:port (0: a free port, Worker.port) on an OS thread of its own, so it answers while
+ * a job runs. The caller runs the jobs that `next` gives, on its own thread with the models it keeps loaded, tells
+ * their progress to `report` and their end to `finish`, and ends with `stop`. Each /v1/ request must carry
+ * `authorization` as its Authorization header unless it is "". */
+export function start(
+    host: string, port: i64, config: Config, authorization: string = "",
+    local: Option<LocalRoute> = undefined
+): Worker throws string {
+    if ((config.slotOnly ?? false) && !offersSlots(config)) { throw "Execution slots require a serial video worker."; }
+    sys.makeDirectories(config.state);
+    let built = config.revision ?? "";
+    if (built === "") { try { built = hexEncode(sha256(sys.readFile(sys.executable()))); } catch { built = ""; } }
+    const s: State = { config: { ...config, revision: built }, authorization: authorization, jobs: Task.cell<Vec<Record>>(
+        restored(config.state)
+    ), lock: Task.atomic(
+        0
+    ), slotOffer: Task.cell(NO_SLOT), accepting: Task.atomic(
+        1
+    ),
+        wake: config.wake !== undefined ? config.wake! : Task.crossing<i64>(1),
+        live: Task.crossing<Live>(LIVE_CAPACITY),
+        done: Task.atomic(0),
+        failed: Task.atomic(0),
+        aborted: Task.atomic(0),
+        took: Task.cell<Vec<Took>>([]),
+        port: Task.lasting<i64>(0),
+        closing: Task.lasting<i64>(0) };
+    let server: Vec<Task.Thread<i64>> = [];
+    if (config.inline ?? false) {
+        Task.spawn((): i64 => front(s, host, port, local));
+    } else {
+        server.push(Task.thread((): i64 => {
+            const t: State = { config: s.config, jobs: s.jobs, lock: s.lock, accepting: s.accepting,
+                slotOffer: s.slotOffer, wake: s.wake, live: s.live, done: s.done, failed: s.failed,
+                aborted: s.aborted, took: s.took, port: s.port, closing: s.closing, authorization: s.authorization };
+            const none: Option<LocalRoute> = undefined;
+            return front(t, host, port, none);
+        }));
+    }
+    let seen = s.port.version(); while (s.port.load() === 0) { seen = s.port.wait(seen, -1); }
+    if (s.port.load() < 0) { for (const t of server) { try { t.join(); } catch {} } throw `cannot listen on ${host}:${port}`; }
+    const none: Vec<() => void> = [];
+    return { state: s, server: server, port: s.port.load(), turn: Memory.create(none) };
+}
+/** The worker's server on host:port until `t` closes: its port in t.port (-1: it cannot listen). */
+function front(t: State, host: string, port: i64, local: Option<LocalRoute>): i64 {
+    let listening: Option<Listener> = undefined;
+    // The reason goes to the journal: a refused port and a host out of locked memory read alike without it.
+    try { listening = sys.listen(host, port); }
+    catch (e) { console.log(e.message()); t.port.store(-1); }
+    if (listening !== undefined) {
+        const listener = listening;
+        t.port.store(listener.port());
+        Task.spawn((): i64 => {
+            let seen = t.closing.version(); while (t.closing.load() === 0) { seen = t.closing.wait(seen, -1); }
+            listener.dispose();
+            return 0;
+        });
+        const after = t.config.release ?? 0;
+        if (after > 0) { Task.spawn((): i64 => released(t, after)); }
+        const most = t.config.mostBody ?? 0;
+        try {
+            Http.serveStreamed(listener, (request: Http.Request): Http.ReplyPlan => {
+                return answer(t, request, local);
+            },
+                (request): Option<Http.ExchangeHandler> => {
+                    if (request.method !== "POST" || !allowed(t, request)) { return undefined; }
+                    if (Http.pathOf(request) === "/v1/jobs") {
+                        return Option.some((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+                            return submit(t, exchange);
+                        });
+                    }
+                    if (most <= 0 || t.config.route === undefined && local === undefined) { return undefined; }
+                    // A routed request's body, up to the route's own bound (a chat's pictures come inlined).
+                    return Option.some((exchange: mut Http.Exchange): bool throws Http.HttpError => {
+                        exchange.acceptBody();
+                        return Http.play(answer(t, exchange.whole(most), local), exchange);
+                    });
+            });
+        } catch {}
+    }
+    Task.close(t.wake);
+    Task.close(t.live);
+    return 0;
+}
+/** Asks the executor to give the device memory back (UNLOAD) once the worker had no job for `after` ms, once for each
+ * such wait, until it stops. */
+function released(t: State, after: i64): i64 {
+    let ended = t.done.load() + t.failed.load() + t.aborted.load(); let since = Task.now(); let asked = false;
+    while (t.closing.load() === 0) {
+        const seen = t.closing.version();
+        if (t.closing.load() !== 0) { break; }
+        t.closing.wait(seen, minI64(after, 5000));
+        if (t.closing.load() !== 0) { break; }
+        const now = t.done.load() + t.failed.load() + t.aborted.load();
+        if (now !== ended || active(t) > 0) { ended = now; since = Task.now(); asked = false; continue; }
+        if (asked || Task.now() - since < after) { continue; }
+        // No reply is awaited: the executor ends the request.
+        asked = Task.trySend(t.live, { path: UNLOAD, body: b"", events: Task.crossing<bytes>(1) });
+        Task.trySend(t.wake, 0);
+    }
+    return 0;
+}
+/** The next job to run, now processing; it waits for one. None once the worker stops. A streamed request that comes
+ * meanwhile ends at once without a reply (`serve` answers them). */
+export function next(w: Worker): Option<Work> {
+    while (true) {
+        const n = waited(w);
+        if (n.live.length > 0) { endLive(n.live[0]); continue; }
+        if (n.work.length > 0) { return n.work[0]; }
+        return undefined;
+    }
+}
+/** What the executor gets next: a streamed request that waits, else the oldest queued job, now processing; it waits
+ * for one. Neither once the worker stops. */
+export type Next = { work: Vec<Work>; live: Vec<Live>; };
+/** BUSY: the poller has more to do now, so nothing waits. POLLED: a wake also returns, so the poller sees what woke it. */
+function waited(w: Worker, busy: bool = false, polled: bool = false): Next {
+    const s = w.state;
+    while (true) {
+        const l = Task.tryReceive(s.live);
+        if (l !== undefined) { return { work: [], live: [l] }; }
+        const claimed = claim(s);
+        if (claimed.length > 0) {
+            const r = claimed[0];
+            let input: JsonValue = JsonValue.null();
+            try { input = Json.parse(r.input); } catch {
+                endJob(s, r.id, [], { code: WORKER_INVALID_INPUT, message: "the input is not JSON", status: 400 });
+                continue;
+            }
+            const work: Work = {
+                id: r.id, operation: r.operation, model: r.model, input: input, dir: `${s.config.state}/${r.id}`
+            };
+            return { work: [work], live: [] };
+        }
+        forget(s);
+        if (busy) { return { work: [], live: [] }; }
+        // A journal write can stall the claim. Keep the job queued and retry on a change or after the disk can recover.
+        const seen = s.jobs.version();
+        if (s.jobs.load().some(r => r.status === "queued")) {
+            if (s.closing.load() !== 0) { return { work: [], live: [] }; }
+            s.jobs.wait(seen, 1000);
+            if (polled) { return { work: [], live: [] }; }
+            continue;
+        }
+        // A closed wake-up stops the worker.
+        const woken = Task.receive(s.wake);
+        if (woken === undefined) { s.closing.store(1); }
+        if (woken === undefined || polled) { return { work: [], live: [] }; }
+    }
+}
+/** The oldest streamed request that waits, if any: a long job takes them between its parts. */
+export function takeLive(w: Worker): Option<Live> { return Task.tryReceive(w.state.live); }
+/** Sends one piece of the reply of `l` (an event's bytes); false once its client is gone, when the caller stops. */
+export function sendLive(l: Live, piece: bytes): bool { return piece.length > 0 && Task.respond(l.events, piece); }
+/** The next message of a two-way stream's peer, waiting for it; none once the peer left (and for a POST's stream). */
+export function hearLive(l: Live): Option<bytes> {
+    const input = l.input;
+    if (input === undefined) { return undefined; }
+    const got = Task.receive(input);
+    return got !== undefined && got.length > 0 ? got : undefined;
+}
+/** Sends binary data on a two-way stream (a WebSocket's binary message); false once its peer is gone. Text goes by
+ * sendLive. */
+export function sendLiveBytes(l: Live, data: bytes): bool { return sendLive(l, b"\x00" + data); }
+/** Ends the reply of `l`. */
+export function endLive(l: Live): void { Task.respond(l.events, b""); }
+/** Keeps the progress of `work`; false once vok cancelled it, when the caller stops it and finishes it with any failure. */
+export function report(w: Worker, work: Work, p: Progress): bool {
+    for (const turn of Memory.load(w.turn)) { turn(); }
+    // An inline server answers here: a job that reports each step keeps the worker's requests served.
+    if (w.state.config.inline ?? false) { Task.pause(); }
+    return update(w.state, work.id, p);
+}
+/** Publishes a completed preview in the job's folder through the same durable job and file contract. */
+export function preview(w: Worker, work: Work, name: string): bool {
+    if (name === "" || name.includes("/") || name.includes("..")) { return false; }
+    let jobs = taken(w.state); let alive = false;
+    for (const i of range(0, jobs.length)) {
+        if (jobs[i].id !== work.id || finished(jobs[i])) { continue; }
+        jobs[i].preview = `/files/${work.id}/${name}`;
+        alive = !jobs[i].cancel;
+        persist(w.state.config.state, jobs[i]);
+    }
+    put(w.state, jobs);
+    return alive;
+}
+/** Keeps how `work` ended: the names of the output files that RUN made in work.dir, or its failure. */
+export function finish(w: Worker, work: Work, run: () => Vec<string> throws Failure): void {
+    let names: Vec<string> = [];
+    let failure: Option<Failure> = undefined;
+    try { names = run(); } catch (f) { failure = f; }
+    Profile.phase("idle");
+    endJob(w.state, work.id, names, failure);
+}
+/** Stops the server (requests in flight finish) and waits for its thread; `next` then gives none. */
+export function stop(w: Worker): void { w.state.closing.store(1); for (const t of w.server) { try { t.join(); } catch {} } }
+/** A failure of the job's own input: WORKER_INVALID_INPUT, status 400. */
+export function invalid(message: string): Failure {
+    return { code: WORKER_INVALID_INPUT, message: message, status: 400 };
+}
+/** A failure of the worker: `code` (the executor's own: WORKER_FAILED, WORKER_STORAGE, ...), status 500. */
+export function failed(code: string, message: string): Failure {
+    return { code: code, message: message, status: 500 };
+}
+/** Tells vok where `work` is: its `stage`, `step` of `total`. False once vok cancelled it, when the caller stops it and
+ * finishes it with failed(WORKER_CANCELLED, ...). */
+export function progress(w: Worker, work: Work, stage: string, step: i64, total: i64): bool {
+    return report(w, work, { stage: stage, step: step, total: total, remaining: 0 });
+}
+/** The longer side that a picture of a job is decoded to at least: a JPEG or PNG at the smallest scale (1/2, 1/4, 1/8)
+ * that keeps it, so a phone photo or a screenshot of any size is within the decoder's bounds. A model reads a picture
+ * at 4 megapixels at most, which 2048 covers. */
+export const PICTURE_SIDE: i64 = 2048;
+/** The pictures of field `key` of a job's input (one uploaded image, or a list of them), decoded to PICTURE_SIDE. */
+export function uploadedImages(input: JsonValue, key: string): Vec<Img.Image> throws Failure {
+    let out: Vec<Img.Image> = [];
+    const field = input.field(key);
+    let values = field.list();
+    if (field.get("$inputFile") !== undefined) { values = [field]; }
+    if (values.length === 0 && field.text() !== "") { throw invalid(`${key} must be uploaded images`); }
+    for (const v of values) {
+        const path = inputPath(v) ?? "";
+        if (path === "") { throw invalid(`${key} must be uploaded images`); }
+        let data: bytes = b"";
+        try { data = sys.readFile(path); } catch (e) { throw invalid(`${key}: ${e.reason()}`); }
+        try {
+            const i = Img.decode(data, PICTURE_SIDE);
+            out.push(i);
+        } catch (why) {
+            throw invalid(`${key}: ${why}`);
+        }
+    }
+    return out;
+}
+/** The seed of a job: its input's `seed` when 0 or more, else one from the clock below `bound`. */
+export function seed(input: JsonValue, bound: i64 = 4294967296): i64 {
+    const given = input.field("seed").integerOr(-1);
+    return given >= 0 ? given : i64(u64(sys.time()).wrappingMul(2654435761u) % u64(bound));
+}
+/** An executor that `serve` runs: its engine `M`, which it owns for the worker's life and lends to each call, so the
+ * engine keeps its state from one job to the next. `run` makes one job (it tells its progress with `progress` and
+ * gives the names of its outputs in work.dir, or fails); `after` follows each job (the tunings to save, the memory to
+ * give back); `live` answers each request of the streamed routes (Config.streams) before the next job. */
+export type Executor<M> = {
+    run: (m: mut M, w: Worker, work: Work) => Vec<string> throws Failure;
+    after: (m: mut M) => void;
+    live: (m: mut M, w: Worker, l: Live) => void;
+    // Runs before each wait; true when it has more to do at once (a realtime session), when the worker does not wait.
+    poll?: (m: mut M, w: Worker) => bool;
+    wake?: Task.Channel<i64>;
+    route?: (request: Http.Request, accepting: bool) => Option<Http.ReplyPlan> effects {io, fail};
+    activeCount?: Task.Atomic;
+    loadedModels?: Task.Cell<Vec<string>>;
+    // A route on the executor's thread: the worker's server is inline (Config.inline). Config.mostBody.
+    local?: LocalRoute;
+    mostBody?: i64;
+    // Gives the device memory back while no job runs (POST /v1/models/unload, VOK_WORKER_RELEASE_AFTER); the next job
+    // brings it back.
+    release?: (m: mut M) => void;
+};
+/** An executor with nothing after a job and no streamed routes. */
+export function executor<M>(run: (m: mut M, w: Worker, work: Work) => Vec<string> throws Failure): Executor<M> {
+    return { run: run, after: (m: mut M): void => {}, live: (m: mut M, w: Worker, l: Live): void => { endLive(l); } };
+}
+/** Serves `config`'s models on host:port, as `start`, and runs each job that giz sends, one at a time, with `e` on
+ * the engine in `engine`. The engine moves out of the cell for each call and back after it: no other copy holds what a
+ * job drops (the GPU blocks a request stages away stay taken while a copy lives). Each job's end and time is printed
+ * (the service's journal). It returns when the worker stops. */
+export function serve<M>(
+    name: string, host: string, port: i64, config: Config, engine: Ref<M>, e: Executor<M>
+): i64 throws string {
+    const after = parseInteger((sys.environment("VOK_WORKER_RELEASE_AFTER") ?? "").trim());
+    const serving: Config = {
+        ...config, route: e.route, externalActive: e.activeCount, loadedModels: e.loadedModels, wake: e.wake,
+        slotOnly: config.slotOnly ?? (sys.environment("VOK_WORKER_SLOT_ONLY") ?? "") === "1",
+        inline: e.local !== undefined, mostBody: e.mostBody,
+        release: e.release === undefined ? undefined : Option.some(after * 1000)
+    };
+    const w = try start(host, port, serving, (sys.environment("VOK_WORKER_AUTHORIZATION") ?? "").trim(), e.local);
+    console.log(`serving ${name} on ${w.port}`);
+    while (true) {
+        let m = Memory.take(engine);
+        const poller = e.poll;
+        const busy = poller !== undefined && poller!(m, w);
+        // A busy poller of an inline server lets the server's tasks run between its turns.
+        if (busy && e.local !== undefined) { Task.pause(); }
+        const n = waited(w, busy, poller !== undefined);
+        if (n.live.length > 0 && n.live[0].path === UNLOAD) {
+            const release = e.release;
+            if (release !== undefined && active(w.state) === 0) { release(m); Memory.collect(); Memory.reclaim(); }
+            endLive(n.live[0]); Memory.store(engine, m); continue;
+        }
+        if (n.live.length > 0) { e.live(m, w, n.live[0]); Memory.store(engine, m); continue; }
+        if (n.work.length === 0) {
+            Memory.store(engine, m);
+            // A poller that did work turns again at once; an idle one waited above for the wake of its route or sessions.
+            if (poller !== undefined && w.state.closing.load() === 0) { continue; }
+            break;
+        }
+        const work = n.work[0];
+        const began = Task.now();
+        let names: Vec<string> = [];
+        let failure: Option<Failure> = undefined;
+        try { names = e.run(m, w, work); } catch (f) { failure = f; }
+        // Each job's end is in the journal too: vok acknowledges a job and its folder goes with it.
+        if (failure === undefined) {
+            console.log(`job ${work.id} (${work.model}) done in ${Task.now() - began} ms${stagesOf(w.state, work.id)}`);
+        } else {
+            console.log(
+                `job ${work.id} (${work.model}) failed in ${Task.now() - began} ms: `
+                    + `${failure.code} ${failure.status} ${failure.message}`
+            );
+        }
+        endJob(w.state, work.id, names, failure);
+        e.after(m);
+        Memory.store(engine, m);
+    }
+    stop(w);
+    return 0;
+}
+/** The jobs, taken under the lock until `put` gives them back. */
+function taken(s: State): Vec<Record> { while (!s.lock.compareExchange(0, 1)) { Task.pause(); } return s.jobs.load(); }
+function put(s: State, jobs: Vec<Record>): void { s.jobs.store(jobs); s.lock.store(0); }
+
+// ---- The executor's side ----------------------------------------------------------------------------------------
+
+/** The jobs that wait in worker `w`'s queue, as Works (one whose input is not JSON is left out: its claim refuses
+ * it). A job that runs reads them to start their slow parts that need no GPU while the GPU works on it (an image
+ * job's prompts to a shared text encoder). */
+export function waiting(w: Worker): Vec<Work> {
+    const s = w.state;
+    const jobs = taken(s); put(s, jobs);
+    let out: Vec<Work> = [];
+    for (const r of jobs) {
+        if (r.status !== "queued") { continue; }
+        try {
+            const input = Json.parse(r.input);
+            const dir = `${s.config.state}/${r.id}`;
+            out.push({ id: r.id, operation: r.operation, model: r.model, input: input, dir: dir });
+        } catch { continue; }
+    }
+    return out;
+}
+/** The queued job of the model whose last job took least (a model with none first), the oldest of them, now
+ * processing; none when no job waits. A live act (a fraction of a second) goes before a 70 s body queued earlier. */
+function claim(s: State): Vec<Record> {
+    let jobs = taken(s); let out: Vec<Record> = [];
+    const took = s.took.load();
+    const rank = (r: Record): i64 => r.priority === "paid" ? 0 : 1;
+    const cost = (r: Record): i64 => { for (const t of took) { if (t.model === r.model) { return t.ms; } } return 0; };
+    let at: i64 = -1;
+    for (const i of range(0, jobs.length)) {
+        if (jobs[i].status !== "queued") { continue; }
+        if (
+            at < 0
+                || rank(jobs[i]) < rank(jobs[at])
+                || rank(jobs[i]) === rank(jobs[at])
+                    && (cost(jobs[i]) < cost(jobs[at]) || cost(jobs[i]) === cost(jobs[at]) && jobs[i].created < jobs[at].created)
+        ) { at = i; }
+    }
+    if (at >= 0) {
+        const running: Record = { ...jobs[at], status: "processing", stage: "initializing", started: sys.time() };
+        if (persist(s.config.state, running)) {
+            jobs[at] = running; out.push(running);
+        } else {
+            sys.printError(`worker: cannot mark job ${running.id} processing`);
+        }
+    }
+    put(s, jobs);
+    return out;
+}
+/** The output file whose JSON is the job's output itself (Record.result), its other files beside it. */
+export const OUTPUT_JSON = "output.json";
+/** Keeps how job `id` ended. */
+export function endJob(s: State, id: string, names: Vec<string>, ended: Option<Failure>): void {
+    let failure = ended; let result: Option<JsonValue> = undefined;
+    if (failure === undefined && names.includes(OUTPUT_JSON)) {
+        try { result = Json.parseBytes(sys.readFile(`${s.config.state}/${id}/${OUTPUT_JSON}`)); }
+        catch (e: string) { failure = failed("WORKER_FAILED", `${OUTPUT_JSON}: ${e}`); }
+    }
+    let jobs = taken(s);
+    for (const i of range(0, jobs.length)) {
+        if (jobs[i].id !== id) { continue; }
+        jobs[i].completed = sys.time();
+        if (failure === undefined) {
+            let output: Vec<string> = []; for (const n of names) { output.push(`/files/${id}/${n}`); }
+            jobs[i].status = "completed"; jobs[i].output = output; jobs[i].result = result; s.done.fetchAdd(1);
+        } else {
+            if (jobs[i].cancel) { jobs[i].status = "aborted"; s.aborted.fetchAdd(1); }
+            else {
+                jobs[i].status = "failed";
+                jobs[i].error = failure!.message;
+                jobs[i].code = failure!.code;
+                jobs[i].errorStatus = failure!.status;
+                s.failed.fetchAdd(1);
+            }
+        }
+        jobs[i].stage = jobs[i].status;
+        tallied(s, jobs[i], jobs[i].status);
+        if (!persist(s.config.state, jobs[i])) { sys.printError(`worker: cannot store the result of ${id}`); }
+    }
+    put(s, jobs);
+}
+/** Keeps job `id`'s progress; false once it is cancelled. */
+function update(s: State, id: string, p: Progress): bool {
+    let jobs = taken(s); let going = false;
+    for (const i of range(0, jobs.length)) {
+        if (jobs[i].id !== id) { continue; }
+        if (jobs[i].stage !== p.stage) {
+            const now = Task.now(); const at = jobs[i].stageAt;
+            if (at !== undefined) { jobs[i].stages = `${jobs[i].stages ?? ""}${jobs[i].stage} ${now - at}, `; }
+            jobs[i].stageAt = now;
+            Profile.phase(p.stage);
+        }
+        jobs[i].stage = p.stage; jobs[i].step = p.step; jobs[i].total = p.total; jobs[i].remaining = p.remaining;
+        going = !jobs[i].cancel;
+    }
+    put(s, jobs);
+    return going;
+}
+/** Where the time of job `id` went: " (STAGE MS, STAGE MS)" by the stages its executor reported, the last one to
+ * now; "" for a job that reported none. A slower build shows here which stage is slower. */
+function stagesOf(s: State, id: string): string {
+    let jobs = taken(s); let out = "";
+    for (const r of jobs) {
+        const at = r.stageAt;
+        if (r.id === id && at !== undefined) { out = ` (${r.stages ?? ""}${r.stage} ${Task.now() - at})`; }
+    }
+    put(s, jobs);
+    return out;
+}
+/** Removes the finished jobs that giz has not acknowledged in KEEP_MS, with their folders. */
+function forget(s: State): void {
+    let jobs = taken(s); let kept: Vec<Record> = []; const now = sys.time();
+    for (const r of jobs) {
+        if (finished(r) && r.completed > 0 && now - r.completed > KEEP_MS) {
+            try { sys.removeTree(`${s.config.state}/${r.id}`); } catch {}
+            continue;
+        }
+        kept.push(r);
+    }
+    put(s, kept);
+}
+function finished(r: Record): bool {
+    return r.status === "completed" || r.status === "failed" || r.status === "aborted";
+}
+
+// ---- In-flight state on disk ---------------------------------------------------------------------------------
+
+/** Writes job.json of `r` in its folder (its input and state). */
+function persist(state: string, r: Record): bool {
+    let f = fields(r, sys.time());
+    f.keys.push("input");
+    f.values.push({ kind: "string", value: r.input });
+    f.keys.push("cancel");
+    f.values.push({ kind: "boolean", value: r.cancel });
+    if (r.priority !== undefined && r.priority !== "") {
+        f.keys.push("priority");
+        f.values.push({ kind: "string", value: r.priority! });
+    }
+    try {
+        sys.replaceFile(
+            `${state}/${r.id}/job.json`, utf8(Json.stringify({ kind: "object", keys: f.keys, values: f.values }))
+        );
+        return true;
+    } catch { return false; }
+}
+/** The jobs that `state` holds: those that were processing failed by the restart. */
+function restored(state: string): Vec<Record> {
+    let out: Vec<Record> = [];
+    let entries: Vec<DirEntry> = sys.readDir(state).valueOr([]);
+    for (const e of entries) {
+        let job: Option<JsonValue> = undefined;
+        try { job = Json.parse(string(sys.readFile(`${state}/${e.name}/job.json`))); } catch {}
+        if (job === undefined) { continue; }
+        let r = recordOf(job);
+        if (r.status === "processing") {
+            r.status = "failed";
+            r.stage = "failed";
+            r.code = WORKER_INTERRUPTED;
+            r.error = "Worker restarted during processing.";
+            r.errorStatus = 500;
+            r.completed = sys.time();
+            if (!persist(state, r)) { sys.printError(`worker: cannot store the interruption of ${r.id}`); }
+        }
+        out.push(r);
+    }
+    return out;
+}
+function recordOf(j: JsonValue): Record {
+    const p = j.field("progress");
+    const o = j.field("output"); const result: Option<JsonValue> = o.kind === "object" ? Option.some(o) : undefined;
+    let output: Vec<string> = []; if (o.kind === "array") { for (const v of o.list()) { output.push(v.text()); } }
+    const ms = (key: string): i64 => { return i64(j.field(key).numberOr(0) * 1000); };
+    return {
+        id: j.field("id").text(),
+        operation: j.field("operation").text(),
+        model: j.field("model").text(),
+        input: j.field("input").text(),
+        status: j.field("status").text(),
+        priority: j.field("priority").text() === "paid" ? "paid" : "normal",
+        stage: p.field("stage").text(),
+        step: p.field("step").integerOr(0),
+        total: p.field("total").integerOr(0),
+        remaining: j.field("estimatedRemainingSeconds").numberOr(0),
+        output: output, result: result,
+        preview: j.field("previewUrl").text(),
+        error: j.field("error").text(),
+        code: j.field("errorCode").text(),
+        errorStatus: j.field("errorStatus").integerOr(0),
+        created: ms("createdAt"),
+        started: ms("startedAt"),
+        completed: ms("completedAt"),
+        acknowledged: j.field("deliveryAcknowledged").booleanOr(false), cancel: j.field("cancel").booleanOr(false)
+    };
+}
+
+// ---- The server's side --------------------------------------------------------------------------------------------
+
+type DetailError = { detail: string; };
+type DetailCode = { code: string; message: string; };
+type DetailCodedError = { detail: DetailCode; };
+/** FastAPI's error body: {"detail": message} or {"detail": {code, message}} with a code. */
+function problem(status: i64, code: string, message: string): Http.Response {
+    if (code === "") { return jsonReply({ detail: message } satisfies DetailError, status); }
+    return jsonReply({ detail: { code, message } } satisfies DetailCodedError, status);
+}
+/** A seconds field: null for 0 ms. */
+function seconds(ms: i64): JsonValue {
+    return ms === 0 ? { kind: "null" } : { kind: "number", value: f64(ms) / 1000 };
+}
+/** A job as giz reads it (wgp-api's JobView). */
+function view(r: Record, now: i64): JsonValue {
+    const f = fields(r, now);
+    return { kind: "object", keys: f.keys, values: f.values };
+}
+/** The names and values of view. */
+type Fields = { keys: Vec<string>; values: Vec<JsonValue>; };
+function fields(r: Record, now: i64): Fields {
+    const percent = r.total > 0 ? 100 * f64(r.step) / f64(r.total) : 0;
+    const progress = r.status === "queued" ? JsonValue.null() : { kind: "object", keys: [
+        "step", "total", "percentage", "message", "stage"
+    ], values: [
+        { kind: "number", value: f64(r.step) },
+        { kind: "number", value: f64(r.total) },
+        { kind: "number", value: percent },
+        { kind: "string", value: r.stage },
+        { kind: "string", value: r.stage }
+    ] };
+    const elapsed = r.started === 0 ? 0 : (r.completed > 0 ? r.completed : now) - r.started;
+    let output = JsonValue.null();
+    if (r.result !== undefined) { output = r.result!; } else if (r.output.length > 0) { output = Json.strings(r.output); }
+    const text = (v: string): JsonValue => { return v === "" ? { kind: "null" } : { kind: "string", value: v }; };
+    return { keys: ["id", "operation", "model", "status", "phase", "progress", "elapsedSeconds", "estimatedRemainingSeconds", "previewUrl", "output", "error", "errorCode",
+        "errorStatus",
+        "createdAt",
+        "startedAt",
+        "completedAt",
+        "deliveryAcknowledged"], values: [{ kind: "string", value: r.id },
+            {
+                kind: "string", value: r.operation
+            }, { kind: "string",
+                value: r.model }, { kind: "string",
+                    value: r.status }, { kind: "string",
+                        value: r.stage }, progress,
+            { kind: "number", value: f64(elapsed) / 1000 },
+            { kind: "number", value: r.remaining },
+            text(r.preview ?? ""),
+            output,
+            text(r.error),
+            text(r.code),
+            r.errorStatus === 0 ? { kind: "null" } : { kind: "number", value: f64(r.errorStatus) },
+            seconds(r.created),
+            seconds(r.started),
+            seconds(r.completed),
+            { kind: "boolean", value: r.acknowledged }] };
+}
+type WorkerRoute = (s: State, request: Http.Request, params: Http.Params) => Http.Response;
+type WorkerModelView = {
+    id: string;
+    operation: string;
+    runner: string;
+    artifact: JsonValue;
+    revision: string;
+    concurrency: i64;
+    residency: string;
+    ready: bool;
+    loaded: bool;
+};
+
+function intakeRoute(open: bool): WorkerRoute {
+    return (s: State, _req: Http.Request, _p: Http.Params): Http.Response => {
+        const jobs = taken(s);
+        if (s.accepting.load() !== (open ? 1 : 0)) { s.slotOffer.store(NO_SLOT); }
+        s.accepting.store(open ? 1 : 0);
+        put(s, jobs);
+        return jsonReply({ accepting: open });
+    };
+}
+
+const WORKER_ROUTER: Http.Router<WorkerRoute> = Http.router([
+    Http.Route<WorkerRoute>("GET", "/metrics", (s, _req, _p) => Metrics.reply(metrics(s))),
+    Http.Route<WorkerRoute>("GET", "/files/{name}", (s, _req, p) => file(s, "files", p.get("name"))),
+    Http.Route<WorkerRoute>("GET", "/files/{id}/{name}", (s, _req, p) => file(s, p.get("id"), p.get("name"))),
+    Http.Route<WorkerRoute>("GET", "/v1/health", (s, _req, _p) => jsonReply({ ready: s.accepting.load() === 1 })),
+    Http.Route<WorkerRoute>("GET", "/v1/queue", (s, _req, _p) => jsonReply(queueView(s))),
+    Http.Route<WorkerRoute>("POST", "/v1/intake/close", intakeRoute(false)),
+    Http.Route<WorkerRoute>("POST", "/v1/intake/open", intakeRoute(true)),
+    Http.Route<WorkerRoute>("GET", "/v1/models", (s, _req, _p) => {
+        let list: Vec<WorkerModelView> = [];
+        for (const model of s.config.models) {
+            list.push({
+                id: model.id,
+                operation: model.operation,
+                runner: "vok",
+                artifact: JsonValue.null(),
+                revision: s.config.revision ?? "",
+                concurrency: 1,
+                residency: s.config.loadedModels !== undefined ? "shared" : "preloaded",
+                ready: true,
+                loaded: s.config.loadedModels === undefined || s.config.loadedModels!.load().includes(model.id)
+            });
+        }
+        return jsonReply({ models: list });
+    }),
+    Http.Route<WorkerRoute>("POST", UNLOAD, (s, _req, _p) => {
+        if (active(s) > 0) { return problem(409, "", "Worker is active."); }
+        // The executor gives the memory back between jobs; the reply waits for it.
+        if (s.config.release !== undefined) {
+            const events = Task.crossing<bytes>(1);
+            if (!Task.trySend(s.live, { path: UNLOAD, body: b"", events: events })) {
+                return problem(429, WORKER_BUSY, "Worker is busy.");
+            }
+            Task.trySend(s.wake, 0);
+            Task.receive(events);
+            Task.close(events);
+        }
+        return jsonReply({ unloaded: true });
+    }),
+    Http.Route<WorkerRoute>("GET", "/v1/jobs/{id}", (s, req, p) => {
+        const id = p.get("id");
+        let first = "";
+        for (const x of s.jobs.load()) { if (x.id === id) { first = shown(x); } }
+        settled(s, id, waitOf(req), (r): bool => { return shown(r) !== first; });
+        return found(s, id, "");
+    }),
+    Http.Route<WorkerRoute>("DELETE", "/v1/jobs/{id}", (s, req, p) => found(s, p.get("id"), "cancel", queryOf(req).get("slot"))),
+    Http.Route<WorkerRoute>("POST", "/v1/jobs/{id}/ack", (s, _req, p) => found(s, p.get("id"), "ack"))
+])!;
+
+/** The answers but job submission (submit). */
+function answer(s: State, request: Http.Request, local: Option<LocalRoute>): Http.ReplyPlan {
+    if (!allowed(s, request)) {
+        return problem(401, "", "Unauthorized").plan();
+    }
+    // The route comes first: what it answers is its own (an API's model list, its metrics); the rest is the worker's.
+    if (local !== undefined) {
+        const reply = local(request, s.accepting.load() === 1);
+        if (reply !== undefined) { return reply; }
+    }
+    const route = s.config.route;
+    if (route !== undefined) {
+        const reply = route(request, s.accepting.load() === 1);
+        if (reply !== undefined) { return reply; }
+    }
+    const path = Http.pathOf(request); const m = request.method;
+    if (m === "POST" && (s.config.streams ?? []).includes(path)) { return streamed(s, path, request.body); }
+    if (m === "GET" && (s.config.streams ?? []).includes(path) && Http.isWebSocket(request)) { return socketed(s, path, request); }
+    try {
+        const matched = WORKER_ROUTER.resolve(request);
+        return matched.target(s, request, matched.params).plan();
+    } catch (res: Http.Response) {
+        return res.status === Http.STATUS_NOT_FOUND ? problem(404, "", "Not Found").plan() : res.plan();
+    }
+}
+/** The reply of a streamed route: the request waits for the executor, and each piece it sends is written as it comes
+ * (text/event-stream) until an empty one ends it. A failed write closes the channel: the executor's next piece is
+ * refused. */
+function streamed(s: State, path: string, body: bytes): Http.ReplyPlan {
+    if (s.accepting.load() !== 1) { return problem(503, "", "Intake is closed.").plan(); }
+    return { kind: "progressive", release: undefined, render: (exchange: mut Http.Exchange): bool throws Http.HttpError => {
+        // Enqueue into s.live only once progressive streaming actually runs so an aborted head never leaks a live slot.
+        if (s.accepting.load() !== 1) {
+            return Http.play(problem(503, "", "Intake is closed.").plan(), exchange);
+        }
+        const events = Task.crossing<bytes>(64);
+        if (!Task.trySend(s.live, { path: path, body: body, events: events })) {
+            Task.close(events);
+            return Http.play(problem(429, WORKER_BUSY, "Worker is busy.").plan(), exchange);
+        }
+        Task.trySend(s.wake, 0);
+        const head = [
+            ({ name: "content-type", value: "text/event-stream" } satisfies Http.Header),
+            { name: "cache-control", value: "no-cache" }
+        ];
+        try {
+            exchange.respond(200, head, Http.UNKNOWN_LENGTH);
+            while (true) {
+                const piece = Task.receive(events) ?? b"";
+                if (piece.length === 0) { break; }
+                exchange.write(piece);
+            }
+            return exchange.finish();
+        } finally {
+            Task.close(events);
+        }
+    } };
+}
+/** A two-way streamed route: a WebSocket whose messages go to the executor and whose pieces come back, one writer
+ * task sending them. The executor's end (an empty piece) or the peer's closes it; an empty message tells the executor
+ * that the peer left. */
+function socketed(s: State, path: string, request: Http.Request): Http.ReplyPlan {
+    if (s.accepting.load() !== 1) { return problem(503, "", "Intake is closed.").plan(); }
+    return Http.webSocket(request, "", (socket: mut Http.WebSocket): bool throws Http.HttpError => {
+        // Enqueue into s.live only after WebSocket upgrade succeeds so failed upgrades never stall the executor.
+        const events = Task.crossing<bytes>(64); const input = Task.crossing<bytes>(64);
+        if (s.accepting.load() !== 1 || !Task.trySend(s.live, { path: path, body: b"", events: events, input: input })) {
+            Task.close(events);
+            Task.close(input);
+            socket.close(1013, "");
+            return true;
+        }
+        Task.trySend(s.wake, 0);
+        const sending = socket;
+        const writer = Task.spawn((): bool => {
+            try {
+                while (true) {
+                    const piece = Task.receive(events) ?? b"";
+                    if (piece.length === 0) { break; }
+                    let failed = false;
+                    try { if (piece[0] === 0u) { sending.sendBytes(piece.slice(1, piece.length)); } else { sending.send(string(piece)); } } catch { failed = true; }
+                    if (failed) { break; }
+                }
+            } finally {
+                Task.close(events); sending.close(Http.CLOSE_NORMAL, "");
+            }
+            return true;
+        });
+        try {
+            while (true) {
+                let message: Option<Http.Message> = undefined;
+                try { message = socket.receive(); } catch { message = undefined; }
+                if (message === undefined) { break; }
+                if (message.data.length > 0 && !Task.send(input, message.data)) { break; }
+            }
+        } finally {
+            Task.trySend(input, b""); Task.close(input);
+            Task.close(events);
+            Task.ended(writer);
+        }
+        return true;
+    });
+}
+/** Jobs queued or processing. */
+function active(s: State): i64 {
+    const jobs = s.jobs.load(); let n: i64 = 0;
+    for (const r of jobs) { if (!finished(r)) { n += 1; } }
+    const externalCount = s.config.externalActive;
+    return n + (externalCount !== undefined ? externalCount.load() : 0);
+}
+/** The serial batch executor offers one slot for all its video models. Under the jobs' lock. */
+function offersSlots(c: Config): bool {
+    return (c.streams ?? []).length === 0 && !(c.inline ?? false) && c.externalActive === undefined
+        && c.models.some(m => m.operation.startsWith("video."));
+}
+function slot(s: State, jobs: Vec<Record>, issue: bool = false): string {
+    if (s.accepting.load() !== 1 || !offersSlots(s.config) || jobs.some(r => !finished(r))) { return ""; }
+    const now = Task.now();
+    const current = s.slotOffer.load();
+    if (current.until > now) { return current.key; }
+    if (!issue) { return ""; }
+    const key = hexEncode(randomBytes(16));
+    s.slotOffer.store({key, until: now + SLOT_MS});
+    return key;
+}
+type ModelQueue = { active: i64; pending: i64; capacity: i64; };
+type QueueView = {
+    ready: bool;
+    accepting: bool;
+    readyModels: Vec<string>;
+    loadedModels: Vec<string>;
+    active: i64;
+    pending: i64;
+    capacity: i64;
+    slot: string;
+    deliveryPending: i64;
+    oldestPendingAt: JsonValue;
+    models: Map<string, ModelQueue>;
+};
+function queueView(s: State): QueueView {
+    const jobs = taken(s);
+    const offer = slot(s, jobs, true);
+    const open = s.accepting.load() === 1;
+    put(s, jobs);
+    let processing: i64 = 0; let pending: i64 = 0; let delivery: i64 = 0; let oldest: i64 = 0;
+    for (const r of jobs) {
+        if (r.status === "processing") { processing += 1; }
+        if (r.status === "queued") { pending += 1; if (oldest === 0 || r.created < oldest) { oldest = r.created; } }
+        if (finished(r) && !r.acknowledged) { delivery += 1; }
+    }
+    const externalCount = s.config.externalActive;
+    if (externalCount !== undefined) { processing += externalCount.load(); }
+    let ids: Vec<string> = []; for (const model of s.config.models) { ids.push(model.id); }
+    // Each model's own load against its own capacity (claim and the 429 count a model's jobs alone).
+    let models: Map<string, ModelQueue> = new Map();
+    for (const id of ids) {
+        let a: i64 = 0; let p: i64 = 0;
+        for (const r of jobs) { if (r.model === id && r.status === "processing") { a += 1; } if (r.model === id && r.status === "queued") { p += 1; } }
+        models.set(id, { active: a, pending: p, capacity: s.config.capacity });
+    }
+    return {
+        ready: open,
+        accepting: open,
+        readyModels: ids,
+        loadedModels: s.config.loadedModels !== undefined ? s.config.loadedModels!.load() : ids,
+        active: processing,
+        pending: pending,
+        capacity: s.config.capacity,
+        slot: offer,
+        deliveryPending: delivery,
+        oldestPendingAt: seconds(oldest),
+        models: models
+    };
+}
+/** The Prometheus text of the worker (ml/worker's names). */
+function metrics(s: State): string {
+    const q = queueView(s);
+    // Each model's own jobs: every model the worker serves, and any other its jobs named.
+    let took = s.took.load();
+    for (const m of s.config.models) {
+        if (!took.some(t => t.model === m.id)) {
+            took.push({ model: m.id, ms: 0, operation: m.operation, completed: 0, failed: 0, aborted: 0, busy: 0 });
+        }
+    }
+    let lines = [
+        "# TYPE ml_service_worker_ready gauge", `ml_service_worker_ready ${q.ready ? 1 : 0}`,
+        "# TYPE ml_service_queue_active gauge", `ml_service_queue_active ${q.active}`,
+        "# TYPE ml_service_queue_pending gauge", `ml_service_queue_pending ${q.pending}`,
+        "# TYPE ml_service_queue_capacity gauge", `ml_service_queue_capacity ${q.capacity}`,
+        "# TYPE ml_service_jobs_total counter"
+    ];
+    for (const t of took) {
+        lines.push(`ml_service_jobs_total{model="${t.model}",status="completed"} ${t.completed}`);
+        lines.push(`ml_service_jobs_total{model="${t.model}",status="failed"} ${t.failed}`);
+        lines.push(`ml_service_jobs_total{model="${t.model}",status="aborted"} ${t.aborted}`);
+    }
+    lines.push("# TYPE ml_service_job_duration_seconds summary");
+    for (const t of took) {
+        const named = `model="${t.model}",operation="${t.operation}"`;
+        lines.push(`ml_service_job_duration_seconds_sum{${named}} ${f64(t.busy) / 1000}`);
+        lines.push(`ml_service_job_duration_seconds_count{${named}} ${t.completed + t.failed + t.aborted}`);
+    }
+    lines.push("# TYPE ml_service_model_loaded gauge");
+    for (const m of s.config.models) { lines.push(`ml_service_model_loaded{model="${m.id}"} 1`); }
+    return `${lines.join("\n")}\n`;
+}
+/** Waits until job ID is gone, DONE holds for it, or WAIT ms pass (30 s at most): a caller asks with waitMs and wakes at
+ * the job's next change instead of polling. */
+function settled(s: State, id: string, wait: i64, done: (r: Record) => bool): void {
+    const until = Task.now() + minI64(wait, 30000);
+    let seen = s.jobs.version();
+    while (Task.now() < until) {
+        let r: Option<Record> = undefined;
+        for (const x of s.jobs.load()) { if (x.id === id) { r = x; } }
+        if (r === undefined || done(r)) { return; }
+        seen = s.jobs.wait(seen, until - Task.now());
+    }
+}
+/** What a long poll of a job (GET waitMs) waits to see change. */
+function shown(r: Record): string { return `${r.status}/${r.stage}/${r.step}/${r.output.length}/${r.preview ?? ""}`; }
+/** Job `id` read, cancelled ("cancel") or acknowledged ("ack"). */
+function found(s: State, id: string, action: string, offer: string = ""): Http.Response {
+    let jobs = taken(s); let at: i64 = -1;
+    for (const i of range(0, jobs.length)) { if (jobs[i].id === id) { at = i; } }
+    if (at < 0) {
+        if (action === "cancel" && offer !== "" && offer === slot(s, jobs)) {
+            s.slotOffer.store(NO_SLOT);
+        }
+        put(s, jobs);
+        if (action === "cancel" && offer !== "") {
+            return problem(410, WORKER_SLOT_EXPIRED, "The execution slot is no longer available.");
+        }
+        if (action === "ack") {
+            return jsonReply({ id, status: "acknowledged" });
+        }
+        return problem(404, "", "Job not found.");
+    }
+    let reply = jsonReply(view(jobs[at], sys.time()));
+    if (action === "cancel") {
+        if (finished(jobs[at])) { reply = problem(409, "", "Job cannot be cancelled."); }
+        else {
+            let stopped: Record = {...jobs[at], cancel: true};
+            if (stopped.status === "queued") {
+                stopped.status = "aborted";
+                stopped.stage = "aborted";
+                stopped.completed = sys.time();
+            }
+            if (persist(s.config.state, stopped)) {
+                if (stopped.status === "aborted") {
+                    s.aborted.fetchAdd(1);
+                    tallied(s, stopped, "aborted");
+                }
+                jobs[at] = stopped;
+                reply = jsonReply(view(stopped, sys.time()));
+            } else {
+                reply = problem(500, "", "The job's stop could not be stored.");
+            }
+        }
+    }
+    if (action === "ack") {
+        if (!finished(jobs[at])) { reply = problem(409, "", "Only terminal jobs can be acknowledged."); }
+        else {
+            try {
+                sys.removeTree(`${s.config.state}/${id}`);
+                jobs[at].acknowledged = true;
+                reply = jsonReply(view(jobs[at], sys.time()));
+                jobs = jobs.filter(r => r.id !== id);
+            } catch { reply = problem(500, "", "The acknowledged job could not be removed."); }
+        }
+    }
+    put(s, jobs);
+    return reply;
+}
+/** Output `name` of job `id`. */
+function file(s: State, id: string, name: string): Http.Response {
+    if (id.includes("..") || name.includes("..") || name === "job.json" || name.startsWith("input")) {
+        return problem(404, "", "File not found.");
+    }
+    let body = b"";
+    try { body = sys.readFile(`${s.config.state}/${id}/${name}`); } catch {
+        return problem(404, "", "File not found.");
+    }
+    return { status: 200, headers: [{ name: "content-type", value: Http.mimeType(name) }], body };
+}
+/** Whether `request` may reach the worker: any where no credential is set; a /v1/ request only with the credential as its
+ * Authorization header, compared in a time that does not depend on where they differ. */
+function allowed(s: State, request: Http.Request): bool {
+    if (s.authorization === "" || !Http.pathOf(request).startsWith("/v1/")) { return true; }
+    const got = utf8(Http.header(request.headers, "authorization") ?? ""); const want = utf8(s.authorization);
+    let differ = got.length !== want.length ? 1 : 0;
+    for (const i of range(0, want.length)) { if ((i < got.length ? got[i] : 0u) !== want[i]) { differ |= 1; } }
+    return differ === 0;
+}
+/** POST /v1/jobs: the request (JSON, or a form whose files stream to disk), then the job, after waitMs at most. */
+function submit(s: State, exchange: mut Http.Exchange): bool throws Http.HttpError {
+    const upload = `${s.config.state}/upload-${hexEncode(randomBytes(8))}`;
+    // The folder is scratch on every way out: the job's files have moved, and one that stays costs only disk.
+    try { return admitted(s, exchange, upload); } finally { try { sys.removeTree(upload); } catch {} }
+}
+/** `submit` with the request's scratch folder `upload`, which the caller removes. */
+function admitted(s: State, exchange: mut Http.Exchange, upload: string): bool throws Http.HttpError {
+    const wait = waitOf(exchange.request);
+    const kind = (Http.header(exchange.request.headers, "content-type") ?? "").toLowerCase();
+    let request = JsonValue.null(); let files = new Map<string, Vec<string>>();
+    if (kind.startsWith("application/json")) {
+        const whole = exchange.whole();
+        try { request = Json.parse(string(whole.body)); } catch {
+            return exchange.send(problem(400, "", "Invalid worker request."));
+        }
+    } else if (kind.startsWith("multipart/form-data")) {
+        // A file that cannot be kept ends the request: a job never runs on part of an upload.
+        let unkept = "";
+        try { sys.makeDirectories(upload); } catch (why) { unkept = why.message(); }
+        let parser = exchange.multipart(
+            { parts: 1000, head: 8192, field: 16777216, file: MOST_INPUT, total: MOST_INPUT }
+        );
+        let name = ""; let path = ""; let field = b""; let received: i64 = 0;
+        while (true) {
+            const events = exchange.parts(parser);
+            if (events !== undefined) {
+                for (const ev of events) {
+                    switch (ev.kind) {
+                        case "start": {
+                            const part = ev.part;
+                            name = part.name; field = b"";
+                            if (name !== "request") {
+                                const filename = part.filename ?? name; const dot = filename.byteLastIndexOf(".");
+                                path = `${upload}/upload-${files.size}${dot > 0 ? filename.byteSlice(dot, filename.byteLength) : ""}`;
+                                files.set(name, [filename, part.contentType, path]);
+                            } break;
+                        }
+                        case "data": {
+                            const piece = ev.data;
+                            received += piece.length;
+                            if (name === "request") {
+                                field += piece;
+                            } else {
+                                if (unkept === "") { try { sys.appendFile(path, piece); } catch (why) { unkept = why.message(); } }
+                            } break;
+                        }
+                        case "end": {
+                            if (name === "request") { request = Json.parse(string(field)).valueOr(request); }
+                            name = ""; break;
+                        }
+                    }
+                }
+            } else { break; }
+        }
+        if (unkept !== "") {
+            sys.printError(`worker: an upload was not kept: ${unkept}`);
+            return exchange.send(problem(500, "", "The upload could not be stored."));
+        }
+    } else {
+        return exchange.send(problem(415, "", "Worker jobs require JSON or multipart form data."));
+    }
+    const operation = request.field("operation").text(); const model = request.field("model").text();
+    if (operation === "" || model === "") {
+        return exchange.send(problem(400, "", "Invalid worker request."));
+    }
+    let known = false;
+    for (const m of s.config.models) {
+        if (m.id !== model) { continue; }
+        known = true;
+        if (m.operation !== operation) {
+            return exchange.send(problem(400, "", `Model ${model} supports ${m.operation}, not ${operation}.`));
+        }
+    }
+    if (!known) {
+        return exchange.send(problem(400, "", `Unsupported model: ${model}`));
+    }
+    const key = request.field("idempotencyKey").text();
+    const id = key !== "" ? jobId(model, operation, key) : hexEncode(randomBytes(16));
+    const offer = request.field("slot").text();
+    if (offer !== "" && key === "") { return exchange.send(problem(400, "", "A slot requires an idempotency key.")); }
+    // The files the input names, now in the job's folder.
+    let missing = "";
+    const input = resolved(request.field("input"), files, `${s.config.state}/${id}`, missing);
+    if (missing !== "") {
+        return exchange.send(problem(400, "", `Missing input file: ${missing}`));
+    }
+    let jobs = taken(s);
+    for (const r of jobs) {
+        if (r.id === id) {
+            put(s, jobs);
+            return exchange.send(jsonReply(view(r, sys.time()), 202));
+        }
+    }
+    let refused: Http.Response = { status: 0, headers: [], body: b"" };
+    if (offer !== "" && offer !== slot(s, jobs)) {
+        refused = problem(410, WORKER_SLOT_EXPIRED, "The execution slot is no longer available.");
+    } else if (offer === "" && operation.startsWith("video.") && (s.config.slotOnly ?? false)) {
+        refused = problem(409, WORKER_SLOT_EXPIRED, "An execution slot is required.");
+    } else if (s.accepting.load() !== 1) { refused = problem(503, "", "Worker intake is closed."); }
+    else {
+        // Each model holds its own `capacity`: bodies queued for one model refused another model's acts (429).
+        let held: i64 = 0; for (const r of jobs) { if (!finished(r) && r.model === model) { held += 1; } }
+        if (held >= s.config.capacity) { refused = problem(429, WORKER_BUSY, "Worker has no available capacity."); }
+    }
+    if (refused.status !== 0) {
+        put(s, jobs);
+        return exchange.send(refused);
+    }
+    // A job whose inputs did not reach its folder is refused: it would run on files that are not there.
+    let moved = true;
+    try { sys.makeDirectories(`${s.config.state}/${id}`); } catch { moved = false; }
+    for (const name of files.keys()) {
+        const f = files.get(name)!;
+        if (moved) {
+            try {
+                if (offer !== "") {
+                    using file = sys.open(f[2], READ);
+                    if (!file.sync()) { moved = false; continue; }
+                }
+                sys.rename(f[2], `${s.config.state}/${id}/${inputName(f[2])}`);
+            } catch { moved = false; }
+        }
+    }
+    if (moved && offer !== "") {
+        try { using root = sys.directory(s.config.state); moved = root.sync(); }
+        catch { moved = false; }
+    }
+    if (!moved) {
+        try { sys.removeTree(`${s.config.state}/${id}`); } catch {}
+        put(s, jobs);
+        return exchange.send(problem(500, "", "The job's input files could not be kept."));
+    }
+    const priority = request.field("priority").text() === "paid" ? "paid" : "normal";
+    const r: Record = { id: id, operation: operation, model: model, input: Json.stringify(
+        input
+    ), status: "queued", priority: priority, stage: "queued", step: 0, total: 0, remaining: 0,
+        output: [],
+        error: "",
+        code: "",
+        errorStatus: 0,
+        created: sys.time(),
+        started: 0,
+        completed: 0,
+        acknowledged: false,
+        cancel: false };
+    const durable = persist(s.config.state, r);
+    if (!durable) {
+        // Atomic replacement can fail after rename. A visible journal is recoverable, so an expired offer must
+        // still return the job. The executor cannot run it until its processing state is durable.
+        let present = true;
+        try { void sys.readFile(`${s.config.state}/${id}/job.json`); }
+        catch (e) { present = e.code !== NOT_FOUND; }
+        if (!present) {
+            try { sys.removeTree(`${s.config.state}/${id}`); } catch {}
+            put(s, jobs);
+            return exchange.send(problem(500, "", "The job could not be stored."));
+        }
+    }
+    s.slotOffer.store(NO_SLOT);
+    jobs.push(r);
+    put(s, jobs);
+    Task.trySend(s.wake, 0);
+    if (!durable) { return exchange.send(problem(500, "", "The job's admission could not be confirmed.")); }
+    settled(s, id, wait, finished);
+    let last = r; for (const x of s.jobs.load()) { if (x.id === id) { last = x; } }
+    return exchange.send(jsonReply(view(last, sys.time()), 202));
+}
+/** The worker's stable job id for a request with an idempotency key. */
+export function jobId(model: string, operation: string, key: string): string {
+    return hexEncode(sha256(utf8(`${model}\u0000${operation}\u0000${key}`))).byteSlice(0, 32);
+}
+/** TEXT as a whole number, or 0 when it is not one. */
+function parseInteger(text: string): i64 { return wholeOf(text, I64_MAX) ?? 0; }
+/** The `waitMs` of the query of `request`: 0 when it has none, or it is not a number. */
+function waitOf(request: Http.Request): i64 {
+    return parseInteger(queryOf(request).get("waitMs"));
+}
+/** `input` with each {"$file": field} replaced by {"$inputFile": {name, contentType, path}} of its file in `dir`. */
+function resolved(input: JsonValue, files: Map<string, Vec<string>>, dir: string, missing: mut string): JsonValue {
+    switch (input.kind) {
+        case "object": {
+            const keys = input.keys; const values = input.values;
+            if (keys.length === 1 && keys[0] === "$file") {
+                const f = files.get(values[0].text());
+                if (f !== undefined) {
+                    const path = `${dir}/${inputName(f[2])}`;
+                    return { kind: "object", keys: ["$inputFile"], values: [
+                        {
+                            kind: "object",
+                            keys: ["name", "contentType", "path"],
+                            values: [
+                                { kind: "string", value: f[0] },
+                                { kind: "string", value: f[1] },
+                                { kind: "string", value: path }
+                            ]
+                        }
+                    ] };
+                } else { missing = values[0].text(); return { kind: "null" }; }
+            }
+            let out: Vec<JsonValue> = []; for (const v of values) { out.push(resolved(v, files, dir, missing)); }
+            return { kind: "object", keys, values: out };
+        }
+        case "array": {
+            const items = input.items;
+            let out: Vec<JsonValue> = [];
+            for (const v of items) { out.push(resolved(v, files, dir, missing)); }
+            return { kind: "array", items: out };
+        }
+        case "null": { return input; }
+        case "boolean": { return input; }
+        case "number": { return input; }
+        case "string": { return input; }
+    }
+}
+/** The name in a job's folder of an upload at `path` (upload-N.ext there: input-N.ext). */
+function inputName(path: string): string {
+    const base = path.byteSlice(path.byteLastIndexOf("/") + 8, path.byteLength);
+    return `input-${base}`;
+}
+/** The path of an input file ({"$inputFile": {...}}) of a job's input; none for any other value. */
+export function inputPath(value: JsonValue): Option<string> {
+    const f = value.get("$inputFile");
+    if (f !== undefined) { return f.field("path").text(); } else { return undefined; }
+}
+
+// ---- The caller --------------------------------------------------------------------------------------------------
+/** One named multipart input file sent to a worker. */
+export type Upload = { field: string; filename: string; media: string; data: bytes; };
+
+/** The reply of `method` to `address` with authorization `token` (none when ""), its status 2xx, or why it did not
+ * succeed. */
+function opened(
+    method: string, address: string, token: string, kind: string, body: bytes
+): Http.Incoming throws string {
+    const at = Http.url(address);
+    if (at === undefined) { throw `Invalid worker URL: ${address}`; }
+    let headers = [({ name: "content-type", value: kind } satisfies Http.Header)];
+    if (token !== "") { headers.push({ name: "authorization", value: token }); }
+    let incoming = TLS.openUrl(at, { method, path: at.target, headers, body }).mapErr(e => e.message);
+    const status = incoming.status;
+    if (status >= 200 && status < 300) { return incoming; }
+    let detail = "";
+    try { detail = string(incoming.restUpTo(MOST_INPUT)); } catch (e) { incoming.dispose(); throw e.message; }
+    incoming.dispose();
+    throw `Worker HTTP ${status}: ${detail.length > 512 ? detail.slice(0, 512) : detail}`;
+}
+/** The body of `method` to `address` with authorization `token` (none when ""), or why it did not succeed. */
+function sent(
+    method: string, address: string, token: string, kind: string, body: bytes
+): bytes throws string {
+    let incoming = opened(method, address, token, kind, body);
+    let data: bytes = b"";
+    // An output file may be as large as an upload (the PLY of a 3D object, a long video).
+    try { data = incoming.restUpTo(MOST_INPUT); } catch (e) { incoming.dispose(); throw e.message; }
+    incoming.dispose();
+    return data;
+}
+function replied(
+    method: string, address: string, token: string, kind: string, body: bytes
+): JsonValue throws string {
+    return Json.parseBytes(sent(method, address, token, kind, body)).mapErr(e => e.message);
+}
+/** A MODEL that the server at ADDRESS runs. */
+export type Remote = { model: string; address: string; };
+/** NAME as MODEL@ADDRESS, a model that a server at ADDRESS runs (giz's inference worker, or an OpenAI API's /v1): the
+ * two; none for any other name. */
+export function remote(name: string): Option<Remote> {
+    const at = name.indexOf("@http");
+    if (at <= 0) { return undefined; }
+    return { model: name.slice(0, at), address: name.slice(at + 1, name.length) };
+}
+/** Reads a file of a job (a path its state names) for `call`'s TAKE. */
+export type Get = (path: string) => bytes throws string;
+/** The first output file of a completed job: TAKE of `call` for a job that makes one file. */
+export function first(state: JsonValue, get: Get): bytes throws string {
+    const outputs = state.field("output").list();
+    if (outputs.length === 0) { throw "Worker completed without a media file"; }
+    return get(outputs[0].text());
+}
+/** The worker's address without its last "/", or why it is not one. */
+function baseOf(address: string): string throws string {
+    const root = address.trim();
+    if (!root.startsWith("http://") && !root.startsWith("https://")) {
+        throw "Worker URL must begin with http:// or https://";
+    }
+    if (root.includes("?") || root.includes("#")) { throw "Worker URL must be an origin or base path"; }
+    return root.endsWith("/") ? root.slice(0, root.length - 1) : root;
+}
+/** Asks the streamed route `path` (Config.streams) of the worker at `address` with the JSON `body`, and gives `each`
+ * the data of each event of the reply as it comes, until the reply ends or `each` answers false. */
+export function stream(
+    address: string, token: string, path: string, body: bytes, each: (data: string) => bool
+): void throws string {
+    let incoming = opened("POST", `${baseOf(address)}${path}`, token, "application/json", body);
+    try {
+        while (true) {
+            const e = incoming.event().mapErr(x => x.message);
+            if (e === undefined || !each(e.data)) { break; }
+        }
+    } finally { incoming.dispose(); }
+}
+/** The build of the worker at ADDRESS that serves MODEL (its revision in GET /v1/models: its program file's SHA-256);
+ * "" when it names none. What a job made there is made again by that build alone. */
+export function revisionOf(address: string, token: string, model: string): string throws string {
+    const listed = replied("GET", `${baseOf(address)}/v1/models`, token, "application/json", b"");
+    for (const m of listed.field("models").list()) { if (m.field("id").text() === model) { return m.field("revision").text(); } }
+    return "";
+}
+/** Runs one `operation` of `model` on the worker at `address` with `input` and `files`. WATCH sees each state of the job
+ * (the answer of its POST, then each change, by GET waitMs) and cancels it by answering false; after MOST ms (five
+ * minutes unless given) it is cancelled too. TAKE makes the answer of the completed job from its final state, reading its files with GET. The job
+ * is acknowledged after TAKE, and after any failure. */
+export function call<T>(
+    address: string, token: string, operation: string, model: string, input: JsonValue,
+    files: Vec<Upload>, watch: (state: JsonValue) => bool, take: (state: JsonValue, get: Get) => T throws string,
+    most: i64 = 300000
+): T throws string {
+    const base = baseOf(address);
+    const payload = JsonValue.object(
+        ["operation", "model", "input"],
+        [JsonValue.string(operation), JsonValue.string(model), input]
+    );
+    let parts: Vec<Http.FormPart> = [{
+        part: { name: "request", filename: undefined, contentType: "application/json" },
+        data: utf8(Json.stringify(payload))
+    }];
+    for (const f of files) {
+        parts.push({ part: { name: f.field, filename: f.filename, contentType: f.media }, data: f.data });
+    }
+    const form = Http.encodeMultipart(parts);
+    let state = try replied("POST", `${base}/v1/jobs?waitMs=30000`, token, form.contentType, form.body);
+    const id = state.field("id").text();
+    if (id === "" || id.includes("/") || id.includes("..")) { throw "Worker returned an invalid job ID"; }
+    const job = `${base}/v1/jobs/${id}`;
+    const until = Task.now() + most;
+    let stopped = ""; let status = state.field("status").text();
+    while (true) {
+        if (stopped === "" && (!watch(state) || Task.now() >= until)) {
+            stopped = Task.now() >= until ? `Worker job exceeded ${most / 1000} s` : "cancelled";
+            try { sent("DELETE", job, token, "application/json", b""); } catch {}
+        }
+        if (status === "completed" || status === "failed" || status === "aborted" || status === "cancelled") { break; }
+        state = try replied("GET", `${job}?waitMs=30000`, token, "application/json", b"");
+        status = state.field("status").text();
+    }
+    const get = (path: string): bytes throws string => {
+        if (!path.startsWith(`/files/${id}/`) || path.includes("..")) {
+            throw "Worker returned an invalid output path";
+        }
+        return try sent("GET", `${base}${path}`, token, "application/octet-stream", b"");
+    };
+    if (stopped === "cancelled") { stopped = `cancelled (${status})`; }
+    else if (stopped === "" && status !== "completed") {
+        stopped = `Worker ${state.field("errorCode").text()}: ${state.field("error").text()}`;
+    }
+    // The ack frees the job's outputs, so it runs only after take has read them, and on every way out.
+    try {
+        if (stopped === "") { return try take(state, get); }
+    } finally {
+        try { sent("POST", `${job}/ack`, token, "application/json", b"{}"); } catch {}
+    }
+    throw stopped;
+}

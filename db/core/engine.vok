@@ -1,0 +1,2889 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: a catalog of tables and named objects over one log, with transactions, commit,
+// checkpoint and recovery. It is a plain value owned by one writer task (database.vok), which
+// runs every request in turn.
+//
+// Transactions are optimistic, as FoundationDB's: one reads at a snapshot, buffers its writes
+// (its own reads see them) and records what it read (keys, index entries, whole tables, lock
+// names); commit is one serial step that fails with `conflict` when a later commit wrote
+// something it read, and otherwise applies its writes at the next timestamp and appends them to
+// the log as one record. A commit becomes visible to new snapshots and is acknowledged after the
+// sync that covers it (`sync`), so many commits share one sync. A failed log write or sync stops
+// the engine (`failed`): it refuses all work until it is reopened and recovers from the log.
+//
+// On disk: MANIFEST (the catalog, the segments with their deletion state, the objects, and the
+// LSN where replay starts), seg-<id> files, and the log files. A checkpoint starts a new log
+// file, flushes every delta into segments (merging them when there are many), writes the new
+// segment files, replaces the manifest, and only then removes the log files and segments it no
+// longer names. A crash at any point leaves a manifest whose log replay restores every
+// acknowledged commit.
+import {Dir, IoError, osError, NOT_FOUND, READ, WRITE, CREATE, TRUNCATE, IO_FAILURE} from "vok/system";
+import * as Memory from "vok/memory";
+import {} from "./codec.vok";
+import {writeU32LE, writeU64LE, unsigned, radix, lowerHex, parseRadix} from "vok/text";
+import {
+    Value,
+    Schema,
+    IndexDef,
+    DecodeCredit,
+    decodeCredit,
+    writeValue,
+    writeRow,
+    writeSchema,
+    schemaWireSize,
+    valueWireSize,
+    encodeTuple,
+    keyOfRow
+} from "@vok/model/value";
+import {
+    Reader,
+    reader,
+    fileReader,
+    fileReaderResources,
+    checksumAppend,
+    checksumFinish,
+    ReadResources,
+    readResources,
+    EncodedParts,
+    encodedParts,
+    writeText,
+    writeBlob,
+    seal,
+    unseal
+} from "@vok/storage/codec";
+import {
+    Log,
+    CommitRange,
+    CommitCursor,
+    GroupWriter,
+    Opened,
+    openLog,
+    frameHeadParts,
+    LogOpeningError,
+    OpeningCleanup,
+    openingCleanup,
+    cutLog
+} from "./log.vok";
+import {
+    Disk,
+    File,
+    PageCache,
+    Resources,
+    ResourcePolicy,
+    resourcePolicy,
+    resources,
+    ResourceContext,
+    ResourceLease,
+    pageCacheContext,
+    TempPages,
+    tempPagesContext,
+    diskOf,
+    nowhere,
+    nowhereFile,
+    quotaDisk,
+    Quota,
+    LOG_AHEAD_BYTES
+} from "@vok/storage/disk";
+import {
+    Table,
+    TableImage,
+    Span,
+    StoredScan,
+    StoredBlock,
+    Part,
+    Merged,
+    compaction,
+    INF,
+    PAGE,
+    indexValues,
+    BuiltRun,
+    endedOf
+} from "./table.vok";
+import {joinRuns, joinBytes} from "./tablejoin.vok";
+import {OrderedEntry} from "@vok/storage/ordered";
+import {Segment, ColdHome, ColdMeter, coldMeter, openCold, encode, decode, coldRoom, roomReserve} from "./segment.vok";
+import {Column, sortedConcat} from "@vok/model/core/column";
+import {readHistory} from "./history.vok";
+import * as Journal from "./journal.vok";
+import * as JournalPosition from "vok/journal";
+
+import {DbError, dbError, ErrorKind, ioError} from "@vok/model/error";
+import {Meter} from "./metrics.vok";
+import {KeptStats, encodeStats, decodeStats} from "./stats.vok";
+import {I64_MAX} from "vok/math";
+import {Spec, specOf} from "./vector.vok";
+import * as Task from "vok/task";
+import {} from "./engineprepared.vok";
+import {} from "./enginecatalog.vok";
+import {} from "./enginetx.vok";
+import {} from "./enginewrite.vok";
+import {} from "./enginelog.vok";
+import {} from "./engineopen.vok";
+import {} from "./enginecheckpoint.vok";
+import {} from "./enginecold.vok";
+import {} from "./enginebackup.vok";
+import {} from "./enginechunked.vok";
+import {} from "./enginecontext.vok";
+import {} from "./engineshipped.vok";
+import {} from "./enginescan.vok";
+import {} from "./enginesizes.vok";
+/** An I/O result as the engine's: a refusal of memory or space is a limit (ioError), which a stored scan meets with a
+ * smaller block and a plan with less state; any other cause is an I/O failure. Every refusal was an I/O failure, so a
+ * scan of ClickBench Q16 at 10M rows failed its first block ("stored row acquisition: not enough memory") instead of
+ * halving it while a hash held the statement's memory. An index read mapped its refusal to an I/O failure itself, so
+ * it never read with fewer bytes, and pgml.predict under three hash grants failed for memory the statement had. */
+export function ioFault(e: IoError): DbError {
+    const limit = ioError(e);
+    if (limit.code === ({ kind: "limit" } satisfies ErrorKind)) { return limit; }
+    return dbError({ kind: "io" }, e.message());
+}
+
+/** A change a transaction makes, as buffered and as logged. `schema` creates a table or
+ * replaces its schema (rows are kept: columns are only added at the end); `object` defines a
+ * named object of a kind (a view's SQL, a sequence's next value), or removes it when the text
+ * is empty. */
+export type Op =
+    | { kind: "put"; table: string; row: Vec<Value>; }
+    | { kind: "delete"; table: string; key: Value; }
+    | { kind: "schema"; schema: Schema; }
+    | { kind: "drop"; table: string; }
+    | { kind: "object"; of: string; name: string; text: string; };
+
+/** What a transaction read, checked at commit. */
+export type Read =
+    | { kind: "key"; table: string; key: Value; }
+    | { kind: "entry"; table: string; index: string; values: Vec<Value>; }
+    | { kind: "scan"; table: string; }
+    | { kind: "catalog"; revision: i64; }
+    | { kind: "quiescent"; };
+
+/** `isolation`: "serializable" (a commit checks every read), "repeatable" (one snapshot; a
+ * commit checks only that no other commit changed a row it writes or a unique index entry it
+ * relies on since: snapshot isolation, PostgreSQL's REPEATABLE READ) or "committed" (READ
+ * COMMITTED: as repeatable, but each statement reads a new snapshot, `refresh`). Writes lock
+ * the rows they change (`lockRows`). `checks`: reads every level validates (a foreign key's
+ * parent or children), so a child and the removal of its parent do not both commit. */
+export type Tx = {
+    id: i64;
+    snapshot: i64;
+    ops: Ops;
+    reads: Vec<Read>;
+    locks: Vec<string>;
+    /** `catalog`: the transaction created, altered or dropped a table, so its lookups check its own ops.
+     * `own` indexes `ops` so a lookup of the transaction's own writes is one probe, not a scan (a scan
+     * per row made a 200,000-row INSERT ... SELECT take minutes): "r" table SOH key gives the latest
+     * put or delete of a row, "s" table the latest schema or drop, "x" table the latest drop, "c" table
+     * that the table's schema changed, "w" table that the transaction wrote rows of it, "k" table the key after
+     * the largest integer key it wrote since any drop. `unique` lists the keys written with each unique index value
+     * (table SOH index SOH values); such a key may hold other values since. */
+    catalog: bool;
+    own: Vec<Own>;
+    unique: Map<bytes, Vec<Value>>;
+    isolation: string;
+    checks: Vec<Read>;
+    /** Its growth was decided before its commit (a server's own upkeep, a standby's apply), so the commit does not hold it
+     * to the quota again. */
+    admitted: bool;
+};
+/** A transaction with nothing done yet. */
+export function emptyTx(id: i64, snapshot: i64): Tx {
+    return {
+        id: id,
+        snapshot: snapshot,
+        ops: emptyOps(),
+        reads: [],
+        locks: [],
+        catalog: false,
+        own: [],
+        unique: new Map<bytes, Vec<Value>>(),
+        isolation: "serializable",
+        checks: [],
+        admitted: false
+    };
+}
+
+/** Transaction writes use the log's encoding once, rather than a union and allocated row
+ * per write. Offsets keep own-write lookups and savepoints independent of row width. `values`: the first DECODED_OPS ops
+ * as pushed, which `at` gives without decoding them again (the journal of a KV group decoded each SET it had just encoded).
+ * `keys`: the write key of each op as noteOp found it (a name of "" where it found none), which writeKey gives while its
+ * table keeps the key columns it was found by: a shipped write set's keys were decoded from its rows again at adoption,
+ * for each lock and at commit (6% of the engine's thread under TPC-C). Only the first `decodes` (DECODED_OPS) are kept:
+ * a batch of key mutations (HotBatch) keeps none, as only its record reads them, and a pass's hundreds of decoded rows
+ * outgrew the cache (a KV SET missed it 94 times, Redis 7). */
+export type Ops = {
+    encoded: EncodedParts;
+    offsets: Vec<i64>;
+    length: i64;
+    revision: i64;
+    values: Vec<Op>;
+    keys: Vec<KeptKey>;
+    decodes: i64;
+};
+export function emptyOps(): Ops {
+    return { encoded: encodedParts(), offsets: [], length: 0, revision: 1, values: [], keys: [], decodes: DECODED_OPS };
+}
+/** A write key and the key columns of the schema it was found by (Ops.keys). */
+type KeptKey = { name: string; key: Value; columns: Vec<i64>; };
+/** The key of ROW, op I's row at SCHEMA: the kept one (Ops.keys) while SCHEMA has its key columns. */
+export function Ops.keyOf(self: Ops, i: i64, schema: Schema, row: Vec<Value>): Value {
+    if (i < self.keys.length && self.keys[i].name === schema.name && self.keys[i].columns === schema.keys) {
+        return self.keys[i].key;
+    }
+    return keyOfRow(schema, row);
+}
+/** Keeps KEY, found by SCHEMA, as the write key of op I. */
+export function Ops.keep(self: mut Ops, i: i64, key: Value, schema: Schema): void {
+    // As `values`: a load of a million rows would keep a key for each, which only small transactions look up again.
+    if (i >= self.decodes) { return; }
+    while (self.keys.length < i) { self.keys.push({ name: "", key: { kind: "null" }, columns: [] }); }
+    const kept: KeptKey = { name: schema.name, key: key, columns: schema.keys };
+    if (self.keys.length === i) { self.keys.push(kept); } else { self.keys[i] = kept; }
+}
+// Exhaustion refuses before modifying encoded writes; zero permanently fences this Tx.
+export function Ops.canMutate(self: mut Ops): bool {
+    if (self.revision <= 0 || self.revision === INF) { self.revision = 0; return false; }
+    return true;
+}
+export function Ops.requireMutation(self: mut Ops): bool throws DbError {
+    if (!self.canMutate()) {
+        throw dbError(
+            { kind: "limit" }, "transaction operation revision exhausted; rollback and begin a new transaction"
+        );
+    }
+    return true;
+}
+export function Ops.push(self: mut Ops, op: Op): void {
+    if (!self.canMutate()) { return; }
+    self.offsets.push(self.encoded.length);
+    let tail = self.encoded.takeTail();
+    writeOp(tail, op);
+    self.encoded.putTail(tail);
+    if (self.values.length === self.length && self.length < self.decodes) { self.values.push(op); }
+    self.length += 1;
+    self.revision += 1;
+}
+/** Ops.push of the put into table NAME of a row of WIDTH columns whose record is RECORD (writeRow): the operation carries
+ * it as it is, so a key mutation encodes its row once, for its table and its operation (Engine.mutate). The Ops keep no
+ * decoded operations (a key mutation batch's, Engine.heat): there is no Value row to keep. */
+export function Ops.pushPut(self: mut Ops, name: string, width: i64, record: bytes): void {
+    assert(self.decodes === 0);
+    if (!self.canMutate()) { return; }
+    self.offsets.push(self.encoded.length);
+    let tail = self.encoded.takeTail();
+    writePutHead(tail, name, width);
+    tail += record;
+    self.encoded.putTail(tail);
+    self.length += 1;
+    self.revision += 1;
+}
+export function Ops.byteLength(self: Ops): i64 { return self.encoded.length; }
+/** Chunk payloads, their two-word carriers and the operation offset directory. */
+export function Ops.retainedBytes(self: Ops): i64 {
+    return self.encoded.length + self.encoded.data.length * 16 + self.offsets.length * 8;
+}
+/** Admission precedes writeOp allocation. The original value/schema codecs own sizing;
+ * buffered native batches include their offset directory in the selected byte credit. */
+export function operationWireSize(op: Op, limit: i64): Option<i64> {
+    if (limit < 1) { return undefined; } let size: i64 = 1;
+    switch (op.kind) {
+        case "put": {
+            const name = op.table; const row = op.row;
+            if (name.byteLength > 4294967295 || row.length > 4294967295 || name.byteLength > limit - 9) {
+                return undefined;
+            }
+            size = 9 + name.byteLength;
+            for (const value of row) {
+                const next = valueWireSize(value, limit - size);
+                if (next === undefined) { return undefined; }
+                size += next;
+            } break;
+        }
+        case "delete": {
+            const name = op.table; const key = op.key;
+            if (name.byteLength > 4294967295 || name.byteLength > limit - 5) { return undefined; }
+            size = 5 + name.byteLength;
+            const next = valueWireSize(key, limit - size);
+            if (next === undefined) { return undefined; }
+            size += next; break;
+        }
+        case "schema": {
+            const schema = op.schema;
+            const next = schemaWireSize(schema, limit - 1);
+            if (next === undefined) { return undefined; }
+            size += next; break;
+        }
+        case "drop": {
+            const name = op.table;
+            if (name.byteLength > 4294967295 || name.byteLength > limit - 5) { return undefined; }
+            size = 5 + name.byteLength; break;
+        }
+        case "object": {
+            const kind = op.of; const name = op.name; const text = op.text;
+            size = 13;
+            for (const value of [kind, name, text]) {
+                if (value.byteLength > 4294967295 || value.byteLength > limit - size) { return undefined; }
+                size += value.byteLength;
+            } break;
+        }
+    }
+    if (size > limit) { return undefined; } return size;
+}
+export function operationBatch(): Ops { return emptyOps(); }
+/** Whether OP fits this batch within MAXOPERATIONS operations and MAXBYTES of payload and offsets: the one rule of a
+ * batch's bound, which its caller asks before it pushes. A caller that counted the payload alone kept filling a batch past
+ * what pushBounded takes: a DELETE of many rows by a text key failed with "one row exceeds a bulk chunk". */
+export function Ops.fits(self: Ops, op: Op, maxOperations: i64, maxBytes: i64): bool {
+    if (
+        maxOperations < 1
+            || maxBytes < 8
+            || self.length >= maxOperations
+            || self.length > maxBytes / 8
+            || self.encoded.length > maxBytes - self.length * 8 - 8
+    ) { return false; }
+    return operationWireSize(op, maxBytes - self.encoded.length - (self.length + 1) * 8) !== undefined;
+}
+export function Ops.pushBounded(self: mut Ops, op: Op, maxOperations: i64, maxBytes: i64): bool throws DbError {
+    if (!self.fits(op, maxOperations, maxBytes)) {
+        throw dbError({ kind: "limit" }, "an operation exceeds its batch's row/byte credit");
+    }
+    self.requireMutation();
+    self.push(op);
+    return true;
+}
+export function Ops.reader(self: Ops, i: i64): Reader {
+    assert(i >= 0 && i < self.length);
+    const at = self.offsets[i];
+    let end = self.encoded.length;
+    if (i + 1 < self.length) { end = self.offsets[i + 1]; }
+    return self.encoded.reader(at, end - at);
+}
+/** Appends the encoding of ops FROM.. to OUT as it is: a shipped write set decoded each op and encoded it again. */
+function Ops.writeFrom(self: Ops, out: mut bytes, from: i64): void {
+    if (from < self.length) {
+        const at = self.offsets[from];
+        self.encoded.copyTo(out, at, self.encoded.length - at);
+    }
+}
+export function Ops.at(self: Ops, i: i64): Op {
+    assert(i >= 0 && i < self.length);
+    if (i < self.values.length) { return self.values[i]; }
+    let r = self.reader(i);
+    const op = readOp(r); assert(!r.bad && r.done()); return op;
+}
+export function Ops.truncate(self: mut Ops, n: i64): void {
+    if (n === self.length) { return; }
+    if (!self.canMutate()) { return; }
+    self.encoded.truncate(self.offsets[n]);
+    self.offsets = self.offsets.slice(0, n);
+    self.length = n;
+    self.revision += 1;
+    if (self.values.length > n) { self.values = self.values.slice(0, n); }
+    if (self.keys.length > n) { self.keys = self.keys.slice(0, n); }
+}
+/** The table a put or delete writes, else "" (only its name is read). */
+export function Ops.nameAt(self: Ops, i: i64): string {
+    let r = self.reader(i); const tag = r.byte(); if (tag !== 1u && tag !== 2u) { return ""; } return r.text();
+}
+/** The tables TX drops (DROP, TRUNCATE): their rows are not locked or checked against later commits, as none of
+ * them can meet another transaction's (the drop removes what the table holds when the commit applies, and every
+ * row TX writes after it is new). TRUNCATE and a load into the table were a lock probe and a check per row. */
+export function droppedIn(tx: Tx): Vec<string> {
+    let out: Vec<string> = [];
+    for (const o of tx.own) { if (o.drop >= 0) { out.push(o.name); } }
+    return out;
+}
+/** Reads only a write's key for conflict and lock checks; the payload stays encoded. */
+type WriteKey = { name: string; key: Value; };
+export function Ops.writeKey(self: Ops, i: i64, names: Map<string, i64>, tables: Vec<Table>): WriteKey {
+    if (i < self.keys.length && self.keys[i].name !== "") {
+        const kept = self.keys[i];
+        const t2 = names.get(kept.name);
+        if (t2 !== undefined) {
+            if (tables[t2].schema.keys === kept.columns) { return { name: kept.name, key: kept.key }; }
+        }
+    }
+    let r = self.reader(i);
+    const tag = r.byte();
+    if (tag !== 1u && tag !== 2u) { return { name: "", key: { kind: "null" } }; }
+    const name = r.text();
+    if (tag === 2u) { return { name: name, key: r.value() }; }
+    const t = names.get(name);
+    if (t !== undefined) {
+        const schema = tables[t].schema;
+        const width = r.count(1);
+        let through: i64 = 0; for (const c of schema.keys) { if (c > through) { through = c; } }
+        let values: Vec<Value> = [];
+        for (const c of range(0, through + 1)) {
+            if (c < width) { values.push(r.value()); } else { values.push(schema.columns[c].fill); }
+        }
+        return { name: name, key: keyOfRow(schema, values) };
+    } else { return { name: "", key: { kind: "null" } }; }
+}
+/** What a transaction did to one table: the op of each key it wrote last (integer keys apart,
+ * as a string key cost a third of an insert), and the positions of its last write, DROP and
+ * CREATE or ALTER (-1 for none) and the next key it allocates in a table it created. `defined` is the schema of its op at
+ * `schema` when that op is a CREATE or ALTER, decoded once: Engine.schemaIn decoded it from the ops for every row a
+ * transaction wrote after its TRUNCATE (pgbench -i). */
+export type Own = {
+    name: string;
+    ints: Map<i64, i64>;
+    keys: Map<bytes, i64>;
+    defined: Vec<Schema>;
+    write: i64;
+    drop: i64;
+    schema: i64;
+    changed: i64;
+    next: i64;
+    /** Whether some key was written twice (Own.note): without, no row op of the table reads an earlier one (journalOpsAt). */
+    rewritten: bool;
+    /** The committed table the transaction reads under this name since it renamed that table to it (Engine.moveTables),
+     * else "". */
+    base: string;
+};
+export function slotOf(tx: Tx, name: string): i64 {
+    for (const i of range(0, tx.own.length)) { if (tx.own[i].name === name) { return i; } }
+    return -1;
+}
+function slotFor(tx: mut Tx, name: string): i64 {
+    const at = slotOf(tx, name);
+    if (at >= 0) { return at; }
+    tx.own.push(
+        {
+            name: name,
+            ints: new Map<i64, i64>(),
+            keys: new Map<bytes, i64>(),
+            defined: [],
+            write: -1,
+            drop: -1,
+            schema: -1,
+            changed: -1,
+            next: 1,
+            rewritten: false,
+            base: ""
+        }
+    );
+    return tx.own.length - 1;
+}
+export function Own.at(self: Own, key: Value): i64 {
+    if (key.kind === "int") { return self.ints.get(key.v) ?? -1; }
+    return self.keys.get(encodeTuple([key])) ?? -1;
+}
+function Own.note(self: mut Own, key: Value, i: i64): void {
+    if (key.kind === "int") { if (!self.ints.set(key.v, i)) { self.rewritten = true; } return; }
+    if (!self.keys.set(encodeTuple([key]), i)) { self.rewritten = true; }
+}
+/** Whether `tx` dropped `name`, wrote rows of it, or created or altered it. */
+export function ownDropped(tx: Tx, name: string): bool {
+    const at = slotOf(tx, name);
+    return at >= 0 && tx.own[at].drop >= 0;
+}
+export function ownWrote(tx: Tx, name: string): bool {
+    const at = slotOf(tx, name);
+    return at >= 0 && tx.own[at].write >= 0;
+}
+export function ownChanged(tx: Tx, name: string): bool {
+    const at = slotOf(tx, name);
+    return at >= 0 && tx.own[at].changed >= 0;
+}
+/** Whether TX did anything to table NAME (a row, its schema, a drop or a rename): a read of any other table sees only
+ * committed rows, so its fast paths (windows, zone maps, late reads) hold whatever else TX wrote. */
+export function ownTouched(tx: Tx, name: string): bool { return slotOf(tx, name) >= 0; }
+function uniqueAt(name: string, index: string, values: Vec<Value>): bytes {
+    return utf8(`${name}\u0001${index}\u0001`) + encodeTuple(values);
+}
+/** The index of the transaction's latest put or delete of `key` after any drop of the table; -1 for none. */
+export function ownAt(tx: Tx, name: string, key: Value): i64 {
+    if (tx.ops.length === 0) { return -1; }
+    const o = slotOf(tx, name);
+    if (o < 0) { return -1; }
+    const at = tx.own[o].at(key);
+    if (at < tx.own[o].drop) { return -1; }
+    return at;
+}
+/** Whether TX wrote the row of KEY in table NAME, or may have: a write it did not index (Own.rewritten), or a drop. */
+export function ownsRow(tx: Tx, name: string, key: Value): bool {
+    const o = slotOf(tx, name);
+    return o >= 0 && (tx.own[o].rewritten || tx.own[o].drop >= 0 || ownAt(tx, name, key) >= 0);
+}
+/** The keys the transaction wrote with `values` in unique index `index` of `name` (maybe changed since). */
+export function ownUnique(tx: Tx, name: string, index: string, values: Vec<Value>): Vec<Value> {
+    let none: Vec<Value> = [];
+    return tx.unique.get(uniqueAt(name, index, values)) ?? none;
+}
+export function noteOp(tx: mut Tx, i: i64, op: Op, schema: Option<Schema>): void {
+    switch (op.kind) {
+        case "put": {
+            const n = op.table; const row = op.row;
+            const s2 = schema;
+            if (s2 !== undefined) {
+                // A row of an older width goes unnoted: its key may repeat unseen, so the table counts as rewritten.
+                if (row.length !== s2.columns.length) {
+                    const o = slotFor(tx, n);
+                    tx.own[o].rewritten = true;
+                    return;
+                }
+                const key = keyOfRow(s2, row);
+                tx.ops.keep(i, key, s2);
+                const o = slotFor(tx, n);
+                tx.own[o].note(key, i);
+                tx.own[o].write = i;
+                // The next key of a table the transaction created (Engine.allocate).
+                if (s2.keys.length === 1 && i > tx.own[o].drop) {
+                    const matched = row[s2.keys[0]];
+                    switch (matched.kind) {
+                        case "int": {
+                            const v = matched.v;
+                            if (v < I64_MAX && v + 1 > tx.own[o].next) { tx.own[o].next = v + 1; }
+                            break;
+                        }
+                        case "null": { break; }
+                        case "float": { break; }
+                        case "text": { break; }
+                        case "boolean": { break; }
+                        case "vector": { break; }
+                        case "decimal": { break; }
+                        case "blob": { break; }
+                        case "temporal": { break; }
+                    }
+                }
+                for (const def of s2.indexes) {
+                    if (!def.unique) { continue; }
+                    const at = uniqueAt(n, def.name, indexValues(def, row));
+                    let none: Vec<Value> = [];
+                    let keys = tx.unique.get(at) ?? none;
+                    keys.push(key);
+                    tx.unique.set(at, keys);
+                }
+            } else { const o = slotFor(tx, n); tx.own[o].rewritten = true; } break;
+        }
+        case "delete": {
+            const n = op.table;
+            const k = op.key;
+            const o = slotFor(tx, n);
+            tx.own[o].note(k, i);
+            tx.own[o].write = i;
+            break;
+        }
+        case "schema": {
+            const s = op.schema;
+            const o = slotFor(tx, s.name);
+            tx.own[o].schema = i;
+            tx.own[o].changed = i;
+            tx.own[o].defined = [s]; break;
+        }
+        case "drop": {
+            const n = op.table;
+            const o = slotFor(tx, n);
+            tx.own[o].schema = i;
+            tx.own[o].drop = i;
+            tx.own[o].next = 1;
+            tx.own[o].defined = []; break;
+        }
+        // Objects as tables: a routine or trigger the transaction defined is found in one probe.
+        case "object": {
+            const ty = op.of; const n = op.name; const text = op.text;
+            const o = slotFor(tx, `\u0001${ty}\u0001${n}`);
+            tx.own[o].schema = i;
+            tx.own[o].defined = [];
+            // A rename: the new name reads the committed table, and the old name is gone as after a DROP.
+            if (ty === RENAME_KIND) {
+                const from = slotOf(tx, n);
+                let base = n; if (from >= 0 && tx.own[from].base !== "") { base = tx.own[from].base; }
+                tx.own[slotFor(tx, text)].base = base;
+                noteOp(tx, i, { kind: "drop", table: n }, undefined);
+                tx.own[slotOf(tx, n)].base = "";
+            } break;
+        }
+    }
+}
+/** Undoes the ops of `tx` from `n` on (a failed statement, ROLLBACK TO SAVEPOINT). */
+export function Engine.truncate(self: Engine, tx: mut Tx, n: i64): void {
+    // A statement that replaced the transaction (Conn.bulkLoad after a TRUNCATE of an empty table) leaves fewer ops.
+    if (tx.ops.length <= n) { return; }
+    tx.ops.truncate(n);
+    self.reindex(tx);
+}
+/** Rebuilds the index of `tx`'s ops: the catalog ops first, then rows under the schema their
+ * table has at the end, as the transaction reads them. */
+export function Engine.reindex(self: Engine, tx: mut Tx): void {
+    tx.own = []; tx.unique = new Map<bytes, Vec<Value>>();
+    for (const i of range(0, tx.ops.length)) {
+        let r = tx.ops.reader(i);
+        if (r.byte() !== 1u) { noteOp(tx, i, tx.ops.at(i), undefined); }
+    }
+    for (const i of range(0, tx.ops.length)) {
+        const op = tx.ops.at(i);
+        switch (op.kind) {
+            case "put": { const n = op.table; const s = self.schemaIn(tx, n); noteOp(tx, i, op, s); break; }
+            case "delete": { break; }
+            case "schema": { break; }
+            case "drop": { break; }
+            case "object": { break; }
+        }
+    }
+}
+export function isPut(op: Op): bool {
+    switch (op.kind) {
+        case "put": { return true; }
+        case "delete": { break; }
+        case "schema": { break; }
+        case "drop": { break; }
+        case "object": { break; }
+    }
+    return false;
+}
+
+/** One committed row image: a written row, or a removed row (deleted). */
+export type FeedRow = { table: string; key: Value; deleted: bool; lsn: i64; row: Vec<Value>; };
+
+/** The name of the database a single server serves (current_database()). */
+export const DATABASE_NAME = "giz";
+export type Engine = {
+    dir: Disk;
+    log: Log;
+    names: Map<string, i64>;
+    tables: Vec<Table>;
+    /** Objects by kind and name ("view\u0001v"). */
+    objects: Map<string, string>;
+    /** The last timestamp given to a commit, and the last one made durable and visible. */
+    clock: i64;
+    committed: i64;
+    /** The log end through which the log file is synced; below log.end when a write deferred
+     * its sync (writeWithStorage), as Redis's appendfsync everysec and no do. */
+    syncedEnd: i64;
+    /** The clock through which commits are durable: every commit at or below it is in the synced log. A reply that
+     * saw the engine at clock c leaves only once durable reaches c (the server holds it). */
+    durable: i64;
+    /** Snapshots stop at `durable` (a server that syncs the log in the background): a commit shows only once it is
+     * durable, as in PostgreSQL, so a reply that read it never waits for a sync. Else they stop at `clock`. */
+    durableReads: bool;
+    /** The log syncs apart from the commits (a server's loop under durableReads, which syncs it in a task of its own and
+     * shares one sync among the commits that came meanwhile): a native commit writes its frames (commitLog) and its reply
+     * waits for that sync, so the loop never waits for the disk. Else a commit syncs the log itself. */
+    syncsApart: bool;
+    nextSegment: i64;
+    nextTx: i64;
+    /** Open transactions' snapshots: versions they may see are kept. */
+    open: Map<i64, i64>;
+    /** Framed records not yet written to the log, in pieces: small commits share one, a large
+     * commit's ops are a piece of their own rather than a copy (Engine.queue). */
+    pending: Vec<bytes>;
+    /** Only value coordinates cross snapshots. The arena and resource scope stay on its actor. */
+    pendingStored: Option<PendingRange>;
+    /** What keeps the tables within memory (EngineCold), one slot so the Engine stays small to copy. */
+    cold: Vec<EngineCold>;
+    /** Why the engine stopped, or "". */
+    failed: string;
+    /** Rows the tables gained or ended since the last checkpoint, which starts one when large: a version written over in
+     * place (Table.overwrite) adds none, so 2M SETs of 100k keys started no checkpoint for their rows. */
+    changed: i64;
+    /** Named locks to the transaction holding each, and transactions to the lock each waits for. */
+    holders: Map<string, i64>;
+    /** The prepared transactions this engine holds, by gid (PREPARED). */
+    prepared: Map<string, Tx>;
+    /** What the prepared transactions hold until they end: each row they write (rowLock) and each entry of a unique
+     * index their rows take (entryHold), to the gid. A commit of another transaction that meets one fails (validateReserved),
+     * so COMMIT PREPARED cannot fail for a row or a key. Empty when nothing is prepared. */
+    reserved: Map<string, string>;
+    waits: Map<i64, string>;
+    /** Locks freed since the server last woke their waiters. */
+    released: i64;
+    /** Commit boundaries that changes() reads have passed (sequence, WAL offset after it): a
+     * cache keyed by position, so a reader resumes its WAL scan there. Never a second feed. */
+    changeMarks: Ref<Vec<ChangeMark>>;
+    /** The notes of published objects that readers of whole commits found in the log (notesFrom): a cache by LSN. */
+    catalogNotes: Ref<NoteCache>;
+    /** Counts committed changes to tables, indexes and views: a plan made at one count holds
+     * until it moves (the session's plan cache). */
+    catalog: i64;
+    /** The commit of the last catalog change or settled segment (one begin for all its rows, so a snapshot before it
+     * sees none of them): no view at an earlier durable commit is published (durableView). */
+    viewFloor: i64;
+    /** A reading engine (a forwarding loop's, a lane's): the sequence of the published view it holds (0: none), and the
+     * lowest one its open transactions may still read (Engine.viewPin). */
+    viewSeq: i64;
+    viewLow: i64;
+    /** The wall clock (ms since 1970) the next commit records, for recovery to a point in time;
+     * 0 records none. The session sets it from its statement's time. */
+    wall: i64;
+    /** Where the log's closed files are copied (archiveLogsIn) before a checkpoint may remove
+     * them, the start LSN of the first file not copied yet, and why the last copy failed. */
+    archive: Option<Disk>;
+    archivedTo: i64;
+    archiveError: string;
+    /** The LSN of the manifest on disk. */
+    manifestLsn: i64;
+    /** The bytes the last checkpoint wrote (Done.bytes): the next one waits for as many bytes of log (checkpointDue). */
+    checkpointBytes: i64;
+    /** ANALYZE took statistics since the last checkpoint: the next one is due now, so they outlive a restart. Taken with no
+     * change of data, they were lost, and a reopen planned on the ones before. */
+    analyzed: bool;
+    /** The owner runs checkpoints off the writer (planCheckpoint, runCheckpoint on a thread,
+     * finishCheckpoint) once `changed` reaches CHECKPOINT_ROWS; sync leaves them to it. */
+    background: bool;
+    /** The most the merges of a checkpoint may take, in bytes (capMerges); -1 for none. */
+    mergeCap: i64;
+    /** The least rows of a piece of a join (JOIN_PIECE_ROWS; Engine.capPieces). */
+    pieceRows: i64;
+    /** A standby applies the primary's log (receive) and refuses commits. */
+    standby: bool;
+    /** The name current_database() gives: under vokdb cluster each database's own (--database), else DATABASE_NAME. */
+    database: string;
+    /** The retention cursor survives restart; a fresh live ACK must certify durable receipt. */
+    slots: Map<i64, ReplicationSlot>;
+    /** The directory a superuser's queries read files from (model/source.vok: FROM 'x.parquet', read_csv), as
+     * PostgreSQL's pg_read_server_files; none: no file is readable. */
+    files: Option<Dir>;
+    history: string;
+    /** The journal's scratch (JournalWork), one slot so the Engine stays small to copy. */
+    journalWork: Vec<JournalWork>;
+    /** The quota of the database's files (quotaStorage), none without one. */
+    quota: Option<DbQuota>;
+    /** The counters (db/core/metrics.vok). */
+    metrics: Meter;
+    /** Key mutations applied and not yet in a commit record (Engine.mutate), one slot so the Engine stays small to copy. */
+    hot: Vec<HotBatch>;
+};
+
+/* A commit record (framed) for SHARD's log, at SEQUENCE. */
+/** `verified`: the last log frame a journal read verified. `shippedBefore`: the before-images a shipped write set brought
+ * for transaction `shippedTx`'s ops (Engine.adoptShipped), which its journal takes instead of reading each key again
+ * (journalOpsAt). */
+type JournalWork = {shippedTx: i64; shippedBefore: Vec<Option<Vec<Value>>>;};
+
+/** Checkpoint when this many rows changed since the last one. */
+export const CHECKPOINT_ROWS: i64 = 1000000;
+/** Checkpoint when the log since the last one reaches this many bytes: it bounds what a reopen replays. 400k KV SETs (59 MB)
+ * changed fewer rows than CHECKPOINT_ROWS, and a restart replayed them all in 3.4 s where Redis took 0.2 s (2026-10-17). It is
+ * Redis's auto-aof-rewrite-min-size: at 16 MB, SET at P=16 checkpointed twice a second, and the loop waited 30 ms on the
+ * syncs of each (2026-10-31). */
+export const CHECKPOINT_LOG_BYTES: i64 = 67108864;
+/** Whether a checkpoint is due: CHECKPOINT_ROWS changed rows or CHECKPOINT_LOG_BYTES of log since the last one, and at least
+ * as many log bytes as the last one wrote, so checkpoints write at most what the log took, as Redis rewrites its AOF once it
+ * doubled. */
+export function Engine.checkpointDue(self: Engine): bool {
+    if (self.analyzed) { return true; }
+    // The checkpoint after one that ended at the memory limit (Engine.leanCheckpoint) is due once the process is back
+    // above the reserve: the plan that failed counted the changes as checkpointed, and with no new write the log
+    // stayed, and the merges and joins that wait for it (Engine.joinDue) with it.
+    if (self.cold[0].lean && coldRoom() >= Memory.reserveBytes()) { return true; }
+    const logged = self.log.end - self.manifestLsn;
+    if ((self.changed >= CHECKPOINT_ROWS || logged >= CHECKPOINT_LOG_BYTES) && logged >= self.checkpointBytes) { return true; }
+    return self.runCount() >= self.cold[0].runsSeen + JOIN_AT;
+}
+/** A key run under this many rows is small: it joins its small neighbours. Half a load's run (LOAD_ROWS): a run of a
+ * load that is nearly full (115,659 rows of 41 columns, 152 MB to join) counted as small, two of them fitted no
+ * checkpoint's room, and the 608 such runs of a table had been rewritten in pairs to no gain. */
+export const SMALL_RUN_ROWS: i64 = 65536;
+/** The key runs of T that a checkpoint joins next (ids), and whether they are runs whose key ranges meet. One rule for
+ * the checkpoint's plan and for pg_stat_vokdb_tables. */
+type JoinChoice = { ids: Vec<i64>; meeting: bool; };
+export function joinChoice(t: Table): JoinChoice {
+    // The runs that lack a vector index's graph, so that the join gets one graph; else small runs apart from the others.
+    let joins = t.joinableRuns(0, GRAPH_RUN_ROWS, true);
+    if (joins.length === 0) { joins = t.joinableRuns(SMALL_RUN_ROWS, FLUSH_ROWS, false); }
+    if (joins.length > 0) { return { ids: joins, meeting: false }; }
+    // Else runs whose key ranges meet join into runs with keys apart: each read of a key searched every one of them. A
+    // table with an index keeps them: the install moves each row's entries one at a time on this thread (300K rows:
+    // 6 s, --fast).
+    if (t.schema.indexes.length > 0) { return { ids: [], meeting: false }; }
+    joins = t.tieredRuns();
+    return { ids: joins, meeting: joins.length > 0 };
+}
+/** The rows of a piece of a join of PARTS: what ROOM bytes hold (joinBytes), at most GRAPH_RUN_ROWS and at least its
+ * floor. The floor is FLOOR rows (JOIN_PIECE_ROWS), or what a sixteenth of the memory limit holds where that is fewer
+ * (JOIN_LEAST_ROWS at least). A join is made whatever the checkpoint's room, a piece at a time: a table whose runs
+ * never join is the worse failure, and joinRuns gives up before a piece that the process has no room for. A piece is
+ * also at most what a scan reads back in one WINDOW of bytes (half the data budget, coldFits; 0: no bound), at eight
+ * bytes a value: a larger segment sends each scan of it to the stored path, a row at a time. */
+export const JOIN_PIECE_ROWS: i64 = 131072;
+/** The most rows of a join of runs that meet in a checkpoint on the server's loop (Engine.planCheckpoint). */
+export const INLINE_JOIN_ROWS: i64 = 4194304;
+const JOIN_LEAST_ROWS: i64 = 4096;
+export function joinPieceRows(parts: Vec<Part>, width: i64, room: i64, floor: i64, window: i64): i64 {
+    const one = joinBytes(parts, width, JOIN_LEAST_ROWS, true) / JOIN_LEAST_ROWS;
+    if (one <= 0) { return floor; }
+    let least = floor; const most = Memory.limitBytes() / 16 / one;
+    if (most < least) { least = most > JOIN_LEAST_ROWS ? most : JOIN_LEAST_ROWS; }
+    let rows = room / one > least ? room / one : least;
+    if (window > 0 && width > 0 && window / (8 * width) < rows) {
+        rows = window / (8 * width) > JOIN_LEAST_ROWS ? window / (8 * width) : JOIN_LEAST_ROWS;
+    }
+    return rows > GRAPH_RUN_ROWS ? GRAPH_RUN_ROWS : rows;
+}
+/** What pg_stat_vokdb_tables shows of a table: its rows in segments (key runs too: without them a table of 35M rows
+ * showed 1.2M), its segments and key runs, the runs under SMALL_RUN_ROWS
+ * rows, the runs whose keys meet the run before them in key order, the rows ended for every snapshot, and the join its
+ * next checkpoint makes ("", "small N" or "ordered N" runs). */
+export type RunFacts = {
+    name: string; rows: i64; segments: i64; runs: i64; small: i64; meeting: i64; ended: i64; indexes: i64; next: string;
+};
+export function Engine.runFacts(self: Engine): Vec<RunFacts> {
+    let out: Vec<RunFacts> = []; const oldest = self.oldest();
+    for (const t of self.tables) {
+        let small: i64 = 0;
+        for (const run of t.runs) { if (t.segments[t.positions.get(run.id)!].rows < SMALL_RUN_ROWS) { small += 1; } }
+        const chosen = joinChoice(t);
+        let next = ""; if (chosen.ids.length > 0) { next = `${chosen.meeting ? "ordered" : "small"} ${chosen.ids.length}`; }
+        out.push({
+            name: t.schema.name, rows: t.storedRows() - t.delta.rows, segments: t.segments.length, runs: t.runs.length, small: small,
+            meeting: t.meetingRuns(), ended: t.endedRows(oldest), indexes: t.schema.indexes.length, next: next
+        });
+    }
+    return out;
+}
+/** Caps the bytes the merges of a checkpoint may take (a test seam: the room below a pair); -1 lifts the cap. */
+export function Engine.capMerges(self: mut Engine, bytes: i64): void { self.mergeCap = bytes; }
+/** Sets the least rows of a piece of a join (a test seam: a join of few rows in several pieces). */
+export function Engine.capPieces(self: mut Engine, rows: i64): void { self.pieceRows = rows; }
+/** A checkpoint is due when the tables hold this many more key runs than its last plan saw: a checkpoint is what joins
+ * runs, and a load writes its rows to a file, not to the log. Statements that each load one run (an upsert of a few
+ * thousand rows, heavy for a small statement credit) left a million rows between two checkpoints: 980 runs of a
+ * 37,000-row table, each searched by every read, and the server stopped at its limit. */
+const JOIN_AT: i64 = 16;
+/** The bytes the merges and joins of a checkpoint may take now, all tables together: a quarter of the cells' budget, and
+ * at most what the process has free and the cells can give back above the reserve (the memory that statements hold is
+ * not theirs to take); none for a lean checkpoint. One rule for the plan and for whether a checkpoint is due. */
+export function Engine.mergeRoom(self: Engine): i64 {
+    let room = self.cold[0].budget > 0 ? self.cold[0].budget / 4 : self.shareBytes();
+    if (self.cold[0].budget > 0) {
+        const free = coldRoom() + self.cold[0].meter.held.load() - roomReserve(self.cold[0].budget);
+        if (free < room) { room = free > 0 ? free : 0; }
+    }
+    if (self.mergeCap >= 0 && room > self.mergeCap) { room = self.mergeCap; }
+    if (self.cold[0].lean) { room = 0; }
+    return room;
+}
+/** The parts of T that a checkpoint with ROOM bytes merges next (Table.mergeParts), none when T has too few segments
+ * beside its runs and too few ended rows. TIGHT: the store is at its quota, and any ended row is worth a merge. */
+export function Engine.mergeChoice(self: Engine, t: Table, room: i64, oldest: i64, tight: bool): Vec<Part> {
+    const ended = t.endedRows(oldest);
+    const alone = (ended >= MERGE_ENDED_ROWS || (tight && ended > 0)) && ended * 2 >= t.segmentRows();
+    if (t.segments.length - t.runs.length > MERGE_AT || alone) { return t.mergeParts(room, self.shareBytes(), oldest, alone); }
+    return [];
+}
+/** Whether a checkpoint is due only to merge segments or join key runs: the last one made some (or none ran since the
+ * open) and a table still has some to make in the room there is now. A checkpoint gives its room to the tables in turn
+ * (Engine.planCheckpoint), and one was due only after a million changed rows, 64 MB of log or 16 new runs: the 645 runs of
+ * a table loaded in files of 52,000 rows stayed for days, and on a server that wrote little, 2,760 segments and the
+ * versions ended in them stayed after its first checkpoint (2026-12-02). A server's loop asks this beside checkpointDue,
+ * so the work goes on until none is left, one checkpoint at a time on its thread; a checkpoint that made nothing ends
+ * it. Work that stopped for want of room (Merged.short, a checkpoint that ended at the memory limit) is owed and waits
+ * for room: what a join asks before a piece and a piece beside it (JOIN_WAIT_ROOM sixteenths of the limit), twice that
+ * after each such checkpoint, and after JOIN_WAITS of them in a row it waits for the next checkpoint that writes. Left
+ * undone, the 1,171 runs of a load at a 300 MB limit stayed after the statements that pressed the memory had ended;
+ * asked again at once, a join past the memory fails at each checkpoint, a log file each. */
+const JOIN_WAIT_ROOM: i64 = 3;
+const JOIN_WAITS: i64 = 3;
+export function Engine.joinDue(self: mut Engine): bool {
+    if (!self.cold[0].joinDebt || self.cold[0].lean) { return false; }
+    if (self.cold[0].leans > 0) {
+        const need = (Memory.limitBytes() / 16 * JOIN_WAIT_ROOM) << (self.cold[0].leans > 2 ? 2 : self.cold[0].leans - 1);
+        if (coldRoom() + self.cold[0].meter.held.load() < need) { return false; }
+    }
+    const room = self.mergeRoom(); const oldest = self.oldest(); const tight = !self.fits(0);
+    for (const t of self.tables) {
+        if (room > 0 && self.mergeChoice(t, room, oldest, tight).length > 0) { return true; }
+        if (t.runs.length >= 2 && joinChoice(t).ids.length > 0) { return true; }
+    }
+    self.cold[0].joinDebt = false;
+    return false;
+}
+/** What a finished checkpoint leaves owed (Engine.joinDue): JOINED, it installed a merge or a join, and more may be
+ * left; OWED, it was one that made none after the memory limit (Engine.leanCheckpoint), or a merge or a join of it
+ * stopped for want of room. */
+export function Engine.joinOwed(self: mut Engine, joined: bool, owed: bool): void {
+    if (joined) { self.cold[0].leans = 0; self.cold[0].joinDebt = true; return; }
+    if (owed) { self.cold[0].leans += 1; }
+    self.cold[0].joinDebt = owed && self.cold[0].leans <= JOIN_WAITS;
+}
+/** The key runs of all tables. */
+export function Engine.runCount(self: Engine): i64 {
+    let runs: i64 = 0; for (const t of self.tables) { runs += t.runs.length; }
+    return runs;
+}
+/** A commit turns a table's delta of this many rows into a column segment (in memory; the log
+ * keeps it durable until the next checkpoint writes it): queries read a delta row by row, 100
+ * times slower than a segment (10M loaded rows: 5 s per query before, 50 ms after). */
+export const FLUSH_ROWS: i64 = 524288;
+/** Merge a table's segments when it has more than this many. */
+export const MERGE_AT: i64 = 8;
+/** Merge a table's segments, which drops the versions no snapshot reads (compaction), when at least this many of their
+ * rows ended and they are at least half of them: 400k KV SETs over 100k keys kept 300k ended versions in memory and in
+ * every restart (2026-10-17). At its quota a store merges any segment whose rows ended for half: wide rows held their
+ * room past the delete and the checkpoint, below this many, and the store took no write again (Engine.fits). */
+export const MERGE_ENDED_ROWS: i64 = 65536;
+/** A standby's slot: the log it still needs (RETAINED), its fresh confirmation (CONFIRMED, -1 none) and the node it serves
+ * (NODE, "" for a standby without a name). Its record is a catalog object of the log (SLOT, its id: "RETAINED NODE"), so
+ * every node that replays the log holds every slot, and a new leader holds its followers' slots. A position past its
+ * record is in memory until the leader's next checkpoint logs it (Engine.slotRecords): a copy that lags keeps more log,
+ * never less. BASE starts retention before a standby has copied anything. Confirmations are volatile: a reopen or branch
+ * fork requires a new matching-history ACK, never the logged position. */
+export type ReplicationSlot = { retained: i64; confirmed: i64; node: string; };
+export const SLOT = "slot";
+
+// ---- prepared transactions ------------------------------------------------------------------------
+
+/** A prepared transaction (PREPARE TRANSACTION gid): the catalog object PREPARED gid holds its owner, the wall time
+ * and its operations, so it is durable and every node that replays the log has it; the engine that serves holds the
+ * transaction itself with its rows locked (Engine.prepared), which a restart or a promotion makes again from the record
+ * (restorePrepared). COMMIT PREPARED commits that transaction and deletes the record in the same commit. */
+export const PREPARED = "prepared transaction";
+/** The progress of a subscription's worker at its publisher (sql/catalog/subscription.vok). */
+export const ORIGIN_KIND = "origin";
+/** The record of a two-phase commit over foreign servers (sql/foreign.vok). */
+export const TWO_PHASE_KIND = "foreign commit";
+/** Whether the objects of kind OF are a state of the database's work, not of its schema: a sequence's value, a
+ * subscription's progress, the record of a two-phase commit, a slot's position. Writing one changes no plan, so it
+ * does not move the catalog's revision: a transaction admitted before it still commits, and the plans kept stay. */
+export function stateObject(of: string): bool {
+    return of === "sequence" || of === ORIGIN_KIND || of === TWO_PHASE_KIND || of === PREPARED || of === BEFORE_KIND
+        || of === SLOT;
+}
+/** The kind of the catalog object op that renames a table at commit: name is the old table name, text the new (Engine.rename). It
+ * is no stored object: applying it moves the table in the engine's name map, its rows and segments stay where they are. */
+export const RENAME_KIND = "\u0001rename";
+/** The kind of the op that exchanges the names of two tables at commit (ALTER TABLE a SWAP WITH b): name and text are the tables. */
+export const SWAP_KIND = "\u0001swap";
+/** A WAL command, not a stored object: rebuild the named table's indexes from its rows at commit and recovery. */
+export const REINDEX_KIND = "\u0001reindex";
+/** The kind of the object that marks a table that a load outside a transaction block fills (db/sql/ddl.vok
+ * Conn.fillDefined): the table commits empty, then its rows, then the change that uses them, so a crash between the
+ * commits leaves a table with part of its rows. The last commit removes the mark. */
+export const LOADING_KIND = "loading";
+/** The error of a write on a stopped engine. */
+export function readOnly(failed: string): DbError {
+    return dbError(
+        { kind: "stopped" },
+        `the database is read-only after a storage failure (${failed}); reads go on, and writes resume once storage recovers`
+    );
+}
+/** A suspended query keeps its original cut and staged-read image when the parent later
+ * advances or rolls back. The original open registry owns retention; this scope can never
+ * refresh or commit the copied write buffer, and is released by ordinary abandon. */
+export const READ_SCOPE = "read_scope";
+/** The kind of the note that a change of a published object leaves in the log: its name is the object's kind, name
+ * and old text. It is never an object of the catalog. */
+export const BEFORE_KIND = "before";
+/** An object as it was before the commit that ends at LSN `end` changed it; `was` none: there was no such object. */
+export type CatalogNote = { end: i64; of: string; name: string; was: Option<string>; };
+type NoteCache = { from: i64; through: i64; notes: Vec<CatalogNote>; };
+/** The notes among the changes of COMMITS, in the log's order. */
+export function notesIn(commits: Vec<CommitChanges>, out: mut Vec<CatalogNote>): void {
+    for (const commit of commits) {
+        let last = "";
+        for (const ch of commit.changes) {
+            if (ch.kind !== "object" || !ch.table.startsWith(`${BEFORE_KIND}:`) || ch.table === last) { continue; }
+            last = ch.table;
+            const text = ch.table.byteSlice(BEFORE_KIND.byteLength + 1, ch.table.byteLength);
+            const a = text.byteIndexOf("\u0001"); if (a < 0) { continue; }
+            const rest = text.byteSlice(a + 1, text.byteLength);
+            const b = rest.byteIndexOf("\u0001"); if (b < 0) { continue; }
+            const old = rest.byteSlice(b + 1, rest.byteLength);
+            out.push({
+                end: commit.end, of: text.byteSlice(0, a), name: rest.byteSlice(0, b),
+                was: old === "" ? undefined : old.byteSlice(1, old.byteLength)
+            });
+        }
+    }
+}
+/* Validates and applies a transaction as one commit (not yet durable: see `sync`). Returns
+ * its timestamp, or 0 when it wrote nothing. A transaction that only read saw one consistent
+ * snapshot; mandatory admission/publication checks still validate before success. */
+/** decoded: the ops decoded once by the journal (JournalEncoding.decoded) for apply, or none. */
+export type CommitEncoding = {sequence: i64; ops: Ops; sections: Vec<Vec<bytes>>; decoded: Vec<Option<Op>>;};
+/** The framed record: its sealed head, the operations, then the journal appendix. */
+export function framed(head: bytes, ops: Ops, journal: JournalEncoding): Vec<Vec<bytes>> {
+    let sections: Vec<Vec<bytes>>= [ops.encoded.data];
+    for (const section of journal.sections) { sections.push(section); }
+    const sealed = frameHeadParts(head, sections);
+    let out: Vec<Vec<bytes>>= [[sealed]];
+    for (const section of sections) { out.push(section); }
+    return out;
+}
+
+// ---- key mutations ------------------------------------------------------------------------------------------------
+
+/** Key mutations of the writer (Engine.mutate): each row is in its table at once, as the commit SEQUENCE, which no
+ * snapshot sees until Engine.sealHot makes it the clock; OPS are their record's operations and SLOTS the schema of each
+ * in SCHEMAS, IMAGES the before-image of each (the journal appendix). */
+export type HotBatch = {
+    sequence: i64;
+    ops: Ops;
+    schemas: Vec<Schema>;
+    slots: Vec<i64>;
+    images: Vec<Option<Vec<Value>>>;
+};
+/** The operation bytes past which a writer seals its batch (Engine.hotBytes) before it mutates more. */
+export const HOT_BYTES: i64 = 4194304;
+/** The lock a statement waits on until the engine is durable through commit LAST (Engine.lockRows): it is free once
+ * `durable` reaches LAST, and no transaction holds it.
+ * A wait for commit LAST to become durable, before ROW (its row lock) is taken (db/server/server.vok wake). */
+export function durableLock(last: i64, row: string): string { return `durable:${last}:${row}`; }
+/** The lock a write or FOR UPDATE takes on one row. */
+export function rowLock(table: string, key: Value): string { return `row:${table}\u0001${key.show()}`; }
+/* Applies checked ops at `ts`. */
+/** A run of puts to one table at least this long, to keys the table holds nowhere and the run writes once, loads as
+ * whole segments (Table.load). Shorter runs go through the delta, so small commits do not leave small segments. */
+export const LOAD_ROWS: i64 = 131072;
+/** The most rows of the run that a CREATE INDEX on loaded runs joins them into, to build one graph (Table.joinableRuns):
+ * a search walks the graph of each segment. */
+const GRAPH_RUN_ROWS: i64 = 4194304;
+/** A commit boundary that changes() has read through: the WAL offset just after commit `sequence`. */
+export type ChangeMark = { sequence: i64; at: i64; };
+/** The changes of one commit that one changes() call decodes, and its read scratch. */
+export const CHANGE_READ_BYTES: i64 = 33554432;
+/** A commit as a change feed reads it: its sequence, its wall time (ms since 1970, 0 when the log holds none), the LSN
+ * where it ends and its changes in order. */
+export type CommitChanges = { sequence: i64; wall: i64; end: i64; changes: Vec<Journal.Change>; };
+/** The WAL bytes of small stored commits that wait in memory for the next write (queueStoredPlan). */
+const MEMORY_PENDING_BYTES: i64 = 262144;
+export type PendingRange = {identity: bytes; generation: i64; start: i64; end: i64;};
+/** queued: the bytes of stored commits that wait in Engine.pending, charged to the context lease. */
+type PendingLife = {generation: i64; unconfirmed: bool; queued: i64;};
+/** This actor context is never embedded in Engine/Tx snapshots or passed to pure workers. */
+export type PendingStorage = {
+    scope: Ref<Resources>;
+    pages: TempPages;
+    identity: bytes;
+    life: Ref<PendingLife>;
+    lease: ResourceLease;
+    closed: bool;
+    /** queueLimit: the WAL bytes of small stored commits that may wait in memory (queueStoredPlan); 0 stages every frame. */
+    queueLimit: i64;
+};
+/** The memory a PendingStorage holds besides its TempPages. */
+export const PENDING_STORAGE_BYTES: i64 = 192;
+export function pendingStorage(scope: Ref<Resources>, pageBytes: i64): PendingStorage throws DbError {
+    const lease = (ResourceContext.scoped(scope).reserve(PENDING_STORAGE_BYTES, 0)).mapErr(ioFault);
+    let identity = b"";
+    try {
+        const value = sys.randomBytes(32);
+        identity = value;
+    } catch (e) {
+        try { ({ kind: "scoped", scope } satisfies ResourceContext).release(lease); } catch {}
+        throw ioFault(e);
+    }
+    let issuer: ResourceContext = { kind: "scoped", scope };
+    try {
+        const pages = tempPagesContext(issuer, pageBytes); return {
+            scope: scope,
+            pages: pages,
+            identity: identity,
+            life: Memory.create<PendingLife>({generation: 1, unconfirmed: false, queued: 0}),
+            lease: lease,
+            closed: false,
+            queueLimit: MEMORY_PENDING_BYTES
+        };
+    } catch (e) {
+        try { ({ kind: "scoped", scope } satisfies ResourceContext).release(lease); } catch {}
+        throw ioFault(e);
+    }
+}
+export function pendingContextError(): DbError {
+    return dbError(
+        { kind: "unsupported" },
+        "pending WAL is stored in its actor context; use the matching commitWithContext/syncWithStorage/closeWithStorage owner"
+    );
+}
+export const WALL_FLAG = 9223372036854775808u;
+export const JOURNAL_FLAG = 4611686018427387904u;
+const TS_MASK = 2305843009213693951u;
+/** A log record's commit timestamp and wall time (ms since 1970, 0 when it has none). */
+export type RecordHead = { ts: i64; wall: i64; journal: i64; };
+export function recordHead(r: mut Reader): RecordHead {
+    const raw = unsigned(r.int64(), 64);
+    const ts = i64(raw & TS_MASK);
+    let wall: i64 = 0; if ((raw & WALL_FLAG) !== 0u) { wall = r.int64(); }
+    let journal: i64 = 0; if ((raw & JOURNAL_FLAG) !== 0u) { journal = r.int64(); }
+    // A negative wall time must not bypass a PITR cutoff or become an absent timestamp.
+    if (ts <= 0 || wall < 0 || journal < 0) { r.bad = true; }
+    return { ts: ts, wall: wall, journal: journal };
+}
+/** A checksummed frame may still contain a malformed header; PITR must not invent wall zero. */
+export function headOf(body: bytes): RecordHead throws DbError {
+    let r = reader(body);
+    const head = recordHead(r);
+    if (r.bad || head.ts <= 0 || head.journal < 0) {
+        throw dbError({ kind: "corrupt" }, "invalid log record header");
+    }
+    return head;
+}
+
+export function writeOp(out: mut bytes, op: Op): void {
+    switch (op.kind) {
+        case "put": {
+            const name = op.table;
+            const row = op.row;
+            writePutHead(out, name, row.length);
+            writeRow(out, row);
+            break;
+        }
+        case "delete": {
+            const name = op.table;
+            const key = op.key;
+            out.push(2u);
+            writeText(out, name);
+            writeValue(out, key);
+            break;
+        }
+        case "schema": { const schema = op.schema; out.push(4u); writeSchema(out, schema); break; }
+        case "drop": { const name = op.table; out.push(5u); writeText(out, name); break; }
+        case "object": {
+            const ty = op.of;
+            const name = op.name;
+            const text = op.text;
+            out.push(6u);
+            writeText(out, ty);
+            writeText(out, name);
+            writeText(out, text);
+            break;
+        }
+    }
+}
+/** The bytes of a put operation before its row: its tag, its table NAME and the row's WIDTH. */
+function writePutHead(out: mut bytes, name: string, width: i64): void {
+    // The width (a column count, far below 2^32) is one push: writeU32LE was a call and two checks of the buffer.
+    const w = u64(width); out.push(1u); writeText(out, name); out.push(u8x4(u16x2([w & 65535u, w >> 16u])));
+}
+export function readOp(r: mut Reader): Op {
+    let credit = decodeCredit(9223372036854775807, 9223372036854775807); return readOpWithin(r, credit, true);
+}
+/** Preflight and materialization share the existing operation/value/schema codecs. */
+export function readOpWithin(r: mut Reader, credit: mut DecodeCredit, materialize: bool): Op {
+    return readOpIn(r, credit, materialize, undefined);
+}
+export function readOpIn(r: mut Reader, credit: mut DecodeCredit, materialize: bool, projection: Option<Vec<i64>>): Op {
+    const tag = r.byte();
+    if (!credit.charge(256)) { r.bad = true; return { kind: "drop", table: "" }; }
+    if (tag === 1u) {
+        const name = r.valueTextWithin(credit, materialize);
+        const m = r.count(1);
+        let row: Vec<Value>= [];
+        let kept: Vec<i64>= [];
+        for (const k of range(0, m)) {
+            if (r.bad) { break; }
+            let include = true;
+            const columns2 = projection;
+            if (columns2 !== undefined) {
+                include = false;
+                for (const column of columns2) { if (column === k) { include = true; } }
+            }
+            let value: Value = { kind: "null" };
+            if (include) {
+                value = r.valueWithin(credit, materialize);
+            } else {
+                let skipped = decodeCredit(9223372036854775807, 9223372036854775807);
+                r.valueWithin(skipped, false);
+            }
+            if (materialize && include) {
+                if (projection !== undefined && !credit.charge(16)) { r.bad = true; break; }
+                row.push(value);
+                if (projection !== undefined) { kept.push(k); }
+            }
+        }
+        const columns3 = projection;
+        if (columns3 !== undefined) {
+            let selected: Vec<Value>= [];
+            for (const column of columns3) {
+                let found: i64 = -1;
+                for (const at of range(0, kept.length)) { if (kept[at] === column) { found = at; break; } }
+                if (found < 0 || !credit.charge(64)) { r.bad = true; return { kind: "put", table: name, row: [] }; }
+                selected.push(row[found]);
+            }
+            row = selected;
+        }
+        return { kind: "put", table: name, row };
+    }
+    if (tag === 2u) {
+        const name = r.valueTextWithin(credit, materialize);
+        return { kind: "delete", table: name, key: r.valueWithin(credit, materialize) };
+    }
+    if (tag === 4u) { return { kind: "schema", schema: r.schemaWithin(credit, materialize) }; }
+    if (tag === 5u) { return { kind: "drop", table: r.valueTextWithin(credit, materialize) }; }
+    if (tag === 6u) {
+        const ty = r.valueTextWithin(credit, materialize);
+        const name = r.valueTextWithin(credit, materialize);
+        return { kind: "object", of: ty, name, text: r.valueTextWithin(credit, materialize) };
+    }
+    r.bad = true; return { kind: "drop", table: "" };
+}
+/* Capture against the exact pre-commit rows plus earlier operations, never a later snapshot. */
+/** decoded: the ops journalOpsAt decoded, kept for apply (a commit decoded each op for the journal and again for apply):
+ * all of them when there are at most DECODED_OPS, else the puts of new keys, which a load (loadRun) holds decoded in any
+ * case; empty when none is kept. */
+export type JournalEncoding = {sections: Vec<Vec<bytes>>; length: i64; decoded: Vec<Option<Op>>;};
+export const DECODED_OPS: i64 = 4096;
+export function opAt(ops: Ops, decoded: Vec<Option<Op>>, i: i64): Op {
+    if (i < decoded.length) {
+        const op = decoded[i];
+        if (op !== undefined) { return op; }
+    }
+    return ops.at(i);
+}
+/** The table OP puts a row into, else "". */
+export function putNameOf(op: Op): string {
+    switch (op.kind) {
+        case "put": { const n = op.table; return n; }
+        case "delete": { break; }
+        case "schema": { break; }
+        case "drop": { break; }
+        case "object": { break; }
+    }
+    return "";
+}
+/** The table of the put at I, else none; from the journal's decoded op when there is one. */
+export function putName(ops: Ops, decoded: Vec<Option<Op>>, i: i64): Option<string> {
+    if (i < decoded.length) {
+        const op = decoded[i];
+        if (op !== undefined) {
+            match (op) {
+                Op.put(n, row) => { return n; }
+                Op.delete(n, k) => { return undefined; }
+                Op.schema(x) => { return undefined; }
+                Op.drop(n) => { return undefined; }
+                Op.object(a, b, c) => { return undefined; }
+            }
+        }
+    }
+    let r = ops.reader(i); if (r.byte() !== 1u) { return undefined; } return r.text();
+}
+/** The change of an operation that is its own image (journal versions 3 and 4): a put with no before-image, a delete
+ * of a key no row held, or a catalog operation; SCHEMA is its table's schema there. */
+export function ownImage(
+    op: Op, schema: Option<Schema>, position: JournalPosition.Position, maxValues: i64
+): Journal.Change throws string {
+    switch (op.kind) {
+        case "put": {
+            const name = op.table; const given = op.row;
+            if (schema === undefined || schema.name !== name) {
+                throw "journal operation names another table than its schema";
+            }
+            const s = schema;
+            let row = given;
+            if (row.length > s.columns.length) { row = row.slice(0, s.columns.length); }
+            while (row.length < s.columns.length) { row.push(s.columns[row.length].fill); }
+            if (row.length > maxValues) { throw "journal decoded value budget exceeded"; }
+            return {
+                position: position,
+                kind: "row",
+                table: name,
+                key: keyOfRow(s, row),
+                before: [],
+                after: row,
+                schema: schema
+            };
+        }
+        case "delete": {
+            const name = op.table; const key = op.key;
+            return {position: position, kind: "row", table: name, key: key, before: [], after: [], schema: schema};
+        }
+        case "schema": {
+            const s = op.schema;
+            return {
+                position: position,
+                kind: "schema",
+                table: s.name,
+                key: { kind: "null" },
+                before: [],
+                after: [],
+                schema: s
+            };
+        }
+        case "drop": {
+            const name = op.table;
+            return {
+                position: position,
+                kind: "drop",
+                table: name,
+                key: { kind: "null" },
+                before: [],
+                after: [],
+                schema: schema
+            };
+        }
+        case "object": {
+            const kind = op.of; const name = op.name;
+            return {
+                position: position,
+                kind: "object",
+                table: `${kind}:${name}`,
+                key: { kind: "null" },
+                before: [],
+                after: [],
+                schema: undefined
+            };
+        }
+    }
+}
+/** A journal appendix head. Version 2 (journalOpsAt) holds a schema table, then entries that name a schema by slot
+ * (Journal.encodeEntry); version 4 (journalOpsAt) a schema table, a schema slot per operation (`slots`) and an index of
+ * the operations; versions 5 and 6 a segment chunk's schema. `index` is where the offset index starts. */
+export type JournalAppendix = {version: i64; count: i64; schemas: Vec<Schema>; slots: i64; index: i64;};
+/** A segment chunk's journal appendix (Engine.stageChunkedFreshWithContext): the chunk holds one table's key run as an
+ * encoded segment, its rows the operations in order, each a put of row r; the appendix holds the schema only. */
+export const SEGMENT_APPENDIX: i64 = 5;
+/** A superseding segment chunk's appendix (Engine.stageChunkedSupersedingWithContext): after the run, a segment of the
+ * versions its rows replace, row r the before-image of put r; replay ends them (Table.supersede). */
+const SUPERSEDE_APPENDIX: i64 = 6;
+/** The record of a segment chunk of COUNT rows of table NAME (SCHEMA) at SEQUENCE: the record head, the name and the
+ * encoded segment DATA, then the encoded before-images IMAGES when the run supersedes rows, then the appendix, in parts
+ * the WAL writes as they are. Refused past MAXBYTES, one WAL range. */
+export function segmentChunkRecord(
+    name: string, schema: Schema, data: bytes, images: bytes, count: i64, sequence: i64, wall: i64, maxBytes: i64
+): Vec<bytes> throws DbError {
+    const prefix = segmentChunkPrefix(name, data.length, images.length, count, sequence, wall);
+    let parts = [data];
+    let size = prefix.length + data.length;
+    if (images.length > 0) {
+        let length = b""; writeU64LE(length, u64(images.length));
+        parts.push(length); parts.push(images); size += 8 + images.length;
+    }
+    let one = b"";
+    writeSchema(one, schema);
+    let appendix = b"";
+    writeU32LE(appendix, u64(images.length > 0 ? SUPERSEDE_APPENDIX : SEGMENT_APPENDIX));
+    writeU32LE(appendix, u64(count));
+    writeU32LE(appendix, 1u);
+    writeU32LE(appendix, u64(one.length + 4));
+    writeU32LE(appendix, u64(one.length));
+    appendix += one;
+    if (size + appendix.length > maxBytes) {
+        throw dbError({ kind: "program_limit" }, "one load chunk's segment exceeds a WAL range");
+    }
+    // The segment is a part of its own: joined, a load's every segment was copied once more for its WAL frame.
+    let out = [prefix]; for (const p of parts) { out.push(p); } out.push(appendix);
+    return out;
+}
+/** The head and body a segment chunk's record starts with (segmentChunkRecord), up to its segment of DATA bytes. They
+ * hold the commit's SEQUENCE and WALL, which a run staged for a later commit gets then (Engine.adoptRuns). The wall is
+ * written even when it is 0, so the prefix is as long at the staging as at the commit. */
+export function segmentChunkPrefix(name: string, data: i64, images: i64, count: i64, sequence: i64, wall: i64): bytes {
+    let body = b""; writeText(body, name); writeU64LE(body, u64(data));
+    let size = body.length + data;
+    if (images > 0) { size += 8 + images; }
+    let head = b"";
+    writeU64LE(head, u64(sequence) | JOURNAL_FLAG | WALL_FLAG);
+    writeU64LE(head, u64(wall));
+    writeU64LE(head, u64(head.length + 8 + 4 + size)); writeU32LE(head, u64(count));
+    return head + body;
+}
+/** The segment of a segment chunk whose record body starts at R.at (after its head): its table, its segment and, for a
+ * superseding chunk (VERSION), the segment of its before-images. */
+type SegmentChunk = {name: string; segment: Segment; images: Option<Segment>;};
+export function readSegmentChunk(r: mut Reader, count: i64, version: i64): SegmentChunk throws DbError {
+    const name = r.text();
+    const segment = readChunkSegment(r, count);
+    let images: Option<Segment> = undefined;
+    if (version === SUPERSEDE_APPENDIX) { images = readChunkSegment(r, count); }
+    return {name: name, segment: segment, images: images};
+}
+/** The segment of COUNT rows at R.at, after its length. */
+function readChunkSegment(r: mut Reader, count: i64): Segment throws DbError {
+    const size = r.int64();
+    if (r.bad || size <= 0 || !r.fits(size)) {
+        throw dbError({ kind: "corrupt" }, "invalid segment chunk");
+    }
+    const data = r.bytesAt(r.at, size);
+    if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+    r.at += size;
+    let s: Segment;
+    try { s = decode(data); } catch (why) { throw dbError({ kind: "corrupt" }, `segment chunk: ${why}`); }
+    if (s.rows !== count) {
+        throw dbError({ kind: "corrupt" }, "segment chunk row count mismatch");
+    }
+    return s;
+}
+/** The appendix version of the record whose head is HEAD when it is a segment chunk's, else 0. */
+export function segmentChunkVersion(r: mut Reader, head: RecordHead): i64 {
+    if (head.journal <= 0 || head.journal > r.length - 4) { return 0; }
+    const word = r.bytesAt(head.journal, 4);
+    if (r.bad || word.length !== 4) { return 0; }
+    const version = i64(word.readU32LE(0));
+    if (version === SEGMENT_APPENDIX || version === SUPERSEDE_APPENDIX) { return version; }
+    return 0;
+}
+export function readJournalAppendix(r: mut Reader): JournalAppendix throws DbError {
+    const version = i64(r.word32()); const count = i64(r.word32()); let schemas: Vec<Schema>= [];
+    if (r.bad || version < 2 || version === 3 || version > SUPERSEDE_APPENDIX || count < 0) {
+        throw dbError({ kind: "corrupt" }, "invalid journal appendix version/count");
+    }
+    {
+        const n = i64(r.word32());
+        const size = i64(r.word32());
+        if (version >= SEGMENT_APPENDIX && n !== 1) {
+            throw dbError({ kind: "corrupt" }, "invalid journal schema table");
+        }
+        if (r.bad || size < 0 || !r.fits(size) || n < 0 || n > size / 4) {
+            throw dbError({ kind: "corrupt" }, "invalid journal schema table");
+        }
+        const end = r.at + size;
+        for (const i of range(0, n)) {
+            const length = i64(r.word32());
+            if (r.bad || length <= 0 || length > end - r.at) {
+                throw dbError({ kind: "corrupt" }, "invalid journal schema table");
+            }
+            const data = r.bytesAt(r.at, length);
+            if (r.bad) { throw dbError({ kind: "corrupt" }, "short journal schema table"); }
+            let one = reader(data);
+            const schema = one.schema();
+            if (one.bad || one.at !== data.length) {
+                throw dbError({ kind: "corrupt" }, "malformed journal schema");
+            }
+            schemas.push(schema);
+            r.at += length;
+        }
+        if (r.at !== end) { throw dbError({ kind: "corrupt" }, "invalid journal schema table"); }
+    }
+    let slots: i64 = -1;
+    if (version === 4) {
+        slots = r.at;
+        if (count > r.length / 4 || !r.fits(4 * count)) {
+            throw dbError({ kind: "corrupt" }, "short journal schema slots");
+        }
+        r.at += 4 * count;
+    }
+    return {version: version, count: count, schemas: schemas, slots: slots, index: r.at};
+}
+/** The schema slot of operation ORDINAL of a version-4 appendix (none before version 4). */
+export function journalSlot(r: mut Reader, appendix: JournalAppendix, ordinal: i64): i64 throws DbError {
+    if (appendix.version !== 4) { return Journal.NO_SCHEMA; }
+    const word = r.bytesAt(appendix.slots + 4 * ordinal, 4);
+    if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+    if (r.bad || word.length !== 4) { throw dbError({ kind: "corrupt" }, "short journal schema slots"); }
+    return i64(word.readU32LE(0));
+}
+/** One appendix entry as a Change at its commit position. */
+export function journalEntry(
+    appendix: JournalAppendix, data: bytes, position: JournalPosition.Position, slot: i64, maxValues: i64, maxBytes: i64
+): Journal.Change throws string {
+    if (appendix.version === 2) {
+        return Journal.decodeEntryBounded(data, position, appendix.schemas, maxValues, maxBytes);
+    }
+    // Version 4: `data` is the operation itself, its own image (ownImage).
+    let r = reader(data);
+    let credit = decodeCredit(maxValues, maxBytes);
+    const op = readOpWithin(r, credit, true);
+    if (r.bad || !r.done() || credit.refused) { throw "malformed journal operation"; }
+    let schema: Schema | undefined = undefined;
+    if (slot !== Journal.NO_SCHEMA) {
+        if (slot < 0 || slot >= appendix.schemas.length) { throw "journal entry names a missing schema"; }
+        schema = appendix.schemas[slot];
+    }
+    return ownImage(op, schema, position, maxValues);
+}
+export function validateJournal(
+    r: mut Reader, count: i64, sequence: i64, operationStart: i64, maxValues: i64, maxBytes: i64
+): bool throws DbError {
+    if (operationStart < 0 || count > JournalPosition.COMMIT_END - operationStart) {
+        throw dbError({ kind: "corrupt" }, "journal operation coordinate exhausted");
+    }
+    const journalAt = r.at;
+    const appendix = readJournalAppendix(r);
+    if (appendix.count !== count || appendix.version >= SEGMENT_APPENDIX) {
+        throw dbError({ kind: "corrupt" }, "invalid journal appendix version/count");
+    }
+    const offsets = r.at;
+    if (!r.fits(8 * (count + 1))) { throw dbError({ kind: "corrupt" }, "invalid journal appendix range"); }
+    r.at += 8 * (count + 1); const start = r.at; let index = r.view(offsets, 8 * (count + 1));
+    let outcome = false;
+    let closed = true;
+    try { outcome = validateJournalEntries(
+        r, index, appendix, count, sequence, operationStart, start, journalAt, maxValues, maxBytes
+    ); } finally {
+        try { index.dispose(); } catch { closed = false; }
+        if (index.error !== undefined && r.error === undefined) { r.error = index.error; r.bad = true; }
+    }
+    if (!closed) { throw dbError({ kind: "io" }, index.error!.message()); }
+    return outcome;
+}
+/** Version 3 indexes the operations before the appendix (journalAt) by record offset, and the index ends the record. */
+function validateJournalEntries(
+    r: mut Reader,
+    index: mut Reader,
+    appendix: JournalAppendix,
+    count: i64,
+    sequence: i64,
+    operationStart: i64,
+    start: i64,
+    journalAt: i64,
+    maxValues: i64,
+    maxBytes: i64
+): bool throws DbError {
+    let base = start;
+    let previous: i64 = 0;
+    let end = r.length - start;
+    if (appendix.version >= 3) {
+        base = 0;
+        previous = index.int64();
+        end = journalAt;
+        if (previous <= 0 || previous >= journalAt || start !== r.length) {
+            r.bad = true;
+            throw dbError({ kind: "corrupt" }, "invalid journal operation offsets");
+        }
+    }
+    else if (index.int64() !== 0 || index.bad || r.bad) {
+        r.error = index.error;
+        r.bad = true;
+        throw dbError({ kind: "corrupt" }, "invalid journal appendix range");
+    }
+    for (const i of range(0, count)) {
+        const next = index.int64();
+        if (r.bad || index.bad || next <= previous || next > end) {
+            if (index.error !== undefined) { r.error = index.error; }
+            r.bad = true;
+            throw dbError({ kind: "corrupt" }, "invalid journal operation offsets");
+        }
+        const position: JournalPosition.Position = {
+            shard: JournalPosition.SHARD, history: "", sequence: sequence, operation: operationStart + i
+        };
+        const slot = journalSlot(r, appendix, i);
+        let c: Journal.Change;
+        try {
+            c = journalEntry(
+                appendix, r.bytesAt(base + previous, next - previous), position, slot, maxValues, maxBytes
+            );
+        } catch (m) { throw dbError({ kind: "corrupt" }, m); } if (
+            c.position.sequence !== sequence
+                || c.position.operation !== operationStart + i
+                || c.position.shard !== JournalPosition.SHARD
+        ) {
+            throw dbError({ kind: "corrupt" }, "journal operation position does not match its WAL commit");
+        }
+        previous = next;
+    }
+    if (r.bad || previous !== end) {
+        throw dbError({ kind: "corrupt" }, "invalid journal appendix range");
+    }
+    r.at = r.length; return true;
+}
+
+export type JournalProgress = {page: Journal.ChangePage; scanned: i64; bytesRead: i64;};
+export type JournalChunkRead = {complete: bool; sequence: i64; count: i64; wall: i64;};
+export function segmentName(id: i64): string { return `seg-${radix(u64(id), 16).padStart(16, "0")}`; }
+/** Writes the file of run ID of a chunked group and syncs it on a task of its own (ChunkedTx.syncing), which waits only for
+ * the disk, so the load parses its next chunk meanwhile; the commit waits for the syncs (waitRuns). A sync a chunk in line
+ * was a third of a COPY's serial time (2026-10-16), and the writes 2.8 s of a 10M-row COPY's thread. Nothing reads the
+ * file before the syncs end (Engine.evictChunked waits for them), and a crash before leaves an orphan the next open
+ * removes. At most RUN_SYNCS syncs run at once: each holds its file open,
+ * and a large load's syncs without a bound ran out of file descriptors (EMFILE). */
+export const RUN_SYNCS: i64 = 8;
+export function writeRun(
+    dir: Disk, syncing: mut Vec<Task.Promise<bool, IoError>>, id: i64, parts: Vec<bytes>
+): bool throws IoError {
+    if (syncing.length >= RUN_SYNCS) { waitRuns(syncing, RUN_SYNCS - 1); }
+    syncing.push((async (): bool throws IoError => { return writeSynced(dir, id, parts); })());
+    // The write starts now, and the loop's other tasks get a turn: a load whose chunks all build on threads suspended nowhere
+    // else, and a new connection's first statement waited for its end (tests/db/pgwire).
+    Task.pause();
+    return true;
+}
+/** PARTS one after another from the start of FILE. */
+function writeParts(file: File, parts: Vec<bytes>): bool throws IoError {
+    let at: i64 = 0;
+    for (const part of parts) {
+        if ((file.writeAt(at, part)) !== part.length) { throw osError(IO_FAILURE); }
+        at += part.length;
+    }
+    return true;
+}
+/** Run file ID of DIR made of PARTS, synced. */
+function writeSynced(dir: Disk, id: i64, parts: Vec<bytes>): bool throws IoError {
+    const file = dir.open(segmentName(id), WRITE | CREATE | TRUNCATE);
+    let closed = false;
+    // The file is closed on every exit: a failed write or sync goes on to the caller after the close.
+    try {
+        writeParts(file, parts);
+        file.sync();
+    } finally { closed = file.dispose(); }
+    if (!closed) { throw osError(IO_FAILURE); }
+    return true;
+}
+/** Waits for the syncs of SYNCING (writeRun), the oldest first, until LEFT run: the first failure, if one failed. */
+export function waitRuns(syncing: mut Vec<Task.Promise<bool, IoError>>, left: i64): bool throws IoError {
+    if (syncing.length <= left) { return true; }
+    const pending = syncing.slice(0, syncing.length - left);
+    syncing = syncing.slice(syncing.length - left, syncing.length);
+    return joinSyncs(pending);
+}
+/** Waits for each sync of PENDING: the first failure, if one failed. */
+export function joinSyncs(pending: Vec<Task.Promise<bool, IoError>>): bool throws IoError {
+    let failure: IoError | undefined = undefined;
+    for (const task of pending) {
+        try { task.value(() => osError(IO_FAILURE)); } catch (error) {
+            if (failure === undefined) { failure = error; }
+        }
+    }
+    const error2 = failure;
+    if (error2 !== undefined) { throw error2; } else { return true; }
+}
+/** Segment files are immutable once written, so a backup may link them. */
+export function immutableBackupFile(name: string): bool {
+    return name.startsWith("seg-") && name.byteLength === 20 && lowerHex(name.byteSlice(4, 20));
+}
+
+/* Opens the database in `dir`: the manifest's state, then the log replayed after it. */
+/** What a read needs of the engine at one durable commit: the catalog and the tables, as values with no Ref. The
+ * engine's loop publishes one after each sync (db/server/server.vok publish) and a forwarding thread runs read-only statements
+ * on it with its own storage context. Making one shares the tables: O(tables), never a copy of rows. */
+export type ReadView = {
+    committed: i64;
+    /** The statistics count it holds (Meter.statsTaken): ANALYZE changes statistics without a commit. */
+    stats: i64;
+    catalog: i64;
+    names: Map<string, i64>;
+    objects: Map<string, string>;
+    tables: Vec<TableImage>;
+    history: string;
+    metrics: Meter;
+    /** `cold`: the engine's meter of the tables' memory, which a forwarding loop's grants share (Engine.grant). */
+    cold: ColdMeter;
+};
+/** An engine without tables on a disk that refuses everything, as a loop that holds no data
+ * starts (db/server/server.vok). */
+export function detached(): Engine {
+    const dir = nowhere();
+    const log: Log = {
+        dir: dir,
+        file: nowhereFile(),
+        start: 0,
+        end: 0,
+        received: 0,
+        writer: Memory.create<i64>(1),
+        writerRevision: 1,
+        groupOwner: undefined,
+        files: [],
+        allocated: 0,
+        adopted: false
+    };
+    return blankEngine(dir, log, 0);
+}
+/** An engine on log `log` in `dir` at commit `clock`, with no table, object, segment or slot. */
+function blankEngine(dir: Disk, log: Log, clock: i64): Engine {
+    return { pendingStored: undefined, dir: dir, log: log, syncedEnd: log.end, durable: clock, durableReads: false, syncsApart: false, names: new Map<string, i64>(), tables: [], objects: new Map<string, string>(), clock: clock, committed: clock, nextSegment: 1,
+        nextTx: 1,
+        open: new Map<i64, i64>(),
+        pending: [],
+        cold: [engineCold(0, [], [])],
+        failed: "",
+        changed: 0,
+        holders: new Map<string, i64>(),
+        prepared: new Map<string, Tx>(),
+        reserved: new Map<string, string>(),
+        waits: new Map<i64, string>(),
+        released: 0,
+        changeMarks: Memory.create<Vec<ChangeMark>>([]),
+        catalogNotes: Memory.create<NoteCache>({ from: I64_MAX, through: I64_MAX, notes: [] }),
+        catalog: 0,
+        viewFloor: 0,
+        viewSeq: 0,
+        viewLow: 0,
+        wall: 0,
+        archive: undefined,
+        archivedTo: 0,
+        archiveError: "",
+        manifestLsn: -1,
+        checkpointBytes: 0,
+        analyzed: false,
+        background: false,
+        mergeCap: -1,
+        pieceRows: JOIN_PIECE_ROWS,
+        standby: false,
+        database: DATABASE_NAME,
+        slots: new Map<i64, ReplicationSlot>(),
+        files: undefined,
+        history: "",
+        journalWork: [{shippedTx: -1, shippedBefore: []}],
+        quota: undefined,
+        metrics: new Meter(),
+        hot: [] };
+}
+/** Physical opening errors retain their retry owner without making DbError impure. */
+export type OpeningError = {code: ErrorKind; message: string; cleanup: Option<OpeningCleanup>;};
+function retainOpening(log: Log, cleanup: mut Option<OpeningCleanup>): void {
+    cleanup = openingCleanup(log, undefined);
+}
+function logOpeningCause(error: LogOpeningError, cleanup: mut Option<OpeningCleanup>): DbError {
+    cleanup = error.cleanup;
+    const matched = error.cause;
+    switch (matched.kind) {
+        case "io": { return dbError({ kind: "io" }, error.message()); }
+        case "corrupt": { return dbError({ kind: "corrupt" }, error.message()); }
+    }
+}
+/** A database opened by openOn: the engine, the bytes of a torn tail a writable open cuts off, and the log records replayed. */
+export type Inspected = {
+    engine: Engine;
+    torn: i64;
+    records: i64;
+    /** With StorageContext.mendKeys: each key that had two live rows, as "table: key", its older row now ended. */
+    mended: Vec<string>;
+};
+type ManifestHead = {clock: i64; from: i64; nextSegment: i64;};
+/** A MANIFEST begins with this; each of its segments carries a key run byte (Table.loadRun) and its column slots. */
+const MANIFEST_RUNS = b"GIZMANI2";
+/** Drops the log of the closed directory DIR past AT, where its leader's log leaves it (history.vok forkOf), and returns
+ * where the log ends now. The last checkpoint is at or before AT on a voter: it never checkpoints past what a majority
+ * holds (server.vok checkpoints), and a leader holds all of that. */
+export function rewind(dir: Disk, at: i64): i64 throws DbError {
+    let from: i64 = 0;
+    let data: bytes = b""; let found = true;
+    try {
+        data = dir.readFile("MANIFEST");
+    } catch (e) {
+        if (e.code !== NOT_FOUND) { throw dbError({ kind: "io" }, e.message()); }
+        found = false;
+    }
+    if (found) {
+        const body = unseal(data);
+        if (body === undefined) { throw dbError({ kind: "corrupt" }, "MANIFEST checksum mismatch"); }
+        let r = reader(body); from = (manifestHead(r)).from;
+    }
+    if (from > at) {
+        throw dbError(
+            { kind: "conflict" },
+            `the last checkpoint (LSN ${from}) is past the fork at LSN ${at}: base this node again from an empty directory`
+        );
+    }
+    try {
+        const end = cutLog(dir, at);
+        return end;
+    } catch (e) {
+        throw dbError({ kind: "io" }, `cut the log at LSN ${at}: ${e.message()}`);
+    }
+}
+/** Opening and restore preflight share the exact checkpoint header interpretation. */
+function manifestHead(r: mut Reader): ManifestHead throws DbError {
+    const prefix = r.bytesAt(0, 8);
+    if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+    if (prefix !== MANIFEST_RUNS) {
+        throw dbError({ kind: "unsupported" }, "MANIFEST of an unknown format");
+    }
+    r.at = 8;
+    const clock = r.int64(); const from = r.int64(); const nextSegment = r.int64();
+    if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+    if (r.bad || clock < 0 || clock > 4611686018427387903 || from < 0 || nextSegment <= 0) {
+        throw dbError({ kind: "corrupt" }, "invalid checkpoint cut");
+    }
+    return {
+        clock: clock,
+        from: from,
+        nextSegment: nextSegment
+    };
+}
+/** Verify the sealed MANIFEST using bounded windows without opening or hydrating the DB.
+ * BACKUP_LABEL cannot override this canonical replay cut. */
+export function manifestReplayCut(dir: Disk, context: Option<ReadResources>): i64 throws DbError {
+    const file = dir.open("MANIFEST", READ).mapErr(ioFault);
+    let size: i64 = 0;
+    try { const n = file.size(); size = n; } catch (e) { file.dispose(); throw ioFault(e); }
+    if (size < 28) {
+        file.dispose();
+        throw dbError({ kind: "corrupt" }, "MANIFEST is shorter than its checkpoint header");
+    }
+    let r = fileReader(file, 0, size, false);
+    r.windowBytes = 65536;
+    const c = context;
+    if (c !== undefined) {
+        try {
+            const value = fileReaderResources(file, 0, size, false, c);
+            r = value;
+        } catch (e) {
+            file.dispose();
+            throw ioFault(e);
+        }
+    }
+    let cut: i64 = 0; let stopError: IoError | undefined = undefined; let closed = false;
+    try { cut = manifestReplayCutIn(r, size); } finally {
+        try { r.dispose(); } catch (e) { stopError = e; }
+        closed = file.dispose();
+    }
+    if (stopError !== undefined) { throw ioFault(stopError); }
+    if (!closed) { throw dbError({ kind: "io" }, "MANIFEST close failed"); }
+    return cut;
+}
+function manifestReplayCutIn(r: mut Reader, size: i64): i64 throws DbError {
+    let crc = 0u;
+    let at: i64 = 0;
+    while (at < size - 4) {
+        let count = size - 4 - at;
+        if (count > r.windowBytes) { count = r.windowBytes; }
+        const part = r.bytesAt(at, count);
+        if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+        if (r.bad || part.length !== count) {
+            throw dbError({ kind: "corrupt" }, "MANIFEST read is incomplete");
+        }
+        crc = checksumAppend(crc, part);
+        at += count;
+    }
+    const tail = r.bytesAt(size - 4, 4);
+    if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+    if (r.bad || tail.length !== 4 || checksumFinish(crc) !== tail.readU32LE(0)) {
+        throw dbError({ kind: "corrupt" }, "MANIFEST checksum mismatch");
+    }
+    const head = manifestHead(r);
+    return head.from;
+}
+function openContext(
+    dir: Disk, repair: bool, context: Option<ReadResources>, cleanup: mut Option<OpeningCleanup>, budget: i64, mend: bool
+): Inspected throws DbError {
+    let mended: Vec<string> = [];
+    let names = new Map<string, i64>();
+    const meter = coldMeter(); meter.budget.store(budget);
+    let tables: Vec<Table> = [];
+    let objects = new Map<string, string>();
+    let clock: i64 = 0;
+    let from: i64 = 0;
+    let nextSegment: i64 = 1;
+    let manifestLsn: i64 = -1;
+    let stored: Vec<i64> = [];
+    let data: bytes = b""; let found = true;
+    try {
+        data = dir.readFile("MANIFEST");
+    } catch (e) {
+        if (e.code !== NOT_FOUND) { throw dbError({ kind: "io" }, e.message()); }
+        found = false;
+    }
+    if (found) {
+            let body = b"";
+            const b = unseal(data);
+            if (b !== undefined) {
+                body = b;
+            } else {
+                throw dbError({ kind: "corrupt" }, "MANIFEST checksum mismatch");
+            }
+            let r = reader(body);
+            const head = manifestHead(r); clock = head.clock; from = head.from;
+            manifestLsn = from;
+            nextSegment = head.nextSegment;
+            const count = r.count(8);
+            for (const t of range(0, count)) {
+                const schema = r.schema();
+                let table = new Table(schema);
+                table.nextKey = r.int64();
+                const segments = r.count(8);
+                for (const k of range(0, segments)) {
+                    const id = r.int64();
+                    const run = r.byte() === 1u;
+                    const mapped = r.count(4); let slots: Vec<i64> = [];
+                    for (const c of range(0, mapped)) { slots.push(i64(r.word32())); }
+                    const ended = r.count(16);
+                    let rows: Vec<i64> = [];
+                    let ends: Vec<i64> = [];
+                    for (const e of range(0, ended)) { rows.push(r.int64()); ends.push(r.int64()); }
+                    if (r.bad) { throw dbError({ kind: "corrupt" }, "MANIFEST malformed"); }
+                    // A file opens from its head alone: its columns come back one by one as queries name them
+                    // (ColdHome.column), so an open reads no column and a database larger than memory opens at once.
+                    let segment = segmentFrom(dir, id, meter);
+                    if (slots.length > 0) {
+                        let prior: i64 = -1;
+                        for (const slot of slots) {
+                            if (slot <= prior || slot >= segment.width()) { throw dbError({kind: "corrupt"}, "MANIFEST column slot out of range"); }
+                            prior = slot;
+                        }
+                        segment = segment.projected(slots);
+                    }
+                    if (segment.width() > schema.columns.length) { throw dbError({kind: "corrupt"}, "MANIFEST segment wider than schema"); }
+                    // A search reads a segment's text index and graph, not its columns: they come back at the open.
+                    let text: Vec<bool> = [];
+                    let vector: Vec<bool> = [];
+                    let specs: Vec<Spec> = [];
+                    let anyIndexed = false;
+                    for (const c of range(0, schema.columns.length)) {
+                        text.push(schema.indexedBy(c, "text"));
+                        vector.push(schema.indexedBy(c, "vector"));
+                        specs.push(specOf(vector[c] ? schema.indexOptions(c, "vector") : ""));
+                        if (text[c] || vector[c]) { anyIndexed = true; }
+                    }
+                    if (anyIndexed) {
+                        try {
+                            segment.loadIndexes(text, vector, specs);
+                        } catch (e) {
+                            throw dbError({ kind: "io" }, `${segmentName(id)}: ${e.message()}`);
+                        }
+                    }
+                    let full: Vec<i64> = [];
+                    if (ended > 0) {
+                        full = new Array(segment.rows).fill(INF);
+                        for (const e of range(0, ended)) {
+                            if (rows[e] < 0 || rows[e] >= segment.rows) {
+                                throw dbError({ kind: "corrupt" }, "MANIFEST deletion out of range");
+                            }
+                            full[rows[e]] = ends[e];
+                        }
+                    }
+                    // A segment opens cold, so a database larger than memory opens: decoding every segment first ran out of
+                    // memory at 5M rows of ClickBench's hits.
+                    table.attachCold(segment, full, segment.cold[0]);
+                    stored.push(id);
+                    if (run) { table.addRunOf(id); }
+                }
+                const nextKey = table.nextKey;
+                let keys: Option<Vec<Value>> = undefined; if (mend) { keys = []; }
+                try { table.reindexMending(keys); } catch (m) { throw dbError({ kind: "unique" }, m); }
+                if (keys !== undefined) { for (const key of keys) { mended.push(`${schema.name}: ${key.show()}`); } }
+                if (nextKey > table.nextKey) { table.nextKey = nextKey; }
+                names.set(schema.name, tables.length);
+                tables.push(table);
+            }
+            const objectCount = r.count(8);
+            for (const o of range(0, objectCount)) { const k = r.text(); objects.set(k, r.text()); }
+            if (r.bad || !r.done()) { throw dbError({ kind: "corrupt" }, "MANIFEST malformed"); }
+        }
+    // The checkpoint's statistics: the log's changes count on toward the next ones, so replay takes them again only where
+    // they went stale (below). A table without them samples, as a new one does.
+    if (tables.length > 0) {
+        let stats = b"";
+        stats = dir.readFile("STATS").valueOr(stats);
+        for (const k of decodeStats(stats, clock)) {
+            const i = names.get(k.name);
+            if (i !== undefined) { tables[i].stats = k.stats; tables[i].changed = k.changed; }
+        }
+    }
+    // Segment files a crash left unnamed by the MANIFEST (a merge's inputs, a checkpoint's partial output) go at the next checkpoint.
+    let orphans: Vec<i64>= [];
+    let files: Vec<string> = []; let listed = false;
+    try { files = dir.list(""); listed = true; } catch { /* no listing: listed stays false */ }
+    if (listed) {
+            for (const name of files) {
+                if (name.startsWith("spill-")) {
+                    try { dir.remove(name); } catch {}
+                }
+                if (name.startsWith("seg-") && name.byteLength === 20) {
+                    const id = parseRadix(name.byteSlice(4, 20), 16).valueOr(-1);
+                    if (id >= 0 && !stored.includes(id) && segmentName(id) === name) { orphans.push(id); }
+                }
+            }
+    }
+    let opened: Option<Opened> = undefined;
+    let log: Option<Log> = undefined;
+    let torn: i64 = 0;
+    try {
+        const o = openLog(dir, from, repair, context);
+        opened = o;
+        log = o.log;
+        torn = o.torn;
+    } catch (e) {
+        throw logOpeningCause(e, cleanup);
+    }
+    let engine = blankEngine(dir, log!, clock);
+    engine.names = names;
+    engine.tables = tables;
+    engine.objects = objects;
+    engine.nextSegment = nextSegment;
+    let cold = engineCold(budget, stored, orphans); cold.meter = meter; engine.cold = [cold];
+    engine.cold[0].homes = engine.coldHomes();
+    engine.manifestLsn = manifestLsn;
+    try {
+        const branch = readHistory(dir);
+        if (branch !== undefined) { engine.history = branch.id; }
+    } catch (m) {
+        retainOpening(engine.log, cleanup);
+        throw dbError({ kind: "corrupt" }, m);
+    }
+    // Replay goes commit by commit: a grouped commit (a chunked load) applies only once sealed.
+    let replayContext = context;
+    if (replayContext === undefined) {
+        let read: Option<Resources> = undefined;
+        try { read = resources(CHANGE_READ_BYTES, 0, 64); } catch (e) {
+            retainOpening(engine.log, cleanup);
+            throw ioFault(e);
+        }
+        const r = read!;
+                try {
+                    const c = readResources(Memory.create(r), 65536);
+                    replayContext = c;
+                } catch (e) {
+                    retainOpening(engine.log, cleanup);
+                    throw ioFault(e);
+                }
+    }
+    let cursor = engine.log.commitCursor(opened!.cursor().from);
+    while (true) {
+        let commit: CommitRange | undefined = undefined;
+        try {
+            const next = engine.log.nextCommit(cursor, replayContext!);
+            commit = next;
+        } catch (e) {
+            retainOpening(engine.log, cleanup);
+            throw ioFault(e);
+        }
+        if (commit === undefined) { break; }
+        try { engine.replayGroup(commit, replayContext!); } catch (e) { retainOpening(engine.log, cleanup); throw e; }
+    }
+    try { torn += engine.log.cutUnfinished(cursor.tracker, cursor.from, repair); } catch (e) {
+        retainOpening(engine.log, cleanup);
+        throw dbError(e.kind === "io" ? { kind: "io" } : { kind: "corrupt" }, e.message());
+    }
+    engine.committed = engine.clock; engine.durable = engine.clock;
+    // Replay may have grown the tables past the budget; index pages go now too.
+    engine.evictCold();
+    // Startup is not queryable: sample its final state once, rather than each replay threshold.
+    for (const i of range(0, engine.tables.length)) {
+        if (engine.tables[i].statsStale()) { engine.tables[i].analyze(engine.clock); }
+    }
+    // Replay can see an intact tail retained after a failed sync. Certify it before a writable
+    // reopen publishes its durable cut; inspect must remain read-only.
+    if (repair) {
+        try { engine.log.sync(); } catch (e) {
+            retainOpening(engine.log, cleanup);
+            throw dbError({ kind: "io" }, `recovered log sync failed: ${e.message()}`);
+        }
+    }
+    engine.refreshSlots();
+    // The ends a repair made are in no log record: the next checkpoint writes them with nothing new in the log.
+    if (mended.length > 0) { engine.cold[0].owed = true; }
+    return { engine: engine, torn: torn, records: opened!.records, mended: mended };
+}
+function segmentFrom(dir: Disk, id: i64, meter: ColdMeter): Segment throws DbError {
+    let s: Segment;
+    try {
+        s = openCold(dir, segmentName(id), meter);
+    } catch (why) {
+        throw dbError({ kind: "corrupt" }, `${segmentName(id)}: ${why}`);
+    }
+    if (s.id !== id) { throw dbError({ kind: "corrupt" }, `${segmentName(id)}: wrong id`); }
+    return s;
+}
+
+/* Applies the log record `body` at `lsn`, as recovery and a standby do: it must be well formed,
+ * after the last commit applied, and valid against the tables. */
+/** IO failures from range-backed decoding retain their original status; malformed bytes
+ * remain corruption. No partially applied startup engine is ever published. */
+export function recoveryError(r: Reader, lsn: i64): DbError {
+    if (r.error !== undefined) {
+        return dbError({ kind: "io" }, `log record at ${lsn}: ${r.error!.message()}`);
+    }
+    return dbError({ kind: "corrupt" }, `log record at ${lsn} is malformed`);
+}
+/** A table as a checkpoint plan holds it: its segments and their ends then, and, when they are
+ * to be merged, the merged segment's id and their parts. */
+export type Shot = {
+    schema: Schema;
+    nextKey: i64;
+    segments: Vec<Segment>;
+    ends: Vec<Vec<Vec<i64>>>;
+    merge: i64;
+    parts: Vec<Part>;
+    runs: Vec<i64>;
+    /** The ids of the pieces of the join of JOINPARTS (joinRuns), none for no join; MEETING: runs whose key ranges meet. */
+    joinIds: Vec<i64>;
+    joinParts: Vec<Part>;
+    meeting: bool;
+    kept: KeptStats;
+};
+/** A checkpoint's state, taken on the writer in one step (`planCheckpoint`): every commit up to
+ * `clock` is in a segment and the log from `lsn` holds the rest. Values only, so `runCheckpoint`
+ * may work on it on a thread of its own while the writer goes on. */
+export type Plan = {
+    lsn: i64;
+    clock: i64;
+    nextSegment: i64;
+    tables: Vec<Shot>;
+    objects: Map<string, string>;
+    stored: Vec<i64>;
+    oldest: i64;
+    settled: bool;
+    catalog: i64;
+    /** The MANIFEST writes before the plan (ColdState.manifests): another one since overtook it. */
+    manifests: i64;
+    /** ANALYZE took statistics since the last checkpoint (Engine.analyzed): the STATS file is new without the log. */
+    analyzed: bool;
+    /** The plan left a join to the checkpoint's thread (Engine.planCheckpoint INLINE): the next checkpoint there is due. */
+    left: bool;
+};
+/** A segment file to write. */
+type SegmentFile = { id: i64; data: bytes; slots: Vec<i64>; };
+/** What a plan computes to: the files to write, the manifest naming `live` segments, and per
+ * table the compaction the writer then installs (db/core/table.vok Table.install). */
+export type Done = {
+    lsn: i64;
+    catalog: i64;
+    /** Its plan's Plan.manifests. */
+    manifests: i64;
+    files: Vec<SegmentFile>;
+    wrote: Vec<i64>;
+    manifest: bytes;
+    /** The STATS file (encodeStats). */
+    stats: bytes;
+    /** The bytes of its files and manifest. */
+    bytes: i64;
+    live: Vec<i64>;
+    merged: Vec<Option<Merged>>;
+    joined: Vec<Option<Merged>>;
+    /** `rewrites`: per table, the resident segments a checkpoint gave the vector and text indexes the schema has and they
+     * lacked (CREATE INDEX on rows in segments): finishCheckpoint writes and installs each one still resident, as a cold
+     * one may have read the old file's directory. */
+    rewrites: Vec<Vec<Segment>>;
+    /** Its plan's Plan.analyzed. */
+    analyzed: bool;
+    /** A merge or a join of it replaced nothing for want of room (Merged.short): the work is owed. */
+    short: bool;
+    /** Its plan's Plan.left. */
+    left: bool;
+};
+
+/* A plan's work, which reads nothing but the plan: compactions, the encoding of every segment
+ * not on disk yet and the manifest. The server runs it on a thread of its own. */
+/** The rows of a segment that ended and when, in pairs, from its ends in pages. */
+function endedRows(pages: Vec<Vec<i64>>, rows: i64): Vec<i64> {
+    let e: Vec<i64> = [];
+    if (pages.length > 0) {
+        for (const r of range(0, rows)) {
+            const x = pages[r / PAGE][r % PAGE];
+            if (x !== INF) { e.push(r); e.push(x); }
+        }
+    }
+    return e;
+}
+/** Writes and syncs the new segment files of D in DIR (a task of the writer's loop): 1, or the error code. */
+export function writeSegmentFiles(dir: Disk, d: Done): i64 {
+    for (const f of d.files) {
+        try {
+            const n = dir.replaceFile(segmentName(f.id), f.data);
+            if (n !== f.data.length) { return -5; }
+        } catch (e) {
+            if (e.code >= 0) { return -5; }
+            return e.code;
+        }
+    }
+    return 1;
+}
+/** D after writeSegmentFiles wrote its files: finishCheckpoint only records them. */
+export function segmentsWritten(d: Done): Done {
+    let w = d;
+    for (const f of d.files) { w.wrote.push(f.id); }
+    w.files = [];
+    return w;
+}
+/** SEGMENTS with merge C's piece in the place of the first segment it replaced, as Table.install puts it: the segments
+ * the merge left (key runs, and those past its byte bound) keep their places, oldest first. With each, its ended rows
+ * (ENDS: the segments' ends in pages). */
+type Placed = { segments: Vec<Segment>; ended: Vec<Vec<i64>>; };
+function placePieces(c: Merged, segments: Vec<Segment>, ends: Vec<Vec<Vec<i64>>>): Placed {
+    let out: Placed = { segments: [], ended: [] }; let placed = false;
+    for (const p2 of range(0, segments.length)) {
+        if (!c.replaced.includes(segments[p2].id)) {
+            out.segments.push(segments[p2]);
+            out.ended.push(endedRows(ends[p2], segments[p2].rows));
+            continue;
+        }
+        if (placed) { continue; }
+        placed = true;
+        for (const piece of c.pieces) { out.segments.push(piece.segment); out.ended.push(endedOf(piece.ends)); }
+    }
+    return out;
+}
+/** runCheckpoint on the thread whose root is SYS: the plan's cold segments read through its own handle of FOLDER (an empty
+ * one: the plan as it is), since the writer's handles are fault 14 there. */
+export function runCheckpointOn(folder: string, p: Plan): Done {
+    if (folder === "") { return runCheckpoint(p); }
+    const dir = sys.directory(folder); const disk = diskOf(dir); const d = runCheckpoint(p.on(disk), disk); dir.dispose();
+    return d;
+}
+/** DISK: where a join of key runs writes each piece's file as it makes it (joinRuns); none: the pieces' files are among
+ * the plan's (Done.files). */
+export function runCheckpoint(p: Plan, disk: Option<Disk> = undefined): Done {
+    let files: Vec<SegmentFile> = [];
+    let wrote: Vec<i64> = [];
+    let live: Vec<i64> = [];
+    let merged: Vec<Option<Merged>> = [];
+    let joined: Vec<Option<Merged>> = [];
+    let rewrites: Vec<Vec<Segment>> = []; let short = false;
+    let m = MANIFEST_RUNS;
+    writeU64LE(m, unsigned(p.clock, 64));
+    writeU64LE(m, unsigned(p.lsn, 64));
+    writeU64LE(m, unsigned(p.nextSegment, 64));
+    writeU32LE(m, u64(p.tables.length));
+    for (const t of p.tables) {
+        let segments = t.segments;
+        // Per segment, the rows that ended and when.
+        let ended: Vec<Vec<i64>> = [];
+        if (t.merge >= 0) {
+            const c = compaction(t.parts, t.schema, t.merge, p.oldest, p.settled); if (c.short) { short = true; }
+            merged.push(c);
+            const placed = placePieces(c, segments, t.ends);
+            segments = placed.segments; ended = placed.ended;
+        } else {
+            merged.push(undefined);
+            for (const p2 of range(0, segments.length)) { ended.push(endedRows(t.ends[p2], segments[p2].rows)); }
+        }
+        // The joined runs give way to the pieces of their join, runs too (in the place of the first of them).
+        let runs = t.runs;
+        let join: Merged | undefined = undefined;
+        if (t.joinIds.length > 0) {
+            let names: Vec<string> = []; for (const id of t.joinIds) { names.push(segmentName(id)); }
+            join = joinRuns(t.joinParts, t.schema, t.joinIds, names, p.oldest, p.settled, t.meeting, disk);
+        }
+        if (join !== undefined) { if (join.short) { short = true; } }
+        // A join that gave up replaces nothing (joinRuns).
+        let made = new Map<i64, bytes>();
+        if (join !== undefined && join.replaced.length > 0) {
+            let c = join;
+            for (const k of range(0, c.pieces.length)) {
+                runs.push(c.pieces[k].segment.id);
+                if (c.pieces[k].stored) { wrote.push(c.pieces[k].segment.id); }
+                made.set(c.pieces[k].segment.id, c.pieces[k].data); c.pieces[k].data = b"";
+            }
+            let kept: Vec<Segment> = []; let keptEnded: Vec<Vec<i64>> = []; let placed = false;
+            for (const k of range(0, segments.length)) {
+                if (!c.replaced.includes(segments[k].id)) {
+                    kept.push(segments[k]);
+                    keptEnded.push(ended[k]);
+                    continue;
+                }
+                if (placed) { continue; }
+                placed = true;
+                for (const piece of c.pieces) { kept.push(piece.segment); keptEnded.push(endedOf(piece.ends)); }
+            }
+            segments = kept; ended = keptEnded;
+            joined.push(c);
+        } else { joined.push(undefined); }
+        let again: Vec<Segment> = [];
+        for (const s of segments) {
+            if (made.has(s.id)) { continue; }
+            const at = s.unindexed(t.schema);
+            if (at.length > 0) { again.push(s.reindexed(t.schema, at)); }
+        }
+        rewrites.push(again);
+        writeSchema(m, t.schema);
+
+        writeU64LE(m, unsigned(t.nextKey, 64));
+        writeU32LE(m, u64(segments.length));
+        for (const k of range(0, segments.length)) {
+            const s = segments[k];
+            live.push(s.id);
+            const stored = p.stored.includes(s.id);
+            const piece = made.get(s.id);
+            if (piece !== undefined) {
+                if (piece.length > 0) { files.push({ id: s.id, data: piece, slots: [] }); }
+            } else if (!stored) { files.push({ id: s.id, data: encode(s), slots: s.slots }); }
+            writeU64LE(m, unsigned(s.id, 64));
+            if (runs.includes(s.id)) { m.push(1u); } else { m.push(0u); }
+            const slots = stored ? s.slots : [];
+            writeU32LE(m, u64(slots.length)); for (const slot of slots) { writeU32LE(m, u64(slot)); }
+            writeU32LE(m, u64(ended[k].length / 2));
+            for (const x of ended[k]) { writeU64LE(m, unsigned(x, 64)); }
+        }
+    }
+    writeU32LE(m, u64(p.objects.size()));
+    for (const k of p.objects.keys()) { writeText(m, k); writeText(m, p.objects.get(k)!); }
+    seal(m);
+    let kept: Vec<KeptStats> = []; for (const t of p.tables) { kept.push(t.kept); }
+    const stats = encodeStats(p.clock, kept);
+    let written = m.length + stats.length; for (const f of files) { written += f.data.length; }
+    return {
+        lsn: p.lsn,
+        catalog: p.catalog,
+        manifests: p.manifests,
+        files: files,
+        wrote: wrote,
+        manifest: m,
+        stats: stats,
+        bytes: written,
+        live: live,
+        merged: merged,
+        joined: joined,
+        rewrites: rewrites,
+        analyzed: p.analyzed,
+        short: short,
+        left: p.left
+    };
+}
+/** The bytes the tables keep in memory (Engine.evictCold; 0 keeps everything resident), the cold-read meter, and the
+ * segment ids whose files exist (stored), and the segment files no checkpoint names any more (retired): a thread's view or a cold read may still read one, so the next
+ * checkpoint removes them (Engine.writeCheckpoint). `folder`: the path of the database folder, which a thread that reads cold
+ * segments opens for itself (its spawner's handles are fault 14 there), or empty; db/server/server.vok sets it. */
+type EngineCold = {
+    budget: i64;
+    meter: ColdMeter;
+    stored: Vec<i64>;
+    retired: Vec<i64>;
+    /** Each retired segment: the next transaction id and the published view's sequence when it retired. A transaction
+     * with a lower id, and a reader of a view up to that sequence, may still read it (Engine.retiredSafe). */
+    retiredTx: Map<i64, i64>;
+    retiredSeq: Map<i64, i64>;
+    /** The spill files the tables' trees wrote (Ordered.evictLeaves), by name: none while a tree names one, then the next
+     * transaction and the view sequence when the last stopped naming it (a compaction moved it, or the tree is gone). A
+     * sweep removes it once no reader can read it (Engine.sweepSpills); only an open removed them, and a server up three
+     * days held 99 files, 33 GB. */
+    spills: Map<string, Vec<i64>>;
+    /** The sequence of the view published now and the lowest one a reader on another thread holds (Engine.readers); INF
+     * and INF with no such reader. */
+    readersAt: i64;
+    readersFloor: i64;
+    /** What the last sweep saw of the readers and of the oldest open transaction (Engine.retiredWait); -1 before one. */
+    sweptAt: i64;
+    sweptFloor: i64;
+    sweptFirst: i64;
+    /** The segments the MANIFEST on disk names, once a checkpoint of this process wrote it, and how many it wrote. */
+    live: Vec<i64>;
+    manifests: i64;
+    liveKnown: bool;
+    /** Every cold home, by segment id, from when it is made (Engine.homeOf) to when its segment retires (Engine.retire):
+     * the engine owns each home's cells, which last until they are closed (Task.lasting), not until a task ends. Read from
+     * the tables at each checkpoint, the homes that an eviction made after it were not here when their segments merged away,
+     * and each kept its columns: a 37,000-row table written whole every ten minutes filled 4 GB in two days. */
+    homes: Map<i64, ColdHome>;
+    /** The homes of retired segments, their columns released: a view may still read one back from its file. The
+     * checkpoint that removes the file closes the home's cells (Engine.removeRetired). */
+    leaving: Map<i64, ColdHome>;
+    /** The key runs the tables held at the last checkpoint's plan (Engine.checkpointDue). */
+    runsSeen: i64;
+    /** The last checkpoint merged segments or joined key runs, or none ran yet: more may be left, and the next is due
+     * with no write (Engine.joinDue). */
+    joinDebt: bool;
+    /** The table that takes a checkpoint's merge room first: the one after the last that took some (Engine.planCheckpoint). */
+    mergeFrom: i64;
+    /** The bytes the running checkpoint's merges and joins may hold, counted among the grants (ColdMeter.grants), so
+     * the cells give way to them (Engine.evictCold) as to a statement's (Engine.holdMergeRoom). */
+    mergeHeld: i64;
+    /** The next checkpoint makes no merge and no join (Engine.leanCheckpoint); a finished checkpoint clears it. */
+    lean: bool;
+    /** The checkpoints that ended at the memory limit since the last merge or join that was installed: the room that
+     * the next one waits for doubles with each (Engine.joinDue). */
+    leans: i64;
+    /** The tables hold ends that no log record and no MANIFEST has (a repair at the open): the next checkpoint writes. */
+    owed: bool;
+    checked: i64;
+    applied: i64;
+    checkedBytes: i64;
+    folder: string;
+    /** What this engine's running statement holds of the meter's grants (Engine.grant), given back after a fault (GrantHold). */
+    granted: Task.Cell<i64>;
+    /** What it holds of the meter's windows (GrantHold.claim), given back the same way. */
+    windowed: Task.Cell<i64>;
+    /** What it waits for of the pool (GrantHold.awaitFreed), taken off the meter's waiting the same way. */
+    waited: Task.Cell<i64>;
+    /** What it reserved of the pool for its state (GrantHold.reserve), which its own grants do not count against. */
+    reserved: Task.Cell<i64>;
+};
+function engineCold(budget: i64, stored: Vec<i64>, retired: Vec<i64>): EngineCold {
+    const meter = coldMeter();
+    meter.budget.store(budget);
+    return {
+        budget: budget,
+        meter: meter,
+        stored: stored,
+        retired: retired,
+        homes: new Map<i64, ColdHome>(),
+        leaving: new Map<i64, ColdHome>(),
+        retiredTx: new Map<i64, i64>(),
+        retiredSeq: new Map<i64, i64>(),
+        spills: new Map<string, Vec<i64>>(),
+        readersAt: INF,
+        readersFloor: INF,
+        sweptAt: -1,
+        sweptFloor: -1,
+        sweptFirst: -1,
+        live: [],
+        manifests: 0,
+        liveKnown: false,
+        runsSeen: 0,
+        joinDebt: true,
+        mergeFrom: 0,
+        mergeHeld: 0,
+        lean: false,
+        leans: 0,
+        owed: false,
+        checked: 0,
+        applied: 0,
+        checkedBytes: 0,
+        folder: "",
+        granted: Task.cell<i64>(0),
+        windowed: Task.cell<i64>(0),
+        waited: Task.cell<i64>(0),
+        reserved: Task.cell<i64>(0)
+    };
+}
+/** The grants of an engine's running statement, which a runtime fault leaves taken: its task runs no Engine.ungrant. One
+ * left by ClickBench Q29 at 2.6 GB (R011) took the grant from every later GROUP BY: Q33 ran 31 passes, not 15 (60 s, 17).
+ * BUDGET: the meter's, whose two thirds the grants share. A holder takes and gives back grants without the engine (a
+ * stored sort, finite.vok). WINDOWS and WINDOWED hold a scan's window the same way (GrantHold.claim); FREED, WAITING and
+ * WAITED let a statement wait for the pool (GrantHold.reserve). */
+export type GrantHold = {
+    granted: Task.Cell<i64>;
+    grants: Task.Atomic;
+    budget: Task.Cell<i64>;
+    windowed: Task.Cell<i64>;
+    windows: Task.Atomic;
+    freed: Task.Cell<i64>;
+    waiting: Task.Atomic;
+    waited: Task.Cell<i64>;
+    reserved: Task.Cell<i64>;
+};
+/** Gives back what HOLD's statement still holds (stored.vok abandonStored), and what it waited for. */
+export function releaseGrants(hold: GrantHold): void {
+    const n = hold.granted.load();
+    if (n > 0) { hold.grants.fetchAdd(-n); hold.granted.store(0); hold.freed.store(Task.now()); }
+    const w = hold.windowed.load();
+    if (w > 0) { hold.windows.fetchAdd(-w); hold.windowed.store(0); }
+    const waited = hold.waited.load();
+    if (waited > 0) { hold.waiting.fetchAdd(-waited); hold.waited.store(0); }
+    hold.reserved.store(0);
+}
+/** Rows changed between budget checks after commits (Engine.finishApply). */
+export const EVICT_CHECK_ROWS: i64 = 65536;
+/** Applied operation bytes between budget checks, as a share of the budget: a table of wide rows reaches the budget in few rows. */
+export const EVICT_CHECK_SHARE: i64 = 32;
+/** Eviction shares are byte targets, not exact accounting: divide first so multi-GiB totals cannot overflow. */
+export function evictionShare(bytes: i64, over: i64, total: i64): i64 {
+    return i64(f64(bytes) / f64(total) * f64(over));
+}
+/** A tree's spill file; open removes them all (they hold no data the WAL and segments lack). */
+export function spillName(n: i64): string { return `spill-${n}`; }
+/** A load through one transaction, chunk by chunk (Conn.bulkLoad): each chunk is one WAL group record, applied to the
+ * group's own copy of the tables, which its commit publishes at once. A crash before the commit leaves no row visible:
+ * recovery replays only a sealed group (Engine.replayGroup). */
+export type ChunkedTx = {
+    tx: Tx;
+    table: string;
+    clock: i64;
+    catalog: i64;
+    tables: Vec<Table>;
+    next: i64;
+    changed: i64;
+    writer: GroupWriter;
+    identity: bytes;
+    grant: ResourceLease;
+    policy: ResourcePolicy;
+    life: Ref<i64>;
+    revision: i64;
+    failed: string;
+    closed: bool;
+    files: Vec<i64>;
+    firstRun: i64;
+    hashes: KeyHashes;
+    deferred: bool;
+    /** syncing: the syncs of the run files the group wrote (writeRun), running while it parses on; its commit waits for them.
+     * adopting: its fresh runs, each to be named its WAL chunk once synced (Engine.adoptRuns). building: its runs that build on
+     * threads of their own (Building), attached later (Engine.attachBuilt). */
+    syncing: Vec<Task.Promise<bool, IoError>>;
+    adopting: Vec<StagedRun>;
+    building: Vec<Building>;
+};
+/** A run file a group wrote whose WAL chunk it is to be (Log.adoptGroupChunks): its table, its rows, its segment's and
+ * before-images' bytes, and the bytes, CRC-32 and SHA-256 of all after its record's prefix (its rest), taken as it was
+ * written. */
+export type StagedRun = {
+    table: string;
+    id: i64;
+    rows: i64;
+    data: i64;
+    images: i64;
+    rest: i64;
+    crc: u64;
+    digest: bytes;
+};
+/** How a load sizes its chunks so each fits one WAL range (GROUP_CHUNK_BYTES): the payload bound,
+ * and the most journal bytes a put adds besides three times its operation bytes (its key and its
+ * after-image each fit in the operation; Journal.entryWireSize). */
+export type ChunkBudget = {payload: i64; perPut: i64;};
+/** A live row that holds a key of a load's chunk (Engine.chunkedHeldRowsWithContext), at `loc`; `own` when the load wrote it. */
+export type HeldRow = {row: Vec<Value>; loc: i64; own: bool;};
+/** A chunk's run while it builds on a thread of its own (buildRun), so the load parses its next chunks meanwhile: built in
+ * line, each chunk held the server's thread for 70 ms (12.8 s of a 19.6 s COPY of 10M ClickBench rows). It keeps what
+ * built it: its pages' columns and their key order (none when they are in it), so a run past one WAL range is built
+ * again as two (Building.halves). */
+export type Building = {
+    table: string;
+    schema: Schema;
+    parts: Vec<Vec<Column>>;
+    order: Vec<u32>;
+    keys: Vec<Value>;
+    olds: Vec<i64>;
+    images: Vec<Column>;
+    sequence: i64;
+    wall: i64;
+    bound: i64;
+    id: i64;
+    rows: i64;
+    thread: Task.Thread<Built>;
+};
+/** A built run: its segment, the record its file holds (stagedHead, then the rest), the rest's bytes, CRC-32 and SHA-256,
+ * its keys' hashes (chunkedDistinct), and its segment's and before-images' bytes; `fits` false when the record is past one
+ * WAL range. */
+export type Built = {
+    run: BuiltRun;
+    file: Vec<bytes>;
+    rest: i64;
+    crc: u64;
+    digest: bytes;
+    hashes: Vec<u64>;
+    data: i64;
+    images: i64;
+    fits: bool;
+};
+/** The columns of PARTS, each a page's columns of SCHEMA, joined end to end, a column a core (sortedConcat). */
+export function joinedColumns(parts: Vec<Vec<Column>>, schema: Schema): Vec<Column> {
+    if (parts.length === 1) { return parts[0]; }
+    const held = parts;
+    return Task.parallel(schema.columns.length, (c: i64): Column => {
+        let column: Vec<Column>= [];
+        for (const p of held) { column.push(p[c]); }
+        return sortedConcat(column, schema.columns[c].ty);
+    });
+}
+/** The hashes of a load's keys (encodeTuple), in KEY_HASH_PARTS parts by their top six bits, each sorted up to `sorted` and
+ * the hashes added since after that, `held` of the `count` in memory and the others in spill files (Engine.addHashes), a
+ * part's ranges in `spilled`. One Vec of 237M hashes doubled past an 8 GB limit (R011), and held whole they were 1.9 GB of
+ * it; each upsert chunk merged a copy of all of it. A part grows by its share, and only its tail is sorted
+ * (KeyHashes.settle). */
+export type KeyHashes = {parts: Vec<Vec<u64>>; sorted: Vec<i64>; count: i64; held: i64; spilled: Vec<Vec<HashRange>>;};
+/** Bytes of a spill file that hold hashes of one part. */
+export type HashRange = {name: string; offset: i64; length: i64;};
+export const KEY_HASH_PARTS: i64 = 64;
+export function keyHashes(): KeyHashes {
+    let parts: Vec<Vec<u64>>= []; let spilled: Vec<Vec<HashRange>>= [];
+    for (const p of range(0, KEY_HASH_PARTS)) {
+        const none: Vec<u64>= []; parts.push(none); const no: Vec<HashRange>= []; spilled.push(no);
+    }
+    return {parts: parts, sorted: new Array(KEY_HASH_PARTS).fill(0), count: 0, held: 0, spilled: spilled};
+}
+/** A load an explicit transaction staged for its COMMIT (Conn.staged): its runs, cold in the files staging wrote, their
+ * key bounds and key hashes, and its table's last write and the catalog when it was staged. Its rows begin at the
+ * commit's sequence (appendStaged), not at the staging one their files hold: a statement never runs between a commit's
+ * apply and its end, every snapshot that sees the runs is at least the commit's, and a recovery attaches the WAL chunk
+ * at its group's sequence (replaySegmentChunk). `syncing` are the syncs of its run files still running, which the COMMIT
+ * waits for (Engine.settleStaged), `adopting` the runs the COMMIT names its WAL chunks (Engine.adoptRuns), and `building`
+ * its runs that still build (Engine.finishStaged). */
+export type StagedLoad = {
+    table: string;
+    runs: Vec<Segment>;
+    low: Vec<Value>;
+    high: Vec<Value>;
+    hashes: KeyHashes;
+    rows: i64;
+    lastWrite: i64;
+    catalog: i64;
+    syncing: Vec<Task.Promise<bool, IoError>>;
+    adopting: Vec<StagedRun>;
+    building: Vec<Building>;
+};
+/** Actor-owned preparation retains its admission. It is not visible or queued in WAL until publication.
+ * Every receipt alias shares the lifecycle (a heap cell: phase and admission); the payload (operations, WAL sections) is a plain value, so the bounded world heap never holds a copy of
+ * a large commit. */
+export type PreparedState = {
+    encoding: CommitEncoding;
+    clock: i64;
+    catalog: i64;
+    end: i64;
+    nextSegment: i64;
+    identity: bytes;
+    lease: ResourceLease;
+    phase: i64;
+};
+export type PreparedLife = {identity: bytes; lease: ResourceLease; phase: i64;};
+export type PreparedCommit = {_life: Ref<Option<PreparedLife>>; _body: PreparedState;};
+/** One actor owns this cache and the existing PendingStorage. Only logical Engine snapshots
+ * cross read-only threads; never independently copy/republish this mutable IO context. */
+export type StorageContext = {
+    scope: Ref<Resources>;
+    cache: PageCache;
+    pending: PendingStorage;
+    receiveCursor: Option<CommitCursor>;
+    openingCleanup: Option<Ref<OpeningCleanup>>;
+    openingGrant: Option<ResourceLease>;
+    openingFault: Option<DbError>;
+    opened: bool;
+    closed: bool;
+    dataBudget: i64;
+    /** Set before the open by vokdb repair: a key with two live rows keeps the newer one (Table.oneLive). */
+    mendKeys: bool;
+};
+export function storageContext(
+    dir: Disk, scope: Ref<Resources>, cacheSlots: i64, pendingPageBytes: i64
+): StorageContext throws DbError {
+    // The page cache holds at most a quarter of the actor (resourcePolicy sizes its slots so): statements, folds and
+    // commits keep the rest.
+    const context: ResourceContext = { kind: "scoped", scope };
+    const cacheBytes = context.available() / 4;
+    let cache = pageCacheContext(dir, context, cacheSlots, cacheBytes).mapErr(ioFault);
+    try {
+        const pending = pendingStorage(scope, pendingPageBytes); return {
+            scope: scope,
+            cache: cache,
+            pending: pending,
+            receiveCursor: undefined,
+            openingCleanup: undefined,
+            openingGrant: undefined,
+            openingFault: undefined,
+            opened: false,
+            closed: false,
+            dataBudget: dataBudgetOf(scope),
+            mendKeys: false
+        };
+    } catch (e) { try { cache.closeContext(context); } catch {} throw e; }
+}
+/** The scale of an actor's statements: their grants' pool (two thirds, GrantHold.take), a scan's window and a segment's share
+ * (three quarters of its own memory; a statement past its own state borrows half of it, Engine.lendCold). The cells hold no
+ * share of it: they keep the room no statement holds (Engine.evictCold). */
+function dataBudgetOf(scope: Ref<Resources>): i64 { return Memory.load(scope).memoryLimit / 4 * 3; }
+/** The format prefix chooses an existing recovery owner, never a fallback after refusal.
+ * Both owners certify the full MANIFEST checksum and their own version/framing contracts.
+ * Actor recovery chooses by format before replay; a rejected cold tail never falls back to resident hydration or a
+ * different resource issuer. With `repair` false it replays the WAL tail in memory and writes nothing to the database
+ * folder (vokdb verify); a torn tail stays on disk. */
+export function openRecoveryWithContext(
+    storage: mut StorageContext, policy: ResourcePolicy, repair: bool
+): Inspected throws DbError {
+    storage.requireUnopened();
+    const canonical =
+        resourcePolicy(policy.memory, policy.temporary).mapErr(ioFault);
+    if (canonical !== policy) {
+        throw dbError({ kind: "limit" }, "recovery requires canonical actor resource policy");
+    }
+    const scope = storage.scope;
+    readResources(scope, policy.pageBytes).mapErr(ioFault);
+    return openWithContext(storage, repair);
+}
+/** Opens the database of STORAGE under its own read resources. */
+export function openWithContext(storage: mut StorageContext, repair: bool): Inspected throws DbError {
+    storage.requireUnopened();
+    const disk = storage.cache.disk;
+    const scope = storage.scope; const pageBytes = storage.pending.pages.maxPageBytes;
+    const readContext = readResources(scope, pageBytes).mapErr(ioFault);
+    storage.prepareOpening();
+    let cleanup: OpeningCleanup | undefined = undefined;
+    let inspection: Inspected | undefined = undefined;
+    try {
+        inspection = openContext(disk, repair, readContext, cleanup, storage.dataBudget, repair && storage.mendKeys);
+    } catch (error) {
+        return storage.failOpening(error, cleanup);
+    }
+    return storage.finishOpening(inspection!, cleanup);
+}
+/** Query and actor reads use one body; a graph cache must be issued by its original fence. */
+export function requireReadContext(cache: PageCache, context: ResourceContext): bool throws DbError {
+    if (cache.isClosed()) { throw dbError({ kind: "stopped" }, "physical read cache is closed"); }
+    if (!context.valid(cache.lease())) {
+        throw dbError({ kind: "conflict" }, "physical read cache requires its original issuer and execution fence");
+    }
+    return true;
+}
+/** A write set a forwarding loop built on its read view (db/server/server.vok shipWrites): the snapshot it read, its
+ * isolation, its ops, reads and checks, and the answer it gave there. The engine's loop validates and commits it
+ * (Engine.adoptShipped) instead of running the statement again: the statement's planning, reads and expression work
+ * stay on the session's thread. */
+export type ShippedWrites = {
+    snapshot: i64;
+    isolation: string;
+    ops: Vec<Op>;
+    reads: Vec<Read>;
+    checks: Vec<Read>;
+    /** `patch`: the columns an autocommit UPDATE set from its rows' keys and constants (Conn.patch), else []. `before`: for each
+     * op, the version of its key the statement read (none: not known), which the commit's journal takes as its before-image
+     * while no commit changed the key since (Engine.adoptShipped). `row`: a put the loop made without the statement path (db/server/server.vok writeRow). */
+    patch: Vec<i64>;
+    before: Vec<Option<Vec<Value>>>;
+    answer: bytes;
+    row: bool;
+};
+export function writeShipped(
+    out: mut bytes, tx: Tx, from: i64, patch: Vec<i64>, before: Vec<Option<Vec<Value>>>, answer: bytes, made: bool
+): void {
+    // FROM: the ops before it are the transaction's earlier writes, which the engine holds already (Engine.adoptShippedWithContext).
+    writeU64LE(out, unsigned(tx.snapshot, 64));
+    writeText(out, tx.isolation);
+    writeU32LE(out, unsigned(tx.ops.length - from, 32));
+    tx.ops.writeFrom(out, from);
+    writeReads(out, tx.reads);
+    writeReads(out, tx.checks);
+    writeU32LE(out, unsigned(patch.length, 32));
+    for (const c of patch) { writeU32LE(out, unsigned(c, 32)); }
+    writeU32LE(out, unsigned(before.length, 32));
+    for (const b of before) {
+        const row = b;
+        if (row === undefined) { out.push(0u); } else {
+            out.push(1u);
+            writeU32LE(out, unsigned(row.length, 32));
+            writeRow(out, row);
+        }
+    }
+    if (made) { out.push(1u); } else { out.push(0u); }
+    writeBlob(out, answer);
+}
+/** The ops of TX from FROM on, which a statement the engine's loop ran for a mirrored transaction added (db/server/server.vok
+ * SHIP_MARK): its forwarding loop takes them as the transaction's own writes and runs the next statement itself. */
+export function writeShippedOps(out: mut bytes, tx: Tx, from: i64): void {
+    writeU32LE(out, unsigned(from, 32));
+    writeU32LE(out, unsigned(tx.ops.length - from, 32));
+    tx.ops.writeFrom(out, from);
+}
+export type ShippedOps = {from: i64; ops: Vec<Op>;};
+export function readShippedOps(data: bytes): Option<ShippedOps> {
+    let r = reader(data);
+    const from = i64(r.word32());
+    const n = r.count(1);
+    let ops: Vec<Op>= [];
+    for (const i of range(0, n)) { if (r.bad) { break; } ops.push(readOp(r)); }
+    if (r.bad || !r.done()) { return undefined; } return {from: from, ops: ops};
+}
+function writeReads(out: mut bytes, reads: Vec<Read>): void {
+    writeU32LE(out, unsigned(reads.length, 32));
+    for (const r of reads) {
+        switch (r.kind) {
+            case "key": {
+                const table = r.table;
+                const key = r.key;
+                out.push(1u);
+                writeText(out, table);
+                writeValue(out, key);
+                break;
+            }
+            case "entry": {
+                const table = r.table; const index = r.index; const values = r.values;
+                out.push(2u);
+                writeText(out, table);
+                writeText(out, index);
+                writeU32LE(out, unsigned(values.length, 32));
+                writeRow(out, values); break;
+            }
+            case "scan": { const table = r.table; out.push(3u); writeText(out, table); break; }
+            case "catalog": {
+                const revision = r.revision;
+                out.push(4u);
+                writeU64LE(out, unsigned(revision, 64));
+                break;
+            }
+            case "quiescent": { out.push(5u); break; }
+        }
+    }
+}
+export function readShipped(data: bytes): Option<ShippedWrites> {
+    let r = reader(data);
+    const snapshot = r.int64();
+    const isolation = string(r.blob());
+    const n = r.count(1);
+    let ops: Vec<Op>= [];
+    for (const i of range(0, n)) { if (r.bad) { break; } ops.push(readOp(r)); }
+    const reads = r.reads();
+    const checks = r.reads();
+    const m = r.count(4);
+    let patch: Vec<i64>= [];
+    for (const i of range(0, m)) { if (r.bad) { break; } patch.push(i64(r.word32())); }
+    const nb = r.count(1);
+    let before: Vec<Option<Vec<Value>>>= [];
+    for (const i of range(0, nb)) {
+        if (r.bad) { break; }
+        if (r.byte() === 0u) { before.push(undefined); continue; }
+        const w = r.count(1);
+        let row: Vec<Value>= [];
+        for (const k of range(0, w)) { if (r.bad) { break; } row.push(r.value()); }
+        before.push(row);
+    }
+    const row = r.byte() === 1u; const answer = r.blob(); if (r.bad || !r.done()) { return undefined; }
+    return {
+        snapshot: snapshot,
+        isolation: isolation,
+        ops: ops,
+        reads: reads,
+        checks: checks,
+        patch: patch,
+        before: before,
+        answer: answer,
+        row: row
+    };
+}
+/** Physical rows and latest own operations are one transaction-visible scope. The
+ * operation revision invalidates continuation after mutation or savepoint rollback.
+ * Secondary continuation retains a pure Table version, never an issuing resource ledger.
+ * The bounded own projection is sorted once; committed rows come from the actual index. */
+export type StoredTxIndexScan = {
+    table: Table;
+    name: string;
+    index: string;
+    def: IndexDef;
+    owner: i64;
+    snapshot: i64;
+    revision: i64;
+    catalog: i64;
+    schema: Schema;
+    columns: Vec<i64>;
+    sourceColumns: Vec<i64>;
+    keyColumns: Vec<i64>;
+    spans: Vec<Span>;
+    descending: bool;
+    at: i64;
+    bookmark: Option<bytes>;
+    own: Vec<OrderedEntry>;
+    ownAt: i64;
+    started: bool;
+    maxKeyBytes: i64;
+    lease: ResourceLease;
+    closed: bool;
+};
+/** The key credit of an index cursor in a statement of stateBytes. The cursor holds 8 keys and
+ * 4 copies of each span in a quarter of the state (buildIndexCursor): a third of it is the key buffer, so
+ * the spans of a range keep the rest. A buffer of the whole quarter refused every range. */
+export function indexKeyCredit(stateBytes: i64): i64 {
+    let bytes = (stateBytes / 4 - 2048) / 24;
+    if (bytes > 1048576) { bytes = 1048576; }
+    return bytes;
+}
+/** The credit of an own row read back from the transaction's operations: what a stored row of the same values takes
+ * (Table.rowResidentColumnsContext), not the read's whole credit. Each own row held all of MAXBYTES, which filled a
+ * small statement's state: an INSERT ... SELECT of rows its transaction had moved failed for memory. */
+export function ownRowBytes(values: Vec<Value>, maxBytes: i64): i64 throws DbError {
+    let amount = 256 + 256 * values.length;
+    for (const value of values) {
+        const wire = amount > maxBytes ? undefined : valueWireSize(value, maxBytes - amount);
+        if (wire === undefined || wire > (maxBytes - amount) / 4) {
+            throw dbError({ kind: "limit" }, "own row exceeds its selected-row credit");
+        }
+        amount += wire * 4;
+    }
+    return amount;
+}
+export type StoredTxScan = {
+    physical: StoredScan;
+    lease: ResourceLease;
+    name: string;
+    owner: i64;
+    revision: i64;
+    catalog: i64;
+    schema: Schema;
+    columns: Vec<i64>;
+    sourceColumns: Vec<i64>;
+    keyColumns: Vec<i64>;
+    own: i64;
+    coldDone: bool;
+};
+/** Physical Table ids remain unchanged; staged ids are -1-opOrdinal under the original Tx revision. BYTES is the grant
+ * the row needs. */
+export type StoredTxRow = {id: i64; values: Vec<Value>; bytes: i64;};
+/** The rows of one index poll under one grant: a grant a row was a fifth of a 60-row thread read (2026-11-01). */
+export type StoredTxPoll = {rows: Vec<StoredTxRow>; lease: Option<ResourceLease>; scanned: i64; done: bool;};
+export type StoredTxBlockPoll = {block: Option<StoredBlock>; scanned: i64; done: bool;};
+/** The bytes of the database's files and the limit of its quota (0: none), one reading for a
+ * `size` operation. The quota disk's exact charge counts the files that
+ * are open or being replaced; without a quota it is the sum of the files. */
+export type Usage = { used: i64; limit: i64; };
+/** The quota of a database's files: LIMIT bytes, of which CHARGE holds the running count. */
+export type DbQuota = { limit: i64; charge: Quota; };
+export type QuotaStorage = { disk: Disk; quota: DbQuota; };
+/** DISK held to a quota of LIMIT bytes, for an engine to open (Engine.quota): a write that adds data past LIMIT is refused
+ * (Engine.fits). The disk itself refuses only at three times LIMIT and the log's zeros written ahead (LOG_AHEAD_BYTES),
+ * so a store at its quota still deletes and checkpoints: deleting every row logs as many bytes again as the rows (their
+ * reversible images), and the checkpoint writes the rows' versions before it frees the log (at twice the quota, a
+ * store that had never checkpointed failed its CHECKPOINT after a DELETE of all rows and went read-only). */
+const QUOTA_DISK_FACTOR: i64 = 3;
+export function quotaStorage(disk: Disk, limit: i64): QuotaStorage throws IoError {
+    let hard = I64_MAX;
+    if (limit <= (I64_MAX - LOG_AHEAD_BYTES) / QUOTA_DISK_FACTOR) {
+        hard = limit * QUOTA_DISK_FACTOR + LOG_AHEAD_BYTES;
+    }
+    const charge = quotaDisk(disk, hard);
+    return { disk: charge.disk, quota: { limit: limit, charge: charge } };
+}
+/** Whether OPS add data: a put, a table's schema or a catalog object does; deletes and drops (writeOp tags 2 and 5)
+ * only remove it. Only each op's tag is read. */
+export function grows(ops: Ops): bool {
+    for (const i of range(0, ops.length)) {
+        let r = ops.reader(i); const tag = r.byte();
+        if (tag !== 2u && tag !== 5u) { return true; }
+    }
+    return false;
+}

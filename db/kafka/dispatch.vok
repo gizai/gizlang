@@ -1,0 +1,1134 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Wire dispatch stages actual native transactions; server alone gates durable replies.
+import {Engine, Tx, StorageContext, emptyTx} from "../core/engine.vok";
+import {dbError, DbError, ErrorKind, errorInfo} from "@vok/model/error";
+import * as Wire from "./protocol.vok";
+import * as Store from "./store.vok";
+import * as Txn from "./transaction.vok";
+import * as Group from "./group.vok";
+import * as Catalog from "../core/catalog.vok";
+import {System} from "vok/system";
+import {ResourcePolicy} from "@vok/storage/disk";
+/** NOW: the wall clock in milliseconds (System.time), which bounds a transaction (transaction.vok). SLOT: the
+ * connection's; WAITED: the request waited before (parked), and FORCEFETCH: its wait is over. */
+export type Context = {
+    host: string;
+    port: i64;
+    tenant: string;
+    topic: string;
+    forceFetch: bool;
+    now: i64;
+    slot: i64;
+    waited: bool;
+};
+export type Reply = {data: bytes; committed: bool; close: bool; parkMs: i64; receiptTimeout: i64;};
+function errorCode(error: DbError): i64 {
+    const code = errorInfo(error);
+    if (code.kind === "kafka") { return code.number; }
+    if (code.kind === "missing") { return 3; }
+    if (code.kind === "offset") { return 1; }
+    if (code.kind === "limit") { return 10; }
+    if (code.kind === "stopped") { return 6; }
+    if (code.kind === "format") { return 43; }
+    return 42;
+}
+/** The partitions of topic NAME, or minus the Kafka error of the lookup: -3 for a topic that is not there or a name
+ * that is none, the code of the failure (errorCode) for a lookup that failed. */
+function partitionsOf(
+    engine: Engine, tx: mut Tx, context: Context, name: string, backing: mut Catalog.Backing
+): i64 {
+    try { return Store.topicIn(engine, tx, context.tenant, name, backing).partitions; } catch (e) {
+        return errorInfo(e).kind === "invalid" ? -3 : -errorCode(e);
+    }
+}
+function dispatchIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    groups: mut Group.Groups,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    if (!Wire.supported(request.key, request.version)) {
+        if (request.key === 18) {
+            return {
+                data: Wire.apiVersions(request.correlation, 0, 35),
+                committed: false,
+                close: false,
+                parkMs: 0,
+                receiptTimeout: 0
+            };
+        }
+        return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0};
+    }
+    if (request.key === 18) {
+        if (request.body.length !== 0) {
+            return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0};
+        }
+        return {
+            data: Wire.apiVersions(request.correlation, request.version, 0),
+            committed: false,
+            close: false,
+            parkMs: 0,
+            receiptTimeout: 0
+        };
+    }
+    // SASL is the connection owner's (db/server/server.vok kafkaLogin), as it holds the session's login.
+    if (request.key === Wire.SASL_HANDSHAKE || request.key === Wire.SASL_AUTHENTICATE) {
+        return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0};
+    }
+    if (request.key === 0) { return produceIn(engine, request, context, backing, policy); }
+    if (request.key === Wire.INIT_PRODUCER_ID) {
+        return initProducerIn(engine, request, context, backing, policy);
+    }
+    if (request.key === Wire.FIND_COORDINATOR) { return coordinatorIn(request, context); }
+    if (request.key === Wire.CREATE_TOPICS) { return createTopicsIn(engine, request, context, backing, policy); }
+    if (request.key === Wire.ADD_PARTITIONS_TO_TXN) {
+        return addPartitionsIn(engine, request, context, backing, policy);
+    }
+    if (request.key === Wire.END_TXN) { return endTxnIn(engine, request, context, backing, policy); }
+    if (request.key === Wire.ADD_OFFSETS_TO_TXN) {
+        return addOffsetsIn(engine, request, context, backing, policy);
+    }
+    if (request.key === Wire.TXN_OFFSET_COMMIT) {
+        return txnOffsetCommitIn(engine, request, context, groups, backing, policy);
+    }
+    if (request.key === Wire.OFFSET_COMMIT) {
+        return offsetCommitIn(engine, request, context, groups, backing, policy);
+    }
+    if (request.key === Wire.JOIN_GROUP) { return joinIn(engine, request, context, groups, backing, policy); }
+    if (request.key === Wire.SYNC_GROUP) { return syncIn(engine, request, context, groups, backing, policy); }
+    if (request.key === Wire.HEARTBEAT || request.key === Wire.LEAVE_GROUP) {
+        return memberIn(engine, request, context, groups, backing, policy);
+    }
+    if (request.key === Wire.OFFSET_FETCH) { return offsetFetchIn(engine, request, context, backing); }
+    if (request.key === 1) { return fetchIn(engine, request, context, backing); }
+    if (request.key === 3) { return metadataIn(engine, request, context, backing); }
+    return offsetsIn(engine, request, context, backing);
+}
+function initProducerIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let identity: string | undefined = undefined; let timeout: i64 = 0;
+    try {
+        const input = Wire.initProducer(request.body);
+        identity = input.identity;
+        timeout = input.timeout;
+    } catch (error) {
+        return {
+            data: Wire.producerResponse(request.correlation, error.code, -1, -1),
+            committed: false,
+            close: false,
+            parkMs: 0,
+            receiptTimeout: 0
+        };
+    }
+    // A transactional id gets its producer from the coordinator: a new epoch, which aborts its open transaction.
+    let tx = engine.begin(); let id: i64 = -1; let epoch: i64 = -1; let error: i64 = 0; let committed = false;
+    let p: Wire.ProducerBatch = {id: -1, epoch: -1, sequence: 0};
+    const name = identity;
+    try {
+        if (name !== undefined) {
+            const t = Txn.initializeReservedIn(engine, tx, context.tenant, name, timeout, context.now, backing);
+            p = {id: t.id, epoch: t.epoch, sequence: 0};
+        } else {
+            p = {id: Store.initProducerIn(engine, tx, context.tenant, backing), epoch: 0, sequence: 0};
+        }
+    } catch (e) {
+        error = errorCode(e);
+        engine.abandon(tx);
+    }
+    if (error === 0) {
+        try {
+            const sequence = commit(engine, tx, backing, policy);
+            id = p.id;
+            epoch = p.epoch;
+            committed = sequence > 0;
+        } catch (e) {
+            error = errorCode(e);
+        }
+    }
+    return {
+        data: Wire.producerResponse(request.correlation, error, id, epoch),
+        committed: committed,
+        close: false,
+        parkMs: 0,
+        receiptTimeout: 0
+    };
+}
+/** The one broker is the coordinator of every transactional id and every consumer group. */
+function coordinatorIn(request: Wire.Request, context: Context): Reply {
+    try {
+        Wire.findCoordinator(request.body, request.version); return {
+            data: Wire.coordinatorResponse(request.correlation, request.version, 0, context.host, context.port),
+            committed: false,
+            close: false,
+            parkMs: 0,
+            receiptTimeout: 0
+        };
+    } catch { return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0}; }
+}
+/** CreateTopics v0: each topic commits on its own. The one broker holds one replica of each partition (a replication
+ * factor of 1, or -1 for the broker's), placed by itself (no assignments, 39); a topic's configs are not served (40). A
+ * topic that exists fails (36), as does a name given twice (42). */
+function createTopicsIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let asked: Vec<Wire.NewTopic> = []; let validateOnly = false;
+    try {
+        const parsed = Wire.createTopics(request.body, request.version);
+        asked = parsed.topics;
+        validateOnly = parsed.validateOnly;
+    } catch {
+        return closed();
+    }
+    let names: Vec<string> = []; let errors: Vec<i64> = []; let committed = false;
+    for (const t of asked) {
+        let error: i64 = 0;
+        if (asked.filter(o => { return o.name === t.name; }).length > 1) { error = 42; }
+        else if (t.partitions < 1 || t.partitions > Store.MAX_PARTITIONS) { error = 37; }
+        else if (t.replication !== 1 && t.replication !== -1) { error = 38; }
+        else if (t.assigned) { error = 39; }
+        else if (t.configs > 0) { error = 40; }
+        else {
+            let tx = engine.begin();
+            let created = false;
+            try {
+                created = Store.createIn(engine, tx, context.tenant, t.name, t.partitions, backing);
+            } catch (e) {
+                engine.abandon(tx);
+                error = errorInfo(e).kind === "invalid" ? 17 : errorCode(e);
+            }
+            if (error === 0) {
+                if (!created) { engine.abandon(tx); error = 36; }
+                else if (validateOnly) { engine.abandon(tx); }
+                else {
+                    try {
+                        const sequence = commit(engine, tx, backing, policy);
+                        committed = committed || sequence > 0;
+                    } catch (e) {
+                        error = errorCode(e);
+                    }
+                }
+            }
+        }
+        names.push(t.name); errors.push(error);
+    }
+    return replied(Wire.createTopicsResponse(request.correlation, names, errors), committed);
+}
+/** The partitions join the transaction, which begins at its first AddPartitionsToTxn. A topic or partition that does not
+ * exist fails (3) and the others are not attempted (55). */
+function addPartitionsIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let input: Wire.AddPartitions;
+    try {
+        input = Wire.addPartitions(request.body);
+    } catch {
+        return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0};
+    }
+    let tx = engine.begin();
+    let errors: Vec<i64> = [];
+    let failed = false;
+    for (const t of input.topics) {
+        const partitions = partitionsOf(engine, tx, context, t.topic, backing);
+        let code: i64 = partitions < 0 ? -partitions : 0;
+        for (const p of t.partitions) { if (code === 0 && (p < 0 || p >= partitions)) { code = 3; } }
+        if (code !== 0) { failed = true; }
+        errors.push(code);
+    }
+    if (failed) {
+        for (const i of range(0, errors.length)) { if (errors[i] === 0) { errors[i] = 55; } }
+        engine.abandon(tx);
+        return {
+            data: Wire.addPartitionsResponse(request.correlation, input.topics, errors),
+            committed: false,
+            close: false,
+            parkMs: 0,
+            receiptTimeout: 0
+        };
+    }
+    let error: i64 = 0; let committed = false;
+    let loaded: Txn.Transaction | undefined = undefined;
+    try { loaded = Txn.loadIn(engine, tx, context.tenant, input.identity, backing); }
+    catch (e) { error = errorCode(e); }
+    if (error === 0) {
+        const t = loaded!;
+        if (t.status !== "open") {
+            try {
+                Txn.beginIn(engine, tx, context.tenant, input.identity, input.id, input.epoch, context.now, backing);
+            } catch (e) { error = errorCode(e); }
+        } else if (t.id !== input.id || t.epoch !== input.epoch) {
+            error = 47;
+        }
+    }
+    if (error === 0) {
+        try {
+            const sequence = commit(engine, tx, backing, policy);
+            committed = sequence > 0;
+        } catch (e) {
+            error = errorCode(e);
+        }
+    } else {
+        engine.abandon(tx);
+    }
+    for (const i of range(0, errors.length)) { errors[i] = error; }
+    return {
+        data: Wire.addPartitionsResponse(request.correlation, input.topics, errors),
+        committed: committed,
+        close: false,
+        parkMs: 0,
+        receiptTimeout: 0
+    };
+}
+/** EndTxn publishes the transaction's batches with their commit or abort markers in one commit (Txn.finishIn). */
+function endTxnIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let input: Wire.EndTxn;
+    try {
+        input = Wire.endTxn(request.body);
+    } catch {
+        return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0};
+    }
+    let tx = engine.begin();
+    let error: i64 = 0;
+    let committed = false;
+    let loaded: Txn.Transaction | undefined = undefined;
+    try { loaded = Txn.loadIn(engine, tx, context.tenant, input.identity, backing); }
+    catch (e) { error = errorCode(e); }
+    if (error === 0) {
+        const t = loaded!;
+        try {
+            Txn.finishIn(
+                engine, tx, context.tenant, input.identity, input.id, input.epoch, t.turn, input.commit, context.now,
+                backing
+            );
+        } catch (e) { error = errorCode(e); }
+    }
+    if (error === 0) {
+        try {
+            const sequence = commit(engine, tx, backing, policy);
+            committed = sequence > 0;
+        } catch (e) {
+            error = errorCode(e);
+        }
+    } else {
+        engine.abandon(tx);
+    }
+    return {
+        data: Wire.txnResponse(request.correlation, error),
+        committed: committed,
+        close: false,
+        parkMs: 0,
+        receiptTimeout: 0
+    };
+}
+/** AddOffsetsToTxn: the transaction, begun when it is not open, will commit offsets of the group (Txn.addOffsetsIn). */
+function addOffsetsIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let input: Wire.AddOffsets;
+    try { input = Wire.addOffsets(request.body); } catch { return closed(); }
+    let tx = engine.begin();
+    let error: i64 = 0;
+    let committed = false;
+    try {
+        Txn.addOffsetsIn(
+            engine, tx, context.tenant, input.identity, input.id, input.epoch, input.group, context.now, backing
+        );
+    } catch (e) {
+        error = errorCode(e);
+        engine.abandon(tx);
+    }
+    if (error === 0) {
+        try {
+            const sequence = commit(engine, tx, backing, policy);
+            committed = sequence > 0;
+        } catch (e) {
+            error = errorCode(e);
+        }
+    }
+    return replied(Wire.txnResponse(request.correlation, error), committed);
+}
+/** The error of a TxnOffsetCommit's group member, as Kafka's group coordinator checks it: none outside a generation (-1
+ * and ""), else the member must belong to the group (25) and the generation be the group's (22). */
+function txnMemberError(groups: mut Group.Groups, name: string, generation: i64, member: string, now: i64): i64 {
+    if (generation < 0 && member === "") { return 0; }
+    const at = groups.find(name);
+    if (at < 0) { return member !== "" ? 25 : 22; }
+    groups.groups[at].expire(now);
+    const g = groups.groups[at];
+    if (member !== "" && g.member(member) < 0) { return 25; }
+    if (generation >= 0 && generation !== g.generation) { return 22; }
+    return 0;
+}
+/** TxnOffsetCommit: the offsets of existing partitions are staged to commit with the transaction (Txn.commitOffsetsIn);
+ * OffsetFetch sees them once its EndTxn commits. */
+function txnOffsetCommitIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    groups: mut Group.Groups,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let input: Wire.TxnOffsets;
+    try { input = Wire.txnOffsetCommit(request.body, request.version); } catch { return closed(); }
+    const member = txnMemberError(groups, input.group, input.generation, input.member, context.now);
+    let tx = engine.begin(); let errors: Vec<Vec<i64>> = []; let staged: Vec<Txn.PartitionOffset> = [];
+    for (const t of input.topics) {
+        const partitions = partitionsOf(engine, tx, context, t.topic, backing);
+        let codes: Vec<i64> = [];
+        for (const o of t.offsets) {
+            const metadata = o.metadata ?? "";
+            let error: i64 = 0;
+            if (input.group.byteLength < 1 || input.group.byteLength > Store.GROUP_BYTES) { error = 24; }
+            else if (member !== 0) { error = member; }
+            else if (partitions < 0) { error = -partitions; }
+            else if (o.partition < 0 || o.partition >= partitions) { error = 3; }
+            else if (metadata.byteLength > Store.OFFSET_METADATA_BYTES) { error = 12; }
+            else {
+                staged.push({topic: t.topic, partition: o.partition, offset: o.offset, metadata: metadata});
+            }
+            codes.push(error);
+        }
+        errors.push(codes);
+    }
+    let failed: i64 = 0; let committed = false;
+    if (staged.length > 0) {
+        try {
+            Txn.commitOffsetsIn(
+                engine, tx, context.tenant, input.identity, input.id, input.epoch, input.group, staged, context.now,
+                backing
+            );
+        } catch (e) {
+            failed = errorCode(e);
+            engine.abandon(tx);
+        }
+        if (failed === 0) {
+            try {
+                const sequence = commit(engine, tx, backing, policy);
+                committed = sequence > 0;
+            } catch (e) {
+                failed = errorCode(e);
+            }
+        }
+    } else {
+        engine.abandon(tx);
+    }
+    if (failed !== 0) {
+        for (const i of range(0, errors.length)) {
+            for (const j of range(0, errors[i].length)) { if (errors[i][j] === 0) { errors[i][j] = failed; } }
+        }
+    }
+    return replied(
+        Wire.txnOffsetCommitResponse(request.correlation, request.version, input.topics, errors), committed
+    );
+}
+function produceIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let input: Wire.Produce;
+    try { input = Wire.produce(request.body); } catch { return closed(); }
+    let tx = engine.begin();
+    let bases: Vec<i64> = [];
+    let error: i64 = 0;
+    // A transactional batch takes its offsets now and is published or dropped by EndTxn (Txn.stageReservedIn).
+    let turn: i64 = 0;
+    const name2 = input.transaction;
+    if (name2 !== undefined) {
+        try {
+            const t = Txn.loadIn(engine, tx, context.tenant, name2, backing);
+            turn = t.turn;
+        } catch (e) {
+            if (error === 0) { error = errorCode(e); }
+        }
+    }
+    for (const p of input.partitions) {
+        let base: i64 = -1;
+        let code = error;
+        if (code === 0) {
+            const name3 = input.transaction;
+            try {
+                if (name3 === undefined) {
+                    base = Store.appendProducedIn(
+                        engine, tx, context.tenant, p.topic, p.partition, p.records, p.producer, backing
+                    );
+                } else {
+                    const staged = Txn.stageReservedIn(
+                        engine, tx, context.tenant, name3, p.producer!, turn, p.topic, p.partition, p.records,
+                        context.now, backing
+                    );
+                    base = staged.offset;
+                }
+            } catch (e) { code = errorCode(e); }
+        } bases.push(base); if (code !== 0) {
+            error = code;
+        }
+    }
+    // A retained retry still requires the designated receipt gate after reopen or lost ACK.
+    let committed = false;
+    if (error === 0) {
+        try {
+            const sequence = commit(engine, tx, backing, policy); committed = sequence > 0;
+            for (const p of input.partitions) { if (p.producer !== undefined) { committed = true; } }
+        } catch (e) {
+            error = errorCode(e);
+        }
+    } else {
+        engine.abandon(tx);
+    }
+    if (input.acks === 0) {
+        return {data: b"", committed: committed, close: error !== 0, parkMs: 0, receiptTimeout: 0};
+    }
+    // The partitions of a topic come one after another (Wire.produce), and the answer lists each topic once.
+    const parts = input.partitions;
+    let body = b"";
+    Wire.put32(body, Wire.topicRuns(parts.map(p => { return p.topic; })).length);
+    for (const run of Wire.topicRuns(parts.map(p => { return p.topic; }))) {
+        Wire.putText(body, parts[run[0]].topic);
+        Wire.put32(body, run[1] - run[0]);
+        for (const i of range(run[0], run[1])) {
+            Wire.put32(body, parts[i].partition);
+            Wire.put16(body, error);
+            let base = bases[i];
+            if (error !== 0) { base = -1; }
+            Wire.put64(body, base);
+            Wire.put64(body, -1);
+        }
+    }
+    Wire.put32(body, 0);
+    return {
+        data: Wire.frame(request.correlation, body),
+        committed: committed,
+        close: false,
+        parkMs: 0,
+        receiptTimeout: input.timeout
+    };
+}
+function fetchIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+): Reply {
+    let spec: Wire.Fetch;
+    try { spec = Wire.fetch(request.body); } catch { return closed(); }
+    const input = spec.partitions;
+    let tx = engine.begin();
+    tx.snapshot = engine.committed;
+    engine.open.set(tx.id, tx.snapshot);
+    let body = b"";
+    Wire.put32(body, 0);
+    const runs = Wire.topicRuns(input.map(p => { return p.topic; }));
+    Wire.put32(body, runs.length);
+    let total: i64 = 0;
+    let failed = false;
+    for (const run of runs) {
+        Wire.putText(body, input[run[0]].topic);
+        Wire.put32(body, run[1] - run[0]);
+        for (const i of range(run[0], run[1])) {
+            const p = input[i];
+            Wire.put32(body, p.partition);
+            let error: i64 = 0;
+            let high: i64 = 0;
+            let stable: i64 = 0;
+            let data = b"";
+            let aborted: Vec<Store.Aborted> = [];
+            // The partitions take the response's bytes in order; one that gets fewer than a batch's head gives no data now
+            // (its watermarks still), unless it is the first with data.
+            let budget = spec.maximum - total; if (p.maxBytes < budget) { budget = p.maxBytes; }
+            if (budget === 0 || (budget < 61 && total > 0)) {
+                try {
+                    const t = Store.loadIn(engine, tx, context.tenant, p.topic, p.partition, backing);
+                    high = t.next;
+                    stable = Store.lastStableOffset(t);
+                } catch (e) {
+                    error = errorCode(e);
+                }
+            } else {
+                try {
+                    const f = Store.fetchVisibleIn(
+                        engine,
+                        tx,
+                        context.tenant,
+                        p.topic,
+                        p.partition,
+                        p.offset,
+                        budget,
+                        4096,
+                        spec.isolation,
+                        backing
+                    ); data = f.data;
+                    high = f.highWatermark;
+                    stable = f.lastStableOffset;
+                    aborted = f.aborted;
+                } catch (e) { error = errorCode(e); }
+            }
+            total += data.length;
+            if (total > Wire.MAX_REQUEST) { error = 10; data = b""; aborted = []; }
+            if (error !== 0) { failed = true; }
+            Wire.put16(body, error);
+            Wire.put64(body, high);
+            Wire.put64(body, stable);
+            Wire.put32(body, aborted.length);
+            for (const transaction of aborted) {
+                Wire.put64(body, transaction.id);
+                Wire.put64(body, transaction.first);
+            }
+            Wire.put32(body, data.length);
+            body += data;
+        }
+    }
+    engine.abandon(tx);
+    if (!failed && total < spec.minimum && spec.wait > 0 && !context.forceFetch) {
+        return {data: b"", committed: false, close: false, parkMs: spec.wait, receiptTimeout: 0};
+    }
+    return {data: Wire.frame(request.correlation, body), committed: false, close: false, parkMs: 0, receiptTimeout: 0};
+}
+/** Metadata: the topics it names, or every topic of the tenant. An unknown topic has error 3: no read creates a
+ * topic. */
+function metadataIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+): Reply {
+    let asked: Option<Vec<string>> = undefined;
+    try { asked = Wire.metadata(request.body, request.version); } catch { return closed(); }
+    let tx = engine.begin();
+    tx.snapshot = engine.committed;
+    engine.open.set(tx.id, tx.snapshot);
+    let names: Vec<string> = [];
+    const listed = asked;
+    if (listed !== undefined) { names = listed; } else {
+        try {
+            const all = Store.topicNamesIn(engine, tx, context.tenant, backing);
+            names = all;
+        } catch {
+            engine.abandon(tx);
+            return closed();
+        }
+    }
+    let topics: Vec<Wire.TopicMetadata> = [];
+    for (const name of names) {
+        const partitions = partitionsOf(engine, tx, context, name, backing);
+        topics.push({name: name, error: partitions < 0 ? -partitions : 0, partitions: Math.max(partitions, 0)});
+    }
+    engine.abandon(tx);
+    return replied(
+        Wire.metadataResponse(request.correlation, request.version, context.host, context.port, topics), false
+    );
+}
+/** ListOffsets: a partition's end (-1: its high watermark, or read committed its last stable offset), its start (-2: 0),
+ * or the first offset below that end whose record's timestamp is at or after the one asked (none: -1 and -1). */
+function offsetsIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    backing: mut Catalog.Backing,
+): Reply {
+    let ask: Wire.ListOffsets = {isolation: "", partitions: []};
+    try { const parsed = Wire.listOffsets(request.body, request.version); ask = parsed; } catch { return closed(); }
+    let tx = engine.begin();
+    tx.snapshot = engine.committed;
+    engine.open.set(tx.id, tx.snapshot);
+    let errors: Vec<i64> = []; let found: Vec<Wire.OffsetFound> = [];
+    for (const p of ask.partitions) {
+        let error: i64 = 0; let at: Wire.OffsetFound = {offset: 0, timestamp: -1};
+        if (p.timestamp < -2) {
+            error = 42;
+        } else {
+            let loaded: Store.Partition | undefined = undefined;
+            try { loaded = Store.loadIn(engine, tx, context.tenant, p.topic, p.partition, backing); }
+            catch (e) { error = errorCode(e); }
+            if (error === 0) {
+                const t = loaded!;
+                const end = ask.isolation === "committed" ? Store.lastStableOffset(t) : t.next;
+                if (p.timestamp === -1) { at.offset = end; }
+                else if (p.timestamp >= 0) {
+                    try {
+                        const first = Store.offsetForTimeIn(
+                            engine, tx, context.tenant, p.topic, p.partition, p.timestamp, end, backing
+                        ); at = first ?? {offset: -1, timestamp: -1};
+                    } catch (e) { error = errorCode(e); }
+                }
+            }
+        }
+        errors.push(error); found.push(at);
+    }
+    engine.abandon(tx);
+    return replied(
+        Wire.listOffsetsResponse(request.correlation, request.version, ask.partitions, errors, found), false
+    );
+}
+
+/** OffsetCommit v2: the offsets of existing partitions commit in one transaction, as Catalog records of the group, from a
+ * member of the group's generation, or from a consumer outside a generation (-1, "") while the group has no members. */
+function offsetCommitIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    groups: mut Group.Groups,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let input: Wire.OffsetCommit | undefined = undefined;
+    try {
+        const value = Wire.offsetCommit(request.body);
+        input = value;
+    } catch {
+        return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0};
+    }
+    const commit0 = input!;
+    // A group with members takes commits of its generation's members; an empty one only of a consumer outside a
+    // generation (-1, ""), which assigns its own partitions.
+    let member = commit0.generation !== -1 || commit0.member !== "" ? 25 : 0;
+    const at = groups.find(commit0.group);
+    if (at >= 0) {
+        groups.groups[at].expire(context.now);
+        const g = groups.groups[at];
+        const m = g.member(commit0.member);
+        if (g.members.length > 0) {
+            member = m < 0 ? 25 : g.state === Group.JOINING ? 27 : commit0.generation !== g.generation ? 22 : 0;
+        }
+        if (m >= 0) { groups.groups[at].members[m].seen = context.now; }
+    }
+    let tx = engine.begin(); let errors: Vec<Vec<i64>> = []; let staged = false;
+    for (const t of commit0.topics) {
+        const partitions = partitionsOf(engine, tx, context, t.topic, backing);
+        let codes: Vec<i64> = [];
+        for (const o of t.offsets) {
+            let error: i64 = 0;
+            if (commit0.group.byteLength < 1 || commit0.group.byteLength > Store.GROUP_BYTES) { error = 24; }
+            else if (member !== 0) { error = member; }
+            else if (partitions < 0) { error = -partitions; }
+            else if (o.partition < 0 || o.partition >= partitions) { error = 3; }
+            else {
+                try {
+                    Store.commitGroupOffsetIn(
+                        engine,
+                        tx,
+                        context.tenant,
+                        commit0.group,
+                        t.topic,
+                        o.partition,
+                        o.offset,
+                        o.metadata
+                            ?? "",
+                        backing
+                    ); staged = true;
+                } catch (e) { error = errorCode(e); }
+            }
+            codes.push(error);
+        }
+        errors.push(codes);
+    }
+    let committed = false;
+    if (staged) {
+        try {
+            const sequence = commit(engine, tx, backing, policy);
+            committed = sequence > 0;
+        } catch (e) {
+            const failed = errorCode(e);
+            for (const i of range(0, errors.length)) {
+                for (const j of range(0, errors[i].length)) { if (errors[i][j] === 0) { errors[i][j] = failed; } }
+            }
+        }
+    } else {
+        engine.abandon(tx);
+    }
+    let body = b"";
+    Wire.put32(body, commit0.topics.length);
+    for (const i of range(0, commit0.topics.length)) {
+        const t = commit0.topics[i];
+        Wire.putText(body, t.topic);
+        Wire.put32(body, t.offsets.length);
+        for (const j of range(0, t.offsets.length)) {
+            Wire.put32(body, t.offsets[j].partition);
+            Wire.put16(body, errors[i][j]);
+        }
+    }
+    return {
+        data: Wire.frame(request.correlation, body), committed: committed, close: false, parkMs: 0, receiptTimeout: 0
+    };
+}
+/** OffsetFetch v1: each asked partition's committed offset and metadata at the last commit, or -1 and "" when the group
+ * committed none. */
+function offsetFetchIn(
+    engine: mut Engine, request: Wire.Request, context: Context, backing: mut Catalog.Backing
+): Reply {
+    let input: Wire.GroupPartitions | undefined = undefined;
+    try {
+        const value = Wire.offsetFetch(request.body);
+        input = value;
+    } catch {
+        return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0};
+    }
+    const asked = input!;
+    let tx = engine.begin();
+    tx.snapshot = engine.committed;
+    engine.open.set(tx.id, tx.snapshot);
+    let body = b"";
+    Wire.put32(body, asked.topics.length);
+    for (const t of asked.topics) {
+        Wire.putText(body, t.topic);
+        Wire.put32(body, t.partitions.length);
+        const partitions = partitionsOf(engine, tx, context, t.topic, backing);
+        for (const partition of t.partitions) {
+            let offset: i64 = -1; let metadata = ""; let error: i64 = 0;
+            if (asked.group.byteLength < 1 || asked.group.byteLength > Store.GROUP_BYTES) { error = 24; }
+            else if (partitions < 0) { error = -partitions; }
+            else if (partition < 0 || partition >= partitions) { error = 3; }
+            else {
+                try {
+                    const found = Store.groupOffsetIn(
+                        engine, tx, context.tenant, asked.group, t.topic, partition, backing
+                    );
+                    if (found !== undefined) { offset = found.offset; metadata = found.metadata; }
+                } catch (e) {
+                    error = errorCode(e);
+                }
+            }
+            Wire.put32(body, partition);
+            Wire.put64(body, offset);
+            Wire.putText(body, metadata);
+            Wire.put16(body, error);
+        }
+    }
+    engine.abandon(tx);
+    return {data: Wire.frame(request.correlation, body), committed: false, close: false, parkMs: 0, receiptTimeout: 0};
+}
+function replied(data: bytes, committed: bool): Reply {
+    return {data: data, committed: committed, close: false, parkMs: 0, receiptTimeout: 0};
+}
+function parked(milliseconds: i64): Reply {
+    return {data: b"", committed: false, close: false, parkMs: milliseconds < 1 ? 1 : milliseconds, receiptTimeout: 0};
+}
+function closed(): Reply { return {data: b"", committed: false, close: true, parkMs: 0, receiptTimeout: 0}; }
+/** The place of group NAME, known from its record when the coordinator has not seen it since it started. */
+function groupOf(
+    engine: mut Engine, context: Context, groups: mut Group.Groups, name: string, backing: mut Catalog.Backing
+): i64 throws DbError {
+    const at = groups.find(name);
+    if (at >= 0) { return at; }
+    let tx = engine.begin(); tx.snapshot = engine.committed; engine.open.set(tx.id, tx.snapshot);
+    let generation: i64 = 0;
+    try { generation = Store.groupGenerationIn(engine, tx, context.tenant, name, backing).generation; }
+    finally { engine.abandon(tx); }
+    return groups.add(name, generation);
+}
+/** Commits GROUP's generation, and whether its assignments were given: 0, or the error of the failed commit. */
+function stored(
+    engine: mut Engine,
+    context: Context,
+    group: Group.Group,
+    assigned: bool,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): i64 {
+    let tx = engine.begin();
+    try {
+        Store.storeGroupIn(engine, tx, context.tenant, group.name, group.generation, assigned, backing);
+    } catch (e) {
+        engine.abandon(tx);
+        return errorCode(e);
+    }
+    try { commit(engine, tx, backing, policy); } catch (e) { return errorCode(e); }
+    return 0;
+}
+/** JoinGroup v0-v2. A member joins the group's rebalance (and starts one when there is none), and its request waits
+ * until every member joined or the rebalance timeout ended; the request that ends the rebalance commits the new
+ * generation, and that commit runs the waiting requests again, which answer then. A new member ("") is named at its
+ * first run, and found by its connection when its request runs again. */
+function joinIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    groups: mut Group.Groups,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let input: Wire.JoinGroup | undefined = undefined;
+    try { const value = Wire.joinGroup(request.body, request.version); input = value; } catch { return closed(); }
+    const join = input!; const now = context.now;
+    const refused = (error: i64): Reply => {
+        return replied(
+            Wire.joinGroupResponse(request.correlation, request.version, error, -1, "", "", join.member, []), false
+        );
+    };
+    if (join.group.byteLength < 1 || join.group.byteLength > Store.GROUP_BYTES) { return refused(24); }
+    if (join.session < Group.LEAST_SESSION || join.session > Group.MOST_SESSION || join.rebalance < 1) {
+        return refused(26);
+    }
+    let at: i64 = 0;
+    try {
+        const place = groupOf(engine, context, groups, join.group, backing);
+        at = place;
+    } catch (e) {
+        return refused(errorCode(e));
+    }
+    groups.groups[at].expire(now);
+    let m: i64 = -1;
+    if (join.member === "") {
+        if (context.waited) {
+            const g = groups.groups[at];
+            for (const i of range(0, g.members.length)) {
+                if (g.members[i].slot === context.slot && g.members[i].waiting) { m = i; }
+            }
+        }
+    } else {
+        m = groups.groups[at].member(join.member);
+        if (m < 0) { return refused(25); }
+    }
+    const id = m >= 0 ? groups.groups[at].members[m].id : `${request.client}-${groups.groups[at].named + 1}`;
+    if (!groups.groups[at].fits(id, join.kind, join.protocols)) { return refused(23); }
+    if (m < 0) {
+        groups.groups[at].named += 1;
+        groups.groups[at].members.push(
+            {
+                id: id, slot: context.slot, session: join.session, rebalance: join.rebalance, protocols: join.protocols,
+                assignment: b"", generation: -1, seen: now, joined: false, waiting: false
+            }
+        );
+        m = groups.groups[at].members.length - 1;
+    }
+    if (groups.groups[at].members.length === 1) { groups.groups[at].kind = join.kind; }
+    groups.groups[at].members[m].slot = context.slot;
+    groups.groups[at].members[m].session = join.session;
+    groups.groups[at].members[m].rebalance = join.rebalance;
+    groups.groups[at].members[m].protocols = join.protocols;
+    groups.groups[at].members[m].seen = now;
+    let committed = false;
+    // The rebalance this request waited for ended at another member's request: it answers now.
+    const ended = groups.groups[at].members[m].waiting && groups.groups[at].state !== Group.JOINING
+        && groups.groups[at].members[m].generation === groups.groups[at].generation;
+    if (!ended) {
+        groups.groups[at].members[m].waiting = true;
+        groups.groups[at].members[m].joined = true;
+        if (groups.groups[at].state !== Group.JOINING) { groups.groups[at].begin(now); }
+        const open = groups.groups[at];
+        if (!groups.groups[at].settle(now, context.forceFetch)) {
+            return parked(groups.groups[at].deadline - now);
+        }
+        const error = stored(engine, context, groups.groups[at], false, backing, policy);
+        if (error !== 0) {
+            // A generation that was not stored is not the group's: the rebalance stays open, and this member, which
+            // has its answer, waits no more (a waiting member never expires).
+            groups.groups[at] = open;
+            groups.groups[at].members[m].waiting = false;
+            return refused(error);
+        }
+        committed = true;
+    }
+    // The rebalance kept only the members that joined: this one's place may have moved.
+    const mine = groups.groups[at].member(id);
+    if (mine >= 0) { groups.groups[at].members[mine].waiting = false; }
+    const g = groups.groups[at];
+    const members = id === g.leader ? g.metadata() : [];
+    return replied(
+        Wire.joinGroupResponse(
+            request.correlation, request.version, 0, g.generation, g.protocol, g.leader, id, members
+        ),
+        committed
+    );
+}
+/** SyncGroup v0 and v1. The leader gives each member's assignment, which the group's record commits; a member's request
+ * waits for that commit, and fails (27) when the leader gave none within its session. */
+function syncIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    groups: mut Group.Groups,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    let input: Wire.SyncGroup | undefined = undefined;
+    try { const value = Wire.syncGroup(request.body); input = value; } catch { return closed(); }
+    const sync = input!; const now = context.now;
+    const answer = (error: i64, assignment: bytes, committed: bool): Reply => {
+        return replied(Wire.syncGroupResponse(request.correlation, request.version, error, assignment), committed);
+    };
+    const at = groups.find(sync.group);
+    if (at < 0) { return answer(25, b"", false); }
+    groups.groups[at].expire(now);
+    const m = groups.groups[at].member(sync.member);
+    if (m < 0) { return answer(25, b"", false); }
+    groups.groups[at].members[m].seen = now;
+    const g = groups.groups[at];
+    if (g.state === Group.JOINING) { return answer(27, b"", false); }
+    if (sync.generation !== g.generation) { return answer(22, b"", false); }
+    if (g.state === Group.STABLE) { return answer(0, g.members[m].assignment, false); }
+    if (sync.member !== g.leader) {
+        if (context.forceFetch) { return answer(27, b"", false); }
+        return parked(g.members[m].session);
+    }
+    groups.groups[at].assign(sync.assignments);
+    const error = stored(engine, context, groups.groups[at], true, backing, policy);
+    // An assignment that was not stored is not the group's: the group waits for its leader's again.
+    if (error !== 0) { groups.groups[at] = g; return answer(error, b"", false); }
+    return answer(0, groups.groups[at].members[m].assignment, true);
+}
+/** Heartbeat v0 and v1, and LeaveGroup v0 and v1. A heartbeat keeps its member's session; it fails (27) while the group
+ * rebalances, so the member joins again. A member that leaves starts a rebalance of the others; the leave that lets a
+ * rebalance end commits the new generation. */
+function memberIn(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    groups: mut Group.Groups,
+    backing: mut Catalog.Backing,
+    policy: Option<ResourcePolicy>
+): Reply {
+    const leaving = request.key === Wire.LEAVE_GROUP;
+    let input: Wire.GroupMember | undefined = undefined;
+    try { const value = Wire.groupMember(request.body, !leaving); input = value; } catch { return closed(); }
+    const asked = input!; const now = context.now;
+    const answer = (error: i64, committed: bool): Reply => {
+        return replied(Wire.groupMemberResponse(request.correlation, request.version, error), committed);
+    };
+    const at = groups.find(asked.group);
+    if (at < 0) { return answer(25, false); }
+    groups.groups[at].expire(now);
+    const m = groups.groups[at].member(asked.member);
+    if (m < 0) { return answer(25, false); }
+    if (!leaving) {
+        groups.groups[at].members[m].seen = now;
+        const g = groups.groups[at];
+        if (g.state === Group.JOINING) { return answer(27, false); }
+        return answer(asked.generation !== g.generation ? 22 : 0, false);
+    }
+    groups.groups[at].remove(m, now);
+    const open = groups.groups[at];
+    if (!groups.groups[at].settle(now, false)) { return answer(0, false); }
+    const error = stored(engine, context, groups.groups[at], false, backing, policy);
+    // The member left; a generation that was not stored is not the group's, so the rebalance stays open.
+    if (error !== 0) { groups.groups[at] = open; }
+    return answer(error, error === 0);
+}
+/** The immutable caller transaction and original Store issuer own every mutation. */
+function commit(
+    engine: mut Engine, tx: Tx, backing: mut Catalog.Backing, policy: Option<ResourcePolicy>
+): i64 throws DbError {
+    let sequence: i64 = 0;
+    match (backing) {
+        Catalog.Backing.native(storage, rowBytes, lease) => {
+            if (policy === undefined) {
+                engine.abandon(tx);
+                throw dbError(ErrorKind.invalid(), "physical Kafka commit requires its original policy");
+            }
+            if (tx.ops.byteLength() > policy.queryBytes) {
+                engine.abandon(tx);
+                throw dbError(ErrorKind.limit(), "Kafka transaction exceeds its original publication byte credit");
+            }
+            let owner = storage;
+            // The storage owner is kept on failure too: the commit may have changed it.
+            try { sequence = engine.commitWithContext(tx, owner, policy); } catch (failure) {
+                engine.abandon(tx); throw failure;
+            } finally { backing = Catalog.Backing.native(owner, rowBytes, lease); }
+        }
+    }
+    return sequence;
+}
+/** The grant covers decoded input, staged Ops, producer receipts and outgoing bytes.
+ * It survives until the server copies the reply into its admitted transport owner. */
+export function dispatchWithContext(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Context,
+    groups: mut Group.Groups,
+    storage: mut StorageContext,
+    policy: ResourcePolicy
+): Catalog.Leased<Reply> throws DbError {
+    if (request.body.length > Wire.MAX_REQUEST || request.body.length > policy.queryBytes || policy.queryBytes < 4096) {
+        throw dbError({ kind: "limit" }, "Kafka request exceeds its actor byte credit");
+    }
+    let rowBytes = Wire.MAX_REQUEST; if (rowBytes > policy.queryBytes) { rowBytes = policy.queryBytes; }
+    let backing = Catalog.nativeBacking(storage, 524288 + 8 * (request.body.length + rowBytes), rowBytes);
+    const response = dispatchIn(engine, request, context, groups, backing, policy);
+    return Catalog.complete(() => response, backing, storage, emptyTx(0, engine.clock), false);
+}
+/** Listener setup is a normal transaction on the same Store and durability owner. */
+export function configureWithContext(
+    engine: mut Engine, tenant: string, topic: string, storage: mut StorageContext, policy: ResourcePolicy
+): Catalog.Leased<bool> throws DbError {
+    let backing = Catalog.controlBacking(storage, 4);
+    let tx = engine.begin();
+    let value: Option<bool> = undefined; let failure: Option<DbError> = undefined;
+    try { value = configureIn(engine, tx, tenant, topic, backing); } catch (error) { failure = error; }
+    if (failure === undefined && !engine.standby) {
+        try { value = commitSynced(engine, tx, backing, policy); } catch (error) { failure = error; }
+    } else { engine.abandon(tx); }
+    const settled = value; const failed = failure;
+    return Catalog.complete(
+        (): bool throws DbError => { if (failed !== undefined) { throw failed; } return settled!; },
+        backing, storage, tx, false
+    );
+}
+/** Aborts the open transactions of TENANT whose deadline passed by NOW (Txn.expireIn), in one commit. It gives the
+ * earliest deadline still open (I64_MAX: none). */
+export function expireWithContext(
+    engine: mut Engine, tenant: string, now: i64, storage: mut StorageContext, policy: ResourcePolicy
+): Catalog.Leased<i64> throws DbError {
+    let backing = Catalog.controlBacking(storage, 4);
+    let tx = engine.begin();
+    let expiry: Option<Txn.Expiry> = undefined; let failure: Option<DbError> = undefined;
+    try { expiry = Txn.expireIn(engine, tx, tenant, now, backing); } catch (error) { failure = error; }
+    if (failure !== undefined || expiry!.aborted === 0) { engine.abandon(tx); }
+    else {
+        try { commitSynced(engine, tx, backing, policy); } catch (error) { failure = error; }
+    }
+    const failed = failure;
+    const settled = failed === undefined ? expiry!.next : 0;
+    return Catalog.complete(
+        (): i64 throws DbError => { if (failed !== undefined) { throw failed; } return settled; },
+        backing, storage, tx, false
+    );
+}
+function commitSynced(
+    engine: mut Engine, tx: Tx, backing: mut Catalog.Backing, policy: ResourcePolicy
+): bool throws DbError {
+    commit(engine, tx, backing, policy);
+    match (backing) {
+        Catalog.Backing.native(owner, rowBytes, lease) => {
+            let current = owner;
+            try { engine.syncWithStorage(current.pending); } finally {
+                backing = Catalog.Backing.native(current, rowBytes, lease);
+            }
+        }
+    }
+    return true;
+}
+function configureIn(
+    engine: Engine, tx: mut Tx, tenant: string, topic: string, backing: mut Catalog.Backing
+): bool throws DbError {
+    if (!engine.standby) { Store.createIn(engine, tx, tenant, topic, 1, backing); }
+    Store.loadIn(engine, tx, tenant, topic, 0, backing); return true;
+}

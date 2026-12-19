@@ -1,0 +1,291 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/ltx/text: LTX-2.5's text conditioning: the Gemma 4 encoder's hidden states and each stream's
+// connector (8 blocks of self attention over the rows padded with learned registers).
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import * as Task from "vok/task";
+import * as Unicode from "vok/unicode";
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Dit from "../../parts/dit.vok";
+import {Encode, Shown, TextServer, bf16Of, encoderOf, textServer} from "../../llm/conditioning.vok";
+import * as Memory from "vok/memory";
+import {Gpu} from "@vok/hw/gpu";
+import * as Tok from "../../tokenizer.vok";
+import {EPS} from "./model.vok";
+import * as Weights from "../../weights.vok";
+import {storedOn} from "../../weights.vok";
+import {Stack, stack} from "../../parts/stack.vok";
+import {sourceOf} from "../../parts/cache.vok";
+import {frequencies} from "../../netops/positions.vok";
+
+// ---- The text encoder --------------------------------------------------------------------
+// Gemma 4 12B and its projection (ComfyUI's gemma4-12b-with-proj-ltx-2.5 file, INT8 ConvRot linears read as they are),
+// as ComfyUI's LTXAV text encoder runs it: the prompt's tokens after BOS, causal, 48 layers (every sixth global: 512
+// values a head, one key head whose raw keys are the values too, a quarter of each head turned; the others in windows
+// of 1024 (each token and the 1023 before it): 256 a head, 8 key heads); each layer's input and the final norm's
+// output over their RMS, side by side, then through the video (4096) and the audio (2048) linear. Left padding to 1024
+// tokens, as ComfyUI pads, changes no unpadded token's state (masked keys, relative rotary), so none is added.
+const ENC_WIDTH: i64 = 3840; const ENC_LAYERS: i64 = 48; const ENC_HEADS: i64 = 16; const ENC_WINDOW: i64 = 1024;
+/** A Gemma 4 layer: its norms (F32: input, after attention, before and after the MLP, q, k) and its output's scale. Its
+ * linears are its group of the encoder's stack (EncoderLayer.linears). */
+type EncoderLayer = { global: bool; norms: Vec<Tensor>; scalar: f64; };
+/** LTX-2.5's text encoder on a GPU (loadTextEncoder): its layers' linears in a stack (@vok/ai/parts/stack), so a card
+ * smaller than the encoder's 14 GB holds the layers it has room for and copies the others a layer ahead. */
+export type TextEncoder = {
+    gpu: Gpu; tokenizer: Tok.Tokenizer; embed: Stored; layers: Vec<EncoderLayer>; linears: Stack; final: Tensor;
+    ones: Vec<Tensor>; video: Vec<Tensor>; audio: Vec<Tensor>;
+};
+/** The bytes the encoder's work takes beside its layers: a prompt of up to 1024 tokens' rows, attention and MLP. */
+const ENC_SPARE: i64 = 1 << 30;
+/** The linears of a layer ([INT8 rows, a scale a row]: q, k, v (none in a global layer: its values are its keys), o,
+ * gate, up, down) from its group TS. */
+function EncoderLayer.linears(self: EncoderLayer, ts: Vec<Tensor>): Vec<Vec<Tensor>> {
+    let out: Vec<Vec<Tensor>> = []; let at: i64 = 0;
+    for (const k of range(0, 7)) {
+        if (self.global && k === 2) { out.push([]); continue; }
+        out.push([ts[at], ts[at + 1]]); at += 2;
+    }
+    return out;
+}
+/** The text encoder of `path` on `gpu`; its token embeddings stay in the file. */
+export function loadTextEncoder(path: string, gpu: Gpu): TextEncoder throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    if (
+        !named.has("text_embedding_projection.video_aggregate_embed.weight")
+            || !named.has(`model.layers.${ENC_LAYERS - 1}.layer_scalar`)
+    ) {
+        throw `${path}: not LTX-2.5's Gemma 4 12B text encoder`;
+    }
+    const some: Option<Gpu> = gpu;
+    const json = Safetensors.found(named, "tokenizer_json");
+    const tokenizer = Tok.parse(string(json.bytes(0, json.count())));
+    // The projections first: their regroup copy (1.5 GB) fits only while the card is still empty (16 GB cards).
+    let projections: Vec<Vec<Tensor>> = [];
+    for (const name of ["video", "audio"]) {
+        const w = `text_embedding_projection.${name}_aggregate_embed`;
+        const weight = storedOn(Safetensors.found(named, `${w}.weight`), some, true);
+        const out = weight.shape[0];
+        // Column w * 49 + l is width w of state l: regrouped as 49 [out, width] blocks, so encode adds state by state.
+        const blocks = weight.reshape(
+            [out, ENC_WIDTH, ENC_LAYERS + 1]
+        ).permute(
+            [2, 0, 1]
+        ).reshape(
+            [(ENC_LAYERS + 1) * out, ENC_WIDTH]
+        );
+        // INT8 over a scale a row, as the layers' linears are (Linears.int8Rows): half the BF16 blocks' 2.3 GB.
+        const q = Linears.int8Rows(TensorLazy.lazy(blocks).evalIn(TensorCore.BF16));
+        projections.push([q[0], q[1], storedOn(Safetensors.found(named, `${w}.bias`), some, false)]);
+    }
+    let layers: Vec<EncoderLayer> = [];
+    const linears = stack(some, "Gemma 4 layers", ENC_LAYERS, ENC_SPARE); const source = sourceOf(path);
+    for (const i of range(0, ENC_LAYERS)) {
+        const p = `model.layers.${i}`; const global = i % 6 === 5;
+        // The group stays on the card where the plan keeps it, else it goes to the host and its GPU copy goes.
+        linears.make(source, (): Vec<Tensor> throws string => {
+            let group: Vec<Tensor> = [];
+            for (
+                const name of [
+                    "self_attn.q_proj",
+                    "self_attn.k_proj",
+                    "self_attn.v_proj",
+                    "self_attn.o_proj",
+                    "mlp.gate_proj",
+                    "mlp.up_proj",
+                    "mlp.down_proj"
+                ]
+            ) {
+                if (global && name === "self_attn.v_proj") { continue; }
+                for (const t of Weights.comfyInt8Rows(named, [`${p}.${name}`], gpu)) { group.push(t); }
+            }
+            return group;
+        });
+        let norms: Vec<Tensor> = [];
+        for (
+            const name of [
+                "input_layernorm",
+                "post_attention_layernorm",
+                "pre_feedforward_layernorm",
+                "post_feedforward_layernorm",
+                "self_attn.q_norm",
+                "self_attn.k_norm"
+            ]
+        ) {
+            norms.push(storedOn(Safetensors.found(named, `${p}.${name}.weight`), some, false));
+        }
+        const scalar = f64(((Safetensors.found(named, `${p}.layer_scalar`)).read(0, 1))[0]);
+        layers.push({ global: global, norms: norms, scalar: scalar });
+    }
+    return { gpu: gpu, tokenizer: tokenizer, embed: Safetensors.found(named, "model.embed_tokens.weight"),
+        layers: layers, linears: linears, final: storedOn(Safetensors.found(named, "model.norm.weight"), some, false),
+        ones: [TensorCore.ones([256]).on(gpu), TensorCore.ones([512]).on(gpu), TensorCore.ones([ENC_WIDTH]).on(gpu)],
+        video: projections[0], audio: projections[1] };
+}
+/** The conditioning of `prompt` ([tokens, 4096 + 2048] on the host, BF16 values), as the shared encoder answers it. */
+export function TextEncoder.encode(self: TextEncoder, prompt: string): Tensor throws string {
+    const g = self.gpu;
+    let ids: Vec<i64> = [2]; for (const id of self.tokenizer.tokens(prompt)) { ids.push(id); }
+    const n = ids.length;
+    let rows: Vec<f32> = [];
+    const scale = Math.sqrt(f64(ENC_WIDTH));
+    for (const id of ids) {
+        for (const v of self.embed.read(id * ENC_WIDTH, ENC_WIDTH)) { rows.push(f64(v) * scale); }
+    }
+    let x = TensorCore.fromData([n, ENC_WIDTH], rows).on(g);
+    // Rotary tables a (token, head) row: the window layers' over all 256 values, the global ones' over a quarter of 512.
+    const tables = (heads: i64, head: i64, theta: f64, turned: i64): Vec<Tensor> => {
+        let c: Vec<f32> = []; let s: Vec<f32> = []; const turns = frequencies(theta, head);
+        for (const t of range(0, n)) {
+            for (const _ of range(0, heads)) {
+                for (const j of range(0, head / 2)) {
+                    const inv = j < turned ? Math.roundF32(turns[j]) : 0.0;
+                    const angle = Math.roundF32(f64(t) * inv);
+                    c.push(Math.cos(angle)); s.push(Math.sin(angle));
+                }
+            }
+        }
+        return [
+            TensorCore.fromData([n * heads, head / 2], c).on(g), TensorCore.fromData([n * heads, head / 2], s).on(g)
+        ];
+    };
+    const localQ = tables(ENC_HEADS, 256, 10000.0, 128); const localK = tables(8, 256, 10000.0, 128);
+    const globalQ = tables(ENC_HEADS, 512, 1000000.0, 64); const globalK = tables(1, 512, 1000000.0, 64);
+    let sums: Vec<Tensor> = []; let state: i64 = 0;
+    let pass = self.linears.pass();
+    // The pass ends whatever the layers throw: an open pass kept its slots and its copies in flight.
+    try {
+        for (const i of range(0, ENC_LAYERS)) {
+            const layer = self.layers[i];
+            const linears = layer.linears(pass.at(i));
+            sums = self.projected(sums, x, state); state += 1;
+            const head = layer.global ? 512 : 256; const kv = layer.global ? 1 : 8;
+            const a = encoderNormed(x, layer.norms[0]);
+            const q8 = Linears.int8Rows(a);
+            const q = encoderLinear(linears[0], q8).evalIn(TensorCore.BF16);
+            const k = encoderLinear(linears[1], q8).evalIn(TensorCore.BF16);
+            // A global layer's values are its raw keys (before their norm and rotary).
+            const v = layer.global ? k.cast(
+                TensorCore.F32
+            ).cast(
+                TensorCore.BF16
+            ): encoderLinear(
+                linears[2], q8
+            ).evalIn(
+                TensorCore.BF16
+            );
+            const rq = layer.global ? globalQ : localQ; const rk = layer.global ? globalK : localK;
+            Linears.rowNormRopeInto(g, q.address(), head, n * ENC_HEADS, head, head, layer.norms[4], EPS, [rq[0]], [rq[1]]);
+            Linears.rowNormRopeInto(g, k.address(), head, n * kv, head, head, layer.norms[5], EPS, [rk[0]], [rk[1]]);
+            Linears.rowNormRopeInto(g, v.address(), head, n * kv, head, head, self.ones[layer.global ? 1 : 0], EPS);
+            const qh = q.reshape([n, ENC_HEADS, head]).permute([1, 0, 2]);
+            const kh = k.reshape([n, kv, head]).permute([1, 0, 2]).reshape([kv, n * head]);
+            const vh = v.reshape([n, kv, head]).permute([1, 0, 2]).reshape([kv, n * head]);
+            let ks: Vec<Tensor> = []; let vs: Vec<Tensor> = [];
+            for (const h of range(0, ENC_HEADS)) {
+                const j = h / (ENC_HEADS / kv); ks.push(kh.rows(j, j + 1)); vs.push(vh.rows(j, j + 1));
+            }
+            const o = Attention.attention(
+                qh,
+                TensorCore.concat(ks, 0).reshape([ENC_HEADS, n, head]),
+                TensorCore.concat(vs, 0).reshape([ENC_HEADS, n, head]),
+                1.0,
+                true,
+                0.0,
+                TensorRandom.key(0u),
+                layer.global ? 0 : ENC_WINDOW
+            );
+            const merged = o.permute([1, 0, 2]).reshape([n, ENC_HEADS * head]);
+            const attended = encoderLinear(
+                linears[3], Linears.int8Rows(merged.cast(TensorCore.BF16))
+            ).evalIn(
+                TensorCore.BF16
+            );
+            x = TensorLazy.lazy(x).add(TensorLazy.lazy(encoderNormed(attended, layer.norms[1]))).eval();
+            const m8 = Linears.int8Rows(encoderNormed(x, layer.norms[2]));
+            const mid = encoderLinear(
+                linears[4], m8
+            ).roundedBf16().gelu().mul(
+                encoderLinear(linears[5], m8).roundedBf16()
+            ).evalIn(
+                TensorCore.BF16
+            );
+            const down = encoderLinear(linears[6], Linears.int8Rows(mid)).evalIn(TensorCore.BF16);
+            x = TensorLazy.lazy(
+                x
+            ).add(
+                TensorLazy.lazy(encoderNormed(down, layer.norms[3]))
+            ).mul(
+                TensorLazy.lazy(TensorCore.fromData([1], [layer.scalar]))
+            ).eval();
+        }
+    } finally { pass.end(); }
+    sums = self.projected(sums, encoderNormed(x, self.final), state);
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, 2)) {
+        const bias = (i === 0 ? self.video : self.audio)[2];
+        out.push(
+            TensorLazy.lazy(
+                sums[i]
+            ).add(
+                TensorLazy.lazy(bias.reshape([1, bias.shape[0]]))
+            ).roundedBf16().eval().host()
+        );
+    }
+    return TensorCore.concat(out, 1);
+}
+/** `sums` (the video and audio projections so far, [n, out] F32; none at first) plus state `l`'s part: `s` over its
+ * RMS, times sqrt(out / width), times the state's weight block. Keeping no states bounds a long prompt's memory. */
+function TextEncoder.projected(self: TextEncoder, sums: Vec<Tensor>, s: Tensor, l: i64): Vec<Tensor> {
+    const unit = encoderNormed(s, self.ones[2]);
+    let next: Vec<Tensor> = [];
+    for (const i of range(0, 2)) {
+        const p = i === 0 ? self.video : self.audio; const w = p[0];
+        const out = w.shape[0] / (ENC_LAYERS + 1);
+        const scaled = TensorLazy.lazy(
+            unit
+        ).mul(
+            TensorLazy.lazy(TensorCore.fromData([1], [Math.sqrt(f64(out) / f64(ENC_WIDTH))]))
+        ).evalIn(
+            TensorCore.BF16
+        );
+        const part = encoderLinear(
+            [w.rows(l * out, (l + 1) * out), p[1].rows(l * out, (l + 1) * out).reshape([1, out])], Linears.int8Rows(scaled)
+        );
+        next.push((sums.length === 0 ? part : part.add(TensorLazy.lazy(sums[i]))).evalIn(TensorCore.F32));
+    }
+    return next;
+}
+/** x's rows (BF16) over their RMS (EPS) times w, in a new BF16 tensor. */
+function encoderNormed(x: Tensor, w: Tensor): Tensor {
+    const y = x.dtype() === TensorCore.BF16 ? x.cast(TensorCore.F32).cast(TensorCore.BF16) : x.cast(TensorCore.BF16);
+    Linears.rowNormRopeInto(y.gpu()!, y.address(), y.shape[1], y.shape[0], y.shape[1], y.shape[1], w, EPS);
+    return y;
+}
+/** INT8 linear `w` ([rows, scales]) of activations `a` ([INT8 rows, a scale a row]). */
+function encoderLinear(w: Vec<Tensor>, a: Vec<Tensor>): TensorLazy.Lazy {
+    return TensorCore.lazyMatmulIn(a[0], false, w[0], true, -1).mul(TensorLazy.lazy(a[1])).mul(TensorLazy.lazy(w[1]));
+}
+
+// ---- The shared text encoder -------------------------------------------------------------
+/** The server of `encoder` as LTX-2.5's shared text encoder (@vok/ai/llm/conditioning's protocol): "rows", the conditioning
+ * of the prompt (NFC, trimmed) in BF16 values, as ComfyUI's LTXVSaveConditioning keeps it. */
+export function ltxTextServer(encoder: TextEncoder): TextServer {
+    return textServer("ltx2-5-distilled", encoderOf(encoder.embed.path, encoder.gpu), ltxEncode(encoder), encoder.linears);
+}
+/** LTX-2.5's text from `encoder` as named tensors (ltxTextServer). */
+export function ltxEncode(encoder: TextEncoder): Encode {
+    return (prompt, items): Vec<TensorCore.Named> throws string => {
+        if (items.length > 0) { throw "LTX-2.5's text encoder reads no pictures"; }
+        return [{ name: "rows", tensor: bf16Of(encoder.encode(Unicode.normalize(prompt.trim(), "NFC"))) }];
+    };
+}

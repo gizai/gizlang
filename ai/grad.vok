@@ -1,0 +1,947 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/grad: derivatives of tensor programs. A Graph records each operation
+// on its values as it runs (a tape); `backward` walks it once in reverse for
+// the gradient of a scalar against every value (reverse mode), and `tangent`
+// walks it forward for the derivative along a direction (forward mode). Each
+// rule is the textbook one over @vok/ai/tensor's own operations, so gradients
+// run fused on the CPU's lanes and cores like the forward pass.
+import * as TensorCore from "./tensor/core.vok";
+import * as TensorRandom from "./tensor/random.vok";
+import * as Attention from "./netops/attention.vok";
+import * as Conv from "./netops/conv.vok";
+import * as Rows from "./netops/rows.vok";
+import {Tensor} from "./tensor/core.vok";
+import {Lazy, lazy} from "./tensor/lazy.vok";
+import * as Math from "vok/math";
+
+const OP_INPUT: i64 = 0;
+const OP_ADD: i64 = 1;
+const OP_SUB: i64 = 2;
+const OP_MUL: i64 = 3;
+const OP_DIV: i64 = 4;
+const OP_MAX: i64 = 5;
+const OP_MIN: i64 = 6;
+const OP_NEG: i64 = 7;
+const OP_EXP: i64 = 8;
+const OP_LOG: i64 = 9;
+const OP_TANH: i64 = 10;
+const OP_SIGMOID: i64 = 11;
+const OP_RELU: i64 = 12;
+const OP_SQUARE: i64 = 13;
+const OP_SQRT: i64 = 14;
+const OP_ABS: i64 = 15;
+const OP_MATMUL: i64 = 16;
+const OP_TRANSPOSE: i64 = 17;
+const OP_RESHAPE: i64 = 18;
+const OP_SUM: i64 = 19;
+const OP_MEAN: i64 = 20;
+const OP_SUM_TO: i64 = 21;
+const OP_MAX_TO: i64 = 22;
+const OP_CUSTOM: i64 = 23;
+const OP_CONSTANT: i64 = 24;
+const OP_GELU: i64 = 25;
+const OP_GELU_ERF: i64 = 26;
+
+/** A value in a Graph. */
+export type Var = { id: i64; };
+// `operands`: a matmul's operands as it multiplied them (cast to the autocast type), kept for its backward pass.
+// `pending`: the value as an expression not yet computed (`value` then has only its shape and place); `taken` once a
+// later expression has joined it (chainOf).
+type Node = {
+    op: i64;
+    a: i64;
+    b: i64;
+    value: Tensor;
+    custom: i64;
+    operands: Vec<Tensor>;
+    pending: Option<Lazy>;
+    taken: bool;
+    takenBy: i64;
+    compute: i64;
+};
+/** The vector-Jacobian product of a custom operation: the output's gradient to one gradient per input, in the
+ * inputs' shapes. `wanted[i]` says whether input i takes one: a constant (a frozen weight, a mask) takes none, and its
+ * entry may be any tensor, which is not read. An operation skips the work of a gradient no input wants: the frozen
+ * embedding of a LoRA run made a gradient of 151,936 rows each step. */
+export type Backward = (gradient: Tensor, wanted: Vec<bool>) => Vec<Tensor>;
+/** The Jacobian-vector product of a custom operation: one direction per input,
+ * in the inputs' shapes, to the output's direction. */
+export type Forward = (directions: Vec<Tensor>) => Tensor throws string;
+// `part`: [axis, start, end] of a slice (Graph.slice), whose gradient joins its input's other slices' (Graph.backwardFrom).
+type Custom = { inputs: Vec<i64>; backward: Backward; forward: Option<Forward>; part: Vec<i64>; };
+/** A slice's gradient: where it lies along `axis` of its input. */
+type Piece = { axis: i64; start: i64; end: i64; gradient: Tensor; };
+/** A tape of tensor operations. Operations take and return Vars; `value(v)`
+ * reads one. A Graph is cheap: make one per step. `compute` is the autocast type (Graph.autocast). */
+export type Graph = { nodes: Vec<Node>; customs: Vec<Custom>; compute: i64; };
+/** An empty graph that computes in f32. */
+export function graph(): Graph { return { nodes: [], customs: [], compute: TensorCore.F32 }; }
+/** Drops the graph's values (a step's are hundreds of MB), keeping its autocast type. */
+export function Graph.clear(self: mut Graph): void { self.nodes = []; self.customs = []; }
+/** Autocast, as torch.autocast: from now on the matrix products (matmul, batchMatmul, conv2d, forward and backward) of
+ * values on a GPU multiply in `dtype` (TensorCore.F16, TensorCore.BF16 or TensorCore.FP8) on its matrix cores, add in f32 and give `dtype`
+ * (TensorCore.productType; f32 for FP8, whose operands are scaled to its range, TensorCore.fp8Scaled).
+ * Elementwise operations on a product run in its store (TensorCore.lazyMatmul) and keep `dtype` while each other input has
+ * that type or one element. Every other operation reads any type and gives f32; TensorCore.F32 turns it off. On the CPU
+ * nothing changes. */
+export function Graph.autocast(self: mut Graph, dtype: i64): void {
+    assert(
+        dtype === TensorCore.F32 || dtype === TensorCore.F16 || dtype === TensorCore.BF16 || dtype === TensorCore.FP8
+    );
+    self.compute = dtype;
+}
+/** The type a product computes in under autocast `compute` (TensorCore.lazyMatmulIn): -1, as its operands are, for F32. */
+function inType(compute: i64): i64 { if (compute === TensorCore.F32) { return -1; } return compute; }
+/** x as a batched product with y takes it: in the autocast type on the GPU of either (FP8 there: not yet cast), else
+ * unchanged. */
+function operand(compute: i64, x: Tensor, y: Tensor): Tensor {
+    if (compute === TensorCore.F32) { return x; }
+    let at = x.gpu(); if (y.gpu() !== undefined) { at = y.gpu(); }
+    const gpu2 = at;
+    if (gpu2 !== undefined) {
+        if (compute === TensorCore.FP8) { return x.on(gpu2); }
+        return x.on(gpu2).cast(compute);
+    } else {
+        return x;
+    }
+}
+/** x times y as TensorCore.matmulT (batched when x has three axes, as TensorCore.batchMatmul), in the autocast type on a GPU: the
+ * kernel rounds an F32 operand as it copies it (TensorCore.lazyMatmulIn), so the forward pass keeps no casts. */
+function product(compute: i64, x: Tensor, ta: bool, y: Tensor, tb: bool, batched: bool): Tensor {
+    if (batched) {
+        const a = operand(compute, x, y); const b = operand(compute, y, x);
+        if (compute === TensorCore.FP8 && !a.isHost()) {
+            const sa = TensorCore.fp8Scaled(a);
+            const sb = TensorCore.fp8Scaled(b);
+            return TensorCore.batchMatmul(sa[0], ta, sb[0], tb).mul(sa[1].mul(sb[1]));
+        }
+        return TensorCore.batchMatmul(a, ta, b, tb);
+    }
+    return TensorCore.lazyMatmulIn(x, ta, y, tb, inType(compute)).eval();
+}
+
+/** Whether node `id` holds a pending Lazy with an unevaluated product. */
+function hasPendingProduct(g: Graph, id: i64): bool {
+    const x = g.nodes[id].pending;
+    if (x !== undefined) { return x.pending(); }
+    return false;
+}
+/** A node of g for op over a and b, whose value is result. */
+function node(g: mut Graph, op: i64, a: i64, b: i64, result: Tensor): Var {
+    g.nodes.push({ op: op, a: a, b: b, value: result, custom: -1, operands: [], pending: undefined, taken: false, takenBy: -1, compute: g.compute });
+    return { id: g.nodes.length - 1 };
+}
+/** A value computed only when it is read (valueAt), so the operations after it can join its expression (chainOf). */
+function pushLazy(g: mut Graph, op: i64, a: i64, b: i64, x: Lazy): Var {
+    const id = g.nodes.length;
+    if (x.pending()) {
+        if (a >= 0 && hasPendingProduct(g, a)) { g.nodes[a].takenBy = id; }
+        else if (b >= 0 && hasPendingProduct(g, b)) { g.nodes[b].takenBy = id; }
+    }
+    g.nodes.push(
+        { op: op, a: a, b: b, value: x.like(), custom: -1, operands: [], pending: x, taken: false, takenBy: -1, compute: g.compute }
+    );
+    return { id: id };
+}
+/** A leaf: a value derivatives are taken against. */
+export function Graph.input(self: mut Graph, value: Tensor): Var {
+    const result = value;
+    return node(self, OP_INPUT, -1, -1, result);
+}
+/** A leaf no derivative is taken against (data, labels): backward computes no
+ * gradient for it or for what depends on nothing else, as PyTorch skips a
+ * tensor without requires_grad; its gradient reads as zeros. */
+export function Graph.constant(self: mut Graph, value: Tensor): Var {
+    const result = value;
+    return node(self, OP_CONSTANT, -1, -1, result);
+}
+/** The value of V, computed now when it is still an expression. */
+export function Graph.value(self: mut Graph, v: Var): Tensor { return valueAt(self, v.id); }
+/** Node id's value, computed now when it is still an expression. */
+function valueAt(g: mut Graph, id: i64): Tensor {
+    const x = g.nodes[id].pending;
+    if (x !== undefined) {
+        const t = x.eval();
+        g.nodes[id].value = t;
+        g.nodes[id].pending = undefined;
+        // Patch downstream pending chains that fused this matmul so it is not recomputed twice.
+        if (g.nodes[id].op === OP_MATMUL) {
+            let cur = g.nodes[id].takenBy;
+            while (cur >= 0) {
+                const cp = g.nodes[cur].pending;
+                if (cp !== undefined) {
+                    g.nodes[cur].pending = cp.withProduct(t);
+                }
+                cur = g.nodes[cur].takenBy;
+            }
+        }
+        return t;
+    } else {
+        return g.nodes[id].value;
+    }
+}
+/** Node id as an operand of an operation whose rule reads only its own value (or none): an expression no other
+ * operation has taken, from an operation whose rule does not read its own value, joins the new one and is never
+ * stored (unless something reads it later, which computes it once and patches the fused chain); else its value. A
+ * product so becomes the epilogue's input: matmul then bias then relu is one kernel. */
+function chainOf(g: mut Graph, id: i64): Lazy {
+    const n = g.nodes[id];
+    const readsOwn = n.op === OP_RELU
+        || n.op === OP_TANH
+        || n.op === OP_SIGMOID
+        || n.op === OP_EXP
+        || n.op === OP_SQRT
+        || n.op === OP_DIV;
+    const x = n.pending;
+    if (x !== undefined) { if (!n.taken && !readsOwn) { g.nodes[id].taken = true; return x; } }
+    return lazy(valueAt(g, id));
+}
+/** The operand's value as an expression. */
+function lazyOf(g: mut Graph, v: Var): Lazy { return lazy(valueAt(g, v.id)); }
+
+/** X + Y, element by element. */
+export function Graph.add(self: mut Graph, x: Var, y: Var): Var {
+    const bothProducts = hasPendingProduct(self, x.id) && hasPendingProduct(self, y.id);
+    const e = chainOf(self, x.id).add(bothProducts ? lazyOf(self, y) : chainOf(self, y.id));
+    return pushLazy(self, OP_ADD, x.id, y.id, e);
+}
+/** X - Y, element by element. */
+export function Graph.sub(self: mut Graph, x: Var, y: Var): Var {
+    const e = chainOf(self, x.id).sub(hasPendingProduct(self, y.id) ? lazyOf(self, y) : chainOf(self, y.id));
+    return pushLazy(self, OP_SUB, x.id, y.id, e);
+}
+/** X * Y, element by element. */
+export function Graph.mul(self: mut Graph, x: Var, y: Var): Var {
+    const e = lazyOf(self, x).mul(lazyOf(self, y));
+    return pushLazy(self, OP_MUL, x.id, y.id, e);
+}
+/** X / Y, element by element. */
+export function Graph.div(self: mut Graph, x: Var, y: Var): Var {
+    const e = lazyOf(self, x).div(lazyOf(self, y));
+    return pushLazy(self, OP_DIV, x.id, y.id, e);
+}
+/** Elementwise larger; a tie sends the gradient to `x`. */
+export function Graph.maximum(self: mut Graph, x: Var, y: Var): Var {
+    const e = lazyOf(self, x).maximum(lazyOf(self, y));
+    return pushLazy(self, OP_MAX, x.id, y.id, e);
+}
+/** Elementwise smaller; a tie sends the gradient to `x`. */
+export function Graph.minimum(self: mut Graph, x: Var, y: Var): Var {
+    const e = lazyOf(self, x).minimum(lazyOf(self, y));
+    return pushLazy(self, OP_MIN, x.id, y.id, e);
+}
+/** -X. */
+export function Graph.neg(self: mut Graph, x: Var): Var {
+    const e = chainOf(self, x.id).neg();
+    return pushLazy(self, OP_NEG, x.id, -1, e);
+}
+/** e to the power X, element by element. */
+export function Graph.exp(self: mut Graph, x: Var): Var {
+    const e = chainOf(self, x.id).exp();
+    return pushLazy(self, OP_EXP, x.id, -1, e);
+}
+/** The natural logarithm of X, element by element. */
+export function Graph.log(self: mut Graph, x: Var): Var {
+    const e = lazyOf(self, x).log();
+    return pushLazy(self, OP_LOG, x.id, -1, e);
+}
+/** The hyperbolic tangent of X, element by element. */
+export function Graph.tanh(self: mut Graph, x: Var): Var {
+    const e = chainOf(self, x.id).tanh();
+    return pushLazy(self, OP_TANH, x.id, -1, e);
+}
+/** The sigmoid 1 / (1 + e^-x) of X, element by element. */
+export function Graph.sigmoid(self: mut Graph, x: Var): Var {
+    const e = chainOf(self, x.id).sigmoid();
+    return pushLazy(self, OP_SIGMOID, x.id, -1, e);
+}
+/** max(x, 0); the gradient at 0 is 0. */
+export function Graph.relu(self: mut Graph, x: Var): Var {
+    const e = chainOf(self, x.id).relu();
+    return pushLazy(self, OP_RELU, x.id, -1, e);
+}
+/** X squared, element by element. */
+export function Graph.square(self: mut Graph, x: Var): Var {
+    const e = lazyOf(self, x).square();
+    return pushLazy(self, OP_SQUARE, x.id, -1, e);
+}
+/** The square root of X, element by element. */
+export function Graph.sqrt(self: mut Graph, x: Var): Var {
+    const e = chainOf(self, x.id).sqrt();
+    return pushLazy(self, OP_SQRT, x.id, -1, e);
+}
+/** |x|; the gradient at 0 is 0. */
+export function Graph.abs(self: mut Graph, x: Var): Var {
+    const e = lazyOf(self, x).abs();
+    return pushLazy(self, OP_ABS, x.id, -1, e);
+}
+/** (..., m, k) times (k, n), as Tensor.matmul. */
+export function Graph.matmul(self: mut Graph, x: Var, y: Var): Var {
+    const a = self.value(x); const b = self.value(y);
+    const v = pushLazy(self, OP_MATMUL, x.id, y.id, TensorCore.lazyMatmulIn(a, false, b, false, inType(self.compute)));
+    self.nodes[v.id].operands = [a, b];
+    return v;
+}
+/** X (..., m, k) times Y (n, k) turned, as Graph.matmul of Y's transpose without making that copy: a tied head
+ * reads the embedding (vocabulary, dim) as it is, where a transpose made two copies of it a step (Qwen3-0.6B's are
+ * 622 MB each). */
+export function Graph.matmulT(self: mut Graph, x: Var, y: Var): Var {
+    const compute = self.compute; const xs = self.value(x).shape; const ys = self.value(y).shape;
+    const a = rows2(self.value(x)); const b = self.value(y);
+    let shape = xs.slice(0, xs.length - 1); shape.push(ys[0]);
+    return self.custom([x, y], product(compute, a, false, b, true, false).reshape(shape), (d0, wanted) => {
+        const d = operand(compute, rows2(d0), b);
+        const dx = wanted[0] ? product(compute, d, false, b, false, false).reshape(xs) : d0;
+        return [dx, wanted[1] ? product(compute, d, true, operand(compute, a, b), false, false) : d0];
+    }, d => product(compute, rows2(d[0]), false, b, true, false).add(product(compute, a, false, d[1], true, false)).reshape(shape));
+}
+/** X with its last two axes swapped. */
+export function Graph.transpose(self: mut Graph, x: Var): Var {
+    const result = self.value(x).transpose();
+    return node(self, OP_TRANSPOSE, x.id, -1, result);
+}
+/** X with SHAPE (the same number of values). */
+export function Graph.reshape(self: mut Graph, x: Var, shape: Vec<i64>): Var {
+    const result = self.value(x).reshape(shape);
+    return node(self, OP_RESHAPE, x.id, -1, result);
+}
+/** The sum of every element (a scalar), in f64 lanes (Reduction.strict). */
+export function Graph.sum(self: mut Graph, x: Var): Var {
+    const result = chainOf(self, x.id).total({ kind: "strict" });
+    return node(self, OP_SUM, x.id, -1, result);
+}
+/** The mean of all values of X. */
+export function Graph.mean(self: mut Graph, x: Var): Var {
+    const result = chainOf(self, x.id).average({ kind: "strict" });
+    return node(self, OP_MEAN, x.id, -1, result);
+}
+/** Summed to `shape` over the axes it keeps as 1 (Tensor.sumTo): (b, n) to (b, 1) sums each row. */
+export function Graph.sumTo(self: mut Graph, x: Var, shape: Vec<i64>): Var {
+    const result = self.value(x).sumTo(shape);
+    return node(self, OP_SUM_TO, x.id, -1, result);
+}
+/** Maxima to `shape` over the axes it keeps as 1 (Tensor.maxTo). Ties share the gradient evenly, as torch.amax. */
+export function Graph.maxTo(self: mut Graph, x: Var, shape: Vec<i64>): Var {
+    const result = self.value(x).maxTo(shape);
+    return node(self, OP_MAX_TO, x.id, -1, result);
+}
+/** Log softmax over the last axis: x - max - log(sum(exp(x - max))), from the operations above (both modes). */
+export function Graph.logSoftmax(self: mut Graph, x: Var): Var {
+    const xs = self.value(x);
+    let keep = xs.shape.slice(0, xs.shape.length - 1); keep.push(1);
+    // The shift has no derivative: the result does not depend on it.
+    const top = self.constant(xs.maxTo(keep));
+    const shifted = self.sub(x, top);
+    const e = self.exp(shifted); const s = self.sumTo(e, keep); const l = self.log(s);
+    return self.sub(shifted, l);
+}
+/** The mean over rows of -sum(target * log softmax(logits)) (logits and target (rows, classes); target is
+ * usually a constant, such as one-hot rows or soft labels). Graph.crossEntropy is the fused form for labels. */
+export function Graph.softmaxCrossEntropy(self: mut Graph, logits: Var, target: Var): Var {
+    const rows = self.value(logits).shape[0];
+    const ls = self.logSoftmax(logits); const p = self.mul(target, ls); const s = self.sum(p);
+    const scale = self.constant(TensorCore.scalar(-1 / f64(Math.maxI64(rows, 1))));
+    return self.mul(s, scale);
+}
+/** An operation with its own gradient: `value` computed from `inputs`, and
+ * `backward` maps the output's gradient to the inputs'; `forward` supplies its JVP when supported. */
+export function Graph.custom(self: mut Graph, inputs: Vec<Var>, result: Tensor, backward: Backward, forward: Option<Forward> = undefined): Var {
+    let ids: Vec<i64> = [];
+    for (const v of inputs) { ids.push(v.id); }
+    self.customs.push({ inputs: ids, backward: backward, forward, part: [] });
+    self.nodes.push(
+        {
+            op: OP_CUSTOM,
+            a: -1,
+            b: -1,
+            value: result,
+            custom: self.customs.length - 1,
+            operands: [],
+            compute: self.compute,
+            pending: undefined,
+            taken: false,
+            takenBy: -1
+        }
+    );
+    return { id: self.nodes.length - 1 };
+}
+/** `f` applied to `inputs` without keeping its intermediate values: only the
+ * result is stored, and the backward pass runs `f` again for its gradient
+ * (memory for time). `f` gets a fresh Graph and the inputs as its leaves and
+ * returns that Graph with the result as its last value. */
+export function Graph.checkpoint(self: mut Graph, inputs: Vec<Var>, f: (g: Graph, xs: Vec<Var>) => Graph): Var {
+    let held: Vec<Tensor> = [];
+    for (const v of inputs) { held.push(self.value(v)); }
+    const values = held; const compute = self.compute;
+    let once = replay(values, f, self.compute);
+    const out = once.value({ id: once.nodes.length - 1 });
+    return self.custom(inputs, out, (gradient, wanted) => {
+        let again = replay(values, f, compute, wanted);
+        const grads = again.backwardFrom({ id: again.nodes.length - 1 }, gradient);
+        let result: Vec<Tensor> = [];
+        for (const i of range(0, values.length)) { result.push(wanted[i] ? grads.of({ id: i }) : gradient); }
+        return result;
+    }, directions => {
+        let again = replay(values, f, compute);
+        let leaves: Vec<Var> = []; for (const i of range(0, values.length)) { leaves.push({id: i}); }
+        return again.tangent(leaves, directions, {id: again.nodes.length - 1});
+    });
+}
+/** `f` on a new graph of `values` as its leaves: each an input where `wanted` (none: all), else a constant, which
+ * takes no gradient (a frozen weight). */
+function replay(values: Vec<Tensor>, f: (g: Graph, xs: Vec<Var>) => Graph, compute: i64, wanted: Vec<bool> = []): Graph {
+    let g = graph(); g.compute = compute;
+    let xs: Vec<Var> = [];
+    for (const i of range(0, values.length)) { xs.push(wanted.length === 0 || wanted[i] ? g.input(values[i]) : g.constant(values[i])); }
+    const done = f(g, xs);
+    assert(done.nodes.length > values.length);
+    return done;
+}
+
+// ---- Operations of networks (reverse mode; each is one of @vok/ai/tensor's) ----
+/** GELU (tanh form, as torch's approximate="tanh"). */
+export function Graph.gelu(self: mut Graph, x: Var): Var {
+    const result = self.value(x).gelu();
+    return node(self, OP_GELU, x.id, -1, result);
+}
+/** GELU (erf form, torch's default). */
+export function Graph.geluErf(self: mut Graph, x: Var): Var {
+    const result = self.value(x).geluErf();
+    return node(self, OP_GELU_ERF, x.id, -1, result);
+}
+/** Scaled dot-product attention as Attention.attended of `heads` heads side by side: q (b, tq, heads d), k (b, tk,
+ * kv d), v (b, tk, kv e), query head h over key head h / (heads / kv). The backward pass is
+ * Attention.attendedGrad: it makes each block of the weights P again from q, k and each query's log sum, so no (tq, tk)
+ * matrix is made or kept. Both passes take BF16 products on a GPU under autocast. Its forward-mode direction
+ * (Graph.tangent, which nested checkpoints use) materializes the weights and takes one head a batch: heads 1. */
+export function Graph.attention(
+    self: mut Graph, q: Var, k: Var, v: Var, scale: f64, causal: bool, rate: f64, key: TensorRandom.Key, heads: i64 = 1
+): Var {
+    const qs = self.value(q); const ks = self.value(k); const vs = self.value(v);
+    const half = (self.compute === TensorCore.F16 || self.compute === TensorCore.BF16) && qs.gpu() !== undefined;
+    // Both passes read the BF16 copies, made once.
+    const hq = half ? qs.cast(TensorCore.BF16) : qs; const hk = half ? ks.cast(TensorCore.BF16) : ks; const hv = half ? vs.cast(TensorCore.BF16) : vs;
+    const both = Attention.attended(hq, hk, hv, scale, causal, rate, key, 0, half, heads); const out = both[0]; const sums = both[1];
+    return self.custom([q, k, v], out, (dy, wanted) => {
+        if (!wanted[0] && !wanted[1] && !wanted[2]) { return [dy, dy, dy]; }
+        return Attention.attendedGrad(hq, hk, hv, out, sums, dy, scale, causal, rate, key, half, heads);
+    }, d => {
+        if (heads !== 1) { throw "a direction of attention takes one head a batch: heads 1"; }
+        const p = attentionWeights(qs, ks, scale, causal, sums);
+        const ds = TensorCore.batchMatmul(d[0], false, ks, true).add(TensorCore.batchMatmul(qs, false, d[1], true)).mul(TensorCore.scalar(scale));
+        const correction = ds.mul(p).sumTo([p.shape[0], p.shape[1], 1]);
+        let dp = p.mul(ds.sub(correction)); let pd = p;
+        if (rate > 0) { dp = dp.dropout(key, rate); pd = p.dropout(key, rate); }
+        return TensorCore.batchMatmul(dp, false, vs, false).add(TensorCore.batchMatmul(pd, false, d[2], false));
+    });
+}
+/** Rows x turned by their positions as Attention.rotated (cos and sin [t, width]; row r at position (r / heads) % t),
+ * the halves of each row's first 2 half dimensions. Its gradient is the opposite turn. */
+export function Graph.rotary(self: mut Graph, x: Var, cos: Var, sin: Var, half: i64, heads: i64 = 1): Var {
+    const c = self.value(cos); const s = self.value(sin);
+    return self.custom([x], Attention.rotated(self.value(x), c, s, half, false, heads),
+        (dy) => [Attention.rotated(dy, c, s, half, true, heads)], d => Attention.rotated(d[0], c, s, half, false, heads));
+}
+/** The weights of q over k, (b, tq, tk), from each query's log sum (Attention.attended's): e^(score - sum). */
+function attentionWeights(q: Tensor, k: Tensor, scale: f64, causal: bool, sums: Tensor): Tensor {
+    let scores = lazy(TensorCore.batchMatmul(q, false, k, true)).mul(lazy(TensorCore.scalar(scale)));
+    if (causal) { scores = scores.add(lazy(Attention.causalMask(q.shape[1], k.shape[1]))); }
+    return scores.sub(lazy(sums)).exp().eval();
+}
+/** Rows `ids` of `table` (rows, width): (ids, width). */
+export function Graph.embedding(self: mut Graph, table: Var, ids: Vec<i64>): Var {
+    const t = self.value(table);
+    const rows = t.shape[0];
+    const held = ids;
+    return self.custom([table], t.take(ids), (d, wanted) => [wanted[0] ? d.addRows(held, rows) : d], d => d[0].take(held));
+}
+/** Layer normalization of the last axis with `weight` and `bias` (its length). */
+export function Graph.layerNorm(self: mut Graph, x: Var, weight: Var, bias: Var, eps: f64): Var {
+    const xs = self.value(x); const w = self.value(weight);
+    const r = Rows.layerNorm(xs, w, self.value(bias), eps);
+    const mean = r[1]; const rstd = r[2];
+    // A norm with no gain or bias of its own (both constants) pays for no gradient of them: two sums over every row.
+    const fixed = self.nodes[weight.id].op === OP_CONSTANT && self.nodes[bias.id].op === OP_CONSTANT;
+    return self.custom([x, weight, bias], r[0], (d, wanted) => {
+        if (fixed || (!wanted[1] && !wanted[2])) { const none = w.filled(w.shape, 0); return [Rows.layerNormGradX(d, xs, w, mean, rstd), none, none]; }
+        return Rows.layerNormGrad(d, xs, w, mean, rstd);
+    }, d => {
+        let keep = xs.shape.slice(0, xs.shape.length - 1); keep.push(1);
+        const centered = xs.sub(mean.reshape(keep)); const inv = rstd.reshape(keep);
+        const width = f64(xs.shape[xs.shape.length - 1]); const scale = TensorCore.scalar(1 / width);
+        const dm = d[0].sumTo(keep).mul(scale);
+        const cov = centered.mul(d[0]).sumTo(keep).mul(scale);
+        const normalized = d[0].sub(dm).sub(centered.mul(cov).mul(inv.square())).mul(inv);
+        return normalized.mul(w).add(centered.mul(inv).mul(d[1])).add(d[2]);
+    });
+}
+/** RMS normalization of the last axis of x with `weight` (its length): x over sqrt(mean(x^2) + eps), times weight. */
+export function Graph.rmsNorm(self: mut Graph, x: Var, weight: Var, eps: f64): Var {
+    const xs = self.value(x); const w = self.value(weight);
+    const n = xs.shape[xs.shape.length - 1];
+    let keep = xs.shape.slice(0, xs.shape.length - 1); keep.push(1);
+    const scale = lazy(TensorCore.scalar(1 / f64(Math.maxI64(n, 1))));
+    // One row kernel each way (@vok/ai/netops/rows): the rows' rstd is all the gradient keeps beside x.
+    const made = Rows.rmsNorm(xs, w, eps);
+    const inv = made[1].reshape(keep);
+    return self.custom([x, weight], made[0], (d, wanted) => {
+        if (!wanted[0] && !wanted[1]) { return [d, d]; }
+        if (!wanted[1]) { return [Rows.rmsNormGradX(d, xs, w, made[1]), d]; }
+        if (!wanted[0]) {
+            const rows = TensorCore.elements(xs.shape) / Math.maxI64(n, 1);
+            const t = Rows.together([d, xs, made[1]]);
+            const dw = lazy(t[0].reshape([rows, n])).mul(lazy(t[1].reshape([rows, n]))).mul(lazy(t[2].reshape([rows, 1]))).eval().sumTo([n]).reshape(w.shape);
+            return [d, dw];
+        }
+        return Rows.rmsNormGrad(d, xs, w, made[1]);
+    }, d => {
+        const unit = lazy(xs).mul(lazy(inv)).eval();
+        const along = lazy(lazy(d[0]).mul(lazy(unit)).eval().sumTo(keep)).mul(scale).eval();
+        return lazy(d[0]).sub(lazy(unit).mul(lazy(along))).mul(lazy(inv)).mul(lazy(w)).add(lazy(unit).mul(lazy(d[1]))).eval();
+    });
+}
+/** Softmax over the last axis. */
+export function Graph.softmax(self: mut Graph, x: Var): Var {
+    const y = self.value(x).softmax();
+    return self.custom([x], y, (d) => {
+        // y (d - sum(d y)) over each row.
+        let keep = y.shape.slice(0, y.shape.length - 1);
+        keep.push(1);
+        const s = lazy(d).mul(lazy(y)).eval().sumTo(keep);
+        return [lazy(y).mul(lazy(d).sub(lazy(s))).eval()];
+    }, d => {
+        let keep = y.shape.slice(0, y.shape.length - 1); keep.push(1);
+        return y.mul(d[0].sub(d[0].mul(y).sumTo(keep)));
+    });
+}
+/** The summed softmax cross-entropy of each run of `t` rows of logits (rows, classes) at integer labels, a label below
+ * 0 no target: (rows / t) values, each a sequence's negative log-likelihood (preference losses read them). */
+export function Graph.sequenceLoss(self: mut Graph, logits: Var, labels: Vec<i64>, t: i64): Var {
+    const z = self.value(logits); const held = labels; const n = z.shape[0] / t;
+    const loss = Rows.crossEntropyRows(z, labels).reshape([n, t]).sumTo([n, 1]).reshape([n]);
+    return self.custom([logits], loss, (d, wanted) => {
+        if (!wanted[0]) { return [d]; }
+        // Each row takes its sequence's gradient.
+        const rows = lazy(d.reshape([n, 1])).expand([n, t]).eval().reshape([n * t, 1]);
+        const g = Rows.crossEntropyGrad(z, held, 1);
+        return [lazy(g).mul(lazy(rows).expand(g.shape)).eval()];
+    }, d => {
+        const g = Rows.crossEntropyGrad(z, held, 1);
+        return lazy(g).mul(lazy(d[0])).eval().sumTo([n * t, 1]).reshape([n, t]).sumTo([n, 1]).reshape([n]);
+    });
+}
+/** The mean over rows of the softmax cross-entropy of logits (rows, classes) at integer labels. */
+export function Graph.crossEntropy(self: mut Graph, logits: Var, labels: Vec<i64>): Var {
+    const z = self.value(logits);
+    const held = labels;
+    const per = 1 / f64(Rows.labelled(labels));
+    // The loss and its gradient stay where the logits are: a step on a GPU waits for nothing (Gpu.record).
+    const loss = Rows.crossEntropyRows(z, labels).total({ kind: "strict" }).mul(TensorCore.scalar(per));
+    return self.custom([logits], loss, (d) => {
+        const g = Rows.crossEntropyGrad(z, held, per);
+        return [lazy(g).mul(lazy(d).expand(g.shape)).eval()];
+    }, d => {
+        const g = Rows.crossEntropyGrad(z, held, per);
+        return g.mul(d[0]).total({kind: "strict"});
+    });
+}
+/** x with each element zeroed at rate p (the mask from key k) and the rest scaled by 1/(1-p). */
+export function Graph.dropout(self: mut Graph, x: Var, k: TensorRandom.Key, p: f64): Var {
+    if (p === 0) { return x; }
+    return self.custom([x], self.value(x).dropout(k, p), (d) => [d.dropout(k, p)], d => d[0].dropout(k, p));
+}
+/** Elements start..end of `axis`. */
+export function Graph.slice(self: mut Graph, x: Var, axis: i64, start: i64, end: i64): Var {
+    const xs = self.value(x);
+    const v = self.custom([x], xs.slice(axis, start, end), (d) => [padded({ axis: axis, start: start, end: end, gradient: d }, xs.shape)], d => d[0].slice(axis, start, end));
+    self.customs[self.customs.length - 1].part = [axis, start, end];
+    return v;
+}
+/** A slice's gradient in its input's shape: zeros outside it. */
+function padded(p: Piece, shape: Vec<i64>): Tensor {
+    let parts: Vec<Tensor> = [];
+    if (p.start > 0) { let s = shape; s[p.axis] = p.start; parts.push(p.gradient.filled(s, 0)); }
+    parts.push(p.gradient);
+    if (p.end < shape[p.axis]) { let s = shape; s[p.axis] = shape[p.axis] - p.end; parts.push(p.gradient.filled(s, 0)); }
+    return parts.length === 1 ? parts[0] : TensorCore.concat(parts, p.axis);
+}
+/** The gradient of a value that slices read: the slices' gradients side by side, zeros between them, as one join. Each
+ * slice's own gradient in the whole shape, summed, held a full copy a slice: a model's query, key and value, its gate
+ * and up halves, a delta rule's chunks. A slice that overlaps another or cuts another axis adds as its own. */
+function joined(pieces: Vec<Piece>, shape: Vec<i64>): Lazy {
+    let sorted = pieces.filter(p => p.axis === pieces[0].axis);
+    sorted.sort((a: Piece, b: Piece): bool => a.start < b.start);
+    const axis = pieces[0].axis;
+    let parts: Vec<Tensor> = []; let others: Vec<Piece> = pieces.filter(p => p.axis !== axis);
+    let at: i64 = 0;
+    for (const p of sorted) {
+        if (p.start < at) { others.push(p); continue; }
+        if (p.start > at) { let s = shape; s[axis] = p.start - at; parts.push(p.gradient.filled(s, 0)); }
+        parts.push(p.gradient); at = p.end;
+    }
+    if (at < shape[axis]) { let s = shape; s[axis] = shape[axis] - at; parts.push(parts[0].filled(s, 0)); }
+    let out = lazy(parts.length === 1 ? parts[0] : TensorCore.concat(parts, axis));
+    for (const p of others) { out = out.add(lazy(padded(p, shape))); }
+    return out;
+}
+/** The values joined along `axis`. */
+export function Graph.concat(self: mut Graph, xs: Vec<Var>, axis: i64): Var {
+    let values: Vec<Tensor> = [];
+    for (const v of xs) { values.push(self.value(v)); }
+    const held = values;
+    return self.custom(xs, TensorCore.concat(values, axis), (d) => {
+        let out: Vec<Tensor> = [];
+        let at: i64 = 0;
+        for (const t of held) { out.push(d.slice(axis, at, at + t.shape[axis])); at += t.shape[axis]; }
+        return out;
+    }, d => TensorCore.concat(d, axis));
+}
+/** The axes reordered: output axis i is input axis axes[i]. */
+export function Graph.permute(self: mut Graph, x: Var, axes: Vec<i64>): Var {
+    let inverse: Vec<i64> = new Array(axes.length).fill(0);
+    for (const i of range(0, axes.length)) { inverse[axes[i]] = i; }
+    const back = inverse;
+    return self.custom([x], self.value(x).permute(axes), (d) => [d.permute(back)], d => d[0].permute(axes));
+}
+/** Batched matmul as TensorCore.batchMatmul: x (b, m, k) or, transposed, (b, k, m); y (b, k, n),
+ * (b, n, k), or one matrix for every batch. */
+export function Graph.batchMatmul(self: mut Graph, x: Var, ta: bool, y: Var, tb: bool): Var {
+    const compute = self.compute;
+    const a = operand(compute, self.value(x), self.value(y)); const b = operand(compute, self.value(y), self.value(x));
+    return self.custom([x, y], product(compute, a, ta, b, tb, true), (d0, wanted) => {
+        const d = operand(compute, d0, b);
+        // The gradient of x as it is read (x^T when ta), then turned back: y may be one matrix for every batch, so it
+        // is never the batched operand.
+        let da = d0;
+        if (wanted[0]) { da = product(compute, d, false, b, !tb, true); if (ta) { da = da.permute([0, 2, 1]).contiguous(); } }
+        // y shared by every batch: its gradient adds theirs.
+        let db = d0;
+        if (wanted[1]) {
+            db = tb ? product(compute, d, true, a, ta, true) : product(compute, a, !ta, d, false, true);
+            if (b.shape.length === 2) { db = db.sumTo(b.shape); }
+        }
+        return [da, db];
+    }, d => product(compute, d[0], ta, b, tb, true).add(product(compute, a, ta, d[1], tb, true)));
+}
+/** A 2-D convolution of x (n, c, h, w) by weight (o, c, kh, kw) plus bias (o), at
+ * `stride` with `pad` zeros: (n, o, oh, ow), as one matmul over im2col's patches. */
+export function Graph.conv2d(self: mut Graph, x: Var, weight: Var, bias: Var, stride: i64, pad: i64): Var {
+    const xs = self.value(x); const w = self.value(weight);
+    const n = xs.shape[0]; const c = xs.shape[1]; const h = xs.shape[2]; const wd = xs.shape[3];
+    const o = w.shape[0]; const kh = w.shape[2]; const kw = w.shape[3];
+    const oh = (h + 2 * pad - kh) / stride + 1; const ow = (wd + 2 * pad - kw) / stride + 1;
+    const cols = Conv.im2col(xs, kh, kw, stride, pad);
+    const compute = self.compute;
+    const w2 = w.reshape([o, c * kh * kw]);
+    const y = product(
+        compute, cols, false, w2, true, false
+    ).add(
+        self.value(bias)
+    ).reshape(
+        [n, oh, ow, o]
+    ).permute(
+        [0, 3, 1, 2]
+    );
+    return self.custom([x, weight, bias], y, (d, wanted) => {
+        if (!wanted[0] && !wanted[1] && !wanted[2]) { return [d, d, d]; }
+        const dp = d.permute([0, 2, 3, 1]).reshape([n * oh * ow, o]);
+        const dw = wanted[1] ? product(compute, dp, true, cols, false, false).reshape(w.shape) : d;
+        const dx = wanted[0] ? Conv.col2im(product(compute, dp, false, w2, false, false), n, c, h, wd, kh, kw, stride, pad) : d;
+        const db = wanted[2] ? dp.sumTo([o]) : d;
+        return [dx, dw, db];
+    }, d => {
+        const dc = Conv.im2col(d[0], kh, kw, stride, pad);
+        const dw = d[1].reshape([o, c * kh * kw]);
+        return product(compute, dc, false, w2, true, false).add(product(compute, cols, false, dw, true, false))
+            .add(d[2]).reshape([n, oh, ow, o]).permute([0, 3, 1, 2]);
+    });
+}
+/** Max (or average) pooling over size x size windows at `stride`. */
+export function Graph.pool2d(self: mut Graph, x: Var, size: i64, stride: i64, average: bool): Var {
+    const xs = self.value(x);
+    return self.custom([x], Conv.pool2d(xs, size, stride, average), (d) => {
+        return [Conv.pool2dGrad(d, xs, size, stride, average)];
+    }, d => Conv.pool2dTangent(xs, d[0], size, stride, average));
+}
+// ---- Reverse mode ------------------------------------------------------------
+// Gradients are expressions until a rule needs a tensor: the rules of elementwise operations extend them, so a run of
+// such rules is one pass, and a gradient that is a product carries the rules after it in its epilogue (relu's mask
+// on the product that makes its gradient).
+/** Gradients by Var, of the inputs: a value the result does not depend on has a zero gradient, and so has, here, a
+ * value that is no input (its gradient is given up as soon as the pass has used it: a model's are most of a
+ * step's memory). */
+export type Grads = { _of: Vec<Option<Lazy>>; _values: Vec<Tensor>; };
+/** The gradient of v (each call computes it). */
+export function Grads.of(self: Grads, v: Var): Tensor { return self.pending(v).eval(); }
+/** The gradient of v not yet computed: an optimizer extends it, so where it is a product, the update runs as the
+ * product is stored. */
+export function Grads.pending(self: Grads, v: Var): Lazy {
+    const like = self._values[v.id];
+    const d = self._of[v.id];
+    if (d !== undefined) { return placedLike(d, like); } else { return lazy(like.filled(like.shape, 0)); }
+}
+/** The gradient of `loss`, a one-element value, against every input before it. */
+export function Graph.backward(self: mut Graph, loss: Var): Grads {
+    const l = self.value(loss);
+    assert(l.size() === 1);
+    return self.backwardFrom(loss, l.filled(l.shape, 1));
+}
+/** The vector-Jacobian product: `seed` (the output's shape) through the tape. */
+function Graph.backwardFrom(self: mut Graph, output: Var, seed: Tensor): Grads {
+    let of: Vec<Option<Lazy>> = [];
+    let values: Vec<Tensor> = [];
+    // Whether each value depends on an input (not only on constants).
+    let needs: Vec<bool> = [];
+    for (const n of self.nodes) {
+        of.push(undefined); values.push(n.value);
+        let need = n.op === OP_INPUT;
+        if (n.op === OP_CUSTOM) { for (const j of self.customs[n.custom].inputs) { if (needs[j]) { need = true; } } }
+        else if (n.op !== OP_CONSTANT && n.op !== OP_INPUT) { need = needs[n.a] || (n.b >= 0 && needs[n.b]); }
+        needs.push(need);
+    }
+    const needed = needs;
+    of[output.id] = lazy(seed);
+    let pieces: Vec<Vec<Piece>> = [];
+    for (const n of self.nodes) { pieces.push([]); }
+    let i = output.id;
+    while (i >= 0) {
+        const n = self.nodes[i];
+        // Every slice of this value comes later on the tape: their gradients are all here now.
+        if (pieces[i].length > 0) { accumulate(of, i, joined(pieces[i], n.value.shape)); pieces[i] = []; }
+        const d0 = of[i];
+        if (d0 !== undefined) {
+            const d = placedLike(d0, n.value);
+            if (n.op === OP_CUSTOM) {
+                const c = self.customs[n.custom];
+                if (c.part.length === 3) {
+                    pieces[c.inputs[0]].push({ axis: c.part[0], start: c.part[1], end: c.part[2], gradient: d.eval() });
+                    of[i] = undefined; i -= 1; continue;
+                }
+                const wanted = c.inputs.map((j: i64): bool => needed[j]);
+                const given = c.backward(d.eval(), wanted);
+                assert(given.length === c.inputs.length);
+                for (const j of range(0, given.length)) { if (wanted[j]) { accumulate(of, c.inputs[j], lazy(given[j])); } }
+            } else if (n.op !== OP_INPUT && n.op !== OP_CONSTANT && needed[i]) {
+                reverse(self, i, n, d, of, needed);
+            }
+            if (n.op !== OP_INPUT) { of[i] = undefined; }
+        }
+        i -= 1;
+    }
+    return { _of: of, _values: values };
+}
+/** d evaluated where `like` is. */
+function placedLike(d: Lazy, like: Tensor): Lazy { const gpu2 = like.gpu();
+    if (gpu2 !== undefined) { return d.on(gpu2); } else { return d; } }
+function accumulate(of: mut Vec<Option<Lazy>>, id: i64, g: Lazy): void {
+    const held = of[id];
+    if (held === undefined) { of[id] = g; } else { of[id] = held.add(g); }
+}
+/** X as a matrix: its last axis as columns, every other axis as rows. */
+function rows2(x: Tensor): Tensor {
+    const k = x.shape[x.shape.length - 1];
+    return x.reshape([x.size() / Math.maxI64(k, 1), k]);
+}
+/** 1 where X equals its maximum OUT (broadcast back to X's shape), else 0. */
+function ties(x: Tensor, out: Tensor): Tensor {
+    return lazy(TensorCore.scalar(1)).sub(lazy(out.expand(x.shape)).greater(lazy(x))).eval();
+}
+/** Where X > Y as 1, else 0. */
+function above(x: Tensor, y: Tensor): Tensor { return lazy(x).greater(lazy(y)).eval(); }
+/** d summed to `shape` (Tensor.sumTo). */
+function sumTo(d: Lazy, shape: Vec<i64>): Lazy {
+    if (d.shape.sameItems(shape)) { return d; }
+    return lazy(d.eval().sumTo(shape));
+}
+/** d as `shape` (Tensor.reshape). */
+function reshaped(d: Lazy, shape: Vec<i64>): Lazy {
+    if (d.shape.sameItems(shape)) { return d; }
+    return lazy(d.eval().reshape(shape));
+}
+/** A gradient as a product takes it next to y: rows of its last axis, in the autocast type on y's GPU (the cast in
+ * the pass that computes it). */
+function operandOf(compute: i64, d: Lazy, y: Tensor): Tensor {
+    if (compute !== TensorCore.F32) {
+        const gpu2 = y.gpu();
+        if (gpu2 !== undefined) { return rows2(d.on(gpu2).evalIn(compute)); }
+    }
+    return rows2(d.eval());
+}
+/** One node's rule: D, the gradient of node i's value, to its operands' gradients, computing none for an operand
+ * NEEDS marks as depending only on constants. A value a rule reads is computed then, if it is still pending. */
+function reverse(g: mut Graph, i: i64, n: Node, d0: Lazy, of: mut Vec<Option<Lazy>>, needs: Vec<bool>): void {
+    const op = n.op;
+    const wa = needs[n.a]; let wb = false;
+    if (n.b >= 0) { wb = needs[n.b]; }
+    const xs = g.nodes[n.a].value.shape;
+    let ys: Vec<i64> = []; if (n.b >= 0) { ys = g.nodes[n.b].value.shape; }
+    // A gradient a rule reads twice is computed once first.
+    let d = d0;
+    const twice = (wa && wb && op <= OP_DIV) || op === OP_MAX || op === OP_MIN || op === OP_TANH || op === OP_SIGMOID;
+    if (twice && (d0.steps.length > 1 || d0.pending())) { d = lazy(d0.eval()); }
+    const zero = lazy(TensorCore.scalar(0));
+    if (op === OP_ADD || op === OP_SUB) {
+        if (wa) { accumulate(of, n.a, sumTo(d, xs)); }
+        if (wb && op === OP_ADD) { accumulate(of, n.b, sumTo(d, ys)); }
+        else if (wb) { accumulate(of, n.b, sumTo(d.neg(), ys)); }
+    } else if (op === OP_MUL) {
+        if (wa) { accumulate(of, n.a, sumTo(d.mul(lazy(valueAt(g, n.b))), xs)); }
+        if (wb) { accumulate(of, n.b, sumTo(d.mul(lazy(valueAt(g, n.a))), ys)); }
+    } else if (op === OP_DIV) {
+        const y = lazy(valueAt(g, n.b));
+        if (wa) { accumulate(of, n.a, sumTo(d.div(y), xs)); }
+        if (wb) { accumulate(of, n.b, sumTo(d.mul(lazy(valueAt(g, i))).div(y).neg(), ys)); }
+    } else if (op === OP_MAX || op === OP_MIN) {
+        const x = valueAt(g, n.a); const y = valueAt(g, n.b);
+        // To y where y wins strictly, else to x.
+        let toY = above(y, x);
+        if (op === OP_MIN) { toY = above(x, y); }
+        if (wb) { accumulate(of, n.b, sumTo(d.mul(lazy(toY)), ys)); }
+        if (wa) { accumulate(of, n.a, sumTo(d.sub(d.mul(lazy(toY))), xs)); }
+    } else if (op === OP_NEG) { accumulate(of, n.a, d.neg()); }
+    else if (op === OP_EXP) { accumulate(of, n.a, d.mul(lazy(valueAt(g, i)))); }
+    else if (op === OP_LOG) { accumulate(of, n.a, d.div(lazy(valueAt(g, n.a)))); }
+    else if (op === OP_TANH) { const out = lazy(valueAt(g, i)); accumulate(of, n.a, d.sub(d.mul(out.square()))); }
+    else if (op === OP_SIGMOID) {
+        const out = lazy(valueAt(g, i));
+        accumulate(of, n.a, d.mul(out).sub(d.mul(out.square())));
+    }
+    // From the output, as torch: max(x, 0) > 0 where x > 0, and x need not be kept.
+    else if (op === OP_RELU) { accumulate(of, n.a, d.mul(lazy(valueAt(g, i)).greater(zero))); }
+    else if (op === OP_SQUARE) { accumulate(of, n.a, d.mul(lazy(valueAt(g, n.a))).mul(lazy(TensorCore.scalar(2)))); }
+    else if (op === OP_SQRT) { accumulate(of, n.a, d.div(lazy(valueAt(g, i))).mul(lazy(TensorCore.scalar(0.5)))); }
+    else if (op === OP_GELU) { accumulate(of, n.a, lazy(valueAt(g, n.a)).geluGrad(d)); }
+    else if (op === OP_GELU_ERF) { accumulate(of, n.a, lazy(valueAt(g, n.a)).geluErfGrad(d)); }
+    else if (op === OP_ABS) {
+        const x = lazy(valueAt(g, n.a));
+        accumulate(of, n.a, d.mul(x.greater(zero).sub(zero.greater(x))));
+    }
+    else if (op === OP_MATMUL) {
+        const x2 = n.operands[0]; const y2 = n.operands[1];
+        const d2 = operandOf(n.compute, d, y2);
+        if (wa) { accumulate(of, n.a, reshaped(TensorCore.lazyMatmulIn(d2, false, y2, true, inType(n.compute)), xs)); }
+        if (wb) { accumulate(of, n.b, TensorCore.lazyMatmulIn(rows2(x2), true, d2, false, inType(n.compute))); }
+    } else if (op === OP_TRANSPOSE) { accumulate(of, n.a, lazy(d.eval().transpose())); }
+    else if (op === OP_RESHAPE) { accumulate(of, n.a, reshaped(d, xs)); }
+    // The one-element gradient is filled in where x is, not broadcast where it is (the host for a seed).
+    else if (op === OP_SUM) { accumulate(of, n.a, d.expand(xs)); }
+    else if (op === OP_MEAN) {
+        accumulate(
+            of, n.a, d.mul(lazy(TensorCore.scalar(1 / f64(Math.maxI64(TensorCore.elements(xs), 1))))).expand(xs)
+        );
+    }
+    else if (op === OP_SUM_TO) { accumulate(of, n.a, d.expand(xs)); }
+    else if (op === OP_MAX_TO) {
+        const x = valueAt(g, n.a); const out = valueAt(g, i);
+        const m = ties(x, out); accumulate(of, n.a, lazy(d.eval().div(m.sumTo(out.shape)).expand(xs)).mul(lazy(m)));
+    }
+    else { assert(false); }
+}
+
+// ---- Forward mode ------------------------------------------------------------
+/** The derivative of `output` along `directions` given for `inputs` (each the
+ * input's shape; other inputs held fixed): one forward walk of the tape (a
+ * Jacobian-vector product). Every built-in operation; not custom ones. */
+export function Graph.tangent(self: mut Graph, inputs: Vec<Var>, directions: Vec<Tensor>, output: Var): Tensor throws string {
+    if (inputs.length !== directions.length || output.id < 0 || output.id >= self.nodes.length) { throw "invalid JVP inputs or output"; }
+    // The rules read values: every one is computed first.
+    for (const i of range(0, self.nodes.length)) { valueAt(self, i); }
+    let dot: Vec<Option<Tensor>> = [];
+    for (const n of self.nodes) { dot.push(undefined); }
+    for (const j of range(0, inputs.length)) {
+        const id = inputs[j].id;
+        if (id < 0 || id >= self.nodes.length || !self.nodes[id].value.shape.sameItems(directions[j].shape)) { throw "JVP direction shape differs from its input"; }
+        dot[id] = directions[j];
+    }
+    for (const i of range(0, output.id + 1)) {
+        const n = self.nodes[i];
+        if (n.op === OP_INPUT || n.op === OP_CONSTANT) { continue; }
+        if (n.op === OP_CUSTOM) {
+            const custom = self.customs[n.custom]; let ds: Vec<Tensor> = []; let active = false;
+            for (const id of custom.inputs) {
+                const direction = dot[id]; if (direction !== undefined) { active = true; }
+                ds.push(orZero(direction, self.nodes[id].value.shape, self.nodes[id].value));
+            }
+            if (!active) { continue; }
+            const rule = custom.forward;
+            if (rule === undefined) { throw "this custom operation has no JVP rule"; }
+            const value = rule(ds);
+            if (!value.shape.sameItems(n.value.shape)) { throw "custom JVP returned the wrong shape"; }
+            dot[i] = value; continue;
+        }
+        const da = tangentOf(dot, n.a);
+        let db: Option<Tensor> = undefined;
+        if (n.b >= 0) { db = tangentOf(dot, n.b); }
+        if (isNone(da) && isNone(db)) { continue; }
+        dot[i] = forward(self, n, da, db);
+    }
+    const t = dot[output.id];
+    if (t !== undefined) { return t; } else { const v0 = self.nodes[output.id].value; return v0.filled(v0.shape, 0); }
+}
+function tangentOf(dot: Vec<Option<Tensor>>, id: i64): Option<Tensor> {
+    if (id < 0) { return undefined; }
+    return dot[id];
+}
+function isNone(t: Option<Tensor>): bool { return t === undefined; }
+/** T, or zeros of SHAPE when there is none. */
+function orZero(t: Option<Tensor>, shape: Vec<i64>, like: Tensor): Tensor { return t ?? like.filled(shape, 0); }
+/** T stretched to SHAPE by broadcasting. */
+function spread(t: Tensor, shape: Vec<i64>): Tensor {
+    if (t.shape.sameItems(shape)) { return t; }
+    return t.expand(shape);
+}
+function forward(g: Graph, n: Node, oa: Option<Tensor>, ob: Option<Tensor>): Tensor {
+    const op = n.op;
+    const out = n.value;
+    const x = g.nodes[n.a].value;
+    const da = orZero(oa, x.shape, x);
+    if (
+        op === OP_ADD
+            || op === OP_SUB
+            || op === OP_MUL
+            || op === OP_DIV
+            || op === OP_MAX
+            || op === OP_MIN
+            || op === OP_MATMUL
+    ) {
+        const y = g.nodes[n.b].value;
+        const db = orZero(ob, y.shape, y);
+        if (op === OP_ADD) { return spread(da.add(db), out.shape); }
+        if (op === OP_SUB) { return spread(da.sub(db), out.shape); }
+        if (op === OP_MUL) { return spread(lazy(da).mul(lazy(y)).add(lazy(x).mul(lazy(db))).eval(), out.shape); }
+        if (op === OP_DIV) { return spread(lazy(da).sub(lazy(out).mul(lazy(db))).div(lazy(y)).eval(), out.shape); }
+        if (op === OP_MATMUL) {
+            return product(n.compute, da, false, y, false, false).add(product(n.compute, x, false, db, false, false));
+        }
+        let toY = above(y, x);
+        if (op === OP_MIN) { toY = above(x, y); }
+        return spread(lazy(da).add(lazy(db).sub(lazy(da)).mul(lazy(toY))).eval(), out.shape);
+    }
+    if (op === OP_NEG) { return da.neg(); }
+    if (op === OP_EXP) { return da.mul(out); }
+    if (op === OP_LOG) { return da.div(x); }
+    if (op === OP_TANH) { return lazy(da).sub(lazy(da).mul(lazy(out).square())).eval(); }
+    if (op === OP_SIGMOID) { return lazy(da).mul(lazy(out)).sub(lazy(da).mul(lazy(out).square())).eval(); }
+    if (op === OP_RELU) { return da.mul(above(x, TensorCore.scalar(0))); }
+    if (op === OP_SQUARE) { return lazy(da).mul(lazy(x)).mul(lazy(TensorCore.scalar(2))).eval(); }
+    if (op === OP_SQRT) { return lazy(da).div(lazy(out)).mul(lazy(TensorCore.scalar(0.5))).eval(); }
+    if (op === OP_GELU) { return lazy(x).geluGrad(lazy(da)).eval(); }
+    if (op === OP_GELU_ERF) { return lazy(x).geluErfGrad(lazy(da)).eval(); }
+    if (op === OP_ABS) {
+        return lazy(da).mul(
+            lazy(x).greater(lazy(TensorCore.scalar(0))).sub(lazy(TensorCore.scalar(0)).greater(lazy(x)))
+        ).eval();
+    }
+    if (op === OP_TRANSPOSE) { return da.transpose(); }
+    if (op === OP_RESHAPE) { return da.reshape(out.shape); }
+    if (op === OP_SUM) { return da.total({ kind: "strict" }); }
+    if (op === OP_MEAN) { return da.average({ kind: "strict" }); }
+    if (op === OP_SUM_TO) { return da.sumTo(out.shape); }
+    if (op === OP_MAX_TO) {
+        const m = ties(x, out);
+        return lazy(da).mul(lazy(m)).eval().sumTo(out.shape).div(m.sumTo(out.shape));
+    }
+    assert(false);
+}

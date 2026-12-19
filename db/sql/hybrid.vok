@@ -1,0 +1,164 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Hybrid search as one query: `WHERE filter AND (match(body, q) OR near(embedding <=> v)) ORDER BY rrf() DESC
+// LIMIT n` ranks the rows of the full-text index and the rows nearest to v, each under the filter, and fuses the two
+// ranks by reciprocal rank fusion (db/rank.vok rrf). The query becomes the plan of the two top-k searches and their
+// FULL JOIN on the table's key, so each side keeps its index (bm25, then the vector index under the filter).
+import {quoteIdentifier} from "vok/text";
+import {Value} from "@vok/model/value";
+import {Expr, Select, From, Item, exprOf, lit} from "@vok/model/sql/ast";
+import {parse, conjuncts} from "@vok/model/sql/parse";
+import {nameOf} from "./bind.vok";
+import {asInt} from "@vok/model/sql/types/types";
+
+/** The fusion of the two ranks: rrf's k and the weight of each side (SET search.rrf_k, search.text_weight,
+ * search.vector_weight; pgml.tune_search finds them from judgments). */
+export type Fusion = { k: f64; text: f64; vector: f64; };
+/** How many rows each side ranks at least before the fusion. */
+const DEPTH: i64 = 50;
+const SLOT = "_hybrid_slot";
+const TABLE = "_hybrid_table";
+
+function call(e: Expr, name: string): bool { return e.op === "call" && e.name === name; }
+function isMatch(e: Expr): bool { return !e.negated && (e.op === "match" || call(e, "match")); }
+/** The conjunct `match(...) OR near(...)` of a WHERE, or -1. */
+function hybridAt(parts: Vec<Expr>): i64 {
+    for (const i of range(0, parts.length)) {
+        const p = parts[i];
+        if (p.op !== "or" || p.args.length !== 2) { continue; }
+        if ((isMatch(p.args[0]) && call(p.args[1], "near")) || (isMatch(p.args[1]) && call(p.args[0], "near"))) {
+            return i;
+        }
+    }
+    return -1;
+}
+/** The table that a hybrid search reads, when `q` is one. */
+export function hybridTable(q: Select): Option<From> {
+    if (q.where.length !== 1 || q.from.length !== 1 || q.from[0].kind !== "table") { return undefined; }
+    let parts: Vec<Expr> = []; conjuncts(q.where[0], parts);
+    if (hybridAt(parts) < 0) { return undefined; }
+    return q.from[0];
+}
+
+function slot(name: string): string { return `${quoteIdentifier(SLOT)}.${quoteIdentifier(name)}`; }
+function number(x: f64): string { return `${x}`; }
+function column(name: string): Expr { let e = exprOf("column", []); e.name = name; return e; }
+function fill(e: Expr, slots: Map<string, Expr>): Expr {
+    if (e.op === "column" && e.table === SLOT) {
+        const x = slots.get(e.name);
+        if (x !== undefined) { return x; }
+    }
+    let out = e; out.args = [];
+    for (const a of e.args) { out.args.push(fill(a, slots)); }
+    return out;
+}
+function fillFrom(f: From, slots: Map<string, Expr>, table: From): From {
+    if (f.kind === "table" && f.name === TABLE) { return table; }
+    let out = f; out.query = []; out.left = []; out.right = []; out.on = [];
+    for (const s of f.query) { out.query.push(fillSelect(s, slots, table)); }
+    for (const x of f.left) { out.left.push(fillFrom(x, slots, table)); }
+    for (const x of f.right) { out.right.push(fillFrom(x, slots, table)); }
+    for (const x of f.on) { out.on.push(fill(x, slots)); }
+    return out;
+}
+function fillSelect(s: Select, slots: Map<string, Expr>, table: From): Select {
+    let out = s; out.items = []; out.where = []; out.orderBy = []; out.limit = []; out.offset = []; out.from = [];
+    for (const it of s.items) {
+        out.items.push({ expr: fill(it.expr, slots), alias: it.alias, text: it.text, quoted: false });
+    }
+    for (const x of s.where) { out.where.push(fill(x, slots)); }
+    for (const o of s.orderBy) { out.orderBy.push({ expr: fill(o.expr, slots), desc: o.desc, nulls: o.nulls }); }
+    for (const x of s.limit) { out.limit.push(fill(x, slots)); }
+    for (const x of s.offset) { out.offset.push(fill(x, slots)); }
+    for (const f of s.from) { out.from.push(fillFrom(f, slots, table)); }
+    return out;
+}
+
+/** The plan of hybrid search `q` over a table with key columns `keys` and visible columns `columns`, fused by `f`. */
+export function hybrid(q: Select, keys: Vec<string>, columns: Vec<string>, f: Fusion): Select throws string {
+    if (
+        q.groupBy.length > 0
+            || q.having.length > 0
+            || q.distinct
+            || q.distinctOn.length > 0
+            || q.setOp !== ""
+            || q.windows.length > 0
+    ) {
+        throw "a hybrid search (match OR near) is a plain SELECT";
+    }
+    if (
+        q.orderBy.length !== 1
+            || !call(q.orderBy[0].expr, "rrf")
+            || q.orderBy[0].expr.args.length !== 0
+            || !q.orderBy[0].desc
+    ) {
+        throw "a hybrid search (match OR near) is ORDER BY rrf() DESC";
+    }
+    if (q.limit.length !== 1) { throw "a hybrid search (match OR near) needs a LIMIT"; }
+    let parts: Vec<Expr> = []; conjuncts(q.where[0], parts);
+    const at = hybridAt(parts);
+    let found = parts[at].args[0]; let near = parts[at].args[1];
+    if (!isMatch(found)) { found = parts[at].args[1]; near = parts[at].args[0]; }
+    if (near.args.length !== 1) { throw "near takes one distance: near(embedding <=> $1)"; }
+    let rest = lit({ kind: "boolean", v: true });
+    for (const i of range(0, parts.length)) {
+        if (i !== at) { if (rest.op === "lit") { rest = parts[i]; } else { rest = exprOf("and", [rest, parts[i]]); } }
+    }
+    // The select list: each item is computed on both sides and taken from the side that has the row; rrf() is the fused score.
+    let items: Vec<Item> = [];
+    for (const it of q.items) {
+        if (it.expr.op === "star") {
+            for (const c of columns) { items.push({ expr: column(c), alias: c, text: "", quoted: false }); }
+            continue;
+        }
+        items.push({ expr: it.expr, alias: nameOf(it), text: it.text, quoted: false });
+    }
+    let slots = new Map<string, Expr>();
+    slots.set("rest", rest);
+    slots.set("match", found);
+    slots.set("distance", near.args[0]);
+    slots.set("limit", q.limit[0]);
+    let offset = lit({ kind: "int", v: 0 }); if (q.offset.length > 0) { offset = q.offset[0]; }
+    slots.set("offset", offset);
+    // Each side ranks at least DEPTH rows and at least the rows the LIMIT and OFFSET reach.
+    let depth = `greatest(${DEPTH}, ${slot("limit")} + ${slot("offset")})`;
+    if (
+        q.limit[0].op === "lit" && q.limit[0].value.kind === "int" && offset.op === "lit" && offset.value.kind === "int"
+    ) {
+        let n = asInt(q.limit[0].value) + asInt(offset.value); if (n < DEPTH) { n = DEPTH; } depth = `${n}`;
+    }
+    let picked = ""; let on = ""; let tie = "";
+    for (const i of range(0, keys.length)) {
+        picked += `${quoteIdentifier(keys[i])} AS ${quoteIdentifier(`_hybrid_k${i}`)}, `;
+        if (i > 0) { on += " AND "; tie += ", "; }
+        on += `t.${quoteIdentifier(`_hybrid_k${i}`)} = v.${quoteIdentifier(`_hybrid_k${i}`)}`;
+        tie += `coalesce(t.${quoteIdentifier(`_hybrid_k${i}`)}, v.${quoteIdentifier(`_hybrid_k${i}`)})`;
+    }
+    const fused = `rrf(t.${quoteIdentifier("_hybrid_r")}, v.${quoteIdentifier("_hybrid_r")}, ${number(f.k)}, ${number(f.text)}, ${number(f.vector)})`;
+    let out = "";
+    for (const i of range(0, items.length)) {
+        if (out !== "") { out += ", "; }
+        const e = items[i].expr;
+        if (call(e, "rrf") && e.args.length === 0) {
+            out += `${fused} AS ${quoteIdentifier(items[i].alias)}`;
+            continue;
+        }
+        slots.set(`i${i}`, e);
+        picked += `${slot(`i${i}`)} AS ${quoteIdentifier(`_hybrid_i${i}`)}, `;
+        out += `coalesce(t.${quoteIdentifier(`_hybrid_i${i}`)}, v.${quoteIdentifier(`_hybrid_i${i}`)}) AS ${quoteIdentifier(items[i].alias)}`;
+    }
+    const table = quoteIdentifier(TABLE);
+    const s = quoteIdentifier("_hybrid_s");
+    const r = quoteIdentifier("_hybrid_r");
+    const text = `SELECT *, row_number() OVER (ORDER BY ${s} DESC) AS ${r} FROM (SELECT ${picked}score() AS ${s} FROM ${table}`
+        +" WHERE " + slot("rest") + " AND " + slot("match") + " ORDER BY score() DESC LIMIT " + depth + ") a";
+    const vector = `SELECT *, row_number() OVER (ORDER BY ${s}) AS ${r} FROM (SELECT ${picked}${slot("distance")} AS ${s} FROM ${table}`
+        +" WHERE " + slot("rest") + " ORDER BY " + slot("distance") + " LIMIT " + depth + ") a";
+    const sql = `SELECT ${out} FROM (${text}) t FULL JOIN (${vector}) v ON ${on}`
+        +" ORDER BY " + fused + " DESC, " + tie + " LIMIT " + slot("limit") + " OFFSET " + slot("offset");
+    let plan: Select;
+    try { plan = fillSelect(parse(sql)[0].query[0], slots, q.from[0]); } catch (m) { throw `hybrid search: ${m}`; }
+    plan.with = q.with;
+    return plan;
+}

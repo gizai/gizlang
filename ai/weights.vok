@@ -1,0 +1,258 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/weights: the one reader of a model's stored weights. A checkpoint is safetensors (@vok/ai/netops/safetensors gives
+// each tensor's place in its file); this module puts a stored tensor where it runs: on the host as f32, on a GPU from
+// the file straight to the device, a linear as BF16, ComfyUI's scaled FP8, raw codes, and ConvRot's INT8 and INT4 rows in
+// the order the products read them. A model's loader names its tensors and calls these; it holds no reading of its own.
+// A group of tensors a model made once of its source weights is kept and read here too (keepGroup, groupAt).
+// A LoRA is @vok/ai/lora's. The formats are @vok/ai/quant's; an LLM's conversion is @vok/ai/llm/convert.
+import {indices} from "vok/collections";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "./tensor/core.vok";
+import * as TensorLazy from "./tensor/lazy.vok";
+import {Tensor, placedOn, onDevice, fromData, BF16, F16, F32, FP8} from "./tensor/core.vok";
+import * as Linears from "./netops/linear.vok";
+import {Linear} from "./netops/linear.vok";
+import * as Q from "./quant.vok";
+import {Gpu, Buffer, FileRead} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "./tensor/kops.vok";
+import * as Cache from "./parts/cache.vok";
+
+/** A stored tensor where it runs: a linear as BF16 on a GPU, anything else as f32 (BF16, F16, F32 and E4M3 bytes go
+ * to the GPU as they are stored and are cast there). */
+export function storedOn(s: Stored, gpu: Option<Gpu>, linear: bool): Tensor throws string {
+    const g = gpu;
+    if (g !== undefined) {
+        const stored = s.dtype === "BF16" ? BF16 : s.dtype === "F16" ? F16 : s.dtype === "F32" ? F32 : s.dtype === "F8_E4M3" ? FP8 : -1;
+        const want = linear ? BF16 : F32;
+        if (stored >= 0) {
+            const t = onDevice(s.shape, g, s.upload(g), stored);
+            return stored === want ? t : t.cast(want);
+        }
+        const t = fromData(s.shape, s.read(0, s.count())).on(g);
+        return linear ? t.cast(BF16) : t;
+    } else { return storedHost(s); }
+}
+/** A stored tensor on the host, as f32 values. */
+export function storedHost(s: Stored): Tensor throws string {
+    return fromData(s.shape, s.read(0, s.count()));
+}
+/** The tensors of the file at `path` as f32 on `gpu` (storedOn: from the file straight to the device, with no copy
+ * of the values on the host), by the name `kept` gives each stored name (its name by default; "" leaves the tensor
+ * out), each as `made` makes it from the f32 one (a cast to the type its products read), one at a time: the one
+ * loader of a network whose weights are read whole. */
+export function load(
+    path: string, gpu: Gpu, kept: (name: string) => string = (name: string): string => name,
+    made: (name: string, t: Tensor) => Tensor = (name: string, t: Tensor): Tensor => t
+): Map<string, Tensor> throws string {
+    let named = new Map<string, Tensor>();
+    for (const s of Safetensors.storedIn(path)) {
+        const name = kept(s.name);
+        if (name !== "") { named.set(name, made(name, storedOn(s, gpu, false))); }
+    }
+    return named;
+}
+/** Tensor `name` of a file's tensors by name, on the host (storedHost). */
+export function hostAt(named: Map<string, Stored>, name: string): Tensor throws string {
+    return storedHost(Safetensors.found(named, name));
+}
+/** The values of tensor `name` of a file's tensors by name. */
+export function valuesAt(named: Map<string, Stored>, name: string): Vec<f32> throws string {
+    const s = Safetensors.found(named, name);
+    return s.read(0, s.count());
+}
+/** The stored tensor's raw bytes in a new buffer on `gpu`, read from its file straight to the device (Gpu.uploadFile). */
+export function Stored.upload(self: Stored, gpu: Gpu): Buffer throws string {
+    if (self.data !== undefined) { return gpu.uploadBytes(self.data!); }
+    const b = gpu.bytes(self.size)!;
+    self.writeTo(gpu, b);
+    return b;
+}
+/** Append a logical tensor slice to one file batch, including strided record fields. */
+export function Stored.queue(self: Stored, reads: mut Vec<FileRead>, fd: i64, b: Buffer, at: i64, first: i64, size: i64): void {
+    let into = at;
+    for (const span of self.ranges(first, size)) {
+        reads.push({fd, buffer: b, at: into, offset: span.offset, size: span.size});
+        into += span.size;
+    }
+}
+/** The stored tensor's raw bytes into the buffer `b` of `gpu`, from its file straight to the device (Gpu.readFiles). */
+export function Stored.writeTo(self: Stored, gpu: Gpu, b: Buffer): void throws string {
+    if (self.data !== undefined) { gpu.writeBytes(b, self.data!); return; }
+    using file = sys.openOwned(self.path, 0, 0);
+    let reads: Vec<FileRead> = [];
+    self.queue(reads, file.fd, b, 0, 0, self.size);
+    gpu.readFiles(reads);
+    gpu.awaitCopies();
+}
+/** Weight `name` where it runs (as storedOn). With `head` > 0 the weight is a fused QKV projection stored as H3's
+ * checkpoints hold it, a head's query, key and value rows together (heads, 3, head); its rows are reordered to all
+ * queries, all keys, all values first, the order of a LoRA's rows (@vok/ai/lora) and of this module's attention. */
+export function weightAt(
+    named: Map<string, Stored>,
+    name: string,
+    gpu: Option<Gpu>,
+    linear: bool,
+    head: i64 = 0
+): Tensor throws string {
+    const stored = Safetensors.found(named, name);
+    let w = storedOn(stored, gpu, linear);
+    // ComfyUI's scaled FP8 (float8_e4m3fn): E4M3 values times one F32 scale a tensor. Without a scale (H3's fp8mix
+    // video VAE) the values are the weights.
+    if (stored.dtype === "F8_E4M3" && name.byteLength >= 7 && name.endsWith(".weight")) {
+        const base = name.byteSlice(0, name.byteLength - 7);
+        if (named.has(`${base}.weight_scale`)) {
+            const scale = ((Safetensors.found(named, `${base}.weight_scale`)).read(0, 1))[0];
+            const by = TensorLazy.lazy(w).mul(TensorLazy.lazy(placedOn(TensorCore.full([1, 1], f64(scale)), gpu)));
+            w = by.evalIn(w.dtype());
+        }
+    }
+    if (head > 0) {
+        const rows = w.shape[0]; const inputs = w.shape[1];
+        w = w.reshape([rows / (3 * head), 3, head * inputs]).permute([1, 0, 2]).reshape([rows, inputs]);
+    }
+    return w;
+}
+/** The ConvRot linear `base` of a file (`base`.weight: I8 rows rotated by the regular Hadamard of 256, or 4-bit pairs a
+ * byte with 4 `bits`; `base`.weight_scale: a scale a row) as a Linear on `gpu`: its row r is the file's row from[r],
+ * its inputs in Linears.int8Rows' order (canonicalInto). Every ConvRot checkpoint's linear loads here. */
+export function convRotLinear(
+    named: Map<string, Stored>, base: string, from: Vec<i64>, gpu: Gpu, bits: i64 = 8
+): Linear throws string {
+    const stored = Safetensors.found(named, `${base}.weight`); const n = stored.shape[0];
+    const some: Option<Gpu> = gpu; const cols = stored.shape[1];
+    const out = bits === 4 ? TensorCore.onDevice([n, 2 * cols], gpu, gpu.bytes(n * cols)!, TensorCore.I4)
+        : TensorCore.onDevice([n, cols], gpu, gpu.bytes(n * cols)!, TensorCore.I8);
+    canonicalInto(rawAt(stored, some, TensorCore.I8), from, out, bits);
+    const scales = (Safetensors.found(named, `${base}.weight_scale`)).read(0, n);
+    let s: Vec<f32> = []; for (const f of from) { s.push(scales[f]); }
+    return Linears.int8Of(out, TensorCore.fromData([1, n], s).on(gpu));
+}
+/** A stored tensor of bytes (U8 or I8 codes, or E4M3 scales) where it runs: its bytes as `dtype` on a GPU, their
+ * values on the host (codes as unsigned bytes). */
+export function rawAt(s: Stored, gpu: Option<Gpu>, dtype: i64): Tensor throws string {
+    const g = gpu;
+    if (g !== undefined) { return TensorCore.onDevice(s.shape, g, s.upload(g), dtype); } else {
+        let v = s.read(0, s.count());
+        if (s.dtype === "I8") {
+            for (const i of range(0, v.length)) { if (v[i] < 0) { v[i] = f64(v[i]) + 256; } }
+        }
+        return TensorCore.fromData(s.shape, v);
+    }
+}
+/** Linears `names` of a ComfyUI INT8 ConvRot file (each name's .weight and .weight_scale: INT8 rows rotated by the
+ * regular Hadamard of 256, a scale a row) stacked by rows on `gpu`, as Linears.int8Rows' products read them (canonicalInto):
+ * [the INT8 weights [rows, in], their scales [1, rows] F32]. */
+export function comfyInt8Rows(
+    named: Map<string, Stored>, names: Vec<string>, gpu: Gpu
+): Vec<Tensor> throws string {
+    const some: Option<Gpu> = gpu; let rows: i64 = 0; let inputs: i64 = 0;
+    for (const name of names) {
+        const s = Safetensors.found(named, `${name}.weight`);
+        rows += s.shape[0];
+        inputs = s.shape[1];
+    }
+    const out = TensorCore.onDevice([rows, inputs], gpu, gpu.bytes(rows * inputs)!, TensorCore.I8);
+    let scales: Vec<f32> = []; let at: i64 = 0;
+    for (const name of names) {
+        const stored = Safetensors.found(named, `${name}.weight`); const n = stored.shape[0];
+        if (stored.shape[1] !== inputs) { throw `${name}: stacked linears take one width of inputs`; }
+        for (const v of (Safetensors.found(named, `${name}.weight_scale`)).read(0, n)) { scales.push(v); }
+        canonicalInto(rawAt(stored, some, TensorCore.I8), indices(n), out.rows(at, at + n));
+        at += n;
+    }
+    return [out, TensorCore.fromData([1, rows], scales).on(gpu)];
+}
+/** INT8 rows w ([out, in]) rotated in the regular Hadamard's own order, as ConvRot files store them, into `out`: its row
+ * r is w's row from[r], its inputs in the order Linears.int8Rows rotates inputs to (as W4.decodeInto's codes). With 4 `bits`
+ * w holds INT4 pairs ([out, in / 2] bytes, the even input in the low nibble: convrot_w4a4) and out is I4 [out, in]. */
+export function canonicalInto(w: Tensor, from: Vec<i64>, out: Tensor, bits: i64 = 8): void {
+    const gpu = w.gpu()!; const rows = out.shape[0]; const inputs = out.shape[1];
+    let table: bytes = b"";
+    for (const f of from) { for (const b of range(0, 4)) { table.push(u64((f >> (8 * b)) & 255)); } }
+    const kernel = bits === 4 ? gpu.compile(`diffusion int4 canonical ${inputs}`, (): Kernel => nibbleKernel(inputs))
+    : gpu.compile(`diffusion int8 canonical ${inputs}`, (): Kernel => canonicalKernel(inputs));
+    const rowsAt = gpu.uploadBytes(table);
+    gpu.launch(kernel, rows, 256, [out.address(), w.address(), rowsAt.address()]);
+    gpu.sync();
+}
+/** Workgroup r: row r, an output a thread a turn: output o takes stored input regularSource(o) of row from[r], signed. */
+function canonicalKernel(inputs: i64): Kernel {
+    let k = K.kernel("int8canonical", 256);
+    const out = k.buffer("out", K.E_I8); const w = k.buffer("w", K.E_I8); const from = k.buffer("from", K.E_I32);
+    const r = k.gid(); const t = k.tid();
+    const o = k.repeat(t, k.long(inputs), k.long(256));
+    const at = k.regularIndex(o, Q.ROTATED);
+    const row = k.to(K.I64, k.load(from, r));
+    const v = k.to(K.I32, k.load(w, k.add(k.mul(row, k.long(inputs)), at[0])));
+    k.store(out, k.add(k.mul(r, k.long(inputs)), o), k.select(at[1], k.neg(v), v));
+    k.next();
+    return k;
+}
+/** canonicalKernel for INT4 pairs: a thread makes an output byte, its two outputs' nibbles each taken from their stored
+ * input (regularSource), sign-extended and signed. */
+function nibbleKernel(inputs: i64): Kernel {
+    let k = K.kernel("int4canonical", 256);
+    const out = k.buffer("out", K.E_U8); const w = k.buffer("w", K.E_U8); const from = k.buffer("from", K.E_I32);
+    const r = k.gid(); const t = k.tid();
+    const j = k.repeat(t, k.long(inputs / 2), k.long(256));
+    const base = k.mul(k.to(K.I64, k.load(from, r)), k.long(inputs / 2));
+    let pair = k.int(0);
+    for (const half of range(0, 2)) {
+        const at = k.regularIndex(k.add(k.mul(j, k.long(2)), k.long(half)), Q.ROTATED);
+        const byte = k.load(w, k.add(base, k.ushr(at[0], k.long(1))));
+        const nibble = k.and(k.ushr(byte, k.to(K.I32, k.mul(k.and(at[0], k.long(1)), k.long(4)))), k.int(15));
+        const v = k.select(k.ge(nibble, k.int(8)), k.sub(nibble, k.int(16)), nibble);
+        pair = k.or(pair, k.shl(k.and(k.select(at[1], k.neg(v), v), k.int(15)), k.int(4 * half)));
+    }
+    k.store(out, k.add(k.mul(r, k.long(inputs / 2)), j), pair);
+    k.next();
+    return k;
+}
+/** Writes tensors `ts` to the safetensors file at `path`, each named by its place ("0", "1", ...): a GPU tensor as its
+ * bytes in its type (I8, BF16 or F32), a host one as F32. What a model makes once of its source weights (INT8
+ * linears) and reads back with groupAt. Throws where the file is not written. */
+export function keepGroup(path: string, ts: Vec<Tensor>): void throws string {
+    let entries: Vec<Safetensors.Entry> = []; let data: Vec<bytes> = []; let offset: i64 = 0;
+    for (const i of range(0, ts.length)) {
+        const t = ts[i]; const kind = t.isHost() ? F32 : t.dtype();
+        if (kind !== F32 && kind !== BF16 && kind !== TensorCore.I8 && kind !== TensorCore.I4) {
+            throw `${path}: tensor ${i} is not I4, I8, BF16 or F32`;
+        }
+        if (kind === TensorCore.I4 && (t.shape.length !== 2 || t.shape[1] % 2 !== 0)) {
+            throw `${path}: packed I4 tensor ${i} must be 2D with an even width`;
+        }
+        const stored = t.stored();
+        const shape = kind === TensorCore.I4 ? [t.shape[0], t.shape[1] / 2] : t.shape;
+        const dtype = kind === F32 ? "F32" : kind === BF16 ? "BF16" : kind === TensorCore.I8 ? "I8" : "U8";
+        entries.push({ name: `${i}`, dtype: dtype, shape: shape, offset: offset, size: stored.length });
+        data.push(stored); offset += stored.length;
+    }
+    const head = Safetensors.header(entries, "");
+    const written = Cache.publish(path, (fd): void throws string => {
+        Safetensors.writeAt(fd, path, head, 0);
+        let at = head.length;
+        for (const d of data) { Safetensors.writeAt(fd, path, d, at); at += d.length; }
+    });
+    if (!written) { throw `${path}: not written`; }
+}
+/** The tensors of a keepGroup file on `gpu`, in their order and types (one of no elements on the host). */
+export function groupAt(path: string, gpu: Gpu): Vec<Tensor> throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path)); const some: Option<Gpu> = gpu;
+    let out: Vec<Tensor> = [];
+    for (const i of range(0, named.size)) {
+        const s = Safetensors.found(named, `${i}`);
+        if (s.count() === 0) { out.push(TensorCore.zeros(s.shape)); }
+        else if (s.dtype === "I8") { out.push(rawAt(s, some, TensorCore.I8)); }
+        else if (s.dtype === "U8") {
+            // keepGroup writes U8 only for packed I4: no other type of a group is stored so.
+            if (s.shape.length !== 2) { throw `${path}: packed I4 tensor ${i} must be 2D`; }
+            out.push(onDevice([s.shape[0], s.shape[1] * 2], gpu, s.upload(gpu), TensorCore.I4));
+        } else { out.push(storedOn(s, some, s.dtype === "BF16")); }
+    }
+    return out;
+}

@@ -1,0 +1,296 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Tables: the join of key runs, one piece of its output at a time.
+import {Value, Schema, IndexDef, compareValues, orderValues} from "@vok/model/value";
+import {Column, sortedConcat, orderParallel} from "@vok/model/core/column";
+import {ColumnFile, columnFile, storedSegment, roomFor} from "./segment.vok";
+import {Disk} from "@vok/storage/disk";
+import * as Task from "vok/task";
+import {
+    INF, PAGE, Part, Piece, Merged, gaveUp, endedPast, keyOrderOf, keyOfColumns, tupleBytes, tupleOrder, indexValues
+} from "./table.vok";
+import {} from "./tableparts.vok";
+
+/** The parts a join sorts a piece's keys in, each on a core: the checkpoint's thread may not ask for the cores. */
+const JOIN_SORT_PARTS: i64 = 8;
+/** The columns of a piece a join holds decoded at once. */
+const JOIN_COLUMNS: i64 = 4;
+/** The keys a join samples of its runs for each piece and run: a piece's rows are within an eighth of its share. */
+const JOIN_SAMPLES: i64 = 8;
+/** The bytes a join holds for a row of a piece, beside the row's stored bytes (joinBytes): its key as a value, its place
+ * in key order, its begin, its end and where it came from. */
+export const JOIN_ROW_BYTES: i64 = 128;
+/** The same for a row of runs with keys apart, joined in the runs' key order: no key and no place. */
+const JOIN_APART_BYTES: i64 = 48;
+/** The bytes a join of PARTS holds for a piece of ROWS rows: the key columns, JOIN_COLUMNS columns decoded and gathered
+ * (a text column decodes to some times its stored bytes) and the piece's file. The join reads its runs a piece at a
+ * time, so this, not the size of its runs, is what the room bounds. MEETING: the runs' keys meet, so the piece is sorted. */
+export function joinBytes(parts: Vec<Part>, width: i64, rows: i64, meeting: bool): i64 {
+    let stored: i64 = 0; let all: i64 = 0;
+    for (const p of parts) {
+        all += p.rows; const s = p.segment; if (s !== undefined) { stored += s.storedBytes(width); }
+    }
+    if (all === 0) { return 0; }
+    // In key order nothing is gathered: a column is held as read, joined, encoded and in the file.
+    return rows * (meeting ? JOIN_ROW_BYTES : JOIN_APART_BYTES) + rows * (meeting ? 6 : 4) * stored / all;
+}
+/** The rows FROM to TO of part P that a join keeps: those not ended at or before OLDEST. */
+function keptRows(p: Part, from: i64, to: i64, oldest: i64): Vec<u32> {
+    let out: Vec<u32> = [];
+    for (const r of range(from, to)) {
+        if (p.end.length > 0) { if (p.end[r / PAGE][r % PAGE] <= oldest) { continue; } }
+        out.push(u64(r));
+    }
+    return out;
+}
+/** The keys of rows ROWS of part P. */
+function keysOf(p: Part, schema: Schema, rows: Vec<u32>): Vec<Value> {
+    let columns: Vec<Column> = []; for (const k of schema.keys) { columns.push(p.rowsOf(k, rows)); }
+    let out: Vec<Value> = []; for (const r of range(0, rows.length)) { out.push(keyOfColumns(schema, columns, r)); }
+    return out;
+}
+/** Rows PICKS[i] of column C of each of PARTS. */
+function slices(parts: Vec<Part>, picks: Vec<Vec<u32>>, c: i64): Vec<Column> {
+    let out: Vec<Column> = [];
+    for (const i of range(0, parts.length)) { out.push(parts[i].rowsOf(c, picks[i])); }
+    return out;
+}
+/** How many of KEYS, which ascend, are at most KEY. */
+function atMost(schema: Schema, keys: Vec<Value>, key: Value): i64 {
+    let lo: i64 = 0; let hi = keys.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (keyOrderOf(schema, keys[mid], key) <= 0) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+/** Where a join cuts its runs: `at[p][j]` is the rows of part p whose keys are at most the j-th cut key, so piece j
+ * takes rows at[p][j - 1] to at[p][j] of each part and the pieces' keys are apart. */
+type Cuts = { at: Vec<Vec<i64>>; };
+/** The cuts of PARTS into PIECES pieces of about as many rows each. Each run gives a key every STEP rows; the samples
+ * of all runs in key order, each standing for STEP rows, give the cut keys, and a run's rows up to a cut key are found
+ * between two of its samples, read alone. No run's key column is read whole. */
+function cutsOf(parts: Vec<Part>, schema: Schema, pieces: i64): Cuts {
+    let total: i64 = 0; for (const p of parts) { total += p.rows; }
+    let at: Vec<Vec<i64>> = [];
+    if (pieces <= 1) { for (const p of parts) { at.push([p.rows]); } return { at: at }; }
+    let step = total / (pieces * parts.length * JOIN_SAMPLES); if (step < 1) { step = 1; }
+    let samples: Vec<Vec<Value>> = []; let keys: Vec<Value> = [];
+    for (const p of parts) {
+        let rows: Vec<u32> = []; let r = step - 1;
+        while (r < p.rows) { rows.push(u64(r)); r += step; }
+        const own = keysOf(p, schema, rows); samples.push(own);
+        for (const k of own) { keys.push(k); }
+    }
+    const held = keys; let order: Vec<i64> = []; for (const i of range(0, held.length)) { order.push(i); }
+    order.sort((a: i64, b: i64): bool => keyOrderOf(schema, held[a], held[b]) < 0);
+    let cut: Vec<Value> = []; let seen: i64 = 0;
+    for (const i of order) {
+        seen += step;
+        if (cut.length < pieces - 1 && seen >= (cut.length + 1) * total / pieces) { cut.push(held[i]); }
+    }
+    for (const i of range(0, parts.length)) {
+        const p = parts[i]; let own: Vec<i64> = [];
+        for (const key of cut) {
+            // The samples at most KEY are rows 0 to first - 1; the next sample is past KEY, so the cut is before it.
+            const first = atMost(schema, samples[i], key) * step;
+            let last = first + step - 1; if (last > p.rows) { last = p.rows; }
+            let rows: Vec<u32> = []; for (const r of range(first, last)) { rows.push(u64(r)); }
+            own.push(first + atMost(schema, keysOf(p, schema, rows), key));
+        }
+        own.push(p.rows); at.push(own);
+    }
+    return { at: at };
+}
+/** PARTS in key order when their keys are apart, each run's first and last key read alone; none when two of them meet
+ * or one is empty. Such runs join in that order, with no sort and no key held a row: sorted as runs that meet, a join
+ * of 400,000 rows of two columns held 51 MB and a checkpoint joined only half of a load's runs. */
+function keyOrdered(parts: Vec<Part>, schema: Schema): Vec<Part> {
+    let firsts: Vec<Value> = []; let lasts: Vec<Value> = []; let places: Vec<i64> = [];
+    for (const i of range(0, parts.length)) {
+        if (parts[i].rows === 0) { return []; }
+        let two: Vec<u32> = []; two.push(u64(0)); two.push(u64(parts[i].rows - 1));
+        const ends = keysOf(parts[i], schema, two); firsts.push(ends[0]); lasts.push(ends[1]); places.push(i);
+    }
+    const lows = firsts;
+    places.sort((a: i64, b: i64): bool => keyOrderOf(schema, lows[a], lows[b]) < 0);
+    for (const k of range(1, places.length)) {
+        if (keyOrderOf(schema, lasts[places[k - 1]], firsts[places[k]]) >= 0) { return []; }
+    }
+    let ordered: Vec<Part> = []; for (const i of places) { ordered.push(parts[i]); }
+    return ordered;
+}
+/** The rows of a piece in key order: ORDER the places of its rows as read (none when they are read in order), with
+ * each row's begin, end and origin, and the piece's first and last key. DOUBLE: two rows hold one key. */
+type PieceOrder = { order: Vec<u32>; begin: Vec<i64>; ends: Vec<i64>; from: Vec<i64>; bounds: Vec<Value>; double: bool; };
+/** The order of the N rows PICKS of PARTS by key (PieceOrder), their begins, ends and origins as read given. */
+function sortedPiece(
+    parts: Vec<Part>, schema: Schema, picks: Vec<Vec<u32>>, begin: Vec<i64>, ends: Vec<i64>, from: Vec<i64>
+): PieceOrder {
+    const n = from.length;
+    let keyColumns: Vec<Column> = [];
+    for (const k of schema.keys) { keyColumns.push(sortedConcat(slices(parts, picks, k), schema.columns[k].ty)); }
+    let rowKeys: Vec<Value> = [];
+    for (const r of range(0, n)) { rowKeys.push(keyOfColumns(schema, keyColumns, r)); }
+    const held = rowKeys; let raw: Vec<bytes> = [];
+    if (schema.keys.length > 1) { for (const k of rowKeys) { raw.push(tupleBytes(k)); } }
+    const tuples = raw; const single = schema.keys.length === 1;
+    const sorted = orderParallel(n, JOIN_SORT_PARTS, (a: i64, b: i64): bool => {
+        if (single) { return compareValues(held[a], held[b]) < 0; }
+        return tupleOrder(tuples[a], tuples[b]) < 0;
+    });
+    let out: PieceOrder = { order: [], begin: [], ends: [], from: [], bounds: [], double: false };
+    for (const r of range(1, n)) {
+        if (keyOrderOf(schema, held[sorted[r - 1]], held[sorted[r]]) === 0) { out.double = true; return out; }
+    }
+    for (const r of sorted) { out.order.push(u64(r)); out.begin.push(begin[r]); out.ends.push(ends[r]); out.from.push(from[r]); }
+    out.bounds.push(held[sorted[0]]); out.bounds.push(held[sorted[n - 1]]);
+    return out;
+}
+/** The same for rows read in key order (keyOrdered): as the runs hold them, run after run; the piece's first and
+ * last keys are read alone. */
+function orderedPiece(
+    parts: Vec<Part>, schema: Schema, picks: Vec<Vec<u32>>, begin: Vec<i64>, ends: Vec<i64>, from: Vec<i64>
+): PieceOrder {
+    let first: i64 = 0; while (picks[first].length === 0) { first += 1; }
+    let last = parts.length - 1; while (picks[last].length === 0) { last -= 1; }
+    let bounds: Vec<Value> = [];
+    let one: Vec<u32> = []; one.push(picks[first][0]);
+    bounds.push(keysOf(parts[first], schema, one)[0]);
+    one = []; one.push(picks[last][picks[last].length - 1]);
+    bounds.push(keysOf(parts[last], schema, one)[0]);
+    return { order: [], begin: begin, ends: ends, from: from, bounds: bounds, double: false };
+}
+/** A piece that joinPiece made (none: its key range holds no row), or DOUBLE: two of its rows hold one key. */
+type MadePiece = { pieces: Vec<Piece>; double: bool; };
+/** Piece J of a join of PARTS at CUTS, with segment id ID: the rows of each run in the piece's key range (none ended at
+ * or before OLDEST), in key order (INORDER: they are read so), JOIN_COLUMNS columns at a time. */
+function joinPiece(
+    parts: Vec<Part>, schema: Schema, cuts: Cuts, j: i64, id: i64, oldest: i64, settled: bool, inOrder: bool
+): MadePiece {
+    // The rows of each run in this piece's key range, and where each began, ended and came from.
+    let picks: Vec<Vec<u32>> = []; let begin: Vec<i64> = []; let ends: Vec<i64> = []; let from: Vec<i64> = [];
+    for (const i of range(0, parts.length)) {
+        const p = parts[i];
+        const rows = keptRows(p, j > 0 ? cuts.at[i][j - 1] : 0, cuts.at[i][j], oldest);
+        for (const r of rows) {
+            const row = i64(r);
+            begin.push(p.begin.length > 0 ? p.begin[row] : p.maxBegin);
+            ends.push(p.end.length > 0 ? p.end[row / PAGE][row % PAGE] : INF);
+            from.push(p.loc(row));
+        }
+        picks.push(rows);
+    }
+    const n = from.length; if (n === 0) { return { pieces: [], double: false }; }
+    const placed = inOrder ? orderedPiece(parts, schema, picks, begin, ends, from)
+        : sortedPiece(parts, schema, picks, begin, ends, from);
+    if (placed.double) { return { pieces: [], double: true }; }
+    const rows = placed.order; const width = schema.columns.length;
+    let files: Vec<ColumnFile> = []; let c: i64 = 0;
+    while (c < width) {
+        const first = c; const count = width - c < JOIN_COLUMNS ? width - c : JOIN_COLUMNS;
+        // The reads on this thread (a parallel body reads no file), then each column gathered and encoded on a core.
+        let read: Vec<Vec<Column>> = [];
+        for (const k of range(0, count)) { read.push(slices(parts, picks, first + k)); }
+        const own = read;
+        const made = Task.parallel(count, (k: i64): ColumnFile => {
+            const whole = sortedConcat(own[k], schema.columns[first + k].ty);
+            return columnFile(inOrder ? whole : whole.gather(rows), schema, first + k);
+        });
+        for (const m of made) { files.push(m); }
+        c += count;
+    }
+    const built = storedSegment(id, n, placed.begin, settled, files);
+    return {
+        pieces: [{
+            segment: built.segment, ends: placed.ends, from: placed.from, low: placed.bounds[0], high: placed.bounds[1],
+            stored: false, data: built.data
+        }],
+        double: false
+    };
+}
+/** Each row's secondary index prefixes of PARTS, in the runs' order, an index of DEFS a list (Table.install moves the
+ * entries by them). */
+function prefixesOf(parts: Vec<Part>, schema: Schema, defs: Vec<IndexDef>): Vec<Vec<bytes>> {
+    let prefixes: Vec<Vec<bytes>> = []; for (const d of defs) { prefixes.push([]); }
+    if (defs.length === 0) { return prefixes; }
+    const width = schema.columns.length;
+    for (const p of parts) {
+        let columns: Vec<Column> = []; for (const c of range(0, width)) { columns.push(p.column(c)); }
+        for (const r of range(0, p.rows)) {
+            let row: Vec<Value> = [];
+            for (const c of range(0, width)) { row.push(columns[c].value(r, schema.columns[c].ty)); }
+            for (const i of range(0, defs.length)) { prefixes[i].push(orderValues(indexValues(defs[i], row))); }
+        }
+    }
+    return prefixes;
+}
+/** Joins the key runs ALL of a table of SCHEMA into runs whose keys are apart, of ids IDS (at most that many; each
+ * with about as many rows), dropping versions that ended at or before OLDEST. The rows of each piece are read from the
+ * runs alone, a few columns at a time, and its file NAMES[j] is written on DISK as soon as it is made (with no disk the
+ * piece keeps its file's bytes): the join holds one piece, whatever its runs hold. A join of whole runs decoded every
+ * column of every run, 32 bytes a value: two runs of 115,659 rows and 41 columns needed 434 MB, the runs of a table
+ * that fitted no checkpoint's room stayed for good (41 runs of 850,000 rows whose keys all met), and each read of a key
+ * searched them all. A run holds a key once (Table.runSearch halves its rows), so of runs that meet (MEETING), one with
+ * an ended row that a snapshot still reads stays out of the join, as it is; runs with keys apart are joined in their key
+ * order, with no sort. The join gives up (nothing replaced, its
+ * files removed) when fewer than two are left, a key is kept twice, or the process has no room for its next piece. */
+export function joinRuns(
+    all: Vec<Part>,
+    schema: Schema,
+    ids: Vec<i64>,
+    names: Vec<string>,
+    oldest: i64,
+    settled: bool,
+    meeting: bool,
+    disk: Option<Disk>
+): Merged {
+    let parts: Vec<Part> = [];
+    for (const part of all) {
+        if (part.id === 0 || (meeting && endedPast(part, oldest))) { continue; }
+        parts.push(part);
+    }
+    if (parts.length < 2 || ids.length === 0) { return gaveUp(meeting, false); }
+    // Not begun without room (roomFor): the runs stay, and the join is owed.
+    if (!roomFor(0)) { return gaveUp(meeting, true); }
+    let defs: Vec<IndexDef> = [];
+    for (const x of schema.indexes) { if (x.method === "btree") { defs.push(x); } }
+    let inOrder = false;
+    if (!meeting && ids.length === 1) {
+        const ordered = keyOrdered(parts, schema);
+        if (ordered.length > 0) { parts = ordered; inOrder = true; }
+    }
+    const cuts = cutsOf(parts, schema, ids.length);
+    let pieces: Vec<Piece> = []; let failed = false; let short = false;
+    // A piece a cut (cutsOf makes ids.length of them, or fewer where the samples give fewer cut keys).
+    for (const j of range(0, cuts.at[0].length)) {
+        // No piece is begun without room (roomFor): the runs stay, and a later checkpoint joins them.
+        if (!roomFor(0)) { failed = true; short = true; break; }
+        const made = joinPiece(parts, schema, cuts, j, ids[j], oldest, settled, inOrder);
+        if (made.double) { failed = true; break; }
+        if (made.pieces.length === 0) { continue; }
+        let piece = made.pieces[0];
+        if (disk !== undefined) {
+            try {
+                if (disk.replaceFile(names[j], piece.data) !== piece.data.length) { failed = true; }
+            } catch { failed = true; }
+            piece.stored = true; piece.data = b"";
+        }
+        pieces.push(piece);
+        if (failed) { break; }
+    }
+    if (failed) {
+        if (disk !== undefined) {
+            for (const piece of pieces) {
+                if (piece.stored) { try { disk.remove(names[ids.indexOf(piece.segment.id)]); } catch {} }
+            }
+        }
+        return gaveUp(meeting, short);
+    }
+    let replaced: Vec<i64> = []; for (const p of parts) { replaced.push(p.id); }
+    return {
+        pieces: pieces, replaced: replaced, keys: [], prefixes: prefixesOf(parts, schema, defs), latest: [],
+        meeting: meeting, short: false
+    };
+}

@@ -1,0 +1,367 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/ltx/audio: LTX-2.5's audio VAE: the decoder to stereo mels and its vocoder, and the encoder.
+import {normalized, unnormalized} from "../../parts/vae.vok";
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as AudioParts from "../../parts/audio.vok";
+import {Gpu} from "@vok/hw/gpu";
+import {AUDIO_BINS, AUDIO_CHANNELS, MEL_HOP} from "./model.vok";
+import * as Weights from "../../weights.vok";
+import {storedOn} from "../../weights.vok";
+
+// ---- The audio decoder -------------------------------------------------------------------
+// LTX-2.5's audio VAE (ltx-2.5-audio-vae-bf16): latents [8, T, 16], un-normalized as rows of 128, through a 2D conv
+// decoder over (channels, time, mel bins), causal in time (two rows of padding before, none after): conv_in, two
+// residual blocks, three levels of three residual blocks (PixelNorm, SiLU, conv, twice; a 1 x 1 conv where the
+// channels change) with a nearest 2x upsample and conv after the upper two (its first time row dropped), then
+// PixelNorm, SiLU and conv_out: stereo mels [2, 4 T - 3, 64]. The vocoder (BigVGAN, @vok/ai/parts/audio) makes 16 kHz
+// from them, and the bandwidth extension 48 kHz: a second BigVGAN on the 16 kHz audio's causal log-mel (the file's
+// STFT and mel bases), plus the 16 kHz audio resampled 3x by a Hann-windowed sinc (torchaudio's resample).
+
+/** A 2D conv: its weight [out, in k k] F32 and bias [out, 1] F32, on the GPU. */
+export type Conv2 = { w: Tensor; b: Tensor; size: i64; };
+/** A residual block: conv1, conv2 and the 1 x 1 shortcut where the channels change. */
+export type AudioRes = { convs: Vec<Conv2>; };
+/** The audio decoder: conv_in, the residual blocks in order, after which block (index) each upsample (its conv)
+ * comes, conv_out, the latent statistics ([128] each), the two vocoders and the extension's STFT and mel bases
+ * ([514, 512] and [64, 257] F32 on the GPU). */
+export type AudioVae = {
+    gpu: Gpu;
+    input: Conv2;
+    blocks: Vec<AudioRes>;
+    ups: Vec<i64>;
+    upConvs: Vec<Conv2>;
+    output: Conv2;
+    mean: Vec<f32>;
+    std: Vec<f32>;
+    vocoder: AudioParts.BigVgan; bwe: AudioParts.BigVgan; stft: Tensor; mel: Tensor;
+};
+/** The vocoder's samples a mel frame (16 kHz, hop 160), and the extension's hop at 16 kHz, FFT size and rate ratio. */
+const BWE_HOP: i64 = 80; const BWE_FFT: i64 = 512; const BWE_RATIO: i64 = 3;
+
+function conv2At(named: Map<string, Stored>, name: string, gpu: Gpu): Conv2 throws string {
+    const some: Option<Gpu> = gpu;
+    const s = Safetensors.found(named, `${name}.conv.weight`);
+    const o = s.shape[0]; const k = s.shape[2];
+    const w = (storedOn(s, some, false)).reshape([o, s.shape[1] * k * k]).cast(TensorCore.F32);
+    const b = Safetensors.found(named, `${name}.conv.bias`);
+    return { w: w, b: TensorCore.fromData([o, 1], b.read(0, o)).on(gpu), size: k };
+}
+function audioResAt(named: Map<string, Stored>, p: string, gpu: Gpu): AudioRes throws string {
+    let convs = [conv2At(named, `${p}conv1`, gpu), conv2At(named, `${p}conv2`, gpu)];
+    if (named.has(`${p}nin_shortcut.conv.weight`)) { convs.push(conv2At(named, `${p}nin_shortcut`, gpu)); }
+    return { convs: convs };
+}
+/** LTX-2.5's audio decoder and vocoders in ComfyUI's file `path` on `gpu`. */
+export function loadAudioVae(path: string, gpu: Gpu): AudioVae throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    const some: Option<Gpu> = gpu;
+    const p = "audio_vae.decoder.";
+    let blocks = [
+        audioResAt(named, `${p}mid.block_1.`, gpu), audioResAt(named, `${p}mid.block_2.`, gpu)
+    ];
+    let ups: Vec<i64> = []; let upConvs: Vec<Conv2> = [];
+    for (const level of [2, 1, 0]) {
+        for (let b: i64 = 0; named.has(`${p}up.${level}.block.${b}.conv1.conv.weight`); b += 1) {
+            blocks.push(audioResAt(named, `${p}up.${level}.block.${b}.`, gpu));
+        }
+        if (level > 0) {
+            ups.push(blocks.length - 1);
+            upConvs.push(conv2At(named, `${p}up.${level}.upsample.conv`, gpu));
+        }
+    }
+    const read = (name: string): Vec<f32> throws string => Weights.valuesAt(named, name);
+    const kernels: Vec<i64> = [3, 7, 11]; const dilations: Vec<i64> = [1, 3, 5];
+    const stft = Safetensors.found(named, "vocoder.mel_stft.stft_fn.forward_basis");
+    return { gpu: gpu, input: conv2At(
+        named, `${p}conv_in`, gpu
+    ), blocks: blocks, ups: ups, upConvs: upConvs,
+        output: conv2At(named, `${p}conv_out`, gpu),
+        mean: read("audio_vae.per_channel_statistics.mean-of-means"),
+        std: read("audio_vae.per_channel_statistics.std-of-means"),
+        vocoder: AudioParts.loadBigVgan(
+            named, "vocoder.vocoder.", [5, 2, 2, 2, 2, 2], kernels, dilations, false, some
+        ),
+        bwe: AudioParts.loadBigVgan(
+            named, "vocoder.bwe_generator.", [6, 5, 2, 2, 2], kernels, dilations, false, some
+        ),
+        stft: TensorCore.fromData([stft.shape[0], 1, BWE_FFT], stft.read(0, stft.count())).on(gpu),
+        mel: TensorCore.fromData([64, BWE_FFT / 2 + 1], read("vocoder.mel_stft.mel_basis")).on(gpu) };
+}
+/** conv of x ([c, h, w] F32) causal in h (output row r reads input rows r - 2 .. r), plus `residual`: [o, h, w]
+ * F32. The audio decoder is small: it runs in F32, as the vocoders, where BF16's rounding through a noise-like
+ * signal moved the waveform by 13% (rel-rms). */
+function causalConv2(g: Gpu, x: Tensor, conv: Conv2, residual: Option<Tensor>): Tensor {
+    const h = x.shape[1]; const w = x.shape[2]; const o = conv.w.shape[0];
+    const how = conv.size === 1 ? Conv.window(1) : Conv.window(3).pads(2, 1, 0, 1);
+    let y = Conv.conv2d(x, conv.w, conv.b, how, TensorCore.F32);
+    const r = residual;
+    if (r !== undefined) { y = y.add(TensorLazy.lazy(r.reshape([o, h * w]))); }
+    return y.evalIn(TensorCore.F32).reshape([o, h, w]);
+}
+/** The log-mels of SPECTRUM, frames of BINS real then BINS imaginary parts, through the filter bank MEL (rows are mels). */
+function logMel(spectrum: Tensor, bins: i64, mel: Tensor, g: Gpu): Tensor {
+    const re = spectrum.slice(1, 0, bins); const im = spectrum.slice(1, bins, 2 * bins);
+    const magnitude = TensorLazy.lazy(re).mul(TensorLazy.lazy(re)).add(
+        TensorLazy.lazy(im).mul(TensorLazy.lazy(im))
+    ).sqrt().evalIn(TensorCore.F32);
+    const floor = TensorLazy.lazy(
+        TensorCore.full([1, mel.shape[0]], 1.0e-5).on(g)
+    ).expand([spectrum.shape[0], mel.shape[0]]);
+    return TensorCore.lazyMatmulIn(
+        magnitude, false, mel, true, TensorCore.F32
+    ).maximum(floor).log().evalIn(TensorCore.F32);
+}
+/** PixelNorm (eps 1e-6) and SiLU of x ([c, h, w] F32). */
+function audioNormed(x: Tensor): Tensor {
+    const g = x.gpu()!;
+    const y = TensorCore.onDevice(x.shape, g, g.bytes(4 * x.size()), TensorCore.F32);
+    Conv.pixelNormInto(
+        x.reshape([1, x.shape[0], x.shape[1] * x.shape[2]]),
+        1.0e-6,
+        true,
+        y.reshape([1, x.shape[0], x.shape[1] * x.shape[2]])
+    );
+    return y;
+}
+/** The stereo mels of audio latent rows ([T, 128], channel then bin): [2, 4 T - 3, 64] F32 on the GPU. */
+function AudioVae.mels(self: AudioVae, rows: Tensor): Tensor {
+    const g = self.gpu; const n = rows.shape[0];
+    // Un-normalized as rows, laid out [8, T, 16].
+    const v = unnormalized(rows, 1, self.mean, self.std).reshape([n, AUDIO_CHANNELS, AUDIO_BINS]).permute([1, 0, 2]);
+    let x = causalConv2(g, v.contiguous().on(g), self.input, undefined);
+    for (const i of range(0, self.blocks.length)) {
+        const b = self.blocks[i];
+        const h = causalConv2(g, audioNormed(x), b.convs[0], undefined);
+        const shortcut = b.convs.length > 2 ? causalConv2(g, x, b.convs[2], undefined) : x;
+        x = causalConv2(g, audioNormed(h), b.convs[1], shortcut);
+        for (const u of range(0, self.ups.length)) {
+            if (self.ups[u] !== i) { continue; }
+            // Nearest 2x in time and bins, the conv, then the first time row dropped.
+            const c = x.shape[0]; const t = x.shape[1]; const w = x.shape[2];
+            const wide = TensorLazy.lazy(
+                x.reshape([c, t, 1, w, 1])
+            ).expand(
+                [c, t, 2, w, 2]
+            ).evalIn(
+                TensorCore.F32
+            ).reshape(
+                [c, 2 * t, 2 * w]
+            );
+            x = causalConv2(g, wide, self.upConvs[u], undefined).slice(1, 1, 2 * t);
+        }
+    }
+    return causalConv2(g, audioNormed(x), self.output, undefined);
+}
+/** The 48 kHz stereo audio of audio latent rows ([T, 128]): [2, samples] F32 on the host, in [-1, 1]. */
+export function AudioVae.decode(self: AudioVae, rows: Tensor): Tensor {
+    const g = self.gpu;
+    const mels = self.mels(rows);
+    const frames = mels.shape[1];
+    // The vocoder reads [frames, 128]: channel 0's 64 bins, then channel 1's.
+    const low = self.vocoder.run(mels.permute([1, 0, 2]).reshape([frames, 128]));
+    const n = low.shape[0];
+    let wave = TensorLazy.lazy(
+        low
+    ).maximum(
+        TensorLazy.lazy(TensorCore.full([1, 2], -1.0).on(g)).expand([n, 2])
+    ).evalIn(
+        TensorCore.F32
+    );
+    wave = TensorLazy.lazy(
+        wave
+    ).sub(
+        TensorLazy.lazy(
+            wave
+        ).sub(
+            TensorLazy.lazy(TensorCore.full([1, 2], 1.0).on(g)).expand([n, 2])
+        ).maximum(
+            TensorLazy.lazy(TensorCore.zeros([n, 2]).on(g))
+        )
+    ).evalIn(
+        TensorCore.F32
+    );
+    // The extension: whole hops (zeros after), each channel's causal log-mel, the generator, plus the resampled audio.
+    const padded = (n + BWE_HOP - 1) / BWE_HOP * BWE_HOP;
+    const x = padded > n ? TensorCore.concat([wave, TensorCore.zeros([padded - n, 2]).on(g)], 0) : wave;
+    let mel: Vec<Tensor> = [];
+    for (const ch of range(0, 2)) {
+        const one = TensorCore.concat([TensorCore.zeros([BWE_FFT - BWE_HOP, 1]).on(g), x.slice(1, ch, ch + 1)], 0);
+        const spec = Conv.conv1d(one, self.stft, [], BWE_HOP, 0, 1);
+        mel.push(logMel(spec, BWE_FFT / 2 + 1, self.mel, g));
+    }
+    const residual = self.bwe.run(TensorCore.concat(mel, 1));
+    const skip = resampled(x, g);
+    const out = TensorLazy.lazy(residual).add(TensorLazy.lazy(skip)).evalIn(TensorCore.F32).host();
+    // [n 3, 2] time first, clamped, to [2, n 3].
+    const total = n * BWE_RATIO;
+    let v: Vec<f32> = new Array(2 * total).fill(0.0);
+    const outFlat = out.flat();
+    for (const t of range(0, total)) {
+        for (const ch of range(0, 2)) { v[ch * total + t] = Math.min(1.0, Math.max(-1.0, f64(outFlat[t * 2 + ch]))); }
+    }
+    return TensorCore.fromData([2, total], v);
+}
+/** x ([n, 2] at 16 kHz, time first) resampled 3x as torchaudio's resample (Hann-windowed sinc, rolloff 0.99, width 6),
+ * edges repeated: [3 n, 2]. */
+function resampled(x: Tensor, g: Gpu): Tensor {
+    const ratio = BWE_RATIO; const rolloff = 0.99; const width: i64 = 7; const size = 2 * width * ratio + 1;
+    let f: Vec<f32> = [];
+    for (const i of range(0, size)) {
+        const t = (f64(i) / f64(ratio) - f64(width)) * rolloff;
+        const clamped = Math.min(6.0, Math.max(-6.0, t));
+        const window = Math.cos(clamped * 3.141592653589793 / 12.0);
+        const sinc = t === 0.0 ? 1.0 : Math.sin(3.141592653589793 * t) / (3.141592653589793 * t);
+        f.push(sinc * window * window * rolloff / f64(ratio));
+    }
+    const w = TensorCore.fromData([1, 1, size], f).on(g);
+    const n = x.shape[0];
+    let parts: Vec<Tensor> = [];
+    for (const ch of range(0, 2)) {
+        const c = x.slice(1, ch, ch + 1);
+        const edged = TensorCore.concat(
+            [
+                TensorLazy.lazy(c.rows(0, 1)).expand([width, 1]).evalIn(TensorCore.F32),
+                c,
+                TensorLazy.lazy(c.rows(n - 1, n)).expand([width, 1]).evalIn(TensorCore.F32)
+            ],
+            0
+        );
+        const up = Conv.convTranspose1d(edged, w, [], ratio, 0);
+        parts.push(
+            TensorLazy.lazy(
+                up.slice(0, 2 * width * ratio, 2 * width * ratio + ratio * n)
+            ).mul(
+                TensorLazy.lazy(TensorCore.full([1, 1], f64(ratio)).on(g)).expand([ratio * n, 1])
+            ).evalIn(
+                TensorCore.F32
+            )
+        );
+    }
+    return TensorCore.concat(parts, 1);
+}
+
+// ---- The audio encoder -------------------------------------------------------------------
+// giz's soundtrack reference encodes its audio as the audio VAE's latents (ComfyUI's VAEEncodeAudio): the 16 kHz
+// stereo waveform as log-mels (an STFT of 1024 with a periodic Hann window, hop 160, centered with reflection; the
+// magnitudes; 64 Slaney mels up to 8 kHz; the log of at least 1e-5), then the decoder's mirror: conv_in, three levels
+// of two residual blocks with a causal stride-2 conv after the upper two, two middle blocks, PixelNorm and SiLU,
+// conv_out; the means (its first 8 of 16 channels), normalized as rows of 128.
+
+/** The audio encoder: conv_in, the residual blocks in order, after which block each downsample (its conv) comes,
+ * conv_out, the latent statistics, and the STFT and mel bases ([1026, 1024] and [64, 513] F32 on the GPU). */
+export type AudioEncoder = {
+    gpu: Gpu; input: Conv2; blocks: Vec<AudioRes>; downs: Vec<i64>; downConvs: Vec<Conv2>; output: Conv2;
+    mean: Vec<f32>; std: Vec<f32>; basis: Tensor; mel: Tensor;
+};
+/** The STFT's size at 16 kHz (its hop MEL_HOP), and the mels. */
+const MEL_FFT: i64 = 1024; const MELS: i64 = 64;
+/** Hertz as Slaney's mels: linear below 1 kHz, logarithmic above. */
+function slaneyMel(hz: f64): f64 {
+    return hz < 1000.0 ? hz * 3.0 / 200.0 : 15.0 + Math.log(hz / 1000.0) * 27.0 / Math.log(6.4);
+}
+function slaneyHz(mel: f64): f64 {
+    return mel < 15.0 ? mel * 200.0 / 3.0 : 1000.0 * Math.exp((mel - 15.0) * Math.log(6.4) / 27.0);
+}
+/** torchaudio's melscale_fbanks (Slaney scale and norm) of MEL_FFT / 2 + 1 bins at 16 kHz to 8 kHz: [MELS, bins]. */
+function melBasis(): Vec<f32> {
+    const bins = MEL_FFT / 2 + 1; const top = slaneyMel(8000.0);
+    let f: Vec<f64> = [];
+    for (const i of range(0, MELS + 2)) { f.push(slaneyHz(top * f64(i) / f64(MELS + 1))); }
+    let out: Vec<f32> = new Array(MELS * bins).fill(0.0);
+    for (const m of range(0, MELS)) {
+        const norm = 2.0 / (f[m + 2] - f[m]);
+        for (const k of range(0, bins)) {
+            const hz = 8000.0 * f64(k) / f64(bins - 1);
+            const down = (hz - f[m]) / (f[m + 1] - f[m]); const up = (f[m + 2] - hz) / (f[m + 2] - f[m + 1]);
+            out[m * bins + k] = Math.max(0.0, Math.min(down, up)) * norm;
+        }
+    }
+    return out;
+}
+/** The audio encoder in ComfyUI's audio VAE file `path` on `gpu`. */
+export function loadAudioEncoder(path: string, gpu: Gpu): AudioEncoder throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    const p = "audio_vae.encoder.";
+    let blocks: Vec<AudioRes> = []; let downs: Vec<i64> = []; let downConvs: Vec<Conv2> = [];
+    for (let level: i64 = 0; named.has(`${p}down.${level}.block.0.conv1.conv.weight`); level += 1) {
+        for (let b: i64 = 0; named.has(`${p}down.${level}.block.${b}.conv1.conv.weight`); b += 1) {
+            blocks.push(audioResAt(named, `${p}down.${level}.block.${b}.`, gpu));
+        }
+        if (named.has(`${p}down.${level}.downsample.conv.weight`)) {
+            downs.push(blocks.length - 1); downConvs.push(conv2At(named, `${p}down.${level}.downsample`, gpu));
+        }
+    }
+    blocks.push(audioResAt(named, `${p}mid.block_1.`, gpu));
+    blocks.push(audioResAt(named, `${p}mid.block_2.`, gpu));
+    // The STFT as one product: rows k of cos, then of sin, of 2 pi k n / MEL_FFT under the window.
+    const bins = MEL_FFT / 2 + 1;
+    let basis: Vec<f32> = new Array(2 * bins * MEL_FFT).fill(0.0);
+    for (const k of range(0, bins)) {
+        for (const n of range(0, MEL_FFT)) {
+            const window = 0.5 - 0.5 * Math.cos(2.0 * Math.PI * f64(n) / f64(MEL_FFT));
+            const angle = 2.0 * Math.PI * f64((k * n) % MEL_FFT) / f64(MEL_FFT);
+            basis[k * MEL_FFT + n] = window * Math.cos(angle);
+            basis[(bins + k) * MEL_FFT + n] = -window * Math.sin(angle);
+        }
+    }
+    return { gpu: gpu, input: conv2At(named, `${p}conv_in`, gpu), blocks: blocks, downs: downs,
+        downConvs: downConvs, output: conv2At(named, `${p}conv_out`, gpu),
+        mean: Weights.valuesAt(named, "audio_vae.per_channel_statistics.mean-of-means"),
+        std: Weights.valuesAt(named, "audio_vae.per_channel_statistics.std-of-means"),
+        basis: TensorCore.fromData([2 * bins, MEL_FFT], basis).on(gpu),
+        mel: TensorCore.fromData([MELS, bins], melBasis()).on(gpu) };
+}
+/** The log-mels of one channel of 16 kHz samples: [frames, MELS] F32 on the GPU, frames 1 + n / MEL_HOP. */
+function AudioEncoder.logMels(self: AudioEncoder, samples: Vec<f32>): Tensor {
+    const g = self.gpu; const n = samples.length; const half = MEL_FFT / 2; const bins = half + 1;
+    const frames = 1 + n / MEL_HOP;
+    // Centered: reflected by MEL_FFT / 2 at both ends.
+    const at = (i: i64): f32 => {
+        const j = i < 0 ? -i : (i >= n ? 2 * (n - 1) - i : i);
+        return samples[Math.maxI64(0, Math.minI64(n - 1, j))];
+    };
+    let windows: Vec<f32> = new Array(frames * MEL_FFT).fill(0.0);
+    for (const f of range(0, frames)) {
+        for (const k of range(0, MEL_FFT)) { windows[f * MEL_FFT + k] = at(f * MEL_HOP + k - half); }
+    }
+    const spectrum = TensorCore.lazyMatmulIn(
+        TensorCore.fromData([frames, MEL_FFT], windows).on(g), false, self.basis, true, TensorCore.F32
+    )
+        .evalIn(TensorCore.F32);
+    return logMel(spectrum, bins, self.mel, g);
+}
+/** A causal stride-2 conv of x ([c, h, w] F32): two rows of zeros before and a column after, every second row and
+ * column; [o, ceil(h / 2), w / 2]. */
+function downConv2(g: Gpu, x: Tensor, conv: Conv2): Tensor {
+    const how = Conv.window(3, 2, 0).pads(2, 0, 0, 1);
+    return Conv.conv2d(x, conv.w, conv.b, how, TensorCore.F32).evalIn(TensorCore.F32)
+        .reshape([conv.w.shape[0], how.rows(x.shape[1]), how.columns(x.shape[2])]);
+}
+/** Stereo 16 kHz `left` and `right` as normalized latent rows [frames / 4, 128] on the GPU (channel, then bin). */
+export function AudioEncoder.encode(self: AudioEncoder, left: Vec<f32>, right: Vec<f32>): Tensor {
+    const g = self.gpu;
+    const mels = TensorCore.concat([self.logMels(left), self.logMels(right)], 0);
+    const frames = mels.shape[0] / 2;
+    let x = causalConv2(g, mels.reshape([2, frames, MELS]), self.input, undefined);
+    for (const i of range(0, self.blocks.length)) {
+        const b = self.blocks[i];
+        const h = causalConv2(g, audioNormed(x), b.convs[0], undefined);
+        const shortcut = b.convs.length > 2 ? causalConv2(g, x, b.convs[2], undefined) : x;
+        x = causalConv2(g, audioNormed(h), b.convs[1], shortcut);
+        for (const d of range(0, self.downs.length)) {
+            if (self.downs[d] === i) { x = downConv2(g, x, self.downConvs[d]); }
+        }
+    }
+    const z = causalConv2(g, audioNormed(x), self.output, undefined).slice(0, 0, AUDIO_CHANNELS).host();
+    const t = z.shape[1];
+    const rows = normalized(z.permute([1, 0, 2]).contiguous().reshape([t, 128]), 1, self.mean, self.std);
+    return rows.on(g);
+}

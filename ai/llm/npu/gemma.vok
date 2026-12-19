@@ -1,0 +1,1110 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/npu/gemma: Gemma 4 E2B's forward pass on an AMD NPU (XDNA 2), with the AIE kernels of FastFlowLM (the layer and
+// lm_head xclbins, MIT runtime, binaries free to use unmodified). @vok/ai/llm loads such a folder as a model like any
+// other (its chat, sampling and serving); this module gives it the logits of the tokens it reads (Model.read). A token
+// runs the 35 decoder layers as 35 runs of the layer kernel and then one run of the lm_head kernel; this module writes
+// each run's control code (an AIE transaction) for the current context length, and the CPU does the embeddings and the
+// rotary tables.
+// The model folder holds config.json, tokenizer.json, model.q4nx (a safetensors file of 4.125-bit Q41 blocks, bf16 and
+// q8_0 tensors) and xclbins/.
+import * as Json from "vok/json";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as Tokenizer from "../../tokenizer.vok";
+import * as Npu from "@vok/hw/npu";
+import * as Amdxdna from "@vok/hw/amdxdna";
+import {Buffer, Command, Program, Session} from "@vok/hw/npu";
+import {writeU16LE} from "vok/text";
+import * as Math from "vok/math";
+import * as Qwen from "./qwen.vok";
+import {frequencies, frequency} from "../../netops/positions.vok";
+import {move as weights, reordered, tensor, whole} from "./weights.vok";
+export {reordered} from "./weights.vok";
+
+/** The sizes of the model (config.json). A layer is global (full attention, head size `dh`) when (i + 1) is a multiple of
+ * `period`, else sliding-window (head size `swaDh`, the last `window` positions); the last `shared` layers reuse the
+ * cache of the last layer of their kind before them. */
+export type Sizes = {
+    d: i64; layers: i64; ffn: i64; pli: i64; heads: i64; kvHeads: i64; dh: i64; swaDh: i64; window: i64; period: i64;
+    shared: i64; vocab: i64; padded: i64; softcap: f64; wide: bool; maxL: i64; family: string;
+};
+
+/** A loaded model: the NPU session, the programs of the two kernels (`layer` holds one for each of the four layer kinds), the
+ * buffers, the prompt pass, the embedding tensors (read from the file a row at a time), the tokenizer, and the context
+ * length so far. */
+export type Model = {
+    shape: Sizes; npu: Session; layer: Vec<Program>; head: Program; commands: Vec<Command>;
+    x: Buffer; proj: Vec<Buffer>; rms: Vec<Buffer>; rope: Vec<Buffer>; kv: Vec<Buffer>; lmHead: Buffer; logits: Buffer;
+    prompt?: Pass; qwen?: Qwen.Sizes; embed: Vec<Stored>; tokenizer: Tokenizer.Tokenizer; stops: Vec<i64>; length: i64;
+};
+
+/** A Q41 block: 32 rows by 256 columns of 4-bit values with their scales, 5120 bytes. */
+const BLOCK: i64 = 5120;
+const BLOCK_ROWS: i64 = 32;
+const BLOCK_COLUMNS: i64 = 256;
+/** The bf16 elements past the end of a rope buffer that the PLI copy reads (FastFlowLM's MIN_BF16_PAD). */
+const PAD: i64 = 32;
+/** The kernel arguments of the layer kernel and of the lm_head kernel. */
+const X: i64 = 0;
+const PROJ: i64 = 1;
+const RMS: i64 = 2;
+const ROPE: i64 = 3;
+const KV: i64 = 4;
+const HEAD_Y: i64 = 0;
+const HEAD_W: i64 = 1;
+const HEAD_X: i64 = 2;
+/** The opcode of an MLIR-AIE kernel's run. */
+const OPCODE: i64 = 3;
+/** The run-time parameter addresses of the E2B layer and lm_head kernels, and the lock that releases them. */
+const L_QK: i64 = 57344;
+const L_KV: i64 = 14976;
+const SWA_L_QK: i64 = 9216;
+const SWA_L_KV: i64 = 40960;
+const PROJ_SWA: i64 = 33280;
+const PROJ_SKIP: i64 = 49664;
+const RMS_SWA: i64 = 52224;
+const RMS_SKIP: i64 = 25600;
+const ROPE_SKIP_KV: i64 = 33792;
+const SWA_ROPE_SKIP_KV: i64 = 33280;
+const GLU_SKIP: i64 = 34816;
+const HEAD_SCALE: i64 = 49152;
+const LOCK: i64 = 0x1F060;
+/** The tiles (row << 4 | column) of the layer kernel: the shim tiles that move the hidden state, the output, the cache
+ * and the weights; the cores of the norms, the GLU, the rotary steps, the attention, and the 16 projection cores. */
+const XR: i64 = 0x03;
+const OUT: i64 = 0x04;
+const ATTN: i64 = 0x02;
+const RMS_CORE: i64 = 0x23;
+const GLU_CORE: i64 = 0x33;
+const ROPE_CORE: i64 = 0x43;
+const SWA_ROPE_CORE: i64 = 0x53;
+const QK_CORE: i64 = 0x22;
+const KV_CORE: i64 = 0x32;
+const SWA_QK_CORE: i64 = 0x42;
+const SWA_KV_CORE: i64 = 0x52;
+function projCores(): Vec<i64> {
+    return [0x20, 0x30, 0x40, 0x50, 0x21, 0x31, 0x41, 0x51, 0x26, 0x36, 0x46, 0x56, 0x27, 0x37, 0x47, 0x57];
+}
+/** The rows the 4 MVM shim tiles move a round: 16 cores of 32 rows. */
+const ROUND_ROWS: i64 = 512;
+
+/** The shape of the model whose config.json (the "text_config" part, or the whole) is `config`. */
+export function shapeOf(config: Json.Json): Sizes {
+    const t = config.field("text_config").isObject() ? config.field("text_config") : config;
+    const d = t.field("hidden_size").integer();
+    const vocab = t.field("vocab_size").integer();
+    return {
+        d: d, layers: t.field("num_hidden_layers").integer(), ffn: t.field("intermediate_size").integer(),
+        pli: t.field("hidden_size_per_layer_input").integer(), heads: t.field("num_attention_heads").integer(),
+        kvHeads: t.field("num_key_value_heads").integer(), dh: t.field("global_head_dim").integer(),
+        swaDh: t.field("head_dim").integer(), window: t.field("sliding_window").integer(), period: d === 1536 ? 5 : 6,
+        shared: t.field("num_kv_shared_layers").integer(), vocab: vocab, padded: (vocab + 1023) / 1024 * 1024,
+        softcap: t.field("final_logit_softcapping").numberOr(30.0),
+        wide: t.field("use_double_wide_mlp").booleanOr(false),
+        maxL: 4096, family: "gemma4",
+    };
+}
+
+/** The kind of layer `i`: bit 0 global, bit 1 shared cache. */
+export function kindOf(s: Sizes, i: i64): i64 {
+    return ((i + 1) % s.period === 0 ? 1 : 0) | (i >= s.layers - s.shared ? 2 : 0);
+}
+
+function headOf(s: Sizes, kind: i64): i64 { return (kind & 1) !== 0 ? s.dh : s.swaDh; }
+function ffnOf(s: Sizes, kind: i64): i64 { return (kind & 2) !== 0 && s.wide ? 2 * s.ffn : s.ffn; }
+function q41(rows: i64, columns: i64): i64 { return rows * columns * 5 / 8; }
+
+/** The byte offsets in the projection buffer of a layer of `kind`: q, k, v (none on a shared layer), o, up and gate, down,
+ * then the bf16 PLI down, gate and up projections; the last is the buffer's size. */
+export function projOffsets(s: Sizes, kind: i64): Vec<i64> {
+    const dh = headOf(s, kind); const dq = dh * s.heads; const dk = dh * s.kvHeads; const f = ffnOf(s, kind);
+    const has = (kind & 2) === 0;
+    const sizes = [
+        q41(s.d, dq), has ? q41(s.d, dk) : 0, has ? q41(s.d, dk) : 0, q41(dq, s.d), q41(s.d, 2 * f), q41(f, s.d),
+        s.pli * s.d * 2, s.pli * s.d * 2, s.pli * s.d * 2
+    ];
+    let out: Vec<i64> = [0]; for (const n of sizes) { out.push(out[out.length - 1] + n); }
+    return out;
+}
+
+/** The bf16 element offsets in the rope buffer of a layer of `kind`: cos and sin, q norm, k norm, PLI embedding, PLI norm,
+ * post-PLI norm, the layer scale; the last is the elements with the padding. */
+export function ropeOffsets(s: Sizes, kind: i64): Vec<i64> {
+    const dh = headOf(s, kind);
+    const sizes = [dh, dh, dh, s.pli, s.pli, s.d, 1, PAD];
+    let out: Vec<i64> = [0]; for (const n of sizes) { out.push(out[out.length - 1] + n); }
+    return out;
+}
+
+function kvElements(s: Sizes, kind: i64): i64 {
+    const dk = headOf(s, kind) * s.kvHeads;
+    return (kind & 1) !== 0 ? s.maxL * 2 * dk : s.window * 2 * dk;
+}
+
+/** The control code of a layer of `kind` that attends to `length` positions (the new one included). */
+export function layerCode(s: Sizes, kind: i64, length: i64): bytes {
+    const swa = (kind & 1) === 0; const skip = (kind & 2) !== 0;
+    const dh = headOf(s, kind); const dq = dh * s.heads; const dk = dh * s.kvHeads; const f = ffnOf(s, kind);
+    const at = projOffsets(s, kind); const ropeAt = ropeOffsets(s, kind);
+    const seen = swa && length > s.window ? s.window : length;
+    const agg = Amdxdna.AGGRESSIVE_CACHE;
+    let t = Amdxdna.txn();
+    for (const p of projCores()) {
+        t.write(p, PROJ_SWA, swa ? 1 : 0); t.write(p, PROJ_SKIP, skip ? 1 : 0); t.write(p, LOCK, 1);
+    }
+    t.write(QK_CORE, L_QK, seen); t.write(KV_CORE, L_KV, seen);
+    t.write(SWA_QK_CORE, SWA_L_QK, seen); t.write(SWA_KV_CORE, SWA_L_KV, seen);
+    t.write(RMS_CORE, RMS_SWA, swa ? 1 : 0); t.write(RMS_CORE, RMS_SKIP, skip ? 1 : 0);
+    t.write(ROPE_CORE, ROPE_SKIP_KV, skip ? 1 : 0); t.write(SWA_ROPE_CORE, SWA_ROPE_SKIP_KV, skip ? 1 : 0);
+    t.write(GLU_CORE, GLU_SKIP, skip && s.wide ? 1 : 0);
+    t.write(RMS_CORE, LOCK, 1); t.write(GLU_CORE, LOCK, 1);
+    // The hidden state, the four norms and the rotary table with the q and k norms go in; the new state comes back.
+    t.copy(X, Amdxdna.MM2S, XR, 0, 0, 0, s.d * 2, 0, true, agg); t.wait(XR, Amdxdna.MM2S, 0);
+    t.copy(RMS, Amdxdna.MM2S, XR, 1, 1, 0, 4 * s.d * 2, 0, true, agg); t.wait(XR, Amdxdna.MM2S, 1);
+    const ropeChannel = swa ? 1 : 0;
+    t.copy(ROPE, Amdxdna.MM2S, XR, 4, ropeChannel, 0, 3 * dh * 2, 1, true, Amdxdna.NO_CACHE);
+    t.wait(XR, Amdxdna.MM2S, ropeChannel);
+    t.copy(X, Amdxdna.S2MM, XR, 15, 0, 0, s.d * 2, -1, true, Amdxdna.NORMAL_CACHE);
+    weights(t, at[0], s.d, skip ? dq : dq + 2 * dk);
+    // The new position's k and v go to the cache: a ring of `window` positions on a sliding-window layer.
+    const half = kvElements(s, kind) / 2;
+    if (!skip) {
+        const slot = swa ? (length - 1) % s.window : length - 1;
+        t.copy(KV, Amdxdna.S2MM, ATTN, 0, ropeChannel, slot * dk * 2, dk * 2, -1, true, Amdxdna.NORMAL_CACHE);
+        t.wait(ATTN, Amdxdna.S2MM, ropeChannel);
+        t.copy(KV, Amdxdna.S2MM, ATTN, 1, ropeChannel, (slot * dk + half) * 2, dk * 2, -1, true, Amdxdna.NORMAL_CACHE);
+        t.wait(ATTN, Amdxdna.S2MM, ropeChannel);
+    }
+    // The per-layer input: its embedding, norms and scale, the first embedding, and the PLI down projection.
+    t.copy(ROPE, Amdxdna.MM2S, OUT, 11, 0, ropeAt[3] * 2, (2 * s.pli + s.d + PAD) * 2, -1, true, Amdxdna.NO_CACHE);
+    t.wait(OUT, Amdxdna.MM2S, 0);
+    t.copy(X, Amdxdna.MM2S, OUT, 12, 0, 2 * s.d * 2, s.d * 2, -1, false, agg);
+    t.copy(PROJ, Amdxdna.MM2S, OUT, 13, 1, at[6], s.pli * s.d * 2, -1, true, agg);
+    t.wait(OUT, Amdxdna.MM2S, 1);
+    // The cache goes to the attention cores: the ring in time order on a full sliding-window layer.
+    const packet = swa ? 13 : 12;
+    if (swa && length % s.window === 0) {
+        t.copy(KV, Amdxdna.MM2S, ATTN, 8, 0, 0, s.window * dk * 2, packet, false, agg);
+        t.copy(KV, Amdxdna.MM2S, ATTN, 9, 1, half * 2, s.window * dk * 2, packet, false, agg);
+    } else if (swa && length > s.window) {
+        const begin = length % s.window; const later = (s.window - begin) * dk * 2; const earlier = begin * dk * 2;
+        t.copy(KV, Amdxdna.MM2S, ATTN, 8, 0, begin * dk * 2, later, packet, false, agg);
+        t.copy(KV, Amdxdna.MM2S, ATTN, 9, 1, (half + begin * dk) * 2, later, packet, false, agg);
+        t.copy(KV, Amdxdna.MM2S, ATTN, 10, 0, 0, earlier, packet, false, agg);
+        t.copy(KV, Amdxdna.MM2S, ATTN, 11, 1, half * 2, earlier, packet, false, agg);
+    } else {
+        const n = (length + 15) / 16 * 16 * dk * 2;
+        t.copy(KV, Amdxdna.MM2S, ATTN, 8, 0, 0, n, packet, true, agg);
+        t.copy(KV, Amdxdna.MM2S, ATTN, 9, 1, half * 2, n, packet, true, agg);
+        t.wait(ATTN, Amdxdna.MM2S, 0); t.wait(ATTN, Amdxdna.MM2S, 1);
+    }
+    weights(t, at[3], dq, s.d);
+    weights(t, at[4], s.d, 2 * f);
+    weights(t, at[5], f, s.d);
+    t.copy(PROJ, Amdxdna.MM2S, 0x05, 14, 0, at[7], s.pli * s.d * 2, -1, true, agg); t.wait(0x05, Amdxdna.MM2S, 0);
+    t.copy(PROJ, Amdxdna.MM2S, 0x05, 15, 1, at[8], s.pli * s.d * 2, -1, true, agg); t.wait(0x05, Amdxdna.MM2S, 1);
+    t.wait(XR, Amdxdna.S2MM, 0);
+    return t.code();
+}
+
+/** The control code of the lm_head kernel: the final norm and the logit soft cap (`softcap`, as f32 bits) go to the 32
+ * cores; each round the 8 shim tiles send the Q41 rows of 1024 tokens and take their logits back. */
+export function headCode(s: Sizes): bytes {
+    const agg = Amdxdna.AGGRESSIVE_CACHE;
+    let t = Amdxdna.txn();
+    const scale = i64(f32Bits(s.softcap));
+    for (const row of range(2, 6)) { for (const col of range(0, 8)) { t.write((row << 4) | col, HEAD_SCALE, scale); } }
+    t.copy(HEAD_X, Amdxdna.MM2S, 0x00, 0, 0, 0, 2 * s.d * 2, -1, false, agg);
+    const perCol = q41(128, s.d);
+    for (const r of range(0, s.padded / 1024)) {
+        const bd = (r % 2) * 8;
+        for (const col of range(0, 8)) {
+            t.copy(HEAD_Y, Amdxdna.S2MM, col, 1 + bd, 0, (r * 1024 + col * 128) * 2, 128 * 2, -1, true, agg);
+            t.copy(HEAD_W, Amdxdna.MM2S, col, 2 + bd, 1, (r * 8 + col) * perCol, perCol, -1, false, agg);
+            if (r > 0) { t.wait(col, Amdxdna.S2MM, 0); }
+        }
+    }
+    for (const col of range(0, 8)) { t.wait(col, Amdxdna.S2MM, 0); }
+    return t.code();
+}
+
+
+/** The projection buffer of layer `i`. */
+function projOf(all: Vec<Stored>, s: Sizes, i: i64): bytes throws string {
+    const kind = kindOf(s, i); const dq = headOf(s, kind) * s.heads; const f = ffnOf(s, kind);
+    const p = `model.layers.${i}.`;
+    let out: bytes = reordered(whole(tensor(all, `${p}self_attn.q_proj.weight`)), s.d, 2);
+    if ((kind & 2) === 0) {
+        out += reordered(whole(tensor(all, `${p}self_attn.k_proj.weight`)), s.d, 2);
+        out += reordered(whole(tensor(all, `${p}self_attn.v_proj.weight`)), s.d, 2);
+    }
+    out += reordered(whole(tensor(all, `${p}self_attn.o_proj.weight`)), dq, 2);
+    // Up and gate alternate in slices of 512 output rows.
+    const up = whole(tensor(all, `${p}mlp.up_proj.weight`));
+    const gate = whole(tensor(all, `${p}mlp.gate_proj.weight`));
+    const chunk = q41(ROUND_ROWS, s.d);
+    for (const k of range(0, up.length / chunk)) {
+        out += reordered(up.slice(k * chunk, (k + 1) * chunk), s.d, 2);
+        out += reordered(gate.slice(k * chunk, (k + 1) * chunk), s.d, 2);
+    }
+    out += reordered(whole(tensor(all, `${p}mlp.down_proj.weight`)), f, 2);
+    out += whole(tensor(all, `model.per_layer_model_proj.weight_layer${i}`));
+    out += whole(tensor(all, `${p}inp_gate.weight`));
+    out += whole(tensor(all, `${p}per_layer_projection.weight`));
+    assert(out.length === projOffsets(s, kind)[9]);
+    return out;
+}
+
+/** Loads the model in `folder` onto the first NPU of this host. */
+export function load(folder: string): Model throws string {
+    const config = Json.parse(
+        string(sys.readFile(`${folder}/config.json`))
+    ).mapErr(
+        e => `config.json: ${e.message}`
+    );
+    const type = config.field("model_type").text();
+    if (type === "qwen3_5" || type === "qwen3_5_text") { return loadQwen(folder, config); }
+    if (type !== "gemma4" && type !== "gemma4_text") { throw `npullm: no NPU kernels for model_type ${type}`; }
+    const s = shapeOf(config);
+    const tok = Tokenizer.parse(string(sys.readFile(`${folder}/tokenizer.json`)));
+    let npu = Npu.open();
+    const layerBin = Amdxdna.xclbin(sys.readFile(`${folder}/xclbins/layer.xclbin`));
+    const headBin = Amdxdna.xclbin(sys.readFile(`${folder}/xclbins/lm_head.xclbin`));
+    const first = npu.load({ pdi: layerBin.pdis[0], ctrl: layerCode(s, 0, 1) });
+    let layer: Vec<Program> = [first];
+    for (const kind of range(1, 4)) { layer.push(Npu.variant(first, layerCode(s, kind, 1))); }
+    const head = npu.load({ pdi: headBin.pdis[0], ctrl: headCode(s) });
+
+    const all = Safetensors.storedIn(`${folder}/model.q4nx`);
+    const x = npu.buffer((3 * s.d + 8191) / 8192 * 8192 * 2);
+    npu.upload(x, whole(tensor(all, "model.norm.weight")), s.d * 2);
+    const pliNorm = whole(tensor(all, "model.per_layer_proj_norm.weight"));
+    let proj: Vec<Buffer> = []; let rms: Vec<Buffer> = []; let rope: Vec<Buffer> = []; let kv: Vec<Buffer> = [];
+    let hostNorms: Vec<bytes> = []; let scales: Vec<f64> = [];
+    for (const i of range(0, s.layers)) {
+        const kind = kindOf(s, i); const p = `model.layers.${i}.`;
+        const w = projOf(all, s, i);
+        const pb = npu.buffer(w.length); npu.upload(pb, w); proj.push(pb);
+        let norms: bytes = b"";
+        for (
+            const n of [
+                "input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"
+            ]
+        ) {
+            norms += whole(tensor(all, `${p}${n}.weight`));
+        }
+        const rb = npu.buffer(norms.length); npu.upload(rb, norms); rms.push(rb);
+        const at = ropeOffsets(s, kind);
+        const ob = npu.buffer(at[8] * 2);
+        const qNorm = whole(tensor(all, `${p}self_attn.q_norm.weight`));
+        const kNorm = whole(tensor(all, `${p}self_attn.k_norm.weight`));
+        const post = whole(tensor(all, `${p}post_layernorm.weight`));
+        const scale = whole(tensor(all, `${p}layer_output_scale.weight`));
+        npu.upload(ob, qNorm, at[1] * 2); npu.upload(ob, kNorm, at[2] * 2); npu.upload(ob, pliNorm, at[4] * 2);
+        npu.upload(ob, post, at[5] * 2); npu.upload(ob, scale, at[6] * 2);
+        rope.push(ob);
+        hostNorms.push(norms + qNorm + kNorm + post); scales.push(Math.bf16Value(scale.readU16LE(0)));
+        if ((kind & 2) === 0) { kv.push(npu.buffer(kvElements(s, kind) * 2)); }
+    }
+    const lmHead = npu.buffer(q41(s.d, s.padded));
+    npu.upload(lmHead, reordered(whole(tensor(all, "lm_head.weight")), s.d, 4));
+    const logits = npu.buffer(s.padded * 2);
+    let stops: Vec<i64> = [1];
+    for (const name of ["<eos>", "<turn|>"]) {
+        match (tok.id(name)) { Option.some(id) => { stops.push(id); } Option.none => {} }
+    }
+    let embed: Vec<Stored> = [];
+    for (const name of ["model.embed_tokens.weight", "model.embed_tokens.weight.scale", "model.per_layer_token_embd.weight",
+        "model.per_layer_token_embd.weight.scale"]) {
+            embed.push(tensor(all, name));
+        }
+    const prompt = passOf(npu, folder, all, s, hostNorms, scales, pliNorm);
+    let commands: Vec<Command> = [];
+    for (const _ of range(0, s.layers)) { commands.push(npu.command()); }
+    let m: Model = {
+        shape: s,
+        npu: npu,
+        layer: layer,
+        head: head,
+        commands: commands,
+        x: x,
+        proj: proj,
+        rms: rms,
+        rope: rope,
+        kv: kv,
+        lmHead: lmHead,
+        logits: logits, prompt: prompt, qwen: undefined, embed: embed, tokenizer: tok, stops: stops, length: 0,
+    };
+    return m;
+}
+
+/** Qwen3.5's two attention paths share one layer firmware and the common device session. */
+function loadQwen(folder: string, config: Json.Json): Model throws string {
+    const q = Qwen.shapeOf(config);
+    const s: Sizes = { d: q.d, layers: q.layers, ffn: q.f, pli: 0, heads: q.heads, kvHeads: q.kvHeads, dh: q.dh,
+        swaDh: 0, window: 0, period: q.period, shared: 0, vocab: q.vocab, padded: q.padded, softcap: 0.0,
+        wide: false, maxL: q.max, family: "qwen3_5" };
+    const tok = Tokenizer.parse(string(sys.readFile(`${folder}/tokenizer.json`)));
+    const all = Safetensors.storedIn(`${folder}/model.q4nx`);
+    let npu = Npu.open();
+    const first = npu.load({ pdi: Amdxdna.xclbin(sys.readFile(`${folder}/xclbins/layer.xclbin`)).pdis[0], ctrl: Qwen.layerCode(q, true, false, 1) });
+    const layer = [first, Npu.variant(first, Qwen.layerCode(q, false, true, 1)),
+        Npu.variant(first, Qwen.layerCode(q, false, false, 1)), Npu.variant(first, Qwen.parameters(1))];
+    const head = npu.load({ pdi: Amdxdna.xclbin(sys.readFile(`${folder}/xclbins/lm_head.xclbin`)).pdis[0], ctrl: Qwen.headCode(q) });
+    const x = npu.buffer(q.d * 4); npu.upload(x, whole(tensor(all, "model.norm.weight")), q.d * 2);
+    let proj: Vec<Buffer> = []; let rms: Vec<Buffer> = []; let rope: Vec<Buffer> = []; let kv: Vec<Buffer> = [];
+    let commands: Vec<Command> = [];
+    for (const i of range(0, q.layers)) {
+        const p = `model.layers.${i}.`; const full = (i + 1) % q.period === 0;
+        const w = Qwen.projections(all, q, i); const pb = npu.buffer(w.length); npu.upload(pb, w); proj.push(pb);
+        const norms = whole(tensor(all, `${p}input_layernorm.weight`)) + whole(tensor(all, `${p}post_attention_layernorm.weight`));
+        const rb = npu.buffer(norms.length); npu.upload(rb, norms); rms.push(rb);
+        let small: bytes = b"";
+        if (full) {
+            small = new Array(q.rotary * 2).fill(0u);
+            small += whole(tensor(all, `${p}self_attn.q_norm.weight`)) + whole(tensor(all, `${p}self_attn.k_norm.weight`));
+        } else { small = Qwen.recurrent(all, q, i); }
+        const ob = npu.buffer(small.length); npu.upload(ob, small); rope.push(ob);
+        const cache = full ? q.max * q.kv * 4 : (2 * q.k + q.v) * (q.conv - 1) * 2 + q.vh * q.key * q.value * 4;
+        const kb = npu.buffer(cache); npu.upload(kb, new Array(cache).fill(0u)); kv.push(kb);
+        commands.push(npu.command());
+    }
+    const hw = Qwen.headWeights(all, q); const lmHead = npu.buffer(hw.length); npu.upload(lmHead, hw);
+    const logits = npu.buffer(q.padded * 2);
+    let stops: Vec<i64> = [];
+    for (const name of ["<|endoftext|>", "<|im_end|>"]) { const id = tok.id(name); if (id !== undefined) { stops.push(id); } }
+    return { shape: s, npu, layer, head, commands, x, proj, rms, rope, kv, lmHead, logits, qwen: q, prompt: undefined,
+        embed: [tensor(all, "model.embed_tokens.weight")], tokenizer: tok, stops, length: 0 };
+}
+
+/** One Qwen token: the recurrent layers stream on chip, each fourth layer writes the shared hidden state. */
+function Model.qwenStep(self: mut Model, id: i64): Vec<f32> throws string {
+    const q = self.qwen!; const length = self.length + 1;
+    if (id < 0 || id >= q.vocab || length > q.max) { throw "npullm: Qwen token or position outside the model"; }
+    self.npu.upload(self.x, self.embed[0].bytes(id * q.d, q.d));
+    let table: bytes = b""; let sin: bytes = b"";
+    for (const f of frequencies(q.theta, q.rotary)) {
+        const angle = f64(self.length) * f;
+        writeU16LE(table, Math.bf16Bits(Math.cos(angle))); writeU16LE(sin, Math.bf16Bits(Math.sin(angle)));
+    }
+    table += sin;
+    for (const i of range(0, q.layers)) { if ((i + 1) % q.period === 0) { self.npu.upload(self.rope[i], table); } }
+    self.layer[0] = Npu.recoded(self.layer[0], Qwen.layerCode(q, true, false, length));
+    self.layer[3] = Npu.recoded(self.layer[3], Qwen.parameters(length));
+    Npu.run(self.layer[3], [OPCODE], []);
+    let point = 0u;
+    for (const i of range(0, q.layers)) {
+        const kind = (i + 1) % q.period === 0 ? 0 : i % q.period === 0 ? 1 : 2;
+        const bos = [self.x, self.proj[i], self.rms[i], self.rope[i], self.kv[i]];
+        point = Npu.submit(self.layer[kind], self.commands[i], [OPCODE].concat(bos.map(b => i64(b.at))), bos);
+    }
+    Npu.finish(self.layer[0], point, self.commands);
+    const hb = [self.logits, self.lmHead, self.x];
+    Npu.run(self.head, [OPCODE].concat(hb.map(b => i64(b.at))), hb);
+    self.length = length;
+    return self.scores();
+}
+
+/** Row `id` of a q8_0 table (int8 values, one f32 scale per 32) as bf16 bytes. */
+function dequantized(values: Stored, scales: Stored, id: i64): bytes throws string {
+    const n = values.shape[1]; const groups = scales.shape[1];
+    const q = values.bytes(id * n, n);
+    const sc = scales.bytes(id * groups, groups);
+    let out: bytes = b"";
+    for (const g of range(0, groups)) {
+        const k = sc.readF32LE(g * 4);
+        for (const j of range(g * 32, g * 32 + 32)) {
+            const v = i64(q[j]); writeU16LE(out, Math.bf16Bits(f64(v >= 128 ? v - 256 : v) * k));
+        }
+    }
+    return out;
+}
+
+/** Frequency j's angle a position, in a head of `dh`: a local layer turns all frequencies at base 10000; a global
+ * layer turns only its first quarter at base 1e6 (partial rotary factor 0.25), the rest at angle 0. */
+function rate(dh: i64, global: bool, j: i64): f64 {
+    if (global) { return j < dh / 8 ? frequency(1e6, dh, j) : 0.0; }
+    return frequency(10000.0, dh, j);
+}
+/** The rotary table of a head of `dh` at `position`: cos then sin of each of the first `dh` / 2 frequencies, bf16.
+ * Each frequency's angle is position times rate. */
+function rotary(dh: i64, global: bool, position: i64): bytes {
+    let cos: bytes = b""; let sin: bytes = b"";
+    for (const j of range(0, dh / 2)) {
+        const angle = f64(position) * rate(dh, global, j);
+        writeU16LE(cos, Math.bf16Bits(Math.cos(angle))); writeU16LE(sin, Math.bf16Bits(Math.sin(angle)));
+    }
+    return cos + sin;
+}
+
+/** Runs token `id` at the next position and returns its logits, the vocabulary's. */
+export function Model.step(self: mut Model, id: i64): Vec<f32> throws string {
+    if (self.qwen !== undefined) { return self.qwenStep(id); }
+    const s = self.shape; const position = self.length; const length = position + 1;
+    // The embedding goes to the state and to the third slot (the first embedding); each layer's PLI row to its rope buffer.
+    const e = dequantized(self.embed[0], self.embed[1], id);
+    self.npu.upload(self.x, e); self.npu.upload(self.x, e, 2 * s.d * 2);
+    const pli = dequantized(self.embed[2], self.embed[3], id);
+    const tables = [rotary(s.swaDh, false, position), rotary(s.dh, true, position)];
+    for (const i of range(0, s.layers)) {
+        const kind = kindOf(s, i); const at = ropeOffsets(s, kind);
+        self.npu.upload(self.rope[i], tables[kind & 1]);
+        self.npu.upload(self.rope[i], pli.slice(i * s.pli * 2, (i + 1) * s.pli * 2), at[3] * 2);
+    }
+    for (const kind of range(0, 4)) {
+        self.layer[kind] = Npu.recoded(self.layer[kind], layerCode(s, kind, length));
+    }
+    // A shared layer uses the cache of the last unshared layer of its kind.
+    const own = s.layers - s.shared;
+    const lastGlobal = (own / s.period) * s.period - 1;
+    const lastSwa = own - 1 === lastGlobal ? own - 2 : own - 1;
+    // The layers queue at once, each in its own command buffer, and the CPU waits once for the last.
+    let point = 0u;
+    for (const i of range(0, s.layers)) {
+        const kind = kindOf(s, i);
+        const cache = (kind & 2) === 0 ? self.kv[i] : self.kv[(kind & 1) !== 0 ? lastGlobal : lastSwa];
+        const bos = [self.x, self.proj[i], self.rms[i], self.rope[i], cache];
+        point = Npu.submit(self.layer[kind], self.commands[i], [OPCODE].concat(bos.map(b => i64(b.at))), bos);
+    }
+    Npu.finish(self.layer[0], point, self.commands);
+    const hb = [self.logits, self.lmHead, self.x];
+    Npu.run(self.head, [OPCODE].concat(hb.map(b => i64(b.at))), hb);
+    self.length = length;
+    return self.scores();
+}
+
+/** The logits the lm_head left, the vocabulary's. */
+function Model.scores(self: Model): Vec<f32> {
+    const s = self.shape; const got = self.npu.download(self.logits, s.vocab * 2);
+    let logits: Vec<f32> = new Array(s.vocab).fill(0.0);
+    for (const i of range(0, s.vocab)) { logits[i] = Math.bf16Value(got.readU16LE(i * 2)); }
+    return logits;
+}
+
+/** Reads `ids` from position `at` (the cache holds the tokens before it) and returns the logits after the last, the
+ * vocabulary's: passes of up to PASS_TOKENS tokens, then a rest of fewer than PASS_MIN tokens one at a time. */
+export function Model.read(self: mut Model, at: i64, ids: Vec<i64>): Vec<f32> throws string {
+    if (ids.length === 0 || at > self.length || at + ids.length > self.shape.maxL) {
+        throw `npullm: no read of ${ids.length} tokens at ${at} (${self.length} cached)`;
+    }
+    if (self.qwen !== undefined) {
+        // Recurrent state cannot rewind to an earlier nonzero position without replaying its tokens.
+        if (at !== self.length && at !== 0) { throw "npullm: Qwen recurrent state reads append or restart at zero"; }
+        if (at === 0) { for (const cache of self.kv) { self.npu.upload(cache, new Array(cache.size).fill(0u)); } }
+        self.length = at;
+        let out: Vec<f32> = [];
+        for (const id of ids) { out = self.qwenStep(id); }
+        return out;
+    }
+    self.length = at;
+    let logits: Vec<f32> = []; let i: i64 = 0;
+    while (ids.length - i >= PASS_MIN) {
+        const n = Math.minI64(PASS_TOKENS, ids.length - i);
+        logits = self.pass(ids.slice(i, i + n)); i += n;
+    }
+    for (const id of ids.slice(i, ids.length)) { logits = self.step(id); }
+    return logits;
+}
+
+// The prompt pass (prefill): every prompt token at once, with FastFlowLM's prefill kernels. dequant.xclbin turns a
+// layer's Q41 projections into bf16, mm.xclbin multiplies the tokens by them, attn.xclbin and swa.xclbin attend over the
+// cache, and vision_mm.xclbin runs the bf16 PLI projections; the CPU does the norms, the rotary step and the products.
+// The rows are positions from a multiple of 128 (CHUNK_ROWS) before the first new token, padded to a multiple of 256.
+
+/** A bf16 matrix-multiply kernel: C (M by N, row-major) = A (M by K, row-major) times B, whose columns come in groups of
+ * `n`, each group n by K, row-major. `m`, `k` and `n` are a core's tile; `args` are the kernel arguments of A, B and C;
+ * `clamp` says that the run-time parameters end with an output clamp. */
+export type Mm = { m: i64; k: i64; n: i64; args: Vec<i64>; clamp: bool; };
+/** The kernel of the language model's projections. */
+export function lmMm(): Mm { return { m: 64, k: 512, n: 128, args: [1, 2, 0], clamp: false }; }
+function pliMm(): Mm { return { m: 128, k: 256, n: 64, args: [0, 1, 2], clamp: true }; }
+/** The activations an Mm applies to its output. */
+const LINEAR: i64 = 0;
+const GELU: i64 = 1;
+/** The core memory address of an Mm's run-time parameters, and the lock that releases them. */
+const MM_PARAMS: i64 = 4096;
+const MM_LOCK: i64 = 0x1F0A0;
+/** The run-time parameter of dequant.xclbin, and the Q41 rows its 8 columns take a round (128 each). */
+const DEQUANT_PARAM: i64 = 54272;
+const DEQUANT_ROWS: i64 = 128;
+/** The run-time parameters of the attention kernels: the first and last query positions and the window. */
+const MHA_BEGIN: i64 = 59520;
+const MHA_END: i64 = 11520;
+const MHA_WINDOW: i64 = 59552;
+const SWA_BEGIN: i64 = 61568;
+const SWA_END: i64 = 11904;
+const SWA_WINDOW: i64 = 61600;
+/** Rows of positions: the start of a prompt pass is a multiple of CHUNK_ROWS, its length of PASS_ROWS. */
+const CHUNK_ROWS: i64 = 128;
+/** The layers whose weights one round of dequant runs makes (each layer's weights are 128 MB of bf16 at most). */
+const DEQUANT_LAYERS: i64 = 4;
+const PASS_ROWS: i64 = 256;
+/** The most tokens one prompt pass takes; a longer prompt takes several. */
+const PASS_TOKENS: i64 = 1024;
+/** The fewest prompt tokens that take a prompt pass; fewer run one at a time. */
+const PASS_MIN: i64 = 16;
+
+/** The control code of `g` over A of `rows` by `inputs` and an output of `outputs` columns, with B from element `b` of its
+ * buffer and activation `act`. The 8 shim tiles each take a group of B columns and their C; the even ones also take the
+ * rows of A, 4 by m at a time; each queue holds two descriptors (ping-pong). */
+export function mmCode(g: Mm, rows: i64, inputs: i64, outputs: i64, b: i64, act: i64): bytes {
+    assert(rows % (4 * g.m) === 0 && inputs % g.k === 0 && outputs % g.n === 0);
+    const agg = Amdxdna.AGGRESSIVE_CACHE; const wide = 8 * g.n;
+    let t = Amdxdna.txn();
+    for (const row of range(2, 6)) {
+        for (const col of range(0, 8)) {
+            const core = (row << 4) | col;
+            t.write(core, MM_PARAMS, inputs / g.k); t.write(core, MM_PARAMS + 4, rows);
+            t.write(core, MM_PARAMS + 8, outputs); t.write(core, MM_PARAMS + 12, 0);
+            t.write(core, MM_PARAMS + 16, act);
+            if (g.clamp) {
+                t.write(core, MM_PARAMS + 20, 0); t.write(core, MM_PARAMS + 24, i64(f32Bits(-10000.0)));
+                t.write(core, MM_PARAMS + 28, i64(f32Bits(1000000.0)));
+            }
+            t.write(core, MM_LOCK, 1);
+        }
+    }
+    // Each stream's queue length and ping-pong descriptor on each shim tile.
+    let qa = new Array(8).fill(0); let qb = new Array(8).fill(0); let qc = new Array(8).fill(0);
+    let ba = new Array(8).fill(0); let bb = new Array(8).fill(0); let bc = new Array(8).fill(0);
+    const groups = (outputs + wide - 1) / wide; const last = (outputs % wide) / g.n;
+    for (const cb of range(0, groups)) {
+        for (const rb of range(0, rows / (4 * g.m))) {
+            for (const shim of range(0, 8)) {
+                const valid = last === 0 || cb < groups - 1 || shim < last;
+                if (shim % 2 === 0) {
+                    if (qa[shim] === 2) { t.wait(shim, Amdxdna.MM2S, 0); qa[shim] -= 1; }
+                    const a = (rb * 4 * g.m + shim / 2 * g.m) * inputs;
+                    t.strided(
+                        g.args[0],
+                        Amdxdna.MM2S,
+                        shim,
+                        ba[shim],
+                        0,
+                        a * 2,
+                        [1, inputs / g.k, g.m, g.k],
+                        [0, g.k, inputs, 1],
+                        2,
+                            -1, true, agg
+                    );
+                    qa[shim] += 1; ba[shim] = 1 - ba[shim];
+                }
+                if (valid) {
+                    if (qb[shim] === 2) { t.wait(shim, Amdxdna.MM2S, 1); qb[shim] -= 1; }
+                    t.copy(g.args[1], Amdxdna.MM2S, shim, 2 + bb[shim], 1, (b + (cb * wide + shim * g.n) * inputs) * 2,
+                        g.n * inputs * 2, -1, true, agg);
+                    qb[shim] += 1; bb[shim] = 1 - bb[shim];
+                    if (qc[shim] === 2) { t.wait(shim, Amdxdna.S2MM, 0); qc[shim] -= 1; }
+                    const c = cb * wide + rb * 4 * g.m * outputs + shim * g.n;
+                    t.strided(
+                        g.args[2],
+                        Amdxdna.S2MM,
+                        shim,
+                        14 + bc[shim],
+                        0,
+                        c * 2,
+                        [1, 1, 4 * g.m, g.n],
+                        [0, 0, outputs, 1],
+                        2,
+                            -1, true, Amdxdna.NORMAL_CACHE
+                    );
+                    qc[shim] += 1; bc[shim] = 1 - bc[shim];
+                }
+            }
+        }
+    }
+    let left: i64 = 0; for (const q of qc) { left = Math.maxI64(left, q); }
+    for (const _ of range(0, left)) {
+        for (const shim of range(0, 8)) {
+            if (qa[shim] > 0) { t.wait(shim, Amdxdna.MM2S, 0); qa[shim] -= 1; }
+            if (qb[shim] > 0) { t.wait(shim, Amdxdna.MM2S, 1); qb[shim] -= 1; }
+            if (qc[shim] > 0) { t.wait(shim, Amdxdna.S2MM, 0); qc[shim] -= 1; }
+        }
+    }
+    return t.code();
+}
+
+/** The control code of dequant.xclbin over the Q41 matrix at byte `offset` of the projection buffer (`inputs` columns,
+ * `outputs` rows): the bf16 matrix in groups of 128 rows, each 128 by `inputs`, row-major in pieces 512 wide (B of an Mm).
+ * `band` (0 none, 1 up, 2 gate) takes one matrix of the up and gate band, where they alternate every ROUND_ROWS rows. Each
+ * of the 8 shim tiles takes 128 rows a round. */
+export function dequantCode(offset: i64, inputs: i64, outputs: i64, band: i64): bytes {
+    const across = inputs / BLOCK_COLUMNS; const perGroup = DEQUANT_ROWS / BLOCK_ROWS * across * BLOCK;
+    const groups = outputs / DEQUANT_ROWS; const skip = ROUND_ROWS / BLOCK_ROWS * across * BLOCK;
+    let t = Amdxdna.txn();
+    for (const row of range(2, 6)) { for (const col of range(0, 8)) { t.write((row << 4) | col, DEQUANT_PARAM, 0); } }
+    let input = offset + (band === 2 ? skip : 0);
+    let queued = new Array(8).fill(0);
+    for (const round of range(0, (groups + 7) / 8)) {
+        const bd = (round % 2) * 8;
+        for (const col of range(0, 8)) {
+            const group = round * 8 + col;
+            if (group >= groups) { continue; }
+            // Two rows of blocks a column of blocks (the order of `reordered`), the columns in turn.
+            t.strided(
+                PROJ, Amdxdna.MM2S, col, bd, 0, input, [across, 2, 2 * BLOCK / 512, 512],
+                [2 * BLOCK, 2 * BLOCK * across, 512, 1], 1
+            );
+            input += perGroup;
+            if (band !== 0 && (group + 1) % (ROUND_ROWS / DEQUANT_ROWS) === 0) { input += skip; }
+            t.strided(
+                0, Amdxdna.S2MM, col, bd + 1, 0, group * DEQUANT_ROWS * inputs * 2,
+                [inputs / 512, 2, DEQUANT_ROWS, BLOCK_COLUMNS],
+                [DEQUANT_ROWS * 512, BLOCK_COLUMNS, 512, 1],
+                2,
+                    -1,
+                true,
+                Amdxdna.AGGRESSIVE_CACHE
+            );
+            queued[col] += 1;
+        }
+        for (const col of range(0, 8)) {
+            if (queued[col] === 2) { t.wait(col, Amdxdna.S2MM, 0); queued[col] -= 1; }
+        }
+    }
+    for (const col of range(0, 8)) { for (const _ of range(0, queued[col])) { t.wait(col, Amdxdna.S2MM, 0); } }
+    return t.code();
+}
+
+/** The control code of an attention kernel (attn.xclbin for a global layer, swa.xclbin for a sliding-window one) for the
+ * query rows of positions `begin` to `end` (multiples of CHUNK_ROWS): y (argument 0) gets each head's output from q
+ * (argument 1, the rows of the pass), and the k and v of the positions before go in from the prompt cache (argument 2:
+ * k of `maxL` positions, then v). A global kernel works two heads at a time on 2 groups of 4 columns, a sliding one four
+ * heads on 4 groups of 2; each takes 128 query rows a round. */
+export function attentionCode(s: Sizes, global: bool, begin: i64, end: i64): bytes {
+    assert(begin % CHUNK_ROWS === 0 && end % CHUNK_ROWS === 0);
+    const dh = global ? s.dh : s.swaDh; const dk = dh * s.kvHeads; const wide = dh * s.heads;
+    const units = global ? 2 : 4; const cols = 8 / units; const per = CHUNK_ROWS / cols;
+    const window = global ? end : s.window;
+    const params = global ? [MHA_BEGIN, MHA_END, MHA_WINDOW] : [SWA_BEGIN, SWA_END, SWA_WINDOW];
+    let t = Amdxdna.txn();
+    for (const row of range(2, 6)) {
+        for (const col of range(0, 8)) {
+            const core = (row << 4) | col;
+            t.write(core, params[0], begin); t.write(core, params[1], end); t.write(core, params[2], window);
+        }
+    }
+    const rounds = (end - begin) / CHUNK_ROWS;
+    // The shim tiles of a unit's q, and the one of the cache.
+    const kv = global ? 2 : 3;
+    for (const h of range(0, s.heads / units)) {
+        for (const round of range(0, rounds)) {
+            const q = begin + round * CHUNK_ROWS;
+            const first = Math.maxI64(q - window, 0); const length = q - first + CHUNK_ROWS;
+            const bd = (round % 2) * 8;
+            for (const u of range(0, units)) {
+                const head = h * units + u;
+                for (const col of range(0, cols)) {
+                    const y = head * dh + (round * CHUNK_ROWS + col * per) * wide;
+                    t.strided(
+                        0, Amdxdna.S2MM, u * cols + col, bd, 0, y * 2, [1, 1, per, dh], [0, 0, wide, 1], 2, -1, true
+                    );
+                }
+                // The 128 query rows in pieces of `per` rows, on both channels of the unit's first (and last) tile.
+                const at = head * dh + round * CHUNK_ROWS * wide;
+                for (const piece of range(0, CHUNK_ROWS / per)) {
+                    const tile = u * cols + (piece < 2 ? 0 : cols - 1);
+                    t.strided(
+                        1, Amdxdna.MM2S, tile, bd + 1 + piece, piece % 2, (at + piece * per * wide) * 2,
+                        [1, 1, per, dh], [0, 0, wide, 1], 2
+                    );
+                }
+            }
+            const kAt = first * dk;
+            for (const part of range(0, 2)) {
+                t.strided(
+                    2, Amdxdna.MM2S, kv, bd + (global ? 5 : 3) + part, part, (kAt + part * s.maxL * dk) * 2,
+                    [1, length / CHUNK_ROWS, CHUNK_ROWS, dh], [0, CHUNK_ROWS * dk, dk, 1], 2
+                );
+            }
+            if (round > 0) { for (const tile of range(0, 8)) { t.wait(tile, Amdxdna.S2MM, 0); } }
+        }
+        for (const tile of range(0, 8)) { t.wait(tile, Amdxdna.S2MM, 0); }
+    }
+    return t.code();
+}
+
+/** The control codes of a pass of `rows` rows that the row count decides: q, k, v and o of a sliding-window layer and of
+ * a global one, gate, up and down of the MLP and of the doubled MLP (Mm of mm.xclbin), and the PLI down, gate and up
+ * projections over the rows rounded up to 512 (Mm of vision_mm.xclbin). */
+function rowCodes(s: Sizes, rows: i64): Vec<bytes> {
+    const g = lmMm(); let out: Vec<bytes> = [];
+    for (const dh of [s.swaDh, s.dh]) {
+        const dq = dh * s.heads; const dk = dh * s.kvHeads;
+        out.push(mmCode(g, rows, s.d, dq, 0, LINEAR));
+        out.push(mmCode(g, rows, s.d, dk, s.d * dq, LINEAR));
+        out.push(mmCode(g, rows, s.d, dk, s.d * (dq + dk), LINEAR));
+        out.push(mmCode(g, rows, dq, s.d, 0, LINEAR));
+    }
+    for (const f of [s.ffn, s.wide ? 2 * s.ffn : s.ffn]) {
+        out.push(mmCode(g, rows, s.d, f, 0, GELU));
+        out.push(mmCode(g, rows, s.d, f, 0, LINEAR));
+        out.push(mmCode(g, rows, f, s.d, 0, LINEAR));
+    }
+    const p = pliMm(); const wide = (rows + 511) / 512 * 512;
+    out.push(mmCode(p, wide, s.d, s.layers * s.pli, 0, LINEAR));
+    out.push(mmCode(p, wide, s.d, s.pli, 0, GELU));
+    out.push(mmCode(p, wide, s.pli, s.d, s.pli * s.d, LINEAR));
+    return out;
+}
+
+/** The control codes of dequant.xclbin: for each layer kind, its q, k and v together, o, gate, up and down. */
+function dequantCodes(s: Sizes): Vec<bytes> {
+    let out: Vec<bytes> = [];
+    for (const kind of range(0, 4)) {
+        const at = projOffsets(s, kind); const dh = headOf(s, kind); const dq = dh * s.heads; const f = ffnOf(s, kind);
+        out.push(dequantCode(at[0], s.d, (kind & 2) !== 0 ? dq : dq + 2 * dh * s.kvHeads, 0));
+        out.push(dequantCode(at[3], dq, s.d, 0));
+        out.push(dequantCode(at[4], s.d, f, 2));
+        out.push(dequantCode(at[4], s.d, f, 1));
+        out.push(dequantCode(at[5], f, s.d, 0));
+    }
+    return out;
+}
+
+/** The programs and buffers of the prompt pass. `rows`, `start` and `stop` are the geometry the row and attention codes
+ * have now. The buffers: the rows of the pass (hidden state, q, k, v, attention output, gate, up, their product, PLI down,
+ * gate and product), the bf16 projections of the current layer (q, k and v; o; gate; up; down), the prompt caches of a
+ * sliding-window and a global layer, and the bf16 PLI projections. The host copies of each layer's norms: input, post
+ * attention, pre and post MLP, q, k, post PLI; and its output scale. */
+export type Pass = {
+    mm: Vec<Program>; dequant: Vec<Program>; attention: Vec<Program>; rows: i64; start: i64; stop: i64;
+    hidden: Buffer; q: Buffer; k: Buffer; v: Buffer; y: Buffer; gate: Buffer; up: Buffer; hid: Buffer;
+    pliDown: Buffer; pliGate: Buffer; pliHid: Buffer; w: Vec<Vec<Buffer>>; cache: Vec<Buffer>; pliDownW: Buffer;
+    pliW: Vec<Buffer>; norms: Vec<bytes>; scales: Vec<f64>; pliNorm: bytes;
+};
+
+/** The index in Pass.mm of the first code of a layer of `kind`: its attention, then its MLP. */
+function attentionOf(kind: i64): i64 { return (kind & 1) * 4; }
+function mlpOf(s: Sizes, kind: i64): i64 { return (kind & 2) !== 0 && s.wide ? 11 : 8; }
+const PLI_DOWN: i64 = 14;
+const PLI_GATE: i64 = 15;
+const PLI_UP: i64 = 16;
+
+/** 16 bf16 values of `d` from element `i`, as f32. */
+function bf16s(d: bytes, i: i64): f32x16 { return f32x16(u8x64(u32x16(u16x16(d, i * 2)) << 16u)); }
+
+/** Stores `v` as 16 bf16 values (rounded to nearest even) in `d` from element `i`. */
+function putBf16s(d: mut bytes, i: i64, v: f32x16): void {
+    const b = u32x16(u8x64(v));
+    d[i * 2] = u16x16((b + ((b >> 16u) & 1u) + 0x7FFFu) >> 16u);
+}
+
+/** Elements [from, from + count) of `x` normalized (root mean square, 1e-6) in groups of `group`, each times the `group`
+ * weights of `w` from element `at` (none when `w` is empty). */
+function normed(x: mut bytes, from: i64, count: i64, group: i64, w: bytes, at: i64): void {
+    for (let g = from; g < from + count; g += group) {
+        let sum = f32x16(0.0);
+        for (let i: i64 = 0; i < group; i += 16) { const v = bf16s(x, g + i); sum = fma(v, v, sum); }
+        const inv = f32x16(1.0 / Math.sqrt(f64(sum.reduceAdd()) / f64(group) + 1e-6));
+        for (let i: i64 = 0; i < group; i += 16) {
+            const v = bf16s(x, g + i);
+            putBf16s(x, g + i, w.length === 0 ? v * inv : bf16s(w, at + i) * v * inv);
+        }
+    }
+}
+
+/** `x` plus `y`, over elements [from, from + count). */
+function added(x: mut bytes, y: bytes, from: i64, count: i64): void {
+    for (let i = from; i < from + count; i += 16) { const v = bf16s(x, i) + bf16s(y, i); putBf16s(x, i, v); }
+}
+
+/** `x` times `k`, over elements [from, from + count). */
+function scaled(x: mut bytes, from: i64, count: i64, k: f64): void {
+    const m = f32x16(k);
+    for (let i = from; i < from + count; i += 16) { const v = bf16s(x, i) * m; putBf16s(x, i, v); }
+}
+
+/** Rows [from, from + rows) of `x` (`width` wide) times the rows of `y` (`yWidth` wide) from element `yAt` of each. */
+function multiplied(x: mut bytes, y: bytes, from: i64, rows: i64, width: i64, yWidth: i64, yAt: i64): void {
+    for (const r of range(from, from + rows)) {
+        for (let i: i64 = 0; i < width; i += 16) {
+            const v = bf16s(x, r * width + i) * bf16s(y, r * yWidth + yAt + i); putBf16s(x, r * width + i, v);
+        }
+    }
+}
+
+/** The rotary table of `rows` positions from `position` for a head of `dh`: the cos (`sine` false) or the sin of each
+ * angle of `rotary`, `dh` / 2 values a position. */
+function angles(dh: i64, global: bool, position: i64, rows: i64, sine: bool): Vec<f32> {
+    const half = dh / 2;
+    let out: Vec<f32> = new Array(rows * half).fill(0.0);
+    for (const j of range(0, half)) {
+        const turn = rate(dh, global, j);
+        for (const r of range(0, rows)) {
+            const angle = f64(position + r) * turn;
+            out[r * half + j] = sine ? Math.sin(angle) : Math.cos(angle);
+        }
+    }
+    return out;
+}
+
+/** The heads (`dh` wide) of rows [from, from + rows) of `x` (`width` wide): each normed with the weights of `w` from
+ * element `at`, then turned by the rotary tables `cos` and `sin` (angles, from row `from`). */
+function roped(
+    x: mut bytes, from: i64, rows: i64, width: i64, dh: i64, w: bytes, at: i64, cos: Vec<f32>, sin: Vec<f32>
+): void {
+    normed(x, from * width, rows * width, dh, w, at);
+    const half = dh / 2;
+    for (const r of range(0, rows)) {
+        for (let h = (from + r) * width; h < (from + r + 1) * width; h += dh) {
+            for (let j: i64 = 0; j < half; j += 16) {
+                const a = bf16s(x, h + j); const b = bf16s(x, h + half + j);
+                const c = f32x16(cos, r * half + j); const s = f32x16(sin, r * half + j);
+                putBf16s(x, h + j, a * c - b * s); putBf16s(x, h + half + j, a * s + b * c);
+            }
+        }
+    }
+}
+
+/** The rows of the largest pass (PASS_TOKENS tokens after up to CHUNK_ROWS - 1 rows of the positions before). */
+function passRows(): i64 { return (PASS_TOKENS + CHUNK_ROWS - 1 + PASS_ROWS - 1) / PASS_ROWS * PASS_ROWS; }
+
+/** The firmware image of xclbin `name` of `folder`. */
+function pdiOf(folder: string, name: string): bytes throws string {
+    return (Amdxdna.xclbin(sys.readFile(`${folder}/xclbins/${name}.xclbin`))).pdis[0];
+}
+
+/** The programs of firmware `pdi` with control codes `codes`. */
+function programsOf(npu: mut Session, pdi: bytes, codes: Vec<bytes>): Vec<Program> throws string {
+    let out: Vec<Program> = [npu.load({ pdi: pdi, ctrl: codes[0] })];
+    for (const i of range(1, codes.length)) { out.push(Npu.variant(out[0], codes[i])); }
+    return out;
+}
+
+/** Loads the prompt-pass kernels of `folder` on `npu`, with the bf16 PLI projections of `all` and the host norms. */
+function passOf(
+    npu: mut Session, folder: string, all: Vec<Stored>, s: Sizes, norms: Vec<bytes>, scales: Vec<f64>,
+    pliNorm: bytes
+): Pass throws string {
+    const codes = rowCodes(s, PASS_ROWS);
+    const mm = (programsOf(npu, pdiOf(folder, "mm"), codes.slice(0, PLI_DOWN))).concat(
+        programsOf(npu, pdiOf(folder, "vision_mm"), codes.slice(PLI_DOWN, codes.length))
+    );
+    const dequant = programsOf(npu, pdiOf(folder, "dequant"), dequantCodes(s));
+    const attention = [
+        (programsOf(npu, pdiOf(folder, "swa"), [attentionCode(s, false, 0, PASS_ROWS)]))[0],
+        (programsOf(npu, pdiOf(folder, "attn"), [attentionCode(s, true, 0, PASS_ROWS)]))[0]
+    ];
+    const rows = passRows(); const wide = (rows + 511) / 512 * 512; const f = s.wide ? 2 * s.ffn : s.ffn;
+    const dq = s.dh * s.heads; const dk = s.dh * s.kvHeads; const p = s.layers * s.pli;
+    let pliW: Vec<Buffer> = [];
+    for (const i of range(0, s.layers)) {
+        const w = (whole(tensor(all, `model.layers.${i}.inp_gate.weight_prefill`)))
+            +whole(tensor(all, `model.layers.${i}.per_layer_projection.weight_prefill`));
+        const b = npu.buffer(w.length); npu.upload(b, w); pliW.push(b);
+    }
+    const down = whole(tensor(all, "model.per_layer_model_proj.weight_prefill"));
+    const pliDownW = npu.buffer(down.length); npu.upload(pliDownW, down);
+    return {
+        mm: mm, dequant: dequant, attention: attention, rows: PASS_ROWS, start: 0, stop: PASS_ROWS,
+        hidden: npu.buffer(wide * s.d * 2), q: npu.buffer(rows * dq * 2), k: npu.buffer(rows * dk * 2),
+        v: npu.buffer(rows * dk * 2), y: npu.buffer(rows * dq * 2), gate: npu.buffer(rows * f * 2),
+        up: npu.buffer(rows * f * 2), hid: npu.buffer(rows * f * 2), pliDown: npu.buffer(wide * p * 2),
+        pliGate: npu.buffer(wide * s.pli * 2), pliHid: npu.buffer(wide * s.pli * 2),
+        w: weightSets(npu, s, dq, dk, f),
+        cache: [npu.buffer(s.maxL * 4 * s.swaDh * s.kvHeads), npu.buffer(s.maxL * 4 * dk)],
+        pliDownW: pliDownW, pliW: pliW, norms: norms, scales: scales, pliNorm: pliNorm,
+    };
+}
+
+/** The bf16 weight buffers of DEQUANT_LAYERS layers: q, k and v; o; gate; up; down. */
+function weightSets(npu: mut Session, s: Sizes, dq: i64, dk: i64, f: i64): Vec<Vec<Buffer>> throws string {
+    let out: Vec<Vec<Buffer>> = [];
+    for (const _ of range(0, DEQUANT_LAYERS)) {
+        out.push([
+            npu.buffer(s.d * (dq + 2 * dk) * 2), npu.buffer(dq * s.d * 2), npu.buffer(s.d * f * 2),
+            npu.buffer(s.d * f * 2), npu.buffer(f * s.d * 2)
+        ]);
+    }
+    return out;
+}
+
+/** Readies the codes of a pass over positions [start, stop). */
+function Pass.shape(self: mut Pass, s: Sizes, start: i64, stop: i64): void throws string {
+    if (stop - start !== self.rows) {
+        const codes = rowCodes(s, stop - start);
+        for (const i of range(0, codes.length)) { self.mm[i] = Npu.recoded(self.mm[i], codes[i]); }
+        self.rows = stop - start;
+    }
+    if (start !== self.start || stop !== self.stop) {
+        self.attention[0] = Npu.recoded(self.attention[0], attentionCode(s, false, start, stop));
+        self.attention[1] = Npu.recoded(self.attention[1], attentionCode(s, true, start, stop));
+        self.start = start; self.stop = stop;
+    }
+}
+
+/** Runs `programs` (of one firmware, so in order) on their `buffers` (in the order of the kernel's arguments) and waits
+ * once for all; an error names `what`. The runs take the command buffers of the decode path, which is idle meanwhile. */
+function Model.runs(self: Model, programs: Vec<Program>, buffers: Vec<Vec<Buffer>>, what: string): void throws string {
+    let point = 0u;
+    for (const j of range(0, programs.length)) {
+        const b = buffers[j];
+        point = Npu.submit(programs[j], self.commands[j], [OPCODE].concat(b.map(x => i64(x.at))), b);
+    }
+    try { Npu.finish(programs[0], point, self.commands.slice(0, programs.length)); } catch (e) {
+        throw `npullm: ${what}: ${e}`;
+    }
+}
+
+/** `rows` rows of `width` bf16 values: those of `data` from row `from` within zero rows (`from` before, the rest after). */
+function placed(data: bytes, from: i64, rows: i64, width: i64): bytes {
+    const before: bytes = new Array(from * width * 2).fill(0u);
+    const after: bytes = new Array((rows - from) * width * 2 - data.length).fill(0u);
+    return before + data + after;
+}
+
+/** Runs the tokens `ids` (at most PASS_TOKENS) at the next positions in one pass and returns the logits of the last. */
+export function Model.pass(self: mut Model, ids: Vec<i64>): Vec<f32> throws string {
+    if (self.qwen !== undefined) { return self.read(self.length, ids); }
+    const s = self.shape; const n = ids.length; const begin = self.length;
+    // The rows: from the multiple of CHUNK_ROWS at or before `begin` (`offset` rows of earlier positions), to a multiple
+    // of PASS_ROWS; the PLI rows to a multiple of 512.
+    const start = begin / CHUNK_ROWS * CHUNK_ROWS; const offset = begin - start;
+    const stop = start + (n + offset + PASS_ROWS - 1) / PASS_ROWS * PASS_ROWS;
+    const rows = stop - start; const wide = (rows + 511) / 512 * 512;
+    if (n > PASS_TOKENS || stop > s.maxL) { throw `npullm: no pass of ${n} tokens at ${begin}`; }
+    let prompt = self.prompt!;
+    prompt.shape(s, start, stop);
+    self.prompt = prompt;
+    const p = prompt;
+    const d = s.d; const pl = s.layers * s.pli; const at = offset * d; const count = n * d;
+    let embeds: bytes = b""; let plis: bytes = b"";
+    for (const id of ids) {
+        embeds += dequantized(self.embed[0], self.embed[1], id);
+        plis += dequantized(self.embed[2], self.embed[3], id);
+    }
+    let residual = placed(embeds, offset, wide, d);
+    let pli = placed(plis, offset, wide, pl);
+    // The PLI inputs of all layers: the embeddings' projection, scaled and normed, plus the PLI embeddings.
+    self.npu.upload(p.hidden, residual);
+    self.runs([p.mm[PLI_DOWN]], [[p.hidden, p.pliDownW, p.pliDown]], "PLI down");
+    let down = self.npu.download(p.pliDown, wide * pl * 2);
+    scaled(down, offset * pl, n * pl, 1.0 / Math.sqrt(f64(d)));
+    normed(down, offset * pl, n * pl, s.pli, p.pliNorm, 0);
+    added(pli, down, offset * pl, n * pl);
+    scaled(pli, offset * pl, n * pl, 1.0 / Math.sqrt(2.0));
+    // The host copies of the largest outputs, reused by every layer (gate and up: the prompt's rows, as wide as the MLP).
+    let o: bytes = new Array(rows * d * 2).fill(0u); let g: bytes = b""; let up: bytes = b"";
+    const tables = [
+        angles(s.swaDh, false, begin, n, false), angles(s.swaDh, false, begin, n, true),
+        angles(s.dh, true, begin, n, false), angles(s.dh, true, begin, n, true)
+    ];
+    for (const i of range(0, s.layers)) {
+        const kind = kindOf(s, i); const global = (kind & 1) !== 0; const skip = (kind & 2) !== 0;
+        const dh = headOf(s, kind); const dq = dh * s.heads; const dk = dh * s.kvHeads; const f = ffnOf(s, kind);
+        const norm = p.norms[i]; const a = attentionOf(kind); const m = mlpOf(s, kind);
+        if (i % DEQUANT_LAYERS === 0) {
+            // The weights of the next DEQUANT_LAYERS layers in one go: each change of kernel costs about 3 ms.
+            let programs: Vec<Program> = []; let buffers: Vec<Vec<Buffer>> = [];
+            for (const j of range(i, Math.minI64(i + DEQUANT_LAYERS, s.layers))) {
+                const q4 = self.proj[j]; const first = kindOf(s, j) * 5;
+                programs = programs.concat(p.dequant.slice(first, first + 5));
+                buffers = buffers.concat(p.w[j % DEQUANT_LAYERS].map(w => [w, q4]));
+            }
+            self.runs(programs, buffers, `dequant of layers from ${i}`);
+        }
+        const w = p.w[i % DEQUANT_LAYERS];
+        // Attention: q (and on an unshared layer k and v) of the normed state; the cache; o.
+        let h = residual.slice(0, rows * d * 2);
+        normed(h, at, count, d, norm, 0);
+        self.npu.upload(p.hidden, h);
+        const qkv = skip ? 1 : 3;
+        self.runs(p.mm.slice(
+            a, a + qkv
+        ), [
+            [p.q, p.hidden, w[0]], [p.k, p.hidden, w[0]], [p.v, p.hidden, w[0]]
+        ]
+                .slice(0, qkv), `q, k and v of layer ${i}`);
+        let q = self.npu.download(p.q, rows * dq * 2);
+        const cos = global ? tables[2] : tables[0]; const sin = global ? tables[3] : tables[1];
+        roped(q, offset, n, dq, dh, norm, 4 * d, cos, sin);
+        self.npu.upload(p.q, q);
+        const cache = p.cache[kind & 1];
+        if (!skip) {
+            // The new k and v go to the caches only.
+            let k = self.npu.download(p.k, rows * dk * 2);
+            roped(k, offset, n, dk, dh, norm, 4 * d + dh, cos, sin);
+            let v = self.npu.download(p.v, rows * dk * 2);
+            normed(v, offset * dk, n * dk, dh, b"", 0);
+            self.synced(cache, i, global, k.slice(offset * dk * 2, (offset + n) * dk * 2),
+                v.slice(offset * dk * 2, (offset + n) * dk * 2), begin, start);
+        }
+        self.runs([p.attention[kind & 1]], [[p.y, p.q, cache]], `attention of layer ${i}`);
+        self.runs([p.mm[a + 3]], [[p.hidden, p.y, w[1]]], `o of layer ${i}`);
+        self.npu.downloadInto(p.hidden, o);
+        normed(o, at, count, d, norm, d);
+        added(residual, o, at, count);
+        // The MLP: GELU(gate) times up, then down.
+        h = residual.slice(0, rows * d * 2);
+        normed(h, at, count, d, norm, 2 * d);
+        self.npu.upload(p.hidden, h);
+        self.runs(
+            p.mm.slice(m, m + 2), [[p.gate, p.hidden, w[2]], [p.up, p.hidden, w[3]]], `gate and up of layer ${i}`
+        );
+        // Only the prompt's rows move; each row of down depends on its own row of hid alone.
+        if (g.length !== n * f * 2) { g = new Array(n * f * 2).fill(0u); up = new Array(n * f * 2).fill(0u); }
+        self.npu.downloadInto(p.gate, g, offset * f * 2); self.npu.downloadInto(p.up, up, offset * f * 2);
+        multiplied(g, up, 0, n, f, f, 0);
+        self.npu.upload(p.hid, g, offset * f * 2);
+        self.runs([p.mm[m + 2]], [[p.hidden, p.hid, w[4]]], `down of layer ${i}`);
+        self.npu.downloadInto(p.hidden, o);
+        normed(o, at, count, d, norm, 3 * d);
+        added(residual, o, at, count);
+        // The per-layer input: GELU(gate of the state) times this layer's PLI input, projected up and normed.
+        self.npu.upload(p.hidden, residual);
+        self.runs([p.mm[PLI_GATE]], [[p.hidden, p.pliW[i], p.pliGate]], `PLI gate of layer ${i}`);
+        let pg = self.npu.download(p.pliGate, wide * s.pli * 2);
+        multiplied(pg, pli, offset, n, s.pli, pl, i * s.pli);
+        self.npu.upload(p.pliHid, pg);
+        self.runs([p.mm[PLI_UP]], [[p.pliHid, p.pliW[i], p.hidden]], `PLI up of layer ${i}`);
+        self.npu.downloadInto(p.hidden, o);
+        normed(o, at, count, d, norm, 4 * d + 2 * dh);
+        added(residual, o, at, count);
+        scaled(residual, at, count, p.scales[i]);
+    }
+    // The last token's state goes to the lm_head, as after a step.
+    self.npu.upload(self.x, residual.slice((at + count - d) * 2, (at + count) * 2));
+    const hb = [self.logits, self.lmHead, self.x];
+    Npu.run(self.head, [OPCODE].concat(hb.map(b => i64(b.at))), hb);
+    self.length = begin + n;
+    return self.scores();
+}
+
+/** Puts the new `k` and `v` rows (positions from `begin`) of unshared layer `i` into its cache and into the prompt cache
+ * `cache` (positions from `start` in place; the earlier ones copied from the layer's cache, which on a sliding-window
+ * layer is a ring of `window` positions, the ones before the window zero). */
+function Model.synced(
+    self: Model, cache: Buffer, i: i64, global: bool, k: bytes, v: bytes, begin: i64, start: i64
+): void {
+    const s = self.shape; const dk = (global ? s.dh : s.swaDh) * s.kvHeads; const row = dk * 2;
+    const own = self.kv[i]; const half = kvElements(s, kindOf(s, i)) / 2 * 2; const prompt = s.maxL * row;
+    const n = k.length / row;
+    if (global) {
+        if (begin > 0) {
+            self.npu.upload(cache, self.npu.download(own, begin * row), 0);
+            self.npu.upload(cache, self.npu.download(own, begin * row, half), prompt);
+        }
+        self.npu.upload(cache, k, begin * row); self.npu.upload(cache, v, prompt + begin * row);
+        self.npu.upload(own, k, begin * row); self.npu.upload(own, v, half + begin * row);
+        return;
+    }
+    const first = Math.maxI64(start - s.window, 0); const kept = Math.maxI64(begin - s.window, 0);
+    if (kept > first) {
+        const zero: bytes = new Array((kept - first) * row).fill(0u);
+        self.npu.upload(cache, zero, first * row); self.npu.upload(cache, zero, prompt + first * row);
+    }
+    for (const at of range(kept, begin)) {
+        const ring = at % s.window * row;
+        self.npu.upload(cache, self.npu.download(own, row, ring), at * row);
+        self.npu.upload(cache, self.npu.download(own, row, half + ring), prompt + at * row);
+    }
+    self.npu.upload(cache, k, begin * row); self.npu.upload(cache, v, prompt + begin * row);
+    for (const r of range(0, n)) {
+        const ring = (begin + r) % s.window * row;
+        self.npu.upload(own, k.slice(r * row, (r + 1) * row), ring);
+        self.npu.upload(own, v.slice(r * row, (r + 1) * row), half + ring);
+    }
+}

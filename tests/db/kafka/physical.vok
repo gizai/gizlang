@@ -1,0 +1,615 @@
+// Canonical physical Kafka publication, retry, restart and original-issuer cleanup.
+import {Dir} from "vok/system";
+import {expect} from "vok/test";
+import * as Memory from "vok/memory";
+import {resources, resourcePolicy, diskOf, Resources, ResourceContext, ResourcePolicy} from "../../../storage/disk.vok";
+import {Engine, StorageContext, storageContext, openRecoveryWithContext, detached} from "../../../db/core/engine.vok";
+import * as Catalog from "../../../db/core/catalog.vok";
+import {DbError} from "@vok/model/error";
+import * as Store from "../../../db/kafka/store.vok";
+import * as Dispatch from "../../../db/kafka/dispatch.vok";
+import * as Wire from "../../../db/kafka/protocol.vok";
+import * as Group from "../../../db/kafka/group.vok";
+import {produceBody} from "./idempotent.vok";
+
+function fetchRequest(topic: string, isolation: u64): Wire.Request {
+    let body = b"";
+    Wire.put32(body, -1);
+    Wire.put32(body, 0);
+    Wire.put32(body, 0);
+    Wire.put32(body, 1048576);
+    body.push(isolation);
+    Wire.put32(body, 1);
+    Wire.putText(body, topic);
+    Wire.put32(body, 1);
+    Wire.put32(body, 0);
+    Wire.put64(body, 0);
+    Wire.put32(body, 1048576);
+    return {key: 1, version: 4, correlation: 7, client: "physical", body: body};
+}
+function verifyPhysicalFetch(data: bytes, high: i64, stable: i64): bytes {
+    let response = Wire.reader(slice(data, 8, data.length));
+    expect(response.int32()).toBe(0);
+    expect(response.count(16)).toBe(1);
+    expect(response.text()).toBe("transactions");
+    expect(response.count(16)).toBe(1);
+    expect(response.int32()).toBe(0);
+    expect(response.int16()).toBe(0);
+    expect(response.int64()).toEqual(high);
+    expect(response.int64()).toEqual(stable);
+    expect(response.count(4096)).toBe(0);
+    const records = response.nullable()!;
+    expect(!response.bad && response.at === response.data.length).toBe(true);
+    return records;
+}
+
+/** OffsetCommit v2 of GROUP at GENERATION: OFFSET and METADATA for partitions 0 and 1 of "events" and partition 0 of
+ * "absent"; the error of each, in order. */
+function groupCommit(
+    engine: mut Engine,
+    groups: mut Group.Groups,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    group: string,
+    generation: i64,
+    member: string,
+    offset: i64,
+    metadata: string
+): string {
+    let body = b"";
+    Wire.putText(body, group);
+    Wire.put32(body, generation);
+    Wire.putText(body, member);
+    Wire.put64(body, -1);
+    Wire.put32(body, 2);
+    Wire.putText(body, "events");
+    Wire.put32(body, 2);
+    for (const partition of [0, 1]) {
+        Wire.put32(body, partition);
+        Wire.put64(body, offset);
+        Wire.putText(body, metadata);
+    }
+    Wire.putText(body, "absent");
+    Wire.put32(body, 1);
+    Wire.put32(body, 0); Wire.put64(body, offset); Wire.put16(body, -1);
+    const reply = groupCall(
+        engine, groups, {key: 8, version: 2, correlation: 4, client: "physical", body: body}, context, storage,
+        policy
+    );
+    let r = Wire.reader(slice(reply.data, 8, reply.data.length));
+    let codes: Vec<string> = [];
+    for (const t of range(0, r.count(16))) {
+        r.text();
+        for (const p of range(0, r.count(16))) { r.int32(); codes.push(`${r.int16()}`); }
+    }
+    expect(!r.bad && r.at === r.data.length).toBe(true);
+    return codes.join(" ");
+}
+/** OffsetFetch v1 of GROUP for partitions 0 and 1 of "events": "offset metadata error" of each, joined by "|". */
+function groupFetch(
+    engine: mut Engine, context: Dispatch.Context, storage: mut StorageContext, policy: ResourcePolicy,
+    group: string
+): string {
+    let body = b"";
+    Wire.putText(body, group);
+    Wire.put32(body, 1);
+    Wire.putText(body, "events");
+    Wire.put32(body, 2);
+    Wire.put32(body, 0);
+    Wire.put32(body, 1);
+    let r = Wire.reader(
+        call(
+            engine, {key: 9, version: 1, correlation: 5, client: "physical", body: body}, context, storage, policy
+        )
+    );
+    let out: Vec<string> = [];
+    expect(r.count(16)).toBe(1);
+    expect(r.text()).toBe("events");
+    for (const p of range(0, r.count(16))) {
+        r.int32();
+        const offset = r.int64(); const metadata = r.text(); const error = r.int16();
+        out.push(`${offset} ${metadata} ${error}`);
+    }
+    expect(!r.bad && r.at === r.data.length).toBe(true);
+    return out.join("|");
+}
+function call(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy
+): bytes {
+    let groups = Group.groups();
+    const reply = groupCall(engine, groups, request, context, storage, policy);
+    return slice(reply.data, 8, reply.data.length);
+}
+/** REQUEST as the server dispatches it with the coordinator's GROUPS: its reply, its grant closed and its commit synced. */
+function groupCall(
+    engine: mut Engine,
+    groups: mut Group.Groups,
+    request: Wire.Request,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy
+): Dispatch.Reply {
+    let held = Dispatch.dispatchWithContext(engine, request, context, groups, storage, policy);
+    const reply = held.read();
+    held.close(engine, storage);
+    engine.syncWithStorage(storage.pending);
+    return reply;
+}
+/** dispatchWithContext with a coordinator of no groups. */
+function dispatchOnce(
+    engine: mut Engine,
+    request: Wire.Request,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy
+): Catalog.Leased<Dispatch.Reply> throws DbError {
+    let groups = Group.groups();
+    return Dispatch.dispatchWithContext(engine, request, context, groups, storage, policy);
+}
+/** JoinGroup v1 of group "workers" as MEMBER on connection SLOT at NOW (WAITED: run again after a wait, OVER: at the end
+ * of the wait), taking PROTOCOLS of KIND: "parked" while it waits, else "error generation protocol leader member" and
+ * the members the leader learns, each with its metadata. */
+function joined(
+    engine: mut Engine,
+    groups: mut Group.Groups,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    member: string,
+    at: Vec<i64>,
+    kind: string,
+    protocols: Vec<string>
+): string {
+    let body = b"";
+    Wire.putText(body, "workers"); Wire.put32(body, at[3] > 0 ? at[3] : 10000); Wire.put32(body, 30000);
+    Wire.putText(body, member); Wire.putText(body, kind);
+    Wire.put32(body, protocols.length);
+    for (const p of protocols) { Wire.putText(body, p); Wire.putNullable(body, utf8(`${p}@${at[0]}`)); }
+    const asked: Dispatch.Context = { ...context, slot: at[0], now: at[1], waited: at[2] > 0, forceFetch: at[2] > 1 };
+    const reply = groupCall(
+        engine,
+        groups,
+        {key: 11, version: 1, correlation: 9, client: "physical", body: body},
+        asked,
+        storage,
+        policy
+    );
+    if (reply.parkMs > 0) { return "parked"; }
+    let r = Wire.reader(slice(reply.data, 8, reply.data.length));
+    const error = r.int16(); const generation = r.int32(); const protocol = r.text(); const leader = r.text();
+    const id = r.text(); let members: Vec<string> = [];
+    for (const i of range(0, r.count(16))) { const m = r.text(); members.push(`${m}=${string(r.nullable() ?? b"")}`); }
+    expect(!r.bad && r.at === r.data.length).toBe(true);
+    return `${error} ${generation} ${protocol} ${leader} ${id} [${members.join(",")}]`;
+}
+/** SyncGroup v1 of "workers" at GENERATION as MEMBER at NOW (WAITED, OVER as joined), with ASSIGNMENTS (member, then its
+ * assignment): "parked", or "error assignment". */
+function synced(
+    engine: mut Engine,
+    groups: mut Group.Groups,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    member: string,
+    at: Vec<i64>,
+    assignments: Vec<string>
+): string {
+    let body = b"";
+    Wire.putText(body, "workers"); Wire.put32(body, at[3]); Wire.putText(body, member);
+    Wire.put32(body, assignments.length / 2);
+    for (const k of range(0, assignments.length / 2)) {
+        Wire.putText(body, assignments[2 * k]); Wire.putNullable(body, utf8(assignments[2 * k + 1]));
+    }
+    const asked: Dispatch.Context = { ...context, slot: at[0], now: at[1], waited: at[2] > 0, forceFetch: at[2] > 1 };
+    const reply = groupCall(
+        engine,
+        groups,
+        {key: 14, version: 1, correlation: 9, client: "physical", body: body},
+        asked,
+        storage,
+        policy
+    );
+    if (reply.parkMs > 0) { return "parked"; }
+    let r = Wire.reader(slice(reply.data, 8, reply.data.length));
+    r.int32(); const error = r.int16(); const assignment = string(r.nullable() ?? b"");
+    expect(!r.bad && r.at === r.data.length).toBe(true);
+    return `${error} ${assignment}`;
+}
+/** Heartbeat v1 (LEAVE: LeaveGroup v1) of MEMBER of "workers" at GENERATION and NOW: its error. */
+function beat(
+    engine: mut Engine,
+    groups: mut Group.Groups,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    member: string,
+    generation: i64,
+    now: i64,
+    leave: bool
+): i64 {
+    let body = b"";
+    Wire.putText(body, "workers"); if (!leave) { Wire.put32(body, generation); } Wire.putText(body, member);
+    const asked: Dispatch.Context = { ...context, now: now, waited: false, forceFetch: false };
+    const reply = groupCall(
+        engine, groups, {key: leave ? 13 : 12, version: 1, correlation: 9, client: "physical", body: body}, asked,
+        storage, policy
+    );
+    let r = Wire.reader(slice(reply.data, 8, reply.data.length));
+    r.int32(); const error = r.int16();
+    expect(!r.bad && r.at === r.data.length).toBe(true);
+    return error;
+}
+/** A consumer group rebalances as members join, leave and miss their sessions, and its generation goes on from its
+ * record when the coordinator starts again. */
+function groupContracts(
+    engine: mut Engine, context: Dispatch.Context, storage: mut StorageContext, policy: ResourcePolicy
+): void {
+    let groups = Group.groups();
+    const t = 1000000; const both = ["range", "roundrobin"];
+    // [slot, now, 0 first run | 1 run again | 2 run at the wait's end, session or generation]
+    expect(joined(engine, groups, context, storage, policy, "", [1, t, 0, 0], "consumer", both))
+        .toBe("0 1 range physical-1 physical-1 [physical-1=range@1]");
+    expect(synced(engine, groups, context, storage, policy, "physical-1", [1, t, 0, 1], ["physical-1", "a1"]))
+        .toBe("0 a1");
+    expect(beat(engine, groups, context, storage, policy, "physical-1", 1, t + 10, false)).toBe(0);
+    // A second member starts a rebalance; the first learns of it by its heartbeat and joins again.
+    expect(joined(engine, groups, context, storage, policy, "", [2, t + 100, 0, 0], "consumer", ["roundrobin"]))
+        .toBe("parked");
+    expect(beat(engine, groups, context, storage, policy, "physical-1", 1, t + 150, false)).toBe(27);
+    expect(joined(engine, groups, context, storage, policy, "physical-1", [1, t + 200, 0, 0], "consumer", both))
+        .toBe("0 2 roundrobin physical-1 physical-1 [physical-1=roundrobin@1,physical-2=roundrobin@2]");
+    expect(joined(engine, groups, context, storage, policy, "", [2, t + 300, 1, 0], "consumer", ["roundrobin"]))
+        .toBe("0 2 roundrobin physical-1 physical-2 []");
+    expect(synced(engine, groups, context, storage, policy, "physical-2", [2, t + 310, 0, 2], [])).toBe("parked");
+    expect(
+        synced(
+            engine, groups, context, storage, policy, "physical-1", [1, t + 320, 0, 2],
+            ["physical-1", "a2", "physical-2", "b2"]
+        )
+    ).toBe("0 a2");
+    expect(synced(engine, groups, context, storage, policy, "physical-2", [2, t + 330, 1, 2], [])).toBe("0 b2");
+    // A member of the generation commits; an old generation and a stranger are refused.
+    const now = { ...context, now: t + 340 };
+    expect(groupCommit(engine, groups, now, storage, policy, "workers", 2, "physical-2", 7, "")).toBe("0 3 3");
+    expect(groupCommit(engine, groups, now, storage, policy, "workers", 1, "physical-2", 8, "")).toBe("22 22 22");
+    expect(groupCommit(engine, groups, now, storage, policy, "workers", 2, "nobody", 9, "")).toBe("25 25 25");
+    expect(groupCommit(engine, groups, now, storage, policy, "workers", -1, "", 9, "")).toBe("25 25 25");
+    expect(groupFetch(engine, context, storage, policy, "workers")).toBe("7  0|-1  3");
+    // Another kind of protocol, an unknown member and a session out of bounds are refused.
+    expect(joined(engine, groups, context, storage, policy, "", [3, t + 350, 0, 0], "connect", both))
+        .toBe("23 -1    []");
+    expect(joined(engine, groups, context, storage, policy, "ghost", [3, t + 350, 0, 0], "consumer", both))
+        .toBe("25 -1   ghost []");
+    expect(joined(engine, groups, context, storage, policy, "", [3, t + 350, 0, 100], "consumer", both))
+        .toBe("26 -1    []");
+    // A member leaves: the other joins alone, and takes its first protocol.
+    expect(beat(engine, groups, context, storage, policy, "physical-2", 0, t + 400, true)).toBe(0);
+    expect(beat(engine, groups, context, storage, policy, "physical-1", 2, t + 410, false)).toBe(27);
+    expect(joined(engine, groups, context, storage, policy, "physical-1", [1, t + 420, 0, 0], "consumer", both))
+        .toBe("0 3 range physical-1 physical-1 [physical-1=range@1]");
+    // A member that does not join again within the rebalance timeout leaves the next generation.
+    expect(joined(engine, groups, context, storage, policy, "", [3, t + 500, 0, 0], "consumer", both))
+        .toBe("parked");
+    expect(joined(engine, groups, context, storage, policy, "", [3, t + 30500, 2, 0], "consumer", both))
+        .toBe("0 4 range physical-3 physical-3 [physical-3=range@3]");
+    expect(beat(engine, groups, context, storage, policy, "physical-1", 4, t + 30510, false)).toBe(25);
+    // A member whose session ends without a heartbeat is gone.
+    expect(beat(engine, groups, context, storage, policy, "physical-3", 4, t + 30600, false)).toBe(0);
+    expect(beat(engine, groups, context, storage, policy, "physical-3", 4, t + 40601, false)).toBe(25);
+    // A coordinator that starts again goes on from the group's last generation.
+    let again = Group.groups();
+    expect(joined(engine, again, context, storage, policy, "", [4, t + 50000, 0, 0], "consumer", both))
+        .toBe("0 5 range physical-1 physical-1 [physical-1=range@4]");
+}
+/** InitProducerId of transactional id "producer": its producer id, at EPOCH. */
+function producerOf(
+    engine: mut Engine,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    epoch: i64
+): i64 {
+    let body = b"";
+    Wire.putText(body, "producer");
+    Wire.put32(body, 10000);
+    let r = Wire.reader(
+        call(
+            engine, {key: 22, version: 0, correlation: 5, client: "physical", body: body}, context, storage, policy
+        )
+    );
+    expect(r.int32()).toBe(0);
+    expect(r.int16()).toBe(0);
+    const id = r.int64();
+    expect(r.int16()).toEqual(epoch);
+    expect(!r.bad && r.at === r.data.length).toBe(true);
+    return id;
+}
+/** AddPartitionsToTxn of partition 0 of "transactions": its error. */
+function addPartitions(
+    engine: mut Engine,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    id: i64,
+    epoch: i64
+): i64 {
+    let body = b"";
+    Wire.putText(body, "producer");
+    Wire.put64(body, id);
+    Wire.put16(body, epoch);
+    Wire.put32(body, 1);
+    Wire.putText(body, "transactions");
+    Wire.put32(body, 1);
+    Wire.put32(body, 0);
+    let r = Wire.reader(
+        call(
+            engine, {key: 24, version: 0, correlation: 6, client: "physical", body: body}, context, storage, policy
+        )
+    );
+    expect(r.int32()).toBe(0);
+    expect(r.count(16)).toBe(1);
+    expect(r.text()).toBe("transactions");
+    expect(r.count(16)).toBe(1);
+    expect(r.int32()).toBe(0);
+    const error = r.int16();
+    expect(!r.bad && r.at === r.data.length).toBe(true);
+    return error;
+}
+/** EndTxn: its error. */
+function endTxn(
+    engine: mut Engine,
+    context: Dispatch.Context,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    id: i64,
+    epoch: i64,
+    commit: bool
+): i64 {
+    let body = b"";
+    Wire.putText(body, "producer");
+    Wire.put64(body, id);
+    Wire.put16(body, epoch);
+    if (commit) { body.push(1u); } else { body.push(0u); }
+    let r = Wire.reader(
+        call(
+            engine, {key: 26, version: 0, correlation: 7, client: "physical", body: body}, context, storage, policy
+        )
+    );
+    expect(r.int32()).toBe(0);
+    const error = r.int16();
+    expect(!r.bad && r.at === r.data.length).toBe(true);
+    return error;
+}
+
+export function physicalContracts(root: Dir): void {
+    root.makeDir("physical")!; const dir = root.sub("physical")!;
+    const policy = resourcePolicy(67108864, 1048576)!;
+    const issuer = Memory.create<Resources>(resources(policy.memory, policy.temporary, 256)!);
+    const baseline = Memory.load(issuer).usage();
+    let storage = storageContext(diskOf(dir), issuer, 4, 512)!;
+    let recovered = openRecoveryWithContext(storage, policy, true)!;
+    let engine = recovered.engine;
+    recovered.engine = detached();
+    const tenant = "physical-tenant";
+    const context: Dispatch.Context = {
+        host: "127.0.0.1",
+        port: 0,
+        tenant: tenant,
+        topic: "events",
+        forceFetch: true,
+        now: sys.time(),
+        slot: 0,
+        waited: false
+    };
+    let configured = Dispatch.configureWithContext(engine, tenant, "events", storage, policy)!;
+    expect(configured.read()!).toBe(true);
+    configured.close(engine, storage)!;
+    expect(() => configured.read()).toThrow();
+    let initialize = b""; Wire.put16(initialize, -1); Wire.put32(initialize, 1000);
+    let initialized = dispatchOnce(
+        engine,
+        {key: 22, version: 0, correlation: 1, client: "physical", body: initialize},
+        context,
+        storage,
+        policy
+    )!;
+    const allocated = initialized.read()!;
+    expect(allocated.committed && !allocated.close).toBe(true);
+    let response = Wire.reader(slice(allocated.data, 8, allocated.data.length));
+    expect(response.int32()).toBe(0);
+    expect(response.int16()).toBe(0);
+    const id = response.int64();
+    expect(response.int16()).toBe(0);
+    expect(id > 0 && !response.bad && response.at === response.data.length).toBe(true);
+    initialized.close(engine, storage)!;
+    engine.syncWithStorage(storage.pending)!;
+    const record: Wire.Record = {
+        key: b"key", value: b"binary\u0000value", timestamp: 17, headers: [{key: "header", value: undefined}]
+    };
+    const producer: Wire.ProducerBatch = {id: id, epoch: 0, sequence: 0};
+    const request: Wire.Request = {
+        key: 0, version: 3, correlation: 2, client: "physical", body: produceBody([record], producer)
+    };
+    let held = dispatchOnce(engine, request, context, storage, policy)!;
+    const first = held.read()!;
+    expect(first.committed && !first.close).toBe(true);
+    response = Wire.reader(slice(first.data, 8, first.data.length));
+    expect(response.count(16)).toBe(1);
+    expect(response.text()).toBe("events");
+    expect(response.count(16)).toBe(1);
+    expect(response.int32()).toBe(0);
+    expect(response.int16()).toBe(0);
+    expect(response.int64()).toBe(0);
+    held.close(engine, storage)!;
+    let reclosed = false;
+    try { held.close(engine, storage); } catch { reclosed = true; }
+    expect(reclosed).toBe(true);
+    engine.syncWithStorage(storage.pending)!;
+    engine.checkpointWithContext(storage)!;
+    engine.closeWithStorage(storage.pending)!;
+    storage.close(engine)!;
+    engine = detached();
+    expect(Memory.load(issuer).usage()).toEqual(baseline);
+    storage = storageContext(diskOf(dir), issuer, 4, 512)!;
+    recovered = openRecoveryWithContext(storage, policy, true)!;
+    engine = recovered.engine;
+    recovered.engine = detached();
+    held = dispatchOnce(engine, request, context, storage, policy)!;
+    expect(held.read()!.data).toEqual(first.data);
+    expect(held.read()!.committed).toBe(true);
+    held.close(engine, storage)!;
+    let tx = engine.begin();
+    let backing = Catalog.controlBacking(storage, 2)!;
+    const topic = Store.loadIn(engine, tx, tenant, "events", 0, backing)!;
+    const fetched = Store.fetchVisibleIn(
+        engine, tx, tenant, "events", 0, 0, 1048576, 4096, "uncommitted", backing
+    )!;
+    expect(topic.next).toBe(1);
+    expect(Wire.records(fetched.data)!).toEqual([record]);
+    engine.abandon(tx);
+    let output = Catalog.complete(() => true, backing, storage, tx, false)!;
+    output.close(engine, storage)!;
+    held = dispatchOnce(engine, request, context, storage, policy)!;
+    expect(held.read()!.data).toEqual(first.data);
+    held.close(engine, storage)!;
+    // Reserve all remaining credit. Refusal must neither open a pin nor stage a mutation.
+    let grants = ResourceContext.scoped(issuer);
+    const blocked = grants.reserve(grants.available() - 1024, 0)!;
+    const before = engine.clock;
+    const pins = engine.open.size();
+    let dispatchRefused = false;
+    try { dispatchOnce(engine, request, context, storage, policy); } catch { dispatchRefused = true; }
+    expect(dispatchRefused).toBe(true);
+    expect(engine.clock).toEqual(before);
+    expect(engine.open.size()).toEqual(pins);
+    grants.release(blocked)!;
+    configured = Dispatch.configureWithContext(engine, tenant, "transactions", storage, policy)!;
+    configured.close(engine, storage)!;
+    // A transactional producer on the wire: the broker is its coordinator; InitProducerId gives it an epoch, which a
+    // second one fences; AddPartitionsToTxn begins its transaction, Produce stages a batch, EndTxn publishes it.
+    let find = b"";
+    Wire.putText(find, "producer");
+    find.push(1u);
+    response = Wire.reader(
+        call(
+            engine, {key: 10, version: 1, correlation: 3, client: "physical", body: find}, context, storage, policy
+        )
+    );
+    expect(response.int32()).toBe(0);
+    expect(response.int16()).toBe(0);
+    expect(response.int16()).toBe(-1);
+    expect(response.int32()).toBe(0);
+    expect(response.text()).toBe("127.0.0.1");
+    expect(response.int32()).toBe(0);
+    expect(!response.bad && response.at === response.data.length).toBe(true);
+    let group = b"";
+    Wire.putText(group, "consumers");
+    group.push(0u);
+    response = Wire.reader(
+        call(
+            engine,
+            {key: 10, version: 1, correlation: 3, client: "physical", body: group},
+            context,
+            storage,
+            policy
+        )
+    );
+    expect(response.int32()).toBe(0);
+    expect(response.int16()).toBe(0);
+    // A consumer outside a generation commits its group's offsets and reads them back; a partition other than 0, a
+    // topic that does not exist and a member of a generation are refused, each alone.
+    let groups = Group.groups();
+    expect(groupCommit(engine, groups, context, storage, policy, "consumers", -1, "", 41, "at 41")).toBe("0 3 3");
+    expect(groupCommit(engine, groups, context, storage, policy, "consumers", 2, "member", 50, ""))
+        .toBe("25 25 25");
+    expect(groupFetch(engine, context, storage, policy, "consumers")).toBe("41 at 41 0|-1  3");
+    expect(groupCommit(engine, groups, context, storage, policy, "consumers", -1, "", 42, "")).toBe("0 3 3");
+    expect(groupFetch(engine, context, storage, policy, "consumers")).toBe("42  0|-1  3");
+    expect(groupFetch(engine, context, storage, policy, "others")).toBe("-1  0|-1  3");
+    groupContracts(engine, context, storage, policy);
+    const owner = producerOf(engine, context, storage, policy, 0);
+    expect(producerOf(engine, context, storage, policy, 1)).toEqual(owner);
+    expect(addPartitions(engine, context, storage, policy, owner, 0)).toBe(47);
+    expect(addPartitions(engine, context, storage, policy, owner, 1)).toBe(0);
+    expect(addPartitions(engine, context, storage, policy, owner, 1)).toBe(0);
+    let staged = b"";
+    Wire.putText(staged, "producer");
+    Wire.put16(staged, 1);
+    Wire.put32(staged, 1000);
+    Wire.put32(staged, 1);
+    Wire.putText(staged, "transactions");
+    Wire.put32(staged, 1);
+    Wire.put32(staged, 0);
+    const batch = Wire.transactionalBatch(0, [record], Wire.MAX_REQUEST, {id: owner, epoch: 1, sequence: 0})!;
+    Wire.put32(staged, batch.length);
+    staged += batch;
+    response = Wire.reader(
+        call(
+            engine,
+            {key: 0, version: 3, correlation: 4, client: "physical", body: staged},
+            context,
+            storage,
+            policy
+        )
+    );
+    expect(response.count(16)).toBe(1);
+    expect(response.text()).toBe("transactions");
+    expect(response.count(16)).toBe(1);
+    expect(response.int32()).toBe(0);
+    expect(response.int16()).toBe(0);
+    expect(response.int64()).toBe(0);
+    // An idempotent batch in a transactional Produce, or a transactional one in a plain Produce, is refused.
+    let plain = b"";
+    Wire.put16(plain, -1);
+    plain += slice(staged, 10, staged.length);
+    expect(() => Wire.produce(plain)).toThrow();
+    engine.syncWithStorage(storage.pending)!;
+    tx = engine.begin();
+    backing = Catalog.controlBacking(storage, 2)!;
+    const invisible = Store.fetchVisibleIn(
+        engine, tx, tenant, "transactions", 0, 0, 1048576, 4096, "committed", backing
+    )!;
+    expect(invisible.highWatermark).toBe(1);
+    expect(invisible.lastStableOffset).toBe(0);
+    expect(invisible.data).toEqual(b"");
+    engine.abandon(tx);
+    output = Catalog.complete(() => true, backing, storage, tx, false)!;
+    output.close(engine, storage)!;
+    held = dispatchOnce(
+        engine, fetchRequest("transactions", 1u), context, storage, policy
+    )!;
+    expect(verifyPhysicalFetch(held.read()!.data, 1, 0)).toEqual(b"");
+    held.close(engine, storage)!;
+    let invalid = fetchRequest("transactions", 2u); expect(() => Wire.fetch(invalid.body)).toThrow();
+    expect(endTxn(engine, context, storage, policy, owner, 1, true)).toBe(0);
+    expect(endTxn(engine, context, storage, policy, owner, 0, true)).toBe(47);
+    engine.syncWithStorage(storage.pending)!;
+    tx = engine.begin();
+    backing = Catalog.controlBacking(storage, 2)!;
+    const visible = Store.fetchVisibleIn(
+        engine, tx, tenant, "transactions", 0, 0, 1048576, 4096, "committed", backing
+    )!;
+    expect(visible.highWatermark).toBe(2);
+    expect(visible.lastStableOffset).toBe(2);
+    const batches = Wire.recordBatches(visible.data, 4096, 1048576)!;
+    expect(batches.length).toBe(2);
+    expect(batches[0].records).toEqual([record]);
+    expect(batches[1].marker!.committed).toBe(true);
+    engine.abandon(tx);
+    output = Catalog.complete(() => true, backing, storage, tx, false)!;
+    output.close(engine, storage)!;
+    held = dispatchOnce(
+        engine, fetchRequest("transactions", 1u), context, storage, policy
+    )!;
+    expect(verifyPhysicalFetch(held.read()!.data, 2, 2)).toEqual(visible.data);
+    held.close(engine, storage)!;
+    engine.closeWithStorage(storage.pending)!;
+    storage.close(engine)!;
+    expect(Memory.load(issuer).usage()).toEqual(baseline);
+    dir.dispose();
+}

@@ -1,0 +1,585 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/deepseek/dspark: DeepSeek-V4.1 official 3-layer DSpark block drafter (`mtp.0..2`).
+// Implements the exact DeepSeek-V4.1 DSpark forward equations:
+//   1. Target-layer stream-mean capture (`h.mean(dim=2)` entering `dspark_target_layer_ids = [37, 38, 39]`)
+//   2. Context projection (`main_x = main_norm(main_proj(concat(taps)))`) + 3-layer 128-pos BF16 KV ring write
+//   3. 3× DSparkBlock (`mtp.0..2`): Sinkhorn mHC + bidirectional SWA+block CSA2 attention (with `attn_sink` + inverse
+//      tail RoPE + grouped `wo_a -> wo_b`) + 128E topK=3 MoE (reusing `mhc.vok`, `flash.vok`, `gemm.vok`, WGMMA)
+//   4. Shared target `lm_head` + `DSparkMarkovHead` + `DSparkConfidenceHead` adaptive truncation (`block.vok:dsparkSelect`).
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import * as Memory from "vok/memory";
+import {} from "../../../tensor/kops.vok";
+import * as RowOps from "../../../netops/rows.vok";
+import {groupedLinear, linear, linears} from "../../gemm.vok";
+import {Dist, Sampling, draw} from "../../sample.vok";
+import {launchStreams} from "../../streams.vok";
+import {LOCAL} from "../../shape.vok";
+import {
+    DsparkModel, DsparkRuntime, Engine, F_H, Guess, LOG2E, Layer, Model,
+    W_CAND, W_DESC, W_MAP, W_P, W_PARTS, W_Q, W_X, W_Y,
+    addressAt, descLocal, descRope, descRows, embedded, ropeTable
+} from "../../state.vok";
+import {csa2RopeTailKernel, csa2RopeTailWarpKernel} from "./csa2.vok";
+import {launchSinkhornCollapse, launchSinkhornFfn, launchSinkhornPost, sinkhornPreNorm} from "./mhc.vok";
+
+/** Extra ring capacity beyond sliding window so rejected speculative rows never overwrite valid context `[p-win..p-1]`. */
+const DSPARK_RING_SLACK: i64 = 16;
+/** The least survival share of a draft tail that DSpark keeps: resident experts, and PCIe-tiered experts (a likely
+ * reject there costs cold-expert transfers). */
+const DSPARK_CONF_MIN: f64 = 0.25;
+const DSPARK_TIERED_CONF_MIN: f64 = 0.35;
+/** Bounded sub-engine batch rows for DSpark: at most `max(window, slots * block)` rows instead of full prefill. */
+export function dsparkDraftRows(slots: i64, block: i64, window: i64 = 128): i64 {
+    return Math.maxI64(window, Math.maxI64(1, slots) * Math.maxI64(2, block));
+}
+/** Device memory estimate (sub-engine scratch + ring/tap buffers) for DSpark budget planning. */
+export function dsparkEngineBytes(rows: i64, slots: i64, block: i64, window: i64 = 128): i64 {
+    const full = 5_368_709_120;
+    const dRows = dsparkDraftRows(slots, block, window);
+    const tapRows = rows > 0 ? Math.maxI64(dRows, rows) : Math.maxI64(dRows, 2048);
+    return Math.minI64(full, 256_000_000 + dRows * 1_572_864 + tapRows * 65_536);
+}
+
+/** DeepSeek-V4.1 DSpark speculative selector + adaptive confidence truncation:
+ * Combines base draft logits (`cand` top-K candidates per drafted slot) with `DSparkMarkovHead`
+ * (`markovEmbed[prev_tok]` @ `markovHead[cand_tok]`), scores each drafted step with `DSparkConfidenceHead`
+ * (`sigmoid(dot(confProj, concat(hidden, markovEmbed)))`), and truncates the draft block as soon as cumulative
+ * acceptance confidence falls below `confThreshold` (saving wasted verify tokens on low-confidence branches!). */
+export function dsparkSelect(
+    anchor: i64,
+    block: i64,
+    rank: i64,
+    cand: Vec<f32>,
+    hidden: Vec<f32>,
+    hiddenDim: i64,
+    markovEmbed: bytes,
+    markovHead: bytes,
+    confProj: Vec<f32>,
+    sampling: Sampling,
+    state: mut Vec<u64>,
+    confThreshold: f64 = 0.25,
+    top: i64 = 32,
+    drafts: i64 = 0,
+    rowOffset: i64 = 0
+): Vec<Guess> {
+    let out: Vec<Guess> = [];
+    let before = anchor;
+    let cumConf = 1.0;
+    const nDrafts = drafts > 0 ? drafts : block - 1;
+    for (const i of range(0, nDrafts)) {
+        const slotIdx = rowOffset + i;
+        const row = slotIdx * RowOps.CANDIDATE_ROW;
+        let ids: Vec<i64> = []; let values: Vec<f64> = [];
+        for (const c of range(0, RowOps.CANDIDATE_ROW / 2)) {
+            const v = f64(cand[row + 2 * c]);
+            if (!(v > -1.0e29)) { continue; }
+            if (values.length === top && v <= values[top - 1]) { continue; }
+            const id = i64(cand[row + 2 * c + 1]);
+            let at = values.length;
+            while (at > 0 && values[at - 1] < v) { at -= 1; }
+            if (values.length < top) { values.push(v); ids.push(id); }
+            for (let k = values.length - 1; k > at; k -= 1) { values[k] = values[k - 1]; ids[k] = ids[k - 1]; }
+            values[at] = v; ids[at] = id;
+        }
+        if (ids.length === 0) { break; }
+        // 1. DSparkMarkovHead: read prev token's rank-R BF16 embedding and add dot product with candidate head rows.
+        let mEmb: Vec<f64> = [];
+        let scores = values.slice(0, values.length);
+        if (rank > 0 && markovEmbed.length >= (before + 1) * 2 * rank && markovHead.length > 0) {
+            const eOff = before * 2 * rank;
+            for (const x of range(0, rank)) { mEmb.push(Math.bf16Value(markovEmbed.readU16LE(eOff + 2 * x))); }
+            for (const c of range(0, ids.length)) {
+                const hOff = ids[c] * 2 * rank;
+                if (hOff + 2 * rank > markovHead.length) { continue; }
+                let dot = 0.0;
+                for (const x of range(0, rank)) { dot += mEmb[x] * Math.bf16Value(markovHead.readU16LE(hOff + 2 * x)); }
+                scores[c] = scores[c] + dot;
+            }
+        }
+        // 2. Sample or argmax candidate token.
+        let pick: i64 = 0;
+        let q: Dist = { ids: [], weights: [] };
+        let softConf = 1.0;
+        if (sampling.temperature > 0.0) {
+            let most = scores[0]; for (const s of scores) { most = Math.max(most, s); }
+            let weights: Vec<f64> = []; let sumW = 0.0;
+            for (const s of scores) { const wv = Math.exp((s - most) / sampling.temperature); weights.push(wv); sumW += wv; }
+            q = { ids: ids, weights: weights };
+            pick = ids.indexOf(draw(q, state));
+            if (pick < 0) { pick = 0; }
+            if (sumW > 0.0) { softConf = weights[pick] / sumW; }
+        } else {
+            for (const c of range(1, scores.length)) { if (scores[c] > scores[pick]) { pick = c; } }
+            const most = scores[pick]; let sumW = 0.0;
+            for (const s of scores) { sumW += Math.exp(s - most); }
+            if (sumW > 0.0) { softConf = 1.0 / sumW; }
+        }
+        // 3. DSparkConfidenceHead directly predicts cumulative survival probability P(accepted >= i) (DeepSpec).
+        let stepConf = softConf;
+        let hasHeadConf = false;
+        if (confProj.length === hiddenDim + rank && hidden.length >= (slotIdx + 1) * hiddenDim && mEmb.length === rank) {
+            let logit = 0.0;
+            for (const j of range(0, hiddenDim)) { logit += f64(confProj[j]) * f64(hidden[slotIdx * hiddenDim + j]); }
+            for (const j of range(0, rank)) { logit += f64(confProj[hiddenDim + j]) * mEmb[j]; }
+            stepConf = Math.sigmoid(logit);
+            hasHeadConf = true;
+        }
+        const nextConf = cumConf * stepConf;
+        if (confThreshold > 0.0 && !(nextConf >= confThreshold)) { break; }
+        const token = ids[pick];
+        out.push({ token: token, q: q.ids.length > 0 ? q : { ids: [token], weights: [1.0] }, conf: stepConf });
+        cumConf = nextConf;
+        before = token;
+    }
+    return out;
+}
+
+// ---- 1. Target-Layer Stream-Mean Tap & Context KV Ring Kernels ------------------------------------------------------
+
+/** Computes `tapBuf[row * nTaps * dim + tapIdx * dim + c] = mean_{s=0..hc-1}(F_H[start + row, s, c]) / 256`.
+ * The uniform 1/256 pre-scale is mathematically invariant through `main_norm(main_proj(tapBuf))` (`RMSNorm`,
+ * `eps = 1e-20`) while preventing BOS-token massive activation spikes (> 65504) from overflowing F16 WGMMA. */
+export function streamMeanTapKernel(dim: i64, hc: i64, nTaps: i64, tapIdx: i64): Kernel {
+    let k = K.kernel("dspark_tap_mean", 256);
+    const out = k.buffer("out", K.E_F32);
+    const fh = k.buffer("fh", K.E_F32);
+    const startRow = k.scalar("start");
+    const row = k.gid(); const t = k.tid();
+    const invHc = k.float(1.0 / (256.0 * f64(hc)));
+    const hBase = k.mul(k.add(row, startRow), k.long(hc * dim));
+    const oBase = k.add(k.mul(row, k.long(nTaps * dim)), k.long(tapIdx * dim));
+    const c = k.repeat(t, k.long(dim), k.long(256));
+    let sum = k.float(0.0);
+    for (const s of range(0, hc)) {
+        sum = k.add(sum, k.load(fh, k.add(hBase, k.add(k.long(s * dim), c))));
+    }
+    k.store(out, k.add(oBase, c), k.mul(sum, invHc));
+    k.next();
+    return k;
+}
+
+/** RMSNorms `src[row, 0..hd-1]` with `w`, applies tail RoPE on `[hd-rd..hd)`, and stores BF16 into either
+ * `ring[((slot * layers + layer) * win + (pos % win)) * hd]` (`toRing = true`) or `blockKv[row * hd]` (`false`). */
+export function dsparkStoreKvKernel(
+    layers: i64, win: i64, hd: i64, rd: i64, eps: f64, interleaved: bool, toRing: bool
+): Kernel {
+    assert(hd % 4 === 0 && rd <= hd);
+    let k = K.kernel(toRing ? "dspark_ring_kv" : "dspark_block_kv", 256);
+    const dst = k.buffer("dst", K.E_BF16);
+    const src = k.buffer("src", K.E_F32);
+    const w = k.buffer("w", K.E_F32);
+    const rope = k.buffer("rope", K.E_F32);
+    const rows = toRing ? k.buffer("rows", K.E_F32) : -1;
+    const layerIdx = toRing ? k.scalar("layer") : -1;
+    const ropeStride = k.scalar("ropeStride");
+    const rowOff = toRing ? k.scalar("rowOff") : -1;
+    const sm = k.workgroup(K.E_F32, 8);
+    const xBuf = k.workgroup(K.E_F32, hd);
+    const row = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const srcBase = k.mul(row, k.long(hd));
+    const srcRow = toRing ? k.add(row, rowOff) : row;
+    const sumSq = k.variable(k.float(0.0));
+    const c = k.repeat(t, k.long(hd), k.long(256));
+    const v = k.load(src, k.add(srcBase, c));
+    k.sstore(xBuf, c, v);
+    k.set(sumSq, k.fma(v, v, k.get(sumSq)));
+    k.next();
+    const ws = k.warpSum(k.get(sumSq));
+    k.when(k.eq(lane, k.long(0))); k.sstore(sm, warp, ws); k.end();
+    k.barrier();
+    let tot = k.float(0.0);
+    for (const i of range(0, 8)) { tot = k.add(tot, k.sload(sm, k.long(i))); }
+    const sc = k.rmsScale(tot, hd, eps);
+    let dstBase = k.mul(row, k.long(hd));
+    if (toRing) {
+        const slot = k.to(K.I64, k.load(rows, k.mul(srcRow, k.long(2))));
+        const pos = k.to(K.I64, k.load(rows, k.add(k.mul(srcRow, k.long(2)), k.long(1))));
+        const ringPos = k.urem(pos, k.long(win));
+        dstBase = k.mul(k.add(k.mul(k.add(k.mul(slot, k.long(layers)), layerIdx), k.long(win)), ringPos), k.long(hd));
+    }
+    const tail0 = hd - rd;
+    const ropeBase = k.mul(srcRow, ropeStride);
+    // 1. Non-RoPE prefix `[0 .. tail0)`
+    const c0 = k.repeat(t, k.long(tail0), k.long(256));
+    k.store(dst, k.add(dstBase, c0), k.mul(k.mul(k.sload(xBuf, c0), sc), k.load(w, c0)));
+    k.next();
+    // 2. Tail RoPE `[tail0 .. hd)`
+    const half = rd / 2;
+    const p = k.repeat(t, k.long(half), k.long(256));
+    const i0 = interleaved ? k.add(k.long(tail0), k.mul(p, k.long(2))) : k.add(k.long(tail0), p);
+    const i1 = interleaved ? k.add(i0, k.long(1)) : k.add(i0, k.long(half));
+    const a0 = k.mul(k.mul(k.sload(xBuf, i0), sc), k.load(w, i0));
+    const a1 = k.mul(k.mul(k.sload(xBuf, i1), sc), k.load(w, i1));
+    const cv = k.load(rope, k.add(ropeBase, k.mul(p, k.long(2))));
+    const sv = k.load(rope, k.add(ropeBase, k.add(k.mul(p, k.long(2)), k.long(1))));
+    const rot = k.turned(a0, a1, cv, sv);
+    k.store(dst, k.add(dstBase, i0), rot[0]);
+    k.store(dst, k.add(dstBase, i1), rot[1]);
+    k.next();
+    return k;
+}
+
+// ---- 2. Bidirectional Context-Ring + Intra-Block MQA Attention Kernel (with attn_sink + Inverse Tail RoPE) ----------
+
+/** Workgroup `(row = seq * block + bi, head)`: 128 threads (4 warps), each thread owning `hd / 128` dims of `q` and `o`.
+ * Attends to `ctxLen` context keys in `ring[slot, layer, 0..ctxLen-1]` PLUS all `block` intra-block keys in
+ * `blockKv[seq*block .. seq*block + block - 1]` with learned `attn_sink[head]`, then applies inverse tail RoPE! */
+export function dsparkAttnKernel(
+    heads: i64, hd: i64, rd: i64, qStride: i64, scale: f64, layers: i64, win: i64, block: i64,
+    hasSink: bool, interleaved: bool, invRope: bool
+): Kernel {
+    assert(hd % 128 === 0 && rd <= hd);
+    const perT = hd / 128;
+    let k = K.kernel("dspark_attn", 128);
+    const out = k.buffer("out", K.E_F32);
+    const qBuf = k.buffer("q", K.E_F32);
+    const ring = k.buffer("ring", K.E_BF16);
+    const blockKv = k.buffer("blockKv", K.E_BF16);
+    const meta = k.buffer("meta", K.E_F32);
+    const rope = k.buffer("rope", K.E_F32);
+    const sink = hasSink ? k.buffer("sink", K.E_F32) : -1;
+    const layerIdx = k.scalar("layer");
+    const ropeStride = k.scalar("ropeStride");
+    const smW = k.workgroup(K.E_F32, 4);
+    const smO = k.workgroup(K.E_F32, hd);
+    const gid = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const row = k.udiv(gid, k.long(heads));
+    const head = k.urem(gid, k.long(heads));
+    const seq = k.udiv(row, k.long(block));
+    const slot = k.to(K.I64, k.load(meta, k.mul(seq, k.long(4))));
+    const anchorPos = k.to(K.I64, k.load(meta, k.add(k.mul(seq, k.long(4)), k.long(1))));
+    const ctxLen = k.to(K.I64, k.load(meta, k.add(k.mul(seq, k.long(4)), k.long(2))));
+    const ctxStart = k.sub(anchorPos, ctxLen);
+    const totalKeys = k.add(ctxLen, k.long(block));
+    const qBase = k.add(k.mul(row, k.long(qStride)), k.mul(head, k.long(hd)));
+    let qRegs: Vec<i64> = [];
+    let accRegs: Vec<i64> = [];
+    for (const j of range(0, perT)) {
+        qRegs.push(k.load(qBuf, k.add(qBase, k.add(t, k.long(128 * j)))));
+        accRegs.push(k.variable(k.float(0.0)));
+    }
+    const ringBase = k.mul(k.add(k.mul(slot, k.long(layers)), layerIdx), k.long(win * hd));
+    const blkBase = k.mul(k.mul(seq, k.long(block)), k.long(hd));
+    const scLog2 = k.float(scale * LOG2E);
+    const mVar = k.variable(hasSink ? k.mul(k.load(sink, head), k.float(LOG2E)) : k.float(-1.0e30));
+    const lVar = k.variable(hasSink ? k.float(1.0) : k.float(0.0));
+    const ki = k.repeat(k.long(0), totalKeys, k.long(1));
+    const isCtx = k.lt(ki, ctxLen);
+    let kVars: Vec<i64> = [];
+    for (const _ of range(0, perT)) { kVars.push(k.variable(k.float(0.0))); }
+    k.when(isCtx);
+    const rPos = k.urem(k.add(ctxStart, ki), k.long(win));
+    const rOff = k.add(ringBase, k.mul(rPos, k.long(hd)));
+    for (const j of range(0, perT)) { k.set(kVars[j], k.load(ring, k.add(rOff, k.add(t, k.long(128 * j))))); }
+    k.otherwise();
+    const bOff = k.add(blkBase, k.mul(k.sub(ki, ctxLen), k.long(hd)));
+    for (const j of range(0, perT)) { k.set(kVars[j], k.load(blockKv, k.add(bOff, k.add(t, k.long(128 * j))))); }
+    k.end();
+    let dot = k.float(0.0);
+    let kVals: Vec<i64> = [];
+    for (const j of range(0, perT)) {
+        const kv = k.get(kVars[j]);
+        kVals.push(kv);
+        dot = k.fma(qRegs[j], kv, dot);
+    }
+    const wDot = k.warpSum(dot);
+    k.when(k.eq(lane, k.long(0))); k.sstore(smW, warp, wDot); k.end();
+    k.barrier();
+    const sTot = k.add(k.add(k.sload(smW, k.long(0)), k.sload(smW, k.long(1))), k.add(k.sload(smW, k.long(2)), k.sload(smW, k.long(3))));
+    const score = k.mul(sTot, scLog2);
+    const mOld = k.get(mVar);
+    const mNew = k.max(mOld, score);
+    const alpha = k.exp2(k.sub(mOld, mNew));
+    const wt = k.exp2(k.sub(score, mNew));
+    k.set(mVar, mNew);
+    k.set(lVar, k.fma(k.get(lVar), alpha, wt));
+    for (const j of range(0, perT)) {
+        k.set(accRegs[j], k.fma(k.get(accRegs[j]), alpha, k.mul(wt, kVals[j])));
+    }
+    k.next();
+    const invL = k.div(k.float(1.0), k.max(k.get(lVar), k.float(1.0e-12)));
+    for (const j of range(0, perT)) {
+        k.sstore(smO, k.add(t, k.long(128 * j)), k.mul(k.get(accRegs[j]), invL));
+    }
+    k.barrier();
+    const outBase = k.add(k.mul(row, k.long(heads * hd)), k.mul(head, k.long(hd)));
+    const tail0 = invRope ? hd - rd : hd;
+    const c0 = k.repeat(t, k.long(tail0), k.long(128));
+    k.store(out, k.add(outBase, c0), k.sload(smO, c0));
+    k.next();
+    if (invRope) {
+        const half = rd / 2;
+        const ropeBase = k.mul(row, ropeStride);
+        const p = k.repeat(t, k.long(half), k.long(128));
+        const i0 = interleaved ? k.add(k.long(tail0), k.mul(p, k.long(2))) : k.add(k.long(tail0), p);
+        const i1 = interleaved ? k.add(i0, k.long(1)) : k.add(i0, k.long(half));
+        const o0 = k.sload(smO, i0); const o1 = k.sload(smO, i1);
+        const cv = k.load(rope, k.add(ropeBase, k.mul(p, k.long(2))));
+        const sv = k.neg(k.load(rope, k.add(ropeBase, k.add(k.mul(p, k.long(2)), k.long(1)))));
+        const rot = k.turned(o0, o1, cv, sv);
+        k.store(out, k.add(outBase, i0), rot[0]);
+        k.store(out, k.add(outBase, i1), rot[1]);
+        k.next();
+    }
+    return k;
+}
+
+// ---- 3. Target-Step Tap & Context Ring Maintenance ------------------------------------------------------------------
+
+/** Taps `h.mean(dim=2)` from `F_H[start..n)` right before target layer `layerIdx` if it is in `dspark.taps`. */
+export function dsparkTapLayer(parent: Engine, g: Gpu, layerIdx: i64, n: i64, start: i64 = 0): void {
+    const dsm = parent.model.dspark;
+    const rt = parent.dspark;
+    if (dsm === undefined || rt === undefined) { return; }
+    const tapIdx = dsm!.taps.indexOf(layerIdx);
+    const count = n - start;
+    if (tapIdx < 0 || count <= 0) { return; }
+    const a = parent.model.arch;
+    const nTaps = dsm!.taps.length;
+    const kTap = g.compile(`llm k_ds_t3 ${a.dim} ${a.hc} ${nTaps} ${tapIdx}`, (): Kernel => {
+        return streamMeanTapKernel(a.dim, a.hc, nTaps, tapIdx);
+    });
+    g.launch(kTap, count, 256, [rt!.tapBuf.address(), parent.flash.bufs[F_H].address(), u64(start)])!;
+}
+
+/** Projects concatenated target-layer stream means through `main_proj` -> `main_norm` and updates all 3 DSpark
+ * layers' 128-position BF16 sliding-window context KV rings for the current step's rows `[start..n)`. */
+export function dsparkWriteContext(parent: Engine, g: Gpu, n: i64, start: i64 = 0): void {
+    const dsm = parent.model.dspark;
+    const rt = parent.dspark;
+    const count = n - start;
+    if (dsm === undefined || rt === undefined || count <= 0) { return; }
+    const dm = Memory.load(dsm!.model);
+    const de = Memory.load(rt!.engine);
+    const da = dm.arch;
+    const P = de.device.work[W_P].address();
+    const rowsAt = addressAt(parent.device.work[W_DESC], descRows(parent.rows));
+    const pa = parent.model.arch;
+    const useLocal = pa.local.length > 0;
+    const ropeAt = addressAt(parent.device.work[W_DESC], useLocal ? descLocal(pa, parent.rows) : descRope(parent.rows));
+    const ropeStride = 2 * (useLocal ? pa.local.length : pa.rope.length);
+    const nLayers = dm.layers.length;
+    const ringCap = dsm!.window + DSPARK_RING_SLACK;
+    const kRing = g.compile(
+        `llm k_ds_r2 ${nLayers} ${ringCap} ${da.headDim} ${da.rotary} ${da.eps} ${da.interleaved}`,
+        (): Kernel => dsparkStoreKvKernel(nLayers, ringCap, da.headDim, da.rotary, da.eps, da.interleaved, true)
+    );
+    const chunkMax = Math.maxI64(1, Math.minI64(dsm!.window, de.rows));
+    for (let off: i64 = 0; off < count; off += chunkMax) {
+        const step = Math.minI64(chunkMax, count - off);
+        const tapAddr = rt!.tapBuf.address() + u64(4 * off * dsm!.taps.length * da.dim);
+        linear(de, g, dm.device[dsm!.mainProj], tapAddr, P, step, false);
+        RowOps.normRotateInto(
+            g, step, da.dim, da.eps, false, da.dim, 0, rt!.mainX.address(), P,
+            dm.deviceSmall[dsm!.mainNorm].address(), dm.signs[0].address(), de.device.work[W_MAP].address(), true
+        );
+        for (const l of range(0, nLayers)) {
+            const layer = dm.layers[l];
+            linear(de, g, dm.device[layer.kva], rt!.mainX.address(), P, step, false);
+            g.launch(kRing, step, 256, [
+                rt!.ring.address(), P, dm.deviceSmall[layer.kvan].address(), ropeAt, rowsAt,
+                u64(l), u64(ropeStride), u64(start + off)
+            ])!;
+        }
+    }
+}
+
+// ---- 4. 3-Layer DSpark Block Draft Forward + Markov/Confidence Selection --------------------------------------------
+
+/** Runs one DSpark layer's CSA2 SWA+block attention (`wq_a/b`, `wkv`, `dsparkAttnKernel`, grouped `wo_a -> wo_b`). */
+function launchDsparkLayerAttn(
+    de: Engine, dm: Model, dsm: DsparkModel, rt: DsparkRuntime, g: Gpu, l: i64, n: i64, ropeStride: i64
+): void {
+    const da = dm.arch; const layer = dm.layers[l];
+    const Y = de.device.work[W_Y].address(); const P = de.device.work[W_P].address();
+    const Q = de.device.work[W_Q].address(); const PARTS = de.device.work[W_PARTS].address();
+    const hd = da.headDim; const rd = da.rotary;
+    const fuseQa = de.device.work[W_Q].count >= n * dm.linearWidth(layer.qa);
+    if (fuseQa) {
+        linears(de, g, [dm.device[layer.kva], dm.device[layer.qa]], [Y, Y], [P, Q], n);
+    } else {
+        linear(de, g, dm.device[layer.kva], Y, P, n, false);
+    }
+    const ringCap = dsm.window + DSPARK_RING_SLACK;
+    const kBlkKv = g.compile(
+        `llm k_ds_bk ${dm.layers.length} ${ringCap} ${hd} ${rd} ${da.eps} ${da.interleaved}`,
+        (): Kernel => dsparkStoreKvKernel(dm.layers.length, ringCap, hd, rd, da.eps, da.interleaved, false)
+    );
+    g.launch(kBlkKv, n, 256, [rt.blockKv.address(), P, dm.deviceSmall[layer.kvan].address(), rt.rope.address(), u64(ropeStride)])!;
+    if (!fuseQa) { linear(de, g, dm.device[layer.qa], Y, P, n, false); }
+    RowOps.normRotateInto(
+        g, n, da.qLoraRank, da.eps, false, da.qLoraRank, 0, Y, fuseQa ? Q : P,
+        dm.deviceSmall[layer.qan].address(), dm.signs[0].address(), de.device.work[W_MAP].address(), true
+    );
+    const qStride = dm.linearWidth(layer.qb);
+    linear(de, g, dm.device[layer.qb], Y, Q, n, false);
+    if (rd > 0) {
+        if (rd <= 64) {
+            const ropeQ = g.compile(`llm k_cs_rw ${da.heads} ${hd} ${rd} ${qStride} ${da.interleaved} false`, (): Kernel => {
+                return csa2RopeTailWarpKernel(da.heads, hd, rd, qStride, da.interleaved, false);
+            });
+            g.launch(ropeQ, n * da.heads, 32, [Q, rt.rope.address(), u64(ropeStride)])!;
+        } else {
+            const total = n * da.heads * (rd / 2);
+            const ropeQ = g.compile(`llm k_cs_r ${da.heads} ${hd} ${rd} ${qStride} ${da.interleaved} false`, (): Kernel => {
+                return csa2RopeTailKernel(da.heads, hd, rd, qStride, da.interleaved, false);
+            });
+            g.launch(ropeQ, (total + 255) / 256, 256, [Q, rt.rope.address(), u64(total), u64(ropeStride)])!;
+        }
+    }
+    const hasSink = layer.sink >= 0;
+    const kAttn = g.compile(
+        `llm k_ds_a ${da.heads} ${hd} ${rd} ${qStride} ${da.scale} ${dm.layers.length} ${ringCap} ${dsm.block} ${hasSink} ${da.interleaved} ${da.invRopeOut}`,
+        (): Kernel => dsparkAttnKernel(da.heads, hd, rd, qStride, da.scale, dm.layers.length, ringCap, dsm.block, hasSink, da.interleaved, da.invRopeOut)
+    );
+    let aArgs = [PARTS, Q, rt.ring.address(), rt.blockKv.address(), rt.meta.address(), rt.rope.address()];
+    if (hasSink) { aArgs.push(dm.deviceSmall[layer.sink].address()); }
+    aArgs.push(u64(l)); aArgs.push(u64(ropeStride));
+    g.launch(kAttn, n * da.heads, 128, aArgs)!;
+    // Grouped wo_a -> wo_b into P (identical to csa2.vok)
+    groupedLinear(de, g, dm.device[layer.oa], da.oGroups, PARTS, Q, n);
+    linear(de, g, dm.device[layer.o], Q, P, n, false);
+}
+
+/** Runs the 3-layer DSpark draft pass for `anchors` (each with its latest sampled target token `tokens[i]`),
+ * computes top-K base logits via `runParentHead` (target's shared `lm_head`), and applies `DSparkMarkovHead` +
+ * `DSparkConfidenceHead` adaptive truncation to return up to `block` (5) speculative guesses per sequence. */
+export function dsparkDrafted(
+    parent: mut Engine, anchors: Vec<i64>, tokens: Vec<i64>, runParentHead: (snap: Engine, nRows: i64) => void
+): Vec<Vec<Guess>> throws string {
+    const g = parent.model.gpu!;
+    const dsm = parent.model.dspark!;
+    const rt = parent.dspark!;
+    const dm = Memory.load(dsm.model);
+    const da = dm.arch;
+    const count = anchors.length;
+    const block = dsm.block;
+    const n = count * block;
+    const pa = parent.model.arch;
+    const ropeStride = 2 * (pa.local.length > 0 ? pa.local.length : da.rope.length);
+    const ringCap = dsm.window + DSPARK_RING_SLACK;
+    // 1. Prepare [anchorToken, noise, ..., noise] embeddings, RoPE table, and sequence metadata.
+    let ids: Vec<i64> = [];
+    let posList: Vec<i64> = [];
+    let metaVals: Vec<f32> = [];
+    for (const i of range(0, count)) {
+        const s = anchors[i];
+        const p = parent.lengths[s];
+        const first = Math.maxI64(0, Math.maxI64(rt.from[s], rt.high[s] - ringCap));
+        const ctxLen = rt.high[s] >= p ? Math.minI64(dsm.window, Math.maxI64(0, p - first)) : 0;
+        metaVals.push(f64(s)); metaVals.push(f64(p)); metaVals.push(f64(ctxLen)); metaVals.push(0.0);
+        for (const j of range(0, block)) {
+            ids.push(j === 0 ? tokens[i] : dsm.noiseToken);
+            posList.push(p + j);
+        }
+    }
+    g.write(rt.meta, metaVals);
+    g.write(rt.rope, pa.local.length > 0 ? ropeTable(pa, posList, [], LOCAL) : ropeTable(da, posList));
+    let de = Memory.take(rt.engine);
+    try {
+        g.write(de.device.work[W_X], embedded(parent, ids));
+        // 2-3. Run 3× DSparkBlock + collapse + norm + target lm_head (CUDA Graph recorded/replayed per batch `count`).
+        const dKey = `dspark ${count}`;
+        const snapParent: Engine = parent;
+        const snapDe: Engine = de;
+        const runPass = (): void => {
+            let curDe = snapDe;
+            launchStreams(curDe, g, n);
+            let slot: i64 = 0;
+            for (const l of range(0, dm.layers.length)) {
+                const layer = dm.layers[l];
+                sinkhornPreNorm(curDe, g, layer.hcAttn, n, slot, l === 0, layer.n1);
+                launchDsparkLayerAttn(curDe, dm, dsm, rt, g, l, n, ropeStride);
+                launchSinkhornPost(curDe, g, n, curDe.device.work[W_P].address(), slot);
+                slot = 1 - slot;
+                const ffnOut = launchSinkhornFfn(curDe, g, l, n, slot);
+                launchSinkhornPost(curDe, g, n, ffnOut, slot);
+                slot = 1 - slot;
+            }
+            launchSinkhornCollapse(curDe, g, n, rt.unnormX.address(), 1 - slot);
+            RowOps.normRotateInto(
+                g, n, da.dim, da.eps, !snapParent.model.arch.plain, da.dim, 0,
+                snapParent.device.work[W_Y].address(), rt.unnormX.address(),
+                dm.deviceSmall[dsm.norm].address(), snapParent.model.signs[0].address(), snapParent.device.work[W_MAP].address(), true
+            );
+            runParentHead(snapParent, n);
+        };
+        let replayedGraph = false;
+        if (!g.profiling()) {
+            for (const r of de.device.recordings) {
+                if (r.name === dKey) { g.replay(r); replayedGraph = true; break; }
+            }
+        }
+        if (!replayedGraph) {
+            if (g.profiling() || !de.device.seen.includes(dKey)) {
+                if (!de.device.seen.includes(dKey)) { de.device.seen.push(dKey); }
+                runPass();
+            } else {
+                const rec = g.record(runPass, dKey);
+                de.device.recordings.push(rec);
+                g.replay(rec);
+            }
+        }
+    } finally { Memory.store(rt.engine, de); }
+    const cand = g.download(parent.device.work[W_CAND], n * RowOps.CANDIDATE_ROW);
+    const hidden = g.download(rt.unnormX, n * da.dim);
+    // 4. Sequential DSparkMarkovHead + DSparkConfidenceHead adaptive truncation per sequence.
+    const confMin = parent.draft.forced >= 0 ? 0.0 : (parent.model.pinnedExperts > 0 ? DSPARK_TIERED_CONF_MIN : DSPARK_CONF_MIN);
+    let out: Vec<Vec<Guess>> = [];
+    for (const i of range(0, count)) {
+        let turn = parent.queue.turns[anchors[i]];
+        let rng = turn.random;
+        const picked = dsparkSelect(
+            tokens[i], block, dsm.markovRank, cand, hidden, da.dim,
+            dsm.markovEmbed, dsm.markovHead, dsm.confProj, turn.request.sampling, rng, confMin, 128, block, i * block
+        );
+        out.push(picked);
+        turn.random = rng;
+        parent.queue.turns[anchors[i]] = turn;
+    }
+    return out;
+}
+
+/** Allocates GPU work buffers and sub-engine for `parent`'s loaded `DsparkModel`. */
+export function initDsparkRuntime(
+    parent: Engine, g: Gpu, makeSubEngine: (m: Model, rows: i64, ctx: i64) => Engine throws string
+): DsparkRuntime throws string {
+    const dsm = parent.model.dspark!;
+    const dm = Memory.load(dsm.model);
+    const da = dm.arch;
+    const draftRows = dsparkDraftRows(parent.slots, dsm.block, dsm.window);
+    const tapRows = Math.maxI64(draftRows, parent.rows);
+    const sub = makeSubEngine(dm, draftRows, Math.maxI64(64, dsm.window));
+    const nLayers = dm.layers.length;
+    const ringCap = dsm.window + DSPARK_RING_SLACK;
+    const ringElems = parent.slots * nLayers * ringCap * da.headDim;
+    const blkElems = parent.slots * dsm.block * da.headDim;
+    const ropeHalf = Math.maxI64(1, parent.model.arch.local.length > 0 ? parent.model.arch.local.length : da.rope.length);
+    const bufs = g.slab([
+        4 * tapRows * dsm.taps.length * da.dim,
+        4 * draftRows * da.dim,
+        2 * ringElems,
+        2 * blkElems,
+        4 * parent.slots * dsm.block * da.dim,
+        4 * parent.slots * 4,
+        4 * parent.slots * dsm.block * 2 * ropeHalf
+    ]).mapErr(e => e.message);
+    return {
+        engine: Memory.create(sub),
+        tapBuf: bufs[0],
+        mainX: bufs[1],
+        ring: bufs[2],
+        blockKv: bufs[3],
+        unnormX: bufs[4],
+        meta: bufs[5],
+        rope: bufs[6],
+        from: new Array(parent.slots).fill(0),
+        high: new Array(parent.slots).fill(0)
+    };
+}

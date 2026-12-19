@@ -1,0 +1,504 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/idol/model: Sperid Labs' Idol, one picture of an object to 3D Gaussians: its denoiser (a rectified-flow
+// transformer over 8192 latent tokens and one camera token, with the picture's tokens beside them), its octree decoder
+// (where the anchors are) and its Gaussian decoder (32 Gaussians an anchor), as idol-sdk computes them.
+import * as Math from "vok/math";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {silu} from "../../parts/dit.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Linear} from "../../netops/linear.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Attention from "../../netops/attention.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Img from "vok/image";
+import {Gaussians, Splat, SPLAT, SH0, splatValues} from "vok/meshdraw";
+import * as Ply from "vok/ply";
+import {around, point3, rotate, times, unitRotation} from "vok/geometry";
+import {
+    Weights, weights, Modulation, still, modulation, Norm, plain, added, Mlp, Gammas, attended, turnsOf, turnedAttention,
+    Cross, embedded, adapted
+} from "../../parts/blocks.vok";
+import {UNUSABLE} from "../../parts/stack.vok";
+import {Dino, loadDino, FIRST as DINO_FIRST} from "../../parts/dinov3.vok";
+import {Encoder, loadEncoder} from "../../parts/vae.vok";
+import {framed, onBlack} from "../../parts/picture.vok";
+import {ObjectAsk, CANCELLED} from "../../tasks/object.vok";
+
+/** The heads of every attention of Idol and the values of one. */
+const HEADS: i64 = 16;
+const HEAD: i64 = 64;
+const WIDTH: i64 = 1024;
+/** The latent's tokens and their values; the camera token's values. */
+export const TOKENS: i64 = 8192;
+export const LATENT: i64 = 16;
+export const CAMERA: i64 = 5;
+/** The Gaussians of one anchor, and the values the Gaussian decoder gives for one. */
+export const PER_ANCHOR: i64 = 32;
+const GAUSSIAN: i64 = 15;
+/** The octree's depth: the anchors are in cells of 1 / 256 of the cube. */
+const LEVELS: i64 = 8;
+
+// ---- Blocks -------------------------------------------------------------------------------------------------------
+/** A RePo layer: from each token's values, an offset on 3 axes for each head, which turns the head's pairs as a rotary
+ * position does. `table` ([3, HEAD / 2]): the angle of each pair for an offset of 1 on each axis. */
+type Repo = { norm: Norm; gate: Linear; content: Linear; last: Linear; table: Tensor; };
+function Weights.repo(self: Weights, name: string): Repo throws string {
+    let table: Vec<f32> = new Array(3 * HEAD / 2).fill(0.0); let at: i64 = 0;
+    for (const axis of range(0, 3)) {
+        for (const f of self.host(`${name}.freqs_${axis}`).flat()) {
+            table[axis * HEAD / 2 + at] = Math.roundF32(f64(f) * 3.141592653589793); at += 1;
+        }
+    }
+    assert(at === HEAD / 2);
+    const some: Option<Gpu> = self.gpu;
+    return {
+        norm: self.norm(`${name}.norm`, 1.0e-5), gate: self.linear(`${name}.gate_map`),
+        content: self.linear(`${name}.content_map`), last: self.linear(`${name}.final_map`),
+        table: placedOn(TensorCore.fromData([3, HEAD / 2], table), some)
+    };
+}
+/** The angles of each head's pairs for rows x: [rows HEADS, HEAD / 2] F32. */
+function Repo.angles(self: Repo, x: Tensor, m: Modulation): Tensor {
+    const h = self.norm.of(x, m[0], m[0]);
+    const gate = self.gate.of(h).evalIn(TensorCore.BF16);
+    const mixed = TensorLazy.lazy(gate).silu().mul(self.content.of(h)).evalIn(TensorCore.BF16);
+    const offsets = self.last.of(mixed).eval();
+    return TensorCore.lazyMatmul(offsets.reshape([x.shape[0] * HEADS, 3]), false, self.table, false).eval();
+}
+
+/** A block of the denoiser: rotary self attention and an MLP, each after a norm and under the modulation (a block
+ * without one, of the picture's refiner, has norms with weights). `table`: the block's own part of the modulation. Its
+ * QKV rows hold each head's even values first, then its odd ones: a pair is values i and i + HEAD / 2 (HEADS_OF). */
+type Block = {
+    qkv: Linear; out: Linear; mlp: Mlp; g: Gammas; norm1: Norm; norm2: Norm; table: Vec<f32>; repo: Repo; eight: bool;
+    experts: Vec<Expert>;
+};
+/** A block's linears with one LoRA expert of Idol Turbo (speridlabs/idol-turbo) beside each: its QKV, its output and
+ * its MLP's two. */
+type Expert = { qkv: Linear; out: Linear; mlp: Mlp; };
+/** The scale of the turbo's LoRAs: alpha 128 over rank 32. */
+const TURBO_SCALE: f64 = 4.0;
+/** The block `name`'s linears with expert `which` (slow, fast) of the LoRA file `lora` beside each; `paired` orders a
+ * QKV's rows as the block's weight. */
+function Weights.expert(self: Weights, lora: Weights, name: string, which: string, paired: (t: Tensor, columns: i64) => Tensor, base: Block): Expert throws string {
+    const some: Option<Gpu> = self.gpu;
+    const a = (site: string): Tensor throws string => lora.at(`${name}.${site}.${which}_A`, true);
+    const b = (site: string): Tensor throws string => {
+        const t = TensorLazy.lazy(lora.host(`${name}.${site}.${which}_B`)).mul(TensorLazy.lazy(TensorCore.scalar(TURBO_SCALE))).eval();
+        return placedOn(site === "attn.qkv" ? paired(t, t.shape[1]) : t, some).cast(TensorCore.BF16);
+    };
+    const on = (l: Linear, site: string): Linear throws string => ({ ...l, a: a(site), b: b(site) });
+    return {
+        qkv: on(base.qkv, "attn.qkv"), out: on(base.out, "attn.out"),
+        mlp: { up: on(base.mlp.up, "mlp.mlp.0"), down: on(base.mlp.down, "mlp.mlp.2"), erf: false }
+    };
+}
+function Weights.block(self: Weights, name: string, repo: string, eight: bool, lora: Vec<Weights> = []): Block throws string {
+    const paired = (t: Tensor, columns: i64): Tensor => TensorCore.concat([
+            Linears.pairsFirst(t.slice(0, 0, 2 * WIDTH), 2 * HEADS, HEAD), t.slice(0, 2 * WIDTH, 3 * WIDTH)
+        ], 0).reshape([3 * WIDTH, columns]);
+    const some: Option<Gpu> = self.gpu;
+    const qkv = Linears.linearOf(
+        paired(self.at(`${name}.attn.qkv.weight`, true), WIDTH).cast(TensorCore.BF16),
+        paired(self.at(`${name}.attn.qkv.bias`, false).reshape([3 * WIDTH, 1]), 1).reshape([1, 3 * WIDTH])
+    );
+    const gamma = (which: string): Tensor throws string => placedOn(
+        Linears.pairsFirst(self.host(`${name}.attn.${which}.gamma`).reshape([WIDTH, 1]), HEADS, HEAD).reshape([HEADS, HEAD]),
+        some
+    );
+    const modulated = self.named.has(`${name}.shift_table`);
+    const block: Block = {
+        qkv: qkv, out: self.linear(`${name}.attn.out`), mlp: self.mlp(`${name}.mlp`),
+        g: { q: gamma("q_norm"), k: gamma("k_norm") },
+        norm1: modulated ? plain(self.gpu, 1.0e-6, WIDTH) : self.norm(`${name}.norm1`, 1.0e-6),
+        norm2: modulated ? plain(self.gpu, 1.0e-6, WIDTH) : self.norm(`${name}.norm2`, 1.0e-6),
+        table: modulated ? self.host(`${name}.shift_table`).flat() : [], repo: self.repo(repo), eight: eight, experts: []
+    };
+    if (lora.length === 0) { return block; }
+    return { ...block, experts: [
+        self.expert(lora[0], name, "slow", paired, block), self.expert(lora[0], name, "fast", paired, block)
+    ] };
+}
+/** Rows x through the block under modulation m; `boost`: rows that each stand for several equal rows (their
+ * weight as keys). */
+function Block.of(
+    self: Block, x: Tensor, m: Modulation, none: Modulation, boost: Vec<Attention.Boost> = [], expert: i64 = -1
+): Tensor {
+    const e: Expert = expert < 0 ? { qkv: self.qkv, out: self.out, mlp: self.mlp } : self.experts[expert];
+    const qkv = adapted(e.qkv, self.norm1.of(x, m[0], m[1])).evalIn(TensorCore.BF16);
+    const y = added(
+        x, adapted(e.out, turnedAttention(qkv, HEADS, HEAD, self.g, turnsOf(self.repo.angles(x, none)), true, self.eight, boost)), m[2]
+    );
+    return added(y, e.mlp.of(self.norm2.of(y, m[3], m[4])), m[5]);
+}
+
+// ---- Embeddings ---------------------------------------------------------------------------------------------------
+/** The sinusoids of points ([n, 3] values in 0..1, on the host): for each axis the sines, then the cosines, of the
+ * value times each of `freqs`; [n, WIDTH] with zeros after them. */
+function positions(points: Vec<f32>, freqs: Vec<f64>): Tensor {
+    const n = points.length / 3; const f = freqs.length;
+    let out: Vec<f32> = new Array(n * WIDTH).fill(0.0);
+    for (const r of range(0, n)) {
+        for (const axis of range(0, 3)) {
+            const base = r * WIDTH + axis * 2 * f; const v = f64(points[3 * r + axis]);
+            for (const i of range(0, f)) {
+                const x = Math.roundF32(v * freqs[i]);
+                out[base + i] = Math.sin(x); out[base + f + i] = Math.cos(x);
+            }
+        }
+    }
+    return TensorCore.fromData([n, WIDTH], out);
+}
+/** The frequencies of the denoiser's token positions (2 pi 2^k: k of 0..15, then 154 steps of 16 / 154), and of the
+ * decoders' points (pi 2^k: 170 steps from 0 to 10). */
+function tokenFrequencies(): Vec<f64> {
+    let out: Vec<f64> = [];
+    for (const i of range(0, 170)) {
+        const k = i < 16 ? f64(i) : Math.roundF32(Math.roundF32(f64(i - 16) / 154.0) * 16.0);
+        out.push(Math.roundF32(Math.roundF32(Math.pow(2.0, k)) * 6.283185307179586));
+    }
+    return out;
+}
+function pointFrequencies(): Vec<f64> {
+    let out: Vec<f64> = [];
+    for (const i of range(0, 170)) {
+        out.push(Math.roundF32(Math.roundF32(Math.pow(2.0, Math.roundF32(10.0 * f64(i) / 169.0))) * 3.141592653589793));
+    }
+    return out;
+}
+
+// ---- The denoiser -------------------------------------------------------------------------------------------------
+/** The denoiser on a GPU. The small linears of the time and of the camera run on the host. */
+export type Denoiser = {
+    gpu: Gpu; time: Vec<Tensor>; ada: Vec<Tensor>; input: Linear; picture: Vec<Linear>; where: Tensor;
+    noise: Vec<Block>; context: Vec<Block>; camera: Vec<Tensor>; blocks: Vec<Block>; last: Vec<f32>; out: Linear;
+    cameraOut: Vec<Tensor>; none: Modulation; turbo: bool;
+};
+/** The denoiser of file `path`; with `lora` (Idol Turbo's LoRA file), each block also has the turbo's slow and fast
+ * experts. */
+export function loadDenoiser(path: string, gpu: Gpu, eight: bool = true, lora: string = ""): Denoiser throws string {
+    const w = weights(path, gpu); const some: Option<Gpu> = gpu;
+    const l: Vec<Weights> = lora === "" ? [] : [weights(lora, gpu)];
+    let d: Denoiser = {
+        gpu: gpu,
+        time: w.hostLinear("t_embedder.mlp.0").concat(w.hostLinear("t_embedder.mlp.2")),
+        ada: w.hostLinear("adaLN_modulation.1"),
+        input: w.linear("input_layer"), picture: [w.linear("cond_embedder"), w.linear("cond_embedder2")],
+        where: placedOn(positions(w.host("pos_pe").flat(), tokenFrequencies()), some),
+        noise: [], context: [],
+        camera: w.hostLinear("cam_refiner.mlp.0").concat(w.hostLinear("cam_refiner.mlp.2")),
+        blocks: [], last: w.host("shift_table").flat(), out: w.linear("out_layer"),
+        cameraOut: w.hostLinear("cam_out_layer"), none: still(gpu, WIDTH), turbo: l.length > 0
+    };
+    for (const i of range(0, 2)) {
+        d.noise.push(w.block(`noise_refiner.${i}`, `noise_repo_layers.${i}`, eight, l));
+        d.context.push(w.block(`context_refiner.${i}`, `context_repo_layers.${i}`, false, l));
+    }
+    for (const i of range(0, 24)) { d.blocks.push(w.block(`blocks.${i}`, `repo_layers.${i}`, eight, l)); }
+    return d;
+}
+/** The picture's rows for the steps: its two encoders' tokens ([rows, 1280] and [rows, 128], on the GPU) through
+ * their linears and the picture's refiner (with turbo expert `expert`, -1: none). Once for a picture and expert;
+ * `Denoiser.blank` for no picture. */
+export function Denoiser.pictured(self: Denoiser, first: Tensor, second: Tensor, expert: i64 = -1): Tensor {
+    let x = self.picture[0].of(first.cast(TensorCore.BF16)).add(self.picture[1].of(second.cast(TensorCore.BF16))).eval();
+    for (const b of self.context) { x = b.of(x, self.none, self.none, [], expert); }
+    return x;
+}
+/** The row of a picture whose tokens are all 0 (the unguided pass). Such a picture's rows are equal, and stay equal
+ * through every block (no row has a position of its own), so one row stands for all of them: as a key it weighs as
+ * many (Denoiser.velocity's `weight`), and the pass is exact with a third fewer rows. */
+export function Denoiser.blank(self: Denoiser): Tensor {
+    const some: Option<Gpu> = self.gpu;
+    return self.pictured(placedOn(TensorCore.zeros([1, 1280]), some), placedOn(TensorCore.zeros([1, 128]), some));
+}
+/** What both passes of a step share: the time's embedding and modulation, and the latent's and the camera's rows
+ * before the joint blocks (the noise refiner sees no picture). */
+type Step = { time: Tensor; mod: Vec<f32>; rows: Tensor; eye: Tensor; };
+/** The step at time t (0..1) of latent z ([TOKENS, LATENT]) and camera c ([1, CAMERA]), both on the host. */
+function Denoiser.step(self: Denoiser, z: Tensor, c: Tensor, t: f64, expert: i64 = -1): Step {
+    const gpu = self.gpu; const some: Option<Gpu> = gpu;
+    const time = embedded(1000.0 * t, 10000.0, false, self.time);
+    const mod = Rows.affine(silu(time), self.ada[0], self.ada[1], -1).flat();
+    let x = TensorLazy.lazy(self.where).add(self.input.of(placedOn(z, some).cast(TensorCore.BF16))).eval();
+    for (const b of self.noise) { x = b.of(x, modulation(gpu, WIDTH, mod, b.table), self.none, [], expert); }
+    const hidden = Rows.affine(c, self.camera[0], self.camera[1], -1).gelu();
+    return { time: time, mod: mod, rows: x, eye: placedOn(Rows.affine(hidden, self.camera[2], self.camera[3], -1), some) };
+}
+/** The velocity of step s beside the picture's rows, each standing for `weight` equal rows (1: a picture's own
+ * rows): [the latent's, the camera's], where the model runs. */
+function Denoiser.velocity(self: Denoiser, s: Step, picture: Tensor, weight: i64, expert: i64 = -1): Vec<Tensor> {
+    const gpu = self.gpu; const some: Option<Gpu> = gpu; const time = s.time; const mod = s.mod;
+    const boost: Vec<Attention.Boost> = weight === 1 ? []
+        : [{ from: TOKENS, to: TOKENS + picture.shape[0], factor: f64(weight), queries: 0 }];
+    let x = TensorCore.concat([s.rows, picture, s.eye], 0);
+    for (const b of self.blocks) { x = b.of(x, modulation(gpu, WIDTH, mod, b.table), self.none, boost, expert); }
+    // The last norm: LayerNorm, times 1 + scale, plus shift, each the table's row plus the time's embedding.
+    const e = time.flat(); let shift: Vec<f32> = []; let scale: Vec<f32> = [];
+    for (const i of range(0, WIDTH)) {
+        shift.push(Math.roundF32(f64(self.last[i]) + f64(e[i])));
+        scale.push(Math.roundF32(f64(self.last[WIDTH + i]) + f64(e[i])));
+    }
+    const rows = TensorCore.concat([x.rows(0, TOKENS), x.rows(x.shape[0] - 1, x.shape[0])], 0);
+    const y = plain(gpu, 1.0e-5, WIDTH).of(
+        rows, placedOn(TensorCore.fromData([1, WIDTH], shift), some), placedOn(TensorCore.fromData([1, WIDTH], scale), some)
+    );
+    const v = self.out.of(y.rows(0, TOKENS)).eval();
+    const seen = y.rows(TOKENS, TOKENS + 1).cast(TensorCore.F32);
+    return [v, Rows.affine(seen, self.cameraOut[0], self.cameraOut[1], -1)];
+}
+/** What sampling gives: the latent ([TOKENS, LATENT]) and the camera's 5 values. */
+export type Sample = { latent: Tensor; camera: Vec<f32>; };
+/** The latent and the camera of `picture` (Denoiser.pictured) from seed `seed`'s noise in `steps` Euler steps from
+ * t = 1 to 0, the times moved toward 1 by `shift` (s t / (1 + (s - 1) t)), with guidance `guidance` (velocity
+ * (1 + w) v(picture) - w v(blank); 0: one pass a step). With `pictures` one picture's rows of each turbo expert
+ * (Denoiser.pictured), the turbo samples instead: one pass a step, its slow expert while t >= 0.5 and its fast one
+ * after, as idol-turbo's sampler (the guidance is in its LoRAs). `progress` hears the steps done, and stops the
+ * sampling when it returns false. */
+export function Denoiser.sample(
+    self: Denoiser, picture: Tensor, seed: u64, steps: i64, shift: f64, guidance: f64,
+    progress: (done: i64, total: i64) => bool, pictures: Vec<Tensor> = []
+): Sample {
+    const turbo = pictures.length === 2;
+    const keys = TensorRandom.key(seed).split(2); const some: Option<Gpu> = self.gpu;
+    // Every step stays where the model runs: nothing comes to the host between steps.
+    let z = placedOn(TensorRandom.normal(keys[0], [TOKENS, LATENT]), some);
+    let c = placedOn(TensorRandom.normal(keys[1], [1, CAMERA]), some);
+    const blank = guidance > 0.0 && !turbo ? [self.blank()] : [];
+    const at = (i: i64): f64 => {
+        const t = 1.0 - f64(i) / f64(steps);
+        return shift * t / (1.0 + (shift - 1.0) * t);
+    };
+    const scalar = (v: f64): TensorLazy.Lazy => TensorLazy.lazy(TensorCore.scalar(v));
+    // (1 + w) v - w u.
+    const guided = (v: Tensor, u: Tensor): Tensor => TensorLazy.lazy(v).mul(scalar(1.0 + guidance)).sub(TensorLazy.lazy(u).mul(scalar(guidance))).eval();
+    for (const i of range(0, steps)) {
+        const t = at(i); const dt = t - at(i + 1);
+        const expert = !turbo ? -1 : t >= TURBO_PHASE ? 0 : 1;
+        const s = self.step(z, c, t, expert);
+        let v = self.velocity(s, turbo ? pictures[expert] : picture, 1, expert);
+        if (blank.length > 0) {
+            const u = self.velocity(s, blank[0], picture.shape[0]);
+            v = [guided(v[0], u[0]), guided(v[1], u[1])];
+        }
+        z = TensorLazy.lazy(z).sub(TensorLazy.lazy(v[0]).mul(scalar(dt))).eval();
+        c = TensorLazy.lazy(c).sub(TensorLazy.lazy(v[1]).mul(scalar(dt))).eval();
+        if (!progress(i + 1, steps)) { break; }
+    }
+    return { latent: z, camera: c.flat() };
+}
+
+// ---- The decoders -------------------------------------------------------------------------------------------------
+/** A decoder block: cross attention to the latent and an MLP; the Gaussian decoder's has a self attention before
+ * them (`own`: its QKV and output linears) and a norm with weights before the cross attention. */
+type Layer = { own: Vec<Linear>; ownG: Vec<Gammas>; cross: Cross; second: Norm; mlp: Mlp; };
+/** A decoder: the points' linears, its blocks and its output linear. `level`: the octree decoder's level embedder
+ * and modulation linear (on the host); empty in the Gaussian decoder. */
+export type Decoder = {
+    gpu: Gpu; point: Linear; input: Linear; layers: Vec<Layer>; out: Linear; level: Vec<Tensor>; first: Norm;
+    last: Norm; none: Modulation; offsets: Vec<f32>; offsetScale: f64;
+};
+/** The octree decoder (4 blocks) or the Gaussian decoder (16) of file `path`. */
+export function loadDecoder(path: string, gpu: Gpu): Decoder throws string {
+    const w = weights(path, gpu);
+    const gaussian = w.named.has("points_offset_perturbation");
+    let d: Decoder = {
+        gpu: gpu, point: w.linear("in_proj"), input: w.linear("input_layer"), layers: [], out: w.linear("out_proj"),
+        level: gaussian ? [] : w.hostLinear("l_embedder.mlp.0").concat(w.hostLinear("l_embedder.mlp.2"))
+            .concat(w.hostLinear("adaLN_modulation.1")),
+        first: plain(gpu, 1.0e-6, WIDTH), last: plain(gpu, 1.0e-5, WIDTH), none: still(gpu, WIDTH),
+        offsets: gaussian ? w.host("points_offset_perturbation").flat() : [],
+        offsetScale: gaussian ? f64(w.host("base_offset_scale").flat()[0]) : 0.0
+    };
+    for (const i of range(0, gaussian ? 16 : 4)) {
+        const name = `blocks.${i}`;
+        d.layers.push({
+            own: gaussian ? [w.linear(`${name}.self_attn.to_qkv`), w.linear(`${name}.self_attn.to_out`)] : [],
+            ownG: gaussian ? [{
+                    q: w.at(`${name}.self_attn.q_rms_norm.gamma`, false), k: w.at(`${name}.self_attn.k_rms_norm.gamma`, false)
+                }] : [],
+            cross: w.cross(`${name}.cross_attn`, HEADS, HEAD),
+            second: gaussian ? w.norm(`${name}.norm2`, 1.0e-6) : plain(gpu, 1.0e-6, WIDTH),
+            mlp: w.mlp(`${name}.mlp`)
+        });
+    }
+    return d;
+}
+/** The latent's keys and values of each block (Cross.keys): once for a latent. */
+export function Decoder.keys(self: Decoder, latent: Tensor): Vec<Tensor> {
+    const some: Option<Gpu> = self.gpu; const x = placedOn(latent, some).cast(TensorCore.BF16);
+    return self.layers.map(l => l.cross.keys(x));
+}
+/** The decoder's rows for `points` ([n, 3] values in 0..1): the octree decoder's 8 logits a cell at `level` (the
+ * cells' resolution), the Gaussian decoder's PER_ANCHOR GAUSSIAN values an anchor. On the host. */
+export function Decoder.of(self: Decoder, points: Vec<f32>, level: i64, keys: Vec<Tensor>): Tensor {
+    const gpu = self.gpu; const some: Option<Gpu> = gpu; const n = points.length / 3;
+    const p = placedOn(TensorCore.fromData([n, 3], points), some).cast(TensorCore.BF16);
+    const start = TensorLazy.lazy(placedOn(positions(points, pointFrequencies()), some)).add(self.point.of(p))
+        .evalIn(TensorCore.BF16);
+    let x = self.input.of(start).eval();
+    let m = self.none;
+    if (self.level.length > 0) {
+        const e = embedded(f64(level), 1024.0, true, self.level.slice(0, 4));
+        m = modulation(gpu, WIDTH, Rows.affine(silu(e), self.level[4], self.level[5], -1).flat(), []);
+    }
+    for (const i of range(0, self.layers.length)) {
+        const l = self.layers[i];
+        if (l.own.length > 0) {
+            const qkv = l.own[0].of(self.first.of(x, m[0], m[1])).evalIn(TensorCore.BF16);
+            x = added(x, l.own[1].of(attended(qkv, HEADS, HEAD, l.ownG[0], 1, l.ownG[0].q)), m[2]);
+            x = added(x, l.cross.of(l.second.of(x, self.none[0], self.none[1]), keys[i]), self.none[2]);
+        } else {
+            x = added(x, l.cross.of(l.second.of(x, m[0], m[1]), keys[i]), m[2]);
+        }
+        x = added(x, l.mlp.of(self.first.of(x, m[3], m[4])), m[5]);
+    }
+    return self.out.of(self.last.of(x, self.none[0], self.none[1])).eval().host();
+}
+
+/** `count` anchors ([count, 3] values in 0..1) of the latent whose keys are `keys`, by the octree decoder: from the
+ * whole cube, each level splits a cell's anchors among its 8 children by the decoder's probabilities (systematic
+ * resampling), down to cells of 1 / 256; an anchor is a random point of its cell. */
+export function Decoder.anchors(self: Decoder, keys: Vec<Tensor>, count: i64, seed: u64): Vec<f32> {
+    let cells: Vec<i64> = [0, 0, 0]; let counts: Vec<i64> = [count];
+    const random = TensorRandom.key(seed).split(LEVELS + 1);
+    for (const level of range(1, LEVELS + 1)) {
+        const n = counts.length; const side = f64(1 << (level - 1));
+        let centers: Vec<f32> = [];
+        for (const v of cells) { centers.push(Math.roundF32((f64(v) + 0.5) / side)); }
+        const logits = self.of(centers, 1 << level, keys).flat();
+        const start = TensorRandom.uniform(random[level - 1], [n], 0.0, 1.0).flat();
+        let nextCells: Vec<i64> = []; let nextCounts: Vec<i64> = [];
+        for (const r of range(0, n)) {
+            // The children's probabilities (softmax), and their sums.
+            let most = f64(logits[8 * r]);
+            for (const j of range(1, 8)) { most = Math.max(most, f64(logits[8 * r + j])); }
+            let sums: Vec<f64> = []; let total = 0.0;
+            for (const j of range(0, 8)) { total += Math.exp(f64(logits[8 * r + j]) - most); sums.push(total); }
+            // counts[r] points at start / n, start / n + 1 / n, ..: each goes to the child whose sum it is under.
+            let got: Vec<i64> = [0, 0, 0, 0, 0, 0, 0, 0]; let child: i64 = 0;
+            for (const i of range(0, counts[r])) {
+                const u = (f64(start[r]) + f64(i)) / f64(counts[r]) * total;
+                while (child < 7 && sums[child] < u) { child += 1; }
+                got[child] += 1;
+            }
+            for (const j of range(0, 8)) {
+                if (got[j] === 0) { continue; }
+                nextCells.push(2 * cells[3 * r] + (j & 1));
+                nextCells.push(2 * cells[3 * r + 1] + ((j >> 1) & 1));
+                nextCells.push(2 * cells[3 * r + 2] + ((j >> 2) & 1));
+                nextCounts.push(got[j]);
+            }
+        }
+        cells = nextCells; counts = nextCounts;
+    }
+    const jitter = TensorRandom.uniform(random[LEVELS], [count, 3], 0.0, 1.0).flat();
+    let out: Vec<f32> = []; const side = f64(1 << LEVELS);
+    for (const r of range(0, counts.length)) {
+        for (const _ of range(0, counts[r])) {
+            for (const axis of range(0, 3)) { out.push((f64(cells[3 * r + axis]) + f64(jitter[out.length])) / side); }
+        }
+    }
+    return out;
+}
+
+// ---- Gaussians ----------------------------------------------------------------------------------------------------
+/** The Gaussians (vok/meshdraw's splats) of `anchors` ([n, 3]) from the Gaussian decoder's rows `values`
+ * (Decoder.of), with its `offsets` and `offsetScale`. An anchor's values: PER_ANCHOR offsets (3 each), then colors
+ * (3: the base harmonic), scales (3), rotations (4), opacities (1) and offset scales (1). The object lies in -0.5..0.5 with z up; its splats are turned a
+ * quarter turn about x, to the viewers' y up: (x, y, z) to (x, -z, y). */
+export function gaussians(offsets: Vec<f32>, offsetScale: f64, anchors: Vec<f32>, values: Vec<f32>): Gaussians {
+    const n = anchors.length / 3; const count = n * PER_ANCHOR; const row = PER_ANCHOR * GAUSSIAN;
+    // The scale 0.004 before softplus, and the opacity 0.1 before the sigmoid.
+    const scaleBias = 0.004 + Math.log(-Math.expm1(-0.004)); const opacityBias = Math.log(0.1 / 0.9);
+    const least = 0.0009; const up = around(point3(1.0, 0.0, 0.0), Math.PI / 2.0);
+    let out: Vec<f32> = [];
+    for (const r of range(0, n)) {
+        const base = r * row;
+        for (const i of range(0, PER_ANCHOR)) {
+            const reach = 0.75 * Math.softplus(f64(values[base + 14 * PER_ANCHOR + i]) + offsetScale);
+            const v = (k: i64): f64 => f64(values[base + k]);
+            let at: Vec<f64> = []; let scale: Vec<f64> = []; let color: Vec<f64> = [];
+            for (const axis of range(0, 3)) {
+                at.push(f64(anchors[3 * r + axis]) + Math.tanh(v(3 * i + axis) + f64(offsets[3 * i + axis])) * reach - 0.5);
+                color.push(0.5 + SH0 * v(3 * PER_ANCHOR + 3 * i + axis));
+                const s = Math.softplus(v(6 * PER_ANCHOR + 3 * i + axis) + scaleBias); scale.push(sqrt(s * s + least * least));
+            }
+            const q = (j: i64): f64 => 0.1 * v(9 * PER_ANCHOR + 4 * i + j) + (j === 0 ? 1.0 : 0.0);
+            const splat: Splat = { center: rotate(up, point3(at[0], at[1], at[2])), scale: point3(scale[0], scale[1], scale[2]),
+                rotation: times(up, unitRotation({ x: q(1), y: q(2), z: q(3), w: q(0) })),
+                opacity: 1.0 / (1.0 + Math.exp(-(v(13 * PER_ANCHOR + i) + opacityBias))), color };
+            for (const value of splatValues(splat)) { out.push(value); }
+        }
+    }
+    return { count, width: SPLAT, values: out };
+}
+
+// ---- The pipeline -------------------------------------------------------------------------------------------------
+/** The side of the picture the encoders see. */
+const SIDE: i64 = 1024;
+/** The picture the encoders see ([3, SIDE, SIDE] RGB in 0..1), as idol-sdk's preprocess_image makes it from `p`
+ * (RGBA): its short side at SIDE; its alpha less its edge (a 3 x 3 minimum); a square of `margin` times the object's
+ * box around the box's center, at SIDE; on black. */
+function prepared(p: Img.Image, margin: f64): Tensor throws string {
+    return onBlack(framed(p, { longest: 0, shortest: SIDE, least: 0u, erode: true, margin: margin }), SIDE, false);
+}
+/** Idol on a GPU: the picture's two encoders, the denoiser and the two decoders. */
+export type Idol = { gpu: Gpu; dino: Dino; vae: Encoder; denoiser: Denoiser; octree: Decoder; gaussian: Decoder; };
+/** The files of Idol: the denoiser's, the octree decoder's and the Gaussian decoder's (speridlabs/idol), DINOv3's
+ * and FLUX.2's VAE (Comfy-Org/Idol). */
+export type IdolFiles = { denoiser: string; octree: string; gaussian: string; dino: string; vae: string; turbo: string; };
+export function loadIdol(f: IdolFiles, gpu: Gpu): Idol throws string {
+    const some: Option<Gpu> = gpu;
+    return {
+        gpu: gpu, dino: loadDino(f.dino, gpu), vae: loadEncoder(f.vae, some),
+        denoiser: loadDenoiser(f.denoiser, gpu, true, f.turbo), octree: loadDecoder(f.octree, gpu),
+        gaussian: loadDecoder(f.gaussian, gpu)
+    };
+}
+/** The steps, the time shift, the guidance and the Gaussians of idol-sdk's defaults. */
+const STEPS: i64 = 50;
+/** Idol Turbo's steps (its card's default for its current weights), and the time from which its fast expert runs. */
+const TURBO_STEPS: i64 = 5;
+const TURBO_PHASE: f64 = 0.5;
+const SHIFT: f64 = 3.0;
+const GUIDANCE: f64 = 3.0;
+const GAUSSIANS: i64 = 262144;
+/** The 3DGS PLY of the object in `ask`'s picture. Stages: encoding_prompt (the picture's tokens), generating (the
+ * steps), encoding_video (the Gaussians). */
+export function Idol.make(
+    self: Idol, ask: ObjectAsk, progress: (stage: string, step: i64, total: i64) => bool
+): bytes throws string {
+    if (ask.picture.length === 0) { throw "Idol makes an object of a picture, not of a video"; }
+    const picture = Img.rgba(Img.decodeWithin(ask.picture, 1 << 30));
+    let outlined = false;
+    for (const i of range(0, picture.width * picture.height)) { if (picture.pixels[4 * i + 3] < 255u) { outlined = true; break; } }
+    if (!outlined) { throw `${UNUSABLE}the picture has no alpha: give a picture whose background is transparent`; }
+    const count = ask.gaussians > 0 ? ask.gaussians : GAUSSIANS;
+    if (count < 32768 || count > 1048576) { throw "an object has 32768 to 1048576 Gaussians"; }
+    const turbo = self.denoiser.turbo && !ask.full;
+    const steps = ask.steps > 0 ? ask.steps : turbo ? TURBO_STEPS : STEPS;
+    progress("encoding_prompt", 0, 1);
+    const pixels = prepared(picture, ask.photo ? 1.7 : 1.2);
+    const some: Option<Gpu> = self.gpu;
+    const first = self.dino.tokens(pixels, true, true);
+    const signed = TensorLazy.lazy(pixels).mul(TensorLazy.lazy(TensorCore.scalar(2.0))).sub(TensorLazy.lazy(TensorCore.scalar(1.0))).eval();
+    const second = TensorCore.concat([placedOn(TensorCore.zeros([DINO_FIRST, 128]), some), self.vae.fluxTokens(signed)], 0);
+    const rows = turbo ? first : self.denoiser.pictured(first, second);
+    const experts = turbo ? [self.denoiser.pictured(first, second, 0), self.denoiser.pictured(first, second, 1)] : [];
+    let stopped = false;
+    const sample = self.denoiser.sample(rows, u64(ask.seed), steps, SHIFT, turbo ? 0.0 : GUIDANCE, (done, total) => {
+        if (!progress("generating", done, total)) { stopped = true; }
+        return !stopped;
+    }, experts);
+    if (stopped) { throw CANCELLED; }
+    progress("encoding_video", 0, 1);
+    const anchors = self.octree.anchors(self.octree.keys(sample.latent), count / PER_ANCHOR, u64(ask.seed) + 1u);
+    const values = self.gaussian.of(anchors, 0, self.gaussian.keys(sample.latent)).flat();
+    return Ply.write(gaussians(self.gaussian.offsets, self.gaussian.offsetScale, anchors, values), []);
+}

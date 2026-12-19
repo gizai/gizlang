@@ -1,0 +1,267 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: the cold tier: grants, flushes and eviction.
+import {sort} from "vok/collections";
+import {INF} from "./table.vok";
+import {encode, coldRoom, roomReserve, bump} from "./segment.vok";
+import * as Task from "vok/task";
+import {Engine, FLUSH_ROWS, segmentName, GrantHold, EVICT_CHECK_SHARE, evictionShare, spillName} from "./engine.vok";
+import {} from "./enginesizes.vok";
+
+/** The bytes of table columns kept in memory. */
+export function Engine.dataBudget(self: Engine): i64 { return self.cold[0].budget; }
+/** Memory a resident statement may hold past its state, taken from an engine-wide pool that every loop shares (ColdMeter.grants)
+ * until Engine.ungrant: what is left of the quarter of the process's memory that no credit counts (hostPolicy gives the
+ * credits half, the tables three quarters of that, so the quarter is two thirds of the tables' budget). 0 without a budget. */
+export function Engine.grant(self: Engine): i64 { return self.grantHold().take(); }
+export function Engine.ungrant(self: Engine, bytes: i64): void { self.grantHold().give(bytes); }
+export function Engine.grantHold(self: Engine): GrantHold {
+    // The meter's budget, not this engine's: a forwarding loop's engine holds no budget of its own (adoptView).
+    const cold = self.cold[0];
+    return {
+        granted: cold.granted, grants: cold.meter.grants, budget: cold.meter.budget,
+        windowed: cold.windowed, windows: cold.meter.windows, freed: cold.meter.freed, waiting: cold.meter.waiting,
+        waited: cold.waited, reserved: cold.reserved
+    };
+}
+/** Claims BYTES of a window sized when OTHERS were the windows of every loop (scan.vok windowFrom); false when they changed
+ * since. EXACT false claims them whatever they are now. */
+export function GrantHold.claim(self: GrantHold, others: i64, bytes: i64, exact: bool): bool {
+    if (exact) { if (!self.windows.compareExchange(others, others + bytes)) { return false; } }
+    else { self.windows.fetchAdd(bytes); }
+    bump(self.windowed, bytes);
+    return true;
+}
+/** BYTES of a window given back once they are read (scan.vok windowPipe): resident now, they count in coldRoom. */
+export function GrantHold.unclaim(self: GrantHold, bytes: i64): void {
+    if (bytes > 0) {
+        self.windows.fetchAdd(-bytes); bump(self.windowed, -bytes);
+    }
+}
+/** What is left of the grants' pool past what statements wait for, now taken (Engine.grant). The statement's own reserve
+ * does not count: a lone GROUP BY took passes for it (ClickBench Q18 4.3 to 6.0 s), and the pool holds at most one state
+ * more. */
+export function GrantHold.take(self: GrantHold): i64 {
+    const pool = self.budget.load() / 3 * 2 - self.waiting.load() + self.reserved.load();
+    for (const attempt of range(0, 8)) {
+        const used = self.grants.load();
+        if (used >= pool) { return 0; }
+        if (self.grants.compareExchange(used, pool)) {
+            bump(self.granted, pool - used);
+            return pool - used;
+        }
+    }
+    return 0;
+}
+/** NEED bytes of the pool (at most all of it), taken for a statement's state before it fills it (exec.vok
+ * typedAggregate): unreserved, ten concurrent ClickBench GROUP BYs each filled a state of a sixteenth of the limit beside
+ * the grants and the cells (R011). -1 while the pool is short: wait for a give back (GrantHold.awaitFreed) and ask again.
+ * 0 when there is no budget, or when the statement already holds a grant: a nested aggregate runs in what it holds, as
+ * waiting there could wait for itself. */
+export function GrantHold.reserve(self: GrantHold, need: i64): i64 {
+    const pool = self.budget.load() / 3 * 2;
+    let want = need; if (want > pool) { want = pool; }
+    if (want <= 0 || self.granted.load() > 0) { return 0; }
+    for (const attempt of range(0, 8)) {
+        const used = self.grants.load();
+        if (used + want > pool) { return -1; }
+        if (self.grants.compareExchange(used, used + want)) {
+            bump(self.granted, want);
+            bump(self.reserved, want);
+            return want;
+        }
+    }
+    return -1;
+}
+/** Waits at most MS for a grant given back since version SEEN of FREED, with WANT bytes counted as waiting so a grant leaves
+ * them in the pool: the version then, or -1 when the task was cancelled (Task.Cell.wait). */
+export function GrantHold.awaitFreed(self: GrantHold, seen: i64, want: i64, ms: i64): i64 {
+    self.waiting.fetchAdd(want); bump(self.waited, want);
+    const version = self.freed.wait(seen, ms);
+    self.waiting.fetchAdd(-want); bump(self.waited, -want);
+    return version;
+}
+/** BYTES of a grant given back (Engine.ungrant), which wakes the statements that wait for the pool. */
+export function GrantHold.give(self: GrantHold, bytes: i64): void {
+    if (bytes > 0) {
+        self.grants.fetchAdd(-bytes); bump(self.granted, -bytes);
+        self.freed.store(Task.now());
+    }
+}
+/** The reserve of BYTES given back (GrantHold.reserve). */
+export function GrantHold.unreserve(self: GrantHold, bytes: i64): void {
+    if (bytes > 0) {
+        bump(self.reserved, -bytes); self.give(bytes);
+    }
+}
+/** Lends half the tables' memory to one statement whose state passed its own (session.vok storedData), as a buffer
+ * manager evicts pages for an operator: the budget drops by it, and the columns past the rest go now. Engine.repayCold
+ * gives it back. */
+export function Engine.lendCold(self: mut Engine): i64 {
+    const lent = self.cold[0].budget / 2;
+    if (lent <= 0) { return 0; }
+    self.cold[0].budget -= lent;
+    self.cold[0].meter.budget.store(self.cold[0].budget);
+    self.evictCold();
+    return lent;
+}
+export function Engine.repayCold(self: mut Engine, lent: i64): void {
+    if (lent <= 0) { return; }
+    self.cold[0].budget += lent;
+    self.cold[0].meter.budget.store(self.cold[0].budget);
+}
+/** The bytes one segment or delta may hold: one share of the budget (EVICT_CHECK_SHARE), no bound where the budget is 0. A load, a flush
+ * and a merge cut at it, so that no column block is larger than a statement may decode. */
+export function Engine.shareBytes(self: Engine): i64 {
+    if (self.cold[0].budget <= 0) { return 4611686018427387903; }
+    return self.cold[0].budget / EVICT_CHECK_SHARE;
+}
+/** The rows of a segment or delta that hold at most one share of the budget (EVICT_CHECK_SHARE) when a row is ROWBYTES long, up to FLUSH_ROWS: wide rows (34 KB
+ * of JSON) held 17 GB before the row count flushed them. No bound where the budget is 0. */
+export function Engine.flushRows(self: Engine, rowBytes: i64): i64 {
+    if (self.cold[0].budget <= 0 || rowBytes <= 0) { return FLUSH_ROWS; }
+    const rows = self.shareBytes() / rowBytes;
+    if (rows < 1) { return 1; }
+    if (rows > FLUSH_ROWS) { return FLUSH_ROWS; }
+    return rows;
+}
+/** Flushes the deltas that hold more than one share of the budget in bytes, whatever their rows. */
+export function Engine.flushWide(self: mut Engine, ts: i64): void {
+    if (self.cold[0].budget <= 0) { return; }
+    for (const i of range(0, self.tables.length)) {
+        if (self.tables[i].delta.rows > 0 && self.tables[i].delta.retainedBytes() >= self.shareBytes()) {
+            self.flushTable(i, ts);
+        }
+    }
+}
+/** Keeps the tables' memory within the budget (0: no bound), the way a buffer manager keeps pages: a resident column
+ * is read as it always was, with no lookup or pin. Past it, the resident segments become cold ones that keep their
+ * columns in their cells, each written to its file first when no checkpoint did, and the columns go least recently
+ * read first, a column not read since it was resident before any read back; a later read takes it back from the file
+ * (Segment.full). Resident columns went only after every column read back: a table read back lost its columns each
+ * eviction while the tables loaded before it kept theirs, and its point reads decoded their blocks each time (200
+ * reads a second against 1,000, 2026-10-21). Then leaf pages of the version and index trees
+ * spill, during a load too: an insert may read a spilled leaf back, but a load of SSB SF10 without a checkpoint held
+ * 40M rows' keys in memory and stopped with R011. Zones stay resident. */
+export function Engine.evictCold(self: mut Engine, keep: i64 = -1): void {
+    self.cold[0].meter.loaded.store(0);
+    if (self.cold[0].budget <= 0) { return; }
+    let total: i64 = 0; let held: i64 = 0; let back: Vec<Vec<i64>>= []; let warm: Vec<Vec<i64>>= [];
+    for (const ti of range(0, self.tables.length)) {
+        const t = self.tables[ti]; total += t.heldBytes();
+        for (const si of range(0, t.segments.length)) {
+            const s = t.segments[si];
+            // Each column a cold home holds, by when it was last read: a scan reads every segment, so whole segments by their
+            // last read released the columns of the statement that read them (ClickBench at 100M rows read its columns again
+            // each run, Q29 0.17 s, 0.03 s alone).
+            if (s.cold.length > 0) {
+                const home = s.cold[0];
+                for (const at of range(0, home.width())) {
+                    const bytes = home.heldAt(at);
+                    if (bytes > 0) { total += bytes; held += bytes; back.push([home.stampOf(at), ti, si, at, bytes]); }
+                }
+            }
+            else if (s.rows > 0) {
+                let bytes: i64 = 0;
+                for (const c of s.columns) { bytes += c.footprint(); }
+                warm.push([s.id, ti, si, bytes]);
+            }
+        }
+    }
+    // The homes no table names yet or any more (a load's runs, retired segments) hold cells too: they count, so the tables'
+    // columns give way to them, and cold_held is all that the cells hold.
+    let named = new Map<string, bool>();
+    for (const t of self.tables) { for (const s of t.segments) { if (s.cold.length > 0) { named.set(s.cold[0].path, true); } } }
+    for (const home of self.cold[0].homes.values()) {
+        if (!named.has(home.path)) { const bytes = home.heldBytes(); total += bytes; held += bytes; }
+    }
+    for (const home of self.cold[0].leaving.values()) { const bytes = home.heldBytes(); total += bytes; held += bytes; }
+    // The cells' bytes counted again: threads that read at once may lose one another's count (ColdMeter).
+    self.cold[0].meter.held.store(held);
+    // One account: the tables keep what they hold and the process's room above its reserve, less what statements were
+    // granted or claimed for windows and have not filled yet (grants have the first claim), less room for the columns the
+    // cells refused since the last eviction (ColdMeter.wanted, up to half the budget: a scan reads back at most that much,
+    // exec.vok resolveParts). A fixed share of the limit (3/8) held 4.0 GB of 10 GiB while 6 GB stood unused, and
+    // ClickBench's URL column (5.1 GB at 100M rows) was read back for each LIKE (1.2 s, 178 ms held).
+    let room = self.cold[0].meter.wanted.load();
+    if (room > self.cold[0].budget / 2) { room = self.cold[0].budget / 2; }
+    self.cold[0].meter.wanted.store(0);
+    const promised = self.cold[0].meter.grants.load() + self.cold[0].meter.windows.load();
+    // KEEP, when given, is the bytes to keep instead (a test of the order of release).
+    let target = keep >= 0 ? keep : total + coldRoom() - roomReserve(self.cold[0].budget) - promised - room;
+    if (target < 0) { target = 0; }
+    // A segment whose file a checkpoint wrote turns cold at once, its columns held in its cells: a database served since its
+    // load reads as a reopened one does, and a kernel reads its columns as lanes (Part.laneBits: a cold segment only). A
+    // release warmed up on the tables it loaded recorded no lane kernel (DB-WARM-COLD-LANES). Past the target, a segment no
+    // checkpoint wrote yet gets its file now; the next checkpoint names it (stored) instead of writing it.
+    const past = total > target;
+    for (const c of warm) {
+        const s = self.tables[c[1]].segments[c[2]];
+        if (!self.cold[0].stored.includes(c[0])) {
+            if (!past) { continue; }
+            try {
+                self.dir.replaceFile(segmentName(c[0]), encode(s));
+            } catch (e) {
+                self.stop(`segment eviction failed: ${e.message()}`);
+                return;
+            }
+            self.cold[0].stored.push(c[0]);
+            self.tables[c[1]].segments[c[2]].slots = [];
+        }
+        const current = self.tables[c[1]].segments[c[2]];
+        let width = current.width(); for (const slot of current.slots) { if (slot >= width) { width = slot + 1; } }
+        const home = self.homeOf(c[0], width);
+        if (current.slots.length === 0) { home.holdAll(current.columns); }
+        else { for (const at of range(0, current.columns.length)) { home.keep(current.slot(at), current.columns[at]); } }
+        self.tables[c[1]].makeCold(c[2], home);
+        // Oldest segment first among the columns not read since (stamp 0), before every column read back.
+        for (const at of range(0, s.columns.length)) {
+            const bytes = home.heldAt(at);
+            if (bytes > 0) { back.push([c[0] - INF, c[1], c[2], at, bytes]); }
+        }
+    }
+    if (!past) { return; }
+    // The columns that readers of retired segments read back go first: no table names them.
+    for (const home of self.cold[0].leaving.values()) {
+        if (total <= target) { return; }
+        const bytes = home.heldBytes();
+        if (bytes > 0) { home.release(); total -= bytes; }
+    }
+    back.sort((a, b) => { return a[0] < b[0]; });
+    for (const c of back) {
+        if (total <= target) { return; }
+        self.tables[c[1]].segments[c[2]].cold[0].releaseAt(c[3]);
+        total -= c[4];
+    }
+    // Then index leaf pages, each tree its share of what is over, to its own spill file (Ordered.evictLeaves).
+    const over = total - target;
+    if (over <= 0) { return; }
+    let trees: i64 = 0;
+    for (const t of self.tables) {
+        trees += t.primary.residentBytes();
+        for (const index of t.secondary) { trees += index.tree.residentBytes(); }
+    }
+    if (trees <= 0) { return; }
+    for (const ti of range(0, self.tables.length)) {
+        const share = evictionShare(self.tables[ti].primary.residentBytes(), over, trees);
+        try {
+            self.tables[ti].primary.evictLeaves(
+                self.dir, spillName(self.cold[0].meter.clock.fetchAdd(1) + 1), share
+            );
+        } catch (e) { self.stop(`index eviction failed: ${e.message()}`); return; }
+        for (const xi of range(0, self.tables[ti].secondary.length)) {
+            const part = evictionShare(self.tables[ti].secondary[xi].tree.residentBytes(), over, trees);
+            try {
+                self.tables[
+                    ti
+                ].secondary[
+                    xi
+                ].tree.evictLeaves(
+                    self.dir, spillName(self.cold[0].meter.clock.fetchAdd(1) + 1), part
+                );
+            } catch (e) { self.stop(`index eviction failed: ${e.message()}`); return; }
+        }
+    }
+    self.noteSpills();
+}

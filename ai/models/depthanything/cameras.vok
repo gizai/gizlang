@@ -1,0 +1,249 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/depthanything/cameras: the cameras of many pictures of one scene in one pass, by Depth Anything 3
+// (ByteDance, 2025; DA3-BASE, DA3-LARGE or DA3-GIANT). DINOv2 (ViT-B, L or g, /14) reads each picture. Its first
+// blocks attend within each picture; before the last of them, with three pictures or more, the reference picture is
+// chosen (the one whose class token is nearest the middle of the pictures' spread in similarity, norm and variance)
+// and put first. From then on, the class token becomes a camera token (one for the reference, one for the others),
+// the blocks take q/k norms and RoPE2D, and they attend across all pictures (odd blocks, every patch at one position)
+// and within each (even blocks). The camera token after the last block, joined to the one after the last block within
+// each picture, goes through the camera decoder: a translation, a quaternion and two fields of view a picture. The
+// depth, ray and Gaussian heads are not read. The choice of the reference is close (its scores differ in the fourth
+// digit), so rounding can change it; the cameras then differ as PyTorch's do with another reference.
+import * as Math from "vok/math";
+import * as Stats from "vok/stats";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {BF16, Tensor} from "../../tensor/core.vok";
+import * as Linears from "../../netops/linear.vok";
+import {Scope} from "../../netops/linear.vok";
+import * as Dinov2 from "../../parts/dinov2.vok";
+import {PATCH, Vit, vit} from "../../parts/dinov2.vok";
+import * as Weights from "../../weights.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Dpt from "../../parts/dpt.vok";
+import {OP_RELU} from "../../tensor/lazy.vok";
+
+/** DA3's checkpoint in each repository (DA3-BASE, Apache-2.0; DA3-LARGE and DA3-GIANT, CC BY-NC 4.0). */
+export const FILE = "model.safetensors";
+/** The network on a GPU; `across`, the first block that attends across pictures (and takes the camera tokens, q/k
+ * norms and RoPE2D): the first with q/k norms. With `metric` (DA3-Metric's ViT-L, a nested checkpoint's), the cameras
+ * are in meters. */
+export type Model = { w: Scope; vit: Vit; across: i64; metric: Option<Vit>; gpu: Gpu; };
+/** The blocks after which DA3-Metric's depth head reads its tokens. */
+const METRIC_LAYERS = [4, 11, 17, 23];
+/** The least sky value of a sky pixel, and the least depth and metric depth a pixel of the scale's fit has. */
+const SKY: f64 = 0.3;
+const LEAST_DEPTH: f64 = 1.0e-3;
+const LEAST_METRIC: f64 = 1.0e-2;
+/** DA3-Metric's depth is in meters times 300 over the focal length in pixels. */
+const METRIC_FOCAL: f64 = 300;
+/** The fewest pictures for which a reference picture is chosen; with fewer, the first is the reference. */
+const CHOOSING: i64 = 3;
+/** The longest side DA3 reads a picture at. */
+const SIDE: i64 = 504;
+
+/** The model of `file` (a DA3 safetensors: ViT-B, L or g; or a nested one, DA3-GIANT and DA3-Metric) on `gpu`: the
+ * encoder and camera decoder, and with DA3-Metric the depth heads of both (the ray, Gaussian and camera encoder parts
+ * are not read). */
+export function load(file: string, gpu: Gpu): Model throws string {
+    const used = ["backbone.pretrained.", "cam_dec.", "head.", "metric.backbone.pretrained.", "metric.head."];
+    const kept = (n: string): string => {
+        const name = n.startsWith("model.da3_metric.") ? `metric.${n.slice(17)}` : n.startsWith("model.da3.") ? n.slice(10)
+            : n.startsWith("model.") ? n.slice(6) : "";
+        return used.some((p: string): bool => name.startsWith(p)) && !name.includes("_aux") ? name : "";
+    };
+    const linears = [".attn.qkv.weight", ".attn.proj.weight", ".mlp.fc1.weight", ".mlp.fc2.weight", ".mlp.w12.weight", ".mlp.w3.weight"];
+    const named = Weights.load(file, gpu, kept,
+        (n, w): Tensor => linears.some((e: string): bool => n.endsWith(e)) ? w.cast(BF16) : w);
+    if (!named.has("backbone.pretrained.camera_token") || !named.has("cam_dec.fc_qvec.weight")) { throw `${file}: not a Depth Anything 3 checkpoint with a camera decoder`; }
+    const w = Linears.scopeOf(named);
+    const v = vit(w, "backbone.pretrained.");
+    let across: i64 = 0;
+    while (across < v.blocks && !named.has(`${v.at}blocks.${across}.attn.q_norm.weight`)) { across += 1; }
+    const metric = named.has("metric.backbone.pretrained.cls_token") ? vit(w, "metric.backbone.pretrained.") : undefined;
+    return { w: w, vit: v, across: across, metric: metric, gpu: gpu };
+}
+
+/** The size DA3 reads a picture of width x height at: the longest side SIDE, the shape kept, each side rounded to a
+ * multiple of 14. [width, height]. */
+export function size(width: i64, height: i64): Vec<i64> {
+    const k = f64(SIDE) / f64(Math.maxI64(width, height));
+    const side = (x: i64): i64 => Math.maxI64(1, i64(Math.round(f64(Math.maxI64(1, i64(Math.round(f64(x) * k)))) / f64(PATCH)))) * PATCH;
+    return [side(width), side(height)];
+}
+
+/** The blocks after which the depth head reads the encoder's tokens, by its size (ViT-B, L or g). */
+function depthLayers(blocks: i64): Vec<i64> {
+    return blocks <= 12 ? [5, 7, 9, 11] : blocks <= 24 ? [11, 15, 19, 23] : [19, 27, 33, 39];
+}
+/** The cameras of `given` (the reference picture's the identity, in meters with DA3-Metric, else in DA3's own scale; the focal
+ * lengths the median over the pictures; [n, 3, H, W], colors 0 to 1; resized by bilinear to size(...) when they are not at it).
+ * `eight`: attention across all pictures on the 8-bit matrix cores where the GPU has them. */
+export function Model.cameras(self: Model, given: Tensor, eight: bool = true): Dinov2.Cameras {
+    const f = given.shape[0]; const sized = size(given.shape[3], given.shape[2]); const W = sized[0]; const H = sized[1];
+    const ph = H / PATCH; const pw = W / PATCH; const n = 1 + ph * pw; const width = self.vit.width; const heads = width / 64;
+    const at = self.vit.at; const w = self.w; const xs = Dinov2.pictures(given, H, W);
+    let t = self.vit.embedded(xs);
+    // With DA3-Metric: the depth head's tokens (the last block within each picture's joined to the last block's
+    // through the last norm), in the reordered pictures' order.
+    const layers = self.metric !== undefined ? depthLayers(self.vit.blocks) : [];
+    let feats: Vec<Tensor> = [];
+    let order: Vec<i64> = []; for (const i of range(0, f)) { order.push(i); }
+    const within = Dinov2.positions(f, 1, ph, pw).on(self.gpu); const across = Dinov2.positions(f, 1, ph, pw, true).on(self.gpu);
+    let local = t;
+    for (const i of range(0, self.vit.blocks)) {
+        if (i === self.across - 1 && f >= CHOOSING) {
+            order = reordered(f, reference(rowsAt(t, f, n, 0).host().flat(), f, width));
+            t = picked(t, order, n);
+        }
+        if (i === self.across) { t = self.withCameraTokens(t, f, n); }
+        const turns = i >= self.across;
+        if (turns && i % 2 === 1) {
+            t = Dinov2.block(w, t, `${at}blocks.${i}.`, heads, f * n, 1.0e-6, across, eight);
+        } else {
+            t = Dinov2.block(w, t, `${at}blocks.${i}.`, heads, n, 1.0e-6, turns ? within : undefined);
+            local = t;
+        }
+        if (layers.includes(i)) {
+            feats.push(TensorCore.concat([local, Rows.layerNorm(t, w.w(`${at}norm.weight`), w.w(`${at}norm.bias`), 1.0e-5)[0]], 1));
+        }
+    }
+    // The camera token joined: [f, 2 width], in the reordered pictures' order.
+    let x = TensorCore.concat([rowsAt(local, f, n, 0), rowsAt(t, f, n, 0)], 1);
+    for (const k of [0, 2]) { x = TensorLazy.lazy(w.linear(x, `cam_dec.backbone.${k}`)).relu().eval(); }
+    const ts = w.linear(x, "cam_dec.fc_t").host().flat(); const qs = w.linear(x, "cam_dec.fc_qvec").host().flat();
+    const fovs = TensorLazy.lazy(w.linear(x, "cam_dec.fc_fov.0")).relu().eval().host().flat();
+    let c2w: Vec<Vec<f64>> = []; for (const i of range(0, f)) { c2w.push([]); }
+    let us: Vec<f64> = []; let vs: Vec<f64> = []; let focals: Vec<f64> = [];
+    for (const k of range(0, f)) {
+        const r = rotation(f64(qs[4 * k]), f64(qs[4 * k + 1]), f64(qs[4 * k + 2]), f64(qs[4 * k + 3]));
+        c2w[order[k]] = [r[0], r[1], r[2], f64(ts[3 * k]), r[3], r[4], r[5], f64(ts[3 * k + 1]), r[6], r[7], r[8], f64(ts[3 * k + 2]), 0, 0, 0, 1];
+        // fov_h then fov_w; the focal length over the side is 1 / (2 tan(fov / 2)).
+        vs.push(0.5 / Math.max(Math.tan(f64(fovs[2 * k]) / 2), 1.0e-6));
+        us.push(0.5 / Math.max(Math.tan(f64(fovs[2 * k + 1]) / 2), 1.0e-6));
+        focals.push((us[k] * f64(W) + vs[k] * f64(H)) / 2);
+    }
+    const metric = self.metric !== undefined ? self.metricScale(feats, xs, order, focals, n, ph, pw, H, W) : undefined;
+    const scale = metric?.scale ?? 1.0;
+    for (const i of range(0, f)) { for (const e of [3, 7, 11]) { c2w[i][e] = c2w[i][e] * scale; } }
+    return { c2w: c2w, fx: Stats.median(us), fy: Stats.median(vs), sky: metric?.sky };
+}
+/** The factor from DA3's scale to meters, as DA3's nested model finds it: each picture's depth and its confidence
+ * (the DualDPT head, `head.`: its tokens `feats` normed, its depth exp of the first output, the confidence 1 plus exp
+ * of the second) against DA3-Metric's depth and sky (its own encoder's tokens, the DPT head `metric.head.`: depth
+ * exp, sky ReLU; the depth times the picture's focal length in pixels over 300); over the pixels that are not sky,
+ * at least the median confidence of those and not too near, the least squares factor of DA3's depth to the metric
+ * one; with it, where each picture shows the sky. `order[k]` is the picture at place k of feats; `focals` are in that
+ * order too. */
+type Metric = { scale: f64; sky: Dinov2.Sky; };
+function Model.metricScale(
+    self: Model, feats: Vec<Tensor>, xs: Vec<Tensor>, order: Vec<i64>, focals: Vec<f64>, n: i64, ph: i64, pw: i64, H: i64, W: i64
+): Metric {
+    const w = self.w; const metric = self.metric!; const aspect = f64(W) / f64(H);
+    const outputs = (x: Tensor, name: string): Tensor => w.conv2d(w.conv2d(x, `${name}.0`, 1, -1, OP_RELU), `${name}.2`);
+    let depths: Vec<f64> = []; let confs: Vec<f64> = []; let metrics: Vec<f64> = []; let clear: Vec<bool> = [];
+    let masks: Vec<Vec<bool>> = []; for (const _ of range(0, order.length)) { masks.push([]); }
+    for (const k of range(0, order.length)) {
+        let maps: Vec<Tensor> = [];
+        for (const fe of feats) {
+            const rows = Rows.layerNorm(fe.slice(0, k * n + 1, (k + 1) * n).contiguous(), w.w("head.norm.weight"), w.w("head.norm.bias"), 1.0e-5)[0];
+            maps.push(rows.transpose().contiguous().reshape([rows.shape[1], ph, pw]));
+        }
+        const out = outputs(Dpt.decoded(w, "head.", maps, H, W, aspect), "head.scratch.output_conv2").host().flat();
+        const tokens = metric.tokens([xs[order[k]]], METRIC_LAYERS, false, 1.0e-5);
+        let mmaps: Vec<Tensor> = []; for (const tk of tokens) { mmaps.push(metric.map(tk, 0, ph, pw)); }
+        const m = Dpt.decoded(w, "metric.head.", mmaps, H, W);
+        const md = outputs(m, "metric.head.scratch.output_conv2").host().flat();
+        const sky = outputs(m, "metric.head.scratch.sky_output_conv2").host().flat();
+        let mask: Vec<bool> = [];
+        for (const p of range(0, H * W)) {
+            depths.push(Math.exp(f64(out[p]))); confs.push(Math.exp(f64(out[H * W + p])) + 1);
+            metrics.push(Math.exp(f64(md[p])) * focals[k] / METRIC_FOCAL); clear.push(Math.max(f64(sky[p]), 0) < SKY); mask.push(!clear[clear.length - 1]);
+        }
+        masks[order[k]] = mask;
+    }
+    let seen: Vec<f64> = []; for (const p of range(0, confs.length)) { if (clear[p]) { seen.push(confs[p]); } }
+    const skies: Dinov2.Sky = { width: W, height: H, masks };
+    if (seen.length <= 10) { return { scale: 1.0, sky: skies }; }
+    const middle = Stats.median(seen);
+    let num = 0.0; let den = 0.0;
+    for (const p of range(0, depths.length)) {
+        if (clear[p] && confs[p] >= middle && metrics[p] > LEAST_METRIC && depths[p] > LEAST_DEPTH) { num += metrics[p] * depths[p]; den += depths[p] * depths[p]; }
+    }
+    return { scale: num / Math.max(den, 1.0e-12), sky: skies };
+}
+/** t ([f n, width]) with each picture's first token replaced by its camera token: the first stored one for the
+ * reference (the first picture), the second for the others. */
+function Model.withCameraTokens(self: Model, t: Tensor, f: i64, n: i64): Tensor {
+    const tokens = self.w.w(`${self.vit.at}camera_token`).reshape([2, t.shape[1]]);
+    let parts: Vec<Tensor> = [];
+    for (const i of range(0, f)) {
+        parts.push(tokens.slice(0, i === 0 ? 0 : 1, i === 0 ? 1 : 2));
+        parts.push(t.slice(0, i * n + 1, (i + 1) * n));
+    }
+    return TensorCore.concat(parts, 0);
+}
+/** Row `k` of each of the f pictures of t ([f n, c]): [f, c]. */
+function rowsAt(t: Tensor, f: i64, n: i64, k: i64): Tensor {
+    return t.reshape([f, n, t.shape[1]]).slice(1, k, k + 1).contiguous().reshape([f, t.shape[1]]);
+}
+/** The pictures of t ([f n, c]) in `order`. */
+function picked(t: Tensor, order: Vec<i64>, n: i64): Tensor {
+    let parts: Vec<Tensor> = [];
+    for (const i of order) { parts.push(t.slice(0, i * n, (i + 1) * n)); }
+    return TensorCore.concat(parts, 0);
+}
+/** The pictures' order with picture `first` first, the others after it as they were. */
+function reordered(f: i64, first: i64): Vec<i64> {
+    let out = [first];
+    for (const i of range(0, f)) { if (i !== first) { out.push(i); } }
+    return out;
+}
+/** DA3's reference picture ("saddle_balanced") of the class tokens `cls` (f rows of `width`): each picture's mean
+ * cosine similarity to the others, its token's norm and its unit token's variance (over n - 1), each scaled to [0, 1]
+ * over the pictures; the picture whose three are nearest 0.5 in sum. */
+function reference(cls: Vec<f32>, f: i64, width: i64): i64 {
+    let norms: Vec<f64> = []; let units: Vec<Vec<f64>> = [];
+    for (const i of range(0, f)) {
+        let s = 0.0; for (const c of range(0, width)) { s += f64(cls[i * width + c]) * f64(cls[i * width + c]); }
+        const norm = Math.sqrt(s); norms.push(norm);
+        let u: Vec<f64> = []; for (const c of range(0, width)) { u.push(f64(cls[i * width + c]) / norm); }
+        units.push(u);
+    }
+    let sims: Vec<f64> = []; let vars: Vec<f64> = [];
+    for (const i of range(0, f)) {
+        let s = 0.0;
+        for (const j of range(0, f)) {
+            if (j === i) { continue; }
+            for (const c of range(0, width)) { s += units[i][c] * units[j][c]; }
+        }
+        sims.push(s / f64(f - 1));
+        let mean = 0.0; for (const c of range(0, width)) { mean += units[i][c]; }
+        mean /= f64(width);
+        let v = 0.0; for (const c of range(0, width)) { v += (units[i][c] - mean) * (units[i][c] - mean); }
+        vars.push(v / f64(width - 1));
+    }
+    const spread = (xs: Vec<f64>, i: i64): f64 => {
+        let lo = xs[0]; let hi = xs[0];
+        for (const x of xs) { lo = Math.min(lo, x); hi = Math.max(hi, x); }
+        return (xs[i] - lo) / (hi - lo + 1.0e-8);
+    };
+    let best = 0; let bestScore = 1.0e30;
+    for (const i of range(0, f)) {
+        const score = Math.abs(spread(sims, i) - 0.5) + Math.abs(spread(norms, i) - 0.5) + Math.abs(spread(vars, i) - 0.5);
+        if (score < bestScore) { best = i; bestScore = score; }
+    }
+    return best;
+}
+/** The rotation (3 x 3 by rows) of the quaternion x, y, z, w (scalar last; made unit). */
+function rotation(i: f64, j: f64, k: f64, r: f64): Vec<f64> {
+    const s = 2 / Math.max(i * i + j * j + k * k + r * r, 1.0e-12);
+    return [
+        1 - s * (j * j + k * k), s * (i * j - k * r), s * (i * k + j * r),
+        s * (i * j + k * r), 1 - s * (i * i + k * k), s * (j * k - i * r),
+        s * (i * k - j * r), s * (j * k + i * r), 1 - s * (i * i + j * j)
+    ];
+}

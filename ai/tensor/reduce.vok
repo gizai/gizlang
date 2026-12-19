@@ -1,0 +1,561 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/tensor/reduce: reductions and softmax on a GPU, in the CPU's order.
+import {Gpu, Buffer} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import * as Tile from "../tile/ir.vok";
+import {lowerKernel} from "../tile/codegen.vok";
+import {Kernel} from "@vok/hw/kernel";
+import * as Math from "vok/math";
+import {F32, OnGpu, Tensor, elements, placed} from "./storage.vok";
+import {full} from "./storage.vok";
+import {blocks256, chainBuffers, chainScalars, chainValue} from "./gpu.vok";
+import {Lazy} from "./lazy.vok";
+import {key} from "./random.vok";
+
+export const SUM_PART: i64 = 262144;
+export const STRICT_BLOCK: i64 = 512;
+
+// ---- Reductions and softmax on a GPU, in the CPU's order -------------------
+// The CPU sums a row in W chains (64 in f32, or 8 in f64 when strict), each
+// adding every Wth element from 0 in index order, then joins them in f64 and
+// adds the tail; softmax keeps 16 such lanes a row. On the GPU each chain is a
+// thread, and a second kernel with one thread a row does the serial join: the
+// same additions in the same order, so the bits are the CPU's, while the
+// threads in a wave serve different rows.
+/** The row r's span: start, end (min of start + len and total), and the end of its whole blocks of `w`. */
+type Span = { start: i64; end: i64; full: i64; };
+function spanOf(k: mut Kernel, r: i64, len: i64, total: i64, w: i64): Span {
+    const start = k.mul(r, len);
+    const e0 = k.add(start, len);
+    const end = k.select(k.ult(total, e0), total, e0);
+    const rem = k.and(k.sub(end, start), k.long(w - 1));
+    return { start: start, end: end, full: k.sub(end, rem) };
+}
+/** One warp a group: a strict sum has only 8 chains a row, so small groups spread its rows over every core. */
+const CHAIN_GROUP: i64 = 32;
+function chainsKernel(strict: bool): Kernel {
+    let w: i64 = 64; let shift: i64 = 6; let acc = K.E_F32;
+    if (strict) { w = 8; shift = 3; acc = K.E_F64; }
+    let k = K.kernel("chains", CHAIN_GROUP);
+    const out = k.buffer("out", acc); const x = k.buffer("x", K.E_F32);
+    const len = k.scalar("len"); const total = k.scalar("total"); const rows = k.scalar("rows");
+    const i = k.global();
+    const r = k.ushr(i, k.long(shift)); const lane = k.and(i, k.long(w - 1));
+    k.when(k.ult(r, rows));
+    const s = spanOf(k, r, len, total, w);
+    if (strict) { k.store(out, i, strictChain(k, x, k.add(s.start, lane), s.full)); }
+    else {
+        const sum = k.variable(k.float(0));
+        const j = k.repeat(k.add(s.start, lane), s.full, k.long(w));
+        k.set(sum, k.add(k.get(sum), k.load(x, j)));
+        k.next(); k.unroll(8);
+        k.store(out, i, k.get(sum));
+    }
+    k.end();
+    return k;
+}
+/** The f64 sum, in order, of every 8th element of x from `from` to `to`. The loads of 16 elements are issued
+ * together: a loop's bound check after each one would make each wait for the one before. */
+function strictChain(k: mut Kernel, x: i64, from: i64, to: i64): i64 {
+    const sum = k.variable(k.double(0));
+    const at = k.variable(from);
+    k.loop();
+    const c = k.get(at);
+    k.breakIf(k.ge(k.add(c, k.long(8 * 15)), to));
+    let u: Vec<i64> = [];
+    for (const q of range(0, 16)) { u.push(k.load(x, k.add(c, k.long(8 * q)))); }
+    for (const q of range(0, 16)) { k.set(sum, k.add(k.get(sum), k.to(K.F64, u[q]))); }
+    k.set(at, k.add(c, k.long(8 * 16)));
+    k.endLoop();
+    const j = k.repeat(k.get(at), to, k.long(8));
+    k.set(sum, k.add(k.get(sum), k.to(K.F64, k.load(x, j))));
+    k.next();
+    return k.get(sum);
+}
+/** Row i joins its chains as sumRange does, in f64, then adds the tail: out[i]
+ * is the f32 of that, or the f64 itself when `wide`. */
+function joinKernel(kind: string, arch: string, strict: bool, wide: bool): Kernel {
+    const w: i64 = strict ? 8 : 64;
+    const varying: i64 = 2147483647;
+    const prog = Tile.trace([1], [
+        { shape: [varying], dtype: wide ? Tile.F64 : Tile.F32 },
+        { shape: [varying, w], dtype: strict ? Tile.F64 : Tile.F32, shapeOf: 0 },
+        { shape: [varying], dtype: Tile.F32 }, { shape: [1], dtype: Tile.I64 }
+    ], (p): void => {
+        p.contraction(false); const id = p.id(0); const z = p.int(0); const width = p.int(w);
+        const out = p.write(0, [256]); const chains = p.read(1, [256]); const input = p.read(2, [256]);
+        const len = p.index(3); const rows = out.dim(0);
+        const last = input.dim(0).sub(rows.sub(p.int(1)).mul(len)).maximum(z).minimum(len);
+        const tail = len.rem(width).maximum(last.rem(width));
+        const row = p.iota([256], 1, Tile.I64).add(id.mul(p.int(256)).value(Tile.I64));
+        const prefix = row.lt(rows.sub(p.int(1)).value(Tile.I64));
+        const start = row.mul(len.value(Tile.I64));
+        const full = start.add(prefix.select(len.sub(len.rem(width)).value(Tile.I64), last.sub(last.rem(width)).value(Tile.I64)));
+        const end = start.add(prefix.select(len.value(Tile.I64), last.value(Tile.I64)));
+        const complete = end.sub(start).ge(p.integer(w));
+        // A row with no whole block has no chains: its buffer is then the input itself (sumRowsGpu), shorter than
+        // this shape says, so such a row reads element 0, never past the buffer's end (it faulted with status 700).
+        const base = row.mul(p.integer(w)); let acc = p.zeros([256], Tile.F64);
+        const chain = (lane: i64): Tile.Tile => chains.gather(complete.select(base.add(p.integer(lane)), p.integer(0)));
+        if (strict) {
+            for (const lane of range(0, 8)) { acc = acc.add(chain(lane)); }
+        } else {
+            for (const lane of range(0, 16)) {
+                let h: Vec<Tile.Tile> = [];
+                for (const q of range(0, 4)) { h.push(chain(16 * q + lane)); }
+                acc = acc.add(h[0].add(h[1]).add(h[2].add(h[3])).to(Tile.F64));
+            }
+        }
+        acc = complete.select(acc, p.zeros([256], Tile.F64));
+        acc = p.fold(z, tail, acc, (j, sum): Tile.Tile => {
+            const at = full.add(j.value(Tile.I64));
+            return at.lt(end).select(sum.add(input.gather(at).to(Tile.F64)), sum);
+        });
+        out.put(wide ? acc : acc.to(Tile.F32), [id]);
+    }, { warps: 8, stages: 0 });
+    return lowerKernel(prog, kind, arch, 8);
+}
+// Rows of LONG elements or more take one 256-thread workgroup each: all of
+// them load 8192 elements of the row into workgroup memory (softmax computes
+// their exps there), then the chain threads add theirs in index order, so the
+// row's loads keep the memory busy while the order of the additions stays.
+const LONG: i64 = 2048;
+const TILE: i64 = 8192;
+/** The tile at `base`: element t + 256 q of it, or past the whole blocks the row's first. */
+function tileLoads(k: mut Kernel, x: i64, base: i64, t: i64, full: i64, start: i64, into: Vec<i64>): void {
+    for (const q of range(0, TILE / 256)) {
+        const ix = k.add(base, k.add(t, k.long(256 * q)));
+        k.set(into[q], k.load(x, k.select(k.ult(ix, full), ix, start)));
+    }
+}
+/** Thread t < W of workgroup g keeps chain t of row g; `kind` is "sum",
+ * "strict" or "softmax", which works on the exps of x - m over the whole blocks of 16. */
+function tilesKernel(kind: string): Kernel {
+    let w: i64 = 64; let acc = K.E_F32;
+    if (kind === "strict") { w = 8; acc = K.E_F64; }
+    if (kind === "softmax") { w = 16; }
+    let k = K.kernel("tiles", 256);
+    let out: i64 = 0; let sums: i64 = 0; let maxes: i64 = 0; let x: i64 = 0; let rows: i64 = 0;
+    let len: i64 = 0; let total: i64 = 0; let n: i64 = 0;
+    if (kind === "softmax") {
+        out = k.buffer("out", K.E_F32);
+        sums = k.buffer("sums", K.E_F32);
+        maxes = k.buffer("maxes", K.E_F32);
+        x = k.buffer("x", K.E_F32);
+        n = k.scalar("n"); rows = k.scalar("rows");
+    } else {
+        out = k.buffer("out", acc); x = k.buffer("x", K.E_F32);
+        len = k.scalar("len"); total = k.scalar("total"); rows = k.scalar("rows");
+    }
+    const tile = k.workgroup(K.E_F32, TILE);
+    const g = k.gid(); const t = k.tid();
+    k.when(k.ult(g, rows));
+    let s: Span = { start: 0, end: 0, full: 0 };
+    let m: i64 = 0;
+    if (kind === "softmax") {
+        s = spanOf(k, g, n, k.mul(k.add(g, k.long(1)), n), 16);
+        m = rowMax(k, maxes, x, g, s);
+    } else { s = spanOf(k, g, len, total, w); }
+    let zero = k.float(0); if (kind === "strict") { zero = k.double(0); }
+    const sum = k.variable(zero);
+    let held: Vec<i64> = [];
+    for (const q of range(0, TILE / 256)) { held.push(k.variable(k.float(0))); }
+    // The next tile's loads are issued before this one's additions.
+    tileLoads(k, x, s.start, t, s.full, s.start, held);
+    const base = k.variable(s.start);
+    k.loop();
+    const b = k.get(base);
+    k.breakIf(k.ge(b, s.full));
+    for (const q of range(0, TILE / 256)) {
+        const kq = k.add(t, k.long(256 * q));
+        let v = k.get(held[q]);
+        if (kind === "softmax") {
+            v = k.exp(k.sub(v, m));
+            const ix = k.add(b, kq);
+            k.when(k.ult(ix, s.full)); k.store(out, ix, v); k.end();
+        }
+        k.sstore(tile, kq, v);
+    }
+    k.barrier();
+    const nb = k.add(b, k.long(TILE));
+    tileLoads(k, x, nb, t, s.full, s.start, held);
+    const lim0 = k.sub(s.full, b);
+    const lim = k.select(k.gt(lim0, k.long(TILE)), k.long(TILE), lim0);
+    k.when(k.lt(t, k.long(w)));
+    // Eight elements of the chain a step, loaded together, added in order.
+    const ck = k.variable(t);
+    k.loop();
+    const c8 = k.get(ck);
+    k.breakIf(k.ge(k.add(c8, k.long(7 * w)), lim));
+    let u: Vec<i64> = [];
+    for (const q of range(0, 8)) { u.push(k.sload(tile, k.add(c8, k.long(q * w)))); }
+    for (const q of range(0, 8)) {
+        if (kind === "strict") {
+            k.set(sum, k.add(k.get(sum), k.to(K.F64, u[q])));
+        } else {
+            k.set(sum, k.add(k.get(sum), u[q]));
+        }
+    }
+    k.set(ck, k.add(c8, k.long(8 * w)));
+    k.endLoop();
+    k.loop();
+    const c1 = k.get(ck);
+    k.breakIf(k.ge(c1, lim));
+    const cv = k.sload(tile, c1);
+    if (kind === "strict") {
+        k.set(sum, k.add(k.get(sum), k.to(K.F64, cv)));
+    } else {
+        k.set(sum, k.add(k.get(sum), cv));
+    }
+    k.set(ck, k.add(c1, k.long(w)));
+    k.endLoop();
+    k.end();
+    k.barrier();
+    k.set(base, nb);
+    k.endLoop();
+    k.when(k.lt(t, k.long(w)));
+    const pi = k.add(k.mul(g, k.long(w)), t);
+    if (kind === "softmax") {
+        k.store(sums, pi, k.get(sum));
+        k.when(k.eq(t, k.long(0))); k.store(maxes, pi, m); k.end();
+    } else { k.store(out, pi, k.get(sum)); }
+    k.end();
+    k.end();
+    return k;
+}
+/** Row r's max: its 16 lane maxes (maxes[16 r ..]) then its tail, each taken
+ * when greater, as the CPU does. */
+function rowMax(k: mut Kernel, maxes: i64, x: i64, r: i64, s: Span): i64 {
+    const mb = k.mul(r, k.long(16));
+    let m = k.float(-1.0 / 0.0);
+    for (const q of range(0, 16)) {
+        const v = k.load(maxes, k.add(mb, k.long(q)));
+        m = k.select(k.gt(v, m), v, m);
+    }
+    const mv = k.variable(m);
+    const j = k.repeat(s.full, s.end, k.long(1));
+    const v = k.load(x, j);
+    k.set(mv, k.select(k.gt(v, k.get(mv)), v, k.get(mv)));
+    k.next();
+    return k.get(mv);
+}
+/** Lane maxes of long rows: all 256 threads of row g's workgroup take a max,
+ * and thread q < 16 writes the max of 16 of them (a max is one in any order). */
+function laneMaxLongKernel(): Kernel {
+    let k = K.kernel("lanemax", 256);
+    const out = k.buffer("out", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const n = k.scalar("n"); const rows = k.scalar("rows");
+    const part = k.workgroup(K.E_F32, 256);
+    const g = k.gid(); const t = k.tid();
+    k.when(k.ult(g, rows));
+    const n16 = k.sub(n, k.and(n, k.long(15)));
+    const base = k.mul(g, n);
+    const m = k.variable(k.float(-1.0 / 0.0));
+    const j = k.repeat(t, n16, k.long(256));
+    k.set(m, k.max(k.get(m), k.load(x, k.add(base, j))));
+    k.next(); k.unroll(8);
+    k.sstore(part, t, k.get(m));
+    k.barrier();
+    k.when(k.lt(t, k.long(16)));
+    let mm = k.float(-1.0 / 0.0);
+    for (const q of range(0, 16)) { mm = k.max(mm, k.sload(part, k.add(k.mul(t, k.long(16)), k.long(q)))); }
+    k.store(out, k.add(k.mul(g, k.long(16)), t), mm);
+    k.end();
+    k.end();
+    return k;
+}
+/** Lane i%16 of row i/16: the max of its every 16th element. */
+function laneMaxKernel(): Kernel {
+    let k = K.kernel("lanemax", 256);
+    const out = k.buffer("out", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const n = k.scalar("n"); const rows = k.scalar("rows");
+    const i = k.global();
+    const r = k.ushr(i, k.long(4)); const lane = k.and(i, k.long(15));
+    k.when(k.ult(r, rows));
+    const n16 = k.sub(n, k.and(n, k.long(15)));
+    const base = k.mul(r, n);
+    const m = k.variable(k.float(-1.0 / 0.0));
+    const j = k.repeat(lane, n16, k.long(16));
+    k.set(m, k.max(k.get(m), k.load(x, k.add(base, j))));
+    k.next(); k.unroll(8);
+    k.store(out, i, k.get(m));
+    k.end();
+    return k;
+}
+/** Lane i%16 of row i/16 writes exp(x - m) of its elements and sums them in order. */
+function expSumKernel(): Kernel {
+    let k = K.kernel("expsum", 256);
+    const out = k.buffer("out", K.E_F32);
+    const sums = k.buffer("sums", K.E_F32);
+    const maxes = k.buffer("maxes", K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    const n = k.scalar("n"); const rows = k.scalar("rows");
+    const i = k.global();
+    const r = k.ushr(i, k.long(4)); const lane = k.and(i, k.long(15));
+    k.when(k.ult(r, rows));
+    const s = spanOf(k, r, n, k.mul(k.add(r, k.long(1)), n), 16);
+    const m = rowMax(k, maxes, x, r, s);
+    const sum = k.variable(k.float(0));
+    const j = k.repeat(k.add(s.start, lane), s.full, k.long(16));
+    const e = k.exp(k.sub(k.load(x, j), m));
+    k.store(out, j, e);
+    k.set(sum, k.add(k.get(sum), e));
+    k.next();
+    k.store(sums, i, k.get(sum));
+    k.when(k.eq(lane, k.long(0))); k.store(maxes, i, m); k.end();
+    k.end();
+    return k;
+}
+/** Row i joins the lane sums in f64, adds the tail's exps, stores the f32 of
+ * 1/s for the whole blocks and scales the tail by 1/s in f64. */
+function softmaxJoinKernel(): Kernel {
+    let k = K.kernel("smjoin", 256);
+    const out = k.buffer("out", K.E_F32);
+    const scales = k.buffer("scales", K.E_F32);
+    const sums = k.buffer("sums", K.E_F32);
+    const maxes = k.buffer("maxes", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const n = k.scalar("n"); const rows = k.scalar("rows");
+    const i = k.global();
+    k.when(k.ult(i, rows));
+    const s = spanOf(k, i, n, k.mul(k.add(i, k.long(1)), n), 16);
+    const mb = k.mul(i, k.long(16));
+    const m = k.load(maxes, mb);
+    let acc = k.double(0);
+    for (const q of range(0, 16)) { acc = k.add(acc, k.to(K.F64, k.load(sums, k.add(mb, k.long(q))))); }
+    const sum = k.variable(acc);
+    const j = k.repeat(s.full, s.end, k.long(1));
+    k.set(sum, k.add(k.get(sum), k.to(K.F64, k.exp(k.sub(k.load(x, j), m)))));
+    k.next();
+    const inv = k.div(k.double(1), k.get(sum));
+    k.store(scales, i, k.to(K.F32, inv));
+    const j2 = k.repeat(s.full, s.end, k.long(1));
+    k.store(out, j2, k.to(K.F32, k.mul(k.to(K.F64, k.exp(k.sub(k.load(x, j2), m))), inv)));
+    k.next();
+    k.end();
+    return k;
+}
+/** Workgroup g scales 256 elements of row g / per, part g % per, of the whole blocks. */
+function scaleKernel(kind: string, arch: string, n: i64): Kernel {
+    const varying: i64 = 2147483647;
+    const prog = Tile.trace([1], [
+        {shape: [varying, n], dtype: Tile.F32}, {shape: [varying], dtype: Tile.F32, shapeOf: 0}
+    ], (p): void => {
+        p.contraction(false);
+        const per = p.int(Math.maxI64(1, blocks256(n - n % 16))); const id = p.id(0);
+        const row = id.div(per); const part = id.rem(per);
+        const input = p.read(0, [1, 256]).at([row, part]);
+        const scale = p.read(1, [1]).at([row]);
+        const col = p.iota([1, 256], 1, Tile.I64).add(part.mul(p.int(256)).value(Tile.I64));
+        // The join already scaled the tail. Each disjoint tile leaves those elements unchanged.
+        p.write(0, [1, 256]).put(col.lt(p.integer(n - n % 16)).select(input.mul(scale), input), [row, part]);
+    }, { warps: 8, stages: 0 });
+    return lowerKernel(prog, kind, arch, 8);
+}
+/** Rows of `len` of a buffer of `total` elements summed on `gpu` in sumRange's
+ * order: f32 sums, or f64s when `wide`. */
+export function sumRowsGpu(gpu: Gpu, x: Buffer, len: i64, total: i64, rows: i64, strict: bool, wide: bool): Buffer {
+    let w: i64 = 64; let width: i64 = 4; let key = "";
+    if (strict) { w = 8; width = 8; key = " strict"; }
+    if (wide) { key = `${key} wide`; }
+    const backend = gpu.kind; const arch = gpu.arch;
+    const join = gpu.compile(`tile${Tile.ABI} join${key}`, (): Kernel => { return joinKernel(backend, arch, strict, wide); });
+    // Without a whole block in any row the join reads no chains.
+    let partial = x;
+    if (len >= w) {
+        partial = gpu.bytes(rows * w * width);
+        if (len >= LONG && !strict) {
+            let kind = "sum";
+            if (strict) { kind = "strict"; }
+            const chosen = kind;
+            const tiles = gpu.compile(`tiles ${chosen}`, (): Kernel => { return tilesKernel(chosen); });
+            gpu.run(tiles, rows, 256, [partial, x], [u64(len), u64(total), u64(rows)]);
+        } else {
+            const chains = gpu.compile(`chains${key}`, (): Kernel => { return chainsKernel(strict); });
+            gpu.run(
+                chains,
+                (rows * w + CHAIN_GROUP - 1) / CHAIN_GROUP,
+                CHAIN_GROUP,
+                [partial, x],
+                [u64(len), u64(total), u64(rows)]
+            );
+        }
+    }
+    let size = 4 * rows;
+    if (wide) { size = 8 * rows; }
+    const out = gpu.bytes(size);
+    gpu.run(join, blocks256(rows), 256, [out, partial, x], [u64(rows), u64(total), u64(len)]);
+    return out;
+}
+/** Tensor.sum on a GPU, with its bits. */
+export function sumGpu(x: Tensor, strict: bool): f64 {
+    const p = x.cast(F32).onGpu();
+    return f64FromBits(p.gpu.downloadBytes(totalGpu(p, elements(x.shape), strict, 0)).readU64LE(0));
+}
+/** The sum of p's `total` elements as Tensor.sum adds them: the sums of its blocks (strict: of STRICT_BLOCK, else of
+ * SUM_PART), those of each part of SUM_PART pairwise, then the parts in order, in f64. With `divisor` 0 the result is
+ * that f64; else the f32 of the sum / divisor. */
+export function totalGpu(p: OnGpu, total: i64, strict: bool, divisor: i64): Buffer {
+    const gpu = p.gpu;
+    let chunk = SUM_PART; if (strict) { chunk = STRICT_BLOCK; }
+    const rows = Math.maxI64(1, (total + chunk - 1) / chunk);
+    const sums = sumRowsGpu(gpu, p.buffer, chunk, total, rows, strict, true);
+    const per = SUM_PART / chunk; const parts = (rows + per - 1) / per;
+    let partial = sums;
+    if (per > 1 && rows > 1) {
+        partial = gpu.bytes(8 * parts);
+        const ofParts = gpu.compile("parts", (): Kernel => { return partsKernel(); });
+        gpu.run(ofParts, parts, 256, [partial, sums], [u64(rows), u64(per)]);
+    }
+    const wide = divisor === 0;
+    let size: i64 = 4; if (wide) { size = 8; }
+    const out = gpu.bytes(size);
+    const kind = gpu.kind; const arch = gpu.arch;
+    const join = gpu.compile(`tile${Tile.ABI} total ${wide} ${parts}`, (): Kernel => { return totalKernel(kind, arch, wide, parts); });
+    gpu.run(join, 1, 32, [out, partial], [u64(divisor)]);
+    return out;
+}
+/** Workgroup g: part g, the f64 sums of rows per g to per (g + 1) (at most 512) joined as `pairwise` joins them. */
+function partsKernel(): Kernel {
+    let k = K.kernel("parts", 256);
+    const out = k.buffer("out", K.E_F64); const sums = k.buffer("sums", K.E_F64);
+    const rows = k.scalar("rows"); const per = k.scalar("per");
+    const v = k.workgroup(K.E_F64, 512);
+    const g = k.gid(); const t = k.tid();
+    const from = k.mul(g, per); const left = k.sub(rows, from);
+    const n = k.select(k.lt(left, per), left, per);
+    for (const q of range(0, 2)) {
+        const at = k.add(t, k.long(256 * q));
+        k.when(k.lt(at, n)); k.sstore(v, at, k.load(sums, k.add(from, at))); k.end();
+    }
+    k.barrier();
+    const count = k.variable(n);
+    for (const level of range(0, 9)) {
+        const c = k.get(count); const half = k.ushr(c, k.long(1)); const odd = k.eq(k.and(c, k.long(1)), k.long(1));
+        const pair = k.lt(t, half); const twice = k.add(t, t);
+        const sum = k.add(
+            k.sload(v, k.select(pair, twice, k.long(0))), k.sload(v, k.select(pair, k.add(twice, k.long(1)), k.long(0)))
+        );
+        const carry = k.eq(t, k.select(odd, half, k.long(-1)));
+        const last = k.sload(v, k.select(carry, k.sub(c, k.long(1)), k.long(0)));
+        k.barrier();
+        k.when(pair); k.sstore(v, t, sum); k.end();
+        k.when(carry); k.sstore(v, half, last); k.end();
+        k.barrier();
+        k.set(count, k.add(half, k.and(c, k.long(1))));
+    }
+    k.when(k.eq(t, k.long(0))); k.store(out, g, k.sload(v, k.long(0))); k.end();
+    return k;
+}
+/** Add the parts in order and store one value: the F64 sum, or the F32 of sum / divisor. */
+function totalKernel(kind: string, arch: string, wide: bool, parts: i64): Kernel {
+    const prog = Tile.trace([1], [
+        { shape: [1], dtype: wide ? Tile.F64 : Tile.F32 },
+        { shape: [parts], dtype: Tile.F64 }, { shape: [1], dtype: Tile.I64 }
+    ], (p): void => {
+        p.contraction(false); const z = p.int(0);
+        const out = p.write(0, [1]); const input = p.read(1, [1]);
+        const divisor = p.scalar(2);
+        const sum = p.fold(z, input.dim(0), p.zeros([1], Tile.F64),
+            (q, acc): Tile.Tile => acc.add(input.gather(q.value(Tile.I64))));
+        const value = wide ? sum : sum.div(divisor.to(Tile.F64)).to(Tile.F32);
+        out.put(value, [z]);
+    }, { warps: 1, stages: 0 });
+    return lowerKernel(prog, kind, arch, 1, true);
+}
+/** A strict sum of at most SMALL_TOTAL elements (64 blocks of STRICT_BLOCK) takes one kernel (smallTotalKernel). */
+export const SMALL_TOTAL: i64 = 32768;
+/** One workgroup: the strict sum of a chain's n elements (at most SMALL_TOTAL) in totalGpu's order, then the f32 of
+ * sum / divisor. Thread c of the first rows * 8 adds chain c (every 8th element of block c / 8 in order, in f64);
+ * thread r joins block r's chains and tail; the blocks' sums are joined pairwise, then added to 0 (as totalKernel). */
+export function smallTotalKernel(x: Lazy, dtypes: Vec<i64>): Kernel {
+    let k = K.kernel("small_total", 256);
+    const out = k.buffer("out", K.E_F32);
+    const slots = chainBuffers(k, dtypes); const scalars = chainScalars(k, dtypes);
+    const n = k.scalar("n"); const divisor = k.scalar("divisor");
+    const chains = k.workgroup(K.E_F64, 8 * SMALL_TOTAL / STRICT_BLOCK);
+    const v = k.workgroup(K.E_F64, SMALL_TOTAL / STRICT_BLOCK);
+    const t = k.tid(); const len = k.long(STRICT_BLOCK);
+    const rows = k.udiv(k.add(n, k.long(STRICT_BLOCK - 1)), len);
+    for (const q of range(0, 2)) {
+        const c = k.add(t, k.long(256 * q));
+        k.when(k.lt(c, k.mul(rows, k.long(8))));
+        const s = spanOf(k, k.ushr(c, k.long(3)), len, n, 8);
+        const sum = k.variable(k.double(0));
+        const j = k.repeat(k.add(s.start, k.and(c, k.long(7))), s.full, k.long(8));
+        k.set(sum, k.add(k.get(sum), k.to(K.F64, chainValue(k, x, slots, scalars, j, -1, -1, -1))));
+        k.next();
+        k.sstore(chains, c, k.get(sum));
+        k.end();
+    }
+    k.barrier();
+    k.when(k.lt(t, rows));
+    const s = spanOf(k, t, len, n, 8);
+    const sum = k.variable(k.double(0));
+    k.when(k.ge(k.sub(s.end, s.start), k.long(8)));
+    let acc = k.double(0);
+    for (const l of range(0, 8)) { acc = k.add(acc, k.sload(chains, k.add(k.mul(t, k.long(8)), k.long(l)))); }
+    k.set(sum, acc);
+    k.end();
+    const j = k.repeat(s.full, s.end, k.long(1));
+    k.set(sum, k.add(k.get(sum), k.to(K.F64, chainValue(k, x, slots, scalars, j, -1, -1, -1))));
+    k.next();
+    k.sstore(v, t, k.get(sum));
+    k.end();
+    k.barrier();
+    // partsKernel's levels over the rows.
+    const left = k.variable(rows);
+    for (const level of range(0, 6)) {
+        const c = k.get(left); const half = k.ushr(c, k.long(1)); const odd = k.eq(k.and(c, k.long(1)), k.long(1));
+        const pair = k.lt(t, half); const twice = k.add(t, t);
+        const pairSum = k.add(
+            k.sload(v, k.select(pair, twice, k.long(0))), k.sload(v, k.select(pair, k.add(twice, k.long(1)), k.long(0)))
+        );
+        const carry = k.eq(t, k.select(odd, half, k.long(-1)));
+        const last = k.sload(v, k.select(carry, k.sub(c, k.long(1)), k.long(0)));
+        k.barrier();
+        k.when(pair); k.sstore(v, t, pairSum); k.end();
+        k.when(carry); k.sstore(v, half, last); k.end();
+        k.barrier();
+        k.set(left, k.add(half, k.and(c, k.long(1))));
+    }
+    k.when(k.eq(t, k.long(0)));
+    const total = k.add(k.double(0), k.sload(v, k.long(0)));
+    k.store(out, k.long(0), k.to(K.F32, k.div(total, k.to(K.F64, divisor))));
+    k.end();
+    return k;
+}
+// Softmax as Tensor.softmax computes it, in four kernels: lane i%16 of row i/16
+// takes the max of its every 16th element; the lanes, with the row's tail, give
+// the max m, and each lane writes exp(x - m) and sums it in order; one thread a
+// row joins the sums in f64, adds the tail's exps and scales the tail by 1/s in
+// f64; every element of the whole blocks is then scaled by the f32 of 1/s.
+export function softmaxGpu(x: Tensor): Tensor {
+    const p = x.cast(F32).onGpu();
+    const gpu = p.gpu;
+    const n = x.shape[x.shape.length - 1];
+    const total = elements(x.shape);
+    const rows = total / Math.maxI64(n, 1);
+    const out = gpu.buffer(total);
+    if (total === 0) { return placed(x.shape, gpu, out, F32); }
+    const join = gpu.compile("smjoin", (): Kernel => { return softmaxJoinKernel(); });
+    const kind = gpu.kind; const arch = gpu.arch;
+    const scale = gpu.compile(`tile${Tile.ABI} scale ${n}`, (): Kernel => { return scaleKernel(kind, arch, n); });
+    const maxes = gpu.buffer(rows * 16); const sums = gpu.buffer(rows * 16); const scales = gpu.buffer(rows);
+    if (n >= LONG) {
+        const laneMax = gpu.compile("lanemax long", (): Kernel => { return laneMaxLongKernel(); });
+        const tiles = gpu.compile("tiles softmax", (): Kernel => { return tilesKernel("softmax"); });
+        gpu.run(laneMax, rows, 256, [maxes, p.buffer], [u64(n), u64(rows)]);
+        gpu.run(tiles, rows, 256, [out, sums, maxes, p.buffer], [u64(n), u64(rows)]);
+    } else {
+        const laneMax = gpu.compile("lanemax", (): Kernel => { return laneMaxKernel(); });
+        const expSum = gpu.compile("expsum", (): Kernel => { return expSumKernel(); });
+        gpu.run(laneMax, blocks256(rows * 16), 256, [maxes, p.buffer], [u64(n), u64(rows)]);
+        gpu.run(expSum, blocks256(rows * 16), 256, [out, sums, maxes, p.buffer], [u64(n), u64(rows)]);
+    }
+    gpu.run(join, blocks256(rows), 256, [out, scales, sums, maxes, p.buffer], [u64(n), u64(rows)]);
+    const per = Math.maxI64(1, blocks256(n - n % 16));
+    gpu.run(scale, rows * per, 256, [out, scales, out], [u64(rows)]);
+    return placed(x.shape, gpu, out, F32);
+}

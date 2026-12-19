@@ -1,0 +1,834 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Sorts: sort keys, top-k and nearest-neighbor tops, sorted runs and their merge, and late
+// materialization of the columns a top reads after it has chosen its rows.
+import * as Task from "vok/task";
+import {narrow, decOf, decFloat} from "@vok/model/decimal";
+import {bitsCount} from "@vok/model/core/kernels";
+import {Value, Type} from "@vok/model/value";
+import {Column, builder, emptyColumn, noTexts, orderParallel} from "@vok/model/core/column";
+import {ZONE, ColdHome, decodeRows} from "../../core/segment.vok";
+import {Graph} from "../../core/vector.vok";
+import {Scalar} from "@vok/model/sql/types/scalar";
+import {isInterval} from "@vok/model/sql/types/types";
+import {DbError, dbError} from "@vok/model/error";
+import {Part, pgOrder} from "../../core/table.vok";
+import {Tx, ownTouched} from "../../core/engine.vok";
+import {
+    X,
+    Ctx,
+    Reg,
+    evalBatch,
+    regAt,
+    gatherBatch,
+    colX,
+    constX,
+    node,
+    COL,
+    OUTER,
+    LE,
+    LT,
+    GT,
+    EQ,
+    NOT,
+    ISNULL,
+    GE,
+    overdue,
+    residentRowExpression,
+    temporalAs
+} from "./vm.vok";
+import {Batch, cell} from "@vok/model/sql/batch";
+import {Rel, SCAN, FILTER, PROJECT, types, out} from "./plan.vok";
+import {Env, batchOf, orderCompare, storedTypes, typedValues} from "./execenv.vok";
+import {valuesAt} from "./groups.vok";
+import {alsoRead, emptyNeed, markRead, transformBatch} from "./pipeline.vok";
+import {coldReads, coldColumnError, matchNode, resolveParts, zoneTerms} from "./scan.vok";
+import {oneBatch} from "./hashjoin.vok";
+
+/** Sorted rows: keys per row (`key`), the row's batch and position. */
+type Keyed2 = { key: Vec<Value>; batch: i64; row: i64; };
+/** One zone block's best value for a top (zoneCut): ORDER puts the blocks in order; V at SCALE (-1: an integer or a time of
+ * its unit) is the value exactly, and ROWS its rows. */
+type ZoneBest = { order: f64; v: i64; scale: i64; rows: i64; };
+/** Whether a condition of SCAN rejects the NULLs of its output column COL: a comparison with it, or COL IS NOT NULL. A top whose
+ * NULLs sort first then has none to put first, and its cut may drop them. */
+function nullRejected(scan: Rel, col: i64): bool {
+    for (const x of scan.pred) {
+        let y = x; let negated = false;
+        if (y.op === NOT && y.kids.length === 1) { y = y.kids[0]; negated = true; }
+        const compares = !negated && (y.op === EQ || y.op === LT || y.op === LE || y.op === GT || y.op === GE);
+        const notNull = y.op === ISNULL && (y.b === 1) !== negated;
+        if (!compares && !notNull) { continue; }
+        for (const k of y.kids) { if (k.op === COL && k.a === col) { return true; } }
+    }
+    return false;
+}
+/** The scan's own bound on its column COL that a top's best values reach first (zoneCut): `COL < C` or `COL <= C` for a
+ * descending top, `>` or `>=` for an ascending one (zoneTerms, as the zone maps read it), C as a float of the column's
+ * values (a time of UNIT), and whether C passes. None when no condition bounds it so. */
+type KeyBound = { at: f64; inclusive: bool; };
+function keyBound(scan: Rel, col: i64, desc: bool, unit: i64, ctx: Ctx): Option<KeyBound> throws DbError {
+    for (const term of zoneTerms(scan, ctx)) {
+        const op = term.op;
+        if (term.col !== col || (desc ? op !== LT && op !== LE : op !== GT && op !== GE)) { continue; }
+        let at = 0.0; let known = true; const v = term.v;
+        if (unit >= 0) {
+            const n = temporalAs(v, unit); if (n !== undefined) { at = f64(n); } else { known = false; }
+        } else {
+            switch (v.kind) {
+                case "int": { const n = v.v; at = f64(n); break; }
+                case "decimal": { const d = v.d; at = decFloat(d); break; }
+                case "float": { const x = v.v; at = x; break; }
+                case "null": { known = false; break; } case "boolean": { known = false; break; }
+                case "temporal": { known = false; break; } case "text": { known = false; break; }
+                case "vector": { known = false; break; } case "blob": { known = false; break; }
+            }
+        }
+        if (known) { return { at, inclusive: op === LE || op === GE }; }
+    }
+    return undefined;
+}
+/** Sort R with its first key bounded, as DuckDB's Top-N dynamic filter: the key is an integer, date, time or decimal column
+ * of R's scan (under filters and projections), and its zone maps give each block's best value (the lowest ascending, the
+ * highest descending). The best blocks that hold WANT rows, and at least KEEP blocks, set the bound Z, a value one of
+ * them holds; each of them holds a row at Z or better, so over KEEP blocks the cut finds the top unless other conditions
+ * drop those rows (keys over a random id put every block's best at the newest hour: four blocks found four rows of 20,
+ * and four rounds read more than the whole sort). The scan gets
+ * `key <= Z` (`>=` descending), so it reads only the blocks that can pass (zoneBlocks). When it keeps as many rows as the
+ * sort keeps they are the first of all, whatever Z is: each is before every row it left out. The blocks are ordered by
+ * their values as floats, which only chooses Z. None when the key is another expression, its NULLs sort first and no
+ * condition of the scan rejects them, or the best blocks hold over a quarter of the rows: the full scan then costs little
+ * more than the cut, which may find too few. */
+export function zoneCut(env: Env, r: Rel, want: i64, keep: i64): Option<Rel> throws DbError {
+    const none: Rel | undefined = undefined;
+    if (r.exprs.length === 0 || r.exprs[0].op !== COL || r.kids.length !== 1) { return none; }
+    let chain: Vec<Rel> = []; let below = r.kids[0]; let col = r.exprs[0].a;
+    while (below.op === FILTER || below.op === PROJECT) {
+        if (below.kids.length !== 1) { return none; }
+        if (below.op === PROJECT) {
+            if (col >= below.exprs.length || below.exprs[col].op !== COL) { return none; }
+            col = below.exprs[col].a;
+        }
+        chain.push(below); below = below.kids[0];
+    }
+    if (below.op !== SCAN || below.kids.length > 0 || col < 0 || col >= below.cols.length) { return none; }
+    const t = env.engine.tableNamed(env.tx, below.table); const c = below.cols[col];
+    if (c < 0 || c >= t.schema.columns.length) { return none; }
+    const def = t.schema.columns[c]; const desc = r.desc[0];
+    if (r.nullsFirst[0] && def.nullable && !nullRejected(below, col)) { return none; }
+    const ty = def.ty; let unit: i64 = -1;
+    if (ty.kind === "temporal") { const u = ty.unit; unit = u; }
+    else if (ty.kind !== "int" && ty.kind !== "decimal") { return none; }
+    // Each block's best value and rows; a part without zone maps is always read, and so is a block whose best is past the
+    // scan's own bound on the key (keyBound): it may hold the top's rows just inside it, below any bound the cut sets. Over
+    // random ids each block reached past `createdAt < C`, and rounds of cuts that found no row took twice the full top.
+    const limit = keyBound(below, col, desc, unit, env.ctx);
+    let bests: Vec<ZoneBest> = []; let always: i64 = 0;
+    for (const p of t.parts()) {
+        const seg = p.segment;
+        if (seg === undefined) { always += p.rows; continue; }
+        const blocks = (seg.rows + ZONE - 1) / ZONE;
+        if (c >= seg.width() || seg.zones[c].lo.length !== blocks) { always += seg.rows; continue; }
+        let scale: i64 = -1; let unitOf = 1.0;
+        if (ty.kind === "decimal") {
+            const s = seg.decimalScale(c);
+            if (s === undefined) { always += seg.rows; continue; }
+            scale = s; for (const i of range(0, s)) { unitOf = unitOf * 10.0; }
+        }
+        const z = seg.zones[c];
+        for (const k of range(0, blocks)) {
+            if (z.lo[k] > z.hi[k]) { continue; }
+            let rows = seg.rows - k * ZONE;
+            if (rows > ZONE) { rows = ZONE; }
+            const v = desc ? z.hi[k] : z.lo[k]; const order = f64(v) / unitOf;
+            if (limit !== undefined) {
+                // Past the bound with its other end too, the block holds no row the scan keeps (zoneBlocks skips it).
+                const b = limit.at; const inside = limit.inclusive; const far = f64(desc ? z.lo[k] : z.hi[k]) / unitOf;
+                if (desc ? far > b || (far === b && !inside) : far < b || (far === b && !inside)) { continue; }
+                if (desc ? order > b || (order === b && !inside) : order < b || (order === b && !inside)) {
+                    always += rows; continue;
+                }
+            }
+            bests.push({ order, v, scale, rows });
+        }
+    }
+    if (desc) {
+        bests.sort((a, b) => { return a.order > b.order; });
+    } else {
+        bests.sort((a, b) => { return a.order < b.order; });
+    }
+    let rows = always; let at: i64 = 0; let total = always; for (const b of bests) { total += b.rows; }
+    while (at < bests.length && (rows < want || at < keep)) { rows += bests[at].rows; at += 1; }
+    if (at === 0 || at >= bests.length || 4 * rows > total) { return none; }
+    const z = bests[at - 1];
+    let bound: Value = { kind: "int", v: z.v };
+    if (unit >= 0) { bound = { kind: "temporal", v: z.v, unit }; }
+    if (z.scale >= 0) { bound = { kind: "decimal", d: decOf(z.v, z.scale) }; }
+    let op = LE; if (desc) { op = GE; }
+    let scan = below; scan.pred.push(node(op, [colX(col, below.out[col].ty), constX(bound)]));
+    let narrow = scan; let i = chain.length - 1;
+    while (i >= 0) { let up = chain[i]; up.kids = [narrow]; narrow = up; i -= 1; }
+    let out = r; out.kids = [narrow];
+    return out;
+}
+/** pgvector's default hnsw.ef_search: the search breadth of a vector index top-k (nearTop). */
+export const NEAR_EF: i64 = 40;
+/** Whether x reads no column of a row, so one evaluation gives its value. */
+export function columnFree(x: X): bool {
+    if (x.op === COL || x.op === OUTER) { return false; }
+    for (const k of x.kids) { if (!columnFree(k)) { return false; } }
+    return true;
+}
+/** One byte a row of part p (columns `cols` of the table, of types `ts`): 1 when the row passes every condition of
+ * `preds` and `live` (empty: every row) has it. */
+function passMask(
+    p: Part, cols: Vec<i64>, ts: Vec<Type>, preds: Vec<X>, live: bytes, ctx: Ctx
+): bytes throws DbError {
+    let mask: bytes = new Array(p.rows).fill(0u);
+    if (p.rows === 0) { return mask; }
+    const kept = passing(p, cols, ts, preds, undefined, ctx);
+    for (const i of range(0, kept.n)) {
+        const row = kept.posOf(i);
+        if (live.length === 0 || live[row] === 1u) { mask[row] = 1u; }
+    }
+    return mask;
+}
+/** One byte for each of `rows` of part p: 1 when `preds` pass it. */
+export function passRows(
+    p: Part, cols: Vec<i64>, ts: Vec<Type>, preds: Vec<X>, rows: Vec<u32>, ctx: Ctx
+): bytes throws DbError {
+    let out: bytes = new Array(rows.length).fill(0u);
+    if (rows.length === 0) { return out; }
+    const kept = passing(p, cols, ts, preds, rows, ctx);
+    for (const i of range(0, kept.n)) { out[kept.posOf(i)] = 1u; }
+    return out;
+}
+/** The rows of part p (or only `rows` of it) that `preds` pass, as one filter of a batch of columns `cols`. Only the
+ * columns a condition reads are given; the others stay empty, so the filter gathers nothing of them. */
+function passing(
+    p: Part, cols: Vec<i64>, ts: Vec<Type>, preds: Vec<X>, rows: Option<Vec<u32>>, ctx: Ctx
+): Batch throws DbError {
+    let cs: Vec<Column> = []; let n = p.rows;
+    const used = alsoRead(new Array(cols.length).fill(false), preds);
+    for (const j of range(0, cols.length)) {
+        if (!used[j]) { cs.push(emptyColumn(ts[j])); continue; }
+        const rs = rows;
+        if (rs !== undefined) {
+            cs.push(p.column(cols[j]).gather(rs));
+            n = rs.length;
+        } else {
+            cs.push(p.column(cols[j]));
+        }
+    }
+    return transformBatch(
+        { kind: "filter", pred: preds, keep: [] }, { cols: cs, types: ts, n: n, base: 0, ids: [] }, ctx
+    );
+}
+/** Each part's bitmap of the rows `preds` pass (passMask) in place of its visible rows; returns how many pass. */
+export function passMasks(
+    parts: Vec<Part>, below: Rel, preds: Vec<X>, lives: mut Vec<bytes>, ctx: Ctx
+): i64 throws DbError {
+    let passed: i64 = 0;
+    for (const i of range(0, parts.length)) {
+        overdue(ctx.deadline);
+        lives[i] = passMask(parts[i], below.cols, types(below), preds, lives[i], ctx);
+        passed += bitsCount(lives[i]);
+    }
+    return passed;
+}
+/** Adds OUT to PROJECTED and its index to ORDER by its key OUT[AT]; equal keys keep the order they came in. */
+export function placeNear(projected: mut Vec<Vec<Value>>, order: mut Vec<i64>, out: Vec<Value>, at: i64): void {
+    const n = projected.length; projected.push(out); order.push(n);
+    let j = n;
+    while (j > 0 && orderCompare(out[at], projected[order[j - 1]][at], false, false) < 0) {
+        order[j] = order[j - 1];
+        j -= 1;
+    }
+    order[j] = n;
+}
+/** The graph of vector column c of part p when p is a cold segment whose graph for the metric keeps its level 0 links in
+ * the file (Graph.onDisk): nearTop walks it there (searchDisk) and reads only the nodes it takes. */
+export function coldGraph(p: Part, c: i64, metric: i64): Option<Graph> {
+    const s = p.segment;
+    if (s !== undefined) {
+        if (s.cold.length === 0 || c >= s.graphs.length) { return undefined; }
+        const g = s.graphs[c];
+        if (g.rows > 0 && g.rows === p.rows && g.metric === metric && g.linksAt >= 0) { return g; }
+    }
+    return undefined;
+}
+/** A sort key over one batch: integers, dates, booleans and decimals of one scale as their raw
+ * i64, text as its dictionary's rank (each distinct string compared once), anything else as
+ * values; each orders as orderCompare does. */
+export type SortKey = { typed: bool; iv: Vec<i64>; nulls: bytes; vals: Vec<Value>; desc: bool; nullsFirst: bool; };
+export function sortKeyOf(reg: Reg, n: i64, desc: bool, nullsFirst: bool): SortKey {
+    let k: SortKey = { typed: true, iv: [], nulls: b"", vals: [], desc: desc, nullsFirst: nullsFirst };
+    switch (reg.kind) {
+        case "col": {
+            const c = reg.c;
+            if (c.kind === "int") {
+                const v = c.values;
+                const nulls = c.nulls;
+                k.iv = v;
+                k.nulls = nulls;
+                return k;
+            } else if (c.kind === "decimal") {
+                const v = c.values; const highs = c.highs; const scale = c.scale; const nulls = c.nulls;
+                if (scale >= 0 && highs.length === 0) { k.iv = v; k.nulls = nulls; return k; }
+            } else if (c.kind === "text") {
+                const codes = c.codes; const dict = c.dict; const nulls = c.nulls;
+                // The dictionary in order, by the same parallel sort as rows (4.5M comments took 4.8 s on one core).
+                let words: Vec<Value> = [];
+                for (const e of range(0, dict.size())) { words.push({ kind: "text", v: dict.get(e) }); }
+                const order = sortedRows(
+                    [{ typed: false, iv: [], nulls: b"", vals: words, desc: false, nullsFirst: false }],
+                    dict.size(),
+                    false
+                );
+                let rank: Vec<i64> = new Array(dict.size()).fill(0);
+                for (const i of range(1, order.length)) {
+                    rank[order[i]] = rank[order[i - 1]];
+                    if (orderCompare(words[order[i - 1]], words[order[i]], false, false) < 0) {
+                        rank[order[i]] += 1;
+                    }
+                }
+                let iv: Vec<i64> = new Array(n).fill(0);
+                const hasNulls = nulls.length > 0;
+                for (const i of range(0, n)) {
+                    if (!(hasNulls && nulls[i] === 1u)) { iv[i] = rank[i64(codes[i])]; }
+                }
+                k.iv = iv; k.nulls = nulls;
+                return k;
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    k.typed = false;
+    for (const i of range(0, n)) { k.vals.push(regAt(reg, i)); }
+    return k;
+}
+/** Rows a and b by the keys: negative when a comes first, 0 when they tie. */
+function compareRows(keys: Vec<SortKey>, a: i64, b: i64): i64 {
+    for (const key of keys) {
+        if (!key.typed) {
+            const c = orderCompare(key.vals[a], key.vals[b], key.desc, key.nullsFirst);
+            if (c !== 0) { return c; }
+            continue;
+        }
+        const an = key.nulls.length > 0 && key.nulls[a] === 1u; const bn = key.nulls.length > 0 && key.nulls[b] === 1u;
+        if (an || bn) {
+            if (an && bn) { continue; }
+            if (an === key.nullsFirst) { return -1; }
+            return 1;
+        }
+        const x = key.iv[a]; const y = key.iv[b];
+        if (x === y) { continue; }
+        if ((x < y) !== key.desc) { return -1; }
+        return 1;
+    }
+    return 0;
+}
+/** Rows 0..n in order by the keys, ties in input order: chunks sorted in parallel, then merged
+ * pairwise, a round of merges at a time. PostgreSQL's order (`pg`) of fewer than PG_SORT_ROWS rows leaves ties as its
+ * quicksort does (pgOrder). */
+export function sortedRows(keys: Vec<SortKey>, n: i64, pg: bool): Vec<i64> {
+    if (pg && n < PG_SORT_ROWS) { return pgOrder(n, (a: i64, b: i64): i64 => { return compareRows(keys, a, b); }); }
+    const less = (a: i64, b: i64): bool => {
+        const c = compareRows(keys, a, b);
+        if (c !== 0) { return c < 0; }
+        return a < b;
+    };
+    let parts: i64 = 1; if (n >= 65536) { parts = Task.cores(); }
+    return orderParallel(n, parts, less);
+}
+/** Below this many rows a PostgreSQL sort runs PostgreSQL's quicksort (pgOrder); above, the parallel merge sort. */
+export const PG_SORT_ROWS: i64 = 65536;
+/** Up to this LIMIT (plus OFFSET) a sort keeps a heap of its first rows instead of sorting all. */
+export const TOP_K: i64 = 100000;
+/** Up to this LIMIT (plus OFFSET) a sort over a scan finds its rows by their keys first and reads them whole after (lateTop). */
+export const LATE_ROWS: i64 = 1024;
+/** Whether a sort that keeps KEEP rows and gives the ones after FROM finds them by their keys and reads whole only the
+ * rows it gives (lateTop): at most LATE_ROWS given, and at most LATE_KEYS kept keys. A grid's sorted window further down
+ * (LIMIT 200 OFFSET 100000) sorted every column of each kept row. */
+export function lateWindow(keep: i64, from: i64): bool {
+    return keep >= 0 && from >= 0 && keep - from <= LATE_ROWS && keep <= LATE_KEYS;
+}
+/** The most rows a late sort keeps by their keys alone: a key and a location each, 16 MB for one 8-byte key. */
+const LATE_KEYS: i64 = 1048576;
+/** Whether R is a scan of a table TX did not write (its locations are the stored rows'), without a search predicate,
+ * under filters and projections of row expressions. */
+function lateChain(r: Rel, fns: Vec<Scalar>, tx: Tx): bool {
+    for (const x of r.pred) { if (!residentRowExpression(x, fns)) { return false; } }
+    for (const x of r.exprs) { if (!residentRowExpression(x, fns)) { return false; } }
+    if (r.op === SCAN) {
+        if (r.kids.length > 0 || ownTouched(tx, r.table)) { return false; }
+        for (const x of r.pred) { if (matchNode(x) !== undefined) { return false; } }
+        return true;
+    }
+    if ((r.op === FILTER || r.op === PROJECT) && r.kids.length === 1) { return lateChain(r.kids[0], fns, tx); }
+    return false;
+}
+/** Whether sort R finds its rows by its keys first (lateTop): its input is a lateChain and its keys are row expressions. Past
+ * an OFFSET of SKIPPED rows it reads whole only the rows it gives, which pays at any width; without one its keys read at most
+ * a quarter of the input's columns. */
+export function lateSort(r: Rel, fns: Vec<Scalar>, skipped: i64, tx: Tx): bool {
+    if (r.kids.length !== 1 || !lateChain(r.kids[0], fns, tx)) { return false; }
+    for (const x of r.exprs) { if (!residentRowExpression(x, fns)) { return false; } }
+    let need = emptyNeed(r.kids[0].out.length); for (const x of r.exprs) { markRead(x, need); }
+    let keys: i64 = 0; for (const b of need) { if (b) { keys += 1; } }
+    return skipped > 0 || keys * 4 <= r.kids[0].out.length;
+}
+/** Row I's location in its table (Part.loc). */
+export function rowIdOf(b: Batch, i: i64): i64 { if (b.ids.length === 0) { return b.base + i; } return b.ids[i]; }
+/** A cold block lateRows reads: column COLUMN of a part of TOTAL rows, cut to rows PICKS into column SLOT of piece PIECE. */
+type LateRead = { piece: i64; slot: i64; home: ColdHome; column: i64; total: i64; picks: Vec<u32>; };
+/** READS decoded into PIECES: what their rows need read at once (coldReads), then decoded to their rows on every core. */
+function lateDecode(reads: Vec<LateRead>, pieces: mut Vec<Batch>): bool throws DbError {
+    if (reads.length === 0) { return true; }
+    let homes: Vec<ColdHome> = [];
+    let wanted: Vec<i64> = [];
+    let counts: Vec<i64> = []; let picks: Vec<Vec<u32>> = [];
+    for (const r of reads) { homes.push(r.home); wanted.push(r.column); counts.push(r.total); picks.push(r.picks); }
+    const held = coldReads(homes, wanted, counts, picks); const jobs = reads; const room = homes[0].meter.decodeRoom();
+    let decoded: Vec<Column> = [];
+    try {
+        decoded = Task.parallel(held.length, (i: i64): Column throws string => {
+            return decodeRows(held[i], jobs[i].total, jobs[i].picks, room);
+        });
+    } catch (why) { throw coldColumnError(why); }
+    for (const i of range(0, jobs.length)) { pieces[jobs[i].piece].cols[jobs[i].slot] = decoded[i]; }
+    return true;
+}
+/** The rows of lateChain R at locations LOCS, in that order. A cold column is read as a point read reads it
+ * (Segment.pointOf): whole and kept in its cell while half the cells' budget holds the ones this read keeps
+ * (resolveParts), so the next top-k of the table reads none of them again; past that, its blocks are read together, up
+ * to half the budget at a time, and only these rows of each are decoded (segment.vok decodeRows) on every core.
+ * Decoded for its rows alone at each run, ClickBench Q23 took 127 ms, a join on the key that read them as points 14 ms.
+ * A resident part reads its columns a core's worth at a time, each cut to those rows at once. Then R's projections run.
+ * Its filters held for these rows already. */
+export function lateRows(env: Env, r: Rel, locs: Vec<i64>): Batch throws DbError {
+    let projections: Vec<Rel> = [];
+    let scan = r;
+    while (scan.op !== SCAN) { if (scan.op === PROJECT) { projections.push(scan); } scan = scan.kids[0]; }
+    const t = env.engine.tableNamed(env.tx, scan.table);
+    const parts = t.parts();
+    const hint = types(scan);
+    const cols = scan.cols;
+    let partOf: Vec<i64> = new Array(locs.length).fill(-1); let rowOf: Vec<i64> = new Array(locs.length).fill(0);
+    for (const i of range(0, locs.length)) {
+        for (const pi of range(0, parts.length)) {
+            const first = parts[pi].loc(0);
+            if (locs[i] >= first && locs[i] < first + parts[pi].rows) {
+                partOf[i] = pi;
+                rowOf[i] = locs[i] - first;
+                break;
+            }
+        }
+        if (partOf[i] < 0) { throw dbError({ kind: "internal" }, "a top row is not in its table"); }
+    }
+    let none: Vec<Value> = []; const blank: Keyed2 = { key: none, batch: 0, row: 0 };
+    let pieces: Vec<Batch> = [];
+    let picks: Vec<Keyed2> = [];
+    for (const i of range(0, locs.length)) { picks.push(blank); }
+    const group = Task.cores(); let reads: Vec<LateRead> = []; let bytes: i64 = 0;
+    let kept: i64 = 0;
+    for (const pi of range(0, parts.length)) {
+        let rows: Vec<u32> = [];
+        for (const i of range(0, locs.length)) {
+            if (partOf[i] === pi) {
+                picks[i] = { key: none, batch: pieces.length, row: rows.length };
+                rows.push(u64(rowOf[i]));
+            }
+        }
+        if (rows.length === 0) { continue; }
+        let out: Vec<Column> = []; for (const j of range(0, cols.length)) { out.push(emptyColumn(hint[j])); }
+        const part = parts[pi];
+        let cold = false;
+        const seg2 = part.segment;
+        if (seg2 !== undefined) { cold = seg2.cold.length > 0; }
+        if (cold) {
+            const seg = part.segment!; const home = seg.cold[0]; const width = seg.width();
+            const most = home.meter.budget.load() / 2;
+            if (most > 0 && bytes > most) { lateDecode(reads, pieces); reads = []; bytes = 0; }
+            let whole: Vec<i64> = [];
+            for (const j of range(0, cols.length)) {
+                const c = cols[j]; if (c < 0) { continue; }
+                if (c >= width) { out[j] = part.column(c).gather(rows); continue; }
+                const slot = seg.slot(c); const column2 = home.cached(slot);
+                if (column2 !== undefined) { out[j] = column2.gather(rows); continue; }
+                const back = home.readBack(slot, part.rows, hint[j]);
+                if (most > 0 && kept + back <= most && !home.refusesAt(slot)) {
+                    whole.push(cols[j]); kept += back;
+                } else {
+                    reads.push(
+                        { piece: pieces.length, slot: j, home: home, column: slot, total: part.rows, picks: rows }
+                    );
+                    try { bytes += home.span(slot)[1]; } catch {}
+                }
+            }
+            if (whole.length > 0) {
+                const read = resolveParts([part], whole, [true]);
+                for (const j of range(0, cols.length)) {
+                    if (cols[j] >= 0 && whole.includes(cols[j])) { out[j] = read[0].columns[cols[j]].gather(rows); }
+                }
+            }
+            pieces.push({ cols: out, types: [], n: rows.length, base: 0, ids: [] });
+            continue;
+        }
+        let at: i64 = 0;
+        while (at < cols.length) {
+            let end = at + group; if (end > cols.length) { end = cols.length; }
+            let wanted: Vec<i64> = []; for (const j of range(at, end)) { if (cols[j] >= 0) { wanted.push(cols[j]); } }
+            const read = resolveParts([parts[pi]], wanted, [true]);
+            for (const j of range(at, end)) { if (cols[j] >= 0) { out[j] = read[0].columns[cols[j]].gather(rows); } }
+            at = end;
+        }
+        pieces.push({ cols: out, types: [], n: rows.length, base: 0, ids: [] });
+    }
+    lateDecode(reads, pieces);
+    for (const k of range(0, pieces.length)) { pieces[k].types = storedTypes(pieces[k].cols, hint); }
+    if (pieces.length === 0) { return batchOf([], types(r), 0); }
+    let b = gatherRows(pieces, picks.map((p) => p.batch), picks.map((p) => p.row));
+    let k = projections.length - 1;
+    while (k >= 0) {
+        const pr = projections[k];
+        b = transformBatch({ kind: "project", exprs: pr.exprs, hint: types(pr), keep: [] }, b, env.ctx);
+        k -= 1;
+    }
+    return b;
+}
+/** The rows of `b` whose `x` does not order after `bound`. */
+export function notAfter(b: Batch, x: X, bound: Value, desc: bool, nullsFirst: bool, ctx: Ctx): Batch throws DbError {
+    const reg = evalBatch(x, b, ctx);
+    let rows: Vec<u32> = [];
+    let done = false;
+    switch (reg.kind) {
+        case "col": {
+            const c = reg.c;
+            // A time's bound is the raw integer of the same column's unit (vm.vok: a time column is an integer column).
+            const raw = rawKey(bound);
+            if (c.kind === "int" && raw !== undefined) {
+                const vs = c.values; const nulls = c.nulls; const t = raw;
+                if (nulls.length === 0) {
+                    done = true;
+                    if (desc) { for (const i of range(0, b.n)) { if (vs[i] >= t) { rows.push(u64(i)); } } }
+                    else { for (const i of range(0, b.n)) { if (vs[i] <= t) { rows.push(u64(i)); } } }
+                }
+            } else if (c.kind === "text") {
+                const codes = c.codes; const dict = c.dict; const sorted = c.sorted; const nulls = c.nulls;
+                // A text key compares its dictionary's strings, not a Value a row (ClickBench's ORDER BY SearchPhrase LIMIT 10:
+                // most of its time made them). A sorted dictionary's entries no later than the bound are a prefix (a
+                // suffix when descending): a row compares its code with where the bound falls.
+                // An interval is text with a mark, ordered by its length of time and not by its characters (sqlCompare):
+                // compared here, a top past an OFFSET dropped the rows of -2 hours for a bound of -1 hour.
+                if (bound.kind === "text" && !isInterval(bound.v)) {
+                    const t = bound.v;
+                    done = true;
+                    const nullKept = orderCompare({ kind: "null" }, bound, desc, nullsFirst) <= 0;
+                    const hasNulls = nulls.length > 0;
+                    if (sorted) {
+                        let lo: i64 = 0; let hi = dict.size();
+                        while (lo < hi) {
+                            const mid = (lo + hi) / 2;
+                            const o = dict.compareText(mid, t);
+                            if (desc ? o < 0 : o <= 0) { lo = mid + 1; } else { hi = mid; }
+                        }
+                        const cut = u64(lo);
+                        for (let i: i64 = 0; i < b.n; i++) {
+                            if (hasNulls && nulls[i] === 1u) {
+                                if (nullKept) { rows.push(u64(i)); }
+                            } else if (desc ? codes[i] >= cut : codes[i] < cut) {
+                                rows.push(u64(i));
+                            }
+                        }
+                    } else {
+                        for (let i: i64 = 0; i < b.n; i++) {
+                            if (hasNulls && nulls[i] === 1u) {
+                                if (nullKept) { rows.push(u64(i)); }
+                            } else {
+                                const o = dict.compareText(i64(codes[i]), t);
+                                if (desc ? o >= 0 : o <= 0) { rows.push(u64(i)); }
+                            }
+                        }
+                    }
+                }
+            } break;
+        }
+        case "one": { break; } case "vals": { break; }
+    }
+    if (!done) {
+        for (const i of range(0, b.n)) {
+            if (orderCompare(regAt(reg, i), bound, desc, nullsFirst) <= 0) { rows.push(u64(i)); }
+        }
+    }
+    if (rows.length === b.n) { return b; }
+    return gatherBatch(b, rows);
+}
+/** Whether row `a` orders after `b`: by the keys, then input order. */
+function after(a: Keyed2, b: Keyed2, desc: Vec<bool>, nullsFirst: Vec<bool>): bool {
+    for (const i of range(0, desc.length)) {
+        const c = orderCompare(a.key[i], b.key[i], desc[i], nullsFirst[i]);
+        if (c !== 0) { return c > 0; }
+    }
+    if (a.batch !== b.batch) { return a.batch > b.batch; }
+    return a.row > b.row;
+}
+/** The first `keep` rows of `bs` in order (ORDER BY ... LIMIT): a heap whose root is the last
+ * row kept, which a row replaces only when it orders before it. Most rows lose on their first key
+ * alone, before their whole key is built, so 10M rows to LIMIT 3 cost a pass, not a sort. */
+export function topBatches(
+    bs: Vec<Batch>, exprs: Vec<X>, desc: Vec<bool>, nullsFirst: Vec<bool>, keep: i64, ctx: Ctx, ts: Vec<Type>
+): Batch throws DbError {
+    let heap: Vec<Keyed2> = [];
+    if (keep === 0 || bs.length === 0) { return batchOf([], ts, 0); }
+    if (keep > LATE_ROWS) {
+        const rows = rawTop(bs, exprs, desc[0], keep, ctx);
+        if (rows !== undefined) { const picked = rows; return gatherRows(bs, picked.map((p) => p.batch), picked.map((p) => p.row)); }
+    }
+    for (const bi of range(0, bs.length)) {
+        let regs: Vec<Reg> = [];
+        for (const x of exprs) { regs.push(evalBatch(x, bs[bi], ctx)); }
+        // An integer first key without NULLs is tested as a raw i64 against the root's.
+        let ints: Vec<i64> = [];
+        let raw = false;
+        // A text first key is tested in place against the root's string (text orders by its bytes): read as a value,
+        // each row's string was made and checked as UTF-8 again, three fifths of ClickBench Q25.
+        let codes: Vec<u32> = []; let dict = noTexts(); let textNulls = b""; let text = false;
+        const matched = regs[0];
+        switch (matched.kind) {
+            case "col": {
+                const c = matched.c;
+                if (c.kind === "int") {
+                    const vs = c.values;
+                    const nulls = c.nulls;
+                    if (nulls.length === 0) { ints = vs; raw = true; }
+                } else if (c.kind === "text") {
+                    codes = c.codes; dict = c.dict; textNulls = c.nulls; text = true;
+                } break;
+            }
+            case "one": { break; }
+            case "vals": { break; }
+        }
+        for (const i of range(0, bs[bi].n)) {
+            if (heap.length === keep) {
+                if (raw) {
+                    const root = rawKey(heap[0].key[0]);
+                    if (root !== undefined && ((desc[0] && ints[i] < root) || (!desc[0] && ints[i] > root))) {
+                        continue;
+                    }
+                }
+                if (text && !(textNulls.length > 0 && textNulls[i] === 1u)) {
+                    const root = heap[0].key[0];
+                    if (root.kind === "text") {
+                        const s = root.v;
+                        if (!s.startsWith("\u0003")) {
+                            const c = dict.compareText(i64(codes[i]), s);
+                            if ((desc[0] && c < 0) || (!desc[0] && c > 0)) { continue; }
+                        }
+                    }
+                }
+                if (orderCompare(regAt(regs[0], i), heap[0].key[0], desc[0], nullsFirst[0]) > 0) { continue; }
+            }
+            const row: Keyed2 = { key: valuesAt(regs, i), batch: bi, row: i };
+            if (heap.length < keep) {
+                heap.push(row);
+                let j = heap.length - 1;
+                while (j > 0) {
+                    const up = (j - 1) / 2;
+                    if (!after(heap[j], heap[up], desc, nullsFirst)) { break; }
+                    const t = heap[up]; heap[up] = heap[j]; heap[j] = t; j = up;
+                }
+                continue;
+            }
+            if (!after(heap[0], row, desc, nullsFirst)) { continue; }
+            heap[0] = row;
+            let j: i64 = 0;
+            while (true) {
+                const l = 2 * j + 1; const rr = l + 1;
+                let m = j;
+                if (l < heap.length && after(heap[l], heap[m], desc, nullsFirst)) { m = l; }
+                if (rr < heap.length && after(heap[rr], heap[m], desc, nullsFirst)) { m = rr; }
+                if (m === j) { break; }
+                const t = heap[m]; heap[m] = heap[j]; heap[j] = t; j = m;
+            }
+        }
+    }
+    heap.sort((a, b) => { return after(b, a, desc, nullsFirst); });
+    return gatherRows(bs, heap.map((p) => p.batch), heap.map((p) => p.row));
+}
+/** The raw integer of an integer or a time value, as its column holds it. */
+function rawKey(v: Value): Option<i64> {
+    switch (v.kind) {
+        case "int": { const t = v.v; return t; }
+        case "temporal": { const t = v.v; return t; }
+        case "null": { break; }
+        case "float": { break; }
+        case "text": { break; }
+        case "boolean": { break; }
+        case "vector": { break; }
+        case "decimal": { break; }
+        case "blob": { break; }
+    }
+    return undefined;
+}
+/** The first KEEP rows of BS when their one key is an integer column without NULLs (an integer, a time, a date or a truth
+ * value), compared as raw integers, ties in input order as the heap's. Past LATE_ROWS kept rows most rows no longer lose on the
+ * root's key, and the heap compares Values: a grid's sort scrolled to row 100,000 of 100M (ORDER BY EventTime DESC LIMIT 200
+ * OFFSET 100000) spent its 18 s there. It sorts on this task alone, as a Task.parallel body (topRun) must. */
+function rawTop(bs: Vec<Batch>, exprs: Vec<X>, desc: bool, keep: i64, ctx: Ctx): Option<Vec<Keyed2>> throws DbError {
+    if (exprs.length !== 1) { return undefined; }
+    // Key J is row J - starts[B] of batch B; only the kept rows get their place (a place for each of 100M rows, grown as
+    // they came, was most of a scrolled sort's top).
+    let total: i64 = 0; for (const b of bs) { total += b.n; }
+    let keys = Vec.withCapacity<i64>(total);
+    let starts = Vec.withCapacity<i64>(bs.length);
+    const none: Vec<Value> = [];
+    for (const bi of range(0, bs.length)) {
+        starts.push(keys.length);
+        const matched = evalBatch(exprs[0], bs[bi], ctx);
+        switch (matched.kind) {
+            case "col": {
+                const c = matched.c;
+                if (c.kind !== "int" || c.nulls.length > 0) { return undefined; }
+                const vs = c.values;
+                for (const i of range(0, bs[bi].n)) { keys.push(vs[i]); }
+                break;
+            }
+            case "one": { return undefined; }
+            case "vals": { return undefined; }
+        }
+    }
+    // The rows before the KEEP-th key, and its ties in input order up to KEEP, found in one pass (keyAt); only they are sorted.
+    let order: Vec<i64> = [];
+    if (keep < keys.length) {
+        const bound = keyAt(keys, keep - 1, desc);
+        let better: i64 = 0; for (const k of keys) { if (desc ? k > bound : k < bound) { better += 1; } }
+        let ties = keep - better;
+        for (const j of range(0, keys.length)) {
+            const k = keys[j];
+            if (desc ? k > bound : k < bound) { order.push(j); }
+            else if (k === bound && ties > 0) { order.push(j); ties -= 1; }
+        }
+    } else { order = new Array(keys.length).fill(0); for (const j of range(0, keys.length)) { order[j] = j; } }
+    // A closure that reads a `let` holds it as a shared cell, which a Task.parallel body may not touch.
+    const ks = keys;
+    order.sort((a, b) => {
+        if (ks[a] !== ks[b]) { return desc ? ks[a] > ks[b] : ks[a] < ks[b]; }
+        return a < b;
+    });
+    let out: Vec<Keyed2> = [];
+    for (const j of range(0, keep < order.length ? keep : order.length)) {
+        const k = order[j];
+        // The last batch that starts at or before K holds it.
+        let lo: i64 = 0; let hi = starts.length - 1;
+        while (lo < hi) { const mid = (lo + hi + 1) / 2; if (starts[mid] <= k) { lo = mid; } else { hi = mid - 1; } }
+        out.push({ key: none, batch: lo, row: k - starts[lo] });
+    }
+    return out;
+}
+/** The key at place AT of KEYS in order (descending with DESC), by selection in a copy: Hoare's, the pivot the median of three. */
+function keyAt(keys: Vec<i64>, at: i64, desc: bool): i64 {
+    let a = keys;
+    let lo: i64 = 0; let hi = a.length - 1;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        let x = a[lo]; let y = a[mid]; let z = a[hi];
+        if (x > y) { const t = x; x = y; y = t; }
+        if (y > z) { y = z; }
+        if (x > y) { y = x; }
+        const pivot = y;
+        let i = lo; let j = hi;
+        while (i <= j) {
+            while (desc ? a[i] > pivot : a[i] < pivot) { i += 1; }
+            while (desc ? a[j] < pivot : a[j] > pivot) { j -= 1; }
+            if (i <= j) { const t = a[i]; a[i] = a[j]; a[j] = t; i += 1; j -= 1; }
+        }
+        if (at <= j) { hi = j; } else if (at >= i) { lo = i; } else { return a[at]; }
+    }
+    return a[at];
+}
+/** The rows named by (BATCHES[i], ROWS[i]), as one batch, their locations kept (lateTop reads them back by them). A sort's
+ * top and a hash node's spill pages (stored.vok Spill) gather the rows of several batches. */
+export function gatherRows(bs: Vec<Batch>, batches: Vec<i64>, rows: Vec<i64>): Batch {
+    if (bs.length === 1) { let ids: Vec<u32> = []; for (const r of rows) { ids.push(u64(r)); } return gatherBatch(bs[0], ids); }
+    let cols: Vec<Column> = [];
+    const width = bs[0].cols.length;
+    for (const c of range(0, width)) {
+        // A column the scan was told nobody reads stays empty (gatherBatch).
+        let unread = false; for (const b of bs) { if (b.n > 0 && b.cols[c].count() === 0) { unread = true; } }
+        if (unread) { cols.push(emptyColumn(bs[0].types[c])); continue; }
+        const typed = gatherColumn(bs, batches, rows, c);
+        if (typed !== undefined) { cols.push(typed!); continue; }
+        let vs: Vec<Value> = [];
+        for (const i of range(0, rows.length)) { vs.push(cell(bs[batches[i]], c, rows[i])); }
+        cols.push(typedValues(vs, bs[0].types[c]));
+    }
+    let ids: Vec<i64> = []; for (const i of range(0, rows.length)) { ids.push(rowIdOf(bs[batches[i]], rows[i])); }
+    let out = batchOf(cols, storedTypes(cols, bs[0].types), rows.length); out.ids = ids; return out;
+}
+/** Column C of the rows of gatherRows when every batch holds it as integers, floats or text of one type: a value or a
+ * code a row, each text string added once a batch (Builder.textCodeAt), so its dictionary holds each string once. A
+ * Value a cell took a sixth of the CPU of a daily count of distinct users, in its spill pages. None for another kind. */
+function gatherColumn(bs: Vec<Batch>, batches: Vec<i64>, rows: Vec<i64>, c: i64): Option<Column> {
+    const kind = bs[0].cols[c].kind; const ty = bs[0].types[c]; let nulled = false;
+    for (const b of bs) {
+        if (b.cols[c].kind !== kind || !b.types[c].same(ty)) { return undefined; }
+        if (b.cols[c].nullsOf().length > 0) { nulled = true; }
+    }
+    const n = rows.length; let nulls = b""; if (nulled) { nulls = new Array(n).fill(0u); }
+    if (nulled) { for (const i of range(0, n)) { if (bs[batches[i]].cols[c].isNull(rows[i])) { nulls[i] = 1u; } } }
+    switch (kind) {
+        case "int": {
+            let out: Vec<i64> = new Array(n).fill(0);
+            for (const i of range(0, n)) { const col = bs[batches[i]].cols[c]; if (col.kind === "int") { out[i] = col.values[rows[i]]; } }
+            return { kind: "int", values: out, nulls };
+        }
+        case "float": {
+            let out: Vec<f64> = new Array(n).fill(0.0);
+            for (const i of range(0, n)) { const col = bs[batches[i]].cols[c]; if (col.kind === "float") { out[i] = col.values[rows[i]]; } }
+            return { kind: "float", values: out, nulls };
+        }
+        case "text": {
+            let merged = builder({ kind: "text" }); let codes: Vec<u32> = new Array(n).fill(0u);
+            let remap = new Map<i64, i64>();
+            for (const i of range(0, n)) {
+                if (nulled && nulls[i] === 1u) { continue; }
+                const col = bs[batches[i]].cols[c];
+                if (col.kind === "text") {
+                    const k = i64(col.codes[rows[i]]); const key = (batches[i] << 32) | k; let to = remap.get(key) ?? -1;
+                    if (to < 0) { to = merged.textCodeAt(col.dict.chars, col.dict.at[k], col.dict.at[k + 1]); remap.set(key, to); }
+                    codes[i] = u64(to);
+                }
+            }
+            const built = merged.finish(false);
+            if (built.kind === "text") { return { kind: "text", codes, dict: built.dict, sorted: false, nulls }; }
+            return undefined;
+        }
+        case "decimal": { return undefined; } case "vector": { return undefined; } case "blob": { return undefined; }
+        case "mixed": { return undefined; }
+    }
+    return undefined;
+}
+/** Sorted runs merged into one sorted batch, first run first on ties: the runs end to end, sorted again by their keys.
+ * A merge that compared each run's head a row, Value by Value, took 19 ms for 64 runs of 10,000 groups (ClickBench Q41). */
+export function mergeRuns(
+    runs: Vec<Batch>, exprs: Vec<X>, desc: Vec<bool>, nullsFirst: Vec<bool>, keep: i64, ctx: Ctx, ts: Vec<Type>
+): Batch throws DbError {
+    if (runs.length === 0) { return batchOf([], ts, 0); }
+    if (runs.length === 1) { return runs[0]; }
+    // The rows keep their locations (lateTop reads them back by them).
+    let all = oneBatch({ batches: runs, types: ts }, ts); let ids: Vec<i64> = [];
+    for (const b of runs) { for (const i of range(0, b.n)) { ids.push(rowIdOf(b, i)); } }
+    all.ids = ids; all.base = 0;
+    let keys: Vec<SortKey> = [];
+    for (const i of range(0, exprs.length)) {
+        keys.push(sortKeyOf(evalBatch(exprs[i], all, ctx), all.n, desc[i], nullsFirst[i]));
+    }
+    let rows: Vec<u32> = [];
+    for (const i of sortedRows(keys, all.n, false)) {
+        if (keep >= 0 && rows.length >= keep) { break; }
+        rows.push(u64(i));
+    }
+    return gatherBatch(all, rows);
+}

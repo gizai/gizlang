@@ -1,0 +1,337 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// A second turn on a GPU: a step that reads more rows after what its slot holds (the next turn's prompt, a step of
+// drafts) gives the host's logits, on matrix cores (32 rows or more: the linears' GEMM) and in attention tiles (2 rows
+// or more). Each GPU stores the sums of its matrix cores by its own layout (Kernel.mmaRow, mmaCol). It runs on any GPU
+// (tests/ai/gpu needs CUDA); a host without one has nothing to compare.
+import {expect, test, relativeError} from "vok/test";
+import * as Math from "vok/math";
+import * as G from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {pickKernel, scoresKernel} from "@vok/ai/llm/models/qwen4/indexer";
+import {F8} from "@vok/ai/quant";
+import {EngineOptions} from "@vok/ai/llm/engine";
+import {Engine} from "@vok/ai/llm/state";
+import {promptCheckpoint} from "@vok/ai/llm/kept";
+import * as Kept from "@vok/ai/llm/kept";
+import * as Chat from "@vok/ai/chat";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {blank} from "@vok/ai/llm/arch";
+import {attendKernel, attentionTile, attentionTileKernel, attentionTiles} from "@vok/ai/llm/kv";
+import {kvLayout, KvFormat} from "@vok/ai/llm/kvformat";
+import * as LlmModel from "@vok/ai/llm/model";
+import * as LlmSample from "@vok/ai/llm/sample";
+import {converted, convertedQwen4} from "./tiny.vok";
+import {checkGreedy, keptLength, ran} from "./engines.vok";
+
+test("index score tiles read permuted compact pages and a partial second tile", () => {
+    const a = { ...blank("llama", 512, 4, 128, 1), kv: 1, ixGroup: 4 };
+    for (const arch of ["sm_89", "sm_120a", "sm_121a"]) {
+        const code = scoresKernel(a, 17, 1, { keys: F8, values: 0 }, 4, 4, 1, true, true, true, true).ptx(arch);
+        expect(code).toContain("cp.async.cg.shared.global");
+        expect(code).toContain("e4m3.e4m3");
+    }
+    const g = G.open(); if (g === undefined || !K.hasMma(g!.kind, g!.arch)) { return; }
+    let pages: Vec<f32> = [];
+    for (const p of range(0, 17)) { pages.push(f64(16 - p)); }
+    let q: Vec<f32> = [];
+    for (const i of range(0, 512)) { q.push(1.0); }
+    const queries = g!.upload(q)!;
+    const rows = g!.upload([0.0, 267.0])!; const table = g!.upload(pages)!; const tiles = g!.upload([0.0, 1.0])!;
+    const asyncDb = K.hasMmaPack(g!.kind, g!.arch);
+    for (const fp8 of [false, true]) {
+        if (fp8 && !(asyncDb && K.hasFp8Mma(g!.kind, g!.arch))) { continue; }
+        const f: KvFormat = { keys: fp8 ? F8 : 16, values: 0 };
+        const words = kvLayout(a, 1, f).bytes / 16;
+        // Each F32 1 or 2 contains one nonzero F16 or E4M3 value, 1.875 or 2.
+        let pool: Vec<f32> = [];
+        for (const p of range(0, 17)) {
+            for (const i of range(0, 4 * words)) { pool.push(f64(1 + (p + i / words) % 2)); }
+        }
+        const keys = g!.upload(pool)!; const out = g!.buffer(128)!;
+        const kernel = g!.compile(`test compact index scores ${fp8}`, (): K.Kernel =>
+            scoresKernel(a, 17, 1, f, 4, 4, 1, asyncDb, asyncDb, true, fp8));
+        g!.launch(kernel, 1, 128, [out.address(), queries.address(), keys.address(), rows.address(), table.address(),
+            tiles.address(), 0u, 0u, 1u, 128u])!;
+        const result = g!.download(out);
+        for (const i of range(0, 67)) {
+            const value = (16 - i / 4 + i % 4) % 2 === 0 ? 1.875 : 2.0;
+            const score = value * f64(4 * words) / sqrt(128.0);
+            if (asyncDb) {
+                const bits = f32Bits(result[i / 2]) >> u64(16 * (i % 2));
+                expect(bits & 65535u).toBe(Math.halfBits(score));
+            } else { expect(Math.abs(f64(result[i]) - score) < 0.00001).toBe(true); }
+        }
+    }
+});
+test("sparse selection preserves threshold ties, row offsets and ascending key order", () => {
+    const g = G.open(); if (g === undefined) { return; }
+    const cap: i64 = 4096; const most: i64 = 512;
+    let scores: Vec<f32> = []; let chosen: Vec<f32> = [];
+    for (const i of range(0, cap)) { scores.push(1.0 + f64(i % 1024) / 8388608.0); }
+    for (const i of range(0, cap)) {
+        const v = (i * 977) % cap;
+        scores.push(f64(v));
+        if (v >= cap - most) { chosen.push(f64(i)); }
+    }
+    let rows: Vec<f32> = [0, 0, 0, 4095, 0, 16383];
+    const values = g!.upload(scores)!; const desc = g!.upload(rows)!;
+    const out = g!.buffer(3 * most)!;
+    for (const bits of [20, 31]) {
+        const program = g!.compile(`test index picks ${bits}`, (): K.Kernel => pickKernel(4, most, bits));
+        g!.launch(program, 2, 256, [out.address(), values.address(), desc.address(), 1u, u64(cap)])!;
+        const got = g!.download(out);
+        for (const i of range(0, most)) {
+            expect(got[most + i]).toBe(f64(bits === 20 ? i : i + most));
+        }
+        expect(got.slice(2 * most, 3 * most)).toEqual(chosen);
+    }
+});
+test("grouped sparse reads match separate page lookups across partial groups", () => {
+    const g = G.open(); if (g === undefined) { return; }
+    const a = { ...blank("llama", 2048, 8, 256, 1), kv: 1 };
+    const f: KvFormat = { keys: 8, values: 8 };
+    const layout = kvLayout(a, 1, f);
+    let page: Vec<f32> = [];
+    for (const i of range(0, layout.bytes)) { page.push(f64(i % 17 - 8) / 4096.0); }
+    const pool = g!.upload(page)!;
+    let q: Vec<f32> = [];
+    for (const i of range(0, 4 * 8 * 256)) { q.push(f64(i % 23 - 11) / 128.0); }
+    const queries = g!.upload(q)!;
+    const desc = g!.upload([0.0, 15.0, 0.0, 32.0, 0.0, 33.0, 0.0, 34.0])!;
+    const table = g!.upload([2.0, 0.0, 3.0, 1.0])!;
+    const picks = g!.upload([0.0, 1.0, 2.0, 3.0, 0.0, 2.0, 4.0, 7.0, 1.0, 3.0, 5.0, 6.0, 2.0, 4.0, 5.0, 7.0])!;
+    let reference: Vec<f32> = [];
+    for (const grouped of [false, true]) {
+        const out = g!.buffer(4 * 8 * 258)!;
+        const kernel = g!.compile(`test grouped keys ${grouped}`, (): K.Kernel =>
+            attendKernel(a, 4, 1, f, 1, { group: 4, most: 4 }, false, 32, grouped));
+        g!.launch(kernel, 8, 128, [out.address(), queries.address(), pool.address(), pool.address(), pool.address(),
+            desc.address(), table.address(), picks.address(), 0u, 1u, 65536u])!;
+        const values = g!.download(out);
+        if (grouped) { expect(relativeError(values, reference) < 0.00001).toBe(true); }
+        else { reference = values; }
+    }
+});
+test("the last streamed layer retains indexed keys when no prompt output is requested", () => {
+    if (G.open() === undefined) { return; }
+    const dir = sys.temporaryDir();
+    const m = LlmModel.load(convertedQwen4(dir.temporaryPath(), ["linear_attention", "full_attention"], 8));
+    let e = m.engine({ context: 256, rows: 128, drafts: 0, kv: "8" })!;
+    let prompt: Vec<i64> = [];
+    for (const i of range(0, 97)) { prompt.push((i * 13 + 7) % 210 + 1); }
+    e.step(prompt, new Array(prompt.length).fill(0), [96])!;
+    const expected = e.step([107], [0], [0])!;
+    e.forget();
+    e.step(prompt, new Array(prompt.length).fill(0), [])!;
+    expect(e.step([107], [0], [0])!).toEqual(expected);
+    dir.dispose();
+});
+test("Ada tiles classify long prefill for both dispatch and graph replay", () => {
+    const short = attentionTiles("sm_89", 512, 32, 16, 7696, 8191);
+    const long = attentionTiles("sm_89", 512, 32, 16, 7696, 8192);
+    expect(short.adaFlash).toBe(false);
+    expect(long.adaFlash).toBe(true);
+    expect(attentionTiles("sm_89", 512, 32, 16, 261648, 262144).adaFlash).toBe(true);
+    expect(attentionTiles("sm_89", 63, 4, 16, 7696, 8192).adaFlash).toBe(false);
+    expect(attentionTiles("sm_89", 512, 64, 8, 7696, 8192).adaFlash).toBe(false);
+    expect(attentionTiles("sm_120", 512, 32, 16, 7696, 8192).adaFlash).toBe(false);
+    const shape = blank("llama", 5120, 24, 256, 16);
+    const arch = { ...shape, kv: 4 };
+    const format: KvFormat = { keys: 4, values: 4 };
+    expect(attentionTile("cuda", "sm_89", arch, format, 512, short, 0, false)!.mode).toBe("tile");
+    const copy = attentionTile("cuda", "sm_89", arch, format, 512, long, 0, false)!;
+    expect(copy.mode).toBe("flash copy");
+    expect(copy.heads).toBe(6);
+    expect(copy.threads).toBe(384);
+    expect(attentionTile("cuda", "sm_89", arch, format, 512, long, 4096, false)!.mode).toBe("tile");
+    expect(attentionTile("cuda", "sm_89", arch, { keys: 4, values: 2 }, 512, long, 0, false)!.mode).toBe("tile");
+});
+
+function secondTurn(kind: string): void {
+    if (G.open() === undefined) { return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, kind, 4);
+    const cpu = LlmModel.load(folder, false); const gpu = LlmModel.load(folder);
+    let first: Vec<i64> = []; let next: Vec<i64> = [];
+    for (const i of range(0, 40)) { first.push((i * 37 + 11) % 200 + 1); next.push((i * 53 + 7) % 200 + 1); }
+    // The logits of each turn's last 16 rows, the second turn after the rows the first left in the slot.
+    let wanted: Vec<i64> = []; for (const i of range(24, 40)) { wanted.push(i); }
+    let h = cpu.engine({ context: 128, drafts: 0, kv: "16" })!; let g = gpu.engine({ context: 128, drafts: 0, kv: "16" })!;
+    for (const rows of [first, next, next.slice(0, 3)]) {
+        const want = rows.length === 40 ? wanted : [0, 1, 2];
+        const error = relativeError(g.step(rows, new Array(rows.length).fill(0), want), h.step(rows, new Array(rows.length).fill(0), want));
+        expect(error < 0.01).toBe(true);
+    }
+    // In turn: the second request reads only what its slot does not hold, with drafts, and gives the host's tokens.
+    let e = gpu.engine({ context: 256, kv: "16" })!;
+    // The first prompt's end is a mark: a chat is kept up to its last one.
+    const one = ran(e, { prompt: first, limit: 40, sampling: LlmSample.greedy() }, first.length);
+    const held = keptLength(e);
+    const more: LlmSample.Request = { prompt: first.concat(one.tokens).concat(next), limit: 40, sampling: LlmSample.greedy() };
+    const two = ran(e, more, 0);
+    expect(two.cached).toEqual(held);
+    checkGreedy(cpu, [more], [two.tokens], [two.tokens]);
+    dir.dispose();
+}
+test("fused delta decode keeps one immutable history for every value partition", () => {
+    if (G.open() === undefined) { return; }
+    const dir = sys.temporaryDir();
+    const m = LlmModel.load(converted(dir.temporaryPath(), "qwen3_5", 4));
+    let e = m.engine({ context: 64, rows: 16, kv: "16", drafts: 0, prefix: false })!;
+    // Independent workgroups read the same key history. Compare every logit
+    // across direct launch, graph capture and replay, including multi-row steps.
+    let first: Vec<f32> = [];
+    for (const trial of range(0, 5)) {
+        e.reset(0);
+        e.step([11,12,13,14], [0,0,0,0], []);
+        let got: Vec<f32> = [];
+        for (const i of range(0, 8)) { got = got.concat(e.step([23 + i], [0], [0])); }
+        if (trial === 0) { first = got; }
+        else { expect(got).toEqual(first); }
+    }
+    e.close();
+    dir.dispose();
+});
+test("uneven recurrent segments reuse the preparation grid without losing state", () => {
+    if (G.open() === undefined) { return; }
+    const dir = sys.temporaryDir();
+    const folder = convertedQwen4(dir.temporaryPath(), ["linear_attention", "linear_attention"], 8);
+    const m = LlmModel.load(folder);
+    let batched = m.engine({ context: 256, rows: 256, slots: 4, drafts: 0, kv: "16" })!;
+    let separate = m.engine({ context: 256, rows: 256, slots: 4, drafts: 0, kv: "16" })!;
+    let tokens: Vec<i64> = []; let owners: Vec<i64> = [];
+    // Seven chunks in slot zero, four workgroups per head in the shared grid.
+    for (const slot of range(0, 4)) {
+        let part: Vec<i64> = [];
+        for (const i of range(0, [209, 13, 23, 11][slot])) {
+            part.push((i * 13 + 7 * slot + 1) % 200); owners.push(slot);
+        }
+        tokens = tokens.concat(part);
+        separate.step(part, new Array(part.length).fill(slot), [])!;
+    }
+    batched.step(tokens, owners, [])!;
+    const last = [11, 23, 37, 42]; const slots = [0, 1, 2, 3];
+    const ref = separate.step(last, slots, slots)!;
+    expect(relativeError(batched.step(last, slots, slots)!, ref) < 0.02).toBe(true);
+    batched.close(); separate.close(); dir.dispose();
+});
+test("second turn qwen3_5", () => { secondTurn("qwen3_5"); });
+test("a single GDN step keeps both the editable prefix and the final state", () => {
+    if (G.open() === undefined) { return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const gpu = LlmModel.load(converted(root, "qwen3_5", 4));
+    let e = gpu.engine({ context: 4096, rows: 2048, kv: "16", drafts: 127, prefix: true })!;
+    e.prefix.folder = "";
+    let prompt: Vec<i64> = [];
+    for (const i of range(0, 2048)) { prompt.push((i * 37 + 11) % 200 + 1); }
+    const cut = promptCheckpoint(e, 0, prompt.length);
+    if (e.plan.mmaPack || e.plan.mmaWords) {
+        expect(cut).toBe(1984);
+        expect(promptCheckpoint(e, 1, prompt.length)).toBe(0);
+        const request: LlmSample.Request = { prompt, limit: 1, sampling: LlmSample.greedy() };
+        const first = ran(e, request, 0);
+        expect(e.queue.promptSteps).toBe(1);
+        expect(e.queue.checkpoint).toBe(0);
+        expect(keptLength(e)).toBe(prompt.length);
+        let edit = prompt.slice(0, prompt.length); edit[2032] = 43;
+        const changed: LlmSample.Request = { prompt: edit, limit: 4, sampling: LlmSample.greedy() };
+        const restored = ran(e, changed, 0);
+        expect(restored.cached).toBe(cut);
+        e.forget(); e.prefix.reuse = false;
+        expect(ran(e, request, 0).tokens).toEqual(first.tokens);
+        expect(ran(e, changed, 0).tokens).toEqual(restored.tokens);
+        // Chat templates may reserve the last token. Preserve that boundary
+        // as well as the earlier edit point in the first partial step.
+        e.forget(); e.prefix.reuse = true;
+        const before = e.queue.promptSteps;
+        expect(ran(e, request, prompt.length).tokens).toEqual(first.tokens);
+        expect(e.queue.promptSteps - before).toBe(2);
+        expect(ran(e, changed, 0).cached).toBe(1952);
+    }
+    let small = gpu.engine({ context: 4096, rows: 2048, drafts: 0 })!;
+    expect(promptCheckpoint(small, 0, prompt.length)).toBe(0);
+    dir.dispose();
+});
+test("second turn llama", () => { secondTurn("llama"); });
+
+test("prefill tiles across split and window edges", () => {
+    if (G.open() === undefined) { return; }
+    const dir = sys.temporaryDir();
+    const folder = converted(dir.temporaryPath(), "gemma3", 4);
+    const options: EngineOptions = { context: 512, rows: 128, drafts: 0, kv: "16" };
+    let cpu = LlmModel.load(folder, false).engine(options)!;
+    let gpu = LlmModel.load(folder).engine(options)!;
+    let at: i64 = 0;
+    for (const count of [128, 128, 7, 71]) {
+        let rows: Vec<i64> = []; let wanted: Vec<i64> = [];
+        for (const row of range(0, count)) { rows.push(((at + row) * 37 + 11) % 200 + 1); }
+        const samples = count < 16 ? count : 16;
+        for (const sample of range(0, samples)) { wanted.push(sample * (count - 1) / (samples - 1)); }
+        const slots = new Array(count).fill(0);
+        expect(relativeError(gpu.step(rows, slots, wanted), cpu.step(rows, slots, wanted)) < 0.01).toBe(true);
+        at += count;
+    }
+    dir.dispose();
+});
+
+test("Flash reads coded pages and attends across a partial turn without TMA", () => {
+    const directory = sys.temporaryDir();
+    const folder = converted(directory.temporaryPath(), "llama", 4, 2, 256);
+    const model = LlmModel.load(folder);
+    const arch = model.arch;
+    const format: KvFormat = { keys: 4, values: 4 };
+    const tiles = attentionTiles("sm_89", 512, 32, 16, 8192, 8704);
+    const copy = attentionTile("cuda", "sm_89", arch, format, 512, tiles, 0, false)!;
+    const source = attentionTileKernel(arch, 576, 1, format, copy, 4).ptx("sm_89");
+    expect(source).toContain("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32");
+    expect(source).toContain("cp.async.cg.shared.global");
+    expect(source).toContain("cp.async.wait_group 0");
+    expect(source.includes("cp.async.bulk")).toBe(false);
+    expect(source.includes("mbarrier")).toBe(false);
+    const bulk = attentionTile("cuda", "sm_120", arch, format, 512, tiles, 0, false)!;
+    const tma = attentionTileKernel(arch, 576, 1, format, bulk, 4).ptx("sm_120");
+    expect(tma).toContain("cp.async.bulk");
+    const gpu = model.gpu;
+    if (gpu !== undefined && gpu.kind === "cuda" && gpu.arch === "sm_89") {
+        const options: EngineOptions = { context: 9216, rows: 512, drafts: 0, kv: "4", exact: true };
+        let reference = model.engine(options)!;
+        let candidate = model.engine(options)!;
+        for (const chunk of range(0, 16)) {
+            let tokens: Vec<i64> = [];
+            for (const offset of range(0, 512)) { tokens.push(((chunk * 512 + offset) * 37 + 11) % 200 + 1); }
+            const slots = new Array(tokens.length).fill(0);
+            reference.step(tokens, slots, []);
+            candidate.step(tokens, slots, []);
+        }
+        let tail: Vec<i64> = [];
+        for (const offset of range(0, 71)) { tail.push((offset * 53 + 13) % 200 + 1); }
+        const first = reference.step(tail.slice(0, 35), new Array(35).fill(0), [0, 34])!;
+        const last = reference.step(tail.slice(35), new Array(36).fill(0), [0, 35])!;
+        const observed = candidate.step(tail, new Array(71).fill(0), [0, 34, 35, 70])!;
+        expect(relativeError(observed, first.concat(last)) < 0.01).toBe(true);
+        expect(candidate.length(0)).toEqual(8263);
+    }
+    directory.dispose();
+});
+test("each answer may run in a task of its own, as DeskAct's do, while older chats leave the pool for files", () => {
+    if (G.open() === undefined) { return; }
+    const dir = sys.temporaryDir();
+    const engine = Memory.create([LlmModel.load(converted(dir.temporaryPath(), "llama", 4))!.engine({ slots: 1, context: 512, drafts: 0, kv: "16" })!]);
+    let filed: i64 = 0;
+    for (const n of range(0, 6)) {
+        const left = Task.join(Task.spawn((): i64 => Memory.update(engine, (all: mut Vec<Engine>): i64 => {
+            // As a short pool does: the oldest kept chat leaves it for files, written by a thread of this task.
+            void Kept.evict(all[0]);
+            let a = Chat.ask(); a.limit = 4;
+            void Chat.reply(all[0], [{ role: "user", content: `${n} `.repeat(100) }], a, (p): bool => true)!;
+            return all[0].prefix.kept.filter(k => k.file !== "").length;
+        })))!;
+        filed = Math.maxI64(filed, left);
+    }
+    // Chats did leave for files: without that, no writer ran and this test holds nothing.
+    expect(filed > 1).toBe(true);
+    dir.dispose();
+});

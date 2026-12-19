@@ -1,0 +1,346 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The stored executor: a statement's backing and its charges.
+import {STORED_POINTS} from "../../core/metrics.vok";
+import {Value} from "@vok/model/value";
+import {minI64} from "vok/math";
+import {Engine, Tx, StorageContext} from "../../core/engine.vok";
+import {DbError, dbError, ioError, reasoned, RETAINED_SPILL} from "@vok/model/error";
+import {Table, StoredRow} from "../../core/table.vok";
+import {preparedRowContext} from "./vm.vok";
+import {rel, types, physicalPlanSize, expressionSize, PLAN_BYTE_LIMIT, PLAN_NODE_LIMIT} from "./plan.vok";
+import {TOP_KEYS, keptKeys} from "./scan.vok";
+import * as Memory from "vok/memory";
+import {ResourceLease, ResourceContext} from "@vok/storage/disk";
+import {
+    STORED_GRAPH_DEPTH,
+    STORED_CALL_ENTRY_BYTES,
+    StoredConstruction,
+    StoredQuery,
+    StatementBacking,
+    StoredStatement,
+    requireStoredClose,
+    storedRowWork,
+    Planned,
+    listedKeys
+} from "./stored.vok";
+
+/** Whether the statement's changes() sources read any change (its streamed rows are not counted yet). */
+export function StoredStatement.changesFound(self: StoredStatement): bool {
+    const read2 = self.read;
+    if (read2 === undefined) { return false; } else { return Memory.load(read2).query.changeSequence > 0; }
+}
+export function StoredStatement.close(self: mut StoredStatement, storage: mut StorageContext): bool throws DbError {
+    let context: ResourceContext = { kind: "scoped", scope: storage.scope }; return self.closeContext(context);
+}
+export function StoredStatement.closeContext(
+    self: mut StoredStatement, context: ResourceContext
+): bool throws DbError {
+    if (self.issuer !== undefined) {
+        const issuer = self.issuer!;
+        switch (context.kind) {
+            case "scoped": {
+                const scope = context.scope;
+                if (!Memory.sameIdentity(scope, issuer.scope)) {
+                    throw dbError({ kind: "invalid" }, "stored statement belongs to another actor");
+                } break;
+            }
+            case "fenced": {
+                const scope = context.scope; const fence = context.fence;
+                if (!Memory.sameIdentity(scope, issuer.scope) || !fence.same(issuer.fence)) {
+                    throw dbError({ kind: "invalid" }, "stored statement belongs to another execution fence");
+                } break;
+            }
+        }
+    }
+    if (self.read !== undefined) {
+        if (!Memory.load(self.read!).closed) {
+            throw dbError({ kind: "invalid" }, "stored statement still owns its suspended reader");
+        }
+        self.read = undefined;
+    }
+    if (self.closed || (!self.released && !context.valid(self.lease))) {
+        throw dbError({ kind: "invalid" }, "stored statement is closed or belongs to another actor");
+    }
+    self.rows.rows = [];
+    self.rows.columns = [];
+    self.rows.types = [];
+    if (!self.released) { requireStoredClose(context.release(self.lease).mapErr(ioError)); self.released = true; }
+    if (self.issuer !== undefined) {
+        const issuer = self.issuer!;
+        if (self.cleanupLease !== undefined) {
+            requireStoredClose(
+                ({ kind: "scoped", scope: issuer.scope } satisfies ResourceContext).release(self.cleanupLease!)
+                    .mapErr(ioError)
+            );
+            self.cleanupLease = undefined;
+        }
+        requireStoredClose(
+            ({ kind: "scoped", scope: issuer.scope } satisfies ResourceContext).closeFence(issuer.fence).mapErr(ioError)
+        );
+    }
+    self.closed = true;
+    return true;
+}
+/** The error of a statement whose retained rows passed its state; no other plan retains fewer (storedData). */
+const RETAINED_OVERFLOW = "statement retained work exceeds its admitted state credit";
+export function StoredConstruction.charge(
+    self: mut StoredConstruction, grant: ResourceLease, bytes: i64, limit: i64, storage: StorageContext
+): bool throws DbError {
+    if (bytes < 0 || bytes > limit - self.workBytes) {
+        throw reasoned({ kind: "limit" }, RETAINED_SPILL, RETAINED_OVERFLOW);
+    }
+    if (self.standing) { self.workBytes += bytes; return true; }
+    let context = self.fence!.context(storage);
+    requireStoredClose(context.resize(grant, self.workBytes + bytes, 0).mapErr(ioError));
+    self.workBytes += bytes;
+    return true;
+}
+/** Give back the work charged on GRANT since MARK (a workBytes value). */
+export function StoredConstruction.releaseTo(
+    self: mut StoredConstruction, grant: ResourceLease, mark: i64, storage: StorageContext
+): bool throws DbError {
+    if (self.workBytes <= mark) { return true; }
+    if (!self.standing) {
+        let context = self.fence!.context(storage);
+        requireStoredClose(context.resize(grant, mark, 0).mapErr(ioError));
+    }
+    self.workBytes = mark;
+    return true;
+}
+export function StatementBacking.charge(
+    self: mut StatementBacking, bytes: i64
+): bool throws DbError {
+    switch (self.kind) {
+        case "stored": {
+            const actor = self.actor;
+            const budget = self.budget;
+            const grant = self.grant;
+            const construction = self.construction;
+            if (grant === undefined) {
+                throw dbError({ kind: "invalid" }, "statement retained work lost its original grant");
+            }
+            let owner = Memory.take(construction);
+            // A charge past the budget throws: the finally puts the construction back for the statement's cleanup.
+            try {
+                return owner.charge(grant, bytes, budget.stateBytes, actor);
+            } finally {
+                Memory.store(construction, owner);
+            }
+        }
+    }
+}
+/** The work a statement has retained so far; a nested statement (a routine's) releases what it retained when it ends. */
+export function StatementBacking.workMark(self: StatementBacking): i64 {
+    switch (self.kind) {
+        case "stored": {
+            const construction = self.construction;
+            return Memory.load(construction).workBytes;
+        }
+    }
+}
+export function StatementBacking.releaseTo(
+    self: mut StatementBacking, mark: i64
+): bool throws DbError {
+    switch (self.kind) {
+        case "stored": {
+            const actor = self.actor; const grant = self.grant; const construction = self.construction;
+            if (grant === undefined) { return true; }
+            let owner = Memory.take(construction);
+            try { return owner.releaseTo(grant, mark, actor); } finally { Memory.store(construction, owner); }
+        }
+    }
+}
+export function StatementBacking.persisted(self: StatementBacking): bool {
+    switch (self.kind) {
+        case "stored": { return true; }
+    }
+}
+/** The statement's state credit in bytes; a resident statement has no bound. */
+export function StatementBacking.stateBytes(self: StatementBacking): i64 {
+    switch (self.kind) {
+        case "stored": {
+            const budget = self.budget;
+            return budget.stateBytes;
+        }
+    }
+}
+export function StatementBacking.beginPlan(self: StatementBacking): bool throws DbError {
+    switch (self.kind) {
+        case "stored": {
+            const actor = self.actor;
+            const budget = self.budget;
+            const grant = self.grant;
+            const construction = self.construction;
+            if (grant === undefined) {
+                throw dbError({ kind: "invalid" }, "binding requires its original admitted work grant");
+            }
+            const owner = Memory.load(construction);
+            if (owner.standing) { return true; }
+            let context = owner.fence!.context(actor);
+            return requireStoredClose(context.resize(grant, budget.stateBytes, 0).mapErr(ioError));
+        }
+    }
+}
+export function StatementBacking.retainPlan(self: mut StatementBacking, p: Planned): bool throws DbError {
+    return self.charge(self.planBytes(p));
+}
+/** The state credit plan `p` holds while a statement runs it: 0 for a resident statement. */
+export function StatementBacking.planBytes(
+    self: StatementBacking, p: Planned
+): i64 throws DbError {
+    switch (self.kind) {
+        case "stored": {
+            const budget = self.budget;
+            let size: i64 = 128;
+            let plans = [p.rel];
+            for (const sub of p.subs) { plans.push(sub.rel); }
+            for (const plan of plans) {
+                let bytes: i64;
+                try {
+                    bytes = physicalPlanSize(plan, PLAN_BYTE_LIMIT, PLAN_NODE_LIMIT, STORED_GRAPH_DEPTH);
+                } catch (error) { throw dbError({ kind: "limit" }, error); }
+                if (size > budget.stateBytes || bytes > (budget.stateBytes - size) / 8) {
+                    throw dbError({ kind: "limit" }, "prepared plan exceeds its admitted state credit");
+                }
+                size += 8 * bytes;
+            }
+            let expressions = p.locks;
+            for (const call of p.calls) { expressions.push(call.args); }
+            for (const xs of expressions) {
+                let bytes: i64;
+                try {
+                    bytes = expressionSize(xs, PLAN_BYTE_LIMIT, PLAN_NODE_LIMIT, STORED_GRAPH_DEPTH);
+                } catch (error) { throw dbError({ kind: "limit" }, error); }
+                if (size > budget.stateBytes || bytes > (budget.stateBytes - size) / 8) {
+                    throw dbError({ kind: "limit" }, "prepared expressions exceed their admitted state credit");
+                }
+                size += 8 * bytes;
+            }
+            let names: Vec<string> = [];
+            for (const call of p.calls) { names.push(call.name); }
+            for (const seq of p.seqs) { names.push(seq.name); names.push(seq.op); }
+            for (const name of names) {
+                if (
+                    size > budget.stateBytes - STORED_CALL_ENTRY_BYTES
+                        || name.byteLength > (budget.stateBytes - size - STORED_CALL_ENTRY_BYTES) / 2
+                ) {
+                    throw dbError({ kind: "limit" }, "prepared call metadata exceeds its admitted state credit");
+                }
+                size += STORED_CALL_ENTRY_BYTES + 2 * name.byteLength;
+            }
+            return size;
+        }
+    }
+}
+/** Point acquisition transfers into the statement grant before releasing the physical row. */
+export function StatementBacking.readRow(
+    self: mut StatementBacking, e: Engine, tx: mut Tx, name: string, key: Value, record: bool
+): Option<Vec<Value>> throws DbError {
+    match (self) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            // A version in memory takes only the statement's charge: a reserve and a release of a physical row lease each, and the
+            // StoredRow, were a third of a TE /updates UPDATE on a forwarding loop.
+            const found2 = e.residentRow(tx, name, key, record);
+            if (found2 !== undefined) {
+                match (found2) {
+                    Option.none() => { return undefined; }
+                    Option.some(values) => {
+                        self.charge(storedRowWork(values, budget.stateBytes));
+                        return values;
+                    }
+                }
+            }
+            e.metrics.add(STORED_POINTS, 1);
+            let storage = actor;
+            let row: Option<StoredRow> = undefined;
+            try {
+                if (record) {
+                    row = e.getWithContext(tx, name, key, storage, budget.stateBytes);
+                } else {
+                    row = e.seesWithContext(tx, name, key, storage, budget.stateBytes);
+                }
+            } finally {
+                self = { kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction };
+            }
+            if (row === undefined) { return undefined; }
+            let held = row;
+            let bytes: i64 = 0;
+            try { bytes = storedRowWork(held.values, budget.stateBytes); } catch (error) {
+                let malformed: ResourceContext = { kind: "scoped", scope: storage.scope };
+                try { held.closeContext(malformed).mapErr(ioError); } catch {}
+                throw error;
+            }
+            let values: Vec<Value> | undefined = undefined;
+            try {
+                self.charge(bytes);
+                values = held.values;
+            } catch (error) {
+                let denied: ResourceContext = { kind: "scoped", scope: storage.scope };
+                try { held.closeContext(denied).mapErr(ioError); } catch {}
+                throw error;
+            }
+            let issuer: ResourceContext = { kind: "scoped", scope: storage.scope };
+            held.closeContext(issuer).mapErr(ioError);
+            return values;
+        }
+    }
+}
+/** Committed rows that hold `vals` in unique index `i`. */
+export function StatementBacking.uniqueHolders(
+    self: mut StatementBacking, t: Table, i: i64, vals: Vec<Value>, snapshot: i64
+): Vec<Value> throws DbError {
+    let keys: Vec<Value> = [];
+    for (const loc of t.lookup(i, vals, snapshot)) { keys.push(t.keyAt(loc)); }
+    return keys;
+}
+export function StatementBacking.lastChange(
+    self: mut StatementBacking, e: Engine, name: string, key: Value
+): i64 throws DbError { match (self) {
+    StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+        let storage = actor;
+        const result = e.lastChangeWithContext(name, key, storage);
+        self = StatementBacking.stored(storage, policy, budget, grant, finite, delivery, construction);
+        return result;
+    }
+}}
+export function StatementBacking.allocate(
+    self: StatementBacking, e: mut Engine, tx: Tx, name: string
+): i64 throws DbError {
+    switch (self.kind) {
+        case "stored": {
+            return e.allocate(tx, name);
+        }
+    }
+}
+/** The next keys of the ordered lookup AT that its conditions on key columns keep, walked until one is kept or the prefix
+ * ends. A key whose row fails a condition on a number is not kept (Table.prefixRowsFrom). When the table
+ * holds keys its tree misses, the keys left are listed (listedKeys). */
+export function StoredQuery.walkPrefix(self: mut StoredQuery, at: i64, e: Engine, tx: Tx): bool throws DbError {
+    const r = self.nodes[at].plan; const schema = e.schemaIn(tx, r.table)!;
+    const ctx = preparedRowContext({ kind: "statement", statement: self.ctx! });
+    while (self.state[at].points.length === 0 && self.state[at].walks.length === 1) {
+        let w = self.state[at].walks[0];
+        const low = w.desc ? undefined : w.low;
+        const found = e.prefixRowsFrom(tx, r.table, w.prefix, w.after, low, w.desc, w.n, w.cols, w.equal);
+        if (found === undefined) {
+            self.state[at].points = listedKeys(e, tx, schema, r, w.prefix, w.after, ctx);
+            self.state[at].walks = [];
+        } else {
+            const walked = found;
+            self.nodes[at].workRows += walked.keys.length;
+            let keys: Vec<Vec<Value>> = [];
+            for (const i of range(0, walked.keys.length)) {
+                if (walked.rows[i] !== undefined) { keys.push(walked.keys[i]); }
+            }
+            self.state[at].points = keptKeys(schema.keys, r, keys, ctx);
+            if (walked.keys.length < w.n) { self.state[at].walks = []; } else {
+                w.after = walked.keys[walked.keys.length - 1];
+                if (w.n < TOP_KEYS) { w.n = minI64(2 * w.n, TOP_KEYS); }
+                self.state[at].walks[0] = w;
+            }
+        }
+    }
+    return true;
+}

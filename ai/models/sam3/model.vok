@@ -1,0 +1,419 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/sam3/model: Meta's SAM 3 (Segment Anything 3, SAM License) for one picture: every instance of a thing
+// a short text names, its mask, box and score, as transformers' Sam3Model computes them from its file. The picture
+// at 1008 x 1008 goes through a ViT of 32 layers (patches of 14: a 72 x 72 map; attention within windows of 24 but
+// in layers 7, 15, 23 and 31, with axial rotary positions); a neck makes maps of 288², 144² and 72² of 256
+// channels. The text goes through CLIP's text encoder (24 layers, causal). A DETR encoder lets the 72² map read the
+// text; a DETR decoder of 200 queries and a presence token reads both, each query's box refined layer by layer and
+// its attention to the map biased by where its box lies. A query's score is its product with the pooled text, times
+// the presence token's; its mask is its product with the maps brought to 288² (a pixel decoder of the three).
+import * as Math from "vok/math";
+import * as Img from "vok/image";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as TensorRandom from "../../tensor/random.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Attention from "../../netops/attention.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Resize from "../../netops/resize.vok";
+import * as Rows from "../../netops/rows.vok";
+import * as Tok from "../../tokenizer.vok";
+import * as Weights from "../../weights.vok";
+import * as Profile from "vok/profile";
+
+/** The side the network reads, a patch's side, the map's side (SIDE / PATCH), a window's side, and the position
+ * table's side (the pretrained 336 / PATCH, tiled over the map). */
+const SIDE: i64 = 1008; const PATCH: i64 = 14; const MAP: i64 = 72; const WINDOW: i64 = 24; const TABLE: i64 = 24;
+/** The ViT's width, heads and layers, and the layers that read the whole map. */
+const WIDTH: i64 = 1024; const HEADS: i64 = 16; const LAYERS: i64 = 32;
+function whole(): Vec<i64> { return [7, 15, 23, 31]; }
+/** The text encoder's layers and heads; the longest text in tokens (its positions). */
+const TEXT_LAYERS: i64 = 24; const TEXT_HEADS: i64 = 16; const TEXT_LONGEST: i64 = 32;
+/** The detector's width and heads, its queries, and the side of a mask. */
+const EMB: i64 = 256; const DETR_HEADS: i64 = 8; const QUERIES: i64 = 200; const MASK: i64 = 288;
+const F32 = TensorCore.F32;
+const D = "detector_model.";
+/** The file's repository: Meta's facebook/sam3 asks for an approval to download; this copy's model.safetensors is
+ * the same bytes (SHA-256 6d06f0a5…c14a). */
+export const REPO = "jetjodh/sam3";
+/** The score past which a query is a thing (transformers' example and Mira-Scene's). */
+export const THRESHOLD: f64 = 0.5;
+
+/** The network on a GPU: its tensors by their names in the file, its tokenizer, the rows of the map's windows in
+ * order ("windows") and back ("back"), and the rotary tables of a windowed and of a whole layer ([MAP², WIDTH] each,
+ * cos and sin, rows in the order the layer reads them). */
+export type Sam3 = {
+    named: Map<string, Tensor>; gpu: Gpu; tokenizer: Tok.Tokenizer; orders: Map<string, Tensor>; turns: Map<string, Tensor>;
+};
+/** A picture as the detector reads it: the neck's maps as rows ([288², EMB], [144², EMB], [72², EMB]) and the 72²
+ * map's positions ([72², EMB]); the picture's size. */
+export type Seen = { maps: Vec<Tensor>; places: Tensor; width: i64; height: i64; };
+/** A thing found: its score (0..1), its box (x0, y0, x1, y1 in the picture's pixels) and its mask (one byte a pixel
+ * at the picture's size, 255 the thing: the mask's sigmoid past one half). */
+export type Found = { score: f64; box: Vec<f64>; mask: bytes; };
+
+/** The network of SAM 3's file `model` (transformers' names) and its tokenizer.json `tokens` on `gpu`: the detector's
+ * parts. */
+export function sam3(model: string, tokens: string, gpu: Gpu): Sam3 throws string {
+    const named = Weights.load(model, gpu, (name): string =>
+        name.startsWith(D) && !name.startsWith(`${D}geometry_encoder.`) ? name.slice(D.length, name.length) : "");
+    if (!named.has("vision_encoder.backbone.embeddings.position_embeddings") || !named.has("detr_decoder.presence_token.weight")) {
+        throw `${model}: not SAM 3`;
+    }
+    const text = sys.readFile(tokens).mapErr(e => `${tokens}: ${e.message()}`)!;
+    let s: Sam3 = { named: named, gpu: gpu, tokenizer: Tok.parse(string(text)), orders: new Map<string, Tensor>(), turns: new Map<string, Tensor>() };
+    // The windows' order: window by window (rows of windows), each window's rows in turn; and each row's place in it.
+    const per = MAP / WINDOW; let order: Vec<f32> = new Array(MAP * MAP).fill(0.0); let back: Vec<f32> = new Array(MAP * MAP).fill(0.0);
+    for (const row of range(0, MAP * MAP)) {
+        const y = row / MAP; const x = row % MAP;
+        const at = ((y / WINDOW) * per + x / WINDOW) * WINDOW * WINDOW + (y % WINDOW) * WINDOW + x % WINDOW;
+        order[at] = f64(row); back[row] = f64(at);
+    }
+    s.orders.set("windows", TensorCore.fromData([MAP * MAP], order).on(gpu));
+    s.orders.set("back", TensorCore.fromData([MAP * MAP], back).on(gpu));
+    // The rotary tables: a row's position (x, y) in its window (scale 1) or in the map (scale WINDOW / MAP).
+    for (const kind of ["window", "whole"]) {
+        const side = kind === "window" ? WINDOW : MAP; const scale = f64(WINDOW) / f64(side);
+        const t = turnsOf(side, scale);
+        s.turns.set(`${kind} cos`, TensorCore.fromData([MAP * MAP, WIDTH], t[0]).on(gpu));
+        s.turns.set(`${kind} sin`, TensorCore.fromData([MAP * MAP, WIDTH], t[1]).on(gpu));
+    }
+    return s;
+}
+/** The cos and sin of the axial rotary positions of the MAP² rows of a layer whose positions are a side x side grid
+ * (repeated over the rows: a window's in each window) at `scale`, each head's 64 dimensions: 16 frequencies of x then
+ * 16 of y, each twice (a pair turns together). */
+function turnsOf(side: i64, scale: f64): Vec<Vec<f32>> {
+    const head = WIDTH / HEADS; const quarter = head / 4;
+    let cos: Vec<f32> = new Array(MAP * MAP * WIDTH).fill(0.0); let sin: Vec<f32> = new Array(MAP * MAP * WIDTH).fill(0.0);
+    for (const row of range(0, MAP * MAP)) {
+        const i = row % (side * side); const x = f64(i % side) * scale; const y = f64(i / side) * scale;
+        for (const k of range(0, quarter)) {
+            const f = Math.roundF32(1.0 / Math.pow(10000.0, f64(4 * k) / f64(head)));
+            for (const half of range(0, 2)) {
+                const a = Math.roundF32((half === 0 ? x : y) * f);
+                for (const h of range(0, HEADS)) {
+                    for (const twice of range(0, 2)) {
+                        const at = row * WIDTH + h * head + half * 2 * quarter + 2 * k + twice;
+                        cos[at] = Math.cos(a); sin[at] = Math.sin(a);
+                    }
+                }
+            }
+        }
+    }
+    return [cos, sin];
+}
+function Sam3.w(self: Sam3, name: string): Tensor { return self.named.get(name)!; }
+function Sam3.linear(self: Sam3, x: Tensor, name: string): Tensor {
+    return Rows.affine(x.contiguous(), self.w(`${name}.weight`), self.w(`${name}.bias`), F32);
+}
+function Sam3.norm(self: Sam3, x: Tensor, name: string, eps: f64): Tensor {
+    return Rows.layerNorm(x.contiguous(), self.w(`${name}.weight`), self.w(`${name}.bias`), eps)[0];
+}
+/** Linear `name` then ReLU (`relu`), as rows. */
+function Sam3.relu(self: Sam3, x: Tensor, name: string): Tensor { return self.linear(x, name).maximum(0.0); }
+/** An MLP of `layers` linears (`name`.layer1 ...), ReLU between them. */
+function Sam3.mlp(self: Sam3, x: Tensor, name: string, layers: i64): Tensor {
+    let y = x;
+    for (const i of range(1, layers)) { y = self.relu(y, `${name}.layer${i}`); }
+    return self.linear(y, `${name}.layer${layers}`);
+}
+/** A convolution `name` (its bias, a k x k window keeping the size) of a map ([c, h, w]): [o, h, w]. */
+function Sam3.conv(self: Sam3, x: Tensor, name: string, k: i64): Tensor {
+    const w = self.w(`${name}.weight`);
+    return Conv.conv2d(x, w, self.w(`${name}.bias`), Conv.window(k), F32).eval().reshape([w.shape[0], x.shape[1], x.shape[2]]);
+}
+
+/** The things of `picture` each text of `texts` names: for each text, those whose score passes `threshold`, the best
+ * first. The picture is seen once. */
+export function Sam3.find(self: Sam3, picture: Img.Image, texts: Vec<string>, threshold: f64): Vec<Vec<Found>> {
+    const span = Profile.begin("sam3 find");
+    try {
+        const seen = self.see(picture);
+        return texts.map((t): Vec<Found> => self.found(seen, t, threshold));
+    } finally { span.end(); }
+}
+/** `picture` (RGBA) as the detector reads it: at SIDE x SIDE (bilinear, a larger picture's samples all read), in
+ * -1..1, through the ViT and the neck. */
+export function Sam3.see(self: Sam3, picture: Img.Image): Seen {
+    const span = Profile.begin("sam3 see");
+    try {
+        const rgb = Img.rgb(picture);
+        const x = Resize.smooth(TensorCore.fromData([3, rgb.height, rgb.width], Img.planes(rgb)).on(self.gpu), SIDE, SIDE)
+            .mul(2.0).add(-1.0).contiguous();
+        const rows = self.backbone(x);
+        const map = rows.transpose().contiguous().reshape([WIDTH, MAP, MAP]);
+        const n = "vision_encoder.neck.fpn_layers.";
+        // Each level: its scale's layers, then a 1 x 1 and a 3 x 3 convolution.
+        let maps: Vec<Tensor> = [];
+        for (const level of range(0, 3)) {
+            let m = map;
+            if (level === 0) {
+                m = TensorLazy.lazy(self.raised(m, `${n}0.scale_layers.0`)).geluErf().eval();
+                m = self.raised(m, `${n}0.scale_layers.2`);
+            } else if (level === 1) { m = self.raised(m, `${n}1.scale_layers.0`); }
+            m = self.conv(self.conv(m, `${n}${level}.proj1`, 1), `${n}${level}.proj2`, 3);
+            maps.push(m.reshape([EMB, m.shape[1] * m.shape[2]]).transpose().contiguous());
+        }
+        return { maps: maps, places: TensorCore.fromData([MAP * MAP, EMB], sines(MAP)).on(self.gpu), width: picture.width, height: picture.height };
+    } finally { span.end(); }
+}
+/** The transposed convolution `name` (2 x 2 at stride 2) of a map ([c, h, w]): [o, 2 h, 2 w]. Each cell gives its
+ * four, so it is a product to four times the channels, then the cells laid out. */
+function Sam3.raised(self: Sam3, x: Tensor, name: string): Tensor {
+    const w = self.w(`${name}.weight`); const o = w.shape[1]; const h = x.shape[1]; const wd = x.shape[2];
+    const bias = self.w(`${name}.bias`).values(); let each: Vec<f32> = [];
+    for (const c of range(0, o)) { for (const _ of range(0, 4)) { each.push(bias[c]); } }
+    const rows = x.reshape([x.shape[0], h * wd]).transpose().contiguous();
+    const y = Rows.affine(rows, w.reshape([w.shape[0], 4 * o]).transpose().contiguous(), TensorCore.fromData([4 * o], each).on(self.gpu), F32);
+    return Resize.shuffled(y.transpose().contiguous().reshape([4 * o, h, wd]), 2).contiguous();
+}
+/** The sines' periods of `half` channels: 10000^(2 (k / 2) / half) for channel k, in F32. */
+function periods(half: i64): Vec<f64> {
+    let by: Vec<f64> = [];
+    for (const k of range(0, half)) { by.push(Math.roundF32(Math.pow(10000.0, f64(2 * (k / 2)) / f64(half)))); }
+    return by;
+}
+/** The sine positions of a side x side map (DETR's, normalized): a cell's y then x, each 128 features, (i + 1) / side
+ * of 2π over 10000^(2 (k / 2) / 128), sine at even k, cosine at odd. */
+function sines(side: i64): Vec<f32> {
+    const half = EMB / 2; let out: Vec<f32> = new Array(side * side * EMB).fill(0.0); const by = periods(half);
+    for (const row of range(0, side * side)) {
+        const coords = [f64(row / side + 1), f64(row % side + 1)];
+        for (const a of range(0, 2)) {
+            const v = Math.roundF32(Math.roundF32(coords[a] / (f64(side) + 1.0e-6)) * 2.0 * Math.PI);
+            for (const k of range(0, half)) {
+                const t = Math.roundF32(v / by[k]);
+                out[row * EMB + a * half + k] = k % 2 === 0 ? Math.sin(t) : Math.cos(t);
+            }
+        }
+    }
+    return out;
+}
+
+// ---- The ViT -----------------------------------------------------------------------------------------------------
+/** The ViT's map of x ([3, SIDE, SIDE]) as rows: [MAP², WIDTH]. */
+function Sam3.backbone(self: Sam3, x: Tensor): Tensor {
+    const at = "vision_encoder.backbone.";
+    const w = self.w(`${at}embeddings.patch_embeddings.projection.weight`);
+    const patches = Conv.conv2d(x, w, TensorCore.zeros([0]).on(self.gpu), Conv.window(PATCH, PATCH, 0), F32).eval().reshape([WIDTH, MAP * MAP]);
+    // The positions: the pretrained table tiled over the map.
+    let tiles: Vec<f32> = [];
+    for (const row of range(0, MAP * MAP)) { tiles.push(f64((row / MAP % TABLE) * TABLE + row % MAP % TABLE)); }
+    const table = self.w(`${at}embeddings.position_embeddings`).reshape([TABLE * TABLE, WIDTH]);
+    let rows = self.norm(patches.transpose().add(table.takeAt(TensorCore.fromData([MAP * MAP], tiles).on(self.gpu))), `${at}layer_norm`, 1.0e-6);
+    for (const i of range(0, LAYERS)) {
+        const l = `${at}layers.${i}.`; const windowed = !whole().includes(i);
+        let h = self.norm(rows, `${l}layer_norm1`, 1.0e-6);
+        if (windowed) { h = h.takeAt(self.orders.get("windows")!); }
+        const kind = windowed ? "window" : "whole";
+        const cos = self.turns.get(`${kind} cos`)!; const sin = self.turns.get(`${kind} sin`)!;
+        const q = turned(self.linear(h, `${l}attention.q_proj`), cos, sin);
+        const k = turned(self.linear(h, `${l}attention.k_proj`), cos, sin);
+        const v = self.linear(h, `${l}attention.v_proj`);
+        const b = windowed ? (MAP / WINDOW) * (MAP / WINDOW) : 1; const t = MAP * MAP / b;
+        const head = WIDTH / HEADS;
+        const o = Attention.attended(q.reshape([b, t, WIDTH]), k.reshape([b, t, WIDTH]), v.reshape([b, t, WIDTH]),
+            1.0 / Math.sqrt(f64(head)), false, 0.0, TensorRandom.key(0u), 0, false, HEADS)[0].reshape([MAP * MAP, WIDTH]);
+        let y = self.linear(o, `${l}attention.o_proj`);
+        if (windowed) { y = y.takeAt(self.orders.get("back")!); }
+        rows = rows.add(y).contiguous();
+        const m = TensorLazy.lazy(self.linear(self.norm(rows, `${l}layer_norm2`, 1.0e-6), `${l}mlp.fc1`)).geluErf().eval();
+        rows = rows.add(self.linear(m, `${l}mlp.fc2`)).contiguous();
+    }
+    return rows;
+}
+/** Rows x turned by their rotary positions: x cos + (-x₂, x₁) sin of each pair of dimensions. */
+function turned(x: Tensor, cos: Tensor, sin: Tensor): Tensor {
+    const n = x.shape[0]; const pairs = x.reshape([n, x.shape[1] / 2, 2]);
+    const swapped = TensorCore.concat([pairs.slice(2, 1, 2).mul(-1.0), pairs.slice(2, 0, 1)], 2).reshape([n, x.shape[1]]);
+    return TensorLazy.lazy(x).mul(TensorLazy.lazy(cos)).add(TensorLazy.lazy(swapped).mul(TensorLazy.lazy(sin))).eval();
+}
+
+// ---- The text ----------------------------------------------------------------------------------------------------
+/** The text's features ([tokens, EMB]): CLIP's encoder of its tokens (with the start and end, at most TEXT_LONGEST)
+ * and the projection to the detector's width. Its padding is left out: every reader of it masks the padding. */
+function Sam3.text(self: Sam3, text: string): Tensor {
+    const at = "text_encoder.text_model.";
+    const ids = self.tokenizer.encode(text, TEXT_LONGEST).ids; const n = ids.length;
+    let at32: Vec<f32> = []; for (const i of ids) { at32.push(f64(i)); }
+    const tokens = self.w(`${at}embeddings.token_embedding.weight`).takeAt(TensorCore.fromData([n], at32).on(self.gpu));
+    let x = tokens.add(self.w(`${at}embeddings.position_embedding.weight`).rows(0, n)).contiguous();
+    const head = WIDTH / TEXT_HEADS;
+    for (const i of range(0, TEXT_LAYERS)) {
+        const l = `${at}encoder.layers.${i}.`;
+        const h = self.norm(x, `${l}layer_norm1`, 1.0e-5);
+        const part = (name: string): Tensor => self.linear(h, `${l}self_attn.${name}`).reshape([1, n, WIDTH]);
+        const o = Attention.attended(part("q_proj"), part("k_proj"), part("v_proj"), 1.0 / Math.sqrt(f64(head)), true, 0.0,
+            TensorRandom.key(0u), 0, false, TEXT_HEADS)[0].reshape([n, WIDTH]);
+        x = x.add(self.linear(o, `${l}self_attn.out_proj`)).contiguous();
+        const m = TensorLazy.lazy(self.linear(self.norm(x, `${l}layer_norm2`, 1.0e-5), `${l}mlp.fc1`)).geluErf().eval();
+        x = x.add(self.linear(m, `${l}mlp.fc2`)).contiguous();
+    }
+    return self.linear(self.norm(x, `${at}final_layer_norm`, 1.0e-5), "text_projection");
+}
+
+// ---- The detector ------------------------------------------------------------------------------------------------
+/** Attention `at` of the detector (DETR_HEADS heads, its projections around it): rows q over rows k and their values
+ * v, each head's scores plus `bias` ([heads, q, k]) when given. */
+function Sam3.attend(self: Sam3, q: Tensor, k: Tensor, v: Tensor, at: string, bias: Option<Tensor> = undefined): Tensor {
+    const head = EMB / DETR_HEADS; const nq = q.shape[0]; const nk = k.shape[0];
+    const part = (x: Tensor, name: string, n: i64): Tensor => self.linear(x, `${at}.${name}`).reshape([1, n, EMB]);
+    let o = TensorCore.zeros([0]);
+    if (bias === undefined) {
+        o = Attention.attended(part(q, "q_proj", nq), part(k, "k_proj", nk), part(v, "v_proj", nk), 1.0 / Math.sqrt(f64(head)),
+            false, 0.0, TensorRandom.key(0u), 0, false, DETR_HEADS)[0].reshape([nq, EMB]);
+    } else {
+        const apart = (x: Tensor, n: i64): Tensor => x.reshape([n, DETR_HEADS, head]).permute([1, 0, 2]).contiguous();
+        const scores = TensorCore.batchMatmul(apart(part(q, "q_proj", nq), nq), false, apart(part(k, "k_proj", nk), nk), true)
+            .mul(1.0 / Math.sqrt(f64(head))).add(bias!);
+        o = TensorCore.batchMatmul(scores.softmax(), false, apart(part(v, "v_proj", nk), nk), false).permute([1, 0, 2]).contiguous().reshape([nq, EMB]);
+    }
+    return self.linear(o, `${at}.o_proj`);
+}
+/** The detector's MLP `name` (fc1, ReLU, fc2) of rows x. */
+function Sam3.feed(self: Sam3, x: Tensor, name: string): Tensor { return self.linear(self.relu(x, `${name}.fc1`), `${name}.fc2`); }
+
+/** The things of a seen picture that `text` names, those whose score passes `threshold`, the best first. */
+export function Sam3.found(self: Sam3, seen: Seen, text: string, threshold: f64): Vec<Found> {
+    const span = Profile.begin("sam3 detect");
+    try {
+        const words = self.text(text);
+        // The encoder: the 72² map reads itself (with its positions) and the text.
+        let memory = seen.maps[2];
+        for (const i of range(0, 6)) {
+            const l = `detr_encoder.layers.${i}.`;
+            const h = self.norm(memory, `${l}layer_norm1`, 1.0e-5); const hp = h.add(seen.places).contiguous();
+            memory = memory.add(self.attend(hp, hp, h, `${l}self_attn`)).contiguous();
+            memory = memory.add(self.attend(self.norm(memory, `${l}layer_norm2`, 1.0e-5), words, words, `${l}cross_attn`)).contiguous();
+            memory = memory.add(self.feed(self.norm(memory, `${l}layer_norm3`, 1.0e-5), `${l}mlp`)).contiguous();
+        }
+        // The decoder: the presence token and the queries, each query's box refined by each layer.
+        const d = "detr_decoder.";
+        let hs = TensorCore.concat([self.w(`${d}presence_token.weight`), self.w(`${d}query_embed.weight`)], 0).contiguous();
+        let boxes = self.w(`${d}reference_points.weight`).sigmoid().contiguous();
+        const keys = memory.add(seen.places).contiguous();
+        let normed = hs; let presence = 0.0;
+        for (const i of range(0, 6)) {
+            const l = `${d}layers.${i}.`;
+            const qpos = TensorCore.concat([TensorCore.zeros([1, EMB]).on(self.gpu),
+                self.mlp(TensorCore.fromData([QUERIES, 2 * EMB], boxSines(boxes.values())).on(self.gpu), `${d}ref_point_head`, 2)], 0).contiguous();
+            const bias = self.biasOf(boxes.values());
+            let q = hs.add(qpos).contiguous();
+            hs = self.norm(hs.add(self.attend(q, q, hs, `${l}self_attn`)), `${l}self_attn_layer_norm`, 1.0e-5);
+            hs = self.norm(hs.add(self.attend(hs.add(qpos), words, words, `${l}text_cross_attn`)), `${l}text_cross_attn_layer_norm`, 1.0e-5);
+            hs = self.norm(hs.add(self.attend(hs.add(qpos), keys, memory, `${l}vision_cross_attn`, bias)), `${l}vision_cross_attn_layer_norm`, 1.0e-5);
+            hs = self.norm(hs.add(self.feed(hs, `${l}mlp`)), `${l}mlp_layer_norm`, 1.0e-5);
+            normed = self.norm(hs.rows(1, QUERIES + 1), `${d}output_layer_norm`, 1.0e-5);
+            boxes = refined(boxes, self.mlp(normed, `${d}box_head`, 3));
+            const p = self.mlp(self.norm(hs.rows(0, 1), `${d}presence_layer_norm`, 1.0e-5), `${d}presence_head`, 3).values();
+            presence = Math.max(-10.0, Math.min(10.0, f64(p[0])));
+        }
+        // The scores: each query's product with the pooled text, and the presence token's.
+        const s = "dot_product_scoring.";
+        const nw = words.shape[0]; let share: Vec<f32> = new Array(nw).fill(1.0 / f64(nw));
+        const pooled = TensorCore.fromData([1, nw], share).on(self.gpu).matmul(self.norm(self.mlp(words, `${s}text_mlp`, 2).add(words), `${s}text_mlp_out_norm`, 1.0e-5));
+        const logits = Rows.affine(self.linear(normed, `${s}query_proj`), self.linear(pooled, `${s}text_proj`), TensorCore.zeros([1]).on(self.gpu), F32).values();
+        const present = 1.0 / (1.0 + Math.exp(-presence)); const b = boxes.values();
+        let kept: Vec<i64> = []; let scores: Vec<f64> = [];
+        for (const k of range(0, QUERIES)) {
+            const score = present / (1.0 + Math.exp(-Math.max(-12.0, Math.min(12.0, f64(logits[k]) / Math.sqrt(f64(EMB))))));
+            scores.push(score); if (score > threshold) { kept.push(k); }
+        }
+        kept = kept.toSorted((x, y) => scores[x] > scores[y]);
+        if (kept.length === 0) { return []; }
+        let picked: Vec<f32> = []; for (const k of kept) { picked.push(f64(k)); }
+        const masks = self.masks(seen, memory, words, normed.takeAt(TensorCore.fromData([kept.length], picked).on(self.gpu)));
+        let out: Vec<Found> = [];
+        for (const j of range(0, kept.length)) {
+            const k = kept[j]; const cx = f64(b[4 * k]); const cy = f64(b[4 * k + 1]); const w = f64(b[4 * k + 2]); const h = f64(b[4 * k + 3]);
+            const W = f64(seen.width); const H = f64(seen.height);
+            out.push({ score: scores[k], box: [(cx - w / 2.0) * W, (cy - h / 2.0) * H, (cx + w / 2.0) * W, (cy + h / 2.0) * H], mask: masks[j] });
+        }
+        return out;
+    } finally { span.end(); }
+}
+/** Boxes (cx, cy, w, h in 0..1, [n, 4]) moved by `delta` before the sigmoid: sigmoid(logit(boxes) + delta), the logit
+ * of a value clamped to 0.001 .. 0.999 as transformers' inverse_sigmoid. */
+function refined(boxes: Tensor, delta: Tensor): Tensor {
+    const b = boxes.values(); const d = delta.values(); let out: Vec<f32> = [];
+    for (const i of range(0, b.length)) {
+        const v = Math.max(0.0, Math.min(1.0, f64(b[i])));
+        const logit = Math.log(Math.max(v, 1.0e-3) / Math.max(1.0 - v, 1.0e-3));
+        out.push(1.0 / (1.0 + Math.exp(-(f64(d[i]) + Math.roundF32(logit)))));
+    }
+    return TensorCore.placedOn(TensorCore.fromData([b.length / 4, 4], out), boxes.gpu());
+}
+/** The sine features of boxes (cx, cy, w, h): each coordinate's 128 (2π v over 10000^(2 (k / 2) / 128), sine at
+ * even k, cosine at odd), in the order y, x, w, h. */
+function boxSines(b: Vec<f64>): Vec<f32> {
+    const half = EMB / 2; const n = b.length / 4; let out: Vec<f32> = new Array(n * 4 * half).fill(0.0); const by = periods(half);
+    for (const i of range(0, n)) {
+        const order = [1, 0, 2, 3];
+        for (const a of range(0, 4)) {
+            const v = Math.roundF32(f64(b[4 * i + order[a]]) * 2.0 * Math.PI);
+            for (const k of range(0, half)) {
+                const t = Math.roundF32(v / by[k]);
+                out[i * 4 * half + a * half + k] = k % 2 === 0 ? Math.sin(t) : Math.cos(t);
+            }
+        }
+    }
+    return out;
+}
+/** Each head's bias of each query's attention to the 72² map ([DETR_HEADS, 1 + QUERIES, MAP²], the presence token's
+ * 0): for its box (cx, cy, w, h), the MLPs of a cell's row's and column's distances to the box's edges, log-scaled. */
+function Sam3.biasOf(self: Sam3, b: Vec<f64>): Tensor {
+    const d = "detr_decoder."; const n = QUERIES;
+    // The log-scaled distances: [n MAP, 2] for the rows (to y0, y1) and the columns (to x0, x1).
+    const scaled = (v: f64): f64 => { const e = v * 8.0; return (e < 0.0 ? -1.0 : e > 0.0 ? 1.0 : 0.0) * Math.log2(Math.fabs(e) + 1.0) / 3.0; };
+    let ys: Vec<f32> = []; let xs: Vec<f32> = [];
+    for (const i of range(0, n)) {
+        const cx = f64(b[4 * i]); const cy = f64(b[4 * i + 1]); const w = f64(b[4 * i + 2]); const h = f64(b[4 * i + 3]);
+        const edges = [Math.roundF32(cx - 0.5 * w), Math.roundF32(cy - 0.5 * h), Math.roundF32(cx + 0.5 * w), Math.roundF32(cy + 0.5 * h)];
+        for (const c of range(0, MAP)) {
+            const at = Math.roundF32(f64(c) / f64(MAP));
+            ys.push(scaled(Math.roundF32(at - edges[1]))); ys.push(scaled(Math.roundF32(at - edges[3])));
+            xs.push(scaled(Math.roundF32(at - edges[0]))); xs.push(scaled(Math.roundF32(at - edges[2])));
+        }
+    }
+    const by = self.mlp(TensorCore.fromData([n * MAP, 2], ys).on(self.gpu), `${d}box_rpb_embed_y`, 2).reshape([n, MAP, 1, DETR_HEADS]);
+    const bx = self.mlp(TensorCore.fromData([n * MAP, 2], xs).on(self.gpu), `${d}box_rpb_embed_x`, 2).reshape([n, 1, MAP, DETR_HEADS]);
+    const sum = TensorLazy.lazy(by.expand([n, MAP, MAP, DETR_HEADS])).add(TensorLazy.lazy(bx.expand([n, MAP, MAP, DETR_HEADS]))).eval()
+        .reshape([n, MAP * MAP, DETR_HEADS]).permute([2, 0, 1]).contiguous();
+    return TensorCore.concat([TensorCore.zeros([DETR_HEADS, 1, MAP * MAP]).on(self.gpu), sum], 1).contiguous();
+}
+/** The masks of the queries `queries` ([n, EMB], the decoder's last normed): the encoder's map reads the text, joins
+ * the finer maps (each step doubled, added, a 3 x 3 convolution, GroupNorm, ReLU) up to MASK², and each query's
+ * embedding's product with its projection, its sigmoid at the picture's size (bilinear), past one half. */
+function Sam3.masks(self: Sam3, seen: Seen, memory: Tensor, words: Tensor, queries: Tensor): Vec<bytes> {
+    const m = "mask_decoder.";
+    const enc = memory.add(self.attend(self.norm(memory, `${m}prompt_cross_attn_norm`, 1.0e-5), words, words, `${m}prompt_cross_attn`)).contiguous();
+    let prev = enc.transpose().contiguous().reshape([EMB, MAP, MAP]);
+    for (const step of range(0, 2)) {
+        const fine = seen.maps[1 - step]; const side = prev.shape[1] * 2;
+        let twice: Vec<f32> = [];
+        for (const row of range(0, side * side)) { twice.push(f64((row / side / 2) * (side / 2) + row % side / 2)); }
+        const up = prev.reshape([EMB, side * side / 4]).transpose().contiguous().takeAt(TensorCore.fromData([side * side], twice).on(self.gpu));
+        const sum = up.add(fine).transpose().contiguous().reshape([EMB, side, side]);
+        const conv = self.conv(sum, `${m}pixel_decoder.conv_layers.${step}`, 3);
+        prev = Conv.groupNorm(conv, 8, self.w(`${m}pixel_decoder.norms.${step}.weight`), self.w(`${m}pixel_decoder.norms.${step}.bias`), 1.0e-5, false, F32).maximum(0.0);
+    }
+    const instance = self.conv(prev, `${m}instance_projection`, 1).reshape([EMB, MASK * MASK]);
+    let embed = queries;
+    for (const i of range(0, 3)) { embed = self.linear(embed, `${m}mask_embedder.layers.${i}`); if (i < 2) { embed = embed.maximum(0.0); } }
+    const n = queries.shape[0];
+    const logits = embed.matmul(instance).reshape([n, MASK, MASK]);
+    // As transformers' post-processing: the sigmoid at the picture's size (bilinear), past one half.
+    const big = Resize.bilinear(logits.sigmoid().contiguous(), seen.height, seen.width).values();
+    let out: Vec<bytes> = [];
+    const size = seen.width * seen.height;
+    for (const j of range(0, n)) {
+        let mask: bytes = new Array(size).fill(0u);
+        for (const k of range(0, size)) { if (big[j * size + k] > 0.5) { mask[k] = 255u; } }
+        out.push(mask);
+    }
+    return out;
+}

@@ -1,0 +1,287 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The batched prefill of Qwen3.5-9B: a prompt of up to 512 tokens goes through every layer at once. The projections,
+// the gated delta rule and the attention run on the NPU (mm, GateDeltaNet_prefill and attn xclbins); the norms, the
+// convolution, the rotary embedding and the gates run on the CPU. The caches it leaves are those of the per-token steps.
+import * as Math from "vok/math";
+import {Stored} from "@vok/ai/netops/safetensors";
+import {writeU16LE, writeU32LE} from "vok/text";
+import * as Amdxdna from "@vok/hw/amdxdna";
+import * as Npu from "@vok/hw/npu";
+import * as N from "@vok/ai/llm/npu/gemma";
+import * as Qwen from "@vok/ai/llm/npu/qwen";
+import {size, tensor, whole} from "@vok/ai/llm/npu/weights";
+import {frequencies} from "@vok/ai/netops/positions";
+
+const OPCODE: i64 = 3;
+/** Rows of a prompt pass: the matmuls read whole 512-row blocks; rows past the prompt are zero. */
+const ROWS: i64 = 512;
+const EPS: f64 = 1.0e-6;
+const Q4K: i64 = 4736;
+const STATE_BYTES_PER_HEAD: i64 = 128 * 128 * 4;
+
+/** The kernels of a pass, loaded once with the control codes of its lengths. */
+type Dev = { npu: Npu.Session; mm: Npu.Program; gdn: Npu.Program; attn: Npu.Program; };
+
+function f32Of(raw: bytes, i: i64): f64 { return f64(f32FromBits(raw.readU32LE(i * 4))); }
+
+/** `count` bf16 values of `raw` from element `at`. */
+function vecOf(raw: bytes, at: i64, count: i64): Vec<f64> {
+    let out: Vec<f64> = new Array(count).fill(0.0);
+    for (const i of range(0, count)) { out[i] = Math.bf16Value(raw.readU16LE((at + i) * 2)); }
+    return out;
+}
+
+/** The values as bf16 bytes. */
+function bf16Bytes(v: Vec<f64>): bytes {
+    let out: bytes = b"";
+    for (const x of v) { writeU16LE(out, Math.bf16Bits(x)); }
+    return out;
+}
+
+/** `count` zero bytes. */
+function zeros(count: i64): bytes {
+    let out: bytes = b""; out += new Array(count).fill(0u); return out;
+}
+
+/** RMS norm of each head (`dh` values) of `rows` rows of `heads` heads, in place, scaled by `w` (dh values; the
+ * converter stores 1 + the learned scale): a layer norm is one head of the row's width. */
+function headNorm(x: mut Vec<f64>, rows: i64, heads: i64, dh: i64, w: Vec<f64>): void {
+    for (const t of range(0, rows)) {
+        for (const h of range(0, heads)) {
+            const at = (t * heads + h) * dh;
+            let sq = 0.0;
+            for (const c of range(0, dh)) { sq += x[at + c] * x[at + c]; }
+            const scale = 1.0 / Math.sqrt(sq / f64(dh) + EPS);
+            for (const c of range(0, dh)) { x[at + c] = x[at + c] * scale * w[c]; }
+        }
+    }
+}
+/** x's rows normed as one head each (headNorm), in a copy. */
+function rmsRows(x: Vec<f64>, rows: i64, width: i64, w: Vec<f64>): Vec<f64> {
+    let out = x; headNorm(out, rows, 1, width, w); return out;
+}
+
+/** Rotary embedding in place: the first `rotary` values of each head, rotate-half, row t at position t. */
+function rotate(x: mut Vec<f64>, rows: i64, heads: i64, dh: i64, rotary: i64, theta: f64): void {
+    const rates = frequencies(theta, rotary);
+    for (const t of range(0, rows)) {
+        for (const j of range(0, rotary / 2)) {
+            const angle = f64(t) * rates[j];
+            const c = Math.roundBf16(Math.cos(angle)); const sn = Math.roundBf16(Math.sin(angle));
+            for (const h of range(0, heads)) {
+                const a = (t * heads + h) * dh + j; const b = a + rotary / 2;
+                const x1 = x[a]; const x2 = x[b];
+                x[a] = x1 * c - x2 * sn; x[b] = x2 * c + x1 * sn;
+            }
+        }
+    }
+}
+
+/** The q8 weights of 32 rows by `columns` (blocks of 8704 bytes: 8 groups of 32 columns, a bf16 scale per row and
+ * group, then the int8 values of each column), as f64 row-major. */
+function q8Matrix(raw: bytes, columns: i64): Vec<f64> {
+    let out: Vec<f64> = new Array(32 * columns).fill(0.0);
+    for (const cb of range(0, columns / 256)) {
+        const at = cb * 8704;
+        for (const g of range(0, 8)) {
+            for (const r of range(0, 32)) {
+                const scale = Math.bf16Value(raw.readU16LE(at + (g * 32 + r) * 2));
+                for (const j of range(0, 32)) {
+                    const b = i64(raw[at + 512 + (g * 32 + j) * 32 + r]);
+                    out[r * columns + cb * 256 + g * 32 + j] = scale * f64(b < 128 ? b : b - 256);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/** Rows [rows][width] times the weights [outs][width], f64. */
+function project(x: Vec<f64>, rows: i64, width: i64, w: Vec<f64>, outs: i64): Vec<f64> {
+    let out: Vec<f64> = new Array(rows * outs).fill(0.0);
+    for (const t of range(0, rows)) {
+        for (const r of range(0, outs)) {
+            let acc = 0.0;
+            for (const c of range(0, width)) { acc += x[t * width + c] * w[r * width + c]; }
+            out[t * outs + r] = acc;
+        }
+    }
+    return out;
+}
+
+/** The causal depthwise convolution with SiLU of `rows` rows of `channels` bf16 values (`mixed`, row-major). `tail`
+ * holds the three rows before them (tap-major, oldest first), `taps` the four weights of each channel (tap j of channel
+ * c at j * channels + c; tap 3 multiplies the row itself). Returns the output rows and the last three input rows as the
+ * next tail. */
+export type Convolved = { out: bytes; tail: bytes; };
+function sourceAt(mixed: bytes, tail: bytes, channels: i64, r: i64, c: i64): f64 {
+    if (r < 0) { return Math.bf16Value(tail.readU16LE(((r + 3) * channels + c) * 2)); }
+    return Math.bf16Value(mixed.readU16LE((r * channels + c) * 2));
+}
+export function convolve(rows: i64, channels: i64, mixed: bytes, tail: bytes, taps: bytes): Convolved {
+    assert(mixed.length === rows * channels * 2 && tail.length === 3 * channels * 2 && taps.length === 4 * channels * 2);
+    let out: bytes = new Array(rows * channels * 2).fill(0u);
+    for (const t of range(0, rows)) {
+        for (const c of range(0, channels)) {
+            let acc: f64 = 0.0;
+            for (const j of range(0, 4)) {
+                acc += Math.bf16Value(taps.readU16LE((j * channels + c) * 2)) * sourceAt(mixed, tail, channels, t + j - 3, c);
+            }
+            const bits = Math.bf16Bits(Math.silu(acc));
+            out[(t * channels + c) * 2] = bits & 255u; out[(t * channels + c) * 2 + 1] = bits >> 8u;
+        }
+    }
+    let next: bytes = new Array(3 * channels * 2).fill(0u);
+    for (const j of range(0, 3)) {
+        for (const c of range(0, channels)) {
+            const bits = Math.bf16Bits(sourceAt(mixed, tail, channels, rows - 3 + j, c));
+            next[(j * channels + c) * 2] = bits & 255u; next[(j * channels + c) * 2 + 1] = bits >> 8u;
+        }
+    }
+    return { out: out, tail: next };
+}
+
+/** One matmul on the NPU: the bf16 activations `act` (ROWS rows of `inputs`) times the weights of the projection buffer
+ * `w` from byte `at` (`inputs` columns, `outputs` rows), into ROWS rows of `outputs` bf16 values. */
+function matmul(dev: Dev, act: bytes, inputs: i64, outputs: i64, w: Npu.Buffer, at: i64): bytes throws string {
+    const a = dev.npu.buffer(act.length); dev.npu.upload(a, act);
+    const c = dev.npu.buffer(ROWS * outputs * 2);
+    Npu.run(Npu.recoded(dev.mm, Qwen.dequantMmCode(ROWS, inputs, outputs, at, 0, 0)),
+        [OPCODE, i64(c.at), i64(a.at), i64(w.at)], [c, a, w]);
+    return dev.npu.download(c, ROWS * outputs * 2);
+}
+
+/** Runs the batched prefill of `ids` (1 to 512 tokens) into the empty model `self` and returns the logits after the last
+ * token. `all` holds the tensors of the model file; `xdir` is the folder of the mm, GateDeltaNet_prefill and attn
+ * xclbins. The caches it leaves are those of the per-token steps: conv tails and states of the recurrent layers,
+ * keys and values of the full ones. */
+export function prefill(self: mut N.Model, all: Vec<Stored>, xdir: string, ids: Vec<i64>): Vec<f32> throws string {
+    const s = self.qwen!; const n = i64(ids.length); const d = s.d; const f = s.f;
+    if (n < 1 || n > ROWS || self.length !== 0) { throw "npullm: batched prefill takes 1 to 512 tokens into an empty cache"; }
+    const end = (n + 127) / 128 * 128;
+    // The GateDeltaNet_prefill rows: the prompt rounded up to whole 128-row chunks.
+    const gp = end;
+    let npu = self.npu;
+    const mmX = Amdxdna.xclbin(sys.readFile(`${xdir}/mm.xclbin`)!);
+    const gdnX = Amdxdna.xclbin(sys.readFile(`${xdir}/GateDeltaNet_prefill.xclbin`)!);
+    const attnX = Amdxdna.xclbin(sys.readFile(`${xdir}/attn.xclbin`)!);
+    const dev: Dev = { npu: npu,
+        mm: npu.load({ pdi: mmX.pdis[0], ctrl: Qwen.dequantMmCode(ROWS, d, d, 0, 0, 0) }),
+        gdn: npu.load({ pdi: gdnX.pdis[0], ctrl: Qwen.gdnCode(s, n, gp, 0, 0, 0) }),
+        attn: npu.load({ pdi: attnX.pdis[0], ctrl: Qwen.attentionCode(s, 0, end) }) };
+    const all_ = 2 * s.k + s.v;
+    const band = size(512, d, Q4K); const mlp = size(d, f, Q4K);
+    // The residual stream: the embeddings of the prompt, zero rows after them.
+    let x: Vec<f64> = new Array(ROWS * d).fill(0.0);
+    for (const t of range(0, n)) {
+        const row = vecOf(self.embed[0].bytes(ids[t] * d, d), 0, d);
+        for (const c of range(0, d)) { x[t * d + c] = row[c]; }
+    }
+    for (const i of range(0, s.layers)) {
+        const p = `model.layers.${i}.`; const full = (i + 1) % s.period === 0;
+        const proj = self.proj[i]; const start = 3 * mlp;
+        const h = rmsRows(x, ROWS, d, vecOf(whole(tensor(all, `${p}input_layernorm.weight`)), 0, d));
+        const hb = bf16Bytes(h);
+        let attn: Vec<f64> = new Array(ROWS * d).fill(0.0);
+        if (!full) {
+            const mixed = matmul(dev, hb, d, all_, proj, start);
+            const zv = vecOf(matmul(dev, hb, d, s.v, proj, start + size(d, all_, Q4K)), 0, ROWS * s.v);
+            // alpha = exp(ssm_a * softplus(a + dt)) and beta = sigmoid(b): the q8 projections on the CPU.
+            const wa = q8Matrix(whole(tensor(all, `${p}linear_attn.ssm_alpha_proj.weight`)), d);
+            const wb = q8Matrix(whole(tensor(all, `${p}linear_attn.ssm_beta_proj.weight`)), d);
+            const pa = project(h, n, d, wa, s.vh); const pb = project(h, n, d, wb, s.vh);
+            const ssmA = whole(tensor(all, `${p}linear_attn.ssm_a`));
+            const dtBias = whole(tensor(all, `${p}linear_attn.ssm_dt.bias`));
+            let alpha: bytes = b""; let beta: bytes = b"";
+            for (const t of range(0, gp)) {
+                for (const r of range(0, s.vh)) {
+                    if (t < n) {
+                        const g = f32Of(ssmA, r) * Math.softplus(pa[t * s.vh + r] + f32Of(dtBias, r));
+                        writeU32LE(alpha, f32Bits(Math.exp(g)));
+                        writeU32LE(beta, f32Bits(Math.sigmoid(pb[t * s.vh + r])));
+                    } else { writeU32LE(alpha, 0u); writeU32LE(beta, 0u); }
+                }
+            }
+            const cv = convolve(n, all_, mixed.slice(0, n * all_ * 2), zeros(3 * all_ * 2),
+                whole(tensor(all, `${p}linear_attn.ssm_conv1d.weight`)));
+            let qkvIn: bytes = cv.out; qkvIn += zeros((gp - n) * all_ * 2);
+            const sB = npu.buffer(s.vh * STATE_BYTES_PER_HEAD); npu.upload(sB, zeros(s.vh * STATE_BYTES_PER_HEAD));
+            const qB = npu.buffer(qkvIn.length); npu.upload(qB, qkvIn);
+            const abB = npu.buffer(alpha.length + beta.length); npu.upload(abB, alpha + beta);
+            const oB = npu.buffer(gp * s.v * 2);
+            Npu.run(Npu.recoded(dev.gdn, Qwen.gdnCode(s, n, gp, 0, 0, 0)),
+                [OPCODE, i64(sB.at), i64(qB.at), i64(abB.at), i64(oB.at)], [sB, qB, abB, oB]);
+            const o = vecOf(npu.download(oB, gp * s.v * 2), 0, gp * s.v);
+            const state = npu.download(sB, s.vh * STATE_BYTES_PER_HEAD);
+            const past = all_ * (s.conv - 1) * 2;
+            npu.upload(self.kv[i], cv.tail, 0); npu.upload(self.kv[i], state, past);
+            // The gated norm of each value head, times the silu of z.
+            const normW = vecOf(whole(tensor(all, `${p}linear_attn.ssm_norm.weight`)), 0, s.value);
+            let gated: Vec<f64> = new Array(ROWS * s.v).fill(0.0);
+            for (const k of range(0, n * s.v)) { gated[k] = o[k]; }
+            headNorm(gated, n, s.vh, s.value, normW);
+            for (const k of range(0, n * s.v)) { gated[k] = gated[k] * Math.silu(zv[k]); }
+            attn = vecOf(matmul(dev, bf16Bytes(gated), s.v, d, proj, start + size(d, all_ + s.v, Q4K)), 0, ROWS * d);
+        } else {
+            const qv = vecOf(matmul(dev, hb, d, s.q, proj, start), 0, ROWS * s.q);
+            const gv = vecOf(matmul(dev, hb, d, s.q, proj, start + size(d, s.q + 2 * s.kv, Q4K)), 0, ROWS * s.q);
+            let kk = vecOf(matmul(dev, hb, d, s.kv, proj, start + size(d, s.q, Q4K)), 0, ROWS * s.kv);
+            const vv = vecOf(matmul(dev, hb, d, s.kv, proj, start + size(d, s.q + s.kv, Q4K)), 0, ROWS * s.kv);
+            let qn = qv;
+            headNorm(qn, ROWS, s.heads, s.dh, vecOf(whole(tensor(all, `${p}self_attn.q_norm.weight`)), 0, s.dh));
+            headNorm(kk, ROWS, s.kvHeads, s.dh, vecOf(whole(tensor(all, `${p}self_attn.k_norm.weight`)), 0, s.dh));
+            rotate(qn, ROWS, s.heads, s.dh, s.rotary, s.theta);
+            rotate(kk, ROWS, s.kvHeads, s.dh, s.rotary, s.theta);
+            npu.upload(self.kv[i], bf16Bytes(kk), 0);
+            npu.upload(self.kv[i], bf16Bytes(vv), s.max * s.kv * 2);
+            const qB = npu.buffer(ROWS * s.q * 2); npu.upload(qB, bf16Bytes(qn));
+            const yB = npu.buffer(ROWS * s.q * 2);
+            Npu.run(Npu.recoded(dev.attn, Qwen.attentionCode(s, 0, end)),
+                [OPCODE, i64(yB.at), i64(qB.at), i64(self.kv[i].at)], [yB, qB, self.kv[i]]);
+            const y = vecOf(npu.download(yB, ROWS * s.q * 2), 0, ROWS * s.q);
+            let gate: Vec<f64> = new Array(ROWS * s.q).fill(0.0);
+            for (const k of range(0, ROWS * s.q)) { gate[k] = y[k] * Math.sigmoid(gv[k]); }
+            attn = vecOf(matmul(dev, bf16Bytes(gate), s.q, d, proj, start + size(d, 2 * s.q + 2 * s.kv, Q4K)), 0, ROWS * d);
+        }
+        for (const k of range(0, ROWS * d)) { x[k] = Math.roundBf16(x[k] + attn[k]); }
+        // The MLP: silu of the gate band times the up band, then down.
+        const h2 = bf16Bytes(rmsRows(x, ROWS, d, vecOf(whole(tensor(all, `${p}post_attention_layernorm.weight`)), 0, d)));
+        let up: Vec<f64> = new Array(ROWS * f).fill(0.0); let gt: Vec<f64> = new Array(ROWS * f).fill(0.0);
+        for (const r of range(0, f / 512)) {
+            const ub = vecOf(matmul(dev, h2, d, 512, proj, 2 * r * band), 0, ROWS * 512);
+            const gb = vecOf(matmul(dev, h2, d, 512, proj, (2 * r + 1) * band), 0, ROWS * 512);
+            for (const t of range(0, ROWS)) {
+                for (const c of range(0, 512)) { up[t * f + r * 512 + c] = ub[t * 512 + c]; gt[t * f + r * 512 + c] = gb[t * 512 + c]; }
+            }
+        }
+        let act: Vec<f64> = new Array(ROWS * f).fill(0.0);
+        for (const k of range(0, ROWS * f)) { act[k] = Math.silu(gt[k]) * up[k]; }
+        const down = vecOf(matmul(dev, bf16Bytes(act), f, d, proj, 2 * mlp), 0, ROWS * d);
+        for (const k of range(0, ROWS * d)) { x[k] = Math.roundBf16(x[k] + down[k]); }
+    }
+    // The head: the last prompt row through the final norm and the lm_head.
+    let last: Vec<f64> = new Array(d).fill(0.0);
+    for (const c of range(0, d)) { last[c] = x[(n - 1) * d + c]; }
+    npu.upload(self.x, bf16Bytes(last), 0);
+    const hb = [self.logits, self.lmHead, self.x];
+    Npu.run(self.head, [OPCODE].concat(hb.map(b => i64(b.at))), hb);
+    const got = npu.download(self.logits, s.padded * 2);
+    let logits: Vec<f32> = new Array(s.vocab).fill(0.0);
+    for (const i of range(0, s.vocab)) { logits[i] = Math.bf16Value(got.readU16LE(i * 2)); }
+    self.length = n;
+    return logits;
+}
+/** Runs batched NPU prefill for prompts of any length: uses the 512-token batched XDNA pass for the leading block
+ * when starting from an empty cache, and continues any tail tokens through `Model.read`. */
+export function prefillBatch(self: mut N.Model, all: Vec<Stored>, xdir: string, ids: Vec<i64>): Vec<f32> throws string {
+    if (ids.length === 0) { throw "npullm: prefillBatch requires at least one token"; }
+    if (self.length === 0 && ids.length >= 2) {
+        const first = Math.minI64(ROWS, ids.length);
+        const logits = prefill(self, all, xdir, ids.slice(0, first));
+        if (first === ids.length) { return logits; }
+        return self.read(self.length, ids.slice(first, ids.length));
+    }
+    return self.read(self.length, ids);
+}

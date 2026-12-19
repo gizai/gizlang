@@ -1,0 +1,664 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/flux/model: FLUX.3 Image Klein: its transformer (FLUX's double and single blocks) and the klein
+// pipeline from a prompt to pixels.
+import * as Math from "vok/math";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as Linears from "../../netops/linear.vok";
+import * as Flow from "../../parts/flow.vok";
+import {Linear} from "../../netops/linear.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import * as LlmConvert from "../../llm/convert.vok";
+import * as Img from "vok/image";
+import * as Memory from "vok/memory";
+import {
+    Arch,
+    Block,
+    blockWith,
+    HEAD,
+    Modulation,
+    RefSlot,
+    Sequence,
+    Adapters,
+    adapters,
+    blockLinears,
+    blockOf,
+    gluRows,
+    sequence,
+    silu,
+    sinusoids,
+    inverseFrequencies
+} from "../../parts/dit.vok";
+import {StepCache, always, blocksPass, stepCache} from "../../parts/steps.vok";
+import {Kept, TEXT_PAD, Words, encoderEngine, encoderKeep, encoderModel, hiddenInto, noKept, own, textBits} from "../../llm/conditioning.vok";
+import * as LlmState from "../../llm/state.vok";
+import * as LlmModel from "../../llm/model.vok";
+import {
+    Encoder, ImageDecoder, centered, fluxNoise, loadEncoder, loadImageDecoder, pixelsImage, roundEven, signedPixels, sized
+} from "../../parts/vae.vok";
+import {convRotLinear, weightAt} from "../../weights.vok";
+import {Stack, stack} from "../../parts/stack.vok";
+import {SPARE, weightsAfter} from "../image.vok";
+import * as Loras from "../../lora.vok";
+
+// ---- GPU operations ----------------------------------------------------------------------
+// ---- FLUX.3 Image Klein -----------------------------------------------------------------
+// Black Forest Labs' FLUX.3 Image Klein (5.6B, a step-distilled flow map): 5 blocks for each mode (the image at the
+// step's timestep, the text at timestep 0), then 28 joint blocks over [image | text], then the image's final layer.
+// Every block is the same parallel block: one LayerNorm of x modulated by its mode's shift and scale feeds both the
+// attention and the SwiGLU MLP, and x += gate (attention + MLP). So it runs on this module's parts: Block, Linears.modulatedNorm
+// (centered), prepOf, attention, gluLinearInto and gatedInto. All blocks of a stream share one modulation a mode, and a flow
+// map adds the embedding of the timestep a step jumps to, so a step's modulation is a few rows, made once.
+// FLUX.3's RoPE turns adjacent pairs of a head over 4 axes (t, h, w, l) of 32 values. Its q and k rows and norm
+// weights load with each head's even values first, which makes those pairs prepOf's halves (q · k is unchanged).
+
+/** FLUX.3 Klein's sizes: BFL's single file holds no config, and these match its tensors (checked as it loads). */
+export function fluxArch(): Arch {
+    return { family: "flux3", hidden: 3072, layers: 28, refiner: 5, heads: 24, head: HEAD, ffn: 9216, latents: 128, audio: 0, patch: [
+        2, 2
+    ],
+        textDim: 20480, freqDim: 256, timeHidden: 3072, timeDim: 3072, eps: 1.0e-6, qkEps: 1.0e-6, finalEps: 1.0e-6 };
+}
+const FLUX_AXIS: i64 = 32;
+/** The image's H and W positions are its token grid times this (as FLUX.3 was trained). */
+const FLUX_ROPE_SCALE = 0.5;
+/** The timestep shift (alpha) of FLUX.3's sampling, as BFL's inference code (Pipeline.generate) and ComfyUI's klein
+ * workflows sample (its config.json says 6.93, which neither uses). */
+export const FLUX_SHIFT = 16.0;
+/** The modes of FLUX.3's modulation weights, by these indexes. */
+const FLUX_IMAGE: i64 = 0; const FLUX_REFERENCE: i64 = 1; const FLUX_TEXT: i64 = 2;
+
+/** A FLUX.3 model where it runs: the time and target-time embedders (in, out), the modulation weights of the
+ * early and the joint streams (by mode), the input projections (image, reference images, text), the final layer's
+ * modulation and projection, and the blocks (text, image, reference, joint), their linears as Block.quantized makes
+ * them on a GPU; the joint blocks in a Stack, placed by the card's memory. */
+export type Flux = {
+    arch: Arch; gpu: Option<Gpu>; time: Vec<Tensor>; target: Vec<Tensor>; early: Vec<Tensor>; single: Vec<Tensor>;
+    imageIn: Tensor; referenceIn: Tensor; textIn: Tensor; finalMod: Tensor; finalOut: Tensor;
+    textBlocks: Vec<Block>; imageBlocks: Vec<Block>; referenceBlocks: Vec<Block>; blocks: Stack;
+    /** The early blocks without LoRAs (text, image, reference), and the LoRAs beside the joint blocks (Flux.adapt). */
+    plain: Vec<Vec<Block>>; lora: Adapters;
+};
+
+/** Block `prefix` of ComfyUI's INT8 file (flux3-image-klein-int8-convrot: each linear's INT8 rows rotated by ConvRot's
+ * regular Hadamard of 256, a scale a row) as Block.quantized makes it, its weights as stored: their rows in fluxBlock's
+ * order, their inputs in Linears.int8Rows' (canonicalInto). With 4 `bits` (and INT4 matrix cores) they are requantized. */
+function comfyInt8Block(
+    named: Map<string, Stored>, prefix: string, a: Arch, gpu: Gpu, bits: i64
+): Block throws string {
+    const some: Option<Gpu> = gpu; const width = a.width();
+    let ls: Vec<Linear> = []; let w: Vec<Tensor> = [];
+    for (const name of ["qkv", "attn_out", "mlp_in", "mlp_out"]) {
+        const n = (Safetensors.found(named, `${prefix}${name}.weight`)).shape[0];
+        // Rows as fluxBlock orders them: q and k with each head's even values first, the MLP's input in SwiGLU pairs.
+        let from: Vec<i64> = [];
+        for (const r of range(0, n)) {
+            let f = r;
+            if (name === "qkv" && r < 2 * width) {
+                const h = r / a.head;
+                const p = r % a.head / (a.head / 2);
+                const i = r % (a.head / 2);
+                f = h * a.head + 2 * i + p;
+            }
+            if (name === "mlp_in") { f = (r % 2) * (n / 2) + r / 2; }
+            from.push(f);
+        }
+        ls.push(convRotLinear(named, `${prefix}${name}`, from, gpu));
+    }
+    const ones = placedOn(TensorCore.ones([a.hidden]), some);
+    w.push(ones); w.push(ones);
+    w.push(
+        Linears.pairsFirst(
+            weightAt(named, `${prefix}norm.query_norm.scale`, some, false),
+            1,
+            a.head
+        )
+    );
+    w.push(
+        Linears.pairsFirst(
+            weightAt(named, `${prefix}norm.key_norm.scale`, some, false), 1, a.head
+        )
+    );
+    const b = blockWith(ls, w);
+    if (bits !== 4) { return b; }
+    // INT4: the products' own quantization of the BF16 weights the INT8 ones stand for (turned back from ConvRot's
+    // rotation, which quantized rotates again).
+    return b.dequantized().quantized(4);
+}
+/** Block `prefix` of a FLUX.3 checkpoint (BFL's names) where it runs. */
+function fluxBlock(
+    named: Map<string, Stored>, prefix: string, a: Arch, gpu: Option<Gpu>, bits: i64
+): Block throws string {
+    const g = gpu;
+    if (g !== undefined) {
+        if (named.has(`${prefix}qkv.weight_scale`)) {
+            const b = comfyInt8Block(named, prefix, a, g, bits);
+            return K.hasI8Mma(g.kind, g.arch) ? b : b.dequantized();
+        }
+    }
+    const width = a.width();
+    // BFL's BF16 file holds q, k and v apart; its INT8 file fused.
+    let qkv = named.has(`${prefix}qkv.weight`) ? weightAt(named, `${prefix}qkv.weight`, gpu, true)
+    : TensorCore.concat([weightAt(
+        named, `${prefix}q_proj.weight`, gpu, true
+    ), weightAt(
+        named, `${prefix}k_proj.weight`, gpu, true
+    ),
+        weightAt(named, `${prefix}v_proj.weight`, gpu, true)], 0);
+    qkv = TensorCore.concat(
+        [Linears.pairsFirst(qkv.slice(0, 0, 2 * width), 2 * a.heads, a.head), qkv.slice(0, 2 * width, 3 * width)], 0
+    );
+    // The reordering computes in F32; the linears are BF16, as quantized() reads them.
+    if (!qkv.isHost()) { qkv = qkv.cast(TensorCore.BF16); }
+    let w: Vec<Tensor> = [qkv, weightAt(named, `${prefix}attn_out.weight`, gpu, true),
+        gluRows(weightAt(named, `${prefix}mlp_in.weight`, gpu, true)),
+        weightAt(named, `${prefix}mlp_out.weight`, gpu, true)];
+    // LayerNorm without affine: weights of ones.
+    const ones = placedOn(TensorCore.ones([a.hidden]), gpu);
+    w.push(ones); w.push(ones);
+    w.push(Linears.pairsFirst(weightAt(named, `${prefix}norm.query_norm.scale`, gpu, false), 1, a.head));
+    w.push(Linears.pairsFirst(weightAt(named, `${prefix}norm.key_norm.scale`, gpu, false), 1, a.head));
+    return blockOf(w).quantized(bits);
+}
+
+/** FLUX.3 Klein from its checkpoint (BFL's single .safetensors, BF16), on `gpu` when there is one: the blocks' linears
+ * INT8 (ConvRot), or INT4 with 4 `bits` where the GPU has INT4 matrix cores (K.hasI4Mma; else INT8): faster, at a
+ * loss of quality. A GPU without INT8 matrix cores keeps them BF16 (Block.quantized). */
+export function loadFlux(path: string, gpu: Option<Gpu>, bits: i64 = 8): Flux throws string {
+    const named = Safetensors.byName(Safetensors.storedIn(path));
+    const a = fluxArch();
+    const at = (
+        name: string, where: Option<Gpu>, linear: bool
+    ): Tensor throws string => weightAt(
+        named, name, where, linear
+    );
+    if (
+        (Safetensors.found(named, "txt_in.weight")).shape[1] !== a.textDim
+            || (Safetensors.found(named, "single_blocks.0.mlp_in.weight")).shape[0] !== 2 * a.ffn
+    ) {
+        throw `${path}: not FLUX.3 Image Klein (txt_in or the joint blocks' MLP differ)`;
+    }
+    const blocks = stack(gpu, "FLUX joint blocks", a.layers, SPARE);
+    let f: Flux = { arch: a, gpu: gpu,
+        time: [at("time_in.in_layer.weight", gpu, true), at("time_in.out_layer.weight", gpu, true)],
+        target: [at("ref_time_in.in_layer.weight", gpu, true), at("ref_time_in.out_layer.weight", gpu, true)],
+        early: [at(
+            "early_stream_modulations.image.lin.weight", gpu, true
+        ), at(
+            "early_stream_modulations.image_cond.lin.weight", gpu, true
+        ),
+            at("early_stream_modulations.txt.lin.weight", gpu, true)],
+        single: [at(
+            "single_stream_modulations.image.lin.weight", gpu, true
+        ), at(
+            "single_stream_modulations.image_cond.lin.weight", gpu, true
+        ),
+            at("single_stream_modulations.txt.lin.weight", gpu, true)],
+        imageIn: at("emb_in.image.weight", gpu, true),
+        referenceIn: at("emb_in.image_cond.weight", gpu, true),
+        textIn: at("txt_in.weight", gpu, true),
+        finalMod: at("final_layer.image.adaLN_modulation.1.weight", gpu, true),
+        finalOut: at("final_layer.image.linear.weight", gpu, true),
+        textBlocks: [], imageBlocks: [], referenceBlocks: [], blocks: blocks, plain: [], lora: adapters(blocks) };
+    let four = false;
+    const g = gpu;
+    if (g !== undefined) { four = bits === 4 && K.hasI4Mma(g.kind, g.arch); }
+    const b = four ? 4 : 8;
+    for (const i of range(0, a.refiner)) {
+        f.textBlocks.push(fluxBlock(named, `txt_mode_blocks.${i}.`, a, gpu, b));
+        f.imageBlocks.push(fluxBlock(named, `content_mode_blocks.image.${i}.`, a, gpu, b));
+        f.referenceBlocks.push(fluxBlock(named, `content_mode_blocks.image_cond.${i}.`, a, gpu, b));
+    }
+    for (const i of range(0, a.layers)) { f.blocks.add(fluxBlock(named, `single_blocks.${i}.`, a, gpu, b).tensors()); }
+    f.plain = [f.textBlocks, f.imageBlocks, f.referenceBlocks];
+    return f;
+}
+
+/** FLUX.3 with the LoRAs `specs` (@vok/ai/lora; none: the model alone) on its early blocks and beside its joint ones, by
+ * BFL's names (qkv or q_proj, k_proj and v_proj; attn_out, mlp_in, mlp_out). False when it has them. */
+export function Flux.adapt(self: mut Flux, specs: Vec<Loras.Spec>): bool throws string {
+    const key = Loras.key(specs);
+    if (key === self.lora.key) { return false; }
+    const a = self.arch; const width = a.width(); const lora = Loras.lora(specs);
+    const linears = (prefix: string, j: i64): Vec<Vec<string>> => {
+        if (j === 0) { return [[`${prefix}qkv`], [`${prefix}q_proj`, `${prefix}k_proj`, `${prefix}v_proj`]]; }
+        return [[`${prefix}${["", "attn_out", "mlp_in", "mlp_out"][j]}`]];
+    };
+    const early = ["txt_mode_blocks.", "content_mode_blocks.image.", "content_mode_blocks.image_cond."];
+    const joint = (i: i64, j: i64): Vec<Vec<string>> => linears(`single_blocks.${i}.`, j);
+    let all = blockLinears(self.blocks.length(), joint);
+    for (const e of early) { all = all.concat(blockLinears(a.refiner, (i, j): Vec<Vec<string>> => linears(`${e}${i}.`, j))); }
+    lora.fits(all);
+    // B's rows as fluxBlock orders the weights': q and k with each head's pairs apart, the MLP's input as SwiGLU pairs.
+    const paired = (j: i64, b: Tensor): Tensor => {
+        if (j === 2) { return gluRows(b); }
+        if (j !== 0) { return b; }
+        return TensorCore.concat(
+            [Linears.pairsFirst(b.slice(0, 0, 2 * width), 2 * a.heads, a.head), b.slice(0, 2 * width, 3 * width)], 0, b.dtype()
+        );
+    };
+    let made: Vec<Vec<Block>> = [];
+    for (const k of range(0, early.length)) {
+        let blocks: Vec<Block> = [];
+        for (const i of range(0, a.refiner)) {
+            blocks.push(self.plain[k][i].withLoras(lora, (j): Vec<Vec<string>> => linears(`${early[k]}${i}.`, j), paired, self.gpu));
+        }
+        made.push(blocks);
+    }
+    self.textBlocks = made[0]; self.imageBlocks = made[1]; self.referenceBlocks = made[2];
+    return self.lora.adapt(self.blocks, lora, key, joint, paired, self.gpu);
+}
+/** An embedder's two linears with SiLU between over a sinusoidal embedding e ([1, freqDim] f32, of t × 1000) where
+ * the model runs: [1, hidden] f32. */
+function fluxEmbed(w: Vec<Tensor>, e: Tensor): Tensor { return fluxProject(silu(fluxProject(e, w[0])), w[1]); }
+/** The sinusoidal embedding of t × 1000 where the model runs, the input of fluxEmbed. */
+function Flux.sinusoid(self: Flux, t: f64): Tensor {
+    return placedOn(sinusoids([t * 1000.0], self.arch.freqDim), self.gpu);
+}
+/** A step's modulation where the model runs: shift, scale and gate rows of the early streams by mode (FLUX_IMAGE,
+ * FLUX_REFERENCE, FLUX_TEXT; [1, hidden] each) and of the joint stream ([modes, hidden], by mode), and the final
+ * layer's shift and scale ([1, hidden]). */
+type FluxMods = { early: Vec<Modulation>; single: Modulation; final: Vec<Tensor>; };
+/** Rows of a modulation's projection in `parts` chunks of hidden. */
+function fluxChunks(rows: Tensor, parts: i64, hidden: i64): Vec<Tensor> {
+    let out: Vec<Tensor> = [];
+    for (const j of range(0, parts)) { out.push(rows.slice(1, j * hidden, (j + 1) * hidden)); }
+    return out;
+}
+/** The modulation of the step from sigma to next, of their sinusoids e = [sigma's, next's, 0's]: the image at sigma,
+ * the reference images and the text at 0, each plus the embedding of next (a flow map's target; ComfyUI's
+ * preprocess_conds gets it too, so the early text and reference blocks run every step). The reference images' rows
+ * are made only for a request with `references`. It runs on the model's device. */
+function Flux.mods(self: Flux, e: Vec<Tensor>, references: bool): FluxMods {
+    const a = self.arch;
+    const target = fluxEmbed(self.target, e[1]);
+    const image = silu(TensorLazy.lazy(fluxEmbed(self.time, e[0])).add(TensorLazy.lazy(target)).eval());
+    const zero = silu(TensorLazy.lazy(fluxEmbed(self.time, e[2])).add(TensorLazy.lazy(target)).eval());
+    const text = fluxProject(zero, self.single[FLUX_TEXT]);
+    // Without references the joint stream's map never reads its row, which the text's stands in for.
+    const both = TensorCore.concat(
+        [
+            fluxProject(image, self.single[FLUX_IMAGE]),
+            references ? fluxProject(zero, self.single[FLUX_REFERENCE]) : text,
+            text
+        ],
+        0
+    );
+    const textEarly: Modulation = { attn: fluxChunks(fluxProject(zero, self.early[FLUX_TEXT]), 3, a.hidden), mlp: [] };
+    const referenceEarly: Modulation = references ? {
+        attn: fluxChunks(fluxProject(zero, self.early[FLUX_REFERENCE]), 3, a.hidden), mlp: []
+    }: textEarly;
+    return { early: [
+        { attn: fluxChunks(fluxProject(image, self.early[FLUX_IMAGE]), 3, a.hidden), mlp: [] },
+        referenceEarly,
+        textEarly
+    ],
+        single: { attn: fluxChunks(both, 3, a.hidden), mlp: [] },
+        final: fluxChunks(fluxProject(image, self.finalMod), 2, a.hidden) };
+}
+
+/** A reference image of a FLUX.3 request (fluxReference): its latent tokens ([height × width, 128] f32,
+ * Encoder.fluxTokens) on a grid of height by width. */
+export type FluxReference = { tokens: Tensor; height: i64; width: i64; };
+/** The size (width, height) of `megapixels` × 1024² pixels at the aspect of width by height, each a multiple of
+ * `multiple`, as ComfyUI's ImageScaleToTotalPixels (an edit workflow's output: 4 megapixels, multiples of 16). */
+export function fluxSize(width: i64, height: i64, megapixels: f64, multiple: i64): Vec<i64> {
+    const scale = sqrt(megapixels * 1048576.0 / f64(width * height));
+    return [Math.maxI64(multiple, i64(roundEven(f64(width) * scale / f64(multiple))) * multiple),
+        Math.maxI64(multiple, i64(roundEven(f64(height) * scale / f64(multiple))) * multiple)];
+}
+/** Picture `p` as a FLUX.3 reference image, as ComfyUI's ReferenceMultiLatent makes one: at `megapixels` × 1024²
+ * (its "resize", 1 by default; Pillow's LANCZOS), cut in the middle to multiples of 16 (VAE encode's crop) and
+ * encoded (Encoder.fluxTokens). Klein.condition first scales the first reference to the output's size, as the edit workflows do. */
+export function fluxReference(e: Encoder, p: Img.Image, megapixels: f64 = 1.0): FluxReference {
+    const rgb = sized(p, p.width, p.height);
+    const scale = sqrt(megapixels * 1048576.0 / f64(rgb.width * rgb.height));
+    const w = Math.maxI64(1, i64(roundEven(f64(rgb.width) * scale)));
+    const h = Math.maxI64(1, i64(roundEven(f64(rgb.height) * scale)));
+    const cut = centered(sized(rgb, w, h), 16);
+    return { tokens: e.fluxTokens(signedPixels(cut)), height: cut.height / 16, width: cut.width / 16 };
+}
+/** A FLUX.3 request where the model runs: the text's rows ([text, hidden] f32, through txt_in), the reference images'
+ * rows (one [references, hidden] tensor through emb_in.image_cond, or none), the image's token grid (latent height / 2 by
+ * width / 2) and the sequences of its rows, by FLUX_IMAGE_ROWS and FLUX_TEXT_ROWS (the early blocks of those streams),
+ * FLUX_JOINT ([image | text | references]: the rows that change in a step come first) and, with references,
+ * FLUX_REFERENCE_ROWS (their rows alone) and FLUX_ACTIVE (the joint one updating the image and the text only, as the
+ * steps of Flux.sample's `refresh` run it). A record of the sequences themselves would exceed the compiler's limit. */
+export type FluxRequest = { text: Tensor; references: Vec<Tensor>; grid: Vec<i64>; sequences: Vec<Sequence>; };
+/** The index in FluxRequest.sequences of the image's rows (the early blocks of the image stream). */
+export const FLUX_IMAGE_ROWS: i64 = 0;
+/** The index in FluxRequest.sequences of the text's rows (the early blocks of the text stream). */
+const FLUX_TEXT_ROWS: i64 = 1;
+/** The index in FluxRequest.sequences of the joint rows [image | text | references]. */
+export const FLUX_JOINT: i64 = 2;
+/** The index in FluxRequest.sequences of the references' rows alone. */
+const FLUX_REFERENCE_ROWS: i64 = 3;
+/** The index in FluxRequest.sequences of the joint rows that update the image and the text only. */
+const FLUX_ACTIVE: i64 = 4;
+/** RoPE positions (t, row, column, l) of a grid of height by width image tokens on layer l. */
+function fluxGridIds(height: i64, width: i64, l: f64): Vec<f64> {
+    let ids: Vec<f64> = [];
+    for (const r of range(0, height)) {
+        for (const c of range(0, width)) {
+            ids.push(0.0);
+            ids.push(f64(r) * FLUX_ROPE_SCALE);
+            ids.push(f64(c) * FLUX_ROPE_SCALE);
+            ids.push(l);
+        }
+    }
+    return ids;
+}
+/** The request of the text rows `text` (the text encoder's stacked hidden states, [text, textDim]) for an image of
+ * height by width tokens, edited from `references` (image to image; none: text to image). Reference i sits on RoPE
+ * layer -1 - i, the image on 0, the text's tokens on 0, 1, ... */
+export function Flux.request(
+    self: Flux, text: Tensor, height: i64, width: i64, references: Vec<FluxReference> = [], exact: bool = false
+): FluxRequest {
+    const inv = inverseFrequencies(10000.0, [FLUX_AXIS])[0]; const n = text.shape[0];
+    const ip = fluxGridIds(height, width, 0.0);
+    let tp: Vec<f64> = [];
+    for (const l of range(0, n)) { tp.push(0.0); tp.push(0.0); tp.push(0.0); tp.push(f64(l)); }
+    let rp: Vec<f64> = []; let tokens: Vec<Tensor> = [];
+    for (const i of range(0, references.length)) {
+        const r = references[i];
+        rp = rp.concat(fluxGridIds(r.height, r.width, f64(-1 - i)));
+        tokens.push(placedOn(r.tokens, self.gpu));
+    }
+    const rows = height * width; const refs = rp.length / 4;
+    let map: Vec<i64> = new Array(rows).fill(FLUX_IMAGE);
+    for (const _ of range(0, n)) { map.push(FLUX_TEXT); }
+    for (const _ of range(0, refs)) { map.push(FLUX_REFERENCE); }
+    let sequences = [
+        sequence(ip, new Array(rows).fill(0), inv, self.gpu, exact),
+        sequence(tp, new Array(n).fill(0), inv, self.gpu, exact),
+        sequence(ip.concat(tp).concat(rp), map, inv, self.gpu, exact)
+    ];
+    let projected: Vec<Tensor> = [];
+    if (refs > 0) {
+        sequences.push(sequence(rp, new Array(refs).fill(0), inv, self.gpu, exact));
+        sequences.push(sequences[FLUX_JOINT].active(rows + n));
+        projected.push(fluxProject(tokens.length === 1 ? tokens[0] : TensorCore.concat(tokens, 0), self.referenceIn));
+    }
+    return {
+        text: fluxProject(placedOn(text, self.gpu), self.textIn),
+        references: projected,
+        grid: [height, width],
+        sequences: sequences
+    };
+}
+/** x Wᵀ on the matrix cores in BF16, as F32 rows: the residual stream that Linears.modulatedNorm and gatedInto read. */
+function fluxProject(x: Tensor, w: Tensor): Tensor {
+    // In host memory the product stays f32 (lazyMatmulIn), so one expression runs in both places.
+    return TensorCore.lazyMatmulIn(x, false, w, true, TensorCore.BF16).evalIn(TensorCore.F32);
+}
+/** The velocity of the image tokens x ([rows, 128] f32) at sigma for the step to next. */
+export function Flux.velocity(self: Flux, r: FluxRequest, sigma: f64, next: f64, x: Tensor): Tensor {
+    let off = stepCache(0.0);
+    return self.cachedVelocity(r, sigma, next, x, off);
+}
+/** `blocks` over a copy of rows (the blocks update a GPU's in place) with modulation m. */
+function Flux.early(self: Flux, blocks: Vec<Block>, rows: Tensor, m: Modulation, s: Sequence): Tensor {
+    let x = TensorCore.concat([rows], 0);
+    for (const b of blocks) { x = b.parallel(self.arch, x, m, s); }
+    return x;
+}
+/** Flux.velocity with the step cache over the joint blocks. With `slots` (one RefSlot a joint block), a step that
+ * `record`s runs the whole sequence and keeps the reference rows' keys and values; the others update only the image
+ * and the text (FLUX_ACTIVE), their attention reading the kept ones. */
+export function Flux.cachedVelocity(
+    self: Flux,
+    r: FluxRequest,
+    sigma: f64,
+    next: f64,
+    x: Tensor,
+    cache: mut StepCache,
+    slots: Vec<RefSlot> = [],
+    record: bool = false
+): Tensor {
+    const a = self.arch; const rows = x.shape[0];
+    const kept = slots.length > 0 && !record;
+    const m = self.mods([self.sinusoid(sigma), self.sinusoid(next), self.sinusoid(0.0)], r.references.length > 0);
+    let parts = [
+        self.early(self.imageBlocks, fluxProject(x, self.imageIn), m.early[FLUX_IMAGE], r.sequences[FLUX_IMAGE_ROWS])
+    ];
+    parts.push(self.early(self.textBlocks, r.text, m.early[FLUX_TEXT], r.sequences[FLUX_TEXT_ROWS]));
+    if (!kept) {
+        for (const refs of r.references) {
+            parts.push(
+                self.early(self.referenceBlocks, refs, m.early[FLUX_REFERENCE], r.sequences[FLUX_REFERENCE_ROWS])
+            );
+        }
+    }
+    const s = r.sequences[kept ? FLUX_ACTIVE : FLUX_JOINT];
+    let joint = TensorCore.concat(parts, 0);
+    const single = m.single;
+    joint = blocksPass(self.blocks, self.lora, self.blocks.length(), joint, cache, (i, block, stream): Tensor => {
+        let slot: Option<RefSlot> = undefined;
+        if (slots.length > 0) { slot = slots[i]; }
+        return block.parallel(a, stream, single, s, slot);
+    });
+    const y = Linears.modulatedNorm(
+        joint.slice(0, 0, rows),
+        placedOn(TensorCore.ones([a.hidden]), self.gpu),
+        m.final[0],
+        m.final[1],
+        placedOn(TensorCore.fromData([rows], new Array(rows).fill(0.0)), self.gpu),
+        a.finalEps,
+        true
+    );
+    return fluxProject(y, self.finalOut);
+}
+/** The RefSlots of a request's `refresh` (Flux.sample): one a joint block, where there are reference rows and the
+ * blocks run their attention on FP8 matrix cores (the queries fewer than the keys); else none. */
+function Flux.slots(self: Flux, r: FluxRequest): Vec<RefSlot> {
+    let slots: Vec<RefSlot> = [];
+    if (r.references.length === 0) { return slots; }
+    const joint = r.sequences[FLUX_JOINT];
+    const first = r.sequences[FLUX_ACTIVE].queries;
+    const count = joint.rows - first;
+    const g2 = self.gpu;
+    if (g2 !== undefined) {
+        if (!joint.exact && K.hasFp8Mma(g2.kind, g2.arch)) {
+            const width = self.arch.width();
+            for (const _ of range(0, self.blocks.length())) {
+                slots.push(
+                    {
+                        first: first,
+                        count: count,
+                        rows: TensorCore.onDevice(
+                            [count, 2 * width], g2, g2.bytes(4 * count * width), TensorCore.BF16
+                        ),
+                        record: true
+                    }
+                );
+            }
+        }
+    }
+    return slots;
+}
+/* Euler over FLUX.3's sigmas from noise x ([rows, 128] f32): the image tokens at sigma 0, with the step cache's
+ * `cache` limit (StepCache; 0 runs every block) and the timestep shift `alpha` (by default FLUX_SHIFT, 16). By default 0.3: FLUX.3
+ * Klein at 1024² in 16 steps (4080 SUPER) samples in 2.86 s at 0, 2.01 s at 0.2 and 1.57 s at 0.3 with little change
+ * to the image; 0.1 skips none. INT4 blocks (loadFlux bits 4) move more from step to step and skip few. For an
+ * edit, `refresh` > 0 runs the reference images through the joint blocks only on steps 0, refresh, 2 refresh, ...: the
+ * other steps keep their keys and values (RefSlot) and update only the image and the text: faster, and an
+ * approximation, as the reference blocks take every step's target embedding. */
+/** It tells `progress` the steps done of `steps` after each (on a GPU, once it has run them), a service's progress and
+ * cancel: it returns false to stop, and the latents are then those so far (`always`: no stop). */
+export function Flux.sample(
+    self: Flux,
+    r: FluxRequest,
+    steps: i64,
+    x0: Tensor,
+    cache: f64,
+    alpha: f64,
+    refresh: i64,
+    progress: (done: i64, total: i64) => bool
+): Tensor {
+    const s = Flow.fluxSigmas(steps, alpha);
+    let c = stepCache(cache); let off = stepCache(0.0);
+    let slots: Vec<RefSlot> = refresh > 0 ? self.slots(r) : [];
+    let x = x0;
+    // The sampling starts: the stage before it (the prompt's words, the pictures' latents) ends here, not after a step.
+    if (!progress(0, steps)) { return x; }
+    for (const i of range(0, steps)) {
+        // A step that records runs every block, so the step cache (of the active rows' residuals) sits it out.
+        const record = slots.length > 0 && i % refresh === 0;
+        for (const k of range(0, slots.length)) { slots[k].record = record; }
+        const v = record ? self.cachedVelocity(
+            r, s[i], s[i + 1], x, off, slots, true
+        ): self.cachedVelocity(
+            r, s[i], s[i + 1], x, c, slots, false
+        );
+        x = Flow.euler(x, v, s[i], s[i + 1]);
+        const g = self.gpu;
+        if (g !== undefined) { g.sync(); }
+        if (!progress(i + 1, steps)) { break; }
+    }
+    return x;
+}
+
+// ---- FLUX.3's text encoder: Qwen3-VL-4B's language model on @vok/ai/llm ----------------------
+// The prompt in Qwen's chat template, right-padded with <|endoftext|> to a multiple of 80 tokens, through the first 32
+// of the 36 layers; the residual stream after layers 4, 8, ..., 32 side by side is a text row of 20480. Hugging Face
+// runs it with an attention mask: no row attends to a padding key, and a padding row sits at rotary position 1 (the
+// reference's transformers 4.57). So every padding row is the same row, Engine.padding's, and FLUX.3 attends to each.
+/** FLUX.3's text encoder (loadTextEncoder): Qwen3-VL-4B's first layers, run by a @vok/ai/llm engine (encoderEngine). */
+export type TextEncoder = { model: LlmState.Model; kept: Kept; };
+const TEXT_MULTIPLE: i64 = 80;
+const TEXT_EVERY: i64 = 4;
+/** The tokens FLUX.3's text encoder reads under. */
+export const TEXT_CONTEXT: i64 = 2048;
+/** The layers of Qwen3-VL-4B that FLUX.3 reads its text from. */
+export const TEXT_LAYERS: i64 = 32;
+/** The text encoder of Qwen3-VL-4B converted by @vok/ai/llm, on `gpu` (none: the host). */
+export function loadTextEncoder(folder: string, gpu: Option<Gpu>, after: i64 = 0): TextEncoder throws string {
+    return { model: encoderModel(folder, gpu, TEXT_LAYERS, "FLUX.3", "Qwen3-VL", false, after), kept: noKept() };
+}
+/** The text rows of `prompt` for FLUX.3: [rows, 20480] f32 on the host. */
+export function TextEncoder.encode(self: mut TextEncoder, prompt: string): Tensor throws string {
+    const ids = self.model.tokenizer.tokens(LlmModel.turn("user", prompt) + LlmModel.opening("assistant"));
+    const n = ids.length;
+    if (n >= TEXT_CONTEXT) {
+        throw `the prompt is ${n} tokens; FLUX.3's text encoder reads under ${TEXT_CONTEXT}`;
+    }
+    let taps: Vec<i64> = [];
+    for (let l = TEXT_EVERY; l <= TEXT_LAYERS; l += TEXT_EVERY) { taps.push(l); }
+    let e = encoderEngine(self.model, n, self.kept);
+    const pads = (TEXT_MULTIPLE - n % TEXT_MULTIPLE) % TEXT_MULTIPLE;
+    const width = taps.length * self.model.arch.dim;
+    let rows: Vec<f32> = new Array((n + pads) * width).fill(0.0);
+    hiddenInto(e, ids, taps, rows);
+    if (pads > 0) {
+        const pad = e.padding(0, TEXT_PAD, 1, taps);
+        for (const r of range(n, n + pads)) { for (const i of range(0, width)) { rows[r * width + i] = pad[i]; } }
+    }
+    encoderKeep(self.kept, e);
+    return TensorCore.fromData([n + pads, width], rows);
+}
+/** FLUX.3's words from its own encoder `t` (it reads no pictures). */
+export function fluxWords(t: TextEncoder): Words {
+    return own(t, (e: mut TextEncoder, prompt, pictures): Tensor throws string => e.encode(prompt));
+}
+
+// ---- FLUX.3 klein as one pipeline -----------------------------------------------------------
+// What @vok/ai/ai serves and the benchmarks time: the text encoder, the model, and the VAE's encoder (of reference
+// pictures) and decoder on one GPU, from a prompt (and pictures to edit) to an image, in stages that a caller can time:
+// `condition` (the references' latents and the text's rows), `sample` and `decode`; `paint` runs all three.
+/** FLUX.3 klein ready to paint (loadKlein): its parts, each by reference (together they are more than a record holds)
+ * and already on `gpu`. */
+export type Klein = {
+    gpu: Gpu;
+    flux: Ref<Flux>;
+    words: Words;
+    encoder: Ref<Encoder>;
+    decoder: Ref<ImageDecoder>;
+};
+/** The model with the LoRAs `specs` (Flux.adapt). */
+export function Klein.adapt(self: Klein, specs: Vec<Loras.Spec>): bool throws string {
+    let m = Memory.load(self.flux);
+    try { return m.adapt(specs); } finally { Memory.store(self.flux, m); }
+}
+/** The model's joint blocks, placed by the card's memory. */
+export function Klein.blocks(self: Klein): Stack { return Memory.load(self.flux).blocks; }
+/** Converts Qwen3-VL-4B's Hugging Face folder `from` to the text encoder in folder `to`: its first TEXT_LAYERS layers
+ * by @vok/ai/llm (textBits). Returns the bytes written. */
+export function convertTextEncoder(from: string, to: string): i64 throws string {
+    return LlmConvert.convert(from, to, textBits(), TEXT_LAYERS);
+}
+/** FLUX.3 klein on `gpu`: the model in BFL's single file `model` (loadFlux, with its `bits`), the VAE's in `vae`
+ * (BFL's ae, both the decoder and the encoder) and the text encoder in `text` (convertTextEncoder's folder). All parts
+ * take their buffers from this one Gpu, so its pool and its measures (Gpu.fits, Gpu.peak) hold all of them. With
+ * `shared` (a shared encoder's words: Text.shared) no text encoder loads here. */
+export function loadKlein(
+    model: string, vae: string, text: string, gpu: Gpu, bits: i64 = 8, shared: Option<Words> = undefined
+): Klein throws string {
+    const some: Option<Gpu> = gpu;
+    // The text encoder and the VAE first: the blocks then take the room that is left (BF16 in the file, INT8 here).
+    const words = shared !== undefined ? shared : fluxWords(loadTextEncoder(text, some, weightsAfter(model)));
+    const e = loadEncoder(vae, some); const d = loadImageDecoder(vae, some);
+    return { gpu: gpu, flux: Memory.create(loadFlux(model, some, bits)), words: words,
+        encoder: Memory.create(e), decoder: Memory.create(d) };
+}
+/** What `condition` makes for `sample` and `decode`: the request and the image's size in pixels. */
+export type KleinJob = { request: FluxRequest; width: i64; height: i64; };
+/** The job for `prompt`, edited from `pictures` (none: text to image). The image is `size` ([width, height] pixels,
+ * multiples of 16), else `megapixels` × 1024² at the first picture's aspect (a square without pictures), as the edit
+ * workflows' ImageScaleToTotalPixels sizes it: the first picture is scaled to it, and each picture is a reference
+ * (fluxReference). Fails where the prompt is too long for the text encoder. */
+export function Klein.condition(
+    self: Klein, prompt: string, pictures: Vec<Img.Image> = [], size: Vec<i64> = [], megapixels: f64 = 1.0
+): KleinJob throws string {
+    let pix = pictures;
+    let wh = size;
+    if (wh.length === 0) {
+        wh = pix.length > 0 ? fluxSize(pix[0].width, pix[0].height, megapixels, 16) : fluxSize(1, 1, megapixels, 16);
+    }
+    if (wh.length !== 2 || wh[0] < 16 || wh[1] < 16 || wh[0] % 16 !== 0 || wh[1] % 16 !== 0) {
+        throw "an image's sides are multiples of 16";
+    }
+    if (pix.length > 0) { pix[0] = Img.resize(pix[0], wh[0], wh[1]); }
+    const encoder = Memory.load(self.encoder);
+    let refs: Vec<FluxReference> = [];
+    for (const p of pix) { refs.push(fluxReference(encoder, p)); }
+    return { request: Memory.load(self.flux).request(self.words(prompt, []), wh[1] / 16, wh[0] / 16, refs), width: wh[0], height: wh[1] };
+}
+/** The image's latent tokens ([height / 16 × width / 16, 128] f32) from seed `seed`'s noise (the same seed gives
+ * ComfyUI's image: fluxNoise), by Flux.sample with its `cache` and `refresh` at the timestep shift FLUX_SHIFT, telling `progress` the steps done. */
+export function Klein.sample(
+    self: Klein,
+    job: KleinJob,
+    seed: u64,
+    steps: i64,
+    cache: f64,
+    refresh: i64,
+    progress: (done: i64, total: i64) => bool
+): Tensor {
+    return Memory.load(
+        self.flux
+    ).sample(
+        job.request,
+        steps,
+        fluxNoise(seed, job.height / 16, job.width / 16).on(self.gpu),
+        cache,
+        FLUX_SHIFT,
+        refresh,
+        progress
+    );
+}
+/** The image of latent tokens `z` (Klein.sample's). */
+export function Klein.decode(self: Klein, job: KleinJob, z: Tensor): Img.Image {
+    return pixelsImage(Memory.load(self.decoder).decode(z, job.height / 16, job.width / 16));
+}
+/** The image of `prompt` (Klein.condition's `pictures`, `size` and `megapixels`) from seed `seed`. */
+export function Klein.paint(self: Klein, prompt: string, seed: u64, pictures: Vec<Img.Image> = [], size: Vec<i64> = [], megapixels: f64 = 1.0,
+    steps: i64 = 16, cache: f64 = 0.3, refresh: i64 = 0): Img.Image throws string {
+        const job = self.condition(prompt, pictures, size, megapixels);
+        return self.decode(job, self.sample(job, seed, steps, cache, refresh, always));
+    }

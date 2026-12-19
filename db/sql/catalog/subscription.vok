@@ -1,0 +1,593 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Subscriptions (CREATE | ALTER | DROP SUBSCRIPTION): the options and checks PostgreSQL makes, kept as the catalog object
+// "pg subscription" (session.vok Conn.catalogObject keeps its owner, renames it and drops it). VokDB runs no logical
+// worker (pg/subscriber.vok) follows the publisher. A statement that needs the publisher connects to it once, through
+// the session's link, and fails as PostgreSQL's when it cannot (08006); it does not wait in the server's loop. What it asks of the
+// worker is the catalog object SETUP of the subscription, which the worker does and then clears; where the worker
+// is, is the objects ORIGIN (its progress, in the commits it applies).
+import {Engine, Tx, ORIGIN_KIND} from "../../core/engine.vok";
+import {DbError, dbError, sqlFailure, hinted, detailed} from "@vok/model/error";
+import {codePoints, fromCodePoints} from "vok/unicode";
+import {Value} from "@vok/model/value";
+import {Statement} from "@vok/model/sql/ast";
+import {lex, Token, IDENT, QUOTED, STRING, OP, END} from "@vok/model/sql/lex";
+import {ownerKey, ownerIn, objectsIn, rolesOf, optionBool, bit} from "./acl.vok";
+import {lsnCast} from "@vok/model/sql/types/lsn";
+import {parseI64, asciiDigit} from "vok/text";
+
+/** A subscription: `slot` is "" for slot_name = NONE, `streaming` "off", "on" or "parallel", `skipLsn` "0/0" for none. */
+export type Subscription = {
+    name: string;
+    owner: string;
+    conninfo: string;
+    publications: Vec<string>;
+    enabled: bool;
+    slot: string;
+    binary: bool;
+    streaming: string;
+    twoPhase: bool;
+    disableOnError: bool;
+    passwordRequired: bool;
+    runAsOwner: bool;
+    syncCommit: string;
+    origin: string;
+    skipLsn: string;
+};
+/** Who runs the statement: `roles` (empty for a superuser), whether they may create in the database, whether a
+ * transaction block is open and whether a routine runs it. */
+export type SubActor = {
+    role: string; roles: Vec<string>; mayCreate: bool; explicit: bool; nested: bool;
+    /** Who runs the statement. `reach` connects to a publisher of the given options ("name\u0002value") once, as
+     * PostgreSQL does before it asks anything of it (the session's link, sql/foreign.vok); none in a database in a
+     * program, which runs no worker and reaches no publisher. */
+    reach: Option<(options: Vec<string>, what: string) => bool throws DbError>;
+};
+
+const KIND = "pg subscription";
+const KEYWORDS = "|service|user|password|passfile|channel_binding|connect_timeout|dbname|host|hostaddr|port|client_encoding|options|application_name|fallback_application_name|keepalives|keepalives_idle|keepalives_interval|keepalives_count|tcp_user_timeout|sslmode|sslcompression|sslcert|sslkey|sslcertmode|sslpassword|sslrootcert|sslcrl|sslcrldir|sslsni|requirepeer|require_auth|ssl_min_protocol_version|ssl_max_protocol_version|gssencmode|krbsrvname|gsslib|gssdelegation|replication|target_session_attrs|load_balance_hosts|";
+const SYNC_COMMIT = "|local|remote_write|remote_apply|on|off|true|false|yes|no|1|0|";
+
+function subscriptionOf(name: string, text: string): Subscription {
+    let s: Subscription = {
+        name: name,
+        owner: "",
+        conninfo: "",
+        publications: [],
+        enabled: false,
+        slot: "",
+        binary: false,
+        streaming: "off",
+        twoPhase: false,
+        disableOnError: false,
+        passwordRequired: true,
+        runAsOwner: false,
+        syncCommit: "off",
+        origin: "any",
+        skipLsn: "0/0"
+    };
+    for (const line of text.split("\u0001")) {
+        const eq = line.byteIndexOf("="); if (eq < 0) { continue; }
+        const k = line.byteSlice(0, eq); const v = line.byteSlice(eq + 1, line.byteLength);
+        if (k === "conninfo") {
+            s.conninfo = v;
+        } else if (k === "pubs") {
+            s.publications = v === "" ? [] : v.split(",");
+        } else if (k === "enabled") {
+            s.enabled = v === "1";
+        }
+        else if (k === "slot") {
+            s.slot = v;
+        } else if (k === "binary") {
+            s.binary = v === "1";
+        } else if (k === "streaming") {
+            s.streaming = v;
+        }
+        else if (k === "twophase") {
+            s.twoPhase = v === "1";
+        } else if (k === "disable") {
+            s.disableOnError = v === "1";
+        } else if (k === "password") {
+            s.passwordRequired = v === "1";
+        }
+        else if (k === "runasowner") {
+            s.runAsOwner = v === "1";
+        } else if (k === "sync") {
+            s.syncCommit = v;
+        } else if (k === "origin") {
+            s.origin = v;
+        } else if (k === "skip") {
+            s.skipLsn = v;
+        }
+    }
+    return s;
+}
+function subscriptionText(s: Subscription): string {
+    return [`conninfo=${s.conninfo}`, `pubs=${s.publications.join(",")}`, `enabled=${bit(s.enabled)}`, `slot=${s.slot}`, `binary=${bit(s.binary)}`, `streaming=${s.streaming}`,
+        `twophase=${bit(s.twoPhase)}`,
+        `disable=${bit(s.disableOnError)}`,
+        `password=${bit(s.passwordRequired)}`,
+        `runasowner=${bit(s.runAsOwner)}`,
+        `sync=${s.syncCommit}`,
+        `origin=${s.origin}`, `skip=${s.skipLsn}`].join("\u0001");
+}
+/** Every subscription a transaction sees, with its owner. */
+export function subscriptionsIn(e: Engine, tx: Tx): Vec<Subscription> {
+    return objectsIn(e, tx, KIND, (n: string, text: string, owner: string): Subscription => {
+        let s = subscriptionOf(n, text); s.owner = owner; return s;
+    });
+}
+
+/** An option of WITH (...) or SET (...): its name, its value as written ("" with none) and whether it has one. */
+export type SubOption = { key: string; value: string; given: bool; };
+/** The words of a statement's text, as tokens; END at the end. */
+export type Words = { toks: Vec<Token>; at: i64; };
+export function Words.peek(self: Words): Token {
+    if (self.at < self.toks.length) { return self.toks[self.at]; }
+    return { kind: END, text: "", at: 0 };
+}
+export function Words.word(self: mut Words, w: string): bool {
+    const t = self.peek();
+    if (t.kind === IDENT && t.text.toLowerCase() === w) { self.at += 1; return true; }
+    return false;
+}
+export function Words.op(self: mut Words, o: string): bool {
+    const t = self.peek();
+    if (t.kind === OP && t.text === o) { self.at += 1; return true; }
+    return false;
+}
+export function Words.name(self: mut Words): string {
+    const t = self.peek();
+    self.at += 1;
+    if (t.kind === QUOTED) { return t.text; }
+    return t.text.toLowerCase();
+}
+function Words.names(self: mut Words): Vec<string> {
+    let out = [self.name()];
+    while (self.op(",")) { out.push(self.name()); }
+    return out;
+}
+/** WITH (a, b = v, ...) when the next word is WITH (`with`), else (a, ...). */
+export function Words.options(self: mut Words, with: bool): Vec<SubOption> {
+    let out: Vec<SubOption> = [];
+    if (with && !self.word("with")) { return out; }
+    if (!self.op("(")) { return out; }
+    while (self.peek().kind !== END && !self.op(")")) {
+        const key = self.name(); let value = ""; let given = false;
+        if (self.op("=")) {
+            let t = self.peek();
+            self.at += 1;
+            let sign = "";
+            if (t.kind === OP && t.text === "-") { sign = "-"; t = self.peek(); self.at += 1; }
+            value = sign + t.text;
+            given = true;
+        }
+        out.push({ key: key, value: value, given: given });
+        self.op(",");
+    }
+    return out;
+}
+
+function boolOption(o: SubOption): bool throws DbError {
+    if (!o.given) { return true; }
+    const b = optionBool(o.value); if (b >= 0) { return b === 1; }
+    throw dbError({ kind: "syntax" }, `${o.key} requires a Boolean value`);
+}
+/** ReplicationSlotValidateName. */
+function slotName(name: string): bool throws DbError {
+    if (name === "") { return sqlFailure("42602", `replication slot name "${name}" is too short`); }
+    if (name.byteLength >= 64) { return sqlFailure("42622", `replication slot name "${name}" is too long`); }
+    for (const b of utf8(name)) {
+        if (!((b >= 97u && b <= 122u) || asciiDigit(b) || b === 95u)) {
+            return sqlFailure("42602", `replication slot name "${name}" contains invalid character`);
+        }
+    }
+    return true;
+}
+
+/** The options a statement gives, read as PostgreSQL's parse_subscription_options: `allowed` names those it takes;
+ * `specified` gets the names given. */
+function applyOptions(
+    sub: mut Subscription,
+    given: Vec<SubOption>,
+    allowed: string,
+    specified: mut Vec<string>,
+    flags: mut Map<string, bool>
+): bool throws DbError {
+    for (const o of given) {
+        if (!allowed.includes(`|${o.key}|`)) {
+            throw dbError({ kind: "syntax" }, `unrecognized subscription parameter: "${o.key}"`);
+        }
+        if (specified.includes(o.key)) {
+            throw dbError({ kind: "syntax" }, "conflicting or redundant options");
+        }
+        specified.push(o.key);
+        const k = o.key;
+        if (k === "slot_name") {
+            if (o.value.toLowerCase() === "none") { sub.slot = ""; } else { slotName(o.value); sub.slot = o.value; }
+        }
+        else if (k === "synchronous_commit") {
+            if (!SYNC_COMMIT.includes(`|${o.value.toLowerCase()}|`)) {
+                throw hinted(
+                    dbError(
+                        { kind: "query", cause: { kind: "invalid_parameter" } },
+                        `invalid value for parameter "synchronous_commit": "${o.value}"`
+                    ),
+                    "Available values: local, remote_write, remote_apply, on, off."
+                );
+            }
+            sub.syncCommit = o.value;
+        }
+        else if (k === "origin") {
+            const v = o.value.toLowerCase();
+            if (v !== "none" && v !== "any") { return sqlFailure("22023", `unrecognized origin value: "${o.value}"`); }
+            sub.origin = v;
+        }
+        else if (k === "streaming") {
+            if (o.given && o.value.toLowerCase() === "parallel") { sub.streaming = "parallel"; }
+            else {
+                const b = o.given ? optionBool(o.value) : 1;
+                if (b < 0) {
+                    throw dbError({ kind: "syntax" }, `${k} requires a Boolean value or "parallel"`);
+                }
+                sub.streaming = b === 1 ? "on" : "off";
+            }
+        }
+        else if (k === "lsn") {
+            if (o.value.toLowerCase() === "none") { sub.skipLsn = "0/0"; }
+            else {
+                const lsn = (lsnCast({ kind: "text", v: o.value })).show();
+                if (lsn === "0/0") { return sqlFailure("22023", `invalid WAL location (LSN): ${lsn}`); }
+                sub.skipLsn = lsn;
+            }
+        }
+        else {
+            const b = boolOption(o);
+            if (k === "binary") {
+                sub.binary = b;
+            } else if (k === "two_phase") {
+                sub.twoPhase = b;
+            } else if (k === "disable_on_error") {
+                sub.disableOnError = b;
+            }
+            else if (k === "password_required") {
+                sub.passwordRequired = b;
+            } else if (k === "run_as_owner") {
+                sub.runAsOwner = b;
+            } else if (k === "enabled") {
+                sub.enabled = b;
+            }
+            else { flags.set(k, b); }
+        }
+    }
+    return true;
+}
+
+/** libpq's conninfo_parse: "key = value" pairs, a value quoted or with backslash escapes; a URI is taken as written.
+ * The pairs, or the 42601 error PostgreSQL gives. */
+export function conninfo(text: string): Map<string, string> throws DbError {
+    let out = new Map<string, string>();
+    if (text.startsWith("postgresql://") || text.startsWith("postgres://")) { return out; }
+    let d: Vec<string> = []; for (const cp of codePoints(text)) { d.push(fromCodePoints([cp])); }
+    let i: i64 = 0;
+    const space = (c: string): bool => {
+        return c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "\u000b";
+    };
+    while (i < d.length) {
+        if (space(d[i])) { i += 1; continue; }
+        let k = ""; while (i < d.length && !space(d[i]) && d[i] !== "=") { k += d[i]; i += 1; }
+        while (i < d.length && space(d[i])) { i += 1; }
+        if (i >= d.length || d[i] !== "=") {
+            throw syntaxOf(`missing "=" after "${k}" in connection info string\n`);
+        }
+        i += 1; while (i < d.length && space(d[i])) { i += 1; }
+        let v = "";
+        if (i < d.length && d[i] === "'") {
+            i += 1; let closed = false;
+            while (i < d.length) {
+                if (d[i] === "\\" && i + 1 < d.length) { v += d[i + 1]; i += 2; continue; }
+                if (d[i] === "'") { closed = true; i += 1; break; }
+                v += d[i];
+                i += 1;
+            }
+            if (!closed) { throw syntaxOf("unterminated quoted string in connection info string\n"); }
+        } else {
+            while (i < d.length && !space(d[i])) {
+                if (d[i] === "\\" && i + 1 < d.length) { v += d[i + 1]; i += 2; continue; }
+                v += d[i];
+                i += 1;
+            }
+        }
+        if (!KEYWORDS.includes(`|${k}|`)) { throw syntaxOf(`invalid connection option "${k}"\n`); }
+        out.set(k, v);
+    }
+    return out;
+}
+function syntaxOf(detail: string): DbError {
+    return dbError({ kind: "syntax" }, `invalid connection string syntax: ${detail}`);
+}
+/** walrcv_check_conninfo: the string parses, and holds a password when one is required. */
+function checkConninfo(text: string, mustUsePassword: bool): Map<string, string> throws DbError {
+    const pairs = conninfo(text);
+    if (mustUsePassword && (pairs.get("password") ?? "") === "") {
+        throw detailed(
+            { kind: "sqlstate", state: "28000" },
+            "password is required",
+            "Non-superusers must provide a password in the connection string."
+        );
+    }
+    return pairs;
+}
+/** Connecting to the publisher, before a statement asks its worker for anything there: it fails as PostgreSQL's
+ * statement does when the publisher cannot be reached (08006). */
+function reached(who: SubActor, pairs: Map<string, string>, what: string): bool throws DbError {
+    const reach = who.reach;
+    if (reach === undefined) {
+        const port = pairs.get("port") ?? "";
+        let reason = "connection to server failed: No such file or directory";
+        if (port !== "") {
+            let n = parseI64(port).valueOr(-1);
+            if (n < 1 || n > 65535) { reason = `invalid port number: "${port}"`; }
+        }
+        return sqlFailure("08006", `${what}: ${reason}`);
+    }
+    let options: Vec<string> = [];
+    for (const k of pairs.keys()) { options.push(`${k}\u0002${pairs.get(k) ?? ""}`); }
+    return reach(options, what);
+}
+/** What a statement asks of the subscription's worker: the catalog object SETUP NAME, letters the worker does and
+ * then clears. "s": make the slot at the publisher; "c": copy the published tables it does not follow yet; "n": follow
+ * them from now on without a copy. */
+export const SETUP = "pg subscription setup";
+/** The progress of a subscription's worker: the catalog object ORIGIN NAME is the publisher's LSN through which
+ * subscription NAME applied, written in each commit the worker applies, and ORIGIN `NAME\nTABLE` the LSN of the copy
+ * of TABLE, whose changes up to there the worker skips. A change feed with origin 'none' leaves out the commits that
+ * hold one (pg/logical.vok). */
+export const ORIGIN = ORIGIN_KIND;
+function ask(e: mut Engine, tx: mut Tx, name: string, letters: string): void {
+    let all = e.objectIn(tx, SETUP, name) ?? "";
+    for (const c of ["s", "c", "n"]) { if (letters.includes(c) && !all.includes(c)) { all += c; } }
+    e.setObject(tx, SETUP, name, all);
+}
+/** PreventInTransactionBlock. */
+export function topLevel(who: SubActor, what: string): bool throws DbError {
+    if (who.explicit) { return sqlFailure("25001", `${what} cannot run inside a transaction block`); }
+    if (who.nested) { return sqlFailure("25001", `${what} cannot be executed from a function`); }
+    return true;
+}
+function duplicates(names: Vec<string>): bool throws DbError {
+    for (const i of range(0, names.length)) {
+        for (const j of range(0, i)) {
+            if (names[i] === names[j]) {
+                return sqlFailure("42710", `publication name "${names[i]}" used more than once`);
+            }
+        }
+    }
+    return true;
+}
+function superuser(roles: Vec<string>): bool { return roles.length === 0; }
+
+/** CREATE, ALTER or DROP SUBSCRIPTION `s` by `who`: true when it was done here, false when Conn.catalogObject goes on
+ * (DROP, RENAME TO and OWNER TO, after their checks here). */
+export function subscriptionStatement(
+    e: mut Engine, tx: mut Tx, s: Statement, who: SubActor, notices: mut Vec<string>
+): bool throws DbError {
+    let w: Words = { toks: [], at: 0 };
+    if (s.text !== "subscription") {
+        try { const t = lex(s.text); w.toks = t; } catch (m) { throw dbError({ kind: "syntax" }, m); }
+    }
+    if (s.action === "create") { create(e, tx, s.name, w, who, notices); return true; }
+    const text = e.objectIn(tx, KIND, s.name) ?? "";
+    if (text === "") {
+        if (s.action === "drop") { return false; }
+        return sqlFailure("42704", `subscription "${s.name}" does not exist`);
+    }
+    let sub = subscriptionOf(s.name, text);
+    const owner = ownerIn(e, tx, KIND, s.name);
+    if (!superuser(who.roles) && owner !== "" && !who.roles.includes(owner)) {
+        return sqlFailure("42501", `must be owner of subscription ${s.name}`);
+    }
+    if (s.action === "drop") {
+        if (sub.slot !== "") {
+            topLevel(who, "DROP SUBSCRIPTION");
+            reached(
+                who, conninfo(sub.conninfo),
+                `could not connect to publisher when attempting to drop replication slot "${sub.slot}"`
+            );
+        }
+        // Its progress goes with it; the worker, which sees it gone, drops its slot at the publisher.
+        e.setObject(tx, SETUP, s.name, "");
+        for (const n of e.objectNamesIn(tx, ORIGIN)) {
+            if (n === s.name || n.startsWith(`${s.name}\n`)) { e.setObject(tx, ORIGIN, n, ""); }
+        }
+        return false;
+    }
+    if (s.options === "rename") {
+        if (!who.mayCreate) { return sqlFailure("42501", "permission denied for database"); }
+        return false;
+    }
+    if (s.inner.length > 0) { return false; }
+    const passwordOnly = (): bool throws DbError => {
+        throw hinted(
+                dbError({ kind: "permission" }, "password_required=false is superuser-only"),
+                "Subscriptions with the password_required option set to false may only be created or modified by the superuser."
+            );
+    };
+    if (!sub.passwordRequired && !superuser(who.roles)) { passwordOnly(); }
+    let specified: Vec<string> = []; let flags = new Map<string, bool>();
+    if (w.word("set") && w.peek().kind === OP && w.peek().text === "(") {
+        const before = sub.slot;
+        applyOptions(
+            sub,
+            w.options(false),
+            "|slot_name|synchronous_commit|binary|streaming|disable_on_error|password_required|run_as_owner|origin|",
+            specified,
+            flags
+        );
+        if (specified.includes("slot_name") && sub.enabled && sub.slot === "" && before !== "") {
+            return sqlFailure("55000", "cannot set slot_name = NONE for enabled subscription");
+        }
+        if (specified.includes("password_required") && !sub.passwordRequired && !superuser(who.roles)) {
+            passwordOnly();
+        }
+    } else if (w.at > 0 && w.word("publication")) {
+        // SET PUBLICATION a, b [WITH (refresh, copy_data)].
+        const names = w.names(); applyOptions(sub, w.options(true), "|refresh|copy_data|", specified, flags);
+        duplicates(names); sub.publications = names;
+        refresh(e, tx, sub, flags.get("refresh") ?? true, flags.get("copy_data") ?? true, who, "ALTER SUBSCRIPTION with refresh");
+    } else if (w.word("add") || w.word("drop")) {
+        const adding = w.toks[w.at - 1].text.toLowerCase() === "add";
+        w.word("publication");
+        const names = w.names();
+        applyOptions(sub, w.options(true), "|refresh|copy_data|", specified, flags);
+        duplicates(names);
+        let pubs = sub.publications;
+        for (const n of names) {
+            let at: i64 = -1; for (const i of range(0, pubs.length)) { if (pubs[i] === n) { at = i; } }
+            if (adding) {
+                if (at >= 0) {
+                    return sqlFailure("42710", `publication "${n}" is already in subscription "${s.name}"`);
+                }
+                pubs.push(n);
+            }
+            else {
+                if (at < 0) { return sqlFailure("42P17", `publication "${n}" is not in subscription "${s.name}"`); }
+                let kept: Vec<string> = [];
+                for (const i of range(0, pubs.length)) { if (i !== at) { kept.push(pubs[i]); } }
+                pubs = kept;
+            }
+        }
+        if (pubs.length === 0) { return sqlFailure("42P17", "cannot drop all the publications from a subscription"); }
+        sub.publications = pubs;
+        refresh(e, tx, sub, flags.get("refresh") ?? true, flags.get("copy_data") ?? true, who, "ALTER SUBSCRIPTION with refresh");
+    } else if (w.word("refresh")) {
+        w.word("publication"); applyOptions(sub, w.options(true), "|copy_data|", specified, flags);
+        if (!sub.enabled) {
+            return sqlFailure("55000", "ALTER SUBSCRIPTION ... REFRESH is not allowed for disabled subscriptions");
+        }
+        topLevel(who, "ALTER SUBSCRIPTION ... REFRESH");
+        reached(who, conninfo(sub.conninfo), "could not connect to the publisher");
+        ask(e, tx, sub.name, (flags.get("copy_data") ?? true) ? "c" : "n");
+    } else if (w.word("enable") || w.word("disable")) {
+        sub.enabled = w.toks[w.at - 1].text.toLowerCase() === "enable";
+        if (sub.enabled && sub.slot === "") {
+            return sqlFailure("55000", "cannot enable subscription that does not have a slot name");
+        }
+    } else if (w.word("connection")) {
+        const t = w.peek();
+        if (t.kind !== STRING) {
+            throw dbError({ kind: "syntax" }, `syntax error at or near "${t.text}"`);
+        }
+        const ownerSuper = owner === "" || rolesOf(e, tx, owner).length === 0;
+        checkConninfo(t.text, sub.passwordRequired && !ownerSuper); sub.conninfo = t.text;
+    } else if (w.word("skip")) {
+        if (!superuser(who.roles)) { return sqlFailure("42501", "must be superuser to skip transaction"); }
+        applyOptions(sub, w.options(false), "|lsn|", specified, flags);
+    } else { throw dbError({ kind: "syntax" }, `syntax error at or near "${w.peek().text}"`); }
+    e.setObject(tx, KIND, s.name, subscriptionText(sub));
+    return true;
+}
+/** A change of publications that refreshes them: the subscription must be enabled, and the refresh reaches the publisher. */
+function refresh(
+    e: mut Engine, tx: mut Tx, sub: Subscription, on: bool, copy: bool, who: SubActor, what: string
+): bool throws DbError {
+    if (!on) { return true; }
+    if (!sub.enabled) {
+        throw hinted(
+            dbError({ kind: "sqlstate", state: "55000" }, `${what} is not allowed for disabled subscriptions`),
+            "Use ALTER SUBSCRIPTION ... SET PUBLICATION ... WITH (refresh = false)."
+        );
+    }
+    topLevel(who, what);
+    reached(who, conninfo(sub.conninfo), "could not connect to the publisher");
+    ask(e, tx, sub.name, copy ? "c" : "n");
+    return true;
+}
+/** CREATE SUBSCRIPTION name CONNECTION 'conninfo' PUBLICATION a, ... [WITH (...)], in PostgreSQL's CreateSubscription order. */
+function create(
+    e: mut Engine, tx: mut Tx, name: string, w0: Words, who: SubActor, notices: mut Vec<string>
+): bool throws DbError {
+    let w = w0;
+    w.word("connection"); const info = w.peek().text; w.at += 1; w.word("publication");
+    const names = w.names();
+    let sub = subscriptionOf(name, "");
+    sub.enabled = true;
+    sub.slot = name;
+    sub.conninfo = info;
+    sub.publications = names;
+    let specified: Vec<string> = []; let flags = new Map<string, bool>();
+    applyOptions(
+        sub,
+        w.options(true),
+        "|connect|enabled|create_slot|slot_name|copy_data|synchronous_commit|binary|streaming|two_phase|disable_on_error|password_required|run_as_owner|origin|",
+        specified,
+        flags
+    );
+    const named = specified; const given = (k: string): bool => { return named.includes(k); };
+    let connect = flags.get("connect") ?? true;
+    let createSlot = flags.get("create_slot") ?? true;
+    let copyData = flags.get("copy_data") ?? true;
+    if (given("connect") && !connect) {
+        if (given("enabled") && sub.enabled) {
+            throw dbError({ kind: "syntax" }, "connect = false and enabled = true are mutually exclusive options");
+        }
+        if (given("create_slot") && createSlot) {
+            throw dbError({ kind: "syntax" }, "connect = false and create_slot = true are mutually exclusive options");
+        }
+        if (given("copy_data") && copyData) {
+            throw dbError({ kind: "syntax" }, "connect = false and copy_data = true are mutually exclusive options");
+        }
+        sub.enabled = false; createSlot = false; copyData = false;
+    }
+    if (given("slot_name") && sub.slot === "") {
+        if (sub.enabled) {
+            throw dbError(
+                { kind: "syntax" },
+                given(
+                    "enabled"
+                ) ? "slot_name = NONE and enabled = true are mutually exclusive options" : "subscription with slot_name = NONE must also set enabled = false"
+            );
+        }
+        if (createSlot) {
+            throw dbError(
+                { kind: "syntax" },
+                given(
+                    "create_slot"
+                ) ? "slot_name = NONE and create_slot = true are mutually exclusive options" : "subscription with slot_name = NONE must also set create_slot = false"
+            );
+        }
+    }
+    if (createSlot) { topLevel(who, "CREATE SUBSCRIPTION ... WITH (create_slot = true)"); }
+    if (!superuser(who.roles) && !who.roles.includes("pg_create_subscription")) {
+        throw detailed(
+            { kind: "permission" },
+            "permission denied to create subscription",
+            "Only roles with privileges of the \"pg_create_subscription\" role may create subscriptions."
+        );
+    }
+    if (!who.mayCreate) { return sqlFailure("42501", "permission denied for database"); }
+    if (!sub.passwordRequired && !superuser(who.roles)) {
+        throw hinted(
+            dbError({ kind: "permission" }, "password_required=false is superuser-only"),
+            "Subscriptions with the password_required option set to false may only be created or modified by the superuser."
+        );
+    }
+    if ((e.objectIn(tx, KIND, name) ?? "") !== "") {
+        return sqlFailure("42710", `subscription "${name}" already exists`);
+    }
+    const pairs = checkConninfo(info, sub.passwordRequired && !superuser(who.roles));
+    duplicates(names);
+    e.setObject(tx, KIND, name, subscriptionText(sub));
+    e.setObject(tx, "owner", ownerKey(KIND, name), who.role);
+    // The worker makes the slot and copies the tables: the statement does not wait for the publisher.
+    if (connect) {
+        reached(who, pairs, "could not connect to the publisher");
+        ask(e, tx, name, `${createSlot ? "s" : ""}${copyData ? "c" : "n"}`);
+        return true;
+    }
+    notices.push(
+        "WARNING\u0001subscription was created, but is not connected\u0001To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription."
+    );
+    return true;
+}

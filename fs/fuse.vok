@@ -1,0 +1,1862 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Linux FUSE wire adapter. All file semantics remain in fs.vok; this module
+// owns only the kernel ABI. No libfuse callbacks or filesystem policy in C.
+import {
+    Stream,
+    Listener,
+    Dir,
+    IoError,
+    Child,
+    ExitStatus,
+    Output,
+    READ,
+    WRITE,
+    POLLED,
+    spawnOptions
+} from "vok/system";
+import {crc32c} from "vok/compress";
+import {Native, Ledger, native} from "vok/native";
+import {machine} from "vok/machine";
+import * as Linux from "vok/linux";
+import {machine_linuxAbi as linuxAbi} from "vok/target";
+import {writeU32LE, writeU64LE, unsigned, signed} from "vok/text";
+import * as Text from "vok/text";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Collections from "vok/collections";
+import * as Fs from "./fs.vok";
+import {Client, Change, Changes} from "./volume.vok";
+import {hmacSha256, randomBytes} from "vok/crypto";
+import * as Ranges from "./ranges.vok";
+import {} from "./fusedelegate.vok";
+import {} from "./fusehot.vok";
+import {} from "./fusenames.vok";
+import {} from "./fusewrite.vok";
+import {} from "./fusefile.vok";
+import {} from "./fuserequest.vok";
+import {} from "./fuseuring.vok";
+
+// Linux fuse.h operation numbers. ABI values stay here; the semantic owner
+// receives typed Fs.Op values and never depends on kernel opcode numbers.
+export const FUSE_LOOKUP: i64 = 1;
+export const FUSE_FORGET: i64 = 2;
+export const FUSE_GETATTR: i64 = 3;
+export const FUSE_SETATTR: i64 = 4;
+export const FUSE_READLINK: i64 = 5;
+export const FUSE_SYMLINK: i64 = 6;
+export const FUSE_MKNOD: i64 = 8;
+export const FUSE_MKDIR: i64 = 9;
+export const FUSE_UNLINK: i64 = 10;
+export const FUSE_RMDIR: i64 = 11;
+export const FUSE_RENAME: i64 = 12;
+export const FUSE_LINK: i64 = 13;
+export const FUSE_STATFS: i64 = 17;
+export const FUSE_OPEN: i64 = 14;
+export const FUSE_READ: i64 = 15;
+export const FUSE_WRITE: i64 = 16;
+export const FUSE_RELEASE: i64 = 18;
+export const FUSE_FSYNC: i64 = 20;
+export const FUSE_SETXATTR: i64 = 21;
+export const FUSE_GETXATTR: i64 = 22;
+export const FUSE_LISTXATTR: i64 = 23;
+export const FUSE_REMOVEXATTR: i64 = 24;
+export const FUSE_FLUSH: i64 = 25;
+export const FUSE_INIT: i64 = 26;
+export const FUSE_OPENDIR: i64 = 27;
+export const FUSE_READDIR: i64 = 28;
+export const FUSE_RELEASEDIR: i64 = 29;
+export const FUSE_FSYNCDIR: i64 = 30;
+export const FUSE_GETLK: i64 = 31;
+export const FUSE_SETLK: i64 = 32;
+export const FUSE_SETLKW: i64 = 33;
+export const FUSE_ACCESS: i64 = 34;
+export const FUSE_CREATE: i64 = 35;
+export const FUSE_INTERRUPT: i64 = 36;
+export const FUSE_DESTROY: i64 = 38;
+export const FUSE_BATCH_FORGET: i64 = 42;
+export const FUSE_READDIRPLUS: i64 = 44;
+export const FUSE_RENAME2: i64 = 45;
+export const FUSE_COPY_FILE_RANGE: i64 = 47;
+// FUSE_INIT capability bits this adapter accepts when the kernel offers them (INIT_ACCEPTED): ASYNC_READ 1, POSIX_LOCKS 2,
+// ATOMIC_O_TRUNC 8, BIG_WRITES 32, FLOCK_LOCKS 1024, DO_READDIRPLUS 8192, ASYNC_DIO 32768,
+// PARALLEL_DIROPS 262144, MAX_PAGES 4194304, CACHE_SYMLINKS 8388608, NO_OPENDIR_SUPPORT 16777216, HANDLE_KILLPRIV_V2 268435456.
+const INIT_MAX_PAGES: i64 = 4194304;
+// All of the above but the writeback cache: with it the kernel keeps its own file size and never takes the size another mount
+// wrote (a second mount read stale bytes after an O_TRUNC). Writes are kept in this process instead (Adapter.keep).
+// READDIRPLUS always: one listing call gives the kernel each entry with its attributes, so ls -l asks for none.
+// ASYNC_DIO: the direct reads and writes of a file are in flight at once (fio iodepth), not one after another.
+// Not AUTO_INVAL_DATA: the kernel gives a written file its own time, so the volume time of the write dropped the pages
+// the write just left (a read after a write of 64 MiB took 105 ms, 9 ms without). Adapter.pages drops them on a change of
+// another session instead.
+// FUSE_HANDLE_KILLPRIV_V2 (bit 28) is taken: the kernel then marks the mount SB_NOSEC and stops asking GETXATTR
+// security.capability before each write (one round trip per write: 42,893 buffered 4 KiB writes/s), and the mount
+// drops privileges itself (Adapter.dropPrivileges).
+const INIT_ACCEPTED: i64 = 298099755;
+export const NO_OPENDIR: i64 = 16777216;
+export const CAPABILITY = "security.capability";
+/** Listings kept by directory for READDIR without a handle (Directories.unopened). */
+export const UNOPENED_LISTINGS: i64 = 32;
+/** The kernel's answer that an operation is not implemented; for OPENDIR it stops the kernel sending it. */
+export const ENOSYS: i64 = -38;
+// The largest READ/WRITE payload: 255 pages. The kernel refuses a /dev/fuse read buffer smaller than max_write + 80, and
+// one stream read gives at most 1 MiB (the runtime's STREAM_READ_MAX_BYTES), so 1 MiB of payload failed INIT with EINVAL.
+export const MAX_KERNEL_PAYLOAD: i64 = 1044480;
+// One /dev/fuse read: the largest frame, MAX_KERNEL_PAYLOAD and its headers.
+export const MAX_KERNEL_FRAME: i64 = 1048576;
+// The kernel sends RELEASE in the background, at most MAX_BACKGROUND at once. At 64, a loop that creates files
+// outran the releases, and the open handles reached the session limit (ENOSPC after 2,635 files): the releases need
+// as many requests in flight as the volume joins in one commit.
+const MAX_BACKGROUND: i64 = 1024;
+const CONGESTION_THRESHOLD: i64 = 768;
+export const PAGE_BYTES: i64 = 4096;
+// Entries and attributes stay valid in the kernel this long (a lease). The mount drops each one that another mount
+// changes within WATCH_MS (watch), so this bounds only what a mount that cannot reach the volume shows. Changes
+// through this mount update the kernel cache at once. Data is close-to-open, as NFS.
+export const CACHE_SECONDS = 10u;
+const WATCH_MS: i64 = 100;
+
+// Requests answered at once, each on a task of its own (Adapter.reader).
+export const MAX_PARALLEL_REQUESTS: i64 = 128;
+// After a request the reader polls /dev/fuse this long before it sleeps in epoll: a caller that waits for each answer
+// (a shell, tar, ls -l) sends its next request within this time, and the wake of a sleeping thread cost more. With one
+// CPU the caller cannot run while the reader polls, so the reader sleeps at once (pollWindow).
+const POLL_NS: i64 = 50000;
+/** How long the reader polls /dev/fuse after a request on SYS: POLL_NS, or 0 when this process has one CPU. */
+export function pollWindow(): i64 { return sys.availableParallelism() > 1 ? POLL_NS : 0; }
+export const READDIR_PAGE: i64 = 4096;
+export const LOCK_POLL_MS: i64 = 20;
+const NANOS_PER_SECOND: i64 = 1000000000;
+// Passthrough (Linux 6.9+): fuse.h FUSE_INIT_EXT, FUSE_PASSTHROUGH (bit 5 of flags2), FOPEN_PASSTHROUGH, and the
+// /dev/fuse ioctls FUSE_DEV_IOC_BACKING_OPEN and FUSE_DEV_IOC_BACKING_CLOSE. OPEN_READ_WRITE: O_RDWR | O_CLOEXEC.
+const INIT_EXT: i64 = 1073741824;
+export const FOPEN_PASSTHROUGH = 128u;
+export const BACKING_OPEN = 1074849025u;
+export const BACKING_CLOSE = 1074062594u;
+export const OPEN_READ_WRITE = 524290u;
+// A larger file keeps its READ and WRITE requests: its copy at open would cost more than they do.
+export const HOT_MAX_BYTES: i64 = 4294967296;
+// Closed hot files stay for the next open while they hold at most HOT_KEEP_BYTES together, and the mount keeps at most
+// HOT_KEEP_FILES. The first open copies a file HOT_COPY_READS extents at a time.
+export const HOT_KEEP_BYTES: i64 = 8589934592;
+export const HOT_KEEP_FILES: i64 = 1024;
+export const HOT_TRIM_SCAN: i64 = 64;
+export const HOT_COPY_READS: i64 = 8;
+// A read-only open of a file up to this size that has no hot file reads through the mount: one volume read that the
+// kernel page cache keeps costs less than a copy (a file, its write, a backing open).
+export const HOT_READ_BYTES: i64 = 1048576;
+
+/** device: the /dev/fuse descriptor of a kernel mount, for passthrough (HotFiles) and io_uring; -1 for a test socket.
+ * serve closes it at its end. */
+export type Mounted = { stream: Stream; point: string; open: Task.Atomic; device: i64; };
+/** The /dev/fuse stream closes once: a failed reply write, a fenced session (both wake the blocked read) or the unmount. */
+export function release(mounted: Mounted): void {
+    if (mounted.open.compareExchange(1, 0)) {
+        mounted.stream.dispose();
+    }
+}
+/** An open directory reads its listing one page at a time: entries[0] is at position base. */
+export type Directory = {
+    handle: i64;
+    inode: i64;
+    parent: i64;
+    base: i64;
+    entries: Vec<Fs.Entry>;
+    /** inodes[i] is the inode of entries[i] from the listing; none for "." and ".." (READDIRPLUS gives the kernel no entry). */
+    inodes: Vec<Option<Fs.Inode>>;
+    revision: i64;
+    next: string;
+    more: bool;
+};
+/** The open directories of the mount, which every reader shares; next numbers their handles. names: the directories
+ * whose listing the mount read for LOOKUP (Adapter.cachedName); epoch counts the changes that dropped them. */
+// unopened: the kernel took FUSE_NO_OPENDIR_SUPPORT, so OPENDIR is refused once with ENOSYS and a READDIR comes with
+// handle 0; its listing is kept by directory (a program that opens the parent of each file it creates or stats, as the
+// Vok runtime does, then makes no OPENDIR and RELEASEDIR round trips).
+// listed: the inodes that the listing of a directory this mount took (Adapter.holds) showed, until the first LOOKUP of
+// each (the kernel keeps it then) or a change that is not of the queue (Adapter.forget, which counts it in foreign): a
+// mount that starts again and removes the files of a directory asked the volume for each (unlink: 48 files/s). The
+// queue changes only the inodes this mount made and the names it holds (Adapter.drain).
+export type Directories = {
+    next: i64;
+    open: Vec<Directory>;
+    names: Collections.Map<i64, Names>;
+    epoch: i64;
+    attributes: Collections.Map<i64, Vec<Fs.Attribute>>;
+    misses: Collections.Map<i64, i64>;
+    unopened: bool;
+    listed: Collections.Map<i64, Fs.Inode>;
+    foreign: i64;
+};
+/** The inodes of a directory's names as one listing gave them at AT (milliseconds). */
+export type Names = { at: i64; inodes: Collections.Map<string, Fs.Inode>; };
+// A LOOKUP reads at most this many pages of its directory's listing. The mount keeps the extended attributes of at most
+// KNOWN_ATTRIBUTES inodes that it read (Adapter.noteInodes).
+export const NAME_PAGES: i64 = 4;
+export const KNOWN_ATTRIBUTES: i64 = 65536;
+// A directory's listing is read after this many LOOKUP misses in it with no change between them: a workload that
+// changes names between its lookups never lists (each listing stats every entry).
+export const NAME_MISSES: i64 = 8;
+/** An open that does not append has no handle in the volume: the mount reads its file by inode (Client.readInode),
+ * writes it by inode (handle -INODE, Fs.handleInode) and keeps the open here, under a number from LAZY_HANDLES up.
+ * Opening and closing a file were a commit (a log sync) each, so `: > f` took two. A create makes the file only, and an
+ * open with O_TRUNC sets the size to 0. An open takes a volume handle (promoted) only when it needs one: for a lock, a
+ * relatime access, a close of a file this mount took locks on, or before this mount unlinks or replaces its file, so the
+ * volume keeps the bytes while it is open (POSIX). Another mount's unlink is seen as NFS has it: a later read or write
+ * of the file fails (ENOENT), and a write checks the file's permission when it commits. */
+export const LAZY_HANDLES: i64 = 4611686018427387904;
+// plain: a write through the open took the set-ID bits and the capability of its file (Adapter.dropPrivileges), and
+// no change of the file's mode, owner or attributes came since (Adapter.unplain): its next writes have none to take.
+// capless: the file capability is taken (or was not there) since then: at the open when its writes may pass through to
+// the hot file, else at the first write, as Linux takes it at a write and not at an open (a touch writes nothing).
+export type Lazy = {inode: i64; promoted: i64; touched: bool; read: bool; write: bool; plain: bool; capless: bool;};
+export type LazyOpens = {next: i64; open: Collections.Map<i64, Lazy>;};
+/** RANGES: the session of the mount in each range, and the range of each call (its home link is band 0, the root). */
+export type Adapter = {
+    owner: Owner;
+    ranges: Ranges.Ranges;
+    directories: Ref<Directories>;
+    /** kept: the written bytes not yet in the volume (write-behind, Adapter.keep).
+     * locked: a lock was taken through this adapter; lockedFiles: the files it was taken on, whose closes release the
+     * owner's locks (a close of another file has none to release).
+     * notices: the reply queue of serve, for the notices the adapter sends the kernel. */
+    kept: Ref<Vec<Dirty>>;
+    locked: Task.Cell<bool>;
+    notices: Option<Task.Channel<bytes>>;
+    lazy: Ref<LazyOpens>;
+    behind: Option<Task.Channel<Behind>>;
+    hot: Option<HotFiles>;
+    back: Ref<Back>;
+    kick: Option<Task.Channel<bool>>;
+    pages: Ref<Collections.Map<i64, Cached>>;
+    lockedFiles: Ref<Collections.Map<i64, bool>>;
+    answered: Task.Cell<i64>;
+    /** Stored at the end of each write of kept bytes (Adapter.flushed): a flush or a write that waits for room waits on it. */
+    flew: Task.Cell<i64>;
+    attrs: Ref<Attrs>;
+    watches: Ref<Watches>;
+};
+/** The attributes of the inodes that this mount read or made, for GETATTR: Linux asks again after each open with
+ * O_TRUNC (`: > f`) and each write, and a volume stat is a round trip to the node (stat of 2000 new files: 289 ms). An
+ * entry holds CACHE_SECONDS, as the kernel's own does. A request of this mount that may change an inode drops it before
+ * and after its work (Adapter.attrsTouched); a remove, rename or link drops all (the request does not name the inode of
+ * the name), and so does a change of another session (watch). epoch counts the drops: a stat that one overlapped is not
+ * kept. A listing keeps the attributes of its entries that no queued change waits for (committedOf). A directory with
+ * NAME_MISSES stats that missed (misses), and no drop of all between them, is listed (Adapter.loadNames): a stat of
+ * each file just made (`stat f*` after `: > f`) waits for the queue, not for a stat each. */
+export type Attrs = {epoch: i64; inodes: Collections.Map<i64, Seen>; misses: Collections.Map<i64, i64>;};
+export type Seen = {at: i64; inode: Fs.Inode;};
+// The inodes Adapter.attrs keeps at most; past this it forgets all.
+export const KNOWN_INODES: i64 = 65536;
+/** The extended attribute of a folder that tells a watch (Dir.watch) where to hear the changes other sessions make in
+ * it: FUSE invalidation makes no inotify event. */
+const WATCH_ATTRIBUTE = "user.gizfs.watch";
+/** The watches of programs on this mount's folders (Dir.watch), on a unix socket at path (serveWatches; "" while there is
+ * none). GETXATTR of WATCH_ATTRIBUTE gives the path, the folder's inode and its ticket (watchTicket: an HMAC of the inode
+ * with key): the kernel asks only for who may read the folder, so the ticket proves that. A watch sends "WD INODE TICKET"
+ * lines, one for each folder; the mount sends "WD\tLENGTH\tNAME\n" for each name another session changed in a folder
+ * (NAME "": a file of it changed in place), and "-\n" when a slow watch lost some (Watcher.lost). */
+type Watches = {path: string; key: bytes; folders: Collections.Map<i64, Vec<Watcher>>;};
+/** One watched folder of connection CONNECTION, number WD there: its lines wait in OUT (at most WATCH_QUEUE). */
+type Watcher = {connection: i64; wd: i64; out: Task.Channel<bytes>; lost: Task.Atomic;};
+const WATCH_QUEUE: i64 = 256;
+/** What the kernel page cache of a file holds (Adapter.pages): the bytes as of MODIFIED, the time the mount showed last;
+ * WROTE: this mount wrote the file since, so a new time is its own (it stays while the mount still keeps or queues writes of the
+ * file: the volume time of a write shows when it commits); STALE: the next open drops the pages (another session
+ * changed the file, or the mount does not know). This takes the place of FUSE_AUTO_INVAL_DATA, which drops the pages a
+ * write just left when the volume time of the write is not the time the kernel gave the file. */
+export type Cached = {modified: i64; wrote: bool; stale: bool;};
+// The files Adapter.pages knows at most; past this it forgets all, and an open of a file it does not know drops the pages.
+export const PAGE_CACHE_FILES: i64 = 65536;
+/** Passthrough: an open regular file is a local file, its hot file, which the kernel reads and writes with no request
+ * to this process, at the speed of the local file system. Its bytes go to the volume when it is sealed (Adapter.seal):
+ * at each close (FLUSH: another mount sees them after it, close-to-open), at FSYNC (durable) and at the last close. A
+ * seal writes the pages whose CRC-32C changed since the last one, and reads only what may have changed: on a file system
+ * that clones files (XFS, btrfs), the extents that its baseline (a clone taken at the last seal) no longer shares
+ * (HotFiles.changed); elsewhere (ext4) the whole file. The kernel takes a backing file only
+ * from a process with CAP_SYS_ADMIN: the mounts of servers that run as root (VokCloud nodes) have it; other mounts keep
+ * the READ and WRITE requests (write-behind, Adapter.keep).
+ * handles: the opens of the file; writable: one of them could write; size, sums (CRC-32C of each page), modified: the
+ * file as the last seal (or the copy) left the file in the volume. name: the file in store, one for each copy, so two
+ * opens never write one copy.
+ * tier: on a mount whose hot files are the homes of their bytes (HotFiles.tiered), the tier version of the file that
+ * this mount gave (Adapter.tierFlush); 0 when its bytes are in the volume's extents. Its name is then its tier file
+ * (tierPath), and size and modified are those of the file at that tier. */
+export type Hot = {
+    inode: i64;
+    name: string;
+    backing: i64;
+    handles: Vec<i64>;
+    writable: bool;
+    size: i64;
+    sums: Vec<u64>;
+    modified: i64;
+    tier: i64;
+};
+/** store: the directory of the hot files (DIRECTORY/hot), path its name for open(2); open, ioctl, close: libc. live:
+ * 1 once the kernel took passthrough at FUSE_INIT. reflink: the store clones files (FICLONE). tiered: the volume had one
+ * node, the node of this process, when the mount started: a hot file of more than QUEUED_SEAL_BYTES is then the home of
+ * the bytes of its file (its tier file, Fs.Op.tier), and goes to the volume's extents only when another session needs
+ * them or the mount ends (Adapter.untier); alone: 1 while the volume still has one node (a new tier needs it). pool:
+ * empty hot files that a thread of their own
+ * made and opened (HotFiles.startPool), pooled of them, while pooling is 1; a create takes one and makes no file.
+ * doomed: the hot files that this thread removes (HotFiles.drop). wake: stored when that thread has work (a pooled file
+ * taken, a file doomed, the stop), so a full pool waits without polling. */
+export type HotFiles = {
+    store: Dir;
+    path: string;
+    os: Native;
+    device: i64;
+    live: Task.Atomic;
+    files: Ref<Collections.Map<i64, Hot>>;
+    reflink: bool;
+    tiered: bool;
+    alone: Task.Atomic;
+    trims: Task.Atomic;
+    pool: Task.Queue<Pooled>;
+    pooled: Task.Atomic;
+    pooling: Task.Atomic;
+    doomed: Task.Queue<string>;
+    wake: Task.Cell<i64>;
+};
+export type Pooled = {name: string; fd: i64;};
+export const HOT_POOL: i64 = 64;
+export const OPEN_EXCLUSIVE = 128u;
+const FICLONE = 1074041865u;
+const FIEMAP = 3223348747u;
+const FIEMAP_SYNC = 1u;
+const EXTENT_LAST = 1u;
+const EXTENT_SHARED = 8192u;
+const FIEMAP_EXTENTS: i64 = 256;
+export const OPEN_CREATE = 576u;
+/** The CRC-32C of each page of DATA, which starts at a page, after SUMS. */
+export function pageSums(sums: mut Vec<u64>, data: bytes): void {
+    let at: i64 = 0;
+    while (at < data.length) {
+        let end = at + PAGE_BYTES;
+        if (end > data.length) { end = data.length; }
+        sums.push(crc32c(data.slice(at, end)));
+        at = end;
+    }
+}
+/** PAGE at OFFSET joins the last of EXTENTS when it follows it and fits one EXTENT_BYTES write, else starts one. */
+export function appendPage(extents: mut Vec<Extent>, offset: i64, page: bytes): void {
+    // PAGE is a run of pages; a run that does not fit the last extent starts one.
+    const n = extents.length;
+    if (
+        n > 0
+            && extents[n - 1].offset + extents[n - 1].data.length === offset
+            && extents[n - 1].data.length + page.length <= EXTENT_BYTES
+    ) {
+        extents[n - 1].data += page;
+        return;
+    }
+    extents.push({ offset, data: page });
+}
+export function HotFiles.fd(self: HotFiles, name: string, flags: u64): i64 {
+    const memory = self.os.cString(self.path + name);
+    return self.os.syscall(SYS_OPENAT, [AT_CWD, memory.address(), flags, 384u]);
+}
+/** COPY becomes a clone of NAME, which shares its extents and copies no bytes (FICLONE). */
+export function HotFiles.clone(self: HotFiles, name: string, copy: string): bool {
+    const source = self.fd(name, OPEN_READ_WRITE);
+    if (source < 0) { return false; }
+    const target = self.fd(copy, OPEN_READ_WRITE | OPEN_CREATE);
+    let done = false;
+    if (target >= 0) {
+        done = self.os.syscall(SYS_IOCTL, [unsigned(target, 64), FICLONE, unsigned(source, 64)]) === 0;
+        closeFd(self.os, target);
+    }
+    closeFd(self.os, source); return done;
+}
+/** The baseline of NAME for its next seal: a clone of it now, on a store that clones. */
+export function HotFiles.baseline(
+    self: HotFiles, name: string
+): void {
+    if (self.reflink && !self.clone(name, `${name}.base`)) {
+        try { self.store.remove(`${name}.base`); } catch {}
+    }
+}
+/** The page ranges of NAME (SIZE bytes) that may differ from its baseline: the extents that the baseline does not share
+ * (FIEMAP, after the file's dirty pages are written, so a write in the page cache counts). None when it cannot tell:
+ * no baseline, or a store that does not clone; the seal then reads the whole file. */
+export function HotFiles.changed(self: HotFiles, name: string, size: i64): Option<Vec<Span>> {
+    if (!self.reflink || !self.store.exists(`${name}.base`)) { return undefined; }
+    const fd = self.fd(name, OPEN_READ_WRITE); if (fd < 0) { return undefined; }
+    const room = 32 + 56 * FIEMAP_EXTENTS;
+    const argBlock = self.os.block(room); const arg = argBlock.address();
+    let ranges: Vec<Span> = [];
+    let start: i64 = 0;
+    let flags = FIEMAP_SYNC;
+    let failed = false;
+    let more = true;
+    while (more && start < size) {
+        let head = b"";
+        writeU64LE(head, u64(start));
+        writeU64LE(head, u64(size - start));
+        writeU32LE(head, flags);
+        writeU32LE(head, 0u);
+        writeU32LE(head, u64(FIEMAP_EXTENTS));
+        writeU32LE(head, 0u);
+        self.os.write(arg, head);
+        if (self.os.syscall(SYS_IOCTL, [unsigned(fd, 64), FIEMAP, arg]) !== 0) {
+            failed = true;
+            more = false;
+        }
+        else {
+            flags = 0u;
+            const out = self.os.read(arg, room);
+            const mapped = i64(out.readU32LE(20));
+            if (mapped === 0) { more = false; }
+            for (const i of range(0, mapped)) {
+                const at = 32 + 56 * i;
+                const logical = signed(out.readU64LE(at), 64);
+                const end = logical + signed(out.readU64LE(at + 16), 64);
+                const extent = out.readU32LE(at + 40);
+                if ((extent & EXTENT_SHARED) === 0u) {
+                    let from = logical - logical % PAGE_BYTES;
+                    let to = end;
+                    if (to > size) { to = size; }
+                    const n = ranges.length;
+                    if (n > 0 && ranges[n - 1].end >= from) {
+                        if (to > ranges[n - 1].end) { ranges[n - 1].end = to; }
+                    } else if (from < to) {
+                        ranges.push({ start: from, end: to });
+                    }
+                }
+                start = end; if ((extent & EXTENT_LAST) !== 0u) { more = false; }
+            }
+        }
+    }
+    closeFd(self.os, fd);
+    if (failed) { return undefined; }
+    return ranges;
+}
+/** Work that a request leaves for after its reply. serve runs it in its own task (behindLoop): a request's task
+ * cancels the tasks it starts when it ends. */
+export type Behind = | {kind: "flush"; handle: i64; batch: Flying;} | {kind: "access"; handle: i64;};
+/** Write-back under directory delegation, as CephFS gives with its capabilities. A mount that
+ * holds the names of a directory (Fs.Op.delegate) answers LOOKUP, CREATE, MKNOD, MKDIR, SYMLINK, UNLINK and RMDIR of
+ * them, and GETATTR and SETATTR of the inodes it made there, from memory, with inode numbers it reserved
+ * (Fs.Op.reserve). A close of a file it made puts the file's seal in the same queue (Adapter.seal). The queue
+ * goes to the volume in the order the mount answered, in batches (SessionClient.mutateMany): one round trip and one
+ * commit for many changes. The volume answers a batch after its commit, so a change is durable once its batch is
+ * answered: FSYNC and FSYNCDIR wait for the queue (Adapter.drain), a close does not. Another mount sees a change after
+ * its commit. One that reads or changes the names of a delegated directory gets EAGAIN and asks again, while the
+ * holder sends its queue and gives the names back (a recall, Volume.noteRecalls). So a change means the same with one
+ * node, three nodes or a remote mount; the node count changes only the commit time. A request that no delegation
+ * answers waits for the queue first (Adapter.ordered): the volume sees every change in the order the mount answered it.
+ * A change that the volume refuses is a write-back error: the next FSYNC, FSYNCDIR or close returns it, as POSIX does.
+ * held: the delegated directories, as this mount shows them; names: their names (nameKey), all of them; counts: the
+ * names of each; made: the inodes this mount made there, as it answered them; queue: the changes not yet sent, which
+ * are the serials sent+1 to queued; done: the last serial answered; touched: the last serial that changed each inode;
+ * ids to end: reserved inode numbers; refused: directories that this mount does not take (too many names, or no
+ * right); error: the first write-back error not yet returned. */
+export type Named = {inode: i64; directory: bool; uid: i64;};
+// data: the files whose bytes this mount holds (Adapter.holdData); recalled: those of them that another session asked
+// for while an open could write them (Adapter.giveData). sealing: the serials of the queue that are the seal of a hot file
+// (Adapter.deferSeal), to the inode; each goes once its seal ends. Its queue slot holds an op that is not sent.
+export type Back = {
+    held: Collections.Map<i64, Fs.Inode>;
+    names: Collections.Map<string, Named>;
+    counts: Collections.Map<i64, i64>;
+    made: Collections.Map<i64, Fs.Inode>;
+    queue: Vec<Fs.Op>;
+    sent: i64;
+    done: i64;
+    queued: i64;
+    sending: bool;
+    touched: Collections.Map<i64, i64>;
+    refused: Collections.Map<i64, bool>;
+    error: i64;
+    data: Collections.Map<i64, bool>;
+    recalled: Collections.Map<i64, bool>;
+    sealing: Collections.Map<i64, i64>;
+};
+/** The lease of a mount's sessions: a mount that stops holds its names and opens at most this long, so a request
+ * that another mount's names block (EAGAIN) asks again this long. */
+const SESSION_LEASE_MS: i64 = 30000;
+export const QUEUED_SEAL_BYTES: i64 = 1048576;
+/** The file in the store of a mount that names its session (Client.retireSession at the next start). */
+const SESSION_FILE = "MOUNT-SESSION";
+/** How often a mount asks whether the volume still has one node (HotFiles.alone). */
+const ALONE_MS: i64 = 1000;
+function newBack(): Back {
+    return Back(
+        new Collections.Map<i64, Fs.Inode>(),
+        new Collections.Map<string, Named>(),
+        new Collections.Map<i64, i64>(),
+        new Collections.Map<i64, Fs.Inode>(),
+        [],
+        0,
+        0,
+        0,
+        false,
+        new Collections.Map<i64, i64>(),
+        new Collections.Map<i64, bool>(),
+        0,
+        new Collections.Map<i64, bool>(),
+        new Collections.Map<i64, bool>(),
+        new Collections.Map<i64, i64>()
+    );
+}
+export function nameKey(dir: i64, name: string): string { return `${dir}/${name}`; }
+/** Puts OP, which changes INODE (0: none), at the end of the queue. */
+export function queueOp(b: mut Back, op: Fs.Op, inode: i64): void {
+    b.queue.push(op);
+    b.queued += 1;
+    if (inode > 0) { b.touched.set(inode, b.queued); }
+}
+/** The kernel's mode and times of a SETATTR (no size). */
+export function setChanges(owner: Owner, data: bytes): Fs.SetAttributes throws i64 {
+    const valid = i64(data.readU32LE(0)); let changes = Fs.attributes();
+    if ((valid & 1) !== 0) { changes.mode = i64(data.readU32LE(68)) & 4095; }
+    if ((valid & 2) !== 0) { changes.uid = storedId(i64(data.readU32LE(76)), owner.uid, owner.localUid); }
+    if ((valid & 4) !== 0) { changes.gid = storedId(i64(data.readU32LE(80)), owner.gid, owner.localGid); }
+    if ((valid & 8) !== 0) { changes.size = numeric(data, 16); }
+    changes.accessedNow = (valid & 128) !== 0; changes.modifiedNow = (valid & 256) !== 0;
+    if ((valid & 16) !== 0 && !changes.accessedNow) { changes.accessed = kernelTime(data, 32, 56); }
+    if ((valid & 32) !== 0 && !changes.modifiedNow) { changes.modified = kernelTime(data, 40, 60); }
+    return changes;
+}
+/** A create request: NAME, its KIND, MODE (umask applied), FLAGS (CREATE), TARGET (SYMLINK). */
+type Making = {name: string; kind: string; mode: i64; flags: i64; target: string;};
+/** The kind of inode that MKNOD of MODE makes (S_IFREG, S_IFSOCK, S_IFIFO); "" for a device. */
+function nodeKind(mode: i64): string {
+    const type = mode & 61440;
+    if (type === 32768) { return "file"; }
+    if (type === 49152) { return "socket"; }
+    if (type === 4096) { return "fifo"; }
+    return "";
+}
+export function making(opcode: i64, data: bytes): Making throws i64 {
+    if (opcode === FUSE_SYMLINK) {
+        const name = stringAt(data, 0);
+        return { name, kind: "symlink", mode: 511, flags: 0, target: stringAt(data, name.byteLength + 1) };
+    }
+    let modeAt: i64 = 0; let skip: i64 = 16; let kind = "file"; let flags: i64 = 0;
+    if (opcode === FUSE_MKDIR) { skip = 8; kind = "directory"; }
+    if (opcode === FUSE_CREATE) { modeAt = 4; flags = i64(data.readU32LE(0)); }
+    const mode = i64(data.readU32LE(modeAt));
+    if (opcode === FUSE_MKNOD) { kind = nodeKind(mode); }
+    let maskAt: i64 = 4;
+    if (opcode === FUSE_MKNOD || opcode === FUSE_CREATE) { maskAt = 8; }
+    return { name: stringAt(data, skip), kind, mode: (mode & 4095) & ~i64(data.readU32LE(maskAt)), flags, target: "" };
+}
+/** A mount's changes under its delegations are answered before they are durable, as a local file system answers before
+ * its journal commit (Back): FSYNC, FSYNCDIR and the unmount make them durable. */
+export function adapter(client: Client, nonce: string): Adapter throws string {
+    const controller = client.openSession(nonce, SESSION_LEASE_MS);
+    const local = sys.credentials();
+    const ranges = Ranges.open(client, controller, nonce, SESSION_LEASE_MS);
+    try {
+        ranges.discover();
+    } catch (message) {
+        console.log(`storage mount: a range of the namespace did not answer: ${message}`);
+    }
+    return { owner: {
+        uid: client.uid, gid: client.gid, localUid: local.uid, localGid: local.gid
+    }, ranges, directories: Memory.create(
+        Directories(
+            0,
+            [],
+            new Collections.Map<i64, Names>(),
+            0,
+            new Collections.Map<i64, Vec<Fs.Attribute>>(),
+            new Collections.Map<i64, i64>(),
+            false,
+            new Collections.Map<i64, Fs.Inode>(),
+            0
+        )
+    ), kept: Memory.create<Vec<Dirty>>([]), locked: Task.cell(false), notices: undefined, lazy: Memory.create(
+        LazyOpens(0, new Collections.Map<i64, Lazy>())
+    ), behind: undefined, hot: undefined, back: Memory.create(new Back()), kick: undefined, pages: Memory.create(
+        new Collections.Map<i64, Cached>()
+    ), lockedFiles: Memory.create(
+        new Collections.Map<i64, bool>()
+    ), answered: Task.cell<i64>(0), flew: Task.cell<i64>(0), attrs: Memory.create(
+        Attrs(0, new Collections.Map<i64, Seen>(), new Collections.Map<i64, i64>())
+    ), watches: Memory.create(Watches("", b"", new Collections.Map<i64, Vec<Watcher>>())) };
+}
+/** Retires the session of the last run of this mount, which DIRECTORY/MOUNT-SESSION names, and names this run there.
+ * The delegations of a run that did not end held its directories and tier files until its lease ended: a first lookup
+ * after a restart waited 30 s. */
+export function Adapter.retireLast(self: Adapter, directory: string): void {
+    if (directory.byteLength === 0) { return; }
+    let opened: Dir | undefined = undefined;
+    try { sys.makeDirectories(directory); } catch {}
+    try {
+        const found = sys.directory(directory);
+        opened = found;
+    } catch (e) {
+        console.log(`storage mount: no session file: ${e.message()}`);
+        return;
+    }
+    const dir = opened!;
+    let content: Option<bytes> = dir.readFile(SESSION_FILE).maybe();
+    if (content !== undefined) {
+        const parts = string(content).split("\n");
+        if (parts.length === 3) {
+            const matched4 = Text.parseI64(parts[1]).option();
+            if (matched4 !== undefined) {
+                const incarnation = matched4;
+                const old: Fs.SessionToken = { history: parts[0], incarnation, session: parts[2] };
+                if (old.session !== self.ranges.home().controller.token.session) {
+                try { self.home().retireSession(old); } catch (message) {
+                console.log(
+                `storage mount: the session of the last run stays until its lease ends: ${message}`
+                );
+                }
+                }
+            }
+        }
+    }
+    try {
+        dir.writeFile(
+            SESSION_FILE,
+            utf8(
+                `${self.ranges.home().controller.token.history}\n${self.ranges.home().controller.token.incarnation}\n${self.ranges.home().controller.token.session}`
+            )
+        );
+    } catch {
+        console.log("storage mount: the session file was not written");
+    }
+}
+/** True when OPS give a tier (Fs.Op.tier; an untier is never queued): the bytes it names go first. */
+export function tiersIn(ops: Vec<Fs.Op>): bool {
+    for (const op of ops) { if (op.kind === "tier") { return true; } }
+    return false;
+}
+type Granted = {stream: Stream; device: i64;};
+function receiveMount(
+    os: Native, receiver: i64, sender: i64, point: string
+): Granted throws string {
+    let stream: Option<Stream> = undefined;
+    try {
+        const s = sys.importDescriptor(sender, READ | WRITE);
+        stream = s;
+    } catch (e) {
+        closeFd(os, sender);
+        throw e.message();
+    }
+    const granted = stream!; const defaults = spawnOptions();
+    // The helper accepts any _FUSE_COMMFD. Use an explicitly granted standard
+    // descriptor so privileged exec does not depend on extra-descriptor retention.
+    let helper: Option<Child> = undefined;
+    let spawnFault: Option<IoError> = undefined;
+    try {
+        helper = sys.spawn(
+            "fusermount3",
+            [
+                "-o",
+                `fsname=vok,subtype=vok,default_permissions,max_read=${MAX_KERNEL_PAYLOAD}`,
+                "--",
+                point
+            ],
+            { ...defaults, stdout: { kind: "stream", stream: granted }, environment: ["_FUSE_COMMFD=1"] }
+        );
+    } catch (e) { spawnFault = e; }
+    granted.dispose();
+    // Sender's original must be closed too so a failed helper gives EOF.
+    closeFd(os, sender);
+    if (spawnFault !== undefined) { throw spawnFault.message(); }
+    const child = helper!;
+    let status: Option<ExitStatus> = undefined;
+    let waitFault: Option<IoError> = undefined;
+    try { status = child.wait(); } catch (e) { waitFault = e; }
+    child.dispose();
+    if (waitFault !== undefined) { throw waitFault.message(); }
+    const outcome = status!;
+    switch (outcome.kind) {
+        case "code": {
+            if (outcome.code !== 0) { throw `fusermount3 refused mount, exit ${outcome.code}`; } break;
+        }
+        case "signal": { throw "mount helper terminated"; }
+    }
+    // Linux 64-bit msghdr/iovec/cmsghdr layout; only SCM_RIGHTS is accepted.
+    const memoryBlock = os.block(128); const memory = memoryBlock.address(); let layout: bytes = new Array(128).fill(0u);
+    let io = b""; writeU64LE(io, memory + 112u); writeU64LE(io, 1u); os.write(memory + 56u, io);
+    let message: bytes = new Array(56).fill(0u);
+    let pointers = b"";
+    writeU64LE(pointers, memory + 56u);
+    writeU64LE(pointers, 1u);
+    writeU64LE(pointers, memory + 72u);
+    writeU64LE(pointers, 32u);
+    for (const i of range(0, pointers.length)) { message[16 + i] = pointers[i]; }
+    os.write(memory + 72u, layout.slice(0, 32)); os.write(memory, message);
+    const received = os.syscall(SYS_RECVMSG, [u64(receiver), memory, 1073741824u]);
+    const head = os.read(memory, 56); const control = os.read(memory + 72u, 32);
+    if (
+        received !== 1
+            || (head.readU32LE(48) & 8u) !== 0u
+            || head.readU64LE(40) < 20u
+            || control.readU64LE(0) !== 20u
+            || control.readU32LE(8) !== 1u
+            || control.readU32LE(12) !== 1u
+    ) {
+        throw "invalid kernel descriptor grant";
+    }
+    const descriptor = signed(control.readU32LE(16), 32);
+    // The mount keeps the descriptor: passthrough takes backing files with an ioctl on it (HotFiles), and the io_uring
+    // commands name it (Uring).
+    let imported: Option<Stream> = undefined;
+    try { imported = sys.importDescriptor(descriptor, READ | WRITE | POLLED); } catch (e) {
+        closeFd(os, descriptor);
+        throw e.message();
+    }
+    return { stream: imported!, device: descriptor };
+}
+const DESCRIPTOR_POINT = "/dev/fd/";
+/** A process that runs as root mounts /dev/fuse itself (mount(2)); any other asks fusermount3, the OS's privilege
+ * helper. Negotiation, descriptor validation, request decoding and all responses are Vok. A POINT of
+ * /dev/fd/N names a /dev/fuse descriptor that the caller mounted itself, as libfuse takes it: it is mounted once this
+ * process starts, and the caller unmounts it. */
+export function mount(point: string): Mounted throws string {
+    if (point.byteLength === 0 || point.byteLength > 4096 || point.includes("\u0000")) {
+        throw "invalid mount point";
+    }
+    if (point.startsWith(DESCRIPTOR_POINT)) {
+        const fd = parseInt(point.slice(DESCRIPTOR_POINT.length)) ?? -1; if (fd < 0) { throw "invalid mount point"; }
+        try {
+            return { stream: sys.importDescriptor(fd, READ | WRITE | POLLED), point, open: Task.atomic(1), device: fd };
+        }
+        catch (error) { throw `/dev/fuse descriptor ${fd}: ${error.message()}`; }
+    }
+    const os = native();
+    if (machine().arch !== "x86-64") {
+        throw "FUSE platform ABI requires Linux x86-64";
+    }
+    if (sys.credentials().euid === 0) { return mountDirect(os, point); }
+    const pair = os.blockOf(new Array(8).fill(0u));
+    const opened = os.syscall(SYS_SOCKETPAIR, [1u, 524289u, 0u, pair.address()]);
+    const fds = os.read(pair.address(), 8);
+    if (opened !== 0) { throw "cannot create mount grant socket"; }
+    const receiver = signed(fds.readU32LE(0), 32); const sender = signed(fds.readU32LE(4), 32);
+    let mounted: Option<Granted> = undefined;
+    let failure: Option<string> = undefined;
+    try { mounted = receiveMount(os, receiver, sender, point); } catch (e) { failure = e; }
+    closeFd(os, receiver);
+    if (failure !== undefined) { throw failure; }
+    const g = mounted!;
+    return { stream: g.stream, point, open: Task.atomic(1), device: g.device };
+}
+/** mount(2) of a new /dev/fuse descriptor over POINT, with the options fusermount3 gives the kernel. */
+function mountDirect(os: Native, point: string): Mounted throws string {
+    const device = os.cString("/dev/fuse");
+    const fd = os.syscall(SYS_OPENAT, [AT_CWD, device.address(), OPEN_READ_WRITE, 0u]);
+    if (fd < 0) { throw "cannot open /dev/fuse"; }
+    const options = `fd=${fd},rootmode=40000,user_id=0,group_id=0,default_permissions,max_read=${MAX_KERNEL_PAYLOAD}`;
+    const source = os.cString("vok"); const target = os.cString(point); const kind = os.cString("fuse.vok");
+    const data = os.cString(options);
+    // MS_NOSUID | MS_NODEV, as fusermount3 mounts.
+    const done = os.syscall(SYS_MOUNT, [source.address(), target.address(), kind.address(), 6u, data.address()]);
+    if (done === 0) {
+        try {
+            const stream = sys.importDescriptor(fd, READ | WRITE | POLLED);
+            return Mounted(stream, point, Task.atomic(1), fd);
+        } catch { /* the descriptor is not imported: it goes on, below */ }
+    }
+    closeFd(os, fd); throw `mount(2) of ${point} refused`;
+}
+export function unmount(mounted: Mounted): bool throws string {
+    release(mounted);
+    if (mounted.point.startsWith(DESCRIPTOR_POINT)) { return true; }
+    if (sys.credentials().euid === 0) {
+        const os = native();
+        const target = os.cString(mounted.point);
+        const done = os.syscall(SYS_UMOUNT2, [target.address(), 0u]);
+        if (done !== 0) { throw "unmount failed"; }
+        return true;
+    }
+    let output: Option<Output> = undefined;
+    output = sys.run("fusermount3", ["-u", "--", mounted.point]);
+    const status = output!.status;
+    switch (status.kind) {
+        case "code": {
+            if (status.code === 0) { return true; }
+            throw "unmount failed";
+        }
+        case "signal": { throw "unmount helper terminated"; }
+    }
+}
+function timeSeconds(value: i64): i64 {
+    let seconds = value / NANOS_PER_SECOND;
+    if (value % NANOS_PER_SECOND < 0) { seconds -= 1; }
+    return seconds;
+}
+function timeNanos(value: i64): i64 {
+    let nanos = value % NANOS_PER_SECOND;
+    if (nanos < 0) { nanos += NANOS_PER_SECOND; }
+    return nanos;
+}
+/** The storage identity of the mount (uid, gid) and the OS user who mounted it (localUid, localGid). That user acts as
+ * the storage identity: what the identity owns shows as the user's. On Linux the kernel lets only that user in; VokOS's
+ * system mount is root's, whose storage identity is root too, so its users' ids pass as they are. */
+type Owner = { uid: i64; gid: i64; localUid: i64; localGid: i64; };
+function shownId(id: i64, storage: i64, local: i64): i64 { if (id === storage) { return local; } return id; }
+function storedId(id: i64, storage: i64, local: i64): i64 { if (id === local) { return storage; } return id; }
+function attr(owner: Owner, inode: Fs.Inode): bytes {
+    let out = b""; let size = inode.size; if (inode.kind === "symlink") { size = inode.target.byteLength; }
+    writeU64LE(out, u64(inode.id));
+    writeU64LE(out, u64(size));
+    writeU64LE(
+        out, u64((size + 511) / 512)
+    ); // A remote native inode carries an unbound manifest; blocks cover the logical size.
+    writeU64LE(out, unsigned(timeSeconds(inode.accessed), 64));
+    writeU64LE(out, unsigned(timeSeconds(inode.modified), 64));
+    writeU64LE(out, unsigned(timeSeconds(inode.changed), 64));
+    writeU32LE(out, u64(timeNanos(inode.accessed)));
+    writeU32LE(out, u64(timeNanos(inode.modified)));
+    writeU32LE(out, u64(timeNanos(inode.changed)));
+    let kind: i64 = 32768;
+    if (inode.kind === "directory") { kind = 16384; } else if (inode.kind === "symlink") { kind = 40960; }
+    else if (inode.kind === "socket") { kind = 49152; } else if (inode.kind === "fifo") { kind = 4096; }
+    writeU32LE(out, u64(kind | inode.mode));
+    writeU32LE(out, u64(inode.links));
+    writeU32LE(out, u64(shownId(inode.uid, owner.uid, owner.localUid)));
+    writeU32LE(out, u64(shownId(inode.gid, owner.gid, owner.localGid)));
+    writeU32LE(out, 0u);
+    writeU32LE(out, 4096u);
+    writeU32LE(out, 0u);
+    return out;
+}
+// entry_valid, attr_valid (seconds), then their nanoseconds.
+export function entry(owner: Owner, inode: Fs.Inode): bytes {
+    let out = b"";
+    writeU64LE(out, u64(inode.id));
+    writeU64LE(out, u64(inode.generation));
+    writeU64LE(out, CACHE_SECONDS);
+    writeU64LE(out, CACHE_SECONDS);
+    writeU32LE(out, 0u);
+    writeU32LE(out, 0u);
+    out += attr(owner, inode);
+    return out;
+}
+/** The entry reply of a missing name: node 0 with an entry timeout. */
+export function absent(): bytes {
+    let out = b"";
+    writeU64LE(out, 0u);
+    writeU64LE(out, 0u);
+    writeU64LE(out, CACHE_SECONDS);
+    const padding: bytes = new Array(104).fill(0u);
+    out += padding;
+    return out;
+}
+/** The dirent type of an inode: DT_DIR, DT_LNK or DT_REG. */
+export function direntType(inode: Fs.Inode): u64 {
+    if (inode.kind === "directory") { return 4u; }
+    if (inode.kind === "symlink") { return 10u; }
+    if (inode.kind === "socket") { return 12u; }
+    if (inode.kind === "fifo") { return 1u; }
+    return 8u;
+}
+export function attributes(owner: Owner, inode: Fs.Inode): bytes {
+    let out = b"";
+    writeU64LE(out, CACHE_SECONDS);
+    writeU32LE(out, 0u);
+    writeU32LE(out, 0u);
+    out += attr(owner, inode);
+    return out;
+}
+/** An open reply. With KEEP a file keeps its page cache across opens (FOPEN_KEEP_CACHE), as on a local file system; without it
+ * the kernel drops the pages at this open (another session changed the file, Adapter.dropsPages). The kernel drops them too when
+ * the attributes it fetches show another size. */
+export function opened(handle: i64, directory: bool, keep: bool): bytes {
+    let out = b"";
+    writeU64LE(out, u64(handle));
+    let flags = 0u;
+    if (!directory && keep) { flags = 2u; }
+    writeU32LE(out, flags);
+    writeU32LE(out, 0u);
+    return out;
+}
+export function response(unique: u64, error: i64, body: bytes): bytes {
+    let out = b"";
+    writeU32LE(out, u64(body.length + 16));
+    writeU32LE(out, unsigned(error, 32));
+    writeU64LE(out, unique);
+    out += body;
+    return out;
+}
+export function stringAt(data: bytes, at: i64): string throws i64 {
+    if (at < 0 || at >= data.length) { throw Fs.EINVAL; }
+    const end = data.indexOf(b"\u0000", at);
+    if (end < 0 || end - at > 4096 || !data.isUtf8(at, end)) { throw Fs.EINVAL; }
+    return string(data.slice(at, end));
+}
+export function numeric(data: bytes, at: i64): i64 { return signed(data.readU64LE(at), 64); }
+/** Waits before asking again for names that another mount gives back (SESSION_LEASE_MS in all): false when the time is over. */
+export function waitRecall(waited: mut i64): bool {
+    if (waited >= SESSION_LEASE_MS) { return false; }
+    let wait: i64 = 1;
+    if (waited >= 64) { wait = 64; } else if (waited > 0) { wait = waited; }
+    if (!Task.sleep(wait)) { return false; }
+    waited += wait;
+    return true;
+}
+/** Runs OP and gives its outcome with the inode it made or changed (Mutation.inode), so a reply that shows the inode
+ * needs no stat. A retried command's receipt has no inode: then the inode of ID is read (the outcome's value when
+ * ID < 0; a handle when HANDLE). */
+export type Changed = {outcome: Fs.Outcome; inode: Fs.Inode;};
+/** Write-behind, as the kernel page cache of a local file system. A WRITE is answered once its bytes are kept here.
+ * When a handle keeps EXTENT_BYTES (one stored write) they go to the volume in the background, up to FLYING_BYTES in
+ * flight for each handle; the rest go at each close (FLUSH), FSYNC and RELEASE, and before a SETATTR of the file. A READ
+ * takes kept bytes and bytes in flight from here (Adapter.keptWithin), and GETATTR shows the size they make: neither
+ * waits for a write. A WRITE waits while its handle keeps KEPT_HANDLE_BYTES that cannot go yet. Kept bytes go in the
+ * order they were written (take), and bytes that overlap bytes in flight wait for them, so the later write lands last.
+ * Another mount sees the bytes after the close, as NFS gives (close-to-open). A failed write is the error of the next
+ * WRITE, FLUSH or FSYNC of the handle.
+ * A flush of 8 MiB at a time that waited for the one before it kept the volume idle most of the time: a sequential
+ * 1 MiB write ran at 70 MiB/s, with the node actor busy 25% of it (2026-10-15). */
+export type Extent = {offset: i64; data: bytes;};
+/** Kept bytes in flight: settled pieces (sorted, disjoint), which a READ takes until they are written. */
+export type Flying = {id: i64; pieces: Vec<Extent>; bytes: i64;};
+/** extents: the kept writes, oldest first. serial numbers the batches that go (Flying.id). written: the time of the
+ * last kept write, which replies show as the modification time until the volume takes the bytes (Adapter.shown). */
+export type Dirty = {
+    handle: i64;
+    inode: i64;
+    bytes: i64;
+    extents: Vec<Extent>;
+    flying: Vec<Flying>;
+    flyingBytes: i64;
+    flushEnd: i64;
+    error: i64;
+    serial: i64;
+    written: i64;
+};
+export const FLYING_BYTES: i64 = 33554432;
+// A handle keeps up to 256 MiB that the volume has not taken yet, as a kernel keeps dirty pages: a burst of writes
+// runs at memory speed, and a longer one at the speed of the volume.
+export const KEPT_HANDLE_BYTES: i64 = 268435456;
+// A kept extent grows to one volume write (Store.MAX_CHUNK).
+export const EXTENT_BYTES: i64 = 1048576;
+/** True when [START, END) meets a piece in flight (each batch is sorted and disjoint: a binary search). */
+function flyingOverlaps(batches: Vec<Flying>, start: i64, end: i64): bool {
+    for (const b of batches) {
+        let lo: i64 = 0;
+        let hi = b.pieces.length;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (b.pieces[mid].offset + b.pieces[mid].data.length <= start) { lo = mid + 1; } else { hi = mid; }
+        }
+        if (lo < b.pieces.length && b.pieces[lo].offset < end) { return true; }
+    }
+    return false;
+}
+/** Takes the oldest kept writes of FILE, ROOM bytes of them or a little more (whole writes), up to the first that meets
+ * bytes in flight, and marks them in flight as one batch. Only the writes taken are settled: a take that settled all
+ * the kept bytes cost the mount's thread more than the volume's work for random writes (2026-10-15). */
+export function take(file: mut Dirty, room: i64): Option<Flying> {
+    let n: i64 = 0; let taken: i64 = 0;
+    while (n < file.extents.length && taken < room) {
+        const e = file.extents[n];
+        if (flyingOverlaps(file.flying, e.offset, e.offset + e.data.length)) { break; }
+        taken += e.data.length;
+        n += 1;
+    }
+    if (n === 0) { return undefined; }
+    const pieces = settled(file.extents.slice(0, n));
+    file.extents = file.extents.slice(n, file.extents.length);
+    file.bytes -= taken;
+    let bytes: i64 = 0;
+    for (const p of pieces) {
+        bytes += p.data.length;
+        const end = p.offset + p.data.length;
+        if (end > file.flushEnd) { file.flushEnd = end; }
+    }
+    file.serial += 1;
+    const batch: Flying = { id: file.serial, pieces, bytes };
+    file.flying.push(batch);
+    file.flyingBytes += bytes;
+    return batch;
+}
+/** A task of the work requests leave (Behind); done is set when it ends. */
+export type Running = {done: Task.Cell<bool>; worker: Task.Task<i64>;};
+export function reap(running: mut Vec<Running>): void {
+    let kept: Vec<Running> = [];
+    for (const r of running) { if (r.done.load()) { Task.ended(r.worker); } else { kept.push(r); } }
+    running = kept;
+}
+/** The bytes of a READ of COUNT at OFFSET: the kept bytes and those in flight (PIECES, settled) over BASE, the
+ * volume's bytes from OFFSET (none when the kept bytes cover the read: Adapter.keptWithin). Kept bytes that end at
+ * KNOWN make the file that long: a gap that no kept byte and no volume byte covers reads zeros. */
+export function overlay(base: bytes, offset: i64, count: i64, pieces: Vec<Extent>, known: i64): bytes {
+    let length = base.length;
+    if (known - offset > length) { length = known - offset; }
+    if (length > count) { length = count; }
+    const end = offset + length; let out = b""; let at = offset;
+    for (const p of pieces) {
+        let start = p.offset;
+        let stop = p.offset + p.data.length;
+        if (stop <= offset || start >= end) { continue; }
+        if (start < offset) { start = offset; }
+        if (stop > end) { stop = end; }
+        if (start > at) { out += based(base, at - offset, start - offset); }
+        out += p.data.slice(start - p.offset, stop - p.offset);
+        at = stop;
+    }
+    if (at < end) { out += based(base, at - offset, end - offset); } return out;
+}
+/** BASE from FROM to TO, with zeros past its end. */
+function based(base: bytes, from: i64, to: i64): bytes {
+    if (to <= base.length) { return base.slice(from, to); }
+    let out = b"";
+    if (from < base.length) { out = base.slice(from, base.length); }
+    const zeros: bytes = new Array(to - from - out.length).fill(0u);
+    out += zeros;
+    return out;
+}
+export function keptEnd(extents: Vec<Extent>): i64 {
+    let end: i64 = 0;
+    for (const e of extents) { if (e.offset + e.data.length > end) { end = e.offset + e.data.length; } }
+    return end;
+}
+type Placed = {at: i64; offset: i64; end: i64;};
+export type Span = {start: i64; end: i64;};
+/** The bytes that EXTENTS, in the order they were written, leave: a later write wins where two overlap. The pieces are
+ * sorted, do not overlap, and are cut at each EXTENT_BYTES boundary of the file: each is one aligned volume write, and
+ * all of them can go at once. */
+export function settled(extents: Vec<Extent>): Vec<Extent> {
+    let placed: Vec<Placed> = [];
+    for (const i of range(0, extents.length)) {
+        placed.push({ at: i, offset: extents[i].offset, end: extents[i].offset + extents[i].data.length });
+    }
+    placed = placed.toSorted((a, b) => {
+        return a.offset < b.offset || (a.offset === b.offset && a.at < b.at);
+    });
+    let pieces: Vec<Extent> = []; let first: i64 = 0;
+    while (first < placed.length) {
+        // A group: the writes that overlap one another, directly or through others.
+        let last = first + 1;
+        let end = placed[first].end;
+        while (last < placed.length && placed[last].offset < end) {
+            if (placed[last].end > end) { end = placed[last].end; }
+            last += 1;
+        }
+        if (last === first + 1) { pieces.push(extents[placed[first].at]); first = last; continue; }
+        // Newest first, each write keeps the parts that no later write covers.
+        let group = placed.slice(first, last).toSorted((a, b) => { return a.at > b.at; });
+        let covered: Vec<Span> = [];
+        let kept: Vec<Extent> = [];
+        for (const p of group) {
+            const data = extents[p.at].data;
+            let at = p.offset;
+            let joined: Vec<Span> = [];
+            let merged: Span = { start: p.offset, end: p.end };
+            for (const c of covered) {
+                if (c.end < p.offset || c.start > p.end) { joined.push(c); continue; }
+                if (c.start > at) { kept.push({ offset: at, data: data.slice(at - p.offset, c.start - p.offset) }); }
+                if (c.end > at) { at = c.end; }
+                if (c.start < merged.start) { merged.start = c.start; } if (c.end > merged.end) { merged.end = c.end; }
+            }
+            if (at < p.end) { kept.push({ offset: at, data: data.slice(at - p.offset, p.end - p.offset) }); }
+            joined.push(merged); covered = joined.toSorted((a, b) => { return a.start < b.start; });
+        }
+        for (const k of kept) { pieces.push(k); } first = last;
+    }
+    pieces = pieces.toSorted((a, b) => { return a.offset < b.offset; });
+    let out: Vec<Extent> = []; let run: Extent = { offset: 0, data: b"" };
+    // A piece that starts an EXTENT_BYTES block of the file starts a run: a run longer than the block was copied and cut again.
+    for (const p of pieces) {
+        if (run.data.length > 0 && run.offset + run.data.length === p.offset && p.offset % EXTENT_BYTES !== 0) {
+            run.data += p.data;
+        } else {
+            cut(run, out);
+            run = p;
+        }
+    }
+    cut(run, out); return out;
+}
+function cut(run: Extent, out: mut Vec<Extent>): void {
+    // A run within one block goes as it is: a slice of all of it was a copy of it.
+    if (run.data.length === 0) { return; }
+    if (run.offset / EXTENT_BYTES === (run.offset + run.data.length - 1) / EXTENT_BYTES) { out.push(run); return; }
+    let at: i64 = 0;
+    while (at < run.data.length) {
+        const offset = run.offset + at;
+        let take = (offset / EXTENT_BYTES + 1) * EXTENT_BYTES - offset;
+        if (take > run.data.length - at) { take = run.data.length - at; }
+        out.push({ offset, data: run.data.slice(at, at + take) });
+        at += take;
+    }
+}
+/** The writes of ORDERED (settled: disjoint, in offset order) in jobs: the extents that follow one another and fit
+ * one stored write together (LIMIT bytes, Fs.MAX_STORE_PIECES) are one job, so random small writes are one command
+ * and one blob for each LIMIT bytes; a larger extent is a job alone. */
+export function storeJobs(ordered: Vec<Extent>, limit: i64): Vec<Vec<Extent>> {
+    let jobs: Vec<Vec<Extent>> = []; let group: Vec<Extent> = []; let size: i64 = 0;
+    for (const e of ordered) {
+        if (
+            group.length > 0
+                && (e.data.length > limit || size + e.data.length > limit || group.length >= Fs.MAX_STORE_PIECES)
+        ) {
+            jobs.push(group);
+            const none: Vec<Extent> = [];
+            group = none;
+            size = 0;
+        }
+        group.push(e); size += e.data.length;
+    }
+    if (group.length > 0) { jobs.push(group); } return jobs;
+}
+/** The errno of a failed request: its file system error, else EIO, and the reason goes to the log (a lost volume or
+ * session shows only as EIO to the program). */
+export function errno(message: string): i64 {
+    const matched = Text.parseI64(message).option();
+    if (matched !== undefined) { const code = matched; if (code < 0 && code >= -4095) { return code; } }
+    console.log(`storage mount: EIO: ${message}`);
+    return Fs.EIO;
+}
+
+/** The inodes of INODES that a listing read after B (Back) shows as the volume has them: no change of them that this
+ * mount queued was waiting in B. */
+export function committedOf(b: Back, inodes: Vec<Fs.Inode>): Vec<Fs.Inode> {
+    let out: Vec<Fs.Inode> = [];
+    for (const inode of inodes) { if ((b.touched.get(inode.id) ?? 0) <= b.done) { out.push(inode); } }
+    return out;
+}
+function kernelTime(data: bytes, secondsAt: i64, nanosAt: i64): i64 throws i64 {
+    const seconds = numeric(data, secondsAt);
+    const nanos = i64(data.readU32LE(nanosAt));
+    if (
+        nanos >= 1000000000
+            || seconds > 9223372036
+            || seconds < -9223372037
+            || (seconds === 9223372036 && nanos > 854775807)
+            || (seconds === -9223372037 && nanos < 145224192)
+    ) {
+        throw Fs.EINVAL;
+    }
+    if (seconds < 0) { return (seconds + 1) * 1000000000 - (1000000000 - nanos); }
+    return seconds * 1000000000 + nanos;
+}
+export function kernelLock(data: bytes, pid: i64): Fs.LockRequest throws i64 {
+    if (data.length < 48) { throw Fs.EINVAL; }
+    const handle = numeric(data, 0);
+    let owner = numeric(data, 8);
+    const start = numeric(data, 16);
+    const end = numeric(data, 24);
+    const typ = i64(data.readU32LE(32));
+    let profile = "posix";
+    // A flock belongs to the open file: its owner is the volume handle, which the caller puts here for a lazy open.
+    if ((data.readU32LE(40) & 1u) !== 0u) { profile = "flock"; owner = handle; }
+    if (start < 0 || end < start || typ > 2) { throw Fs.EINVAL; }
+    let length: i64 = 0;
+    if (end !== 9223372036854775807) { length = end - start + 1; }
+    return { handle, owner, profile, start, length, exclusive: typ === 1, pid };
+}
+/** Kernel-only admission runs before any session issuance/authorization RPC.
+ * Some is the complete ABI reply; None requires authenticated adapter execution. */
+export function preflight(request: bytes): Option<bytes> throws string {
+    frame(request);
+    const opcode = i64(request.readU32LE(4));
+    const unique = request.readU64LE(8);
+    const data = request.slice(40, request.length);
+    if (opcode === 2 || opcode === 42) { return b""; }
+    try {
+        const early = kernelAdmission(opcode, i64(request.readU32LE(32)), data);
+        if (early !== undefined) { return response(unique, 0, early); }
+        return undefined;
+    } catch (error) { return response(unique, error, b""); }
+}
+/** The reply to FUSE_INIT. Lock dispatch is advertised so the kernel cannot pretend local locks are global. The kernel
+ * keeps its readahead, reads ahead and in parallel. PASSTHROUGH: this mount takes passthrough when the kernel offers it
+ * (one level of stacked file system: the hot files are on a plain one). */
+export function initReply(data: bytes, passthrough: bool, ring: bool): bytes throws i64 {
+    if (data.length < 16 || data.readU32LE(0) !== 7u || data.readU32LE(4) < 23u) { throw Fs.ENOTSUP; }
+    let flags = i64(data.readU32LE(12)) & INIT_ACCEPTED;
+    let pages: i64 = 0;
+    if ((flags & INIT_MAX_PAGES) !== 0) { pages = MAX_KERNEL_PAYLOAD / PAGE_BYTES; }
+    const through = passthrough && passthroughOffered(data);
+    let flags2 = 0u;
+    let depth = 0u;
+    if (through) { flags = flags | INIT_EXT; flags2 = 32u; depth = 1u; }
+    if (ring && uringOffered(data)) { flags = flags | INIT_EXT; flags2 = flags2 | URING_OFFER; }
+    let out = b"";
+    writeU32LE(out, 7u);
+    writeU32LE(out, 31u);
+    writeU32LE(out, data.readU32LE(8));
+    writeU32LE(out, u64(flags));
+    writeU32LE(out, u64(MAX_BACKGROUND | (CONGESTION_THRESHOLD << 16)));
+    writeU32LE(out, u64(MAX_KERNEL_PAYLOAD));
+    writeU32LE(out, 1000000u);
+    writeU32LE(out, u64(pages));
+    writeU32LE(out, flags2);
+    writeU32LE(out, depth);
+    const reserved: bytes = new Array(24).fill(0u);
+    out += reserved;
+    return out;
+}
+/** True when the kernel of FUSE_INIT DATA offers passthrough (FUSE_INIT_EXT with FUSE_PASSTHROUGH in flags2). */
+export function passthroughOffered(data: bytes): bool {
+    return data.length >= 20 && (data.readU32LE(12) & 1073741824u) !== 0u && (data.readU32LE(16) & 32u) !== 0u;
+}
+function kernelAdmission(opcode: i64, pid: i64, data: bytes): Option<bytes> throws i64 {
+    if (opcode === FUSE_INIT) { return initReply(data, false, false); }
+
+    let minimum: i64 = 0;
+    if (opcode === FUSE_SETATTR) {
+        minimum = 88;
+    } else if (opcode === FUSE_OPEN
+            || opcode === FUSE_OPENDIR
+            || opcode === FUSE_GETXATTR
+            || opcode === FUSE_LISTXATTR) {
+                minimum = 8;
+            }
+    else if (opcode === FUSE_READ || opcode === FUSE_WRITE || opcode === FUSE_READDIR || opcode === FUSE_READDIRPLUS) {
+        minimum = 40;
+    }
+    else if (opcode === FUSE_RELEASE || opcode === FUSE_FLUSH) { minimum = 24; }
+    else if (opcode === FUSE_FSYNC || opcode === FUSE_RELEASEDIR || opcode === FUSE_FSYNCDIR) { minimum = 16; }
+    else if (opcode === 31 || opcode === 32 || opcode === 33) { minimum = 48; }
+    else if (opcode === 21 || opcode === FUSE_LINK) {
+        minimum = 9;
+    } else if (opcode === 36 || opcode === FUSE_ACCESS) {
+        minimum = 8;
+    }
+    else if (opcode === FUSE_MKNOD || opcode === FUSE_CREATE) {
+        minimum = 17;
+    } else if (opcode === FUSE_MKDIR) {
+        minimum = 9;
+    }
+    else if (opcode === FUSE_RENAME) { minimum = 9; } else if (opcode === FUSE_RENAME2) { minimum = 17; }
+    else if (opcode === FUSE_COPY_FILE_RANGE) { minimum = 56; }
+    if (data.length < minimum || (opcode === FUSE_GETATTR && data.length !== 0 && data.length < 16)) {
+        throw Fs.EINVAL;
+    }
+    if (opcode === FUSE_SETATTR) {
+        const valid = i64(data.readU32LE(0));
+        if ((valid & ~4095) !== 0) { throw Fs.ENOTSUP; }
+        if ((valid & 16) !== 0 && (valid & 128) === 0) { kernelTime(data, 32, 56); }
+        if ((valid & 32) !== 0 && (valid & 256) === 0) { kernelTime(data, 40, 60); }
+    }
+    if (opcode === 31 || opcode === 32 || opcode === 33) { kernelLock(data, pid); }
+    if (opcode === 36 && data.length !== 8) { throw Fs.EINVAL; }
+    if (opcode === FUSE_READ || opcode === FUSE_WRITE || opcode === FUSE_READDIR || opcode === FUSE_READDIRPLUS) {
+        const count = i64(data.readU32LE(16));
+        if (
+            count > MAX_KERNEL_PAYLOAD || numeric(data, 8) < 0 || (opcode === FUSE_WRITE && count !== data.length - 40)
+        ) {
+            throw Fs.EINVAL;
+        }
+    }
+    if (opcode === FUSE_OPEN || opcode === FUSE_CREATE) {
+        const flags = i64(data.readU32LE(0));
+        if ((flags & 3) === 3 || (flags & 4259840) !== 0) { throw Fs.ENOTSUP; }
+    }
+    // MKNOD makes a file, a unix-domain socket (a VokDB data folder's) or a named pipe; a device node is refused.
+    if (opcode === FUSE_MKNOD && nodeKind(i64(data.readU32LE(0))) === "") { throw Fs.ENOTSUP; }
+    // RENAME2 flags: RENAME_NOREPLACE is the volume's (Fs.Op.rename); RENAME_EXCHANGE and RENAME_WHITEOUT are refused.
+    if (opcode === FUSE_RENAME2 && (data.readU32LE(8) | u64(Fs.RENAME_NOREPLACE)) !== u64(Fs.RENAME_NOREPLACE)) {
+        throw Fs.ENOTSUP;
+    }
+    if (opcode === FUSE_LOOKUP || opcode === FUSE_UNLINK || opcode === FUSE_RMDIR || opcode === 24) {
+        stringAt(data, 0);
+    }
+    if (opcode === FUSE_SYMLINK) { const name = stringAt(data, 0); stringAt(data, name.byteLength + 1); }
+    if (opcode === FUSE_MKNOD || opcode === FUSE_CREATE) { stringAt(data, 16); }
+    if (opcode === FUSE_MKDIR || opcode === FUSE_LINK) { stringAt(data, 8); }
+    // The volume keeps user.* attributes only (Fs.xattrNameValid). The kernel asks for security.capability before each
+    // write: the answer comes from here, with no call to the volume.
+    if ((opcode === FUSE_GETXATTR || opcode === 21) && !Fs.xattrNameValid(stringAt(data, 8))) {
+        throw Fs.ENOTSUP;
+    }
+    if (opcode === 24 && !Fs.xattrNameValid(stringAt(data, 0))) { throw Fs.ENOTSUP; }
+    // WATCH_ATTRIBUTE is the mount's answer (Adapter.watchAttribute), not one the volume keeps.
+    if (
+        (opcode === 21 && (stringAt(data, 8)) === WATCH_ATTRIBUTE)
+            || (opcode === 24 && (stringAt(data, 0)) === WATCH_ATTRIBUTE)
+    ) {
+        throw Fs.EPERM;
+    }
+    if (opcode === FUSE_RENAME || opcode === FUSE_RENAME2) {
+        let skip: i64 = 8;
+        if (opcode === FUSE_RENAME2) { skip = 16; }
+        const name = stringAt(data, skip);
+        stringAt(data, skip + name.byteLength + 1);
+    }
+    if (opcode === 21) {
+        const name = stringAt(data, 8);
+        if (i64(data.readU32LE(0)) !== data.length - 9 - name.byteLength) { throw Fs.EINVAL; }
+    }
+    if (opcode === FUSE_DESTROY) { return b""; }
+    const supported: Vec<i64> = [
+        FUSE_LOOKUP,
+        FUSE_GETATTR,
+        FUSE_SETATTR,
+        FUSE_READLINK,
+        FUSE_SYMLINK,
+        FUSE_MKNOD,
+        FUSE_MKDIR,
+        FUSE_UNLINK,
+        FUSE_RMDIR,
+        FUSE_RENAME,
+        FUSE_LINK,
+        FUSE_OPEN,
+        FUSE_READ,
+        FUSE_WRITE,
+        FUSE_RELEASE,
+        FUSE_FSYNC,
+        FUSE_SETXATTR,
+        FUSE_GETXATTR,
+        FUSE_LISTXATTR,
+        FUSE_REMOVEXATTR,
+        FUSE_FLUSH,
+        FUSE_OPENDIR,
+        FUSE_READDIR,
+        FUSE_READDIRPLUS,
+        FUSE_RELEASEDIR,
+        FUSE_FSYNCDIR,
+        FUSE_GETLK,
+        FUSE_SETLK,
+        FUSE_SETLKW,
+        FUSE_ACCESS,
+        FUSE_CREATE,
+        FUSE_INTERRUPT,
+        FUSE_RENAME2,
+        FUSE_COPY_FILE_RANGE,
+        FUSE_STATFS
+    ];
+    for (const candidate of supported) { if (opcode === candidate) { return undefined; } }
+    throw -38;
+}
+export function dispatch(self: mut Adapter, request: bytes): bytes throws string {
+    const early = preflight(request); if (early !== undefined) { return early; }
+    const opcode = i64(request.readU32LE(4)); const unique = request.readU64LE(8); const node = numeric(request, 16);
+    // Only serveRequests owns waiting requests. An unknown interrupt has no reply.
+    if (opcode === FUSE_INTERRUPT) { return b""; }
+    if (opcode === 2 || opcode === 42) { return b""; }
+    // The kernel admits the caller and checks the mode (default_permissions): Linux lets in only the mounting user
+    // (no allow_other), VokOS every user of its system mount. A second check here would refuse VokOS's users.
+    if (node < 0) { return response(unique, Fs.EACCES, b""); }
+    // Each RPC carries the session token and the volume checks it, so a request needs no separate authorization round.
+    const touched = self.attrsTouched(opcode, node);
+    if (touched >= 0) { self.dropAttrs(touched); }
+    let answered: Option<bytes> = undefined;
+    let failure: Option<i64> = undefined;
+    try {
+        answered = self.body(opcode, node, i64(request.readU32LE(32)), request.slice(40, request.length));
+    } catch (error) { failure = error; }
+    if (touched >= 0) { self.dropAttrs(touched); }
+    if (failure !== undefined) { return response(unique, failure, b""); }
+    return response(unique, 0, answered!);
+}
+export function frame(request: bytes): bool throws string {
+    if (
+        request.length < 40
+            || request.length > MAX_KERNEL_FRAME
+            || i64(request.readU32LE(0)) !== request.length
+            || request.readU32LE(36) !== 0u
+    ) {
+        throw "malformed FUSE kernel frame";
+    }
+    return true;
+}
+/** FUSE_NOTIFY_INVAL_INODE for the attributes of INODE only (offset -1): no page is invalidated, so the notice never
+ * waits for a read that waits for this process. */
+export function invalidAttributes(inode: i64): bytes {
+    let out = b"";
+    writeU32LE(out, 40u);
+    writeU32LE(out, 2u);
+    writeU64LE(out, 0u);
+    writeU64LE(out, u64(inode));
+    writeU64LE(out, unsigned(-1, 64));
+    writeU64LE(out, 0u);
+    return out;
+}
+/** FUSE_NOTIFY_INVAL_INODE for the attributes and all the pages of INODE (offset 0, length 0: to the end). */
+export function invalidData(inode: i64): bytes {
+    let out = b"";
+    writeU32LE(out, 40u);
+    writeU32LE(out, 2u);
+    writeU64LE(out, 0u);
+    writeU64LE(out, u64(inode));
+    writeU64LE(out, 0u);
+    writeU64LE(out, 0u);
+    return out;
+}
+// The system calls of the mount on Linux, resolved from vok/linux for the host ABI.
+const ABI = linuxAbi();
+const SYS_CLOSE: i64 = Linux.wireNumber(ABI, Linux.CLOSE);
+export const SYS_IOCTL: i64 = Linux.wireNumber(ABI, Linux.IOCTL);
+const SYS_RECVMSG: i64 = Linux.wireNumber(ABI, Linux.RECVMSG);
+const SYS_SOCKETPAIR: i64 = Linux.wireNumber(ABI, Linux.SOCKETPAIR);
+const SYS_MOUNT: i64 = Linux.wireNumber(ABI, Linux.MOUNT);
+const SYS_UMOUNT2: i64 = Linux.wireNumber(ABI, Linux.UMOUNT2);
+export const SYS_OPENAT: i64 = Linux.wireNumber(ABI, Linux.OPENAT);
+export const SYS_UNLINKAT: i64 = Linux.wireNumber(ABI, Linux.UNLINKAT);
+/** AT_FDCWD (-100): openat and unlinkat take the path from the working directory, or as it is when absolute. */
+export const AT_CWD = 18446744073709551516u;
+export function closeFd(os: Native, fd: i64): void { os.syscall(SYS_CLOSE, [unsigned(fd, 64)]); }
+// FUSE over io_uring (Linux 6.14+, with the fuse module parameter enable_uring=1). The kernel offers it in FUSE_INIT
+// (FUSE_OVER_IO_URING, bit 9 of flags2) and keeps one queue for each possible CPU. The mount gives each queue
+// URING_DEPTH entries: a header and a payload buffer here, and an IORING_OP_URING_CMD on /dev/fuse that completes when
+// a task on that CPU sends a request into them. The reply goes into the same buffers, and one io_uring_enter commits it
+// and takes the entry for the next request (COMMIT_AND_FETCH): a request costs one system call and no read or write of
+// /dev/fuse. Interrupts, forgets and notices stay on /dev/fuse. The ring signals an eventfd, which the mount reads as a
+// stream of the event loop (POLLED), so no thread waits in io_uring_enter.
+const URING_OFFER = 512u;
+/** A ring of the mount on /dev/fuse descriptor DEVICE. sq*, cq*: addresses in the mapped rings (masks as values).
+ * slots: the memory of each entry (iovecs, header, payload); queues: its CPU queue. inflight: the request unique of
+ * each entry that holds a request, to the entry. signal: the eventfd that the ring signals. */
+export type Uring = {
+    os: Native;
+    device: i64;
+    fd: i64;
+    sqes: u64;
+    sqTail: u64;
+    sqMask: u64;
+    sqArray: u64;
+    cqHead: u64;
+    cqTail: u64;
+    cqMask: u64;
+    cqes: u64;
+    slots: Vec<u64>;
+    queues: Vec<i64>;
+    inflight: Ref<Collections.Map<i64, i64>>;
+    signal: Stream;
+    // The rings' mappings and the entries' memory, and once it is set up the ring's descriptor, entered last so it
+    // closes first: the kernel stops writing into the memory before it is given back. end runs it, as does a drop.
+    held: Ledger;
+    submitLock: Task.Atomic;
+    active: Task.Atomic;
+    closing: Task.Atomic;
+    drained: Task.Cell<i64>;
+};
+/** True when the kernel of FUSE_INIT DATA offers FUSE over io_uring. */
+export function uringOffered(data: bytes): bool {
+    return data.length >= 20 && (data.readU32LE(12) & 1073741824u) !== 0u && (data.readU32LE(16) & URING_OFFER) !== 0u;
+}
+/** Where replies go: the io_uring entry that carried the request (RING, once the mount has one), else OUTPUT, the
+ * /dev/fuse stream or a test socket. DEVICE: the /dev/fuse descriptor, -1 for a socket. OPEN: the mount's. */
+export type Replies = {
+    output: Stream;
+    ring: Ref<Option<Uring>>;
+    device: i64;
+    open: Task.Atomic;
+    slotDone: Task.Cell<i64>;
+};
+/** REPLY to the kernel: a request that came through the ring commits its reply there; others are written on OUTPUT, a
+ * stream of the event loop (Fuse.mount imports /dev/fuse POLLED): many tasks write at once, each reply whole.
+ * ENOENT: the request was interrupted and takes no reply. */
+export function answer(replies: Replies, reply: bytes, fault: Task.Cell<string>, stop: () => void): void {
+    const ring = Memory.load(replies.ring);
+    if (ring !== undefined && reply.length >= 16) {
+        const u = ring;
+        if (u.enter()) {
+            let handled = false;
+            try {
+                const slot = u.take(i64(reply.readU64LE(8)));
+                if (slot >= 0) {
+                    handled = true;
+                    try { u.commit(slot, reply); } catch (message) { fault.store(message); stop(); }
+                }
+            } finally {
+                u.leave();
+            }
+            if (handled) { return; }
+        }
+    }
+    // After the mount stopped (an unmount: ENODEV; a closed test socket: EPIPE) no one reads a reply or a notice.
+    try {
+        const n = replies.output.write(reply);
+        if (n !== reply.length) { fault.store("short FUSE kernel response"); stop(); }
+    } catch (e) {
+        if (e.code !== -2) {
+            if (e.code !== -19 && replies.open.load() === 1) { fault.store(e.message()); }
+            stop();
+        }
+    }
+}
+/** Closes DEVICE, the /dev/fuse descriptor that a kernel mount kept (Mounted.device); -1 is none. */
+function closeDevice(device: i64): void {
+    if (device < 0) { return; }
+    closeFd(native(), device);
+}
+/** The reply to the kernel request FRAME that WORK gives, run in a task of its own, so that a fault in it still
+ * answers the kernel (EIO): with no answer the calling process waits in the kernel forever, and the unmount too. */
+export function guarded(frame: bytes, work: () => bytes throws string): bytes throws string {
+    return (async (): bytes throws string => work())().valueOr(failed => {
+        if (failed.code !== 12) {
+            console.log(`storage mount: request ${frame.readU32LE(4)} faulted (${failed.code}), answered EIO`);
+        }
+        return response(frame.readU64LE(8), Fs.EIO, b"");
+    });
+}
+/** Drops from the kernel the names and attributes that another session changed (Client.changes), every WATCH_MS, by
+ * NOTIFY (noticeWriter). */
+function watch(adapter: Adapter, notify: (data: bytes) => void, stopping: Task.Cell<bool>): i64 {
+    let afters = new Collections.Map<i64, i64>(); let asked = Task.now();
+    while (!stopping.load()) {
+        // A node added stops new tiers (Adapter.tierHome); the volume recalls the ones there are.
+        if (adapter.hot !== undefined && adapter.hot!.tiered && Task.now() - asked >= ALONE_MS) {
+            asked = Task.now();
+            let alone: i64 = 0;
+            if (adapter.alone()) { alone = 1; }
+            adapter.hot!.alone.store(alone);
+        }
+
+        // The changes of each range, from where this mount read them last.
+        let more = false;
+        for (const link of adapter.ranges.all()) {
+            let from = afters.get(link.band) ?? -1;
+            let fetched: Option<Changes> = link.client.changes(from, link.controller.token).maybe();
+            if (fetched !== undefined) { const page = fetched;
+                // The first page, and a node that started again (its serials start again), give the place to start.
+                if (from < 0 || page.next <= from) { afters.set(link.band, page.next - 1); }
+                else {
+                    if (page.items.length > 0) {
+                        adapter.forget();
+                        adapter.dropAttrs(0);
+                        tellWatches(adapter.watches, page.items);
+                    }
+                    for (const c of page.items) {
+                        if (c.inode >= 0) {
+                            adapter.heldChanged(c.inode);
+                            adapter.unplain(c.inode);
+                            adapter.changedElsewhere(c.inode);
+                            notify(invalidData(c.inode));
+                        }
+                        if (c.name !== "") { notify(invalidEntry(c.parent, c.name)); }
+                        if (c.inode < 0 && c.name === "") { adapter.recall(c.parent); }
+                    }
+                    if (page.through > from && page.through < page.next - 1) { more = true; }
+                    afters.set(link.band, page.through);
+                }
+            }
+        }
+        // Other mounts change the names on other nodes, which tell nothing: their pages are read again each WATCH_MS.
+        if (!more && !Task.sleep(WATCH_MS)) { break; }
+    }
+    return 0;
+}
+/** The answer to GETXATTR of NAME on NODE when it is WATCH_ATTRIBUTE and the mount serves watches: none otherwise. */
+export function Adapter.watchAttribute(self: Adapter, node: i64, name: string): Option<bytes> {
+    const w = Memory.load(self.watches);
+    if (name !== WATCH_ATTRIBUTE || w.path === "") { return Option.none<bytes>(); }
+    return utf8(`${w.path}\n${node}\n${watchTicket(w.key, node)}`);
+}
+function watchTicket(key: bytes, inode: i64): string { return Text.hexEncode(hmacSha256(key, utf8(`${inode}`))); }
+/** The changes of other sessions in PAGE, to the watches of their folders (Watches): a name made, removed or moved in
+ * or out, and "" for a file changed in place. A full queue drops the line and marks the watcher lost. */
+function tellWatches(watches: Ref<Watches>, items: Vec<Change>): void {
+    const w = Memory.load(watches);
+    if (w.folders.size() === 0) { return; }
+    let told = new Collections.Map<string, bool>();
+    for (const c of items) {
+        // A recall (no inode, no name) changes nothing; a folder of its own (parent -1) is told by its names.
+        if (c.parent < 0 || (c.inode < 0 && c.name === "")) { continue; }
+        const key = `${c.parent}/${c.name}`;
+        if (told.has(key)) { continue; }
+        told.set(key, true);
+        const name = utf8(c.name);
+        for (const watcher of w.folders.get(c.parent) ?? []) {
+            if (!Task.trySend(watcher.out, utf8(`${watcher.wd}\t${name.length}\t`) + name + b"\n")) {
+                watcher.lost.store(1);
+            }
+        }
+    }
+}
+/** The socket of Watches and the tasks that serve it: CONNECTIONS holds the reader and writer of each open connection. */
+type WatchServer = {
+    path: string; listener: Listener; accepting: Task.Task<i64>; connections: Ref<Collections.Map<i64, Served>>;
+};
+type Served = {reader: Task.Task<i64>; writer: Task.Task<i64>; stream: Stream; closed: Task.Atomic;};
+/** Serves the watches of this mount's folders on a unix socket in XDG_RUNTIME_DIR (else /tmp): none when it cannot
+ * listen, and then a watch hears only this machine's own changes. */
+function serveWatches(self: Adapter): Option<WatchServer> {
+    let folder = "/tmp";
+    const dir = sys.environment("XDG_RUNTIME_DIR");
+    if (dir !== undefined) { if (dir !== "") { folder = dir; } }
+    let path = `${folder}/vokfs-${sys.processId()}-${Task.atomicGlobal("vokfs.watches").fetchAdd(1)}.watch`;
+    if (path.byteLength > 107) {
+        path = `/tmp/vokfs-${sys.processId()}-${Task.atomicGlobal("vokfs.watches").fetchAdd(1)}.watch`;
+    }
+    try { sys.unlink(path); } catch {}
+    let listening: Option<Listener> = undefined;
+    try { listening = sys.listenUnix(path); } catch (e) {
+        sys.printError(`storage mount: no watch socket: ${e.message()}`);
+        return undefined;
+    }
+    const listener = listening!;
+    const key = randomBytes(32);
+    Memory.update(self.watches, (w: mut Watches): bool => { w.path = path; w.key = key; return true; });
+    const watches = self.watches;
+    const connections = Memory.create(new Collections.Map<i64, Served>());
+    const ended = Memory.create<Vec<i64>>([]);
+    const accepting = Task.spawn((): i64 => {
+        let next: i64 = 0;
+        const why = listener.connections((stream): bool => {
+            // The tasks of connections that ended are joined at the next one.
+            const done = Memory.update(ended, (all: mut Vec<i64>): Vec<i64> => {
+                const taken = all;
+                all = [];
+                return taken;
+            });
+            for (const gone of done) {
+                const served = Memory.load(connections).get(gone);
+                if (served !== undefined) {
+                    Task.ended(served.reader);
+                    Task.ended(served.writer);
+                    if (served.closed.compareExchange(0, 1)) { served.stream.dispose(); }
+                    Memory.update(connections, (all: mut Collections.Map<i64, Served>): bool => {
+                        all.delete(gone);
+                        return true;
+                    });
+                }
+            }
+            next += 1;
+            const id = next;
+            const out = Task.channel<bytes>(WATCH_QUEUE);
+            const lost = Task.atomic(0);
+            const streamClosed = Task.atomic(0);
+            const writer = Task.spawn((): i64 => { return watchWriter(stream, out, lost); });
+            const reader = Task.spawn((): i64 => {
+                try { watchReader(watches, key, id, stream, out, lost); } finally {
+                    Task.close(out);
+                    Memory.update(ended, (all: mut Vec<i64>): bool => { all.push(id); return true; });
+                }
+                return 0;
+            });
+            Memory.update(connections, (all: mut Collections.Map<i64, Served>): bool => {
+                all.set(id, { reader, writer, stream, closed: streamClosed });
+                return true;
+            });
+            return true;
+        });
+        if (why !== "") { sys.printError(`storage mount: watch socket: ${why}`); }
+        return 0;
+    });
+    return WatchServer(path, listener, accepting, connections);
+}
+/** Takes the "WD INODE TICKET" lines of connection ID, each a watched folder, until it ends; then its folders go. */
+function watchReader(
+    watches: Ref<Watches>, key: bytes, id: i64, stream: Stream, out: Task.Channel<bytes>, lost: Task.Atomic
+): void {
+    let rest = b"";
+    while (true) {
+        let read = b"";
+        read = stream.read(4096).valueOr(read);
+        if (read.length === 0 || rest.length + read.length > 65536) { break; }
+        rest += read;
+        let end = rest.indexOfAny(b"\n", 0);
+        while (end >= 0) {
+            const parts = string(rest.slice(0, end)).split(" ");
+            rest = rest.slice(end + 1, rest.length);
+            end = rest.indexOfAny(b"\n", 0);
+            if (parts.length !== 3) { continue; }
+            const wd = Text.parseI64(parts[0]).valueOr(-1);
+            const inode = Text.parseI64(parts[1]).valueOr(-1);
+            if (wd < 0 || inode < 1 || parts[2] !== watchTicket(key, inode)) { continue; }
+            Memory.update(watches, (w: mut Watches): bool => {
+                let list = w.folders.get(inode) ?? [];
+                if (!list.some(x => x.connection === id && x.wd === wd)) {
+                    list.push({ connection: id, wd, out, lost });
+                }
+                w.folders.set(inode, list);
+                return true;
+            });
+        }
+    }
+    Memory.update(watches, (w: mut Watches): bool => {
+        for (const inode of w.folders.keys()) {
+            const kept = (w.folders.get(inode) ?? []).filter(x => x.connection !== id);
+            if (kept.length === 0) { w.folders.delete(inode); } else { w.folders.set(inode, kept); }
+        }
+        return true;
+    });
+}
+/** Writes the lines of a connection's watchers, and "-" after a line its queue dropped (lost). */
+function watchWriter(stream: Stream, out: Task.Channel<bytes>, lost: Task.Atomic): i64 {
+    while (true) {
+        const line = Task.receive(out);
+        if (line === undefined) { return 0; } else {
+            try { stream.write(line); } catch { return 0; }
+            if (lost.compareExchange(1, 0)) { try { stream.write(b"-\n"); } catch { return 0; } }
+        }
+    }
+}
+/** Stops the watch socket: its connections end, and their watches hear no more. */
+function stopWatches(server: Option<WatchServer>, watches: Ref<Watches>): void {
+    if (server === undefined) { return; }
+    const s = server;
+    Memory.update(watches, (w: mut Watches): bool => { w.path = ""; return true; });
+    Task.cancel(s.accepting);
+    Task.ended(s.accepting);
+    const all = Memory.load(s.connections);
+    for (const id of all.keys()) {
+        const served = all.get(id)!;
+        Task.cancel(served.reader); Task.cancel(served.writer);
+        Task.ended(served.reader); Task.ended(served.writer);
+        if (served.closed.compareExchange(0, 1)) { served.stream.dispose(); }
+    }
+    s.listener.dispose();
+    try { sys.unlink(s.path); } catch {}
+}
+/** Notices (FUSE_NOTIFY_*) to /dev/fuse DEVICE, written on a thread of their own. The kernel holds a notice of a name
+ * until the lock of its directory is free, and a request of this mount that waits for its reply may hold that lock: a
+ * notice written on the mount's thread stopped every reply, and the mount hung in fuse_reverse_inval_entry (10/16). */
+type NoticeWriter = { channel: Task.Channel<bytes>; thread: Task.Thread<i64>; };
+function noticeWriter(device: i64): NoticeWriter {
+    const notices = Task.crossing<bytes>(1024);
+    const thread = Task.thread((): i64 => {
+        while (true) {
+            const data = Task.receive(notices);
+            if (data === undefined) { return 0; }
+            // A notice the kernel refuses (its entry is gone) changes nothing: the next one goes on.
+            try { sys.writeFd(device, data, -1); } catch {}
+        }
+    });
+    return { channel: notices, thread };
+}
+/** FUSE_NOTIFY_INVAL_ENTRY for NAME in PARENT. */
+function invalidEntry(parent: i64, name: string): bytes {
+    const raw = utf8(name);
+    let out = b"";
+    writeU32LE(out, u64(33 + raw.length));
+    writeU32LE(out, 3u);
+    writeU64LE(out, 0u);
+    writeU64LE(out, u64(parent));
+    writeU32LE(out, u64(raw.length));
+    writeU32LE(out, 0u);
+    out += raw;
+    out.push(0u);
+    return out;
+}
+export function serve(mounted: Mounted, self: mut Adapter): bool throws string {
+    let writer: Option<Stream> = undefined;
+    writer = mounted.stream.duplicate(WRITE);
+    if (self.hot !== undefined) {
+        if (mounted.device < 0) {
+            self.hot = undefined;
+        } else {
+            let hot = self.hot!;
+            hot.device = mounted.device;
+            self.hot = hot;
+        }
+    }
+    let noticing: Option<Stream> = undefined;
+    try {
+        const stream = mounted.stream.duplicate(WRITE);
+        noticing = stream;
+    } catch (e) {
+        writer!.dispose();
+        throw e.message();
+    }
+    const output = writer!;
+    const input = mounted.stream;
+    const queue = Task.channel<bytes>(128);
+    const failure = Task.cell("");
+    const ring = Memory.create(Option.none<Uring>());
+    // The writer of replies that wait in the queue (lock waits) and of notices: a reply of a request that came through
+    // the ring commits there (answer).
+    const writing = Task.spawn((): i64 => {
+        const out: Replies = { output, ring, device: mounted.device, open: mounted.open, slotDone: Task.cell<i64>(0) };
+        const halt = (): void => { Task.close(queue); release(mounted); };
+        while (true) {
+            const data = Task.receive(queue);
+            if (data === undefined) { return 0; } else { answer(out, data, failure, halt); }
+        }
+    });
+    let replying: Option<Stream> = undefined;
+    let opening = "";
+    try { const stream = mounted.stream.duplicate(WRITE); replying = stream; } catch (e) { opening = e.message(); }
+    const closed = Task.atomic(0); const stop = (): void => { if (closed.compareExchange(0, 1)) { release(mounted); } };
+    const ranges = self.ranges;
+    const stopping = Task.cell(false);
+    const watching = Task.spawn((): i64 => {
+        while (!stopping.load()) {
+            for (const link of ranges.all()) {
+                const controller = link.controller;
+                if (controller.failed.load() !== "" || controller.stopped.load()) {
+                    failure.store(`FUSE session fenced: ${controller.failed.load()}`);
+                    stop();
+                    return 0;
+                }
+            }
+            // Wait on stopping with a 20 ms timeout so unmount wakes immediately instead of sleeping through teardown.
+            const v = stopping.version();
+            if (stopping.load()) { break; }
+            if (stopping.wait(v, 20) < 0) { break; }
+        }
+        return 0;
+    });
+    const kick = Task.channel<bool>(1);
+    self.kick = kick;
+    const flusher = self;
+    const flushing = Task.spawn((): i64 => { return flusher.flushLoop(kick); });
+    const jobs = Task.channel<Behind>(1024);
+    self.behind = jobs;
+    const owner = self;
+    const behind = Task.spawn((): i64 => { return owner.behindLoop(jobs); });
+    const recoverer = self;
+    const recovery = Task.spawn((): i64 => { let adapter = recoverer; adapter.recoverTier(); return 0; });
+    // A kernel mount writes its notices on a thread of their own (noticeWriter); a test socket on its own stream.
+    const notices = noticing!;
+    let noticer: Option<NoticeWriter> = undefined;
+    self.notices = queue;
+    if (mounted.device >= 0) {
+        const nw = noticeWriter(mounted.device);
+        noticer = nw;
+        self.notices = nw.channel;
+    }
+    const target = noticer;
+    const notify = (data: bytes): void => {
+        const nw = target;
+        if (nw !== undefined) { Task.send(nw.channel, data); } else { try { notices.write(data); } catch {} }
+    };
+    const watched = self; const watcher = Task.spawn((): i64 => { return watch(watched, notify, stopping); });
+    const watchServer = serveWatches(self);
+    const fault = Task.cell(opening);
+    const lane = Task.channel<bytes>(256);
+    const locker = self;
+    const locking = Task.spawn((): i64 => { let adapter = locker; return adapter.lockLane(lane, queue, fault); });
+    if (opening === "") {
+        const replies = replying!;
+        self.reader(
+            input,
+            { output: replies, ring, device: mounted.device, open: mounted.open, slotDone: Task.cell<i64>(0) },
+            lane,
+            fault,
+            stop
+        );
+        stop();
+        replies.dispose();
+    }
+    Task.close(lane);
+    Task.ended(locking);
+    const faulted = fault.load();
+    Task.close(jobs); Task.ended(behind);
+    // Why the mount stops, when it did not end by its unmount: a fault of a request, of the writer or of the session.
+    if (failure.load() !== "" || fault.load() !== "") {
+        sys.printError(`storage mount: serving ended: ${failure.load()} ${fault.load()}`);
+    }
+    Task.ended(recovery);
+    self.hotClose();
+    self.drainAll();
+    Task.close(kick);
+    Task.ended(flushing);
+    stopping.store(true);
+    Task.ended(watching);
+    Task.ended(watcher);
+    stopWatches(watchServer, self.watches);
+    notices.dispose();
+    const nw2 = target;
+    if (nw2 !== undefined) {
+        Task.close(nw2.channel);
+        try { nw2.thread.join(); } catch {}
+    }
+    self.ranges.dispose();
+    let endFault: Option<string> = undefined;
+    try { self.ranges.home().controller.dispose(); } catch (e) { endFault = e; }
+    Task.close(queue);
+    Task.ended(writing);
+    output.dispose();
+    closeDevice(mounted.device);
+    if (failure.load() !== "") { throw failure.load(); }
+    if (endFault !== undefined) { throw endFault; }
+    if (faulted !== "") { throw faulted; }
+    return true;
+}

@@ -1,0 +1,347 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Tables: writes by the serial writer at commit, and schema changes.
+import {sort} from "vok/collections";
+import {Value, Schema} from "@vok/model/value";
+import {diskOf, nowhere} from "@vok/storage/disk";
+import * as Task from "vok/task";
+import {TableStats, ColumnStats, SAMPLE_ROWS, columnStats, stale} from "./stats.vok";
+import {
+    INF,
+    Secondary,
+    newSecondary,
+    Table,
+    tableOfImage,
+    emptyDelta,
+    searched,
+    newTable,
+    StatsSample,
+    Analyzed,
+    columnProjection,
+    Part,
+    Visible
+} from "./table.vok";
+
+/** Writes a row (values already of the column types) as the current version from `ts`, ending the key's previous current
+ * version, which the new one names as its prev: the location of the version it ended, or -1 when the key had none. */
+export function Table.put(self: mut Table, row: Vec<Value>, ts: i64): i64 {
+    // One descent of the primary tree puts the new version and finds the one it replaces (locate, then index, encoded
+    // the key and read its path twice for each SET).
+    const key = self.keyOf(row); const r = self.delta.rows;
+    const k = self.treeKey(key); const loc = self.primary.swap(k, r);
+    let old: i64 = -1;
+    if (loc !== undefined) { old = loc; } else { if (self.runs.length > 0) { old = self.runLocate(key); } }
+    return self.putAfter(row, key, ts, old);
+}
+/** The rest of a put once the key's entry names the new version R (Table.put): the old version ends, the new one is added.
+ * The location of the version it ended, or -1 when OLD was not current. */
+function Table.putAfter(self: mut Table, row: Vec<Value>, key: Value, ts: i64, old: i64): i64 {
+    const r = self.delta.rows;
+    self.advanceKey(key);
+    let ended: i64 = -1;
+    // The old row is read only for the indexes it leaves: without any, an UPDATE decoded the whole row for nothing.
+    if (old >= 0 && self.endAt(old) === INF) {
+        if (self.secondary.length > 0) { self.touchLeft(self.rowAt(old), row, ts); }
+        self.setEnd(old, ts);
+        ended = old;
+    }
+    self.appendVersion(row, ts, INF, old);
+    self.indexRow(row, r, ts);
+    self.lastWrite = ts;
+    self.changed += 1;
+    return ended;
+}
+/** Ends the current version of `key` at `ts`: its location, or -1 when there is none. */
+export function Table.remove(self: mut Table, key: Value, ts: i64): i64 {
+    const loc = self.locate(key);
+    if (loc < 0 || self.endAt(loc) !== INF) { return -1; }
+    if (self.secondary.length > 0) { self.touchIndexes(self.rowAt(loc), ts); }
+    self.setEnd(loc, ts);
+    self.lastWrite = ts;
+    self.changed += 1;
+    return loc;
+}
+/** `want` distinct positions below `total` in increasing order (`at`), and which of them start a run (`head`): all when want
+ * is total, else sampled through the SDK generator, seeded by total so estimates repeat. */
+type Positions = { at: Vec<i64>; head: Vec<bool>; };
+function samplePositions(total: i64, want: i64): Positions {
+    let out: Vec<i64> = [];
+    if (want >= total) { for (const i of range(0, total)) { out.push(i); } return { at: out, head: [] }; }
+    // Runs of SAMPLE_RUN consecutive rows from random starts, as PostgreSQL samples pages and then their rows: a compressed
+    // text column decodes a frame of strings for any row it gives, and 30,000 single rows touched nearly every frame of a
+    // wide column (half of a start of 1,090 segments).
+    let rng = new Random(u64(total) ^ 11400714819323198485u);
+    let drawn: Vec<i64> = []; let starts = new Map<i64, bool>();
+    for (const i of range(0, (want + SAMPLE_RUN - 1) / SAMPLE_RUN)) {
+        const start = rng.below(total); starts.set(start, true);
+        for (const j of range(0, SAMPLE_RUN)) { if (start + j < total) { drawn.push(start + j); } }
+    }
+    drawn.sort((a, b) => { return a < b; });
+    let head: Vec<bool> = [];
+    for (const v of drawn) {
+        if (out.length === 0 || out[out.length - 1] !== v) { out.push(v); head.push(starts.has(v)); }
+    }
+    return { at: out, head: head };
+}
+/** Whether the statistics are missing or no longer describe the table (stale). */
+export function Table.statsStale(self: Table): bool { return stale(self.stats, self.changed, self.storedRows()); }
+/** The rows the statistics counted; 0 without statistics. */
+export function Table.statsRows(self: Table): i64 {
+    const s = self.stats;
+    if (s !== undefined) { return i64(s.rows); } else { return 0; }
+}
+/** The segments a statistics sample comes from. */
+const ANALYZE_PARTS: i64 = 16;
+/** The consecutive rows a statistics sample takes from each place it draws (samplePositions). */
+const SAMPLE_RUN: i64 = 32;
+/** The least time between two statistics a table takes aside (Table.analyzeAside). */
+const ANALYZE_ASIDE_MS: i64 = 10000;
+/** COUNT of SAMPLED rows scaled to ALL. */
+function scaled(count: i64, all: i64, sampled: i64): i64 {
+    if (sampled <= 0 || sampled >= all) { return count; }
+    return i64(f64(count) * f64(all) / f64(sampled));
+}
+/** Takes the statistics from a sample of the rows `snapshot` sees: SAMPLE_ROWS of them at random
+ * (evenly spaced ones see only a few values of a column that repeats with a period, g % 10 at a
+ * step of 6.67 three), or all when fewer. */
+export function Table.analyze(self: mut Table, snapshot: i64): void {
+    self.stats = statsOf(self.sample(snapshot));
+    self.changed = 0;
+    self.analyzing = undefined;
+}
+/** Takes the statistics of the rows SNAPSHOT sees on a thread of their own, for the engine's thread to install at a later
+ * call (Engine.analyzeStale): a sort of each sampled column was most of a tick that analyzed a growing KV table. The
+ * rows changed until they are installed count toward the next statistics. False while the last ones are not ready. */
+export function Table.analyzeAside(self: mut Table, snapshot: i64, folder: string): bool {
+    const cell2 = self.analyzing;
+    if (cell2 !== undefined) {
+        const done = cell2.load();
+        if (done === undefined) { return false; } else {
+            // The changes a sample took count until its statistics are in: a checkpoint between the two kept the old
+            // statistics with no change counted, and after a restart TPC-H's 6M lineitem rows planned with the statistics of
+            // their empty table, never taken again. A failed sample keeps the old statistics and runs again at the next call.
+            if (done.stats !== undefined) {
+                self.stats = done.stats; self.changed = self.changed > done.changed ? self.changed - done.changed : 0;
+            } else {
+                self.analyzedAt = 0;
+            }
+            self.analyzing = undefined;
+        }
+    }
+    if (!self.statsStale()) { return true; }
+    // Statistics a table has are retaken at most every ANALYZE_ASIDE_MS, as PostgreSQL's autovacuum naptime spaces them.
+    const now = Task.now();
+    if (self.stats !== undefined && self.analyzedAt > 0 && now - self.analyzedAt < ANALYZE_ASIDE_MS) { return true; }
+    self.analyzedAt = now;
+    // The sample is taken there too, from the table's image as a read view shares it (no copy of rows): the visible rows
+    // of a growing delta were a seventh of the engine's thread under redis-benchmark SET.
+    const image = self.image(); if (image === undefined) { self.analyze(snapshot); return true; }
+    // Without the folder (an engine opened outside the server) a cold segment would read through the engine's handle on
+    // the other thread, fault 14 there: each sample failed, and the table never took statistics.
+    if (folder === "" && self.onDisk()) { self.analyze(snapshot); return true; }
+    const shared = image;
+    const taking = self.changed;
+    const ready = Task.cell<Option<Analyzed>>(undefined);
+    // Its cold segments read through its own handle of FOLDER: the engine's are fault 14 there. The sample runs on a thread
+    // that the outer one joins: a fault (R011 at the memory limit) ends the inner thread, and READY says the table has no new
+    // statistics. A fault of a lone thread left READY empty, and the table never took statistics again. (A task spawned in
+    // the thread, joined there, made each sample start a scheduler: tests/db/sql.test.vok ran past its time.)
+    Task.thread((): i64 => {
+        try {
+            const stats = Task.thread((): TableStats => {
+                // No folder: nothing of the table is on disk (onDisk above), and no file is read.
+                if (folder === "") { return statsOf(tableOfImage(shared, nowhere(), []).sample(snapshot)); }
+                const own = sys.directory(folder);
+                const stats = statsOf(tableOfImage(shared, diskOf(own), []).sample(snapshot)); own.dispose();
+                return stats;
+            }).join(); ready.store({ stats: stats, changed: taking });
+        } catch (f) {
+            // Its report is printed: a sample that faulted every time left a table with no statistics and no word of why.
+            console.log(`vokdb: a statistics sample ended in a fault; the table keeps its statistics: ${f.described()}`);
+            ready.store({ stats: undefined, changed: taking });
+        }
+        return 0;
+    }); self.analyzing = ready; return true;
+}
+/** The statistics of SAMPLE: each column's on a core of its own (ClickBench's 105 ran on the commit's thread). */
+function statsOf(sample: StatsSample): TableStats {
+    const held = sample.columns; const counted = sample.rows;
+    return { rows: f64(
+        counted
+    ), stored: f64(
+        sample.stored
+    ), columns: Task.parallel(held.length, (c: i64): ColumnStats => {
+        return columnStats(held[c], sample.heads, counted, sample.drawn);
+    }) };
+}
+/** SAMPLE_ROWS of the rows SNAPSHOT sees, each column apart (Table.analyze). */
+export function Table.sample(self: Table, snapshot: i64): StatsSample {
+    // The sample comes from ANALYZE_PARTS segments spread over the table and the delta: drawn from every segment, it read
+    // every column of a table larger than memory back from its files (each open and each 10% of change). Rows still
+    // count over all of them.
+    const all = self.parts();
+    let parts: Vec<Part> = [];
+    let segments: i64 = 0;
+    for (const p of all) { if (p.id !== 0) { segments += 1; } }
+    let nth: i64 = 0;
+    for (const p of all) {
+        if (p.id === 0 || segments <= ANALYZE_PARTS || (nth * ANALYZE_PARTS) % segments < ANALYZE_PARTS) {
+            parts.push(p);
+        }
+        if (p.id !== 0) { nth += 1; }
+    }
+    let rowsAll: i64 = 0;
+    for (const p of all) { rowsAll += p.rows; }
+    let rowsSampled: i64 = 0;
+    for (const p of parts) { rowsSampled += p.rows; }
+    let seen: Vec<Visible> = [];
+    let total: i64 = 0;
+    for (const p of parts) {
+        const v = p.visible(snapshot);
+        seen.push(v);
+        if (v.all) { total += p.rows; } else { total += v.rows.length; }
+    }
+    let want = SAMPLE_ROWS;
+    if (total < want) { want = total; }
+    const width = self.schema.columns.length;
+    // The sampled rows of each part, then each column read from them into a local vector (a
+    // push into samples[c] of a Vec<Vec<Value>> copied it: 3.8 s for 30,000 rows of three columns).
+    const positions = samplePositions(total, want); const picks = positions.at;
+    let rowsOf: Vec<Vec<u32>> = [];
+    let k: i64 = 0; let before: i64 = 0;
+    for (const i of range(0, parts.length)) {
+        let count = seen[i].rows.length;
+        if (seen[i].all) { count = parts[i].rows; }
+        let rows: Vec<u32> = [];
+        while (k < picks.length && picks[k] < before + count) {
+            let r = picks[k] - before;
+            if (!seen[i].all) { r = i64(seen[i].rows[r]); }
+            rows.push(u64(r));
+            k += 1;
+        }
+        rowsOf.push(rows);
+        before += count;
+    }
+    let samples: Vec<Vec<Value>> = [];
+    for (const c of range(0, width)) {
+        const ty = self.schema.columns[c].ty;
+        let sample: Vec<Value> = [];
+        for (const i of range(0, parts.length)) {
+            const column = parts[i].rowsOf(c, rowsOf[i]);
+            for (const at of range(0, rowsOf[i].length)) { sample.push(column.value(at, ty)); }
+        }
+        samples.push(sample);
+    }
+    return {
+        columns: samples, heads: positions.head, rows: scaled(total, rowsAll, rowsSampled), drawn: total, stored: rowsAll
+    };
+}
+/** A version appended to the delta; PREV is the location of the version it replaced (-1 for none). */
+function Table.appendVersion(self: mut Table, row: Vec<Value>, begin: i64, end: i64, prev: i64): void {
+    self.delta.appendRow(self.schema, row, begin, end, prev); self.advancePrimaryRevision();
+}
+/** Whether A and B have the same key columns and the same indexes on the same columns. */
+function sameIndexing(a: Schema, b: Schema): bool {
+    if (a.keys.length !== b.keys.length || a.indexes.length !== b.indexes.length) { return false; }
+    for (const i of range(0, a.keys.length)) { if (a.keys[i] !== b.keys[i]) { return false; } }
+    for (const i of range(0, a.indexes.length)) {
+        const x = a.indexes[i]; const y = b.indexes[i];
+        if (
+            x.name !== y.name || x.unique !== y.unique || x.method !== y.method || x.columns.length !== y.columns.length
+        ) {
+            return false;
+        }
+        for (const j of range(0, x.columns.length)) { if (x.columns[j] !== y.columns[j]) { return false; } }
+    }
+    return true;
+}
+/** The same rows under `schema` (columns added at the end read `fill`; indexes added or
+ * dropped), keeping every version and timestamp. */
+export function Table.reshape(self: Table, schema: Schema, ts: i64): Table {
+    if (schema.columns.length < self.schema.columns.length) {
+        const projected = self.projected(schema, ts); if (projected !== undefined) { return projected; }
+    }
+    if (schema.columns.length === self.schema.columns.length) {
+        // Index and name changes keep the physical columns and every MVCC version.
+        let kept = self;
+        let sameKeys = schema.keys.length === self.schema.keys.length;
+        if (sameKeys) {
+            for (const i of range(0, schema.keys.length)) {
+                if (schema.keys[i] !== self.schema.keys[i]) { sameKeys = false; }
+            }
+        }
+        // A run is ordered by its old key; a new key must index every row instead of searching that order.
+        if (!sameKeys) { kept.runs = []; kept.runOrder = []; kept.runReach = []; }
+        kept.schema = schema;
+        kept.lastWrite = ts;
+        kept.secondary = [];
+        kept.textIndexed = searched(schema);
+        for (const x of schema.indexes) {
+            if (x.method !== "btree") { continue; }
+            const at = self.secondaryNamed(x.name);
+            if (at >= 0) { let ix = self.secondary[at]; ix.def = x; kept.secondary.push(ix); }
+            else { kept.secondary.push(new Secondary(x)); }
+        }
+        kept.reindex()!;
+        return kept;
+    }
+    // Columns added at the end keep the keys, the indexes and every row's place, so the indexes stay: a read of a table its
+    // transaction reshaped takes it once a block (Engine.contextTable), and rebuilding them each time took 2.8 s for 20,000 rows.
+    if (self.schema.columns.length < schema.columns.length && sameIndexing(self.schema, schema)) {
+        let kept = self;
+        kept.schema = schema; kept.lastWrite = ts; kept.delta = emptyDelta();
+        kept.stats = undefined; kept.analyzing = undefined; kept.analyzedAt = 0; kept.changed = 0;
+        for (const r of range(0, self.delta.rows)) {
+            let row = self.rowAt(r);
+            while (row.length < schema.columns.length) { row.push(schema.columns[row.length].fill); }
+            kept.appendVersion(row, self.beginAt(r), self.endAt(r), self.prevAt(r));
+        }
+        return kept;
+    }
+    let t = new Table(schema);
+    t.nextKey = self.nextKey;
+    t.lastWrite = ts;
+    for (const p of range(0, self.segments.length)) {
+        const s = self.segments[p];
+        t.positions.set(s.id, t.segments.length);
+        t.segments.push(s);
+        t.ends.push(self.ends[p]);
+        t.minEnd.push(self.minEnd[p]);
+        t.prevs.push(self.prevs[p]);
+    }
+    for (const r of range(0, self.delta.rows)) {
+        let row = self.rowAt(r);
+        while (row.length < schema.columns.length) { row.push(schema.columns[row.length].fill); }
+        t.appendVersion(row, self.beginAt(r), self.endAt(r), self.prevAt(r));
+    }
+    for (const i of range(0, t.secondary.length)) {
+        const j = self.secondaryNamed(t.secondary[i].def.name);
+        if (j >= 0) { t.secondary[i].changed = self.secondary[j].changed; }
+    }
+    t.reindex()!;
+    return t;
+}
+function Table.projected(self: Table, schema: Schema, ts: i64): Option<Table> {
+    const keep = columnProjection(self.schema, schema);
+    if (keep.length !== schema.columns.length) { return undefined; }
+    if (schema.keys.length !== self.schema.keys.length) { return undefined; }
+    for (const i of range(0, schema.keys.length)) { if (keep[schema.keys[i]] !== self.schema.keys[i]) { return undefined; } }
+    let secondary: Vec<Secondary> = [];
+    for (const index of schema.indexes) {
+        if (index.method !== "btree") { continue; }
+        const at = self.secondaryNamed(index.name); if (at < 0) { return undefined; }
+        let held = self.secondary[at]; held.def = index; secondary.push(held);
+    }
+    let out = self; out.schema = schema; out.lastWrite = ts; out.secondary = secondary;
+    out.stats = undefined; out.analyzing = undefined; out.analyzedAt = 0; out.changed = 0;
+    out.textIndexed = searched(schema); out.delta = emptyDelta();
+    for (const at of range(0, self.segments.length)) { out.segments[at] = self.segments[at].projected(keep); }
+    for (const r of range(0, self.delta.rows)) {
+        const row = self.rowAt(r); let values: Vec<Value> = []; for (const c of keep) { values.push(row[c]); }
+        out.delta.appendRow(schema, values, self.beginAt(r), self.endAt(r), self.prevAt(r));
+    }
+    out.advancePrimaryRevision(); return out;
+}
+
+// ---- parts: what scans read ---------------------------------------------------------------

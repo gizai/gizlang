@@ -1,0 +1,775 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Writes: bulk loads and rewrites in chunks.
+import {BULK_LOADS} from "../core/metrics.vok";
+import {I64_MAX} from "vok/math";
+import * as Memory from "vok/memory";
+import {Value, Type, keyValue} from "@vok/model/value";
+import {Engine, StorageContext, Op, ChunkedTx, operationBatch, operationWireSize} from "../core/engine.vok";
+import {DbError, dbError, ErrorKind, hasReason, withCleanup, CHUNKED_KEY_TWICE, memoryError} from "@vok/model/error";
+import {NO_ROOM} from "../core/segment.vok";
+import {From, Expr, Statement, expr, columnRef, select} from "@vok/model/sql/ast";
+import {
+    truth,
+    kept,
+    assign,
+    assignment,
+    Assignment,
+    keeps,
+    assignAs,
+    keepsInt,
+    KEEP_DATE,
+    KEEP_TIMESTAMP,
+    KEEP_INT4,
+    KEEP_INT2
+} from "@vok/model/sql/types/types";
+import {X, Ctx, evalRow, CALL, overdue} from "./exec/vm.vok";
+import {Rows, cell, batchRows, Batch} from "@vok/model/sql/batch";
+import {out} from "./exec/plan.vok";
+import {binder} from "./bind.vok";
+import {} from "./exec/exec.vok";
+import {Data, emptyData} from "./exec/execenv.vok";
+import {StatementBacking} from "./exec/stored.vok";
+import {Conn, noRows, SourceStream} from "./conn.vok";
+import {Table} from "../core/table.vok";
+import {Fk, foreignKeys, referencing} from "./catalog/keys.vok";
+import {Column, builder} from "@vok/model/core/column";
+import {parallel, contained} from "vok/task";
+import {decFloat} from "@vok/model/decimal";
+import {CopyPage, CopyFields, Converted, pageOf, copyFieldsOf} from "./copy.vok";
+import {ResourcePolicy} from "@vok/storage/disk";
+import {} from "./select.vok";
+import {} from "./liveview.vok";
+import {BulkConflict, columnsRow, copyParts} from "./foreignkey.vok";
+import {hasGenerated, generatedPage, generatedRow} from "./write.vok";
+
+/** A load through one chunked transaction: each chunk of rows is one WAL group record, applied
+ * to the group's own copy of the tables, and the commit publishes them all at once. A crash before the
+ * commit leaves no row visible. The rows come from the sealed COPY input (`copied`), else from
+ * `rows` then `data`. None when the table cannot take a chunked load now (the row path then runs). */
+export function Conn.bulkLoad(
+    self: mut Conn,
+    e: mut Engine,
+    t: Table,
+    targets: Vec<i64>,
+    given: Vec<Vec<Value>>,
+    data: mut Data,
+    copied: bool,
+    checks: Vec<X>,
+    fks: Vec<Fk>,
+    ctx: Ctx,
+    conflict: Option<BulkConflict>,
+    stream: mut Option<SourceStream>,
+    backing: mut StatementBacking
+): Option<Rows> throws DbError {
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            // After TRUNCATEs of empty tables the group starts from a transaction of its own, and their drops and definitions,
+            // which change nothing, end with the explicit one (truncatedEmpty); so after a few rows put into other tables, which
+            // go into the group at the COMMIT (putsElsewhere).
+            const fresh = self.truncatedEmpty(e)
+                || (self.explicit && self.tx.ops.length > 0 && self.putsElsewhere([t.schema.name]));
+            let source = self.tx;
+            if (fresh) { source = e.beginWrite(); }
+            let begun: ChunkedTx | undefined = undefined;
+            try { begun = e.beginChunkedWithContext(source, t.schema.name, storage, policy); } catch {}
+            // The explicit transaction stays the session's while the load runs (its reads and pin), and ends with it.
+            if (fresh && begun === undefined) { e.abandon(source); }
+            if (begun === undefined) {
+                backing = {
+                    kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
+                };
+                return undefined;
+            }
+            let group = begun;
+            group.deferred = self.explicit;
+            const isolation = self.tx.isolation;
+            let count: i64 = 0;
+            let outcome: Option<Rows> = undefined;
+            let failure: DbError | undefined = undefined;
+            try {
+                count = self.bulkChunks(
+                    e, storage, policy, group, t, targets, given, data, copied, stream, checks, fks, ctx, conflict
+                );
+            } catch (error) {
+                // A failed abort or release rides on the error (withCleanup); dropped, a group stayed open.
+                failure = error;
+                try {
+                    if (e.failed === "") { e.abortChunkedWithContext(group, storage); }
+                    else { e.releaseStoppedChunkedWithContext(group, storage); }
+                } catch (cleanupError) { failure = withCleanup(error, cleanupError.message); }
+            }
+            if (failure === undefined) {
+                if (count > 0) { e.metrics.add(BULK_LOADS, 1); }
+                try {
+                    if (count === 0) {
+                        e.abortChunkedWithContext(group, storage);
+                        outcome = noRows();
+                    }
+                    // In an explicit transaction the load waits for the COMMIT (Conn.staged), which writes it as one group.
+                    else if (group.deferred) {
+                        const load = e.stagedOfChunked(group, storage);
+                        // The staged loads' builds and syncs run on into the statements after this one (settleStaged).
+                        let held = self.staged;
+                        held.push(load);
+                        self.changes = count;
+                        try { e.settleStaged(held, false); } finally { self.staged = held; }
+                        let rows = noRows();
+                        rows.affected = count;
+                        outcome = rows;
+                    }
+                    else {
+                        outcome = self.commitChunks(e, group, storage, t, count);
+                    }
+                } catch (error) { failure = error; }
+            }
+            // The chunked commit closed this transaction; the statement's own commit then has nothing to do. A staging group closed
+            // the explicit transaction's registration too: it goes on at a new snapshot, as READ COMMITTED's next statement would.
+            // Rows the transaction put into tables it truncated stay its own until the COMMIT writes them with the load.
+            try {
+                if (fresh && self.putTables().length > 0) {} else {
+                    if (fresh) { e.abandon(self.tx); }
+                    self.tx = e.begin();
+                    self.tx.isolation = self.isolation;
+                    if (group.deferred) { self.tx.isolation = isolation; }
+                }
+            } finally {
+                backing = {
+                    kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
+                };
+            }
+            if (failure !== undefined) { throw failure; }
+            return outcome;
+        }
+    }
+}
+/** The most rows a load's chunk holds, one key run (DuckDB's row group is 122,880). */
+const CHUNK_ROWS: i64 = 131072;
+/** Whether every value of COL, a column of type FROM, goes into a column of type TO as it is (keeps K; kept): the same type,
+ * stored as that type is, and a column that takes any value of it. */
+function passesWhole(col: Column, from: Type, to: Type, k: i64): bool {
+    if (from !== to) { return false; }
+    switch (col.kind) {
+        case "int": {
+            return (k === 1 && to.kind === "int")
+                || (k === 4 && to.kind === "boolean")
+                || k === KEEP_DATE
+                || k === KEEP_TIMESTAMP;
+        }
+        case "float": { return k === 2; }
+        case "text": { return k === 3; }
+        case "decimal": { return k === 5; }
+        case "blob": { break; } case "vector": { break; } case "mixed": { break; }
+    }
+    return false;
+}
+/** Rows FROM to TO of a source batch: a part of a load converted on one core (Conn.bulkChunks). */
+type SourcePart = { batch: Batch; from: i64; to: i64; };
+/** The source rows a load gathers before it converts them, a part a core (Conn.bulkChunks). */
+const GATHER_ROWS: i64 = 65536;
+/** The load's rows, converted as the row path converts them, staged in chunks that fit the staging
+ * credit of one statement. A keyed table's chunk probes its keys at once (Engine.chunkedHoldsAny)
+ * and refuses a key a row holds, as the row path's read does. Returns the row count. */
+function Conn.bulkChunks(
+    self: mut Conn,
+    e: mut Engine,
+    storage: mut StorageContext,
+    policy: ResourcePolicy,
+    group: mut ChunkedTx,
+    t: Table,
+    targets: Vec<i64>,
+    values: Vec<Vec<Value>>,
+    data: mut Data,
+    copied: bool,
+    stream: mut Option<SourceStream>,
+    checks: Vec<X>,
+    fks: Vec<Fk>,
+    ctx: Ctx,
+    conflict: Option<BulkConflict>
+): i64 throws DbError {
+    const name = t.schema.name;
+    const key = t.schema.keys[0];
+    const hidden = t.schema.columns[key].declared === "ROWID";
+    let next: i64 = 1;
+    for (const table of group.tables) { if (table.schema.name === name) { next = table.nextKey; } }
+    // Rows staged for this transaction's COMMIT before (Conn.staged) hold the ROWIDs after the counter.
+    if (hidden && group.deferred) {
+        for (const load of self.staged) { if (load.table === name) { next += load.rows; } }
+    }
+    // The rows a streaming COPY's last batch carried (CopyInput.carry) start this one's chunk; their ROWIDs are given.
+    let carried: Vec<CopyPage>= [];
+    if (copied) {
+        let cursor = Memory.take(self.copied!);
+        carried = cursor.carry;
+        cursor.carry = [];
+        Memory.store(self.copied!, cursor);
+    }
+    if (hidden) { for (const p of carried) { next += p.rows; } }
+    let keep: Vec<i64>= [];
+    let assigning: Vec<Assignment>= [];
+    for (const c of targets) {
+        keep.push(keeps(t.schema.columns[c], self.dialect));
+        assigning.push(assignment(t.schema.columns[c], self.dialect));
+    }
+    // Staging holds about 256 bytes of builder state for each row besides its delta and key.
+    let chunkRows = policy.queryBytes / 1024;
+    if (chunkRows > policy.queryRows) { chunkRows = policy.queryRows; }
+    if (chunkRows > CHUNK_ROWS) { chunkRows = CHUNK_ROWS; }
+    const chunkBytes = policy.queryBytes / 16;
+    // A chunk also ends at chunkBytes of input, what staging holds. Its encoded segment is its WAL frame, a third of the input
+    // for ClickBench's hits; one past a frame is staged as two runs (Engine.stageFreshAdmitted). Bounded by half a frame of input,
+    // hits loaded as runs of 44K rows.
+    let wal: i64 = 0; const chunkWire = chunkBytes;
+    let settled = conflict;
+    const p2 = conflict;
+    if (p2 !== undefined) {
+        let plan = p2; plan.checks = checks; plan.ctx = ctx; settled = plan;
+    }
+    // A load's rows become columns where they are converted: a COPY batch's on the core that parsed each part, other input
+    // on a part a core. Each row's Values were made on those cores, then gathered, shared, staged and freed on the load's
+    // one thread, which held 80% of a 1M-row ClickBench COPY (PostgreSQL converts a COPY on one core).
+    const schema = t.schema; const dialect = self.dialect; const keeps = keep; const assigns = assigning;
+    const generating = hasGenerated(checks);
+    let targetOf: Vec<i64>= new Array(schema.columns.length).fill(-1);
+    for (const j of range(0, targets.length)) { targetOf[targets[j]] = j; }
+    const column = targetOf;
+    let unnamed: i64 = 0;
+    for (const j of targetOf) { if (j < 0) { unnamed += 1; } }
+    let sized = 8 + unnamed;
+    if (hidden) { sized += 10; }
+    const base = sized;
+    // A part a COPY parse read with spans converts each field from its bytes (CopyFields.value), with no row of Values.
+    // A part of a source batch (FROM) converts its rows LO..HI. A column of the target's type whose values all go in as they
+    // are (passesWhole) goes over as its range: a Value for each cell, made and stored again, was most of an INSERT ... SELECT.
+    const convertFrom = (part: CopyFields, from: Batch | undefined, lo: i64, hi: i64): CopyPage throws DbError => {
+        const input = part.values; const spanned = part.rows > 0; let n = input.length; if (spanned) { n = part.rows; }
+        if (from !== undefined) { n = hi - lo; }
+        if (!spanned && from === undefined) {
+            for (const fields of input) {
+                if (fields.length !== targets.length) {
+                    throw dbError(
+                        { kind: "query", cause: { kind: "bad_copy" } },
+                        `COPY row has ${fields.length} fields for ${targets.length} columns`
+                    );
+                }
+            }
+        }
+        // A column no target names is NULL, a wire byte; a hidden ROWID, numbered after, takes at most ten.
+        let sizes: Vec<i64>= new Array(n).fill(base); let columns: Vec<Column>= [];
+        for (const c of range(0, schema.columns.length)) {
+            let b = builder(schema.columns[c].ty); const j = column[c];
+            if (j < 0) {
+                if (n > 0 && !schema.columns[c].nullable && schema.columns[c].declared !== "ROWID") {
+                    throw dbError(
+                        { kind: "null" }, `NOT NULL constraint failed: ${schema.name}.${schema.columns[c].name}`
+                    );
+                }
+                for (const i of range(0, n)) { b.add({ kind: "null" }); }
+            }
+            else {
+                if (from !== undefined && passesWhole(from.cols[j], from.types[j], schema.columns[c].ty, keeps[j])) {
+                    const whole = from.cols[j].range(lo, hi);
+                    if (!schema.columns[c].nullable && whole.hasNull()) {
+                        throw dbError(
+                            { kind: "null" }, `NOT NULL constraint failed: ${schema.name}.${schema.columns[c].name}`
+                        );
+                    }
+                    whole.addWireSizes(schema.columns[c].ty, sizes);
+                    columns.push(whole);
+                    continue;
+                }
+                // A decimal column goes to a double column (k 2) as plainValue gives each value, its nearest double: the
+                // assign of each value was a tenth of an INSERT ... SELECT whose five float columns were computed as numeric.
+                if (
+                    from !== undefined
+                        && keeps[j] === 2
+                        && !assigns[j].real
+                        && schema.columns[c].ty.kind === "float"
+                        && from.cols[j].kind === "decimal"
+                ) {
+                    const src = from; let out: Vec<f64> = new Array(n).fill(0.0); let nulls = b"";
+                    for (const i of range(0, n)) {
+                        const matched = cell(src, j, lo + i);
+                        switch (matched.kind) {
+                            case "decimal": { const d = matched.d; out[i] = decFloat(d); break; }
+                            case "null": {
+                                if (!schema.columns[c].nullable) {
+                                    throw dbError(
+                                        { kind: "null" },
+                                        `NOT NULL constraint failed: ${schema.name}.${schema.columns[c].name}`
+                                    );
+                                }
+                                if (nulls.length === 0) { nulls = new Array(n).fill(0u); }
+                                nulls[i] = 1u; break;
+                            }
+                            case "int": { const x = matched.v; out[i] = f64(x); break; }
+                            case "float": { const x = matched.v; out[i] = x; break; }
+                            case "text": { break; }
+                            case "boolean": { break; }
+                            case "vector": { break; }
+                            case "blob": { break; }
+                            case "temporal": { break; }
+                        }
+                    }
+                    const floats: Column = { kind: "float", values: out, nulls };
+                    floats.addWireSizes(schema.columns[c].ty, sizes);
+                    columns.push(floats);
+                    continue;
+                }
+                // A field of a part with spans goes to an integer or text column from its bytes when it is kept as it is.
+                const k = keeps[j];
+                const ints = spanned && keepsInt(k) && schema.columns[c].ty.kind === "int";
+                const texts = spanned && k === 3 && schema.columns[c].ty.kind === "text";
+                const floats = spanned && k === 2 && schema.columns[c].ty.kind === "float";
+                // An integer column's fields go a column at once (CopyFields.ints), and a text column's codes (CopyFields.textCodes);
+                // the others, by value below.
+                let parsed: Vec<i64> = []; let misses: Vec<i64> = []; let m: i64 = 0;
+                if (ints) { part.ints(j, k === KEEP_INT4 ? 4 : k === KEEP_INT2 ? 2 : 8, parsed, misses); }
+                if (texts) { part.textCodes(j, b, parsed); }
+                if (ints && misses.length === 0) { b.addInts(parsed); }
+                else {
+                    for (const i of range(0, n)) {
+                        if (ints) {
+                            if (m < misses.length && misses[m] === i) {
+                                m += 1;
+                            } else {
+                                b.addInt(parsed[i]);
+                                continue;
+                            }
+                        }
+                        else if (texts) {
+                            if (parsed[i] >= 0) {
+                                b.addCode(parsed[i]);
+                                continue;
+                            }
+                        }
+                        else if (floats) {
+                            const x = part.float(i, j);
+                            if (x !== undefined) {
+                                b.addFloat(x);
+                                continue;
+                            }
+                        }
+                        let v: Value = { kind: "null" };
+                        if (spanned) {
+                            v = part.value(i, j);
+                        } else if (from !== undefined) {
+                            v = cell(from, j, lo + i);
+                        }
+                        else { v = input[i][j]; }
+                        if (!kept(v, keeps[j])) { v = assignAs(v, schema.columns[c], assigns[j], dialect); }
+                        if (v.isNull() && !schema.columns[c].nullable) {
+                            throw dbError(
+                                { kind: "null" }, `NOT NULL constraint failed: ${schema.name}.${schema.columns[c].name}`
+                            );
+                        }
+                        b.add(v);
+                    }
+                }
+            }
+            // Each row's wire bytes, a column at once: valueWireSize a cell was 4% of a ClickBench load.
+            const built = b.finish(false);
+            if (j >= 0) { built.addWireSizes(schema.columns[c].ty, sizes); }
+            columns.push(built);
+        }
+        let keys: Vec<Value>= [];
+        if (!hidden) {
+            for (const r of range(0, n)) {
+                let vs: Vec<Value>= [];
+                for (const k of schema.keys) { vs.push(columns[k].value(r, schema.columns[k].ty)); }
+                keys.push(keyValue(vs));
+            }
+        }
+        return {columns: columns, keys: keys, sizes: sizes, rows: n};
+    };
+    const convert = (part: CopyFields): Converted => {
+        try { return { kind: "page", page: convertFrom(part, undefined, 0, 0) }; }
+        catch (error) { return { kind: "failed", error }; }
+    };
+    let pending = carried;
+    let rows: i64 = 0;
+    for (const p of carried) { rows += p.rows; for (const size of p.sizes) { wal += size; } }
+    // The count is the rows this statement stages: a batch's rows carried to the next one count there. Counted where they
+    // were parsed, a CopyDone that staged only carried rows counted none, and its load was aborted (bulkLoad).
+    let count = rows;
+    let given = values;
+    let batch: i64 = 0;
+    let drained = false;
+    let streamed = false;
+    while (true) {
+        // One batch of input: the next COPY batch, else the given rows once, else one batch of data.
+        let converted: Vec<Converted> = [];
+        if (copied) {
+            let cursor = Memory.take(self.copied!);
+            // An input still streaming gives one batch a call: the next batch parses on its own thread while the server
+            // reads the frames after it. A second pull waited for that parse, and no frame was read meanwhile (a third of a
+            // 2M-row ClickBench load).
+            let parts: Option<Vec<Converted>> = undefined;
+            try { parts = cursor.nextPages(convert); } finally {
+                streamed = cursor.open();
+                Memory.store(self.copied!, cursor);
+            }
+            if (parts === undefined) { break; }
+            converted = parts;
+        }
+        else {
+            // The given rows, or batches whose rows each part takes as values on its own core. A stored source yields
+            // batches of its output credit: converted one at a time, a 4M-row INSERT ... SELECT ran on one core. Batches
+            // are gathered until each core has a part.
+            let page: Vec<Vec<Value>>= [];
+            let parts: Vec<SourcePart>= [];
+            if (given.length > 0) { page = given; given = []; }
+            else {
+                let gathered: i64 = 0;
+                while (gathered < GATHER_ROWS) {
+                    let more: Batch | undefined = undefined;
+                    if (batch < data.batches.length) {
+                        // A batch read through is let go: the load holds its rows once, as ops.
+                        more = data.batches[batch];
+                        data.batches[batch].cols = []; batch += 1;
+                    }
+                    else if (stream !== undefined && !drained) {
+                        let open = stream;
+                        open.query.scanRows = GATHER_ROWS;
+                        try { more = self.pullSource(e, open, storage); } finally { stream = open; }
+                        if (more === undefined) { drained = true; }
+                    }
+                    if (more === undefined) { break; }
+                    const b = more; const k = copyParts(b.n);
+                    for (const p of range(0, k)) { parts.push({batch: b, from: b.n * p / k, to: b.n * (p + 1) / k}); }
+                    gathered += b.n;
+                }
+                if (parts.length === 0) { break; }
+            }
+            const input = page; const pieces = parts;
+            // The pages are made inside a boundary (Task.contained): they change nothing of the engine, and their builders
+            // are what a load past the memory asks for. A fault there (R011) fails the statement (53200); it ended the
+            // engine's loop, and the server with it (an INSERT ... SELECT of 857,000 groups at a 300 MB limit).
+            try {
+                contained(converted, (out: mut Vec<Converted>): bool => {
+                    if (pieces.length === 0) {
+                        const k = copyParts(input.length); const total = input.length;
+                        out = parallel(k, (p: i64): Converted => {
+                            return convert(copyFieldsOf(input.slice(total * p / k, total * (p + 1) / k)));
+                        });
+                    }
+                    else {
+                        out = parallel(pieces.length, (p: i64): Converted => {
+                            try {
+                                const made = convertFrom(copyFieldsOf([]), pieces[p].batch, pieces[p].from, pieces[p].to);
+                                return { kind: "page", page: made };
+                            } catch (error) { return { kind: "failed", error }; }
+                        });
+                    }
+                    return true;
+                });
+            } catch (fault) {
+                if (fault.code === 11) { throw memoryError(NO_ROOM); }
+                throw dbError({ kind: "internal" }, `a load's pages: ${fault.summary()}`);
+            }
+        }
+        overdue(self.deadline);
+        for (const part of converted) {
+            let page = pageOf(part);
+            if (hidden) {
+                if (page.rows > I64_MAX - next) {
+                    throw dbError({ kind: "limit" }, "integer key sequence exhausted");
+                }
+                let ids: Vec<i64>= new Array(page.rows).fill(0);
+                for (const i of range(0, page.rows)) { ids[i] = next + i; }
+                page.columns[key] = { kind: "int", values: ids, nulls: b"" };
+                next += page.rows;
+            }
+            if (generating) { page = generatedPage(page, checks, t, ctx, dialect); }
+            if (checks.length > 0) {
+                for (const r of range(0, page.rows)) {
+                    const row = columnsRow(page.columns, schema, r);
+                    for (const x of checks) {
+                        if (x.op === CALL && x.s === "\u0001generated") { continue; }
+                        if (truth(evalRow(x, row, ctx)) === 0) {
+                            throw dbError({ kind: "check" }, `CHECK constraint failed: ${t.schema.name}`);
+                        }
+                    }
+                }
+            }
+            // A chunk ends at chunkRows rows, or before its rows' WAL bytes pass chunkWire.
+            let at: i64 = 0;
+            while (at < page.rows) {
+                let end = at;
+                while (end < page.rows) {
+                    const taken = rows + end - at;
+                    if (taken > 0 && (taken >= chunkRows || wal + page.sizes[end] > chunkWire)) { break; }
+                    wal += page.sizes[end];
+                    end += 1;
+                }
+                if (end > at) { pending.push(page.slice(at, end)); rows += end - at; count += end - at; at = end; }
+                if (at < page.rows) {
+                    // Under ON CONFLICT a chunk loads or changes fewer rows than it holds.
+                    const staged = self.stageRegion(e, group, pending, fks, storage, t, settled);
+                    if (settled !== undefined) { count -= rows - staged; }
+                    pending = [];
+                    rows = 0;
+                    wal = 0;
+                }
+            }
+        }
+        if (streamed) { break; }
+    }
+    if (rows > 0) {
+        if (copied && Memory.load(self.copied!).open()) {
+            let cursor = Memory.take(self.copied!);
+            cursor.carry = pending;
+            Memory.store(self.copied!, cursor);
+            count -= rows;
+        }
+        else {
+            const staged = self.stageRegion(e, group, pending, fks, storage, t, settled);
+            if (settled !== undefined) { count -= rows - staged; }
+        }
+    }
+    if (count > 0) { self.lastId = next - 1; } return count;
+}
+/** Commits chunked GROUP of `count` rows of `t`. A failed commit ends the group (Engine.failChunkedWithContext), as it
+ * would otherwise keep the log and fail every later commit. */
+function Conn.commitChunks(
+    self: mut Conn, e: mut Engine, group: mut ChunkedTx, storage: mut StorageContext, t: Table, count: i64
+): Rows throws DbError {
+    try {
+        e.commitChunkedWithContext(group, storage); let rows = noRows();
+        rows.affected = count;
+        self.changes = count;
+        return rows;
+    } catch (error) {
+        let cleanupFailure: DbError | undefined = undefined;
+        try { e.failChunkedWithContext(group, storage); } catch (endError) { cleanupFailure = endError; }
+        let primary: DbError = error;
+        if (hasReason(error, CHUNKED_KEY_TWICE)) { primary = self.uniqueError(t, ""); }
+        if (cleanupFailure !== undefined) { primary = withCleanup(primary, cleanupFailure.message); }
+        throw primary;
+    }
+}
+export function Conn.bulkRewrite(
+    self: mut Conn,
+    e: mut Engine,
+    s: Statement,
+    t: Table,
+    command: string,
+    cols: Vec<i64>,
+    values: Vec<Expr>,
+    checks: Vec<X>,
+    ctx: Ctx,
+    params: Vec<Value>,
+    backing: mut StatementBacking
+): Option<Rows> throws DbError {
+    if (!self.bulkMay(s, t, backing)) { return undefined; }
+    const name = t.schema.name;
+    if ((self.writing(e, name, false)).length > 0 || referencing(e, self.tx, name).length > 0) {
+        return undefined;
+    }
+    let gb = self.binder(e); if ((self.guards(e, t, command, gb)).length > 0) { return undefined; }
+    const fks = foreignKeys(e, self.tx, name);
+    for (const c of cols) {
+        for (const k of t.schema.keys) { if (c === k) { return undefined; } }
+        for (const index of t.schema.indexes) {
+            if (index.unique) { for (const ic of index.columns) { if (ic === c) { return undefined; } } }
+        }
+        for (const fk of fks) { for (const fc of fk.cols) { if (fc === c) { return undefined; } } }
+    }
+    match (backing) {
+        StatementBacking.stored(actor, policy, budget, grant, finite, delivery, construction) => {
+            let storage = actor;
+            let begun: ChunkedTx | undefined = undefined;
+            try { begun = e.beginChunkedWithContext(self.tx, name, storage, policy); } catch {}
+            if (begun === undefined) {
+                backing = {
+                    kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
+                };
+                return undefined;
+            }
+            let group = begun;
+            backing = {
+                    kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
+                };
+            let count: i64 = 0;
+            let outcome: Option<Rows> = undefined;
+            let failure: DbError | undefined = undefined;
+            try {
+                count = self.rewriteChunks(e, s, t, command, cols, values, checks, ctx, params, group, backing);
+            } catch (error) { failure = error; }
+            switch (backing.kind) {
+                case "stored": { const held = backing.actor; storage = held; break; }
+            }
+            if (failure !== undefined) {
+                // A failed abort or release rides on the error (withCleanup); dropped, a group stayed open.
+                const error = failure;
+                try {
+                    if (e.failed === "") { e.abortChunkedWithContext(group, storage); }
+                    else { e.releaseStoppedChunkedWithContext(group, storage); }
+                } catch (cleanupError) { failure = withCleanup(error, cleanupError.message); }
+            } else {
+                try {
+                    if (count === 0) {
+                        e.abortChunkedWithContext(group, storage);
+                        outcome = noRows();
+                    } else {
+                        const rows = self.commitChunks(e, group, storage, t, count);
+                        // A chunked rewrite is a chunked load (pg_stat_vokdb.bulk_loads).
+                        e.metrics.add(BULK_LOADS, 1);
+                        outcome = rows;
+                    }
+                } catch (error) { failure = error; }
+            }
+            // The chunked commit closed this transaction; the statement's own commit then has nothing to do.
+            try {
+                self.tx = e.begin();
+                self.tx.isolation = self.isolation;
+            } finally {
+                backing = {
+                    kind: "stored", actor: storage, policy, budget, grant, finite, delivery, construction
+                };
+            }
+            if (failure !== undefined) { throw failure; }
+            return outcome;
+        }
+    }
+}
+/** The target rows of a bulk rewrite, page by page from their streamed scan, as chunks of puts (UPDATE) or deletes;
+ * the number of rows changed. */
+function Conn.rewriteChunks(
+    self: mut Conn,
+    e: mut Engine,
+    s: Statement,
+    t: Table,
+    command: string,
+    cols: Vec<i64>,
+    values: Vec<Expr>,
+    checks: Vec<X>,
+    ctx: Ctx,
+    params: Vec<Value>,
+    group: mut ChunkedTx,
+    backing: mut StatementBacking
+): i64 throws DbError {
+    const name = t.schema.name; const width = t.schema.columns.length; const deleting = command === "delete";
+    let alias = s.alias;
+    if (alias === "") { alias = name; }
+    let q = select();
+    for (const c of t.schema.columns) {
+        q.items.push({expr: columnRef(alias, c.name), alias: "", text: "", quoted: false});
+    }
+    for (const x of values) { q.items.push({expr: x, alias: "", text: "", quoted: false}); }
+    let target = new From("table");
+    target.name = name;
+    target.alias = s.alias;
+    target.only = true;
+    q.from = [target];
+    q.where = s.where;
+    // The scan reads as `command` (Conn.targetsOf): no SELECT privilege is needed.
+    self.target = name;
+    self.command = command;
+    let first = emptyData([]);
+    let streamed: Option<SourceStream> = undefined;
+    try {
+        const planned = self.queryPlan(e, q, params, backing);
+        streamed = self.openSource(e, planned, params, first, backing);
+    } finally {
+        self.target = "";
+        self.command = "";
+    }
+    let storage: StorageContext | undefined = undefined;
+    let policy: ResourcePolicy | undefined = undefined;
+    match (backing) {
+        StatementBacking.stored(actor, rules, limits, grant, finite, delivery, construction) => {
+            storage = actor;
+            policy = rules;
+        }
+    }
+    let actor = storage!; const rules = policy!;
+    let chunkRows = rules.queryBytes / 1024;
+    if (chunkRows > rules.queryRows) { chunkRows = rules.queryRows; }
+    if (chunkRows > CHUNK_ROWS) { chunkRows = CHUNK_ROWS; }
+    const chunkBytes = rules.queryBytes / 16;
+    const wire = e.chunkBudget(t.schema, rules);
+    const generates = hasGenerated(checks);
+    let wal = 0;
+    let ops = operationBatch();
+    let count = 0;
+    let batch = 0;
+    let failure: DbError | undefined = undefined;
+    while (failure === undefined) {
+        let page: Vec<Vec<Value>>= [];
+        if (batch < first.batches.length) {
+            page = batchRows(first.batches[batch], 0, first.batches[batch].n);
+            first.batches[batch].cols = [];
+            batch += 1;
+        }
+        else if (streamed !== undefined) {
+            let open = streamed;
+            let more: Batch | undefined = undefined;
+            try { more = self.pullSource(e, open, actor); } catch (error) {
+                failure = error;
+            } finally { streamed = open; }
+            if (failure !== undefined || more === undefined) { break; }
+            page = batchRows(more, 0, more.n);
+        }
+        else { break; }
+        for (const row of page) {
+            try { overdue(self.deadline); } catch (error) { failure = error; break; }
+            let op = Op.delete(name, t.keyOf(row));
+            if (!deleting) {
+                let upd: Vec<Value>= slice(row, 0, width); let refused: DbError | undefined = undefined;
+                for (const i of range(0, cols.length)) {
+                    try {
+                        upd[cols[i]] = assign(row[width + i], t.schema.columns[cols[i]], self.dialect);
+                    } catch (m) { refused = m; }
+                }
+                // Generated columns follow the row's new values, as the row path computes them (Conn.generated).
+                if (refused === undefined && generates) {
+                    try { upd = generatedRow(checks, upd, t, ctx, self.dialect); } catch (m) { refused = m; }
+                }
+                if (refused === undefined) {
+                    for (const x of checks) {
+                        if (x.op === CALL && x.s === "\u0001generated") { continue; }
+                        try {
+                            if (truth(evalRow(x, upd, ctx)) === 0) {
+                                refused = dbError(ErrorKind.check(), `CHECK constraint failed: ${name}`);
+                            }
+                        } catch (m) { refused = m; }
+                    }
+                }
+                if (refused !== undefined) { failure = refused; break; }
+                op = Op.put(name, upd);
+            }
+            const opBytes = operationWireSize(op, chunkBytes) ?? chunkBytes;
+            if (
+                ops.length > 0
+                    && (
+                        wal + 3 * opBytes + wire.perPut > wire.payload || !ops.fits(op, chunkRows, chunkBytes)
+                    )
+            ) {
+                try { e.stageChunkedWithContext(group, ops, actor); } catch (error) { failure = error; break; }
+                ops = operationBatch();
+                wal = 0;
+            }
+            try { ops.pushBounded(op, chunkRows, chunkBytes); } catch {
+                failure = dbError(ErrorKind.limit(), "one row exceeds a bulk chunk"); break;
+            }
+            // A put's journal entry (a durable history) adds perPut beyond its key and after-image (Engine.chunkBudget).
+            wal += 3 * opBytes + wire.perPut; count += 1;
+        }
+    }
+    if (failure === undefined && ops.length > 0) {
+        try { e.stageChunkedWithContext(group, ops, actor); } catch (error) { failure = error; }
+    }
+    if (streamed !== undefined) {
+        let open = streamed;
+        try { self.closeSource(open, actor); } catch (error) { if (failure === undefined) { failure = error; } }
+    }
+    match (backing) {
+        StatementBacking.stored(old, rules2, limits, grant, finite, delivery, construction) => {
+            backing = StatementBacking.stored(actor, rules2, limits, grant, finite, delivery, construction);
+        }
+    }
+    if (failure !== undefined) { throw failure; } return count;
+}

@@ -1,0 +1,604 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The one binary encoding every stored byte of VokDB goes through: the log, segment files, the
+// manifest and key-value snapshots. Little-endian words, u32-length-prefixed blobs, and a
+// masked CRC-32 that seals a whole file or frame. Reads never fault on short or malformed
+// input: they return a zero value and set `bad`, which the caller checks once after decoding.
+import {writeU32LE, writeU64BE, signed, unsigned, readVarint, BLOB_LENGTH_BYTES} from "vok/text";
+export {varintSize, writeVarint, BLOB_LENGTH_BYTES, blobSize, writeFloat, writeText, orderI64, orderF64, orderBytes} from "vok/text";
+import {crc32c, crc32cCombine, crc32cRange} from "vok/compress";
+import {
+    File,
+    Resources,
+    ResourceLease,
+    ResourceContext,
+    RESOURCE_STALE,
+    PagePosition
+} from "./disk.vok";
+import {IoError, osError, INVALID_ARGUMENT, IO_FAILURE} from "vok/system";
+import * as Memory from "vok/memory";
+import {I64_MAX} from "vok/math";
+
+const BLOB_LENGTH_MAX: i64 = 4294967295;
+const ORDER_SIGN_BIT = 9223372036854775808u;
+/** Physical descriptors have one codec. Semantic path prefixes and admission
+ * remain with FS/Object/DB; this codec grants no publication authority. */
+export function writePagePosition(out: mut bytes, position: PagePosition): void {
+    writeInt(out, position.offset);
+    writeInt(out, position.length);
+    writeU32LE(out, position.crc);
+}
+/** The next page position: its offset, length and CRC. A bad position marks the reader bad. */
+export function Reader.pagePosition(self: mut Reader): PagePosition {
+    const offset = self.int64();
+    const length = self.int64();
+    const crc = self.word32();
+    if (offset < 0 || length < 1 || length > I64_MAX - offset) { self.bad = true; }
+    return { offset, length, crc };
+}
+
+type ReadAdmission = {context: ResourceContext; lease: ResourceLease; charged: Ref<i64>;};
+/** The bytes of an encoded integer or float. */
+export const WORD_BYTES: i64 = 8;
+/** The bytes of the end mark of an ordered key. */
+export const ORDERED_END_BYTES: i64 = 2;
+const MAX_READER_WINDOW_BYTES: i64 = 1048576;
+const READER_RETAINED_COPIES: i64 = 4;
+const READER_METADATA_BYTES: i64 = 1024;
+/** The owning actor passes one shared scope; this record issues no credit or default limit. */
+export type ReadResources = {scope: Ref<Resources>; windowBytes: i64; fence: Option<ResourceLease>;};
+/** The read resources of SCOPE with a window of WINDOWBYTES (1 byte to 1 MiB). */
+export function readResources(scope: Ref<Resources>, windowBytes: i64): ReadResources throws IoError {
+    if (windowBytes < 1 || windowBytes > MAX_READER_WINDOW_BYTES) { throw (osError(INVALID_ARGUMENT)); }
+    return {scope: scope, windowBytes: windowBytes, fence: undefined};
+}
+/** Reader descendants preserve the same issued fence. */
+export function readResourcesContext(context: ResourceContext, windowBytes: i64): ReadResources throws IoError {
+    switch (context.kind) {
+        case "scoped": { const scope = context.scope; return readResources(scope, windowBytes); }
+        case "fenced": { const scope = context.scope; const fence = context.fence;
+            let result = readResources(scope, windowBytes);
+            ({ kind: "scoped", scope } satisfies ResourceContext).fenceUsage(fence);
+            result.fence = fence;
+            return result;
+        }
+    }
+}
+/** The resource context that the reads charge: the fence's, or the scope's. */
+export function ReadResources.context(self: ReadResources): ResourceContext { match (self.fence) {
+    Option.none() => { return { kind: "scoped", scope: self.scope }; }
+    Option.some(fence) => { return { kind: "fenced", scope: self.scope, fence }; }
+}}
+/** Validate the original issuer without creating or dropping a payload claim. */
+export function ReadResources.require(self: ReadResources): bool throws IoError {
+    readResourcesContext(self.context(), self.windowBytes);
+    return true;
+}
+/** Encoded scratch is chunked independently of operation boundaries; it is not a new store.
+ * Fixed chunks bound COW append/savepoint copies, not total retained transaction memory. */
+export const ENCODED_CHUNK_BYTES: i64 = 65536;
+/** Encoded bytes in chunks of ENCODED_CHUNK_BYTES, and their length. */
+export type EncodedParts = {data: Vec<bytes>; length: i64;};
+/** Encoded parts with no bytes. */
+export function encodedParts(): EncodedParts { return {data: [], length: 0}; }
+/** Appends DATA. */
+export function EncodedParts.append(self: mut EncodedParts, data: bytes): void {
+    // Data that fits the last chunk goes on whole: a slice of it was a copy each operation (Ops.push).
+    if (self.data.length > 0 && self.data[self.data.length - 1].length + data.length <= ENCODED_CHUNK_BYTES) {
+        self.data[self.data.length - 1] += data;
+        self.length += data.length;
+        return;
+    }
+    let at: i64 = 0;
+    while (at < data.length) {
+        if (self.data.length === 0 || self.data[self.data.length - 1].length === ENCODED_CHUNK_BYTES) {
+            self.data.push(b"");
+        }
+        const last = self.data.length - 1;
+        let count = ENCODED_CHUNK_BYTES - self.data[last].length;
+        if (count > data.length - at) { count = data.length - at; }
+        self.data[last] += data.slice(at, at + count); self.length += count; at += count;
+    }
+}
+/** The last chunk, taken out to be written in place (EncodedParts.putTail); a new one when the last is full: an
+ * operation encoded into a fresh buffer and then copied was a fifth of a KV SET (Ops.push). */
+export function EncodedParts.takeTail(self: mut EncodedParts): bytes {
+    if (self.data.length === 0 || self.data[self.data.length - 1].length >= ENCODED_CHUNK_BYTES) {
+        self.data.push(b"");
+    }
+    const last = self.data.length - 1;
+    const tail = self.data[last];
+    self.data[last] = b"";
+    self.length -= tail.length;
+    return tail;
+}
+/** Puts back the chunk takeTail gave, with what was written to it; the part past a chunk's size starts new chunks. */
+export function EncodedParts.putTail(self: mut EncodedParts, tail: bytes): void {
+    const last = self.data.length - 1;
+    if (tail.length <= ENCODED_CHUNK_BYTES) { self.data[last] = tail; self.length += tail.length; return; }
+    self.data[last] = tail.slice(0, ENCODED_CHUNK_BYTES);
+    self.length += ENCODED_CHUNK_BYTES;
+    self.append(tail.slice(ENCODED_CHUNK_BYTES, tail.length));
+}
+/** Appends bytes [AT, AT + N) to OUT, chunk by chunk. */
+export function EncodedParts.copyTo(self: EncodedParts, out: mut bytes, at: i64, n: i64): void {
+    assert(at >= 0 && n >= 0 && n <= self.length - at);
+    let k = at / ENCODED_CHUNK_BYTES;
+    let from = at % ENCODED_CHUNK_BYTES;
+    let left = n;
+    while (left > 0) {
+        const chunk = self.data[k];
+        let count = chunk.length - from;
+        if (count > left) { count = left; }
+        out += chunk.slice(from, from + count);
+        left -= count;
+        k += 1;
+        from = 0;
+    }
+}
+/** Cuts the parts to their first N bytes. */
+export function EncodedParts.truncate(self: mut EncodedParts, n: i64): void {
+    assert(n >= 0 && n <= self.length);
+    if (n === self.length) { return; }
+    const count = (n + ENCODED_CHUNK_BYTES - 1) / ENCODED_CHUNK_BYTES;
+    self.data = self.data.slice(0, count);
+    if (count > 0 && n % ENCODED_CHUNK_BYTES !== 0) {
+        self.data[count - 1] = self.data[count - 1].slice(0, n % ENCODED_CHUNK_BYTES);
+    }
+    self.length = n;
+}
+/** A reader of encoded values, from bytes in memory, encoded parts or a window of a file. A read past the end or of a
+ * bad value marks it bad. */
+export type Reader = {
+    data: bytes;
+    at: i64;
+    bad: bool;
+    source: Option<File>;
+    base: i64;
+    length: i64;
+    windowAt: i64;
+    owned: bool;
+    error: Option<IoError>;
+    windowBytes: i64;
+    admission: Option<ReadAdmission>;
+    closed: bool;
+    parts: Option<EncodedParts>;
+};
+/** A reader of DATA. */
+export function reader(data: bytes): Reader {
+    return {
+        data: data,
+        at: 0,
+        bad: false,
+        source: undefined,
+        base: 0,
+        length: data.length,
+        windowAt: 0,
+        owned: false,
+        error: undefined,
+        windowBytes: MAX_READER_WINDOW_BYTES,
+        admission: undefined,
+        closed: false,
+        parts: undefined
+    };
+}
+/** A reader of N bytes of the parts from AT; a bad reader when the range is outside them. */
+export function EncodedParts.reader(self: EncodedParts, at: i64, n: i64): Reader {
+    let r = reader(b""); if (at < 0 || n < 0 || at > self.length || n > self.length - at) { r.bad = true; return r; }
+    r.base = at; r.length = n; r.parts = self; return r;
+}
+/** The same decoder over a bounded physical window; length is the declared verified range.
+ * Direct .data indexing remains valid only for memory readers. New backends use take/bytesAt. */
+export function fileReader(file: File, base: i64, length: i64, owned: bool): Reader {
+    let r = reader(b"");
+    r.bad = base < 0 || length < 0;
+    r.source = file;
+    r.base = base;
+    r.length = length;
+    r.owned = owned;
+    return r;
+}
+/** Same-task admission against the caller's existing ledger; no hidden limits or fallback.
+ * On factory failure file ownership remains with the caller, including owned=true. */
+export function budgetedFileReader(
+    file: File, base: i64, length: i64, owned: bool, scope: Ref<Resources>, windowBytes: i64
+): Reader throws IoError {
+    return fileReaderResources(file, base, length, owned, readResources(scope, windowBytes));
+}
+/** A reader of LENGTH bytes of FILE from BASE, read in windows charged to RESOURCES; it closes FILE when OWNED. */
+export function fileReaderResources(
+    file: File, base: i64, length: i64, owned: bool, resources: ReadResources
+): Reader throws IoError {
+    if (base < 0 || length < 0 || length > I64_MAX - base) { throw osError(INVALID_ARGUMENT); }
+    let context = resources.context();
+    resources.require();
+    const retained = READER_RETAINED_COPIES * resources.windowBytes + READER_METADATA_BYTES;
+    const lease = context.reserve(retained, 0);
+    let out = fileReader(file, base, length, owned);
+    out.windowBytes = resources.windowBytes;
+    out.admission = Option.some<ReadAdmission>({context: context, lease: lease, charged: Memory.create<i64>(retained)});
+    return out;
+}
+/** Closes the reader's file when it owns it, and gives back its charges. */
+export function Reader.dispose(self: mut Reader): bool throws IoError {
+    if (self.closed) { return true; }
+    // The existing shared admission cell also serializes copied cursors during close.
+    // A negative value holds the original charge while File.close may yield.
+    const a2 = self.admission;
+    if (a2 !== undefined) {
+        if (!a2.context.valid(a2.lease)) {
+            self.bad = true;
+            if (self.error === undefined) { self.error = osError(RESOURCE_STALE); }
+            throw osError(RESOURCE_STALE);
+        }
+        const charged = Memory.load(a2.charged);
+        if (charged < 0) { throw osError(IO_FAILURE); }
+        Memory.store(a2.charged, -charged - 1);
+    }
+    if (self.owned && self.source !== undefined) {
+        if (!self.source!.dispose()) {
+            const a3 = self.admission;
+            if (a3 !== undefined) { Memory.store(a3.charged, -Memory.load(a3.charged) - 1); }
+            self.bad = true;
+            if (self.error === undefined) { self.error = osError(IO_FAILURE); }
+            throw osError(IO_FAILURE);
+        }
+        self.owned = false; self.source = undefined;
+    }
+    // Reload the issuer after IO; never publish a ledger loaded before a yielding close.
+    // Keep the admission on refusal so retry cannot falsely report successful retirement.
+    const a4 = self.admission;
+    if (a4 !== undefined) {
+        let context = a4.context;
+        try {
+            const ok = context.release(a4.lease);
+            assert(ok);
+            self.admission = undefined;
+        } catch (e) {
+            Memory.store(a4.charged, -Memory.load(a4.charged) - 1);
+            self.bad = true;
+            if (self.error === undefined) { self.error = e; }
+            throw e; }}
+    self.data = b"";
+    self.parts = undefined;
+    self.owned = false;
+    self.source = undefined;
+    self.closed = true;
+    return true;
+}
+/** Independent bounded cursor over the same owned handle. Closing a view never closes its
+ * parent file; separate windows keep WAL offset tables and payload scans sequential. */
+export function Reader.view(self: mut Reader, at: i64, n: i64): Reader {
+    if (self.bad || self.closed || at < 0 || n < 0 || at > self.length || n > self.length - at) {
+        self.bad = true;
+        let out = reader(b"");
+        out.bad = true;
+        return out;
+    }
+    if (self.parts !== undefined) { return self.parts!.reader(self.base + at, n); }
+    if (self.source !== undefined) {
+        if (!self.admitRaw(0)) { let out = reader(b""); out.bad = true; out.error = self.error; return out; }
+        const a = self.admission;
+        if (a === undefined) { return fileReader(self.source!, self.base + at, n, false); } else {
+            // A failed resource lease or read leaves a bad reader that carries the error.
+            try {
+                const resources = readResourcesContext(a.context, self.windowBytes);
+                return fileReaderResources(self.source!, self.base + at, n, false, resources);
+            } catch (e) {
+                self.bad = true;
+                self.error = e;
+                let out = reader(b"");
+                out.bad = true;
+                out.error = e;
+                return out;
+            }
+        }
+    } return reader(self.data.slice(at, at + n));
+}
+/** Whether `n` more bytes remain; sets `bad` when not. */
+export function Reader.fits(self: mut Reader, n: i64): bool {
+    if (self.bad || self.closed || n < 0 || self.at < 0 || self.at > self.length || n > self.length - self.at) {
+        self.bad = true;
+        return false;
+    }
+    return true;
+}
+/** N bytes at AT of the reader's range, without moving it. */
+export function Reader.bytesAt(self: mut Reader, at: i64, n: i64): bytes {
+    if (self.bad || self.closed || at < 0 || n < 0 || at > self.length || n > self.length - at) {
+        self.bad = true;
+        return b"";
+    }
+    if (self.parts !== undefined) {
+        const parts = self.parts!;
+        // A value inside one chunk is an exact slice of it. Appended to b"", each value took a 256-byte buffer, and a
+        // text a commit decoded kept it in its table's dictionary: 272 bytes a row (Memory.census).
+        const first = (self.base + at) / ENCODED_CHUNK_BYTES;
+        const from = (self.base + at) % ENCODED_CHUNK_BYTES;
+        if (first < parts.data.length && from + n <= parts.data[first].length) {
+            return parts.data[first].slice(from, from + n);
+        }
+        let out = b"";
+        let done: i64 = 0;
+        while (done < n) {
+            const position = self.base + at + done;
+            const chunk = position / ENCODED_CHUNK_BYTES;
+            const offset = position % ENCODED_CHUNK_BYTES;
+            if (chunk >= parts.data.length || offset >= parts.data[chunk].length) { self.bad = true; return b""; }
+            let count = parts.data[chunk].length - offset;
+            if (count > n - done) { count = n - done; }
+            out += parts.data[chunk].slice(offset, offset + count);
+            done += count;
+        } return out;
+    }
+    if (self.source === undefined) { return self.data.slice(at, at + n); }
+    // Bytes of the loaded window that the admitted credit already covers touch no descriptor and no new memory.
+    if (at >= self.windowAt && n <= self.windowAt + self.data.length - at) {
+        let covered = true;
+        const a = self.admission;
+        if (a !== undefined) {
+            covered = READER_RETAINED_COPIES * self.windowBytes + READER_RETAINED_COPIES * n + READER_METADATA_BYTES <= Memory.load(
+                a.charged
+            );
+        }
+        if (covered) { return self.data.slice(at - self.windowAt, at - self.windowAt + n); }
+    }
+    if (!self.admitRaw(n)) { return b""; }
+    let out = b""; let done: i64 = 0;
+    while (done < n) {
+        const next = at + done;
+        if (next < self.windowAt || next >= self.windowAt + self.data.length) {
+            self.windowAt = next;
+            let count = self.length - next;
+            if (count > self.windowBytes) { count = self.windowBytes; }
+            try { self.data = self.source!.readExact(self.base + next, count); } catch (e) {
+                self.error = e; self.bad = true; return b"";
+            }
+        }
+        let count = n - done;
+        const available = self.windowAt + self.data.length - next;
+        if (count > available) { count = available; }
+        out += self.data.slice(next - self.windowAt, next - self.windowAt + count);
+        done += count;
+    }
+    return out;
+}
+function Reader.admitRaw(self: mut Reader, n: i64): bool {
+    const a = self.admission;
+    if (a !== undefined) {
+        if (!a.context.valid(a.lease)) { self.bad = true; self.error = osError(RESOURCE_STALE); return false; }
+        if (
+            n > (I64_MAX - READER_RETAINED_COPIES * self.windowBytes - READER_METADATA_BYTES) / READER_RETAINED_COPIES
+        ) {
+            self.bad = true;
+            self.error = osError(INVALID_ARGUMENT);
+            return false;
+        }
+        const charged = Memory.load(a.charged);
+        let peak = READER_RETAINED_COPIES * self.windowBytes + READER_RETAINED_COPIES * n + READER_METADATA_BYTES;
+        if (peak < charged) { peak = charged; }
+        if (charged < 0) { self.bad = true; self.error = osError(IO_FAILURE); return false; }
+        // Keep the largest returned raw-payload scratch admitted until close; subsequent
+        // scalar reads cannot refund credit while that operation still owns its bytes.
+        // The lease was validated above, so a copied stale reader cannot reach a reused descriptor; only growth
+        // resizes (a resize at each read was 40% of a log replay).
+        if (peak === charged) { return true; }
+        let context = a.context;
+        try {
+            context.resize(a.lease, peak, 0);
+            Memory.store(a.charged, peak);
+        } catch (e) {
+            self.bad = true;
+            self.error = e;
+            return false;
+        }
+    }
+    return true;
+}
+/** The next N bytes. */
+export function Reader.take(self: mut Reader, n: i64): bytes {
+    if (!self.fits(n)) { return b""; }
+    const out = self.bytesAt(self.at, n);
+    if (!self.bad) { self.at += n; }
+    return out;
+}
+/** The next byte. */
+export function Reader.byte(self: mut Reader): u64 {
+    if (!self.fits(1)) { return 0u; }
+    if (self.parts !== undefined) {
+        const parts = self.parts!;
+        const position = self.base + self.at;
+        const chunk = position / ENCODED_CHUNK_BYTES;
+        const offset = position % ENCODED_CHUNK_BYTES;
+        if (chunk >= parts.data.length || offset >= parts.data[chunk].length) { self.bad = true; return 0u; }
+        const value = parts.data[chunk][offset];
+        self.at += 1;
+        return value;
+    }
+    if (self.source === undefined) { const value = self.data[self.at]; self.at += 1; return value; }
+    // A byte of the loaded window touches no descriptor and no new memory: no lease check (one per byte was 15% of a log
+    // replay).
+    if (self.at >= self.windowAt && self.at < self.windowAt + self.data.length) {
+        const value = self.data[self.at - self.windowAt];
+        self.at += 1;
+        return value;
+    }
+    const data = self.take(1); if (self.bad) { return 0u; } return data[0];
+}
+/** The next 32-bit little-endian word. */
+export function Reader.word32(self: mut Reader): u64 { return self.word(BLOB_LENGTH_BYTES); }
+/** The next 64-bit little-endian word. */
+export function Reader.word64(self: mut Reader): u64 { return self.word(WORD_BYTES); }
+/** The next little-endian word of SIZE bytes, 4 or 8. */
+function Reader.word(self: mut Reader, size: i64): u64 {
+    if (!self.fits(size)) { return 0u; }
+    if (self.parts !== undefined) {
+        const parts = self.parts!;
+        const position = self.base + self.at;
+        const chunk = position / ENCODED_CHUNK_BYTES;
+        const offset = position % ENCODED_CHUNK_BYTES;
+        if (chunk < parts.data.length && offset <= parts.data[chunk].length - size) {
+            self.at += size;
+            return wordAt(parts.data[chunk], offset, size);
+        }
+    }
+    else if (self.source === undefined) {
+        self.at += size;
+        return wordAt(self.data, self.at - size, size);
+    }
+    // A word of the loaded window, as Reader.byte: a slice of it and a lease check each was most of a log replay's decode.
+    else if (self.at >= self.windowAt && self.at + size <= self.windowAt + self.data.length) {
+        self.at += size;
+        return wordAt(self.data, self.at - size - self.windowAt, size);
+    }
+    const data = self.take(size); if (self.bad) { return 0u; } return wordAt(data, 0, size);
+}
+function wordAt(data: bytes, at: i64, size: i64): u64 { return size === 4 ? data.readU32LE(at) : data.readU64LE(at); }
+/** The next 64-bit little-endian integer. */
+export function Reader.int64(self: mut Reader): i64 { return signed(self.word64(), 64); }
+/** Canonical booleans reject every representation other than zero and one. */
+export function Reader.flag(self: mut Reader): bool {
+    const n = self.byte();
+    if (n > 1u) { self.bad = true; }
+    return n === 1u;
+}
+/** Appends VALUE as one byte, 1 or 0. */
+export function writeFlag(out: mut bytes, value: bool): void { if (value) { out.push(1u); } else { out.push(0u); } }
+/** Appends VALUE as a flag and, when it is there, its integer. */
+export function writeOptionalInt(out: mut bytes, value: Option<i64>): void { const n = value;
+    if (n !== undefined) { out.push(1u); writeInt(out, n); } else { out.push(0u); } }
+/** The next optional integer (writeOptionalInt). */
+export function Reader.optionalInt(self: mut Reader): Option<i64> {
+    if (self.flag()) { return self.int64(); }
+    return undefined;
+}
+/** The next 64-bit little-endian float. */
+export function Reader.float64(self: mut Reader): f64 { return f64FromBits(self.word64()); }
+/** The next zigzag LEB128 integer. */
+export function Reader.varint(self: mut Reader): i64 {
+    if (!self.fits(0)) { return 0; }
+    if (self.source === undefined && self.parts === undefined) {
+        let v: VarintSigned = { value: 0, next: 0 };
+        try { v = readVarint(self.data, self.at, 64); } catch { self.bad = true; return 0; }
+        self.at = v.next; return v.value;
+    }
+    let count = self.length - self.at; if (count > 10) { count = 10; }
+    if (self.source !== undefined && self.at >= self.windowAt && self.at + count <= self.windowAt + self.data.length) {
+        let v: VarintSigned = { value: 0, next: 0 };
+        try { v = readVarint(self.data, self.at - self.windowAt, 64); } catch { self.bad = true; return 0; }
+        self.at = v.next + self.windowAt; return v.value;
+    }
+    const data = self.bytesAt(self.at, count);
+    if (self.bad) { return 0; }
+    let v: VarintSigned = { value: 0, next: 0 };
+    try { v = readVarint(data, 0, 64); } catch { self.bad = true; return 0; }
+    self.at += v.next; return v.value;
+}
+/** A u32 count of items of at least `size` bytes each that the remaining input can hold. */
+export function Reader.count(self: mut Reader, size: i64): i64 {
+    const n = i64(self.word32());
+    if (!self.fits(0) || size <= 0 || n > (self.length - self.at) / size) { self.bad = true; return 0; }
+    return n;
+}
+/** A u64 count, as `count`. */
+export function Reader.count64(self: mut Reader, size: i64): i64 {
+    const n = self.int64();
+    if (n < 0) { self.bad = true; return 0; }
+    if (!self.fits(0) || size <= 0 || n > (self.length - self.at) / size) { self.bad = true; return 0; }
+    return n;
+}
+/** The next blob (a 32-bit length and its bytes). */
+export function Reader.blob(self: mut Reader): bytes {
+    return self.blobWithin(I64_MAX);
+}
+/** Refuse the declared payload length before slicing or allocating its bytes. */
+export function Reader.blobWithin(self: mut Reader, maxBytes: i64): bytes {
+    const n = self.count(1);
+    if (!self.fits(n) || maxBytes < 0 || n > maxBytes) { self.bad = true; return b""; }
+    return self.take(n);
+}
+/** The next text (a blob of UTF-8). */
+export function Reader.text(self: mut Reader): string {
+    return self.textWithin(I64_MAX);
+}
+/** Bound encoded UTF-8 before materializing it, using the same blob reader. */
+export function Reader.textWithin(self: mut Reader, maxBytes: i64): string {
+    const data = self.blobWithin(maxBytes);
+    if (!data.isUtf8(0, data.length)) { self.bad = true; return ""; }
+    return string(data);
+}
+/** The ids of writeInts; more than MAX of them makes the input bad. */
+export function Reader.ints(self: mut Reader, max: i64): Vec<i64> {
+    const n = self.count64(8); let ids: Vec<i64> = [];
+    if (n > max) { self.bad = true; return ids; }
+    for (const i of range(0, n)) { ids.push(self.int64()); }
+    return ids;
+}
+/** Whether the reader is at its end. */
+export function Reader.done(self: Reader): bool { return self.at >= self.length; }
+
+// Each word is one push of a SIMD value: one check of the buffer, where writeU64LE's append and store checked it twice
+// and were a call (a KV SET wrote five lengths at about 80 instructions each).
+/** Appends N as a 64-bit little-endian integer. */
+export function writeInt(out: mut bytes, n: i64): void { putWord(out, unsigned(n, 64)); }
+function putWord(out: mut bytes, w: u64): void { out.push(u8x8(u32x2([w & 4294967295u, w >> 32u]))); }
+/** Appends B with its 32-bit length before it. */
+export function writeBlob(out: mut bytes, b: bytes): void {
+    assert((u64(b.length) >> 32u) === 0u);
+    const n = u64(b.length); out.push(u8x4(u16x2([n & 65535u, n >> 16u]))); out += b;
+}
+/** IDS as a u64 count and one i64 each (Reader.ints reads them). */
+export function writeInts(out: mut bytes, ids: Vec<i64>): void {
+    writeInt(out, ids.length);
+    for (const id of ids) { writeInt(out, id); }
+}
+
+/** The checksum of every record VokFS and VokDB store: LevelDB's masked CRC-32C, so a CRC stored inside checksummed
+ * data does not checksum to itself. */
+export function checksum(data: bytes): u64 { return masked(crc32c(data)); }
+/** Fold bounded ranges without joining a potentially multi-gigabyte WAL frame. */
+export function checksumAppend(crc: u64, part: bytes): u64 { return crc32cCombine(crc, crc32c(part), part.length); }
+/** The masked checksum of a CRC that checksumAppend folded. */
+export function checksumFinish(crc: u64): u64 { return masked(crc); }
+/** The unmasked checksum of two regions from their checksumAppend states and the length of the second. */
+export function checksumCombine(first: u64, second: u64, secondBytes: i64): u64 {
+    return crc32cCombine(first, second, secondBytes);
+}
+const CRC_MASK_ROTATE_RIGHT = 15u;
+const CRC_MASK_ROTATE_LEFT = 17u;
+const CRC_MASK_DELTA = 2726488792u;
+const CRC_WORD_MASK = 4294967295u;
+function masked(crc: u64): u64 {
+    return (((crc >> CRC_MASK_ROTATE_RIGHT) | (crc << CRC_MASK_ROTATE_LEFT)) + CRC_MASK_DELTA) & CRC_WORD_MASK;
+}
+/** Appends the checksum of everything in `out`. */
+export function seal(out: mut bytes): void { const c = checksum(out); writeU32LE(out, c); }
+/** The data before a `seal`, or none when it is short or does not verify. */
+export function unseal(data: bytes): Option<bytes> {
+    if (!sealed(data)) { return undefined; }
+    return slice(data, 0, data.length - 4);
+}
+/** Whether DATA is a body and the checksum of it that seal appended, read in place. */
+export function sealed(data: bytes): bool {
+    if (data.length < 4) { return false; }
+    return masked(crc32cRange(data, 0, data.length - 4)) === data.readU32LE(data.length - 4);
+}
+
+// ---- order-preserving encodings: byte order is value order ----------------------------------
+
+/** The i64 of orderI64 at AT of D. */
+export function readOrderI64(d: bytes, at: i64): i64 { return signed(d.readU64BE(at) ^ ORDER_SIGN_BIT, 64); }
+
+/** The inverse of orderBytes: consumes one prefix-free component, preserving raw bytes.
+ * Malformed escapes and missing terminators set bad before a caller reads the next field. */
+export function Reader.orderedBlob(self: mut Reader): bytes {
+    let out = b"";
+    while (self.fits(1)) {
+        const byte = self.byte(); if (byte !== 0u) { out.push(byte); continue; }
+        const tail = self.byte(); if (self.bad) { return b""; }
+        if (tail === 0u) { return out; } if (tail !== 255u) { self.bad = true; return b""; }
+        out.push(0u);
+    }
+    return b"";
+}

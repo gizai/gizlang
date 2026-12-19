@@ -1,0 +1,2420 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Immutable bytes: tenant-scoped identities and durable receipts. Neither a
+// pathname nor a cache entry grants authority to publish a mutable reference.
+import {READ, WRITE, CREATE, TRUNCATE, NOT_FOUND, IoError, osError, Dir, Stream} from "vok/system";
+import * as Crypto from "vok/crypto";
+import {crc32c} from "vok/compress";
+import {hexEncode, lowerHex, writeU32LE, writeU64BE, parseI64} from "vok/text";
+import {I64_MAX} from "vok/math";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {
+    Disk,
+    File,
+    CachedPage,
+    Entries,
+    STORED_PATH_BYTES,
+    PageCache,
+    StoredPage,
+    pageCacheContext,
+    ResourceContext,
+    ResourceLease,
+    LeasedPage,
+    NativePages,
+    withPages
+} from "./disk.vok";
+import {
+    StoredCatalog,
+    StoredCatalogCursor,
+    CatalogPages,
+    CatalogInput,
+    CatalogAddress,
+    CatalogPosition,
+    catalogPosition,
+    bindCatalog,
+    writeCatalogPosition,
+    buildCatalogPagesContext
+} from "./catalog.vok";
+import {Reader, reader, writeInt, writeText, writeBlob, writeFlag} from "./codec.vok";
+
+export const MAX_CHUNK: i64 = 1048576;
+export type Identity = { tenant: string; digest: string; length: i64; };
+export type Backend = { node: string; incarnation: i64; provider: string; site: string; durable: bool; };
+export type Receipt = {
+    blob: Identity;
+    node: string;
+    incarnation: i64;
+    generation: i64;
+    policy: i64;
+    signature: bytes;
+};
+// Service durability is a hard admission constraint for both semantic clients.
+export type Durability = {
+    tenant: string;
+    key: bytes;
+    backends: Vec<Backend>;
+    copies: i64;
+    domains: i64;
+    generation: i64;
+    revision: i64;
+};
+export function validate(policy: Durability): bool throws string {
+    if (
+        policy.tenant.byteLength === 0
+            || policy.tenant.byteLength > 256
+            || policy.key.length < 32
+            || policy.backends.length > 32
+            || policy.copies < 1
+            || policy.domains < 1
+            || policy.domains > policy.copies
+            || policy.copies > policy.backends.length
+            || policy.generation <= 0
+            || policy.revision <= 0
+    ) {
+        throw "invalid storage service policy";
+    }
+    for (const i of range(0, policy.backends.length)) {
+        const node = policy.backends[i];
+        if (
+            node.node.byteLength === 0
+                || node.node.byteLength > 128
+                || node.incarnation <= 0
+                || node.provider.byteLength === 0
+                || node.site.byteLength === 0
+                || !node.durable
+        ) {
+            throw "unqualified durable backend";
+        }
+        for (const j of range(0, i)) {
+            if (policy.backends[j].node === node.node) { throw "duplicate storage node identity"; }
+        }
+    }
+    return true;
+}
+export function receipts(policy: Durability, blob: Identity, proof: Vec<Receipt>): bool throws string {
+    if (blob.tenant !== policy.tenant) { throw "cross-tenant immutable reference"; }
+    return verifyReceipts(
+        blob, proof, policy.backends, policy.key, policy.generation, policy.revision, policy.copies, policy.domains
+    );
+}
+export type Chunk = {blob: Identity; receipts: Vec<Receipt>;};
+/** Transient proofs for one authorized upload scope. It retains metadata only;
+ * publication must still validate current authority, placement and receipts. */
+export type UploadBatch = {_tenant: string; _limit: i64; _proofs: Map<string, Vec<Receipt>>;};
+export function uploadBatch(tenant: string, limit: i64): UploadBatch throws string {
+    if (tenant.byteLength === 0 || tenant.byteLength > 256 || limit < 1) {
+        throw "invalid immutable upload batch admission";
+    }
+    return UploadBatch(tenant, limit, new Map<string, Vec<Receipt>>());
+}
+export function UploadBatch.put(
+    self: mut UploadBatch, data: bytes, upload: (data: bytes) => Vec<Receipt> throws string
+): Chunk throws string {
+    const blob = identity(self._tenant, data); const key = `${blob.digest}:${blob.length}`;
+    const existing = self._proofs.get(key); if (existing !== undefined) { return { blob, receipts: existing }; }
+    if (self._proofs.size() >= self._limit) {
+        throw "immutable upload batch distinct chunk admission exceeded";
+    }
+    const receipts = upload(data);
+    if (receipts.length < 1 || receipts.length > 32) {
+        throw "immutable upload batch receipt admission exceeded";
+    }
+    for (const receipt of receipts) {
+        if (!same(receipt.blob, blob)) { throw "immutable upload batch receipt identity differs"; }
+    }
+    self._proofs.set(key, receipts); return { blob, receipts };
+}
+export function writeChunk(out: mut bytes, chunk: Chunk): void {
+    writeIdentity(out, chunk.blob);
+    writeU32LE(out, u64(chunk.receipts.length));
+    for (const proof of chunk.receipts) { writeReceipt(out, proof); }
+}
+export function Reader.chunk(self: mut Reader): Chunk {
+    const blob = self.identity();
+    let proofs: Vec<Receipt> = [];
+    const count = self.count(44);
+    if (count > 32) { self.bad = true; return { blob, receipts: proofs }; }
+    for (const i of range(0, count)) { proofs.push(self.receipt()); } return { blob, receipts: proofs };
+}
+/** files: the directories of disk (one on each disk of the node), when the node owns them: kept blobs become durable in
+ * one file system sync of each. tier: the
+ * directory of the tier files (FS Inode.tier), when the node has one: the hot files of the mount of its process. paths: the
+ * directories of the node and of its other disks, whose file systems the leader asks for free space (Volume.probeNodes);
+ * none in a test store. */
+// puts: the gate of the puts that a node's connections publish (Local.enterPut), none where no connection publishes.
+export type Local = {
+    disk: Disk;
+    backend: Backend;
+    key: bytes;
+    policy: i64;
+    files: Vec<Dir>;
+    tier: Option<Dir>;
+    paths: Vec<string>;
+    cache: Option<BlobCache>;
+    puts: Option<Task.Cell<PutGate>>;
+};
+/** The puts a node's connections publish (Volume.putPlanned) and the removals of the actor (a collection, a trim) exclude
+ * each other: a removal checks that no write needs the blob (Local.isFresh, the kept bytes), then removes it, and a put
+ * whose marker came between, or that found the copy there, would certify a removed blob. A removal waits for the puts
+ * in flight, and puts wait while it removes. All users run on the node's thread. Each wait parks on the gate (Cell.wait),
+ * and a cancelled trim or collection sees false and releases the gate. */
+export type PutGate = { puts: i64; removing: bool; };
+export function putGate(): Task.Cell<PutGate> { return Task.cell<PutGate>({ puts: 0, removing: false }); }
+/** Waits until READY holds for the gate; false when the task is cancelled first. */
+function settled(gate: Task.Cell<PutGate>, ready: (g: PutGate) => bool): bool {
+    while (true) {
+        const seen = gate.version();
+        if (ready(gate.load())) { return true; }
+        if (gate.wait(seen, -1) < 0) { return false; }
+    }
+}
+/** False when the task was cancelled while a removal held the gate. */
+export function Local.enterPut(self: Local): bool {
+    const gate = self.puts;
+    if (gate === undefined) { return true; } else {
+        if (!settled(gate, g => { return !g.removing; })) { return false; }
+        let now = gate.load(); now.puts += 1; gate.store(now); return true;
+    }
+}
+export function Local.leavePut(self: Local): void {
+    const gate = self.puts;
+    if (gate !== undefined) { let now = gate.load(); now.puts -= 1; gate.store(now); }
+}
+/** Holds the gate for a removal (PutGate); false when the task was cancelled before the puts in flight ended. */
+export function Local.holdPuts(self: Local): bool {
+    const gate = self.puts;
+    if (gate === undefined) { return true; } else {
+        if (!settled(gate, g => { return !g.removing; })) { return false; }
+        let now = gate.load(); now.removing = true; gate.store(now);
+        if (!settled(gate, g => { return g.puts === 0; })) { self.releasePuts(); return false; }
+        return true;
+    }
+}
+export function Local.releasePuts(self: Local): void {
+    const gate = self.puts;
+    if (gate !== undefined) { let now = gate.load(); now.removing = false; gate.store(now); }
+}
+/** The directory of the cached copies in the directory of a node (BlobCache). */
+export const CACHE_DIRECTORY = "cache";
+type CachedEntry = { modified: i64; size: i64; };
+type CachedFile = { name: string; modified: i64; size: i64; };
+/** Copies of blobs that this node does not own, which it read from a peer (a node in a site with no copy): the next
+ * read is local. At most LIMIT bytes; the oldest copies go first. A cached copy is not durable and gives no receipt.
+ * A read checks its identity, and a torn or changed copy is removed. BYTES: the bytes of the copies now. */
+export type BlobCache = {
+    dir: Dir;
+    limit: i64;
+    bytes: Task.Atomic;
+    clock: Task.Atomic;
+    entries: Task.Channel<Map<string, CachedEntry>>;
+};
+/** The cache in DIR, at most LIMIT bytes, with the copies that DIR holds from an earlier run. */
+export function blobCache(dir: Dir, limit: i64): BlobCache throws string {
+    if (limit < 0) { throw "invalid cache size"; }
+    let bytes: i64 = 0;
+    let map = new Map<string, CachedEntry>();
+    let names: Vec<string> = dir.list("");
+    for (const name of names) {
+        try {
+            const info = dir.info(name);
+            map.set(name, { modified: info.modified, size: info.size });
+            bytes += info.size;
+        } catch {}
+    }
+    const entries = Task.crossing<Map<string, CachedEntry>>(1);
+    Task.handOff(entries, map);
+    let cache: BlobCache = { dir, limit, bytes: Task.atomic(bytes), clock: Task.atomic(sys.time()), entries };
+    cache.trim("");
+    return cache;
+}
+/** Removes the oldest copies but KEPT until the cache holds at most three quarters of its limit using the in-memory LRU
+ * index so reads and writes never stall on synchronous directory scans. */
+function BlobCache.trim(self: BlobCache, kept: string): void {
+    if (self.bytes.load() <= self.limit) { return; }
+    let map = Task.receiveMoved(self.entries);
+    try {
+        let total: i64 = 0;
+        let files: Vec<CachedFile> = [];
+        for (const [name, entry] of map) {
+            files.push({ name, modified: entry.modified, size: entry.size });
+            total += entry.size;
+        }
+        if (total <= self.limit) { self.bytes.store(total); return; }
+        files.sort((a, b) => { return a.modified < b.modified; });
+        const target = self.limit / 4 * 3;
+        for (const f of files) {
+            if (total <= target) { break; }
+            if (f.name === kept) { continue; }
+            let removed = false;
+            try { self.dir.remove(f.name); removed = true; } catch (e) { if (e.code === NOT_FOUND) { removed = true; } }
+            if (removed) {
+                map.delete(f.name);
+                total -= f.size;
+            }
+        }
+        self.bytes.store(total);
+    } finally {
+        Task.handOff(self.entries, map);
+    }
+}
+/** The cached copy of BLOB, checked against its identity. */
+export function Local.cached(self: Local, blob: Identity): Option<bytes> {
+    if (self.cache === undefined || !valid(blob)) { return undefined; }
+    const cache = self.cache!;
+    const name = fileName(blob);
+    let data = b"";
+    try { data = cache.dir.readFile(name); } catch { return undefined; }
+    let identical = false;
+    try { identical = same(identity(blob.tenant, data), blob); } catch {}
+    if (identical) {
+        let map = Task.receiveMoved(cache.entries);
+        try {
+            const cur = map.get(name);
+            if (cur !== undefined) { map.set(name, { modified: cache.clock.fetchAdd(1), size: cur.size }); }
+        } finally {
+            Task.handOff(cache.entries, map);
+        }
+        return data;
+    }
+    try { cache.dir.remove(name); } catch {}
+    let map = Task.receiveMoved(cache.entries);
+    try {
+        const prev = map.get(name);
+        if (prev !== undefined) {
+            map.delete(name);
+            cache.bytes.fetchAdd(-prev.size);
+        } else {
+            cache.bytes.fetchAdd(-data.length);
+        }
+    } finally {
+        Task.handOff(cache.entries, map);
+    }
+    return undefined;
+}
+/** Keeps DATA, the verified bytes of BLOB, in the cache via atomic replaceFile and updates the in-memory LRU index. */
+export function Local.cacheCopy(self: Local, blob: Identity, data: bytes): void {
+    if (self.cache === undefined || data.length !== blob.length) { return; }
+    const cache = self.cache!;
+    if (data.length > cache.limit / 4) { return; }
+    const name = fileName(blob);
+    let written: i64 = 0;
+    try { written = cache.dir.replaceFile(name, data); } catch { return; }
+    let map = Task.receiveMoved(cache.entries);
+    try {
+        const prev = map.get(name);
+        const prevSize = prev === undefined ? 0 : prev.size;
+        map.set(name, { modified: cache.clock.fetchAdd(1), size: written });
+        cache.bytes.fetchAdd(written - prevSize);
+    } finally {
+        Task.handOff(cache.entries, map);
+    }
+    cache.trim(name);
+}
+/** The directory of the tier files in the directory of a node, and the name of the tier file of INODE in it. */
+export const TIER_DIRECTORY = "tier";
+export function tierName(inode: i64): string { return `${inode}`; }
+/** COUNT bytes at START of the file of INODE, which has SIZE bytes and is in its tier file: zeros past the end of the
+ * tier file (a size that grew by a truncate). */
+export function Local.tierRead(self: Local, inode: i64, start: i64, count: i64, size: i64): bytes throws string {
+    if (self.tier === undefined) { throw "no tier files on this node"; }
+    if (start < 0 || count < 0 || start > size) { throw "invalid tier read"; }
+    let length = count;
+    if (length > size - start) { length = size - start; }
+    if (length === 0) { return b""; }
+    let opened: Option<Stream> = undefined;
+    opened = self.tier!.open(tierName(inode), READ);
+    const file = opened!;
+    let read: Option<bytes> = undefined;
+    try { read = file.readAt(start, length); } catch (e) { file.dispose(); throw e.message(); }
+    file.dispose();
+    const data = read!;
+    if (data.length >= length) { return data.slice(0, length); }
+    const zeros: bytes = new Array(length - data.length).fill(0u);
+    return data + zeros;
+}
+export type Inventory = { blobs: Vec<Identity>; next: string; };
+export const MAX_INVENTORY_PAGE: i64 = 32;
+const INVENTORY_ACTIVE: i64 = 0;
+const INVENTORY_DONE: i64 = 1;
+const INVENTORY_CLOSED: i64 = 2;
+const INVENTORY_FAILED: i64 = 3;
+/** Native unsorted traversal state. It belongs to the creating task, is not
+ * serializable and grants no authority to delete the identities it observes. */
+export type InventoryCursor = {
+    local: Local;
+    tenant: string;
+    prefix: string;
+    entries: Entries;
+    phase: i64;
+    failure: string;
+    /** fresh: the generation of the collection that reads it; its names drop the fresh markers of older generations. */
+    fresh: i64;
+};
+export type InventoryPage = {blobs: Vec<Identity>; examined: i64; done: bool;};
+type InventoryNames = {digests: Vec<string>; examined: i64; done: bool;};
+const BLOB_MAGIC = b"GIZ-BLOB-1\u0000";
+const RECEIPT_MAGIC = b"GIZ-RECEIPT-1\u0000";
+export function identity(tenant: string, data: bytes): Identity throws string {
+    if (tenant.byteLength === 0 || tenant.byteLength > 256 || data.length > MAX_CHUNK) {
+        throw "invalid tenant or chunk budget";
+    }
+    let head = BLOB_MAGIC; writeText(head, tenant); writeInt(head, data.length);
+    let hash = new Sha256(); hash.update(head); hash.update(data);
+    return { tenant, digest: hexEncode(hash.digest()), length: data.length };
+}
+export function valid(blob: Identity): bool {
+    if (
+        blob.tenant.byteLength === 0
+            || blob.tenant.byteLength > 256
+            || blob.digest.byteLength !== 64
+            || blob.length < 0
+            || blob.length > MAX_CHUNK
+    ) {
+        return false;
+    }
+    return lowerHex(blob.digest);
+}
+export function same(a: Identity, b: Identity): bool {
+    return a.tenant === b.tenant && a.digest === b.digest && a.length === b.length;
+}
+export function fileName(blob: Identity): string {
+    return `blob-1-${hexEncode(Crypto.sha256(utf8(blob.tenant)))}-${blob.digest}`;
+}
+/** Page sums of a local blob (sumName): the CRC32C of each SUM_PAGE_BYTES page, so a small read reads and checks
+ * only its pages (Local.readRange). They catch media corruption; a whole read, a transfer and scrub check the
+ * SHA-256 identity. A sums file is written with its blob and not synced: one that is torn or missing (a crash, a
+ * store from before sums) fails its own check, and the next read reads the whole blob, checks its identity and
+ * writes the sums again. Inventory skips these names (they do not start with "blob-1-"). A blob of at most
+ * SUMMED_BLOB_BYTES has no sums: its whole read costs about as much as a page read and a sums file. */
+const SUM_PAGE_BYTES: i64 = 4096;
+const SUMMED_BLOB_BYTES: i64 = 65536;
+const SUM_MAGIC = b"GZS1";
+export function sumName(blob: Identity): string {
+    return `sum-1-${hexEncode(Crypto.sha256(utf8(blob.tenant)))}-${blob.digest}`;
+}
+/** Magic, the blob length (u64 BE), a CRC32C (u32 LE) for each page, then the CRC32C of all of that. */
+function pageSums(data: bytes): bytes {
+    let out = SUM_MAGIC; writeU64BE(out, u64(data.length)); let at: i64 = 0;
+    while (at < data.length) {
+        let end = at + SUM_PAGE_BYTES;
+        if (end > data.length) { end = data.length; }
+        writeU32LE(out, crc32c(data.slice(at, end)));
+        at = end;
+    }
+    writeU32LE(out, crc32c(out)); return out;
+}
+export function writeIdentity(out: mut bytes, blob: Identity): void {
+    writeText(out, blob.tenant);
+    writeText(out, blob.digest);
+    writeInt(out, blob.length);
+}
+export function Reader.identity(self: mut Reader): Identity {
+    return { tenant: self.text(), digest: self.text(), length: self.int64() };
+}
+function receiptBody(receipt: Receipt): bytes {
+    let out = RECEIPT_MAGIC; writeIdentity(out, receipt.blob); writeText(out, receipt.node);
+    writeInt(out, receipt.incarnation); writeInt(out, receipt.generation); writeInt(out, receipt.policy); return out;
+}
+export function writeReceipt(out: mut bytes, receipt: Receipt): void {
+    writeIdentity(out, receipt.blob); writeText(out, receipt.node); writeInt(out, receipt.incarnation);
+    writeInt(out, receipt.generation); writeInt(out, receipt.policy); writeBlob(out, receipt.signature);
+}
+export function Reader.receipt(self: mut Reader): Receipt {
+    const blob = self.identity(); const node = self.text(); const incarnation = self.int64();
+    const generation = self.int64();
+    const policy = self.int64();
+    return { blob, node, incarnation, generation, policy, signature: self.blobWithin(32) };
+}
+export function qualify(disk: Disk, backend: Backend, key: bytes, policy: i64): Local throws string {
+    if (
+        !backend.durable
+            || backend.node.byteLength === 0
+            || backend.provider.byteLength === 0
+            || backend.site.byteLength === 0
+            || backend.incarnation <= 0
+            || key.length < 32
+            || policy <= 0
+    ) {
+        throw "backend lacks admitted durability, identity or authentication";
+    }
+    return { disk, backend, key, policy, files: [], tier: undefined, paths: [], cache: undefined, puts: undefined };
+}
+/** Caller qualification is explicit: a guest test cannot certify host power loss. */
+export function Local.put(self: Local, tenant: string, data: bytes, generation: i64): Receipt throws string {
+    return self.publish(identity(tenant, data), data, generation);
+}
+/** Publishes DATA, whose identity the caller computed as BLOB. A new copy is read back and an existing copy is
+ * verified before the receipt: a short or changed write, or deduplication, cannot certify corrupt bytes. */
+export function Local.publish(self: Local, blob: Identity, data: bytes, generation: i64): Receipt throws string {
+    if (generation <= 0 || data.length !== blob.length) { throw "invalid placement generation"; }
+    const name = fileName(blob); let fresh = false;
+    let opened: Option<File> = undefined;
+    try { opened = self.disk.open(name, READ); } catch (e) {
+        if (e.code !== NOT_FOUND) { throw e.message(); }
+    }
+    if (opened !== undefined) { readImmutable(opened, blob); } else {
+        let n: i64;
+        n = self.disk.replaceFile(name, data);
+        if (n !== data.length) { throw "short immutable publication"; }
+        self.read(blob); fresh = true;
+    }
+    // The page sums follow a durable publication only.
+    const receipt = self.certify(blob, generation);
+    if (fresh) { self.writeSums(blob, data); }
+    return receipt;
+}
+/** A marker of a blob that this node took for a write in GENERATION before its commit (putFile): FRESH_PREFIX, the
+ * generation, "-", the digest. A collection at that generation keeps the blob (Local.isFresh): a commit can still name
+ * it, and no staging pin holds it. The marker is in the directory of the blobs, so the directory sync of the publication
+ * makes it durable before the receipt. A marker of an older generation protects nothing (a commit refuses the receipts
+ * of an older generation), and the inventory of a collection removes it. */
+const FRESH_PREFIX = "fresh-";
+function freshName(generation: i64, blob: Identity): string { return `${FRESH_PREFIX}${generation}-${blob.digest}`; }
+/** The generation of fresh marker NAME, or I64_MAX for any other name. */
+function freshGeneration(name: string): i64 {
+    if (!name.startsWith(FRESH_PREFIX)) { return I64_MAX; }
+    const rest = name.byteSlice(FRESH_PREFIX.byteLength, name.byteLength);
+    const dash = rest.byteIndexOf("-");
+    if (dash < 1) { return I64_MAX; }
+    const matched = parseI64(rest.byteSlice(0, dash)).option();
+    if (matched !== undefined) { return matched; } else { return I64_MAX; }
+}
+/** As publish, for bytes that no staging pin holds: their fresh marker goes first (Local.isFresh). */
+export function Local.publishFresh(self: Local, blob: Identity, data: bytes, generation: i64): Receipt throws string {
+    if (generation <= 0 || !valid(blob)) { throw "invalid placement generation"; }
+    self.disk.open(freshName(generation, blob), WRITE | CREATE).dispose();
+    let existed = false;
+    try { const file = self.disk.open(fileName(blob), READ); existed = true; file.dispose(); } catch { /* no such file: existed stays false */ }
+    const receipt = self.publish(blob, data, generation);
+    // A blob that was here already published no name, so no directory sync took the marker: one does now.
+    if (existed) {
+        self.disk.sync();
+    }
+    return receipt;
+}
+/** True when this node took BLOB for a write in GENERATION (Local.publishFresh). */
+export function Local.isFresh(self: Local, blob: Identity, generation: i64): bool {
+    try {
+        const file = self.disk.open(freshName(generation, blob), READ);
+        file.dispose();
+        return true;
+    } catch {
+        return false;
+    }
+}
+/** The opened handle is consumed on every outcome. Readback and deduplication
+ * use the same size, close and digest contract without a second open. */
+type IntegrityError = | {kind: "io"; message: string;} | {kind: "corrupt"; message: string;};
+// Classification belongs to the sole immutable read owner. A transient IO or
+// uncertain close cannot authorize replacement of healthy persistent bytes.
+function checkImmutable(opened: File, blob: Identity): bytes throws IntegrityError {
+    // A read failure is kept until the handle is closed; the close failure is reported first.
+    let bytesRead = b"";
+    let failure: Option<IntegrityError> = undefined;
+    try {
+        const n = opened.size();
+        if (n === blob.length) { bytesRead = opened.readExact(0, n); }
+        else { failure = { kind: "corrupt", message: "corrupt blob size" }; }
+    } catch (error) { failure = { kind: "io", message: error.message() }; }
+    const closed = opened.dispose();
+    if (!closed) { throw { kind: "io", message: "immutable file close failed" }; }
+    if (failure !== undefined) { throw failure!; }
+    let identical = false;
+    try { identical = same(identity(blob.tenant, bytesRead), blob); } catch {}
+    if (!identical) { throw { kind: "corrupt", message: "immutable digest mismatch" }; }
+    return bytesRead;
+}
+function readImmutable(opened: File, blob: Identity): bytes throws string {
+    try {
+        const data = checkImmutable(opened, blob);
+        return data;
+    } catch (error) {
+        throw integrityMessage(error);
+    }
+}
+/** Both fresh publication and repair reach this only after verified readback.
+ * An uncertain directory sync must never manufacture a durable receipt. */
+function Local.certify(self: Local, blob: Identity, generation: i64): Receipt throws string {
+    let ok: bool;
+    ok = self.disk.sync();
+    if (!ok) { throw "directory sync refused"; }
+    let receipt: Receipt = {
+        blob,
+        node: self.backend.node,
+        incarnation: self.backend.incarnation,
+        generation,
+        policy: self.policy,
+        signature: b""
+    };
+    receipt.signature = Crypto.hmacSha256(self.key, receiptBody(receipt)); return receipt;
+}
+/** Writes the page sums of DATA, the bytes of BLOB, with no sync (SUM_PAGE_BYTES). A failure only makes the next
+ * read of the blob read all of it. */
+export function Local.writeSums(self: Local, blob: Identity, data: bytes): void {
+    if (data.length !== blob.length || data.length <= SUMMED_BLOB_BYTES) { return; }
+    let opened: Option<File> = undefined;
+    try { opened = self.disk.open(sumName(blob), WRITE | CREATE | TRUNCATE); } catch { return; }
+    const file = opened!;
+    let written = true;
+    try { file.writeAt(0, pageSums(data)); } catch { written = false; }
+    file.dispose();
+    if (!written) { try { self.disk.remove(sumName(blob)); } catch {} }
+}
+/** Bytes [START, START+COUNT) of the local copy of BLOB, read page by page and checked against its page sums. None
+ * when there is no local copy, its sums are missing or torn, or a page differs from its sum: the caller then reads
+ * the whole blob (Local.read checks its identity). */
+export function Local.readRange(self: Local, blob: Identity, start: i64, count: i64): Option<bytes> {
+    if (!valid(blob) || blob.length <= SUMMED_BLOB_BYTES || start < 0 || count < 1 || start > blob.length - count) {
+        return undefined;
+    }
+    let table = b"";
+    try { const data = self.disk.readFile(sumName(blob)); table = data; } catch { return undefined; }
+    const pages = (blob.length + SUM_PAGE_BYTES - 1) / SUM_PAGE_BYTES;
+    if (
+        table.length !== 16 + 4 * pages
+            || table.slice(0, 4) !== SUM_MAGIC
+            || i64(table.readU64BE(4)) !== blob.length
+            || table.readU32LE(table.length - 4) !== crc32c(table.slice(0, table.length - 4))
+    ) {
+        return undefined;
+    }
+    const first = start / SUM_PAGE_BYTES;
+    const last = (start + count - 1) / SUM_PAGE_BYTES;
+    const from = first * SUM_PAGE_BYTES;
+    let to = (last + 1) * SUM_PAGE_BYTES;
+    if (to > blob.length) { to = blob.length; }
+    let data = b"";
+    let opened: Option<File> = undefined;
+    try { opened = self.disk.open(fileName(blob), READ); } catch { return undefined; }
+    const file = opened!;
+    let size: i64 = file.size().valueOr(-1);
+    let read: Option<bytes> = undefined;
+    if (size === blob.length) { read = file.readAt(from, to - from).maybe() ?? read; }
+    file.dispose();
+    if (read === undefined) { return undefined; }
+    data = read;
+    if (data.length !== to - from) { return undefined; }
+    for (const page of range(first, last + 1)) {
+        const at = page * SUM_PAGE_BYTES - from;
+        let end = at + SUM_PAGE_BYTES;
+        if (end > data.length) { end = data.length; }
+        if (crc32c(data.slice(at, end)) !== table.readU32LE(12 + 4 * page)) { return undefined; }
+    }
+    return slice(data, start - from, start - from + count);
+}
+/** Bounded reads and end-to-end verification, including local disk/cache bytes. */
+export function Local.read(self: Local, blob: Identity): bytes throws string {
+    if (!valid(blob)) { throw "invalid immutable identity"; }
+    let opened: Option<File> = undefined;
+    opened = self.disk.open(fileName(blob), READ);
+    return readImmutable(opened!, blob);
+}
+export function Local.beginInventory(self: Local, tenant: string): InventoryCursor throws string {
+    if (tenant.byteLength === 0 || tenant.byteLength > 256) { throw "invalid inventory tenant"; }
+    let entries: Entries | undefined = undefined;
+    const value = self.disk.entries(""); entries = value;
+    return
+    {
+        local: self,
+        tenant,
+        prefix: `blob-1-${hexEncode(Crypto.sha256(utf8(tenant)))}-`,
+        entries: entries!,
+        phase: INVENTORY_ACTIVE,
+        failure: "",
+        fresh: 0
+    }
+    ;
+}
+export function InventoryCursor.dispose(self: mut InventoryCursor): bool {
+    if (self.phase !== INVENTORY_ACTIVE) { return true; }
+    const closed = self.entries.dispose();
+    self.phase = INVENTORY_CLOSED;
+    return closed;
+}
+function InventoryCursor.failed(self: mut InventoryCursor, message: string): string {
+    if (self.phase === INVENTORY_ACTIVE) { self.entries.dispose(); }
+    self.phase = INVENTORY_FAILED;
+    self.failure = message;
+    return message;
+}
+function InventoryCursor.names(self: mut InventoryCursor, limit: i64): InventoryNames throws string {
+    if (limit < 1 || limit > MAX_INVENTORY_PAGE) { throw "invalid inventory page budget"; }
+    if (self.phase === INVENTORY_FAILED) { throw self.failure; }
+    if (self.phase === INVENTORY_CLOSED) { throw "inventory cursor is closed"; }
+    if (self.phase === INVENTORY_DONE) { return { digests: [], examined: 0, done: true }; }
+    let names: Vec<string> = [];
+    try { const page = self.entries.read(limit); names = page; } catch (error) { throw self.failed(error.message()); }
+    if (names.length > limit) { throw self.failed("directory cursor exceeded inventory page budget"); }
+    if (names.length === 0) {
+        const closed = self.entries.dispose();
+        self.phase = INVENTORY_DONE;
+        if (!closed) { throw self.failed("directory cursor close failed"); }
+        return { digests: [], examined: 0, done: true };
+    }
+    let digests: Vec<string> = [];
+    for (const name of names) {
+        if (name.byteLength > STORED_PATH_BYTES) {
+            throw self.failed("directory cursor exceeded filename budget");
+        }
+        if (self.fresh > 0 && freshGeneration(name) < self.fresh) {
+            try { self.local.disk.remove(name); } catch {}
+            continue;
+        }
+        if (!name.startsWith(self.prefix)) { continue; }
+        if (name.byteLength !== self.prefix.byteLength + 64) {
+            throw self.failed("invalid immutable filename");
+        }
+        const digest = name.byteSlice(self.prefix.byteLength, name.byteLength);
+        if (!valid({ tenant: self.tenant, digest, length: 0 })) {
+            throw self.failed("invalid immutable filename digest");
+        }
+        digests.push(digest);
+    }
+    return { digests, examined: names.length, done: false };
+}
+function inventoryBlob(local: Local, tenant: string, digest: string): Identity throws string {
+    const probe: Identity = { tenant, digest, length: 0 }; let length: i64 = 0;
+    let file: File;
+    file = local.disk.open(fileName(probe), READ);
+    let failure: Option<string> = undefined;
+    try { length = file.size(); } catch (error) { failure = error.message(); }
+    const closed = file.dispose();
+    if (!closed) { throw "immutable inventory file close failed"; }
+    if (failure !== undefined) { throw failure; }
+    const blob: Identity = { tenant, digest, length };
+    if (!valid(blob)) { throw "corrupt immutable inventory length"; }
+    return blob;
+}
+/** One bounded directory read, including unrelated names in the examination
+ * budget. Empty accepted output does not mean EOF. Mutation has OS iterator
+ * semantics; callers establish their own retained-root cut and retry contract. */
+export function InventoryCursor.read(self: mut InventoryCursor, limit: i64): InventoryPage throws string {
+    const page = self.names(limit); let blobs: Vec<Identity> = [];
+    for (const digest of page.digests) {
+        try {
+            const blob = inventoryBlob(self.local, self.tenant, digest);
+            blobs.push(blob);
+        } catch (error) {
+            throw self.failed(error);
+        }
+    }
+    return { blobs, examined: page.examined, done: page.done };
+}
+/** Sorted stateless convenience with bounded selection memory. It consumes
+ * the complete unsorted directory per call; bounded maintenance uses the
+ * retained beginInventory/read cursor instead. Neither is a namespace snapshot. */
+export function Local.inventory(self: Local, tenant: string, after: string, limit: i64): Inventory throws string {
+    if (
+        tenant.byteLength === 0
+            || tenant.byteLength > 256
+            || limit < 1
+            || limit > 1024
+            || (after.byteLength !== 0 && after.byteLength !== 64)
+    ) {
+        throw "invalid inventory budget or cursor";
+    }
+    if (after.byteLength !== 0 && !valid({ tenant, digest: after, length: 0 })) { throw "invalid inventory cursor"; }
+    let cursor = self.beginInventory(tenant); let names: Vec<string> = [];
+    while (true) {
+        const page = cursor.names(MAX_INVENTORY_PAGE);
+        if (page.done) { break; }
+        for (const digest of page.digests) { if (digest > after) { names.push(digest); } }
+        names = names.toSorted((a, b) => { return a < b; });
+        if (names.length > limit + 1) { names = names.slice(0, limit + 1); }
+    }
+    cursor.dispose(); let blobs: Vec<Identity> = []; let next = "";
+    for (const digest of names) {
+        if (blobs.length === limit) { next = blobs[blobs.length - 1].digest; break; }
+        blobs.push(inventoryBlob(self, tenant, digest));
+    }
+    return { blobs, next };
+}
+/** Replaces the local copy of BLOB, when it exists and fails its check, with the bytes FETCH gives; true when it did.
+ * A missing copy stays missing, and a healthy one is not read again. */
+export function Local.heal(
+    self: Local, blob: Identity, generation: i64, fetch: () => bytes throws string
+): bool throws string {
+    let opened: File; try { opened = self.disk.open(fileName(blob), READ); } catch { return false; } try {
+        checkImmutable(opened, blob);
+        return false;
+    } catch (error) {
+        if (error.kind === "io") { throw integrityMessage(error); }
+    }
+    self.repair(blob, fetch(), generation); return true;
+}
+/** Repair is authorized by the caller's committed reference; no receipt is issued
+ * before digest verification, atomic replacement, readback and directory sync. */
+export function Local.repair(self: Local, blob: Identity, data: bytes, generation: i64): Receipt throws string {
+    if (!valid(blob) || generation <= 0 || !same(blob, identity(blob.tenant, data))) {
+        throw "repair bytes do not match immutable identity";
+    }
+    // Inspection is independent of replacement. A healthy existing immutable
+    // copy needs a current durable proof, never an identical rewrite.
+    let opened: Option<File> = undefined;
+    try { opened = self.disk.open(fileName(blob), READ); } catch (error) {
+        if (error.code !== NOT_FOUND) { throw error.message(); }
+    }
+    if (opened !== undefined) {
+        let verified = false;
+        try { checkImmutable(opened, blob); verified = true; } catch (error) {
+            if (error.kind === "io") { throw integrityMessage(error); }
+        }
+        if (verified) { return self.certify(blob, generation); }
+    }
+    let n: i64;
+    n = self.disk.replaceFile(fileName(blob), data);
+    if (n !== data.length) { throw "short immutable repair publication"; }
+    self.read(blob);
+    const receipt = self.certify(blob, generation);
+    self.writeSums(blob, data);
+    return receipt;
+}
+/** Inspection consumes actual bytes and certifies the qualified directory. It
+ * never replaces data, and an uncertain sync returns no durability proof. */
+export function Local.inspect(self: Local, blob: Identity, generation: i64): Receipt throws string {
+    if (!valid(blob) || generation <= 0) { throw "invalid immutable inspection"; }
+    self.read(blob); return self.certify(blob, generation);
+}
+/** Bytes that the range log already holds durably, kept as a blob with no sync. A copy from
+ * before a crash may be torn: keep writes it again unless it reads back whole. The caller syncs
+ * the kept blobs (syncKept) before its log drops the entries that hold their bytes. */
+export function Local.keep(self: Local, blob: Identity, data: bytes): Identity throws string {
+    // BLOB is the identity of DATA, which the caller computed (a stored write's bytes are hashed once).
+    if (!valid(blob) || data.length !== blob.length) { throw "invalid kept immutable identity"; }
+    const name = fileName(blob);
+    // One open: a new file is empty, an equal copy stays, a torn or different copy is rewritten.
+    let whole = false;
+    let opened: Option<File> = undefined;
+    opened = self.disk.open(name, READ | WRITE | CREATE);
+    const file = opened!;
+    let size: i64 = -1;
+    try { size = file.size(); } catch (e) { file.dispose(); throw e.message(); }
+    let writeError: Option<string> = undefined;
+    let count = data.length;
+    if (size === 0) {
+        whole = true;
+        try { count = file.writeAt(0, data); } catch (e) { writeError = e.message(); }
+    } else if (size === data.length) {
+        try { whole = file.readExact(0, size) === data; } catch {}
+    }
+    const closed = file.dispose();
+    if (writeError !== undefined) { throw writeError; }
+    if (count !== data.length || !closed) { throw "short kept immutable write"; }
+    if (whole) { self.writeSums(blob, data); return blob; }
+    let replaced: Option<File> = undefined;
+    replaced = self.disk.open(name, WRITE | CREATE | TRUNCATE);
+    const out = replaced!;
+    let written: Option<string> = undefined;
+    let wrote: i64 = -1;
+    try { wrote = out.writeAt(0, data); } catch (e) { written = e.message(); }
+    const replacedClosed = out.dispose();
+    if (written !== undefined) { throw written; }
+    if (wrote !== data.length || !replacedClosed) { throw "short kept immutable write"; }
+    self.writeSums(blob, data); return blob;
+}
+function syncFile(disk: Disk, name: string): bool throws string {
+    let file: File;
+    try { file = disk.open(name, WRITE); } catch (e) { throw `kept blob sync open failed: ${e.message()}`; }
+    let synced = false;
+    let syncError: Option<string> = undefined;
+    try { synced = file.sync(); } catch (e) { syncError = e.message(); }
+    const closed = file.dispose();
+    if (syncError !== undefined) { throw syncError; }
+    if (!synced || !closed) { throw "kept blob sync unconfirmed"; }
+    return true;
+}
+/** Makes kept blobs durable with their directory entries: one file system sync when the node owns
+ * the directory (files), otherwise each file (opened for writing: a sync needs it), then the directory. */
+export function Local.syncKept(self: Local, blobs: Vec<Identity>): bool throws string {
+    if (blobs.length === 0) { return true; }
+    if (self.files.length > 0) {
+        for (const dir of self.files) {
+            try { dir.syncFilesystem(); } catch (e) { throw `kept blob file system sync failed: ${e.message()}`; }
+        }
+        return true;
+    }
+    for (const blob of blobs) {
+        syncFile(self.disk, fileName(blob));
+        if (blob.length > SUMMED_BLOB_BYTES) {
+            let sumOpened: Option<File> = undefined;
+            try { sumOpened = self.disk.open(sumName(blob), WRITE); } catch (e) {
+                if (e.code !== NOT_FOUND) { throw `kept blob sum sync open failed: ${e.message()}`; }
+            }
+            if (sumOpened !== undefined) {
+                const sf = sumOpened!;
+                let sumSynced = false;
+                let sumErr: Option<string> = undefined;
+                try { sumSynced = sf.sync(); } catch (e) { sumErr = e.message(); }
+                const sumClosed = sf.dispose();
+                if (sumErr !== undefined) { throw sumErr; }
+                if (!sumSynced || !sumClosed) { throw "kept blob sum sync unconfirmed"; }
+            }
+        }
+    }
+    let ok: bool;
+    ok = self.disk.sync();
+    if (!ok) { throw "kept blob directory sync refused"; }
+    return true;
+}
+/** Only the common lifecycle owner may invoke this after a fenced unreachable cut. */
+export function Local.remove(self: Local, blob: Identity): bool throws string {
+    if (!valid(blob)) { throw "invalid immutable deletion identity"; }
+    let removed = false;
+    try {
+        const ok = self.disk.remove(fileName(blob));
+        removed = ok;
+    } catch (e) {
+        if (e.code !== NOT_FOUND) { throw e.message(); }
+    }
+    try { self.disk.remove(sumName(blob)); } catch {}
+    // A collected blob leaves the cache too.
+    const cache2 = self.cache;
+    if (cache2 !== undefined) {
+        const cname = fileName(blob);
+        let removedCached = false;
+        try { cache2.dir.remove(cname); removedCached = true; } catch (e) { if (e.code === NOT_FOUND) { removedCached = true; } }
+        if (removedCached) {
+            let map = Task.receiveMoved(cache2.entries);
+            try {
+                const prev = map.get(cname);
+                if (prev !== undefined) {
+                    map.delete(cname);
+                    cache2.bytes.fetchAdd(-prev.size);
+                }
+            } finally {
+                Task.handOff(cache2.entries, map);
+            }
+        }
+    }
+    let synced = false;
+    synced = self.disk.sync();
+    if (!synced) { throw "immutable deletion directory sync refused"; }
+    return removed;
+}
+/** Receipts count distinct admitted nodes, sites and providers, never caches. */
+export function verifyReceipts(
+    blob: Identity,
+    receipts: Vec<Receipt>,
+    backends: Vec<Backend>,
+    key: bytes,
+    generation: i64,
+    policy: i64,
+    copies: i64,
+    domains: i64
+): bool throws string {
+    if (
+        !valid(blob)
+            || key.length < 32
+            || copies < 1
+            || domains < 1
+            || domains > copies
+            || receipts.length > 32
+            || backends.length > 32
+    ) {
+        throw "invalid durability policy";
+    }
+    let nodes: Vec<string> = []; let sites: Vec<string> = []; let providers: Vec<string> = [];
+    for (const receipt of receipts) {
+        if (
+            !same(blob, receipt.blob)
+                || receipt.generation !== generation
+                || receipt.policy !== policy
+                || !Crypto.equal(receipt.signature, Crypto.hmacSha256(key, receiptBody(receipt)))
+        ) {
+            throw "invalid durable receipt identity or signature";
+        }
+        let found = false;
+        for (const backend of backends) {
+            if (backend.node === receipt.node && backend.incarnation === receipt.incarnation && backend.durable) {
+                found = true;
+                if (nodes.some(n => { return n === backend.node; })) { throw "duplicate durable receipt"; }
+                nodes.push(backend.node);
+                if (!sites.some(n => { return n === backend.site; })) { sites.push(backend.site); }
+                if (!providers.some(n => { return n === backend.provider; })) { providers.push(backend.provider); }
+            }
+        }
+        if (!found) { throw "receipt from removed, stale or unqualified node"; }
+    }
+    if (nodes.length < copies || sites.length < domains || providers.length < domains) {
+        throw `durable failure-domain coverage unavailable: ${nodes.length} of ${copies} copies have a receipt, in ${sites.length} sites and ${providers.length} providers of ${domains}`;
+    }
+    return true;
+}
+
+/** Logical spans of a retained immutable manifest. Gaps are implicit zeroes;
+ * FS extent fragments and dense Object chunks use this same byte owner. */
+export type Span = {offset: i64; length: i64; blobOffset: i64; blob: Identity;};
+type ManifestSource = | {kind: "spans"; values: Vec<Span>;} | {kind: "blobs"; values: Vec<Identity>; offset: i64;};
+export type Cursor = {_source: ManifestSource; _at: i64; _offset: i64; _end: i64;};
+function validSpan(span: Span, tenant: string, size: i64, previous: i64): bool {
+    return valid(span.blob)
+        && span.blob.tenant === tenant
+        && span.offset >= previous
+        && span.length > 0
+        && span.length <= size
+        && span.offset <= size - span.length
+        && span.blobOffset >= 0
+        && span.length <= span.blob.length
+        && span.blobOffset <= span.blob.length - span.length;
+}
+export function cursor(tenant: string, spans: Vec<Span>, size: i64, start: i64, end: i64): Cursor throws string {
+    if (
+        tenant.byteLength === 0
+            || tenant.byteLength > 256
+            || spans.length > 65536
+            || size < 0
+            || start < 0
+            || end < start
+            || end > size
+    ) {
+        throw "invalid immutable range admission";
+    }
+    let previous: i64 = 0;
+    let at: i64 = 0;
+    for (const span of spans) {
+        if (!validSpan(span, tenant, size, previous)) { throw "invalid immutable manifest span"; }
+        previous = span.offset + span.length;
+        if (previous <= start) { at += 1; }
+    }
+    return { _source: { kind: "spans", values: spans }, _at: at, _offset: start, _end: end };
+}
+export function dense(tenant: string, blobs: Vec<Identity>, size: i64, start: i64, end: i64): Cursor throws string {
+    if (
+        tenant.byteLength === 0
+            || tenant.byteLength > 256
+            || blobs.length > 65536
+            || size < 0
+            || start < 0
+            || end < start
+            || end > size
+    ) {
+        throw "invalid dense immutable admission";
+    }
+    let offset: i64 = 0;
+    let at: i64 = 0;
+    let lower: i64 = 0;
+    for (const blob of blobs) {
+        const span: Span = { offset, length: blob.length, blobOffset: 0, blob };
+        if (!validSpan(span, tenant, size, offset)) { throw "invalid dense immutable span"; }
+        offset += blob.length;
+        if (offset <= start) { at += 1; lower = offset; }
+    }
+    if (offset !== size) { throw "dense immutable length mismatch"; }
+    return { _source: { kind: "blobs", values: blobs, offset: lower }, _at: at, _offset: start, _end: end };
+}
+/** Dense object metadata is already an immutable chunk vector. Retain it as
+ * supplied rather than allocating a second full directory of Span records. */
+function Cursor.selected(self: mut Cursor): Option<Span> {
+    const matched = self._source;
+    switch (matched.kind) {
+        case "spans": {
+            const values = matched.values;
+            while (self._at < values.length && values[self._at].offset + values[self._at].length <= self._offset) {
+                self._at += 1;
+            }
+            if (self._at < values.length) { return values[self._at]; }
+            return undefined;
+        }
+        case "blobs": {
+            const values = matched.values; const offset = matched.offset;
+            let lower = offset;
+            while (self._at < values.length && values[self._at].length <= self._offset - lower) {
+                lower += values[self._at].length;
+                self._at += 1;
+            }
+            self._source = { kind: "blobs", values, offset: lower };
+            if (self._at < values.length) { const blob = values[self._at]; return Span(lower, blob.length, 0, blob); }
+            return undefined;
+        }
+    }
+}
+/** One verified piece or one bounded zero-filled hole. No previous byte piece
+ * is retained, and a cursor traverses admitted metadata at most once. */
+export function Cursor.next(
+    self: mut Cursor, fetch: (blob: Identity) => bytes throws string
+): Option<bytes> throws string {
+    if (self._offset === self._end) { return undefined; } const span = self.selected();
+    const end = pieceEnd(self._offset, self._end, span);
+    const piece = rangePiece(self._offset, end, span, fetch, "immutable range digest mismatch");
+    self._offset = end;
+    return piece;
+}
+function pieceEnd(offset: i64, end: i64, span: Option<Span>): i64 {
+    let stop = end;
+    if (stop - offset > MAX_CHUNK) { stop = offset + MAX_CHUNK; }
+    if (span !== undefined) {
+        const s = span;
+        if (s.offset > offset) {
+            if (s.offset < stop) { stop = s.offset; }
+        } else if (s.offset + s.length < stop) {
+            stop = s.offset + s.length;
+        }
+    }
+    return stop;
+}
+/** Both physical representations use one hole/fragment/digest owner. Fetch
+ * errors remain in their caller's error domain; no retry advances an offset. */
+function rangePiece<E>(
+    offset: i64, end: i64, span: Option<Span>, fetch: (blob: Identity) => bytes throws E, corrupt: E
+): bytes throws E {
+    if (span === undefined || span.offset > offset) {
+        const zeroes: bytes = new Array(end - offset).fill(0u);
+        return zeroes;
+    }
+    const s = span;
+    const data = fetch(s.blob);
+    if (data.length > MAX_CHUNK || !same(identity(s.blob.tenant, data)!, s.blob)) {
+        throw corrupt;
+    }
+    const begin = s.blobOffset + offset - s.offset;
+    return data.slice(begin, begin + end - offset);
+}
+
+// The stored form keeps even a large extent directory outside RAM. Root
+// publication, immutable retention and read capabilities remain with Store's
+// existing semantic client; a descriptor alone grants no authority to fetch.
+export const MAX_MANIFEST_SPAN_BYTES: i64 = 360; // three span i64s + Identity(tenant<=256)
+export type StoredManifest = {tenant: string; size: i64; dense: bool; spans: StoredCatalog;};
+export type ManifestPages = {manifest: StoredManifest; indexEnd: i64;};
+export type ManifestCursor = {
+    manifest: StoredManifest;
+    cursor: StoredCatalogCursor;
+    lease: ResourceLease;
+    offset: i64;
+    end: i64;
+    previous: i64;
+    span: Option<Span>;
+    pending: Option<CatalogAddress>;
+    eof: bool;
+    closed: bool;
+    fault: Option<IoError>;
+};
+function spanKey(offset: i64): bytes { let out = b""; writeU64BE(out, u64(offset)); return out; }
+export function writeSpan(out: mut bytes, span: Span): void {
+    writeInt(out, span.offset);
+    writeInt(out, span.length);
+    writeInt(out, span.blobOffset);
+    writeIdentity(out, span.blob);
+}
+export function Reader.span(self: mut Reader): Span {
+    const offset = self.int64();
+    const length = self.int64();
+    const blobOffset = self.int64();
+    return { offset, length, blobOffset, blob: self.identity() };
+}
+export function StoredManifest.valid(self: StoredManifest): bool {
+    return self.tenant.byteLength > 0
+        && self.tenant.byteLength <= 256
+        && self.size >= 0
+        && self.spans.valid()
+        && self.spans.maxValueBytes === MAX_MANIFEST_SPAN_BYTES;
+}
+/** Sorted nonoverlapping spans stream into the common catalog. A dense object
+ * manifest must cover size exactly; a sparse file manifest may contain holes.
+ * This returns an unpublished candidate, never a durability acknowledgment. */
+export function buildManifestContext(
+    data: File,
+    index: File,
+    dataPath: string,
+    indexPath: string,
+    object: bytes,
+    credits: ResourceContext,
+    tenant: string,
+    size: i64,
+    dense: bool,
+    maxPageBytes: i64,
+    pull: () => Option<Span> throws IoError
+): ManifestPages throws IoError {
+    if (tenant.byteLength === 0 || tenant.byteLength > 256 || size < 0) { throw osError(-22); }
+    const previous = Memory.create<i64>(0);
+    const next = (): Option<CatalogInput> throws IoError => {
+        const got = pull();
+        const end = Memory.load(previous);
+        if (got === undefined) {
+            if (dense && end !== size) { throw osError(-22); }
+            return undefined;
+        }
+        const span = got;
+        if (!validSpan(span, tenant, size, end) || (dense && span.offset !== end)) { throw osError(-22); }
+        Memory.store(previous, span.offset + span.length);
+        let wire = b"";
+        writeSpan(wire, span);
+        return Option.some<CatalogInput>({key: spanKey(span.offset), value: wire});
+    };
+    const built = buildCatalogPagesContext(
+        data, index, dataPath, indexPath, object, credits, maxPageBytes, MAX_MANIFEST_SPAN_BYTES, next
+    );
+    return
+    {manifest: {tenant: tenant, size: size, dense: dense, spans: built.catalog}, indexEnd: built.indexEnd}
+    ;
+}
+export function StoredManifest.rangeContext(
+    self: StoredManifest, cache: mut PageCache, credits: ResourceContext, start: i64, end: i64
+): ManifestCursor throws IoError {
+    if (!self.valid() || start < 0 || end < start || end > self.size) { throw osError(-22); }
+    const lease = credits.reserve(4096 + self.tenant.byteLength * 4, 0);
+    try {
+        const cursor = self.openRange(cache, credits, start, end, lease);
+        return cursor;
+    } catch (e) {
+        credits.giveBack(lease);
+        throw e;
+    }
+}
+function StoredManifest.openRange(
+    self: StoredManifest, cache: mut PageCache, credits: ResourceContext, start: i64, end: i64, lease: ResourceLease
+): ManifestCursor throws IoError {
+    let lower = spanKey(start);
+    if (start < end) {
+        const floor = self.spans.floorContext(cache, credits, lower);
+        if (floor !== undefined) {
+            lower = floor.key;
+            if (lower.length !== 8 || lower.readU64BE(0) > u64(start)) { throw osError(-74); }
+        }
+    }
+    const cursor = self.spans.seekContext(cache, credits, lower);
+    return
+    {
+        manifest: self,
+        cursor: cursor,
+        lease: lease,
+        offset: start,
+        end: end,
+        previous: 0,
+        span: undefined,
+        pending: undefined,
+        eof: false,
+        closed: false,
+        fault: undefined
+    }
+    ;
+}
+function ManifestCursor.corrupt(self: mut ManifestCursor): bool throws IoError {
+    self.fault = osError(-74);
+    throw self.fault!;
+}
+function ManifestCursor.fill(
+    self: mut ManifestCursor, cache: mut PageCache, credits: ResourceContext
+): bool throws IoError {
+    if (self.span !== undefined && self.span!.offset + self.span!.length <= self.offset) { self.span = undefined; }
+    while (self.span === undefined && !self.eof) {
+        if (self.pending === undefined) {
+            const next = self.cursor.nextContext(cache, credits);
+            if (next === undefined) { self.eof = true; break; }
+            self.pending = next;
+        }
+        const address = self.pending!;
+        let decoded: Option<Span> = undefined;
+        try { decoded = readManifestSpan(self.manifest, address, cache, credits, self.previous); } catch (error) {
+            if (error.code === -74) { return self.corrupt(); }
+            throw error;
+        }
+        const span = decoded!;
+        if (self.manifest.dense && self.previous > 0 && span.offset !== self.previous) { return self.corrupt(); }
+        self.previous = span.offset + span.length;
+        self.pending = undefined;
+        if (self.previous > self.offset) { self.span = span; }
+    }
+    if (self.manifest.dense && (self.span === undefined || self.span!.offset > self.offset)) { return self.corrupt(); }
+    return true;
+}
+/** One caller-owned leased piece. Metadata IO refusal keeps its pending row;
+ * fetch/digest/admission refusal keeps its byte offset. Outputs stay charged
+ * through cache eviction and cannot be closed through another execution fence. */
+export function ManifestCursor.nextContext(
+    self: mut ManifestCursor,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    fetch: (blob: Identity) => bytes throws IoError
+): Option<LeasedPage> throws IoError {
+    if (self.closed || !credits.valid(self.lease)) { throw osError(-116); }
+    if (self.fault !== undefined) { throw self.fault!; }
+    if (self.offset === self.end) { return undefined; }
+    self.fill(cache, credits);
+    const end = pieceEnd(self.offset, self.end, self.span);
+    let sourceBytes: i64 = 0;
+    if (self.span !== undefined && self.span!.offset <= self.offset) { sourceBytes = self.span!.blob.length; }
+    const needed = sourceBytes * 4 + (end - self.offset) * 4 + 256;
+    const available = credits.available();
+    if (needed > available) { cache.reclaimContext(credits, needed - available); }
+    const lease = credits.reserve(needed, 0);
+    try {
+        const data = rangePiece(self.offset, end, self.span, fetch, osError(-74));
+        self.offset = end;
+        return Option.some<LeasedPage>({data: data, lease: lease});
+    } catch (e) {
+        credits.giveBack(lease);
+        throw e;
+    }
+}
+export function ManifestCursor.closeContext(
+    self: mut ManifestCursor, credits: ResourceContext
+): bool throws IoError {
+    if (self.closed || !credits.valid(self.lease)) { throw osError(-116); }
+    self.cursor.closeContext(credits);
+    self.span = undefined;
+    self.pending = undefined;
+    self.closed = true;
+    return credits.release(self.lease);
+}
+
+// Immutable range reads reuse Disk.PageCache, not a second byte-cache engine.
+export type ImmutableCache = {
+    pages: PageCache;
+    credits: ResourceContext;
+    known: Map<string, StoredPage>;
+    names: Vec<string>;
+    hand: i64;
+    slots: i64;
+    metadata: ResourceLease;
+    verifiedBytes: i64;
+    pulledBytes: i64;
+};
+export function immutableCache(
+    disk: Disk, credits: ResourceContext, slots: i64, memory: i64
+): ImmutableCache throws IoError {
+    if (slots < 1 || slots > 4096) { throw osError(-22); }
+    const metadata = credits.reserve(slots * 1024 + 256, 0);
+    let built: Option<PageCache> = undefined;
+    try { built = pageCacheContext(disk, credits, slots, memory); } catch (error) {
+        credits.giveBack(metadata);
+        throw error;
+    }
+    return ImmutableCache(built!, credits, new Map<string, StoredPage>(), [], 0, slots, metadata, 0, 0);
+}
+function ImmutableCache.remember(self: mut ImmutableCache, key: string, address: StoredPage): void {
+    if (!self.known.has(key)) {
+        if (self.names.length < self.slots) {
+            self.names.push(key);
+        } else {
+            self.known.delete(self.names[self.hand]);
+            self.names[self.hand] = key;
+            self.hand = (self.hand + 1) % self.slots;
+        }
+    }
+    self.known.set(key, address);
+}
+function immutableCacheKey(blob: Identity): string { return `${blob.tenant}:${blob.digest}:${blob.length}`; }
+function cacheError(error: IoError): string { return `immutable cache admission or IO failed: ${error.reason()}`; }
+/** Bytes [START, START+COUNT) of BLOB if its verified page is in memory now: no read, no check. */
+export function ImmutableCache.resident(
+    self: mut ImmutableCache, blob: Identity, start: i64, count: i64
+): Option<bytes> {
+    if (!valid(blob) || start < 0 || count < 1 || start > blob.length - count) { return undefined; }
+    const address = self.known.get(immutableCacheKey(blob));
+    if (address === undefined) { return undefined; }
+    const page = self.pages.resident(address);
+    if (page === undefined) { return undefined; } else {
+        if (page.data.length !== blob.length) { return undefined; }
+        return slice(page.data, start, start + count);
+    }
+}
+/** Cache residency proves bytes only. The caller must independently validate current metadata, tenant ACLs or a
+ * retained snapshot capability on EVERY read. A pull returns verified bytes (Local.read and a peer copy check the
+ * identity), so a miss hashes once, at its source. A page that left memory and is read again from its file is verified
+ * here; resident hits read no file and hash nothing. Bytes [START, START+COUNT) of BLOB, or none on a miss. */
+export function ImmutableCache.cached(self: mut ImmutableCache, blob: Identity, start: i64, count: i64): Option<bytes> throws string {
+    if (!valid(blob) || start < 0 || count < 0 || start > blob.length || count > blob.length - start) {
+        throw "invalid immutable range";
+    }
+    if (blob.length === 0) {
+        if (!same(identity(blob.tenant, b""), blob)) {
+            throw "empty immutable identity mismatch";
+        }
+        return b"";
+    }
+    const key = immutableCacheKey(blob); const address = self.known.get(key);
+    if (address === undefined) { return undefined; }
+    const misses = self.pages.misses();
+    let pinned: Option<CachedPage> = self.pages.pinContext(self.credits, address).maybe();
+    if (pinned !== undefined) {
+        let page = pinned;
+        if (self.pages.misses() !== misses) {
+            self.verifiedBytes += blob.length;
+            // A page read back from its file that no longer has the blob's bytes is dropped: the caller pulls it again.
+            if (!same(identity(blob.tenant, page.data), blob)) {
+                try { page.closeContext(self.pages, self.credits); } catch {}
+                try { self.pages.invalidateTailContext(self.credits, address.object, address.path, 0); } catch {}
+                self.known.delete(key);
+                return undefined;
+            }
+        }
+        const out = page.data.slice(start, start + count);
+        try { page.closeContext(self.pages, self.credits); } catch (error) { throw cacheError(error); }
+        return out;
+    }
+    self.known.delete(key);
+    return undefined;
+}
+/** Keeps DATA, the verified bytes of BLOB that a pull gave, in the cache (its credits taken here), and gives its range
+ * [START, START+COUNT). A length that is not the blob's is refused and keeps nothing. No wait: a caller that shares the
+ * cache pulls outside it, then admits. */
+export function ImmutableCache.admit(
+    self: mut ImmutableCache, blob: Identity, data: bytes, start: i64, count: i64
+): bytes throws string {
+    let admitted: Option<ResourceLease> = undefined;
+    try { admitted = self.credits.reserve(blob.length * 8 + 8192, 0); } catch (error) { throw cacheError(error); }
+    const lease = admitted!;
+    self.pulledBytes += data.length;
+    if (data.length !== blob.length) {
+        self.credits.giveBack(lease);
+        throw "immutable cache input content mismatch";
+    }
+    const key = immutableCacheKey(blob);
+    const location: StoredPage = {
+        object: Crypto.sha256(utf8(blob.tenant)),
+        path: fileName(blob),
+        offset: 0,
+        length: blob.length,
+        crc: crc32c(data)
+    };
+    let seeded: Option<CachedPage> = undefined;
+    try { seeded = self.pages.seedContext(self.credits, location, data); } catch (error) {
+        self.credits.giveBack(lease);
+        throw cacheError(error);
+    }
+    let page = seeded!;
+    self.remember(key, location);
+    const out = page.data.slice(start, start + count);
+    let closed = page.closeContext(self.pages, self.credits).valueOr(false);
+    let released = self.credits.release(lease).valueOr(false);
+    if (!closed || !released) { throw "immutable cache lifetime release unconfirmed"; }
+    return out;
+}
+/** The range of BLOB from the cache, else pulled by PULL and admitted: for the cache's one owner, which may wait in
+ * PULL. A cache that tasks share is read with `cached`, pulled outside it, then `admit`. */
+export function ImmutableCache.read(
+    self: mut ImmutableCache, blob: Identity, start: i64, count: i64, pull: (blob: Identity) => bytes throws string
+): bytes throws string {
+    const hit = self.cached(blob, start, count);
+    if (hit !== undefined) { return hit!; }
+    return self.admit(blob, pull(blob), start, count);
+}
+export function ImmutableCache.dispose(self: mut ImmutableCache): bool throws IoError {
+    self.pages.closeContext(self.credits);
+    self.known = new Map<string, StoredPage>();
+    self.names = [];
+    return self.credits.release(self.metadata);
+}
+
+/** Semantic owners use this only for manifests already admitted at mutation or
+ * recovery. Public/untrusted manifests use cursor's complete validation. */
+function admittedCursor(
+    tenant: string, spans: Vec<Span>, size: i64, start: i64, end: i64
+): Cursor throws string {
+    if (tenant.byteLength === 0 || tenant.byteLength > 256 || size < 0 || start < 0 || end < start || end > size) {
+        throw "invalid immutable range admission";
+    }
+    let lo: i64 = 0;
+    let hi = spans.length;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        const span = spans[mid];
+        if (span.offset + span.length <= start) { lo = mid + 1; } else { hi = mid; }
+    }
+    return { _source: { kind: "spans", values: spans }, _at: lo, _offset: start, _end: end };
+}
+
+export function Spans.validate(self: Spans, tenant: string, size: i64): bool throws IoError {
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "managed": { break; }
+        case "unbound": { throw osError(-116); }
+        case "stored": {
+            const root = matched.root;
+            if (root.tenant !== tenant || root.size !== size || root.dense) { throw osError(-74); } break;
+        }
+    }
+    let iterator = self.iterator();
+    let previous: i64 = 0;
+    let count: i64 = 0;
+    let failure: IoError | undefined = undefined;
+    try {
+        while (true) {
+            const row = iterator.next();
+            if (row === undefined) { break; }
+            if (!validSpan(row, tenant, size, previous)) { throw osError(-74); }
+            previous = row.offset + row.length;
+            count += 1;
+        }
+    } catch (error) { failure = error; }
+    // The iterator is disposed on every path; the first failure is the one reported.
+    let disposed: IoError | undefined = undefined;
+    try { iterator.dispose(); } catch (error) { disposed = error; }
+    if (failure !== undefined) { throw failure; }
+    if (disposed !== undefined) { throw disposed; }
+    if (count !== self.length) { throw osError(-74); }
+    return true;
+}
+
+function integrityMessage(error: IntegrityError): string {
+    switch (error.kind) {
+        case "io": { const message = error.message; return message; }
+        case "corrupt": { const message = error.message; return message; }
+    }
+}
+
+// The semantic extent directory has one API and one immutable root. Small
+// imported directories retain their bounded in-memory form; native namespaces
+// bind the existing StoredManifest to their common page owner on first write.
+export type ManifestPosition = {tenant: string; size: i64; dense: bool; spans: CatalogPosition;};
+type SpanSource = | {
+    kind: "managed";
+    values: Vec<Span>;
+} | {
+    kind: "stored";
+    root: StoredManifest;
+    owner: Ref<NativePages>;
+} | {
+    kind: "unbound";
+    position: ManifestPosition;
+};
+export type Spans = {length: i64; source: Ref<SpanSource>;};
+type SpanWalk = | {
+    kind: "managed";
+    values: Vec<Span>;
+    at: i64;
+    end: i64;
+} | {
+    kind: "stored";
+    cursor: ManifestCursor;
+    owner: Ref<NativePages>;
+};
+export type SpanIterator = {walk: Ref<SpanWalk>; closed: bool;};
+export type ExtentRange = {start: i64; end: i64;};
+/** Expand a semantic edit to whole original boundary records, so splitting one
+ * extent accounts for both surviving fragments in reachability changes. */
+export function Spans.coveredRange(self: Spans, start: i64, end: i64): ExtentRange throws IoError {
+    if (start < 0 || end < start) { throw osError(-22); }
+    let range: ExtentRange = { start, end };
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "unbound": { throw osError(-116); }
+        case "managed": {
+            const values = matched.values;
+            for (const span of values) {
+                if (span.offset < start && span.offset + span.length > start) { range.start = span.offset; }
+                if (span.offset < end && span.offset + span.length > end) { range.end = span.offset + span.length; }
+                if (span.offset >= end) { break; }
+            } break;
+        }
+        case "stored": {
+            const root = matched.root; const owner = matched.owner;
+            const admitted = range;
+            range = withPages<ExtentRange>(owner, (pages: mut NativePages): ExtentRange throws IoError => {
+                let bounds = admitted;
+                for (const position of [start, end]) {
+                    const address = root.spans.floorContext(pages.cache, pages.credits, spanKey(position));
+                    if (address !== undefined) {
+                        const span = readManifestSpan(root, address, pages.cache, pages.credits, 0);
+                        if (span.offset < position && span.offset + span.length > position) {
+                            if (position === start) {
+                                bounds.start = span.offset;
+                            } else {
+                                bounds.end = span.offset + span.length;
+                            }
+                        }
+                    }
+                }
+                return bounds;
+            }); break;
+        }
+    }
+    return range;
+}
+export function Spans.iteratorRange(self: Spans, start: i64, end: i64): SpanIterator throws IoError {
+    if (start < 0 || end < start) { throw osError(-22); }
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "unbound": { throw osError(-116); }
+        case "managed": {
+            const values = matched.values;
+            let lower: i64 = 0;
+            let upper = values.length;
+            while (lower < upper) {
+                const middle = lower + (upper - lower) / 2;
+                const span = values[middle];
+                if (span.offset + span.length <= start) { lower = middle + 1; } else { upper = middle; }
+            }
+            return {
+                walk: Memory.create(({ kind: "managed", values, at: lower, end } satisfies SpanWalk)), closed: false
+            };
+        }
+        case "stored": {
+            const root = matched.root; const owner = matched.owner;
+            let lower = start;
+            let upper = end;
+            if (lower > root.size) { lower = root.size; }
+            if (upper > root.size) { upper = root.size; }
+            const from = lower;
+            const to = upper;
+            const opened = withPages<ManifestCursor>(owner, (
+                pages: mut NativePages
+            ): ManifestCursor throws IoError => {
+                return root.rangeContext(pages.cache, pages.credits, from, to);
+            });
+            return {
+                walk: Memory.create(({ kind: "stored", cursor: opened, owner } satisfies SpanWalk)), closed: false
+            };
+        }
+    }
+}
+export function Roots.iteratorRange(
+    self: Roots, bounds: ExtentRange
+): RootIterator throws IoError {
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "list": { throw osError(-22); }
+        case "stored": { throw osError(-22); }
+        case "manifest": {
+            const directory = matched.spans;
+            return {
+                walk: Memory.create(
+                    ({ kind: "manifest", cursor: directory.iteratorRange(bounds.start, bounds.end) } satisfies RootWalk)
+                ),
+                closed: false
+            };
+        }
+    }
+}
+type SpanStep = {cursor: ManifestCursor; span: Option<Span>; fault: Option<IoError>;};
+export function spans(values: Vec<Span>): Spans {
+    return { length: values.length, source: Memory.create(({ kind: "managed", values } satisfies SpanSource)) };
+}
+export function nativeSpans(owner: Ref<NativePages>, tenant: string, size: i64): Spans throws IoError {
+    const built = withPages<ManifestPages>(owner, (pages: mut NativePages): ManifestPages throws IoError => {
+        return buildManifestContext(pages.data, pages.index, pages.dataPath, pages.indexPath, pages.object, pages.credits, tenant, size, false, pages.maxPageBytes, (): Option<Span> throws IoError => {
+            return undefined;
+        });
+    });
+    return adoptSpans(owner, built.manifest);
+}
+/** Streams the spans into a manifest of OWNER: a managed import, or a native manifest of another owner (a page
+ * compaction, Volume.compactPages). A manifest of OWNER itself is refused. */
+export function Spans.page(self: Spans, owner: Ref<NativePages>, tenant: string, size: i64): Spans throws IoError {
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "stored": {
+            const source = matched.owner;
+            if (Memory.sameIdentity(source, owner)) { throw osError(-22); }
+            break;
+        }
+        case "unbound": { throw osError(-22); }
+        case "managed": { break; }
+    }
+    let candidate = nativeSpans(owner, tenant, size);
+    let iterator = self.iterator();
+    let failure: IoError | undefined = undefined;
+    try {
+        while (true) {
+            const row = iterator.next();
+            if (row === undefined) { break; }
+            const span = row;
+            candidate = candidate.replace(tenant, size, span.offset, span.offset + span.length, span);
+        }
+    } catch (error) { failure = error; }
+    // The iterator is disposed on every path; the first failure is the one reported.
+    let disposed: IoError | undefined = undefined;
+    try { iterator.dispose(); } catch (error) { disposed = error; }
+    if (failure !== undefined) { throw failure; }
+    if (disposed !== undefined) { throw disposed; }
+    candidate.validate(tenant, size);
+    return candidate;
+}
+export function adoptSpans(owner: Ref<NativePages>, root: StoredManifest): Spans throws IoError {
+    const pages = Memory.load(owner);
+    if (
+        !root.valid()
+            || root.dense
+            || root.spans.dataPath !== pages.dataPath
+            || root.spans.index.root.object !== pages.object
+            || root.spans.index.root.path !== pages.indexPath
+            || root.spans.index.maxPageBytes !== pages.maxPageBytes
+    ) {
+        throw osError(-74);
+    }
+    return Spans(root.spans.index.count, Memory.create(({ kind: "stored", root, owner } satisfies SpanSource)));
+}
+export function Spans.native(self: Spans): bool { return Memory.load(self.source).kind !== "managed"; }
+/** Immutable reachability can stream the manifest without allocating one
+ * identity record per extent. This never grants read or publication authority. */
+type RootSource = | {
+    kind: "list";
+    values: Vec<Identity>;
+} | {
+    kind: "manifest";
+    spans: Spans;
+} | {
+    kind: "stored";
+    catalog: StoredCatalog;
+    owner: Ref<NativePages>;
+};
+export type Roots = {length: i64; source: Ref<RootSource>;};
+type RootWalk = | {
+    kind: "list";
+    values: Vec<Identity>;
+    at: i64;
+} | {
+    kind: "manifest";
+    cursor: SpanIterator;
+} | {
+    kind: "stored";
+    cursor: StoredCatalogCursor;
+    owner: Ref<NativePages>;
+    at: i64;
+};
+export type RootIterator = {walk: Ref<RootWalk>; closed: bool;};
+const MAX_ROOT_RECORD_BYTES: i64 = 336;
+type RootStep = {cursor: StoredCatalogCursor; row: Option<Identity>; fault: Option<IoError>;};
+function rootKey(position: i64): bytes { let key = b""; writeU64BE(key, u64(position)); return key; }
+function readRoot(address: CatalogAddress, position: i64, pages: mut NativePages): Identity throws IoError {
+    let leased = address.readContext(pages.cache, pages.credits);
+    let input = reader(leased.data);
+    const value = input.identity();
+    const canonical = address.key === rootKey(position) && !input.bad && input.done() && valid(value);
+    leased.closeContext(pages.credits);
+    if (!canonical) { throw osError(-74); }
+    return value;
+}
+/** Lists become common catalog pages before a native source retains them.
+ * Existing manifest/catalog roots are already immutable and need no rewrite. */
+export function Roots.page(
+    self: Roots, owner: Ref<NativePages>
+): Roots throws IoError {
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "manifest": { return self; }
+        case "stored": { return self; }
+        case "list": {
+            const values = matched.values;
+            const at = Memory.create<i64>(0);
+            const built = withPages<CatalogPages>(owner, (pages: mut NativePages): CatalogPages throws IoError => {
+                return buildCatalogPagesContext(pages.data, pages.index, pages.dataPath, pages.indexPath, pages.object, pages.credits, pages.maxPageBytes, MAX_ROOT_RECORD_BYTES, (): Option<CatalogInput> throws IoError => {
+                    const position = Memory.load(at);
+                    if (position >= values.length) { return undefined; }
+                    const value = values[position];
+                    if (!valid(value)) { throw osError(-22); }
+                    Memory.store(at, position + 1);
+                    let wire = b"";
+                    writeIdentity(wire, value);
+                    return CatalogInput(rootKey(position), wire);
+                });
+            });
+            return {
+                length: self.length,
+                source: Memory.create(({ kind: "stored", catalog: built.catalog, owner } satisfies RootSource))
+            };
+        }
+    }
+}
+export function roots(values: Vec<Identity>): Roots {
+    return { length: values.length, source: Memory.create(({ kind: "list", values } satisfies RootSource)) };
+}
+export function manifestRoots(directory: Spans): Roots {
+    return {
+        length: directory.length, source: Memory.create(({ kind: "manifest", spans: directory } satisfies RootSource))
+    };
+}
+export function Roots.at(self: Roots, position: i64): Identity {
+    assert(position >= 0 && position < self.length);
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "list": { const values = matched.values; return values[position]; }
+        case "manifest": { const directory = matched.spans; return directory.at(position).blob; }
+        case "stored": {
+            const catalog = matched.catalog; const owner = matched.owner;
+            return (withPages<Identity>(owner, (pages: mut NativePages): Identity throws IoError => {
+                const address = (catalog.atRankContext(pages.cache, pages.credits, position))!;
+                return readRoot(address, position, pages);
+            }))!;
+        }
+    }
+}
+export function Roots.iterator(self: Roots): RootIterator throws IoError {
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "list": {
+            const values = matched.values;
+            return { walk: Memory.create(({ kind: "list", values, at: 0 } satisfies RootWalk)), closed: false };
+        }
+        case "manifest": {
+            const directory = matched.spans;
+            return {
+                walk: Memory.create(({ kind: "manifest", cursor: directory.iterator() } satisfies RootWalk)),
+                closed: false
+            };
+        }
+        case "stored": {
+            const catalog = matched.catalog; const owner = matched.owner;
+            const opened = withPages<StoredCatalogCursor>(owner, (
+                pages: mut NativePages
+            ): StoredCatalogCursor throws IoError => {
+                return catalog.keyedContext(pages.cache, pages.credits, b"");
+            });
+            return {
+                walk: Memory.create(({ kind: "stored", cursor: opened, owner, at: 0 } satisfies RootWalk)),
+                closed: false
+            };
+        }
+    }
+}
+export function RootIterator.next(self: mut RootIterator): Option<Identity> throws IoError {
+    if (self.closed) { throw osError(-116); }
+    let walk = Memory.load(self.walk);
+    switch (walk.kind) {
+        case "list": {
+            const values = walk.values; const at = walk.at;
+            if (at >= values.length) { return undefined; }
+            Memory.store(self.walk, { kind: "list", values, at: at + 1 });
+            return values[at];
+        }
+        case "manifest": {
+            const cursor = walk.cursor;
+            let current = cursor;
+            let next: Option<Span> = undefined;
+            try { next = current.next(); } finally { Memory.store(self.walk, { kind: "manifest", cursor: current }); }
+            if (next === undefined) { return undefined; }
+            return next.blob;
+        }
+        case "stored": {
+            const cursor = walk.cursor; const owner = walk.owner; const at = walk.at;
+            const step = withPages<RootStep>(owner, (pages: mut NativePages): RootStep throws IoError => {
+                let current = cursor;
+                let row: Option<Identity> = undefined;
+                let fault: Option<IoError> = undefined;
+                try {
+                    const address = current.nextContext(pages.cache, pages.credits);
+                    if (address !== undefined) { row = readRoot(address, at, pages); }
+                } catch (error) { fault = error; }
+                return { cursor: current, row, fault };
+            });
+            let position = at;
+            if (step.row !== undefined) { position += 1; }
+            Memory.store(self.walk, { kind: "stored", cursor: step.cursor, owner, at: position });
+            if (step.fault !== undefined) { throw step.fault!; }
+            return step.row;
+        }
+    }
+}
+export function RootIterator.dispose(self: mut RootIterator): bool throws IoError {
+    if (self.closed) { throw osError(-116); }
+    const matched = Memory.load(self.walk);
+    switch (matched.kind) {
+        case "list": { break; }
+        case "manifest": { const cursor = matched.cursor; let current = cursor; current.dispose(); break; }
+        case "stored": {
+            const cursor = matched.cursor; const owner = matched.owner;
+            withPages<bool>(owner, (pages: mut NativePages): bool throws IoError => {
+                let current = cursor;
+                return current.closeContext(pages.credits);
+            }); break;
+        }
+    }
+    Memory.store(self.walk, { kind: "list", values: [], at: 0 });
+    self.closed = true;
+    return true;
+}
+export function sameRoots(a: Roots, b: Roots): bool {
+    const first = Memory.load(a.source);
+    const second = Memory.load(b.source);
+    switch (first.kind) {
+        case "list": {
+            const values = first.values;
+            switch (second.kind) {
+                case "list": { const other = second.values; return values === other; }
+                case "manifest": { return false; }
+                case "stored": { return false; }
+            } break;
+        }
+        case "manifest": {
+            const directory = first.spans;
+            switch (second.kind) {
+                case "list": { return false; }
+                case "manifest": { const other = second.spans; return sameSpans(directory, other); }
+                case "stored": { return false; }
+            } break;
+        }
+        case "stored": {
+            const catalog = first.catalog;
+            switch (second.kind) {
+                case "list": { return false; }
+                case "manifest": { return false; }
+                case "stored": { const other = second.catalog; return catalog === other; }
+            } break;
+        }
+    }
+}
+function sameSpans(a: Spans, b: Spans): bool {
+    if (a.length !== b.length) { return false; }
+    const first = Memory.load(a.source);
+    const second = Memory.load(b.source);
+    switch (first.kind) {
+        case "managed": {
+            const values = first.values;
+            switch (second.kind) {
+                case "managed": { const other = second.values; return values === other; }
+                case "stored": { return false; }
+                case "unbound": { return false; }
+            } break;
+        }
+        case "stored": {
+            const root = first.root;
+            switch (second.kind) {
+                case "managed": { return false; }
+                case "stored": { const other = second.root; return root === other; }
+                case "unbound": { return false; }
+            } break;
+        }
+        case "unbound": { return false; }
+    }
+}
+export function writeRoots(out: mut bytes, self: Roots): void {
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "list": { const values = matched.values; out.push(0u); writeIdentities(out, values); break; }
+        case "manifest": { const directory = matched.spans; out.push(1u); writeSpans(out, directory); break; }
+        case "stored": {
+            const catalog = matched.catalog;
+            out.push(2u);
+            writeCatalogPosition(out, catalogPosition(catalog));
+            break;
+        }
+    }
+}
+export function Reader.roots(self: mut Reader, owner: Ref<NativePages>, limit: i64): Roots {
+    const tag = self.byte();
+    if (tag === 1u) { return manifestRoots(self.spans(owner)); }
+    if (tag === 2u) {
+        const root = bindCatalog(self.catalogPosition(), owner);
+        if (!root.valid() || root.maxValueBytes !== MAX_ROOT_RECORD_BYTES) { self.bad = true; }
+        return {
+            length: root.index.count,
+            source: Memory.create(({ kind: "stored", catalog: root, owner } satisfies RootSource))
+        };
+    }
+    if (tag !== 0u) { self.bad = true; return roots([]); }
+    return roots(self.identities(limit));
+}
+/** A list of identities: its count, then each identity. */
+export function writeIdentities(out: mut bytes, values: Vec<Identity>): void {
+    writeInt(out, values.length);
+    for (const value of values) { writeIdentity(out, value); }
+}
+/** A list that writeIdentities wrote, of at most LIMIT valid identities; a longer or invalid one marks SELF bad. */
+export function Reader.identities(self: mut Reader, limit: i64): Vec<Identity> {
+    let values: Vec<Identity> = [];
+    const count = self.count64(24);
+    if (count > limit) { self.bad = true; return values; }
+    for (const i of range(0, count)) {
+        const value = self.identity();
+        if (!valid(value)) { self.bad = true; }
+        values.push(value);
+    }
+    return values;
+}
+export function Spans.iterator(self: Spans): SpanIterator throws IoError {
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "unbound": { throw osError(-116); }
+        case "managed": {
+            const values = matched.values;
+            return {
+                walk: Memory.create(({ kind: "managed", values, at: 0, end: 9223372036854775807 } satisfies SpanWalk)),
+                closed: false
+            };
+        }
+        case "stored": {
+            const root = matched.root; const owner = matched.owner;
+            const opened = withPages<ManifestCursor>(owner, (
+                pages: mut NativePages
+            ): ManifestCursor throws IoError => {
+                return root.rangeContext(pages.cache, pages.credits, 0, root.size);
+            });
+            return {
+                walk: Memory.create(({ kind: "stored", cursor: opened, owner } satisfies SpanWalk)), closed: false
+            };
+        }
+    }
+}
+export function SpanIterator.next(self: mut SpanIterator): Option<Span> throws IoError {
+    if (self.closed) { throw osError(-116); }
+    let walk = Memory.load(self.walk);
+    switch (walk.kind) {
+        case "managed": {
+            const values = walk.values; const at = walk.at; const end = walk.end;
+            if (at >= values.length || values[at].offset >= end) { return undefined; }
+            const value = values[at];
+            Memory.store(self.walk, { kind: "managed", values, at: at + 1, end });
+            return value;
+        }
+        case "stored": {
+            const cursor = walk.cursor; const owner = walk.owner;
+            const step = withPages<SpanStep>(owner, (pages: mut NativePages): SpanStep throws IoError => {
+                let current = cursor;
+                let span: Option<Span> = undefined;
+                let fault: Option<IoError> = undefined;
+                try { span = nextSpan(current, pages); } catch (error) { fault = error; }
+                return { cursor: current, span, fault };
+            });
+            Memory.store(self.walk, { kind: "stored", cursor: step.cursor, owner });
+            if (step.fault !== undefined) { throw step.fault!; }
+            return step.span;
+        }
+    }
+}
+/** The next span of the cursor's range: one that starts at its end ends the walk, as a managed walk ends. A range walk
+ * that went on to the end of the file made each root index change read every span after it (2026-10-15). */
+function nextSpan(cursor: mut ManifestCursor, pages: mut NativePages): Option<Span> throws IoError {
+    cursor.fill(pages.cache, pages.credits);
+    if (cursor.span === undefined) { return undefined; }
+    const value = cursor.span!;
+    if (value.offset >= cursor.end) { return undefined; }
+    cursor.offset = value.offset + value.length;
+    return value;
+}
+export function SpanIterator.dispose(self: mut SpanIterator): bool throws IoError {
+    if (self.closed) { throw osError(-116); }
+    const matched = Memory.load(self.walk);
+    switch (matched.kind) {
+        case "managed": { break; }
+        case "stored": {
+            const cursor = matched.cursor; const owner = matched.owner;
+            withPages<bool>(owner, (pages: mut NativePages): bool throws IoError => {
+                let current = cursor;
+                return current.closeContext(pages.credits);
+            }); break;
+        }
+    }
+    Memory.store(self.walk, { kind: "managed", values: [], at: 0, end: 0 });
+    self.closed = true;
+    return true;
+}
+/** Bounded convenience for metadata oracles. Streaming users keep one iterator. */
+export function Spans.at(self: Spans, at: i64): Span {
+    assert(at >= 0 && at < self.length);
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "unbound": { assert(false); break; }
+        case "managed": { const values = matched.values; return values[at]; }
+        case "stored": {
+            const root = matched.root; const owner = matched.owner;
+            return (withPages<Span>(owner, (pages: mut NativePages): Span throws IoError => {
+                const address = (root.spans.atRankContext(pages.cache, pages.credits, at))!;
+                return readManifestSpan(root, address, pages.cache, pages.credits, 0);
+            }))!;
+        }
+    }
+}
+function clipped(values: Vec<Span>, start: i64, end: i64, add: Option<Span>): Vec<Span> {
+    let kept: Vec<Span> = [];
+    for (const e of values) {
+        const stop = e.offset + e.length;
+        if (stop <= start || e.offset >= end) {
+            kept.push(e);
+        } else {
+            if (e.offset < start) { kept.push({...e, length: start - e.offset}); }
+            if (stop > end) {
+                kept.push({...e, offset: end, length: stop - end, blobOffset: e.blobOffset + end - e.offset});
+            }
+        }
+    }
+    if (add !== undefined) { kept.push(add); }
+    kept.sort((a, b) => { return a.offset < b.offset; });
+    return kept;
+}
+/** Only affected native rows are rewritten. The traversal holds the old COW
+ * root, so replacement never changes a captured reader or workspace clone. */
+function readManifestSpan(
+    root: StoredManifest, address: CatalogAddress, cache: mut PageCache, credits: ResourceContext, previous: i64
+): Span throws IoError {
+    // A resident value needs no grant and no pin (CatalogAddress.resident).
+    let data = b"";
+    const value = address.resident(cache);
+    if (value !== undefined) { data = value; } else {
+        let page = address.readContext(cache, credits);
+        data = page.data;
+        page.closeContext(credits);
+    }
+    let input = reader(data);
+    const span = input.span();
+    const canonical = !input.bad
+        && input.done()
+        && address.key === spanKey(span.offset)
+        && validSpan(span, root.tenant, root.size, previous);
+    if (!canonical) { throw osError(-74); }
+    return span;
+}
+function boundarySpan(pages: mut NativePages, root: StoredManifest, offset: i64): Option<Span> throws IoError {
+    const address = root.spans.floorContext(pages.cache, pages.credits, spanKey(offset));
+    if (address === undefined) { return undefined; }
+    return readManifestSpan(root, address, pages.cache, pages.credits, 0);
+}
+function replaceManifest(
+    pages: mut NativePages, root: StoredManifest, start: i64, end: i64, add: Option<Span>, size: i64
+): StoredManifest throws IoError {
+    let candidate = root;
+    const left = boundarySpan(pages, root, start);
+    const right = boundarySpan(pages, root, end);
+    let fragments: Vec<Span> = [];
+    if (start < end) {
+        candidate.spans = (
+            candidate.spans.removeRangeContext(
+                pages.index, pages.cache, pages.credits, spanKey(start), spanKey(end)
+            )
+        ).catalog;
+    }
+    if (left !== undefined) {
+        const span = left;
+        if (span.offset < start && span.offset + span.length > start) {
+            candidate.spans = (
+                candidate.spans.removeContext(pages.index, pages.cache, pages.credits, spanKey(span.offset))
+            ).catalog;
+            fragments.push({...span, length: start - span.offset});
+        }
+    }
+    if (right !== undefined) {
+        const span = right;
+        if (span.offset < end && span.offset + span.length > end && span.offset + span.length > start) {
+            fragments.push(
+                {
+                    ...span,
+                    offset: end,
+                    length: span.offset + span.length - end,
+                    blobOffset: span.blobOffset + end - span.offset
+                }
+            );
+        }
+    }
+    if (add !== undefined) { fragments.push(add); }
+    for (const span of fragments) {
+        let wire = b"";
+        writeSpan(wire, span);
+        candidate.spans = (
+            candidate.spans.putContext(
+                pages.data, pages.index, pages.cache, pages.credits, spanKey(span.offset), wire
+            )
+        ).catalog;
+    }
+    candidate.size = size;
+    return candidate;
+}
+export function Spans.replace(
+    self: Spans, tenant: string, size: i64, start: i64, end: i64, add: Option<Span>
+): Spans throws IoError {
+    if (size < 0 || start < 0 || end < start) { throw osError(-22); }
+    if (add !== undefined && !validSpan(add, tenant, size, start)) { throw osError(-22); }
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "managed": { const values = matched.values; return spans(clipped(values, start, end, add)); }
+        case "unbound": { throw osError(-116); }
+        case "stored": {
+            const root = matched.root; const owner = matched.owner;
+            if (root.tenant !== tenant) { throw osError(-116); }
+            const replaced = withPages<StoredManifest>(owner, (
+                pages: mut NativePages
+            ): StoredManifest throws IoError => {
+                let lower = start;
+                if (lower > root.size) { lower = root.size; }
+                return replaceManifest(pages, root, lower, end, add, size);
+            });
+            return {
+                length: replaced.spans.index.count,
+                source: Memory.create(({ kind: "stored", root: replaced, owner } satisfies SpanSource))
+            };
+        }
+    }
+}
+/** One change of a range of a file in Spans.edit: [start, end) becomes ADD, or a hole when ADD is none. */
+export type SpanEdit = {start: i64; end: i64; add: Option<Span>;};
+/** The blobs of the spans an edit removed and of those it added, one for each span: the change of the file's root
+ * references (Lifecycle RootIndex.replaceRange), which then needs no walk of the spans. */
+export type BlobDelta = {removed: Vec<Identity>; added: Vec<Identity>;};
+/** The spans after Spans.edit, the ranges it changed (of whole spans before and after, disjoint, in order, and those
+ * that touch joined), and the blobs of the spans it changed. */
+export type SpansEdited = {spans: Spans; changed: Vec<ExtentRange>; delta: BlobDelta;};
+type Spliced = {kept: Vec<Span>; fresh: Vec<Span>; met: Vec<Span>; changed: Vec<ExtentRange>;};
+type StoredEdited = {root: StoredManifest; changed: Vec<ExtentRange>; delta: BlobDelta;};
+/** OLD (in order, disjoint) with EDITS (in order, disjoint, not empty) made. KEPT are the spans of OLD that meet no edit,
+ * MET those that do, and FRESH the pieces of MET outside every edit and the spans the edits add, in order. CHANGED are
+ * the ranges of Spans.edit. */
+function splice(old: Vec<Span>, edits: Vec<SpanEdit>): Spliced {
+    let kept: Vec<Span> = [];
+    let fresh: Vec<Span> = [];
+    let met: Vec<Span> = [];
+    let covered: Vec<ExtentRange> = [];
+    for (const e of edits) { covered.push({ start: e.start, end: e.end }); }
+    let first: i64 = 0;
+    for (const s of old) {
+        const stop = s.offset + s.length;
+        while (first < edits.length && edits[first].end <= s.offset) { first += 1; }
+        let at = s.offset;
+        let k = first;
+        while (k < edits.length && edits[k].start < stop) {
+            if (edits[k].start > at) {
+                fresh.push({...s, offset: at, length: edits[k].start - at, blobOffset: s.blobOffset + at - s.offset});
+            }
+            if (s.offset < covered[k].start) { covered[k].start = s.offset; }
+            if (stop > covered[k].end) { covered[k].end = stop; }
+            if (edits[k].end > at) { at = edits[k].end; }
+            k += 1;
+        }
+        if (k === first) { kept.push(s); continue; }
+        met.push(s);
+        if (at < stop) { fresh.push({...s, offset: at, length: stop - at, blobOffset: s.blobOffset + at - s.offset}); }
+    }
+    for (const e of edits) { if (e.add !== undefined) { fresh.push(e.add!); } }
+    fresh.sort((a, b) => { return a.offset < b.offset; });
+    let changed: Vec<ExtentRange> = [];
+    for (const c of covered) {
+        const n = changed.length;
+        if (n > 0 && changed[n - 1].end >= c.start) {
+            if (c.end > changed[n - 1].end) { changed[n - 1].end = c.end; }
+        } else {
+            changed.push(c);
+        }
+    }
+    return { kept, fresh, met, changed };
+}
+function blobDelta(spliced: Spliced): BlobDelta {
+    let removed: Vec<Identity> = [];
+    for (const s of spliced.met) { removed.push(s.blob); }
+    let added: Vec<Identity> = [];
+    for (const s of spliced.fresh) { added.push(s.blob); }
+    return { removed, added };
+}
+/** Reads the stored spans each edit meets, once (from resident pages when it can), and changes them in one merge
+ * (StoredCatalog.editContext). */
+function editManifest(
+    pages: mut NativePages, root: StoredManifest, edits: Vec<SpanEdit>, size: i64
+): StoredEdited throws IoError {
+    let old: Vec<Span> = [];
+    for (const e of edits) {
+        let upper = e.end;
+        if (upper > root.size) { upper = root.size; }
+        if (e.start >= upper) { continue; }
+        const resident = root.spans.residentAround(pages.cache, spanKey(e.start), spanKey(upper));
+        if (resident !== undefined) {
+            for (const address of resident) {
+                const span = readManifestSpan(root, address, pages.cache, pages.credits, 0);
+                if (
+                    span.offset < upper
+                        && span.offset + span.length > e.start
+                        && (old.length === 0 || old[old.length - 1].offset < span.offset)
+                ) {
+                    old.push(span);
+                }
+            }
+            continue;
+        }
+        let cursor = root.rangeContext(pages.cache, pages.credits, e.start, upper);
+        let failure: IoError | undefined = undefined;
+        try {
+            while (true) {
+                const row = nextSpan(cursor, pages);
+                if (row === undefined) { break; }
+                const span = row;
+                if (old.length === 0 || old[old.length - 1].offset < span.offset) { old.push(span); }
+            }
+        } catch (error) { failure = error; }
+        let closeFault: IoError | undefined = undefined;
+        try { cursor.closeContext(pages.credits); } catch (error) { closeFault = error; }
+        if (failure !== undefined) { throw failure; }
+        if (closeFault !== undefined) { throw closeFault; }
+    }
+    const spliced = splice(old, edits);
+    let puts: Vec<CatalogInput> = [];
+    for (const span of spliced.fresh) {
+        let wire = b"";
+        writeSpan(wire, span);
+        puts.push({key: spanKey(span.offset), value: wire});
+    }
+    let removes: Vec<bytes> = [];
+    let at: i64 = 0;
+    for (const span of spliced.met) {
+        while (at < spliced.fresh.length && spliced.fresh[at].offset < span.offset) { at += 1; }
+        if (at < spliced.fresh.length && spliced.fresh[at].offset === span.offset) { continue; }
+        removes.push(spanKey(span.offset));
+    }
+    let candidate = root;
+    candidate.spans = (
+        root.spans.editContext(pages.data, pages.index, pages.cache, pages.credits, puts, removes)
+    ).catalog;
+    candidate.size = size;
+    return { root: candidate, changed: spliced.changed, delta: blobDelta(spliced) };
+}
+/** Makes EDITS (in order, disjoint, not empty) at SIZE (not less than the size before) in one change. A write of many
+ * pieces reads the spans each piece meets once and changes the stored spans in one merge, not in one path copy (or
+ * three) for each piece; Spans.replace cuts a range of any length (a truncate) without reading its spans. */
+export function Spans.edit(self: Spans, tenant: string, size: i64, edits: Vec<SpanEdit>): SpansEdited throws IoError {
+    let previous: i64 = 0;
+    for (const e of edits) {
+        if (
+            e.start < previous
+                || e.end <= e.start
+                || (
+                    e.add !== undefined
+                        && (!validSpan(e.add!, tenant, size, e.start) || e.add!.offset + e.add!.length > e.end)
+                )
+        ) {
+            throw osError(-22);
+        }
+        previous = e.end;
+    }
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "unbound": { throw osError(-116); }
+        case "managed": {
+            const values = matched.values;
+            const spliced = splice(values, edits);
+            let rows = spliced.kept;
+            for (const span of spliced.fresh) { rows.push(span); }
+            rows.sort((a, b) => { return a.offset < b.offset; });
+            return { spans: spans(rows), changed: spliced.changed, delta: blobDelta(spliced) };
+        }
+        case "stored": {
+            const root = matched.root; const owner = matched.owner;
+            if (root.tenant !== tenant) { throw osError(-116); }
+            if (size < root.size) { throw osError(-22); }
+            const edited = withPages<StoredEdited>(owner, (
+                pages: mut NativePages
+            ): StoredEdited throws IoError => {
+                return editManifest(pages, root, edits, size);
+            });
+            return
+            {
+                spans: {
+                    length: edited.root.spans.index.count,
+                    source: Memory.create(({ kind: "stored", root: edited.root, owner } satisfies SpanSource))
+                },
+                changed: edited.changed,
+                delta: edited.delta
+            }
+            ;
+        }
+    }
+}
+/** One piece of a range of a file: the bytes [offset, end) are bytes [start, start+end-offset) of BLOB, or zeros (a hole)
+ * when BLOB is none. A piece is never longer than MAX_CHUNK. */
+export type RangePiece = {offset: i64; end: i64; blob: Option<Identity>; start: i64;};
+function spanPiece(offset: i64, end: i64, span: Option<Span>): RangePiece {
+    if (span === undefined || span.offset > offset) { return { offset, end, blob: undefined, start: 0 }; }
+    const s = span;
+    return { offset, end, blob: s.blob, start: s.blobOffset + offset - s.offset };
+}
+/** The pieces of bytes [START, END) of the file of SIZE bytes, in order. Reading them (readPiece) needs no metadata. */
+export function Spans.pieces(
+    self: Spans, tenant: string, size: i64, start: i64, end: i64
+): Vec<RangePiece> throws string { match (Memory.load(self.source)) {
+    SpanSource.unbound(position) => { throw "native manifest has no admitted physical owner"; }
+    SpanSource.managed(values) => {
+        let cursor = admittedCursor(tenant, values, size, start, end);
+        let out: Vec<RangePiece> = [];
+        while (cursor._offset < cursor._end) {
+            const span = cursor.selected();
+            const stop = pieceEnd(cursor._offset, cursor._end, span);
+            out.push(spanPiece(cursor._offset, stop, span));
+            cursor._offset = stop;
+        }
+        return out;
+    }
+    SpanSource.stored(root, owner) => {
+        if (root.tenant !== tenant || root.size !== size) {
+            throw "native manifest owner or size mismatch";
+        }
+        let pieces: Vec<RangePiece> = [];
+        try {
+            pieces = withPages<Vec<RangePiece>>(owner, (pages: mut NativePages): Vec<RangePiece> throws IoError => {
+                let cursor = root.rangeContext(pages.cache, pages.credits, start, end);
+                let out: Vec<RangePiece> = [];
+                let failure: IoError | undefined = undefined;
+                try {
+                    while (cursor.offset < cursor.end) {
+                        cursor.fill(pages.cache, pages.credits);
+                        const stop = pieceEnd(cursor.offset, cursor.end, cursor.span);
+                        out.push(spanPiece(cursor.offset, stop, cursor.span));
+                        cursor.offset = stop;
+                    }
+                } catch (error) { failure = error; }
+                // The cursor is closed on every path; the first failure is the one reported.
+                let closeFault: IoError | undefined = undefined;
+                try { cursor.closeContext(pages.credits); } catch (error) { closeFault = error; }
+                if (failure !== undefined) { throw failure; }
+                if (closeFault !== undefined) { throw closeFault; }
+                return out;
+            });
+        } catch (error) { throw `native manifest read refused: ${error.reason()}`; }
+        return pieces;
+    }
+}}
+/** The bytes of PIECE: zeros for a hole, else FETCH, which checks the blob identity or the page sums. */
+export function readPiece(
+    piece: RangePiece, fetch: (blob: Identity, start: i64, count: i64) => bytes throws string
+): bytes throws string {
+    if (piece.blob === undefined) { return new Array(piece.end - piece.offset).fill(0u); }
+    const data = fetch(piece.blob!, piece.start, piece.end - piece.offset);
+    if (data.length !== piece.end - piece.offset) { throw "immutable range returned a short piece"; }
+    return data;
+}
+/** A trusted Store reader validates immutable identity at its residency boundary and returns exactly the requested
+ * range. No metadata or ACL authority passes. */
+export function Spans.readRange(
+    self: Spans,
+    tenant: string,
+    size: i64,
+    start: i64,
+    end: i64,
+    fetch: (blob: Identity, start: i64, count: i64) => bytes throws string
+): bytes throws string {
+    const pieces = self.pieces(tenant, size, start, end);
+    let out = b"";
+    for (const piece of pieces) { out += readPiece(piece, fetch); }
+    return out;
+}
+function manifestPosition(root: StoredManifest): ManifestPosition {
+    return { tenant: root.tenant, size: root.size, dense: root.dense, spans: catalogPosition(root.spans) };
+}
+function writeManifestPosition(out: mut bytes, position: ManifestPosition): void {
+    writeU32LE(out, 4294967295u);
+    writeText(out, position.tenant);
+    writeInt(out, position.size);
+    writeFlag(out, position.dense);
+    writeCatalogPosition(out, position.spans);
+}
+export function writeSpans(out: mut bytes, self: Spans): void {
+    const matched = Memory.load(self.source);
+    switch (matched.kind) {
+        case "managed": {
+            const values = matched.values;
+            writeU32LE(out, u64(values.length));
+            for (const span of values) { writeSpan(out, span); } break;
+        }
+        case "stored": { const root = matched.root; writeManifestPosition(out, manifestPosition(root)); break; }
+        case "unbound": { const position = matched.position; writeManifestPosition(out, position); break; }
+    }
+}
+export function Reader.spans(self: mut Reader, owner: Option<Ref<NativePages>>): Spans {
+    const count = self.word32();
+    if (count === 4294967295u) {
+        const tenant = self.textWithin(256);
+        const size = self.int64();
+        const dense = self.flag();
+        const catalog = self.catalogPosition();
+        const position: ManifestPosition = { tenant, size, dense, spans: catalog };
+        if (tenant.byteLength < 1 || size < 0 || dense || catalog.maxValueBytes !== MAX_MANIFEST_SPAN_BYTES) {
+            self.bad = true;
+        }
+        if (owner !== undefined) {
+            const root: StoredManifest = { tenant, size, dense, spans: bindCatalog(catalog, owner) };
+            try { return adoptSpans(owner, root); } catch { self.bad = true; return spans([]); }
+        }
+        return {
+            length: catalog.index.count, source: Memory.create(({ kind: "unbound", position } satisfies SpanSource))
+        };
+    }
+    let values: Vec<Span> = [];
+    if (count > 4096u) { self.bad = true; }
+    if (!self.bad) { for (const i of range(0, i64(count))) { values.push(self.span()); } }
+    return spans(values);
+}

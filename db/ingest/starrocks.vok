@@ -1,0 +1,1772 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Read-only snapshot ingestion. The caller owns credentials, a frozen source,
+// a dedicated target database, and one writer per source/table.
+import * as Http from "vok/http";
+import * as Tls from "vok/tls";
+import * as Json from "vok/json";
+import * as Text from "vok/text";
+import * as Crypto from "vok/crypto";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {regex} from "vok/regex";
+import * as Access from "../access.vok";
+import * as Typed from "@vok/model/typed";
+import * as Tree from "@vok/model/sql/tree";
+import * as Source from "@vok/model/source";
+import * as Ingest from "@vok/model/copy";
+import * as Compare from "./compare.vok";
+import {
+    Copy, Checksum, Verification, checksum, contentDigest, TARGET_PAGE_BYTES as PAGE_BYTES, MAX_PAGE_ROWS as MAX_BATCH
+} from "@vok/model/copy";
+export {Copy, Checksum, Verification} from "@vok/model/copy";
+export {TARGET_PAGE_BYTES as PAGE_BYTES} from "@vok/model/copy";
+export {MAX_PAGE_ROWS as MAX_BATCH} from "@vok/model/copy";
+import {Value, Type, DATE, TIMESTAMP, temporalText, encodeTupleBounded, compareValues} from "@vok/model/value";
+import {DbError, dbError} from "@vok/model/error";
+import {Statement, Select, Expr} from "@vok/model/sql/ast";
+import {expr, lit, statement} from "@vok/model/sql/ast";
+import {parse} from "@vok/model/sql/parse";
+import * as Lex from "@vok/model/sql/lex";
+import * as Render from "@vok/model/sql/render";
+import {cell} from "@vok/model/sql/batch";
+
+const RESPONSE_BYTES: i64 = 8388608;
+export type Filter = {table: string; predicate: string;};
+export type Reader = {
+    base: Http.Url;
+    database: string;
+    authorization: string;
+    source: string;
+    batch: i64;
+    /** The rows of a page of a stream (Reader.streamCopy, Reader.verifyKeyed); `batch` unless set apart. */
+    stream: i64;
+    filters: Vec<Filter>;
+    timezone: string;
+    declared: Vec<Declared>;
+};
+/** A unique key the owner declares for a table that has no PRIMARY KEY (a DUPLICATE KEY table). A copy that finds a
+ * repeated key fails, so the declaration is checked by the data. */
+export type Declared = {table: string; columns: Vec<string>;};
+export type Meta = {name: string; sourceType: string;};
+/** Row cells retain JSON tokens. Json.number would round exact money. */
+export type Page = {meta: Vec<Meta>; rows: Vec<Vec<string>>; bytes: i64;};
+export type Column = {contract: Typed.Contract; declared: string; sourceType: string;};
+export type Table = {name: string; columns: Vec<Column>; keys: Vec<string>; ordering: string;};
+export type Ordering = {table: string; column: string;};
+/** last holds only the PK values, in key order. Unkeyed tables use offset. */
+export type Cursor = {last: Vec<Value>; offset: i64; done: bool; rows: i64; bytes: i64; schema: string;};
+export type Report = {copy: Copy; verification: Verification;};
+
+function bad(message: string): DbError { return dbError({ kind: "format" }, `StarRocks: ${message}`); }
+
+/** Progress reads require no remote credentials. The cursor table is this reader's own. */
+export function savedProgress(connection: Access.Connection): Vec<Ingest.Progress> throws DbError {
+    let tree = Tree.table("_starrocks_cursors");
+    tree.items = [{ expr: expr("star"), alias: "", text: "", quoted: false }];
+    const cursor = openNative(connection, tree);
+    try {
+        return progressRows(cursor);
+    } finally {
+        const closed = cursor.dispose();
+        try closed;
+    }
+}
+
+/** Status owns one finite cursor. It drains it before retiring it; no data
+ * operation sorts or reopens the cursor table for presentation. */
+function progressRows(cursor: Source.Cursor): Vec<Ingest.Progress> throws DbError {
+    let progress: Vec<Ingest.Progress> = []; let done = false;
+    while (!done) {
+        const matched = cursor.poll(MAX_BATCH, PAGE_BYTES);
+        switch (matched.kind) {
+            case "batch": {
+                const batch = matched.batch;
+                for (const at of range(0, batch.n)) {
+                    let row: Vec<Value> = [];
+                    for (const column of range(0, cursor.slots.length)) { row.push(cell(batch, column, at)); }
+                    if (row.length !== 8) { throw bad("invalid cursor schema"); }
+                    progress.push(
+                        {
+                            source: try Typed.textCodec().decode(row[0]),
+                            table: try Typed.textCodec().decode(row[1]),
+                            lastKey: try Typed.textCodec().decode(row[2]),
+                            offset: try Typed.integerCodec().decode(row[3]),
+                            done: try Typed.booleanCodec().decode(row[4]),
+                            rows: try Typed.integerCodec().decode(row[5]),
+                            bytes: try Typed.integerCodec().decode(row[6]),
+                            schema: try Typed.textCodec().decode(row[7])
+                        }
+                    );
+                } break;
+            }
+            case "done": { done = true; break; }
+            case "yield": { break; }
+            case "blocked": {
+                throw dbError({ kind: "limit" }, "cursor status page exceeds byte credit");
+            }
+        }
+    } return progress;
+}
+
+/** Reuse the SQL lexer for comments, strings and statement boundaries. */
+export function readOnlySql(sql: string): bool throws DbError {
+    if (sql.includes("/*!") || sql.includes("/*+")) {
+        throw bad("executable comments and hints are refused");
+    }
+    let tokens: Vec<Lex.Token> = [];
+    try { const found = Lex.lex(sql); tokens = found; } catch (message) { throw bad(message); }
+    if (tokens.length < 2 || tokens[0].kind !== Lex.IDENT) { throw bad("expected SELECT, SHOW or DESC"); }
+    const leading = tokens[0].text.toUpperCase();
+    if (leading !== "SELECT" && leading !== "WITH" && leading !== "SHOW" && leading !== "DESC") {
+        throw bad("expected SELECT, WITH SELECT, SHOW or DESC");
+    }
+    for (const at of range(0, tokens.length - 1)) {
+        const token = tokens[at];
+        // SHOW CREATE TABLE|VIEW reads a definition; CREATE elsewhere is a write.
+        if (leading === "SHOW" && at === 1 && token.kind === Lex.IDENT && token.text.toUpperCase() === "CREATE") {
+            continue;
+        }
+        if (
+            (token.kind === Lex.STRING && sql.byteAt(token.at) === 36u)
+                || (token.kind === Lex.QUOTED && sql.byteAt(token.at) === 91u)
+        ) {
+            throw dbError({ kind: "unsupported" }, "StarRocks refuses foreign SQL quote syntax");
+        }
+        if (token.kind === Lex.OP && token.text === ";" && at !== tokens.length - 2) {
+            throw bad("multiple statements are refused");
+        }
+        if (token.kind === Lex.IDENT) {
+            const word = token.text.toUpperCase();
+            for (
+                const forbidden of [
+                    "INTO",
+                    "OUTFILE",
+                    "DUMPFILE",
+                    "INSERT",
+                    "UPDATE",
+                    "DELETE",
+                    "DROP",
+                    "ALTER",
+                    "TRUNCATE",
+                    "KILL",
+                    "SET",
+                    "EXPORT",
+                    "LOAD",
+                    "CREATE",
+                    "REPLACE",
+                    "MERGE",
+                    "CALL",
+                    "GRANT",
+                    "REVOKE",
+                    "ANALYZE",
+                    "EXPLAIN",
+                    "USE",
+                    "LOCK",
+                    "UNLOCK"
+                ]
+            ) {
+                if (word === forbidden) { throw bad("write or side-effect clause is refused"); }
+            }
+        }
+    }
+    // The shared lexer uses PostgreSQL quote rules. Refuse MySQL backslash
+    // escapes rather than pass text whose server token boundaries can differ.
+    if (sql.includes("\\")) {
+        throw dbError({ kind: "unsupported" }, "StarRocks SQL backslash escapes need the SQL lexer owner");
+    }
+    if (leading === "WITH") {
+        try { Compare.sqlSelect(sql); } catch (message) { throw bad(message); }
+    }
+    return true;
+}
+
+/** No environment reads. HTTP supports private FE endpoints; HTTPS verifies TLS. */
+export function reader(
+    baseUrl: string, user: string, password: string, database: string, batch: i64
+): Reader throws DbError {
+    const parsed = Http.url(baseUrl);
+    if (
+        parsed === undefined
+            || batch < 1
+            || batch > MAX_BATCH
+            || user === ""
+            || user.includes(":")
+            || baseUrl.includes("\r")
+            || baseUrl.includes("\n")
+            || baseUrl.includes("#")
+    ) {
+        throw bad("invalid reader parameters");
+    }
+    const base = parsed;
+    if (base.target !== "/" || !regex("^[A-Za-z_][A-Za-z0-9_]*$", "")!.test(database)) {
+        throw bad("expected an origin and a database identifier");
+    }
+    const authorization = `Basic ${Text.base64Encode(utf8(`${user}:${password}`))}`;
+    return {
+        base,
+        database,
+        authorization,
+        source: base.text() + database,
+        batch,
+        stream: batch,
+        filters: [],
+        timezone: "+00:00",
+        declared: []
+    };
+}
+
+type ResponseState = {page: Page; haveMeta: bool; finished: bool; count: i64;};
+function responseState(): ResponseState {
+    return { page: { meta: [], rows: [], bytes: 0 }, haveMeta: false, finished: false, count: 0 };
+}
+function responseLine(state: mut ResponseState, rawLine: string): bool throws DbError {
+    const line = rawLine.trim();
+    if (line === "") { return true; }
+    if (state.finished) { throw bad("data after statistics"); }
+    let input = Json.reader(line); if (!input.object()) { throw bad("expected NDJSON object"); }
+    let keys: Vec<string> = []; let status = ""; let message = "";
+    while (input.key()) {
+        const name = input.keyText()!;
+        for (const previous of keys) { if (previous === name) { throw bad("duplicate envelope key"); } }
+        keys.push(name);
+        if (name === "status") { status = input.string(); }
+        else if (name === "msg") { message = input.string(); }
+        else if (name === "connectionId") {
+            if (input.integer() === undefined || state.haveMeta || state.page.rows.length > 0) {
+                throw bad("invalid connectionId");
+            }
+        }
+        else if (name === "meta") {
+            if (state.haveMeta || !input.array()) { throw bad("invalid meta"); } state.haveMeta = true;
+            while (input.item()) {
+                if (!input.object()) { throw bad("invalid meta column"); }
+                let columnName = "";
+                let columnType = "";
+                let seen: Vec<string> = [];
+                while (input.key()) {
+                    const field = input.keyText()!;
+                    for (const old of seen) { if (old === field) { throw bad("duplicate meta field"); } }
+                    seen.push(field);
+                    if (field === "name") {
+                        columnName = input.string();
+                    } else if (field === "type") {
+                        columnType = input.string();
+                    } else {
+                        input.skip();
+                    }
+                }
+                if (columnName === "" || columnType === "") { throw bad("incomplete meta column"); }
+                for (const old of state.page.meta) {
+                    if (old.name === columnName) { throw bad("duplicate meta column"); }
+                }
+                state.page.meta.push({ name: columnName, sourceType: columnType });
+            }
+        } else if (name === "data") {
+            if (!state.haveMeta || !input.array()) { throw bad("data before meta"); }
+            let row: Vec<string> = [];
+            while (input.item()) {
+                const span = input.span();
+                if (span === undefined) { throw bad("invalid data cell"); }
+                const bounds = span;
+                const token = line.byteSlice(bounds.start, bounds.end);
+                row.push(token);
+                state.page.bytes += token.byteLength;
+            }
+            // DESC can use one envelope with named objects, or one cell array per line.
+            if (
+                row.length > 0
+                    && state.page.meta.length > 0
+                    && state.page.meta[0].sourceType.toUpperCase() !== "JSON"
+                    && row[0].startsWith("{")
+            ) {
+                for (const token of row) {
+                    let object = Json.reader(token);
+                    if (!object.object()) { throw bad("invalid DESC row"); }
+                    let names: Vec<string> = [];
+                    let cells: Vec<string> = [];
+                    while (object.key()) {
+                        const field = object.keyText()!;
+                        for (const previous of names) {
+                            if (previous === field) { throw bad("duplicate DESC field"); }
+                        }
+                        names.push(field);
+                        const span = object.span();
+                        if (span === undefined) { throw bad("invalid DESC field"); }
+                        cells.push(token.byteSlice(span.start, span.end));
+                    }
+                    if (object.error() !== undefined || names.length !== state.page.meta.length) {
+                        throw bad("invalid DESC width");
+                    }
+                    let orderedCells: Vec<string> = [];
+                    for (const meta of state.page.meta) {
+                        let found = false;
+                        for (const at of range(0, names.length)) {
+                            if (names[at] === meta.name) { orderedCells.push(cells[at]); found = true; }
+                        }
+                        if (!found) { throw bad("missing DESC field"); }
+                    }
+                    state.page.rows.push(orderedCells); state.count += 1;
+                }
+            } else if (row.length > 0) {
+                if (row.length !== state.page.meta.length) { throw bad("invalid row width"); }
+                state.page.rows.push(row);
+                state.count += 1;
+            }
+        } else if (name === "statistics") {
+            if (!state.haveMeta || !input.object()) { throw bad("invalid statistics"); }
+            let haveCount = false;
+            while (input.key()) {
+                if (input.keyIs("returnRows")) {
+                    const count = input.integer();
+                    if (count === undefined || count !== state.count || haveCount) {
+                        throw bad("statistics row count differs");
+                    }
+                    haveCount = true;
+                } else {
+                    input.skip();
+                }
+            }
+            if (!haveCount) { throw bad("statistics omits returnRows"); } state.finished = true;
+        } else { throw bad("unknown response envelope"); }
+    }
+    if (input.error() !== undefined) { throw bad("malformed NDJSON"); }
+    if (status === "FAILED") { throw bad(`query failed: ${message}`); }
+    if (status !== "" && status !== "OK") { throw bad("invalid response envelope"); }
+    return true;
+}
+
+/** A missing statistics trailer is a failed page, even after valid data rows. */
+export function decodeResponse(body: string): Page throws DbError {
+    if (body.byteLength > RESPONSE_BYTES) {
+        throw dbError({ kind: "limit" }, "StarRocks page exceeds byte budget");
+    }
+    let state = responseState(); for (const line of body.split("\n")) { responseLine(state, line); }
+    if (!state.haveMeta || !state.finished) { throw bad("incomplete NDJSON response"); }
+    return state.page;
+}
+
+/** A request for SQL that StarRocks ends after SECONDS (its query_timeout). */
+function Reader.timedRequest(self: Reader, sql: string, seconds: i64): Http.Request throws DbError {
+    readOnlySql(sql);
+    const body = Json.stringify(
+        { kind: "object", keys: ["query", "sessionVariables"], values: [
+            { kind: "string", value: sql },
+            {
+                kind: "object",
+                keys: ["time_zone", "query_timeout"],
+                values: [{ kind: "string", value: self.timezone }, { kind: "number", value: f64(seconds) }]
+            }
+        ] }
+    );
+    return {
+        method: "POST",
+        path: `/api/v1/catalogs/default_catalog/databases/${self.database}/sql`,
+        headers: [
+            { name: "Authorization", value: self.authorization }, { name: "Content-Type", value: "application/json" }
+        ],
+        body: utf8(body)
+    };
+}
+
+/** An open reply: its NDJSON lines are parsed as they arrive, so a whole reply never sits in memory. */
+type Stream = {incoming: Http.Incoming; state: ResponseState; pending: bytes; ended: bool;};
+/** The reply to SQL, which StarRocks ends after SECONDS. Every read goes through it: a snapshot reply (Reader.query)
+ * and a streamed one (Reader.streamPages). */
+function Reader.open(self: Reader, sql: string, seconds: i64): Stream throws DbError {
+    const request = self.timedRequest(sql, seconds);
+    const url = Http.url(self.base.text() + request.path.byteSlice(1, request.path.byteLength))!;
+    let incoming: Http.Incoming;
+    try {
+        incoming = Tls.openUrl(url, request);
+    } catch (error) {
+        throw dbError({ kind: "io" }, `StarRocks transport: ${error.message}`);
+    }
+    if (incoming.status !== 200) {
+        incoming.dispose();
+        throw dbError({ kind: "io" }, `StarRocks HTTP ${incoming.status}`);
+    }
+    return {incoming: incoming, state: responseState(), pending: b"", ended: false};
+}
+/** Reads one piece of the reply and parses its whole lines into state.page; false once the reply has ended. */
+function Stream.advance(self: mut Stream): bool throws DbError {
+    if (self.ended) { return false; }
+    try {
+        const piece = self.incoming.next(); const data = piece;
+        if (data === undefined) { self.ended = true; } else { self.pending += data; }
+    } catch (error) {
+        throw dbError({ kind: "io" }, `StarRocks transport: ${error.message}`);
+    }
+    let at: i64 = 0;
+    let newline = self.pending.indexOfAny(b"\n", 0);
+    while (newline >= 0 || self.ended && at < self.pending.length) {
+        const stop = newline < 0 ? self.pending.length : newline;
+        if (stop - at > RESPONSE_BYTES || !self.pending.isUtf8(at, stop)) {
+            throw bad("response line exceeds budget or is not UTF-8");
+        }
+        responseLine(self.state, string(self.pending.slice(at, stop)));
+        at = stop < self.pending.length ? stop + 1 : stop;
+        newline = self.pending.indexOfAny(b"\n", at);
+    }
+    // The rest is kept once: cut a line at a time, the rest of each piece was copied again for every line in it.
+    if (at > 0) { self.pending = self.pending.slice(at, self.pending.length); }
+    if (self.pending.length > RESPONSE_BYTES) { throw bad("response line exceeds byte budget"); }
+    if (self.ended && (!self.state.haveMeta || !self.state.finished)) {
+        throw bad("incomplete NDJSON response");
+    }
+    return !self.ended;
+}
+/** Bounded schema/snapshot reply. General results use queryPages. */
+export function Reader.query(self: Reader, sql: string): Page throws DbError {
+    let stream = self.open(sql, 60);
+    try {
+        let more = true;
+        while (more) {
+            more = stream.advance();
+            if (stream.state.page.bytes > RESPONSE_BYTES) {
+                throw dbError({ kind: "limit" }, "StarRocks page exceeds byte budget");
+            }
+        }
+    } finally { stream.incoming.dispose(); }
+    return stream.state.page;
+}
+
+function tokenText(token: string): string throws DbError {
+    let input = Json.reader(token);
+    const value = input.string();
+    if (input.error() !== undefined) { throw bad("expected JSON string"); }
+    return value;
+}
+
+/** HTTP framing and TLS stay in the SDK. Read unchanged SQL once, without LIMIT rewriting. */
+export function Reader.queryPages(
+    self: Reader, sql: string, consume: (page: Ingest.Rows) => bool throws string
+): bool throws string {
+    return self.streamPages(sql, 60, self.batch, PAGE_BYTES, (page, bytes) => {
+        return consume(page);
+    });
+}
+/** The reply to SQL as pages of at most ROWS rows and BYTES bytes, each given to CONSUME with its bytes until it gives false
+ * (then false); StarRocks ends the query after SECONDS. */
+function Reader.streamPages(
+    self: Reader, sql: string, seconds: i64, rows: i64, bytes: i64,
+    consume: (page: Ingest.Rows, bytes: i64) => bool throws string
+): bool throws string {
+    let opened: Stream;
+    try { opened = self.open(sql, seconds); } catch (error) { throw error.message; }
+    let stream = opened;
+    try { return streamed(stream, rows, bytes, consume); } finally { stream.incoming.dispose(); }
+}
+/** Rows of a stream decoded by one part (streamed), each with its encoded size; ERROR when one failed. */
+type Decoded = {rows: Vec<Vec<Value>>; sizes: Vec<i64>; error: string;};
+/** The rows of a stream decoded on every core, then cut into pages in order. On the reading thread alone, decoding was
+ * most of a copy's time. */
+function streamed(
+    stream: mut Stream, batch: i64, most: i64, consume: (page: Ingest.Rows, bytes: i64) => bool throws string
+): bool throws string {
+    let columns: Vec<Column> = []; let shape: Table = { name: "query", columns: [], keys: [], ordering: "" };
+    let output: Ingest.Rows = { columns: [], rows: [] };
+    let bytes: i64 = 0;
+    let header = false;
+    let more = true;
+    while (more) {
+        try { const going = stream.advance(); more = going; } catch (error) { throw error.message; }
+        if (stream.state.haveMeta && !header) {
+            for (const meta of stream.state.page.meta) {
+                try {
+                    const column = mapColumn(meta.name, meta.sourceType, true); columns.push(column);
+                    output.columns.push({ slot: column.contract.slot, declared: column.sourceType });
+                } catch (error) {
+                    throw error.message;
+                }
+            }
+            consume({ columns: output.columns, rows: [] }, 0);
+            header = true; shape = { name: "query", columns, keys: [], ordering: "" };
+        }
+        const tokens = stream.state.page.rows; stream.state.page.rows = [];
+        const table = shape;
+        const parts = tokens.length < 512 ? 1 : (
+            Task.cores() < tokens.length / 256 ? Task.cores() : tokens.length / 256
+        );
+        const decoded = Task.parallel(parts, (p: i64): Decoded => {
+            let part = Decoded([], [], "");
+            for (const at of range(tokens.length * p / parts, tokens.length * (p + 1) / parts)) {
+                let row: Vec<Value> = [];
+                try { row = decodeRow(table, tokens[at]); } catch (error) { part.error = error.message; return part; }
+                let encoded: bytes = b"";
+                try { encoded = encodeTupleBounded(row, most); } catch (message) { part.error = message; return part; }
+                part.rows.push(row); part.sizes.push(encoded.length);
+            }
+            return part;
+        });
+        for (const part of decoded) {
+            if (part.error !== "") { throw part.error; }
+            for (const at of range(0, part.rows.length)) {
+                if (output.rows.length > 0 && (output.rows.length >= batch || bytes + part.sizes[at] > most)) {
+                    if (!(consume(output, bytes))) { return false; }
+                    output.rows = [];
+                    bytes = 0;
+                }
+                output.rows.push(part.rows[at]); bytes += part.sizes[at];
+            }
+        }
+    }
+    if (output.rows.length > 0 && !(consume(output, bytes))) { return false; }
+    return true;
+}
+function metaIndex(page: Page, name: string): i64 throws DbError {
+    for (const at of range(0, page.meta.length)) {
+        if (page.meta[at].name.toLowerCase() === name.toLowerCase()) { return at; }
+    }
+    throw bad(`missing result column ${name}`);
+}
+
+/** LARGEINT uses TEXT: its signed 128-bit range has 39 digits, past DECIMAL(38,0).
+ * JSON uses VokDB's JSON declaration and exact TEXT storage. */
+export function mapColumn(name: string, sourceType: string, nullable: bool): Column throws DbError {
+    let source = sourceType.toUpperCase().replaceAll(" ", "");
+    if (regex("^(BIGINT|INT|INTEGER|SMALLINT|TINYINT)(\\([0-9]+\\))?(UNSIGNED)?$", "")!.test(source)) {
+        const open = source.byteIndexOf("(");
+        if (open >= 0) {
+            const close = source.byteIndexOf(")");
+            if (close > open) { source = source.byteSlice(0, open) + source.byteSlice(close + 1, source.byteLength); }
+        }
+        source = source.replaceAll("INTEGER", "INT");
+    }
+    let declared = "";
+    let contract: Typed.Contract = {
+        declaration: `starrocks:${source}`,
+        slot: { name, ty: { kind: "text" }, nullable },
+        meaning: "scalar",
+        precision: 0,
+        width: 0,
+        timezone: "",
+        children: []
+    };
+    if (source === "BIGINT" || source === "INT" || source === "SMALLINT" || source === "TINYINT") {
+        let scalar = "i64";
+        if (source === "INT") { scalar = "i32"; }
+        if (source === "SMALLINT") { scalar = "i16"; }
+        if (source === "TINYINT") { scalar = "i8"; }
+        contract = Typed.scalarContract(`starrocks:${source}`, name, scalar, nullable);
+        declared = source;
+    } else if (source === "BIGINTUNSIGNED"
+            || source === "INTUNSIGNED"
+            || source === "SMALLINTUNSIGNED"
+            || source === "TINYINTUNSIGNED") {
+                let scalar = "u64";
+                if (source === "INTUNSIGNED") { scalar = "u32"; }
+                if (source === "SMALLINTUNSIGNED") { scalar = "u16"; }
+                if (source === "TINYINTUNSIGNED") { scalar = "u8"; }
+                contract = Typed.scalarContract(`starrocks:${source}`, name, scalar, nullable);
+                declared = "DECIMAL(20,0)";
+            } else if (source === "LARGEINT") { declared = "TEXT"; }
+    else if (source === "DOUBLE" || source === "FLOAT") {
+        contract.slot.ty = { kind: "float" };
+        declared = "DOUBLE PRECISION";
+    }
+    else if (source === "BOOLEAN") { contract.slot.ty = { kind: "boolean" }; declared = "BOOLEAN"; }
+    else if (source === "DATE") {
+        contract.slot.ty = { kind: "temporal", unit: DATE };
+        contract.meaning = "time";
+        declared = "DATE";
+    }
+    else if (source === "DATETIME") {
+        contract.slot.ty = { kind: "temporal", unit: TIMESTAMP };
+        contract.meaning = "time";
+        declared = "TIMESTAMP";
+    }
+    else if (source === "JSON") { declared = "JSON"; }
+    else if (
+        source === "STRING"
+            || source === "VARCHAR"
+            || source === "CHAR"
+            || regex("^(VARCHAR|CHAR)\\([0-9]+\\)$", "")!.test(source)
+    ) {
+        declared = "TEXT";
+    }
+    else if (regex("^DECIMAL(32|64|128|V2)?\\([0-9]+,[0-9]+\\)$", "")!.test(source)) {
+        const open = source.byteIndexOf("(");
+        const dimensions = source.byteSlice(open + 1, source.byteLength - 1).split(",");
+        let numbers: Vec<i64> = [];
+        for (const dimension of dimensions) {
+            const matched = Text.parseI64(dimension).option();
+            if (matched !== undefined) { const n = matched; numbers.push(n); } else { throw bad("invalid decimal type"); }
+        }
+        if (numbers[0] < 1 || numbers[0] > 38 || numbers[1] > numbers[0]) {
+            throw dbError({ kind: "unsupported" }, `StarRocks unmapped type ${sourceType}`);
+        }
+        contract.slot.ty = { kind: "decimal", scale: numbers[1] };
+        contract.meaning = "decimal";
+        contract.precision = numbers[0];
+        declared = `DECIMAL(${numbers[0]},${numbers[1]})`;
+    } else { throw dbError({ kind: "unsupported" }, `StarRocks unmapped type ${sourceType}`); }
+    Typed.storageContract(contract); return Column(contract, declared, source);
+}
+
+/** Read PRIMARY KEY tokens only, never DUPLICATE KEY or distribution columns. */
+export function primaryKey(ddl: string): Vec<string> throws DbError {
+    let tokens: Vec<Lex.Token> = [];
+    try { const found = Lex.lex(ddl); tokens = found; } catch (message) { throw bad(message); }
+    let keys: Vec<string> = []; let found = false;
+    for (const at of range(0, tokens.length - 3)) {
+        if (
+            tokens[at].kind === Lex.IDENT
+                && tokens[at].text.toUpperCase() === "PRIMARY"
+                && tokens[at + 1].kind === Lex.IDENT
+                && tokens[at + 1].text.toUpperCase() === "KEY"
+        ) {
+            if (found || tokens[at + 2].text !== "(") { throw bad("invalid PRIMARY KEY"); }
+            found = true;
+            let position = at + 3;
+            let needName = true;
+            while (position < tokens.length && tokens[position].text !== ")") {
+                const token = tokens[position];
+                if (needName) {
+                    if (token.kind !== Lex.IDENT && token.kind !== Lex.QUOTED) {
+                        throw bad("invalid PRIMARY KEY column");
+                    }
+                    for (const old of keys) {
+                        if (old === token.text) { throw bad("duplicate PRIMARY KEY column"); }
+                    }
+                    keys.push(token.text);
+                } else if (token.text !== ",") {
+                    throw bad("invalid PRIMARY KEY separator");
+                }
+                needName = !needName;
+                position += 1;
+            }
+            if (position >= tokens.length || needName) { throw bad("incomplete PRIMARY KEY"); }
+        }
+    }
+    return keys;
+}
+
+export function Reader.tables(self: Reader): Vec<string> throws DbError {
+    const page = self.query("SHOW TABLES");
+    if (page.meta.length !== 1) { throw bad("invalid SHOW TABLES"); }
+    let names: Vec<string> = [];
+    for (const row of page.rows) {
+        const name = tokenText(row[0]);
+        if (!regex("^[A-Za-z_][A-Za-z0-9_]*$", "")!.test(name) || name.startsWith("_starrocks_")) {
+            throw bad("unsupported or reserved table identifier");
+        }
+        for (const old of names) { if (old === name) { throw bad("duplicate table"); } }
+        names.push(name);
+    }
+    // SHOW TABLES includes views. A table mirror must not materialize a live view.
+    const bases = self.query(
+        `SELECT TABLE_NAME AS name FROM information_schema.tables WHERE TABLE_SCHEMA = '${self.database}' AND TABLE_TYPE = 'BASE TABLE'`
+    );
+    if (bases.meta.length !== 1 || bases.meta[0].name !== "name") {
+        throw bad("invalid base table catalog");
+    }
+    let tables: Vec<string> = [];
+    for (const row of bases.rows) {
+        const name = tokenText(row[0]);
+        let exists = false;
+        for (const listed of names) { if (listed === name) { exists = true; } }
+        for (const previous of tables) { if (previous === name) { throw bad("duplicate base table"); } }
+        if (!exists) { throw bad("table catalog changed during discovery"); }
+        tables.push(name);
+    }
+    return tables;
+}
+
+export function Reader.describe(self: Reader, name: string, ordering: string): Table throws DbError {
+    if (!regex("^[A-Za-z_][A-Za-z0-9_]*$", "")!.test(name) || name.startsWith("_starrocks_")) {
+        throw bad("unsupported table identifier");
+    }
+    const description = self.query("DESC `" + name + "`");
+    const fieldAt = metaIndex(description, "Field");
+    const typeAt = metaIndex(description, "Type");
+    const nullAt = metaIndex(description, "Null");
+    let columns: Vec<Column> = [];
+    for (const row of description.rows) {
+        const field = tokenText(row[fieldAt]);
+        const ty = tokenText(row[typeAt]);
+        const nullability = tokenText(row[nullAt]);
+        if (field === "" || nullability !== "YES" && nullability !== "NO") {
+            throw bad("invalid column or nullability");
+        }
+        for (const old of columns) {
+            if (old.contract.slot.name === field) { throw bad("duplicate column"); }
+        }
+        columns.push(mapColumn(field, ty, nullability === "YES"));
+    }
+    if (columns.length === 0) { throw bad("empty schema"); }
+    const create = self.query("SHOW CREATE TABLE `" + name + "`");
+    const ddlAt = metaIndex(create, "Create Table");
+    if (create.rows.length !== 1) { throw bad("invalid SHOW CREATE TABLE"); }
+    let keys = primaryKey(tokenText(create.rows[0][ddlAt])); let order = ordering;
+    if (keys.length === 0) {
+        for (const entry of self.declared) { if (entry.table === name) { keys = entry.columns; } }
+    }
+    if (keys.length > 0) {
+        order = keys[0];
+    } else if (order === "") {
+        // The page query orders by every column after this one, so any non-null scalar column leads.
+        for (const column of columns) {
+            if (order === "" && !column.contract.slot.nullable && column.sourceType !== "JSON") {
+                order = column.contract.slot.name;
+            }
+        }
+        if (order === "") {
+            throw bad(`table without a key needs a non-null column to order by: ${name}`);
+        }
+    }
+    for (const key of keys) {
+        let exists = false;
+        for (const column of columns) {
+            if (column.contract.slot.name === key && !column.contract.slot.nullable) { exists = true; }
+        }
+        if (!exists) { throw bad("missing or nullable primary key column"); }
+    }
+    let orderExists = false;
+    for (const column of columns) {
+        if (column.contract.slot.name === order && !column.contract.slot.nullable && column.sourceType !== "JSON") {
+            orderExists = true;
+        }
+    }
+    if (!orderExists) { throw bad("ordering column must exist and be non-null scalar"); }
+    return { name, columns, keys, ordering: order };
+}
+
+function tableSlots(table: Table): Vec<Typed.Slot> {
+    let slots: Vec<Typed.Slot> = [];
+    for (const column of table.columns) { slots.push(column.contract.slot); }
+    return slots;
+}
+function tableNames(table: Table): Vec<string> {
+    let names: Vec<string> = [];
+    for (const column of table.columns) { names.push(column.contract.slot.name); }
+    return names;
+}
+function schemaIdentity(table: Table): string throws DbError {
+    let parts = [table.name, table.ordering, `${table.keys.length}`, `${table.columns.length}`];
+    for (const key of table.keys) { parts.push(key); }
+    for (const column of table.columns) {
+        parts.push(Text.hexEncode(Typed.contractDigest(column.contract)));
+        parts.push(column.declared);
+    }
+    return Text.hexEncode(Crypto.sha256(parts.frameStrings()));
+}
+
+/** Validate a predicate in its SELECT context. It cannot add query clauses. */
+export function filterPredicate(table: string, predicate: string): Expr throws DbError {
+    const sql = `SELECT * FROM ${Text.quoteIdentifier(table)} WHERE (${predicate})`;
+    readOnlySql(sql); let tree = Tree.table(table);
+    try { const parsed = Compare.sqlSelect(sql); tree = parsed; } catch (message) { throw bad(message); }
+    if (
+        tree.where.length !== 1
+            || tree.limit.length > 0
+            || tree.offset.length > 0
+            || tree.orderBy.length > 0
+            || tree.groupBy.length > 0
+            || tree.having.length > 0
+            || tree.with.length > 0
+    ) {
+        throw bad("expected one row predicate");
+    }
+    return tree.where[0];
+}
+
+function Reader.filtered(self: Reader, table: Table, tree: Select): Select throws DbError {
+    let output = tree;
+    for (const filter of self.filters) {
+        if (filter.table === table.name) {
+            const predicate = filterPredicate(table.name, filter.predicate);
+            if (output.where.length === 0) {
+                output.where = [predicate];
+            } else {
+                let both = expr("and");
+                both.args = [predicate, output.where[0]];
+                output.where = [both];
+            }
+        }
+    }
+    return output;
+}
+function Reader.pageTree(self: Reader, table: Table, state: Cursor, remote: bool): Select throws DbError {
+    return self.filtered(table, pageQuery(table, state, self.batch, remote));
+}
+/** A window of keyed TABLE past STATE's last key, ROWS rows long: first the key of its last row, a TopN of the keys alone,
+ * then the query of the rows up to that key in key order. One TopN of every column held each scanned chunk of the rest
+ * of the table: 65,536 rows of a 33.7M-row table took 1.4 GB of a 4.5 GB BE. When fewer rows are left, it is the rest
+ * (`rest`): a reader goes on until then, as rows deleted between the two queries leave a bounded window short. */
+type Window = {tree: Select; rest: bool;};
+function Reader.windowTree(self: Reader, table: Table, state: Cursor, rows: i64): Window throws DbError {
+    let bound = self.pageTree(table, state, true);
+    bound.items = [];
+    let keyed: Table = { name: table.name, columns: [], keys: table.keys, ordering: table.ordering };
+    for (const key of table.keys) {
+        let column = expr("column"); column.name = key;
+        bound.items.push({ expr: column, alias: "", text: "", quoted: false });
+        for (const spec of table.columns) { if (spec.contract.slot.name === key) { keyed.columns.push(spec); } }
+    }
+    bound.limit = [lit({ kind: "int", v: 1 })]; bound.offset = [lit({ kind: "int", v: rows - 1 })];
+    const found = self.query((Render.render(bound, "mysql")).sql);
+    if (found.rows.length === 0) { return { tree: self.rangeTree(table, state.last, [], true), rest: true }; }
+    return { tree: self.rangeTree(table, state.last, decodeRow(keyed, found.rows[0]), true), rest: false };
+}
+/** The rows of keyed TABLE past the key AFTER (none: from the first) up to the key UPTO (none: to the last), in key
+ * order. */
+function Reader.rangeTree(
+    self: Reader, table: Table, after: Vec<Value>, upto: Vec<Value>, remote: bool
+): Select throws DbError {
+    let tree = self.pageTree(table, { last: after, offset: 0, done: false, rows: 0, bytes: 0, schema: "" }, remote);
+    tree.limit = [];
+    if (upto.length === 0) { return tree; }
+    let within = expr("not");
+    within.args = (pageQuery(table, { last: upto, offset: 0, done: false, rows: 0, bytes: 0, schema: "" }, 1, remote)).where;
+    if (tree.where.length === 0) { tree.where = [within]; }
+    else { let both = expr("and"); both.args = [tree.where[0], within]; tree.where = [both]; }
+    return tree;
+}
+
+/** Whether TEXT is a decimal integer (-?[0-9]+) of any length: LARGEINT is 128 bits. A regex compiled for each value
+ * cost more than the row. */
+function integerText(text: string): bool {
+    const start = text.startsWith("-") ? 1 : 0;
+    if (text.byteLength === start) { return false; }
+    for (let at = start; at < text.byteLength; at += 1) {
+        const c = text.byteAt(at); if (c < 48u || c > 57u) { return false; }
+    }
+    return true;
+}
+export function decodeRow(table: Table, tokens: Vec<string>): Vec<Value> throws DbError {
+    if (tokens.length !== table.columns.length) { throw bad("row width differs from schema"); }
+    let values: Vec<Value> = [];
+    for (const at of range(0, tokens.length)) {
+        const column = table.columns[at]; const token = tokens[at]; let text: Option<string> = token;
+        if (token === "null") { text = undefined; } else if (token.startsWith("\"")) { text = tokenText(token); }
+        if (column.sourceType === "JSON" && text !== undefined) {
+            // Validate with a span, not Json.parse: numbers inside JSON remain exact.
+            let validation = Json.reader(text);
+            const span = validation.span();
+            if (span === undefined || validation.error() !== undefined) {
+                throw bad("invalid JSON column");
+            }
+        }
+        if (column.sourceType === "LARGEINT" && text !== undefined && !integerText(text)) {
+            throw bad("invalid LARGEINT token");
+        }
+        values.push(Typed.contractValue(column.contract, text));
+    }
+    Typed.checkValues(tableSlots(table), values); return values;
+}
+
+export function initialize(connection: Access.Connection): bool throws DbError {
+    const ddl = "CREATE TABLE IF NOT EXISTS _starrocks_cursors(source TEXT NOT NULL, table_name TEXT NOT NULL, last_key TEXT NOT NULL, source_offset BIGINT NOT NULL, done BOOLEAN NOT NULL, rows_copied BIGINT NOT NULL, bytes_copied BIGINT NOT NULL, schema_id TEXT NOT NULL, PRIMARY KEY(source,table_name)); CREATE TABLE IF NOT EXISTS _starrocks_hashes(source TEXT NOT NULL, table_name TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(source,table_name,hash))";
+    let commands: Vec<Statement> = [];
+    try { const found = parse(ddl); commands = found; } catch (message) { throw bad(message); }
+    connection.write(commands, []);
+    return true;
+}
+
+function openNative(connection: Access.Connection, tree: Select): Source.Cursor throws DbError {
+    return Access.native(connection, "starrocks").discover(tree, [], [], MAX_BATCH, PAGE_BYTES);
+}
+function nativeRows(connection: Access.Connection, tree: Select): Vec<Vec<Value>> throws DbError {
+    const cursor = try openNative(connection, tree);
+    let rows: Vec<Vec<Value>> = [];
+    let finished = false;
+    let failure: DbError | undefined = undefined;
+    while (!finished) {
+        const matched = cursor.poll(MAX_BATCH, PAGE_BYTES);
+        switch (matched.kind) {
+            case "err": { const error = matched.error; failure = error; finished = true; break; }
+            case "ok": {
+                const poll = matched.value;
+                switch (poll.kind) {
+                    case "batch": {
+                        const batch = poll.batch;
+                        if (rows.length + batch.n > MAX_BATCH) {
+                            failure = dbError({ kind: "limit" }, "StarRocks native lookup exceeds row budget");
+                            finished = true;
+                        } else {
+                            for (const at of range(0, batch.n)) {
+                                let values: Vec<Value> = [];
+                                for (const column of range(0, cursor.slots.length)) {
+                                    values.push(cell(batch, column, at));
+                                }
+                                rows.push(values);
+                            }
+                        } break;
+                    }
+                    case "done": { finished = true; break; }
+                    case "yield": { break; }
+                    case "blocked": {
+                        failure = dbError({ kind: "limit" }, "StarRocks native lookup exceeds byte budget");
+                        finished = true; break;
+                    }
+                } break;
+            }
+        }
+    }
+    const closed = cursor.dispose();
+    if (failure !== undefined) { throw failure; }
+    try closed;
+    return rows;
+}
+
+function keyedQuery(name: string, names: Vec<string>, values: Vec<Value>, casts: Vec<string>): Select {
+    let tree = Tree.table(name);
+    tree.items = [{ expr: expr("star"), alias: "", text: "", quoted: false }];
+    let predicate = expr("and");
+    for (const at of range(0, names.length)) {
+        let column = expr("column");
+        column.name = names[at];
+        for (const castName of casts) {
+            if (castName === names[at]) {
+                let cast = expr("cast");
+                cast.ty = "TEXT";
+                cast.args = [column];
+                column = cast;
+            }
+        }
+        let term = expr("=");
+        term.args = [column, lit(values[at])];
+        if (values[at].isNull()) { term = expr("isnull"); term.args = [column]; }
+        if (predicate.args.length === 0) {
+            predicate = term;
+        } else {
+            let both = expr("and");
+            both.args = [predicate, term];
+            predicate = both;
+        }
+    }
+    tree.where = [predicate]; tree.limit = [lit({ kind: "int", v: 2 })]; return tree;
+}
+
+export function Reader.cursor(self: Reader, connection: Access.Connection, table: Table): Cursor throws DbError {
+    let schema = Text.hexEncode(Crypto.sha256([schemaIdentity(table), self.timezone].frameStrings()));
+    for (const filter of self.filters) {
+        if (filter.table === table.name) {
+            schema = Text.hexEncode(Crypto.sha256([schema, filter.predicate].frameStrings()));
+        }
+    }
+    const rows = nativeRows(
+        connection,
+        keyedQuery(
+            "_starrocks_cursors",
+            ["source", "table_name"],
+            [{ kind: "text", v: self.source }, { kind: "text", v: table.name }],
+            []
+        )
+    );
+    if (rows.length === 0) { return { last: [], offset: 0, done: false, rows: 0, bytes: 0, schema }; }
+    if (rows.length !== 1) { throw bad("duplicate progress cursor"); }
+    const row = rows[0];
+    const observed = try Typed.textCodec().decode(row[7]);
+    if (observed !== schema) {
+        throw dbError({ kind: "schema" }, "StarRocks source schema changed; use a new snapshot target");
+    }
+    let saved = Json.reader(try Typed.textCodec().decode(row[2]));
+    let tokens: Vec<string> = [];
+    if (!saved.array()) { throw bad("invalid saved cursor"); }
+    while (saved.item()) {
+        const span = saved.span();
+        if (span === undefined) { throw bad("invalid saved cursor"); }
+        const raw = try Typed.textCodec().decode(row[2]);
+        tokens.push(raw.byteSlice(span.start, span.end));
+    }
+    if (saved.error() !== undefined) { throw bad("invalid saved cursor"); }
+    let keyColumns: Vec<Column> = [];
+    for (const key of table.keys) {
+        for (const column of table.columns) { if (column.contract.slot.name === key) { keyColumns.push(column); } }
+    }
+    let last: Vec<Value> = [];
+    if (tokens.length > 0) {
+        last = decodeRow({ name: table.name, columns: keyColumns, keys: table.keys, ordering: table.ordering }, tokens);
+    }
+    const state: Cursor = {
+        last,
+        offset: try Typed.integerCodec().decode(row[3]),
+        done: try Typed.booleanCodec().decode(row[4]),
+        rows: try Typed.integerCodec().decode(row[5]),
+        bytes: try Typed.integerCodec().decode(row[6]),
+        schema: observed
+    };
+    if (
+        state.offset < 0
+            || state.rows < 0
+            || state.bytes < 0
+            || state.rows > state.offset
+            || state.offset > 0
+            && table.keys.length > 0
+            && state.last.length !== table.keys.length
+            || table.keys.length === 0
+            && state.last.length !== 0
+    ) {
+        throw bad("invalid progress bounds");
+    }
+    return state;
+}
+
+function cursorCommand(reader: Reader, table: Table, state: Cursor): Statement throws DbError {
+    let last = b"[";
+    for (const at of range(0, state.last.length)) {
+        if (at > 0) { last += b","; }
+        Typed.writeJsonValue(last, state.last[at]);
+    }
+    last += b"]";
+    const names = [
+        "source", "table_name", "last_key", "source_offset", "done", "rows_copied", "bytes_copied", "schema_id"
+    ];
+    const values = [
+        ({ kind: "text", v: reader.source } satisfies Value),
+        { kind: "text", v: table.name },
+        { kind: "text", v: string(last) },
+        { kind: "int", v: state.offset },
+        { kind: "boolean", v: state.done },
+        { kind: "int", v: state.rows },
+        { kind: "int", v: state.bytes },
+        { kind: "text", v: state.schema }
+    ];
+    let patch: Typed.Patch = { names: [], values: [] };
+    for (const at of range(2, names.length)) { patch.names.push(names[at]); patch.values.push(values[at]); }
+    return Tree.upsert("_starrocks_cursors", names, [values], ["source", "table_name"], patch);
+}
+
+function mirrorCreate(table: Table): Statement {
+    let command = statement("create_table"); command.table = table.name; command.ifNotExists = true;
+    for (const column of table.columns) {
+        const slot = column.contract.slot;
+        command.specs.push(
+            {
+                name: slot.name,
+                declared: column.declared,
+                nullable: slot.nullable,
+                primary: false,
+                unique: false,
+                auto: false,
+                default: "",
+                check: "",
+                references: "",
+                named: []
+            }
+        );
+    }
+    if (table.keys.length > 0) { command.constraints.push({kind: "primary", name: "", columns: table.keys, text: ""}); }
+    return command;
+}
+
+function rowKeys(table: Table, row: Vec<Value>): Vec<Value> {
+    let keys: Vec<Value> = [];
+    const names = tableNames(table);
+    for (const key of table.keys) {
+        for (const at of range(0, names.length)) { if (names[at] === key) { keys.push(row[at]); } }
+    }
+    return keys;
+}
+function remoteValue(value: Value): Value {
+    if (value.kind === "temporal") {
+        const v = value.v;
+        const u = value.unit;
+        return { kind: "text", v: temporalText(v, u) };
+    }
+    return value;
+}
+
+/** The StarRocks types read as a float slot (mapColumn). */
+const FLOATS = ["FLOAT", "DOUBLE"];
+/** PK pages use lexicographic keyset predicates, including composite keys.
+ * Unkeyed snapshots use a saved offset with a complete deterministic ORDER BY.
+ * Freeze the source until copy and verification finish; offsets are not CDC. */
+export function pageQuery(table: Table, state: Cursor, batch: i64, remote: bool): Select throws DbError {
+    if (batch < 1 || batch > MAX_BATCH) { throw bad("invalid batch size"); }
+    let tree = Tree.table(table.name);
+    tree.items = [{ expr: expr("star"), alias: "", text: "", quoted: false }];
+    // StarRocks' JSON reply has no NaN or infinity: one such cell failed every query past it. A typed float slot admits
+    // finite values only (Typed.accepts), so a non-finite float is read as NULL, on both sides of a verification.
+    if (remote && table.columns.some(c => FLOATS.includes(c.sourceType))) {
+        tree.items = [];
+        for (const column of table.columns) {
+            let item = expr("column"); item.name = column.contract.slot.name;
+            if (FLOATS.includes(column.sourceType)) {
+                let difference = expr("-"); difference.args = [item, item];
+                let finite = expr("="); finite.args = [difference, lit({ kind: "int", v: 0 })];
+                item = expr("case"); item.args = [finite, difference.args[0]];
+            }
+            tree.items.push({ expr: item, alias: column.contract.slot.name, text: "", quoted: true });
+        }
+    }
+    tree.limit = [lit({ kind: "int", v: batch })];
+    if (table.keys.length > 0) {
+        for (const key of table.keys) {
+            let column = expr("column");
+            column.name = key;
+            tree.orderBy.push({ expr: column, desc: false, nulls: -1 });
+        }
+        if (state.last.length > 0) {
+            const values = state.last;
+            if (values.length !== table.keys.length) { throw bad("cursor key width differs"); }
+            let disjunction = expr("or");
+            for (const at of range(0, table.keys.length)) {
+                let conjunction = expr("and");
+                for (const before of range(0, at + 1)) {
+                    let column = expr("column");
+                    column.name = table.keys[before];
+                    let value = values[before];
+                    if (remote) { value = remoteValue(value); }
+                    let term = expr("=");
+                    if (before === at) { term.op = ">"; }
+                    term.args = [column, lit(value)];
+                    if (conjunction.args.length === 0) {
+                        conjunction = term;
+                    } else {
+                        let next = expr("and");
+                        next.args = [conjunction, term];
+                        conjunction = next;
+                    }
+                }
+                if (disjunction.args.length === 0) {
+                    disjunction = conjunction;
+                } else {
+                    let next = expr("or");
+                    next.args = [disjunction, conjunction];
+                    disjunction = next;
+                }
+            } tree.where = [disjunction];
+        }
+    } else {
+        let names = [table.ordering];
+        for (const name of tableNames(table)) { if (name !== table.ordering) { names.push(name); } }
+        for (const name of names) {
+            let column = expr("column");
+            column.name = name;
+            for (const spec of table.columns) {
+                if (remote && spec.contract.slot.name === name && spec.sourceType === "JSON") {
+                    let cast = expr("cast");
+                    cast.ty = "TEXT";
+                    cast.args = [column];
+                    column = cast;
+                }
+            }
+            tree.orderBy.push({ expr: column, desc: false, nulls: -1 });
+        }
+        tree.offset = [lit({ kind: "int", v: state.offset })];
+    }
+    return tree;
+}
+
+function pageRows(table: Table, page: Page, batch: i64): Vec<Vec<Value>> throws DbError {
+    const names = tableNames(table);
+    if (page.meta.length !== names.length || page.rows.length > batch) {
+        throw bad("page schema or size differs");
+    }
+    for (const at of range(0, names.length)) {
+        if (page.meta[at].name !== names[at]) { throw bad("page column order differs"); }
+        const expectedColumn = table.columns[at];
+        const expected = expectedColumn.contract;
+        const observedColumn = mapColumn(names[at], page.meta[at].sourceType, expected.slot.nullable);
+        const observed = observedColumn.contract;
+        if (
+            !observed.slot.ty.same(expected.slot.ty)
+                || observed.precision !== expected.precision
+                || observed.width !== expected.width
+                || (expectedColumn.sourceType === "JSON" || expectedColumn.sourceType === "LARGEINT")
+                && observedColumn.sourceType !== expectedColumn.sourceType
+        ) {
+            throw dbError({ kind: "schema" }, `StarRocks page type changed: ${names[at]}`);
+        }
+    }
+    let rows: Vec<Vec<Value>> = [];
+    for (const tokens of page.rows) { rows.push(decodeRow(table, tokens)); }
+    return rows;
+}
+function remotePage(reader: Reader, table: Table, tree: Select): Vec<Vec<Value>> throws DbError {
+    const page = try reader.query((try Render.render(tree, "mysql")).sql);
+    return pageRows(table, page, try Typed.integerCodec().decode(tree.limit[0].value));
+}
+
+/** maxPages is an explicit stop boundary. Zero means continue to completion. */
+export function Reader.copy(
+    self: Reader, connection: Access.Connection, table: Table, maxPages: i64
+): Copy throws DbError {
+    if (maxPages < 0) { throw bad("invalid page allowance"); }
+    let state = self.cursor(connection, table);
+    if (state.done) { return Copy(table.name, 0, 0, true); }
+    if (state.offset === 0) { connection.write([mirrorCreate(table)], []); }
+    let inspection = pageQuery(table, Cursor([], 0, false, 0, 0, ""), 1, false);
+    inspection.limit = [lit(Value.int(0))];
+    const target = openNative(connection, inspection);
+    const actual = target.slots;
+    target.dispose();
+    let actualNames: Vec<string> = [];
+    let actualTypes: Vec<Type> = [];
+    for (const slot of actual) { actualNames.push(slot.name); actualTypes.push(slot.ty); }
+    Typed.checkColumns(tableSlots(table), actualNames, actualTypes);
+    let keySlots: Vec<Typed.Slot> = [];
+    for (const key of table.keys) {
+        for (const column of table.columns) {
+            if (column.contract.slot.name === key) { keySlots.push(column.contract.slot); }
+        }
+    }
+    let otherSlots: Vec<Typed.Slot> = [];
+    for (const column of table.columns) {
+        let key = false;
+        for (const name of table.keys) { if (name === column.contract.slot.name) { key = true; } }
+        if (!key) { otherSlots.push(column.contract.slot); }
+    }
+    if (table.keys.length > 0) { connection.proveKey(table.name, keySlots, otherSlots); }
+    if (table.keys.length > 0) { return self.streamCopy(connection, table, state, maxPages); }
+    let copied = 0; let transferred = 0; let pages = 0;
+    while (!state.done && (maxPages === 0 || pages < maxPages)) {
+        const page = self.query((Render.render(self.pageTree(table, state, true), "mysql")).sql);
+        const decoded = pageRows(table, page, self.batch);
+        const names = tableNames(table);
+        let commands: Vec<Statement> = []; let rows: Vec<Vec<Value>> = []; let hashes: Vec<string> = [];
+        for (const row of decoded) {
+            if (table.keys.length > 0) {
+                if (state.last.length > 0) {
+                    const before = state.last;
+                    const after = rowKeys(table, row);
+                    let comparison = 0;
+                    for (const at of range(0, before.length)) {
+                        if (comparison === 0) { comparison = compareValues(after[at], before[at]); }
+                    } // LARGEINT TEXT ordering is checked by StarRocks, not lexical VokDB ordering.
+                    let large = false;
+                    for (const column of table.columns) {
+                        for (const key of table.keys) {
+                            if (key === column.contract.slot.name && column.sourceType === "LARGEINT") { large = true; }
+                        }
+                    }
+                    if (after === before || comparison <= 0 && !large) {
+                        throw bad("primary key page does not advance");
+                    }
+                }
+                rows.push(row);
+            } else {
+                const hash = Text.hexEncode(contentDigest(row));
+                let known = false;
+                for (const prior of hashes) { if (prior === hash) { known = true; } }
+                if (!known) {
+                    const seen = nativeRows(
+                        connection,
+                        keyedQuery(
+                            "_starrocks_hashes",
+                            ["source", "table_name", "hash"],
+                            [Value.text(self.source), Value.text(table.name), Value.text(hash)],
+                            []
+                        )
+                    );
+                    known = seen.length > 0;
+                }
+                if (!known) {
+                    rows.push(row);
+                    hashes.push(hash);
+                    commands.push(
+                        Tree.insert(
+                            "_starrocks_hashes",
+                            ["source", "table_name", "hash"],
+                            [[Value.text(self.source), Value.text(table.name), Value.text(hash)]]
+                        )
+                    );
+                }
+            } state.last = rowKeys(table, row);
+        }
+        state.offset += page.rows.length;
+        state.rows += rows.length;
+        state.bytes += page.bytes;
+        state.done = page.rows.length < self.batch;
+        if (rows.length > 0) { commands.push(Tree.insert(table.name, names, rows)); }
+        commands.push(cursorCommand(self, table, state));
+        connection.write(commands, []);
+        copied += rows.length; transferred += page.bytes; pages += 1;
+    }
+    return Copy(table.name, copied, transferred, state.done);
+}
+
+/** What a streamed copy (Reader.streamCopy) has read, and the write of its last page while the stream reads the next. */
+type Streamed = {state: Cursor; pages: i64; copied: i64; writing: Vec<Task.Promise<i64, string>>; window: i64;};
+/** The rows of one streamed query (Reader.windowTree). One query over a whole table sorted it all in the BE: a 4.5 GB BE
+ * ended the stream of 33.7M rows. A window holds about WINDOW_BYTES of encoded rows at the last window's bytes a row
+ * (nextWindow): the source holds a window's reply while it streams, and 200,000 rows of a wide table (433 MB of JSON, three
+ * times their encoded bytes) took 1.2 GB of a 6.5 GB StarRocks; 1,048,576 rows went past it, and its cgroup killed the BE.
+ * The first window is FIRST_WINDOW_ROWS. A window that fails is read again at half its rows, which stays the most, down
+ * to MIN_WINDOW_ROWS. */
+const WINDOW_BYTES: i64 = 33554432;
+const FIRST_WINDOW_ROWS: i64 = 16384;
+const WINDOW_ROWS: i64 = 1048576;
+const MIN_WINDOW_ROWS: i64 = 4096;
+/** The rows of the window after one of ROWS rows and BYTES bytes, at most MOST. */
+function nextWindow(rows: i64, bytes: i64, most: i64): i64 {
+    if (rows <= 0 || bytes <= 0) { return most; }
+    const fit = WINDOW_BYTES * rows / bytes;
+    return fit < MIN_WINDOW_ROWS ? MIN_WINDOW_ROWS : (fit > most ? most : fit);
+}
+/** A streamed page: the stream's rows (Reader.stream), at most 4 MiB, so one INSERT stays far below the statement credit
+ * (Conn.admitStoredOps). */
+const STREAM_BYTES: i64 = 4194304;
+/** The query of a streamed copy may run for a day: StarRocks ends a query at its query_timeout, mid-stream. */
+const STREAM_SECONDS: i64 = 86400;
+/** The most bytes a target page of a verification may take (Merge.pull): a scan in no order cuts no page, and 1,000 rows of
+ * matomo_log_visit took 6.7 MB. */
+const SCAN_BYTES: i64 = 67108864;
+/** A keyed table read in windows ordered by its key (WINDOW_ROWS), from its cursor's last key on: each page of a window's
+ * stream (Reader.stream rows, at most STREAM_BYTES) is written with its cursor in one transaction, so a copy stopped
+ * anywhere resumes after its last page. A query a page (ORDER BY key LIMIT 1000 past the last key) sorted the rest of the
+ * table each time: a table of 4.5M rows copied at 5,000 rows/s. */
+function Reader.streamCopy(
+    self: Reader, connection: Access.Connection, table: Table, start: Cursor, maxPages: i64
+): Copy throws DbError {
+    const names = tableNames(table);
+    let large = false;
+    for (const column of table.columns) {
+        for (const key of table.keys) {
+            if (key === column.contract.slot.name && column.sourceType === "LARGEINT") { large = true; }
+        }
+    }
+    const progress = Memory.create<Streamed>({state: start, pages: 0, copied: 0, writing: [], window: 0});
+    const reader = self;
+    const onPage = (page: Ingest.Rows, bytes: i64): bool throws string => {
+        if (page.rows.length === 0) { return streamSchema(table, names, page); }
+        let s = Memory.load(progress);
+        // The page allowance ran out: the stream stops there, its pages written.
+        if (maxPages > 0 && s.pages >= maxPages) { return false; }
+        for (const row of page.rows) {
+            const after = rowKeys(table, row);
+            if (s.state.last.length > 0) {
+                let comparison: i64 = 0;
+                for (const at of range(0, after.length)) {
+                    if (comparison === 0) { comparison = compareValues(after[at], s.state.last[at]); }
+                } // LARGEINT TEXT ordering is checked by StarRocks, not lexical VokDB ordering.
+                if (after === s.state.last || comparison <= 0 && !large) {
+                    throw "primary key page does not advance";
+                }
+            }
+            s.state.last = after;
+        }
+        s.state.offset += page.rows.length;
+        s.state.rows += page.rows.length;
+        s.state.bytes += bytes;
+        // The cursor first: the page's INSERT, last before the COMMIT, then loads in bulk with it (Conn.stages, Conn.putsElsewhere).
+        let commands: Vec<Statement> = [];
+        try { commands.push(cursorCommand(reader, table, s.state)); } catch (error) { throw error.message; }
+        try { commands.push(Tree.insert(table.name, names, page.rows)); } catch (error) { throw error.message; }
+        // The last page's write ends first: pages commit in order, each with the cursor past it.
+        // The joined write leaves PROGRESS first: a failed one ends the stream, and the copy must not join it again (R014).
+        if (s.writing.length > 0) {
+            const last = s.writing[0];
+            s.writing = [];
+            Memory.store(progress, s);
+            s.copied += written(last);
+        }
+        const count = page.rows.length;
+        s.writing.push((async (): i64 throws string => {
+            try { connection.write(commands, []); return count; } catch (error) { throw error.message; }
+        })());
+        s.pages += 1; s.window += page.rows.length;
+        Memory.store(progress, s);
+        return true;
+    };
+    let windowRows = FIRST_WINDOW_ROWS; let most = WINDOW_ROWS; let more = true;
+    while (more) {
+        let opened = Memory.load(progress); opened.window = 0; Memory.store(progress, opened);
+        const window = self.windowTree(table, opened.state, windowRows);
+        const sql = (Render.render(window.tree, "mysql")).sql;
+        let streamed = true; let streamFailure: string | undefined = undefined;
+        try { streamed = self.streamPages(sql, STREAM_SECONDS, self.stream, STREAM_BYTES, onPage); } catch (message) {
+            streamFailure = message;
+        }
+        // The window's last write ends before the next window reads past its cursor.
+        let s = Memory.load(progress);
+        if (s.writing.length > 0) {
+            const last = s.writing[0]; s.writing = []; Memory.store(progress, s);
+            try {
+                const count = written(last);
+                s.copied += count; Memory.store(progress, s);
+            } catch (message) {
+                throw dbError({ kind: "io" }, message);
+            }
+        }
+        const failure = streamFailure;
+        if (failure !== undefined) {
+            if (windowRows <= MIN_WINDOW_ROWS) { throw dbError({ kind: "io" }, failure); }
+            most = windowRows / 2; windowRows = most;
+        } else {
+            if (!streamed) {
+                return { table: table.name, rows: s.copied, bytes: s.state.bytes - start.bytes, done: false };
+            }
+            more = !window.rest;
+            windowRows = nextWindow(s.window, s.state.bytes - opened.state.bytes, most);
+        }
+    }
+    let s = Memory.load(progress);
+    s.state.done = true;
+    connection.write([cursorCommand(self, table, s.state)], []);
+    return { table: table.name, rows: s.copied, bytes: s.state.bytes - start.bytes, done: true };
+}
+/* The rows a page's write (Reader.streamCopy) committed. */
+/** Whether the header PAGE of a stream (no rows) has the columns of TABLE, named NAMES. */
+function streamSchema(table: Table, names: Vec<string>, page: Ingest.Rows): bool throws string {
+    if (page.columns.length !== names.length) { throw "StarRocks page schema differs"; }
+    for (const at of range(0, names.length)) {
+        const expected = table.columns[at];
+        const observed = page.columns[at];
+        if (
+            observed.slot.name !== names[at]
+                || !observed.slot.ty.same(expected.contract.slot.ty)
+                || (expected.sourceType === "JSON" || expected.sourceType === "LARGEINT")
+                && observed.declared !== expected.sourceType
+        ) {
+            throw `StarRocks page type changed: ${names[at]}`;
+        }
+    }
+    return true;
+}
+function written(write: Task.Promise<i64, string>): i64 throws string {
+    return write.value(fault => `page write failed with fault ${fault.summary()}`);
+}
+/** Discover today's schema, including runtime ALTERs, before any copy starts. */
+export function Reader.mirror(
+    self: Reader, connection: Access.Connection, orderings: Vec<Ordering>
+): Vec<Report> throws DbError {
+    const names = self.tables(); let tables: Vec<Table> = [];
+    for (const name of names) {
+        let ordering = "";
+        for (const declared of orderings) {
+            if (declared.table === name) {
+                if (ordering !== "") { throw bad("duplicate ordering declaration"); }
+                ordering = declared.column;
+            }
+        }
+        tables.push(self.describe(name, ordering));
+    }
+    initialize(connection);
+    let reports: Vec<Report> = [];
+    for (const table of tables) {
+        const copied = self.copy(connection, table, 0);
+        reports.push({ copy: copied, verification: self.verify(connection, table) });
+    }
+    return reports;
+}
+
+function keyLabel(table: Table, row: Vec<Value>): string throws DbError {
+    if (table.keys.length === 0) { return Text.hexEncode(contentDigest(row)); }
+    let output = b"[";
+    const keys = rowKeys(table, row);
+    for (const at of range(0, keys.length)) { if (at > 0) { output += b","; } Typed.writeJsonValue(output, keys[at]); }
+    output += b"]";
+    return string(output);
+}
+function rowLookup(table: Table, row: Vec<Value>, remote: bool): Select {
+    let names = table.keys;
+    let values = rowKeys(table, row);
+    if (names.length === 0) { names = tableNames(table); values = row; }
+    if (remote) { for (const at of range(0, values.length)) { values[at] = remoteValue(values[at]); } }
+    let casts: Vec<string> = [];
+    if (remote) {
+        for (const column of table.columns) {
+            if (column.sourceType === "JSON") { casts.push(column.contract.slot.name); }
+        }
+    }
+    return keyedQuery(table.name, names, values, casts);
+}
+
+/** Stream both sides with the same typed row digest. No rounded SQL aggregates.
+ * JSON text bytes are compared exactly; object order and whitespace are retained.
+ * Exact duplicate source rows are visible as a count/checksum mismatch after dedup. */
+export function Reader.verify(
+    self: Reader, connection: Access.Connection, table: Table
+): Verification throws DbError {
+    if (table.keys.length > 0) { return self.verifyKeyed(connection, table); }
+    let source = checksum();
+    let target = checksum();
+    let first = "";
+    let state: Cursor = { last: [], offset: 0, done: false, rows: 0, bytes: 0, schema: "" };
+    let previousRow: Vec<Value> = [];
+    while (!state.done) {
+        const rows = remotePage(self, table, self.pageTree(table, state, true));
+        for (const row of rows) {
+            source.add(row);
+            if (
+                first === ""
+                    && table.keys.length === 0
+                    && previousRow.length > 0
+                    && (contentDigest(previousRow)) === (contentDigest(row))
+            ) {
+                first = keyLabel(table, row);
+            }
+            previousRow = row;
+            state.last = rowKeys(table, row);
+        }
+        state.offset += rows.length;
+        state.done = rows.length < self.batch;
+    }
+    let localState: Cursor = { last: [], offset: 0, done: false, rows: 0, bytes: 0, schema: "" };
+    while (!localState.done) {
+        const rows = nativeRows(connection, self.pageTree(table, localState, false));
+        for (const row of rows) { target.add(row); localState.last = rowKeys(table, row); }
+        localState.offset += rows.length;
+        localState.done = rows.length < self.batch;
+    }
+    let status = "matched"; if (source !== target) { status = "mismatched"; }
+    if (status === "mismatched" && first === "") {
+        let differing: Cursor = { last: [], offset: 0, done: false, rows: 0, bytes: 0, schema: "" };
+        while (!differing.done && first === "") {
+            const rows = remotePage(self, table, self.pageTree(table, differing, true));
+            for (const row of rows) {
+                if (first === "") {
+                    const local = nativeRows(connection, self.filtered(table, rowLookup(table, row, false)));
+                    if (local.length !== 1 || (contentDigest(local[0])) !== (contentDigest(row))) {
+                        first = keyLabel(table, row);
+                    }
+                }
+                differing.last = rowKeys(table, row);
+            }
+            differing.offset += rows.length;
+            differing.done = rows.length < self.batch;
+        }
+    }
+    // A changed or extra target key may have no source row. Find it explicitly.
+    if (status === "mismatched" && first === "") {
+        let search: Cursor = { last: [], offset: 0, done: false, rows: 0, bytes: 0, schema: "" };
+        while (!search.done && first === "") {
+            const rows = nativeRows(connection, self.pageTree(table, search, false));
+            for (const row of rows) {
+                if (first === "") {
+                    const remote = remotePage(self, table, self.filtered(table, rowLookup(table, row, true)));
+                    if (remote.length !== 1 || (contentDigest(remote[0])) !== (contentDigest(row))) {
+                        first = keyLabel(table, row);
+                    }
+                }
+                search.last = rowKeys(table, row);
+            }
+            search.offset += rows.length;
+            search.done = rows.length < self.batch;
+        }
+        if (first === "") { first = "duplicate source content"; }
+    }
+    const progress = self.cursor(connection, table);
+    return { table: table.name, status, source, target, firstKey: first, bytes: progress.bytes };
+}
+
+/** The merge of a keyed verification (Reader.firstDiffering, Merge.pull): both checksums, the first differing key, and the target's rows
+ * read and not yet merged (RIGHT from B on; DONE when the target has no more). */
+type Merge = {
+    source: Checksum;
+    target: Checksum;
+    first: string;
+    right: Vec<Vec<Value>>;
+    digests: Vec<bytes>;
+    b: i64;
+    done: bool;
+};
+/** The order of row L against row R by the key of TABLE. */
+function keyOrder(table: Table, l: Vec<Value>, r: Vec<Value>): i64 { return keysOrder(rowKeys(table, l), rowKeys(table, r)); }
+/** The order of the keys L against the keys R. */
+function keysOrder(left: Vec<Value>, right: Vec<Value>): i64 {
+    for (const at of range(0, left.length)) {
+        const order = compareValues(left[at], right[at]);
+        if (order !== 0) { return order; }
+    }
+    return 0;
+}
+/** The next batch of TARGET's rows into RIGHT, each added to the target's checksum; DONE when there is none. */
+function Merge.pull(self: mut Merge, target: Source.Cursor): void throws DbError {
+    self.right = []; self.digests = []; self.b = 0;
+    let rows = MAX_BATCH; let bytes = PAGE_BYTES;
+    while (self.right.length === 0 && !self.done) {
+        const matched = target.poll(rows, bytes);
+        switch (matched.kind) {
+            case "batch": {
+                const batch = matched.batch;
+                for (const at of range(0, batch.n)) {
+                    let row: Vec<Value> = [];
+                    for (const column of range(0, target.slots.length)) { row.push(cell(batch, column, at)); }
+                    self.right.push(row);
+                }
+                self.digests = digestsOf(self.right);
+                for (const digest of self.digests) { self.target.include({ count: 1, sum: digest }); } break;
+            }
+            case "done": { self.done = true; break; }
+            case "yield": { break; }
+            case "blocked": {
+                // A sorted cursor keeps a page it cut to one row; a row over PAGE_BYTES then needs the credit it names.
+                const needRows = matched.rows; const needBytes = matched.bytes;
+                if (needRows <= rows && needBytes <= bytes || needBytes > SCAN_BYTES) {
+                    throw dbError({ kind: "limit" }, `a target page needs ${needRows} rows and ${needBytes} bytes`);
+                }
+                if (needRows > rows) { rows = needRows; }
+                if (needBytes > bytes) { bytes = needBytes; } break;
+            }
+        }
+    }
+}
+/** The digests of ROWS (contentDigest), on every core: one at a time, they were a fifth of a verification's thread. */
+function digestsOf(rows: Vec<Vec<Value>>): Vec<bytes> throws DbError {
+    const held = rows; const n = rows.length;
+    const parts = n < 512 ? 1 : (Task.cores() < n / 256 ? Task.cores() : n / 256);
+    const done = Task.parallel(parts, (p: i64): Digested => {
+        let out = Digested([], "");
+        for (const i of range(n * p / parts, n * (p + 1) / parts)) {
+            try { out.digests.push(contentDigest(held[i])); } catch (error) { out.error = error.message; return out; }
+        }
+        return out;
+    });
+    let all: Vec<bytes> = [];
+    for (const part of done) {
+        if (part.error !== "") { throw dbError({ kind: "format" }, part.error); }
+        for (const d of part.digests) { all.push(d); }
+    }
+    return all;
+}
+/** The digests a part of digestsOf made; ERROR when one failed. */
+type Digested = {digests: Vec<bytes>; error: string;};
+/** Merges the source's ROW, of DIGEST, in key order, with the target's rows up to its key. */
+function Merge.take(
+    self: mut Merge, table: Table, target: Source.Cursor, row: Vec<Value>, digest: bytes
+): void throws DbError {
+    self.source.include({ count: 1, sum: digest });
+    while (true) {
+        if (self.b === self.right.length) { self.pull(target); }
+        // A source row past the target's last.
+        if (self.b === self.right.length) { if (self.first === "") { self.first = keyLabel(table, row); } return; }
+        const order = keyOrder(table, row, self.right[self.b]);
+        if (order <= 0) {
+            if (self.first === "" && (order < 0 || digest !== self.digests[self.b])) {
+                self.first = keyLabel(table, row);
+            }
+            if (order === 0) { self.b += 1; }
+            return;
+        }
+        if (self.first === "") { self.first = keyLabel(table, self.right[self.b]); }
+        self.b += 1;
+    }
+}
+/** A part of the source's key space in a keyed verification (Reader.verifyKeyed): its rows up to the key UPTO (none: past
+ * the source's last window), and both sides' checksums of them. */
+type Bin = {upto: Vec<Value>; source: Checksum; target: Checksum;};
+/** The bin of KEYS in BINS, whose last has no bound: the first whose bound is at or past them. */
+function binOf(bins: Vec<Bin>, keys: Vec<Value>): i64 {
+    let low = 0; let high = bins.length - 1;
+    while (low < high) {
+        const middle = (low + high) / 2;
+        if (keysOrder(keys, bins[middle].upto) <= 0) { high = middle; } else { low = middle + 1; }
+    }
+    return low;
+}
+/** Reads the source in windows in key order (as Reader.streamCopy reads them), a bin each, then the target in one native
+ * query in no order, each row's digest into the bin of its key. A target read in key order sorted the whole table: 12.3M
+ * rows took 22 GB. Only the first bin that differs is read again in key order on both sides, for its first differing key. */
+function Reader.verifyKeyed(self: Reader, connection: Access.Connection, table: Table): Verification throws DbError {
+    // Validate the saved filter/schema before any remote verification request.
+    const progress = self.cursor(connection, table);
+    const start: Cursor = { last: [], offset: 0, done: false, rows: 0, bytes: 0, schema: "" };
+    const names = tableNames(table);
+    const binned = Memory.create<Vec<Bin>>([]);
+    // The source's last key, and in `offset` the rows of the current window.
+    const read = Memory.create<Cursor>(start);
+    const onPage = (page: Ingest.Rows, bytes: i64): bool throws string => {
+        if (page.rows.length === 0) { return streamSchema(table, names, page); }
+        let digests: Vec<bytes> = [];
+        try { digests = digestsOf(page.rows); } catch (error) { throw error.message; }
+        let bins = Memory.load(binned); let bin = bins[bins.length - 1];
+        for (const digest of digests) {
+            try { bin.source.include({ count: 1, sum: digest }); } catch (error) { throw error.message; }
+        }
+        bin.upto = rowKeys(table, page.rows[page.rows.length - 1]);
+        bins[bins.length - 1] = bin; Memory.store(binned, bins);
+        let c = Memory.load(read);
+        c.last = bin.upto; c.offset += page.rows.length; c.bytes += bytes;
+        Memory.store(read, c);
+        return true;
+    };
+    let windowRows = FIRST_WINDOW_ROWS; let most = WINDOW_ROWS; let more = true;
+    while (more) {
+        let c = Memory.load(read); c.offset = 0; c.bytes = 0; Memory.store(read, c);
+        let opened = Memory.load(binned); opened.push({ upto: [], source: checksum(), target: checksum() });
+        Memory.store(binned, opened);
+        const remote = self.windowTree(table, c, windowRows);
+        const sql = (Render.render(remote.tree, "mysql")).sql;
+        let streamFailure: string | undefined = undefined;
+        try { self.streamPages(sql, STREAM_SECONDS, self.stream, STREAM_BYTES, onPage); } catch (message) {
+            streamFailure = message;
+        }
+        const window = Memory.load(read).offset; const windowBytes = Memory.load(read).bytes;
+        // A window of no rows leaves no bin: only the last bin has no bound.
+        if (window === 0) { let left = Memory.load(binned); left.pop(); Memory.store(binned, left); }
+        const failure = streamFailure;
+        if (failure !== undefined) {
+            if (windowRows <= MIN_WINDOW_ROWS) { throw dbError({ kind: "io" }, failure); }
+            most = windowRows / 2; windowRows = most;
+        } else {
+            more = !remote.rest; windowRows = nextWindow(window, windowBytes, most);
+        }
+    }
+    let bins = Memory.load(binned);
+    bins.push({ upto: [], source: checksum(), target: checksum() });
+    let local = self.pageTree(table, start, false); local.limit = []; local.orderBy = [];
+    const scan = Access.native(connection, "starrocks").discover(local, [], [], MAX_BATCH, SCAN_BYTES);
+    let m: Merge = { source: checksum(), target: checksum(), first: "", right: [], digests: [], b: 0, done: false };
+    let failure: DbError | undefined = undefined;
+    while (failure === undefined && !m.done) {
+        try { m.pull(scan); } catch (error) { failure = error; }
+        for (const at of range(0, m.right.length)) {
+            const b = binOf(bins, rowKeys(table, m.right[at]));
+            let bin = bins[b];
+            bin.target.include({ count: 1, sum: m.digests[at] });
+            bins[b] = bin;
+        }
+    }
+    try { scan.dispose(); } catch (error) { if (failure === undefined) { failure = error; } }
+    const failed = failure;
+    if (failed !== undefined) { throw failed; }
+    let source = checksum();
+    for (const bin of bins) { source.include(bin.source); }
+    let status = "matched"; let first = "";
+    if (source !== m.target) {
+        status = "mismatched";
+        let at = 0;
+        while (at < bins.length - 1 && bins[at].source === bins[at].target) { at += 1; }
+        let after: Vec<Value> = []; if (at > 0) { after = bins[at - 1].upto; }
+        first = self.firstDiffering(connection, table, after, bins[at].upto);
+    }
+    return Verification(table.name, status, source, m.target, first, progress.bytes);
+}
+/** The first key past AFTER up to UPTO (Reader.rangeTree) whose rows differ: both sides read in key order and merged. */
+function Reader.firstDiffering(
+    self: Reader, connection: Access.Connection, table: Table, after: Vec<Value>, upto: Vec<Value>
+): string throws DbError {
+    const local = self.rangeTree(table, after, upto, false);
+    // Its credit is the most Merge.pull asks: a cursor refuses a poll over the credit it was opened with.
+    const target = Access.native(connection, "starrocks").discover(local, [], [], MAX_BATCH, SCAN_BYTES);
+    const names = tableNames(table);
+    const merging = Memory.create<Merge>({
+        source: checksum(), target: checksum(), first: "", right: [], digests: [], b: 0, done: false
+    });
+    const onPage = (page: Ingest.Rows, bytes: i64): bool throws string => {
+        if (page.rows.length === 0) { return streamSchema(table, names, page); }
+        let m = Memory.load(merging);
+        let digests: Vec<bytes> = [];
+        try { digests = digestsOf(page.rows); } catch (error) { throw error.message; }
+        for (const at of range(0, page.rows.length)) {
+            try { m.take(table, target, page.rows[at], digests[at]); } catch (error) { throw error.message; }
+        }
+        Memory.store(merging, m);
+        return true;
+    };
+    const sql = (Render.render(self.rangeTree(table, after, upto, true), "mysql")).sql;
+    let failure: DbError | undefined = undefined;
+    try { self.streamPages(sql, STREAM_SECONDS, self.stream, STREAM_BYTES, onPage); } catch (message) {
+        failure = dbError({ kind: "io" }, message);
+    }
+    let m = Memory.load(merging);
+    // The target's rows past the source's last.
+    while (failure === undefined && (m.b < m.right.length || !m.done)) {
+        if (m.b === m.right.length) {
+            try { m.pull(target); } catch (error) { failure = error; }
+        } else {
+            if (m.first === "") { m.first = keyLabel(table, m.right[m.b]); }
+            m.b += 1;
+        }
+    }
+    try { target.dispose(); } catch (error) { if (failure === undefined) { failure = error; } }
+    const failed = failure;
+    if (failed !== undefined) { throw failed; }
+    return m.first;
+}

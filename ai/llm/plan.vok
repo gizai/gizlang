@@ -1,0 +1,1422 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/plan: from a source's weights to the linears the products read, in one path. A WeightView says what a
+// source tensor is (name, shape, dtype, its own quantization, where it is in its file), whatever its container:
+// safetensors or GGUF, float, FP8, NVFP4 or GGUF blocks. The planner chooses, for each linear, the QuantSpec
+// (@vok/ai/quant) it is stored as and how it gets there: its codes laid out again with every value kept, or quantized
+// again. A model folder already in this library's format is used as it is (direct). @vok/ai/llm/convert writes what the
+// plan says; @vok/ai/llm/model reads it back by the same specs; the products (@vok/ai/llm/gemm) take the linears on every
+// device, and only their kernels differ (productsOf).
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import {Stored} from "@vok/ai/netops/safetensors";
+import {parseF64, parseI64} from "vok/text";
+import {Json} from "vok/json";
+import * as JsonText from "vok/json";
+import * as K from "@vok/hw/kernel";
+import {Gpu} from "@vok/hw/gpu";
+import {BF16, F16, F8, MX4, NV4, VQ15, QuantSpec, isCodebook, isFloat, isFp4, isK, kFormatOf, specOf} from "../quant.vok";
+import {Part} from "./arch.vok";
+import {KvFormat, PAGE, kvHiSpace, kvPlan, kvShapes} from "./kvformat.vok";
+import {Arch, GELU, GELU_ERF, NOPE, RECURRENT, SILU} from "./shape.vok";
+import {DeviceProfile, deviceProfileFor} from "./schedule.vok";
+
+// ---- The source ------------------------------------------------------------------------------------------------------
+/** A source weight: its name, shape and dtype, where it is (`stored`), and its own quantization: `quant` is 0 for
+ * float values (and for block types that are decoded: Q5_K, the IQ types, ...), NV4 for NVFP4, F8 for FP8, K4, K6 or
+ * K8 for GGUF's Q4_K, Q6_K and Q8_0 blocks. `inputs` is its width as a linear. A quantized checkpoint names its scales:
+ * `blocks` (NVFP4's E4M3 scales, or FP8's of blocks of 128 x 128), `unit` (its tensor's or rows' scale; `inverse`
+ * when the file holds 1 / scale).
+ *
+ * NVIDIA Model Optimizer writes an NVFP4 weight as U8 [n, k / 2] (two E2M1 codes a byte, the first in the low nibble)
+ * with NAME_scale (E4M3, one for each 16 inputs) and NAME_scale_2 (F32); compressed-tensors (llm-compressor) as
+ * NAME_packed with NAME_scale and NAME_global_scale (the inverse). An FP8 weight is E4M3 [n, k] beside NAME_scale (one
+ * for the tensor or one a row) or NAME_scale_inv (one for each block of 128 x 128, as the FP8 releases of Qwen and
+ * DeepSeek). Inkling 2 stacks a layer's experts (convert flattens them to one matrix): NVFP4 with NAME_amax (one an
+ * expert) over NAME_outer_scale_denominator as the unit of each expert's rows, and MXFP8: E4M3 with NAME_scale (U8, a
+ * power of two 2^(s - 127) for each 32 inputs). */
+export type WeightView = {
+    name: string; shape: Vec<i64>; dtype: string; stored: Stored;
+    quant: i64; inputs: i64; blocks: string; unit: string; inverse: bool;
+    /** The tensor the units are divided by ("": none): an expert stack's outer scale denominator. */
+    divisor: string;
+    /** Optional per-input-channel SmoothQuant / GSQ-RCO scale tensor ("": none) folded during conversion. */
+    smoothScale?: string;
+    /** Optional calibration activation scale tensor ("": none, e.g. ModelOpt / llm-compressor input_scale). */
+    inputScale?: string;
+};
+/** The view of tensor s among the source's tensors `named`. */
+export function viewOf(named: Map<string, Stored>, s: Stored): WeightView {
+    const n = s.name; const cols = s.shape.length > 1 ? s.shape[1] : 0;
+    const stem = n.endsWith(".weight") ? n.byteSlice(0, n.byteLength - 7) : "";
+    const smoothScale = named.has(`${n}_smooth_scale`) ? `${n}_smooth_scale`
+        : (stem !== "" && named.has(`${stem}.smooth_scale`) ? `${stem}.smooth_scale` : "");
+    const inputScale = named.has(`${n}_input_scale`) ? `${n}_input_scale`
+        : (stem !== "" && named.has(`${stem}.input_scale`) ? `${stem}.input_scale` : "");
+    let v: WeightView = {
+        name: n, shape: s.shape, dtype: s.dtype, stored: s, quant: kFormatOf(s.dtype) ?? 0, inputs: cols, blocks: "",
+        unit: "", inverse: false, divisor: "", smoothScale: smoothScale, inputScale: inputScale
+    };
+    const dotScale = n.endsWith(".weight") ? `${n.byteSlice(0, n.byteLength - 7)}.scale` : "";
+    if (s.dtype === "U8" && n.endsWith("_blocks")) {
+        const scName = `${n.byteSlice(0, n.byteLength - 7)}_scales`;
+        if (named.has(scName)) {
+            v.quant = MX4; v.inputs = 2 * cols; v.blocks = scName;
+            return v;
+        }
+    }
+    if ((s.dtype === "U8" || s.dtype === "I8" || s.dtype === "F4_E2M1X2") && dotScale !== "" && named.has(dotScale)) {
+        const sc = named.get(dotScale)!;
+        if (sc.dtype === "U8" || sc.dtype === "F8_E8M0") {
+            v.quant = MX4; v.inputs = 2 * cols; v.blocks = dotScale;
+            return v;
+        }
+    }
+    if (s.dtype === "U8" && named.has(`${n}_scale`) && named.has(`${n}_amax`)) {
+        v.quant = NV4; v.inputs = 2 * cols; v.blocks = `${n}_scale`; v.unit = `${n}_amax`;
+        v.divisor = `${n}_outer_scale_denominator`;
+    } else if (s.dtype === "U8" && named.has(`${n}_scale`)) {
+        const inverse = !named.has(`${n}_scale_2`);
+        if (!inverse || named.has(`${n}_global_scale`)) {
+            v.quant = NV4; v.inputs = 2 * cols; v.blocks = `${n}_scale`;
+            v.unit = inverse ? `${n}_global_scale` : `${n}_scale_2`; v.inverse = inverse;
+        } else if (named.get(`${n}_scale`)!.dtype === "U8" || named.get(`${n}_scale`)!.dtype === "F8_E8M0") {
+            v.quant = MX4; v.inputs = 2 * cols; v.blocks = `${n}_scale`;
+        }
+    } else if (s.dtype === "F8_E4M3" && dotScale !== "" && named.has(dotScale)) {
+        v.quant = F8; v.blocks = dotScale;
+    } else if (s.dtype === "F8_E4M3" && named.has(`${n}_scale`) && named.get(`${n}_scale`)!.dtype === "U8") {
+        v.quant = F8; v.blocks = `${n}_scale`;
+    } else if (s.dtype === "F8_E4M3" && named.has(`${n}_scale_inv`)) {
+        v.quant = F8; v.blocks = `${n}_scale_inv`;
+    } else if (s.dtype === "F8_E4M3" && named.has(`${n}_scale`)) {
+        const sc = named.get(`${n}_scale`)!;
+        v.quant = F8;
+        // 2-D multi-column FP8 scales (e.g. 128x128 block scales) belong in `blocks`, not per-row `unit`.
+        if (sc.shape.length === 2 && sc.shape[1] > 1) { v.blocks = `${n}_scale`; }
+        else { v.unit = `${n}_scale`; }
+    }
+    return v;
+}
+/** Non-empty error when `v` is an unrecognized packed/integer weight tensor whose scale layout this converter does not decode. */
+export function unsupportedQuantError(named: Map<string, Stored>, v: WeightView): string {
+    if (v.quant !== 0) { return ""; }
+    if (v.dtype === "I32" && (v.name.endsWith(".qweight") || named.has(v.name.replace(".weight", ".qzeros")))) {
+        return `${v.name}: AWQ/GPTQ packed INT4/INT8 (${v.dtype}) checkpoints are not supported yet; convert from NVFP4, MXFP4, FP8, GGUF, or BF16`;
+    }
+    if (v.dtype !== "U8" && v.dtype !== "I8" && v.dtype !== "F4_E2M1X2") { return ""; }
+    if (named.has(`${v.name}_scale.nvfp4_csf_fixed`)) {
+        return `${v.name}: NVFP4-CSF compressed-scale checkpoints (nvfp4_csf_fixed) are not yet supported; convert from a standard NVFP4, FP8, or BF16 checkpoint`;
+    }
+    return `${v.name}: unsupported quantized ${v.dtype} weight tensor (missing recognized NVFP4/MXFP4 scale tensors)`;
+}
+/** The views of the sources `names` of a part. */
+export function viewsOf(named: Map<string, Stored>, names: Vec<string>): Vec<WeightView> throws string {
+    let out: Vec<WeightView> = [];
+    for (const name of names) {
+        const v = viewOf(named, Safetensors.found(named, name));
+        const err = unsupportedQuantError(named, v);
+        if (err !== "") { throw err; }
+        out.push(v);
+    }
+    return out;
+}
+
+// ---- The plan --------------------------------------------------------------------------------------------------------
+/** The formats a conversion is asked for (@vok/ai/quant Formats): `layers` for the layers' linears, `head` for the
+ * output head, and `sensitive`, when given, the codebook bits of the linears nearest the ends of the layer stack
+ * (@vok/ai/llm/convert, Mixed precision). `ngrams` 4: a hashed n-gram embedding (Qwen4) goes in Q4_0 blocks, not as its
+ * source holds it. */
+export type Bits = {
+    layers: i64; head: i64; sensitive?: i64; recode?: bool; ngrams?: i64; experts?: i64;
+    imatrix?: Map<string, Vec<f64>>;
+};
+/** Serializes a diagonal-Hessian column importance map (`Bits.imatrix`) to compact JSON text. */
+export function imatrixText(im: Map<string, Vec<f64>>): string {
+    let keys: Vec<string> = []; let vals: Vec<Json> = [];
+    for (const k of im.keys()) {
+        keys.push(k);
+        const ws = im.get(k)!;
+        let items: Vec<Json> = [];
+        for (const w of ws) { items.push({ kind: "number", value: w }); }
+        vals.push({ kind: "array", items: items });
+    }
+    return JsonText.stringify({ kind: "object", keys: keys, values: vals });
+}
+
+/** Parses a diagonal-Hessian column importance map serialized by `imatrixText` for `Bits.imatrix`. */
+export function parseImatrix(text: string): Map<string, Vec<f64>> throws string {
+    let j: Json;
+    try { j = JsonText.parse(text); } catch { throw "invalid imatrix JSON"; }
+    if (j.kind !== "object") { throw "imatrix file must be a JSON object mapping linear names to float arrays"; }
+    let out = new Map<string, Vec<f64>>();
+    for (const k of j.keys()) {
+        const arr = j.field(k);
+        if (arr.kind !== "array") { throw `imatrix[${k}]: expected array of numbers`; }
+        let ws: Vec<f64> = [];
+        for (const item of arr.list()) { ws.push(item.numberOr(1.0)); }
+        out.set(k, ws);
+    }
+    return out;
+}
+/** What the source is as a whole. `plain`: the model's linears read their inputs as the model computes them, not
+ * rotated: a checkpoint of quantized values (FP8, NVFP4, GGUF's K blocks) keeps them, and rotating the inputs of a
+ * weight needs its values quantized again; a conversion to floats (BF16, F16) quantizes nothing, so a rotation gains
+ * nothing there. `coded`: it holds FP8 or NVFP4 weights. */
+export type Source = { plain: bool; coded: bool; };
+/** Whether a layer part name is a routed MoE expert linear (`L.gu`, `L.up`, `L.down`, with optional `+` K-piece
+ * suffixes), excluding hyper-connection linears (`L.ah.*`, `L.mh.*`), final mixer (`mix.*`), and MTP (`mtp.*`). */
+export function isRoutedExpertPart(name: string): bool {
+    const dot = name.indexOf(".");
+    if (dot <= 0 || name.lastIndexOf(".") !== dot) { return false; }
+    const head = name.slice(0, dot);
+    if (parseI64(head).kind !== "ok") { return false; }
+    let tail = name.slice(dot + 1, name.length);
+    while (tail.endsWith("+")) { tail = tail.slice(0, tail.length - 1); }
+    return tail === "gu" || tail === "up" || tail === "down";
+}
+/** Universal asymmetric precision for MoE models (`a.experts > 0`, no explicit `experts` override):
+ * - FP4 (`NV4`/`MX4`): keep dense/backbone projections at `F8` and quantize routed experts to FP4.
+ * - Ultra-low-bit codebooks (`VQ15`, `cb2`, `cb3`, e.g. 12-16 GB VRAM): keep dense/backbone at rotated `cb6`
+ *   (preserves Hadamard rotation on every GPU, including non-FP8 GPUs) and automatically boost the most sensitive
+ *   expert layers by +1 bit (`VQ15`/`cb2` -> `cb3`, `cb3` -> `cb4`) unless `bits.sensitive` is explicitly set. */
+export function asymmetricMoeBits(a: Arch, bits: Bits): Bits {
+    if (a.experts <= 0 || bits.experts !== undefined) { return bits; }
+    if (isFp4(bits.layers)) {
+        return { ...bits, layers: F8, experts: bits.layers };
+    }
+    if (bits.layers === VQ15 || (bits.layers >= 2 && bits.layers <= 3)) {
+        const sens = bits.sensitive !== undefined ? bits.sensitive : (bits.layers === VQ15 ? 3 : bits.layers + 1);
+        return { ...bits, layers: 6, experts: bits.layers, sensitive: sens };
+    }
+    return bits;
+}
+/** The source of `views` (the sources of the model's linears) converted to `bits`. `merged`: an adapter is merged into
+ * the weights, which then quantize again (a file of K blocks then keeps the rotation, its untouched linears turned
+ * back where they run). */
+export function sourceOf(views: Vec<WeightView>, bits: Bits, merged: bool): Source {
+    const coded = views.some(v => isFp4(v.quant) || v.quant === F8);
+    const floats = isFloat(bits.layers) && isFloat(bits.head);
+    const plainBits = floats || isFp4(bits.layers) || bits.layers === F8
+        || (bits.experts !== undefined && (isFp4(bits.experts!) || bits.experts === F8));
+    return {
+        plain: coded || plainBits || (!merged && views.some(v => isK(v.quant))), coded: coded
+    };
+}
+/** The plan of linear part p of sources `views` in a model of `source`, asked `bits`; `sensitive`: p takes
+ * bits.sensitive. In the order of preference: a K piece (kPieces) keeps its blocks; NVFP4 sources keep their codes and
+ * scales; FP8 sources with a scale a row keep their codes; else the values quantize: in a plain model to FP8 (to
+ * NVFP4 for the layers when the conversion asks NV4; the MTP layer stays FP8: its drafts are checked, but fewer would
+ * be kept), else to the asked codebook or float format after the rotation. */
+export function planned(
+    p: Part, views: Vec<WeightView>, bits: Bits, source: Source, sensitive: bool
+): QuantSpec throws string {
+    if (isK(p.bits)) { return specOf(p.bits, false); }
+    // A part that names a float format keeps its values in it (an expert router: its picks follow small differences).
+    if (isFloat(p.bits)) { return specOf(p.bits, false); }
+    if (bits.experts !== undefined && isRoutedExpertPart(p.name)) {
+        const f = bits.experts!;
+        const boost = sensitive && (f <= 8 || f === VQ15) && bits.sensitive !== undefined && bits.sensitive! <= 8
+            && (f === VQ15 || bits.sensitive! > f);
+        return specOf(boost ? bits.sensitive! : f, !source.plain);
+    }
+    if (source.plain && bits.recode === true && bits.layers <= 8 && p.name !== "head" && !p.name.startsWith("mtp.")) {
+        return specOf(bits.layers, false);
+    }
+    if (source.plain) {
+        const nv = views.filter(v => v.quant === NV4).length;
+        // A linear that combines NVFP4 routed experts with float/BF16 shared experts (e.g. Qwen3.8-Flash-Next-NVFP4)
+        // keeps the NVFP4 rows intact and quantizes the remaining rows to NV4 in slabOf.
+        if (nv > 0) { return specOf(NV4, false); }
+        const mx = views.filter(v => v.quant === MX4).length;
+        if (mx === views.length) { return specOf(MX4, false); }
+        // Explicit codebook projections of float weights in a plain model keep that layout (block drafters, routers).
+        if (views.every(v => v.quant === 0) && p.bits > 0 && p.bits <= 8) {
+            return specOf(p.bits, false);
+        }
+        // Float weights asked in a float format keep their values (rounded to it).
+        const f = p.name === "head" ? bits.head : bits.layers;
+        if (isFloat(f) && views.every(v => v.quant === 0)) {
+            return specOf(f, false);
+        }
+        // Preserve unquantized float sensitive layers in mixed-precision community checkpoints (QAD/GSQ-RCO/ModelOpt)
+        // by default (`BF16`) when the checkpoint itself is coded, or whenever `bits.sensitive` explicitly asks a float format.
+        if (sensitive && views.every(v => v.quant === 0)
+            && ((source.coded && bits.sensitive === undefined) || (bits.sensitive !== undefined && isFloat(bits.sensitive!)))) {
+            return specOf(bits.sensitive ?? BF16, false);
+        }
+        let asked = F8;
+        // Preserve float dense/backbone layers in already-coded NVFP4 checkpoints (e.g. RadixArk / NVIDIA NVFP4) at F8
+        // instead of degrading them with uncalibrated RTN NV4.
+        if (isFp4(bits.layers) && !(source.coded && views.every(v => v.quant === 0))
+            && (!p.name.startsWith("mtp.") || p.fp4DraftExpert === true) && (p.name !== "head" || bits.head === bits.layers)) {
+            asked = bits.layers;
+        }
+        return specOf(asked, false);
+    }
+    let f = bits.layers;
+    if (p.name === "head") { f = bits.head; }
+    else if (p.bits > 0 && bits.layers <= 8) { f = p.bits; }
+    else if (sensitive && bits.layers <= 8 && bits.sensitive !== undefined) { f = bits.sensitive!; }
+    return specOf(f, true);
+}
+
+// ---- The device ------------------------------------------------------------------------------------------------------
+/** Whether KV codes of `format` run on a GPU of `kind` and `arch`: NVFP4 KV needs native FP4 matrix cores (its keys
+ * meet NVFP4 queries in FP4 products). NVFP4 weights run on every GPU: other matrix cores decode their codes in the
+ * common kernels (gemmDecoded, the GEMV). */
+export function runsOn(kind: string, arch: string, format: i64): bool {
+    return format !== NV4 || K.hasFp4Mma(kind, arch);
+}
+/** Refuses KV codes of `formats` that GPU `gpu` cannot run (runsOn); the host runs every format. */
+export function requireOn(gpu: Option<Gpu>, formats: Vec<i64>, what: string): void throws string {
+    if (gpu === undefined) { return; }
+    for (const format of formats) {
+        if (!runsOn(gpu.kind, gpu.arch, format)) {
+            throw `${what}: NVFP4 KV needs native FP4 matrix cores; ${gpu.name} (${gpu.arch}) has none. Use --kv=4, --kv=8 or --kv=16.`;
+        }
+    }
+}
+/** The matrix cores that multiply weights of `format` on GPU g as they are stored:
+ * - "fp4"         (NV4 on sm_120a/sm_121a mma.sync.block_scale)
+ * - "tcgen05_nv4" (NV4 on B200 sm_100a / B300 sm_103a tcgen05 TMEM)
+ * - "fp4_mx4"     (MX4 on sm_120a/sm_121a mma.sync.scale_vec::2X.ue8m0)
+ * - "tcgen05_mx4" (MX4 on B200 sm_100a / B300 sm_103a tcgen05 TMEM)
+ * - "cdna_mx4"    (MX4 on AMD MI355X gfx950 mfma.scale.f32.16x16x128)
+ * - "wgmma_fp8"   (F8 on Hopper H100 sm_90a TMA + wgmma)
+ * - "cdna_fp8"    (F8 on AMD MI300X/MI355X gfx942/gfx950 mfma.f32.16x16x32.fp8)
+ * - "fp8"         (F8 on sm_89/sm_100a/sm_103a/sm_120a/sm_121a FP8 tensor cores)
+ * - ""            (general kernels: codes decoded in registers/WMMA/MMA) */
+export function productsOf(g: Gpu, format: i64): string {
+    if (format === NV4) {
+        if (K.hasFp4Mma(g.kind, g.arch)) { return "fp4"; }
+        // B200/B300 (sm_100a/sm_103a) use battle-tested packed-MMA + hardware FP4 cvt until tcgen05 TMEM scale tables are silicon-verified.
+        return "";
+    }
+    if (format === MX4) {
+        if (K.hasFp4Mma(g.kind, g.arch)) { return "fp4_mx4"; }
+        // MI355X (gfx950) uses verified general kernels until cdna_mx4 MFMA scale/fragment layouts are silicon-verified.
+        return "";
+    }
+    if (format === F8) {
+        // H100 (sm_90a), Ada (sm_89), Blackwell (sm_100a/sm_103a/sm_120a/sm_121a) use verified FP8 Tensor Core mma.sync.m16n8k32.
+        // MI300X/MI355X (gfx942/gfx950) use verified general kernels until cdna_fp8 MFMA is silicon-verified.
+        if (K.hasMmaPack(g.kind, g.arch) && K.hasFp8Mma(g.kind, g.arch)) { return "fp8"; }
+    }
+    return "";
+}
+
+// ---- Universal Model Spec & Cost-Based Execution Planner ------------------------------------------------------------
+/** Canonical normalized model specification derived from any family's Arch: exposes every architectural capability as
+ * explicit typed fields so the planner, runtime, server and diagnostics operate on one uniform model contract. */
+export type ModelSpec = {
+    family: string;
+    attention: string;
+    ffn: string;
+    residual: string;
+    norm: string;
+    rope: string;
+    speculation: string;
+    recurrent: bool;
+    sparse: bool;
+    ple: bool;
+    looped: bool;
+    filedExperts: bool;
+    layers: i64;
+    dim: i64;
+    heads: i64;
+    kv: i64;
+    headDim: i64;
+    experts: i64;
+    topK: i64;
+    hc: i64;
+};
+/** Normalizes any Arch (from recipes.vok) into its canonical ModelSpec. */
+export function specOfArch(a: Arch, hasDrafter: bool = false): ModelSpec {
+    const recurrent = a.kinds.includes(RECURRENT);
+    const sparse = a.ixHeads > 0 && a.ixBudget > 0;
+    const sliding = a.windows.some(w => w > 0);
+    const looped = a.loop !== undefined;
+    const mla = a.kvLoraRank > 0;
+    let attention = a.kv === 1 ? "mqa" : a.kv === a.heads ? "mha" : "gqa";
+    if (looped) { attention = "loop"; }
+    else if (a.oLoraRank > 0) { attention = "csa2"; }
+    else if (mla) { attention = "mla"; }
+    else if (recurrent) { attention = a.shortConv() ? "hybrid_short_conv" : sparse ? "hybrid_gdn_sparse" : "hybrid_gdn"; }
+    else if (sparse) { attention = "sparse_gqa"; }
+    else if (sliding) { attention = "sliding_gqa"; }
+    const ffn = a.experts > 0 ? "moe" : a.ungated ? "ungated" : "dense";
+    const residual = a.hc > 1 ? "hyper_connection" : "single";
+    const norm = a.layerNorms ? "layernorm" : a.oneNorms ? "rmsnorm_1p" : "rmsnorm";
+    const nope = a.ropes.length > 0 && a.ropes.every(r => r === NOPE);
+    const rope = nope ? "nope" : a.sections.length > 0 ? "mrope" : a.long.length > 0 ? "yarn" : "standard";
+    const speculation = hasDrafter ? "dflash" : a.mtp > 0 ? "mtp" : "ngram";
+    return {
+        family: a.family, attention: attention, ffn: ffn, residual: residual, norm: norm, rope: rope,
+        speculation: speculation, recurrent: recurrent, sparse: sparse, ple: a.ple >= 0, looped: looped,
+        filedExperts: a.filed, layers: a.layers, dim: a.dim, heads: a.heads, kv: a.kv, headDim: a.headDim,
+        experts: a.experts, topK: a.topK, hc: a.hc
+    };
+}
+/** Normalized per-layer operator descriptor driving both CPU (host.vok) and GPU (gpu.giz/flash.vok) execution. */
+export type LayerPlan = {
+    index: i64;
+    attn: string;
+    ffn: string;
+    ffnWidth: i64;
+    experts: i64;
+    topK: i64;
+    sharedExperts: i64;
+    residual: string;
+    norm: string;
+    rope: string;
+    placement: string;
+    cpuExpertShare: f64;
+    exactAccum: bool;
+};
+/** Builds the normalized per-layer operator plan for `a` on target `backend` ("cpu"|"cuda"|"hip"|"metal"). */
+export function layerPlansFor(
+    a: Arch, backend: string, exact: bool = false, cpuExpertShare: f64 = 0.0
+): Vec<LayerPlan> {
+    const norm = a.layerNorms ? "layernorm" : a.oneNorms ? "rmsnorm_1p" : "rmsnorm";
+    const residual = a.loop !== undefined ? "loop_res" : a.hc > 1 ? "hyper_connection" : "single";
+    const basePlacement = backend === "cpu" || backend === "" ? "cpu" : cpuExpertShare > 0.0 ? "hybrid" : "gpu";
+    let out: Vec<LayerPlan> = [];
+    for (const i of range(0, a.layers)) {
+        let attn = a.kv === 1 ? "mqa" : a.kv === a.heads ? "mha" : "gqa";
+        if (a.loop !== undefined) { attn = "loop"; }
+        else if (a.oLoraRank > 0) { attn = "csa2"; }
+        else if (a.kvLoraRank > 0) { attn = "mla"; }
+        else if (a.kinds[i] === RECURRENT) { attn = a.shortConv() ? "short_conv" : "gdn"; }
+        else if (a.ixHeads > 0 && a.ixBudget > 0) { attn = "sparse_gqa"; }
+        else if (i < a.windows.length && a.windows[i] > 0) { attn = "sliding_gqa"; }
+        const ffnWidth = a.layerFfn(i);
+        const isMoe = a.isMoeLayer(i);
+        const ffn = isMoe ? "moe" : a.ungated ? "ungated" : ffnWidth > a.ffn ? "double_wide" : "dense";
+        let rope = "standard";
+        if (i < a.ropes.length && a.ropes[i] === NOPE) { rope = "nope"; }
+        else if (a.sections.length > 0) { rope = "mrope"; }
+        else if (a.long.length > 0) { rope = "yarn"; }
+        else if (i < a.ropes.length && a.ropes[i] === 1) { rope = "local"; }
+        out.push({
+            index: i, attn: attn, ffn: ffn, ffnWidth: ffnWidth, experts: isMoe ? a.experts : 0, topK: isMoe ? a.topK : 0,
+            sharedExperts: isMoe ? a.sharedExperts : 0, residual: residual, norm: norm, rope: rope,
+            placement: basePlacement, cpuExpertShare: isMoe ? cpuExpertShare : 0.0, exactAccum: exact
+        });
+    }
+    return out;
+}
+/** Hardware-aware execution plan derived from a ModelSpec and target GPU (or CPU): centralizes all hardware ISA
+ * capabilities, kernel-family selection, per-layer operator dispatch, and memory-hierarchy policies in one contract. */
+export type ExecutionPlan = {
+    profile: DeviceProfile;
+    backend: string;
+    arch: string;
+    unified: bool;
+    coherentHost: bool;
+    waveWidth: i64;
+    fp4TensorCore: bool;
+    mxfp4TensorCore: bool;
+    fp4Cvt: bool;
+    fp8TensorCore: bool;
+    wgmma: bool;
+    tcgen05: bool;
+    cdnaFp8Mfma: bool;
+    cdnaFp4Mfma: bool;
+    mma: bool;
+    mmaPack: bool;
+    mmaWords: bool;
+    bf16Nv: bool;
+    tma: bool;
+    atomics: bool;
+    sharedLimitBytes: i64;
+    sparseUnionLimit: i64;
+    deltaDoubleBuf: bool;
+    halfStreams: bool;
+    moeGemvMaxRows: i64;
+    multiGpuCapable: bool;
+    layers: Vec<LayerPlan>;
+};
+/** Maximum deduplicated union groups per 8-query sparse attention tile before per-query Tensor-Core fallback. */
+export const SPARSE_UNION_LIMIT: i64 = 3072;
+/** Most rows of a step whose MoE units run as GEMVs on FP4 matrix cores (discrete vs unified UMA) vs general GPUs. */
+export const MOE_GEMV_MAX_FP4: i64 = 16;
+export const MOE_GEMV_MAX_FP4_UMA: i64 = 8;
+export const MOE_GEMV_MAX_DEFAULT: i64 = 1024;
+/** Whether model architecture `a` can be pipeline-split across multiple GPUs (loadAcross). */
+export function canSplit(a: Arch): bool { return a.layerInput === 0 && a.sharedKv === 0 && a.loop === undefined; }
+/** Selects the MoE execution mode ("fp4_mma" | "word_wmma" | "wgmma_fp4" | "pack_mma" | "gemv") purely from
+ * hardware ISA capabilities, weight format (NV4 or MX4), and tiering — zero GPU or model name hardcoding. */
+export function moeModeFor(plan: ExecutionPlan, format: i64, tiered: bool, width: i64 = 0): string {
+    if (((format >= 2 && format <= 4) || format === VQ15) && plan.mmaPack) { return "pack_mma"; }
+    if (format === F8 && plan.fp8TensorCore && plan.mmaPack && !plan.cdnaFp8Mfma) { return "pack_mma"; }
+    if (!isFp4(format)) { return "gemv"; }
+    if (format === NV4 && plan.fp4TensorCore && !tiered) {
+        // A single 128-column stage cannot amortize rounding the intermediate
+        // back to FP4. Keep higher precision on narrow experts.
+        return width > 0 && width <= 128 && plan.mmaPack ? "pack_mma" : "fp4_mma";
+    }
+    if (format === MX4 && (plan.mxfp4TensorCore || plan.cdnaFp4Mfma) && !tiered) { return "fp4_mma"; }
+    if (plan.mmaWords && !tiered) { return "word_wmma"; }
+    if (plan.wgmma) { return "wgmma_fp4"; }
+    if (plan.mmaPack) { return "pack_mma"; }
+    return "gemv";
+}
+/** Maximum MoE unit tile rows (`ur`) for execution mode `mode` and tiering (single source of truth shared by
+ * `planMoeEdge` and `flash.vok`). */
+export function moeMaxUnitRows(mode: string, tiered: bool): i64 {
+    if (mode === "fp4_mma") { return 128; }
+    if (mode === "word_wmma") { return 96; }
+    if (tiered && (mode === "pack_mma" || mode === "wgmma_fp4")) { return 128; }
+    return 64;
+}
+/** Selects the MoE unit tile size (`ur`: 1, 4, 8, 16, 32, 64, 96, or 128 rows) from global token-to-expert density
+ * and eliminates PCIe cold-expert re-reads on tiered MoE by sizing Tensor Core tiles to cover `n` in one pass. */
+export function moeUnitRows(
+    n: i64, mode: string, experts: i64, topK: i64, maxUnitRows: i64 = 64, tiered: bool = false,
+    moeGemvMax: i64 = MOE_GEMV_MAX_FP4
+): i64 {
+    const singleCap = mode === "fp4_mma" && moeGemvMax <= MOE_GEMV_MAX_FP4_UMA ? 2 : 4;
+    if (n === 1 || ((mode === "fp4_mma" || (mode === "wgmma_fp4" && !tiered)) && n <= singleCap)) { return 1; }
+    if (mode === "gemv") { return 4; }
+    const avg = (n * Math.maxI64(1, topK)) / Math.maxI64(1, experts);
+    const avgX4 = (4 * n * Math.maxI64(1, topK)) / Math.maxI64(1, experts);
+    if (mode === "fp4_mma") {
+        // On sparse high-expert MoE (avg < 2 tokens/expert, e.g. 256E DFlash 2 n=16 verify), keep dynamic 1/2/4-row
+        // GEMV up to MOE_GEMV_MAX_FP4 even on UMA GPUs to avoid 90%+ zero-padding waste in 16-row Tensor Core tiles.
+        if (n <= moeGemvMax || (n <= MOE_GEMV_MAX_FP4 && avg < 2)) { return 4; }
+        if (avg >= 112 && maxUnitRows >= 128) { return 128; }
+        if (avg >= 16) { return Math.minI64(64, maxUnitRows); }
+        if (avg >= 8) { return 32; }
+        return 16;
+    }
+    if (mode === "wgmma_fp4") {
+        if (tiered && n >= 5) {
+            if (n >= 65 && maxUnitRows >= 128) { return 128; }
+            if (n >= 33 && maxUnitRows >= 64) { return 64; }
+            if (n >= 17 && maxUnitRows >= 32) { return 32; }
+            return 16;
+        }
+        // Resident Hopper WGMMA: keep compact bn=8 up to avg < 4 (covers C=16..64 with <0.1% overflow & half the padding!).
+        if (avg >= 24 && maxUnitRows >= 64) { return 64; }
+        if (avg >= 10 && maxUnitRows >= 32) { return 32; }
+        if (avg >= 4) { return 16; }
+        return 8;
+    }
+    if (mode === "pack_mma") {
+        // On tiered MoE (VRAM hot + pinned RAM cold), low-density decode batches (avg <= 1.5 tokens/expert, e.g.
+        // 512E C=4..64) saturate PCIe far better with 4-row dynamic GEMV (8x more CTAs in flight, zero padding waste,
+        // and fused smallExperts at n<=8). Above avg > 1.5, size Tensor Core tiles from Poisson density to avoid
+        // overflow re-reads without oversizing into slow 128-row padding.
+        if (tiered) {
+            if (avgX4 <= 6) { return 4; }
+            if (avg >= 48 && maxUnitRows >= 128) { return 128; }
+            if (avg >= 12 && maxUnitRows >= 64) { return 64; }
+            if (avg >= 5 && maxUnitRows >= 32) { return 32; }
+            return 16;
+        }
+        // Use FP8/packed Tensor Core tiles from n >= 16 even on 256-expert MoE (Qwen4-35B-A3B C=16/32 AR has avg=0.5..1)
+        // instead of falling back to slow 4-row SMEM-LUT GEMV.
+        if (n < 16 && avg < 2) { return 4; }
+        if (avg >= 32 && maxUnitRows >= 64) { return 64; }
+        if (avg >= 16 && maxUnitRows >= 32) { return 32; }
+        return 16;
+    }
+    // Register-word WMMA ("word_wmma"): switch from 4-row dynamic GEMV once avg picks/expert reaches 2, and
+    // widen up to 96-row tiles (covering the Poisson tail of avg >= 48 with zero overflow weight re-reads).
+    if (avg >= 48 && maxUnitRows >= 96) { return 96; }
+    if (avg >= 48 && maxUnitRows >= 64) { return 64; }
+    if (avg >= 24 && maxUnitRows >= 32) { return 32; }
+    if (avg >= 2) { return 16; }
+    return 4;
+}
+/** Computes the cost-based ExecutionPlan for `a` on target `kind` ("cpu"|"cuda"|"hip"|"metal"), `arch`, and `unified`. */
+export function executionPlanFor(
+    a: Arch, kind: string, arch: string, exact: bool = false, unified: bool = false, coherentHost: bool = false
+): ExecutionPlan {
+    const multiGpu = canSplit(a);
+    const prof = deviceProfileFor(kind, arch, unified, exact, coherentHost);
+    if (prof.backend === "cpu") {
+        return {
+            profile: prof, backend: "cpu", arch: "host", unified: true, coherentHost: true, waveWidth: 1,
+            fp4TensorCore: false, mxfp4TensorCore: false, fp4Cvt: false, fp8TensorCore: false, wgmma: false,
+            tcgen05: false, cdnaFp8Mfma: false, cdnaFp4Mfma: false, mma: false, mmaPack: false, mmaWords: false,
+            bf16Nv: false, tma: false, atomics: false, sharedLimitBytes: 0, sparseUnionLimit: 0,
+            deltaDoubleBuf: false, halfStreams: false, moeGemvMaxRows: MOE_GEMV_MAX_DEFAULT, multiGpuCapable: false,
+            layers: layerPlansFor(a, "cpu", exact)
+        };
+    }
+    return {
+        profile: prof,
+        backend: prof.backend,
+        arch: prof.arch,
+        unified: prof.unified,
+        coherentHost: prof.coherentHost,
+        waveWidth: prof.waveWidth,
+        fp4TensorCore: prof.fp4TensorCore,
+        mxfp4TensorCore: prof.mxfp4TensorCore,
+        fp4Cvt: prof.fp4Cvt,
+        fp8TensorCore: prof.fp8TensorCore,
+        wgmma: prof.wgmma,
+        tcgen05: prof.tcgen05,
+        cdnaFp8Mfma: prof.cdnaFp8Mfma,
+        cdnaFp4Mfma: prof.cdnaFp4Mfma,
+        mma: prof.mma,
+        mmaPack: prof.mmaPack,
+        mmaWords: prof.mmaWords,
+        bf16Nv: prof.bf16Nv,
+        tma: prof.tma,
+        atomics: prof.atomics,
+        sharedLimitBytes: prof.sharedLimitBytes,
+        sparseUnionLimit: !exact && a.ixHeads > 0 && prof.mmaPack ? SPARSE_UNION_LIMIT : 0,
+        deltaDoubleBuf: prof.sharedLimitBytes >= 81920,
+        halfStreams: !exact && a.plain && a.hcStreams() && a.dim % 256 === 0 && prof.atomics,
+        moeGemvMaxRows: prof.fp4TensorCore && prof.unified ? MOE_GEMV_MAX_FP4_UMA
+            : (prof.fp4TensorCore || prof.tcgen05 || prof.cdnaFp4Mfma ? MOE_GEMV_MAX_FP4 : MOE_GEMV_MAX_DEFAULT),
+        multiGpuCapable: multiGpu,
+        layers: layerPlansFor(a, prof.backend, exact)
+    };
+}
+
+// ---- Declarative Graph Planner & Edge Precision Propagation ---------------------------------------------------------
+/** Edge tensor precision tags negotiated across producer/consumer boundaries by the declarative graph planner. */
+export const ELEM_F32: i64 = 0;
+export const ELEM_F16: i64 = 1;
+export const ELEM_BF16: i64 = 2;
+export const ELEM_NV4: i64 = 3;
+
+/** Declarative precision and kernel-fusion plan for one hyper-connection block (`hc.vok`). */
+export type HcEdgePlan = {
+    hnElem: i64;
+    uElem: i64;
+    outElem: i64;
+    emitNvNorm: bool;
+    emitFp8Norm: bool;
+    directNorm: bool;
+    skipHn: bool;
+    upNvInput: bool;
+    splitDown: bool;
+    fusedUp: bool;
+    mmaHc: bool;
+    smallFusedUp: bool;
+    wordFusedUp: bool;
+    packFusedUp: bool;
+    nvFusedUp: bool;
+};
+
+/** Whether `format` supports contiguous BF16 activation/output edges (`halfOut` / `halfX`) on `plan` at `rows >= 128`. */
+export function supportsBf16Edge(plan: ExecutionPlan, format: i64): bool {
+    return (plan.bf16Nv && format === NV4)
+        || ((plan.mmaWords || plan.mmaPack) && (format === VQ15 || isCodebook(format)))
+        || (plan.fp8TensorCore && format === F8);
+}
+/** Whether `launchStreamed` may emit BF16 `W_Y` directly from `launchHc` into the mixing block's input projection
+ * (single canonical policy shared across `gpu.vok` and `hc.vok`, avoiding scattered format checks). */
+export function directBf16MixInput(
+    a: Arch, plan: ExecutionPlan, rows: i64, exact: bool, format: i64, turned: bool, adaptedIn: bool
+): bool {
+    return a.plain && rows >= 128 && a.dim % 1024 === 0 && !exact && !turned && !adaptedIn
+        && supportsBf16Edge(plan, format);
+}
+/** Computes the exact edge precisions and kernel-fusion decisions for one hyper-connection block from hardware
+ * capabilities and linear geometry (zero scattered ad-hoc guards in `hc.vok` or `gpu.vok`). */
+export function planHcEdge(
+    a: Arch, plan: ExecutionPlan, rows: i64, maxRows: i64, exact: bool, keepU: bool,
+    wantNvOut: bool, wantBf16Out: bool,
+    downFormat: i64, downN: i64, downK: i64, downTurned: bool, downAdapted: bool, downNvIn: bool,
+    upFormat: i64, upK: i64, upTurned: bool, upAdapted: bool, upNvIn: bool
+): HcEdgePlan {
+    const turned = !a.plain;
+    const bf16F8 = !exact && plan.fp8TensorCore && rows >= 128;
+    const halfHn = !turned && downNvIn && a.dim % 256 === 0 && a.hc === 4 && !exact;
+    const emitFp8Norm = !turned && !halfHn && bf16F8 && downFormat === F8
+        && a.dim % 256 === 0 && a.hc === 4 && !downTurned && !downAdapted;
+    const wordHalfHn = !halfHn && !emitFp8Norm && a.plain && supportsBf16Edge(plan, downFormat)
+        && rows >= 128 && a.dim % 256 === 0 && a.hc === 4 && !exact && !downTurned && !downAdapted;
+    const halfU = a.plain && (upNvIn || (rows >= 128 && supportsBf16Edge(plan, upFormat)))
+        && upK % 16 === 0 && upK / 16 <= 32 && !exact && !upTurned && !upAdapted;
+    const skipHn = (halfHn || emitFp8Norm) && plan.halfStreams && halfU && a.dim % 256 === 0;
+    const directNorm = a.plain && a.hc === 4 && a.dim % 256 === 0 && a.dim <= 4096 && !exact
+        && (downNvIn || emitFp8Norm || wordHalfHn);
+    // The F8 split-down reads its input as F16 (gemvF8Dot): F8 only where fusedUp follows, so hn is F16 (hnElem).
+    const hcF8 = plan.fp8TensorCore && plan.mmaPack && !keepU && downFormat === F8 && upFormat === F8
+        && a.dim % 256 === 0 && upK % 64 === 0 && upK <= 512 && !upTurned && !upAdapted;
+    const splitDown = !turned && !halfHn && plan.waveWidth === 32 && a.hc === 4 && (downFormat === NV4 || hcF8)
+        && rows <= 8 && maxRows >= 8 * rows && downN <= 512 && downK % 512 === 0 && upK <= 512
+        && !exact && !downTurned && !downAdapted;
+    const fusedUp = splitDown && !keepU && a.dim % 256 === 0 && (upFormat === NV4 || hcF8)
+        && upK % 64 === 0 && upK <= 512 && !upTurned && !upAdapted;
+    const mmaHc = fusedUp && downFormat === NV4 && upFormat === NV4 && plan.fp4TensorCore && plan.mmaPack
+        && downK === a.hc * a.dim && a.dim % 1024 === 0 && a.dim <= 4096 && upK === 256;
+    const smallFusedUp = !turned && !keepU && !halfHn && !fusedUp && plan.waveWidth === 32 && a.hc === 4
+        && a.dim % 256 === 0 && upFormat === NV4 && rows <= 8 && !exact && !upTurned && !upAdapted;
+    const wordFusedUp = !turned && !keepU && !halfHn && !fusedUp && !smallFusedUp && plan.mmaWords && rows >= 128
+        && upFormat === NV4 && upK % 64 === 0 && upK <= 256 && a.dim % 16 === 0
+        && !exact && !upTurned && !upAdapted;
+    const packFusedUp = !turned && !keepU && !halfHn && !fusedUp && !smallFusedUp && !wordFusedUp
+        && plan.mmaPack && !plan.fp4TensorCore && !plan.tcgen05 && rows >= 128
+        && upFormat === NV4 && upK % 64 === 0 && upK <= 256 && a.dim % 16 === 0
+        && !exact && !upTurned && !upAdapted;
+    const hnElem = halfHn || wordHalfHn || (emitFp8Norm && !skipHn) ? ELEM_BF16 : (plan.mmaPack && fusedUp) ? ELEM_F16 : ELEM_F32;
+    const uElem = halfU ? ELEM_BF16 : ELEM_F32;
+    const emitNvOut = skipHn && wantNvOut && plan.fp4TensorCore && !exact;
+    const canBf16Out = wantBf16Out && (wordFusedUp || packFusedUp || (!turned && a.dim % 256 === 0 && (!skipHn || emitFp8Norm)));
+    const outElem = emitNvOut ? ELEM_NV4 : canBf16Out ? ELEM_BF16 : ELEM_F32;
+    const upNvInput = !turned && upNvIn && upK % 16 === 0 && upK / 16 <= 32;
+    // Unified memory is slow beside its matrix cores: the mix takes each product as it is made, not from memory.
+    const nvFusedUp = plan.unified && plan.fp4TensorCore && skipHn && upNvInput && !keepU && rows >= 128 && a.hc === 4
+        && a.dim % 128 === 0 && upK % 128 === 0 && upK <= 256 && (outElem === ELEM_NV4 || outElem === ELEM_F32);
+    return {
+        hnElem: hnElem, uElem: uElem, outElem: outElem, emitNvNorm: halfHn, emitFp8Norm: emitFp8Norm,
+        directNorm: directNorm, skipHn: skipHn,
+        upNvInput: upNvInput, splitDown: splitDown, fusedUp: fusedUp, mmaHc: mmaHc,
+        smallFusedUp: smallFusedUp, wordFusedUp: wordFusedUp, packFusedUp: packFusedUp,
+        nvFusedUp: nvFusedUp
+    };
+}
+
+/** Declarative precision and kernel-fusion plan for an attention or recurrent mixing block (`gpu.vok`). */
+export type MixEdgePlan = {
+    chunkedDelta: bool;
+    convolvesDelta: bool;
+    convRows: bool;
+    pElem: i64;
+    attnOutElem: i64;
+    gdnOutElem: i64;
+};
+
+/** Negotiates producer/consumer edge precisions across attention `join -> o` and GDN `input -> conv/delta -> gatedNorm -> out`. */
+export function planMixEdge(
+    a: Arch, plan: ExecutionPlan, rows: i64, segments: i64, exact: bool, fuseConv: bool, looped: bool,
+    splits: i64,
+    inFormat: i64, inN: i64, inTurned: bool, inAdapted: bool, inNvIn: bool,
+    outFormat: i64, outTurned: bool, outAdapted: bool, outNvIn: bool, outHalfMode: i64, cBufCapacity: i64
+): MixEdgePlan {
+    const perSeqRows = segments <= 1 ? rows : rows / segments;
+    const chunkedDelta = perSeqRows >= 32 && (plan.mmaPack || plan.mmaWords) && !a.shortConv();
+    const convolvesDelta = chunkedDelta && fuseConv && inN % 4 === 0;
+    const convRows = chunkedDelta || rows >= 64;
+    const wordHalfP = supportsBf16Edge(plan, inFormat) && rows >= 128
+        && a.convDim() % 4 === 0 && inN % 4 === 0;
+    const halfP = chunkedDelta && !convolvesDelta && ((a.plain && outNvIn && inNvIn) || wordHalfP)
+        && !exact && !inTurned && !inAdapted;
+    const attnNv = a.plain && !looped && !a.attnSink && !a.oNorm && !a.gateSplit && splits === 1 && outHalfMode === 0
+        && plan.fp4TensorCore && !exact && outNvIn && a.heads * a.headDim % 1024 === 0 && !outAdapted;
+    const attnBf16 = !attnNv && !looped && outHalfMode === 0
+        && supportsBf16Edge(plan, outFormat)
+        && rows >= 128 && !exact && !outTurned && !outAdapted;
+    const gdnNv = a.plain && outNvIn;
+    const gdnBf16 = !gdnNv && supportsBf16Edge(plan, outFormat)
+        && rows >= 128 && !exact && !outTurned && !outAdapted && cBufCapacity >= rows * a.vHeads * a.vDim / 2;
+    return {
+        chunkedDelta: chunkedDelta, convolvesDelta: convolvesDelta, convRows: convRows,
+        pElem: halfP ? ELEM_BF16 : ELEM_F32,
+        attnOutElem: attnNv ? ELEM_NV4 : attnBf16 ? ELEM_BF16 : ELEM_F32,
+        gdnOutElem: gdnNv ? ELEM_NV4 : gdnBf16 ? ELEM_BF16 : ELEM_F32
+    };
+}
+
+/** Activation parameters shared by the MoE planner and the GEMV and WGMMA epilogues. */
+export type MoeActSpec = {
+    fuseSilu: bool;
+    interleaved: bool;
+    limit: f64;
+    alpha: f64;
+    upBias: f64;
+    hasBias: bool;
+};
+/** The activation of `a` for a MoE up-projection: fused into the kernel (`fuse`), with a fused gate_up bias (`bias`). */
+export function moeActivation(fuse: bool, a?: Arch, bias: bool = false): MoeActSpec {
+    return { fuseSilu: fuse, interleaved: a?.swigluInterleaved ?? false, limit: a?.swigluLimit ?? 0.0,
+        alpha: a?.swigluAlpha ?? 1.0, upBias: a?.swigluUpBias ?? 0.0, hasBias: bias };
+}
+/** The kernel cache tag of a fused activation (empty when the kernel stores raw sums). */
+export function moeActivationTag(act: MoeActSpec): string {
+    return act.fuseSilu ? ` silu ${act.interleaved} ${act.limit} ${act.alpha} ${act.upBias} ${act.hasBias}` : "";
+}
+/** Whether `a` has a MoE activation that only a kernel made for it may fuse (interleaved or scaled SwiGLU, biases,
+ * a bottleneck). */
+export function customMoeActivation(a: Arch): bool {
+    return a.swigluInterleaved || a.swigluAlpha !== 1.0 || a.swigluUpBias !== 0.0 || a.expertBias || a.moeHidden > 0;
+}
+/** Whether mode `mode` runs the MoE up-projection of `a` on the Hopper WGMMA unit kernel (`gemmPackUnitsNv`). */
+export function wgmmaMoeShape(a: Arch, mode: string): bool {
+    return mode === "wgmma_fp4" && a.ffn % 64 === 0 && a.dim % 64 === 0 && a.moeHidden === 0;
+}
+/** Declarative execution and precision plan for a MoE expert block (`flash.vok`). */
+export type MoeEdgePlan = {
+    mode: string;
+    ur: i64;
+    wideFp4: bool;
+    wideWords: bool;
+    widePack: bool;
+    fusedUp: bool;
+    fusedFp4: bool;
+    fusedFp4Nv: bool;
+    fusedSmall: bool;
+    bf16Mid: bool;
+    bf16Out: bool;
+    deferCombine: bool;
+};
+
+/** Computes the unified MoE execution mode, unit row size, activation fusion, and deferred combine eligibility. */
+export function planMoeEdge(
+    a: Arch, plan: ExecutionPlan, rows: i64, exact: bool, device: bool, tiered: bool,
+    upFormat: i64, upHasMaps: bool, gpBufRoomOk: bool, nextDirectNorm: bool, totalExperts: i64 = 0
+): MoeEdgePlan {
+    const nonFusedAct = customMoeActivation(a);
+    const rawMode = device && a.act === SILU && !exact ? moeModeFor(plan, upFormat, tiered, a.ffn) : "gemv";
+    // Custom activations (gpt-oss clamped interleaved SwiGLU + biases, Muse-Spark bottleneck) and DeepSeek-V4.1
+    // clamped SwiGLU (swigluLimit=10) fall back from TMA fp4_mma to Tensor Core pack_mma (which supports clamped
+    // SwiGLU and tiered experts) instead of dropping all the way to GEMV!
+    const mode = (nonFusedAct || a.swigluLimit > 0.0) && rawMode === "fp4_mma"
+        ? (plan.mmaPack ? "pack_mma" : "gemv") : rawMode;
+    const effEx = totalExperts > 0 ? totalExperts : a.experts;
+    const maxUr = moeMaxUnitRows(mode, tiered);
+    const ur = moeUnitRows(rows, mode, effEx, a.topK, maxUr, tiered, plan.moeGemvMaxRows);
+    const wideFp4 = mode === "fp4_mma" && ur >= 16 && !nonFusedAct && a.swigluLimit === 0.0;
+    const wideWords = mode === "word_wmma" && ur >= 16 && !exact;
+    const canWgmmaUnits = ur >= 8 && wgmmaMoeShape(a, mode);
+    const widePack = ((mode === "pack_mma" && ur >= 16) || canWgmmaUnits) && a.plain && a.loop === undefined && a.act === SILU && !exact;
+    const wgmmaInterleaved = canWgmmaUnits && widePack && a.swigluInterleaved;
+    const smallInterleaved = !wideFp4 && !wideWords && !widePack && ur === 1 && a.swigluInterleaved && a.moeHidden === 0
+        && a.plain && a.loop === undefined && a.act === SILU && !exact && isFp4(upFormat) && (2 * a.ffn / 16) % 2 === 0;
+    const fusedUp = (!nonFusedAct || wgmmaInterleaved) && a.plain && a.loop === undefined && a.act === SILU && !exact;
+    const fusedFp4 = device && wideFp4 && fusedUp;
+    const fusedFp4Nv = fusedFp4 && ur >= 32 && upHasMaps && a.ffn % 128 === 0 && gpBufRoomOk;
+    const fusedSmall = device && !wideFp4 && !wideWords && !widePack && (fusedUp || smallInterleaved)
+        && (isFp4(upFormat) || upFormat === F8 || upFormat === 2 || upFormat === VQ15) && (2 * a.ffn / 16) % 2 === 0 && (ur === 1 || tiered || a.ffn <= 4096);
+    const clampedCustom = a.swigluLimit > 0.0 || a.swigluInterleaved || a.swigluAlpha !== 1.0 || a.swigluUpBias !== 0.0;
+    const bf16Custom = (wideWords || widePack) && clampedCustom && a.moeHidden === 0 && a.loop === undefined && a.ffn >= 256;
+    const bf16Out = fusedFp4 || ((fusedUp || bf16Custom) && (wideWords || widePack));
+    const bf16Mid = ((fusedUp || bf16Custom) && (wideWords || widePack)) || (fusedSmall && isFp4(upFormat) && (plan.fp4TensorCore || plan.tcgen05));
+    return {
+        mode: mode, ur: ur, wideFp4: wideFp4, wideWords: wideWords, widePack: widePack, fusedUp: fusedUp,
+        fusedFp4: fusedFp4, fusedFp4Nv: fusedFp4Nv, fusedSmall: fusedSmall,
+        bf16Mid: bf16Mid, bf16Out: bf16Out, deferCombine: nextDirectNorm && bf16Out
+    };
+}
+/** Computes the cost-based ExecutionPlan for `a` on `gpu` (undefined: host CPU). */
+export function executionPlan(a: Arch, gpu?: Gpu, exact: bool = false): ExecutionPlan {
+    if (gpu === undefined) { return executionPlanFor(a, "cpu", "host", exact, true, true); }
+    const g = gpu!;
+    return executionPlanFor(a, g.kind, g.arch, exact, g.unified(), g.coherentHost());
+}
+/** Single continuous memory, tiering, drafting, vision, and step-row policy shared by Model load and Engine setup.
+ * Eliminates arbitrary VRAM cliff thresholds and guarantees load-time and engine-time budgets stay in sync for any
+ * model geometry and any GPU memory capacity. */
+export type MemoryBudget = {
+    vramExperts: i64;
+    pinBytes: i64;
+    residency: f64;
+    allowDefaultDrafts: bool;
+    preallocVision: bool;
+    runtimeReserve: i64;
+    maxStepRows: i64;
+};
+/** Parses a byte count from plain integers (`134217728`) or human units (`512M`, `1G`, `1.5G`, `2048MiB`, `2GB`). */
+export function parseByteSize(raw: string): Option<i64> {
+    const s = raw.trim();
+    if (s === "") { return undefined; }
+    const direct = parseI64(s);
+    if (direct.kind === "ok") { return direct.value() >= 0 ? direct.value() : undefined; }
+    let cut: i64 = 0;
+    while (cut < s.byteLength) {
+        const b = utf8(s)[cut];
+        if ((b >= 48u && b <= 57u) || b === 46u) { cut += 1; } else { break; }
+    }
+    if (cut <= 0 || cut >= s.byteLength) { return undefined; }
+    const num = parseF64(s.byteSlice(0, cut));
+    if (num === undefined || num! < 0.0) { return undefined; }
+    const unit = s.byteSlice(cut, s.byteLength).trim().toLowerCase();
+    const scale: f64 = (unit === "b") ? 1.0
+        : (unit === "k" || unit === "kb" || unit === "kib") ? 1024.0
+        : (unit === "m" || unit === "mb" || unit === "mib") ? 1_048_576.0
+        : (unit === "g" || unit === "gb" || unit === "gib") ? 1_073_741_824.0
+        : 0.0;
+    if (scale <= 0.0) { return undefined; }
+    return i64(num! * scale);
+}
+/** Computes `a * b / d` without overflowing `i64` when `a` and `b` are multi-GB byte counts. */
+function mulDivI64(a: i64, b: i64, d: i64): i64 {
+    if (d === 0) { return 0; }
+    return i64(f64(a) * f64(b) / f64(d));
+}
+/** Continuous post-load VRAM reserve scaling smoothly from 1.65 GB on compact 8 GB GPUs up to 4.60 GB on 16 GB+ GPUs. */
+function continuousPostReserve(roomVram: i64): i64 {
+    const scaled = mulDivI64(roomVram - 4_000_000_000, 40, 100) + 820_000_000;
+    return Math.minI64(4_600_000_000, Math.maxI64(1_650_000_000, scaled));
+}
+/** Continuous runtime reserve for step graphs and driver workspaces, scaling smoothly with total VRAM. */
+export function continuousRuntimeReserve(a: Arch, totalVram: i64, tiered: bool, streamReserve: i64): i64 {
+    if (tiered) {
+        const scaled = (totalVram - 8_000_000_000) / 16 + 335_544_320;
+        return Math.minI64(671_088_640, Math.maxI64(335_544_320, scaled));
+    }
+    if (a.hc > 1) {
+        // Keep the full 3 GiB graph-recording reserve only on roomy 28 GB+ GPUs (e.g. RTX 5090 32 GB).
+        // 16–24 GB cards (including multi-GPU 2x 16 GB shards) scale smoothly from 640 MiB up to streamReserve.
+        if (totalVram >= 28_000_000_000) { return streamReserve; }
+        if (totalVram >= 16_000_000_000) {
+            const extra = mulDivI64(totalVram - 16_000_000_000, Math.maxI64(0, streamReserve - 671_088_640), 12_000_000_000);
+            return Math.minI64(streamReserve, 671_088_640 + Math.maxI64(0, extra));
+        }
+        return Math.minI64(671_088_640, Math.maxI64(268_435_456, totalVram / 24));
+    }
+    if (totalVram >= 16_000_000_000) { return 268_435_456; }
+    return Math.minI64(268_435_456, Math.maxI64(134_217_728, totalVram / 64));
+}
+/** Adapts an automatic runtime reserve to the actual post-flash free VRAM (`avail`) so tight-VRAM or multi-GPU
+ * sharded setups never starve the KV cache to 0 MiB while roomy 32 GB+ GPUs keep their full graph reserve.
+ * When a model defers vision pre-allocation without an evictable weight stack (`visionNeed > 0`), retains up to
+ * `visionNeed` (capped at half of `avail`) so vision passes do not fail 503 after `W_POOL` claims the rest. */
+export function adaptiveRuntimeReserve(base: i64, avail: i64, explicit: bool, visionNeed: i64 = 0): i64 {
+    if (explicit) { return base; }
+    const floor: i64 = avail >= 402_653_184 ? 268_435_456 : (avail >= 201_326_592 ? 134_217_728 : 0);
+    const reserve = avail >= 7_516_192_768
+        ? base
+        : Math.minI64(base, Math.minI64(536_870_912, Math.maxI64(floor, avail / 6)));
+    if (visionNeed > reserve && avail > 0) {
+        return Math.minI64(visionNeed, Math.maxI64(reserve, avail / 2));
+    }
+    return reserve;
+}
+/** The post-load reserve of a tight card that keeps every expert in VRAM. A context that needs more is a large one. */
+const TIGHT_POST_RESERVE: i64 = 2_200_000_000;
+/** Work and runtime bytes beside the KV pages of an explicit context. */
+const CTX_WORK_BYTES: i64 = 1_200_000_000;
+/** The extra work bytes of an explicit context with steps of 2048 rows or more. */
+const CTX_WIDE_ROWS_BYTES: i64 = 450_000_000;
+/** The work bytes of an explicit context with steps of 512 rows or fewer: a 24 GB card held a context of 1,048,576
+ * positions at --kv 2 --rows 512 with every expert on it, at a peak of 22.85 GiB. */
+const CTX_NARROW_ROWS_BYTES: i64 = 600_000_000;
+/** The work bytes beside the pages of an explicit context whose steps have `rows` rows (0: the default rows). */
+function ctxWorkBytes(rows: i64): i64 {
+    if (rows > 0 && rows <= 512) { return CTX_NARROW_ROWS_BYTES; }
+    if (rows >= 4096) { return CTX_WORK_BYTES + CTX_WIDE_ROWS_BYTES + 1_000_000_000; }
+    return rows >= 2048 ? CTX_WORK_BYTES + CTX_WIDE_ROWS_BYTES : CTX_WORK_BYTES;
+}
+/** Size resident prompt steps after reserving the weights, context, drafts and vision.
+ * Leave headroom for intermediate projections and graph capture. Wide steps must
+ * never displace experts or reduce the requested context to fit. Unified memory stops at
+ * 4096 rows: the projections of 8192 outgrow the cache and read a GB10's prompt 4% slower. */
+function residentRows(a: Arch, total: i64, spare: i64, unified: bool, routed: bool, context: i64): i64 {
+    const work = 2048 * Math.maxI64(a.dim, 1024) * (a.hc > 1 ? 4 * a.hc : 8) * 4;
+    if (total < Math.maxI64(12 * work, 12_884_901_888)) { return 512; }
+    if (a.filed || a.oLoraRank > 0 || (unified && !routed)) { return 2048; }
+    const extra = Math.maxI64(ctxWorkBytes(4096) - ctxWorkBytes(2048), 4 * work);
+    if (!unified && spare >= extra * 3 && total >= 90_000_000_000) { return 8192; }
+    if (spare >= extra && (total >= 64_000_000_000 || (!unified && context >= 4096))) { return 4096; }
+    return 2048;
+}
+/** The bytes an asked context (`reqCtx` positions, formats `reqKv` or 4 bits) takes on a card holding `stageShare` of
+ * the layers: its keys and values, the lossless window of `slots`, and the work bytes; 0 where none is asked. */
+function askedRoom(
+    a: Arch, reqCtx: i64, reqKv: Vec<KvFormat>, slots: i64, reqRows: i64, stageShare: f64, fp8Index: bool
+): i64 {
+    const wides = kvShapes(a, a.mtp > 0);
+    if (reqCtx <= 0 || wides.length === 0 || stageShare <= 0.0) { return 0; }
+    const four: KvFormat = { keys: 4, values: 4 };
+    const each = reqKv.length === wides.length;
+    const pool = kvPlan(
+        a, wides, wides.map((w: i64, i: i64): KvFormat => reqKv.length === 0 ? four : reqKv[each ? i : 0]), fp8Index
+    );
+    const kv = ((reqCtx + PAGE - 1) / PAGE) * pool.bytes + kvHiSpace(pool, slots).bytes;
+    return i64(f64(kv) * (stageShare < 1.0 ? stageShare : 1.0)) + ctxWorkBytes(reqRows);
+}
+/** Computes the unified MemoryBudget for model `a` on a GPU with `totalVram` / `roomVram` bytes (`unified`: UMA).
+ * When `explicitDraft` is false and low-residency tiered MoE (< 35% VRAM residency) would thrash PCIe on speculative
+ * verification, disables default drafting and returns the freed VRAM to hot expert slots. An asked context
+ * (`reqCtx`) gets its room in the formats of `reqKv` (those that --kv names), else in 4 bits. */
+export function memoryBudgetFor(
+    a: Arch, totalVram: i64, roomVram: i64, unified: bool, nonExpertBytes: i64, totalExpertBytes: i64,
+    hasDrafter: bool, explicitDraft: bool, hasVision: bool, beside: i64, splitRoom: i64, streamReserve: i64,
+    reqCtx: i64 = 0, reqSlots: i64 = 0, reqRows: i64 = 0, reqReserve: i64 = -1, stageShare: f64 = 1.0,
+    fp8Index: bool = false, reqKv: Vec<KvFormat> = [], isWindows: bool = isWindowsOs(), diskRequested: bool = diskTierRequested(),
+    localFree: i64 = 0, umaTableBytes: i64 = 0
+): MemoryBudget {
+    const experts = a.experts + a.sharedExperts;
+    const effSlots = reqSlots > 0 ? reqSlots : 1;
+    const effCtx = reqCtx > 0 ? reqCtx : a.context;
+    // Each disk-backed prompt chunk can reload the same experts. Budget a full
+    // 2K pass on a large local heap before assigning the remaining bytes to slots.
+    const wideDisk = (unified || diskRequested) && effSlots === 1 && reqCtx >= 2048 && reqReserve < 0
+        && (unified ? localFree : roomVram) >= 28_000_000_000;
+    const csa2DefaultRows: i64 = totalVram >= 28_000_000_000 && (effCtx > 65536 || wideDisk) ? 2048
+        : totalVram >= 7_500_000_000 ? 1024 : 512;
+    const effRows = reqRows > 0 ? reqRows : csa2DefaultRows;
+    // CSA2 skips W_POOL and trims unused Sinkhorn/Engram scratch: size post-load reserve from actual KV + step rows
+    // so 32K serving reclaims ~1.5-2.0 GB for +5..+7 extra hot VRAM experts/layer while 196K --rows 2048 stays safe.
+    let csa2Post: i64 = 4_150_000_000;
+    if (a.oLoraRank > 0 && (reqCtx > 0 || reqSlots > 0 || reqRows > 0)) {
+        let ratioSum = 0.0;
+        for (const lid of a.kvSources) {
+            const r = lid >= 0 && lid < a.compressRatios.length ? Math.maxI64(1, a.compressRatios[lid]) : 1;
+            ratioSum += 1.0 / f64(r);
+        }
+        if (ratioSum <= 0.0) { ratioSum = 2.5; }
+        const compKv = i64(f64(effSlots * effCtx) * ratioSum * f64(a.headDim + 4 * Math.maxI64(32, a.ixDim)));
+        let maxWin: i64 = 256;
+        for (const w of a.windows) { if (w > maxWin) { maxWin = w; } }
+        const swaKv = effSlots * Math.minI64(effCtx, maxWin + effRows) * a.layers * a.headDim * 2;
+        const candWork = effRows * (effCtx * 2 + a.dim * 120 + a.ffn * 120) + 1_150_000_000;
+        // CSA2 allocates separate buffers for every slot. A fixed ceiling gave expert weights the
+        // space needed for these allocations before the engine could create the final slots.
+        csa2Post = Math.maxI64(2_350_000_000, compKv + swaKv + candWork);
+    }
+    // Windows WDDM desktop compositor shares VRAM with CUDA outside cuMemGetInfo's free budget; keep extra headroom
+    // when high-slot 8-bit/16-bit KV serving runs on discrete Windows GPUs (e.g. Windows 11 25H2 + RTX 5090 --slots 32 --kv 8).
+    const highBitKv = reqKv.some(k => k.keys >= 8 || k.values >= 8);
+    const wddmHeadroom: i64 = isWindows && !unified && reqReserve < 0 ? Math.minI64(2_000_000_000, roomVram / 12) : 0;
+    const implicitSlotCtx: i64 = reqCtx <= 0 && effSlots >= 16 && highBitKv ? Math.maxI64(4096, effSlots * 512) : reqCtx;
+    let basePost = (a.oLoraRank > 0 ? Math.minI64(csa2Post, roomVram / 4) : continuousPostReserve(roomVram)) + wddmHeadroom;
+    // When an explicit large context (`reqCtx > 0`) on a standard-KV MoE model needs more KV room than default
+    // post-load headroom, reserve its KV footprint + work/runtime overhead so only cold tail experts spill. The
+    // footprint is of the formats asked (`reqKv`: one for all pool layers, or one each), else of 4 bits, the least the
+    // engine takes by itself (kvChoice): the engine holds the asked context whole in the room.
+    // One whole context: the slots share the pool's pages, and the engine holds whole contexts from `slots` down to
+    // one (16 slots of 262,144 positions on a 32 GB card spilled 62 experts a layer to RAM when it counted each slot).
+    const need = a.oLoraRank === 0 ? askedRoom(a, implicitSlotCtx, reqKv, effSlots, reqRows, stageShare, fp8Index) : 0;
+    let ctxNeed: i64 = 0;
+    if (reqReserve >= 0) {
+        // --reserve is what the engine keeps free beside its keys, values and work buffers (makeEngine), so the room
+        // after the weights holds it and them: taken as the whole room, 1 GB left no room for the work buffers of a
+        // 12 GB stage and its layers were moved off the card at warm-up (vok issue 11).
+        basePost = reqReserve + Math.maxI64(ctxWorkBytes(reqRows), need);
+    } else if (stageShare >= 0.99) {
+        ctxNeed = need;
+        if (ctxNeed > basePost) { basePost = Math.minI64(roomVram / 2, ctxNeed); }
+    } else if (stageShare > 0.0) {
+        // Multi-GPU pipeline stages hold only a fraction of layers, so KV/recurrent footprint scales with stageShare.
+        basePost = Math.maxI64(1_200_000_000, i64(f64(basePost) * stageShare));
+    }
+    // The engine asks for splitRoom beside all weights, the drafter's too, under any --reserve (makeEngine). Less, with the
+    // drafter counted in it, stopped an 8 GB card with --reserve 0 at its start: 681 MB were left of the gigabyte.
+    const keeps = (post: i64, weights: i64): i64 => beside + weights + Math.maxI64(splitRoom, post);
+    // A large UMA carveout can hold the fixed weights and hot experts. Host-mapped tables (`umaTableBytes`, e.g.
+    // n-gram/embed in GTT) draw from the combined UMA room, not from dedicated BIOS-carved VRAM (`localFree`).
+    const localRoom = localFree - splitRoom + Math.maxI64(0, reqReserve);
+    const localTier = unified && localFree > 0 && localRoom > nonExpertBytes + beside + basePost;
+    const hostCap = Math.maxI64(0, roomVram - umaTableBytes);
+    const weightRoom = localTier ? Math.minI64(hostCap, localRoom) : hostCap;
+    const canTier = (!unified || diskRequested || localTier) && a.experts > 0 && !a.filed && experts > 1 && totalExpertBytes > 0;
+    const draftBytes: i64 = hasDrafter ? 500_000_000 : 0;
+    const visBytes: i64 = hasVision ? 850_000_000 : 0;
+    const fullReserve = keeps(basePost, draftBytes + visBytes);
+    const spare = weightRoom - fullReserve - nonExpertBytes - totalExpertBytes;
+    // A single dense sequence benefits from replay of the 2K shape. Widen
+    // smaller cards for routed weights or an explicit multi-slot workload.
+    const routed = a.experts > 0 && totalExpertBytes > 0;
+    const residentMaxRows = residentRows(a, totalVram, spare, unified, routed, routed || effSlots > 1 ? reqCtx : 0);
+    if (!canTier || spare >= 0) {
+        return {
+            vramExperts: 0, pinBytes: 0, residency: 1.0,
+            allowDefaultDrafts: true, preallocVision: !hasVision || spare >= 0,
+            runtimeReserve: continuousRuntimeReserve(a, totalVram, false, streamReserve),
+            maxStepRows: residentMaxRows
+        };
+    }
+    // Tight 24 GB cards (e.g. RTX 3090/4090 driving a desktop): keep 100% full VRAM expert residency by deferring
+    // vision pre-allocation and using 1024-row work buffers whenever weights + drafter leave >= 2.2 GB (or `ctxNeed`),
+    // while always preserving Windows WDDM desktop headroom and explicit/high-slot KV room.
+    const tightFloor = reqReserve >= 0 ? basePost : Math.maxI64(ctxNeed, Math.minI64(TIGHT_POST_RESERVE + wddmHeadroom, basePost));
+    const tightReserve = keeps(tightFloor, draftBytes);
+    if (nonExpertBytes + totalExpertBytes <= weightRoom - tightReserve) {
+        const roomyRows = nonExpertBytes + totalExpertBytes <= weightRoom - (tightReserve + 1_000_000_000);
+        return {
+            vramExperts: 0, pinBytes: 0, residency: 1.0,
+            allowDefaultDrafts: true, preallocVision: false,
+            runtimeReserve: continuousRuntimeReserve(a, totalVram, true, streamReserve),
+            maxStepRows: roomyRows ? residentMaxRows : Math.minI64(residentMaxRows, 1024)
+        };
+    }
+    const minSlots = a.sharedExperts > 0 ? 1 : 0;
+    const tierMaxRows: i64 = a.oLoraRank > 0
+        ? effRows
+        : totalVram >= 28_000_000_000 ? (effSlots <= 2 ? 4096 : 2048)
+        : totalVram >= 7_500_000_000 ? 1024 : 512;
+    const tierNeed = (reqCtx > 0 && reqReserve < 0 && a.oLoraRank === 0 && stageShare >= 0.99)
+        ? askedRoom(a, reqCtx, reqKv, effSlots, reqRows > 0 ? reqRows : tierMaxRows, stageShare, fp8Index) : 0;
+    const mtpExtra: i64 = a.mtp > 0 && a.vocab >= 100_000 ? 750_000_000 : 0;
+    const wideExtra: i64 = reqRows >= 8192 ? 2_900_000_000 : (reqRows >= 4096 && effSlots > 2 ? 950_000_000 : 0);
+    const baseTierFloor: i64 = (effSlots <= 2
+        ? 2_350_000_000
+        : (effSlots > 8 && a.kinds.count(k => k === RECURRENT) > 0 ? 3_550_000_000 : 3_050_000_000)) + wideExtra;
+    const tierFloor: i64 = baseTierFloor + mtpExtra;
+    const tierPost = tierNeed > 0
+        ? Math.minI64(basePost, Math.maxI64(tierFloor, tierNeed + 1_100_000_000))
+        : basePost;
+    const tierExtra = ctxNeed > TIGHT_POST_RESERVE ? continuousRuntimeReserve(a, totalVram, true, streamReserve) : 0;
+    const planWith = (useDraft: bool, useVis: bool): i64 => {
+        const avail = weightRoom - keeps(tierPost + tierExtra, (useDraft ? draftBytes : 0) + (useVis ? visBytes : 0));
+        if (nonExpertBytes >= avail) { return 0; }
+        const budget = avail - nonExpertBytes;
+        return Math.minI64(experts - 1, Math.maxI64(minSlots, mulDivI64(budget, experts, totalExpertBytes)));
+    };
+    // Keep vision pre-allocated only at >= 35% VRAM expert residency; enable default block drafting whenever a drafter
+    // fits alongside >= 24 hot expert slots (amortizes non-MoE layers and shared/hot experts across multi-token verify).
+    let vramWithVis = planWith(hasDrafter, hasVision);
+    const preallocVision = !hasVision || (ctxNeed <= TIGHT_POST_RESERVE && vramWithVis > 0 && vramWithVis * 100 >= experts * 35);
+    let vramCount = preallocVision ? vramWithVis : planWith(hasDrafter, false);
+    const allowDefaultDrafts = vramCount === 0 || (hasDrafter && vramCount >= 24) || vramCount * 100 >= experts * 35;
+    if (!allowDefaultDrafts && hasDrafter && !explicitDraft) {
+        vramCount = planWith(false, preallocVision);
+    }
+    if (vramCount <= 0) {
+        return {
+            vramExperts: 0, pinBytes: 0, residency: 1.0,
+            allowDefaultDrafts: true, preallocVision: true,
+            runtimeReserve: continuousRuntimeReserve(a, totalVram, false, streamReserve),
+            maxStepRows: residentMaxRows
+        };
+    }
+    const pinBytes = mulDivI64(totalExpertBytes, experts - vramCount, experts);
+    return {
+        vramExperts: vramCount, pinBytes: pinBytes, residency: f64(vramCount) / f64(experts),
+        allowDefaultDrafts: allowDefaultDrafts, preallocVision: preallocVision,
+        runtimeReserve: continuousRuntimeReserve(a, totalVram, true, streamReserve),
+        maxStepRows: tierMaxRows
+    };
+}
+/** A draft model competes for the same slots as routed weights. If the target
+ * alone exceeds the local heap and must stream, leave drafting opt-in. */
+export function reserveForExperts(unified: bool, disk: bool, room: i64, local: i64, target: i64): bool {
+    if (room <= 0 || (!disk && (!unified || local <= 0))) { return false; }
+    return target > (unified && local > 0 ? Math.minI64(local, room) : room);
+}
+export function diskTierRequested(): bool {
+    const mode = sys.environment("VOK_TIER_DISK");
+    return mode === "1" || mode === "direct";
+}
+/** A tier has one alignment. Only select direct reads automatically for a single
+ * file of page-aligned records on local ext or XFS. Leave other mounts buffered. */
+export function directExpertFile(fields: Vec<Stored>, page: i64, fsType: i64): bool {
+    if (fields.length === 0 || page !== 4096 || (fsType !== 0xef53 && fsType !== 0x58465342)) { return false; }
+    const path = fields[0].path;
+    return fields.every(s => s.path === path && s.data === undefined && s.record !== undefined
+        && s.offset % page === 0 && s.record!.stride % page === 0 && s.record!.part % page === 0);
+}
+/** A full mirror only copies to the GPU. A partial tier swaps both ways through a 32 MiB host buffer. */
+export const TIER_SWAP_BYTES: i64 = 33_554_432;
+export function expertStorage(cold: i64, full: i64, cap: i64, mirrorRoom: bool, forceDisk: bool): string {
+    if (forceDisk) { return "disk"; }
+    if (mirrorRoom && full <= cap) { return "mirror"; }
+    return cold + TIER_SWAP_BYTES > cap ? "disk" : "pinned";
+}
+/** Budget the disk cache after loading weights. Small hosts retain half their room.
+ * On larger hosts reserve at least 16 GiB and a third of available memory for file
+ * pages and other users. The platform pin limit can impose a tighter bound. */
+export function diskCacheSlots(cap: i64, room: i64, cold: i64, slices: Vec<i64>): i64 {
+    let stride: i64 = 0;
+    for (const bytes of slices) { stride += (bytes + 255) / 256 * 256; }
+    if (stride <= 0 || cold <= 0) { return 0; }
+    const reserve = Math.minI64(room / 2, Math.maxI64(17_179_869_184, room / 3));
+    return Math.maxI64(0, Math.minI64(cold, Math.minI64(cap, room - reserve) / stride));
+}
+/** Assign one byte budget across layers. Keep half of each layer's fair share.
+ * Trade the other half only for demonstrated demand, in order of uses per byte. */
+export function diskShares(base: i64, costs: Vec<i64>, local: Vec<i64>, scores: Vec<Vec<f64>>, experts: i64): Vec<i64> {
+    let slots: Vec<i64> = new Array(costs.length).fill(base);
+    if (base < 2 || costs.length < 2 || !scores.some(row => row.some(v => v > 0.0))) { return slots; }
+    let candidates: Vec<i64> = []; let value: Vec<f64> = [];
+    let room: i64 = 0;
+    for (const l of range(0, costs.length)) {
+        if (costs[l] <= 0) { continue; }
+        let ranked = scores[l].slice(0, experts);
+        ranked.sort((a, b) => a > b);
+        const floor = (base + 1) / 2;
+        slots[l] = floor; room += (base - floor) * costs[l];
+        for (const r of range(floor, experts - local[l])) {
+            if (ranked[r + local[l]] <= 0.0) { break; }
+            candidates.push(l * experts + r);
+            value.push(ranked[r + local[l]] / f64(costs[l]));
+        }
+    }
+    let order: Vec<i64> = [];
+    for (const i of range(0, candidates.length)) { order.push(i); }
+    order.sort((i, j) => value[i] === value[j] ? candidates[i] % experts < candidates[j] % experts : value[i] > value[j]);
+    for (const i of order) {
+        const l = candidates[i] / experts;
+        if (room >= costs[l]) { slots[l] += 1; room -= costs[l]; }
+    }
+    // Unobserved layers keep equal priority. Never allocate past the expert count.
+    for (const r of range((base + 1) / 2, base)) {
+        for (const l of range(0, slots.length)) {
+            if (slots[l] <= r && costs[l] > 0 && room >= costs[l]) { slots[l] += 1; room -= costs[l]; }
+        }
+    }
+    return slots;
+}
+/** A model's tuning contains only bounded per-expert weights, never prompt data. */
+export function expertHeat(folder: string, layers: i64, experts: i64): string {
+    return `${folder}/tune/experts-${layers}x${experts}.bin`;
+}
+export function loadHeat(folder: string, scores: mut Vec<Vec<f64>>, experts: i64): void {
+    if (folder === "") { return; }
+    const path = expertHeat(folder, scores.length, experts);
+    try {
+        if (sys.stat(path, true).size !== scores.length * experts) { return; }
+        const data = sys.readFile(path);
+        if (data.length !== scores.length * experts) { return; }
+        for (const i of range(0, data.length)) { scores[i / experts][i % experts] = f64(data[i]) / 8.0; }
+    } catch { return; }
+}
+/** Whether the current OS is Windows (used to apply WDDM page-locked memory caps cleanly in one place). */
+export function isWindowsOs(): bool {
+    try { return sys.osInfo().sysname.toLowerCase().includes("windows"); } catch { return false; }
+}
+/** The host memory that page-locked experts leave free on a machine of `total` bytes: the system's share (an eighth, 4 to
+ * 8 GB) and a gigabyte for the engine itself (0.5 GB measured), both beside the spilled keys and values, which take up to
+ * a quarter of what is free after the weights (makeEngine). The n-gram table is not in it: the table takes memory only
+ * where enough is left after the experts, else its rows come from the file (flashFiles). Counted here, with 24 GB in all,
+ * it sent the experts of a 32 GB machine to the disk: a long answer of Qwen4 on an RTX 4060 Laptop made 13 to 19 tokens a
+ * second there and makes 30 from memory (2026-12-19). */
+export function hostLeft(total: i64): i64 {
+    const system = Math.maxI64(4_000_000_000, Math.minI64(8_000_000_000, total / 8));
+    return (system + 1_000_000_000) * 4 / 3;
+}
+/** Maximum host page-locked (pinned) memory budget for cold MoE experts or GPU-mapped tables.
+ * Windows WDDM caps `cuMemHostAlloc` well below physical RAM (~40-50%), so we cap Windows at 40% of host RAM
+ * (leaving at least 4 GiB for the OS/driver); Linux and other hosts leave `pinMargin` headroom. */
+export function maxPinnedTierBytes(hostRamBytes: i64, isWindows: bool, pinMargin: i64): i64 {
+    if (hostRamBytes <= 0) { return 0; }
+    if (isWindows) { return Math.maxI64(0, Math.minI64(hostRamBytes * 40 / 100, hostRamBytes - 4_000_000_000)); }
+    return Math.maxI64(0, hostRamBytes - pinMargin);
+}
+/** Computes non-uniform U-shaped per-layer VRAM hot-expert budgets with exact total sum `nLayers * baseCount`.
+ * Early syntax layers (`0..2`) and late output layers (`L-3..L-1`) exhibit much wider routing entropy than semantic
+ * middle layers (`4..L-5`), so shifting ~16 slots/layer to edge layers raises global hit rate with zero extra VRAM. */
+export function layerVramCounts(nLayers: i64, experts: i64, baseCount: i64): Vec<i64> {
+    let out: Vec<i64> = new Array(nLayers).fill(baseCount);
+    if (nLayers < 16 || baseCount < 24 || baseCount * 2 >= experts) { return out; }
+    const boost = Math.minI64(16, Math.minI64(baseCount / 4, experts - 1 - baseCount));
+    const inner = boost / 2;
+    const midCount = nLayers - 8;
+    if (boost <= 0 || midCount <= 0) { return out; }
+    let extra: i64 = 0;
+    for (const l of [0, 1, 2, nLayers - 3, nLayers - 2, nLayers - 1]) { out[l] = baseCount + boost; extra += boost; }
+    for (const l of [3, nLayers - 4]) { out[l] = baseCount + inner; extra += inner; }
+    const baseSub = extra / midCount;
+    const remSub = extra % midCount;
+    for (const i of range(0, midCount)) {
+        out[4 + i] = Math.maxI64(2, baseCount - baseSub - (i < remSub ? 1 : 0));
+    }
+    return out;
+}
+/** Residency-aware LFU promotion schedule for tiered MoE caches (eliminates steady-state cache thrashing on compact GPUs). */
+export type TieredLfuPolicy = {
+    skip: bool;
+    burst: bool;
+    decay: f64;
+    perLayer: i64;
+    maxSwaps: i64;
+    ratio: f64;
+    targetHit: f64;
+    resetDraftPace: bool;
+};
+/** Derives LFU hit ceiling, swap budget, and hysteresis continuously from VRAM expert residency (zero GPU hardcoding).
+ * `twoWay`: the host holds only the cold experts, so a swap copies both ways and the step waits for it. It then moves 4 a
+ * layer and 48 in all, at any fourth step below the ceiling. Sixteen each 16 steps left 29% of the picks on an RTX 4060
+ * Laptop in the first answer (Qwen4, 39 of 257 experts a layer), which made 13 tokens a second; 48 make 63% and 39. */
+export function tieredLfuPolicy(
+    residency: f64, dynamicSlots: i64, layers: i64, step: i64, hitRate: f64, twoWay: bool = false
+): TieredLfuPolicy {
+    const r = Math.max(0.0, Math.min(1.0, residency));
+    const targetHit = Math.min(0.93, 0.55 + 0.75 * r);
+    const first = step === 1;
+    const warmup = first || (step <= 8 && step % 2 === 0);
+    const resetDraftPace = step === 8;
+    const dyn = Math.maxI64(1, dynamicSlots);
+    const lay = Math.maxI64(1, layers);
+    if ((!warmup && step % 4 !== 0) || hitRate >= targetHit) {
+        return {
+            skip: true, burst: false, decay: warmup ? 0.85 : 0.80,
+            perLayer: 0, maxSwaps: 0, ratio: 1.20, targetHit: targetHit, resetDraftPace: resetDraftPace
+        };
+    }
+    if (twoWay) {
+        return {
+            skip: false, burst: false, decay: warmup ? 0.85 : 0.80, perLayer: 4, maxSwaps: 48, ratio: 1.35,
+            targetHit: targetHit, resetDraftPace: resetDraftPace
+        };
+    }
+    const burst = first || (warmup && hitRate < targetHit * 0.85);
+    const perLayer = first
+        ? Math.minI64(24, Math.maxI64(8, dyn / 2))
+        : burst ? Math.minI64(12, Math.maxI64(4, dyn / 4)) : 2;
+    const maxSwaps = first
+        ? Math.minI64(960, lay * perLayer)
+        : burst ? Math.minI64(480, lay * perLayer) : Math.maxI64(12, Math.minI64(24, lay));
+    return {
+        skip: false, burst: burst, decay: warmup ? 0.85 : 0.80,
+        perLayer: perLayer, maxSwaps: maxSwaps, ratio: burst ? 1.05 : 1.20,
+        targetHit: targetHit, resetDraftPace: resetDraftPace
+    };
+}
+/** Analytical coupon-collector draft depth cap for tiered MoE GPUs: preserves full depth on resident/UMA/dense models
+ * and single-stream coherent prompts while bounding PCIe cold-expert fan-out under multi-stream concurrency. */
+export function tieredDraftCap(
+    experts: i64, topK: i64, residency: f64, activeSlots: i64, maxDepth: i64
+): i64 {
+    if (maxDepth <= 0 || experts <= 0 || residency >= 0.45 || activeSlots <= 1) { return maxDepth; }
+    const r = Math.max(0.0, residency);
+    const pHit = Math.min(0.99, f64(Math.maxI64(1, topK)) / f64(experts));
+    const coldFrac = (draws: f64): f64 => (1.0 - r) * (1.0 - Math.pow(1.0 - pHit, Math.max(1.0, draws)));
+    const baseCold = Math.max(0.01, coldFrac(f64(activeSlots)));
+    let best: i64 = 0;
+    let bestRate = 1.0;
+    let tokGain = 1.0;
+    let decay = 1.0;
+    for (const d of range(1, maxDepth + 1)) {
+        decay *= 0.72;
+        tokGain += decay;
+        const draws = f64(activeSlots) * (1.0 + 0.45 * f64(d));
+        const amp = coldFrac(draws) / baseCold;
+        const costMult = (1.0 - r) * amp + r * (1.0 + 0.08 * f64(d)) + 0.12;
+        const rate = tokGain / costMult;
+        if (rate > bestRate) { bestRate = rate; best = d; }
+    }
+    // Always leave at least canonical depth 2 so the online measured controller can verify 0 vs 2 empirically.
+    return Math.minI64(maxDepth, Math.maxI64(2, best));
+}
+/** Unified Fit Planner output across GPU VRAM, host RAM, CPU hybrid expert offload, and SSD streaming. */
+export type FitPlan = {
+    tier: string;
+    weightBytes: i64;
+    kvBytesPerToken: i64;
+    gpuLayers: i64;
+    cpuExpertRatio: f64;
+    ssdStreaming: bool;
+    recommendedKvBits: i64;
+    recommendedStateCap: i64;
+    maxContextFit: i64;
+};
+/** Computes dynamic physical recurrent state pool capacity from free VRAM, per-slot state footprint, and logical slots. */
+export function dynamicStateCap(a: Arch, freeVramBytes: i64, slots: i64): i64 {
+    const r = a.kinds.count(k => k === RECURRENT);
+    if (r <= 0 || slots <= 1) { return slots; }
+    const perSlot = 4 * r * ((a.conv - 1) * a.convDim() + a.vHeads * a.kDim * a.vDim / 2);
+    if (perSlot <= 0) { return slots; }
+    if (slots > 64) {
+        const budget = Math.maxI64(perSlot, freeVramBytes - 2_000_000_000);
+        if (slots * perSlot <= budget) { return slots; }
+        return Math.minI64(slots, Math.maxI64(Math.minI64(slots, 8), budget / perSlot));
+    }
+    const budget = Math.maxI64(perSlot, slots <= 32 ? mulDivI64(freeVramBytes, 3, 8) : mulDivI64(freeVramBytes, 3, 16));
+    if (slots * perSlot <= budget) { return slots; }
+    const fit = Math.maxI64(1, budget / perSlot);
+    return Math.minI64(slots, Math.maxI64(Math.minI64(slots, 8), Math.minI64(64, fit)));
+}
+/** Estimates memory footprint and placement tier ("vram" | "vram+ram" | "hybrid_cpu_gpu" | "ssd_stream") for `a`
+ * given available GPU VRAM, host RAM, weight bit-width, and desired slot count. */
+export function fitPlan(
+    a: Arch, vramBytes: i64, ramBytes: i64, weightBits: i64 = 4, slots: i64 = 1
+): FitPlan {
+    const attnParams = a.kvLoraRank > 0
+        ? a.dim * (a.qLoraRank > 0 ? a.qLoraRank : a.heads * a.headDim)
+            + a.qLoraRank * a.heads * a.headDim
+            + a.dim * (a.kvLoraRank + a.qkRopeDim)
+            + a.kvLoraRank * a.heads * (a.qkNopeDim + a.vHeadDim)
+            + a.heads * a.vHeadDim * a.dim
+        : a.dim * (a.heads * a.headDim + 2 * a.kv * a.headDim + a.heads * a.headDim);
+    const expertMult = a.experts > 0 ? a.experts + a.sharedExperts : 1;
+    let totalLayerParams: i64 = 0;
+    for (const i of range(0, a.layers)) {
+        totalLayerParams += attnParams + 3 * a.dim * a.layerFfn(i) * expertMult;
+    }
+    const embedParams = a.vocab * a.dim * (a.tied ? 1 : 2);
+    const weightBytes = (totalLayerParams * weightBits + embedParams * 8) / 8;
+    const attnLayers = a.kinds.filter(k => k !== RECURRENT).length;
+    const kvPerTok16 = Math.maxI64(1, attnLayers) * 2
+        * (a.kvLoraRank > 0 ? (a.kvLoraRank + a.qkRopeDim) / 2 : a.kv * a.headDim) * 2;
+    const kvBits = vramBytes > weightBytes + 4_000_000_000 ? 8 : 4;
+    const kvBytesPerToken = Math.maxI64(64, kvPerTok16 * kvBits / 16);
+    const reserve = 1_500_000_000;
+    const usableVram = Math.maxI64(0, vramBytes - reserve);
+    if (vramBytes <= 0) {
+        return {
+            tier: "cpu", weightBytes, kvBytesPerToken, gpuLayers: 0,
+            cpuExpertRatio: a.experts > 0 ? 1.0 : 0.0, ssdStreaming: false, recommendedKvBits: 8,
+            recommendedStateCap: 0, maxContextFit: a.context
+        };
+    }
+    if (weightBytes <= usableVram) {
+        const kvRoom = Math.maxI64(0, usableVram - weightBytes);
+        return {
+            tier: "vram", weightBytes, kvBytesPerToken, gpuLayers: a.layers, cpuExpertRatio: 0.0,
+            ssdStreaming: false, recommendedKvBits: kvBits,
+            recommendedStateCap: dynamicStateCap(a, kvRoom, slots),
+            maxContextFit: Math.minI64(a.context, kvRoom / Math.maxI64(1, kvBytesPerToken * Math.maxI64(1, slots)))
+        };
+    }
+    const perLayerBytes = Math.maxI64(1, (totalLayerParams / Math.maxI64(1, a.layers)) * weightBits / 8);
+    const gpuLayers = Math.minI64(a.layers, usableVram / perLayerBytes);
+    const overflow = weightBytes - usableVram;
+    const stateCap = dynamicStateCap(a, Math.maxI64(0, usableVram / 2), slots);
+    if (overflow <= mulDivI64(ramBytes, 75, 100)) {
+        const ratio = a.experts > 0 ? f64(overflow) / f64(Math.maxI64(1, weightBytes)) : 0.0;
+        return {
+            tier: a.experts > 0 ? "hybrid_cpu_gpu" : "vram+ram", weightBytes, kvBytesPerToken, gpuLayers,
+            cpuExpertRatio: ratio, ssdStreaming: false, recommendedKvBits: 4,
+            recommendedStateCap: stateCap,
+            maxContextFit: Math.minI64(a.context, 32768)
+        };
+    }
+    return {
+        tier: "ssd_stream", weightBytes, kvBytesPerToken, gpuLayers, cpuExpertRatio: a.experts > 0 ? 0.5 : 0.0,
+        ssdStreaming: true, recommendedKvBits: 4, recommendedStateCap: stateCap,
+        maxContextFit: Math.minI64(a.context, 16384)
+    };
+}
+/** Computes KL divergence D_KL(P || Q) in nats over two probability distributions (quality regression gate). */
+export function klDivergence(p: Vec<f64>, q: Vec<f64>): f64 {
+    assert(p.length === q.length);
+    let sum = 0.0;
+    for (const i of range(0, p.length)) {
+        if (p[i] > 1.0e-12) {
+            const qi = q[i] > 1.0e-12 ? q[i] : 1.0e-12;
+            sum += p[i] * Math.log(p[i] / qi);
+        }
+    }
+    return sum;
+}
+/** Automated numerical quality comparison report between reference and candidate logit distributions. */
+export type QualityReport = {
+    top1Match: bool;
+    klNats: f64;
+    maxLogitDiff: f64;
+    rmsLogitDiff: f64;
+    pplRef: f64;
+    pplTest: f64;
+};
+/** Evaluates Top-1 agreement, KL divergence, max/RMS logit error, and perplexity on two logit vectors. */
+export function qualityReport(refLogits: Vec<f32>, testLogits: Vec<f32>): QualityReport {
+    assert(refLogits.length === testLogits.length && refLogits.length > 0);
+    const n = refLogits.length;
+    let rTop = -1.0e300; let tTop = -1.0e300;
+    let rBest: i64 = 0; let tBest: i64 = 0;
+    let maxDiff = 0.0; let sumSq = 0.0;
+    for (const i of range(0, n)) {
+        const rv = f64(refLogits[i]); const tv = f64(testLogits[i]);
+        if (rv > rTop) { rTop = rv; rBest = i; }
+        if (tv > tTop) { tTop = tv; tBest = i; }
+        const d = Math.abs(rv - tv);
+        if (d > maxDiff) { maxDiff = d; }
+        sumSq += d * d;
+    }
+    let p: Vec<f64> = new Array(n).fill(0.0);
+    let q: Vec<f64> = new Array(n).fill(0.0);
+    let ps = 0.0; let qs = 0.0;
+    for (const i of range(0, n)) {
+        p[i] = Math.exp(f64(refLogits[i]) - rTop); ps += p[i];
+        q[i] = Math.exp(f64(testLogits[i]) - tTop); qs += q[i];
+    }
+    for (const i of range(0, n)) { p[i] /= ps; q[i] /= qs; }
+    const kl = klDivergence(p, q);
+    const pplRef = 1.0 / Math.max(1.0e-12, p[rBest]);
+    const pplTest = 1.0 / Math.max(1.0e-12, q[rBest]);
+    return {
+        top1Match: rBest === tBest, klNats: kl, maxLogitDiff: maxDiff,
+        rmsLogitDiff: sqrt(sumSq / f64(n)), pplRef: pplRef, pplTest: pplTest
+    };
+}

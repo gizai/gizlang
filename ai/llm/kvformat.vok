@@ -1,0 +1,384 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// One owner for KV page packing and quantization layout, independent of execution and scheduling.
+import {parseF64, parseI64} from "vok/text";
+import * as Math from "vok/math";
+import * as K from "@vok/hw/kernel";
+import {F8, GROUP, NV4} from "../quant.vok";
+import {Arch, ATTENTION} from "./shape.vok";
+
+/** Positions per GPU KV page. All layout and scheduler users share this constant. */
+export const PAGE: i64 = 16;
+/** Lossless F16 prefix sink positions kept per slot for 2-bit KV layers (a multiple of PAGE). */
+export const KV2_SINK: i64 = 128;
+/** Lossless F16 recent ring positions kept per slot for 2-bit KV layers (power of 2, > KV2_RECENT + draft rollback). */
+export const KV2_RING: i64 = 256;
+/** Effective recent lossless window read by attention (`KV2_RING - KV2_RECENT = 48` rollback & page-flush margin). */
+export const KV2_RECENT: i64 = 208;
+/** Total F16 hi-precision positions stored per (slot, layer, kind) in W_KV_HI (`KV2_SINK + KV2_RING`). */
+export const KV2_HI_SLOTS: i64 = KV2_SINK + KV2_RING;
+
+/** The outer centroid (`±`) of the Gaussian Lloyd-Max 2-bit KV code. */
+export const Q2_C_OUTER: f64 = 1.5104176;
+/** The inner centroid (`±`) of the Gaussian Lloyd-Max 2-bit KV code. */
+export const Q2_C_INNER: f64 = 0.4527800;
+/** The decision threshold between the inner and outer centroids of the 2-bit KV code. */
+export const Q2_THRESH: f64 = 0.9815988;
+/** Deterministic Bent-function RHT sign parity (`0` -> `+1`, `1` -> `-1`) on block index `idx` (`0..127`): flat Walsh
+ * spectrum (`<= sqrt(2)` everywhere) eliminates Hadamard DC spikes with zero memory loads or extra VRAM. */
+export function kvRhtBit(idx: i64): i64 {
+    const p = (idx & (idx >> 3)) & 7;
+    return (p ^ (p >> 1) ^ (p >> 2) ^ (idx & (idx >> 6))) & 1;
+}
+/** Values of a head rotated together before codes: the Hadamard transform of each block keeps dot products and
+ * spreads a block's outliers over it. */
+export function kvBlock(a: Arch): i64 { return Math.minI64(GROUP, a.headDim); }
+/** Whether 2-bit KV packs two independent 128-dim BF16 `(alpha, beta)` pairs inside the 8-byte `steps` slot. */
+export function kv2PerHalf(a: Arch): bool { return a.headDim === 256 && kvBlock(a) === 128; }
+/** The ranges kvStore tries for codes of `bits`, as shares of a head's whole range about its middle: few levels pay
+ * more for a range stretched to a head's few greatest values (for 256 normal values the best range of 2 bits is about
+ * half the whole, of 4 bits 0.9 of it, of 8 bits all of it). */
+export function kvShrinks(bits: i64): Vec<f64> {
+    return bits >= 8 ? [1.0] : bits === 4 ? [1.0, 0.9, 0.8, 0.7] : [1.0, 0.8, 0.65, 0.5, 0.4];
+}
+/** The position of `pos` in the lossless window of a 2-bit KV slot: the prefix sink, then the recent ring. */
+export function kvHiSlot(pos: i64): i64 {
+    return pos < KV2_SINK ? pos : KV2_SINK + (pos & (KV2_RING - 1));
+}
+/** Compact keys store one group per slot without crossing a page boundary. */
+export function kvIndexCompact(group: i64): bool { return group > 1 && PAGE % group === 0; }
+/** Keep F16 keys when fewer than one tile of groups survives selection.
+ * A single change in rank then displaces a large share of the visible keys. */
+export function kvIndexFp8(a: Arch, exact: bool, fp8Mma: bool, mmaPack: bool): bool {
+    return !exact && fp8Mma && mmaPack && a.ixHeads > 0 && a.ixDim === 128 && kvIndexCompact(a.ixGroup)
+        && a.ixBudget >= 16 * a.ixGroup;
+}
+/** The head shape of a pool layer (kvPlan): the model's heads. */
+export const PLAIN: i64 = 0;
+/** The head shape of a wide layer's pool layer (Arch.wideView). */
+export const WIDE: i64 = 1;
+/** The head shape of an indexer's pool layer (Arch.indexView): keys only, F16. */
+export const INDEX: i64 = 2;
+/** The head shapes of the pool layers of `a` in page order: attention layers, the active MTP layer, then one index
+ * layer for each of them. */
+export function kvShapes(a: Arch, mtp: bool): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const i of range(0, a.layers)) { if (a.kinds[i] === ATTENTION) { out.push(a.wideAt(i) ? WIDE : PLAIN); } }
+    if (mtp) { out.push(PLAIN); }
+    if (a.ixHeads > 0) {
+        const indexed = out.length;
+        for (const _ of range(0, indexed)) { out.push(INDEX); }
+    }
+    return out;
+}
+/** The Arch of the heads of shape `shape`. */
+export function shaped(a: Arch, shape: i64): Arch {
+    return shape === WIDE ? a.wideView() : shape === INDEX ? a.indexView() : a;
+}
+
+/** How an engine keeps keys and values: the code of a key and of a value. 16: F16 values; 8, 4 or 2: codes of the
+ * head rotated by blocks of kvBlock, at 2^bits even steps (kvStore); NV4 (NVFP4): E2M1 codes of the rotated head, which
+ * the FP4 matrix cores take with no decoding. NV4 keys have an E4M3 scale a block of 16 dims and an F32 scale a head;
+ * NV4 values (with NV4 keys only) an F32 scale a head, their codes kept by dims (KvPart.columns). */
+export type KvFormat = { keys: i64; values: i64; };
+/** The formats an engine chooses from for each pool layer (kvChoice), most bits first. A key's error moves all scores
+ * of its position, a value's only its share of the sum: values lose bits first. */
+export function kvFormats(): Vec<KvFormat> {
+    return [
+        { keys: 8, values: 8 }, { keys: 8, values: 4 }, { keys: NV4, values: 8 }, { keys: NV4, values: 4 },
+        { keys: NV4, values: NV4 }, { keys: 4, values: 4 }, { keys: 4, values: 2 }, { keys: 2, values: 2 }
+    ];
+}
+/** A pool layer's cost in each of kvFormats where its model has no measured costs (kvCosts): the KL of Qwen3.8-27B's
+ * next tokens with all its 16 pool layers in the format, a 16th each; nv4 is a guess between
+ * nv4/4 and 4 until it is measured, and 2/2 is the Lloyd-Max 2-bit prior. */
+export function kvPrior(): Vec<f64> { return [0.00001, 0.0001, 0.00008, 0.0002, 0.00022, 0.00024, 0.0019, 0.006]; }
+/** The bits a code takes for each value (NV4: 4, its scales apart; F8: 8 unscaled E4M3). */
+export function kvCodeBits(code: i64): i64 { return code === NV4 ? 4 : code === F8 ? 8 : code; }
+/** Which kinds of codes a format list keeps (an engine's kvCodes): "all", "nv4" (no 4-bit keys at even steps: the FP4
+ * matrix cores take every 4-bit key) or "uniform" (no NV4). */
+export function kvAllowed(codes: string): Vec<bool> throws string {
+    if (codes !== "all" && codes !== "nv4" && codes !== "uniform") {
+        throw `KV codes are all, nv4 or uniform, not "${codes}"`;
+    }
+    return kvFormats().map(
+        f => codes === "all" || (codes === "nv4" ? f.keys !== 4 : f.keys !== NV4)
+    );
+}
+/** The formats of the pool layers (head shapes `wides`, as kvPlan) of least summed cost (`costs`: a row a pool layer,
+ * a cost for each of kvFormats) in which a page takes at most `room` bytes, each from the kvFormats that `allowed`
+ * marks; [] where none fits. An exact knapsack: the costs of each layer's change add up (as AutoQuant KV takes them). */
+export function kvChoice(
+    a: Arch, wides: Vec<i64>, costs: Vec<Vec<f64>>, room: i64, allowed: Vec<bool>, fp8Index: bool = false
+): Vec<KvFormat> {
+    const all = kvFormats(); const n = wides.length;
+    if (n === 0) { return []; }
+    let sizes: Vec<Vec<i64>> = []; let unit: i64 = 0; let most: i64 = 0;
+    for (const w of wides) {
+        let row: Vec<i64> = [];
+        for (const f of all) { const b = kvPlan(a, [w], [f], fp8Index).bytes; row.push(b); unit = Math.gcdI64(unit, b); }
+        most += row[0]; sizes.push(row);
+    }
+    // No plan takes more than most (all layers in kvFormats' first): the units above it are never used.
+    const units = Math.minI64(room, most) / unit;
+    // cost[l][u]: the least cost of layers 0 to l in exactly u units; pick[l][u] layer l's format there (-1: none).
+    let cost: Vec<Vec<f64>> = []; let pick: Vec<Vec<i64>> = [];
+    for (const l of range(0, n)) {
+        let c: Vec<f64> = new Array(units + 1).fill(0.0); let p: Vec<i64> = new Array(units + 1).fill(-1);
+        for (const k of range(0, all.length)) {
+            if (!allowed[k] || costs[l][k] < 0.0) { continue; }
+            const s = sizes[l][k] / unit;
+            for (const u of range(s, units + 1)) {
+                const reached = l === 0 ? u === s : pick[l - 1][u - s] >= 0;
+                const total = (l === 0 ? 0.0 : cost[l - 1][u - s]) + costs[l][k];
+                if (reached && (p[u] < 0 || total < c[u])) { c[u] = total; p[u] = k; }
+            }
+        }
+        cost.push(c); pick.push(p);
+    }
+    let u: i64 = -1;
+    for (const v of range(0, units + 1)) {
+        if (pick[n - 1][v] >= 0 && (u < 0 || cost[n - 1][v] < cost[n - 1][u])) { u = v; }
+    }
+    if (u < 0) { return []; }
+    let out: Vec<KvFormat> = new Array(n).fill(all[0]);
+    for (const i of range(0, n)) { const l = n - 1 - i; const k = pick[l][u]; out[l] = all[k]; u -= sizes[l][k] / unit; }
+    return out;
+}
+/** The formats of the pool layers whose page takes the fewest bytes, each from the kvFormats that `allowed` marks and
+ * its layer has a cost for (as kvChoice); [] where a layer has none. */
+export function kvLeast(
+    a: Arch, wides: Vec<i64>, costs: Vec<Vec<f64>>, allowed: Vec<bool>, fp8Index: bool = false
+): Vec<KvFormat> {
+    const all = kvFormats(); let out: Vec<KvFormat> = [];
+    for (const l of range(0, wides.length)) {
+        let best: i64 = -1; let least: i64 = 0;
+        for (const k of range(0, all.length)) {
+            if (!allowed[k] || costs[l][k] < 0.0) { continue; }
+            const bytes = kvPlan(a, [wides[l]], [all[k]], fp8Index).bytes;
+            if (best < 0 || bytes < least) { best = k; least = bytes; }
+        }
+        if (best < 0) { return []; }
+        out.push(all[best]);
+    }
+    return out;
+}
+/** The format a name gives: BITS for keys and values, or KEYS/VALUES ("4/2", "nv4/4"); a code is 16, 8, 4 or 2 bits
+ * or nv4 (NVFP4; values only with NV4 keys); "" is the engine's choice (keys 0). */
+export function kvFormat(name: string): KvFormat throws string {
+    if (name === "") { return { keys: 0, values: 0 }; }
+    const parts = name.split("/");
+    let codes: Vec<i64> = [];
+    for (const p of parts) {
+        const b = p === "nv4" ? NV4 : parseI64(p).valueOr(0);
+        if (b !== 16 && b !== 8 && b !== 4 && b !== 2 && b !== NV4) {
+            throw `keys and values take 16, 8, 4 or 2 bits or nv4, not "${name}"`;
+        }
+        codes.push(b);
+    }
+    if (codes.length > 2) { throw `a KV format is CODE or KEYS/VALUES, not "${name}"`; }
+    if (codes[codes.length - 1] === NV4 && codes[0] !== NV4) { throw `nv4 values take nv4 keys: "${name}"`; }
+    return { keys: codes[0], values: codes[codes.length - 1] };
+}
+/** The name of a code, as kvFormat reads it. */
+function codeName(code: i64): string { return code === NV4 ? "nv4" : code === F8 ? "f8" : `${code}`; }
+/** The name of a format, as kvFormat reads it. */
+export function kvName(f: KvFormat): string {
+    return f.keys === f.values ? codeName(f.keys) : `${codeName(f.keys)}/${codeName(f.values)}`;
+}
+/** The code a head of hd values takes for `code` asked: codes where its blocks rotate (kvBlock) and a lane's codes fill
+ * a byte (KvPart), NV4 where its dims make whole k-steps of the FP4 matrix cores (64), else F16. NV4 values (`values`)
+ * take heads of 256 dims (flashNvKernel), else 4 bits. */
+function kvWidth(hd: i64, code: i64, values: bool = false): i64 {
+    const rotates = hd === 64 || hd === 128 || hd === 256 || hd === 512;
+    if (code === NV4 && values) { return hd === 256 ? NV4 : kvWidth(hd, 4); }
+    if (code === NV4) { return rotates ? NV4 : 16; }
+    return code < 16 && rotates && hd / 32 * code >= 8 ? code : 16;
+}
+/** Format f as the heads of a take it (kvWidth); an indexer's keys (`shape` INDEX) are F16 with no values, or unscaled
+ * E4M3 for 128-dim compact groups when f is lossy and the device takes them (`fp8Index`): F16 keys and values (kv 16)
+ * keep the host's F16 picks. */
+export function kvFitted(a: Arch, f: KvFormat, shape: i64 = PLAIN, fp8Index: bool = false): KvFormat {
+    if (shape === INDEX) {
+        const useF8 = ((fp8Index && f.keys !== 16) || f.keys === F8) && a.headDim === 128 && kvIndexCompact(a.ixGroup);
+        return { keys: useF8 ? F8 : 16, values: 0 };
+    }
+    return { keys: kvWidth(a.headDim, f.keys), values: kvWidth(a.headDim, f.values, true) };
+}
+/** Where a KV page keeps one kind (keys or values) of its heads, each pool layer, kv head and position (kvHead): F16
+ * values, or 32 lanes of codes, lane l the codes of values l hd/32 on; `each` words of type `word` a lane, from word
+ * `at` of the page (`page` words of that type). With codes each head's step and least value (F32) from float `steps`.
+ * With `nv` (NV4) a head's F32 scale is its first float there. NV4 keys: the E4M3 block scales hd/64 words (4 a word)
+ * a head from float `scales`, and a head's 16-byte chunk c at chunk c ^ (position % (hd / 32)) of its row (kvLane), so
+ * the rows a matrix load reads together meet distinct banks. NV4 values (`columns`): a page's PAGE heads of a pool layer
+ * and kv head by dims, dim d in words 2 d and 2 d + 1 (I32), position p's code in nibble p % 8 of word p / 8: the B
+ * tiles of the FP4 products with the weights (flashNvKernel). */
+export type KvPart = {
+    bits: i64; word: i64; each: i64; at: i64; page: i64; steps: i64; floats: i64; nv: bool; scales: i64; columns: bool;
+    meanAt: i64; meanStride: i64;
+};
+/** A page's keys and values of the `layers` pool layers of a's head shape (KvPart): the keys' heads, the values'
+ * heads, their steps, then the block scales of NV4 keys; `bytes` their size. They start at byte Arch.kvFrom of a shared
+ * page (kvViews). */
+export type KvLayout = { keys: KvPart; values: KvPart; bytes: i64; };
+/** The layout of a page of `layers` pool layers of a's head shape in format f. */
+export function kvLayout(a: Arch, layers: i64, f: KvFormat): KvLayout {
+    // Compact INDEX pages keep only one group key per ixGroup positions (PAGE / ixGroup slots/page instead of PAGE).
+    const slots = f.values === 0 && kvIndexCompact(a.ixGroup) ? PAGE / a.ixGroup : PAGE;
+    const heads = layers * a.kv * slots;
+    const kb = kvCodeBits(f.keys); const vb = kvCodeBits(f.values);
+    const kBytes = heads * a.headDim * kb / 8; const vBytes = heads * a.headDim * vb / 8;
+    // A layer of keys only (values 0) has no value steps; unscaled E4M3 indexer keys need no steps either.
+    const kSteps = kb < 16 && f.keys !== F8 ? 8 * heads : 0; const vSteps = vb > 0 && vb < 16 ? 8 * heads : 0;
+    const kScales = f.keys === NV4 ? heads * a.headDim / 16 : 0;
+    // Q2-RHT: 2-bit KV stores one dual-half 4-bit rotated channel mean per (layer, kv_head) page (16-B aligned).
+    const hasMean = a.headDim >= 128 && a.headDim % 32 === 0;
+    const meanEach = hasMean ? a.headDim / 2 + 16 : 0;
+    const kMean = f.keys === 2 ? layers * a.kv * meanEach : 0;
+    const vMean = f.values === 2 ? layers * a.kv * meanEach : 0;
+    const bytes = kBytes + vBytes + kSteps + vSteps + kScales + kMean + vMean;
+    const from = a.kvFrom; const scales = from + kBytes + vBytes + kSteps + vSteps;
+    const kMeanAt = scales + kScales; const vMeanAt = kMeanAt + kMean;
+    const page = a.kvPage > 0 ? a.kvPage : bytes;
+    return {
+        keys: kvPart(a, f.keys, from, from + kBytes + vBytes, page, scales, false, kMean > 0 ? kMeanAt : -1, kMean > 0 ? meanEach : 0),
+        values: kvPart(a, f.values, from + kBytes, from + kBytes + vBytes + kSteps, page, 0, f.values === NV4, vMean > 0 ? vMeanAt : -1, vMean > 0 ? meanEach : 0),
+        bytes: bytes
+    };
+}
+/** How many kinds (K and/or V) in `kl` keep a lossless F16 sink+recent buffer (`W_KV_HI`). */
+export function kvHiKinds(kl: KvLayout): i64 {
+    return (kl.keys.meanStride > 0 ? 1 : 0) + (kl.values.meanStride > 0 ? 1 : 0);
+}
+/** Kind slot (0 or 1, or -1 if unused) inside `W_KV_HI` for keys (`!isValue`) or values (`isValue`). */
+export function kvHiKindOf(kl: KvLayout, isValue: bool): i64 {
+    if (!isValue) { return kl.keys.meanStride > 0 ? 0 : -1; }
+    return kl.values.meanStride > 0 ? (kl.keys.meanStride > 0 ? 1 : 0) : -1;
+}
+/** Total bytes of `W_KV_HI` needed by a KV group of `layers` layers across `slots` slots. */
+function kvHiBytes(a: Arch, layers: i64, kl: KvLayout, slots: i64): i64 {
+    const kinds = kvHiKinds(kl);
+    return kinds === 0 ? 0 : slots * layers * kinds * KV2_HI_SLOTS * a.kv * a.headDim * 2;
+}
+/** The pool layers of one head shape and one format: their Arch with their region of a KV page (Arch.kvFrom, kvPage)
+ * and how many they are. */
+export type KvGroup = { arch: Arch; format: KvFormat; layers: i64; };
+/** A pool layer's group and its index among the group's layers. */
+export type KvPlace = { group: i64; index: i64; };
+/** How a KV page keeps each pool layer: its format (fitted, kvFitted), its group and its index there; the groups'
+ * regions one after the other, `bytes` the page. One group (one shape, one format) takes the whole page. */
+export type KvPlan = { formats: Vec<KvFormat>; groups: Vec<KvGroup>; places: Vec<KvPlace>; bytes: i64; };
+/** The bytes of the lossless window (W_KV_HI) that the 2-bit groups of `plan` share for `slots` slots, and where each
+ * group's part starts in it (-1: the group has none). */
+export function kvHiSpace(plan: KvPlan, slots: i64): { bytes: i64; offsets: Vec<i64>; } {
+    let bytes: i64 = 0; let offsets: Vec<i64> = [];
+    for (const group of plan.groups) {
+        const layout = kvLayout(group.arch, group.layers, group.format);
+        const size = kvHiBytes(group.arch, group.layers, layout, slots);
+        offsets.push(size === 0 ? -1 : bytes);
+        bytes += size;
+    }
+    return { bytes, offsets };
+}
+/** The plan of pool layers of head shapes `wides` (PLAIN, WIDE or INDEX) in formats `formats`, one a pool layer. */
+export function kvPlan(a: Arch, wides: Vec<i64>, formats: Vec<KvFormat>, fp8Index: bool = false): KvPlan {
+    let fitted: Vec<KvFormat> = []; let shapes: Vec<i64> = []; let kinds: Vec<KvFormat> = [];
+    let counts: Vec<i64> = [];
+    let places: Vec<KvPlace> = [];
+    for (const i of range(0, wides.length)) {
+        const f = kvFitted(shaped(a, wides[i]), formats[i], wides[i], fp8Index); fitted.push(f);
+        let g: i64 = -1;
+        for (const j of range(0, kinds.length)) {
+            if (shapes[j] === wides[i] && kinds[j].keys === f.keys && kinds[j].values === f.values) { g = j; }
+        }
+        if (g < 0) { g = kinds.length; shapes.push(wides[i]); kinds.push(f); counts.push(0); }
+        places.push({ group: g, index: counts[g] }); counts[g] += 1;
+    }
+    let groups: Vec<KvGroup> = []; let from: i64 = 0;
+    for (const j of range(0, kinds.length)) {
+        let view = shaped(a, shapes[j]); view.kvFrom = from; view.kvPage = 0;
+        groups.push({ arch: view, format: kinds[j], layers: counts[j] });
+        from += kvLayout(view, counts[j], kinds[j]).bytes;
+    }
+    if (groups.length > 1) { for (const j of range(0, groups.length)) { groups[j].arch.kvPage = from; } }
+    return { formats: fitted, groups: groups, places: places, bytes: from };
+}
+/** The formats of `layers` pool layers that a name gives: kvFormat's for all, or one a pool layer, separated by
+ * commas (as kvAuto writes them). */
+export function kvFormatsOf(name: string, layers: i64): Vec<KvFormat> throws string {
+    const parts = name.split(",");
+    if (parts.length !== 1 && parts.length !== layers) {
+        throw `a KV format for each of ${layers} pool layers, not ${parts.length}`;
+    }
+    let out: Vec<KvFormat> = [];
+    for (const i of range(0, layers)) { out.push(kvFormat(parts[parts.length === 1 ? 0 : i])); }
+    return out;
+}
+/** The text of measured costs (a model folder's kv-costs, Model.kvCosts): a line of kvFormats' names, then a line of
+ * costs an attention layer, in that order. -1 marks an unavailable format, never a measured cost. */
+export function kvCostsText(costs: Vec<Vec<f64>>): string {
+    let out = kvFormats().map(f => kvName(f)).join(" ");
+    for (const row of costs) { out += `\n${row.map(c => `${c}`).join(" ")}`; }
+    return `${out}\n`;
+}
+/** The cost of a KV format that was not measured (it does not run on this GPU, or a layer's mean has such a cost):
+ * kvChoice never takes it. */
+export const UNMEASURED: f64 = -1.0;
+/** Reads measured costs by format name. A format absent from an older table takes its prior. */
+export function kvCostsOf(text: string): Vec<Vec<f64>> throws string {
+    const lines = text.trim().split("\n");
+    const names = kvFormats().map(f => kvName(f));
+    let columns: Vec<i64> = [];
+    for (const name of lines[0].split(" ")) {
+        const col = names.indexOf(name);
+        if (col < 0 || columns.includes(col)) { throw `invalid KV cost table column "${name}"`; }
+        columns.push(col);
+    }
+    let out: Vec<Vec<f64>> = [];
+    for (const line of lines.slice(1, lines.length)) {
+        const words = line.split(" ");
+        if (words.length !== columns.length) { throw `KV costs: "${line}"`; }
+        let row = kvPrior();
+        for (const i of range(0, words.length)) {
+            const c = parseF64(words[i]);
+            if (c === undefined || !Math.isFinite(c) || c < 0.0 && c !== UNMEASURED) { throw `KV costs: "${line}"`; }
+            row[columns[i]] = c;
+        }
+        out.push(row);
+    }
+    return out;
+}
+/** The name of a plan's formats as kvFormatsOf reads it: one name when all pool layers take one format. */
+export function kvPlanName(p: KvPlan): string {
+    if (p.formats.length === 0) { return ""; }
+    if (p.formats.every(f => kvName(f) === kvName(p.formats[0]))) { return kvName(p.formats[0]); }
+    return p.formats.map(f => kvName(f)).join(",");
+}
+/** The mean bits of a pool layer's key or value in plan p. */
+export function kvBits(p: KvPlan): f64 {
+    let bits: i64 = 0; for (const f of p.formats) { bits += kvCodeBits(f.keys) + kvCodeBits(f.values); }
+    return f64(bits) / f64(Math.maxI64(1, 2 * p.formats.length));
+}
+function kvPart(
+    a: Arch, code: i64, at: i64, steps: i64, bytes: i64, scales: i64, columns: bool,
+    meanAt: i64 = -1, meanBytes: i64 = 0
+): KvPart {
+    if (code === F8) {
+        return { bits: 8, word: K.E_E4M3, each: a.headDim / 32, at: at, page: bytes, steps: steps / 4,
+            floats: bytes / 4, nv: false, scales: scales / 4, columns: false, meanAt: -1, meanStride: 0 };
+    }
+    const bits = kvCodeBits(code); const laneBits = a.headDim / 32 * bits;
+    const size = bits === 16 ? 2 : Math.maxI64(1, Math.minI64(4, laneBits / 8));
+    return { bits: bits, word: bits === 16 ? K.E_F16 : size === 1 ? K.E_U8 : size === 2 ? K.E_U16 : K.E_I32,
+        each: bits === 16 ? a.headDim / 32 : Math.maxI64(1, laneBits / 32),
+        at: at / size,
+        page: bytes / size,
+        steps: steps / 4,
+        floats: bytes / 4,
+        nv: code === NV4,
+        scales: scales / 4,
+        columns: columns,
+        meanAt: meanAt >= 0 ? meanAt / 4 : -1,
+        meanStride: meanBytes / 4 };
+}

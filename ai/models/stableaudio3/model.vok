@@ -1,0 +1,251 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/stableaudio3/model: Stable Audio 3 Medium, music and sound from text in 8 steps: the request (every
+// option of the reference's generate), the sampling schedule and samplers (ping-pong, Euler, RK4, DPM++ for
+// rectified flow), classifier-free guidance with APG, init audio, inpainting and LoRAs. The sampler's arithmetic is
+// on the host (a latent is at most 4157 x 256 values); the DiT runs on the GPU. Only the latent's valid frames are
+// made: the reference masks the others from attention and zeroes their audio.
+import {Json} from "vok/json";
+import * as Math from "vok/math";
+import * as Safe from "@vok/ai/netops/safetensors";
+import {Gpu} from "@vok/hw/gpu";
+import * as W from "@vok/ai/netops/worker";
+import * as Hosting from "../../host.vok";
+import * as Audio from "../../tasks/audio.vok";
+import {Service} from "../../host.vok";
+import * as Cache from "../../parts/cache.vok";
+import {Weights} from "../../parts/blocks.vok";
+import * as Lora from "../../lora.vok";
+import * as Stack from "../../parts/stack.vok";
+import * as T from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as L from "../../tensor/lazy.vok";
+import * as Random from "../../tensor/random.vok";
+import * as Ae from "./autoencoder.vok";
+import * as Dit from "./dit.vok";
+import * as Text from "./text.vok";
+
+export const MODEL = "stable-audio-3-medium";
+export const SAMPLERS: Vec<string> = ["pingpong", "euler", "rk4", "dpmpp"];
+export const MIN_VRAM_GIB: i64 = 8;
+export const MOST_SECONDS: f64 = 380.0;
+const RATE: i64 = Ae.RATE;
+const HOP: i64 = Ae.HOP;
+/** The most samples the model makes (its sample_size). */
+const MOST_SAMPLES: i64 = 16777216;
+/** Samples are made in multiples of two latents (the encoder's chunk of 32 over its stride of 16). */
+const ALIGN: i64 = 2 * HOP;
+
+export type Request = {
+    prompt: string; negative: string; seconds: f64; steps: i64; cfg: f64; apg: f64; seed: i64; batch: i64;
+    padding: f64; sampler: string; format: string;
+    /** dist_shift: a constant shift alpha t / (1 + (alpha - 1) t) (0 or none: the model's log-SNR schedule). */
+    shift: f64;
+    /** init_audio's noise level (1: none of the audio kept), and inpainting's spans to make (seconds). */
+    noise: f64; starts: Vec<f64>; ends: Vec<f64>;
+    loras: Vec<Lora.Spec>;
+};
+
+/** The request of a job's input; its LoRAs are files of folder `loras`. */
+export function request(input: Json, loras: string): Request throws W.Failure {
+    const prompt = Hosting.text(input, ["prompt", "text"]).trim();
+    if (prompt === "") { throw W.invalid("prompt is required"); }
+    const sampler = Hosting.text(input, ["sampler_type"], "pingpong").trim();
+    if (!SAMPLERS.includes(sampler === "" ? "pingpong" : sampler)) { throw W.invalid(`sampler_type must be one of ${SAMPLERS.join(", ")}`); }
+    const format = Audio.format(input);
+    const starts = Audio.list(input, ["inpaint_mask_start_seconds"]);
+    const ends = Audio.list(input, ["inpaint_mask_end_seconds"]);
+    if (starts.length !== ends.length) { throw W.invalid("inpaint_mask_start_seconds and inpaint_mask_end_seconds must have the same length"); }
+    return {
+        prompt, negative: Hosting.text(input, ["negative_prompt"]).trim(),
+        seconds: Hosting.number(input, ["duration", "seconds_total"], 10.0, 0.5, MOST_SECONDS),
+        steps: i64(Hosting.number(input, ["steps"], 8, 1, 100)),
+        cfg: Hosting.number(input, ["cfg_scale"], 1.0, 0.0, 20.0), apg: Hosting.number(input, ["apg_scale"], 1.0, 0.0, 10.0),
+        seed: i64(Hosting.number(input, ["seed"], -1, -1, 9.0e15)), batch: i64(Hosting.number(input, ["batch_size"], 1, 1, 4)),
+        padding: Hosting.number(input, ["duration_padding_sec"], 6.0, 0.0, 30.0),
+        sampler: sampler === "" ? "pingpong" : sampler, format,
+        shift: Hosting.number(input, ["dist_shift"], 0.0, 0.0, 100.0),
+        noise: Hosting.number(input, ["init_noise_level"], 1.0, 0.0, 1.0), starts, ends, loras: Audio.loras(input, loras)
+    };
+}
+
+/** The times from sigma_max to 0 in `steps` steps: evenly spaced, then shifted (log-SNR, or a constant alpha), the
+ * first kept at sigma_max. */
+export function schedule(steps: i64, sigmaMax: f64, alpha: f64): Vec<f64> {
+    let t: Vec<f64> = [];
+    for (const i of range(0, steps + 1)) {
+        const s = Math.roundF32(sigmaMax - (sigmaMax * f64(i)) / f64(steps));
+        let out = s;
+        if (alpha > 0) { out = alpha * s / (1 + (alpha - 1) * s); }
+        // LogSNRShift(rate 0, anchor -6.2, end 2): log-SNR from 2 down to -6.2.
+        else { out = s <= 0 ? 0.0 : s >= 1 ? 1.0 : 1 / (1 + Math.exp(2.0 - s * 8.2)); }
+        t.push(Math.roundF32(out));
+    }
+    t[0] = Math.roundF32(sigmaMax);
+    return t;
+}
+
+export type Engine = {
+    gpu: Gpu; file: Weights; source: string; dit: Dit.Dit; ae: Ae.Autoencoder; text: Text.Text; loras: string;
+};
+const SPARE: i64 = 1500000000;
+/** The model in `folder` (model.safetensors and t5gemma-b-b-ul2/) on `gpu`; LoRAs from folder `loras` ("": none). */
+export function load(folder: string, loras: string, gpu: Gpu): Engine throws string {
+    const stored = Safe.storedIn(`${folder}/model.safetensors`);
+    const file: Weights = { named: Safe.byName(stored), gpu };
+    const source = Cache.sourceOf(`${folder}/model.safetensors`);
+    const dit = Dit.load(file, source, Stack.stack(gpu, "Stable Audio 3 DiT", Dit.GROUPS, SPARE), Lora.none(), "");
+    return { gpu, file, source, dit, ae: Ae.load(file, source, dit.weights), text: Text.load(`${folder}/t5gemma-b-b-ul2`, file, dit.weights), loras };
+}
+/** The key of a DiT whose weights are gone (withLoras): no LoRAs' key, so the next job loads them. */
+const UNLOADED = "unloaded";
+/** Gives `m` the DiT of LoRAs `specs`, merged into its weights: made again only when they change. The LoRAs are read
+ * first; then the weights of before leave, and the new ones load. Both at once were twice the DiT on the card and in
+ * memory. A load that fails leaves no weights under the key of before: the next job loads its own. */
+function withLoras(m: mut Engine, specs: Vec<Lora.Spec>): void throws string {
+    const key = Lora.key(specs);
+    if (key === m.dit.lora) { return; }
+    const lora = Lora.lora(specs);
+    const old = m.dit.weights; const next = old.after("Stable Audio 3 DiT", Dit.GROUPS);
+    old.clear();
+    m.dit = { ...m.dit, lora: UNLOADED };
+    m.dit = Dit.load(m.file, m.source, next, lora, key);
+}
+
+/** The valid frames of a job: seconds plus padding, in whole latents. */
+export type Size = { samples: i64; frames: i64; valid: i64; };
+export function size(seconds: f64, padding: f64): Size {
+    let samples = i64((seconds + padding) * f64(RATE));
+    samples = (samples + HOP - 1) / HOP * HOP;
+    samples = Math.minI64(MOST_SAMPLES, (samples + ALIGN - 1) / ALIGN * ALIGN);
+    const frames = samples / HOP;
+    const effective = (i64(seconds * f64(RATE)) + HOP - 1) / HOP;
+    return { samples, frames, valid: Math.minI64(frames, effective + i64(padding * f64(RATE) / f64(HOP))) };
+}
+
+/** The sum of parts[i] times by[i], in one pass. */
+function sum(parts: Vec<Tensor>, by: Vec<f64>): Tensor {
+    let y = L.lazy(parts[0]).mul(L.lazy(T.scalar(by[0])));
+    for (const i of range(1, parts.length)) { y = y.add(L.lazy(parts[i]).mul(L.lazy(T.scalar(by[i])))); }
+    return y.eval();
+}
+const STRICT: T.Reduction = { kind: "strict" };
+/** The velocity at x and t, with classifier-free guidance (APG's orthogonal part, `apg` of it) toward `cond` and
+ * away from `other` when cfg is not 1: the guided denoised c + (cfg - 1) (apg orth + (1 - apg) diff). */
+function velocity(m: Engine, r: Request, x: Tensor, t: f64, cond: Dit.Condition, other: Dit.Condition): Tensor throws string {
+    const vc = m.dit.velocity(x, t, cond);
+    if (r.cfg === 1.0) { return vc; }
+    const vu = m.dit.velocity(x, t, other);
+    const c = sum([x, vc], [1.0, -t]); const diff = sum([vu, vc], [t, -t]);
+    const norm = Math.max(Math.sqrt(c.mul(c).sum(STRICT)), 1.0e-8);
+    const along = diff.mul(c).sum(STRICT) / (norm * norm);
+    // guided = c + (cfg - 1) (diff - apg along c); v = (x - guided) / t.
+    const g = r.cfg - 1;
+    return sum([x, c, diff], [1 / t, (-1 + g * r.apg * along) / t, -g / t]);
+}
+/** x moved along `ts` by the request's sampler; `noise(i)` is step i's fresh noise (ping-pong). */
+function sample(
+    m: Engine, r: Request, x0: Tensor, ts: Vec<f64>, cond: Dit.Condition, other: Dit.Condition,
+    noise: (i: i64) => Tensor, progress: (stage: string, step: i64, total: i64) => bool
+): Tensor throws string {
+    let x = x0; const steps = ts.length - 1;
+    const v = (y: Tensor, t: f64): Tensor throws string => velocity(m, r, y, t, cond, other);
+    let previous: Vec<Tensor> = []; let t0 = 0.0;
+    const logSnr = (t: f64): f64 => Math.log(Math.max(1 - t, 1.0e-10) / Math.max(t, 1.0e-10));
+    for (const i of range(0, steps)) {
+        if (!progress("sample", i, steps)) { throw Hosting.CANCELLED; }
+        const t = ts[i]; const next = ts[i + 1];
+        if (r.sampler === "euler") { x = sum([x, v(x, t)], [1.0, next - t]); continue; }
+        if (r.sampler === "rk4") {
+            const dt = next - t; const k1 = v(x, t); const k2 = v(sum([x, k1], [1.0, dt / 2]), t + dt / 2);
+            const k3 = v(sum([x, k2], [1.0, dt / 2]), t + dt / 2); const k4 = v(sum([x, k3], [1.0, dt]), Math.max(next, 1.0e-5));
+            x = sum([x, k1, k2, k3, k4], [1.0, dt / 6, dt / 3, dt / 3, dt / 6]); continue;
+        }
+        const denoised = sum([x, v(x, t)], [1.0, -t]);
+        if (r.sampler === "pingpong") { x = sum([denoised, noise(i)], [1 - next, next]); continue; }
+        // DPM-Solver++ for rectified flow: second order once a step is behind, first at the ends.
+        const coeff = (1 - next) * (next - t) / (Math.max(1 - next, 1.0e-10) * Math.max(t, 1.0e-10));
+        const scale = next / Math.max(t, 1.0e-10);
+        if (previous.length > 0 && next !== 0) {
+            const rr = (logSnr(t) - logSnr(t0)) / (logSnr(next) - logSnr(t));
+            x = sum([x, denoised, previous[0]], [scale, -coeff * (1 + 1 / (2 * rr)), coeff / (2 * rr)]);
+        } else { x = sum([x, denoised], [scale, -coeff]); }
+        previous = [denoised]; t0 = t;
+    }
+    return x;
+}
+
+/** The latent of the audio file at `path`, `samples` long (cut or padded with silence). */
+function latentOf(m: Engine, ffmpeg: string, path: string, samples: i64): Vec<f32> throws string {
+    const wave = Audio.stereo(ffmpeg, path, RATE, f64(samples) / f64(RATE), true);
+    let out: Vec<f32> = new Array(2 * samples).fill(0.0);
+    for (const i of range(0, Math.minI64(wave.length, 2 * samples))) { out[i] = wave[i]; }
+    return m.ae.encode(out);
+}
+
+export function service(folder: string, loras: string): Service {
+    return Hosting.service("Stable Audio 3 Medium", [{ id: MODEL, operation: "audio.generate" }], 1, [],
+        h => load(folder, loras, h.gpu),
+        h => W.executor((m: mut Engine, worker, work): Vec<string> throws W.Failure => {
+            const r = request(work.input, m.loras);
+            const ffmpeg = h.place.ffmpeg;
+            const progress = Hosting.reporting(worker, work);
+            const initPath = W.inputPath(Hosting.field(work.input, ["init_audio", "audio"]));
+            const inpaintPath = W.inputPath(Hosting.field(work.input, ["inpaint_audio"]));
+            let names: Vec<string> = [];
+            try {
+                if (!progress("condition", 0, 1)) { return []; }
+                withLoras(m, r.loras);
+                const s = size(r.seconds, r.padding); const n = s.valid;
+                // Inpainting: 1 keeps the source, 0 makes; past the song's seconds 0. Read at each latent's first sample.
+                let mask: Vec<f32> = new Array(n).fill(0.0); let masked: Vec<f32> = new Array(n * 256).fill(0.0);
+                if (inpaintPath !== undefined) {
+                    const source = latentOf(m, ffmpeg, inpaintPath!, s.samples);
+                    const end = i64(r.seconds * f64(RATE));
+                    for (const i of range(0, n)) {
+                        const at = i * HOP; let keep = r.starts.length > 0 && at < end;
+                        for (const j of range(0, r.starts.length)) {
+                            if (at >= i64(r.starts[j] * f64(RATE)) && at < i64(r.ends[j] * f64(RATE))) { keep = false; }
+                        }
+                        mask[i] = keep ? 1.0 : 0.0;
+                        if (keep) { for (const c of range(0, 256)) { masked[i * 256 + c] = source[i * 256 + c]; } }
+                    }
+                }
+                let local: Vec<f32> = new Array(n * 257).fill(0.0);
+                for (const i of range(0, n)) {
+                    local[i * 257] = mask[i];
+                    for (const c of range(0, 256)) { local[i * 257 + 1 + c] = masked[i * 256 + c]; }
+                }
+                const tokens = m.text.condition(r.prompt, r.seconds, false);
+                const cond = m.dit.condition(tokens[0], tokens[1], T.fromData([n, 257], local));
+                let other = cond;
+                if (r.cfg !== 1.0) {
+                    other = r.negative !== "" ? m.dit.recontext(cond, m.text.condition(r.negative, r.seconds, true)[0])
+                        : m.dit.recontext(cond, T.zeros([Text.TOKENS + 1, 768]));
+                }
+                // init_audio: the latent mixed with the noise at its level, the schedule from there.
+                let init: Vec<f32> = [];
+                if (initPath !== undefined) { init = latentOf(m, ffmpeg, initPath!, s.samples).slice(0, n * 256); }
+                const sigma = init.length > 0 ? r.noise : 1.0;
+                const ts = schedule(r.steps, sigma, r.shift);
+                const first = Audio.seed(r.seed);
+                for (const b of range(0, r.batch)) {
+                    const keys = Random.key(first + u64(b)).split(r.steps + 1);
+                    const gpu = m.gpu;
+                    const noise = (i: i64): Tensor => Random.normal(keys[i], [n, 256]).on(gpu);
+                    let x = noise(0);
+                    if (init.length > 0) { x = sum([T.fromData([n, 256], init).on(gpu), x], [1 - sigma, sigma]); }
+                    const latent = sample(m, r, x, ts, cond, other, (i: i64): Tensor => noise(i + 1), progress);
+                    if (!progress("decode", b, r.batch)) { return names; }
+                    let wave = m.ae.decode(latent.flat());
+                    const keep = Math.minI64(wave.length, 2 * i64(r.seconds * f64(RATE)));
+                    wave = wave.slice(0, keep);
+                    for (const i of range(0, keep)) { wave[i] = Math.max(-1.0, Math.min(1.0, f64(wave[i]))); }
+                    names.push(Hosting.kept(work, `audio-${b + 1}.${r.format}`, Audio.file(wave, RATE, r.format, ffmpeg)));
+                }
+            } catch (why: Error) { throw Hosting.failure(why.message, "Stable Audio 3"); }
+            return names;
+        })
+    );
+}

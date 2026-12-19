@@ -1,0 +1,465 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/motionbricks/model: NVIDIA's MotionBricks (MotionBricks-SOMA-RP-v1), a person's motion between poses:
+// from four frames so far and up to four target frames, the frames between them, 24 to 64 at 30 a second, as
+// NVlabs/motionbricks computes it. A token is 4 frames. The root model reads the eight frames and picks how many
+// tokens the motion takes (6 to 16) and the root's path; the pose model (a transformer of 16 layers) picks each
+// token's codes (5 heads of 16) in one step; the VQ-VAE's decoder turns the codes into frames, held to the given
+// frames. Many motions run in one batch. The frames are SOMA's features (@vok/ai/models/soma), as ARDY's are.
+import * as Npy from "vok/npy";
+import * as Math from "vok/math";
+import * as Memory from "vok/memory";
+import {Gpu, Recording} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import {Tensor} from "../../tensor/core.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Encoder from "../../netops/encoder.vok";
+import {Affine, Layer} from "../../netops/encoder.vok";
+import * as Weights from "../../weights.vok";
+import * as Soma from "../soma.vok";
+import {REP, J, TURNS, PLACES, placed} from "../soma.vok";
+import {Frames} from "vok/retarget";
+import {Rotation, NO_ROTATION, times, inverted, toward, add, sub, scale} from "vok/geometry";
+
+/** A token's frames. */
+export const TOKEN: i64 = 4;
+/** The frames given: four so far, then four targets. */
+export const SLOTS: i64 = 8;
+/** The fewest tokens of a motion. */
+export const FEWEST: i64 = 6;
+/** The most tokens of a motion. */
+export const MOST: i64 = 16;
+/** The checkpoint's folder (in nvidia/MotionBricks), and its three parts. */
+export const FOLDER = "soma/soma-v6-nova-4n8g-ea43dd8-fp32-v1";
+const PARTS = ["mmm-v6-soma-pose", "mmm-v6-soma-root", "vqvae-v6-soma"];
+/** The width of a pose given (the root's height, 29 joints' places, 30 rotations: 268), of a local root (heading
+ * rate, x and z velocity, height) and of a frame of the local features (365: the local root, then the body). */
+const POSE: i64 = 268; const LOCAL: i64 = 4; const BODY: i64 = 361;
+/** A slot as a batch's stages read it: its global root (5), whether it gives it, its pose (POSE), whether. */
+const GIVEN: i64 = 5 + 1 + POSE + 1;
+/** The codes: heads, codes a head (and the mask code after them), a code's width. */
+const HEADS: i64 = 5; const CODES: i64 = 16; const CODE: i64 = 32;
+/** The products: F16 on matrix cores, sums in F32 (as the reference's mixed FP16 export; the motion stays within 1 mm
+ * of F32's on a walk, and its token counts the same). */
+const COMPUTE = TensorCore.F16;
+/** The heading the last frame so far is turned to before the model reads the frames (+x, as the reference's engine). */
+const FACING: f64 = Math.PI / 2.0;
+
+/** MotionBricks on a GPU: its weights by name ("pose.", "root.", "vq." and the checkpoint's names after mmm_net. or
+ * pose_net.), the root model's and the pose model's layers, the codebook ([HEADS CODES + 1, CODE], a zero row last), the pose model's
+ * embedding of a token of mask codes (a token's 4 frames x 160) and the statistics of the features (global root 5,
+ * local root 4, body 361), and the recorded stages of its batches (Bricks.staged). */
+export type Bricks = { gpu: Gpu; w: Map<string, Tensor>; shared: Vec<Layer>; rootTokens: Vec<Layer>; poseLayers: Vec<Layer>;
+    codes: Tensor; masked: Tensor; mean: Vec<f64>; scale: Vec<f64>; stages: Ref<Map<string, Stage>>; };
+/** A motion asked for: SLOTS frames of SOMA's features (REP values each, in the world: the four frames so far, then
+ * the targets), whether each slot gives its root's place and heading, its root's velocity and height, and its pose
+ * (the four frames so far give all three), and the token counts allowed (FEWEST.. MOST; none: all). */
+export type Ask = { frames: Vec<f64>; root: Vec<bool>; velocity: Vec<bool>; pose: Vec<bool>; counts: Vec<i64>; };
+/** A motion made: its frames (TOKEN x tokens, REP values each, in the world). Its first token's frames are the frames
+ * so far, its last token's the targets. */
+export type Made = { frames: Vec<f64>; tokens: i64; };
+
+// ---- Loading ------------------------------------------------------------------------------------------------------
+/** MotionBricks of `folder` (FOLDER of nvidia/MotionBricks: its three parts' checkpoints and statistics) on `gpu`. */
+export function load(folder: string, gpu: Gpu): Bricks throws string {
+    let w = new Map<string, Tensor>();
+    const prefixes = ["pose.", "root.", "vq."]; const inner = ["mmm_net.", "mmm_net.", "pose_net."];
+    for (const k of range(0, 3)) {
+        const path = `${folder}/${PARTS[k]}-nova-4n8g-ea43dd8-fp32-v1/version_0/checkpoints/model-step=1500000.safetensors`;
+        const kept = (n: string): string => n.startsWith(inner[k]) && !n.includes("motion_rep") && !n.includes(".encoder.")
+            ? `${prefixes[k]}${n.slice(inner[k].length, n.length)}` : "";
+        for (const [name, t] of Weights.load(path, gpu, kept)) { w.set(name, t); }
+    }
+    const at = (n: string): Tensor throws string => { const t = w.get(n); if (t === undefined) { throw `${folder}: MotionBricks has no ${n}`; } return t!; };
+    const stats = (file: string): Vec<f64> throws string => {
+        const path = `${folder}/${PARTS[0]}-nova-4n8g-ea43dd8-fp32-v1/version_0/stats/motion/${file}`;
+        return Npy.npyF32(sys.readFile(path).mapErr(e => `${path}: ${e.message()}`)!).map(v => f64(v));
+    };
+    let m: Bricks = {
+        gpu, w,
+        shared: Encoder.layers(w, "root._shared_transformer_model.layers", 6, 16, false, COMPUTE),
+        rootTokens: Encoder.layers(w, "root._root_token_transformer_model.layers", 2, 16, false, COMPUTE),
+        poseLayers: Encoder.layers(w, "pose._transformer_model.layers", 16, 16, false, COMPUTE),
+        codes: TensorCore.concat([at("vq.quantizer.vq._codebook.embed").reshape([HEADS * CODES, CODE]), TensorCore.zeros([1, CODE]).on(gpu)], 0),
+        masked: at("pose._pose_token_emb.weight"),
+        mean: stats("mean.npy"), scale: stats("std.npy").map(s => Math.sqrt(s * s + 1.0e-5)), stages: Memory.create(new Map<string, Stage>())
+    };
+    // A token of mask codes (code CODES of each head) as the pose model embeds it: the same at every place.
+    let ids: Vec<i64> = [];
+    for (const h of range(0, HEADS)) { ids.push(h * (CODES + 1) + CODES); }
+    m.masked = m.mlp("pose._proj_pose_token_emb", at("pose._pose_token_emb.weight").take(ids).reshape([1, HEADS * CODE])).reshape([TOKEN, 160]);
+    return m;
+}
+
+// ---- Layers -------------------------------------------------------------------------------------------------------
+function Bricks.at(self: Bricks, n: string): Tensor { return self.w.get(n)!; }
+function Bricks.linear(self: Bricks, n: string, x: Tensor): Tensor {
+    return ({ w: self.at(`${n}.weight`), b: self.at(`${n}.bias`), compute: COMPUTE } as Affine).of(x);
+}
+function leaky(x: Tensor): Tensor { return x.maximum(x.mul(0.01)); }
+/** FCBlock `n` of rows x: two linears, each with a leaky ReLU, then the projection. */
+function Bricks.mlp(self: Bricks, n: string, x: Tensor): Tensor {
+    return self.linear(`${n}.forward_projection`, leaky(self.linear(`${n}.fc_layers.1`, leaky(self.linear(`${n}.fc_layers.0`, x)))));
+}
+/** Convolution `n` (width 3, or 1) of rows x (time first) with `dilation`. */
+function Bricks.conv(self: Bricks, n: string, x: Tensor, sequences: i64, dilation: i64 = 1): Tensor {
+    const w = self.at(`${n}.weight`);
+    return Conv.conv1d(x.contiguous(), w, [self.at(`${n}.bias`)], 1, w.shape[2] === 1 ? 0 : dilation, dilation, COMPUTE, sequences);
+}
+/** Values from the host in `shape`, as a stage's input. */
+function given(shape: Vec<i64>, values: Vec<f64>): Tensor {
+    let data: Vec<f32> = [];
+    for (const v of values) { data.push(v); }
+    return TensorCore.fromData(shape, data);
+}
+/** A stage of a batch's GPU work at its shapes: its inputs from the host (written into these tensors before each
+ * replay), the tensors it gives and the recording of its kernels (Gpu.record). */
+type Stage = { inputs: Vec<Tensor>; outputs: Vec<Tensor>; recording: Option<Recording>; };
+/** The most shapes whose recordings Bricks.staged keeps. */
+const STAGES: i64 = 64;
+/** Whether each input of INPUTS from another stage is where the recording read it (RECORDED: its address and offset). */
+function sameDevice(recorded: Vec<Tensor>, inputs: Vec<Tensor>): bool {
+    for (const i of range(0, inputs.length)) {
+        const x = inputs[i];
+        if (!x.isHost() && (x.address() !== recorded[i].address() || x.offset() !== recorded[i].offset())) { return false; }
+    }
+    return true;
+}
+/** Stage `name`: `work` of `inputs` (from the host, else the outputs of another stage, read where they are). Its first
+ * run at these shapes compiles and tunes its kernels, the second records them, and the next ones replay them, the host
+ * inputs written first: a batch's thousand launches as four. A replay reads another stage's outputs where they were
+ * recorded, so an input from another stage at another place records the stage again (sameDevice): the key alone held
+ * only while each producer's new outputs also changed its consumers' shapes. The outputs are the stage's own until it
+ * runs again. */
+function Bricks.staged(self: Bricks, name: string, inputs: Vec<Tensor>, work: (x: Vec<Tensor>) => Vec<Tensor>): Vec<Tensor> {
+    let key = name;
+    for (const x of inputs) { key = `${key} ${x.shape.map(d => `${d}`).join("x")}`; }
+    const known = Memory.load(self.stages).get(key);
+    if (known !== undefined && known!.recording !== undefined && sameDevice(known!.inputs, inputs)) {
+        for (const i of range(0, inputs.length)) { if (inputs[i].isHost()) { known!.inputs[i].assign(inputs[i]); } }
+        self.gpu.replay(known!.recording!);
+        return known!.outputs;
+    }
+    const placed = inputs.map(x => x.isHost() ? TensorCore.placedOn(x, self.gpu) : x);
+    if (known === undefined || self.gpu.profiling()) {
+        if (known === undefined) {
+            let all = Memory.load(self.stages);
+            // At STAGES shapes the oldest goes, its recording with it: batches of every size come and go.
+            if (all.size() >= STAGES) {
+                for (const old of all.keys()) {
+                    const r = all.get(old)!.recording;
+                    if (r !== undefined) { self.gpu.release(r); }
+                    all.delete(old); break;
+                }
+            }
+            all.set(key, { inputs: [], outputs: [], recording: undefined });
+            Memory.store(self.stages, all);
+        }
+        return work(placed);
+    }
+    // A stage recorded again (its inputs moved) frees the recording it replaces.
+    if (known!.recording !== undefined) { self.gpu.release(known!.recording!); }
+    const none: Vec<Tensor> = [];
+    const out = Memory.create(none);
+    const r = self.gpu.record((): void => { Memory.store(out, work(placed)); }, `MotionBricks ${name}`);
+    self.gpu.replay(r);
+    let all = Memory.load(self.stages); all.set(key, { inputs: placed, outputs: Memory.load(out), recording: r });
+    Memory.store(self.stages, all);
+    return Memory.load(out);
+}
+/** Rows x, each kept where `on` (one tensor [rows, 1] of 1 and 0) is 1, else `other`'s ([rows or 1, width]). */
+function chosen(x: Tensor, on: Tensor, other: Tensor): Tensor {
+    const shape = x.shape; const keep = on.expand(shape);
+    const off = other.shape[0] === shape[0] ? other : other.expand(shape);
+    return x.mul(keep).add(off.mul(keep.mul(-1.0).add(1.0)));
+}
+/** Rows x times `mask` ([rows, 1]). */
+function masked(x: Tensor, mask: Tensor): Tensor { return x.mul(mask.expand(x.shape)); }
+/** Rows x, each twice (nearest upsampling of time). */
+function doubled(x: Tensor): Tensor {
+    const r = x.shape[0]; const c = x.shape[1];
+    return x.reshape([r, 1, c]).expand([r, 2, c]).contiguous().reshape([2 * r, c]);
+}
+/** DoubleCondDecoder `n` (2 upsamplings, 4 residual blocks each) of b motions' tokens x ([b t, in], t tokens each; tokens past a motion's
+ * end zero) with each frame's target (`target`, [b 4 t, width], kept where `has` is 1) and external features
+ * (`external`, [b 4 t, width]); `masks`, of the tokens, the half tokens and the frames ([rows, 1] each). */
+function Bricks.decoded(self: Bricks, n: string, b: i64, x: Tensor, target: Tensor, has: Tensor, external: Tensor, masks: Vec<Tensor>): Tensor {
+    let h = self.conv(`${n}.model.0`, masked(x, masks[0]), b).relu();
+    for (const i of range(0, 2)) {
+        const per = i === 0 ? TOKEN : TOKEN / 2; const rows = h.shape[0]; const width = h.shape[1];
+        const t = self.linear(`${n}.target_cond_blocks.${2 * i}`, target).relu();
+        h = chosen(t, has, h.reshape([rows * per, width / per])).reshape([rows, width]);
+        const e = external.reshape([rows, per * external.shape[1]]);
+        h = self.linear(`${n}.external_cond_blocks.${2 * i}`, TensorCore.concat([h, e], 1)).relu();
+        const dilations = [27, 9, 3, 1];
+        for (const d of range(0, 4)) {
+            const block = `${n}.model.${i + 2}.0.model.${d}`;
+            const x0 = masked(h, masks[i]);
+            const a = self.conv(`${block}.conv1`, masked(x0.relu(), masks[i]), b, dilations[d]);
+            h = masked(self.conv(`${block}.conv2`, masked(a.relu(), masks[i]), b).add(x0), masks[i]);
+        }
+        h = self.conv(`${n}.model.${i + 2}.2`, masked(doubled(h), masks[i + 1]), b);
+    }
+    h = self.conv(`${n}.model.4`, masked(h, masks[2]), b).relu();
+    return masked(self.conv(`${n}.model.6`, masked(h, masks[2]), b), masks[2]);
+}
+
+// ---- The features -------------------------------------------------------------------------------------------------
+/** Feature k of the statistics (global root 0.., local root 5.., body 9..) normalized and back. */
+function Bricks.norm(self: Bricks, k: i64, v: f64): f64 { return (v - self.mean[k]) / self.scale[k]; }
+function Bricks.raw(self: Bricks, k: i64, v: f64): f64 { return v * self.scale[k] + self.mean[k]; }
+function wrapped(a: f64): f64 { return Math.atan2(Math.sin(a), Math.cos(a)); }
+/** An ask as the networks read it: each slot's global root (5), local root (4) and pose (POSE), normalized, and
+ * whether it holds each and any; how the frames were placed (turned by `turn`, then moved by (ox, oz) back to the
+ * world); the first frame's place and heading that the motion is made from; the targets' heights. */
+type Encoded = { global: Vec<f64>; local: Vec<f64>; pose: Vec<f64>; hasGlobal: Vec<f64>; hasLocal: Vec<f64>; hasPose: Vec<f64>;
+    hasFrame: Vec<f64>; turn: f64; ox: f64; oz: f64; refX: f64; refZ: f64; refHeading: f64; heights: Vec<f64>; };
+/** Ask `a` encoded: its frames placed so the last frame so far stands at the origin facing FACING (the model's
+ * reference engine's way), each slot's root velocity its change to the next slot (none for the last frame so far and
+ * the last target), then centered on the first frame. */
+function Bricks.encoded(self: Bricks, a: Ask): Encoded throws string {
+    if (a.frames.length !== SLOTS * REP || a.root.length !== SLOTS || a.velocity.length !== SLOTS || a.pose.length !== SLOTS) {
+        throw `a motion asked for needs ${SLOTS} frames of ${REP} features and their marks`;
+    }
+    const last = (TOKEN - 1) * REP;
+    const turn = Math.atan2(a.frames[last + 4], a.frames[last + 3]) - FACING;
+    const ox = a.frames[last]; const oz = a.frames[last + 2];
+    const f = placed(placed(a.frames, 0.0, -ox, -oz), -turn, 0.0, 0.0);
+    const heading = (s: i64): f64 => Math.atan2(f[s * REP + 4], f[s * REP + 3]);
+    const refX = f[0]; const refZ = f[2]; const refHeading = heading(0);
+    let e: Encoded = { global: [], local: [], pose: [], hasGlobal: [], hasLocal: [], hasPose: [], hasFrame: [], turn, ox, oz, refX, refZ, refHeading, heights: [] };
+    for (const s of range(0, SLOTS)) {
+        const at = s * REP; const next = s === TOKEN - 1 ? s : Math.minI64(s + 1, SLOTS - 1); const to = next * REP;
+        const root = [f[at] - refX, f[at + 1], f[at + 2] - refZ, Math.cos(heading(s)), Math.sin(heading(s))];
+        for (const k of range(0, 5)) { e.global.push(self.norm(k, root[k])); }
+        const local = [wrapped(heading(next) - heading(s)) * Soma.FPS, (f[to] - f[at]) * Soma.FPS, (f[to + 2] - f[at + 2]) * Soma.FPS, f[at + 1]];
+        for (const k of range(0, LOCAL)) { e.local.push(self.norm(5 + k, local[k])); }
+        e.pose.push(self.norm(8, f[at + 1]));
+        for (const k of range(0, POSE - 1)) { e.pose.push(self.norm(9 + k, f[at + PLACES + k])); }
+        const on = (b: bool): f64 => b || s < TOKEN ? 1.0 : 0.0;
+        e.hasGlobal.push(on(a.root[s])); e.hasLocal.push(on(a.velocity[s])); e.hasPose.push(on(a.pose[s]));
+        e.hasFrame.push(Math.max(e.hasGlobal[s], Math.max(e.hasLocal[s], e.hasPose[s])));
+        if (s >= TOKEN) { e.heights.push(f[at + 1]); }
+    }
+    return e;
+}
+/** Rows 0 .. n of the sinusoid table `embed` ([MOST, 1, width]). */
+function positions(embed: Tensor, n: i64): Tensor { return embed.reshape([MOST, embed.shape[2]]).rows(0, n).contiguous(); }
+
+// ---- A batch ------------------------------------------------------------------------------------------------------
+/** The motions of `asks`, in one batch. */
+export function Bricks.made(self: Bricks, asks: Vec<Ask>): Vec<Made> throws string {
+    const b = asks.length;
+    if (b === 0) { return []; }
+    let e: Vec<Encoded> = [];
+    for (const a of asks) { e.push(self.encoded(a)); }
+    const flat = (pick: (x: Encoded) => Vec<f64>): Vec<f64> => { let o: Vec<f64> = []; for (const x of e) { for (const v of pick(x)) { o.push(v); } } return o; };
+    const column = (v: Vec<f64>): Tensor => given([v.length, 1], v);
+
+    // The root model: how many tokens each motion takes. The stage also gives the slots' embeddings, the frames'
+    // (the no-frame embedding where a slot gives no frame) and the pose model's (the mask token's where a slot gives no
+    // pose).
+    const none = self.at("root._conv_no_frame_emb").reshape([1, 512]);
+    const counted = self.staged("count", [given([b * SLOTS, POSE], flat(x => x.pose)), column(flat(x => x.hasPose)),
+        given([b * SLOTS, LOCAL], flat(x => x.local)), column(flat(x => x.hasLocal)), given([b * SLOTS, 5], flat(x => x.global)),
+        column(flat(x => x.hasGlobal)), column(flat(x => x.hasFrame))], (x: Vec<Tensor>): Vec<Tensor> => {
+        const lp = chosen(self.linear("root._proj_local_pose", x[0]), x[1], self.at("root._no_local_pose_emb").reshape([1, 256]));
+        const lr = chosen(self.linear("root._proj_local_root_value", x[2]), x[3], self.at("root._no_local_root_emb").reshape([1, 64]));
+        const gr = chosen(self.linear("root._proj_global_root_value", x[4]), x[5], self.at("root._no_global_root_emb").reshape([1, 64]));
+        const joined = TensorCore.concat([lp, lr, gr], 1).reshape([b, SLOTS, 384]);
+        const half = (k: i64, n: string): Tensor => self.mlp(n, joined.slice(1, k * TOKEN, (k + 1) * TOKEN).contiguous().reshape([b * TOKEN, 384])).reshape([b, TOKEN, 512]);
+        const frameEmb = TensorCore.concat([half(0, "root._proj_start_input"), half(1, "root._proj_end_input")], 1);
+        const slots = frameEmb.add(self.at("root._input_position_emb.weight").reshape([1, SLOTS, 512]).expand([b, SLOTS, 512])).contiguous();
+        const masked = MOST - FEWEST + 2;
+        const time = self.at("root._proj_input_num_tokens.weight").rows(masked, masked + 1).reshape([1, 1, 512]).expand([b, 1, 512]);
+        const first = Encoder.through(self.shared, TensorCore.concat([time, slots], 1).contiguous().reshape([b * (SLOTS + 1), 512]), b, SLOTS + 1);
+        const logits = self.linear("root._proj_num_token_output_logit", first.reshape([b, SLOTS + 1, 512]).slice(1, 0, 1).contiguous().reshape([b, 512]));
+        const frames = TensorCore.concat([chosen(frameEmb.contiguous().reshape([b * SLOTS, 512]), x[6], none), none], 0);
+        const poses = TensorCore.concat([chosen(self.linear("pose._proj_local_pose", x[0]), x[1],
+            self.masked.reshape([1, TOKEN * 160]).expand([2 * b, TOKEN * 160]).contiguous().reshape([2 * b * TOKEN, 160])), self.masked], 0);
+        // What each slot gives (its global root, whether, its pose, whether), and a row of nothing after them.
+        const given = TensorCore.concat([x[4], x[5], x[0], x[1]], 1);
+        return [logits, slots, frames, poses, TensorCore.concat([given, TensorCore.zeros([1, GIVEN]).on(self.gpu)], 0)];
+    });
+    const logits = counted[0].values();
+    let counts: Vec<i64> = [];
+    for (const i of range(0, b)) {
+        let best: i64 = -1;
+        for (const c of range(0, MOST - FEWEST + 1)) {
+            if (asks[i].counts.length > 0 && !asks[i].counts.includes(FEWEST + c)) { continue; }
+            if (best < 0 || logits[i * (MOST - FEWEST + 2) + c] > logits[i * (MOST - FEWEST + 2) + best]) { best = c; }
+        }
+        if (best < 0) { throw `a motion allows no token count from ${FEWEST} to ${MOST}`; }
+        counts.push(FEWEST + best);
+    }
+    const fewer = given([b], counts.map(n => f64(n - FEWEST)));
+    // The tokens of each motion in the batch's stages: its longest motion's.
+    let span: i64 = 0;
+    for (const n of counts) { span = Math.maxI64(span, n); }
+
+    // The decoders' batch: each motion span tokens (4 span frames), past its count empty.
+    let tokenMask: Vec<f64> = [];
+    for (const i of range(0, b)) { for (const k of range(0, span)) { tokenMask.push(k < counts[i] ? 1.0 : 0.0); } }
+    const repeated = (v: Vec<f64>, k: i64): Vec<f64> => { let o: Vec<f64> = []; for (const x of v) { for (const r of range(0, k)) { o.push(x); } } return o; };
+    const masks = [column(tokenMask), column(repeated(tokenMask, 2)), column(repeated(tokenMask, 4))];
+    // A frame of a motion: the slot it holds (frames 0..3 the frames so far, the last token's the targets), else -1.
+    const slotOf = (i: i64, f: i64): i64 => f < TOKEN ? f : (f >= TOKEN * (counts[i] - 1) && f < TOKEN * counts[i] ? f - TOKEN * (counts[i] - 2) : -1);
+    // For each frame of a motion, the row of a table of the slots' rows (b SLOTS) and more after them: its slot's, else
+    // b SLOTS + `other(f)`.
+    const bySlot = (other: (f: i64) => i64): Tensor => {
+        let ids: Vec<f64> = [];
+        for (const i of range(0, b)) {
+            for (const f of range(0, TOKEN * span)) { const s = slotOf(i, f); ids.push(f64(s < 0 ? b * SLOTS + other(f) : i * SLOTS + s)); }
+        }
+        return given([b * TOKEN * span], ids);
+    };
+
+    // The root tokens of every motion's path in one batch (after its count's token and the eight slots, span places,
+    // each motion's past its count unseen), then its root in each frame.
+    const frameIds = bySlot(f => 0);
+    const roots = self.staged("path", [fewer, column(counts.map(n => f64(SLOTS + 1 + n))), counted[4], frameIds,
+        masks[0], masks[1], masks[2], counted[1], counted[2]], (x: Vec<Tensor>): Vec<Tensor> => {
+        const target = x[2].takeAt(x[3]);
+        const middle = self.at("root._middle_token_emb.weight").takeAt(x[0]).reshape([b, 1, 512]);
+        const places = positions(self.at("root._position_emb.embed"), span).reshape([1, span, 512]).expand([b, span, 512]);
+        const seq = SLOTS + 1 + span;
+        const path = Encoder.through(self.rootTokens, TensorCore.concat([middle, x[7].reshape([b, SLOTS, 512]), places], 1).contiguous()
+            .reshape([b * seq, 512]), b, seq, false, x[1]).reshape([b, seq, 512]).slice(1, SLOTS + 1, seq).contiguous();
+        return [self.decoded("root._conv_output", b, path.reshape([b * span, 512]), target.slice(1, 0, 5).contiguous(), target.slice(1, 5, 6).contiguous(),
+            x[8].takeAt(x[3]), [x[4], x[5], x[6]])];
+    })[0].values();
+    const rootAt = (i: i64, f: i64, k: i64): f64 => roots[((i * TOKEN * span) + f) * 5 + k];
+
+    // Each motion's local root (heading rate, velocity, height) from its path; its last frame's as given.
+    const frames = TOKEN * span;
+    let locals: Vec<Vec<f64>> = [];
+    for (const i of range(0, b)) {
+        const end = TOKEN * counts[i];
+        let raw: Vec<f64> = [];
+        for (const f of range(0, frames)) { for (const k of range(0, 5)) { raw.push(self.raw(k, rootAt(i, f, k))); } }
+        const angle = (f: i64): f64 => Math.atan2(raw[f * 5 + 4], raw[f * 5 + 3]);
+        let l: Vec<f64> = new Array(frames * LOCAL).fill(0.0);
+        for (const f of range(0, frames)) {
+            const g = f === end - 1 ? f - 1 : f;
+            const moves = g + 1 < frames;
+            l[f * LOCAL] = moves ? wrapped(angle(g + 1) - angle(g)) * Soma.FPS : 0.0;
+            l[f * LOCAL + 1] = moves ? (raw[(g + 1) * 5] - raw[g * 5]) * Soma.FPS : 0.0;
+            l[f * LOCAL + 2] = moves ? (raw[(g + 1) * 5 + 2] - raw[g * 5 + 2]) * Soma.FPS : 0.0;
+            l[f * LOCAL + 3] = raw[f * 5 + 1];
+        }
+        for (const k of range(0, frames * LOCAL)) { l[k] = self.norm(5 + k % LOCAL, l[k]); }
+        if (e[i].hasLocal[SLOTS - 1] > 0.5) { for (const k of range(0, LOCAL)) { l[(end - 1) * LOCAL + k] = e[i].local[(SLOTS - 1) * LOCAL + k]; } }
+        locals.push(l);
+    }
+
+    // The pose model: every motion's codes in one batch, span tokens each, past its count unseen.
+    let cond: Vec<f64> = [];
+    for (const i of range(0, b)) {
+        for (const f of range(0, TOKEN * span)) { for (const k of [0, 2, 3, 4]) { cond.push(f < TOKEN * counts[i] ? rootAt(i, f, k) : 0.0); } }
+    }
+    const scores = self.staged("codes", [bySlot(f => f % TOKEN), given([b * span, 16], cond), fewer, column(counts.map(n => f64(n))), counted[3]],
+        (x: Vec<Tensor>): Vec<Tensor> => {
+        const pose = x[4].takeAt(x[0]).reshape([b * span, 640]);
+        const root = self.linear("pose._proj_local_root_values", x[1]);
+        const count = self.at("pose._proj_num_valid_positions.weight").takeAt(x[2]).reshape([b, 1, 128]).expand([b, span, 128]).contiguous().reshape([b * span, 128]);
+        const input = self.linear("pose._proj_input.0", TensorCore.concat([pose, root, count], 1)).relu().reshape([b, span, 1024])
+            .add(positions(self.at("pose._position_emb.embed"), span).reshape([1, span, 1024]).expand([b, span, 1024])).contiguous().reshape([b * span, 1024]);
+        return [self.linear("pose._proj_pose_output_logit", Encoder.through(self.poseLayers, input, b, span, false, x[3]))];
+    })[0].values();
+    let codes: Vec<Vec<i64>> = [];
+    for (const i of range(0, b)) {
+        let c: Vec<i64> = [];
+        for (const k of range(0, counts[i])) {
+            for (const h of range(0, HEADS)) {
+                const at = ((i * span + k) * HEADS + h) * CODES; let best: i64 = 0;
+                for (const q of range(1, CODES)) { if (scores[at + q] > scores[at + best]) { best = q; } }
+                c.push(best);
+            }
+        }
+        codes.push(c);
+    }
+    // The VQ-VAE's decoder: the codes' frames (each token's codes as rows of the codebook, the zero row past its
+    // count), held to the given poses, moved as the local roots say.
+    let ids: Vec<f64> = []; let external: Vec<f64> = [];
+    for (const i of range(0, b)) {
+        const own = codes[i]; const local = locals[i];
+        for (const t of range(0, span)) {
+            for (const h of range(0, HEADS)) { ids.push(f64(t < counts[i] ? h * CODES + own[t * HEADS + h] : HEADS * CODES)); }
+        }
+        for (const f of range(0, TOKEN * span)) {
+            for (const k of [1, 2]) { external.push(f < frames ? local[f * LOCAL + k] : 0.0); }
+        }
+    }
+    const decoded = self.staged("frames", [given([b * span * HEADS], ids), counted[4], frameIds, given([b * TOKEN * span, 2], external),
+        masks[0], masks[1], masks[2]], (x: Vec<Tensor>): Vec<Tensor> => {
+        const target = x[1].takeAt(x[2]);
+        return [self.decoded("vq.decoder", b, self.codes.takeAt(x[0]).reshape([b * span, HEADS * CODE]), target.slice(1, 6, 6 + POSE).contiguous(),
+            target.slice(1, 6 + POSE, GIVEN).contiguous(), x[3], [x[4], x[5], x[6]])];
+    })[0].values();
+
+    // Each motion's frames: the local root summed into a path from the first frame (the root model's path where it
+    // keeps the targets' heights better), placed back.
+    let out: Vec<Made> = []; const mean = self.mean; const spread = self.scale;
+    for (const i of range(0, b)) {
+        const end = TOKEN * counts[i]; const width = LOCAL + BODY; const ask = e[i];
+        let m: Vec<f64> = new Array(end * REP).fill(0.0);
+        let angle = 0.0; let px = 0.0; let pz = 0.0;
+        for (const f of range(0, end)) {
+            const row = (i * TOKEN * span + f) * width;
+            if (f > 0) {
+                const prev = row - width;
+                angle += self.raw(5, decoded[prev]) / Soma.FPS; px += self.raw(6, decoded[prev + 1]) / Soma.FPS; pz += self.raw(7, decoded[prev + 2]) / Soma.FPS;
+            }
+            const at = f * REP;
+            m[at] = px; m[at + 1] = self.raw(8, decoded[row + 3]); m[at + 2] = pz; m[at + 3] = Math.cos(angle); m[at + 4] = Math.sin(angle);
+            for (let k: i64 = 0; k < BODY; k += 1) { m[at + 5 + k] = decoded[row + LOCAL + k] * spread[9 + k] + mean[9 + k]; }
+        }
+        let seen = 0.0; let offPose = 0.0; let offRoot = 0.0;
+        for (const k of range(0, TOKEN)) {
+            if (ask.hasGlobal[TOKEN + k] < 0.5) { continue; }
+            const f = end - TOKEN + k; seen += 1.0;
+            offPose += Math.abs(m[f * REP + 1] - ask.heights[k]); offRoot += Math.abs(self.raw(1, rootAt(i, f, 1)) - ask.heights[k]);
+        }
+        if (seen > 0.0 && offRoot < offPose && offPose / seen > 0.05) {
+            for (const f of range(0, end)) { for (const k of range(0, 5)) { m[f * REP + k] = self.raw(k, rootAt(i, f, k)); } }
+        }
+        for (const f of range(0, end)) {
+            const at = f * REP; const h = Math.atan2(m[at + 4], m[at + 3]) + ask.refHeading;
+            m[at] += ask.refX; m[at + 2] += ask.refZ; m[at + 3] = Math.cos(h); m[at + 4] = Math.sin(h);
+        }
+        out.push({ frames: placed(m, ask.turn, ask.ox, ask.oz), tokens: counts[i] });
+    }
+    return out;
+}
+
+// ---- Playing ------------------------------------------------------------------------------------------------------
+/** The frames to play of motion `made` made for ask `a` (vok/retarget's, of SOMA's skeleton), as the reference's
+ * engine gives them: from the last frame so far to the first target (TOKEN - 1 frames cut at each end), each joint's
+ * turn and the root's place moved by a correction that fades over the motion, so the first frame is the last frame so
+ * far and the last frame the first target (its turns where it gives a pose, its place where it gives a root). The
+ * model holds the frames given only within centimeters. */
+export function played(made: Made, a: Ask): Frames {
+    const raw = Soma.frames(made.frames);
+    const guide = Soma.frames(a.frames.slice((TOKEN - 1) * REP, (TOKEN + 1) * REP));
+    const from = TOKEN - 1; const to = TOKEN * made.tokens - (TOKEN - 1);
+    let out: Frames = { rest: raw.rest, rotations: [], roots: [], seconds: raw.seconds };
+    const n = to - from; const last = to - 1;
+    let starts: Vec<Rotation> = []; let ends: Vec<Rotation> = [];
+    for (const j of range(0, J)) {
+        starts.push(times(inverted(raw.rotations[from][j]), guide.rotations[0][j]));
+        ends.push(a.pose[TOKEN] ? times(inverted(raw.rotations[last][j]), guide.rotations[1][j]) : NO_ROTATION);
+    }
+    const startPlace = sub(guide.roots[0], raw.roots[from]);
+    const endPlace = a.root[TOKEN] ? sub(guide.roots[1], raw.roots[last]) : { x: 0.0, y: 0.0, z: 0.0 };
+    for (const f of range(0, n)) {
+        const w = n > 1 ? f64(f) / f64(n - 1) : 1.0;
+        let turns: Vec<Rotation> = [];
+        for (const j of range(0, J)) {
+            turns.push(times(times(raw.rotations[from + f][j], toward(NO_ROTATION, starts[j], 1.0 - w)), toward(NO_ROTATION, ends[j], w)));
+        }
+        out.rotations.push(turns);
+        out.roots.push(add(raw.roots[from + f], add(scale(startPlace, 1.0 - w), scale(endPlace, w))));
+    }
+    return out;
+}

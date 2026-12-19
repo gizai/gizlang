@@ -1,0 +1,2115 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/models/qwen4/hc: Qwen4 hyper-connection residual stream normalization, projection, mixing, injection,
+// and multi-GPU handoff.
+import {base64Encode} from "vok/text";
+import {F8, GROUP, NV4, roundUp} from "../../../quant.vok";
+import {loadQuad} from "../../../netops/rows.vok";
+import * as TileIr from "../../../tile/ir.vok";
+import * as Tile from "../../../tile/launch.vok";
+import {image} from "./images.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../../../tensor/kops.vok";
+import {
+    F8_ROW, GEMM_WARPS, GemmOut, GemmWeights, NvOut, adapted, emitNv4ChunkMma16x8, emitWordsNvChunk, gemmBlock, gemmCodes, gemmFetch, gemmLoads,
+    gemmPackNvA, gemmPackNvAE4M3, gemmPut, gemmScales, gemvF8Dot, gemvNvDot, linear, loadF8Chunk, loadNv4Chunk, mmaF8Chunk, mmaNv4Chunk, nvDotMode, nvInput,
+    nvLayout, nvModeTag, nvPut, nvScalesKernel, storeGemvSplit, usePackNvFp8, usePackNvHalfAcc, wordsNvChunk, wordsNvFetch, wordsNvPairs,
+    wordsNvStage, wordsNvXSchedule
+} from "../../gemm.vok";
+import {loadI64} from "../../kv.vok";
+import {ELEM_BF16, ELEM_F16, ELEM_NV4, HcEdgePlan, planHcEdge} from "../../plan.vok";
+import {
+    DeviceLinear, Engine, F_D, F_GD, F_H, F_HN, F_HR, F_INJ, F_M, F_O, F_TABLE, F_U, W_HID, W_X, W_X8, W_Y
+} from "../../state.vok";
+
+/** One specialization key for both the release assembler and the launch site. */
+function downKey(n: i64, k: i64, rows: i64, pdl: bool, pack: bool, hw: bool, f8: bool, splits: i64 = 8): string {
+    return `q4.d ${n} ${k} ${rows} ${pdl} ${pack} ${hw} ${f8}${splits === 8 ? "" : ` s${splits}`}`;
+}
+function upKey(
+    dim: i64, hc: i64, rank: i64, n: i64, k: i64, inject: bool, rows: i64, pdl: bool, pack: bool, hw: bool, f8: bool,
+    splits: i64 = 8
+): string {
+    return `q4.u ${dim} ${hc} ${rank} ${n} ${k} ${inject} ${rows} ${pdl} ${pack} ${hw} ${f8}${splits === 8 ? "" : ` s${splits}`}`;
+}
+
+/** Released CUDA specializations use their image. Other shapes and backends use portable IR. */
+function compiled(g: Gpu, key: string, make: () => Kernel): u64 {
+    if (g.kind === "cuda") {
+        const entry = image(g, key);
+        if (entry !== 0u) { return entry; }
+    }
+    return g.compile(key, make);
+}
+
+/** Tile IR residual stream injection: `h[r, s, c] += o[r, c] * inj[r, s]` in place (F32 or BF16 streams). */
+const INJECT_TILE = Tile.kernel((p: TileIr.Program, _args: Vec<f64>): void => {
+    const hIn = p.read(0, [1, 256]); const hOut = p.write(0, [1, 256]);
+    const o = p.read(1, [1, 256]); const inj = p.read(2, [1, 1]);
+    const c = p.id(0); const r = p.id(1); const s = p.id(2);
+    hOut.put(hIn.at([r, s, c]).add(o.at([r, c]).mul(inj.at([r, s]))), [r, s, c]);
+});
+/** Tile IR Qwen4 MTP stream combine: `h[r, s, c] = hid[r, s, c] + emb[r, c]` (F32 or BF16 streams). */
+const MTP_COMBINE_TILE = Tile.kernel((p: TileIr.Program, _args: Vec<f64>): void => {
+    const h = p.write(0, [1, 256]); const hid = p.read(1, [1, 256]); const emb = p.read(2, [1, 256]);
+    const c = p.id(0); const r = p.id(1); const s = p.id(2);
+    h.put(hid.at([r, s, c]).add(emb.at([r, c])), [r, s, c]);
+});
+
+/** Queries the declarative GraphPlanner (`planHcEdge`) for hyper-connection `hc` over `rows` rows. */
+function hcEdge(
+    e: Engine, g: Gpu, hc: Vec<i64>, rows: i64, keepU: bool, wantNvOut: bool, wantBf16Out: bool
+): HcEdgePlan {
+    const down = e.model.device[hc[1]]; const up = e.model.device[hc[2]];
+    return planHcEdge(
+        e.model.arch, e.plan, rows, e.rows, e.exact, keepU, wantNvOut, wantBf16Out,
+        down.format, down.n, down.k, down.turned, adapted(e, down), nvInput(e, g, down, rows),
+        up.format, up.k, up.turned, adapted(e, up), nvInput(e, g, up, rows)
+    );
+}
+/** Whether launchHc for `hc` over `rows` rows executes the unified 1-CTA/row hcNormNvKernel (allows fusing deferred
+ * BF16 MoE combine directly into the next layer's HC norm). */
+export function hcNormsDirect(e: Engine, g: Gpu, hc: Vec<i64>, rows: i64): bool {
+    return hcEdge(e, g, hc, rows, false, false, false).directNorm;
+}
+/** Dispatches the HC `up` projection + stream mix when `fusedUp` is not used (`smallFusedUp`, `wordFusedUp`,
+ * `packFusedUp`, or standalone `linear(up)`). Returns true when `W_Y` was already written by a fused kernel. */
+function launchHcUp(
+    e: Engine, g: Gpu, ep: HcEdgePlan, up: DeviceLinear, rows: i64, wordHalfHn: bool, halfU: bool,
+    nvMode: i64, dotTag: string, pdl: bool, pdlTag: string
+): bool {
+    const a = e.model.arch; const f = e.flash;
+    if (ep.smallFusedUp) {
+        const fusedUp4 = g.compile(`llm k_mx_u4 ${a.dim} ${a.hc} ${up.k} ${rows}${dotTag}${pdlTag}`, (): Kernel => {
+            return hcUpMixKernel(a.dim, a.hc, up.k, rows, pdl, nvMode);
+        });
+        g.launch(fusedUp4, a.dim / 16, 128, [
+            e.device.work[W_Y].address(), f.bufs[F_M].address(), f.bufs[F_HN].address(),
+            up.codes.address(), up.scales.address(), up.book.address()
+        ]);
+        return true;
+    }
+    if (ep.wordFusedUp) {
+        const bn: i64 = 48;
+        const perUnit = (a.dim / 16 + GEMM_WARPS - 1) / GEMM_WARPS;
+        const bf16Out = ep.outElem === ELEM_BF16;
+        const tag = `llm hcupmixw ${a.dim} ${a.hc} ${up.k}${wordHalfHn ? " hh" : ""}${bf16Out ? " hy" : ""}`;
+        const fused = g.compile(tag, (): Kernel => hcUpMixWordsNvKernel(a.dim, a.hc, up.k, wordHalfHn, bf16Out));
+        g.launch(fused, perUnit * ((rows + bn - 1) / bn), 32 * GEMM_WARPS, [
+            e.device.work[W_Y].address(), f.bufs[F_M].address(), f.bufs[F_HN].address(),
+            up.codes.address(), up.scales.address(), up.book.address(), u64(rows)
+        ]);
+        return true;
+    }
+    if (ep.packFusedUp) {
+        const hwNv = K.hasFp4Cvt(g.kind, g.arch);
+        const hwFp8 = g.kind === "cuda" && K.hasFp8Mma(g.kind, g.arch);
+        const fp8Pack = usePackNvFp8(g, NV4, e.exact);
+        const halfAcc = !fp8Pack && usePackNvHalfAcc(g, NV4, e.exact);
+        const bn: i64 = fp8Pack ? 64 : 32;
+        const perUnit = (a.dim / 16 + GEMM_WARPS - 1) / GEMM_WARPS;
+        const bf16Out = ep.outElem === ELEM_BF16;
+        const packTag = (hwNv ? " hw" : hwFp8 ? " f8s" : "") + (fp8Pack ? " fp8p" : halfAcc ? " h16" : "");
+        const tag = `llm hcupmixp2 ${a.dim} ${a.hc} ${up.k}${wordHalfHn ? " hh" : ""}${bf16Out ? " hy" : ""}${packTag}`;
+        const fused = g.compile(tag, (): Kernel => {
+            return hcUpMixPackNvKernel(a.dim, a.hc, up.k, wordHalfHn, bf16Out, hwNv, hwFp8, halfAcc, fp8Pack);
+        });
+        g.launch(fused, perUnit * ((rows + bn - 1) / bn), 32 * GEMM_WARPS, [
+            e.device.work[W_Y].address(), f.bufs[F_M].address(), f.bufs[F_HN].address(),
+            up.codes.address(), up.scales.address(), up.book.address(), u64(rows)
+        ]);
+        return true;
+    }
+    linear(e, g, up, f.bufs[F_M].address(), f.bufs[F_U].address(), rows, false, 0, halfU);
+    return false;
+}
+/** The activations of launchHc's `down` products as the NVFP4 input of `up`, and with `inject` the injection weights. Returns
+ * where the input lies: in W_X8, behind the mix that launchUpMix writes there. */
+function launchNvAct(e: Engine, g: Gpu, ep: HcEdgePlan, hc: Vec<i64>, rows: i64, inject: bool): u64 {
+    const m = e.model; const a = m.arch; const f = e.flash; const x8 = e.device.work[W_X8].address();
+    const down = m.device[hc[1]]; const up = m.device[hc[2]]; const pdl = e.plan.tma;
+    const behind = nvLayout(x8, e.rows, rows, a.dim).steps + u64(roundUp(2 * rows * a.dim / 16, 64));
+    const from = ep.nvFusedUp ? behind : x8;
+    const at = nvLayout(from, e.rows, rows, up.k);
+    const act = g.compile(`llm k_mx_anv ${a.hcRank} ${a.hc} ${down.n} ${up.k} ${inject}${pdl ? " pdl" : ""}`, (): Kernel => {
+        return hcActNvKernel(a.hcRank, a.hc, down.n, up.k, inject, pdl);
+    });
+    g.launch(act, rows, 32, [from, at.codes, at.words, f.bufs[F_INJ].address(), f.bufs[F_D].address(), u64(at.lines)]);
+    return from;
+}
+/** The `up` product and the mix of launchHc in one kernel (hcUpMixNvKernel): the packed activations lie at `from`, the mix
+ * goes to W_Y and, as NVFP4, to W_X8. Returns whether it wrote W_X8. */
+function launchUpMix(
+    e: Engine, g: Gpu, ep: HcEdgePlan, hc: Vec<i64>, rows: i64, map: u64, from: u64, writeY: bool
+): bool {
+    const m = e.model; const a = m.arch; const f = e.flash; const up = m.device[hc[2]]; const pdl = e.plan.tma;
+    const out = nvLayout(e.device.work[W_X8].address(), e.rows, rows, a.dim);
+    const at = nvLayout(from, e.rows, rows, up.k);
+    const emitNv = ep.outElem === ELEM_NV4; const whole = writeY || !emitNv;
+    const fused = g.compile(`llm hcupmixnv ${a.dim} ${a.hc} ${up.k} ${whole} ${emitNv}${pdl ? " pdl" : ""}`, (): Kernel => {
+        return hcUpMixNvKernel(a.dim, a.hc, up.k, whole, emitNv, pdl);
+    });
+    let args: Vec<u64> = whole ? [e.device.work[W_Y].address()] : [];
+    if (emitNv) { args.push(out.codes); args.push(out.steps); }
+    args = args.concat([
+        from, at.codes, at.words, f.bufs[F_H].address(), f.bufs[F_HN].address(), m.deviceSmall[hc[0]].address(), map,
+        up.codes.address(), up.scales.address(), up.book.address(), u64(rows), u64(at.lines)
+    ]);
+    if (emitNv) { args.push(u64(out.lines)); }
+    g.launch(fused, (rows + UP_MIX_ROWS - 1) / UP_MIX_ROWS * (a.dim / UP_MIX_COLS), 256, args);
+    if (emitNv) {
+        const steps = g.compile(`llm nvscales ${a.dim}`, (): Kernel => nvScalesKernel(a.dim));
+        g.launch(steps, rows, 256, [e.device.work[W_X8].address(), out.codes, out.words, out.steps, u64(out.lines)]);
+    }
+    return emitNv;
+}
+/** Hyper-connection hc (Hc: norm, down, up) over rows map[r] of H for `rows` rows: their mix, rotated as a linear reads it (not in a plain model),
+ * into W_Y (rows of dim), and with `inject` their injection weights into F_INJ. With `nvOut`, also quantizes the mix
+ * directly into W_X8 as NVFP4 (skipping W_Y when `!writeY`) and returns true when W_X8 was written. With
+ * `pendingExperts > 0`, fuses the previous layer's BF16 MoE combine (F_GD + F_TABLE) directly into hcNormNvKernel. */
+export function launchHc(
+    e: Engine, g: Gpu, hc: Vec<i64>, rows: i64, map: u64, inject: bool, pending: bool = false, keepU: bool = false,
+    nvOut: bool = false, writeY: bool = true, pendingExperts: i64 = 0, bf16Y: bool = false
+): bool {
+    const m = e.model; const a = m.arch; const f = e.flash; const d = m.signs[0].address();
+    const down = m.device[hc[1]]; const up = m.device[hc[2]]; const rank = a.hcRank; const turned = !a.plain;
+    const x8 = e.device.work[W_X8].address();
+    const pdl = e.plan.tma; const pdlTag = pdl ? " pdl" : "";
+    const halfH = e.plan.halfStreams; const hTag = halfH ? " bh" : "";
+    // hcActKernel writes whole blocks of GROUP inputs when rotating; plain models only need 4-wide alignment.
+    assert(turned ? up.k % GROUP === 0 : up.k % 4 === 0);
+    const ep = hcEdge(e, g, hc, rows, keepU, nvOut, bf16Y);
+    const halfHn = ep.emitNvNorm;
+    const emitFp8 = ep.emitFp8Norm;
+    const wordHalfHn = !halfHn && !emitFp8 && ep.hnElem === ELEM_BF16;
+    const halfU = ep.uElem === ELEM_BF16;
+    const skipHn = ep.skipHn;
+    const nvMode = nvDotMode(g, NV4, e.exact);
+    const dotTag = nvMode === 3 ? "" : nvMode > 0 ? nvModeTag(nvMode) : " sw";
+    const splitDown = ep.splitDown;
+    const fusedUp = ep.fusedUp;
+    const halfHnOut = ep.hnElem === ELEM_F16;
+    const mmaHc = ep.mmaHc;
+    const hcF8 = down.format === F8 && up.format === F8;
+    const f8Tag = hcF8 ? " f8" : "";
+    const packMmaHc = !mmaHc && splitDown && halfHnOut && rows >= 2 && rows <= 8 && K.hasMmaPack(g.kind, g.arch);
+    const hwFp8Hc = g.kind === "cuda" && K.hasFp8Mma(g.kind, g.arch);
+    const downSplits: i64 = g.units() > 0 && g.units() < 80 ? 4 : 8;
+    const actSplits: i64 = mmaHc ? 1 : downSplits;
+    const hrBase = f.bufs[F_HR].address();
+    const xCodesBytes = roundUp(rows * a.hc * (a.dim / 64) * 32, 64);
+    const xBlkBytes = roundUp(rows * a.hc * (a.dim / 16), 64);
+    const xBlk = hrBase + u64(xCodesBytes);
+    const xSc = xBlk + u64(xBlkBytes);
+    if (((halfHn || emitFp8) && (pendingExperts === 0 || a.dim <= 4096)) || (wordHalfHn && pendingExperts > 0 && a.dim <= 4096)) {
+        const emitNv = halfHn;
+        const at = emitNv ? nvLayout(x8, e.rows, rows, down.k) : { codes: 0u, words: 0u, steps: 0u, lines: 0 };
+        const fp8Values = emitFp8 ? x8 + u64(roundUp(4 * e.rows, 16)) : 0u;
+        const exTag = pendingExperts > 0 ? ` ex${pendingExperts}` : "";
+        const qTag = emitNv ? "" : emitFp8 ? " f8" : " plain";
+        const normed = g.compile(`llm k_mx_nnv ${a.dim} ${a.hc} ${a.eps} ${pending}${pdlTag}${hTag}${skipHn ? " rs" : " bf16"}${qTag}${exTag}`, (): Kernel => {
+            return hcNormNvKernel(a.dim, a.hc, a.eps, pending, pdl, true, halfH, skipHn, pendingExperts, emitNv, emitFp8);
+        });
+        let args: Vec<u64> = [f.bufs[F_HN].address()];
+        if (emitNv) { args.push(x8); args.push(at.codes); args.push(at.words); }
+        else if (emitFp8) { args.push(x8); args.push(fp8Values); }
+        args.push(f.bufs[F_H].address()); args.push(m.deviceSmall[hc[0]].address()); args.push(map);
+        if (pendingExperts > 0) {
+            args.push(f.bufs[F_GD].address()); args.push(f.bufs[F_TABLE].address()); args.push(f.bufs[F_INJ].address());
+        } else if (pending) {
+            args.push(f.bufs[F_O].address()); args.push(f.bufs[F_INJ].address());
+        }
+        if (emitNv) { args.push(u64(at.lines)); }
+        g.launch(normed, rows, 256, args);
+        if (emitNv || emitFp8) {
+            linear(e, g, down, x8, f.bufs[F_D].address(), rows, false);
+        } else {
+            linear(e, g, down, f.bufs[F_HN].address(), f.bufs[F_D].address(), rows, false, 0, false, false, 0, false, true);
+        }
+    } else {
+        const zeroDn = mmaHc ? down.n : 0;
+        const normed = g.compile(`llm k_mx_n ${a.dim} ${a.hc} ${a.eps} ${turned} ${pending}${hTag}${wordHalfHn ? " bf16" : halfHnOut ? " f16" : ""}${mmaHc ? ` mma z${zeroDn}` : ""}${pdlTag}`, (): Kernel => {
+            return hcNormKernel(a.dim, a.hc, a.eps, turned, pending, halfH, pdl, halfHnOut, mmaHc, zeroDn, wordHalfHn);
+        });
+        let normArgs = [
+            f.bufs[F_HN].address(), hrBase, f.bufs[F_H].address(), m.deviceSmall[hc[0]].address(), d, map
+        ];
+        if (pending) { normArgs.push(f.bufs[F_O].address()); normArgs.push(f.bufs[F_INJ].address()); }
+        if (mmaHc) { normArgs.push(xBlk); normArgs.push(xSc); normArgs.push(f.bufs[F_D].address()); }
+        g.launch(normed, rows * a.hc, 256, normArgs);
+        if (mmaHc) {
+            const dnMma = compiled(g, downKey(down.n, down.k, rows, pdl, false, false, false, downSplits), (): Kernel => {
+                return projectDown(down.n, down.k, rows, downSplits, pdl);
+            });
+            g.launch(dnMma, (down.n / 16) * downSplits, 128, [
+                f.bufs[F_D].address(), hrBase, xBlk, xSc,
+                down.codes.address(), down.scales.address(), down.book.address()
+            ]);
+        } else if (packMmaHc && down.k % (downSplits * 256) === 0) {
+            const dnPack = compiled(g, downKey(down.n, down.k, rows, pdl, true, hwFp8Hc, hcF8, downSplits), (): Kernel => {
+                return projectDownHalf(down.n, down.k, rows, downSplits, pdl, hwFp8Hc, hcF8);
+            });
+            g.launch(dnPack, (down.n / 16) * downSplits, 128, [
+                f.bufs[F_D].address(), f.bufs[F_HN].address(),
+                down.codes.address(), down.scales.address(), down.book.address()
+            ]);
+        } else if (splitDown) {
+            const dnSplit = g.compile(`llm k_mx_dn${downSplits} ${down.n} ${down.k} ${rows}${halfHnOut ? " f16" : ""}${dotTag}${f8Tag}${pdlTag}`, (): Kernel => {
+                return hcDownSplitKernel(down.n, down.k, rows, downSplits, pdl, halfHnOut, nvMode, hcF8);
+            });
+            g.launch(dnSplit, (down.n / 16) * downSplits, 128, [
+                f.bufs[F_D].address(), f.bufs[F_HN].address(),
+                down.codes.address(), down.scales.address(), down.book.address()
+            ]);
+        } else {
+            linear(
+                e, g, down, turned ? f.bufs[F_HR].address() : f.bufs[F_HN].address(), f.bufs[F_D].address(), rows,
+                false, 0, false, false, 0, false, wordHalfHn
+            );
+        }
+    }
+    if (ep.upNvInput) {
+        const from = launchNvAct(e, g, ep, hc, rows, inject);
+        if (ep.nvFusedUp) { return launchUpMix(e, g, ep, hc, rows, map, from, writeY); }
+        linear(e, g, up, x8, f.bufs[F_U].address(), rows, false, 0, halfU);
+    } else if (mmaHc && rows >= 2) {
+        const actUp = compiled(g, upKey(a.dim, a.hc, rank, down.n, up.k, inject, rows, pdl, false, false, false), (): Kernel => {
+            return projectUp(a.dim, a.hc, rank, down.n, up.k, inject, rows, 1, pdl);
+        });
+        g.launch(actUp, a.dim / 16, 256, [
+            e.device.work[W_Y].address(), f.bufs[F_INJ].address(), f.bufs[F_D].address(), f.bufs[F_HN].address(),
+            up.codes.address(), up.scales.address(), up.book.address()
+        ]);
+        return false;
+    } else if (packMmaHc && fusedUp && up.k === 256) {
+        const actUp = compiled(g, upKey(a.dim, a.hc, rank, down.n, up.k, inject, rows, pdl, true, hwFp8Hc, hcF8, actSplits), (): Kernel => {
+            return projectUpHalf(a.dim, a.hc, rank, down.n, up.k, inject, rows, actSplits, pdl, hwFp8Hc, hcF8);
+        });
+        g.launch(actUp, a.dim / 16, 256, [
+            e.device.work[W_Y].address(), f.bufs[F_INJ].address(), f.bufs[F_D].address(), f.bufs[F_HN].address(),
+            up.codes.address(), up.scales.address(), up.book.address()
+        ]);
+        return false;
+    } else if (fusedUp) {
+        const actUp = g.compile(`llm k_mx_au8 ${a.dim} ${a.hc} ${rank} ${down.n} ${up.k} ${inject} ${rows} s${actSplits}${halfHnOut ? " f16" : ""}${dotTag}${f8Tag}${pdlTag}`, (): Kernel => {
+            return hcActUpMixKernel(a.dim, a.hc, rank, down.n, up.k, inject, rows, actSplits, pdl, halfHnOut, nvMode, hcF8);
+        });
+        g.launch(actUp, a.dim / 16, 256, [
+            e.device.work[W_Y].address(), f.bufs[F_INJ].address(), f.bufs[F_D].address(), f.bufs[F_HN].address(),
+            up.codes.address(), up.scales.address(), up.book.address()
+        ]);
+        return false;
+    } else {
+        if (splitDown) {
+            const actRed = g.compile(`llm hcact${actSplits} ${rank} ${a.hc} ${down.n} ${up.k} ${inject} ${rows}${pdlTag}`, (): Kernel => {
+                return hcActReduceKernel(rank, a.hc, down.n, up.k, inject, rows, actSplits, pdl);
+            });
+            g.launch(actRed, rows, 256, [f.bufs[F_M].address(), f.bufs[F_INJ].address(), f.bufs[F_D].address()]);
+        } else {
+            const act = g.compile(`llm hcact ${rank} ${a.hc} ${down.n} ${up.k} ${inject} ${turned}`, (): Kernel => {
+                return hcActKernel(rank, a.hc, down.n, up.k, inject, turned);
+            });
+            g.launch(
+                act, rows * ((up.k + GROUP - 1) / GROUP), 32, [f.bufs[F_M].address(), f.bufs[F_INJ].address(), f.bufs[F_D].address(), d]
+            );
+        }
+        if (launchHcUp(e, g, ep, up, rows, wordHalfHn, halfU, nvMode, dotTag, pdl, pdlTag)) { return false; }
+    }
+    if (!turned && a.dim % 256 === 0) {
+        if (skipHn) {
+            const emitNv = ep.outElem === ELEM_NV4;
+            const halfY = !emitNv && ep.outElem === ELEM_BF16;
+            const nvTag = emitNv ? (writeY ? " nvy" : " nv") : halfY ? " hy" : "";
+            const mix = g.compile(`llm hcmixh ${a.dim} ${a.hc}${pdlTag}${nvTag}`, (): Kernel => {
+                return hcMixFromHKernel(a.dim, a.hc, pdl, emitNv, writeY, halfY);
+            });
+            let mixArgs = [
+                e.device.work[W_Y].address(), f.bufs[F_U].address(), f.bufs[F_H].address(),
+                f.bufs[F_HN].address(), m.deviceSmall[hc[0]].address(), map
+            ];
+            if (emitNv) {
+                const at = nvLayout(x8, e.rows, rows, a.dim);
+                mixArgs.push(x8); mixArgs.push(at.codes); mixArgs.push(at.words); mixArgs.push(u64(at.lines));
+            }
+            g.launch(mix, rows, 256, mixArgs);
+            return emitNv;
+        }
+        const mixHalfHn = ep.hnElem === ELEM_BF16;
+        const bf16Out = ep.outElem === ELEM_BF16;
+        const mix = g.compile(`llm hcmixw ${a.dim} ${a.hc}${pdlTag}${halfU ? " hu" : ""}${mixHalfHn ? " hh" : ""}${bf16Out ? " hy" : ""}`, (): Kernel => {
+            return hcMixWideKernel(a.dim, a.hc, pdl, halfU, mixHalfHn, bf16Out);
+        });
+        g.launch(mix, rows, 256, [e.device.work[W_Y].address(), f.bufs[F_U].address(), f.bufs[F_HN].address()]);
+        return false;
+    }
+    const mix = g.compile(`llm hcmix ${a.dim} ${a.hc} ${turned}`, (): Kernel => { return hcMixKernel(a.dim, a.hc, turned); });
+    g.launch(mix, rows * (a.dim / GROUP), 32,
+        [e.device.work[W_Y].address(), f.bufs[F_U].address(), f.bufs[F_HN].address(), d]);
+    return false;
+}
+/** The mix of the hyper-connection launchHc ran last over the n rows, as it is (not rotated), into W_X: the hidden
+ * state a block drafter taps before a layer (Block.tap), the input of the layer's first block as the one stream of
+ * another model is. */
+export function launchMixTap(e: Engine, g: Gpu, n: i64): void {
+    const m = e.model; const a = m.arch; const f = e.flash;
+    if (a.dim % 256 === 0) {
+        const ep = hcEdge(e, g, m.layers[0].ah, n, false, false, false);
+        const halfHn = ep.hnElem === ELEM_BF16;
+        const halfU = ep.uElem === ELEM_BF16;
+        const pdl = e.plan.tma;
+        const mix = g.compile(`llm hcmixw ${a.dim} ${a.hc}${pdl ? " pdl" : ""}${halfU ? " hu" : ""}${halfHn ? " hh" : ""}`, (): Kernel => {
+            return hcMixWideKernel(a.dim, a.hc, pdl, halfU, halfHn);
+        });
+        g.launch(mix, n, 256, [e.device.work[W_X].address(), f.bufs[F_U].address(), f.bufs[F_HN].address()]);
+        return;
+    }
+    const mix = g.compile(`llm hcmix ${a.dim} ${a.hc} false`, (): Kernel => { return hcMixKernel(a.dim, a.hc, false); });
+    g.launch(mix, n * (a.dim / GROUP), 32,
+        [e.device.work[W_X].address(), f.bufs[F_U].address(), f.bufs[F_HN].address(), e.model.signs[0].address()]);
+}
+/** Where a Flash block writes its output o (launchInject reads it). */
+export function blockOut(e: Engine): u64 { return e.flash.bufs[F_O].address(); }
+/** H_s += inj_s o for each stream s of the n rows (o in F_O). */
+export function launchInject(e: Engine, g: Gpu, n: i64): void {
+    const a = e.model.arch; const f = e.flash;
+    INJECT_TILE.runAt(g, [TileIr.cdiv(a.dim, 256), n, a.hc], [
+        { address: f.bufs[F_H].address(), shape: [n, a.hc, a.dim], dtype: e.plan.halfStreams ? TileIr.BF16 : TileIr.F32 },
+        { address: f.bufs[F_O].address(), shape: [n, a.dim], dtype: TileIr.F32 },
+        { address: f.bufs[F_INJ].address(), shape: [n, a.hc], dtype: TileIr.F32 }
+    ]);
+}
+/** Combines Qwen4 MTP projected hidden streams (`F_HR`, `[n, hc, dim]`) with projected token embeddings (`W_Y`, `[n, dim]`)
+ * into `F_H` (`[n, hc, dim]`, BF16 when `halfStreams`). */
+export function launchHcMtpCombine(e: Engine, g: Gpu, n: i64): void {
+    const a = e.model.arch; const f = e.flash;
+    MTP_COMBINE_TILE.runAt(g, [TileIr.cdiv(a.dim, 256), n, a.hc], [
+        { address: f.bufs[F_H].address(), shape: [n, a.hc, a.dim], dtype: e.plan.halfStreams ? TileIr.BF16 : TileIr.F32 },
+        { address: f.bufs[F_HR].address(), shape: [n, a.hc, a.dim], dtype: TileIr.F32 },
+        { address: e.device.work[W_Y].address(), shape: [n, a.dim], dtype: TileIr.F32 }
+    ]);
+}
+/** Kernel gathering `rows` multi-stream rows `map[r]` from `F_H` (`[*, hc * dim]`, BF16 when `halfH`) into `W_HID` as F32. */
+function hcToHidKernel(width: i64, halfH: bool): Kernel {
+    let k = K.kernel("hc_to_hid", 256);
+    const out = k.buffer("out", K.E_F32);
+    const h = k.buffer("h", halfH ? K.E_BF16 : K.E_F32);
+    const map = k.buffer("map", K.E_F32);
+    const r = k.gid(); const t = k.tid();
+    const src = loadI64(k, map, r);
+    const dstBase = k.mul(r, k.long(width));
+    const srcBase = k.mul(src, k.long(width));
+    const quads = width / 4;
+    for (let q: i64 = 0; q < quads; q += 256) {
+        const qi = k.add(t, k.long(q));
+        k.when(k.lt(qi, k.long(quads)));
+        const col = k.mul(qi, k.long(4));
+        const vs = loadQuad(k, h, k.add(srcBase, col), halfH);
+        const dstAt = k.add(dstBase, col);
+        for (const j of range(0, 4)) { k.store(out, k.add(dstAt, k.long(j)), vs[j]); }
+        k.end();
+    }
+    return k;
+}
+/** Saves `n` multi-stream rows `map[r]` from `F_H` into `W_HID` as F32 for Qwen4 MTP drafting. */
+export function launchHcToHid(e: Engine, g: Gpu, n: i64, map: u64): void {
+    const a = e.model.arch; const width = a.hc * a.dim; const halfH = e.plan.halfStreams;
+    const kn = g.compile(`llm hc_to_hid ${width}${halfH ? " bh" : ""}`, (): Kernel => hcToHidKernel(width, halfH));
+    g.launch(kn, n, 256, [e.device.work[W_HID].address(), e.flash.bufs[F_H].address(), map]);
+}
+/** The 4 values of x from `at`; with a block's output (o, not -1) each plus `share` times the 4 of o from `oAt`. */
+function hcTaken(k: mut Kernel, x: i64, at: i64, o: i64, oAt: i64, share: i64, halfH: bool = false): Vec<i64> {
+    const xv = loadQuad(k, x, at, halfH);
+    if (o < 0) { return xv; }
+    const ov = k.load4(o, oAt, k.truth(true));
+    let vals: Vec<i64> = [];
+    for (const j of range(0, 4)) { vals.push(k.fma(k.lane(ov, j), share, xv[j])); }
+    return vals;
+}
+/** The 4 values of x from `at` plus `share` times 4 values of shared-memory `oS` from `oAt`. */
+function hcTakenShared(k: mut Kernel, x: i64, at: i64, oS: i64, oAt: i64, share: i64, halfH: bool = false): Vec<i64> {
+    const xv = loadQuad(k, x, at, halfH);
+    const ov = k.sload4(oS, oAt);
+    let vals: Vec<i64> = [];
+    for (const j of range(0, 4)) { vals.push(k.fma(k.lane(ov, j), share, xv[j])); }
+    return vals;
+}
+/** Normalize the range across the eight warps of an HC row. */
+function hcRowScale(
+    k: mut Kernel, part: i64, offset: i64, t: i64, warp: i64, lane: i64, rowMax: i64, out: i64, row: i64, fp8: bool
+): i64 {
+    const wmax = k.warpMax(rowMax);
+    k.when(k.eq(lane, k.long(0))); k.sstore(part, k.add(warp, k.long(offset)), wmax); k.end();
+    k.barrier();
+    // All lanes need the same scale. Reading eight warp maxima directly avoids
+    // a second barrier for one lane to broadcast the quotient.
+    let most = k.sload(part, k.long(offset));
+    for (const j of range(1, 8)) { most = k.max(most, k.sload(part, k.long(offset + j))); }
+    const scale = k.select(k.lt(most, k.float(1.0e-30)), k.float(1.0), k.div(most, k.float(fp8 ? 448.0 : 2688.0)));
+    k.when(k.eq(t, k.long(0))); k.store(out, row, scale); k.end();
+    return scale;
+}
+/** Emit compact NVFP4 for one stream of a row. */
+function hcNormEmitNv(
+    k: mut Kernel, dim: i64, hc: i64, xCodes: i64, xBlk: i64, xSc: i64, part: i64,
+    r: i64, s: i64, t: i64, warp: i64, lane: i64, normed: Vec<Vec<i64>>, tops: Vec<i64>, rowMax: i64
+): void {
+    const whole = hcRowScale(k, part, 8, t, warp, lane, rowMax, xSc, k.add(k.mul(r, k.long(hc)), s), false);
+    const quad = k.and(lane, k.long(3));
+    const isQ0 = k.eq(quad, k.long(0)); const isQ2 = k.eq(quad, k.long(2));
+    const totalChunks = hc * dim / 64; const totalBlks = hc * dim / 16;
+    for (const turn of range(0, normed.length)) {
+        const b = k.add(k.mul(k.add(warp, k.long(8 * turn)), k.long(8)), k.ushr(lane, k.long(2)));
+        const gb = k.add(k.mul(s, k.long(dim / 16)), b);
+        const unit = k.e4m3RoundHw(k.max(k.div(k.div(tops[turn], k.float(6.0)), whole), k.float(0.015625)));
+        const inv = k.div(k.float(1.0), k.mul(unit, whole));
+        const sc4 = [
+            k.mul(normed[turn][0], inv), k.mul(normed[turn][1], inv),
+            k.mul(normed[turn][2], inv), k.mul(normed[turn][3], inv)
+        ];
+        const half = k.e2m1QuadHw(sc4);
+        const word = k.or(half, k.shl(k.shuffleXor(half, 1), k.int(16)));
+        const ch = k.ushr(gb, k.long(2)); const sub = k.and(gb, k.long(3));
+        const wBase = k.add(k.mul(k.add(k.mul(r, k.long(totalChunks)), ch), k.long(8)), k.mul(sub, k.long(2)));
+        k.when(isQ0);
+        k.store(xBlk, k.add(k.mul(r, k.long(totalBlks)), gb), unit);
+        k.store(xCodes, wBase, word);
+        k.end();
+        k.when(isQ2);
+        k.store(xCodes, k.add(wBase, k.long(1)), word);
+        k.end();
+    }
+}
+/** Workgroup (row r, stream s): single-pass RMS norm of stream s of row map[r] of x (+ inj*o when `inject`, written
+ * back once to x), keeping all dim/256 elements per thread in registers so x and o are never read twice; writes `u`
+ * once (packed F16 when `halfOut`), writes compact B-order NVFP4 into `(v, xBlk, xSc)` when `mmaNv`, and writes
+ * rotated `v` only when `turned`. */
+function hcNormKernel(
+    dim: i64, hc: i64, eps: f64, turned: bool, inject: bool, halfH: bool = false, pdl: bool = false,
+    halfOut: bool = false, mmaNv: bool = false, zeroDn: i64 = 0, bf16Out: bool = false
+): Kernel {
+    assert(zeroDn === 0 || (zeroDn % 2 === 0 && zeroDn <= 512));
+    let k = K.kernel("k_mx_n", 256);
+    const u = k.buffer("u", bf16Out ? K.E_BF16 : halfOut ? K.E_F16 : K.E_F32); const v = k.buffer("v", mmaNv ? K.E_I32 : K.E_F32);
+    const x = k.buffer("x", halfH ? K.E_BF16 : K.E_F32);
+    const w = k.buffer("w", K.E_F32); const d = k.buffer("d", K.E_F32); const map = k.buffer("map", K.E_F32);
+    const o = inject ? k.buffer("o", K.E_F32) : -1; const inj = inject ? k.buffer("inj", K.E_F32) : -1;
+    const xBlk = mmaNv ? k.buffer("xBlk", K.E_E4M3) : -1; const xSc = mmaNv ? k.buffer("xSc", K.E_F32) : -1;
+    const dZero = zeroDn > 0 ? k.buffer("dZero", K.E_F32) : -1;
+    const part = k.workgroup(K.E_F32, mmaNv ? 16 : 8);
+    const r = k.udiv(k.gid(), k.long(hc)); const s = k.urem(k.gid(), k.long(hc));
+    const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    if (pdl) { k.awaitGrid(); }
+    if (zeroDn > 0) {
+        k.when(k.both(k.eq(s, k.long(0)), k.lt(t, k.long(zeroDn / 2))));
+        k.store2(dZero, k.add(k.mul(r, k.long(zeroDn)), k.mul(t, k.long(2))), k.float(0.0), k.float(0.0));
+        k.end();
+    }
+    const source = loadI64(k, map, r);
+    const from = k.add(k.mul(source, k.long(hc * dim)), k.mul(s, k.long(dim)));
+    const share = inject ? k.load(inj, k.add(k.mul(source, k.long(hc)), s)) : -1;
+    const block = k.mul(source, k.long(dim));
+    const to = k.add(k.mul(r, k.long(hc * dim)), k.mul(s, k.long(dim)));
+    const ws = k.mul(s, k.long(dim));
+    const groups = dim / GROUP;
+    // Keep all values in registers when dim <= 4096 (single HBM read pass instead of two).
+    if (groups % 8 === 0 && dim <= 4096) {
+        const turns = groups / 8;
+        let held: Vec<Vec<i64>> = []; let ats: Vec<i64> = []; let sum = k.float(0.0);
+        for (const turn of range(0, turns)) {
+            const at = k.add(k.mul(k.add(warp, k.long(8 * turn)), k.long(GROUP)), k.mul(lane, k.long(4)));
+            const xv = hcTaken(k, x, k.add(from, at), o, k.add(block, at), share, halfH);
+            if (inject) {
+                k.store2(x, k.add(from, at), xv[0], xv[1]); k.store2(x, k.add(k.add(from, at), k.long(2)), xv[2], xv[3]);
+            }
+            for (const j of range(0, 4)) { sum = k.fma(xv[j], xv[j], sum); }
+            held.push(xv); ats.push(at);
+        }
+        const total0 = k.warpSum(sum);
+        k.when(k.eq(lane, k.long(0))); k.sstore(part, warp, total0); k.end();
+        k.barrier();
+        let total = k.sload(part, k.long(0));
+        for (const j of range(1, 8)) { total = k.add(total, k.sload(part, k.long(j))); }
+        const scale = k.rmsScale(total, dim, eps);
+        let signs: Vec<i64> = [];
+        if (turned) { for (const j of range(0, 4)) { signs.push(k.load(d, k.add(k.mul(lane, k.long(4)), k.long(j)))); } }
+        let normed: Vec<Vec<i64>> = []; let tops: Vec<i64> = []; let rowMax = k.float(0.0);
+        for (const turn of range(0, turns)) {
+            const at = ats[turn]; const xv = held[turn];
+            const wv = k.load4(w, k.add(ws, at), k.truth(true));
+            let plain: Vec<i64> = []; let vals: Vec<i64> = []; let top = k.float(0.0);
+            for (const j of range(0, 4)) {
+                const nv = k.mul(k.mul(xv[j], scale), k.lane(wv, j));
+                plain.push(nv);
+                if (turned) { vals.push(k.mul(nv, signs[j])); }
+                if (mmaNv) { top = k.max(top, k.abs(nv)); }
+            }
+            k.store2(u, k.add(to, at), plain[0], plain[1]); k.store2(u, k.add(k.add(to, at), k.long(2)), plain[2], plain[3]);
+            if (turned) {
+                const out = k.hadamard(vals, lane, GROUP);
+                k.store2(v, k.add(to, at), out[0], out[1]); k.store2(v, k.add(k.add(to, at), k.long(2)), out[2], out[3]);
+            }
+            if (mmaNv) {
+                top = k.max(top, k.shuffleXor(top, 1));
+                top = k.max(top, k.shuffleXor(top, 2));
+                normed.push(plain); tops.push(top); rowMax = k.max(rowMax, top);
+            }
+        }
+        if (mmaNv) { hcNormEmitNv(k, dim, hc, v, xBlk, xSc, part, r, s, t, warp, lane, normed, tops, rowMax); }
+        if (pdl) { k.releaseGrid(); }
+        return k;
+    }
+    const sum = k.variable(k.float(0.0));
+    const i = k.repeat(k.mul(t, k.long(4)), k.long(dim), k.long(1024));
+    const xv0 = hcTaken(k, x, k.add(from, i), o, k.add(block, i), share, halfH);
+    for (const j of range(0, 4)) { k.set(sum, k.fma(xv0[j], xv0[j], k.get(sum))); }
+    k.next();
+    const total0 = k.warpSum(k.get(sum));
+    k.when(k.eq(lane, k.long(0))); k.sstore(part, warp, total0); k.end();
+    k.barrier();
+    let total = k.sload(part, k.long(0));
+    for (const j of range(1, 8)) { total = k.add(total, k.sload(part, k.long(j))); }
+    const scale = k.rmsScale(total, dim, eps);
+    let signs: Vec<i64> = [];
+    if (turned) { for (const j of range(0, 4)) { signs.push(k.load(d, k.add(k.mul(lane, k.long(4)), k.long(j)))); } }
+    const b = k.repeat(warp, k.long(groups), k.long(8));
+    const at = k.add(k.mul(b, k.long(GROUP)), k.mul(lane, k.long(4)));
+    const xv = hcTaken(k, x, k.add(from, at), o, k.add(block, at), share, halfH);
+    if (inject) {
+        k.store2(x, k.add(from, at), xv[0], xv[1]); k.store2(x, k.add(k.add(from, at), k.long(2)), xv[2], xv[3]);
+    }
+    let plain: Vec<i64> = []; let vals: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        const nv = k.mul(k.mul(xv[j], scale), k.load(w, k.add(ws, k.add(at, k.long(j)))));
+        plain.push(nv); if (turned) { vals.push(k.mul(nv, signs[j])); }
+    }
+    k.store2(u, k.add(to, at), plain[0], plain[1]); k.store2(u, k.add(k.add(to, at), k.long(2)), plain[2], plain[3]);
+    if (turned) {
+        const out = k.hadamard(vals, lane, GROUP);
+        k.store2(v, k.add(to, at), out[0], out[1]); k.store2(v, k.add(k.add(to, at), k.long(2)), out[2], out[3]);
+    }
+    k.next();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Combines `pendingExperts` deferred BF16 MoE outputs for row `source` into workgroup memory `oS`. */
+function hcNormCombinePending(
+    k: mut Kernel, dim: i64, pendingExperts: i64, source: i64, t: i64, gd: i64, tbl: i64, oS: i64
+): void {
+    const chunks = (dim + 2047) / 2048;
+    for (const ch of range(0, chunks)) {
+        const c = k.add(k.long(ch * 2048), k.mul(t, k.long(8)));
+        k.when(k.lt(c, k.long(dim)));
+        let sums: Vec<i64> = [];
+        for (const _q of range(0, 8)) { sums.push(k.float(0.0)); }
+        for (const j of range(0, pendingExperts)) {
+            const at = k.mul(k.add(k.mul(source, k.long(pendingExperts)), k.long(j)), k.long(2));
+            const row = loadI64(k, tbl, at); const wv = k.load(tbl, k.add(at, k.long(1)));
+            const xv = k.load4(gd, k.add(k.mul(row, k.long(dim)), c), k.truth(true));
+            for (const q of range(0, 4)) {
+                const word = k.lane(xv, q);
+                sums[2 * q] = k.fma(k.bits(K.F32, k.shl(word, k.int(16))), wv, sums[2 * q]);
+                sums[2 * q + 1] = k.fma(k.bits(K.F32, k.and(word, k.int(-65536))), wv, sums[2 * q + 1]);
+            }
+        }
+        for (const q of range(0, 8)) { k.sstore(oS, k.add(c, k.long(q)), sums[q]); }
+        k.end();
+    }
+    k.barrier();
+}
+/** Fused single-pass HC RMSNorm + NVFP4 quantization (plain model, hc=4, dim%256=0): 1 CTA per row (256 threads = 2
+ * warps per stream, 4 consecutive lanes per 16-element block for 100%-coalesced 128B transactions and hardware FP4
+ * packing). With `skipHn`, writes only the 4 stream rscales into `u` (saving 33 MB HBM/call; hcMixFromHKernel re-reads
+ * BF16 `x` directly from L2). */
+function hcNormNvKernel(
+    dim: i64, hc: i64, eps: f64, inject: bool, pdl: bool = false, halfHn: bool = false, halfH: bool = false,
+    skipHn: bool = false, pendingExperts: i64 = 0, emitNv: bool = true, emitFp8: bool = false
+): Kernel {
+    assert(hc === 4 && dim % 256 === 0 && (pendingExperts === 0 || (inject && dim <= 4096)) && !(emitNv && emitFp8));
+    const kk = hc * dim; const per = 8; // NV_STAGE / 16 = 128 / 16 = 8
+    const turns = dim / 256; // 16-element blocks per 4-lane quad (8 for dim=2048)
+    const emitQ = emitNv || emitFp8;
+    let k = K.kernel("k_mx_nnv", 256);
+    const u = k.buffer("u", skipHn ? K.E_F32 : halfHn ? K.E_BF16 : K.E_F32);
+    const sOut = emitQ ? k.buffer("s", K.E_F32) : -1;
+    const qOut = emitQ ? k.buffer("q", K.E_I32) : -1;
+    const scOut = emitNv ? k.buffer("sc", K.E_E4M3) : -1;
+    const x = k.buffer("x", halfH ? K.E_BF16 : K.E_F32); const w = k.buffer("w", K.E_F32); const map = k.buffer("map", K.E_F32);
+    const o = inject && pendingExperts === 0 ? k.buffer("o", K.E_F32) : -1;
+    const gd = pendingExperts > 0 ? k.buffer("gd", K.E_BF16) : -1;
+    const tbl = pendingExperts > 0 ? k.buffer("tbl", K.E_F32) : -1;
+    const inj = inject ? k.buffer("inj", K.E_F32) : -1;
+    const lines = emitNv ? k.scalar("lines") : -1;
+    const part = k.workgroup(K.E_F32, emitQ ? 16 : 8);
+    const oS = pendingExperts > 0 ? k.workgroup(K.E_F32, dim) : -1;
+    const r = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const strm = k.ushr(warp, k.long(1)); const lt = k.and(t, k.long(63));
+    const quad = k.and(lane, k.long(3)); const qIdx = k.ushr(lt, k.long(2));
+    if (pdl) { k.awaitGrid(); }
+    const source = loadI64(k, map, r);
+    if (pendingExperts > 0) { hcNormCombinePending(k, dim, pendingExperts, source, t, gd, tbl, oS); }
+    const from = k.add(k.mul(source, k.long(kk)), k.mul(strm, k.long(dim)));
+    const share = inject ? k.load(inj, k.add(k.mul(source, k.long(hc)), strm)) : -1;
+    const block = k.mul(source, k.long(dim));
+    const to = k.add(k.mul(r, k.long(kk)), k.mul(strm, k.long(dim)));
+    const ws = k.mul(strm, k.long(dim));
+    let held: Vec<Vec<i64>> = []; let ats: Vec<i64> = []; let sum = k.float(0.0);
+    for (const bi of range(0, turns)) {
+        const at = k.add(k.long(bi * 256), k.mul(lt, k.long(4)));
+        const xv = pendingExperts > 0
+            ? hcTakenShared(k, x, k.add(from, at), oS, at, share, halfH)
+            : hcTaken(k, x, k.add(from, at), o, k.add(block, at), share, halfH);
+        if (inject) {
+            k.store2(x, k.add(from, at), xv[0], xv[1]); k.store2(x, k.add(k.add(from, at), k.long(2)), xv[2], xv[3]);
+        }
+        for (const j of range(0, 4)) { sum = k.fma(xv[j], xv[j], sum); }
+        held.push(xv); ats.push(at);
+    }
+    const wsum = k.warpSum(sum);
+    k.when(k.eq(lane, k.long(0))); k.sstore(part, warp, wsum); k.end();
+    k.barrier();
+    const s0 = k.sload(part, k.mul(strm, k.long(2)));
+    const s1 = k.sload(part, k.add(k.mul(strm, k.long(2)), k.long(1)));
+    const rscale = k.rmsScale(k.add(s0, s1), dim, eps);
+    if (skipHn) {
+        k.when(k.eq(lt, k.long(0))); k.store(u, k.add(k.mul(r, k.long(hc)), strm), rscale); k.end();
+    }
+    let normed: Vec<Vec<i64>> = []; let tops: Vec<i64> = []; let rowMax = k.float(0.0);
+    for (const bi of range(0, turns)) {
+        const at = ats[bi]; const bv = held[bi];
+        const wv = k.load4(w, k.add(ws, at), k.truth(true));
+        let nv: Vec<i64> = []; let top = k.float(0.0);
+        for (const j of range(0, 4)) {
+            const yv = k.mul(k.mul(bv[j], rscale), k.lane(wv, j));
+            nv.push(yv); top = k.max(top, k.abs(yv));
+        }
+        if (!skipHn) {
+            k.store2(u, k.add(to, at), nv[0], nv[1]); k.store2(u, k.add(k.add(to, at), k.long(2)), nv[2], nv[3]);
+        }
+        if (emitQ) {
+            if (emitNv) {
+                top = k.max(top, k.shuffleXor(top, 1));
+                top = k.max(top, k.shuffleXor(top, 2));
+            }
+            normed.push(nv); tops.push(top); rowMax = k.max(rowMax, top);
+        }
+    }
+    if (!emitQ) {
+        if (pdl) { k.releaseGrid(); }
+        return k;
+    }
+    const wholeScale = hcRowScale(k, part, 8, t, warp, lane, rowMax, sOut, r, emitFp8);
+    if (emitFp8) {
+        const inv = k.div(k.float(1.0), wholeScale);
+        for (const bi of range(0, turns)) {
+            let word = k.int(0);
+            for (const j of range(0, 4)) {
+                word = k.or(word, k.shl(k.e4m3(k.mul(normed[bi][j], inv)), k.int(8 * j)));
+            }
+            const col4 = k.ushr(k.add(k.mul(strm, k.long(dim)), ats[bi]), k.long(2));
+            k.store(qOut, k.add(k.mul(r, k.long(kk / 4)), col4), word);
+        }
+        if (pdl) { k.releaseGrid(); }
+        return k;
+    }
+    const rowSwz = k.and(k.ushr(r, k.long(1)), k.long(3));
+    const isQ0 = k.eq(quad, k.long(0)); const isQ2 = k.eq(quad, k.long(2));
+    for (const bi of range(0, turns)) {
+        const b = k.add(k.mul(strm, k.long(dim / 16)), k.add(k.long(bi * 16), qIdx));
+        const rawUnit = k.max(k.div(k.div(tops[bi], k.float(6.0)), wholeScale), k.float(0.015625));
+        const unit = pdl ? k.e4m3RoundHw(rawUnit) : k.roundTo(K.E_E4M3, rawUnit);
+        const inv = k.div(k.float(1.0), k.mul(unit, wholeScale));
+        let sc4: Vec<i64> = [];
+        for (const j of range(0, 4)) { sc4.push(k.mul(normed[bi][j], inv)); }
+        let half = k.int(0);
+        if (pdl) {
+            half = k.e2m1QuadHw(sc4);
+        } else {
+            for (const j of range(0, 4)) { half = k.or(half, k.shl(k.e2m1(sc4[j]), k.int(4 * j))); }
+        }
+        const peer = k.shuffleXor(half, 1);
+        const word = k.or(half, k.shl(peer, k.int(16)));
+        const stg = k.udiv(b, k.long(per)); const j = k.urem(b, k.long(per));
+        const line = k.add(k.mul(stg, lines), r);
+        const run = k.xor(k.ushr(j, k.long(1)), rowSwz);
+        const word0 = k.add(k.mul(line, k.long(16)), k.add(k.mul(run, k.long(4)), k.mul(k.and(j, k.long(1)), k.long(2))));
+        k.when(isQ0);
+        k.store(scOut, k.add(k.mul(line, k.long(per)), j), unit);
+        k.store(qOut, word0, word);
+        k.end();
+        k.when(isQ2);
+        k.store(qOut, k.add(word0, k.long(1)), word);
+        k.end();
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Single-warp fused HC activation + NVFP4 quantization (plain model, mk <= 512): zero shared memory, zero barriers;
+ * eliminates the separate `llm nv 256` pass before HC `up`. */
+function hcActNvKernel(rank: i64, hc: i64, dn: i64, mk: i64, inject: bool, pdl: bool = false): Kernel {
+    const total = roundUp(mk, 128) / 16; assert(total <= 32);
+    const per = 8;
+    let k = K.kernel("hcactnv", 32);
+    const sOut = k.buffer("s", K.E_F32); const qOut = k.buffer("q", K.E_I32); const scOut = k.buffer("sc", K.E_E4M3);
+    const inj = k.buffer("inj", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const lines = k.scalar("lines");
+    const r = k.gid(); const lane = k.tid();
+    const active = k.lt(lane, k.long(mk / 16));
+    if (pdl) { k.awaitGrid(); }
+    let vals: Vec<i64> = []; let top = k.float(0.0);
+    for (const j of range(0, 16)) {
+        const c = k.add(k.mul(lane, k.long(16)), k.long(j));
+        const inside = k.both(active, k.lt(c, k.long(rank)));
+        const xv = k.load(x, k.add(k.mul(r, k.long(dn)), k.select(inside, c, k.long(0))));
+        const act = k.select(inside, k.silu(k.mul(xv, k.float(1.0 / f64(hc)))), k.float(0.0));
+        vals.push(act); top = k.max(top, k.abs(act));
+    }
+    const most = k.warpMax(k.select(active, top, k.float(0.0)));
+    const wholeScale = k.select(k.lt(most, k.float(1.0e-30)), k.float(1.0), k.div(most, k.float(2688.0)));
+    k.when(k.eq(lane, k.long(0))); k.store(sOut, r, wholeScale); k.end();
+    k.when(k.lt(lane, k.long(total)));
+    const rawUnit = k.max(k.div(k.div(top, k.float(6.0)), wholeScale), k.float(0.015625));
+    const unit = pdl ? k.e4m3RoundHw(rawUnit) : k.roundTo(K.E_E4M3, rawUnit);
+    const stg = k.udiv(lane, k.long(per)); const j = k.urem(lane, k.long(per));
+    const line = k.add(k.mul(stg, lines), r);
+    k.store(scOut, k.add(k.mul(line, k.long(per)), j), unit);
+    const inv = k.div(k.float(1.0), k.mul(unit, wholeScale));
+    const run = k.xor(k.ushr(j, k.long(1)), k.and(k.ushr(r, k.long(1)), k.long(3)));
+    const word0 = k.add(k.mul(line, k.long(16)), k.add(k.mul(run, k.long(4)), k.mul(k.and(j, k.long(1)), k.long(2))));
+    for (const h of range(0, 2)) {
+        let word = k.int(0);
+        if (pdl) {
+            let s8: Vec<i64> = [];
+            for (const e of range(0, 8)) { s8.push(k.mul(vals[8 * h + e], inv)); }
+            word = k.e2m1PackHw(s8);
+        } else {
+            for (const e of range(0, 8)) {
+                word = k.or(word, k.shl(k.e2m1(k.mul(vals[8 * h + e], inv)), k.int(4 * e)));
+            }
+        }
+        k.store(qOut, k.add(word0, k.long(h)), word);
+    }
+    k.end();
+    if (inject) {
+        k.when(k.lt(lane, k.long(hc)));
+        const z = k.load(x, k.add(k.mul(r, k.long(dn)), k.add(k.long(rank), lane)));
+        k.store(inj, k.add(k.mul(r, k.long(hc)), lane), k.mul(k.float(2.0), k.sigmoid(k.mul(z, k.float(1.0 / f64(hc))))));
+        k.end();
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Blackwell FP4 Tensor Core multi-CTA K-split HC down (136 CTAs x 4 warps for 272x8192): each split belongs to a
+ * single stream `sp >> 1`, using per-stream dynamic NVFP4 scales from hcNormKernel (zero cross-stream sync, zero splitSum). */
+function projectDown(dn: i64, kk: i64, rows: i64, splits: i64, pdl: bool = false): Kernel {
+    assert(dn % 16 === 0 && kk % (splits * 256) === 0 && (splits === 4 || splits === 8) && rows <= 8);
+    const chunks = kk / 64; const perSplit = chunks / splits;
+    let k = K.kernel("q4d", 128);
+    const out = k.buffer("out", K.E_F32); const xCodes = k.buffer("xCodes", K.E_I32);
+    const xBlkW = k.buffer("xBlkW", K.E_I32); const xSc = k.buffer("xSc", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const parts = k.workgroup(K.E_F32, 4 * 16 * rows);
+    const gid = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const rb = k.udiv(gid, k.long(splits)); const sp = k.urem(gid, k.long(splits));
+    const strm = splits === 4 ? sp : k.ushr(sp, k.long(1));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const pair = k.add(g, k.mul(k.and(q, k.long(1)), k.long(8)));
+    const ok0 = k.lt(g, k.long(rows));
+    const rSafe = k.select(ok0, g, k.long(0));
+    const okCol = k.both(k.eq(k.and(q, k.long(1)), k.long(0)), ok0);
+    const acc = k.variable(k.mmaZero());
+    const c0 = k.mul(sp, k.long(perSplit));
+    const c = k.repeat(k.add(c0, warp), k.add(c0, k.long(perSplit)), k.long(4));
+    const bA = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+    const vA = k.load4(codes, bA, k.truth(true));
+    const wA = [k.lane(vA, 0), k.lane(vA, 1), k.lane(vA, 2), k.lane(vA, 3)];
+    const aTile = k.mmaWords(wA, K.E_E2M1X4);
+    const sA = k.and(k.to(K.I64, k.load(scales, k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(16)), pair))), k.long(4294967295));
+    const bBase = k.mul(k.add(k.mul(rSafe, k.long(chunks)), c), k.long(8));
+    const b0 = k.select(ok0, k.load(xCodes, k.add(bBase, q)), k.int(0));
+    const b1 = k.select(ok0, k.load(xCodes, k.add(bBase, k.add(q, k.long(4)))), k.int(0));
+    const bWords = [b0, b1, k.int(0), k.int(0)];
+    const bTile = k.mmaWords(bWords, K.E_E2M1X4);
+    const sB = k.shl(k.and(k.to(K.I64, k.select(okCol, k.load(xBlkW, k.add(k.mul(rSafe, k.long(chunks)), c)), k.int(0))), k.long(4294967295)), k.long(32));
+    k.set(acc, k.mmaScaled(aTile, bTile, k.get(acc), k.or(sA, sB)));
+    k.next();
+    k.unroll(2);
+    const bk0 = k.load(book, k.add(k.mul(rb, k.long(16)), g));
+    const bk1 = k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8))));
+    const wBase = k.mul(warp, k.long(16 * rows));
+    for (const p of range(0, 2)) {
+        const col = k.add(k.mul(q, k.long(2)), k.long(p));
+        const live = k.lt(col, k.long(rows));
+        const rsc = k.select(live, k.load(xSc, k.add(k.mul(k.select(live, col, k.long(0)), k.long(4)), strm)), k.float(0.0));
+        k.when(live);
+        const colBase = k.add(wBase, k.mul(col, k.long(16)));
+        k.sstore(parts, k.add(colBase, g), k.mul(k.mul(k.mmaGet(k.get(acc), p), bk0), rsc));
+        k.sstore(parts, k.add(colBase, k.add(g, k.long(8))), k.mul(k.mul(k.mmaGet(k.get(acc), 2 + p), bk1), rsc));
+        k.end();
+    }
+    k.barrier();
+    const i = k.repeat(t, k.long(16 * rows), k.long(128));
+    let tot = k.sload(parts, i);
+    for (const w of range(1, 4)) { tot = k.add(tot, k.sload(parts, k.add(i, k.long(w * 16 * rows)))); }
+    const rm = k.ushr(i, k.long(4)); const rc = k.and(i, k.long(15));
+    const elem = k.add(k.mul(rm, k.long(dn)), k.add(k.mul(rb, k.long(16)), rc));
+    k.atomicAdd(out, elem, tot);
+    k.next();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Emits split-reduced injection weights `2 * sigmoid(sum(d) / hc)` on CTA 0 (shared by hcActUpMma & hcActUpMix). */
+function hcEmitInject(
+    k: mut Kernel, ob: i64, t: i64, rows: i64, hc: i64, splits: i64, stride: i64, dn: i64, rank: i64,
+    d: i64, inj: i64, invHc: i64
+): void {
+    k.when(k.both(k.eq(ob, k.long(0)), k.lt(t, k.long(rows * hc))));
+    const rm = k.udiv(t, k.long(hc)); const hs = k.urem(t, k.long(hc));
+    let z = k.float(0.0);
+    for (const sp of range(0, splits)) {
+        z = k.add(z, k.load(d, k.add(k.long(sp * stride), k.add(k.mul(rm, k.long(dn)), k.add(k.long(rank), hs)))));
+    }
+    k.store(inj, t, k.mul(k.float(2.0), k.sigmoid(k.mul(z, invHc))));
+    k.end();
+}
+/** Emits 4-stream weighted mix epilogue from shared `sMix` and `hn` into `y` (shared by hcActUpMma & hcActUpMix). */
+function hcEmitStreamMix(
+    k: mut Kernel, ob: i64, t: i64, rows: i64, dim: i64, hc: i64, sMix: i64, hn: i64, y: i64, invHc: i64
+): void {
+    k.when(k.lt(t, k.long(16 * rows)));
+    const rm = k.ushr(t, k.long(4)); const rc = k.and(t, k.long(15));
+    const col = k.add(k.mul(ob, k.long(16)), rc);
+    const rowHn = k.mul(rm, k.long(hc * dim));
+    let total = k.float(0.0);
+    for (const st of range(0, 4)) {
+        const u0 = k.sload(sMix, k.add(t, k.long(2 * st * 16 * rows)));
+        const u1 = k.sload(sMix, k.add(t, k.long((2 * st + 1) * 16 * rows)));
+        const hv = k.load(hn, k.add(rowHn, k.add(k.long(st * dim), col)));
+        total = k.fma(k.sigmoid(k.add(u0, u1)), hv, total);
+    }
+    k.store(y, k.add(k.mul(rm, k.long(dim)), col), k.mul(total, invHc));
+    k.end();
+}
+/** The eight split-summed down-projection columns of a lane (`rowD` on) for the fused activation kernels. */
+function hcSplitSums8(k: mut Kernel, d: i64, splits: i64, stride: i64, rowD: i64): Vec<i64> {
+    let sums: Vec<i64> = [];
+    for (const _ of range(0, 8)) { sums.push(k.float(0.0)); }
+    for (const sp of range(0, splits)) {
+        const spOff = k.add(k.long(sp * stride), rowD);
+        const v0 = k.load4(d, spOff, k.truth(true));
+        const v1 = k.load4(d, k.add(spOff, k.long(4)), k.truth(true));
+        for (const j of range(0, 4)) {
+            sums[j] = k.add(sums[j], k.lane(v0, j));
+            sums[4 + j] = k.add(sums[4 + j], k.lane(v1, j));
+        }
+    }
+    return sums;
+}
+/** Blackwell FP4 Tensor Core fused HC down-split reduction + SiLU + NVFP4 quant + `up` MMA + stream mix (rows <= 8,
+ * mk === 256): 0-barrier 8-warp Phase 1 (1 warp per row, 8 elems/lane via load4 + e2m1PackHw) and 2 mmaScaled per warp
+ * in Phase 2, preserving 3-kernel HC fusion. */
+function projectUp(
+    dim: i64, hc: i64, rank: i64, dn: i64, mk: i64, inject: bool, rows: i64, splits: i64, pdl: bool = false
+): Kernel {
+    assert(hc === 4 && mk === 256 && dim % 16 === 0 && dn % 16 === 0 && rows <= 8);
+    let k = K.kernel("q4u", 256);
+    const y = k.buffer("y", K.E_F32); const inj = k.buffer("inj", K.E_F32);
+    const d = k.buffer("d", K.E_F32); const hn = k.buffer("hn", K.E_F16);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_I32); const book = k.buffer("book", K.E_F32);
+    const sMCodes = k.workgroup(K.E_I32, rows * 32);
+    const sMBlkW = k.workgroup(K.E_I32, rows * 4);
+    const sMRowSc = k.workgroup(K.E_F32, rows);
+    const sMix = k.workgroup(K.E_F32, 8 * 16 * rows);
+    const ob = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const invHc = k.float(1.0 / f64(hc));
+    const stride = rows * dn;
+    k.when(k.lt(warp, k.long(rows)));
+    const cBase = k.mul(lane, k.long(8));
+    const rowD = k.add(k.mul(warp, k.long(dn)), cBase);
+    const sums = hcSplitSums8(k, d, splits, stride, rowD);
+    let acts: Vec<i64> = []; let top8 = k.float(0.0);
+    for (const j of range(0, 8)) {
+        const inside = k.lt(k.add(cBase, k.long(j)), k.long(rank));
+        const act = k.select(inside, k.silu(k.mul(sums[j], invHc)), k.float(0.0));
+        acts.push(act); top8 = k.max(top8, k.abs(act));
+    }
+    const blkMax = k.max(top8, k.shuffleXor(top8, 1));
+    const most = k.warpMax(blkMax);
+    const rowSc = k.select(k.lt(most, k.float(1.0e-30)), k.float(1.0), k.div(most, k.float(2688.0)));
+    k.when(k.eq(lane, k.long(0))); k.sstore(sMRowSc, warp, rowSc); k.end();
+    const unit = k.e4m3RoundHw(k.max(k.div(k.div(blkMax, k.float(6.0)), rowSc), k.float(0.015625)));
+    const inv = k.div(k.float(1.0), k.mul(unit, rowSc));
+    let s8: Vec<i64> = [];
+    for (const j of range(0, 8)) { s8.push(k.mul(acts[j], inv)); }
+    k.sstore(sMCodes, k.add(k.mul(warp, k.long(32)), lane), k.e2m1PackHw(s8));
+    const uByte = k.e4m3(unit);
+    const uPair = k.or(uByte, k.shl(k.shuffleXor(uByte, 2), k.int(8)));
+    const packedU = k.or(uPair, k.shl(k.shuffleXor(uPair, 4), k.int(16)));
+    k.when(k.eq(k.and(lane, k.long(7)), k.long(0)));
+    k.sstore(sMBlkW, k.add(k.mul(warp, k.long(4)), k.ushr(lane, k.long(3))), packedU);
+    k.end();
+    k.end();
+    if (inject) { hcEmitInject(k, ob, t, rows, hc, splits, stride, dn, rank, d, inj, invHc); }
+    k.barrier();
+    const s = k.ushr(warp, k.long(1)); const ks = k.and(warp, k.long(1));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const pair = k.add(g, k.mul(k.and(q, k.long(1)), k.long(8)));
+    const dimBlocks = dim / 16;
+    const rb = k.add(k.mul(s, k.long(dimBlocks)), ob);
+    const ok0 = k.lt(g, k.long(rows));
+    const rSafe = k.select(ok0, g, k.long(0));
+    const okCol = k.both(k.eq(k.and(q, k.long(1)), k.long(0)), ok0);
+    const acc = k.variable(k.mmaZero());
+    const c = k.repeat(ks, k.long(4), k.long(2));
+    const bA = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(4)), c), k.long(32)), lane), k.long(4));
+    const vA = k.load4(codes, bA, k.truth(true));
+    const wA = [k.lane(vA, 0), k.lane(vA, 1), k.lane(vA, 2), k.lane(vA, 3)];
+    const aTile = k.mmaWords(wA, K.E_E2M1X4);
+    const sA = k.and(k.to(K.I64, k.load(scales, k.add(k.mul(k.add(k.mul(rb, k.long(4)), c), k.long(16)), pair))), k.long(4294967295));
+    const bBase = k.mul(k.add(k.mul(rSafe, k.long(4)), c), k.long(8));
+    const b0 = k.select(ok0, k.sload(sMCodes, k.add(bBase, q)), k.int(0));
+    const b1 = k.select(ok0, k.sload(sMCodes, k.add(bBase, k.add(q, k.long(4)))), k.int(0));
+    const bWords = [b0, b1, k.int(0), k.int(0)];
+    const bTile = k.mmaWords(bWords, K.E_E2M1X4);
+    const sB = k.shl(k.and(k.to(K.I64, k.select(okCol, k.sload(sMBlkW, k.add(k.mul(rSafe, k.long(4)), c)), k.int(0))), k.long(4294967295)), k.long(32));
+    k.set(acc, k.mmaScaled(aTile, bTile, k.get(acc), k.or(sA, sB)));
+    k.next();
+    const bk0 = k.load(book, k.add(k.mul(rb, k.long(16)), g));
+    const bk1 = k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8))));
+    const sBase = k.mul(warp, k.long(16 * rows));
+    for (const p of range(0, 2)) {
+        const col = k.add(k.mul(q, k.long(2)), k.long(p));
+        const live = k.lt(col, k.long(rows));
+        const rsc = k.select(live, k.sload(sMRowSc, k.select(live, col, k.long(0))), k.float(0.0));
+        k.when(live);
+        const colBase = k.add(sBase, k.mul(col, k.long(16)));
+        k.sstore(sMix, k.add(colBase, g), k.mul(k.mul(k.mmaGet(k.get(acc), p), bk0), rsc));
+        k.sstore(sMix, k.add(colBase, k.add(g, k.long(8))), k.mul(k.mul(k.mmaGet(k.get(acc), 2 + p), bk1), rsc));
+        k.end();
+    }
+    k.barrier();
+    hcEmitStreamMix(k, ob, t, rows, dim, hc, sMix, hn, y, invHc);
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Ada/Ampere F16 Tensor Core multi-CTA K-split HC down (`rows` in 2..8): reads packed F16x2 F_HN directly via
+ * `emitNv4ChunkMma16x8`, writing `splits` partial slices with zero atomics and zero register spills. */
+function projectDownHalf(
+    dn: i64, kk: i64, rows: i64, splits: i64, pdl: bool = false, hwFp8: bool = false, isF8: bool = false
+): Kernel {
+    assert(dn % 16 === 0 && kk % (splits * 256) === 0 && rows >= 2 && rows <= 8);
+    const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP; const perSplit = chunks / splits;
+    let k = K.kernel("q4dp", 128);
+    const out = k.buffer("out", K.E_F32); const x = k.buffer("x", K.E_I32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", isF8 ? K.E_F16 : K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const parts = k.workgroup(K.E_F32, 4 * 16 * rows);
+    const gid = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const rb = k.udiv(gid, k.long(splits)); const sp = k.urem(gid, k.long(splits));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const ok0 = k.lt(g, k.long(rows));
+    const rSafe = k.select(ok0, g, k.long(0));
+    const xRow = k.mul(rSafe, k.long(kk / 2));
+    const acc = k.variable(k.mmaZero());
+    const c0 = k.mul(sp, k.long(perSplit));
+    const cStart = k.add(c0, warp);
+    const cEnd = k.add(c0, k.long(perSplit));
+    const init = isF8 ? loadF8Chunk(k, codes, rb, chunks, cStart, lane) : loadNv4Chunk(k, codes, scales, rb, chunks, cStart, g, lane);
+    let cur: Vec<i64> = [];
+    for (const v of init) { cur.push(k.variable(v)); }
+    const q2 = k.mul(q, k.long(2));
+    const c = k.repeat(cStart, cEnd, k.long(4));
+    const nextC = k.add(c, k.long(4));
+    const safeNext = k.select(k.lt(nextC, cEnd), nextC, cStart);
+    const ahead = isF8 ? loadF8Chunk(k, codes, rb, chunks, safeNext, lane) : loadNv4Chunk(k, codes, scales, rb, chunks, safeNext, g, lane);
+    const xBase = k.add(xRow, k.add(k.mul(c, k.long(32)), q2));
+    let b0s: Vec<i64> = []; let b1s: Vec<i64> = [];
+    for (const sub of range(0, 4)) {
+        const at = k.add(xBase, k.long(8 * sub));
+        b0s.push(k.select(ok0, k.load(x, at), k.int(0)));
+        b1s.push(k.select(ok0, k.load(x, k.add(at, k.long(1))), k.int(0)));
+    }
+    let curVals: Vec<i64> = [];
+    for (const cv of cur) { curVals.push(k.get(cv)); }
+    if (isF8) {
+        mmaF8Chunk(k, curVals, scales, rb, groups, c, g, b0s, b1s, acc);
+    } else {
+        mmaNv4Chunk(k, curVals, g, q, b0s, b1s, acc, hwFp8);
+    }
+    for (const i of range(0, cur.length)) { k.set(cur[i], ahead[i]); }
+    k.next();
+    k.unroll(2);
+    const bk0 = isF8 ? k.float(1.0) : k.mul(k.load(book, k.add(k.mul(rb, k.long(16)), g)), k.float(512.0));
+    const bk1 = isF8 ? k.float(1.0) : k.mul(k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8)))), k.float(512.0));
+    const wBase = k.mul(warp, k.long(16 * rows));
+    for (const p of range(0, 2)) {
+        const col = k.add(k.mul(q, k.long(2)), k.long(p));
+        const live = k.lt(col, k.long(rows));
+        k.when(live);
+        const colBase = k.add(wBase, k.mul(col, k.long(16)));
+        const v0 = isF8 ? k.mmaGet(k.get(acc), p) : k.mul(k.mmaGet(k.get(acc), p), bk0);
+        const v1 = isF8 ? k.mmaGet(k.get(acc), 2 + p) : k.mul(k.mmaGet(k.get(acc), 2 + p), bk1);
+        k.sstore(parts, k.add(colBase, g), v0);
+        k.sstore(parts, k.add(colBase, k.add(g, k.long(8))), v1);
+        k.end();
+    }
+    k.barrier();
+    const outBase = k.mul(sp, k.long(rows * dn));
+    const i = k.repeat(t, k.long(16 * rows), k.long(128));
+    let tot = k.sload(parts, i);
+    for (const w of range(1, 4)) { tot = k.add(tot, k.sload(parts, k.add(i, k.long(w * 16 * rows)))); }
+    const rm = k.ushr(i, k.long(4)); const rc = k.and(i, k.long(15));
+    k.store(out, k.add(outBase, k.add(k.mul(rm, k.long(dn)), k.add(k.mul(rb, k.long(16)), rc))), tot);
+    k.next();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Ada/Ampere F16 Tensor Core fused HC down-split reduction + SiLU + `up` MMA + stream mix (`rows` in 2..8,
+ * `mk === 256`): 1-warp-per-row vectorized `load4` Phase 1 into F16x2 `sM`, then 8-warp `emitNv4ChunkMma16x8` Phase 2. */
+function projectUpHalf(
+    dim: i64, hc: i64, rank: i64, dn: i64, mk: i64, inject: bool, rows: i64, splits: i64, pdl: bool = false,
+    hwFp8: bool = false, isF8: bool = false
+): Kernel {
+    assert(hc === 4 && mk === 256 && dim % 16 === 0 && dn % 16 === 0 && rows >= 2 && rows <= 8);
+    let k = K.kernel("q4up", 256);
+    const y = k.buffer("y", K.E_F32); const inj = k.buffer("inj", K.E_F32);
+    const d = k.buffer("d", K.E_F32); const hn = k.buffer("hn", K.E_F16);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", isF8 ? K.E_F16 : K.E_I32); const book = k.buffer("book", K.E_F32);
+    const sM = k.workgroup(K.E_I32, rows * 128);
+    const sMix = k.workgroup(K.E_F32, 8 * 16 * rows);
+    const ob = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const invHc = k.float(1.0 / f64(hc));
+    const stride = rows * dn;
+    k.when(k.lt(warp, k.long(rows)));
+    const cBase = k.mul(lane, k.long(8));
+    const rowD = k.add(k.mul(warp, k.long(dn)), cBase);
+    const sums = hcSplitSums8(k, d, splits, stride, rowD);
+    const smRow = k.add(k.mul(warp, k.long(128)), k.mul(lane, k.long(4)));
+    for (const p of range(0, 4)) {
+        const a0 = k.select(k.lt(k.add(cBase, k.long(2 * p)), k.long(rank)), k.silu(k.mul(sums[2 * p], invHc)), k.float(0.0));
+        const a1 = k.select(k.lt(k.add(cBase, k.long(2 * p + 1)), k.long(rank)), k.silu(k.mul(sums[2 * p + 1], invHc)), k.float(0.0));
+        k.sstore(sM, k.add(smRow, k.long(p)), k.halfPair(a0, a1));
+    }
+    k.end();
+    if (inject) { hcEmitInject(k, ob, t, rows, hc, splits, stride, dn, rank, d, inj, invHc); }
+    k.barrier();
+    const s = k.ushr(warp, k.long(1)); const ks = k.and(warp, k.long(1));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const ok0 = k.lt(g, k.long(rows));
+    const rSafe = k.select(ok0, g, k.long(0));
+    const dimBlocks = dim / 16;
+    const rb = k.add(k.mul(s, k.long(dimBlocks)), ob);
+    const smBase = k.mul(rSafe, k.long(128));
+    const acc = k.variable(k.mmaZero());
+    const c = k.repeat(ks, k.long(4), k.long(2));
+    const q2 = k.mul(q, k.long(2));
+    const cAt = k.add(smBase, k.add(k.mul(c, k.long(32)), q2));
+    let b0s: Vec<i64> = []; let b1s: Vec<i64> = [];
+    for (const sub of range(0, 4)) {
+        const at = k.add(cAt, k.long(8 * sub));
+        b0s.push(k.select(ok0, k.sload(sM, at), k.int(0)));
+        b1s.push(k.select(ok0, k.sload(sM, k.add(at, k.long(1))), k.int(0)));
+    }
+    if (isF8) {
+        mmaF8Chunk(k, loadF8Chunk(k, codes, rb, 4, c, lane), scales, rb, 2, c, g, b0s, b1s, acc);
+    } else {
+        emitNv4ChunkMma16x8(k, codes, scales, rb, 4, c, g, q, lane, b0s, b1s, acc, hwFp8);
+    }
+    k.next();
+    const bk0 = isF8 ? k.float(1.0) : k.mul(k.load(book, k.add(k.mul(rb, k.long(16)), g)), k.float(512.0));
+    const bk1 = isF8 ? k.float(1.0) : k.mul(k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8)))), k.float(512.0));
+    const sBase = k.mul(warp, k.long(16 * rows));
+    for (const p of range(0, 2)) {
+        const col = k.add(k.mul(q, k.long(2)), k.long(p));
+        const live = k.lt(col, k.long(rows));
+        k.when(live);
+        const colBase = k.add(sBase, k.mul(col, k.long(16)));
+        const v0 = isF8 ? k.mmaGet(k.get(acc), p) : k.mul(k.mmaGet(k.get(acc), p), bk0);
+        const v1 = isF8 ? k.mmaGet(k.get(acc), 2 + p) : k.mul(k.mmaGet(k.get(acc), 2 + p), bk1);
+        k.sstore(sMix, k.add(colBase, g), v0);
+        k.sstore(sMix, k.add(colBase, k.add(g, k.long(8))), v1);
+        k.end();
+    }
+    k.barrier();
+    hcEmitStreamMix(k, ob, t, rows, dim, hc, sMix, hn, y, invHc);
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** 8-warp (256-thread = 4 streams x 2 K-splits) fused HC down-split reduction + SiLU activation + `up` NVFP4 GEMV +
+ * stream mix for small decode batches (rows <= 8, hc === 4, mk % 128 === 0, plain): eliminates hcact8 (80 launches/step)
+ * and all global F_M traffic by reducing F_D directly into packed f16x2 shared memory, reads F16 F_HN, and doubles
+ * warp occupancy over hcupmix4 (1,024 warps across 128 CTAs). */
+function hcActUpMixKernel(
+    dim: i64, hc: i64, rank: i64, dn: i64, mk: i64, inject: bool, rows: i64, splits: i64, pdl: bool = false,
+    halfHn: bool = false, nvMode: i64 = 3, isF8: bool = false
+): Kernel {
+    assert(hc === 4 && mk % 64 === 0 && mk <= 512 && dim % 16 === 0 && rows <= 8);
+    const useF16 = isF8 || nvMode > 0;
+    let k = K.kernel("k_mx_au8", 256);
+    const y = k.buffer("y", K.E_F32); const inj = k.buffer("inj", K.E_F32);
+    const d = k.buffer("d", K.E_F32); const hn = k.buffer("hn", halfHn ? K.E_F16 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", isF8 ? K.E_F16 : K.E_I32); const book = k.buffer("book", K.E_F32);
+    const sM = k.workgroup(useF16 ? K.E_I32 : K.E_F32, useF16 ? rows * (mk / 2) : rows * mk);
+    const sMix = k.workgroup(K.E_F32, 8 * 16 * rows);
+    const ob = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const invHc = k.float(1.0 / f64(hc));
+    const stride = rows * dn;
+    const evenT = useF16 ? k.eq(k.and(t, k.long(1)), k.long(0)) : -1;
+    for (let base: i64 = 0; base < mk; base += 256) {
+        const col = k.add(t, k.long(base));
+        k.when(k.lt(col, k.long(mk)));
+        const inside = k.lt(col, k.long(rank));
+        const colD = k.select(inside, col, k.long(0));
+        const halfCol = useF16 ? k.ushr(col, k.long(1)) : -1;
+        for (const m of range(0, rows)) {
+            let sum = k.float(0.0);
+            for (const sp of range(0, splits)) {
+                sum = k.add(sum, k.load(d, k.add(k.long(sp * stride + m * dn), colD)));
+            }
+            const act = k.select(inside, k.silu(k.mul(sum, invHc)), k.float(0.0));
+            if (useF16) {
+                const peer = k.shuffleXor(act, 1);
+                k.when(evenT);
+                const packed = k.halfPair(act, peer);
+                k.sstore(sM, k.add(k.long(m * (mk / 2)), halfCol), packed);
+                k.end();
+            } else {
+                k.sstore(sM, k.add(k.long(m * mk), col), act);
+            }
+        }
+        k.end();
+    }
+    if (inject) { hcEmitInject(k, ob, t, rows, hc, splits, stride, dn, rank, d, inj, invHc); }
+    k.barrier();
+    const s = k.ushr(warp, k.long(1)); const ks = k.and(warp, k.long(1));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const chunks = mk / 64; const dimBlocks = dim / 16;
+    const xStride = useF16 ? mk / 2 : mk;
+    let xRows: Vec<i64> = [];
+    for (const m of range(0, rows)) { xRows.push(k.long(m * xStride)); }
+    const rb = k.add(k.mul(s, k.long(dimBlocks)), ob);
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, 2 * rows)) { acc.push(k.variable(k.float(0.0))); }
+    const c = k.repeat(ks, k.long(chunks), k.long(2));
+    if (isF8) {
+        const words = loadF8Chunk(k, codes, rb, chunks, c, lane);
+        gemvF8Dot(k, sM, scales, rb, (mk + GROUP - 1) / GROUP, c, g, q, xRows, words, acc, rows, true);
+    } else {
+        const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+        const v = k.load4(codes, base, k.truth(true));
+        const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+        let sums: Vec<i64> = [];
+        for (const _ of range(0, 2 * rows)) { sums.push(k.float(0.0)); }
+        gemvNvDot(k, sM, scales, -1, rb, chunks, c, g, q, xRows, words, sums, rows, nvMode === 3, true, useF16, false, nvMode);
+        for (const i of range(0, 2 * rows)) { k.set(acc[i], k.add(k.get(acc[i]), sums[i])); }
+    }
+    k.next();
+    k.unroll(2);
+    let us: Vec<i64> = [];
+    for (const i of range(0, 2 * rows)) {
+        let dot = k.get(acc[i]);
+        dot = k.add(dot, k.shuffleXor(dot, 1));
+        dot = k.add(dot, k.shuffleXor(dot, 2));
+        us.push(isF8 ? dot : k.mul(dot, k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8 * (i & 1)))))));
+    }
+    k.when(k.eq(q, k.long(0)));
+    const sBase = k.mul(warp, k.long(16 * rows));
+    for (const m of range(0, rows)) {
+        for (const h of range(0, 2)) {
+            const c16 = k.add(g, k.long(8 * h));
+            k.sstore(sMix, k.add(sBase, k.add(k.long(m * 16), c16)), us[2 * m + h]);
+        }
+    }
+    k.end();
+    k.barrier();
+    hcEmitStreamMix(k, ob, t, rows, dim, hc, sMix, hn, y, invHc);
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** 4-warp parallel fused HC `up` NVFP4 GEMV + stream mix for small decode batches (rows <= 8, hc === 4, plain):
+ * 1 warp per stream (512 warps across 128 CTAs), 4-chunk loop per warp with zero cross-stream register pressure. */
+function hcUpMixKernel(dim: i64, hc: i64, kk: i64, rows: i64, pdl: bool = false, nvMode: i64 = 3): Kernel {
+    assert(hc === 4 && kk % 64 === 0 && dim % 16 === 0 && rows <= 8);
+    let k = K.kernel("hcupmix4", 128);
+    const y = k.buffer("y", K.E_F32); const x = k.buffer("x", K.E_F32); const hn = k.buffer("hn", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_I32); const book = k.buffer("book", K.E_F32);
+    const sMix = k.workgroup(K.E_F32, 4 * 16 * rows);
+    const ob = k.gid(); const t = k.tid(); const s = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const chunks = kk / 64; const dimBlocks = dim / 16;
+    let xRows: Vec<i64> = [];
+    for (const m of range(0, rows)) { xRows.push(k.long(m * kk)); }
+    const rb = k.add(k.mul(s, k.long(dimBlocks)), ob);
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, 2 * rows)) { acc.push(k.variable(k.float(0.0))); }
+    const c = k.repeat(k.long(0), k.long(chunks), k.long(1));
+    const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+    const v = k.load4(codes, base, k.truth(true));
+    const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+    let sums: Vec<i64> = [];
+    for (const _ of range(0, 2 * rows)) { sums.push(k.float(0.0)); }
+    gemvNvDot(k, x, scales, -1, rb, chunks, c, g, q, xRows, words, sums, rows, nvMode === 3, false, false, false, nvMode);
+    for (const i of range(0, 2 * rows)) { k.set(acc[i], k.add(k.get(acc[i]), sums[i])); }
+    k.next();
+    k.unroll(2);
+    let us: Vec<i64> = [];
+    for (const i of range(0, 2 * rows)) {
+        let dot = k.get(acc[i]);
+        dot = k.add(dot, k.shuffleXor(dot, 1));
+        dot = k.add(dot, k.shuffleXor(dot, 2));
+        us.push(k.mul(dot, k.load(book, k.add(k.mul(rb, k.long(16)), k.add(g, k.long(8 * (i & 1)))))));
+    }
+    k.when(k.eq(q, k.long(0)));
+    const sBase = k.mul(s, k.long(16 * rows));
+    const hnStrm = k.mul(s, k.long(dim));
+    for (const m of range(0, rows)) {
+        for (const h of range(0, 2)) {
+            const c16 = k.add(g, k.long(8 * h));
+            const col = k.add(k.mul(ob, k.long(16)), c16);
+            const hv = k.load(hn, k.add(k.add(k.long(m * hc * dim), hnStrm), col));
+            k.sstore(sMix, k.add(sBase, k.add(k.long(m * 16), c16)), k.mul(k.sigmoid(us[2 * m + h]), hv));
+        }
+    }
+    k.end();
+    k.barrier();
+    k.when(k.lt(t, k.long(16 * rows)));
+    const rm = k.ushr(t, k.long(4)); const rc = k.and(t, k.long(15));
+    let total = k.sload(sMix, t);
+    for (const st of range(1, 4)) { total = k.add(total, k.sload(sMix, k.add(t, k.long(st * 16 * rows)))); }
+    k.store(y, k.add(k.mul(rm, k.long(dim)), k.add(k.mul(ob, k.long(16)), rc)), k.mul(total, k.float(1.0 / f64(hc))));
+    k.end();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Multi-CTA K-split NVFP4 HC down GEMV (136 CTAs x 4 warps for 272x8192 instead of 17 CTAs -> 8x SM saturation).
+ * With `halfX`, reads packed F16x2 F_HN via 16-byte loads (halving bandwidth and removing all cvt.rn.f16x2.f32). */
+function hcDownSplitKernel(
+    dn: i64, kk: i64, rows: i64, splits: i64, pdl: bool = false, halfX: bool = false, nvMode: i64 = 3, isF8: bool = false
+): Kernel {
+    assert(dn % 16 === 0 && kk % (splits * 64) === 0 && rows <= 8);
+    const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP; const perSplit = chunks / splits;
+    let k = K.kernel("k_mx_dn8", 128);
+    const out = k.buffer("out", K.E_F32); const x = k.buffer("x", halfX ? K.E_I32 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", isF8 ? K.E_F16 : K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const parts = k.workgroup(K.E_F32, 4 * 16 * rows);
+    const gid = k.gid(); const t = k.tid(); const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const rb = k.udiv(gid, k.long(splits)); const sp = k.urem(gid, k.long(splits));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const xStride = halfX ? kk / 2 : kk;
+    let xRows: Vec<i64> = [];
+    for (const m of range(0, rows)) { xRows.push(k.long(m * xStride)); }
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, 2 * rows)) { acc.push(k.variable(k.float(0.0))); }
+    const c0 = k.mul(sp, k.long(perSplit));
+    const c = k.repeat(k.add(c0, warp), k.add(c0, k.long(perSplit)), k.long(4));
+    if (isF8) {
+        const words = loadF8Chunk(k, codes, rb, chunks, c, lane);
+        gemvF8Dot(k, x, scales, rb, groups, c, g, q, xRows, words, acc, rows, false);
+    } else {
+        const base = k.mul(k.add(k.mul(k.add(k.mul(rb, k.long(chunks)), c), k.long(32)), lane), k.long(4));
+        const v = k.load4(codes, base, k.truth(true));
+        const words = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+        let sums: Vec<i64> = [];
+        for (const _ of range(0, 2 * rows)) { sums.push(k.float(0.0)); }
+        gemvNvDot(k, x, scales, -1, rb, chunks, c, g, q, xRows, words, sums, rows, nvMode === 3, false, halfX, false, nvMode);
+        for (const i of range(0, 2 * rows)) { k.set(acc[i], k.add(k.get(acc[i]), sums[i])); }
+    }
+    k.next();
+    k.unroll(2);
+    storeGemvSplit(k, acc, parts, out, isF8 ? -1 : book, rb, sp, t, warp, g, q, rows, dn);
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Fused reduction of hcDownSplitKernel's `splits` partials + silu(x/hc) -> F_M + 2*sigmoid(z/hc) -> F_INJ. */
+function hcActReduceKernel(
+    rank: i64, hc: i64, dn: i64, mk: i64, inject: bool, rows: i64, splits: i64, pdl: bool = false
+): Kernel {
+    assert(mk <= 512);
+    let k = K.kernel("hcact8", 256);
+    const m = k.buffer("m", K.E_F32); const inj = k.buffer("inj", K.E_F32); const d = k.buffer("d", K.E_F32);
+    const r = k.gid(); const t = k.tid();
+    if (pdl) { k.awaitGrid(); }
+    const invHc = k.float(1.0 / f64(hc));
+    const stride = rows * dn;
+    for (let base: i64 = 0; base < mk; base += 256) {
+        const col = k.add(t, k.long(base));
+        k.when(k.lt(col, k.long(mk)));
+        const inside = k.lt(col, k.long(rank));
+        let sum = k.float(0.0);
+        for (const sp of range(0, splits)) {
+            const at = k.add(k.long(sp * stride), k.add(k.mul(r, k.long(dn)), k.select(inside, col, k.long(0))));
+            sum = k.add(sum, k.load(d, at));
+        }
+        k.store(m, k.add(k.mul(r, k.long(mk)), col), k.select(inside, k.silu(k.mul(sum, invHc)), k.float(0.0)));
+        k.end();
+    }
+    if (inject) {
+        k.when(k.lt(t, k.long(hc)));
+        let z = k.float(0.0);
+        for (const sp of range(0, splits)) {
+            const at = k.add(k.long(sp * stride), k.add(k.mul(r, k.long(dn)), k.add(k.long(rank), t)));
+            z = k.add(z, k.load(d, at));
+        }
+        k.store(inj, k.add(k.mul(r, k.long(hc)), t), k.mul(k.float(2.0), k.sigmoid(k.mul(z, invHc))));
+        k.end();
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** 256-thread-per-row HC stream mix reading BF16 F_U, BF16 F_H (at map[r]), rscales F_HN, and norm weight w directly
+ * (avoids writing 33 MB F_HN in hcnormnv; dim%2048=0). With `nvOut`, also quantizes the mixed output directly into
+ * W_X8 as NVFP4 (eliminating `llm nv 2048` before qkv/input/MoE) and skips writing F32 `y` when `!writeY`. */
+function hcMixFromHKernel(
+    dim: i64, hc: i64, pdl: bool = false, nvOut: bool = false, writeY: bool = true, halfY: bool = false
+): Kernel {
+    assert(dim % 256 === 0);
+    let k = K.kernel("hcmixh", 256);
+    const y = k.buffer("y", halfY ? K.E_BF16 : K.E_F32);
+    const u = k.buffer("u", K.E_BF16);
+    const h = k.buffer("h", K.E_BF16);
+    const rs = k.buffer("rs", K.E_F32);
+    const w = k.buffer("w", K.E_F32);
+    const map = k.buffer("map", K.E_F32);
+    const sOut = nvOut ? k.buffer("s", K.E_F32) : -1;
+    const qOut = nvOut ? k.buffer("q", K.E_I32) : -1;
+    const scOut = nvOut ? k.buffer("sc", K.E_E4M3) : -1;
+    const lines = nvOut ? k.scalar("lines") : -1;
+    const part = nvOut ? k.workgroup(K.E_F32, 8) : -1;
+    const r = k.gid(); const t = k.tid();
+    const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const scale = k.float(1.0 / f64(hc));
+    if (pdl) { k.awaitGrid(); }
+    const src = loadI64(k, map, r);
+    const turns = (dim + 2047) / 2048;
+    const guard = dim % 2048 !== 0;
+    let heldVals: Vec<Vec<i64>> = []; let blkTops: Vec<i64> = []; let rowMax = k.float(0.0);
+    for (const turn of range(0, turns)) {
+        const at = k.add(k.long(turn * 2048), k.mul(t, k.long(8)));
+        let valsVar: Vec<i64> = [];
+        let topVar = -1;
+        if (guard) {
+            if (nvOut) {
+                for (const _ of range(0, 8)) { valsVar.push(k.variable(k.float(0.0))); }
+                topVar = k.variable(k.float(0.0));
+            }
+            k.when(k.lt(at, k.long(dim)));
+        }
+        let sums: Vec<i64> = [];
+        for (const _ of range(0, 8)) { sums.push(k.float(0.0)); }
+        for (const s of range(0, hc)) {
+            const rsv = k.load(rs, k.add(k.mul(r, k.long(hc)), k.long(s)));
+            const uFrom = k.add(k.mul(r, k.long(hc * dim)), k.add(k.long(s * dim), at));
+            const hFrom = k.add(k.mul(src, k.long(hc * dim)), k.add(k.long(s * dim), at));
+            const wFrom = k.add(k.long(s * dim), at);
+            const uv = k.load4(u, uFrom, k.truth(true));
+            const hv = k.load4(h, hFrom, k.truth(true));
+            const w0 = k.load4(w, wFrom, k.truth(true));
+            const w1 = k.load4(w, k.add(wFrom, k.long(4)), k.truth(true));
+            for (const j of range(0, 4)) {
+                const uw = k.lane(uv, j); const hw = k.lane(hv, j);
+                const u0 = k.bits(K.F32, k.shl(uw, k.int(16))); const u1 = k.bits(K.F32, k.and(uw, k.int(-65536)));
+                const h0 = k.bits(K.F32, k.shl(hw, k.int(16))); const h1 = k.bits(K.F32, k.and(hw, k.int(-65536)));
+                const f0 = k.mul(rsv, k.lane(j < 2 ? w0 : w1, (2 * j) & 3));
+                const f1 = k.mul(rsv, k.lane(j < 2 ? w0 : w1, (2 * j + 1) & 3));
+                sums[2 * j] = k.fma(k.sigmoid(u0), k.mul(h0, f0), sums[2 * j]);
+                sums[2 * j + 1] = k.fma(k.sigmoid(u1), k.mul(h1, f1), sums[2 * j + 1]);
+            }
+        }
+        let vals: Vec<i64> = []; let myTop = k.float(0.0);
+        for (const j of range(0, 8)) {
+            const v = k.mul(sums[j], scale);
+            vals.push(v);
+            if (nvOut) {
+                myTop = k.max(myTop, k.abs(v));
+                if (guard) { k.set(valsVar[j], v); }
+            }
+        }
+        if (writeY) {
+            const to = k.add(k.mul(r, k.long(dim)), at);
+            for (const j of range(0, 4)) {
+                k.store2(y, k.add(to, k.long(2 * j)), vals[2 * j], vals[2 * j + 1]);
+            }
+        }
+        if (guard && nvOut) { k.set(topVar, myTop); }
+        if (guard) { k.end(); }
+        if (nvOut) {
+            const useTop = guard ? k.get(topVar) : myTop;
+            const bTop = k.max(useTop, k.shuffleXor(useTop, 1));
+            let useVals: Vec<i64> = [];
+            if (guard) {
+                for (const vv of valsVar) { useVals.push(k.get(vv)); }
+            } else {
+                useVals = vals;
+            }
+            heldVals.push(useVals); blkTops.push(bTop); rowMax = k.max(rowMax, bTop);
+        }
+    }
+    if (nvOut) {
+        const wholeScale = hcRowScale(k, part, 0, t, warp, lane, rowMax, sOut, r, false);
+        const rowSwz = k.and(k.ushr(r, k.long(1)), k.long(3));
+        const isEven = k.eq(k.and(t, k.long(1)), k.long(0));
+        const halfT = k.ushr(t, k.long(1));
+        for (const turn of range(0, turns)) {
+            const b = k.add(k.long(turn * 128), halfT);
+            if (guard) { k.when(k.lt(b, k.long(dim / 16))); }
+            const rawUnit = k.max(k.div(k.div(blkTops[turn], k.float(6.0)), wholeScale), k.float(0.015625));
+            const unit = pdl ? k.e4m3RoundHw(rawUnit) : k.roundTo(K.E_E4M3, rawUnit);
+            const inv = k.div(k.float(1.0), k.mul(unit, wholeScale));
+            let sc8: Vec<i64> = [];
+            for (const j of range(0, 8)) { sc8.push(k.mul(heldVals[turn][j], inv)); }
+            let word = k.int(0);
+            if (pdl) {
+                word = k.e2m1PackHw(sc8);
+            } else {
+                for (const j of range(0, 8)) { word = k.or(word, k.shl(k.e2m1(sc8[j]), k.int(4 * j))); }
+            }
+            const stg = k.udiv(b, k.long(8)); const j = k.urem(b, k.long(8));
+            const line = k.add(k.mul(stg, lines), r);
+            const run = k.xor(k.ushr(j, k.long(1)), rowSwz);
+            const word0 = k.add(k.mul(line, k.long(16)), k.add(k.mul(run, k.long(4)), k.mul(k.and(j, k.long(1)), k.long(2))));
+            k.when(isEven);
+            k.store(scOut, k.add(k.mul(line, k.long(8)), j), unit);
+            k.store(qOut, word0, word);
+            k.otherwise();
+            k.store(qOut, k.add(word0, k.long(1)), word);
+            k.end();
+            if (guard) { k.end(); }
+        }
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Fused register-WMMA HC `up` + sigmoid + stream mix on AMD gfx11 (hasMmaWords): stages F_M once into compact LDS
+ * (<= 18 KB, 3 WGs/CU), loops over `hc` streams with low VGPR footprint (~52 VGPRs, zero spill) and pipelined F_HN
+ * fetches, and writes `(1/hc) * sum` directly to W_Y — eliminating all F_U DRAM traffic (`~5.4 GB`/prefill). */
+function hcUpMixWordsNvKernel(dim: i64, hc: i64, mk: i64, halfHn: bool, halfY: bool): Kernel {
+    assert(dim % 16 === 0 && mk % 64 === 0 && mk <= 256);
+    const threads = 32 * GEMM_WARPS;
+    const tiles: i64 = 3; const bn = 16 * tiles;
+    const slab = mk; const stride = slab + 8;
+    const dimBlocks = dim / 16;
+    const perUnit = (dimBlocks + GEMM_WARPS - 1) / GEMM_WARPS;
+    const chunks = mk / 64;
+    let k = K.kernel("hcupmixw", threads);
+    const y = k.buffer("y", halfY ? K.E_BF16 : K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    const hBuf = k.buffer("h", halfHn ? K.E_BF16 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const count = k.scalar("count");
+    const stage = k.workgroup(K.E_F16, 16);
+    const pairs = k.workgroup(K.E_I32, 256);
+    const xs = k.workgroup(K.E_F16, bn * stride);
+    const b = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const block = gemmBlock(k, b, count, bn, 1, perUnit); const fb = block[0]; const tb = block[1];
+    const local0 = k.add(k.mul(fb, k.long(GEMM_WARPS)), warp);
+    const live = k.lt(local0, k.long(dimBlocks));
+    const local = k.min(local0, k.long(dimBlocks - 1));
+    wordsNvPairs(k, stage, pairs, t);
+    const sched = wordsNvXSchedule(k, t, threads, bn, slab, stride, 4, false, false, k.long(0), tb, count, -1);
+    wordsNvFetch(k, x, sched.rowsOf, sched.rowOk, sched.at, sched.held, k.long(0), mk, false);
+    wordsNvStage(k, xs, k.long(0), sched.slots, sched.held, 4);
+    k.barrier();
+    const q = k.and(lane, k.long(3)); const qHigh = k.ge(q, k.long(2));
+    const column = k.and(lane, k.long(15)); const pBit = k.ushr(column, k.long(3)); const hBit = k.and(column, k.long(7));
+    const upper = k.eq(pBit, k.long(1));
+    const p2 = k.mul(pBit, k.long(2)); const np2 = k.mul(k.sub(k.long(1), pBit), k.long(2));
+    const srcR0_0 = k.add(k.mul(hBit, k.long(4)), p2); const srcR0_1 = k.add(srcR0_0, k.long(1));
+    const srcR1_0 = k.add(k.mul(hBit, k.long(4)), np2); const srcR1_1 = k.add(srcR1_0, k.long(1));
+    let acc: Vec<i64> = [];
+    for (const _t of range(0, tiles)) { acc.push(k.variable(k.mmaZero())); }
+    let yAcc: Vec<i64> = [];
+    for (const _y of range(0, tiles * 8)) { yAcc.push(k.variable(k.float(0.0))); }
+    let ring: Vec<i64> = [];
+    for (const _r of range(0, 5)) { ring.push(k.variable(k.int(0))); }
+    const col = k.add(k.mul(local, k.long(16)), column);
+    const s = k.repeat(k.long(0), k.long(hc), k.long(1));
+    for (const ti of range(0, tiles)) { k.set(acc[ti], k.mmaZero()); }
+    const rb = k.add(k.mul(s, k.long(dimBlocks)), local);
+    const cInit = wordsNvChunk(k, codes, scales, rb, k.long(0), lane, column, chunks);
+    for (const ri of range(0, 5)) { k.set(ring[ri], cInit[ri]); }
+    const c = k.repeat(k.long(0), k.long(chunks), k.long(1));
+    const cur = [k.get(ring[0]), k.get(ring[1]), k.get(ring[2]), k.get(ring[3]), k.get(ring[4])];
+    const nxt = wordsNvChunk(k, codes, scales, rb, k.min(k.add(c, k.long(1)), k.long(chunks - 1)), lane, column, chunks);
+    for (const ri of range(0, 5)) { k.set(ring[ri], nxt[ri]); }
+    emitWordsNvChunk(
+        k, [cur], xs, k.long(0), pairs, [acc], c, stride, tiles, qHigh, upper,
+        srcR0_0, srcR0_1, srcR1_0, srcR1_1
+    );
+    k.next();
+    const bk = k.load(book, k.add(k.mul(rb, k.long(16)), column));
+    const sOff = k.add(k.mul(s, k.long(dim)), col);
+    for (const ti of range(0, tiles)) {
+        const av = k.get(acc[ti]);
+        let hvs: Vec<i64> = [];
+        for (const r of range(0, 8)) {
+            const tok = k.add(k.mul(tb, k.long(bn)), k.add(k.long(16 * ti), k.mmaRow(r)));
+            const ok = k.both(live, k.lt(tok, count));
+            const safeTok = k.select(ok, tok, k.long(0));
+            hvs.push(k.load(hBuf, k.add(k.mul(safeTok, k.long(hc * dim)), sOff)));
+        }
+        for (const r of range(0, 8)) {
+            const uv = k.mul(k.mmaGet(av, r), bk);
+            const idx = ti * 8 + r;
+            k.set(yAcc[idx], k.fma(k.sigmoid(uv), hvs[r], k.get(yAcc[idx])));
+        }
+    }
+    k.next();
+    const invHc = k.float(1.0 / f64(hc));
+    k.when(live);
+    for (const ti of range(0, tiles)) {
+        for (const r of range(0, 8)) {
+            const tok = k.add(k.mul(tb, k.long(bn)), k.add(k.long(16 * ti), k.mmaRow(r)));
+            k.when(k.lt(tok, count));
+            const idx = ti * 8 + r;
+            k.store(y, k.add(k.mul(tok, k.long(dim)), col), k.mul(k.get(yAcc[idx]), invHc));
+            k.end();
+        }
+    }
+    k.end();
+    return k;
+}
+/** Tokens and output channels a workgroup of hcUpMixNvKernel takes: a warp a block of 16 channels. */
+const UP_MIX_ROWS: i64 = 64; const UP_MIX_COLS: i64 = 128;
+/** The HC `up` product on the FP4 matrix cores and the stream mix in one kernel, for wide steps (kk of 128 or 256): the
+ * mix takes a stream's products from registers, where hcMixFromHKernel read 8 bytes a channel of them from memory.
+ * Workgroup (channels, tokens): its tokens' packed inputs go to workgroup memory once, then each warp multiplies its
+ * block of the 4 streams in turn and adds sigmoid(u) times the normed stream. The mean goes to y (`writeY`, F32) and as
+ * NVFP4 codes and block steps to q and steps (`nvOut`; nvScalesKernel makes their scales). */
+function hcUpMixNvKernel(dim: i64, hc: i64, kk: i64, writeY: bool, nvOut: bool, pdl: bool): Kernel {
+    assert(dim % UP_MIX_COLS === 0 && kk % 128 === 0 && (writeY || nvOut));
+    const bn = UP_MIX_ROWS; const tiles = bn / 16; const stages = kk / 128; const chunks = kk / 64; const blocks = dim / 16;
+    let k = K.kernel("hcupmixnv", 256);
+    const y = writeY ? k.buffer("y", K.E_F32) : -1;
+    const qOut = nvOut ? k.buffer("q", K.E_I32) : -1; const steps = nvOut ? k.buffer("steps", K.E_BF16) : -1;
+    const xscale = k.buffer("xscale", K.E_F32); const x = k.buffer("x", K.E_I32); const xwords = k.buffer("xwords", K.E_I32);
+    const h = k.buffer("h", K.E_BF16); const rs = k.buffer("rs", K.E_F32); const w = k.buffer("w", K.E_F32);
+    const map = k.buffer("map", K.E_F32);
+    const codes = k.buffer("codes", K.E_I32); const scales = k.buffer("scales", K.E_I32); const book = k.buffer("book", K.E_F32);
+    const count = k.scalar("count"); const xLines = k.scalar("xlines"); const lines = nvOut ? k.scalar("lines") : -1;
+    const xs = k.workgroup(K.E_E2M1X4, stages * bn * 32); const xw = k.workgroup(K.E_I32, stages * bn * 2);
+    const hs = k.workgroup(K.E_BF16, bn * UP_MIX_COLS);
+    const stage = nvOut ? k.workgroup(K.E_BF16, GEMM_WARPS * 16 * 32) : -1;
+    const b = k.gid(); const t = k.tid(); const lane = k.and(t, k.long(31)); const warp = k.ushr(t, k.long(5));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const pair = k.add(g, k.mul(k.and(q, k.long(1)), k.long(8)));
+    const groups = dim / UP_MIX_COLS;
+    const first = k.mul(k.udiv(b, k.long(groups)), k.long(bn)); const last = k.sub(count, k.long(1));
+    const ob = k.add(k.mul(k.urem(b, k.long(groups)), k.long(GEMM_WARPS)), warp);
+    if (pdl) { k.awaitGrid(); }
+    for (const st of range(0, stages)) {
+        const row = k.ushr(t, k.long(2)); const run = k.and(t, k.long(3));
+        const line = k.add(k.mul(k.long(st), xLines), k.min(k.add(first, row), last));
+        const v = k.load4(x, k.add(k.mul(line, k.long(16)), k.mul(run, k.long(4))), k.truth(true));
+        const to = k.add(k.long(st * bn * 64), k.add(k.mul(row, k.long(64)), k.mul(run, k.long(16))));
+        const four = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+        k.sstorePacked4(xs, to, four);
+        k.when(k.lt(t, k.long(2 * bn)));
+        const row2 = k.ushr(t, k.long(1)); const half = k.and(t, k.long(1));
+        const line2 = k.add(k.mul(k.long(st), xLines), k.min(k.add(first, row2), last));
+        k.sstore(xw, k.add(k.long(st * bn * 2), t), k.load(xwords, k.add(k.mul(line2, k.long(2)), half)));
+        k.end();
+    }
+    k.barrier();
+    // A lane's 8 values of a tile lie in 2 channels and 4 tokens.
+    const rowOf: Vec<i64> = [0, 0, 1, 1, 0, 0, 1, 1]; const colOf: Vec<i64> = [0, 1, 0, 1, 2, 3, 2, 3];
+    const colIn: Vec<i64> = [0, 1, 4, 5];
+    let toks: Vec<i64> = []; let rsAt: Vec<i64> = []; let xsc: Vec<i64> = []; let sums: Vec<i64> = [];
+    for (const i of range(0, tiles)) {
+        for (const c of colIn) {
+            const tok = k.add(first, k.add(k.long(16 * i), k.mmaCol(c))); const safe = k.min(tok, last);
+            toks.push(tok);
+            rsAt.push(k.mul(safe, k.long(hc))); xsc.push(k.load(xscale, safe));
+        }
+        for (const _ of range(0, 8)) { sums.push(k.variable(k.float(0.0))); }
+    }
+    // The streams come by whole lines: 16 rows of 32 bytes a warp took three times as long from memory.
+    const hRuns = UP_MIX_COLS / 8; let hTo: Vec<i64> = []; let hFrom: Vec<i64> = [];
+    for (const j of range(0, bn * hRuns / 256)) {
+        const e = k.add(t, k.long(256 * j)); const row = k.udiv(e, k.long(hRuns)); const run = k.mul(k.urem(e, k.long(hRuns)), k.long(8));
+        hTo.push(k.mul(k.add(k.mul(row, k.long(UP_MIX_COLS)), run), k.long(2)));
+        const source = loadI64(k, map, k.min(k.add(first, row), last));
+        hFrom.push(k.add(k.mul(source, k.long(hc * dim)), k.add(k.mul(k.urem(b, k.long(groups)), k.long(UP_MIX_COLS)), run)));
+    }
+    const s = k.repeat(k.long(0), k.long(hc), k.long(1));
+    const rb = k.add(k.mul(s, k.long(blocks)), ob);
+    for (const j of range(0, hTo.length)) {
+        const v = k.load4(h, k.add(hFrom[j], k.mul(s, k.long(dim))), k.truth(true));
+        const four = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+        k.sstorePacked4(hs, hTo[j], four);
+    }
+    let acc: Vec<i64> = [];
+    for (const _ of range(0, tiles)) { acc.push(k.mmaZero()); }
+    for (const c of range(0, chunks)) {
+        const st = c / 2; const half = c % 2;
+        const at = k.add(k.mul(rb, k.long(chunks)), k.long(c));
+        const v = k.load4(codes, k.mul(k.add(k.mul(at, k.long(32)), lane), k.long(4)), k.truth(true));
+        const four = [k.lane(v, 0), k.lane(v, 1), k.lane(v, 2), k.lane(v, 3)];
+        const a = k.mmaWords(four, K.E_E2M1X4);
+        const aWord = k.and(k.to(K.I64, k.load(scales, k.add(k.mul(at, k.long(16)), pair))), k.long(4294967295));
+        for (const i of range(0, tiles)) {
+            const xWord = k.sload(xw, k.add(k.long(st * bn * 2 + half), k.mul(k.add(k.long(16 * i), pair), k.long(2))));
+            const bt = k.mmaLoadB(xs, k.long((st * bn + 16 * i) * 32 + 16 * half), k.long(32), true);
+            acc[i] = k.mmaScaled(a, bt, acc[i], k.or(aWord, k.shl(k.to(K.I64, xWord), k.long(32))));
+        }
+    }
+    k.barrier();
+    let rowScale: Vec<i64> = []; let cols: Vec<i64> = [];
+    for (const j of range(0, 2)) {
+        const col = k.add(k.mul(ob, k.long(16)), k.mmaRow(2 * j)); cols.push(col);
+        rowScale.push(k.load(book, k.add(k.mul(rb, k.long(16)), k.mmaRow(2 * j))));
+    }
+    const sAt = k.mul(s, k.long(dim));
+    const ws = [k.load(w, k.add(sAt, cols[0])), k.load(w, k.add(sAt, cols[1]))];
+    for (const i of range(0, tiles)) {
+        let rsv: Vec<i64> = [];
+        for (const c of range(0, 4)) { rsv.push(k.load(rs, k.add(rsAt[4 * i + c], s))); }
+        for (const r of range(0, 8)) {
+            const at = 4 * i + colOf[r];
+            const u = k.mul(k.mul(k.mmaGet(acc[i], r), xsc[at]), rowScale[rowOf[r]]);
+            const hAt = k.add(k.mul(k.add(k.long(16 * i), k.mmaCol(r)), k.long(UP_MIX_COLS)), k.add(k.mul(warp, k.long(16)), k.mmaRow(r)));
+            const hv = k.sload(hs, hAt);
+            const normed = k.mul(hv, k.mul(rsv[colOf[r]], ws[rowOf[r]]));
+            k.set(sums[8 * i + r], k.fma(k.sigmoid(u), normed, k.get(sums[8 * i + r])));
+        }
+    }
+    k.barrier();
+    k.next();
+    const mean = k.float(1.0 / f64(hc)); const rows = k.mul(warp, k.long(16 * 32));
+    for (const i of range(0, tiles)) {
+        for (const r of range(0, 8)) {
+            const tok = toks[4 * i + colOf[r]]; const v = k.mul(k.get(sums[8 * i + r]), mean);
+            if (writeY) {
+                k.when(k.lt(tok, count)); k.store(y, k.add(k.mul(tok, k.long(dim)), cols[rowOf[r]]), v); k.end();
+            }
+            if (nvOut) { k.sstore(stage, k.add(rows, k.add(k.mul(k.mmaCol(r), k.long(32)), k.mmaRow(r))), v); }
+        }
+        if (!nvOut) { continue; }
+        k.warpBarrier();
+        const to: GemmOut = { y: qOut, n: dim, ys: dim, count: count, splits: 1, ks: -1, add: false, xscale: -1, rowScales: -1 };
+        const out: NvOut = { pairs: 0, nv: true, steps: steps, lines: lines, staged: dim };
+        nvPut(k, to, out, stage, rows, k.add(first, k.long(16 * i)), ob, k.truth(true), lane);
+        k.warpBarrier();
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Stream-mix epilogue for `hcUpMixPackNvKernel`: transposes one stream's `16*tiles x 128` tile through `uS` and
+ * accumulates `sigmoid(u) * F_HN` into `yAcc` using 16-byte coalesced `load4` when `vecMix` is true. */
+function emitHcUpPackMix(
+    k: mut Kernel, vecMix: bool, halfHn: bool, useHalf: bool, tiles: i64, dim: i64, hc: i64,
+    s: i64, warp: i64, first: i64, last: i64, colVec: i64, r16Vec: i64, c8Vec: i64,
+    colCoalesced: i64, uWarpBase: i64, rBase: i64, c16: i64,
+    uS: i64, hBuf: i64, f32: Vec<i64>, acc: Vec<i64>, bks: Vec<i64>, yAcc: Vec<i64>
+): void {
+    if (vecMix) {
+        const sOffV = k.add(k.mul(s, k.long(dim)), colVec);
+        const uRowBase = k.add(k.mul(r16Vec, k.long(16 * GEMM_WARPS)), c8Vec);
+        for (const ti of range(0, tiles)) {
+            for (const r of range(0, 8)) {
+                const rawU = useHalf ? k.get(f32[8 * ti + r]) : k.mmaGet(k.get(acc[ti]), r);
+                const cOut = k.add(k.mul(warp, k.long(16)), k.mmaRow(r));
+                k.sstore(uS, k.add(k.mul(k.mmaCol(r), k.long(16 * GEMM_WARPS)), cOut), k.mul(rawU, bks[r]));
+            }
+            k.barrier();
+            const safeTok = k.min(k.add(first, k.add(k.long(16 * ti), r16Vec)), last);
+            const u0 = k.sload4(uS, uRowBase);
+            const u1 = k.sload4(uS, k.add(uRowBase, k.long(4)));
+            const hAt = k.add(k.mul(safeTok, k.long(hc * dim)), sOffV);
+            if (halfHn) {
+                const hv = k.load4(hBuf, hAt, k.truth(true));
+                for (const w of range(0, 4)) {
+                    const hw = k.lane(hv, w);
+                    const h0 = k.bits(K.F32, k.shl(hw, k.int(16)));
+                    const h1 = k.bits(K.F32, k.and(hw, k.int(-65536)));
+                    const uv0 = w < 2 ? k.lane(u0, 2 * w) : k.lane(u1, 2 * w - 4);
+                    const uv1 = w < 2 ? k.lane(u0, 2 * w + 1) : k.lane(u1, 2 * w - 3);
+                    k.set(yAcc[8 * ti + 2 * w], k.fma(k.sigmoid(uv0), h0, k.get(yAcc[8 * ti + 2 * w])));
+                    k.set(yAcc[8 * ti + 2 * w + 1], k.fma(k.sigmoid(uv1), h1, k.get(yAcc[8 * ti + 2 * w + 1])));
+                }
+            } else {
+                const hv0 = k.load4(hBuf, hAt, k.truth(true));
+                const hv1 = k.load4(hBuf, k.add(hAt, k.long(4)), k.truth(true));
+                for (const j of range(0, 4)) {
+                    k.set(yAcc[8 * ti + j], k.fma(k.sigmoid(k.lane(u0, j)), k.lane(hv0, j), k.get(yAcc[8 * ti + j])));
+                    k.set(yAcc[8 * ti + 4 + j], k.fma(k.sigmoid(k.lane(u1, j)), k.lane(hv1, j), k.get(yAcc[8 * ti + 4 + j])));
+                }
+            }
+            k.barrier();
+        }
+        return;
+    }
+    const sOff = k.add(k.mul(s, k.long(dim)), colCoalesced);
+    for (const ti of range(0, tiles)) {
+        for (const r of range(0, 8)) {
+            const rawU = useHalf ? k.get(f32[8 * ti + r]) : k.mmaGet(k.get(acc[ti]), r);
+            k.sstore(uS, k.add(uWarpBase, k.add(k.mul(k.mmaCol(r), k.long(16)), k.mmaRow(r))), k.mul(rawU, bks[r]));
+        }
+        k.warpBarrier();
+        for (const rr of range(0, 8)) {
+            const r16 = k.add(k.long(2 * rr), rBase);
+            const safeTok = k.min(k.add(first, k.add(k.long(16 * ti), r16)), last);
+            const uv = k.sload(uS, k.add(uWarpBase, k.add(k.mul(r16, k.long(16)), c16)));
+            const hv = k.load(hBuf, k.add(k.mul(safeTok, k.long(hc * dim)), sOff));
+            k.set(yAcc[8 * ti + rr], k.fma(k.sigmoid(uv), hv, k.get(yAcc[8 * ti + rr])));
+        }
+        k.warpBarrier();
+    }
+}
+/** Fused HC `up` NVFP4 packed-MMA + coalesced stream mix for `hasMmaPack` (Ampere/Ada/Hopper, rows >= 128):
+ * `tiles = 2` (`bn = 32`), runtime stream/group loops (zero register spills, 2 CTAs/SM), stages `F_M` once into SMEM
+ * and transposes each stream's `32 x 16` tile through `uS` for 100% coalesced `F_HN` reads and `W_Y` stores. */
+function hcUpMixPackNvKernel(
+    dim: i64, hc: i64, kk: i64, halfHn: bool = false, halfY: bool = false,
+    hwNv: bool = false, hwFp8: bool = false, halfAcc: bool = false, fp8Pack: bool = false
+): Kernel {
+    assert(dim % 16 === 0 && kk % 64 === 0 && kk <= 256);
+    const tiles: i64 = fp8Pack ? 4 : 2; const bn = 16 * tiles; const threads = 32 * GEMM_WARPS;
+    const dimBlocks = dim / 16; const perUnit = (dimBlocks + GEMM_WARPS - 1) / GEMM_WARPS;
+    const totalSteps = kk / 32; const chunks = kk / 64; const groups = (kk + GROUP - 1) / GROUP;
+    const useHalf = halfAcc || fp8Pack;
+    const rowStride: i64 = fp8Pack ? F8_ROW : 40;
+    const tileStride = 16 * rowStride;
+    const vecMix = dim % (16 * GEMM_WARPS) === 0;
+    let k = K.kernel("hcupmixp2", threads);
+    const y = k.buffer("y", halfY ? K.E_BF16 : K.E_F32);
+    const x = k.buffer("x", K.E_F32);
+    const hBuf = k.buffer("h", halfHn ? K.E_BF16 : K.E_F32);
+    const codes = k.buffer("codes", K.E_I32);
+    const scales = k.buffer("scales", K.E_I32);
+    const book = k.buffer("book", K.E_F32);
+    const count = k.scalar("count");
+    const xs = fp8Pack ? k.workgroup(K.E_E4M3X2, totalSteps * bn * rowStride) : k.workgroup(K.E_F16, totalSteps * bn * rowStride);
+    const xScales = fp8Pack ? k.workgroup(K.E_F32, totalSteps * bn) : -1;
+    const uS = k.workgroup(K.E_F32, GEMM_WARPS * 16 * 16);
+    const b = k.gid(); const t = k.tid();
+    const warp = k.ushr(t, k.long(5)); const lane = k.and(t, k.long(31));
+    const g = k.ushr(lane, k.long(2)); const q = k.and(lane, k.long(3));
+    const blk = gemmBlock(k, b, count, bn, 1, perUnit);
+    const fb = blk[0]; const tb = blk[1];
+    const ob0 = k.add(k.mul(fb, k.long(GEMM_WARPS)), warp);
+    const live = k.lt(ob0, k.long(dimBlocks));
+    const ob = k.min(ob0, k.long(dimBlocks - 1));
+    const first = k.mul(tb, k.long(bn));
+    const last = k.sub(count, k.long(1));
+    const xl = gemmLoads(k, x, xs, t, threads, first, bn, count, kk, k.long(totalSteps), 1, false, false, -1, false, 0, -1, fp8Pack, xScales);
+    for (const st of range(0, totalSteps)) {
+        gemmFetch(k, xl, k.long(st), 0);
+        gemmPut(k, xl, st, 0);
+    }
+    k.barrier();
+    const c16 = k.and(lane, k.long(15));
+    const rBase = k.ushr(lane, k.long(4));
+    const colCoalesced = k.add(k.mul(ob, k.long(16)), c16);
+    const uWarpBase = k.mul(warp, k.long(256));
+    const r16Vec = k.ushr(t, k.long(4));
+    const c8Vec = k.mul(k.and(t, k.long(15)), k.long(8));
+    const colVec = k.add(k.mul(fb, k.long(16 * GEMM_WARPS)), c8Vec);
+    let yAcc: Vec<i64> = [];
+    for (const _i of range(0, vecMix ? 8 * tiles : bn / 2)) { yAcc.push(k.variable(k.float(0.0))); }
+    const mult = fp8Pack ? 256.0 : halfAcc ? 32768.0 : 1.0;
+    const s = k.repeat(k.long(0), k.long(hc), k.long(1));
+    const rb = k.add(k.mul(s, k.long(dimBlocks)), ob);
+    const w0: GemmWeights = {
+        codes: codes, scales: scales, subs: book, values: -1, wa: -1, rb: rb,
+        warp: warp, lane: lane, g: g, q: q, chunks: chunks, groups: groups, format: NV4, bits: 4,
+        q2Book: [], hwNv: hwNv, hwFp8: hwFp8, halfAcc: halfAcc
+    };
+    let f32: Vec<i64> = []; let acc: Vec<i64> = [];
+    if (useHalf) {
+        for (const _i of range(0, 8 * tiles)) { f32.push(k.variable(k.float(0.0))); }
+    } else {
+        for (const _i of range(0, tiles)) { acc.push(k.variable(k.mmaZero())); }
+    }
+    const grp = k.repeat(k.long(0), k.long(groups), k.long(1));
+    const words0 = gemmCodes(k, codes, rb, grp, lane, chunks, 4, NV4, groups);
+    const scales0 = gemmScales(k, w0, grp);
+    const stepBase = k.mul(grp, k.long(4));
+    for (const st of range(0, groups === 1 ? totalSteps : 4)) {
+        const step = k.add(stepBase, k.long(st));
+        const guardPartial = groups > 1 && totalSteps % 4 !== 0 && st >= totalSteps % 4;
+        const okSt = guardPartial ? k.lt(step, k.long(totalSteps)) : k.truth(true);
+        const safeStep = guardPartial ? k.select(okSt, step, k.long(0)) : step;
+        if (guardPartial) { k.when(okSt); }
+        if (fp8Pack) {
+            const a0 = gemmPackNvAE4M3(k, w0, words0, scales0, st);
+            for (const ti of range(0, tiles)) {
+                const bt = k.mmaLoadB(xs, k.add(k.mul(safeStep, k.long(bn * rowStride)), k.long(tileStride * ti)), k.long(rowStride));
+                const sg = k.mmaHalf(a0, bt, k.mmaZero());
+                for (const r of range(0, 8)) {
+                    const xsc = k.sload(xScales, k.add(k.mul(safeStep, k.long(bn)), k.add(k.long(16 * ti), k.mmaCol(r))));
+                    k.set(f32[8 * ti + r], k.fma(k.mmaGet(sg, r), xsc, k.get(f32[8 * ti + r])));
+                }
+            }
+        } else if (halfAcc) {
+            // Flush FP16 accumulator every 32-K stage (matching emitPackNvKLoop) to prevent FP16 overflow on Ampere/Ada.
+            const a0 = gemmPackNvA(k, w0, words0, scales0, 2 * st);
+            const a1 = gemmPackNvA(k, w0, words0, scales0, 2 * st + 1);
+            for (const ti of range(0, tiles)) {
+                const base = k.add(k.mul(safeStep, k.long(bn * rowStride)), k.long(tileStride * ti));
+                const bt0 = k.mmaLoadB(xs, base, k.long(rowStride));
+                const bt1 = k.mmaLoadB(xs, k.add(base, k.long(16)), k.long(rowStride));
+                const sg = k.mmaHalf(a1, bt1, k.mmaHalf(a0, bt0, k.mmaZero()));
+                for (const r of range(0, 8)) {
+                    k.set(f32[8 * ti + r], k.add(k.get(f32[8 * ti + r]), k.mmaGet(sg, r)));
+                }
+            }
+        } else {
+            for (const half of range(0, 2)) {
+                const a0 = gemmPackNvA(k, w0, words0, scales0, 2 * st + half);
+                for (const ti of range(0, tiles)) {
+                    const bt = k.mmaLoadB(xs, k.add(k.mul(safeStep, k.long(bn * rowStride)), k.long(tileStride * ti + 16 * half)), k.long(rowStride));
+                    k.set(acc[ti], k.mma(a0, bt, k.get(acc[ti])));
+                }
+            }
+        }
+        if (guardPartial) { k.end(); }
+    }
+    k.next();
+    let bks: Vec<i64> = [];
+    for (const r of range(0, 8)) {
+        const rs = k.load(book, k.add(k.mul(rb, k.long(16)), k.mmaRow(r)));
+        bks.push(useHalf ? k.mul(rs, k.float(mult)) : rs);
+    }
+    emitHcUpPackMix(
+        k, vecMix, halfHn, useHalf, tiles, dim, hc, s, warp, first, last, colVec, r16Vec, c8Vec,
+        colCoalesced, uWarpBase, rBase, c16, uS, hBuf, f32, acc, bks, yAcc
+    );
+    k.next();
+    const invHc = k.float(1.0 / f64(hc));
+    if (vecMix) {
+        for (const ti of range(0, tiles)) {
+            const tok = k.add(first, k.add(k.long(16 * ti), r16Vec));
+            k.when(k.lt(tok, count));
+            const to = k.add(k.mul(tok, k.long(dim)), colVec);
+            for (const w of range(0, 4)) {
+                k.store2(
+                    y, k.add(to, k.long(2 * w)),
+                    k.mul(k.get(yAcc[8 * ti + 2 * w]), invHc),
+                    k.mul(k.get(yAcc[8 * ti + 2 * w + 1]), invHc)
+                );
+            }
+            k.end();
+        }
+    } else {
+        k.when(live);
+        for (const ti of range(0, tiles)) {
+            for (const rr of range(0, 8)) {
+                const tok = k.add(first, k.add(k.long(16 * ti), k.add(k.long(2 * rr), rBase)));
+                k.when(k.lt(tok, count));
+                k.store(y, k.add(k.mul(tok, k.long(dim)), colCoalesced), k.mul(k.get(yAcc[8 * ti + rr]), invHc));
+                k.end();
+            }
+        }
+        k.end();
+    }
+    return k;
+}
+/** 256-thread-per-row HC stream mix for plain models (dim%1024=0): supports BF16 F_U and F_HN (halving memory traffic
+ * with 8-element coalesced 16-byte loads when both are BF16). */
+function hcMixWideKernel(
+    dim: i64, hc: i64, pdl: bool = false, halfU: bool = false, halfHn: bool = false, halfY: bool = false
+): Kernel {
+    let k = K.kernel("hcmixw", 256);
+    const y = k.buffer("y", halfY ? K.E_BF16 : K.E_F32);
+    const u = k.buffer("u", halfU ? K.E_BF16 : K.E_F32);
+    const h = k.buffer("h", halfHn ? K.E_BF16 : K.E_F32);
+    const r = k.gid(); const t = k.tid();
+    const scale = k.float(1.0 / f64(hc));
+    if (pdl) { k.awaitGrid(); }
+    if (halfU && halfHn && dim % 256 === 0) {
+        const turns = (dim + 2047) / 2048;
+        const guard = dim % 2048 !== 0;
+        for (const turn of range(0, turns)) {
+            const at = k.add(k.long(turn * 2048), k.mul(t, k.long(8)));
+            if (guard) { k.when(k.lt(at, k.long(dim))); }
+            let sums: Vec<i64> = [];
+            for (const _ of range(0, 8)) { sums.push(k.float(0.0)); }
+            for (const s of range(0, hc)) {
+                const from = k.add(k.mul(r, k.long(hc * dim)), k.add(k.long(s * dim), at));
+                const uv = k.load4(u, from, k.truth(true)); const hv = k.load4(h, from, k.truth(true));
+                for (const w of range(0, 4)) {
+                    const uw = k.lane(uv, w); const hw = k.lane(hv, w);
+                    const u0 = k.bits(K.F32, k.shl(uw, k.int(16))); const u1 = k.bits(K.F32, k.and(uw, k.int(-65536)));
+                    const h0 = k.bits(K.F32, k.shl(hw, k.int(16))); const h1 = k.bits(K.F32, k.and(hw, k.int(-65536)));
+                    sums[2 * w] = k.fma(k.sigmoid(u0), h0, sums[2 * w]);
+                    sums[2 * w + 1] = k.fma(k.sigmoid(u1), h1, sums[2 * w + 1]);
+                }
+            }
+            const to = k.add(k.mul(r, k.long(dim)), at);
+            for (const w of range(0, 4)) {
+                k.store2(y, k.add(to, k.long(2 * w)), k.mul(sums[2 * w], scale), k.mul(sums[2 * w + 1], scale));
+            }
+            if (guard) { k.end(); }
+        }
+        if (pdl) { k.releaseGrid(); }
+        return k;
+    }
+    const turns = (dim + 1023) / 1024;
+    const guard = dim % 1024 !== 0;
+    for (const turn of range(0, turns)) {
+        const at = k.add(k.long(turn * 1024), k.mul(t, k.long(4)));
+        if (guard) { k.when(k.lt(at, k.long(dim))); }
+        let sums = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+        for (const s of range(0, hc)) {
+            const from = k.add(k.mul(r, k.long(hc * dim)), k.add(k.long(s * dim), at));
+            if (!halfU && !halfHn) {
+                const uv = k.load4(u, from, k.truth(true)); const hv = k.load4(h, from, k.truth(true));
+                for (const j of range(0, 4)) { sums[j] = k.fma(k.sigmoid(k.lane(uv, j)), k.lane(hv, j), sums[j]); }
+            } else if (halfU && !halfHn) {
+                const uw64 = k.load64(u, from); const hv = k.load4(h, from, k.truth(true));
+                const uLo = k.to(K.I32, uw64); const uHi = k.to(K.I32, k.ushr(uw64, k.long(32)));
+                const u0 = k.bits(K.F32, k.shl(uLo, k.int(16))); const u1 = k.bits(K.F32, k.and(uLo, k.int(-65536)));
+                const u2 = k.bits(K.F32, k.shl(uHi, k.int(16))); const u3 = k.bits(K.F32, k.and(uHi, k.int(-65536)));
+                sums[0] = k.fma(k.sigmoid(u0), k.lane(hv, 0), sums[0]);
+                sums[1] = k.fma(k.sigmoid(u1), k.lane(hv, 1), sums[1]);
+                sums[2] = k.fma(k.sigmoid(u2), k.lane(hv, 2), sums[2]);
+                sums[3] = k.fma(k.sigmoid(u3), k.lane(hv, 3), sums[3]);
+            } else {
+                for (const j of range(0, 4)) {
+                    const idx = k.add(from, k.long(j));
+                    sums[j] = k.fma(k.sigmoid(k.load(u, idx)), k.load(h, idx), sums[j]);
+                }
+            }
+        }
+        const to = k.add(k.mul(r, k.long(dim)), at);
+        k.store2(y, to, k.mul(sums[0], scale), k.mul(sums[1], scale));
+        k.store2(y, k.add(to, k.long(2)), k.mul(sums[2], scale), k.mul(sums[3], scale));
+        if (guard) { k.end(); }
+    }
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Workgroup (row r, block b of 128 of mk), one warp: silu(x / hc) of the first `rank` values of row r of x (rows of
+ * dn; 0 past them), rotated where `turned`, into m (rows of mk); with `inject`, block 0 also writes 2 sigmoid(x / hc) of the hc values
+ * after them into inj (rows of hc). */
+function hcActKernel(rank: i64, hc: i64, dn: i64, mk: i64, inject: bool, turned: bool): Kernel {
+    let k = K.kernel("hcact", 32);
+    const m = k.buffer("m", K.E_F32); const inj = k.buffer("inj", K.E_F32); const x = k.buffer("x", K.E_F32);
+    const d = k.buffer("d", K.E_F32);
+    const blocks = (mk + GROUP - 1) / GROUP;
+    const r = k.udiv(k.gid(), k.long(blocks)); const b = k.urem(k.gid(), k.long(blocks));
+    const lane = k.tid();
+    const col0 = k.add(k.mul(b, k.long(GROUP)), k.mul(lane, k.long(4)));
+    let vals: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        const c = k.add(col0, k.long(j));
+        const inside = k.lt(c, k.long(rank));
+        const xv = k.load(x, k.add(k.mul(r, k.long(dn)), k.select(inside, c, k.long(0))));
+        const act = k.select(inside, k.silu(k.mul(xv, k.float(1.0 / f64(hc)))), k.float(0.0));
+        vals.push(turned ? k.mul(act, k.load(d, k.add(k.mul(lane, k.long(4)), k.long(j)))) : act);
+    }
+    const out = turned ? k.hadamard(vals, lane, GROUP) : vals;
+    const guard = mk % GROUP !== 0;
+    if (guard) { k.when(k.lt(col0, k.long(mk))); }
+    const to = k.add(k.mul(r, k.long(mk)), col0);
+    k.store2(m, to, out[0], out[1]); k.store2(m, k.add(to, k.long(2)), out[2], out[3]);
+    if (guard) { k.end(); }
+    if (inject) {
+        k.when(k.both(k.eq(b, k.long(0)), k.lt(lane, k.long(hc))));
+        const z = k.load(x, k.add(k.mul(r, k.long(dn)), k.add(k.long(rank), lane)));
+        k.store(
+            inj, k.add(k.mul(r, k.long(hc)), lane), k.mul(k.float(2.0), k.sigmoid(k.mul(z, k.float(1.0 / f64(hc)))))
+        );
+        k.end();
+    }
+    return k;
+}
+/** Workgroup (row r, block b of 128 of dim), one warp: the mean over the hc streams of sigmoid(u) times h (rows of hc
+ * dim) into y (rows of dim), rotated for a linear that reads it, or as it is (`turned` false). */
+function hcMixKernel(dim: i64, hc: i64, turned: bool): Kernel {
+    let k = K.kernel("hcmix", 32);
+    const y = k.buffer("y", K.E_F32); const u = k.buffer("u", K.E_F32); const h = k.buffer("h", K.E_F32);
+    const d = k.buffer("d", K.E_F32);
+    const blocks = dim / GROUP;
+    const r = k.udiv(k.gid(), k.long(blocks)); const b = k.urem(k.gid(), k.long(blocks));
+    const lane = k.tid();
+    const at = k.add(k.mul(b, k.long(GROUP)), k.mul(lane, k.long(4)));
+    let sums: Vec<i64> = [];
+    for (const j of range(0, 4)) { sums.push(k.float(0.0)); }
+    for (const s of range(0, hc)) {
+        const from = k.add(k.mul(r, k.long(hc * dim)), k.add(k.long(s * dim), at));
+        const uv = k.load4(u, from, k.truth(true)); const hv = k.load4(h, from, k.truth(true));
+        for (const j of range(0, 4)) { sums[j] = k.fma(k.sigmoid(k.lane(uv, j)), k.lane(hv, j), sums[j]); }
+    }
+    let vals: Vec<i64> = [];
+    for (const j of range(0, 4)) {
+        const mean = k.mul(sums[j], k.float(1.0 / f64(hc)));
+        vals.push(turned ? k.mul(mean, k.load(d, k.add(k.mul(lane, k.long(4)), k.long(j)))) : mean);
+    }
+    const out = turned ? k.hadamard(vals, lane, GROUP) : vals;
+    const to = k.add(k.mul(r, k.long(dim)), at);
+    k.store2(y, to, out[0], out[1]); k.store2(y, k.add(to, k.long(2)), out[2], out[3]);
+    return k;
+}
+
+// BEGIN candidate assembler
+function assemble(folder: string, arch: string, key: string, k: Kernel): string {
+    const ptx = k.ptx(arch).replaceAll(`.entry ${k.name}(`, ".entry k(");
+    const target = ptx.split(".target ")[1].split("\n")[0];
+    assert(target === arch || target === `${arch}a`);
+    const src = `${folder}/kernel.ptx`; const out = `${folder}/kernel.cubin`;
+    sys.replaceFile(src, utf8(ptx))!;
+    const r = sys.run("ptxas", ["-O3", "-arch", target, "-o", out, src])!.ran();
+    if (r.code !== 0) { sys.fail(`ptxas ${target}: ${r.err}`); }
+    const data = sys.readFile(out)!;
+    assert(data.length > 64 && data[0] === 127u && data[1] === 69u && data[2] === 76u && data[3] === 70u);
+    // Verify DWARF source debug sections and raw PTX source strings are absent from shipped CUBIN images
+    // (ptxas always emits the standard ABI call-frame unwind section .debug_frame even without -g).
+    const raw = string(data);
+    assert(!raw.includes(".debug_info") && !raw.includes(".debug_line") && !raw.includes(".debug_str") && !raw.includes(".version "));
+    // The CUDA ELF ABI stores the SM in the second byte of e_flags for Blackwell+, the first for Ada and earlier.
+    assert(data[18] === 190u && data[19] === 0u);
+    const cc = K.targetSpec("cuda", arch).cc;
+    assert(cc >= 100 ? i64(data[49]) === cc : i64(data[48]) === cc);
+    return `    if (g.arch === "${arch}" && key === "${key}") {\n`
+        + `        return g.cudaImage(key, "k", ${k.threads}, ${k.sharedBytes()}, ${k.awaitsGrid()}, (): bytes => base64Decode("${base64Encode(data)}")!);\n    }\n`;
+}
+
+const BLACKWELL_CUBIN_ARCHES = ["sm_120"];
+
+function main(): void {
+    const args = sys.arguments();
+    if (args.length !== 2) { sys.fail("usage: hc.vok SCRATCH OUTPUT"); }
+    let lines = ["import {Gpu} from \"@vok/hw/gpu\";\nimport {base64Decode} from \"vok/text\";\nexport function image(g: Gpu, key: string): u64 {\n"];
+    for (const rows of range(1, 9)) {
+        for (const arch of BLACKWELL_CUBIN_ARCHES) {
+            for (const pdl of [false, true]) {
+                lines.push(assemble(args[0], arch, downKey(272, 8192, rows, pdl, false, false, false),
+                    projectDown(272, 8192, rows, 8, pdl)));
+                if (rows === 1) { continue; }
+                for (const inject of [false, true]) {
+                    lines.push(assemble(args[0], arch, upKey(2048, 4, 256, 272, 256, inject, rows, pdl, false, false, false),
+                        projectUp(2048, 4, 256, 272, 256, inject, rows, 1, pdl)));
+                }
+            }
+        }
+        if (rows === 1) { continue; }
+        lines.push(assemble(args[0], "sm_89", downKey(272, 8192, rows, false, true, true, false),
+            projectDownHalf(272, 8192, rows, 8, false, true, false)));
+        for (const inject of [false, true]) {
+            lines.push(assemble(args[0], "sm_89", upKey(2048, 4, 256, 272, 256, inject, rows, false, true, true, false),
+                projectUpHalf(2048, 4, 256, 272, 256, inject, rows, 8, false, true, false)));
+        }
+    }
+    assert(lines.length === 1 + 44 * BLACKWELL_CUBIN_ARCHES.length + 21);
+    lines.push("    return 0u;\n}\n");
+    sys.replaceFile(args[1], utf8(lines.join("")))!;
+    console.log(`compiled ${lines.length - 2} CUDA images`);
+}
+// END candidate assembler

@@ -1,0 +1,1374 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The key space of one shard: the store (store.vok) and the containers, and what a command reads and writes through.
+//
+// A command finds its keys as entries (Keyspace.find, read, write): each entry is the key's kind, expiry and place,
+// found by one index probe. Strings are records of the store; a container lives in its kind's pool, and each change
+// of one is also an effect record in the log when the shard persists (effect), so a restart replays the changes in
+// order (Keyspace.recover) with no command layer. The key space knows nothing of connections: commands give it the time,
+// and it reports the keys they wrote (touched) for WATCH and blocked clients.
+import {parseF64, writeU64LE} from "vok/text";
+import {Dir, IoError} from "vok/system";
+import {Reader, writeInt, writeFloat, writeBlob} from "@vok/storage/codec";
+import {
+    Store,
+    Record,
+    keyHash,
+    refKind,
+    refExpires,
+    refIsObject,
+    refObject,
+    withExpiry,
+    NONE,
+    STRING,
+    LIST,
+    HASH,
+    SET,
+    ZSET,
+    STREAM,
+    DOCUMENT,
+    EFFECT,
+    IMAGE,
+    TOMBSTONE,
+    EXPIRY
+} from "./store.vok";
+import {
+    List,
+    ZSet,
+    ZItem,
+    XStream,
+    newStream,
+    XEntry,
+    Id,
+    idLess,
+    idSame,
+    putId,
+    readId,
+    readerAt,
+    encodeList,
+    encodeHash,
+    encodeSet,
+    encodeZSet,
+    encodeStream,
+    encodeGroups,
+    decodeList,
+    decodeHash,
+    decodeSet,
+    decodeZSet,
+    decodeStream,
+    decodeGroups
+} from "./data.vok";
+import {Json, parseBytes, stringify} from "vok/json";
+
+export {NONE, STRING, LIST, HASH, SET, ZSET, STREAM, DOCUMENT};
+
+export function kindName(kind: i64): string {
+    if (kind === STRING) { return "string"; }
+    if (kind === LIST) { return "list"; }
+    if (kind === HASH) { return "hash"; }
+    if (kind === SET) { return "set"; } if (kind === ZSET) { return "zset"; } if (kind === STREAM) { return "stream"; }
+    if (kind === DOCUMENT) { return "ReJSON-RL"; }
+    return "none";
+}
+
+/** Effects: the changes of a container, each one record. NEW makes an empty container of the kind in its value. */
+const NEW: i64 = 0;
+const H_SET: i64 = 1;
+const H_DEL: i64 = 2;
+const S_ADD: i64 = 3;
+const S_REM: i64 = 4;
+const Z_PUT: i64 = 5;
+const Z_REM: i64 = 6;
+const L_FRONT: i64 = 7;
+const L_BACK: i64 = 8;
+const L_POP_FRONT: i64 = 9;
+const L_POP_BACK: i64 = 10;
+const L_SET: i64 = 11;
+const L_STORE: i64 = 12;
+const X_ADD: i64 = 13;
+const X_DEL: i64 = 14;
+const X_TRIM: i64 = 15;
+const X_META: i64 = 16;
+const X_GROUPS: i64 = 17;
+/** A hash field's expiry: its Unix ms (0: none), then the field. */
+const H_TTL: i64 = 18;
+/** A JSON document's new text (whole: documents are small). */
+const J_SET: i64 = 19;
+/** TOMBSTONE subs: one key, every key of a database, two databases swapped. */
+const DELETE_KEY: i64 = 0;
+const FLUSH_DB: i64 = 1;
+const SWAP_DBS: i64 = 2;
+
+/** Values of one kind, with free slots reused. */
+export type Pool<T> = { items: Vec<T>; free: Vec<i64>; };
+function newPool<T>(): Pool<T> { return { items: [], free: [] }; }
+function Pool.take<T>(self: mut Pool<T>, x: T): i64 {
+    if (self.free.length > 0) { const i = self.free.pop()!; self.items[i] = x; return i; }
+    self.items.push(x);
+    return self.items.length - 1;
+}
+function Pool.give<T>(self: mut Pool<T>, i: i64, empty: T): void { self.items[i] = empty; self.free.push(i); }
+
+/** One key of the command: its kind, expiry and place as found. `box` is its slot in its kind's pool. A stream keeps
+ * its state as the command found it (`meta`, `groups`), so the command's end logs what changed. */
+export type Entry = {
+    db: i64;
+    key: bytes;
+    h: u64;
+    /** The index slot the entry was read at (-1: none), good while the index shape is still `shape`. */
+    at: i64;
+    shape: i64;
+    kind: i64;
+    present: bool;
+    ref: u64;
+    obj: i64;
+    box: i64;
+    expires: i64;
+    meta: bytes;
+    groups: bytes;
+};
+
+export type Keyspace = {
+    store: Store;
+    databases: i64;
+    /** Keys in each database. */
+    counts: Vec<i64>;
+    lists: Pool<List>;
+    hashes: Pool<Map<bytes, bytes>>;
+    sets: Pool<Map<bytes, bool>>;
+    zsets: Pool<ZSet>;
+    jsons: Pool<Json>;
+    streams: Vec<XStream>;
+    freeStreams: Vec<i64>;
+    /** The command's keys (Keyspace.next clears them). */
+    entries: Vec<Entry>;
+    now: i64;
+    changed: i64;
+    seed: u64;
+    expiredKeys: i64;
+    hits: i64;
+    misses: i64;
+    /** With `tracking` (a client watches keys or waits on them), the database-qualified keys commands wrote. */
+    tracking: bool;
+    touched: Vec<bytes>;
+    /** The hash the active expiry cycle goes on from. */
+    expiryCursor: u64;
+    /** The shards of the server (1: every key is here; -1: only the keys the command named, in a cross command's copy):
+     * SORT reads keys its patterns form only where they live (collections.vok sortBy). */
+    shards: i64;
+    /** Hash field expiries (HEXPIRE): by the hash's object, each field's Unix ms. Most hashes have none. */
+    fieldTtls: Map<i64, Map<bytes, i64>>;
+    /** The segment compaction empties, and its next record (-1: none). */
+    victim: i64;
+    victimAt: i64;
+};
+
+export function newKeyspace(databases: i64, seed: u64, segmentBytes: i64): Keyspace {
+    let counts: Vec<i64> = new Array(databases).fill(0);
+    return {
+        store: new Store(segmentBytes), databases: databases, counts: counts, lists: new Pool<List>(),
+        hashes: new Pool<Map<bytes, bytes>>(), sets: new Pool<Map<bytes, bool>>(), zsets: new Pool<ZSet>(), streams: [],
+        freeStreams: [], entries: [], now: 0, changed: 0, seed: seed | 1u, expiredKeys: 0, hits: 0, misses: 0,
+        tracking: false, touched: [], expiryCursor: 0u, victim: -1, victimAt: 0, shards: 1,
+        fieldTtls: new Map<i64, Map<bytes, i64>>(), jsons: new Pool<Json>()
+    };
+}
+/** Readies the key space for the next command: logs the changed streams of the last one, and forgets its keys. */
+export function Keyspace.next(self: mut Keyspace): void {
+    if (self.store.persistent) {
+        for (const i of range(0, self.entries.length)) {
+            if (self.entries[i].kind === STREAM && self.entries[i].box >= 0 && self.entries[i].present) {
+                self.logStream(i);
+            }
+        }
+    }
+    self.entries.length = 0;
+}
+/** The database-qualified name WATCH and blocking track a key by. */
+export function dbKey(db: i64, key: bytes): bytes { let out = b""; writeU64LE(out, u64(db)); return out + key; }
+export function Keyspace.random(self: mut Keyspace): u64 {
+    let generator = new Random(self.seed);
+    const value = generator.next();
+    self.seed = generator.state();
+    return value;
+}
+export function Keyspace.below(self: mut Keyspace, n: i64): i64 {
+    if (n <= 0) { return 0; }
+    return i64(self.random() % u64(n));
+}
+
+// ---- keys ---------------------------------------------------------------------------------------
+
+/** Notes a write to the key. */
+export function Keyspace.touch(self: mut Keyspace, db: i64, key: bytes): void {
+    self.changed += 1;
+    if (self.tracking) { self.touched.push(dbKey(db, key)); }
+}
+/** The slot of the entry of DB/KEY (hash H) the command has, or -1. */
+function Keyspace.cached(self: Keyspace, h: u64, db: i64, key: bytes): i64 {
+    // The hash first: an MSET of ten keys of one length compared their bytes 45 times (16% of its CPU).
+    for (const k of range(0, self.entries.length)) {
+        if (self.entries[k].h === h && self.entries[k].db === db && self.entries[k].key === key) { return k; }
+    }
+    return -1;
+}
+/** The entry of DB/KEY, found once a command. */
+function Keyspace.entry(self: mut Keyspace, db: i64, key: bytes): i64 {
+    const h = keyHash(db, key);
+    const cached = self.cached(h, db, key);
+    if (cached >= 0) { return cached; }
+    const at = self.store.locate(h, db, key);
+    let en: Entry = {
+        db: db,
+        key: key,
+        h: h,
+        at: at,
+        shape: self.store.shape,
+        kind: NONE,
+        present: false,
+        ref: 0u,
+        obj: -1,
+        box: -1,
+        expires: 0,
+        meta: b"",
+        groups: b""
+    };
+    if (at >= 0) {
+        const ref = self.store.refAt(at);
+        en.present = true; en.ref = ref; en.kind = refKind(ref);
+        if (refIsObject(ref)) {
+            const o = refObject(ref);
+            en.obj = o; en.box = self.store.objectBoxes[o]; en.expires = self.store.objectExpires[o];
+        } else if (refExpires(ref)) {
+            en.expires = self.store.expiresOf(ref);
+        }
+    }
+    self.entries.push(en);
+    return self.entries.length - 1;
+}
+/** The index slot of entry SLOT's key: the one entry read while no pair has moved since, else a new probe (INCR found
+ * its key twice). */
+function Keyspace.place(self: mut Keyspace, slot: i64): i64 {
+    if (self.entries[slot].shape === self.store.shape) { return self.entries[slot].at; }
+    const en = self.entries[slot];
+    return self.store.locate(en.h, en.db, en.key);
+}
+/** The key's entry slot, or -1 when it is absent or expired (an expired key is deleted). */
+export function Keyspace.find(self: mut Keyspace, db: i64, key: bytes): i64 {
+    const slot = self.entry(db, key);
+    if (!self.entries[slot].present) { return -1; }
+    const exp = self.entries[slot].expires;
+    if (exp !== 0 && exp <= self.now) { self.drop(slot); self.expiredKeys += 1; self.touch(db, key); return -1; }
+    if (self.fieldTtls.size() > 0 && self.entries[slot].kind === HASH && !self.purgeFields(slot)) { return -1; }
+    return slot;
+}
+/** Read access for `kind`: the slot, -1 when absent, -2 when it holds another kind. */
+export function Keyspace.read(self: mut Keyspace, db: i64, key: bytes, kind: i64): i64 {
+    const slot = self.find(db, key);
+    if (slot < 0) { self.misses += 1; return -1; }
+    if (self.entries[slot].kind !== kind) { return -2; }
+    self.hits += 1;
+    return slot;
+}
+/** Write access for `kind`: the existing slot (-2 for another kind) or a new empty one. */
+export function Keyspace.write(self: mut Keyspace, db: i64, key: bytes, kind: i64): i64 {
+    const slot = self.find(db, key);
+    if (slot >= 0) {
+        if (self.entries[slot].kind !== kind) { return -2; }
+        return slot;
+    }
+    return self.create(db, key, kind);
+}
+/** A new empty key of KIND (an existing key goes first). A string has its record once a value is set (setStr). */
+export function Keyspace.create(self: mut Keyspace, db: i64, key: bytes, kind: i64): i64 {
+    const slot = self.entry(db, key);
+    if (self.entries[slot].present) { self.drop(slot); }
+    self.counts[db] += 1;
+    self.entries[slot].present = true; self.entries[slot].kind = kind; self.entries[slot].expires = 0;
+    if (kind === STRING) { self.entries[slot].ref = 0u; return slot; }
+    let box: i64 = -1;
+    if (kind === LIST) { box = self.lists.take(new List()); }
+    else if (kind === HASH) { box = self.hashes.take(new Map<bytes, bytes>()); }
+    else if (kind === SET) { box = self.sets.take(new Map<bytes, bool>()); }
+    else if (kind === ZSET) { box = self.zsets.take(new ZSet()); }
+    else if (kind === DOCUMENT) { box = self.jsons.take({ kind: "null" }); }
+    else {
+        if (self.freeStreams.length > 0) { box = self.freeStreams.pop()!; self.streams[box] = newStream(); }
+        else { box = self.streams.length; self.streams.push(newStream()); }
+    }
+    const h = self.entries[slot].h;
+    const o = self.store.newObject(h, db, key, kind, box);
+    self.entries[slot].obj = o;
+    self.entries[slot].box = box;
+    self.entries[slot].ref = self.store.refAt(self.store.locate(h, db, key));
+    let v = b""; v.push(u64(kind));
+    self.effect(slot, NEW, v);
+    if (kind === STREAM) { self.snapshotStream(slot); }
+    return slot;
+}
+/** Removes the key, its container with it. */
+export function Keyspace.drop(self: mut Keyspace, slot: i64): void {
+    const en = self.entries[slot];
+    if (!en.present) { return; }
+    const at = self.place(slot);
+    if (at >= 0) {
+        const ref = self.store.refAt(at);
+        self.store.removeAt(at);
+        if (refIsObject(ref)) {
+            self.release(en.kind, en.box);
+            self.fieldTtls.delete(refObject(ref));
+            self.store.dropObject(refObject(ref));
+        }
+        else { self.store.release(ref); }
+        self.store.log(TOMBSTONE, en.db, DELETE_KEY, 0, en.key, b"");
+    }
+    self.counts[en.db] -= 1;
+    self.entries[slot].present = false; self.entries[slot].kind = NONE; self.entries[slot].ref = 0u;
+    self.entries[slot].obj = -1; self.entries[slot].box = -1; self.entries[slot].expires = 0;
+}
+function Keyspace.release(self: mut Keyspace, kind: i64, box: i64): void {
+    if (kind === LIST) { self.lists.give(box, new List()); }
+    else if (kind === HASH) { self.hashes.give(box, new Map<bytes, bytes>()); }
+    else if (kind === SET) { self.sets.give(box, new Map<bytes, bool>()); }
+    else if (kind === ZSET) { self.zsets.give(box, new ZSet()); }
+    else if (kind === DOCUMENT) { self.jsons.give(box, { kind: "null" }); }
+    else if (kind === STREAM) { self.streams[box] = newStream(); self.freeStreams.push(box); }
+}
+/** Deletes the key; whether it existed. */
+export function Keyspace.delete(self: mut Keyspace, db: i64, key: bytes): bool {
+    const slot = self.find(db, key);
+    if (slot < 0) { return false; }
+    self.drop(slot);
+    self.touch(db, key);
+    return true;
+}
+/** Deletes the key when its container became empty (Redis never keeps empty containers). */
+export function Keyspace.settle(self: mut Keyspace, slot: i64): void {
+    const en = self.entries[slot];
+    if (!en.present) { return; }
+    let empty = false;
+    if (en.kind === LIST) { empty = self.lists.items[en.box].size() === 0; }
+    else if (en.kind === HASH) { empty = self.hashes.items[en.box].size() === 0; }
+    else if (en.kind === SET) { empty = self.sets.items[en.box].size() === 0; }
+    else if (en.kind === ZSET) { empty = self.zsets.items[en.box].size() === 0; }
+    if (empty) { self.drop(slot); }
+}
+/** Sets the key's expiry (Unix ms; 0 for none). */
+export function Keyspace.setExpiry(self: mut Keyspace, slot: i64, at: i64): void {
+    const en = self.entries[slot];
+    self.entries[slot].expires = at;
+    if (en.kind === STRING) {
+        if (en.ref === 0u) { return; }
+        const p = self.place(slot);
+        const r = self.store.recordAt(en.ref);
+        self.entries[slot].ref = self.store.putString(en.h, p, en.db, en.key, r.value, at);
+        return;
+    }
+    self.store.objectExpires[en.obj] = at;
+    const p = self.place(slot);
+    self.store.setRefAt(p, withExpiry(self.store.refAt(p), at !== 0));
+    self.store.log(EXPIRY, en.db, 0, at, en.key, b"");
+}
+/** Sets a string key's value, keeping its expiry. */
+export function Keyspace.setStr(self: mut Keyspace, slot: i64, value: bytes): void {
+    const en = self.entries[slot];
+    const p = self.place(slot);
+    self.entries[slot].ref = self.store.putString(en.h, p, en.db, en.key, value, en.expires);
+}
+/** The value of a string key. */
+export function Keyspace.value(self: mut Keyspace, slot: i64): bytes {
+    if (self.entries[slot].ref === 0u) { return b""; }
+    return self.store.value(self.entries[slot].ref);
+}
+/** The byte length of a string key, without reading its value. */
+export function Keyspace.strlen(self: mut Keyspace, slot: i64): i64 {
+    if (self.entries[slot].ref === 0u) { return 0; }
+    return self.store.valueLength(self.entries[slot].ref);
+}
+/** The index slot of a string key without a TTL that the command has no entry of (-1: absent), or -2 for any other
+ * key: a plain key takes one probe and no entry (SET, MSET and INCR built an entry and probed twice). */
+export function Keyspace.plainAt(self: mut Keyspace, h: u64, db: i64, key: bytes): i64 {
+    if (self.cached(h, db, key) >= 0) { return -2; }
+    const at = self.store.locate(h, db, key);
+    if (at < 0) { return -1; }
+    const ref = self.store.refAt(at);
+    return refIsObject(ref) || refExpires(ref) ? -2 : at;
+}
+/** The value of the plain string at index slot AT (plainAt). */
+export function Keyspace.plainValue(self: mut Keyspace, at: i64): bytes {
+    return self.store.value(self.store.refAt(at));
+}
+/** Appends the value of the plain string at index slot AT (plainAt) to OUT as a RESP bulk string, straight from its
+ * record: GET copied it out of the record and then into OUT. */
+export function Keyspace.plainBulk(self: mut Keyspace, at: i64, out: mut bytes): void {
+    self.store.bulkTo(self.store.refAt(at), out);
+}
+/** Writes plain key DB/KEY (hash H) at index slot AT (plainAt; -1: a new key), with no TTL. */
+export function Keyspace.putPlain(self: mut Keyspace, h: u64, at: i64, db: i64, key: bytes, value: bytes): void {
+    if (at < 0) { self.counts[db] += 1; }
+    self.store.putString(h, at, db, key, value, 0);
+    self.touch(db, key);
+}
+/** SET with no options. */
+export function Keyspace.setString(self: mut Keyspace, db: i64, key: bytes, value: bytes): void {
+    const h = keyHash(db, key);
+    const at = self.plainAt(h, db, key);
+    if (at === -2) {
+        self.putString(db, key, value, false);
+    } else {
+        self.putPlain(h, at, db, key, value);
+    }
+}
+/** Stores a string value, keeping or clearing the expiry. */
+export function Keyspace.putString(self: mut Keyspace, db: i64, key: bytes, value: bytes, keepTtl: bool): i64 {
+    return self.storeString(self.find(db, key), db, key, value, keepTtl);
+}
+/** Keyspace.putString of a key the command found already at FOUND (Keyspace.find). */
+export function Keyspace.storeString(
+    self: mut Keyspace, found: i64, db: i64, key: bytes, value: bytes, keepTtl: bool
+): i64 {
+    let slot = found;
+    if (slot >= 0 && self.entries[slot].kind !== STRING) { self.drop(slot); slot = -1; }
+    let expires: i64 = 0; if (slot >= 0 && keepTtl) { expires = self.entries[slot].expires; }
+    if (slot < 0) {
+        slot = self.entry(db, key);
+        self.counts[db] += 1;
+        self.entries[slot].present = true; self.entries[slot].kind = STRING;
+    }
+    const en = self.entries[slot];
+    let p: i64 = -1; if (en.ref !== 0u) { p = self.place(slot); }
+    self.entries[slot].ref = self.store.putString(en.h, p, db, key, value, expires);
+    self.entries[slot].expires = expires;
+    self.touch(db, key);
+    return slot;
+}
+/** The live keys of a database, in hash order. */
+export function Keyspace.keys(self: mut Keyspace, db: i64): Vec<bytes> {
+    let out: Vec<bytes> = [];
+    let cursor = 0u;
+    while (true) {
+        const w = self.store.walk(cursor, 1024);
+        for (const ref of w.refs) {
+            const k = self.keyOf(ref, db);
+            if (k !== undefined) { out.push(k); }
+        }
+        if (w.next === 0u) { return out; }
+        cursor = w.next;
+    }
+}
+/** The key REF names when it is a live key of DB. */
+export function Keyspace.keyOf(self: mut Keyspace, ref: u64, db: i64): Option<bytes> {
+    let expires: i64 = 0;
+    let key = b"";
+    if (refIsObject(ref)) {
+        const o = refObject(ref);
+        if (self.store.objectDbs[o] !== db) { return undefined; }
+        expires = self.store.objectExpires[o]; key = self.store.objectKeys[o];
+    } else {
+        const r = self.store.recordAt(ref);
+        if (r.db !== db) { return undefined; }
+        expires = r.expires; key = r.key;
+    }
+    if (expires !== 0 && expires <= self.now) { return undefined; }
+    return key;
+}
+/** A page of SCAN: the live keys of DB (with their kinds) among COUNT keys of the index from hash CURSOR on, and the
+ * cursor after them (0: done). */
+export type ScanPage = {keys: Vec<bytes>; kinds: Vec<i64>; next: u64;};
+export function Keyspace.scan(self: mut Keyspace, db: i64, cursor: u64, count: i64): ScanPage {
+    const w = self.store.walk(cursor, count);
+    let page: ScanPage = {keys: [], kinds: [], next: w.next};
+    for (const ref of w.refs) {
+        const k = self.keyOf(ref, db);
+        if (k !== undefined) { page.keys.push(k); page.kinds.push(refKind(ref)); }
+    }
+    return page;
+}
+/** A random live key of DB, or none: the first one at or after a random hash. */
+export function Keyspace.randomKey(self: mut Keyspace, db: i64): Option<bytes> {
+    if (self.counts[db] === 0) { return undefined; }
+    let cursor = self.random();
+    let wrapped = false;
+    while (true) {
+        const w = self.store.walk(cursor, 64);
+        for (const ref of w.refs) { const k = self.keyOf(ref, db); if (k !== undefined) { return k; } }
+        if (w.next === 0u) { if (wrapped) { return undefined; } wrapped = true; cursor = 0u; } else { cursor = w.next; }
+    }
+}
+/** The elements of the container at SLOT. */
+export function Keyspace.count(self: Keyspace, slot: i64): i64 {
+    const en = self.entries[slot];
+    if (en.kind === LIST) { return self.lists.items[en.box].size(); }
+    if (en.kind === HASH) { return self.hashes.items[en.box].size(); }
+    if (en.kind === SET) { return self.sets.items[en.box].size(); }
+    if (en.kind === ZSET) { return self.zsets.items[en.box].size(); }
+    if (en.kind === STREAM) { return self.streams[en.box].size(); }
+    if (en.kind === DOCUMENT) { return 1; }
+    return 0;
+}
+
+// ---- JSON documents ------------------------------------------------------------------------------
+
+/** The document of a JSON key. */
+export function Keyspace.jsonDoc(self: Keyspace, slot: i64): Json { return self.jsons.items[self.entries[slot].box]; }
+/** Replaces the document of a JSON key, and logs it whole. */
+export function Keyspace.setJson(self: mut Keyspace, slot: i64, doc: Json): void {
+    self.jsons.items[self.entries[slot].box] = doc;
+    self.effect(slot, J_SET, utf8(stringify(doc)));
+    const en = self.entries[slot];
+    self.touch(en.db, en.key);
+}
+/** The key count of `db` (keys past their expiry count until they are collected, as in Redis). */
+export function Keyspace.size(self: Keyspace, db: i64): i64 { return self.counts[db]; }
+/** Moves the key (with its container) to `target` in database `to`; the target is absent. */
+export function Keyspace.rename(self: mut Keyspace, slot: i64, to: i64, target: bytes): i64 {
+    const source = self.entries[slot];
+    if (source.kind === STRING) {
+        const value = self.value(slot);
+        self.drop(slot);
+        const moved = self.storeString(-1, to, target, value, false);
+        if (source.expires !== 0) { self.setExpiry(moved, source.expires); }
+        return moved;
+    }
+    // A container keeps its object; its index entry and identity move.
+    const at = self.store.locate(source.h, source.db, source.key);
+    const ref = self.store.refAt(at);
+    self.store.removeAt(at);
+    self.store.log(TOMBSTONE, source.db, DELETE_KEY, 0, source.key, b"");
+    self.counts[source.db] -= 1;
+    self.entries[slot].present = false; self.entries[slot].kind = NONE;
+    const moved = self.entry(to, target);
+    const o = refObject(ref);
+    self.store.objectDbs[o] = to; self.store.objectKeys[o] = target;
+    self.store.insert(self.entries[moved].h, ref);
+    self.counts[to] += 1;
+    self.entries[moved].present = true; self.entries[moved].kind = source.kind; self.entries[moved].ref = ref;
+    self.entries[moved].obj = o; self.entries[moved].box = source.box; self.entries[moved].expires = source.expires;
+    self.logImage(moved);
+    return moved;
+}
+
+// ---- effects ------------------------------------------------------------------------------------
+
+/** Logs a change of the container at SLOT (persistent shards only). */
+function Keyspace.effect(self: mut Keyspace, slot: i64, code: i64, value: bytes): void {
+    if (!self.store.persistent) { return; }
+    const en = self.entries[slot];
+    self.store.log(EFFECT, en.db, code, 0, en.key, value);
+}
+/** Logs the whole container at SLOT (its image): later effects build on it, and compaction drops the ones before. */
+function Keyspace.logImage(self: mut Keyspace, slot: i64): void {
+    if (!self.store.persistent) { return; }
+    const en = self.entries[slot];
+    const body = self.encodeBody(en.kind, en.box, en.obj);
+    const pos = self.store.log(IMAGE, en.db, en.kind, en.expires, en.key, body);
+    self.store.objectBases[en.obj] = pos;
+}
+function one(a: bytes): bytes { return a; }
+function pair(a: bytes, b: bytes): bytes { let v = b""; writeBlob(v, a); v += b; return v; }
+function Keyspace.snapshotStream(self: mut Keyspace, slot: i64): void {
+    if (!self.store.persistent || self.entries[slot].meta.length > 0) { return; }
+    const x = self.streams[self.entries[slot].box];
+    self.entries[slot].meta = streamMeta(x);
+    let g = b""; encodeGroups(g, x.groups); self.entries[slot].groups = g;
+}
+function streamMeta(x: XStream): bytes {
+    let m = b"";
+    putId(m, x.last);
+    writeInt(m, x.added);
+    putId(m, x.maxDeleted);
+    return m;
+}
+/** Logs a stream's state when the command changed it: its IDs and counters, then its groups. */
+function Keyspace.logStream(self: mut Keyspace, slot: i64): void {
+    if (self.entries[slot].meta.length === 0) { return; }
+    const x = self.streams[self.entries[slot].box];
+    const meta = streamMeta(x);
+    if (meta !== self.entries[slot].meta) { self.effect(slot, X_META, meta); }
+    let g = b""; encodeGroups(g, x.groups);
+    if (g !== self.entries[slot].groups) { self.effect(slot, X_GROUPS, g); }
+}
+
+// ---- hashes and sets ----------------------------------------------------------------------------
+
+export function Keyspace.hget(self: mut Keyspace, slot: i64, field: bytes): Option<bytes> {
+    return self.hashes.items[self.entries[slot].box].get(field);
+}
+export function Keyspace.hhas(self: mut Keyspace, slot: i64, field: bytes): bool {
+    return self.hashes.items[self.entries[slot].box].has(field);
+}
+/** Writes the field; whether it is new. */
+export function Keyspace.hset(self: mut Keyspace, slot: i64, field: bytes, value: bytes): bool {
+    const box = self.entries[slot].box;
+    const fresh = !self.hashes.items[box].has(field);
+    self.hashes.items[box].set(field, value);
+    self.effect(slot, H_SET, pair(field, value));
+    // A new value ends the field's expiry, in replay too (H_SET clears it there).
+    if (self.fieldTtls.size() > 0) { self.forgetFieldTtl(slot, field); }
+    return fresh;
+}
+export function Keyspace.hdel(self: mut Keyspace, slot: i64, field: bytes): bool {
+    if (!self.hashes.items[self.entries[slot].box].delete(field)) { return false; }
+    if (self.fieldTtls.size() > 0) { self.forgetFieldTtl(slot, field); }
+    self.effect(slot, H_DEL, field);
+    return true;
+}
+/** Writes the field and keeps its expiry (HINCRBY, HINCRBYFLOAT). */
+export function Keyspace.hupdate(self: mut Keyspace, slot: i64, field: bytes, value: bytes): void {
+    const at = self.fieldTtl(slot, field);
+    self.hset(slot, field, value);
+    if (at !== 0) { self.setFieldTtl(slot, field, at); }
+}
+/** The field's expiry (Unix ms), 0 for none. */
+export function Keyspace.fieldTtl(self: Keyspace, slot: i64, field: bytes): i64 {
+    const m = self.fieldTtls.get(self.entries[slot].obj);
+    if (m === undefined) { return 0; }
+    return m.get(field) ?? 0;
+}
+/** Sets the field's expiry (0: none) and logs it. */
+export function Keyspace.setFieldTtl(self: mut Keyspace, slot: i64, field: bytes, at: i64): void {
+    const o = self.entries[slot].obj;
+    let m = self.fieldTtls.get(o) ?? new Map<bytes, i64>();
+    if (at === 0) { m.delete(field); } else { m.set(field, at); }
+    if (m.size() === 0) { self.fieldTtls.delete(o); } else { self.fieldTtls.set(o, m); }
+    let v = b""; writeInt(v, at); v += field;
+    self.effect(slot, H_TTL, v);
+}
+function Keyspace.forgetFieldTtl(self: mut Keyspace, slot: i64, field: bytes): void {
+    const o = self.entries[slot].obj;
+    const found = self.fieldTtls.get(o);
+    if (found === undefined) { return; }
+    let m = found;
+    if (!m.delete(field)) { return; }
+    if (m.size() === 0) { self.fieldTtls.delete(o); } else { self.fieldTtls.set(o, m); }
+}
+/** Deletes the hash's expired fields (as HDEL, logged); false when that emptied it and the key went. */
+function Keyspace.purgeFields(self: mut Keyspace, slot: i64): bool {
+    const m = self.fieldTtls.get(self.entries[slot].obj);
+    if (m === undefined) { return true; }
+    let gone: Vec<bytes> = [];
+    for (const [field, at] of m) { if (at <= self.now) { gone.push(field); } }
+    if (gone.length === 0) { return true; }
+    for (const field of gone) { self.hdel(slot, field); }
+    const db = self.entries[slot].db; const key = self.entries[slot].key;
+    self.touch(db, key);
+    self.settle(slot);
+    return self.entries[slot].present;
+}
+export function Keyspace.hlen(self: Keyspace, slot: i64): i64 {
+    return self.hashes.items[self.entries[slot].box].size();
+}
+/** Every field of a hash with its value. */
+export function Keyspace.hpairs(self: mut Keyspace, slot: i64): Vec<Vec<bytes>> {
+    let out: Vec<Vec<bytes>> = [];
+    for (const [k, v] of self.hashes.items[self.entries[slot].box]) { out.push([k, v]); }
+    return out;
+}
+export function Keyspace.shas(self: mut Keyspace, slot: i64, member: bytes): bool {
+    return self.sets.items[self.entries[slot].box].has(member);
+}
+export function Keyspace.sadd(self: mut Keyspace, slot: i64, member: bytes): bool {
+    const box = self.entries[slot].box;
+    if (self.sets.items[box].has(member)) { return false; }
+    self.sets.items[box].set(member, true);
+    self.effect(slot, S_ADD, member);
+    return true;
+}
+export function Keyspace.srem(self: mut Keyspace, slot: i64, member: bytes): bool {
+    if (!self.sets.items[self.entries[slot].box].delete(member)) { return false; }
+    self.effect(slot, S_REM, member);
+    return true;
+}
+export function Keyspace.scard(self: Keyspace, slot: i64): i64 {
+    return self.sets.items[self.entries[slot].box].size();
+}
+/** The members of a set. */
+export function Keyspace.memberList(self: mut Keyspace, slot: i64): Vec<bytes> {
+    return self.sets.items[self.entries[slot].box].keys();
+}
+/** A random member of a non-empty set, in expected O(1). */
+export function Keyspace.randomMember(self: mut Keyspace, slot: i64): bytes {
+    const seed = self.random();
+    return self.sets.items[self.entries[slot].box].pick(seed)!;
+}
+
+// ---- lists --------------------------------------------------------------------------------------
+
+export function Keyspace.llen(self: Keyspace, slot: i64): i64 {
+    return self.lists.items[self.entries[slot].box].size();
+}
+export function Keyspace.lat(self: mut Keyspace, slot: i64, i: i64): bytes {
+    return self.lists.items[self.entries[slot].box].at(i);
+}
+export function Keyspace.lsetAt(self: mut Keyspace, slot: i64, i: i64, x: bytes): void {
+    self.lists.items[self.entries[slot].box].setAt(i, x);
+    if (self.store.persistent) { let v = b""; writeInt(v, i); v += x; self.effect(slot, L_SET, v); }
+}
+export function Keyspace.lpushFront(self: mut Keyspace, slot: i64, x: bytes): void {
+    self.lists.items[self.entries[slot].box].pushFront(x);
+    self.effect(slot, L_FRONT, x);
+}
+export function Keyspace.lpushBack(self: mut Keyspace, slot: i64, x: bytes): void {
+    self.lists.items[self.entries[slot].box].pushBack(x);
+    self.effect(slot, L_BACK, x);
+}
+export function Keyspace.lpopFront(self: mut Keyspace, slot: i64): bytes {
+    const x = self.lists.items[self.entries[slot].box].popFront();
+    self.effect(slot, L_POP_FRONT, b"");
+    return x;
+}
+export function Keyspace.lpopBack(self: mut Keyspace, slot: i64): bytes {
+    const x = self.lists.items[self.entries[slot].box].popBack();
+    self.effect(slot, L_POP_BACK, b"");
+    return x;
+}
+/** The elements in [from, to). */
+export function Keyspace.lrange(self: mut Keyspace, slot: i64, from: i64, to: i64): Vec<bytes> {
+    if (from >= to) { return []; }
+    return self.lists.items[self.entries[slot].box].range(from, to);
+}
+/** Replaces the list with `items`. */
+export function Keyspace.storeList(self: mut Keyspace, slot: i64, items: Vec<bytes>): void {
+    self.lists.items[self.entries[slot].box].reset(items);
+    if (self.store.persistent) {
+        let v = b"";
+        encodeList(v, self.lists.items[self.entries[slot].box]);
+        self.effect(slot, L_STORE, v);
+    }
+}
+
+// ---- sorted sets --------------------------------------------------------------------------------
+
+export function Keyspace.zcard(self: Keyspace, slot: i64): i64 {
+    return self.zsets.items[self.entries[slot].box].size();
+}
+export function Keyspace.zscore(self: mut Keyspace, slot: i64, member: bytes): Option<f64> {
+    return self.zsets.items[self.entries[slot].box].score(member);
+}
+/** Adds or moves the member to `score`; whether it is new. */
+export function Keyspace.zput(self: mut Keyspace, slot: i64, member: bytes, score: f64): bool {
+    const box = self.entries[slot].box;
+    const old = self.zsets.items[box].score(member);
+    if (old !== undefined && old === score) { return false; }
+    const fresh = self.zsets.items[box].put(member, score);
+    if (self.store.persistent) { let v = b""; writeFloat(v, score); v += member; self.effect(slot, Z_PUT, v); }
+    return fresh;
+}
+export function Keyspace.zremove(self: mut Keyspace, slot: i64, member: bytes): bool {
+    if (!self.zsets.items[self.entries[slot].box].remove(member)) { return false; }
+    self.effect(slot, Z_REM, member);
+    return true;
+}
+/** The items with ranks in [from, to). */
+export function Keyspace.zslice(self: mut Keyspace, slot: i64, from: i64, to: i64): Vec<ZItem> {
+    return self.zsets.items[self.entries[slot].box].slice(from, to);
+}
+/** `count` items in descending order after skipping the `skip` highest. */
+export function Keyspace.zsliceDescending(self: mut Keyspace, slot: i64, skip: i64, count: i64): Vec<ZItem> {
+    let out: Vec<ZItem> = [];
+    const z = self.zsets.items[self.entries[slot].box];
+    const top = z.size() - 1 - skip;
+    if (count <= 0 || top < 0) { return out; }
+    let p = z.order.at(top);
+    while (p.node >= 0 && out.length < count) { out.push(z.order.keyAt(p)); p = z.order.prev(p); }
+    return out;
+}
+/** The 0-based rank of a member known to be in the set. */
+export function Keyspace.zrank(self: mut Keyspace, slot: i64, member: bytes, score: f64): i64 {
+    return self.zsets.items[self.entries[slot].box].rank(member, score);
+}
+/** The members with scores from `min` to `max` (each bound exclusive or not) in (score, member) order, ascending or
+ * descending, skipping `offset` and taking at most `limit` (-1: all). */
+export function Keyspace.zscoreRange(
+    self: mut Keyspace, slot: i64, min: f64, minExclusive: bool, max: f64, maxExclusive: bool, descending: bool,
+    offset: i64, limit: i64
+): Vec<ZItem> {
+    const z = self.zsets.items[self.entries[slot].box];
+    const inside = (it: ZItem): bool => {
+        if (it.score < min || (minExclusive && it.score === min)) { return false; }
+        if (it.score > max || (maxExclusive && it.score === max)) { return false; }
+        return true;
+    };
+    let out: Vec<ZItem> = [];
+    let skipped: i64 = 0;
+    if (!descending) {
+        let p = z.order.seekBy(it => { return it.score < min; });
+        while (p.node >= 0 && (limit < 0 || out.length < limit)) {
+            const it = z.order.keyAt(p);
+            if (it.score > max || (maxExclusive && it.score === max)) { break; }
+            if (inside(it)) { if (skipped < offset) { skipped += 1; } else { out.push(it); } }
+            p = z.order.next(p);
+        }
+        return out;
+    }
+    let p = z.order.seekBy(it => { return it.score <= max; });
+    if (p.node < 0) { p = z.order.last(); } else { p = z.order.prev(p); }
+    // seekBy lands on the first item above MAX; one step back is the last item within it.
+    while (p.node >= 0 && (limit < 0 || out.length < limit)) {
+        const it = z.order.keyAt(p);
+        if (it.score < min || (minExclusive && it.score === min)) { break; }
+        if (inside(it)) { if (skipped < offset) { skipped += 1; } else { out.push(it); } }
+        p = z.order.prev(p);
+    }
+    return out;
+}
+/** The members from `min` to `max` in member order, as ZRANGEBYLEX reads them when every score is the same: `start` is
+ * "-", `end` is "+" and an exclusive bound skips its own member. */
+export function Keyspace.zlexRange(
+    self: mut Keyspace, slot: i64, min: bytes, minExclusive: bool, start: bool, max: bytes, maxExclusive: bool,
+    end: bool, descending: bool, offset: i64, limit: i64
+): Vec<ZItem> {
+    const z = self.zsets.items[self.entries[slot].box];
+    let out: Vec<ZItem> = [];
+    if (z.size() === 0) { return out; }
+    const inside = (m: bytes): bool => {
+        if (!start && (m < min || (minExclusive && m === min))) { return false; }
+        if (!end && (m > max || (maxExclusive && m === max))) { return false; }
+        return true;
+    };
+    let skipped: i64 = 0;
+    let p = z.order.first(); if (descending) { p = z.order.last(); }
+    while (p.node >= 0 && (limit < 0 || out.length < limit)) {
+        const it = z.order.keyAt(p);
+        if (inside(it.member)) { if (skipped < offset) { skipped += 1; } else { out.push(it); } }
+        else if (!descending && !end && it.member > max) { break; }
+        else if (descending && !start && it.member < min) { break; }
+        if (descending) { p = z.order.prev(p); } else { p = z.order.next(p); }
+    }
+    return out;
+}
+
+// ---- streams ------------------------------------------------------------------------------------
+
+/** The pool slot of a stream key's state (ks.streams[box]). */
+export function Keyspace.streamBox(self: mut Keyspace, slot: i64): i64 {
+    self.snapshotStream(slot);
+    return self.entries[slot].box;
+}
+/** The pool slot of a stream key's state with its consumer groups (one state holds both). */
+export function Keyspace.streamGroups(self: mut Keyspace, slot: i64): i64 { return self.streamBox(slot); }
+/** Appends the entry `id` (above the stream's last ID). */
+export function Keyspace.streamAppend(self: mut Keyspace, slot: i64, id: Id, fields: Vec<bytes>): void {
+    const box = self.streamBox(slot);
+    self.streams[box].entries.push({ id: id, fields: fields });
+    self.streams[box].last = id;
+    self.streams[box].added += 1;
+    if (self.store.persistent) {
+        let v = b""; putId(v, id); writeInt(v, fields.length); for (const f of fields) { writeBlob(v, f); }
+        self.effect(slot, X_ADD, v);
+    }
+}
+/** The live entry `id`, if any. */
+export function Keyspace.streamEntry(self: mut Keyspace, slot: i64, id: Id): Option<XEntry> {
+    const x = self.streams[self.streamBox(slot)];
+    const i = x.seek(id);
+    if (i < x.entries.length && idSame(x.entries[i].id, id)) { return x.entries[i]; }
+    return undefined;
+}
+/** The live entries with start <= id <= end in ID order (or reversed), at most `count` (0: all). */
+export function Keyspace.streamRange(
+    self: mut Keyspace, slot: i64, start: Id, end: Id, count: i64, rev: bool
+): Vec<XEntry> {
+    let out: Vec<XEntry> = [];
+    if (idLess(end, start)) { return out; }
+    const x = self.streams[self.streamBox(slot)];
+    const from = x.seek(start);
+    let to = x.seek(end);
+    if (to < x.entries.length && idSame(x.entries[to].id, end)) { to += 1; }
+    let i = from; if (rev) { i = to - 1; }
+    while (i >= from && i < to && (count <= 0 || out.length < count)) {
+        out.push(x.entries[i]);
+        if (rev) { i -= 1; } else { i += 1; }
+    }
+    return out;
+}
+/** Deletes the live entry `id`; whether it was there. */
+export function Keyspace.streamRemove(self: mut Keyspace, slot: i64, id: Id): bool {
+    const box = self.streamBox(slot);
+    const i = self.streams[box].seek(id);
+    if (i >= self.streams[box].entries.length || !idSame(self.streams[box].entries[i].id, id)) { return false; }
+    self.streams[box].removeAt(i);
+    if (self.store.persistent) { let v = b""; putId(v, id); self.effect(slot, X_DEL, v); }
+    return true;
+}
+/** Deletes entries from the first on until `keep` remain, or (byId) until the first is at or after `min`, at most
+ * `limit` of them (0: no limit); how many. */
+export function Keyspace.streamTrim(self: mut Keyspace, slot: i64, keep: i64, min: Id, byId: bool, limit: i64): i64 {
+    const box = self.streamBox(slot);
+    const n = trimStream(self.streams[box], keep, min, byId, limit);
+    if (n > 0 && self.store.persistent) { let v = b""; writeInt(v, n); self.effect(slot, X_TRIM, v); }
+    return n;
+}
+function trimStream(x: mut XStream, keep: i64, min: Id, byId: bool, limit: i64): i64 {
+    let removed: i64 = 0;
+    while (x.size() > 0 && (limit <= 0 || removed < limit)) {
+        if (!byId && x.size() <= keep) { break; }
+        if (byId && !idLess(x.entries[x.head].id, min)) { break; }
+        x.removeAt(x.head);
+        removed += 1;
+    }
+    return removed;
+}
+
+// ---- numbers ------------------------------------------------------------------------------------
+
+/** Bytes as text when they are UTF-8, else empty (numbers parse from text). */
+export function textOf(b: bytes): string { if (b.isUtf8(0, b.length)) { return string(b); } return ""; }
+/** A Redis float: decimal, "inf", "+inf", "-inf"; never NaN. */
+export function floatOf(b: bytes): Option<f64> {
+    if (b.length === 0 || b.length > 300) { return undefined; }
+    const t = textOf(b).toLowerCase();
+    if (t === "inf" || t === "+inf" || t === "infinity" || t === "+infinity") { return 1.0 / 0.0; }
+    if (t === "-inf" || t === "-infinity") { return -1.0 / 0.0; }
+    const x = parseF64(t);
+    if (x === undefined || x !== x) { return undefined; }
+    return x;
+}
+export function isWord(b: bytes, w: string): bool {
+    const d = utf8(w);
+    if (b.length !== d.length) { return false; }
+    for (const i of range(0, d.length)) {
+        let c = b[i];
+        if (c >= 65u && c <= 90u) { c = c + 32u; }
+        if (c !== d[i]) { return false; }
+    }
+    return true;
+}
+
+// ---- whole values (DUMP, RESTORE, images) -------------------------------------------------------
+
+/** The encoding of a container of KIND in pool slot BOX (object OBJ, whose hash field expiries follow the fields),
+ * without its kind byte. */
+function Keyspace.encodeBody(self: Keyspace, kind: i64, box: i64, obj: i64): bytes {
+    let out = b"";
+    if (kind === LIST) { encodeList(out, self.lists.items[box]); }
+    else if (kind === HASH) { encodeHash(out, self.hashes.items[box]); encodeTtls(out, self.fieldTtls.get(obj)); }
+    else if (kind === SET) { encodeSet(out, self.sets.items[box]); }
+    else if (kind === ZSET) { encodeZSet(out, self.zsets.items[box]); }
+    else if (kind === STREAM) { encodeStream(out, self.streams[box]); }
+    else if (kind === DOCUMENT) { writeBlob(out, utf8(stringify(self.jsons.items[box]))); }
+    return out;
+}
+/** A hash's field expiries: their count, then each field and its Unix ms. */
+function encodeTtls(out: mut bytes, ttls: Option<Map<bytes, i64>>): void {
+    if (ttls === undefined) { writeInt(out, 0); return; }
+    writeInt(out, ttls.size());
+    for (const [field, at] of ttls) { writeBlob(out, field); writeInt(out, at); }
+}
+function decodeTtls(c: mut Reader): Map<bytes, i64> {
+    let out = new Map<bytes, i64>();
+    const n = c.count64(9);
+    for (const i of range(0, n)) { const field = c.blob(); out.set(field, c.int64()); }
+    return out;
+}
+/** The key's value as a DUMP payload body: its kind byte, then its contents. */
+export function Keyspace.dump(self: mut Keyspace, slot: i64): bytes {
+    const en = self.entries[slot];
+    let out = b""; out.push(u64(en.kind));
+    if (en.kind === STRING) {
+        writeBlob(out, self.value(slot));
+    } else {
+        out += self.encodeBody(en.kind, en.box, en.obj);
+    }
+    return out;
+}
+/** Stores a DUMP payload body (from AT of D) at DB/KEY, replacing it, with expiry EXPIRES (0: none); false when the
+ * payload is malformed (nothing changes then). */
+export function Keyspace.restore(self: mut Keyspace, db: i64, key: bytes, d: bytes, at: i64, expires: i64): bool {
+    if (at >= d.length) { return false; }
+    const kind = i64(d[at]);
+    let c = readerAt(d, at + 1);
+    if (kind === STRING) {
+        const v = c.blob();
+        if (c.bad || !c.done()) { return false; }
+        const slot = self.storeString(self.find(db, key), db, key, v, false);
+        if (expires !== 0) { self.setExpiry(slot, expires); }
+        return true;
+    }
+    if (kind < LIST || kind > DOCUMENT) { return false; }
+    let list = new List(); let hash = new Map<bytes, bytes>(); let set = new Map<bytes, bool>(); let z = new ZSet();
+    let ttls = new Map<bytes, i64>();
+    let x = newStream();
+    let doc: Json = { kind: "null" };
+    if (kind === LIST) { list = decodeList(c); }
+    else if (kind === HASH) { hash = decodeHash(c); ttls = decodeTtls(c); }
+    else if (kind === SET) { set = decodeSet(c); }
+    else if (kind === ZSET) { z = decodeZSet(c); }
+    else if (kind === DOCUMENT) {
+        try { doc = parseBytes(c.blob()); } catch (e) { return false; }
+    }
+    else { x = decodeStream(c); }
+    if (c.bad || !c.done()) { return false; }
+    const slot = self.create(db, key, kind);
+    const box = self.entries[slot].box;
+    if (kind === LIST) { self.lists.items[box] = list; }
+    else if (kind === HASH) {
+        self.hashes.items[box] = hash;
+        if (ttls.size() > 0) { self.fieldTtls.set(self.entries[slot].obj, ttls); }
+    }
+    else if (kind === SET) { self.sets.items[box] = set; }
+    else if (kind === ZSET) { self.zsets.items[box] = z; }
+    else if (kind === DOCUMENT) { self.jsons.items[box] = doc; }
+    else { self.streams[box] = x; self.entries[slot].meta = b""; self.snapshotStream(slot); }
+    self.entries[slot].expires = expires;
+    self.store.objectExpires[self.entries[slot].obj] = expires;
+    if (expires !== 0) {
+        const p = self.place(slot);
+        self.store.setRefAt(p, withExpiry(self.store.refAt(p), true));
+    }
+    self.logImage(slot);
+    self.touch(db, key);
+    return true;
+}
+
+// ---- databases ----------------------------------------------------------------------------------
+
+/** Deletes every key of database DB. */
+export function Keyspace.flushDb(self: mut Keyspace, db: i64): void {
+    let doomed: Vec<bytes> = [];
+    for (const k of self.keysAll(db)) { doomed.push(k); }
+    for (const k of doomed) {
+        const slot = self.entry(db, k);
+        self.dropQuietly(slot);
+        self.entries.length = 0;
+    }
+    self.counts[db] = 0;
+    self.store.log(TOMBSTONE, db, FLUSH_DB, 0, b"", b"");
+    self.changed += 1;
+}
+/** Every key of DB, expired ones too. */
+function Keyspace.keysAll(self: mut Keyspace, db: i64): Vec<bytes> {
+    const now = self.now; self.now = 0;
+    const out = self.keys(db);
+    self.now = now;
+    return out;
+}
+/** Keyspace.drop with no tombstone of its own (a flush logs one record for the database). */
+function Keyspace.dropQuietly(self: mut Keyspace, slot: i64): void {
+    const en = self.entries[slot];
+    if (!en.present) { return; }
+    const at = self.place(slot);
+    const ref = self.store.refAt(at);
+    self.store.removeAt(at);
+    if (refIsObject(ref)) {
+        self.release(en.kind, en.box);
+        self.fieldTtls.delete(refObject(ref));
+        self.store.dropObject(refObject(ref));
+    }
+    else { self.store.release(ref); }
+    self.counts[en.db] -= 1;
+}
+/** Swaps the keys of databases X and Y. */
+export function Keyspace.swapDbs(self: mut Keyspace, x: i64, y: i64): void {
+    if (x === y) { return; }
+    const persistent = self.store.persistent;
+    self.store.persistent = false;
+    let moved: Vec<Vec<bytes>> = [self.keysAll(x), self.keysAll(y)];
+    const dbs = [x, y];
+    // Each key goes to a parking name in its new database, then to its name: a key of the same name on both sides
+    // must not meet itself.
+    for (const side of range(0, 2)) {
+        for (const k of moved[side]) {
+            const slot = self.entry(dbs[side], k);
+            self.rename(slot, dbs[1 - side], b"\x00swap\x00" + k);
+            self.entries.length = 0;
+        }
+    }
+    for (const side of range(0, 2)) {
+        for (const k of moved[side]) {
+            const slot = self.entry(dbs[1 - side], b"\x00swap\x00" + k);
+            self.rename(slot, dbs[1 - side], k);
+            self.entries.length = 0;
+        }
+    }
+    self.store.persistent = persistent;
+    let v = b""; writeInt(v, x); writeInt(v, y);
+    self.store.log(TOMBSTONE, 0, SWAP_DBS, 0, b"", v);
+    self.changed += 1;
+}
+
+// ---- expiry -------------------------------------------------------------------------------------
+
+/** One step of the active expiry cycle: walks at most WORK keys of the index from where the last step stopped and
+ * deletes the expired ones; the keys it deleted (for WATCH and replicas). An expiry is in the index's ref, so a key
+ * without one costs no record read. */
+export function Keyspace.expireSome(self: mut Keyspace, work: i64): Vec<bytes> {
+    let gone: Vec<bytes> = [];
+    const w = self.store.walk(self.expiryCursor, work);
+    for (const ref of w.refs) {
+        if (!refExpires(ref)) { continue; }
+        let db: i64 = 0; let key = b""; let expires: i64 = 0;
+        if (refIsObject(ref)) {
+            const o = refObject(ref);
+            db = self.store.objectDbs[o];
+            key = self.store.objectKeys[o];
+            expires = self.store.objectExpires[o];
+        } else {
+            const r = self.store.recordAt(ref); db = r.db; key = r.key; expires = r.expires;
+        }
+        if (expires !== 0 && expires <= self.now) {
+            const slot = self.entry(db, key);
+            self.drop(slot);
+            self.entries.length = 0;
+            self.expiredKeys += 1;
+            gone.push(dbKey(db, key));
+            self.touch(db, key);
+        }
+    }
+    self.expiryCursor = w.next;
+    if (self.fieldTtls.size() > 0) { self.expireFields(work); }
+    return gone;
+}
+
+/** Deletes the expired fields of at most WORK hashes (finding a hash purges them, Keyspace.find). */
+function Keyspace.expireFields(self: mut Keyspace, work: i64): void {
+    let due: Vec<i64> = [];
+    for (const [o, m] of self.fieldTtls) {
+        for (const [field, at] of m) { if (at <= self.now) { due.push(o); break; } }
+        if (due.length >= work) { break; }
+    }
+    for (const o of due) {
+        const db = self.store.objectDbs[o]; const key = self.store.objectKeys[o];
+        self.find(db, key);
+        self.entries.length = 0;
+    }
+}
+
+// ---- compaction ---------------------------------------------------------------------------------
+
+/** Whether the log holds enough garbage to compact: in memory, a segment half garbage; on disk, a log 1.25 times the live
+ * bytes (and at least two segments): the log is resident, so its garbage is memory. Compaction moves a live record
+ * without decoding it (Store.moveString), so 1.25 keeps the SET rate that 2 had. */
+export function Keyspace.compactable(self: Keyspace): bool {
+    if (self.victim >= 0) { return true; }
+    if (self.store.persistent) {
+        return self.store.logBytes > 2 * self.store.nextSegmentBytes()
+            && 4 * self.store.logBytes > 5 * (self.store.liveBytes + self.objectBytes());
+    }
+    for (const s of self.store.order()) {
+        if (!self.store.isTail(s) && self.store.garbage(s) * 2 >= self.store.fill(s)) { return true; }
+    }
+    return false;
+}
+/** A rough size of the containers, for the disk log's live estimate. */
+function Keyspace.objectBytes(self: Keyspace): i64 {
+    return (
+        self.lists.items.length + self.hashes.items.length + self.sets.items.length + self.zsets.items.length + self.streams.length
+            + self.jsons.items.length
+    ) * 256;
+}
+/** Moves the live records of the victim segment to the tail, at most WORK bytes of it; the victim goes when it is
+ * empty. On disk the victim is the oldest segment, so a deleted key's tombstone never outlives what it deletes; in
+ * memory it is the one with the most garbage. */
+export function Keyspace.compact(self: mut Keyspace, work: i64): void {
+    if (self.victim < 0) {
+        const order = self.store.order();
+        if (order.length < 2) { return; }
+        if (self.store.persistent) { self.victim = order[0]; }
+        else {
+            let best: i64 = -1;
+            for (const s of order) {
+                if (self.store.isTail(s)) { continue; }
+                if (
+                    best < 0
+                        || self.store.garbage(s) * self.store.fill(best) > self.store.garbage(best) * self.store.fill(s)
+                ) {
+                    best = s;
+                }
+            }
+            self.victim = best;
+        }
+        self.victimAt = 0;
+        self.store.busy = self.victim;
+        if (self.victim < 0) { return; }
+    }
+    const s = self.victim;
+    let done: i64 = 0;
+    while (done < work) {
+        const at = self.victimAt;
+        const next = self.store.next(s, at);
+        if (next < 0) { self.store.free(s); self.victim = -1; self.store.busy = -1; return; }
+        const place = self.store.placeOf(s, at);
+        const head = self.store.headerAt(place);
+        const type = i64((head >> 32u) & 255u);
+        done += i64(head & 4294967295u);
+        self.victimAt = next;
+        if (type === STRING) {
+            // A live string moves as its bytes stand; only an expired one is read (keepString deletes it).
+            const slot = self.store.liveSlot(place);
+            if (slot < 0) { continue; }
+            const ref = self.store.refAt(slot);
+            if (refExpires(ref) && self.store.expiresOf(ref) <= self.now) {
+                self.keepString(self.store.recordAt(place), place);
+            } else { self.store.moveString(slot, place); }
+        } else if (type === EFFECT || type === IMAGE || type === EXPIRY) {
+            self.keepContainer(self.store.recordAt(place), s, at);
+        }
+    }
+}
+function Keyspace.keepString(self: mut Keyspace, r: Record, place: u64): void {
+    const h = keyHash(r.db, r.key);
+    const p = self.store.locate(h, r.db, r.key);
+    if (p < 0) { return; }
+    const ref = self.store.refAt(p);
+    if (refIsObject(ref) || (ref & 281474976710655u) !== (place & 281474976710655u)) { return; }
+    if (r.expires !== 0 && r.expires <= self.now) {
+        self.store.removeAt(p); self.store.release(ref); self.counts[r.db] -= 1; self.expiredKeys += 1;
+        self.store.log(TOMBSTONE, r.db, DELETE_KEY, 0, r.key, b"");
+        return;
+    }
+    // The same bytes again at the tail; the moved record is live there, garbage here.
+    self.store.putString(h, p, r.db, r.key, r.value, r.expires);
+}
+function Keyspace.keepContainer(self: mut Keyspace, r: Record, s: i64, at: i64): void {
+    const h = keyHash(r.db, r.key);
+    const p = self.store.locate(h, r.db, r.key);
+    if (p < 0) { return; }
+    const ref = self.store.refAt(p);
+    if (!refIsObject(ref)) { return; }
+    const o = refObject(ref);
+    const pos = self.store.position(self.store.placeOf(s, at));
+    if (self.store.objectBases[o] > pos) { return; }
+    const slot = self.entry(r.db, r.key);
+    self.logImage(slot);
+    self.entries.length = 0;
+}
+
+// ---- recovery -----------------------------------------------------------------------------------
+
+/** Opens the shard's log in DIR and replays it: strings index their records, containers replay their effects, and
+ * tombstones delete. Keys past their expiry are left for the expiry cycle. */
+export function Keyspace.recover(self: mut Keyspace, dir: Dir): void throws IoError {
+    self.store.attach(dir);
+    // One read of each segment, in log order: its commits are checked, and the records of each pass whose commit checks
+    // are replayed. A pass that goes on in the next segment waits (its segment, from, to) until a commit ends it; one that
+    // no commit ends is cut. Past the budget a replayed segment goes again, so an open holds the budget and one segment.
+    let waiting: Vec<i64> = [];
+    let goodSegment: i64 = -1; let goodEnd: i64 = 0;
+    for (const s of self.store.order()) {
+        self.store.hold(s);
+        const c = self.store.commitsOf(s);
+        if (c.good >= 0) {
+            for (const k of range(0, waiting.length / 3)) {
+                self.replayRange(waiting[3 * k], waiting[3 * k + 1], waiting[3 * k + 2]);
+            }
+            waiting = [];
+            self.replayRange(s, 0, c.good);
+            goodSegment = s; goodEnd = c.good;
+        }
+        const from = c.good >= 0 ? c.good : 0;
+        if (c.whole > from) { waiting.push(s); waiting.push(from); waiting.push(c.whole); }
+        if (self.store.budget >= 0) { self.store.evict(self.store.budget); }
+        if (c.broken || c.whole < self.store.fill(s)) { break; }
+    }
+    self.store.recovered(goodSegment, goodEnd);
+}
+/** Replays the records of segment S from FROM to TO, in order. */
+function Keyspace.replayRange(self: mut Keyspace, s: i64, from: i64, to: i64): void {
+    self.store.hold(s);
+    const persistent = self.store.persistent;
+    let at = from;
+    while (at < to) {
+        const next = self.store.next(s, at);
+        const place = self.store.placeOf(s, at);
+        const r = self.store.recordAt(place);
+        self.store.persistent = false;
+        self.replay(r, place, s, at);
+        self.store.persistent = persistent;
+        self.entries.length = 0;
+        at = next;
+    }
+}
+function Keyspace.replay(self: mut Keyspace, r: Record, place: u64, s: i64, at: i64): void {
+    if (r.type === STRING) {
+        const h = keyHash(r.db, r.key);
+        const p = self.store.locate(h, r.db, r.key);
+        let ref = place & 281474976710655u | (u64(STRING) << 48u);
+        if (r.expires !== 0) { ref = withExpiry(ref, true); }
+        if (p >= 0) {
+            const old = self.store.refAt(p);
+            if (refIsObject(old)) {
+                const slot = self.entry(r.db, r.key);
+                self.drop(slot);
+                self.entries.length = 0;
+                self.store.insert(h, ref);
+                self.counts[r.db] += 1;
+            }
+            else { self.store.release(old); self.store.setRefAt(p, ref); }
+        } else { self.store.insert(h, ref); self.counts[r.db] += 1; }
+        self.store.live[s] += r.size; self.store.liveBytes += r.size;
+        return;
+    }
+    if (r.type === TOMBSTONE) {
+        if (r.sub === DELETE_KEY) { const slot = self.find(r.db, r.key); if (slot >= 0) { self.drop(slot); } }
+        else if (r.sub === FLUSH_DB) { self.flushDb(r.db); }
+        else if (r.sub === SWAP_DBS) {
+            let c = readerAt(r.value, 0);
+            const x = c.int64();
+            const y = c.int64();
+            self.swapDbs(x, y);
+        }
+        return;
+    }
+    if (r.type === EXPIRY) {
+        const slot = self.find(r.db, r.key);
+        if (slot >= 0) { self.setExpiry(slot, r.expires); }
+        return;
+    }
+    if (r.type === IMAGE) {
+        let d = b""; d.push(u64(r.sub)); d += r.value;
+        self.restore(r.db, r.key, d, 0, r.expires);
+        const slot = self.find(r.db, r.key);
+        if (slot >= 0) { self.store.objectBases[self.entries[slot].obj] = self.store.position(place); }
+        return;
+    }
+    if (r.type === EFFECT) { self.apply(r); }
+}
+/** Replays one effect record on its container. */
+function Keyspace.apply(self: mut Keyspace, r: Record): void {
+    const code = r.sub;
+    if (code === NEW) { self.create(r.db, r.key, i64(r.value[0])); return; }
+    let slot = self.find(r.db, r.key);
+    if (slot < 0) { return; }
+    let c = readerAt(r.value, 0);
+    if (code === H_SET) {
+        const f = c.blob();
+        self.hset(slot, f, r.value.slice(c.at, r.value.length));
+    }
+    else if (code === H_DEL) { self.hdel(slot, r.value); }
+    else if (code === H_TTL) { const at = c.int64(); self.setFieldTtl(slot, r.value.slice(c.at, r.value.length), at); }
+    else if (code === S_ADD) { self.sadd(slot, r.value); }
+    else if (code === S_REM) { self.srem(slot, r.value); }
+    else if (code === Z_PUT) {
+        const score = c.float64();
+        self.zput(slot, r.value.slice(8, r.value.length), score);
+    }
+    else if (code === Z_REM) { self.zremove(slot, r.value); }
+    else if (code === L_FRONT) { self.lpushFront(slot, r.value); }
+    else if (code === L_BACK) { self.lpushBack(slot, r.value); }
+    else if (code === L_POP_FRONT) { self.lpopFront(slot); }
+    else if (code === L_POP_BACK) { self.lpopBack(slot); }
+    else if (code === L_SET) { const i = c.int64(); self.lsetAt(slot, i, r.value.slice(8, r.value.length)); }
+    else if (code === L_STORE) { self.lists.items[self.entries[slot].box] = decodeList(c); }
+    else if (code === X_ADD) {
+        const id = readId(c); const n = c.count64(1); let fields: Vec<bytes> = [];
+        for (const i of range(0, n)) { fields.push(c.blob()); }
+        self.streamAppend(slot, id, fields);
+    }
+    else if (code === X_DEL) { self.streamRemove(slot, readId(c)); }
+    else if (code === X_TRIM) {
+        trimStream(self.streams[self.entries[slot].box], 0, {ms: 0, seq: 0}, false, c.int64());
+    }
+    else if (code === X_META) {
+        const box = self.entries[slot].box;
+        self.streams[box].last = readId(c);
+        self.streams[box].added = c.int64();
+        self.streams[box].maxDeleted = readId(c);
+    }
+    else if (code === X_GROUPS) { self.streams[self.entries[slot].box].groups = decodeGroups(c); }
+    else if (code === J_SET) {
+        try { self.jsons.items[self.entries[slot].box] = parseBytes(r.value); } catch {}
+    }
+    self.settle(slot);
+}

@@ -1,0 +1,494 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Logical replication into VokDB: the workers of CREATE SUBSCRIPTION. A worker is a client twice: of the publisher
+// (PostgreSQL or VokDB, over a replication connection: vok/sql/postgres) and of this server (a session of the
+// loop, as the Oracle Net relay has one). It needs nothing of the engine but SQL, so it is the same against a
+// primary of any size, and an embedded database links none of it.
+//
+//   supervise  one task of a serving primary: each second it reads pg_subscription and starts, restarts or stops the
+//              worker of each enabled subscription. A standby runs none until it is promoted.
+//   the copy   a table the subscription does not follow yet is copied in one snapshot of the publisher, the one a
+//              slot made for it begins at (CREATE_REPLICATION_SLOT ... USE_SNAPSHOT), so that LSN divides the
+//              table's changes: before it they are in the copy, from it on they are in the stream.
+//   the apply  each transaction of the stream runs here as one transaction of SQL statements, and the publisher's
+//              LSN through which it applied (the subscription's ORIGIN note) commits with it: a restart asks the
+//              publisher from that LSN, so each transaction applies exactly once.
+//
+// Differences from PostgreSQL's worker, each on purpose: the copy and the stream need no catch-up between them (the
+// stream skips a table's changes before its copy's LSN), and a statement never waits for the publisher (the worker
+// does what the statement noted: subscription.vok SETUP).
+import {Stream} from "vok/system";
+import * as Task from "vok/task";
+import * as Pg from "vok/sql/postgres";
+import {parseI64, writeU64BE, unsigned, quoteIdentifier, quoteLiteral as literal} from "vok/text";
+import {Options} from "../server/actor.vok";
+import {lsnOf} from "./logical.vok";
+import {lsnText} from "../sql/catalog/pgcatalog.vok";
+import {conninfo} from "../sql/catalog/subscription.vok";
+import {reach} from "./remote.vok";
+import {local} from "./resolver.vok";
+
+/** A subscription as pg_subscription shows it. */
+type Sub = { name: string; conninfo: string; slot: string; publications: Vec<string>; origin: string; disableOnError: bool; };
+/** A running worker: what it was started for, and its orders: 0 run, 1 stop (disabled or changed), 2 the subscription
+ * was dropped (the slot at the publisher goes too). `streams` holds the publisher's stream while it reads it, which
+ * the supervisor closes to stop it at once. */
+type Worker = { sub: Sub; order: Task.Cell<i64>; streams: Task.Cell<Vec<Stream>>; task: Task.Task<i64>; };
+/** A table of the publisher as the stream names it: its columns, and which are of its replica identity. */
+type Relation = { table: string; note: string; columns: Vec<string>; keys: Vec<bool>; full: bool; };
+/** A column of a tuple: null, unchanged (a TOAST value the publisher did not send) or its text. */
+type Field = { kind: u64; text: string; };
+/** Microseconds from 1970 to 2000, PostgreSQL's epoch. */
+const EPOCH_US: i64 = 946684800000000;
+/** The statements of one exchange with this server: a longer transaction goes in several. */
+const CHUNK: i64 = 500;
+
+function fault(message: string): Pg.PgError {
+    return { sqlstate: "", message: message, detail: "", position: undefined, code: 0 };
+}
+/** The rows of the last statement of SQL. */
+function rowsOf(c: Pg.Connection, sql: string): Vec<Vec<Option<string>>> throws Pg.PgError {
+    const all = c.exec(sql);
+    if (all.length === 0) { return []; }
+    return all[all.length - 1].rows;
+}
+/** A note of this server's catalog (REPLICATION NOTE): the texts by name of KIND's notes NAME and `NAME\n...`. */
+function notes(l: Pg.Connection, kind: string, name: string): Map<string, string> throws Pg.PgError {
+    let out = new Map<string, string>();
+    for (const r of rowsOf(l, `REPLICATION NOTE ${literal(`${kind}\t${name}`)}`)) { out.set(r[0] ?? "", r[1] ?? ""); }
+    return out;
+}
+function note(kind: string, name: string, text: string): string {
+    return `REPLICATION NOTE ${literal(`${kind}\t${name}\t${text}`)}`;
+}
+
+/** A replication connection to the publisher of a libpq connection string: a postgres:// URL, or the pairs the catalog
+ * parsed (subscription.vok conninfo), which CREATE SUBSCRIPTION checked. A list of hosts is tried in its order
+ * (remote.vok reach). */
+function publisher(text: string): Pg.Connection throws Pg.PgError {
+    if (text.startsWith("postgres://") || text.startsWith("postgresql://")) {
+        let o = Pg.optionsOf(text.replace("postgresql://", "postgres://"));
+        o.replication = "database";
+        return Pg.connect(o);
+    }
+    let pairs = new Map<string, string>();
+    try { pairs = conninfo(text); } catch (e) {
+        throw { sqlstate: "42601", message: e.message, detail: "", position: undefined, code: 0 };
+    }
+    let options: Vec<string> = [];
+    for (const k of pairs.keys()) { options.push(`${k}\u0002${pairs.get(k) ?? ""}`); }
+    return reach(options, "database");
+}
+function same(a: Sub, b: Sub): bool {
+    return a.conninfo === b.conninfo && a.slot === b.slot && a.origin === b.origin && a.disableOnError === b.disableOnError
+        && a.publications.join("\u0001") === b.publications.join("\u0001");
+}
+
+/** Keeps a worker for each enabled subscription of the server of OPTIONS while it is a primary. It sleeps until
+ * CHANGED is stored (a statement named a subscription, or the catalog held one at the start) whenever the server has
+ * no subscription, and ends cleanly when STOP is set. */
+export function supervise(options: Options, token: bytes, changed: Task.Cell<i64>, stop: Task.Cell<i64>): void {
+    let running = new Map<string, Worker>();
+    let session: Option<Pg.Connection> = undefined;
+    let seen: i64 = 0; let idle = true;
+    try {
+        while (stop.load() === 0) {
+            if (idle) {
+                const closing = session;
+                if (closing !== undefined) { closing.dispose(); session = undefined; }
+                while (stop.load() === 0 && changed.version() === seen) {
+                    const stopVer = stop.version();
+                    if (stop.load() !== 0) { break; }
+                    changed.wait(seen, 1000);
+                    if (stop.version() !== stopVer) { break; }
+                }
+                if (stop.load() !== 0) { break; }
+            } else {
+                // Only re-query pg_subscription when signaled or on retry, avoiding steady-state 1s local query churn.
+                while (stop.load() === 0 && changed.version() === seen) {
+                    const stopVer = stop.version();
+                    if (stop.load() !== 0) { break; }
+                    changed.wait(seen, 1000);
+                    if (stop.version() !== stopVer) { break; }
+                }
+                if (stop.load() !== 0) { break; }
+            }
+            seen = changed.version();
+            let wanted = new Map<string, Sub>(); let listed = new Map<string, bool>(); let read = false;
+            try {
+                let l: Pg.Connection;
+                const held = session;
+                if (held === undefined) { l = local(options, token); session = l; } else { l = held; }
+                const recovering = rowsOf(l, "SELECT pg_is_in_recovery()");
+                if (recovering.length === 1 && (recovering[0][0] ?? "f") === "f") {
+                    const rows = rowsOf(
+                        l,
+                        "SELECT subname, subenabled, subconninfo, subslotname, array_to_string(subpublications, chr(1)), suborigin, subdisableonerr FROM pg_catalog.pg_subscription"
+                    );
+                    for (const r of rows) {
+                        const name = r[0] ?? "";
+                        listed.set(name, true);
+                        if ((r[1] ?? "f") !== "t" || (r[3] ?? "") === "") { continue; }
+                        wanted.set(
+                            name,
+                            {
+                                name: name, conninfo: r[2] ?? "", slot: r[3] ?? "", publications: (r[4] ?? "").split("\u0001"),
+                                origin: r[5] ?? "any", disableOnError: (r[6] ?? "f") === "t"
+                            }
+                        );
+                    }
+                }
+                read = true;
+            } catch (e) {
+                const broken = session;
+                if (broken !== undefined) { broken.dispose(); }
+                session = undefined;
+            }
+            if (!read) {
+                // Retry after a short backoff if local connection failed.
+                Task.sleep(1000);
+                continue;
+            }
+            idle = listed.size() === 0 && changed.version() === seen;
+            for (const name of running.keys()) {
+                const w = running.get(name)!;
+                const now = wanted.get(name);
+                if (now !== undefined) { if (same(now, w.sub)) { continue; } }
+                w.order.store(listed.has(name) ? 1 : 2);
+                for (const st of w.streams.load()) { st.dispose(); }
+                // Join the previous apply worker before respawning a replacement for the same subscription.
+                Task.ended(w.task);
+                running.delete(name);
+            }
+            for (const name of wanted.keys()) {
+                if (running.has(name)) { continue; }
+                const sub = wanted.get(name)!;
+                const order = Task.cell<i64>(0); const streams = Task.cell<Vec<Stream>>([]);
+                const task = Task.spawn((): i64 => { work(options, token, sub, order, streams); return 0; });
+                running.set(name, { sub: sub, order: order, streams: streams, task: task });
+            }
+        }
+    } finally {
+        for (const name of running.keys()) {
+            const w = running.get(name)!;
+            w.order.store(1);
+            for (const st of w.streams.load()) { st.dispose(); }
+            Task.ended(w.task);
+        }
+        const closing = session;
+        if (closing !== undefined) { closing.dispose(); }
+    }
+}
+/** How long a subscription that failed waits before it follows its publisher again. */
+const RETRY_MS: i64 = 5000;
+/** The worker of SUB until ORDER stops it: after a failure it starts again in 5 s from the subscription's progress, or
+ * with disable_on_error disables the subscription. */
+function work(options: Options, token: bytes, sub: Sub, order: Task.Cell<i64>, streams: Task.Cell<Vec<Stream>>): void {
+    while (order.load() === 0) {
+        try { follow(options, token, sub, order, streams); } catch (e) {
+            if (order.load() !== 0) { break; }
+            console.log(`vokdb: subscription ${sub.name}: ${e.message}${e.detail === "" ? "" : ` (${e.detail})`}`);
+            if (sub.disableOnError) {
+                try {
+                    const l = local(options, token);
+                    try { l.exec(`ALTER SUBSCRIPTION ${quoteIdentifier(sub.name)} DISABLE`); } finally { l.dispose(); }
+                } catch { /* not disabled here: the worker ends all the same */ }
+                return;
+            }
+        }
+        // The pause before the next try ends at once when the subscription is stopped or dropped (a store of order).
+        const seen = order.version();
+        if (order.load() === 0) { order.wait(seen, RETRY_MS); }
+    }
+    if (order.load() === 2) {
+        try {
+            const r = publisher(sub.conninfo);
+            try { r.exec(`DROP_REPLICATION_SLOT ${quoteIdentifier(sub.slot)}`); } finally { r.dispose(); }
+        } catch (e) { console.log(`vokdb: subscription ${sub.name}: its slot at the publisher stays: ${e.message}`); }
+    }
+}
+function follow(
+    options: Options, token: bytes, sub: Sub, order: Task.Cell<i64>, streams: Task.Cell<Vec<Stream>>
+): bool throws Pg.PgError {
+    const l = local(options, token);
+    try {
+        // As PostgreSQL's apply worker: the rows are checked where they were written, so triggers and foreign keys of
+        // this side do not run again.
+        l.exec("SET session_replication_role = replica");
+        const r = publisher(sub.conninfo);
+        streams.store([Pg.streamOf(r)]);
+        try { return followOn(l, r, sub, order, streams); } finally { streams.store([]); r.dispose(); }
+    } finally { l.dispose(); }
+}
+function followOn(
+    l: Pg.Connection, r: Pg.Connection, sub: Sub, order: Task.Cell<i64>, streams: Task.Cell<Vec<Stream>>
+): bool throws Pg.PgError {
+    let asked = notes(l, "setup", sub.name).get(sub.name) ?? "";
+    if (asked.includes("s")) {
+        try { r.exec(`CREATE_REPLICATION_SLOT ${quoteIdentifier(sub.slot)} LOGICAL pgoutput NOEXPORT_SNAPSHOT`); } catch (e) {
+            if (e.sqlstate !== "42710") { throw e; }
+        }
+        asked = asked.replaceAll("s", "");
+        l.exec(note("setup", sub.name, asked));
+    }
+    // The tables the publications hold now; those this side does not follow yet are copied when a statement asked.
+    let names: Vec<string> = []; for (const p of sub.publications) { names.push(literal(p)); }
+    const published = rowsOf(
+        r, `SELECT DISTINCT schemaname, tablename FROM pg_catalog.pg_publication_tables WHERE pubname IN (${names.join(", ")})`
+    );
+    let skip = new Map<string, i64>();
+    const followed = notes(l, "origin", sub.name);
+    for (const k of followed.keys()) {
+        if (k !== sub.name) { skip.set(k.byteSlice(sub.name.byteLength + 1, k.byteLength), parseI64(followed.get(k)!).valueOr(0)); }
+    }
+    if (asked.includes("c") || asked.includes("n")) {
+        for (const t of published) {
+            const table = `${quoteIdentifier(t[0] ?? "public")}.${quoteIdentifier(t[1] ?? "")}`;
+            const key = `${t[0] ?? "public"}.${t[1] ?? ""}`;
+            if (skip.has(key) || order.load() !== 0) { continue; }
+            let from: i64 = 0;
+            if (asked.includes("c")) { from = copy(l, sub, table, key, streams); }
+            else { l.exec(note("origin", `${sub.name}\n${key}`, "0")); }
+            skip.set(key, from);
+        }
+        if (order.load() !== 0) { return true; }
+        l.exec(note("setup", sub.name, ""));
+    }
+    const start = parseI64(followed.get(sub.name) ?? "0").valueOr(0);
+    let pubs: Vec<string> = []; for (const p of sub.publications) { pubs.push(quoteIdentifier(p)); }
+    let more = ""; if (sub.origin === "none") { more = ", origin 'none'"; }
+    r.send(
+        Pg.QUERY,
+        utf8(
+            `START_REPLICATION SLOT ${quoteIdentifier(sub.slot)} LOGICAL ${lsnText(start)} (proto_version '1', publication_names ${literal(pubs.join(","))}${more})\u0000`
+        )
+    );
+    let relations = new Map<i64, Relation>();
+    let statements: Vec<string> = []; let final: i64 = 0; let flushed = start; let told = Task.now();
+    while (order.load() === 0) {
+        const m = r.receive();
+        if (m.tag === Pg.ERROR_RESPONSE) { throw Pg.errorOf(m.data); }
+        if (m.tag === Pg.COPY_DONE) { return true; }
+        if (m.tag !== Pg.COPY_DATA || m.data.length === 0) { continue; }
+        let reply = Task.now() - told > 10000;
+        if (m.data[0] === 107u && m.data.length >= 18) {
+            // Nothing is in flight between transactions: the publisher's end is this side's position too.
+            const end = i64(m.data.readU64BE(1));
+            if (statements.length === 0 && final === 0 && end > flushed) { flushed = end; }
+            if (m.data[17] !== 0u) { reply = true; }
+        }
+        if (m.data[0] === 119u && m.data.length > 25) {
+            const body = m.data.slice(25, m.data.length);
+            const kind = body[0];
+            if (kind === 66u) {
+                if (body.length < 9) { throw fault("truncated pgoutput BEGIN message"); }
+                final = i64(body.readU64BE(1)); statements = [];
+            }
+            else if (kind === 82u) {
+                if (body.length < 8) { throw fault("truncated pgoutput RELATION message"); }
+                const rel = relationOf(body); relations.set(i64(body.readU32BE(1)), rel);
+            }
+            else if (kind === 73u || kind === 85u || kind === 68u) {
+                if (body.length < 6) { throw fault("truncated pgoutput DML message"); }
+                const rel = relations.get(i64(body.readU32BE(1)));
+                if (rel === undefined) { throw fault("the publisher sent a change of a relation it did not describe"); }
+                else {
+                    const from = skip.get(rel.note);
+                    if (from !== undefined) { if (final >= from) { statements.push(change(kind, rel, body)); } }
+                }
+            }
+            else if (kind === 84u) {
+                if (body.length < 6) { throw fault("truncated pgoutput TRUNCATE message"); }
+                let tables: Vec<string> = []; const n = i64(body.readU32BE(1)); const flags = body[5];
+                if (n < 0 || 6 + n * 4 > body.length) { throw fault("truncated pgoutput TRUNCATE relation list"); }
+                for (const i of range(0, n)) {
+                    const rel = relations.get(i64(body.readU32BE(6 + i * 4)));
+                    if (rel !== undefined) { const from = skip.get(rel.note); if (from !== undefined) { if (final >= from) { tables.push(rel.table); } } }
+                }
+                if (tables.length > 0) {
+                    statements.push(
+                        `TRUNCATE ${tables.join(", ")}${(flags & 2u) !== 0u ? " RESTART IDENTITY" : ""}${(flags & 1u) !== 0u ? " CASCADE" : ""}`
+                    );
+                }
+            }
+            else if (kind === 67u) {
+                if (body.length < 18) { throw fault("truncated pgoutput COMMIT message"); }
+                const end = i64(body.readU64BE(10));
+                if (statements.length > 0) { apply(l, statements, note("origin", sub.name, `${end}`)); }
+                statements = []; final = 0; flushed = end; reply = true;
+            }
+        }
+        if (reply) {
+            let s = b""; s.push(114u);
+            writeU64BE(s, unsigned(flushed, 64)); writeU64BE(s, unsigned(flushed, 64)); writeU64BE(s, unsigned(flushed, 64));
+            writeU64BE(s, unsigned(sys.time() * 1000 - EPOCH_US, 64)); s.push(0u);
+            r.send(Pg.COPY_DATA, s);
+            told = Task.now();
+        }
+    }
+    return true;
+}
+/** One transaction of the publisher here: its statements and PROGRESS, the origin note, in one transaction. */
+function apply(l: Pg.Connection, statements: Vec<string>, progress: string): bool throws Pg.PgError {
+    try {
+        let at: i64 = 0; let head = "BEGIN; ";
+        while (statements.length - at > CHUNK) {
+            l.exec(head + statements.slice(at, at + CHUNK).join("; "));
+            at += CHUNK; head = "";
+        }
+        l.exec(`${head}${statements.slice(at, statements.length).join("; ")}; ${progress}; COMMIT`);
+        return true;
+    } catch (e) {
+        try { l.exec("ROLLBACK"); } catch {}
+        throw e;
+    }
+}
+/** Copies TABLE of the publisher here in one snapshot and notes the LSN the snapshot ends at (KEY's origin note), in
+ * the transaction of the rows; that LSN. The slot that made the snapshot is temporary and goes when the copy is done. */
+function copy(
+    l: Pg.Connection, sub: Sub, table: string, key: string, streams: Task.Cell<Vec<Stream>>
+): i64 throws Pg.PgError {
+    const s = publisher(sub.conninfo);
+    const prevStreams = streams.load();
+    let withCopy = prevStreams.slice(0, prevStreams.length);
+    withCopy.push(Pg.streamOf(s));
+    streams.store(withCopy);
+    const slot = `${sub.slot.byteSlice(0, 40)}_sync_${i64(key.hash() >> 34u)}`;
+    try {
+        s.exec("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ");
+        // TEMPORARY: the publisher drops the slot when this connection ends, so a subscriber that stops between the
+        // copy's commit and the drop below leaves no slot that holds the publisher's log for good.
+        const made = rowsOf(s, `CREATE_REPLICATION_SLOT ${quoteIdentifier(slot)} TEMPORARY LOGICAL pgoutput USE_SNAPSHOT`);
+        let at: i64 = -1;
+        if (made.length === 1) { const lsn = lsnOf(made[0][1] ?? ""); if (lsn !== undefined) { at = lsn; } }
+        if (at < 0) { throw fault("the publisher gave no consistent point for the copy's slot"); }
+        try {
+            l.exec("BEGIN");
+            l.send(Pg.QUERY, utf8(`COPY ${table} FROM STDIN\u0000`));
+            const ready = l.receive();
+            if (ready.tag !== Pg.COPY_IN_RESPONSE) {
+                let error = fault(`COPY ${table} FROM STDIN did not start`);
+                if (ready.tag === Pg.ERROR_RESPONSE) { error = Pg.errorOf(ready.data); }
+                while (true) { if (l.receive().tag === Pg.READY_FOR_QUERY) { break; } }
+                throw error;
+            }
+            s.send(Pg.QUERY, utf8(`COPY ${table} TO STDOUT\u0000`));
+            let failure: Option<Pg.PgError> = undefined;
+            while (true) {
+                const m = s.receive();
+                if (m.tag === Pg.COPY_DATA) { l.send(Pg.COPY_DATA, m.data); }
+                else if (m.tag === Pg.ERROR_RESPONSE) { failure = Pg.errorOf(m.data); }
+                else if (m.tag === Pg.READY_FOR_QUERY) { break; }
+            }
+            const refused = failure;
+            if (refused !== undefined) { l.send(Pg.COPY_FAIL, utf8(`${refused.message}\u0000`)); } else { l.send(Pg.COPY_DONE, b""); }
+            while (true) {
+                const m = l.receive();
+                if (m.tag === Pg.ERROR_RESPONSE && failure === undefined) { failure = Pg.errorOf(m.data); }
+                if (m.tag === Pg.READY_FOR_QUERY) { break; }
+            }
+            const failed = failure;
+            if (failed !== undefined) { throw failed; }
+            l.exec(`${note("origin", `${sub.name}\n${key}`, `${at}`)}; COMMIT`);
+        } catch (e) {
+            try { l.exec("ROLLBACK"); } catch {}
+            throw e;
+        }
+        s.exec("COMMIT");
+        return at;
+    } catch (e) {
+        try { s.exec("ROLLBACK"); } catch {}
+        throw e;
+    } finally {
+        streams.store(prevStreams);
+        try { s.exec(`DROP_REPLICATION_SLOT ${quoteIdentifier(slot)}`); } catch {}
+        s.dispose();
+    }
+}
+
+// ---- pgoutput, read ------------------------------------------------------------------------------
+
+function textAt(b: bytes, at: i64): Pg.CString throws Pg.PgError { return Pg.checkedCStringAt(b, at); }
+/** The table of a Relation message. */
+function relationOf(b: bytes): Relation throws Pg.PgError {
+    if (b.length < 8) { throw fault("truncated pgoutput relation header"); }
+    const schema = textAt(b, 5); const name = textAt(b, schema.next);
+    let at = name.next;
+    if (at + 3 > b.length) { throw fault("truncated pgoutput relation columns"); }
+    const full = b[at] === 102u; at += 1;
+    const n = i64(b.readU16BE(at)); at += 2;
+    let rel: Relation = {
+        table: `${quoteIdentifier(schema.value === "" ? "pg_catalog" : schema.value)}.${quoteIdentifier(name.value)}`,
+        note: `${schema.value}.${name.value}`,
+        columns: [],
+        keys: [],
+        full: full
+    };
+    for (const i of range(0, n)) {
+        if (at >= b.length) { throw fault("truncated pgoutput relation column"); }
+        const key = b[at] === 1u; at += 1;
+        const column = textAt(b, at);
+        if (column.next + 8 > b.length) { throw fault("truncated pgoutput relation column type"); }
+        at = column.next + 8;
+        rel.columns.push(column.value); rel.keys.push(key);
+    }
+    return rel;
+}
+type Tuple = { fields: Vec<Field>; next: i64; };
+function tupleAt(b: bytes, from: i64): Tuple throws Pg.PgError {
+    let at = from; let out: Vec<Field> = [];
+    if (at < 0 || at + 2 > b.length) { throw fault("truncated pgoutput tuple header"); }
+    const n = i64(b.readU16BE(at)); at += 2;
+    for (const i of range(0, n)) {
+        if (at >= b.length) { throw fault("truncated pgoutput tuple field"); }
+        const kind = b[at]; at += 1;
+        if (kind === 116u || kind === 98u) {
+            if (at + 4 > b.length) { throw fault("truncated pgoutput tuple field length"); }
+            const size = i64(b.readU32BE(at)); at += 4;
+            if (kind === 98u) { throw fault("the publisher sent a binary column: the subscription asks for text"); }
+            if (size < 0 || size > b.length - at) { throw fault("truncated pgoutput tuple field value"); }
+            out.push({ kind: kind, text: string(b.slice(at, at + size)) }); at += size;
+        } else { out.push({ kind: kind, text: "" }); }
+    }
+    return { fields: out, next: at };
+}
+/** The row a change names: with an old tuple its identity columns (all of them under REPLICA IDENTITY FULL), else
+ * the identity columns of the new one. */
+function where(rel: Relation, t: Vec<Field>, all: bool): string throws Pg.PgError {
+    let parts: Vec<string> = [];
+    for (const i of range(0, t.length)) {
+        if (i >= rel.columns.length || t[i].kind === 117u) { continue; }
+        if (!all && !rel.keys[i]) { continue; }
+        if (t[i].kind === 110u) { if (all) { parts.push(`${quoteIdentifier(rel.columns[i])} IS NULL`); } continue; }
+        parts.push(`${quoteIdentifier(rel.columns[i])} = ${literal(t[i].text)}`);
+    }
+    if (parts.length === 0) { throw fault(`${rel.table} has no replica identity: its updates and deletes cannot be applied`); }
+    return parts.join(" AND ");
+}
+/** The statement of an Insert, Update or Delete message. */
+function change(kind: u64, rel: Relation, b: bytes): string throws Pg.PgError {
+    let at: i64 = 5; let old: Option<Vec<Field>> = undefined; let whole = false;
+    if (at >= b.length) { throw fault("truncated pgoutput change"); }
+    if (b[at] === 75u || b[at] === 79u) {
+        whole = b[at] === 79u;
+        const t = tupleAt(b, at + 1); old = t.fields; at = t.next;
+    }
+    if (kind === 68u) {
+        const o = old;
+        if (o === undefined) { throw fault("a delete without its old row"); } else { return `DELETE FROM ${rel.table} WHERE ${where(rel, o, whole)}`; }
+    }
+    if (at >= b.length) { throw fault("truncated pgoutput new tuple"); }
+    const fresh = tupleAt(b, at + 1).fields;
+    let columns: Vec<string> = []; let values: Vec<string> = []; let sets: Vec<string> = [];
+    for (const i of range(0, fresh.length)) {
+        if (i >= rel.columns.length || fresh[i].kind === 117u) { continue; }
+        const value = fresh[i].kind === 110u ? "NULL" : literal(fresh[i].text);
+        columns.push(quoteIdentifier(rel.columns[i])); values.push(value);
+        sets.push(`${quoteIdentifier(rel.columns[i])} = ${value}`);
+    }
+    if (kind === 73u) { return `INSERT INTO ${rel.table} (${columns.join(", ")}) VALUES (${values.join(", ")})`; }
+    const o = old;
+    if (o === undefined) { return `UPDATE ${rel.table} SET ${sets.join(", ")} WHERE ${where(rel, fresh, false)}`; }
+    else { return `UPDATE ${rel.table} SET ${sets.join(", ")} WHERE ${where(rel, o, whole)}`; }
+}

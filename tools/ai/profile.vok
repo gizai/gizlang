@@ -1,0 +1,520 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Vok AI LLM/model-tuning profiler plugin: semantic stage classification, kernel families,
+// roofline TOP/s & GB/s, PCIe H2D/D2H bandwidth & stalls, MoE tier hit-rate/residency/swap
+// telemetry, host/GPU step overlap, `resource llm`, `compare --measure llm`, and LLM causes
+// in `explain`.
+import * as Json from "vok/json";
+import * as Math from "vok/math";
+import {parseRadix} from "vok/text";
+import {Profile, SPAN, COUNTER, GPU_COPY} from "@vok/tools/perf/format";
+import {ms} from "@vok/tools/perf/metrics";
+import {Graph, Target} from "@vok/tools/perf/graph";
+import {Group, ofKinds} from "@vok/tools/perf/stats";
+import {Cause} from "@vok/tools/perf/explain";
+import {
+    GpuDelta, GpuView, LaunchGap, Rate, StepGap, TimedCount, diffTable, gpuView
+} from "@vok/tools/perf/gpu/view";
+import {Plugin, PluginContext, PluginView} from "@vok/tools/perf/plugin";
+import {Failure} from "@vok/tools/perf/session";
+
+/** Kernels rolled up by their 2-word family prefix (`llm gemmnv`, `llm sparse_mma`, ...). */
+export type Family = { name: string; count: i64; totalNs: i64; sharePct: f64; avgUs: f64; };
+
+/** Semantic LLM stage rollup with achieved roofline throughput (GB/s and TOP/s). */
+export type Stage = {
+    name: string; count: i64; totalNs: i64; sharePct: f64; avgUs: f64; moved: i64; ops: i64; gbs: f64; tops: f64;
+};
+
+/** PCIe copy breakdown for one transfer direction (`h2d`, `d2h`, `other`). */
+export type PcieDirection = {
+    direction: string; count: i64; blockingCount: i64; totalNs: i64; blockingNs: i64; bytes: i64; gbs: f64;
+};
+
+/** Aggregate PCIe transfer telemetry across all GPU_COPY records. */
+export type PcieView = {
+    count: i64; blockingCount: i64; copyNs: i64; blockingNs: i64; totalBytes: i64; gbs: f64; shareOfGpuPct: f64;
+    directions: Vec<PcieDirection>;
+};
+
+/** MoE expert tiering and context-length telemetry recorded by the LLM engine. */
+export type MoeTierView = {
+    hitPctReadings: i64; hitPctMean: f64; hitPctMin: f64; hitPctMax: f64; hitPctLast: f64;
+    swapReadings: i64; totalSwaps: i64;
+    swapSpans: i64; swapTotalNs: i64; swapBytes: i64;
+    contextSteps: i64; maxContextTokens: i64; lastContextTokens: i64;
+};
+
+/** Complete LLM resource view (`vok profile resource SESSION llm`). */
+export type LlmView = {
+    busyMs: f64;
+    graphedPct: i64;
+    vramMost: i64;
+    launchGap: LaunchGap;
+    stages: Vec<Stage>;
+    families: Vec<Family>;
+    graphs: Vec<Group>;
+    steps: Vec<StepGap>;
+    pcie: PcieView;
+    moeTier: MoeTierView;
+    callers: Vec<Group>;
+};
+
+/** Before-vs-after PCIe transfer delta. */
+export type PcieDiff = {
+    beforeBytes: i64; afterBytes: i64; deltaBytes: i64;
+    beforeMs: f64; afterMs: f64; deltaMs: f64;
+};
+
+/** Side-by-side LLM comparison (`vok profile compare BASE NEW --measure llm`). */
+export type LlmDiff = {
+    beforeBusyMs: f64; afterBusyMs: f64; deltaBusyPct: f64;
+    beforeGraphedPct: i64; afterGraphedPct: i64;
+    beforeGapMs: f64; afterGapMs: f64;
+    pcie: PcieDiff;
+    stages: Vec<GpuDelta>;
+    families: Vec<GpuDelta>;
+    graphs: Vec<GpuDelta>;
+};
+
+/** Compact LLM telemetry summary injected into `resource SESSION gpu` when LLM work is present. */
+export type LlmSummary = {
+    topStage: string;
+    topStageSharePct: f64;
+    stageCount: i64;
+    pcieBytes: i64;
+    pcieGbs: f64;
+    moeTierHitPctMean: f64;
+    moeTierSwaps: i64;
+    maxContextTokens: i64;
+};
+
+/** Whether a GEMM/GEMV kernel name targets a vocabulary-sized LM head output dimension (>= 65536 rows). */
+function isVocabGemm(low: string): bool {
+    const parts = low.split(" ");
+    let i: i64 = 0;
+    while (i < parts.length) {
+        const w = parts[i];
+        if (w.startsWith("gemm") || w.startsWith("gemv")) {
+            if (i + 1 < parts.length) {
+                const rows = parseRadix(parts[i + 1], 10).valueOr(0);
+                if (rows >= 65536) { return true; }
+            }
+            return false;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/** Classifies a GPU kernel name into a semantic LLM stage for roofline attribution. */
+export function stageOf(name: string): string {
+    const low = name.toLowerCase();
+    if (low.startsWith("llm k_ds_") || low.includes("block ") || low.includes("block_")) { return "draft"; }
+    if (low.startsWith("llm k_cs_")) { return "csa2"; }
+    if (low.startsWith("llm k_mh_") || low.startsWith("llm k_ar_mh_")) { return "hc"; }
+    if (low.startsWith("llm k_eg_")) { return "ple"; }
+    if (low.split(" ").some(w => w === "ple" || w.startsWith("ple_"))
+        || low.includes("ngram") || low.includes("engram")) { return "ple"; }
+    if (low.includes("csa2") || low.includes("csa_")) { return "csa2"; }
+    if (low.includes("mla_") || low.includes("mla ")) { return "mla"; }
+    if (low.includes("mhc") || low.includes("sinkhorn") || low.includes("hc") || low.includes("inject")) { return "hc"; }
+    if (low.includes("delta") || low.includes("conv") || low.includes("gatednorm")) { return "gdn"; }
+    if (low.includes("sparse") || low.includes("index") || low.includes("pick") || low.includes("scores")
+        || low.includes("attend") || low.includes("flash") || low.includes("join") || low.includes("rope")) { return "qsa"; }
+    if (low.includes("route") || low.includes("unit") || low.includes("combine") || low.includes("upsilu")
+        || low.includes("gather") || low.includes("silu") || low.includes("swiglu") || low.includes("moe")
+        || low.includes("downc") || low.includes("gemmp_nv_u") || low.includes("gemmw_nv_u") || low.includes("gemmp_")
+        || low.includes("ex_bias") || low.includes("expert")) { return "moe"; }
+    if (low.includes("lm_head") || low.includes("head") || low.includes("logits") || low.includes("vocab")
+        || low.includes("cand") || low.includes("argmax") || low.includes("topk") || low.includes("sample")
+        || isVocabGemm(low)) { return "head"; }
+    if (low.includes("gemm") || low.includes("gemv") || low.includes("nv ")) { return "gemm"; }
+    if (low.includes("norm")) { return "norm"; }
+    return "other";
+}
+
+/** Rolls up kernel groups by their 2-word family prefix (e.g. `llm gemmnv`), sorted by totalNs descending. */
+export function familiesOf(kernelGroups: Vec<Group>): Vec<Family> {
+    let total: i64 = 0;
+    let byCount = new Map<string, i64>(); let byNs = new Map<string, i64>();
+    for (const g of kernelGroups) {
+        total += g.totalNs;
+        const parts = g.name.split(" ");
+        const fam = parts.length >= 2 ? `${parts[0]} ${parts[1]}` : g.name;
+        byCount.set(fam, (byCount.get(fam) ?? 0) + g.count);
+        byNs.set(fam, (byNs.get(fam) ?? 0) + g.totalNs);
+    }
+    let out: Vec<Family> = [];
+    for (const name of byNs.keys()) {
+        const ns = byNs.get(name)!; const count = byCount.get(name)!;
+        out.push({
+            name, count, totalNs: ns,
+            sharePct: total > 0 ? f64(ns) * 100.0 / f64(total) : 0.0,
+            avgUs: count > 0 ? f64(ns) / f64(count) / 1000.0 : 0.0
+        });
+    }
+    out.sort((a, b) => a.totalNs > b.totalNs);
+    return out;
+}
+
+/** Rolls up kernel groups and declared roofline rates into semantic stages sorted by totalNs descending. */
+export function stagesOf(kernelGroups: Vec<Group>, rates: Vec<Rate>): Vec<Stage> {
+    let total: i64 = 0;
+    let byCount = new Map<string, i64>(); let byNs = new Map<string, i64>();
+    let byMoved = new Map<string, i64>(); let byOps = new Map<string, i64>(); let byRateNs = new Map<string, i64>();
+    for (const g of kernelGroups) {
+        total += g.totalNs;
+        const st = stageOf(g.name);
+        byCount.set(st, (byCount.get(st) ?? 0) + g.count);
+        byNs.set(st, (byNs.get(st) ?? 0) + g.totalNs);
+    }
+    for (const r of rates) {
+        const st = stageOf(r.name);
+        byMoved.set(st, (byMoved.get(st) ?? 0) + r.moved);
+        byOps.set(st, (byOps.get(st) ?? 0) + r.ops);
+        byRateNs.set(st, (byRateNs.get(st) ?? 0) + r.ns);
+    }
+    let out: Vec<Stage> = [];
+    for (const name of byNs.keys()) {
+        const ns = byNs.get(name)!; const count = byCount.get(name)!;
+        const moved = byMoved.get(name) ?? 0; const ops = byOps.get(name) ?? 0;
+        const rns = byRateNs.get(name) ?? 0;
+        out.push({
+            name, count, totalNs: ns,
+            sharePct: total > 0 ? f64(ns) * 100.0 / f64(total) : 0.0,
+            avgUs: count > 0 ? f64(ns) / f64(count) / 1000.0 : 0.0,
+            moved, ops,
+            gbs: rns > 0 ? f64(moved) / f64(rns) : 0.0,
+            tops: rns > 0 ? f64(ops) / f64(rns) / 1000.0 : 0.0
+        });
+    }
+    out.sort((a, b) => a.totalNs > b.totalNs);
+    return out;
+}
+
+/** Classifies a GPU_COPY event text into transfer direction (`h2d`, `d2h`, or `other`). */
+function copyDirection(text: string): string {
+    const low = text.toLowerCase();
+    if (low.includes("to device") || low.includes("h2d") || low.includes("upload")) { return "h2d"; }
+    if (low.includes("to host") || low.includes("d2h") || low.includes("download")) { return "d2h"; }
+    return "other";
+}
+
+/** Summarizes PCIe GPU_COPY transfers: H2D/D2H bytes, time, blocking stalls and achieved GB/s. */
+export function pcieViewOf(profile: Profile, gpuBusyNs: i64): PcieView {
+    const copies = ofKinds(profile, [GPU_COPY]);
+    let byDir = new Map<string, PcieDirection>();
+    let count: i64 = 0; let blockingCount: i64 = 0; let copyNs: i64 = 0; let blockingNs: i64 = 0; let totalBytes: i64 = 0;
+    for (const i of copies) {
+        const e = profile.events.at(i);
+        const dur = Math.maxI64(0, e.end - e.start);
+        const bytes = e.bytes > 0 ? e.bytes : 0;
+        const blocking = e.b === -1;
+        const dir = copyDirection(e.text);
+        let row = byDir.get(dir) ?? { direction: dir, count: 0, blockingCount: 0, totalNs: 0, blockingNs: 0, bytes: 0, gbs: 0.0 };
+        row.count += 1; row.totalNs += dur; row.bytes += bytes;
+        if (blocking) { row.blockingCount += 1; row.blockingNs += dur; blockingCount += 1; blockingNs += dur; }
+        byDir.set(dir, row);
+        count += 1; copyNs += dur; totalBytes += bytes;
+    }
+    let directions: Vec<PcieDirection> = [];
+    for (const k of byDir.keys()) {
+        let row = byDir.get(k)!;
+        row.gbs = row.totalNs > 0 ? f64(row.bytes) / f64(row.totalNs) : 0.0;
+        directions.push(row);
+    }
+    directions.sort((a, b) => a.totalNs > b.totalNs);
+    const denom = gpuBusyNs + blockingNs;
+    return {
+        count, blockingCount, copyNs, blockingNs, totalBytes,
+        gbs: copyNs > 0 ? f64(totalBytes) / f64(copyNs) : 0.0,
+        shareOfGpuPct: denom > 0 ? f64(copyNs) * 100.0 / f64(denom) : 0.0,
+        directions
+    };
+}
+
+/** Summarizes MoE tier hit-rate, swaps, swap spans and context-token counters from PROFILE. */
+export function moeTierOf(profile: Profile): MoeTierView {
+    let hitReadings: i64 = 0; let hitSum = 0.0; let hitMin = 0.0; let hitMax = 0.0; let hitLast = 0.0;
+    let swapReadings: i64 = 0; let totalSwaps: i64 = 0;
+    let swapSpans: i64 = 0; let swapTotalNs: i64 = 0; let swapBytes: i64 = 0;
+    let contextSteps: i64 = 0; let maxContext: i64 = 0; let lastContext: i64 = 0;
+    for (const i of range(0, profile.events.length())) {
+        const kind = profile.events.kind[i];
+        if (kind !== COUNTER && kind !== SPAN) { continue; }
+        const e = profile.events.at(i);
+        if (kind === COUNTER) {
+            const v = e.a !== 0 ? e.a : e.bytes;
+            if (e.text === "llm moe tier hit pct") {
+                const pct = f64(v);
+                hitSum += pct; hitLast = pct;
+                if (hitReadings === 0 || pct < hitMin) { hitMin = pct; }
+                if (hitReadings === 0 || pct > hitMax) { hitMax = pct; }
+                hitReadings += 1;
+            } else if (e.text === "llm moe tier swaps") {
+                swapReadings += 1; totalSwaps += v;
+            } else if (e.text === "llm context tokens") {
+                contextSteps += 1; lastContext = v;
+                if (v > maxContext) { maxContext = v; }
+            }
+        } else if (kind === SPAN && e.text.startsWith("llm moe tier swap")) {
+            swapSpans += 1;
+            swapTotalNs += Math.maxI64(0, e.end - e.start);
+            if (e.bytes > 0) { swapBytes += e.bytes; }
+        }
+    }
+    return {
+        hitPctReadings: hitReadings,
+        hitPctMean: hitReadings > 0 ? hitSum / f64(hitReadings) : 0.0,
+        hitPctMin: hitMin, hitPctMax: hitMax, hitPctLast: hitLast,
+        swapReadings, totalSwaps, swapSpans, swapTotalNs, swapBytes,
+        contextSteps, maxContextTokens: maxContext, lastContextTokens: lastContext
+    };
+}
+
+/** Keeps LLM step spans (`llm prefill`, `llm decode`, `llm block *`, or any `llm ` span) from stepGaps. */
+function llmStepsOf(gpu: GpuView): Vec<StepGap> {
+    let out: Vec<StepGap> = [];
+    for (const s of gpu.stepGaps) {
+        if (s.name.startsWith("llm ")) { out.push(s); }
+    }
+    return out.length > 0 ? out : gpu.stepGaps;
+}
+
+/** Builds the complete LLM profiling view for PROFILE. */
+export function llmView(profile: Profile, limit: i64 = 20): LlmView {
+    const gpu = gpuView(profile);
+    const stages = stagesOf(gpu.kernels, gpu.rates);
+    const families = familiesOf(gpu.kernels);
+    const lim = limit > 0 ? limit : 20;
+    return {
+        busyMs: f64(gpu.busyNs) / 1000000.0,
+        graphedPct: gpu.graphedPct,
+        vramMost: gpu.vramMost,
+        launchGap: gpu.launchGap,
+        stages,
+        families: families.slice(0, Math.minI64(lim, families.length)),
+        graphs: gpu.graphs.slice(0, Math.minI64(lim, gpu.graphs.length)),
+        steps: llmStepsOf(gpu),
+        pcie: pcieViewOf(profile, gpu.busyNs),
+        moeTier: moeTierOf(profile),
+        callers: gpu.callers.slice(0, Math.minI64(lim, gpu.callers.length))
+    };
+}
+
+/** Compares two LLM profiles by semantic stage, kernel family, recorded graph, and PCIe traffic. */
+export function compareLlm(before: Profile, after: Profile, limit: i64 = 20): LlmDiff {
+    const bgpu = gpuView(before); const agpu = gpuView(after);
+    const bStages = stagesOf(bgpu.kernels, bgpu.rates); const aStages = stagesOf(agpu.kernels, agpu.rates);
+    const bFam = familiesOf(bgpu.kernels); const aFam = familiesOf(agpu.kernels);
+    const bPcie = pcieViewOf(before, bgpu.busyNs); const aPcie = pcieViewOf(after, agpu.busyNs);
+    let bs = new Map<string, TimedCount>(); let as = new Map<string, TimedCount>();
+    for (const x of bStages) { bs.set(x.name, { ns: x.totalNs, count: x.count }); }
+    for (const x of aStages) { as.set(x.name, { ns: x.totalNs, count: x.count }); }
+    let bf = new Map<string, TimedCount>(); let af = new Map<string, TimedCount>();
+    for (const x of bFam) { bf.set(x.name, { ns: x.totalNs, count: x.count }); }
+    for (const x of aFam) { af.set(x.name, { ns: x.totalNs, count: x.count }); }
+    let bg = new Map<string, TimedCount>(); let ag = new Map<string, TimedCount>();
+    for (const x of bgpu.graphs) { bg.set(x.name, { ns: x.p50, count: x.count }); }
+    for (const x of agpu.graphs) { ag.set(x.name, { ns: x.p50, count: x.count }); }
+    const bb = f64(bgpu.busyNs) / 1000000.0; const ab = f64(agpu.busyNs) / 1000000.0;
+    const lim = limit > 0 ? limit : 20;
+    const famDiff = diffTable(bf, af);
+    const graphDiff = diffTable(bg, ag);
+    const bPcieMs = f64(bPcie.copyNs) / 1000000.0; const aPcieMs = f64(aPcie.copyNs) / 1000000.0;
+    return {
+        beforeBusyMs: bb, afterBusyMs: ab, deltaBusyPct: bb > 0.0 ? (ab - bb) * 100.0 / bb : 0.0,
+        beforeGraphedPct: bgpu.graphedPct, afterGraphedPct: agpu.graphedPct,
+        beforeGapMs: f64(bgpu.launchGap.gapNs) / 1000000.0, afterGapMs: f64(agpu.launchGap.gapNs) / 1000000.0,
+        pcie: {
+            beforeBytes: bPcie.totalBytes, afterBytes: aPcie.totalBytes, deltaBytes: aPcie.totalBytes - bPcie.totalBytes,
+            beforeMs: bPcieMs, afterMs: aPcieMs, deltaMs: aPcieMs - bPcieMs
+        },
+        stages: diffTable(bs, as),
+        families: famDiff.slice(0, Math.minI64(lim, famDiff.length)),
+        graphs: graphDiff.slice(0, Math.minI64(lim, graphDiff.length))
+    };
+}
+
+/** Whether PROFILE contains LLM GPU kernels, graphs, spans, or counters. */
+function hasLlmTelemetry(profile: Profile, view: LlmView): bool {
+    if (view.moeTier.hitPctReadings > 0 || view.moeTier.swapReadings > 0 || view.moeTier.swapSpans > 0
+        || view.moeTier.contextSteps > 0) { return true; }
+    for (const f of view.families) { if (f.name.toLowerCase().startsWith("llm ")) { return true; } }
+    for (const g of view.graphs) { if (g.name.toLowerCase().includes("llm")) { return true; } }
+    for (const s of view.steps) { if (s.name.startsWith("llm ")) { return true; } }
+    for (const st of view.stages) {
+        if (["moe", "csa2", "mla", "gdn", "qsa", "hc", "draft", "ple"].includes(st.name)) { return true; }
+    }
+    return false;
+}
+
+/** Produces ranked, actionable LLM causes for `vok profile explain`. */
+export function analyzeLlm(
+    profile: Profile, _g: Graph, _chosen: Vec<Target>, ctx: PluginContext
+): Vec<Cause> {
+    const view = llmView(profile, ctx.limit);
+    if (!hasLlmTelemetry(profile, view)) { return []; }
+    const s = ctx.sessionArg;
+    let out: Vec<Cause> = [];
+    // 1. Dominant semantic stage (with roofline throughput when declared).
+    if (view.stages.length > 0) {
+        const top = view.stages[0];
+        // A captured graph has no per-kernel breakdown. Its few standalone kernels can account for
+        // all named launches while contributing almost none of the measured GPU time.
+        if (top.name !== "other" && top.totalNs > 1000000 && top.sharePct >= 20.0
+            && f64(top.totalNs) >= 0.2 * view.busyMs * 1_000_000.0) {
+            let bestTops = 0.0; let bestGbs = 0.0;
+            for (const st of view.stages) {
+                if (st.tops > bestTops) { bestTops = st.tops; }
+                if (st.gbs > bestGbs) { bestGbs = st.gbs; }
+            }
+            const rateNote = top.tops > 0.0 || top.gbs > 0.0
+                ? ` at ${Math.round(top.gbs * 10.0) / 10.0} GB/s and ${Math.round(top.tops * 10.0) / 10.0} TOP/s` : "";
+            const underPeak = (bestTops > 0.0 && top.tops > 0.0 && top.tops * 2.0 < bestTops)
+                || (bestGbs > 0.0 && top.gbs > 0.0 && top.gbs * 2.0 < bestGbs);
+            out.push({
+                id: "", kind: "llm:stage",
+                claim: `LLM stage "${top.name}" took ${ms(top.totalNs / 1000)} ms (${Math.round(top.sharePct * 10.0) / 10.0}% of GPU kernel time across ${top.count} launches)${rateNote}`,
+                costNs: top.totalNs, lowNs: 0, highNs: top.totalNs,
+                confidence: "measured (GPU kernel events + declared work)",
+                evidence: [`stage ${top.name}`, `launches ${top.count}`],
+                hypothesis: underPeak
+                    ? `stage "${top.name}" runs well below the session's peak achieved roofline (${Math.round(bestGbs * 10.0) / 10.0} GB/s, ${Math.round(bestTops * 10.0) / 10.0} TOP/s): fusing or improving occupancy/memory coalescing can cut it`
+                    : `stage "${top.name}" dominates LLM GPU time: reducing work per step (quantization, fusion, or sparsity) or tuning its top kernels yields the largest speedup`,
+                experiment: `inspect stage "${top.name}" kernels, optimize the top kernel, then run: vok profile compare ${s} NEW --measure llm`,
+                next: [`vok profile resource ${s} llm`, `vok profile resource ${s} gpu --kernels`]
+            });
+        }
+    }
+    // 2. PCIe copy / MoE tier swap bottleneck.
+    const pcieCost = view.pcie.copyNs + view.moeTier.swapTotalNs;
+    const lowTierHit = view.moeTier.hitPctReadings > 0 && view.moeTier.hitPctMean < 80.0;
+    if ((pcieCost > 1000000 && (view.pcie.shareOfGpuPct >= 5.0 || view.pcie.blockingNs > 1000000 || view.moeTier.swapTotalNs > 1000000)) || lowTierHit) {
+        const tierNote = view.moeTier.hitPctReadings > 0
+            ? `; MoE tier hit rate ${Math.round(view.moeTier.hitPctMean * 10.0) / 10.0}% (${view.moeTier.totalSwaps} swaps, ${ms(view.moeTier.swapTotalNs / 1000)} ms swap spans)`
+            : "";
+        out.push({
+            id: "", kind: "llm:pcie",
+            claim: `PCIe transfers took ${ms(view.pcie.copyNs / 1000)} ms (${view.pcie.totalBytes / 1048576} MiB at ${Math.round(view.pcie.gbs * 10.0) / 10.0} GB/s, ${ms(view.pcie.blockingNs / 1000)} ms blocking host)${tierNote}`,
+            costNs: pcieCost, lowNs: view.pcie.blockingNs, highNs: pcieCost,
+            confidence: "measured (GPU_COPY events and MoE tier counters)",
+            evidence: [`copies ${view.pcie.count}`, `blocking ${view.pcie.blockingCount}`],
+            hypothesis: lowTierHit
+                ? "cold MoE experts miss VRAM and thrash across PCIe: raising hot-slot residency or tuning LFU promotion cuts swap stalls"
+                : "synchronous or high-volume PCIe copies stall the stream: overlapping copies on a side stream or keeping hot weights in VRAM saves up to this time",
+            experiment: "adjust MoE tier residency or overlap H2D transfers, then compare --measure llm",
+            next: [`vok profile resource ${s} llm`, `vok profile query ${s} --kind copy --sort duration`]
+        });
+    }
+    // 3. Host launch gap / ungraphed step overhead.
+    let stepHostGap: i64 = 0; let worstStep = "";
+    for (const st of view.steps) {
+        if ((st.name === "llm decode" || st.name === "llm prefill") && st.hostGapNs > stepHostGap
+            && st.wallNs > 0 && st.hostGapNs * 100 > st.wallNs * 15) {
+            stepHostGap = st.hostGapNs; worstStep = st.name;
+        }
+    }
+    const gapNs = Math.maxI64(view.launchGap.gapNs, stepHostGap);
+    if (gapNs > 1000000 && (view.launchGap.gapPct >= 10.0 || stepHostGap > 1000000)) {
+        out.push({
+            id: "", kind: "llm:launch-gap",
+            claim: `LLM host launch and step gaps cost ${ms(gapNs / 1000)} ms (inter-kernel gap ${Math.round(view.launchGap.gapPct * 10.0) / 10.0}%, graph coverage ${view.graphedPct}%${worstStep !== "" ? `, ${worstStep} host gap ${ms(stepHostGap / 1000)} ms` : ""})`,
+            costNs: gapNs, lowNs: 0, highNs: gapNs,
+            confidence: "measured (GPU stream timestamps and step spans)",
+            evidence: [`gaps ${view.launchGap.gaps}`, `graphedPct ${view.graphedPct}`],
+            hypothesis: "host launch overhead or per-step synchronization leaves the GPU idle between kernels: capturing the step in a CUDA/HIP graph closes these bubbles",
+            experiment: "ensure the step runs inside a recorded graph without mid-step host syncs, then compare --measure llm",
+            next: [`vok profile resource ${s} llm`, `vok profile query ${s} --kind gpu-wait --sort duration`]
+        });
+    }
+    // 4. Speculative draft overhead.
+    let draftNs: i64 = 0; let totalKernelNs: i64 = 0;
+    for (const st of view.stages) {
+        totalKernelNs += st.totalNs;
+        if (st.name === "draft") { draftNs += st.totalNs; }
+    }
+    let draftSpanNs: i64 = 0;
+    for (const i of range(0, profile.events.length())) {
+        if (profile.events.kind[i] !== SPAN) { continue; }
+        const e = profile.events.at(i);
+        if (e.text === "llm block drafts") { draftSpanNs += Math.maxI64(0, e.end - e.start); }
+    }
+    const draftCost = Math.maxI64(draftNs, draftSpanNs);
+    const refNs = totalKernelNs > 0 ? totalKernelNs : i64(view.busyMs * 1000000.0);
+    if (draftCost > 1000000 && refNs > 0 && draftCost * 100 >= refNs * 15) {
+        out.push({
+            id: "", kind: "llm:draft",
+            claim: `speculative drafting took ${ms(draftCost / 1000)} ms (${draftCost * 100 / refNs}% relative to LLM GPU compute)`,
+            costNs: draftCost, lowNs: 0, highNs: draftCost,
+            confidence: "measured (draft kernels and llm block spans)",
+            evidence: ["stage draft"],
+            hypothesis: "draft generation and readback overhead eats into speculative decoding speedup when acceptance rate is low",
+            experiment: "compare with --drafts 0 or fewer draft tokens and measure tokens/s with compare --measure llm",
+            next: [`vok profile resource ${s} llm`, `vok profile query ${s} --kind span --where 'name~llm block'`]
+        });
+    }
+    return out;
+}
+
+/** Creates the Vok AI LLM profiler plugin (`resource llm`, `compare --measure llm`, `explain`, frame skipping). */
+export function llmPlugin(): Plugin {
+    return {
+        name: "ai-llm",
+        launchSkipFrames: ["ai__tensor__", "ai__tile__", "ai__netops__"],
+        deviceSkipFrames: ["ai__tensor__", "ai__tile__"],
+        domains: ["llm", "moe", "gpu-roofline", "pcie"],
+        resources: [{
+            name: "llm",
+            summary: "LLM semantic stages, kernel families, roofline TOP/s & GB/s, PCIe transfers, MoE tier telemetry and step overlap",
+            render: (profile: Profile, ctx: PluginContext): PluginView throws Failure => ({
+                dataJson: Json.encode(llmView(profile, ctx.limit)),
+                next: [
+                    `vok profile resource ${ctx.sessionArg} gpu --kernels`,
+                    `vok profile compare BASE ${ctx.sessionArg} --measure llm`,
+                    `vok profile query ${ctx.sessionArg} --kind counter --where 'name=llm context tokens'`
+                ]
+            })
+        }],
+        analyzers: [{
+            name: "llm",
+            analyze: analyzeLlm
+        }],
+        comparators: [{
+            measure: "llm",
+            summary: "Compare LLM semantic stages, kernel families, recorded graphs and PCIe transfers between two sessions",
+            compare: (
+                before: Profile, after: Profile, beforeArg: string, afterArg: string, ctx: PluginContext
+            ): PluginView throws Failure => ({
+                dataJson: Json.encode(compareLlm(before, after, ctx.limit)),
+                next: [
+                    `vok profile resource ${afterArg} llm`,
+                    `vok profile resource ${afterArg} gpu --kernels --against ${beforeArg}`
+                ]
+            })
+        }],
+        sections: [{
+            targetView: "gpu",
+            field: "llmSummary",
+            compute: (profile: Profile, ctx: PluginContext): Option<string> => {
+                if (ctx.flags.has("--kernels")) { return undefined; }
+                const view = llmView(profile, ctx.limit);
+                if (!hasLlmTelemetry(profile, view)) { return undefined; }
+                const top = view.stages.length > 0 ? view.stages[0] : undefined;
+                const summary: LlmSummary = {
+                    topStage: top !== undefined ? top.name : "",
+                    topStageSharePct: top !== undefined ? top.sharePct : 0.0,
+                    stageCount: view.stages.length,
+                    pcieBytes: view.pcie.totalBytes,
+                    pcieGbs: view.pcie.gbs,
+                    moeTierHitPctMean: view.moeTier.hitPctMean,
+                    moeTierSwaps: view.moeTier.totalSwaps,
+                    maxContextTokens: view.moeTier.maxContextTokens
+                };
+                return Json.encode(summary);
+            }
+        }]
+    };
+}

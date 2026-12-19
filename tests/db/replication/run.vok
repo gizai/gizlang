@@ -1,0 +1,382 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Process failures, durable manual promotion and recovery, with an exact row oracle.
+import {Listener, spawnOptions} from "vok/system";
+import * as Task from "vok/task";
+import {expect} from "vok/test";
+import {scratch, vokdb, buildProgram, concurrently, run, fail, killed} from "@vok/tools/harness";
+import {engineOn, HELD_MEMORY} from "../stored.vok";
+import {diskOf} from "../../../storage/disk.vok";
+import {chunkLog} from "./chunklog.vok";
+import {promoteHistory} from "../../../db/pg/replica.vok";
+import {readHistory, writeHistory, History} from "../../../db/core/history.vok";
+import {failingDisk, budget, setBudget} from "../disk.vok";
+import {recoveryStats} from "./recovery.vok";
+import {journalContract} from "./journal.vok";
+import {start, connect, rows, exact, scalar, integer, position, caught} from "../../../tools/vokdb-node.vok";
+
+type Loaded = { batches: i64; latencies: Vec<i64>; };
+function ingest(port: i64, lane: i64, ms: i64, ready: Task.Cell<i64>, go: Task.Cell<bool>): Loaded {
+    const c = connect(port, "postgres");
+    ready.store(1); while (!go.load()) { Task.sleep(1); }
+    const until = Task.now() + ms;
+    let batches: i64 = 0; let latencies: Vec<i64> = [];
+    while (Task.now() < until && batches < 2000) {
+        let sql = "INSERT INTO t VALUES ";
+        for (const j of range(0, 32)) {
+            const id = 10000 + lane * 100000 + batches * 32 + j;
+            if (j !== 0) { sql += ","; }
+            sql += `(${id},${id * 7},'tick-${id}')`;
+        }
+        const before = Task.now(); c.query(sql, []); latencies.push(Task.now() - before);
+        batches += 1;
+    }
+    c.dispose(); return { batches: batches, latencies: latencies };
+}
+function analytics(port: i64, done: Task.Cell<bool>): i64 {
+    const c = connect(port, "postgres"); let n: i64 = 0;
+    while (!done.load()) {
+        const result = c.query("SELECT count(*),sum(id),sum(v) FROM t WHERE id>=10000", []).rows[0];
+        const count = integer(result[0] ?? "0");
+        if (count > 0) { expect(integer(result[2] ?? "")).toEqual(integer(result[1] ?? "") * 7); }
+        n += 1; Task.sleep(5);
+    }
+    c.dispose(); return n;
+}
+function refused(program: string, dir: string, primary: string, why: string): void {
+    const defaults = spawnOptions();
+    const out = sys.runWith(
+        program, ["--port", "0", "--dir", dir, "--primary", primary, "--password", "pw"], defaults, undefined
+    );
+    const matched = out.status;
+    switch (matched.kind) {
+        case "code": { const c = matched.code; expect(c).toBe(1); break; }
+        case "signal": { expect(false).toBe(true); break; }
+    }
+    expect(string(out.stdout) + string(out.stderr)).toContain(why);
+}
+/** An acknowledged statement is durable: the server process, killed (SIGKILL) at once after the
+ * replies, comes back with every acknowledged table and row. The reply waits for the sync of a
+ * stored commit as of a resident one (Engine.unsynced). */
+function acknowledgedDurability(program: string, dir: string, listener: Listener): void {
+    let n = start(program, dir, listener, "", "");
+    let c = connect(n.port, "postgres");
+    expect(rows(c, "CREATE TABLE early (v integer)")).toBe("");
+    expect(rows(c, "INSERT INTO early VALUES (5)")).toBe("");
+    expect(rows(c, "BEGIN")).toBe("");
+    expect(rows(c, "INSERT INTO early VALUES (6)")).toBe("");
+    expect(rows(c, "COMMIT")).toBe("");
+    expect(rows(c, "CREATE TABLE late (v integer PRIMARY KEY)")).toBe("");
+    expect(rows(c, "CREATE INDEX late_v ON early (v)")).toBe("");
+    // The replies above were sent; nothing more is asked of the server before the kill.
+    c.dispose(); killed(n.child);
+    n = start(program, dir, listener, "", "");
+    c = connect(n.port, "postgres");
+    expect(rows(c, "SELECT v FROM early ORDER BY v")).toBe("5|\n6|\n");
+    expect(rows(c, "SELECT count(*) FROM late")).toBe("0|\n");
+    expect(rows(c, "DROP INDEX late_v")).toBe("");
+    c.dispose(); killed(n.child);
+}
+/** Unique constraints on stored tables are checked through the stored index: a duplicate is
+ * 23505 (not a stop of the server), NULLs never collide, a value freed earlier in the same
+ * transaction is free, and the check holds after a restart. */
+function storedUnique(program: string, dir: string, listener: Listener): void {
+    let n = start(program, dir, listener, "", "");
+    let c = connect(n.port, "postgres");
+    expect(rows(c, "CREATE TABLE u (id integer PRIMARY KEY, email text UNIQUE, n integer)")).toBe("");
+    expect(rows(c, "CREATE UNIQUE INDEX u_n ON u (n)")).toBe("");
+    expect(rows(c, "INSERT INTO u VALUES (1, 'a', 1)")).toBe("");
+    expect(rows(c, "INSERT INTO u VALUES (2, 'a', 2)")).toBe("error 23505\n");
+    expect(rows(c, "INSERT INTO u VALUES (3, 'b', 1)")).toBe("error 23505\n");
+    expect(rows(c, "INSERT INTO u VALUES (2, 'b', 2), (4, NULL, NULL), (5, NULL, NULL)")).toBe("");
+    expect(rows(c, "UPDATE u SET email = 'b' WHERE id = 1")).toBe("error 23505\n");
+    expect(rows(c, "INSERT INTO u VALUES (6, 'a', 6) ON CONFLICT DO NOTHING")).toBe("");
+    expect(rows(c, "BEGIN")).toBe("");
+    expect(rows(c, "UPDATE u SET email = 'c' WHERE id = 2")).toBe("");
+    expect(rows(c, "INSERT INTO u VALUES (7, 'b', 7)")).toBe("");
+    expect(rows(c, "COMMIT")).toBe("");
+    const want = "1|a|1|\n2|c|2|\n4|NULL|NULL|\n5|NULL|NULL|\n7|b|7|\n";
+    c.dispose(); killed(n.child);
+    n = start(program, dir, listener, "", "");
+    c = connect(n.port, "postgres");
+    expect(rows(c, "SELECT id, email, n FROM u ORDER BY id")).toEqual(want);
+    expect(rows(c, "INSERT INTO u VALUES (8, 'a', 8)")).toBe("error 23505\n");
+    expect(rows(c, "INSERT INTO u VALUES (8, 'd', 7)")).toBe("error 23505\n");
+    c.dispose(); killed(n.child);
+}
+/** A standby bootstraps from a primary's checkpointed segments and indexes. WAL after
+ * that cut must converge exactly, and a receiver crash must retain the same indexed rows. */
+function storedBootstrap(program: string, root: string): void {
+    const area = sys.directory(root); area.makeDir("primary"); area.makeDir("standby");
+    const lp = sys.listen("127.0.0.1", 0);
+    const ls = sys.listen("127.0.0.1", 0);
+    const upstream = `127.0.0.1:${lp.port()}`;
+    let primary = start(program, `${root}/primary`, lp, "", ""); let pc = connect(primary.port, "postgres");
+    pc.query("CREATE TABLE t (id integer PRIMARY KEY, v integer, tag text)", []);
+    pc.query("CREATE INDEX t_v ON t(v)", []); pc.query("CREATE UNIQUE INDEX t_tag ON t(tag)", []);
+    for (const batch of range(0, 16)) {
+        const low = batch * 128 + 1;
+        pc.query(`INSERT INTO t SELECT g,g*7,'base-'||g FROM generate_series(${low},${low+127}) g`, []);
+    }
+    pc.query("UPDATE t SET v=99999 WHERE id=7", []); pc.query("DELETE FROM t WHERE id=8", []);
+    expect(scalar(pc, "SELECT count(*) FROM t")).toBe("2047");
+    let standby = start(program, `${root}/standby`, ls, upstream, "");
+    let sc = connect(standby.port, "postgres");
+    caught(sc, exact(pc));
+    expect(rows(sc, "SELECT id FROM t WHERE v=99999 ORDER BY id")).toBe("7|\n");
+    expect(rows(sc, "SELECT id FROM t WHERE tag='base-8'")).toBe("");
+    pc.query("INSERT INTO t SELECT g,g*7,'tail-'||g FROM generate_series(2049,2176) g", []);
+    pc.query("UPDATE t SET v=99998,tag='changed' WHERE id=9", []);
+    pc.query("DELETE FROM t WHERE id=10", []);
+    const want = exact(pc); caught(sc, want); expect(rows(sc, "SELECT id FROM t WHERE v=99998")).toBe("9|\n");
+    sc.dispose(); killed(standby.child); pc.dispose(); killed(primary.child);
+    primary = start(program, `${root}/primary`, lp, "", `127.0.0.1:${ls.port()}`);
+    pc = connect(primary.port, "postgres");
+    const slots = pc.query("REPLICATION SLOTS", []).rows;
+    expect(slots.length).toBe(1);
+    expect(slots[0][0]).toEqual(Option.some<string>("1"));
+    expect(pc.query("REPLICATION STATUS", []).rows[0][6]).toBeUndefined();
+    standby = start(program, `${root}/standby`, ls, upstream, "");
+    sc = connect(standby.port, "postgres");
+    caught(sc, want);
+    expect(rows(sc, "SELECT id FROM t WHERE tag='changed'")).toBe("9|\n");
+    pc.query("INSERT INTO t VALUES (2177,15239,'after-restart')", []); caught(sc, exact(pc));
+    expect(rows(sc, "SELECT id FROM t WHERE tag='after-restart'")).toBe("2177|\n");
+    sc.dispose(); pc.dispose(); killed(standby.child); killed(primary.child); ls.dispose(); lp.dispose(); area.dispose();
+    console.log("standby bootstrap: 2048 indexed rows, WAL convergence and restart passed");
+}
+export function main(): void {
+    const at = scratch();
+    recoveryStats(at.dir);
+    journalContract(at.dir);
+    chunkLog(at.dir);
+    // Every program of the suite builds at once, on the slot's cores: built one after the other before its step, the
+    // seven builds were most of the suite's 174 s.
+    const built = concurrently(
+        [
+            "tests/db/replication/chunked.vok", "tests/db/replication/pending.vok", "tests/db/replication/copybulk.vok",
+            "tests/db/replication/copyconstraints.vok", "tests/db/replication/synchronous.vok",
+            "bench/db/reliability/replica.vok", "", "tests/db/replication/logical.vok"
+        ],
+        (source: string): string => {
+            if (source === "") { return vokdb(at.path); }
+            const name = source.byteSlice(source.lastIndexOf("/") + 1, source.byteLength).replace(".vok", "");
+            buildProgram(source, `${at.path}/vok${name}`); return `${at.path}/vok${name}`;
+        }
+    );
+    const chunked = built[0];
+    at.dir.makeDir("chunked")!;
+    const chunkedProof = run(chunked, [`${at.path}/chunked`], "", []);
+    if (chunkedProof.code !== 0) { fail(`bounded transaction contract: ${chunkedProof.out}${chunkedProof.err}`); }
+    console.log(chunkedProof.out);
+    const pending = built[1];
+    at.dir.makeDir("pending")!;
+    const pendingProof = run(pending, [`${at.path}/pending`], "", []);
+    if (pendingProof.code !== 0) { fail(`pending WAL contract: ${pendingProof.out}${pendingProof.err}`); }
+    console.log(pendingProof.out);
+    const copyBulk = built[2];
+    at.dir.makeDir("copybulk")!;
+    const copyProof = run(copyBulk, [`${at.path}/copybulk`], "", []);
+    if (copyProof.code !== 0) { fail(`chunked COPY contract: ${copyProof.out}${copyProof.err}`); }
+    const copyChecked = built[3];
+    at.dir.makeDir("copyconstraints")!;
+    const checkedProof = run(copyChecked, [`${at.path}/copyconstraints`], "", []);
+    if (checkedProof.code !== 0) { fail(`COPY constraints: ${checkedProof.out}${checkedProof.err}`); }
+    const program = built[6];
+    at.dir.makeDir("stored-bootstrap")!; storedBootstrap(program, `${at.path}/stored-bootstrap`);
+    at.dir.makeDir("acknowledged")!;
+    acknowledgedDurability(program, `${at.path}/acknowledged`, sys.listen("127.0.0.1", 0)!);
+    at.dir.makeDir("unique")!;
+    storedUnique(program, `${at.path}/unique`, sys.listen("127.0.0.1", 0)!);
+    const logical = built[7];
+    at.dir.makeDir("logical")!;
+    const mixed = run(logical, [`${at.path}/logical`], "", []);
+    if (mixed.code !== 0) { fail(`logical replication, foreign tables and two-phase commit: ${mixed.out}${mixed.err}`); }
+    const synchronous = built[4];
+    at.dir.makeDir("synchronous")!;
+    const receipts = run(synchronous, [`${at.path}/synchronous`, program], "", []);
+    if (receipts.code !== 0) { fail(`synchronous receipt contract: ${receipts.out}${receipts.err}`); }
+    console.log(receipts.out);
+    const workload = built[5];
+    for (const mode of ["async", "sync"]) {
+        const name = `load-${mode}`; at.dir.makeDir(name)!;
+        let args = ["3200", `${at.path}/${name}`]; if (mode === "sync") { args.push("sync"); }
+        const loaded = run(workload, args, "", []);
+        if (loaded.code !== 0) { fail(`${mode} reliability workload: ${loaded.out}${loaded.err}`); }
+        expect(loaded.out).toContain(`reliability PASS mode=${mode} requested_ms=3200 `);
+        console.log(loaded.out);
+    }
+    at.dir.makeDir("primary")!; at.dir.makeDir("standby")!;
+    at.dir.makeDir("failed-sync")!;
+    const b = budget(100); const disk = failingDisk(at.dir.sub("failed-sync")!, b);
+    let failed = engineOn(disk, HELD_MEMORY)!; failed.e.standby = true;
+    setBudget(b, 1); // The atomic file succeeds, its directory sync fails.
+    let promotionRefused = false;
+    try { promoteHistory(failed.e, 0, ""); } catch { promotionRefused = true; }
+    expect(promotionRefused).toBe(true);
+    expect(failed.e.standby).toBe(true);
+    expect(failed.e.failed).not.toBe("");
+    expect(() => failed.sync()).toThrow();
+    const lp = sys.listen("127.0.0.1", 0)!;
+    const ls = sys.listen("127.0.0.1", 0)!;
+    const upstream = `127.0.0.1:${lp.port()}`;
+    let p = start(program, `${at.path}/primary`, lp, "", "");
+    let pc = connect(p.port, "postgres");
+    pc.query("CREATE TABLE t (id integer PRIMARY KEY, v integer, tag text)", [])!;
+    pc.query("INSERT INTO t SELECT g,g*7,'base-'||g FROM generate_series(1,1000) g", [])!;
+    pc.query("CREATE ROLE reader LOGIN PASSWORD 'r'", [])!;
+    let s = start(program, `${at.path}/standby`, ls, upstream, "");
+    let sc = connect(s.port, "postgres");
+    caught(sc, exact(pc));
+    expect(rows(sc, "SELECT pg_is_in_recovery()")).toBe("t|\n");
+    expect(rows(sc, "INSERT INTO t VALUES(0,0,'denied')")).toBe("error 25006\n");
+    const reader = connect(s.port, "reader");
+    expect(rows(reader, "SELECT pg_promote()")).toBe("error 42501\n");
+    expect(rows(reader, "SELECT pg_promote()")).toBe("error 42501\n"); reader.dispose();
+    expect(rows(sc, "SELECT pg_is_in_recovery()")).toBe("t|\n");
+    const branch = scalar(pc, "REPLICATION IDENTITY");
+    // Exact live catch-up, not merely a correct base copy.
+    pc.query("INSERT INTO t VALUES(1001,7007,'late')", [])!; caught(sc, exact(pc));
+    const from = position(sc);
+    expect(rows(pc, `REPLICATION LOG ${from} ${from} 1 1 '00000000000000000000000000000000'`)).toBe("error 55000\n");
+    expect(rows(pc, `REPLICATION LOG ${from} ${from + 1} 1 1 '${branch}'`)).toBe("error 08P01\n");
+    // Retained slots survive primary checkpoint/restart while the replica is abruptly absent.
+    sc.dispose(); killed(s.child);
+    pc.query("INSERT INTO t VALUES(1002,7014,'offline')", [])!; pc.query("CHECKPOINT", [])!;
+    pc.dispose();
+    killed(p.child);
+    p = start(program, `${at.path}/primary`, lp, "", "");
+    pc = connect(p.port, "postgres");
+    expect(scalar(pc, "REPLICATION IDENTITY")).toEqual(branch);
+    s = start(program, `${at.path}/standby`, ls, upstream, ""); sc = connect(s.port, "postgres");
+    caught(sc, exact(pc));
+    expect(position(sc)).toEqual(position(pc));
+    // Four independent writers and two analytical readers over deterministic time-series rows.
+    let ms = 3000;
+    const args = sys.arguments();
+    if (args.length === 2 && args[0] === "--soak-ms") {
+        ms = integer(args[1]);
+        expect(ms >= 3000 && ms <= 120000).toBe(true);
+    }
+    const go = Task.cell<bool>(false); const done = Task.cell<bool>(false);
+    const primaryPort = p.port; const standbyPort = s.port; const loadMs = ms;
+    let writers: Vec<Task.Task<Loaded>> = []; let ready: Vec<Task.Cell<i64>> = [];
+    for (const lane of range(0, 4)) {
+        const signal = Task.cell<i64>(0);
+        ready.push(signal);
+        writers.push(Task.spawn((): Loaded => { return ingest(primaryPort, lane, loadMs, signal, go); }));
+    }
+    const replicaReadDone = Task.cell<bool>(false);
+    const pr = Task.spawn((): i64 => { return analytics(primaryPort, done); });
+    const sr = Task.spawn((): i64 => { return analytics(standbyPort, replicaReadDone); });
+    for (const signal of ready) { while (signal.load() === 0) { Task.sleep(1); } }
+    const began = Task.now(); go.store(true);
+    Task.sleep(loadMs / 3); replicaReadDone.store(true); const firstReplicaReads = Task.join(sr)!;
+    sc.dispose(); killed(s.child); const restartAt = Task.now();
+    s = start(program, `${at.path}/standby`, ls, upstream, ""); sc = connect(s.port, "postgres");
+    const restartMs = Task.now() - restartAt;
+    const afterRestart = Task.spawn((): i64 => { return analytics(standbyPort, done); });
+    let reports: Vec<Loaded> = []; let total = 0; let latencies: Vec<i64> = [];
+    for (const writer of writers) {
+        const r = Task.join(writer)!;
+        reports.push(r);
+        total += r.batches * 32;
+        for (const latency of r.latencies) { latencies.push(latency); }
+    }
+    const elapsed = Task.now() - began;
+    done.store(true);
+    const reads = Task.join(pr)! + firstReplicaReads + Task.join(afterRestart)!;
+    expect(reads > 0).toBe(true);
+    let want = "";
+    for (const id of range(1, 1001)) { want += `${id}|${id * 7}|base-${id}|\n`; }
+    want += "1001|7007|late|\n1002|7014|offline|\n";
+    for (const lane of range(0, 4)) {
+        for (const i of range(0, reports[lane].batches * 32)) {
+            const id = 10000 + lane * 100000 + i;
+            want += `${id}|${id * 7}|tick-${id}|\n`;
+        }
+    }
+    expect(exact(pc)).toBe(want);
+    const catchStart = Task.now();
+    caught(sc, want);
+    const catchMs = Task.now() - catchStart;
+    expect(position(sc)).toEqual(position(pc)); latencies.sort((left, right) => { return left < right; });
+    console.log(
+        `replication load: ${total} rows, ${elapsed} ms, ${total * 1000 / elapsed} rows/s, commit p99 ${latencies[(latencies.length - 1) * 99 / 100]} ms, ${reads} analytical reads, replica restart ${restartMs} ms, final catch-up ${catchMs} ms`
+    );
+    const before = exact(pc);
+    pc.dispose(); killed(p.child);
+    expect(rows(sc, "SELECT pg_promote()")).toBe("t|\n");
+    const other = connect(s.port, "postgres");
+    expect(rows(other, "SELECT pg_is_in_recovery()")).toBe("f|\n");
+    expect(rows(other, "INSERT INTO t VALUES(2000,77,'promoted')")).toBe("");
+    other.dispose();
+    const promoted = before.replaceAll("1002|7014|offline|\n", "1002|7014|offline|\n2000|77|promoted|\n");
+    expect(exact(sc)).toEqual(promoted);
+    // Equal-length conflicting commits produce exactly equal offsets on divergent branches.
+    p = start(program, `${at.path}/primary`, lp, "", ""); pc = connect(p.port, "postgres");
+    pc.query("INSERT INTO t VALUES(2000,88,'diverged')", [])!;
+    expect(position(pc)).toEqual(position(sc)); expect(exact(pc)).not.toEqual(exact(sc)); pc.dispose(); killed(p.child);
+    sc.dispose(); killed(s.child);
+    // Preserve the original startup command: durable promotion must override --primary.
+    s = start(program, `${at.path}/standby`, ls, upstream, "");
+    sc = connect(s.port, "postgres");
+    expect(rows(sc, "SELECT pg_is_in_recovery()")).toBe("f|\n");
+    expect(exact(sc)).toEqual(promoted);
+    expect(rows(sc, "INSERT INTO t VALUES(2001,78,'after-restart')")).toBe("");
+    // The old primary is a distinct branch even at a compatible offset; it must not rejoin.
+    const fork = scalar(sc, "REPLICATION IDENTITY"); expect(fork).not.toEqual(branch);
+    expect(rows(sc, `REPLICATION LOG ${from} ${from} 1 1 '${branch}'`)).toBe("error 55000\n");
+    refused(program, `${at.path}/primary`, `127.0.0.1:${s.port}`, "rebase into an empty directory");
+    at.dir.makeDir("rejoined")!; const lr = sys.listen("127.0.0.1", 0)!;
+    let rejoined = start(program, `${at.path}/rejoined`, lr, `127.0.0.1:${s.port}`, "");
+    let rc = connect(rejoined.port, "postgres"); caught(rc, exact(sc));
+    sc.query("INSERT INTO t VALUES(2002,79,'rejoined')", [])!; caught(rc, exact(sc));
+    rc.dispose(); killed(rejoined.child);
+    // Missing/malformed metadata never silently opens a nonempty standby for writes.
+    refused(program, `${at.path}/rejoined`, "", "this directory is a standby");
+    const rejoinDir = at.dir.sub("rejoined")!;
+    const metadata = rejoinDir.readFile("REPLICATION_HISTORY")!;
+    rejoinDir.replaceFile("REPLICATION_HISTORY", b"")!;
+    refused(program, `${at.path}/rejoined`, `127.0.0.1:${s.port}`, "malformed REPLICATION_HISTORY");
+    rejoinDir.replaceFile("REPLICATION_HISTORY", metadata)!;
+    expect(readHistory(diskOf(rejoinDir))).toBeDefined();
+    rejoinDir.remove("REPLICATION_HISTORY")!;
+    refused(program, `${at.path}/rejoined`, "", "legacy standby has no verifiable history");
+    rejoinDir.replaceFile("REPLICATION_HISTORY", metadata)!;
+    rejoined = start(program, `${at.path}/rejoined`, lr, `127.0.0.1:${s.port}`, "");
+    rc = connect(rejoined.port, "postgres");
+    caught(rc, exact(sc));
+    rc.dispose();
+    killed(rejoined.child);
+    lr.dispose();
+    // A crash before MANIFEST publication: partial backup data and durable copy metadata
+    // must be overwritten, with its recorded old slot released only on the same branch.
+    at.dir.makeDir("partial")!; const partial = at.dir.sub("partial")!;
+    const abandoned = sc.query("REPLICATION BASE", [])!.rows[0];
+    const h: History = {
+        id: fork,
+        upstream: fork,
+        slot: integer(abandoned[3] ?? ""),
+        promoted: false,
+        terms: [{ term: 2, branch: fork, lsn: 0 }]
+    };
+    writeHistory(diskOf(partial), h)!;
+    for (const name of (abandoned[2] ?? "").split(",")) {
+        if (name !== "" && name !== "MANIFEST") { partial.replaceFile(name, b"incomplete backup file")!; }
+    }
+    sc.query("REPLICATION DONE", [])!;
+    // A newer base can omit old WAL retained only by the interrupted slot. The receiver
+    // must discard that incomplete chain, not scan it beside the replacement backup.
+    sc.query("INSERT INTO t VALUES (400000,2800000,'after-interrupted-base')", [])!;
+    const slotsBefore = sc.query("REPLICATION SLOTS", [])!.rows.length;
+    const lpart = sys.listen("127.0.0.1", 0)!;
+    const partNode = start(program, `${at.path}/partial`, lpart, `127.0.0.1:${s.port}`, "");
+    const partClient = connect(partNode.port, "postgres"); caught(partClient, exact(sc));
+    expect(sc.query("REPLICATION SLOTS", [])!.rows.length).toEqual(slotsBefore);
+    partClient.dispose(); killed(partNode.child); lpart.dispose();
+    sc.dispose(); killed(s.child);
+    lp.dispose(); ls.dispose(); at.dir.dispose();
+    console.log("replication: promotion authority, SIGKILL failover and durable restart passed");
+}

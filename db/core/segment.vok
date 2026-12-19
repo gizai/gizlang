@@ -1,0 +1,2390 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Segments: immutable column files. A segment holds rows as columns (column.vok) with, per
+// column, zone maps over blocks of ZONE rows (scans skip blocks that cannot match) and, for an
+// indexed text column, its inverted index. Each row's commit timestamp (`begin`) is kept unless
+// every row is older than any snapshot (`settled`). Deletion state (`end`) changes after the
+// segment is written, so it lives in the table and the manifest, never in this file. A sealed part is checked before
+// it is decoded, and decoding rejects any count or tag that does not fit, so a damaged file is an error, never a fault
+// or a wrong answer.
+import {I64_MAX} from "vok/math";
+import {
+    writeU32LE,
+    writeU64LE,
+    unsigned,
+    signed,
+    packF64s,
+    packF32s,
+    unpackF64s,
+    unpackU32s,
+    unpackF32s
+} from "vok/text";
+import {Type, Schema} from "@vok/model/value";
+import {DbError, memoryError} from "@vok/model/error";
+import {Reader, reader, writeText, seal, sealed} from "@vok/storage/codec";
+import {
+    Graph, Spec, Fetched, Found, Marks, emptyGraph, buildGraph, writeGraphWithin, searchDisk, specOf, LINK_BYTES
+} from "./vector.vok";
+import {Column, Texts, highWidth, noTexts} from "@vok/model/core/column";
+import * as Memory from "vok/memory";
+import * as Task from "vok/task";
+import {chunkRestAt, FRAME_HEADER, GROUP_HEADER_BYTES} from "./log.vok";
+import {IoError, osError, INVALID_ARGUMENT, READ} from "vok/system";
+import {
+    Disk,
+    File,
+    RESOURCE_CORRUPT,
+    RESOURCE_MEMORY
+} from "@vok/storage/disk";
+import {crc32, crc32Range} from "vok/compress";
+import {
+    fsstEncode, fsstHead, fsstFrames, fsstDecodeAll, fsstDecodeFrames, FsstHead, FSST_FRAME, alpEncode, alpDecode
+} from "vok/columns";
+import {PAGE, TextIndex, emptyIndex, headOf, indexColumn, layoutIndex} from "@vok/model/core/inverted";
+import {boundsInts, WideSums, wideSums} from "@vok/model/core/kernels";
+
+export const ZONE: i64 = 4096;
+
+/** Per block of ZONE rows, the smallest and largest non-null value (int, boolean, text and
+ * one-scale decimal columns in `lo`/`hi`, text as codes of the sorted dictionary, decimals as coefficients; float columns in `flo`/`fhi`).
+ * A block of nulls only has lo > hi, so no comparison matches it. `sums` is one WideSums of every value of an integer
+ * column (empty for another kind): a sum, avg or count over whole segments comes from them alone (exec.vok
+ * zonedAggregates), as min and max come from lo and hi. */
+export type Zones = { lo: Vec<i64>; hi: Vec<i64>; flo: Vec<f64>; fhi: Vec<f64>; sums: Vec<WideSums>; };
+
+export type Segment = {
+    id: i64;
+    rows: i64;
+    columns: Vec<Column>;
+    begin: Vec<i64>;
+    maxBegin: i64;
+    zones: Vec<Zones>;
+    text: Vec<TextIndex>;
+    graphs: Vec<Graph>;
+    /** One home while the columns are evicted (Table.evict): `columns` is then empty and Segment.full reads
+     * them back from the segment's file. Empty for a resident segment, so its reads pay one length test. */
+    cold: Vec<ColdHome>;
+    /** Logical columns to the immutable file's column slots; empty for identity. Caches remain owned by the file. */
+    slots: Vec<i64>;
+};
+/** The file slot for logical column AT. Resident columns already have logical order. */
+export function Segment.slot(self: Segment, at: i64): i64 { return self.slots.length === 0 ? at : self.slots[at]; }
+/** The same immutable rows with only KEEP's columns, without reading a cold column. */
+export function Segment.projected(self: Segment, keep: Vec<i64>): Segment {
+    let out = self; out.columns = []; out.zones = []; out.text = []; out.graphs = []; out.slots = [];
+    for (const at of keep) {
+        if (at >= self.width()) { continue; }
+        if (self.cold.length === 0) { out.columns.push(self.columns[at]); }
+        out.zones.push(self.zones[at]); out.text.push(self.text[at]); out.graphs.push(self.graphs[at]);
+        out.slots.push(self.slot(at));
+    }
+    return out;
+}
+/** Where a cold segment's columns come back from: its immutable file, and the columns read back, each on its own (a query
+ * reads the columns it names, not the segment), shared by every copy of the table, the forwarding threads' views
+ * included, until an eviction releases them. `directory` is the file's column directory, read once: per column its
+ * block's offset and length, then its text index's offset, size and head bytes (DIRECTORY words). Thread-safe cells: two
+ * threads that read the same column at once both store it. `stamps` is when each column was last read (ColdMeter.clock):
+ * an eviction releases the least recently read columns first, not whole segments, so the columns of the statements
+ * running now stay. `pages` holds the pages of each column's text index read so far (empty: not held), and `sums` their
+ * checksums, read with the first page (ColdHome.fill). */
+export type ColdHome = {
+    disk: Disk;
+    path: string;
+    cells: Task.Cell<Vec<Option<Column>>>;
+    pages: Task.Cell<Vec<Vec<bytes>>>;
+    /** Whole sealed blocks of text columns, their checksums checked, that late reads decode their rows from (ColdHome.picked);
+     * b"" where none is kept. */
+    blocks: Task.Cell<Vec<bytes>>;
+    sums: Task.Cell<Vec<Vec<u64>>>;
+    lanes: Task.Cell<Vec<Option<Vec<i32>>>>;
+    shorts: Task.Cell<Vec<Option<Vec<i16>>>>;
+    tinies: Task.Cell<Vec<Option<Vec<i8>>>>;
+    hashes: Task.Cell<Vec<Option<Vec<u64>>>>;
+    directory: Task.Cell<Vec<i64>>;
+    strings: Task.Cell<Vec<i64>>;
+    touched: Task.Atomic;
+    stamps: Vec<Task.Atomic>;
+    meter: ColdMeter;
+};
+/** Engine-wide: a clock that orders cold reads (the least recently read is released first), the bytes
+ * read back since the last eviction (Engine.evictCold), the bytes the cells hold now, and the budget
+ * they stay within: past it a column read back serves its query and is not kept, so a scan of more
+ * data than memory streams through its files instead of stopping the process. The clock is an atomic (ColdHome.cached reads it
+ * on every column read of every thread); the counts are cells, and two threads may lose one another's update; Engine.evictCold counts `held` again from the cells. `wanted` is the bytes
+ * of the columns the cells refused since then: the eviction makes room for them, least recently read first. `grants` is the
+ * bytes resident statements hold past their state (Engine.grant). */
+export type ColdMeter = {
+    clock: Task.Atomic;
+    loaded: Task.Cell<i64>;
+    held: Task.Cell<i64>;
+    budget: Task.Cell<i64>;
+    wanted: Task.Cell<i64>;
+    grants: Task.Atomic;
+    roomAt: Task.Atomic;
+    short: Task.Atomic;
+    room: Task.Atomic;
+    /** The cold bytes that windows sized and still read back (scan.vok windowFrom): memory each loop's next window leaves
+     * to them, as coldRoom does not count them yet. */
+    windows: Task.Atomic;
+    /** Stored at each grant given back (GrantHold.give): a statement waiting for the pool waits on it (GrantHold.awaitFreed). */
+    freed: Task.Cell<i64>;
+    /** The bytes statements wait for: a grant leaves them in the pool (GrantHold.take). */
+    waiting: Task.Atomic;
+};
+export function coldMeter(): ColdMeter {
+    return {
+        clock: Task.atomic(0),
+        loaded: Task.cell<i64>(0),
+        held: Task.cell<i64>(0),
+        budget: Task.cell<i64>(0),
+        wanted: Task.cell<i64>(0),
+        grants: Task.atomic(0),
+        roomAt: Task.atomic(0),
+        short: Task.atomic(0),
+        room: Task.atomic(0),
+        windows: Task.atomic(0),
+        freed: Task.cell<i64>(0),
+        waiting: Task.atomic(0)
+    };
+}
+/** The memory the host and this process's limit leave (Memory.roomBytes; limitBytes less residentBytes). The limit
+ * faults whichever thread asks past it, the engine loop's too, so the cells give way to statements when it is short
+ * (RUNTIME-SHARED-CAP-ENGINE-LOOP): with 3/4 of a 2.6 GB limit in cells, a ClickBench GROUP BY at 100M rows ended the
+ * server. */
+export function coldRoom(): i64 {
+    const room = Memory.limitBytes() - Memory.residentBytes(); const host = Memory.roomBytes();
+    if (host < room) { return host; }
+    return room;
+}
+/** The one refusal of work for which the process has no room: the statement fails (53200), not the server (R011). */
+export const NO_ROOM = "out of memory: the statement needs more than the server's memory budget (VOK_MEMORY_LIMIT)";
+/** The room every write statement needs before it changes anything (a chunk's staging needs this and its rows' bytes,
+ * Conn.stageRegion). */
+export const WRITE_ROOM: i64 = 16777216;
+/** Refuses work that needs NEED bytes of room the process does not have (NO_ROOM). A statement asks before it changes
+ * the engine: past its limit the runtime ends the task that asked, and a write runs on the engine's loop, so the limit
+ * ended the server and every session with it. */
+export function requireRoom(need: i64): bool throws DbError {
+    // Above the reserve (Memory.reserveBytes): the engine's loop and its checkpoint take it for the work that gives
+    // memory back. Admitted down to NEED alone, a load's staging took the reserve, the loop's next allocation was past
+    // the limit (an eviction's map entry), and the server ended with every session.
+    if (coldRoom() < need + Memory.reserveBytes()) { throw memoryError(NO_ROOM); }
+    return true;
+}
+/** Whether the process has room for NEED bytes more and an eighth of its limit beside them: a merge asks before each
+ * part it decodes (compaction) and gives up without it, as the limit ends the thread that asks past it and the server
+ * with a checkpoint's thread. */
+export function roomFor(need: i64): bool { return coldRoom() >= need + Memory.limitBytes() / 8; }
+/** Whether the process holds more than 3 / 4 of its limit (coldRoom), where the runtime counts it pressed: memory no credit
+ * counts stops growing there. */
+export function roomPressed(): bool { return coldRoom() < pressedRoom(); }
+/** The room under which the runtime counts the process pressed: a quarter of its limit. */
+function pressedRoom(): i64 { return Memory.limitBytes() / 4; }
+/** The room (coldRoom) the cells of BUDGET leave free: one share of their budget, and at least the room where the process is
+ * pressed. Under it they keep no more, and an eviction gives back the difference. With an eighth of their budget alone (78 MB
+ * at 2.6 GB), a GROUP BY's windows on a fresh server filled the cells it could not evict, and the groups ended at R011. */
+export function roomReserve(budget: i64): i64 {
+    const share = budget / ROOM_RESERVE_SHARE; const pressed = pressedRoom();
+    if (pressed > share) { return pressed; }
+    return share;
+}
+const ROOM_RESERVE_SHARE: i64 = 8;
+const ROOM_CHECK_MS: i64 = 100;
+/** Whether coldRoom is under the reserve, asked again at most every ROOM_CHECK_MS (the engine loop asks after each message,
+ * a scan before it reads back, and coldRoom reads /proc and the cgroup's files); kept in `short` for ColdMeter.refuses, which
+ * the analyze thread reaches too. */
+export function ColdMeter.roomShort(self: ColdMeter): bool {
+    const budget = self.budget.load();
+    const now = Task.now();
+    if (now - self.roomAt.load() >= ROOM_CHECK_MS) {
+        self.roomAt.store(now); const room = coldRoom(); self.room.store(room);
+        self.short.store(budget > 0 && room < roomReserve(budget) ? 1 : 0);
+    }
+    if (budget <= 0) { return false; }
+    return self.short.load() === 1;
+}
+/** The room coldRoom measured last (ColdMeter.roomShort), within which a cold column decodes (decodeColumn): a thread that
+ * may not read the process's memory (the analyze thread) reads this. No bound before the first measure. */
+export function ColdMeter.decodeRoom(self: ColdMeter): i64 {
+    if (self.roomAt.load() === 0) { return 9223372036854775807; }
+    const room = self.room.load(); if (room < 0) { return 0; } return room;
+}
+/** Whether the cells refuse BYTES more, a column's or a lane's: while the process's room is short (ColdMeter.roomShort), or
+ * when BYTES pass the room above its reserve. The cells have no share of their own: they hold what no statement holds
+ * (Engine.evictCold). A refused value is wanted (ColdMeter.wanted): the next eviction makes room for it. */
+export function ColdMeter.refuses(self: ColdMeter, bytes: i64): bool {
+    const budget = self.budget.load();
+    if (budget > 0 && (self.short.load() === 1 || bytes > self.decodeRoom() - roomReserve(budget))) {
+        bump(self.wanted, bytes);
+        return true;
+    }
+    return false;
+}
+/** Adds N to cell C and returns the sum. */
+export function bump(c: Task.Cell<i64>, n: i64): i64 { const v = c.load() + n; c.store(v); return v; }
+/** SELF with its cold home read through DISK: a thread reads a cold segment through a handle of its own, as the
+ * spawner's handles are fault 14 there. */
+export function Segment.on(self: Segment, disk: Disk): Segment {
+    if (self.cold.length === 0) { return self; }
+    let home = self.cold[0];
+    home.disk = disk;
+    let moved = self;
+    moved.cold = [home];
+    return moved;
+}
+export function coldHome(disk: Disk, path: string, meter: ColdMeter, width: i64): ColdHome {
+    let stamps: Vec<Task.Atomic>= [];
+    for (const at of range(0, width)) { stamps.push(Task.atomic(0)); }
+    return {
+        disk: disk,
+        path: path,
+        cells: Task.lasting<Vec<Option<Column>>>([]),
+        pages: Task.lasting<Vec<Vec<bytes>>>([]),
+        blocks: Task.lasting<Vec<bytes>>([]),
+        sums: Task.lasting<Vec<Vec<u64>>>([]),
+        lanes: Task.lasting<Vec<Option<Vec<i32>>>>([]),
+        shorts: Task.lasting<Vec<Option<Vec<i16>>>>([]),
+        tinies: Task.lasting<Vec<Option<Vec<i8>>>>([]),
+        hashes: Task.lasting<Vec<Option<Vec<u64>>>>([]),
+        directory: Task.lasting<Vec<i64>>([]),
+        strings: Task.lasting<Vec<i64>>([]),
+        touched: Task.atomic(0),
+        stamps: stamps,
+        meter: meter
+    };
+}
+/** The bytes of the columns this home holds read back. */
+export function ColdHome.heldBytes(self: ColdHome): i64 {
+    let n: i64 = 0;
+    for (const c of self.cells.load()) {
+        const column = c;
+        if (column !== undefined) { n += column.footprint(); }
+    }
+    for (const at of range(0, self.pages.load().length)) { n += self.pagesAt(at); }
+    for (const b of self.blocks.load()) { n += b.length; }
+    return n + allIn(self.lanes, 4) + allIn(self.shorts, 2) + allIn(self.tinies, 1) + allIn(self.hashes, 8);
+}
+/** The bytes of the pages of column `at`'s text index this home holds. */
+function ColdHome.pagesAt(self: ColdHome, at: i64): i64 {
+    const now = self.pages.load(); let n: i64 = 0;
+    if (at < now.length) { for (const page of now[at]) { n += page.length; } }
+    return n;
+}
+/** The bytes of column `at` this home holds read back: its column, its block, its lanes and its dictionary's hashes. */
+export function ColdHome.heldAt(self: ColdHome, at: i64): i64 {
+    let n: i64 = 0;
+    const cells = self.cells.load();
+    if (at < cells.length) {
+        const column = cells[at];
+        if (column !== undefined) { n += column.footprint(); }
+    }
+    const blocks = self.blocks.load(); if (at < blocks.length) { n += blocks[at].length; }
+    return n + self.pagesAt(at) + heldIn(
+        self.lanes, at, 4
+    ) + heldIn(
+        self.shorts, at, 2
+    ) + heldIn(
+        self.tinies, at, 1
+    ) + heldIn(
+        self.hashes, at, 8
+    );
+}
+/** The bytes CELL holds, SIZE a value. */
+function allIn<T>(cell: Task.Cell<Vec<Option<Vec<T>>>>, size: i64): i64 {
+    let n: i64 = 0;
+    for (const l of cell.load()) {
+        const v = l;
+        if (v !== undefined) { n += size * v.length; }
+    }
+    return n;
+}
+/** The bytes CELL holds at column AT, SIZE a value. */
+function heldIn<T>(cell: Task.Cell<Vec<Option<Vec<T>>>>, at: i64, size: i64): i64 {
+    const now = cell.load();
+    if (at < now.length) {
+        const v = now[at];
+        if (v !== undefined) { return size * v.length; }
+    }
+    return 0;
+}
+/** Lets CELL's column AT go. */
+function dropIn<T>(cell: Task.Cell<Vec<Option<Vec<T>>>>, at: i64): void {
+    let now = cell.load(); if (at < now.length) { now[at] = undefined; cell.store(now); }
+}
+/** The columns this home may hold: past them, no cell. */
+export function ColdHome.width(self: ColdHome): i64 {
+    let a = self.cells.load().length;
+    for (
+        const b of [
+            self.pages.load().length,
+            self.blocks.load().length,
+            self.lanes.load().length,
+            self.shorts.load().length,
+            self.tinies.load().length,
+            self.hashes.load().length
+        ]
+    ) {
+        if (b > a) { a = b; }
+    }
+    return a;
+}
+/** Lets column `at` and its lanes go (an eviction): their bytes. */
+export function ColdHome.releaseAt(self: ColdHome, at: i64): i64 {
+    const n = self.heldAt(at); if (n === 0) { return 0; }
+    let cells = self.cells.load(); if (at < cells.length) { cells[at] = undefined; self.cells.store(cells); }
+    let pages = self.pages.load(); if (at < pages.length) { pages[at] = []; self.pages.store(pages); }
+    let blocks = self.blocks.load(); if (at < blocks.length) { blocks[at] = b""; self.blocks.store(blocks); }
+    dropIn(self.lanes, at); dropIn(self.shorts, at); dropIn(self.tinies, at); dropIn(self.hashes, at);
+    bump(self.meter.held, -n); return n;
+}
+/** When column `at` was last read (ColdMeter.clock); 0 if never. */
+export function ColdHome.stampOf(self: ColdHome, at: i64): i64 {
+    if (at < self.stamps.length) { return self.stamps[at].load(); }
+    return 0;
+}
+/** Marks column `at` read now: atomics, not cells, since a cell is a lock (runtime/task.c) and every column read takes this. */
+function ColdHome.stamp(self: ColdHome, at: i64): void {
+    const now = self.meter.clock.fetchAdd(1) + 1;
+    self.touched.store(now);
+    if (at < self.stamps.length) { self.stamps[at].store(now); }
+}
+/** ColdHome.stamp of each of COLUMNS, with one tick of the clock. */
+function ColdHome.stampAll(self: ColdHome, columns: Vec<i64>): void {
+    const now = self.meter.clock.fetchAdd(1) + 1;
+    self.touched.store(now);
+    for (const at of columns) { if (at < self.stamps.length) { self.stamps[at].store(now); } }
+}
+/** Lets the columns read back go (an eviction); a later read takes them from the file again. */
+export function ColdHome.release(self: ColdHome): i64 {
+    const n = self.heldBytes();
+    self.cells.store([]);
+    self.pages.store([]);
+    self.blocks.store([]);
+    self.lanes.store([]);
+    self.shorts.store([]);
+    self.tinies.store([]);
+    self.hashes.store([]);
+    if (n > 0) { bump(self.meter.held, -n); }
+    return n;
+}
+/** ColdHome.release, then every cell closed: their values go now, not when the task that made them ends. A read after it
+ * faults, so only an engine that closes with no snapshot open closes its homes (Engine.finishClose). */
+export function ColdHome.dispose(self: ColdHome): i64 {
+    const n = self.release();
+    self.cells.dispose();
+    self.pages.dispose();
+    self.blocks.dispose();
+    self.sums.dispose();
+    self.lanes.dispose();
+    self.shorts.dispose();
+    self.tinies.dispose();
+    self.hashes.dispose();
+    self.directory.dispose();
+    self.strings.dispose();
+    return n;
+}
+/** Whether a cell holds column `at`, not marking it read (a scan asks before it reads: scan.vok coldBytes). */
+export function ColdHome.holds(self: ColdHome, at: i64): bool {
+    const cells = self.cells.load();
+    if (at < cells.length) { if (cells[at] !== undefined) { return true; } }
+    return false;
+}
+/** The column `at` a cell holds, if any. */
+export function ColdHome.cached(self: ColdHome, at: i64): Option<Column> {
+    self.stamp(at);
+    const cells = self.cells.load(); if (at < cells.length) { return cells[at]; } return undefined;
+}
+/** The block of column `at` in the file: the bytes decodeColumn decodes. */
+export function ColdHome.block(self: ColdHome, at: i64): bytes throws IoError {
+    const span = self.span(at);
+    // A read past the memory the limit leaves is an error of its statement, not a fault of its thread (decodeColumn).
+    if (span[1] > self.meter.decodeRoom()) { throw osError(RESOURCE_MEMORY); }
+    return readSpan(self.disk, self.path, span[0], span[1]);
+}
+/** The first bytes of a block that ColdHome.picked reads at once: a text block's head within them takes no read of its own. */
+const PICK_HEAD: i64 = 65536;
+/** The bytes of column `at`'s block that decodeRows needs for rows PICKS of its ROWS: of a text block its head and the
+ * frames that hold the picked rows' strings (packText), each checked, read through one open of the file; of another
+ * block the whole block. 682 rows of 12 hours read their request traces' frames, not 55 blocks of 40 MB. A statement's
+ * late read (KEEP; not an open's sample) that wants half the strings or more takes the block whole, and the home keeps it
+ * checked while the budget holds it (ColdHome.blocks): the late reads after it decode from memory. ClickBench Q22 read and checked its URL and Title
+ * frames again at each run, a fifth of its time. */
+export function ColdHome.picked(self: ColdHome, at: i64, rows: i64, picks: Vec<u32>, keep: bool = false): Picked throws IoError {
+    const kept = self.blocks.load();
+    if (at < kept.length && kept[at].length > 0) {
+        for (const r of picks) { if (i64(r) >= rows) { throw osError(INVALID_ARGUMENT); } }
+        self.stamp(at);
+        return { data: kept[at], frames: [], checked: true };
+    }
+    const span = self.span(at);
+    const tag = self.blockHead(at, span)[1];
+    if (tag !== 3 && tag !== 12) { return { data: self.block(at), frames: [], checked: false }; }
+    const first = readSpan(self.disk, self.path, span[0], span[1] < PICK_HEAD ? span[1] : PICK_HEAD);
+    if (first.length < 13) { throw osError(RESOURCE_CORRUPT); }
+    const size = signed(first.readU64LE(1), 64);
+    if (size < 13 || size > span[1]) { throw osError(RESOURCE_CORRUPT); }
+    const head = size <= first.length ? first.slice(0, size) : readSpan(self.disk, self.path, span[0], size);
+    if (crc32Range(head, 0, size - 4) !== head.readU32LE(size - 4)) { throw osError(RESOURCE_CORRUPT); }
+    for (const r of picks) { if (i64(r) >= rows) { throw osError(INVALID_ARGUMENT); } }
+    let p: Packed = { data: head, at: 9, end: size, bad: false };
+    const lengths = p.ints(rows); const c = p.intsAt(rows, picks); p.nullsAt(rows, picks);
+    let sums: Vec<u64> = []; const fsst = p.textFrames(u64(tag), sums);
+    if (p.bad) { throw osError(RESOURCE_CORRUPT); }
+    // A dictionary of empty strings has no frame: its block is its head, read whole.
+    if (fsst.ends.length === 0) { return { data: self.block(at), frames: [], checked: false }; }
+    let used: Vec<i64> = []; let starts: Vec<i64> = [];
+    try { const s = usedStrings(lengths, c, used); starts = s; } catch { throw osError(RESOURCE_CORRUPT); }
+    const ends = fsst.ends; const frames = ends.length;
+    if (frames > 0 && size + ends[frames - 1] > span[1]) { throw osError(RESOURCE_CORRUPT); }
+    let want: Vec<bool> = new Array(frames).fill(false);
+    for (const x of used) {
+        if (starts[x + 1] <= starts[x] || starts[x + 1] > fsst.size) { continue; }
+        for (let f = starts[x] / FSST_FRAME; f <= (starts[x + 1] - 1) / FSST_FRAME; f++) { want[f] = true; }
+    }
+    let wanted: i64 = 0;
+    for (const k of range(0, frames)) { if (want[k]) { wanted += ends[k] - (k > 0 ? ends[k - 1] : 0); } }
+    if (keep && 2 * wanted >= ends[frames - 1] && !self.meter.refuses(span[1])) {
+        const whole = self.block(at);
+        if (!sealed(whole)) { throw osError(RESOURCE_CORRUPT); }
+        self.holdBlock(at, whole);
+        return { data: whole, frames: [], checked: true };
+    }
+    // Frames next to each other are one read.
+    // The head again, first in the same reads: the frames then land after it, not copied onto it.
+    let parts: Vec<i64> = [span[0], size]; let runs: Vec<i64> = []; let f: i64 = 0;
+    while (f < frames) {
+        if (!want[f]) { f += 1; continue; }
+        let g = f; while (g + 1 < frames && want[g + 1]) { g += 1; }
+        const from = f > 0 ? ends[f - 1] : 0;
+        parts.push(span[0] + size + from); parts.push(ends[g] - from); runs.push(f); runs.push(g);
+        f = g + 1;
+    }
+    const data = readParts(self.disk, self.path, parts);
+    let where: Vec<i64> = new Array(frames).fill(-1); let base = size;
+    for (const j of range(0, runs.length / 2)) {
+        const lo = runs[2 * j]; const from = lo > 0 ? ends[lo - 1] : 0;
+        for (const k of range(lo, runs[2 * j + 1] + 1)) { where[k] = base + (k > 0 ? ends[k - 1] : 0) - from; }
+        base += parts[2 * j + 3];
+    }
+    if (base !== data.length || data.slice(0, size) !== head) { throw osError(RESOURCE_CORRUPT); }
+    // `where` is not empty (above), so decodeRows trusts the checked head and checks each frame it decodes.
+    return { data, frames: where, checked: false };
+}
+/** Keeps BLOCK, column `at`'s whole block with its checksum checked, for the late reads after it (ColdHome.picked), as
+ * ColdHome.keep keeps a column: counted as read back, held while the meter's budget holds it, let go by an eviction. */
+function ColdHome.holdBlock(self: ColdHome, at: i64, block: bytes): void {
+    bump(self.meter.loaded, block.length);
+    let now = self.blocks.load(); while (now.length <= at) { now.push(b""); }
+    if (now[at].length > 0) { return; }
+    now[at] = block; self.blocks.store(now); bump(self.meter.held, block.length); self.stamp(at);
+}
+/** The first BYTES of the block of column `at` (fewer when the block is shorter), which its checksum does not cover. */
+function ColdHome.head(self: ColdHome, at: i64, bytes: i64): bytes throws IoError {
+    const span = self.span(at);
+    return readSpan(self.disk, self.path, span[0], span[1] < bytes ? span[1] : bytes);
+}
+/** Where the block of column `at` is in the file: its offset and length (the column directory, read once). */
+export function ColdHome.span(self: ColdHome, at: i64): Vec<i64> throws IoError {
+    let directory = self.directory.load();
+    if (directory.length === 0) {
+        directory = readDirectory(self.disk, self.path);
+        self.directory.store(directory);
+    }
+    if (at < 0 || DIRECTORY * at + DIRECTORY > directory.length) { throw osError(RESOURCE_CORRUPT); }
+    return [directory[DIRECTORY * at], directory[DIRECTORY * at + 1]];
+}
+/** Words of the column directory a column (ColdHome.directory). */
+const DIRECTORY: i64 = 5;
+/** Where column `at`'s text index is in the file: its offset, its size and its head's bytes (TextIndex.headBytes); a
+ * size of 0 when the column has none. Its pages' checksums follow it. */
+function ColdHome.indexSpan(self: ColdHome, at: i64): Vec<i64> throws IoError {
+    const span = self.span(at); const directory = self.directory.load(); const k = DIRECTORY * at;
+    return [directory[k + 2], directory[k + 3], directory[k + 4]];
+}
+/** The views of TEXT, the indexes of a resident segment this home's file now holds: each one the file holds as it is
+ * gives its pages to this home's cells (as ColdHome.holdAll its columns) and stays as its head alone, so an eviction
+ * releases its pages by when they were last read. Another stays resident (an index built after the file was written). */
+export function ColdHome.adopt(self: ColdHome, text: Vec<TextIndex>, slots: Vec<i64> = []): Vec<TextIndex> {
+    let out = text;
+    for (const at of range(0, text.length)) {
+        if (text[at].rows === 0) { continue; }
+        const slot = slots.length === 0 ? at : slots[at];
+        let span: Vec<i64> = [];
+        try { span = self.indexSpan(slot); } catch { continue; }
+        if (span[1] !== text[at].size || span[2] !== text[at].headBytes) { continue; }
+        let now = self.pages.load(); while (now.length <= slot) { now.push([]); }
+        now[slot] = text[at].pages; self.pages.store(now); bump(self.meter.held, text[at].size);
+        let head = text[at]; for (const p of range(0, head.pages.length)) { head.pages[p] = b""; }
+        out[at] = head;
+    }
+    return out;
+}
+/** INDEX, the view of column `at`'s text index, with its pages WANT held: from this home's cells, else read from the
+ * file in one batch and checked against their checksums, then kept while the meter's budget holds them. */
+export function ColdHome.fill(self: ColdHome, at: i64, index: TextIndex, want: Vec<i64>): TextIndex throws IoError {
+    let out = index;
+    const held = self.pages.load(); let missing: Vec<i64> = [];
+    for (const p of index.missing(want)) {
+        if (at < held.length && p < held[at].length && held[at][p].length > 0) { out.pages[p] = held[at][p]; }
+        else { missing.push(p); }
+    }
+    self.stamp(at);
+    if (missing.length === 0) { return out; }
+    const span = self.indexSpan(at);
+    if (span[1] !== index.size) { throw osError(RESOURCE_CORRUPT); }
+    const count = index.pages.length;
+    let sums = self.sums.load(); let own: Vec<u64> = [];
+    if (at < sums.length) { own = sums[at]; }
+    let parts: Vec<i64> = [];
+    if (own.length !== count) { parts.push(span[0] + span[1]); parts.push(4 * count); }
+    for (const p of missing) {
+        let n = PAGE; if (p * PAGE + n > span[1]) { n = span[1] - p * PAGE; }
+        parts.push(span[0] + p * PAGE); parts.push(n);
+    }
+    const file = self.open();
+    let data: bytes = b"";
+    let closed = false;
+    try { data = file.readMany(parts); } finally { closed = file.dispose(); }
+    if (!closed) { throw osError(RESOURCE_CORRUPT); }
+    let from: i64 = 0;
+    if (own.length !== count) {
+        if (data.length < 4 * count) { throw osError(RESOURCE_CORRUPT); }
+        own = []; for (const p of range(0, count)) { own.push(data.readU32LE(4 * p)); }
+        from = 4 * count;
+        let now = self.sums.load(); while (now.length <= at) { now.push([]); }
+        now[at] = own; self.sums.store(now);
+    }
+    let bytes: i64 = 0;
+    for (const k of range(0, missing.length)) {
+        const p = missing[k]; const n = parts[parts.length - 2 * missing.length + 2 * k + 1];
+        if (from + n > data.length || crc32Range(data, from, from + n) !== own[p]) { throw osError(RESOURCE_CORRUPT); }
+        out.pages[p] = data.slice(from, from + n); from += n; bytes += n;
+    }
+    if (self.meter.refuses(bytes)) { return out; }
+    let now = self.pages.load(); while (now.length <= at) { now.push([]); }
+    if (now[at].length !== count) { now[at] = []; for (const p of range(0, count)) { now[at].push(b""); } }
+    for (const p of missing) { now[at][p] = out.pages[p]; }
+    self.pages.store(now); bump(self.meter.held, bytes); bump(self.meter.loaded, bytes);
+    return out;
+}
+/** Segment S's text index of column AT with every page held: a merge reads all of it (table.vok compaction). */
+export function Segment.wholeText(self: Segment, at: i64): TextIndex throws IoError {
+    const index = self.text[at];
+    let all: Vec<i64> = []; for (const p of range(0, index.pages.length)) { all.push(p); }
+    if (self.cold.length === 0 || index.missing(all).length === 0) { return index; }
+    return self.cold[0].fill(self.slot(at), index, all);
+}
+/** Where the level 0 links of vector column `column`'s graph are in its block (encodeBlock: the tag, dimension and count,
+ * the values, the nulls, the graph flag, the graph's 40-byte head, and a level and a link count a row): Graph.onDisk
+ * leaves them there. */
+export function linksAtOf(column: Column, rows: i64): i64 {
+    if (column.kind === "vector") {
+        const values = column.values;
+        const nulls = column.nulls;
+        return nullsAt(values.length) + packedNulls(nulls) + 1 + 40 + 2 * rows;
+    }
+    return -1;
+}
+/** Where a vector block of `count` values has its nulls: after the tag, the dimension, the count and the values. */
+function nullsAt(count: i64): i64 { return 9 + 4 * count; }
+/** The bytes packNulls writes for `nulls`. */
+function packedNulls(nulls: bytes): i64 {
+    for (const x of nulls) { if (x !== 0u) { return 1 + (nulls.length + 7) / 8; } }
+    return 1;
+}
+/** This home's file, open to read: a walk on disk reads it through ColdHome.nodes. */
+export function ColdHome.open(self: ColdHome): File throws IoError { return self.disk.open(self.path, READ); }
+/** The level 0 links (when `links`) and values of rows ROWS of the graph G of vector column `at`, read from FILE (this
+ * home's, open) in place in one batch: what a walk on disk reads for the nodes it takes (searchDisk). The block's
+ * checksum is not checked; a decode of the whole block checks it. */
+export function ColdHome.nodes(
+    self: ColdHome, file: File, at: i64, g: Graph, rows: Vec<i64>, links: bool
+): Fetched throws IoError {
+    const span = self.span(at); const size = 4 * g.dim; const linkBytes = 4 * g.stride;
+    // All the links, then all the values, so each comes out of the batch in one piece.
+    let parts: Vec<i64> = [];
+    for (const r of rows) {
+        if (
+            r < 0
+                || r >= g.rows
+                || nullsAt(g.dim * (r + 1)) > span[1] - 4
+                || links
+                && (g.linksAt < 0 || g.linksAt + linkBytes * (r + 1) > span[1] - 4)
+        ) {
+            throw osError(RESOURCE_CORRUPT);
+        }
+        if (links) { parts.push(span[0] + g.linksAt + linkBytes * r); parts.push(linkBytes); }
+    }
+    for (const r of rows) { parts.push(span[0] + nullsAt(g.dim * r)); parts.push(size); }
+    const data = file.readMany(parts);
+    let head: i64 = 0; if (links) { head = rows.length * linkBytes; }
+    if (data.length !== head + rows.length * size) { throw osError(RESOURCE_CORRUPT); }
+    let out: Fetched = { links: [], values: unpackF32s(data, head, rows.length * g.dim) };
+    if (links) { out.links = unpackU32s(data, 0, rows.length * g.stride); }
+    return out;
+}
+/** The k nearest rows to Q that ALLOWED lets through, of graph G of vector column `at` (Graph.onDisk), with their values:
+ * a walk of the graph in this home's file (searchDisk). */
+export function ColdHome.search(
+    self: ColdHome, at: i64, g: Graph, q: Vec<f32>, k: i64, ef: i64, allowed: bytes, seen: mut Marks
+): Found throws string {
+    let opened: Option<File> = undefined;
+    opened = self.open();
+    const file = opened!;
+    const home = self;
+    const found = searchDisk(g, (rows, links) => {
+        const f = home.nodes(file, at, g, rows, links);
+        return f;
+    }, q, k, ef, allowed, seen);
+    if (!file.dispose()) { throw "segment file close failed"; }
+    return found;
+}
+/** The graph of vector column `at` as a walk on disk reads it (Graph.onDisk), read without the column's values, and without the
+ * level 0 links unless `links` (a graph that keeps them in memory, Spec.disk false): the block's head, nulls flag, graph
+ * head with levels and link counts, and what follows the links. A
+ * graph whose codes its file does not hold (SQ8 codes, or a graph written before its RaBitQ codes) gets them from the
+ * column, decoded once and not kept. */
+export function ColdHome.diskGraph(self: ColdHome, at: i64, rows: i64, links: bool): Graph throws IoError {
+    const span = self.span(at); const file = self.open();
+    let read: Option<Graph> = undefined;
+    let closed = false;
+    try { read = diskGraphFrom(file, span, rows, links); } finally { closed = file.dispose(); }
+    if (!closed) { throw osError(RESOURCE_CORRUPT); }
+    const g = read!;
+    if (g.hasCodes()) { return g; }
+    const data = self.block(at);
+    let decoded: Option<Column> = undefined;
+    try { decoded = decodeColumn(data, rows, self.meter.decodeRoom()); } catch (why) { throw decodeError(why); }
+    const column = decoded!;
+    if (column.kind === "vector") {
+        const values = column.values;
+        const nulls = column.nulls;
+        return g.onDisk(values, nulls, g.linksAt, links);
+    }
+    throw osError(RESOURCE_CORRUPT);
+}
+function diskGraphFrom(file: File, span: Vec<i64>, rows: i64, links: bool): Graph throws IoError {
+    const end = span[1] - 4;
+    if (rows <= 0) { return emptyGraph(); }
+    if (end < 10) { throw osError(RESOURCE_CORRUPT); }
+    let h = reader(file.readMany([span[0], 9]));
+    const tag = h.byte(); const dim = i64(h.word32()); const count = i64(h.word32());
+    if (h.bad || tag !== 6u || dim <= 0 || count !== dim * rows || nullsAt(count) >= end) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    const flag = file.readMany([span[0] + nullsAt(count), 1]);
+    let nulls: i64 = 1; if (flag[0] === 1u) { nulls = 1 + (rows + 7) / 8; }
+    // The graph flag (encodeBlock): a column indexed after it was written has none.
+    const headAt = nullsAt(count) + nulls + 1;
+    const linksAt = headAt + 40 + 2 * rows;
+    const tailAt = linksAt + LINK_BYTES * rows;
+    if (headAt > end) { throw osError(RESOURCE_CORRUPT); }
+    const graphed = file.readMany([span[0] + headAt - 1, 1]);
+    if (graphed[0] === 0u) { return emptyGraph(); }
+    if (tailAt + 4 > end) { throw osError(RESOURCE_CORRUPT); }
+    // With the links (a graph that keeps them in memory), the graph is one range; else the parts around them.
+    let parts = [span[0] + headAt, linksAt - headAt, span[0] + tailAt, end - tailAt];
+    if (links) { parts = [span[0] + headAt, end - headAt]; }
+    const data = file.readMany(parts);
+    if (data.length !== parts[1] + (links ? 0 : parts[3])) { throw osError(RESOURCE_CORRUPT); }
+    let r = reader(data);
+    let g = r.graph(rows, dim, links ? -1 : linksAt);
+    if (r.bad || !r.done() || g.rows !== rows) { throw osError(RESOURCE_CORRUPT); }
+    g.linksAt = linksAt;
+    return g;
+}
+/** The block at SPAN (ColdHome.span) of file PATH on DISK. */
+export function readBlock(disk: Disk, path: string, span: Vec<i64>): bytes throws IoError {
+    return readSpan(disk, path, span[0], span[1]);
+}
+/** Keeps COLUMNS, those of a resident segment this home now holds (Engine.evictCold), in its cells: an eviction then
+ * releases them by when they were last read, as it does the columns read back. */
+export function ColdHome.holdAll(self: ColdHome, columns: Vec<Column>): void {
+    let now = self.cells.load(); while (now.length < columns.length) { now.push(undefined); }
+    let bytes: i64 = 0;
+    for (const at of range(0, columns.length)) { now[at] = columns[at]; bytes += columns[at].footprint(); }
+    self.cells.store(now); bump(self.meter.held, bytes);
+}
+/** Keeps column `at` read back in its cell while the meter's budget holds it and the process's room is not short
+ * (ColdMeter.roomShort); else the column serves its query alone.
+ * Whether the cells would refuse column AT once decoded (ColdMeter.refuses), by four times its bytes in the file. */
+export function ColdHome.refusesAt(self: ColdHome, at: i64): bool {
+    let stored: i64 = 0;
+    try { stored = self.span(at)[1]; } catch { return false; }
+    return self.meter.refuses(4 * stored);
+}
+export function ColdHome.keep(self: ColdHome, at: i64, column: Column): void {
+    const bytes = column.footprint(); bump(self.meter.loaded, bytes);
+    if (column.kind === "text") { self.note(at, 3, bytes); }
+    if (self.meter.refuses(bytes)) { return; }
+    let now = self.cells.load(); while (now.length <= at) { now.push(undefined); }
+    if (now[at] !== undefined) { return; }
+    let kept = column;
+    if (column.kind === "text") {
+        const codes = column.codes; const dict = column.dict; const sorted = column.sorted; const nulls = column.nulls;
+        // A block that is mostly its strings (a URL column's) is kept whole: copying them out was most of a cold text
+        // scan's CPU (ClickBench Q23 at 100M rows). A block of few strings and many codes keeps only its strings.
+        const strings = dict.at[dict.size()] - dict.at[0];
+        if (4 * strings < 3 * dict.chars.length) { kept = { kind: "text", codes, dict: dict.owned(), sorted, nulls }; }
+    }
+    // What the cell holds, as ColdHome.heldAt counts it when it lets the column go.
+    now[at] = kept; self.cells.store(now); bump(self.meter.held, kept.footprint());
+}
+/** The bytes column `at` (of type TY, in a segment of ROWS rows) takes read back, as a scan's windows and the cells count them
+ * before they read it: eight a row; a text column's footprint once it was read back (ColdHome.keep), before that five a row
+ * (its code and NULL byte), eight a string of its dictionary (where it starts, Column.footprint) and its characters: the
+ * block's bytes, eight times them by FSST (a code byte is at most an 8-byte symbol), so the count is never short. Counted at
+ * eight a row, a scan of 2M distinct strings of 9 bytes read them in one window at 64 bytes each (tests/db/scale). */
+export function ColdHome.readBack(self: ColdHome, at: i64, rows: i64, ty: Type): i64 {
+    if (ty.kind !== "text") { return 8 * rows; }
+    const known = self.strings.load();
+    if (4 * at + 3 < known.length && known[4 * at + 3] >= 0) { return known[4 * at + 3]; }
+    let span: Vec<i64> = [];
+    try { span = self.span(at); } catch { return 56 * rows; }
+    const d = self.blockHead(at, span);
+    let n = d[0];
+    if (n < 0 || n > rows) { n = rows; }
+    let chars = span[1];
+    if (d[1] === 12) { chars = 8 * span[1]; }
+    // A dictionary of n strings holds n + 1 offsets (Column.footprint).
+    return 5 * rows + 8 * (n + 1) + chars;
+}
+/** The tag of column `at`'s block at SPAN and what its head says first: of a text block the number of strings in its
+ * dictionary, of a decimal block its scale (packColumn), else -1; -1 and -1 when its first bytes do not read. Read once and
+ * kept. `strings` holds four words a column: these two, whether its dictionary starts with '' (Segment.emptyFirst) and its
+ * footprint read back (ColdHome.readBack); -2 not known yet. */
+function ColdHome.blockHead(self: ColdHome, at: i64, span: Vec<i64>): Vec<i64> {
+    const known = self.strings.load();
+    if (4 * at + 1 < known.length && known[4 * at + 1] !== -2) { return [known[4 * at], known[4 * at + 1]]; }
+    let n: i64 = -1; let tag: i64 = -1;
+    try {
+        // A text block puts its head's length (8 bytes) before the count (packText).
+        const head = readSpan(self.disk, self.path, span[0], span[1] < 13 ? span[1] : 13);
+        if (head.length > 0) { tag = i64(head[0]); }
+        if (head.length === 13 && (tag === 3 || tag === 12)) { n = i64(head.readU32LE(9)); }
+        else if (head.length >= 2 && (tag === 7 || tag === 8 || tag === 13)) { n = i64(head[1]) - 1; }
+        else if (head.length >= 5 && tag === 14) { n = i64(head.readU32LE(1)) - 1; }
+    } catch { /* no head read: n and tag stay */ }
+    self.note(at, 0, n); self.note(at, 1, tag);
+    return [n, tag];
+}
+/** Sets word WORD of column AT's facts in `strings` (ColdHome.dictionary) to V. */
+function ColdHome.note(self: ColdHome, at: i64, word: i64, v: i64): void {
+    let now = self.strings.load();
+    while (now.length <= 4 * at + 3) { now.push(-2); }
+    now[4 * at + word] = v;
+    self.strings.store(now);
+}
+/** Column `at` of the segment of `rows` rows this home keeps: a cell's, else read back from the file and kept. */
+export function ColdHome.column(self: ColdHome, at: i64, rows: i64): Column throws IoError {
+    const column2 = self.cached(at);
+    if (column2 !== undefined) { return column2; }
+    const data = self.block(at);
+    let decoded: Option<Column> = undefined;
+    try { decoded = decodeColumn(data, rows, self.meter.decodeRoom()); } catch (why) { throw decodeError(why); }
+    const column = decoded!;
+    self.keep(at, column);
+    return column;
+}
+/** The read error of a column decodeColumn refused for WHY. */
+function decodeError(why: string): IoError {
+    if (why === DECODE_ROOM) { return osError(RESOURCE_MEMORY); } return osError(RESOURCE_CORRUPT);
+}
+/** Keeps column `at`'s LANE (laneOf) in a cell like a column, while the meter's budget holds it. A lane is 32-bit values of an integer or
+ * one-scale NUMERIC column: a kernel that reads a scan's integers reads half the bytes (compiled.vok), where the scan is memory
+ * bound (TPC-H Q6 reads four columns of 60M rows). */
+export function ColdHome.keepLane(self: ColdHome, at: i64, lane: Vec<i32>): void {
+    keepIn(self.lanes, self.meter, at, lane, 4 * lane.length);
+}
+/** Keeps V of BYTES at column AT of CELL while the meter's budget holds it, as a column is kept. Refused, it is wanted as a
+ * column is (ColdMeter.wanted): the next eviction makes room, so a query does not build it again. */
+function keepIn<T>(cell: Task.Cell<Vec<Option<Vec<T>>>>, meter: ColdMeter, at: i64, v: Vec<T>, bytes: i64): void {
+    bump(meter.loaded, bytes);
+    if (meter.refuses(bytes)) { return; }
+    let now = cell.load(); while (now.length <= at) { now.push(undefined); }
+    if (now[at] !== undefined) { return; }
+    now[at] = v; cell.store(now); bump(meter.held, bytes);
+}
+/** What CELL keeps at column AT (keepIn), else empty. */
+function keptIn<T>(cell: Task.Cell<Vec<Option<Vec<T>>>>, at: i64): Vec<T> {
+    const now = cell.load();
+    if (at < now.length) {
+        const v = now[at];
+        if (v !== undefined) { return v; }
+    }
+    return [];
+}
+/** Keeps the hashes of text column `at`'s dictionary (String.hash, a text GROUP BY key's word) in a cell as keepLane keeps lanes:
+ * a key hashed each string a batch used, again each batch and pass (ClickBench Q18's four passes over SearchPhrase). */
+export function ColdHome.keepHashes(self: ColdHome, at: i64, words: Vec<u64>): void {
+    keepIn(self.hashes, self.meter, at, words, 8 * words.length);
+}
+/** The kept hashes of text column `at`'s dictionary (ColdHome.keepHashes), else empty. */
+export function ColdHome.hashesIf(self: ColdHome, at: i64): Vec<u64> { self.stamp(at); return keptIn(self.hashes, at); }
+/** The 32-bit lanes of an integer or one-scale NUMERIC column: empty when another kind or a value does not fit. */
+export function laneOf(column: Column): Vec<i32> {
+    const values = laneValues(column); const n = values.length; let out: Vec<i32> = new Array(n).fill(0);
+    let bad = u64x8(0u); let i: i64 = 0;
+    while (i + 8 <= n) {
+        const v = i64x8(values, i);
+        bad = bad | (v < i64x8(-2147483648)) | (v > i64x8(2147483647));
+        out[i] = i32x8(v);
+        i += 8;
+    }
+    if (any(bad)) { return []; }
+    while (i < n) { const v = values[i]; if (v < -2147483648 || v > 2147483647) { return []; } out[i] = v; i += 1; }
+    return out;
+}
+/** The 16-bit lanes of such a column (shortOf): half a 32-bit lane's bytes, for a column whose values fit 16 bits (a code,
+ * an age, a screen width). */
+export function shortOf(column: Column): Vec<i16> {
+    const values = laneValues(column); const n = values.length; let out: Vec<i16> = new Array(n).fill(0);
+    let bad = u64x8(0u); let i: i64 = 0;
+    while (i + 8 <= n) {
+        const v = i64x8(values, i); bad = bad | (v < i64x8(-32768)) | (v > i64x8(32767)); out[i] = i16x8(v); i += 8;
+    }
+    if (any(bad)) { return []; }
+    while (i < n) { const v = values[i]; if (v < -32768 || v > 32767) { return []; } out[i] = v; i += 1; }
+    return out;
+}
+/** The 8-bit lanes of such a column (tinyOf): a quarter of a 32-bit lane's bytes, for a column whose values fit 8 bits (a flag,
+ * a small code). */
+export function tinyOf(column: Column): Vec<i8> {
+    const values = laneValues(column); const n = values.length; let out: Vec<i8> = new Array(n).fill(0);
+    // Eight values a step: a value out of the lane's range in any step refuses the whole lane (`any(bad)`).
+    let bad = u64x8(0u); let i: i64 = 0;
+    while (i + 8 <= n) {
+        const v = i64x8(values, i); bad = bad | (v < i64x8(-128)) | (v > i64x8(127)); out[i] = i8x8(v); i += 8;
+    }
+    if (any(bad)) { return []; }
+    while (i < n) { const v = values[i]; if (v < -128 || v > 127) { return []; } out[i] = v; i += 1; }
+    return out;
+}
+/** The integers a lane copies: an integer column's, or a one-scale NUMERIC's coefficients; empty for another kind. */
+function laneValues(column: Column): Vec<i64> {
+    if (column.kind === "int") { return column.values; }
+    if (column.kind === "decimal") {
+        const values = column.values; const highs = column.highs;
+        if (column.scale >= 0 && highs.length === 0) { return values; }
+    }
+    return [];
+}
+/** The lanes of column `at` when they are built (ColdHome.lane), else empty: a kernel running on a core reads, it builds none. */
+export function ColdHome.laneIf(self: ColdHome, at: i64): Vec<i32> { self.stamp(at); return keptIn(self.lanes, at); }
+/** Keeps column `at`'s 16-bit lanes (shortOf) as keepLane keeps its 32-bit ones. */
+export function ColdHome.keepShort(self: ColdHome, at: i64, lane: Vec<i16>): void {
+    keepIn(self.shorts, self.meter, at, lane, 2 * lane.length);
+}
+/** The 16-bit lanes of column `at` when they are built, else empty (laneIf). */
+export function ColdHome.shortIf(self: ColdHome, at: i64): Vec<i16> { self.stamp(at); return keptIn(self.shorts, at); }
+/** Keeps column `at`'s 8-bit lanes (tinyOf) as keepLane keeps its 32-bit ones. */
+export function ColdHome.keepTiny(self: ColdHome, at: i64, lane: Vec<i8>): void {
+    keepIn(self.tinies, self.meter, at, lane, lane.length);
+}
+/** The 8-bit lanes of column `at` when they are built, else empty (laneIf). */
+export function ColdHome.tinyIf(self: ColdHome, at: i64): Vec<i8> { self.stamp(at); return keptIn(self.tinies, at); }
+/** The narrowest lanes, 8, 16 or 32 bits, that hold every non-null value of column `at`, by the zone maps (no column is read); 0 when
+ * a value needs more or the column has none. */
+export function Segment.laneBits(self: Segment, at: i64): i64 {
+    if (at < 0 || at >= self.zones.length) { return 0; }
+    const z = self.zones[at]; if (z.lo.length === 0) { return 0; }
+    let bits: i64 = 8;
+    for (const k of range(0, z.lo.length)) {
+        if (z.lo[k] > z.hi[k]) { continue; }
+        if (z.lo[k] < -2147483648 || z.hi[k] > 2147483647) { return 0; }
+        if (z.lo[k] < -32768 || z.hi[k] > 32767) { bits = 32; }
+        else if ((z.lo[k] < -128 || z.hi[k] > 127) && bits < 16) { bits = 16; }
+    }
+    return bits;
+}
+/** Column `at` of this segment: in memory, or read back alone from its file (ColdHome.column). A failed
+ * read stops the process, as Segment.loaded does. */
+export function Segment.column(self: Segment, at: i64): Column {
+    if (self.cold.length === 0) { return self.columns[at]; }
+    let c: Option<Column> = undefined;
+    try { c = self.cold[0].column(self.slot(at), self.rows); } catch { assert(false); }
+    return c!;
+}
+/** The columns COLUMNS of this segment that are below its width, in that order: the cells of a cold one are read and
+ * stamped once for all of them. A read of a row took the cell's lock and a tick of the shared clock for each column, a
+ * third of TPC-C's stock level (2026-10-21). */
+export function Segment.columnsOf(self: Segment, columns: Vec<i64>): Vec<Column> {
+    let out: Vec<Column> = []; const width = self.width();
+    if (self.cold.length === 0) {
+        for (const c of columns) { if (c < width) { out.push(self.columns[c]); } }
+        return out;
+    }
+    const home = self.cold[0];
+    let slots: Vec<i64> = []; for (const c of columns) { if (c < width) { slots.push(self.slot(c)); } }
+    home.stampAll(slots);
+    const cells = home.cells.load();
+    for (const c of columns) {
+        if (c >= width) { continue; }
+        const slot = self.slot(c); let kept: Option<Column> = undefined; if (slot < cells.length) { kept = cells[slot]; }
+        const column2 = kept;
+        if (column2 !== undefined) { out.push(column2); } else { out.push(self.column(c)); }
+    }
+    return out;
+}
+/** Whether COLUMNS of this segment are in memory: it is resident, or its file's columns are cached (ColdHome.cached). */
+export function Segment.holds(self: Segment, columns: Vec<i64>): bool {
+    if (self.cold.length === 0) { return true; }
+    for (const c of columns) { if (c < self.zones.length && self.cold[0].cached(self.slot(c)) === undefined) { return false; } }
+    return true;
+}
+/** Rows PICKS of column `at`, a cold one decoded for those rows alone and not kept (decodeRows): opening a table samples its
+ * statistics and reads its runs' end keys, and kept whole, those columns put a restarted vokdb of 2M keyed rows at 326 MB
+ * (tests/db/scale). */
+export function Segment.rowsOf(self: Segment, at: i64, picks: Vec<u32>): Column {
+    if (self.cold.length === 0) { return self.columns[at].gather(picks); }
+    const home = self.cold[0];
+    const cached = home.cached(self.slot(at));
+    if (cached !== undefined) { return cached.gather(picks); }
+    let block: Option<Picked> = undefined;
+    block = home.picked(self.slot(at), self.rows, picks).maybe() ?? block;
+    if (block !== undefined) {
+        try { return decodeRows(block, self.rows, picks, home.meter.decodeRoom()); } catch { /* the block does not decode here: the column is read, below */ }
+    }
+    return self.column(at).gather(picks);
+}
+/** A column for a read of one of its rows: `column` holds that row at `row`. */
+export type PointColumn = { column: Column; row: i64; };
+/** Column `at` for a read of its row ROW alone. A cold column that is not held and that the cells would not keep
+ * (ColdHome.refusesAt: the process's room is short) is decoded for that row alone (Segment.rowsOf): decoded whole and
+ * not kept, each row read decoded the column again, and a statement that read 47,000 rows one by one did not end. Else
+ * the whole column, which stays in its cell for the next read. */
+export function Segment.pointOf(self: Segment, at: i64, row: i64): PointColumn {
+    if (self.cold.length === 0) { return { column: self.columns[at], row: row }; }
+    const home = self.cold[0]; const slot = self.slot(at);
+    const held = home.cached(slot);
+    if (held !== undefined) { return { column: held, row: row }; }
+    if (home.refusesAt(slot)) {
+        let pick: Vec<u32> = []; pick.push(u64(row));
+        return { column: self.rowsOf(at, pick), row: 0 };
+    }
+    return { column: self.column(at), row: row };
+}
+/** Whether the sorted dictionary of cold text column `at` starts with '', from the first of its strings' lengths alone:
+ * zones of `column <> ''` need nothing else (scan.vok zoneShape). The head of the block is read, as ColdHome.dictionary
+ * reads it: the whole block, read before the scan read it again, took ClickBench's SearchPhrase <> '' at 100M rows twice
+ * its bytes on one core. None when the column is held or its block is not text. */
+export function Segment.emptyFirst(self: Segment, at: i64): Option<bool> {
+    if (self.cold.length === 0 || self.cold[0].cached(self.slot(at)) !== undefined) { return undefined; }
+    // The file does not change: its answer is read once and kept (ClickBench Q24 read every SearchPhrase block a query).
+    const home = self.cold[0]; const known = home.strings.load(); const slot = self.slot(at);
+    if (4 * slot + 2 < known.length && known[4 * slot + 2] >= 0) { return known[4 * slot + 2] === 1; }
+    let first: i64 = -1;
+    try {
+        const data = home.head(slot, LENGTH_HEAD + 8); let p: Packed = { data: data, at: 0, end: data.length, bad: false };
+        const tag = p.byte();
+        if (tag === 3u || tag === 12u) {
+            p.int64();
+            const n = p.firstInt();
+            if (n !== undefined) { first = n === 0 ? 1 : 0; }
+        }
+    } catch { /* no head read: first stays below 0 */ }
+    if (first < 0) { return undefined; }
+    home.note(slot, 2, first);
+    return first === 1;
+}
+/** The scale of decimal column `at`, whose zones hold coefficients at it: of a cold column from its block's first bytes
+ * (ColdHome.blockHead), not the column. None when the column is no decimal or its scale is not one (-1). */
+export function Segment.decimalScale(self: Segment, at: i64): Option<i64> {
+    let scale: i64 = -1;
+    if (self.cold.length === 0) {
+        if (at < self.columns.length) { const c = self.columns[at]; if (c.kind === "decimal") { scale = c.scale; } }
+    } else {
+        try {
+            const slot = self.slot(at); const d = self.cold[0].blockHead(slot, self.cold[0].span(slot));
+            if (d[1] === 7 || d[1] === 8 || d[1] === 13 || d[1] === 14) { scale = d[0]; }
+        } catch { /* no block head read: the scale stays */ }
+    }
+    if (scale < 0) { return undefined; }
+    return scale;
+}
+/** The columns this segment holds: zone maps stay in memory for each of them, cold or not. */
+export function Segment.width(self: Segment): i64 {
+    if (self.cold.length === 0) { return self.columns.length; }
+    return self.zones.length;
+}
+/** The segment with its columns: itself when resident, else each column read back from its file.
+ * A failed read is an IO error: the file is the only copy of those columns. */
+export function Segment.full(self: Segment): Segment throws IoError {
+    if (self.cold.length === 0) { return self; }
+    const home = self.cold[0]; let columns: Vec<Column>= [];
+    for (const at of range(0, self.zones.length)) { columns.push(home.column(self.slot(at), self.rows)); }
+    let out = self; out.columns = columns; out.cold = []; return out;
+}
+/** Segment.full where the caller has no error path: a cold read that fails stops the process, and a
+ * restart recovers from the WAL and the segment files (a wrong or missing value would be worse). */
+export function Segment.loaded(self: Segment): Segment {
+    if (self.cold.length === 0) {
+        return self;
+    }
+    let s: Option<Segment> = undefined;
+    try { s = self.full(); } catch { assert(false); }
+    return s!;
+}
+/** The bytes of the columns this segment holds in memory. */
+export function Segment.residentBytes(self: Segment): i64 {
+    let n = 8 * (self.begin.length + self.slots.length);
+    for (const c of self.columns) { n += c.footprint(); }
+    return n;
+}
+/** The bytes of the segment's columns: resident ones as held, cold ones as their blocks lie in its file (the column directory). */
+export function Segment.storedBytes(self: Segment, width: i64): i64 {
+    if (self.cold.length === 0) { return self.residentBytes(); }
+    let n: i64 = 0;
+    for (const at of range(0, width < self.width() ? width : self.width())) {
+        try { n += self.cold[0].span(self.slot(at))[1]; } catch {}
+    }
+    return n;
+}
+
+/** Settled segments publish one birth timestamp for all retained rows. */
+export function Segment.beginAt(self: Segment, row: i64): i64 {
+    if (self.begin.length === 0) { return self.maxBegin; }
+    return self.begin[row];
+}
+
+/** A segment from finished columns (text dictionaries sorted) and their row timestamps, with
+ * the text and vector indexes the schema asks for. `begin` is dropped when `settled` (every row older than any open
+ * snapshot). */
+export function build(id: i64, columns: Vec<Column>, begin: Vec<i64>, schema: Schema, settled: bool): Segment {
+    return buildIndexed(id, columns, begin, schema, settled, []);
+}
+/** build with TEXT[i] as column i's text index where TEXT has one: a flush or a merge gives the indexes of its parts
+ * merged (table.vok mergedTexts), so no row is tokenized again. */
+export function buildIndexed(
+    id: i64, columns: Vec<Column>, begin: Vec<i64>, schema: Schema, settled: bool, text: Vec<TextIndex>
+): Segment {
+    let rows: i64 = 0;
+    if (columns.length > 0) { rows = columns[0].count(); } else { rows = begin.length; }
+    let maxBegin: i64 = 0;
+    for (const b of begin) { if (b > maxBegin) { maxBegin = b; } }
+    // Each column's zone maps on a core of its own: a COPY chunk's 105 columns were read on the load's thread.
+    const held = columns; const zones = Task.parallel(columns.length, (i: i64): Zones => { return zonesOf(held[i]); });
+    let indexes: Vec<TextIndex> = [];
+    let graphs: Vec<Graph> = [];
+    for (const i of range(0, columns.length)) {
+        graphs.push(graphOf(columns[i], schema, i));
+        indexes.push(i < text.length ? text[i] : textOf(columns[i], schema, i));
+    }
+    let kept = sharedBegin(begin, maxBegin);
+    if (settled) { kept = []; }
+    return {
+        id: id,
+        rows: rows,
+        columns: columns,
+        begin: kept,
+        maxBegin: maxBegin,
+        zones: zones,
+        text: indexes,
+        graphs: graphs,
+        cold: [], slots: []
+    };
+}
+/** The graph of column i when the schema has a vector index on it, else an empty one. */
+function graphOf(column: Column, schema: Schema, i: i64): Graph {
+    if (schema.indexedBy(i, "vector")) {
+        if (column.kind === "vector") {
+            const dim = column.dim; const values = column.values; const nulls = column.nulls;
+            return buildGraph(values, nulls, dim, specOf(schema.indexOptions(i, "vector")));
+        } else if (column.kind === "mixed") { assert(false); }
+    }
+    return emptyGraph();
+}
+/** The inverted index of column i when the schema has a text index on it, else an empty one. */
+export function textOf(column: Column, schema: Schema, i: i64): TextIndex {
+    if (schema.indexedBy(i, "text")) {
+        if (column.kind === "text") {
+            const codes = column.codes;
+            const dict = column.dict;
+            const nulls = column.nulls;
+            return indexColumn(codes, dict, nulls);
+        } else if (column.kind === "mixed") {
+            assert(false);
+        }
+    }
+    return emptyIndex();
+}
+/** The columns of resident segment s whose vector or text index the schema has and s lacks: CREATE INDEX on rows
+ * already in segments (the checkpoint builds them, Segment.reindexed). */
+export function Segment.unindexed(self: Segment, schema: Schema): Vec<i64> {
+    let out: Vec<i64> = [];
+    if (self.cold.length > 0 || self.rows === 0) { return out; }
+    for (const i of range(0, self.columns.length)) {
+        const column = self.columns[i];
+        if (column.kind === "vector") {
+            if (
+                schema.indexedBy(i, "vector")
+                    && (
+                        self.graphs[i].rows !== self.rows
+                            || self.graphs[i].metric !== specOf(schema.indexOptions(i, "vector")).metric
+                    )
+            ) {
+                out.push(i);
+            }
+        } else if (column.kind === "text") {
+            if (schema.indexedBy(i, "text") && self.text[i].rows === 0) { out.push(i); }
+        } else if (column.kind === "mixed") { assert(false); }
+    }
+    return out;
+}
+/** Segment s with the indexes of columns `at` built for the schema (Segment.unindexed), each on a core of its own. */
+export function Segment.reindexed(self: Segment, schema: Schema, at: Vec<i64>): Segment {
+    let s = self; const held = self;
+    const graphs = Task.parallel(at.length, (k: i64): Graph => { return graphOf(held.columns[at[k]], schema, at[k]); });
+    const text = Task.parallel(at.length, (k: i64): TextIndex => {
+        return textOf(held.columns[at[k]], schema, at[k]);
+    });
+    for (const k of range(0, at.length)) {
+        if (graphs[k].rows > 0) { s.graphs[at[k]] = graphs[k]; }
+        if (text[k].rows > 0) { s.text[at[k]] = text[k]; }
+    }
+    return s;
+}
+
+const LOW: i64 = -9223372036854775807;
+const HIGH: i64 = 9223372036854775807;
+
+function zonesOf(column: Column): Zones {
+    let z: Zones = { lo: [], hi: [], flo: [], fhi: [], sums: [] };
+    const n = column.count();
+    const nulls = column.nullsOf();
+    let start: i64 = 0;
+    while (start < n) {
+        let end = start + ZONE; if (end > n) { end = n; }
+        switch (column.kind) {
+            case "int": {
+                const values = column.values;
+                if (nulls.length === 0) { const b = boundsInts(values, start, end); z.lo.push(b.lo); z.hi.push(b.hi); }
+                else {
+                    let lo = HIGH;
+                    let hi = LOW;
+                    for (const r of range(start, end)) {
+                        if (nulls[r] === 0u) { const v = values[r]; if (v < lo) { lo = v; } if (v > hi) { hi = v; } }
+                    }
+                    z.lo.push(lo);
+                    z.hi.push(hi);
+                } break;
+            }
+            case "text": {
+                const codes = column.codes;
+                let lo = HIGH;
+                let hi = LOW;
+                for (const r of range(start, end)) {
+                    if (nulls.length === 0 || nulls[r] === 0u) {
+                        const v = i64(codes[r]);
+                        if (v < lo) { lo = v; }
+                        if (v > hi) { hi = v; }
+                    }
+                }
+                z.lo.push(lo);
+                z.hi.push(hi); break;
+            }
+            case "float": {
+                const values = column.values;
+                let lo = 1.0 / 0.0;
+                let hi = -1.0 / 0.0;
+                for (const r of range(start, end)) {
+                    if (nulls.length === 0 || nulls[r] === 0u) {
+                        const v = values[r];
+                        if (v < lo) { lo = v; }
+                        if (v > hi) { hi = v; }
+                    }
+                }
+                z.flo.push(lo);
+                z.fhi.push(hi); break;
+            }
+            case "vector": { break; }
+            // Coefficients order only at one scale, and when they fit an i64.
+            case "decimal": {
+                const values = column.values; const highs = column.highs; const scale = column.scale;
+                if (scale >= 0 && highs.length === 0) {
+                    let lo = HIGH;
+                    let hi = LOW;
+                    for (const r of range(start, end)) {
+                        if (nulls.length === 0 || nulls[r] === 0u) {
+                            const v = values[r];
+                            if (v < lo) { lo = v; }
+                            if (v > hi) { hi = v; }
+                        }
+                    }
+                    z.lo.push(lo);
+                    z.hi.push(hi);
+                } break;
+            }
+            case "blob": { break; } case "mixed": { assert(false); break; }
+        }
+        start = end;
+    }
+    if (column.kind === "int" && n > 0) { z.sums.push(wideSums(column.values, nulls, n, [], 1, 0)[0]); }
+    return z;
+}
+
+/** The segment's file contents: each column's block on a core of its own (a COPY encodes a segment a chunk,
+ * between the parses). The largest columns go first, so a long text column does not start last and end alone. */
+export function encode(s: Segment): bytes {
+    let order: Vec<i64> = [];
+    let sizes: Vec<i64> = [];
+    for (const i of range(0, s.columns.length)) { order.push(i); sizes.push(s.columns[i].footprint()); }
+    const by = sizes; order.sort((a, b) => { if (by[a] !== by[b]) { return by[a] > by[b]; } return a < b; });
+    const held = s;
+    const first = order;
+    const done = Task.parallel(s.columns.length, (k: i64): bytes => {
+        return encodeBlock(held.columns[first[k]], held.graphs[first[k]]);
+    });
+    let blocks: Vec<bytes> = [];
+    for (const i of range(0, order.length)) { blocks.push(b""); }
+    for (const k of range(0, order.length)) { blocks[order[k]] = done[k]; }
+    return segmentFile(s, blocks);
+}
+/** One column of a segment as its file holds it: its block, its zone maps, its text index and its graph. A join of key
+ * runs makes its columns one at a time (joinRuns), so it never holds a segment decoded. */
+export type ColumnFile = { block: bytes; zones: Zones; text: TextIndex; graph: Graph; };
+export function columnFile(column: Column, schema: Schema, i: i64): ColumnFile {
+    const graph = graphOf(column, schema, i);
+    return { block: encodeBlock(column, graph), zones: zonesOf(column), text: textOf(column, schema, i), graph: graph };
+}
+/** Segment ID of ROWS rows from its columns FILES, and its file. The segment holds no column: they are in the file, as
+ * a cold segment's (Table.attachCold). */
+export type StoredSegment = { segment: Segment; data: bytes; };
+export function storedSegment(id: i64, rows: i64, begin: Vec<i64>, settled: bool, files: Vec<ColumnFile>): StoredSegment {
+    let maxBegin: i64 = 0; for (const b of begin) { if (b > maxBegin) { maxBegin = b; } }
+    let kept = sharedBegin(begin, maxBegin); if (settled) { kept = []; }
+    let s: Segment = {
+        id: id, rows: rows, columns: [], begin: kept, maxBegin: maxBegin, zones: [], text: [], graphs: [], cold: [], slots: []
+    };
+    let blocks: Vec<bytes> = [];
+    for (const f of files) { s.zones.push(f.zones); s.text.push(f.text); s.graphs.push(f.graph); blocks.push(f.block); }
+    return { segment: s, data: segmentFile(s, blocks) };
+}
+/** The file of S whose columns are BLOCKS (encodeBlock). */
+function segmentFile(s: Segment, blocks: Vec<bytes>): bytes {
+    let head = b"";
+    writeU64LE(head, unsigned(s.id, 64));
+    writeU64LE(head, unsigned(s.rows, 64));
+    writeU64LE(head, unsigned(s.maxBegin, 64));
+    packInts(head, s.begin);
+    writeU32LE(head, u64(blocks.length));
+    let offset: i64 = 0;
+    for (const i of range(0, blocks.length)) {
+        writeU64LE(head, u64(offset)); writeU64LE(head, u64(blocks[i].length)); offset += blocks[i].length;
+        const z = s.zones[i];
+        packInts(head, z.lo);
+        packInts(head, z.hi);
+        packFloats(head, z.flo);
+        packFloats(head, z.fhi);
+        packSums(head, z.sums);
+    }
+    // Then each column's text index (none: 0 bytes), after every block: its offset, its size and its head's bytes.
+    let at: i64 = 0; for (const b of blocks) { at += b.length; }
+    for (const t of s.text) {
+        writeU64LE(head, u64(at)); writeU64LE(head, u64(t.rows > 0 ? t.size : 0)); writeU64LE(head, u64(t.headBytes));
+        if (t.rows > 0) { at += t.size + 4 * t.pages.length; }
+    }
+    seal(head);
+    let out = segmentMagic(); writeU64LE(out, u64(head.length)); out += head;
+    for (const b of blocks) { out += b; }
+    for (const t of s.text) {
+        if (t.rows === 0) { continue; }
+        for (const page of t.pages) { out += page; }
+        for (const page of t.pages) { writeU32LE(out, crc32(page)); }
+    }
+    return out;
+}
+
+// ---- the file: column-addressable and compressed ---------------------------------------------
+//
+// "GIZSEG06", the head's length (u64), the head, then one block per column, then each column's text index. The head (sealed) holds the id,
+// rows, maxBegin, each row's begin, and per column its block's offset (from the first block) and length and its
+// zone maps and the sums of an integer column, then per column where its text index's layout is (inverted.vok), its size and its head's bytes: what a cold
+// open reads. A block (sealed) holds one column and its graph, so a query reads only the columns it names
+// (ColdHome.column). Integers (values, text codes, dictionary lengths,
+// blob offsets, decimal coefficients, begins and zone bounds) are bit packed in frames of reference (DuckDB
+// src/storage/compression/bitpacking.cpp, its FOR mode), NULLs are one bit a row. ClickBench's hits held 874
+// bytes a row when every integer took 8 bytes, every code 4, and a NULL byte a row. A text index's layout is followed
+// by the CRC-32 of each of its pages: a cold open reads the heads alone and a query the pages of its terms
+// (ColdHome.fill).
+function segmentMagic(): bytes { return b"GIZSEG06"; }
+/** Values in one frame of reference: a frame is its least value, its width in bits and the packed offsets. */
+const PACK: i64 = 2048;
+/** A frame this wide or wider is stored as whole words: a packed value is then one unaligned 8-byte load. */
+const PACK_RAW: i64 = 57;
+function bitWidth(r: u64): i64 { let w: i64 = 0; let x = r; while (x > 0u) { w += 1; x = x >> 1u; } return w; }
+/** The width in bits of a frame of values from LO to HI (packInts): 64, the values whole, when the range is wider than an i64
+ * holds (from below zero to far above it) or near 64 bits. */
+function frameWidth(lo: i64, hi: i64): i64 {
+    if (lo < 0 && hi > lo + I64_MAX) { return 64; }
+    const width = bitWidth(unsigned(hi - lo, 64));
+    if (width >= PACK_RAW) { return 64; }
+    return width;
+}
+/** The bytes packInts writes for `v`. */
+function packedBytes(v: Vec<i64>): i64 {
+    const n = v.length; let bytes: i64 = 4; let at: i64 = 0;
+    while (at < n) {
+        let end = at + PACK; if (end > n) { end = n; }
+        let lo = v[at]; let hi = v[at];
+        for (const i of range(at + 1, end)) { const x = v[i]; if (x < lo) { lo = x; } if (x > hi) { hi = x; } }
+        const width = frameWidth(lo, hi); const m = end - at; bytes += 9;
+        if (width === 64) { bytes += 8 * m; } else if (width > 0) { bytes += (m * width + 7) / 8 + 8; }
+        at = end;
+    }
+    return bytes;
+}
+/** `v` bit packed in frames of PACK values. A packed frame ends with 8 zero bytes, so its last value is read with
+ * one 8-byte load too. */
+function packInts(out: mut bytes, v: Vec<i64>): void {
+    const n = v.length; writeU32LE(out, u64(n));
+    let at: i64 = 0;
+    while (at < n) {
+        let end = at + PACK; if (end > n) { end = n; }
+        let lo = v[at]; let hi = v[at];
+        for (const i of range(at + 1, end)) { const x = v[i]; if (x < lo) { lo = x; } if (x > hi) { hi = x; } }
+        const width = frameWidth(lo, hi);
+        writeU64LE(out, unsigned(lo, 64)); out.push(u64(width));
+        if (width === 64) { for (const i of range(at, end)) { writeU64LE(out, unsigned(v[i], 64)); } }
+        else if (width > 0) {
+            let word = 0u; let fill: i64 = 0;
+            for (const i of range(at, end)) {
+                const d = unsigned(v[i] - lo, 64);
+                word = word | (d << u64(fill));
+                if (fill + width >= 64) { writeU64LE(out, word); word = d >> u64(64 - fill); fill = fill + width - 64; }
+                else { fill += width; }
+            }
+            let k: i64 = 0; while (k * 8 < fill) { out.push((word >> u64(k * 8)) & 255u); k += 1; }
+            writeU64LE(out, 0u);
+        }
+        at = end;
+    }
+}
+/** A head or block as it is decoded: `at` is its next byte, `bad` is set once a field does not fit. Its own
+ * cursor, not storage/codec.vok's Reader: a cold column is decoded on a forwarding thread and in a scan's parallel
+ * body, and a Reader's file windows and admissions read and write Refs, which neither may.
+ * A reader of DATA's bytes before END. */
+type Packed = { data: bytes; at: i64; end: i64; bad: bool; };
+function packed(data: bytes): Packed { return { data: data, at: 0, end: data.length, bad: false }; }
+/** A reader of sealed DATA's body (storage/codec.vok seal) when its checksum holds, read in place: a copy of the body was
+ * most of a late read of a few rows of cold blocks (ClickBench Q23). */
+function unsealed(data: bytes): Option<Packed> {
+    if (!sealed(data)) { return undefined; }
+    return { data: data, at: 0, end: data.length - 4, bad: false };
+}
+function Packed.fits(self: mut Packed, n: i64): bool {
+    if (self.bad || n < 0 || n > self.end - self.at) { self.bad = true; return false; }
+    return true;
+}
+function Packed.byte(self: mut Packed): u64 {
+    if (!self.fits(1)) { return 0u; }
+    const v = self.data[self.at];
+    self.at += 1;
+    return v;
+}
+function Packed.word32(self: mut Packed): i64 {
+    if (!self.fits(4)) { return 0; }
+    const v = i64(self.data.readU32LE(self.at));
+    self.at += 4;
+    return v;
+}
+function Packed.int64(self: mut Packed): i64 {
+    if (!self.fits(8)) { return 0; }
+    const v = signed(self.data.readU64LE(self.at), 64);
+    self.at += 8;
+    return v;
+}
+function Packed.flag(self: mut Packed): bool {
+    const b = self.byte();
+    if (b > 1u) { self.bad = true; }
+    return b === 1u;
+}
+function Packed.take(self: mut Packed, n: i64): bytes {
+    if (!self.fits(n)) { return b""; }
+    const v = self.data.slice(self.at, self.at + n);
+    self.at += n;
+    return v;
+}
+/** A string writeText wrote. */
+function Packed.text(self: mut Packed): string {
+    const b = self.take(self.word32());
+    if (!b.isUtf8(0, b.length)) { self.bad = true; return ""; }
+    return string(b);
+}
+/* packInts read back: at most `most` values. */
+/** The bytes from a text block's tag to the first of its strings' lengths at most (Packed.firstInt). */
+const LENGTH_HEAD: i64 = 22;
+/** The first of the integers Packed.ints reads, from at most 21 bytes: their count, the first run's least value and width,
+ * and its first value's word. None when there are none or the bytes end before it. */
+function Packed.firstInt(self: mut Packed): Option<i64> {
+    const n = self.word32(); const lo = self.int64(); const width = i64(self.byte());
+    if (self.bad || n <= 0 || (width >= PACK_RAW && width !== 64)) { return undefined; }
+    if (width === 0) { return lo; }
+    if (!self.fits(8)) { return undefined; }
+    const word = self.data.readU64LE(self.at);
+    if (width === 64) { return signed(word, 64); }
+    return lo + i64(word & ((1u << u64(width)) - 1u));
+}
+function Packed.ints(self: mut Packed, most: i64): Vec<i64> {
+    const n = self.word32();
+    if (self.bad || n > most) { self.bad = true; return []; }
+    let v: Vec<i64> = new Array(n).fill(0);
+    let at: i64 = 0;
+    while (at < n) {
+        let end = at + PACK; if (end > n) { end = n; }
+        const lo = self.int64(); const width = i64(self.byte());
+        if (self.bad || (width >= PACK_RAW && width !== 64)) { self.bad = true; return []; }
+        const m = end - at;
+        if (width === 64) {
+            if (!self.fits(8 * m)) { return []; }
+            const d = self.data; let p = self.at;
+            // Eight whole words a step: a hash column (UserID) is stored so.
+            let i = at; while (i + 8 <= end) { v[i] = i64x8(d, p); i += 8; p += 64; }
+            while (i < end) { v[i] = signed(d.readU64LE(p), 64); p += 8; i += 1; }
+            self.at = p;
+        } else if (width === 0) {
+            for (const i of range(at, end)) { v[i] = lo; }
+        } else {
+            const size = (m * width + 7) / 8 + 8;
+            if (!self.fits(size)) { return []; }
+            const d = self.data; const base = self.at; const mask = (1u << u64(width)) - 1u;
+            // Eight values span `width` bytes from a byte boundary: each lane loads the word at its constant byte and
+            // shifts by its constant bit (0.37 ns a value against 0.59 one at a time).
+            const o1 = width / 8;
+            const o2 = 2 * width / 8;
+            const o3 = 3 * width / 8;
+            const o4 = 4 * width / 8;
+            const o5 = 5 * width / 8;
+            const o6 = 6 * width / 8;
+            const o7 = 7 * width / 8;
+            const shifts = u64x8(
+                [
+                    0u,
+                    u64(width % 8),
+                    u64(2 * width % 8),
+                    u64(3 * width % 8),
+                    u64(4 * width % 8),
+                    u64(5 * width % 8),
+                    u64(6 * width % 8),
+                    u64(7 * width % 8)
+                ]
+            );
+            const masks = u64x8(mask); const low = i64x8(lo);
+            let i = at; let p = base;
+            while (i + 8 <= end) {
+                const words = u64x8(
+                    [
+                        d.readU64LE(p),
+                        d.readU64LE(p + o1),
+                        d.readU64LE(p + o2),
+                        d.readU64LE(p + o3),
+                        d.readU64LE(p + o4),
+                        d.readU64LE(p + o5),
+                        d.readU64LE(p + o6),
+                        d.readU64LE(p + o7)
+                    ]
+                );
+                v[i] = i64x8((words >> shifts) & masks) + low; i += 8; p += width;
+            }
+            let bit = 8 * (p - base);
+            while (i < end) {
+                v[i] = lo + i64((d.readU64LE(base + bit / 8) >> u64(bit % 8)) & mask);
+                bit += width;
+                i += 1;
+            }
+            self.at = base + size;
+        }
+        at = end;
+    }
+    return v;
+}
+/** The values of packInts as dictionary codes (0 to 2^32 - 1), decoded where they go: a frame's range is checked once.
+ * Codes read as i64 and then copied held 12 bytes a row of every text block a scan decoded, and faulted them in (a
+ * third of the memory a first TPC-H Q19 faulted in). */
+function Packed.codes(self: mut Packed, most: i64): Vec<u32> {
+    const n = self.word32();
+    if (self.bad || n > most) { self.bad = true; return []; }
+    let v: Vec<u32> = new Array(n).fill(0u);
+    let at: i64 = 0;
+    while (at < n) {
+        let end = at + PACK; if (end > n) { end = n; }
+        const lo = self.int64(); const width = i64(self.byte());
+        if (self.bad || (width >= PACK_RAW && width !== 64) || lo < 0) { self.bad = true; return []; }
+        const m = end - at;
+        if (width === 64) {
+            if (!self.fits(8 * m)) { return []; }
+            const d = self.data; let p = self.at;
+            for (const i of range(at, end)) {
+                const x = d.readU64LE(p);
+                if (x > 4294967295u) { self.bad = true; return []; }
+                v[i] = x; p += 8;
+            }
+            self.at = p;
+        } else if (width === 0) {
+            if (lo > 4294967295) { self.bad = true; return []; }
+            for (const i of range(at, end)) { v[i] = unsigned(lo, 64); }
+        } else {
+            const mask = (1u << u64(width)) - 1u;
+            if (unsigned(lo, 64) + mask > 4294967295u) { self.bad = true; return []; }
+            const size = (m * width + 7) / 8 + 8;
+            if (!self.fits(size)) { return []; }
+            const d = self.data; const base = self.at;
+            // As Packed.ints: eight values a step, each lane at its constant byte and bit, then narrowed to 32 bits.
+            const o1 = width / 8;
+            const o2 = 2 * width / 8;
+            const o3 = 3 * width / 8;
+            const o4 = 4 * width / 8;
+            const o5 = 5 * width / 8;
+            const o6 = 6 * width / 8;
+            const o7 = 7 * width / 8;
+            const shifts = u64x8(
+                [
+                    0u,
+                    u64(width % 8),
+                    u64(2 * width % 8),
+                    u64(3 * width % 8),
+                    u64(4 * width % 8),
+                    u64(5 * width % 8),
+                    u64(6 * width % 8),
+                    u64(7 * width % 8)
+                ]
+            );
+            const masks = u64x8(mask); const low = u64x8(unsigned(lo, 64));
+            let i = at; let p = base;
+            while (i + 8 <= end) {
+                const words = u64x8(
+                    [
+                        d.readU64LE(p),
+                        d.readU64LE(p + o1),
+                        d.readU64LE(p + o2),
+                        d.readU64LE(p + o3),
+                        d.readU64LE(p + o4),
+                        d.readU64LE(p + o5),
+                        d.readU64LE(p + o6),
+                        d.readU64LE(p + o7)
+                    ]
+                );
+                v[i] = u32x8(((words >> shifts) & masks) + low); i += 8; p += width;
+            }
+            let bit = 8 * (p - base);
+            while (i < end) {
+                v[i] = unsigned(lo, 64) + ((d.readU64LE(base + bit / 8) >> u64(bit % 8)) & mask);
+                bit += width;
+                i += 1;
+            }
+            self.at = base + size;
+        }
+        at = end;
+    }
+    return v;
+}
+function packFloats(out: mut bytes, v: Vec<f64>): void { writeU32LE(out, u64(v.length)); packF64s(out, v); }
+/** A column's sums (Zones.sums): none, or its count, total and least and greatest prefixes in seven words and its float sum. */
+function packSums(out: mut bytes, sums: Vec<WideSums>): void {
+    let words: Vec<i64> = []; let floats: Vec<f64> = [];
+    for (const w of sums) {
+        words = [w.count, w.th, signed(w.tl, 64), w.lh, signed(w.ll, 64), w.hh, signed(w.hl, 64)]; floats = [w.fsum];
+    }
+    packInts(out, words); packFloats(out, floats);
+}
+function Packed.sums(self: mut Packed): Vec<WideSums> {
+    const words = self.ints(7); const floats = self.floats(1);
+    if (words.length === 0 && floats.length === 0) { return []; }
+    if (words.length !== 7 || floats.length !== 1 || words[0] < 0) { self.bad = true; return []; }
+    return [{
+        count: words[0],
+        th: words[1],
+        tl: unsigned(words[2], 64),
+        lh: words[3],
+        ll: unsigned(words[4], 64),
+        hh: words[5],
+        hl: unsigned(words[6], 64), fsum: floats[0]
+    }];
+}
+function Packed.floats(self: mut Packed, most: i64): Vec<f64> {
+    const n = self.word32();
+    if (n > most || !self.fits(8 * n)) { self.bad = true; return []; }
+    const v = unpackF64s(self.data, self.at, n); self.at += 8 * n; return v;
+}
+/** A NULL flag per row (`nulls`, empty when none is) as one bit a row, or one 0 byte when none is NULL. */
+function packNulls(out: mut bytes, nulls: bytes): void {
+    let any = false; for (const x of nulls) { if (x !== 0u) { any = true; break; } }
+    if (!any) { out.push(0u); return; }
+    out.push(1u);
+    let b = 0u;
+    for (const i of range(0, nulls.length)) {
+        if (nulls[i] !== 0u) { b = b | (1u << u64(i % 8)); }
+        if (i % 8 === 7) { out.push(b); b = 0u; }
+    }
+    if (nulls.length % 8 !== 0) { out.push(b); }
+}
+function Packed.nulls(self: mut Packed, rows: i64, room: i64 = I64_MAX): bytes throws string {
+    const flag = self.byte();
+    if (flag === 0u) { return b""; }
+    const k = (rows + 7) / 8;
+    if (flag !== 1u || !self.fits(k)) { self.bad = true; return b""; }
+    if (rows > room) { throw DECODE_ROOM; }
+    const d = self.data; const base = self.at;
+    let out: bytes = new Array(rows).fill(0u);
+    for (const i of range(0, rows)) { out[i] = (d[base + i / 8] >> u64(i % 8)) & 1u; }
+    self.at = base + k;
+    return out;
+}
+function packBytes(out: mut bytes, data: bytes): void { writeU64LE(out, u64(data.length)); out += data; }
+function Packed.blob(self: mut Packed): bytes { return self.take(self.int64()); }
+// Tags 10 to 12 are versions of tags 1 to 3 that a column takes when they are smaller (DuckDB's RLE, ALP and FSST): an
+// integer column of few runs as its runs, a double column as ALP integers, a dictionary's bytes by FSST. A reader of tags
+// 1 to 3 only reads every file it wrote before.
+/** An integer column: tag 10 and its runs (each value and its length, bit packed) when they take fewer bytes than the values
+ * bit packed, else tag 1 and the values. */
+function packIntColumn(out: mut bytes, v: Vec<i64>): void {
+    let runs: i64 = 0; for (const i of range(0, v.length)) { if (i === 0 || v[i] !== v[i - 1]) { runs += 1; } }
+    if (v.length < 64 || runs === v.length) { out.push(1u); packInts(out, v); return; }
+    let values: Vec<i64> = []; let lengths: Vec<i64> = [];
+    for (const i of range(0, v.length)) {
+        if (i === 0 || v[i] !== v[i - 1]) {
+            values.push(v[i]);
+            lengths.push(1);
+        } else {
+            lengths[lengths.length - 1] += 1;
+        }
+    }
+    if (packedBytes(values) + packedBytes(lengths) >= packedBytes(v)) { out.push(1u); packInts(out, v); return; }
+    out.push(10u); packInts(out, values); packInts(out, lengths);
+}
+/** Runs packIntColumn wrote, expanded to their values: at most `most`. */
+function Packed.runs(self: mut Packed, most: i64): Vec<i64> {
+    const values = self.ints(most); const lengths = self.ints(most);
+    if (self.bad || values.length !== lengths.length) { self.bad = true; return []; }
+    let total: i64 = 0;
+    for (const n of lengths) { if (n < 1 || n > most - total) { self.bad = true; return []; } total += n; }
+    let v: Vec<i64> = new Array(total).fill(0); let at: i64 = 0;
+    for (const k of range(0, values.length)) {
+        // Eight values a store, past the run's end too: the next run starts there and writes over them, and no later run
+        // writes below its start, so each value is its own run's. A short run is one store, not a store a value.
+        const x = values[k]; const xs = i64x8(x); const end = at + lengths[k]; let i = at;
+        while (i < end) { if (i + 8 <= total) { v[i] = xs; i += 8; } else { v[i] = x; i += 1; } }
+        at = end;
+    }
+    return v;
+}
+/** A double column: tag 11 and its ALP form (exponent, integers bit packed, exceptions) when that is smaller, else tag 2
+ * and the doubles whole. */
+function packFloatColumn(out: mut bytes, v: Vec<f64>): void {
+    if (v.length >= 64) {
+        const a = alpEncode(v);
+        if (a.at.length * 16 <= v.length) {
+            let alp = b"";
+            alp.push(u64(a.exponent));
+            packInts(alp, a.digits);
+            packInts(alp, a.at);
+            packFloats(alp, a.exceptions);
+            if (alp.length < 8 * v.length) { out.push(11u); out += alp; return; }
+        }
+    }
+    out.push(2u); packFloats(out, v);
+}
+function Packed.alp(self: mut Packed, most: i64): Vec<f64> {
+    const exponent = i64(self.byte());
+    const digits = self.ints(most);
+    const at = self.ints(most);
+    const exceptions = self.floats(most);
+    if (self.bad) { return []; }
+    try {
+        const v = alpDecode({ exponent: exponent, digits: digits, at: at, exceptions: exceptions });
+        return v;
+    } catch {
+        self.bad = true;
+        return [];
+    }
+}
+/** A text column: tag 12 with its dictionary's bytes FSST compressed (fsstEncode) when SQUEEZE (a segment's block) and that
+ * halves them, else tag 3 with the bytes whole. Only strings that compress well pay FSST's decode on a cold read. Tag
+ * 12 is a head and the FSST codes:
+ * the head (its length in bytes after the tag, the lengths, codes and nulls, the FSST head, each frame's checksum and the
+ * head's own) is all a read of a few rows reads besides their strings' frames (ColdHome.picked). Its strings lie in a
+ * segment's sorted dictionary, so a filter's few rows hold strings all over it: read whole, 682 request traces of 12 hours
+ * read and decoded 2.3 GB. */
+function packText(out: mut bytes, lengths: Vec<i64>, chars: bytes, codes: Vec<i64>, nulls: bytes, squeeze: bool): void {
+    let tag = 3u; let packed = b""; let head: FsstHead = rawFrames(chars.length);
+    if (squeeze && chars.length >= 32768) {
+        const fsst = fsstEncode(chars);
+        if (2 * fsst.length <= chars.length) { tag = 12u; packed = fsst; head = fsstHead(fsst)!; }
+    }
+    // Both tags are a head and frames: FSST codes (tag 12) or the bytes themselves in frames of FSST_FRAME (tag 3).
+    const body = tag === 12u ? packed : chars; const at = tag === 12u ? head.at : 0;
+    const frames = fsstFrames(head, at);
+    const start = out.length;
+    out.push(tag); const sized = out.length; writeU64LE(out, 0u);
+    packInts(out, lengths); packInts(out, codes); packNulls(out, nulls);
+    if (tag === 12u) { packBytes(out, packed.slice(0, head.at)); } else { writeU64LE(out, u64(chars.length)); }
+    for (const f of range(0, frames.length)) { writeU32LE(out, crc32Range(body, frames[f], at + head.ends[f])); }
+    const size = out.length + 4 - start;
+    for (const k of range(0, 8)) { out[sized + k] = (u64(size) >> u64(8 * k)) & 255u; }
+    writeU32LE(out, crc32Range(out, start, out.length));
+    out += tag === 12u ? packed.slice(head.at, packed.length) : chars;
+}
+/** The frames of SIZE bytes kept as they are (tag 3), in the form of an FSST head: frame f ends at (f + 1) * FSST_FRAME. */
+function rawFrames(size: i64): FsstHead {
+    let ends: Vec<i64> = [];
+    for (const f of range(0, (size + FSST_FRAME - 1) / FSST_FRAME)) { ends.push((f + 1) * FSST_FRAME < size ? (f + 1) * FSST_FRAME : size); }
+    return { size: size, count: 0, table: b"", lengths: [], ends: ends, at: 0 };
+}
+/** The frames of a text block after its nulls (packText): tag 12's FSST head, tag 3's size; past the frames' checksums,
+ * SUMS, and the head's, which ColdHome.picked checks. The whole block's seal covers them on a whole read. */
+function Packed.textFrames(self: mut Packed, tag: u64, sums: mut Vec<u64>): FsstHead {
+    let head = rawFrames(0);
+    if (tag === 12u) {
+        const blob = self.blob(); if (self.bad) { return head; }
+        try { const h = fsstHead(blob); head = h; } catch { self.bad = true; return head; }
+    } else {
+        // The bytes follow the head, past its end: the head's checksum, and the frames within the block (ColdHome.picked,
+        // blockColumn), bound the size.
+        const size = self.int64(); if (self.bad || size < 0) { self.bad = true; return head; }
+        head = rawFrames(size);
+    }
+    if (!self.fits(4 * head.ends.length + 4)) { return head; }
+    for (const f of range(0, head.ends.length)) { sums.push(u64(self.data.readU32LE(self.at + 4 * f))); }
+    self.at += 4 * head.ends.length + 4;
+    return head;
+}
+/** The bytes [FROM[k], TO[k]) of a tag 3 dictionary for each k, joined; frame f of HEAD (rawFrames) at FRAMES[f] of DATA
+ * (-1: not read). A range across frames reads each: frames read next to each other lie next to each other. */
+function rawRanges(head: FsstHead, data: bytes, frames: Vec<i64>, from: Vec<i64>, to: Vec<i64>): bytes throws string {
+    let out = b"";
+    for (const k of range(0, from.length)) {
+        let q = from[k];
+        while (q < to[k]) {
+            const f = q / FSST_FRAME; if (f >= frames.length || frames[f] < 0) { throw "segment frame not read"; }
+            const end = to[k] < head.ends[f] ? to[k] : head.ends[f];
+            const p = frames[f] + q - f * FSST_FRAME;
+            if (p + end - q > data.length) { throw "segment dictionary malformed"; }
+            out += data.slice(p, p + end - q); q = end;
+        }
+    }
+    return out;
+}
+/** COLUMN in the block codec, without a block's text index, graph and seal: segment blocks (encodeBlock) and sort runs'
+ * pages (db/sql/exec/finite.vok) keep their columns in it. A mixed column has no encoding here.
+ * COLUMN as columnOfBytes reads it, for a page that lives as long as its statement (a sort run, a hash node's spill): its
+ * text is not FSST compressed, which took a tenth of the CPU of a daily count of distinct users in its spill pages. */
+export function columnBytes(column: Column): bytes { let out = b""; packColumn(out, column, false); return out; }
+/** The column of ROWS rows that columnBytes wrote into DATA. */
+export function columnOfBytes(data: bytes, rows: i64): Column throws string {
+    // A sort run's page: the sort's state charged it already.
+    let p = packed(data);
+    const column = blockColumn(p, rows, 9223372036854775807);
+    if (p.at !== data.length) { throw "column bytes length"; }
+    return column;
+}
+/** COLUMN with its GRAPH, sealed: a block of the file. The column's text index has a span of its own. */
+function encodeBlock(column: Column, graph: Graph): bytes {
+    let out = b"";
+    packColumn(out, column, true);
+    if (graph.rows === 0) {
+        out.push(0u);
+    } else {
+        out.push(1u);
+        writeGraphWithin(out, graph, I64_MAX);
+    }
+    seal(out);
+    return out;
+}
+function packColumn(out: mut bytes, column: Column, squeeze: bool): void {
+    switch (column.kind) {
+        case "int": {
+            const values = column.values;
+            const nulls = column.nulls;
+            packIntColumn(out, values);
+            packNulls(out, nulls);
+            break;
+        }
+        case "float": {
+            const values = column.values;
+            const nulls = column.nulls;
+            packFloatColumn(out, values);
+            packNulls(out, nulls);
+            break;
+        }
+        case "text": {
+            const codes = column.codes; const dict = column.dict; const nulls = column.nulls;
+            // A range of a larger column (the last chunk of a COPY) keeps the whole dictionary, and a block holds at most one
+            // entry a row (blockColumn): only the entries its rows use go, in their order.
+            let kept = dict;
+            let c: Vec<i64> = new Array(codes.length).fill(0);
+            for (const r of range(0, codes.length)) { c[r] = i64(codes[r]); }
+            if (dict.size() > codes.length) {
+                let at: Vec<i64> = new Array(dict.size()).fill(-1); for (const code of c) { at[code] = 0; }
+                let keep: Vec<i64> = [];
+                for (const k of range(0, dict.size())) { if (at[k] === 0) { at[k] = keep.length; keep.push(k); } }
+                for (const r of range(0, c.length)) { c[r] = at[c[r]]; }
+                kept = dict.pick(keep);
+            }
+            let lengths: Vec<i64> = new Array(kept.size()).fill(0);
+            for (const k of range(0, kept.size())) { lengths[k] = kept.width(k); }
+            packText(out, lengths, kept.owned().chars, c, nulls, squeeze); break;
+        }
+        case "vector": {
+            const dim = column.dim; const values = column.values; const nulls = column.nulls;
+            out.push(6u);
+            writeU32LE(out, u64(dim));
+            writeU32LE(out, u64(values.length));
+            packF32s(out, values);
+            packNulls(out, nulls); break;
+        }
+        case "decimal": {
+            const values = column.values;
+            const highs = column.highs;
+            const scale = column.scale;
+            const scales = column.scales;
+            const nulls = column.nulls;
+            // 7 with no high words, 8 with one, 13 with two, at scale -1..254; else 14 with the scale and the count of
+            // high words as 32-bit words.
+            const w = highWidth(values, highs);
+            if (w <= 2 && scale <= 254) {
+                if (w === 0) { out.push(7u); } else if (w === 1) { out.push(8u); } else { out.push(13u); }
+                out.push(u64(scale + 1));
+            } else {
+                out.push(14u); writeU32LE(out, u64(scale + 1)); writeU32LE(out, u64(w));
+            }
+            packInts(out, values);
+            if (highs.length > 0) { packInts(out, highs); }
+            packBytes(out, scales);
+            packNulls(out, nulls); break;
+        }
+        case "blob": {
+            const offsets = column.offsets; const values = column.values; const nulls = column.nulls;
+            out.push(9u);
+            packInts(out, offsets);
+            packBytes(out, values);
+            packNulls(out, nulls); break;
+        }
+        case "mixed": { assert(false); break; }
+    }
+}
+/** decodeColumn's refusal of a column that ROOM cannot hold. */
+export const DECODE_ROOM = "the memory left cannot hold the decoded column";
+/** The column of block `data` (ColdHome.block), its graph unread. Pure, so the threads of a
+ * scan decode blocks while one thread reads them.
+ * The column block DATA holds (ROWS rows), decoded within ROOM bytes (coldRoom): a column that needs more is refused before
+ * it is allocated (DECODE_ROOM). The limit faults the thread that asks past it, and on the engine loop that ended the server
+ * (a 1.7 GB text block: DB-COLD-DECODE-ENGINE-DEATH). */
+export function decodeColumn(data: bytes, rows: i64, room: i64): Column throws string {
+    // Bound the input block here and the expanded arrays in blockColumn.
+    if (data.length > room) { throw DECODE_ROOM; }
+    const read = unsealed(data);
+    if (read !== undefined) {
+        let p = read;
+        return blockColumn(p, rows, room);
+    } else {
+        throw "segment block checksum mismatch";
+    }
+}
+/** The column at the start of a block's body; `p` is then at its text index. */
+function blockColumn(p: mut Packed, rows: i64, room: i64): Column throws string {
+    const tag = p.byte();
+    let column: Column = { kind: "int", values: [], nulls: b"" };
+    // A packed constant may take only a few bytes. Each value expands to eight bytes, and the
+    // optional null map expands to one byte per row. Check each before allocating it.
+    if (tag === 1u || tag === 10u || tag === 2u || tag === 11u) {
+        if (rows > room / 8) { throw DECODE_ROOM; }
+        const left = room - 8 * rows;
+        if (tag === 1u || tag === 10u) {
+            const v = tag === 1u ? p.ints(rows) : p.runs(rows);
+            column = { kind: "int", values: v, nulls: p.nulls(rows, left) };
+        } else {
+            const v = tag === 2u ? p.floats(rows) : p.alp(rows);
+            column = { kind: "float", values: v, nulls: p.nulls(rows, left) };
+        }
+    }
+    else if (tag === 3u || tag === 12u) {
+        p.int64();
+        const lengths = p.ints(rows);
+        let need: i64 = 0;
+        for (const n of lengths) { need += 2 * n + 32; }
+        if (need > room) { throw DECODE_ROOM; }
+        // A plain dictionary is read in place: a copy of its bytes was a fresh 36 MB for a segment of URLs, whose pages
+        // were faulted in and zeroed at each read (a sixth of a LIKE over 100M URLs).
+        let chars = b""; let at: i64 = 0; let end: i64 = 0;
+        const codes = p.codes(rows); const nulls = p.nulls(rows);
+        let sums: Vec<u64> = []; const head = p.textFrames(tag, sums);
+        const size = head.ends.length > 0 ? head.ends[head.ends.length - 1] : 0;
+        if (p.bad || !p.fits(size)) { throw "segment dictionary malformed"; }
+        if (tag === 3u) { chars = p.data; at = p.at; end = at + size; }
+        else {
+            try { const d = fsstDecodeAll(head, p.data, p.at); chars = d; } catch { throw "segment dictionary malformed"; }
+            end = chars.length;
+        }
+        p.at += size;
+        // The strings stay where they lie (Texts); a column the cells keep copies them (ColdHome.keep). A sealed block was
+        // written valid and its checksum held, so its UTF-8 is not checked again: the check was 5% of the CPU of ClickBench
+        // Q23's first run after a restart.
+        let ends: Vec<i64> = new Array(lengths.length + 1).fill(at); let w = at;
+        for (const k of range(0, lengths.length)) {
+            const n = lengths[k];
+            if (n < 0 || n > end - w) {
+                throw "segment dictionary malformed";
+            }
+            w += n; ends[k + 1] = w;
+        }
+        const dict: Texts = { chars: chars, at: ends };
+        if (p.bad) { throw "segment codes malformed"; }
+        column = { kind: "text", codes, dict, sorted: true, nulls };
+    }
+    else if (tag === 6u) {
+        const dim = p.word32(); const n = p.word32();
+        if (p.bad || n > rows * dim || !p.fits(4 * n)) { throw "segment vector malformed"; }
+        const v = unpackF32s(p.data, p.at, n); p.at += 4 * n;
+        column = { kind: "vector", dim, values: v, nulls: p.nulls(rows) };
+    }
+    else if (tag === 7u || tag === 8u || tag === 13u || tag === 14u) {
+        let scale: i64 = 0; let w: i64 = 0;
+        if (tag === 14u) { scale = i64(p.word32()) - 1; w = i64(p.word32()); }
+        else { scale = i64(p.byte()) - 1; if (tag === 8u) { w = 1; } if (tag === 13u) { w = 2; } }
+        if (w > 8192) { throw "segment decimal malformed"; }
+        const v = p.ints(rows); let highs: Vec<i64> = []; if (w > 0) { highs = p.ints(w * rows); }
+        const scales = p.blob();
+        column = { kind: "decimal", values: v, highs, scale, scales, nulls: p.nulls(rows) };
+    }
+    else if (tag === 9u) {
+        const offsets = p.ints(rows + 1);
+        const values = p.blob();
+        column = { kind: "blob", offsets, values, nulls: p.nulls(rows) };
+    }
+    else { throw "unknown column tag"; }
+    if (p.bad || !column.validLayout(rows)) { throw "segment column layout malformed"; }
+    return column;
+}
+/** The bytes of a cold block that a read of some of its rows needs (ColdHome.picked): the whole sealed block (`frames`
+ * empty), or a tag 12 text block's head and the FSST frames its rows' strings lie in, both checked, frame f's codes at
+ * `frames[f]` of `data` (-1: not read). `checked`: a whole sealed block whose checksum was checked when its home kept it
+ * (ColdHome.blocks), read in place without a check. */
+export type Picked = { data: bytes; frames: Vec<i64>; checked: bool; };
+/** The dictionary entries that codes C name, ascending, each once, into USED; each entry's start in the dictionary's bytes,
+ * from LENGTHS, and the end of the last. */
+function usedStrings(lengths: Vec<i64>, c: Vec<i64>, used: mut Vec<i64>): Vec<i64> throws string {
+    // Each string once, in dictionary order, so a column of the picked strings keeps its dictionary sorted. Marked, not
+    // sorted: a sort of every pick's code (with its repeats) was a fifth of ClickBench Q22.
+    let marked: bytes = new Array(lengths.length).fill(0u);
+    for (const x of c) {
+        if (x < 0 || x >= lengths.length) { throw "segment codes malformed"; }
+        marked[x] = 1u;
+    }
+    for (const k of range(0, lengths.length)) { if (marked[k] === 1u) { used.push(k); } }
+    let starts: Vec<i64> = new Array(lengths.length + 1).fill(0);
+    for (const k of range(0, lengths.length)) {
+        if (lengths[k] < 0) { throw "segment dictionary malformed"; }
+        starts[k + 1] = starts[k] + lengths[k];
+    }
+    return starts;
+}
+/** The values of BLOCK (a column of ROWS rows) at rows PICKS, in that order: decodeColumn(data,
+ * rows).gather(picks), with only the picked values decoded where the encoding finds a value by its position (bit-packed
+ * frames, runs, doubles, ALP, a dictionary's codes and strings). A top-k decoded every row of the 105 columns of each
+ * segment that held one of its 10 rows (ClickBench Q23 timed out at 10M rows). */
+export function decodeRows(block: Picked, rows: i64, picks: Vec<u32>, room: i64): Column throws string {
+    let p = packed(block.data);
+    if (block.checked) {
+        p.end = block.data.length - 4;
+    } else if (block.frames.length === 0) {
+        const read = unsealed(block.data);
+        if (read !== undefined) { p = read; } else { throw "segment block checksum mismatch"; }
+    }
+    for (const r of picks) { if (i64(r) >= rows) { throw "segment row out of range"; } }
+    const tag = p.byte(); let column: Column = { kind: "int", values: [], nulls: b"" };
+    if (tag === 1u) {
+        const v = p.intsAt(rows, picks);
+        column = { kind: "int", values: v, nulls: p.nullsAt(rows, picks) };
+    }
+    else if (tag === 10u) {
+        const values = p.ints(rows); const lengths = p.ints(rows);
+        if (p.bad || values.length !== lengths.length) { throw "segment runs malformed"; }
+        let ends: Vec<i64> = [];
+        let total: i64 = 0;
+        for (const n of lengths) {
+            if (n < 1 || n > rows - total) { throw "segment runs malformed"; }
+            total += n;
+            ends.push(total);
+        }
+        let v: Vec<i64> = [];
+        for (const r of picks) {
+            let lo: i64 = 0;
+            let hi = ends.length - 1;
+            while (lo < hi) { const mid = (lo + hi) / 2; if (ends[mid] > i64(r)) { hi = mid; } else { lo = mid + 1; } }
+            v.push(values[lo]);
+        }
+        column = { kind: "int", values: v, nulls: p.nullsAt(rows, picks) };
+    }
+    else if (tag === 2u) {
+        const n = p.word32(); if (n > rows || !p.fits(8 * n)) { throw "segment doubles malformed"; }
+        let v: Vec<f64> = [];
+        for (const r of picks) { v.push(unpackF64s(p.data, p.at + 8 * i64(r), 1)[0]); }
+        p.at += 8 * n;
+        column = { kind: "float", values: v, nulls: p.nullsAt(rows, picks) };
+    }
+    else if (tag === 11u) {
+        const exponent = i64(p.byte());
+        const digits = p.intsAt(rows, picks);
+        const at = p.ints(rows);
+        const exceptions = p.floats(rows);
+        if (p.bad || at.length !== exceptions.length) { throw "segment ALP malformed"; }
+        let v: Vec<f64> = [];
+        try {
+            v = alpDecode({ exponent: exponent, digits: digits, at: [], exceptions: [] });
+        } catch { throw "segment ALP malformed"; }
+        for (const k of range(0, picks.length)) {
+            const r = i64(picks[k]);
+            const lo = at.lowerBound(r);
+            if (lo < at.length && at[lo] === r) { v[k] = exceptions[lo]; }
+        }
+        column = { kind: "float", values: v, nulls: p.nullsAt(rows, picks) };
+    }
+    else if (tag === 3u || tag === 12u) {
+        // A dictionary gives only the picked strings, from their frames (fsstDecodeFrames, rawRanges), not the whole block.
+        const head = p.int64();
+        const lengths = p.ints(rows);
+        const c = p.intsAt(rows, picks); const nulls = p.nullsAt(rows, picks);
+        let sums: Vec<u64> = []; const fsst = p.textFrames(tag, sums);
+        if (p.bad) { throw "segment dictionary malformed"; }
+        // A column whose rows are all NULL has no strings.
+        if (lengths.length === 0) {
+            let none: Vec<u32> = new Array(picks.length).fill(0u);
+            return { kind: "text", codes: none, dict: noTexts(), sorted: true, nulls };
+        }
+        let used: Vec<i64> = []; let starts = usedStrings(lengths, c, used);
+        let chars = b"";
+        let from: Vec<i64> = []; let to: Vec<i64> = []; let at: i64 = 0;
+        for (const x of used) { from.push(starts[x]); to.push(starts[x + 1]); }
+        const frames = block.frames.length > 0 ? block.frames : fsstFrames(fsst, head);
+        // Picked frames are checked here, on the decoding cores: on the reading thread, the checks were a statement's
+        // wait for that thread (ColdHome.picked).
+        if (block.frames.length > 0) {
+            if (frames.length !== fsst.ends.length || sums.length !== frames.length) { throw "segment dictionary malformed"; }
+            for (const f of range(0, frames.length)) {
+                if (frames[f] < 0) { continue; }
+                const n = fsst.ends[f] - (f > 0 ? fsst.ends[f - 1] : 0);
+                if (frames[f] + n > p.data.length || crc32Range(p.data, frames[f], frames[f] + n) !== sums[f]) {
+                    throw "segment block checksum mismatch";
+                }
+            }
+        }
+        try {
+            chars = tag === 12u ? fsstDecodeFrames(fsst, p.data, frames, from, to)
+                : rawRanges(fsst, p.data, frames, from, to);
+        } catch { throw "segment dictionary malformed"; }
+        // The picked strings now lie end to end in CHARS: each one's start there.
+        let moved: Vec<i64> = new Array(lengths.length + 1).fill(0);
+        for (const x of used) { moved[x] = at; moved[x + 1] = at + lengths[x]; at += lengths[x]; }
+        for (const x of used) { starts[x] = moved[x]; starts[x + 1] = moved[x] + lengths[x]; }
+        for (const x of used) {
+            if (starts[x + 1] > chars.length) { throw "segment dictionary malformed"; }
+        }
+        // Each picked string's start and end in CHARS (starts) are a dictionary of all strings, of which USED are kept;
+        // a pick's code is its string's place among them.
+        const all: Texts = { chars: chars, at: starts };
+        const dict = all.pick(used);
+        let place: Vec<i64> = new Array(lengths.length).fill(0);
+        for (const i of range(0, used.length)) { place[used[i]] = i; }
+        let codes: Vec<u32> = new Array(c.length).fill(0u);
+        for (const i of range(0, c.length)) { codes[i] = u64(place[c[i]]); }
+        column = { kind: "text", codes, dict, sorted: true, nulls };
+    }
+    else { p.at = 0; return (blockColumn(p, rows, room)).gather(picks); }
+    if (p.bad) { throw "segment column layout malformed"; }
+    return column;
+}
+/** packInts read back at rows PICKS only: the frames' heads are walked to find each pick's frame, and the cursor ends
+ * past every frame. */
+function Packed.intsAt(self: mut Packed, most: i64, picks: Vec<u32>): Vec<i64> {
+    const n = self.word32();
+    if (self.bad || n > most) { self.bad = true; return []; }
+    let starts: Vec<i64> = []; let los: Vec<i64> = []; let widths: Vec<i64> = []; let at: i64 = 0;
+    while (at < n) {
+        let end = at + PACK; if (end > n) { end = n; }
+        const lo = self.int64(); const width = i64(self.byte());
+        if (self.bad || (width >= PACK_RAW && width !== 64)) { self.bad = true; return []; }
+        const m = end - at; let size: i64 = 0;
+        if (width === 64) { size = 8 * m; } else if (width > 0) { size = (m * width + 7) / 8 + 8; }
+        if (!self.fits(size)) { return []; }
+        starts.push(self.at); los.push(lo); widths.push(width); self.at += size; at = end;
+    }
+    let v: Vec<i64> = [];
+    for (const r0 of picks) {
+        const r = i64(r0); if (r >= n) { self.bad = true; return []; }
+        const f = r / PACK; const i = r % PACK; const width = widths[f];
+        if (width === 64) { v.push(signed(self.data.readU64LE(starts[f] + 8 * i), 64)); }
+        else if (width === 0) { v.push(los[f]); }
+        else {
+            const bit = i * width;
+            const mask = (1u << u64(width)) - 1u;
+            v.push(los[f] + i64((self.data.readU64LE(starts[f] + bit / 8) >> u64(bit % 8)) & mask));
+        }
+    }
+    return v;
+}
+/** Packed.nulls at rows PICKS only. */
+function Packed.nullsAt(self: mut Packed, rows: i64, picks: Vec<u32>): bytes {
+    const flag = self.byte();
+    if (flag === 0u) { return b""; }
+    const k = (rows + 7) / 8;
+    if (flag !== 1u || !self.fits(k)) { self.bad = true; return b""; }
+    let out: bytes = new Array(picks.length).fill(0u);
+    for (const j of range(0, picks.length)) {
+        const r = i64(picks[j]);
+        out[j] = (self.data[self.at + r / 8] >> u64(r % 8)) & 1u;
+    }
+    self.at += k;
+    return out;
+}
+/** A block's column and graph. */
+type Block = { column: Column; graph: Graph; };
+function decodeBlock(data: bytes, rows: i64, room: i64): Block throws string {
+    let p = packed(b"");
+    const read = unsealed(data);
+    if (read !== undefined) { p = read; } else { throw "segment block checksum mismatch"; }
+    const column = blockColumn(p, rows, room);
+    let graph = emptyGraph();
+    // The graph is read by vector.vok's Reader.graph, from where the cursor is.
+    if (p.flag()) {
+        if (column.kind === "vector") {
+            let r = reader(p.data);
+            r.at = p.at;
+            graph = r.graph(rows, column.dim, -1).resident(column.values, column.nulls);
+            if (r.bad) { p.bad = true; }
+            p.at = r.at;
+        } else {
+            p.bad = true;
+        }
+    }
+    if (p.bad || p.at !== p.end) { throw "segment block malformed"; }
+    return { column: column, graph: graph };
+}
+/** A head: the segment with no columns (its zone maps, begins and size), and per column the
+ * block's absolute offset and length in the file. */
+type Head = { segment: Segment; offsets: Vec<i64>; lengths: Vec<i64>; indexes: Vec<i64>; };
+/** The head DATA of a file whose first block is at BASE. */
+function decodeHead(data: bytes, base: i64): Head throws string {
+    let p = packed(b"");
+    const read = unsealed(data);
+    if (read !== undefined) { p = read; } else { throw "segment head checksum mismatch"; }
+    const id = p.int64(); const rows = p.int64(); const maxBegin = p.int64();
+    if (p.bad || rows < 0 || rows > 4294967295) { throw "segment row count malformed"; }
+    const begin = p.ints(rows);
+    if (p.bad || !versionTimes(begin, maxBegin, rows)) { throw "segment version timestamps malformed"; }
+    const n = p.word32();
+    if (!p.fits(17 * n)) { throw "segment directory malformed"; }
+    let offsets: Vec<i64> = [];
+    let lengths: Vec<i64> = [];
+    let zones: Vec<Zones> = [];
+    let text: Vec<TextIndex> = [];
+    let graphs: Vec<Graph> = [];
+    for (const i of range(0, n)) {
+        const offset = p.int64(); const length = p.int64();
+        if (p.bad || offset < 0 || length < 4 || offset > 4611686018427387903 || length > 4611686018427387903) {
+            throw "segment directory malformed";
+        }
+        offsets.push(base + offset); lengths.push(length);
+        const blocks = rows / ZONE + 1;
+        const lo = p.ints(blocks);
+        const hi = p.ints(blocks);
+        const flo = p.floats(blocks);
+        const fhi = p.floats(blocks);
+        const sums = p.sums();
+        zones.push({ lo: lo, hi: hi, flo: flo, fhi: fhi, sums: sums });
+        text.push(emptyIndex());
+        graphs.push(emptyGraph());
+    }
+    // Per column its text index: absolute offset, size and head bytes.
+    let indexes: Vec<i64> = [];
+    for (const i of range(0, n)) {
+        const offset = p.int64(); const size = p.int64(); const headBytes = p.int64();
+        if (
+            p.bad || offset < 0 || offset > 4611686018427387903 || size < 0 || size > 4611686018427387903
+                || headBytes < 0 || headBytes > size
+        ) {
+            throw "segment directory malformed";
+        }
+        indexes.push(base + offset); indexes.push(size); indexes.push(headBytes);
+    }
+    if (p.bad || p.at !== p.end) { throw "segment head malformed"; }
+    return {
+        segment: {
+            id: id,
+            rows: rows,
+            columns: [],
+            begin: sharedBegin(begin, maxBegin),
+            maxBegin: maxBegin,
+            zones: zones,
+            text: text,
+            graphs: graphs,
+            cold: [], slots: []
+        },
+        offsets: offsets,
+        lengths: lengths,
+        indexes: indexes
+    };
+}
+/** The head of a file whose first bytes are `data` (at least 16), or none when `data` is not one. */
+function headLength(data: bytes): Option<i64> {
+    if (data.length < 16 || data.slice(0, 8) !== segmentMagic()) { return undefined; }
+    const n = signed(data.readU64LE(8), 64);
+    if (n < 4 || n > 4611686018427387903) { return undefined; }
+    return n;
+}
+/** COUNT bytes of file PATH from OFFSET, read with the file's own reads: a cold column is read on a forwarding thread too,
+ * which keeps no Ref (Disk.readRange counts its transfers in one). */
+function readSpan(disk: Disk, path: string, offset: i64, count: i64): bytes throws IoError {
+    return readParts(disk, path, [offset, count]);
+}
+/** The parts of file PATH (an offset, then a size, each) end to end in one value, through one open and one batch of
+ * reads (File.readMany): a sparse read of a block's frames reads hundreds of them (ColdHome.picked), and joining a value
+ * a part was most of a cached 12-hour scan's time on its thread. */
+function readParts(disk: Disk, path: string, parts: Vec<i64>): bytes throws IoError {
+    for (const k of range(0, parts.length / 2)) {
+        const offset = parts[2 * k]; const count = parts[2 * k + 1];
+        if (offset < 0 || count < 0 || offset > I64_MAX - count) { throw osError(INVALID_ARGUMENT); }
+    }
+    const file = disk.open(path, READ);
+    let data = b""; let failed: IoError | undefined = undefined;
+    try { data = file.readMany(parts); } catch (e) { failed = e; }
+    const closed = file.dispose();
+    const e2 = failed;
+    if (e2 !== undefined) { throw e2; }
+    if (!closed) { throw osError(RESOURCE_CORRUPT); }
+    return data;
+}
+/** A file's column directory (ColdHome.directory): per column its block's offset in the file and length. */
+function readDirectory(disk: Disk, path: string): Vec<i64> throws IoError {
+    const first = readSpan(disk, path, 0, 16);
+    const base = segmentBase(disk, path, first);
+    const start = base === 0 ? first : readSpan(disk, path, base, 16);
+    const n = headLength(start);
+    if (n === undefined) { throw osError(RESOURCE_CORRUPT); } else {
+        const data = readSpan(disk, path, base + 16, n);
+        let head: Option<Head> = undefined;
+        try { head = decodeHead(data, 16 + n); } catch { throw osError(RESOURCE_CORRUPT); }
+        return directoryOf(head!, base);
+    }
+}
+/** Where the segment of file PATH, whose first 16 bytes are FIRST, starts: 0, or after the frame head of the WAL chunk
+ * the file is too, a load's run a log named (Log.adoptGroupChunks). */
+function segmentBase(disk: Disk, path: string, first: bytes): i64 throws IoError {
+    if (headLength(first) !== undefined) { return 0; }
+    let head: bytes = b"";
+    try { head = readSpan(disk, path, 0, FRAME_HEADER + GROUP_HEADER_BYTES); } catch { return 0; }
+    const at = chunkRestAt(head);
+    if (at === undefined) { return 0; } else { return at; }
+}
+function directoryOf(head: Head, base: i64): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const i of range(0, head.offsets.length)) {
+        out.push(base + head.offsets[i]); out.push(head.lengths[i]);
+        out.push(head.indexes[3 * i + 1] > 0 ? base + head.indexes[3 * i] : 0); out.push(head.indexes[3 * i + 1]);
+        out.push(head.indexes[3 * i + 2]);
+    }
+    return out;
+}
+/** Segment `path` as an open takes it: its head alone (zone maps, begins), cold, its columns read back one by one as
+ * queries name them (ColdHome.column). */
+export function openCold(disk: Disk, path: string, meter: ColdMeter): Segment throws string {
+    let first = b"";
+    try { const d = readSpan(disk, path, 0, 16); first = d; } catch (e) { throw `segment unreadable: ${e.message()}`; }
+    let base: i64 = 0;
+    try {
+        const at = segmentBase(disk, path, first);
+        base = at;
+    } catch (e) {
+        throw `segment unreadable: ${e.message()}`;
+    }
+    if (base > 0) {
+        try {
+            const d = readSpan(disk, path, base, 16);
+            first = d;
+        } catch (e) {
+            throw `segment unreadable: ${e.message()}`;
+        }
+    }
+    const n = headLength(first);
+    if (n === undefined) { throw "not a segment file"; } else {
+        let data: bytes = b"";
+        try { data = readSpan(disk, path, base + 16, n); } catch { throw "segment head unreadable"; }
+        const head = decodeHead(data, 16 + n);
+        let s = head.segment; const home = coldHome(disk, path, meter, s.zones.length);
+        home.directory.store(directoryOf(head, base));
+        s.cold = [home];
+        return s;
+    }
+}
+/** Loads the text indexes (of the columns `text` marks) and graphs (`vector`) of a cold segment: a search reads them
+ * from the segment, not from its columns. A graph stays in the file but for what a walk there reads (ColdHome.diskGraph); `specs`
+ * holds each column's index options: whether a graph keeps its level 0 links in memory (Spec.linksInMemory). */
+export function Segment.loadIndexes(
+    self: mut Segment, text: Vec<bool>, vector: Vec<bool>, specs: Vec<Spec>
+): bool throws IoError {
+    if (self.cold.length === 0) { return true; }
+    for (const i of range(0, self.zones.length)) {
+        if (i < vector.length && vector[i]) {
+            self.graphs[
+                i
+            ] = self.cold[
+                0
+            ].diskGraph(
+                self.slot(i), self.rows, specs[i].linksInMemory(self.rows, self.cold[0].meter.budget.load())
+            );
+            continue;
+        }
+        if (i >= text.length || !text[i]) { continue; }
+        // The index's head alone, its pages read as queries need them (ColdHome.fill).
+        const span = self.cold[0].indexSpan(self.slot(i));
+        if (span[1] > 0) {
+            const index = headOf(readSpan(self.cold[0].disk, self.cold[0].path, span[0], span[2]));
+            if (index === undefined) { throw osError(RESOURCE_CORRUPT); } else {
+                if (index.size !== span[1] || index.rows !== self.rows) { throw osError(RESOURCE_CORRUPT); }
+                self.text[i] = index;
+            }
+        }
+    }
+    return true;
+}
+/** The segment in `data`, or why it is not one. */
+export function decode(data: bytes): Segment throws string {
+    const n = headLength(data);
+    if (n !== undefined) {
+        if (n > data.length - 16) { throw "segment truncated"; }
+        const parsed = decodeHead(data.slice(16, 16 + n), 16 + n);
+        let s = parsed.segment;
+        for (const i of range(0, parsed.offsets.length)) {
+            const at = parsed.offsets[i]; const length = parsed.lengths[i];
+            if (at > data.length || length > data.length - at) { throw "segment truncated"; }
+            // The whole file is in memory already (a resident segment's file).
+            const block = decodeBlock(data.slice(at, at + length), s.rows, 9223372036854775807);
+            s.columns.push(block.column); s.graphs[i] = block.graph;
+            const from = parsed.indexes[3 * i]; const size = parsed.indexes[3 * i + 1];
+            if (size === 0) { continue; }
+            const pages = (size + PAGE - 1) / PAGE;
+            if (from > data.length || size + 4 * pages > data.length - from) { throw "segment truncated"; }
+            for (const p of range(0, pages)) {
+                let end = from + (p + 1) * PAGE; if (end > from + size) { end = from + size; }
+                if (crc32Range(data, from + p * PAGE, end) !== data.readU32LE(from + size + 4 * p)) {
+                    throw "segment index checksum mismatch";
+                }
+            }
+            const index = layoutIndex(data.slice(from, from + size));
+            if (index === undefined) { throw "segment index malformed"; } else { s.text[i] = index; }
+        }
+        return s;
+    } else { throw "not a segment file"; }
+}
+/** A segment's row timestamps, or none when every row has MAX (beginAt answers it): the rows of one load share its commit, and
+ * each kept 8 bytes resident for the life of the segment (32 MB for a 4M-row load, outside every budget). */
+function sharedBegin(begin: Vec<i64>, max: i64): Vec<i64> {
+    for (const b of begin) { if (b !== max) { return begin; } }
+    return [];
+}
+function versionTimes(begin: Vec<i64>, maxBegin: i64, rows: i64): bool {
+    if (rows < 0 || maxBegin < 0 || (begin.length !== 0 && begin.length !== rows)) { return false; }
+    for (const value of begin) { if (value < 0 || value > maxBegin) { return false; } }
+    return true;
+}

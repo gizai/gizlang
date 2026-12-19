@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/parts/flow: the schedules and the solvers of flow-matching samplers: the noise level (sigma) of each step, from 1
+// to 0, moved by a shift toward the noisy end, and how a step moves the sample (Euler, or the second-order RES
+// multistep). Each model's schedule rounds as its reference does, so the same seed gives its image. A model's sampler
+// takes its sigmas and its solver here; it holds no step rule of its own.
+import * as Math from "vok/math";
+import * as TensorCore from "../tensor/core.vok";
+import * as TensorLazy from "../tensor/lazy.vok";
+import {Tensor, placedOn} from "../tensor/core.vok";
+import {Lazy} from "../tensor/lazy.vok";
+import * as Tile from "../tile/ir.vok";
+import {kernel, room, each, eachRun, ELEMENTS} from "../tile/launch.vok";
+
+/** sigma of a flow schedule moved by `shift` (s / (s + (1 / shift - 1)(1 - s))), in f32. */
+export function shifted(sigma: f64, shift: f64): f64 {
+    return Math.roundF32(shift * sigma / (1 + (shift - 1) * sigma));
+}
+/** t moved by `shift` (s t / (1 - (1 - s) t)) with each product, sum and quotient rounded to f32, as a reference
+ * that computes the schedule in float32 tensors does it. */
+export function stepShifted(t: f64, shift: f64): f64 {
+    return Math.roundF32(Math.roundF32(shift * t) / Math.roundF32(1 - Math.roundF32((1 - shift) * t)));
+}
+/** The sigmas of H3's flow schedule for `steps` passes: linspace(1, 0, steps + 1) shifted by `shift`
+ * (s σ / (1 + (s - 1) σ)), in f32 as the reference, without repeats. */
+export function sigmas(steps: i64, shift: f64): Vec<f64> {
+    let out: Vec<f64> = [];
+    for (const i of range(0, steps + 1)) {
+        const s = shifted(Math.roundF32(1 - f64(i) / f64(steps)), shift);
+        if (out.length === 0 || out[out.length - 1] !== s) { out.push(s); }
+    }
+    return out;
+}
+/** The sigmas of pi-Flow's schedule for `steps` passes of a few-step student (pi-H3): the raw times evenly from `top`
+ * down to top final / (steps - 1 + final), so the last pass, to 0, is `final` of the others' size; each shifted by
+ * `shift`, then 0. The student starts below pure noise (top 0.93 at 2 passes, 0.96 at 4). */
+export function piSigmas(steps: i64, shift: f64, top: f64, final: f64): Vec<f64> {
+    assert(steps >= 1);
+    const last = top * final / (f64(steps - 1) + final);
+    let out: Vec<f64> = [];
+    for (const i of range(0, steps)) {
+        const t = steps === 1 ? top : top + (last - top) * f64(i) / f64(steps - 1);
+        out.push(shifted(Math.roundF32(t), shift));
+    }
+    out.push(0.0);
+    return out;
+}
+/** FLUX.3's sigmas for `steps` steps: 1 to 1 / steps evenly, each shifted by `shift` (s σ / (1 + (s - 1) σ)), then 0. */
+export function fluxSigmas(steps: i64, shift: f64): Vec<f64> {
+    let out: Vec<f64> = [];
+    for (const i of range(0, steps)) {
+        const s = steps === 1 ? 1.0 : 1.0 + (1 / f64(steps) - 1) * f64(i) / f64(steps - 1);
+        out.push(shifted(s, shift));
+    }
+    out.push(0);
+    return out;
+}
+/** The sigmas of diffusers' FlowMatchEulerDiscreteScheduler with a fixed `shift` for `steps` steps: 1 down to the
+ * shifted 1 / 1000 evenly, each shifted (the low end twice, as the scheduler does), then 0. */
+export function eulerSigmas(steps: i64, shift: f64): Vec<f64> {
+    const low = shifted(0.001, shift);
+    let out: Vec<f64> = [];
+    for (const i of range(0, steps)) {
+        out.push(shifted(steps === 1 ? 1.0 : Math.roundF32(1.0 + (low - 1) * f64(i) / f64(steps - 1)), shift));
+    }
+    out.push(0);
+    return out;
+}
+/** Z-Image's sigmas for `steps` steps, as ComfyUI's simple scheduler takes them from ModelSamplingAuraFlow's table of
+ * 1000 (multiplier 1): step k at t = (1000 - floor(k 1000 / steps)) / 1000 shifted by `shift`, then 0. */
+export function zImageSigmas(steps: i64, shift: f64): Vec<f64> {
+    let out: Vec<f64> = [];
+    for (const k of range(0, steps)) {
+        const t = Math.roundF32(f64(1000 - i64(Math.floor(f64(k) * 1000 / f64(steps)))) / 1000);
+        out.push(shifted(t, shift));
+    }
+    out.push(0);
+    return out;
+}
+/** An Euler step of a flow: x + (next - sigma) v, where x is (ComfyUI's euler). A model that gives minus the velocity
+ * (its denoised sample is x + sigma v, as H3's) takes its step with the two sigmas in turn. */
+export function euler(x: Tensor, v: Tensor, sigma: f64, next: f64): Tensor {
+    const dt = TensorLazy.lazy(placedOn(TensorCore.scalar(next - sigma), x.gpu()));
+    return TensorLazy.lazy(x).add(TensorLazy.lazy(v).mul(dt)).eval();
+}
+/** The second-order RES multistep solver (arXiv 2308.02157; ComfyUI's res_multistep at eta 0, WanGP's
+ * _res_multistep_coefficients) over the sigmas `values`: for each step the weights of the sample, of the denoised
+ * sample and of the step before's denoised sample (resStep). A first step, and the last (to sigma 0), are Euler's:
+ * the weights next / sigma, 1 - next / sigma and 0. */
+export function resCoefficients(values: Vec<f64>): Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []; let older = 0.0; let any = false;
+    for (const i of range(0, values.length - 1)) {
+        const s = values[i]; const next = values[i + 1];
+        if (!any || next === 0) { const ratio = next / s; out.push([ratio, 1 - ratio, 0]); }
+        else {
+            const t = -Math.log(s); const h = -Math.log(next) - t;
+            const c2 = (-Math.log(values[i - 1]) + Math.log(older)) / h;
+            const phi1 = Math.expm1(-h) / -h; const phi2 = (phi1 - 1) / -h;
+            out.push([Math.exp(-h), h * (phi1 - phi2 / c2), h * phi2 / c2]);
+        }
+        older = next; any = true;
+    }
+    return out;
+}
+/** A step of resCoefficients, where x is: c[0] x + c[1] denoised + c[2] `before` (the step before's denoised sample;
+ * none for a first step). */
+export function resStep(x: Tensor, denoised: Tensor, before: Vec<Tensor>, c: Vec<f64>): Tensor {
+    const at = (v: f64): Lazy => TensorLazy.lazy(placedOn(TensorCore.full([1], v), x.gpu()));
+    let y = TensorLazy.lazy(x).mul(at(c[0])).add(TensorLazy.lazy(denoised).mul(at(c[1])));
+    if (c[2] !== 0 && before.length > 0) { y = y.add(TensorLazy.lazy(before[0]).mul(at(c[2]))); }
+    return y.eval();
+}
+/** DCW (arXiv 2604.16044, as ACE-Step's sampler applies it): the sample x after a step ([rows, channels], rows in
+ * time) pushed away from the step's denoised sample y in the bands of a one-level Haar transform along the rows:
+ * the low band by `low` times its difference, the high band by `high` times its. An odd last row pairs with zeros. */
+export function waveletCorrected(x: Tensor, y: Tensor, low: f64, high: f64): Tensor {
+    if (low === 0 && high === 0) { return x; }
+    const a = x.cast(TensorCore.F32); const b = y.cast(TensorCore.F32);
+    const bands = placedOn(TensorCore.fromData([2], [low, high]), x.gpu());
+    return eachRun(CORRECTED, room(a, a.shape), [a, b, bands], [f64(x.shape[0]), f64(x.shape[1])]).cast(x.dtype());
+}
+/** Element (row, channel) of waveletCorrected (bindings 1: x, 2: y, 3: low and high). Args: rows, channels. */
+const CORRECTED = kernel((p, a): void => {
+    const rows = i64(a[0]); const channels = i64(a[1]); const x = p.read(1, [ELEMENTS]); const y = p.read(2, [ELEMENTS]);
+    const bands = p.read(3, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const low = bands.gather(p.integer(0)); const high = bands.gather(p.integer(1));
+        const row = e.div(p.integer(channels)); const ch = e.rem(p.integer(channels));
+        const odd = row.rem(p.integer(2)); const first = row.sub(odd);
+        const at0 = first.mul(p.integer(channels)).add(ch); const at1 = at0.add(p.integer(channels));
+        const d0 = x.gather(at0).sub(y.gather(at0));
+        const has = first.add(p.integer(1)).lt(p.integer(rows));
+        const d1 = has.select(x.gather(has.select(at1, at0)).sub(y.gather(has.select(at1, at0))), p.k(0.0));
+        const mean = d0.add(d1).mul(low).mul(p.k(0.5)); const half = d0.sub(d1).mul(high).mul(p.k(0.5));
+        return x.gather(e).add(mean).add(odd.eq(p.integer(1)).select(half.mul(p.k(-1.0)), half));
+    }, Tile.I64);
+});

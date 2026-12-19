@@ -1,0 +1,2193 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Who may do what: roles with SCRAM-SHA-256 verifiers (never a password), memberships, each
+// table's owner and grants, and row-level security policies. All of it is catalog objects
+// (Engine.setObject), so it commits, replicates and recovers with the tables it guards, and a
+// change clears every session's cached plans as other catalog changes do.
+import * as Security from "vok/security";
+import {base64Encode, base64Decode, characterList, hexDecode, wholeOf, parseI64} from "vok/text";
+import {sha256, hmacSha256, pbkdf2Sha256, equal} from "vok/crypto";
+import {Engine, Tx} from "../../core/engine.vok";
+import {DbError, dbError, ErrorKind, QueryErrorKind, detailed, hinted} from "@vok/model/error";
+import {TIMESTAMPTZ} from "@vok/model/value";
+import {temporalOfText} from "@vok/model/sql/types/types";
+import {gucTable} from "@vok/model/sql/catalog/gucs";
+import {Statement} from "@vok/model/sql/ast";
+import {systemTable, KV_RELATION} from "../../core/catalogrecord.vok";
+import {systemColumn} from "./keys.vok";
+import {routinesOf, signature, typesKey, shownTypes} from "@vok/model/sql/catalog/routine";
+import {scalar} from "../functions/func.vok";
+import * as O5 from "../../ora/o5logon.vok";
+
+/** Native records stay under trusted APIs even when SQL grants or views name them. */
+export function nativeTableAccess(roles: Vec<string>, table: string): bool throws DbError {
+    if (roles.length > 0 && systemTable(table)) {
+        throw denied(`native system relation requires superuser: ${table}`);
+    }
+    return true;
+}
+
+/** A role: whether it may log in, bypasses every check (superuser), may manage roles, its
+ * verifier ("" without a password) and the roles it is a member of. `attributes`: the catalog-only options as
+ * "key=value" lines (inherit, createdb, replication, bypassrls, connlimit, validuntil). */
+export type Role = {
+    name: string;
+    login: bool;
+    superuser: bool;
+    createrole: bool;
+    verifier: string;
+    oracle: string;
+    member: Vec<string>;
+    attributes: string;
+};
+
+export function newRole(name: string): Role {
+    return {
+        name: name,
+        login: false,
+        superuser: false,
+        createrole: false,
+        verifier: "",
+        oracle: "",
+        member: [],
+        attributes: ""
+    };
+}
+/** The bootstrap superuser, as initdb names it: a login with no role of its own runs as it, and it exists as a role
+ * (GRANT x TO postgres) before any statement stores it. */
+export const BOOTSTRAP = "postgres";
+
+/** PostgreSQL's predefined roles: each exists with no attributes until it is granted. */
+const PREDEFINED = "pg_database_owner pg_read_all_data pg_write_all_data pg_monitor pg_read_all_settings pg_read_all_stats pg_stat_scan_tables pg_read_server_files pg_write_server_files pg_execute_server_program pg_signal_backend pg_checkpoint pg_use_reserved_connections pg_create_subscription";
+/** Whether `name` is a predefined role (pg_monitor, pg_database_owner, ...). */
+export function predefinedRole(name: string): bool {
+    return name.startsWith("pg_") && ` ${PREDEFINED} `.includes(` ${name} `);
+}
+/** The role `name` as `tx` sees it. */
+export function roleOf(e: Engine, tx: Tx, name: string): Option<Role> {
+    const text = e.objectIn(tx, "role", name);
+    if (text !== undefined) { return roleFromText(name, text); } else {
+        if (name === BOOTSTRAP) {
+            let r = new Role(name);
+            r.login = true;
+            r.superuser = true;
+            r.createrole = true;
+            return r;
+        }
+        if (predefinedRole(name)) { return new Role(name); }
+        return undefined;
+    }
+}
+/** The role `name` stored as `text` (roleText). */
+export function roleFromText(name: string, text: string): Role {
+    let r = new Role(name);
+    for (const line of text.split("\n")) {
+        const at = line.byteIndexOf("=");
+        if (at < 0) { continue; }
+        const k = line.byteSlice(0, at); const v = line.byteSlice(at + 1, line.byteLength);
+        if (k === "login") { r.login = v === "1"; }
+        else if (k === "super") { r.superuser = v === "1"; }
+        else if (k === "createrole") { r.createrole = v === "1"; }
+        else if (k === "verifier") { r.verifier = v; }
+        else if (k === "oracle") { r.oracle = v; }
+        else if (k === "member") { for (const m of v.split(",")) { if (m !== "") { r.member.push(m); } } }
+        else { r.attributes = attributeSet(r.attributes, k, v); }
+    }
+    return r;
+}
+/** Every stored role's text by name, as committed (what logins on any thread check). */
+export function roleTexts(e: Engine): Map<string, string> {
+    let m = new Map<string, string>();
+    for (const n of e.objectNames("role")) {
+        const t = e.object("role", n);
+        if (t !== undefined) { m.set(n, t); }
+    }
+    return m;
+}
+/** The committed ACL record of the view of the KV server's keys, when it has one, by its name (what RESP sessions check,
+ * relationGranted). */
+export function kvAccessTexts(e: Engine): Map<string, string> {
+    let m = new Map<string, string>();
+    const t = e.object("acl", KV_RELATION);
+    if (t !== undefined) { m.set(KV_RELATION, t); }
+    return m;
+}
+/** A flag as "1" or "0" in stored option text. */
+export function bit(b: bool): string { return b ? "1" : "0"; }
+export function roleText(r: Role): string {
+    let m = r.member.join(",");
+    return `login=${bit(
+        r.login
+    )}\nsuper=${bit(
+        r.superuser
+    )}\ncreaterole=${bit(
+        r.createrole
+    )}\nverifier=${r.verifier}\noracle=${r.oracle}\nmember=${m}\n${r.attributes}`;
+}
+/** `user`, every role it is a member of (through members of members), and PUBLIC. */
+export function rolesOf(e: Engine, tx: Tx, user: string): Vec<string> { return rolesThrough(e, tx, user, "noinherit"); }
+/** The roles `user` may SET ROLE to: memberships granted WITH SET FALSE are not followed. */
+export function settableRoles(e: Engine, tx: Tx, user: string): Vec<string> {
+    return rolesThrough(e, tx, user, "noset");
+}
+/** USER and the roles its memberships reach by ROLE (a role by its name), past none listed in the member's attribute
+ * OFF: the one closure of every privilege check (SQL, has_table_privilege, RESP). */
+function reached<F>(role: F, user: string, off: string): Vec<string> {
+    let out: Vec<string> = [user];
+    let i: i64 = 0;
+    while (i < out.length) {
+        const r: Option<Role> = role(out[i]);
+        if (r !== undefined) {
+            const skipped = roleAttribute(r, off, "");
+            for (const m of r.member) {
+                if (listHas(skipped, m)) { continue; }
+                if (!out.includes(m)) { out.push(m); }
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+/** `user` and the roles its memberships reach, past none listed in the member's attribute `off`, and PUBLIC. */
+function rolesThrough(e: Engine, tx: Tx, user: string, off: string): Vec<string> {
+    let out = reached((name: string): Option<Role> => { return roleOf(e, tx, name); }, user, off);
+    // The database owner and the roles it reaches are pg_database_owner too.
+    const dbOwner = e.objectIn(tx, "database owner", "owner") ?? "";
+    if (dbOwner !== "" && out.includes(dbOwner) && !out.includes("pg_database_owner")) {
+        out.push("pg_database_owner");
+    }
+    out.push("public");
+    return out;
+}
+
+// ---- SCRAM-SHA-256 (RFC 5802, 7677) -------------------------------------------------------------
+
+/** A stored SCRAM verifier: what proves a password without holding it. */
+export type Scram = { iterations: i64; salt: bytes; stored: bytes; server: bytes; };
+
+/** PostgreSQL's verifier text, SCRAM-SHA-256$iterations:salt$StoredKey:ServerKey. */
+export function scramVerifier(password: string, salt: bytes, iterations: i64): string {
+    const salted = pbkdf2Sha256(utf8(password), salt, iterations, 32);
+    const clientKey = hmacSha256(salted, utf8("Client Key"));
+    const serverKey = hmacSha256(salted, utf8("Server Key"));
+    return "SCRAM-SHA-256$" + `${iterations}` + ":" + base64Encode(
+        salt
+    ) + "$" + base64Encode(
+        sha256(clientKey)
+    ) + ":" + base64Encode(
+        serverKey
+    );
+}
+export function parseVerifier(v: string): Option<Scram> {
+    if (!v.startsWith("SCRAM-SHA-256$")) { return undefined; }
+    const parts = v.byteSlice(14, v.byteLength).split("$");
+    if (parts.length !== 2) { return undefined; }
+    const a = parts[0].split(":"); const b = parts[1].split(":");
+    if (a.length !== 2 || b.length !== 2) { return undefined; }
+    const counted = wholeOf(a[0], 2147483647);
+    if (counted === undefined) { return undefined; }
+    const iterations = counted;
+    const salt = base64Decode(a[1]);
+    if (salt !== undefined) {
+        const stored = base64Decode(b[0]);
+        if (stored !== undefined) {
+            const server = base64Decode(b[1]);
+            if (server !== undefined) {
+                if (iterations < 1 || stored.length !== 32 || server.length !== 32) {
+                    return undefined;
+                }
+                return { iterations: iterations, salt: salt, stored: stored, server: server };
+            }
+        }
+    }
+    return undefined;
+}
+/** Whether `proof` (ClientKey XOR HMAC(StoredKey, AuthMessage)) proves the password. */
+export function scramProves(s: Scram, authMessage: string, proof: bytes): bool {
+    if (proof.length !== 32) { return false; }
+    const signature = hmacSha256(s.stored, utf8(authMessage));
+    let key = b"";
+    for (const i of range(0, 32)) { key.push(proof[i] ^ signature[i]); }
+    return equal(sha256(key), s.stored);
+}
+/** The server's signature the client checks: HMAC(ServerKey, AuthMessage). */
+export function scramSignature(s: Scram, authMessage: string): bytes { return hmacSha256(s.server, utf8(authMessage)); }
+
+// ---- table privileges ---------------------------------------------------------------------------
+
+/** A table's owner ("" for the bootstrap superuser), whether row-level security is enabled
+ * (`force`: for its owner too), and each grantee's privileges as PostgreSQL's letters
+ * (r SELECT, a INSERT, w UPDATE, d DELETE, D TRUNCATE, x REFERENCES, t TRIGGER). */
+export type Acl = {
+    target: Security.ResourceRef;
+    owner: string;
+    rls: bool;
+    force: bool;
+    grantees: Vec<string>;
+    letters: Vec<string>;
+};
+
+const ALL_PRIVILEGES = "arwdDxt";
+/** The one-byte letters of `s`. */
+
+export function aclOf(e: Engine, tx: Tx, table: string): Acl {
+    return objectAcl(e, tx, "acl", table);
+}
+/** Decode the same ownership record for SQL objects in distinct catalog namespaces. */
+export function objectAcl(e: Engine, tx: Tx, kind: string, name: string): Acl {
+    return aclParsed(kind, name, e.objectIn(tx, kind, name));
+}
+/** The ACL record `stored` of object `name` of catalog namespace `kind`. */
+export function aclParsed(kind: string, name: string, stored: Option<string>): Acl {
+    // A table is the "acl" record of the catalog; other kinds keep their catalog namespace as the target type.
+    let resource = kind; if (kind === "acl") { resource = "table"; }
+    let a: Acl = {
+        target: { space: "sql", type: resource, key: name },
+        owner: "",
+        rls: false,
+        force: false,
+        grantees: [],
+        letters: []
+    };
+    const text = stored;
+    if (text !== undefined) {
+        for (const line of text.split("\n")) {
+            const at = line.byteIndexOf("\t");
+            if (at < 0) { continue; }
+            const k = line.byteSlice(0, at); const v = line.byteSlice(at + 1, line.byteLength);
+            if (k === "\u0001owner") { a.owner = v; }
+            else if (k === "\u0001rls") { a.rls = true; a.force = v === "force"; }
+            else { a.grantees.push(k); a.letters.push(v); }
+        }
+    }
+    return a;
+}
+export function aclText(a: Acl): string {
+    let t = `\u0001owner\t${a.owner}\n`;
+    if (a.rls) { if (a.force) { t += "\u0001rls\tforce\n"; } else { t += "\u0001rls\ton\n"; } }
+    for (const i of range(0, a.grantees.length)) {
+        if (a.letters[i] !== "") { t += `${a.grantees[i]}\t${a.letters[i]}\n`; }
+    }
+    return t;
+}
+/** The letters of GRANT's privilege words, or the word it does not know.
+ * The privilege letters of GRANT or REVOKE list TEXT ("p1,p2"; ALL is every letter of ALL), each one allowed on
+ * objects of kind LABEL (0LP01 otherwise). */
+function grantedLetters(text: string, all: string, label: string): string throws DbError {
+    let letters = "";
+    for (const w of text.split(",")) {
+        if (w === "") { continue; }
+        let l = all;
+        if (w !== "all" && w !== "all privileges") {
+            try { l = privilegeLetters([w]); } catch (x) {
+                throw dbError(ErrorKind.syntax(), `unrecognized privilege type "${x}"`);
+            }
+        }
+        for (const c of characterList(l)) {
+            if (!all.includes(c)) {
+                throw dbError(
+                    { kind: "query", cause: QueryErrorKind.invalid_role_grant() },
+                    `invalid privilege type ${w.toUpperCase()} for ${label}`
+                );
+            }
+        }
+        letters += l;
+    }
+    return letters;
+}
+function privilegeLetters(words: Vec<string>): string throws string {
+    let out = "";
+    for (const w of words) {
+        let l = "";
+        if (w === "all" || w === "all privileges") { l = ALL_PRIVILEGES; }
+        else if (w === "select") {
+            l = "r";
+        } else if (w === "insert") {
+            l = "a";
+        } else if (w === "update") {
+            l = "w";
+        }
+        else if (w === "delete") {
+            l = "d";
+        } else if (w === "truncate") {
+            l = "D";
+        } else if (w === "references") {
+            l = "x";
+        } else if (w === "trigger") {
+            l = "t";
+        }
+        else if (w === "usage") {
+            l = "U";
+        } else if (w === "execute") {
+            l = "X";
+        } else if (w === "create") {
+            l = "C";
+        }
+        else { throw w; }
+        for (const c of characterList(l)) { if (!out.includes(c)) { out += c; } }
+    }
+    return out;
+}
+/** PostgreSQL letters are independent privileges, not a role ladder. Retain
+ * the catalog wire format and translate each privilege to its own target.
+ * Only Security.decide authorizes; a DELETE grant cannot imply SELECT. */
+function privilegeRole(letter: string): Security.Role {
+    if (letter === "r") { return { kind: "viewer" }; }
+    if (letter === "d" || letter === "D") { return { kind: "manager" }; }
+    return { kind: "editor" }; // a INSERT, w UPDATE, x REFERENCES, t TRIGGER
+}
+export function Acl.grant(self: mut Acl, grantee: string, letters: string): void {
+    for (const at of range(0, self.grantees.length)) {
+        if (self.grantees[at] === grantee) {
+            for (const letter of characterList(letters)) {
+                if (!self.letters[at].includes(letter)) { self.letters[at] += letter; }
+            }
+            return;
+        }
+    }
+    self.grantees.push(grantee); self.letters.push(letters);
+}
+export function Acl.revoke(self: mut Acl, grantee: string, letters: string): void {
+    for (const at of range(0, self.grantees.length)) {
+        if (self.grantees[at] === grantee) {
+            let kept = "";
+            for (const letter of characterList(self.letters[at])) { if (!letters.includes(letter)) { kept += letter; } }
+            self.letters[at] = kept;
+        }
+    }
+}
+export function Acl.allows(self: Acl, roles: Vec<string>, letter: string): bool {
+    if (letter === "") { return false; }
+    // pg_read_all_data reads every table; pg_write_all_data inserts, updates and deletes in every one.
+    if (self.target.type === "table") {
+        for (const role of roles) {
+            if (
+                (role === "pg_read_all_data" && letter === "r")
+                    || (role === "pg_write_all_data" && (letter === "a" || letter === "w" || letter === "d"))
+            ) {
+                return true;
+            }
+        }
+    }
+    const target: Security.ResourceRef = {
+        space: self.target.space, type: `${self.target.type}:${letter}`, key: self.target.key
+    };
+    const needed = privilegeRole(letter);
+    let grants: Vec<Security.Grant>= [];
+    if (self.owner !== "") {
+        grants.push(
+            { principal: { kind: "person", id: self.owner }, target, role: { kind: "owner" }, expires: 0 }
+        );
+    }
+    for (const at of range(0, self.grantees.length)) {
+        for (const offered of characterList(self.letters[at])) {
+            if (offered === letter) {
+                grants.push(
+                    { principal: { kind: "person", id: self.grantees[at] }, target, role: needed, expires: 0 }
+                );
+            }
+        }
+    }
+    for (const role of roles) {
+        if (Security.decide({ kind: "person", id: role }, [target], grants, needed, 0).allowed) { return true; }
+    }
+    return false;
+}
+/** The grants on column `column` ("" for any column) as grants on a table: a column grant is kept as grantee
+ * "role\u0002column". */
+function columnAcl(a: Acl, column: string): Acl {
+    let c = a; c.owner = ""; c.grantees = []; c.letters = [];
+    for (const i of range(0, a.grantees.length)) {
+        const at = a.grantees[i].byteIndexOf("\u0002"); if (at < 0) { continue; }
+        const col = a.grantees[i].byteSlice(at + 1, a.grantees[i].byteLength);
+        if (column === "" || col === column) {
+            c.grantees.push(a.grantees[i].byteSlice(0, at));
+            c.letters.push(a.letters[i]);
+        }
+    }
+    return c;
+}
+/** The grants WITH GRANT OPTION as grants on a table: one is kept as grantee "role\u0003". */
+function grantOptions(a: Acl): Acl {
+    let c = a; c.owner = ""; c.grantees = []; c.letters = [];
+    for (const i of range(0, a.grantees.length)) {
+        if (a.grantees[i].endsWith("\u0003")) {
+            c.grantees.push(a.grantees[i].byteSlice(0, a.grantees[i].byteLength - 1));
+            c.letters.push(a.letters[i]);
+        }
+    }
+    return c;
+}
+/** Whether `roles` hold privilege `letter` on column `column`: on the table, or on that column. */
+export function Acl.allowsColumn(self: Acl, roles: Vec<string>, letter: string, column: string): bool {
+    if (self.allows(roles, letter)) { return true; }
+    return columnAcl(self, column.toLowerCase()).allows(roles, letter);
+}
+/** Whether `roles` hold privilege `letter` on some column of the table. */
+export function Acl.anyColumn(self: Acl, roles: Vec<string>, letter: string): bool {
+    return columnAcl(self, "").allows(roles, letter);
+}
+/** Ok when `roles` hold privilege `letter` on each of `columns` (on the table, or column by column). */
+export function permitColumns(
+    e: Engine, tx: Tx, roles: Vec<string>, table: string, letter: string, columns: Vec<string>
+): bool throws DbError {
+    nativeTableAccess(roles, table);
+    if (roles.length === 0) { return true; }
+    const a = aclOf(e, tx, table);
+    if (a.allows(roles, letter)) { return true; }
+    if (columns.length > 0 && a.anyColumn(roles, letter)) {
+        let all = true; for (const c of columns) { if (!a.allowsColumn(roles, letter, c)) { all = false; } }
+        if (all) { return true; }
+    }
+    throw denied(`permission denied for table ${table}`);
+}
+export function Acl.owns(self: Acl, roles: Vec<string>): bool {
+    if (self.owner === "") { return false; }
+    const target: Security.ResourceRef = {
+        space: self.target.space, type: `${self.target.type}:owner`, key: self.target.key
+    };
+    const grants = [
+        (
+            { principal: { kind: "person", id: self.owner }, target, role: { kind: "owner" }, expires: 0 }
+            satisfies Security.Grant
+        )
+    ];
+    for (const role of roles) {
+        if (Security.decide({ kind: "person", id: role }, [target], grants, { kind: "manager" }, 0).allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- row-level security ---------------------------------------------------------------------------
+
+/** A policy: the commands it covers (all, select, insert, update, delete), the roles it applies
+ * to (public for every role), whether it is restrictive (ANDed) rather than permissive (ORed),
+ * and the SQL text of USING and WITH CHECK ("" when absent). */
+export type RowPolicy = {
+    name: string;
+    command: string;
+    roles: Vec<string>;
+    restrictive: bool;
+    using: string;
+    check: string;
+};
+
+// Fields end with SEP, policies with END: a field may be empty, so a doubled SEP cannot end a policy.
+const SEP = "\u0002";
+const END = "\u0003";
+export function policiesFromText(text: string): Vec<RowPolicy> {
+    let out: Vec<RowPolicy> = [];
+    for (const block of text.split(END)) {
+        const f = block.split(SEP);
+        if (f.length !== 6) { continue; }
+        let roles: Vec<string> = []; for (const r of f[2].split(",")) { if (r !== "") { roles.push(r); } }
+        out.push(
+            { name: f[0], command: f[1], roles: roles, restrictive: f[3] === "1", using: f[4], check: f[5] }
+        );
+    }
+    return out;
+}
+export function policiesOf(e: Engine, tx: Tx, table: string): Vec<RowPolicy> {
+    const text = e.objectIn(tx, "policy", table);
+    if (text !== undefined) { return policiesFromText(text); }
+    return [];
+}
+export function policiesText(ps: Vec<RowPolicy>): string {
+    let t = "";
+    for (const p of ps) {
+        if (t !== "") { t += END; }
+        let roles = p.roles.join(",");
+        t += p.name + SEP + p.command + SEP + roles + SEP + bit(p.restrictive) + SEP + p.using + SEP + p.check;
+    }
+    return t;
+}
+/** The USING (or, with `check`, WITH CHECK, which defaults to USING) condition `roles` see for
+ * `command` on a table with row-level security: permissive policies ORed, then restrictive ones
+ * ANDed; "false" when no permissive policy applies (no rows, as PostgreSQL). */
+export function policyCondition(ps: Vec<RowPolicy>, roles: Vec<string>, command: string, check: bool): string {
+    let any = ""; let all = "";
+    for (const p of ps) {
+        if (p.command !== "all" && p.command !== command) { continue; }
+        let applies = false;
+        for (const r of p.roles) { for (const x of roles) { if (r === x) { applies = true; } } }
+        if (!applies) { continue; }
+        let cond = p.using;
+        if (check && p.check !== "") { cond = p.check; }
+        if (cond === "") { cond = "true"; }
+        if (p.restrictive) { if (all !== "") { all += " AND "; } all += `(${cond})`; }
+        else { if (any !== "") { any += " OR "; } any += `(${cond})`; }
+    }
+    if (any === "") { return "false"; }
+    if (all === "") { return `(${any})`; }
+    return `(${any}) AND ${all}`;
+}
+
+// ---- statements ---------------------------------------------------------------------------------
+// `roles` is rolesOf the session's current role, empty for a superuser (every check passes).
+
+/** A permission error (42501) with MESSAGE. */
+export function denied(message: string): DbError { return dbError({ kind: "permission" }, message); }
+function noRole(name: string): DbError {
+    return dbError({ kind: "missing_object" }, `role "${name}" does not exist`);
+}
+/** Whether the session's user, or a role it is a member of, holds `role` WITH ADMIN OPTION (the "admin" attribute). */
+function adminOn(e: Engine, tx: Tx, roles: Vec<string>, role: string): bool {
+    if (roles.length === 0) { return true; }
+    if (superRole(e, tx, roles)) { return true; }
+    for (const x of rolesOf(e, tx, roles[0])) {
+        const r = roleOf(e, tx, x);
+        if (r !== undefined) {
+            for (const a of roleAttribute(r, "admin", "").split(",")) { if (a === role) { return true; } }
+        }
+    }
+    return false;
+}
+/** Whether comma list `list` holds `name`. */
+function listHas(list: string, name: string): bool {
+    for (const x of list.split(",")) { if (x === name) { return true; } }
+    return false;
+}
+/** The comma-separated `list` with `name` in it (`on`) or out of it. */
+function listWith(list: string, name: string, on: bool): string {
+    let out = "";
+    for (const x of list.split(",")) { if (x !== "" && x !== name) { if (out !== "") { out += ","; } out += x; } }
+    if (on) { if (out !== "") { out += ","; } out += name; }
+    return out;
+}
+/** Comma list `list` of "role:grantor" pairs with `role` granted by `grantor`, or without it when `grantor` is "". */
+function grantorsWith(list: string, role: string, grantor: string): string {
+    let out = "";
+    for (const x of list.split(",")) {
+        if (x !== "" && !x.startsWith(`${role}:`)) { if (out !== "") { out += ","; } out += x; }
+    }
+    if (grantor !== "") { if (out !== "") { out += ","; } out += `${role}:${grantor}`; }
+    return out;
+}
+/** Who granted membership in `role` to `r` (pg_auth_members.grantor). */
+export function grantorOf(r: Role, role: string): string {
+    for (const x of roleAttribute(r, "grantors", "").split(",")) {
+        if (x.startsWith(`${role}:`)) { return x.byteSlice(role.byteLength + 1, x.byteLength); }
+    }
+    return BOOTSTRAP;
+}
+/** The role among the current one and those it is a member of that holds ADMIN OPTION on `role`. */
+function adminVia(e: Engine, tx: Tx, roles: Vec<string>, role: string): string {
+    if (roles.length === 0) { return BOOTSTRAP; }
+    for (const x of rolesOf(e, tx, roles[0])) {
+        const r = roleOf(e, tx, x);
+        if (r !== undefined) { if (listHas(roleAttribute(r, "admin", ""), role)) { return x; } }
+    }
+    return roles[0];
+}
+/** Whether no membership in `role` was granted by `grantor`; with `cascade`, those memberships (and theirs) go instead. */
+function revokeDependents(e: Engine, tx: mut Tx, role: string, grantor: string, cascade: bool): bool {
+    for (const h of e.objectNamesIn(tx, "role")) {
+        const t = e.objectIn(tx, "role", h) ?? ""; if (t === "" || h === grantor) { continue; }
+        let r = roleFromText(h, t);
+        if (!r.member.includes(role) || grantorOf(r, role) !== grantor) { continue; }
+        if (!cascade) { return false; }
+        if (!revokeDependents(e, tx, role, h, true)) { return false; }
+        let kept: Vec<string> = []; for (const x of r.member) { if (x !== role) { kept.push(x); } } r.member = kept;
+        r.attributes = attributeSet(r.attributes, "grantors", grantorsWith(roleAttribute(r, "grantors", ""), role, ""));
+        r.attributes = attributeSet(r.attributes, "admin", listWith(roleAttribute(r, "admin", ""), role, false));
+        e.setObject(tx, "role", h, roleText(r));
+    }
+    return true;
+}
+/** Whether the session's role is a superuser (no role set is the bootstrap superuser). */
+function superRole(e: Engine, tx: Tx, roles: Vec<string>): bool {
+    if (roles.length === 0) { return true; }
+    const r = roleOf(e, tx, roles[0]);
+    if (r !== undefined) { return r.superuser; } else { return false; }
+}
+/** Whether options TEXT set CREATEDB, REPLICATION or BYPASSRLS that the session's role does not hold: only a role with
+ * the attribute gives or takes it away (PostgreSQL 16). */
+function attributeDenied(e: Engine, tx: Tx, text: string, roles: Vec<string>): bool {
+    if (superRole(e, tx, roles)) { return false; }
+    for (const line of text.split("\n")) {
+        const at = line.byteIndexOf("="); if (at < 0) { continue; }
+        const k = line.byteSlice(0, at);
+        if (k !== "createdb" && k !== "replication" && k !== "bypassrls") { continue; }
+        const r = roleOf(e, tx, roles[0]);
+        if (r !== undefined) { if (roleAttribute(r, k, "") !== "1") { return true; } } else { return true; }
+    }
+    return false;
+}
+/** Whether the current role may create, change and drop roles (CREATEROLE). */
+function managesRoles(e: Engine, tx: Tx, roles: Vec<string>): bool {
+    if (roles.length === 0) { return true; }
+    const r = roleOf(e, tx, roles[0]);
+    if (r !== undefined) { return r.createrole; } else { return false; }
+}
+/** Whether parameter `param` (lowercased GUC name) requires superuser privileges to set via ALTER ROLE ... SET. */
+function restrictedRoleGuc(param: string): bool {
+    if (
+        param.startsWith("pgml.")
+            || param.startsWith("vokdb.")
+            || param.startsWith("host.")
+            || param.startsWith("server.")
+            || param === "role"
+            || param === "session_authorization"
+            || param === "is_superuser"
+            || param === "allow_system_table_mods"
+            || param === "session_replication_role"
+    ) {
+        return true;
+    }
+    for (const g of gucTable()) {
+        if (g.name.toLowerCase() === param) { return g.context !== "user"; }
+    }
+    return false;
+}
+/** Applies CREATE or ALTER ROLE options (Parser.roleOptions); `salt` for a new verifier. Only a
+ * superuser grants SUPERUSER. */
+function applyOptions(
+    e: Engine, tx: Tx, r: mut Role, options: string, roles: Vec<string>, salt: bytes
+): bool throws DbError {
+    const isSuper = superRole(e, tx, roles);
+    for (const line of options.split("\n")) {
+        const at = line.byteIndexOf("=");
+        if (at < 0) { continue; }
+        const k = line.byteSlice(0, at); const v = line.byteSlice(at + 1, line.byteLength);
+        if (k === "login") { r.login = v === "1"; }
+        else if (k === "superuser") {
+            if (!isSuper) { throw denied("must be superuser to change the SUPERUSER attribute"); }
+            r.superuser = v === "1";
+        }
+        else if (k === "createrole") { r.createrole = v === "1"; }
+        else if (
+            k === "inherit"
+                || k === "createdb"
+                || k === "replication"
+                || k === "bypassrls"
+                || k === "connlimit"
+                || k === "validuntil"
+        ) {
+            r.attributes = attributeSet(r.attributes, k, v);
+        }
+        else if (k.startsWith("config.")) {
+            const param = k.byteSlice(7, k.byteLength).toLowerCase();
+            if (!isSuper && restrictedRoleGuc(param)) {
+                throw denied(`permission denied to set parameter "${param}"`);
+            }
+            r.attributes = attributeSet(r.attributes, k, v);
+            if (v === "\u0000") { r.attributes = r.attributes.replaceAll(`${k}=\u0000\n`, ""); }
+        }
+        else if (k === "password") {
+            if (v === "\u0000") { r.verifier = ""; r.oracle = ""; }
+            else if (v.startsWith("SCRAM-SHA-256$") && parseVerifier(v) !== undefined) {
+                r.verifier = v;
+                r.oracle = "";
+            } // A verifier cannot give Oracle's.
+            else { r.verifier = scramVerifier(v, salt, 4096); r.oracle = O5.verifier(v, salt.slice(0, 16)); }
+        }
+        else if (k === "inrole") {
+            for (const m of v.split(",")) {
+                if (roleOf(e, tx, m) === undefined) { throw noRole(m); }
+                let has = false; for (const x of r.member) { if (x === m) { has = true; } }
+                if (!has) { r.member.push(m); }
+            }
+        }
+    }
+    return true;
+}
+export function createRole(
+    e: Engine, tx: mut Tx, s: Statement, roles: Vec<string>, salt: bytes
+): bool throws DbError {
+    if (!managesRoles(e, tx, roles)) { throw denied("permission denied to create role"); }
+    if (attributeDenied(e, tx, s.text, roles)) { throw denied("permission denied to create role"); }
+    const isSuper = superRole(e, tx, roles);
+    for (const line of s.text.split("\n")) {
+        const at = line.byteIndexOf("="); if (at < 0) { continue; }
+        const k = line.byteSlice(0, at);
+        for (const m of line.byteSlice(at + 1, line.byteLength).split(",")) {
+            if (k === "inrole" && m === "pg_database_owner") {
+                throw dbError({ kind: "internal" }, "role \"pg_database_owner\" cannot have explicit members");
+            }
+            if (k === "inrole" && roleOf(e, tx, m) !== undefined && !adminOn(e, tx, roles, m)) {
+                throw denied(`permission denied to grant role "${m}"`);
+            }
+            if ((k === "members" || k === "admins") && m === s.name) {
+                throw dbError(
+                    { kind: "query", cause: { kind: "invalid_role_grant" } },
+                    `role "${m}" is a member of role "${m}"`
+                );
+            }
+            if ((k === "members" || k === "admins") && m === "pg_database_owner") {
+                throw dbError(
+                    { kind: "query", cause: { kind: "invalid_role_grant" } },
+                    "role \"pg_database_owner\" cannot be a member of any role"
+                );
+            }
+            if ((k === "members" || k === "admins") && roleOf(e, tx, m) !== undefined && !isSuper && !adminOn(e, tx, roles, m)) {
+                throw denied(`permission denied to grant role "${s.name}" to "${m}"`);
+            }
+        }
+    }
+    if (s.name === "public" || s.name === "none") {
+        throw dbError({ kind: "reserved_name" }, `role name "${s.name}" is reserved`);
+    }
+    if (roleOf(e, tx, s.name) !== undefined) {
+        throw dbError({ kind: "duplicate_object" }, `role "${s.name}" already exists`);
+    }
+    let r = new Role(s.name);
+    applyOptions(e, tx, r, s.text, roles, salt);
+    e.setObject(tx, "role", s.name, roleText(r));
+    // ROLE, USER and ADMIN: the roles named become members of the new one.
+    for (const line of s.text.split("\n")) {
+        if (!line.startsWith("members=") && !line.startsWith("admins=")) { continue; }
+        const admin = line.startsWith("admins=");
+        for (const m of line.byteSlice(line.byteIndexOf("=") + 1, line.byteLength).split(",")) {
+            const x = roleOf(e, tx, m);
+            if (x !== undefined) {
+                let mr = x;
+                let has = false;
+                for (const y of mr.member) { if (y === s.name) { has = true; } }
+                if (!has) { mr.member.push(s.name); }
+                if (admin) {
+                    mr.attributes = attributeSet(
+                        mr.attributes, "admin", listWith(roleAttribute(mr, "admin", ""), s.name, true)
+                    );
+                }
+                e.setObject(tx, "role", m, roleText(mr));
+            } else { throw noRole(m); }
+        }
+    }
+    // A role manager that is not a superuser administers the roles it creates (PostgreSQL 16).
+    if (!superRole(e, tx, roles)) {
+        const c0 = roleOf(e, tx, roles[0]);
+        if (c0 !== undefined) {
+            let c = c0;
+            c.attributes = attributeSet(
+                c.attributes, "admin", listWith(roleAttribute(c, "admin", ""), s.name, true)
+            );
+            e.setObject(tx, "role", roles[0], roleText(c));
+        }
+    }
+    return true;
+}
+/** ALTER ROLE: by a role manager, or by a role changing its own password. */
+export function alterRole(e: Engine, tx: mut Tx, s: Statement, roles: Vec<string>, salt: bytes): bool throws DbError {
+    const r0 = roleOf(e, tx, s.name);
+    if (r0 !== undefined) {
+        let r = r0;
+        const own = roles.length > 0 && roles[0] === s.name;
+        if (!managesRoles(e, tx, roles)) {
+            let onlyPassword = s.action === "";
+            for (const line of s.text.split("\n")) {
+                if (line !== "" && !line.startsWith("password=")) { onlyPassword = false; }
+            }
+            if (!own || !onlyPassword) { throw denied("permission denied to alter role"); }
+        }
+        else if (!own && !superRole(e, tx, roles) && !adminOn(e, tx, roles, s.name)) {
+            throw denied(
+                s.action === "rename" ? "permission denied to rename role" : "permission denied to alter role"
+            );
+        }
+        if (attributeDenied(e, tx, s.text, roles) && s.action !== "rename") {
+            throw denied("permission denied to alter role");
+        }
+        if (r.superuser && roles.length > 0) {
+            throw denied("must be superuser to alter superuser roles");
+        }
+        if (s.action === "rename") {
+            if (roleOf(e, tx, s.text) !== undefined) {
+                throw dbError({ kind: "duplicate_object" }, `role "${s.text}" already exists`);
+            }
+            r.name = s.text;
+            e.setObject(tx, "role", s.name, "");
+            e.setObject(tx, "role", s.text, roleText(r));
+            return true;
+        }
+        applyOptions(e, tx, r, s.text, roles, salt);
+        e.setObject(tx, "role", s.name, roleText(r));
+        return true;
+    } else { throw noRole(s.name); }
+}
+/** Whether the object of "owner" record key `key` ("kind\u0001name") still exists: a routine as "name(input types)". */
+function ownedLive(e: Engine, tx: Tx, key: string): bool {
+    const at = key.byteIndexOf("\u0001"); if (at < 0) { return false; }
+    const kind = key.byteSlice(0, at); const name = key.byteSlice(at + 1, key.byteLength);
+    if (kind === "type") {
+        return (e.objectIn(tx, "enum", name) ?? "") !== ""
+            || (e.objectIn(tx, "domain", name) ?? "") !== ""
+            || (e.objectIn(tx, "pg type", name) ?? "") !== "";
+    }
+    if (kind === "function") {
+        const paren = name.byteIndexOf("("); if (paren < 0) { return (e.objectIn(tx, "routine", name) ?? "") !== ""; }
+        const sig = name.byteSlice(paren + 1, name.byteLength - 1);
+        for (const r of routinesOf(e.objectIn(tx, "routine", name.byteSlice(0, paren)) ?? "")) {
+            if (signature(r.params) === sig) { return true; }
+        }
+        return (e.objectIn(tx, "pg aggregate", name.byteSlice(0, paren)) ?? "") !== "";
+    }
+    return (e.objectIn(tx, kind, name) ?? "") !== "";
+}
+/** Whether table, view or sequence `name` of an "acl" record still exists. */
+function relationLive(e: Engine, tx: Tx, name: string): bool {
+    return (e.schemaIn(tx, name) !== undefined)
+        || (e.objectIn(tx, "view", name) ?? "") !== ""
+        || (e.objectIn(tx, "sequence", name) ?? "") !== "";
+}
+/** DROP ROLE: refused while the role owns an object or holds a privilege on one (2BP01), as PostgreSQL. */
+export function dropRole(
+    e: Engine, tx: mut Tx, s: Statement, roles: Vec<string>, notices: mut Vec<string>
+): bool throws DbError {
+    if (!managesRoles(e, tx, roles)) { throw denied("permission denied to drop role"); }
+    let names: Vec<string> = [s.name]; for (const n of s.columns) { names.push(n); }
+    for (const n of names) {
+        const r = roleOf(e, tx, n);
+        if (r !== undefined) {
+            if (r.superuser && roles.length > 0) {
+                throw denied("must be superuser to drop superusers");
+            }
+            if (roles.length > 0 && roles[0] === n) {
+                throw dbError({ kind: "sqlstate", state: "55006" }, "current user cannot be dropped");
+            }
+            if (!superRole(e, tx, roles) && !adminOn(e, tx, roles, n)) {
+                throw denied("permission denied to drop role");
+            }
+            const held = (a: Acl): bool => {
+                for (const i of range(0, a.grantees.length)) {
+                    const g = a.grantees[i];
+                    if (a.letters[i] !== "" && (g === n || g.startsWith(`${n}\u0002`) || g === `${n}\u0003`)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            let depends = false;
+            for (const t of e.objectNamesIn(tx, "acl")) {
+                if (relationLive(e, tx, t)) {
+                    const a = aclOf(e, tx, t);
+                    if (a.owner === n || held(a)) { depends = true; }
+                }
+            }
+            for (const k of e.objectNamesIn(tx, "owner")) {
+                if (
+                    (e.objectIn(tx, "owner", k) ?? "") === n
+                        && !k.startsWith("pg foreign data wrapper\u0001")
+                        && !k.startsWith("pg server\u0001")
+                        && ownedLive(e, tx, k)
+                ) {
+                    depends = true;
+                }
+            }
+            for (const k of e.objectNamesIn(tx, "oacl")) {
+                if (
+                    !k.startsWith("foreign ")
+                        && ownedLive(e, tx, k)
+                        && held(aclParsed("oacl", k, e.objectIn(tx, "oacl", k)))
+                ) {
+                    depends = true;
+                }
+            }
+            let detail = "";
+            // Foreign-data wrappers, servers and user mappings it owns or holds privileges on (foreigndata.vok kinds).
+            for (
+                const kind of [
+                    ["pg foreign data wrapper", "foreign data wrapper", "foreign-data wrapper"],
+                    ["pg server", "foreign server", "server"]
+                ]
+            ) {
+                for (const k of e.objectNamesIn(tx, kind[0])) {
+                    if ((e.objectIn(tx, kind[0], k) ?? "") === "") { continue; }
+                    if ((ownerIn(e, tx, kind[0], k)) === n) {
+                        if (detail !== "") { detail += "\n"; }
+                        detail += `owner of ${kind[2]} ${k}`;
+                    }
+                    if (
+                        held(aclParsed("oacl", ownerKey(kind[1], k), e.objectIn(tx, "oacl", ownerKey(kind[1], k))))
+                    ) {
+                        if (detail !== "") { detail += "\n"; }
+                        detail += `privileges for ${kind[2]} ${k}`;
+                    }
+                }
+            }
+            for (const k of e.objectNamesIn(tx, "pg user mapping")) {
+                if (k.startsWith(`${n} server `) && (e.objectIn(tx, "pg user mapping", k) ?? "") !== "") {
+                    if (detail !== "") { detail += "\n"; }
+                    detail += `owner of user mapping for ${n} on server ${k.byteSlice(n.byteLength + 8, k.byteLength)}`;
+                }
+            }
+            // A membership it granted to a role that stays, in a role that stays.
+            for (const g of e.objectNamesIn(tx, "role")) {
+                const t = e.objectIn(tx, "role", g) ?? "";
+                if (t === "" || names.includes(g)) { continue; }
+                const m = roleFromText(g, t);
+                for (const x of m.member) {
+                    if (!names.includes(x) && grantorOf(m, x) === n) {
+                        if (detail !== "") { detail += "\n"; }
+                        detail += `privileges for membership of role ${g} in role ${x}`;
+                    }
+                }
+            }
+            if (depends) {
+                throw dbError(
+                    { kind: "dependent" },
+                    `role "${n}" cannot be dropped because some objects depend on it`
+                );
+            }
+            if (detail !== "") {
+                throw detailed(
+                    { kind: "dependent" },
+                    `role "${n}" cannot be dropped because some objects depend on it`,
+                    detail
+                );
+            }
+            e.setObject(tx, "role", n, "");
+            // The memberships in it go with it: a role made later under its name has no members.
+            for (const g of e.objectNamesIn(tx, "role")) {
+                const t = e.objectIn(tx, "role", g) ?? ""; if (t === "") { continue; }
+                let m = roleFromText(g, t); if (!m.member.includes(n)) { continue; }
+                let kept: Vec<string> = [];
+                for (const x of m.member) { if (x !== n) { kept.push(x); } }
+                m.member = kept;
+                m.attributes = attributeSet(
+                    m.attributes, "grantors", grantorsWith(roleAttribute(m, "grantors", ""), n, "")
+                );
+                m.attributes = attributeSet(
+                    m.attributes, "admin", listWith(roleAttribute(m, "admin", ""), n, false)
+                );
+                e.setObject(tx, "role", g, roleText(m));
+            }
+        } else {
+            if (!s.ifExists) { throw noRole(n); }
+            notices.push(`NOTICE\u0001role "${n}" does not exist, skipping`);
+        }
+    }
+    return true;
+}
+/** PostgreSQL's warning when a GRANT or REVOKE changes none (`some` false) or only some of the privileges asked on `name`. */
+function grantWarning(grant: bool, some: bool, name: string): string {
+    const what = some ? "not all privileges " : "no privileges ";
+    return `WARNING\u0001${what}${(grant ? "were granted" : "could be revoked")} for "${name}"`;
+}
+/** GRANT and REVOKE of table privileges (by the table's owner) or of role membership (by a role
+ * manager). */
+export function grantStatement(
+    e: Engine, tx: mut Tx, s: Statement, roles: Vec<string>, notices: mut Vec<string>
+): bool throws DbError {
+    const grant = s.op === "grant";
+    let grantees: Vec<string> = [];
+    for (const g of s.options.split(",")) {
+        if (g !== "public" && roleOf(e, tx, g) === undefined) { throw noRole(g); }
+        grantees.push(g);
+    }
+    if (s.what === "role") {
+        if (
+            s.action !== ""
+                && s.action !== "current_user"
+                && s.action !== "current_role"
+                && s.action !== "session_user"
+                && roleOf(e, tx, s.action) === undefined
+        ) {
+            throw noRole(s.action);
+        }
+        // The grantor pg_auth_members shows: GRANTED BY's role, else the current role (a superuser's as the bootstrap superuser).
+        let grantor = s.action;
+        if (grantor === "current_user" || grantor === "current_role" || grantor === "session_user") {
+            grantor = roles.length > 0 ? roles[0] : BOOTSTRAP;
+        }
+        if (grantor === "") {
+            grantor = BOOTSTRAP;
+            if (roles.length > 0) {
+                const me = roleOf(e, tx, roles[0]);
+                if (me !== undefined) { if (!me.superuser) { grantor = roles[0]; } }
+            }
+        }
+        if (!managesRoles(e, tx, roles)) {
+            for (const m of s.columns) {
+                if (!adminOn(e, tx, roles, m)) {
+                    throw denied(`permission denied to grant role "${m}"`);
+                }
+            }
+        }
+        for (const g of grantees) {
+            if (g === "public") {
+                throw dbError({ kind: "invalid" }, "a role cannot be granted to PUBLIC");
+            }
+            let r = roleOf(e, tx, g)!;
+            for (const m of s.columns) {
+                if (roleOf(e, tx, m) === undefined) { throw noRole(m); }
+                if (grant) {
+                    if (m === "pg_database_owner") {
+                        throw
+                        dbError(
+                            { kind: "internal" }, "role \"pg_database_owner\" cannot have explicit members"
+                        )
+                        ;
+                    }
+                    if (g === "pg_database_owner") {
+                        throw
+                        dbError(
+                            { kind: "query", cause: { kind: "invalid_role_grant" } },
+                            "role \"pg_database_owner\" cannot be a member of any role"
+                        )
+                        ;
+                    }
+                    if (m === g) {
+                        throw
+                        dbError(
+                            { kind: "query", cause: { kind: "invalid_role_grant" } },
+                            `role "${g}" is a member of role "${m}"`
+                        )
+                        ;
+                    }
+                    let has = false; for (const x of r.member) { if (x === m) { has = true; } }
+                    // Without GRANTED BY, the grantor is the role whose ADMIN OPTION allows the grant; no role takes ADMIN back from its own grantee.
+                    let by = grantor; if (s.action === "" && by !== BOOTSTRAP) { by = adminVia(e, tx, roles, m); }
+                    if (s.action !== "" && by !== BOOTSTRAP && !adminOn(e, tx, [by], m)) {
+                        throw
+                        detailed(
+                            { kind: "permission" },
+                            `permission denied to grant privileges as role "${by}"`,
+                            `The grantor must have the ADMIN option on role "${m}".`
+                        )
+                        ;
+                    }
+                    if (listHas(s.method, "admin") && by !== BOOTSTRAP) {
+                        const br = roleOf(e, tx, by);
+                        if (br !== undefined) {
+                            if (br.member.includes(m) && grantorOf(br, m) === g) {
+                                throw
+                                dbError(
+                                    { kind: "query", cause: { kind: "invalid_role_grant" } },
+                                    "ADMIN option cannot be granted back to your own grantor"
+                                )
+                                ;
+                            }
+                        }
+                    }
+                    if (!has) {
+                        r.member.push(m);
+                        r.attributes = attributeSet(
+                            r.attributes, "grantors", grantorsWith(roleAttribute(r, "grantors", ""), m, by)
+                        );
+                    }
+                    const options = s.method;
+                    if (listHas(options, "admin")) {
+                        r.attributes = attributeSet(
+                            r.attributes, "admin", listWith(roleAttribute(r, "admin", ""), m, true)
+                        );
+                    }
+                    // A new membership inherits as the member's INHERIT attribute says, unless the grant says.
+                    let inherits = roleAttribute(r, "inherit", "1") === "1";
+                    if (has) { inherits = !listHas(roleAttribute(r, "noinherit", ""), m); }
+                    if (listHas(options, "inherit")) {
+                        inherits = true;
+                    } else if (listHas(options, "noinherit")) {
+                        inherits = false;
+                    }
+                    r.attributes = attributeSet(
+                        r.attributes, "noinherit", listWith(roleAttribute(r, "noinherit", ""), m, !inherits)
+                    );
+                    let sets = true; if (has) { sets = !listHas(roleAttribute(r, "noset", ""), m); }
+                    if (listHas(options, "set")) { sets = true; } else if (listHas(options, "noset")) { sets = false; }
+                    r.attributes = attributeSet(
+                        r.attributes, "noset", listWith(roleAttribute(r, "noset", ""), m, !sets)
+                    );
+                } else if (s.method === "unset") {
+                    r.attributes = attributeSet(
+                        r.attributes, "noset", listWith(roleAttribute(r, "noset", ""), m, true)
+                    );
+                } else if (s.method === "uninherit") {
+                    r.attributes = attributeSet(
+                        r.attributes, "noinherit", listWith(roleAttribute(r, "noinherit", ""), m, true)
+                    );
+                } else {
+                    // Memberships g granted with this one depend on it: REVOKE takes them only with CASCADE (2BP01).
+                    if (!revokeDependents(e, tx, m, g, s.ifExists)) {
+                        throw
+                        hinted(
+                            dbError({ kind: "dependent" }, "dependent privileges exist"),
+                            "Use CASCADE to revoke them too."
+                        )
+                        ;
+                    }
+                    r.attributes = attributeSet(
+                        r.attributes, "admin", listWith(roleAttribute(r, "admin", ""), m, false)
+                    );
+                    if (s.method !== "unadmin") {
+                        r.attributes = attributeSet(
+                            r.attributes, "noinherit", listWith(roleAttribute(r, "noinherit", ""), m, false)
+                        );
+                    }
+                    if (s.method !== "unadmin") {
+                        r.attributes = attributeSet(
+                            r.attributes, "noset", listWith(roleAttribute(r, "noset", ""), m, false)
+                        );
+                    }
+                    if (s.method !== "unadmin") {
+                        let kept: Vec<string> = [];
+                        for (const x of r.member) { if (x !== m) { kept.push(x); } }
+                        r.member = kept;
+                        r.attributes = attributeSet(
+                            r.attributes, "grantors", grantorsWith(roleAttribute(r, "grantors", ""), m, "")
+                        );
+                    }
+                }
+            }
+            e.setObject(tx, "role", g, roleText(r));
+        }
+        return true;
+    }
+    // GRANTED BY on an object names only the current role (PostgreSQL has no other grantor here).
+    if (
+        s.action !== ""
+            && s.action !== "current_user"
+            && s.action !== "current_role"
+            && s.action !== (roles.length > 0 ? roles[0] : BOOTSTRAP)
+    ) {
+        throw dbError({ kind: "sqlstate", state: "0A000" }, "grantor must be current user");
+    }
+    if (s.what !== "table" && s.what !== "all_tables") { return grantOnObjects(e, tx, s, roles, grantees, notices); }
+    let words: Vec<string> = []; let columnWords: Vec<string> = [];
+    for (const w of s.text.split(",")) {
+        if (w === "") { continue; }
+        if (w.includes("(")) { columnWords.push(w); } else { words.push(w); }
+    }
+    let letters = "";
+    try {
+        const l = privilegeLetters(words);
+        letters = l;
+    } catch (w) {
+        throw dbError({ kind: "syntax" }, `unrecognized privilege type "${w}"`);
+    }
+    // Column privileges, "select(a|b)": letters per column.
+    let columnLetters: Vec<string> = []; let columnNames: Vec<string> = [];
+    for (const w of columnWords) {
+        const open = w.byteIndexOf("(");
+        try {
+            const l = privilegeLetters([w.byteSlice(0, open)]);
+            for (const c of w.byteSlice(open + 1, w.byteLength - 1).split("|")) {
+                columnLetters.push(l);
+                columnNames.push(c);
+        } } catch (x) { throw dbError({ kind: "syntax" }, `unrecognized privilege type "${x}"`); }
+    }
+    let tables: Vec<string> = [];
+    // Schema s holds the tables named "s.*"; public holds the unqualified ones (parse.vok kept).
+    // ALL TABLES holds the schema's views too, as PostgreSQL's does: a read-only role granted it could not read bank_balances.
+    if (s.what === "all_tables") {
+        let names: Vec<string> = [];
+        for (const k of e.names.keys()) { names.push(k); }
+        for (const v of e.objectNamesIn(tx, "view")) { names.push(v); }
+        for (const k of names) {
+            const dot = k.byteIndexOf(".");
+            const schema = dot < 0 ? "public" : k.byteSlice(0, dot);
+            if (schema === s.table) { tables.push(k); }
+        }
+    }
+    else { for (const t of s.columns) { tables.push(t.toLowerCase()); } }
+    for (const t of tables) {
+        nativeTableAccess(roles, t);
+        // A system catalog's privileges change nothing here: every role reads the catalogs.
+        if ((t.startsWith("pg_") || t.startsWith("pg_catalog.")) && e.schemaIn(tx, t) === undefined) { continue; }
+        if (
+            e.schemaIn(tx, t) === undefined
+                && e.objectIn(tx, "view", t) === undefined
+                && e.objectIn(tx, "sequence", t) === undefined
+        ) {
+            throw dbError({ kind: "missing" }, `relation "${t}" does not exist`);
+        }
+        let a = aclOf(e, tx, t);
+        // The owner grants; a role granted a privilege WITH GRANT OPTION grants that privilege.
+        let mine = letters; let columnsToo = true;
+        if (roles.length > 0 && !a.owns(roles)) {
+            const held = grantOptions(a); let all = letters !== "" || columnLetters.length > 0;
+            for (const l of characterList(letters)) { if (!held.allows(roles, l)) { all = false; } }
+            for (const l of columnLetters) { if (!held.allows(roles, l)) { all = false; } }
+            if (!all) {
+                // A role with no privilege on the table is refused; one with some changes only those it may grant (PostgreSQL warns about the rest).
+                let any = false;
+                for (const l of characterList(ALL_PRIVILEGES)) {
+                    if (a.allows(roles, l) || a.anyColumn(roles, l)) { any = true; }
+                }
+                if (!any) { throw denied(`permission denied for table ${t}`); }
+                mine = ""; for (const l of characterList(letters)) { if (held.allows(roles, l)) { mine += l; } }
+                notices.push(grantWarning(grant, mine !== "", t.byteSlice(t.byteLastIndexOf(".") + 1, t.byteLength)));
+                columnsToo = false;
+            }
+        }
+        for (const g of grantees) {
+            if (mine === "") { continue; }
+            if (s.method === "ungrantable") { a.revoke(`${g}\u0003`, mine); continue; }
+            if (grant) {
+                a.grant(g, mine);
+                if (s.method === "grantable") { a.grant(`${g}\u0003`, mine); }
+            } else {
+                a.revoke(g, mine);
+                a.revoke(`${g}\u0003`, mine);
+            }
+        }
+        for (const i of range(0, columnsToo ? columnNames.length : 0)) {
+            const schema2 = e.schemaIn(tx, t);
+            if (schema2 !== undefined) {
+                let found = systemColumn(columnNames[i]);
+                for (const c of schema2.columns) { if (c.name.toLowerCase() === columnNames[i]) { found = true; } }
+                if (!found) {
+                    throw dbError(
+                        { kind: "missing_column" },
+                        `column "${columnNames[i]}" of relation "${t}" does not exist`
+                    );
+                }
+            }
+            for (const g of grantees) {
+                if (grant) {
+                    a.grant(`${g}\u0002${columnNames[i]}`, columnLetters[i]);
+                } else {
+                    a.revoke(`${g}\u0002${columnNames[i]}`, columnLetters[i]);
+                }
+            }
+        }
+        // REVOKE on the table takes its columns' grants of those privileges too.
+        if (!grant && letters !== "") {
+            for (const i of range(0, a.grantees.length)) {
+                for (const g of grantees) {
+                    if (a.grantees[i].startsWith(`${g}\u0002`)) {
+                        let kept = "";
+                        for (const ch of characterList(a.letters[i])) { if (!letters.includes(ch)) { kept += ch; } }
+                        a.letters[i] = kept;
+                    }
+                }
+            }
+        }
+        e.setObject(tx, "acl", t, aclText(a));
+    }
+    return true;
+}
+export function createPolicy(e: Engine, tx: mut Tx, s: Statement, roles: Vec<string>): bool throws DbError {
+    const t = s.table.toLowerCase();
+    nativeTableAccess(roles, t);
+    if (e.schemaIn(tx, t) === undefined) {
+        throw dbError({ kind: "missing" }, `relation "${t}" does not exist`);
+    }
+    if (roles.length > 0 && !aclOf(e, tx, t).owns(roles)) { throw denied(`must be owner of table ${t}`); }
+    const cmd = s.method;
+    if (cmd !== "all" && cmd !== "select" && cmd !== "insert" && cmd !== "update" && cmd !== "delete") {
+        throw dbError({ kind: "syntax" }, `unrecognized policy command "${cmd}"`);
+    }
+    if (cmd === "insert" && s.text !== "") {
+        throw dbError({ kind: "syntax" }, "only WITH CHECK expression allowed for INSERT");
+    }
+    if ((cmd === "select" || cmd === "delete") && s.action !== "") {
+        throw dbError({ kind: "syntax" }, "WITH CHECK cannot be applied to SELECT or DELETE");
+    }
+    let ps = policiesOf(e, tx, t);
+    for (const p of ps) {
+        if (p.name === s.name) {
+            throw dbError(
+                { kind: "duplicate_object" }, `policy "${s.name}" for table "${t}" already exists`
+            );
+        }
+    }
+    let rs: Vec<string> = [];
+    for (const r of s.options.split(",")) {
+        if (r !== "public" && roleOf(e, tx, r) === undefined) { throw noRole(r); }
+        rs.push(r);
+    }
+    ps.push({ name: s.name, command: cmd, roles: rs, restrictive: s.unique, using: s.text, check: s.action });
+    e.setObject(tx, "policy", t, policiesText(ps));
+    return true;
+}
+export function dropPolicy(e: Engine, tx: mut Tx, s: Statement, roles: Vec<string>): bool throws DbError {
+    const t = s.table.toLowerCase();
+    nativeTableAccess(roles, t);
+    if (roles.length > 0 && !aclOf(e, tx, t).owns(roles)) { throw denied(`must be owner of table ${t}`); }
+    let kept: Vec<RowPolicy> = []; let found = false;
+    for (const p of policiesOf(e, tx, t)) { if (p.name === s.name) { found = true; } else { kept.push(p); } }
+    if (!found) {
+        if (s.ifExists) { return true; }
+        throw dbError({ kind: "missing_object" }, `policy "${s.name}" for table "${t}" does not exist`);
+    }
+    if (kept.length === 0) {
+        e.setObject(tx, "policy", t, "");
+    } else {
+        e.setObject(tx, "policy", t, policiesText(kept));
+    }
+    return true;
+}
+/** The owner of catalog object `name` of kind `of` (a server, a language, ...) is object "owner" keyed by ownerKey; none
+ * (or "") when a bootstrap superuser made it. */
+export function ownerKey(of: string, name: string): string { return `${of}\u0001${name}`; }
+/** The owner recorded for object NAME of KIND ("" for none: the bootstrap superuser). */
+export function ownerIn(e: Engine, tx: Tx, kind: string, name: string): string {
+    return e.objectIn(tx, "owner", ownerKey(kind, name)) ?? "";
+}
+/** Every stored object of KIND a transaction sees, each made by MADE from its name, its text and its owner. */
+export function objectsIn<T>(e: Engine, tx: Tx, kind: string, made: (name: string, text: string, owner: string) => T): Vec<T> {
+    let out: Vec<T> = [];
+    for (const n of e.objectNamesIn(tx, kind)) {
+        const text = e.objectIn(tx, kind, n) ?? "";
+        if (text !== "") { out.push(made(n, text, ownerIn(e, tx, kind, n))); }
+    }
+    return out;
+}
+
+// ---- privileges on routines, schemas, types and languages ---------------------------------------
+
+/** The privileges object kind `kind` takes, as GRANT's letters: X EXECUTE, U USAGE, C CREATE. */
+function kindLetters(kind: string): string {
+    if (kind === "function") { return "X"; }
+    if (kind === "large object") { return "rw"; }
+    if (kind === "schema") { return "UC"; }
+    return "U";
+}
+/** The kind of a GRANT's object word: a procedure or routine is a function, a domain a type. */
+function grantKind(what: string): string {
+    if (what === "procedure" || what === "routine") { return "function"; }
+    if (what === "domain") { return "type"; }
+    return what;
+}
+/** The owner of object `name` of `kind` ("" for the bootstrap superuser): the schema's record, the type's (enum_acl, or
+ * object "owner" of its "pg type" or "domain") or the routine's (object "owner" of "function", or of the aggregate). */
+function objectOwner(e: Engine, tx: Tx, kind: string, name: string): string {
+    if (kind === "schema") {
+        const o = e.objectIn(tx, "schema", name) ?? "";
+        if (o === BOOTSTRAP) { return ""; }
+        return o;
+    }
+    if (kind === "type") {
+        const o = objectAcl(e, tx, "enum_acl", name).owner;
+        if (o !== "") { return o; }
+        return e.objectIn(tx, "owner", ownerKey("pg type", name))
+            ?? (ownerIn(e, tx, "domain", name));
+    }
+    if (kind === "foreign data wrapper" || kind === "foreign server") {
+        return e.objectIn(
+            tx, "owner", ownerKey(kind === "foreign server" ? "pg server" : "pg foreign data wrapper", name)
+        )
+            ?? "";
+    }
+    if (kind !== "function" && kind !== "large object") { return ""; }
+    const o = ownerIn(e, tx, kind, name); const paren = name.byteIndexOf("(");
+    if (o !== "" || paren < 0) { return o; }
+    return e.objectIn(tx, "owner", ownerKey("pg aggregate", name.byteSlice(0, paren))) ?? "";
+}
+/** The ACL of object `name` of `kind` (a function as "name(input types)", signature): its owner holds every privilege;
+ * until a GRANT or REVOKE on it, PUBLIC holds EXECUTE on a function, USAGE on a type or language, and USAGE and CREATE
+ * on schema public, as VokDB lets every role create there. */
+function grantsOn(e: Engine, tx: Tx, kind: string, name: string): Acl {
+    const stored = e.objectIn(tx, "oacl", ownerKey(kind, name));
+    let a = aclParsed("oacl", ownerKey(kind, name), stored); a.owner = objectOwner(e, tx, kind, name);
+    // An admin built-in starts with no grant to PUBLIC; the directory listings start granted to pg_monitor.
+    const base = kind === "function" && name.byteIndexOf("(") > 0 ? name.byteSlice(0, name.byteIndexOf("(")) : name;
+    if ((stored ?? "") === "" && kind === "function" && adminFunction(base)) {
+        if (ADMIN_FUNCTIONS.byteIndexOf(` ${base.toLowerCase()} `) > ADMIN_FUNCTIONS.byteIndexOf("|")) {
+            a.grant("pg_monitor", "X");
+        }
+        return a;
+    }
+    if ((stored ?? "") === "") {
+        if (kind === "large object" || kind.startsWith("foreign ")) {} else if (kind !== "schema") {
+            a.grant("public", kindLetters(kind));
+        } else if (name === "public") {
+            a.grant("public", "UC");
+        }
+    }
+    return a;
+}
+/** Ok when `roles` (none for a superuser) hold privilege `letter` on object `name` of `kind`, else 42501 as PostgreSQL
+ * words it ("permission denied for LABEL name"). */
+export function mayUse(
+    e: Engine, tx: Tx, roles: Vec<string>, kind: string, name: string, letter: string, label: string
+): bool throws DbError {
+    if (roles.length === 0 || grantsOn(e, tx, kind, name).allows(roles, letter)) { return true; }
+    throw denied(`permission denied for ${label} ${bareName(name)}`);
+}
+/** Ok when `roles` own routine `name` ("name(input types)"), else 42501. */
+export function mustOwnRoutine(
+    e: Engine, tx: Tx, roles: Vec<string>, name: string, label: string
+): bool throws DbError {
+    return mustOwnObject(e, tx, roles, "function", name, label);
+}
+/** Ok when `roles` own object `name` of `kind`, else 42501 "must be owner of LABEL name". */
+export function mustOwnObject(
+    e: Engine, tx: Tx, roles: Vec<string>, kind: string, name: string, label: string
+): bool throws DbError {
+    if (roles.length === 0 || grantsOn(e, tx, kind, name).owns(roles)) { return true; }
+    throw denied(`must be owner of ${label} ${bareName(name)}`);
+}
+/** The ACL of large object `oid` as pg_largeobject_metadata.lomacl shows it ("{owner=rw/owner,=r/owner}"), or ""
+ * (NULL) until a GRANT or REVOKE on it. Every grant shows the owner as its grantor. */
+export function largeObjectAcl(e: Engine, tx: Tx, oid: string): string {
+    return objectAclText(e, tx, "large object", oid, "rw");
+}
+/** The ACL of object `name` of `kind` as PostgreSQL shows it (`all` the kind's letters, the owner the grantor), or ""
+ * while the object has its default privileges. */
+export function objectAclText(e: Engine, tx: Tx, kind: string, name: string, all: string): string {
+    if ((e.objectIn(tx, "oacl", ownerKey(kind, name)) ?? "") === "") { return ""; }
+    const a = grantsOn(e, tx, kind, name); let owner = a.owner; if (owner === "") { owner = BOOTSTRAP; }
+    let items: Vec<string> = [`${owner}=${all}/${owner}`];
+    for (const i of range(0, a.grantees.length)) {
+        const g = a.grantees[i]; if (g.endsWith("\u0003") || a.letters[i] === "" || g === owner) { continue; }
+        let options = "";
+        for (const j of range(0, a.grantees.length)) { if (a.grantees[j] === `${g}\u0003`) { options = a.letters[j]; } }
+        let shown = "";
+        for (const l of characterList(all)) {
+            if (a.letters[i].includes(l)) { shown += l; if (options.includes(l)) { shown += "*"; } }
+        }
+        let who = g; if (g === "public") { who = ""; }
+        items.push(`${who}=${shown}/${owner}`);
+    }
+    return `{${items.join(",")}}`;
+}
+function bareName(name: string): string {
+    const paren = name.byteIndexOf("(");
+    if (paren < 0) { return name; }
+    return name.byteSlice(0, paren);
+}
+/** The built-in functions PostgreSQL revokes from PUBLIC (system_functions.sql): a superuser runs them, or a role granted
+ * EXECUTE. Those after the bar are granted to pg_monitor as well. */
+const ADMIN_FUNCTIONS = " pg_backup_start pg_backup_stop pg_create_restore_point pg_switch_wal pg_log_standby_snapshot pg_wal_replay_pause pg_wal_replay_resume pg_rotate_logfile pg_reload_conf pg_current_logfile pg_promote pg_stat_reset pg_stat_reset_shared pg_stat_reset_slru pg_stat_reset_single_table_counters pg_stat_reset_single_function_counters pg_stat_reset_replication_slot pg_stat_reset_subscription_stats lo_import lo_export pg_read_file pg_read_binary_file pg_stat_file pg_ls_dir pg_log_backend_memory_contexts pg_replication_origin_advance pg_replication_origin_create pg_replication_origin_drop pg_replication_origin_oid pg_replication_origin_progress pg_replication_origin_session_is_setup pg_replication_origin_session_progress pg_replication_origin_session_reset pg_replication_origin_session_setup pg_replication_origin_xact_reset pg_replication_origin_xact_setup pg_show_replication_origin_status | pg_ls_logdir pg_ls_waldir pg_ls_archive_statusdir pg_ls_tmpdir pg_ls_logicalsnapdir pg_ls_logicalmapdir pg_ls_replslotdir ";
+/** Whether built-in function `base` is one PostgreSQL revokes from PUBLIC. */
+function adminFunction(base: string): bool { return ADMIN_FUNCTIONS.includes(` ${base.toLowerCase()} `); }
+/** The record names GRANT's object `name` of word `what` stands for: a routine's overloads ("name(input types)") or a
+ * built-in function, the type, schema or language; 42883, 42704, 3F000, 42809 or 0LP01 as PostgreSQL refuses it. */
+function grantObjects(e: Engine, tx: Tx, what: string, name: string): Vec<string> throws DbError {
+    const kind = grantKind(what);
+    if (kind === "function") {
+        let base = name;
+        let sig = "";
+        const paren = name.byteIndexOf("(");
+        if (paren > 0) { base = name.byteSlice(0, paren); sig = name.byteSlice(paren + 1, name.byteLength - 1); }
+        let out: Vec<string> = [];
+        for (const r of routinesOf(e.objectIn(tx, "routine", base) ?? "")) {
+            const s = signature(r.params); if (paren > 0 && s !== sig) { continue; }
+            let types: Vec<string> = []; if (s !== "") { types = s.split(","); }
+            if (what === "function" && r.kind === "procedure") {
+                throw dbError({ kind: "sqlstate", state: "42809" }, `${base}(${shownTypes(types)}) is not a function`);
+            }
+            if (what === "procedure" && r.kind !== "procedure") {
+                throw dbError({ kind: "sqlstate", state: "42809" }, `${base}(${shownTypes(types)}) is not a procedure`);
+            }
+            out.push(`${base}(${s})`);
+        }
+        if (out.length === 0 && what !== "procedure" && (e.objectIn(tx, "pg aggregate", base) ?? "") !== "") {
+            out.push(name);
+        }
+        // A built-in function (int8(integer)): its grants are kept under the name given.
+        // A type's cast function (int8(integer)) is a built-in too.
+        const casts = " int2 int4 int8 float4 float8 numeric text bool varchar bpchar char name oid date time timetz timestamp timestamptz interval ";
+        if (
+            out.length === 0
+                && what !== "procedure"
+                && (
+                    scalar(base.toLowerCase()) !== undefined
+                        || casts.includes(` ${base.toLowerCase()} `)
+                        || adminFunction(base)
+                )
+        ) {
+            out.push(name);
+        }
+        if (out.length > 0) { return out; }
+        let types: Vec<string> = []; if (sig !== "") { types = sig.split(","); }
+        throw dbError({ kind: "missing_routine" }, `${what} ${base}(${shownTypes(types)}) does not exist`);
+    }
+    if (kind === "type") {
+        const known = (n: string): bool => {
+            return (e.objectIn(tx, "enum", n) ?? "") !== ""
+                || (e.objectIn(tx, "pg type", n) ?? "") !== ""
+                || (e.objectIn(tx, "domain", n) ?? "") !== "";
+        };
+        if (name.startsWith("_") && known(name.byteSlice(1, name.byteLength))) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_role_grant" } }, "cannot set privileges of array types"
+            );
+        }
+        if (!known(name)) {
+            throw dbError({ kind: "missing_object" }, `type "${name}" does not exist`);
+        }
+        if (what === "domain" && (e.objectIn(tx, "domain", name) ?? "") === "") {
+            throw dbError({ kind: "sqlstate", state: "42809" }, `"${name}" is not a domain`);
+        }
+        return [name];
+    }
+    if (kind === "foreign data wrapper") {
+        if ((e.objectIn(tx, "pg foreign data wrapper", name) ?? "") !== "") { return [name]; }
+        throw dbError({ kind: "missing_object" }, `foreign-data wrapper "${name}" does not exist`);
+    }
+    if (kind === "foreign server") {
+        if ((e.objectIn(tx, "pg server", name) ?? "") !== "") { return [name]; }
+        throw dbError({ kind: "missing_object" }, `server "${name}" does not exist`);
+    }
+    if (kind === "large object") {
+        if ((e.objectIn(tx, "lo", name) ?? "") !== "") { return [name]; }
+        throw dbError({ kind: "missing_object" }, `large object ${name} does not exist`);
+    }
+    if (kind === "schema") {
+        if (
+            name === "public"
+                || name === "pg_catalog"
+                || name === "information_schema"
+                || name === "pg_toast"
+                || (e.objectIn(tx, "schema", name) ?? "") !== ""
+        ) {
+            return [name];
+        }
+        throw dbError({ kind: "sqlstate", state: "3F000" }, `schema "${name}" does not exist`);
+    }
+    if (name === "sql" || name === "plpgsql") { return [name]; }
+    if (name === "c" || name === "internal") {
+        throw dbError({ kind: "sqlstate", state: "42809" }, `language "${name}" is not trusted`);
+    }
+    throw dbError({ kind: "missing_object" }, `language "${name}" does not exist`);
+}
+/** GRANT or REVOKE of privileges `s.text` on the routines, schemas, types or languages (word `s.what`) of `s.columns`. The
+ * owner grants; a role granted a privilege WITH GRANT OPTION grants it; another role that holds some privilege on the
+ * object changes nothing (PostgreSQL warns), and one that holds none is refused. */
+function grantOnObjects(
+    e: Engine, tx: mut Tx, s: Statement, roles: Vec<string>, grantees: Vec<string>, notices: mut Vec<string>
+): bool throws DbError {
+    const kind = grantKind(s.what);
+    const all = kindLetters(kind);
+    let label = s.what;
+    if (label === "routine") { label = "function"; }
+    if (label === "foreign data wrapper") { label = "foreign-data wrapper"; }
+    const letters = grantedLetters(s.text, all, label);
+    for (const n of s.columns) {
+        for (const key of grantObjects(e, tx, s.what, n)) {
+            let a = grantsOn(e, tx, kind, key);
+            if (roles.length > 0 && !a.owns(roles)) {
+                const held = grantOptions(a); let able = true;
+                for (const l of characterList(letters)) { if (!held.allows(roles, l)) { able = false; } }
+                if (!able) {
+                    let some = false; for (const l of characterList(all)) { if (a.allows(roles, l)) { some = true; } }
+                    if (some) { notices.push(grantWarning(s.op === "grant", false, bareName(key))); continue; }
+                    throw denied(`permission denied for ${label} ${bareName(key)}`);
+                }
+            }
+            for (const g of grantees) {
+                if (s.method === "ungrantable") { a.revoke(`${g}\u0003`, letters); continue; }
+                if (s.op === "grant") {
+                    a.grant(g, letters);
+                    if (s.method === "grantable") { a.grant(`${g}\u0003`, letters); }
+                } else {
+                    a.revoke(g, letters);
+                    a.revoke(`${g}\u0003`, letters);
+                }
+            }
+            e.setObject(tx, "oacl", ownerKey(kind, key), aclText(a));
+        }
+    }
+    return true;
+}
+// ---- default privileges -------------------------------------------------------------------------
+
+/** The privileges objects of `objtype` take (r tables, S sequences, f functions, T types, n schemas). */
+function defaultLetters(objtype: string): string {
+    if (objtype === "r") { return ALL_PRIVILEGES; }
+    if (objtype === "S") { return "rwU"; }
+    if (objtype === "f") { return "X"; }
+    if (objtype === "T") { return "U"; }
+    return "UC";
+}
+/** The grants a new object of `objtype` has with no default privileges: PUBLIC's EXECUTE on a function, USAGE on a type. */
+function builtinDefaults(objtype: string, owner: string): Acl {
+    let a = aclParsed("defacl", "", undefined); a.owner = owner;
+    if (objtype === "f") { a.grant("public", "X"); } else if (objtype === "T") { a.grant("public", "U"); }
+    return a;
+}
+/** The role name default privileges are kept under: "" for the bootstrap superuser. */
+function defaultsRole(name: string): string { if (name === BOOTSTRAP) { return ""; } return name; }
+/** ALTER DEFAULT PRIVILEGES (parse.vok: `s.columns` the roles FOR ROLE names, `s.table` the schemas IN SCHEMA names, and
+ * `s.inner[0]` the GRANT or REVOKE, whose one object word names the kind). A role's grants for any schema replace the
+ * built-in ones and are kept as object "defacl" "role\u0002\u0002kind"; those for one schema add to them
+ * ("role\u0002schema\u0002kind"). `role` is the current role. */
+export function alterDefaults(e: Engine, tx: mut Tx, s: Statement, role: string): bool throws DbError {
+    const g = s.inner[0];
+    if (g.op === "noop") { return true; }
+    let word = ""; if (g.columns.length === 1) { word = g.columns[0].toLowerCase(); }
+    let objtype = "";
+    if (word === "tables") {
+        objtype = "r";
+    } else if (word === "sequences") {
+        objtype = "S";
+    } else if (word === "functions" || word === "routines") {
+        objtype = "f";
+    } else if (word === "types") {
+        objtype = "T";
+    } else if (word === "schemas") {
+        objtype = "n";
+    }
+    if (objtype === "") { throw dbError({ kind: "syntax" }, `syntax error at or near "${word}"`); }
+    if (objtype === "n" && s.table !== "") {
+        throw dbError(
+            { kind: "query", cause: { kind: "invalid_role_grant" } },
+            "cannot use IN SCHEMA clause when using GRANT/REVOKE ON SCHEMAS"
+        );
+    }
+    const all = defaultLetters(objtype);
+    const letters = grantedLetters(g.text, all, word.byteSlice(0, word.byteLength - 1));
+    let grantees: Vec<string> = [];
+    for (const n of g.options.split(",")) {
+        if (n !== "public" && roleOf(e, tx, n) === undefined) { throw noRole(n); }
+        if (!grantees.includes(n)) { grantees.push(n); }
+    }
+    let owners: Vec<string> = [];
+    for (const o of s.columns) {
+        if (o !== BOOTSTRAP && roleOf(e, tx, o) === undefined) { throw noRole(o); }
+        owners.push(defaultsRole(o));
+    }
+    if (owners.length === 0) { owners.push(defaultsRole(role)); }
+    let schemas: Vec<string> = [];
+    for (const n of s.table.split(",")) { if (!schemas.includes(n)) { schemas.push(n); } }
+    for (const owner of owners) {
+        for (const schema of schemas) {
+            const key = `${owner}\u0002${schema}\u0002${objtype}`;
+            const stored = e.objectIn(tx, "defacl", key) ?? "";
+            let a = aclParsed("defacl", key, stored); a.owner = owner;
+            if (stored === "" && schema === "") { a = builtinDefaults(objtype, owner); }
+            for (const n of grantees) {
+                if (g.method === "ungrantable") { a.revoke(`${n}\u0003`, letters); continue; }
+                if (g.op === "grant") {
+                    a.grant(n, letters);
+                    if (g.method === "grantable") { a.grant(`${n}\u0003`, letters); }
+                } else {
+                    a.revoke(n, letters);
+                    a.revoke(`${n}\u0003`, letters);
+                }
+            }
+            let text = aclText(a);
+            if (schema === "" && text === aclText(builtinDefaults(objtype, owner))) { text = ""; }
+            if (schema !== "") {
+                let any = false;
+                for (const l of a.letters) { if (l !== "") { any = true; } }
+                if (!any) { text = ""; }
+            }
+            e.setObject(tx, "defacl", key, text);
+        }
+    }
+    return true;
+}
+/** The grants a new object of `objtype` that `role` makes in `schema` starts with, or none when no default privileges
+ * apply. The owner's own grants are its ownership. */
+export function defaultGrants(e: Engine, tx: Tx, role: string, schema: string, objtype: string): Option<Acl> {
+    const owner = defaultsRole(role);
+    const global = e.objectIn(tx, "defacl", `${owner}\u0002\u0002${objtype}`) ?? "";
+    let local = "";
+    if (schema !== "") { local = e.objectIn(tx, "defacl", `${owner}\u0002${schema}\u0002${objtype}`) ?? ""; }
+    if (global === "" && local === "") { return undefined; }
+    let a = builtinDefaults(objtype, owner);
+    if (global !== "") { a = aclParsed("defacl", "", global); }
+    if (local !== "") {
+        const l = aclParsed("defacl", "", local);
+        for (const i of range(0, l.grantees.length)) { a.grant(l.grantees[i], l.letters[i]); }
+    }
+    let out = aclParsed("defacl", "", undefined); out.owner = role;
+    for (const i of range(0, a.grantees.length)) {
+        if (a.grantees[i] !== role && a.letters[i] !== "") { out.grant(a.grantees[i], a.letters[i]); }
+    }
+    return out;
+}
+/** Object `name` of `kind` ("function", "type", "schema") with the default privileges of `objtype` its maker `role` has in
+ * `schema`, kept as its "oacl" record. */
+export function applyDefaults(
+    e: Engine, tx: mut Tx, role: string, schema: string, objtype: string, kind: string, name: string
+): void {
+    const d = defaultGrants(e, tx, role, schema, objtype);
+    if (d !== undefined) {
+        let a = aclParsed("oacl", ownerKey(kind, name), undefined);
+        for (const i of range(0, d.grantees.length)) { a.grant(d.grantees[i], d.letters[i]); }
+        e.setObject(tx, "oacl", ownerKey(kind, name), aclText(a));
+    }
+}
+/** has_function_privilege, has_type_privilege, has_schema_privilege, has_language_privilege or has_sequence_privilege
+ * (`which`): whether `user` holds one of `privileges` (comma-separated) on `object` (a function as "name(types)"). */
+export function hasPrivilege(
+    e: Engine, tx: Tx, which: string, user: string, object: string, privileges: string
+): bool throws DbError {
+    let what = which.byteSlice(4, which.byteLength - 10);
+    if (what === "server") {
+        what = "foreign server";
+    } else if (what === "foreign_data_wrapper") {
+        what = "foreign data wrapper";
+    }
+    let roles: Vec<string> = [];
+    if (user !== BOOTSTRAP) {
+        if (user !== "public" && roleOf(e, tx, user) === undefined) { throw noRole(user); }
+        const own = roleOf(e, tx, user);
+        if (own === undefined || !own.superuser) {
+            roles = rolesOf(e, tx, user);
+        }
+    }
+    let name = object.trim().toLowerCase();
+    if (what !== "schema" && name.startsWith("public.")) { name = name.byteSlice(7, name.byteLength); }
+    let keys = [name];
+    if (what === "sequence") {
+        if (e.objectIn(tx, "sequence", name) === undefined) {
+            if (e.schemaIn(tx, name) !== undefined || e.objectIn(tx, "view", name) !== undefined) {
+                throw dbError({ kind: "sqlstate", state: "42809" }, `"${name}" is not a sequence`);
+            }
+            throw dbError({ kind: "missing" }, `relation "${name}" does not exist`);
+        }
+    } else {
+        // A function's argument types as signature writes them.
+        const paren = name.byteIndexOf("(");
+        if (what === "function" && paren > 0) {
+            let types: Vec<string> = [];
+            for (const t of name.byteSlice(paren + 1, name.byteLastIndexOf(")")).split(",")) {
+                if (t.trim() !== "") { types.push(t.trim()); }
+            }
+            name = `${name.byteSlice(0, paren).trim()}(${typesKey(types)})`;
+        }
+        // A procedure counts as a function here.
+        keys = grantObjects(e, tx, what === "function" ? "routine" : what, name);
+    }
+    let any = false;
+    for (const part of privileges.split(",")) {
+        let p = part.toLowerCase().trim();
+        if (p.endsWith(" with grant option")) { p = p.byteSlice(0, p.byteLength - 18).trim(); }
+        let l = "";
+        if (p === "execute") {
+            l = "X";
+        } else if (p === "usage") {
+            l = "U";
+        } else if (p === "create") {
+            l = "C";
+        } else if (p === "select") {
+            l = "r";
+        } else if (p === "update") {
+            l = "w";
+        }
+        let allowed = kindLetters(grantKind(what)); if (what === "sequence") { allowed = "Urw"; }
+        if (l === "" || !allowed.includes(l)) {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } },
+                `unrecognized privilege type: "${part.trim()}"`
+            );
+        }
+        if (roles.length === 0) { any = true; continue; }
+        if (what === "sequence") { if (aclOf(e, tx, name).allows(roles, l)) { any = true; } continue; }
+        for (const k of keys) { if (grantsOn(e, tx, grantKind(what), k).allows(roles, l)) { any = true; } }
+    }
+    return any;
+}
+/** REASSIGN OWNED BY `from` TO `to`: tables and catalog objects. */
+export function reassignOwned(e: Engine, tx: mut Tx, from: Vec<string>, to: string): void {
+    for (const k of e.objectNamesIn(tx, "owner")) {
+        if (from.includes(e.objectIn(tx, "owner", k) ?? "")) { e.setObject(tx, "owner", k, to); }
+    }
+    for (const t of e.objectNames("acl")) {
+        let a = aclOf(e, tx, t);
+        if (from.includes(a.owner)) { a.owner = to; e.setObject(tx, "acl", t, aclText(a)); }
+    }
+}
+/** DROP OWNED BY `roles`: the catalog objects they own go; with `schema`, those named in it (DROP SCHEMA CASCADE). */
+export function dropOwned(e: Engine, tx: mut Tx, roles: Vec<string>, schema: string): void {
+    for (const k of e.objectNamesIn(tx, "owner")) {
+        const at = k.byteIndexOf("\u0001");
+        if (
+            schema !== "" ? !k.byteSlice(
+                at + 1, k.byteLength
+            ).startsWith(
+                `${schema}.`
+            ): !roles.includes(e.objectIn(tx, "owner", k) ?? "")
+        ) {
+            continue;
+        }
+        e.setObject(tx, k.byteSlice(0, at), k.byteSlice(at + 1, k.byteLength), "");
+        e.setObject(tx, "owner", k, "");
+    }
+    if (schema !== "") { return; }
+    // So do the memberships they granted.
+    for (const g of e.objectNamesIn(tx, "role")) {
+        const t = e.objectIn(tx, "role", g) ?? ""; if (t === "") { continue; }
+        let m = roleFromText(g, t); let kept: Vec<string> = []; let changed = false;
+        for (const x of m.member) {
+            if (roles.includes(grantorOf(m, x)) && grantorOf(m, x) !== BOOTSTRAP) {
+                changed = true;
+                m.attributes = attributeSet(
+                    m.attributes, "grantors", grantorsWith(roleAttribute(m, "grantors", ""), x, "")
+                );
+            } else {
+                kept.push(x);
+            }
+        }
+        if (changed) { m.member = kept; e.setObject(tx, "role", g, roleText(m)); }
+    }
+    // The privileges granted to the roles go too.
+    const mine = (g: string): bool => {
+        for (const r of roles) { if (g === r || g.startsWith(`${r}\u0002`) || g === `${r}\u0003`) { return true; } }
+        return false;
+    };
+    for (const t of e.objectNamesIn(tx, "acl")) {
+        let a = aclOf(e, tx, t); let changed = false;
+        for (const i of range(0, a.grantees.length)) {
+            if (a.letters[i] !== "" && mine(a.grantees[i])) { a.letters[i] = ""; changed = true; }
+        }
+        if (changed) { e.setObject(tx, "acl", t, aclText(a)); }
+    }
+    for (const k of e.objectNamesIn(tx, "oacl")) {
+        const stored = e.objectIn(tx, "oacl", k); if ((stored ?? "") === "") { continue; }
+        let a = aclParsed("oacl", k, stored); let changed = false;
+        for (const i of range(0, a.grantees.length)) {
+            if (a.letters[i] !== "" && mine(a.grantees[i])) { a.letters[i] = ""; changed = true; }
+        }
+        if (changed) { e.setObject(tx, "oacl", k, aclText(a)); }
+    }
+}
+/** Whether `roles` names `name`.
+ * OWNER TO `name`: the role exists and the current role can SET ROLE to it (a superuser to any). */
+export function mayOwn(e: Engine, tx: Tx, roles: Vec<string>, name: string): bool throws DbError {
+    if (roleOf(e, tx, name) === undefined) { throw noRole(name); }
+    if (roles.length === 0 || settableRoles(e, tx, roles[0]).includes(name)) { return true; }
+    throw denied(`must be able to SET ROLE "${name}"`);
+}
+/** ALTER TABLE ... ROW LEVEL SECURITY and OWNER TO (the owner; OWNER TO also a role it can SET ROLE to). */
+export function alterSecurity(
+    e: Engine, tx: mut Tx, table: string, s: Statement, roles: Vec<string>
+): bool throws DbError {
+    nativeTableAccess(roles, table);
+    let a = aclOf(e, tx, table);
+    if (s.action === "owner") {
+        if (roles.length > 0 && !a.owns(roles)) { throw denied(`must be owner of table ${table}`); }
+        // Giving the table to the current role: nothing changes.
+        if (s.name === "current_user" || s.name === "session_user" || s.name === "current_role") {
+            return true;
+        }
+        mayOwn(e, tx, roles, s.name);
+        a.owner = s.name;
+    } else {
+        if (roles.length > 0 && !a.owns(roles)) { throw denied(`must be owner of table ${table}`); }
+        if (s.text === "enable") { a.rls = true; } else if (s.text === "disable") { a.rls = false; a.force = false; }
+        else if (s.text === "force") { a.rls = true; a.force = true; } else { a.force = false; }
+    }
+    e.setObject(tx, "acl", table, aclText(a));
+    return true;
+}
+/** Ok when `roles` hold privilege `letter` on `table`, else 42501 as PostgreSQL words it. */
+export function permit(e: Engine, tx: Tx, roles: Vec<string>, table: string, letter: string): bool throws DbError {
+    nativeTableAccess(roles, table);
+    if (roles.length === 0) { return true; }
+    if (aclOf(e, tx, table).allows(roles, letter)) { return true; }
+    throw denied(`permission denied for table ${table}`);
+}
+export function mustOwn(e: Engine, tx: Tx, roles: Vec<string>, table: string): bool throws DbError {
+    nativeTableAccess(roles, table);
+    if (roles.length === 0 || aclOf(e, tx, table).owns(roles)) { return true; }
+    throw denied(`must be owner of table ${table}`);
+}
+/** ALTER POLICY: a new name, roles, USING or WITH CHECK for the table's policy (`s.columns`: "rename:n", "to:a,b",
+ * "using:x", "check:x"). */
+export function alterPolicy(e: Engine, tx: mut Tx, s: Statement, roles: Vec<string>): bool throws DbError {
+    const t = s.table.toLowerCase();
+    nativeTableAccess(roles, t);
+    if (roles.length > 0 && !aclOf(e, tx, t).owns(roles)) { throw denied(`must be owner of table ${t}`); }
+    let ps = policiesOf(e, tx, t); let at: i64 = -1;
+    for (const i of range(0, ps.length)) { if (ps[i].name === s.name) { at = i; } }
+    if (at < 0) {
+        throw dbError({ kind: "missing_object" }, `policy "${s.name}" for table "${t}" does not exist`);
+    }
+    for (const part of s.columns) {
+        const colon = part.byteIndexOf(":");
+        if (colon < 0) { continue; }
+        const kind = part.byteSlice(0, colon);
+        const value = part.byteSlice(colon + 1, part.byteLength);
+        if (kind === "rename") {
+            for (const p of ps) {
+                if (p.name === value) {
+                    throw dbError(
+                        { kind: "duplicate_object" },
+                        `policy "${value}" for table "${t}" already exists`
+                    );
+                }
+            }
+            ps[at].name = value;
+        } else if (kind === "to") {
+            let rs: Vec<string> = [];
+            for (const r of value.split(",")) {
+                if (r !== "public" && roleOf(e, tx, r) === undefined) { throw noRole(r); }
+                rs.push(r);
+            }
+            ps[at].roles = rs;
+        } else if (kind === "using") {
+            if (ps[at].command === "insert") {
+                throw dbError({ kind: "syntax" }, "only WITH CHECK expression allowed for INSERT");
+            }
+            ps[at].using = value;
+        } else {
+            if (ps[at].command === "select" || ps[at].command === "delete") {
+                throw dbError({ kind: "syntax" }, "WITH CHECK cannot be applied to SELECT or DELETE");
+            }
+            ps[at].check = value;
+        }
+    }
+    e.setObject(tx, "policy", t, policiesText(ps));
+    return true;
+}
+/** `lines` ("key=value" lines) with `key` set to `value`. */
+function attributeSet(lines: string, key: string, value: string): string {
+    let out = "";
+    for (const line of lines.split("\n")) { if (line !== "" && !line.startsWith(`${key}=`)) { out += `${line}\n`; } }
+    return `${out}${key}=${value}\n`;
+}
+/** Catalog attribute `key` of role `r`, or `otherwise` when it was not set. */
+export function roleAttribute(r: Role, key: string, otherwise: string): string {
+    for (const line of r.attributes.split("\n")) {
+        if (line.startsWith(`${key}=`)) { return line.byteSlice(key.byteLength + 1, line.byteLength); }
+    }
+    return otherwise;
+}
+/** has_table_privilege(user, table, privileges): whether `user` holds any of the comma-separated privileges on `table`,
+ * by the role texts (roleTexts) and the table's ACL record `stored`. A superuser holds all, and so does a user with no
+ * role (the bootstrap superuser). */
+export function tableGranted(
+    texts: Map<string, string>, stored: Option<string>, user: string, table: string, privileges: string
+): bool throws DbError { return granted(texts, stored, user, table, privileges, undefined); }
+/** has_column_privilege(user, table, column, privileges): as tableGranted, on the table or on COLUMN. */
+export function columnGranted(
+    texts: Map<string, string>, stored: Option<string>, user: string, table: string, column: string, privileges: string
+): bool throws DbError { return granted(texts, stored, user, table, privileges, column); }
+function granted(
+    texts: Map<string, string>, stored: Option<string>, user: string, table: string, privileges: string,
+    column: Option<string>
+): bool throws DbError {
+    // Each privilege is read first: a name that is none is an error for every user, as in PostgreSQL.
+    let asked: Vec<string> = [];
+    for (const part of privileges.split(",")) {
+        let p = part.toLowerCase().trim();
+        if (p.endsWith(" with grant option")) { p = p.byteSlice(0, p.byteLength - 18).trim(); }
+        try { asked.push(privilegeLetters([p])); } catch {
+            throw dbError(
+                { kind: "query", cause: { kind: "invalid_parameter" } }, `unrecognized privilege type: "${part.trim()}"`
+            );
+        }
+    }
+    const name = user.toLowerCase();
+    if (name === "" || (name === BOOTSTRAP && (texts.get(BOOTSTRAP) ?? "") === "")) { return true; }
+    let roles: Vec<string> = [];
+    if (name === "public") {
+        roles = ["public"];
+    } else if ((texts.get(name) ?? "") === "") {
+        if (predefinedRole(name)) { roles = [name, "public"]; }
+        else { throw noRole(user); }
+    } else {
+        const found = grantRoles(texts, name);
+        if (found === undefined) { return true; } else { roles = found; }
+    }
+    const acl = aclParsed("acl", table, stored);
+    for (const l of asked) {
+        if (column === undefined ? acl.allows(roles, l) : acl.allowsColumn(roles, l, column!)) { return true; }
+    }
+    return false;
+}
+/** Whether role `r`'s VALID UNTIL deadline has passed at `nowUs` (Unix epoch microseconds). */
+function roleExpired(r: Role, nowUs: i64): bool {
+    const until = roleAttribute(r, "validuntil", "").trim();
+    if (until === "") { return false; }
+    const low = until.toLowerCase();
+    if (low === "infinity") { return false; }
+    if (low === "-infinity") { return true; }
+    const us = temporalOfText(until, TIMESTAMPTZ);
+    return us !== undefined && nowUs >= us;
+}
+/** The connection limit for role `user` in `texts` (-1 when unlimited or superuser). */
+export function roleConnLimit(texts: Map<string, string>, user: string): i64 {
+    const name = user.toLowerCase();
+    if (name === "") { return -1; }
+    const text = texts.get(name);
+    if (text === undefined) { return -1; }
+    const r = roleFromText(name, text);
+    if (r.superuser) { return -1; }
+    return parseI64(roleAttribute(r, "connlimit", "-1")).valueOr(-1);
+}
+/** How USER logs in, for every protocol (PG startup, RESP AUTH and HELLO AUTH, Kafka SASL PLAIN, Oracle), as
+ * PostgreSQL decides it: REFUSED, a role that may not log in (NOLOGIN, a VALID UNTIL that passed, CONNECTION LIMIT 0);
+ * else as SESSION (the role, "" for a name with no role, which runs as the bootstrap superuser), TRUSTED without a
+ * server password (SERVER), else by the server password (BYSERVER: a name with no role, and the bootstrap superuser
+ * with no password of its own: who holds the server password is the superuser under any name) or by the role's SCRAM
+ * VERIFIER ("" when it has none: no password logs it in). TEXTS: roleTexts. */
+export type Login = { refused: bool; session: string; trusted: bool; byServer: bool; verifier: string; connLimit: i64; };
+export function loginOf(texts: Map<string, string>, server: string, user: string): Login {
+    const refused: Login = { refused: true, session: "", trusted: false, byServer: false, verifier: "", connLimit: -1 };
+    const name = user.toLowerCase(); let verifier = ""; let session = ""; let connLimit: i64 = -1;
+    const text = texts.get(name);
+    if (text !== undefined) {
+        const r = roleFromText(name, text);
+        if (!r.login || roleExpired(r, sys.time() * 1000)) { return refused; }
+        verifier = r.verifier;
+        session = name;
+        if (!r.superuser) {
+            const parsed = parseI64(roleAttribute(r, "connlimit", "-1")).option();
+            if (parsed !== undefined) { connLimit = parsed; }
+            if (connLimit === 0) { return refused; }
+        }
+    }
+    const byServer = server !== "" && (session === "" || (name === BOOTSTRAP && verifier === ""));
+    return {
+        refused: false, session: session, trusted: server === "", byServer: byServer, verifier: verifier,
+        connLimit: connLimit
+    };
+}
+/** A login that sends its password in clear (RESP AUTH and HELLO AUTH, Kafka SASL PLAIN, Oracle) by loginOf: the
+ * session's role ("" for a name with no role, which runs as the bootstrap superuser), or none. */
+export function passwordLogin(
+    texts: Map<string, string>, server: string, user: string, password: bytes
+): Option<string> {
+    const l = loginOf(texts, server, user);
+    if (l.refused) { return undefined; }
+    if (l.trusted) { return l.session; }
+    if (l.byServer) { return equal(password, utf8(server)) ? l.session : undefined; }
+    // Bytes that are no text match no verifier: a logon with a wrong password decrypts to any bytes (TNS), and their
+    // text was a fault that ended the session's task with its socket open (the client waited).
+    if (!password.isUtf8(0, password.length)) { return undefined; }
+    const s = parseVerifier(l.verifier);
+    if (s !== undefined && equal(utf8(scramVerifier(string(password), s.salt, s.iterations)), utf8(l.verifier))) {
+        return l.session;
+    }
+    return undefined;
+}
+/** Whether ROLE, a session's role by passwordLogin, is a superuser in TEXTS (roleTexts): "" is the bootstrap superuser,
+ * and a role dropped since the login is not. */
+export function superuserOf(texts: Map<string, string>, role: string): bool {
+    if (role === "") { return true; }
+    const text = texts.get(role);
+    if (text !== undefined) { return roleFromText(role, text).superuser; }
+    return false;
+}
+/** USER's roles for a privilege check by the role texts TEXTS (roleTexts): USER, the roles it is a member of (through
+ * members of members) and PUBLIC; none when USER itself is a superuser (SUPERUSER is never inherited). */
+function grantRoles(texts: Map<string, string>, user: string): Option<Vec<string>> {
+    const role = (name: string): Option<Role> => {
+        const text = texts.get(name) ?? "";
+        if (text === "") { return undefined; }
+        return roleFromText(name, text);
+    };
+    const own = role(user);
+    if (own !== undefined && own.superuser) { return undefined; }
+    let roles = reached(role, user, "noinherit");
+    roles.push("public");
+    return roles;
+}
+/** Whether a session of ROLE ("" the bootstrap superuser, passwordLogin) holds each privilege of LETTERS on TABLE, whose
+ * ACL record is STORED, with no row security in force for it. A RESP command reads or writes whole rows, so a table whose
+ * policies apply to the role refuses it (fail closed). A role dropped since its login holds nothing. */
+export function relationGranted(
+    texts: Map<string, string>, role: string, table: string, stored: Option<string>, letters: string
+): bool {
+    if (role === "") { return true; }
+    if (texts.get(role) === undefined) { return false; }
+    const roles = grantRoles(texts, role);
+    if (roles === undefined) { return true; } else {
+        const acl = aclParsed("acl", table, stored);
+        for (const i of range(0, letters.byteLength)) {
+            if (!acl.allows(roles, letters.byteSlice(i, i + 1))) { return false; }
+        }
+        return !acl.rls || (acl.owns(roles) && !acl.force);
+    }
+}
+
+// ---- Oracle's O5LOGON verifier (ora/o5logon.vok) ------------------------------------------------
+
+/** The Oracle verifier a TNS login of `user` is challenged with, as (salt, hash), or none when the name cannot log in with a
+ * password: a role needs its own verifier; a name with no role, and the bootstrap superuser with none, are checked against
+ * the server password (`fresh`: a salt for that case). */
+export function oracleChallenge(
+    texts: Map<string, string>, server: string, user: string, fresh: bytes
+): Option<Vec<bytes>> {
+    const name = user.toLowerCase(); let verifier = ""; let known = false;
+    const text = texts.get(name);
+    if (text !== undefined) {
+        const r = roleFromText(name, text);
+        if (!r.login || roleExpired(r, sys.time() * 1000)) { return undefined; }
+        if (!r.superuser && parseI64(roleAttribute(r, "connlimit", "-1")).valueOr(-1) === 0) { return undefined; }
+        verifier = r.oracle;
+        known = true;
+        if (name === BOOTSTRAP && r.verifier === "") { known = false; }
+    }
+    if (known) {
+        const parts = verifier.split(":"); if (parts.length !== 2) { return undefined; }
+        return [hexDecode(parts[0]) ?? b"", hexDecode(parts[1]) ?? b""];
+    }
+    if (server === "") { return undefined; }
+    return [fresh, O5.passwordHash(O5.passwordKey(utf8(server), fresh, O5.ITERATIONS), fresh)];
+}
+/** information_schema.enabled_roles (rows of [role]) or, with `applicable`, applicable_roles (rows of [grantee, role,
+ * is_grantable]): the roles `user` reaches through its memberships. */
+export function roleRows(e: Engine, tx: Tx, user: string, applicable: bool): Vec<Vec<string>> {
+    let out: Vec<Vec<string>> = [];
+    for (const x of rolesThrough(e, tx, user, "")) {
+        if (x === "public") { continue; }
+        if (!applicable) { out.push([x]); continue; }
+        const r = roleOf(e, tx, x);
+        if (r !== undefined) {
+            for (const m of r.member) {
+                out.push([x, m, listHas(roleAttribute(r, "admin", ""), m) ? "YES" : "NO"]);
+            }
+        }
+    }
+    return out;
+}
+/** Whether row-level security passes `roles` by: a superuser (no roles) or a current role WITH BYPASSRLS. */
+export function bypassesRls(e: Engine, tx: Tx, roles: Vec<string>): bool {
+    if (roles.length === 0) { return true; }
+    const r = roleOf(e, tx, roles[0]);
+    if (r !== undefined) { return r.superuser || roleAttribute(r, "bypassrls", "0") === "1"; } else { return false; }
+}
+/** 42501 when row_security is off (`setting`) and policies would filter table `name`, as PostgreSQL refuses it. */
+export function rowSecurityOff(setting: string, name: string): bool throws DbError {
+    const s = setting.trim().toLowerCase();
+    if (s !== "off" && s !== "false" && s !== "0") { return true; }
+    throw denied(
+        `query would be affected by row-level security policy for table "${name.byteSlice(
+                name.byteLastIndexOf(".") + 1, name.byteLength
+            )}"`
+    );
+}
+/** The USAGE grants on object `name` of `kind`, as [grantee, "YES" | "NO"] (grantable): the owner first once the object
+ * has grants (PostgreSQL's ACL then lists it), "PUBLIC" for public. */
+export function usageGrants(e: Engine, tx: Tx, kind: string, name: string): Vec<Vec<string>> {
+    let out: Vec<Vec<string>> = [];
+    if ((e.objectIn(tx, "oacl", ownerKey(kind, name)) ?? "") === "") { return out; }
+    const a = grantsOn(e, tx, kind, name); const owner = a.owner === "" ? BOOTSTRAP : a.owner;
+    out.push([owner, "YES"]);
+    const held = grantOptions(a);
+    for (const i of range(0, a.grantees.length)) {
+        const g = a.grantees[i];
+        if (g.includes("\u0002") || g.endsWith("\u0003") || g === owner || !a.letters[i].includes("U")) { continue; }
+        out.push([g === "public" ? "PUBLIC" : g, held.allows([g], "U") ? "YES" : "NO"]);
+    }
+    return out;
+}
+/** The value of storage parameter `name` in stored options `text` ("{name=value,...}"); "" when not set. */
+export function relOption(text: string, name: string): string {
+    if (text.byteLength <= 2) { return ""; }
+    for (const item of text.byteSlice(1, text.byteLength - 1).split(",")) {
+        const at = item.byteIndexOf("=");
+        if (item.byteSlice(0, at) === name) { return item.byteSlice(at + 1, item.byteLength); }
+    }
+    return "";
+}
+/** Whether view `view` checks its relations' privileges as the user who reads it (security_invoker), not as its owner. */
+export function viewInvoker(e: Engine, tx: Tx, view: string): bool {
+    return optionBool(relOption(e.objectIn(tx, "reloptions", view) ?? "", "security_invoker")) === 1;
+}
+/** 1 true, 0 false, -1 not a boolean (parse_bool). */
+export function optionBool(v: string): i64 {
+    const w = v.trim().toLowerCase();
+    if (w === "1" || w === "on" || (w.byteLength > 0 && ("true".startsWith(w) || "yes".startsWith(w)))) { return 1; }
+    if (w === "0" || w === "off" || w === "of" || (w.byteLength > 0 && ("false".startsWith(w) || "no".startsWith(w)))) {
+        return 0;
+    }
+    return -1;
+}
+/** Moves the grants on column `column` of table `table` to column `to` (RENAME COLUMN); "" drops them (DROP COLUMN). */
+export function moveColumnGrants(e: Engine, tx: mut Tx, table: string, column: string, to: string): void {
+    const old = aclOf(e, tx, table); let a = old; a.grantees = []; a.letters = []; let moved = false;
+    for (const i of range(0, old.grantees.length)) {
+        const g = old.grantees[i]; const at = g.byteIndexOf("\u0002");
+        if (at >= 0 && g.byteSlice(at + 1, g.byteLength) === column) {
+            moved = true;
+            if (to === "") { continue; }
+            a.grantees.push(g.byteSlice(0, at + 1) + to);
+        } else {
+            a.grantees.push(g);
+        }
+        a.letters.push(old.letters[i]);
+    }
+    if (moved) { e.setObject(tx, "acl", table, aclText(a)); }
+}

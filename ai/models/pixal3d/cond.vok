@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/pixal3d/cond: what Pixal3D's flows see of the picture: DINOv3's 5 global tokens, and for each token at
+// a voxel the picture's features where the voxel's grid point falls in the picture (view-aligned projection, a
+// pinhole camera in front of the object), sampled bilinearly from the patch features and, past the first stage, from
+// those features upsampled by NAF (valeoai's Neighborhood Attention Filtering) to the picture's pixels.
+//
+// NAF is evaluated only at the pixels the samples read. Its dilated 9 x 9 neighborhood attention over nearest-upsampled
+// keys and values is, exactly, each pixel's attention over the 81 patch cells of a window around its own cell (the
+// window shifted inward at the edges): no upsampled keys or values exist, and one Tile program a pixel and a head
+// reads them.
+import * as Math from "vok/math";
+import {Gpu} from "@vok/hw/gpu";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import {Tensor, placedOn} from "../../tensor/core.vok";
+import * as Conv from "../../netops/conv.vok";
+import * as Tile from "../../tile/ir.vok";
+import {kernel, room, each, eachRun, ELEMENTS} from "../../tile/launch.vok";
+import {vaeConv} from "../../parts/vae.vok";
+import {Weights, weights} from "../../parts/blocks.vok";
+import {Dino, FIRST} from "../../parts/dinov3.vok";
+import {Picture} from "./flow.vok";
+
+/** The camera: its horizontal field of view (radians) and the object's scale; it looks at the object's center from
+ * the distance at which the object's width fills the picture. */
+export type Camera = { fov: f64; scale: f64; };
+/** The camera of a picture without its own estimate (pixal3d.cpp's single-view default). */
+export const CAMERA: Camera = { fov: 0.3490658503988659, scale: 1.0 };
+function Camera.distance(self: Camera): f64 { return 0.5 / (Math.tan(self.fov / 2.0) * self.scale); }
+
+// ---- NAF ----------------------------------------------------------------------------------------------------------
+/** A convolution's weight (as vaeConv reads it: [out, in k k]) and bias. */
+type Conv2 = { w: Tensor; b: Tensor; };
+/** A NAF encoder block: GroupNorm (8), SiLU, conv, GroupNorm, SiLU, conv. */
+type Block = { n1w: Tensor; n1b: Tensor; c1: Conv2; n2w: Tensor; n2b: Tensor; c2: Conv2; };
+/** A branch of NAF's picture encoder: a conv and two blocks. */
+type Branch = { first: Conv2; blocks: Vec<Block>; };
+/** NAF: its picture's two encoders (pixels and semantics) and its rotary periods. */
+export type Naf = { gpu: Gpu; branches: Vec<Branch>; periods: Tensor; };
+const NAF_HEADS: i64 = 4;
+const NAF_HEAD: i64 = 64;
+const NAF_WINDOW: i64 = 9;
+const NAF_TILE: i64 = 128;
+function Weights.conv2(self: Weights, name: string): Conv2 throws string {
+    const w = self.at(`${name}.weight`, true);
+    let per: i64 = 1; for (const d of w.shape.slice(1, w.shape.length)) { per *= d; }
+    return { w: w.reshape([w.shape[0], per]), b: self.at(`${name}.bias`, false) };
+}
+function Weights.branch(self: Weights, name: string): Branch throws string {
+    let blocks: Vec<Block> = [];
+    for (const i of [1, 2]) {
+        const b = `${name}.${i}`;
+        blocks.push({
+            n1w: self.at(`${b}.norm1.weight`, false), n1b: self.at(`${b}.norm1.bias`, false), c1: self.conv2(`${b}.conv1`),
+            n2w: self.at(`${b}.norm2.weight`, false), n2b: self.at(`${b}.norm2.bias`, false), c2: self.conv2(`${b}.conv2`)
+        });
+    }
+    return { first: self.conv2(`${name}.0`), blocks: blocks };
+}
+/** NAF of file `path` (naf_release.pth, read as stored). */
+export function loadNaf(path: string, gpu: Gpu): Naf throws string {
+    const w = weights(path, gpu);
+    return {
+        gpu: gpu, branches: [w.branch("image_encoder.encoder"), w.branch("image_encoder.sem_encoder")],
+        periods: w.at("image_encoder.rope.periods", false)
+    };
+}
+function conv(x: Tensor, c: Conv2): Tensor { return vaeConv(x, c.w, c.b, false, false, TensorCore.BF16); }
+function Branch.of(self: Branch, x: Tensor): Tensor {
+    let h = conv(x, self.first);
+    for (const b of self.blocks) {
+        h = conv(Conv.groupNorm(h, 8, b.n1w, b.n1b, 1.0e-5, true, TensorCore.BF16), b.c1);
+        h = conv(Conv.groupNorm(h, 8, b.n2w, b.n2b, 1.0e-5, true, TensorCore.BF16), b.c2);
+    }
+    return h;
+}
+/** The mean of x ([c, h, w]) over blocks of `by` x `by`. */
+function pooled(x: Tensor, by: i64): Tensor {
+    if (by === 1) { return x; }
+    const c = x.shape[0]; const h = x.shape[1] / by; const w = x.shape[2] / by;
+    const s = x.cast(TensorCore.F32).reshape([c, h, by, w, by]).sumTo([c, h, 1, w, 1]);
+    return TensorLazy.lazy(s).mul(TensorLazy.lazy(TensorCore.scalar(1.0 / f64(by * by)))).eval().reshape([c, h, w]);
+}
+/** Element e of TURNED: channel e / T^2, pixel e % T^2 of x ([4 heads 64, T, T]) turned by NAF's rotary angles: pair
+ * (d, d + 32) of a head by 2 pi times the pixel's row (d < 16) or column, each in -1..1 at the pixel's center, over
+ * the period d % 16. */
+const TURNED = kernel((p, a): void => {
+    const t = i64(a[0]); const X = p.read(1, [ELEMENTS]); const P = p.read(2, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const pixels = p.integer(t * t);
+        const ch = e.div(pixels); const pix = e.rem(pixels); const d = ch.rem(p.integer(NAF_HEAD));
+        const half = d.rem(p.integer(32)); const k = half.rem(p.integer(16));
+        const along = half.lt(p.integer(16)).select(pix.div(p.integer(t)), pix.rem(p.integer(t))).to(Tile.F32);
+        const where = along.add(p.k(0.5)).div(p.k(f64(t))).mul(p.k(2.0)).sub(p.k(1.0));
+        const angle = where.mul(p.k(6.283185307179586)).div(P.gather(k).to(Tile.F32));
+        const first = d.lt(p.integer(32));
+        const partner = first.select(e.add(pixels.mul(p.integer(32))), e.sub(pixels.mul(p.integer(32))));
+        const x = X.gather(e).to(Tile.F32); const y = X.gather(partner).to(Tile.F32);
+        const turn = first.select(y.mul(p.k(-1.0)), y);
+        return x.mul(angle.add(p.k(1.5707963267948966)).sin()).add(turn.mul(angle.sin()));
+    }, Tile.I64);
+});
+/** Program (m, h): head h of query m's attention over the 81 cells of its window: its queries ([m, 256]), the cells'
+ * keys ([cells, 256]) and values ([cells, c]), and each query's window's first cell ([m], F32), on a grid of `side`
+ * cells a row; scores q · k / 8. */
+const ATTEND = kernel((p, a): void => {
+    const side = i64(a[0]); const c = i64(a[1]); const vh = c / NAF_HEADS; const width = NAF_HEADS * NAF_HEAD;
+    const m = p.id(0); const h = p.id(1);
+    const Q = p.read(1, [ELEMENTS]); const K = p.read(2, [ELEMENTS]); const V = p.read(3, [ELEMENTS]);
+    const S = p.read(4, [ELEMENTS]);
+    // The 81 cells of the window, in a tile of 128 (tile sizes are powers of two): the rest repeat the last cell
+    // and weigh nothing.
+    const all = p.iota([NAF_TILE, 1], 0, Tile.I64);
+    const inside = all.lt(p.integer(NAF_WINDOW * NAF_WINDOW));
+    const i = all.minimum(p.integer(NAF_WINDOW * NAF_WINDOW - 1));
+    const start = S.gather(m.value(Tile.I64)).to(Tile.I64);
+    const cells = start.add(i.div(p.integer(NAF_WINDOW)).mul(p.integer(side))).add(i.rem(p.integer(NAF_WINDOW)));
+    const hk = h.value(Tile.I64).mul(p.integer(NAF_HEAD));
+    const q = Q.gather(m.value(Tile.I64).mul(p.integer(width)).add(hk).add(p.iota([1, NAF_HEAD], 1, Tile.I64))).to(Tile.F32);
+    const k = K.gather(cells.mul(p.integer(width)).add(hk).add(p.iota([1, NAF_HEAD], 1, Tile.I64))).to(Tile.F32);
+    const s = inside.select(k.mul(q).sum(1).mul(p.k(0.125)), p.k(-1.0e30));
+    const e = s.sub(s.max(0)).exp(); const total = e.sum(0);
+    // The values 64 columns at a time: a [128, 256] tile spills, and the driver then holds local memory for it on
+    // every thread of the card.
+    const part = vh % 64 === 0 ? 64 : vh;
+    for (const j of range(0, vh / part)) {
+        const col = h.value(Tile.I64).mul(p.integer(vh)).add(p.integer(j * part));
+        const v = V.gather(cells.mul(p.integer(c)).add(col).add(p.iota([1, part], 1, Tile.I64))).to(Tile.F32);
+        p.write(0, [1, part]).putWindow(v.mul(e).sum(0).div(total), [m, h.mul(p.int(vh)).add(p.int(j * part))]);
+    }
+});
+/** NAF's queries and keys for `image` ([3, S, S] in 0..1 on the GPU) upsampling a `cells` x `cells` grid to `t` x `t`
+ * pixels: the turned queries ([t^2, 256], pixel rows) and the cells' keys ([cells^2, 256]). */
+type Guide = { queries: Tensor; keys: Tensor; t: i64; cells: i64; };
+function Naf.guide(self: Naf, image: Tensor, t: i64, cells: i64): Guide {
+    const s = image.shape[1];
+    const both = TensorCore.concat([self.branches[0].of(image), self.branches[1].of(image)], 0);
+    const q = pooled(both, s / t).cast(TensorCore.F32);
+    const turned = room(q, q.shape, TensorCore.F32);
+    eachRun(TURNED, turned.reshape([q.size()]), [q.reshape([q.size()]), self.periods], [f64(t)]);
+    const width = NAF_HEADS * NAF_HEAD;
+    return {
+        queries: turned.reshape([width, t * t]).permute([1, 0]),
+        keys: pooled(turned, t / cells).reshape([width, cells * cells]).permute([1, 0]), t: t, cells: cells
+    };
+}
+/** The upsampled features ([pixels.length, c] F32) at `pixels` (row-major pixel indices of t x t) from the cells'
+ * features `values` ([cells^2, c]). */
+function Guide.at(self: Guide, pixels: Vec<i64>, values: Tensor): Tensor {
+    const some: Option<Gpu> = values.gpu(); const n = pixels.length; const c = values.shape[1];
+    const d = self.t / self.cells; let ids: Vec<f32> = []; let starts: Vec<f32> = [];
+    const first = (cell: i64): i64 => Math.minI64(Math.maxI64(cell - NAF_WINDOW / 2, 0), self.cells - NAF_WINDOW);
+    for (const px of pixels) {
+        ids.push(f64(px));
+        starts.push(f64(first(px / self.t / d) * self.cells + first(px % self.t / d)));
+    }
+    const q = self.queries.takeAt(placedOn(TensorCore.fromData([n], ids), some));
+    const out = room(values, [n, c], TensorCore.F32);
+    ATTEND.run(
+        [n, NAF_HEADS], [out, q, self.keys, values, placedOn(TensorCore.fromData([n], starts), some)],
+        [f64(self.cells), f64(c)]
+    );
+    return out;
+}
+
+// ---- Projection ---------------------------------------------------------------------------------------------------
+/** Bilinear samples of a `side` x `side` map at points: each point's 4 texels (row-major indices) and weights. */
+type Taps = { texels: Vec<i64>; weights: Vec<f32>; };
+/** The taps of grid voxels `coords` (x, y, z triples) of a grid of `grid` points a side (each point at -1 + 2 c /
+ * (grid - 1)) seen by `camera` in a picture of `size` pixels, on a map of `side` texels (torch's grid_sample:
+ * bilinear, align_corners false, borders repeated). */
+function taps(coords: Vec<i64>, grid: i64, camera: Camera, size: i64, side: i64): Taps {
+    const n = coords.length / 3; const s = 2.0 * camera.scale; const d = camera.distance();
+    const f = f64(size) / (2.0 * Math.tan(camera.fov / 2.0));
+    let texels: Vec<i64> = []; let w: Vec<f32> = [];
+    for (const i of range(0, n)) {
+        const at = (k: i64): f64 => (-1.0 + 2.0 * f64(coords[3 * i + k]) / f64(grid - 1)) / s;
+        const depth = d - at(2);
+        const u = f * at(0) / depth + f64(size) / 2.0; const v = -f * at(1) / depth + f64(size) / 2.0;
+        const clamp = (x: f64): f64 => Math.min(Math.max(x, 0.0), f64(side - 1));
+        const ix = clamp((u + 0.5) * f64(side) / f64(size) - 0.5); const iy = clamp((v + 0.5) * f64(side) / f64(size) - 0.5);
+        const x0 = i64(Math.floor(ix)); const y0 = i64(Math.floor(iy));
+        const x1 = Math.minI64(x0 + 1, side - 1); const y1 = Math.minI64(y0 + 1, side - 1);
+        const fx = ix - f64(x0); const fy = iy - f64(y0);
+        texels.push(y0 * side + x0); texels.push(y0 * side + x1); texels.push(y1 * side + x0); texels.push(y1 * side + x1);
+        w.push((1.0 - fx) * (1.0 - fy)); w.push(fx * (1.0 - fy)); w.push((1.0 - fx) * fy); w.push(fx * fy);
+    }
+    return { texels: texels, weights: w };
+}
+/** The taps' rows of `values` ([taps, c]: one row a texel of `t`) mixed by their weights: [points, c] F32. */
+function mixed(values: Tensor, t: Taps): Tensor {
+    const n = t.weights.length / 4; const c = values.shape[1]; const some: Option<Gpu> = values.gpu();
+    const w = placedOn(TensorCore.fromData([n, 4, 1], t.weights), some);
+    return TensorLazy.lazy(values.cast(TensorCore.F32).reshape([n, 4, c])).mul(TensorLazy.lazy(w)).eval()
+        .sumTo([n, 1, c]).reshape([n, c]);
+}
+function ids(t: Taps, gpu: Gpu): Tensor {
+    const some: Option<Gpu> = gpu; let v: Vec<f32> = [];
+    for (const x of t.texels) { v.push(f64(x)); }
+    return placedOn(TensorCore.fromData([v.length], v), some);
+}
+
+// ---- Seeing a picture ---------------------------------------------------------------------------------------------
+/** A picture as one size of the flows sees it: DINOv3's tokens of it, and NAF's guides to the pixel sizes asked. */
+export type Seen = { size: i64; tokens: Tensor; guides: Vec<Guide>; };
+/** `pixels` ([3, size, size] in 0..1 on the host) through DINOv3 (its features after a plain LayerNorm), with NAF's
+ * guides to each of `ts` pixels a side. */
+export function seen(dino: Dino, naf: Naf, pixels: Tensor, ts: Vec<i64>): Seen {
+    const size = pixels.shape[1]; const some: Option<Gpu> = naf.gpu;
+    const image = placedOn(pixels, some).cast(TensorCore.BF16);
+    return { size: size, tokens: dino.tokens(pixels, false, false), guides: ts.map(t => naf.guide(image, t, size / 16)) };
+}
+/** What the flows see of the picture at the voxels `coords` of a grid of `grid` a side: the global tokens and the
+ * projected patch features, then, with `t` (0: none), NAF's features upsampled to `t` pixels beside them. */
+export function Seen.picture(self: Seen, coords: Vec<i64>, grid: i64, camera: Camera, t: i64): Picture {
+    const gpu = self.tokens.gpu()!; const cells = self.size / 16;
+    const patches = self.tokens.rows(FIRST, FIRST + cells * cells);
+    const lr = taps(coords, grid, camera, self.size, cells);
+    const low = mixed(patches.takeAt(ids(lr, gpu)), lr);
+    const global = self.tokens.rows(0, FIRST);
+    if (t === 0) { return { global: global, proj: low }; }
+    const g = self.guides.filter(x => x.t === t)[0]; const hr = taps(coords, grid, camera, self.size, t);
+    return { global: global, proj: TensorCore.concat([low, mixed(g.at(hr.texels, patches), hr)], 1) };
+}

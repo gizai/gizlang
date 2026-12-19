@@ -1,0 +1,543 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The engine: the log records of operations and journals.
+import {IoError} from "vok/system";
+import {writeU32LE, writeU64LE} from "vok/text";
+import {Value, Schema, writeSchema} from "@vok/model/value";
+import {Reader, reader, ReadResources, encodedParts} from "@vok/storage/codec";
+import {FrameRange, CommitRange, GroupHeader} from "./log.vok";
+import {resources} from "@vok/storage/disk";
+import {Segment} from "./segment.vok";
+import * as Journal from "./journal.vok";
+import * as JournalPosition from "vok/journal";
+import {DbError, dbError} from "@vok/model/error";
+import {
+    ioFault,
+    Op,
+    Tx,
+    emptyTx,
+    Ops,
+    ownDropped,
+    ownAt,
+    noteOp,
+    Engine,
+    recordHead,
+    JournalEncoding,
+    DECODED_OPS,
+    opAt,
+    ownImage,
+    JournalAppendix,
+    SEGMENT_APPENDIX,
+    readSegmentChunk,
+    readJournalAppendix,
+    journalSlot,
+    journalEntry,
+    JournalProgress,
+    JournalChunkRead
+} from "./engine.vok";
+
+type Observation = {row: Option<Vec<Value>>;};
+function Engine.observeIn(
+    self: Engine, tx: Tx, name: string, key: Value
+): Observation throws DbError {
+    const at = ownAt(tx, name, key);
+    if (at >= 0) {
+        const matched = tx.ops.at(at);
+        switch (matched.kind) {
+            case "put": { const row = matched.row; return {row: row}; }
+            case "delete": { break; }
+            case "drop": { break; }
+            case "schema": { break; }
+            case "object": { break; }
+        }
+        return {row: undefined};
+    }
+    if (ownDropped(tx, name)) { return {row: undefined}; }
+    const found = self.storedIn(tx, name);
+    if (found === undefined) {
+        if (self.schemaIn(tx, name) !== undefined) { return {row: undefined}; }
+        throw dbError({ kind: "missing" }, `no such table: ${name}`);
+    }
+    return {row: self.seesOf(tx, name, key, undefined)};
+}
+/** PLAIN: tables whose keys the operations write once each (Own.rewritten): their row ops read no earlier one, so they
+ * are not staged for later reads (a million-row commit encoded and noted every row a second time). The operations
+ * start at OPSSTART in the record.
+ * While no operation has a before-image the appendix is version 4: a schema slot per operation, which is its own
+ * image (ownImage), and the index of the operations themselves; version 2 encoded each row again with a checksum (a
+ * third of a load's commit). The first before-image turns it into version 2, the operations before it encoded then. */
+export function Engine.journalOpsAt(
+    self: Engine,
+    ops: Ops,
+    sequence: i64,
+    operationStart: i64,
+    opsStart: i64,
+    maxBytes: i64,
+    plain: Vec<string>,
+    images: Vec<Option<Vec<Value>>>
+): JournalEncoding throws DbError {
+    if (self.history === "") {
+        throw dbError({ kind: "protocol" }, "journal recording requires a durable history identity");
+    }
+    if (operationStart < 0 || ops.length > JournalPosition.COMMIT_END - operationStart) {
+        throw dbError({ kind: "limit" }, "journal operation coordinate exhausted");
+    }
+    if (maxBytes < 16 || ops.length > (maxBytes - 16) / 8) {
+        throw dbError({ kind: "program_limit" }, "transaction and reversible images exceed the WAL record bound");
+    }
+    const overhead = 16 + 8 * ops.length;
+    let staged = emptyTx(0, self.clock);
+    let entries = encodedParts();
+    let offsets = encodedParts();
+    let first = b"";
+    writeU64LE(first, 0u);
+    offsets.append(first);
+    let total: i64 = 0;
+    // Appendix version 2: each schema once in a table at its head, entries name it by slot.
+    let schemas: Vec<Schema>= []; let dictionary = b"";
+    // A table's schema changes only at a schema, drop or object op (epoch): between them its slot is reused without
+    // comparing the schema (a deep comparison per row of a million-row commit).
+    let epoch: i64 = 0; let cachedTable = ""; let cachedEpoch: i64 = -1; let cachedSlot = Journal.NO_SCHEMA;
+    let compact = true;
+    let slots: Vec<i64>= [];
+    let decoded: Vec<Option<Op>>= [];
+    let kept: i64 = 0;
+    const keep = ops.length <= DECODED_OPS;
+    for (const ordinal of range(0, ops.length)) {
+        const op = ops.at(ordinal);
+        switch (op.kind) {
+            case "put": { break; }
+            case "delete": { break; }
+            case "schema": { epoch += 1; break; }
+            case "drop": { epoch += 1; break; }
+            case "object": { epoch += 1; break; }
+        }
+        let c: Journal.Change = {
+            position: {
+                shard: JournalPosition.SHARD,
+                history: self.history,
+                sequence: sequence,
+                operation: operationStart + ordinal
+            },
+            kind: "object",
+            table: "",
+            key: { kind: "null" },
+            before: [],
+            after: [],
+            schema: undefined
+        };
+        let schema: Option<Schema> = undefined;
+        let observed: Observation = {row: undefined};
+        switch (op.kind) {
+            case "put": {
+                const name = op.table; const given = op.row;
+                const declared = self.schemaIn(staged, name);
+                if (declared === undefined) {
+                    throw dbError({ kind: "missing" }, `no such table: ${name}`);
+                }
+                const s = declared;
+                schema = s;
+                let row = given; if (row.length > s.columns.length) { row = row.slice(0, s.columns.length); }
+                while (row.length < s.columns.length) { row.push(s.columns[row.length].fill); }
+                c.kind = "row"; c.table = name; c.key = ops.keyOf(ordinal, s, row); c.after = row;
+                let hinted = false;
+                if (ordinal < images.length) {
+                    const image2 = images[ordinal];
+                    if (image2 !== undefined) { c.before = image2; hinted = true; }
+                }
+                if (!hinted) {
+                    observed = self.observeIn(staged, name, c.key);
+                    const image3 = observed.row;
+                    if (image3 !== undefined) { c.before = image3; }
+                }
+                if (c.before.length > 0) {
+                    while (c.before.length < s.columns.length) { c.before.push(s.columns[c.before.length].fill); }
+                    if (c.before.length > s.columns.length) { c.before = c.before.slice(0, s.columns.length); }
+                }
+                c.schema = schema; break;
+            }
+            case "delete": {
+                const name = op.table; const key = op.key;
+                c.kind = "row"; c.table = name; c.key = key; c.schema = self.schemaIn(staged, name);
+                observed = self.observeIn(staged, name, key);
+                const before2 = observed.row;
+                if (before2 !== undefined) { c.before = before2; }
+                const s2 = c.schema;
+                if (s2 !== undefined) {
+                    if (c.before.length > 0) {
+                        while (c.before.length < s2.columns.length) {
+                            c.before.push(s2.columns[c.before.length].fill);
+                        }
+                        if (c.before.length > s2.columns.length) { c.before = c.before.slice(0, s2.columns.length); }
+                    }
+                } break;
+            }
+            case "schema": {
+                const s = op.schema;
+                c.kind = "schema";
+                c.table = s.name;
+                c.schema = s;
+                staged.catalog = true;
+                break;
+            }
+            case "drop": {
+                const name = op.table;
+                c.kind = "drop";
+                c.table = name;
+                c.schema = self.schemaIn(staged, name);
+                staged.catalog = true; break;
+            }
+            case "object": {
+                const kind = op.of;
+                const name = op.name;
+                c.table = `${kind}:${name}`;
+                staged.catalog = true;
+                break;
+            }
+        }
+        if (keep || (c.kind === "row" && c.after.length > 0 && c.before.length === 0)) {
+            decoded.push(op);
+            kept += 1;
+        }
+        else { decoded.push(undefined); }
+        let slot = Journal.NO_SCHEMA; const s3 = c.schema;
+        if (s3 !== undefined) {
+            if (c.table === cachedTable && epoch === cachedEpoch) { slot = cachedSlot; }
+            else {
+                for (const i of range(0, schemas.length)) { if (schemas[i] === s3) { slot = i; } }
+                if (slot === Journal.NO_SCHEMA) {
+                    let one = b"";
+                    writeSchema(one, s3);
+                    writeU32LE(dictionary, u64(one.length));
+                    dictionary += one;
+                    slot = schemas.length;
+                    schemas.push(s3);
+                }
+                cachedTable = c.table;
+                cachedEpoch = epoch;
+                cachedSlot = slot;
+            }
+        }
+        if (compact && c.before.length > 0) {
+            compact = false;
+            for (const earlier of range(0, ordinal)) {
+                const p: JournalPosition.Position = {
+                    shard: JournalPosition.SHARD,
+                    history: self.history,
+                    sequence: sequence,
+                    operation: operationStart + earlier
+                };
+                let schemaAt: Schema | undefined = undefined;
+                if (slots[earlier] !== Journal.NO_SCHEMA) { schemaAt = schemas[slots[earlier]]; }
+                let own: Journal.Change | undefined = undefined;
+                try {
+                    own = ownImage(opAt(ops, decoded, earlier), schemaAt, p, 9223372036854775807);
+                } catch (m) { throw dbError({ kind: "internal" }, m); }
+                try {
+                    Journal.entryWireSize(own!, maxBytes - overhead - total - dictionary.length - 4);
+                } catch (m) { throw dbError({ kind: "program_limit" }, m); }
+                const item = Journal.encodeEntry(own!, slots[earlier]);
+                entries.append(item);
+                total += item.length;
+                let offset = b"";
+                writeU64LE(offset, u64(total));
+                offsets.append(offset);
+            }
+        }
+        if (compact) { slots.push(slot); c.before = []; } else {
+            let item = b"";
+            try {
+                Journal.entryWireSize(c, maxBytes - overhead - total - dictionary.length - 4);
+            } catch (m) {
+                c.before = [];
+                throw dbError({ kind: "program_limit" }, m);
+            }
+            item = Journal.encodeEntry(c, slot);
+            c.before = [];
+            entries.append(item);
+            total += item.length;
+            let offset = b"";
+            writeU64LE(offset, u64(total));
+            offsets.append(offset);
+        }
+        let stagedOp = op; let once = false;
+        switch (op.kind) {
+            case "put": {
+                const name = op.table;
+                stagedOp = { kind: "put", table: name, row: c.after };
+                once = plain.includes(name);
+                break;
+            }
+            case "delete": { const name = op.table; once = plain.includes(name); break; }
+            case "schema": { break; }
+            case "drop": { break; }
+            case "object": { break; }
+        }
+        // Staged ops are indexed by their place among the staged (ownAt), not by ordinal.
+        if (!once) { staged.ops.push(stagedOp); noteOp(staged, staged.ops.length - 1, stagedOp, schema); }
+    }
+    if (kept === 0) { decoded = []; }
+    if (compact) {
+        const appendix = compactAppendix(dictionary, schemas.length, slots, ops, opsStart, decoded);
+        if (appendix.length > maxBytes) {
+            throw dbError({ kind: "program_limit" }, "transaction and reversible images exceed the WAL record bound");
+        }
+        return appendix;
+    }
+    let header = b"";
+    writeU32LE(header, 2u);
+    writeU32LE(header, u64(ops.length));
+    writeU32LE(header, u64(schemas.length));
+    writeU32LE(header, u64(dictionary.length));
+    header += dictionary;
+    return {
+        sections: [[header], offsets.data, entries.data],
+        length: header.length + offsets.length + entries.length,
+        decoded: decoded
+    };
+}
+/** A journal appendix of version 4: the schema table (DICTIONARY, COUNT schemas), a schema slot per operation and the
+ * index of the operations, which start at OPSSTART in the record. */
+function compactAppendix(
+    dictionary: bytes, count: i64, slots: Vec<i64>, ops: Ops, opsStart: i64, decoded: Vec<Option<Op>>
+): JournalEncoding {
+    let header = b"";
+    writeU32LE(header, 4u);
+    writeU32LE(header, u64(ops.length));
+    writeU32LE(header, u64(count));
+    writeU32LE(header, u64(dictionary.length));
+    header += dictionary;
+    let named = encodedParts();
+    let part = b"";
+    for (const slot of slots) {
+        writeU32LE(part, u64(slot));
+        if (part.length >= 65536) { named.append(part); part = b""; }
+    }
+    named.append(part);
+    let index = encodedParts();
+    part = b"";
+    for (const i of range(0, ops.length)) {
+        writeU64LE(part, u64(opsStart + ops.offsets[i]));
+        if (part.length >= 65536) { index.append(part); part = b""; }
+    }
+    writeU64LE(part, u64(opsStart + ops.byteLength()));
+    index.append(part);
+    return {
+        sections: [[header], named.data, index.data],
+        length: header.length + named.length + index.length,
+        decoded: decoded
+    };
+}
+/** Row R of segment S of a chunk of SCHEMA: a column the segment lacks (added since) is its fill. */
+function segmentRow(s: Segment, schema: Schema, r: i64): Vec<Value> {
+    let row: Vec<Value>= [];
+    for (const c of range(0, schema.columns.length)) {
+        if (c < s.columns.length) { row.push(s.columns[c].value(r, schema.columns[c].ty)); }
+        else { row.push(schema.columns[c].fill); }
+    }
+    return row;
+}
+export function Engine.journalReadChunk(
+    self: Engine,
+    commit: CommitRange,
+    frame: FrameRange,
+    context: Option<ReadResources>,
+    after: JournalPosition.Position,
+    table: string,
+    maxRows: i64,
+    maxBytes: i64,
+    operationStart: i64,
+    progress: mut JournalProgress
+): JournalChunkRead throws DbError {
+    let input: Reader | undefined = undefined; let expected: GroupHeader | undefined = undefined;
+    const resources = context;
+    if (resources === undefined) {
+        const opened: Reader = self.log.frameReader(frame, undefined).mapErr(ioFault);
+        input = opened;
+    } else {
+        const chunk = self.log.commitChunk(commit, frame, resources).mapErr(ioFault);
+        input = chunk.reader;
+        expected = chunk.header;
+    }
+    let r = input!;
+    let read: JournalChunkRead | undefined = undefined; let closeError: IoError | undefined = undefined;
+    try {
+        read = self.journalReadChunkIn(r, expected, after, table, maxRows, maxBytes, operationStart, progress);
+    } finally { try { r.dispose(); } catch (e) { closeError = e; } }
+    if (closeError !== undefined) { throw ioFault(closeError); }
+    return read!;
+}
+function Engine.journalReadChunkIn(
+    self: Engine,
+    r: mut Reader,
+    expected: Option<GroupHeader>,
+    after: JournalPosition.Position,
+    table: string,
+    maxRows: i64,
+    maxBytes: i64,
+    operationStart: i64,
+    progress: mut JournalProgress
+): JournalChunkRead throws DbError {
+    const head = recordHead(r);
+    const bodyAt = r.at;
+    if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+    if (r.bad || head.ts <= 0) { throw dbError({ kind: "corrupt" }, "invalid journal record header"); }
+    if (expected !== undefined) {
+        const envelope = expected;
+        if (head.ts !== envelope.sequence || head.wall !== envelope.wall) {
+            throw dbError({ kind: "corrupt" }, "group chunk payload differs from its commit envelope");
+        }
+    }
+    if (head.ts > self.committed) { return {complete: true, sequence: head.ts, count: 0, wall: head.wall}; }
+    if (head.ts < after.sequence || (head.ts === after.sequence && after.operation === JournalPosition.COMMIT_END)) {
+        return {complete: true, sequence: head.ts, count: 0, wall: head.wall};
+    }
+    if (head.journal === 0) {
+        throw
+            dbError(
+                { kind: "unsupported" },
+                "the WAL record holds no reversible images; begin from an explicit new snapshot boundary"
+            )
+        ;
+    }
+    if (head.journal < r.at + 4 || head.journal > r.length - 16) {
+        throw dbError({ kind: "corrupt" }, "invalid journal appendix offset");
+    }
+    r.at = head.journal;
+    let read: JournalAppendix | undefined = undefined;
+    try { read = readJournalAppendix(r); } catch (e) { if (r.error === undefined) { throw e; } }
+    if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+    const appendix = read!;
+    const count = appendix.count;
+    let payload = appendix.index + (count + 1) * 8;
+    if (appendix.version >= SEGMENT_APPENDIX) { payload = appendix.index; }
+    if (r.bad || count <= 0 || payload > r.length || count > JournalPosition.COMMIT_END - operationStart) {
+        throw dbError({ kind: "corrupt" }, "invalid journal operation count");
+    }
+    if (expected !== undefined && expected.operations !== count) {
+        throw dbError({ kind: "corrupt" }, "group chunk operation count mismatch");
+    }
+    let ordinal: i64 = 0;
+    if (head.ts === after.sequence) {
+        ordinal = after.operation + 1 - operationStart;
+        if (ordinal < 0) { ordinal = 0; }
+        if (ordinal > count) { ordinal = count; }
+    }
+    // A segment chunk's row r is its put r, read from the decoded segment, and its before-image row r of the images.
+    if (appendix.version >= SEGMENT_APPENDIX) {
+        r.at = bodyAt;
+        if (i64(r.word32()) !== count) {
+            throw dbError({ kind: "corrupt" }, "segment chunk row count mismatch");
+        }
+        const chunk = readSegmentChunk(r, count, appendix.version);
+        const schema = appendix.schemas[0];
+        while (ordinal < count) {
+            if (progress.scanned >= maxRows) { return {complete: false, sequence: head.ts, count: count, wall: head.wall}; }
+            const position: JournalPosition.Position = {
+                shard: JournalPosition.SHARD,
+                history: self.history,
+                sequence: head.ts,
+                operation: operationStart + ordinal
+            };
+            const row = segmentRow(chunk.segment, schema, ordinal);
+            let change: Journal.Change | undefined = undefined;
+            try {
+                const value = ownImage({ kind: "put", table: chunk.name, row }, schema, position, 9223372036854775807);
+                change = value;
+            } catch (message) {
+                throw dbError({ kind: "corrupt" }, message);
+            }
+            let c = change!;
+            const images2 = chunk.images;
+            if (images2 !== undefined) { c.before = segmentRow(images2, schema, ordinal); }
+            let charged: i64 = 0;
+            try {
+                const n = Journal.changeWireSize(c, 9223372036854775807);
+                charged = n;
+            } catch (message) {
+                throw dbError({ kind: "corrupt" }, message);
+            }
+            if (charged > maxBytes && progress.scanned === 0) {
+                throw
+                    dbError({ kind: "limit" }, "one reversible change exceeds the selected page byte budget")
+                ;
+            }
+            if (charged > maxBytes - progress.bytesRead) {
+                return {complete: false, sequence: head.ts, count: count, wall: head.wall};
+            }
+            if (table === "" || c.table === table) { progress.page.changes.push(c); }
+            progress.page.scannedThrough = c.position;
+            progress.scanned += 1;
+            progress.bytesRead += charged;
+            ordinal += 1;
+        }
+        return {complete: true, sequence: head.ts, count: count, wall: head.wall};
+    }
+    while (ordinal < count) {
+        if (progress.scanned >= maxRows) { return {complete: false, sequence: head.ts, count: count, wall: head.wall}; }
+        const offsets = r.bytesAt(appendix.index + ordinal * 8, 16);
+        if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+        if (r.bad || offsets.length !== 16) {
+            throw dbError({ kind: "corrupt" }, "short journal operation index");
+        }
+        // Version 3 indexes the record's operations themselves, which end where the appendix begins.
+        let base = payload;
+        let limit = r.length - payload;
+        if (appendix.version >= 3) { base = 0; limit = head.journal; }
+        const lo = i64(offsets.readU64LE(0)); const hi = i64(offsets.readU64LE(8)); const size = hi - lo;
+        if (lo < 0 || hi < lo || size <= 0 || hi > limit) {
+            throw dbError({ kind: "corrupt" }, "invalid journal operation range");
+        }
+        const data = r.bytesAt(base + lo, size);
+        if (r.error !== undefined) { throw dbError({ kind: "io" }, r.error!.message()); }
+        if (r.bad || data.length !== size) { throw dbError({ kind: "corrupt" }, "short journal change"); }
+        const position: JournalPosition.Position = {
+            shard: JournalPosition.SHARD, history: self.history, sequence: head.ts, operation: operationStart + ordinal
+        };
+        const slot = journalSlot(r, appendix, ordinal);
+        let change: Journal.Change | undefined = undefined;
+        try {
+            const value = journalEntry(appendix, data, position, slot, 9223372036854775807, 9223372036854775807);
+            change = value;
+        } catch (message) {
+            throw dbError({ kind: "corrupt" }, message);
+        }
+        const c = change!;
+        // A page is charged by each Change as delivered, its schema included, in either version.
+        let charged = size;
+        if (appendix.version >= 2) {
+            try {
+                const n = Journal.changeWireSize(c, 9223372036854775807);
+                charged = n;
+            } catch (message) {
+                throw dbError({ kind: "corrupt" }, message);
+            }
+        }
+        if (charged > maxBytes && progress.scanned === 0) {
+            throw
+                dbError({ kind: "limit" }, "one reversible change exceeds the selected page byte budget")
+            ;
+        }
+        if (charged > maxBytes - progress.bytesRead) {
+            return {complete: false, sequence: head.ts, count: count, wall: head.wall};
+        }
+        if (
+            c.position.history !== self.history
+                || c.position.sequence !== head.ts
+                || c.position.operation !== operationStart + ordinal
+                || c.position.shard !== JournalPosition.SHARD
+        ) {
+            throw
+                dbError({ kind: "protocol" }, "journal operation history/order does not match its commit")
+            ;
+        }
+        if (table === "" || c.table === table || c.kind === "object") { progress.page.changes.push(c); }
+        progress.page.scannedThrough = c.position;
+        progress.scanned += 1;
+        progress.bytesRead += charged;
+        ordinal += 1;
+    }
+    return {complete: true, sequence: head.ts, count: count, wall: head.wall};
+}
+// ---- open, checkpoint, recovery -------------------------------------------------------------

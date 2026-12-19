@@ -1,0 +1,938 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Replay the same SELECT through two readers. Readers must use the same copied snapshot.
+// Timestamp normalization preserves wall-time values. Readers must share the source session semantics.
+import {Dir, Stream, IoError, osError, CORRUPT_DATA, READ, WRITE, CREATE, TRUNCATE, APPEND} from "vok/system";
+import * as Memory from "vok/memory";
+import * as Text from "vok/text";
+import {abs, max} from "vok/math";
+import * as Json from "vok/json";
+import {
+    Value, Type, compareValues, encodeTuple, encodeTupleBounded, micros, DATE, TIME, TIMESTAMPTZ
+} from "@vok/model/value";
+import {trimmed} from "@vok/model/decimal";
+import {Slot, textValue, accepts, floatCodec} from "@vok/model/typed";
+import {parse} from "@vok/model/sql/parse";
+import {lex, Token, IDENT, OP} from "@vok/model/sql/lex";
+import {scalar} from "../sql/functions/func.vok";
+import {isAggregate} from "@vok/model/sql/aggnames";
+import * as Access from "../access.vok";
+import {cell} from "@vok/model/sql/batch";
+import {Select} from "@vok/model/sql/ast";
+import {Column, Rows, TARGET_PAGE_BYTES, MAX_PAGE_ROWS} from "@vok/model/copy";
+export {Column, Rows} from "@vok/model/copy";
+
+export type Reader = (query: string) => Rows throws string;
+/** One query, one request. The callback consumes a bounded page before the next. */
+export type PageReader = (query: string, consume: (page: Rows) => bool throws string) => bool throws string;
+
+export function sqlSelect(sql: string): Select throws string {
+    const parsed = parse(sql);
+    if (
+        parsed.length !== 1
+            || parsed[0].op !== "select"
+            || parsed[0].query.length !== 1
+            || parsed[0].query[0].lock !== ""
+    ) {
+        throw "replay must contain one SELECT without locks";
+    }
+    return parsed[0].query[0];
+}
+
+/** Bounded same-query reader over the authoritative native connection. */
+export function connectionReader(connection: Access.Connection, rowCredit: i64): PageReader {
+    return (sql, consume): bool throws string => {
+        const tree = sqlSelect(sql);
+        const cursor = Access.native(connection, "migration")
+            .discover(tree, [], [], rowCredit, TARGET_PAGE_BYTES)
+            .mapErr(error => error.message);
+        let columns: Vec<Column> = [];
+        for (const slot of cursor.slots) {
+            let declared = slot.ty.name();
+            if (slot.ty.kind === "float") { declared = "DOUBLE"; }
+            columns.push({ slot, declared });
+        }
+        // A failed page or poll ends the read; the cursor is disposed either way, and the first failure is thrown.
+        let done = false;
+        let failure = "";
+        try {
+            consume({ columns, rows: [] });
+            while (!done) {
+                const poll = cursor.poll(rowCredit, TARGET_PAGE_BYTES).mapErr(error => error.message);
+                switch (poll.kind) {
+                    case "batch": {
+                        const batch = poll.batch;
+                        let rows: Vec<Vec<Value>> = [];
+                        for (const at of range(0, batch.n)) {
+                            let row: Vec<Value> = [];
+                            for (const column of range(0, cursor.slots.length)) {
+                                row.push(cell(batch, column, at));
+                            }
+                            rows.push(row);
+                        }
+                        consume({ columns, rows });
+                        break;
+                    }
+                    case "done": { done = true; break; }
+                    case "yield": { break; }
+                    case "blocked": { failure = "comparison page exceeds byte credit"; done = true; break; }
+                }
+            }
+        } catch (error) {
+            failure = error;
+        }
+        try { cursor.dispose(); } catch (error) { if (failure === "") { failure = error.message; } }
+        if (failure !== "") { throw failure; }
+        return true;
+    };
+}
+/** uniqueOrder asserts a unique output key declared in the replay header. */
+export type Replay = { name: string; sql: string; uniqueOrder: Vec<string>; };
+export type FloatBound = { column: string; ulps: u64; relative: f64; };
+/** The SDK owner must supply exact canonical JSON. Do not use the f64 JSON DOM for it. */
+export type Tolerance = { floats: Vec<FloatBound>; canonicalJson: (text: string) => string throws string; };
+export type Difference = { columns: Vec<string>; left: Option<Vec<Value>>; right: Option<Vec<Value>>; };
+export type Outcome =
+    | { kind: "equal"; rows: i64; ordered: bool; }
+    | { kind: "different"; reason: string; leftOnly: i64; rightOnly: i64; first: Vec<Difference>; }
+    | { kind: "failed"; side: string; error: string; };
+export type QueryResult = { name: string; outcome: Outcome; };
+type FeatureCount = { feature: string; count: i64; };
+type QueryGap = { name: string; phase: string; error: string; unsupported: Vec<FeatureCount>; };
+export type GapReport = { queries: Vec<QueryGap>; counts: Vec<FeatureCount>; };
+
+/** Diagnose the actual target results. Failed execution is not proof that a
+ * token is unsupported; candidate feature counts retain that distinction. */
+export function resultGaps(replays: Vec<Replay>, results: Vec<QueryResult>): GapReport {
+    let report: GapReport = { queries: [], counts: [] };
+    for (const at of range(0, results.length)) {
+        const result = results[at]; let error = ""; let phase = "ok";
+        const matched = result.outcome;
+        switch (matched.kind) {
+            case "equal": { break; }
+            case "different": { break; }
+            case "failed": {
+                const side = matched.side; const message = matched.error;
+                if (side.includes("VokDB")) { phase = "bind-or-execute"; error = message; } break;
+            }
+        }
+        try { sqlSelect(replays[at].sql); } catch (message) { phase = "parse"; error = message; }
+        let candidates: Vec<FeatureCount> = [];
+        if (phase !== "ok") {
+            candidates = features(replays[at].sql);
+            for (const item of candidates) {
+                for (const count of range(0, item.count)) { addFeature(report.counts, item.feature); }
+            }
+        }
+        report.queries.push({ name: result.name, phase, error, unsupported: candidates });
+    }
+    return report;
+}
+
+/** Until vok/json owns exact canonicalization, JSON comparisons fail explicitly. */
+export function jsonUnavailable(text: string): string throws string {
+    // SDK reproduction: parse("9007199254740992") === parse("9007199254740993").
+    throw "vok/json lacks exact canonicalization; JSON numbers must not round through f64";
+}
+
+/** Each file holds one SELECT. Optional unique keys use '-- Unique order: a,b'. */
+export function loadReplays(directory: Dir): Vec<Replay> throws string {
+    let output: Vec<Replay> = [];
+    let entries: Vec<string>;
+    entries = directory.list("");
+    const names = entries.toSorted((a, b) => { return a < b; });
+    for (const name of names) {
+        if (!name.endsWith(".sql")) { continue; }
+        let sql = "";
+        const data = directory.readFile(name);
+        sql = string(data);
+        let keys: Vec<string> = [];
+        for (const line of sql.split("\n")) {
+            if (line.startsWith("-- Unique order: ")) {
+                for (const key of line.byteSlice(17, line.byteLength).split(",")) {
+                    keys.push(key.trim().toLowerCase());
+                }
+            }
+        }
+        output.push({ name, sql, uniqueOrder: keys });
+    }
+    return output;
+}
+
+function normalized(input: Rows, policy: Tolerance): Rows throws string {
+    let names: Vec<string> = [];
+    for (const column of input.columns) {
+        const name = column.slot.name.toLowerCase();
+        if (name === "") { throw "empty column name"; }
+        for (const earlier of names) { if (earlier === name) { throw `duplicate column ${name}`; } }
+        names.push(name);
+    }
+    const order = names.toSorted((a, b) => { return a < b; });
+    let indices: Vec<i64> = []; let columns: Vec<Column> = [];
+    for (const name of order) {
+        for (const at of range(0, names.length)) {
+            if (names[at] === name) {
+                indices.push(at); const source = input.columns[at];
+                let ty = source.slot.ty;
+                if (ty.kind === "decimal") { ty = Type.decimal(-1); }
+                match (ty) {
+                    Type.temporal(unit) => { if (unit !== TIME) { ty = Type.temporal(TIMESTAMPTZ); } }
+                    Type.int() => {} Type.float() => {} Type.text() => {} Type.blob() => {}
+                    Type.boolean() => {} Type.vector(dim) => {} Type.decimal(scale) => {}
+                }
+                columns.push(Column(Slot(name, ty, source.slot.nullable), source.declared.toUpperCase()));
+            }
+        }
+    }
+    let rows: Vec<Vec<Value>> = [];
+    for (const row of input.rows) {
+        if (row.length !== input.columns.length) { throw "row width differs from columns"; }
+        let output: Vec<Value> = [];
+        for (const at of indices) {
+            const column = input.columns[at]; let value = row[at]; let checkSlot = column.slot;
+            if (value.kind === "text" && column.slot.ty.kind !== "text") {
+                let slot = column.slot;
+                const ty = slot.ty;
+                if (ty.kind === "temporal") {
+                    const unit = ty.unit;
+                    if (unit !== DATE && unit !== TIME) { slot.ty = Type.temporal(TIMESTAMPTZ); }
+                }
+                checkSlot = slot;
+                try {
+                    value = textValue(slot, value.show());
+                } catch (error) {
+                    throw `${column.slot.name}: ${error.message}`;
+                }
+            }
+            if (!accepts(checkSlot, value)) {
+                throw `${column.slot.name}: value violates its typed column`;
+            }
+            match (value) {
+                Value.decimal(d) => { value = Value.decimal(trimmed(d)); }
+                Value.temporal(v, unit) => {
+                    if (unit !== TIME) { value = Value.temporal(micros(v, unit), TIMESTAMPTZ); }
+                }
+                Value.float(v) => {
+                    if (v !== v || v - v !== 0.0) { throw `${column.slot.name}: nonfinite float`; }
+                    if (column.declared.toUpperCase() === "FLOAT") {
+                        const rounded = f32FromBits(f32Bits(v));
+                        if (rounded - rounded !== 0.0) { throw `${column.slot.name}: FLOAT out of range`; }
+                        value = Value.float(rounded);
+                    }
+                }
+                Value.null() => {} Value.int(v) => {} Value.text(v) => {} Value.boolean(v) => {}
+                Value.blob(v) => {} Value.vector(v) => {}
+            }
+            if (column.declared.toUpperCase() === "JSON" && !value.isNull()) {
+                try {
+                    value = Value.text(policy.canonicalJson(value.show()));
+                } catch (error) {
+                    throw `${column.slot.name}: ${error}`;
+                }
+            }
+            output.push(value);
+        }
+        rows.push(output);
+    }
+    return Rows(columns, rows);
+}
+
+function validateBounds(policy: Tolerance, columns: Vec<Column>): bool throws string {
+    let seen: Vec<string> = [];
+    for (const bound of policy.floats) {
+        const name = bound.column.toLowerCase();
+        for (const prior of seen) { if (prior === name) { throw `duplicate float bound for ${name}`; } }
+        seen.push(name);
+        if (bound.relative !== bound.relative || bound.relative < 0.0 || bound.relative >= 1.0) {
+            throw `invalid relative float bound for ${name}`;
+        }
+        let found = false;
+        for (const column of columns) {
+            if (column.slot.name === name) {
+                found = column.slot.ty.kind === "float"
+                    && (column.declared === "FLOAT" || column.declared === "DOUBLE");
+            }
+        }
+        if (!found) { throw `float bound requires a declared FLOAT/DOUBLE column: ${name}`; }
+    }
+    return true;
+}
+
+function rowEqual(left: Vec<Value>, right: Vec<Value>, columns: Vec<Column>, policy: Tolerance): bool {
+    for (const at of range(0, columns.length)) {
+        const a = left[at]; const b = right[at];
+        if (compareValues(a, b) === 0) { continue; }
+        let within = false;
+        if (columns[at].slot.ty.kind === "float" && a.kind === "float" && b.kind === "float") {
+            for (const bound of policy.floats) {
+                if (bound.column.toLowerCase() !== columns[at].slot.name) { continue; }
+                // Values already satisfy the float codec. Avoid a numeric conversion of money.
+                const ax = floatCodec().decode(a)!; const by = floatCodec().decode(b)!;
+                if (abs(ax - by) <= bound.relative * max(abs(ax), abs(by))) { within = true; }
+                let abits = f64Bits(abs(ax)); let bbits = f64Bits(abs(by));
+                if (columns[at].declared === "FLOAT") { abits = f32Bits(abs(ax)); bbits = f32Bits(abs(by)); }
+                let distance = 0u;
+                if ((ax < 0.0) === (by < 0.0)) {
+                    if (abits > bbits) { distance = abits - bbits; } else { distance = bbits - abits; }
+                    if (distance <= bound.ulps) { within = true; }
+                } else if (abits <= bound.ulps && bbits <= bound.ulps - abits) { within = true; }
+            }
+        }
+        if (!within) { return false; }
+    }
+    return true;
+}
+
+/** Require a top-level ORDER BY that contains the declared unique output key. */
+function ordered(replay: Replay, rows: Rows): bool throws string {
+    if (replay.uniqueOrder.length === 0) { return false; }
+    const tokens = lex(replay.sql); let depth: i64 = 0; let start: i64 = -1;
+    for (const at of range(0, tokens.length - 1)) {
+        if (tokens[at].kind === OP && tokens[at].text === "(") { depth += 1; }
+        if (tokens[at].kind === OP && tokens[at].text === ")") { depth -= 1; }
+        if (
+            depth === 0
+                && tokens[at].kind === IDENT
+                && tokens[at].text.toLowerCase() === "order"
+                && tokens[at + 1].text.toLowerCase() === "by"
+        ) {
+            start = at + 2;
+        }
+    }
+    if (start < 0) { throw "unique order declared without top-level ORDER BY"; }
+    // Parse the ORDER BY through its owner, even when an earlier StarRocks expression is a gap.
+    const orderStatements = parse(
+        `SELECT 1 ORDER BY ${replay.sql.byteSlice(tokens[start].at, replay.sql.byteLength)}`
+    );
+    if (orderStatements.length !== 1 || orderStatements[0].query.length !== 1) {
+        throw "invalid unique ORDER BY";
+    }
+    let keyIndices: Vec<i64> = [];
+    for (const key of replay.uniqueOrder) {
+        let index: i64 = -1; let inOrder = false;
+        for (const at of range(0, rows.columns.length)) {
+            if (rows.columns[at].slot.name === key.toLowerCase()) { index = at; }
+        }
+        for (const term of orderStatements[0].query[0].orderBy) {
+            if (term.expr.op === "column" && term.expr.name.toLowerCase() === key.toLowerCase()) { inOrder = true; }
+        }
+        if (index < 0 || !inOrder) { throw `unique output key absent from ORDER BY: ${key}`; }
+        keyIndices.push(index);
+    }
+    for (const a of range(0, rows.rows.length)) {
+        for (const b of range(a + 1, rows.rows.length)) {
+            let same = true;
+            for (const key of keyIndices) {
+                if (compareValues(rows.rows[a][key], rows.rows[b][key]) !== 0) { same = false; }
+            }
+            if (same) { throw "declared unique order contains duplicate keys"; }
+        }
+    }
+    return true;
+}
+
+/** Maximum bipartite matching preserves multiplicity and non-transitive float bounds. */
+function multiset(left: Rows, right: Rows, policy: Tolerance): Outcome {
+    let leftOnly: Vec<Vec<Value>> = []; let rightOnly: Vec<Vec<Value>> = [];
+    if (policy.floats.length === 0) {
+        // The Value owner supplies collision-free exact equality keys.
+        let counts = new Map<bytes, i64>();
+        for (const row of right.rows) {
+            const key = encodeTuple(row); const count = counts.get(key) ?? 0;
+            counts.set(key, count + 1);
+        }
+        for (const row of left.rows) {
+            const key = encodeTuple(row); const count = counts.get(key) ?? 0;
+            if (count > 0) { counts.set(key, count - 1); } else { leftOnly.push(row); }
+        }
+        for (const row of right.rows) {
+            const key = encodeTuple(row); const count = counts.get(key) ?? 0;
+            if (count > 0) { rightOnly.push(row); counts.set(key, count - 1); }
+        }
+    } else {
+        let partners: Vec<i64> = []; for (const row of right.rows) { partners.push(-1); }
+        for (const root of range(0, left.rows.length)) {
+            let parent: Vec<i64> = []; for (const row of right.rows) { parent.push(-1); }
+            let visited: Vec<bool> = []; for (const row of left.rows) { visited.push(false); }
+            let queue: Vec<i64> = [root]; visited[root] = true; let cursor: i64 = 0; let free: i64 = -1;
+            while (cursor < queue.length && free < 0) {
+                const current = queue[cursor]; cursor += 1;
+                for (const at of range(0, right.rows.length)) {
+                    if (parent[at] >= 0 || !rowEqual(left.rows[current], right.rows[at], left.columns, policy)) {
+                        continue;
+                    }
+                    parent[at] = current;
+                    if (partners[at] < 0) { free = at; break; }
+                    if (!visited[partners[at]]) { visited[partners[at]] = true; queue.push(partners[at]); }
+                }
+            }
+            while (free >= 0) {
+                const current = parent[free]; let previous: i64 = -1;
+                for (const at of range(0, partners.length)) { if (partners[at] === current) { previous = at; } }
+                partners[free] = current; free = previous;
+            }
+        }
+        for (const at of range(0, left.rows.length)) {
+            let found = false; for (const partner of partners) { if (partner === at) { found = true; } }
+            if (!found) { leftOnly.push(left.rows[at]); }
+        }
+        for (const at of range(0, right.rows.length)) { if (partners[at] < 0) { rightOnly.push(right.rows[at]); } }
+    }
+    if (leftOnly.length === 0 && rightOnly.length === 0) {
+        return { kind: "equal", rows: left.rows.length, ordered: false };
+    }
+    let first: Vec<Difference> = [];
+    let count = leftOnly.length;
+    if (rightOnly.length > count) { count = rightOnly.length; }
+    if (count > 5) { count = 5; }
+    for (const at of range(0, count)) {
+        let a: Option<Vec<Value>> = undefined; let b: Option<Vec<Value>> = undefined;
+        if (at < leftOnly.length) { a = leftOnly[at]; } if (at < rightOnly.length) { b = rightOnly[at]; }
+        first.push({ columns: left.columns.map(column => { return column.slot.name; }), left: a, right: b });
+    }
+    return {
+        kind: "different", reason: "multiset rows differ", leftOnly: leftOnly.length, rightOnly: rightOnly.length, first
+    };
+}
+
+/** Both readers receive the unchanged SQL, even when one side fails. */
+export function compare(replay: Replay, leftReader: Reader, rightReader: Reader, policy: Tolerance): Outcome {
+    let left: Rows = { columns: [], rows: [] }; let right: Rows = { columns: [], rows: [] };
+    let leftFailure: string | undefined = undefined; let rightFailure: string | undefined = undefined;
+    try { left = leftReader(replay.sql); } catch (error) { leftFailure = error; }
+    try { right = rightReader(replay.sql); } catch (error) { rightFailure = error; }
+    if (leftFailure !== undefined && rightFailure !== undefined) {
+        const error = `StarRocks: ${leftFailure}; VokDB: ${rightFailure}`;
+        return { kind: "failed", side: "StarRocks,VokDB", error };
+    }
+    if (leftFailure !== undefined) { return { kind: "failed", side: "StarRocks", error: leftFailure }; }
+    if (rightFailure !== undefined) { return { kind: "failed", side: "VokDB", error: rightFailure }; }
+    try {
+        const value = normalized(left, policy);
+        left = value;
+    } catch (error) {
+        return { kind: "failed", side: "StarRocks", error };
+    }
+    try {
+        const value = normalized(right, policy);
+        right = value;
+    } catch (error) {
+        return { kind: "failed", side: "VokDB", error };
+    }
+    if (left.columns.length !== right.columns.length) {
+        return {
+            kind: "different",
+            reason: "column count differs",
+            leftOnly: left.rows.length,
+            rightOnly: right.rows.length,
+            first: []
+        };
+    }
+    for (const at of range(0, left.columns.length)) {
+        const a = left.columns[at]; const b = right.columns[at];
+        if (
+            a.slot.name !== b.slot.name
+                || a.slot.ty !== b.slot.ty
+                || (a.declared === "JSON") !== (b.declared === "JSON")
+                || (a.slot.ty.kind === "float" && a.declared !== b.declared)
+        ) {
+            return {
+                kind: "different",
+                reason: `column contract differs: ${a.slot.name} / ${b.slot.name}`,
+                leftOnly: left.rows.length,
+                rightOnly: right.rows.length,
+                first: []
+            };
+        }
+    }
+    try { validateBounds(policy, left.columns); } catch (error) { return { kind: "failed", side: "policy", error }; }
+    let useOrder = false;
+    try {
+        const value = ordered(replay, left);
+        useOrder = value;
+    } catch (error) {
+        return { kind: "failed", side: "StarRocks", error };
+    }
+    try { ordered(replay, right); } catch (error) { return { kind: "failed", side: "VokDB", error }; }
+    if (!useOrder) { return multiset(left, right, policy); }
+    let first: Vec<Difference> = [];
+    let differing: i64 = 0;
+    let leftOnly: i64 = 0;
+    let rightOnly: i64 = 0;
+    let count = left.rows.length;
+    if (right.rows.length > count) { count = right.rows.length; }
+    for (const at of range(0, count)) {
+        let a: Option<Vec<Value>> = undefined; let b: Option<Vec<Value>> = undefined;
+        if (at < left.rows.length) { a = left.rows[at]; } if (at < right.rows.length) { b = right.rows[at]; }
+        if (a !== undefined && b !== undefined && rowEqual(a, b, left.columns, policy)) { continue; }
+        differing += 1; if (a !== undefined) { leftOnly += 1; } if (b !== undefined) { rightOnly += 1; }
+        if (first.length < 5) {
+            first.push({ columns: left.columns.map(column => { return column.slot.name; }), left: a, right: b });
+        }
+    }
+    if (differing === 0) { return { kind: "equal", rows: left.rows.length, ordered: true }; }
+    return { kind: "different", reason: "ordered rows differ", leftOnly, rightOnly, first };
+}
+
+export function run(replays: Vec<Replay>, left: Reader, right: Reader, policy: Tolerance): Vec<QueryResult> {
+    let results: Vec<QueryResult> = [];
+    for (const replay of replays) {
+        results.push({ name: replay.name, outcome: compare(replay, left, right, policy) });
+    }
+    return results;
+}
+
+/** Exact comparison uses external merge runs. Memory holds one input page and
+ * two equality keys. Multiplicity is preserved; hashes cannot hide a difference. */
+type Spool = {columns: Vec<Column>; count: i64; serial: i64; levels: Vec<string>; keys: Vec<string>; ordered: bool;};
+type SpoolInput = {file: Stream; left: i64;};
+function spoolInput(dir: Dir, path: string): SpoolInput throws IoError {
+    const file = dir.open(path, READ);
+    let size: i64 = 0;
+    try { const stat = file.info(); size = stat.size; } catch (error) { file.dispose(); throw error; }
+    return { file, left: size };
+}
+function spoolNext(input: mut SpoolInput): Option<string> throws IoError {
+    if (input.left === 0) { return undefined; }
+    if (input.left < 20) { throw osError(CORRUPT_DATA); }
+    const prefix = string(input.file.readExact(20)); let size: i64 = 0;
+    const matched = Text.parseI64(prefix).option();
+    if (matched !== undefined) { const n = matched; size = n; } else { throw osError(CORRUPT_DATA); }
+    if (size < 0 || size > 2 * TARGET_PAGE_BYTES || size > input.left - 20) {
+        throw osError(CORRUPT_DATA);
+    }
+    const key = string(input.file.readExact(size)); input.left -= 20 + size; return key;
+}
+function spoolWrite(file: Stream, key: string): bool throws IoError {
+    file.write(utf8(`${key.byteLength}`.padStart(20, "0") + key));
+    return true;
+}
+function spoolMergeBody(left: mut SpoolInput, right: mut SpoolInput, file: Stream): bool throws IoError {
+    let a = spoolNext(left); let b = spoolNext(right);
+    while (a !== undefined || b !== undefined) {
+        if (a !== undefined && (b === undefined || a <= b)) { spoolWrite(file, a); a = spoolNext(left); }
+        else { spoolWrite(file, b!); b = spoolNext(right); }
+    } return true;
+}
+function spoolMerge(dir: Dir, left: string, right: string, path: string): bool throws IoError {
+    let a = spoolInput(dir, left); let b = a;
+    try { b = spoolInput(dir, right); } catch (error) { a.file.dispose(); throw error; }
+    let file = a.file;
+    try { file = dir.open(path, WRITE | CREATE | TRUNCATE); } catch (error) {
+        a.file.dispose(); b.file.dispose(); throw error;
+    }
+    // The three files close on a failed merge too; its runs stay for the caller to remove with the error.
+    try {
+        spoolMergeBody(a, b, file);
+    } finally {
+        a.file.dispose(); b.file.dispose(); file.dispose();
+    }
+    dir.remove(left); dir.remove(right); return true;
+}
+function spoolRun(dir: Dir, state: mut Spool, side: string, keys: Vec<string>, unique: bool): bool throws IoError {
+    let output = keys; if (!state.ordered || unique) { output = output.toSorted((a, b) => { return a < b; }); }
+    let path = `${side}-${state.serial}`; state.serial += 1;
+    const file = dir.open(path, WRITE | CREATE | TRUNCATE); let data = b"";
+    for (const key of output) { data += utf8(`${key.byteLength}`.padStart(20, "0") + key); }
+    try { file.write(data); } finally { file.dispose(); }
+    if (state.ordered && !unique) {
+        const joined = dir.open(`${side}-ordered`, WRITE | CREATE | APPEND);
+        try { joined.write(data); } finally { joined.dispose(); }
+        dir.remove(path);
+        return true;
+    }
+    let levels = state.levels; if (unique) { levels = state.keys; }
+    let level: i64 = 0; while (level < levels.length && levels[level] !== "") {
+        const merged = `${side}-${state.serial}`;
+        state.serial += 1;
+        spoolMerge(dir, levels[level], path, merged);
+        levels[level] = "";
+        path = merged;
+        level += 1;
+    }
+    if (level === levels.length) { levels.push(path); } else { levels[level] = path; }
+    if (unique) { state.keys = levels; } else { state.levels = levels; } return true;
+}
+function spoolFinish(dir: Dir, state: mut Spool, side: string, unique: bool): string throws IoError {
+    if (state.ordered && !unique) {
+        const path = `${side}-ordered`;
+        const file = dir.open(path, WRITE | CREATE | APPEND);
+        file.dispose();
+        return path;
+    }
+    let levels = state.levels; if (unique) { levels = state.keys; } let path = "";
+    for (const run of levels) {
+        if (run === "") { continue; }
+        if (path === "") {
+            path = run;
+        } else {
+            const merged = `${side}-${state.serial}`;
+            state.serial += 1;
+            spoolMerge(dir, path, run, merged);
+            path = merged;
+        }
+    }
+    if (path === "") {
+        path = `${side}-empty`;
+        const file = dir.open(path, WRITE | CREATE | TRUNCATE);
+        file.dispose();
+    }
+    return path;
+}
+function spoolUnique(dir: Dir, path: string): bool throws IoError {
+    let input = spoolInput(dir, path);
+    let previous: string | undefined = undefined;
+    let valid = true;
+    let failed: IoError | undefined = undefined;
+    try {
+        while (input.left > 0) {
+            const key = spoolNext(input);
+            if (previous !== undefined && key === previous) { valid = false; break; }
+            previous = key;
+        }
+    } catch (error) { failed = error; }
+    input.file.dispose(); if (failed !== undefined) { throw failed; } return valid;
+}
+function spoolPage(
+    dir: Dir, state: mut Spool, side: string, replay: Replay, page: Rows, policy: Tolerance
+): bool throws string {
+    if (page.rows.length > MAX_PAGE_ROWS) { throw "comparison reader exceeds page row credit"; }
+    const normalizedPage = normalized(page, policy);
+    if (state.columns.length === 0) {
+        state.columns = normalizedPage.columns;
+        state.ordered = ordered(replay, { columns: state.columns, rows: [] });
+    }
+    if (normalizedPage.columns !== state.columns) { throw "column contract changed between pages"; }
+    let keys: Vec<string> = []; let uniqueKeys: Vec<string> = []; let bytes: i64 = 0;
+    for (const row of normalizedPage.rows) {
+        const encoded = encodeTupleBounded(row, TARGET_PAGE_BYTES);
+        bytes += encoded.length;
+        if (bytes > TARGET_PAGE_BYTES) { throw "comparison reader exceeds page byte credit"; }
+        keys.push(Text.hexEncode(encoded));
+        state.count += 1;
+        if (state.ordered) {
+            let values: Vec<Value> = [];
+            for (const name of replay.uniqueOrder) {
+                for (const at of range(0, state.columns.length)) {
+                    if (state.columns[at].slot.name === name.toLowerCase()) { values.push(row[at]); }
+                }
+            }
+            uniqueKeys.push(Text.hexEncode(encodeTuple(values)));
+        }
+    }
+    spoolRun(dir, state, side, keys, false);
+    if (state.ordered) {
+        spoolRun(dir, state, `${side}-keys`, uniqueKeys, true);
+    }
+    return true;
+}
+function spoolDifference(
+    a: mut SpoolInput, b: mut SpoolInput, orderedRows: bool, count: i64
+): Outcome throws IoError {
+    let left = spoolNext(a); let right = spoolNext(b); let leftOnly: i64 = 0; let rightOnly: i64 = 0;
+    while (left !== undefined || right !== undefined) {
+        if (left === right) { left = spoolNext(a); right = spoolNext(b); }
+        else if (orderedRows) {
+            if (left !== undefined) { leftOnly += 1; left = spoolNext(a); }
+            if (right !== undefined) { rightOnly += 1; right = spoolNext(b); }
+        }
+        else if (left !== undefined && (right === undefined || left < right)) {
+            leftOnly += 1;
+            left = spoolNext(a);
+        }
+        else { rightOnly += 1; right = spoolNext(b); }
+    }
+    if (leftOnly === 0 && rightOnly === 0) { return { kind: "equal", rows: count, ordered: orderedRows }; }
+    let reason = "multiset rows differ";
+    if (orderedRows) { reason = "ordered rows differ"; }
+    return { kind: "different", reason, leftOnly, rightOnly, first: [] };
+}
+function compareSpools(dir: Dir, a: mut Spool, b: mut Spool): Outcome throws IoError {
+    if (a.columns.length !== b.columns.length) {
+        return { kind: "different", reason: "column count differs", leftOnly: a.count, rightOnly: b.count, first: [] };
+    }
+    for (const at of range(0, a.columns.length)) {
+        const left = a.columns[at];
+        const right = b.columns[at];
+        if (
+            left.slot.name !== right.slot.name
+                || left.slot.ty !== right.slot.ty
+                || (left.declared === "JSON") !== (right.declared === "JSON")
+                || (left.slot.ty.kind === "float" && left.declared !== right.declared)
+        ) {
+            return {
+                kind: "different",
+                reason: `column contract differs: ${left.slot.name} / ${right.slot.name}`,
+                leftOnly: a.count,
+                rightOnly: b.count,
+                first: []
+            };
+        }
+    }
+    if (a.ordered) {
+        const leftKeys = spoolFinish(dir, a, "left-keys", true);
+        const rightKeys = spoolFinish(dir, b, "right-keys", true);
+        if (!(spoolUnique(dir, leftKeys))) {
+            return { kind: "failed", side: "StarRocks", error: "declared unique order contains duplicate keys" };
+        }
+        if (!(spoolUnique(dir, rightKeys))) {
+            return { kind: "failed", side: "VokDB", error: "declared unique order contains duplicate keys" };
+        }
+    }
+    const leftPath = spoolFinish(dir, a, "left", false); const rightPath = spoolFinish(dir, b, "right", false);
+    let left = spoolInput(dir, leftPath); let right = left;
+    try { const input = spoolInput(dir, rightPath); right = input; } catch (error) { left.file.dispose(); throw error; }
+    try {
+        return spoolDifference(left, right, a.ordered, a.count);
+    } finally {
+        left.file.dispose();
+        right.file.dispose();
+    }
+}
+export function comparePages(
+    replay: Replay, left: PageReader, right: PageReader, policy: Tolerance
+): Outcome {
+    if (policy.floats.length > 0) {
+        return { kind: "failed", side: "policy", error: "external comparison requires exact float equality" };
+    }
+    let opened: Dir | undefined = undefined;
+    try {
+        opened = sys.temporaryDir();
+    } catch (error) {
+        return { kind: "failed", side: "spool", error: error.message() };
+    }
+    const dir = opened!;
+    const a = Memory.create(
+        ({ columns: [], count: 0, serial: 0, levels: [], keys: [], ordered: false } satisfies Spool)
+    );
+    const b = Memory.create(
+        ({ columns: [], count: 0, serial: 0, levels: [], keys: [], ordered: false } satisfies Spool)
+    );
+    // Each side's state is stored even when its page fails: the stored state is the one the spool holds.
+    let leftFailure: string | undefined = undefined; let rightFailure: string | undefined = undefined;
+    try {
+        left(replay.sql, page => {
+            let state = Memory.load(a);
+            try { return spoolPage(dir, state, "left", replay, page, policy); } finally { Memory.store(a, state); }
+        });
+    } catch (error) { leftFailure = error; }
+    try {
+        right(replay.sql, page => {
+            let state = Memory.load(b);
+            try { return spoolPage(dir, state, "right", replay, page, policy); } finally { Memory.store(b, state); }
+        });
+    } catch (error) { rightFailure = error; }
+    let outcome: Outcome = { kind: "equal", rows: 0, ordered: false };
+    if (leftFailure !== undefined && rightFailure !== undefined) {
+        const error = `StarRocks: ${leftFailure}; VokDB: ${rightFailure}`;
+        outcome = { kind: "failed", side: "StarRocks,VokDB", error };
+    } else if (leftFailure !== undefined) {
+        outcome = { kind: "failed", side: "StarRocks", error: leftFailure };
+    } else if (rightFailure !== undefined) {
+        outcome = { kind: "failed", side: "VokDB", error: rightFailure };
+    } else {
+        let leftState = Memory.load(a);
+        let rightState = Memory.load(b);
+        try {
+            outcome = compareSpools(dir, leftState, rightState);
+        } catch (error) {
+            outcome = { kind: "failed", side: "spool", error: error.message() };
+        }
+    }
+    if (!dir.dispose()) { return { kind: "failed", side: "spool", error: "comparison directory close failed" }; }
+    return outcome;
+}
+export function runPages(
+    replays: Vec<Replay>, left: PageReader, right: PageReader, policy: Tolerance
+): Vec<QueryResult> {
+    let output: Vec<QueryResult> = [];
+    for (const replay of replays) {
+        output.push({ name: replay.name, outcome: comparePages(replay, left, right, policy) });
+    }
+    return output;
+}
+
+function addFeature(counts: mut Vec<FeatureCount>, feature: string): void {
+    for (const at of range(0, counts.length)) { if (counts[at].feature === feature) { counts[at].count += 1; return; } }
+    counts.push({ feature, count: 1 });
+}
+
+/** Counts come from SQL tokens, never from comments, substrings or JSON path strings.
+ * Function support comes from the SQL owner's registry. Syntax probes use its parser. */
+function features(sql: string): Vec<FeatureCount> {
+    let counts: Vec<FeatureCount> = [];
+    const candidates = [
+        "get_json_string",
+        "get_json_double",
+        "json_query",
+        "json_length",
+        "percentile_approx",
+        "array_contains",
+        "element_at",
+        "from_unixtime",
+        "convert_tz",
+        "date_add",
+        "date_sub",
+        "date_format",
+        "max_by",
+        "regexp_extract"
+    ];
+    // Text that does not lex has no features to count.
+    let tokens: Vec<Token> = [];
+    tokens = lex(sql).valueOr(tokens);
+    for (const at of range(0, tokens.length - 1)) {
+        const name = tokens[at].text.toLowerCase();
+        if (tokens[at].kind === IDENT && tokens[at + 1].text === "(") {
+            for (const candidate of candidates) {
+                if (name === candidate && scalar(name) === undefined && !isAggregate(name)) {
+                    addFeature(counts, name);
+                }
+            }
+        }
+        const dateAdd = "SELECT DATE_ADD('2026-10-01', INTERVAL 1 DAY)";
+        if (tokens[at].kind === IDENT && name === "interval" && !parses(dateAdd)) {
+            addFeature(counts, "INTERVAL n UNIT");
+        }
+        if (tokens[at].kind === OP && name === "<=>" && !parses("SELECT 1 <=> 1")) {
+            addFeature(counts, "<=>");
+        }
+        if (
+            tokens[at].kind === IDENT
+                && name === "array"
+                && tokens[at + 1].text === "<"
+                && !parses("SELECT CAST('[]' AS ARRAY<VARCHAR>)")
+        ) {
+            addFeature(counts, "ARRAY<T>");
+        }
+    }
+    return counts;
+}
+/** Whether SQL parses. The feature probes ask it for the syntax StarRocks has and VokDB may lack. */
+function parses(sql: string): bool {
+    try { parse(sql); } catch { return false; }
+    return true;
+}
+
+/** Serialize per-query parse/bind diagnostics and unsupported token counts. */
+export function gapJson(report: GapReport): string {
+    let queries: Vec<Json.Json> = []; let counts: Vec<Json.Json> = [];
+    for (const query of report.queries) {
+        let unsupported: Vec<Json.Json> = [];
+        for (const item of query.unsupported) {
+            unsupported.push(
+                {
+                    kind: "object",
+                    keys: ["feature", "count"],
+                    values: [{ kind: "string", value: item.feature }, { kind: "string", value: `${item.count}` }]
+                }
+            );
+        }
+        queries.push(
+            { kind: "object", keys: ["query", "phase", "error", "unsupported"], values: [
+                { kind: "string", value: query.name },
+                { kind: "string", value: query.phase },
+                { kind: "string", value: query.error },
+                { kind: "array", items: unsupported }
+            ] }
+        );
+    }
+    for (const item of report.counts) {
+        counts.push(
+            {
+                kind: "object",
+                keys: ["feature", "count"],
+                values: [{ kind: "string", value: item.feature }, { kind: "string", value: `${item.count}` }]
+            }
+        );
+    }
+    return Json.stringify(
+        {
+            kind: "object",
+            keys: ["queries", "counts"],
+            values: [{ kind: "array", items: queries }, { kind: "array", items: counts }]
+        }
+    );
+}
+
+/** Machine-readable output keeps typed values and absent rows distinct. */
+export function resultJson(result: QueryResult): string {
+    let value: Json.Json = { kind: "object", keys: ["query"], values: [{ kind: "string", value: result.name }] };
+    const matched = result.outcome;
+    switch (matched.kind) {
+        case "equal": {
+            const rows = matched.rows; const orderedRows = matched.ordered;
+            value = { kind: "object", keys: ["query", "status", "rows", "ordered"], values: [
+                { kind: "string", value: result.name },
+                { kind: "string", value: "equal" },
+                { kind: "string", value: `${rows}` },
+                { kind: "boolean", value: orderedRows }
+            ] }; break;
+        }
+        case "failed": {
+            const side = matched.side; const error = matched.error;
+            value = { kind: "object", keys: ["query", "status", "side", "error"], values: [
+                { kind: "string", value: result.name },
+                { kind: "string", value: "failed" },
+                { kind: "string", value: side },
+                { kind: "string", value: error }
+            ] }; break;
+        }
+        case "different": {
+            const reason = matched.reason;
+            const leftOnly = matched.leftOnly;
+            const rightOnly = matched.rightOnly;
+            const first = matched.first;
+            let examples: Vec<Json.Json> = [];
+            for (const difference of first) {
+                let sides: Vec<Json.Json> = [];
+                for (const row of [difference.left, difference.right]) {
+                    let cells: Vec<Json.Json> = [];
+                    const values = row;
+                    if (values === undefined) { sides.push({ kind: "null" }); } else {
+                        for (const cell of values) {
+                            let kind = "";
+                            switch (cell.kind) {
+                                case "null": { kind = "null"; break; }
+                                case "int": { kind = "int"; break; }
+                                case "float": { kind = "float"; break; }
+                                case "text": { kind = "text"; break; }
+                                case "blob": { kind = "blob"; break; }
+                                case "boolean": { kind = "boolean"; break; }
+                                case "vector": { kind = "vector"; break; }
+                                case "decimal": { kind = "decimal"; break; }
+                                case "temporal": { kind = "temporal"; break; }
+                            }
+                            cells.push(
+                                {
+                                    kind: "object",
+                                    keys: ["kind", "value"],
+                                    values: [{ kind: "string", value: kind }, { kind: "string", value: cell.show() }]
+                                }
+                            );
+                        }
+                        sides.push({ kind: "array", items: cells });
+                    }
+                }
+                let names: Vec<Json.Json> = [];
+                for (const name of difference.columns) { names.push({ kind: "string", value: name }); }
+                examples.push(
+                    {
+                        kind: "object",
+                        keys: ["columns", "StarRocks", "VokDB"],
+                        values: [{ kind: "array", items: names }, sides[0], sides[1]]
+                    }
+                );
+            }
+            value = { kind: "object", keys: ["query", "status", "reason", "leftOnly", "rightOnly", "first"], values: [
+                { kind: "string", value: result.name },
+                { kind: "string", value: "different" },
+                { kind: "string", value: reason },
+                { kind: "string", value: `${leftOnly}` },
+                { kind: "string", value: `${rightOnly}` },
+                { kind: "array", items: examples }
+            ] }; break;
+        }
+    }
+    return Json.stringify(value);
+}

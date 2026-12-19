@@ -1,0 +1,2971 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// An ordered map from byte strings to integers: a B+tree whose inner nodes keep each child's
+// largest key and entry count, so seek, insert and delete cost O(log n) and rank queries too.
+// Keys compare as bytes; callers encode what they order so that byte order is their order
+// (the caller's value encoding). One structure serves retained roots and database ordered indexes; an
+// in-memory order of typed keys is the SDK's SortedMap (vok/collections).
+//
+// Nodes live in one pool and name each other by position. The pool is kept in pages of NP
+// nodes: when a tree is shared with other threads' readers (an engine or storage snapshot),
+// a write copies the pages it changes, not every node. Leaves are linked both ways for
+// scans. A child's recorded largest key may be stale after a delete (larger than its real
+// largest): it still bounds the child, so routing stays correct, and it is never smaller.
+import * as Memory from "vok/memory";
+import {
+    Disk,
+    File,
+    ResourceContext,
+    ResourceLease,
+    StoredPage,
+    OrderedLink,
+    OrderedPage,
+    PagePosition,
+    pagePosition,
+    bindPage,
+    PageCache,
+    STORED_OBJECT_BYTES,
+    STORED_PATH_BYTES,
+    NativePages,
+    withPages,
+    RESOURCE_CORRUPT,
+    RESOURCE_STALE
+} from "./disk.vok";
+import {IoError, osError, INVALID_ARGUMENT, IO_FAILURE, READ, WRITE, CREATE, TRUNCATE} from "vok/system";
+import * as Task from "vok/task";
+import {reader, Reader, writeBlob, writeInt, writePagePosition} from "./codec.vok";
+
+import {writeU32LE} from "vok/text";
+import {crc32c} from "vok/compress";
+
+/** The least page size of a paged ordered tree. */
+export const MIN_ORDERED_PAGE_BYTES: i64 = 128;
+/** The greatest page size of a paged ordered tree. */
+export const MAX_ORDERED_PAGE_BYTES: i64 = 1048576;
+const FANOUT: i64 = 64;
+const NP: i64 = 64;
+
+type WeightSummary = {population: i64; peak: i64;};
+type Node = {
+    leaf: bool;
+    keys: Vec<bytes>;
+    vals: Vec<i64>;
+    kids: Vec<i64>;
+    counts: Vec<i64>;
+    weights: Vec<WeightSummary>;
+    next: i64;
+    prev: i64;
+    keyHigh: i64;
+    valHigh: i64;
+    kidHigh: i64;
+    countHigh: i64;
+    weightHigh: i64;
+    // Where the node's bytes are in its tree's spill file while it is as spilled (Ordered.evictLeaves), or -1: a write
+    // (nodeHigh) clears it, so an eviction appends only the nodes changed since they were read back.
+    spilledAt: i64;
+    spilledLength: i64;
+};
+/** A native tree: its pages (tree) and its changes not yet in them (pending: sorted by key, one edit for each key; an
+ * edit of none removes a key of the pages). A point read sees the pending edits first. A read by rank and a root write
+ * them first (Ordered.settled). A path copy of the pages for each change cost more than the rest of a metadata command
+ * (2026-10-15); PENDING_EDITS go in one merge (PagedOrdered.editContext), which copies each page they meet once. */
+// stored[i]: whether the key of pending[i] is in the pages, so a rank needs no write of the pending edits.
+type NativeOrdered = {owner: Ref<NativePages>; tree: PagedOrdered; pending: Vec<OrderedEdit>; stored: Vec<bool>;};
+const PENDING_EDITS: i64 = 512;
+type PageEdit = {at: i64; nodes: Vec<Node>;};
+// The tree chooses its carrier once; radix traversal and B+tree rules have one owner.
+// Singleton buffers keep representation choice out of inline SQL layout limits.
+/** A tree's pages: one owned directory, or one managed directory (catalog trees). Two fields rather than a union, so
+ * a write takes its directory out of the field and changes the path in place: a union's payload stays shared with
+ * the match that reads it, and every write copied the path from the root. */
+type DirectoryPages<T> = {owned: Vec<PageDirectory<T>>; managed: Vec<ManagedPageDirectory<T>>;};
+function directoryPages<T>(managed: bool): DirectoryPages<T> {
+    const owned: Vec<PageDirectory<T>> = [];
+    const plain: Vec<ManagedPageDirectory<T>> = [];
+    if (managed) { return DirectoryPages<T>(owned, [new ManagedPageDirectory<T>()]); }
+    return DirectoryPages<T>([new PageDirectory<T>()], plain);
+}
+function DirectoryPages.count<T>(self: DirectoryPages<T>): i64 {
+    if (self.owned.length > 0) { return self.owned[0].count(); }
+    return self.managed[0].count();
+}
+function DirectoryPages.get<T>(self: DirectoryPages<T>, at: i64): Option<T> {
+    if (self.owned.length > 0) { return self.owned[0].get(at); }
+    return self.managed[0].get(at);
+}
+function DirectoryPages.set<T>(self: mut DirectoryPages<T>, at: i64, item: T): bool {
+    if (self.owned.length > 0) {
+        let directory = self.owned[0];
+        const none: Vec<PageDirectory<T>> = [];
+        self.owned = none;
+        const changed = directory.set(at, item);
+        self.owned = [directory];
+        return changed;
+    }
+    let directory = self.managed[0];
+    const none: Vec<ManagedPageDirectory<T>> = [];
+    self.managed = none;
+    const changed = directory.set(at, item);
+    self.managed = [directory];
+    return changed;
+}
+function DirectoryPages.append<T>(self: mut DirectoryPages<T>, item: T): i64 throws string {
+    if (self.owned.length > 0) {
+        let directory = self.owned[0];
+        const none: Vec<PageDirectory<T>> = [];
+        self.owned = none;
+        try {
+            return directory.append(item);
+        } finally {
+            self.owned = [directory];
+        }
+    }
+    let directory = self.managed[0];
+    const none: Vec<ManagedPageDirectory<T>> = [];
+    self.managed = none;
+    try {
+        return directory.append(item);
+    } finally {
+        self.managed = [directory];
+    }
+}
+function DirectoryPages.pop<T>(self: mut DirectoryPages<T>): Option<T> {
+    if (self.owned.length > 0) {
+        let directory = self.owned[0];
+        const none: Vec<PageDirectory<T>> = [];
+        self.owned = none;
+        const item = directory.pop();
+        self.owned = [directory];
+        return item;
+    }
+    let directory = self.managed[0];
+    const none: Vec<ManagedPageDirectory<T>> = [];
+    self.managed = none;
+    const item = directory.pop();
+    self.managed = [directory];
+    return item;
+}
+function DirectoryPages.reservation<T>(self: DirectoryPages<T>, slotBytes: i64): i64 {
+    if (self.owned.length > 0) { return self.owned[0].reservation(slotBytes); }
+    return self.managed[0].reservation(slotBytes);
+}
+function DirectoryPages.pathWork<T>(self: DirectoryPages<T>): Vec<i64> {
+    if (self.owned.length > 0) { return self.owned[0].pathWork(); }
+    return self.managed[0].pathWork();
+}
+/** An ordered map from byte keys to integers in memory (a B+ tree with counts, so rank and position are fast), or a
+ * view of a paged tree in a file. */
+export type Ordered = {
+    pages: DirectoryPages<Vec<Node>>;
+    used: i64;
+    free: DirectoryPages<i64>;
+    root: i64;
+    size: i64;
+    weighted: bool;
+    population: i64;
+    directoryNodes: i64;
+    directorySlots: i64;
+    leafKeyCredit: i64;
+    innerKeyCredit: i64;
+    structuralCredit: i64;
+    _native: Option<Ref<NativeOrdered>>;
+    cold: Vec<ColdPages>;
+};
+/** Where a tree's evicted leaf nodes are (Ordered.evictLeaves): an append-only spill file, never
+ * rewritten, so every copy of the tree reads back the node version its directory names. The file is
+ * scratch: the WAL and segment files rebuild the tree at open, which removes it. */
+export type ColdPages = {disk: Disk; path: string; end: Task.Atomic; cursor: i64;};
+/** A tree's spill file as an image names it: no disk. A handle stays in its thread, so the thread that reads an image
+ * gives its own (orderedOfImage). */
+export type ColdSpill = {path: string; end: Task.Atomic; cursor: i64;};
+const COLD_MARK: i64 = -7;
+/** An evicted page's stand-in in the directory: one node holding where each of its nodes' bytes start in the spill
+ * file and how many they are (EXTENTS, two numbers a node). A page never is one node whose prev is COLD_MARK otherwise.
+ * A lookup reads one node back, not its page: a page held 64 leaves, and an upsert of 3,000 keys into a spilled
+ * primary tree decoded 3,000 pages (1.3 s against 70 ms resident). */
+function coldStub(extents: Vec<i64>): Vec<Node> {
+    let n = emptyNode(true);
+    n.prev = COLD_MARK;
+    n.vals = extents;
+    return [n];
+}
+function isColdStub(page: Vec<Node>): bool { return page.length === 1 && page[0].prev === COLD_MARK; }
+function writeNode(out: mut bytes, n: Node): void {
+    if (n.leaf) { out.push(1u); } else { out.push(0u); }
+    writeU32LE(out, u64(n.keys.length)); for (const k of n.keys) { writeBlob(out, k); }
+    for (const list of [n.vals, n.kids, n.counts]) {
+        writeU32LE(out, u64(list.length));
+        for (const v of list) { writeInt(out, v); }
+    }
+    writeU32LE(out, u64(n.weights.length));
+    for (const w of n.weights) { writeInt(out, w.population); writeInt(out, w.peak); }
+    for (const v of [n.next, n.prev, n.keyHigh, n.valHigh, n.kidHigh, n.countHigh, n.weightHigh]) {
+        writeInt(out, v);
+    }
+}
+function readNode(r: mut Reader): Node {
+    let n = emptyNode(r.byte() === 1u);
+    const keys = r.count(4); for (const k of range(0, keys)) { n.keys.push(r.blob()); }
+    let lists: Vec<Vec<i64>> = [];
+    for (const l of range(0, 3)) {
+        let list: Vec<i64> = [];
+        const m = r.count(8);
+        for (const j of range(0, m)) { list.push(r.int64()); }
+        lists.push(list);
+    }
+    n.vals = lists[0]; n.kids = lists[1]; n.counts = lists[2];
+    const weights = r.count(16);
+    for (const j of range(0, weights)) {
+        const population = r.int64();
+        n.weights.push({population: population, peak: r.int64()});
+    }
+    n.next = r.int64();
+    n.prev = r.int64();
+    n.keyHigh = r.int64();
+    n.valHigh = r.int64();
+    n.kidHigh = r.int64();
+    n.countHigh = r.int64();
+    n.weightHigh = r.int64();
+    return n;
+}
+/** Nodes AT (indexes in the page) of the evicted page STUB, read back from the spill file. Propagates IoError on
+ * read or decode failure instead of aborting the process. */
+function Ordered.coldNodes(self: Ordered, stub: Vec<Node>, at: Vec<i64>): Vec<Node> throws IoError {
+    if (self.cold.length === 0) { throw osError(IO_FAILURE); }
+    const home = self.cold[0]; const extents = stub[0].vals;
+    const file = home.disk.open(home.path, READ);
+    try {
+        // One read for the span the nodes cover when they lie mostly together (a page evicted at once), else one each.
+        let first = -1; let last = 0; let sum: i64 = 0;
+        for (const k of at) {
+            if (k < 0 || 2 * k + 1 >= extents.length) { throw osError(RESOURCE_CORRUPT); }
+            const offset = extents[2 * k]; const length = extents[2 * k + 1]; sum += length;
+            if (offset < 0 || length < 0) { throw osError(RESOURCE_CORRUPT); }
+            if (first < 0 || offset < first) { first = offset; }
+            if (offset + length > last) { last = offset + length; }
+        }
+        let span = b"";
+        if (at.length > 1 && last - first <= 2 * sum) {
+            span = file.readAt(first, last - first);
+            if (span.length !== last - first) { throw osError(IO_FAILURE); }
+        }
+        let out: Vec<Node> = [];
+        for (const k of at) {
+            const offset = extents[2 * k]; const length = extents[2 * k + 1];
+            let body = b"";
+            if (span.length > 0) { body = span.slice(offset - first, offset - first + length); } else {
+                body = file.readAt(offset, length);
+                if (body.length !== length) { throw osError(IO_FAILURE); }
+            }
+            let r = reader(body);
+            let n = readNode(r);
+            if (r.bad || !r.done()) { throw osError(RESOURCE_CORRUPT); }
+            n.spilledAt = offset; n.spilledLength = length;
+            out.push(n);
+        }
+        return out;
+    } finally {
+        file.dispose();
+    }
+}
+function Ordered.coldPage(self: Ordered, stub: Vec<Node>): Vec<Node> throws IoError {
+    let all: Vec<i64> = []; for (const k of range(0, stub[0].vals.length / 2)) { all.push(k); }
+    return self.coldNodes(stub, all);
+}
+/** Writes all bytes of DATA at OFFSET of FILE, looping over short writes. */
+function writeAllSpill(file: File, offset: i64, data: bytes): void throws IoError {
+    let done: i64 = 0;
+    while (done < data.length) {
+        const chunk = done === 0 ? data : data.slice(done, data.length);
+        const n = file.writeAt(offset + done, chunk);
+        if (n <= 0) { throw osError(IO_FAILURE); }
+        done += n;
+    }
+}
+type StagedSpillPage = { at: i64; nodes: Vec<Node>; };
+/** The least spill file (bytes) that is written again when most of it is dead: a rewrite costs what lives, and it comes
+ * after as many dead bytes, so any size pays. */
+const SPILL_COMPACT_BYTES: i64 = 1048576;
+/** Moves the nodes the tree's spill file still holds to a new file at PATH when most of the file is dead (versions a
+ * write replaced): appended only, it grew by each upsert's changed leaves until a restart. All stub updates are staged
+ * and committed atomically only after the new spill file is completely written and synced. */
+function Ordered.compactSpill(self: mut Ordered, disk: Disk, path: string): void throws IoError {
+    const old = self.cold[0]; const end = old.end.load();
+    if (end < SPILL_COMPACT_BYTES) { return; }
+    const count = self.pages.count(); let live: i64 = 0;
+    for (const at of range(0, count)) {
+        const page = self.pages.get(at)!;
+        if (isColdStub(page)) { const e = page[0].vals; for (const k of range(0, e.length / 2)) { live += e[2 * k + 1]; } }
+        else { for (const n of page) { if (n.spilledAt >= 0) { live += n.spilledLength; } } }
+    }
+    if (end < 2 * live) { return; }
+    const file = disk.open(path, READ | WRITE | CREATE | TRUNCATE);
+    let written: i64 = 0;
+    let staged: Vec<StagedSpillPage> = [];
+    let closed = false;
+    try {
+        for (const at of range(0, count)) {
+            let page = self.pages.get(at)!;
+            if (isColdStub(page)) {
+                let body = b""; let extents: Vec<i64> = [];
+                for (const n of self.coldPage(page)) {
+                    const start = body.length; writeNode(body, n);
+                    extents.push(written + start); extents.push(body.length - start);
+                }
+                writeAllSpill(file, written, body);
+                written += body.length;
+                staged.push({ at, nodes: coldStub(extents) });
+            } else if (page.some(n => n.spilledAt >= 0)) {
+                for (const k of range(0, page.length)) { page[k].spilledAt = -1; }
+                staged.push({ at, nodes: page });
+            }
+        }
+        if (!file.sync()) { throw osError(IO_FAILURE); }
+        closed = true;
+        if (!file.dispose()) { throw osError(IO_FAILURE); }
+    } catch (e) {
+        if (!closed) { file.dispose(); }
+        if (path !== old.path) { try { disk.remove(path); } catch {} }
+        throw e;
+    }
+    for (const item of staged) { self.pages.set(item.at, item.nodes); }
+    self.cold = [{disk: disk, path: path, end: Task.atomic(written), cursor: old.cursor}];
+}
+/** Moves about `bytes` of leaf pages to the spill file, on from where the last eviction stopped, as
+ * LeanStore picks pages to cool without tracking each access; its bytes in memory left. A page with an
+ * inner node, the root's included, stays: a lookup then reads at most one node back. A node read back and not
+ * written since keeps its bytes in the file: only changed nodes are appended. */
+export function Ordered.evictLeaves(self: mut Ordered, disk: Disk, path: string, bytes: i64): i64 throws IoError {
+    if (self._native !== undefined || bytes <= 0) { return 0; }
+    const count = self.pages.count(); if (count < 2) { return 0; }
+    if (self.cold.length === 0) { self.cold = [{disk: disk, path: path, end: Task.atomic(0), cursor: 0}]; }
+    else { self.compactSpill(disk, path); }
+    const home = self.cold[0];
+    let cursor = home.cursor;
+    const file = home.disk.open(home.path, READ | WRITE | CREATE);
+    let freed: i64 = 0; let seen: i64 = 0;
+    try {
+        while (freed < bytes && seen < count) {
+            const at = cursor % count; cursor = (at + 1) % count; seen += 1;
+            const page = self.pages.get(at)!; if (isColdStub(page)) { continue; }
+            let leaves = true;
+            let heldStruct: i64 = 0;
+            let heldKeys: i64 = 0;
+            for (const n of page) {
+                if (!n.leaf) { leaves = false; }
+                heldStruct = reserveAdd(heldStruct, nodeReservation(n));
+                heldKeys = reserveAdd(heldKeys, nodeKeyCredit(n));
+            }
+            if (!leaves) { continue; }
+            let body = b""; let extents: Vec<i64> = []; const offset = home.end.load();
+            for (const n of page) {
+                if (n.spilledAt >= 0) { extents.push(n.spilledAt); extents.push(n.spilledLength); continue; }
+                const start = body.length; writeNode(body, n);
+                extents.push(offset + start); extents.push(body.length - start);
+            }
+            if (body.length > 0) {
+                writeAllSpill(file, offset, body);
+                home.end.store(offset + body.length);
+            }
+            self.pages.set(at, coldStub(extents));
+            self.structuralCredit = replaceCredit(self.structuralCredit, heldStruct, 0);
+            self.leafKeyCredit = replaceCredit(self.leafKeyCredit, heldKeys, 0);
+            freed += heldStruct;
+        }
+    } finally {
+        file.dispose();
+        self.cold[0].cursor = cursor;
+    }
+    return freed;
+}
+/** The bytes of the tree's nodes held in memory (their reservations). */
+export function Ordered.residentBytes(self: Ordered): i64 {
+    return reserveAdd(self.structuralCredit, self.keyReservation(true));
+}
+
+/** A position: an entry of a leaf, or past the end when `node` is -1. */
+export type Pos = { node: i64; at: i64; };
+
+function emptyNode(leaf: bool): Node {
+    return {
+        leaf: leaf,
+        keys: [],
+        vals: [],
+        kids: [],
+        counts: [],
+        weights: [],
+        next: -1,
+        prev: -1,
+        keyHigh: 0,
+        valHigh: 0,
+        kidHigh: 0,
+        countHigh: 0,
+        weightHigh: 0,
+        spilledAt: -1,
+        spilledLength: 0
+    };
+}
+/** An empty ordered map. */
+export function newOrdered(): Ordered { return ordered(false); }
+/** Ref-held metadata keeps node-page roots as identities; ordinary value trees
+ * retain their buffers under the ordinary allocation budget. */
+export function newManagedOrdered(): Ordered { return ordered(true); }
+function ordered(managed: bool): Ordered {
+    const root = emptyNode(true);
+    let pages = directoryPages<Vec<Node>>(managed);
+    let free = directoryPages<i64>(managed);
+    pages.append([root]);
+    return {
+        pages: pages,
+        used: 1,
+        free: free,
+        root: 0,
+        size: 0,
+        weighted: false,
+        population: 0,
+        directoryNodes: 0,
+        directorySlots: 0,
+        leafKeyCredit: 0,
+        innerKeyCredit: 0,
+        structuralCredit: 256,
+        _native: undefined,
+        cold: []
+    };
+}
+/** An Ordered with its pages in owned directories and no native owner, as a value with no Ref: it crosses threads
+ * (Task.cell), as a database's read view does. */
+export type OrderedImage = {
+    pages: PageDirectory<Vec<Node>>;
+    used: i64;
+    free: PageDirectory<i64>;
+    root: i64;
+    size: i64;
+    weighted: bool;
+    population: i64;
+    directoryNodes: i64;
+    directorySlots: i64;
+    leafKeyCredit: i64;
+    innerKeyCredit: i64;
+    structuralCredit: i64;
+    cold: Vec<ColdSpill>;
+};
+/** The image of the tree, or none for a managed or native one. It shares the tree's pages. */
+export function Ordered.image(self: Ordered): Option<OrderedImage> {
+    if (self._native !== undefined) { return undefined; }
+    if (self.pages.owned.length === 0 || self.free.owned.length === 0) { return undefined; }
+    return {
+        pages: self.pages.owned[0],
+        used: self.used,
+        free: self.free.owned[0],
+        root: self.root,
+        size: self.size,
+        weighted: self.weighted,
+        population: self.population,
+        directoryNodes: self.directoryNodes,
+        directorySlots: self.directorySlots,
+        leafKeyCredit: self.leafKeyCredit,
+        innerKeyCredit: self.innerKeyCredit,
+        structuralCredit: self.structuralCredit,
+        cold: self.spill()
+    };
+}
+function Ordered.spill(self: Ordered): Vec<ColdSpill> {
+    let out: Vec<ColdSpill> = [];
+    for (const home of self.cold) { out.push({path: home.path, end: home.end, cursor: home.cursor}); }
+    return out;
+}
+/** The ordered map of IMAGE, its evicted pages read through DISK: the reading thread's own. */
+export function orderedOfImage(image: OrderedImage, disk: Disk): Ordered {
+    let cold: Vec<ColdPages> = [];
+    for (const home of image.cold) { cold.push({disk: disk, path: home.path, end: home.end, cursor: home.cursor}); }
+    return {
+        pages: DirectoryPages<Vec<Node>>([image.pages], []),
+        used: image.used,
+        free: DirectoryPages<i64>([image.free], []),
+        root: image.root,
+        size: image.size,
+        weighted: image.weighted,
+        population: image.population,
+        directoryNodes: image.directoryNodes,
+        directorySlots: image.directorySlots,
+        leafKeyCredit: image.leafKeyCredit,
+        innerKeyCredit: image.innerKeyCredit,
+        structuralCredit: image.structuralCredit,
+        _native: undefined,
+        cold: cold
+    };
+}
+/** Same ordered-map contract, with roots in the caller's common page owner. */
+export function nativeOrdered(owner: Ref<NativePages>): Ordered throws IoError {
+    const tree = withPages<PagedOrdered>(owner, (pages: mut NativePages): PagedOrdered throws IoError => {
+        const built = buildOrderedPagesContext(
+            pages.index, pages.indexPath, pages.object, pages.credits, pages.maxPageBytes,
+            (): Option<OrderedEntry> throws IoError => { return undefined; }
+        );
+        return built.tree;
+    });
+    return adoptOrdered(owner, tree);
+}
+/** The ordered map that reads the paged tree TREE of OWNER. */
+export function adoptOrdered(owner: Ref<NativePages>, tree: PagedOrdered): Ordered {
+    let out = newManagedOrdered();
+    out.size = tree.count;
+    const none: Vec<OrderedEdit> = [];
+    const unknown: Vec<bool> = [];
+    out._native = Memory.create(({ owner, tree, pending: none, stored: unknown } satisfies NativeOrdered));
+    return out;
+}
+/** The paged tree under the map, when the map reads one. */
+export function Ordered.nativeRoot(self: Ordered): Option<PagedOrdered> {
+    if (self._native === undefined) { return undefined; }
+    return self.settled().tree;
+}
+/** The root of the pages of a native tree, without its pending edits. It encodes in as many bytes as the root that
+ * writes them (nativeRoot), so a size needs no write. */
+export function Ordered.storedRoot(self: Ordered): Option<PagedOrdered> {
+    if (self._native === undefined) { return undefined; }
+    return Memory.load(self._native!).tree;
+}
+/** The root of the native TREE for a snapshot (WRITTEN: nativeRoot) or for its size (storedRoot). */
+export function treeRoot(tree: Ordered, written: bool): PagedOrdered {
+    if (written) { return tree.nativeRoot()!; }
+    return tree.storedRoot()!;
+}
+/** The index in PENDING of KEY, or of the first edit above it. */
+function pendingAt(pending: Vec<OrderedEdit>, key: bytes): i64 {
+    let lo: i64 = 0;
+    let hi = pending.length;
+    while (lo < hi) { const mid = (lo + hi) / 2; if (pending[mid].key < key) { lo = mid + 1; } else { hi = mid; } }
+    return lo;
+}
+/** NATIVE with its pending edits in its pages. */
+function nativeWritten(native: NativeOrdered): NativeOrdered {
+    if (native.pending.length === 0) { return native; } const tree = native.tree; const edits = native.pending;
+    const updated = withPages<OrderedUpdate>(native.owner, (pages: mut NativePages): OrderedUpdate throws IoError => {
+        return tree.editContext(pages.index, pages.cache, pages.credits, edits);
+    })!;
+    const none: Vec<OrderedEdit> = [];
+    const unknown: Vec<bool> = [];
+    return { owner: native.owner, tree: updated.tree, pending: none, stored: unknown };
+}
+/** The native tree of SELF with its pending edits in its pages. The copies of SELF share it, and its entries do not
+ * change: it is written once for all of them. */
+function Ordered.settled(self: Ordered): NativeOrdered {
+    const shared = self._native!;
+    const native = Memory.load(shared);
+    if (native.pending.length === 0) { return native; }
+    const written = nativeWritten(native); Memory.store(shared, written); return written;
+}
+/** The values of the keys of NATIVE that start with PREFIX, in key order: one cursor over its pages, merged with its
+ * pending edits, which stay pending. */
+function nativePrefix(native: NativeOrdered, prefix: bytes): Vec<i64> {
+    const tree = native.tree;
+    const stored = (withPages<Vec<OrderedEntry>>(native.owner, (
+        pages: mut NativePages
+    ): Vec<OrderedEntry> throws IoError => {
+        let found: Vec<OrderedEntry> = []; let cursor = tree.seekContext(pages.cache, pages.credits, prefix);
+        try {
+            while (true) {
+                const next = cursor.nextContext(pages.cache, pages.credits);
+                if (next === undefined || next.key.indexOf(prefix, 0) !== 0) { break; }
+                found.push(next);
+            }
+        } catch (e) { try { cursor.closeContext(pages.credits); } catch {} throw e; }
+        cursor.closeContext(pages.credits); return found;
+    }))!;
+    let out: Vec<i64> = []; let s: i64 = 0; let p = pendingAt(native.pending, prefix);
+    while (true) {
+        const edit = p < native.pending.length && native.pending[p].key.indexOf(prefix, 0) === 0;
+        if (!edit && s >= stored.length) { break; }
+        if (edit && (s >= stored.length || native.pending[p].key <= stored[s].key)) {
+            const e = native.pending[p];
+            if (s < stored.length && e.key === stored[s].key) { s += 1; }
+            const v = e.value;
+            if (v !== undefined) { out.push(v); }
+            p += 1;
+        }
+        else { out.push(stored[s].value); s += 1; }
+    }
+    return out;
+}
+/** The pages of NATIVE without its pending edits: whether KEY is there. */
+function nativeStored(native: NativeOrdered, key: bytes): Option<i64> {
+    const tree = native.tree;
+    return (withPages<Option<i64>>(native.owner, (pages: mut NativePages): Option<i64> throws IoError => {
+        return tree.getContext(pages.cache, pages.credits, key);
+    }))!;
+}
+/** Up to N entries of NATIVE, which has no pending edits, from rank RANK on: one cursor over its pages. */
+function nativeRun(native: NativeOrdered, rank: i64, n: i64): Vec<OrderedEntry> {
+    const tree = native.tree; const most = n;
+    const start = nativeEntry(native, rank).key;
+    return (withPages<Vec<OrderedEntry>>(native.owner, (pages: mut NativePages): Vec<OrderedEntry> throws IoError => {
+        let found: Vec<OrderedEntry> = []; let cursor = tree.seekContext(pages.cache, pages.credits, start);
+        try {
+            while (found.length < most) {
+                const next = cursor.nextContext(pages.cache, pages.credits);
+                if (next === undefined) { break; }
+                found.push(next);
+            }
+        } catch (e) { try { cursor.closeContext(pages.credits); } catch {} throw e; }
+        cursor.closeContext(pages.credits); return found;
+    }))!;
+}
+function nativeEntry(native: NativeOrdered, rank: i64): OrderedEntry {
+    return (withPages<Option<OrderedEntry>>(native.owner, (
+        pages: mut NativePages
+    ): Option<OrderedEntry> throws IoError => {
+        return native.tree.atRankContext(pages.cache, pages.credits, rank);
+    }))! !;
+}
+function nativeRank(native: NativeOrdered, key: bytes): i64 {
+    return (withPages<i64>(native.owner, (pages: mut NativePages): i64 throws IoError => {
+        return native.tree.rankContext(pages.cache, pages.credits, key);
+    }))!;
+}
+function nativePos(rank: i64, size: i64): Pos {
+    if (rank < 0 || rank >= size) { return { node: -1, at: 0 }; }
+    return { node: rank, at: 0 };
+}
+/** Puts KEY with VALUE, or removes it when VALUE is none, as a pending edit; whether a put added the key, or a remove
+ * found it. A remove of a key that only a pending edit holds drops that edit. */
+function Ordered.nativePut(self: mut Ordered, key: bytes, value: Option<i64>): bool {
+    return self.nativeEdit(key, value, undefined);
+}
+/** KEY put (VALUE) or removed (none) in a native tree. KNOWN, when given, says whether KEY is in the tree (a caller
+ * that finds its keys by hash knows it): then a key that no pending edit holds needs no page read. */
+function Ordered.nativeEdit(self: mut Ordered, key: bytes, value: Option<i64>, known: Option<bool>): bool {
+    let native = Memory.load(self._native!);
+    const at = pendingAt(native.pending, key);
+    const held = at < native.pending.length && native.pending[at].key === key;
+    let present = false;
+    let stored = false;
+    if (held) {
+        present = native.pending[at].value !== undefined;
+        stored = native.stored[at];
+    } else {
+        const given = known;
+        if (given !== undefined) { stored = given; } else { stored = nativeStored(native, key) !== undefined; }
+        present = stored;
+    }
+    if (value === undefined && !present) { return false; }
+    if (held && value === undefined && !stored) {
+        native.pending = native.pending.removeAt(at);
+        native.stored = native.stored.removeAt(at);
+    } else if (held) {
+        native.pending[at].value = value;
+    } else {
+        native.pending = insertAt(native.pending, at, { key, value });
+        native.stored = insertAt(native.stored, at, stored);
+    }
+    if (value !== undefined && !present) { self.size += 1; } else if (value === undefined) { self.size -= 1; }
+    self.directoryNodes = 1;
+    if (native.pending.length >= PENDING_EDITS) {
+        native = nativeWritten(native);
+        self.directoryNodes = native.tree.height + 1;
+    }
+    self.directorySlots = self.directoryNodes;
+    self._native = Memory.create(native); if (value !== undefined) { return !present; } return true;
+}
+
+/** The number of entries. */
+export function Ordered.count(self: Ordered): i64 { return self.size; }
+/** Retained pool nodes available for reuse, independent of their page carrier. */
+export function Ordered.recycledNodes(self: Ordered): i64 { return self.free.count(); }
+/** Optional population/peak summaries share the same tree, page pool and mutations. */
+export function newWeightedOrdered(): Ordered { let out = new Ordered(); out.weighted = true; return out; }
+/** The sum of the weights, when the map is weighted. */
+export function Ordered.weightCount(self: Ordered): Option<i64> {
+    if (!self.weighted) { return undefined; }
+    return self.population;
+}
+/** Sets the weight of KEY in a weighted map; true when KEY is new. It fails when the map is not weighted or WEIGHT is
+ * negative. */
+export function Ordered.putWeight(self: mut Ordered, key: bytes, weight: i64): bool throws string {
+    if (!self.weighted || weight < 0) { throw "weighted Ordered requires nonnegative populations"; }
+    let old = self.get(key) ?? 0;
+    if (old < 0 || old > self.population || weight > 9223372036854775807 - (self.population - old)) {
+        throw "weighted Ordered population overflow";
+    }
+    return self.put(key, weight);
+}
+function Ordered.resetDirectoryWork(self: mut Ordered): void {
+    self.directoryNodes = 0;
+    self.directorySlots = 0;
+}
+function Ordered.chargeDirectory(self: mut Ordered, work: Vec<i64>): void {
+    self.directoryNodes += work[0];
+    self.directorySlots += work[1];
+}
+function Ordered.page(self: Ordered, at: i64, edits: Vec<PageEdit>): Vec<Node> {
+    for (const edit of edits) { if (edit.at === at) { return edit.nodes; } }
+    const page = self.pages.get(at)!;
+    if (isColdStub(page)) { return self.coldPage(page)!; }
+    return page;
+}
+function editPage(edits: mut Vec<PageEdit>, at: i64, nodes: Vec<Node>): void {
+    for (const i of range(0, edits.length)) { if (edits[i].at === at) { edits[i].nodes = nodes; return; } }
+    edits.push({ at, nodes });
+}
+/** One operation owns its candidate pages outside the retained Ordered value.
+ * Mutation reads see candidates; each page publishes once after all node edits. */
+function Ordered.publishPages(self: mut Ordered, edits: Vec<PageEdit>): void {
+    for (const edit of edits) {
+        if (edit.at === self.pages.count()) {
+            self.pages.append(edit.nodes)!;
+        } else {
+            assert(self.pages.set(edit.at, edit.nodes));
+        }
+        self.chargeDirectory(self.pages.pathWork());
+    }
+}
+function Ordered.node(self: Ordered, id: i64): Node {
+    const page = self.pages.get(id / NP)!;
+    if (isColdStub(page)) { return self.coldNodes(page, [id % NP])![0]; }
+    return page[id % NP];
+}
+function Ordered.editedNode(self: Ordered, id: i64, edits: Vec<PageEdit>): Node {
+    return self.page(id / NP, edits)[id % NP];
+}
+/** The index in EDITS of page AT, which an operation's first write to it moves out of the directory: the edit alone
+ * holds it, so node writes change it in place (shared with the directory, all 64 nodes were copied on every write).
+ * Mutation reads see edits first (Ordered.page), and publishPages puts the page back. A cold page is read in. */
+function Ordered.editAt(self: mut Ordered, at: i64, edits: mut Vec<PageEdit>): i64 {
+    for (const i of range(0, edits.length)) { if (edits[i].at === at) { return i; } }
+    const page = self.pages.get(at)!;
+    if (isColdStub(page)) {
+        const nodes = self.coldPage(page)!;
+        for (const n of nodes) {
+            self.structuralCredit = reserveAdd(self.structuralCredit, nodeReservation(n));
+            if (n.leaf) { self.leafKeyCredit = reserveAdd(self.leafKeyCredit, nodeKeyCredit(n)); }
+        }
+        edits.push({ at, nodes });
+    } else {
+        const empty: Vec<Node> = [];
+        self.pages.set(at, empty);
+        edits.push({ at, nodes: page });
+    }
+    return edits.length - 1;
+}
+function Ordered.write(self: mut Ordered, id: i64, node: Node, edits: mut Vec<PageEdit>): void {
+    const e = self.editAt(id / NP, edits); let next = node; nodeHigh(next);
+    self.structuralCredit = replaceCredit(
+        self.structuralCredit, nodeReservation(edits[e].nodes[id % NP]), nodeReservation(next)
+    );
+    self.replaceKeyCredit(edits[e].nodes[id % NP], next);
+    edits[e].nodes[id % NP] = next;
+}
+/** Ordered.write for a node that stays a leaf or an inner node and whose key credit (nodeKeyCredit) changes by KEYS:
+ * it does not sum the old and the new node's keys (two passes over up to FANOUT keys on each level of each insert). */
+function Ordered.rewrite(self: mut Ordered, id: i64, node: Node, edits: mut Vec<PageEdit>, keys: i64): void {
+    const e = self.editAt(id / NP, edits); let next = node; nodeHigh(next);
+    self.structuralCredit = replaceCredit(
+        self.structuralCredit, nodeReservation(edits[e].nodes[id % NP]), nodeReservation(next)
+    );
+    if (next.leaf) {
+        self.leafKeyCredit = shiftCredit(self.leafKeyCredit, keys);
+    } else {
+        self.innerKeyCredit = shiftCredit(self.innerKeyCredit, keys);
+    }
+    edits[e].nodes[id % NP] = next;
+}
+/** replaceCredit(total, before, before + change). */
+function shiftCredit(total: i64, change: i64): i64 {
+    if (total === RESERVATION_MAX) { return total; }
+    if (change < 0) { if (-change > total) { return RESERVATION_MAX; } return total + change; }
+    return reserveAdd(total, change);
+}
+function Ordered.release(self: mut Ordered, id: i64, edits: mut Vec<PageEdit>): void {
+    self.write(id, emptyNode(true), edits);
+    self.free.append(id);
+    self.chargeDirectory(self.free.pathWork());
+}
+
+function Ordered.alloc(self: mut Ordered, n: Node, edits: mut Vec<PageEdit>): i64 {
+    if (self.free.count() > 0) {
+        const id = self.free.pop()!;
+        self.chargeDirectory(self.free.pathWork());
+        self.write(id, n, edits);
+        return id;
+    }
+    const id = self.used;
+    let next = n;
+    nodeHigh(next);
+    self.structuralCredit = reserveAdd(self.structuralCredit, nodeReservation(next));
+    self.replaceKeyCredit(emptyNode(true), next);
+    if (id % NP === 0) {
+        editPage(edits, id / NP, [next]);
+    } else {
+        const e = self.editAt(id / NP, edits);
+        edits[e].nodes.push(next);
+    }
+    self.used += 1;
+    return id;
+}
+const RESERVATION_MAX: i64 = 9223372036854775807;
+function reserveAdd(a: i64, b: i64): i64 {
+    if (a < 0 || b < 0 || b > RESERVATION_MAX - a) { return RESERVATION_MAX; }
+    return a + b;
+}
+function reserveProduct(a: i64, b: i64): i64 {
+    if (a < 0 || b < 0 || (b !== 0 && a > RESERVATION_MAX / b)) { return RESERVATION_MAX; }
+    return a * b;
+}
+// Key lengths are of bytes in memory, far below the saturation bound: a plain sum, checked once (each key's three
+// saturating steps were 4% of a key build).
+function nodeKeyCredit(node: Node): i64 {
+    let bytes: i64 = 0;
+    for (const key of node.keys) { bytes += key.length; }
+    return reserveAdd(reserveProduct(16, node.keys.length), reserveProduct(2, bytes));
+}
+function replaceCredit(total: i64, before: i64, after: i64): i64 {
+    if (total === RESERVATION_MAX || before > total) { return RESERVATION_MAX; }
+    return reserveAdd(total - before, after);
+}
+function Ordered.replaceKeyCredit(self: mut Ordered, before: Node, after: Node): void {
+    let oldLeaf: i64 = 0; let oldInner: i64 = 0; let newLeaf: i64 = 0; let newInner: i64 = 0;
+    if (before.leaf) { oldLeaf = nodeKeyCredit(before); } else { oldInner = nodeKeyCredit(before); }
+    if (after.leaf) { newLeaf = nodeKeyCredit(after); } else { newInner = nodeKeyCredit(after); }
+    self.leafKeyCredit = replaceCredit(self.leafKeyCredit, oldLeaf, newLeaf);
+    self.innerKeyCredit = replaceCredit(self.innerKeyCredit, oldInner, newInner);
+}
+/** Reserved key-buffer credit, maintained only on touched nodes. Separator references always count. */
+export function Ordered.keyReservation(self: Ordered, includeLeaf: bool): i64 {
+    if (includeLeaf) { return reserveAdd(self.innerKeyCredit, self.leafKeyCredit); }
+    return reserveAdd(self.innerKeyCredit, 0);
+}
+function nodeHigh(node: mut Node): void {
+    node.spilledAt = -1;
+    // Empty replacements/slices release their buffers; nonempty vectors keep their high water.
+    if (node.keys.length === 0) {
+        node.keyHigh = 0;
+    } else if (node.keys.length > node.keyHigh) {
+        node.keyHigh = node.keys.length;
+    }
+    if (node.vals.length === 0) {
+        node.valHigh = 0;
+    } else if (node.vals.length > node.valHigh) {
+        node.valHigh = node.vals.length;
+    }
+    if (node.kids.length === 0) {
+        node.kidHigh = 0;
+    } else if (node.kids.length > node.kidHigh) {
+        node.kidHigh = node.kids.length;
+    }
+    if (node.counts.length === 0) {
+        node.countHigh = 0;
+    } else if (node.counts.length > node.countHigh) {
+        node.countHigh = node.counts.length;
+    }
+    if (node.weights.length === 0) {
+        node.weightHigh = 0;
+    } else if (node.weights.length > node.weightHigh) {
+        node.weightHigh = node.weights.length;
+    }
+}
+function nodeReservation(node: Node): i64 {
+    let out: i64 = 256;
+    out = reserveAdd(out, reserveProduct(node.keyHigh, 64));
+    out = reserveAdd(out, reserveProduct(node.valHigh, 32));
+    out = reserveAdd(out, reserveProduct(node.kidHigh, 32));
+    out = reserveAdd(out, reserveProduct(node.countHigh, 32));
+    return reserveAdd(out, reserveProduct(node.weightHigh, 64));
+}
+/** Conservative single-version reservation: bounded node vectors, directories and key buffers.
+ * includeLeaf=false excludes only leaf keys already charged by a caller's canonical bag wire owner.
+ * It never excludes separator keys. Shared historical versions and allocator overhead are not measured. */
+export function Ordered.reservation(self: Ordered, includeLeaf: bool): i64 {
+    if (self._native !== undefined) { return 1024; }
+    // Fourfold high-water vector capacity covers geometric growth/allocator rounding; the
+    // 256-byte node shell includes its five vector headers. Pool nodes retain their slots.
+    let out = reserveAdd(256, self.structuralCredit);
+    out = reserveAdd(out, self.pages.reservation(24));
+    out = reserveAdd(out, self.free.reservation(8));
+    out = reserveAdd(out, reserveProduct(1024, self.used));
+    return reserveAdd(out, self.keyReservation(includeLeaf));
+}
+/** The child of an inner node that holds (or would hold) `key`. */
+function route(keys: Vec<bytes>, key: bytes): i64 {
+    const i = keys.lowerBound(key);
+    if (i === keys.length) { return keys.length - 1; }
+    return i;
+}
+function insertAt<T>(v: Vec<T>, at: i64, x: T): Vec<T> {
+    let out: Vec<T> = slice(v, 0, at);
+    out.push(x);
+    for (const i of range(at, v.length)) { out.push(v[i]); }
+    return out;
+}
+function total(counts: Vec<i64>): i64 { let n: i64 = 0; for (const c of counts) { n += c; } return n; }
+
+/** KEY as a tree keeps it: its bytes alone. A key built by appends to b"" holds the room of an appended buffer (256
+ * bytes), and a tree of 18-byte keys held 272 bytes a key that no reservation counted: 3.7 GB after the 13.8M rows a
+ * warehouse loaded in four days, and its cells had no room left (2026-12-02). */
+function kept(key: bytes): bytes { return key.slice(0, key.length); }
+/** Each node of a tree built bottom up (orderedSorted) holds this many entries or children, leaving a few slots for later
+ * inserts, as PostgreSQL's B-tree build leaves 10% of each leaf free. */
+const LOAD_FILL: i64 = 56;
+/** A tree of KEYS, strictly ascending, and their VALS, built bottom up: the leaves take the entries in order and each
+ * inner level their maxima, where putting them one by one descended the tree and split it for each key (a million-key
+ * rebuild was most of ADD PRIMARY KEY and of a large memtable flush). */
+export function orderedSorted(keys: Vec<bytes>, vals: Vec<i64>): Ordered {
+    let t = new Ordered();
+    if (keys.length === 0) { return t; }
+    assert(keys.length === vals.length);
+    let edits: Vec<PageEdit> = [];
+    // Leaves take ids 0 (newOrdered's empty root), 1, 2, ... (alloc of a tree with no free nodes), so each links to its
+    // neighbours by id. Finished pages are published as they fill: page lookups scan the pending edits.
+    const leaves = (keys.length + LOAD_FILL - 1) / LOAD_FILL;
+    let ids: Vec<i64> = []; let maxes: Vec<bytes> = []; let counts: Vec<i64> = [];
+    for (const j of range(0, leaves)) {
+        const from = j * LOAD_FILL; let to = from + LOAD_FILL; if (to > keys.length) { to = keys.length; }
+        let n = emptyNode(true);
+        for (const k of range(from, to)) { n.keys.push(kept(keys[k])); }
+        n.vals = vals.slice(from, to);
+        const most = n.keys[n.keys.length - 1];
+        n.prev = j - 1;
+        if (j + 1 < leaves) { n.next = j + 1; }
+        if (j === 0) {
+            t.write(0, n, edits);
+            ids.push(0);
+        } else {
+            const id = t.alloc(n, edits);
+            assert(id === j);
+            ids.push(id);
+        }
+        maxes.push(most); counts.push(to - from);
+        if (edits.length >= 16) { t.publishPages(edits); const none: Vec<PageEdit> = []; edits = none; }
+    }
+    while (ids.length > 1) {
+        let up: Vec<i64> = []; let upMaxes: Vec<bytes> = []; let upCounts: Vec<i64> = []; let from: i64 = 0;
+        while (from < ids.length) {
+            let to = from + LOAD_FILL; if (to > ids.length) { to = ids.length; }
+            let n = emptyNode(false);
+            n.kids = ids.slice(from, to);
+            n.keys = maxes.slice(from, to);
+            n.counts = counts.slice(from, to);
+            up.push(t.alloc(n, edits));
+            upMaxes.push(maxes[to - 1]);
+            let count: i64 = 0;
+            for (const k of range(from, to)) { count += counts[k]; }
+            upCounts.push(count);
+            if (edits.length >= 16) { t.publishPages(edits); const none: Vec<PageEdit> = []; edits = none; }
+            from = to;
+        }
+        ids = up; maxes = upMaxes; counts = upCounts;
+    }
+    t.publishPages(edits); t.root = ids[0]; t.size = keys.length;
+    return t;
+}
+/** Entries as two parallel lists: the keys and their values. */
+export type OrderedEntries = { keys: Vec<bytes>; vals: Vec<i64>; };
+/** Every entry in key order, read a leaf at a time (first and next read a node for each entry). */
+export function Ordered.entries(self: Ordered): OrderedEntries {
+    let keys: Vec<bytes> = []; let vals: Vec<i64> = [];
+    if (self._native !== undefined) {
+        let p = self.first();
+        while (p.node >= 0) { keys.push(self.keyAt(p)); vals.push(self.valAt(p)); p = self.next(p); }
+        return { keys: keys, vals: vals };
+    }
+    let id = self.root;
+    while (!self.node(id).leaf) { id = self.node(id).kids[0]; }
+    while (id >= 0) {
+        const n = self.node(id);
+        for (const i of range(0, n.keys.length)) { keys.push(n.keys[i]); vals.push(n.vals[i]); }
+        id = n.next;
+    }
+    return { keys: keys, vals: vals };
+}
+/** KEY, which the caller knows is not in the tree, put with VAL: a native tree reads no page to learn it. */
+export function Ordered.putFresh(self: mut Ordered, key: bytes, val: i64): bool {
+    if (self._native !== undefined) { return self.nativeEdit(key, val, false); }
+    return self.put(key, val);
+}
+/** KEY, which the caller knows is in the tree, removed: a native tree reads no page to learn it. */
+export function Ordered.removePresent(self: mut Ordered, key: bytes): bool {
+    if (self._native !== undefined) { return self.nativeEdit(key, undefined, true); }
+    return self.remove(key);
+}
+/** Sets KEY to VAL; true when KEY is new. */
+export function Ordered.put(self: mut Ordered, key: bytes, val: i64): bool {
+    if (self._native !== undefined) { return self.nativePut(key, val); }
+    self.resetDirectoryWork();
+    let edits: Vec<PageEdit> = []; const fresh = self.putKey(key, val, edits); self.publishPages(edits); return fresh;
+}
+/** Puts KEY and gives the value it replaced, in one descent (a get, then a put, read the path twice). */
+export function Ordered.swap(self: mut Ordered, key: bytes, val: i64): Option<i64> {
+    if (self._native !== undefined) { const old = self.get(key); self.nativePut(key, val); return old; }
+    self.resetDirectoryWork();
+    let edits: Vec<PageEdit> = [];
+    const r = self.putEntry(key, val, edits);
+    self.publishPages(edits);
+    if (r.fresh) { return undefined; }
+    return r.previous;
+}
+function Ordered.putKey(self: mut Ordered, key: bytes, val: i64, edits: mut Vec<PageEdit>): bool {
+    return self.putEntry(key, val, edits).fresh;
+}
+/** Puts KEY: whether it is new, and the value it replaced when it is not. */
+function Ordered.putEntry(self: mut Ordered, key: bytes, val: i64, edits: mut Vec<PageEdit>): Inserted {
+    // With edits pending (rekey) their pages are out of the directory, so get cannot read them; rekey has checked
+    // that the new key is absent.
+    if (self.weighted) {
+        assert(val >= 0);
+        let old: i64 = 0;
+        if (edits.length === 0) { old = self.get(key) ?? old; }
+        assert(old >= 0 && old <= self.population);
+        const rest = self.population - old;
+        assert(val <= 9223372036854775807 - rest);
+        self.population = rest + val;
+    }
+    const r = self.insert(self.root, key, val, edits, true);
+    if (r.split >= 0) {
+        // The root split: a new root over the two halves.
+        let root = emptyNode(false);
+        const left = self.root;
+        root.kids = [left, r.split];
+        root.keys = [self.maxKey(left, edits), self.maxKey(r.split, edits)];
+        root.counts = [self.countOf(left, edits), self.countOf(r.split, edits)];
+        if (self.weighted) { root.weights = [self.weightOf(left, edits), self.weightOf(r.split, edits)]; }
+        self.root = self.alloc(root, edits);
+    }
+    if (r.fresh) { self.size += 1; }
+    return r;
+}
+/** `previous`: the value a put replaced (when not fresh). */
+type Inserted = { fresh: bool; split: i64; previous: i64; };
+function Ordered.maxKey(self: Ordered, id: i64, edits: Vec<PageEdit>): bytes {
+    const n = self.editedNode(id, edits);
+    return n.keys[n.keys.length - 1];
+}
+function Ordered.countOf(self: Ordered, id: i64, edits: Vec<PageEdit>): i64 {
+    const n = self.editedNode(id, edits);
+    if (n.leaf) { return n.keys.length; }
+    return total(n.counts);
+}
+function Ordered.weightOf(self: Ordered, id: i64, edits: Vec<PageEdit>): WeightSummary {
+    // Both summaries must change together on every mutation, including deletion/root contraction.
+    const n = self.editedNode(id, edits); let population: i64 = 0; let peak: i64 = 0;
+    if (n.leaf) { for (const weight of n.vals) { population += weight; if (weight > peak) { peak = weight; } } }
+    else {
+        for (const weight of n.weights) {
+            population += weight.population;
+            if (weight.peak > peak) { peak = weight.peak; }
+        }
+    }
+    return {population: population, peak: peak};
+}
+/** `edge`: the node is on the right edge of the tree. A node there that overflows by a key added at its end keeps
+ * itself full and puts only the new entry to its right, so ascending keys (row ids, a sorted load, a key build) fill
+ * every node, where halving left each half empty and split twice as often. */
+function Ordered.insert(
+    self: mut Ordered, id: i64, key: bytes, val: i64, edits: mut Vec<PageEdit>, edge: bool
+): Inserted {
+    let n = self.editedNode(id, edits);
+    if (n.leaf) {
+        const at = n.keys.lowerBound(key);
+        if (at < n.keys.length && n.keys[at] === key) {
+            const previous = n.vals[at];
+            n.vals[at] = val;
+            self.rewrite(id, n, edits, 0);
+            return { fresh: false, split: -1, previous: previous };
+        }
+        n.keys = insertAt(n.keys, at, kept(key)); n.vals = insertAt(n.vals, at, val);
+        if (n.keys.length <= FANOUT) {
+            self.rewrite(id, n, edits, 16 + 2 * key.length);
+            return { fresh: true, split: -1, previous: 0 };
+        }
+        // Split the leaf in half (at the right edge, past its last key); the right half links in after it.
+        let half = n.keys.length / 2; if (edge && at === n.keys.length - 1) { half = n.keys.length - 1; }
+        let right = emptyNode(true);
+        right.keys = n.keys.slice(half, n.keys.length);
+        right.vals = n.vals.slice(half, n.vals.length);
+        right.prev = id;
+        right.next = n.next;
+        const rid = self.alloc(right, edits);
+        if (n.next >= 0) {
+            let next = self.editedNode(n.next, edits);
+            next.prev = rid;
+            self.write(n.next, next, edits);
+        }
+        n.keys = n.keys.slice(0, half); n.vals = n.vals.slice(0, half); n.next = rid; self.write(id, n, edits);
+        return { fresh: true, split: rid, previous: 0 };
+    }
+    const i = route(n.keys, key);
+    const kid = n.kids[i];
+    const r = self.insert(kid, key, val, edits, edge && i === n.kids.length - 1);
+    let keys: i64 = 0;
+    if (n.keys[i] < key) { keys = 2 * (key.length - n.keys[i].length); n.keys[i] = kept(key); }
+    if (r.fresh) { n.counts[i] += 1; }
+    if (self.weighted) { n.weights[i] = self.weightOf(kid, edits); }
+    if (r.split < 0) {
+        if (r.fresh || self.weighted) { self.rewrite(id, n, edits, keys); }
+        return { fresh: r.fresh, split: -1, previous: r.previous };
+    }
+    // The child split: its halves take its place.
+    n.keys[i] = self.maxKey(kid, edits); n.counts[i] = self.countOf(kid, edits);
+    n.keys = insertAt(n.keys, i + 1, self.maxKey(r.split, edits));
+    n.kids = insertAt(n.kids, i + 1, r.split);
+    n.counts = insertAt(n.counts, i + 1, self.countOf(r.split, edits));
+    if (self.weighted) {
+        n.weights[i] = self.weightOf(kid, edits);
+        n.weights = insertAt(n.weights, i + 1, self.weightOf(r.split, edits));
+    }
+    if (n.kids.length <= FANOUT) {
+        self.write(id, n, edits);
+        return { fresh: r.fresh, split: -1, previous: r.previous };
+    }
+    let half = n.kids.length / 2; if (edge && i + 1 === n.kids.length - 1) { half = n.kids.length - 1; }
+    let right = emptyNode(false);
+    right.keys = n.keys.slice(half, n.keys.length);
+    right.kids = n.kids.slice(half, n.kids.length);
+    right.counts = n.counts.slice(half, n.counts.length);
+    if (self.weighted) { right.weights = n.weights.slice(half, n.weights.length); }
+    const rid = self.alloc(right, edits);
+    n.keys = n.keys.slice(0, half);
+    n.kids = n.kids.slice(0, half);
+    n.counts = n.counts.slice(0, half);
+    if (self.weighted) { n.weights = n.weights.slice(0, half); }
+    self.write(id, n, edits);
+    return { fresh: r.fresh, split: rid, previous: r.previous };
+}
+
+/** Removes `key`; whether it was there. An emptied node leaves its parent; a root with one
+ * child gives way to it. */
+export function Ordered.remove(self: mut Ordered, key: bytes): bool {
+    if (self._native !== undefined) { return self.nativePut(key, undefined); }
+    self.resetDirectoryWork();
+    let edits: Vec<PageEdit> = []; const removed = self.removeKey(key, edits); self.publishPages(edits); return removed;
+}
+/** A key transfer uses one pool-page candidate, including both search paths.
+ * Collision checks precede all edits and leave diagnostics unchanged. */
+export function Ordered.rekey(self: mut Ordered, oldKey: bytes, newKey: bytes, val: i64): bool throws string {
+    if (self.get(oldKey) === undefined) { return false; }
+    if (oldKey !== newKey && self.get(newKey) !== undefined) { throw "ordered key collision"; }
+    if (oldKey === newKey) { self.put(oldKey, val); return true; }
+    if (self._native !== undefined) {
+        assert(self.remove(oldKey));
+        const removed = [self.directoryNodes, self.directorySlots];
+        assert(self.put(newKey, val));
+        self.chargeDirectory(removed);
+        return true;
+    }
+    if (self.weighted) {
+        const previous = self.get(oldKey)!;
+        assert(
+            val >= 0
+                && previous >= 0
+                && previous <= self.population
+                && val <= 9223372036854775807 - (self.population - previous)
+        );
+    }
+    self.resetDirectoryWork();
+    let edits: Vec<PageEdit> = [];
+    assert(self.removeKey(oldKey, edits));
+    assert(self.putKey(newKey, val, edits));
+    self.publishPages(edits);
+    return true;
+}
+function Ordered.removeKey(self: mut Ordered, key: bytes, edits: mut Vec<PageEdit>): bool {
+    let weight: i64 = 0;
+    if (self.weighted) {
+        const found = self.get(key);
+        if (found === undefined) { return false; }
+        weight = found;
+        assert(weight >= 0 && weight <= self.population);
+    }
+    if (!self.delete(self.root, key, edits)) { return false; }
+    self.size -= 1; if (self.weighted) { self.population -= weight; }
+    while (!self.editedNode(self.root, edits).leaf && self.editedNode(self.root, edits).kids.length === 1) {
+        const old = self.root;
+        self.root = self.editedNode(old, edits).kids[0];
+        self.release(old, edits);
+    }
+    if (!self.editedNode(self.root, edits).leaf && self.editedNode(self.root, edits).kids.length === 0) {
+        self.release(self.root, edits);
+        self.root = self.alloc(emptyNode(true), edits);
+    }
+    return true;
+}
+function Ordered.delete(self: mut Ordered, id: i64, key: bytes, edits: mut Vec<PageEdit>): bool {
+    let n = self.editedNode(id, edits);
+    if (n.leaf) {
+        const at = n.keys.lowerBound(key);
+        if (at >= n.keys.length || n.keys[at] !== key) { return false; }
+        n.keys = n.keys.removeAt(at); n.vals = n.vals.removeAt(at); self.write(id, n, edits);
+        return true;
+    }
+    const i = n.keys.lowerBound(key);
+    if (i === n.keys.length) { return false; }
+    const kid = n.kids[i];
+    if (!self.delete(kid, key, edits)) { return false; }
+    n.counts[i] -= 1;
+    if (self.weighted) { n.weights[i] = self.weightOf(kid, edits); }
+    if (n.counts[i] === 0) {
+        // Unlink an emptied leaf from the chain, then drop the child.
+        const empty = self.editedNode(kid, edits);
+        if (empty.leaf) {
+            const p = empty.prev; const nx = empty.next;
+            if (p >= 0) {
+                let previous = self.editedNode(p, edits);
+                previous.next = nx;
+                self.write(p, previous, edits);
+            }
+            if (nx >= 0) { let next = self.editedNode(nx, edits); next.prev = p; self.write(nx, next, edits); }
+        }
+        self.release(kid, edits);
+        n.keys = n.keys.removeAt(i);
+        n.kids = n.kids.removeAt(i);
+        n.counts = n.counts.removeAt(i);
+        if (self.weighted) { n.weights = n.weights.removeAt(i); }
+    }
+    self.write(id, n, edits);
+    return true;
+}
+
+/** The value of `key`, or none. */
+export function Ordered.get(self: Ordered, key: bytes): Option<i64> {
+    if (self._native !== undefined) {
+        const native = Memory.load(self._native!);
+        const at = pendingAt(native.pending, key);
+        if (at < native.pending.length && native.pending[at].key === key) { return native.pending[at].value; }
+        return nativeStored(native, key);
+    }
+    // One node read a level: the key, if present, is in the leaf its descent reaches (an inner key is its child's
+    // largest). Through seek, each level read its node twice and the leaf twice more (settle, then the match).
+    // It reads each node's fields in its page: a copied Node touched the counts of all its vectors.
+    let id = self.root;
+    while (true) {
+        const page = self.pages.get(id / NP)!;
+        const at = id % NP;
+        if (isColdStub(page)) {
+            // A spilled page holds leaves only.
+            const leaf = self.coldNodes(page, [at])![0]; const i = leaf.keys.lowerBound(key);
+            if (i < leaf.keys.length && leaf.keys[i] === key) { return leaf.vals[i]; }
+            return undefined;
+        }
+        const i = page[at].keys.lowerBound(key);
+        if (page[at].leaf) {
+            if (i < page[at].keys.length && page[at].keys[i] === key) { return page[at].vals[i]; }
+            return undefined;
+        }
+        if (i === page[at].keys.length) { return undefined; }
+        id = page[at].kids[i];
+    }
+}
+/** The first entry not below `key`. */
+export function Ordered.seek(self: Ordered, key: bytes): Pos {
+    if (self._native !== undefined) { return nativePos(nativeRank(self.settled(), key), self.size); }
+    let id = self.root;
+    while (true) {
+        const n = self.node(id); const i = n.keys.lowerBound(key);
+        if (n.leaf) { return self.settle(id, i); }
+        if (i === n.keys.length) { return { node: -1, at: 0 }; }
+        id = n.kids[i];
+    }
+}
+/** A position moved past the end of its leaf onto the next leaf's first entry. */
+function Ordered.settle(self: Ordered, node: i64, at: i64): Pos {
+    let n = node;
+    let a = at;
+    while (n >= 0 && a >= self.node(n).keys.length) { n = self.node(n).next; a = 0; }
+    return { node: n, at: a };
+}
+/** The position of the first entry. */
+export function Ordered.first(self: Ordered): Pos {
+    if (self._native !== undefined) { return nativePos(0, self.size); }
+    let id = self.root;
+    while (!self.node(id).leaf) { id = self.node(id).kids[0]; }
+    return self.settle(id, 0);
+}
+/** The position of the last entry. */
+export function Ordered.last(self: Ordered): Pos {
+    if (self._native !== undefined) { return nativePos(self.size - 1, self.size); }
+    let id = self.root;
+    while (!self.node(id).leaf) { const n = self.node(id); id = n.kids[n.kids.length - 1]; }
+    const n = self.node(id);
+    if (n.keys.length === 0) { return {node: -1, at: 0}; }
+    return {node: id, at: n.keys.length - 1};
+}
+/** The position after P. */
+export function Ordered.next(self: Ordered, p: Pos): Pos {
+    if (self._native !== undefined) {
+        if (p.node < 0) { return { node: -1, at: 0 }; }
+        return nativePos(p.node + 1, self.size);
+    }
+    return self.settle(p.node, p.at + 1);
+}
+/** The position before P. */
+export function Ordered.prev(self: Ordered, p: Pos): Pos {
+    if (self._native !== undefined) { return nativePos(p.node - 1, self.size); }
+    if (p.at > 0) { return { node: p.node, at: p.at - 1 }; }
+    let n = self.node(p.node).prev;
+    while (n >= 0 && self.node(n).keys.length === 0) { n = self.node(n).prev; }
+    if (n < 0) { return { node: -1, at: 0 }; }
+    return { node: n, at: self.node(n).keys.length - 1 };
+}
+/** The key at P. */
+export function Ordered.keyAt(self: Ordered, p: Pos): bytes {
+    if (self._native !== undefined) { return nativeEntry(self.settled(), p.node).key; }
+    return self.node(p.node).keys[p.at];
+}
+/** The value at P. */
+export function Ordered.valAt(self: Ordered, p: Pos): i64 {
+    if (self._native !== undefined) { return nativeEntry(self.settled(), p.node).value; }
+    return self.node(p.node).vals[p.at];
+}
+/** Up to N entries from P on, toward the end or (DESC) the start, and the position past them. */
+export type OrderedRun = {keys: Vec<bytes>; vals: Vec<i64>; past: Pos;};
+/** OrderedRun read a leaf at a time: keyAt, valAt and next or prev read the node for each entry, and were half of a walk
+ * back through a district's orders. */
+export function Ordered.run(self: Ordered, p: Pos, desc: bool, n: i64): OrderedRun {
+    let keys: Vec<bytes> = []; let vals: Vec<i64> = []; let at = p;
+    if (self._native !== undefined && !desc && at.node >= 0 && n > 0) {
+        // One descent and a walk of the leaves (nativeRun): keyAt and valAt each descend from the root by rank.
+        for (const e of nativeRun(self.settled(), at.node, n)) { keys.push(e.key); vals.push(e.value); }
+        return {keys: keys, vals: vals, past: nativePos(at.node + keys.length, self.size)};
+    }
+    if (self._native !== undefined) {
+        while (at.node >= 0 && keys.length < n) {
+            keys.push(self.keyAt(at)); vals.push(self.valAt(at)); at = desc ? self.prev(at) : self.next(at);
+        }
+        return {keys: keys, vals: vals, past: at};
+    }
+    while (at.node >= 0 && keys.length < n) {
+        const node = self.node(at.node); let i = at.at;
+        if (desc) {
+            while (i >= 0 && keys.length < n) { keys.push(node.keys[i]); vals.push(node.vals[i]); i -= 1; }
+            at = i >= 0 ? { node: at.node, at: i } : self.prev({ node: at.node, at: 0 });
+        } else {
+            while (i < node.keys.length && keys.length < n) {
+                keys.push(node.keys[i]);
+                vals.push(node.vals[i]);
+                i += 1;
+            }
+            at = self.settle(at.node, i);
+        }
+    }
+    return {keys: keys, vals: vals, past: at};
+}
+/** The last entry below `key`. */
+export function Ordered.before(self: Ordered, key: bytes): Pos {
+    const p = self.seek(key);
+    if (p.node < 0) { return self.last(); }
+    return self.prev(p);
+}
+
+/** How many entries are below `key`. */
+export function Ordered.rank(self: Ordered, key: bytes): i64 {
+    // The rank in the pages, corrected by the pending edits below KEY: no pending edit is written.
+    if (self._native !== undefined) {
+        const native = Memory.load(self._native!);
+        let rank = nativeRank(native, key);
+        for (const i of range(0, pendingAt(native.pending, key))) {
+            const put = native.pending[i].value !== undefined;
+            if (put && !native.stored[i]) { rank += 1; } else if (!put && native.stored[i]) { rank -= 1; }
+        }
+        return rank;
+    }
+    let id = self.root;
+    let r: i64 = 0;
+    while (!self.node(id).leaf) {
+        const n = self.node(id); const i = n.keys.lowerBound(key);
+        for (const j of range(0, i)) { r += n.counts[j]; }
+        if (i === n.keys.length) { return r; }
+        id = n.kids[i];
+    }
+    return r + self.node(id).keys.lowerBound(key);
+}
+/** The entry of rank `r` (0-based), or past the end. */
+export function Ordered.atRank(self: Ordered, r0: i64): Pos {
+    if (self._native !== undefined) { return nativePos(r0, self.size); }
+    if (r0 < 0 || r0 >= self.size) { return { node: -1, at: 0 }; }
+    let id = self.root;
+    let r = r0;
+    while (!self.node(id).leaf) {
+        const n = self.node(id);
+        let i: i64 = 0;
+        while (r >= n.counts[i]) { r -= n.counts[i]; i += 1; }
+        id = n.kids[i];
+    }
+    return { node: id, at: r };
+}
+/** Payload population below key; ordinary maps have no weight summaries. */
+export function Ordered.weightRank(self: Ordered, key: bytes): Option<i64> {
+    if (!self.weighted) { return undefined; } let id = self.root; let rank: i64 = 0;
+    while (!self.node(id).leaf) {
+        const n = self.node(id);
+        const i = n.keys.lowerBound(key);
+        for (const j of range(0, i)) { rank += n.weights[j].population; }
+        if (i === n.keys.length) { return rank; }
+        id = n.kids[i];
+    }
+    const n = self.node(id); for (const i of range(0, n.keys.lowerBound(key))) { rank += n.vals[i]; } return rank;
+}
+/** Entry containing zero-based population rank; zero-weight entries contribute no positions. */
+export function Ordered.atWeight(self: Ordered, rank: i64): Pos {
+    if (!self.weighted || rank < 0 || rank >= self.population) { return {node: -1, at: 0}; }
+    let id = self.root;
+    let left = rank;
+    while (!self.node(id).leaf) {
+        const n = self.node(id);
+        let i: i64 = 0;
+        while (i < n.kids.length && left >= n.weights[i].population) { left -= n.weights[i].population; i += 1; }
+        assert(i < n.kids.length);
+        id = n.kids[i];
+    }
+    const n = self.node(id);
+    let at: i64 = 0;
+    while (at < n.keys.length && left >= n.vals[at]) { left -= n.vals[at]; at += 1; }
+    assert(at < n.keys.length);
+    return {node: id, at: at};
+}
+/** Largest payload population; zero for an empty/zero-population weighted map. */
+export function Ordered.peakWeight(self: Ordered): Option<i64> {
+    if (!self.weighted) { return undefined; }
+    return self.weightOf(self.root, []).peak;
+}
+/** First/last key at the largest positive population, in bounded tree-height work. */
+export function Ordered.atPeak(self: Ordered, descending: bool): Pos {
+    if (!self.weighted || self.population === 0) { return {node: -1, at: 0}; }
+    const peak = self.weightOf(self.root, []).peak; let id = self.root;
+    while (!self.node(id).leaf) {
+        const n = self.node(id);
+        let i: i64 = 0;
+        if (descending) {
+            i = n.kids.length - 1;
+            while (i >= 0 && n.weights[i].peak !== peak) { i -= 1; }
+        } else {
+            while (i < n.kids.length && n.weights[i].peak !== peak) { i += 1; }
+        }
+        assert(i >= 0 && i < n.kids.length);
+        id = n.kids[i];
+    }
+    const n = self.node(id);
+    let at: i64 = 0;
+    if (descending) {
+        at = n.vals.length - 1;
+        while (at >= 0 && n.vals[at] !== peak) { at -= 1; }
+    } else {
+        while (at < n.vals.length && n.vals[at] !== peak) { at += 1; }
+    }
+    assert(at >= 0 && at < n.vals.length);
+    return {node: id, at: at};
+}
+/** The smallest key above every key that starts with `prefix`, or none when no key is (the
+ * prefix is all 0xFF): with `seek`, the end of a prefix range. */
+export function prefixEnd(prefix: bytes): Option<bytes> {
+    let out = prefix;
+    let i = out.length - 1;
+    while (i >= 0) {
+        if (out[i] !== 255u) { out[i] = out[i] + 1u; return slice(out, 0, i + 1); }
+        i -= 1;
+    }
+    return undefined;
+}
+/** The first entry. A native tree reads it from its pages and pending edits, with no write of them, when its pending
+ * removals of stored keys are its first stored keys (a free list that hands out its first slot); else it settles. */
+export function Ordered.firstEntry(self: Ordered): Option<OrderedEntry> {
+    if (self.size === 0) { return undefined; }
+    if (self._native !== undefined) {
+        const native = Memory.load(self._native!);
+        let removed: i64 = 0;
+        let lastRemoved = b"";
+        let put: OrderedEntry | undefined = undefined;
+        for (const i of range(0, native.pending.length)) {
+            const edit = native.pending[i];
+            if (edit.value !== undefined) {
+                if (put === undefined) { put = OrderedEntry(edit.key, edit.value!); }
+            } else if (native.stored[i]) {
+                removed += 1;
+                lastRemoved = edit.key;
+            }
+        }
+        if (removed === 0 || nativeRank(native, lastRemoved) + 1 === removed) {
+            if (removed >= native.tree.count) { return put; } let stored: OrderedEntry = nativeEntry(native, removed);
+            const at = pendingAt(native.pending, stored.key);
+            if (at < native.pending.length && native.pending[at].key === stored.key) {
+                stored.value = native.pending[at].value!;
+            }
+            if (put !== undefined && put.key < stored.key) { return put; } return stored;
+        }
+    }
+    const p = self.first(); return OrderedEntry(self.keyAt(p), self.valAt(p));
+}
+/** The entries of SELF in key order, and SELF empty. A native tree whose entries are all pending edits hands them over
+ * and writes no page (a command's transient sets); a tree with stored entries starts a new empty tree. */
+export function Ordered.take(self: mut Ordered): Vec<OrderedEntry> throws IoError {
+    let out: Vec<OrderedEntry> = [];
+    if (self._native !== undefined) {
+        const native = Memory.load(self._native!);
+        if (native.tree.count === 0) {
+            for (const edit of native.pending) {
+                if (edit.value !== undefined) { out.push({ key: edit.key, value: edit.value! }); }
+            }
+            const none: Vec<OrderedEdit> = [];
+            const unknown: Vec<bool> = [];
+            self._native = Memory.create(
+                ({ owner: native.owner, tree: native.tree, pending: none, stored: unknown } satisfies NativeOrdered)
+            );
+            self.size = 0;
+            return out;
+        }
+    }
+    let at = self.first();
+    while (at.node >= 0) { out.push({ key: self.keyAt(at), value: self.valAt(at) }); at = self.next(at); }
+    if (self._native !== undefined) {
+        self = nativeOrdered(Memory.load(self._native!).owner);
+    } else {
+        self = new Ordered();
+    }
+    return out;
+}
+/** The number of keys that start with PREFIX. */
+export function Ordered.prefixCount(self: Ordered, prefix: bytes): i64 {
+    let end = self.count();
+    const key = prefixEnd(prefix);
+    if (key !== undefined) { end = self.rank(key); }
+    return end - self.rank(prefix);
+}
+/** Materialize only the requested prefix, never unrelated entries. */
+export function Ordered.prefixValues(self: Ordered, prefix: bytes): Vec<i64> {
+    // A native tree reads by position only after its pending edits are in pages (Ordered.settled). Most prefixes of a
+    // command (its locks, waits, handles) are empty, and a count writes nothing.
+    if (self._native !== undefined) { return nativePrefix(Memory.load(self._native!), prefix); }
+    let out: Vec<i64> = []; let at = self.seek(prefix);
+    while (at.node >= 0) {
+        if (self.keyAt(at).indexOf(prefix, 0) !== 0) { break; }
+        out.push(self.valAt(at));
+        at = self.next(at);
+    }
+    return out;
+}
+
+// The persisted physical form shares byte ordering, routing and rank meaning with Ordered.
+// Store owns immutable object identity and atomic publication; this code writes/reads pages
+// in its caller's file. No independent log, transaction or in-memory per-entry directory exists.
+/** The most levels of a paged tree. */
+export const ORDERED_HEIGHT: i64 = 64;
+/** The bytes of the head of a page of a paged tree. */
+export const ORDERED_HEAD: i64 = 24;
+/** The bytes of one branch of an inner page. */
+export const ORDERED_BRANCH_BYTES: i64 = 32;
+const ORDERED_LEAF_BYTES: i64 = 12;
+const ORDERED_MAGIC = b"GIZORD01";
+/** The on-disk formats of this module. A test opens a committed store sample of every version. */
+// Conservative logical decoding grants; these are not measured RSS.
+const ORDERED_DECODE_BYTE_CREDIT: i64 = 8;
+const ORDERED_WRITER_BASE_CREDIT: i64 = 8192;
+const ORDERED_LEVEL_CREDIT: i64 = 640;
+const ORDERED_NODE_CREDIT: i64 = 2048;
+const ORDERED_CURSOR_BASE_CREDIT: i64 = 4096;
+const ORDERED_CURSOR_FRAME_CREDIT: i64 = 256;
+
+/** A key and its value. */
+export type OrderedEntry = {key: bytes; value: i64;};
+/** A paged ordered tree in a file: its root page, its number of entries, its height and its greatest page size. */
+export type PagedOrdered = {root: StoredPage; count: i64; height: i64; maxPageBytes: i64;};
+/** Where a paged tree is, as it is stored: the position of its root page and its size. */
+export type OrderedPosition = {root: PagePosition; count: i64; height: i64; maxPageBytes: i64;};
+/** The stored position of TREE. */
+export function orderedPosition(tree: PagedOrdered): OrderedPosition {
+    return { root: pagePosition(tree.root), count: tree.count, height: tree.height, maxPageBytes: tree.maxPageBytes };
+}
+/** The paged tree at POSITION in OBJECT of the file at PATH. */
+export function bindOrdered(position: OrderedPosition, object: bytes, path: string): PagedOrdered {
+    return {
+        root: bindPage(position.root, object, path),
+        count: position.count,
+        height: position.height,
+        maxPageBytes: position.maxPageBytes
+    };
+}
+function writeOrderedBounds(out: mut bytes, position: OrderedPosition): void {
+    writeInt(out, position.count);
+    writeInt(out, position.height);
+    writeInt(out, position.maxPageBytes);
+}
+function Reader.orderedBounds(self: mut Reader, root: PagePosition): OrderedPosition {
+    const count = self.int64();
+    const height = self.int64();
+    const maxPage = self.int64();
+    if (
+        count < 0
+            || height < 0
+            || height >= ORDERED_HEIGHT
+            || maxPage<MIN_ORDERED_PAGE_BYTES
+            || maxPage > MAX_ORDERED_PAGE_BYTES
+            || root.length<ORDERED_HEAD
+            || root.length > maxPage
+    ) {
+        self.bad = true;
+    }
+    return { root, count, height, maxPageBytes: maxPage };
+}
+/** Appends POSITION. */
+export function writeOrderedPosition(out: mut bytes, position: OrderedPosition): void {
+    writePagePosition(out, position.root);
+    writeOrderedBounds(out, position);
+}
+/** The next position of a paged tree. */
+export function Reader.orderedPosition(self: mut Reader): OrderedPosition {
+    const root = self.pagePosition();
+    return self.orderedBounds(root);
+}
+/** A paged tree that a build made, and the end of its pages in the file. */
+export type OrderedPages = {tree: PagedOrdered; end: i64;};
+/** A path-copy update keeps its new pages (`keep`) and writes them in one call at its end (OrderedWriter.finish),
+ * not one call for each page. A bulk build writes each page at once: its pages are not held in memory. */
+type OrderedWritten = {link: OrderedLink; node: OrderedPage;};
+type OrderedWriter = {
+    file: File;
+    start: i64;
+    end: i64;
+    levels: Vec<OrderedPage>;
+    maxPageBytes: i64;
+    lease: ResourceLease;
+    keep: bool;
+    pending: bytes;
+    written: Vec<OrderedWritten>;
+};
+type OrderedNodeLease = {node: OrderedPage; lease: ResourceLease;};
+function orderedPage(level: i64): OrderedPage {
+    return {level: level, keys: [], vals: [], links: [], count: 0, wire: ORDERED_HEAD};
+}
+function encodeOrderedPage(node: OrderedPage): bytes {
+    let out = ORDERED_MAGIC;
+    writeU32LE(out, u64(node.level));
+    writeU32LE(out, u64(node.keys.length));
+    writeInt(out, node.count);
+    for (const i of range(0, node.keys.length)) {
+        writeBlob(out, node.keys[i]);
+        if (node.level === 0) {
+            writeInt(out, node.vals[i]);
+        } else {
+            const child = node.links[i];
+            writeInt(out, child.offset);
+            writeInt(out, child.length);
+            writeU32LE(out, child.crc);
+            writeInt(out, child.count);
+        }
+    }
+    return out;
+}
+function OrderedWriter.write(self: mut OrderedWriter, node: OrderedPage): OrderedLink throws IoError {
+    if (node.wire > self.maxPageBytes || node.wire > 9223372036854775807 - self.end) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const data = encodeOrderedPage(node);
+    assert(data.length === node.wire);
+    const at = self.end;
+    const link: OrderedLink = {offset: at, length: data.length, crc: crc32c(data), count: node.count};
+    if (self.keep) {
+        self.pending += data;
+        self.written.push({link: link, node: node});
+    } else {
+        self.file.writeExact(at, data);
+    }
+    self.end += data.length;
+    return link;
+}
+/** Writes the kept pages in one call, then puts each in CACHE with its decoded node, so the next read of
+ * the new path neither reads nor decodes it. A page that the cache does not take is read from the file.
+ * A failed change truncates the tail and invalidates these pages (PagedOrdered.changeContext). */
+function OrderedWriter.finish(
+    self: mut OrderedWriter, tree: PagedOrdered, cache: mut PageCache, credits: ResourceContext
+): bool throws IoError {
+    if (self.pending.length === 0) { return true; }
+    const at = self.end - self.pending.length;
+    self.file.writeExact(at, self.pending);
+    for (const written of self.written) {
+        const from = written.link.offset - at;
+        // A page that does not seed is not kept: the loop goes on with the next one.
+        try {
+            let page = cache.seedContext(
+                credits, pagedAddress(tree, written.link), self.pending.slice(from, from + written.link.length)
+            );
+            try {
+                cache.keepNodeContext(
+                    credits,
+                    page,
+                    written.node,
+                    written.link.length * ORDERED_DECODE_BYTE_CREDIT + ORDERED_NODE_CREDIT
+                );
+            } catch {}
+            try { page.closeContext(cache, credits); } catch {}
+        } catch { /* the cache does not keep this node */ }
+    }
+    self.pending = b""; self.written = []; return true;
+}
+function OrderedWriter.child(
+    self: mut OrderedWriter, level: i64, key: bytes, child: OrderedLink, credits: ResourceContext
+): bool throws IoError {
+    if (level >= ORDERED_HEIGHT || key.length > (self.maxPageBytes - ORDERED_HEAD) / 2 - ORDERED_BRANCH_BYTES) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    if (level === self.levels.length) {
+        credits.resize(
+            self.lease,
+            ORDERED_WRITER_BASE_CREDIT + (
+                level + 1
+            ) * (
+                self.maxPageBytes * ORDERED_DECODE_BYTE_CREDIT + ORDERED_LEVEL_CREDIT
+            ),
+            0
+        );
+        self.levels.push(orderedPage(level));
+    }
+    if (
+        self.levels[level].keys.length > 0
+            && (
+                self.levels[level].keys.length === FANOUT
+                    || key.length + ORDERED_BRANCH_BYTES > self.maxPageBytes - self.levels[level].wire
+            )
+    ) {
+        self.flush(level, credits);
+    }
+    let node = self.levels[level];
+    if (child.count > 9223372036854775807 - node.count) { throw osError(INVALID_ARGUMENT); }
+    node.keys.push(key);
+    node.links.push(child);
+    node.count += child.count;
+    node.wire += ORDERED_BRANCH_BYTES + key.length;
+    self.levels[level] = node;
+    return true;
+
+}
+function OrderedWriter.flush(self: mut OrderedWriter, level: i64, credits: ResourceContext): bool throws IoError {
+    const node = self.levels[level];
+    if (node.keys.length === 0) { return true; }
+    const child = self.write(node);
+    self.levels[level] = orderedPage(level);
+    return self.child(level + 1, node.keys[node.keys.length - 1], child, credits);
+}
+function OrderedWriter.build(
+    self: mut OrderedWriter, pull: () => Option<OrderedEntry> throws IoError, credits: ResourceContext
+): OrderedLink throws IoError {
+    let previous: Option<bytes> = undefined; let count: i64 = 0;
+    while (true) {
+        const next = pull(); if (next === undefined) { break; } const entry = next;
+        // A maximum-size leaf key must also fit a parent separator; never create unreadable roots.
+        if (
+            entry.key.length > (self.maxPageBytes - ORDERED_HEAD) / 2 - ORDERED_BRANCH_BYTES
+                || count === 9223372036854775807
+        ) {
+            throw osError(INVALID_ARGUMENT);
+        }
+        if (previous !== undefined && entry.key <= previous) { throw osError(INVALID_ARGUMENT); }
+        if (
+            self.levels[0].keys.length > 0
+                && (
+                    self.levels[0].keys.length === FANOUT
+                        || entry.key.length + ORDERED_LEAF_BYTES > self.maxPageBytes - self.levels[0].wire
+                )
+        ) {
+            self.flush(0, credits);
+        }
+        let leaf = self.levels[0];
+        leaf.keys.push(entry.key);
+        leaf.vals.push(entry.value);
+        leaf.count += 1;
+        leaf.wire += ORDERED_LEAF_BYTES + entry.key.length;
+        self.levels[0] = leaf;
+        previous = entry.key;
+        count += 1;
+
+    }
+    if (count === 0) { const empty = self.levels[0]; return self.write(empty); }
+    let level: i64 = 0;
+    while (level < self.levels.length) {
+        const node = self.levels[level];
+        if (node.keys.length === 0) { level += 1; continue; }
+        if (level === self.levels.length - 1) {
+            if (level > 0 && node.links.length === 1) { return node.links[0]; }
+            return self.write(node);
+        }
+        self.flush(level, credits); level += 1;
+    } throw osError(RESOURCE_CORRUPT);
+}
+/** Bounded bulk build from strictly ascending keys. The file must already be caller-owned
+ * staging storage; errors roll back its appended tail. Success does not sync or publish a
+ * root: the existing Engine checkpoint/WAL owner must do that before making it visible. */
+export function buildOrderedPagesContext(
+    file: File,
+    path: string,
+    object: bytes,
+    credits: ResourceContext,
+    maxPageBytes: i64,
+    pull: () => Option<OrderedEntry> throws IoError
+): OrderedPages throws IoError {
+    if (
+        path === ""
+            || path.byteLength > STORED_PATH_BYTES
+            || object.length !== STORED_OBJECT_BYTES
+            || maxPageBytes<MIN_ORDERED_PAGE_BYTES
+            || maxPageBytes > MAX_ORDERED_PAGE_BYTES
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    // Admit one bounded node per active level, not a directory proportional to entry count.
+    using grant = credits.hold(
+        maxPageBytes * ORDERED_DECODE_BYTE_CREDIT + ORDERED_WRITER_BASE_CREDIT + ORDERED_LEVEL_CREDIT, 0
+    );
+    const start = file.size();
+    let writer: OrderedWriter = {
+        file: file,
+        start: start,
+        end: start,
+        levels: [orderedPage(0)],
+        maxPageBytes: maxPageBytes,
+        lease: grant.lease,
+        keep: false,
+        pending: b"",
+        written: []
+    };
+    // The final root can be a sole child, so its actual page level is read from wire.
+    let root: Option<OrderedLink> = undefined;
+    let head = b"";
+    let failure: Option<IoError> = undefined;
+    try {
+        root = writer.build(pull, credits);
+        head = file.readExact(root!.offset + ORDERED_MAGIC.length, 4);
+    } catch (e) { failure = e; }
+    if (failure !== undefined) {
+        writer.levels = [];
+        // A failed rollback is raised before the build's failure.
+        file.truncateExact(start);
+        throw failure;
+    }
+    const tree: PagedOrdered = {
+        root: {object: object, path: path, offset: root!.offset, length: root!.length, crc: root!.crc},
+        count: root!.count,
+        height: i64(head.readU32LE(0)),
+        maxPageBytes: maxPageBytes
+    };
+    const end = writer.end;
+    writer.levels = [];
+    return {tree: tree, end: end};
+}
+function decodeOrderedPage(
+    data: bytes, address: StoredPage, maxPageBytes: i64, level: i64, count: i64
+): OrderedPage throws IoError {
+    if (data.length<ORDERED_HEAD || data.length>maxPageBytes) { throw osError(RESOURCE_CORRUPT); }
+    let r = reader(data);
+    if (
+        r.take(ORDERED_MAGIC.length) !== ORDERED_MAGIC
+            || i64(r.word32()) !== level
+            || level < 0
+            || level >= ORDERED_HEIGHT
+    ) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    const n = r.count(12);
+    const population = r.int64();
+    if (r.bad || n > FANOUT || population !== count || population < 0 || (level > 0 && n === 0)) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    let node = orderedPage(level); let seen: i64 = 0;
+    for (const i of range(0, n)) {
+        const key = r.blobWithin((maxPageBytes - ORDERED_HEAD) / 2 - ORDERED_BRANCH_BYTES);
+        if (r.bad || (i > 0 && key <= node.keys[i - 1])) { throw osError(RESOURCE_CORRUPT); }
+        node.keys.push(key);
+
+        if (level === 0) { node.vals.push(r.int64()); seen += 1; } else {
+            const offset = r.int64(); const length = r.int64(); const crc = r.word32(); const childCount = r.int64();
+            if (
+                r.bad
+                    || offset < 0
+                    || length<ORDERED_HEAD
+                    || length > maxPageBytes
+                    || offset > address.offset
+                    || length > address.offset - offset
+                    || childCount <= 0
+                    || childCount > 9223372036854775807 - seen
+            ) {
+                throw osError(RESOURCE_CORRUPT);
+            }
+            node.links.push({offset: offset, length: length, crc: crc, count: childCount}); seen += childCount;
+        }
+    }
+    if (r.bad || !r.done() || seen !== population) { throw osError(RESOURCE_CORRUPT); }
+    node.count = population;
+    node.wire = data.length;
+    return node;
+}
+function pagedAddress(tree: PagedOrdered, link: OrderedLink): StoredPage {
+    return {object: tree.root.object, path: tree.root.path, offset: link.offset, length: link.length, crc: link.crc};
+}
+function pagedRoot(tree: PagedOrdered): OrderedLink {
+    return {offset: tree.root.offset, length: tree.root.length, crc: tree.root.crc, count: tree.count};
+}
+function loadOrderedPage(
+    tree: PagedOrdered, link: OrderedLink, level: i64, cache: mut PageCache, credits: ResourceContext
+): OrderedNodeLease throws IoError {
+    if (
+        tree.maxPageBytes<MIN_ORDERED_PAGE_BYTES
+            || tree.maxPageBytes > MAX_ORDERED_PAGE_BYTES
+            || tree.height < 0
+            || tree.height >= ORDERED_HEIGHT
+            || link.length<ORDERED_HEAD
+            || link.length > tree.maxPageBytes
+            || link.count < 0
+    ) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    const needed = link.length * ORDERED_DECODE_BYTE_CREDIT + ORDERED_NODE_CREDIT;
+    const available = credits.available();
+    if (needed > available) { cache.reclaimContext(credits, needed - available); }
+    const lease = credits.reserve(needed, 0);
+    const address = pagedAddress(tree, link);
+    // A resident decoded node is read without a pin (PageCache.resident), as a segment point read does: it is a value, so
+    // nothing can change it under this lease. A point lookup walks two to four levels on each statement.
+    const resident2 = cache.resident(address);
+    if (resident2 !== undefined) {
+        const node2 = resident2.node;
+        if (node2 !== undefined) {
+            if (node2.level === level && node2.count === link.count) {
+                return {node: node2, lease: lease};
+            }
+        }
+    }
+    // The page is closed on every path; a pin, close or decode failure is raised in that order after the release.
+    let pinFault: Option<IoError> = undefined;
+    let closeFault: Option<IoError> = undefined;
+    let decodeFault: Option<IoError> = undefined;
+    let decoded: Option<OrderedPage> = undefined;
+    try {
+        let page = cache.pinContext(credits, address);
+        // A resident page decodes once: its slot keeps the node until the page leaves the cache.
+        const node3 = page.node;
+        if (node3 !== undefined && node3.level === level && node3.count === link.count) {
+            decoded = node3;
+        } else {
+            try {
+                const node = decodeOrderedPage(page.data, address, tree.maxPageBytes, level, link.count);
+                decoded = node;
+                try { cache.keepNodeContext(credits, page, node, needed); } catch {}
+            } catch (e) { decodeFault = e; }
+        }
+        try { page.closeContext(cache, credits); } catch (e) { closeFault = e; }
+    } catch (e) { pinFault = e; }
+    const fault = pinFault ?? closeFault ?? decodeFault;
+    if (fault !== undefined) { credits.giveBack(lease); throw fault; }
+    return {node: decoded!, lease: lease};
+}
+function OrderedNodeLease.close(self: mut OrderedNodeLease, credits: ResourceContext): bool throws IoError {
+    if (!credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    self.node = orderedPage(0);
+    return credits.release(self.lease);
+}
+type OrderedSeparator = {key: bytes; lease: ResourceLease;};
+/** A separator survives its decoded parent. Move, then shrink that parent's grant;
+ * even a corrupt tiny child cannot leave a large retained key unaccounted. */
+function OrderedNodeLease.separator(
+    self: mut OrderedNodeLease, at: i64, credits: ResourceContext
+): OrderedSeparator throws IoError {
+    const key = self.node.keys[at];
+    credits.resize(self.lease, key.length * 4 + 128, 0);
+    const retained: OrderedSeparator = {key: key, lease: self.lease};
+    self.node = orderedPage(0);
+    return retained;
+}
+function loadOrderedChecked(
+    tree: PagedOrdered,
+    link: OrderedLink,
+    level: i64,
+    expected: Option<OrderedSeparator>,
+    cache: mut PageCache,
+    credits: ResourceContext
+): OrderedNodeLease throws IoError {
+    let loaded: Option<OrderedNodeLease> = undefined;
+    let fault: Option<IoError> = undefined;
+    try { loaded = loadOrderedPage(tree, link, level, cache, credits); } catch (e) { fault = e; }
+    let agrees = true;
+    const separator = expected;
+    if (separator !== undefined) {
+        if (loaded !== undefined) {
+            const node = loaded.node;
+            agrees = node.keys.length > 0 && node.keys[node.keys.length - 1] === separator.key;
+        }
+        credits.giveBack(separator.lease);
+    }
+    if (fault !== undefined) { throw fault; }
+    if (!agrees) {
+        let stale = loaded!;
+        try { stale.close(credits); } catch {}
+        throw osError(RESOURCE_CORRUPT);
+    }
+    return loaded!;
+}
+type OrderedLocation = {rank: i64; value: Option<i64>;};
+/** The resident decoded node at LINK (PageCache.resident), checked as a leased read checks it: its level and
+ * count agree with the link and its last key with the parent's SEPARATOR. None when it is not resident and
+ * decoded, or does not agree; the caller then reads it with a lease. A resident node is a value, so a read of
+ * it needs no pin and no grant: a point read and a rank read walk two to four levels on each commit. */
+function PagedOrdered.residentNode(
+    self: PagedOrdered, cache: mut PageCache, link: OrderedLink, level: i64, separator: Option<bytes>
+): Option<OrderedPage> {
+    const found = cache.resident(pagedAddress(self, link));
+    if (found === undefined) { return undefined; }
+    const held = found.node;
+    if (held === undefined) { return undefined; }
+    const node = held;
+    if (node.level !== level || node.count !== link.count) { return undefined; }
+    if (separator !== undefined && (node.keys.length === 0 || node.keys[node.keys.length - 1] !== separator)) {
+        return undefined;
+    }
+    return node;
+}
+function PagedOrdered.residentLocate(self: PagedOrdered, cache: mut PageCache, key: bytes): Option<OrderedLocation> {
+    if (self.height < 0 || self.height >= ORDERED_HEIGHT) { return undefined; }
+    let link = pagedRoot(self);
+    let level = self.height;
+    let separator: bytes | undefined = undefined;
+    let rank: i64 = 0;
+    while (true) {
+        const held = self.residentNode(cache, link, level, separator);
+        if (held === undefined) { return undefined; }
+        const node = held;
+        const at = node.keys.lowerBound(key);
+        if (level === 0) {
+            let value: i64 | undefined = undefined;
+            if (at < node.keys.length && node.keys[at] === key) { value = node.vals[at]; }
+            return {rank: rank + at, value: value};
+        }
+        if (at === node.keys.length) { return {rank: rank + node.count, value: undefined}; }
+        for (const i of range(0, at)) { rank += node.links[i].count; }
+        separator = node.keys[at];
+        link = node.links[at];
+        level -= 1;
+    }
+}
+function PagedOrdered.residentAt(self: PagedOrdered, cache: mut PageCache, rank: i64): Option<OrderedEntry> {
+    if (self.height < 0 || self.height >= ORDERED_HEIGHT) { return undefined; }
+    let link = pagedRoot(self);
+    let level = self.height;
+    let separator: bytes | undefined = undefined;
+    let left = rank;
+    while (true) {
+        const held = self.residentNode(cache, link, level, separator);
+        if (held === undefined) { return undefined; }
+        const node = held;
+        if (level === 0) {
+            if (left >= node.keys.length) { return undefined; }
+            return OrderedEntry(node.keys[left], node.vals[left]);
+        }
+        let at: i64 = 0;
+        while (at < node.links.length && left >= node.links[at].count) { left -= node.links[at].count; at += 1; }
+        if (at >= node.links.length) { return undefined; }
+        separator = node.keys[at]; link = node.links[at]; level -= 1;
+    }
+}
+function PagedOrdered.locateContext(
+    self: PagedOrdered, cache: mut PageCache, credits: ResourceContext, key: bytes
+): OrderedLocation throws IoError {
+    const found = self.residentLocate(cache, key);
+    if (found !== undefined) { return found; }
+    let link = pagedRoot(self);
+    let level = self.height;
+    let rank: i64 = 0;
+    let expected: Option<OrderedSeparator> = undefined;
+    while (true) {
+        let loaded = loadOrderedChecked(self, link, level, expected, cache, credits);
+        const node = loaded.node;
+        expected = undefined;
+        const at = node.keys.lowerBound(key);
+        if (level === 0) {
+            let value: Option<i64> = undefined;
+            if (at < node.keys.length && node.keys[at] === key) { value = node.vals[at]; }
+            loaded.close(credits);
+            return {rank: rank + at, value: value};
+        }
+        if (at === node.keys.length) {
+            loaded.close(credits);
+            return {rank: rank + node.count, value: undefined};
+        }
+        for (const i of range(0, at)) { rank += node.links[i].count; }
+        link = node.links[at];
+        expected = loaded.separator(at, credits);
+        level -= 1;
+    }
+}
+/** For each of the ascending `queries`, the first entry at or above it, or none: one descent for
+ * the whole batch that loads each page it touches once, instead of one root-to-leaf path per
+ * query. A query above every key finds none (deep review §8: a commit's keys probe the root
+ * per page, not per row). */
+export function PagedOrdered.seekManyContext(
+    self: PagedOrdered, cache: mut PageCache, credits: ResourceContext, queries: Vec<bytes>
+): Vec<Option<OrderedEntry>> throws IoError {
+    if (self.height < 0 || self.height >= ORDERED_HEIGHT) { throw osError(RESOURCE_CORRUPT); }
+    let held = ORDERED_CURSOR_BASE_CREDIT;
+    for (const i of range(0, queries.length)) {
+        if (i > 0 && queries[i] < queries[i - 1]) { throw osError(INVALID_ARGUMENT); }
+        held += queries[i].length * 2 + 64;
+    }
+    let out: Vec<Option<OrderedEntry>> = [];
+    for (const q of queries) { out.push(undefined); }
+    if (queries.length === 0 || self.count === 0) { return out; }
+    const lease = credits.reserve(held, 0);
+    let fault: Option<IoError> = undefined;
+    try {
+        self.seekManyAt(pagedRoot(self), self.height, undefined, queries, 0, queries.length, cache, credits, out);
+    } catch (e) { fault = e; }
+    // The lease is released on every path; the seek's failure is raised before the release's.
+    let releaseFault: Option<IoError> = undefined;
+    try { credits.release(lease); } catch (e) { releaseFault = e; }
+    if (fault !== undefined) { throw fault; }
+    if (releaseFault !== undefined) { throw releaseFault; }
+    return out;
+}
+function PagedOrdered.seekManyAt(
+    self: PagedOrdered,
+    link: OrderedLink,
+    level: i64,
+    separator: Option<bytes>,
+    queries: Vec<bytes>,
+    lo: i64,
+    hi: i64,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    out: mut Vec<Option<OrderedEntry>>
+): bool throws IoError {
+    let loaded = loadOrderedPage(self, link, level, cache, credits); const node = loaded.node;
+    // A child's largest key is its parent's separator for it, as a single descent checks.
+    if (separator !== undefined && (node.keys.length === 0 || node.keys[node.keys.length - 1] !== separator)) {
+        try { loaded.close(credits); } catch {}
+        throw osError(RESOURCE_CORRUPT);
+    }
+    if (level === 0) {
+        let at: i64 = 0;
+        for (const q of range(lo, hi)) {
+            while (at < node.keys.length && node.keys[at] < queries[q]) { at += 1; }
+            if (at < node.keys.length) { out[q] = {key: node.keys[at], value: node.vals[at]}; }
+        }
+        return loaded.close(credits);
+    }
+    // Group the queries by the child that holds the first key at or above each; then let the
+    // parent go before descending, so one decoded page per level is held.
+    let children: Vec<i64> = []; let starts: Vec<i64> = []; let child: i64 = 0;
+    for (const q of range(lo, hi)) {
+        while (child < node.keys.length && node.keys[child] < queries[q]) { child += 1; }
+        if (child === node.keys.length) { break; }
+        if (children.length === 0 || children[children.length - 1] !== child) { children.push(child); starts.push(q); }
+    }
+    let ends: Vec<i64> = [];
+    for (const i of range(0, starts.length)) {
+        if (i + 1 < starts.length) {
+            ends.push(starts[i + 1]);
+        } else {
+            let end = starts[i];
+            while (end < hi && queries[end] <= node.keys[children[i]]) { end += 1; }
+            ends.push(end);
+        }
+    }
+    let links: Vec<OrderedLink> = [];
+    let separators: Vec<bytes> = [];
+    for (const c of children) { links.push(node.links[c]); separators.push(node.keys[c]); }
+    loaded.close(credits);
+    for (const i of range(0, children.length)) {
+        self.seekManyAt(links[i], level - 1, separators[i], queries, starts[i], ends[i], cache, credits, out);
+    }
+    return true;
+}
+/** Exact lookup/rank touches one page per level and drops decoded parents immediately. */
+export function PagedOrdered.rankContext(
+    self: PagedOrdered, cache: mut PageCache, credits: ResourceContext, key: bytes
+): i64 throws IoError {
+    return (self.locateContext(cache, credits, key)).rank;
+}
+/** The value of KEY, or none; reads are charged to CREDITS. */
+export function PagedOrdered.getContext(
+    self: PagedOrdered, cache: mut PageCache, credits: ResourceContext, key: bytes
+): Option<i64> throws IoError {
+    return (self.locateContext(cache, credits, key)).value;
+}
+/** Select by the same checked subtree counts used by rank; no leaf directory
+ * is loaded or reconstructed in RAM. */
+export function PagedOrdered.atRankContext(
+    self: PagedOrdered, cache: mut PageCache, credits: ResourceContext, rank: i64
+): Option<OrderedEntry> throws IoError {
+    if (rank < 0 || rank >= self.count) { return undefined; }
+    const entry = self.residentAt(cache, rank);
+    if (entry !== undefined) { return entry; }
+    let link = pagedRoot(self);
+    let level = self.height;
+    let left = rank;
+    let expected: OrderedSeparator | undefined = undefined;
+    while (true) {
+        let loaded = loadOrderedChecked(self, link, level, expected, cache, credits);
+        const node = loaded.node;
+        expected = undefined;
+        if (level === 0) {
+            if (left >= node.keys.length) { loaded.close(credits); throw osError(RESOURCE_CORRUPT); }
+            const value: OrderedEntry = { key: node.keys[left], value: node.vals[left] };
+            loaded.close(credits);
+            return value;
+        }
+        let at: i64 = 0;
+        while (at < node.links.length && left >= node.links[at].count) { left -= node.links[at].count; at += 1; }
+        if (at >= node.links.length) { loaded.close(credits); throw osError(RESOURCE_CORRUPT); }
+        link = node.links[at];
+        expected = loaded.separator(at, credits);
+        level -= 1;
+    }
+}
+/** Up to `count` entries from the first key at or above `key`, read from resident decoded pages alone (PageCache.resident):
+ * no pin, no grant and no cursor. None when a page on the path is not resident and decoded, or when the entries run
+ * past their leaf; the caller then seeks with a cursor. Each child agrees with its parent's separator, and each node with
+ * its link's level and count, as a cursor checks. An empty result means no key is at or above `key`. */
+export function PagedOrdered.residentEntries(
+    self: PagedOrdered, cache: mut PageCache, key: bytes, count: i64
+): Option<Vec<OrderedEntry>> {
+    if (self.height < 0 || self.height >= ORDERED_HEIGHT || count < 1) { return undefined; }
+    let link = pagedRoot(self);
+    let level = self.height;
+    let separator: bytes | undefined = undefined;
+    while (true) {
+        const held = self.residentNode(cache, link, level, separator);
+        if (held === undefined) { return undefined; }
+        const node = held;
+        if (node.keys.length === 0) { return undefined; }
+        const at = node.keys.lowerBound(key);
+        if (level === 0) {
+            let out: Vec<OrderedEntry> = [];
+            let i = at;
+            while (out.length < count && i < node.keys.length) {
+                out.push({key: node.keys[i], value: node.vals[i]});
+                i += 1;
+            }
+            if (out.length < count && separator !== undefined) { return undefined; } return out;
+        }
+        if (at === node.keys.length) { const none: Vec<OrderedEntry> = []; return none; }
+        separator = node.keys[at]; link = node.links[at]; level -= 1;
+    }
+}
+/** The last entry below KEY, then the entries at or above KEY and below END, from resident decoded pages alone (no pin,
+ * grant or cursor). None when a page on the path is not resident and decoded, or when an entry may be in another leaf;
+ * the caller then uses cursors. A write reads the spans it meets this way (Store.Spans.edit). */
+export function PagedOrdered.residentAround(
+    self: PagedOrdered, cache: mut PageCache, key: bytes, end: bytes
+): Option<Vec<OrderedEntry>> {
+    if (self.height < 0 || self.height >= ORDERED_HEIGHT) { return undefined; }
+    let link = pagedRoot(self);
+    let level = self.height;
+    let separator: bytes | undefined = undefined;
+    let first = true;
+    let last = true;
+    while (true) {
+        const held = self.residentNode(cache, link, level, separator);
+        if (held === undefined) { return undefined; }
+        const node = held;
+        let at = node.keys.lowerBound(key);
+        if (level === 0) {
+            let out: Vec<OrderedEntry> = [];
+            if (at > 0) {
+                out.push({key: node.keys[at - 1], value: node.vals[at - 1]});
+            } else if (!first) {
+                return undefined;
+            }
+            while (at < node.keys.length && node.keys[at] < end) {
+                out.push({key: node.keys[at], value: node.vals[at]});
+                at += 1;
+            }
+            if (at === node.keys.length && !last) { return undefined; } return out;
+        }
+        if (node.keys.length === 0) { return undefined; }
+        if (at === node.keys.length) { at = node.keys.length - 1; }
+        if (at > 0) { first = false; }
+        if (at < node.keys.length - 1) { last = false; }
+        separator = node.keys[at]; link = node.links[at]; level -= 1;
+    }
+}
+type OrderedFrame = {link: OrderedLink; level: i64; next: i64;};
+/** A cursor over the entries of a paged tree, in key order or in reverse. */
+export type OrderedCursor = {
+    tree: PagedOrdered;
+    frames: Vec<OrderedFrame>;
+    leaf: Option<OrderedNodeLease>;
+    at: i64;
+    descending: bool;
+    lease: ResourceLease;
+    closed: bool;
+};
+/** Cursor memory is one leaf plus a bounded path of physical ranges, never all leaf links. */
+export function PagedOrdered.seekContext(
+    self: PagedOrdered, cache: mut PageCache, credits: ResourceContext, key: bytes
+): OrderedCursor throws IoError {
+    return self.cursorContext(cache, credits, key, false);
+}
+/** The same checked traversal walks backwards, strictly below the optional upper cut.
+ * No upper cut starts at the real final leaf; an empty tree still returns EOF. */
+export function PagedOrdered.beforeContext(
+    self: PagedOrdered, cache: mut PageCache, credits: ResourceContext, key: Option<bytes>
+): OrderedCursor throws IoError {
+    return self.cursorContext(cache, credits, key, true);
+}
+function PagedOrdered.cursorContext(
+    self: PagedOrdered, cache: mut PageCache, credits: ResourceContext, key: Option<bytes>, descending: bool
+): OrderedCursor throws IoError {
+    if (self.height < 0 || self.height >= ORDERED_HEIGHT) { throw osError(RESOURCE_CORRUPT); }
+    const lease = credits.reserve(ORDERED_CURSOR_BASE_CREDIT + ORDERED_CURSOR_FRAME_CREDIT * self.height, 0);
+    let cursor: OrderedCursor = {
+        tree: self, frames: [], leaf: undefined, at: 0, descending: descending, lease: lease, closed: false
+    };
+    try {
+        cursor.descend(pagedRoot(self), self.height, undefined, key, cache, credits);
+        return cursor;
+    } catch (e) {
+        try { cursor.closeContext(credits); } catch {}
+        throw e;
+    }
+}
+function OrderedCursor.descend(
+    self: mut OrderedCursor,
+    start: OrderedLink,
+    height: i64,
+    separator: Option<OrderedSeparator>,
+    key: Option<bytes>,
+    cache: mut PageCache,
+    credits: ResourceContext
+): bool throws IoError {
+    let link = start; let level = height; let expected = separator;
+    while (true) {
+        let loaded = loadOrderedChecked(self.tree, link, level, expected, cache, credits);
+        const node = loaded.node;
+        expected = undefined;
+        let at: i64 = 0;
+        if (key !== undefined) { at = node.keys.lowerBound(key); } else if (self.descending) { at = node.keys.length; }
+        if (level === 0) { if (self.descending) { at -= 1; } self.leaf = loaded; self.at = at; return true; }
+        if (at === node.keys.length) {
+            if (!self.descending) { loaded.close(credits); return false; }
+            at -= 1;
+        }
+        if (at < 0) { loaded.close(credits); throw osError(RESOURCE_CORRUPT); }
+        if (self.frames.length >= ORDERED_HEIGHT) {
+            try { loaded.close(credits); } catch {}
+            throw osError(RESOURCE_CORRUPT);
+        }
+        let next = at + 1;
+        if (self.descending) { next = at - 1; }
+        self.frames.push({link: link, level: level, next: next});
+        link = node.links[at];
+        expected = loaded.separator(at, credits);
+        level -= 1;
+    }
+}
+/** The next entry, or none at the end; reads are charged to CREDITS. */
+export function OrderedCursor.nextContext(
+    self: mut OrderedCursor, cache: mut PageCache, credits: ResourceContext
+): Option<OrderedEntry> throws IoError {
+    if (self.closed) { throw osError(RESOURCE_STALE); }
+    while (true) {
+        const held = self.leaf;
+        if (held !== undefined) {
+            if (self.at >= 0 && self.at < held.node.keys.length) {
+                const entry: OrderedEntry = {key: held.node.keys[self.at], value: held.node.vals[self.at]};
+                if (self.descending) { self.at -= 1; } else { self.at += 1; }
+                return entry;
+            }
+            let old = held; self.leaf = undefined; old.close(credits);
+        }
+        // The next entry of a held leaf needs no credit: only a page load resizes the cursor's grant.
+        credits.resize(self.lease, ORDERED_CURSOR_BASE_CREDIT + ORDERED_CURSOR_FRAME_CREDIT * self.tree.height, 0);
+        // Admission/IO refusal must leave the next unconsumed child reachable on retry.
+        if (self.frames.length === 0) { return undefined; }
+        const frame = self.frames[self.frames.length - 1];
+        let loaded = loadOrderedPage(self.tree, frame.link, frame.level, cache, credits); const node = loaded.node;
+        if (frame.next < 0 || frame.next >= node.links.length) {
+            loaded.close(credits);
+            self.frames = self.frames.slice(0, self.frames.length - 1);
+            continue;
+        }
+        const before = self.frames;
+        let following = frame.next + 1;
+        if (self.descending) { following = frame.next - 1; }
+        self.frames = self.frames.slice(0, self.frames.length - 1);
+        self.frames.push({link: frame.link, level: frame.level, next: following});
+        const child = node.links[frame.next];
+        const expected = loaded.separator(frame.next, credits);
+        try {
+            self.descend(child, frame.level - 1, expected, undefined, cache, credits);
+        } catch (e) {
+            self.frames = before;
+            throw e;
+        }
+    }
+}
+/** Up to `limit` next entries, in one call. */
+export function OrderedCursor.nextManyContext(
+    self: mut OrderedCursor, cache: mut PageCache, credits: ResourceContext, limit: i64
+): Vec<OrderedEntry> throws IoError {
+    let out: Vec<OrderedEntry> = [];
+    while (out.length < limit) {
+        const next = self.nextContext(cache, credits);
+        if (next === undefined) { break; }
+        out.push(next);
+    }
+    return out;
+}
+/** Closes the cursor and gives back its charges. */
+export function OrderedCursor.closeContext(
+    self: mut OrderedCursor, credits: ResourceContext
+): bool throws IoError {
+    if (self.closed || !credits.valid(self.lease)) { throw osError(RESOURCE_STALE); }
+    const held = self.leaf;
+    if (held !== undefined) {
+        if (!credits.valid(held.lease)) { throw osError(RESOURCE_STALE); }
+        let old = held;
+        self.leaf = undefined;
+        old.close(credits);
+    }
+    self.frames = []; self.closed = true; return credits.release(self.lease);
+}
+type OrderedChild = {key: bytes; link: OrderedLink;};
+type OrderedMutation = {children: Vec<OrderedChild>; fresh: bool; changed: bool;};
+/** A paged tree after a change: its new tree, the end of its pages, and whether the change changed it and wrote new
+ * pages. */
+export type OrderedUpdate = {tree: PagedOrdered; end: i64; changed: bool; fresh: bool;};
+function orderedWire(node: OrderedPage): i64 {
+    let out = ORDERED_HEAD;
+    let fixed: i64 = 32;
+    if (node.level === 0) { fixed = 12; }
+    for (const key of node.keys) { out += fixed + key.length; }
+    return out;
+}
+function orderedSlice(node: OrderedPage, lo: i64, hi: i64): OrderedPage {
+    let out = orderedPage(node.level); out.keys = node.keys.slice(lo, hi);
+    if (node.level === 0) {
+        out.vals = node.vals.slice(lo, hi);
+        out.count = hi - lo;
+    } else {
+        out.links = node.links.slice(lo, hi);
+        for (const child of out.links) { out.count += child.count; }
+    }
+    out.wire = orderedWire(out); return out;
+}
+function OrderedWriter.changed(self: mut OrderedWriter, node: OrderedPage): Vec<OrderedChild> throws IoError {
+    if (node.keys.length === 0) { return []; }
+    let split = node.keys.length;
+    let fixed: i64 = 32;
+    if (node.level === 0) { fixed = 12; }
+    if (node.keys.length > FANOUT || node.wire > self.maxPageBytes) {
+        // Balance actual bytes: a nearly full left node would split again on the next skewed insert.
+        let bytes = ORDERED_HEAD; split = 0; let best: i64 = 9223372036854775807;
+        for (const at of range(1, node.keys.length)) {
+            bytes += node.keys[at - 1].length + fixed;
+            const right = node.wire - bytes + ORDERED_HEAD;
+            if (
+                at > FANOUT || node.keys.length - at > FANOUT || bytes > self.maxPageBytes || right > self.maxPageBytes
+            ) {
+                continue;
+            }
+            let difference = bytes - right;
+            if (difference < 0) { difference = -difference; }
+            if (difference < best) { best = difference; split = at; }
+        }
+    }
+    let children: Vec<OrderedChild> = [];
+    if (split === 0) {
+        // A batch merge can make a node that two pages cannot hold: cut it into equal pieces, each
+        // written once, so a sorted batch costs one write per touched page (deep review §8).
+        let pieces = (node.keys.length + FANOUT - 1) / FANOUT;
+        const room = self.maxPageBytes - ORDERED_HEAD;
+        const byBytes = (node.wire - ORDERED_HEAD + room - 1) / room;
+        if (byBytes > pieces) { pieces = byBytes; }
+        const target = (node.keys.length + pieces - 1) / pieces; let lo: i64 = 0;
+        while (lo < node.keys.length) {
+            let hi = lo; let bytes = ORDERED_HEAD;
+            while (
+                hi < node.keys.length && hi - lo < target && bytes + fixed + node.keys[hi].length <= self.maxPageBytes
+            ) {
+                bytes += fixed + node.keys[hi].length;
+                hi += 1;
+            }
+            if (hi === lo) { throw osError(RESOURCE_CORRUPT); }
+            const piece = orderedSlice(node, lo, hi);
+            const link = self.write(piece);
+            children.push({key: piece.keys[piece.keys.length - 1], link: link});
+            lo = hi;
+        }
+        return children;
+    }
+    const left = orderedSlice(node, 0, split);
+    const written = self.write(left);
+    children.push({key: left.keys[left.keys.length - 1], link: written});
+    if (split < node.keys.length) {
+        const right = orderedSlice(node, split, node.keys.length);
+        const second = self.write(right);
+        children.push({key: right.keys[right.keys.length - 1], link: second});
+    }
+    return children;
+}
+function OrderedWriter.update(
+    self: mut OrderedWriter,
+    tree: PagedOrdered,
+    link: OrderedLink,
+    level: i64,
+    separator: Option<bytes>,
+    key: bytes,
+    value: Option<i64>,
+    cache: mut PageCache,
+    credits: ResourceContext
+): OrderedMutation throws IoError {
+    let loaded = loadOrderedPage(tree, link, level, cache, credits);
+    let node = loaded.node;
+    let changed = false;
+    let fresh = false;
+    const at = node.keys.lowerBound(key);
+    if (separator !== undefined && (node.keys.length === 0 || node.keys[node.keys.length - 1] !== separator)) {
+        try { loaded.close(credits); } catch {}
+        throw osError(RESOURCE_CORRUPT);
+    }
+    if (level === 0) {
+        if (at < node.keys.length && node.keys[at] === key) {
+            if (value !== undefined) { if (node.vals[at] !== value) { node.vals[at] = value; changed = true; } }
+            else {
+                node.keys = node.keys.removeAt(at);
+                node.vals = node.vals.removeAt(at);
+                node.count -= 1;
+                changed = true;
+            }
+        } else if (value !== undefined) {
+            node.keys = insertAt(node.keys, at, key);
+            node.vals = insertAt(node.vals, at, value);
+            node.count += 1;
+            changed = true;
+            fresh = true;
+        }
+    } else {
+        let selected = at; if (selected === node.keys.length) { selected -= 1; }
+        let updated: Option<OrderedMutation> = undefined;
+        try {
+            updated = self.update(
+                tree, node.links[selected], level - 1, node.keys[selected], key, value, cache, credits
+            );
+        } catch (e) { try { loaded.close(credits); } catch {} throw e; }
+        const change = updated!;
+        changed = change.changed; fresh = change.fresh;
+        if (changed) {
+            node.keys = node.keys.removeAt(selected); node.links = node.links.removeAt(selected);
+            for (const i of range(0, change.children.length)) {
+                node.keys = insertAt(node.keys, selected + i, change.children[i].key);
+                node.links = insertAt(node.links, selected + i, change.children[i].link);
+            }
+            node.count = 0;
+            for (const child of node.links) {
+                if (child.count > 9223372036854775807 - node.count) {
+                    try { loaded.close(credits); } catch {}
+                    throw osError(INVALID_ARGUMENT);
+                }
+                node.count += child.count;
+            }
+        }
+    }
+    if (!changed) {
+        const keys = node.keys;
+        let children: Vec<OrderedChild> = [];
+        if (keys.length > 0) { children.push({key: keys[keys.length - 1], link: link}); }
+        loaded.close(credits);
+        return {children: children, fresh: false, changed: false};
+    }
+    node.wire = orderedWire(node);
+    let children: Vec<OrderedChild> = [];
+    let fault: Option<IoError> = undefined;
+    try { children = self.changed(node); } catch (e) { fault = e; }
+    node = orderedPage(0);
+    loaded.close(credits);
+    if (fault !== undefined) { throw fault; }
+    return {children: children, fresh: fresh, changed: true};
+}
+/** Merges edits[lo,hi) (strictly ascending keys; a value puts its key, none removes it) into the subtree at `link`.
+ * Each touched page is read once and written once; an untouched child keeps its link. */
+function OrderedWriter.batch(
+    self: mut OrderedWriter,
+    tree: PagedOrdered,
+    link: OrderedLink,
+    level: i64,
+    separator: Option<bytes>,
+    entries: Vec<OrderedEdit>,
+    lo: i64,
+    hi: i64,
+    cache: mut PageCache,
+    credits: ResourceContext
+): OrderedMutation throws IoError {
+    let loaded = loadOrderedPage(tree, link, level, cache, credits);
+    let node = loaded.node;
+    let changed = false;
+    let fresh = false;
+    if (separator !== undefined && (node.keys.length === 0 || node.keys[node.keys.length - 1] !== separator)) {
+        try { loaded.close(credits); } catch {}
+        throw osError(RESOURCE_CORRUPT);
+    }
+    if (level === 0) {
+        let keys: Vec<bytes> = []; let vals: Vec<i64> = []; let at: i64 = 0; let next = lo;
+        while (at < node.keys.length || next < hi) {
+            if (next >= hi || (at < node.keys.length && node.keys[at] < entries[next].key)) {
+                keys.push(node.keys[at]);
+                vals.push(node.vals[at]);
+                at += 1;
+            }
+            else if (at < node.keys.length && node.keys[at] === entries[next].key) {
+                const value2 = entries[next].value;
+                if (value2 === undefined) { changed = true; } else {
+                    keys.push(node.keys[at]);
+                    vals.push(value2);
+                    if (node.vals[at] !== value2) { changed = true; }
+                }
+                at += 1;
+                next += 1;
+            }
+            else {
+                const value3 = entries[next].value;
+                if (value3 !== undefined) {
+                    keys.push(entries[next].key);
+                    vals.push(value3);
+                    changed = true;
+                    fresh = true;
+                }
+                next += 1;
+            }
+        }
+        if (changed) { node.keys = keys; node.vals = vals; node.count = keys.length; }
+    } else {
+        let keys: Vec<bytes> = []; let links: Vec<OrderedLink> = []; let next = lo;
+        for (const i of range(0, node.keys.length)) {
+            // Keys above the last separator belong to the last child, as in a point update.
+            let end = next;
+            if (i === node.keys.length - 1) {
+                end = hi;
+            } else {
+                while (end < hi && entries[end].key <= node.keys[i]) { end += 1; }
+            }
+            if (end === next) { keys.push(node.keys[i]); links.push(node.links[i]); continue; }
+            let descended: Option<OrderedMutation> = undefined;
+            try {
+                descended = self.batch(
+                    tree, node.links[i], level - 1, node.keys[i], entries, next, end, cache, credits
+                );
+            } catch (e) { try { loaded.close(credits); } catch {} throw e; }
+            next = end;
+            const change = descended!;
+            if (change.changed) { changed = true; }
+            if (change.fresh) { fresh = true; }
+            for (const child of change.children) { keys.push(child.key); links.push(child.link); }
+        }
+        if (changed) {
+            node.keys = keys;
+            node.links = links;
+            node.count = 0;
+            for (const child of links) {
+                if (child.count > 9223372036854775807 - node.count) {
+                    try { loaded.close(credits); } catch {}
+                    throw osError(INVALID_ARGUMENT);
+                }
+                node.count += child.count;
+            }
+        }
+    }
+    if (!changed) {
+        let children: Vec<OrderedChild> = [];
+        if (node.keys.length > 0) { children.push({key: node.keys[node.keys.length - 1], link: link}); }
+        loaded.close(credits);
+        return {children: children, fresh: false, changed: false};
+    }
+    node.wire = orderedWire(node);
+    let children: Vec<OrderedChild> = [];
+    let fault: Option<IoError> = undefined;
+    try { children = self.changed(node); } catch (e) { fault = e; }
+    node = orderedPage(0);
+    loaded.close(credits);
+    if (fault !== undefined) { throw fault; }
+    return {children: children, fresh: fresh, changed: true};
+}
+/** A change of one key: a new value, or none to remove it. */
+export type OrderedEdit = {key: bytes; value: Option<i64>;};
+type OrderedChange = | {
+    kind: "point";
+    key: bytes;
+    value: Option<i64>;
+} | {
+    kind: "range";
+    start: bytes;
+    end: bytes;
+} | {
+    kind: "batch";
+    entries: Vec<OrderedEdit>;
+};
+/** Strict lower separator and inclusive upper separator identify each child
+ * interval. Fully removed subtrees need no leaf traversal; only the two range
+ * boundaries are copied. Retained roots and their cursors remain immutable. */
+function OrderedWriter.prune(
+    self: mut OrderedWriter,
+    tree: PagedOrdered,
+    link: OrderedLink,
+    level: i64,
+    lowerBound: Option<bytes>,
+    upperBound: Option<bytes>,
+    start: bytes,
+    end: bytes,
+    cache: mut PageCache,
+    credits: ResourceContext
+): OrderedMutation throws IoError {
+    let loaded = loadOrderedPage(tree, link, level, cache, credits);
+    let node = loaded.node;
+    if (upperBound !== undefined && (node.keys.length === 0 || node.keys[node.keys.length - 1] !== upperBound)) {
+        try { loaded.close(credits); } catch {}
+        throw osError(RESOURCE_CORRUPT);
+    }
+    let changed = false;
+    if (level === 0) {
+        let keys: Vec<bytes> = [];
+        let values: Vec<i64> = [];
+        for (const i of range(0, node.keys.length)) {
+            const key = node.keys[i];
+            if (key >= start && key < end) { changed = true; } else { keys.push(key); values.push(node.vals[i]); }
+        }
+        if (changed) { node.keys = keys; node.vals = values; node.count = keys.length; }
+    }
+    else {
+        let keys: Vec<bytes> = [];
+        let links: Vec<OrderedLink> = [];
+        let lower = lowerBound;
+        for (const i of range(0, node.keys.length)) {
+            const upper = node.keys[i];
+            const child = node.links[i];
+            let untouched = upper < start;
+            if (lower !== undefined && lower >= end) { untouched = true; }
+            let removed = false;
+            if (lower !== undefined && lower >= start && upper < end) { removed = true; }
+            if (untouched) {
+                keys.push(upper);
+                links.push(child);
+            } else if (removed) {
+                changed = true;
+            } else {
+                try {
+                    const rewritten = self.prune(tree, child, level - 1, lower, upper, start, end, cache, credits);
+                    if (rewritten.changed) { changed = true; }
+                    for (const replacement of rewritten.children) {
+                        keys.push(replacement.key);
+                        links.push(replacement.link);
+                    }
+                } catch (error) { try { loaded.close(credits); } catch {} throw error; }
+            }
+            lower = upper;
+        }
+        if (changed) {
+            node.keys = keys;
+            node.links = links;
+            node.count = 0;
+            for (const child of links) {
+                if (child.count > 9223372036854775807 - node.count) {
+                    try { loaded.close(credits); } catch {}
+                    throw osError(RESOURCE_CORRUPT);
+                }
+                node.count += child.count;
+            }
+        }
+    }
+    if (!changed) {
+        let children: Vec<OrderedChild> = [];
+        if (node.keys.length > 0) { children.push({ key: node.keys[node.keys.length - 1], link }); }
+        loaded.close(credits);
+        return OrderedMutation(children, false, false);
+    }
+    node.wire = orderedWire(node);
+    let children: Vec<OrderedChild> = [];
+    let fault: Option<IoError> = undefined;
+    try { children = self.changed(node); } catch (e) { fault = e; }
+    node = orderedPage(0);
+    loaded.close(credits);
+    if (fault !== undefined) { throw fault; }
+    return OrderedMutation(children, false, true);
+}
+function PagedOrdered.update(
+    self: PagedOrdered, file: File, cache: mut PageCache, credits: ResourceContext, key: bytes, value: Option<i64>
+): OrderedUpdate throws IoError {
+    return self.changeContext(file, cache, credits, { kind: "point", key, value });
+}
+function PagedOrdered.changeContext(
+    self: PagedOrdered, file: File, cache: mut PageCache, credits: ResourceContext, change: OrderedChange
+): OrderedUpdate throws IoError {
+    if (
+        self.maxPageBytes<MIN_ORDERED_PAGE_BYTES
+            || self.maxPageBytes > MAX_ORDERED_PAGE_BYTES
+            || self.height < 0
+            || self.height >= ORDERED_HEIGHT
+    ) {
+        throw osError(INVALID_ARGUMENT);
+    }
+    const bound = (self.maxPageBytes - ORDERED_HEAD) / 2 - 32;
+    switch (change.kind) {
+        case "point": {
+            const key = change.key; const value = change.value;
+            if (key.length > bound) { throw osError(INVALID_ARGUMENT); }
+            if (value !== undefined && self.count === 9223372036854775807) {
+                const existing = self.getContext(cache, credits, key);
+                if (existing === undefined) { throw osError(INVALID_ARGUMENT); }
+            } break;
+        }
+        case "range": {
+            const start = change.start; const end = change.end;
+            if (start.length > bound || end.length > bound || start >= end) {
+                throw osError(INVALID_ARGUMENT);
+            } break;
+        }
+        case "batch": {
+            const entries = change.entries;
+            if (self.count > 9223372036854775807 - entries.length) { throw osError(INVALID_ARGUMENT); }
+            for (const i of range(0, entries.length)) {
+                if (entries[i].key.length > bound || (i > 0 && entries[i].key <= entries[i - 1].key)) {
+                    throw osError(INVALID_ARGUMENT);
+                }
+            } break;
+        }
+    }
+    using grant = credits.hold(self.maxPageBytes * ORDERED_DECODE_BYTE_CREDIT + ORDERED_WRITER_BASE_CREDIT, 0);
+    const start = file.size();
+    if (start < self.root.offset || self.root.length > start - self.root.offset) {
+        throw osError(RESOURCE_CORRUPT);
+    }
+    let writer: OrderedWriter = {
+        file: file,
+        start: start,
+        end: start,
+        levels: [],
+        maxPageBytes: self.maxPageBytes,
+        lease: grant.lease,
+        keep: true,
+        pending: b"",
+        written: []
+    };
+    let update: Option<OrderedUpdate> = undefined;
+    let fault: Option<IoError> = undefined;
+    try { update = writer.updated(self, cache, credits, change); } catch (e) { fault = e; }
+    if (fault !== undefined) {
+        // A failed invalidation or rollback is raised before the update's failure.
+        cache.invalidateTailContext(credits, self.root.object, self.root.path, start);
+        file.truncateExact(start);
+        throw fault;
+    }
+    return update!;
+}
+function OrderedWriter.updated(
+    self: mut OrderedWriter,
+    tree: PagedOrdered,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    change: OrderedChange
+): OrderedUpdate throws IoError {
+    let outcome: Option<OrderedMutation> = undefined;
+    switch (change.kind) {
+        case "point": {
+            const key = change.key; const value = change.value;
+            outcome = self.update(tree, pagedRoot(tree), tree.height, undefined, key, value, cache, credits); break;
+        }
+        case "range": {
+            const start = change.start; const end = change.end;
+            outcome = self.prune(tree, pagedRoot(tree), tree.height, undefined, undefined, start, end, cache, credits);
+            break;
+        }
+        case "batch": {
+            const entries = change.entries;
+            outcome = self.batch(
+                tree, pagedRoot(tree), tree.height, undefined, entries, 0, entries.length, cache, credits
+            ); break;
+        }
+    }
+    const mutation = outcome!;
+    if (!mutation.changed) { return {tree: tree, end: self.end, changed: false, fresh: false}; }
+    let height = tree.height; let root: OrderedLink = pagedRoot(tree);
+    if (mutation.children.length === 0) { root = self.write(orderedPage(0)); height = 0; }
+    else if (mutation.children.length === 1) { root = mutation.children[0].link; }
+    else {
+        // A batch can return more children than one root holds: grow levels until one remains.
+        let children = mutation.children;
+        while (children.length > 1) {
+            if (height + 1 >= ORDERED_HEIGHT) { throw osError(INVALID_ARGUMENT); }
+            height += 1;
+            let parent = orderedPage(height);
+            for (const child of children) {
+                parent.keys.push(child.key);
+                parent.links.push(child.link);
+                parent.count += child.link.count;
+            }
+            parent.wire = orderedWire(parent);
+            if (children.length <= FANOUT && parent.wire <= self.maxPageBytes) {
+                root = self.write(parent);
+                children = [];
+            } else {
+                children = self.changed(parent);
+                if (children.length === 1) { root = children[0].link; }
+            }
+        }
+    }
+    self.finish(tree, cache, credits);
+    // Only the root contracts height; internal one-child pages preserve their level contract.
+    while (height > 0) {
+        let loaded = loadOrderedPage(tree, root, height, cache, credits); const node = loaded.node;
+        if (node.links.length !== 1) { loaded.close(credits); break; }
+        root = node.links[0];
+        height -= 1;
+        loaded.close(credits);
+    }
+    const updated: PagedOrdered = {
+        root: pagedAddress(tree, root), count: root.count, height: height, maxPageBytes: tree.maxPageBytes
+    };
+    return {tree: updated, end: self.end, changed: true, fresh: mutation.fresh};
+}
+/** Path-copy mutation appends only affected pages. Prior roots stay valid for MVCC readers.
+ * File/sync/WAL/root publication remain the caller's existing Store transaction contract. */
+export function PagedOrdered.putContext(
+    self: PagedOrdered, file: File, cache: mut PageCache, credits: ResourceContext, key: bytes, value: i64
+): OrderedUpdate throws IoError {
+    return self.update(file, cache, credits, key, value);
+}
+/** The tree without KEY; reads are charged to CREDITS. */
+export function PagedOrdered.removeContext(
+    self: PagedOrdered, file: File, cache: mut PageCache, credits: ResourceContext, key: bytes
+): OrderedUpdate throws IoError {
+    return self.update(file, cache, credits, key, undefined);
+}
+/** Puts strictly ascending entries in one merge: each touched page is copied once, not once per
+ * key, and an existing key takes the new value. The caller bounds the batch (a commit chunk). */
+export function PagedOrdered.putSortedContext(
+    self: PagedOrdered, file: File, cache: mut PageCache, credits: ResourceContext, entries: Vec<OrderedEntry>
+): OrderedUpdate throws IoError {
+    let edits: Vec<OrderedEdit> = [];
+    for (const entry of entries) { edits.push({key: entry.key, value: entry.value}); }
+    return self.changeContext(file, cache, credits, { kind: "batch", entries: edits });
+}
+/** Puts and removes strictly ascending keys in one merge (a value puts its key, none removes it): each touched page is
+ * copied once. StoredCatalog.editContext changes many rows this way. */
+export function PagedOrdered.editContext(
+    self: PagedOrdered, file: File, cache: mut PageCache, credits: ResourceContext, edits: Vec<OrderedEdit>
+): OrderedUpdate throws IoError {
+    return self.changeContext(file, cache, credits, { kind: "batch", entries: edits });
+}
+/** Moves VALUE from key PRIOR to key TARGET (PRIOR !== TARGET) in one path copy when both are in one leaf. The update is fresh
+ * when TARGET was absent, and keeps the tree's count when PRIOR was present. A catalog row whose value changes does this. */
+export function PagedOrdered.replaceContext(
+    self: PagedOrdered,
+    file: File,
+    cache: mut PageCache,
+    credits: ResourceContext,
+    prior: bytes,
+    target: bytes,
+    value: i64
+): OrderedUpdate throws IoError {
+    let edits: Vec<OrderedEdit> = [{key: prior, value: undefined}, {key: target, value: value}];
+    if (target < prior) { edits = [{key: target, value: value}, {key: prior, value: undefined}]; }
+    return self.changeContext(file, cache, credits, { kind: "batch", entries: edits });
+}
+
+/** Delete [start,end) by copying boundary paths, with the same tail rollback,
+ * cache invalidation and root contraction as point mutations. */
+export function PagedOrdered.removeRangeContext(
+    self: PagedOrdered, file: File, cache: mut PageCache, credits: ResourceContext, start: bytes, end: bytes
+): OrderedUpdate throws IoError {
+    return self.changeContext(file, cache, credits, { kind: "range", start, end });
+}

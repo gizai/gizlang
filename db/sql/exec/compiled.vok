@@ -1,0 +1,1406 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Statement parts compiled to native code (docs/internals/database.md "Compiled scans"), as Umbra compiles a pipeline: a scan's
+// filter, and with no GROUP BY its aggregates too, become one Vok function over a part's stored columns, a loop
+// that reads each row once and keeps no column between operators. vok/functions compiles the function's text once
+// per sha256, in the background, at -O2, and the cache keeps it for every later process. Until the unit is loaded the
+// statement runs on the interpreter (exec.vok), which stays the reference: a part whose columns are not of the kinds
+// the kernel reads, or a run whose integer arithmetic passes its width, runs there too, and fails as it does.
+import {I64_MAX} from "vok/math";
+import {sha256} from "vok/crypto";
+import {hexEncode, unsigned} from "vok/text";
+import * as Functions from "vok/functions";
+import {Columns, KERNEL_HEAD} from "vok/functions";
+import {Value, Type} from "@vok/model/value";
+import {Column, Texts, lowerBound, noTexts} from "@vok/model/core/column";
+import {
+    X,
+    Ctx,
+    sameX,
+    folded,
+    foldedAll,
+    CONST,
+    COL,
+    ADD,
+    SUBTRACT,
+    MUL,
+    EQ,
+    NE,
+    LT,
+    LE,
+    GT,
+    GE,
+    AND,
+    OR,
+    NOT,
+    ISNULL,
+    IN,
+    LIKE,
+    unitOfType,
+    temporalAs,
+    flipped
+} from "./vm.vok";
+import {likePieces, likePiecesMatchAt} from "../functions/fntext.vok";
+import {Agg, INNER, SEMI, ANTI} from "./plan.vok";
+import {Built} from "./hashjoin.vok";
+import {PARTS, PART_SHIFT} from "./execenv.vok";
+import {Acc, mergeAcc, foldIntegers} from "../functions/aggregate.vok";
+import {WideSums} from "@vok/model/core/kernels";
+import {decOf, narrow, pow10, decScale, decCoef} from "@vok/model/decimal";
+
+/** A kernel input and how it reads (0: integers, 1: doubles, 2: text codes, 3: bit words). `role` 0: the column `col` of
+ * the batch, a join's build column when `look` (the join) is not -1; `scale`: a NUMERIC column's, whose coefficients of
+ * that scale the kernel reads as integers (-1: not NUMERIC). A join's tables are inputs of their own (`look` is its
+ * number, `col` -1): role 1 its ranks, 2 its key tables, 3 their runs' starts, 4 their rows (a table a partition,
+ * PARTS inputs), 5 its bits (rank bits or Bloom filter), 6 its firsts, 7 its order. Role 8 (`col` -1, `look` -1) is a LIKE's
+ * bit words: bit k of the part's dictionary of the column its text param (`n` -2) names, set when entry k matches. */
+type Input = { col: i64; kind: i64; scale: i64; look: i64; role: i64; lazy: bool; };
+/** A kernel constant, the run's param of its place: a text compared with column input `input` (its code in that
+ * column's dictionary), or with `n` -2 (and an input of a column) a LIKE pattern on that column (its param is 0; likeWords gives the part's bit words), or with input -1 the integer `n`, or with input -2 the value `text` of join `n` (joinValue), with input -3 - k that of its packed key k.
+ * A group kernel's key has `n` -1, its column's dictionary size the param, or `n` -3 for an integer key read as 8-bit
+ * lanes, 256 the param.
+ * Constants are params, so one unit serves a shape with any constants (a release links the units its warm-up met:
+ * tools/cli/functions.vok staticUnits). */
+type TextParam = { input: i64; text: string; n: i64; };
+/** An aggregate a kernel computes: its step (func.vok: 0 count, 1 sum and avg, 2 max, 3 min), whether its argument is a
+ * double, where its words and reals start, and its argument's type (the type of a min or max). */
+type Out = { step: i64; real: bool; word: i64; at: i64; ty: Type; scale: i64; };
+/** A join a chain kernel probes: its build, where its columns begin in the chain's column numbers (the scan's, then each
+ * inner join's in turn), how many it adds (none for a semi or anti join) and its kind (INNER, SEMI or ANTI). */
+export type Look = { table: Built; base: i64; width: i64; kind: i64; };
+/** A compiled statement part: the entry of its loaded unit (0: none, the interpreter runs), what it reads and writes,
+ * and the params of each part of the scan it runs on (kernelParams, set by the caller). A chain kernel (chainKernel)
+ * also has its joins (`looks`) and how many links of the pipeline it covers; each row it keeps takes `1 + the inner
+ * joins` words: its row, then the build row of each inner join. */
+export type Compiled = {
+    entry: i64;
+    inputs: Vec<Input>;
+    texts: Vec<TextParam>;
+    outs: Vec<Out>;
+    params: Vec<Vec<i64>>;
+    looks: Vec<Look>;
+    covers: i64;
+    lanes: Vec<Lanes>;
+    dicts: Vec<Vec<Vec<u64>>>;
+};
+/** The lanes of one part a kernel reads (pipeline.vok lanesOf): its 32-bit lane inputs' (kind 4), its 16-bit ones' (kind 5)
+ * and its 8-bit ones' (kind 6), each in the order of its inputs. */
+export type Lanes = { of32: Vec<Vec<i32>>; of16: Vec<Vec<i16>>; of8: Vec<Vec<i8>>; };
+export function noLanes(): Lanes { return { of32: [], of16: [], of8: [] }; }
+/** Whether input kind KIND is a scan column read as lanes: 32 bits (4), 16 (5) or 8 (6). */
+function laneKind(kind: i64): bool { return kind >= 4 && kind <= 6; }
+/** The bits a value of input kind KIND takes: 32, 16 or 8 for lanes, else 64. */
+function bitsOf(kind: i64): i64 {
+    if (kind === 4) { return 32; }
+    if (kind === 5) { return 16; }
+    if (kind === 6) { return 8; }
+    return 64;
+}
+/** Whether input kind KIND reads integers: 64-bit values (0) or lanes. */
+function integral(kind: i64): bool { return kind === 0 || laneKind(kind); }
+export function noKernel(): Compiled {
+    return { entry: 0, inputs: [], texts: [], outs: [], params: [], looks: [], covers: 0, lanes: [], dicts: [] };
+}
+/** The kernel of `g` with unit `entry`. */
+function kernelOf(entry: i64, g: Gen, outs: Vec<Out>): Compiled {
+    return {
+        entry: entry,
+        inputs: g.inputs,
+        texts: g.texts,
+        outs: outs,
+        params: [],
+        looks: g.looks,
+        covers: 0,
+        lanes: [],
+        dicts: []
+    };
+}
+/** The words a row of chain kernel `c` takes. */
+export function strideOf(c: Compiled): i64 {
+    let n: i64 = 1;
+    for (const l of c.looks) { if (l.kind === INNER) { n += 1; } }
+    return n;
+}
+
+/** A generated value: its expression, its NULL flag's, and its kind (0 integer, 1 double, 2 boolean, 3 text code);
+ * `unit` is a date or time column's unit (unitOfType), else -1; `scale` a NUMERIC's, its value the integer over
+ * 10^scale, else -1 (an integer is of scale 0 beside a NUMERIC). Kind -1: the expression does not compile. */
+type Code = { v: string; u: string; kind: i64; unit: i64; scale: i64; };
+type Gen = {
+    inputs: Vec<Input>;
+    texts: Vec<TextParam>;
+    types: Vec<Type>;
+    body: string;
+    next: i64;
+    /** `exact`: NUMERIC arithmetic keeps its scales (every dialect but Oracle's, whose NUMBER trims each value: Dialect.trimsDecimals). */
+    exact: bool;
+    /** `shared`: arithmetic computed once a row for each distinct expression (`made`, its codes `codes`), where every part
+     * of the body is at the loop's top level (groupKernel): TPC-H Q1 computed l_extendedprice * (1 - l_discount) twice. */
+    shared: bool;
+    made: Vec<X>;
+    codes: Vec<Code>;
+    /** `scan`: the width of the scan's batch, where the columns of the joins `looks` begin; `open`: the loops over a join's
+     * rows the body is inside; `helpers`: functions the module defines. */
+    scan: i64;
+    looks: Vec<Look>;
+    open: i64;
+    deep: i64;
+    helpers: string;
+    narrow: Vec<i64>;
+    blocks: Vec<Block>;
+    /** The params an IN loops over (within): they get no local of their own. */
+    listed: Vec<i64>;
+};
+/** A condition of the selection that compares scan integer column `input` (read as `bits`: 64, or lanes of 32, 16 or 8) by `op` with param `q`,
+ * which a run of all its rows tests eight rows at a time (source). */
+type Block = { input: i64; bits: i64; op: string; q: string; };
+function fail(): Code { return { v: "", u: "", kind: -1, unit: -1, scale: -1 }; }
+function fresh(g: mut Gen): string { const name = `t${g.next}`; g.next += 1; return name; }
+/** The kernel expression of the u64 word V as an i64 of the same bits, as text.signed(V, 64) gives it: a kernel calls
+ * no compiled SDK function (FIND). */
+function signedWord(v: string): string {
+    return `(${v} < 9223372036854775808u ? i64(${v}) : i64(${v} - 9223372036854775808u) - 9223372036854775807 - 1)`;
+}
+/** Integer constant N as a run's param (TextParam with input -1). */
+function param(g: mut Gen, n: i64): string {
+    for (const j of range(0, g.texts.length)) { if (g.texts[j].input === -1 && g.texts[j].n === n && !g.listed.includes(j)) { return `q${j}`; } }
+    g.texts.push({ input: -1, text: "", n: n });
+    return `q${g.texts.length - 1}`;
+}
+function literal(n: i64): string {
+    if (n === -I64_MAX - 1) { return "(-9223372036854775807 - 1)"; }
+    if (n < 0) { return `(${n})`; }
+    return `${n}`;
+}
+/** The join whose build column is column `col` of the chain, or -1 for a column of the scan. */
+function lookOf(g: Gen, col: i64): i64 {
+    if (col < g.scan) { return -1; }
+    for (const j of range(0, g.looks.length)) {
+        if (col >= g.looks[j].base && col < g.looks[j].base + g.looks[j].width) { return j; }
+    }
+    return -1;
+}
+function inputOf(g: mut Gen, col: i64, kind: i64, scale: i64): i64 {
+    for (const j of range(0, g.inputs.length)) {
+        if (g.inputs[j].col === col) {
+            if (g.inputs[j].kind !== kind || g.inputs[j].scale !== scale) { return -1; }
+            return j;
+        }
+    }
+    g.inputs.push({ col: col, kind: kind, scale: scale, look: lookOf(g, col), role: 0, lazy: false });
+    return g.inputs.length - 1;
+}
+/** Role `role` of join `look`'s tables as an input (once). */
+function tableInput(g: mut Gen, look: i64, role: i64): void {
+    for (const input of g.inputs) { if (input.role === role && input.look === look) { return; } }
+    let kind: i64 = 0; if (role === 5) { kind = 3; }
+    g.inputs.push({ col: -1, kind: kind, scale: -1, look: look, role: role, lazy: false });
+}
+/** Value `name` of join `look` as a run's param (input -2), of its packed key `pack` (input -3 - pack) when that is not -1. */
+function joinParam(g: mut Gen, look: i64, name: string, pack: i64): string {
+    let input: i64 = -2; if (pack >= 0) { input = -3 - pack; }
+    for (const j of range(0, g.texts.length)) {
+        if (g.texts[j].input === input && g.texts[j].n === look && g.texts[j].text === name) { return `q${j}`; }
+    }
+    g.texts.push({ input: input, text: name, n: look });
+    return `q${g.texts.length - 1}`;
+}
+
+/** The statements that read column input `j` of the row `i`: its value and whether it is NULL. */
+function readOf(j: i64, kind: i64): string {
+    let read = `c${j}[i]`; if (kind === 2) { read = `i64(${read})`; }
+    return `        const x${j} = ${read}; const u${j} = z${j} && n${j}[i] === 1u;\n`;
+}
+function column(g: mut Gen, x: X): Code {
+    if (x.a < 0 || x.a >= g.types.length) { return fail(); }
+    const ty = g.types[x.a]; const unit = unitOfType(ty);
+    let kind: i64 = -1; let scale: i64 = -1;
+    if (ty.name() === "INT" || unit >= 0) {
+        kind = 0;
+    } else if (ty.name() === "FLOAT") {
+        kind = 1;
+    } else if (ty.name() === "TEXT") {
+        kind = 3;
+    }
+    // NUMERIC of a declared scale: its coefficients, when a part stores them so (runKernel), as TPC-H's prices and
+    // quantities; DuckDB keeps DECIMAL(15,2) as int64 too. Q6 ran on the interpreter, 7.7 times DuckDB's time at SF10.
+    if (ty.kind === "decimal") { const s = ty.scale; if (s >= 0 && s <= 18) { kind = 0; scale = s; } }
+    if (kind < 0) { return fail(); }
+    let stored = kind; if (kind === 3) { stored = 2; }
+    if (kind === 0 && x.a < g.narrow.length && g.narrow[x.a] > 0 && lookOf(g, x.a) < 0) {
+        stored = g.narrow[x.a] === 8 ? 6 : (g.narrow[x.a] === 16 ? 5 : 4);
+    }
+    const before = g.inputs.length;
+    const j = inputOf(g, x.a, stored, scale);
+    if (j < 0) { return fail(); }
+    // A scan's column is read where it is first used, when that is in the loop's own statements (`deep` 0), so a row that an earlier
+    // condition or join drops reads none of the columns after it: TPC-H Q6 read its price for every row but 2% of them are kept. In a
+    // block (an aggregate's) it is read at the loop's top.
+    if (g.inputs.length > before && g.inputs[j].look < 0 && g.deep === 0) {
+        g.inputs[j].lazy = true;
+        g.body += readOf(j, stored);
+    }
+    // A build's column is read where its row is known: the first use, after the join's row.
+    if (g.inputs.length > before && g.inputs[j].look >= 0) {
+        const l = `${g.inputs[j].look}`; const n = `${j}`;
+        let read = `c${n}[r${l}]`; if (stored === 2) { read = `i64(${read})`; }
+        g.body += `        const x${n} = ${read}; const u${n} = z${n} && n${n}[r${l}] === 1u;\n`;
+    }
+    return { v: `x${j}`, u: `u${j}`, kind: kind, unit: unit, scale: scale };
+}
+function constant(g: mut Gen, x: X): Code {
+    const value = x.v;
+    if (value.kind === "int") {
+        const n = value.v;
+        return { v: param(g, n), u: "false", kind: 0, unit: -1, scale: -1 };
+    } else if (value.kind === "boolean") {
+        const b = value.v;
+        if (b) { return { v: "true", u: "false", kind: 2, unit: -1, scale: -1 }; }
+        return { v: "false", u: "false", kind: 2, unit: -1, scale: -1 };
+    } else if (value.kind === "decimal") {
+        const d = value.d;
+        if (narrow(d) && decScale(d) >= 0 && decScale(d) <= 18) {
+            return { v: param(g, decCoef(d)), u: "false", kind: 0, unit: -1, scale: decScale(d) };
+        }
+    }
+    return fail();
+}
+/** Integer or NUMERIC code A at scale TO (at least its own): its integer times 10^(TO - its scale), failing the run
+ * when that passes 64 bits (the interpreter then takes it). */
+function rescaled(g: mut Gen, a: Code, to: i64): Code {
+    let from = a.scale; if (from < 0) { from = 0; }
+    if (to === from) { return { v: a.v, u: a.u, kind: 0, unit: -1, scale: to }; }
+    const p = pow10(to - from); const limit = I64_MAX / p; const v = fresh(g);
+    g.body += `        let ${v} = 0;\n        if (!${a.u}) { if (${a.v} > ${limit} || ${a.v} < ${literal(-limit)}) { io.failed = true; return; } ${v} = ${a.v} * ${p}; }\n`;
+    return { v: v, u: a.u, kind: 0, unit: -1, scale: to };
+}
+/** The common scale of A and B, integers, when either is NUMERIC; -1 when neither is; -2 when they cannot share one
+ * (a double, a date, a text code). */
+function commonScale(a: Code, b: Code): i64 {
+    if (a.scale < 0 && b.scale < 0) { return -1; }
+    if (a.kind !== 0 || b.kind !== 0 || a.unit >= 0 || b.unit >= 0) { return -2; }
+    if (a.scale > b.scale) { return a.scale; }
+    return b.scale;
+}
+/** Whether `x` is a column the kernel reads as lanes (kind 4, 5 or 6). */
+function lane(g: Gen, x: X): bool {
+    if (x.op !== COL) { return false; }
+    for (const input of g.inputs) {
+        if (input.col === x.a && input.role === 0 && input.look < 0 && laneKind(input.kind)) { return true; }
+    }
+    return false;
+}
+/** Reads the columns `x` uses (their statements added to the loop's body when first used). */
+function touch(g: mut Gen, x: X): void {
+    if (x.op === COL) { column(g, x); return; }
+    for (const k of x.kids) { touch(g, k); }
+}
+/** The code of `x`, its statements added to the loop's body. */
+function code(g: mut Gen, x: X): Code {
+    const op = x.op;
+    if (op === COL) { return column(g, x); }
+    if (op === CONST) { return constant(g, x); }
+    if ((op === ADD || op === SUBTRACT || op === MUL) && x.kids.length === 2) { return arithmetic(g, x); }
+    if (op >= EQ && op <= GE && x.kids.length === 2) { return comparison(g, x); }
+    if ((op === AND || op === OR) && x.kids.length === 2) {
+        const a = code(g, x.kids[0]); const b = code(g, x.kids[1]);
+        if (a.kind !== 2 || b.kind !== 2) { return fail(); }
+        const known = fresh(g); const v = fresh(g); const u = fresh(g);
+        // AND is false when either side is; OR is true when either side is; else NULL when either side is NULL.
+        if (op === AND) { g.body += `        const ${known} = (!${a.u} && !${a.v}) || (!${b.u} && !${b.v});\n`; }
+        else { g.body += `        const ${known} = (!${a.u} && ${a.v}) || (!${b.u} && ${b.v});\n`; }
+        g.body += `        const ${u} = !${known} && (${a.u} || ${b.u});\n`;
+        if (op === AND) {
+            g.body += `        const ${v} = !${known};\n`;
+        } else {
+            g.body += `        const ${v} = ${known};\n`;
+        }
+        return { v: v, u: u, kind: 2, unit: -1, scale: -1 };
+    }
+    if (op === NOT && x.kids.length === 1) {
+        const a = code(g, x.kids[0]);
+        if (a.kind !== 2) { return fail(); }
+        return { v: `(!${a.v})`, u: a.u, kind: 2, unit: -1, scale: -1 };
+    }
+    if (op === ISNULL && x.kids.length === 1) {
+        const a = code(g, x.kids[0]);
+        if (a.kind < 0) { return fail(); }
+        if (x.b === 1) { return { v: `(!${a.u})`, u: "false", kind: 2, unit: -1, scale: -1 }; }
+        return { v: a.u, u: "false", kind: 2, unit: -1, scale: -1 };
+    }
+    if (op === IN && x.kids.length >= 2) { return within(g, x); }
+    if (op === LIKE) { return like(g, x); }
+    return fail();
+}
+/** s LIKE 'pattern' of a text column against a constant without `_`, an escape or case folding: the test of the column's code
+ * in the bit words of its part's dictionary (likeWords), computed once for each entry, not once for each row. */
+function like(g: mut Gen, x: X): Code {
+    if (x.kids.length !== 2 || (x.b & 2) === 2 || x.kids[0].op !== COL || x.kids[1].op !== CONST) { return fail(); }
+    let pattern = "";
+    const value = x.kids[1].v;
+    if (value.kind === "text") { pattern = value.v; } else { return fail(); }
+    let esc = 256u; if ((x.b & 4) === 4) { esc = 92u; }
+    if (likePieces(utf8(pattern), esc) === undefined) { return fail(); }
+    const a = code(g, x.kids[0]);
+    if (a.kind !== 3) { return fail(); }
+    const input = inputOf(g, x.kids[0].a, 2, -1);
+    if (input < 0) { return fail(); }
+    g.texts.push({ input: input, text: pattern, n: -2 });
+    g.inputs.push({ col: -1, kind: 3, scale: -1, look: -1, role: 8, lazy: false });
+    const j = `${g.inputs.length - 1}`;
+    const hit = `(((lb${j}[${a.v} >> 6] >> u64(${a.v} & 63)) & 1u) === 1u)`;
+    if ((x.b & 1) === 1) { return { v: `(!${hit})`, u: a.u, kind: 2, unit: -1, scale: -1 }; }
+    return { v: hit, u: a.u, kind: 2, unit: -1, scale: -1 };
+}
+function arithmetic(g: mut Gen, x: X): Code {
+    if (g.shared) { for (const i of range(0, g.made.length)) { if (sameX(g.made[i], x)) { return g.codes[i]; } } }
+    const c = computed(g, x);
+    if (g.shared && c.kind >= 0) { g.made.push(x); g.codes.push(c); }
+    return c;
+}
+function computed(g: mut Gen, x: X): Code {
+    let a = code(g, x.kids[0]); let b = code(g, x.kids[1]);
+    if (a.kind < 0 || b.kind < 0 || a.kind > 1 || b.kind > 1 || a.unit >= 0 || b.unit >= 0) { return fail(); }
+    // NUMERIC: a sum or difference at the larger scale, a product at the sum of the scales, as the type planned for X.
+    let scale = commonScale(a, b);
+    if (scale === -2) { return fail(); }
+    if (scale >= 0) {
+        if (x.op === MUL) {
+            let sa = a.scale;
+            if (sa < 0) { sa = 0; }
+            let sb = b.scale;
+            if (sb < 0) { sb = 0; }
+            scale = sa + sb;
+        }
+        else { a = rescaled(g, a, scale); b = rescaled(g, b, scale); }
+        // A part of an argument the binder left untyped (TEXT, as `1 - l_discount` in a GROUP BY's sum) is of the scale its
+        // operands give, as the interpreter computes it.
+        let planned: i64 = -2;
+        if (x.ty.name() === "TEXT") { planned = -1; }
+        const ty = x.ty;
+        if (ty.kind === "decimal") { planned = ty.scale; }
+        if (!g.exact || (planned !== -1 && planned !== scale) || scale > 18) { return fail(); }
+    }
+    let sign = "+"; if (x.op === SUBTRACT) { sign = "-"; } else if (x.op === MUL) { sign = "*"; }
+    const v = fresh(g); const u = fresh(g);
+    g.body += `        const ${u} = ${a.u} || ${b.u};\n`;
+    if (a.kind === 1 || b.kind === 1) {
+        let l = a.v; if (a.kind === 0) { l = `f64(${a.v})`; } let r = b.v; if (b.kind === 0) { r = `f64(${b.v})`; }
+        g.body += `        const ${v} = ${l} ${sign} ${r};\n`;
+        return { v: v, u: u, kind: 1, unit: -1, scale: -1 };
+    }
+    // Integers past their width fail the run, which the interpreter then takes (exec.vok arithKernel, arithInts).
+    let top = "9223372036854775807";
+    if (scale < 0 && x.a === 4) { top = "2147483647"; } else if (scale < 0 && x.a === 2) { top = "32767"; }
+    const l = fresh(g); const r = fresh(g);
+    g.body += `        let ${v} = 0;\n        if (!${u}) {\n            const ${l} = ${a.v}; const ${r} = ${b.v};\n`;
+    if (x.op === ADD) {
+        g.body += `            if ((${r} > 0 && ${l} > 9223372036854775807 - ${r}) || (${r} < 0 && ${l} < -9223372036854775807 - 1 - ${r})) { io.failed = true; return; }\n            ${v} = ${l} + ${r};\n`;
+    }
+    else if (x.op === SUBTRACT) {
+        g.body += `            if ((${r} < 0 && ${l} > 9223372036854775807 + ${r}) || (${r} > 0 && ${l} < -9223372036854775807 - 1 + ${r})) { io.failed = true; return; }\n            ${v} = ${l} - ${r};\n`;
+    }
+    else {
+        g.body += `            if (${l} !== 0 && ${r} !== 0) { const p = f64(${l}) * f64(${r}); if (p >= 9.2e18 || p <= -9.2e18) { io.failed = true; return; } }\n            ${v} = ${l} * ${r};\n`;
+    }
+    g.body += `            if (${v} > ${top} || ${v} < -${top} - 1) { io.failed = true; return; }\n        }\n`;
+    return { v: v, u: u, kind: 0, unit: -1, scale: scale };
+}
+/** The Vok operator of comparison `op`. */
+function opText(op: i64): string {
+    if (op === EQ) { return "==="; }
+    if (op === NE) { return "!=="; }
+    if (op === LT) { return "<"; }
+    if (op === LE) { return "<="; }
+    if (op === GT) { return ">"; }
+    return ">=";
+}
+function comparison(g: mut Gen, x: X): Code {
+    let op = x.op; let left = x.kids[0]; let right = x.kids[1];
+    if (left.op === CONST && right.op !== CONST) { left = x.kids[1]; right = x.kids[0]; op = flipped(op); }
+    let a = code(g, left);
+    if (a.kind < 0) { return fail(); }
+    let b = fail();
+    if (right.op === CONST && a.unit >= 0) {
+        // A date or time against a constant of its unit, or one exactly of it (vm.vok temporalCompare).
+        const s = temporalAs(right.v, a.unit);
+        if (s !== undefined) {
+            b = { v: param(g, s), u: "false", kind: 0, unit: a.unit, scale: -1 };
+        } else {
+            return fail();
+        }
+    } else if (right.op === CONST) {
+        const value = right.v;
+        if (value.kind === "text") {
+            const t = value.v;
+            // A text column against a text constant compares codes: the constant's code in the part's dictionary.
+            if (a.kind !== 3 || (op !== EQ && op !== NE)) { return fail(); }
+            const j = inputOf(g, left.a, 2, -1);
+            g.texts.push({ input: j, text: t, n: 0 });
+            b = { v: `q${g.texts.length - 1}`, u: "false", kind: 3, unit: a.unit, scale: -1 };
+        } else if (value.kind === "int") {
+            b = constant(g, right);
+        } else if (value.kind === "decimal") {
+            b = constant(g, right);
+        }
+    } else { b = code(g, right); }
+    // NUMERIC beside an integer or a NUMERIC of another scale: both at the larger scale.
+    if (b.kind >= 0) {
+        const scale = commonScale(a, b);
+        if (scale === -2) { return fail(); }
+        if (scale >= 0) { a = rescaled(g, a, scale); b = rescaled(g, b, scale); }
+    }
+    // Integers of one unit and text codes compare here; doubles (NaN orders as PostgreSQL's) stay with the interpreter.
+    if (b.kind < 0 || a.kind !== b.kind || a.unit !== b.unit || (a.kind !== 0 && a.kind !== 3)) { return fail(); }
+    if (a.kind === 3 && right.op !== CONST) { return fail(); }
+    const v = fresh(g);
+    g.body += `        const ${v} = ${a.v} ${opText(op)} ${b.v};\n`;
+    if (a.u === "false" && b.u === "false") { return { v: v, u: "false", kind: 2, unit: -1, scale: -1 }; }
+    return { v: v, u: `(${a.u} || ${b.u})`, kind: 2, unit: -1, scale: -1 };
+}
+/** x IN (constants): integer constants against an integer column, text ones against a text column. The constants are
+ * consecutive params the body loops over: a term and a local each made a kernel of 300 of them fault in a parallel
+ * scan (it pushed GC roots on a worker with no heap). */
+function within(g: mut Gen, x: X): Code {
+    const a = code(g, x.kids[0]);
+    if ((a.kind !== 0 && a.kind !== 3) || a.scale >= 0) { return fail(); }
+    const first = g.texts.length;
+    for (const k of range(1, x.kids.length)) {
+        const c = x.kids[k];
+        if (c.op !== CONST) { return fail(); }
+        const value = c.v;
+        if (value.kind === "int") {
+            if (a.kind !== 0 || a.unit >= 0) { return fail(); }
+            g.texts.push({ input: -1, text: "", n: value.v });
+        } else if (value.kind === "text") {
+            if (a.kind !== 3) { return fail(); }
+            g.texts.push({ input: inputOf(g, x.kids[0].a, 2, -1), text: value.v, n: 0 });
+        } else { return fail(); }
+    }
+    for (const k of range(first, g.texts.length)) { g.listed.push(k); }
+    const v = fresh(g); const j = fresh(g);
+    g.body += `        let ${v} = false;\n`;
+    g.body += `        for (const ${j} of range(${first}, ${g.texts.length})) { if (${a.v} === io.params[${j}]) { ${v} = true; break; } }\n`;
+    if (x.b === 1) { g.body += `        ${v} = !${v};\n`; }
+    return { v: v, u: a.u, kind: 2, unit: -1, scale: -1 };
+}
+/** The body's test that every predicate is true: its rows go on; the others `continue`. */
+function selection(g: mut Gen, pred: Vec<X>): bool {
+    for (const p of pred) {
+        const c = code(g, p);
+        if (c.kind !== 2) { return false; }
+        g.body += `        if (${c.u} || !${c.v}) { continue; }\n`;
+        blockOf(g, p);
+    }
+    return true;
+}
+/** Condition P of the selection as a Block when it compares a scan integer column with an integer constant. */
+function blockOf(g: mut Gen, p: X): void {
+    if (p.op < EQ || p.op > GE || p.kids.length !== 2) { return; }
+    let op = p.op; let left = p.kids[0]; let right = p.kids[1];
+    if (left.op === CONST) { left = p.kids[1]; right = p.kids[0]; op = flipped(op); }
+    const k = right.v;
+    if (
+        k.kind !== "int"
+            || left.op !== COL
+            || right.op !== CONST
+            || left.a < 0
+            || left.a >= g.types.length
+            || g.types[left.a].name() !== "INT"
+            || unitOfType(g.types[left.a]) >= 0
+    ) {
+        return;
+    }
+    for (const j of range(0, g.inputs.length)) {
+        const input = g.inputs[j];
+        if (input.col !== left.a || input.look >= 0 || input.scale >= 0 || !integral(input.kind)) {
+            continue;
+        }
+        g.blocks.push({ input: j, bits: bitsOf(input.kind), op: opText(op), q: param(g, k.v) });
+    }
+}
+
+/** A link of a pipeline a chain kernel covers: the conditions of a filter, or the build of a join to probe. */
+export type Link = { pred: Vec<X>; table: Option<Built>; };
+/** The key table lookup of a join kernel (hashjoin.vok intFind): the key number of `x` of hash `h` in `tab`, or -1. A kernel
+ * calls no compiled SDK function: a static vokdb exports none to its units, and a unit that called i64.hash() aborted the
+ * server at its first row. keyHash is i64.hash (collections.vok mix), which the build's table was hashed with. */
+const FIND = "function keyHash(x: i64): u64 {\n    let v = x < 0 ? ~u64(-(x + 1)) : u64(x);\n    v = v ^ (v >> 33u); v = v.wrappingMul(18397679294719823053u); v = v ^ (v >> 33u);\n    v = v.wrappingMul(14181476777654086739u); return v ^ (v >> 33u);\n}\nfunction find(tab: Vec<i64>, x: i64, h: u64): i64 {\n    const mask = tab.length / 2 - 1; let s = i64(h & u64(mask));\n    while (true) {\n        const id = tab[2 * s + 1];\n        if (id === 0) { return -1; }\n        if (tab[2 * s] === x) { return id - 1; }\n        s = (s + 1) & mask;\n    }\n    return -1;\n}\n";
+/** The body's probe of build `t` by the key of its join (packed as the build is), as hashjoin.vok probe finds the rows:
+ * an inner join goes on with each build row `r<j>` of the key (a loop over them when the key has several), a semi join
+ * with the rows that have one, an anti join with the rows that have none; the other rows `continue`. The build's columns
+ * join the chain's after its residual condition is added. False when the join, its key or its condition does not
+ * compile. */
+function lookup(g: mut Gen, t: Built, ctx: Ctx): bool {
+    const r = t.rel; const kind = r.kind;
+    if ((kind !== INNER && kind !== SEMI && kind !== ANTI) || !t.ints || r.lkeys.length === 0) {
+        return false;
+    }
+    if (kind !== INNER && r.pred.length > 0) { return false; }
+    if (t.packs.length > 0) {
+        if (r.lkeys.length !== t.packs.length) { return false; }
+    } else if (r.lkeys.length !== 1) {
+        return false;
+    }
+    const l = g.looks.length; const n = `${l}`;
+    // The key: one integer, or the packed number, which is dropped for a NULL or a value past the build's span.
+    let kv = ""; let ku = "false";
+    if (t.packs.length === 0) {
+        const k = code(g, r.lkeys[0]);
+        if (k.kind !== 0 || k.unit >= 0 || k.scale >= 0) { return false; }
+        kv = k.v; ku = k.u;
+    } else {
+        kv = `pk${n}`; ku = `pn${n}`;
+        g.body += `        let pk${n} = 0; let pn${n} = false;\n`;
+        for (const k of range(0, t.packs.length)) {
+            const c = code(g, r.lkeys[k]);
+            if (c.kind !== 0 || c.unit >= 0 || c.scale >= 0) { return false; }
+            const lo = joinParam(g, l, "lo", k);
+            const hi = joinParam(g, l, "hi", k);
+            const mult = joinParam(g, l, "mult", k);
+            g.body += `        if (!pn${n}) { if (${c.u} || ${c.v} < ${lo} || ${c.v} > ${hi}) { pn${n} = true; } else { pk${n} += (${c.v} - ${lo}) * ${mult}; } }\n`;
+        }
+    }
+    let width: i64 = 0; if (kind === INNER) { width = t.data.cols.length; }
+    g.looks.push({ table: t, base: g.types.length, width: width, kind: kind });
+    // The build's layout is the run's data, not the unit's: how its keys are found (joinMode) is a param, and every table a
+    // join may use is an input, so one unit serves a shape at any scale (a release links the units its warm-up met).
+    tableInput(g, l, 2); tableInput(g, l, 5);
+    if (kind === INNER) {
+        tableInput(g, l, 1);
+        tableInput(g, l, 3);
+        tableInput(g, l, 4);
+        tableInput(g, l, 6);
+        tableInput(g, l, 7);
+    }
+    g.helpers = FIND;
+    const mode = joinParam(g, l, "mode", -1);
+    const klo = joinParam(g, l, "klo", -1);
+    const khi = joinParam(g, l, "khi", -1);
+    g.body += `        let f${n} = false; let a${n} = 0; let e${n} = 0; let p${n} = 0;\n`;
+    g.body += `        if (!${ku}) {\n`;
+    g.body += `            if (${mode} === 0) {\n`;
+    // Ranked: the bit of the key, and for an inner join its rank, which is the key number of its rows (hashjoin.vok Built.rank).
+    g.body += `                if (${kv} >= ${klo} && ${kv} <= ${khi}) {\n                    const at${n} = ${kv} - ${klo}; const w${n} = bv${n}[at${n} >> 6]; const b${n} = u64(at${n} & 63);\n`;
+    if (kind === INNER) {
+        g.body += `                    if (((w${n} >> b${n}) & 1u) !== 0u) {\n                        a${n} = rv${n}[at${n} >> 6] + i64(countOnes(w${n} & ((1u << b${n}) - 1u))); f${n} = true; e${n} = a${n} + 1;\n`;
+        g.body += `                        if (fv${n}.length > 0) { e${n} = fv${n}[a${n} + 1]; a${n} = fv${n}[a${n}]; }\n                    }\n`;
+    } else {
+        g.body += `                    f${n} = ((w${n} >> b${n}) & 1u) !== 0u;\n`;
+    }
+    g.body += "                }\n";
+    g.body += `            } else if (${mode} !== 4) {\n`;
+    g.body += `                const h${n} = keyHash(${kv}); let ok${n} = true;\n`;
+    g.body += `                if (${mode} === 3) { const m${n} = (1u << (h${n} & 63u)) | (1u << ((h${n} >> 6u) & 63u)); ok${n} = (bv${n}[i64((h${n} >> 24u) & bm${n})] & m${n}) === m${n}; }\n`;
+    g.body += `                if (ok${n}) {\n                    p${n} = i64(h${n} >> ${PART_SHIFT}u);\n                    const id${n} = find(iv[tb${n} + p${n}], ${kv}, h${n});\n`;
+    if (kind === INNER) {
+        g.body += `                    if (id${n} >= 0) { f${n} = true; a${n} = iv[ts${n} + p${n}][id${n}]; e${n} = iv[ts${n} + p${n}][id${n} + 1]; }\n                }\n`;
+    }
+    else { g.body += `                    f${n} = id${n} >= 0;\n                }\n`; }
+    g.body += "            }\n        }\n";
+    if (kind === ANTI) { g.body += `        if (f${n}) { continue; }\n`; }
+    else if (kind === SEMI) { g.body += `        if (!f${n}) { continue; }\n`; }
+    else {
+        g.body += `        for (const y${n} of range(a${n}, e${n})) {\n        let r${n} = 0; if (${mode} === 0) { r${n} = y${n}; if (ov${n}.length > 0) { r${n} = ov${n}[y${n}]; } } else { r${n} = iv[tr${n} + p${n}][y${n}]; }\n`;
+        g.open += 1;
+    }
+    if (kind === INNER) { for (const ty of t.data.types) { g.types.push(ty); } }
+    if (kind === INNER && r.pred.length > 0 && !selection(g, foldedAll(r.pred, ctx))) { return false; }
+    return true;
+}
+/** A chain kernel: the leading links of a pipeline over a scan (its filters and the joins that probe it) as one loop over
+ * a part's rows, as Umbra compiles a pipeline: a row is read once, probes each join's tables and keeps its build rows in
+ * registers, and only the rows that pass every link are written, each as its row and the build row of each inner join (Columns
+ * words, `stride` a row). TPC-H Q5 probed 60M lineitem rows through four joins on the interpreter, a pass and a gather
+ * of every column for each. Covers as many links as compile, from the first; none when it covers no join. */
+export function chainKernel(links: Vec<Link>, hint: Vec<Type>, ctx: Ctx, narrow: Vec<i64>): Compiled {
+    let g = newGen(hint, ctx, narrow, false);
+    let covers: i64 = 0;
+    for (const link of links) {
+        const saved = g;
+        let ok = false;
+        const t = link.table;
+        if (t !== undefined) { ok = lookup(g, t, ctx); } else { ok = selection(g, foldedAll(link.pred, ctx)); }
+        if (!ok) { g = saved; break; }
+        covers += 1;
+    }
+    if (g.looks.length === 0) { return noKernel(); }
+    let keep = "        words.push(i);";
+    for (const j of range(0, g.looks.length)) { if (g.looks[j].kind === INNER) { keep += ` words.push(r${j});`; } }
+    g.body += `${keep}\n`;
+    for (const j of range(0, g.open)) { g.body += "        }\n"; }
+    const text = source(g, "    let words: Vec<i64> = [];\n", "    io.words = words;\n");
+    let c = kernelOf(entryOf(text), g, []);
+    c.covers = covers;
+    return c;
+}
+
+/** The module text: the inputs read once per row, then the body, inside the loop over the run's rows. A join's tables are
+ * read once (its ranks `rv`, firsts `fv` and order `ov`, the offsets `tb`, `ts` and `tr` of its key tables, runs' starts and rows among the ints,
+ * and its bit words `bv` with their mask `bm`: the rank bits or a Bloom filter), and its build columns where the body reads them (Gen column). */
+function source(g: Gen, head: string, tail: string): string {
+    let s = `${KERNEL_HEAD}import {Columns} from "vok/functions";\nimport {signed, unsigned} from "vok/text";\n${g.helpers}export function vok_function(io: mut Columns): void {\n`;
+    let counts: Vec<i64> = [0, 0, 0, 0, 0, 0, 0]; let order: Vec<i64> = [];
+    for (const input of g.inputs) {
+        order.push(counts[input.kind]);
+        if (input.role >= 2 && input.role <= 4) { counts[input.kind] += PARTS; } else { counts[input.kind] += 1; }
+    }
+    const vectors = ["ints", "floats", "codes", "bits", "lanes", "shorts", "tinies"];
+    if (g.looks.length > 0) { s += "    const iv = io.ints;\n"; }
+    for (const j of range(0, g.inputs.length)) {
+        const input = g.inputs[j]; const kind = input.kind; const at = `${order[j]}`; const l = `${input.look}`;
+        if (input.role === 1) { s += `    const rv${l} = io.ints[${at}];\n`; continue; }
+        if (input.role === 6) { s += `    const fv${l} = io.ints[${at}];\n`; continue; }
+        if (input.role === 7) { s += `    const ov${l} = io.ints[${at}];\n`; continue; }
+        if (input.role === 2) { s += `    const tb${l} = ${at};\n`; continue; }
+        if (input.role === 3) { s += `    const ts${l} = ${at};\n`; continue; }
+        if (input.role === 4) { s += `    const tr${l} = ${at};\n`; continue; }
+        if (input.role === 8) { s += `    const lb${j} = io.bits[${at}];\n`; continue; }
+        if (input.role === 5) {
+            s += `    const bv${l} = io.bits[${at}]; const bm${l} = bv${l}.length > 0 ? u64(bv${l}.length - 1) : 0u;\n`;
+            continue;
+        }
+        // Nulls come ints first, then floats, codes, 32-, 16- and 8-bit lanes (runKernel); bit words have none.
+        let nulls = order[j];
+        for (const k of [0, 1, 2, 4, 5, 6]) { if (k === kind) { break; } nulls += counts[k]; }
+        s += `    const c${j} = io.${vectors[kind]}[${at}]; const n${j} = io.nulls[${nulls}]; const z${j} = n${j}.length > 0;\n`;
+    }
+    for (const k of range(0, g.texts.length)) {
+        if (!g.listed.includes(k)) { s += `    const q${k} = io.params[${k}];\n`; }
+    }
+    s += head;
+    let reads = ""; let plain = ""; let fits = "rows.length === 0"; let body = g.body;
+    for (const j of range(0, g.inputs.length)) {
+        const input = g.inputs[j]; if (input.role !== 0 || input.look >= 0) { continue; }
+        const n = `${j}`;
+        fits += ` && !z${n} && c${n}.length >= io.end`;
+        // A column read where it is first used (lazy) is read in the body; the run of no NULL drops its flag there too, or
+        // each row tests it: ClickBench's SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) ran 20 instructions a row.
+        if (input.lazy) {
+            body = body.replaceAll(`const u${n} = z${n} && n${n}[i] === 1u;`, `const u${n} = false;`);
+            continue;
+        }
+        reads += readOf(j, input.kind);
+        let read = `c${n}[i]`; if (input.kind === 2) { read = `i64(${read})`; }
+        plain += `        const x${n} = ${read}; const u${n} = false;\n`;
+    }
+    // A run of all its rows, none NULL, loops with no row list, no NULL flag and its columns' lengths checked once, which
+    // the compiler vectorizes: one loop testing for the list and the flags each row kept ClickBench's COUNT(*) WHERE
+    // AdvEngineID <> 0 at 18 instructions a row. Otherwise the run loops over its rows or its list.
+    // Its integer conditions on constants test eight rows a step (Block): the body runs for the rows they keep, which still
+    // test every condition. ClickBench's COUNT(*) WHERE AdvEngineID <> 0 keeps 2% of its rows.
+    let loop = `    for (const i of range(io.start, io.end)) {\n${plain}${body}    }\n`;
+    if (g.blocks.length > 0) {
+        loop = "    let blk = io.start;\n    while (blk + 8 <= io.end) {\n        let mask = 255u;\n";
+        for (const b of g.blocks) {
+            const n = `${b.input}`;
+            const load = b.bits === 64 ? `i64x8(c${n}, blk)` : `i64x8(i${b.bits}x8(c${n}, blk))`;
+            loop += `        mask = mask & bitmask(${load} ${b.op} i64x8(${b.q}));\n`;
+            fits += ` && c${n}.length >= io.end`;
+        }
+        loop += `        while (mask !== 0u) {\n        const i = blk + i64(trailingZeros(mask)); mask = mask & (mask - 1u);\n${plain}${body}        }\n        blk += 8;\n    }\n`;
+        loop += `    for (const i of range(blk, io.end)) {\n${plain}${body}    }\n`;
+    }
+    s += `    const rows = io.rows;\n    if (${fits}) {\n${loop}    } else if (rows.length === 0) {\n`;
+    s += `    for (const i of range(io.start, io.end)) {\n${reads}${g.body}    }\n    } else {\n`;
+    s += `    for (const row of rows) {\n        const i = i64(row);\n${reads}${g.body}    }\n    }\n${tail}}\n`;
+    return s;
+}
+/** The loaded entry of SOURCE, or 0 while it compiles. */
+function entryOf(text: string): i64 {
+    return Functions.ready(hexEncode(sha256(utf8(text))), text) ?? 0;
+}
+
+/** A new generator over input columns `types`; `shared` computes each distinct arithmetic expression once a row (Gen). */
+function newGen(types: Vec<Type>, ctx: Ctx, narrow: Vec<i64>, shared: bool): Gen {
+    return {
+        inputs: [],
+        texts: [],
+        types: types,
+        body: "",
+        next: 0,
+        exact: !ctx.dialect.trimsDecimals,
+        shared: shared,
+        made: [],
+        codes: [],
+        scan: types.length,
+        looks: [],
+        open: 0,
+        deep: 0,
+        helpers: "",
+        narrow: narrow,
+        blocks: [],
+        listed: []
+    };
+}
+/** A filter kernel for `pred` over columns of `types`: the rows of a run that every predicate holds, in order
+ * (Columns.selected). Entry 0 when a predicate does not compile or its unit is not loaded yet. */
+export function filterKernel(pred: Vec<X>, types: Vec<Type>, ctx: Ctx, narrow: Vec<i64>): Compiled {
+    let g = newGen(types, ctx, narrow, false);
+    const conds = foldedAll(pred, ctx);
+    if (conds.length === 0 || !selection(g, conds)) { return noKernel(); }
+    g.body += "        selected.push(u64(i));\n";
+    const text = source(g, "    let selected: Vec<u32> = [];\n", "    io.selected = selected;\n");
+    return kernelOf(entryOf(text), g, []);
+}
+/** Whether a kernel folds AGG at STEP: count, sum, avg, min or max of at most one argument, not DISTINCT or ordered,
+ * with at most FILTERS filters. */
+function kernelAgg(agg: Agg, step: i64, filters: i64): bool {
+    return !agg.distinct
+        && agg.order.length === 0
+        && agg.filter.length <= filters
+        && agg.args.length <= 1
+        && (step === 0 || agg.args.length === 1)
+        && step >= 0
+        && step <= 3
+        && (
+            agg.name === "count" || agg.name === "sum" || agg.name === "avg" || agg.name === "min" || agg.name === "max"
+        );
+}
+/** An aggregate kernel: the rows `pred` holds, folded into count, sum, avg, min and max with no GROUP BY. `steps` are
+ * the aggregates' steps (func.vok). Its words are the rows selected, then each aggregate's: a count; a sum's count and
+ * its 128-bit total and least and greatest prefixes (WideSums); a min or max's count and value. A sum of doubles and an
+ * integer sum's float sum take a real each. Entry 0 when any part does not compile or its unit is not loaded yet. */
+export function aggregateKernel(
+    pred: Vec<X>, aggs: Vec<Agg>, steps: Vec<i64>, types: Vec<Type>, ctx: Ctx, narrow: Vec<i64>
+): Compiled {
+    let g = newGen(types, ctx, narrow, false);
+    const conds = foldedAll(pred, ctx);
+    if (!selection(g, conds)) { return noKernel(); }
+    g.body += "        passed = wrappingAdd(passed, 1);\n";
+    // The aggregates' columns are read here, for the rows kept, before their blocks (a column first used in a block is read at the top).
+    for (const a of aggs) {
+        for (const x of a.args) { touch(g, folded(x, ctx)); }
+        for (const x of a.filter) { touch(g, folded(x, ctx)); }
+    }
+    g.deep = 1;
+    let head = "    let passed = 0;\n";
+    let words = "    let words: Vec<i64> = [passed";
+    let reals = "    let reals: Vec<f64> = [";
+    let outs: Vec<Out> = []; let word: i64 = 1; let at: i64 = 0;
+    // An integer sum keeps its least and greatest running totals for SQLite only, whose sum fails when one leaves an i64
+    // (groups.vok TypedAgg); its float sum only where a result reads it (total(), or a dialect that answers an overflowed
+    // sum as a double). PostgreSQL's answers come from the 128-bit total: each row's two compare chains and float add were
+    // most of ClickBench's AVG(UserID). `tail` sets them after the loop from the total.
+    const prefixes = ctx.dialect.name === "sqlite"; let tail = "";
+    for (const a of range(0, aggs.length)) {
+        const agg = aggs[a]; const step = steps[a];
+        if (!kernelAgg(agg, step, 1)) { return noKernel(); }
+        const n = `${a}`;
+        // The aggregate's own FILTER, then its argument; a NULL argument adds nothing.
+        g.body += "        while (true) {\n";
+        if (agg.filter.length === 1) {
+            const f = code(g, folded(agg.filter[0], ctx));
+            if (f.kind !== 2) { return noKernel(); }
+            g.body += `        if (${f.u} || !${f.v}) { break; }\n`;
+        }
+        if (agg.star || agg.args.length === 0) {
+            head += `    let c${n}a = 0;\n`;
+            words += `, c${n}a`;
+            g.body += `        c${n}a = wrappingAdd(c${n}a, 1);\n`;
+            outs.push({ step: 0, real: false, word: word, at: at, ty: { kind: "int" }, scale: -1 }); word += 1;
+            g.body += "        break;\n        }\n"; continue;
+        }
+        const x = code(g, folded(agg.args[0], ctx));
+        // count(x) reads only its NULL flag, so x may be of any kind (text codes, booleans); the others fold numbers.
+        if (x.kind < 0 || (step !== 0 && x.kind > 1)) { return noKernel(); }
+        let ty: Type = { kind: "int" };
+        if (x.kind === 1) { ty = { kind: "float" }; }
+        if (agg.args[0].op === COL) { ty = types[agg.args[0].a]; }
+        g.body += `        if (${x.u}) { break; }\n`;
+        if (step === 0) {
+            head += `    let c${n}a = 0;\n`;
+            words += `, c${n}a`;
+            g.body += `        c${n}a = wrappingAdd(c${n}a, 1);\n`;
+            outs.push({ step: 0, real: false, word: word, at: at, ty: ty, scale: -1 }); word += 1;
+        } else if (step === 1 && x.scale >= 0) {
+            // A NUMERIC sum: its count, its coefficients' sum (a run whose sum passes 64 bits fails to the interpreter),
+            // and its float sum value by value, as the interpreter's batch step adds them (groups.vok).
+            const p = `s${n}`;
+            head += `    let ${p}c = 0; let ${p}s = 0; let ${p}f = 0.0;\n`;
+            g.body += `        const ${p}x = ${x.v}; ${p}c += 1; ${p}f += f64(${p}x) / ${pow10(x.scale)}.0;\n`;
+            g.body += `        if ((${p}x > 0 && ${p}s > 9223372036854775807 - ${p}x) || (${p}x < 0 && ${p}s < -9223372036854775807 - 1 - ${p}x)) { io.failed = true; return; }\n        ${p}s += ${p}x;\n`;
+            words += `, ${p}c, ${p}s`; if (at > 0) { reals += ", "; } reals += `${p}f`;
+            outs.push({ step: 1, real: false, word: word, at: at, ty: ty, scale: x.scale }); word += 2; at += 1;
+        } else if (step === 1 && x.kind === 0 && x.unit < 0 && lane(g, agg.args[0])) {
+            // A column of lanes (32, 16 or 8 bits): a run's total stays within 2^45, so its prefixes need no 128-bit state, and its float sum is
+            // the total, exact below 2^53 (the interpreter adds one value at a time).
+            const p = `s${n}`;
+            head += `    let ${p}c = 0; let ${p}s = 0; let ${p}l = 0; let ${p}h = 0;\n`;
+            g.body += `        ${p}c = wrappingAdd(${p}c, 1); ${p}s = wrappingAdd(${p}s, ${x.v});`;
+            if (prefixes) { g.body += ` if (${p}s < ${p}l) { ${p}l = ${p}s; } if (${p}s > ${p}h) { ${p}h = ${p}s; }`; }
+            else { tail += `    ${p}l = ${p}s < 0 ? ${p}s : 0; ${p}h = ${p}s > 0 ? ${p}s : 0;\n`; }
+            g.body += "\n";
+            words += `, ${p}c, (${p}s < 0 ? -1 : 0), ${p}s, (${p}l < 0 ? -1 : 0), ${p}l, 0, ${p}h`;
+            if (at > 0) { reals += ", "; } reals += `f64(${p}s)`;
+            outs.push({ step: 1, real: false, word: word, at: at, ty: ty, scale: -1 }); word += 7; at += 1;
+        } else if (step === 1 && x.kind === 0) {
+            if (x.unit >= 0) { return noKernel(); }
+            const floats = ctx.dialect.name !== "postgres" && ctx.dialect.name !== "mysql";
+            const p = `s${n}`;
+            head += `    let ${p}c = 0; let ${p}f = 0.0; let ${p}th = 0; let ${p}tl = 0u; let ${p}lh = 0; let ${p}ll = 0u; let ${p}hh = 0; let ${p}hl = 0u;\n`;
+            g.body += `        const ${p}x = ${x.v}; ${p}c = wrappingAdd(${p}c, 1);`;
+            if (floats) {
+                g.body += ` ${p}f += f64(${p}x);`;
+            } else {
+                tail += `    ${p}f = f64(${p}th) * 18446744073709551616.0 + f64(${p}tl);\n`;
+            }
+            g.body += "\n";
+            // The total as a 128-bit two's complement (high, low) and its least and greatest prefixes (kernels.vok wideSums).
+            // x's 64 bits are written inline: a call of the SDK's unsigned() from a unit goes through the PLT for each row,
+            // 37% of ClickBench Q3 (AVG(UserID)).
+            g.body += `        const ${p}l = wrappingAdd(${p}tl, u64(${p}x & 9223372036854775807) | (${p}x < 0 ? 9223372036854775808u : 0u)); let ${p}h = ${p}th; if (${p}l < ${p}tl) { ${p}h += 1; } if (${p}x < 0) { ${p}h -= 1; }\n`;
+            g.body += `        ${p}th = ${p}h; ${p}tl = ${p}l;\n`;
+            if (prefixes) {
+                g.body += `        if (${p}h < ${p}lh || (${p}h === ${p}lh && ${p}l < ${p}ll)) { ${p}lh = ${p}h; ${p}ll = ${p}l; }\n`;
+                g.body += `        if (${p}h > ${p}hh || (${p}h === ${p}hh && ${p}l > ${p}hl)) { ${p}hh = ${p}h; ${p}hl = ${p}l; }\n`;
+            } else {
+                tail += `    if (${p}th < 0) { ${p}lh = ${p}th; ${p}ll = ${p}tl; } else { ${p}hh = ${p}th; ${p}hl = ${p}tl; }\n`;
+            }
+            words += `, ${p}c, ${p}th, ${signedWord(`${p}tl`)}, ${p}lh, ${signedWord(`${p}ll`)}, ${p}hh, ${signedWord(`${p}hl`)}`;
+            if (at > 0) { reals += ", "; } reals += `${p}f`;
+            outs.push({ step: 1, real: false, word: word, at: at, ty: ty, scale: -1 }); word += 7; at += 1;
+        } else if (step === 1) {
+            const p = `s${n}`;
+            head += `    let ${p}c = 0; let ${p}f = 0.0;\n`;
+            g.body += `        ${p}c = wrappingAdd(${p}c, 1); ${p}f += ${x.v};\n`;
+            words += `, ${p}c`; if (at > 0) { reals += ", "; } reals += `${p}f`;
+            outs.push({ step: 1, real: true, word: word, at: at, ty: ty, scale: -1 }); word += 1; at += 1;
+        } else {
+            // min and max of integers (dates and times as their stored integers); doubles stay with the interpreter.
+            if (x.kind !== 0) { return noKernel(); }
+            const p = `m${n}`; let better = " < "; if (step === 2) { better = " > "; }
+            head += `    let ${p}c = 0; let ${p}b = 0;\n`;
+            g.body += `        if (${p}c === 0 || ${x.v}${better}${p}b) { ${p}b = ${x.v}; }\n        ${p}c += 1;\n`;
+            words += `, ${p}c, ${p}b`;
+            outs.push({ step: step, real: false, word: word, at: at, ty: ty, scale: x.scale }); word += 2;
+        }
+        g.body += "        break;\n        }\n";
+    }
+    const text = source(g, head, `${tail}${words}];\n${reals}];\n    io.words = words; io.reals = reals;\n`);
+    return kernelOf(entryOf(text), g, outs);
+}
+
+/** The most groups a group kernel folds a run into: the product over its keys of their dictionaries' sizes plus one. */
+const KERNEL_SLOTS: i64 = 4096;
+/** A GROUP BY over columns KEYS, text or integers read as 8-bit lanes: the rows `pred` holds folded into each group's count,
+ * sum, avg, min and max in one loop with the filter and the arguments' arithmetic, as Umbra compiles a pipeline and DuckDB's
+ * perfect hash aggregate places a group. A group is a slot: its keys' codes in the mixed radix of their sizes plus one (a
+ * NULL key is its size), at most KERNEL_SLOTS. A text key's code is its dictionary's, the size a param (TextParam of n -1);
+ * an 8-bit key's code is its value plus 128, of size 256 (n -3). ClickBench's GROUP BY AdvEngineID filtered in its kernel
+ * and then gathered and grouped the kept rows on the interpreter, 3 times DuckDB's time. Its words are
+ * arrays of a slot each: the rows of each slot, then each aggregate's: a count; a NUMERIC sum's count and total; an
+ * integer sum's count, total and least and greatest running totals (groups.vok TypedAgg); a min or max's count and
+ * value. A double sum is a count and an array of reals. TPC-H Q1 filtered, gathered, computed its arguments and folded
+ * its four groups on the interpreter, each a pass over a batch (2.3 times DuckDB's time at SF10). */
+export function groupKernel(
+    pred: Vec<X>, keys: Vec<X>, aggs: Vec<Agg>, steps: Vec<i64>, types: Vec<Type>, ctx: Ctx, narrow: Vec<i64>
+): Compiled {
+    let g = newGen(types, ctx, narrow, true);
+    const conds = foldedAll(pred, ctx);
+    if (keys.length === 0 || !selection(g, conds)) { return noKernel(); }
+    let head = "    let slots = 1;\n";
+    g.body += "        let g = 0;\n";
+    for (const key of keys) {
+        const k = code(g, key);
+        if (key.op !== COL) { return noKernel(); }
+        let v = k.v;
+        if (k.kind === 3) { g.texts.push({ input: inputOf(g, key.a, 2, -1), text: "", n: -1 }); }
+        else if (k.kind === 0 && k.unit < 0 && k.scale < 0 && inputOf(g, key.a, 6, -1) >= 0) {
+            g.texts.push({ input: inputOf(g, key.a, 6, -1), text: "", n: -3 }); v = `(${k.v} + 128)`;
+        }
+        else { return noKernel(); }
+        const d = `q${g.texts.length - 1}`;
+        head += `    slots = slots * (${d} + 1);\n    if (slots > ${KERNEL_SLOTS}) { io.failed = true; return; }\n`;
+        g.body += `        g = g * (${d} + 1); if (${k.u}) { g += ${d}; } else { g += ${v}; }\n`;
+    }
+    head += "    let seen: Vec<i64> = new Array(slots).fill(0);\n";
+    g.body += "        seen[g] += 1;\n";
+    let arrays: Vec<string> = ["seen"]; let realArrays: Vec<string> = [];
+    let outs: Vec<Out> = [];
+    for (const a of range(0, aggs.length)) {
+        const agg = aggs[a]; const step = steps[a];
+        if (!kernelAgg(agg, step, 0)) { return noKernel(); }
+        // An aggregate of the step and argument of an earlier one (Q1's sum and avg of l_quantity) reads its state.
+        let earlier: i64 = -1;
+        for (const e of range(0, a)) {
+            if (
+                steps[e] === step
+                    && aggs[e].star === agg.star
+                    && aggs[e].args.length === agg.args.length
+                    && (agg.args.length === 0 || sameX(aggs[e].args[0], agg.args[0]))
+            ) {
+                earlier = e;
+                break;
+            }
+        }
+        if (earlier >= 0) { outs.push(outs[earlier]); continue; }
+        const p = `a${a}_`; const word = arrays.length; const at = realArrays.length;
+        if (agg.star || agg.args.length === 0) {
+            head += `    let ${p}c: Vec<i64> = new Array(slots).fill(0);\n`;
+            arrays.push(`${p}c`);
+            g.body += `        ${p}c[g] += 1;\n`;
+            outs.push({ step: 0, real: false, word: word, at: at, ty: { kind: "int" }, scale: -1 }); continue;
+        }
+        const x = code(g, folded(agg.args[0], ctx));
+        if (x.kind < 0 || (step !== 0 && x.kind > 1)) { return noKernel(); }
+        let ty: Type = { kind: "int" };
+        if (x.kind === 1) { ty = { kind: "float" }; }
+        if (x.scale >= 0) { ty = { kind: "decimal", scale: x.scale }; }
+        if (agg.args[0].op === COL) { ty = types[agg.args[0].a]; }
+        head += `    let ${p}c: Vec<i64> = new Array(slots).fill(0);\n`; arrays.push(`${p}c`);
+        g.body += `        if (!${x.u}) {\n`;
+        if (step === 0) {
+            g.body += `        ${p}c[g] += 1;\n`;
+            outs.push({ step: 0, real: false, word: word, at: at, ty: ty, scale: -1 });
+        } else if (step === 1 && x.kind === 0 && x.unit < 0) {
+            // An integer or NUMERIC sum: a run whose total passes 64 bits fails to the interpreter.
+            head += `    let ${p}s: Vec<i64> = new Array(slots).fill(0);\n`; arrays.push(`${p}s`);
+            g.body += `        const ${p}x = ${x.v}; const ${p}t = ${p}s[g];\n`;
+            g.body += `        if ((${p}x > 0 && ${p}t > 9223372036854775807 - ${p}x) || (${p}x < 0 && ${p}t < -9223372036854775807 - 1 - ${p}x)) { io.failed = true; return; }\n`;
+            g.body += `        ${p}s[g] = ${p}t + ${p}x; ${p}c[g] += 1;\n`;
+            if (x.scale < 0) {
+                head += `    let ${p}l: Vec<i64> = new Array(slots).fill(0); let ${p}h: Vec<i64> = new Array(slots).fill(0);\n`;
+                arrays.push(`${p}l`);
+                arrays.push(`${p}h`);
+                g.body += `        if (${p}t + ${p}x < ${p}l[g]) { ${p}l[g] = ${p}t + ${p}x; } if (${p}t + ${p}x > ${p}h[g]) { ${p}h[g] = ${p}t + ${p}x; }\n`;
+            }
+            outs.push({ step: 1, real: false, word: word, at: at, ty: ty, scale: x.scale });
+        } else if (step === 1 && x.kind === 1) {
+            head += `    let ${p}f: Vec<f64> = new Array(slots).fill(0.0);\n`; realArrays.push(`${p}f`);
+            g.body += `        ${p}c[g] += 1; ${p}f[g] += ${x.v};\n`;
+            outs.push({ step: 1, real: true, word: word, at: at, ty: ty, scale: -1 });
+        } else if ((step === 2 || step === 3) && x.kind === 0) {
+            let better = " < "; if (step === 2) { better = " > "; }
+            head += `    let ${p}b: Vec<i64> = new Array(slots).fill(0);\n`; arrays.push(`${p}b`);
+            g.body += `        if (${p}c[g] === 0 || ${x.v}${better}${p}b[g]) { ${p}b[g] = ${x.v}; } ${p}c[g] += 1;\n`;
+            outs.push({ step: step, real: false, word: word, at: at, ty: ty, scale: x.scale });
+        } else { return noKernel(); }
+        g.body += "        }\n";
+    }
+    let tail = "    let words: Vec<i64> = [];\n";
+    for (const v of arrays) { tail += `    for (const w of ${v}) { words.push(w); }\n`; }
+    tail += "    let reals: Vec<f64> = [];\n";
+    for (const v of realArrays) { tail += `    for (const w of ${v}) { reals.push(w); }\n`; }
+    tail += "    io.words = words; io.reals = reals;\n";
+    const text = source(g, head, tail);
+    return kernelOf(entryOf(text), g, outs);
+}
+/** A group kernel's run, its slots that met rows: each key's code a slot (-1: NULL; an 8-bit key's value plus 128), each
+ * aggregate's state a slot. */
+export type SlotAgg = {
+    step: i64;
+    real: bool;
+    scale: i64;
+    ty: Type;
+    cnt: Vec<i64>;
+    sum: Vec<i64>;
+    lo: Vec<i64>;
+    hi: Vec<i64>;
+    fsum: Vec<f64>;
+    best: Vec<i64>;
+};
+export type SlotRun = { rows: i64; codes: Vec<Vec<i64>>; aggs: Vec<SlotAgg>; };
+/** The slots of group kernel C's run K that met rows, with PARAMS the run's (kernelParams). */
+export function slotRun(c: Compiled, k: Columns, params: Vec<i64>): SlotRun {
+    let sizes: Vec<i64> = [];
+    for (const j of range(0, c.texts.length)) {
+        if (c.texts[j].input >= 0 && (c.texts[j].n === -1 || c.texts[j].n === -3)) { sizes.push(params[j]); }
+    }
+    let slots: i64 = 1; for (const d of sizes) { slots = slots * (d + 1); }
+    const w = k.words; let used: Vec<i64> = []; let rows: i64 = 0;
+    for (const s of range(0, slots)) { if (w[s] > 0) { used.push(s); rows += w[s]; } }
+    let codes: Vec<Vec<i64>> = []; for (const d of sizes) { codes.push([]); }
+    for (const s of used) {
+        let rest = s;
+        for (const j of range(0, sizes.length)) {
+            const at = sizes.length - 1 - j;
+            const d = sizes[at] + 1;
+            const v = rest % d;
+            rest = rest / d;
+            codes[at].push(v);
+        }
+    }
+    for (const j of range(0, sizes.length)) {
+        for (const i of range(0, used.length)) { if (codes[j][i] === sizes[j]) { codes[j][i] = -1; } }
+    }
+    let aggs: Vec<SlotAgg> = [];
+    for (const o of c.outs) {
+        let a: SlotAgg = {
+            step: o.step, real: o.real, scale: o.scale, ty: o.ty, cnt: [], sum: [], lo: [], hi: [], fsum: [], best: []
+        };
+        for (const s of used) { a.cnt.push(w[o.word * slots + s]); }
+        if (o.step === 1 && o.real) { for (const s of used) { a.fsum.push(k.reals[o.at * slots + s]); } }
+        else if (o.step === 1) {
+            for (const s of used) { a.sum.push(w[(o.word + 1) * slots + s]); }
+            if (o.scale < 0) {
+                for (const s of used) {
+                    a.lo.push(w[(o.word + 2) * slots + s]);
+                    a.hi.push(w[(o.word + 3) * slots + s]);
+                }
+            }
+        }
+        else if (o.step === 2 || o.step === 3) { for (const s of used) { a.best.push(w[(o.word + 1) * slots + s]); } }
+        aggs.push(a);
+    }
+    return { rows: rows, codes: codes, aggs: aggs };
+}
+
+/** The column input `input` of `c` reads: a column of the scan (`columns` of a part, read by batch column through `cols`) or
+ * a build's. None when the part has no such column. */
+function columnOf(c: Compiled, input: Input, columns: Vec<Column>, cols: Vec<i64>): Option<Column> {
+    if (input.look >= 0) {
+        const l = c.looks[input.look]; const at = input.col - l.base;
+        if (at < 0 || at >= l.table.data.cols.length) { return undefined; }
+        return l.table.data.cols[at];
+    }
+    const at = cols[input.col];
+    if (at < 0 || at >= columns.length) { return undefined; }
+    return columns[at];
+}
+/** Whether `column` is of the kind column input `input` reads: integers, doubles or text codes, or NUMERIC coefficients all
+ * of the scale the kernel was compiled for, none past 64 bits. */
+function fits(input: Input, column: Column): bool {
+    switch (column.kind) {
+        case "int": { return integral(input.kind) && input.scale < 0; }
+        case "float": { return input.kind === 1; }
+        case "text": { return input.kind === 2; }
+        case "decimal": {
+            const h = column.highs; const s = column.scale;
+            return integral(input.kind) && input.scale >= 0 && s === input.scale && h.length === 0;
+        }
+        case "vector": { return false; }
+        case "blob": { return false; }
+        case "mixed": { return false; }
+    }
+}
+/** The value `name` of a join's build `t` as a param: how its keys are found, the range of its keys, and of its packed key
+ * `pack` (-1: none) the least value, the greatest and the multiplier. */
+function joinValue(t: Built, name: string, pack: i64): i64 {
+    if (pack >= 0) {
+        const p = t.packs[pack];
+        if (name === "lo") { return p.lo; }
+        if (name === "hi") { return p.lo + p.span - 1; }
+        return p.mult;
+    }
+    if (name === "mode") { return joinMode(t); }
+    if (name === "klo") { return t.klo; }
+    return t.khi;
+}
+/** How a kernel finds the keys of build `t`: 0 by rank (its bits, ranks and order), 4 none (no key tables), else its key
+ * tables, after 1 no filter or 3 a Bloom filter (hashjoin.vok mayHold). */
+function joinMode(t: Built): i64 {
+    if (t.ranked) { return 0; }
+    if (t.itabs.length < PARTS) { return 4; }
+    if (t.bloom.length > 0) { return 3; }
+    return 1;
+}
+/** The params of `c` for a part whose columns are `columns`, read by batch column through `cols`: each text constant's
+ * code in its column's dictionary (-1 when it is not there), each key size a group kernel asks (n -1, n -3), each integer
+ * constant and each value of a join. None when a column is not of the kind `c` reads. */
+export function kernelParams(c: Compiled, columns: Vec<Column>, cols: Vec<i64>): Option<Vec<i64>> {
+    let params: Vec<i64> = [];
+    for (const t of c.texts) {
+        if (t.input === -1) { params.push(t.n); continue; }
+        if (t.input <= -2) { params.push(joinValue(c.looks[t.n].table, t.text, -3 - t.input)); continue; }
+        const column2 = columnOf(c, c.inputs[t.input], columns, cols);
+        if (column2 === undefined) { return undefined; } else {
+            if (t.n === -3 && column2.kind === "int") { params.push(256); }
+            else if (column2.kind === "text") {
+                if (t.n === -2) { params.push(0); continue; }
+                const dict = column2.dict;
+                if (t.n < 0) { params.push(dict.size()); continue; }
+                let found: i64 = -1;
+                if (column2.sorted) {
+                    const k = lowerBound(dict, t.text);
+                    if (k < dict.size() && dict.equals(k, t.text)) { found = k; }
+                }
+                else {
+                    for (const k of range(0, dict.size())) {
+                        if (dict.equals(k, t.text)) { found = k; break; }
+                    }
+                }
+                params.push(found);
+            } else {
+                return undefined;
+            }
+        }
+    }
+    // Every column it reads is of its kind (runKernel checks their lengths).
+    for (const input of c.inputs) {
+        if (input.role > 0) { continue; }
+        const column3 = columnOf(c, input, columns, cols);
+        if (column3 !== undefined) { if (!fits(input, column3)) { return undefined; } } else { return undefined; }
+    }
+    return params;
+}
+/** `c` run over a part's rows `rows` (empty: every row in [start, end)) whose columns are `columns` (read through
+ * `cols`), with the part's `params` (kernelParams). None when a column is not of the kind `c` reads or the run failed:
+ * the caller runs those rows on the interpreter. */
+export function runKernel(
+    c: Compiled,
+    columns: Vec<Column>,
+    lanes: Lanes,
+    dicts: Vec<Vec<u64>>,
+    cols: Vec<i64>,
+    params: Vec<i64>,
+    rows: Vec<u32>,
+    start: i64,
+    end: i64
+): Option<Columns> {
+    let word: i64 = 0; let at: Vec<i64> = [0, 0, 0];
+    let io: Columns = {
+        ints: [], floats: [], f32s: [], codes: [], nulls: [], params: params, rows: rows, start: start, end: end,
+        selected: [], words: [], reals: [], failed: false, bits: [], lanes: [], shorts: [], tinies: []
+    };
+    let intNulls: Vec<bytes> = [];
+    let floatNulls: Vec<bytes> = [];
+    let codeNulls: Vec<bytes> = [];
+    let laneNulls: Vec<Vec<bytes>> = [[], [], []];
+    for (const input of c.inputs) {
+        if (input.role === 8) {
+            if (word >= dicts.length) { return undefined; }
+            io.bits.push(dicts[word]);
+            word += 1;
+            continue;
+        }
+        if (input.role > 0) {
+            const t = c.looks[input.look].table;
+            if (input.role === 1 || input.role === 6 || input.role === 7) {
+                let v = t.ranks; if (input.role === 6) { v = t.firsts; } else if (input.role === 7) { v = t.order; }
+                io.ints.push(v); intNulls.push(b"");
+            }
+            else if (input.role === 5) { if (t.ranked) { io.bits.push(t.bits); } else { io.bits.push(t.bloom); } }
+            else {
+                // PARTS tables, empty ones for a build that has none.
+                let tables = t.itabs;
+                if (input.role === 3) { tables = t.starts; } else if (input.role === 4) { tables = t.rows; }
+                for (const k of range(0, PARTS)) {
+                    if (k < tables.length) { io.ints.push(tables[k]); } else { io.ints.push([]); }
+                    intNulls.push(b"");
+                }
+            }
+            continue;
+        }
+        // A build's column holds as many rows as the build; a scan's, up to the run's end.
+        let size = end; if (input.look >= 0) { size = c.looks[input.look].table.data.n; }
+        const column = columnOf(c, input, columns, cols);
+        if (column === undefined) { return undefined; } else {
+            if (!fits(input, column)) { return undefined; }
+            match (column) {
+                Column.int(v, n) => {
+                    if (v.length < size) { return undefined; }
+                    if (laneKind(input.kind)) {
+                        if (!laneInput(io, lanes, input.kind, at, size)) { return undefined; }
+                        laneNulls[input.kind - 4].push(n);
+                    } else {
+                        io.ints.push(v);
+                        intNulls.push(n);
+                    }
+                }
+                Column.float(v, n) => {
+                    if (v.length < size) { return undefined; }
+                    io.floats.push(v);
+                    floatNulls.push(n);
+                }
+                Column.text(codes, dict, sorted, n) => {
+                    if (codes.length < size) { return undefined; }
+                    io.codes.push(codes);
+                    codeNulls.push(n);
+                }
+                Column.decimal(v, h, s, ss, n) => {
+                    if (v.length < size) { return undefined; }
+                    if (laneKind(input.kind)) {
+                        if (!laneInput(io, lanes, input.kind, at, size)) { return undefined; }
+                        laneNulls[input.kind - 4].push(n);
+                    } else {
+                        io.ints.push(v);
+                        intNulls.push(n);
+                    }
+                }
+                Column.vector(d, v, n) => { return undefined; }
+                Column.blob(o, v, n) => { return undefined; }
+                Column.mixed(v) => { return undefined; }
+            }
+        }
+    }
+    for (const n of intNulls) { io.nulls.push(n); }
+    for (const n of floatNulls) { io.nulls.push(n); }
+    for (const n of codeNulls) { io.nulls.push(n); }
+    for (const v of laneNulls) { for (const n of v) { io.nulls.push(n); } }
+    Functions.run(c.entry, io);
+    if (io.failed) { return undefined; }
+    return io;
+}
+/** Adds the next lanes of input kind KIND (4, 5 or 6) from LANES to IO, AT counting each kind's; false when the part has no such lanes
+ * of SIZE rows. */
+function laneInput(io: mut Columns, lanes: Lanes, kind: i64, at: mut Vec<i64>, size: i64): bool {
+    const k = at[kind - 4]; at[kind - 4] = k + 1;
+    if (kind === 4) {
+        if (k >= lanes.of32.length || lanes.of32[k].length < size) { return false; }
+        io.lanes.push(lanes.of32[k]);
+    } else if (kind === 5) {
+        if (k >= lanes.of16.length || lanes.of16[k].length < size) { return false; }
+        io.shorts.push(lanes.of16[k]);
+    } else {
+        if (k >= lanes.of8.length || lanes.of8[k].length < size) { return false; }
+        io.tinies.push(lanes.of8[k]);
+    }
+    return true;
+}
+/** Aggregate `a`'s result of an aggregate kernel's run `k`, merged into `acc` as the interpreter's batch step merges a
+ * batch (exec.vok stepOne). */
+export function foldKernel(c: Compiled, k: Columns, a: i64, acc: mut Acc): void {
+    const out = c.outs[a]; const w = k.words; const at = out.word;
+    if (out.step === 1 && out.scale >= 0) {
+        if (w[at] === 0) { return; }
+        let b = new Acc();
+        b.count = w[at];
+        b.decs = true;
+        b.dsum = decOf(w[at + 1], out.scale);
+        b.fsum = k.reals[out.at];
+        mergeAcc(acc, b, 1); return;
+    }
+    if (out.step === 1 && !out.real) {
+        const sums: WideSums = {
+            count: w[at],
+            th: w[at + 1],
+            tl: unsigned(w[at + 2], 64),
+            lh: w[at + 3],
+            ll: unsigned(w[at + 4], 64),
+            hh: w[at + 5],
+            hl: unsigned(w[at + 6], 64),
+            fsum: k.reals[out.at]
+        };
+        foldIntegers(acc, sums);
+        return;
+    }
+    let b = new Acc(); b.count = w[at];
+    if (b.count === 0) { return; }
+    if (out.step === 1) { b.ints = false; b.fsum = k.reals[out.at]; }
+    else if ((out.step === 2 || out.step === 3) && out.scale >= 0) {
+        b.best = { kind: "decimal", d: decOf(w[at + 1], out.scale) };
+    }
+    else if (out.step === 2 || out.step === 3) {
+        b.best = ({ kind: "int", values: [w[at + 1]], nulls: b"" } satisfies Column).value(0, out.ty);
+    }
+    mergeAcc(acc, b, out.step);
+}
+/** Whether `c` reads a scan column as lanes (32, 16 or 8 bits). */
+export function usesLanes(c: Compiled): bool {
+    for (const input of c.inputs) { if (laneKind(input.kind)) { return true; } }
+    return false;
+}
+/** The lanes of part `part` that `c` reads (pipeline.vok lanesOf), in the order of its lane inputs. */
+export function lanesAt(c: Compiled, part: i64): Lanes {
+    if (part < c.lanes.length) { return c.lanes[part]; }
+    return noLanes();
+}
+/** The bit words of part `part`'s dictionaries that `c`'s LIKEs read (pipeline.vok dictsOf), in their order. */
+export function dictsAt(c: Compiled, part: i64): Vec<Vec<u64>> {
+    if (part < c.dicts.length) { return c.dicts[part]; }
+    return [];
+}
+/** Whether `c` has a LIKE on a dictionary. */
+export function usesDicts(c: Compiled): bool {
+    for (const t of c.texts) { if (t.input >= 0 && t.n === -2) { return true; } }
+    return false;
+}
+/** The text column of each LIKE of `c`, in order, in a part whose columns are `columns` (read through `cols`); an empty one where
+ * the column is not text or not read. */
+export function likeColumns(c: Compiled, columns: Vec<Column>, cols: Vec<i64>): Vec<Column> {
+    let out: Vec<Column> = [];
+    const none: Column = { kind: "text", codes: [], dict: noTexts(), sorted: true, nulls: b"" };
+    for (const t of c.texts) {
+        if (t.input < 0 || t.n !== -2) { continue; }
+        const column = columnOf(c, c.inputs[t.input], columns, cols);
+        if (column !== undefined) {
+            match (column) {
+                Column.text(codes, dict, sorted, nulls) => { out.push(column); }
+                Column.int(v, n) => { out.push(none); }
+                Column.float(v, n) => { out.push(none); }
+                Column.vector(d, v, n) => { out.push(none); }
+                Column.decimal(v, h, s, ss, n) => { out.push(none); }
+                Column.blob(o, v, n) => { out.push(none); }
+                Column.mixed(v) => { out.push(none); }
+            }
+        } else { out.push(none); }
+    }
+    return out;
+}
+/** The dictionary of text column COLUMN (none for another kind). */
+export function dictionaryOf(column: Column): Texts {
+    if (column.kind === "text") { return column.dict; }
+    return noTexts();
+}
+/** likeWords of all of text column COLUMN's dictionary, testing only the entries its rows [FROM[k], TO[k]) hold: no row a scan of
+ * them reads has another, whose bit stays 0. */
+export function likeWordsAt(column: Column, pattern: string, from: Vec<i64>, to: Vec<i64>): Vec<u64> {
+    if (column.kind === "text") {
+        const codes = column.codes; const dict = column.dict;
+        let words: Vec<u64> = new Array((dict.size() + 63) / 64).fill(0u); let seen = words;
+        const pieces = likePieces(utf8(pattern), 256u);
+        if (pieces !== undefined) {
+            for (const r of range(0, from.length)) {
+                for (const i of range(from[r], to[r])) {
+                    const k = i64(codes[i]); const bit = 1u << unsigned(k & 63, 64);
+                    if (k < dict.size() && (seen[k >> 6] & bit) === 0u) {
+                        seen[k >> 6] = seen[k >> 6] | bit;
+                        if (likePiecesMatchAt(pieces, dict.chars, dict.at[k], dict.at[k + 1])) {
+                            words[k >> 6] = words[k >> 6] | bit;
+                        }
+                    }
+                }
+            }
+        }
+        return words;
+    }
+    return [];
+}
+/** The scan column (an index of the source's `cols`) of each LIKE of `c` on a dictionary, in likePatterns' order; -1 for
+ * a join's. */
+export function likeInputs(c: Compiled): Vec<i64> {
+    let out: Vec<i64> = [];
+    for (const t of c.texts) {
+        if (t.input >= 0 && t.n === -2) { const i = c.inputs[t.input]; out.push(i.look === -1 ? i.col : -1); }
+    }
+    return out;
+}
+/** The patterns of the LIKEs of `c`, in order. */
+export function likePatterns(c: Compiled): Vec<string> {
+    let out: Vec<string> = [];
+    for (const t of c.texts) { if (t.input >= 0 && t.n === -2) { out.push(t.text); } }
+    return out;
+}
+/** The bit words of dictionary entries [from, to) (from a multiple of 64) that match LIKE `pattern`: the pattern is cut here, so a core
+ * of its own reads it (a piece shared by cores took an atomic count a row). '%x%' searches the entries' buffer once, each hit
+ * then the entry it lies in: a search an entry paid its start for each of 27M URLs. */
+export function likeWords(dict: Texts, pattern: string, from: i64, to: i64): Vec<u64> {
+    let words: Vec<u64> = new Array((to - from + 63) / 64).fill(0u);
+    const pieces = likePieces(utf8(pattern), 256u);
+    if (pieces !== undefined) {
+        const chars = dict.chars; const at = dict.at;
+        if (pieces.length === 3 && pieces[0].length === 0 && pieces[2].length === 0 && pieces[1].length > 0) {
+            const x = pieces[1]; const stop = at[to];
+            let k = from; let pos = at[from];
+            while (k < to) {
+                const h = chars.indexOf(x, pos, stop);
+                if (h < 0) { break; }
+                while (at[k + 1] <= h) { k += 1; }
+                // A hit that runs past its entry's end has no later one inside that entry either.
+                if (h + x.length <= at[k + 1]) {
+                    words[(k - from) >> 6] = words[(k - from) >> 6] | (1u << unsigned((k - from) & 63, 64));
+                }
+                pos = at[k + 1]; k += 1;
+            }
+            return words;
+        }
+        for (const k of range(from, to)) {
+            if (likePiecesMatchAt(pieces, chars, at[k], at[k + 1])) {
+                words[(k - from) >> 6] = words[(k - from) >> 6] | (1u << unsigned((k - from) & 63, 64));
+            }
+        }
+    }
+    return words;
+}

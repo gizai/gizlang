@@ -1,0 +1,573 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The volume: mutations, uploads, placement and node space.
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as Crypto from "vok/crypto";
+import * as Codec from "@vok/storage/codec";
+import * as FS from "./fs.vok";
+import * as Object from "@vok/storage/object";
+import * as Store from "@vok/storage/store";
+import * as Protocol from "./protocol.vok";
+import * as Lifecycle from "./lifecycle.vok";
+import * as Placement from "./placement.vok";
+import * as Access from "@vok/storage/access";
+import {
+    Projection,
+    PROBE_MS,
+    DOWN_MISSES,
+    SPACE,
+    Volume,
+    Settled,
+    failedWith,
+    ReaderReclamation,
+    PUBLICATION_PAUSED,
+    MAX_OPERATION_BYTES,
+    snapshotSize,
+    objectOperationExpired,
+    stagedPins,
+    operationKey,
+    objectOutcome,
+    pooledBytes,
+    resolveStored,
+    Retained,
+    MAX_RETAINED_PAGE,
+    because,
+    receiptFrom,
+    full,
+    selectedBackends,
+    operationLimit
+} from "./volume.vok";
+
+/** Commits COMMAND; its outcome. */
+export function Volume.mutate(self: mut Volume, command: FS.Command): FS.Outcome throws string {
+    const settled = self.mutateMany([command])[0];
+    if (settled.failed !== undefined) { throw settled.failed!; }
+    return settled.done!;
+}
+/** Group commit: each command projects on the ones before it, the leader proposes all of them,
+ * and one replication round commits them with one log sync on each node. */
+export function Volume.mutateMany(self: mut Volume, given: Vec<FS.Command>): Vec<Settled<FS.Outcome>> {
+    const commands = resolveStored(self.fs.policy.tenant, given);
+    let results: Vec<Settled<FS.Outcome>> = [];
+    let refused = "";
+    // A leader that committed in its term and applied all of it projects on the current state: the commit of
+    // its proposals proves its authority. Otherwise, and for a batch that settles with no proposal, a barrier does.
+    let barred = false;
+    if (!self.leading()) {
+        barred = true;
+        try {
+            self.barrier();
+            if (self.raft.role !== 2) { refused = "not the current range leader"; }
+        } catch (error) {
+            refused = error;
+        }
+    }
+    if (refused.length === 0) {
+        try { self.compactLog(); } catch (error) { refused = error; }
+    }
+    if (refused.length > 0) {
+        for (const command of commands) { results.push(failedWith<FS.Outcome>(refused)); }
+        return results;
+    }
+    const term = self.raft.term; let staged = self; let indexes: Vec<i64> = []; let proposed = false;
+    // The projection is adoptable when it starts at the applied state and every staged command is proposed.
+    let projectable = self.applied === self.raft.commit && self.raft.lastIndex() === self.raft.commit;
+    let first: i64 = 0;
+    let last: i64 = 0;
+    let outcomes: Vec<FS.Outcome> = [];
+    // All staged commands go to the log in one proposal: a sole voter syncs them once.
+    let payloads: Vec<bytes> = []; let positions: Vec<i64> = [];
+    for (const i of range(0, commands.length)) {
+        const command = commands[i]; let settled = failedWith<FS.Outcome>("commit outcome unknown");
+        if (self.raft.lastIndex() + payloads.length >= 9223372036854775807) {
+            settled = failedWith<FS.Outcome>("range position exhausted");
+        }
+        else {
+            try {
+                const staging = staged.stage(command, self.raft.lastIndex() + payloads.length + 1);
+                if (staging.early) {
+                    settled = {done: staging.outcome, failed: undefined};
+                } else {
+                    try {
+                        const payload = self.logged(command, staging.outcome); payloads.push(payload);
+                        positions.push(i);
+                        outcomes.push(staging.outcome);
+                    } catch (error) {
+                        settled = failedWith<FS.Outcome>(error);
+                        projectable = false;
+                    }
+                }
+            } catch (stageError) {
+                settled = failedWith<FS.Outcome>(stageError);
+            }
+        }
+        indexes.push(0); results.push(settled);
+    }
+    if (payloads.length > 0) {
+        try {
+            const appended = self.raft.appendMany(payloads); proposed = true;
+            first = appended[0];
+            last = appended[appended.length - 1];
+            for (const k of range(0, appended.length)) { indexes[positions[k]] = appended[k]; }
+            // The log took a prefix: the projection holds commands it did not take.
+            if (appended.length < payloads.length) {
+                projectable = false;
+                for (const k of range(appended.length, payloads.length)) {
+                    results[positions[k]] = failedWith<FS.Outcome>(
+                        "Raft log capacity requires committed snapshot compaction"
+                    );
+                }
+            }
+        } catch (error) {
+            projectable = false;
+            for (const position of positions) { results[position] = failedWith<FS.Outcome>(error); }
+        }
+    }
+    if (!proposed) {
+        if (!barred) {
+            try {
+                self.barrier();
+            } catch (error) {
+                for (const i of range(0, results.length)) { results[i] = failedWith<FS.Outcome>(error); }
+            }
+        }
+        return results;
+    }
+    if (projectable) {
+        let runtime = Memory.load(self.sessionRuntime);
+        runtime.projection = Projection(first, last, term, staged.fs, staged.rootIndex, staged.lifecycle, outcomes);
+        self.sessionRuntime = Memory.create(runtime);
+    }
+    let roundFault: Option<string> = undefined;
+    try { self.replicateRound(true); } catch (e) { roundFault = e; }
+    self.dropProjection();
+    let proven = true;
+    for (const i of range(0, commands.length)) {
+        if (indexes[i] > 0) {
+            if (roundFault !== undefined) { results[i] = failedWith<FS.Outcome>(roundFault); } else {
+                try { results[i] = {done: self.completion(indexes[i], term), failed: undefined}; } catch (e) {
+                    results[i] = failedWith<FS.Outcome>(e);
+                }
+            }
+            if (results[i].failed !== undefined) { proven = false; }
+        }
+    }
+    // An answer settled with no proposal holds only when this batch committed, or a barrier proves the authority.
+    if (!proven && !barred) {
+        try { self.barrier(); } catch (error) {
+            for (const i of range(0, commands.length)) {
+                if (indexes[i] === 0) { results[i] = failedWith<FS.Outcome>(error); }
+            }
+        }
+    }
+    return results;
+}
+/** Commits the object request ID of PRINCIPAL with PAYLOAD; its outcome. */
+export function Volume.mutateObject(
+    self: mut Volume, principal: Access.Principal, id: string, payload: bytes
+): Object.Outcome throws string {
+    self.barrier();
+    if (id.byteLength === 0 || id.byteLength > MAX_OPERATION_BYTES) {
+        throw "invalid object idempotency key";
+    }
+    const requestTime = sys.time();
+    const row = self.objectOperations.get(operationKey(principal, id));
+    if (row !== undefined && objectOperationExpired(row.requestTime, requestTime)) {
+        throw "RequestExpired";
+    }
+    const digest = Object.requestDigest(payload, self.objects.maxChunks);
+    const old = objectOutcome(self, principal, id, digest);
+    if (old !== undefined) { return old; }
+    const command = Object.decode(payload, self.objects.maxChunks);
+    const intents = Object.commandIntents(self.objects, self.fs.policy.tenant, command);
+    const authority = Memory.load(self.authorization);
+    Access.authorizeAll(authority, principal, intents);
+    if (Lifecycle.pausesPublications(self.lifecycle)) { throw PUBLICATION_PAUSED; }
+    const authoritative = Object.ingress(payload, self.objects.maxChunks, requestTime);
+    let candidate = self;
+    candidate.expireObjectOperations(requestTime);
+    if (candidate.objectOperations.length >= operationLimit(candidate)) {
+        throw "object idempotency admission exhausted";
+    }
+    const projected = Object.apply(candidate.objects, authoritative);
+    candidate.recordObjectOperation(
+        { id, digest, outcome: projected, principal, revision: authority.revision, intents, requestTime }
+    );
+    candidate.objectRoots();
+    if (projected.status < 400) { candidate.adoptStages(); }
+    try { snapshotSize(candidate); } catch {
+        return { status: 507, code: "InsufficientStorage", etag: "", version: 0, modified: 0 };
+    }
+    let out = b"\u0002";
+    Codec.writeText(out, id);
+    Codec.writeInt(out, principal.uid);
+    Codec.writeInt(out, principal.gid);
+    Codec.writeInt(out, authority.revision);
+    Codec.writeBlob(out, Access.encodeIntents(intents));
+    Codec.writeInt(out, requestTime);
+    Codec.writeBlob(out, authoritative);
+    self.propose(out);
+    return (objectOutcome(self, principal, id, digest))!;
+}
+/** Commits the authorization change CHANGE; the new revision. */
+export function Volume.changeAuthorization(
+    self: mut Volume, principal: Access.Principal, change: Access.RuleChange
+): i64 throws string {
+    self.barrier();
+    if (principal.uid !== 0) { throw "authorization management requires tenant administrator"; }
+    let candidate = self;
+    let authority = Memory.load(self.authorization);
+    const revision = Access.applyAuthorization(authority, change);
+    candidate.authorization = Memory.create(authority);
+    snapshotSize(candidate);
+    let out = b"\u0004";
+    out += Access.encodeChange(change);
+    self.propose(out);
+    return revision;
+}
+/** Issue the next key of a principal (its credential key in the reply), or revoke its key (an empty reply). */
+export function Volume.changeKey(
+    self: mut Volume, principal: Access.Principal, change: Access.KeyChange
+): bytes throws string {
+    self.barrier();
+    if (principal.uid !== 0) { throw "key management requires tenant administrator"; }
+    let candidate = self;
+    let authority = Memory.load(self.authorization);
+    const key = Access.applyKey(authority, change);
+    candidate.authorization = Memory.create(authority);
+    snapshotSize(candidate);
+    let out = b"\u0006";
+    out += Access.encodeKeyChange(change);
+    self.propose(out);
+    if (!key.active) { return b""; }
+    return Protocol.issuedKey(
+        self.fs.policy.key, self.fs.policy.tenant, key.principal.uid, key.principal.gid, key.generation
+    );
+}
+/** One page of COUNT retained roots after AFTER. */
+export function Volume.retained(self: mut Volume, after: string, count: i64): Retained throws string {
+    self.barrier();
+    if (count < 1 || count > MAX_RETAINED_PAGE) { throw "retained page admission"; }
+    const page = Memory.load(self.rootIndex).page(after, count);
+    let bytes: i64 = 0;
+    for (const blob of page.roots) { bytes += blob.length; }
+    return { roots: page.roots.length, bytes, copies: self.fs.policy.copies, next: page.next };
+}
+export function Volume.validateCapture(self: Volume, command: Lifecycle.Command, term: i64): bool throws string {
+    switch (command.kind) {
+        case "captureBegin": {
+            const base = command.base; const epoch = command.term; const total = command.total;
+            if (base !== self.applied || epoch !== term || total !== Memory.load(self.rootIndex).count()) {
+                throw "capture begin does not name the exact common root cut";
+            } break;
+        }
+        case "capturePage": {
+            const after = command.after;
+            const examined = command.examined;
+            const next = command.next;
+            const done = command.done;
+            const roots = command.roots;
+            if (self.lifecycle.capture === undefined) { throw "capture page lacks committed source cut"; }
+            const capture = Lifecycle.captured(self.lifecycle);
+            let count = examined;
+            if (count === 0) { count = 1; }
+            if (count < 1 || count > Lifecycle.MAX_CAPTURE_PAGE) {
+                throw "capture page examination admission";
+            }
+            const expected = Lifecycle.frozenPage(self.lifecycle, Memory.load(self.rootIndex), capture.after, count);
+            const canonical: Lifecycle.Command = {
+                kind: "capturePage",
+                after: capture.after,
+                examined: expected.examined,
+                next: expected.next,
+                done: expected.done,
+                roots: expected.roots
+            };
+            if (!Crypto.equal(Lifecycle.encode(canonical), Lifecycle.encode(command))) {
+                throw "capture page does not match committed root traversal";
+            } break;
+        }
+        case "pin": { break; }
+        case "release": { break; }
+        case "fence": { break; }
+        case "plan": { break; }
+        case "progress": { break; }
+        case "recovered": { break; }
+        case "cancel": { break; }
+        case "finish": { break; }
+        case "capturePurge": { break; }
+        case "captureFinish": { break; }
+        case "captureDrop": { break; }
+    }
+    return true;
+}
+/** Commits the lifecycle command COMMAND; its cut. */
+export function Volume.mutateLifecycle(self: mut Volume, command: Lifecycle.Command): i64 throws string {
+    self.quorum();
+    if (
+        Lifecycle.capturing(self.lifecycle)
+            && (
+                (Lifecycle.pausesPublications(self.lifecycle) && (command.kind === "pin" || command.kind === "release"))
+                    || command.kind === "fence"
+                    || command.kind === "plan"
+            )
+    ) {
+        throw "range capture pauses root publication";
+    }
+    if (command.kind === "captureBegin" && self.applied !== self.raft.lastIndex()) {
+        throw "capture requires resolved pending range history";
+    }
+    self.validateCapture(command, self.raft.term);
+    const removed = stagedPins(self.lifecycle, command);
+    let candidate = self;
+    const changed = Lifecycle.apply(
+        candidate.lifecycle, command, self.raft.lastIndex() + 1, Memory.load(self.rootIndex)
+    );
+    if (!changed) { return self.applied; }
+    candidate.projectPolicy();
+    candidate.lifecycleRoots(command, removed);
+    snapshotSize(candidate);
+    let out = b"\u0003";
+    out += Lifecycle.encode(command);
+    return self.propose(out);
+}
+/** Reclaim only capabilities already invalidated by a committed ACL generation.
+ * A lost token, disconnected reader or local clock alone grants no deletion.
+ * The existing lifecycle catalog and release command remain the sole roots. */
+export function Volume.reclaimObjectReaders(
+    self: mut Volume, principal: Access.Principal, revision: i64, after: string, count: i64
+): ReaderReclamation throws string {
+    if (
+        principal.uid !== 0
+            || count < 1
+            || count > Lifecycle.MAX_CAPTURE_PAGE
+            || after.byteLength > 128
+            || (after.byteLength > 0 && !Access.scopedPin(after))
+    ) {
+        throw "reader reclamation requires bounded administrator admission";
+    }
+    self.barrier();
+    if (revision !== Memory.load(self.authorization).revision) {
+        throw "reader reclamation authorization generation changed";
+    }
+    if (Lifecycle.pausesPublications(self.lifecycle)) { throw PUBLICATION_PAUSED; }
+    let cursor = self.lifecycle.pins.keyedAfter(utf8("object:"), utf8(after));
+    let examined: i64 = 0;
+    let released: i64 = 0;
+    let next = "";
+    while (examined < count) {
+        const row = cursor.next();
+        if (row === undefined) { return ReaderReclamation(revision, examined, released, ""); }
+        const pin = row;
+        examined += 1;
+        next = pin.id;
+        const issued = Access.scopedPinRevision(pin.id);
+        if (pin.kind === Lifecycle.READER_PIN && issued !== undefined && issued < revision) {
+            self.mutateLifecycle({ kind: "release", id: pin.id });
+            released += 1;
+        }
+    }
+    // A full page keeps its cursor even when it was the final page; the next
+    // empty page closes traversal without an uncharged lookahead examination.
+    return ReaderReclamation(revision, examined, released, next);
+}
+export function Volume.fetchUncached(self: Volume, blob: Store.Identity): bytes throws string {
+    // A whole local read checks the identity, so its page sums are written again (a store from before sums, a crash).
+    if (blob.tenant !== self.fs.policy.tenant) { throw "cross-tenant byte read"; }
+    const data2 = self.keptBytes(blob);
+    if (data2 !== undefined) { return data2; }
+    const local = self.transport().local;
+    try { const data = local.read(blob); local.writeSums(blob, data); return data; } catch { /* no local copy that passes its check: the verified bytes, below */ }
+    // A local copy that failed its check takes the verified bytes (Store.Local.heal): the next read and a scrub find it whole.
+    // A node with no copy keeps the one it reads from a peer in its cache (Store.BlobCache): the next read is local.
+    const data3 = local.cached(blob);
+    if (data3 !== undefined) { return data3; }
+    // A piece of a stripe that no node has is rebuilt from the other pieces.
+    let data = b"";
+    try { const found = self.fetchPeers(blob); data = found; } catch (error) {
+        const stripe = self.stripeOf(blob);
+        if (stripe === undefined) { throw error; } else { data = self.rebuildPiece(stripe); }
+    }
+    const verified = data;
+    try {
+        const healed = local.heal(blob, self.lifecycle.generation, (): bytes throws string => {
+            return verified;
+        }); if (!healed) { local.cacheCopy(blob, data); }
+    } catch { /* not healed or cached here: the bytes are returned all the same */ }
+    return data;
+}
+/** The bytes of BLOB from the other active nodes, checked against its identity. */
+export function Volume.fetchPeers(self: Volume, blob: Store.Identity): bytes throws string {
+    // The rendezvous owners of the blob hold its bytes: ask those of this node's site first, then the other owners,
+    // then the other active nodes.
+    let owners: Vec<string> = self.holders(blob).valueOr([]);
+    let request = b""; Store.writeIdentity(request, blob); const site = self.siteOf(self.raft.id);
+    for (const pass of [0, 1, 2]) {
+        for (const endpoint of self.lifecycle.endpoints) {
+            let owner = false; for (const node of owners) { if (node === endpoint.backend.node) { owner = true; } }
+            let rank: i64 = 2; if (owner && endpoint.backend.site === site) { rank = 0; } else if (owner) { rank = 1; }
+            if (rank !== pass || endpoint.id === self.raft.id || !self.lifecycle.active.includes(endpoint.id)) {
+                continue;
+            }
+            let data: bytes = b"";
+            try { data = self.byteCall(endpoint, "blob", request); } catch { continue; }
+            const found = Store.identity(blob.tenant, data);
+            if (Store.same(found, blob)) { return data; }
+        }
+    }
+    throw "valid immutable replica unavailable";
+}
+/** Checks that RECEIPTS prove COPIES copies of BLOB in DOMAINS failure domains among BACKENDS, at this generation. Every
+ * check of receipts is this one. */
+export function Volume.proven(
+    self: Volume, blob: Store.Identity, receipts: Vec<Store.Receipt>, backends: Vec<Store.Backend>, copies: i64,
+    domains: i64, why: Vec<string>
+): void throws string {
+    try {
+        Store.verifyReceipts(
+            blob, receipts, backends, self.fs.policy.key, self.lifecycle.generation, self.fs.policy.revision, copies,
+            domains
+        );
+    } catch (e) { throw because(e, why); }
+}
+/** Stores DATA of TENANT on its owners; the receipts of its copies. */
+export function Volume.upload(self: mut Volume, tenant: string, data: bytes): Vec<Store.Receipt> throws string {
+    const blob = Store.identity(tenant, data);
+    self.stageBlob(tenant, blob);
+    let why: Vec<string> = [];
+    const receipts = self.placeBytes(blob, data, why);
+    self.proven(blob, receipts, self.fs.policy.backends, self.fs.policy.copies, self.fs.policy.domains, why);
+    return receipts;
+}
+/** Pins BLOB as staged (one commit, no bytes) and replicates the pin, so that each owner takes its bytes (put):
+ * the generation their receipts carry. */
+function Volume.stageBlob(self: mut Volume, tenant: string, blob: Store.Identity): i64 throws string {
+    if (tenant !== self.fs.policy.tenant || blob.tenant !== tenant || !Store.valid(blob)) {
+        throw "invalid upload policy identity";
+    }
+    if (Lifecycle.pausesPublications(self.lifecycle)) { throw PUBLICATION_PAUSED; }
+    self.byteOwners(blob, self.lifecycle.active);
+    self.mutateLifecycle({ kind: "pin", id: `stage:${blob.digest}`, profile: Lifecycle.STAGED_PIN, roots: [blob] });
+    self.replicate();
+    return self.lifecycle.generation;
+}
+/** The active endpoints that own BLOB's bytes (byteOwners), by id. */
+export function Volume.ownerIds(self: Volume, blob: Store.Identity): Vec<i64> throws string {
+    const owners = self.byteOwners(blob, self.lifecycle.active); let ids: Vec<i64> = [];
+    for (const endpoint of self.lifecycle.endpoints) {
+        if (!self.lifecycle.active.includes(endpoint.id)) { continue; }
+        for (const node of owners) { if (node === endpoint.backend.node) { ids.push(endpoint.id); } }
+    }
+    return ids;
+}
+/** Copies blob to its rendezvous owners among the active nodes. An owner that gives no
+ * receipt is left out, and the next node of the same rank takes its copy. So one node
+ * down does not stop a write. Reads search every active node; scrub restores the owners. WHY takes what each owner
+ * without a receipt said. */
+export function Volume.placeBytes(
+    self: mut Volume, blob: Store.Identity, data: bytes, why: mut Vec<string>
+): Vec<Store.Receipt> throws string {
+    let receipts: Vec<Store.Receipt> = []; let candidates = self.lifecycle.active;
+    while (true) {
+        let owners: Vec<string> = []; let target: Vec<i64> = [];
+        try { owners = self.byteOwners(blob, candidates); } catch (e) { throw because(e, why); }
+        for (const endpoint of self.lifecycle.endpoints) {
+            if (!candidates.includes(endpoint.id) || receiptFrom(receipts, endpoint.backend.node)) { continue; }
+            for (const node of owners) { if (node === endpoint.backend.node) { target.push(endpoint.id); } }
+        }
+        if (target.length === 0) { return receipts; }
+        for (const receipt of self.transferReceipts(blob, data, target, false, why)) { receipts.push(receipt); }
+        let remaining: Vec<i64> = []; let lost = false;
+        for (const endpoint of self.lifecycle.endpoints) {
+            if (!candidates.includes(endpoint.id)) { continue; }
+            if (target.includes(endpoint.id) && !receiptFrom(receipts, endpoint.backend.node)) {
+                lost = true;
+                continue;
+            }
+            remaining.push(endpoint.id);
+        }
+        if (!lost) { return receipts; } candidates = remaining;
+    }
+}
+export function Volume.byteOwners(self: Volume, blob: Store.Identity, target: Vec<i64>): Vec<string> throws string {
+    return self.ownersAvoiding(blob, target, Memory.load(self.transport().avoid).nodes);
+}
+export function Volume.ownersAvoiding(
+    self: Volume, blob: Store.Identity, target: Vec<i64>, avoided: Vec<string>
+): Vec<string> throws string {
+    const key = utf8(blob.tenant) + b"\u0000" + utf8(blob.digest);
+    let replicas: Vec<Placement.Replica> = []; let usable: Vec<Placement.Replica> = [];
+    for (const backend of selectedBackends(self.lifecycle.endpoints, target)) {
+        const replica: Placement.Replica = {
+            id: backend.node, provider: backend.provider, site: backend.site, durable: backend.durable
+        };
+        replicas.push(replica);
+        if (!avoided.includes(backend.node)) { usable.push(replica); }
+    }
+    // The avoided nodes are left out while the others can still hold the copies in their domains.
+    if (usable.length < replicas.length) {
+        try {
+            const owners = Placement.durableOwners(
+                key, usable, self.fs.policy.copies, self.fs.policy.domains, Placement.MAX_DURABLE_PLACEMENT_VISITS
+            ); return owners;
+        } catch { /* the nodes left cannot hold the copies: all of them, below */ }
+    }
+    return Placement.durableOwners(
+        key, replicas, self.fs.policy.copies, self.fs.policy.domains, Placement.MAX_DURABLE_PLACEMENT_VISITS
+    );
+}
+/** The total and available bytes of the file systems of this node's disks (statfs). */
+export function Volume.space(self: Volume): Vec<i64> throws string {
+    const paths = self.transport().local.paths;
+    if (paths.length === 0) { throw "no node directory"; }
+    let total: i64 = 0;
+    let available: i64 = 0;
+    for (const path of paths) {
+        const fs = sys.statFs(path); total += fs.blocks * fs.bsize; available += fs.bavail * fs.bsize;
+    }
+    return [total, available];
+}
+/** Starts a probe of the active nodes when the last one is PROBE_MS old (Avoidance). */
+export function Volume.probeNodes(self: Volume): void {
+    const avoid = self.transport().avoid;
+    const state = Memory.load(avoid);
+    if (Task.now() - state.probed<PROBE_MS) { return; }
+    Memory.store(avoid, { nodes: state.nodes, misses: state.misses, probed: Task.now() });
+    let others: Vec<Protocol.Endpoint> = [];
+    for (const p of self.lifecycle.endpoints) {
+        if (p.id !== self.raft.id && self.lifecycle.active.includes(p.id)) { others.push(p); }
+    }
+    const peers = others;
+    const own: Vec<i64> = self.space().valueOr([]);
+    const node = self.transport().local.backend.node;
+    const pool = Memory.load(self.transport().peers);
+    const tenant = self.fs.policy.tenant;
+    const id = self.raft.id;
+    Task.spawn((): i64 => {
+        let avoided: Vec<string> = []; let misses = Memory.load(avoid).misses;
+        if (full(own)) { avoided.push(node); }
+        for (const p of peers) {
+            let answer: Vec<i64> | undefined = undefined;
+            try {
+                const body = pooledBytes(pool, p, { peer: id, tenant, uid: 0, gid: 0, method: SPACE, data: b"" });
+                let r = Codec.reader(body);
+                const total = r.int64();
+                const available = r.int64();
+                if (!r.bad && r.done()) { answer = [total, available]; }
+            } catch { /* no answer from this node: answer stays undefined */ }
+            if (answer !== undefined) {
+                misses.set(p.backend.node, 0); if (full(answer)) { avoided.push(p.backend.node); }
+            }
+            else {
+                let missed: i64 = 1;
+                const n = misses.get(p.backend.node);
+                if (n !== undefined) { missed = n + 1; }
+                misses.set(p.backend.node, missed);
+                if (missed >= DOWN_MISSES) { avoided.push(p.backend.node); }
+            }
+        }
+        Memory.store(avoid, { nodes: avoided, misses, probed: Task.now() }); return 0;
+    });
+}

@@ -1,0 +1,1144 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/delta: the gated delta rule on a GPU: its causal convolution, its state a slot, and the replay of a
+// step's kept drafts.
+import {GROUP, roundUp} from "../quant.vok";
+import {loadQuad} from "../netops/rows.vok";
+import * as K from "@vok/hw/kernel";
+import {Kernel} from "@vok/hw/kernel";
+import {} from "../tensor/kops.vok";
+import {gets} from "./gemm.vok";
+import {loadI64, segmentOf} from "./kv.vok";
+import {Arch} from "./shape.vok";
+import {deltaTerms} from "./state.vok";
+
+/** Arch.keyHead in a kernel. */
+function keyHead(k: mut Kernel, a: Arch, h: i64): i64 {
+    return a.vInterleaved ? k.urem(h, k.long(a.kHeads)) : k.udiv(h, k.long(a.vHeads / a.kHeads));
+}
+
+/** The convolution's input of channel ch in row r of p (rows of nIn): the channel itself, or for a short convolution
+ * (LFM2) B times x. */
+function convInput(k: mut Kernel, a: Arch, p: i64, nIn: i64, r: i64, ch: i64): i64 {
+    const at = k.add(k.mul(r, k.long(nIn)), ch);
+    if (!a.shortConv()) { return k.load(p, at); }
+    return k.mul(k.load(p, at), k.load(p, k.add(at, k.long(2 * a.dim))));
+}
+/** The convolution's output s of channel ch in row r: silu, or for a short convolution C times it. */
+function convOutput(k: mut Kernel, a: Arch, p: i64, nIn: i64, r: i64, ch: i64, s: i64): i64 {
+    if (!a.shortConv()) { return k.silu(s); }
+    return k.mul(k.load(p, k.add(k.add(k.mul(r, k.long(nIn)), ch), k.long(a.dim))), s);
+}
+// Own path: the gated delta rule keeps a state per slot and replays a step's kept drafts; no shared op does that.
+/** The first draft row of sequence sg of a step in recurrent layer `layer` of W_DRAFT_CONV and W_DRAFT_DELTA: a layer
+ * holds `rows` draft rows (wantedRows), the step's drafts one sequence after the other (a slot's own 32 rows a layer
+ * took 1.1 GB at 8 slots). Engine.accept replays a slot's drafts from the same row (Engine.draft.bases). */
+function draftBase(k: mut Kernel, segs: i64, sg: i64, layer: i64, rows: i64): i64 {
+    let base = k.variable(k.mul(layer, rows));
+    const j = k.repeat(k.long(0), sg, k.long(1));
+    k.set(base, k.add(k.get(base), loadI64(k, segs, k.add(k.mul(j, k.long(4)), k.long(3)))));
+    k.next();
+    return k.get(base);
+}
+/** A looped model's convolution (Arch.loop) of the state's channels [from, from + width) over rows of p (rows of
+ * nIn, the channels first): taps w ([width, taps], the oldest first); with `dynamic` (a full attention layer's keys
+ * or values) each row's taps of its kv head added, from p after the channels (by lag, the newest first). Each output is
+ * (x + the sum) over sqrt(taps + 1), or sqrt(2 taps + 1) with dynamic taps, into c at r stride + at; with `adds`,
+ * added to the value of buffer base there (the stream: a sublayer's output joins it in the same launch). */
+export type ConvSpan = { from: i64; width: i64; dynamic: bool; stride: i64; at: i64; adds: bool; };
+/** Thread (sequence, channel): the causal convolution of the channel over the sequence's rows of p (rows of nIn)
+ * after its last inputs (kept in hist for the layer), then silu (convInput, convOutput), into c (rows of the convolution's width). The last
+ * inputs kept are those up to the sequence's stop row; its drafts' inputs go to drafts (draftBase),
+ * for replayConvKernel. */
+export function convKernel(a: Arch, nIn: i64, layers: i64, span?: ConvSpan): Kernel {
+    let k = K.kernel("conv", 256);
+    const c = k.buffer("c", K.E_F32); const hist = k.buffer("hist", K.E_F32); const p = k.buffer("p", K.E_F32);
+    const w = k.buffer("w", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32);
+    const drafts = k.buffer("drafts", K.E_F32);
+    const adds = span !== undefined && span.adds; const stream = adds ? k.buffer("base", K.E_F32) : -1;
+    const count = k.scalar("count"); const layer = k.scalar("layer"); const depth = k.scalar("depth");
+    const cd = a.convDim(); const taps = a.conv; const width = span !== undefined ? span.width : cd;
+    const i = k.global();
+    k.when(k.lt(i, k.mul(count, k.long(width))));
+    const sg = k.udiv(i, k.long(width)); const own = k.urem(i, k.long(width));
+    const ch = span !== undefined ? k.add(own, k.long(span.from)) : own;
+    const seg = segmentOf(k, segs, sg);
+    const base = draftBase(k, segs, sg, layer, depth);
+    const sl = k.add(k.mul(seg.slot, k.long(layers)), layer);
+    const hAt = k.add(k.mul(k.mul(sl, k.long(taps - 1)), k.long(cd)), ch);
+    let h: Vec<i64> = []; let wv: Vec<i64> = [];
+    for (const j of range(0, taps - 1)) { h.push(k.variable(k.load(hist, k.add(hAt, k.long(j * cd))))); }
+    for (const j of range(0, taps)) { wv.push(k.load(w, k.add(k.mul(own, k.long(taps)), k.long(j)))); }
+    const r = k.repeat(seg.first, k.add(seg.first, seg.rows), k.long(1));
+    const x = span !== undefined ? k.load(p, k.add(k.mul(r, k.long(nIn)), own)) : convInput(k, a, p, nIn, r, ch);
+    if (span !== undefined) {
+        const sp = span; let tw = wv;
+        if (sp.dynamic) {
+            const head = k.udiv(own, k.long(sp.width / a.kv));
+            const at = k.add(k.mul(r, k.long(nIn)), k.add(k.long(sp.width), k.mul(head, k.long(taps))));
+            for (const j of range(0, taps)) { tw[j] = k.add(wv[j], k.load(p, k.add(at, k.long(taps - 1 - j)))); }
+        }
+        let s = k.add(x, k.mul(tw[taps - 1], x));
+        for (const j of range(0, taps - 1)) { s = k.fma(tw[j], k.get(h[j]), s); }
+        const scale = 1.0 / Math.sqrt(f64(sp.dynamic ? 2 * taps + 1 : taps + 1));
+        const to = k.add(k.mul(r, k.long(sp.stride)), k.add(own, k.long(sp.at)));
+        const out = k.mul(s, k.float(scale));
+        k.store(c, to, adds ? k.add(k.load(stream, to), out) : out);
+    } else {
+        let s = k.mul(wv[taps - 1], x);
+        for (const j of range(0, taps - 1)) { s = k.fma(wv[j], k.get(h[j]), s); }
+        k.store(c, k.add(k.mul(r, k.long(cd)), ch), convOutput(k, a, p, nIn, r, ch, s));
+    }
+    for (const j of range(0, taps - 2)) { k.set(h[j], k.get(h[j + 1])); }
+    k.set(h[taps - 2], x);
+    const at = k.sub(r, seg.first);
+    k.when(k.eq(at, seg.stop));
+    for (const j of range(0, taps - 1)) { k.store(hist, k.add(hAt, k.long(j * cd)), k.get(h[j])); }
+    k.end();
+    k.when(k.gt(at, seg.stop));
+    k.store(drafts, k.add(k.mul(k.add(base, k.sub(k.sub(at, seg.stop), k.long(1))), k.long(cd)), ch), x);
+    k.end();
+    k.next();
+    k.end();
+    return k;
+}
+/** Rows of one channel a convRowsKernel thread takes. */
+export const CONV_ROWS: i64 = 8;
+/** convKernel's outputs and drafts with a thread a (CONV_ROWS rows, channel) — or 4 channels per thread via 8B BF16
+ * vector loads when `halfP` and `!shortConv`, with a fast path when `count === 1`. */
+export function convRowsKernel(a: Arch, nIn: i64, layers: i64, halfP: bool = false): Kernel {
+    const cd = a.convDim(); const taps = a.conv; const span = CONV_ROWS + taps - 1;
+    const vec4 = !a.shortConv() && halfP && cd % 4 === 0 && nIn % 4 === 0;
+    let k = K.kernel("convrows", 256);
+    const elem = halfP ? K.E_BF16 : K.E_F32;
+    const c = k.buffer("c", elem); const hist = k.buffer("hist", K.E_F32); const p = k.buffer("p", elem);
+    const w = k.buffer("w", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32);
+    const drafts = k.buffer("drafts", K.E_F32);
+    const count = k.scalar("count"); const layer = k.scalar("layer"); const depth = k.scalar("depth");
+    const n = k.scalar("n");
+    const i = k.global();
+    const blocks = k.udiv(k.add(n, k.long(CONV_ROWS - 1)), k.long(CONV_ROWS));
+    if (vec4) {
+        const cd4 = cd / 4;
+        k.when(k.lt(i, k.mul(blocks, k.long(cd4))));
+        const r0 = k.mul(k.udiv(i, k.long(cd4)), k.long(CONV_ROWS));
+        const ch = k.mul(k.urem(i, k.long(cd4)), k.long(4));
+        let wt: Vec<Vec<i64>> = [];
+        for (const q of range(0, 4)) {
+            const w4 = k.load4(w, k.mul(k.add(ch, k.long(q)), k.long(taps)), k.truth(true));
+            let rowW: Vec<i64> = [];
+            for (const j of range(0, taps)) { rowW.push(j < 4 ? k.lane(w4, j) : k.load(w, k.add(k.mul(k.add(ch, k.long(q)), k.long(taps)), k.long(j)))); }
+            wt.push(rowW);
+        }
+        let pv: Vec<Vec<i64>> = [];
+        for (const j of range(0, span)) {
+            const row = k.add(r0, k.long(j - (taps - 1)));
+            const ok = k.both(k.ge(row, k.long(0)), k.lt(row, n));
+            pv.push(loadQuad(k, p, k.add(k.mul(k.select(ok, row, k.long(0)), k.long(nIn)), ch), true, ok));
+        }
+        for (const t of range(0, CONV_ROWS)) {
+            const r = k.add(r0, k.long(t));
+            k.when(k.lt(r, n));
+            let found = k.variable(k.long(0));
+            k.when(k.gt(count, k.long(1)));
+            const sg = k.repeat(k.long(1), count, k.long(1));
+            k.when(k.ge(r, loadI64(k, segs, k.add(k.mul(sg, k.long(4)), k.long(1))))); k.set(found, sg); k.end();
+            k.next();
+            k.end();
+            const seg = segmentOf(k, segs, k.get(found));
+            const sl = k.add(k.mul(seg.slot, k.long(layers)), layer);
+            const hAt = k.add(k.mul(k.mul(sl, k.long(taps - 1)), k.long(cd)), ch);
+            const at = k.sub(r, seg.first);
+            let outs: Vec<i64> = [];
+            for (const q of range(0, 4)) { outs.push(k.variable(k.float(0.0))); }
+            for (const j of range(0, taps)) {
+                const d = k.add(at, k.long(j - (taps - 1)));
+                const pre = k.lt(d, k.long(0));
+                const hRow = k.add(hAt, k.mul(k.select(pre, k.add(d, k.long(taps - 1)), k.long(0)), k.long(cd)));
+                const hv = k.load4(hist, hRow, pre);
+                for (const q of range(0, 4)) {
+                    const vq = k.select(pre, k.lane(hv, q), pv[t + j][q]);
+                    k.set(outs[q], k.fma(wt[q][j], vq, k.get(outs[q])));
+                }
+            }
+            const cAt = k.add(k.mul(r, k.long(cd)), ch);
+            k.store2(c, cAt, k.silu(k.get(outs[0])), k.silu(k.get(outs[1])));
+            k.store2(c, k.add(cAt, k.long(2)), k.silu(k.get(outs[2])), k.silu(k.get(outs[3])));
+            k.when(k.gt(at, seg.stop));
+            const base = draftBase(k, segs, k.get(found), layer, depth);
+            const dAt = k.add(k.mul(k.add(base, k.sub(k.sub(at, seg.stop), k.long(1))), k.long(cd)), ch);
+            const cur = pv[t + taps - 1];
+            k.store2(drafts, dAt, cur[0], cur[1]); k.store2(drafts, k.add(dAt, k.long(2)), cur[2], cur[3]);
+            k.end();
+            k.end();
+        }
+        k.end();
+        return k;
+    }
+    k.when(k.lt(i, k.mul(blocks, k.long(cd))));
+    const r0 = k.mul(k.udiv(i, k.long(cd)), k.long(CONV_ROWS)); const ch = k.urem(i, k.long(cd));
+    let wt: Vec<i64> = [];
+    for (const j of range(0, taps)) { wt.push(k.load(w, k.add(k.mul(ch, k.long(taps)), k.long(j)))); }
+    // p's rows r0 - taps + 1 to r0 + CONV_ROWS - 1 (rows outside 0 to n - 1 read row 0; no row takes them).
+    let pv: Vec<i64> = [];
+    for (const j of range(0, span)) {
+        const row = k.add(r0, k.long(j - (taps - 1)));
+        const ok = k.both(k.ge(row, k.long(0)), k.lt(row, n));
+        pv.push(convInput(k, a, p, nIn, k.select(ok, row, k.long(0)), ch));
+    }
+    for (const t of range(0, CONV_ROWS)) {
+        const r = k.add(r0, k.long(t));
+        k.when(k.lt(r, n));
+        // The sequence of row r.
+        let found = k.variable(k.long(0));
+        k.when(k.gt(count, k.long(1)));
+        const sg = k.repeat(k.long(1), count, k.long(1));
+        k.when(k.ge(r, loadI64(k, segs, k.add(k.mul(sg, k.long(4)), k.long(1))))); k.set(found, sg); k.end();
+        k.next();
+        k.end();
+        const seg = segmentOf(k, segs, k.get(found));
+        const sl = k.add(k.mul(seg.slot, k.long(layers)), layer);
+        const hAt = k.add(k.mul(k.mul(sl, k.long(taps - 1)), k.long(cd)), ch);
+        const at = k.sub(r, seg.first);
+        let sum = k.float(0.0);
+        for (const j of range(0, taps)) {
+            const d = k.add(at, k.long(j - (taps - 1)));
+            // Before the sequence's first row the input is its kept one.
+            const v = k.variable(pv[t + j]);
+            k.when(k.lt(d, k.long(0)));
+            k.set(v, k.load(hist, k.add(hAt, k.mul(k.add(d, k.long(taps - 1)), k.long(cd)))));
+            k.end();
+            sum = k.fma(wt[j], k.get(v), sum);
+        }
+        k.store(c, k.add(k.mul(r, k.long(cd)), ch), convOutput(k, a, p, nIn, r, ch, sum));
+        k.when(k.gt(at, seg.stop));
+        const base = draftBase(k, segs, k.get(found), layer, depth);
+        k.store(
+            drafts, k.add(k.mul(k.add(base, k.sub(k.sub(at, seg.stop), k.long(1))), k.long(cd)), ch), pv[t + taps - 1]
+        );
+        k.end();
+        k.end();
+    }
+    k.end();
+    return k;
+}
+/** Thread (sequence, channel) after convRowsKernel: the sequence's last inputs up to its stop row into hist. */
+export function convKeptKernel(a: Arch, nIn: i64, layers: i64, halfP: bool = false, snapshot: bool = false): Kernel {
+    let k = K.kernel("convkept", 256);
+    const hist = k.buffer("hist", K.E_F32); const p = k.buffer("p", halfP ? K.E_BF16 : K.E_F32); const segs = k.buffer("segs", K.E_F32);
+    const saved = snapshot ? k.buffer("saved", K.E_F32) : -1;
+    const count = k.scalar("count"); const layer = k.scalar("layer");
+    if (snapshot) {
+        const cut = k.scalar("cut"); const cd = a.convDim(); const taps = a.conv - 1;
+        const ch = k.global();
+        k.when(k.lt(ch, k.long(cd)));
+        for (const j of range(0, taps)) {
+            const row = k.sub(cut, k.long(taps - j));
+            const to = k.add(k.mul(layer, k.long(taps * cd)), k.add(ch, k.long(j * cd)));
+            k.store(saved, to, convInput(k, a, p, nIn, row, ch));
+        }
+        k.end();
+    }
+    commitChannel(k, a, nIn, layers, hist, p, segs, count, layer, k.global());
+    return k;
+}
+/** One writer per sequence and channel, after every partition read the old history. */
+function commitChannel(
+    k: mut Kernel, a: Arch, nIn: i64, layers: i64, hist: i64, p: i64, segs: i64, count: i64, layer: i64, i: i64
+): void {
+    const cd = a.convDim(); const taps = a.conv;
+    k.when(k.lt(i, k.mul(count, k.long(cd))));
+    const seg = segmentOf(k, segs, k.udiv(i, k.long(cd))); const ch = k.urem(i, k.long(cd));
+    const sl = k.add(k.mul(seg.slot, k.long(layers)), layer);
+    const hAt = k.add(k.mul(k.mul(sl, k.long(taps - 1)), k.long(cd)), ch);
+    let h: Vec<i64> = [];
+    for (const j of range(0, taps - 1)) {
+        const d = k.add(seg.stop, k.long(j - (taps - 2)));
+        const own = k.ge(d, k.long(0));
+        const row = k.add(seg.first, k.select(own, d, k.long(0)));
+        // Both sides of the select load: the history side stays in the slot's own rows where the row is its own.
+        const kept = k.add(hAt, k.mul(k.select(own, k.long(0), k.add(d, k.long(taps - 1))), k.long(cd)));
+        h.push(k.select(own, convInput(k, a, p, nIn, row, ch), k.load(hist, kept)));
+    }
+    for (const j of range(0, taps - 1)) { k.store(hist, k.add(hAt, k.long(j * cd)), h[j]); }
+    k.end();
+}
+/** Thread (item, layer, channel): each item's slot's last convolution inputs after its first `kept` drafts of the last
+ * step; `items` holds `[slot, kept, base]` triples for `count` slots so concurrent batches replay in one launch. */
+export function replayConvKernel(a: Arch, layers: i64): Kernel {
+    let k = K.kernel("replayconv", 256);
+    const hist = k.buffer("hist", K.E_F32); const drafts = k.buffer("drafts", K.E_F32);
+    const items = k.buffer("items", K.E_F32);
+    const depth = k.scalar("depth"); const count = k.scalar("count");
+    const cd = a.convDim(); const taps = a.conv; const perItem = layers * cd;
+    const i = k.global();
+    k.when(k.lt(i, k.mul(count, k.long(perItem))));
+    const item = k.udiv(i, k.long(perItem)); const rem = k.urem(i, k.long(perItem));
+    const l = k.udiv(rem, k.long(cd)); const ch = k.urem(rem, k.long(cd));
+    const slot = loadI64(k, items, k.mul(item, k.long(3)));
+    const kept = loadI64(k, items, k.add(k.mul(item, k.long(3)), k.long(1)));
+    const base = loadI64(k, items, k.add(k.mul(item, k.long(3)), k.long(2)));
+    const sl = k.add(k.mul(slot, k.long(layers)), l); const first = k.add(k.mul(l, depth), base);
+    const hAt = k.add(k.mul(k.mul(sl, k.long(taps - 1)), k.long(cd)), ch);
+    let h: Vec<i64> = [];
+    for (const j of range(0, taps - 1)) { h.push(k.variable(k.load(hist, k.add(hAt, k.long(j * cd))))); }
+    const d = k.repeat(k.long(0), kept, k.long(1));
+    for (const j of range(0, taps - 2)) { k.set(h[j], k.get(h[j + 1])); }
+    k.set(h[taps - 2], k.load(drafts, k.add(k.mul(k.add(first, d), k.long(cd)), ch)));
+    k.next();
+    for (const j of range(0, taps - 1)) { k.store(hist, k.add(hAt, k.long(j * cd)), k.get(h[j])); }
+    k.end();
+    return k;
+}
+/** Save draft inputs past the accepted prefix. All workgroups must see the same
+ * history until the kernel completes. The next launch commits it. */
+function convSaveDraft(
+    k: mut Kernel, convDrafts: i64, base: i64, at: i64, stop: i64, cd: i64,
+    warp: i64, writeQk: i64, chs: Vec<i64>, xRaw: Vec<i64>
+): void {
+    k.when(k.gt(at, stop));
+    const cAt = k.mul(k.add(base, k.sub(k.sub(at, stop), k.long(1))), k.long(cd));
+    k.when(k.eq(warp, k.long(0))); k.store(convDrafts, k.add(cAt, chs[2]), xRaw[2]); k.end();
+    k.when(writeQk);
+    for (const ci of range(0, 2)) { k.store(convDrafts, k.add(cAt, chs[ci]), xRaw[ci]); }
+    k.end();
+    k.end();
+}
+/** Advances one channel's causal conv state `h[0..taps-2]` with new input `x` and weights `wt[0..taps-1]`, returning silu(sum). */
+function convStep(k: mut Kernel, h: Vec<i64>, wt: Vec<i64>, x: i64): i64 {
+    const taps = wt.length;
+    let s = k.mul(wt[taps - 1], x);
+    for (const j of range(0, taps - 1)) { s = k.fma(wt[j], k.get(h[j]), s); }
+    for (const j of range(0, taps - 2)) { k.set(h[j], k.get(h[j + 1])); }
+    k.set(h[taps - 2], x);
+    return k.silu(s);
+}
+/** 4-warp (128-thread) fused causal conv + gated delta rule for decode (`!chunkedDelta`, `!shortConv`):
+ * eliminates convKernel (30 launches/step + W_C traffic), quarters per-thread state registers (128 -> 32) and cuts conv
+ * channels per thread (5 -> 3) for 2x occupancy, 2x MLP, and zero spilling on Blackwell. Each warp owns 32 rows of S. */
+export function deltaConvKernel(a: Arch, nIn: i64, layers: i64, pdl: bool = false): Kernel {
+    const kd = a.kDim; const vd = a.vDim; const cd = a.convDim(); const taps = a.conv; const terms = deltaTerms(a);
+    const partK = kd / 4;
+    assert(kd === 4 * DELTA_COLUMNS && vd % DELTA_COLUMNS === 0 && !a.shortConv());
+    let k = K.kernel("deltaconv", 4 * DELTA_COLUMNS);
+    const y = k.buffer("y", K.E_F32); const state = k.buffer("state", K.E_BF16);
+    const hist = k.buffer("hist", K.E_F32); const p = k.buffer("p", K.E_F32); const cw = k.buffer("cw", K.E_F32);
+    const decay = k.buffer("decay", K.E_F32); const dt = k.buffer("dt", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32); const drafts = k.buffer("drafts", K.E_F32);
+    const convDrafts = k.buffer("convDrafts", K.E_F32);
+    const layer = k.scalar("layer"); const depth = k.scalar("depth");
+    const qs = k.workgroup(K.E_F32, kd); const ks = k.workgroup(K.E_F32, kd);
+    const red = k.workgroup(K.E_F32, 8); const redV = k.workgroup(K.E_F32, 4 * DELTA_COLUMNS);
+    // A warp can publish output before its peers finish reading the K reduction.
+    const redOut = k.workgroup(K.E_F32, 4 * DELTA_COLUMNS);
+    const parts = vd / DELTA_COLUMNS; const bAt = cd + a.vHeads * vd; const per = a.vHeads / a.kHeads;
+    const b = k.gid(); const tid = k.tid(); const warp = k.ushr(tid, k.long(5)); const lane = k.and(tid, k.long(31));
+    if (pdl) { k.awaitGrid(); }
+    const sg = k.udiv(b, k.long(a.vHeads * parts)); const hp = k.urem(b, k.long(a.vHeads * parts));
+    const h = k.udiv(hp, k.long(parts)); const part = k.urem(hp, k.long(parts));
+    const kh = keyHead(k, a, h);
+    const j = k.add(k.mul(part, k.long(DELTA_COLUMNS)), lane);
+    const keys = a.vInterleaved ? k.lt(h, k.long(a.kHeads)) : k.eq(k.urem(h, k.long(per)), k.long(0));
+    const writeQk = k.both(k.eq(part, k.long(0)), keys);
+    const seg = segmentOf(k, segs, sg); const first = seg.first; const end = k.add(first, seg.rows);
+    const base = draftBase(k, segs, sg, layer, depth);
+    const sl = k.add(k.mul(seg.slot, k.long(layers)), layer);
+    const sBase = k.add(k.mul(k.add(k.mul(sl, k.long(a.vHeads)), h), k.long(kd * vd)), k.add(k.mul(k.mul(warp, k.long(partK)), k.long(vd)), j));
+    let s: Vec<i64> = [];
+    for (const i of range(0, partK)) { s.push(k.variable(k.load(state, k.add(sBase, k.long(i * vd))))); }
+    const A = k.load(decay, h); const bias = k.load(dt, h);
+    const hBase = k.mul(k.mul(sl, k.long(taps - 1)), k.long(cd));
+    const chOff = k.add(k.mul(warp, k.long(partK)), lane);
+    const qCh = k.add(k.mul(kh, k.long(kd)), chOff);
+    const kCh = k.add(k.long(a.kHeads * kd), qCh);
+    const vCh = k.add(k.long(2 * a.kHeads * kd), k.add(k.mul(h, k.long(vd)), j));
+    const chs = [qCh, kCh, vCh];
+    let hs: Vec<Vec<i64>> = []; let wts: Vec<Vec<i64>> = [];
+    for (const ci of range(0, 3)) {
+        let hv: Vec<i64> = []; let wv: Vec<i64> = [];
+        for (const t of range(0, taps - 1)) { hv.push(k.variable(k.load(hist, k.add(hBase, k.add(k.long(t * cd), chs[ci]))))); }
+        for (const t of range(0, taps)) { wv.push(k.load(cw, k.add(k.mul(chs[ci], k.long(taps)), k.long(t)))); }
+        hs.push(hv); wts.push(wv);
+    }
+    const r = k.repeat(first, end, k.long(1));
+    const pr = k.mul(r, k.long(nIn));
+    let xRaw: Vec<i64> = []; let cOut: Vec<i64> = [];
+    for (const ci of range(0, 3)) {
+        const xv = k.load(p, k.add(pr, chs[ci]));
+        xRaw.push(xv); cOut.push(convStep(k, hs[ci], wts[ci], xv));
+    }
+    const at = k.sub(r, first);
+    convSaveDraft(k, convDrafts, base, at, seg.stop, cd, warp, writeQk, chs, xRaw);
+    const qqW = k.warpSum(k.mul(cOut[0], cOut[0]));
+    const kkW = k.warpSum(k.mul(cOut[1], cOut[1]));
+    k.when(k.eq(lane, k.long(0)));
+    k.sstore(red, warp, qqW); k.sstore(red, k.add(warp, k.long(4)), kkW);
+    k.end();
+    k.barrier();
+    const qTot = k.add(k.add(k.sload(red, k.long(0)), k.sload(red, k.long(1))), k.add(k.sload(red, k.long(2)), k.sload(red, k.long(3))));
+    const kTot = k.add(k.add(k.sload(red, k.long(4)), k.sload(red, k.long(5))), k.add(k.sload(red, k.long(6)), k.sload(red, k.long(7))));
+    const qn = k.div(k.float(1.0 / sqrt(f64(kd))), k.sqrt(k.add(qTot, k.float(1.0e-6))));
+    const kn = k.div(k.float(1.0), k.sqrt(k.add(kTot, k.float(1.0e-6))));
+    const knv = k.mul(cOut[1], kn);
+    k.sstore(qs, chOff, k.mul(cOut[0], qn));
+    k.sstore(ks, chOff, knv);
+    k.barrier();
+    const beta = k.sigmoid(k.load(p, k.add(pr, k.add(k.long(bAt), h))));
+    const xa = k.add(k.load(p, k.add(pr, k.add(k.long(bAt + a.vHeads), h))), bias);
+    const soft = k.select(k.gt(xa, k.float(20.0)), xa, k.log(k.add(k.float(1.0), k.exp(xa))));
+    const g = k.exp(k.mul(A, soft));
+    const kOff = k.mul(warp, k.long(partK));
+    let kv = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+    for (const q4 of range(0, partK / 4)) {
+        const kv4 = k.sload4(ks, k.add(kOff, k.long(4 * q4)));
+        for (const u of range(0, 4)) { kv[u] = k.fma(k.get(s[4 * q4 + u]), k.lane(kv4, u), kv[u]); }
+    }
+    k.sstore(redV, k.add(k.mul(warp, k.long(32)), lane), k.add(k.add(kv[0], kv[1]), k.add(kv[2], kv[3])));
+    k.barrier();
+    const kvAll = k.add(
+        k.add(k.sload(redV, lane), k.sload(redV, k.add(lane, k.long(32)))),
+        k.add(k.sload(redV, k.add(lane, k.long(64))), k.sload(redV, k.add(lane, k.long(96))))
+    );
+    const delta = k.mul(k.sub(cOut[2], k.mul(g, kvAll)), beta);
+    let o = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+    for (const q4 of range(0, partK / 4)) {
+        const kv4 = k.sload4(ks, k.add(kOff, k.long(4 * q4)));
+        const qv4 = k.sload4(qs, k.add(kOff, k.long(4 * q4)));
+        for (const u of range(0, 4)) {
+            const idx = 4 * q4 + u;
+            const si = k.fma(k.get(s[idx]), g, k.mul(k.lane(kv4, u), delta));
+            k.set(s[idx], k.roundTo(K.E_BF16, si));
+            o[u] = k.fma(si, k.lane(qv4, u), o[u]);
+        }
+    }
+    const oPart = k.add(k.add(o[0], o[1]), k.add(o[2], o[3]));
+    k.sstore(redOut, k.add(k.mul(warp, k.long(32)), lane), oPart);
+    k.barrier();
+    k.when(k.eq(warp, k.long(0)));
+    const oAll = k.add(
+        k.add(oPart, k.sload(redOut, k.add(lane, k.long(32)))),
+        k.add(k.sload(redOut, k.add(lane, k.long(64))), k.sload(redOut, k.add(lane, k.long(96))))
+    );
+    k.store(y, k.add(k.mul(r, k.long(a.vHeads * vd)), k.add(k.mul(h, k.long(vd)), j)), oAll);
+    k.end();
+    k.when(k.eq(at, seg.stop));
+    for (const i of range(0, partK)) { k.store(state, k.add(sBase, k.long(i * vd)), k.get(s[i])); }
+    k.end();
+    k.when(k.gt(at, seg.stop));
+    const tAt = k.mul(k.add(k.mul(k.add(base, k.sub(k.sub(at, seg.stop), k.long(1))), k.long(a.vHeads)), h), k.long(terms));
+    k.when(k.eq(warp, k.long(0)));
+    k.store(drafts, k.add(tAt, k.add(k.long(kd), j)), cOut[2]);
+    k.when(k.eq(j, k.long(0)));
+    k.store(drafts, k.add(tAt, k.long(kd + vd)), g);
+    k.store(drafts, k.add(tAt, k.long(kd + vd + 1)), beta);
+    k.end();
+    k.end();
+    k.when(k.eq(part, k.long(0)));
+    k.store(drafts, k.add(tAt, chOff), knv);
+    k.end();
+    k.end();
+    k.barrier();
+    k.next();
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** Columns of a delta rule state a workgroup of deltaKernel holds: one warp, a column a thread. */
+export const DELTA_COLUMNS: i64 = 32;
+/** Workgroup (sequence, value head, part), thread j the state's column DELTA_COLUMNS part + j in registers: the gated
+ * delta rule over the sequence's rows, each row's output (before its norm) into y (rows of value heads x vDim), for
+ * gatedNormKernel. A row's inputs load while the row before runs. The state kept is the one after the sequence's stop
+ * row; its drafts' terms go to drafts (draftBase), for replayDeltaKernel. */
+export function deltaKernel(a: Arch, nIn: i64, layers: i64): Kernel {
+    const kd = a.kDim;
+    const vd = a.vDim;
+    const cd = a.convDim();
+    const terms = deltaTerms(a);
+    assert(kd === 4 * DELTA_COLUMNS && vd % DELTA_COLUMNS === 0);
+    let k = K.kernel("delta", DELTA_COLUMNS);
+    const y = k.buffer("y", K.E_F32);
+    const state = k.buffer("state", K.E_BF16);
+    const c = k.buffer("c", K.E_F32);
+    const p = k.buffer("p", K.E_F32);
+    const decay = k.buffer("decay", K.E_F32);
+    const dt = k.buffer("dt", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32);
+    const drafts = k.buffer("drafts", K.E_F32);
+    const layer = k.scalar("layer"); const depth = k.scalar("depth");
+    const qs = k.workgroup(K.E_F32, kd); const ks = k.workgroup(K.E_F32, kd);
+    const parts = vd / DELTA_COLUMNS; const bAt = cd + a.vHeads * vd;
+    const b = k.gid(); const lane = k.tid();
+    const sg = k.udiv(b, k.long(a.vHeads * parts)); const hp = k.urem(b, k.long(a.vHeads * parts));
+    const h = k.udiv(hp, k.long(parts)); const kh = keyHead(k, a, h);
+    const j = k.add(k.mul(k.urem(hp, k.long(parts)), k.long(DELTA_COLUMNS)), lane);
+    const seg = segmentOf(k, segs, sg); const first = seg.first; const end = k.add(first, seg.rows);
+    const base = draftBase(k, segs, sg, layer, depth);
+    const sl = k.add(k.mul(seg.slot, k.long(layers)), layer);
+    const sAt = k.add(k.mul(k.add(k.mul(sl, k.long(a.vHeads)), h), k.long(kd * vd)), j);
+    let s: Vec<i64> = [];
+    for (const i of range(0, kd)) { s.push(k.variable(k.load(state, k.add(sAt, k.long(i * vd))))); }
+    const A = k.load(decay, h); const bias = k.load(dt, h);
+    const four = k.mul(lane, k.long(4));
+    let l: DeltaLoads = { c: c, p: p, cd: cd, nIn: nIn, q: k.add(
+        k.mul(kh, k.long(kd)), four
+    ), k: k.add(
+        k.long(a.kHeads * kd), k.add(k.mul(kh, k.long(kd)), four)
+    ),
+        v: k.add(k.long(2 * a.kHeads * kd), k.add(k.mul(h, k.long(vd)), j)),
+        b: k.add(k.long(bAt), h),
+        a: k.add(k.long(bAt + a.vHeads), h),
+        held: [] };
+    for (const i of range(0, 11)) { l.held.push(k.variable(k.float(0.0))); }
+    deltaFetch(k, l, first, k.lt(first, end));
+    const r = k.repeat(first, end, k.long(1));
+    const row = gets(k, l.held);
+    const after = k.add(r, k.long(1));
+    deltaFetch(k, l, after, k.lt(after, end));
+    let qq = k.float(0.0); let kk = k.float(0.0);
+    for (const i of range(0, 4)) { qq = k.fma(row[i], row[i], qq); kk = k.fma(row[4 + i], row[4 + i], kk); }
+    const qn = k.div(k.float(1.0 / sqrt(f64(kd))), k.sqrt(k.add(k.warpSum(qq), k.float(1.0e-6))));
+    const kn = k.div(k.float(1.0), k.sqrt(k.add(k.warpSum(kk), k.float(1.0e-6))));
+    let kNormed: Vec<i64> = [];
+    for (const i of range(0, 4)) {
+        kNormed.push(k.mul(row[4 + i], kn));
+        k.sstore(qs, k.add(four, k.long(i)), k.mul(row[i], qn)); k.sstore(ks, k.add(four, k.long(i)), kNormed[i]);
+    }
+    k.barrier();
+    const vj = row[8]; const beta = k.sigmoid(row[9]);
+    const xa = k.add(row[10], bias);
+    const soft = k.select(k.gt(xa, k.float(20.0)), xa, k.log(k.add(k.float(1.0), k.exp(xa))));
+    const g = k.exp(k.mul(A, soft));
+    k.store(
+        y, k.add(k.mul(r, k.long(a.vHeads * vd)), k.add(k.mul(h, k.long(vd)), j)), deltaRow(k, s, ks, qs, vj, g, beta)
+    );
+    const at = k.sub(r, first);
+    k.when(k.eq(at, seg.stop));
+    for (const i of range(0, kd)) { k.store(state, k.add(sAt, k.long(i * vd)), k.get(s[i])); }
+    k.end();
+    k.when(k.gt(at, seg.stop));
+    const tAt = k.mul(
+        k.add(k.mul(k.add(base, k.sub(k.sub(at, seg.stop), k.long(1))), k.long(a.vHeads)), h), k.long(terms)
+    );
+    k.store(drafts, k.add(tAt, k.add(k.long(kd), j)), vj);
+    k.when(k.lt(j, k.long(DELTA_COLUMNS)));
+    for (const i of range(0, 4)) { k.store(drafts, k.add(tAt, k.add(four, k.long(i))), kNormed[i]); }
+    k.when(k.eq(j, k.long(0)));
+    k.store(drafts, k.add(tAt, k.long(kd + vd)), g);
+    k.store(drafts, k.add(tAt, k.long(kd + vd + 1)), beta);
+    k.end();
+    k.end();
+    k.end();
+    // The next row's q and k go where this row's were read.
+    k.barrier();
+    k.next();
+    return k;
+}
+/** Rows of a chunk of the delta rule by chunks (deltaPrepKernel, deltaScanKernel). */
+export const DELTA_CHUNK: i64 = 32;
+/** Floats of a value head's terms of a row in deltaPrepKernel's output: W's row and U's row (BF16, kd and vd), its row
+ * of P (BF16, DELTA_CHUNK), then γ and γ_C / γ (F32), to 16 bytes. */
+function headFloats(a: Arch): i64 { return roundUp((a.kDim + a.vDim + DELTA_CHUNK) / 2 + 2, 4); }
+/** Floats of a row in deltaPrepKernel's output: per key head its normed query and key (BF16), then per value head its
+ * terms (headFloats). It sits in W_SCRATCH, free from the layer's input product to its output product. */
+export function deltaChunkFloats(a: Arch): i64 { return a.kHeads * a.kDim + a.vHeads * headFloats(a); }
+/** A sequence's convolution inputs in a kernel: the step's rows of p (nIn floats from row `first`) and the slot's
+ * last inputs before the step (hist from `hAt`, rows of cd). */
+type ConvIn = { p: i64; hist: i64; nIn: i64; cd: i64; taps: i64; first: i64; hAt: i64 };
+/** The taps of channels ch to ch + 3 (w[c taps + j] at c taps + j of the result). */
+function convWeights(k: mut Kernel, w: i64, taps: i64, ch: i64): Vec<i64> {
+    let ws: Vec<i64> = [];
+    for (const j of range(0, 4 * taps)) { ws.push(k.load(w, k.add(k.mul(ch, k.long(taps)), k.long(j)))); }
+    return ws;
+}
+/** silu of the causal convolution of channels ch to ch + 3 at the sequence's row `at`, as convKernel computes it;
+ * rows before the sequence's first read hist. Zeros where `ok` is false. ch and nIn are multiples of 4. */
+function convFour(k: mut Kernel, c: ConvIn, at: i64, ok: i64, ch: i64, ws: Vec<i64>): Vec<i64> {
+    let sum = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+    for (const j of range(0, c.taps)) {
+        const d = k.add(at, k.long(j - (c.taps - 1)));
+        const own = k.ge(d, k.long(0));
+        const x = k.load4(
+            c.p, k.add(k.mul(k.add(c.first, k.select(own, d, k.long(0))), k.long(c.nIn)), ch), k.both(ok, own)
+        );
+        const kept = k.add(
+            c.hAt, k.add(k.mul(k.select(own, k.long(0), k.add(d, k.long(c.taps - 1))), k.long(c.cd)), ch)
+        );
+        const h = k.load4(c.hist, kept, k.both(ok, k.not(own)));
+        for (const i of range(0, 4)) { sum[i] = k.fma(ws[i * c.taps + j], k.add(k.lane(x, i), k.lane(h, i)), sum[i]); }
+    }
+    return [k.silu(sum[0]), k.silu(sum[1]), k.silu(sum[2]), k.silu(sum[3])];
+}
+/** The gated delta rule by chunks of DELTA_CHUNK rows (as FLA's chunk_gated_delta_rule), in two kernels. In a chunk,
+ * let g be the gates, γ_t their products from its start, K, Q, V the keys, queries and values, β the betas and S0 the
+ * state before it. The recurrence s = g s + k u with u = β (v - g s.k) gives (I + A) U = β (V - γ K S0), A_ti =
+ * β_t (γ_t / γ_i) k_t.k_i for i < t, so U = U' - W S0 with U' = T β V and W = T β γ K, T = (I + A)^-1. The outputs are
+ * γ Q S0 + P U, P_ti = (γ_t / γ_i) q_t.k_i for i <= t, and the state after the chunk is γ_C S0 + K^T ((γ_C / γ) U).
+ * deltaPrepKernel computes all that does not read S0 for every chunk at once; deltaScanKernel walks the chunks of a
+ * sequence with the state on the matrix cores alone. The walk took the step's time before: a warp solved each
+ * chunk's 32 rows in turn (Qwen3.8-27B, RTX 5090: 0.93 ms a layer of 2048 rows).
+ *
+ * Workgroup (sequence, chunk, value head) of deltaPrepKernel, 4 warps (chunk `chunk` of the sequence, none past its
+ * chunks; `chunks` is the grid stride): the chunk's normed queries and keys (key head's first value head) and its
+ * terms (headFloats) into `out` (deltaChunkFloats a row), and its drafts' terms to drafts as deltaKernel writes them.
+ * With `convolves` (Engine.fuse `conv`) it takes the convolution itself from p and hist (convFour), so no F32 copy of
+ * the convolution's rows goes through memory, and writes its drafts' inputs as convKernel does; convKeptKernel runs
+ * after it (it overwrites hist). It was slower on the RTX 5090 (16 ms against 13 ms with convRowsKernel at 2048 rows).
+ * Thread j solves column j of U' and of W, row by row in F32. Uses BF16 matrix loads, with kd and vd 128. */
+export function deltaPrepKernel(a: Arch, nIn: i64, layers: i64, convolves: bool = false, halfP: bool = false): Kernel {
+    const kd = a.kDim; const vd = a.vDim; const cd = a.convDim(); const per = a.vHeads / a.kHeads;
+    const terms = deltaTerms(a); const C = DELTA_CHUNK; const Z = deltaChunkFloats(a); const H = headFloats(a);
+    const KR = kd + 8; const VR = vd + 4; const F = C + 1;
+    assert(kd === 128 && vd === 128 && C === 32);
+    let k = K.kernel("deltaprep", 128);
+    const out = k.buffer("out", K.E_BF16); const outF = k.buffer("outF", K.E_F32);
+    // Without `convolves` the convolution's rows come in c (convRowsKernel).
+    const elem = halfP ? K.E_BF16 : K.E_F32;
+    const c = convolves ? -1 : k.buffer("c", elem); const hist = convolves ? k.buffer("hist", K.E_F32) : -1;
+    const p = k.buffer("p", elem); const cw = convolves ? k.buffer("w", K.E_F32) : -1;
+    const decay = k.buffer("decay", K.E_F32); const dt = k.buffer("dt", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32); const drafts = k.buffer("drafts", K.E_F32);
+    const convDrafts = convolves ? k.buffer("convDrafts", K.E_F32) : -1;
+    const layer = k.scalar("layer"); const depth = k.scalar("depth"); const most = k.scalar("chunks");
+    const qb = k.workgroup(K.E_BF16, C * KR); const kb = k.workgroup(K.E_BF16, C * KR);
+    const vs = k.workgroup(halfP ? K.E_BF16 : K.E_F32, C * VR); const as = k.workgroup(K.E_F32, C * F);
+    // Per row: log γ, then γ; β; γ_C / γ.
+    const ls = k.workgroup(K.E_F32, C); const gs = k.workgroup(K.E_F32, C);
+    const bs = k.workgroup(K.E_F32, C); const fs = k.workgroup(K.E_F32, C);
+    const bAt = cd + a.vHeads * vd;
+    const b = k.gid(); const tid = k.tid(); const w = k.udiv(tid, k.long(32)); const lane = k.urem(tid, k.long(32));
+    const each = k.mul(most, k.long(a.vHeads));
+    const sg = k.udiv(b, each); const rest = k.urem(b, each);
+    const chunk = k.udiv(rest, k.long(a.vHeads)); const h = k.urem(rest, k.long(a.vHeads));
+    const kh = keyHead(k, a, h);
+    const keys = a.vInterleaved ? k.lt(h, k.long(a.kHeads)) : k.eq(k.urem(h, k.long(per)), k.long(0));
+    const seg = segmentOf(k, segs, sg); const first = seg.first;
+    const draftAt = draftBase(k, segs, sg, layer, depth);
+    const A = k.load(decay, h); const bias = k.load(dt, h);
+    const four = k.mul(lane, k.long(4));
+    const qAt = k.add(k.mul(kh, k.long(kd)), four); const kAt = k.add(k.long(a.kHeads * kd), qAt);
+    const vAt = k.add(k.long(2 * a.kHeads * kd), k.add(k.mul(h, k.long(vd)), four));
+    const kept = k.add(seg.stop, k.long(1));
+    const before = k.udiv(k.add(kept, k.long(C - 1)), k.long(C));
+    const chunks = k.add(before, k.udiv(k.add(k.sub(seg.rows, kept), k.long(C - 1)), k.long(C)));
+    // Once where the chunk is one of the sequence's (the whole workgroup alike, so its barriers hold).
+    const ci = k.repeat(chunk, chunks, most);
+    const early = k.lt(ci, before);
+    const c0 = k.select(early, k.mul(ci, k.long(C)), k.add(kept, k.mul(k.sub(ci, before), k.long(C))));
+    const cn = k.min(k.long(C), k.sub(k.select(early, kept, seg.rows), c0));
+    const conv: ConvIn = {
+        p: p, hist: hist, nIn: nIn, cd: cd, taps: a.conv, first: first,
+        hAt: k.mul(k.mul(k.add(k.mul(seg.slot, k.long(layers)), layer), k.long(a.conv - 1)), k.long(cd))
+    };
+    const wq = convolves ? convWeights(k, cw, a.conv, qAt) : [];
+    const wk = convolves ? convWeights(k, cw, a.conv, kAt) : [];
+    const wv = convolves ? convWeights(k, cw, a.conv, vAt) : [];
+    // Warp w loads rows w, w + 4, ...: q, k and v convolved, β and log g; zeros past the chunk (hides DRAM latency across 8 rows).
+    let rows: Vec<Vec<i64>> = [];
+    for (const m of range(0, C / 4)) {
+        const t = k.add(w, k.long(4 * m)); const ok = k.lt(t, cn);
+        const row = k.select(ok, k.add(first, k.add(c0, t)), k.long(0));
+        const pr = k.mul(row, k.long(nIn)); const at = k.add(c0, t);
+        let qkv: Vec<i64> = [];
+        if (convolves) {
+            qkv = convFour(k, conv, at, ok, qAt, wq).concat(convFour(k, conv, at, ok, kAt, wk))
+                .concat(convFour(k, conv, at, ok, vAt, wv));
+        } else {
+            const cr = k.mul(row, k.long(cd));
+            for (const from of [qAt, kAt, vAt]) {
+                if (halfP) {
+                    const q4 = loadQuad(k, c, k.add(cr, from), true, ok);
+                    for (const i of range(0, 4)) { qkv.push(q4[i]); }
+                } else {
+                    const four4 = k.load4(c, k.add(cr, from), ok);
+                    for (const i of range(0, 4)) { qkv.push(k.lane(four4, i)); }
+                }
+            }
+        }
+        rows.push([t, ok].concat(qkv)
+            .concat(
+                [k.load(p, k.add(pr, k.add(k.long(bAt), h))), k.load(p, k.add(pr, k.add(k.long(bAt + a.vHeads), h)))]
+        ));
+    }
+    for (const m of range(0, C / 4)) {
+        const t = rows[m][0]; const ok = rows[m][1];
+        const q4 = rows[m].slice(2, 6); const k4 = rows[m].slice(6, 10); const v4 = rows[m].slice(10, 14);
+        let qq = k.float(0.0); let kk = k.float(0.0);
+        for (const i of range(0, 4)) { qq = k.fma(q4[i], q4[i], qq); kk = k.fma(k4[i], k4[i], kk); }
+        const qn = k.div(k.float(1.0 / sqrt(f64(kd))), k.sqrt(k.add(k.warpSum(qq), k.float(1.0e-6))));
+        const kn = k.div(k.float(1.0), k.sqrt(k.add(k.warpSum(kk), k.float(1.0e-6))));
+        let q4n: Vec<i64> = []; let k4n: Vec<i64> = [];
+        for (const i of range(0, 4)) {
+            q4n.push(k.select(ok, k.mul(q4[i], qn), k.float(0.0)));
+            k4n.push(k.select(ok, k.mul(k4[i], kn), k.float(0.0)));
+        }
+        const at4 = k.add(k.mul(t, k.long(KR)), four);
+        k.sstore2(qb, at4, q4n[0], q4n[1]); k.sstore2(qb, k.add(at4, k.long(2)), q4n[2], q4n[3]);
+        k.sstore2(kb, at4, k4n[0], k4n[1]); k.sstore2(kb, k.add(at4, k.long(2)), k4n[2], k4n[3]);
+        const vAt4 = k.add(k.mul(t, k.long(VR)), four);
+        for (const i of range(0, 4)) { k.sstore(vs, k.add(vAt4, k.long(i)), v4[i]); }
+        const beta = k.select(ok, k.sigmoid(rows[m][14]), k.float(0.0));
+        const xa = k.add(rows[m][15], bias);
+        const soft = k.select(k.gt(xa, k.float(20.0)), xa, k.log(k.add(k.float(1.0), k.exp(xa))));
+        const lg = k.select(ok, k.mul(A, soft), k.float(0.0));
+        k.sstore(bs, t, beta); k.sstore(ls, t, lg);
+        // The key head's normed query and key, once (its first value head).
+        k.when(k.and(ok, keys));
+        const qkAt = k.mul(k.add(chunkRow(k, first, c0, t, Z), k.mul(kh, k.long(kd))), k.long(2));
+        k.store2(out, k.add(qkAt, four), q4n[0], q4n[1]);
+        k.store2(out, k.add(qkAt, k.add(four, k.long(2))), q4n[2], q4n[3]);
+        const kOut = k.add(qkAt, k.long(kd));
+        k.store2(out, k.add(kOut, four), k4n[0], k4n[1]);
+        k.store2(out, k.add(kOut, k.add(four, k.long(2))), k4n[2], k4n[3]);
+        k.end();
+        // The drafts' terms (rows past the stop row).
+        const at = k.add(c0, t);
+        k.when(k.and(ok, k.gt(at, seg.stop)));
+        const tAt = k.mul(
+            k.add(k.mul(k.add(draftAt, k.sub(k.sub(at, seg.stop), k.long(1))), k.long(a.vHeads)), h),
+            k.long(terms)
+        );
+        for (const i of range(0, 4)) {
+            k.store(drafts, k.add(tAt, k.add(four, k.long(i))), k4n[i]);
+            k.store(drafts, k.add(tAt, k.add(k.long(kd), k.add(four, k.long(i)))), v4[i]);
+        }
+        if (convolves) {
+            // The drafts' convolution inputs (convKernel's drafts): v's channels, q's and k's once.
+            const cAt = k.mul(k.add(draftAt, k.sub(k.sub(at, seg.stop), k.long(1))), k.long(cd));
+            const pr = k.mul(k.add(first, at), k.long(nIn));
+            for (const i of range(0, 4)) {
+                const v = k.add(vAt, k.long(i)); k.store(convDrafts, k.add(cAt, v), k.load(p, k.add(pr, v)));
+            }
+            k.when(keys);
+            for (const i of range(0, 4)) {
+                const q = k.add(qAt, k.long(i)); const kc = k.add(kAt, k.long(i));
+                k.store(convDrafts, k.add(cAt, q), k.load(p, k.add(pr, q)));
+                k.store(convDrafts, k.add(cAt, kc), k.load(p, k.add(pr, kc)));
+            }
+            k.end();
+        }
+        k.when(k.eq(lane, k.long(0)));
+        k.store(drafts, k.add(tAt, k.long(kd + vd)), k.exp(lg));
+        k.store(drafts, k.add(tAt, k.long(kd + vd + 1)), beta);
+        k.end();
+        k.end();
+    }
+    k.barrier();
+    // log γ_t, γ_t and γ_C / γ_t.
+    const mine = k.min(tid, k.long(C - 1));
+    let total = k.float(0.0); let upTo = k.float(0.0);
+    for (const i of range(0, C)) {
+        const lg = k.sload(ls, k.long(i)); total = k.add(total, lg);
+        upTo = k.add(upTo, k.select(k.le(k.long(i), mine), lg, k.float(0.0)));
+    }
+    k.barrier();
+    k.when(k.lt(tid, k.long(C)));
+    k.sstore(ls, tid, upTo); k.sstore(gs, tid, k.exp(upTo)); k.sstore(fs, tid, k.exp(k.sub(total, upTo)));
+    k.end();
+    k.barrier();
+    // Warp w: tile (w / 2, w % 2) of K K^T and Q K^T: -A into as, P into the output.
+    const tr = k.udiv(w, k.long(2)); const tc = k.urem(w, k.long(2));
+    const aRow = k.mul(k.mul(tr, k.long(16)), k.long(KR)); const bRow = k.mul(k.mul(tc, k.long(16)), k.long(KR));
+    let kk = k.mmaZero(); let qk = k.mmaZero();
+    for (const d of range(0, kd / 16)) {
+        const kt = k.mmaLoadB(kb, k.add(bRow, k.long(16 * d)), k.long(KR));
+        kk = k.mma(k.mmaLoadA(kb, k.add(aRow, k.long(16 * d)), k.long(KR)), kt, kk);
+        qk = k.mma(k.mmaLoadA(qb, k.add(aRow, k.long(16 * d)), k.long(KR)), kt, qk);
+    }
+    for (const r of range(0, 8)) {
+        const t = k.add(k.mul(tr, k.long(16)), k.mmaRow(r)); const i = k.add(k.mul(tc, k.long(16)), k.mmaCol(r));
+        const e = k.exp(k.min(k.sub(k.sload(ls, t), k.sload(ls, i)), k.float(0.0)));
+        const minus = k.mul(k.mul(k.sload(bs, t), e), k.mmaGet(kk, r));
+        k.sstore(as, k.add(k.mul(t, k.long(F)), i), k.select(k.lt(i, t), k.sub(k.float(0.0), minus), k.float(0.0)));
+        k.when(k.lt(t, cn));
+        const pAt = k.mul(
+            k.add(k.add(chunkRow(k, first, c0, t, Z), k.long(a.kHeads * kd)), k.mul(h, k.long(H))), k.long(2)
+        );
+        k.store(
+            out, k.add(pAt, k.add(k.long(kd + vd), i)), k.select(k.le(i, t), k.mul(e, k.mmaGet(qk, r)), k.float(0.0))
+        );
+        k.end();
+    }
+    k.when(k.lt(tid, cn));
+    const fAt = k.add(
+        k.add(k.add(chunkRow(k, first, c0, tid, Z), k.long(a.kHeads * kd)), k.mul(h, k.long(H))),
+        k.long((kd + vd + C) / 2)
+    );
+    k.store(outF, fAt, k.sload(gs, tid)); k.store(outF, k.add(fAt, k.long(1)), k.sload(fs, tid));
+    k.end();
+    k.barrier();
+    // Thread j: column j of U' (from β V) and of W (from β γ K), sharing each sload(as) across both.
+    let us: Vec<i64> = []; let ws: Vec<i64> = [];
+    for (const r of range(0, C)) {
+        const beta = k.sload(bs, k.long(r));
+        let x = [k.mul(beta, k.sload(vs, k.add(k.long(r * VR), tid))), k.float(0.0)];
+        let y = [k.mul(k.mul(beta, k.sload(gs, k.long(r))), k.sload(kb, k.add(k.long(r * KR), tid))), k.float(0.0)];
+        for (const i of range(0, r)) {
+            const ar = k.sload(as, k.long(r * F + i));
+            x[i % 2] = k.fma(ar, us[i], x[i % 2]); y[i % 2] = k.fma(ar, ws[i], y[i % 2]);
+        }
+        us.push(k.add(x[0], x[1])); ws.push(k.add(y[0], y[1]));
+        k.when(k.lt(k.long(r), cn));
+        const hAt = k.mul(
+            k.add(k.add(chunkRow(k, first, c0, k.long(r), Z), k.long(a.kHeads * kd)), k.mul(h, k.long(H))), k.long(2)
+        );
+        k.store(out, k.add(hAt, tid), ws[r]); k.store(out, k.add(hAt, k.add(k.long(kd), tid)), us[r]);
+        k.end();
+    }
+    // Finish all reads of the current tile before a warp starts the next one.
+    k.when(k.lt(k.add(ci, most), chunks)); k.barrier(); k.end();
+    k.next();
+    return k;
+}
+/** Issues async cp.async copies for chunk `(c0, cn)` of deltaScanKernel into stage `st` (`0` or `1`) and commits. */
+function copyDeltaChunk(
+    k: mut Kernel, a: Arch, out: i64, outF: i64, first: i64, c0: i64, cn: i64, kh: i64, h: i64, part: i64,
+    Z: i64, H: i64, tid: i64, qb: i64, kb: i64, wb: i64, ub0: i64, pb: i64, gs: i64, fs: i64, st: i64
+): void {
+    const kd = a.kDim; const vd = a.vDim; const C = DELTA_CHUNK; const J = DELTA_COLUMNS;
+    const KR = kd + 8; const JR = J + 8; const CR = C + 8;
+    const wOff = k.mul(st, k.long(C * KR));
+    const jOff = k.mul(st, k.long(C * JR));
+    const cOff = k.mul(st, k.long(C * CR));
+    const sOff = k.mul(st, k.long(C));
+    const wides = [qb, kb, wb];
+    for (const which of range(0, 3)) {
+        for (const i of range(0, C * kd / 8 / 128)) {
+            const piece = k.add(k.long(128 * i), tid);
+            const t = k.udiv(piece, k.long(kd / 8)); const at = k.mul(k.urem(piece, k.long(kd / 8)), k.long(8));
+            const ok = k.lt(t, cn);
+            const from = which < 2
+            ? k.add(
+                k.mul(k.add(chunkRow(k, first, c0, k.select(ok, t, k.long(0)), Z), k.mul(kh, k.long(kd))), k.long(2)),
+                k.long(which * kd)
+            )
+            : k.mul(
+                k.add(
+                    chunkRow(k, first, c0, k.select(ok, t, k.long(0)), Z),
+                    k.add(k.long(a.kHeads * kd), k.mul(h, k.long(H)))
+                ),
+                k.long(2)
+            );
+            k.copy(wides[which], k.add(wOff, k.add(k.mul(t, k.long(KR)), at)), out, k.add(from, at), ok);
+        }
+    }
+    const tq = k.udiv(tid, k.long(4)); const aq = k.mul(k.urem(tid, k.long(4)), k.long(8)); const okq = k.lt(tq, cn);
+    const head = k.mul(
+        k.add(
+            chunkRow(k, first, c0, k.select(okq, tq, k.long(0)), Z), k.add(k.long(a.kHeads * kd), k.mul(h, k.long(H)))
+        ),
+        k.long(2)
+    );
+    k.copy(ub0, k.add(jOff, k.add(k.mul(tq, k.long(JR)), aq)), out,
+        k.add(head, k.add(k.long(kd), k.add(k.mul(part, k.long(J)), aq))), okq);
+    k.copy(pb, k.add(cOff, k.add(k.mul(tq, k.long(CR)), aq)), out, k.add(head, k.add(k.long(kd + vd), aq)), okq);
+    const tg = k.urem(tid, k.long(C)); const okg = k.lt(tg, cn);
+    const gAt = k.add(
+        k.add(
+            chunkRow(k, first, c0, k.select(okg, tg, k.long(0)), Z), k.add(k.long(a.kHeads * kd), k.mul(h, k.long(H)))
+        ),
+        k.long((kd + vd + C) / 2)
+    );
+    k.when(k.lt(tid, k.long(C))); k.copyElement(gs, k.add(sOff, tg), outF, gAt, okg); k.end();
+    k.when(k.and(k.ge(tid, k.long(C)), k.lt(tid, k.long(2 * C))));
+    k.copyElement(fs, k.add(sOff, tg), outF, k.add(gAt, k.long(1)), okg);
+    k.end();
+    k.commit();
+}
+/** Workgroup (sequence, value head, part) of deltaScanKernel, 4 warps over the state's DELTA_COLUMNS columns from
+ * DELTA_COLUMNS part: warp w holds rows 32 w to 32 w + 31 of the state as F32 accumulator elements. With `doubleBuf`,
+ * uses 2-stage async cp.async prefetch across chunks (76.5 KiB SMEM, 0 occupancy loss at 128 CTAs). With `halfY` the
+ * outputs are BF16. */
+export function deltaScanKernel(
+    a: Arch, layers: i64, doubleBuf: bool = false, snapshot: bool = false, halfY: bool = false
+): Kernel {
+    const kd = a.kDim; const vd = a.vDim; const C = DELTA_CHUNK; const J = DELTA_COLUMNS;
+    const Z = deltaChunkFloats(a); const H = headFloats(a);
+    const KR = kd + 8; const JR = J + 8; const CR = C + 8;
+    const stages = doubleBuf ? 2 : 1;
+    assert(kd === 4 * J && vd % J === 0 && C === 32 && J === 32);
+    let k = K.kernel("deltascan", 128);
+    const y = k.buffer("y", halfY ? K.E_BF16 : K.E_F32); const state = k.buffer("state", K.E_BF16);
+    const out = k.buffer("out", K.E_BF16); const outF = k.buffer("outF", K.E_F32);
+    const segs = k.buffer("segs", K.E_F32);
+    const saved = snapshot ? k.buffer("saved", K.E_BF16) : -1;
+    const layer = k.scalar("layer"); const cut = snapshot ? k.scalar("cut") : -1;
+    const qb = k.workgroup(K.E_BF16, stages * C * KR); const kb = k.workgroup(K.E_BF16, stages * C * KR);
+    const wb = k.workgroup(K.E_BF16, stages * C * KR); const sb = k.workgroup(K.E_BF16, kd * JR);
+    const ub0 = k.workgroup(K.E_BF16, stages * C * JR); const ub = k.workgroup(K.E_BF16, C * JR);
+    const ub2 = k.workgroup(K.E_BF16, C * JR); const pb = k.workgroup(K.E_BF16, stages * C * CR);
+    const gs = k.workgroup(K.E_F32, stages * C); const fs = k.workgroup(K.E_F32, stages * C);
+    const parts = vd / J;
+    const b = k.gid(); const tid = k.tid(); const w = k.udiv(tid, k.long(32)); const lane = k.urem(tid, k.long(32));
+    const sg = k.udiv(b, k.long(a.vHeads * parts)); const hp = k.urem(b, k.long(a.vHeads * parts));
+    const h = k.udiv(hp, k.long(parts)); const kh = keyHead(k, a, h); const part = k.urem(hp, k.long(parts));
+    const seg = segmentOf(k, segs, sg); const first = seg.first;
+    const sl = k.add(k.mul(seg.slot, k.long(layers)), layer);
+    const base = k.add(k.mul(k.add(k.mul(sl, k.long(a.vHeads)), h), k.long(kd * vd)), k.mul(part, k.long(J)));
+    let sRow: Vec<i64> = []; let sCol: Vec<i64> = []; let s: Vec<i64> = [];
+    for (const tile of range(0, 4)) {
+        for (const r of range(0, 8)) {
+            const row = k.add(k.mul(w, k.long(32)), k.add(k.long(16 * (tile / 2)), k.mmaRow(r)));
+            const at = k.add(k.long(16 * (tile % 2)), k.mmaCol(r));
+            sRow.push(row); sCol.push(at);
+            s.push(k.variable(k.load(state, k.add(base, k.add(k.mul(row, k.long(vd)), at)))));
+        }
+    }
+    const kept = k.add(seg.stop, k.long(1));
+    const before = k.udiv(k.add(kept, k.long(C - 1)), k.long(C));
+    const chunks = k.add(before, k.udiv(k.add(k.sub(seg.rows, kept), k.long(C - 1)), k.long(C)));
+    const zero = k.long(0);
+    if (doubleBuf) {
+        k.when(k.gt(chunks, zero));
+        const e0 = k.lt(zero, before);
+        const c00 = k.select(e0, zero, kept);
+        const cn0 = k.min(k.long(C), k.sub(k.select(e0, kept, seg.rows), c00));
+        copyDeltaChunk(k, a, out, outF, first, c00, cn0, kh, h, part, Z, H, tid, qb, kb, wb, ub0, pb, gs, fs, zero);
+        k.end();
+    }
+    const ci = k.repeat(zero, chunks, k.long(1));
+    const early = k.lt(ci, before);
+    const c0 = k.select(early, k.mul(ci, k.long(C)), k.add(kept, k.mul(k.sub(ci, before), k.long(C))));
+    const cn = k.min(k.long(C), k.sub(k.select(early, kept, seg.rows), c0));
+    const st = doubleBuf ? k.and(ci, k.long(1)) : zero;
+    if (doubleBuf) {
+        const nxt = k.add(ci, k.long(1));
+        const hasNext = k.lt(nxt, chunks);
+        k.when(hasNext);
+        const en = k.lt(nxt, before);
+        const c0n = k.select(en, k.mul(nxt, k.long(C)), k.add(kept, k.mul(k.sub(nxt, before), k.long(C))));
+        const cnn = k.min(k.long(C), k.sub(k.select(en, kept, seg.rows), c0n));
+        copyDeltaChunk(k, a, out, outF, first, c0n, cnn, kh, h, part, Z, H, tid, qb, kb, wb, ub0, pb, gs, fs, k.xor(st, k.long(1)));
+        k.end();
+        for (const e of range(0, 32)) { k.sstore(sb, k.add(k.mul(sRow[e], k.long(JR)), sCol[e]), k.get(s[e])); }
+        k.when(hasNext); k.wait(1); k.otherwise(); k.wait(0); k.end();
+    } else {
+        copyDeltaChunk(k, a, out, outF, first, c0, cn, kh, h, part, Z, H, tid, qb, kb, wb, ub0, pb, gs, fs, zero);
+        for (const e of range(0, 32)) { k.sstore(sb, k.add(k.mul(sRow[e], k.long(JR)), sCol[e]), k.get(s[e])); }
+        k.wait(0);
+    }
+    k.barrier();
+    const wOff = doubleBuf ? k.mul(st, k.long(C * KR)) : zero;
+    const jOff = doubleBuf ? k.mul(st, k.long(C * JR)) : zero;
+    const cOff = doubleBuf ? k.mul(st, k.long(C * CR)) : zero;
+    const sOff = doubleBuf ? k.mul(st, k.long(C)) : zero;
+    // Warp w: tile (w / 2, w % 2) of W S0 and Q S0, then of U = U' - W S0.
+    const tr = k.udiv(w, k.long(2)); const tc = k.urem(w, k.long(2));
+    const aRow = k.add(wOff, k.mul(k.mul(tr, k.long(16)), k.long(KR)));
+    let ws0 = k.mmaZero(); let qs0 = k.mmaZero();
+    for (const d of range(0, kd / 16)) {
+        const stB = k.mmaLoadBT(sb, k.add(k.long(16 * d * JR), k.mul(tc, k.long(16))), k.long(JR));
+        ws0 = k.mma(k.mmaLoadA(wb, k.add(aRow, k.long(16 * d)), k.long(KR)), stB, ws0);
+        qs0 = k.mma(k.mmaLoadA(qb, k.add(aRow, k.long(16 * d)), k.long(KR)), stB, qs0);
+    }
+    let u: Vec<i64> = [];
+    for (const r of range(0, 8)) {
+        const t = k.add(k.mul(tr, k.long(16)), k.mmaRow(r)); const j = k.add(k.mul(tc, k.long(16)), k.mmaCol(r));
+        const at = k.add(k.mul(t, k.long(JR)), j);
+        u.push(k.sub(k.sload(ub0, k.add(jOff, at)), k.mmaGet(ws0, r)));
+        k.sstore(ub, at, u[r]);
+    }
+    k.barrier();
+    // The outputs γ Q S0 + P U, and (γ_C / γ) U for the state.
+    let o = k.mmaZero();
+    for (const q of range(0, C / 16)) {
+        const pa = k.mmaLoadA(pb, k.add(cOff, k.add(k.mul(k.mul(tr, k.long(16)), k.long(CR)), k.long(16 * q))), k.long(CR));
+        o = k.mma(pa, k.mmaLoadBT(ub, k.add(k.long(16 * q * JR), k.mul(tc, k.long(16))), k.long(JR)), o);
+    }
+    for (const r of range(0, 8)) {
+        const t = k.add(k.mul(tr, k.long(16)), k.mmaRow(r)); const j = k.add(k.mul(tc, k.long(16)), k.mmaCol(r));
+        const result = k.fma(k.sload(gs, k.add(sOff, t)), k.mmaGet(qs0, r), k.mmaGet(o, r));
+        k.sstore(ub2, k.add(k.mul(t, k.long(JR)), j), k.mul(k.sload(fs, k.add(sOff, t)), u[r]));
+        k.when(k.lt(t, cn));
+        const yAt = k.add(
+            k.mul(k.add(first, k.add(c0, t)), k.long(a.vHeads * vd)),
+            k.add(k.mul(h, k.long(vd)), k.add(k.mul(part, k.long(J)), j))
+        );
+        k.store(y, yAt, result);
+        k.end();
+    }
+    k.barrier();
+    // The state after the chunk: γ_C S0 + K^T ((γ_C / γ) U), warp w its rows.
+    const decayed = k.sload(gs, k.add(sOff, k.sub(cn, k.long(1))));
+    for (const tile of range(0, 4)) {
+        let ds = k.mmaZero();
+        const rowOf = k.add(k.mul(w, k.long(32)), k.long(16 * (tile / 2)));
+        for (const q of range(0, C / 16)) {
+            const ka = k.mmaLoadAT(kb, k.add(wOff, k.add(k.long(16 * q * KR), rowOf)), k.long(KR));
+            ds = k.mma(ka, k.mmaLoadBT(ub2, k.long(16 * q * JR + 16 * (tile % 2)), k.long(JR)), ds);
+        }
+        for (const r of range(0, 8)) {
+            const e = 8 * tile + r; k.set(s[e], k.fma(k.get(s[e]), decayed, k.mmaGet(ds, r)));
+        }
+    }
+    // Snapshot a chunk boundary without rounding the running F32 accumulator.
+    if (snapshot) {
+        k.when(k.eq(k.add(ci, k.long(1)), k.udiv(cut, k.long(C))));
+        const at = k.add(k.mul(k.add(k.mul(layer, k.long(a.vHeads)), h), k.long(kd * vd)), k.mul(part, k.long(J)));
+        for (const e of range(0, 32)) {
+            k.store(saved, k.add(at, k.add(k.mul(sRow[e], k.long(vd)), sCol[e])), k.get(s[e]));
+        }
+        k.end();
+    }
+    k.when(k.eq(ci, k.sub(before, k.long(1))));
+    for (const e of range(0, 32)) {
+        k.store(state, k.add(base, k.add(k.mul(sRow[e], k.long(vd)), sCol[e])), k.get(s[e]));
+    }
+    k.end();
+    k.barrier();
+    k.next();
+    return k;
+}
+/** The first float of row t of a chunk (from row c0 of a sequence whose rows start at `first`) in an output of z floats
+ * a row. */
+function chunkRow(k: mut Kernel, first: i64, c0: i64, t: i64, z: i64): i64 {
+    return k.mul(k.add(first, k.add(c0, t)), k.long(z));
+}
+/** A delta rule lane's inputs in c (rows of cd) and p (rows of nIn), at offsets of a row: its 4 of q and of k, v of
+ * its column, b and a; `held` the 11 variables a row's values load into. */
+type DeltaLoads = { c: i64; p: i64; cd: i64; nIn: i64; q: i64; k: i64; v: i64; b: i64; a: i64; held: Vec<i64>; };
+/** Starts the loads of row r's inputs into held (row 0's when not ok, which no one reads). */
+function deltaFetch(k: mut Kernel, l: DeltaLoads, r: i64, ok: i64): void {
+    const row = k.select(ok, r, k.long(0));
+    const cr = k.mul(row, k.long(l.cd)); const pr = k.mul(row, k.long(l.nIn));
+    const q4 = k.load4(l.c, k.add(cr, l.q), ok); const k4 = k.load4(l.c, k.add(cr, l.k), ok);
+    for (const i of range(0, 4)) { k.set(l.held[i], k.lane(q4, i)); k.set(l.held[4 + i], k.lane(k4, i)); }
+    k.set(l.held[8], k.load(l.c, k.add(cr, l.v)));
+    k.set(l.held[9], k.load(l.p, k.add(pr, l.b)));
+    k.set(l.held[10], k.load(l.p, k.add(pr, l.a)));
+}
+/** One row of the gated delta rule on a column s of the state (kd variables): s = g s + k beta (v - g s.k), with k in
+ * workgroup memory ks. Returns q.s for the q in workgroup memory qs, or 0 when qs < 0. Sums run in 4 parts, so that
+ * their multiply-adds do not wait on each other. The state goes on rounded to BF16 after each row, as the state buffer
+ * keeps it: so a step of many rows, a step of one row each and a replay of kept drafts (replayDeltaKernel) give the
+ * same floats. */
+function deltaRow(k: mut Kernel, s: Vec<i64>, ks: i64, qs: i64, v: i64, g: i64, beta: i64): i64 {
+    let kv = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+    for (const i of range(0, s.length)) { kv[i % 4] = k.fma(k.get(s[i]), k.sload(ks, k.long(i)), kv[i % 4]); }
+    const delta = k.mul(k.sub(v, k.mul(g, k.add(k.add(kv[0], kv[1]), k.add(kv[2], kv[3])))), beta);
+    let o = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+    for (const i of range(0, s.length)) {
+        const si = k.fma(k.get(s[i]), g, k.mul(k.sload(ks, k.long(i)), delta));
+        k.set(s[i], k.roundTo(K.E_BF16, si));
+        if (qs >= 0) { o[i % 4] = k.fma(si, k.sload(qs, k.long(i)), o[i % 4]); }
+    }
+    return k.add(k.add(o[0], o[1]), k.add(o[2], o[3]));
+}
+/** Workgroup (row, value head), thread j column j: deltaKernel's output o of the row through the gated norm
+ * (o / rms(o) x gn x silu(z), z from p, rows of nIn), rotated (not in a plain model), in place in y (rows of value
+ * heads x 128). */
+export function gatedNormKernel(
+    a: Arch, nIn: i64, pdl: bool = false, halfP: bool = false, halfOut: bool = false, commitLayers: i64 = 0
+): Kernel {
+    let k = K.kernel("gatednorm", 128);
+    const out = halfOut ? k.buffer("out", K.E_BF16) : -1;
+    const y = k.buffer("y", K.E_F32);
+    const p = k.buffer("p", halfP ? K.E_BF16 : K.E_F32);
+    const gn = k.buffer("gn", K.E_F32);
+    const d = k.buffer("d", K.E_F32);
+    const red = k.workgroup(K.E_F32, 4);
+    const rot = k.workgroup(K.E_F32, GROUP);
+    const rot2 = k.workgroup(K.E_F32, GROUP);
+    const vd = a.vDim;
+    const b = k.gid(); const j = k.tid(); const lane = k.and(j, k.long(31)); const warp = k.ushr(j, k.long(5));
+    const hist = commitLayers > 0 ? k.buffer("hist", K.E_F32) : -1;
+    const segs = commitLayers > 0 ? k.buffer("segs", K.E_F32) : -1;
+    const count = commitLayers > 0 ? k.scalar("count") : -1;
+    const layer = commitLayers > 0 ? k.scalar("layer") : -1;
+    if (pdl) { k.awaitGrid(); }
+    if (commitLayers > 0) {
+        // There is at least one row per segment. Only its first wave of threads
+        // commits history. The rest can normalize without another GPU launch.
+        const stride = a.vHeads * 128;
+        const seq = k.udiv(b, k.long(a.vHeads));
+        const first = k.add(k.mul(seq, k.long(a.convDim())), k.urem(k.global(), k.long(stride)));
+        for (let off: i64 = 0; off < a.convDim(); off += stride) {
+            const ch = k.add(k.urem(k.global(), k.long(stride)), k.long(off));
+            k.when(k.lt(ch, k.long(a.convDim())));
+            commitChannel(k, a, nIn, commitLayers, hist, p, segs, count, layer, k.add(first, k.long(off)));
+            k.end();
+        }
+    }
+    const r = k.udiv(b, k.long(a.vHeads)); const h = k.urem(b, k.long(a.vHeads));
+    const at = k.add(k.mul(r, k.long(a.vHeads * vd)), k.add(k.mul(h, k.long(vd)), j));
+    const o = k.load(y, at);
+    const oo = k.warpSum(k.mul(o, o));
+    k.when(k.eq(lane, k.long(0))); k.sstore(red, warp, oo); k.end();
+    k.barrier();
+    let ot = k.sload(red, k.long(0));
+    for (const w of range(1, 4)) { ot = k.add(ot, k.sload(red, k.long(w))); }
+    const scale = k.rmsScale(ot, vd, a.eps);
+    const z = k.load(p, k.add(k.mul(r, k.long(nIn)), k.add(k.long(a.convDim()), k.add(k.mul(h, k.long(vd)), j))));
+    const gate = a.sigmoidGate ? k.sigmoid(z) : k.silu(z);
+    const normed = k.mul(k.mul(k.mul(o, scale), k.load(gn, j)), gate);
+    if (a.plain) { k.store(halfOut ? out : y, at, normed); if (pdl) { k.releaseGrid(); } return k; }
+    let v = k.mul(normed, k.load(d, j));
+    for (const m of [1, 2, 4, 8, 16]) {
+        const partner = k.shuffleXor(v, m);
+        v = k.select(k.ne(k.and(lane, k.long(m)), k.long(0)), k.sub(partner, v), k.add(v, partner));
+    }
+    k.sstore(rot, j, v);
+    k.barrier();
+    const p32 = k.sload(rot, k.xor(j, k.long(32)));
+    v = k.select(k.ne(k.and(j, k.long(32)), k.long(0)), k.sub(p32, v), k.add(v, p32));
+    k.sstore(rot2, j, v);
+    k.barrier();
+    const p64 = k.sload(rot2, k.xor(j, k.long(64)));
+    v = k.select(k.ne(k.and(j, k.long(64)), k.long(0)), k.sub(p64, v), k.add(v, p64));
+    k.store(halfOut ? out : y, at, k.mul(v, k.float(1.0 / sqrt(f64(GROUP)))));
+    if (pdl) { k.releaseGrid(); }
+    return k;
+}
+/** 4-warp (128-thread) split replay of delta rule states after accepted drafts (`items` holds `[slot, kept, base]`):
+ * each CTA handles one `(item, layer, head, part)` (32 columns), with 4 warps owning 32 state rows each (32 regs/thread
+ * instead of 128 -> zero local-memory spilling and 4x higher SM saturation). */
+export function replayDeltaKernel(a: Arch, layers: i64): Kernel {
+    const kd = a.kDim; const vd = a.vDim; const terms = deltaTerms(a);
+    const partK = kd / 4; const parts = vd / DELTA_COLUMNS;
+    assert(kd === 4 * DELTA_COLUMNS && vd % DELTA_COLUMNS === 0);
+    let k = K.kernel("replaydelta", 4 * DELTA_COLUMNS);
+    const state = k.buffer("state", K.E_BF16); const drafts = k.buffer("drafts", K.E_F32);
+    const items = k.buffer("items", K.E_F32);
+    const depth = k.scalar("depth");
+    const ks = k.workgroup(K.E_F32, kd);
+    const redV = k.workgroup(K.E_F32, 4 * DELTA_COLUMNS);
+    const perItem = layers * a.vHeads * parts;
+    const b = k.gid(); const tid = k.tid(); const warp = k.ushr(tid, k.long(5)); const lane = k.and(tid, k.long(31));
+    const item = k.udiv(b, k.long(perItem)); const rem = k.urem(b, k.long(perItem));
+    const l = k.udiv(rem, k.long(a.vHeads * parts)); const hp = k.urem(rem, k.long(a.vHeads * parts));
+    const h = k.udiv(hp, k.long(parts)); const part = k.urem(hp, k.long(parts));
+    const j = k.add(k.mul(part, k.long(DELTA_COLUMNS)), lane);
+    const slot = loadI64(k, items, k.mul(item, k.long(3)));
+    const kept = loadI64(k, items, k.add(k.mul(item, k.long(3)), k.long(1)));
+    const base = loadI64(k, items, k.add(k.mul(item, k.long(3)), k.long(2)));
+    const sl = k.add(k.mul(slot, k.long(layers)), l); const first = k.add(k.mul(l, depth), base);
+    const sAt = k.add(k.mul(k.add(k.mul(sl, k.long(a.vHeads)), h), k.long(kd * vd)), k.add(k.mul(k.mul(warp, k.long(partK)), k.long(vd)), j));
+    let s: Vec<i64> = [];
+    for (const i of range(0, partK)) { s.push(k.variable(k.load(state, k.add(sAt, k.long(i * vd))))); }
+    const kOff = k.mul(warp, k.long(partK));
+    const row = k.repeat(k.long(0), kept, k.long(1));
+    const tAt = k.mul(k.add(k.mul(k.add(first, row), k.long(a.vHeads)), h), k.long(terms));
+    k.sstore(ks, tid, k.load(drafts, k.add(tAt, tid)));
+    k.barrier();
+    const vj = k.load(drafts, k.add(tAt, k.add(k.long(kd), j)));
+    const g = k.load(drafts, k.add(tAt, k.long(kd + vd))); const beta = k.load(drafts, k.add(tAt, k.long(kd + vd + 1)));
+    let kv = [k.float(0.0), k.float(0.0), k.float(0.0), k.float(0.0)];
+    for (const i of range(0, partK)) { kv[i % 4] = k.fma(k.get(s[i]), k.sload(ks, k.add(kOff, k.long(i))), kv[i % 4]); }
+    k.sstore(redV, k.add(k.mul(warp, k.long(32)), lane), k.add(k.add(kv[0], kv[1]), k.add(kv[2], kv[3])));
+    k.barrier();
+    const kvAll = k.add(
+        k.add(k.sload(redV, lane), k.sload(redV, k.add(lane, k.long(32)))),
+        k.add(k.sload(redV, k.add(lane, k.long(64))), k.sload(redV, k.add(lane, k.long(96))))
+    );
+    const delta = k.mul(k.sub(vj, k.mul(g, kvAll)), beta);
+    for (const i of range(0, partK)) {
+        const si = k.fma(k.get(s[i]), g, k.mul(k.sload(ks, k.add(kOff, k.long(i))), delta));
+        k.set(s[i], k.roundTo(K.E_BF16, si));
+    }
+    k.barrier();
+    k.next();
+    for (const i of range(0, partK)) { k.store(state, k.add(sAt, k.long(i * vd)), k.get(s[i])); }
+    return k;
+}
+export {shapeKey} from "./shape.vok";

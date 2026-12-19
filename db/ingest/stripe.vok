@@ -1,0 +1,805 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Read-only Stripe ingestion. The caller owns credentials and serializes syncs per account.
+import * as Http from "vok/http";
+import * as Tls from "vok/tls";
+import * as Json from "vok/json";
+import * as Text from "vok/text";
+import * as Crypto from "vok/crypto";
+import * as Task from "vok/task";
+import {encode} from "vok/http";
+import * as Access from "../access.vok";
+import * as Typed from "@vok/model/typed";
+import * as Tree from "@vok/model/sql/tree";
+import {Value} from "@vok/model/value";
+import {decOf} from "@vok/model/decimal";
+import {DbError, dbError} from "@vok/model/error";
+import {Statement} from "@vok/model/sql/ast";
+import {expr, lit} from "@vok/model/sql/ast";
+import {parse} from "@vok/model/sql/parse";
+import {cell} from "@vok/model/sql/batch";
+
+export type Reader = {base: Http.Url; key: string; account: string;};
+export type Cursor = {lower: i64; upper: i64; after: string;};
+export type Object = {id: string; kind: string; created: i64; payload: string; values: Vec<Value>;};
+export type Event = {id: string; created: i64; object: Option<Object>; payload: string;};
+export type Page = {objects: Vec<Object>; events: Vec<Event>; more: bool; last: string;};
+type ItemPage = {items: Vec<string>; more: bool; last: string;};
+
+function invalid(message: string): DbError { return dbError({ kind: "format" }, `Stripe: ${message}`); }
+
+/** HTTP is allowed only on loopback for fixture listeners. Production uses verified TLS. */
+export function reader(baseUrl: string, restrictedKey: string, account: string): Reader throws DbError {
+    const base = Http.url(baseUrl);
+    if (
+        base === undefined
+            || restrictedKey === ""
+            || restrictedKey.includes("\r")
+            || restrictedKey.includes("\n")
+            || account === ""
+    ) {
+        throw invalid("invalid reader parameters");
+    }
+    const address = base;
+    if (
+        address.target !== "/"
+            || (
+                !address.secure
+                    && address.host !== "127.0.0.1"
+                    && address.host !== "localhost"
+                    && address.host !== "[::1]"
+            )
+    ) {
+        throw invalid("base URL must be an origin; HTTP requires loopback");
+    }
+    return { base: address, key: restrictedKey, account };
+}
+
+/** The six fixed resource tables share the audit projection and retain JSON payloads. */
+export function kinds(): Vec<string> {
+    return ["customers", "subscriptions", "invoices", "charges", "refunds", "balance_transactions"];
+}
+function objectKind(kind: string): string {
+    if (kind === "customers") { return "customer"; } if (kind === "subscriptions") { return "subscription"; }
+    if (kind === "invoices") { return "invoice"; } if (kind === "charges") { return "charge"; }
+    if (kind === "refunds") { return "refund"; } if (kind === "balance_transactions") { return "balance_transaction"; }
+    return "";
+}
+function resourceKind(object: string): string {
+    for (const kind of kinds()) { if (objectKind(kind) === object) { return kind; } }
+    return "";
+}
+
+export function slots(): Vec<Typed.Slot> {
+    let out = [
+        ({ name: "account", ty: { kind: "text" }, nullable: false } satisfies Typed.Slot),
+        { name: "id", ty: { kind: "text" }, nullable: false },
+        { name: "created", ty: { kind: "int" }, nullable: false },
+        { name: "currency", ty: { kind: "text" }, nullable: true }
+    ];
+    for (const name of ["amount", "fee", "net", "total", "amount_paid", "amount_due", "amount_refunded"]) {
+        out.push({ name, ty: { kind: "decimal", scale: 0 }, nullable: true });
+    }
+    out.push({ name: "customer", ty: { kind: "text" }, nullable: true });
+    out.push({ name: "status", ty: { kind: "text" }, nullable: true });
+    out.push({ name: "deleted", ty: { kind: "boolean" }, nullable: false });
+    out.push({ name: "payload", ty: { kind: "blob" }, nullable: false });
+    out.push({ name: "source_time", ty: { kind: "int" }, nullable: false });
+    return out;
+}
+
+/** DDL contains only fixed identifiers. Amounts are integer minor units, never major units. */
+export function initialize(connection: Access.Connection): bool throws DbError {
+    let commands: Vec<Statement> = [];
+    for (const kind of kinds()) {
+        const ddl = `CREATE TABLE IF NOT EXISTS stripe_${kind} (account TEXT NOT NULL, id TEXT NOT NULL, created BIGINT NOT NULL, currency TEXT, amount DECIMAL(38,0), fee DECIMAL(38,0), net DECIMAL(38,0), total DECIMAL(38,0), amount_paid DECIMAL(38,0), amount_due DECIMAL(38,0), amount_refunded DECIMAL(38,0), customer TEXT, status TEXT, deleted BOOLEAN NOT NULL, payload BYTEA NOT NULL, source_time BIGINT NOT NULL, PRIMARY KEY(account,id))`;
+        try {
+            const parsed = parse(ddl);
+            for (const command of parsed) { commands.push(command); }
+        } catch (message) {
+            throw invalid(message);
+        }
+    }
+    try {
+        const parsed = parse(
+            "CREATE TABLE IF NOT EXISTS stripe_cursors(account TEXT NOT NULL, kind TEXT NOT NULL, lower_bound BIGINT NOT NULL, upper_bound BIGINT NOT NULL, after_id TEXT NOT NULL, PRIMARY KEY(account,kind)); CREATE TABLE IF NOT EXISTS stripe_events(account TEXT NOT NULL, id TEXT NOT NULL, created BIGINT NOT NULL, payload BYTEA NOT NULL, PRIMARY KEY(account,id))"
+        );
+        for (const command of parsed) { commands.push(command); }
+    } catch (message) {
+        throw invalid(message);
+    }
+    connection.write(commands, []); return true;
+}
+
+/** Decode only Stripe audit fields. The JSON owner validates every unknown field too. */
+export function decodeObject(payload: string, expected: string): Object throws DbError {
+    let input = Json.reader(payload); if (!input.object()) { throw invalid("expected resource object"); }
+    const schema = slots(); let values: Vec<Value> = []; for (const slot of schema) { values.push({ kind: "null" }); }
+    values[2] = { kind: "int", v: 0 };
+    values[13] = { kind: "boolean", v: false };
+    values[14] = { kind: "blob", v: utf8(payload) };
+    let id = ""; let kind = ""; let created: i64 = 0; let haveCreated = false; let seen: Vec<string> = [];
+    while (input.key()) {
+        const name = input.keyText()!;
+        for (const previous of seen) {
+            if (previous === name) { throw invalid(`duplicate resource field ${name}`); }
+        }
+        seen.push(name);
+        if (name === "object") { kind = resourceKind(input.string()); }
+        else if (name === "id") { id = input.string(); values[1] = { kind: "text", v: id }; }
+        else if (name === "created") {
+            const n = input.integer();
+            if (n === undefined || n < 0) { throw invalid("invalid created"); }
+            created = n;
+            haveCreated = true;
+            values[2] = { kind: "int", v: created };
+        }
+        else if (name === "deleted") { values[13] = { kind: "boolean", v: input.boolean() }; }
+        else {
+            for (const at of range(3, 13)) {
+                if (schema[at].name === name && !input.isNull()) {
+                    if (at >= 4 && at <= 10) {
+                        const minor = input.integer();
+                        if (minor === undefined) {
+                            throw invalid("money must be an exact i64 minor-unit integer");
+                        }
+                        values[at] = { kind: "decimal", d: decOf(minor, 0) };
+                    }
+                    else if (name === "customer") {
+                        const span = input.span();
+                        if (span === undefined) { throw invalid("invalid customer reference"); }
+                        const raw = payload.byteSlice(span.start, span.end); let reference = Json.reader(raw);
+                        if (raw.startsWith("\"")) { values[at] = { kind: "text", v: reference.string() }; }
+                        else {
+                            if (!reference.object()) { throw invalid("invalid expanded customer"); }
+                            let customer = "";
+                            while (reference.key()) { if (reference.keyIs("id")) { customer = reference.string(); } }
+                            if (reference.error() !== undefined || customer === "") {
+                                throw invalid("expanded customer omits id");
+                            }
+                            values[at] = { kind: "text", v: customer };
+                        }
+                    } else { values[at] = { kind: "text", v: input.string() }; }
+                }
+            }
+        }
+    }
+    if (input.error() !== undefined) { throw invalid(input.error()!.message); }
+    if (id === "" || kind === "" || (expected !== "" && expected !== kind)) {
+        throw invalid("resource id or object kind is invalid");
+    }
+    // Deleted customer snapshots contain only id, object and deleted.
+    if (!haveCreated && values[13] !== ({ kind: "boolean", v: true } satisfies Value)) {
+        throw invalid("resource omits created");
+    }
+    if (
+        kind !== "customers" && (values[3].kind !== "text" || values[3] === ({ kind: "text", v: "" } satisfies Value))
+    ) {
+        throw invalid("resource omits currency");
+    }
+    if (kind === "charges" || kind === "refunds" || kind === "balance_transactions") {
+        if (values[4].kind !== "decimal") { throw invalid("resource omits amount"); }
+    }
+    if (kind === "balance_transactions" && (values[5].kind !== "decimal" || values[6].kind !== "decimal")) {
+        throw invalid("balance transaction omits fee or net");
+    }
+    return { id, kind, created, payload, values };
+}
+
+export function decodeEvent(payload: string): Event throws DbError {
+    let input = Json.reader(payload); if (!input.object()) { throw invalid("expected event object"); }
+    let id = "";
+    let created: i64 = 0;
+    let haveCreated = false;
+    let eventType = "";
+    let data = "";
+    let eventObject = "";
+    let seen: Vec<string> = [];
+    while (input.key()) {
+        const name = input.keyText()!;
+        for (const earlier of seen) { if (earlier === name) { throw invalid("duplicate event field"); } }
+        seen.push(name);
+        if (name === "id") {
+            id = input.string();
+        } else if (name === "object") {
+            eventObject = input.string();
+        } else if (name === "type") {
+            eventType = input.string();
+        }
+        else if (name === "created") {
+            const n = input.integer();
+            if (n === undefined || n < 0) { throw invalid("invalid event created"); }
+            created = n;
+            haveCreated = true;
+        }
+        else if (name === "data") {
+            const span = input.span();
+            if (span !== undefined) { data = payload.byteSlice(span.start, span.end); }
+        }
+    }
+    if (
+        input.error() !== undefined
+            || id === ""
+            || eventObject !== "event"
+            || !haveCreated
+            || eventType === ""
+            || data === ""
+    ) {
+        throw invalid("invalid event envelope");
+    }
+    let nested = Json.reader(data);
+    if (!nested.object()) { throw invalid("invalid event data"); }
+    let raw = "";
+    while (nested.key()) {
+        if (nested.keyIs("object")) {
+            if (raw !== "") { throw invalid("duplicate event data.object"); }
+            const span = nested.span();
+            if (span !== undefined) { raw = data.byteSlice(span.start, span.end); }
+        }
+    }
+    if (nested.error() !== undefined || raw === "") { throw invalid("event omits data.object"); }
+    let identity = Json.reader(raw);
+    if (!identity.object()) { throw invalid("invalid event resource"); }
+    let kind = "";
+    let resourceObject = "";
+    while (identity.key()) {
+        if (identity.keyIs("object")) {
+            if (resourceObject !== "") { throw invalid("duplicate event resource kind"); }
+            resourceObject = identity.string();
+            kind = resourceKind(resourceObject);
+        }
+    }
+    if (identity.error() !== undefined || resourceObject === "") {
+        throw invalid("invalid event resource JSON");
+    }
+    let object: Object | undefined = undefined; if (kind !== "") { object = decodeObject(raw, kind); }
+    if (object !== undefined && (eventType === "customer.deleted" || eventType === "invoice.deleted")) {
+        let deleted = object;
+        deleted.values[13] = { kind: "boolean", v: true };
+        object = deleted;
+    }
+    return { id, created, object, payload };
+}
+
+export function decodePage(payload: string, kind: string): Page throws DbError {
+    if (kind !== "events" && objectKind(kind) === "") { throw invalid("unknown resource kind"); }
+    let input = Json.reader(payload); if (!input.object()) { throw invalid("expected list"); }
+    let objects: Vec<Object> = [];
+    let events: Vec<Event> = [];
+    let more = false;
+    let haveMore = false;
+    let haveData = false;
+    let listObject = "";
+    let last = "";
+    let seen: Vec<string> = [];
+    let ids: Vec<string> = [];
+    while (input.key()) {
+        const name = input.keyText()!;
+        for (const earlier of seen) { if (earlier === name) { throw invalid("duplicate list field"); } }
+        seen.push(name);
+        if (name === "object") { listObject = input.string(); }
+        else if (name === "has_more") { more = input.boolean(); haveMore = true; }
+        else if (name === "data") {
+            haveData = true; if (!input.array()) { throw invalid("expected list data array"); }
+            while (input.item()) {
+                if (ids.length >= 100) { throw invalid("page exceeds limit=100"); }
+                const span = input.span();
+                if (span === undefined) { throw invalid("malformed list item"); }
+                const raw = payload.byteSlice(span.start, span.end);
+                if (kind === "events") {
+                    const event = decodeEvent(raw);
+                    last = event.id;
+                    events.push(event);
+                } else {
+                    const object = decodeObject(raw, kind);
+                    last = object.id;
+                    objects.push(object);
+                }
+                for (const previous of ids) {
+                    if (previous === last) { throw invalid("duplicate page id"); }
+                }
+                ids.push(last);
+            }
+        }
+    }
+    if (input.error() !== undefined) { throw invalid(input.error()!.message); }
+    if (listObject !== "list" || !haveMore || !haveData || (more && last === "")) {
+        throw invalid("incomplete list envelope");
+    }
+    return { objects, events, more, last };
+}
+
+/** Validate a complete item/price snapshot without converting money through Json.number. */
+function subscriptionItems(payload: string): ItemPage throws DbError {
+    let input = Json.reader(payload);
+    if (!input.object()) { throw invalid("subscription items must be a list"); }
+    let items: Vec<string> = [];
+    let more = false;
+    let haveData = false;
+    let haveMore = false;
+    let last = "";
+    let listObject = "";
+    let ids: Vec<string> = [];
+    let seen: Vec<string> = [];
+    while (input.key()) {
+        const name = input.keyText()!;
+        for (const earlier of seen) {
+            if (earlier === name) { throw invalid("duplicate subscription items field"); }
+        }
+        seen.push(name);
+        if (input.keyIs("object")) { listObject = input.string(); }
+        else if (input.keyIs("has_more")) { more = input.boolean(); haveMore = true; }
+        else if (input.keyIs("data")) {
+            haveData = true;
+            if (!input.array()) { throw invalid("subscription item data must be an array"); }
+            while (input.item()) {
+                const span = input.span();
+                if (span === undefined) { throw invalid("malformed subscription item"); }
+                const raw = payload.byteSlice(span.start, span.end);
+                let item = Json.reader(raw);
+                if (!item.object()) { throw invalid("expected subscription item"); }
+                let id = ""; let itemObject = ""; let price = ""; let itemFields: Vec<string> = [];
+                while (item.key()) {
+                    const itemName = item.keyText()!;
+                    for (const earlier of itemFields) {
+                        if (earlier === itemName) { throw invalid("duplicate subscription item field"); }
+                    }
+                    itemFields.push(itemName);
+                    if (item.keyIs("id")) {
+                        id = item.string();
+                    } else if (item.keyIs("object")) {
+                        itemObject = item.string();
+                    }
+                    else if (item.keyIs("quantity")) {
+                        if (!item.isNull()) {
+                            const quantity = item.integer();
+                            if (quantity === undefined || quantity < 0) {
+                                throw invalid("invalid subscription quantity");
+                            }
+                        }
+                    }
+                    else if (item.keyIs("price")) {
+                        const priceSpan = item.span();
+                        if (priceSpan !== undefined) { price = raw.byteSlice(priceSpan.start, priceSpan.end); }
+                    }
+                }
+                if (item.error() !== undefined || id === "" || itemObject !== "subscription_item" || price === "") {
+                    throw invalid("incomplete subscription item");
+                }
+                let priced = Json.reader(price);
+                if (!priced.object()) { throw invalid("subscription price must be expanded"); }
+                let priceId = "";
+                let priceObject = "";
+                let currency = "";
+                let priceFields: Vec<string> = [];
+                while (priced.key()) {
+                    const priceName = priced.keyText()!;
+                    for (const earlier of priceFields) {
+                        if (earlier === priceName) { throw invalid("duplicate subscription price field"); }
+                    }
+                    priceFields.push(priceName);
+                    if (priced.keyIs("id")) {
+                        priceId = priced.string();
+                    } else if (priced.keyIs("object")) {
+                        priceObject = priced.string();
+                    } else if (priced.keyIs("currency")) {
+                        currency = priced.string();
+                    }
+                    else if (priced.keyIs("unit_amount") && !priced.isNull()) {
+                        if (priced.integer() === undefined) {
+                            throw invalid("invalid price minor-unit amount");
+                        }
+                    }
+                    else if (priced.keyIs("unit_amount_decimal") && !priced.isNull()) {
+                        const decimal = priced.string();
+                        Typed.textValue(
+                            { name: "unit_amount_decimal", ty: { kind: "decimal", scale: -1 }, nullable: false },
+                            decimal
+                        );
+                    }
+                }
+                if (priced.error() !== undefined || priceId === "" || priceObject !== "price" || currency === "") {
+                    throw invalid("incomplete subscription price");
+                }
+                for (const previous of ids) {
+                    if (previous === id) { throw invalid("duplicate subscription item"); }
+                }
+                ids.push(id);
+                last = id;
+                items.push(raw);
+            }
+        }
+    }
+    if (input.error() !== undefined || !haveData || !haveMore || listObject !== "list" || (more && last === "")) {
+        throw invalid("incomplete subscription items list");
+    }
+    return { items, more, last };
+}
+
+/** Stripe can truncate embedded items. Fetch their own list before storing the subscription. */
+function Reader.subscription(self: Reader, object: Object): Object throws DbError {
+    let input = Json.reader(object.payload); input.object(); let start: i64 = -1; let end: i64 = -1; let raw = "";
+    while (input.key()) {
+        if (input.keyIs("items")) {
+            const span = input.span();
+            if (span !== undefined) { start = span.start; end = span.end; raw = object.payload.byteSlice(start, end); }
+        }
+    }
+    if (input.error() !== undefined || start < 0) { throw invalid("subscription omits items"); }
+    const embedded = subscriptionItems(raw); if (!embedded.more) { return object; }
+    let items: Vec<string> = []; let after = ""; let done = false; let ids: Vec<string> = [];
+    while (!done) {
+        let target = `/v1/subscription_items?subscription=${encode(object.id)}&limit=100`;
+        if (after !== "") { target += `&starting_after=${encode(after)}`; }
+        const page = subscriptionItems(self.get(target));
+        for (const previous of ids) {
+            if (page.last === previous && page.last !== "") {
+                throw invalid("subscription item pagination cycle");
+            }
+        }
+        ids.push(page.last);
+        for (const item of page.items) { items.push(item); }
+        if (page.more) {
+            if (page.last === after) { throw invalid("subscription item pagination did not advance"); }
+            after = page.last;
+        } else {
+            done = true;
+        }
+    }
+    let expanded = b"{\"object\":\"list\",\"has_more\":false,\"data\":[";
+    for (const at of range(0, items.length)) { if (at > 0) { expanded += b","; } expanded += utf8(items[at]); }
+    expanded += b"]}";
+    subscriptionItems(string(expanded));
+    return decodeObject(
+        object.payload.byteSlice(
+            0, start
+        ) + string(
+            expanded
+        ) + object.payload.byteSlice(
+            end, object.payload.byteLength
+        ),
+        "subscriptions"
+    );
+}
+
+/** Retry at most three times. A wait above 60 seconds fails without an early retry. */
+export function Reader.get(self: Reader, target: string): string throws DbError {
+    const request: Http.Request = {
+        method: "GET", path: target, headers: [{ name: "authorization", value: `Bearer ${self.key}` }], body: b""
+    };
+    let attempt: i64 = 0;
+    while (attempt <= 3) {
+        let answer: Http.Response = { status: 0, headers: [], body: b"" };
+        try { answer = Tls.fetch(self.base.origin(), request); } catch (error) {
+            throw dbError({ kind: "io" }, `Stripe transport: ${error.message}`);
+        }
+        if (answer.status === 200) {
+            if (!answer.body.isUtf8(0, answer.body.length)) { throw invalid("response is not UTF-8"); }
+            return string(answer.body);
+        }
+        if ((answer.status !== 429 && (answer.status < 500 || answer.status > 599)) || attempt === 3) {
+            throw dbError({ kind: "io" }, `Stripe HTTP ${answer.status}`);
+        }
+        let delay: i64 = 250; for (const n of range(0, attempt)) { delay *= 2; }
+        if (Http.header(answer.headers, "retry-after") !== undefined) {
+            const asked = Http.retryAfter(answer.headers, sys.time());
+            if (asked === undefined) { throw invalid("invalid Retry-After"); }
+            if (asked > 60000) { throw invalid("Retry-After exceeds retry budget"); }
+            delay = asked;
+        }
+        Task.sleep(delay); attempt += 1;
+    }
+    throw invalid("retry budget exhausted");
+}
+
+/* The source owner holds and closes the native finite reader. */
+/** The columns OUTPUTS of the rows of TABLE whose KEYS have the values INPUTS. */
+function stripeState(
+    connection: Access.Connection, table: string, keys: Vec<string>, inputs: Vec<Value>, outputs: Vec<Typed.Slot>
+): Vec<Vec<Value>> throws DbError {
+    let tree = Tree.table(table);
+    for (const o of outputs) {
+        tree.items.push({ expr: Tree.columnRef("", o.name), alias: "", text: "", quoted: false });
+    }
+    for (const at of range(0, keys.length)) {
+        tree = Tree.where(
+            tree,
+            Tree.equalTo(
+                Tree.field("", keys[at], Typed.valueCodec({ name: keys[at], ty: { kind: "text" }, nullable: false })),
+                Tree.value(inputs[at])
+            )
+        );
+    }
+    const source = Access.native(connection, "stripe");
+    const cursor = source.query(Tree.rows(tree, outputs), true, 100, 262144);
+    let result: Vec<Vec<Value>> = [];
+    let done = false;
+    let failure: DbError | undefined = undefined;
+    // A failed poll ends the read; the cursor is still disposed, and the poll's failure is the one reported.
+    try {
+        while (!done) {
+            const polled = cursor.poll(100, 262144);
+            switch (polled.kind) {
+                case "batch": { const batch = polled.batch;
+                    for (const row of range(0, batch.n)) {
+                        let values: Vec<Value> = [];
+                        for (const column of range(0, outputs.length)) { values.push(cell(batch, column, row)); }
+                        result.push(values);
+                    } break;
+                }
+                case "done": { done = true; break; }
+                case "yield": { break; }
+                case "blocked": {
+                    failure = dbError({ kind: "limit" }, "Stripe state query exceeds reader budget");
+                    done = true; break;
+                }
+            }
+        }
+    } catch (error) {
+        failure = error;
+    }
+    try { cursor.dispose(); } catch (error) { if (failure === undefined) { failure = error; } }
+    if (failure !== undefined) { throw failure; }
+    return result;
+}
+
+export function cursor(connection: Access.Connection, account: string, kind: string): Cursor throws DbError {
+    const rows = stripeState(
+        connection,
+        "stripe_cursors",
+        ["account", "kind"],
+        [{ kind: "text", v: account }, { kind: "text", v: kind }],
+        [
+            { name: "lower_bound", ty: { kind: "int" }, nullable: false },
+            { name: "upper_bound", ty: { kind: "int" }, nullable: false },
+            { name: "after_id", ty: { kind: "text" }, nullable: false }
+        ]
+    );
+    if (rows.length === 0) { return { lower: 0, upper: 0, after: "" }; }
+    const row = rows[0];
+    return
+    {
+        lower: Typed.integerCodec().decode(row[0]),
+        upper: Typed.integerCodec().decode(row[1]),
+        after: Typed.textCodec().decode(row[2])
+    }
+    ;
+}
+function cursorCommand(account: string, kind: string, state: Cursor): Statement throws DbError {
+    const names = ["account", "kind", "lower_bound", "upper_bound", "after_id"];
+    const values = [
+        ({ kind: "text", v: account } satisfies Value),
+        { kind: "text", v: kind },
+        { kind: "int", v: state.lower },
+        { kind: "int", v: state.upper },
+        { kind: "text", v: state.after }
+    ];
+    return Tree.upsert(
+        "stripe_cursors",
+        names,
+        [values],
+        ["account", "kind"],
+        { names: ["lower_bound", "upper_bound", "after_id"], values: [values[2], values[3], values[4]] }
+    );
+}
+function objectCommand(account: string, object: Object, sourceTime: i64): Statement throws DbError {
+    const schema = slots();
+    let names: Vec<string> = [];
+    for (const slot of schema) { names.push(slot.name); }
+    let values = object.values;
+    values[0] = { kind: "text", v: account };
+    values[15] = { kind: "int", v: sourceTime };
+    Typed.checkValues(schema, values);
+    let patch: Typed.Patch = { names: [], values: [] };
+    for (const at of range(2, names.length)) {
+        if (at !== 2 || object.created !== 0 || values[13] !== ({ kind: "boolean", v: true } satisfies Value)) {
+            patch.names.push(names[at]);
+            patch.values.push(values[at]);
+        }
+    }
+    let command = Tree.upsert(`stripe_${object.kind}`, names, [values], ["account", "id"], patch);
+    // Historical events cannot replace a more recent API snapshot or event.
+    let condition = expr("<=");
+    condition.args = [
+        Tree.field(`stripe_${object.kind}`, "source_time", Typed.integerCodec()).tree,
+        lit({ kind: "int", v: sourceTime })
+    ];
+    command.conflict[0].where = [condition];
+    return command;
+}
+function seenEvent(connection: Access.Connection, account: string, id: string): bool throws DbError {
+    const rows = stripeState(
+        connection,
+        "stripe_events",
+        ["account", "id"],
+        [{ kind: "text", v: account }, { kind: "text", v: id }],
+        [{ name: "id", ty: { kind: "text" }, nullable: false }]
+    );
+    return rows.length !== 0;
+}
+
+/** Marker and resource change commit together. A duplicate marker rolls back the batch. */
+function applyEvent(connection: Access.Connection, account: string, event: Event): bool throws DbError {
+    if (seenEvent(connection, account, event.id)) { return false; }
+    if (event.object !== undefined && event.object!.kind === "subscriptions") {
+        let input = Json.reader(event.object!.payload); input.object(); let items = "";
+        while (input.key()) {
+            if (input.keyIs("items")) {
+                const span = input.span();
+                if (span !== undefined) { items = event.object!.payload.byteSlice(span.start, span.end); }
+            }
+        }
+        if (items === "" || (subscriptionItems(items)).more) {
+            throw invalid("subscription webhook needs a complete items snapshot; use Reader.webhook to hydrate it");
+        }
+    }
+    let commands = [
+        Tree.insert(
+            "stripe_events",
+            ["account", "id", "created", "payload"],
+            [
+                [
+                    { kind: "text", v: account },
+                    { kind: "text", v: event.id },
+                    { kind: "int", v: event.created },
+                    { kind: "blob", v: utf8(event.payload) }
+                ]
+            ]
+        )
+    ];
+    if (event.object !== undefined) { commands.push(objectCommand(account, event.object!, event.created)); }
+    try {
+        connection.write(commands, []);
+        return true;
+    } catch (error) {
+        if (seenEvent(connection, account, event.id)) { return false; }
+        throw error; }
+}
+
+/** Verify the exact delivered bytes, every v1 signature, and both sides of the clock window. */
+export function verifySignature(
+    payload: bytes, header: string, secret: bytes, nowSeconds: i64, toleranceSeconds: i64
+): bool throws DbError {
+    if (secret.length === 0 || nowSeconds < 0 || toleranceSeconds < 1) {
+        throw invalid("invalid signature parameters");
+    }
+    let timestamp = ""; let signatures: Vec<bytes> = [];
+    for (const component of header.split(",")) {
+        const entry = component.trim();
+        const equals = entry.byteIndexOf("=");
+        if (equals < 0) { throw invalid("malformed signature header"); }
+        const name = entry.byteSlice(0, equals); const value = entry.byteSlice(equals + 1, entry.byteLength);
+        if (name === "t") {
+            if (timestamp !== "") { throw invalid("duplicate signature timestamp"); }
+            timestamp = value;
+        }
+        else if (name === "v1") {
+            const decoded = Text.hexDecode(value);
+            if (decoded !== undefined && decoded.length === 32) { signatures.push(decoded); }
+        }
+    }
+    let seconds = Text.parseI64(timestamp).valueOr(-1);
+    if (
+        seconds < 0
+            || (seconds <= nowSeconds && nowSeconds - seconds > toleranceSeconds)
+            || (seconds > nowSeconds && seconds - nowSeconds > toleranceSeconds)
+    ) {
+        throw invalid("signature timestamp outside tolerance");
+    }
+    const digest = Crypto.hmacSha256(secret, utf8(`${timestamp}.`) + payload); let accepted = false;
+    for (const signature of signatures) {
+        const matches = Crypto.equal(digest, signature);
+        if (matches) { accepted = true; }
+    }
+    if (!accepted) { throw invalid("signature mismatch"); } return true;
+}
+/** The event in `payload` once its Stripe `signature` checks with `secret`. */
+function signedEvent(
+    payload: bytes, signature: string, secret: bytes, nowSeconds: i64, toleranceSeconds: i64
+): Event throws DbError {
+    verifySignature(payload, signature, secret, nowSeconds, toleranceSeconds);
+    if (!payload.isUtf8(0, payload.length)) { throw invalid("event is not UTF-8"); }
+    return decodeEvent(string(payload));
+}
+export function webhook(
+    connection: Access.Connection,
+    account: string,
+    payload: bytes,
+    signature: string,
+    secret: bytes,
+    nowSeconds: i64,
+    toleranceSeconds: i64
+): bool throws DbError {
+    return applyEvent(connection, account, signedEvent(payload, signature, secret, nowSeconds, toleranceSeconds));
+}
+
+/** Use the caller's read-only reader when a subscription webhook needs item pagination. */
+export function Reader.webhook(
+    self: Reader,
+    connection: Access.Connection,
+    payload: bytes,
+    signature: string,
+    secret: bytes,
+    nowSeconds: i64,
+    toleranceSeconds: i64
+): bool throws DbError {
+    let event = signedEvent(payload, signature, secret, nowSeconds, toleranceSeconds);
+    if (seenEvent(connection, self.account, event.id)) { return false; }
+    if (event.object !== undefined && event.object!.kind === "subscriptions") {
+        event.object = self.subscription(event.object!);
+    }
+    return applyEvent(connection, self.account, event);
+}
+
+/** Resume a fixed created window. Inclusive lower bounds cover timestamp ties on the next run. */
+export function Reader.sync(
+    self: Reader, connection: Access.Connection, kind: string, throughSeconds: i64
+): i64 throws DbError {
+    if (kind !== "events" && objectKind(kind) === "") { throw invalid("unknown resource kind"); }
+    let state = cursor(connection, self.account, kind);
+    if (throughSeconds < state.lower || throughSeconds < state.upper || throughSeconds < 0) {
+        throw invalid("sync time moved backwards");
+    }
+    if (state.after === "") { state.upper = throughSeconds; }
+    // Stripe retains listable events for 30 days. Never advance across a missing interval.
+    if (kind === "events" && state.lower > 0 && throughSeconds - state.lower > 2592000) {
+        throw invalid("event cursor exceeds Stripe retention; reconcile all resources first");
+    }
+    let count: i64 = 0; let done = false; let visited: Vec<string> = [];
+    while (!done) {
+        let target = `/v1/${kind}?limit=100&created[gte]=${state.lower}&created[lte]=${state.upper}`;
+        if (kind === "subscriptions") { target += "&status=all"; }
+        if (state.after !== "") { target += `&starting_after=${encode(state.after)}`; }
+        const page = decodePage(self.get(target), kind);
+        if (page.more && (page.last === state.after || page.last === "")) {
+            throw invalid("pagination did not advance");
+        }
+        for (const previous of visited) {
+            if (previous === page.last && page.last !== "") { throw invalid("pagination cycle"); }
+        }
+        visited.push(page.last);
+        let commands: Vec<Statement> = [];
+        for (const object of page.objects) {
+            if (object.created < state.lower || object.created > state.upper) {
+                throw invalid("resource outside sync window");
+            }
+            let complete = object;
+            if (kind === "subscriptions") { complete = self.subscription(object); }
+            commands.push(objectCommand(self.account, complete, state.upper));
+            count += 1;
+        }
+        // Descending event pages are safe because resource updates compare source_time.
+        for (const event of page.events) {
+            if (event.created < state.lower || event.created > state.upper) {
+                throw invalid("event outside sync window");
+            }
+            const alreadySeen = seenEvent(connection, self.account, event.id);
+            if (!alreadySeen) {
+                commands.push(
+                    Tree.insert(
+                        "stripe_events",
+                        ["account", "id", "created", "payload"],
+                        [
+                            [
+                                { kind: "text", v: self.account },
+                                { kind: "text", v: event.id },
+                                { kind: "int", v: event.created },
+                                { kind: "blob", v: utf8(event.payload) }
+                            ]
+                        ]
+                    )
+                );
+                if (event.object !== undefined) {
+                    let complete = event.object!;
+                    if (complete.kind === "subscriptions") { complete = self.subscription(complete); }
+                    commands.push(objectCommand(self.account, complete, event.created));
+                }
+                count += 1;
+            }
+        }
+        if (page.more) { state.after = page.last; } else { state.lower = state.upper; state.after = ""; done = true; }
+        commands.push(cursorCommand(self.account, kind, state)); connection.write(commands, []);
+    }
+    return count;
+}

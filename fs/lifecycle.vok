@@ -1,0 +1,1823 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Committed range lifecycle: publication generations, retained roots and topology.
+// This client shares the range journal and snapshot with FS and Object; clocks and
+// disappearing clients never authorize deletion.
+import * as Memory from "vok/memory";
+import * as Crypto from "vok/crypto";
+import {hexEncode} from "vok/text";
+import {NativePages, ResourceLease} from "@vok/storage/disk";
+import * as Codec from "@vok/storage/codec";
+import * as Store from "@vok/storage/store";
+import * as Protocol from "./protocol.vok";
+import {
+    Ordered, nativeOrdered, adoptOrdered, bindOrdered, orderedPosition, writeOrderedPosition, treeRoot
+} from "@vok/storage/ordered";
+import {Catalog, nativeCatalog, adoptCatalog, writeNativeCatalog, copyCatalog, catalogRoot} from "@vok/storage/catalog";
+const MAX_PINS: i64 = 8192;
+export const MAX_ROOTS: i64 = 65536;
+export const STAGED_PIN: i64 = 0;
+export const READER_PIN: i64 = 1;
+export const BACKUP_PIN: i64 = 2;
+/** A piece of an erasure-coded stripe: the pin "stripe:" + the piece's digest holds every piece of the stripe in code
+ * order (Volume, erasure-coded stripes). */
+export const STRIPE_PIN: i64 = 3;
+export const STRIPE_PREFIX = "stripe:";
+export const CAPTURE_GC: i64 = 1;
+export const CAPTURE_MIGRATION: i64 = 2;
+export const CAPTURE_BACKUP: i64 = 3;
+export const MAX_CAPTURE_PAGE: i64 = 32;
+export const CAPTURE_BUILDING: i64 = 0;
+export const CAPTURE_READY: i64 = 1;
+export const CAPTURE_SEALED: i64 = 2;
+const TAG_CAPTURE_BEGIN = 9u;
+const TAG_CAPTURE_PAGE = 10u;
+const TAG_CAPTURE_PURGE = 11u;
+const TAG_CAPTURE_FINISH = 12u;
+const TAG_CAPTURE_DROP = 13u;
+const MAX_PIN_ID_BYTES: i64 = 128;
+const MAX_GENERATION: i64 = 4611686018427387903;
+const STATE_MAGIC = b"GIZ-LIFECYCLE-STATE-1\u0000";
+const COMMAND_MAGIC = b"GIZ-LIFECYCLE-1\u0000";
+// A disposable projection of committed catalogs, never an independent durable
+// authority. Source records own references; one ordered index serves every page.
+type RootReference = {blob: Store.Identity; total: i64; retained: i64;};
+type RootSource = {version: string; staged: bool; roots: Store.Roots; seen: i64;};
+export type RootIndex = {
+    references: Catalog<RootReference>;
+    sources: Catalog<RootSource>;
+    serial: i64;
+    mark: Ordered;
+    markCut: i64;
+    published: Ordered;
+    limit: i64;
+    pages: Option<Ref<NativePages>>;
+};
+export type RootPage = {roots: Vec<Store.Identity>; next: string;};
+export type CapturePage = {roots: Vec<Store.Identity>; examined: i64; next: string; done: bool;};
+export function newRootIndex(): RootIndex {
+    return {
+        references: new Catalog<RootReference>(true),
+        sources: new Catalog<RootSource>(true),
+        serial: 0,
+        mark: new Ordered(),
+        markCut: -1,
+        published: new Ordered(),
+        limit: MAX_ROOTS,
+        pages: undefined
+    };
+}
+// A root page that admission or IO refuses fails its command with the error's message.
+const PAGE_IO = "root page IO";
+function writeReference(ref: RootReference): bytes {
+    let out = b"";
+    Store.writeIdentity(out, ref.blob);
+    Codec.writeInt(out, ref.total);
+    Codec.writeInt(out, ref.retained);
+    return out;
+}
+function readReference(wire: bytes): RootReference throws string {
+    let reader = Codec.reader(wire);
+    const blob = reader.identity();
+    const total = reader.int64();
+    const retained = reader.int64();
+    if (reader.bad || !reader.done() || !Store.valid(blob) || total < 1 || retained < 0 || retained > total) {
+        throw "invalid root reference page";
+    }
+    return { blob, total, retained };
+}
+function writeSource(source: RootSource): bytes {
+    let out = b"";
+    Codec.writeText(out, source.version);
+    Codec.writeFlag(out, source.staged);
+    Codec.writeInt(out, source.seen);
+    Store.writeRoots(out, source.roots);
+    return out;
+}
+function readSource(wire: bytes, owner: Ref<NativePages>): RootSource throws string {
+    let reader = Codec.reader(wire);
+    const version = reader.textWithin(128);
+    const staged = reader.flag();
+    const seen = reader.int64();
+    const roots = reader.roots(owner, MAX_ROOTS);
+    if (reader.bad || !reader.done() || seen < 0) { throw "invalid root source page"; }
+    return { version, staged, roots, seen };
+}
+export function nativeRootIndex(owner: Ref<NativePages>): RootIndex throws string {
+    try {
+        const references = nativeCatalog<RootReference>(owner, true, 4096, writeReference, readReference);
+        const sources = nativeCatalog<RootSource>(owner, true, 4096, writeSource, wire => {
+            return readSource(wire, owner);
+        });
+        return {
+            references,
+            sources,
+            serial: 0,
+            mark: nativeOrdered(owner),
+            markCut: -1,
+            published: nativeOrdered(owner),
+            limit: 4611686018427387903,
+            pages: owner
+        };
+    } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+}
+export function RootIndex.count(self: RootIndex): i64 { return self.references.length; }
+export function RootIndex.fence(self: mut RootIndex, cut: i64, roots: Vec<Store.Identity>): void {
+    if (self.markCut === cut) { return; }
+    let mark = self.mark;
+    let cursor = self.mark.first();
+    while (cursor.node >= 0) { const key = self.mark.keyAt(cursor); mark.remove(key); cursor = self.mark.next(cursor); }
+    for (const blob of roots) { mark.put(utf8(blob.digest), 0); }
+    self.mark = mark;
+    self.markCut = cut;
+}
+export function RootIndex.marked(self: RootIndex, digest: string): bool {
+    return self.mark.get(utf8(digest)) !== undefined;
+}
+export function RootIndex.begin(self: mut RootIndex): void {
+    assert(self.serial < 4611686018427387903);
+    self.serial += 1;
+}
+function RootIndex.reference(self: RootIndex, digest: string): Option<RootReference> {
+    return self.references.get(utf8(digest));
+}
+/** The number of references to BLOB (files, objects, pins): 0 when none. */
+export function RootIndex.referenceCount(
+    self: RootIndex, blob: Store.Identity
+): i64 {const ref = self.reference(blob.digest);
+    if (ref === undefined) { return 0; } else { if (!Store.same(ref.blob, blob)) { return 0; } return ref.total; }}
+function RootIndex.adjustRoots(
+    self: mut RootIndex, roots: Store.Roots, staged: bool, delta: i64
+): bool throws string {
+    return self.adjustSources([{ roots, staged, delta, bounds: undefined }]);
+}
+type ReferenceChange = {blob: Store.Identity; amount: i64; retained: i64;};
+type ReferenceEdit = {ref: RootReference; before: i64; fresh: bool; done: bool;};
+type ReferenceInput = {roots: Store.Roots; staged: bool; delta: i64; bounds: Option<Store.ExtentRange>;};
+const ROOT_BATCH: i64 = 64;
+/** Validate the bounded delta before editing rows. A disappearing reference
+ * transfers its slot to a new identity; shared references keep their counts. */
+function RootIndex.flushReferences(self: mut RootIndex, changes: Map<string, ReferenceChange>): bool throws string {
+    let edits: Vec<ReferenceEdit> = []; for (const entry of changes.values()) {
+        if (!Store.valid(entry.blob)) { throw "invalid indexed immutable identity"; }
+        const existing = self.references.get(utf8(entry.blob.digest));
+        let ref: RootReference = { blob: entry.blob, total: 0, retained: 0 };
+        if (existing !== undefined) {
+            ref = existing;
+            if (!Store.same(ref.blob, entry.blob)) { throw "conflicting retained immutable identity"; }
+        }
+        if (entry.amount === 0 && entry.retained === 0) { continue; }
+        const before = ref.retained;
+        if (
+            (entry.amount > 0 && ref.total > 4611686018427387903 - entry.amount)
+                || (entry.amount < 0 && ref.total < -entry.amount)
+                || (entry.retained > 0 && ref.retained > 4611686018427387903 - entry.retained)
+                || (entry.retained < 0 && ref.retained < -entry.retained)
+        ) {
+            throw "retained root reference arithmetic exhausted";
+        }
+        ref.total += entry.amount;
+        ref.retained += entry.retained;
+        if (ref.total < 0 || ref.retained < 0 || ref.retained > ref.total) {
+            throw "invalid retained root reference count";
+        }
+        edits.push({ ref, before, fresh: existing === undefined, done: false });
+    }
+    for (const i of range(0, edits.length)) {
+        if (edits[i].ref.total !== 0) { continue; }
+        const oldKey = utf8(edits[i].ref.blob.digest);
+        let replacement: i64 = -1;
+        for (const j of range(0, edits.length)) {
+            if (edits[j].fresh && !edits[j].done && edits[j].ref.total > 0) { replacement = j; break; }
+        }
+        if (replacement >= 0) {
+            const next = edits[replacement].ref;
+            assert((self.references.rekey(oldKey, utf8(next.blob.digest), next)));
+            edits[replacement].done = true;
+        } else {
+            assert(self.references.remove(oldKey));
+        }
+        edits[i].done = true;
+    }
+    for (const edit of edits) {
+        const key = utf8(edit.ref.blob.digest);
+        if (!edit.done) { self.references.put(key, edit.ref); }
+        if (edit.ref.retained === 0) {
+            self.published.remove(key);
+        } else if (edit.before === 0) {
+            self.published.put(key, 0);
+        }
+    }
+    return true;
+}
+function RootIndex.adjustSources(self: mut RootIndex, inputs: Vec<ReferenceInput>): bool throws string {
+    let lease: ResourceLease | undefined = undefined;
+    if (self.pages !== undefined) {
+        let pages = Memory.load(self.pages!);
+        try { lease = pages.credits.reserve(ROOT_BATCH * 2048 + 8192, 0); } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+    }
+    let changes = new Map<string, ReferenceChange>();
+    try {
+        for (const input of inputs) {
+            const bounds2 = input.bounds;
+            let opened: Option<Store.RootIterator> = undefined;
+            try {
+                if (bounds2 === undefined) { opened = input.roots.iterator(); } else {
+                    opened = input.roots.iteratorRange(bounds2);
+                }
+            } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+            self.collectReferences(opened!, input.staged, input.delta, changes);
+        }
+        return self.flushReferences(changes);
+    } finally {
+        if (lease !== undefined) {
+            let pages = Memory.load(self.pages!);
+            pages.credits.giveBack(lease);
+        }
+    }
+}
+/** Adds DELTA references of BLOB to CHANGES, and writes them when they reach ROOT_BATCH blobs. */
+function RootIndex.tally(
+    self: mut RootIndex, changes: mut Map<string, ReferenceChange>, blob: Store.Identity, staged: bool, delta: i64
+): bool throws string {
+    const old = changes.get(blob.digest);
+    let amount = delta;
+    let retained: i64 = 0;
+    if (!staged) { retained = delta; }
+    if (old !== undefined) {
+        if (!Store.same(old.blob, blob)) {
+            throw "conflicting root identities in one bounded batch";
+        }
+        amount += old.amount;
+        retained += old.retained;
+    }
+    changes.set(blob.digest, { blob, amount, retained });
+    if (changes.size() >= ROOT_BATCH) {
+        self.flushReferences(changes);
+        changes = new Map<string, ReferenceChange>();
+    }
+    return true;
+}
+function RootIndex.collectReferences(
+    self: mut RootIndex, opened: Store.RootIterator, staged: bool, delta: i64, changes: mut Map<string, ReferenceChange>
+): bool throws string {
+    let iterator = opened;
+    let failure: string | undefined = undefined;
+    try {
+        while (true) {
+            let row: Option<Store.Identity> = undefined;
+            try { row = iterator.next(); } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+            if (row === undefined) { break; }
+            self.tally(changes, row, staged, delta);
+        }
+    } catch (error) { failure = error; }
+    // The iterator is disposed on every path; the first failure is the one reported.
+    let closed: string | undefined = undefined;
+    try { iterator.dispose(); } catch (error) { closed = `${PAGE_IO}: ${error.message()}`; }
+    if (failure !== undefined) { throw failure; }
+    if (closed !== undefined) { throw closed; }
+    return true;
+}
+/* The canonical FS supplies the original directory and expanded edit. The
+ * prior source must match it before only the touched records may be replaced. */
+/** RANGES (FS.ManifestEdit) are disjoint and each holds whole spans before and after the change, so each span is
+ * counted once. DELTA, when the edit has one, gives the same counts without a walk of the spans. */
+export function RootIndex.replaceRange(
+    self: mut RootIndex,
+    key: string,
+    version: string,
+    roots: Store.Roots,
+    before: Store.Spans,
+    ranges: Vec<Store.ExtentRange>,
+    delta: Option<Store.BlobDelta>
+): bool throws string {
+    self.references.resetWork();
+    self.sources.resetWork();
+    const address = utf8(key);
+    const prior = self.sources.get(address);
+    if (prior === undefined) { return self.replaceRoots(key, version, false, (): Store.Roots => { return roots; }); }
+    const old = prior;
+    if (old.staged || !Store.sameRoots(old.roots, Store.manifestRoots(before))) {
+        throw "filesystem root delta differs from its canonical source";
+    } // Additions count first: a delta of many commands can remove a blob that an earlier one added, and a count must not
+    // fall below zero when a batch of changes is written between them.
+    if (!Store.sameRoots(old.roots, roots) && delta !== undefined) {
+        let changes = new Map<string, ReferenceChange>();
+        for (const blob of delta.added) { self.tally(changes, blob, false, 1); }
+        for (const blob of delta.removed) { self.tally(changes, blob, false, -1); }
+        self.flushReferences(changes);
+    }
+    else if (!Store.sameRoots(old.roots, roots)) {
+        let inputs: Vec<ReferenceInput> = [];
+        for (const bounds of ranges) {
+            inputs.push({ roots: old.roots, staged: false, delta: -1, bounds });
+            inputs.push({ roots, staged: false, delta: 1, bounds });
+        }
+        self.adjustSources(inputs);
+    }
+    self.sources.put(address, { version, staged: false, roots, seen: self.serial });
+    return true;
+}
+export function RootIndex.replace(
+    self: mut RootIndex, key: string, version: string, staged: bool, pull: () => Vec<Store.Identity>
+): bool throws string {
+    return self.replaceRoots(key, version, staged, (): Store.Roots => { return Store.roots(pull()); });
+}
+export function RootIndex.replaceManifest(
+    self: mut RootIndex, key: string, version: string, spans: Store.Spans
+): bool throws string {
+    return self.replaceRoots(key, version, false, (): Store.Roots => { return Store.manifestRoots(spans); });
+}
+export function RootIndex.replaceRoots(
+    self: mut RootIndex, key: string, version: string, staged: bool, pull: () => Store.Roots
+): bool throws string {
+    self.references.resetWork(); self.sources.resetWork();
+    const address = utf8(key);
+    const prior = self.sources.get(address);
+    if (prior !== undefined) {
+        const found = prior;
+        if (version.byteLength > 0 && found.version === version && found.staged === staged) {
+            if (found.seen !== self.serial) { self.sources.put(address, {...found, seen: self.serial}); }
+            return true;
+        }
+    }
+    let roots = pull();
+    // A source with no roots holds nothing and has no row: a create changes a new inode and its directory, neither with roots.
+    if (prior === undefined && roots.length === 0) { return true; }
+    if (self.pages !== undefined) {
+        try { roots = roots.page(self.pages!); } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+    }
+    let inputs: Vec<ReferenceInput> = [];
+    if (prior !== undefined) {
+        const found = prior;
+        if (found.staged === staged && Store.sameRoots(found.roots, roots)) {
+            // Unchanged roots keep their row: most changes (a directory, times, modes) touch no root. A stale version
+            // only makes the next reconciliation (begin, finish) compare the roots again.
+            if (found.seen !== self.serial) {
+                self.sources.put(address, { version, staged, roots, seen: self.serial });
+            }
+            return true;
+        } inputs.push(
+            { roots: found.roots, staged: found.staged, delta: -1, bounds: undefined }
+        );} inputs.push({ roots, staged, delta: 1, bounds: undefined }); self.adjustSources(
+            inputs
+        ); self.sources.put(address, { version, staged, roots, seen: self.serial }); return true;
+}
+/** Reconciliation walks a captured source catalog and never collects stale keys. */
+export function RootIndex.finish(self: mut RootIndex, prefix: string): bool throws string {
+    const sources = self.sources;
+    let cursor = sources.keyed(utf8(prefix));
+    while (true) {
+        const slot = cursor.nextSlot();
+        if (slot === undefined) { break; }
+        const source = sources.getAtSlot(slot)!;
+        if (source.seen !== self.serial) { self.drop(string(sources.keyAtSlot(slot)!)); }
+    }
+    return self.admitted();
+}
+export function RootIndex.drop(self: mut RootIndex, key: string): bool throws string {
+    const source = self.sources.get(utf8(key));
+    if (source === undefined) { return false; }
+    self.adjustRoots(source.roots, source.staged, -1);
+    assert(self.sources.remove(utf8(key)));
+    return true;
+}
+export function RootIndex.admitted(self: RootIndex): bool throws string {
+    if (self.references.length > self.limit) { throw "retained roots admission exhausted"; }
+    return true;
+}
+export function RootIndex.contains(
+    self: RootIndex, blob: Store.Identity, exact: bool
+): bool {const ref = self.reference(blob.digest);
+    if (ref === undefined) {
+        return false;
+    } else {
+        if (exact) { return Store.same(ref.blob, blob); }
+        return ref.blob.tenant === blob.tenant;
+}}
+export function RootIndex.retained(self: RootIndex, blob: Store.Identity): bool {
+    const ref = self.reference(blob.digest);
+    if (ref === undefined) { return false; } else { return ref.retained > 0 && Store.same(ref.blob, blob); }}
+export function RootIndex.page(self: RootIndex, after: string, count: i64): RootPage {
+    let cursor = self.references.keyedAfter(b"", utf8(after));
+    let roots: Vec<Store.Identity> = [];
+    let next = "";
+    while (roots.length < count) {
+        const row = cursor.next();
+        if (row === undefined) { return { roots, next: "" }; }
+        const ref = row;
+        roots.push(ref.blob);
+        next = ref.blob.digest;
+    }
+    if (cursor.next() === undefined) { next = ""; }
+    return { roots, next };
+}
+export function RootIndex.capturePage(self: RootIndex, after: string, count: i64, staged: bool): CapturePage {
+    return referencePage(self.references, after, count, staged);
+}
+function referencePage(references: Catalog<RootReference>, after: string, count: i64, staged: bool): CapturePage {
+    assert(count >= 1 && count <= MAX_CAPTURE_PAGE);
+    let cursor = references.keyedAfter(b"", utf8(after));
+    let roots: Vec<Store.Identity> = [];
+    let examined: i64 = 0;
+    let next = after;
+    while (examined < count) {
+        const row = cursor.next();
+        if (row === undefined) { return { roots, examined, next, done: true }; }
+        const ref = row;
+        next = ref.blob.digest;
+        if (staged || ref.retained > 0) { roots.push(ref.blob); }
+        examined += 1;
+    }
+    return { roots, examined, next, done: cursor.next() === undefined };
+}
+export function RootIndex.all(self: RootIndex, staged: bool): Vec<Store.Identity> {
+    let roots: Vec<Store.Identity> = [];
+    let cursor = self.references.cursor();
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        const ref = row;
+        if (staged || ref.retained > 0) { roots.push(ref.blob); }
+    }
+    return roots;
+}
+export type Pin = {id: string; kind: i64; roots: Vec<Store.Identity>; created: i64;};
+export type Capture = {
+    profile: i64;
+    id: string;
+    generation: i64;
+    cut: i64;
+    term: i64;
+    total: i64;
+    examined: i64;
+    after: string;
+    phase: i64;
+    finished: i64;
+    roots: Catalog<Store.Identity>;
+    bytes: i64;
+    frozen: Option<Catalog<RootReference>>;
+    stages: Option<Ordered>;
+};
+export type State = {
+    tenant: string;
+    generation: i64;
+    pins: Catalog<Pin>;
+    mark: Vec<Store.Identity>;
+    cut: i64;
+    endpoints: Vec<Protocol.Endpoint>;
+    maxId: i64;
+    active: Vec<i64>;
+    target: Vec<i64>;
+    migration: Vec<Store.Identity>;
+    migrated: i64;
+    restoreRoots: Vec<Store.Identity>;
+    restored: i64;
+    encoded: i64;
+    pinRootCount: i64;
+    stagedRoots: Ordered;
+    pendingPins: Ordered;
+    adoptionChecks: i64;
+    capture: Option<Ref<Capture>>;
+    stageIds: Ordered;
+    pages: Option<Ref<NativePages>>;
+};
+export type Command =
+    | {kind: "pin"; id: string; profile: i64; roots: Vec<Store.Identity>;}
+    | {kind: "release"; id: string;}
+    | {kind: "fence"; generation: i64; roots: Vec<Store.Identity>;}
+    | {kind: "plan"; endpoints: Vec<Protocol.Endpoint>; target: Vec<i64>; roots: Vec<Store.Identity>;}
+    | {kind: "progress"; start: i64; count: i64;}
+    | {kind: "recovered"; start: i64; count: i64;}
+    | {kind: "cancel";}
+    | {kind: "captureBegin"; profile: i64; id: string; generation: i64; base: i64; term: i64; total: i64;}
+    | {kind: "capturePage"; after: string; examined: i64; next: string; done: bool; roots: Vec<Store.Identity>;}
+    | {kind: "capturePurge"; count: i64;}
+    | {kind: "captureFinish";}
+    | {kind: "captureDrop";}
+    | {kind: "finish"; target: Vec<i64>;};
+export function rootsContain(roots: Vec<Store.Identity>, blob: Store.Identity): bool {
+    for (const root of roots) { if (Store.same(root, blob)) { return true; } }
+    return false;
+}
+// Physical names bind tenant+digest; a corrupt observed length must never make a
+// referenced filename appear unreachable to a collector.
+export function namedRoot(roots: Vec<Store.Identity>, blob: Store.Identity): bool {
+    for (const root of roots) { if (root.tenant === blob.tenant && root.digest === blob.digest) { return true; } }
+    return false;
+}
+function addRoot(roots: mut Vec<Store.Identity>, blob: Store.Identity): bool throws string {
+    if (!Store.valid(blob)) { throw "invalid retained immutable identity"; }
+    if (!rootsContain(roots, blob)) {
+        if (roots.length >= MAX_ROOTS) { throw "retained roots admission exhausted"; }
+        roots.push(blob);
+    }
+    return true;
+}
+export function newState(tenant: string, generation: i64, endpoints: Vec<Protocol.Endpoint>): State {
+    let ids: Vec<i64> = [];
+    let maxId: i64 = 0;
+    for (const endpoint of endpoints) { ids.push(endpoint.id); if (endpoint.id > maxId) { maxId = endpoint.id; } }
+    let state: State = {
+        tenant,
+        generation,
+        pins: new Catalog<Pin>(true),
+        mark: [],
+        cut: 0,
+        endpoints,
+        maxId,
+        active: ids,
+        target: [],
+        migration: [],
+        migrated: 0,
+        restoreRoots: [],
+        restored: 0,
+        encoded: 0,
+        pinRootCount: 0,
+        stagedRoots: new Ordered(),
+        pendingPins: new Ordered(),
+        adoptionChecks: 0,
+        capture: undefined,
+        stageIds: new Ordered(),
+        pages: undefined
+    };
+    refreshSize(state);
+    return state;
+}
+export function roots(state: State, staged: bool): Vec<Store.Identity> throws string {
+    let result: Vec<Store.Identity> = [];
+    let cursor = state.pins.cursor();
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        const pin = row;
+        if (pin.kind === STAGED_PIN && !staged) { continue; }
+        for (const blob of pin.roots) { addRoot(result, blob); }
+    }
+    return result;
+}
+export function pinned(state: State, blob: Store.Identity): bool {
+    let cursor = state.pins.cursor();
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        if (rootsContain(row.roots, blob)) { return true; }
+    }
+    return false;
+}
+/** Adoption belongs to the same committed publication as the verified semantic
+ * reference. It never advances a generation or offers a public stage-unpin path. */
+export function adopt(state: mut State, index: mut RootIndex): Vec<string> throws string {
+    // Each command adopts. Its pending pins and published roots are pending edits of native trees: take hands them over
+    // with no page write. The candidates live in memory for this call only.
+    let candidates = new Ordered();
+    try {
+        for (const entry of state.pendingPins.take()) { candidates.put(entry.key, entry.value); }
+        for (const entry of index.published.take()) {
+            for (const slot of state.stagedRoots.prefixValues(entry.key + b"\u0000")) {
+                const row = state.pins.getAtSlot(slot);
+                if (row !== undefined) { candidates.put(utf8(row.id), slot); }
+            }
+        }
+    } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+    state.adoptionChecks = 0;
+    let removed: Vec<string> = [];
+    let at = candidates.first();
+    while (at.node >= 0) {
+        const row = state.pins.getAtSlot(candidates.valAt(at));
+        if (row !== undefined) {
+            const pin = row;
+            state.adoptionChecks += 1;
+            let published = pin.kind === STAGED_PIN && pin.roots.length > 0;
+            if (published) {
+                for (const blob of pin.roots) { if (!index.retained(blob)) { published = false; break; } }
+            }
+            if (published) { removed.push(pin.id); removePin(state, pin); }
+        }
+        at = candidates.next(at);
+    }
+    return removed;
+}
+function stageRootKey(blob: Store.Identity, id: string): bytes { return utf8(`${blob.digest}\u0000${id}`); }
+function removePin(state: mut State, pin: Pin): void {
+    if (pin.kind === STAGED_PIN) {
+        for (const blob of pin.roots) { state.stagedRoots.remove(stageRootKey(blob, pin.id)); }
+        state.pendingPins.remove(utf8(pin.id));
+        state.stageIds.remove(utf8(pin.id));
+    }
+    assert(state.pins.remove(utf8(pin.id))); state.encoded -= pinBytes(pin); state.pinRootCount -= pin.roots.length;
+}
+function validRoots(state: State, roots: Vec<Store.Identity>): bool {
+    if (roots.length > MAX_ROOTS) { return false; }
+    for (const root of roots) { if (!Store.valid(root) || root.tenant !== state.tenant) { return false; } }
+    return true;
+}
+function equalRoots(a: Vec<Store.Identity>, b: Vec<Store.Identity>): bool {
+    if (a.length !== b.length) { return false; }
+    for (const i of range(0, a.length)) { if (!Store.same(a[i], b[i])) { return false; } }
+    return true;
+}
+function validIds(endpoints: Vec<Protocol.Endpoint>, ids: Vec<i64>): bool {
+    if (ids.length < 1 || ids.length > Protocol.MAX_ENDPOINTS) { return false; }
+    let seen: Vec<i64> = [];
+    for (const id of ids) {
+        if (seen.includes(id)) { return false; }
+        let found = false;
+        for (const p of endpoints) { if (p.id === id) { found = true; } }
+        if (!found) { return false; }
+        seen.push(id);
+    }
+    return true;
+}
+function writeCaptureHeader(out: mut bytes, capture: Capture): void {
+    out.push(1u);
+    Codec.writeInt(out, capture.profile);
+    Codec.writeText(out, capture.id);
+    Codec.writeInt(out, capture.generation);
+    Codec.writeInt(out, capture.cut);
+    Codec.writeInt(out, capture.term);
+    Codec.writeInt(out, capture.total);
+    Codec.writeInt(out, capture.examined);
+    Codec.writeText(out, capture.after);
+    Codec.writeInt(out, capture.phase);
+    Codec.writeInt(out, capture.finished);
+    Codec.writeInt(out, capture.roots.length);
+}
+function captureBytes(capture: Option<Ref<Capture>>): i64 {
+    if (capture === undefined) { return 0; }
+    const value = Memory.load(capture);
+    let head = b"";
+    writeCaptureHeader(head, value);
+    return head.length + value.bytes;
+}
+export function captured(state: State): Capture { return Memory.load(state.capture!); }
+function dropCapture(state: mut State): void {
+    state.encoded -= captureBytes(state.capture);
+    state.capture = undefined;
+}
+export function capturing(state: State): bool {
+    if (state.capture === undefined) { return false; }
+    const capture = captured(state);
+    return capture.phase<CAPTURE_SEALED;
+}
+export function migrationCount(state: State): i64 {
+    if (state.capture !== undefined) {
+        const capture = captured(state);
+        if (capture.profile === CAPTURE_MIGRATION) { return capture.roots.length; }
+    }
+    return state.migration.length;
+}
+export function migrationRoot(state: State, index: i64): Store.Identity {
+    if (state.capture !== undefined) {
+        const capture = captured(state);
+        if (capture.profile === CAPTURE_MIGRATION) { return capture.roots.at(index); }
+    }
+    return state.migration[index];
+}
+export function capturedMark(state: State, digest: string): bool {
+    if (state.capture === undefined) { return false; }
+    const capture = captured(state);
+    return capture.profile === CAPTURE_GC
+        && capture.phase === CAPTURE_SEALED
+        && capture.roots.get(utf8(digest)) !== undefined;
+}
+function stagedPage(state: State, count: i64): Vec<string> {
+    let ids: Vec<string> = [];
+    let stages = state.stageIds;
+    if (state.capture !== undefined && captured(state).stages !== undefined) { stages = captured(state).stages!; }
+    let at = stages.first();
+    let references: i64 = 0;
+    while (at.node >= 0 && ids.length < count) {
+        const id = string(stages.keyAt(at));
+        const row = state.pins.get(utf8(id));
+        let cost: i64 = 1;
+        if (row !== undefined) { cost = row.roots.length; if (cost === 0) { cost = 1; } }
+        if (cost > MAX_CAPTURE_PAGE - references) { break; }
+        references += cost;
+        ids.push(id);
+        at = stages.next(at);
+    }
+    return ids;
+}
+/** Legacy whole-backup release is scoped to that backup's bounded page pins;
+ * it never scans unrelated retained roots or releases staging authority. */
+function backupPrefix(id: string): string { return `backup-page:${hexEncode(Crypto.sha256(utf8(id)))}:`; }
+export function backupPageId(id: string, start: i64): string { return `${backupPrefix(id)}${start}`; }
+export function reservedPin(id: string): bool {
+    return id.startsWith("stage:")
+        || id.startsWith("backup:")
+        || id.startsWith("backup-page:")
+        || id.startsWith(STRIPE_PREFIX);
+}
+export function backupPages(state: State, id: string): Vec<string> {
+    let ids: Vec<string> = [];
+    if (!id.startsWith("backup:") || state.pins.get(utf8(id)) !== undefined) { return ids; }
+    const archive = id.byteSlice(7, id.byteLength);
+    let cursor = state.pins.keyed(utf8(backupPrefix(archive)));
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        const pin = row;
+        if (pin.kind === BACKUP_PIN) { ids.push(pin.id); }
+    }
+    return ids;
+}
+export function describe(endpoints: Vec<Protocol.Endpoint>): string {
+    let text = "";
+    for (const p of endpoints) {
+        if (text.byteLength > 0) { text += ";"; }
+        text += `${p.id},${p.host},${p.port},${p.backend.provider},${p.backend.site},${p.backend.incarnation}${Protocol.transportText(
+            p.transport
+        )}`;
+    }
+    return text;
+}
+export function encode(command: Command): bytes {
+    let out = COMMAND_MAGIC;
+    switch (command.kind) {
+        case "pin": { const id = command.id; const profile = command.profile; const roots = command.roots;
+            out.push(1u);
+            Codec.writeText(out, id);
+            Codec.writeInt(out, profile);
+            Store.writeIdentities(out, roots); break;
+        }
+        case "release": { const id = command.id; out.push(2u); Codec.writeText(out, id); break; }
+        case "fence": { const generation = command.generation; const roots = command.roots;
+            out.push(3u);
+            Codec.writeInt(out, generation);
+            Store.writeIdentities(out, roots); break;
+        }
+        case "plan": { const endpoints = command.endpoints; const target = command.target; const roots = command.roots;
+            out.push(4u);
+            Codec.writeText(out, describe(endpoints));
+            Codec.writeInts(out, target);
+            Store.writeIdentities(out, roots); break;
+        }
+        case "finish": { const target = command.target; out.push(5u); Codec.writeInts(out, target); break; }
+        case "progress": {
+            const start = command.start;
+            const count = command.count;
+            out.push(6u);
+            Codec.writeInt(out, start);
+            Codec.writeInt(out, count);
+            break;
+        }
+        case "recovered": {
+            const start = command.start;
+            const count = command.count;
+            out.push(7u);
+            Codec.writeInt(out, start);
+            Codec.writeInt(out, count);
+            break;
+        }
+        case "cancel": { out.push(8u); break; }
+        case "captureBegin": {
+            const profile = command.profile;
+            const id = command.id;
+            const generation = command.generation;
+            const base = command.base;
+            const term = command.term;
+            const total = command.total;
+            out.push(TAG_CAPTURE_BEGIN);
+            Codec.writeInt(out, profile);
+            Codec.writeText(out, id);
+            Codec.writeInt(out, generation);
+            Codec.writeInt(out, base);
+            Codec.writeInt(out, term);
+            Codec.writeInt(out, total); break;
+        }
+        case "capturePage": {
+            const after = command.after;
+            const examined = command.examined;
+            const next = command.next;
+            const done = command.done;
+            const roots = command.roots;
+            out.push(TAG_CAPTURE_PAGE);
+            Codec.writeText(out, after);
+            Codec.writeInt(out, examined);
+            Codec.writeText(out, next);
+            Codec.writeFlag(out, done);
+            Store.writeIdentities(out, roots); break;
+        }
+        case "capturePurge": {
+            const count = command.count;
+            out.push(TAG_CAPTURE_PURGE);
+            Codec.writeInt(out, count);
+            break;
+        }
+        case "captureFinish": { out.push(TAG_CAPTURE_FINISH); break; }
+        case "captureDrop": { out.push(TAG_CAPTURE_DROP); break; }
+    }
+    return out;
+}
+export function decode(data: bytes): Command throws string {
+    const magic = COMMAND_MAGIC;
+    if (data.length < magic.length || data.slice(0, magic.length) !== magic) {
+        throw "invalid lifecycle command version";
+    }
+    let r = Codec.reader(data);
+    r.at = magic.length;
+    const tag = r.byte();
+    let command: Command = { kind: "release", id: "" };
+    if (tag === 1u) {
+        const id = r.text();
+        const profile = r.int64();
+        command = { kind: "pin", id, profile, roots: r.identities(MAX_ROOTS) };
+    } else if (tag === 2u) {
+        command = { kind: "release", id: r.text() };
+    } else if (tag === 3u) {
+        const generation = r.int64();
+        command = { kind: "fence", generation, roots: r.identities(MAX_ROOTS) };
+    } else if (tag === 4u) {
+        const endpoints = Protocol.endpoints(r.textWithin(Protocol.MAX_NODES_TEXT));
+        const target = r.ints(Protocol.MAX_ENDPOINTS);
+        command = { kind: "plan", endpoints, target, roots: r.identities(MAX_ROOTS) };
+    } else if (tag === 5u) {
+        command = { kind: "finish", target: r.ints(Protocol.MAX_ENDPOINTS) };
+    } else if (tag === 6u) {
+        const start = r.int64();
+        command = { kind: "progress", start, count: r.int64() };
+    } else if (tag === 7u) {
+        const start = r.int64();
+        command = { kind: "recovered", start, count: r.int64() };
+    } else if (tag === 8u) {
+        command = { kind: "cancel" };
+    } else if (tag === TAG_CAPTURE_BEGIN) {
+        const profile = r.int64();
+        const id = r.textWithin(96);
+        const generation = r.int64();
+        const base = r.int64();
+        const term = r.int64();
+        command = { kind: "captureBegin", profile, id, generation, base, term, total: r.int64() };
+    } else if (tag === TAG_CAPTURE_PAGE) {
+        const after = r.textWithin(64);
+        const examined = r.int64();
+        const next = r.textWithin(64);
+        const done = r.flag();
+        command = { kind: "capturePage", after, examined, next, done, roots: r.identities(MAX_ROOTS) };
+    } else if (tag === TAG_CAPTURE_PURGE) {
+        command = { kind: "capturePurge", count: r.int64() };
+    } else if (tag === TAG_CAPTURE_FINISH) {
+        command = { kind: "captureFinish" };
+    } else if (tag === TAG_CAPTURE_DROP) {
+        command = { kind: "captureDrop" };
+    } else {
+        throw "unknown lifecycle command";
+    }
+    if (r.bad || !r.done()) { throw "invalid lifecycle command body"; }
+    return command;
+}
+export function apply(
+    state: mut State, command: Command, cut: i64, projection: Option<RootIndex>
+): bool throws string {
+    switch (command.kind) {
+        case "pin": { const id = command.id; const profile = command.profile; const roots = command.roots;
+            if (
+                id.byteLength === 0
+                    || id.byteLength > MAX_PIN_ID_BYTES
+                    || profile<STAGED_PIN
+                    || profile > STRIPE_PIN
+                    || (profile === STRIPE_PIN) !== id.startsWith(STRIPE_PREFIX)
+                    || !validRoots(state, roots)
+            ) {
+                throw "invalid lifecycle pin";
+            }
+            const old = state.pins.get(utf8(id));
+            if (old !== undefined) {
+                const pin = old;
+                if (pin.kind !== profile || !equalRoots(pin.roots, roots)) {
+                    throw "lifecycle pin identity mismatch";
+                }
+                return false;
+            }
+            if (state.pins.length >= pinLimit(state) || state.pinRootCount > rootLimit(state) - roots.length) {
+                throw "lifecycle pin admission exhausted";
+            }
+            const pin: Pin = { id, kind: profile, roots, created: cut };
+            state.pins.put(utf8(id), pin);
+            state.encoded += pinBytes(pin);
+            state.pinRootCount += roots.length;
+            if (profile === STAGED_PIN) {
+                const slot = state.pins.slot(utf8(id))!;
+                for (const blob of roots) { state.stagedRoots.put(stageRootKey(blob, id), slot); }
+                state.pendingPins.put(utf8(id), slot);
+                state.stageIds.put(utf8(id), cut);
+            } break;
+        }
+        case "release": { const id = command.id;
+            const old = state.pins.get(utf8(id));
+            if (old === undefined) {
+                const pages = backupPages(state, id);
+                if (pages.length === 0) { return false; }
+                for (const page of pages) { removePin(state, state.pins.get(utf8(page))!); }
+            } else {
+                const pin = old;
+                if (pin.kind === STAGED_PIN) { throw "staged roots require publication generation fence"; }
+                removePin(state, pin);
+            } break;
+        }
+        case "fence": { const generation = command.generation; const roots = command.roots;
+            if (
+                generation !== state.generation
+                    || generation >= MAX_GENERATION
+                    || !validRoots(state, roots)
+                    || cut <= state.cut
+            ) {
+                throw "stale lifecycle reclamation fence";
+            }
+            let cursor = state.pins.cursor();
+            while (true) {
+                const row = cursor.next();
+                if (row === undefined) { break; }
+                const pin = row;
+                if (pin.kind === STAGED_PIN) { removePin(state, pin); }
+            }
+            state.generation += 1;
+            state.encoded += rootBytes(roots) - rootBytes(state.mark);
+            state.mark = roots;
+            state.cut = cut; break;
+        }
+        case "plan": { const endpoints = command.endpoints; const target = command.target; const roots = command.roots;
+            if (state.target.length > 0 || !validIds(endpoints, target) || !validRoots(state, roots)) {
+                throw "lifecycle topology transition is not stable";
+            }
+            Protocol.endpoints(describe(endpoints));
+            for (const old of state.endpoints) {
+                let found = false;
+                for (const p of endpoints) {
+                    if (p.id === old.id) {
+                        if (
+                            p.host !== old.host
+                                || p.port !== old.port
+                                || p.backend.incarnation !== old.backend.incarnation
+                                || p.backend.provider !== old.backend.provider
+                                || p.backend.site !== old.backend.site
+                                || !Protocol.sameTransport(p.transport, old.transport)
+                        ) {
+                            throw "admitted node identity cannot change in place";
+                        }
+                        found = true;
+                    }
+                }
+                if (!found) { throw "topology admission must preserve existing identities"; }
+            }
+            let maxId = state.maxId;
+            for (const p of endpoints) {
+                let known = false;
+                for (const old of state.endpoints) { if (p.id === old.id) { known = true; } }
+                if (!known && p.id <= state.maxId) { throw "retired node identity cannot be reused"; }
+                if (p.id > maxId) { maxId = p.id; }
+            }
+            state.encoded += endpointBytes(
+                endpoints
+            ) - endpointBytes(
+                state.endpoints
+            ) + idBytes(
+                target
+            ) - idBytes(
+                state.target
+            ) + rootBytes(
+                roots
+            ) - rootBytes(
+                state.migration
+            );
+            state.maxId = maxId;
+            state.endpoints = endpoints;
+            state.target = target;
+            state.migration = roots;
+            state.migrated = 0; break;
+        }
+        case "progress": { const start = command.start; const count = command.count;
+            if (
+                state.target.length === 0
+                    || start !== state.migrated
+                    || count < 1
+                    || count > migrationCount(state) - start
+            ) {
+                throw "invalid topology transfer progress";
+            }
+            state.migrated += count; break;
+        }
+        case "recovered": { const start = command.start; const count = command.count;
+            if (
+                state.restoreRoots.length === 0
+                    || start !== state.restored
+                    || count < 1
+                    || count > state.restoreRoots.length - start
+            ) {
+                throw "invalid restore transfer progress";
+            }
+            state.restored += count;
+            if (state.restored === state.restoreRoots.length) {
+                state.encoded += rootBytes([]) - rootBytes(state.restoreRoots);
+                state.restoreRoots = [];
+                state.restored = 0;
+            } break;
+        }
+        case "cancel": {
+            state.encoded += idBytes([]) - idBytes(state.target) + rootBytes([]) - rootBytes(state.migration);
+            state.target = [];
+            state.migration = [];
+            state.migrated = 0;
+            if (state.capture !== undefined && captured(state).profile === CAPTURE_MIGRATION) { dropCapture(state); }
+            break;
+        }
+        case "finish": { const target = command.target;
+            if (
+                state.target.length === 0
+                    || !target.sameItems(state.target)
+                    || state.migrated !== migrationCount(state)
+                    || (
+                        state.capture !== undefined
+                            && captured(state).profile === CAPTURE_MIGRATION
+                            && captured(state).phase === CAPTURE_BUILDING
+                    )
+            ) {
+                throw "lifecycle topology finish mismatch";
+            }
+            let kept: Vec<Protocol.Endpoint> = [];
+            for (const p of state.endpoints) { if (target.includes(p.id)) { kept.push(p); } }
+            state.encoded += endpointBytes(
+                kept
+            ) - endpointBytes(
+                state.endpoints
+            ) + idBytes(
+                target
+            ) - idBytes(
+                state.active
+            ) + idBytes(
+                []
+            ) - idBytes(
+                state.target
+            ) + rootBytes(
+                []
+            ) - rootBytes(
+                state.migration
+            );
+            state.endpoints = kept;
+            state.active = target;
+            state.target = [];
+            state.migration = [];
+            state.migrated = 0;
+            if (state.capture !== undefined && captured(state).profile === CAPTURE_MIGRATION) { dropCapture(state); }
+            break;
+        }
+        case "captureBegin": {
+            const profile = command.profile;
+            const id = command.id;
+            const generation = command.generation;
+            const base = command.base;
+            const term = command.term;
+            const total = command.total;
+            if (
+                capturing(state)
+                    || profile<CAPTURE_GC
+                    || profile > CAPTURE_BACKUP
+                    || id.byteLength === 0
+                    || id.byteLength > 96
+                    || generation !== state.generation
+                    || base < 0
+                    || base >= cut
+                    || term < 1
+                    || total < 0
+                    || total > rootLimit(state)
+                    || (profile === CAPTURE_MIGRATION && state.target.length === 0)
+                    || (profile !== CAPTURE_MIGRATION && state.target.length > 0)
+            ) {
+                throw "invalid or overlapping lifecycle capture";
+            }
+            let roots = new Catalog<Store.Identity>(true);
+            let frozen: Catalog<RootReference> | undefined = undefined;
+            let stages: Ordered | undefined = undefined;
+            if (state.pages !== undefined) {
+                if (projection === undefined || projection.count() !== total) {
+                    throw "native capture lacks its exact committed root projection";
+                }
+                roots = identityCatalog(state.pages!);
+                frozen = projection.references;
+                stages = state.stageIds;
+            }
+            const capture: Capture = {
+                profile,
+                id,
+                generation,
+                cut: base,
+                term,
+                total,
+                examined: 0,
+                after: "",
+                phase: CAPTURE_BUILDING,
+                finished: 0,
+                roots,
+                bytes: 0,
+                frozen,
+                stages
+            };
+            dropCapture(state);
+            state.capture = Memory.create(capture);
+            state.encoded += captureBytes(state.capture); break;
+        }
+        case "capturePage": {
+            const after = command.after;
+            const examined = command.examined;
+            const next = command.next;
+            const done = command.done;
+            const roots = command.roots;
+            if (state.capture === undefined) { throw "capture is not committed"; }
+            let capture = captured(state);
+            if (
+                capture.phase !== CAPTURE_BUILDING
+                    || capture.generation !== state.generation
+                    || after !== capture.after
+                    || examined < 0
+                    || examined > MAX_CAPTURE_PAGE
+                    || examined > capture.total - capture.examined
+                    || roots.length > examined
+                    || !validRoots(state, roots)
+                    || next.byteLength > 64
+                    || (examined === 0 && (next !== after || !done))
+                    || (examined > 0 && (next.byteLength !== 64 || next <= after))
+                    || (done !== ((capture.examined + examined) === capture.total))
+            ) {
+                throw "invalid lifecycle capture page";
+            }
+            let previous = after;
+            for (const blob of roots) {
+                if (
+                    blob.digest <= previous || blob.digest > next || capture.roots.get(utf8(blob.digest)) !== undefined
+                ) {
+                    throw "capture roots are not strictly ordered";
+                }
+                previous = blob.digest;
+            }
+            let candidate = state;
+            if (capture.profile === CAPTURE_BACKUP && roots.length > 0) {
+                apply(
+                    candidate,
+                    { kind: "pin", id: backupPageId(capture.id, capture.examined), profile: BACKUP_PIN, roots },
+                    cut,
+                    undefined
+                );
+            }
+            const oldBytes = captureBytes(candidate.capture);
+            for (const blob of roots) {
+                capture.roots.put(utf8(blob.digest), blob);
+                let record = b"";
+                Store.writeIdentity(record, blob);
+                capture.bytes += record.length;
+            }
+            capture.examined += examined;
+            capture.after = next;
+            if (done) { capture.phase = CAPTURE_READY; }
+            candidate.capture = Memory.create(capture);
+            candidate.encoded += captureBytes(candidate.capture) - oldBytes;
+            state = candidate; break;
+        }
+        case "capturePurge": { const count = command.count;
+            if (
+                state.capture === undefined
+                    || captured(state).profile !== CAPTURE_GC
+                    || captured(state).phase !== CAPTURE_READY
+                    || count < 1
+                    || count > MAX_CAPTURE_PAGE
+            ) {
+                throw "invalid staging purge page";
+            }
+            const ids = stagedPage(state, count);
+            if (ids.length === 0 && stagingCount(state) > 0) {
+                throw "legacy staging manifest exceeds bounded purge admission";
+            }
+            for (const id of ids) {
+                const pin = state.pins.get(utf8(id));
+                if (pin !== undefined && purgeOwns(state, pin)) { removePin(state, pin); }
+            }
+            if (captured(state).stages !== undefined) {
+                let updated = captured(state);
+                let stages = updated.stages!;
+                for (const id of ids) { stages.remove(utf8(id)); }
+                updated.stages = stages;
+                state.capture = Memory.create(updated);
+            } break;
+        }
+        case "captureFinish": {
+            if (state.capture === undefined) { throw "capture is not committed"; }
+            let capture = captured(state);
+            if (capture.phase !== CAPTURE_READY || capture.profile === CAPTURE_MIGRATION || cut <= capture.cut) {
+                throw "capture is not ready to finish";
+            }
+            if (capture.profile === CAPTURE_GC) {
+                if (stagingCount(state) > 0 || state.generation >= MAX_GENERATION || cut <= state.cut) {
+                    throw "capture still protects staged publication";
+                }
+                state.generation += 1;
+                state.cut = cut;
+                state.encoded += rootBytes([]) - rootBytes(state.mark);
+                state.mark = [];
+            }
+            capture.phase = CAPTURE_SEALED;
+            capture.finished = cut;
+            state.capture = Memory.create(capture); break;
+        }
+        case "captureDrop": {
+            if (state.capture !== undefined && captured(state).profile === CAPTURE_MIGRATION) {
+                throw "topology capture requires committed cancellation";
+            }
+            dropCapture(state); break;
+        }
+    } return true;
+}
+/** The fields both records of STATE start with: its tenant, cuts, endpoints, sets and roots. */
+function writeHeader(out: mut bytes, state: State): void {
+    Codec.writeText(out, state.tenant);
+    Codec.writeInt(out, state.generation);
+    Codec.writeInt(out, state.cut);
+    Codec.writeText(out, describe(state.endpoints));
+    Codec.writeInt(out, state.maxId);
+    Codec.writeInts(out, state.active);
+    Codec.writeInts(out, state.target);
+    Store.writeIdentities(out, state.mark);
+    Store.writeIdentities(out, state.migration);
+    Codec.writeInt(out, state.migrated);
+    Store.writeIdentities(out, state.restoreRoots);
+    Codec.writeInt(out, state.restored);
+}
+export function encodeState(state: State): bytes {
+    if (state.pages !== undefined) { return nativeStateBytes(state, true); }
+    let out = STATE_MAGIC;
+    writeHeader(out, state);
+    Codec.writeInt(out, state.pins.length);
+    let cursor = state.pins.cursor();
+    while (true) { const row = cursor.next(); if (row === undefined) { break; } writePin(out, row); }
+    if (state.capture !== undefined) {
+        const capture = captured(state);
+        writeCaptureHeader(out, capture);
+        let roots = capture.roots.cursor();
+        while (true) { const root = roots.next(); if (root === undefined) { break; } Store.writeIdentity(out, root); }
+    }
+    Codec.seal(out);
+    return out;
+}
+/** The fields writeCaptureHeader wrote, the roots' count last. */
+type CaptureHead = {
+    profile: i64;
+    id: string;
+    generation: i64;
+    cut: i64;
+    term: i64;
+    total: i64;
+    examined: i64;
+    after: string;
+    phase: i64;
+    finished: i64;
+    count: i64;
+};
+function readCaptureHead(r: mut Codec.Reader): CaptureHead throws string {
+    if (r.byte() !== 1u) { throw "unknown lifecycle capture header"; }
+    const profile = r.int64();
+    const id = r.textWithin(96);
+    const generation = r.int64();
+    const cut = r.int64();
+    const term = r.int64();
+    const total = r.int64();
+    const examined = r.int64();
+    const after = r.textWithin(64);
+    const phase = r.int64();
+    const finished = r.int64();
+    const count = r.int64();
+    return { profile, id, generation, cut, term, total, examined, after, phase, finished, count };
+}
+/** The checks of a capture's head in both encodings: its profile, cut and progress, against STATE; MOST bounds its total. */
+function checkCapture(c: CaptureHead, state: State, most: i64): void throws string {
+    if (
+        c.profile<CAPTURE_GC
+            || c.profile > CAPTURE_BACKUP
+            || c.id.byteLength === 0
+            || c.generation < 1
+            || c.cut < 0
+            || c.term < 1
+            || c.total < 0
+            || c.total > most
+            || c.examined < 0
+            || c.examined > c.total
+            || c.count > c.examined
+            || c.phase < 0
+            || c.phase > CAPTURE_SEALED
+            || (c.phase > 0 && c.examined !== c.total)
+            || (c.examined === 0 && c.after.byteLength !== 0)
+            || (c.examined > 0 && !Store.valid({ tenant: state.tenant, digest: c.after, length: 0 }))
+            || (c.profile === CAPTURE_MIGRATION && (state.target.length === 0 || c.phase === CAPTURE_SEALED))
+            || (c.profile !== CAPTURE_GC && c.count !== c.examined)
+    ) {
+        throw "invalid lifecycle capture";
+    }
+    let expected = state.generation;
+    if (c.profile === CAPTURE_GC && c.phase === CAPTURE_SEALED) {
+        expected -= 1;
+        if (state.cut !== c.finished) { throw "capture fence cut is not finalized"; }
+    }
+    if (
+        c.generation !== expected
+            || (c.phase === CAPTURE_SEALED && c.finished <= c.cut)
+            || (c.phase !== CAPTURE_SEALED && c.finished !== 0)
+    ) {
+        throw "capture generation mismatch";
+    }
+}
+function readCapture(r: mut Codec.Reader, state: State): Capture throws string {
+    const c = readCaptureHead(r);
+    checkCapture(c, state, MAX_ROOTS);
+    let roots = new Catalog<Store.Identity>(true);
+    let bytesRead: i64 = 0;
+    let previous = "";
+    for (const i of range(0, c.count)) {
+        const blob = r.identity();
+        if (!Store.valid(blob) || blob.tenant !== state.tenant || blob.digest <= previous || blob.digest > c.after) {
+            throw "capture snapshot root order mismatch";
+        }
+        roots.put(utf8(blob.digest), blob);
+        let record = b"";
+        Store.writeIdentity(record, blob);
+        bytesRead += record.length;
+        previous = blob.digest;
+    }
+    return {
+        profile: c.profile,
+        id: c.id,
+        generation: c.generation,
+        cut: c.cut,
+        term: c.term,
+        total: c.total,
+        examined: c.examined,
+        after: c.after,
+        phase: c.phase,
+        finished: c.finished,
+        roots,
+        bytes: bytesRead,
+        frozen: undefined,
+        stages: undefined
+    };
+}
+/** The fields writeHeader wrote, read back for TENANT and checked: a State with no pins, indexes or pages yet. */
+function readHeader(r: mut Codec.Reader, tenant: string): State throws string {
+    const owner = r.textWithin(256);
+    const generation = r.int64();
+    const cut = r.int64();
+    const endpoints = Protocol.endpoints(r.textWithin(Protocol.MAX_NODES_TEXT));
+    const maxId = r.int64();
+    const active = r.ints(Protocol.MAX_ENDPOINTS);
+    const target = r.ints(Protocol.MAX_ENDPOINTS);
+    const mark = r.identities(MAX_ROOTS);
+    const migration = r.identities(MAX_ROOTS);
+    const migrated = r.int64();
+    const restoreRoots = r.identities(MAX_ROOTS);
+    const restored = r.int64();
+    if (
+        owner !== tenant
+            || generation < 1
+            || generation > MAX_GENERATION
+            || cut < 0
+            || maxId < 1
+            || !validIds(endpoints, active)
+            || (target.length > 0 && !validIds(endpoints, target))
+            || migrated < 0
+            || (target.length === 0 && (migration.length > 0 || migrated !== 0))
+            || restored < 0
+            || (restoreRoots.length > 0 && restored >= restoreRoots.length)
+            || (restoreRoots.length === 0 && restored !== 0)
+    ) {
+        throw "invalid lifecycle snapshot identity";
+    }
+    for (const p of endpoints) {
+        if (p.id > maxId) { throw "invalid lifecycle retired identity watermark"; }
+    }
+    return {
+        tenant: owner,
+        generation,
+        pins: new Catalog<Pin>(true),
+        mark,
+        cut,
+        endpoints,
+        maxId,
+        active,
+        target,
+        migration,
+        migrated,
+        restoreRoots,
+        restored,
+        encoded: 0,
+        pinRootCount: 0,
+        stagedRoots: new Ordered(),
+        pendingPins: new Ordered(),
+        adoptionChecks: 0,
+        capture: undefined,
+        stageIds: new Ordered(),
+        pages: undefined
+    };
+}
+export function decodeState(data: bytes, tenant: string): State throws string {
+    let body = b"";
+    const b = Codec.unseal(data);
+    if (b !== undefined) { body = b; } else { throw "lifecycle snapshot checksum mismatch"; }
+    const magic = STATE_MAGIC;
+    if (body.length < magic.length || body.slice(0, magic.length) !== magic) {
+        throw "invalid lifecycle snapshot version";
+    }
+    let r = Codec.reader(body);
+    r.at = magic.length;
+    let state = readHeader(r, tenant);
+    state.encoded = encodeState(state).length;
+    if (
+        !validRoots(state, state.mark) || !validRoots(state, state.migration) || !validRoots(state, state.restoreRoots)
+    ) {
+        throw "invalid lifecycle snapshot mark";
+    }
+    const count = r.count64(24);
+    if (count > MAX_PINS) { throw "lifecycle snapshot pin admission"; }
+    for (const i of range(0, count)) {
+        const id = r.text();
+        const kind = r.int64();
+        apply(state, { kind: "pin", id, profile: kind, roots: r.identities(MAX_ROOTS) }, state.cut, undefined);
+    }
+    if (!r.done()) {
+        state.capture = Memory.create(readCapture(r, state));
+        state.encoded += captureBytes(state.capture);
+    }
+    if (r.bad || !r.done() || state.pins.length !== count || state.migrated > migrationCount(state)) {
+        throw "invalid lifecycle snapshot body";
+    }
+    if (state.encoded !== data.length) { throw "lifecycle snapshot size mismatch"; }
+    return state;
+}
+
+/** The bytes of the snapshot of STATE: the derived admission size, never a persisted field or a second wire grammar. A
+ * native state counts the roots of its pages as they are, which encode in as many bytes as the roots of a snapshot
+ * (nativeStateBytes): a size writes no pending change. */
+export function encodedSize(state: State): i64 {
+    return state.pages !== undefined ? nativeStateBytes(state, false).length : state.encoded;
+}
+/** Recovery/import changes an entire cut; ordinary commands account only for
+ * the records they change with the same canonical writers. */
+export function refreshSize(state: mut State): void {
+    state.encoded = encodeState(state).length; state.pinRootCount = 0;
+    let cursor = state.pins.cursor();
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        state.pinRootCount += row.roots.length;
+    }
+}
+function writePin(out: mut bytes, pin: Pin): void {
+    Codec.writeText(out, pin.id);
+    Codec.writeInt(out, pin.kind);
+    Store.writeIdentities(out, pin.roots);
+}
+function pinBytes(pin: Pin): i64 { let out = b""; writePin(out, pin); return out.length; }
+function rootBytes(roots: Vec<Store.Identity>): i64 {
+    let out = b"";
+    Store.writeIdentities(out, roots);
+    return out.length;
+}
+function idBytes(ids: Vec<i64>): i64 { let out = b""; Codec.writeInts(out, ids); return out.length; }
+function endpointBytes(endpoints: Vec<Protocol.Endpoint>): i64 {
+    let out = b"";
+    Codec.writeText(out, describe(endpoints));
+    return out.length;
+}
+
+function rootLimit(state: State): i64 { if (state.pages !== undefined) { return MAX_GENERATION; } return MAX_ROOTS; }
+function pinLimit(state: State): i64 { if (state.pages !== undefined) { return MAX_GENERATION; } return MAX_PINS; }
+function writeIdentity(blob: Store.Identity): bytes { let out = b""; Store.writeIdentity(out, blob); return out; }
+function readIdentity(data: bytes): Store.Identity throws string {
+    let r = Codec.reader(data);
+    const blob = r.identity();
+    if (r.bad || !r.done() || !Store.valid(blob)) { throw "invalid retained identity page"; }
+    return blob;
+}
+function pinCatalog(owner: Ref<NativePages>, tenant: string): Catalog<Pin> throws string {
+    try {
+        return nativeCatalog<Pin>(owner, false, 1048576, encodePin, data => { return decodePin(data, tenant); });
+    } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+}
+function identityCatalog(owner: Ref<NativePages>): Catalog<Store.Identity> throws string {
+    try { return nativeCatalog<Store.Identity>(owner, true, 4096, writeIdentity, readIdentity); } catch (error) {
+        throw `${PAGE_IO}: ${error.message()}`;
+    }
+}
+function encodePin(pin: Pin): bytes { let out = b""; writePin(out, pin); Codec.writeInt(out, pin.created); return out; }
+function decodePin(data: bytes, tenant: string): Pin throws string {
+    let r = Codec.reader(data);
+    const id = r.textWithin(MAX_PIN_ID_BYTES);
+    const kind = r.int64();
+    const roots = r.identities(MAX_ROOTS);
+    const created = r.int64();
+    if (r.bad || !r.done() || id.byteLength === 0 || kind < 0 || kind > STRIPE_PIN || created < 0) {
+        throw "invalid retained pin page";
+    }
+    for (const root of roots) {
+        if (!Store.valid(root) || root.tenant !== tenant) {
+            throw "retained pin crosses tenant or has an invalid identity";
+        }
+    }
+    return { id, kind, roots, created };
+}
+/** Hands a managed capture over to the native pages of STATE (STORAGE-S08), once pageState moved its rows and PROJECTION
+ * is the native root projection. Its roots move to the pages. An open capture paused every publication since its
+ * begin, so PROJECTION is its cut: it becomes the frozen projection, and the stages now become its frozen stages; a
+ * projection of another count is refused. A sealed capture keeps only its marks. */
+export function handOver(state: mut State, projection: RootIndex): bool throws string {
+    if (state.capture === undefined || state.pages === undefined) { return false; }
+    let capture = captured(state);
+    if (capture.frozen !== undefined || capture.stages !== undefined) { return false; }
+    if (capture.phase !== CAPTURE_SEALED) {
+        if (projection.count() !== capture.total) { throw "managed capture differs from its native root projection"; }
+        capture.frozen = projection.references;
+        capture.stages = state.stageIds;
+    }
+    moveCapture(state, capture);
+    return true;
+}
+/** CAPTURE with its roots in the pages of STATE, as the capture of STATE. */
+function moveCapture(state: mut State, capture: Capture): void throws string {
+    let moved = capture;
+    let roots = identityCatalog(state.pages!);
+    let cursor = capture.roots.cursor();
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        roots.put(utf8(row.digest), row);
+    }
+    moved.roots = roots;
+    const old = captureBytes(state.capture);
+    state.capture = Memory.create(moved);
+    state.encoded += captureBytes(state.capture) - old;
+}
+/** Existing lifecycle semantics, with rows and indexes owned by common pages; a capture goes over by handOver. A native
+ * state goes into the pages of another owner (a page compaction, Volume.compactPages) with no open capture, whose frozen
+ * projection and stages are pages of its owner; a sealed one keeps its marks. */
+export function pageState(source: State, owner: Ref<NativePages>): State throws string {
+    if (source.pages !== undefined) {
+        if (Memory.sameIdentity(source.pages!, owner)) { throw "lifecycle already has its native page owner"; }
+        if (capturing(source)) { throw "a page compaction waits for the capture to end"; }
+    }
+    const tenant = source.tenant;
+    const pins = pinCatalog(owner, tenant);
+    let state = source;
+    state.pins = copyCatalog<Pin>(source.pins, pins, (pin): Pin throws string => { return pin; });
+    try {
+        state.stagedRoots = nativeOrdered(owner);
+        state.pendingPins = nativeOrdered(owner);
+        state.stageIds = nativeOrdered(owner);
+    } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+    state.pages = owner;
+    let cursor = state.pins.cursor();
+    while (true) {
+        const slot = cursor.nextSlot();
+        if (slot === undefined) { break; }
+        const pin = state.pins.getAtSlot(slot)!;
+        if (pin.kind === STAGED_PIN) {
+            for (const blob of pin.roots) { state.stagedRoots.put(stageRootKey(blob, pin.id), slot); }
+            state.pendingPins.put(utf8(pin.id), slot);
+            state.stageIds.put(utf8(pin.id), pin.created);
+        }
+    }
+    if (source.pages !== undefined && state.capture !== undefined) {
+        let sealed = captured(state);
+        sealed.frozen = undefined;
+        sealed.stages = undefined;
+        moveCapture(state, sealed);
+    }
+    return state;
+}
+export function frozenPage(state: State, projection: RootIndex, after: string, count: i64): CapturePage {
+    const capture = captured(state);
+    if (capture.frozen !== undefined) {
+        return referencePage(capture.frozen!, after, count, capture.profile !== CAPTURE_GC);
+    }
+    return projection.capturePage(after, count, capture.profile !== CAPTURE_GC);
+}
+export function stagingCount(state: State): i64 {
+    if (state.capture !== undefined && captured(state).stages !== undefined) { return captured(state).stages!.count(); }
+    return state.stageIds.count();
+}
+/** Keep the captured root cut stable until preparation finishes or is cancelled. A native GC capture pauses nothing
+ * (STORAGE-S10): it marks the roots of the projection it froze at its begin, purges only the stages it froze with them
+ * (purgeOwns), and a collection keeps what a root, a pin or a fresh write of its generation names now
+ * (Volume.removeUnreferenced), so a root, a stage or a release published while it runs changes none of its pages. */
+export function pausesPublications(state: State): bool {
+    if (state.target.length > 0) { return true; }
+    if (!capturing(state)) { return false; }
+    const capture = captured(state);
+    return capture.profile !== CAPTURE_GC || capture.stages === undefined || capture.frozen === undefined;
+}
+const NATIVE_MAGIC = b"GIZ-LIFECYCLE-PAGES-1\u0000";
+/** The native record of STATE: with WRITTEN, the roots of a snapshot; else the roots of its pages as they are. */
+function nativeStateBytes(state: State, written: bool): bytes {
+    let out = NATIVE_MAGIC;
+    const pages = Memory.load(state.pages!);
+    Codec.writeInt(out, pages.maxPageBytes);
+    writeHeader(out, state);
+    Codec.writeInt(out, state.encoded);
+    Codec.writeInt(out, state.pinRootCount);
+    writeNativeCatalog(out, catalogRoot(state.pins, written));
+    for (const tree of [state.stagedRoots, state.pendingPins, state.stageIds]) {
+        writeOrderedPosition(out, orderedPosition(treeRoot(tree, written)));
+    }
+    Codec.writeFlag(out, state.capture !== undefined);
+    if (state.capture !== undefined) {
+        const capture = captured(state);
+        writeCaptureHeader(out, capture);
+        Codec.writeInt(out, capture.bytes);
+        writeNativeCatalog(out, catalogRoot(capture.roots, written));
+        Codec.writeFlag(out, capture.frozen !== undefined);
+        if (capture.frozen !== undefined) { writeNativeCatalog(out, catalogRoot(capture.frozen!, written)); }
+        Codec.writeFlag(out, capture.stages !== undefined);
+        if (capture.stages !== undefined) {
+            writeOrderedPosition(out, orderedPosition(treeRoot(capture.stages!, written)));
+        }
+    }
+    Codec.seal(out);
+    return out;
+}
+export function decodePages(data: bytes, tenant: string, owner: Option<Ref<NativePages>>): State throws string {
+    const body = Codec.unseal(data);
+    if (body === undefined) { throw "lifecycle snapshot checksum mismatch"; }
+    if (body.length<NATIVE_MAGIC.length || body.slice(0, NATIVE_MAGIC.length) !== NATIVE_MAGIC) {
+        return decodeState(data, tenant);
+    }
+    if (owner === undefined) { throw "native lifecycle lacks its physical page owner"; }
+    const pages = Memory.load(owner);
+    let r = Codec.reader(body);
+    r.at = NATIVE_MAGIC.length;
+    if (r.int64() !== pages.maxPageBytes) {
+        throw "native lifecycle page format differs from admitted owner";
+    }
+    let state = readHeader(r, tenant);
+    const encoded = r.int64();
+    const pinCount = r.int64();
+    if (encoded < 0 || pinCount < 0) { throw "invalid native lifecycle identity"; }
+    const pinRoot = r.nativeCatalog(owner);
+    try {
+        state.pins = adoptCatalog<Pin>(owner, pinRoot, encodePin, wire => { return decodePin(wire, tenant); });
+    } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+    let indexes: Vec<Ordered> = [];
+    for (const i of range(0, 3)) {
+        const position = r.orderedPosition();
+        if (position.maxPageBytes !== pages.maxPageBytes) {
+            throw "native lifecycle index page format mismatch";
+        }
+        indexes.push(adoptOrdered(owner, bindOrdered(position, pages.object, pages.indexPath)));
+    }
+    state.encoded = encoded;
+    state.pinRootCount = pinCount;
+    state.stagedRoots = indexes[0];
+    state.pendingPins = indexes[1];
+    state.stageIds = indexes[2];
+    state.pages = owner;
+    if (r.flag()) {
+        const c = readCaptureHead(r);
+        const rootBytes = r.int64();
+        const root = r.nativeCatalog(owner);
+        let identities: Option<Catalog<Store.Identity>> = undefined;
+        try {
+            identities = adoptCatalog<Store.Identity>(owner, root, writeIdentity, readIdentity);
+        } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+        let frozen: Catalog<RootReference> | undefined = undefined;
+        if (r.flag()) {
+            const frozenRoot = r.nativeCatalog(owner);
+            try {
+                frozen = adoptCatalog<RootReference>(owner, frozenRoot, writeReference, readReference);
+            } catch (error) { throw `${PAGE_IO}: ${error.message()}`; }
+        }
+        let stages: Ordered | undefined = undefined;
+        if (r.flag()) {
+            const position = r.orderedPosition();
+            if (position.maxPageBytes !== pages.maxPageBytes) {
+                throw "native frozen staging page format mismatch";
+            }
+            stages = adoptOrdered(owner, bindOrdered(position, pages.object, pages.indexPath));
+        }
+        checkCapture(c, state, MAX_GENERATION);
+        if (
+            c.count !== identities!.length
+                || rootBytes < 0
+                || (frozen !== undefined && frozen.length !== c.total)
+                || (c.phase !== CAPTURE_SEALED && (frozen === undefined || stages === undefined))
+        ) {
+            throw "invalid native capture cut";
+        }
+        // The pages of a capture are checked as its commands made them (STORAGE-S07): its roots are this tenant's,
+        // named by their digests, in the examined prefix and of the bytes it counts; its frozen references are this
+        // tenant's; and a frozen stage is no newer than a pin under its id now (a later pin has a later cut).
+        let counted: i64 = 0;
+        let rows = identities!.cursor();
+        while (true) {
+            const row = rows.next();
+            if (row === undefined) { break; }
+            const blob = row;
+            const named = identities!.get(utf8(blob.digest));
+            if (blob.tenant !== tenant || blob.digest > c.after || named === undefined || !Store.same(named, blob)) {
+                throw "native capture root order mismatch";
+            }
+            let record = b"";
+            Store.writeIdentity(record, blob);
+            counted += record.length;
+        }
+        if (counted !== rootBytes) { throw "native capture root bytes mismatch"; }
+        if (frozen !== undefined) {
+            const held = frozen;
+            let references = held.cursor();
+            while (true) {
+                const row = references.next();
+                if (row === undefined) { break; }
+                const named = held.get(utf8(row.blob.digest));
+                if (row.blob.tenant !== tenant || named === undefined || !Store.same(named.blob, row.blob)) {
+                    throw "native capture frozen reference mismatch";
+                }
+            }
+        }
+        if (stages !== undefined) {
+            const order = stages;
+            let staged = order.first();
+            while (staged.node >= 0) {
+                const key = order.keyAt(staged);
+                const created = order.get(key) ?? -1;
+                const now = state.pins.get(key);
+                if (created < 0 || (now !== undefined && now.created < created)) {
+                    throw "native capture staging time mismatch";
+                }
+                staged = order.next(staged);
+            }
+        }
+        state.capture = Memory.create(
+            (
+                {
+                    profile: c.profile,
+                    id: c.id,
+                    generation: c.generation,
+                    cut: c.cut,
+                    term: c.term,
+                    total: c.total,
+                    examined: c.examined,
+                    after: c.after,
+                    phase: c.phase,
+                    finished: c.finished,
+                    roots: identities!,
+                    bytes: rootBytes,
+                    frozen,
+                    stages
+                }
+                satisfies Capture
+            )
+        );
+    }
+    if (
+        r.bad
+            || !r.done()
+            || state.migrated > migrationCount(state)
+            || !validRoots(state, state.mark)
+            || !validRoots(state, state.migration)
+            || !validRoots(state, state.restoreRoots)
+    ) {
+        throw "invalid native lifecycle body";
+    }
+    // Traverse semantic rows under the page owner's bounded leases before admission.
+    let counted: i64 = 0;
+    let cursor = state.pins.cursor();
+    while (true) {
+        const row = cursor.next();
+        if (row === undefined) { break; }
+        const pin = row;
+        if (counted > MAX_GENERATION - pin.roots.length) { throw "native pin reference count overflow"; }
+        counted += pin.roots.length;
+        if (pin.kind === STAGED_PIN) {
+            const slot = state.pins.slot(utf8(pin.id))!;
+            if ((state.stageIds.get(utf8(pin.id)) ?? -1) !== pin.created) {
+                throw "native staging index differs from pin authority";
+            }
+            for (const blob of pin.roots) {
+                if ((state.stagedRoots.get(stageRootKey(blob, pin.id)) ?? -1) !== slot) {
+                    throw "native staging root index differs from pin authority";
+                }
+            }
+        }
+    }
+    if (counted !== pinCount) { throw "native pin reference count mismatch"; }
+    return state;
+}
+
+function purgeOwns(state: State, pin: Pin): bool {
+    if (state.capture === undefined || captured(state).stages === undefined) { return true; }
+    const creation = captured(state).stages!.get(utf8(pin.id));
+    return (creation !== undefined) && creation === pin.created;
+}
+/** Keys examined by purge and pins it actually owns are separate. A reused
+ * staging name must never transfer an earlier capture's deletion authority. */
+export function purgedPage(state: State, count: i64): Vec<string> {
+    let ids: Vec<string> = [];
+    for (const id of stagedPage(state, count)) {
+        const row = state.pins.get(utf8(id));
+        if (row !== undefined && purgeOwns(state, row)) { ids.push(id); }
+    }
+    return ids;
+}

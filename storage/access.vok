@@ -1,0 +1,407 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Object authorization rules and scoped capabilities. vok/security owns
+// permission decisions; this module maps storage principals and action masks.
+import {Catalog} from "./catalog.vok";
+import * as Codec from "./codec.vok";
+import {Reader} from "./codec.vok";
+import * as Crypto from "vok/crypto";
+import {I64_MAX} from "vok/math";
+import * as Security from "vok/security";
+import {writeU64BE, hexEncode, hexDecode, parseI64} from "vok/text";
+export const READ: i64 = 1;
+export const WRITE: i64 = 2;
+export const DELETE: i64 = 4;
+export const LIST: i64 = 8;
+export const HOLD: i64 = 16;
+export const RETENTION: i64 = 32;
+export const BUCKET: i64 = 64;
+export const ALL_ACTIONS: i64 = 127;
+export const MAX_AUTHORIZATION: i64 = 1048576;
+const MAX_RULES: i64 = 1024;
+/** The longest presigned request window; a replayed operation is kept this long. */
+export const MAX_PRESIGN_MS: i64 = 604800000;
+const AUTH_MAGIC = b"GIZ-AUTHORIZATION-2\u0000";
+const KEY_MAGIC = b"GIZ-AUTHORIZATION-KEY-1\u0000";
+// A key row: two i64 principal fields, the i64 generation and the active flag.
+const KEY_BYTES: i64 = 25;
+const CHANGE_MAGIC = b"GIZ-AUTHORIZATION-CHANGE-1\u0000";
+const CAP_MAGIC = b"GIZ-OBJECT-CAPABILITY-2\u0000";
+// An intent has one i64 action mask, two u32 string lengths and at least
+// one bucket byte. A rule prefixes it with the two i64 principal fields.
+const INTENT_MIN_BYTES: i64 = 17;
+const RULE_MIN_BYTES: i64 = 33;
+export type Principal = {uid: i64; gid: i64;};
+export type Intent = {actions: i64; bucket: string; key: string;};
+export type Rule = {principal: Principal; bucket: string; prefix: string; actions: i64;};
+/** The current generation of a principal key. A principal without a row admits only
+ * generation 0, the key that the node hosts derive (`vok storage node issue`). */
+export type Key = {principal: Principal; generation: i64; active: bool;};
+export type Authorization = {revision: i64; rules: Catalog<Rule>; keys: Catalog<Key>; encoded: i64;};
+/** Issue the next key generation of a principal, or revoke its current key. */
+export type KeyChange = {expected: i64; principal: Principal; revoke: bool;};
+export type RuleChange = {expected: i64; rule: Rule; remove: bool;};
+export type Capability = {principal: Principal; intent: Intent; revision: i64; pin: string;};
+function validPrincipal(p: Principal): bool { return p.uid >= 0 && p.gid >= 0; }
+function validIntent(i: Intent): bool {
+    return i.actions > 0
+        && i.actions <= ALL_ACTIONS
+        && i.bucket.byteLength > 0
+        && i.bucket.byteLength <= 63
+        && !i.bucket.includes("\u0000")
+        && i.key.byteLength <= 1024
+        && !i.key.includes("\u0000");
+}
+function validRule(r: Rule): bool {
+    return validPrincipal(r.principal) && validIntent({ actions: r.actions, bucket: r.bucket, key: r.prefix });
+}
+function subjectKey(p: Principal, bucket: string): bytes {
+    let out = b"";
+    writeU64BE(out, u64(p.uid));
+    writeU64BE(out, u64(p.gid));
+    Codec.writeText(out, bucket);
+    return out;
+}
+function ruleKey(r: Rule): bytes { return subjectKey(r.principal, r.bucket) + utf8(r.prefix) + b"\u0000"; }
+function writeIntent(out: mut bytes, i: Intent): void {
+    Codec.writeInt(out, i.actions);
+    Codec.writeText(out, i.bucket);
+    Codec.writeText(out, i.key);
+}
+export function Reader.intent(self: mut Codec.Reader): Intent {
+    const a = self.int64();
+    const bucket = self.textWithin(63);
+    return { actions: a, bucket, key: self.textWithin(1024) };
+}
+function writePrincipal(out: mut bytes, p: Principal): void { Codec.writeInt(out, p.uid); Codec.writeInt(out, p.gid); }
+function readPrincipal(r: mut Codec.Reader): Principal { return { uid: r.int64(), gid: r.int64() }; }
+function writeRule(out: mut bytes, r: Rule): void {
+    writePrincipal(out, r.principal);
+    Codec.writeText(out, r.bucket);
+    Codec.writeText(out, r.prefix);
+    Codec.writeInt(out, r.actions);
+}
+function readRule(r: mut Codec.Reader): Rule {
+    const p = readPrincipal(r);
+    const bucket = r.textWithin(63);
+    const prefix = r.textWithin(1024);
+    return { principal: p, bucket, prefix, actions: r.int64() };
+}
+function ruleBytes(r: Rule): i64 { let out = b""; writeRule(out, r); return out.length; }
+export function newAuthorization(): Authorization {
+    let out = AUTH_MAGIC;
+    Codec.writeInt(out, 1);
+    Codec.writeInt(out, 0);
+    Codec.writeInt(out, 0);
+    Codec.seal(out);
+    return { revision: 1, rules: new Catalog<Rule>(true), keys: new Catalog<Key>(false), encoded: out.length };
+}
+/** Independent wire actions use distinct targets, each with its least role. A WRITE
+ * grant cannot imply READ or LIST. Matching prefixes are supplied as ancestry; Security decides. */
+function actionNames(): Vec<string> { return ["read", "write", "delete", "list", "hold", "retention", "bucket"]; }
+function actionRole(action: i64): Security.Role {
+    if (action === READ || action === LIST) { return { kind: "viewer" }; }
+    if (action === DELETE || action === BUCKET) { return { kind: "manager" }; }
+    return { kind: "editor" }; // WRITE, HOLD, RETENTION
+}
+export function authorize(auth: Authorization, p: Principal, i: Intent): bool throws string {
+    if (!validPrincipal(p) || !validIntent(i)) { throw "AccessDenied"; }
+    const actor = Security.Principal.person(`uid:${p.uid}:gid:${p.gid}`); const names = actionNames();
+    for (const at of range(0, names.length)) {
+        const action = 1 << at; if ((i.actions & action) === 0) { continue; } const needed = actionRole(action);
+        const target: Security.ResourceRef = { space: i.bucket, type: `storage:${names[at]}`, key: i.key };
+        let ancestry = [target];
+        let grants: Vec<Security.Grant> = [];
+        if (p.uid === 0) { grants.push({ principal: actor, target, role: { kind: "owner" }, expires: 0 }); }
+        let cursor = auth.rules.keyed(subjectKey(p, i.bucket));
+        while (true) {
+            const row = cursor.next(); if (row === undefined) { break; } const rule = row;
+            if (i.key.startsWith(rule.prefix)) {
+                const parent: Security.ResourceRef = { space: i.bucket, type: target.type, key: rule.prefix };
+                ancestry.push(parent);
+                if ((rule.actions & action) !== 0) {
+                    grants.push({ principal: actor, target: parent, role: needed, expires: 0 });
+                }
+            }
+        }
+        if (!Security.decide(actor, ancestry, grants, needed, 0).allowed) { throw "AccessDenied"; }
+    } return true;
+}
+export function authorizeAll(auth: Authorization, p: Principal, intents: Vec<Intent>): bool throws string {
+    if (intents.length === 0 || intents.length > 4) { throw "AccessDenied"; }
+    for (const intent of intents) { authorize(auth, p, intent); }
+    return true;
+}
+export function applyAuthorization(auth: mut Authorization, c: RuleChange): i64 throws string {
+    if (c.expected !== auth.revision || auth.revision === I64_MAX || !validRule(c.rule)) {
+        throw "invalid or stale authorization change";
+    }
+    const key = ruleKey(c.rule);
+    const old = auth.rules.get(key);
+    let removed: i64 = 0;
+    let added: i64 = 0;
+    if (old !== undefined) { removed = ruleBytes(old); }
+    if (!c.remove) {
+        if (old === undefined && auth.rules.length >= MAX_RULES) {
+            throw "authorization rule admission exceeded";
+        }
+        added = ruleBytes(c.rule);
+    }
+    if (removed > auth.encoded || added > MAX_AUTHORIZATION - (auth.encoded - removed)) {
+        throw "authorization snapshot admission exceeded";
+    }
+    if (c.remove) { auth.rules.remove(key); } else { auth.rules.put(key, c.rule); }
+    auth.encoded = auth.encoded - removed + added;
+    auth.revision += 1;
+    return auth.revision;
+}
+function keyKey(p: Principal): bytes {
+    let out = b"";
+    writeU64BE(out, u64(p.uid));
+    writeU64BE(out, u64(p.gid));
+    return out;
+}
+function writeKey(out: mut bytes, k: Key): void {
+    writePrincipal(out, k.principal);
+    Codec.writeInt(out, k.generation);
+    Codec.writeFlag(out, k.active);
+}
+function readKey(r: mut Codec.Reader): Key {
+    const p = readPrincipal(r);
+    const generation = r.int64();
+    return { principal: p, generation, active: r.flag() };
+}
+/** The root principal (0, 0) keeps generation 0: the node hosts use it, and a new master key replaces it. */
+function managedKey(p: Principal): bool { return validPrincipal(p) && (p.uid !== 0 || p.gid !== 0); }
+export function applyKey(auth: mut Authorization, c: KeyChange): Key throws string {
+    if (c.expected !== auth.revision || auth.revision === I64_MAX || !managedKey(c.principal)) {
+        throw "invalid or stale key change";
+    }
+    const at = keyKey(c.principal);
+    const old = auth.keys.get(at);
+    let generation: i64 = 1;
+    if (old !== undefined) {
+        if (old.generation === I64_MAX) { throw "key generation exhausted"; }
+        generation = old.generation + 1;
+    }
+    else {
+        if (auth.keys.length >= MAX_RULES) { throw "key admission exceeded"; }
+        if (KEY_BYTES > MAX_AUTHORIZATION - auth.encoded) {
+            throw "authorization snapshot admission exceeded";
+        }
+        auth.encoded += KEY_BYTES;
+    }
+    const key: Key = { principal: c.principal, generation, active: !c.revoke };
+    auth.keys.put(at, key);
+    auth.revision += 1;
+    return key;
+}
+export function keys(auth: Authorization): Vec<Key> {
+    let out: Vec<Key> = [];
+    let cursor = auth.keys.cursor();
+    while (true) { const row = cursor.next(); if (row === undefined) { break; } out.push(row); }
+    return out;
+}
+/** Whether a principal session that a key of `generation` authenticated may still act. */
+export function admits(current: Vec<Key>, uid: i64, gid: i64, generation: i64): bool {
+    for (const k of current) {
+        if (k.principal.uid === uid && k.principal.gid === gid) { return k.active && k.generation === generation; }
+    }
+    return generation === 0;
+}
+export function encodeKeyChange(c: KeyChange): bytes {
+    let out = KEY_MAGIC;
+    Codec.writeInt(out, c.expected);
+    writePrincipal(out, c.principal);
+    Codec.writeFlag(out, c.revoke);
+    Codec.seal(out);
+    return out;
+}
+export function decodeKeyChange(data: bytes): KeyChange throws string {
+    const raw = Codec.unseal(data);
+    if (raw === undefined) { throw "key command checksum mismatch"; }
+    const body = raw;
+    if (body.length<KEY_MAGIC.length || body.slice(0, KEY_MAGIC.length) !== KEY_MAGIC) {
+        throw "invalid key command version";
+    }
+    let r = Codec.reader(body);
+    r.at = KEY_MAGIC.length;
+    const expected = r.int64();
+    const p = readPrincipal(r);
+    const revoke = r.flag();
+    if (r.bad || !r.done() || expected < 1 || !managedKey(p)) { throw "invalid key command"; }
+    return { expected, principal: p, revoke };
+}
+export function encodeAuthorization(auth: Authorization): bytes {
+    let out = AUTH_MAGIC;
+    Codec.writeInt(out, auth.revision);
+    Codec.writeInt(out, auth.rules.length);
+    let cursor = auth.rules.cursor();
+    while (true) { const row = cursor.next(); if (row === undefined) { break; } writeRule(out, row); }
+    Codec.writeInt(out, auth.keys.length);
+    for (const k of keys(auth)) { writeKey(out, k); }
+    Codec.seal(out);
+    return out;
+}
+export function decodeAuthorization(data: bytes): Authorization throws string {
+    if (data.length > MAX_AUTHORIZATION) { throw "authorization snapshot admission exceeded"; }
+    const raw = Codec.unseal(data);
+    if (raw === undefined) { throw "authorization checksum mismatch"; }
+    const body = raw;
+    if (body.length<AUTH_MAGIC.length || body.slice(0, AUTH_MAGIC.length) !== AUTH_MAGIC) {
+        throw "invalid authorization version";
+    }
+    let r = Codec.reader(body);
+    r.at = AUTH_MAGIC.length;
+    const revision = r.int64();
+    const n = r.count64(RULE_MIN_BYTES);
+    if (revision < 1 || n > MAX_RULES) { throw "invalid authorization snapshot"; }
+    let auth = new Authorization();
+    auth.revision = revision;
+    for (const i of range(0, n)) {
+        const rule = readRule(r);
+        if (!validRule(rule) || auth.rules.get(ruleKey(rule)) !== undefined) {
+            throw "invalid authorization rule";
+        }
+        auth.rules.put(ruleKey(rule), rule)!;
+    }
+    const keyCount = r.count64(KEY_BYTES);
+    if (keyCount > MAX_RULES) { throw "invalid authorization snapshot"; }
+    for (const i of range(0, keyCount)) {
+        const k = readKey(r);
+        if (!managedKey(k.principal) || k.generation < 1 || auth.keys.get(keyKey(k.principal)) !== undefined) {
+            throw "invalid authorization key";
+        }
+        auth.keys.put(keyKey(k.principal), k)!;
+    }
+    if (r.bad || !r.done()) { throw "invalid authorization body"; }
+    auth.encoded = data.length;
+    return auth;
+}
+export function encodeChange(c: RuleChange): bytes {
+    let out = CHANGE_MAGIC;
+    Codec.writeInt(out, c.expected);
+    writeRule(out, c.rule);
+    Codec.writeFlag(out, c.remove);
+    Codec.seal(out);
+    return out;
+}
+export function decodeChange(data: bytes): RuleChange throws string {
+    const raw = Codec.unseal(data);
+    if (raw === undefined) { throw "authorization command checksum mismatch"; }
+    const body = raw;
+    if (body.length<CHANGE_MAGIC.length || body.slice(0, CHANGE_MAGIC.length) !== CHANGE_MAGIC) {
+        throw "invalid authorization command version";
+    }
+    let r = Codec.reader(body);
+    r.at = CHANGE_MAGIC.length;
+    const expected = r.int64();
+    const rule = readRule(r);
+    const remove = r.flag();
+    if (r.bad || !r.done() || !validRule(rule) || expected < 1) { throw "invalid authorization command"; }
+    return { expected, rule, remove };
+}
+export function encodeIntents(intents: Vec<Intent>): bytes {
+    let out = b"";
+    Codec.writeInt(out, intents.length);
+    for (const i of intents) { writeIntent(out, i); }
+    return out;
+}
+export function readIntents(r: mut Codec.Reader): Vec<Intent> {
+    let out: Vec<Intent> = [];
+    const n = r.count64(INTENT_MIN_BYTES);
+    if (n < 1 || n > 4) { r.bad = true; return out; }
+    for (const i of range(0, n)) {
+        const intent = r.intent();
+        if (!validIntent(intent)) { r.bad = true; }
+        out.push(intent);
+    }
+    return out;
+}
+export function makeCapability(
+    master: bytes, tenant: string, p: Principal, i: Intent, revision: i64, nonce: string
+): bytes throws string {
+    if (
+        master.length < 32
+            || tenant.byteLength === 0
+            || tenant.byteLength > 256
+            || !validPrincipal(p)
+            || !validIntent(i)
+            || revision < 1
+            || nonce.byteLength === 0
+            || nonce.byteLength > 128
+    ) {
+        throw "invalid object capability admission";
+    }
+    let seed = b"GIZ-OBJECT-PIN-2\u0000";
+    Codec.writeText(seed, tenant);
+    writePrincipal(seed, p);
+    writeIntent(seed, i);
+    Codec.writeInt(seed, revision);
+    Codec.writeText(seed, nonce);
+    const pin = `object:${revision}:${hexEncode(Crypto.hmacSha256(master,seed))}`;
+    let out = CAP_MAGIC;
+    Codec.writeText(out, tenant);
+    writePrincipal(out, p);
+    writeIntent(out, i);
+    Codec.writeInt(out, revision);
+    Codec.writeText(out, pin);
+    out += Crypto.hmacSha256(master, out);
+    return out;
+}
+export function capability(master: bytes, tenant: string, p: Principal, token: bytes): Capability throws string {
+    if (token.length<CAP_MAGIC.length + 32 || token.length>4096) { throw "AccessDenied"; }
+    const data = token.slice(0, token.length - 32);
+    if (
+        !Crypto.equal(Crypto.hmacSha256(master, data), token.slice(token.length - 32, token.length))
+            || data.slice(0, CAP_MAGIC.length) !== CAP_MAGIC
+    ) {
+        throw "AccessDenied";
+    }
+    let r = Codec.reader(data);
+    r.at = CAP_MAGIC.length;
+    const owner = r.textWithin(256);
+    const principal = readPrincipal(r);
+    const intent = r.intent();
+    const revision = r.int64();
+    const pin = r.textWithin(128);
+    const namedRevision = scopedPinRevision(pin);
+    if (
+        r.bad
+            || !r.done()
+            || owner !== tenant
+            || principal.uid !== p.uid
+            || principal.gid !== p.gid
+            || !validPrincipal(p)
+            || !validIntent(intent)
+            || revision < 1
+            || namedRevision === undefined
+            || namedRevision !== revision
+    ) {
+        throw "AccessDenied";
+    }
+    return { principal, intent, revision, pin };
+}
+export function scopedPin(id: string): bool { return id.startsWith("object:"); }
+/** The catalog name exposes only the revocation generation, not credentials or
+ * scope. Legacy/unrecognized names remain retained rather than guessed stale. */
+export function scopedPinRevision(id: string): Option<i64> {
+    if (!scopedPin(id) || id.byteLength > 128) { return undefined; }
+    const parts = id.split(":");
+    if (parts.length !== 3 || parts[2].byteLength !== 64) { return undefined; }
+    let revision: i64 = 0;
+    match (parseI64(parts[1])) {
+        IntegerParse.ok(value) => {
+            if (value < 1 || `${value}` !== parts[1]) { return undefined; }
+            revision = value;
+        }
+        IntegerParse.invalid(at) => { return undefined; }
+        IntegerParse.overflow(at) => { return undefined; }
+    }
+    match (hexDecode(parts[2])) {
+        Option.none() => { return undefined; }
+        Option.some(digest) => { if (digest.length !== 32 || hexEncode(digest) !== parts[2]) { return undefined; } }
+    }
+    return revision;
+}

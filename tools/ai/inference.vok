@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Inference flags shared by the LLM and media commands.
+import * as Flags from "vok/flags";
+import * as Task from "vok/task";
+import * as Http from "vok/http";
+import {IoError, spawnOptions} from "vok/system";
+import * as Hosting from "@vok/ai/host";
+import * as Serve from "@vok/ai/serve";
+import * as Loras from "@vok/ai/lora";
+import {EngineOptions, Adapter} from "@vok/ai/llm/engine";
+import {Sampling, checkedSampling} from "@vok/ai/llm/sample";
+import {Bits, parseNgramBits} from "@vok/ai/llm/convert";
+import * as Q from "@vok/ai/quant";
+
+/** The device of a model: one GPU of --gpus, --cpu, --device, else $VOK_DEVICE or "auto". */
+export function deviceOf(flags: Flags.Flags): string {
+    if (flags.has("--gpus") && !flags.text("--gpus", "").includes(",")) { return "gpu:" + flags.text("--gpus", ""); }
+    return flags.has("--cpu") ? "cpu" : flags.text("--device", sys.environment("VOK_DEVICE") ?? "auto");
+}
+/** The formats `convert` is asked for: the linears in --weights (4 bits by default), the head in --head (6), the MoE
+ * experts in --experts (as the linears), --sensitive, --ngrams. An asked codebook quantizes a coded source (NVFP4,
+ * FP8) again, for a GPU without FP4 matrix cores. */
+export function convertBits(flags: Flags.Flags): Bits throws string {
+    const format = (name: string, otherwise: i64): i64 throws string => {
+        if (!flags.has(name)) { return otherwise; }
+        const f = Q.parseFormat(flags.text(name, ""));
+        if (f === undefined) {
+            throw `${name} takes cb2 to cb8 (codebooks), bf16, f16, fp8, fp4, mxfp4 or vq1.5, not ${flags.text(name, "")}`;
+        }
+        return f!;
+    };
+    let bits: Bits = { layers: format("--weights", 4), head: format("--head", 6) };
+    if (flags.has("--experts")) { bits.experts = format("--experts", bits.layers); }
+    if (flags.has("--weights") && (bits.layers <= 8 || bits.layers === Q.VQ15)) { bits.recode = true; }
+    if (flags.has("--sensitive")) { bits.sensitive = flags.whole("--sensitive", 6); }
+    if (flags.has("--ngrams")) { bits.ngrams = parseNgramBits(flags.text("--ngrams", "")); }
+    return bits;
+}
+/** BASE (a model's sampling) with each sampling flag given in place of its value, in a request's ranges. */
+export function sampled(flags: Flags.Flags, base: Sampling): Sampling throws string {
+    let s = base;
+    s.temperature = flags.real("--temperature", s.temperature);
+    s.topP = flags.real("--top-p", s.topP);
+    s.topK = flags.whole("--top-k", s.topK);
+    if (flags.has("--min-p")) { s.minP = flags.real("--min-p", 0); }
+    if (flags.has("--repetition-penalty")) { s.repetition = flags.real("--repetition-penalty", 1.0); }
+    if (flags.has("--presence-penalty")) { s.presence = flags.real("--presence-penalty", 0.0); }
+    if (flags.has("--frequency-penalty")) { s.frequency = flags.real("--frequency-penalty", 0.0); }
+    if (flags.has("--seed")) { s.seed = u64(flags.whole("--seed", 0)); s.seeded = true; }
+    return checkedSampling(s);
+}
+/** ENGINE with the LoRAs a server serves (--lora NAME=PATH[:STRENGTH][,PATH...], once for each): a request names one
+ * as its model. */
+export function serveOptions(flags: Flags.Flags, engine: EngineOptions): EngineOptions throws string {
+    let loras: Vec<Adapter> = [];
+    for (const given of flags.all("--lora")) {
+        const at = given.indexOf("=");
+        if (at <= 0 || at + 1 === given.length) { throw `--lora takes NAME=PATH[:STRENGTH] to serve, not ${given}`; }
+        const specs = Loras.specsOf({ kind: "string", value: given.slice(at + 1, given.length) }, true);
+        loras.push({ name: given.slice(0, at), specs });
+    }
+    return { ...engine, slots: engine.slots ?? 0, loras };
+}
+/** Where a server listens and keeps its jobs. With several GPUs in --gpus this process is the router of a replica on
+ * each (replicate): it serves here and comes back only with a throw, when the router stops. Only the router may
+ * listen in public. A replica has its own port and job folder. */
+export function servePlace(flags: Flags.Flags, ffmpeg: string): Hosting.Place throws string {
+    const host = flags.has("--public") ? "0.0.0.0" : flags.text("--host", "127.0.0.1");
+    const port = flags.whole("--port", 8000);
+    const gpus = flags.has("--gpus") ? flags.text("--gpus", "").split(",") : [];
+    if (gpus.length > 0 && (flags.has("--cpu") || flags.has("--device"))) {
+        throw "choose --gpus for replicas or --device for one model";
+    }
+    for (const i of range(0, gpus.length)) {
+        if (gpus[i].trim() === "" || gpus.indexOf(gpus[i]) !== i) { throw "--gpus needs distinct GPU ids"; }
+    }
+    if (gpus.length > 1) {
+        if (port < 1 || port + gpus.length > 65535) { throw "the replicas need one port each after --port"; }
+        replicate(gpus, host, port, flags.text("--state", "")).mapErr(e => e.message());
+        throw "the replica router stopped";
+    }
+    const corsOrigin = flags.text("--cors-origin", "");
+    return {
+        state: flags.text("--state", Hosting.stateFolder(port)), host, port, id: "", ffmpeg, wake: Hosting.wake(),
+        corsOrigin: corsOrigin !== "" ? corsOrigin : undefined
+    };
+}
+/** A server of the same models on each of GPUS (its CUDA_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES), at the ports after
+ * PORT on 127.0.0.1, and the router of @vok/ai/serve Replicas at HOST:PORT once every replica listens (its worker says
+ * `serving NAME on PORT`). A replica's lines come with its GPU; one that ends ends the server. */
+function replicate(gpus: Vec<string>, host: string, port: i64, state: string): void throws IoError {
+    const program = sys.executable();
+    // The same command for each replica, on its own port and GPU: --gpus, --port and --host set anew, in either form.
+    const args = Flags.without(sys.arguments(), ["--gpus", "--port", "--host", "--state"]).filter(a => a !== "--public");
+    let origins: Vec<Http.Origin> = []; let ready: Vec<Task.Cell<i64>> = []; let pids: Vec<i64> = [];
+    for (const k of range(0, gpus.length)) {
+        const at = port + 1 + k; const gpu = gpus[k];
+        let o = spawnOptions(); o.stdout = { kind: "pipe" };
+        o.environment = [`CUDA_VISIBLE_DEVICES=${gpu}`, `HIP_VISIBLE_DEVICES=${gpu}`];
+        let childArgs = args.concat(["--port", `${at}`, "--host", "127.0.0.1"]);
+        if (state !== "") { childArgs.push("--state"); childArgs.push(`${state}/${at}`); }
+        const child = sys.spawn(program, childArgs, o);
+        pids.push(child.pid());
+        const cell = Task.lasting<i64>(0); ready.push(cell);
+        origins.push({ secure: false, host: "127.0.0.1", port: at });
+        Task.spawn((): i64 => {
+            try {
+                let out = child.stdout()!.lines();
+                while (true) {
+                    const said = out.next();
+                    if (said === undefined) { break; }
+                    console.log(`[gpu ${gpu}] ${said}`);
+                    if (said.startsWith("serving ") && said.endsWith(` on ${at}`)) { cell.store(1); }
+                }
+            } catch (e) { console.log(`[gpu ${gpu}] ${e.message()}`); }
+            console.log(`[gpu ${gpu}] the replica ended`);
+            cell.store(-1);
+            sys.exit(1);
+            return 0;
+        });
+    }
+    // Forward SIGTERM/SIGINT to replica children so killing the router never leaves orphaned GPU servers behind.
+    Task.thread((): i64 => {
+        try { const sigs = sys.signals([15, 2]); sigs.next(); } catch { return 0; }
+        for (const pid of pids) { try { sys.kill(pid, 15); } catch {} }
+        sys.exit(0);
+        return 0;
+    });
+    for (const cell of ready) {
+        let seen = cell.version(); while (cell.load() === 0) { seen = cell.wait(seen, -1); }
+    }
+    const r = Serve.replicas(origins);
+    const listener = sys.listen(host, port);
+    console.log(`serving ${gpus.length} replicas at http://${host}:${port}/v1`);
+    Http.serveStreamed(
+        listener, (request: Http.Request): Http.ReplyPlan => Serve.relayed(r, request),
+        (request): Option<Http.ExchangeHandler> => undefined
+    );
+}

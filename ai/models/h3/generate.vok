@@ -1,0 +1,777 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/models/h3/generate: H3 from a request to its video and audio: the files, the load, the conditions
+// (keyframes, references, masks) and the passes of a generation.
+import * as Hub from "@vok/ai/netops/hub";
+import * as Math from "vok/math";
+import * as TensorCore from "../../tensor/core.vok";
+import * as TensorLazy from "../../tensor/lazy.vok";
+import * as Flow from "../../parts/flow.vok";
+import {Tensor} from "../../tensor/core.vok";
+import {Lazy} from "../../tensor/lazy.vok";
+import {Gpu} from "@vok/hw/gpu";
+import * as Img from "vok/image";
+import {LATER} from "../../parts/stack.vok";
+import * as Memory from "vok/memory";
+import {mt19937} from "vok/random";
+import {conditioningOf, h3Encode, h3TextFolder, loadH3Text} from "./text.vok";
+import * as Images from "../image.vok";
+import * as Text from "../../llm/conditioning.vok";
+import {Shown} from "../../llm/conditioning.vok";
+import {
+    AUDIO_SHIFT, Keyframe, Model, RefRows, SPARSE_WARMUP, VIDEO_SHIFT, heldRows, layout, load, noConditions, scaled,
+    studentName
+} from "./transformer.vok";
+import {Decoder, loadDecoder} from "./vae.vok";
+import * as Aac from "../../video/aac.vok";
+import * as Frames from "../../video/frames.vok";
+import * as Mp4 from "vok/mp4";
+import {AUDIO_SAMPLE_RATE, AudioDecoder, AudioEncoder, loadAudioDecoder, loadAudioEncoder} from "../../parts/audio.vok";
+import {cacheStart, stepCache} from "../../parts/steps.vok";
+import {
+    Encoder, loadEncoder, patched, roundEven, signedPixels, sized, unitPixels, unpatched
+} from "../../parts/vae.vok";
+import {CANCELLED} from "../../host.vok";
+import * as Loras from "../../lora.vok";
+import {textKey} from "../../host.vok";
+
+// ---- H3 from a request to its video and audio ----------------------------------------------------------------
+// One folder holds what H3 runs on (convertH3): the transformer, its LoRA and the LoRA's AdaLN map, the video VAE,
+// the audio VAE and the text encoder converted to @vok/ai/llm. A service loads it once (loadH3) and turns each request
+// (H3Job) into frames and audio (H3.generate), as WanGP's pipeline does for the same request and seed.
+
+/** H3's files in a model folder, by their part. */
+function h3Files(): Vec<string> {
+    return [
+        "transformer.safetensors", "lora.safetensors", "map.safetensors", "vae.safetensors", "audio_vae.safetensors"
+    ];
+}
+/** Makes the model folder `to` from WanGP's files: `sources` are the transformer, its LoRA, the LoRA's AdaLN map, the
+ * video VAE and the audio VAE (h3Files' order), `text` the text encoder converted by convertH3Text ("" for none:
+ * the service then uses a shared one). Each file is linked where `to` is on the same file system, else copied. */
+export function convertH3(sources: Vec<string>, text: string, to: string): i64 throws string {
+    if (sources.length !== h3Files().length) {
+        throw `convertH3 takes ${h3Files().length} files: ${h3Files().join(", ")}`;
+    }
+    let pairs: Vec<Vec<string>> = [];
+    for (const i of range(0, sources.length)) { pairs.push([sources[i], `${to}/${h3Files()[i]}`]); }
+    if (text !== "") {
+        for (
+            const name of [
+                "config.json", "model.safetensors", "visual.safetensors", "tokenizer.json", "tokenizer_config.json"
+            ]
+        ) {
+            pairs.push([`${text}/${name}`, `${to}/text/${name}`]);
+        }
+    }
+    sys.makeDirectories(text !== "" ? `${to}/text` : to);
+    let made: i64 = 0;
+    for (const p of pairs) {
+        try { sys.linkPath(p[0], p[1]); } catch {
+            sys.copyFile(p[0], p[1]).mapErr(c => c.message());
+        }
+        made += 1;
+    }
+    return made;
+}
+/** H3 loaded for a service: the transformer and both VAEs on one GPU, and its text: from the encoder in this process
+ * (the folder's text/ on the GPU) or from a shared one (@vok/ai/llm/conditioning sharedText). */
+export type H3 = {
+    model: Model;
+    // The video decoder, on the card from the first decode on; a request that needs its bytes takes it off again
+    // (H3.decoding loads it from `vae`, which the page cache keeps).
+    decoder: Ref<Option<Decoder>>;
+    vae: string;
+    encoder: Encoder;
+    audio: AudioDecoder;
+    listen: Vec<AudioEncoder>;
+    text: Text.Encode;
+    folder: string;
+    // The step counts the service offers: their schedules keep their tables (Model.prepare).
+    offered: Vec<i64>;
+    spare: i64;
+};
+/** H3 from model folder `folder` (convertH3) on `gpu`. `text` picks the text encoder: "" (the folder's, in this
+ * process, the transformer's room kept: Images.weightsAfter) or "HOST:PORT" of a shared service
+ * (`vok ai serve --text h3`: h3TextServer). The tables of the schedules of the `offered` step counts (at
+ * VIDEO_SHIFT; Model.prepare) are made first; then the transformer's blocks stay on the GPU while `spare` bytes stay
+ * free beside them, and the rest copy in at each pass. */
+export function loadH3(
+    folder: string, gpu: Gpu, text: string, spare: i64, offered: Vec<i64>, hub: Option<Hub.Hub> = undefined
+): H3 throws string {
+    const some: Option<Gpu> = gpu;
+    // With a hub, a folder without text/ takes the encoder h3TextFolder fetches; a worker's folder holds its own.
+    const encode = text === ""
+    ? h3Encode(
+        loadH3Text(
+            hub === undefined ? `${folder}/text` : h3TextFolder(hub, folder),
+            some,
+            false,
+            Images.weightsAfter(`${folder}/transformer.safetensors`)
+        )
+    )
+    : Text.sharedText(text, "h3", textKey());
+    const encoder = loadEncoder(`${folder}/vae.safetensors`, some);
+    const audio = loadAudioDecoder(`${folder}/audio_vae.safetensors`, some);
+    const listen = loadAudioEncoder(`${folder}/audio_vae.safetensors`, some);
+    // A card that holds half the transformer beside the video decoder and the spare keeps the decoder from the load
+    // on, so the blocks are placed once; a smaller one loads it at the first decode, into room the blocks give.
+    let half: i64 = 0; let size: i64 = 0;
+    try {
+        half = sys.stat(`${folder}/transformer.safetensors`, true).size / 2;
+        size = sys.stat(decoderFile(folder), true).size;
+    } catch { half = LATER; }
+    const roomy = gpu.fits(size + spare + half)!;
+    let model = transformerOf(folder, distillation(folder, STOCK_STEPS), gpu, offered);
+    // A distillation with a pixel head (pi-H3's DWD) makes the pixels itself: its video decoder never loads.
+    let decoder: Option<Decoder> = undefined;
+    if (roomy && model.pixels.length === 0) { decoder = loadDecoder(decoderFile(folder), some); }
+    model.fill(spare);
+    return (
+        {
+            model: model,
+            decoder: Memory.create(decoder),
+            vae: decoderFile(folder),
+            encoder: encoder,
+            audio: audio,
+            listen: [listen],
+            text: encode,
+            folder: folder,
+            offered: offered,
+            spare: spare
+        }
+    );
+}
+/** The video decoder on the card for the decode `work` (its name with its size): loaded now when it is not there,
+ * into room the blocks give it (they are staged and come back in the next passes). The room is what this decode
+ * took before (Stack.work); before its first run, every block's room for the load and the spare for a decode. */
+function H3.decoding(self: mut H3, work: string): Decoder throws string {
+    const held = Memory.load(self.decoder);
+    // Before its first run on a card the load takes every block's room: the kernels it tunes then take memory that
+    // no file's size tells.
+    const need = self.model.blocks.work(
+        `${held === undefined ? "load and " : ""}${work}`, held === undefined ? LATER : self.spare
+    );
+    // A card that is still short with every block off gives the decode the token refiner's bytes too.
+    const g = self.model.gpu;
+    if (g !== undefined) {
+        let fits = true;
+        try { fits = g.fits(need); } catch { fits = true; }
+        if (!fits) { self.model.rest(); }
+    }
+    if (held !== undefined) { return held; }
+    const d = loadDecoder(self.vae, self.model.gpu);
+    const some: Option<Decoder> = d;
+    Memory.store(self.decoder, some);
+    return d;
+}
+/** The file the video decoder of model folder `folder` loads from: its decoder.safetensors where it holds one (a
+ * lighter decoder for the same latents: LightVAE's 12 of the 36 layers), else the VAE's own. */
+function decoderFile(folder: string): string {
+    const own = `${folder}/decoder.safetensors`;
+    return sys.exists(own) ? own : `${folder}/vae.safetensors`;
+}
+/** The transformer of model folder `folder` with its distillation file `distilled` on `gpu`, with the tables of the
+ * schedules of the `offered` step counts (the passes its distillation runs for each). Its blocks are not placed yet
+ * (Model.fill): no GPU keeps that much free, so the tables and what the caller loads beside them come first and the
+ * fill's spare is what a request has. A service keeps the refiner for every request; the blocks that do not fit then
+ * stage. */
+function transformerOf(folder: string, distilled: string, gpu: Gpu, offered: Vec<i64>): Model throws string {
+    const some: Option<Gpu> = gpu;
+    let model = load(
+        `${folder}/transformer.safetensors`, distilled === "" ? Loras.none() : Loras.file(distilled), some, LATER,
+        `${folder}/map.safetensors`
+    );
+    for (const steps of offered) { model.prepare(model.passes(steps), VIDEO_SHIFT); }
+    return model;
+}
+/** Makes the transformer of model folder `folder` for a request of `asked` steps H3's from now on, as WanGP switches
+ * the DiT between H3's models (FL2VA, Ref2VA) and as a request picks its distillation by its steps (distillation).
+ * The one before leaves the GPU and the page-locked memory first, so the two never take the card together; the VAEs
+ * and the text encoder stay. When `folder` fails to load, the one before loads again and the error goes on. Nothing
+ * happens (false) when `folder` with that distillation is already H3's. */
+export function H3.use(self: mut H3, folder: string, asked: i64): bool throws string {
+    const distilled = distillation(folder, asked);
+    if (folder === self.folder && distilled === self.model.distilled.path) { return false; }
+    const g = self.model.gpu;
+    if (g === undefined) { throw "H3 runs on a GPU"; }
+    // Every GPU tensor of the model goes; the buffers come back to the card only after a collection.
+    self.model.head = [];
+    self.model.refiner = [];
+    self.model.blocks.clear();
+    self.model.kept = []; self.model.curves = TensorCore.zeros([0]); self.model.map = TensorCore.zeros([0]);
+    Memory.collect();
+    g.trim();
+    // No folder while the switch runs: when the one before cannot come back either, the next request loads again.
+    const before = self.folder; const was = self.model.distilled.path; self.folder = "";
+    try {
+        self.model = transformerOf(folder, distilled, g, self.offered);
+    } catch (why) {
+        // A folder that fails to load fails its own request only: the one before comes back for the next.
+        Memory.collect();
+        g.trim();
+        self.model = transformerOf(before, was, g, self.offered);
+        self.model.fill(self.spare);
+        self.folder = before;
+        throw why;
+    }
+    // A pixel head makes the pixels itself: the video decoder gives its bytes to the blocks until a stock request
+    // decodes again (H3.decoding loads it).
+    if (self.model.pixels.length > 0) {
+        const none: Option<Decoder> = undefined;
+        Memory.store(self.decoder, none); Memory.collect(); g.trim();
+    }
+    self.model.fill(self.spare);
+    self.folder = folder;
+    return true;
+}
+/** One request to H3, as giz's worker passes it on: the prompt; the canvas width x height (multiples of 32) and the
+ * frames (rounded up to 5 + 17 k) at `fps`; `steps` Euler passes at `shift`; the noise's `seed`; the step cache's
+ * limit and first step (stepCache; 0 runs every block); the first frame `start` and last frame `end` (none or one
+ * each) and the `injected` frames at `positions` (0-based frames; -1 the last). A first frame sets the video's size:
+ * the canvas's area at the picture's aspect, each side a multiple of 32 (WanGP's fit_canvas 0). `history` (none or
+ * one [3, n, height, width] in [-1, 1] on the host) continues a video: its frames come first, the last as the first
+ * frame, the others encoded (a sliding window's overlap, n = 1 + 17 k). `sound` (none or one [2, samples] at
+ * AUDIO_SAMPLE_RATE) is the audio from the history's start: the history's part continues the audio and, with
+ * `soundtrack`, the rest is kept as the target's (WanGP's audio prompt "A" or "K").
+ * `control` (the frames of a control video from the window's first frame, each width * height * 3 RGB bytes) and `mask`
+ * (a byte of 0 or 1 a pixel of each frame of it, 1 for the area to make; none for no mask) edit that
+ * video (WanGP's video to video): it is encoded, and from the pass `denoising` (0 to 1) starts its latents are put back
+ * at each pass in the noise of that pass, but for the mask's area during the `masking` share of the passes.
+ * `sparse` and `sparseBelow`: block-sparse attention and the sigma from which down a pass runs it (Model.request;
+ * negative: after the first fifth of the passes, SPARSE_WARMUP;
+ * `sparse` negative: its distillation's own, Distillation.sparse; 0: every row attends every row). */
+export type H3Job = {
+    prompt: string;
+    width: i64;
+    height: i64;
+    frames: i64;
+    fps: i64;
+    steps: i64;
+    shift: f64;
+    seed: i64;
+    cache: f64;
+    cacheStart: i64;
+    start: Vec<Img.Image>;
+    end: Vec<Img.Image>;
+    injected: Vec<Img.Image>;
+    positions: Vec<i64>;
+    history: Vec<Tensor>;
+    sound: Vec<Tensor>;
+    soundtrack: bool; control: Vec<bytes>; mask: Vec<bytes>; denoising: f64; masking: f64; solver: string; frozen: bool;
+    refs: Vec<H3Ref>; relative: f64; sparse: f64; sparseBelow: f64;
+    /** The LoRAs it runs with (@vok/ai/lora), beside the model's own. */
+    loras: Vec<Loras.Spec>;
+};
+export {VIDEO_SHIFT};
+/** The steps of a request that names none: the stock distillation (lora.safetensors) runs any count asked. */
+export const STOCK_STEPS: i64 = 6;
+/** The step counts a service offers: their schedules keep their tables from the load on (Model.prepare). A count that
+ * makes its tables in the request pays 0.65 s a pass for them (4 steps: 2.6 s of an 11 s video on an RTX 4090), and
+ * a kept schedule of n passes holds 56 MB a pass on the GPU. */
+export const OFFERED_STEPS: Vec<i64> = [6, 4];
+/** The distillation file of model folder `folder` for a request of `asked` steps: the pi-H3 adapter of that many
+ * passes where the folder holds it under its released name (studentName; its INT8 file before its BF16 one), else the
+ * stock lora.safetensors. A folder without the stock file is its one adapter's, whatever is asked; with neither, the
+ * transformer is a distillation itself (FastH3 Omni) and takes none (""). */
+export function distillation(folder: string, asked: i64): string {
+    const stock = `${folder}/lora.safetensors`;
+    for (const passes of [asked, 4, 2]) {
+        if (passes !== asked && sys.exists(stock)) { break; }
+        for (const kind of ["_dwd_adapter_int8_convrot", "_dwd_adapter"]) {
+            const path = `${folder}/${studentName(passes)}${kind}.safetensors`;
+            if (sys.exists(path)) { return path; }
+        }
+    }
+    return sys.exists(stock) ? stock : "";
+}
+/** The job of `prompt` alone as vok asks for it: 832 x 480, 124 frames at 24 a second, STOCK_STEPS at VIDEO_SHIFT. */
+export function h3Job(prompt: string): H3Job {
+    return {
+        prompt: prompt, width: 832, height: 480, frames: 124, fps: 24, steps: STOCK_STEPS, shift: VIDEO_SHIFT, seed: 0,
+        cache: 0.0, cacheStart: 0, start: [], end: [], injected: [], positions: [], history: [], sound: [],
+        soundtrack: false, control: [], mask: [], denoising: 1.0, masking: 1.0, solver: "euler", frozen: false,
+        refs: [], relative: 100.0, sparse: -1.0, sparseBelow: -1.0,
+        loras: []
+    };
+}
+/** A reference of ref2va: an "image" (`image`, one; shown at `relative` per cent of the video's area), a "video" (its RGB
+ * `frames`, 17 k + 5 of them at `width` x `height`, multiples of 32; `sound`, its soundtrack when it has one) or an "audio"
+ * (`sound`, one wave [2, samples] at AUDIO_SAMPLE_RATE). */
+export type H3Ref = {
+    kind: string;
+    image: Vec<Img.Image>;
+    frames: Vec<bytes>;
+    width: i64;
+    height: i64;
+    sound: Vec<Tensor>;
+};
+/** A job's video ([3, frames, height, width] RGB in [0, 1] on the GPU) and its stereo audio ([2, samples] at
+ * AUDIO_SAMPLE_RATE on the host). */
+export type H3Output = { video: Tensor; audio: Tensor; };
+/** The bits a second of an H3 video's AAC: at 128000 this encoder (no masking model, no joint stereo) put its noise
+ * within 2 dB of a track's loudness (a spoken line of -20.6 LUFS came back at -18.8; -20.0 at 192000, -20.6 at 256000). */
+export const H3_AUDIO_BITS: i64 = 256000;
+/** The output as an MP4: H.264 at `fps` (quality 22) and AAC at H3_AUDIO_BITS. */
+export function H3Output.mp4(self: H3Output, fps: i64): bytes throws string {
+    return Mp4.mp4(Frames.h264(self.video, fps, 22), Aac.aac(self.audio, AUDIO_SAMPLE_RATE, H3_AUDIO_BITS));
+}
+/** The frames WanGP makes for a request of `frames`: at least 5, then up to 5 + 17 k. */
+function h3Frames(frames: i64): i64 { const n = Math.maxI64(frames, 5); return (n - 5 + 16) / 17 * 17 + 5; }
+/** The least integer not below x (x >= 0). */
+function ceilInt(x: f64): i64 { const c = i64(Math.trunc(x)); return f64(c) < x ? c + 1 : c; }
+/** The RGB bytes `frame` as a picture: [3, h, w] in [-1, 1] (signedPixels). */
+function controlFrame(frame: bytes, w: i64, h: i64): Tensor {
+    return signedPixels({ width: w, height: h, channels: 3, pixels: frame });
+}
+/** The mask of the source's `frames` latent frames ([frames, lh, lw] of 0 or 1) from `mask` (a byte of 0 or 1 a pixel of
+ * each frame, w x h; `n` frames from frame `from` on, and 1 past the mask), as WanGP's _resize_video_mask makes it: the
+ * mask padded to whole clips of 17 frames by the last frame, the frames 0, 1, 5, 9 and 13 of each clip, the area
+ * nearest, and at least 0.5. */
+export function latentMask(
+    mask: Vec<bytes>, from: i64, n: i64, w: i64, h: i64, frames: i64, lh: i64, lw: i64
+): Vec<f32> {
+    const offsets: Vec<i64> = [0, 1, 5, 9, 13];
+    let out: Vec<f32> = new Array(frames * lh * lw).fill(0.0);
+    for (const k of range(0, frames)) {
+        const f = Math.minI64(17 * (k / 5) + offsets[k % 5], n - 1) + from;
+        for (const y of range(0, lh)) {
+            for (const x of range(0, lw)) {
+                const m = f < mask.length ? i64(mask[f][(y * h / lh) * w + x * w / lw]) : 1;
+                out[(k * lh + y) * lw + x] = m > 0 ? 1.0 : 0.0;
+            }
+        }
+    }
+    return out;
+}
+/** The video latents `z` ([24, t, lh, lw]) with `source` (z's shape) put back in the noise `first` at `sigma`
+ * (WanGP's _reinject_video_source: torch.lerp in f32) where `put` ([1, t, lh, lw]) is 1; where it is 0 the latents
+ * stay. It runs where z is, so a pass's latents never come to the host. */
+export function reinjected(z: Tensor, source: Tensor, first: Tensor, put: Tensor, sigma: f64): Tensor {
+    const w = Math.roundF32(sigma); const at = (v: f64): TensorLazy.Lazy => TensorLazy.lazy(TensorCore.scalar(v));
+    const d = TensorLazy.lazy(first).sub(TensorLazy.lazy(source));
+    const mixed = w < 0.5 ? TensorLazy.lazy(source).add(d.mul(at(w))) : TensorLazy.lazy(first).sub(
+        d.mul(at(Math.roundF32(1.0 - w)))
+    );
+    // put is 0 or 1, so each element is exactly the mix or the latent.
+    return mixed.mul(TensorLazy.lazy(put)).add(TensorLazy.lazy(z).mul(at(1.0).sub(TensorLazy.lazy(put)))).eval();
+}
+/** Where reinjected puts the source back: its first `frames` latent frames but where `editable` (when given, a value
+ * for each of their voxels) is 1; [1, t, lh, lw] on the host. */
+export function putBack(editable: Vec<f32>, t: i64, frames: i64, lh: i64, lw: i64): Tensor {
+    const area = lh * lw; let put: Vec<f32> = new Array(t * area).fill(0.0);
+    for (const k of range(0, frames * area)) { if (editable.length === 0 || editable[k] < 0.5) { put[k] = 1.0; } }
+    return TensorCore.fromData([1, t, lh, lw], put);
+}
+/** The picture a ref2va image reference is shown as, in WanGP's two steps: resized to the video's area ({width} x {height}) by
+ * LANCZOS with its sides to multiples of 32 (resize_and_remove_background), then to `relative` per cent of the area as
+ * a canvas of the picture's aspect (_add_image_reference's _resolve_canvas). */
+function referenceCanvas(p: Img.Image, width: i64, height: i64, relative: f64): Img.Image throws string {
+    const scale = Math.sqrt(f64(height * width) / f64(p.height * p.width));
+    const h = i64(roundEven(f64(p.height) * scale / 32.0)) * 32;
+    const w = i64(roundEven(f64(p.width) * scale / 32.0)) * 32;
+    if (w < 32 || h < 32) { throw "a reference image is too narrow"; }
+    const first = sized(p, w, h);
+    const ratio = f64(w) / f64(h);
+    if (ratio < 0.25 || ratio > 4.0) {
+        throw `a reference image must have an aspect ratio from 1:4 to 4:1, not ${p.width}x${p.height}`;
+    }
+    const edge = Math.sqrt(f64(width * height) * relative / 100.0 / Math.max(ratio, 1.0 / ratio));
+    const side = ratio >= 1.0 ? [edge * ratio, edge] : [edge, edge / ratio];
+    const th = Math.maxI64(32, i64(roundEven(side[1] / 32.0)) * 32);
+    const tw = Math.maxI64(32, i64(roundEven(side[0] / 32.0)) * 32);
+    return sized(first, tw, th);
+}
+/** Frames in [-1, 1] (on the host or where the model runs) as RGB in [0, 1] where the model runs. */
+function H3.unit(self: H3, signed: Tensor): Lazy {
+    return TensorLazy.lazy(self.model.placed(signed)).add(
+        TensorLazy.lazy(self.model.placed(TensorCore.full([1], 1.0)))
+    ).mul(TensorLazy.lazy(self.model.placed(TensorCore.full([1], 0.5))));
+}
+/** A pixel head's `pixels` ([3, frames, height, width] in [0, 1]) with the first `count` frames of `job`'s control
+ * video from frame `before` put back: each `whole`, or outside its mask (a frame past the masks stays the head's). */
+function H3.sourced(
+    self: H3, pixels: Tensor, job: H3Job, before: i64, count: i64, whole: bool, width: i64, height: i64
+): Tensor {
+    const area = width * height;
+    let rows: Vec<Tensor> = [];
+    for (const f of range(0, count)) {
+        if (!whole && before + f >= job.mask.length) { rows.push(pixels.slice(1, f, f + 1)); continue; }
+        const given = self.unit(controlFrame(job.control[before + f], width, height));
+        if (whole) { rows.push(given.eval().reshape([3, 1, height, width])); continue; }
+        const mask = job.mask[before + f]; let made: Vec<f32> = new Array(3 * area).fill(0.0);
+        for (const i of range(0, area)) {
+            if (mask[i] > 0u) { made[i] = 1.0; made[area + i] = 1.0; made[2 * area + i] = 1.0; }
+        }
+        const m = TensorLazy.lazy(self.model.placed(TensorCore.fromData([3, height, width], made)));
+        const own = TensorLazy.lazy(pixels.slice(1, f, f + 1).reshape([3, height, width]));
+        rows.push(given.add(own.sub(given).mul(m)).eval().reshape([3, 1, height, width]));
+    }
+    if (count < pixels.shape[1]) { rows.push(pixels.slice(1, count, pixels.shape[1])); }
+    return TensorCore.concat(rows, 1);
+}
+/** The video and audio of `job`, as WanGP's MiniMax H3 pipeline makes them for the same request and seed. `progress`
+ * hears each stage ("text", "keyframes", "sampling" with each pass, "decoding") with its step and steps, and answers
+ * whether to go on (false stops the job with "cancelled"). */
+export function H3.generate(
+    self: mut H3, asked: H3Job, progress: (stage: string, step: i64, steps: i64) => bool
+): H3Output throws string {
+    let job = asked;
+    // A distillation of fixed passes runs them by Euler, whatever is asked.
+    if (self.model.distilled.passes > 0) { job.steps = self.model.distilled.passes; job.solver = "euler"; }
+    if (job.width % 32 !== 0 || job.height % 32 !== 0 || job.width < 32 || job.height < 32) {
+        throw `the size ${job.width}x${job.height} is not two multiples of 32`;
+    }
+    if (
+        job.start.length > 1
+            || job.end.length > 1
+            || job.injected.length !== job.positions.length
+            || job.history.length > 1
+            || job.sound.length > 1
+    ) {
+        throw (
+            "one first frame, one last frame, one history, one sound, and one position for each injected frame at most"
+        );
+    }
+    self.model.adapt(job.loras);
+    // The blocks a smaller request left on the host come back (a request of many rows stages some for its activations).
+    self.model.fill(self.spare);
+    // Encoding a reference or control video takes more than the spare: some blocks stage first (a failed allocation ends the process).
+    if (job.refs.length > 0 || job.control.length > 0) {
+        self.model.blocks.work(`reference encode ${job.width}x${job.height}`, 4000000000);
+    }
+    const frames = h3Frames(job.frames);
+    let width = job.width; let height = job.height;
+    // Audio from the control video: its frames are the video, kept as given; only the audio is made.
+    const frozen = job.frozen && job.control.length >= 5;
+    if (job.frozen && !frozen) {
+        throw "audio from a control video needs a control video of 5 frames at least";
+    }
+    // A continuation: its last frame starts the target, the frames before it are its history (WanGP's input_video).
+    const continued = job.history.length > 0 ? job.history[0].shape[1] : 0;
+    const before = continued > 1 ? continued - 1 : 0;
+    if (continued > 0) { width = job.history[0].shape[3]; height = job.history[0].shape[2]; }
+    else if (job.start.length > 0 && job.control.length === 0) {
+        const s = job.start[0];
+        const scale = Math.sqrt(f64(job.width * job.height) / f64(s.width * s.height));
+        height = i64(roundEven(f64(s.height) * scale / 32.0)) * 32;
+        width = i64(roundEven(f64(s.width) * scale / 32.0)) * 32;
+        if (width < 32 || height < 32) { throw "the first frame is too narrow"; }
+    }
+    const target = frames - before; const aligned = h3Frames(target);
+    if (target <= 0) { throw "the history leaves no frames to make"; }
+    // The keyframes in WanGP's order (first, last, injected), each at its pixel frame of the target.
+    let pictures: Vec<Tensor> = []; let at: Vec<i64> = [];
+    if (continued > 0) {
+        pictures.push(job.history[0].slice(1, continued - 1, continued).reshape([3, height, width]));
+        at.push(0);
+    }
+    else { for (const p of job.start) { pictures.push(signedPixels(sized(p, width, height))); at.push(0); } }
+    for (const p of job.end) { pictures.push(signedPixels(sized(p, width, height))); at.push(aligned - 1); }
+    for (const i of range(0, job.injected.length)) {
+        const f = (job.positions[i] < 0 ? frames - 1 : job.positions[i]) - before;
+        if (f < 0 || f >= target) { continue; }
+        pictures.push(signedPixels(sized(job.injected[i], width, height))); at.push(f);
+    }
+    progress("keyframes", 0, pictures.length);
+    let items: Vec<Shown> = []; let latents: Vec<Tensor> = []; let keyframes: Vec<Keyframe> = [];
+    let more = noConditions();
+    if (before > 0) {
+        const z = self.encoder.clip(job.history[0].slice(1, 0, before));
+        latents.push(z);
+        more.history = z.shape[1];
+    }
+    for (const i of range(0, pictures.length)) {
+        const signed = pictures[i];
+        items.push(
+            {
+                kind: "image",
+                picture: unitPixels(signed),
+                times: []
+            }
+        );
+        latents.push(self.encoder.keyframe(signed).reshape([LATENTS, 1, height / 16, width / 16]));
+        keyframes.push({ at: f64(at[i]), frames: 1 });
+        progress("keyframes", i + 1, pictures.length);
+    }
+    // The audio: the history's part as conditions (all but the last frames before the target's start, those at it),
+    // a soundtrack's part as the target's first frames.
+    const rate = f64(AUDIO_SAMPLE_RATE); const fps = f64(job.fps);
+    let condAudio: Vec<f32> = []; let kept: Vec<f32> = []; let lead = TensorCore.zeros([2, 0]);
+    if (job.sound.length > 0) {
+        const wave = job.sound[0];
+        if (continued > 0) {
+            const overlap = fitted(wave, i64(roundEven(f64(continued) / fps * rate)));
+            lead = fitted(overlap, i64(roundEven(f64(before) / fps * rate)));
+            const rows = self.listen[0].encode(overlap); const n = rows.shape[0] / 2;
+            const boundary = before === 0 ? n : Math.minI64(n, Math.maxI64(1, i64(roundEven(40.0 / fps))));
+            more.audioHistory = n - boundary; more.audioFirst = boundary;
+            const rowsFlat = rows.flat();
+            for (const part of [[0, n - boundary], [n - boundary, n]]) {
+                for (const ch of range(0, 2)) {
+                    for (const f of range(part[0], part[1])) {
+                        for (const v of range(0, 32)) { condAudio.push(rowsFlat[(ch * n + f) * 32 + v]); }
+                    }
+                }
+            }
+        }
+        if (job.soundtrack) {
+            const from = i64(roundEven(f64(before) / fps * rate));
+            const samples = i64(roundEven(f64(target) / fps * rate));
+            const n = Math.minI64(samples, wave.shape[1] - from);
+            if (n > 0) {
+                let piece: Vec<f32> = [];
+                const waveFlat = wave.flat();
+                for (const ch of range(0, 2)) {
+                    for (const i of range(0, n)) { piece.push(waveFlat[ch * wave.shape[1] + from + i]); }
+                }
+                const rows = self.listen[0].encode(TensorCore.fromData([2, n], piece));
+                kept = rows.flat(); more.kept = rows.shape[0] / 2;
+            }
+        }
+    }
+    // References (ref2va), in WanGP's order after the keyframes: each one's latents join the conditions (and the text encoder's
+    // items), a video's soundtrack and an audio reference the audio conditions.
+    let refRows: Vec<RefRows> = []; let kinds: Vec<i64> = [0, 0, 0];
+    for (const ref of job.refs) {
+        if (ref.kind === "image") {
+            const p = referenceCanvas(ref.image[0], width, height, job.relative);
+            const signed = signedPixels(p);
+            items.push(
+                {
+                    kind: "image",
+                    picture: unitPixels(signed),
+                    times: []
+                }
+            );
+            latents.push(self.encoder.keyframe(signed).reshape([LATENTS, 1, p.height / 16, p.width / 16]));
+            refRows.push({ kind: "image", frames: 1, lh: p.height / 16, lw: p.width / 16, audio: 0 });
+            kinds[0] += 1;
+        } else if (ref.kind === "video") {
+            const n = ref.frames.length; const w = ref.width; const h = ref.height; const clip = ref.frames;
+            if (n < 5 || (n - 5) % 17 !== 0) { throw `a reference video has 17 k + 5 frames, not ${n}`; }
+            if (w % 32 !== 0 || h % 32 !== 0) {
+                throw `a reference video of ${w} x ${h} is not two multiples of 32`;
+            }
+            progress("reference", kinds[1], 2);
+            const z = self.encoder.reference(n, i => { return controlFrame(clip[i], w, h); });
+            latents.push(z);
+            let audioLatents: i64 = 0;
+            if (ref.sound.length > 0) {
+                items.push({ kind: "audio", picture: TensorCore.zeros([0]), times: [] });
+                const rows = self.listen[0].encode(ref.sound[0]); audioLatents = rows.shape[0] / 2;
+                for (const v of rows.flat()) { condAudio.push(v); }
+            }
+            // Frames every half second (the rounding of Python's round), each with its second.
+            let picked: Vec<i64> = []; let cursor = 0.0;
+            while (i64(roundEven(cursor)) < n) {
+                const k = i64(roundEven(cursor));
+                if (picked.length === 0 || k > picked[picked.length - 1]) { picked.push(k); }
+                cursor += fps / 2.0;
+            }
+            let shown: Vec<Tensor> = []; let times: Vec<f64> = [];
+            for (const k of picked) {
+                const s = controlFrame(clip[k], w, h);
+                shown.push(
+                    unitPixels(s).reshape(
+                        [1, 3, h, w]
+                    )
+                );
+                times.push(f64(k) / fps);
+            }
+            items.push({ kind: "video", picture: TensorCore.concat(shown, 0), times: times });
+            refRows.push({ kind: "video", frames: z.shape[1], lh: h / 16, lw: w / 16, audio: audioLatents });
+            kinds[1] += 1; progress("reference", kinds[1], 2);
+        } else if (ref.kind === "audio") {
+            items.push({ kind: "audio", picture: TensorCore.zeros([0]), times: [] });
+            const rows = self.listen[0].encode(ref.sound[0]);
+            for (const v of rows.flat()) { condAudio.push(v); }
+            refRows.push({ kind: "audio", frames: 0, lh: 0, lw: 0, audio: rows.shape[0] / 2 });
+            kinds[2] += 1;
+        } else { throw `unknown reference kind ${ref.kind}`; }
+    }
+    progress("text", 0, 1);
+    const c = conditioningOf(self.text(job.prompt, items));
+    if (!progress("text", 1, 1)) { throw CANCELLED; }
+    // The noise as WanGP draws it from one generator: each visual condition's, then the video's, then the audio's.
+    const t = 2 + (aligned - 5) / 17 * 5; const lh = height / 16; const lw = width / 16;
+    const audioFrames = i64(roundEven(f64(aligned) / fps * 40.0));
+    let g = mt19937(u64(job.seed));
+    let cond: Vec<f32> = [];
+    for (const z of latents) { for (const v of heldRows(z, g.torchNormals(z.flat().length))) { cond.push(v); } }
+    let first: Vec<f32> = [];
+    let video = TensorCore.zeros([0]);
+    if (frozen) {
+        const clip = job.control; const w = width; const h = height;
+        progress("control", 0, 1);
+        video = patched(self.encoder.frozen(aligned, i => { return controlFrame(clip[i], w, h); }).host(), 2);
+        progress("control", 1, 1);
+    } else {
+        first = g.torchNormals(LATENTS * t * lh * lw);
+        video = patched(TensorCore.fromData([LATENTS, t, lh, lw], first), 2);
+    }
+    let noise = g.torchNormals(64 * audioFrames);
+    more.kept = Math.minI64(more.kept, audioFrames);
+    for (const ch of range(0, 2)) {
+        const have = kept.length / 64;
+        for (const f of range(0, more.kept)) {
+            for (const v of range(0, 32)) { noise[(ch * audioFrames + f) * 32 + v] = kept[(ch * have + f) * 32 + v]; }
+        }
+    }
+    const audio = TensorCore.fromData([2 * audioFrames, 32], noise);
+    const l = layout(c.tags.length, t, lh, lw, audioFrames, keyframes, more, refRows);
+    // A request whose rows do not fit the card is refused here: a failed allocation ends the process (and can hang the card).
+    const rowCount = l.text + l.cond + l.condAudio + l.audio + l.video;
+    const need = H3_ROW_BYTES * rowCount + H3_PASS_BYTES;
+    const what = `${rowCount} rows (text ${l.text}, references ${l.cond + l.condAudio}, video ${l.video}, audio ${l.audio})`;
+    const advice = "use fewer or shorter references or a shorter video";
+    // The token refiner loads into the request's room when the decode before took it off the card.
+    const refiner = self.model.refiner.length === 0 ? self.model.refinerBytes : 0;
+    try { self.model.blocks.fit(need + refiner, what, advice); } catch (e) {
+        // The video decoder's bytes are the request's until its decode.
+        if (Memory.load(self.decoder) === undefined) { throw e; }
+        const none: Option<Decoder> = undefined;
+        Memory.store(self.decoder, none);
+        Memory.collect();
+        self.model.blocks.fit(need + refiner, what, advice);
+    }
+    self.model.refining(need);
+    if (refiner > 0) { self.model.blocks.fit(need, what, advice); }
+    if (rowCount > H3_MOST_ROWS) {
+        throw (
+            `the request is too big: ${rowCount} rows (text ${l.text}, references ${l.cond + l.condAudio}, video ${l.video}, audio ${l.audio}), at most ${H3_MOST_ROWS} run on this card; use fewer or shorter references or a shorter video`
+        );
+    }
+    let extra: Vec<Tensor> = [];
+    if (condAudio.length > 0) { extra.push(TensorCore.fromData([condAudio.length / 32, 32], condAudio)); }
+    // Where the job names no sigma, its first fifth of the passes (rounded up) attend every key (Spark-H3's warmup).
+    const warm = self.model.sigmas(job.steps, job.shift);
+    const r = self.model.request(
+        l, c.text, TensorCore.fromData([cond.length / (4 * LATENTS), 4 * LATENTS], cond), c.tags, extra,
+        job.sparse >= 0 ? job.sparse : self.model.sparseOwn(l),
+        job.sparseBelow >= 0 ? job.sparseBelow : warm[Math.minI64(warm.length - 1, (job.steps + SPARSE_WARMUP - 1) / SPARSE_WARMUP)]
+    );
+    let cache = stepCache(job.cache, job.cacheStart);
+    // A request of another step count or shift keeps its tables for the requests after it (Model.scheduled).
+    self.model.scheduled(job.steps, job.shift);
+    const schedule = self.model.sigmas(job.steps, job.shift);
+    // A schedule that starts below pure noise (a pi-Flow student's) starts from its first sigma of the noise.
+    const sa0 = self.model.sigmas(job.steps, AUDIO_SHIFT)[0];
+    let out = [self.model.placed(video), self.model.placed(audio)];
+    if (schedule[0] !== 1.0) { out = [scaled(out[0], schedule[0]).eval(), scaled(out[1], sa0).eval()]; }
+    const passes = schedule.length - 1;
+    // A control video to edit: its latents (the frames it has, 1 + 4 k of them at most), and the mask's share of them.
+    let source = TensorCore.zeros([0]); let sourceFrames: i64 = 0; let editable: Vec<f32> = [];
+    let sourcePixels: i64 = 0;
+    if (!frozen && job.control.length > 0 && (job.denoising < 1.0 || job.mask.length > 0)) {
+        progress("control", 0, 1);
+        let n = Math.minI64(job.control.length - before, aligned);
+        if (n >= 5) { n = (n - 5) / 4 * 4 + 5; }
+        if (n > 0) {
+            const clip = job.control; const w = width; const h = height;
+            const z = self.encoder.video(n, i => { return controlFrame(clip[before + i], w, h); });
+            sourceFrames = Math.minI64(z.shape[1], t); source = z.slice(1, 0, sourceFrames).host();
+            sourcePixels = n;
+            if (job.mask.length > 0) {
+                editable = latentMask(job.mask, before, n, width, height, sourceFrames, lh, lw);
+            }
+        }
+        progress("control", 1, 1);
+    }
+    const begun = i64(roundEven(f64(passes) * (1.0 - job.denoising) * 10000.0) / 10000.0);
+    const maskEnd = editable.length > 0 ? Math.minI64(passes, begun + ceilInt(f64(passes) * job.masking)) : 0;
+    let last: Vec<Tensor> = [];
+    // What the passes put back, where the model runs: the source among zeros, the noise, and where (all of the
+    // source's frames, then only outside the mask).
+    let held: Vec<Tensor> = [];
+    if (sourceFrames > 0) {
+        const whole = sourceFrames === t ? source : TensorCore.concat(
+            [source, TensorCore.zeros([LATENTS, t - sourceFrames, lh, lw])], 1
+        );
+        held = [
+            self.model.placed(whole), self.model.placed(TensorCore.fromData([LATENTS, t, lh, lw], first)),
+            self.model.placed(putBack([], t, sourceFrames, lh, lw)),
+            self.model.placed(putBack(editable, t, sourceFrames, lh, lw))
+        ];
+    }
+    let shown: Vec<Tensor> = [];
+    progress("sampling", 0, passes);
+    for (const i of range(0, passes)) {
+        out = self.model.sample(
+            r, job.steps, job.shift, out[0], out[1], cache, i, i + 1, job.solver, last, frozen
+        );
+        last = out.length > 3 ? [out[2], out[3]] : [];
+        if (out.length === 3) { shown = [out[2]]; }
+        if (sourceFrames > 0 && (i < begun || i < maskEnd)) {
+            const z = unpatched(out[0], LATENTS, t, lh / 2, lw / 2, 2);
+            out = [patched(reinjected(z, held[0], held[1], held[i < begun ? 2 : 3], schedule[i + 1]), 2), out[1]];
+        }
+        if (!progress("sampling", i + 1, passes)) { throw CANCELLED; }
+    }
+    progress("decoding", 0, 2);
+    let pixels = TensorCore.zeros([0]);
+    if (frozen) {
+        let rows: Vec<Tensor> = [];
+        for (const f of range(0, target)) {
+            rows.push(self.unit(controlFrame(job.control[f], width, height)).eval().reshape([3, 1, height, width]));
+        }
+        pixels = TensorCore.concat(rows, 1);
+    } else if (shown.length > 0) {
+        // The pixel head's, of the last pass's states, in room the blocks give it as they give a decode's: a 10 s
+        // 1280 x 736 video's did not fit a 16 GB card beside them.
+        self.model.blocks.work(`pixel head ${t}x${lh}x${lw}`, LATER);
+        pixels = self.model.headPixels(shown[0], schedule[schedule.length - 2], r.layout);
+        // The last pass of a student ends in pixels, not in latents the source could go back into: what that pass
+        // would put back (every frame of the source, or its frames outside the mask) is put back as pixels.
+        const whole = passes - 1 < begun;
+        if (sourceFrames > 0 && (whole || passes - 1 < maskEnd)) {
+            pixels = self.sourced(pixels, job, before, Math.minI64(sourcePixels, pixels.shape[1]), whole, width, height);
+        }
+    } else {
+        pixels = self.decoding(`decode ${t}x${lh}x${lw}`).decode(
+            unpatched(out[0].host(), LATENTS, t, lh / 2, lw / 2, 2)
+        );
+        if (pixels.isHost()) { pixels = self.model.placed(pixels); }
+    }
+    if (pixels.shape[1] > target) { pixels = pixels.slice(1, 0, target); }
+    // The history's frames as given come first (in [0, 1]), then its audio (or silence) before the target's.
+    if (before > 0) { pixels = TensorCore.concat([self.unit(job.history[0].slice(1, 0, before)).eval(), pixels], 1); }
+    progress("decoding", 1, 2);
+    const wave = fitted(self.audio.decode(out[1]).host(), i64(roundEven(f64(target) / fps * rate)));
+    const samples = i64(roundEven(f64(frames) / fps * rate));
+    progress("decoding", 2, 2);
+    if (before === 0) { return { video: pixels, audio: fitted(wave, samples) }; }
+    const head = fitted(lead, i64(roundEven(f64(before) / fps * rate)));
+    let joined: Vec<f32> = [];
+    const headFlat = head.flat();
+    const waveFlat = wave.flat();
+    for (const ch of range(0, 2)) {
+        for (const i of range(0, head.shape[1])) { joined.push(headFlat[ch * head.shape[1] + i]); }
+        for (const i of range(0, wave.shape[1])) { joined.push(waveFlat[ch * wave.shape[1] + i]); }
+    }
+    return (
+        { video: pixels, audio: fitted(TensorCore.fromData([2, head.shape[1] + wave.shape[1]], joined), samples) }
+    );
+}
+/** The most rows (text, references, video and audio) one pass takes at all (a 481-frame window of 1280 x 736 has about
+ * 132300: 177 s a pass on a 4070 Ti SUPER). */
+const H3_MOST_ROWS: i64 = 136000;
+/** The bytes of activations a row takes in a pass, and those of a pass at any rows (the chunk's rows, the linears'
+ * work), by vok profile memory on a 16 GB card: 14900 rows failed at 1.86 GB free, 57000 failed at 4.25 GB and ran at
+ * 5.65 GB, 132300 ran at 11.7 GB. */
+const H3_ROW_BYTES: i64 = 76000;
+const H3_PASS_BYTES: i64 = 1300000000;
+/** Latent channels of H3's video VAE. */
+const LATENTS: i64 = 24;
+/** `wave` ([channels, n]) cut or padded with zeros to `samples` (WanGP's _fit_audio_samples). */
+function fitted(wave: Tensor, samples: i64): Tensor {
+    const ch = wave.shape[0]; const n = wave.shape[1];
+    if (n === samples) { return wave; }
+    let v: Vec<f32> = new Array(ch * samples).fill(0.0);
+    const waveFlat = wave.flat();
+    for (const c of range(0, ch)) {
+        for (const i of range(0, Math.minI64(n, samples))) { v[c * samples + i] = waveFlat[c * n + i]; }
+    }
+    return TensorCore.fromData([ch, samples], v);
+}

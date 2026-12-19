@@ -1,0 +1,846 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Chat request admission and output, used by local callers and HTTP serving.
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import * as Math from "vok/math";
+import * as Task from "vok/task";
+import * as OpenAi from "@vok/ai/netops/openai";
+import * as Http from "vok/http";
+import * as TensorCore from "./tensor/core.vok";
+import * as Image from "vok/image";
+import {sha256} from "vok/crypto";
+import {peerClosed} from "vok/system";
+import {hexEncode} from "vok/text";
+import * as Decode from "./video/decode.vok";
+import * as Frames from "./video/frames.vok";
+import {Tokenizer} from "./tokenizer.vok";
+import * as LlmEngine from "./llm/engine.vok";
+import * as LlmKept from "./llm/kept.vok";
+import * as LlmGpu from "./llm/gpu.vok";
+import * as LlmVision from "./llm/vision.vok";
+import {Engine, Model, Progress, RUN, Thought} from "./llm/state.vok";
+import {calledNames, callsOf, callStarts, toolCalls} from "./llm/model.vok";
+import {opening} from "./llm/grammar.vok";
+import {ChatTokens, Logprob, Sampling, Visual} from "./llm/sample.vok";
+import {Message} from "@vok/ai/netops/openai";
+import {endIfLost} from "./host.vok";
+import {chatOf as qwen4ChatOf} from "./models/qwen/chat.vok";
+
+/** An engine of `m` with options `o` (Model.engine), warm: each step shape compiled and tuned before the first request,
+ * the tunings kept in the model's folder for the next start (Model.saveTunings). */
+export function ready(m: Model, o: LlmEngine.EngineOptions = {}): Engine throws string {
+    m.loadTunings();
+    let e = m.engine(o);
+    // Warming compiles and tunes GPU kernels; on the processor it only costs minutes of forward passes.
+    if ([m].concat(m.stages).some(p => p.gpu !== undefined)) { e.warm(); }
+    m.saveTunings();
+    return e;
+}
+/** What a reply may do: its most tokens (0: the context's rest), the strings that end it, the reasoning effort ("":
+ * none; low, medium or high: a thinking model thinks first), the tools it may call (OpenAI's tool objects) and its
+ * sampling (none: the model's). */
+export type Ask = {
+    limit: i64; stops: Vec<string>; effort: string; tools: Vec<JsonValue>; sampling?: Sampling; adapter?: string;
+    toolNumbers?: Vec<Vec<bool>>;
+    /** The tools of which the answer must call one (none or empty: it may answer without a call). */
+    must?: Vec<string>;
+    /** The milliseconds the answer may take (0: no limit): then it ends where it is, as "deadline". */
+    deadline?: i64;
+};
+/** An Ask with no limit, no stops, no reasoning, no tools and the model's sampling. */
+export function ask(): Ask { return { limit: 0, stops: [], effort: "", tools: [] }; }
+/** The answer of `e`'s model to `messages`, each piece given to `each` as it comes (false: stop there). Returns the
+ * whole answer as one piece: its text, reasoning, tool calls, why it ended and the token counts. */
+export function reply(
+    e: mut Engine, messages: Vec<Message>, a: Ask, each: (piece: Piece) => bool
+): Piece throws string {
+    if (e.busy()) { throw "A synchronous reply needs an idle engine."; }
+    let said = messages;
+    let shown: Vec<Picture> = [];
+    for (const i of range(0, said.length)) {
+        const images = said[i].images ?? [];
+        if (images.length === 0) { continue; }
+        if (e.model.vision === undefined) {
+            throw "This model sees no pictures (its folder has no vision tower).";
+        }
+        // Each picture is a part before the text, as contentOf reads an image_url part.
+        let marks = "";
+        for (const url of images) {
+            const data = Http.dataUrl(url)?.data;
+            if (data === undefined) { throw "A picture is a data URL: data:...;base64,..."; }
+            shown.push(seenPicture(data, e.model.vision!.unit()));
+            marks += LlmVision.PICTURE_PART;
+        }
+        said[i].content = marks + said[i].content;
+    }
+    try { return answered(e, said, a, shown, each); } finally { LlmKept.settled(); }
+}
+function answered(
+    e: mut Engine, said: Vec<Message>, a: Ask, shown: Vec<Picture>, each: (piece: Piece) => bool
+): Piece throws string {
+    // The request is named by the id the engine gives it next: its tool calls (call_N_K) differ from each other answer's.
+    const job = jobOf(e.model, e.context, said, a, e.queue.ids, 0, shown);
+    let l = added(e, job);
+    // The id changes where the thinking closes at its budget (heard).
+    let whole = noPiece();
+    while (e.busy()) {
+        for (const p of e.advance()) {
+            if (p.id !== l.id) { continue; }
+            if (l.cached < 0) { l.cached = p.cached; }
+            const piece = heard(e, l, p);
+            whole.text += piece.text;
+            whole.reasoning += piece.reasoning;
+            whole.logprobs = whole.logprobs.concat(piece.logprobs);
+            let more = true;
+            if (!empty(piece)) { more = each(piece); }
+            if (piece.end !== "") {
+                whole.calls = piece.calls; whole.end = piece.end;
+                whole.prompt = piece.prompt; whole.cached = piece.cached; whole.tokens = piece.tokens;
+                return whole;
+            }
+            if (!more) {
+                e.cancel(l.id);
+                whole.end = "stop"; whole.prompt = l.job.chat.tokens.length; whole.tokens = l.tokens.length;
+                return whole;
+            }
+        }
+    }
+    throw "the engine ended the request without an answer";
+}
+
+// ---- Serving -------------------------------------------------------------------------------------------------------
+/** A chat request the server took: its prompt, its limit and sampling, the strings that end it, whether the model
+ * thinks first and its most thinking tokens (OpenAi.effortBudget: at most half its limit, so the answer keeps room), the tools
+ * it may call, its number, and the channel its answer's pieces go to; `at` its model (serve). */
+export type Job = {
+    at: i64;
+    chat: ChatTokens;
+    shown: Vec<Picture>;
+    /** The rows of what it showed, once their pass ended (seenLive): the request takes them with its prompt each
+     * time it goes in turn (heard). */
+    visual?: Visual;
+    limit: i64;
+    sampling: Sampling;
+    stops: Vec<string>;
+    thinking: bool;
+    budget: i64;
+    tools: Vec<JsonValue>;
+    n: i64;
+    index: i64;
+    answer: Task.Channel<Piece>;
+    /** The LoRA it runs with (Engine.adapt; "": none). */
+    adapter: string;
+    /** When the answer ends where it is (Task.nanos; 0: never), with the end "deadline". */
+    deadline: i64;
+    /** The caller's x-request-id, in the log line ("": none). */
+    caller: string;
+    /** The descriptor of the caller's connection (Http.Request.client; -1: none): a request whose client left ends at the
+     * next step, between two parts of its prompt too, not after its whole prompt (a client's retry after a long prompt
+     * read the same 83,588 tokens a second time beside it). */
+    client: i64;
+    /** What the person asked: a chat's last user message, a completion's prompt (Request.asked); its start shows in the
+     * live monitor. */
+    asked?: string;
+};
+/** A piece of an answer (choice `index` of a request): more of its text and reasoning and the log probabilities of
+ * its tokens (when asked); the last also the tools it calls, why it ended ("stop", "tool_calls", "length", or "error"
+ * with the message in text), and the prompt's tokens, those of them read from cache and the tokens written. */
+export type Piece = {
+    index: i64;
+    text: string;
+    reasoning: string;
+    logprobs: Vec<Logprob>;
+    calls: Vec<OpenAi.Call>;
+    // The calls whose names became known in this piece (index openedAt on; their arguments come at the end), and in
+    // the last piece the calls named before it (their names sent).
+    opened: Vec<OpenAi.Call>;
+    openedAt: i64;
+    named: i64;
+    end: string;
+    prompt: i64;
+    cached: i64;
+    tokens: i64;
+};
+/** An empty piece. */
+export function noPiece(): Piece {
+    return {
+        index: 0,
+        text: "",
+        reasoning: "",
+        logprobs: [],
+        calls: [],
+        opened: [],
+        openedAt: 0,
+        named: 0,
+        end: "",
+        prompt: 0,
+        cached: 0,
+        tokens: 0
+    };
+}
+/** Whether a piece says nothing a client sees. */
+function empty(p: Piece): bool {
+    return p.text === "" && p.reasoning === "" && p.end === "" && p.logprobs.length === 0 && p.opened.length === 0;
+}
+/** The pieces a choice's reader may lag behind its steps (a stream waits on its client); past them the request ends
+ * (served), so a request's answer takes bounded memory however long its output may be. */
+const ANSWER_WINDOW: i64 = 1024;
+/** Encodes chat `messages` using the model's native chat encoder when present (e.g. Qwen4), else its Jinja template. */
+export function chatTokens(
+    m: Model, messages: Vec<Message>, thinking: bool, tools: Vec<JsonValue> = [], effort: string = "",
+    toolNumbers: Vec<Vec<bool>> = []
+): ChatTokens throws string {
+    const q4 = qwen4ChatOf(m, messages, thinking, tools, effort, toolNumbers);
+    return q4 !== undefined ? m.chatTokensOf(q4!) : m.chatTokens(messages, thinking, tools, effort);
+}
+/** The job of a chat of `messages` for model `m` with `context` positions (an error: the request is wrong); its answer
+ * channel holds ANSWER_WINDOW pieces of each of `buffered` such jobs (0: one piece). */
+export function jobOf(
+    m: Model, context: i64, messages: Vec<Message>, a: Ask, n: i64, buffered: i64, shown: Vec<Picture> = []
+): Job throws string {
+    if (messages.length === 0) { throw "A request needs messages."; }
+    if (a.tools.length > 0 && m.call === "") {
+        throw "This model's chat template has no tool calls that this server reads.";
+    }
+    let asked = a; asked.effort = effortOf(m, a.effort);
+    const thinking = thinks(m, asked.effort);
+    if (asked.sampling === undefined) { asked.sampling = m.sampling; }
+    const chatToks = chatTokens(m, messages, thinking, a.tools, asked.effort, a.toolNumbers ?? []);
+    let job = promptJob(chatToks, context, asked, thinking, n, buffered);
+    job.shown = shown;
+    // The constraints (a grammar, the script guard) hold from the thought's end on: a thought is free.
+    if (thinking && m.thoughtEnd >= 0) { job.sampling.after = m.thoughtEnd; }
+    // A call names one of the tools; one that the request asks for starts the answer (tool_choice).
+    if (a.tools.length > 0) {
+        job.sampling.calls = callsOf(m, a.tools.map(t => t.field("function").field("name").text()));
+    }
+    const must = a.must ?? [];
+    if (must.length > 0) { job.sampling.grammar = opening(callStarts(m, must)); }
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i].role === "user" && messages[i].content.trim() !== "") {
+            job.asked = messages[i].content;
+            break;
+        }
+    }
+    return job;
+}
+/** Single-line preview trimmed to at most `maxChars` characters for the live monitor. */
+export function clipPreview(text: string, maxChars: i64): string {
+    const clean = text.replaceAll("\n", " ").replaceAll("\r", " ").replaceAll("\t", " ").trim();
+    if (clean.length <= maxChars) { return clean; }
+    return clean.slice(0, maxChars);
+}
+/** A picture or a video's frames that a chat shows, as plain values (a tensor stays in the task that made it):
+ * `shape` [3, h, w] or [n, 3, h, w], `pixels` in [0, 1], and a video's frame seconds (`times`). */
+export type Picture = { shape: Vec<i64>; pixels: Vec<f32>; times: Vec<f64>; key: string; };
+/** Refuses a served request while the prompts that wait would pass what all slots read in one turn: a burst is told
+ * at once instead of growing host memory and every queued request's wait without bound. A batch (Engine.generate)
+ * queues all its prompts. */
+function admitted(e: Engine, prompt: i64): void throws string {
+    let waiting = prompt;
+    for (const t of e.queue.waiting) { waiting += t.request.prompt.length; }
+    if (e.queue.waiting.length > 0 && waiting > e.slots * e.context) {
+        throw `The server is full: ${e.queue.waiting.length} requests wait for a slot; try again later.`;
+    }
+}
+/** Puts `job` in turn on `e` (Engine.add) and returns its Live. A job that shows pictures waits for their pass
+ * (seeing) here; a server starts the pass and steps its chats while it runs. */
+export function added(e: mut Engine, job: Job): Live throws string {
+    if (job.shown.length === 0) {
+        admitted(e, job.chat.tokens.length);
+        const id = e.add(
+            {
+                prompt: job.chat.tokens, limit: job.limit, sampling: job.sampling, adapter: job.adapter,
+                asked: job.asked
+            },
+            job.chat.mark,
+            job.chat.head
+        );
+        return liveOf(id, job, Task.nanos(), 0);
+    }
+    const pass = seeing(e, job, Task.channel<i64>(1));
+    return seenLive(e, pass, seenWithin(e, pass, -1)!);
+}
+/** A pass of a job's pictures through the vision tower (seeing): the job, when it began, whether it reserved device
+ * room (false when all pictures are already cached), and where its result comes. */
+export type Seeing = { job: Job; begun: i64; reserved: bool; done: Task.Reply<LlmVision.Seen, string>; };
+/** Starts the pass of what `job` shows through the model's vision tower (Vision.chat) in a task of its own, and
+ * returns at once: the pass yields between its parts, so the chats step on while it runs. Its result comes on `done`,
+ * and then `wake` gets a value. A fault of the pass (a failed GPU allocation is R004) fails this request only. Passes
+ * run together in the room pictureRoom frees, one picture at a time (Vision.turn). */
+export function seeing(e: mut Engine, job: Job, wake: Task.Channel<i64>): Seeing throws string {
+    const begun = Task.nanos();
+    admitted(e, job.chat.tokens.length);
+    const v = e.model.vision;
+    if (v === undefined) { throw "This model sees no pictures or videos (its folder has no vision tower)."; }
+    const vision = v;
+    let shown: Vec<LlmVision.Shown> = [];
+    for (const p of job.shown) { shown.push({ picture: TensorCore.fromData(p.shape, p.pixels), times: p.times, key: p.key }); }
+    const reserved = !vision.allKept(job.shown.map(p => p.key));
+    if (reserved) { LlmGpu.pictureRoom(e); }
+    const tok = e.model.tokenizer; const chat = job.chat; const gpu = e.model.gpu;
+    const done = Task.reply<LlmVision.Seen, string>();
+    Task.spawn((): void => {
+        const pass = (async(): LlmVision.Seen throws string => vision.chat(tok, chat, shown, begun))();
+        done.answer(
+            (): LlmVision.Seen throws string => pass.value(f => {
+                vision.faulted(begun);
+                if (gpu !== undefined) { gpu!.trim(); }
+                const summary = f.summary();
+                return summary.includes("out of GPU memory")
+                    ? `${LlmGpu.NO_ROOM}: the pictures could not be seen (${summary})`
+                    : `the pictures could not be seen (${summary})`;
+            })
+        );
+        Task.trySend(wake, 0);
+    });
+    return { job: job, begun: begun, reserved: reserved, done: done };
+}
+/** The rows of a picture pass (Seeing) once they are ready within `milliseconds`, else none; a failed pass gives its
+ * room on the card back and throws. */
+export function seenWithin(e: mut Engine, pass: Seeing, milliseconds: i64): Option<LlmVision.Seen> throws string {
+    try { return pass.done.wait(milliseconds); } catch (error) {
+        if (pass.reserved) { LlmGpu.pictureHeld(e); }
+        throw error;
+    }
+}
+/** The Live of a job whose pass ended with `seen`: its prompt with the pictures' rows, put in turn on `e`. */
+export function seenLive(e: mut Engine, pass: Seeing, seen: LlmVision.Seen): Live throws string {
+    if (pass.reserved) { LlmGpu.pictureHeld(e); }
+    let job = pass.job; const pictures = job.shown.length;
+    const n = seen.chat.tokens.length;
+    if (n >= e.context) {
+        throw `The prompt and what it shows are ${n} tokens and the context holds ${e.context}.`;
+    }
+    job.chat = seen.chat; job.limit = Math.minI64(job.limit, e.context - n); job.shown = []; job.visual = seen.visual;
+    const id = e.add(
+        {
+            prompt: seen.chat.tokens,
+            limit: job.limit,
+            sampling: job.sampling,
+            visual: seen.visual,
+            adapter: job.adapter,
+            asked: job.asked
+        },
+        seen.chat.mark,
+        seen.chat.head
+    );
+    return liveOf(id, job, pass.begun, pictures);
+}
+/** The text that closes a thinking turn of a model that marks thoughts by `t` at its budget. */
+function closing(t: Thought): string {
+    return `\n\nI have thought enough. I go on now from what I found.\n${t.close}\n\n`;
+}
+/** The effort `e` a request asks of `m`; where it asks none, the model's own (its catalog entry's, Chat.effort; "":
+ * its template's default). */
+export function effortOf(m: Model, e: string): string {
+    const own = m.chat;
+    return e === "" && own !== undefined ? own!.effort : e;
+}
+/** Whether model m thinks first at reasoning effort `e`. */
+export function thinks(m: Model, e: string): bool {
+    return m.thought.close !== "" && (e === "low" || e === "medium" || e === "high" || e === "xhigh");
+}
+/** The job of prompt `chat` (jobOf), the model thinking first when `thinking`. */
+export function promptJob(
+    chat: ChatTokens, context: i64, a: Ask, thinking: bool, n: i64, buffered: i64
+): Job throws string {
+    if (chat.tokens.length >= context) {
+        throw `The prompt has ${chat.tokens.length} tokens and the context holds ${context}.`;
+    }
+    let limit = a.limit;
+    if (limit <= 0 || limit > context - chat.tokens.length) { limit = context - chat.tokens.length; }
+    return {
+        at: 0,
+        chat: chat,
+        shown: [],
+        limit: limit,
+        sampling: a.sampling!,
+        stops: a.stops.filter(x => x !== ""),
+        thinking: thinking,
+        budget: thinking ? OpenAi.effortBudget(a.effort, limit) : 0,
+        tools: a.tools,
+        n: n,
+        index: 0,
+        answer: Task.channel<Piece>(buffered > 0 ? buffered * Math.minI64(limit + 2, ANSWER_WINDOW) : 1),
+        adapter: a.adapter ?? "",
+        deadline: (a.deadline ?? 0) > 0 ? Task.nanos() + a.deadline! * 1_000_000 : 0,
+        caller: "",
+        client: -1
+    };
+}
+function liveOf(id: i64, job: Job, begun: i64, pictures: i64): Live {
+    return {
+        id: id,
+        job: job,
+        tokens: [],
+        from: 0,
+        done: 0,
+        held: "",
+        thinking: job.thinking,
+        started: false,
+        cached: -1,
+        calling: "",
+        opened: 0,
+        shown: Task.nanos(),
+        begun: begun,
+        pictures: pictures,
+        seeing: Task.nanos() - begun,
+        first: 0,
+        answered: 0,
+        tail: ""
+    };
+}
+/** A request the serving loop runs: its engine id and job, the tokens written, the first of them whose text was not
+ * sent and the one before it, the text held back (it may start a stop string, "</think>" or "<tool_call>"), whether the
+ * model still thinks, whether the answer started, the prompt's cached tokens (-1: not known yet), and the text from
+ * the first "<tool_call>" on (the calls, read at the end), and when its last piece was sent (ns); for its log line
+ * (logLine), when it was added, its pictures and the time to see them, and when its first piece and first answer text
+ * were sent (ns, 0: not yet). */
+export type Live = {
+    id: i64;
+    job: Job;
+    tokens: Vec<i64>;
+    from: i64;
+    done: i64;
+    held: string;
+    thinking: bool;
+    started: bool;
+    cached: i64;
+    calling: string;
+    opened: i64;
+    shown: i64;
+    begun: i64;
+    pictures: i64;
+    seeing: i64;
+    first: i64;
+    answered: i64;
+    /** Rolling tail of recently emitted text/reasoning for live monitor streaming. */
+    tail: string;
+};
+/** The most time a live request goes without a piece sent: a tool call the server holds until its end, or a wait for
+ * a slot or pages, may take minutes, and a client's stream counts as hung after its idle limit (a minute for
+ * the model API). */
+const QUIET_NS: i64 = 10_000_000_000;
+/** A step of an engine of the server: each live request's piece of it sent; returns the requests still live. */
+export function served(e: mut Engine, live0: Vec<Live>): Vec<Live> {
+    let live = live0;
+    let stepped: Option<Vec<Progress>> = undefined;
+    try { stepped = e.advance(); } catch (error) {
+        for (const l of live) {
+            console.log(logLine(l, "error"));
+            Task.respond(l.job.answer, failedPiece(error)); e.cancel(l.id);
+        }
+        // As a worker after a failed job: on a lost context every later step fails too.
+        for (const p of [e.model].concat(e.model.stages)) { const g = p.gpu; if (g !== undefined) { endIfLost(g); } }
+        return [];
+    }
+    for (const p of stepped!) {
+        let at: i64 = -1;
+        for (const i of range(0, live.length)) { if (live[i].id === p.id) { at = i; } }
+        if (at < 0) { continue; }
+        let l = live[at];
+        if (l.cached < 0) { l.cached = p.cached; }
+        let piece = noPiece();
+        try { piece = heard(e, l, p); } catch (fault) { piece = failedPiece(fault); }
+        // A client that left closed its channel; one that lags ANSWER_WINDOW pieces finds it closed now.
+        const sent = empty(piece) ? true : Task.respond(l.job.answer, piece);
+        if (!empty(piece)) {
+            l.shown = Task.nanos();
+            if (l.first === 0) { l.first = l.shown; }
+            if (l.answered === 0 && piece.text !== "") { l.answered = l.shown; }
+            const chunk = piece.text !== "" ? piece.text : piece.reasoning;
+            if (chunk !== "") {
+                const next = l.tail + chunk;
+                l.tail = next.length > 4096 ? next.slice(next.length - 4096, next.length) : next;
+            }
+        }
+        if (!sent) { Task.close(l.job.answer); }
+        if (piece.end !== "" || !sent) {
+            console.log(logLine(l, sent ? piece.end : "client gone"));
+            // The request still runs where its step did not end it, or where it went in turn again under a new id
+            // (heard: its thinking closed); that one ran on to its limit for a client that had left.
+            if (p.end === "" || l.id !== p.id) { e.cancel(l.id); }
+            live = live.filter(x => x.id !== p.id);
+        } else { live[at] = l; }
+    }
+    // Each request without a piece for QUIET_NS gets an empty one: one held in a tool call, and one that waits for a
+    // slot or for pages, which takes no step. One past its deadline ends with the answer text it holds.
+    const now = Task.nanos();
+    let kept: Vec<Live> = [];
+    for (const l0 of live) {
+        let l = l0;
+        if (l.job.client >= 0 && peerClosed(l.job.client)) {
+            console.log(logLine(l, "client gone"));
+            Task.close(l.job.answer); e.cancel(l.id); continue;
+        }
+        if (l.job.deadline > 0 && now >= l.job.deadline) {
+            let last = noPiece(); last.end = "deadline"; if (!l.thinking) { last.text = l.held; }
+            last.prompt = l.job.chat.tokens.length;
+            last.cached = Math.maxI64(l.cached, 0);
+            last.tokens = l.tokens.length;
+            if (!Task.respond(l.job.answer, last)) { Task.close(l.job.answer); }
+            console.log(logLine(l, "deadline"));
+            e.cancel(l.id); continue;
+        }
+        if (now - l.shown >= QUIET_NS) {
+            l.shown = now;
+            if (!Task.respond(l.job.answer, noPiece())) {
+                console.log(logLine(l, "client gone"));
+                Task.close(l.job.answer);
+                e.cancel(l.id); continue;
+            }
+        }
+        kept.push(l);
+    }
+    return kept;
+}
+/** The log line of a request that ended (`end`): its prompt, pictures, the waits for its first piece and first answer
+ * text (a thinking model sends its reasoning first), its tokens and its whole time, each from when it was added. */
+function logLine(l: Live, end: string): string {
+    const ms = (t: i64): string => t === 0 ? "-" : `${(t - l.begun) / 1_000_000}`;
+    const choice = l.job.index > 0 ? ` choice ${l.job.index}` : "";
+    const seen = l.pictures > 0 ? `, ${l.pictures} pictures seen in ${l.seeing / 1_000_000} ms` : "";
+    const caller = l.job.caller !== "" ? ` (${l.job.caller})` : "";
+    const cache = l.cached < 0 ? "" : ` (${l.cached} cached)`;
+    return `request ${l.job.n}${caller}${choice}: prompt ${l.job.chat.tokens.length} tokens${cache}${seen}, first piece ${ms(l.first)} ms, first answer text ${ms(l.answered)} ms, ${l.tokens.length} tokens, ${end}, ${ms(Task.nanos())} ms`;
+}
+/** The last piece of a failed answer: `message` as its text, its end "error". */
+export function failedPiece(message: string): Piece {
+    let p = noPiece(); p.text = message; p.end = "error";
+    return p;
+}
+/** The HTTP status of a failed answer's last piece: 503 where the server had no room for the request now (another
+ * server, or this one later, answers it), else 500. */
+export function failedStatus(p: Piece): i64 { return p.text.startsWith(LlmGpu.NO_ROOM) ? 503 : 500; }
+/** The piece of a live request's step `p` (spoken). A request that thought its job's budget, or that ended inside its
+ * thinking (a model may end its turn there, and its answer is then empty), gets the end of its thinking (closing) as its
+ * next tokens: it goes in turn again under a new id in `l`, its prompt all its tokens, and its slot reads only the new
+ * ones (Engine.cancel keeps what a slot read). */
+function heard(e: mut Engine, l: mut Live, p: Progress): Piece throws string {
+    let piece = spoken(e.model, l, p.tokens, p.end, p.logprobs);
+    const thought = l.thinking && l.job.budget > 0;
+    const early = thought && p.end === "stop";
+    if (!early && (p.end !== "" || !thought || l.tokens.length < l.job.budget)) { return piece; }
+    const closed = e.model.tokenizer.tokens(closing(e.model.thought));
+    const left = l.job.limit - l.tokens.length - closed.length;
+    if (left <= 0) { return piece; }
+    piece.end = "";
+    e.cancel(l.id);
+    // The prompt now holds the thought's end: the constraints hold from the first token.
+    let answering = l.job.sampling; answering.after = undefined;
+    l.id = e.add(
+        {
+            prompt: l.job.chat.tokens.concat(l.tokens).concat(closed),
+            limit: left,
+            sampling: answering,
+            // The pictures' rows again: without them the prompt's picture rows were plain tokens, the slot read the
+            // whole prompt again, and the answer was of a chat with no picture.
+            visual: l.job.visual,
+            adapter: l.job.adapter,
+            asked: l.job.asked
+        },
+        l.job.chat.mark, l.job.chat.head
+    );
+    const last = spoken(e.model, l, closed, "", []);
+    piece.reasoning += last.reasoning; piece.text += last.text;
+    return piece;
+}
+/** The piece that a live request's new tokens make. Their text is decoded after the token before them (a tokenizer
+ * that drops a text's leading space drops only that token's), and waits while it ends inside a character. It is
+ * thinking until its model's Thought.close, then the answer (without the newlines after it), which a stop string ends; with
+ * tools, the text from its model's call mark (Model.call) on is the calls, read at the end (toolCalls). Text that may start one of these
+ * waits for the next tokens. */
+function spoken(m: Model, l: mut Live, tokens: Vec<i64>, end0: string, logprobs: Vec<Logprob>): Piece {
+    const tok = m.tokenizer; const marks = m.thought;
+    let end = end0;
+    for (const id of tokens) { l.tokens.push(id); }
+    const before = tok.decode(l.tokens.slice(l.from, l.done), true);
+    const now = tok.decode(l.tokens.slice(l.from, l.tokens.length), true);
+    if (end !== "" || !now.endsWith("�")) {
+        l.held += now.byteSlice(before.byteLength, now.byteLength);
+        l.from = l.done;
+        l.done = l.tokens.length;
+    }
+    let piece = noPiece(); piece.index = l.job.index; piece.logprobs = logprobs;
+    // A message's mark that is not whole yet (Inkling 2's message opens a thought, a text or a call) waits.
+    const marking = partialMark(l.held, marks.open) || partialMark(l.held, marks.text);
+    if (end === "" && !l.thinking && l.calling === "" && marking) { return piece; }
+    // A model that writes its own opening mark thinks when it opens it, asked or not (Inkling 2 by its template's
+    // default effort).
+    if (!l.thinking && !l.started && l.calling === "" && marks.open !== "" && l.held.startsWith(marks.open)) {
+        l.thinking = true;
+    }
+    if (l.thinking) {
+        // A model that writes its own opening mark (Thought.open) starts its thought with it: dropped, waited for.
+        if (marks.open !== "" && l.held.startsWith(marks.open)) {
+            l.held = l.held.byteSlice(marks.open.byteLength, l.held.byteLength);
+        }
+        const at = l.held.byteIndexOf(marks.close);
+        if (at >= 0) {
+            piece.reasoning = l.held.byteSlice(0, at);
+            l.held = l.held.byteSlice(at + marks.close.byteLength, l.held.byteLength);
+            l.thinking = false;
+        }
+        else {
+            const opening = marks.open !== "" && marks.open.startsWith(l.held);
+            const keep = end !== "" ? 0 : opening ? l.held.byteLength : heldBack(l.held, [marks.close]);
+            piece.reasoning = l.held.byteSlice(0, l.held.byteLength - keep);
+            l.held = l.held.byteSlice(l.held.byteLength - keep, l.held.byteLength);
+        }
+    }
+    // So does the start of the next message's mark after the thought's close in the same tokens (a step's kept drafts):
+    // Inkling 2's call mark is its message mark, so the answer ended there, empty (1 answer in 8 with drafts).
+    if (end === "" && !l.thinking && l.calling === "" && partialMark(l.held, marks.text)) { return piece; }
+    if (!l.thinking && l.calling !== "") { l.calling += l.held; l.held = ""; }
+    if (!l.thinking && l.calling === "") {
+        // The answer's message drops its opening mark (Thought.text).
+        if (marks.text !== "") { l.held = l.held.replaceAll(marks.text, ""); }
+        if (!l.started && l.job.thinking) {
+            while (l.held.startsWith("\n")) { l.held = l.held.byteSlice(1, l.held.byteLength); }
+        }
+        let stop: i64 = -1;
+        // A turn without tools (an agent's last answer) ends where the model starts a call anyway: never as its text.
+        const callMarks = m.call === "" ? [] : [m.call];
+        // A model that writes its own thought marks (special tokens, never a text's) ends its message with the close
+        // mark again: Inkling 2's <|end_message|> before its end token.
+        const closeMarks = marks.open !== "" ? [marks.close] : [];
+        const ends = (l.job.tools.length > 0 ? l.job.stops : l.job.stops.concat(callMarks)).concat(closeMarks);
+        for (const s of ends) {
+            const at = l.held.byteIndexOf(s);
+            if (at >= 0 && (stop < 0 || at < stop)) { stop = at; }
+        }
+        const call = l.job.tools.length > 0 && m.call !== "" ? l.held.byteIndexOf(m.call) : -1;
+        if (call >= 0 && (stop < 0 || call < stop)) {
+            piece.text = l.held.byteSlice(0, call);
+            l.calling = l.held.byteSlice(call, l.held.byteLength);
+            l.held = "";
+        }
+        else if (stop >= 0) { piece.text = l.held.byteSlice(0, stop); l.held = ""; end = "stop"; }
+        else {
+            const keep = end !== "" ? 0 : heldBack(l.held, l.job.stops.concat(callMarks));
+            piece.text = l.held.byteSlice(0, l.held.byteLength - keep);
+            l.held = l.held.byteSlice(l.held.byteLength - keep, l.held.byteLength);
+        }
+        if (piece.text !== "") { l.started = true; }
+    }
+    // Each call's name goes out once its tag is whole: a client sees the call start at once (a held call read as a
+    // first output of 12 s, 11/24); its arguments come with the last piece.
+    if (l.calling !== "" && l.job.tools.length > 0) {
+        const names = calledNames(l.calling);
+        if (names.length > l.opened) {
+            piece.openedAt = l.opened;
+            for (const k of range(l.opened, names.length)) {
+                piece.opened.push({ id: `call_${RUN}${l.job.n}_${k}`, name: names[k], arguments: "" });
+            }
+            l.opened = names.length;
+        }
+    }
+    if (end !== "") {
+        // A call cut by the limit is no answer: the piece ends "length" without it (as text a client would take it for
+        // the answer). One that does not read as a call stays text.
+        // The last piece sends the whole calls: those named before it with their arguments only.
+        piece.named = l.opened - piece.opened.length; piece.opened = [];
+        if (end === "stop") { piece.calls = toolCalls(l.calling, l.job.tools, l.job.n); }
+        if (piece.calls.length > 0) { end = "tool_calls"; } else if (end !== "length") { piece.text += l.calling; }
+        piece.end = end;
+        piece.prompt = l.job.chat.tokens.length;
+        piece.cached = Math.maxI64(0, l.cached);
+        piece.tokens = l.tokens.length;
+    }
+    return piece;
+}
+/** Whether `held` is the start of mark x, not all of it. */
+function partialMark(held: string, x: string): bool {
+    return held !== "" && x.byteLength > held.byteLength && x.startsWith(held);
+}
+/** The length of the longest end of `text` that is the start of one of `needles` (shorter than it). */
+function heldBack(text: string, needles: Vec<string>): i64 {
+    let most: i64 = 0;
+    for (const n of needles) {
+        const nb = utf8(n);
+        let k = Math.minI64(nb.length - 1, text.byteLength);
+        while (k > most) {
+            if ((nb[k] & 0xC0) === 0x80) { k -= 1; continue; }
+            if (text.endsWith(n.byteSlice(0, k))) { most = k; break; }
+            k -= 1;
+        }
+    }
+    return most;
+}
+/** A message of a request: its role and text, an assistant's reasoning ("reasoning_content" or "reasoning") and its
+ * tool calls (their arguments as the text of a JSON object, or the object). */
+export function messageOf(m: Model, x: JsonValue, shown: mut Vec<Picture>): Message throws string {
+    let reasoning = x.field("reasoning_content").text();
+    if (reasoning === "") { reasoning = x.field("reasoning").text(); }
+    let calls: Vec<OpenAi.Call> = [];
+    for (const c of x.field("tool_calls").list()) {
+        const f = c.field("function"); const a = f.field("arguments");
+        calls.push(
+            {
+                id: c.field("id").text(),
+                name: f.field("name").text(),
+                arguments: a.kind === "string" ? a.text() : Json.stringify(a)
+            }
+        );
+    }
+    return {
+        role: x.field("role").text(),
+        content: contentOf(m, x.field("content"), shown),
+        reasoning: reasoning,
+        calls: calls
+    };
+}
+/** The text of a message's content: a string, or its parts in turn. A picture (image_url / input_image) or a video
+ * (video_url / input_video data URL, or Qwen-VL/vLLM `video` frame list) is a part in the text
+ * (LlmVision.PICTURE_PART, VIDEO_PART) and goes to `shown` (Vision.chat). */
+function contentOf(m: Model, c: JsonValue, shown: mut Vec<Picture>): string throws string {
+    if (c.kind === "string") { return c.text(); }
+    let out = "";
+    for (const part of c.list()) {
+        const kind = part.field("type").text();
+        const isImg = kind === "image_url" || kind === "input_image";
+        const isVidUrl = kind === "video_url" || kind === "input_video";
+        const isVidFrames = kind === "video";
+        if (!isImg && !isVidUrl && !isVidFrames) { out += part.field("text").text(); continue; }
+        if (m.vision === undefined) { throw "This model sees no pictures or videos."; }
+        const unit = m.vision!.unit();
+        if (isImg) {
+            const at = part.field(kind).kind === "null" ? part.field("image_url") : part.field(kind);
+            const url = at.kind === "string" ? at.text() : at.field("url").text();
+            shown.push(aside(url, unit, false));
+            out += LlmVision.PICTURE_PART;
+            continue;
+        }
+        if (m.vision!.form.video === "") { throw "This model sees pictures, not videos."; }
+        if (isVidFrames) {
+            const framesVal = part.field("video");
+            if (framesVal.kind === "string") {
+                shown.push(aside(framesVal.text(), unit, true));
+            } else {
+                const urls = framesVal.list().map(u => u.kind === "string" ? u.text() : u.field("url").text());
+                const times = part.field("timestamps").list().map(t => t.numberOr(0.0));
+                const fps = part.field("fps").numberOr(f64(VIDEO_FPS));
+                shown.push(asideFrames(urls, times, fps > 0.0 ? fps : f64(VIDEO_FPS), unit));
+            }
+            out += LlmVision.VIDEO_PART;
+            continue;
+        }
+        const at = part.field(kind).kind === "null" ? part.field("video_url") : part.field(kind);
+        const url = at.kind === "string" ? at.text() : at.field("url").text();
+        shown.push(aside(url, unit, true));
+        out += LlmVision.VIDEO_PART;
+    }
+    return out;
+}
+/** The least pixels of a picture a chat shows (Qwen3.5's); the most is LlmVision.PICTURE_PIXELS. */
+const PICTURE_LEAST: i64 = 65_536;
+/** A video a chat shows: its frames at 2 a second, VIDEO_FRAMES at most (spread over the whole video), each at most
+ * VIDEO_PIXELS (about 196 rows a pair of frames). */
+const VIDEO_FPS: i64 = 2; const VIDEO_FRAMES: i64 = 32; const VIDEO_PIXELS: i64 = 200_704;
+function seenPicture(data: bytes, unit: i64): Picture throws string {
+    let found: Option<Image.Image> = undefined;
+    try { found = Image.decode(data, 2048); } catch (why) { throw `a picture: ${why}`; }
+    const decoded = found!;
+    const size = LlmVision.visionSize(decoded.width, decoded.height, PICTURE_LEAST, LlmVision.PICTURE_PIXELS, unit);
+    let image = Image.rgb(decoded);
+    if (size[0] !== image.width || size[1] !== image.height) { image = Image.resize(image, size[0], size[1]); }
+    // The same file at the same size gives the same pixels: its rows are seen once (LlmVision.Shown.key).
+    const key = `${hexEncode(sha256(data))} ${image.width}x${image.height}`;
+    return { shape: [3, image.height, image.width], pixels: Image.planes(image), times: [], key: key };
+}
+/** Decodes a list of frame data URLs into one `[n, 3, h, w]` video tensor aligned to `unit`. */
+function seenVideoFrames(urls: Vec<string>, givenTimes: Vec<f64>, fps: f64, unit: i64): Picture throws string {
+    if (urls.length === 0) { throw "a video: no frames"; }
+    let picked: Vec<i64> = [];
+    if (urls.length > VIDEO_FRAMES) { picked = Decode.spread(urls.length, VIDEO_FRAMES); }
+    else { for (const i of range(0, urls.length)) { picked.push(i); } }
+    let size: Vec<i64> = [];
+    let pixels: Vec<f32> = [];
+    let times: Vec<f64> = [];
+    for (const idx of picked) {
+        const data = Http.dataUrl(urls[idx])?.data;
+        if (data === undefined) { throw "A chat's video frame is a data URL: data:...;base64,..."; }
+        let decoded: Option<Image.Image> = undefined;
+        try { decoded = Image.decode(data, 2048); } catch (why) { throw `a video frame: ${why}`; }
+        let image = Image.rgb(decoded!);
+        if (size.length === 0) {
+            size = LlmVision.visionSize(image.width, image.height, PICTURE_LEAST / 4, VIDEO_PIXELS, unit);
+        }
+        if (size[0] !== image.width || size[1] !== image.height) { image = Image.resize(image, size[0], size[1]); }
+        for (const v of Image.planes(image)) { pixels.push(v); }
+        times.push(idx < givenTimes.length ? givenTimes[idx] : f64(idx) / fps);
+    }
+    return { shape: [picked.length, 3, size[1], size[0]], pixels: pixels, times: times, key: "" };
+}
+/** A decoded picture or video (aside), or why it failed. */
+type Decoded = { picture: Picture; error: string; };
+/** The picture (of vision unit `unit`) or the video of data URL `url`, decoded on a thread of its own: the base64
+ * text, a picture's resize and a video's ffmpeg run never hold the thread that steps the engine and serves the other
+ * requests. */
+function aside(url: string, unit: i64, video: bool): Picture throws string {
+    const what = video ? "a video" : "a picture";
+    const work = Task.thread((): Decoded => {
+        try {
+            const data = Http.dataUrl(url)?.data;
+            if (data === undefined) { throw `A chat's ${video ? "video_url" : "image_url"} is a data URL: data:...;base64,...`; }
+            return { picture: video ? seenVideo(data, unit) : seenPicture(data, unit), error: "" };
+        } catch (e) {
+            return { picture: { shape: [], pixels: [], times: [], key: "" }, error: e };
+        }
+    });
+    let found: Option<Decoded> = undefined;
+    try { const got = work.join(); found = got; } catch (f) { throw `${what}: fault ${f.code}`; }
+    const done = found!;
+    if (done.error !== "") { throw done.error; }
+    return done.picture;
+}
+function asideFrames(urls: Vec<string>, givenTimes: Vec<f64>, fps: f64, unit: i64): Picture throws string {
+    const work = Task.thread((): Decoded => {
+        try { return { picture: seenVideoFrames(urls, givenTimes, fps, unit), error: "" }; }
+        catch (e) { return { picture: { shape: [], pixels: [], times: [], key: "" }, error: e }; }
+    });
+    let found: Option<Decoded> = undefined;
+    try { const got = work.join(); found = got; } catch (f) { throw `a video: fault ${f.code}`; }
+    const done = found!;
+    if (done.error !== "") { throw done.error; }
+    return done.picture;
+}
+function seenVideo(data: bytes, unit: i64): Picture throws string {
+    let made: Option<string> = undefined;
+    try { made = sys.makeTempDir("vok-video-"); } catch (e) { throw `a video: ${e.message()}`; }
+    const dir = made!;
+    const path = `${dir}/video`;
+    try {
+        try {
+            sys.directory(dir).writeFile("video", data);
+        } catch (e) {
+            throw `a video: the server cannot store it: ${e.message()}`;
+        }
+        return videoFrames(path, unit);
+    } finally {
+        try { sys.removeTree(dir); } catch (e) { sys.printError(`ai: the video folder ${dir} stays: ${e.message()}`); }
+    }
+}
+function videoFrames(path: string, unit: i64): Picture throws string {
+    let probed: Option<Vec<i64>> = undefined;
+    try { probed = Decode.probe(Frames.FFMPEG, path); } catch (why) { throw `a video: ${why}`; }
+    const info = probed!;
+    const total = info[3] > 0 ? info[3] : info[2] * VIDEO_FRAMES / VIDEO_FPS;
+    const count = Math.maxI64(1, Math.minI64(VIDEO_FRAMES, total * VIDEO_FPS / info[2]));
+    const wanted = Decode.spread(total, count);
+    const size = LlmVision.visionSize(info[0], info[1], PICTURE_LEAST / 4, VIDEO_PIXELS, unit);
+    let decoded: Option<Vec<bytes>> = undefined;
+    try {
+        decoded = Decode.frames(Frames.FFMPEG, path, wanted, size[0], size[1], false);
+    } catch (why) { throw `a video: ${why}`; }
+    const frames = decoded!;
+    let pixels: Vec<f32> = []; let times: Vec<f64> = [];
+    for (const i of range(0, frames.length)) {
+        for (const v of Image.planes({ width: size[0], height: size[1], channels: 3, pixels: frames[i] })) { pixels.push(v); }
+        times.push(f64(wanted[i]) / f64(info[2]));
+    }
+    return { shape: [frames.length, 3, size[1], size[0]], pixels: pixels, times: times, key: "" };
+}

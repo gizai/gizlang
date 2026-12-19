@@ -1,0 +1,564 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// The one path of weights (@vok/ai/llm/plan, @vok/ai/quant QuantSpec): a spec's text reads back and gives each format's
+// tensors; a converted file names each linear's spec, a loader refuses a file whose tensors are not its spec's and
+// refuses old formats; a GGUF file's K blocks are kept in a model of unrotated inputs and give
+// the logits of their decoded values; the conversion cache converts again a folder of another key, a cut one and one
+// of an old version, and leaves a complete one as it is; a GGUF file loads directly without a converted weight file.
+import {expect, test, relativeError} from "vok/test";
+import {osName} from "vok/system";
+import * as Cache from "@vok/ai/parts/cache";
+import {packF32s, writeU16LE} from "vok/text";
+import * as Safetensors from "@vok/ai/netops/safetensors";
+import * as Json from "vok/json";
+import * as Hub from "@vok/ai/netops/hub";
+import * as Q from "@vok/ai/quant";
+import * as LlmConvert from "@vok/ai/llm/convert";
+import * as LlmModel from "@vok/ai/llm/model";
+import * as Format from "@vok/ai/llm/format";
+import {cpuLogits, cpuNorm} from "@vok/ai/llm/host";
+import {halfValue, halfBits, e4m3Bits} from "vok/math";
+import * as TensorCore from "@vok/ai/tensor/core";
+import * as Task from "vok/task";
+import * as G from "@vok/hw/gpu";
+import * as Gemm from "@vok/ai/llm/gemm";
+import {tinyDrafter, tinyModel, tinyQwen4, converted, written} from "./tiny.vok";
+import {logits} from "./reference.vok";
+import {prompt, engine} from "./engines.vok";
+
+/** The tensors of a linear stored as `s`: each one's name, dtype and bytes. */
+function fields(s: Q.QuantSpec, rows: i64, cols: i64): Vec<string> {
+    let out: Vec<string> = [];
+    for (const p of Q.piecesOf(s, rows, cols)) { out.push(`${p.name} ${p.dtype} ${p.size}`); }
+    return out;
+}
+test("spec", () => {
+    for (const f of [2, 4, 6, 8, Q.BF16, Q.F16, Q.F8, Q.NV4, Q.K4, Q.K6, Q.K8]) {
+        for (const rotated of [false, true]) {
+            const s = Q.specOf(f, rotated);
+            expect(Q.parseSpec(s.text())!.text()).toBe(s.text());
+            expect(s.refusal()).toBe("");
+        }
+    }
+    expect(Q.specOf(4, true).text()).toBe("q4;bits=4;group=128;scale=f16;book=16;rotation=128;layout=lanes;version=1");
+    expect(Q.specOf(Q.K4, true).rotation).toBe(0);
+    expect(Q.parseSpec("q4;bits=4") === undefined).toBe(true);
+    let later = Q.specOf(4, true); later.version = Q.SPEC_VERSION + 1;
+    expect(later.refusal() !== "").toBe(true);
+    let odd = Q.specOf(4, true); odd.book = 32;
+    expect(odd.refusal() !== "").toBe(true);
+    // 20 rows of 200 inputs in 4 bits: 32 rows of 256, a scale for each row of each block of 128, 16 values.
+    expect(fields(Q.specOf(4, true), 20, 200)).toEqual(["codes U8 4096", "scales F16 128", "book F32 64"]);
+    expect(fields(Q.specOf(Q.NV4, false), 16, 128)).toEqual(["codes U8 1024", "scales F8_E4M3 128", "book F32 64"]);
+    expect(fields(Q.specOf(Q.K6, false), 16, 256)).toEqual(["codes U8 3072", "scales F16 64", "subs I8 256"]);
+    expect(fields(Q.specOf(Q.K8, false), 16, 128)).toEqual(["codes U8 2048", "scales F16 128"]);
+    expect(fields(Q.specOf(Q.BF16, true), 16, 128)).toEqual(["codes BF16 4096"]);
+    expect(() => Q.piecesOf(Q.specOf(Q.K4, false), 16, 128)).toThrow();
+});
+
+test("host norms gather repeated rows without changing the source", () => {
+    for (const width of [17, Q.GROUP, 2 * Q.GROUP]) {
+        let input: Vec<f32> = []; let weights: Vec<f32> = [];
+        for (const i of range(0, width * 3)) { input.push(f64(i * 37 % 257 - 128) / 64.0); }
+        for (const i of range(0, width)) { weights.push(f64(i % 13 + 1) / 8.0); }
+        const kept = input; const picked = [2, 0, 2];
+        for (const weighted of [false, true]) { for (const rotated of [false, true]) {
+            if (rotated && width % Q.GROUP !== 0) { continue; }
+            let want: Vec<f32> = [];
+            for (const row of picked) {
+                let sum = 0.0;
+                for (const i of range(0, width)) { const v = f64(input[row * width + i]); sum += v * v; }
+                const scale = weighted ? 1.0 / sqrt(sum / f64(width) + 1.0e-6) : 1.0;
+                let values: Vec<f32> = [];
+                for (const i of range(0, width)) {
+                    values.push(f64(input[row * width + i]) * scale * (weighted ? f64(weights[i]) : 1.0));
+                }
+                if (rotated) { Q.rotateBlocks(values, 0, width, Q.signs()); }
+                for (const v of values) { want.push(v); }
+            }
+            expect(cpuNorm(input, picked, width, weighted ? weights : [], 1.0e-6, rotated)).toEqual(want);
+            expect(input).toEqual(kept);
+        } }
+    }
+});
+
+test("host bands preserve every stored format across row tails", () => {
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const source = written(`${root}/source`, tinyModel("llama", 2, 128, 640));
+    const rows: i64 = 7; const dim: i64 = 640;
+    let values: Vec<f32> = [];
+    for (const i of range(0, rows * dim)) { values.push(f64(i * 37 % 257 - 128) / 64.0); }
+    for (const bits of [2, 3, 4, 5, 6, 7, 8, Q.F8, Q.F16, Q.BF16, Q.NV4]) {
+        const folder = `${root}/q${bits}`;
+        LlmConvert.convert(source, folder, { layers: bits, head: bits });
+        const base = LlmModel.load(folder, false); const head = base.linears[base.head];
+        // Cross worker boundaries and leave a partial final band.
+        const blocks = Task.cores() * 3 + 1; const width = blocks * 16;
+        const copies = (width + head.n - 1) / head.n;
+        let codes = b""; let scales = b"";
+        for (const copy of range(0, copies)) { codes += head.codes; scales += head.scales; }
+        let book = head.book;
+        if (bits === Q.NV4) {
+            book = []; for (const row of range(0, width)) { book.push(head.book[row % head.n]); }
+        }
+        const wide = { ...head, n: width, codes: codes.slice(0, width * (head.codes.length / head.n)),
+            scales: scales.slice(0, width * (head.scales.length / head.n)), book };
+        const m = { ...base, arch: { ...base.arch, vocab: wide.n },
+            linears: base.linears.map((w, i) => i === base.head ? wide : w) };
+        let session = engine(m, 1, "16", 0);
+        // Isolate matrix assembly from attention and F16 KV rounding.
+        const got = cpuLogits(session, values, [0, 1, 2, 3, 4, 5, 6], m.norm);
+        if (bits === 4 || bits === 6) {
+            // An independent scalar product checks the packed input order, including both rows of a pair.
+            const x = cpuNorm(values, [0], dim, m.small[m.norm], m.arch.eps, !m.arch.plain);
+            let sampled: Vec<f32> = []; let scalar: Vec<f32> = [];
+            for (const r of [0, 1, 7, 8, 15, width - 2, width - 1]) {
+                let sum = 0.0;
+                for (const c of range(0, dim)) {
+                    const bit = (c % 4) * bits;
+                    const at = ((r / 16 * (dim / 4) + c / 4) * 16 + r % 16) * (bits / 2) + bit / 8;
+                    let word = u64(wide.codes[at]);
+                    if (bit % 8 + bits > 8) { word |= u64(wide.codes[at + 1]) << 8u; }
+                    const code = i64(word >> u64(bit % 8)) & ((1 << bits) - 1);
+                    const scaleAt = ((r / 16 * (dim / Q.GROUP) + c / Q.GROUP) * 16 + r % 16) * 2;
+                    const scale = halfValue(wide.scales.readU16LE(scaleAt));
+                    const value = bits === 6 ? halfValue(halfBits(wide.book[code])) : f64(wide.book[code]);
+                    sum += f64(x[c]) * value * scale;
+                }
+                sampled.push(got[r]); scalar.push(sum);
+            }
+            expect(relativeError(sampled, scalar)).toBeLessThan(1.0e-6);
+        }
+        for (const i of range(0, rows)) {
+            const want = cpuLogits(session, values.slice(i * dim, (i + 1) * dim), [0], m.norm);
+            expect(relativeError(got.slice(i * m.arch.vocab, (i + 1) * m.arch.vocab), want)).toBeLessThan(1.0e-6);
+        }
+        session.close();
+    }
+    dir.dispose();
+});
+
+test("checkpoint writeback respects offsets, short tails and sync errors", () => {
+    const dir = sys.temporaryDir();
+    const path = `${dir.temporaryPath()}/partial`;
+    {
+        using file = sys.openOwned(path, Cache.O_WRONLY | Cache.O_CREAT | Cache.O_EXCL, Cache.MODE_PRIVATE);
+        Safetensors.writeAt(file.fd, path, b"abc", 0, 4);
+        Safetensors.writeAt(file.fd, path, b"defghijk", 3, 4);
+        sys.syncFd(file.fd, false);
+    }
+    expect(sys.readFile(path) === b"abcdefghijk").toBe(true);
+    dir.dispose();
+    // On Linux /dev/null accepts positioned writes but refuses fdatasync.
+    if (osName() === "Linux") {
+        using sink = sys.openOwned("/dev/null", Cache.O_WRONLY, 0);
+        Safetensors.writeAt(sink.fd, "/dev/null", b"abc", 0, 4);
+        let rejected = false;
+        try { Safetensors.writeAt(sink.fd, "/dev/null", b"de", 3, 4); } catch { rejected = true; }
+        expect(rejected).toBe(true);
+    }
+});
+
+test("refresh rejects incompatible layouts before changing weights", () => {
+    const dir = sys.temporaryDir(); const folder = written(`${dir.temporaryPath()}/base`, tinyModel("llama"));
+    const stored = Safetensors.storedTensors(folder);
+    for (const onGpu of [false, true]) {
+        if (onGpu && G.open() === undefined) { continue; }
+        let m = LlmModel.load(folder, onGpu); let e = m.engine({ context: 64, rows: 64, drafts: 0, kv: "16" })!;
+        const p = prompt(); const slots = new Array(p.length).fill(0); const last = [p.length - 1];
+        const before = e.step(p, slots, last);
+        m.refresh(stored);
+        e.forget(); expect(relativeError(e.step(p, slots, last), before) < 1.0e-6).toBe(true);
+        const format = stored.map(s => s.name.endsWith("q_proj.weight")
+            ? { ...s, dtype: "F16", path: "", offset: 0, size: s.count() * 2, data: new Array<u8>(s.count() * 2).fill(0u) } : s);
+        let refused = false;
+        try { m.refresh(format); } catch { refused = true; }
+        expect(refused).toBe(true);
+        const shape = stored.map(s => s.name.endsWith("embed_tokens.weight")
+            ? { ...s, shape: [s.shape[0] / 2, s.shape[1] * 2] } : s);
+        refused = false;
+        try { m.refresh(shape); } catch { refused = true; }
+        expect(refused).toBe(true);
+        e.forget(); expect(relativeError(e.step(p, slots, last), before) < 1.0e-6).toBe(true);
+        e.close();
+    }
+    dir.dispose();
+});
+
+/** The last row's logits of the model in `folder` on the prompt, on the host. */
+function lastLogits(folder: string, onGpu: bool = false, twice: bool = false): Vec<f32> {
+    const p = twice ? prompt().concat(prompt()) : prompt();
+    let e = engine(LlmModel.load(folder, onGpu), 1, "16");
+    return e.step(p, new Array(p.length).fill(0), [p.length - 1]);
+}
+/** The file at `path` with each `from` in its safetensors header changed to `to` (of the same length). */
+function reheaded(path: string, from: string, to: string): void {
+    const data = sys.readFile(path); const n = i64(data.readU64LE(0));
+    const header = string(data.slice(8, 8 + n)).replaceAll(from, to);
+    expect(utf8(header).length).toBe(n);
+    sys.replaceFile(path, data.slice(0, 8) + utf8(header) + data.slice(8 + n, data.length));
+}
+test("specs in the file", () => {
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const folder = converted(root, "llama", 4);
+    const file = `${folder}/model.safetensors`;
+    const meta = Safetensors.metadataIn(file);
+    expect(Format.kindOf(meta)).toBe(Format.LLM); expect(meta.field("format").text()).toBe("gizstack");
+    // Its config.json names gizstack, with the formats as people name them.
+    const q = Safetensors.jsonAt(`${folder}/config.json`).field("quantization_config");
+    expect(`${q.field("quant_method").text()} ${q.field("weights").text()} ${q.field("head").text()}`).toBe("gizstack cb4 cb4");
+    expect(meta.field("quant").text().includes("\"0.qkv\":\"q4;bits=4;group=128;scale=f16;book=16;rotation=128")).toBe(true);
+    const own = lastLogits(folder);
+    // A file that names no specs is refused: it is converted again.
+    reheaded(file, "\"quant\"", "\"quanx\"");
+    let none = "";
+    try { LlmModel.load(folder, false); } catch (e) { none = `${e}`; }
+    expect(none.includes("names no specs")).toBe(true);
+    reheaded(file, "\"quanx\"", "\"quant\"");
+    expect(lastLogits(folder)).toEqual(own);
+    // A spec that is not the tensors': refused with the tensor's name, before anything runs.
+    reheaded(file, "q4;bits=4;group=128;scale=f16;book=16", "q5;bits=5;group=128;scale=f16;book=32");
+    let why = "";
+    try { LlmModel.load(folder, false); } catch (e) { why = `${e}`; }
+    expect(why.includes(".codes") && why.includes("q5;bits=5")).toBe(true);
+    // A spec of another version of the layouts: refused.
+    reheaded(file, "q5;bits=5;group=128;scale=f16;book=32", "q4;bits=4;group=128;scale=f16;book=16");
+    reheaded(file, "layout=lanes;version=1", "layout=lanes;version=9");
+    expect(() => LlmModel.load(folder, false)).toThrow();
+    // A file of its name before loads as it is: every package published before the rename.
+    reheaded(file, "layout=lanes;version=9", "layout=lanes;version=1");
+    const now = `"format":"gizstack","version":"1","kind":"llm"`; const before = `"format":"gizlang.llm.2","pad":"`;
+    reheaded(file, now, `${before}${"x".repeat(now.length - before.length - 1)}"`);
+    expect(LlmModel.ready(folder)).toBe(true);
+    expect(lastLogits(folder)).toEqual(own);
+    reheaded(file, `${before}${"x".repeat(now.length - before.length - 1)}"`, now);
+    // A Vok weights file of another version: refused, never guessed.
+    reheaded(file, `"version":"1"`, `"version":"9"`);
+    expect(() => LlmModel.load(folder, false)).toThrow();
+    expect(LlmModel.ready(folder)).toBe(false);
+    dir.dispose();
+});
+
+function u32(out: mut bytes, v: i64): void { for (const i of range(0, 4)) { out.push(u64((v >> (8 * i)) & 255)); } }
+function word(out: mut bytes, v: i64): void { u32(out, v & 4294967295); u32(out, v >> 32); }
+function text(out: mut bytes, s: string): void { const b = utf8(s); word(out, b.length); for (const x of b) { out.push(x); } }
+/** Q4_K blocks for `count` values: bytes of a fixed sequence, their scales near the tiny model's weights. */
+function kBlocks(count: i64, seed: i64): bytes {
+    let out: bytes = b""; let state = seed;
+    for (const _ of range(0, count / 256)) {
+        out.push(0u); out.push(0x0Cu); out.push(0u); out.push(0x18u);
+        for (const _b of range(0, 140)) { state = (state * 1103515245 + 12345) & 0x7FFFFFFF; out.push(u64((state >> 16) & 255)); }
+    }
+    return out;
+}
+/** A GGUF file of the tiny model of `kind`, its tensors under their Hugging Face names, its linears of 256 inputs (the
+ * down projections; Qwen3.5's linear attention outputs) in Q4_K blocks; and the same model's files with those blocks'
+ * values, for the reference. */
+function kFile(kind: string, mixed: bool = false, eight: bool = false): Vec<Map<string, bytes>> {
+    let files = tinyModel(kind, 2, 128, mixed ? 256 : 128);
+    let all = TensorCore.fromSafetensors(files.get("model.safetensors")!);
+    let infos: bytes = b""; let data: bytes = b"";
+    for (const i of range(0, all.length)) {
+        const t = all[i].tensor; const shape = t.shape;
+        const name = all[i].name;
+        const blocks = shape.length === 2 && shape[1] === 256
+            && (mixed && name.includes(".layers.") || name.endsWith("mlp.down_proj.weight") || name.endsWith("out_proj.weight"));
+        const six = blocks && mixed && (name.endsWith("k_proj.weight") || name.endsWith("up_proj.weight"));
+        const q8 = eight && shape.length === 2 && shape[1] % 128 === 0
+            && (name.endsWith("in_proj_qkv.weight") || name.endsWith("in_proj_z.weight") || name.endsWith("out_proj.weight"));
+        let piece: bytes = b"";
+        if (q8) {
+            for (const b of range(0, shape[0] * shape[1] / 32)) {
+                writeU16LE(piece, 0x1400u);
+                for (const j of range(0, 32)) { piece.push(u64((j * 19 + b * 7 + i) % 256)); }
+            }
+            all[i] = { name, tensor: TensorCore.tensor(shape, Safetensors.decoded("Q8_0", piece, shape[0] * shape[1]).map(x => f64(x))) };
+        } else if (blocks) {
+            piece = kBlocks(shape[0] * shape[1], 7 + i);
+            if (six) {
+                piece = b"";
+                for (const b of range(0, shape[0] * shape[1] / 256)) {
+                    for (const j of range(0, 192)) { piece.push(u64((j * 19 + b * 7 + i) % 256)); }
+                    for (const j of range(0, 16)) { piece.push(u64(1 + j % 4)); }
+                    piece.push(0u); piece.push(0x0Cu);
+                }
+            }
+            all[i] = { name: name, tensor: TensorCore.tensor(shape, Safetensors.decoded(six ? "Q6_K" : "Q4_K", piece, shape[0] * shape[1]).map(x => f64(x))) };
+        } else { let values: Vec<f32> = []; for (const x of t.values()) { values.push(x); } packF32s(piece, values); }
+        text(infos, all[i].name); u32(infos, shape.length);
+        for (const d of range(0, shape.length)) { word(infos, shape[shape.length - 1 - d]); }
+        u32(infos, q8 ? 8 : six ? 14 : blocks ? 12 : 0); word(infos, data.length);
+        data = data + piece;
+        while (data.length % 32 !== 0) { data.push(0u); }
+    }
+    let out: bytes = b"GGUF"; u32(out, 3); word(out, all.length); word(out, 1);
+    text(out, "general.architecture"); u32(out, 8); text(out, kind);
+    out = out + infos;
+    while (out.length % 32 !== 0) { out.push(0u); }
+    let gguf = new Map<string, bytes>();
+    for (const name of files.keys()) { if (name !== "model.safetensors") { gguf.set(name, files.get(name)!); } }
+    gguf.set("tiny.gguf", out + data);
+    files.set("model.safetensors", TensorCore.toSafetensors(all));
+    return [gguf, files];
+}
+/** The K blocks of a GGUF file of `kind` are kept in a model of unrotated inputs, which gives the reference's logits. */
+function kBlocksKept(kind: string, mixed: bool = false, eight: bool = false): string {
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const made = kFile(kind, mixed, eight);
+    sys.makeDirectories(`${root}/models`);
+    for (const name of made[0].keys()) { sys.replaceFile(`${root}/models/${name}`, made[0].get(name)!); }
+    const folder = `${root}/models/tiny.gguf`;
+    // Its K blocks are kept and the model's inputs are not rotated: no linear is turned back where it runs.
+    const m = LlmModel.load(folder, false);
+    expect(m.arch.plain).toBe(true);
+    expect(m.linears.filter(w => w.format === Q.K4).length >= 2).toBe(true);
+    expect(m.linears.some(w => w.turned)).toBe(false);
+    if (mixed && !eight) {
+        expect(m.partitions.get(m.layers[0].qkv)!.length).toBe(3);
+        expect(m.partitions.get(m.layers[0].up)!.length).toBe(2);
+        expect(m.linearWidth(m.layers[0].up)).toBe(2 * m.arch.ffn);
+    }
+    if (eight) {
+        expect(m.linears.some(w => w.format === Q.K8)).toBe(true);
+        expect(m.partitions.get(m.layers[0].input)!.length).toBe(2);
+    }
+    const quant = LlmConvert.direct(folder).layout.specs.get("0.down")!.text();
+    expect(quant.startsWith("k4;bits=4;group=32;scale=k;book=0;rotation=0;")).toBe(true);
+    // The logits are the reference's over the blocks' values, within the FP8 rounding of the other linears.
+    // (The f32 reference has no Qwen3.5: there, the same values converted with rotated inputs in 8 bits.)
+    let want = kind === "llama" ? logits(made[1], prompt()) : [];
+    if (kind !== "llama") {
+        sys.makeDirectories(`${root}/values`);
+        for (const name of made[1].keys()) { sys.replaceFile(`${root}/values/${name}`, made[1].get(name)!); }
+        LlmConvert.convert(`${root}/values`, `${root}/rotated`, { layers: 8, head: 8 });
+        want = lastLogits(`${root}/rotated`);
+    }
+    const error = relativeError(lastLogits(folder), want);
+    if (mixed) {
+        expect(relativeError(lastLogits(folder, true), want) < 0.1).toBe(true);
+        expect(relativeError(lastLogits(folder, true, true), lastLogits(folder, false, true)) < 0.01).toBe(true);
+        const gpu = LlmModel.load(folder);
+        if (gpu.gpu !== undefined) {
+            const g = gpu.gpu!; let e = gpu.engine({ context: 128, rows: 64, drafts: 0, kv: "16" })!;
+            const split = gpu.device[eight ? gpu.layers[0].input : gpu.layers[0].qkv];
+            expect(Gemm.adapted(e, split)).toBe(true);
+            expect(Gemm.halfInput(e, g, split, 64)).toBe(0);
+            expect(Gemm.nvInput(e, g, split, 64)).toBe(false);
+            const w = gpu.device[gpu.layers[0].down];
+            for (const rows of [24, 32]) {
+                let input: Vec<f32> = [];
+                for (const i of range(0, rows * w.k)) { input.push(f64(i % 53 - 26) / 53.0); }
+                const x = g.upload(input); const y = g.buffer(rows * w.n); const scratch = g.buffer(32 * rows * w.n);
+                Gemm.gemv(g, w, [w], x.address(), y.address(), rows, false, scratch.address());
+                const product = g.download(y);
+                // Turning back writes F32 into W_X8. Its address alone must not select the packed half-input mode.
+                let rotated = input.slice(0, input.length);
+                const signs = Q.signs();
+                for (const r of range(0, rows)) { Q.rotateBlocks(rotated, r * w.k, w.k, signs); }
+                g.write(x, rotated);
+                Gemm.linear(e, g, { ...w, turned: true }, x.address(), y.address(), rows, false);
+                expect(relativeError(g.download(y), product) < 0.01).toBe(true);
+            }
+        }
+    }
+    // A second load reads the same GGUF, without a converted weight file or model cache.
+    expect(LlmModel.load(folder, false).linears.map(w => w.format)).toEqual(m.linears.map(w => w.format));
+    expect(sys.exists(`${root}/models/model.safetensors`)).toBe(false);
+    expect(sys.exists(`${root}/.gizlang-llm`)).toBe(false);
+    dir.dispose();
+    return error < 0.1 ? "" : `${kind}: relative error ${error}`;
+}
+test("a GGUF file's K blocks", () => {
+    expect(["llama", "qwen3_5"].map(kind => kBlocksKept(kind)).join("")).toBe("");
+});
+test("mixed K blocks in every projection", () => { expect(kBlocksKept("llama", true)).toBe(""); });
+test("Q8_0 and float projections share one direct GGUF path", () => { expect(kBlocksKept("qwen3_5", true, true)).toBe(""); });
+
+test("a drafter must match its declared target layer count", () => {
+    if (G.open() === undefined) { return; }
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath(); const folder = converted(root, "llama", 4);
+    const c = Safetensors.jsonAt(`${folder}/config.json`); const vocab = c.field("vocab_size").integer();
+    sys.makeDirectories(`${folder}/drafter`);
+    sys.replaceFile(`${folder}/drafter/config.json`, utf8(`{"architectures":["DFlashDraftModel"],"model_type":"qwen3","hidden_size":128,"intermediate_size":256,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":128,"vocab_size":${vocab},"max_position_embeddings":128,"sliding_window":32,"layer_types":["sliding_attention"],"is_causal":false,"num_target_layers":3,"dflash_config":{"target_layer_ids":[0],"mask_token_id":1,"block_size":4}}`));
+    let why = "";
+    try { LlmModel.load(folder, true, 0, { draft: "block", drafts: 3 }); } catch (e) { why = e; }
+    expect(why.includes("target layer count")).toBe(true);
+    dir.dispose();
+});
+
+test("block draft conversion respects the requested weight format", () => {
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath(); const from = `${root}/owner/draft`;
+    written(from, tinyDrafter(300, 2, 0));
+    for (const format of [4, Q.F8, Q.NV4, Q.BF16]) {
+        const folder = `${root}/q${format}`;
+        LlmConvert.convert(from, folder, { layers: format, head: format });
+        const meta = Safetensors.metadataIn(`${folder}/model.safetensors`);
+        expect(meta.field("plain").text()).toBe("true");
+        const quant = Json.parse(meta.field("quant").text())!;
+        for (const key of quant.keys()) {
+            const spec = Q.parseSpec(quant.field(key).text())!;
+            expect(spec.format).toBe(format); expect(spec.rotation).toBe(0);
+        }
+        expect(Safetensors.storedIn(`${folder}/model.safetensors`).every(t => t.size === t.bytes(0, t.count()).length)).toBe(true);
+    }
+    const hub = Hub.hub(root, false); const beside = `${LlmModel.cacheRoot(hub, "owner/target")}/test`;
+    for (const format of [4, Q.F8]) {
+        const bits: LlmConvert.Bits = { layers: format, head: format };
+        expect(LlmModel.drafterHere(hub, beside, "owner/draft", bits)).toBe(false);
+        LlmModel.drafterBeside(hub, beside, "owner/draft", bits);
+        expect(LlmModel.drafterHere(hub, beside, "owner/draft", bits)).toBe(true);
+        const path = `${beside}/drafter/model.safetensors`; const inode = sys.stat(path, true).ino;
+        LlmModel.drafterBeside(hub, beside, "owner/draft", bits);
+        expect(sys.stat(path, true).ino).toBe(inode);
+    }
+    dir.dispose();
+});
+
+/** A model whose own tokenizer is code (Qwen4) keeps the tokenizer.json of its vocabulary and its chat template in
+ * tokenizer-compat/: the converted folder holds both, and loads. */
+test("conversion takes the tokenizer of tokenizer-compat", () => {
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath(); const from = `${root}/from`;
+    const files = tinyQwen4(["full_attention", "full_attention", "full_attention"]);
+    sys.makeDirectories(`${from}/tokenizer-compat`);
+    for (const name of files.keys()) {
+        const compat = name === "tokenizer.json" || name === "chat_template.jinja";
+        sys.replaceFile(`${from}/${compat ? "tokenizer-compat/" : ""}${name}`, files.get(name)!);
+    }
+    LlmConvert.convert(from, `${root}/to`, { layers: 8, head: 8 });
+    expect(sys.exists(`${root}/to/tokenizer.json`)).toBe(true);
+    expect(sys.readFile(`${root}/to/chat_template.jinja`)).toEqual(files.get("chat_template.jinja")!);
+    const m = LlmModel.load(`${root}/to`, false);
+    expect(m.chat?.encoding ?? "").toBe("Qwen4Tokenizer"); expect(m.tokenizer.tokens("a b").length > 0).toBe(true);
+    // Qwen4 finetunes downloaded via Hub.snapshot without chat_template.jinja still activate native Qwen4Tokenizer chat.
+    const toDir = sys.directory(`${root}/to`);
+    toDir.remove("chat_template.jinja");
+    toDir.dispose();
+    const mNoJinja = LlmModel.load(`${root}/to`, false);
+    expect(mNoJinja.chat?.encoding ?? "").toBe("Qwen4Tokenizer");
+    expect(mNoJinja.thought.close).toBe("</think>");
+    expect(mNoJinja.call).toBe("<tool_call>");
+    dir.dispose();
+});
+
+test("Vok weights format names its files and reads legacy names", () => {
+    const m = Format.metadata(Format.VISION, [["heads", "16"]]);
+    expect(Format.kindOf(m)).toBe(Format.VISION); expect(m.field("heads").text()).toBe("16");
+    for (const pair of [["gizlang.llm.2", Format.LLM], ["gizlang.vision.2", Format.VISION], ["gizlang.llm.ngrams.1", Format.NGRAMS],
+        ["gizlang.llm.engram.1", Format.ENGRAM], ["gizlang.llm.experts.1", Format.EXPERTS], ["pt", ""]]) {
+        expect(Format.kindOf(Json.parse(`{"format":"${pair[0]}"}`).valueOr({ kind: "null" }))).toBe(pair[1]);
+    }
+    expect(Format.kindOf(Json.parse(`{"format":"gizw","version":"1","kind":"llm"}`).valueOr({ kind: "null" }))).toBe(Format.LLM);
+    expect(() => Format.kindOf(Json.parse(`{"format":"gizstack","version":"2","kind":"llm"}`).valueOr({ kind: "null" }))).toThrow();
+    // A converted config.json: its source's quantization_config (an FP8 checkpoint's) gives way to Vok's.
+    const source = Json.parse(`{"model_type":"qwen3","quantization_config":{"quant_method":"fp8"}}`).valueOr({ kind: "null" });
+    const stamped = Format.stamped(source, "fp4", "fp8");
+    expect(Format.packaged(stamped) && !Format.packaged(source)).toBe(true);
+    expect(stamped.field("model_type").text()).toBe("qwen3");
+    // The cache keeps the original layout token: changing it would convert every cached model again.
+    expect(Format.CACHE_TOKEN).toBe("gizlang.llm.2");
+});
+
+test("conversion cache", () => {
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const h = Hub.hub(root, false);
+    const files = tinyModel("llama");
+    sys.makeDirectories(`${root}/owner/tiny`);
+    for (const name of files.keys()) { sys.replaceFile(`${root}/owner/tiny/${name}`, files.get(name)!); }
+    const bits: LlmConvert.Bits = { layers: 4, head: 4 };
+    const folder = LlmModel.converted(h, "owner/tiny", "", bits);
+    const file = `${folder}/model.safetensors`;
+    const key = LlmModel.conversionKey("unpinned", bits, 0);
+    expect(LlmModel.complete(folder, key) && LlmModel.convertedHere(h, "owner/tiny", "", bits)).toBe(true);
+    // Complete: used as it is.
+    const first = sys.stat(file, true).ino;
+    expect(LlmModel.converted(h, "owner/tiny", "", bits)).toBe(folder);
+    expect(sys.stat(file, true).ino).toBe(first);
+    // Other settings have other keys and other folders.
+    expect(LlmModel.conversionKey("unpinned", { layers: 4, head: 4, sensitive: 6 }, 0) !== key).toBe(true);
+    expect(LlmModel.conversionKey("another", bits, 0) !== key).toBe(true);
+    expect(LlmModel.converted(h, "owner/tiny", "", { layers: 4, head: 4, sensitive: 6 }).endsWith("/q4-4-s6")).toBe(true);
+    // A folder of another key (another version of the conversion), one without a key (an old version) and one whose
+    // model file is cut: each is converted again in its place.
+    const marker = `${folder}/conversion.json`; const good = sys.readFile(marker);
+    for (const damage of ["key", "old", "cut"]) {
+        if (damage === "key") { sys.replaceFile(marker, utf8(string(good).replaceAll(key, "0".repeat(64)))); }
+        if (damage === "old") { sys.unlink(marker); }
+        if (damage === "cut") { sys.replaceFile(file, b"cut"); }
+        expect(LlmModel.complete(folder, key)).toBe(false);
+        expect(LlmModel.converted(h, "owner/tiny", "", bits)).toBe(folder);
+        expect(LlmModel.complete(folder, key)).toBe(true);
+        expect(LlmModel.load(folder, false).layers.length).toBe(2);
+    }
+    expect(() => sys.stat(`${folder}.partial`, true)).toThrow();
+    dir.dispose();
+});
+
+test("sensitive linears", () => {
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const files = tinyModel("llama");
+    sys.makeDirectories(`${root}/tiny`);
+    for (const name of files.keys()) { sys.replaceFile(`${root}/tiny/${name}`, files.get(name)!); }
+    LlmConvert.convert(`${root}/tiny`, `${root}/mixed`, { layers: 3, head: 6, sensitive: 6 });
+    const quant = Safetensors.metadataIn(`${root}/mixed/model.safetensors`).field("quant").text();
+    // Some linears take 6 bits (the head has its own), the others 3; at most one weight in eight.
+    const six = quant.split("\"q6;").length - 1; const three = quant.split("\"q3;").length - 1;
+    expect(six >= 2 && three > six).toBe(true);
+    const m = LlmModel.load(`${root}/mixed`, false);
+    let high: i64 = 0; let total: i64 = 0;
+    for (const w of m.linears) { total += w.n * w.k; if (w.format === 6) { high += w.n * w.k; } }
+    expect(high - m.linears[m.head].n * m.linears[m.head].k <= total / 8).toBe(true);
+    expect(lastLogits(`${root}/mixed`).length > 0).toBe(true);
+    dir.dispose();
+});
+
+test("Qwen4 FP8 n-gram weight_scale preserved in F8 and Q4_0 conversions", () => {
+    const dir = sys.temporaryDir(); const root = dir.temporaryPath();
+    const types = ["linear_attention", "full_attention", "linear_attention"];
+    const baseFiles = tinyQwen4(types);
+    const refDir = written(`${root}/ref-src`, baseFiles);
+    LlmConvert.convert(refDir, `${root}/ref-f8`, { layers: Q.F8, head: Q.F8 });
+    LlmConvert.convert(refDir, `${root}/ref-nv4`, { layers: Q.NV4, head: Q.F8, ngrams: 4 });
+    const refF8Out = lastLogits(`${root}/ref-f8`);
+    const refNv4Out = lastLogits(`${root}/ref-nv4`);
+    // Rewrite n-gram shards as scaled F8_E4M3 with scalar BF16 weight_scale (matching Qwen/Qwen4-35B-A3B-FP8).
+    const raw = baseFiles.get("model.safetensors")!;
+    const scale = 0.01;
+    let entries: Vec<Safetensors.Entry> = []; let body: bytes = b"";
+    let scaleName = "";
+    for (const t of Safetensors.tensorsIn(raw)) {
+        if (t.name.includes("ngram_embedding.shard_")) {
+            if (scaleName === "") {
+                scaleName = `${t.name.slice(0, t.name.indexOf("shard_"))}weight_scale`;
+                let sb: bytes = b"";
+                let f32b: bytes = b""; packF32s(f32b, [scale]);
+                writeU16LE(sb, u64(f32b[2]) | (u64(f32b[3]) << 8u));
+                entries.push({ name: scaleName, dtype: "BF16", shape: [1], offset: body.length, size: 2 });
+                body += sb;
+            }
+            const vals = Safetensors.decoded(t.dtype, raw.slice(t.offset, t.offset + t.size), t.shape[0] * t.shape[1]);
+            let f8: bytes = b"";
+            for (const v of vals) { f8.push(e4m3Bits(f64(v) / scale)); }
+            entries.push({ name: t.name, dtype: "F8_E4M3", shape: t.shape, offset: body.length, size: f8.length });
+            body += f8;
+        } else {
+            entries.push({ name: t.name, dtype: t.dtype, shape: t.shape, offset: body.length, size: t.size });
+            body += raw.slice(t.offset, t.offset + t.size);
+        }
+    }
+    let fp8Files = new Map<string, bytes>();
+    for (const k of baseFiles.keys()) { fp8Files.set(k, baseFiles.get(k)!); }
+    fp8Files.set("model.safetensors", Safetensors.header(entries, "") + body);
+    const fp8Src = written(`${root}/fp8-src`, fp8Files);
+    LlmConvert.convert(fp8Src, `${root}/out-f8`, { layers: Q.F8, head: Q.F8 });
+    LlmConvert.convert(fp8Src, `${root}/out-nv4`, { layers: Q.NV4, head: Q.F8, ngrams: 4 });
+    const mF8 = LlmModel.load(`${root}/out-f8`, false);
+    expect(mF8.files.scale > scale - 1.0e-4 && mF8.files.scale < scale + 1.0e-4).toBe(true);
+    const mNv4 = LlmModel.load(`${root}/out-nv4`, false);
+    expect(mNv4.files.scale).toBe(1.0);
+    expect(relativeError(lastLogits(`${root}/out-f8`), refF8Out) < 5.0e-2).toBe(true);
+    // NVFP4's distance from FP8: 0.081 (0.113 with the largest value of a block at the code 4 as well).
+    expect(relativeError(refNv4Out, refF8Out) < 0.09).toBe(true);
+    expect(relativeError(lastLogits(`${root}/out-nv4`), refNv4Out) < 5.0e-2).toBe(true);
+    dir.dispose();
+});

@@ -1,0 +1,711 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Bounded, resumable physical transfer. Raft alone validates and publishes the
+// installed cut; a synchronized chunk offset grants no metadata authority.
+import {READ, WRITE, CREATE, TRUNCATE, NOT_FOUND} from "vok/system";
+import * as Crypto from "vok/crypto";
+import {hexEncode} from "vok/text";
+import {Disk, File, NativePages, ResourceContext, ResourceLease, nativePages} from "@vok/storage/disk";
+import * as Codec from "@vok/storage/codec";
+import * as Raft from "./raft.vok";
+import * as Protocol from "./protocol.vok";
+export const SNAPSHOT_CHUNK_BYTES: i64 = 65536;
+/** Immutable prefixes belonging to the snapshot cut, never live file sizes. */
+export type TransferFile = {path: string; size: i64;};
+// A transfer head (GZS2) and the cursor of an incoming transfer that holds it (GZSI3) are kept on disk while a snapshot installs;
+// a binding (GZPB1) names the page files of an installed image.
+const TRANSFER_MAGIC = b"GZS2";
+const INCOMING_MAGIC = b"GZSI3";
+const BINDING_MAGIC = b"GZPB1";
+/** A transfer identity excludes the RPC serial so the next Raft attempt resumes
+ * the same immutable snapshot, while final acknowledgment keeps the new serial. */
+export function installHead(request: Raft.Install, files: Vec<TransferFile>): bytes {
+    let out = TRANSFER_MAGIC;
+    Codec.writeInt(out, request.term);
+    Codec.writeInt(out, request.leader);
+    Codec.writeInt(out, request.snapshot.index);
+    Codec.writeInt(out, request.snapshot.term);
+    Codec.writeInts(out, request.snapshot.voters);
+    Codec.writeInt(out, request.snapshot.data.length);
+    Codec.writeBlob(out, Crypto.sha256(request.snapshot.data));
+    Codec.writeInt(out, files.length);
+    for (const file of files) { Codec.writeInt(out, file.size); }
+    return out;
+}
+function snapshotPiece(disk: Disk, body: bytes, files: Vec<TransferFile>, offset: i64): bytes throws string {
+    let start: i64 = 0;
+    if (offset < body.length) {
+        let end = offset + SNAPSHOT_CHUNK_BYTES;
+        if (end > body.length) { end = body.length; }
+        return body.slice(offset, end);
+    }
+    start = body.length;
+    for (const source of files) {
+        if (offset >= start && offset - start < source.size) {
+            let count = source.size - (offset - start);
+            if (count > SNAPSHOT_CHUNK_BYTES) { count = SNAPSHOT_CHUNK_BYTES; }
+            let opened: Option<File> = undefined;
+            try { opened = disk.open(source.path, READ); } catch { throw "snapshot prefix source unavailable"; }
+            const file = opened!;
+            let actual: i64 = file.size().valueOr(-1);
+            if (actual < source.size) {
+                file.dispose();
+                throw "snapshot prefix source is incomplete";
+            }
+            let piece: Option<bytes> = file.readExact(offset - start, count).maybe();
+            const closed = file.dispose();
+            if (!closed || piece === undefined) { throw "snapshot prefix source read unconfirmed"; }
+            return piece;
+        }
+        start += source.size;
+    }
+    throw "snapshot offset exceeds source closure";
+}
+export function snapshotStep(
+    pool: Protocol.ConnectionPool,
+    endpoint: Protocol.Endpoint,
+    request: Raft.Install,
+    tenant: string,
+    disk: Disk,
+    files: Vec<TransferFile>
+): bytes throws string {
+    let total = request.snapshot.data.length;
+    if (files.length > 8) { throw "snapshot closure file admission exceeded"; }
+    for (const file of files) {
+        if (file.size < 0 || file.size > 4611686018427387903 - total) {
+            throw "snapshot closure size overflow";
+        }
+        total += file.size;
+    }
+    const head = installHead(request, files);
+    const identity = Crypto.sha256(head);
+    let begin = head;
+    Codec.writeInt(begin, request.serial);
+    const started = pool.call(
+        endpoint, { peer: request.leader, tenant, uid: 0, gid: 0, method: "installBegin", data: begin }
+    );
+    if (!started.ok) { throw started.error; }
+    let opening = Codec.reader(started.data);
+    let offset = opening.int64();
+    if (opening.bad || !opening.done() || offset < 0 || offset > total) {
+        throw "invalid snapshot resume cursor";
+    }
+    while (offset < total) {
+        const data = snapshotPiece(disk, request.snapshot.data, files, offset);
+        const end = offset + data.length;
+        let chunk = b"";
+        Codec.writeBlob(chunk, identity);
+        Codec.writeInt(chunk, offset);
+        Codec.writeBlob(chunk, data);
+        const response = pool.call(
+            endpoint, { peer: request.leader, tenant, uid: 0, gid: 0, method: "installChunk", data: chunk }
+        );
+        if (!response.ok) { throw response.error; }
+        let reader = Codec.reader(response.data);
+        const next = reader.int64();
+        if (reader.bad || !reader.done() || next !== end) {
+            throw "invalid snapshot chunk acknowledgment";
+        }
+        offset = next;
+    }
+    let finish = b"";
+    Codec.writeBlob(finish, identity);
+    Codec.writeInt(finish, request.serial);
+    const installed = pool.call(
+        endpoint, { peer: request.leader, tenant, uid: 0, gid: 0, method: "installFinish", data: finish }
+    );
+    if (!installed.ok) { throw installed.error; }
+    return installed.data;
+}
+export type Part = {path: string; start: i64; size: i64;};
+export type Incoming = {
+    head: bytes;
+    identity: bytes;
+    term: i64;
+    leader: i64;
+    index: i64;
+    snapshotTerm: i64;
+    voters: Vec<i64>;
+    size: i64;
+    digest: bytes;
+    total: i64;
+    parts: Vec<Part>;
+    offset: i64;
+    cursorGeneration: i64;
+    path: string;
+    lease: Option<ResourceLease>;
+};
+/** Positions in the image bind to an independently qualified local file pair. */
+export type Binding = {
+    object: bytes;
+    dataPath: string;
+    indexPath: string;
+    dataEnd: i64;
+    indexEnd: i64;
+    maxPageBytes: i64;
+};
+const STATE = "RAFT-INCOMING";
+function syncedDisk(disk: Disk): bool { try { return disk.sync(); } catch { return false; } }
+function record(disk: Disk, path: string): Option<bytes> throws string {
+    let opened: Option<File> = undefined;
+    try { opened = disk.open(path, READ); } catch (e) {
+        if (e.code === NOT_FOUND) { return undefined; }
+        throw "snapshot record lookup failed";
+    }
+    const file = opened!;
+    let size: i64 = file.size().valueOr(-1);
+    if (size < 1 || size > 8192) {
+        file.dispose();
+        throw "snapshot record admission exceeded";
+    }
+    let wire: Option<bytes> = file.readExact(0, size).maybe();
+    const closed = file.dispose();
+    if (!closed || wire === undefined) { throw "snapshot record read unconfirmed"; }
+    const body = Codec.unseal(wire);
+    if (body === undefined) { throw "snapshot record checksum mismatch"; }
+    return body;
+}
+function publish(disk: Disk, path: string, body: bytes): bool throws string {
+    let wire = body;
+    Codec.seal(wire);
+    let written: i64 = -1;
+    try { written = disk.replaceFile(path, wire); } catch { throw "snapshot record publication failed"; }
+    if (written !== wire.length) { throw "snapshot record short publication"; }
+    if (!syncedDisk(disk)) { throw "snapshot record directory sync unconfirmed"; }
+    const readback = record(disk, path);
+    if (readback === undefined || readback !== body) { throw "snapshot record readback mismatch"; }
+    return true;
+}
+function bindingName(digest: bytes): string { return `NATIVE-ROOT-${hexEncode(digest)}`; }
+function validPath(path: string): bool {
+    return path.byteLength > 0
+        && path.byteLength <= 256
+        && !path.includes("/")
+        && !path.includes("\u0000")
+        && path !== "."
+        && path !== "..";
+}
+function validBinding(value: Binding): bool {
+    return value.object.length === 32
+        && validPath(value.dataPath)
+        && validPath(value.indexPath)
+        && value.dataPath !== value.indexPath
+        && value.dataEnd >= 0
+        && value.indexEnd >= 0
+        && value.dataEnd <= Raft.MAX_POSITION - value.indexEnd
+        && value.maxPageBytes >= 128
+        && value.maxPageBytes <= 1048576;
+}
+export function binding(disk: Disk, digest: bytes): Option<Binding> throws string {
+    if (digest.length !== 32) { throw "snapshot binding requires exact image digest"; }
+    const saved = record(disk, bindingName(digest));
+    if (saved === undefined) { return undefined; }
+    const body = saved;
+    if (body.length < 5 || body.slice(0, 5) !== BINDING_MAGIC) {
+        throw "invalid snapshot page binding format";
+    }
+    let reader = Codec.reader(body);
+    reader.at = 5;
+    const image = reader.blobWithin(32);
+    const object = reader.blobWithin(32);
+    const dataPath = reader.textWithin(256);
+    const indexPath = reader.textWithin(256);
+    const dataEnd = reader.int64();
+    const indexEnd = reader.int64();
+    const maxPageBytes = reader.int64();
+    const value: Binding = { object, dataPath, indexPath, dataEnd, indexEnd, maxPageBytes };
+    if (reader.bad || !reader.done() || image !== digest || !validBinding(value)) {
+        throw "snapshot page binding is malformed";
+    }
+    return value;
+}
+export function bind(disk: Disk, digest: bytes, value: Binding): bool throws string {
+    if (digest.length !== 32 || !validBinding(value)) { throw "invalid snapshot page binding"; }
+    const prior = binding(disk, digest);
+    if (prior !== undefined) {
+        if (prior !== value) { throw "snapshot image already has another physical binding"; }
+        return false;
+    }
+    let body = BINDING_MAGIC;
+    Codec.writeBlob(body, digest);
+    Codec.writeBlob(body, value.object);
+    Codec.writeText(body, value.dataPath);
+    Codec.writeText(body, value.indexPath);
+    Codec.writeInt(body, value.dataEnd);
+    Codec.writeInt(body, value.indexEnd);
+    Codec.writeInt(body, value.maxPageBytes);
+    return publish(disk, bindingName(digest), body);
+}
+export function openBinding(
+    disk: Disk, credits: ResourceContext, value: Binding, cacheBytes: i64, cacheSlots: i64
+): Ref<NativePages> throws string {
+    if (!validBinding(value)) { throw "invalid admitted native page binding"; }
+    for (
+        const source of [
+            ({ path: value.dataPath, size: value.dataEnd } satisfies TransferFile),
+            { path: value.indexPath, size: value.indexEnd }
+        ]
+    ) {
+        let opened: Option<File> = undefined;
+        try { opened = disk.open(source.path, READ); } catch { throw "native snapshot closure file unavailable"; }
+        const file = opened!;
+        let size: i64 = file.size().valueOr(-1);
+        const closed = file.dispose();
+        if (!closed || size < source.size) { throw "native snapshot closure is incomplete"; }
+    }
+    try {
+        return nativePages(
+            disk, credits, value.dataPath, value.indexPath, value.object, value.maxPageBytes, cacheBytes, cacheSlots
+        );
+    } catch { throw "native snapshot page owner admission refused"; }
+}
+function discardFiles(disk: Disk, incoming: Incoming): bool throws string {
+    const bound = binding(disk, incoming.digest);
+    for (const part of incoming.parts) {
+        if (part.start > 0 && bound !== undefined) {
+            const value = bound;
+            if (part.path === value.dataPath || part.path === value.indexPath) { continue; }
+        }
+        try { disk.remove(part.path); } catch (e) {
+            if (e.code !== NOT_FOUND) { throw "snapshot staging removal failed"; }
+        }
+    }
+    return true;
+}
+/** An authenticated bounded backup already owns these bytes. The semantic
+ * decoder certifies their referenced page closure before Raft can install it. */
+export function importPages(
+    disk: Disk, digest: bytes, values: bytes, index: bytes, maxPageBytes: i64
+): Binding throws string {
+    const prior = binding(disk, digest);
+    if (prior !== undefined) {
+        const value = prior;
+        if (value.dataEnd !== values.length || value.indexEnd !== index.length || value.maxPageBytes !== maxPageBytes) {
+            throw "backup page closure differs from its existing binding";
+        }
+        return value;
+    }
+    const name = `IMPORT-PAGES-${hexEncode(digest)}`;
+    const value: Binding = {
+        object: Crypto.sha256(utf8(name)),
+        dataPath: `${name}-values`,
+        indexPath: `${name}-index`,
+        dataEnd: values.length,
+        indexEnd: index.length,
+        maxPageBytes
+    };
+    if (!validBinding(value)) { throw "backup page binding exceeds admission"; }
+    try { publishPair(disk, digest, value, values, index); } catch (e) { discardPair(disk, digest, value); throw e; }
+    return value;
+}
+/** Writes the page pair VALUE of an import and binds it to DIGEST. */
+function publishPair(disk: Disk, digest: bytes, value: Binding, values: bytes, index: bytes): bool throws string {
+    for (
+        const part of [
+            ({ path: value.dataPath, start: 0, size: values.length } satisfies Part),
+            { path: value.indexPath, start: 0, size: index.length }
+        ]
+    ) {
+        let data = index;
+        if (part.path === value.dataPath) { data = values; }
+        let n: i64 = -1;
+        try { n = disk.replaceFile(part.path, data); } catch { throw "backup page file publication failed"; }
+        if (n !== data.length) { throw "backup page file short publication"; }
+    }
+    if (!syncedDisk(disk)) { throw "backup page file directory sync unconfirmed"; }
+    return bind(disk, digest, value);
+}
+/** An import that failed part way leaves no file of its pair and no binding to it (STORAGE-S13): the next import writes
+ * them again, and no binding names a pair that is not whole. */
+function discardPair(disk: Disk, digest: bytes, value: Binding): void {
+    // The binding first: a removal that a crash keeps only in part then leaves files with no binding, never a binding
+    // of files that are gone. A sync that fails changes nothing more: the import fails with its own reason.
+    for (const path of [bindingName(digest), value.dataPath, value.indexPath]) { try { disk.remove(path); } catch {} }
+    try { disk.sync(); } catch {}
+}
+function saved(disk: Disk, incoming: Incoming): bool throws string {
+    let state = INCOMING_MAGIC;
+    Codec.writeBlob(state, incoming.head);
+    Codec.writeInt(state, incoming.offset);
+    Codec.writeInt(state, incoming.cursorGeneration);
+    return publish(disk, STATE, state);
+}
+export function inspect(head: bytes, peer: i64, term: i64, limit: i64): Incoming throws string {
+    if (head.length < 4 || head.slice(0, 4) !== TRANSFER_MAGIC) {
+        throw "invalid snapshot transfer header";
+    }
+    let r = Codec.reader(head);
+    r.at = 4;
+    const epoch = r.int64();
+    const leader = r.int64();
+    const cut = r.int64();
+    const snapshotTerm = r.int64();
+    const count = r.count64(8);
+    let voters: Vec<i64> = [];
+    if (count < 1 || count > 64) { throw "snapshot voter admission exceeded"; }
+    for (const i of range(0, count)) {
+        const id = r.int64();
+        if (id < 1) { throw "invalid snapshot voter"; }
+        for (const old of voters) { if (id === old) { throw "duplicate snapshot voter"; } }
+        voters.push(id);
+    }
+    const size = r.int64();
+    const digest = r.blobWithin(32);
+    const files = r.count64(8);
+    if (
+        r.bad
+            || leader !== peer
+            || epoch < term
+            || epoch < 1
+            || epoch > Raft.MAX_POSITION
+            || cut < 0
+            || cut > Raft.MAX_POSITION
+            || snapshotTerm < 0
+            || snapshotTerm > epoch
+            || size < 1
+            || size > limit
+            || digest.length !== 32
+            || files > 8
+    ) {
+        throw "invalid snapshot transfer authority or size";
+    }
+    const identity = Crypto.sha256(head);
+    const path = `RAFT-INCOMING-${hexEncode(identity)}`;
+    let parts = [({ path, start: 0, size } satisfies Part)];
+    let total = size;
+    for (const i of range(0, files)) {
+        const length = r.int64();
+        if (length < 0 || length > Raft.MAX_POSITION - total) { throw "snapshot closure size overflow"; }
+        parts.push({ path: `${path}-${i+1}`, start: total, size: length });
+        total += length;
+    }
+    if (r.bad || !r.done()) { throw "invalid snapshot closure header"; }
+    return {
+        head,
+        identity,
+        term: epoch,
+        leader,
+        index: cut,
+        snapshotTerm,
+        voters,
+        size,
+        digest,
+        total,
+        parts,
+        offset: 0,
+        cursorGeneration: 0,
+        path,
+        lease: undefined
+    };
+}
+/** The caller owns one transfer reservation and explicit cancellation. A restart
+ * resumes only the exact sealed header/cursor after verifying file bounds. */
+export function begin(
+    disk: Disk, credits: ResourceContext, head: bytes, peer: i64, term: i64, limit: i64
+): Incoming throws string {
+    let checked = inspect(head, peer, term, limit);
+    const lease = reserve(credits, 4096, checked.total);
+    checked.lease = lease;
+    try { return resume(disk, checked); } catch (e) { credits.giveBack(lease); throw e; }
+}
+function reserve(
+    credits: ResourceContext, memory: i64, temporary: i64
+): ResourceLease throws string {
+    try {
+        const lease = credits.reserve(memory, temporary);
+        return lease;
+    } catch (e) {
+        throw `snapshot transfer resource admission refused: ${e.code}`;
+    }
+}
+function currentCursor(disk: Disk, incoming: Incoming): bool throws string {
+    const saved = record(disk, STATE);
+    if (saved === undefined || saved.length < 5 || saved.slice(0, 5) !== INCOMING_MAGIC) {
+        throw "snapshot transfer cursor is absent or malformed";
+    }
+    let reader = Codec.reader(saved);
+    reader.at = 5;
+    const head = reader.blobWithin(4096);
+    const offset = reader.int64();
+    const generation = reader.int64();
+    if (
+        reader.bad
+            || !reader.done()
+            || head !== incoming.head
+            || offset !== incoming.offset
+            || generation !== incoming.cursorGeneration
+    ) {
+        throw "snapshot transfer cursor belongs to another owner";
+    }
+    return true;
+}
+function resume(disk: Disk, incoming: Incoming): Incoming throws string {
+    let result = incoming;
+    result.cursorGeneration = 1;
+    const cursor = record(disk, STATE);
+    if (cursor !== undefined) {
+        const body = cursor;
+        if (body.length < 5 || body.slice(0, 5) !== INCOMING_MAGIC) {
+            throw "invalid snapshot cursor format";
+        }
+        let reader = Codec.reader(body);
+        reader.at = 5;
+        const old = reader.blobWithin(4096);
+        const offset = reader.int64();
+        const generation = reader.int64();
+        if (generation < 1 || generation >= Raft.MAX_POSITION) {
+            throw "snapshot cursor generation exhausted or malformed";
+        }
+        result.cursorGeneration = generation + 1;
+        if (reader.bad || !reader.done()) { throw "invalid snapshot cursor"; }
+        if (old === incoming.head) {
+            if (offset < 0 || offset > incoming.total) {
+                throw "snapshot cursor exceeds admitted closure";
+            }
+            result.offset = offset;
+        } else {
+            let oldReader = Codec.reader(old);
+            oldReader.at = 12;
+            const oldLeader = oldReader.int64();
+            discardFiles(disk, inspect(old, oldLeader, 0, 33554432));
+            if (!syncedDisk(disk)) { throw "retired snapshot cleanup sync unconfirmed"; }
+        }
+    }
+    // A published COW pair must never be truncated after an installation crash.
+    const published = binding(disk, result.digest);
+    if (published !== undefined) {
+        const value = published;
+        for (const part of result.parts) {
+            if (part.path === value.dataPath || part.path === value.indexPath) {
+                if (result.offset !== result.total) {
+                    throw "bound snapshot staging pair has an incomplete cursor";
+                }
+                saved(disk, result);
+                return result;
+            }
+        }
+    }
+    for (const part of result.parts) {
+        let confirmed: i64 = 0;
+        if (result.offset > part.start) {
+            confirmed = result.offset - part.start;
+            if (confirmed > part.size) { confirmed = part.size; }
+        }
+        let mode = WRITE | CREATE;
+        if (confirmed === 0) { mode |= TRUNCATE; }
+        let opened: Option<File> = undefined;
+        try { opened = disk.open(part.path, mode); } catch { throw "snapshot staging file unavailable"; }
+        const file = opened!;
+        let actual: i64 = file.size().valueOr(-1);
+        if (actual < confirmed) {
+            file.dispose();
+            throw "snapshot staging is shorter than confirmed cursor";
+        }
+        try { file.truncateExact(confirmed); } catch {
+            file.dispose();
+            throw "snapshot staging tail truncation failed";
+        }
+        let synced = file.sync().valueOr(false);
+        const closed = file.dispose();
+        if (!closed || !synced) { throw "snapshot staging sync unconfirmed"; }
+    }
+    saved(disk, result);
+    return result;
+}
+export function Incoming.chunk(
+    self: mut Incoming, disk: Disk, credits: ResourceContext, identity: bytes, offset: i64, data: bytes
+): i64 throws string {
+    if (
+        self.lease === undefined || !credits.valid(self.lease!) || data.length < 1 || data.length > SNAPSHOT_CHUNK_BYTES
+    ) {
+        throw "snapshot chunk lacks issued transfer admission";
+    }
+    const scratch = reserve(credits, data.length * 4 + 8192, 0);
+    try {
+        return self.writeChunk(disk, identity, offset, data);
+    } finally {
+        credits.giveBack(scratch);
+    }
+}
+function Incoming.writeChunk(
+    self: mut Incoming, disk: Disk, identity: bytes, offset: i64, data: bytes
+): i64 throws string {
+    currentCursor(disk, self);
+    if (
+        !Crypto.equal(identity, self.identity)
+            || offset < 0
+            || offset > self.offset
+            || data.length > self.total - offset
+    ) {
+        throw "invalid snapshot transfer piece";
+    }
+    let target: Part | undefined = undefined;
+    for (const part of self.parts) {
+        if (offset >= part.start && offset - part.start < part.size) { target = part; break; }
+    }
+    if (target === undefined || data.length > target.size - (offset - target.start)) {
+        throw "snapshot chunk crosses a closure file boundary";
+    }
+    const selected = target;
+    const localOffset = offset - selected.start;
+    let opened: Option<File> = undefined;
+    try { opened = disk.open(selected.path, READ | WRITE); } catch { throw "snapshot staging file unavailable"; }
+    const file = opened!;
+    if (offset < self.offset) {
+        if (data.length > self.offset - offset) {
+            file.dispose();
+            throw "snapshot retransmission overlaps unconfirmed bytes";
+        }
+        let previous: Option<bytes> = file.readExact(localOffset, data.length).maybe();
+        const closed = file.dispose();
+        if (!closed || previous === undefined || previous !== data) {
+            throw "snapshot retransmission differs from confirmed bytes";
+        }
+        return self.offset;
+    }
+    let preceding: i64 = file.size().valueOr(-1);
+    if (preceding < localOffset) {
+        file.dispose();
+        throw "snapshot confirmed prefix or tail truncation unconfirmed";
+    }
+    try { file.truncateExact(localOffset); } catch {
+        file.dispose();
+        throw "snapshot confirmed prefix or tail truncation unconfirmed";
+    }
+    try { file.writeExact(localOffset, data); } catch {
+        file.dispose();
+        throw "snapshot staging write failed";
+    }
+    let verified: Option<bytes> = file.readExact(localOffset, data.length).maybe();
+    let actual: i64 = file.size().valueOr(-1);
+    let synced = file.sync().valueOr(false);
+    const closed = file.dispose();
+    if (
+        !closed
+            || verified === undefined
+            || verified !== data
+            || actual !== localOffset + data.length
+            || !synced
+    ) {
+        throw "snapshot staging sync or readback unconfirmed";
+    }
+    let candidate = self;
+    candidate.offset += data.length;
+    saved(disk, candidate);
+    self = candidate;
+    return self.offset;
+}
+export function Incoming.read(self: Incoming, disk: Disk): bytes throws string {
+    // A stale copy (an older cursor generation) never reads files that the current owner writes.
+    currentCursor(disk, self);
+    if (self.offset !== self.total) { throw "snapshot transfer remains incomplete"; }
+    for (const part of self.parts) {
+        let opened: Option<File> = undefined;
+        try { opened = disk.open(part.path, READ); } catch { throw "snapshot staging closure unavailable"; }
+        const file = opened!;
+        let size: i64 = file.size().valueOr(-1);
+        const closed = file.dispose();
+        if (!closed || size !== part.size) { throw "snapshot staging closure length mismatch"; }
+    }
+    let opened: Option<File> = undefined;
+    try { opened = disk.open(self.path, READ); } catch { throw "snapshot body unavailable"; }
+    const file = opened!;
+    let body: Option<bytes> = file.readExact(0, self.size).maybe();
+    const closed = file.dispose();
+    if (!closed || body === undefined) { throw "snapshot body read unconfirmed"; }
+    if (!Crypto.equal(Crypto.sha256(body), self.digest)) { throw "snapshot transfer digest mismatch"; }
+    return body;
+}
+export function Incoming.close(self: Incoming, disk: Disk, credits: ResourceContext): bool throws string {
+    if (self.lease === undefined || !credits.valid(self.lease!)) {
+        throw "snapshot transfer lease is retired or foreign";
+    }
+    // A stale transfer must never remove a replacement transfer's common cursor.
+    // With no cursor, another owner closed the transfer: release this lease and remove no file.
+    let opened: Option<File> = undefined;
+    try { opened = disk.open(STATE, READ); } catch (error) {
+        if (error.code !== NOT_FOUND) { throw "snapshot cursor lookup failed during cleanup"; }
+        try { credits.release(self.lease!); } catch { throw "snapshot transfer lease release failed"; }
+        return false;
+    }
+    const file = opened!;
+    let length: i64 = file.size().valueOr(-1);
+    if (length < 1 || length > 8192) {
+        file.dispose();
+        throw "snapshot cleanup cursor admission exceeded";
+    }
+    let wire: Option<bytes> = file.readExact(0, length).maybe();
+    const closed = file.dispose();
+    if (!closed || wire === undefined) { throw "snapshot cleanup cursor read unconfirmed"; }
+    const body = Codec.unseal(wire);
+    if (body === undefined || body.length < 5 || body.slice(0, 5) !== INCOMING_MAGIC) {
+        throw "snapshot cleanup cursor corrupt";
+    }
+    let reader = Codec.reader(body);
+    reader.at = 5;
+    const head = reader.blobWithin(4096);
+    const offset = reader.int64();
+    const generation = reader.int64();
+    if (
+        reader.bad
+            || !reader.done()
+            || head !== self.head
+            || offset !== self.offset
+            || generation !== self.cursorGeneration
+    ) {
+        throw "snapshot cleanup cursor belongs to another transfer";
+    }
+    discardFiles(disk, self);
+    try { disk.remove(STATE); } catch (e) { if (e.code !== NOT_FOUND) { throw "snapshot cursor removal failed"; } }
+    let synced = false;
+    try { synced = disk.sync(); } catch { throw "snapshot cleanup sync failed"; }
+    if (!synced) { throw "snapshot cleanup sync refused"; }
+    try { return credits.release(self.lease!); } catch { throw "snapshot transfer lease release failed"; }
+}
+/** The page files of a node's images: a page owner's (Volume.freshPages), an imported backup's and an installed
+ * transfer's, and the semantic body of a transfer. */
+function pageArena(name: string): bool {
+    return (name.startsWith("FS-PAGES-") || name.startsWith("IMPORT-PAGES-"))
+        && (name.endsWith("-values") || name.endsWith("-index"))
+        || (name.startsWith("RAFT-INCOMING-") && name.byteLength > 14);
+}
+/** Removes the page files and bindings that no image of KEEP (digests of images) names and that LIVE (the paths of
+ * the open page owner) does not hold, except the files of a transfer still incoming (STORAGE-F06-11). An image the
+ * node no longer has (a compacted base, a transfer that ended) holds no space: a page compaction or an install leaves
+ * the old pages, and a crash leaves those of a step it did not finish. The number of files removed. */
+export function retire(disk: Disk, keep: Vec<bytes>, live: Vec<string>): i64 throws string {
+    let held = new Set<string>();
+    let bound = new Set<string>();
+    for (const path of live) { held.add(path); }
+    for (const digest of keep) {
+        bound.add(bindingName(digest));
+        const value = binding(disk, digest);
+        if (value !== undefined) { held.add(value.dataPath); held.add(value.indexPath); }
+    }
+    let incoming = "";
+    const cursor = record(disk, STATE);
+    if (cursor !== undefined && cursor.length > 5 && cursor.slice(0, 5) === INCOMING_MAGIC) {
+        let reader = Codec.reader(cursor);
+        reader.at = 5;
+        const head = reader.blobWithin(4096);
+        if (reader.bad) { throw "snapshot transfer cursor is malformed"; }
+        incoming = `${STATE}-${hexEncode(Crypto.sha256(head))}`;
+    }
+    let names: Vec<string> = [];
+    try { const listed = disk.list(""); names = listed; } catch { throw "native page directory listing failed"; }
+    let removed: i64 = 0;
+    for (const name of names) {
+        let unused = false;
+        if (name.startsWith("NATIVE-ROOT-")) { unused = !bound.has(name); }
+        else if (pageArena(name)) {
+            unused = !held.has(name) && (incoming === "" || !(name === incoming || name.startsWith(`${incoming}-`)));
+        }
+        if (!unused) { continue; }
+        try { disk.remove(name); removed += 1; } catch (error) {
+            if (error.code !== NOT_FOUND) { throw "unused native page file removal failed"; }
+        }
+    }
+    if (removed > 0 && !syncedDisk(disk)) { throw "unused native page removal sync unconfirmed"; }
+    return removed;
+}

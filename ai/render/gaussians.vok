@@ -1,0 +1,693 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/render/gaussians: 3D Gaussians drawn to a picture, as 3D Gaussian Splatting (Kerbl et al., 2023) describes:
+// each Gaussian projected to a 2D one, its 16 x 16 pixel tiles listed, the list sorted by tile then depth, and each
+// tile's pixels blended front to back. All in Tile, so the CPU and a GPU give the same picture; a frame reads its
+// camera from a tensor, so a moving camera compiles nothing. A frame's gradient against its Gaussians and camera
+// replays the same steps backward (@vok/ai/render/fit fits Gaussians with it).
+import * as Math from "vok/math";
+import * as Ply from "vok/ply";
+import {SPLAT, SH0} from "vok/meshdraw";
+import {point3, rotate} from "vok/geometry";
+import {Gpu} from "@vok/hw/gpu";
+import * as Tile from "../tile/ir.vok";
+import {kernel, room, each, eachRun, ELEMENTS} from "../tile/launch.vok";
+import {Tensor, fromData} from "../tensor/storage.vok";
+import * as TensorCore from "../tensor/core.vok";
+import {exclusiveSum, sortBy} from "../tensor/sort.vok";
+
+/** The values of a Gaussian whose colors have spherical harmonics up to degree d: vok/meshdraw's SPLAT, then the
+ * other (d + 1)^2 - 1 coefficients of each of r, g and b (a 3DGS PLY file's f_rest order). */
+export function splatWidth(d: i64): i64 { return SPLAT + 3 * ((d + 1) * (d + 1) - 1); }
+/** The degree of the colors of splats `width` wide. */
+function degreeOf(width: i64): i64 {
+    for (const d of range(0, 4)) { if (splatWidth(d) === width) { return d; } }
+    assert(false); return 0;
+}
+/** A camera tensor ([1, CAMERA]): the world-to-camera rotation (9, by rows) and translation (3), then fx, fy, cx, cy
+ * in pixels. The camera looks along +z with x right and y down. */
+export const CAMERA: i64 = 16;
+/** The side of a pixel tile. */
+const TILE: i64 = 16;
+/** Gaussians (or listed entries) one program takes. */
+const GROUP: i64 = 128;
+/** A projected Gaussian's values: u, v, the inverse 2D covariance (a, b, c), opacity, r, g, b, depth. */
+const PROJECTED: i64 = 10;
+/** Depth keys: 2^20 steps of 1/4096 of a unit. */
+const DEPTH_BITS: i64 = 20;
+
+/** How a Gaussian becomes pixels: Gaussians nearer than `near` are not drawn, `blur` (pixels squared) is added to each
+ * 2D covariance, and `antialiased` scales the opacity by the square root of the covariance's determinant before over
+ * after the blur (Mip-Splatting; gsplat's "antialiased"), so a small Gaussian does not grow brighter. */
+export type Raster = { near: f64; blur: f64; antialiased: bool; };
+/** 3D Gaussian Splatting's own: near 0.2, blur 0.3, no antialiasing. */
+export function classic(): Raster { return { near: 0.2, blur: 0.3, antialiased: false }; }
+/** The (Gaussian, tile) entries a frame lists at most, by default, for each Gaussian. */
+export const ENTRIES: i64 = 16;
+/** A frame drawn (drawn) with what its gradient (Drawn.gradient) reads again: the picture, how much of the background
+ * shows through each pixel ([height width, 1], 1 where no Gaussian covers it), each Gaussian's projected
+ * values, the Gaussians' depth order (places) with each place's first entry and count, the entries' total, each
+ * entry's Gaussian (by its place in the list as made), the entries in the order of their tiles, and each tile's
+ * first, and the chunks of entries each tile took. */
+export type Drawn = {
+    picture: Tensor; open: Tensor;
+    _projected: Tensor; _order: Tensor; _offsets: Tensor; _counts: Tensor; _total: Tensor; _gaussians: Tensor; _entries: Tensor;
+    _starts: Tensor; _chunks: Tensor; _width: i64; _height: i64; _capacity: i64;
+};
+/** The picture ([height width, 3] F32 rows of r, g, b from 0, top row first) of `splats` seen by `camera`, over
+ * `background` (r, g, b). A frame lists at most `capacity` (Gaussian, tile) entries (ENTRIES a Gaussian when 0, below
+ * 2^24), nearest Gaussians first: past it, the farthest are not drawn. The Gaussians are sorted by depth, then the
+ * entries by tile alone (stable, so each tile's stay nearest first); only the listed entries are sorted, their
+ * count read on the GPU. Nothing waits for the GPU and every size is fixed by the arguments, so a frame can be
+ * recorded (Gpu.record) and replayed with new splats and camera values. */
+export function render(
+    splats: Tensor, camera: Tensor, width: i64, height: i64, background: Vec<f64>, capacity: i64 = 0, raster: Raster = classic()
+): Tensor {
+    return drawn(splats, camera, width, height, background, capacity, raster).picture;
+}
+/** render's frame, kept for its gradient. */
+export function drawn(
+    splats: Tensor, camera: Tensor, width: i64, height: i64, background: Vec<f64>, capacity: i64 = 0, raster: Raster = classic()
+): Drawn {
+    const n = splats.shape[0];
+    const tilesX = Tile.cdiv(width, TILE); const tilesY = Tile.cdiv(height, TILE); const tiles = tilesX * tilesY;
+    const sizes = [f64(width), f64(height), f64(tilesX), f64(tilesY)];
+    const m = capacity > 0 ? capacity : ENTRIES * n;
+    assert(m < (1 << 24));
+    if (n === 0 || m === 0) {
+        const made = BLEND.run([tiles], [room(splats, [width * height, 3]), room(splats, [tiles + 1, 1]), room(splats, [1, 1]),
+            room(splats, [1, PROJECTED]), room(splats, [1, 1]), room(splats, [1, 1]), room(splats, [width * height, 1])],
+            [f64(width), f64(height), f64(tilesX), 0].concat(background.slice(0, 3)));
+        const none = room(splats, [1, 1]);
+        return { picture: made[0], open: made[1], _projected: none, _order: none, _offsets: none, _counts: none, _total: none, _gaussians: none,
+            _entries: none, _starts: none, _chunks: none, _width: width, _height: height, _capacity: 0 };
+    }
+    const made = PROJECT.run([Tile.cdiv(n, GROUP)],
+        [room(splats, [n, PROJECTED]), room(splats, [n, 4]), room(splats, [n, 1]), splats, camera, room(splats, [n, 1]), room(splats, [n, 1])],
+        sizes.concat(rasterValues(splats, raster)));
+    const order = sortBy([made[3]], [DEPTH_BITS], made[4])[1];
+    const counts = made[2].takeAt(order); const offsets = exclusiveSum(counts);
+    const total = TOTAL.run([1], [room(splats, [1, 1]), offsets, counts], [f64(m)])[0];
+    const listed = EMIT.run([Tile.cdiv(m, GROUP)],
+        [room(splats, [m, 1]), room(splats, [m, 1]), room(splats, [m, 1]), offsets, made[1], order, total], [f64(tilesX)]);
+    const sorted = sortBy([listed[0]], [bits(tiles)], listed[2], total);
+    const starts = STARTS.run([Tile.cdiv(tiles + 1, GROUP)], [room(splats, [tiles + 1, 1]), sorted[0], total])[0];
+    const blended = BLEND.run([tiles], [room(splats, [width * height, 3]), starts, sorted[1], made[0], listed[1], room(splats, [tiles, 1]),
+        room(splats, [width * height, 1])],
+        [f64(width), f64(height), f64(tilesX), 1].concat(background.slice(0, 3)));
+    const picture = blended[0];
+    return { picture: picture, open: blended[2], _projected: made[0], _order: order, _offsets: offsets, _counts: counts, _total: total,
+        _gaussians: listed[1], _entries: sorted[1], _starts: starts, _chunks: blended[1], _width: width, _height: height, _capacity: m };
+}
+/** The values PROJECT and PROJECT_BACK read after the picture's sizes: the colors' degree and the raster's. */
+function rasterValues(splats: Tensor, raster: Raster): Vec<f64> {
+    return [f64(degreeOf(splats.shape[1])), raster.near, raster.blur, raster.antialiased ? 1 : 0, f64(splats.shape[1])];
+}
+/** The gradient of a loss of a drawn frame: of its splats ([n, width], as they are) and of its camera ([1, CAMERA]). */
+export type Gradient = { splats: Tensor; camera: Tensor; };
+/** The gradient of a loss against the splats and camera this frame was drawn of (with this raster), from its gradient
+ * against the picture (`dpicture`, the picture's shape). The blend is replayed front to back: an entry's share of the
+ * color behind it is what the picture holds past the colors before it, so nothing is kept a pixel. Each entry's
+ * gradient is summed over its tile's pixels and then over the Gaussian's entries, so the sums take no atomic adds and
+ * do not depend on timing. Left out: a color's change with its direction from the camera. */
+export function Drawn.gradient(self: Drawn, splats: Tensor, camera: Tensor, dpicture: Tensor, raster: Raster = classic()): Gradient {
+    const n = splats.shape[0];
+    if (n === 0 || self._capacity === 0) { return { splats: splats.filled(splats.shape, 0), camera: camera.filled(camera.shape, 0) }; }
+    const tilesX = Tile.cdiv(self._width, TILE); const tiles = tilesX * Tile.cdiv(self._height, TILE);
+    const rows = BLEND_BACK.run([tiles], [room(splats, [self._capacity, ENTRY_GRADS]), self._starts, self._entries, self._projected,
+        self._gaussians, self.picture, dpicture, self._chunks], [f64(self._width), f64(self._height), f64(tilesX)])[0];
+    const groups = Tile.cdiv(n, GROUP);
+    const projected = GATHER.run([groups], [room(splats, [n, ENTRY_GRADS]), rows, self._order, self._offsets, self._counts, self._total])[0];
+    const out = PROJECT_BACK.run([groups], [room(splats, splats.shape), room(splats, [groups, CAMERA]), splats, camera, projected],
+        [f64(self._width), f64(self._height), 0, 0].concat(rasterValues(splats, raster)));
+    return { splats: out[0], camera: out[1].sumTo([1, CAMERA]) };
+}
+/** The halvings of a binary search: enough for any count below 2^24 (a count is a kernel argument, not a trace key,
+ * so a new count each frame compiles nothing). */
+const HALVINGS: i64 = 25;
+/** The bits a sort key needs for values below n. */
+function bits(n: i64): i64 { let s: i64 = 1; while ((1 << s) < n) { s += 1; } return s; }
+/** Entries in the pixels' blend turns taken between two looks at whether any pixel still takes more. */
+const CHUNK: i64 = 32;
+
+/** A group's Gaussians as a camera sees them: what PROJECT writes, and what PROJECT_BACK reads again. */
+type Projection = {
+    seen: Tile.Tile; centre: Vec<Tile.Tile>; R: Vec<Tile.Tile>; t: Vec<Tile.Tile>; depth: Tile.Tile;
+    fx: Tile.Tile; fy: Tile.Tile; inX: Tile.Tile; inY: Tile.Tile; ux: Tile.Tile; uy: Tile.Tile; J: Vec<Tile.Tile>;
+    q: Vec<Tile.Tile>; norm: Tile.Tile; M: Vec<Tile.Tile>; s2: Vec<Tile.Tile>; RM: Vec<Tile.Tile>; cov: Vec<Tile.Tile>;
+    A0: Tile.Tile; B: Tile.Tile; C0: Tile.Tile; A: Tile.Tile; C: Tile.Tile; det: Tile.Tile; bare: Tile.Tile; kept: Tile.Tile;
+    sigmoid: Tile.Tile; u: Tile.Tile; v: Tile.Tile; basis: Vec<Tile.Tile>; colors: Vec<Tile.Tile>;
+};
+/** Gaussians (`col`, their columns; `live`, those that are there) seen by the camera CAM, with the picture's sizes and
+ * the raster's values in a (rasterValues): the center in camera space, the 2D covariance (the projection's Jacobian
+ * at the center, its x and y kept within 1.3 times the view's half width, as 3DGS), the opacity and the colors. */
+function projection(p: Tile.Program, a: Vec<f64>, col: (c: i64) => Tile.Tile, CAM: Tile.In, live: Tile.Tile): Projection {
+    const width = a[0]; const height = a[1]; const z = p.int(0); const two = p.k(2);
+    const cam = (c: i64): Tile.Tile => CAM.window([z, p.int(c)]);
+    let R: Vec<Tile.Tile> = []; for (const i of range(0, 9)) { R.push(cam(i)); }
+    const T = [cam(9), cam(10), cam(11)];
+    const centre = [col(0), col(1), col(2)];
+    let t: Vec<Tile.Tile> = [];
+    for (const r of range(0, 3)) { t.push(R[3 * r].mul(centre[0]).add(R[3 * r + 1].mul(centre[1])).add(R[3 * r + 2].mul(centre[2])).add(T[r])); }
+    const fx = cam(12); const fy = cam(13);
+    // The rotation from the quaternion, and the 3D covariance M diag(s^2) Mᵀ; in camera space (R M) diag(s^2) (R M)ᵀ.
+    const norm = col(6).mul(col(6)).add(col(7).mul(col(7))).add(col(8).mul(col(8))).add(col(9).mul(col(9))).maximum(p.k(1.0e-12)).rsqrt();
+    const q = [col(6).mul(norm), col(7).mul(norm), col(8).mul(norm), col(9).mul(norm)];
+    const M = rotation(p, q);
+    const s2 = [col(3).mul(two).exp(), col(4).mul(two).exp(), col(5).mul(two).exp()];
+    let RM: Vec<Tile.Tile> = [];
+    for (const i of range(0, 3)) {
+        for (const j of range(0, 3)) { RM.push(R[3 * i].mul(M[j]).add(R[3 * i + 1].mul(M[3 + j])).add(R[3 * i + 2].mul(M[6 + j]))); }
+    }
+    const covOf = (i: i64, j: i64): Tile.Tile =>
+        RM[3 * i].mul(RM[3 * j]).mul(s2[0]).add(RM[3 * i + 1].mul(RM[3 * j + 1]).mul(s2[1])).add(RM[3 * i + 2].mul(RM[3 * j + 2]).mul(s2[2]));
+    // 00, 01, 02, 11, 12, 22.
+    const cov = [covOf(0, 0), covOf(0, 1), covOf(0, 2), covOf(1, 1), covOf(1, 2), covOf(2, 2)];
+    const depth = t[2].maximum(p.k(1.0e-6));
+    const lx = p.k(width * 0.65).div(fx).mul(depth); const ly = p.k(height * 0.65).div(fy).mul(depth);
+    const ux = t[0].maximum(lx.neg()).minimum(lx); const uy = t[1].maximum(ly.neg()).minimum(ly);
+    const J = [fx.div(depth), fx.mul(ux).div(depth.mul(depth)).neg(), fy.div(depth), fy.mul(uy).div(depth.mul(depth)).neg()];
+    const A0 = J[0].mul(J[0]).mul(cov[0]).add(two.mul(J[0]).mul(J[1]).mul(cov[2])).add(J[1].mul(J[1]).mul(cov[5]));
+    const B = J[0].mul(J[2]).mul(cov[1]).add(J[0].mul(J[3]).mul(cov[2])).add(J[1].mul(J[2]).mul(cov[4])).add(J[1].mul(J[3]).mul(cov[5]));
+    const C0 = J[2].mul(J[2]).mul(cov[3]).add(two.mul(J[2]).mul(J[3]).mul(cov[4])).add(J[3].mul(J[3]).mul(cov[5]));
+    const blur = p.k(a[6]); const bare = A0.mul(C0).sub(B.mul(B));
+    const A = A0.add(blur); const C = C0.add(blur);
+    const det = A.mul(C).sub(B.mul(B));
+    const kept = a[7] > 0 ? bare.maximum(p.k(0)).div(det.maximum(p.k(1.0e-30))).sqrt() : p.k(1);
+    const basis = harmonics(p, i64(a[4]), centre, R, T);
+    return {
+        seen: live.and(t[2].gt(p.k(a[5]))).and(det.gt(p.k(0))), centre: centre, R: R, t: t, depth: depth, fx: fx, fy: fy,
+        inX: t[0].gt(lx.neg()).and(t[0].lt(lx)), inY: t[1].gt(ly.neg()).and(t[1].lt(ly)), ux: ux, uy: uy, J: J,
+        q: q, norm: norm, M: M, s2: s2, RM: RM, cov: cov, A0: A0, B: B, C0: C0, A: A, C: C, det: det, bare: bare, kept: kept,
+        sigmoid: col(10).sigmoid(), u: fx.mul(t[0]).div(depth).add(cam(14)), v: fy.mul(t[1]).div(depth).add(cam(15)),
+        basis: basis, colors: shaded(col, basis)
+    };
+}
+/** Program g: Gaussians GROUP g.. projected (their PROJECTED values), their tile rectangles (x0, y0, x1, y1:
+ * tiles x0 to x1 - 1 and y0 to y1 - 1) and how many tiles they cover (0 for one behind the camera). */
+const PROJECT = kernel((p, a): void => {
+    const tilesX = a[2]; const tilesY = a[3];
+    const first = p.id(0).mul(p.int(GROUP)); const z = p.int(0); const one = p.k(1);
+    const S = p.read(3, [GROUP, 1]);
+    const live = p.iota([GROUP, 1], 0, Tile.I64).add(first.value(Tile.I64)).lt(S.dim(0).value(Tile.I64));
+    const col = (c: i64): Tile.Tile => live.select(S.window([first, p.int(c)]), p.k(0));
+    const g = projection(p, a, col, p.read(4, [1, 1]), live);
+    const inv = g.seen.select(one.div(g.det), p.k(0));
+    const mid = g.A.add(g.C).mul(p.k(0.5));
+    const radius = mid.mul(mid).sub(g.det).maximum(p.k(0.1)).sqrt().add(mid).sqrt().mul(p.k(3)).neg().floor().neg();
+    const tile = p.k(f64(TILE));
+    const x0 = g.u.sub(radius).div(tile).floor().maximum(p.k(0)).minimum(p.k(tilesX));
+    const x1 = g.u.add(radius).div(tile).floor().add(one).maximum(p.k(0)).minimum(p.k(tilesX));
+    const y0 = g.v.sub(radius).div(tile).floor().maximum(p.k(0)).minimum(p.k(tilesY));
+    const y1 = g.v.add(radius).div(tile).floor().add(one).maximum(p.k(0)).minimum(p.k(tilesY));
+    const count = g.seen.select(x1.sub(x0).mul(y1.sub(y0)), p.k(0));
+    const projected = p.write(0, [GROUP, 1]); const rects = p.write(1, [GROUP, 1]);
+    let values = [g.u, g.v, g.C.mul(inv), g.B.neg().mul(inv), g.A.mul(inv), g.sigmoid.mul(g.kept)];
+    for (const c of range(0, 3)) { values.push(g.colors[c].add(p.k(0.5)).maximum(p.k(0))); }
+    values.push(g.t[2]);
+    for (const c of range(0, PROJECTED)) { projected.putWindow(values[c], [first, p.int(c)]); }
+    const rect = [x0, y0, x1, y1];
+    for (const c of range(0, 4)) { rects.putWindow(rect[c], [first, p.int(c)]); }
+    p.write(2, [GROUP, 1]).putWindow(count, [first, z]);
+    p.write(5, [GROUP, 1]).putWindow(g.t[2].mul(p.k(4096)).floor().maximum(p.k(0)).minimum(p.k(f64((1 << DEPTH_BITS) - 1))), [first, z]);
+    p.write(6, [GROUP, 1]).putWindow(p.iota([GROUP, 1], 0, Tile.I64).add(first.value(Tile.I64)).to(Tile.F32), [first, z]);
+});
+/** Program g: the gradient of Gaussians GROUP g.. (output 0, their splats' columns) from that of their projected
+ * values (input 4: u, v, the inverse covariance's a, b and c, opacity, r, g, b), by the chain rule through
+ * projection; and the camera's (output 1, a row of CAMERA values for the group). A Gaussian not drawn takes none. */
+const PROJECT_BACK = kernel((p, a): void => {
+    const first = p.id(0).mul(p.int(GROUP)); const zero = p.k(0); const one = p.k(1); const two = p.k(2); const half = p.k(0.5);
+    const S = p.read(2, [GROUP, 1]); const D = p.read(4, [GROUP, 1]);
+    const live = p.iota([GROUP, 1], 0, Tile.I64).add(first.value(Tile.I64)).lt(S.dim(0).value(Tile.I64));
+    const col = (c: i64): Tile.Tile => live.select(S.window([first, p.int(c)]), zero);
+    const g = projection(p, a, col, p.read(3, [1, 1]), live);
+    const d = (c: i64): Tile.Tile => g.seen.select(D.window([first, p.int(c)]), zero);
+    const width = i64(a[8]); let out: Vec<Tile.Tile> = []; for (const c of range(0, width)) { out.push(zero); }
+    // Colors (each clamped at 0) and opacity.
+    const rest = g.basis.length - 1;
+    for (const c of range(0, 3)) {
+        const gc = g.colors[c].add(half).gt(zero).select(d(6 + c), zero);
+        out[11 + c] = gc.mul(g.basis[0]);
+        for (const k of range(0, rest)) { out[SPLAT + c * rest + k] = gc.mul(g.basis[1 + k]); }
+    }
+    out[10] = d(5).mul(g.kept).mul(g.sigmoid).mul(one.sub(g.sigmoid));
+    // The inverse covariance [[a, b], [b, c]] = Σ⁻¹: dΣ = -Σ⁻¹ G Σ⁻¹ (G with b's gradient halved off the diagonal).
+    const inv = one.div(g.det);
+    const ca = g.C.mul(inv); const cb = g.B.neg().mul(inv); const cc = g.A.mul(inv);
+    const ga = d(2); const gb = d(3).mul(half); const gcc = d(4);
+    const X00 = ca.mul(ga).add(cb.mul(gb)); const X01 = ca.mul(gb).add(cb.mul(gcc));
+    const X10 = cb.mul(ga).add(cc.mul(gb)); const X11 = cb.mul(gb).add(cc.mul(gcc));
+    let gA = X00.mul(ca).add(X01.mul(cb)).neg();
+    let gC = X10.mul(cb).add(X11.mul(cc)).neg();
+    let gB = X00.mul(cb).add(X01.mul(cc)).add(X10.mul(ca)).add(X11.mul(cb)).neg();
+    if (a[7] > 0) {
+        // kept = sqrt(bare / det): bare = A0 C0 - B², det = A C - B².
+        const gk = d(5).mul(g.sigmoid);
+        const kb = g.kept.mul(half).div(g.bare.maximum(p.k(1.0e-30))); const kd = g.kept.mul(half).div(g.det).neg();
+        gA = gA.add(gk.mul(kb.mul(g.C0).add(kd.mul(g.C))));
+        gC = gC.add(gk.mul(kb.mul(g.A0).add(kd.mul(g.A))));
+        gB = gB.add(gk.mul(kb.add(kd)).mul(g.B).mul(p.k(-2)));
+    }
+    // The 2D covariance J Σc Jᵀ: to the Jacobian and to the camera-space covariance Σc.
+    const j00 = g.J[0]; const j02 = g.J[1]; const j11 = g.J[2]; const j12 = g.J[3]; const c = g.cov;
+    const gj00 = two.mul(gA).mul(j00.mul(c[0]).add(j02.mul(c[2]))).add(gB.mul(j11.mul(c[1]).add(j12.mul(c[2]))));
+    const gj02 = two.mul(gA).mul(j00.mul(c[2]).add(j02.mul(c[5]))).add(gB.mul(j11.mul(c[4]).add(j12.mul(c[5]))));
+    const gj11 = two.mul(gC).mul(j11.mul(c[3]).add(j12.mul(c[4]))).add(gB.mul(j00.mul(c[1]).add(j02.mul(c[4]))));
+    const gj12 = two.mul(gC).mul(j11.mul(c[4]).add(j12.mul(c[5]))).add(gB.mul(j00.mul(c[2]).add(j02.mul(c[5]))));
+    // Σc's gradient as a symmetric matrix (each value off the diagonal counts in two places).
+    const g01 = gB.mul(j00).mul(j11).mul(half);
+    const g02 = gA.mul(j00).mul(j02).add(gB.mul(j00).mul(j12).mul(half));
+    const g12 = gB.mul(j02).mul(j11).mul(half).add(gC.mul(j11).mul(j12));
+    const gS = [gA.mul(j00).mul(j00), g01, g02, g01, gC.mul(j11).mul(j11), g12,
+        g02, g12, gA.mul(j02).mul(j02).add(gB.mul(j02).mul(j12)).add(gC.mul(j12).mul(j12))];
+    // Σc = RM diag(s²) RMᵀ: H = gS RM; to RM, 2 H diag(s²); to s², the diagonal of RMᵀ H.
+    let gRM: Vec<Tile.Tile> = [];
+    let gs2 = [zero, zero, zero];
+    for (const i of range(0, 3)) {
+        for (const k of range(0, 3)) {
+            const h = gS[3 * i].mul(g.RM[k]).add(gS[3 * i + 1].mul(g.RM[3 + k])).add(gS[3 * i + 2].mul(g.RM[6 + k]));
+            gRM.push(two.mul(g.s2[k]).mul(h));
+            gs2[k] = gs2[k].add(g.RM[3 * i + k].mul(h));
+        }
+    }
+    for (const k of range(0, 3)) { out[3 + k] = gs2[k].mul(two).mul(g.s2[k]); }
+    // RM = R M: to M and to the camera's R.
+    let gM: Vec<Tile.Tile> = []; let gR: Vec<Tile.Tile> = [];
+    for (const l of range(0, 3)) {
+        for (const k of range(0, 3)) { gM.push(g.R[l].mul(gRM[k]).add(g.R[3 + l].mul(gRM[3 + k])).add(g.R[6 + l].mul(gRM[6 + k]))); }
+    }
+    for (const i of range(0, 3)) {
+        for (const l of range(0, 3)) {
+            gR.push(gRM[3 * i].mul(g.M[3 * l]).add(gRM[3 * i + 1].mul(g.M[3 * l + 1])).add(gRM[3 * i + 2].mul(g.M[3 * l + 2])));
+        }
+    }
+    // M of the unit quaternion (w, x, y, z), then the quaternion's normalization.
+    const w = g.q[0]; const x = g.q[1]; const y = g.q[2]; const zq = g.q[3];
+    const sum = (ts: Vec<Tile.Tile>): Tile.Tile => { let s = ts[0]; for (const e of ts.slice(1, ts.length)) { s = s.add(e); } return s.mul(two); };
+    const gq = [
+        sum([zq.mul(gM[1]).neg(), y.mul(gM[2]), zq.mul(gM[3]), x.mul(gM[5]).neg(), y.mul(gM[6]).neg(), x.mul(gM[7])]),
+        sum([y.mul(gM[1]), zq.mul(gM[2]), y.mul(gM[3]), two.mul(x).mul(gM[4]).neg(), w.mul(gM[5]).neg(), zq.mul(gM[6]), w.mul(gM[7]), two.mul(x).mul(gM[8]).neg()]),
+        sum([two.mul(y).mul(gM[0]).neg(), x.mul(gM[1]), w.mul(gM[2]), x.mul(gM[3]), zq.mul(gM[5]), w.mul(gM[6]).neg(), zq.mul(gM[7]), two.mul(y).mul(gM[8]).neg()]),
+        sum([two.mul(zq).mul(gM[0]).neg(), w.mul(gM[1]).neg(), x.mul(gM[2]), w.mul(gM[3]), two.mul(zq).mul(gM[4]).neg(), y.mul(gM[5]), x.mul(gM[6]), y.mul(gM[7])])
+    ];
+    const dot = g.q[0].mul(gq[0]).add(g.q[1].mul(gq[1])).add(g.q[2].mul(gq[2])).add(g.q[3].mul(gq[3]));
+    for (const k of range(0, 4)) { out[6 + k] = gq[k].sub(g.q[k].mul(dot)).mul(g.norm); }
+    // u = fx t0 / depth + cx, v likewise, and the Jacobian: to the camera-space center t, fx and fy. Clamped, j02 is
+    // -1.3 half widths over the depth.
+    const id = one.div(g.depth); const id2 = id.mul(id);
+    const xs = g.inX.select(two, one); const ys = g.inY.select(two, one);
+    let gt0 = d(0).mul(g.fx).mul(id).add(g.inX.select(gj02.mul(g.fx).mul(id2).neg(), zero));
+    let gt1 = d(1).mul(g.fy).mul(id).add(g.inY.select(gj12.mul(g.fy).mul(id2).neg(), zero));
+    const gt2 = d(0).mul(g.fx).mul(g.t[0]).add(d(1).mul(g.fy).mul(g.t[1])).mul(id2).neg()
+        .sub(gj00.mul(j00).add(gj11.mul(j11)).mul(id)).sub(gj02.mul(j02).mul(xs).add(gj12.mul(j12).mul(ys)).mul(id));
+    const gfx = d(0).mul(g.t[0]).mul(id).add(gj00.mul(id)).add(g.inX.select(gj02.mul(j02).div(g.fx), zero));
+    const gfy = d(1).mul(g.t[1]).mul(id).add(gj11.mul(id)).add(g.inY.select(gj12.mul(j12).div(g.fy), zero));
+    const gt = [gt0, gt1, gt2];
+    // t = R centre + T.
+    for (const i of range(0, 3)) { out[i] = g.R[i].mul(gt[0]).add(g.R[3 + i].mul(gt[1])).add(g.R[6 + i].mul(gt[2])); }
+    for (const r of range(0, 3)) { for (const i of range(0, 3)) { gR[3 * r + i] = gR[3 * r + i].add(gt[r].mul(g.centre[i])); } }
+    const splats = p.write(0, [GROUP, 1]);
+    for (const k of range(0, width)) { splats.putWindow(g.seen.select(out[k], zero), [first, p.int(k)]); }
+    const camera = gR.concat(gt).concat([gfx, gfy, d(0), d(1)]);
+    const row = p.write(1, [1, 1]);
+    for (const k of range(0, CAMERA)) { row.putWindow(g.seen.select(camera[k], zero).sum(0), [p.id(0), p.int(k)]); }
+});
+/** The spherical-harmonic basis up to `degree` at the direction to Gaussians at `centre` from the camera (world to
+ * camera rotation R, by rows, and translation t), with 3DGS's constants and signs. */
+function harmonics(p: Tile.Program, degree: i64, centre: Vec<Tile.Tile>, R: Vec<Tile.Tile>, t: Vec<Tile.Tile>): Vec<Tile.Tile> {
+    let basis = [p.k(SH0)];
+    if (degree > 0) {
+        // The camera's center is -Rᵀ t; the direction is the unit vector from it to the centre.
+        let d: Vec<Tile.Tile> = [];
+        for (const i of range(0, 3)) { d.push(centre[i].add(R[i].mul(t[0]).add(R[3 + i].mul(t[1])).add(R[6 + i].mul(t[2])))); }
+        const inv = d[0].mul(d[0]).add(d[1].mul(d[1])).add(d[2].mul(d[2])).maximum(p.k(1.0e-24)).rsqrt();
+        const x = d[0].mul(inv); const y = d[1].mul(inv); const z = d[2].mul(inv);
+        const c1 = p.k(0.4886025119029199);
+        basis = basis.concat([c1.mul(y).neg(), c1.mul(z), c1.mul(x).neg()]);
+        const xx = x.mul(x); const yy = y.mul(y); const zz = z.mul(z);
+        if (degree > 1) {
+            basis = basis.concat([x.mul(y).mul(p.k(1.0925484305920792)), y.mul(z).mul(p.k(-1.0925484305920792)),
+                zz.mul(p.k(2)).sub(xx).sub(yy).mul(p.k(0.31539156525252005)), x.mul(z).mul(p.k(-1.0925484305920792)),
+                xx.sub(yy).mul(p.k(0.5462742152960396))]);
+        }
+        if (degree > 2) {
+            basis = basis.concat([y.mul(xx.mul(p.k(3)).sub(yy)).mul(p.k(-0.5900435899266435)), x.mul(y).mul(z).mul(p.k(2.890611442640554)),
+                y.mul(zz.mul(p.k(4)).sub(xx).sub(yy)).mul(p.k(-0.4570457994644658)),
+                z.mul(zz.mul(p.k(2)).sub(xx.mul(p.k(3))).sub(yy.mul(p.k(3)))).mul(p.k(0.3731763325901154)),
+                x.mul(zz.mul(p.k(4)).sub(xx).sub(yy)).mul(p.k(-0.4570457994644658)), z.mul(xx.sub(yy)).mul(p.k(1.445305721320277)),
+                x.mul(xx.sub(yy.mul(p.k(3)))).mul(p.k(-0.5900435899266435))]);
+        }
+    }
+    return basis;
+}
+/** The colors (r, g, b, less 0.5): each one's coefficients (columns 11 on, as SPLAT says) times the basis. */
+function shaded(col: (c: i64) => Tile.Tile, basis: Vec<Tile.Tile>): Vec<Tile.Tile> {
+    const rest = basis.length - 1;
+    let out: Vec<Tile.Tile> = [];
+    for (const c of range(0, 3)) {
+        let sum = col(11 + c).mul(basis[0]);
+        for (const k of range(0, rest)) { sum = sum.add(col(SPLAT + c * rest + k).mul(basis[1 + k])); }
+        out.push(sum);
+    }
+    return out;
+}
+/** The entries listed: the counts' total (offsets and counts by place), at most a[0]. */
+const TOTAL = kernel((p, a): void => {
+    const z = p.int(0); const offsets = p.read(1, [1, 1]);
+    const last = offsets.dim(0).value(Tile.I64).sub(p.integer(1));
+    p.write(0, [1, 1]).putWindow(offsets.gather(last).add(p.read(2, [1, 1]).gather(last)).minimum(p.k(a[0])), [z, z]);
+});
+/** The rotation matrix (9, by rows) of the unit quaternion q (w, x, y, z). */
+function rotation(p: Tile.Program, q: Vec<Tile.Tile>): Vec<Tile.Tile> {
+    const w = q[0]; const x = q[1]; const y = q[2]; const z = q[3]; const one = p.k(1); const two = p.k(2);
+    return [
+        one.sub(two.mul(y.mul(y).add(z.mul(z)))), two.mul(x.mul(y).sub(w.mul(z))), two.mul(x.mul(z).add(w.mul(y))),
+        two.mul(x.mul(y).add(w.mul(z))), one.sub(two.mul(x.mul(x).add(z.mul(z)))), two.mul(y.mul(z).sub(w.mul(x))),
+        two.mul(x.mul(z).sub(w.mul(y))), two.mul(y.mul(z).add(w.mul(x))), one.sub(two.mul(x.mul(x).add(y.mul(y))))
+    ];
+}
+/** Program g: entries GROUP g.. of the list, the Gaussians nearest first (order: each place's Gaussian; offsets by
+ * place): each entry's tile, Gaussian and own place, for the entries below the total. An entry's place is the last whose offset
+ * is not past it, by binary search. */
+const EMIT = kernel((p, a): void => {
+    const tilesX = i64(a[0]);
+    const first = p.id(0).mul(p.int(GROUP)); const z = p.int(0);
+    const total = p.read(6, [1, 1]).window([z, z]).to(Tile.I64);
+    p.when(first.value(Tile.I64).lt(total), () => {
+        const e = p.iota([GROUP, 1], 0, Tile.I64).add(first.value(Tile.I64));
+        const offsets = p.read(3, [1, 1]); const n = offsets.dim(0).value(Tile.I64);
+        const found = p.loop(p.int(0), p.int(HALVINGS), [p.integer(0, [GROUP, 1]), p.full([GROUP, 1], 0).to(Tile.I64).add(n)],
+            (i, s): Vec<Tile.Tile> => {
+                const mid = s[0].add(s[1]).div(p.integer(2));
+                const right = offsets.gather(mid.minimum(n.sub(p.integer(1)))).to(Tile.I64).le(e).and(s[1].sub(s[0]).gt(p.integer(1)));
+                return [right.select(mid, s[0]), right.select(s[1], s[1].sub(s[0]).gt(p.integer(1)).select(mid, s[1]))];
+            });
+        const place = found[0]; const g = p.read(5, [1, 1]).gather(place).to(Tile.I64);
+        const rect = (c: i64): Tile.Tile => p.read(4, [1, 1]).gather(g.mul(p.integer(4)).add(p.integer(c))).to(Tile.I64);
+        const local = e.sub(offsets.gather(place).to(Tile.I64));
+        const w = rect(2).sub(rect(0)).maximum(p.integer(1));
+        const tile = rect(1).add(local.div(w)).mul(p.integer(tilesX)).add(rect(0)).add(local.rem(w));
+        const live = e.lt(total);
+        p.write(0, [GROUP, 1]).putWindow(tile.to(Tile.F32), [first, z], live);
+        p.write(1, [GROUP, 1]).putWindow(g.to(Tile.F32), [first, z], live);
+        p.write(2, [GROUP, 1]).putWindow(e.to(Tile.F32), [first, z], live);
+    });
+});
+/** Program g: for tiles GROUP g.. (and the one past the last), the first of the total sorted entries of that tile or
+ * a later one. */
+const STARTS = kernel((p): void => {
+    const first = p.id(0).mul(p.int(GROUP));
+    const t = p.iota([GROUP, 1], 0, Tile.I64).add(first.value(Tile.I64));
+    const keys = p.read(1, [1, 1]); const out = p.write(0, [GROUP, 1]);
+    const m = p.read(2, [1, 1]).window([p.int(0), p.int(0)]).to(Tile.I64); const tiles = out.dim(0).value(Tile.I64).sub(p.integer(1));
+    const found = p.loop(p.int(0), p.int(HALVINGS), [p.integer(0, [GROUP, 1]), p.full([GROUP, 1], 0).to(Tile.I64).add(m)],
+        (i, s): Vec<Tile.Tile> => {
+            const open = s[0].lt(s[1]);
+            const mid = s[0].add(s[1]).div(p.integer(2));
+            const below = keys.gather(mid.minimum(m.sub(p.integer(1)))).to(Tile.I64).lt(t).and(open);
+            return [below.select(mid.add(p.integer(1)), s[0]), below.or(open.not()).select(s[1], mid)];
+        });
+    out.putWindow(found[0].to(Tile.F32), [first, p.int(0)], t.le(tiles));
+});
+/** Program t: tile t's pixels, the Gaussians of its sorted entries blended front to back, one at a time: each pixel
+ * keeps its color and transmittance; an entry's alpha is at most 0.99 and at least 1/255, and a pixel takes no more
+ * once its transmittance is below 1e-4. The tile stops once no pixel takes more (looked at every CHUNK entries). An
+ * entry's values are the same for every pixel (uniform loads), so a pixel holds a few numbers, not a block of the
+ * list. Input 2 holds the entries by tile (their places in the list as made), input 4 each such place's Gaussian;
+ * output 5 is how many chunks each tile took, output 6 each pixel's transmittance (how much of the background shows). */
+const BLEND = kernel((p, a): void => {
+    const width = i64(a[0]); const height = i64(a[1]); const tilesX = i64(a[2]); const any = a[3] > 0;
+    const t = p.id(0); const pixels = TILE * TILE;
+    const tv = t.value(Tile.I64);
+    const i = p.iota([pixels, 1], 0, Tile.I64);
+    const px = tv.rem(p.integer(tilesX)).mul(p.integer(TILE)).add(i.rem(p.integer(TILE)));
+    const py = tv.div(p.integer(tilesX)).mul(p.integer(TILE)).add(i.div(p.integer(TILE)));
+    const fx = px.to(Tile.F32).add(p.k(0.5)); const fy = py.to(Tile.F32).add(p.k(0.5));
+    // Outputs are numbered in the order they are first written: the picture first.
+    const written = p.write(0, [pixels, 4]);
+    let color = [p.zeros([pixels, 1]), p.zeros([pixels, 1]), p.zeros([pixels, 1])]; let through = p.full([pixels, 1], 1);
+    if (any) {
+        const starts = p.read(1, [1, 1]);
+        const start = starts.gather(tv).to(Tile.I64); const end = starts.gather(tv.add(p.integer(1))).to(Tile.I64);
+        const order = p.read(2, [1, 1]); const P = p.read(3, [1, 1]); const G = p.read(4, [1, 1]);
+        const chunks = end.sub(start).add(p.integer(CHUNK - 1)).div(p.integer(CHUNK)).index();
+        const c = p.loop(p.int(0), chunks, [color[0], color[1], color[2], through, p.zeros([1, 1])], (chunk, u): Vec<Tile.Tile> => {
+            const from = start.add(chunk.value(Tile.I64).mul(p.integer(CHUNK)));
+            const taking = u[3].max(0).ge(p.k(1.0e-4));
+            const turns = taking.select(end.sub(from).minimum(p.integer(CHUNK)), p.integer(0)).index();
+            const blended = p.loop(p.int(0), turns, u.slice(0, 4), (j, s): Vec<Tile.Tile> => {
+                const e = order.gather(from.add(j.value(Tile.I64))).to(Tile.I64);
+                const g = G.gather(e).to(Tile.I64).mul(p.integer(PROJECTED));
+                const at = (k: i64): Tile.Tile => P.gather(g.add(p.integer(k)));
+                const dx = fx.sub(at(0)); const dy = fy.sub(at(1));
+                const power = at(2).mul(dx).mul(dx).add(at(4).mul(dy).mul(dy)).mul(p.k(-0.5)).sub(at(3).mul(dx).mul(dy));
+                const alpha0 = at(5).mul(power.exp()).minimum(p.k(0.99));
+                const alpha = power.le(p.k(0)).and(alpha0.ge(p.k(1.0 / 255.0))).select(alpha0, p.k(0));
+                const w = s[3].ge(p.k(1.0e-4)).select(alpha.mul(s[3]), p.k(0));
+                return [s[0].add(w.mul(at(6))), s[1].add(w.mul(at(7))), s[2].add(w.mul(at(8))), s[3].mul(p.k(1).sub(alpha))];
+            });
+            return blended.concat([u[4].add(taking.select(p.k(1), p.k(0)))]);
+        });
+        color = [c[0], c[1], c[2]]; through = c[3];
+        p.write(5, [1, 1]).putWindow(c[4], [t, p.int(0)]);
+    }
+    const four = p.iota([1, 4], 1, Tile.I64);
+    let out = p.zeros([pixels, 4]);
+    for (const k of range(0, 3)) { out = out.add(four.eq(p.integer(k)).select(color[k].add(through.mul(p.k(a[4 + k]))), p.k(0))); }
+    const inside = px.lt(p.integer(width)).and(py.lt(p.integer(height)));
+    const at = py.mul(p.integer(width)).add(px).mul(p.integer(3)).add(four);
+    written.scatter(out, at, inside.and(four.lt(p.integer(3))));
+    p.write(6, [pixels, 1]).scatter(through, py.mul(p.integer(width)).add(px), inside);
+});
+/** The values of an entry's gradient (and of a Gaussian's projected values' gradient): u, v, the inverse covariance's
+ * a, b and c, opacity, r, g, b. */
+const ENTRY_GRADS: i64 = 9;
+/** Program t: the gradient of tile t's entries (a row of ENTRY_GRADS values each, at its place in the list as made)
+ * from the picture's (input 6), BLEND replayed front to back with the picture it made (input 5) over the chunks it
+ * took (input 7): a pixel's color still to come after an entry is the picture less the colors so far, and an entry's
+ * alpha takes the change of its own color less, over 1 - alpha, the color behind it. Each value is summed over the
+ * tile's pixels; an entry that no pixel takes (and one past the chunks) has a row of zeros. */
+const BLEND_BACK = kernel((p, a): void => {
+    const width = i64(a[0]); const height = i64(a[1]); const tilesX = i64(a[2]);
+    const t = p.id(0); const pixels = TILE * TILE; const zero = p.k(0); const one = p.k(1); const half = p.k(0.5);
+    const tv = t.value(Tile.I64);
+    const i = p.iota([pixels, 1], 0, Tile.I64);
+    const px = tv.rem(p.integer(tilesX)).mul(p.integer(TILE)).add(i.rem(p.integer(TILE)));
+    const py = tv.div(p.integer(tilesX)).mul(p.integer(TILE)).add(i.div(p.integer(TILE)));
+    const fx = px.to(Tile.F32).add(half); const fy = py.to(Tile.F32).add(half);
+    const inside = px.lt(p.integer(width)).and(py.lt(p.integer(height)));
+    const pixel = inside.select(py.mul(p.integer(width)).add(px).mul(p.integer(3)), p.integer(0, [pixels, 1]));
+    const PICTURE = p.read(5, [1, 1]); const DPICTURE = p.read(6, [1, 1]);
+    let left: Vec<Tile.Tile> = []; let dc: Vec<Tile.Tile> = [];
+    for (const k of range(0, 3)) {
+        left.push(PICTURE.gather(pixel.add(p.integer(k))));
+        dc.push(inside.select(DPICTURE.gather(pixel.add(p.integer(k))), zero));
+    }
+    const starts = p.read(1, [1, 1]);
+    const start = starts.gather(tv).to(Tile.I64); const end = starts.gather(tv.add(p.integer(1))).to(Tile.I64);
+    const order = p.read(2, [1, 1]); const P = p.read(3, [1, 1]); const G = p.read(4, [1, 1]); const rows = p.write(0, [1, 1]);
+    const chunks = p.read(7, [1, 1]).gather(tv).to(Tile.I64).index();
+    p.loop(p.int(0), chunks, [p.full([pixels, 1], 1), left[0], left[1], left[2]], (chunk, u): Vec<Tile.Tile> => {
+        const from = start.add(chunk.value(Tile.I64).mul(p.integer(CHUNK)));
+        const turns = end.sub(from).minimum(p.integer(CHUNK)).index();
+        return p.loop(p.int(0), turns, u, (j, s): Vec<Tile.Tile> => {
+            const e = order.gather(from.add(j.value(Tile.I64))).to(Tile.I64);
+            const g = G.gather(e).to(Tile.I64).mul(p.integer(PROJECTED));
+            const at = (k: i64): Tile.Tile => P.gather(g.add(p.integer(k)));
+            const dx = fx.sub(at(0)); const dy = fy.sub(at(1));
+            const power = at(2).mul(dx).mul(dx).add(at(4).mul(dy).mul(dy)).mul(p.k(-0.5)).sub(at(3).mul(dx).mul(dy));
+            const fall = power.exp(); const alpha0 = at(5).mul(fall); const capped = alpha0.minimum(p.k(0.99));
+            const valid = power.le(zero).and(capped.ge(p.k(1.0 / 255.0)));
+            const alpha = valid.select(capped, zero);
+            const on = s[0].ge(p.k(1.0e-4)).and(valid);
+            const w = on.select(alpha.mul(s[0]), zero);
+            let next = [s[0].mul(one.sub(alpha))];
+            let dalpha = zero;
+            for (const k of range(0, 3)) {
+                const behind = s[1 + k].sub(w.mul(at(6 + k)));
+                next.push(behind);
+                dalpha = dalpha.add(dc[k].mul(s[0].mul(at(6 + k)).sub(behind.div(one.sub(alpha)))));
+            }
+            const row = e.index(); const some = on.select(one, zero).max(0);
+            p.when(some.le(zero), () => { for (const k of range(0, ENTRY_GRADS)) { rows.putWindow(p.zeros([1, 1]), [row, p.int(k)]); } });
+            p.when(some.gt(zero), () => {
+                // Past the clamp at 0.99 the alpha does not move with the Gaussian.
+                const moves = on.and(alpha0.lt(p.k(0.99)));
+                const dpower = moves.select(dalpha.mul(alpha), zero);
+                const values = [
+                    dpower.mul(at(2).mul(dx).add(at(3).mul(dy))), dpower.mul(at(4).mul(dy).add(at(3).mul(dx))),
+                    dpower.mul(dx).mul(dx).mul(half).neg(), dpower.mul(dx).mul(dy).neg(), dpower.mul(dy).mul(dy).mul(half).neg(),
+                    moves.select(dalpha.mul(fall), zero), dc[0].mul(w), dc[1].mul(w), dc[2].mul(w)
+                ];
+                for (const k of range(0, ENTRY_GRADS)) { rows.putWindow(values[k].sum(0), [row, p.int(k)]); }
+            });
+            return next;
+        });
+    });
+    // The entries past the chunks BLEND took take nothing.
+    const after = start.add(chunks.value(Tile.I64).mul(p.integer(CHUNK)));
+    p.loop(p.int(0), end.sub(after).maximum(p.integer(0)).index(), [], (j, s): Vec<Tile.Tile> => {
+        const row = order.gather(after.add(j.value(Tile.I64))).to(Tile.I64).index();
+        for (const k of range(0, ENTRY_GRADS)) { rows.putWindow(p.zeros([1, 1]), [row, p.int(k)]); }
+        return s;
+    });
+});
+/** Program g: the gradient of the projected values of the Gaussians at places GROUP g.. of the depth order (input 2;
+ * input 3 their first entries, input 4 their counts, input 5 the entries' total): the sum of their entries' rows. */
+const GATHER = kernel((p): void => {
+    const first = p.id(0).mul(p.int(GROUP)); const z = p.int(0); const zero = p.k(0);
+    const ORDER = p.read(2, [GROUP, 1]);
+    const live = p.iota([GROUP, 1], 0, Tile.I64).add(first.value(Tile.I64)).lt(ORDER.dim(0).value(Tile.I64));
+    const gaussian = live.select(ORDER.window([first, z]), zero).to(Tile.I64);
+    const from = live.select(p.read(3, [GROUP, 1]).window([first, z]), zero).to(Tile.I64);
+    const count = live.select(p.read(4, [GROUP, 1]).window([first, z]), zero).to(Tile.I64);
+    const total = p.read(5, [1, 1]).window([z, z]).to(Tile.I64);
+    const ROWS = p.read(1, [1, 1]);
+    let start: Vec<Tile.Tile> = []; for (const k of range(0, ENTRY_GRADS)) { start.push(p.zeros([GROUP, 1])); }
+    const most = count.max(0).index();
+    const sums = p.loop(p.int(0), most, start, (j, s): Vec<Tile.Tile> => {
+        const e = from.add(j.value(Tile.I64)); const ok = j.value(Tile.I64).lt(count).and(e.lt(total));
+        const at = ok.select(e, p.integer(0, [GROUP, 1])).mul(p.integer(ENTRY_GRADS));
+        let out: Vec<Tile.Tile> = [];
+        for (const k of range(0, ENTRY_GRADS)) { out.push(s[k].add(ok.select(ROWS.gather(at.add(p.integer(k))), zero))); }
+        return out;
+    });
+    const out = p.write(0, [GROUP, 1]);
+    for (const k of range(0, ENTRY_GRADS)) { out.scatter(sums[k], gaussian.mul(p.integer(ENTRY_GRADS)).add(p.integer(k)), live); }
+});
+/** The values of a pose: a rotation as a quaternion (w, x, y, z), then a move (x, y, z) and a zero: a point x goes
+ * to R x + move. */
+export const POSE: i64 = 8;
+/** The bones a splat follows, and the values of its binding: BONES bone rows, then their BONES weights. */
+export const BONES: i64 = 4;
+/** The pose ([1, POSE] host values) that turns by quaternion `q` about `pivot` and then moves by `move`. */
+export function pose(q: Vec<f64>, pivot: Vec<f64>, move: Vec<f64>): Vec<f32> {
+    const r = rotate({ x: q[1], y: q[2], z: q[3], w: q[0] }, point3(pivot[0], pivot[1], pivot[2]));
+    return [q[0], q[1], q[2], q[3], pivot[0] + move[0] - r.x, pivot[1] + move[1] - r.y, pivot[2] + move[2] - r.z, 0];
+}
+/** `splats` posed by linear blend skinning: each splat's center first moved by columns 0 to 2 of its row of
+ * `offsets` ([n, 4], a frame's blendshape motion; none when undefined), then by its `binding` row ([n, 2 BONES]: bone
+ * rows of `poses`, then weights that sum to 1) to the weighted sum of its bones' R x + move, its rotation turned by the
+ * weighted, normalized sum of their quaternions. An object is one bone of weight 1; a body, a rig. */
+export function posed(splats: Tensor, binding: Tensor, poses: Tensor, offsets: Option<Tensor> = undefined): Tensor {
+    const n = splats.shape[0];
+    if (n === 0) { return splats; }
+    let ts = [room(splats, [n, splats.shape[1]]), splats, binding, poses];
+    if (offsets !== undefined) { ts.push(offsets); }
+    return POSED.run([Tile.cdiv(n, GROUP)], ts, [offsets === undefined ? 0 : 1, f64(splats.shape[1])])[0];
+}
+const POSED = kernel((p, a): void => {
+    const first = p.id(0).mul(p.int(GROUP)); const S = p.read(1, [GROUP, 1]); const BIND = p.read(2, [GROUP, 1]);
+    const col = (c: i64): Tile.Tile => S.window([first, p.int(c)]);
+    const bind = (c: i64): Tile.Tile => BIND.window([first, p.int(c)]);
+    const poses = p.read(3, [1, 1]);
+    const OFF = a[0] > 0 ? p.read(4, [GROUP, 1]) : S;
+    const offset = (c: i64): Tile.Tile => a[0] > 0 ? OFF.window([first, p.int(c)]) : p.k(0);
+    const x = [col(0).add(offset(0)), col(1).add(offset(1)), col(2).add(offset(2))];
+    let centre = [p.zeros([GROUP, 1]), p.zeros([GROUP, 1]), p.zeros([GROUP, 1])];
+    let q = [p.zeros([GROUP, 1]), p.zeros([GROUP, 1]), p.zeros([GROUP, 1]), p.zeros([GROUP, 1])];
+    for (const j of range(0, BONES)) {
+        const row = bind(j).to(Tile.I64).mul(p.integer(POSE)); const w = bind(BONES + j);
+        const at = (c: i64): Tile.Tile => poses.gather(row.add(p.integer(c)));
+        const qs = [at(0), at(1), at(2), at(3)];
+        const R = rotation(p, qs);
+        for (const i of range(0, 3)) {
+            centre[i] = centre[i].add(w.mul(R[3 * i].mul(x[0]).add(R[3 * i + 1].mul(x[1])).add(R[3 * i + 2].mul(x[2])).add(at(4 + i))));
+        }
+        for (const c of range(0, 4)) { q[c] = q[c].add(w.mul(qs[c])); }
+    }
+    const norm = q[0].mul(q[0]).add(q[1].mul(q[1])).add(q[2].mul(q[2])).add(q[3].mul(q[3])).rsqrt();
+    const qw = q[0].mul(norm); const qx = q[1].mul(norm); const qy = q[2].mul(norm); const qz = q[3].mul(norm);
+    // The splat's own rotation (w, x, y, z in columns 6 to 9) after the turn: q ⊗ r.
+    const rw = col(6); const rx = col(7); const ry = col(8); const rz = col(9);
+    let values: Vec<Tile.Tile> = [centre[0], centre[1], centre[2]];
+    for (const c of range(3, 6)) { values.push(col(c)); }
+    values.push(qw.mul(rw).sub(qx.mul(rx)).sub(qy.mul(ry)).sub(qz.mul(rz)));
+    values.push(qw.mul(rx).add(qx.mul(rw)).add(qy.mul(rz)).sub(qz.mul(ry)));
+    values.push(qw.mul(ry).sub(qx.mul(rz)).add(qy.mul(rw)).add(qz.mul(rx)));
+    values.push(qw.mul(rz).add(qx.mul(ry)).sub(qy.mul(rx)).add(qz.mul(rw)));
+    const width = i64(a[1]);
+    for (const c of range(10, width)) { values.push(col(c)); }
+    const out = p.write(0, [GROUP, 1]);
+    for (const c of range(0, width)) { out.putWindow(values[c], [first, p.int(c)]); }
+});
+/** The splats tensor ([n, splatWidth(d)], host) of a 3DGS PLY file (vok/ply). */
+export function readPly(data: bytes): Tensor throws string {
+    const s = Ply.read(data); degreeOf(s.width);
+    return fromData([s.count, s.width], s.values);
+}
+/** Splats ([n, splatWidth(d)]) as a 3DGS PLY file with `comments` in its header (vok/ply). */
+export function writePly(splats: Tensor, comments: Vec<string>): bytes {
+    degreeOf(splats.shape[1]);
+    return Ply.write({ count: splats.shape[0], width: splats.shape[1], values: splats.host().flat() }, comments);
+}
+/** The comments of a PLY file's header (vok/ply). */
+export function plyComments(data: bytes): Vec<string> { return Ply.comments(data).valueOr([]); }
+/** A camera tensor for a camera at `eye` looking at `target` with `up`, a vertical field of view `fov` (radians),
+ * for a width x height picture. */
+export function lookAt(eye: Vec<f64>, target: Vec<f64>, up: Vec<f64>, fov: f64, width: i64, height: i64): Tensor {
+    const sub = (a: Vec<f64>, b: Vec<f64>): Vec<f64> => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const cross = (a: Vec<f64>, b: Vec<f64>): Vec<f64> => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const unit = (a: Vec<f64>): Vec<f64> => { const l = Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); return [a[0] / l, a[1] / l, a[2] / l]; };
+    const dot = (a: Vec<f64>, b: Vec<f64>): f64 => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const forward = unit(sub(target, eye)); const right = unit(cross(forward, up)); const down = cross(forward, right);
+    const f = f64(height) / 2 / Math.tan(fov / 2);
+    const rows = [right, down, forward];
+    let values: Vec<f32> = [];
+    for (const r of rows) { for (const c of r) { values.push(c); } }
+    for (const r of rows) { values.push(-dot(r, eye)); }
+    values.push(f); values.push(f); values.push(f64(width) / 2); values.push(f64(height) / 2);
+    return fromData([1, CAMERA], values);
+}
+/** What a camera sees of splats as distances: each pixel's distance along its ray to the blend of the Gaussians it
+ * sees (their depths weighted as their colors are; 0 where nothing covers it), and how much of the pixel they cover
+ * (0..1). Each [height width] row-major, top row first. */
+export type Distances = { distance: Vec<f32>; alpha: Vec<f32>; };
+/** The distances of `splats` (any degree, as rows of a PLY file's values on the host: `values`, `width` each) seen by
+ * `camera` (lookAt's, on the host) at width x height. The splats are drawn as render draws them, with the camera
+ * depth of each as its color (degree 0, no higher colors), over black: a pixel's color is its depths blended, and its
+ * alpha the part not open; the depth over the alpha, times the length of the pixel's ray a unit of depth, is the
+ * distance. On `gpu` where one is given, else on the CPU. */
+export function distances(
+    values: Vec<f32>, width: i64, camera: Vec<f32>, pictureWidth: i64, pictureHeight: i64, gpu: Option<Gpu> = undefined,
+    capacity: i64 = 0, raster: Raster = classic()
+): Distances {
+    const splats = TensorCore.placedOn(fromData([values.length / width, width], values), gpu);
+    return distancesOn(splats, TensorCore.placedOn(fromData([1, CAMERA], camera), gpu), pictureWidth, pictureHeight, capacity, raster);
+}
+/** The distances of `splats` ([n, any width], where they are) seen by `camera` ([1, CAMERA] there), as distances. */
+export function distancesOn(splats: Tensor, camera: Tensor, pictureWidth: i64, pictureHeight: i64, capacity: i64 = 0, raster: Raster = classic()): Distances {
+    const d = drawn(depthsOf(splats, camera), camera, pictureWidth, pictureHeight, [0.0, 0.0, 0.0], capacity, raster);
+    const picture = d.picture.host().flat(); const open = d.open.host().flat(); const c = camera.host().flat();
+    const fx = f64(c[12]); const fy = f64(c[13]); const cx = f64(c[14]); const cy = f64(c[15]);
+    let distance: Vec<f32> = new Array(pictureWidth * pictureHeight).fill(0.0);
+    let alpha: Vec<f32> = new Array(pictureWidth * pictureHeight).fill(0.0);
+    for (const y of range(0, pictureHeight)) {
+        for (const x of range(0, pictureWidth)) {
+            const k = y * pictureWidth + x;
+            const a = 1.0 - f64(open[k]); alpha[k] = Math.roundF32(Math.max(0.0, a));
+            if (a < 1.0e-4) { continue; }
+            const u = (f64(x) + 0.5 - cx) / fx; const v = (f64(y) + 0.5 - cy) / fy;
+            distance[k] = Math.roundF32(f64(picture[3 * k]) / a * Math.sqrt(1.0 + u * u + v * v));
+        }
+    }
+    return { distance, alpha };
+}
+/** The splats' first SPLAT values (`splats` [n, any width]: degree 0, the higher colors left out) with each one's color
+ * its depth from `camera`, as render draws them for a picture of depths. */
+export function depthsOf(splats: Tensor, camera: Tensor): Tensor {
+    const base = splats.shape[1] === SPLAT ? splats : splats.slice(1, 0, SPLAT).contiguous();
+    return eachRun(DEPTHS, room(base, base.shape), [base, camera], []);
+}
+/** The splats (binding 1) with each one's color its depth from the camera (2): the base coefficient (z - 0.5) / SH0,
+ * the other values as they are. */
+const DEPTHS = kernel((p): void => {
+    const splats = p.read(1, [ELEMENTS]); const camera = p.read(2, [ELEMENTS]);
+    each(p, (e): Tile.Tile => {
+        const row = e.div(p.integer(SPLAT)); const ch = e.rem(p.integer(SPLAT)); const at = row.mul(p.integer(SPLAT));
+        let z = camera.gather(p.integer(11));
+        for (const k of range(0, 3)) { z = z.add(camera.gather(p.integer(6 + k)).mul(splats.gather(at.add(p.integer(k))))); }
+        return ch.ge(p.integer(11)).select(z.sub(p.k(0.5)).div(p.k(SH0)), splats.gather(e));
+    }, Tile.I64);
+});

@@ -1,0 +1,509 @@
+// SPDX-FileCopyrightText: 2026 Giz Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// @vok/ai/llm/conditioning: what the text encoders of the diffusion models share: a chat model's language model on @vok/ai/llm
+// whose hidden states condition a transformer (encoderModel, encoderEngine, hiddenInto), the bits a converted text
+// encoder keeps, a model's words from its own encoder or from a shared one (Words, shared), and the shared
+// encoders of a process (Encoders, TextServer): @vok/ai/serve answers them as OpenAI's embeddings, and a converted
+// folder loads once for every model that reads it.
+import * as Http from "vok/http";
+import * as Json from "vok/json";
+import {Json as JsonValue} from "vok/json";
+import {base64Decode, base64Encode, hexEncode, packF32s, parseI64, unpackF32s} from "vok/text";
+import * as Image from "vok/image";
+import * as Math from "vok/math";
+import {sha256} from "vok/crypto";
+import * as Task from "vok/task";
+import * as Memory from "vok/memory";
+import * as TensorCore from "../tensor/core.vok";
+import {Tensor} from "../tensor/core.vok";
+import {Gpu, measuredBy} from "@vok/hw/gpu";
+import * as Cache from "../parts/cache.vok";
+import * as Store from "../parts/store.vok";
+import * as LlmConvert from "./convert.vok";
+import * as LlmEngine from "./engine.vok";
+import * as LlmGpu from "./gpu.vok";
+import * as LlmState from "./state.vok";
+import * as LlmModel from "./model.vok";
+import * as LlmVision from "./vision.vok";
+import {resizedValues} from "../parts/clip.vok";
+import {Stack, UNUSABLE} from "../parts/stack.vok";
+
+/** The first `layers` layers of the LLM `of` converted in `folder`, which the model `reader` reads its text from, on
+ * `gpu` (none: the host); with `vision`, its vision tower too, the tower's linears in host memory (a picture moves
+ * them over the bus). It loads before the model's blocks, which then take the room that is left: `after` is the
+ * bytes they and a request want (an estimate from the model's file). Where the card has no room for all of it the
+ * blocks come first (they run every step, the encoder once a request): the encoder's layers that have no room
+ * beside `after` wait in page-locked host memory and copy to the GPU a layer ahead (LlmModel.loadOn `beside`): the
+ * same rows from the same kernels.
+ */
+export function encoderModel(
+    folder: string, gpu: Option<Gpu>, layers: i64, reader: string, of: string, vision: bool = false,
+    after: i64 = 0
+): LlmState.Model throws string {
+    let layered = false;
+    if (gpu !== undefined) {
+        let size: i64 = 0;
+        try { size = sys.stat(`${folder}/model.safetensors`, true).size; } catch { size = 0; }
+        // The other services' memory pages out when this one runs (Paging): it counts as room.
+        try { gpu.trim(); const want = size + LlmState.SPLIT_ROOM + after; layered = !gpu.makes(want, false) && want > gpu.room() + gpu.pageable(); }
+        catch { layered = false; }
+        if (layered) {
+            console.log(`${reader}: the text encoder (${of}, ${size / 1000000} MB) copies its layers to the GPU each prompt: the card has no room for it beside the model`);
+        }
+    }
+    let m = LlmModel.loadOn(folder, gpu, layers, 0, vision, layered, "", after); m.once = true;
+    if (m.layers.length < layers) { throw `${folder}: ${reader} reads ${layers} layers of ${of}`; }
+    return m;
+}
+/** The engine a process that serves an encoder keeps for its prompts (Encoders.kept); a model's own encoder keeps
+ * none (noKept). */
+export type Kept = Ref<Vec<LlmState.Engine>>;
+/** No kept engine: each prompt makes its own. */
+export function noKept(): Kept { const none: Vec<LlmState.Engine> = []; return Memory.create(none); }
+function engineOf(m: LlmState.Model, context: i64, rows: Option<i64> = undefined): LlmState.Engine throws string {
+    return m.engine({ context: context, reserve: 268_435_456, drafts: 0, kv: "16", rows: rows, prompt: true });
+}
+/** The engine a process keeps for an encoder's prompts under `context` rows, in steps of `rows` rows (none: one step):
+ * its work buffers and a picture's bytes are taken now; its KV pages are each prompt's (EngineOptions.prompt). */
+export function keptEngine(m: LlmState.Model, context: i64, rows: Option<i64> = undefined): Kept throws string {
+    return Memory.create([engineOf(m, context, rows ?? context)]);
+}
+/** The engine of a text encoder's model for one prompt of `tokens` tokens: one slot, no drafts, keys and values of
+ * 16 bits always (the engine's own choice goes by the card's free memory, and a prompt's rows then changed with what
+ * else was on the card). The engine of `kept`, emptied, where there is one: it reads the longest prompt its readers
+ * take (Encoders.model), its work buffers taken at the server's start. In steps of fewer rows the later rows read the
+ * 16-bit keys and values of the earlier ones, and a long prompt's rows differed by 1e-2 from its one step's. Else a
+ * new one with work buffers for the prompt and one padding row only, dropped after. Either takes the KV pages of
+ * this prompt alone (Engine.pages): the model's layers make way for a long one. encoderKeep gives them back. */
+export function encoderEngine(m: LlmState.Model, tokens: i64, kept: Kept): LlmState.Engine throws string {
+    const held = Memory.load(kept);
+    let e = held.length > 0 && tokens < held[0].context ? held[0] : engineOf(m, tokens + 1, tokens + 1);
+    e.reset(0);
+    e.pages(tokens + 1);
+    return e;
+}
+/** Before the vision tower reads a prompt's pictures: the kept engine gives the pass the bytes it holds for it
+ * (LlmGpu.pictureRoom), so a picture takes none of a full card. `seen` holds them again after the pass. */
+export function seeing(kept: Kept): void throws string {
+    const held = Memory.load(kept);
+    if (held.length === 0) { return; }
+    let e = held[0];
+    try { LlmGpu.pictureRoom(e); } finally { Memory.store(kept, [e]); }
+}
+/** After the pictures' passes (seeing). */
+export function seen(kept: Kept): void {
+    const held = Memory.load(kept);
+    if (held.length === 0) { return; }
+    let e = held[0]; LlmGpu.pictureHeld(e); Memory.store(kept, [e]);
+}
+/** The first request a server answers itself (textServers), with a picture or without: what a prompt takes of the
+ * card is taken before a worker fills it. */
+export function warmRequest(name: string, pictured: bool): Http.Request {
+    const picture = pictured ? `{"type":"image_url","image_url":{"url":"${pictureUrl(TensorCore.zeros([3, 512, 512]))}"}},` : "";
+    return {
+        method: "POST", path: "/v1/embeddings", headers: [{ name: "content-type", value: "application/json" }],
+        body: utf8(`{"model":"${name}","messages":[{"role":"user","content":[${picture}{"type":"text","text":"a"}]}]}`)
+    };
+}
+/** Gives the engine `e` of encoderEngine back to `kept` where it is the kept one. */
+export function encoderKeep(kept: Kept, e: LlmState.Engine): void {
+    const held = Memory.load(kept);
+    if (held.length === 0 || e.context !== held[0].context) { return; }
+    // The prompt's pages go back to the card: between prompts the layers have them.
+    let mine = e; mine.reset(0);
+    try { mine.pages(0); } catch (why) { sys.printError(`text encoder: cannot release prompt pages: ${why}`); }
+    Memory.store(kept, [mine]);
+}
+/** The residual stream of the tokens `ids` after each of the engine's layers `taps`, side by side, into the first
+ * rows of `rows` (f32 rows of taps × dim), in steps of the engine's rows; with `shown`, the stream the ids are of, its
+ * pictures' rows take their embeddings (Stream.part); from row `from`, where the engine holds the rows before it
+ * (Engine.resume). Filled in place: concatenating each step's rows copied the rows so far again (seconds for a long
+ * prompt). The one loop of every encoder that reads hidden states. */
+export function hiddenInto(
+    e: mut LlmState.Engine, ids: Vec<i64>, taps: Vec<i64>, rows: mut Vec<f32>, shown: Vec<LlmVision.Stream> = [],
+    from: i64 = 0
+): void throws string {
+    const n = ids.length; const dim = e.model.arch.dim; const width = taps.length * dim;
+    for (let at: i64 = from; at < n; at += e.rows) {
+        const end = at + e.rows < n ? at + e.rows : n;
+        const none = new Array(end - at).fill(0);
+        const part = shown.length === 0 ? e.hidden(ids.slice(at, end), none, taps)
+            : e.hidden(ids.slice(at, end), none, taps, shown[0].part(at, end, dim));
+        for (const i of range(0, part.length)) { rows[at * width + i] = part[i]; }
+    }
+}
+/** The rows a picture takes in a prompt (Stream.picture, Stream.video): one for each 32 x 32 pixels of a picture
+ * ([3, h, w]) or of each two frames of a video ([n, 3, h, w]). */
+function pictureRows(p: Tensor): i64 {
+    const d = p.shape; const n = d.length; const each = d[n - 2] / 32 * (d[n - 1] / 32);
+    return n === 3 ? each : (d[0] + 1) / 2 * each;
+}
+/** `pictures` as an encoder of `limit` rows reads them beside `words` rows of text and marks: each at most
+ * LlmVision.PICTURE_PIXELS (a frame of a video too: the room a pass takes on the card is measured at that size, and a
+ * larger picture moved the other models off a full card for minutes, 2026-11-21); as they are where they fit; else
+ * every one made smaller by one factor (area resize, sides multiples of 32), so an encoder takes any count and size of
+ * pictures its model takes, the large ones at fewer rows. Only what the encoder reads is smaller: a model's own use of
+ * a picture (its VAE) has the picture whole. Throws where the words alone pass the limit. */
+export function fitted(given: Vec<Tensor>, words: i64, limit: i64, reader: string): Vec<Tensor> throws string {
+    let pictures: Vec<Tensor> = [];
+    for (const p of given) {
+        const d = p.shape; const n = d.length; const h = d[n - 2]; const w = d[n - 1];
+        const size = LlmVision.visionSize(w, h, 0, LlmVision.PICTURE_PIXELS);
+        if (h * w <= LlmVision.PICTURE_PIXELS) { pictures.push(p); continue; }
+        pictures.push(TensorCore.fromData(n === 3 ? [3, size[1], size[0]] : [d[0], 3, size[1], size[0]],
+            resizedValues(p.flat(), p.size() / (h * w), h, w, size[1], size[0], "area")));
+    }
+    let seen: i64 = 0; for (const p of pictures) { seen += pictureRows(p); }
+    if (words + seen < limit) { return pictures; }
+    if (words + pictures.length >= limit) { throw `the prompt is ${words} tokens; ${reader} reads under ${limit}`; }
+    let factor = Math.sqrt(f64(limit - 1 - words) / f64(seen));
+    for (const _ of range(0, 16)) {
+        let out: Vec<Tensor> = []; let now: i64 = 0;
+        for (const p of pictures) {
+            const d = p.shape; const n = d.length; const h = d[n - 2]; const w = d[n - 1];
+            const oh = Math.maxI64(32, i64(Math.floor(f64(h) * factor / 32)) * 32);
+            const ow = Math.maxI64(32, i64(Math.floor(f64(w) * factor / 32)) * 32);
+            const small = TensorCore.fromData(
+                n === 3 ? [3, oh, ow] : [d[0], 3, oh, ow], resizedValues(p.flat(), p.size() / (h * w), h, w, oh, ow, "area")
+            );
+            out.push(small); now += pictureRows(small);
+        }
+        if (words + now < limit) { return out; }
+        factor *= 0.9;
+    }
+    throw `${pictures.length} pictures do not fit ${reader} (${limit} rows)`;
+}
+
+/** The vision tower of model `m` (loaded from `folder`), which it needs. */
+export function visionOf(m: LlmState.Model, folder: string): LlmVision.Vision throws string {
+    const v = m.vision;
+    if (v !== undefined) { return v; } else { throw `${folder}: no vision tower (visual.safetensors)`; }
+}
+/** The bits the image models' text encoders are converted with (@vok/ai/llm's LlmModel.converted). */
+export function textBits(): LlmConvert.Bits { return { layers: 8, head: 8 }; }
+/** The layers of Qwen3-VL-4B that FLUX.3 [klein] (32) and Krea 2 (35) read, as both convert it: one folder, so a
+ * shared encoder loads it once for both. */
+export const VL4B_LAYERS: i64 = 35;
+/** Qwen3-VL's tokens around a picture and of its rows (and of a padding row: TEXT_PAD). */
+export const TEXT_PAD: i64 = 151643;
+export const VISION_START: i64 = 151652;
+export const VISION_END: i64 = 151653;
+export const IMAGE_PAD: i64 = 151655;
+export const VIDEO_PAD: i64 = 151656;
+
+// ---- Words and shared encoders -------------------------------------------------------------------------------------
+/** Where a diffusion model's text rows of a prompt (and the pictures it is grounded on, [3, h, w] in [0, 1]) come
+ * from: its own encoder on its card, or a shared one (shared). */
+export type Words = (prompt: string, pictures: Vec<Tensor>) => Tensor throws string;
+/** The words of an encoder `e` held in a cell, which `encode` takes and gives back even on a throw. */
+export function own<E>(e: E, encode: (e: mut E, prompt: string, pictures: Vec<Tensor>) => Tensor throws string): Words {
+    const cell = Memory.create(e);
+    return (prompt: string, pictures: Vec<Tensor>): Tensor throws string => {
+        let x = Memory.load(cell);
+        try { return encode(x, prompt, pictures); } finally { Memory.store(cell, x); }
+    };
+}
+// ---- One protocol for every shared text encoder: OpenAI's embeddings -----------------------------------------------
+// POST /v1/embeddings (@vok/ai/serve) with "model" the diffusion model whose text it is, and the prompt as "input" or,
+// with what it is shown, as one user message of "messages" (as vLLM takes a multimodal embedding): its content parts
+// in order, each "image_url" a PNG data URL, "video" (Qwen-VL's) a list of them in "video" with each frame's second
+// in "timestamps", "input_audio" a sound's marker, and the prompt's "text" last. The answer is OpenAI's list of
+// embeddings, one for each of the model's tensors in order (each "rows" first, [rows, width]; H3's "tags" after),
+// each with its "name" and "shape", its values as base64 little-endian f32 ("encoding_format": "base64", which a
+// client asks: a float list for "float"). The newest answers, up to TEXT_CACHE bytes, are kept by their requests.
+/** What a prompt is shown with: "image" (`picture` [3, h, w] in [0, 1]), "video" ([n, 3, h, w] and each frame's
+ * second in `times`) or "audio" (its marker alone). A picture travels as 8-bit PNG: a picture of 8-bit pixels (as
+ * an upload or a decoded frame) arrives with the same values. */
+export type Shown = { kind: string; picture: Tensor; times: Vec<f64>; };
+/** A model's text of a prompt after its items, as named tensors: from its own encoder or a shared one. */
+export type Encode = (prompt: string, items: Vec<Shown>) => Vec<TensorCore.Named> throws string;
+/** A model's shared text encoder: the model it is named by, and the answer to its embeddings request, made on the
+ * engines' thread between their steps (@vok/ai/serve). */
+export type TextServer = { name: string; answer: (request: Http.Request) => Http.Response; };
+const MOST_TEXT: i64 = 1073741824;
+/** The most bytes of a request a shared encoder reads: an edit's 16 pictures of 1024 pixels a side as lossless PNG data
+ * URLs (about 4.3 MB each where a picture does not compress) and its text. */
+export const MOST_ASKED: i64 = 96 * 1024 * 1024;
+/** What makes an encoder's rows, for textServer: its weights' file `weights` (Cache.sourceOf) and the program and card
+ * (measuredBy), so new weights or a new build answer anew. "" (no answers kept) without a GPU or a readable file. */
+export function encoderOf(weights: string, gpu: Option<Gpu>): string {
+    const source = Cache.sourceOf(weights); const build = gpu !== undefined ? measuredBy(gpu) : "";
+    return source === "" || build === "" ? "" : `${source}\n${build}`;
+}
+/** The server of model `name`'s text by `encode`, whose rows `encoder` makes (encoderOf). Its answers are files of the
+ * machine's cache (@vok/ai/parts/cache: VOK_CACHE/text), each named by the model, the encoder and the request's
+ * bytes: a request it answered once, in this process or one before, it answers from the file. With no `encoder` or
+ * no cache folder every request is encoded. `layers`: the encoder's weights, brought back to the card before an
+ * encode (returned). */
+export function textServer(name: string, encoder: string, encode: Encode, layers?: Stack): TextServer {
+    const folder = encoder === "" ? "" : Store.folder(Store.TEXT);
+    const id = hexEncode(sha256(utf8(`${name}\n${encoder}`))).slice(0, 16);
+    return { name: name, answer: (request): Http.Response => {
+        const path = `${folder}/${id}-${hexEncode(sha256(request.body))}`;
+        if (folder !== "") {
+            const got = sys.readFile(path).maybe();
+            if (got !== undefined) { Store.take(path); return jsonAnswer(got); }
+        }
+        let prompt = ""; let items: Vec<Shown> = []; let floats = false; let sized = true; let known = true;
+        try {
+            const j = Http.contentJson(request, MOST_ASKED);
+            floats = j.field("encoding_format").text() === "float";
+            prompt = j.field("input").text();
+            for (const m of j.field("messages").list()) {
+                for (const part of m.field("content").list()) {
+                    const kind = part.field("type").text();
+                    if (kind === "text") { prompt = part.field("text").text(); }
+                    else if (kind === "image_url") {
+                        items.push({ kind: "image", picture: pictureOf(part.field("image_url").field("url").text()), times: [] });
+                    } else if (kind === "video") {
+                        let v: Vec<f32> = []; let shape: Vec<i64> = [0]; let times: Vec<f64> = [];
+                        for (const f of part.field("video").list()) {
+                            const p = pictureOf(f.text());
+                            if (shape.length === 1) { shape = [0, 3, p.shape[1], p.shape[2]]; }
+                            sized = sized && p.shape[1] === shape[2] && p.shape[2] === shape[3];
+                            shape[0] += 1; for (const x of p.flat()) { v.push(x); }
+                        }
+                        for (const t of part.field("timestamps").list()) { times.push(t.numberOr(0)); }
+                        items.push({ kind: "video", picture: TensorCore.fromData(shape, v), times: times });
+                    } else if (kind === "input_audio") { items.push({ kind: "audio", picture: TensorCore.zeros([0]), times: [] }); }
+                    else { known = false; }
+                }
+            }
+        } catch (e: Error) { return Http.text(Http.STATUS_BAD_REQUEST, `body: ${e.message}`); }
+        if (!sized) { return Http.text(Http.STATUS_BAD_REQUEST, "a video's frames are of one size"); }
+        if (!known) { return Http.text(Http.STATUS_BAD_REQUEST, "a content part is text, image_url, video or input_audio"); }
+        let body = b"";
+        const started = sys.time();
+        if (layers !== undefined) { returned(layers); }
+        try { body = embeddingsOf(name, encode(prompt, items), floats); } catch (why) { return Http.text(Http.STATUS_BAD_REQUEST, why); }
+        console.log(`${name}: its text encoded in ${sys.time() - started} ms`);
+        if (folder !== "" && Cache.publish(path, (fd): void throws string => Cache.writeAll(fd, body))) { Store.wrote(body.length); }
+        return jsonAnswer(body);
+    } };
+}
+/** Brings an encoder's staged layers back to the card before its pass, one group at a time with the thread's other
+ * tasks between two: the server answers its requests while gigabytes that another model pushed off the card come back
+ * from the host (three encoders on one card held their server's thread 7 to 23 s a prompt, 2026-11-28). What has no
+ * room stays staged, and the pass copies it. */
+function returned(s: Stack): void {
+    const g = s.gpu; if (g === undefined || s.waiting() === 0) { return; }
+    g.enter();
+    try { g.makes(s.waiting() + s.spared(), false); } catch {}
+    while (s.waiting() > 0) {
+        const before = s.waiting();
+        if (s.back(1) || s.waiting() === before) { return; }
+        Task.pause(); g.enter();
+    }
+}
+function jsonAnswer(body: bytes): Http.Response {
+    return { status: Http.STATUS_OK, headers: [{ name: "content-type", value: "application/json" }], body: body };
+}
+/** OpenAI's list of embeddings of model `name`'s tensors `ts` (base64 f32, or float lists). */
+function embeddingsOf(name: string, ts: Vec<TensorCore.Named>, floats: bool): bytes {
+    let body = utf8(`{"object":"list","model":`); Json.writeString(body, name); body += utf8(`,"data":[`);
+    let rows: i64 = 0;
+    for (const i of range(0, ts.length)) {
+        const t = ts[i].tensor; const v = t.flat();
+        if (i === 0) { rows = t.shape[0]; }
+        if (i > 0) { body.push(44u); }
+        body += utf8(`{"object":"embedding","index":${i},"name":`); Json.writeString(body, ts[i].name);
+        body += utf8(`,"shape":[${t.shape.map(d => `${d}`).join(",")}],"embedding":`);
+        if (floats) {
+            body.push(91u);
+            for (const x of range(0, v.length)) { if (x > 0) { body.push(44u); } body += utf8(`${v[x]}`); }
+            body.push(93u);
+        } else {
+            // Base64 needs no JSON escapes: megabytes go in as they are.
+            let raw: bytes = b""; packF32s(raw, v);
+            body.push(34u); body += utf8(base64Encode(raw)); body.push(34u);
+        }
+        body.push(125u);
+    }
+    body += utf8(`],"usage":{"prompt_tokens":${rows},"total_tokens":${rows}}}`);
+    return body;
+}
+/** The picture [3, h, w] in [0, 1] of a PNG (or any picture's) data URL. */
+function pictureOf(url: string): Tensor throws string {
+    const d = Http.dataUrl(url);
+    if (d === undefined) { throw "a picture is a base64 data URL"; }
+    const im = Image.rgb(Image.decodeWithin(d.data, 1 << 30));
+    return TensorCore.fromData([3, im.height, im.width], Image.planes(im));
+}
+/** Picture `p` ([3, h, w] in [0, 1]) as a PNG data URL. */
+function pictureUrl(p: Tensor): string {
+    const h = p.shape[1]; const w = p.shape[2]; const v = p.flat(); const n = h * w;
+    let px: bytes = b"";
+    for (const i of range(0, n)) {
+        for (const c of range(0, 3)) { px.push(u64(Math.maxI64(0, Math.minI64(255, i64(Math.round(f64(v[c * n + i]) * 255)))))); }
+    }
+    return `data:image/png;base64,${base64Encode(Image.png({ width: w, height: h, channels: 3, pixels: px }))}`;
+}
+/** Model `name`'s text from the shared encoder at `at` (HOST:PORT, textServer), with the server's `key`. */
+export function sharedText(at: string, name: string, key: string): Encode throws string {
+    encoderAt(at);
+    return (prompt, items): Vec<TensorCore.Named> throws string => {
+        return rowsOf(at, posted(at, key, textAsked(name, prompt, items)));
+    };
+}
+/** The host and port of the shared encoder at `at` (HOST:PORT). */
+function encoderAt(at: string): { host: string; port: i64; } throws string {
+    const colon = at.byteLastIndexOf(":");
+    const host = colon > 0 ? at.byteSlice(0, colon) : "";
+    const port = colon > 0 ? parseI64(at.byteSlice(colon + 1, at.byteLength)).valueOr(0) : 0;
+    if (host === "" || port <= 0) { throw `${at}: a shared text encoder is HOST:PORT`; }
+    return { host: host, port: port };
+}
+/** The embeddings request of model `name`'s text of `prompt` with `items` (OpenAI's embeddings, base64). */
+function textAsked(name: string, prompt: string, items: Vec<Shown>): bytes {
+    let body = utf8(`{"model":`); Json.writeString(body, name);
+    body += utf8(`,"encoding_format":"base64","messages":[{"role":"user","content":[`);
+    for (const x of items) {
+        if (x.kind === "image") { body += utf8(`{"type":"image_url","image_url":{"url":"${pictureUrl(x.picture)}"}},`); }
+        else if (x.kind === "video") {
+            let urls: Vec<string> = [];
+            const c = x.picture.shape;
+            for (const f of range(0, c[0])) { urls.push(`"${pictureUrl(x.picture.slice(0, f, f + 1).reshape([3, c[2], c[3]]))}"`); }
+            body += utf8(`{"type":"video","video":[${urls.join(",")}],"timestamps":[${x.times.map(t => `${t}`).join(",")}]},`);
+        } else { body += utf8(`{"type":"input_audio"},`); }
+    }
+    body += utf8(`{"type":"text","text":`); Json.writeString(body, prompt); body += utf8(`}]}]}`);
+    return body;
+}
+/** How long a request waits for a shared encoder that does not answer (its restart), and the pause between two
+ * tries, in ms. */
+const ENCODER_WAIT: i64 = 300000; const ENCODER_PAUSE: i64 = 2000;
+/** The shared encoder at `at`'s answer to request `body`, with the server's `key`. */
+function posted(at: string, key: string, body: bytes): bytes throws string {
+    const to = encoderAt(at);
+    let headers: Vec<Http.Header> = [{ name: "Content-Type", value: "application/json" }];
+    if (key !== "") { headers.push({ name: "Authorization", value: `Bearer ${key}` }); }
+    const request: Http.Request = { method: "POST", path: "/v1/embeddings", headers: headers, body: body };
+    // An encoder that does not answer at all (it restarts: its models take minutes to load) is asked again until it
+    // does, for ENCODER_WAIT: a job waits for it; before, each job of its models failed at once (20 jobs lost in a
+    // restart of 2 minutes, 2026-11-27). An answer of any status is not asked again.
+    const until = Task.now() + ENCODER_WAIT; let r: Http.Response;
+    while (true) {
+        try { r = Http.fetchUpTo(to.host, to.port, request, MOST_TEXT); break; } catch (e) {
+            if (Task.now() >= until || !Task.sleep(ENCODER_PAUSE)) { throw `${at}: ${e.message}`; }
+        }
+    }
+    // A refusal of the request itself (its pictures, its text) is the input's fault: the job says why and is not tried
+    // again. Any other status (a key, a busy or failed encoder) is the worker's.
+    if (r.status === 400 || r.status === 413 || r.status === 422) {
+        const said = `${at}: status ${r.status}: ${string(r.body)}`;
+        throw `${UNUSABLE}the shared text encoder refused the prompt and its pictures (${said})`;
+    }
+    if (r.status !== 200) { throw `${at}: status ${r.status}: ${string(r.body)}`; }
+    return r.body;
+}
+/** The named rows of the shared encoder at `at`'s answer `body`: each base64 embedding of its shape. */
+function rowsOf(at: string, body: bytes): Vec<TensorCore.Named> throws string {
+    let out: Vec<TensorCore.Named> = []; let whole = true;
+    try {
+        for (const d of Json.parse(string(body)).field("data").list()) {
+            let shape: Vec<i64> = []; for (const x of d.field("shape").list()) { shape.push(x.integerOr(0)); }
+            const raw = base64Decode(d.field("embedding").text()) ?? b"";
+            const v = unpackF32s(raw, 0, raw.length / 4);
+            let n: i64 = 1; for (const x of shape) { n *= x; }
+            whole = whole && n === v.length;
+            out.push({ name: d.field("name").text(), tensor: TensorCore.fromData(shape, v) });
+        }
+    } catch (e: Error) { throw `${at}: ${e.message}`; }
+    if (!whole || out.length === 0) { throw `${at}: the answer holds no base64 embeddings of their shapes`; }
+    return out;
+}
+/** `t`'s values rounded to BF16's (what a model trained on BF16 text reads), still F32. */
+export function bf16Of(t: Tensor): Tensor {
+    let v = t.flat(); for (const i of range(0, v.length)) { v[i] = Math.roundBf16(f64(v[i])); }
+    return TensorCore.fromData(t.shape, v);
+}
+/** The tensor `name` of a text's tensors. */
+export function namedOf(ts: Vec<TensorCore.Named>, name: string): Tensor throws string {
+    for (const t of ts) { if (t.name === name) { return t.tensor; } }
+    throw `the text holds no ${name}`;
+}
+/** The server of an image model's words: its rows of the prompt and the pictures of its items. */
+export function wordsServer(name: string, encoder: string, words: Words, layers?: Stack): TextServer {
+    return textServer(name, encoder, (prompt, items): Vec<TensorCore.Named> throws string => {
+        let pictures: Vec<Tensor> = []; for (const x of items) { pictures.push(x.picture); }
+        return [{ name: "rows", tensor: words(prompt, pictures) }];
+    }, layers);
+}
+/** An image model's words from the shared encoder at `at` (sharedText), and its prompts asked ahead: `ahead` takes the
+ * queued jobs' prompts in order and sends the first AHEAD of them not sent yet, each on a thread of its own (the
+ * card's work on this job does not wait for it, nor it for the card). The encoder works on the next jobs while the
+ * card paints this one (the image worker gives the queue's prompts: ImageModel.ahead), and keeps each answer
+ * (textServer), so `words` of the next job has its rows at once. No answer is taken from a thread: a thread ends with
+ * the task that started it, the job that painted then, and the join of the next job found none (R014: each job asked
+ * ahead failed and its model loaded again, 2026-11-28). */
+export type Shared = { words: Words; ahead: (prompts: Vec<string>) => void; };
+const AHEAD = 8;
+export function shared(at: string, name: string, key: string): Shared throws string {
+    const text = sharedText(at, name, key);
+    const none: Vec<string> = []; const early = Memory.create(none);
+    return {
+        words: (prompt, pictures): Tensor throws string => {
+            let items: Vec<Shown> = [];
+            for (const p of pictures) { items.push({ kind: "image", picture: p, times: [] }); }
+            return namedOf(text(prompt, items), "rows");
+        },
+        ahead: (prompts: Vec<string>): void => {
+            let next: Vec<string> = [];
+            for (const p of prompts) { if (next.length < AHEAD && !next.includes(p)) { next.push(p); } }
+            const sent = Memory.load(early);
+            for (const p of next) {
+                if (sent.includes(p)) { continue; }
+                const prompt = p; const where = at; const model = name; const secret = key;
+                // Its own client: a thread holds none of this one's state. A request that fails is the job's to report.
+                Task.thread((): bool => {
+                    try { posted(where, secret, textAsked(model, prompt, [])); return true; } catch { return false; }
+                });
+            }
+            Memory.store(early, next);
+        }
+    };
+}
+/** The encoders' models of a process on `gpu`: each converted folder loaded once (Encoders.model). */
+export type Encoders = { gpu: Gpu; folders: Ref<Vec<string>>; models: Ref<Vec<LlmState.Model>>; engines: Ref<Vec<Kept>>; };
+/** No encoders' models yet, on `gpu`. */
+export function encoders(gpu: Gpu): Encoders {
+    const none: Vec<string> = []; const no: Vec<LlmState.Model> = [];
+    const engines: Vec<Kept> = [];
+    return { gpu: gpu, folders: Memory.create(none), models: Memory.create(no), engines: Memory.create(engines) };
+}
+/** Keeps what the encoders' kernels measured in each model's folder (Model.saveTunings): the next process takes the
+ * same kernels, so a prompt's rows are the same in every process. A kernel's choices differ in their last bits. */
+export function Encoders.keep(self: Encoders): void {
+    for (const m of Memory.load(self.models)) { m.saveTunings(); }
+}
+/** The first `layers` layers of the model converted in `folder` (as many as it holds: the models that share a folder
+ * read the same count) and its vision tower where it has one, on the encoders' GPU, loaded at its first use, with an
+ * engine kept for prompts under `context` tokens (the reader's limit; the longest of the readers that share it;
+ * 0: none, the reader keeps its own engine), in steps of `rows` rows (none: one step). */
+export function Encoders.model(
+    self: Encoders, folder: string, layers: i64, context: i64 = 0, rows: Option<i64> = undefined
+): LlmState.Model throws string {
+    const at = Memory.load(self.folders).indexOf(folder);
+    if (at >= 0) {
+        const m = Memory.load(self.models)[at]; const kept = Memory.load(self.engines)[at];
+        const held = Memory.load(kept);
+        if (context > 0 && (held.length === 0 || held[0].context < context)) {
+            const none: Vec<LlmState.Engine> = []; Memory.store(kept, none);
+            Memory.store(kept, [engineOf(m, context, rows ?? context)]);
+        }
+        return m;
+    }
+    const m = encoderModel(folder, self.gpu, layers, folder, "its text encoder", true);
+    m.loadTunings();
+    const kept: Kept = context > 0 ? Memory.create([engineOf(m, context, rows ?? context)]) : noKept();
+    let fs = Memory.load(self.folders); fs.push(folder); Memory.store(self.folders, fs);
+    let ms = Memory.load(self.models); ms.push(m); Memory.store(self.models, ms);
+    let es = Memory.load(self.engines); es.push(kept); Memory.store(self.engines, es);
+    return m;
+}
+/** The engine kept for the prompts of the model of `folder` (Encoders.model loaded it): one for the models that
+ * share the folder, its work buffers and KV pool taken at the load. */
+export function Encoders.kept(self: Encoders, folder: string): Kept {
+    return Memory.load(self.engines)[Memory.load(self.folders).indexOf(folder)];
+}
